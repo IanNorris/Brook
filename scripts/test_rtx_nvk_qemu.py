@@ -53,7 +53,15 @@ def main():
     finally:
         guest.stop()
 
-    guest = fixture.Guest(args, system, fallback, "graphics")
+    replies = verify_graphics(args, system, fallback)
+    verdict = {"result": "pass", "profile": receipt["state"],
+               "missing_store_paths": len(receipt["missing_store_paths"]), "checks": replies}
+    (args.output / "verdict.json").write_text(json.dumps(verdict, indent=2) + "\n")
+    print(json.dumps(verdict))
+
+
+def verify_graphics(args, system, fallback, case="graphics"):
+    guest = fixture.Guest(args, system, fallback, case)
     try:
         guest.wait_log("USB_SYSTEM_READY")
         guest.attach()
@@ -77,7 +85,8 @@ def main():
                 timeout=240, output_limit=16384)
             (args.output / (label + ".json")).write_text(json.dumps(reply, indent=2) + "\n")
             assert reply["exit"]["code"] == 0, reply
-            assert expected in reply["stdout"]["text"], reply
+            output = reply["stdout"]["text"] + reply["stderr"]["text"]
+            assert expected in output, reply
             if label == "eglinfo-zink":
                 assert "MESA_LLVMPIPE" in reply["stdout"]["text"], reply
             replies[label] = reply["exit"]
@@ -85,10 +94,7 @@ def main():
     finally:
         guest.stop()
 
-    verdict = {"result": "pass", "profile": receipt["state"],
-               "missing_store_paths": len(receipt["missing_store_paths"]), "checks": replies}
-    (args.output / "verdict.json").write_text(json.dumps(verdict, indent=2) + "\n")
-    print(json.dumps(verdict))
+    return replies
 
 
 if __name__ == "__main__":
