@@ -35,7 +35,10 @@ public:
     ~FileMappingGateSet();
     FileMappingGateSet(const FileMappingGateSet&) = delete;
     FileMappingGateSet& operator=(const FileMappingGateSet&) = delete;
-    bool Lock(AddressSpaceState* space,MappingBacking* incoming,MappingBacking* onlyBacking);
+    bool Lock(AddressSpaceState* space,MappingBacking* incoming,MappingBacking* onlyBacking,
+              uint64_t begin=0,uint64_t end=~uint64_t{0});
+    // Disjoint insertion registers only the new backing.
+    void LockInsertion(AddressSpaceState* space,MappingBacking* incoming);
     // Leaf-only fault preparation/publication: retain only the current range
     // backing, acquire its file gate before AS mutation, and retry if topology
     // changes. Caller must not modify range metadata or access another range.

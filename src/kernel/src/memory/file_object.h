@@ -32,7 +32,10 @@ struct FileObject {
     uint64_t mappingRegistrations;
     Vnode* writebackVnode;
     FileObject* writebackNext;
-    FileObjectPage* pages[64];
+    static constexpr uint64_t InlinePageBuckets = 64;
+    FileObjectPage* inlinePages[InlinePageBuckets];
+    FileObjectPage** pages;
+    uint64_t pageBucketCount, residentPages;
     // Optional backend quota for canonical frames and their metadata. Installed
     // before inode publication. Release must be non-sleeping (IRQ final-close).
     void* pageBudgetContext;

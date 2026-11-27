@@ -60,8 +60,39 @@ void RequireGate(FileObject* object) {
     (void)object;
 #endif
 }
+struct PageBuckets {
+    FileObjectPage** first;
+    uint64_t count;
+    FileObjectPage** begin() const { return first; }
+    FileObjectPage** end() const { return first+count; }
+};
+PageBuckets Buckets(FileObject* object) { return {object->pages,object->pageBucketCount}; }
+uint64_t PageBucket(uint64_t index,uint64_t count) {
+    index=(index^(index>>30))*0xbf58476d1ce4e5b9ULL;
+    index=(index^(index>>27))*0x94d049bb133111ebULL;
+    return (index^(index>>31))&(count-1);
+}
+void InsertPage(FileObject* object,FileObjectPage* page) {
+    const uint64_t count=object->pageBucketCount;
+    if(object->residentPages>=count && count<=~uint64_t{0}/(2*sizeof(FileObjectPage*))) {
+        const uint64_t largerCount=count*2;
+        auto** larger=static_cast<FileObjectPage**>(kmalloc(largerCount*sizeof(*object->pages)));
+        if(larger) {
+            memset(larger,0,largerCount*sizeof(*larger));
+            for(auto* old:Buckets(object))while(old) {
+                auto* next=old->next;
+                auto& destination=larger[PageBucket(old->index,largerCount)];
+                old->next=destination;destination=old;old=next;
+            }
+            if(object->pages!=object->inlinePages)kfree(object->pages);
+            object->pages=larger;object->pageBucketCount=largerCount;
+        }
+    }
+    auto& bucket=object->pages[PageBucket(page->index,object->pageBucketCount)];
+    page->next=bucket;bucket=page;++object->residentPages;
+}
 FileObjectPage* Find(FileObject* object,uint64_t index) {
-    for(auto* page=object->pages[index%64];page;page=page->next)
+    for(auto* page=object->pages[PageBucket(index,object->pageBucketCount)];page;page=page->next)
         if(page->index==index) return page;
     return nullptr;
 }
@@ -75,6 +106,13 @@ void Release(FileObject* object,FileObjectPage* page) {
         page=next;
     }
 }
+void ClearPages(FileObject* object) {
+    for(auto* bucket:Buckets(object))Release(object,bucket);
+    if(object->pages!=object->inlinePages)kfree(object->pages);
+    object->pages=object->inlinePages;
+    object->pageBucketCount=FileObject::InlinePageBuckets;object->residentPages=0;
+    for(auto& bucket:object->inlinePages)bucket=nullptr;
+}
 void Overlay(FileObject* object,uint64_t offset,void* buffer,uint64_t length,bool write) {
     auto* bytes=static_cast<uint8_t*>(buffer);
     while(length) {
@@ -87,7 +125,7 @@ void Overlay(FileObject* object,uint64_t offset,void* buffer,uint64_t length,boo
     }
 }
 void ZeroResidentGap(FileObject* object,uint64_t begin,uint64_t end) {
-    for(auto* bucket:object->pages)for(auto* page=bucket;page;page=page->next) {
+    for(auto* bucket:Buckets(object))for(auto* page=bucket;page;page=page->next) {
         const uint64_t offset=page->index*4096;
         if(offset>=end || (offset<begin && begin-offset>=4096))continue;
         const uint64_t left=begin>offset?begin-offset:0;
@@ -135,8 +173,7 @@ int WriteLocked(FileObject* object,Vnode* vnode,const void* buffer,uint64_t leng
     if(object->mappingError)return object->mappingError;
     const uint64_t begin=*offset;
     if(length>~uint64_t{0}-begin)return -22;
-    bool resident=false;
-    for(auto* bucket:object->pages)if(bucket){resident=true;break;}
+    const bool resident=object->residentPages!=0;
     VnodeStat before{};
     if(resident) {
         const int error=vnode->ops->stat(vnode,&before);
@@ -178,13 +215,15 @@ void FileObjectInit(FileObject* object) {
     object->readBurst=64*1024;object->readOwned=nullptr;
     object->releaseCoherentPage=nullptr;object->flushCoherent=nullptr;
     object->growMappedBacking=nullptr;
-    for(auto& bucket:object->pages)bucket=nullptr;
+    object->pages=object->inlinePages;
+    object->pageBucketCount=FileObject::InlinePageBuckets;object->residentPages=0;
+    for(auto& bucket:object->inlinePages)bucket=nullptr;
 }
 void FileObjectDispose(FileObject* object) {
     if(object->recordLocks.head)KernelPanic("file object: disposing record locks");
     if(object->mappings || object->mappingRegistrations || object->writebackVnode)
         KernelPanic("file object: disposing retained inode");
-    for(auto& bucket:object->pages) { auto* pages=bucket;bucket=nullptr;Release(object,pages); }
+    ClearPages(object);
 }
 static PhysicalAddress GetPageLocked(FileObject* object,Vnode* vnode,uint64_t index,bool load,int* error,bool* loaded,
                                      const VnodeStat* knownStat=nullptr) {
@@ -214,7 +253,7 @@ static PhysicalAddress GetPageLocked(FileObject* object,Vnode* vnode,uint64_t in
         auto physical=object->pinCoherentPage(object->pageBudgetContext,index,&token,&pinError);
         if(!physical || !token) {if(physical)PmmUnrefPage(physical);if(token)object->releaseCoherentPage(token);
             kfree(page);rollback();if(error)*error=pinError?pinError:-5;return PhysicalAddress{};}
-        *page={index,physical,object->pages[index%64],false,token};object->pages[index%64]=page;
+        *page={index,physical,nullptr,false,token};InsertPage(object,page);
         PmmRefPage(physical);if(loaded)*loaded=true;return physical;
     }
     auto physical=PmmAllocPageAccounted(MemTag::User,KernelPid,PmmOwner::FileCache);
@@ -243,7 +282,7 @@ static PhysicalAddress GetPageLocked(FileObject* object,Vnode* vnode,uint64_t in
     }
     // Loading is serialized by this inode's gate; no partially read page is
     // published and competing faults retain this same completed frame.
-    *page={index,physical,object->pages[index%64],false,nullptr};object->pages[index%64]=page;
+    *page={index,physical,nullptr,false,nullptr};InsertPage(object,page);
     PmmRefPage(physical);if(loaded)*loaded=true;return physical;
 }
 PhysicalAddress FileObjectGetPage(FileObject* object,Vnode* vnode,uint64_t index,bool load,int* error,bool* loaded) {
@@ -303,8 +342,8 @@ static int ReadAheadLocked(FileObject* object,Vnode* vnode,uint64_t first,
             auto* page=static_cast<FileObjectPage*>(kmalloc(sizeof(FileObjectPage)));
             if(page) {
                 const uint64_t index=first+i;
-                *page={index,frame,object->pages[index%64],false,nullptr};
-                object->pages[index%64]=page;
+                *page={index,frame,nullptr,false,nullptr};
+                InsertPage(object,page);
                 ++loaded;
                 continue;
             }
@@ -457,7 +496,7 @@ void FileObjectCompleteMappingRecoveryLocked(FileObject* object) {
     RequireGate(object);
     if(!object->mappingError)KernelPanic("file object: recovery without quarantine");
     if(object->generation==~uint64_t{0})KernelPanic("file object: generation exhausted");
-    for(auto& bucket:object->pages) { auto* retired=bucket;bucket=nullptr;Release(object,retired); }
+    ClearPages(object);
     object->mappingError=0;object->privateValidPrefix=~uint64_t{0};++object->generation;
 }
 bool FileObjectExposeWritableLocked(FileObject* object,Vnode* vnode,uint64_t index,PhysicalAddress physical) {
@@ -482,7 +521,7 @@ bool FileObjectExposeRangeLocked(FileObject* object,Vnode* vnode,uint64_t begin,
        !vnode->ops || !vnode->ops->stat || !vnode->ops->write || !vnode->ops->file_object ||
        vnode->ops->file_object(vnode)!=object)return false;
     if(begin==end)return true;
-    for(auto* bucket:object->pages)for(auto* page=bucket;page;page=page->next) {
+    for(auto* bucket:Buckets(object))for(auto* page=bucket;page;page=page->next) {
         const uint64_t offset=page->index*4096;
         if(offset<end && (offset>=begin || begin-offset<4096) &&
            !FileObjectExposeWritableLocked(object,vnode,page->index,page->physical))return false;
@@ -494,14 +533,14 @@ static int WritebackLocked(FileObject* object,Vnode* vnode,uint64_t begin,uint64
     int result=0;
     VnodeStat stat{};result=vnode->ops->stat(vnode,&stat);
     if(!result && object->pinCoherentPage) {
-        for(auto* bucket:object->pages)for(auto* page=bucket;page;page=page->next) {
+        for(auto* bucket:Buckets(object))for(auto* page=bucket;page;page=page->next) {
             const uint64_t offset=page->index*4096;
             if(page->writeExposed && offset<stat.size && offset<end && (offset>=begin || begin-offset<4096))
                 return object->flushCoherent(vnode);
         }
         return 0;
     }
-    if(!result)for(auto* bucket:object->pages) {
+    if(!result)for(auto* bucket:Buckets(object)) {
         for(auto* page=bucket;page;page=page->next) {
             const uint64_t offset=page->index*4096;
             if(!page->writeExposed || offset>=stat.size || offset>=end ||
@@ -595,8 +634,8 @@ int FileObjectWritebackAll(bool (*include)(const Vnode*)) {
                     retired=object->writebackVnode;object->writebackVnode=nullptr;
                     IrqSpinLockRelease(&writebackLock,flags);
                     if(object->mappingError) {
-                        for(auto& bucket:object->pages) { auto* pages=bucket;bucket=nullptr;Release(object,pages); }
-                    } else for(auto* bucket:object->pages)for(auto* page=bucket;page;page=page->next)page->writeExposed=false;
+                        ClearPages(object);
+                    } else for(auto* bucket:Buckets(object))for(auto* page=bucket;page;page=page->next)page->writeExposed=false;
                 }
             }
         }
@@ -682,7 +721,8 @@ int FileObjectTruncateUnmapped(FileObject* object,Vnode* vnode,uint64_t length) 
     // The caller excludes mappings and first-pin publication. Persist any
     // pending exposure before evicting the canonical cache, even on an error.
     int writeback=FileObjectWriteback(object,vnode,0,~uint64_t{0});if(writeback)return writeback;
-    FileObjectPage* retired[64];memset(retired,0,sizeof(retired));int result;
+    FileObjectPage* local[FileObject::InlinePageBuckets];
+    PageBuckets retired{};int result;
     {
         Gate held(object);
         if(object->mappingError)return object->mappingError;
@@ -690,10 +730,18 @@ int FileObjectTruncateUnmapped(FileObject* object,Vnode* vnode,uint64_t length) 
         // A backend error does not imply rollback: ext2 can modify a tail or
         // inode before a later write/free fails. Never reopen stale cached
         // contents after an attempted resize, even when preserving its errno.
-        for(unsigned i=0;i<64;++i) { retired[i]=object->pages[i];object->pages[i]=nullptr; }
+        retired=Buckets(object);
+        if(retired.first==object->inlinePages) {
+            memcpy(local,object->inlinePages,sizeof(local));
+            retired.first=local;
+        }
+        memset(object->inlinePages,0,sizeof(object->inlinePages));
+        object->pages=object->inlinePages;
+        object->pageBucketCount=FileObject::InlinePageBuckets;object->residentPages=0;
         ++object->generation;
     }
     for(auto* bucket:retired)Release(object,bucket);
+    if(retired.first!=local)kfree(retired.first);
     return result;
 }
 }

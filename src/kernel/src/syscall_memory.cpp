@@ -32,7 +32,6 @@ extern "C" bool FileMapHandleUserFault(uint64_t cr2, uint64_t errCode);
 
 struct FileMappingBacking {
     Vnode* vnode;
-    uint64_t size;
     bool pinned;
 };
 // Historical fault entrypoints share one resolver: the mapping's backing kind
@@ -168,7 +167,9 @@ MappingFaultResult ResolveMappingFaultForSpace(Process* actor,AddressSpaceState*
         }
         if (kind!=MappingKind::File && kind!=MappingKind::MemFd && kind!=MappingKind::Anonymous &&
             kind!=MappingKind::Stack && kind!=MappingKind::Heap && kind!=MappingKind::Image) return MappingFaultResult::Unhandled;
-        const uint64_t batch=kind==MappingKind::File?FILE_OBJECT_PAGE_BATCH:1;
+        const uint64_t remaining=(snapshot.range.end-page)/4096;
+        const uint64_t batch=kind==MappingKind::File && remaining>1 ?
+            (remaining<FILE_OBJECT_PAGE_BATCH?remaining:FILE_OBJECT_PAGE_BATCH) : 1;
         operation.Unlock();
         if (!operation.Prepare(0,batch,1)) return MappingFaultResult::OutOfMemory;
         bool cachedPrivate=false;
@@ -185,8 +186,7 @@ MappingFaultResult ResolveMappingFaultForSpace(Process* actor,AddressSpaceState*
                     ~BatchPins() { for(auto physical:pages)if(physical)PmmUnrefPage(physical); }
                 } pins;
                 const uint64_t offset=snapshot.range.offset+page-snapshot.range.begin;
-                uint64_t remaining=(snapshot.range.end-page)/4096;
-                const uint32_t count=remaining<batch?static_cast<uint32_t>(remaining):batch;
+                const uint32_t count=static_cast<uint32_t>(batch);
                 bool loaded=false;
                 prepared=FileObjectFaultPages(object,file->vnode,offset/4096,count,pins.pages,&loaded,remaining);
                 for(uint32_t i=0;i<count;++i)if(pins.pages[i]) {
@@ -515,11 +515,9 @@ static int64_t sys_mmapImpl(uint64_t addr, uint64_t length, uint64_t prot,
     auto* fileObject=vnode->ops->file_object?vnode->ops->file_object(vnode):nullptr;
     if((flags&MAP_SHARED) && (prot&2) && (!fileObject || !vnode->ops->write))return -95;
     int pin=VfsFileMapPin(vnode);if (pin && pin != -95) return fileFailure("mapping-pin",pin);
-    VnodeStat stat{};int error=VfsStat(vnode,&stat);
-    if (error) { if (!pin) VfsFileMapUnpin(vnode);return fileFailure("stat",error); }
     auto* file=static_cast<FileMappingBacking*>(kmalloc(sizeof(FileMappingBacking)));
     if (!file) { if (!pin) VfsFileMapUnpin(vnode);return fileFailure("file-backing-storage",-ENOMEM); }
-    VnodeRef(vnode);*file={vnode,stat.size,pin==0};
+    VnodeRef(vnode);*file={vnode,pin==0};
     backing.value=MappingBackingCreate(file,ReleaseFileMapping);
     if (!backing.value) { ReleaseFileMapping(file);return fileFailure("backing-descriptor-storage",-ENOMEM); }
     backing.value->file=fileObject;
@@ -529,8 +527,12 @@ static int64_t sys_mmapImpl(uint64_t addr, uint64_t length, uint64_t prot,
         ((fileObject && vnode->ops->write && (FdStatus(entry)&3)!=0)?2u:0u);
     if(noExec)request.range.maximumProtection&=~4u;
     if (pin == -95) { request.preparedPages=length/4096;request.prepare=PrepareFileMapping; }
-    else if (length<=16*1024*1024 && stat.size>offset)
-        PageCachePreload(vnode,offset/4096,stat.size,static_cast<uint32_t>(length/4096));
+    else if (prot && (flags & MAP_POPULATE) && length<=16*1024*1024) {
+        VnodeStat stat{};
+        if (int error=VfsStat(vnode,&stat)) return fileFailure("stat",error);
+        if (stat.size>offset) PageCachePreload(vnode,offset/4096,stat.size,
+                                               static_cast<uint32_t>(length/4096));
+    }
     return UserMappingCreate(proc,proc->addressSpace,request);
 }
 static int64_t sys_mprotectImpl(uint64_t addr,uint64_t length,uint64_t prot,uint64_t,uint64_t,uint64_t) {
