@@ -210,7 +210,7 @@ static bool BusyboxStatFallback(const char* path, VnodeStat* vs)
 // (/dev/dri[/renderD128], /sys/dev/char/226:128/device/...). Returns true if
 // `path` is a DRM-shim entry (and fills *st), false otherwise. Gated on a 3D
 // driver being present so we never advertise an unusable node.
-static bool DrmStatFill(const char* path, LinuxStat* st)
+static bool DrmStatFill(const char* path, LinuxStat* st, bool follow = true)
 {
 #if defined(BROOK_AHCI_WRITE_TEST_HOOKS) || defined(BROOK_SSD_INSTALLER)
     uint32_t partition=0;
@@ -243,27 +243,16 @@ static bool DrmStatFill(const char* path, LinuxStat* st)
         st->st_blksize = 4096;
         return true;
     }
-    const bool virt=brook::GpuAppGet()!=nullptr,intel=brook::BdwIntelUserNodeEnabled(),nv=brook::NvDrmNodeEnabled();
-    if(!virt && !intel && !nv)return false;
-    if (nv && StrEq(path,"/dev/dri/renderD130"))
+    if (unsigned minor = DrmRenderMinor(path))
     {
         memset(st, 0, sizeof(*st));
         st->st_mode = 0020666; // S_IFCHR | rw-rw-rw-
-        st->st_rdev = DRM_RENDER_RDEV+2;
+        st->st_rdev = DRM_RENDER_RDEV + minor - 128;
         st->st_nlink = 1;
         st->st_blksize = 4096;
         return true;
     }
-    if ((virt && StrEq(path, "/dev/dri/renderD128")) || (intel && StrEq(path,"/dev/dri/renderD129")))
-    {
-        memset(st, 0, sizeof(*st));
-        st->st_mode = 0020666; // S_IFCHR | rw-rw-rw-
-        st->st_rdev = intel && StrEq(path,"/dev/dri/renderD129")?DRM_RENDER_RDEV+1:DRM_RENDER_RDEV;
-        st->st_nlink = 1;
-        st->st_blksize = 4096;
-        return true;
-    }
-    if (StrEq(path, "/dev/dri") || (virt && DrmSysIsDir(path)) || (intel && IntelDrmSysIsDir(path)) || brook::NvDrmSysIsDir(path))
+    if (StrEq(path, "/dev/dri") && DrmFirstRenderMinor())
     {
         memset(st, 0, sizeof(*st));
         st->st_mode = 0040755; // S_IFDIR | rwxr-xr-x
@@ -271,21 +260,22 @@ static bool DrmStatFill(const char* path, LinuxStat* st)
         st->st_blksize = 4096;
         return true;
     }
-    const char* drmAttr = virt?DrmSysAttrContent(path):nullptr;
-    if(!drmAttr && intel)drmAttr=IntelDrmSysAttrContent(path);
-    if(!drmAttr)drmAttr=brook::NvDrmSysAttrContent(path);
-    if (drmAttr)
-    {
-        uint64_t len = 0; while (drmAttr[len]) ++len;
-        memset(st, 0, sizeof(*st));
-        st->st_mode = 0100444; // S_IFREG | r--r--r--
-        st->st_nlink = 1;
-        st->st_size = static_cast<int64_t>(len);
-        st->st_blksize = 4096;
+    const auto entry = DrmDiscoveryLookup(path);
+    if (entry.kind == DrmSysKind::Missing) return false;
+    memset(st, 0, sizeof(*st));
+    st->st_nlink = 1;
+    st->st_blksize = 4096;
+    if (entry.kind == DrmSysKind::Attribute) {
+        st->st_mode = 0100444;
+        st->st_size = static_cast<int64_t>(strlen(entry.text));
         st->st_blocks = 1;
-        return true;
+    } else if (entry.kind == DrmSysKind::Link && !follow) {
+        st->st_mode = 0120777;
+        st->st_size = static_cast<int64_t>(strlen(entry.text));
+    } else {
+        st->st_mode = 0040755;
     }
-    return false;
+    return true;
 }
 static bool DrmAccessResult(const char* path,uint8_t mode,bool realIds,int64_t* result)
 {
@@ -363,9 +353,7 @@ static int64_t LstatPathFill(const char* path, LinuxStat* st, int dirfd)
     char resolved[512];bool hasSyntheticName=!at.SyntheticName(path,resolved,sizeof(resolved));
     const char* lookup=hasSyntheticName?resolved:"";
 
-    // GL shim (M0): the synthetic DRM entries are not symlinks, so lstat
-    // returns the same as stat (lets glibc realpath() resolve the device dir).
-    if (DrmStatFill(lookup, st))
+    if (DrmStatFill(lookup, st, false))
         return 0;
 
     VnodeStat vs{};

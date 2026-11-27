@@ -31,9 +31,10 @@ struct AtLookup {
         FdRef ref(ProcessCurrent(),fd);
         if(!ref)return -EBADF;
         if(ref->type==FdType::SyntheticMem && ref->handle==g_drmDriDirTag){
-            const bool intel=brook::BdwIntelUserNodeEnabled() || brook::NvDrmNodeEnabled();
-            if(!GpuAppGet() && !intel)return -ENOTDIR;
-            bool allowed=false;error=VfsCanonicalDrmBrokerAllowed(fs.root,false,&allowed,!GpuAppGet() && intel);
+            const unsigned minor = DrmFirstRenderMinor();
+            if (!minor) return -ENOTDIR;
+            bool allowed = false;
+            error = VfsCanonicalDrmBrokerAllowed(fs.root, false, &allowed, minor);
             if(error)return error;if(!allowed)return -ENOTDIR;
             // Resolve the retained canonical directory in the caller's root;
             // SyntheticName will revalidate its visible identity and broker
@@ -48,26 +49,20 @@ struct AtLookup {
         return VfsPathFromVnode(vnode,&directory);
     }
     int BrokerAllowed(const char* absolute,bool* allowed) const {
-        if(brook::NvDrmNodeEnabled()){
-            const bool node=StrEq(absolute,"/dev/dri/renderD130");
-            const bool sysfs=brook::NvDrmSysIsDir(absolute) || brook::NvDrmSysAttrContent(absolute) ||
-                StrEq(absolute,"/sys/dev/char/226:130/device/subsystem");
-            if(node || sysfs)return VfsCanonicalDrmBrokerAllowed(fs.root,sysfs,allowed,true);
-            if(StrEq(absolute,"/dev/dri") && !GpuAppGet() && !brook::BdwIntelUserNodeEnabled())
-                return VfsCanonicalDrmBrokerAllowed(fs.root,false,allowed,true);
-        }
-        if(brook::BdwIntelUserNodeEnabled()){
-            const bool node=StrEq(absolute,"/dev/dri/renderD129");
-            const bool sysfs=IntelDrmSysIsDir(absolute) || IntelDrmSysAttrContent(absolute) ||
-                StrEq(absolute,"/sys/dev/char/226:129/device/subsystem");
-            if(node || sysfs)return VfsCanonicalDrmBrokerAllowed(fs.root,sysfs,allowed,true);
-            if(StrEq(absolute,"/dev/dri") && !GpuAppGet())return VfsCanonicalDrmBrokerAllowed(fs.root,false,allowed,true);
-        }
-        if(GpuAppGet()) {
-            const bool device=StrEq(absolute,"/dev/dri") || StrEq(absolute,"/dev/dri/renderD128");
-            const bool sysfs=DrmSysIsDir(absolute) || DrmSysAttrContent(absolute) ||
-                StrEq(absolute,"/sys/dev/char/226:128/device/subsystem");
-            if(device || sysfs)return VfsCanonicalDrmBrokerAllowed(fs.root,sysfs,allowed);
+        if (unsigned minor = DrmRenderMinor(absolute))
+            return VfsCanonicalDrmBrokerAllowed(fs.root, false, allowed, minor);
+        if (StrEq(absolute, "/dev/dri"))
+            if (unsigned minor = DrmFirstRenderMinor())
+                return VfsCanonicalDrmBrokerAllowed(fs.root, false, allowed, minor);
+        auto sysfs = DrmDiscoveryLookup(absolute);
+        if (sysfs.kind != DrmSysKind::Missing) {
+            // Retain the canonical char-device broker for legacy and new
+            // sysfs aliases. Also honor mounts covering alternate paths.
+            const bool charPath = !strncmp(absolute, "/sys/dev/char/", 14);
+            unsigned minor = sysfs.minor ? sysfs.minor : DrmFirstRenderMinor();
+            int error = VfsCanonicalDrmBrokerAllowed(fs.root, true, allowed, minor);
+            if (error || !*allowed || charPath) return error;
+            return VfsCanonicalDrmAliasAllowed(fs.root, absolute, allowed);
         }
         return VfsPathBrokerAllowed(fs.root,absolute,allowed);
     }
@@ -75,7 +70,7 @@ struct AtLookup {
     // normal filesystem operations. Reject hidden retained starts: a current
     // global label must not redirect a lower cwd into an overmount.
     int SyntheticName(const char* text,char* out,uint32_t capacity) const {
-        if(drmDirectory && (StrEq(text,"renderD128") || StrEq(text,"renderD129"))){
+        if(drmDirectory && (StrEq(text,"renderD128") || StrEq(text,"renderD129") || StrEq(text,"renderD130"))){
             const char* prefix="/dev/dri/";const uint32_t prefixLen=9,suffixLen=uint32_t(strlen(text));
             if(prefixLen+suffixLen+1>capacity)return -36;
             memcpy(out,prefix,prefixLen);memcpy(out+prefixLen,text,suffixLen+1);

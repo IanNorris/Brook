@@ -530,9 +530,9 @@ int VfsCanonicalDrmAnchorInitialize()
     VfsPathRelease(device.parent);VfsPathRelease(device.object);
     VfsPathRelease(walk.parent);VfsPathRelease(walk.object);VfsPathRelease(root);return error;
 }
-int VfsCanonicalDrmBrokerAllowed(const VfsPath& root,bool sysfs,bool* allowed,bool intel)
+int VfsCanonicalDrmBrokerAllowed(const VfsPath& root,bool sysfs,bool* allowed,unsigned minor)
 {
-    if(!allowed)return -22;
+    if(!allowed || minor<128 || minor>130)return -22;
     *allowed=false;if(!root.object || !root.attachment)return -9;
     FileMutationGuard transaction(false);
     const auto& anchor=sysfs?g_canonicalDrmSysAnchor:g_canonicalDrmDeviceAnchor;
@@ -542,7 +542,9 @@ int VfsCanonicalDrmBrokerAllowed(const VfsPath& root,bool sysfs,bool* allowed,bo
     if(!error && VfsPathSameObject(parent.object,anchor)) {
         // The entire subtree is synthetic. Never activate it through a real
         // child, symlink, reserved mount ancestor or a shadowing attachment.
-        const char* leaf=sysfs?(intel?"226:129":"226:128"):(intel?"renderD129":"renderD128");
+        static const char* const sysNames[] = {"226:128", "226:129", "226:130"};
+        static const char* const devNames[] = {"renderD128", "renderD129", "renderD130"};
+        const char* leaf = (sysfs ? sysNames : devNames)[minor - 128];
         VfsPath reserved{};
         if(VfsReservedVirtualLocked(parent.object,leaf,&reserved))VfsPathRelease(reserved);
         else {
@@ -558,6 +560,53 @@ int VfsCanonicalDrmBrokerAllowed(const VfsPath& root,bool sysfs,bool* allowed,bo
     VfsPathRelease(child.parent);VfsPathRelease(child.object);
     VfsPathRelease(parent.parent);VfsPathRelease(parent.object);
     return error==-2?0:error;
+}
+int VfsCanonicalDrmAliasAllowed(const VfsPath& root,const char* absolute,bool* allowed)
+{
+    if (!allowed || !root.object || !root.attachment) return -22;
+    *allowed = false;
+    FileMutationGuard lookup(false);
+    char prefix[128];
+    const size_t length = StrLen(absolute);
+    if (length < 5 || length >= sizeof(prefix)) return -22;
+    StrCopy(prefix, absolute, sizeof(prefix));
+    size_t component = 1;
+    // The caller supplied an exact name from the DRM catalog. The first
+    // absent component starts the virtual tail. Real mounts and real links
+    // take precedence over the catalog, including within a sandbox.
+    for (size_t end = 1; end <= length; ++end) {
+        if (prefix[end] != '/' && prefix[end]) continue;
+        const char saved = prefix[end];
+        prefix[end] = 0;
+        VfsRetainedProvider provider;
+        RetainedWalkResult<VfsPath> step{};
+        const int error = WalkRetainedPath(root, root, prefix, &step, provider, {false, true});
+        bool colon = false;
+        for (size_t i = component; i < end; ++i) colon |= prefix[i] == ':';
+        prefix[end] = saved;
+        const bool present = step.object.object != nullptr;
+        const bool onRoot = present && step.object.attachment == root.attachment;
+        VnodeStat stat{};
+        auto* object = step.object.object;
+        const bool directory = onRoot && object->ops->stat &&
+            object->ops->stat(object, &stat) == 0 && stat.isDir;
+        VfsPathRelease(step.object);
+        VfsPathRelease(step.parent);
+        if (error) {
+            // FAT has no names containing a colon. This can only be a
+            // catalogued PCI component, not a path supplied to VFS by a user.
+            if (error != -2 && (error != -22 || !colon)) return error;
+            *allowed = true;
+            return 0;
+        }
+        if (!present) {
+            *allowed = true;
+            return 0;
+        }
+        if (!directory || !onRoot) return 0;
+        component = end + 1;
+    }
+    return 0;
 }
 // Kernel compatibility directories (/bin, /usr/bin) are fresh tmpfs mounts,
 // but they must not mask the historical bin-path aliases that applied while

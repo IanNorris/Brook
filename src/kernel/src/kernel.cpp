@@ -1,3 +1,4 @@
+#include "syscall_drm.h"
 #include "hw_inventory.h"
 #include "debug_hardware.h"
 #if defined(BROOK_NV_DISPLAY)
@@ -887,6 +888,7 @@ __attribute__((noreturn)) static void KernelMainBody(brook::BootProtocol* bootPr
     // If found, the drive is mounted at that path automatically.
     // Drives without BROOK.MNT are registered but not auto-mounted.
     brook::PciScanPrint();
+    brook::DrmDiscoveryInitialize();
     // Opt-in read-only inventory before observers or modules touch devices.
     brook::HwInventoryCapture(bootProtocol);
     brook::DellGpuVtdObserveConfigure();

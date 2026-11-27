@@ -68,7 +68,8 @@ int VfsPathBrokerAllowed(const VfsPath&,const char*,bool* allowed) {
     *allowed=true;return 0;
 }
 int VfsCanonicalDeviceAllowed(const VfsPath&,const VfsPath&,const char*,bool*,bool,const char*) { return -ENOENT; }
-int VfsCanonicalDrmBrokerAllowed(const VfsPath&,bool,bool*,bool) { return -ENOENT; }
+int VfsCanonicalDrmAliasAllowed(const VfsPath&,const char*,bool*) { return -ENOENT; }
+int VfsCanonicalDrmBrokerAllowed(const VfsPath&,bool,bool*,unsigned) { return -ENOENT; }
 int VfsPathDeviceActivation(const VfsPath&,const char*) { return harness::g_syntheticPathsOnly?0:-ENOENT; }
 int VfsPathFromVnode(Vnode*,VfsPath*) { return -ENOENT; }
 int VfsPathResolve(const VfsPath&,const VfsPath&,const char*,VfsPath*,bool,bool) { return -ENOENT; }
