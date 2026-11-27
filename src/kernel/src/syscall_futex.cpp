@@ -576,7 +576,7 @@ extern "C" uint32_t FutexDescribeSharedMappings(uint16_t pid, uint64_t incarnati
     return static_cast<uint32_t>(out.p - buffer);
 }
 
-int64_t sys_futex(uint64_t uaddrVal, uint64_t opVal, uint64_t val,
+static int64_t SysFutexImpl(uint64_t uaddrVal, uint64_t opVal, uint64_t val,
                    uint64_t arg4, uint64_t arg5, uint64_t arg6)
 {
     int op = static_cast<int>(opVal) & ~(FUTEX_PRIVATE_FLAG | FUTEX_CLOCK_REALTIME);
@@ -886,7 +886,7 @@ static int FutexWaitvQueueOne(Process* proc, FutexWaiter* node, const FutexWaitv
     return -EAGAIN;
 }
 
-int64_t sys_futex_waitv(uint64_t waitersAddr, uint64_t count, uint64_t flags,
+static int64_t SysFutexWaitvImpl(uint64_t waitersAddr, uint64_t count, uint64_t flags,
                         uint64_t timeoutAddr, uint64_t clockid, uint64_t)
 {
     if (int error = FutexWaitvCheckCall(waitersAddr, count, flags, timeoutAddr, clockid)) return error;
@@ -961,4 +961,36 @@ int64_t sys_futex_waitv(uint64_t waitersAddr, uint64_t count, uint64_t flags,
     return -EINTR;
 }
 
+
+// 28 Nov (BG3 abort "The futex facility returned an unexpected error code"): glibc aborts when
+// a futex call returns anything but success, EAGAIN, EINTR or ETIMEDOUT. Log every other
+// error (rate-limited) with the call's arguments and the current futex word.
+static bool FutexErrorExpected(int64_t r) {
+    return r >= 0 || r == -EAGAIN || r == -EINTR || r == -ETIMEDOUT || (r <= -512 && r >= -516);
+}
+static void FutexLogError(const char* call, int64_t r, uint64_t uaddr, uint64_t op, uint64_t val,
+                          uint64_t a4, uint64_t a5, uint64_t a6) {
+    static uint32_t logged = 0;
+    if (__atomic_fetch_add(&logged, 1, __ATOMIC_RELAXED) >= 200) return;
+    Process* proc = ProcessCurrent();
+    uint32_t word = 0; const bool readable = !(uaddr & 3) && uaddr && CopyFromUser(&word, uaddr, sizeof(word));
+    SerialPrintf("[futexerr] %s err=%ld pid=%u tgid=%u (%s) uaddr=0x%lx op=0x%lx cmd=%lu val=0x%lx a4=0x%lx a5=0x%lx a6=0x%lx word=%s0x%x\n",
+                 call, (long)-r, proc ? unsigned(proc->pid) : 0u, proc ? unsigned(proc->tgid) : 0u, proc ? proc->name : "?",
+                 (unsigned long)uaddr, (unsigned long)op, (unsigned long)(op & 0x7f), (unsigned long)val,
+                 (unsigned long)a4, (unsigned long)a5, (unsigned long)a6, readable ? "" : "?", word);
+}
+int64_t sys_futex(uint64_t uaddrVal, uint64_t opVal, uint64_t val,
+                   uint64_t arg4, uint64_t arg5, uint64_t arg6)
+{
+    const int64_t r = SysFutexImpl(uaddrVal, opVal, val, arg4, arg5, arg6);
+    if (!FutexErrorExpected(r)) FutexLogError("futex", r, uaddrVal, opVal, val, arg4, arg5, arg6);
+    return r;
+}
+int64_t sys_futex_waitv(uint64_t waitersAddr, uint64_t count, uint64_t flags,
+                        uint64_t timeoutAddr, uint64_t clockid, uint64_t arg6)
+{
+    const int64_t r = SysFutexWaitvImpl(waitersAddr, count, flags, timeoutAddr, clockid, arg6);
+    if (!FutexErrorExpected(r)) FutexLogError("futex_waitv", r, 0, flags, count, waitersAddr, timeoutAddr, clockid);
+    return r;
+}
 } // namespace brook
