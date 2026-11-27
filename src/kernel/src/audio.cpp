@@ -134,6 +134,13 @@ bool AudioSetUserOutputControl(uint32_t control,bool explicitUnmute) {
     if((previous&~AudioUserUnmuteBit)!=control)__atomic_add_fetch(&g_userControlSerial,1u,__ATOMIC_RELEASE);
     return true;
 }
+bool AudioRestoreUserOutputControl(uint32_t control) {
+    if(!brook_audio_control_valid(control))return false;
+    // The user's own saved choice: authorized when unmuted, and not a fresh
+    // change (no serial bump, so no feedback cue at session start).
+    __atomic_store_n(&g_outputControl,control|((control&BROOK_AUDIO_MUTED)?0u:AudioUserUnmuteBit),__ATOMIC_RELEASE);
+    return true;
+}
 bool AudioUserUnmuteRequested(){return (AudioOutputControlSnapshot()&AudioUserUnmuteBit)!=0;}
 static SpinLock g_mixerLock;
 static SpinLock g_audioTimingLock;

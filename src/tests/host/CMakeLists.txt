@@ -867,6 +867,8 @@ target_compile_options(test_display_output PRIVATE "-iquote${BROOK_ROOT}/src/ker
 add_host_test(test_desktop_overlay_regions)
 add_host_test(test_desktop_overlay_surfaces)
 add_host_test(test_global_shortcuts)
+add_host_test(test_audio_settings)
+target_compile_options(test_audio_settings PRIVATE "-iquote${BROOK_ROOT}/src/kernel/src")
 target_compile_options(test_global_shortcuts PRIVATE "-iquote${BROOK_ROOT}/src/kernel/src")
 
 add_host_test(test_synaptics_touchpad)

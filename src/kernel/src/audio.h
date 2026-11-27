@@ -109,10 +109,15 @@ bool     AudioSetOutputControl(uint32_t control);
 // volume. The table must outlive its registration.
 void     AudioSetHardwareVolumeResidual(const uint16_t* q15ByPercent);
 const uint16_t* AudioHardwareVolumeResidual();
-// User-facing control entry point; internal settings restoration must use the
-// ordinary setter so it cannot authorize an initially muted hardware output.
+// User-facing control entry point. Boot defaults and markers use the ordinary
+// setter, which never authorizes an initially muted hardware output; only the
+// user (live, or their saved session state below) can.
 bool     AudioSetUserOutputControl(uint32_t control,bool explicitUnmute=false);
 bool     AudioUserUnmuteRequested();
+// Session start: apply the user's saved level and mute. An unmuted saved
+// state carries the user's authorization (as an explicit unmute would); it
+// does not count as a user change for feedback sounds.
+bool     AudioRestoreUserOutputControl(uint32_t control);
 // Increments on every user-originated level/mute change (feedback sounds).
 uint32_t AudioUserOutputControlSerial();
 // One atomic snapshot: control in low bits, explicit user authorization bit.
