@@ -272,6 +272,23 @@ static VkResult VKAPI_CALL t_SurfCaps(VkPhysicalDevice p, VkSurfaceKHR s, VkSurf
     return r;
 }
 static VkResult VKAPI_CALL t_DevGroupPresent(VkPhysicalDevice p, VkSurfaceKHR s, uint32_t* n, VkRect2D* rc) { return t_PresentRects(p, s, n, rc); }
+// Memory placement: the device's memory types/heaps at vkCreateDevice, and per-type totals of the
+// app's vkAllocateMemory (first 40 allocations, then a summary every 256).
+static PFN_vkAllocateMemory g_next_alloc; static VkPhysicalDeviceMemoryProperties g_mem;
+static uint64_t g_type_bytes[VK_MAX_MEMORY_TYPES], g_type_count[VK_MAX_MEMORY_TYPES]; static uint64_t g_allocs;
+static VkResult VKAPI_CALL t_AllocateMemory(VkDevice d, const VkMemoryAllocateInfo* ai, const VkAllocationCallbacks* a, VkDeviceMemory* m) {
+    VkResult r = g_next_alloc(d, ai, a, m);
+    pthread_mutex_lock(&g_mu);
+    const uint32_t t = ai->memoryTypeIndex < VK_MAX_MEMORY_TYPES ? ai->memoryTypeIndex : 0;
+    if (r == VK_SUCCESS) { g_type_bytes[t] += ai->allocationSize; g_type_count[t]++; }
+    const uint64_t n = ++g_allocs;
+    pthread_mutex_unlock(&g_mu);
+    if (n <= 40 || r != VK_SUCCESS) L("vkAllocateMemory type=%u flags=0x%x size=%llu -> %d", t, g_mem.memoryTypes[t].propertyFlags, (unsigned long long)ai->allocationSize, r);
+    if (n % 256 == 0) for (uint32_t i = 0; i < g_mem.memoryTypeCount; ++i) if (g_type_count[i])
+        L("ALLOC-SUMMARY after %llu: type %u flags=0x%x heap %u: %llu allocs, %llu MiB", (unsigned long long)n, i, g_mem.memoryTypes[i].propertyFlags,
+          g_mem.memoryTypes[i].heapIndex, (unsigned long long)g_type_count[i], (unsigned long long)(g_type_bytes[i] >> 20));
+    return r;
+}
 static VkResult VKAPI_CALL t_CreateDevice(VkPhysicalDevice p, const VkDeviceCreateInfo* ci, const VkAllocationCallbacks* a, VkDevice* d) {
     VkLayerDeviceCreateInfo* li = (VkLayerDeviceCreateInfo*)ci->pNext;
     while (li && !(li->sType == VK_STRUCTURE_TYPE_LOADER_DEVICE_CREATE_INFO && li->function == VK_LAYER_LINK_INFO))
@@ -285,6 +302,12 @@ static VkResult VKAPI_CALL t_CreateDevice(VkPhysicalDevice p, const VkDeviceCrea
     L("vkCreateDevice allocator=%p", (const void*)a);
     VkResult r = create(p, ci, a, d);
     L("vkCreateDevice -> %d", r);
+    if (r == VK_SUCCESS) {
+        NEXT(vkGetPhysicalDeviceMemoryProperties)(p, &g_mem);
+        for (uint32_t i = 0; i < g_mem.memoryHeapCount; ++i) L("  heap %u size %llu MiB flags 0x%x", i, (unsigned long long)(g_mem.memoryHeaps[i].size >> 20), g_mem.memoryHeaps[i].flags);
+        for (uint32_t i = 0; i < g_mem.memoryTypeCount; ++i) L("  type %u heap %u flags 0x%x", i, g_mem.memoryTypes[i].heapIndex, g_mem.memoryTypes[i].propertyFlags);
+        g_next_alloc = (PFN_vkAllocateMemory)g_next_gdpa(*d, "vkAllocateMemory");
+    }
     return r;
 }
 
@@ -300,16 +323,20 @@ static PFN_vkVoidFunction Intercept(const char* n) {
 #undef I
     return NULL;
 }
+EXPORT VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL brook_vktrace_GetDeviceProcAddr(VkDevice d, const char* n);
 EXPORT VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL brook_vktrace_GetInstanceProcAddr(VkInstance i, const char* n) {
     static char seen[256][64]; static int ns;
     int known = 0; for (int k = 0; k < ns; ++k) if (!strcmp(seen[k], n)) { known = 1; break; }
     if (!known && ns < 256) { strncpy(seen[ns++], n, 63); L("GIPA %s", n); }
     PFN_vkVoidFunction f = Intercept(n);
     if (f) return f;
+    if (!strcmp(n, "vkAllocateMemory") && g_next_alloc) return (PFN_vkVoidFunction)t_AllocateMemory;
+    if (!strcmp(n, "vkGetDeviceProcAddr")) return (PFN_vkVoidFunction)brook_vktrace_GetDeviceProcAddr;
     if (!g_next_gipa) return NULL;
     return g_next_gipa(i ? i : g_inst, n);
 }
 EXPORT VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL brook_vktrace_GetDeviceProcAddr(VkDevice d, const char* n) {
+    if (!strcmp(n, "vkAllocateMemory") && g_next_alloc) return (PFN_vkVoidFunction)t_AllocateMemory;
     return g_next_gdpa ? g_next_gdpa(d, n) : NULL;
 }
 EXPORT VKAPI_ATTR VkResult VKAPI_CALL brook_vktrace_Negotiate(VkNegotiateLayerInterface* v) {
