@@ -144,7 +144,7 @@ MappingFaultResult ResolveMappingFaultForSpace(Process* actor,AddressSpaceState*
     const uint32_t access=(error&2)?2u:((error&16)?4u:1u);
     for(uint32_t attempt=0;!retryBudget || attempt<retryBudget;++attempt) {
         MappingTransaction operation(actor,space);
-        if(!operation.LockFaultRange(page))return MappingFaultResult::Unhandled;MappingFaultSnapshot snapshot{};
+        if(!operation.LockFaultRange(page,true))return MappingFaultResult::Unhandled;MappingFaultSnapshot snapshot{};
         if (!operation.CaptureRange(page,access,snapshot)) return MappingFaultResult::Unhandled;
         if(snapshot.range.backing && snapshot.range.backing->file && snapshot.range.backing->file->mappingError)
             return MappingFaultResult::IoError;
@@ -241,7 +241,7 @@ MappingFaultResult ResolveMappingFaultForSpace(Process* actor,AddressSpaceState*
             }
         } else if (!operation.PrepareZeroed(MemTag::User,operation.Space()->allocationPid)) return MappingFaultResult::Unhandled;
         if (!MappingFaultTestBarrier(operation.Space(),page,2)) return MappingFaultResult::Unhandled;
-        if(!operation.LockFaultRange(page))return MappingFaultResult::OutOfMemory;
+        if(!operation.LockFaultRange(page,true))return MappingFaultResult::OutOfMemory;
         if (!operation.ValidateRange(snapshot,page,access)) continue;
         // EOF/IO observations are only authoritative for this same VMA and file
         // generation. A remap, protection change or resize retries preparation.

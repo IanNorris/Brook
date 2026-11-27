@@ -3,7 +3,7 @@
 #include <stdint.h>
 #include "address.h"
 #include "spinlock.h"
-#include "sync/kmutex.h"
+#include "sync/krwlock.h"
 #include "paging_admission.h"
 #include "user_access_ranges.h"
 
@@ -21,7 +21,7 @@ struct AddressSpaceState {
     bool dumpable = true; // read and written atomically, shared by CLONE_VM threads
 
     uint64_t generation;
-    KMutex mutation;
+    KRwLock mutation;
     PageTable pageTable;
     uint16_t allocationPid;
     bool kernel;

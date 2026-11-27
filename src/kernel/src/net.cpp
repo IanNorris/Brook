@@ -5782,7 +5782,7 @@ static void DebugMemoryCensus()
         constexpr unsigned kinds=static_cast<unsigned>(MappingKind::Heap)+1;
         struct Category { uint64_t virtualPages=0,ramPages=0,ranges=0;VmmRangeStats pages; } categories[kinds]{};
         uint64_t generation=0;bool valid=true;
-        KMutexLock(&space->mutation);
+        KRwLockWriteLock(&space->mutation);
         generation=space->generation;
         for(auto* node=space->ranges.head;node;node=node->next) {
             const auto& range=node->range;const unsigned index=static_cast<unsigned>(range.kind);
@@ -5801,7 +5801,7 @@ static void DebugMemoryCensus()
             total.proportionalUnits+=pages.proportionalUnits;
             total.tableEntriesVisited+=pages.tableEntriesVisited;total.lockBatches+=pages.lockBatches;
         }
-        KMutexUnlock(&space->mutation);
+        KRwLockWriteUnlock(&space->mutation);
         pin.release(); // backpressured output must not pin a large exiting AS
         // Never format or send while holding AS/PT/registry locks.
         if(!valid) {

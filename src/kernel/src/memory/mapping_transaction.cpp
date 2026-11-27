@@ -23,7 +23,8 @@ MappingTransaction::MappingTransaction(Process* actor, AddressSpaceState* space,
 }
 MappingTransaction::~MappingTransaction() {
     Unlock();
-    if (shootdown_) TlbShootdownFull(space_->pageTable.pml4.raw(), space_->tlbCpuMask);
+    if (shootdown_) TlbShootdownUser(space_->pageTable.pml4.raw(),shootdownAddress_,
+        __atomic_load_n(&space_->tlbCpuMask,__ATOMIC_ACQUIRE));
     for (uint64_t i = 0; i < retiredCount_; ++i)
         if (retired_[i].managed) PmmUnrefPage(VmmLeafPhysical(retired_[i].raw));
     for (uint64_t i = 0; i < backingCount_; ++i)
@@ -103,11 +104,24 @@ bool MappingTransaction::LockRemoval(uint64_t begin,uint64_t end) {
     if(!acquired)return false;
     locked_=true;++lockEpoch_;return true;
 }
-bool MappingTransaction::LockFaultRange(uint64_t address) {
+bool MappingTransaction::LockSingleRemoval(uint64_t begin,uint64_t end) {
+    if(locked_ || faultScoped_ || incoming_ || onlyBacking_)
+        KernelPanic("mapping: invalid single-range removal lock");
+    if(!fileGates_.LockAddress(space_,begin))return false;
+    auto* node=MappingRangeFirstEndingAfter(space_->ranges,begin);
+    if(node && node->range.begin<end && node->range.begin>begin) {
+        fileGates_.Unlock();return false;
+    }
+    if(node && node->range.begin<=begin && node->next && node->next->range.begin<end) {
+        fileGates_.Unlock();return false;
+    }
+    locked_=true;++lockEpoch_;return true;
+}
+bool MappingTransaction::LockFaultRange(uint64_t address,bool shared) {
     if (locked_ || incoming_ || onlyBacking_ || anonymousScoped_)
         KernelPanic("mapping: invalid fault range lock");
-    faultScoped_ = true;
-    if (!fileGates_.LockAddress(space_,address)) return false;
+    faultScoped_ = true;sharedFault_=shared;
+    if (!fileGates_.LockAddress(space_,address,shared)) return false;
     locked_ = true; ++lockEpoch_;
     const auto* range = MappingRangeFind(space_->ranges,address);
     faultBegin_ = range ? range->begin : 0;
@@ -129,9 +143,9 @@ void MappingTransaction::Unlock() {
     if (locked_) { locked_ = false; fileGates_.Unlock(); }
 }
 void MappingTransaction::Changed(bool requiresShootdown) {
-    if (!locked_) KernelPanic("mapping: change without mutation lock");
+    if (!locked_ || sharedFault_) KernelPanic("mapping: change without exclusive mutation lock");
     if (!++space_->generation) KernelPanic("mapping: generation exhausted");
-    shootdown_ |= requiresShootdown;
+    if(requiresShootdown) { shootdown_=true;shootdownAddress_=0; }
 }
 bool MappingTransaction::Borrowed(VirtualAddress address, uint64_t) const {
     if (const auto* range = MappingRangeFind(space_->ranges,address.raw()))
@@ -201,7 +215,7 @@ void MappingTransaction::RollbackPublished() {
 }
 bool MappingTransaction::RetireBacking(void* backing, void (*release)(void*)) {
     if (!HoldBacking(backing,release)) return false;
-    shootdown_ = true;
+    shootdown_ = true;shootdownAddress_=0;
     return true;
 }
 bool MappingTransaction::HoldBacking(void* backing, void (*release)(void*)) {
@@ -210,11 +224,11 @@ bool MappingTransaction::HoldBacking(void* backing, void (*release)(void*)) {
 }
 bool MappingTransaction::RetireFrame(PhysicalAddress physical) {
     if (!locked_ || !physical || retiredCount_ == retiredCapacity_) return false;
-    retired_[retiredCount_++] = {physical.raw(),true}; shootdown_ = true; return true;
+    retired_[retiredCount_++] = {physical.raw(),true}; shootdown_ = true;shootdownAddress_=0; return true;
 }
 void MappingTransaction::RequireShootdown() {
     if (!locked_) KernelPanic("mapping: shootdown requested without lock");
-    shootdown_ = true;
+    shootdown_ = true;shootdownAddress_=0;
 }
 bool MappingTransaction::PrepareRanges(uint64_t nodes) {
     if (locked_) KernelPanic("mapping: range preparation under lock");
@@ -233,11 +247,15 @@ bool MappingTransaction::ReplaceMapping(uint64_t begin, uint64_t end, const Mapp
     if(!pageableRetirementPrepared && !MappingRangeRemovalAllowed(space_->ranges,begin,end))return false;
     if (!ranges_.CanReplace(space_->ranges,begin,end,replacement)) return false;
     uint64_t detached = 0;
+    const bool alreadyPending=shootdown_;
     if (!VmmDetachRange(space_->pageTable,begin,end,retiredCapacity_-retiredCount_,
                          CaptureDetachedLeaf,this,&detached)) return false;
+    const uint64_t singlePage=detached==1 && !alreadyPending ? shootdownAddress_ : 0;
     if (!ranges_.Replace(space_->ranges,begin,end,replacement))
         KernelPanic("mapping: range preflight changed under lock");
-    Changed(detached != 0); return true;
+    Changed(detached != 0);
+    if(detached)shootdownAddress_=singlePage;
+    return true;
 }
 bool MappingTransaction::CanReplaceRange(uint64_t begin, uint64_t end, const MappingRange* replacement,bool pageableRetirementPrepared) const {
     if (!locked_) KernelPanic("mapping: range preflight without lock");
@@ -247,6 +265,7 @@ bool MappingTransaction::CanReplaceRange(uint64_t begin, uint64_t end, const Map
 void MappingTransaction::CaptureDetachedLeaf(VirtualAddress address, VmmOwnedLeaf leaf, void* context) {
     auto* operation = static_cast<MappingTransaction*>(context);
     operation->retired_[operation->retiredCount_++] = {leaf.raw,!operation->Borrowed(address,leaf.raw)};
+    operation->shootdownAddress_=address.raw();
 }
 bool MappingTransaction::RangeLeafCount(uint64_t begin, uint64_t end, uint64_t& count) const {
     if (!locked_) KernelPanic("mapping: range count without lock");
@@ -462,10 +481,10 @@ void FileMappingInvalidation::Acknowledge() {
 }
 void FileMappingInvalidation::LockTargetFileAlreadyHeld() {
     if (locked_) KernelPanic("mapping: recursive target AS lock");
-    RequireTargetGate();KMutexLock(&space_->mutation);locked_=true;
+    RequireTargetGate();KRwLockWriteLock(&space_->mutation);locked_=true;
 }
 void FileMappingInvalidation::Unlock() {
-    if (locked_) { locked_=false;KMutexUnlock(&space_->mutation); }
+    if (locked_) { locked_=false;KRwLockWriteUnlock(&space_->mutation); }
 }
 static bool FileInterval(const MappingRange& range,FileObject* file,uint64_t begin,uint64_t end,
                          uint64_t& virtualBegin,uint64_t& virtualEnd) {

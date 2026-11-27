@@ -8,6 +8,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
+#include <shared_mutex>
 #include <thread>
 #include <memory>
 #include <unordered_map>
@@ -56,6 +57,12 @@ std::mutex& hostMutex(KMutex* mutex) {
     CHECK(mutexRegistry.count(mutex));return *mutexRegistry.at(mutex);
 }
 
+std::unordered_map<KRwLock*,std::unique_ptr<std::shared_mutex>> rwRegistry;
+std::shared_mutex& hostMutex(KRwLock* mutex) {
+    std::lock_guard<std::mutex> guard(mutexRegistryGuard);
+    CHECK(rwRegistry.count(mutex));return *rwRegistry.at(mutex);
+}
+
 size_t indexOf(PhysicalAddress p) {
     auto base=reinterpret_cast<uint64_t>(frames);
     CHECK(p.raw()>=base && p.raw()<base+sizeof(frames));
@@ -81,7 +88,7 @@ struct Gate {
 };
 // Test-only pause before the CoW slow path acquires a file gate. The reader
 // thread opts in; mutation performed by the main thread is never intercepted.
-KMutex* pageAccessPauseMutex=nullptr;
+const void* pageAccessPauseMutex=nullptr;
 Gate* pageAccessPause=nullptr;
 thread_local bool pageAccessPauseOnce=false;
 thread_local unsigned pageAccessPauseSkip=0;
@@ -150,6 +157,21 @@ void KMutexLock(KMutex* mutex) {
     hostMutex(mutex).lock();
 }
 void KMutexUnlock(KMutex* mutex) { hostMutex(mutex).unlock(); }
+void KRwLockInit(KRwLock* lock) {
+    *lock={};
+    std::lock_guard<std::mutex> guard(mutexRegistryGuard);
+    rwRegistry[lock]=std::make_unique<std::shared_mutex>();
+}
+void KRwLockReadLock(KRwLock* lock) { hostMutex(lock).lock_shared(); }
+void KRwLockReadUnlock(KRwLock* lock) { hostMutex(lock).unlock_shared(); }
+void KRwLockWriteLock(KRwLock* lock) {
+    if(pageAccessPauseOnce && lock==pageAccessPauseMutex) {
+        if(pageAccessPauseSkip)--pageAccessPauseSkip;
+        else {pageAccessPauseOnce=false;pageAccessPause->park();}
+    }
+    hostMutex(lock).lock();
+}
+void KRwLockWriteUnlock(KRwLock* lock) { hostMutex(lock).unlock(); }
 bool KvmClockReadStableNs(uint64_t* result) {
     *result=std::chrono::duration_cast<std::chrono::nanoseconds>(
         std::chrono::steady_clock::now().time_since_epoch()).count();return true;
@@ -185,6 +207,11 @@ void CompositorReleaseAddressSpaceBuffers(AddressSpaceState* space) {
 void TlbShootdownFull(uint64_t,uint64_t) {
     if(pendingAcknowledgement)pendingAcknowledgement->park();
     if(auto* windows=copyWindows.load())windows->acknowledge();
+}
+static std::atomic<uint64_t> userShootdownAddress{0};
+void TlbShootdownUser(uint64_t cr3,uint64_t address,uint64_t mask) {
+    userShootdownAddress=address;
+    TlbShootdownFull(cr3,mask);
 }
 void MemFdHandleUnref(void* handle) { ++droppedMemfds;PmmFreePage(static_cast<BorrowedBacking*>(handle)->page); }
 void VfsFileMapUnpin(Vnode*) { ++unpinnedVnodes; }
@@ -1727,6 +1754,51 @@ static void addressFileGateScope() {
     VmmDestroyUserPageTable(root);VmmHostSetKernelRoot({});empty();CHECK(heapAllocations==0);
     std::puts("ADDRESS FILE GATE PASS target/anonymous/hole/no-allocation/unrelated-held/replacement-retry/pins");
 }
+static void sharedFaultPublicationAndUnmap() {
+    auto root=table();VmmHostSetKernelRoot(root);
+    auto* space=AddressSpaceCreate(49);CHECK(space);
+    Process actor{},peer{};actor.addressSpace=peer.addressSpace=space;
+    unsigned released=0;
+    auto* backing=MappingBackingCreate(&released,rangeBackingReleased);CHECK(backing);
+    {
+        MappingTransaction operation(&actor,space,backing);
+        CHECK(operation.PrepareRanges(1)&&operation.Lock());
+        CHECK(operation.InsertRange(rangeRecord(va.raw(),va.raw()+3*pageSize,backing)));
+    }
+    MappingBackingUnref(backing);
+    userShootdownAddress=~uint64_t{0};
+    {
+        MappingTransaction first(&actor,space);
+        CHECK(first.Prepare(0,1)&&first.PrepareZeroed(MemTag::User,49));
+        CHECK(first.LockFaultRange(va.raw(),true));
+        Gate secondPublished;
+        std::thread reader([&] {
+            MappingTransaction second(&peer,space);
+            CHECK(second.Prepare(0,1)&&second.PrepareZeroed(MemTag::User,49));
+            CHECK(second.LockFaultRange(va.raw()+pageSize,true));
+            MappingFaultSnapshot snapshot{};
+            CHECK(second.CaptureRange(va.raw()+pageSize,1,snapshot));
+            CHECK(second.PublishFault(snapshot,0,va+pageSize,1,true)==MappingFaultCommit::Mapped);
+            secondPublished.park();
+        });
+        secondPublished.wait(1);
+        std::thread writer([&] { CHECK(!hostMutex(&space->mutation).try_lock()); });
+        writer.join();
+        MappingFaultSnapshot snapshot{};
+        CHECK(first.CaptureRange(va.raw(),1,snapshot));
+        CHECK(first.PublishFault(snapshot,0,va,1,true)==MappingFaultCommit::Mapped);
+        secondPublished.release();reader.join();
+    }
+    CHECK(UserMappingRemove(&actor,space,va.raw()+2*pageSize,pageSize)==0);
+    CHECK(userShootdownAddress==~uint64_t{0});
+    CHECK(UserMappingRemove(&actor,space,va.raw(),pageSize)==0);
+    CHECK(userShootdownAddress==va.raw());
+    CHECK(UserMappingRemove(&actor,space,va.raw()+pageSize,pageSize)==0);
+    CHECK(userShootdownAddress==va.raw()+pageSize && released==1);
+    AddressSpaceUnref(space);CHECK(ProcessCleanupStep());
+    VmmDestroyUserPageTable(root);VmmHostSetKernelRoot({});empty();CHECK(heapAllocations==0);
+    std::puts("SHARED FAULT AND UNMAP PASS concurrent publication/writer exclusion/no-leaf/single-leaf");
+}
 static void targetFileInvalidation() {
     auto root=table();VmmHostSetKernelRoot(root);AddressSpaceKernelInit();
     auto* space=AddressSpaceCreate(45);Process actor{};actor.addressSpace=space;
@@ -2165,7 +2237,7 @@ static void pageAccessWithoutUnrelatedGate() {
     // Force a genuine private CoW candidate, then change its permissions in
     // the gap before target-scope acquisition. The slow path must recheck and
     // deny the write, without allocating/copying a replacement physical page.
-    KMutexLock(&space->mutation);cow(space->pageTable);KMutexUnlock(&space->mutation);
+    KRwLockWriteLock(&space->mutation);cow(space->pageTable);KRwLockWriteUnlock(&space->mutation);
     PmmRefPage(physical); // external pin forces copy if stale CoW were attempted
     Gate beforeFullGate;pageAccessPauseMutex=&space->mutation;pageAccessPause=&beforeFullGate;
     UserPageAccess result=UserPageAccess::Ready;
@@ -2225,7 +2297,7 @@ static void pageAccessFastPath() {
         CHECK(VmmReadLeaf(space->pageTable,VirtualAddress(base+pageSize))&VMM_WRITABLE);
     }
     // Hold the mutation lock as a long munmap/fault would.
-    KMutexLock(&space->mutation);
+    KRwLockWriteLock(&space->mutation);
     std::atomic<unsigned> fastDone{0};std::atomic<bool> slowDone{false};
     UserPageAccess fast[3]{},slow[4]{};
     std::thread fastReader([&]{
@@ -2249,13 +2321,13 @@ static void pageAccessFastPath() {
     const bool fastWhileHeld=fastDone.load();
     std::this_thread::sleep_for(std::chrono::milliseconds(50));
     const bool slowWhileHeld=slowDone.load();
-    KMutexUnlock(&space->mutation);fastReader.join();slowReader.join();
+    KRwLockWriteUnlock(&space->mutation);fastReader.join();slowReader.join();
     CHECK(fastWhileHeld&&!slowWhileHeld);
     CHECK(fast[0]==UserPageAccess::Ready&&fast[1]==UserPageAccess::Ready&&fast[2]==UserPageAccess::Ready);
     CHECK(slow[0]==UserPageAccess::Denied&&slow[1]==UserPageAccess::Denied); // unmapped, read-only write
     CHECK(slow[2]==UserPageAccess::Denied&&slow[3]==UserPageAccess::Denied);
     // CoW write cannot use the fast path: it waits, then resolves under lock.
-    KMutexLock(&space->mutation);
+    KRwLockWriteLock(&space->mutation);
     std::atomic<bool> cowDone{false};UserPageAccess cowResult=UserPageAccess::Denied;
     std::thread cowWriter([&]{
         Process writer{};writer.addressSpace=space;
@@ -2263,7 +2335,7 @@ static void pageAccessFastPath() {
     });
     std::this_thread::sleep_for(std::chrono::milliseconds(50));
     const bool cowWhileHeld=cowDone.load();
-    KMutexUnlock(&space->mutation);cowWriter.join();
+    KRwLockWriteUnlock(&space->mutation);cowWriter.join();
     CHECK(!cowWhileHeld&&cowResult==UserPageAccess::Ready);
     CHECK(VmmReadLeaf(space->pageTable,VirtualAddress(base+5*pageSize))&VMM_WRITABLE);
     AddressSpaceUnref(child);CHECK(ProcessCleanupStep());
@@ -2560,9 +2632,10 @@ int sharedFileWrite(Vnode* vnode,const void* input,uint64_t length,uint64_t* off
 int sharedFileSync(Vnode* vnode) {
     auto* b=static_cast<SharedFileBackend*>(vnode->priv);++b->syncs;
     // Backend I/O must run after both AS and file gates have been released.
-    for(auto* mutex:{&b->file.gate,&b->actor->addressSpace->mutation}) {
-        CHECK(hostMutex(mutex).try_lock());hostMutex(mutex).unlock();
-    }
+    auto& inodeLock=hostMutex(&b->file.gate);
+    auto& spaceLock=hostMutex(&b->actor->addressSpace->mutation);
+    CHECK(inodeLock.try_lock());inodeLock.unlock();
+    CHECK(spaceLock.try_lock());spaceLock.unlock();
     if(b->unmapOnSync) {
         b->unmapOnSync=false;
         CHECK(UserMappingRemove(b->actor,b->actor->addressSpace,va.raw(),4*pageSize)==0);
@@ -3211,7 +3284,7 @@ int main(int argc,char** argv) {
     cowRetirement(false);for(unsigned i=0;i<32;++i)cowRetirement(true);
     addressSpaceLifetime();consumingWaitCleanup();mappingTransactions();rangeTableEdits();rangeLookupCache();rangeSnapshotRetirement();rangeLeafOwnership();
     liveMappingClone();forkAdvice();secretMappingLifecycle();sharedMappingClone();borrowedDeviceCachePolicies();failedCloneAcknowledgement();sparseLiveRemap();preparedThreadStack();graphicsBufferMappings();
-    fileMappingRegistrations();fileMappingGateOom();addressFileGateScope();targetFileInvalidation();targetPrivateRestore();privateRestoreObservedEof();
+    fileMappingRegistrations();fileMappingGateOom();addressFileGateScope();sharedFaultPublicationAndUnmap();targetFileInvalidation();targetPrivateRestore();privateRestoreObservedEof();
     targetQuarantineRecovery();pageAccessWithoutUnrelatedGate();pageAccessFastPath();
     anonymousIntervalIsolation();anonymousDiscard();memoryCensus();sharedFilePublicationAndSync();exactAddressNoReplace();
     const auto cleanup=ProcessGetCleanupStatus();

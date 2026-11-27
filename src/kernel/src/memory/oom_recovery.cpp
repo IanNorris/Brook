@@ -73,7 +73,7 @@ bool Score(AddressSpaceState* space,uint64_t deadline,uint64_t* pages) {
     for(unsigned batch=0;batch<4096;++batch) {
         bool locked=false;
         for(unsigned attempt=0;attempt<8 && ApicTickCount()<deadline;++attempt) {
-            if(KMutexTryLock(&space->mutation)){locked=true;break;}
+            if(KRwLockTryWriteLock(&space->mutation)){locked=true;break;}
             SchedulerSleepMs(1);
         }
         if(!locked)return false;
@@ -88,13 +88,13 @@ bool Score(AddressSpaceState* space,uint64_t deadline,uint64_t* pages) {
             cursor=candidate.end;
         }
         if(!range) {
-            KMutexUnlock(&space->mutation);
+            KRwLockWriteUnlock(&space->mutation);
             return visited<4096;
         }
         const uint64_t begin=range->begin>cursor?range->begin:cursor,end=range->end;
         VmmRangeStats stats{};uint64_t next=begin;
         const bool valid=VmmMeasureRangeStep(space->pageTable,begin,end,true,&stats,&next);
-        KMutexUnlock(&space->mutation);
+        KRwLockWriteUnlock(&space->mutation);
         if(!valid)return false;
         *pages+=stats.exclusiveManagedPages;cursor=next;
         SchedulerSleepMs(1);
