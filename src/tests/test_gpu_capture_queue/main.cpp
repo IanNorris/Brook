@@ -44,6 +44,11 @@ void CheckOverlayAt(uint64_t now, int32_t mx, int32_t my) {
 }
 }
 namespace brook {
+AgentStatusView AgentStatusSnapshot() { return {}; }
+bool WmAgentStatusRect(const AgentStatusView&, uint32_t, uint32_t, int32_t*, int32_t*, uint32_t*, uint32_t*) { return false; }
+int WmAgentStatusButton(const AgentStatusView&, uint32_t, uint32_t, int32_t, int32_t) { return -1; }
+void WmDrawAgentStatus(const AgentStatusView&, uint32_t*, uint32_t, uint32_t, uint32_t, int32_t, int32_t) {}
+const DesktopMetrics& WmDesktopMetrics() { static const DesktopMetrics metrics{}; return metrics; }
 const FontAtlas g_fontAtlas{lettering, 1, 1, letters, 1, 'I', 1, 0, 1};
 const FontAtlas& DesktopFontForScale(uint32_t) {
     static const FontAtlas font{lettering, 1, 1, letters, 1, 'I', 1, 0, 1};

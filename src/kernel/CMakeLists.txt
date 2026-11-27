@@ -337,6 +337,7 @@ add_executable(kernel
     src/compositor.cpp
     src/compositor_scene.cpp
     src/window.cpp
+    src/agent_status.cpp
     src/desktop_disk_popup.cpp
     src/desktop_stats_popup.cpp
     src/desktop_task_manager.cpp

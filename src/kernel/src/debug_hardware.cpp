@@ -1,4 +1,5 @@
 #include "debug_hardware.h"
+#include "agent_status.h"
 #include "debug_epoch.h"
 #include "debug_bridge_v3.h"
 #include "debug_overlay.h"
@@ -926,7 +927,7 @@ bool DebugHardwareHandleCommand(const char* command,uint32_t length){
         char boot[33];DebugEpochCopy(boot);
         Reply r;r.text("{\"hardware_api\":1,\"boot_guard\":true,\"logs_api\":1,\"boot_id\":");r.quoted(boot);
 #if defined(BROOK_BRIDGE_V3)
-        r.text(",\"auth_version\":3,\"auth_suite\":1,\"auth_ready\":");
+        r.text(",\"auth_version\":3,\"auth_suite\":1,\"agent_status_api\":1,\"auth_ready\":");
         r.text(DebugBridgeV3Available()?"true":"false");
         r.text(",");r.field("operator_keys",DebugBridgeV3OperatorKeyCount());
         if(DebugChannelReplyAuthenticated()) {
@@ -2322,6 +2323,36 @@ bool DebugHardwareHandleCommand(const char* command,uint32_t length){
 #endif
         return true;
     }
+#ifndef BROOK_HOST_TEST
+    if (Prefix(command, AgentStatusPrefix)) {
+#if defined(BROOK_BRIDGE_V3)
+        if (!DebugChannelReplyAuthenticated()) {
+            DebugChannelSend("{\"agent_status_error\":\"Authenticated operator required\"}\n");
+            return true;
+        }
+        AgentStatusCommand request{};
+        AgentStatusView view{};
+        if (!ParseAgentStatus(command + sizeof(AgentStatusPrefix) - 1, request)) {
+            DebugChannelSend("{\"agent_status_error\":\"Invalid operation or argument\"}\n");
+            return true;
+        }
+        const int error = AgentStatusApply(request, &view);
+        Reply reply;
+        reply.text("{\"agent_status_api\":1,\"id\":"); reply.quoted(request.id);
+        reply.text(",\"errno\":"); reply.number(uint64_t(-error));
+        if (!error) {
+            reply.text(",\"active\":"); reply.text(view.active ? "true" : "false");
+            reply.text(",\"visible\":"); reply.text(view.visible ? "true" : "false");
+            reply.text(",\"prompt_id\":"); reply.number(view.promptId);
+            reply.text(",\"result\":"); reply.quoted(AgentResultName(view.result));
+        }
+        reply.text("}\n"); reply.send();
+#else
+        DebugChannelSend("{\"agent_status_error\":\"Authenticated operator required\"}\n");
+#endif
+        return true;
+    }
+#endif
     constexpr char powerPrefix[]="bridge hardware power ";
     if(Prefix(command,powerPrefix)){
         const char* p=command+sizeof(powerPrefix)-1;char id[33]{},boot[33]{},verb[24]{};

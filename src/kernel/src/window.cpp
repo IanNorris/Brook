@@ -24,6 +24,7 @@
 #include "taskbar_volume.h"
 #include "volume_feedback.h"
 #include "debug_hardware.h"
+#include "agent_status.h"
 #include "device.h"
 #include "virtio_blk.h"
 #include "storage_io_stats.h"
@@ -2980,6 +2981,125 @@ DesktopRect RestartPopupRect(uint32_t sw,uint32_t sh,const ShutdownRestartStatus
 }
 }
 
+namespace {
+DesktopRect AgentPanelRect(const ChromeStyle& style, const AgentStatusView& view, uint32_t sw, uint32_t sh) {
+    const auto& metrics = *style.metrics;
+    const int margin = metrics.pixels(12);
+    const int width = int(sw) - 2 * margin < metrics.pixels(412) ? int(sw) - 2 * margin : metrics.pixels(412);
+    const bool prompt = view.result == AgentResult::Waiting;
+    const int height = metrics.pixels(!view.active ? 38 : prompt ? 172 : 116);
+    if (!view.visible || width < metrics.pixels(200) || int(sh) < height + 2 * margin) return {};
+    return {int(sw) - width - margin, margin, width, height};
+}
+
+DesktopRect AgentButtonRect(const ChromeStyle& style, DesktopRect panel, unsigned button) {
+    const auto& metrics = *style.metrics;
+    const int pad = metrics.pixels(12), width = metrics.pixels(80), height = metrics.pixels(25);
+    return {panel.x + panel.w - pad - width - int(button) * (width + metrics.pixels(8)),
+            panel.y + panel.h - pad - height, width, height};
+}
+}
+
+bool WmAgentStatusRect(const AgentStatusView& view, uint32_t sw, uint32_t sh,
+                       int32_t* x, int32_t* y, uint32_t* w, uint32_t* h) {
+    const auto rect = AgentPanelRect(WmChromeStyle(), view, sw, sh);
+    if (rect.w <= 0) return false;
+    *x = rect.x; *y = rect.y; *w = uint32_t(rect.w); *h = uint32_t(rect.h);
+    return true;
+}
+
+int WmAgentStatusButton(const AgentStatusView& view, uint32_t sw, uint32_t sh, int32_t x, int32_t y) {
+    if (!view.visible || view.result != AgentResult::Waiting) return -1;
+    const auto style = WmChromeStyle();
+    const auto rect = AgentPanelRect(style, view, sw, sh);
+    if (!rect.contains(x, y)) return -1;
+    if (AgentButtonRect(style, rect, 0).contains(x, y)) return 0;
+    if (view.extra != AgentExtra::None && AgentButtonRect(style, rect, 1).contains(x, y)) return 1;
+    return -1;
+}
+
+void WmDrawAgentStatus(const AgentStatusView& view, uint32_t* pixels, uint32_t stride,
+                       uint32_t sw, uint32_t sh, int32_t mx, int32_t my) {
+    const auto style = WmChromeStyle();
+    const auto rect = AgentPanelRect(style, view, sw, sh);
+    if (rect.w <= 0) return;
+    const auto& palette = style.P();
+    const auto& metrics = *style.metrics;
+    const int pad = metrics.pixels(12), x = rect.x + pad, width = rect.w - 2 * pad;
+    int y = rect.y + metrics.pixels(9);
+    using Font = ChromeFont;
+    ChromeListStorage<36, 512> storage;
+    auto list = ChromeListOn(storage);
+    list.Fill(rect.x, rect.y, rect.w, rect.h, style.MaterialColor(palette.launcher));
+    list.Fill(rect.x, rect.y, rect.w, 1, palette.launcherBorder);
+    list.Fill(rect.x, rect.y + rect.h - 1, rect.w, 1, palette.launcherBorder);
+    const auto line = [&](const char* label, const char* value, uint32_t ink, int rightReserve = 0) {
+        const int labelWidth = metrics.pixels(76);
+        ChromeElidedText(list, style, Font::Small, x, y, label, palette.mutedText, labelWidth);
+        ChromeElidedText(list, style, Font::Label, x + labelWidth, y, *value ? value : "-",
+                          ink, width - labelWidth - rightReserve);
+        y += metrics.pixels(18);
+    };
+    if (!view.active) {
+        line("Agent done", view.finish, palette.text);
+    } else {
+        ChromeElidedText(list, style, Font::Strong, x, y, "Agent active", palette.accent, width);
+        y += metrics.pixels(21);
+        line("Goal", view.goal, palette.text);
+        char previous[80]{};
+        if (*view.previous) {
+            const char* outcome = view.outcome == AgentOutcome::Done ? "OK" :
+                                  view.outcome == AgentOutcome::Failed ? "Failed" : "Skipped";
+            strcpy(previous, outcome);
+            strcat(previous, " ");
+            strcat(previous, view.previous);
+            strcat(previous, "  ");
+            DesktopNumber(previous + strlen(previous), view.previousSeconds);
+            strcat(previous, "s");
+        }
+        line("Previous", previous, palette.text);
+        char time[32]{};
+        if (*view.current) {
+            DesktopNumber(time, view.elapsed);
+            if (view.expected) {
+                strcat(time, " / ");
+                DesktopNumber(time + strlen(time), view.expected);
+            }
+            strcat(time, "s");
+        }
+        const int timeWidth = style.TextWidth(time, Font::Small) + metrics.pixels(6);
+        ChromeElidedText(list, style, Font::Small, x + width - timeWidth, y, time, palette.secondaryText, timeWidth);
+        line("Currently", view.current, palette.text, timeWidth);
+        if (*view.current) {
+            const int barHeight = metrics.pixels(3), barY = y - metrics.pixels(3);
+            list.Fill(x, barY, width, barHeight, palette.taskActive);
+            if (view.percent >= 0 || view.expected) {
+                const uint32_t percent = view.percent >= 0 ? uint32_t(view.percent) :
+                    view.elapsed >= view.expected ? 100 : 100 * view.elapsed / view.expected;
+                if (percent) list.Fill(x, barY, width * int(percent) / 100, barHeight, palette.accent);
+            } else {
+                const int segment = width / 8;
+                list.Fill(x + int(view.elapsed % 8) * segment, barY, segment, barHeight, palette.accent);
+            }
+        }
+        y += metrics.pixels(3);
+        line("Next", view.next, palette.text);
+        if (view.result == AgentResult::Waiting) {
+            ChromeElidedText(list, style, Font::Label, x, y, view.prompt, palette.accent, width);
+            const unsigned count = view.extra == AgentExtra::None ? 1 : 2;
+            for (unsigned i = 0; i < count; ++i) {
+                const auto button = AgentButtonRect(style, rect, i);
+                const char* label = i == 0 ? "Done" : view.extra == AgentExtra::Skip ? "Skip" : "Cancel";
+                const uint32_t ink = button.contains(mx, my) ? palette.taskHover : palette.taskActive;
+                list.MaterialRect(button, style.MaterialColor(ink), metrics.pixels(6));
+                list.Text(Font::Label, button.x + metrics.pixels(8),
+                          button.y + (button.h - style.Line(Font::Label)) / 2, label, palette.text, button.w);
+            }
+        }
+    }
+    ChromeExecute(list, {pixels, stride, sw, sh}, WmChromeFonts());
+}
+
 bool WmRestartPromptRect(uint32_t sw,uint32_t sh,int32_t* x,int32_t* y,uint32_t* w,uint32_t* h) {
     const auto rect=RestartPopupRect(sw,sh,ShutdownRestartPromptStatus());
     if (rect.w<=0 || rect.h<=0) return false;
@@ -3073,6 +3193,7 @@ bool WmCaptureShellModel(const WmShellSurface& placed, uint32_t screenW, uint32_
     case WmShellSurfaceKind::BuildFlyout:
         WmCaptureTrayFlyout(s, screenW, screenH, uptimeMs, mx, my, model);
         break;
+    case WmShellSurfaceKind::AgentStatus: // Drawn by the kernel on the shared overlay.
     case WmShellSurfaceKind::Count: break;
     case WmShellSurfaceKind::PerformanceHud: WmCapturePerformanceHud(screenW, screenH, mx, my, model); break;
     case WmShellSurfaceKind::RestartPrompt: WmCaptureRestartPrompt(screenW,screenH,mx,my,model); break;
@@ -3814,6 +3935,7 @@ BrookDesktopSurface WmShellSurfaceRecord(const WmShellSurface& surface,uint64_t 
         break;
     case WmShellSurfaceKind::Count: break;
     case WmShellSurfaceKind::PerformanceHud: kind=BROOK_DESKTOP_SURFACE_PERFORMANCE_HUD;break;
+    case WmShellSurfaceKind::AgentStatus:
     case WmShellSurfaceKind::RestartPrompt:
     case WmShellSurfaceKind::BootSummary: kind=BROOK_DESKTOP_SURFACE_BOOT_SUMMARY;break;
     case WmShellSurfaceKind::Dock: kind=BROOK_DESKTOP_SURFACE_DOCK;break;

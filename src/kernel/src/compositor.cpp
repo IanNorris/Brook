@@ -42,6 +42,7 @@
 #include "window.h"
 #include "nv_layer.h"
 #include "desktop_shell_surfaces.h"
+#include "agent_status.h"
 #include "desktop_disk_popup.h"
 #include "desktop_stats_popup.h"
 #include "shell_service.h"
@@ -2341,6 +2342,10 @@ static bool ShellTaskbarBand(int32_t mx, int32_t my)
 // One compositor-thread snapshot feeds the local layer and renderer capture.
 // surfaces[] are in their view's (output's) coordinates; slots and records
 // carry desktop coordinates.
+// The last prepared primary overlay supplies the prompt identity for hit testing.
+static AgentStatusView g_agentStatusPainted;
+static bool g_agentStatusButtonDown;
+
 struct ShellFrame {
     uint32_t width, height, count = 0, fallbackColor = 0;
     WmShellSurface surfaces[WM_SHELL_SURFACE_LIMIT];
@@ -2350,6 +2355,8 @@ struct ShellFrame {
     // 0: the shell service's list; n: kernel-built taskbar slot n-1.
     uint8_t detached[WM_SHELL_SURFACE_LIMIT];
     uint32_t fallbackMask = 0;
+    AgentStatusView agent;
+    int32_t agentMouseX{}, agentMouseY{};
 };
 
 static ShellFrame CaptureShellFrame(uint32_t width, uint32_t height, uint64_t now, int32_t mx, int32_t my)
@@ -2359,6 +2366,7 @@ static ShellFrame CaptureShellFrame(uint32_t width, uint32_t height, uint64_t no
     ShellFrame frame{};
     frame.width = width;
     frame.height = height;
+    g_agentStatusPainted = {};
     ShellServiceBeginFrame(now);
     if (!width || !height) {
         DesktopDiskSetVisible(false);
@@ -2379,15 +2387,29 @@ static ShellFrame CaptureShellFrame(uint32_t width, uint32_t height, uint64_t no
     const ShellView primary=multi ? ShellViewOf(outputs,0) : owner;
     WmShellSurface restart{WmShellSurfaceKind::RestartPrompt,0,0,0,0,true};
     const bool restartVisible=WmRestartPromptRect(primary.w,primary.h,&restart.x,&restart.y,&restart.w,&restart.h);
+    frame.agent = AgentStatusSnapshot();
+    WmShellSurface agent{WmShellSurfaceKind::AgentStatus,0,0,0,0,true};
+    const bool agentVisible = frame.agent.visible && !restartVisible &&
+        WmAgentStatusRect(frame.agent, primary.w, primary.h, &agent.x, &agent.y, &agent.w, &agent.h);
+    frame.agentMouseX = int32_t(int64_t(mx) - primary.x);
+    frame.agentMouseY = int32_t(int64_t(my) - primary.y);
     const uint32_t count = WmShellSurfaces(owner.w, owner.h, ownerMx, ownerMy, surfaces, tray.popup, tray.menu,
                                           tray.notice, tray.windowMenu, restartVisible && owner.output==0);
     uint32_t kindMask = 0;
     bool diskVisible = false;
     auto statsPanel = DesktopStatsPanel::None;
     auto append = [&](WmShellSurface surface, const ShellView& view, uint64_t key, uint8_t detached) {
+        const bool lastSurface = surface.kind == WmShellSurfaceKind::RestartPrompt ||
+                                 surface.kind == WmShellSurfaceKind::AgentStatus;
         if (frame.count >= WM_SHELL_SURFACE_LIMIT ||
-            (restartVisible && surface.kind!=WmShellSurfaceKind::RestartPrompt &&
-             frame.count+1==WM_SHELL_SURFACE_LIMIT)) return;
+            ((restartVisible || agentVisible) && !lastSurface && frame.count+1==WM_SHELL_SURFACE_LIMIT)) return;
+        if (agentVisible && !lastSurface && view.output == 0) {
+            const DesktopRect panel{agent.x, agent.y, int(agent.w), int(agent.h)};
+            const DesktopRect rect{surface.x, surface.y, int(surface.w), int(surface.h)};
+            // The renderer samples one shared atlas. Keep its rectangles disjoint.
+            if (panel.x < rect.x + rect.w && rect.x < panel.x + panel.w &&
+                panel.y < rect.y + rect.h && rect.y < panel.y + panel.h) return;
+        }
         const bool fallback = !key;
         if (fallback) {
             if (surface.kind != WmShellSurfaceKind::Taskbar) return;
@@ -2456,6 +2478,15 @@ static ShellFrame CaptureShellFrame(uint32_t width, uint32_t height, uint64_t no
         kindMask |= 1u << uint32_t(restart.kind);
         append(restart,primary,ShellServiceCapture(restart,primary.w,primary.h,now,x,y),0);
     }
+    if (agentVisible) {
+        const int hover = WmAgentStatusButton(frame.agent, primary.w, primary.h,
+                                              frame.agentMouseX, frame.agentMouseY);
+        const uint64_t key = 1u + (frame.agent.revision << 32) + uint64_t(frame.agent.elapsed) * 4 +
+                             uint64_t(hover + 1) + (uint64_t(WmDesktopMetrics().percent) << 24) +
+                             WmBackdropStyleVersion();
+        append(agent, primary, key, 0);
+        g_agentStatusPainted = frame.agent;
+    }
     if ((kindMask & (1u << uint32_t(WmShellSurfaceKind::Taskbar))) &&
         !(kindMask & (1u << uint32_t(WmShellSurfaceKind::Launcher))) &&
         ShellServiceWarmLauncher(owner.w, owner.h, now))
@@ -2474,6 +2505,10 @@ static void DrawShellFrameSurface(const ShellFrame& frame, uint32_t i, uint32_t*
     if (view.x < 0 || view.y < 0 || uint64_t(view.x) + view.w > frame.width || uint64_t(view.y) + view.h > frame.height)
         return;
     uint32_t* base = pixels + uint64_t(view.y) * stride + uint32_t(view.x);
+    if (surface.kind == WmShellSurfaceKind::AgentStatus) {
+        WmDrawAgentStatus(frame.agent, base, stride, view.w, view.h, frame.agentMouseX, frame.agentMouseY);
+        return;
+    }
     if (!(frame.fallbackMask >> i & 1u)) {
         if (frame.detached[i]) ShellServiceDrawDetached(frame.detached[i] - 1u, surface, base, stride, view.w, view.h);
         else ShellServiceDraw(surface, base, stride, view.w, view.h);
@@ -3542,6 +3577,19 @@ static void CompositorInputWM()
             const ShellView dv=ShellPrimaryView();
             const int32_t sx=int32_t(int64_t(mx)-sv.x),sy=int32_t(int64_t(my)-sv.y);
             const int32_t dx=int32_t(int64_t(mx)-dv.x),dy=int32_t(int64_t(my)-dv.y);
+            if (ev.scanCode == 0 && (kind == DesktopPointerEvent::Down || kind == DesktopPointerEvent::Up)) {
+                if (g_agentStatusButtonDown) {
+                    if (kind == DesktopPointerEvent::Up) g_agentStatusButtonDown = false;
+                    continue;
+                }
+                if (kind == DesktopPointerEvent::Down) {
+                    const int button = WmAgentStatusButton(g_agentStatusPainted, dv.w, dv.h, dx, dy);
+                    if (button >= 0 && AgentStatusChoose(g_agentStatusPainted.promptId, button != 0)) {
+                        g_agentStatusButtonDown = true;
+                        continue;
+                    }
+                }
+            }
             const bool launcher=WmLauncherVisible();
             const bool taskbarPanel = WmTaskbarPopupPointerOwned(sx, sy, sv.w, sv.h);
             overlay=launcher || taskbarPanel || ShellTaskbarBand(mx,my) ||
@@ -3972,7 +4020,7 @@ static void CompositorHandleMouseWM()
     // pointer backends report transitions without a reliable polled hold
     // state, so keep an internal primary-button state from the latches.
     uint8_t polledButtons = MouseGetButtons()&~WmPointerSuppressedButtons();
-    bool polledDown = (polledButtons & 0x01) != 0;
+    bool polledDown = !g_agentStatusButtonDown && (polledButtons & 0x01) != 0;
     bool releaseLatched = g_wmBtnReleaseLatch;
     bool btnDown = g_wmPrimaryDown || polledDown;
 
@@ -5811,6 +5859,16 @@ static void CompositorThreadFn(void* /*arg*/)
         // Shutdown must also drain window state when there is no window
         // manager scene or rendering has been halted.
         ShutdownCompositorPoll();
+        {
+            static uint64_t revision;
+            static uint32_t elapsed;
+            const auto agent = AgentStatusSnapshot();
+            if (revision != agent.revision || elapsed != agent.elapsed) {
+                revision = agent.revision;
+                elapsed = agent.elapsed;
+                CompositorMarkDirty();
+            }
+        }
         {
             static uint32_t restartSeconds;
             const auto seconds=ShutdownRestartPromptStatus().remainingSeconds;
