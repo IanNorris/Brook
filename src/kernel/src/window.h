@@ -579,6 +579,9 @@ bool WmVolumeDragActive();
 void WmVolumeDrag(int32_t mx, bool held, uint32_t screenW, uint32_t screenH);
 bool WmVolumeScroll(int32_t mx, int32_t my, int delta, uint32_t screenW, uint32_t screenH);
 bool WmVolumeToggleMuteAt(int32_t mx, int32_t my, uint32_t screenW, uint32_t screenH);
+// Volume keys: +1 up / -1 down one 5% step (up unmutes), 0 toggles mute;
+// briefly shows the volume popup as an OSD. Compositor thread only.
+void WmVolumeKey(int direction);
 void WmLauncherClose();
 // Floating volume/network tooltip above the taskbar for pointer (mx,my);
 // false when none is shown. Occupies the launcher/popup overlay slot.

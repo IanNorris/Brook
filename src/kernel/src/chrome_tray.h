@@ -37,7 +37,8 @@ struct ChromeTrayState {
     ChromeNotice notice;
 };
 
-enum class TrayInputKind : uint32_t { Activate, Context, Scroll, MenuSelect, DismissMenu, NoticeAction, CloseNotice, MenuSelectPinned, ActivateWithoutMenu };
+// MediaKey: argument is the evdev code (163-166), routed to an MPRIS player.
+enum class TrayInputKind : uint32_t { Activate, Context, Scroll, MenuSelect, DismissMenu, NoticeAction, CloseNotice, MenuSelectPinned, ActivateWithoutMenu, MediaKey };
 struct TrayInput {
     TrayInputKind kind;
     uint32_t owner;

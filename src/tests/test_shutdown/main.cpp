@@ -92,6 +92,7 @@ void KLogStopFileWrites(){logWritesStopped=true;}
 bool DeviceCloseWrites(){assert(writebackStopped && logWritesStopped);++freezes;return canFreeze;}
 void AudioStop(){}
 void AudioPrepareShutdown(){}
+void AudioSettingsFlush(){}
 void HdaRuntimeShutdown(){}
 int VfsSyncForShutdown(){++syncs;return syncError;}
 int AhciSystemDirectFinalSync(){assert(writebackStopped && canFreeze && !syncError);++directFinalCalls;return directFinalError;}

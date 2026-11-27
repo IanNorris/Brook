@@ -324,6 +324,7 @@ static void WmVolumePopPlay(uint64_t nowMs)
     g_volumePopStartMs = nowMs;
 }
 
+static void WmVolumeKeyPopupTick(uint64_t nowMs);
 void WmVolumeFeedbackTick(uint64_t nowMs)
 {
     const uint32_t serial = AudioUserOutputControlSerial();
@@ -338,6 +339,7 @@ void WmVolumeFeedbackTick(uint64_t nowMs)
     }
     g_volumeFeedbackControl = control;
     if (g_volumeFeedback.Tick(nowMs)) WmVolumePopPlay(nowMs);
+    WmVolumeKeyPopupTick(nowMs);
     // Release the slot once the 80 ms clip has certainly drained.
     if (g_volumePopStream && nowMs - g_volumePopStartMs > 1000) { AudioMixerClose(g_volumePopStream); g_volumePopStream = 0; }
 }
@@ -364,11 +366,45 @@ static bool WmVolumeIconContains(int32_t mx, int32_t my, uint32_t screenW, uint3
 
 bool WmVolumePopupVisible() { return g_volumePopupOpen; }
 
+// Volume keys show the popup as an OSD for a moment. Only an OSD opened by a
+// key closes itself; touching it with the pointer makes it an ordinary popup.
+static bool g_volumeKeyPopup = false;
+static uint64_t g_volumeKeyPopupUntilMs = 0;
+static constexpr uint64_t VolumeKeyPopupMs = 1500;
+
 void WmVolumePopupClose()
 {
     if (g_taskbarPopupPin.Is(TaskbarPopup::Volume)) return;
     g_volumePopupOpen = false;
     g_volumeDragging = false;
+    g_volumeKeyPopup = false;
+}
+
+void WmVolumeKey(int direction)
+{
+    const uint64_t now = ApicTickCount();
+    const uint32_t current = AudioOutputControl();
+    g_volumeControl = current;  // step from the live value, not a stale cache
+    WmVolumeApply(direction ? TaskbarVolumeWheel(current, direction) : TaskbarVolumeToggleMute(current));
+    if (g_volumePopupOpen) {
+        if (g_volumeKeyPopup) g_volumeKeyPopupUntilMs = now + VolumeKeyPopupMs;
+        return;
+    }
+    // Not over a fullscreen or pointer-captured game, nor the launcher.
+    if (WmTaskbarHidden() || WmPointerCaptureActive() || WmLauncherVisible()) return;
+    WmTrayFlyoutClose();
+    g_volumePopupOpen = true;
+    g_volumeKeyPopup = true;
+    g_volumeKeyPopupUntilMs = now + VolumeKeyPopupMs;
+}
+
+static void WmVolumeKeyPopupTick(uint64_t nowMs)
+{
+    if (!g_volumeKeyPopup) return;
+    if (!g_volumePopupOpen) { g_volumeKeyPopup = false; return; }
+    if (g_volumeDragging || g_taskbarPopupPin.Is(TaskbarPopup::Volume) || nowMs < g_volumeKeyPopupUntilMs) return;
+    WmVolumePopupClose();
+    CompositorMarkDirty();
 }
 
 void WmVolumePopupGetRect(uint32_t screenW, uint32_t screenH,
@@ -381,6 +417,7 @@ void WmVolumePopupGetRect(uint32_t screenW, uint32_t screenH,
 bool WmVolumeLeftPress(int32_t mx, int32_t my, uint32_t screenW, uint32_t screenH)
 {
     if (WmTaskbarHidden() || (WmLauncherVisible() && WmTaskbarPopupPinned())) return false;
+    g_volumeKeyPopup = false;  // the pointer took over a key-opened OSD
     if (!g_volumePopupOpen) {
         if (!WmVolumeIconContains(mx, my, screenW, screenH)) return false;
         WmLauncherClose();

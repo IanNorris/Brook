@@ -3,6 +3,7 @@
 #include "chrome_material.h"
 #include "fw_cfg.h"
 #include "audio.h"
+#include "audio_settings_runtime.h"
 // Brook window manager — z-ordered windows with chrome.
 //
 // Each process gets a Window that wraps its VFB with a title bar, border,
@@ -386,8 +387,6 @@ static void WmRestoreTheme()
     uint32_t keyboardLayout=KbdDefaultLayout();
     uint32_t cursorSize=BROOK_CURSOR_SIZE_DEFAULT;
     uint32_t touchpadTap=BROOK_TOUCHPAD_TAP_DEFAULT;
-    uint32_t audioControl=AudioOutputControl();
-    const bool forceMuted=(audioControl&BROOK_AUDIO_MUTED)!=0;
     VfsPath root{};Vnode* vn=nullptr;
     if(!VfsPathRoot(&root))vn=VfsOpenAt(root,root,"/data/home/.config/brook/settings.ini",0,0,0,nullptr);
     VfsPathRelease(root);
@@ -407,7 +406,6 @@ static void WmRestoreTheme()
         {
             buf[done] = 0;
             bool desktopSection = false;
-            bool audioSection = false;
             bool experienceSection = false;
             for (char* line = buf; *line;)
             {
@@ -417,8 +415,6 @@ static void WmRestoreTheme()
                 if (*p == '[')
                 {
                     experienceSection=brook_experience_ini_section(p);
-                    audioSection=strncmp(p,"[Audio]",7)==0;
-                    if(audioSection){const char* tail=p+7;while(*tail==' '||*tail=='\t'||*tail=='\r')++tail;audioSection=!*tail;}
                     desktopSection = strncmp(p, "[Desktop]", 9) == 0;
                     if (desktopSection) {
                         p += 9;
@@ -426,7 +422,6 @@ static void WmRestoreTheme()
                         desktopSection = !*p;
                     }
                 }
-                else if(audioSection) audioControl=brook_audio_control_setting(audioControl,p);
                 else if(experienceSection) proMode=brook_experience_pro_mode_setting(proMode,p);
                 else if (desktopSection && brook_theme_settings_line(&themeSettings, p) &&
                          strncmp(p,"dark=",5)!=0 && strncmp(p,"performance=",12)!=0) {}
@@ -480,7 +475,9 @@ static void WmRestoreTheme()
     MouseTouchpadSetSpeed(pointerSpeed);
     MouseTouchpadSetTap(touchpadTap!=0);
     WmSetScale(selectedScale);
-    AudioSetOutputControl(audioControl|(forceMuted?BROOK_AUDIO_MUTED:0));
+    // Master volume and mute live in ~/.config/brook/audio.json (saved on
+    // change); the legacy settings.ini [Audio] output key is no longer read.
+    AudioSettingsRestore();
 }
 
 static Window   g_windows[WM_MAX_WINDOWS] = {};

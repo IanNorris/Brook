@@ -6,6 +6,7 @@
 #include "ssd_install_qemu.h"
 #include "device.h"
 #include "audio.h"
+#include "audio_settings_runtime.h"
 #include "vfs.h"
 #include "memory/file_object.h"
 #include "ext2_vfs.h"
@@ -430,6 +431,7 @@ void Worker(void*) {
 #if defined(BROOK_AHCI_WRITE_TEST_HOOKS) || defined(BROOK_SSD_INSTALLER)
                 if(!SsdQemuInstallCloseReady()){SchedulerSleepMs(25);continue;}
 #endif
+                AudioSettingsFlush();
                 FileObjectStopWriteback();
                 Ext2StopWriteback();
 #if defined(BROOK_EFI_SHUTDOWN_TEST)

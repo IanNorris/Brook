@@ -11,7 +11,9 @@ inline constexpr uint32_t ShellCommandLimit = 1536;
 inline constexpr uint32_t ShellTextLimit = 4096;
 // One 24x24 icon per launcher row, plus room for the material gradient.
 inline constexpr uint32_t ShellAssetLimit = 128 * 24 * 24 + 256;
-enum class ShellServiceOp : uint64_t { Register, Receive, Present, TrayPublish, TrayNextInput };
+// TrayMediaPlayers (tray child): bytes = MPRIS player count, no payload. Added
+// without a version bump: an older kernel refuses it, an older shell never sends it.
+enum class ShellServiceOp : uint64_t { Register, Receive, Present, TrayPublish, TrayNextInput, TrayMediaPlayers };
 
 struct ShellExchange {
     uint64_t sequence;

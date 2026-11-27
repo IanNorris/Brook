@@ -8,6 +8,9 @@ struct ChromeTrayState;
 struct TrayInput;
 const ChromeTrayState& ShellServiceTrayState();
 void ShellServiceQueueTrayInput(const TrayInput&);
+// Media key press for the session's MPRIS route; false (deliver the key to the
+// focused client instead) without a tray session that reported a player.
+bool ShellServiceQueueMediaKey(uint8_t code);
 bool ShellServiceHasSession();
 bool ShellServiceAllowsWindowCapture(const Process&);
 

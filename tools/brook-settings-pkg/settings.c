@@ -245,7 +245,9 @@ static int save_appearance(uint64_t theme,unsigned scale,uint32_t appearance,
     g_key_file_set_integer(settings,"Desktop","cursor_size",
                            cursor_sizes[gtk_combo_box_get_active(GTK_COMBO_BOX(cursor_choice))]);
     if(touchpad_tap>=0)g_key_file_set_integer(settings,"Desktop","touchpad_tap",(int)touchpad_tap);
-    if(audio_supported)g_key_file_set_integer(settings,"Audio","output",audio_control);
+    /* The kernel saves the master volume itself (~/.config/brook/audio.json);
+     * drop the old [Audio] output key so it cannot mislead. */
+    g_key_file_remove_group(settings,"Audio",NULL);
     g_key_file_set_boolean(settings,BROOK_EXPERIENCE_GROUP,BROOK_EXPERIENCE_DETAILS_KEY,pro_mode);
     gsize length=0;char *contents=g_key_file_to_data(settings,&length,error);
     gboolean ok=contents&&g_file_set_contents_full(settings_path,contents,(gssize)length,
@@ -278,7 +280,7 @@ static void audio_changed(GtkWidget *widget,gpointer unused){
     audio_control=value;
     gtk_label_set_text(GTK_LABEL(audio_status),
         syscall(BROOK_SYS_AUDIO_CONTROL,2L,0L)>0?
-        ((value&BROOK_AUDIO_MUTED)?"Muted. Apply settings to remember this level.":"Output level changed. Apply settings to remember it."):
+        ((value&BROOK_AUDIO_MUTED)?"Muted. Saved automatically.":"Output level changed. Saved automatically."):
         "No audio device available. Level is ready for a future device.");
 }
 /* Pointer speed applies live; Apply saves it with the other settings. */
@@ -303,8 +305,8 @@ static void tap_changed(GtkWidget *widget,gpointer unused){
         "Tap to click on: tap for left click, two-finger tap for right click, tap then touch and move to drag. Apply settings to remember it.":
         "Tap to click off. Apply settings to remember it.");
 }
-/* The taskbar volume control changes the same kernel value; follow it while
- * open so Apply saves what the user last chose from either place. */
+/* The taskbar volume control and the volume keys change the same kernel
+ * value (which the kernel saves); follow it while open. */
 static gboolean audio_follow(gpointer unused){
     (void)unused;
     long output=syscall(BROOK_SYS_AUDIO_CONTROL,0L,0L);
@@ -333,8 +335,6 @@ static int saved_matches_selection(void){
     GError *experience_error=NULL;
     gboolean experience=g_key_file_get_boolean(file,BROOK_EXPERIENCE_GROUP,BROOK_EXPERIENCE_DETAILS_KEY,&experience_error);
     matches=matches && !experience_error && experience==gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(pro_mode_check));
-    if(audio_supported){GError *audio_error=NULL;int value=g_key_file_get_integer(file,"Audio","output",&audio_error);
-        matches=matches && !audio_error && value==(int)audio_control;g_clear_error(&audio_error);}
     g_clear_error(&experience_error);
     g_key_file_unref(file);return matches;
 }

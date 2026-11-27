@@ -389,6 +389,7 @@ add_executable(kernel
     src/mouse.cpp
     src/shell.cpp
     src/audio.cpp
+    src/audio_settings.cpp
     src/thermal_sampler.cpp
     src/cpu_idle.cpp
     src/syscall_timing.cpp

@@ -11,6 +11,7 @@
 #include <fcntl.h>
 #include <signal.h>
 #include <string>
+#include <utility>
 #include <sys/wait.h>
 #include <vector>
 #include <unistd.h>
@@ -23,7 +24,10 @@ constexpr char Item[] = "org.kde.StatusNotifierItem";
 constexpr char Menu[] = "com.canonical.dbusmenu";
 constexpr char Notes[] = "org.freedesktop.Notifications";
 constexpr char NotesPath[] = "/org/freedesktop/Notifications";
-int stateFd, inputFd;
+int stateFd, inputFd, playersFd;
+unsigned mediaPlayers = ~0u;
+std::string lastMpris;
+const char* mprisStatus = "Playing";
 bool scrolled = false, menuClicked = false, actionInvoked = false, closed = false;
 bool itemIsMenu = false, rejectActivation = false;
 unsigned activateCalls = 0, layoutCalls = 0, contextCalls = 0, prepareCalls = 0, itemProbes = 0;
@@ -49,6 +53,10 @@ bool Publish(const ChromeTrayState& view)
         n += bytes;
     }
     return true;
+}
+void PublishPlayers(unsigned count)
+{
+    assert(write(playersFd, &count, sizeof(count)) == sizeof(count));
 }
 int ReadInput(TrayInput& input)
 {
@@ -144,6 +152,24 @@ DBusHandlerResult Fake(DBusConnection* bus, DBusMessage* msg, void*)
         assert(dbus_connection_send(bus, m, nullptr));
         dbus_message_unref(m);
     };
+    if (dbus_message_has_path(msg, "/org/mpris/MediaPlayer2")) {
+        if (dbus_message_is_method_call(msg, DBUS_INTERFACE_PROPERTIES, "Get")) {
+            auto* reply = dbus_message_new_method_return(msg);
+            DBusMessageIter out, variant;
+            dbus_message_iter_init_append(reply, &out);
+            dbus_message_iter_open_container(&out, DBUS_TYPE_VARIANT, "s", &variant);
+            dbus_message_iter_append_basic(&variant, DBUS_TYPE_STRING, &mprisStatus);
+            dbus_message_iter_close_container(&out, &variant);
+            send(reply);
+            return DBUS_HANDLER_RESULT_HANDLED;
+        }
+        if (dbus_message_get_type(msg) == DBUS_MESSAGE_TYPE_METHOD_CALL &&
+            dbus_message_has_interface(msg, "org.mpris.MediaPlayer2.Player")) {
+            assert(dbus_message_get_no_reply(msg));
+            lastMpris = dbus_message_get_member(msg);
+            return DBUS_HANDLER_RESULT_HANDLED;
+        }
+    }
     if (dbus_message_is_method_call(msg, DBUS_INTERFACE_PROPERTIES, "GetAll")) {
         const char* path = dbus_message_get_path(msg);
         const bool lateItem = recoverLateItem && std::strcmp(path, "/Unresponsive1") == 0;
@@ -239,6 +265,8 @@ template<class Predicate> void Wait(Predicate condition)
         const auto n = read(stateFd, reinterpret_cast<char*>(&state) + received, sizeof(state) - received);
         if (n > 0) received += n;
         if (received == sizeof(state)) received = 0;
+        unsigned count;
+        if (read(playersFd, &count, sizeof(count)) == sizeof(count)) mediaPlayers = count;
         if (!received && condition()) return;
         assert(steady_clock::now() < timeLimit);
     }
@@ -311,9 +339,10 @@ void Action(TrayInputKind kind, uint32_t owner, int32_t n = 0)
 
 int main()
 {
-    int states[2], inputs[2];
-    assert(pipe(states) == 0 && pipe(inputs) == 0);
+    int states[2], inputs[2], players[2];
+    assert(pipe(states) == 0 && pipe(inputs) == 0 && pipe(players) == 0);
     assert(fcntl(states[0], F_SETFL, O_NONBLOCK) == 0);
+    assert(fcntl(players[0], F_SETFL, O_NONBLOCK) == 0);
     assert(fcntl(inputs[0], F_SETFL, O_NONBLOCK) == 0);
     const auto parent = getpid();
     const auto child = fork();
@@ -321,14 +350,18 @@ int main()
     if (!child) {
         close(states[0]);
         close(inputs[1]);
+        close(players[0]);
         stateFd = states[1];
         inputFd = inputs[0];
-        _exit(RunSessionServices(Publish, ReadInput, parent));
+        playersFd = players[1];
+        _exit(RunSessionServices(Publish, ReadInput, parent, PublishPlayers));
     }
     close(states[1]);
     close(inputs[0]);
+    close(players[1]);
     stateFd = states[0];
     inputFd = inputs[1];
+    playersFd = players[0];
     peer = dbus_bus_get_private(DBUS_BUS_SESSION, nullptr);
     assert(peer);
     assert(dbus_connection_add_filter(peer, Fake, nullptr, nullptr));
@@ -344,6 +377,26 @@ int main()
     auto* capabilities = Ask(dbus_message_new_method_call(Notes, NotesPath, Notes, "GetCapabilities"));
     assert(dbus_message_has_signature(capabilities, "as"));
     dbus_message_unref(capabilities);
+
+    // MPRIS: the player count reaches the kernel callback, and media keys
+    // become Player method calls on the playing (else paused) player.
+    Wait([] { return mediaPlayers == 0; });
+    assert(dbus_bus_request_name(peer, "org.mpris.MediaPlayer2.fixture", DBUS_NAME_FLAG_DO_NOT_QUEUE, nullptr) ==
+           DBUS_REQUEST_NAME_REPLY_PRIMARY_OWNER);
+    Wait([] { return mediaPlayers == 1; });
+    const std::pair<int32_t, const char*> keys[] = {{164, "PlayPause"}, {163, "Next"}, {165, "Previous"}, {166, "Stop"}};
+    for (const auto& key : keys) {
+        lastMpris.clear();
+        Action(TrayInputKind::MediaKey, 0, key.first);
+        Wait([&] { return lastMpris == key.second; });
+    }
+    mprisStatus = "Stopped";  // a lone stopped player is still the target
+    lastMpris.clear();
+    Action(TrayInputKind::MediaKey, 0, 164);
+    Wait([] { return lastMpris == "PlayPause"; });
+    assert(dbus_bus_release_name(peer, "org.mpris.MediaPlayer2.fixture", nullptr) == DBUS_RELEASE_NAME_REPLY_RELEASED);
+    Wait([] { return mediaPlayers == 0; });
+
     Wait([] { return state.itemCount == 1; });
     assert(itemProbes == 2 && std::strcmp(state.items[0].title, "Steam fixture") == 0);
     assert(state.items[0].hasIcon && state.items[0].icon[0] == 0xff123456u);
