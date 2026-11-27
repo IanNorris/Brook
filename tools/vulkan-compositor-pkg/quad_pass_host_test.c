@@ -713,7 +713,7 @@ static void optimal_output(void)
     const struct BrookVkSceneLayer layer={SOURCE_OFFSET,SOURCE_PITCH,W,H,0,0,W,H,0,0,W,H,0,0,W,H,255};
     memcpy(scene+BROOK_VK_SCENE_HEADER,&layer,sizeof(layer));
     const struct BrookVkQuadSource input={{src.fd,-1,W,H,SOURCE_OFFSET,SOURCE_PITCH,src.size},1};
-    const struct BrookVkQuadSource target={{out.fd,-1,W,H,0,PITCH,out.size},0};
+    const struct BrookVkQuadSource target={{out.fd,-1,W,H,0,PITCH,out.size},1};
     static struct QuadPlan plan;
     const struct DesktopDamageSet partial={1,{{0,0,W,H/2}}},full={1,{{0,0,W,H}}};
     CHECK(quad_plan_build_auto(scene,sizeof(scene)/4,NULL,&partial,1,&plan));
@@ -722,6 +722,7 @@ static void optimal_output(void)
     for(unsigned frame=0;frame<2;++frame){
         CHECK(brook_vk_quad_pass_submit(quad,scene,sizeof(scene)/4,&input,1,&target,&plan)==BROOK_VK_PENDING);
         CHECK(brook_vk_quad_pass_wait(quad,5000000000ull)==BROOK_VK_COMPLETE);
+        CHECK(brook_vk_quad_pass_cpu_timing(quad).outputImports==(unsigned)(frame==0));
         gem_cpu(&out,0);
         for(unsigned y=0;y<H;++y)for(unsigned x=0;x<PITCH;++x)
             CHECK(out.map[y*PITCH+x]==(x<W?src.map[SOURCE_OFFSET+y*SOURCE_PITCH+x]:0xdeadc0deu));

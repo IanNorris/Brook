@@ -99,7 +99,7 @@ On each candidate, run the same native vkcube and software vkcube for
   the `glass_frames` delta, and CE time from the deltas of
   `ce_wait_us` and `ce_kicks`. Head 0's CE counters can include CPU
   fallback. Head 1's `glass3` counters give 3.21 ms per copy.
-- Capture `DESKTOP_NV_GLASS_TIMING` lines from the boot log. Each line
+- Capture `DESKTOP_NV_GLASS_TIMING` lines from the boot log. Each group
   averages 20 post-render handoff attempts. It includes CPU capture for
   client, backdrop, chrome and overlay, CPU planning and submit, the fence
   wait, and the kernel present call including short EAGAIN retries. The
@@ -128,6 +128,49 @@ copy is still full-frame. A transient handoff failure can retry the
 completed buffer for one refresh interval instead of recomposing it.
 Hardware timings are required to establish which remaining phase limits
 the frame rate and how the GPU's power state contributes.
+
+## gnb4 timing follow-up
+
+The blur-off `gnb4` run shows the intended wallpaper and taskbars. Both
+cube paths still present at 2.7–3.1 fps. Head 1's cumulative CE wait
+averaged 5.17 ms per copy. The four retained, complete `submit_us`
+values are 55,063–55,507 µs. The shorter values ending at the log limit
+are truncated. The old field includes plan building, resource import and
+command recording as well as `vkQueueSubmit`. Its submit path imported
+the same 66,355,200-byte output BO for every frame, and retirement
+destroyed the import. The candidate retains one import for the context's
+stable DMA-BUF, releasing it on replacement or teardown after fence
+completion. The clock-state run reported P8 and PCIe Gen1 ×8 under load.
+
+Repeat `gnb4` with the same pinned NVK, `--nv-glass-no-blur`, two heads,
+and cube sizes. The new `DESKTOP_NV_GLASS_TIMING` lines share a boot-ms
+`id` for each 20-frame window. Save all four lines per ID.
+
+- `capture`: scene, backdrop, chrome and overlay CPU time.
+- `submit`: full prepare/submit CPU time, time in `vkQueueSubmit`, output
+  imports and inputs carrying an explicit Vulkan wait fd. After warmup
+  `imports=0` is the expected steady state. In this snapshot-based Glass
+  path, `sync_inputs=0` also rules out a direct client producer semaphore
+  in that Vulkan batch.
+- `wait`: wall time in `vkWaitForFences`, retirement, and CE handoff.
+- `gpu`: elapsed Vulkan timestamps by upload, atlas, draw and output copy.
+  Compare their sum with the fence time. If GPU time dominates, check
+  the largest stage and run a clock A/B. If fence time is much higher,
+  inspect `nv-drm: glass_wait` for delay entering the wait, maximum
+  scheduler sleep and age of the last completion pass on that DRM file.
+  Age is an observation of the poller, not a hardware completion
+  timestamp. The steady-state poll period is 1 ms with a nominal 20 ms
+  cold interval. Long ages would indicate a delay beyond that cadence.
+
+For the clock A/B, collect an unboosted 30-second cube run with
+`bridge hardware nv-gsp perf watch 250 30`. Request
+`bridge hardware nv-gsp perf boost public` once for the matched second
+run. This is the public RM request for a timed 60-second boost. Save its
+status, the in-load P-state and the renderer timing windows. Expiry
+allows a same-boot return to the baseline. If P8 persists, report the
+result as a boost request with no confirmed clock change. If the
+observed state changes, compare GPU duration and presented fps across
+the matched runs.
 
 ## Handoff
 

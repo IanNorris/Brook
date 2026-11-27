@@ -82,6 +82,8 @@ BrookVkResult brook_vk_quad_pass_poll(BrookVkQuadPass *);
 BrookVkResult brook_vk_quad_pass_wait(BrookVkQuadPass *,uint64_t timeoutNs);
 /* VkResult of the last failed submit or wait (0 when none). */
 int brook_vk_quad_pass_last_result(const BrookVkQuadPass *);
+struct BrookVkQuadCpuTiming { uint64_t queueNs,fenceNs,retireNs; unsigned outputImports; };
+struct BrookVkQuadCpuTiming brook_vk_quad_pass_cpu_timing(const BrookVkQuadPass *);
 struct BrookVkQuadFrameTiming { uint64_t uploadNs,atlasNs,drawNs,outputNs; };
 int brook_vk_quad_pass_frame_timing(const BrookVkQuadPass *,struct BrookVkQuadFrameTiming *);
 int brook_vk_quad_pass_gpu_timestamp_ns(const BrookVkQuadPass *,uint64_t *);

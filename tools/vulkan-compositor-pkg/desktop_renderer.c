@@ -53,7 +53,9 @@ static int g_nvGlass;
 static struct {
     uint64_t client,backdrop,chrome,overlay,submit,wait,present;
     struct BrookVkQuadFrameTiming gpu;
-    unsigned frames,gpuFrames,retries,dropped,backdropUploads;
+    struct BrookVkQuadCpuTiming cpu;
+    unsigned frames,gpuFrames,retries,dropped,backdropUploads,syncInputs;
+    uint64_t firstNs;
 } g_nvTiming;
 struct map_offset {uint32_t handle,pad;uint64_t offset,flags,extensions;};
 struct prime {uint32_t handle,flags;int32_t fd;};
@@ -354,15 +356,19 @@ static void nv_timing_report(uint32_t width,uint32_t height){
     const unsigned n=g_nvTiming.frames,gpu=g_nvTiming.gpuFrames;
     if(n<20)return;
     const uint64_t d=(uint64_t)n*1000,gpuDiv=(uint64_t)(gpu?gpu:1)*1000;
-    fprintf(stderr,"DESKTOP_NV_GLASS_TIMING size=%ux%u n=%u gpu_n=%u retry=%u dropped=%u backdrop_uploads=%u "
-            "client_us=%llu backdrop_us=%llu chrome_us=%llu overlay_us=%llu submit_us=%llu wait_us=%llu present_us=%llu "
-            "gpu_upload_us=%llu gpu_atlas_us=%llu gpu_draw_us=%llu gpu_output_us=%llu\n",
-            width,height,n,gpu,g_nvTiming.retries,g_nvTiming.dropped,g_nvTiming.backdropUploads,
-            (unsigned long long)(g_nvTiming.client/d),(unsigned long long)(g_nvTiming.backdrop/d),
-            (unsigned long long)(g_nvTiming.chrome/d),(unsigned long long)(g_nvTiming.overlay/d),
-            (unsigned long long)(g_nvTiming.submit/d),(unsigned long long)(g_nvTiming.wait/d),
-            (unsigned long long)(g_nvTiming.present/d),
-            (unsigned long long)(g_nvTiming.gpu.uploadNs/gpuDiv),(unsigned long long)(g_nvTiming.gpu.atlasNs/gpuDiv),
+    const unsigned long long id=(unsigned long long)(g_nvTiming.firstNs/1000000ull);
+    fprintf(stderr,"DESKTOP_NV_GLASS_TIMING capture id=%llu size=%ux%u n=%u client_us=%llu backdrop_us=%llu chrome_us=%llu overlay_us=%llu backdrop_n=%u\n",
+            id,width,height,n,(unsigned long long)(g_nvTiming.client/d),(unsigned long long)(g_nvTiming.backdrop/d),
+            (unsigned long long)(g_nvTiming.chrome/d),(unsigned long long)(g_nvTiming.overlay/d),g_nvTiming.backdropUploads);
+    fprintf(stderr,"DESKTOP_NV_GLASS_TIMING submit id=%llu submit_us=%llu queue_us=%llu imports=%u sync_inputs=%u\n",
+            id,(unsigned long long)(g_nvTiming.submit/d),(unsigned long long)(g_nvTiming.cpu.queueNs/d),
+            g_nvTiming.cpu.outputImports,g_nvTiming.syncInputs);
+    fprintf(stderr,"DESKTOP_NV_GLASS_TIMING wait id=%llu wait_us=%llu fence_us=%llu retire_us=%llu present_us=%llu retry=%u dropped=%u\n",
+            id,(unsigned long long)(g_nvTiming.wait/d),(unsigned long long)(g_nvTiming.cpu.fenceNs/d),
+            (unsigned long long)(g_nvTiming.cpu.retireNs/d),(unsigned long long)(g_nvTiming.present/d),
+            g_nvTiming.retries,g_nvTiming.dropped);
+    fprintf(stderr,"DESKTOP_NV_GLASS_TIMING gpu id=%llu gpu_n=%u upload_us=%llu atlas_us=%llu draw_us=%llu output_us=%llu\n",
+            id,gpu,(unsigned long long)(g_nvTiming.gpu.uploadNs/gpuDiv),(unsigned long long)(g_nvTiming.gpu.atlasNs/gpuDiv),
             (unsigned long long)(g_nvTiming.gpu.drawNs/gpuDiv),(unsigned long long)(g_nvTiming.gpu.outputNs/gpuDiv));
     memset(&g_nvTiming,0,sizeof(g_nvTiming));
 }
@@ -1638,7 +1644,8 @@ static int render_frame(int drm,struct RenderContext *ctx,uint32_t *visible,uint
             inputs[i]=(struct BrookVkQuadSource){{sources[i].fd,sources[i].syncFd,l[2],l[3],l[0],l[1],
                 (uint64_t)sources[i].words*4u},i==0?BROOK_VK_QUAD_SOURCE_IMMUTABLE:!directSource[i]};
         }
-        const struct BrookVkQuadSource output={{ctx->output,-1,width,height,0,width,ctx->outputBytes},0};
+        // The context owns one stable output BO. CE consumes it synchronously.
+        const struct BrookVkQuadSource output={{ctx->output,-1,width,height,0,width,ctx->outputBytes},1};
         stage="nv_quad_plan";
         if(!quad_plan_build_auto(scene,words,holes,&full,g_quadOcclusion,ctx->plan)){errno=ENOTSUP;goto done;}
         stage="nv_quad_submit";
@@ -1678,6 +1685,13 @@ static int render_frame(int drm,struct RenderContext *ctx,uint32_t *visible,uint
             // repeating scene capture, the quad render or the output copy.
             usleep(1000);
         }
+        if(!g_nvTiming.frames)g_nvTiming.firstNs=timing[0];
+        const struct BrookVkQuadCpuTiming cpu=brook_vk_quad_pass_cpu_timing(ctx->quad);
+        g_nvTiming.cpu.queueNs+=cpu.queueNs;
+        g_nvTiming.cpu.fenceNs+=cpu.fenceNs;
+        g_nvTiming.cpu.retireNs+=cpu.retireNs;
+        g_nvTiming.cpu.outputImports+=cpu.outputImports;
+        for(unsigned i=0;i<count;++i)g_nvTiming.syncInputs+=inputs[i].buffer.syncFd>=0;
         ++g_nvTiming.frames;
         g_nvTiming.dropped+=presentError!=0;
         g_nvTiming.backdropUploads+=!reuseBackdrop;

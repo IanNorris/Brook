@@ -5,6 +5,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 
 /* An entry unused for QUAD_CACHE_MAX_AGE submissions (about two seconds of
@@ -58,6 +59,11 @@ struct BrookVkQuadPass {
     struct QuadImage optimalTarget;
     VkBuffer frameOutput;
     VkDeviceMemory frameOutputMemory;
+    int outputPin;
+    dev_t outputDev;
+    ino_t outputIno;
+    uint64_t outputBytes;
+    struct BrookVkQuadCpuTiming cpuTiming;
     VkSemaphore wait[BROOK_VK_MAX_LAYERS];unsigned waitCount;
     /* The backdrop atlas: atlas holds mip 0's view, input-attachment set and
      * framebuffer; atlasLevel and atlasFramebuffer the other mips';
@@ -91,11 +97,21 @@ static void image_destroy(BrookVkQuadPass *p,struct QuadImage *m){
     if(m->pin>=0)close(m->pin);
     *m=(struct QuadImage){.pin=-1};
 }
-static void frame_cleanup(BrookVkQuadPass *p){
+static uint64_t quad_now_ns(void){
+    struct timespec now;
+    if(clock_gettime(CLOCK_MONOTONIC,&now))return 0;
+    return (uint64_t)now.tv_sec*1000000000ull+(uint64_t)now.tv_nsec;
+}
+static void output_cleanup(BrookVkQuadPass *p){
     if(p->frameOutput)vkDestroyBuffer(p->device,p->frameOutput,NULL);
     if(p->frameOutputMemory)vkFreeMemory(p->device,p->frameOutputMemory,NULL);
+    if(p->outputPin>=0)close(p->outputPin);
     p->frameOutput=VK_NULL_HANDLE;
     p->frameOutputMemory=VK_NULL_HANDLE;
+    p->outputPin=-1;
+}
+static void frame_cleanup(BrookVkQuadPass *p){
+    if(p->outputPin<0)output_cleanup(p);
     for(unsigned i=0;i<p->frameCount;++i)image_destroy(p,&p->frame[i]);
     p->frameCount=0;
     for(unsigned i=0;i<p->waitCount;++i)if(p->wait[i])vkDestroySemaphore(p->device,p->wait[i],NULL);
@@ -119,6 +135,7 @@ int brook_vk_quad_pass_destroy(BrookVkQuadPass *p){
     if(!p)return 1;
     if(p->pending || p->uncertain)return 0;
     frame_cleanup(p);
+    output_cleanup(p);
     image_destroy(p,&p->optimalTarget);
     atlas_destroy(p);
     if(p->glassFragment)vkDestroyShaderModule(p->device,p->glassFragment,NULL);
@@ -150,7 +167,7 @@ static BrookVkQuadPass *quad_pass_create(VkPhysicalDevice physical,VkDevice devi
         (optimalOutput?VK_FORMAT_FEATURE_TRANSFER_DST_BIT:0);
     if((tiling&sampled)!=sampled || (tiling&needed)!=needed)return NULL;
     BrookVkQuadPass *p=calloc(1,sizeof(*p));if(!p)return NULL;
-    p->atlas.pin=p->optimalTarget.pin=-1;
+    p->atlas.pin=p->optimalTarget.pin=p->outputPin=-1;
     p->optimalOutput=optimalOutput;
     p->physical=physical;p->device=device;p->queue=queue;p->family=family;
     for(unsigned i=0;i<QUAD_CACHE_SLOTS;++i)p->cache[i].pin=-1;
@@ -385,6 +402,20 @@ static int import_transfer_buffer(BrookVkQuadPass *p,const struct BrookVkGraphic
     if(vkAllocateMemory(p->device,&allocate,NULL,&allocated)!=VK_SUCCESS){close(fd);return 0;}
     *outMemory=allocated;
     return vkBindBufferMemory(p->device,buffer,allocated,0)==VK_SUCCESS;
+}
+
+static int output_buffer(BrookVkQuadPass *p,const struct BrookVkQuadSource *output,const struct stat *id){
+    const struct BrookVkGraphicsBuffer *b=&output->buffer;
+    if(output->cache && p->outputPin>=0 && p->outputDev==id->st_dev && p->outputIno==id->st_ino &&
+       p->outputBytes==b->allocationBytes)return 1;
+    output_cleanup(p);
+    if(!import_transfer_buffer(p,b,VK_BUFFER_USAGE_TRANSFER_DST_BIT,&p->frameOutput,&p->frameOutputMemory))return 0;
+    ++p->cpuTiming.outputImports;
+    if(output->cache){
+        p->outputPin=fcntl(b->fd,F_DUPFD_CLOEXEC,0);
+        p->outputDev=id->st_dev;p->outputIno=id->st_ino;p->outputBytes=b->allocationBytes;
+    }
+    return 1;
 }
 
 /* Import a linear BGRA8 DMA-BUF. The image is created at the buffer's
@@ -892,11 +923,11 @@ static BrookVkResult quad_pass_submit(BrookVkQuadPass *p,const uint32_t *scene,s
     if(!output->cache)for(unsigned i=0;i<QUAD_CACHE_SLOTS;++i)
         if(p->cache[i].live && (p->cache[i].usage&VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT)){
             image_destroy(p,&p->cache[i]);++p->stats.targetEvictions;}
+    p->cpuTiming=(struct BrookVkQuadCpuTiming){0};
     struct QuadImage *target=p->optimalOutput?optimal_target(p,scene[0],scene[1]):
         image_get(p,output,0,&outputId,VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT|VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT);
     struct QuadImage *images[BROOK_VK_MAX_LAYERS]={0};
-    if(!target || (p->optimalOutput && !import_transfer_buffer(p,&output->buffer,VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-                       &p->frameOutput,&p->frameOutputMemory)))goto reject;
+    if(!target || (p->optimalOutput && !output_buffer(p,output,&outputId)))goto reject;
     for(size_t i=0;i<count;++i)if(used[i] && !(images[i]=image_get(p,&sources[i],p->sourceModifiers[i],&ids[i],VK_IMAGE_USAGE_SAMPLED_BIT)))goto reject;
     VkSemaphore waits[BROOK_VK_MAX_LAYERS];VkPipelineStageFlags stages[BROOK_VK_MAX_LAYERS];
     for(size_t i=0;i<count;++i)if(used[i] && sources[i].buffer.syncFd>=0){
@@ -1075,7 +1106,9 @@ static BrookVkResult quad_pass_submit(BrookVkQuadPass *p,const uint32_t *scene,s
     if(vkEndCommandBuffer(p->command)!=VK_SUCCESS)goto reject;
     VkSubmitInfo submit={.sType=VK_STRUCTURE_TYPE_SUBMIT_INFO,.waitSemaphoreCount=p->waitCount,.pWaitSemaphores=waits,
         .pWaitDstStageMask=stages,.commandBufferCount=1,.pCommandBuffers=&p->command};
-    {const VkResult submitted=vkQueueSubmit(p->queue,1,&submit,p->fence);
+    {const uint64_t start=p->optimalOutput?quad_now_ns():0;
+     const VkResult submitted=vkQueueSubmit(p->queue,1,&submit,p->fence);
+     if(start)p->cpuTiming.queueNs=quad_now_ns()-start;
      if(submitted!=VK_SUCCESS){p->lastResult=submitted;p->uncertain=1;return BROOK_VK_UNCERTAIN;}}
     // A subsequent frame cannot reuse these images until this fence retires.
     for(unsigned i=0;i<uploadCount;++i)distinct[i+1]->uploaded=1;
@@ -1152,12 +1185,23 @@ BrookVkResult brook_vk_quad_pass_poll(BrookVkQuadPass *p){
 }
 BrookVkResult brook_vk_quad_pass_wait(BrookVkQuadPass *p,uint64_t timeoutNs){
     if(!p || !p->pending || p->uncertain)return BROOK_VK_REJECTED;
-    return retire(p,vkWaitForFences(p->device,1,&p->fence,VK_TRUE,timeoutNs));
+    const uint64_t start=p->optimalOutput?quad_now_ns():0;
+    const VkResult waited=vkWaitForFences(p->device,1,&p->fence,VK_TRUE,timeoutNs);
+    const uint64_t retiredAt=start?quad_now_ns():0;
+    const BrookVkResult result=retire(p,waited);
+    if(start){
+        p->cpuTiming.fenceNs+=retiredAt-start;
+        p->cpuTiming.retireNs+=quad_now_ns()-retiredAt;
+    }
+    return result;
 }
 int brook_vk_quad_pass_frame_timing(const BrookVkQuadPass *p,struct BrookVkQuadFrameTiming *out){
     if(!p || !out || !p->frameTimingValid)return 0;
     *out=p->frameTiming;
     return 1;
+}
+struct BrookVkQuadCpuTiming brook_vk_quad_pass_cpu_timing(const BrookVkQuadPass *p){
+    return p?p->cpuTiming:(struct BrookVkQuadCpuTiming){0};
 }
 int brook_vk_quad_pass_last_result(const BrookVkQuadPass *p){return p?(int)p->lastResult:0;}
 unsigned brook_vk_quad_pass_target_imports(const BrookVkQuadPass *p,uint64_t *inodes,unsigned max){
