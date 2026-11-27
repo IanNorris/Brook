@@ -8916,7 +8916,7 @@ void DebugHandleCommand(const char* cmd, uint32_t len)
             uint8_t button = 0; bool down = false;
             const bool release = StrStartsWith(sub, "button ") && InjectParseButton(sub + 7, &button, &down) && !down;
             if (!release) {
-                DebugChannelSend("inject: local seat owns input or agent run was aborted\n");
+                DebugChannelSend("inject: local seat owns input or agent is paused\n");
                 return;
             }
         }
@@ -9119,7 +9119,7 @@ void DebugHandleCommand(const char* cmd, uint32_t len)
             for (int i = 0; text[i]; i++) {
 #ifndef BROOK_HOST_TEST
                 if (AgentStatusBlocksRemoteInput()) {
-                    DebugChannelSend("inject: local seat owns input or agent run was aborted\n");
+                    DebugChannelSend("inject: local seat owns input or agent is paused\n");
                     return;
                 }
 #endif

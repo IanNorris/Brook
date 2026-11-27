@@ -93,11 +93,26 @@ int main() {
     assert(parse("messages", " 4294967295") && command.number == UINT32_MAX);
     assert(parse("prompt", " cancel 44") && session.Run(command, 2000) == 0);
     view = session.Read(2000);
-    assert(session.Choose(view, AgentButton::Abort, 2001));
-    assert(session.Read(2002).aborted && session.Read(2002).result == AgentResult::Cancelled);
-    assert(parse("finish", " 45") && session.Run(command, 2200) == -125);
-    assert(parse("begin", " 41", other) && session.Run(command, 2300 + AgentLeaseMs) == -16);
-    assert(parse("ack") && session.Run(command, 2400 + AgentLeaseMs) == 0);
-    assert(session.Read(2401 + AgentLeaseMs).acknowledged);
-    assert(parse("begin", " 41", other) && session.Run(command, 2500 + AgentLeaseMs) == 0);
+    assert(session.Choose(view, AgentButton::Pause, 2001));
+    auto paused = session.Read(2002);
+    assert(paused.paused && paused.chat && paused.result == AgentResult::Waiting && paused.pauseId == 1);
+    assert(session.Read(2300 + AgentLeaseMs).paused && session.Read(2300 + AgentLeaseMs).visible);
+    assert(session.Read(2300 + AgentLeaseMs).elapsed == paused.elapsed);
+    assert(parse("finish", " 45") && session.Run(command, 2300 + AgentLeaseMs) == -16);
+    assert(!parse("ack", " 0"));
+    assert(parse("ack", " 2") && session.Run(command, 2400 + AgentLeaseMs) == -2);
+    assert(session.Choose(paused, AgentButton::Resume, 2400 + AgentLeaseMs));
+    assert(session.Read(2401 + AgentLeaseMs).paused && session.Read(2401 + AgentLeaseMs).resumeRequested);
+    assert(parse("ack", " 1") && session.Run(command, 2500 + AgentLeaseMs) == 0);
+    assert(!session.Read(2501 + AgentLeaseMs).paused && session.Read(2501 + AgentLeaseMs).acknowledged);
+    assert(!session.Read(2501 + AgentLeaseMs).chat && session.Read(2501 + AgentLeaseMs).result == AgentResult::Waiting);
+    view = session.Read(2600 + AgentLeaseMs);
+    assert(session.Choose(view, AgentButton::Pause, 2600 + AgentLeaseMs));
+    paused = session.Read(2600 + AgentLeaseMs);
+    assert(paused.pauseId == 2 && !paused.acknowledged);
+    assert(session.Run(command, 2601 + AgentLeaseMs) == -2); // previous acknowledgement
+    assert(parse("ack", " 2") && session.Run(command, 2602 + AgentLeaseMs) == 0);
+    assert(session.Read(2603 + AgentLeaseMs).paused);
+    assert(session.Choose(paused, AgentButton::Resume, 2604 + AgentLeaseMs));
+    assert(!session.Read(2605 + AgentLeaseMs).paused);
 }

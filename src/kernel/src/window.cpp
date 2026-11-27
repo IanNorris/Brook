@@ -2992,7 +2992,7 @@ DesktopRect AgentPanelRect(const ChromeStyle& style, const AgentStatusView& view
 }
 
 constexpr AgentButton AgentButtons[] = {AgentButton::Done, AgentButton::Skip, AgentButton::Manual,
-    AgentButton::GiveBack, AgentButton::Abort, AgentButton::Chat};
+    AgentButton::GiveBack, AgentButton::Pause, AgentButton::Resume, AgentButton::Chat};
 
 DesktopRect AgentButtonRect(const ChromeStyle& style, const AgentStatusView& view,
                             DesktopRect panel, AgentButton button) {
@@ -3002,20 +3002,23 @@ DesktopRect AgentButtonRect(const ChromeStyle& style, const AgentStatusView& vie
     const int right = panel.x + panel.w - pad, baseline = panel.y + m.pixels(172) - pad - height;
     const bool prompt = view.result == AgentResult::Waiting;
     switch (button) {
-    case AgentButton::Abort: return {right - m.pixels(60), panel.y + m.pixels(6), m.pixels(60), height};
+    case AgentButton::Pause:
+    case AgentButton::Resume:
+        if (view.paused != (button == AgentButton::Resume)) return {};
+        return {right - m.pixels(60), panel.y + m.pixels(6), m.pixels(60), height};
     case AgentButton::Chat: return {right - m.pixels(126), panel.y + m.pixels(6), m.pixels(58), height};
     case AgentButton::Done:
-        return !view.aborted && (view.manual || prompt) ? DesktopRect{right - width, baseline, width, height} : DesktopRect{};
+        return !view.paused && (view.manual || prompt) ? DesktopRect{right - width, baseline, width, height} : DesktopRect{};
     case AgentButton::Skip:
-        if (!view.aborted && !view.manual && prompt && view.extra != AgentExtra::None && panel.w >= m.pixels(200))
+        if (!view.paused && !view.manual && prompt && view.extra != AgentExtra::None && panel.w >= m.pixels(200))
             return {right - 2 * width - m.pixels(8), baseline, width, height};
         return {};
     case AgentButton::Manual:
-        if (!view.aborted && !view.manual && *view.current && (!prompt || panel.w >= m.pixels(295)))
+        if (!view.paused && !view.manual && *view.current && (!prompt || panel.w >= m.pixels(295)))
             return {panel.x + pad, baseline, width, height};
         return {};
     case AgentButton::GiveBack:
-        return view.manual ? DesktopRect{right - 2 * width - m.pixels(8), baseline, width, height} : DesktopRect{};
+        return !view.paused && view.manual ? DesktopRect{right - 2 * width - m.pixels(8), baseline, width, height} : DesktopRect{};
     case AgentButton::None: return {};
     }
     return {};
@@ -3027,7 +3030,8 @@ const char* AgentButtonLabel(const AgentStatusView& view, AgentButton button) {
     case AgentButton::Skip: return view.extra == AgentExtra::Skip ? "Skip" : "Cancel";
     case AgentButton::Manual: return "I'll do it";
     case AgentButton::GiveBack: return "Give back";
-    case AgentButton::Abort: return "Abort";
+    case AgentButton::Pause: return "Pause";
+    case AgentButton::Resume: return "Resume";
     case AgentButton::Chat: return view.chat ? "Close" : "Chat";
     case AgentButton::None: return "";
     }
@@ -3078,7 +3082,8 @@ void WmDrawAgentStatus(const AgentStatusView& view, uint32_t* pixels, uint32_t s
     if (!view.active) {
         line("Agent done", view.finish, palette.text);
     } else {
-        const char* owner = view.aborted ? (view.acknowledged ? "Abort acknowledged" : "Abort requested") :
+        const char* owner = view.paused ? (view.resumeRequested ? "Resume requested" :
+                                          view.acknowledged ? "Paused: waiting for you" : "Pause requested") :
                             view.manual ? "You have input" : view.chat ? "You have keyboard" : "Agent active";
         ChromeElidedText(list, style, Font::Strong, x, y, owner, palette.accent, width - metrics.pixels(134));
         y += metrics.pixels(21);
@@ -3121,9 +3126,11 @@ void WmDrawAgentStatus(const AgentStatusView& view, uint32_t* pixels, uint32_t s
         }
         y += metrics.pixels(3);
         line("Next", view.next, palette.text);
-        if (!view.manual && view.result == AgentResult::Waiting)
+        if (!view.paused && !view.manual && view.result == AgentResult::Waiting)
             ChromeElidedText(list, style, Font::Label, x, y, view.prompt, palette.accent, width);
-        if (view.manual)
+        if (view.paused)
+            ChromeElidedText(list, style, Font::Label, x, y, "Type a reason or press Resume.", palette.accent, width);
+        else if (view.manual)
             ChromeElidedText(list, style, Font::Label, x, y, "Finish the step or give input back.", palette.accent, width);
         for (const auto action : AgentButtons) {
             const auto button = AgentButtonRect(style, view, rect, action);

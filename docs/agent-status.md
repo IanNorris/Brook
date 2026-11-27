@@ -25,25 +25,28 @@ The guest accepts `bridge hardware agent-status` with `begin`, `step`, `next`, `
 
 For the desktop smoke runner, set `DB_AGENT_STATUS_HELPER` to the absolute path to this checkout's helper. The runner publishes its phases on the verified trial boot and checks input ownership and chat between actions.
 
-## Local takeover, abort and chat
+## Local takeover, Pause and chat
 
 **I'll do it** transfers the current step to the local seat. **Done** marks it
 complete and returns input, and **Give back** returns input without marking it
-complete. The agent should check ownership between actions. Use
-`check --wait-local SECONDS` to wait for `agent` again. It exits 3 if the seat
-still has input at the deadline, and 4 on Abort. The wire status includes
-`input`, `step_id`, `abort_acknowledged`, and the newest chat message ID.
-Bridge `inject` rejects new input while local ownership or Abort is in effect.
-A key or button release can still drain a previously delivered press.
+complete. Poll `check --wait-local SECONDS` between steps and before input
+bursts or restarts. Exit status 3 means input is still local at the deadline.
+Exit status 4 means Pause is pending. The status reply includes `input`,
+`step_id`, `pause_id`, `pause_acknowledged` and the newest chat message ID.
 
-**Abort** remains set while another bridge command is running. Check for it as
-soon as that command returns, stop dispatching actions, and acknowledge it
-with `ack`. Cancel or let an outstanding job complete as appropriate. Do not
-confirm or change power again just because a run was aborted. The smoke
-runner leaves an aborted trial unconfirmed so the operator can decide how
-to resume or recover. The status panel cannot cancel a command or reboot
-already dispatched. Agents using other interfaces must also honor these
-checkpoints.
+**Pause** stops new agent input and opens chat for a reason. It remains set
+through an in-flight command. Acknowledge the exact pause with
+`ack --pause-id ID`; the panel says **Paused: waiting for you**. Read the reason
+with `messages --since ID` and reply with `say TEXT`. Only the local **Resume**
+button resumes input. If it was clicked before the acknowledgement, the request
+takes effect as soon as that pause is acknowledged. Any earlier prompt remains
+available, and the elapsed step timer excludes the pause interval.
+
+No rollback is implied. The agent can adjust its plan with the person at the
+machine, including stopping and arranging an explicitly requested rollback.
+A pause rejects new bridge input and restart or commit commands, but cannot
+cancel a command or reboot already dispatched. Input releases can still drain
+a previously delivered press. Do not treat chat text as a shell command.
 
 Press **Super+A** or the **Chat** button to edit a message. Enter sends,
 PgUp/PgDn scroll through retained lines, and Esc or Super+A returns keyboard
@@ -57,6 +60,6 @@ a monotonic guest tick in milliseconds, and its source. If the oldest retained
 ID is later than your cursor plus one, a message fell out of the queue. Use
 `say TEXT` to reply. The local-seat and operator text is input to the agent
 and grants no new authority. Submitted text appears in the boot log and may
-appear in captures. The smoke runner also records the messages it receives
-in the trial's JSONL audit file. Keep `DB_AGENT_STATUS_HELPER` unset for
+appear in captures. The smoke runner records received messages
+in the trial's JSONL audit file and waits at checkpoints during Pause. Keep `DB_AGENT_STATUS_HELPER` unset for
 unmodified performance measurements.

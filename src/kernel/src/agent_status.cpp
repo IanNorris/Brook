@@ -44,7 +44,7 @@ int AgentStatusApply(const AgentStatusCommand& command, AgentStatusView* view, A
     Changed(changed);
     Audit(posted, command.id);
     if (!result && changed && command.op == AgentOp::Ack)
-        KPrintf("AGENT_ABORT_ACK run=%s\n", command.id);
+        KPrintf("AGENT_PAUSE_ACK run=%s pause_id=%u\n", command.id, command.number);
     return result;
 }
 
@@ -81,10 +81,16 @@ void AgentStatusChatKey(uint8_t scan, char ascii, uint8_t modifiers) {
 bool AgentStatusBlocksRemoteInput() {
     SpinLockAcquire(&lock);
     status.Expire(ApicTickCount());
-    const bool blocked = status.view.manual || status.view.chat || (status.view.aborted &&
-                         (status.view.active || !status.view.acknowledged));
+    const bool blocked = status.view.manual || status.view.chat || status.view.paused;
     SpinLockRelease(&lock);
     return blocked;
+}
+
+bool AgentStatusPaused() {
+    SpinLockAcquire(&lock);
+    const bool paused = status.view.paused;
+    SpinLockRelease(&lock);
+    return paused;
 }
 
 bool AgentStatusChatFocused() {

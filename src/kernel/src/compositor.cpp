@@ -2481,7 +2481,7 @@ static ShellFrame CaptureShellFrame(uint32_t width, uint32_t height, uint64_t no
     if (agentVisible) {
         const auto hover = WmAgentStatusButton(frame.agent, primary.w, primary.h,
                                               frame.agentMouseX, frame.agentMouseY);
-        const uint64_t key = 1u + (frame.agent.revision << 32) + uint64_t(frame.agent.elapsed) * 8 +
+        const uint64_t key = 1u + (frame.agent.revision << 32) + uint64_t(frame.agent.elapsed) * 16 +
                              uint64_t(hover) + (uint64_t(WmDesktopMetrics().percent) << 24) +
                              WmBackdropStyleVersion();
         append(agent, primary, key, 0);

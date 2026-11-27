@@ -2346,9 +2346,11 @@ bool DebugHardwareHandleCommand(const char* command,uint32_t length){
             reply.text(",\"visible\":"); reply.text(view.visible ? "true" : "false");
             reply.text(",\"prompt_id\":"); reply.number(view.promptId);
             reply.text(",\"result\":"); reply.quoted(AgentResultName(view.result));
-            reply.text(",\"input\":"); reply.quoted(view.aborted ? "aborted" :
+            reply.text(",\"input\":"); reply.quoted(view.paused ? "paused" :
                                                        (view.manual || view.chat) ? "local" : view.active ? "agent" : "free");
-            reply.text(",\"abort_acknowledged\":"); reply.text(view.acknowledged ? "true" : "false");
+            reply.text(",\"pause_id\":"); reply.number(view.pauseId);
+            reply.text(",\"pause_acknowledged\":"); reply.text(view.acknowledged ? "true" : "false");
+            reply.text(",\"resume_requested\":"); reply.text(view.resumeRequested ? "true" : "false");
             reply.text(",\"step_id\":"); reply.number(view.stepId);
             reply.text(",\"latest_message\":"); reply.number(view.latestMessage);
             if (request.op == AgentOp::Messages) {
@@ -2392,6 +2394,14 @@ bool DebugHardwareHandleCommand(const char* command,uint32_t length){
            strcmp(verb,"retry") && strcmp(verb,"force_power_off") && strcmp(verb,"force_restart")){
             DebugChannelSend("{\"power_error\":\"Unsupported power operation\"}\n");return true;
         }
+#if defined(BROOK_BRIDGE_V3) && !defined(BROOK_HOST_TEST)
+        if (DebugChannelReplyAuthenticated() && AgentStatusPaused() &&
+            (!strcmp(verb,"restart") || !strcmp(verb,"restart_boot") || !strcmp(verb,"restart_software") ||
+             !strcmp(verb,"restart_force") || !strcmp(verb,"force_restart") || !strcmp(verb,"commit"))) {
+            DebugChannelSend("{\"power_error\":\"Agent is paused by the local seat\"}\n");
+            return true;
+        }
+#endif
         char state[24]{};int error=0;
         if (pendingBoot || pendingSoftware) {
             ShutdownRestartPending(pendingBoot?RestartReason::BootUpdate:RestartReason::SoftwareUpdate);

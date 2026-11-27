@@ -180,7 +180,7 @@ def main():
         key(qmp, "esc", False)
         assert ask("status")["input"] == "agent"
 
-        # The local Abort is retained while the v3 command channel is busy.
+        # A local Pause is retained while the v3 command channel is busy.
         move(guest, qmp, width - 54, 28)
         with ThreadPoolExecutor(max_workers=1) as worker:
             command = worker.submit(guest.call, "hw_command", command="inject sleep 2000")
@@ -188,18 +188,34 @@ def main():
             assert not command.done()
             press(qmp)
             assert "sleep done" in command.result(timeout=8)["reply"]
-        aborted = ask("status")
-        assert aborted["input"] == "aborted" and not aborted["abort_acknowledged"], aborted
-        assert "run was aborted" in guest.call("hw_command", command="inject move 50 50")["reply"]
-        assert ask("ack")["abort_acknowledged"]
-        finish = ask("finish", "Aborted safely".encode().hex())
+        paused = ask("status")
+        assert paused["input"] == "paused" and not paused["pause_acknowledged"], paused
+        assert "agent is paused" in guest.call("hw_command", command="inject move 50 50")["reply"]
+        boot = hardware.load_session(guest.session)["guest_boot_id"]
+        power = guest.call("hw_command", command=f"bridge hardware power {uuid.uuid4().hex} restart {boot}")
+        assert power["power_error"] == "Agent is paused by the local seat"
+        ack = ask("ack", paused["pause_id"])
+        assert ack["input"] == "paused" and ack["pause_acknowledged"], ack
+        for letter in ("w", "a", "i", "t", "ret"):
+            key(qmp, letter, True)
+            key(qmp, letter, False)
+        reason = ask("messages", 2)["messages"]
+        assert [item["text"] for item in reason] == ["wait"], reason
+        pause_frame, _ = frame("pause")
+        click(guest, qmp, width - 54, 28)
+        resumed = ask("status")
+        assert resumed["input"] == "agent" and resumed["pause_id"] == paused["pause_id"], resumed
+        input_reply = guest.call("hw_command", command="inject move 50 50")
+        assert "local seat owns input" not in input_reply["reply"]
+        finish = ask("finish", "Checks passed".encode().hex())
         assert finish["visible"] and not finish["active"]
         time.sleep(5.2)
         assert not ask("status")["visible"]
         (args.output / "verdict.json").write_text(json.dumps(
             {"frame": shown, "done": consumed, "skipped": skipped, "manual": manual,
              "local_messages": messages, "agent_messages": replies, "chat_frame": chat_frame,
-             "aborted": aborted,
+             "paused": paused, "pause_ack": ack, "pause_frame": pause_frame, "reason": reason,
+             "restart_refused": power, "resumed": resumed,
              "finish": finish, "expired": ask("status")}, indent=2) + "\n")
     finally:
         guest.stop()

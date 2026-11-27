@@ -49,10 +49,9 @@ def request(hardware, session, status, op, *args):
         if not error:
             return reply
         if error != errno.EAGAIN or attempt == 4:
-            raise OSError(error, {errno.EBUSY: "another status or prompt is already active",
+            raise OSError(error, {errno.EBUSY: "another status, prompt, or pause is active",
                                   errno.ENOENT: "status does not exist or has expired",
-                                  errno.EEXIST: "use a fresh status ID",
-                                  errno.ECANCELED: "local Abort has stopped this run"}.get(error, "agent status refused"))
+                                  errno.EEXIST: "use a fresh status ID"}.get(error, "agent status refused"))
         time.sleep(0.12)
 
 
@@ -62,8 +61,8 @@ def wait_for(ask, prompt_id, timeout):
         reply = ask("status")
         if reply["prompt_id"] != prompt_id:
             raise RuntimeError("prompt changed while waiting")
-        if reply["input"] == "aborted":
-            return dict(reply, result="aborted")
+        if reply["input"] == "paused":
+            return dict(reply, result="paused")
         if reply["input"] == "local":
             return dict(reply, result="manual")
         if reply["result"] != "waiting":
@@ -118,7 +117,7 @@ def main():
     p.add_argument("--timeout", type=bounded_int(1, 600), default=60)
     ops.add_parser("status")
     ops.add_parser("clear")
-    ops.add_parser("ack")
+    ops.add_parser("ack").add_argument("--pause-id", type=bounded_int(1, 2**32 - 1))
     ops.add_parser("messages").add_argument("--since", type=bounded_int(0, 2**32 - 1), default=0)
     ops.add_parser("check").add_argument("--wait-local", type=bounded_int(0, 600), default=0,
                                           metavar="SECONDS")
@@ -147,6 +146,11 @@ def main():
             result = ask(args.op, args.text)
         elif args.op == "messages":
             result = read_messages(ask, args.since)
+        elif args.op == "ack":
+            pause_id = args.pause_id or ask("status").get("pause_id")
+            if not pause_id:
+                raise RuntimeError("there is no pause to acknowledge")
+            result = ask("ack", pause_id)
         elif args.op == "check":
             result = wait_for_input(ask, args.wait_local)
         else:
@@ -155,9 +159,9 @@ def main():
         parser.exit(1, f"agent_status: {error}\n")
     print(json.dumps(result, sort_keys=True))
     if args.op == "check":
-        return {"agent": 0, "free": 2, "local": 3, "aborted": 4}[result["input"]]
+        return {"agent": 0, "free": 2, "local": 3, "paused": 4}[result["input"]]
     if args.op in ("prompt", "wait"):
-        return {"timeout": 2, "manual": 3, "aborted": 4}.get(result["result"], 0)
+        return {"timeout": 2, "manual": 3, "paused": 4}.get(result["result"], 0)
     return 0
 
 
