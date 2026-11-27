@@ -210,15 +210,32 @@ int64_t NvDrmIoctl(NvDrmFile* f, uint64_t cmd, uint64_t arg) {
         [](void*) { return ClockNowNs(1); },
         [](void*) { Process* self = ProcessCurrent(); if (!self || HasPendingSignals()) return false;
                     self->wakeupTick = ApicTickCount() + 1; SchedulerBlockInterruptible(self); return !HasPendingSignals(); }};
-    // Sleeping fence waits must release the file lock so completions can advance.
+    // File-class ioctls that sleep (a synchronous VM_BIND behind queued async binds) release
+    // the file lock while blocked, so the poller and other threads keep going (28 Nov).
+    nvdrm::UserAccess locked = u;
+    locked.ctx = f;
+    locked.sleep_tick = [](void* ctx) {
+        auto* file = static_cast<NvDrmFile*>(ctx);
+        Process* self = ProcessCurrent(); if (!self || HasPendingSignals()) return false;
+        KMutexUnlock(&file->lock);
+        self->wakeupTick = ApicTickCount() + 1; SchedulerBlockInterruptible(self);
+        KMutexLock(&file->lock);
+        return !HasPendingSignals(); };
     const uint32_t nr = nvdrm::IocNr(cmd);
+    const nvdrm::IoctlLock lockClass = nvdrm::IoctlLockClass(cmd);
     int64_t r;
-    if (nr == nvdrm::NR_SYNCOBJ_WAIT || nr == nvdrm::NR_SYNCOBJ_TIMELINE_WAIT) {
-        // waits sleep without the file lock (GpuSyncTable has its own): retire finished work
-        // under the lock first, then wait without touching queues or rings (the poller pumps)
-        KMutexLock(&f->lock);
-        if (f->core.be) { if (f->core.job_count) nvdrm::Pump(f->core); nvdrm::PumpExec(f->core); }
-        KMutexUnlock(&f->lock);
+    if (lockClass == nvdrm::IoctlLock::None) {
+        // Syncobj table and fences are self-locked; never pump without the file lock.
+        r = nvdrm::Ioctl(f->core, u, cmd, arg, false);
+    }
+    else if (lockClass == nvdrm::IoctlLock::Wait) {
+        // Waits sleep without the file lock (GpuSyncTable has its own). Retire finished work
+        // first only when the lock is free: the 1 ms poller pumps otherwise, and blocking here
+        // queued every waiting thread behind VM_BIND/EXEC (BG3 level load, 27 Nov).
+        if (KMutexTryLock(&f->lock)) {
+            if (f->core.be) { if (f->core.job_count) nvdrm::Pump(f->core); nvdrm::PumpExec(f->core); }
+            KMutexUnlock(&f->lock);
+        }
         r = nvdrm::Ioctl(f->core, u, cmd, arg, false);
     }
     else if (nvdrm::IocType(cmd) == 'd' && nr == nvdrm::kDrmCommandBase + nvdrm::NV_GEM_CPU_PREP) {
@@ -235,7 +252,7 @@ int64_t NvDrmIoctl(NvDrmFile* f, uint64_t cmd, uint64_t arg) {
         KMutexUnlock(&f->lock);
         if (!r) r = nvdrm::WaitCpuPrep(u, prep, fences);
     }
-    else { KMutexLock(&f->lock); r = nvdrm::Ioctl(f->core, u, cmd, arg); KMutexUnlock(&f->lock); }
+    else { KMutexLock(&f->lock); r = nvdrm::Ioctl(f->core, locked, cmd, arg); KMutexUnlock(&f->lock); }
     // M5 bring-up: failing ioctls (except expected waits/busy) go to the kernel log, rate-limited.
     static uint32_t logged = 0;
     if (r < 0 && r != nvdrm::kETIME && r != nvdrm::kEBUSY && logged < 400) {

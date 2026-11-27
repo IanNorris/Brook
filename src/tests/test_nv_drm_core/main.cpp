@@ -12,6 +12,8 @@
 
 #include <cstdlib>
 #include <thread>
+#include <atomic>
+#include <mutex>
 
 // Host stubs for the kernel heap and mutex (as test_intel_bdw_buffer).
 extern "C" void* kmalloc(uint64_t n) { return std::malloc(n); }
@@ -499,6 +501,80 @@ static void TestScale(const DeviceInfo& dev) {
     std::printf("scale: %u BOs / mappings, BO cap %u\n", N, kMaxBos);
 }
 
+// 28 Nov: ioctl lock classes for the live node, a synchronous VM_BIND revalidating after a sleep
+// that dropped the file lock, and syncobj ioctls racing locked GEM traffic without the lock.
+static File* g_relock_file; static uint32_t g_relock_bo; static GpuFence* g_relock_gate; static int g_relock_sleeps;
+static void TestIoctlLocks(const DeviceInfo& dev) {
+    assert(IoctlLockClass(Cmd(NR_SYNCOBJ_CREATE, sizeof(DrmSyncobjCreate))) == IoctlLock::None);
+    assert(IoctlLockClass(Cmd(NR_SYNCOBJ_RESET, sizeof(DrmSyncobjArray))) == IoctlLock::None);
+    assert(IoctlLockClass(Cmd(NR_SYNCOBJ_TIMELINE_SIGNAL, sizeof(DrmTimelineArray))) == IoctlLock::None);
+    assert(IoctlLockClass(Cmd(NR_GET_CAP, sizeof(DrmGetCap))) == IoctlLock::None);
+    assert(IoctlLockClass(Cmd(NR_SYNCOBJ_WAIT, sizeof(DrmSyncobjWait))) == IoctlLock::Wait);
+    assert(IoctlLockClass(Cmd(NR_SYNCOBJ_TIMELINE_WAIT, sizeof(DrmTimelineWait))) == IoctlLock::Wait);
+    assert(IoctlLockClass(Cmd(kDrmCommandBase + NV_VM_BIND, sizeof(VmBind))) == IoctlLock::File);
+    assert(IoctlLockClass(Cmd(kDrmCommandBase + NV_GEM_NEW, sizeof(GemNew))) == IoctlLock::File);
+    assert(IoctlLockClass(Cmd(kDrmCommandBase + NV_EXEC, sizeof(Exec))) == IoctlLock::File);
+    assert(IoctlLockClass(Cmd(NR_GEM_CLOSE, sizeof(GemClose))) == IoctlLock::File);
+    assert(IoctlLockClass(0x5401) == IoctlLock::File);   // not a DRM ioctl
+
+    static File f; f.Init(&dev, &kFakeBe);
+    NvVmInit vm{0xff00000000ull, (1ull << 40) - 0xff00000000ull}; assert(NvIo(f, NV_VM_INIT, &vm, sizeof(vm)) == 0);
+    auto& pt = g_fake.vas[f.vas];
+    {   // sync VM_BIND behind a queued async bind: the BO closes while the bind sleeps unlocked
+        const uint32_t h = NewBo(f, 8192, GEM_DOMAIN_GART); assert(h);
+        DrmSyncobjCreate sa{0, 0}; assert(Io(f, NR_SYNCOBJ_CREATE, sa) == 0);
+        GpuFence* gate = GpuFenceCreate(false);
+        { GpuSync* s = f.syncs.Get(sa.handle); assert(GpuSyncReplace(s, gate)); GpuSyncUnref(s); }
+        assert(Bind(f, {Sparse(0x50000000, kPage)}, VM_BIND_RUN_ASYNC, {{SYNC_SYNCOBJ, sa.handle, 0}}) == 0 && f.job_count == 1);
+        g_relock_file = &f; g_relock_bo = h; g_relock_gate = gate; g_relock_sleeps = 0;
+        const UserAccess other{nullptr, U.read, U.write, U.now_ns, [](void*) {
+            if (g_relock_sleeps++ == 0) {   // another thread, while the file lock is released
+                GemClose c{g_relock_bo, 0}; assert(Ioctl(*g_relock_file, U, Cmd(NR_GEM_CLOSE, sizeof(c)), uint64_t(&c)) == 0);
+                assert(GpuFenceComplete(g_relock_gate, true));
+            }
+            g_now += 1000000; return true; }};
+        std::vector<BindOp> ops{Map(h, 0x60000000, kPage)};
+        VmBind v{}; v.op_count = 1; v.op_ptr = uint64_t(ops.data());
+        assert(Ioctl(f, other, Cmd(kDrmCommandBase + NV_VM_BIND, sizeof(v)), uint64_t(&v)) == kENOENT);
+        assert(g_relock_sleeps == 1 && f.job_count == 0 && !pt.count(0x60000000) && pt.count(0x50000000));
+        assert(Bind(f, {Unmap(0x50000000, kPage, true)}) == 0);
+        GpuFenceUnref(gate);
+        DrmSyncobjDestroy d{sa.handle, 0}; assert(Io(f, NR_SYNCOBJ_DESTROY, d) == 0);
+    }
+    {   // unlocked syncobj ioctls (pump=false) race locked GEM_NEW/GEM_CLOSE on the same file
+        std::atomic<bool> stop{false}; std::atomic<int> failures{0}, rounds{0};
+        std::vector<std::thread> ts;
+        for (int t = 0; t < 4; ++t) ts.emplace_back([&] {
+            while (!stop) {
+                auto io = [&](uint32_t nr, auto& x) { return Ioctl(f, U, Cmd(nr, sizeof(x)), uint64_t(&x), false); };
+                DrmSyncobjCreate c{0, 0}; if (io(NR_SYNCOBJ_CREATE, c) || !c.handle) { ++failures; continue; }
+                uint32_t h = c.handle; DrmSyncobjArray a{uint64_t(&h), 1, 0};
+                if (io(NR_SYNCOBJ_SIGNAL, a)) ++failures;
+                DrmSyncobjWait w{uint64_t(&h), 0, 1, DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL, 0, 0, 0};
+                if (io(NR_SYNCOBJ_WAIT, w)) ++failures;
+                uint64_t pt0 = 7; DrmTimelineArray q{uint64_t(&h), uint64_t(&pt0), 1, 0};
+                if (io(NR_SYNCOBJ_QUERY, q)) ++failures;
+                if (io(NR_SYNCOBJ_RESET, a)) ++failures;
+                DrmSyncobjDestroy d{h, 0}; if (io(NR_SYNCOBJ_DESTROY, d)) ++failures;
+                ++rounds;
+            }
+        });
+        std::mutex fileLock;
+        for (int i = 0; i < 3000; ++i) {
+            std::lock_guard<std::mutex> g(fileLock);
+            const uint32_t h = NewBo(f, 4096, GEM_DOMAIN_GART); assert(h);
+            GemClose c{h, 0}; assert(Io(f, NR_GEM_CLOSE, c) == 0);
+        }
+        while (rounds < 2000) std::this_thread::yield();
+        stop = true; for (auto& t : ts) t.join();
+        assert(failures == 0);
+        uint32_t live = 0; for (uint32_t id = 1; id < 1u << 20 && live == 0; id += 997) if (GpuSync* s = f.syncs.Get(id)) { GpuSyncUnref(s); ++live; }
+        DrmSyncobjCreate c{0, 0}; assert(Io(f, NR_SYNCOBJ_CREATE, c) == 0 && c.handle);   // table still has room (no leaked slots)
+    }
+    f.Close();
+    assert(g_fake.vram_used() == 0 && g_fake.sys.empty());
+}
+
 int main() {
     TestVramHeap();
     DeviceInfo dev;
@@ -578,6 +654,7 @@ int main() {
     }
     f.Close();
     TestMemory(dev);
+    TestIoctlLocks(dev);
     TestScale(dev);
     TestExec(dev);
     TestPrime(dev);

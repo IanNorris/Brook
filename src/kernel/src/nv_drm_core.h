@@ -102,7 +102,10 @@ struct UserAccess {
     bool (*read)(void* ctx, void* dst, uint64_t src, uint64_t n);
     bool (*write)(void* ctx, uint64_t dst, const void* src, uint64_t n);
     uint64_t (*now_ns)(void* ctx);
-    bool (*sleep_tick)(void* ctx);   // block ~1 ms; false if a signal is pending
+    // Block ~1 ms; false if a signal is pending. On the live node a File-class ioctl's sleep
+    // releases the file lock while it blocks (28 Nov): code that sleeps must revalidate any
+    // File state it checked before the sleep.
+    bool (*sleep_tick)(void* ctx);
 };
 
 constexpr uint32_t kMaxChannels = 16, kMaxObjects = 8, kMaxSyncobjs = 256;
@@ -836,13 +839,17 @@ inline int64_t VmBindIoctl(File& f, const UserAccess& u, uint64_t arg) {
     for (uint32_t i = 0; i < v.op_count; ++i) if (int64_t e = BindCheck(f, ops[i])) return e;
     if (!async) {   // in order: earlier async binds run first
         const uint64_t deadline = u.now_ns(u.ctx) + 15000000000ull;
+        bool slept = false;
         while (f.job_count) {
             PumpExec(f);
             Pump(f);
             if (!f.job_count) break;
             if (u.now_ns(u.ctx) >= deadline) return kEBUSY;
             if (!u.sleep_tick(u.ctx)) return -4;
+            slept = true;
         }
+        // The sleep dropped the file lock: a BO may have closed or the VAS changed meanwhile.
+        if (slept) for (uint32_t i = 0; i < v.op_count; ++i) if (int64_t e = BindCheck(f, ops[i])) return e;
         return RunOps(f, ops, v.op_count);
     }
     SyncDesc waits[kMaxJobSyncs], sigs[kMaxJobSyncs];
@@ -972,6 +979,26 @@ inline void File::Close() {
     bos.release();
     GpuFenceUnref(last_exec); last_exec = nullptr;
     syncs.CloseAll();
+}
+
+// Which lock an ioctl needs on the live node (nv_drm.cpp), 28 Nov: BG3's upload threads
+// serialised on the per-file mutex. Syncobj handles live in the self-locked GpuSyncTable and
+// their fences are refcounted, so syncobj ioctls (and VERSION/GET_CAP) run without the file
+// lock and never pump. Waits sleep unlocked and only opportunistically pump first. Everything
+// that touches BOs, the VAS, channels or job queues keeps the file lock.
+enum class IoctlLock : uint8_t { None, Wait, File };
+inline IoctlLock IoctlLockClass(uint64_t cmd) {
+    if (IocType(cmd) != 'd') return IoctlLock::File;
+    switch (IocNr(cmd)) {
+        case NR_VERSION: case NR_GET_CAP:
+        case NR_SYNCOBJ_CREATE: case NR_SYNCOBJ_DESTROY: case NR_SYNCOBJ_RESET: case NR_SYNCOBJ_SIGNAL:
+        case NR_SYNCOBJ_QUERY: case NR_SYNCOBJ_TIMELINE_SIGNAL: case NR_SYNCOBJ_TRANSFER:
+            return IoctlLock::None;
+        case NR_SYNCOBJ_WAIT: case NR_SYNCOBJ_TIMELINE_WAIT:
+            return IoctlLock::Wait;
+        default:
+            return IoctlLock::File;
+    }
 }
 
 // pump=false: the caller does not hold the file lock (syncobj waits sleep unlocked), so the
