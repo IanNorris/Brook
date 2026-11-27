@@ -451,7 +451,7 @@ struct DetachedShell {
         list(storage.cmds, sizeof(storage.cmds) / sizeof(*storage.cmds), storage.text, sizeof(storage.text)),
         geometry{}, key(0), styleKey(0), built(false) {}
 };
-// Allocated when an extra output first shows a taskbar.
+// Allocated when an output first needs a kernel-built taskbar.
 DetachedShell* g_detached[ShellServiceDetachedLimit] = {};
 
 uint64_t ShellStyleKey(const ChromeShellConfig& config)
@@ -468,8 +468,13 @@ uint64_t ShellStyleKey(const ChromeShellConfig& config)
 uint64_t ShellServiceCaptureDetached(uint32_t slot, const WmShellSurface& surface, uint32_t width, uint32_t height,
                                      uint64_t now, int32_t mx, int32_t my)
 {
-    // The model scratch belongs to the registered service's storage.
-    if (slot >= ShellServiceDetachedLimit || !__atomic_load_n(&g_registered, __ATOMIC_ACQUIRE) || !g_shell) return 0;
+    if (slot >= ShellServiceDetachedLimit) return 0;
+    // The compositor can build a taskbar before the shell has registered.
+    // Share its compositor-thread scratch once the storage has been constructed.
+    {
+        Lock lock;
+        if (!g_shell) g_shell = new (g_storage) ShellStorage{};
+    }
     DetachedShell*& d = g_detached[slot];
     if (!d) {
         void* storage = kmalloc(sizeof(DetachedShell));

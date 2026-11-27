@@ -343,7 +343,8 @@ def nv_glass_icd(path):
 def embed_nv_glass(args, initrd, rc):
     icd, mesa, library = nv_glass_icd(args.nv_glass_icd)
     start = (b'run --service --once --console --uid 1000 /boot/VKSUP.ELF --nv-glass '
-             + str(icd).encode('ascii') + b' /boot/VKRENDER.ELF')
+             + str(icd).encode('ascii') + (b' --nv-glass-no-blur' if args.nv_glass_no_blur else b'')
+             + b' /boot/VKRENDER.ELF')
     if len(start) >= 256:  # Kernel Console MAX_LINE includes the terminator.
         raise ValueError('NVK ICD path is too long for the boot service command')
 
@@ -368,6 +369,7 @@ def embed_nv_glass(args, initrd, rc):
         'package': str(package),
         'services': services,
         'icd': str(icd),
+        'blur': not args.nv_glass_no_blur,
         'icd_sha256': sha(icd),
         'driver': str(library),
         'driver_sha256': sha(library),
@@ -519,10 +521,12 @@ def desktop_payload(args, initrd):
         if line not in rc:
             raise SystemExit('--xwm: no /boot/bin/WAYLANDD service line in INIT.RC')
         rc = rc.replace(line, line[:-1] + b' --xwayland /nix/profile/bin/Xwayland --xwm /boot/bin/BROOKXWM\n')
+    # Give the shell service a head start on the first overlay capture.
+    rc = add_clearwater_start(rc)
     glass = None
     if args.nv_glass:
         rc, glass = embed_nv_glass(args, initrd, rc)
-    return add_clearwater_start(rc), storage, glass
+    return rc, storage, glass
 
 
 
@@ -775,7 +779,9 @@ def main():
     p.add_argument('--tcp-markers', action='store_true',
                    help='/etc markers for the experimental windowed TCP sender (async send + adaptive 16-slot flight)')
     p.add_argument('--nv-glass', action='store_true',
-                   help='opt into the single-output RTX Glass renderer; CPU composition is the default')
+                   help='opt into the RTX Glass renderer; CPU composition is the default')
+    p.add_argument('--nv-glass-no-blur', action='store_true',
+                   help='disable backdrop blur for a matched RTX Glass timing control')
     p.add_argument('--nv-glass-icd', type=Path, metavar='NVK_ICD_JSON',
                    help='exact Mesa NVK ICD in the /nix store on BROOK_SYSTEM, required by --nv-glass')
     p.add_argument('--nv-display', action='store_true',
@@ -842,6 +848,8 @@ def main():
                    help='store-manifest.json of a store built with --nv-gsp-firmware: /etc/nv-gsp-firmware names '
                         'the store copy (the store itself must be the one this set boots)')
     args = p.parse_args()
+    if args.nv_glass_no_blur and not args.nv_glass:
+        p.error('--nv-glass-no-blur requires --nv-glass')
     if args.nv_glass != bool(args.nv_glass_icd):
         p.error('--nv-glass and --nv-glass-icd must be used together')
     if args.nv_glass:

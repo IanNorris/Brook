@@ -26,7 +26,7 @@ static bool monotonic_ns(uint64_t *ns){
 }
 
 int main(int argc,char **argv){
-    int partial=0,asyncPartial=0,traceSource=0,pipeline=0;
+    int partial=0,asyncPartial=0,traceSource=0,pipeline=0,nvNoBlur=0;
     const char *socketPath=NULL,*renderer=NULL,*nvIcd=NULL;
     for(int i=1;i<argc;++i){
         if(!strcmp(argv[i],"--partial") && !partial && !asyncPartial)partial=1;
@@ -35,12 +35,13 @@ int main(int argc,char **argv){
         else if(!strcmp(argv[i],"--pipeline") && !pipeline)pipeline=1;
         else if(!strcmp(argv[i],"--gpu-source") && !socketPath && i+1<argc)socketPath=argv[++i];
         else if(!strcmp(argv[i],"--nv-glass") && !nvIcd && i+1<argc)nvIcd=argv[++i];
+        else if(!strcmp(argv[i],"--nv-glass-no-blur") && !nvNoBlur)nvNoBlur=1;
         else if(!renderer && argv[i][0]!='-')renderer=argv[i];
         else return 2;
     }
     if(!renderer || renderer[0]!='/' || (socketPath && socketPath[0]!='/') || (traceSource && !socketPath) ||
-       (pipeline && !asyncPartial) || (nvIcd && (nvIcd[0]!='/' || partial || asyncPartial || socketPath))){
-        fprintf(stderr,"usage: brook-desktop-supervisor [--partial | --async-partial [--pipeline]] [--gpu-source /socket] [--trace-gpu-source] [--nv-glass /nvk-icd.json] /absolute/path/to/brook-desktop-renderer\n");return 2;
+       (pipeline && !asyncPartial) || (nvNoBlur && !nvIcd) || (nvIcd && (nvIcd[0]!='/' || partial || asyncPartial || socketPath))){
+        fprintf(stderr,"usage: brook-desktop-supervisor [--partial | --async-partial [--pipeline]] [--gpu-source /socket] [--trace-gpu-source] [--nv-glass /nvk-icd.json [--nv-glass-no-blur]] /absolute/path/to/brook-desktop-renderer\n");return 2;
     }
     if(nvIcd){
         if(access(nvIcd,R_OK)!=0){
@@ -48,7 +49,7 @@ int main(int argc,char **argv){
             return 0;
         }
         if(setenv("VK_DRIVER_FILES",nvIcd,1) || setenv("BROOK_RENDER_NV_GLASS","1",1) ||
-           setenv("BROOK_RENDER_BLUR","1",0) || setenv("BROOK_RENDER_PIPELINE","1",1) ||
+           setenv("BROOK_RENDER_BLUR",nvNoBlur?"0":"1",nvNoBlur) || setenv("BROOK_RENDER_PIPELINE","1",1) ||
            unsetenv("BROOK_RENDER_PARTIAL") || unsetenv("BROOK_RENDER_ASYNC_PARTIAL") ||
            unsetenv("BROOK_DESKTOP_GPU_SOCKET"))return 1;
     }

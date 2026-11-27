@@ -50,6 +50,11 @@ struct nv_gem_new {struct nv_gem_info info;uint32_t channel_hint,align;};
 enum { NV_GEM_VRAM=2, NV_GEM_GART=4, NV_GEM_MAPPABLE=8 };
 _Static_assert(sizeof(struct nv_gem_new)==48,"Nouveau GEM_NEW ABI");
 static int g_nvGlass;
+static struct {
+    uint64_t client,backdrop,chrome,overlay,submit,wait,present;
+    struct BrookVkQuadFrameTiming gpu;
+    unsigned frames,gpuFrames,retries,dropped,backdropUploads;
+} g_nvTiming;
 struct map_offset {uint32_t handle,pad;uint64_t offset,flags,extensions;};
 struct prime {uint32_t handle,flags;int32_t fd;};
 struct gem_close {uint32_t handle,pad;};
@@ -345,6 +350,23 @@ static int scanout_pick(void){
  * with BROOK_DESKTOP_FOCUS_QUERY every frame, unless pinned with
  * BROOK_RENDER_APP_PRESENT=0|1 or BROOK_RENDER_DIRECT_SCANOUT=off|shadow|on.
  * The boot default is cadence on, direct scanout shadow (counters only). */
+static void nv_timing_report(uint32_t width,uint32_t height){
+    const unsigned n=g_nvTiming.frames,gpu=g_nvTiming.gpuFrames;
+    if(n<20)return;
+    const uint64_t d=(uint64_t)n*1000,gpuDiv=(uint64_t)(gpu?gpu:1)*1000;
+    fprintf(stderr,"DESKTOP_NV_GLASS_TIMING size=%ux%u n=%u gpu_n=%u retry=%u dropped=%u backdrop_uploads=%u "
+            "client_us=%llu backdrop_us=%llu chrome_us=%llu overlay_us=%llu submit_us=%llu wait_us=%llu present_us=%llu "
+            "gpu_upload_us=%llu gpu_atlas_us=%llu gpu_draw_us=%llu gpu_output_us=%llu\n",
+            width,height,n,gpu,g_nvTiming.retries,g_nvTiming.dropped,g_nvTiming.backdropUploads,
+            (unsigned long long)(g_nvTiming.client/d),(unsigned long long)(g_nvTiming.backdrop/d),
+            (unsigned long long)(g_nvTiming.chrome/d),(unsigned long long)(g_nvTiming.overlay/d),
+            (unsigned long long)(g_nvTiming.submit/d),(unsigned long long)(g_nvTiming.wait/d),
+            (unsigned long long)(g_nvTiming.present/d),
+            (unsigned long long)(g_nvTiming.gpu.uploadNs/gpuDiv),(unsigned long long)(g_nvTiming.gpu.atlasNs/gpuDiv),
+            (unsigned long long)(g_nvTiming.gpu.drawNs/gpuDiv),(unsigned long long)(g_nvTiming.gpu.outputNs/gpuDiv));
+    memset(&g_nvTiming,0,sizeof(g_nvTiming));
+}
+
 static uint64_t monotonic_ns(void);
 enum { DIRECT_MODE_OFF=0, DIRECT_MODE_SHADOW=1, DIRECT_MODE_ON=2 };
 static const char *const g_directModeNames[3]={"off","shadow","on"};
@@ -1063,7 +1085,7 @@ static int render_frame(int drm,struct RenderContext *ctx,uint32_t *visible,uint
     scene[0]=width;scene[1]=height;
     struct QuadBackdrop blur={0};
     uint64_t blurKeys[BROOK_VK_MAX_LAYERS]={0};
-    const int blurEnabled=(g_rendererCapsAccepted&BROOK_DESKTOP_CAP_BACKDROP_BLUR) && pending && ctx->quad;
+    const int blurEnabled=(g_rendererCapsAccepted&BROOK_DESKTOP_CAP_BACKDROP_BLUR) && (pending || g_nvGlass) && ctx->quad;
     track->glassKey=track->shellShadowKey=0;
     track->glassDamage=(struct DesktopDamageSet){0};
     track->shellShadowDamage=(struct DesktopDamageSet){0};
@@ -1158,6 +1180,9 @@ static int render_frame(int drm,struct RenderContext *ctx,uint32_t *visible,uint
     const int reuseBackdrop=backdrop_cache_matches(ctx->backdropIdentity,identity,background->size,background->handle!=0);
     if(!reuseBackdrop){
         ctx->backdropIdentity=(struct BackdropIdentity){0};
+        // Its cached optimal image is immutable. A new wallpaper or layout
+        // needs a new upload BO and therefore a new cache identity.
+        if(g_nvGlass)source_close(drm,background);
         if(source_ensure(drm,backdrop.layers[0].bytes,background))goto done;
         backdrop.layers[0].pixels=(uintptr_t)background->map;backdrop.layers[0].capacity=background->size;
         if(syscall(BROOK_SYS_DESKTOP_LAYERS,BROOK_DESKTOP_BACKDROP_TRACKED_CAPTURE,&backdrop,sizeof(backdrop),0,0,0))goto done;
@@ -1611,7 +1636,7 @@ static int render_frame(int drm,struct RenderContext *ctx,uint32_t *visible,uint
         for(unsigned i=0;i<count;++i){
             const uint32_t *l=scene+BROOK_VK_SCENE_HEADER+i*BROOK_VK_LAYER_WORDS;
             inputs[i]=(struct BrookVkQuadSource){{sources[i].fd,sources[i].syncFd,l[2],l[3],l[0],l[1],
-                (uint64_t)sources[i].words*4u},!directSource[i]};
+                (uint64_t)sources[i].words*4u},i==0?BROOK_VK_QUAD_SOURCE_IMMUTABLE:!directSource[i]};
         }
         const struct BrookVkQuadSource output={{ctx->output,-1,width,height,0,width,ctx->outputBytes},0};
         stage="nv_quad_plan";
@@ -1619,6 +1644,7 @@ static int render_frame(int drm,struct RenderContext *ctx,uint32_t *visible,uint
         stage="nv_quad_submit";
         statsSubmitStart=monotonic_ns();
         status=brook_vk_quad_pass_submit_backdrop(ctx->quad,scene,words,inputs,count,&output,ctx->plan,&blur,holes);
+        const uint64_t waitStart=monotonic_ns();
         if(status==BROOK_VK_PENDING){
             stage="nv_quad_wait";
             status=brook_vk_quad_pass_wait(ctx->quad,1000000000ull);
@@ -1639,8 +1665,41 @@ static int render_frame(int drm,struct RenderContext *ctx,uint32_t *visible,uint
         stage="nv_present";
         presentStartNs=timing[4];
         const struct BrookGpuNvPresent request={identity.display,ctx->output,width,height,width*4u};
-        if(syscall(BROOK_SYS_GPU_HANDOFF_CTL,BROOK_GPU_HANDOFF_NV_PRESENT,&request,0,0,0,0)){
+        const uint64_t retryDeadline=presentStartNs+17000000ull;
+        int presentError=0;
+        for(;;){
+            if(!syscall(BROOK_SYS_GPU_HANDOFF_CTL,BROOK_GPU_HANDOFF_NV_PRESENT,&request,0,0,0,0)){
+                presentError=0;break;
+            }
+            presentError=errno;
+            if(presentError!=EAGAIN || monotonic_ns()>=retryDeadline)break;
+            ++g_nvTiming.retries;
+            // The output BO is already complete. Retry the handoff without
+            // repeating scene capture, the quad render or the output copy.
+            usleep(1000);
+        }
+        ++g_nvTiming.frames;
+        g_nvTiming.dropped+=presentError!=0;
+        g_nvTiming.backdropUploads+=!reuseBackdrop;
+        g_nvTiming.client+=timing[1]-timing[0];
+        g_nvTiming.backdrop+=timing[2]-timing[1];
+        g_nvTiming.chrome+=chromeEndNs-timing[2];
+        g_nvTiming.overlay+=timing[3]-chromeEndNs;
+        g_nvTiming.submit+=waitStart-timing[3];
+        g_nvTiming.wait+=timing[4]-waitStart;
+        g_nvTiming.present+=monotonic_ns()-timing[4];
+        struct BrookVkQuadFrameTiming gpu;
+        if(brook_vk_quad_pass_frame_timing(ctx->quad,&gpu)){
+            ++g_nvTiming.gpuFrames;
+            g_nvTiming.gpu.uploadNs+=gpu.uploadNs;
+            g_nvTiming.gpu.atlasNs+=gpu.atlasNs;
+            g_nvTiming.gpu.drawNs+=gpu.drawNs;
+            g_nvTiming.gpu.outputNs+=gpu.outputNs;
+        }
+        nv_timing_report(width,height);
+        if(presentError){
             presentFailed=1;
+            errno=presentError;
             goto done;
         }
         graphicsUsed=1;

@@ -31,14 +31,14 @@ struct QuadBackdropPush {
     uint32_t block;
 };
 _Static_assert(offsetof(struct QuadBackdropPush,origin)==72 && sizeof(struct QuadBackdropPush)==124,"backdrop push layout");
-enum { QUAD_TIMESTAMP_COUNT=4+QUAD_BACKDROP_TILES*8 };
+enum { QUAD_FIXED_TIMESTAMPS=6, QUAD_TIMESTAMP_COUNT=QUAD_FIXED_TIMESTAMPS+QUAD_BACKDROP_TILES*8 };
 
 /* One imported linear BGRA8 image. live: slot holds an import. set: the sampled
  * source descriptor, or for an output its input-attachment descriptor. */
 struct QuadImage {
     dev_t dev;ino_t ino;uint64_t bytes,lastUse;
     uint32_t width,height,offsetWords,strideWords;VkImageUsageFlags usage;
-    int pin,live;uint64_t modifier;
+    int pin,live,uploaded;uint64_t modifier;
     VkImage image;VkDeviceMemory memory;VkImageView view;VkDescriptorSet set;VkFramebuffer framebuffer;
     VkBuffer upload;
     VkDeviceMemory uploadMemory;
@@ -74,6 +74,7 @@ struct BrookVkQuadPass {
     uint8_t timestampClass[QUAD_TIMESTAMP_COUNT/2];
     int atlasTimed,chromeTimed,timingOverflow;
     struct BrookVkBackdropStats backdropStats;
+    struct BrookVkQuadFrameTiming frameTiming;int frameTimingValid;
     uint64_t clock;int pending,uncertain;VkResult lastResult;
     struct BrookVkQuadStats stats;
 };
@@ -162,7 +163,7 @@ static BrookVkQuadPass *quad_pass_create(VkPhysicalDevice physical,VkDevice devi
     if(props.limits.maxPushConstantsSize<sizeof(struct QuadGlassPush))goto fail;
     const char *blur=getenv("BROOK_RENDER_BLUR"),*blurTiming=getenv("BROOK_RENDER_BLUR_TIMING");
     p->timingBlurOnly=!getenv("BROOK_RENDER_GPU_TIMESTAMPS") && blur && !strcmp(blur,"1") && !(blurTiming && blurTiming[0]=='0');
-    if(getenv("BROOK_RENDER_GPU_TIMESTAMPS") || p->timingBlurOnly){
+    if(getenv("BROOK_RENDER_GPU_TIMESTAMPS") || p->timingBlurOnly || optimalOutput){
         uint32_t n=0;vkGetPhysicalDeviceQueueFamilyProperties(physical,&n,NULL);
         if(!n || n>64 || family>=n)goto fail;
         VkQueueFamilyProperties q[64];vkGetPhysicalDeviceQueueFamilyProperties(physical,&n,q);
@@ -913,7 +914,7 @@ static BrookVkResult quad_pass_submit(BrookVkQuadPass *p,const uint32_t *scene,s
     if(vkResetCommandBuffer(p->command,0)!=VK_SUCCESS || vkResetFences(p->device,1,&p->fence)!=VK_SUCCESS)goto reject;
     VkCommandBufferBeginInfo begin={.sType=VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,.flags=VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
     if(vkBeginCommandBuffer(p->command,&begin)!=VK_SUCCESS)goto reject;
-    p->gpuValid=0;p->atlasTimed=p->chromeTimed=p->timingOverflow=0;p->timestampNext=4;
+    p->gpuValid=0;p->atlasTimed=p->chromeTimed=p->timingOverflow=0;p->timestampNext=QUAD_FIXED_TIMESTAMPS;p->frameTimingValid=0;
     if(p->timestamps){vkCmdResetQueryPool(p->command,p->timestamps,0,QUAD_TIMESTAMP_COUNT);
         vkCmdWriteTimestamp(p->command,VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,p->timestamps,0);}
     /* Acquire every image from its external owner (the producer, the CPU
@@ -923,7 +924,10 @@ static BrookVkResult quad_pass_submit(BrookVkQuadPass *p,const uint32_t *scene,s
     VkImageMemoryBarrier barriers[BROOK_VK_MAX_LAYERS+2];uint32_t barrierCount=0;
     struct QuadImage *distinct[BROOK_VK_MAX_LAYERS+1];uint32_t distinctCount=0;
     distinct[distinctCount++]=target;
-    for(size_t i=0;i<count;++i)if(images[i]){int seen=0;
+    for(size_t i=0;i<count;++i)if(images[i]){
+        if(p->optimalOutput && images[i]->uploaded && sources[i].cache==BROOK_VK_QUAD_SOURCE_IMMUTABLE &&
+           sources[i].buffer.syncFd<0)continue;
+        int seen=0;
         for(uint32_t j=0;j<distinctCount;++j)if(distinct[j]==images[i])seen=1;
         if(!seen)distinct[distinctCount++]=images[i];}
     VkBufferMemoryBarrier uploads[BROOK_VK_MAX_LAYERS];
@@ -973,6 +977,8 @@ static BrookVkResult quad_pass_submit(BrookVkQuadPass *p,const uint32_t *scene,s
         vkCmdPipelineBarrier(p->command,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
             0,0,NULL,uploadCount,uploads,0,NULL);
     }
+    if(p->timestamps && p->optimalOutput)
+        vkCmdWriteTimestamp(p->command,VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,p->timestamps,4);
     if(rebuild){
         if(p->timestamps)vkCmdWriteTimestamp(p->command,VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,p->timestamps,2);
         quad_capture_backdrop(p,scene,images,backdrop,holes,rebuildTile);
@@ -1037,6 +1043,7 @@ static BrookVkResult quad_pass_submit(BrookVkQuadPass *p,const uint32_t *scene,s
     }
     vkCmdEndRenderPass(p->command);
     if(p->optimalOutput){
+        if(p->timestamps)vkCmdWriteTimestamp(p->command,VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,p->timestamps,5);
         VkImageMemoryBarrier color=barriers[0];
         color.srcAccessMask=VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
         color.dstAccessMask=VK_ACCESS_TRANSFER_READ_BIT;
@@ -1070,6 +1077,8 @@ static BrookVkResult quad_pass_submit(BrookVkQuadPass *p,const uint32_t *scene,s
         .pWaitDstStageMask=stages,.commandBufferCount=1,.pCommandBuffers=&p->command};
     {const VkResult submitted=vkQueueSubmit(p->queue,1,&submit,p->fence);
      if(submitted!=VK_SUCCESS){p->lastResult=submitted;p->uncertain=1;return BROOK_VK_UNCERTAIN;}}
+    // A subsequent frame cannot reuse these images until this fence retires.
+    for(unsigned i=0;i<uploadCount;++i)distinct[i+1]->uploaded=1;
     if(glass){
         if(rebuild)++p->backdropStats.rebuilds;else ++p->backdropStats.reuses;
         p->backdropStats.tileRebuilds+=rebuildCount;p->backdropStats.tileReuses+=backdrop->count-rebuildCount;
@@ -1101,13 +1110,13 @@ static BrookVkResult retire(BrookVkQuadPass *p,VkResult status){
         const uint64_t mask=p->timestampBits==64?UINT64_MAX:(UINT64_C(1)<<p->timestampBits)-1;
         const int atlasValid=!p->atlasTimed || vkGetQueryPoolResults(p->device,p->timestamps,2,2,2*sizeof(uint64_t),
             ticks+2,sizeof(uint64_t),VK_QUERY_RESULT_64_BIT)==VK_SUCCESS;
-        const unsigned draws=p->timestampNext-4;
+        const unsigned draws=p->timestampNext-QUAD_FIXED_TIMESTAMPS;
         const int glassValid=!draws || vkGetQueryPoolResults(p->device,p->timestamps,4,draws,draws*sizeof(uint64_t),
-            ticks+4,sizeof(uint64_t),VK_QUERY_RESULT_64_BIT)==VK_SUCCESS;
+            ticks+QUAD_FIXED_TIMESTAMPS,sizeof(uint64_t),VK_QUERY_RESULT_64_BIT)==VK_SUCCESS;
         if(atlasValid && glassValid){
             uint64_t sums[QUAD_GPU_CLASSES]={0};
             sums[QUAD_GPU_ATLAS]=(uint64_t)((double)((ticks[3]-ticks[2])&mask)*p->timestampPeriod);
-            for(unsigned i=4;i<p->timestampNext;i+=2){
+            for(unsigned i=QUAD_FIXED_TIMESTAMPS;i<p->timestampNext;i+=2){
                 const unsigned category=p->timestampClass[i/2];
                 if(category && category<QUAD_GPU_CLASSES)
                     sums[category]+=(uint64_t)((double)((ticks[i+1]-ticks[i])&mask)*p->timestampPeriod);
@@ -1116,6 +1125,23 @@ static BrookVkResult retire(BrookVkQuadPass *p,VkResult status){
             p->backdropStats.atlasTimedFrames+=p->atlasTimed;
             p->backdropStats.frameNs+=sums[QUAD_GPU_FRAME];p->backdropStats.shellNs+=sums[QUAD_GPU_SHELL];
             ++p->backdropStats.timedFrames;
+        }
+    }
+    if(p->timestamps && p->optimalOutput && p->gpuValid){
+        uint64_t ticks[QUAD_FIXED_TIMESTAMPS]={0};
+        const VkQueryResultFlags flags=VK_QUERY_RESULT_64_BIT;
+        const int endpoints=vkGetQueryPoolResults(p->device,p->timestamps,0,2,2*sizeof(uint64_t),ticks,sizeof(uint64_t),flags)==VK_SUCCESS &&
+            vkGetQueryPoolResults(p->device,p->timestamps,4,2,2*sizeof(uint64_t),ticks+4,sizeof(uint64_t),flags)==VK_SUCCESS;
+        if(endpoints && (!p->atlasTimed ||
+           vkGetQueryPoolResults(p->device,p->timestamps,2,2,2*sizeof(uint64_t),ticks+2,sizeof(uint64_t),flags)==VK_SUCCESS)){
+            const uint64_t mask=p->timestampBits==64?UINT64_MAX:(UINT64_C(1)<<p->timestampBits)-1;
+            const uint64_t drawStart=p->atlasTimed?ticks[3]:ticks[4];
+            p->frameTiming=(struct BrookVkQuadFrameTiming){
+                (uint64_t)((double)((ticks[4]-ticks[0])&mask)*p->timestampPeriod),
+                p->atlasTimed?(uint64_t)((double)((ticks[3]-ticks[2])&mask)*p->timestampPeriod):0,
+                (uint64_t)((double)((ticks[5]-drawStart)&mask)*p->timestampPeriod),
+                (uint64_t)((double)((ticks[1]-ticks[5])&mask)*p->timestampPeriod)};
+            p->frameTimingValid=1;
         }
     }
     frame_cleanup(p);return BROOK_VK_COMPLETE;
@@ -1127,6 +1153,11 @@ BrookVkResult brook_vk_quad_pass_poll(BrookVkQuadPass *p){
 BrookVkResult brook_vk_quad_pass_wait(BrookVkQuadPass *p,uint64_t timeoutNs){
     if(!p || !p->pending || p->uncertain)return BROOK_VK_REJECTED;
     return retire(p,vkWaitForFences(p->device,1,&p->fence,VK_TRUE,timeoutNs));
+}
+int brook_vk_quad_pass_frame_timing(const BrookVkQuadPass *p,struct BrookVkQuadFrameTiming *out){
+    if(!p || !out || !p->frameTimingValid)return 0;
+    *out=p->frameTiming;
+    return 1;
 }
 int brook_vk_quad_pass_last_result(const BrookVkQuadPass *p){return p?(int)p->lastResult:0;}
 unsigned brook_vk_quad_pass_target_imports(const BrookVkQuadPass *p,uint64_t *inodes,unsigned max){

@@ -27,6 +27,9 @@
 #include <vulkan/vulkan.h>
 
 typedef struct BrookVkQuadPass BrookVkQuadPass;
+/* On the optimal-output path an immutable source keeps its uploaded texels
+ * across frames. Its contents must stay fixed for this fd's lifetime. */
+enum { BROOK_VK_QUAD_SOURCE_IMMUTABLE=2 };
 struct BrookVkQuadSource { struct BrookVkGraphicsBuffer buffer; int cache; };
 struct BrookVkQuadStats { uint64_t imports,cacheHits,evictions,submits,targetEvictions; };
 /* Mesa hasvk (softpin, Gen8) adds the BO of every live VkDeviceMemory of the
@@ -79,6 +82,8 @@ BrookVkResult brook_vk_quad_pass_poll(BrookVkQuadPass *);
 BrookVkResult brook_vk_quad_pass_wait(BrookVkQuadPass *,uint64_t timeoutNs);
 /* VkResult of the last failed submit or wait (0 when none). */
 int brook_vk_quad_pass_last_result(const BrookVkQuadPass *);
+struct BrookVkQuadFrameTiming { uint64_t uploadNs,atlasNs,drawNs,outputNs; };
+int brook_vk_quad_pass_frame_timing(const BrookVkQuadPass *,struct BrookVkQuadFrameTiming *);
 int brook_vk_quad_pass_gpu_timestamp_ns(const BrookVkQuadPass *,uint64_t *);
 struct BrookVkQuadStats brook_vk_quad_pass_stats(const BrookVkQuadPass *);
 /* Refuses pending or uncertain work. */

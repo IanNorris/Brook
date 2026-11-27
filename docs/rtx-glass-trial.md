@@ -81,6 +81,54 @@ EXECs on its own file while draining its bind queue. These changes remove
 completion stalls that could affect both the renderer and a separate
 client. Only a matched RTX run can establish which failure remains.
 
+## Frame time and shell rerun
+
+Start with the `glass3` profile and ICD on both 4K heads. Rebuild the
+kernel, CWSUP/CWSHELL and VKSUP/VKRENDER from this checkout, using the
+same builder flags. Keep the known-good CPU/CE set available for rollback.
+Use `--nv-glass-no-blur` on one otherwise identical candidate to match
+`glass3`'s effective blur setting. The old synchronous Glass path could
+advertise blur but never enabled it for a frame. Both candidates should
+show the wallpaper on each output and draw populated taskbars.
+
+On each candidate, run the same native vkcube and software vkcube for
+30 seconds each. Collect the following in the same time window.
+
+- Before and after each run, save `bridge hardware nv-disp driver desktop stats`
+  for both heads and record wall time. Compute per-head fps from
+  the `glass_frames` delta, and CE time from the deltas of
+  `ce_wait_us` and `ce_kicks`. Head 0's CE counters can include CPU
+  fallback. Head 1's `glass3` counters give 3.21 ms per copy.
+- Capture `DESKTOP_NV_GLASS_TIMING` lines from the boot log. Each line
+  averages 20 post-render handoff attempts. It includes CPU capture for
+  client, backdrop, chrome and overlay, CPU planning and submit, the fence
+  wait, and the kernel present call including short EAGAIN retries. The
+  separate GPU fields show input upload, atlas blur, quad drawing
+  (including the glass pixels), and the output image-to-BO copy. These
+  GPU times overlap the CPU fence wait. `gpu_n=0` means timestamps
+  were unavailable. Early capture retries are logged separately.
+- Run `bridge hardware nv-gsp perf status` before the workload and
+  `bridge hardware nv-gsp perf watch 250 30` during it. Keep
+  `perf_watch_done` and any state changes. Mask `0x100` is P8 and
+  `0x1` is P0. If authorised for the trial, repeat the same load within
+  the timed 60 s `bridge hardware nv-gsp perf boost public` window.
+  Verify both the reported state and the GPU timestamp deltas. The watch
+  skips samples while the device lock is busy, so retain its skipped
+  count. Reboot into the CPU/CE control for the matched fps comparison.
+- On both monitors check wallpaper, taskbar buttons and tray, an open
+  Apps menu, a window dragged across the seam, and taskbar changes when
+  windows open. Save a full capture and note which output owns the shell.
+  Confirm Chromium and Xwayland windows still update and the copy
+  and quarantine error counters stay at zero.
+
+Glass now uses the software compositor's output-local wallpaper capture.
+The optimal texture reuses the unchanged backdrop, which avoids a
+66,355,200-byte upload per subsequent dual-4K frame. The Vulkan output
+copy is still full-frame. A transient handoff failure can retry the
+completed buffer for one refresh interval instead of recomposing it.
+Hardware timings are required to establish which remaining phase limits
+the frame rate and how the GPU's power state contributes.
+
 ## Handoff
 
 The boot renderer captures the existing WM scene, rasterizes quads and blur

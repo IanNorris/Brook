@@ -2355,6 +2355,7 @@ struct ShellFrame {
 static ShellFrame CaptureShellFrame(uint32_t width, uint32_t height, uint64_t now, int32_t mx, int32_t my)
 {
     static_assert(WM_SHELL_SURFACE_LIMIT <= DESKTOP_OVERLAY_SURFACE_LIMIT);
+    static_assert(!OutputMultiSupported || OutputMax <= ShellServiceDetachedLimit);
     ShellFrame frame{};
     frame.width = width;
     frame.height = height;
@@ -2424,9 +2425,16 @@ static ShellFrame CaptureShellFrame(uint32_t width, uint32_t height, uint64_t no
         diskVisible |= surface.kind == WmShellSurfaceKind::DiskFlyout;
         if (surface.kind == WmShellSurfaceKind::CpuMemoryFlyout)
             statsPanel = DesktopStatsPanel::CpuMemory;
-        append(surface, owner, ShellServiceCapture(surface, owner.w, owner.h, now, ownerMx, ownerMy), 0);
+        const auto key = ShellServiceCapture(surface, owner.w, owner.h, now, ownerMx, ownerMy);
+        if (multi && !key && surface.kind == WmShellSurfaceKind::Taskbar) {
+            const auto local = ShellServiceCaptureDetached(owner.output, surface, owner.w, owner.h,
+                                                           now, ownerMx, ownerMy);
+            append(surface, owner, local, uint8_t(owner.output + 1));
+        } else {
+            append(surface, owner, key, 0);
+        }
     }
-    for (uint32_t i = 0, slot = 0; multi && i < outputs.count; ++i) {
+    for (uint32_t i = 0; multi && i < outputs.count; ++i) {
         if (i == owner.output || !outputs.enabled(i)) continue;
         const ShellView view = ShellViewOf(outputs, i);
         const int32_t localMx = int32_t(int64_t(mx) - view.x), localMy = int32_t(int64_t(my) - view.y);
@@ -2438,11 +2446,10 @@ static ShellFrame CaptureShellFrame(uint32_t width, uint32_t height, uint64_t no
                 append(dock, view, ShellServiceCapture(dock, view.w, view.h, now, localMx, localMy), 0);
             }
         }
-        if (hidden || slot >= ShellServiceDetachedLimit) { ++slot; continue; }
+        if (hidden) continue;
         const uint32_t top = WmDesktopHeight(view.h);
         const WmShellSurface bar{WmShellSurfaceKind::Taskbar, 0, int32_t(top), view.w, view.h - top, true};
-        append(bar, view, ShellServiceCaptureDetached(slot, bar, view.w, view.h, now, localMx, localMy), uint8_t(slot + 1));
-        ++slot;
+        append(bar, view, ShellServiceCaptureDetached(i, bar, view.w, view.h, now, localMx, localMy), uint8_t(i + 1));
     }
     if (restartVisible) {
         const int32_t x=int32_t(int64_t(mx)-primary.x),y=int32_t(int64_t(my)-primary.y);
@@ -5882,7 +5889,7 @@ bool CompositorReadBackdropSpan(const CompositorBackdropInfo& expected,uint32_t 
     if(!g_physFb || !RefreshBackdropStyle() || !expected.display || !expected.generation || expected.display!=g_displayGeneration ||
        expected.generation!=g_backdropGeneration || expected.width!=g_deskWidth || expected.height!=g_deskHeight ||
        y>=g_deskHeight || left>=g_deskWidth || count>g_deskWidth-left)return false;
-    DesktopBackdropSpan(out,left,left+count,y,g_deskWidth,g_deskHeight,g_wallpaper,g_wallpaperWidth,g_wallpaperHeight);
+    DeskBackdropSpan(out,left,left+count,y);
     if(WmBackdropStyleVersion()!=g_backdropStyleVersion)return false;
     for(uint32_t x=0;x<count;++x)out[x]|=0xff000000u;
     return true;
