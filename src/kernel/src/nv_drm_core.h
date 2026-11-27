@@ -156,7 +156,11 @@ struct Backend {
 struct Shared;                    // a PRIME-shared backing (nv_drm_prime.h)
 inline void SharedUnref(Shared* s);
 inline bool SharedFence(Shared* s, uint32_t flags, GpuFence** out);
-constexpr uint32_t kMaxBos = 2048, kMaxMappings = 2048, kMaxBindJobs = 16, kMaxBindOps = 64, kMaxJobSyncs = 16;
+// Per-file limits. BOs live in lazily allocated chunks (stable Bo pointers); mappings in one
+// sorted array that grows on demand. 27 Nov: Witcher 3 (vkd3d-proton, DX12 placed resources) ran
+// past the old fixed 2048 mappings: VM_BIND -ENOSPC, "Failed to bind image memory", then a crash.
+constexpr uint32_t kBoChunk = 1024, kMaxBos = 64 * kBoChunk, kMaxMappings = 131072, kMapsInitial = 1024;
+constexpr uint32_t kMaxBindJobs = 16, kMaxBindOps = 64, kMaxJobSyncs = 16;
 constexpr uint32_t GEM_DOMAIN_CPU = 1, GEM_DOMAIN_VRAM = 2, GEM_DOMAIN_GART = 4, GEM_DOMAIN_MAPPABLE = 8,
                    GEM_DOMAIN_COHERENT = 16, GEM_DOMAIN_NO_SHARE = 32;
 struct Bo {
@@ -172,6 +176,22 @@ struct Bo {
     uint8_t kind() const { return uint8_t((tile_flags >> 8) & 0xff); }
 };
 struct Mapping { uint64_t va, range, bo_offset; uint32_t bo; bool sparse; };   // bo = handle, 0 for a sparse region
+struct BoTable {
+    Bo* chunk[kMaxBos / kBoChunk] = {};
+    uint32_t nchunks = 0;
+    uint32_t capacity() const { return nchunks * kBoChunk; }
+    Bo* at(uint32_t i) const { return i < capacity() ? &chunk[i / kBoChunk][i % kBoChunk] : nullptr; }
+    bool grow() {
+        if (nchunks == kMaxBos / kBoChunk) return false;
+        auto* c = static_cast<Bo*>(kmalloc(sizeof(Bo) * kBoChunk));
+        if (!c) return false;
+        __builtin_memset(static_cast<void*>(c), 0, sizeof(Bo) * kBoChunk);
+        for (uint32_t i = 0; i < kBoChunk; ++i) c[i] = Bo{};
+        chunk[nchunks++] = c; return true;
+    }
+    void release() { for (uint32_t i = 0; i < nchunks; ++i) kfree(chunk[i]); nchunks = 0; }
+    template <class F> void each(F f) { for (uint32_t c = 0; c < nchunks; ++c) for (uint32_t i = 0; i < kBoChunk; ++i) f(chunk[c][i]); }
+};
 struct BindOp { uint32_t op, flags, handle, pad; uint64_t addr, bo_offset, range; };
 static_assert(sizeof(BindOp) == 40);
 struct SyncDesc { uint32_t flags, handle; uint64_t timeline_value; };
@@ -192,10 +212,10 @@ struct File {
     Channel channels[kMaxChannels];
     int32_t next_channel = 1;
     GpuSyncTable<kMaxSyncobjs> syncs;
-    Bo bos[kMaxBos];
+    BoTable bos;
     uint32_t next_handle = 1;
-    Mapping maps[kMaxMappings];   // sorted by va, non-overlapping
-    uint32_t nmaps = 0;
+    Mapping* maps = nullptr;      // sorted by va (memory maps may sit inside sparse regions); grows to kMaxMappings
+    uint32_t nmaps = 0, cap_maps = 0;
     BindJob jobs[kMaxBindJobs];   // async VM_BIND, run in submission order
     uint32_t job_head = 0, job_count = 0;
     GpuFence* last_exec = nullptr;   // CPU_PREP waits for it (M5.3 sets it)
@@ -553,9 +573,20 @@ static_assert(sizeof(VmBind) == 40);
 constexpr uint64_t kMapTokenBase = 1ull << 40;   // mmap offsets: kMapTokenBase + handle << 32 (page aligned, unique)
 
 inline Bo* FindBo(File& f, uint32_t handle) {
-    if (!handle || handle > kMaxBos) return nullptr;
-    Bo& b = f.bos[handle - 1];
-    return b.handle == handle ? &b : nullptr;
+    Bo* b = handle ? f.bos.at(handle - 1) : nullptr;
+    return b && b->handle == handle ? b : nullptr;
+}
+// A free BO slot (handle = index + 1), round-robin from next_handle; adds a chunk when all
+// allocated slots are in use. nullptr at kMaxBos or when the chunk can't be allocated.
+inline Bo* AllocBoSlot(File& f, uint32_t* h) {
+    const uint32_t cap = f.bos.capacity();
+    for (uint32_t i = 0; i < cap; ++i) {
+        const uint32_t k = (f.next_handle - 1 + i) % cap;
+        Bo* b = f.bos.at(k);
+        if (!b->handle) { *h = k + 1; return b; }
+    }
+    if (!f.bos.grow()) { f.why = "BO table full"; return nullptr; }
+    *h = cap + 1; return f.bos.at(cap);
 }
 inline const Bo* FindBoByToken(File& f, uint64_t token) {
     if (token < kMapTokenBase || (token & 0xffffffffull)) return nullptr;
@@ -579,8 +610,8 @@ inline int64_t GemNewIoctl(File& f, const UserAccess& u, uint64_t arg) {
     if (n.info.domain & ~(GEM_DOMAIN_VRAM | GEM_DOMAIN_GART | GEM_DOMAIN_MAPPABLE | GEM_DOMAIN_COHERENT | GEM_DOMAIN_NO_SHARE)) return kEINVAL;
     if (n.align & (n.align - 1)) return kEINVAL;
     // VRAM|GART: VRAM first, GART when VRAM is full (as TTM placement order)
-    Bo* slot = nullptr; uint32_t h = 0;
-    for (uint32_t i = 0; i < kMaxBos; ++i) { const uint32_t k = (f.next_handle - 1 + i) % kMaxBos; if (!f.bos[k].handle) { slot = &f.bos[k]; h = k + 1; break; } }
+    uint32_t h = 0;
+    Bo* slot = AllocBoSlot(f, &h);
     if (!slot) return kENOSPC;
     const uint64_t size = (n.info.size + kPage - 1) & ~(kPage - 1);
     Bo b; b.handle = h; b.refs = 1; b.handle_open = true; b.size = size;
@@ -591,7 +622,7 @@ inline int64_t GemNewIoctl(File& f, const UserAccess& u, uint64_t arg) {
     if (!ok && gart) { ok = f.be->sys_alloc(f.be->ctx, size, &b.backing); if (ok) b.domain = GEM_DOMAIN_GART | extra; }
     if (!ok) return kENOMEM;
     b.map_token = kMapTokenBase + (uint64_t(h) << 32);
-    *slot = b; f.next_handle = h % kMaxBos + 1;
+    *slot = b; f.next_handle = h % f.bos.capacity() + 1;
     n.info.handle = h; n.info.domain = b.domain; n.info.size = size; n.info.offset = 0; n.info.map_handle = b.map_token;
     n.info.tile_flags = b.tile_flags;
     if (!u.write(u.ctx, arg, &n, sizeof(n))) { slot->handle_open = false; BoPut(f, *slot); return kEFAULT; }
@@ -666,13 +697,23 @@ inline bool VaValid(const File& f, uint64_t va, uint64_t range) {
 }
 // The list is sorted by va; memory-backed mappings may lie inside sparse regions (overlap).
 inline bool Overlaps(const Mapping& m, uint64_t va, uint64_t end) { return m.va < end && m.va + m.range > va; }
-inline bool InsertMapping(File& f, const Mapping& m) {
-    if (f.nmaps >= kMaxMappings) return false;
-    uint32_t i = 0; while (i < f.nmaps && f.maps[i].va < m.va) ++i;
-    for (uint32_t j = f.nmaps; j > i; --j) f.maps[j] = f.maps[j - 1];
-    f.maps[i] = m; ++f.nmaps; return true;
+inline bool GrowMappings(File& f) {
+    if (f.cap_maps >= kMaxMappings) { f.why = "mapping table full"; return false; }
+    const uint32_t cap = f.cap_maps ? (f.cap_maps * 2 < kMaxMappings ? f.cap_maps * 2 : kMaxMappings) : kMapsInitial;
+    auto* m = static_cast<Mapping*>(kmalloc(sizeof(Mapping) * uint64_t(cap)));
+    if (!m) { f.why = "mapping table allocation"; return false; }
+    if (f.nmaps) __builtin_memcpy(m, f.maps, sizeof(Mapping) * uint64_t(f.nmaps));
+    kfree(f.maps); f.maps = m; f.cap_maps = cap;
+    return true;
 }
-inline void EraseMapping(File& f, uint32_t i) { for (uint32_t j = i; j + 1 < f.nmaps; ++j) f.maps[j] = f.maps[j + 1]; --f.nmaps; }
+inline bool InsertMapping(File& f, const Mapping& m) {
+    if (f.nmaps == f.cap_maps && !GrowMappings(f)) return false;
+    uint32_t lo = 0, hi = f.nmaps;   // first index with va >= m.va
+    while (lo < hi) { const uint32_t mid = (lo + hi) / 2; if (f.maps[mid].va < m.va) lo = mid + 1; else hi = mid; }
+    if (f.nmaps > lo) __builtin_memmove(&f.maps[lo + 1], &f.maps[lo], sizeof(Mapping) * uint64_t(f.nmaps - lo));
+    f.maps[lo] = m; ++f.nmaps; return true;
+}
+inline void EraseMapping(File& f, uint32_t i) { if (i + 1 < f.nmaps) __builtin_memmove(&f.maps[i], &f.maps[i + 1], sizeof(Mapping) * uint64_t(f.nmaps - i - 1)); --f.nmaps; }
 // Structural checks for a whole batch at submit (flags, alignment, handles, BO bounds).
 // VA-state checks run per op at apply time (a batch may unmap and remap the same range).
 inline int64_t BindCheck(File& f, const BindOp& o) {
@@ -924,9 +965,11 @@ inline void File::Close() {
     if (be) {
         for (uint32_t i = 0; i < nmaps; ++i) if (!maps[i].sparse) { Bo* b = FindBo(*this, maps[i].bo); if (b) BoPut(*this, *b); }
         nmaps = 0;
-        for (auto& b : bos) if (b.handle && b.handle_open) { b.handle_open = false; BoPut(*this, b); }
+        bos.each([&](Bo& b) { if (b.handle && b.handle_open) { b.handle_open = false; BoPut(*this, b); } });
         if (vm_init) be->vas_destroy(be->ctx, vas);
     }
+    kfree(maps); maps = nullptr; nmaps = cap_maps = 0;
+    bos.release();
     GpuFenceUnref(last_exec); last_exec = nullptr;
     syncs.CloseAll();
 }

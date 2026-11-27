@@ -464,6 +464,41 @@ static void TestPrime(const DeviceInfo& dev) {
     b.Close(); assert(g_fake.sys.empty());
 }
 
+// Past the old fixed tables (2048 BOs / 2048 mappings; Witcher 3 under vkd3d-proton hit them):
+// BOs span several lazily added chunks, the mapping array grows, unmaps in any order keep it
+// sorted, the BO cap fails cleanly with ENOSPC, and Close frees everything.
+static void TestScale(const DeviceInfo& dev) {
+    static File f; f.Init(&dev, &kFakeBe);
+    NvVmInit vm{0xff00000000ull, (1ull << 40) - 0xff00000000ull}; assert(NvIo(f, NV_VM_INIT, &vm, sizeof(vm)) == 0);
+    const size_t sys0 = g_fake.sys.size();
+    constexpr uint32_t N = 5000;
+    std::vector<uint32_t> h(N);
+    for (uint32_t i = 0; i < N; ++i) { h[i] = NewBo(f, kPage, GEM_DOMAIN_GART); assert(h[i] == i + 1); }
+    assert(f.bos.capacity() == 5 * kBoChunk && FindBo(f, 4097) && FindBo(f, 4097)->handle == 4097);
+    for (uint32_t i = 0; i < N; ++i) assert(Bind(f, {Map(h[N - 1 - i], 0x100000000ull + uint64_t(N - 1 - i) * 0x10000, kPage)}) == 0);   // descending VA: inserts at the front
+    assert(f.nmaps == N && f.cap_maps >= N);
+    for (uint32_t i = 1; i < f.nmaps; ++i) assert(f.maps[i - 1].va < f.maps[i].va);
+    auto& pt = g_fake.vas[f.vas];
+    assert(pt.size() == N && pt[0x100000000ull + 4321 * 0x10000].pa == (FindBo(f, h[4321])->backing << 20));
+    for (uint32_t i = 0; i < N; i += 2) assert(Bind(f, {Unmap(0x100000000ull + uint64_t(i) * 0x10000, kPage)}) == 0);
+    assert(f.nmaps == N / 2);
+    for (uint32_t i = 1; i < f.nmaps; ++i) assert(f.maps[i - 1].va < f.maps[i].va);
+    for (uint32_t i = 0; i < N; ++i) { GemClose c{h[i], 0}; assert(Io(f, NR_GEM_CLOSE, c) == 0); }
+    assert(g_fake.sys.size() == sys0 + N / 2);   // the still-mapped half keeps its memory
+    // freed handles are reused before the table grows
+    const uint32_t r = NewBo(f, kPage, GEM_DOMAIN_GART); assert(r && r <= f.bos.capacity() && f.bos.capacity() == 5 * kBoChunk);
+    f.Close();
+    assert(f.maps == nullptr && f.bos.capacity() == 0 && g_fake.sys.size() == sys0);
+
+    static File g; g.Init(&dev, &kFakeBe);
+    for (uint32_t i = 0; i < kMaxBos; ++i) assert(NewBo(g, kPage, GEM_DOMAIN_GART) == i + 1);
+    GemNew n{}; n.info.size = kPage; n.info.domain = GEM_DOMAIN_GART;
+    assert(NvIo(g, NV_GEM_NEW, &n, sizeof(n)) == kENOSPC && g_fake.sys.size() == sys0 + kMaxBos);
+    g.Close();
+    assert(g_fake.sys.size() == sys0);
+    std::printf("scale: %u BOs / mappings, BO cap %u\n", N, kMaxBos);
+}
+
 int main() {
     TestVramHeap();
     DeviceInfo dev;
@@ -543,6 +578,7 @@ int main() {
     }
     f.Close();
     TestMemory(dev);
+    TestScale(dev);
     TestExec(dev);
     TestPrime(dev);
     std::printf("test_nv_drm_core: OK\n");

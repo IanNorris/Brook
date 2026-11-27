@@ -91,16 +91,9 @@ inline bool SharedNoteExec(Shared* s, GpuFence* fence) {
 // has no BO list). Called with the file lock held.
 inline void PrimeNoteExec(File& f, GpuFence* done) {
     if (!f.nshared) return;
-    for (auto& b : f.bos) if (b.handle && b.shared && b.refs > (b.handle_open ? 1u : 0u)) (void)SharedNoteExec(b.shared, done);
+    f.bos.each([&](Bo& b) { if (b.handle && b.shared && b.refs > (b.handle_open ? 1u : 0u)) (void)SharedNoteExec(b.shared, done); });
 }
 
-inline Bo* AllocBoSlot(File& f, uint32_t* h) {
-    for (uint32_t i = 0; i < kMaxBos; ++i) {
-        const uint32_t k = (f.next_handle - 1 + i) % kMaxBos;
-        if (!f.bos[k].handle) { *h = k + 1; return &f.bos[k]; }
-    }
-    return nullptr;
-}
 
 // PRIME_HANDLE_TO_FD (core half): the Shared object behind `handle`, created on the first
 // export. Returns a reference for the fd. NO_SHARE BOs are VM-private (nouveau: -EINVAL).
@@ -130,7 +123,9 @@ inline int64_t PrimeImport(File& f, Shared* s, uint32_t* handle) {
     *handle = 0;
     if (!f.be || !s) return kENOTTY;
     if (s->be != f.be) return kEINVAL;
-    for (auto& b : f.bos) if (b.handle && b.handle_open && b.shared == s) { *handle = b.handle; return 0; }
+    uint32_t found = 0;
+    f.bos.each([&](Bo& b) { if (!found && b.handle && b.handle_open && b.shared == s) found = b.handle; });
+    if (found) { *handle = found; return 0; }
     uint32_t h = 0;
     Bo* slot = AllocBoSlot(f, &h);
     if (!slot) return kENOSPC;
@@ -138,7 +133,7 @@ inline int64_t PrimeImport(File& f, Shared* s, uint32_t* handle) {
     b.domain = s->domain; b.tile_mode = s->tile_mode; b.tile_flags = s->tile_flags;
     b.map_token = kMapTokenBase + (uint64_t(h) << 32);
     b.shared = s; SharedRef(s); ++f.nshared;
-    *slot = b; f.next_handle = h % kMaxBos + 1;
+    *slot = b; f.next_handle = h % f.bos.capacity() + 1;
     *handle = h;
     return 0;
 }
