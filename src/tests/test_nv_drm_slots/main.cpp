@@ -10,6 +10,8 @@
 #include <thread>
 #include <vector>
 #include "nv_drm_slots.h"
+#include "nv_vram_recycle.h"
+#include "nv_gsp/nv_gsp_m2.h"
 
 using namespace brook::nvdrm;
 
@@ -122,10 +124,58 @@ void TestStaleClientRecovery() {
     assert(opens == 1);
     std::printf("stale client recovery: ok\n");
 }
+
+// GR arena reuse: tables/objects of a released owner are handed out again before the bump
+// pointer moves, with alignment, and other owners' pages are never taken.
+void TestPageOwners() {
+    static PageOwners<256> o;   // 1 MiB arena
+    const uint64_t lo = 0x110000000ull, P = 0x1000;
+    o.Init(lo);
+    uint64_t a = 0;
+    assert(!o.Take(P, P, &a));                       // nothing free yet
+    o.Note(1, lo, 8 * P);                            // VAS 1: 8 table pages
+    o.Note(33, lo + 8 * P, 0x130000);                // channel: a 1.2 MiB context buffer (304 pages)... clipped to the arena
+    o.Note(0, lo + 100 * P, P);                      // untracked (golden)
+    assert(o.Count(1) == 8 && o.Release(2) == 0 && o.free_pages == 0);
+    assert(o.Release(1) == 8 && o.free_pages == 8);
+    assert(o.Take(P, P, &a) && a == lo && o.free_pages == 7);
+    o.Note(2, a, P);
+    assert(!o.Take(8 * P, P, &a));                   // only 7 left
+    assert(o.Take(2 * P, 2 * P, &a) && a == lo + 2 * P);   // aligned run skips page 1
+    assert(o.Take(P, P, &a) && a == lo + P);         // the skipped page is still usable
+    assert(o.Count(2) == 1 && o.Release(2) == 1);
+    assert(o.Take(P, 0x10000, &a) && a == lo);      // 64 KiB alignment: lo (free again) qualifies
+    o.Release(33);
+    uint64_t b = 0;
+    assert(o.Take(0x10000, 0x10000, &b) && b == lo + 0x10000);   // first aligned run of 16 free pages
+}
+
+// VramArena with the hooks: reuse first, then bump; notes carry the pt flag.
+void TestArenaHooks() {
+    static PageOwners<64> o;
+    o.Init(0x1000000);
+    static uint8_t pt_owner = 1, obj_owner = 40;
+    static PageOwners<64>* po = &o;
+    const brook::nvgsp::VramArenaHooks hooks{nullptr,
+        [](void*, uint64_t bytes, uint64_t align, uint64_t* out) { return po->Take(bytes, align, out); },
+        [](void*, bool pt, uint64_t a, uint64_t bytes) { po->Note(pt ? pt_owner : obj_owner, a, bytes); }};
+    brook::nvgsp::VramArena ar; ar.lo = ar.next = 0x1000000; ar.hi = 0x1000000 + 64 * 0x1000; ar.hooks = &hooks;
+    uint64_t a, b, c;
+    assert(ar.alloc(0x1000, 0x1000, &a, true) && a == 0x1000000 && o.Count(1) == 1);
+    assert(ar.alloc(0x2000, 0x1000, &b) && b == 0x1001000 && o.Count(40) == 2);
+    assert(o.Release(40) == 2);
+    assert(ar.alloc(0x1000, 0x1000, &c, true) && c == 0x1001000 && ar.next == 0x1003000);   // reused, no bump
+    pt_owner = 2;
+    for (int i = 0; i < 62; ++i) assert(ar.alloc(0x1000, 0x1000, &c, true));   // the one free page, then 61 bumped
+    assert(!ar.alloc(0x1000, 0x1000, &c, true));   // full
+    assert(o.Release(2) == 62 && ar.alloc(0x1000, 0x1000, &c, true));
+}
 }  // namespace
 
 int main() {
     TestExhaustion();
+    TestPageOwners();
+    TestArenaHooks();
     TestStaleClientRecovery();
     TestConcurrentCreates();
     std::printf("test_nv_drm_slots: all passed\n");

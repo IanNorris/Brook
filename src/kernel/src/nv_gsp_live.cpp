@@ -37,6 +37,7 @@
 #include "stall_watch.h"
 #include "nv_drm.h"
 #include "nv_drm_slots.h"
+#include "nv_vram_recycle.h"
 #include "nv_vram_heap.h"
 #include "memory/mapping_ranges.h"
 #include "platform_power.h"
@@ -1954,6 +1955,16 @@ uint32_t g_grce = 0;                  // GR runlist copy engine (RM engine type)
 volatile bool g_minObjects = false;   // `nv-gsp drm minobj on`: only TURING_A + COMPUTE_A on channels (Xid 62 A/B)
 nvdrm::VramHeap g_heap;
 bool g_heapInit = false;
+// GR arena reuse (nv_vram_recycle.h): owner ids 1..kMaxVas for a VAS (its GMMU tables),
+// kChanOwner + slot for a channel (instance block, USERD, context buffers). Set only inside an
+// NvdWithRm body (under the nv-aux lock) by Own; golden/scrubber allocations stay untracked.
+constexpr uint8_t kChanOwner = 32;
+nvdrm::PageOwners<uint32_t((0x130000000ull - 0x110000000ull) / 0x1000)> g_owners;
+uint8_t g_ownPt = 0, g_ownObj = 0;
+struct Own { Own(uint32_t pt, uint32_t obj) { g_ownPt = uint8_t(pt); g_ownObj = uint8_t(obj); } ~Own() { g_ownPt = g_ownObj = 0; } };
+const VramArenaHooks g_arenaHooks{nullptr,
+    [](void*, uint64_t bytes, uint64_t align, uint64_t* out) { return (g_ownPt || g_ownObj) && g_owners.Take(bytes, align, out); },
+    [](void*, bool pt, uint64_t a, uint64_t bytes) { g_owners.Note(pt ? g_ownPt : g_ownObj, a, bytes); }};
 }  // namespace nvd
 
 template <class F> bool NvdWithRm(const char* what, F f) {
@@ -1974,6 +1985,9 @@ template <class F> bool NvdWithRm(const char* what, F f) {
         g_grLast = RunGrGolden(g_bus, *c, vio, api, g_static, 0x110000000ull, 0x130000000ull, sysalloc, g_gr);
         ok = g_gr.up;
         if (!ok) KPrintf("nv-drm: GR golden failed: %s at %s\n", g_grLast.status, g_grLast.stage);
+    }
+    if (ok && g_gr.arena.hooks != &nvd::g_arenaHooks) {   // reuse released VAS/channel memory from here on
+        nvd::g_owners.Init(g_gr.arena.lo); g_gr.arena.hooks = &nvd::g_arenaHooks;
     }
     if (ok) {
         GrCtx<Bar0Bus, LiveRmApi, PraminIo> x{g_bus, api, vio, *c, g_gr.arena, r};
@@ -2046,6 +2060,7 @@ bool NvdVasCreate(void*, uint64_t, uint64_t, uint32_t* out) {
     v = nvd::Vas{}; v.s.base = nvd::kClientBase + i * 0x400; v.s.external = true; v.s.h_vas = v.s.base + grh::kVaspace;
     bool recovered = false;
     if (!NvdWithRm("VM_INIT vaspace", [&](auto& x, auto&, const ChipOps&) {
+            nvd::Own own(1 + i, 1 + i);
             return nvdrm::OpenRecoveringStaleClient(
                 [&] { return x.OpenVas(v.s); },
                 [&] { return v.s.nlive == 0 && x.r.rm_status == nvdrm::kRmErrInsertDuplicateName; },
@@ -2069,7 +2084,8 @@ void NvdVasDestroy(void*, uint32_t vas) {
     if (vas >= nvd::kMaxVas || !nvd::g_vasSlots.Live(vas) || !nvd::g_vas[vas].used) return;
     KPrintf("nv-drm: VAS %u free: %u objects\n", vas, nvd::g_vas[vas].s.nlive);
     (void)NvdWithRm("vaspace free", [&](auto& x, auto&, const ChipOps&) { const uint32_t n = x.Close(nvd::g_vas[vas].s);
-        KPrintf("nv-drm: VAS %u freed %u\n", vas, n); return true; });
+        const uint32_t pages = nvd::g_owners.Release(uint8_t(1 + vas));
+        KPrintf("nv-drm: VAS %u freed %u, %u table pages reusable (%u free)\n", vas, n, pages, nvd::g_owners.free_pages); return true; });
     nvd::g_vas[vas].used = false;   // page tables stay in the GR arena (bump allocator) until RM unload
     nvd::g_vasSlots.Release(vas);
 }
@@ -2078,12 +2094,14 @@ bool NvdVasMap(void*, uint32_t vas, uint64_t va, nvdrm::Aper aper, uint64_t back
     const bool sys = aper == nvdrm::Aper::Sys;
     const uint64_t pa = sys ? reinterpret_cast<const NvDrmSysPages*>(backing)->phys + off : backing + off;
     return NvdWithRm("VM_BIND map", [&](auto& x, auto&, const ChipOps&) {
+        nvd::Own own(1 + vas, 1 + vas);
         return x.builder(nvd::g_vas[vas].s, [&](auto& b) {
             return b.Map(va, pa, bytes, 12, sys ? Aperture::SysCoh : Aperture::Video, kind, sys); }); });
 }
 bool NvdVasUnmap(void*, uint32_t vas, uint64_t va, uint64_t bytes, bool sparse) {
     if (vas >= nvd::kMaxVas || !nvd::g_vas[vas].used) return false;
     return NvdWithRm("VM_BIND unmap", [&](auto& x, auto&, const ChipOps&) {
+        nvd::Own own(1 + vas, 1 + vas);
         return x.builder(nvd::g_vas[vas].s, [&](auto& b) {
             for (uint64_t o = 0; o < bytes; o += 4096) if (!b.UnmapPage(va + o, sparse)) return false;
             return true; }); });
@@ -2115,6 +2133,7 @@ bool NvdChanCreate(void*, uint32_t vas, uint32_t engine, uint32_t* out) {
     s.h_chan = v.s.base + 0x100 + i * 0x10; s.gpfifo_va = ch.va; s.va_next = nvd::kCtxVa + (uint64_t(i) << 32);
     const bool ok = NvdWithRm("CHANNEL_ALLOC", [&](auto& x, auto& vio, const ChipOps& c) {
         namespace h = rm::host;
+        nvd::Own own(1 + vas, nvd::kChanOwner + i);
         if (!x.builder(v.s, [&](auto& b) {
                 return b.Map(ch.va, ch.gpfifo.bus, 0x1000, 12, Aperture::SysCoh, 0, true) &&
                        b.Map(ch.va + 0x1000, ch.kpush.bus, 0x1000, 12, Aperture::SysCoh, 0, true) &&
@@ -2159,7 +2178,7 @@ bool NvdChanCreate(void*, uint32_t vas, uint32_t engine, uint32_t* out) {
         // BIND + GPFIFO_SCHEDULE + token wait for the first EXEC (NvdSchedule): a scheduled GR
         // channel left idle ~1 s preceded the RM asserts / Xid 62 seen on 26 Nov.
         (void)vio; (void)c; (void)h::kDoorbell;
-        if (!good) x.Close(s);
+        if (!good) { x.Close(s); nvd::g_owners.Release(uint8_t(nvd::kChanOwner + i)); }
         return good;
     });
     if (!ok) { nvd::g_chanSlots.Release(i); return false; }
@@ -2171,7 +2190,8 @@ void NvdChanDestroy(void*, uint32_t chan) {
     if (chan >= nvd::kMaxChans || !nvd::g_chan[chan].used) return;
     KPrintf("nv-drm: channel %u free: %u objects\n", chan, nvd::g_chan[chan].s.nlive);
     (void)NvdWithRm("CHANNEL_FREE", [&](auto& x, auto&, const ChipOps&) { const uint32_t n = x.Close(nvd::g_chan[chan].s);
-        KPrintf("nv-drm: channel %u freed %u\n", chan, n); return true; });
+        const uint32_t pages = nvd::g_owners.Release(uint8_t(nvd::kChanOwner + chan));
+        KPrintf("nv-drm: channel %u freed %u, %u arena pages reusable\n", chan, n, pages); return true; });
     nvd::g_chan[chan].used = false;   // its sysmem pages are RM-lifetime regions (freed at RM unload)
     nvd::g_chanSlots.Release(chan);
 }

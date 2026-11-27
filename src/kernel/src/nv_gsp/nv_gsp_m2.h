@@ -50,12 +50,25 @@ constexpr uint32_t kClient = 0xc1d0b500, kDevice = 0xde1d0000, kSubdevice = 0x5d
 struct M2Sys { uint8_t* cpu = nullptr; uint64_t bus = 0; uint32_t bytes = 0; };
 
 // Simple bump allocator over one VRAM range the caller reserved for M2.
+// Optional reuse (nv-drm, nv_vram_recycle.h): take() offers memory released by a destroyed VAS
+// or channel before the bump pointer moves; note() records who owns each allocation. `pt` marks
+// GMMU table pages (owned by the VAS) as opposed to objects (owned by the channel).
+struct VramArenaHooks {
+    void* ctx;
+    bool (*take)(void* ctx, uint64_t bytes, uint64_t align, uint64_t* out);
+    void (*note)(void* ctx, bool pt, uint64_t addr, uint64_t bytes);
+};
 struct VramArena {
     uint64_t lo = 0, hi = 0, next = 0;
-    bool alloc(uint64_t bytes, uint64_t align, uint64_t* out) {
-        uint64_t a = (next + align - 1) & ~(align - 1);
-        if (a < lo || a + bytes > hi) return false;
-        *out = a; next = a + bytes; return true;
+    const VramArenaHooks* hooks = nullptr;
+    bool alloc(uint64_t bytes, uint64_t align, uint64_t* out, bool pt = false) {
+        if (!(hooks && hooks->take && hooks->take(hooks->ctx, bytes, align, out))) {
+            uint64_t a = (next + align - 1) & ~(align - 1);
+            if (a < lo || a + bytes > hi) return false;
+            *out = a; next = a + bytes;
+        }
+        if (hooks && hooks->note) hooks->note(hooks->ctx, pt, *out, bytes);
+        return true;
     }
 };
 
@@ -66,7 +79,7 @@ struct M2PtMem {
     VramArena& arena;
     uint32_t pages = 0;
     bool alloc(uint64_t* addr, Aperture* aper) {
-        if (!arena.alloc(0x1000, 0x1000, addr)) return false;
+        if (!arena.alloc(0x1000, 0x1000, addr, true)) return false;
         for (uint32_t i = 0; i < 0x1000; i += 4) v.wr32(*addr + i, 0);
         *aper = Aperture::Video; ++pages;
         return true;
