@@ -641,7 +641,45 @@ static void FaultPages() {
     FileObjectDispose(&backend.object);CHECK(refs.empty() && heapBlocks==0);
     std::puts("FILE FAULT PREP PASS EOF/IO/OOM/partial-tail/bounded-neighbors/reference-cleanup");
 }
+static void TestSparseCacheGrowth() {
+    Backend backend;
+    FileObjectInit(&backend.object);
+    VnodeOps sparse=operations;
+    sparse.stat=[](Vnode*,VnodeStat* stat) {
+        stat->size=16ULL*1024*1024*1024;
+        return 0;
+    };
+    sparse.read=[](Vnode* vnode,void* data,uint64_t length,uint64_t* offset) {
+        ++static_cast<Backend*>(vnode->priv)->reads;
+        std::memset(data,0,length);
+        const uint64_t page=*offset/4096;
+        std::memcpy(data,&page,sizeof(page));
+        *offset+=length;
+        return static_cast<int>(length);
+    };
+    Vnode vnode{};
+    vnode.ops=&sparse;vnode.type=VnodeType::File;vnode.priv=&backend;
+    constexpr uint64_t start=(12ULL*1024*1024*1024)/4096;
+    for(unsigned pass=0;pass<2;++pass) {
+        for(uint64_t i=0;i<513;++i) {
+            const uint64_t index=start+64*i;
+            PhysicalAddress page;
+            bool loaded=false;
+            CHECK(FileObjectFaultPages(&backend.object,&vnode,index,1,&page,&loaded)==MappingFaultResult::Resolved);
+            CHECK(loaded==(pass==0));
+            uint64_t contents;
+            std::memcpy(&contents,reinterpret_cast<const void*>(page.raw()),sizeof(contents));
+            CHECK(contents==index);
+            PmmUnrefPage(page);
+        }
+        CHECK(backend.reads==513);
+    }
+    CHECK(backend.object.pageBucketCount>FileObject::InlinePageBuckets);
+    FileObjectDispose(&backend.object);
+}
+
 int main() {
+    TestSparseCacheGrowth();
     Backend backend{};FileObjectInit(&backend.object);backend.bytes.resize(8192,0x31);
     Vnode first{&operations,VnodeType::File,&backend,1,0},second=first;
     Barrier barrier;PhysicalAddress pages[8];std::vector<std::thread> workers;

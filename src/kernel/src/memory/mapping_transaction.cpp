@@ -90,6 +90,19 @@ bool MappingTransaction::Lock() {
     if(!fileGates_.Lock(space_,incoming_,onlyBacking_))return false;
     locked_ = true; ++lockEpoch_;return true;
 }
+void MappingTransaction::LockInsertion() {
+    if(locked_ || faultScoped_ || onlyBacking_)KernelPanic("mapping: invalid insertion lock");
+    fileGates_.LockInsertion(space_,incoming_);
+    locked_=true;++lockEpoch_;
+}
+bool MappingTransaction::LockRemoval(uint64_t begin,uint64_t end) {
+    if(locked_ || faultScoped_ || incoming_ || onlyBacking_)
+        KernelPanic("mapping: invalid removal lock");
+    const bool acquired=end-begin==4096 ? fileGates_.LockAddress(space_,begin) :
+        fileGates_.Lock(space_,nullptr,nullptr,begin,end);
+    if(!acquired)return false;
+    locked_=true;++lockEpoch_;return true;
+}
 bool MappingTransaction::LockFaultRange(uint64_t address) {
     if (locked_ || incoming_ || onlyBacking_ || anonymousScoped_)
         KernelPanic("mapping: invalid fault range lock");
@@ -336,9 +349,13 @@ bool MappingTransaction::CaptureRange(uint64_t address, uint32_t access, Mapping
 bool MappingTransaction::ValidateMapping(const MappingFaultSnapshot& snapshot, uint64_t address) const {
     if (!locked_) KernelPanic("mapping: range validation without lock");
     if (!FaultScopeContains(address)) return false;
-    if (snapshot.addressSpaceIdentity != space_->identity || snapshot.generation != space_->generation) return false;
-    const auto* range = MappingRangeFind(space_->ranges,address);
     const auto& old = snapshot.range;
+    // A scoped file fault only depends on this VMA and this inode's content.
+    // A disjoint mmap or munmap must not invalidate its prepared page.
+    const bool fileFault=faultScoped_ && old.kind==MappingKind::File && old.backing && old.backing->file;
+    if (snapshot.addressSpaceIdentity != space_->identity ||
+        (!fileFault && snapshot.generation != space_->generation)) return false;
+    const auto* range = MappingRangeFind(space_->ranges,address);
     return range && range->identity == old.identity && range->begin == old.begin && range->end == old.end &&
            range->offset == old.offset && range->backing == old.backing &&
            range->protection == old.protection && range->maximumProtection == old.maximumProtection &&

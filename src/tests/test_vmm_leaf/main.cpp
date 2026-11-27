@@ -1645,6 +1645,26 @@ static void addressFileGateScope() {
     const bool noHeapAttempt=failHeapAfter==0;failHeapAfter=-1;
     CHECK(completedWhileHeld && noHeapAttempt && space->generation==generation);
     CHECK(backing->references==targetRefs && other->references==otherRefs);
+    done=false;
+    KMutexLock(&unrelated.gate);
+    std::thread editor([&] {
+        UserMappingRequest request{};
+        request.range=rangeRecord(0,pageSize,backing,1,5);
+        request.length=pageSize;
+        const auto mapped=UserMappingCreate(&actor,space,request);
+        CHECK(mapped>0);
+        failHeapAfter=0;
+        CHECK(UserMappingRemove(&actor,space,mapped,pageSize)==0);
+        CHECK(failHeapAfter==0);
+        failHeapAfter=-1;
+        std::lock_guard<std::mutex> lock(completionMutex);done=true;completion.notify_all();
+    });
+    {
+        std::unique_lock<std::mutex> lock(completionMutex);
+        completedWhileHeld=completion.wait_for(lock,std::chrono::seconds(2),[&]{return done;});
+    }
+    KMutexUnlock(&unrelated.gate);editor.join();
+    CHECK(completedWhileHeld && backing->references==targetRefs && other->references==otherRefs);
     // Pause after retaining the old target and dropping AS mutation, before
     // acquiring its file gate. A concurrent replacement must force retry and
     // acquire/pin the new range instead of returning with the old gate.
@@ -1687,6 +1707,10 @@ static void addressFileGateScope() {
     {
         MappingTransaction operation(&actor,space);MappingFaultSnapshot snapshot{};
         CHECK(operation.LockFaultRange(va.raw()));CHECK(operation.CaptureRange(va.raw(),1,snapshot));
+        operation.Unlock();
+        CHECK(UserMappingRemove(&actor,space,va.raw()+2*pageSize,pageSize)==0);
+        CHECK(operation.LockFaultRange(va.raw()));
+        CHECK(operation.ValidateRange(snapshot,va.raw(),1));
         operation.Unlock();
         KMutexLock(&unrelated.gate);++unrelated.generation;KMutexUnlock(&unrelated.gate);
         CHECK(operation.LockFaultRange(va.raw()));CHECK(!operation.ValidateRange(snapshot,va.raw(),1));

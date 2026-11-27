@@ -903,7 +903,7 @@ bool VmmDetachRange(PageTable pt, uint64_t begin, uint64_t end, uint64_t capacit
     auto* table = reinterpret_cast<uint64_t*>(PhysToVirt(pt.pml4).raw());
     uint64_t required = 0;
     bool result = WalkLeafRange(table,4,0,begin,end,false,nullptr,nullptr,required,nullptr,HostOwnerExperiment(pt)) && required <= capacity;
-    if (result) {
+    if (result && required) {
         if (!WalkLeafRange(table,4,0,begin,end,true,retire,context,*count,nullptr,HostOwnerExperiment(pt))) {
             SerialPuts("VMM: range walk changed under page-table lock\n");
             __builtin_trap();

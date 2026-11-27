@@ -28,6 +28,10 @@ public:
     bool StagePage(uint64_t index, PhysicalAddress physical, bool managed);
     PhysicalAddress PreparedPage(uint64_t index) const;
     bool Lock(); // OOM acquiring the file set leaves metadata unchanged
+    // Dedicated to a single disjoint insertion; cannot retire existing ranges.
+    void LockInsertion();
+    // Acquire only the gates needed to remove or split ranges in this extent.
+    bool LockRemoval(uint64_t begin,uint64_t end);
     // Leaf-only scope: current range gate + AS mutation, with generation retry.
     // Cannot be used for range edits or publication outside that range.
     bool LockFaultRange(uint64_t address);

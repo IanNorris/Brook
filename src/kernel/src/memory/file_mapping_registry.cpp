@@ -126,13 +126,14 @@ void FileMappingGateSet::SortPins() {
     for(uint64_t root=count_/2;root>0;--root)sift(root-1,count_);
     for(uint64_t end=count_;end>1;--end) { swap(0,end-1);sift(0,end-1); }
 }
-bool FileMappingGateSet::Lock(AddressSpaceState* space,MappingBacking* incoming,MappingBacking* onlyBacking) {
+bool FileMappingGateSet::Lock(AddressSpaceState* space,MappingBacking* incoming,MappingBacking* onlyBacking,
+                              uint64_t begin,uint64_t end) {
     if(space_ || count_)KernelPanic("file mapping: recursive gate set");
     for(;;) {
         if(index_)memset(index_,0,indexCapacity_*sizeof(uint64_t));
         KMutexLock(&space->mutation);
         uint64_t generation=space->generation,needed=1;bool fits=Add(incoming);
-        for(auto* node=space->ranges.head;node;node=node->next) {
+        for(auto* node=MappingRangeFirstEndingAfter(space->ranges,begin);node && node->range.begin<end;node=node->next) {
             if(onlyBacking && node->range.backing!=onlyBacking)continue;
             if(node->range.backing && node->range.backing->file)++needed;
             if(fits)fits=Add(node->range.backing);
@@ -164,6 +165,16 @@ bool FileMappingGateSet::Lock(AddressSpaceState* space,MappingBacking* incoming,
         ReleasePins();
     }
 }
+void FileMappingGateSet::LockInsertion(AddressSpaceState* space,MappingBacking* incoming) {
+    if(space_ || count_)KernelPanic("file mapping: recursive insertion gate");
+    if(incoming && incoming->file) {
+        MappingBackingRef(incoming);
+        pins_[count_++]={incoming,incoming->file};
+        KMutexLock(&incoming->file->gate);
+    }
+    KMutexLock(&space->mutation);
+    space_=space;
+}
 bool FileMappingGateSet::LockAddress(AddressSpaceState* space,uint64_t address) {
     if(space_ || count_)KernelPanic("file mapping: recursive address gate");
     for(;;) {
@@ -171,17 +182,18 @@ bool FileMappingGateSet::LockAddress(AddressSpaceState* space,uint64_t address) 
         // slots contain indices into the previous pin array until cleared.
         if(index_)memset(index_,0,indexCapacity_*sizeof(uint64_t));
         KMutexLock(&space->mutation);
-        const uint64_t generation=space->generation;
         const auto* range=MappingRangeFind(space->ranges,address);
         if(range && !Add(range->backing))
             KernelPanic("file mapping: single address exceeds inline gate capacity");
         // Anonymous or absent ranges need only AS serialization. No backing
         // pointer escapes this lock without a retained descriptor pin.
         if(!count_) { space_=space;return true; }
+        const uint64_t identity=range->identity;
         KMutexUnlock(&space->mutation);
         KMutexLock(&pins_[0].file->gate);
         KMutexLock(&space->mutation);
-        if(space->generation==generation) { space_=space;return true; }
+        const auto* current=MappingRangeFind(space->ranges,address);
+        if(current && current->identity==identity) { space_=space;return true; }
         KMutexUnlock(&space->mutation);
         KMutexUnlock(&pins_[0].file->gate);
         ReleasePins();

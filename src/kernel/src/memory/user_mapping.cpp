@@ -417,6 +417,22 @@ int64_t UserMappingCreate(Process* actor, AddressSpaceState* space, const UserMa
         (request.cacheFlags && (request.range.kind != MappingKind::Device ||
          request.range.leafOwnership != MappingLeafOwnership::Borrowed ||
          request.preparedPages != request.length / 4096))) return failure.Fail("cache-policy",-22);
+    if (!request.fixed && !request.preparedPages && !request.prepare &&
+        request.range.kind==MappingKind::File) {
+        MappingTransaction operation(actor,space,request.range.backing);
+        PmmThrottleForDrain();
+        if (!operation.PrepareRanges(1)) return failure.Fail("range-node-storage",-12);
+        operation.LockInsertion();
+        auto* file=request.range.backing->file;
+        if(file && file->mappingError)return failure.Fail("file-quarantine",file->mappingError);
+        const uint64_t address=PickMappingAddress(space,request);
+        if (!address)return failure.Fail("address-gap",-12);
+        auto range=request.range;
+        range.begin=address;range.end=address+request.length;range.identity=0;
+        if (!operation.InsertRange(range))return failure.Fail("range-insert",-12);
+        if (!request.low32 && range.end>space->mmapNext)space->mmapNext=range.end;
+        return static_cast<int64_t>(address);
+    }
     for (;;) {
         ++failure.attempts;
         PageableMemoryRetirement paging(actor);
@@ -478,10 +494,19 @@ int64_t UserMappingCreate(Process* actor, AddressSpaceState* space, const UserMa
 int64_t UserMappingRemove(Process* actor, AddressSpaceState* space, uint64_t address, uint64_t length) {
     uint64_t end;
     if (!actor || !space || !UserInterval(address,length,end)) return -22;
+    // A single page cannot retire more than one leaf. Prepare the bounded
+    // storage before acquiring either gate, then commit in one transaction.
+    if(end-address==4096) {
+        MappingTransaction operation(actor,space);
+        PmmThrottleForDrain();
+        if(!operation.Prepare(1,0) || !operation.PrepareRanges(0) ||
+           !operation.LockRemoval(address,end))return -12;
+        if(operation.CanReplaceRange(address,end,nullptr) && operation.ReplaceMapping(address,end))return 0;
+    }
     for (;;) {
         PageableMemoryRetirement paging(actor);
         MappingTransaction operation(actor,space);
-        PmmThrottleForDrain(); if(!operation.Lock())return -12;
+        PmmThrottleForDrain(); if(!operation.LockRemoval(address,end))return -12;
         uint64_t count = 0;
         if (!operation.RangeLeafCount(address,end,count)) return -22;
         const uint64_t pagingPages=PageableMemoryRetirement::Count(space->ranges,address,end);
@@ -489,7 +514,7 @@ int64_t UserMappingRemove(Process* actor, AddressSpaceState* space, uint64_t add
         operation.Unlock();
         if(!paging.Prepare(pagingPages))return -12;
         if (!operation.Prepare(count,0) || !operation.PrepareRanges(2)) return -12;
-        if(!operation.Lock())return -12;
+        if(!operation.LockRemoval(address,end))return -12;
         if (space->generation != generation) continue;
         if (!operation.CanReplaceRange(address,end,nullptr,true)) return -12;
         if(!paging.Capture(space,address,end))return -16;
