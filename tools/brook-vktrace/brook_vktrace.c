@@ -169,6 +169,28 @@ static void* SdlWatch(void* arg) {
     }
     return NULL;
 }
+// Driver diagnostics: Mesa reports vk_error() sites (file:line) to debug-utils messengers, so a
+// messenger registered right after instance creation names the source of an error result.
+static VkBool32 VKAPI_PTR DebugMessage(VkDebugUtilsMessageSeverityFlagBitsEXT sev, VkDebugUtilsMessageTypeFlagsEXT type,
+                                      const VkDebugUtilsMessengerCallbackDataEXT* d, void* user) {
+    (void)user; static int n;
+    if (n++ < 400) L("DEBUG sev=0x%x type=0x%x id=%s: %s", sev, type, d && d->pMessageIdName ? d->pMessageIdName : "-",
+                     d && d->pMessage ? d->pMessage : "-");
+    return VK_FALSE;
+}
+static void InstallMessenger(PFN_vkGetInstanceProcAddr gipa, VkInstance inst, const VkInstanceCreateInfo* ci) {
+    int has = 0;
+    for (uint32_t i = 0; i < ci->enabledExtensionCount; ++i) if (!strcmp(ci->ppEnabledExtensionNames[i], "VK_EXT_debug_utils")) has = 1;
+    if (!has || getenv("BROOK_VKTRACE_NODEBUG")) { L("debug messenger: not installed (VK_EXT_debug_utils %s)", has ? "enabled" : "not enabled"); return; }
+    PFN_vkCreateDebugUtilsMessengerEXT create = (PFN_vkCreateDebugUtilsMessengerEXT)gipa(inst, "vkCreateDebugUtilsMessengerEXT");
+    if (!create) { L("debug messenger: no entry point"); return; }
+    VkDebugUtilsMessengerCreateInfoEXT info = { VK_STRUCTURE_TYPE_DEBUG_UTILS_MESSENGER_CREATE_INFO_EXT };
+    info.messageSeverity = VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT | VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT;
+    info.messageType = VK_DEBUG_UTILS_MESSAGE_TYPE_GENERAL_BIT_EXT | VK_DEBUG_UTILS_MESSAGE_TYPE_VALIDATION_BIT_EXT | VK_DEBUG_UTILS_MESSAGE_TYPE_PERFORMANCE_BIT_EXT;
+    info.pfnUserCallback = DebugMessage;
+    VkDebugUtilsMessengerEXT m; VkResult r = create(inst, &info, NULL, &m);
+    L("debug messenger: create -> %d", r);
+}
 static VkResult VKAPI_CALL t_CreateInstance(const VkInstanceCreateInfo* ci, const VkAllocationCallbacks* a, VkInstance* out) {
     VkLayerInstanceCreateInfo* li = (VkLayerInstanceCreateInfo*)ci->pNext;
     while (li && !(li->sType == VK_STRUCTURE_TYPE_LOADER_INSTANCE_CREATE_INFO && li->function == VK_LAYER_LINK_INFO))
@@ -178,8 +200,8 @@ static VkResult VKAPI_CALL t_CreateInstance(const VkInstanceCreateInfo* ci, cons
     li->u.pLayerInfo = li->u.pLayerInfo->pNext;
     PFN_vkCreateInstance create = (PFN_vkCreateInstance)gipa(NULL, "vkCreateInstance");
     const VkApplicationInfo* ai = ci->pApplicationInfo;
-    L("vkCreateInstance app=%s engine=%s api=0x%x layers=%u exts=%u", ai && ai->pApplicationName ? ai->pApplicationName : "-",
-      ai && ai->pEngineName ? ai->pEngineName : "-", ai ? ai->apiVersion : 0, ci->enabledLayerCount, ci->enabledExtensionCount);
+    L("vkCreateInstance app=%s engine=%s api=0x%x layers=%u exts=%u allocator=%p", ai && ai->pApplicationName ? ai->pApplicationName : "-",
+      ai && ai->pEngineName ? ai->pEngineName : "-", ai ? ai->apiVersion : 0, ci->enabledLayerCount, ci->enabledExtensionCount, (const void*)a);
     for (uint32_t i = 0; i < ci->enabledExtensionCount; ++i) L("  ext %s", ci->ppEnabledExtensionNames[i]);
     SdlProbe();
     const char* only = getenv("BROOK_VKTRACE_APP");   // hooks/video init only for this application name
@@ -197,7 +219,7 @@ static VkResult VKAPI_CALL t_CreateInstance(const VkInstanceCreateInfo* ci, cons
     { static int started; if (!started) { started = 1; pthread_t t; if (!pthread_create(&t, NULL, SdlWatch, NULL)) pthread_detach(t); } }
     VkResult r = create(ci, a, out);
     L("vkCreateInstance -> %d", r);
-    if (r == VK_SUCCESS) { g_next_gipa = gipa; g_inst = *out; }
+    if (r == VK_SUCCESS) { g_next_gipa = gipa; g_inst = *out; if (target) InstallMessenger(gipa, *out, ci); }
     return r;
 }
 static VkResult VKAPI_CALL t_EnumeratePhysicalDevices(VkInstance i, uint32_t* n, VkPhysicalDevice* d) {
@@ -260,6 +282,7 @@ static VkResult VKAPI_CALL t_CreateDevice(VkPhysicalDevice p, const VkDeviceCrea
     li->u.pLayerInfo = li->u.pLayerInfo->pNext;
     PFN_vkCreateDevice create = (PFN_vkCreateDevice)gipa(g_inst, "vkCreateDevice");
     for (uint32_t i = 0; i < ci->enabledExtensionCount; ++i) L("  dev ext %s", ci->ppEnabledExtensionNames[i]);
+    L("vkCreateDevice allocator=%p", (const void*)a);
     VkResult r = create(p, ci, a, d);
     L("vkCreateDevice -> %d", r);
     return r;
