@@ -272,7 +272,7 @@ extern "C" bool FileMapHandleUserFault(uint64_t address,uint64_t error) {
 // sys_brk (12)
 // ---------------------------------------------------------------------------
 
-int64_t sys_brk(uint64_t requested,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t) {
+static int64_t sys_brkImpl(uint64_t requested,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t) {
     Process* proc=ProcessCurrent();if (!proc) return -ENOMEM;
     return UserMappingBreak(proc,proc->addressSpace,requested);
 }
@@ -330,7 +330,7 @@ static void ReleaseDeviceMapping(void* object) {
     brook::BdwGpuBufferTrackUserRef(source->intelBuffer,brook::BdwBufferUserRef::Mapping,false);
     MappingBackingUnref(source->resourceLifetime);kfree(source);
 }
-int64_t sys_mmap(uint64_t addr, uint64_t length, uint64_t prot,
+static int64_t sys_mmapImpl(uint64_t addr, uint64_t length, uint64_t prot,
                   uint64_t flags, uint64_t fd, uint64_t offset)
 {
     __atomic_fetch_add(&g_profMmapCount,1,__ATOMIC_RELAXED);
@@ -533,7 +533,7 @@ int64_t sys_mmap(uint64_t addr, uint64_t length, uint64_t prot,
         PageCachePreload(vnode,offset/4096,stat.size,static_cast<uint32_t>(length/4096));
     return UserMappingCreate(proc,proc->addressSpace,request);
 }
-int64_t sys_mprotect(uint64_t addr,uint64_t length,uint64_t prot,uint64_t,uint64_t,uint64_t) {
+static int64_t sys_mprotectImpl(uint64_t addr,uint64_t length,uint64_t prot,uint64_t,uint64_t,uint64_t) {
     Process* proc=ProcessCurrent();if (!proc) return -ESRCH;
     if (prot & ~7ULL) return -EINVAL;
     return UserMappingProtect(proc,proc->addressSpace,addr,length,static_cast<uint32_t>(prot));
@@ -542,7 +542,7 @@ int64_t sys_msync(uint64_t addr,uint64_t length,uint64_t flags,uint64_t,uint64_t
     Process* proc=ProcessCurrent();if(!proc)return -ESRCH;
     return UserMappingSync(proc,proc->addressSpace,addr,length,flags);
 }
-int64_t sys_munmap(uint64_t addr,uint64_t length,uint64_t,uint64_t,uint64_t,uint64_t) {
+static int64_t sys_munmapImpl(uint64_t addr,uint64_t length,uint64_t,uint64_t,uint64_t,uint64_t) {
     Process* proc=ProcessCurrent();if (!proc) return -ESRCH;
     return UserMappingRemove(proc,proc->addressSpace,addr,length);
 }
@@ -575,7 +575,7 @@ static int PrepareUserRemap(const MappingRange& range,uint64_t length,void*) {
     if (range.kind==MappingKind::File && !static_cast<FileMappingBacking*>(range.backing->object)->pinned) return -95;
     return 0;
 }
-int64_t sys_mremap(uint64_t source,uint64_t oldLength,uint64_t newLength,uint64_t flags,uint64_t destination,uint64_t) {
+static int64_t sys_mremapImpl(uint64_t source,uint64_t oldLength,uint64_t newLength,uint64_t flags,uint64_t destination,uint64_t) {
     Process* proc=ProcessCurrent();if (!proc) return -ESRCH;
     return UserMappingResize(proc,proc->addressSpace,source,oldLength,newLength,flags,destination,PrepareUserRemap,nullptr);
 }
@@ -684,3 +684,22 @@ int64_t sys_mbind(uint64_t, uint64_t, uint64_t,
 }
 
 } // namespace brook
+
+namespace brook {
+// 28 Nov (BG3 / NVK pipelines failing with VK_ERROR_OUT_OF_HOST_MEMORY on a 64 GB machine): name
+// every memory-syscall ENOMEM (rate-limited) so a failing allocation can be attributed.
+static void LogMemoryNomem(const char* call,uint64_t a,uint64_t b,uint64_t c,uint64_t d) {
+    static uint32_t logged=0;
+    if (__atomic_fetch_add(&logged,1,__ATOMIC_RELAXED)>=200) return;
+    Process* proc=ProcessCurrent();
+    SerialPrintf("[nomem] %s pid=%u (%s) a=0x%lx b=0x%lx c=0x%lx d=0x%lx\n",call,proc?unsigned(proc->pid):0u,proc?proc->name:"?",
+                 (unsigned long)a,(unsigned long)b,(unsigned long)c,(unsigned long)d);
+}
+#define BROOK_NOMEM_WRAP(n) int64_t n(uint64_t a,uint64_t b,uint64_t c,uint64_t d,uint64_t e,uint64_t f) { \
+    const int64_t r=n##Impl(a,b,c,d,e,f); if (r==-ENOMEM) LogMemoryNomem(#n,a,b,c,d); return r; }
+BROOK_NOMEM_WRAP(sys_brk)
+BROOK_NOMEM_WRAP(sys_mmap)
+BROOK_NOMEM_WRAP(sys_mprotect)
+BROOK_NOMEM_WRAP(sys_munmap)
+BROOK_NOMEM_WRAP(sys_mremap)
+}  // namespace brook

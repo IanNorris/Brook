@@ -1989,8 +1989,9 @@ template <class F> bool NvdWithRm(const char* what, F f) {
     }
     if (ok) {
         GrCtx<Bar0Bus, LiveRmApi, PraminIo> x{g_bus, api, vio, *c, g_gr.arena, r};
+        // Failures only (28 Nov): per-object successes filled the 512-line log during games.
         x.trace = [](const char* w, uint32_t h, uint32_t cls, uint32_t st) {
-            KPrintf("nv-drm: rm %s %x class %x -> %x at %lu ms\n", w, h, cls, st, (unsigned long)(NowUs() / 1000)); };
+            if (st) KPrintf("nv-drm: rm %s %x class %x -> %x at %lu ms\n", w, h, cls, st, (unsigned long)(NowUs() / 1000)); };
         ok = f(x, vio, *c);
         if (!ok) {   // rm 0 with a queue error = the RPC itself failed (timeout, RPC error), not RM refusing
             static const char* const qn[] = {"ok", "timeout", "too-big", "bad-element", "bad-checksum", "not-continuation", "overflow", "rpc-error"};
