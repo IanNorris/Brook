@@ -175,6 +175,9 @@ void TlbShootdown(uint64_t targetCr3, uint64_t virtualAddr, uint64_t cpuMask);
 // Full TLB flush (CR3 reload) on remote CPUs whose bits are set in cpuMask.
 // Used after bulk PTE changes (exec, fork PTE downgrade).
 void TlbShootdownFull(uint64_t targetCr3, uint64_t cpuMask);
+// A user context switched away from this root already flushed it. Address
+// zero requests a full flush, otherwise invalidate the given user page.
+void TlbShootdownUser(uint64_t targetCr3, uint64_t address, uint64_t cpuMask);
 
 // Synchronous full memory barriers, stronger than process-private scope.
 // No caller locks; IF must be enabled. False means acknowledgement timed out.

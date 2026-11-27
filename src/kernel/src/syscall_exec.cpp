@@ -1,3 +1,4 @@
+#include "smp.h"
 #include "syscall_user_path.h"
 // syscall_exec.cpp -- execve.
 //
@@ -503,14 +504,16 @@ resolve_path:
     }
 
     // --- Switch to new address space and enter user mode ---
-    // Load the new page table
-    __asm__ volatile("mov %0, %%cr3" : : "r"(proc->addressSpace->pageTable.pml4.raw()) : "memory");
-
     // Reset user segment state atomically with the live MSRs. Earlier exec
     // work can be preempted, so write GS=0 explicitly rather than trusting a
     // saved context which a switch may have refreshed from the old image.
     uint64_t segmentFlags;
     __asm__ volatile("pushfq; pop %0; cli" : "=r"(segmentFlags) :: "memory");
+    const uint64_t cr3=proc->addressSpace->pageTable.pml4.raw();
+    const uint32_t cpu=SmpCurrentCpuIndex();
+    __atomic_or_fetch(AddressSpaceTlbMaskPtr(proc),1ULL<<cpu,__ATOMIC_RELEASE);
+    SmpSetCurrentCr3(cpu,cr3);
+    __asm__ volatile("mov %0, %%cr3" : : "r"(cr3) : "memory");
     proc->savedCtx.fsBase = proc->fsBase;
     proc->savedCtx.gsBase = 0;
     WriteMsr(0xC0000100U, proc->fsBase);

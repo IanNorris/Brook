@@ -14,7 +14,7 @@ int ProcessMeasureResident(uint16_t pid, uint64_t incarnation, ResidentPages& re
     if (!space) return 0;
 
     int result = 0;
-    KMutexLock(&space->mutation);
+    KRwLockWriteLock(&space->mutation);
     for (auto* node = space->ranges.head; node; node = node->next) {
         const auto& range = node->range;
         VmmRangeStats pages{};
@@ -25,7 +25,7 @@ int ProcessMeasureResident(uint16_t pid, uint64_t incarnation, ResidentPages& re
         }
         resident.Add(range, pages.backedPages);
     }
-    KMutexUnlock(&space->mutation);
+    KRwLockWriteUnlock(&space->mutation);
     AddressSpaceUnref(space);
     return result;
 }

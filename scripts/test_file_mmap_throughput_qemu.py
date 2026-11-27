@@ -36,7 +36,13 @@ def count_mutex_waits(kernel, lines):
         if len(parts) == 4:
             symbols[parts[3]] = (int(parts[0], 16), int(parts[1], 16))
 
-    lock, lock_size = symbols["_ZN5brook10KMutexLockEPNS_6KMutexE"]
+    def symbol_range(symbol):
+        start, size = symbols[symbol]
+        return range(start, start + size)
+
+    mutex = symbol_range("_ZN5brook10KMutexLockEPNS_6KMutexE")
+    rwlocks = [symbol_range(f"_ZN5brook{len(name)}{name}EPNS_7KRwLockE")
+               for name in ("KRwLockReadLock", "KRwLockWriteLock")]
     table, table_size = symbols["_ZN5brook15g_ksymAddrTableE"]
     kernel_map = {}
     for entry in range(offset(table), offset(table) + table_size, 16):
@@ -46,7 +52,7 @@ def count_mutex_waits(kernel, lines):
         name = image[start:image.index(0, start)].decode().split("(", 1)[0]
         kernel_map.setdefault(name, []).append(address)
 
-    mutex_samples = 0
+    mutex_samples = rwlock_samples = 0
     for line in lines:
         if not line.startswith("MMAP_WAIT samples="):
             continue
@@ -59,9 +65,12 @@ def count_mutex_waits(kernel, lines):
             addresses = [base + int(displacement, 16) for base in kernel_map.get(name, [])]
         else:
             addresses = []
-        if len(addresses) == 1 and lock <= addresses[0] < lock + lock_size:
-            mutex_samples += int(count)
-    return mutex_samples
+        if len(addresses) == 1:
+            if addresses[0] in mutex:
+                mutex_samples += int(count)
+            elif any(addresses[0] in lock for lock in rwlocks):
+                rwlock_samples += int(count)
+    return mutex_samples, rwlock_samples
 
 
 def main():
@@ -71,7 +80,9 @@ def main():
     parser.add_argument("--accel", choices=("kvm", "tcg"), default="kvm")
     parser.add_argument("--threads", type=int, choices=range(1, 9), default=3)
     parser.add_argument("--iterations", type=int, default=100000)
+    parser.add_argument("--max-pages", type=int, choices=range(1, 33), default=1)
     parser.add_argument("--no-touch", action="store_true")
+    parser.add_argument("--check-remap", action="store_true")
     parser.add_argument("--transport", choices=("virtio", "usb"), default="usb")
     parser.add_argument("--timeout", type=float, default=900)
     args = parser.parse_args()
@@ -96,7 +107,7 @@ def main():
     startup = output / "INIT.RC"
     startup.write_text("set wm\nset vfb none\nsched eevdf\nkconsole\n"
                        f"run --console --uid 1000 /boot/MMAPQA.ELF "
-                       f"{args.threads} {args.iterations} {int(not args.no_touch)}\n")
+                       f"{args.threads} {args.iterations} {int(not args.no_touch)} {args.max_pages} {int(args.check_remap)}\n")
     for path, name in ((marker, "ETC/volatile-desktop"), (startup, "BOOT/INIT.RC"),
                        (guest, "BOOT/MMAPQA.ELF")):
         run("mcopy", "-o", "-i", initrd, path, f"::{name}")
@@ -151,7 +162,8 @@ def main():
                         raise RuntimeError(f"{failure}; see {serial}")
                     if "MMAP_QEMU_PASS" in lines:
                         print("\n".join(line for line in lines if line.startswith("MMAP_")))
-                        print(f"MMAP_CONTENTION mutex_samples={count_mutex_waits(kernel, lines)}")
+                        mutex, rwlock = count_mutex_waits(kernel, lines)
+                        print(f"MMAP_CONTENTION mutex_samples={mutex} rwlock_samples={rwlock}")
                         return
                 time.sleep(.1)
             raise RuntimeError(f"Mapping benchmark did not complete; see {serial}")

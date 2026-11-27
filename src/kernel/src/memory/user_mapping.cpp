@@ -132,7 +132,7 @@ bool UserMappingClone(Process* actor, AddressSpaceState* source, AddressSpaceSta
 }
 bool UserMappingReadResidentPage(AddressSpaceState* space,uint64_t address,uint64_t identity,void* out) {
     if(!space || space->kernel || !out || (address&4095))return false;
-    KMutexLock(&space->mutation);
+    KRwLockWriteLock(&space->mutation);
     const auto* range=MappingRangeFind(space->ranges,address);
     const uint64_t leaf=VmmReadLeaf(space->pageTable,VirtualAddress(address));
     const bool valid=range && range->identity==identity && (range->protection&1) &&
@@ -140,12 +140,12 @@ bool UserMappingReadResidentPage(AddressSpaceState* space,uint64_t address,uint6
     // The mapping lock stabilizes the leaf and its RAM lifetime throughout
     // the copy, including against COW replacement. No fault-in or foreign CR3.
     if(valid)memcpy(out,reinterpret_cast<const void*>(PhysToVirt(VmmLeafPhysical(leaf)).raw()),4096);
-    KMutexUnlock(&space->mutation);
+    KRwLockWriteUnlock(&space->mutation);
     return valid;
 }
 uint32_t UserMappingReadArguments(AddressSpaceState* space,uint64_t offset,void* buffer,uint32_t capacity,bool forCoreDump,bool environment) {
     if (!space || space->kernel || !buffer || !capacity) return 0;
-    KMutexLock(&space->mutation);
+    KRwLockWriteLock(&space->mutation);
     uint32_t copied=0;
     const uint64_t begin=environment?space->argumentEnd:space->argumentStart,end=environment?space->environmentEnd:space->argumentEnd;
     if (begin>=VIRTUAL_NULL_GUARD && end>=begin && end<0x0000800000000000ULL &&
@@ -155,7 +155,7 @@ uint32_t UserMappingReadArguments(AddressSpaceState* space,uint64_t offset,void*
         const auto* tail=MappingRangeFind(space->ranges,end-1);
         const uint64_t last=VmmReadLeaf(space->pageTable,VirtualAddress(end-1));
         if (!tail || tail->kind==MappingKind::Device || !(tail->protection&1) || !(last&VMM_PRESENT) || !(last&VMM_USER)) {
-            KMutexUnlock(&space->mutation);return 0;
+            KRwLockWriteUnlock(&space->mutation);return 0;
         }
         uint64_t address=begin+offset,remaining=end-address;
         if (remaining>capacity) remaining=capacity;
@@ -171,7 +171,7 @@ uint32_t UserMappingReadArguments(AddressSpaceState* space,uint64_t offset,void*
             copied+=chunk;address+=chunk;remaining-=chunk;
         }
     }
-    KMutexUnlock(&space->mutation);
+    KRwLockWriteUnlock(&space->mutation);
     return copied;
 }
 struct BufferFrame { PhysicalAddress physical; uint64_t retired; };
@@ -494,14 +494,15 @@ int64_t UserMappingCreate(Process* actor, AddressSpaceState* space, const UserMa
 int64_t UserMappingRemove(Process* actor, AddressSpaceState* space, uint64_t address, uint64_t length) {
     uint64_t end;
     if (!actor || !space || !UserInterval(address,length,end)) return -22;
-    // A single page cannot retire more than one leaf. Prepare the bounded
-    // storage before acquiring either gate, then commit in one transaction.
-    if(end-address==4096) {
+    // An exact small unmap can preallocate its maximum retirement storage,
+    // avoid the global VMA generation retry, and take only the target inode.
+    const uint64_t pages=(end-address)/4096;
+    if(pages<=32) {
         MappingTransaction operation(actor,space);
         PmmThrottleForDrain();
-        if(!operation.Prepare(1,0) || !operation.PrepareRanges(0) ||
-           !operation.LockRemoval(address,end))return -12;
-        if(operation.CanReplaceRange(address,end,nullptr) && operation.ReplaceMapping(address,end))return 0;
+        if(operation.Prepare(pages,0) && operation.PrepareRanges(0) &&
+           operation.LockSingleRemoval(address,end) &&
+           operation.ReplaceMapping(address,end))return 0;
     }
     for (;;) {
         PageableMemoryRetirement paging(actor);
@@ -784,11 +785,11 @@ UserPageAccess UserMappingPageAccess(Process* actor, AddressSpaceState* space, u
     MappingTransaction operation(actor,space);
     const uint64_t timingToken=MappingAccessTimingToken();
     const uint64_t timingBefore=(timingToken&1)?MappingAccessTimingClock():0;
-    KMutexLock(&space->mutation);
+    KRwLockWriteLock(&space->mutation);
     const uint64_t timingAcquired=(timingToken&1)?MappingAccessTimingClock():0;
     bool cow=false;auto status=CheckPage(space,address,access,cow);
     const uint64_t timingEnded=(timingToken&1)?MappingAccessTimingClock():0;
-    KMutexUnlock(&space->mutation);
+    KRwLockWriteUnlock(&space->mutation);
     if(timingToken&1)MappingAccessTimingRecord(timingToken,(access&2)!=0,timingBefore,
         timingAcquired,timingEnded,actor->pid,actor->incarnation);
     if (!resolveCow || !cow) return status;
@@ -807,7 +808,7 @@ UserPageAccess UserMappingPageAccess(Process* actor, AddressSpaceState* space, u
     return UserPageAccess::Ready;
 }
 static int64_t SnapshotProgramBreak(AddressSpaceState* space) {
-    KMutexLock(&space->mutation);auto value=space->programBreak;KMutexUnlock(&space->mutation);
+    KRwLockWriteLock(&space->mutation);auto value=space->programBreak;KRwLockWriteUnlock(&space->mutation);
     return static_cast<int64_t>(value);
 }
 int64_t UserMappingBreak(Process* actor,AddressSpaceState* space,uint64_t requested) {

@@ -262,11 +262,11 @@ int64_t PageOut(Process* actor,uint64_t page,PhysicalAddress* handoff=nullptr,bo
     } // successful detach's destructor has completed the full-AS TLB ACK
     if(detachmentAcknowledged)*detachmentAcknowledged=true;
     PageableDumpAdviceGuard advice;
-    KMutexLock(&space->mutation);
+    KRwLockWriteLock(&space->mutation);
     // Advice can mark an in-flight eviction while detach waits for its ACK.
     // The cancellation belongs to the pinned backing, even if its VMA moves.
     const bool secret=static_cast<Region*>(backing.value->object)->entries[index].cancelEviction;
-    KMutexUnlock(&space->mutation);
+    KRwLockWriteUnlock(&space->mutation);
     int result=-95;bool rejectRollback=false;
     if(secret)PmmRequireScrub(frame.physical);
     else {
@@ -276,17 +276,17 @@ int64_t PageOut(Process* actor,uint64_t page,PhysicalAddress* handoff=nullptr,bo
     }
     // No preparation/allocation is needed for completion. Only this dedicated
     // anonymous backing can be mutated; never enter filesystem code here.
-    KMutexLock(&space->mutation);
+    KRwLockWriteLock(&space->mutation);
     const auto* range=MappingRangeFind(space->ranges,page);
     if(!Match(range,backing.value,page,index)) {
-        KMutexUnlock(&space->mutation);return -116;
+        KRwLockWriteUnlock(&space->mutation);return -116;
     }
     auto& entry=static_cast<Region*>(backing.value->object)->entries[index];
     if(!result) {
         entry.state=State::Stored;
         ApplicationCount(space,5);
         --static_cast<Region*>(backing.value->object)->heldFrames;
-        KMutexUnlock(&space->mutation);
+        KRwLockWriteUnlock(&space->mutation);
         if(handoff)*handoff=frame.physical;
         else ReturnReserveFrame(frame.physical);
         frame.physical={};return 4096;
@@ -301,7 +301,7 @@ int64_t PageOut(Process* actor,uint64_t page,PhysicalAddress* handoff=nullptr,bo
         entry.recovery=frame.physical;entry.state=State::Recovery;
     }
     frame.physical={}; // transferred either to the PTE or to recovery backing
-    KMutexUnlock(&space->mutation);
+    KRwLockWriteUnlock(&space->mutation);
     return result;
 }
 int64_t SpillStoredPage(Process* actor,uint64_t page) {
@@ -350,7 +350,7 @@ uint64_t ScanVictim(Process* actor,uint64_t excluded,bool protectRecent,bool clo
     uint64_t cursor=start;bool wrapped=false;
     for(;;) {
         uint64_t victim=0,visits=0;bool done=false;
-        KMutexLock(&space->mutation);
+        KRwLockWriteLock(&space->mutation);
         for(unsigned visited=0;visited<64;++visited) {
             const auto* range=MappingRangeAtOrAfter(space->ranges,cursor);
             if(!range) {
@@ -383,7 +383,7 @@ uint64_t ScanVictim(Process* actor,uint64_t excluded,bool protectRecent,bool clo
             }
             victim=page;break;
         }
-        KMutexUnlock(&space->mutation);
+        KRwLockWriteUnlock(&space->mutation);
         ApplicationCount(space,13,visits);
         if(victim || done)return victim; // caller owns the accumulated ACK obligation
         SchedulerYield();__asm__ volatile("sti":::"memory");
@@ -396,13 +396,13 @@ int64_t ReclaimOne(Process* actor,uint64_t excluded,bool protectRecent=false,Phy
     uint64_t flags;__asm__ volatile("pushfq; popq %0":"=r"(flags));
     if(!(flags&512))return -16;
     FaultLifetime lifetime(actor,space);AgingFlush aging{space};
-    KMutexLock(&space->mutation);
+    KRwLockWriteLock(&space->mutation);
     if(!space->pagingAdmission.Exclusive() || !space->pagingReclaimEnabled) {
-        KMutexUnlock(&space->mutation);return -95;
+        KRwLockWriteUnlock(&space->mutation);return -95;
     }
     const uint64_t start=space->pagingReclaimCursor;
     const bool clock=applicationClock && space->pagingApplication;
-    KMutexUnlock(&space->mutation);
+    KRwLockWriteUnlock(&space->mutation);
     uint64_t victim=ScanVictim(actor,excluded,protectRecent,clock,start,aging.changed);
     if(!victim && clock && aging.changed) {
         aging.Flush(); // a second scan must observe acknowledged cold samples
@@ -423,7 +423,7 @@ int64_t ReclaimOne(Process* actor,uint64_t excluded,bool protectRecent=false,Phy
 int64_t AgeOne(Process* actor,uint64_t page) {
     if(page&4095)return -22;
     auto* space=actor->addressSpace;FaultLifetime lifetime(actor,space);AgingFlush flush{space};
-    KMutexLock(&space->mutation);
+    KRwLockWriteLock(&space->mutation);
     const auto* range=MappingRangeFind(space->ranges,page);int64_t result=-16;
     if(space->pagingAdmission.Exclusive() && range && range->kind==MappingKind::Pageable &&
        range->backing && range->backing->release==ReleaseRegion && !space->userAccess.CoversPage(page)) {
@@ -438,7 +438,7 @@ int64_t AgeOne(Process* actor,uint64_t page) {
             if(flush.changed)ApplicationCount(space,14);
         }
     }
-    KMutexUnlock(&space->mutation);return result;
+    KRwLockWriteUnlock(&space->mutation);return result;
 }
 
 }
@@ -838,7 +838,7 @@ int64_t PageableMemoryControl(Process* actor,uint64_t operation,uint64_t value) 
     if(operation==3)return PmmGetFreePageCount();
     if(operation==4 && value<=8){StoreGuard guard;injectedFailure=value;return 0;}
     if(operation==5){UserAccessScope lease(actor);if(!UserBufferReadable(value,4096))return -14;return PageOut(actor,value);}
-    if(operation==6){KMutexLock(&actor->addressSpace->mutation);auto count=actor->addressSpace->userAccess.Count();KMutexUnlock(&actor->addressSpace->mutation);return count;}
+    if(operation==6){KRwLockWriteLock(&actor->addressSpace->mutation);auto count=actor->addressSpace->userAccess.Count();KRwLockWriteUnlock(&actor->addressSpace->mutation);return count;}
     if(operation==7)return ReserveSize();
     if(operation==18) {
         if(value==0)return __atomic_load_n(&reserveRefilled,__ATOMIC_RELAXED);
@@ -850,18 +850,18 @@ int64_t PageableMemoryControl(Process* actor,uint64_t operation,uint64_t value) 
 
     if(operation==8 && value<=32){auto flags=IrqSpinLockAcquire(&reserveLock);failOrdinaryAllocations=value;IrqSpinLockRelease(&reserveLock,flags);return 0;}
     if(operation==9 && value<=1) {
-        KMutexLock(&actor->addressSpace->mutation);
-        if(!actor->addressSpace->pagingAdmission.Exclusive()){KMutexUnlock(&actor->addressSpace->mutation);return -95;}
+        KRwLockWriteLock(&actor->addressSpace->mutation);
+        if(!actor->addressSpace->pagingAdmission.Exclusive()){KRwLockWriteUnlock(&actor->addressSpace->mutation);return -95;}
         actor->addressSpace->pagingReclaimEnabled=value!=0;
-        KMutexUnlock(&actor->addressSpace->mutation);return 0;
+        KRwLockWriteUnlock(&actor->addressSpace->mutation);return 0;
     }
     if(operation==10)return ReclaimOne(actor,value&~uint64_t{4095});
     if(operation==11)return Map(actor,value,true);
     if(operation==12 && value<=65536) {
-        KMutexLock(&actor->addressSpace->mutation);
-        if(!actor->addressSpace->pagingAdmission.Exclusive()){KMutexUnlock(&actor->addressSpace->mutation);return -95;}
+        KRwLockWriteLock(&actor->addressSpace->mutation);
+        if(!actor->addressSpace->pagingAdmission.Exclusive()){KRwLockWriteUnlock(&actor->addressSpace->mutation);return -95;}
         actor->addressSpace->pagingResidentTarget=value;
-        KMutexUnlock(&actor->addressSpace->mutation);return 0;
+        KRwLockWriteUnlock(&actor->addressSpace->mutation);return 0;
     }
     if(operation==14 && value<=15) {
         StoreGuard guard;auto stats=store.Stats();
@@ -884,7 +884,7 @@ int64_t PageableMemoryControl(Process* actor,uint64_t operation,uint64_t value) 
     if(operation==17 && value<=1){FilePageCachePauseReclaim(value!=0);return 0;}
     if(operation==13 && value<=4) {
         auto* space=actor->addressSpace;uint64_t count=0;
-        KMutexLock(&space->mutation);
+        KRwLockWriteLock(&space->mutation);
         if(!value)count=HeldFrames(space);
         else for(auto* node=space->ranges.head;node;node=node->next) {
             const auto& range=node->range;
@@ -897,7 +897,7 @@ int64_t PageableMemoryControl(Process* actor,uint64_t operation,uint64_t value) 
                    (value==3 && state==State::Recovery) || (value==4 && state==State::Evicting))++count;
             }
         }
-        KMutexUnlock(&space->mutation);return count;
+        KRwLockWriteUnlock(&space->mutation);return count;
     }
     return -22;
 }
@@ -1001,7 +1001,7 @@ int PageableMemoryPrepareSyscall(Process* actor,uint64_t number) {
     uint64_t cursor=0;
     for(;;) {
         uint64_t missing=0;uint32_t access=0;
-        KMutexLock(&actor->addressSpace->mutation);
+        KRwLockWriteLock(&actor->addressSpace->mutation);
         for(auto* node=actor->addressSpace->ranges.head;node && !missing;node=node->next) {
             if(node->range.kind!=MappingKind::Pageable || node->range.end<=cursor || !node->range.protection)continue;
             uint64_t at=node->range.begin>cursor?node->range.begin:cursor;
@@ -1010,12 +1010,12 @@ int PageableMemoryPrepareSyscall(Process* actor,uint64_t number) {
                     missing=at;access=node->range.protection&1?1:node->range.protection&2?2:4;break;
                 }
         }
-        KMutexUnlock(&actor->addressSpace->mutation);
+        KRwLockWriteUnlock(&actor->addressSpace->mutation);
         if(!missing){
             if(actor->addressSpace->pagingApplication) {
-                KMutexLock(&actor->addressSpace->mutation);
+                KRwLockWriteLock(&actor->addressSpace->mutation);
                 ApplicationObserveHeld(actor->addressSpace,HeldFrames(actor->addressSpace));
-                KMutexUnlock(&actor->addressSpace->mutation);
+                KRwLockWriteUnlock(&actor->addressSpace->mutation);
             }
             return 0;
         }

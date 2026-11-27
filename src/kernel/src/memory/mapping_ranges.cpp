@@ -270,13 +270,13 @@ bool MappingRangePlan::SetDumpExcluded(MappingRangeTable& table, uint64_t begin,
 const MappingRange* MappingRangeFind(const MappingRangeTable& table, uint64_t address) {
     const uint64_t page = address >> 12;
     const unsigned slot = (page ^ (page >> 8) ^ (page >> 16)) & (MappingRangeTable::LookupSlots-1);
-    if (const auto* cached = table.lookup[slot])
+    if (const auto* cached = __atomic_load_n(&table.lookup[slot], __ATOMIC_RELAXED))
         if (cached->begin <= address && address < cached->end) return cached;
     for (auto* node = table.root; node;) {
         if (address < node->range.begin) node = node->left;
         else if (address >= node->range.end) node = node->right;
         else {
-            table.lookup[slot] = &node->range;
+            __atomic_store_n(&table.lookup[slot], &node->range, __ATOMIC_RELAXED);
             return &node->range;
         }
     }

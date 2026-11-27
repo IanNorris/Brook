@@ -636,11 +636,11 @@ static uint64_t SetupUserStack(Process* proc,
         while (argv[i][len]) ++len;
         argAddrs[i] = pushBytes(argv[i], len + 1);
     }
-    KMutexLock(&proc->addressSpace->mutation);
+    KRwLockWriteLock(&proc->addressSpace->mutation);
     proc->addressSpace->argumentStart = sp;
     proc->addressSpace->argumentEnd = argumentEnd;
     proc->addressSpace->environmentEnd = environmentEnd;
-    KMutexUnlock(&proc->addressSpace->mutation);
+    KRwLockWriteUnlock(&proc->addressSpace->mutation);
 
     // 4. Align to 16 bytes
     sp &= ~0xFULL;
@@ -703,14 +703,14 @@ static uint64_t SetupUserStack(Process* proc,
 
     if(!stackValid || sp<proc->stackBase || 2*auxEntries>AddressSpaceState::SavedAuxvWords)return 0;
     auto* space=proc->addressSpace;
-    KMutexLock(&space->mutation);
+    KRwLockWriteLock(&space->mutation);
     for(uint32_t i=0;i<auxEntries;++i){
         const uint32_t source=2*(auxEntries-i-1);
         space->savedAuxv[2*i]=aux[source];
         space->savedAuxv[2*i+1]=aux[source+1];
     }
     space->savedAuxvWords=2*auxEntries;
-    KMutexUnlock(&space->mutation);
+    KRwLockWriteUnlock(&space->mutation);
     return sp;
 }
 

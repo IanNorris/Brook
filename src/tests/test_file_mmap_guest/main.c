@@ -18,7 +18,7 @@ static const uint64_t file_size = 16ULL << 30;
 static pthread_barrier_t start;
 static atomic_uint finished;
 static int file, touch;
-static unsigned iterations, workers;
+static unsigned iterations, workers, max_pages;
 static struct worker {
     atomic_int tid;
     char wchan[64];
@@ -38,6 +38,10 @@ static uint64_t now(void) {
     return (uint64_t)ts.tv_sec * 1000000000 + ts.tv_nsec;
 }
 
+static unsigned char expected(uint64_t page) {
+    return page == 0 ? 'M' : page == (12ULL << 18) ? 'D' : 0;
+}
+
 static void *run_worker(void *arg) {
     struct worker *worker = arg;
     int tid = gettid();
@@ -53,15 +57,18 @@ static void *run_worker(void *arg) {
         random ^= random << 13;
         random ^= random >> 17;
         random ^= random << 5;
-        uint64_t page = random % (file_size / page_size);
+        const unsigned pages = max_pages == 1 ? 1 : 2 + (random >> 20) % (max_pages - 1);
+        const uint64_t page = random % (file_size / page_size - pages + 1);
+        const size_t length = pages * page_size;
         uint64_t begin = now();
-        volatile unsigned char *data = mmap(NULL, page_size, PROT_READ,
+        volatile unsigned char *data = mmap(NULL, length, PROT_READ,
                                             MAP_PRIVATE, file, page * page_size);
         if (data == MAP_FAILED) fail("mmap");
         uint64_t mapped = now();
-        if (touch && *data != (page == 0 ? 'M' : page == (12ULL << 18) ? 'D' : 0)) fail("data");
+        if (touch && (*data != expected(page) || data[length - page_size] != expected(page + pages - 1)))
+            fail("data");
         uint64_t accessed = now();
-        if (munmap((void *)data, page_size)) fail("munmap");
+        if (munmap((void *)data, length)) fail("munmap");
         const uint64_t phases[] = {mapped - begin, accessed - mapped, now() - accessed};
         for (unsigned j = 0; j < 3; ++j) {
             worker->total_ns[j] += phases[j];
@@ -73,12 +80,60 @@ static void *run_worker(void *arg) {
     return NULL;
 }
 
+struct remap_probe {
+    volatile unsigned char *data;
+    atomic_uint phase;
+};
+
+static void wait_phase(struct remap_probe *probe, unsigned phase) {
+    while (atomic_load(&probe->phase) != phase) __asm__ volatile("pause");
+}
+
+static void *check_remap(void *arg) {
+    struct remap_probe *probe = arg;
+    for (unsigned cycle = 0; cycle < 64; ++cycle) {
+        const unsigned phase = 4 * cycle;
+        wait_phase(probe, phase);
+        if (*probe->data != 'M') fail("remap_before");
+        atomic_store(&probe->phase, phase + 1);
+        wait_phase(probe, phase + 2);
+        if (*probe->data != 'D') fail("remap_stale_tlb");
+        atomic_store(&probe->phase, phase + 3);
+    }
+    return NULL;
+}
+
+static void verify_remap(void) {
+    struct remap_probe probe = {0};
+    probe.data = mmap(NULL, page_size, PROT_READ, MAP_PRIVATE, file, 0);
+    if (probe.data == MAP_FAILED) fail("remap_initial");
+    pthread_t reader;
+    if (pthread_create(&reader, NULL, check_remap, &probe)) fail("remap_thread");
+    for (unsigned cycle = 0; cycle < 64; ++cycle) {
+        const unsigned phase = 4 * cycle;
+        wait_phase(&probe, phase + 1);
+        if (munmap((void *)probe.data, page_size)) fail("remap_unmap");
+        if (mmap((void *)probe.data, page_size, PROT_READ, MAP_PRIVATE | MAP_FIXED,
+                 file, 12ULL << 30) != probe.data) fail("remap_deep");
+        atomic_store(&probe.phase, phase + 2);
+        wait_phase(&probe, phase + 3);
+        if (mmap((void *)probe.data, page_size, PROT_READ, MAP_PRIVATE | MAP_FIXED,
+                 file, 0) != probe.data) fail("remap_first");
+        atomic_store(&probe.phase, phase + 4);
+    }
+    pthread_join(reader, NULL);
+    if (munmap((void *)probe.data, page_size)) fail("remap_cleanup");
+    puts("MMAP_REMAP_PASS cycles=64");
+}
+
 int main(int argc, char **argv) {
-    if (argc != 4) fail("usage");
+    if (argc != 6) fail("usage");
     workers = strtoul(argv[1], NULL, 10);
     iterations = strtoul(argv[2], NULL, 10);
     touch = atoi(argv[3]);
-    if (!workers || workers > max_workers || !iterations) fail("arguments");
+    max_pages = strtoul(argv[4], NULL, 10);
+    if (!workers || workers > max_workers || !iterations || !max_pages || max_pages > 32)
+        fail("arguments");
     file = open("/mmapdata/ASSET.PAK", O_RDONLY);
     struct stat st;
     if (file < 0 || fstat(file, &st) || (uint64_t)st.st_size != file_size) fail("fixture");
@@ -86,7 +141,8 @@ int main(int argc, char **argv) {
     if (first == MAP_FAILED || *first != 'M' || munmap((void *)first, page_size)) fail("populate");
     volatile unsigned char *deep = mmap(NULL, page_size, PROT_READ, MAP_PRIVATE, file, 12ULL << 30);
     if (deep == MAP_FAILED || *deep != 'D' || munmap((void *)deep, page_size)) fail("deep_offset");
-    printf("MMAP_START workers=%u iterations=%u touch=%d\n", workers, iterations, touch);
+    if (atoi(argv[5])) verify_remap();
+    printf("MMAP_START workers=%u iterations=%u touch=%d max_pages=%u\n", workers, iterations, touch, max_pages);
     fflush(stdout);
     pthread_t threads[max_workers];
     if (pthread_barrier_init(&start, NULL, workers + 1)) fail("barrier");
