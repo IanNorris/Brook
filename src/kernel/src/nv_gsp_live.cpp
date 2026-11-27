@@ -524,8 +524,8 @@ void FrontOut(Out& o, const Front& f) {
 void FlushRange(const uint8_t* p, uint32_t n);
 bool SysmemFlushPageInit() {
     if (!g_flushPage) {
-        const PhysicalAddress p = PmmAllocPages(1, MemTag::Device, KernelPid);   // never freed
-        if (!p || p.raw() + 4096 > (1ull << 32)) return false;
+        const PhysicalAddress p = PmmAllocPagesBelow(1,1ull<<32,MemTag::Device,KernelPid);
+        if (!p) return false;
         memset(reinterpret_cast<void*>(PhysToVirt(p).raw()), 0, 4096);
         FlushRange(reinterpret_cast<const uint8_t*>(PhysToVirt(p).raw()), 4096);
         g_flushPage = p.raw();
