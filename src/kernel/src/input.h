@@ -123,10 +123,12 @@ extern "C" void InputInit();
 
 // Register an input device.  Returns true on success.
 extern "C" bool InputRegister(InputDevice* dev);
+bool InputRegisterRemote(InputDevice* dev);
 
 // Dequeue the next event from any registered device.
 // Returns true if an event was available, false if all queues are empty.
 extern "C" bool InputPollEvent(InputEvent* out);
+bool InputPollSeatEvent(InputEvent* out, bool* localSeat);
 
 // Blocking: spin until an event is available, then return it.
 extern "C" InputEvent InputWaitEvent();

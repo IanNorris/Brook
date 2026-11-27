@@ -2,11 +2,22 @@
 #include "apic.h"
 #include "compositor.h"
 #include "spinlock.h"
+#include "kprintf.h"
 
 namespace brook {
 namespace {
 SpinLock lock;
 AgentStatusModel status;
+
+void Changed(bool changed) {
+    if (changed) { CompositorMarkDirty(); CompositorWake(); }
+}
+
+void Audit(const AgentMessage& message, const char* run) {
+    if (message.id)
+        KPrintf("AGENT_CHAT run=%s id=%u tick_ms=%lu from=%s text=%s\n", run, message.id, message.timeMs,
+                message.local ? "local-seat" : "operator", message.text);
+}
 }
 
 AgentStatusView AgentStatusSnapshot() {
@@ -16,24 +27,80 @@ AgentStatusView AgentStatusSnapshot() {
     return view;
 }
 
-int AgentStatusApply(const AgentStatusCommand& command, AgentStatusView* view) {
+int AgentStatusApply(const AgentStatusCommand& command, AgentStatusView* view, AgentMessages* messages) {
     SpinLockAcquire(&lock);
     const auto now = ApicTickCount();
     const auto revision = status.view.revision;
     const int result = status.Run(command, now);
-    if (!result) *view = status.Read(now);
+    AgentMessage posted{};
+    if (!result) {
+        *view = status.Read(now);
+        if (command.op == AgentOp::Messages) *messages = status.ReadMessages(command.number);
+        if (command.op == AgentOp::Say && revision != status.view.revision)
+            posted = status.ReadMessages(status.latest - 1).messages[0];
+    }
     const bool changed = revision != status.view.revision;
     SpinLockRelease(&lock);
-    if (changed) { CompositorMarkDirty(); CompositorWake(); }
+    Changed(changed);
+    Audit(posted, command.id);
+    if (!result && changed && command.op == AgentOp::Ack)
+        KPrintf("AGENT_ABORT_ACK run=%s\n", command.id);
     return result;
 }
 
-bool AgentStatusChoose(uint64_t promptId, bool secondary) {
+bool AgentStatusChoose(const AgentStatusView& painted, AgentButton button) {
     SpinLockAcquire(&lock);
-    const bool accepted = status.Choose(promptId, secondary, ApicTickCount());
+    const bool accepted = status.Choose(painted, button, ApicTickCount());
     SpinLockRelease(&lock);
-    if (accepted) { CompositorMarkDirty(); CompositorWake(); }
+    Changed(accepted);
+    if (accepted && button != AgentButton::Chat)
+        KPrintf("AGENT_SEAT run=%s step=%lu action=%u\n", painted.id, painted.stepId, unsigned(button));
     return accepted;
+}
+
+bool AgentStatusToggleChat() {
+    SpinLockAcquire(&lock);
+    const bool changed = status.ToggleChat(ApicTickCount());
+    SpinLockRelease(&lock);
+    Changed(changed);
+    return changed;
+}
+
+void AgentStatusChatKey(uint8_t scan, char ascii, uint8_t modifiers) {
+    SpinLockAcquire(&lock);
+    const auto revision = status.view.revision;
+    const auto message = status.ChatKey(scan, ascii, modifiers, ApicTickCount());
+    char run[33]{};
+    if (message.id) __builtin_memcpy(run, status.view.id, sizeof(run));
+    const bool changed = revision != status.view.revision;
+    SpinLockRelease(&lock);
+    Changed(changed);
+    Audit(message, run);
+}
+
+bool AgentStatusBlocksRemoteInput() {
+    SpinLockAcquire(&lock);
+    status.Expire(ApicTickCount());
+    const bool blocked = status.view.manual || status.view.chat || (status.view.aborted &&
+                         (status.view.active || !status.view.acknowledged));
+    SpinLockRelease(&lock);
+    return blocked;
+}
+
+bool AgentStatusChatFocused() {
+    SpinLockAcquire(&lock);
+    status.Expire(ApicTickCount());
+    const bool focused = status.view.chat;
+    SpinLockRelease(&lock);
+    return focused;
+}
+
+bool AgentStatusAvailable() {
+    SpinLockAcquire(&lock);
+    status.Expire(ApicTickCount());
+    const bool available = status.view.active;
+    SpinLockRelease(&lock);
+    return available;
 }
 
 }

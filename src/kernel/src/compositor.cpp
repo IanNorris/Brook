@@ -2479,10 +2479,10 @@ static ShellFrame CaptureShellFrame(uint32_t width, uint32_t height, uint64_t no
         append(restart,primary,ShellServiceCapture(restart,primary.w,primary.h,now,x,y),0);
     }
     if (agentVisible) {
-        const int hover = WmAgentStatusButton(frame.agent, primary.w, primary.h,
+        const auto hover = WmAgentStatusButton(frame.agent, primary.w, primary.h,
                                               frame.agentMouseX, frame.agentMouseY);
-        const uint64_t key = 1u + (frame.agent.revision << 32) + uint64_t(frame.agent.elapsed) * 4 +
-                             uint64_t(hover + 1) + (uint64_t(WmDesktopMetrics().percent) << 24) +
+        const uint64_t key = 1u + (frame.agent.revision << 32) + uint64_t(frame.agent.elapsed) * 8 +
+                             uint64_t(hover) + (uint64_t(WmDesktopMetrics().percent) << 24) +
                              WmBackdropStyleVersion();
         append(agent, primary, key, 0);
         g_agentStatusPainted = frame.agent;
@@ -3483,6 +3483,12 @@ static void CompositorRunShortcut(const GlobalShortcutResult& r)
         if(target>=0)WmPointerActivate(target);
         break;
     }
+    case GlobalShortcutAction::ToggleAgentChat:
+        AgentStatusToggleChat();
+        break;
+    case GlobalShortcutAction::AgentChatKey:
+        AgentStatusChatKey(r.key, r.ascii, r.modifiers);
+        break;
     case GlobalShortcutAction::ToggleDock:
         WmDockToggle();
         SerialPrintf("WM: shortcut Super+S dock %s\n",WmDockOpen()?"shown":"hidden");
@@ -3511,12 +3517,15 @@ static void CompositorInputWM()
     // Must happen before mouse click handling so poll drains the virtqueue
     // and events are latched for CompositorHandleMouseWM.
     InputEvent ev{};
-    while (InputPollEvent(&ev))
+    bool localSeat = false;
+    while (InputPollSeatEvent(&ev, &localSeat))
     {
 #ifndef BROOK_HOST_TEST
         if (ev.type >= InputEventType::MouseMove)
             BootTimingPointerMark(BootPointerEvent::Wm, static_cast<uint8_t>(ev.type));
 #endif
+        if (!localSeat && AgentStatusBlocksRemoteInput() &&
+            ev.type != InputEventType::KeyRelease && ev.type != InputEventType::MouseButtonUp) continue;
         const bool fineOnly = ev.type == InputEventType::MouseScroll && !InputHasScrollTicks(ev);
         const bool captured=WmRouteCapturedPointer(ev);
         CompositorReconcilePointerCapture();
@@ -3531,10 +3540,13 @@ static void CompositorInputWM()
             context.launcherPrompt=WmLauncherPowerPrompt();
             context.dockDismissible=WmDockDismissible();
             context.windowMenuOpen=WmWindowMenuOpen();
+            context.agentChatAvailable = localSeat && ev.scanCode == GlobalShortcuts::ScA && AgentStatusAvailable();
+            context.agentChatFocused = AgentStatusChatFocused();
             GlobalShortcutResult shortcut=g_globalShortcuts.Key(
                 ev.type==InputEventType::KeyPress,ev.scanCode,ev.modifiers,context);
             shortcut.ascii=ev.ascii;shortcut.modifiers=ev.modifiers;
-            CompositorRunShortcut(shortcut);
+            if (localSeat || shortcut.action != GlobalShortcutAction::AgentChatKey)
+                CompositorRunShortcut(shortcut);
             if(shortcut.releasePointer)CompositorReconcilePointerCapture();
             if(!shortcut.deliver)continue;
             // Media keys go to an MPRIS player through the session services
@@ -3583,8 +3595,9 @@ static void CompositorInputWM()
                     continue;
                 }
                 if (kind == DesktopPointerEvent::Down) {
-                    const int button = WmAgentStatusButton(g_agentStatusPainted, dv.w, dv.h, dx, dy);
-                    if (button >= 0 && AgentStatusChoose(g_agentStatusPainted.promptId, button != 0)) {
+                    const auto button = WmAgentStatusButton(g_agentStatusPainted, dv.w, dv.h, dx, dy);
+                    if (button != AgentButton::None &&
+                        (!localSeat || AgentStatusChoose(g_agentStatusPainted, button))) {
                         g_agentStatusButtonDown = true;
                         continue;
                     }

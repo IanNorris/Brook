@@ -51,7 +51,8 @@ def request(hardware, session, status, op, *args):
         if error != errno.EAGAIN or attempt == 4:
             raise OSError(error, {errno.EBUSY: "another status or prompt is already active",
                                   errno.ENOENT: "status does not exist or has expired",
-                                  errno.EEXIST: "use a fresh status ID"}.get(error, "agent status refused"))
+                                  errno.EEXIST: "use a fresh status ID",
+                                  errno.ECANCELED: "local Abort has stopped this run"}.get(error, "agent status refused"))
         time.sleep(0.12)
 
 
@@ -61,6 +62,10 @@ def wait_for(ask, prompt_id, timeout):
         reply = ask("status")
         if reply["prompt_id"] != prompt_id:
             raise RuntimeError("prompt changed while waiting")
+        if reply["input"] == "aborted":
+            return dict(reply, result="aborted")
+        if reply["input"] == "local":
+            return dict(reply, result="manual")
         if reply["result"] != "waiting":
             return reply
         remaining = end - time.monotonic()
@@ -69,13 +74,36 @@ def wait_for(ask, prompt_id, timeout):
         time.sleep(min(0.4, remaining))
 
 
+def wait_for_input(ask, timeout):
+    end = time.monotonic() + timeout
+    while True:
+        reply = ask("status")
+        if reply["input"] != "local" or time.monotonic() >= end:
+            return reply
+        time.sleep(0.4)
+
+
+def read_messages(ask, since):
+    messages = []
+    first = ask("messages", since)
+    latest = first["latest_message"]
+    reply = first
+    while reply["messages"]:
+        messages.extend(entry for entry in reply["messages"] if entry["id"] <= latest)
+        since = reply["messages"][-1]["id"]
+        if since >= latest:
+            break
+        reply = ask("messages", since)
+    return dict(first, messages=messages)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--session", required=True, type=status_id)
     parser.add_argument("--id", required=True, type=status_id, help="fresh ID for this run")
     parser.add_argument("--registry", type=Path)
     ops = parser.add_subparsers(dest="op", required=True)
-    for name in ("set", "step", "next", "prompt", "finish"):
+    for name in ("set", "step", "next", "prompt", "finish", "say"):
         p = ops.add_parser(name)
         p.add_argument("text", type=text_field)
         if name == "step":
@@ -90,8 +118,12 @@ def main():
     p.add_argument("--timeout", type=bounded_int(1, 600), default=60)
     ops.add_parser("status")
     ops.add_parser("clear")
+    ops.add_parser("ack")
+    ops.add_parser("messages").add_argument("--since", type=bounded_int(0, 2**32 - 1), default=0)
+    ops.add_parser("check").add_argument("--wait-local", type=bounded_int(0, 600), default=0,
+                                          metavar="SECONDS")
     args = parser.parse_args()
-    if args.op in ("set", "step", "prompt", "finish") and not args.text:
+    if args.op in ("set", "step", "prompt", "finish", "say") and not args.text:
         parser.error("text must be nonempty")
     hardware = Hardware(args.registry)
 
@@ -111,14 +143,22 @@ def main():
                 result = wait_for(ask, result["prompt_id"], args.wait)
         elif args.op == "wait":
             result = wait_for(ask, args.prompt_id, args.timeout)
-        elif args.op in ("next", "finish"):
+        elif args.op in ("next", "finish", "say"):
             result = ask(args.op, args.text)
+        elif args.op == "messages":
+            result = read_messages(ask, args.since)
+        elif args.op == "check":
+            result = wait_for_input(ask, args.wait_local)
         else:
             result = ask(args.op)
     except (ValueError, RuntimeError, OSError) as error:
         parser.exit(1, f"agent_status: {error}\n")
     print(json.dumps(result, sort_keys=True))
-    return 2 if result["result"] == "timeout" else 0
+    if args.op == "check":
+        return {"agent": 0, "free": 2, "local": 3, "aborted": 4}[result["input"]]
+    if args.op in ("prompt", "wait"):
+        return {"timeout": 2, "manual": 3, "aborted": 4}.get(result["result"], 0)
+    return 0
 
 
 if __name__ == "__main__":

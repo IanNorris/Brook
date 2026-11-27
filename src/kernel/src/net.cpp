@@ -1,3 +1,4 @@
+#include "agent_status.h"
 #include "../../shared/brook_debug_frame.h"
 #include "core_dump.h"
 #include "core_autodump.h"
@@ -8910,6 +8911,16 @@ void DebugHandleCommand(const char* cmd, uint32_t len)
     // -----------------------------------------------------------------------
     else if (StrStartsWith(cmd, "inject ")) {
         const char* sub = cmd + 7;
+#ifndef BROOK_HOST_TEST
+        if (AgentStatusBlocksRemoteInput() && !StrStartsWith(sub, "keyup ")) {
+            uint8_t button = 0; bool down = false;
+            const bool release = StrStartsWith(sub, "button ") && InjectParseButton(sub + 7, &button, &down) && !down;
+            if (!release) {
+                DebugChannelSend("inject: local seat owns input or agent run was aborted\n");
+                return;
+            }
+        }
+#endif
 
         // Lazy-init a virtual input device for injected events
         static InputDevice s_debugInput = {};
@@ -8921,8 +8932,11 @@ void DebugHandleCommand(const char* cmd, uint32_t len)
             s_debugInput.ops = &s_debugOps;
             s_debugInput.head = 0;
             s_debugInput.tail = 0;
-            InputRegister(&s_debugInput);
-            s_debugRegistered = true;
+            s_debugRegistered = InputRegisterRemote(&s_debugInput);
+            if (!s_debugRegistered) {
+                DebugChannelSend("inject: input device unavailable\n");
+                return;
+            }
         }
 
         // inject click X Y — move mouse and click at absolute coordinates
@@ -9103,6 +9117,12 @@ void DebugHandleCommand(const char* cmd, uint32_t len)
                 needsShift[static_cast<uint8_t>(*s)] = true;
 
             for (int i = 0; text[i]; i++) {
+#ifndef BROOK_HOST_TEST
+                if (AgentStatusBlocksRemoteInput()) {
+                    DebugChannelSend("inject: local seat owns input or agent run was aborted\n");
+                    return;
+                }
+#endif
                 uint8_t ch = static_cast<uint8_t>(text[i]);
                 if (ch >= 128) continue;
                 uint8_t sc = asciiToScan[ch];

@@ -43,11 +43,14 @@ int main() {
     assert(AgentEqual(view.current, "C") && AgentEqual(view.previous, "B") && !*view.next);
     assert(view.previousSeconds == 3 && view.outcome == AgentOutcome::Failed);
     assert(parse("prompt", " skip 44") && model.Run(command, 3320) == 0);
-    const auto token = model.Read(3320).promptId;
-    assert(!model.Choose(token + 1, false, 3330));
+    const auto painted = model.Read(3320);
+    const auto token = painted.promptId;
+    auto stale = painted;
+    ++stale.promptId;
+    assert(!model.Choose(stale, AgentButton::Done, 3330));
     assert(model.Run(command, 3490) == -16);
-    assert(model.Choose(token, true, 3500));
-    assert(!model.Choose(token, false, 3510));
+    assert(model.Choose(painted, AgentButton::Skip, 3500));
+    assert(!model.Choose(painted, AgentButton::Done, 3510));
     assert(model.Read(3520).result == AgentResult::Skipped);
     assert(model.Run(command, 3600) == 0 && model.Read(3601).promptId != token);
     assert(parse("finish", " 45") && model.Run(command, 3800) == 0);
@@ -56,4 +59,45 @@ int main() {
     assert(!model.Read(8800).visible);
     assert(parse("begin", " 46", other) && model.Run(command, 9000) == 0);
     assert(!model.Read(9000 + AgentLeaseMs).visible);
+
+    AgentStatusModel session;
+    assert(parse("begin", " 41") && session.Run(command, 100) == 0);
+    assert(parse("step", " 10 ok 42") && session.Run(command, 200) == 0);
+    view = session.Read(201);
+    assert(session.Choose(view, AgentButton::Manual, 210));
+    assert(session.Read(211).manual);
+    assert(parse("step", " 10 ok 43") && session.Run(command, 400) == -16);
+    assert(session.Choose(view, AgentButton::GiveBack, 410) && !session.Read(410).manual);
+    assert(session.Run(command, 500) == 0);
+    assert(!session.Choose(view, AgentButton::Manual, 510)); // stale step
+    view = session.Read(520);
+    assert(session.Choose(view, AgentButton::Manual, 530));
+    assert(session.Choose(view, AgentButton::Done, 540));
+    assert(!session.Read(541).manual && session.Read(541).result == AgentResult::Done);
+
+    assert(session.ToggleChat(600));
+    session.ChatKey(0x22, 'h', INPUT_MOD_CTRL, 610);
+    session.ChatKey(0x22, 'h', 0, 620);
+    session.ChatKey(0x17, 'i', 0, 630);
+    const auto local = session.ChatKey(0x1c, '\n', 0, 640);
+    assert(local.id == 1 && local.timeMs == 640 && local.local && AgentEqual(local.text, "hi"));
+    assert(parse("say", " 4f4b") && session.Run(command, 700) == 0);
+    auto page = session.ReadMessages(0);
+    assert(page.count == 2 && page.messages[1].id == 2 && !page.messages[1].local);
+    for (uint32_t i = 0; i < AgentMessageLimit + 2; ++i)
+        assert(session.Run(command, 800 + i * 100) == 0);
+    page = session.ReadMessages(0);
+    assert(page.oldest == 5 && page.latest == 12 && page.count == AgentChatRows);
+    assert(session.ReadMessages(page.messages[page.count - 1].id).count == AgentChatRows);
+    assert(!parse("messages", " 4294967296"));
+    assert(parse("messages", " 4294967295") && command.number == UINT32_MAX);
+    assert(parse("prompt", " cancel 44") && session.Run(command, 2000) == 0);
+    view = session.Read(2000);
+    assert(session.Choose(view, AgentButton::Abort, 2001));
+    assert(session.Read(2002).aborted && session.Read(2002).result == AgentResult::Cancelled);
+    assert(parse("finish", " 45") && session.Run(command, 2200) == -125);
+    assert(parse("begin", " 41", other) && session.Run(command, 2300 + AgentLeaseMs) == -16);
+    assert(parse("ack") && session.Run(command, 2400 + AgentLeaseMs) == 0);
+    assert(session.Read(2401 + AgentLeaseMs).acknowledged);
+    assert(parse("begin", " 41", other) && session.Run(command, 2500 + AgentLeaseMs) == 0);
 }

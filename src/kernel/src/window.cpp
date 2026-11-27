@@ -2986,17 +2986,52 @@ DesktopRect AgentPanelRect(const ChromeStyle& style, const AgentStatusView& view
     const auto& metrics = *style.metrics;
     const int margin = metrics.pixels(12);
     const int width = int(sw) - 2 * margin < metrics.pixels(412) ? int(sw) - 2 * margin : metrics.pixels(412);
-    const bool prompt = view.result == AgentResult::Waiting;
-    const int height = metrics.pixels(!view.active ? 38 : prompt ? 172 : 116);
+    const int height = metrics.pixels(!view.active ? 38 : view.chat ? 286 : 172);
     if (!view.visible || width < metrics.pixels(200) || int(sh) < height + 2 * margin) return {};
     return {int(sw) - width - margin, margin, width, height};
 }
 
-DesktopRect AgentButtonRect(const ChromeStyle& style, DesktopRect panel, unsigned button) {
-    const auto& metrics = *style.metrics;
-    const int pad = metrics.pixels(12), width = metrics.pixels(80), height = metrics.pixels(25);
-    return {panel.x + panel.w - pad - width - int(button) * (width + metrics.pixels(8)),
-            panel.y + panel.h - pad - height, width, height};
+constexpr AgentButton AgentButtons[] = {AgentButton::Done, AgentButton::Skip, AgentButton::Manual,
+    AgentButton::GiveBack, AgentButton::Abort, AgentButton::Chat};
+
+DesktopRect AgentButtonRect(const ChromeStyle& style, const AgentStatusView& view,
+                            DesktopRect panel, AgentButton button) {
+    if (!view.active || !panel.w) return {};
+    const auto& m = *style.metrics;
+    const int pad = m.pixels(12), width = m.pixels(80), height = m.pixels(25);
+    const int right = panel.x + panel.w - pad, baseline = panel.y + m.pixels(172) - pad - height;
+    const bool prompt = view.result == AgentResult::Waiting;
+    switch (button) {
+    case AgentButton::Abort: return {right - m.pixels(60), panel.y + m.pixels(6), m.pixels(60), height};
+    case AgentButton::Chat: return {right - m.pixels(126), panel.y + m.pixels(6), m.pixels(58), height};
+    case AgentButton::Done:
+        return !view.aborted && (view.manual || prompt) ? DesktopRect{right - width, baseline, width, height} : DesktopRect{};
+    case AgentButton::Skip:
+        if (!view.aborted && !view.manual && prompt && view.extra != AgentExtra::None && panel.w >= m.pixels(200))
+            return {right - 2 * width - m.pixels(8), baseline, width, height};
+        return {};
+    case AgentButton::Manual:
+        if (!view.aborted && !view.manual && *view.current && (!prompt || panel.w >= m.pixels(295)))
+            return {panel.x + pad, baseline, width, height};
+        return {};
+    case AgentButton::GiveBack:
+        return view.manual ? DesktopRect{right - 2 * width - m.pixels(8), baseline, width, height} : DesktopRect{};
+    case AgentButton::None: return {};
+    }
+    return {};
+}
+
+const char* AgentButtonLabel(const AgentStatusView& view, AgentButton button) {
+    switch (button) {
+    case AgentButton::Done: return "Done";
+    case AgentButton::Skip: return view.extra == AgentExtra::Skip ? "Skip" : "Cancel";
+    case AgentButton::Manual: return "I'll do it";
+    case AgentButton::GiveBack: return "Give back";
+    case AgentButton::Abort: return "Abort";
+    case AgentButton::Chat: return view.chat ? "Close" : "Chat";
+    case AgentButton::None: return "";
+    }
+    return "";
 }
 }
 
@@ -3008,14 +3043,14 @@ bool WmAgentStatusRect(const AgentStatusView& view, uint32_t sw, uint32_t sh,
     return true;
 }
 
-int WmAgentStatusButton(const AgentStatusView& view, uint32_t sw, uint32_t sh, int32_t x, int32_t y) {
-    if (!view.visible || view.result != AgentResult::Waiting) return -1;
+AgentButton WmAgentStatusButton(const AgentStatusView& view, uint32_t sw, uint32_t sh, int32_t x, int32_t y) {
+    if (!view.visible || !view.active) return AgentButton::None;
     const auto style = WmChromeStyle();
     const auto rect = AgentPanelRect(style, view, sw, sh);
-    if (!rect.contains(x, y)) return -1;
-    if (AgentButtonRect(style, rect, 0).contains(x, y)) return 0;
-    if (view.extra != AgentExtra::None && AgentButtonRect(style, rect, 1).contains(x, y)) return 1;
-    return -1;
+    if (rect.contains(x, y))
+        for (const auto button : AgentButtons)
+            if (AgentButtonRect(style, view, rect, button).contains(x, y)) return button;
+    return AgentButton::None;
 }
 
 void WmDrawAgentStatus(const AgentStatusView& view, uint32_t* pixels, uint32_t stride,
@@ -3028,7 +3063,7 @@ void WmDrawAgentStatus(const AgentStatusView& view, uint32_t* pixels, uint32_t s
     const int pad = metrics.pixels(12), x = rect.x + pad, width = rect.w - 2 * pad;
     int y = rect.y + metrics.pixels(9);
     using Font = ChromeFont;
-    ChromeListStorage<36, 512> storage;
+    ChromeListStorage<64, 1024> storage;
     auto list = ChromeListOn(storage);
     list.Fill(rect.x, rect.y, rect.w, rect.h, style.MaterialColor(palette.launcher));
     list.Fill(rect.x, rect.y, rect.w, 1, palette.launcherBorder);
@@ -3043,7 +3078,9 @@ void WmDrawAgentStatus(const AgentStatusView& view, uint32_t* pixels, uint32_t s
     if (!view.active) {
         line("Agent done", view.finish, palette.text);
     } else {
-        ChromeElidedText(list, style, Font::Strong, x, y, "Agent active", palette.accent, width);
+        const char* owner = view.aborted ? (view.acknowledged ? "Abort acknowledged" : "Abort requested") :
+                            view.manual ? "You have input" : view.chat ? "You have keyboard" : "Agent active";
+        ChromeElidedText(list, style, Font::Strong, x, y, owner, palette.accent, width - metrics.pixels(134));
         y += metrics.pixels(21);
         line("Goal", view.goal, palette.text);
         char previous[80]{};
@@ -3084,17 +3121,31 @@ void WmDrawAgentStatus(const AgentStatusView& view, uint32_t* pixels, uint32_t s
         }
         y += metrics.pixels(3);
         line("Next", view.next, palette.text);
-        if (view.result == AgentResult::Waiting) {
+        if (!view.manual && view.result == AgentResult::Waiting)
             ChromeElidedText(list, style, Font::Label, x, y, view.prompt, palette.accent, width);
-            const unsigned count = view.extra == AgentExtra::None ? 1 : 2;
-            for (unsigned i = 0; i < count; ++i) {
-                const auto button = AgentButtonRect(style, rect, i);
-                const char* label = i == 0 ? "Done" : view.extra == AgentExtra::Skip ? "Skip" : "Cancel";
-                const uint32_t ink = button.contains(mx, my) ? palette.taskHover : palette.taskActive;
-                list.MaterialRect(button, style.MaterialColor(ink), metrics.pixels(6));
-                list.Text(Font::Label, button.x + metrics.pixels(8),
-                          button.y + (button.h - style.Line(Font::Label)) / 2, label, palette.text, button.w);
+        if (view.manual)
+            ChromeElidedText(list, style, Font::Label, x, y, "Finish the step or give input back.", palette.accent, width);
+        for (const auto action : AgentButtons) {
+            const auto button = AgentButtonRect(style, view, rect, action);
+            if (!button.w) continue;
+            const uint32_t ink = button.contains(mx, my) ? palette.taskHover : palette.taskActive;
+            list.MaterialRect(button, style.MaterialColor(ink), metrics.pixels(6));
+            list.Text(Font::Label, button.x + metrics.pixels(8), button.y + (button.h - style.Line(Font::Label)) / 2,
+                      AgentButtonLabel(view, action), palette.text, button.w - metrics.pixels(10));
+        }
+        if (view.chat) {
+            y = rect.y + metrics.pixels(176);
+            for (unsigned i = 0; i < view.scrollback.count; ++i) {
+                const auto& message = view.scrollback.messages[i];
+                const int label = metrics.pixels(44);
+                ChromeElidedText(list, style, Font::Small, x, y, message.local ? "You" : "Agent", palette.mutedText, label);
+                ChromeElidedText(list, style, Font::Label, x + label, y, message.text, palette.text, width - label);
+                y += metrics.pixels(17);
             }
+            y = rect.y + metrics.pixels(249);
+            list.MaterialRect({x, y, width, metrics.pixels(25)}, style.MaterialColor(palette.taskActive), metrics.pixels(5));
+            ChromeElidedText(list, style, Font::Label, x + metrics.pixels(7), y + metrics.pixels(4),
+                             *view.draft ? view.draft : "Type a message, then Enter", palette.text, width - metrics.pixels(14));
         }
     }
     ChromeExecute(list, {pixels, stride, sw, sh}, WmChromeFonts());

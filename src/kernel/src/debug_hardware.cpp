@@ -2332,11 +2332,12 @@ bool DebugHardwareHandleCommand(const char* command,uint32_t length){
         }
         AgentStatusCommand request{};
         AgentStatusView view{};
+        AgentMessages messages{};
         if (!ParseAgentStatus(command + sizeof(AgentStatusPrefix) - 1, request)) {
             DebugChannelSend("{\"agent_status_error\":\"Invalid operation or argument\"}\n");
             return true;
         }
-        const int error = AgentStatusApply(request, &view);
+        const int error = AgentStatusApply(request, &view, &messages);
         Reply reply;
         reply.text("{\"agent_status_api\":1,\"id\":"); reply.quoted(request.id);
         reply.text(",\"errno\":"); reply.number(uint64_t(-error));
@@ -2345,6 +2346,25 @@ bool DebugHardwareHandleCommand(const char* command,uint32_t length){
             reply.text(",\"visible\":"); reply.text(view.visible ? "true" : "false");
             reply.text(",\"prompt_id\":"); reply.number(view.promptId);
             reply.text(",\"result\":"); reply.quoted(AgentResultName(view.result));
+            reply.text(",\"input\":"); reply.quoted(view.aborted ? "aborted" :
+                                                       (view.manual || view.chat) ? "local" : view.active ? "agent" : "free");
+            reply.text(",\"abort_acknowledged\":"); reply.text(view.acknowledged ? "true" : "false");
+            reply.text(",\"step_id\":"); reply.number(view.stepId);
+            reply.text(",\"latest_message\":"); reply.number(view.latestMessage);
+            if (request.op == AgentOp::Messages) {
+                reply.text(",\"oldest_message\":"); reply.number(messages.oldest);
+                reply.text(",\"messages\":[");
+                for (unsigned i = 0; i < messages.count; ++i) {
+                    const auto& message = messages.messages[i];
+                    if (i) reply.text(",");
+                    reply.text("{\"id\":"); reply.number(message.id);
+                    reply.text(",\"tick_ms\":"); reply.number(message.timeMs);
+                    reply.text(",\"from\":"); reply.quoted(message.local ? "local-seat" : "operator");
+                    reply.text(",\"text\":"); reply.quoted(message.text);
+                    reply.text("}");
+                }
+                reply.text("]");
+            }
         }
         reply.text("}\n"); reply.send();
 #else

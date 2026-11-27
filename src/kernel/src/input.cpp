@@ -133,7 +133,22 @@ bool InputRegister(InputDevice* dev)
     return true;
 }
 
+// The bridge's injector is a kernel virtual device. Keep its seat provenance
+// out of the per-event ABI the existing hardware modules use.
+static InputDevice* g_remoteInput;
+
+bool InputRegisterRemote(InputDevice* dev)
+{
+    __atomic_store_n(&g_remoteInput, dev, __ATOMIC_RELEASE);
+    return InputRegister(dev);
+}
+
 bool InputPollEvent(InputEvent* out)
+{
+    return InputPollSeatEvent(out, nullptr);
+}
+
+bool InputPollSeatEvent(InputEvent* out, bool* localSeat)
 {
     // Round-robin across devices so no single device starves others.
     for (uint32_t i = 0; i < g_inputDeviceCount; ++i)
@@ -144,8 +159,10 @@ bool InputPollEvent(InputEvent* out)
         if (dev->ops->poll)
             dev->ops->poll(dev);
 
-        if (InputDevicePop(dev, out))
+        if (InputDevicePop(dev, out)) {
+            if (localSeat) *localSeat = dev != __atomic_load_n(&g_remoteInput, __ATOMIC_ACQUIRE);
             return true;
+        }
     }
     return false;
 }

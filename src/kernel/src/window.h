@@ -153,9 +153,10 @@ using WmRect = DesktopRect;
 // Even nonzero values identify a stable badge style; odd means an update is in progress.
 uint64_t WmBackdropStyleVersion();
 struct AgentStatusView;
+enum class AgentButton;
 bool WmAgentStatusRect(const AgentStatusView&, uint32_t sw, uint32_t sh,
                        int32_t* x, int32_t* y, uint32_t* w, uint32_t* h);
-int WmAgentStatusButton(const AgentStatusView&, uint32_t sw, uint32_t sh, int32_t x, int32_t y);
+AgentButton WmAgentStatusButton(const AgentStatusView&, uint32_t sw, uint32_t sh, int32_t x, int32_t y);
 void WmDrawAgentStatus(const AgentStatusView&, uint32_t* pixels, uint32_t stride,
                        uint32_t sw, uint32_t sh, int32_t mx, int32_t my);
 bool WmRestartPromptRect(uint32_t sw,uint32_t sh,int32_t* x,int32_t* y,uint32_t* w,uint32_t* h);

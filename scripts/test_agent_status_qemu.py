@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Verify agent status pixels in framez and human prompt completion via a QEMU USB mouse."""
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import json
 from pathlib import Path
 import re
@@ -17,7 +18,7 @@ from agent_status import Hardware, request as agent_request, wait_for
 from hardware_bulk_workflow import BulkRun
 
 
-def click(guest, qmp, x, y):
+def move(guest, qmp, x, y):
     def pointer():
         reply = guest.call("hw_command", command="mouse")
         match = re.fullmatch(r"mouse: avail=1 x=(\d+) y=(\d+) btn=0x0+", reply["reply"])
@@ -33,9 +34,23 @@ def click(guest, qmp, x, y):
         qmp.call("input-send-event", events=events)
         time.sleep(0.1)
     assert pointer() == (x, y)
+
+
+def press(qmp):
     for down in (True, False):
         qmp.call("input-send-event", events=[{"type": "btn", "data": {"button": "left", "down": down}}])
         time.sleep(0.1)
+
+
+def click(guest, qmp, x, y):
+    move(guest, qmp, x, y)
+    press(qmp)
+
+
+def key(qmp, code, down):
+    qmp.call("input-send-event", events=[{"type": "key",
+        "data": {"key": {"type": "qcode", "data": code}, "down": down}}])
+    time.sleep(0.08)
 
 
 def permit_framez_on_fallback_fixture(args):
@@ -126,13 +141,66 @@ def main():
         click(guest, qmp, width - 152, 157)
         skipped = wait_for(ask, response["prompt_id"], 5)
         assert skipped["result"] == "skipped", skipped
-        finish = ask("finish", "Checks passed".encode().hex())
+        # A local takeover blocks bridge input. Give back and Done both
+        # release it, with Done marking the step completed.
+        click(guest, qmp, width - 382, 157)
+        manual = ask("status")
+        assert manual["input"] == "local", manual
+        blocked = guest.call("hw_command", command="inject move 50 50")
+        assert "local seat owns input" in blocked["reply"], blocked
+        click(guest, qmp, width - 152, 157)
+        assert ask("status")["input"] == "agent"
+        click(guest, qmp, width - 382, 157)
+        assert ask("status")["input"] == "local"
+        click(guest, qmp, width - 64, 157)
+        assert ask("status")["input"] == "agent"
+
+        # Super+A reaches the overlay through the real USB keyboard.
+        key(qmp, "meta_l", True)
+        key(qmp, "a", True)
+        key(qmp, "a", False)
+        key(qmp, "meta_l", False)
+        assert ask("status")["input"] == "local"
+        injected = guest.call("hw_command", command="inject type remote")
+        assert "local seat owns input" in injected["reply"]
+        for letter in ("h", "i", "ret"):
+            key(qmp, letter, True)
+            key(qmp, letter, False)
+        messages = ask("messages", 0)
+        assert len(messages["messages"]) == 1, messages
+        assert messages["messages"][0]["from"] == "local-seat" and messages["messages"][0]["text"] == "hi", messages
+        ask("say", "Thanks, got it".encode().hex())
+        replies = ask("messages", 1)
+        assert [entry["text"] for entry in replies["messages"]] == ["Thanks, got it"], replies
+        assert replies["messages"][0]["from"] == "operator"
+        guest.wait_log("from=local-seat text=hi", timeout=5)
+        chat_frame, chat_pixels = frame("chat")
+        assert changed(width - 420, 194, width - 16, 286, chat_pixels) > 4000
+        key(qmp, "esc", True)
+        key(qmp, "esc", False)
+        assert ask("status")["input"] == "agent"
+
+        # The local Abort is retained while the v3 command channel is busy.
+        move(guest, qmp, width - 54, 28)
+        with ThreadPoolExecutor(max_workers=1) as worker:
+            command = worker.submit(guest.call, "hw_command", command="inject sleep 2000")
+            time.sleep(0.35)
+            assert not command.done()
+            press(qmp)
+            assert "sleep done" in command.result(timeout=8)["reply"]
+        aborted = ask("status")
+        assert aborted["input"] == "aborted" and not aborted["abort_acknowledged"], aborted
+        assert "run was aborted" in guest.call("hw_command", command="inject move 50 50")["reply"]
+        assert ask("ack")["abort_acknowledged"]
+        finish = ask("finish", "Aborted safely".encode().hex())
         assert finish["visible"] and not finish["active"]
         time.sleep(5.2)
         assert not ask("status")["visible"]
         (args.output / "verdict.json").write_text(json.dumps(
-            {"frame": shown, "done": consumed, "skipped": skipped, "finish": finish,
-             "expired": ask("status")}, indent=2) + "\n")
+            {"frame": shown, "done": consumed, "skipped": skipped, "manual": manual,
+             "local_messages": messages, "agent_messages": replies, "chat_frame": chat_frame,
+             "aborted": aborted,
+             "finish": finish, "expired": ask("status")}, indent=2) + "\n")
     finally:
         guest.stop()
 

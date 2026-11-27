@@ -52,7 +52,7 @@ bool WmAgentStatusRect(const AgentStatusView& view, uint32_t, uint32_t,
     *x = 6; *y = 1; *w = 2; *h = 2;
     return true;
 }
-int WmAgentStatusButton(const AgentStatusView&, uint32_t, uint32_t, int32_t, int32_t) { return -1; }
+AgentButton WmAgentStatusButton(const AgentStatusView&, uint32_t, uint32_t, int32_t, int32_t) { return AgentButton::None; }
 void WmDrawAgentStatus(const AgentStatusView&, uint32_t* pixels, uint32_t stride,
                        uint32_t, uint32_t, int32_t, int32_t) {
     for (unsigned y = 1; y <= 2; ++y)
