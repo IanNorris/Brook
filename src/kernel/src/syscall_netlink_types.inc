@@ -8,7 +8,10 @@ struct NetlinkPacket {NetlinkPacket* next;uint32_t length;uint8_t bytes[8192];};
 struct NetlinkWait;
 struct NetlinkSocket {
     SpinLock lock{};uint32_t refs=1;bool nonblock=false,connected=false;
-    uint32_t port=0,type=0,queued=0,receiveLimit=65536;
+    uint32_t port=0,type=0,protocol=0,groups=0,queued=0,receiveLimit=65536;
+    bool passCredentials=false;
+    UdevFilterInsn* filter=nullptr;
+    uint16_t filterCount=0;
     uint64_t networkScope=0;
     SocketIdentity identity{};NetlinkSocket* next=nullptr;
     NetlinkPacket *head=nullptr,*tail=nullptr;NetlinkWait* waiters=nullptr;

@@ -43,6 +43,11 @@ Tmpfs *TmpfsCreatePtyDirectory(uint32_t uid,uint32_t gid,UserNamespace* owner,
 // symlink (target). Userspace mknod remains FIFO-only.
 int TmpfsSeedEntry(Tmpfs *, const char *name, uint16_t mode, uint64_t rdev = 0, const char *target = nullptr,
                    uint32_t uid = 0, uint32_t gid = 0);
+// Kernel-only metadata publication on a pinned, read-only instance.
+Tmpfs* TmpfsCreateMetadataFs(int* error, bool sysfs);
+int TmpfsSeedMetadata(Tmpfs*, const char* path, uint16_t mode, const char* target,
+                      const void* bytes, uint32_t length);
+void TmpfsRemoveMetadata(Tmpfs*, const char* path);
 void TmpfsRemoveCharDevice(Tmpfs *, const char *name, uint64_t rdev);
 struct TmpfsUsage
 {

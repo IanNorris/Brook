@@ -7,6 +7,8 @@
 #include "user_copy.h"
 #include "syscall_internal.h"
 
+#include "udev_event.h"
+
 namespace brook {
 
 #include "syscall_netlink_types.inc"
@@ -22,6 +24,8 @@ int64_t NetlinkVectorIo(NetlinkSocket* s,uint64_t address,uint64_t count,bool wr
 
 int64_t NetlinkReadUser(NetlinkSocket* s,uint64_t address,uint64_t length,uint64_t flags,
                        uint64_t source=0,uint64_t sourceLength=0);
+
+void NetlinkPublishUdev(const void* bytes, uint32_t length);
 
 int NetlinkInterfaceIoctl(uint64_t command,uint64_t address,uint64_t scope);
 

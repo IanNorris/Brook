@@ -5,6 +5,10 @@
 
 #include "kprintf.h"
 #include "profiler.h"
+#include "pci.h"
+#if __has_include("nv_drm.h")
+#include "nv_drm.h"
+#endif
 #include "drm_resource_layout.h"
 
 #include "syscall.h"
@@ -36,67 +40,90 @@ void SyncFileUnref(SyncFileData* file) { if(__atomic_fetch_sub(&file->references
 
 namespace {
 
-// ---------------------------------------------------------------------------
-// DRM render-node sysfs/devfs shim (GL shim, M0 step 2)
-//
-// Minimal synthetic /dev/dri + /sys topology so the unmodified Linux libdrm
-// (drmGetDevices2) can enumerate /dev/dri/renderD128 as a PCI virtio-gpu device
-// and open it. Backed by the real per-process GPU path (GpuAppOps); no card0 /
-// KMS node. Surface determined empirically from libdrm 2.4.131 source +
-// host strace (see artifacts/gl-drm-enumeration-spike.md):
-//   - get_pci_path() falls back to the literal path if realpath() fails, so the
-//     PCI attributes are served directly at /sys/dev/char/226:128/device/* with
-//     NO symlinks — except 'subsystem', which get_subsystem_type() reads via
-//     readlink() to classify the bus (we return ".../pci" -> DRM_BUS_PCI).
-// All responses are gated on a 3D driver being present (GpuAppGet()).
-// ---------------------------------------------------------------------------
-struct DrmSysAttr { const char* path; const char* content; };
-static const DrmSysAttr kDrmSysAttrs[] = {
-    { "/sys/dev/char/226:128/device/uevent",
-      "DRIVER=virtio_gpu\nPCI_SLOT_NAME=0000:00:02.0\n" },
-    { "/sys/dev/char/226:128/device/vendor",           "0x1af4\n" },
-    { "/sys/dev/char/226:128/device/device",           "0x1050\n" },
-    { "/sys/dev/char/226:128/device/subsystem_vendor", "0x1af4\n" },
-    { "/sys/dev/char/226:128/device/subsystem_device", "0x1100\n" },
-    { "/sys/dev/char/226:128/device/revision",         "0x00\n" },
-    { nullptr, nullptr }
-};
-static const DrmSysAttr kIntelDrmSysAttrs[] = {
-    { "/sys/dev/char/226:129/device/uevent", "DRIVER=i915\nPCI_SLOT_NAME=0000:00:02.0\n" },
-    { "/sys/dev/char/226:129/device/vendor", "0x8086\n" },
-    { "/sys/dev/char/226:129/device/device", "0x1616\n" },
-    { "/sys/dev/char/226:129/device/subsystem_vendor", "0x1028\n" },
-    { "/sys/dev/char/226:129/device/subsystem_device", "0x0665\n" },
-    { "/sys/dev/char/226:129/device/revision", "0x09\n" },
-    { nullptr,nullptr }
-};
-// Directories that must stat as S_IFDIR (realpath / openat / drmNodeIsDRM).
-static const char* kDrmSysDirs[] = {
-    "/sys/dev/char/226:128/device",
-    "/sys/dev/char/226:128/device/drm",
-    nullptr
-};
+DrmDiscoveryNode g_drmNodes[3];
 
 } // namespace
-// Marker handle so getdents64 / fstat recognise the /dev/dri synthetic dir fd.
-const char g_drmDriDirTag[] = "BROOK_DRM_DRI_DIR";
 
-const char* DrmSysAttrContent(const char* path) {
-    for (auto* a = kDrmSysAttrs; a->path; ++a)
-        if (StrEq(path, a->path)) return a->content;
-    return nullptr;
-}
-bool DrmSysIsDir(const char* path) {
-    for (auto** d = kDrmSysDirs; *d; ++d)
-        if (StrEq(path, *d)) return true;
+bool DrmRenderEnabled(unsigned minor)
+{
+    if (minor == 128) return GpuAppGet() != nullptr;
+    if (minor == 129) return BdwIntelUserNodeEnabled();
+#if __has_include("nv_drm.h")
+    if (minor == 130) return NvDrmNodeEnabled();
+#endif
     return false;
 }
-const char* IntelDrmSysAttrContent(const char* path){
-    for(auto* a=kIntelDrmSysAttrs;a->path;++a)if(StrEq(path,a->path))return a->content;
-    return nullptr;
+
+const char* DrmRenderName(unsigned minor)
+{
+    static const char* const names[] = {"renderD128", "renderD129", "renderD130"};
+    return minor >= 128 && minor <= 130 ? names[minor - 128] : nullptr;
 }
-bool IntelDrmSysIsDir(const char* path){return StrEq(path,"/sys/dev/char/226:129/device") ||
-    StrEq(path,"/sys/dev/char/226:129/device/drm");}
+
+unsigned DrmFirstRenderMinor()
+{
+    for (unsigned minor = 128; minor <= 130; ++minor)
+        if (DrmRenderEnabled(minor)) return minor;
+    return 0;
+}
+
+unsigned DrmRenderMinor(const char* path)
+{
+    if (strncmp(path, "/dev/dri/", 9)) return 0;
+    for (unsigned minor = 128; minor <= 130; ++minor)
+        if (StrEq(path + 9, DrmRenderName(minor)) && DrmRenderEnabled(minor)) return minor;
+    return 0;
+}
+
+const char g_drmDriDirTag[] = "BROOK_DRM_DRI_DIR";
+
+void DrmDiscoveryInitialize()
+{
+    for (uint32_t i = 0; i < PciBootInventoryCount(); ++i) {
+        PciBootEntry entry{};
+        if (!PciBootInventoryRead(i, &entry)) break;
+        const auto& pci = entry.device;
+        unsigned index;
+        const char* name;
+        const char* driver;
+        if (pci.vendorId == 0x1af4 && pci.deviceId == 0x1050) {
+            index = 0; name = "renderD128"; driver = "virtio_gpu";
+        } else if (pci.vendorId == 0x8086 && !pci.bus && pci.dev == 2 && !pci.fn && pci.classCode == 3) {
+            index = 1; name = "renderD129"; driver = "i915";
+        } else if (pci.vendorId == 0x10de && pci.deviceId == 0x1e87 && pci.classCode == 3) {
+            index = 2; name = "renderD130"; driver = "nouveau";
+        } else {
+            continue;
+        }
+        auto& node = g_drmNodes[index];
+        if (!node.name)
+            node.Set(128 + index, name, driver, pci.bus, pci.dev, pci.fn, pci.vendorId, pci.deviceId,
+                     entry.subsystemVendor, entry.subsystemDevice, entry.revision);
+    }
+}
+
+const DrmDiscoveryNode* DrmDiscoveryActiveNode(unsigned minor)
+{
+    if (minor < 128 || minor > 130 || !DrmRenderEnabled(minor)) return nullptr;
+    const auto& node = g_drmNodes[minor - 128];
+    return node.name ? &node : nullptr;
+}
+
+DrmSysEntry DrmDiscoveryLookup(const char* path)
+{
+    if (strncmp(path, "/sys/", 5)) return {};
+    bool any = false;
+    for (const auto& node : g_drmNodes) {
+        if (!node.name || !DrmRenderEnabled(node.minor)) continue;
+        any = true;
+        if (auto entry = node.Lookup(path); entry.kind != DrmSysKind::Missing) return entry;
+    }
+    if (any && (StrEq(path, "/sys/class") || StrEq(path, "/sys/class/drm") ||
+                StrEq(path, "/sys/devices/pci0000:00") || StrEq(path, "/sys/bus") ||
+                StrEq(path, "/sys/bus/pci") || StrEq(path, "/sys/bus/pci/drivers")))
+        return {DrmSysKind::Directory, nullptr, 0};
+    return {};
+}
 
 namespace {
 

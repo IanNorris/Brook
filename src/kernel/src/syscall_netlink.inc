@@ -14,7 +14,8 @@ void NetlinkUnref(NetlinkSocket* s) {
     auto** link=&g_netlinkSockets;while(*link && *link!=s)link=&(*link)->next;
     if(*link)*link=s->next;
     SpinLockRelease(&g_netlinkRegistryLock);
-    while(s->head){auto* p=s->head;s->head=p->next;kfree(p);}kfree(s);
+    while(s->head){auto* p=s->head;s->head=p->next;kfree(p);}
+    kfree(s->filter);kfree(s);
 }
 uint32_t NetlinkReady(NetlinkSocket* s,uint32_t events) {
     SpinLockAcquire(&s->lock);const uint32_t ready=(events&4)|((s->head && (events&1))?1u:0u);SpinLockRelease(&s->lock);return ready;
@@ -22,19 +23,25 @@ uint32_t NetlinkReady(NetlinkSocket* s,uint32_t events) {
 uint32_t NetlinkAvailable(NetlinkSocket* s) {
     SpinLockAcquire(&s->lock);uint32_t n=s->head?s->head->length:0;SpinLockRelease(&s->lock);return n;
 }
-static int NetlinkBind(NetlinkSocket* s,uint32_t requested,bool automatic=false) {
+static int NetlinkBind(NetlinkSocket* s,uint32_t requested,bool automatic=false,uint32_t groups=0) {
     SpinLockAcquire(&g_netlinkRegistryLock);
     uint32_t port=__atomic_load_n(&s->port,__ATOMIC_ACQUIRE);
-    if(port){SpinLockRelease(&g_netlinkRegistryLock);return automatic || port==requested?0:-EINVAL;}
+    if (port) {
+        const bool same = automatic || port == requested;
+        if (same && !automatic) __atomic_store_n(&s->groups, groups, __ATOMIC_RELEASE);
+        SpinLockRelease(&g_netlinkRegistryLock);
+        return same ? 0 : -EINVAL;
+    }
     uint32_t candidate=requested?requested:ProcessCurrent()->tgid;
     if(!candidate)candidate=1;
     for(;;) {
-        bool occupied=false;for(auto* n=g_netlinkSockets;n;n=n->next)if(n!=s && n->networkScope==s->networkScope && n->port==candidate){occupied=true;break;}
+        bool occupied=false;for(auto* n=g_netlinkSockets;n;n=n->next)if(n!=s && n->networkScope==s->networkScope && n->protocol==s->protocol && n->port==candidate){occupied=true;break;}
         if(!occupied)break;
         if(requested){SpinLockRelease(&g_netlinkRegistryLock);return -98;}
         // Stable full-width local port IDs; never confuse them with task IDs.
         candidate=candidate>=0xfffffffeu?1:candidate+1;
     }
+    __atomic_store_n(&s->groups, groups, __ATOMIC_RELEASE);
     __atomic_store_n(&s->port,candidate,__ATOMIC_RELEASE);SpinLockRelease(&g_netlinkRegistryLock);return 0;
 }
 static int NetlinkDestination(uint64_t address,uint64_t length,bool optional) {
@@ -44,15 +51,16 @@ static int NetlinkDestination(uint64_t address,uint64_t length,bool optional) {
     if(dest.family!=16)return -EINVAL;
     return dest.port || dest.groups?-95:0; // kernel requests only; no fake subscriptions
 }
-static int NetlinkCopyName(uint32_t port,uint64_t address,uint64_t lengthAddress) {
+static int NetlinkCopyName(uint32_t port,uint64_t address,uint64_t lengthAddress,uint32_t groups=0) {
     uint32_t length=0;if(!CopyFromUser(&length,lengthAddress,4))return -EFAULT;
     if(length>0x7fffffffu)return -EINVAL;
-    RouteAddress name{16,0,port,0};uint32_t n=length<sizeof(name)?length:sizeof(name),actual=sizeof(name);
+    RouteAddress name{16,0,port,groups};uint32_t n=length<sizeof(name)?length:sizeof(name),actual=sizeof(name);
     if((n && !CopyToUser(address,&name,n)) || !CopyToUser(lengthAddress,&actual,4))return -EFAULT;
     return 0;
 }
 int64_t NetlinkSend(NetlinkSocket* s,uint64_t address,uint64_t length,uint64_t flags,
                     uint64_t destination=0,uint64_t destinationLength=0,bool user=true) {
+    if(s->protocol == UdevProtocol) return -95;
     if(flags&~uint64_t(0x40|0x4000))return -95;
     if(int e=NetlinkDestination(destination,destinationLength,true))return e;
     if(length>65536)return -90;
@@ -83,6 +91,48 @@ int64_t NetlinkSend(NetlinkSocket* s,uint64_t address,uint64_t length,uint64_t f
     for(auto* n=s->waiters;n;n=n->nextSocket)WakeProcess(n->process);
     SpinLockRelease(&s->lock);return static_cast<int64_t>(length);
 }
+void NetlinkPublishUdev(const void* bytes, uint32_t length)
+{
+    if (!length || length > sizeof(NetlinkPacket::bytes)) return;
+    NetlinkSocket* listeners[64];
+    unsigned count = 0;
+    SpinLockAcquire(&g_netlinkRegistryLock);
+    for (auto* socket = g_netlinkSockets; socket && count < 64; socket = socket->next) {
+        if (socket->protocol != UdevProtocol || socket->networkScope ||
+            !(__atomic_load_n(&socket->groups, __ATOMIC_ACQUIRE) & UdevGroup))
+            continue;
+        uint32_t refs = __atomic_load_n(&socket->refs, __ATOMIC_RELAXED);
+        while (refs && !__atomic_compare_exchange_n(&socket->refs, &refs, refs + 1, true,
+                                                     __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {}
+        if (refs) listeners[count++] = socket;
+    }
+    SpinLockRelease(&g_netlinkRegistryLock);
+    for (unsigned i = 0; i < count; ++i) {
+        auto* socket = listeners[i];
+        auto* packet = static_cast<NetlinkPacket*>(kmalloc(sizeof(NetlinkPacket)));
+        if (packet) {
+            packet->next = nullptr;
+            packet->length = length;
+            memcpy(packet->bytes, bytes, length);
+            SpinLockAcquire(&socket->lock);
+            if (socket->queued <= socket->receiveLimit &&
+                sizeof(NetlinkPacket) <= socket->receiveLimit - socket->queued &&
+                UdevFilterAccepts(socket->filter, socket->filterCount, packet->bytes, length)) {
+                if (socket->tail) socket->tail->next = packet;
+                else socket->head = packet;
+                socket->tail = packet;
+                socket->queued += sizeof(NetlinkPacket);
+                packet = nullptr;
+                for (auto* waiter = socket->waiters; waiter; waiter = waiter->nextSocket)
+                    WakeProcess(waiter->process);
+            }
+            SpinLockRelease(&socket->lock);
+            kfree(packet);
+        }
+        NetlinkUnref(socket);
+    }
+}
+
 static int64_t NetlinkReceive(NetlinkSocket* s,void* kernelBytes,uint32_t capacity,uint64_t flags,uint32_t& fullSize) {
     if(flags&~uint64_t(2|0x20|0x40|0x4000|0x40000000))return -95;
     NetlinkWaitGroup wait;
@@ -119,7 +169,7 @@ int64_t NetlinkReadUser(NetlinkSocket* s,uint64_t address,uint64_t length,uint64
     uint32_t size=0;auto n=NetlinkReceive(s,bytes,capacity,flags,size);
     if(n>=0 && n && !CopyToUser(address,bytes,n))n=-EFAULT;
     kfree(bytes);if(n<0)return n;
-    if(source){if(int e=NetlinkCopyName(0,source,sourceLength))return e;}
+    if(source){if(int e=NetlinkCopyName(0,source,sourceLength,s->protocol == UdevProtocol ? UdevGroup : 0))return e;}
     return (flags&0x20)?size:n;
 }
 int NetlinkInterfaceIoctl(uint64_t command,uint64_t address,uint64_t scope) {

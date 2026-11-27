@@ -1,3 +1,4 @@
+#include "syscall_drm.h"
 #include "hw_inventory.h"
 #include "debug_hardware.h"
 #if defined(BROOK_NV_DISPLAY)
@@ -81,6 +82,7 @@ namespace brook { void LifecycleChannelConfigure(); void LifecycleChannelStart()
 #include "ext4_vfs.h"
 #include "procfs_vfs.h"
 #include "devtmpfs.h"
+#include "device_discovery.h"
 #include "net.h"
 #include "compositor.h"
 #include "serial_writer.h"
@@ -802,6 +804,7 @@ __attribute__((noreturn)) static void KernelMainBody(brook::BootProtocol* bootPr
     brook::SerialPrintf("VFS: /dev device tmpfs result=%d\n",devMount);
     const int nullAnchor=brook::VfsCanonicalDeviceAnchorInitialize();
     brook::SerialPrintf("VFS: canonical device parent anchor result=%d\n",nullAnchor);
+    brook::DeviceDiscoveryMountBoot();
     const int drmAnchor=brook::VfsCanonicalDrmAnchorInitialize();
     if(drmAnchor)KernelPanic("canonical DRM sysfs anchor failed (rebuild initrd): %d",drmAnchor);
     const uint64_t desktopShmBytes=unboundedTmpfs ? tmpfsBudget : brook::TmpfsDesktopBudget(tmpfsBudget,widerShm);
@@ -887,6 +890,7 @@ __attribute__((noreturn)) static void KernelMainBody(brook::BootProtocol* bootPr
     // If found, the drive is mounted at that path automatically.
     // Drives without BROOK.MNT are registered but not auto-mounted.
     brook::PciScanPrint();
+    brook::DrmDiscoveryInitialize();
     // Opt-in read-only inventory before observers or modules touch devices.
     brook::HwInventoryCapture(bootProtocol);
     brook::DellGpuVtdObserveConfigure();
@@ -1212,6 +1216,7 @@ __attribute__((noreturn)) static void KernelMainBody(brook::BootProtocol* bootPr
         brook::BootLogoProgress(90, "Scheduler");
         uint64_t stepStart = brook::ApicTickCount();
         brook::SchedulerInit();
+        brook::DeviceDiscoveryStart();
         BootStepTime("SchedulerInit", stepStart);
         brook::CompositorInit();
         BootStepTime("CompositorInit", stepStart);
