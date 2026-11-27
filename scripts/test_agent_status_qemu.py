@@ -4,6 +4,7 @@ import argparse
 import json
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 import time
@@ -37,6 +38,29 @@ def click(guest, qmp, x, y):
         time.sleep(0.1)
 
 
+def permit_framez_on_fallback_fixture(args):
+    initrd = args.files / "INITRD.IMG"
+    got = subprocess.run(["mdir", "-i", initrd, "::/BOOT/HWBULK.ELF"], capture_output=True)
+    if got.returncode == 0:
+        return
+    # The live-store fixture ships HWBULKZ, but the common capability check
+    # also requires HWBULK. Install a fixture-only alias of the same binary.
+    original = args.files
+    args.files = args.output / "framez-files"
+    shutil.copytree(original, args.files)
+    initrd = args.files / "INITRD.IMG"
+    helper = subprocess.check_output(["mtype", "-i", initrd, "::/BOOT/HWBULKZ.ELF"])
+    fixture.fat_write(initrd, "BOOT/HWBULK.ELF", helper)
+    manifest_path = args.files / "manifest.json"
+    manifest = json.loads(manifest_path.read_text())
+    (args.files / "SET.BIN").write_bytes(fixture.stick_set(
+        (args.files / "KERNEL/BROOK.ELF").read_bytes(), initrd.read_bytes(), manifest["payload_id"]))
+    for name in ("INITRD.IMG", "SET.BIN"):
+        path = args.files / name
+        manifest["files"][name] = {"bytes": path.stat().st_size, "sha256": fixture.sha(path)}
+    manifest_path.write_text(json.dumps(manifest, indent=2) + "\n")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("files", "store", "operator-seed", "output"):
@@ -48,6 +72,7 @@ def main():
     args.output = args.output.resolve()
     args.output.mkdir(mode=0o700, parents=True)
     args.profile_transfer = True  # the same 1236 forwarding used by framez
+    permit_framez_on_fallback_fixture(args)
     fixture.adopt_prebuilt(args.files)
     system, fallback = fixture.make_disks(args)
     guest = fixture.Guest(args, system, fallback, "desktop")

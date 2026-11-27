@@ -44,10 +44,21 @@ void CheckOverlayAt(uint64_t now, int32_t mx, int32_t my) {
 }
 }
 namespace brook {
-AgentStatusView AgentStatusSnapshot() { return {}; }
-bool WmAgentStatusRect(const AgentStatusView&, uint32_t, uint32_t, int32_t*, int32_t*, uint32_t*, uint32_t*) { return false; }
+AgentStatusView agentStatus;
+AgentStatusView AgentStatusSnapshot() { return agentStatus; }
+bool WmAgentStatusRect(const AgentStatusView& view, uint32_t, uint32_t,
+                       int32_t* x, int32_t* y, uint32_t* w, uint32_t* h) {
+    if (!view.visible) return false;
+    *x = 6; *y = 1; *w = 2; *h = 2;
+    return true;
+}
 int WmAgentStatusButton(const AgentStatusView&, uint32_t, uint32_t, int32_t, int32_t) { return -1; }
-void WmDrawAgentStatus(const AgentStatusView&, uint32_t*, uint32_t, uint32_t, uint32_t, int32_t, int32_t) {}
+void WmDrawAgentStatus(const AgentStatusView&, uint32_t* pixels, uint32_t stride,
+                       uint32_t, uint32_t, int32_t, int32_t) {
+    for (unsigned y = 1; y <= 2; ++y)
+        for (unsigned x = 6; x <= 7; ++x)
+            pixels[y * stride + x] = 0x00ab1234;
+}
 const DesktopMetrics& WmDesktopMetrics() { static const DesktopMetrics metrics{}; return metrics; }
 const FontAtlas g_fontAtlas{lettering, 1, 1, letters, 1, 'I', 1, 0, 1};
 const FontAtlas& DesktopFontForScale(uint32_t) {
@@ -926,6 +937,20 @@ int main() {
         taskbarHidden = true;
         count = RenderDesktopOverlay(pixels,CaptureShellFrame(8,6,604,0,0),rects,keys,records,opaque);
         CHECK(count == 0 && opaque == 0 && !pixels[47]);
+        // The kernel's status toast survives a hidden taskbar and a dead
+        // shell service. The regular renderer receives it as an overlay.
+        agentStatus.visible = agentStatus.active = true;
+        ++agentStatus.revision;
+        count = RenderDesktopOverlay(pixels,CaptureShellFrame(8,6,605,0,0),rects,keys,records,opaque);
+        CHECK(count == 1 && opaque == 1 && pixels[14] == 0xffab1234 && !pixels[47]);
+        CHECK(records.count == 1 && records.surfaces[0].x == 6 && records.surfaces[0].width == 2);
+        g_materialFrame = BROOK_APPEARANCE_DEFAULT;
+        count = RenderDesktopOverlay(pixels,CaptureShellFrame(8,6,606,0,0),rects,keys,records,opaque);
+        CHECK(count == 1 && !opaque && pixels[14] == (CompositorMaterialOpacity()<<24 | 0xab1234u));
+        agentStatus.visible = false;
+        count = RenderDesktopOverlay(pixels,CaptureShellFrame(8,6,607,0,0),rects,keys,records,opaque);
+        CHECK(!count && !pixels[14]);
+
     }
     std::puts("CAPTURE_QUEUE_PASS bounded staging, SHM/reuse races, running cancellation, queued timeout, uncertain lease retention");
 }
