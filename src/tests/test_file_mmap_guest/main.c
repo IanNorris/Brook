@@ -96,7 +96,8 @@ int main(int argc, char **argv) {
         work[i].slot = i;
         if (pthread_create(&threads[i], NULL, run_worker, &work[i])) fail("pthread_create");
     }
-    uint64_t samples = 0, mutex = 0, other = 0;
+    uint64_t samples = 0, mutex = 0, other = 0, unlisted = 0;
+    struct wait_site { char text[128]; uint64_t count; } waits[16] = {0};
     uint64_t began = now();
     pthread_barrier_wait(&start);
     while (atomic_load(&finished) < workers) {
@@ -116,6 +117,16 @@ int main(int argc, char **argv) {
             if (strncmp(line, "kmutex", 6) == 0 || strstr(line, "KMutexLock") ||
                 (mutex_start <= address && address < mutex_end)) ++mutex;
             else if (line[0] != '0') ++other;
+            if (line[0] != '0') {
+                unsigned j = 0;
+                while (j < sizeof(waits) / sizeof(*waits) && waits[j].count &&
+                       strcmp(waits[j].text, line) != 0) ++j;
+                if (j == sizeof(waits) / sizeof(*waits)) ++unlisted;
+                else {
+                    if (!waits[j].count) memcpy(waits[j].text, line, count + 1);
+                    ++waits[j].count;
+                }
+            }
         }
         nanosleep(&interval, NULL);
     }
@@ -134,6 +145,9 @@ int main(int argc, char **argv) {
     printf("MMAP_PHASE mean_ns_map=%" PRIu64 " mean_ns_touch=%" PRIu64 " mean_ns_unmap=%" PRIu64
            " map_ge_1ms=%" PRIu64 " touch_ge_1ms=%" PRIu64 " unmap_ge_1ms=%" PRIu64 "\n",
            total_ns[0] / ops, total_ns[1] / ops, total_ns[2] / ops, slow[0], slow[1], slow[2]);
+    for (unsigned i = 0; i < sizeof(waits) / sizeof(*waits) && waits[i].count; ++i)
+        printf("MMAP_WAIT samples=%" PRIu64 " site=%s\n", waits[i].count, waits[i].text);
+    if (unlisted) printf("MMAP_WAIT unlisted=%" PRIu64 "\n", unlisted);
     puts("MMAP_QEMU_PASS");
     fflush(stdout);
     return 0;
