@@ -21,6 +21,7 @@ constexpr uint32_t kCeVaBbSlots = 64;
 constexpr uint64_t kCeVaLayer = 0x0000008000000000ull, kCeLayerMaxPa = 64ull << 30;   // < 1 TiB: CE VAs are 40-bit
 constexpr uint32_t kCeLayerChunks = uint32_t(kCeLayerMaxPa >> 21);
 // A disjoint identity range in the private CE VA space for linear NVK BOs.
+// The Glass aperture maps GPU-local VRAM offsets, independent of system RAM.
 constexpr uint64_t kCeVaGlass = 0x0000009800000000ull, kCeGlassMaxPa = 16ull << 30;
 constexpr uint32_t kCeGlassChunks = uint32_t(kCeGlassMaxPa >> 21);
 constexpr uint32_t kCeHandle = 0xce5b0001;

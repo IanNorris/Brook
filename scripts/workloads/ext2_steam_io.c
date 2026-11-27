@@ -1,4 +1,4 @@
-#define _POSIX_C_SOURCE 200809L
+#define _GNU_SOURCE
 #include <fcntl.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -7,6 +7,7 @@
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
+#include <sys/mman.h>
 
 enum { MiB = 1 << 20, Files = 4, FileBytes = 16 * MiB };
 static unsigned char buffer[64 * 1024];
@@ -85,12 +86,32 @@ static void run_phase(const char *phase, int writing, unsigned char value)
     report(phase, requests, started);
 }
 
+static void verify_high_memory(void)
+{
+    const size_t bytes=256u<<20;
+    volatile unsigned char *pages=mmap(NULL,bytes,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
+    require(pages!=MAP_FAILED,"large anonymous mmap");
+    for(size_t i=0;i<bytes;i+=65536)pages[i]=(unsigned char)((i>>16)^0x5a);
+    for(size_t i=0;i<bytes;i+=65536)require(pages[i]==(unsigned char)((i>>16)^0x5a),"anonymous frame");
+    require(!munmap((void *)pages,bytes),"anonymous munmap");
+
+    const size_t file_bytes=16u<<20;
+    int fd=open("pack-0.dat",O_RDONLY);
+    require(fd>=0,"open mapped USB file");
+    volatile const unsigned char *file=mmap(NULL,file_bytes,PROT_READ,MAP_PRIVATE,fd,0);
+    require(file!=MAP_FAILED,"file mmap");
+    for(size_t i=0;i<file_bytes;i+=4096)require(file[i]==0x5a,"read-back mapped file pages");
+    require(!munmap((void *)file,file_bytes) && !close(fd),"file munmap");
+    puts("HIGH_MEMORY_GUEST_PASS mapped=268435456 touched=4096 usb_read=16777216");
+}
+
 int main(int argc, char **argv)
 {
     setbuf(stdout, NULL);
-    require(argc == 2 && chdir(argv[1]) == 0, "benchmark mount");
+    require((argc == 2 || argc == 3) && chdir(argv[1]) == 0, "benchmark mount");
     print_counters("/proc/diskstats", "STEAM_IO_DISKSTATS");
     run_phase("create", 1, 0x5a);
+    if(argc==3)verify_high_memory();
     run_phase("read", 0, 0x5a);
     run_phase("reread", 0, 0x5a);
     run_phase("overwrite", 1, 0x39);

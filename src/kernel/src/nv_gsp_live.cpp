@@ -427,10 +427,9 @@ Vtd ReadVtd() {
 // ---------------------------------------------------------------- DMA
 bool EnsureDma() {
     if (g_dma.cpu) return true;
-    const PhysicalAddress p = PmmAllocPages(kDmaPages, MemTag::Device, KernelPid);
+    const PhysicalAddress p = PmmAllocPagesBelow(kDmaPages,1ull<<39,MemTag::Device,KernelPid);
     if (!p) return false;
     // FBIF PHYS_SYS_NCOH: physical addresses; keep well inside the falcon's reach.
-    if (p.raw() + kDmaPages * 4096ull > (1ull << 39)) return false;   // leaked on purpose (never)
     g_dma.cpu = reinterpret_cast<uint8_t*>(PhysToVirt(p).raw());
     g_dma.bus = p.raw();
     g_dma.bytes = kDmaPages * 4096;
@@ -708,9 +707,8 @@ struct RmState {
 RmState* g_rm = nullptr;
 bool RmAlloc(uint32_t bytes, DmaRegion* r) {
     const uint32_t pages = (bytes + 4095) / 4096;
-    const PhysicalAddress p = PmmAllocPages(pages, MemTag::Device, KernelPid);
+    const PhysicalAddress p = PmmAllocPagesBelow(pages,1ull<<39,MemTag::Device,KernelPid);
     if (!p) return false;
-    if (p.raw() + uint64_t(pages) * 4096 > (1ull << 39)) return false;
     r->cpu = reinterpret_cast<uint8_t*>(PhysToVirt(p).raw());
     r->bus = p.raw();
     r->bytes = pages * 4096;
@@ -1029,7 +1027,7 @@ struct PraminIo {   // VramIo over the BAR0 window (nv_gsp_bar1.h Pramin)
 // M3 buffers: contiguous, 2 MiB aligned (one PTE per 2 MiB), never freed (once per boot).
 bool M3Sys(uint64_t bytes, M3Buf* b) {
     const uint64_t pages = (bytes + 0x1fffff) / 4096 + 512;
-    const PhysicalAddress p = PmmAllocPages(pages, MemTag::Device, KernelPid);
+    const PhysicalAddress p = PmmAllocPagesBelow(pages,1ull<<39,MemTag::Device,KernelPid);
     if (!p) return false;
     const uint64_t a = (p.raw() + 0x1fffff) & ~0x1fffffull;
     if (a + bytes > (1ull << 39)) return false;
@@ -2040,7 +2038,7 @@ void NvdSysRelease(void* object) {
 }
 bool NvdSysAlloc(void*, uint64_t bytes, uint64_t* cookie) {
     const uint64_t pages = (bytes + 4095) / 4096;
-    const PhysicalAddress pa = PmmAllocPages(pages, MemTag::Device, KernelPid);
+    const PhysicalAddress pa = PmmAllocPagesBelow(pages,1ull<<39,MemTag::Device,KernelPid);
     if (!pa) return false;
     auto* p = static_cast<NvDrmSysPages*>(kmalloc(sizeof(NvDrmSysPages)));
     if (!p) { for (uint64_t i = 0; i < pages; ++i) PmmFreePage(PhysicalAddress(pa.raw() + i * 4096)); return false; }

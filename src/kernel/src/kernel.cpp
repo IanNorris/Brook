@@ -479,11 +479,11 @@ __attribute__((noreturn)) static void KernelMainBody(brook::BootProtocol* bootPr
         KernelPanic("CPU execute-disable support is required before creating kernel page mappings");
 
     brook::PmmInit(bootProtocol);
+    if (!brook::VmmInit(bootProtocol)) KernelPanic("Cannot construct or validate the kernel direct map");
     brook::KPrintf("PMM ready: %u free pages (%u MB)\n",
                    static_cast<uint32_t>(brook::PmmGetFreePageCount()),
                    static_cast<uint32_t>((brook::PmmGetFreePageCount() * 4096) / (1024*1024)));
 
-    brook::VmmInit();
     brook::VmmInitFramebufferMemory(bootProtocol);
     const auto efiRuntime=brook::InspectEfiRuntime(bootProtocol);
     brook::SerialPrintf("efi-runtime: handoff=%s ranges=%u pages=%lu (not yet enabled)\n",

@@ -5,9 +5,10 @@
 using namespace brook;
 struct Tables {
     uint64_t data[4][512]{};unsigned reads=0;
+    uint64_t base=0x1000;
     bool readEntry(uint64_t page,uint16_t index,uint64_t& out){
-        ++reads;if(page<0x1000 || page>0x4000 || (page&4095) || index>=512)return false;
-        out=data[page/4096-1][index];return true;
+        ++reads;if(page<base || page-base>=sizeof(data) || (page&4095) || index>=512)return false;
+        out=data[(page-base)/4096][index];return true;
     }
 };
 int main(){
@@ -36,8 +37,7 @@ int main(){
     }
     t.data[0][256]=0x2003;t.data[2][(va>>21)&511]=0x4003;t.data[3][pt]=0x56789003;
     assert(InspectKernelAlias(t,0x1000,0xffff800012345000ull,out) && out.present && out.physical==0x56789000);
-    // A real 2 MiB HHDM leaf maps this page even though the separate 4 KiB
-    // VmmVirtToPhys walker cannot translate it.
+    // Audit the same mapping at both 4 KiB and 2 MiB granularity.
     t.data[2][(va>>21)&511]=(va&~uint64_t(0x1fffff))|0x83;
     assert(InspectKernelAlias(t,0x1000,0xffff800012345000ull,out) && out.pageShift==21 &&
            HdaDellToneRamMappingMatches(va,0xffff800012345000ull,0xffff800000000000ull,out));
@@ -47,6 +47,12 @@ int main(){
     t.data[1][0]=0x5003;assert(!InspectKernelAlias(t,0x1000,va,out));
     t.data[1][0]=3;assert(!InspectKernelAlias(t,0x1000,va,out));
     t.data[0][0]=0x2083;assert(!InspectKernelAlias(t,0x1000,va,out));
-    assert(!InspectKernelAlias(t,0x1001,va,out) && !InspectKernelAlias(t,1ull<<34,va,out) &&
+    assert(!InspectKernelAlias(t,0x1001,va,out) && !InspectKernelAlias(t,kPhysicalSpan,va,out) &&
            !InspectKernelAlias(t,0x1000,0x0000800000000000ull,out));
+    // A high physical root and a high next-level table are valid in the HHDM.
+    t.base=64ull<<30;
+    t.data[0][256]=(t.base+0x1000)|3;
+    t.data[1][64]=t.base|0x83;
+    assert(InspectKernelAlias(t,t.base,0xffff801000001000ull,out) &&
+           out.present && out.pageShift==30 && out.physical==t.base+0x1000);
 }

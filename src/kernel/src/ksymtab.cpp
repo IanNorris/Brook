@@ -87,6 +87,7 @@ EXPORT_SYMBOL(DebugUsbCommandSetHandler);
 EXPORT_SYMBOL(PmmAllocPage);
 EXPORT_SYMBOL(PmmAllocPages);
 EXPORT_SYMBOL(PmmAllocPagesAccounted);
+EXPORT_SYMBOL(PmmAllocPagesBelow);
 EXPORT_SYMBOL(PmmFreePage);
 
 // Virtual memory

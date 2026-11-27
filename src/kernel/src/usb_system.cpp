@@ -123,6 +123,11 @@ int Control(Device*,uint32_t request,void* argument) {
         const int result=disk->ops->ioctl(disk,request,&absolute);
         relative.retain=absolute.retain;
         if(result==-95)return result;
+        if(result==int(relative.bytes) && relative.physical>=(16ull<<30)){
+            static bool reportedHighDma=false;
+            if(!__atomic_exchange_n(&reportedHighDma,true,__ATOMIC_RELAXED))
+                SerialPrintf("USB_SYSTEM_HIGH_DMA phys=%lx bytes=%u\n",relative.physical,relative.bytes);
+        }
         __atomic_add_fetch(&reads,1,__ATOMIC_RELAXED);
         RecordRead(relative.source,relative.bytes);
         return result==int(relative.bytes)?result:IoError(result);

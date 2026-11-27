@@ -694,11 +694,10 @@ void AhciReadOnlyInit() {
     }
     status.port=selected;portRegs=hba+(0x100+selected*0x80)/4;io.regs=portRegs;dma64=(cap&(1u<<31))!=0;
     io.allowStaleTaskBusy=pci.vendorId==0x15ad && pci.deviceId==0x07e0;
-    const auto phys=PmmAllocPagesAccounted(pages,MemTag::Device,KernelPid,PmmOwner::AhciDma);
+    const auto phys=PmmAllocPagesBelow(pages,dma64?~uint64_t{0}:(4ull<<30),MemTag::Device,KernelPid,PmmOwner::AhciDma);
     if(!phys){PciCommand(original);status.reason="AHCI DMA allocation failed";return;}
     dmaPhys=phys.raw();
-    if(dmaPhys>=(16ull<<30) || uint64_t(pages)*4096>(16ull<<30)-dmaPhys ||
-       !DmaRange(dmaPhys,pages*4096,4096,dma64)) {
+    if(!DmaRange(dmaPhys,pages*4096,4096,dma64)) {
         for(uint32_t i=0;i<pages;++i)PmmFreePage(phys+uint64_t(i)*4096);
         dmaPhys=0;PciCommand(original);status.reason="AHCI DMA address unsupported";return;
     }

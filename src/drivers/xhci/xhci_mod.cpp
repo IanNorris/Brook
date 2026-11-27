@@ -93,7 +93,7 @@ MODULE_IMPORT_SYMBOL(PciQuiesceFunctionForReset);
 MODULE_IMPORT_SYMBOL(VmmAllocPages);
 MODULE_IMPORT_SYMBOL(VmmVirtToPhys);
 MODULE_IMPORT_SYMBOL(VmmMapPage);
-MODULE_IMPORT_SYMBOL(PmmAllocPagesAccounted);
+MODULE_IMPORT_SYMBOL(PmmAllocPagesBelow);
 MODULE_IMPORT_SYMBOL(IoApicRegisterHandler);
 MODULE_IMPORT_SYMBOL(IoApicUnregisterHandler);
 MODULE_IMPORT_SYMBOL(ApicGetId);
@@ -581,35 +581,20 @@ static void FreeDmaBuffer(uint64_t phys, uint32_t pages)
     }
     for(uint32_t i=0;i<pages;++i)PmmFreePage(PhysicalAddress(phys+uint64_t(i)*4096));
 }
-static void* AllocDmaBufferDirect(uint32_t pages, uint64_t& outPhys, PmmOwner owner);
+static void* AllocDmaBufferDirect(uint32_t pages,uint64_t& outPhys,PmmOwner owner,bool dma32=false);
 static void* AllocDmaBuffer(uint32_t pages, uint64_t& outPhys, PmmOwner owner = PmmOwner::XhciDma)
 {
     if(void* ptr=AllocDmaBufferDirect(pages,outPhys,owner))return ptr;
     if(!g_dmaReserve || !pages || pages>16384)return nullptr;
     return AllocDmaReserve(pages,outPhys);
 }
-static void* AllocDmaBufferDirect(uint32_t pages, uint64_t& outPhys, PmmOwner owner)
+static void* AllocDmaBufferDirect(uint32_t pages,uint64_t& outPhys,PmmOwner owner,bool dma32)
 {
     if(!pages || pages>16384) return nullptr;
-    // Multi-page requests scan from physical zero; a single page uses the
-    // next-fit hint and may land high, so ask for two and return the spare.
     const uint64_t bytes=uint64_t(pages)*4096;
-    const uint64_t limit=g_dma32?(4ull<<30):(16ull<<30);
-    // A single page uses the next-fit hint and can land above the DMA limit
-    // once a large RAM image (the live-stick store) has been allocated; a
-    // two-page request scans from physical zero, so retry low once.
-    PhysicalAddress phys{};
-    for(uint32_t attempt=0;attempt<2;++attempt) {
-        const uint32_t request=(g_dma32 || attempt) && pages==1?2:pages;
-        phys=PmmAllocPagesAccounted(request,MemTag::Device,KernelPid,owner);
-        if(!phys){KPrintf("xhci: DMA allocation of %u page(s) failed (attempt %u)\n",request,attempt);return nullptr;}
-        if(request!=pages)PmmFreePage(phys+uint64_t(pages)*4096);
-        if(phys.raw()<limit && bytes<=limit-phys.raw())break;
-        KPrintf("xhci: DMA page(s) at %lx above the %lu GiB limit (attempt %u)\n",
-                static_cast<unsigned long>(phys.raw()),static_cast<unsigned long>(limit>>30),attempt);
-        for(uint32_t i=0;i<pages;++i)PmmFreePage(phys+uint64_t(i)*4096);
-        if(pages!=1 || attempt)return nullptr;
-    }
+    const uint64_t limit=(g_dma32 || dma32)?(4ull<<30):~uint64_t{0};
+    const auto phys=PmmAllocPagesBelow(pages,limit,MemTag::Device,KernelPid,owner);
+    if(!phys)return nullptr;
     outPhys=phys.raw();
     auto* ptr=reinterpret_cast<uint8_t*>(PhysToVirt(phys).raw());
     memset(ptr,0,bytes);
@@ -3498,7 +3483,7 @@ static int UsbMscReadDma(UsbMscState& state,XhciDevice& device,UsbDmaRead& reque
     MscIoGuard guard;
     UsbMscByteTransport io{&state};
     const uint32_t block=io.blockSize();
-    const uint64_t limit=g_dma32?(4ull<<30):(16ull<<30);
+    const uint64_t limit=device.ctrl->dma32?(4ull<<30):~uint64_t{0};
     if(!state.windows.CanReadDma(request,block,io.bounceBytes(),limit))return -95;
     if(!io.usable() || __atomic_load_n(&state.systemFailed,__ATOMIC_ACQUIRE))return -95;
     if(io.transfer(request.offset/block,request.bytes/block,true,request.physical))return request.bytes;
@@ -5885,7 +5870,7 @@ static int XhciModuleInit()
         static const uint32_t reserveSizes[] = {2048u, 512u};
         for (uint32_t pages : reserveSizes) {
             uint64_t phys = 0;
-            if (auto* r = static_cast<uint8_t*>(AllocDmaBufferDirect(pages, phys, PmmOwner::XhciDma))) {
+            if (auto* r = static_cast<uint8_t*>(AllocDmaBufferDirect(pages, phys, PmmOwner::XhciDma, true))) {
                 g_dmaReservePhys = phys; g_dmaReservePages = pages; g_dmaReserveMap.init(pages); g_dmaReserve = r;
                 KPrintf("xhci: DMA reserve %u pages at %lx for hot-plug enumeration\n", pages,
                         static_cast<unsigned long>(phys));

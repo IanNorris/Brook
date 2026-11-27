@@ -68,11 +68,8 @@ public:
     // outside the pool (ignored).
     void Free(FutexWaiter* w)
     {
-        if (!w) return;
-        const uint32_t idx = static_cast<uint32_t>(w - pool_);
-        if (idx < N) {
-            __atomic_store_n(&used_[idx], uint8_t(0), __ATOMIC_RELEASE);
-        }
+        const int32_t idx=IndexOf(w);
+        if (idx>=0) __atomic_store_n(&used_[idx],uint8_t(0),__ATOMIC_RELEASE);
     }
 
     static constexpr uint32_t Capacity() { return N; }
@@ -82,9 +79,12 @@ public:
     // need to detect a slot being handed out twice).
     int32_t IndexOf(const FutexWaiter* w) const
     {
-        if (!w) return -1;
-        const uint32_t idx = static_cast<uint32_t>(w - pool_);
-        return idx < N ? static_cast<int32_t>(idx) : -1;
+        const uintptr_t p=reinterpret_cast<uintptr_t>(w);
+        const uintptr_t begin=reinterpret_cast<uintptr_t>(pool_);
+        if(p<begin)return -1;
+        const uintptr_t offset=p-begin;
+        if(offset>=sizeof(pool_) || offset%sizeof(FutexWaiter))return -1;
+        return static_cast<int32_t>(offset/sizeof(FutexWaiter));
     }
 
 private:

@@ -299,50 +299,66 @@ static uint64_t WithInlineOwner(uint64_t raw,uint16_t owner) {
 // Public API
 // ---------------------------------------------------------------------------
 
-void VmmInit()
+static uint64_t g_directMapEnd;
+
+static bool CpuHas1GiBPages()
 {
-    g_kernelCR3 = PhysicalAddress(ReadCR3() & PHYS_MASK);
+    uint32_t a=0x80000000u,b,c,d;
+    __asm__ volatile("cpuid":"+a"(a),"=b"(b),"=c"(c),"=d"(d));
+    if(a<0x80000001u)return false;
+    a=0x80000001u;
+    __asm__ volatile("cpuid":"+a"(a),"=b"(b),"=c"(c),"=d"(d));
+    return (d & (1u<<26))!=0;
+}
 
-    uint64_t cr3 = ReadCR3() & PHYS_MASK;
-    uint64_t* pml4 = reinterpret_cast<uint64_t*>(cr3); // identity-mapped
+bool VmmInit(const BootProtocol* boot)
+{
+    const uint64_t cr3=ReadCR3() & PHYS_MASK;
+    g_kernelCR3=PhysicalAddress(cr3);
+    auto* pml4=reinterpret_cast<uint64_t*>(cr3);  // loader identity mapping
 
-    PhysicalAddress pdptPhys = PmmAllocPage(MemTag::PageTable, KernelPid);
-    if (!pdptPhys) { SerialPuts("VMM: FATAL cannot alloc dmap PDPT\n"); return; }
+    const auto& fb=boot->framebuffer;
+    EarlyFramebufferRange framebuffer{};
+    const bool haveFramebuffer=EarlyFramebufferBounds(fb.physicalBase,fb.width,fb.height,fb.stride,framebuffer);
+    uint64_t top=PmmGetTotalPageCount()*PAGE_SIZE;
+    if(haveFramebuffer && framebuffer.end>top)top=framebuffer.end;
+    const uint64_t end=DirectMapEnd(top);
+    const bool huge=CpuHas1GiBPages();
+    constexpr uint64_t flags=VMM_PRESENT|VMM_WRITABLE|0x80ull;
+
+    const auto pdptPhys=PmmAllocPagesBelow(1,kBootIdentityBytes,MemTag::PageTable,KernelPid);
+    if(!pdptPhys)return false;
     ZeroPageIdentity(pdptPhys.raw());
-
-    // We map up to 16GB of physical RAM (16 PDPT entries × 1GB each).
-    // Each PDPT entry points to a PD with 512 × 2MB page entries.
-    // NOTE: this MUST be >= the configured QEMU -m size, otherwise PMM can
-    // hand out page-table pages above the direct map and any subsequent
-    // WalkToPtr will fault writing to an unmapped kernel address.
-    // (GIMP triggered this with the previous 4GB cap on an 8GB VM.)
-    static constexpr uint64_t DMAP_GB = kDirectMapBytes >> 30;   // direct_map_limit.h (the PMM frees only below it)
-    static constexpr uint64_t PAGE_2MB = 0x80ULL; // PS bit
-
-    uint64_t* pdptPtr = reinterpret_cast<uint64_t*>(pdptPhys.raw()); // identity-mapped
-    for (uint64_t g = 0; g < DMAP_GB; g++)
-    {
-        PhysicalAddress pdPhys = PmmAllocPage(MemTag::PageTable, KernelPid);
-        if (!pdPhys) { SerialPuts("VMM: FATAL cannot alloc dmap PD\n"); return; }
-        ZeroPageIdentity(pdPhys.raw());
-
-        uint64_t* pdPtr = reinterpret_cast<uint64_t*>(pdPhys.raw()); // identity-mapped
-        for (uint64_t j = 0; j < 512; j++)
-        {
-            uint64_t physAddr = (g << 30) | (j << 21);
-            pdPtr[j] = physAddr | VMM_PRESENT | VMM_WRITABLE | PAGE_2MB;
+    auto* pdpt=reinterpret_cast<uint64_t*>(pdptPhys.raw());
+    uint32_t hugePages=0,largePages=0;
+    for(uint64_t base=0;base<end;base+=kDirectMapHugeBytes){
+        const auto slot=base/kDirectMapHugeBytes;
+        if(DirectMapHugePage(base,end,huge,framebuffer.begin,framebuffer.end)){
+            pdpt[slot]=base|flags;
+            ++hugePages;
+            continue;
         }
-
-        pdptPtr[g] = pdPhys.raw() | VMM_PRESENT | VMM_WRITABLE;
+        const auto pdPhys=PmmAllocPagesBelow(1,kBootIdentityBytes,MemTag::PageTable,KernelPid);
+        if(!pdPhys)return false;
+        ZeroPageIdentity(pdPhys.raw());
+        auto* pd=reinterpret_cast<uint64_t*>(pdPhys.raw());
+        for(uint64_t j=0;j<512 && base+j*kDirectMapLargeBytes<end;++j){
+            pd[j]=(base+j*kDirectMapLargeBytes)|flags;
+            ++largePages;
+        }
+        pdpt[slot]=pdPhys.raw()|VMM_PRESENT|VMM_WRITABLE;
     }
-
-    pml4[256] = pdptPhys.raw() | VMM_PRESENT | VMM_WRITABLE;
-
-    // Flush TLB for the entire direct map range
+    pml4[256]=pdptPhys.raw()|VMM_PRESENT|VMM_WRITABLE;
     __asm__ volatile("mov %%cr3, %%rax; mov %%rax, %%cr3" ::: "rax", "memory");
 
-    SerialPuts("VMM: direct physical map active at 0xFFFF800000000000\n");
-    SerialPuts("VMM: initialized\n");
+    // Test the real walk through both leaf sizes before exposing high frames.
+    const uint64_t check[]={kBootIdentityBytes-PAGE_SIZE,end-PAGE_SIZE};
+    for(auto phys:check)
+        if(VmmVirtToPhys(KernelPageTable,VirtualAddress(DIRECT_MAP_BASE+phys)).raw()!=phys)return false;
+    g_directMapEnd=end;
+    if(!PmmPublishDirectMap(boot,end))return false;
+    SerialPrintf("VMM: direct physical map end=%lx pages_1g=%u pages_2m=%u\n",end,hugePages,largePages);
+    return true;
 }
 
 static bool g_framebufferWc=false;
@@ -352,8 +368,7 @@ bool VmmFramebufferCacheFlags(uint64_t physical,uint64_t bytes,uint64_t& flags) 
     return FramebufferAliasCacheFlags(g_framebufferWcRange,VmmFramebufferWriteCombining(),physical,bytes,flags);
 }
 uint64_t VmmFramebufferMapping(uint64_t physical,uint64_t bytes) {
-    constexpr uint64_t limit=16ull<<30;
-    return bytes && physical<limit && bytes<=limit-physical ? DIRECT_MAP_BASE+physical : 0;
+    return bytes && physical<g_directMapEnd && bytes<=g_directMapEnd-physical ? DIRECT_MAP_BASE+physical : 0;
 }
 
 void VmmInitFramebufferMemory(const BootProtocol* boot)
@@ -377,7 +392,7 @@ void VmmInitFramebufferMemory(const BootProtocol* boot)
             SerialPuts("FBMEM: unchanged (framebuffer overlaps described RAM)\n");return;
         }
     }
-    if(!CpuWriteCombiningReady() || !CpuPrepareFramebufferWc(range.begin,range.end)) {
+    if(range.end>g_directMapEnd || !CpuWriteCombiningReady() || !CpuPrepareFramebufferWc(range.begin,range.end)) {
         SerialPuts("FBMEM: unchanged (Intel PAT/MTRR WC unavailable)\n");return;
     }
     struct Memory {
@@ -535,14 +550,14 @@ struct AuditedAliasTables {
     bool readEntry(uint64_t page,uint16_t index,uint64_t& value) {
         BootResourceClassification c{};
         constexpr uint32_t allowed=(1u<<uint32_t(MemoryType::Free))|(1u<<uint32_t(MemoryType::BootData));
-        if(index>=512 || !AcpiClassifyBootRange(page,4096,c) || c.unreported || !c.types || (c.types&~allowed))return false;
+        if(index>=512 || page>=g_directMapEnd || !AcpiClassifyBootRange(page,4096,c) || c.unreported || !c.types || (c.types&~allowed))return false;
         const auto* entries=reinterpret_cast<const uint64_t*>(PhysToVirt(PhysicalAddress(page)).raw());
         value=__atomic_load_n(entries+index,__ATOMIC_ACQUIRE);return true;
     }
 };
 bool VmmInspectKernelAliases(uint64_t physical,KernelAliasMapping& identity,KernelAliasMapping& direct) {
     identity={};direct={};
-    if(!physical || (physical&4095) || physical>=(16ull<<30))return false;
+    if(!physical || (physical&4095) || physical>=g_directMapEnd)return false;
     AuditedAliasTables tables;
     const uint64_t irq=IrqSpinLockAcquire(&g_kernelPtLock);
     const bool ok=InspectKernelAlias(tables,g_kernelCR3.raw(),physical,identity) &&

@@ -1,5 +1,6 @@
 #pragma once
 #include <stdint.h>
+#include "direct_map_limit.h"
 namespace brook {
 struct KernelAliasMapping {
     bool present=false;
@@ -13,7 +14,7 @@ struct KernelAliasMapping {
 // MTRRs, PAT MSR values, CPU state and other aliases remain separate concerns.
 template<class Io> bool InspectKernelAlias(Io& io,uint64_t root,uint64_t address,KernelAliasMapping& result) {
     result={};constexpr uint64_t mask=0x000ffffffffff000ull;
-    if(!root || (root&4095) || root>=1ull<<34)return false;
+    if(!root || (root&4095) || root>=kPhysicalSpan)return false;
     const uint64_t upper=address>>48;
     if(upper!=((address&(1ull<<47))?0xffffull:0))return false;
     uint64_t table=root;bool writable=true,executable=true;
@@ -34,8 +35,8 @@ template<class Io> bool InspectKernelAlias(Io& io,uint64_t root,uint64_t address
             result.physical=(entry&mask&~pageMask)|(address&pageMask);return true;
         }
         table=entry&mask;
-        // All Brook page tables must lie inside the 16 GiB direct map.
-        if(!table || table>=1ull<<34)return false;
+        // The backing must also pass the live mapping check in Io.
+        if(!table || table>=kPhysicalSpan)return false;
     }
     return false;
 }

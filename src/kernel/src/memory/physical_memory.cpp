@@ -47,8 +47,7 @@ namespace brook {
 // ---------------------------------------------------------------------------
 
 static constexpr uint64_t PAGE_SIZE       = 4096;
-static constexpr uint64_t MAX_PHYS_GB     = 128;
-static constexpr uint64_t MAX_PHYS_PAGES  = (MAX_PHYS_GB * 1024ULL * 1024 * 1024) / PAGE_SIZE;
+static constexpr uint64_t MAX_PHYS_PAGES  = kPhysicalSpan / PAGE_SIZE;
 static constexpr uint64_t BITMAP_WORDS    = MAX_PHYS_PAGES / 64; // 524288 words = 4MB
 
 // Marks survive descriptor retirement until the frame is safe to recycle.
@@ -60,6 +59,7 @@ static uint64_t g_bitmap[BITMAP_WORDS]; // in BSS, starts zeroed
 static uint64_t g_totalPages = 0;       // highest tracked page index
 static uint64_t g_freePages  = 0;
 static uint64_t g_ramPages = 0;
+static bool g_directMapPublished = false;
 static uint64_t g_nextHint   = 0;       // search hint for fast sequential alloc (above 4 GiB)
 static uint64_t g_lowHint    = 0;       // search hint for DMA-class owners (below 4 GiB)
 static constexpr uint64_t Dma32Pages = (4ULL << 30) / 4096;
@@ -774,6 +774,7 @@ void PmmInit(const BootProtocol* proto)
     g_freePages  = 0;
     g_totalPages = 0;
     g_ramPages = 0;
+    g_directMapPublished = false;
     g_nextHint   = 0;
     g_lowHint    = 0;
 
@@ -787,21 +788,20 @@ void PmmInit(const BootProtocol* proto)
         if (d.type == MemoryType::Reserved) continue;
         if (d.type != MemoryType::Framebuffer && d.type != MemoryType::Unusable)
             g_ramPages += d.pageCount;
-        uint64_t endPage = (d.physicalStart / PAGE_SIZE) + d.pageCount;
+        const uint64_t tracked=PagesBelowLimit(d.physicalStart,d.pageCount,kPhysicalSpan);
+        const uint64_t endPage=tracked?d.physicalStart/PAGE_SIZE+tracked:0;
         if (endPage > g_totalPages) g_totalPages = endPage;
     }
     if (g_totalPages > MAX_PHYS_PAGES) g_totalPages = MAX_PHYS_PAGES;
 
-    // Step 3: Free all regions that the memory map says are usable, inside the kernel direct
-    // map only (direct_map_limit.h); RAM above it stays marked used.
-    uint64_t aboveMapPages = 0;
+    // Bootstrap allocations can use only the loader's guaranteed identity map.
+    // VmmInit releases the rest after installing the direct map.
     for (uint32_t i = 0; i < proto->memoryMapCount; i++)
     {
         const MemoryDescriptor& d = proto->memoryMap[i];
         if (d.type != MemoryType::Free) continue;
-        const uint64_t below = PagesBelowLimit(d.physicalStart, d.pageCount, kDirectMapBytes);
+        const uint64_t below = PagesBelowLimit(d.physicalStart, d.pageCount, kBootIdentityBytes);
         MarkRangeFree(d.physicalStart, below);
-        aboveMapPages += d.pageCount - below;
     }
 
     // Step 4: Re-mark regions that must stay reserved.
@@ -831,15 +831,53 @@ void PmmInit(const BootProtocol* proto)
             MarkRangeUsed(d.physicalStart, d.pageCount);
     }
 
-    // Boot assertion: no free frame outside the direct map.
-    for (uint64_t idx = kDirectMapBytes / PAGE_SIZE; idx < g_totalPages; ++idx)
-        if (!IsUsed(idx)) { SerialPrintf("PMM: FATAL free frame %lx above the direct map\n", (unsigned long)idx); SetUsed(idx); g_freePages--; }
-    if (aboveMapPages)
-        SerialPrintf("PMM: %u MB of RAM above the %u GiB direct map left unused\n",
-                     static_cast<uint32_t>((aboveMapPages * PAGE_SIZE) >> 20), static_cast<uint32_t>(kDirectMapBytes >> 30));
+}
+
+bool PmmPublishDirectMap(const BootProtocol* proto,uint64_t end)
+{
+    if (g_directMapPublished || !proto || end < kBootIdentityBytes || end > kPhysicalSpan || (end & (PAGE_SIZE-1))) return false;
+    uint64_t unmapped=0;
+    for (uint32_t i=0;i<proto->memoryMapCount;++i) {
+        const auto& d=proto->memoryMap[i];
+        if (d.type!=MemoryType::Free) continue;
+        const uint64_t low=PagesBelowLimit(d.physicalStart,d.pageCount,kBootIdentityBytes);
+        const uint64_t reached=PagesBelowLimit(d.physicalStart,d.pageCount,end);
+        if (reached>low) MarkRangeFree(d.physicalStart+low*PAGE_SIZE,reached-low);
+        unmapped+=d.pageCount-reached;
+    }
+    // A malformed reservation overlapping a usable descriptor must stay
+    // reserved even if part of it was just made available.
+    constexpr uint64_t kernelBase=0xffffffff80000000ull;
+    const uint64_t kernelBytes=reinterpret_cast<uint64_t>(&__kernel_end_sym)-kernelBase;
+    MarkRangeUsed(proto->kernelPhysBase,(kernelBytes+PAGE_SIZE-1)/PAGE_SIZE);
+    const auto& fb=proto->framebuffer;
+    if (fb.physicalBase && fb.height && fb.stride) {
+        const uint64_t bytes=uint64_t(fb.stride)*fb.height;
+        const uint64_t rounded=bytes/PAGE_SIZE+((bytes%PAGE_SIZE+(fb.physicalBase&(PAGE_SIZE-1))+PAGE_SIZE-1)/PAGE_SIZE);
+        MarkRangeUsed(fb.physicalBase,rounded);
+    }
+    for (uint32_t i=0;i<proto->memoryMapCount;++i) {
+        const auto& d=proto->memoryMap[i];
+        if (d.type==MemoryType::BootData || d.type==MemoryType::BootloaderCode)
+            MarkRangeUsed(d.physicalStart,d.pageCount);
+    }
+
+    // Keep the boot-time safety net: no frame beyond the installed map
+    // may be published to the allocator.
+    for (uint64_t idx=end/PAGE_SIZE;idx<g_totalPages;++idx) {
+        if (!IsUsed(idx)) {
+            SerialPrintf("PMM: FATAL free frame %lx above the direct map\n", static_cast<unsigned long>(idx));
+            return false;
+        }
+    }
+    g_directMapPublished=true;
+    if (unmapped) SerialPrintf("PMM: %lu usable pages above tracked physical span\n",unmapped);
+    // Prefer the highest populated 4 GiB band for unconstrained single-page allocations.
+    if (g_totalPages>Dma32Pages) g_nextHint=(g_totalPages-1)&~(Dma32Pages-1);
     SerialPrintf("PMM: %u MB free of %u MB total physical\n",
                  static_cast<uint32_t>((g_freePages * PAGE_SIZE) / (1024 * 1024)),
                  static_cast<uint32_t>((g_totalPages * PAGE_SIZE) / (1024 * 1024)));
+    return true;
 }
 
 static bool RecoveryEnabled() {
@@ -862,10 +900,13 @@ PhysicalAddress PmmAllocPage(MemTag tag, uint16_t pid)
     return PmmAllocPageAccounted(tag, pid, PmmOwner::Automatic);
 }
 
-PhysicalAddress PmmAllocPageAccounted(MemTag tag, uint16_t pid, PmmOwner owner)
+static PhysicalAddress AllocPageBelow(MemTag tag,uint16_t pid,PmmOwner owner,uint64_t limit)
 {
     if (pid >= PMM_MAX_PIDS || owner >= PmmOwner::Count) return PhysicalAddress{};
     if (owner == PmmOwner::Automatic) owner = DefaultOwner(tag);
+    // Both the Dell audio cache/VT-d admission and 32-bit HDA controllers
+    // require low memory. This also covers callers allocating a VMM alias.
+    if (owner==PmmOwner::HdaDma && limit>Dma32Pages) limit=Dma32Pages;
     uint64_t pmmFlags = IrqSpinLockAcquire(&g_pmmLock);
 
     // Preserve a small physical floor for kernel cleanup/control resources.
@@ -878,8 +919,9 @@ PhysicalAddress PmmAllocPageAccounted(MemTag tag, uint16_t pid, PmmOwner owner)
     // everything else (heap, caches, user, the live-store image) searches
     // above 4 GiB first. Low memory then stays available for 32-bit DMA
     // engines (xHCI behind ASMedia, rings allocated after boot).
-    const uint64_t endWord = (g_totalPages + 63) / 64;
-    const uint64_t splitWord = (g_totalPages > Dma32Pages) ? Dma32Pages / 64 : endWord;
+    const uint64_t endPage=limit<g_totalPages?limit:g_totalPages;
+    const uint64_t endWord = (endPage + 63) / 64;
+    const uint64_t splitWord = endPage>Dma32Pages ? Dma32Pages / 64 : endWord;
     // Without memory above 4 GiB, everything uses the single next-fit hint.
     const bool lowFirst = DmaClassOwner(owner) || splitWord == endWord;
     uint64_t& hint = lowFirst ? g_lowHint : g_nextHint;
@@ -888,7 +930,7 @@ PhysicalAddress PmmAllocPageAccounted(MemTag tag, uint16_t pid, PmmOwner owner)
         for (uint64_t w = w0; w < w1; w++) {
             if (g_bitmap[w] == ~0ULL) continue;
             const uint64_t idx = w * 64 + static_cast<uint64_t>(__builtin_ctzll(~g_bitmap[w]));
-            if (idx >= g_totalPages) return ~0ULL;
+            if (idx >= endPage) return ~0ULL;
             return idx;
         }
         return ~0ULL;
@@ -917,6 +959,10 @@ PhysicalAddress PmmAllocPageAccounted(MemTag tag, uint16_t pid, PmmOwner owner)
     }
     const uint64_t freeAtFailure = g_freePages;
     const uint64_t totalAtFailure = g_totalPages;
+    if (limit<g_totalPages) {
+        IrqSpinLockRelease(&g_pmmLock,pmmFlags);
+        return PhysicalAddress{};
+    }
     static uint32_t reports = 0;
     const bool report = reports < 8;
     if (report) ++reports;
@@ -928,6 +974,11 @@ PhysicalAddress PmmAllocPageAccounted(MemTag tag, uint16_t pid, PmmOwner owner)
     return PhysicalAddress{}; // out of memory
 }
 
+PhysicalAddress PmmAllocPageAccounted(MemTag tag,uint16_t pid,PmmOwner owner)
+{
+    return AllocPageBelow(tag,pid,owner,MAX_PHYS_PAGES);
+}
+
 PhysicalAddress PmmAllocPages(uint64_t count, MemTag tag, uint16_t pid)
 {
     return PmmAllocPagesAccounted(count, tag, pid, PmmOwner::Automatic);
@@ -935,8 +986,14 @@ PhysicalAddress PmmAllocPages(uint64_t count, MemTag tag, uint16_t pid)
 
 PhysicalAddress PmmAllocPagesAccounted(uint64_t count, MemTag tag, uint16_t pid, PmmOwner owner)
 {
+    if (count == 1) return PmmAllocPageAccounted(tag,pid,owner);
+    return PmmAllocPagesBelow(count,owner==PmmOwner::HdaDma?(4ull<<30):~uint64_t{0},tag,pid,owner);
+}
+
+PhysicalAddress PmmAllocPagesBelow(uint64_t count,uint64_t exclusiveLimit,MemTag tag,uint16_t pid,PmmOwner owner)
+{
     if (pid >= PMM_MAX_PIDS || owner >= PmmOwner::Count || !count) return PhysicalAddress{};
-    if (count == 1) return PmmAllocPageAccounted(tag, pid, owner);
+    if (count==1) return AllocPageBelow(tag,pid,owner,exclusiveLimit/PAGE_SIZE);
     if (owner == PmmOwner::Automatic) owner = DefaultOwner(tag);
 
     uint64_t pmmFlags = IrqSpinLockAcquire(&g_pmmLock);
@@ -945,37 +1002,39 @@ PhysicalAddress PmmAllocPagesAccounted(uint64_t count, MemTag tag, uint16_t pid,
         const auto free=g_freePages;IrqSpinLockRelease(&g_pmmLock,pmmFlags);
         ReportAllocationFailure(count,free,true);return PhysicalAddress{};
     }
-    // Linear scan for a contiguous run of 'count' free pages.
-    uint64_t runStart = 0;
-    uint64_t runLen   = 0;
-
-    for (uint64_t idx = 0; idx < g_totalPages; idx++)
-    {
-        if (!IsUsed(idx))
-        {
-            if (runLen == 0) runStart = idx;
-            runLen++;
-            if (runLen == count)
-            {
-                for (uint64_t i = 0; i < count; i++)
-                {
-                    SetUsed(runStart + i);
-                    g_freePages--;
-                    TrackAlloc(static_cast<uint32_t>(runStart + i), tag, pid, owner);
-                }
-                IrqSpinLockRelease(&g_pmmLock, pmmFlags);
-                return PhysicalAddress(runStart * PAGE_SIZE);
-            }
+    // Bound the entire run, including the final frame, under the same lock.
+    const uint64_t limit=exclusiveLimit/PAGE_SIZE;
+    const uint64_t end=limit<g_totalPages?limit:g_totalPages;
+    auto find=[&](uint64_t begin,uint64_t last)->uint64_t {
+        if(count>last-begin)return ~0ull;
+        uint64_t run=0;
+        for(uint64_t idx=begin;idx<last;++idx){
+            run=IsUsed(idx)?0:run+1;
+            if(run==count)return idx+1-count;
         }
-        else
-        {
-            runLen = 0;
+        return ~0ull;
+    };
+    uint64_t start=~0ull;
+    if(!DmaClassOwner(owner) && end>Dma32Pages){
+        const uint64_t hint=g_nextHint>=Dma32Pages && g_nextHint<end?g_nextHint:Dma32Pages;
+        start=find(hint,end);
+        if(start==~0ull)start=find(Dma32Pages,hint);
+    }
+    if(start==~0ull)start=find(0,end);
+    if(start!=~0ull){
+        for(uint64_t i=0;i<count;++i){
+            SetUsed(start+i);
+            --g_freePages;
+            TrackAlloc(static_cast<uint32_t>(start+i),tag,pid,owner);
         }
+        if(start>=Dma32Pages && !DmaClassOwner(owner))g_nextHint=start+count;
+        IrqSpinLockRelease(&g_pmmLock,pmmFlags);
+        return PhysicalAddress(start*PAGE_SIZE);
     }
     const auto free=g_freePages;
     IrqSpinLockRelease(&g_pmmLock, pmmFlags);
-    ReportAllocationFailure(count,free,true);
-    return PhysicalAddress{}; // no contiguous run found
+    if (limit>=g_totalPages) ReportAllocationFailure(count,free,true);
+    return PhysicalAddress{}; // no contiguous run in the requested zone
 }
 
 // BRO-176: forward declarations for the stale-mapping leak check (defined after

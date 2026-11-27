@@ -70,6 +70,15 @@ static void TestBasic()
     g_basicPool.Free(&foreign);              // out of pool: must be a no-op
     CHECK(g_basicPool.IndexOf(&foreign) == -1, "foreign pointer not ours");
 
+    const uintptr_t addr=reinterpret_cast<uintptr_t>(got[0]);
+    auto* unaligned=reinterpret_cast<FutexWaiter*>(addr+1);
+    auto* far=reinterpret_cast<FutexWaiter*>(addr+(uint64_t{1}<<32)*sizeof(FutexWaiter));
+    CHECK(g_basicPool.IndexOf(unaligned)==-1, "misaligned pointer not ours");
+    CHECK(g_basicPool.IndexOf(far)==-1, "indices separated by 2^32 slots do not alias");
+    g_basicPool.Free(unaligned);
+    g_basicPool.Free(far);
+    CHECK(g_basicPool.Alloc()==nullptr, "invalid frees leave the pool full");
+
     // Drain everything we hold.
     for (uint32_t i = 0; i < N; ++i)
         if (i != 10) g_basicPool.Free(got[i]);
