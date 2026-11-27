@@ -24,6 +24,7 @@ bool DrmRenderEnabled(unsigned minor);
 const char* DrmRenderName(unsigned minor);
 unsigned DrmFirstRenderMinor();
 unsigned DrmRenderMinor(const char* path);
+const DrmDiscoveryNode* DrmDiscoveryActiveNode(unsigned minor);
 DrmSysEntry DrmDiscoveryLookup(const char* path);
 
 // Per-fd DRM render-node state (GL shim M1). Each open("/dev/dri/renderD128")

@@ -52,11 +52,12 @@ int64_t sys_socket(uint64_t domain, uint64_t type, uint64_t protocol,
     DbgPrintf("sys_socket: domain=%lu type=%lu proto=%lu\n", domain, type, protocol);
 
     if(domain==16) {
-        if(protocol!=0)return -93;
+        if (protocol != 0 && protocol != UdevProtocol) return -93;
         if((type&~uint64_t(0x800|0x80000|0xf)) || ((type&0xf)!=2 && (type&0xf)!=3))return -EINVAL;
         auto* socket=static_cast<NetlinkSocket*>(kmalloc(sizeof(NetlinkSocket)));
         if(!socket)return -ENOMEM;
         *socket=NetlinkSocket{};
+        socket->protocol = protocol;
         socket->networkScope=ProcessNetworkScope(proc);
         const auto actor=ProcessFileActorAcquire(proc,nullptr);
         socket->identity=NetAllocateSocketIdentity(actor.uid,actor.gid);ProcessGroupsRelease(actor.groups);
@@ -206,8 +207,11 @@ int64_t sys_bind(uint64_t fdVal, uint64_t addrVal, uint64_t addrLen,
     if(fde && fde->type==FdType::NetlinkSocket) {
         if(addrLen<sizeof(RouteAddress))return -EINVAL;
         RouteAddress address{};if(!CopyFromUser(&address,addrVal,sizeof(address)))return -EFAULT;
-        if(address.family!=16)return -EINVAL;if(address.groups)return -95;
-        return NetlinkBind(static_cast<NetlinkSocket*>(fde->handle),address.port);
+        if (address.family != 16) return -EINVAL;
+        auto* socket = static_cast<NetlinkSocket*>(fde->handle);
+        const uint32_t groups = socket->protocol == UdevProtocol ? UdevGroup : 0;
+        if (address.groups & ~groups) return -95;
+        return NetlinkBind(socket, address.port, false, address.groups);
     }
     if (!fde || fde->type != FdType::Socket || !fde->handle) return -EBADF;
     const int sockIdx = static_cast<int>(reinterpret_cast<uintptr_t>(fde->handle)) - 1;
@@ -519,11 +523,59 @@ int64_t sys_setsockopt(uint64_t fdVal, uint64_t levelVal, uint64_t optionVal,
     FdRef descriptor(proc, static_cast<int>(fdVal));
     if (!descriptor) return -EBADF;
     if(descriptor->type==FdType::NetlinkSocket) {
-        if(levelVal!=1 || optionVal!=8)return -92;
+        auto* socket = static_cast<NetlinkSocket*>(descriptor->handle);
+        if (levelVal == 270 && socket->protocol == UdevProtocol && (optionVal == 1 || optionVal == 2)) {
+            uint32_t group = 0;
+            if (length < sizeof(group)) return -EINVAL;
+            if (!CopyFromUser(&group, valueAddr, sizeof(group))) return -EFAULT;
+            if (group != UdevGroup) return -EINVAL;
+            if (optionVal == 1) __atomic_fetch_or(&socket->groups, UdevGroup, __ATOMIC_ACQ_REL);
+            else __atomic_fetch_and(&socket->groups, ~UdevGroup, __ATOMIC_ACQ_REL);
+            return 0;
+        }
+        if (levelVal != 1) return -92;
+        if (socket->protocol == UdevProtocol && (optionVal == 26 || optionVal == 27)) {
+            // SO_ATTACH_FILTER and SO_DETACH_FILTER on this receive-only lane.
+            struct UserFilter { uint16_t count; uint8_t pad[6]; uint64_t instructions; };
+            UdevFilterInsn* newFilter = nullptr;
+            uint16_t count = 0;
+            if (optionVal == 26) {
+                UserFilter filter{};
+                if (length < sizeof(filter)) return -EINVAL;
+                if (!CopyFromUser(&filter, valueAddr, sizeof(filter))) return -EFAULT;
+                if (!filter.count || filter.count > 512) return -EINVAL;
+                const unsigned size = filter.count * sizeof(UdevFilterInsn);
+                newFilter = static_cast<UdevFilterInsn*>(kmalloc(size));
+                if (!newFilter) return -ENOMEM;
+                if (!CopyFromUser(newFilter, filter.instructions, size)) {
+                    kfree(newFilter);
+                    return -EFAULT;
+                }
+                if (!UdevValidateFilter(newFilter, filter.count)) {
+                    kfree(newFilter);
+                    return -EINVAL;
+                }
+                count = filter.count;
+            }
+            SpinLockAcquire(&socket->lock);
+            auto* oldFilter = socket->filter;
+            socket->filter = newFilter;
+            socket->filterCount = count;
+            SpinLockRelease(&socket->lock);
+            kfree(oldFilter);
+            return 0;
+        }
+        if (socket->protocol == UdevProtocol && optionVal == 16) {
+            int32_t enabled = 0;
+            if (length < sizeof(enabled)) return -EINVAL;
+            if (!CopyFromUser(&enabled, valueAddr, sizeof(enabled))) return -EFAULT;
+            __atomic_store_n(&socket->passCredentials, enabled != 0, __ATOMIC_RELEASE);
+            return 0;
+        }
+        if (optionVal != 8) return -92;
         int32_t value=0;if(length<4)return -EINVAL;if(!CopyFromUser(&value,valueAddr,4))return -EFAULT;
         if(value<0)return -EINVAL;
         uint32_t limit=static_cast<uint32_t>(value);if(limit<4096)limit=4096;if(limit>1048576)limit=1048576;
-        auto* socket=static_cast<NetlinkSocket*>(descriptor->handle);
         SpinLockAcquire(&socket->lock);socket->receiveLimit=2*limit;SpinLockRelease(&socket->lock);return 0;
     }
     if (descriptor->type != FdType::UnixSocket && descriptor->type != FdType::Socket) return -88;
@@ -559,7 +611,7 @@ int64_t sys_getsockopt(uint64_t fdVal, uint64_t levelVal, uint64_t optnameVal,
     if(descriptor->type==FdType::NetlinkSocket) {
         if(levelVal!=1)return -92;
         auto* socket=static_cast<NetlinkSocket*>(descriptor->handle);int32_t value=0;
-        switch(optnameVal){case 3:value=socket->type;break;case 4:value=0;break;case 8:SpinLockAcquire(&socket->lock);value=socket->receiveLimit;SpinLockRelease(&socket->lock);break;case 38:value=0;break;case 39:value=16;break;default:return -92;}
+        switch(optnameVal){case 3:value=socket->type;break;case 4:value=0;break;case 8:SpinLockAcquire(&socket->lock);value=socket->receiveLimit;SpinLockRelease(&socket->lock);break;case 16:value=__atomic_load_n(&socket->passCredentials,__ATOMIC_ACQUIRE);break;case 38:value=socket->protocol;break;case 39:value=16;break;default:return -92;}
         uint32_t length=0;if(!CopyFromUser(&length,optlenAddr,4))return -EFAULT;if(length>0x7fffffffu)return -EINVAL;
         uint32_t copied=length<4?length:4;
         if((copied && !CopyToUser(optvalAddr,&value,copied)) || !CopyToUser(optlenAddr,&copied,4))return -EFAULT;return 0;
@@ -696,7 +748,11 @@ int64_t sys_getsockname(uint64_t fdVal, uint64_t addrVal, uint64_t addrLenVal,
     KernelOperationGuard operation(proc);
     FdRef descriptor(proc,static_cast<int>(fdVal));
     if (!descriptor) return -EBADF;
-    if(descriptor->type==FdType::NetlinkSocket)return NetlinkCopyName(__atomic_load_n(&static_cast<NetlinkSocket*>(descriptor->handle)->port,__ATOMIC_ACQUIRE),addrVal,addrLenVal);
+    if (descriptor->type == FdType::NetlinkSocket) {
+        auto* socket = static_cast<NetlinkSocket*>(descriptor->handle);
+        return NetlinkCopyName(__atomic_load_n(&socket->port, __ATOMIC_ACQUIRE), addrVal, addrLenVal,
+                               __atomic_load_n(&socket->groups, __ATOMIC_ACQUIRE));
+    }
     if (descriptor->type==FdType::UnixSocket && descriptor->handle) {
         return UnixSocketName(static_cast<UnixSocketData*>(descriptor->handle),false,addrVal,addrLenVal);
     }
@@ -1367,13 +1423,30 @@ int64_t sys_recvmsg(uint64_t fdVal, uint64_t msgVal, uint64_t flagsVal,
     if(fde && fde->type==FdType::NetlinkSocket) {
         if(msg->msg_namelen>0x7fffffffu)return -EINVAL;
         if(msg->msg_name && !UserBufferWritable(reinterpret_cast<uint64_t>(msg->msg_name),msg->msg_namelen<12?msg->msg_namelen:12))return -EFAULT;
+        auto* socket = static_cast<NetlinkSocket*>(fde->handle);
+        const bool udev = socket->protocol == UdevProtocol;
+        const bool credentials = udev && __atomic_load_n(&socket->passCredentials, __ATOMIC_ACQUIRE);
+        struct CredentialMessage { CmsgHdr header; UnixCredentials credentials; uint32_t pad; };
+        const uint64_t controlCapacity = msg->msg_controllen;
+        const auto controlAddress = reinterpret_cast<uint64_t>(msg->msg_control);
+        if (credentials && controlCapacity >= sizeof(CredentialMessage) &&
+            !UserBufferWritable(controlAddress, sizeof(CredentialMessage))) return -EFAULT;
         NetlinkVector vector;if(int e=vector.init(reinterpret_cast<uint64_t>(msg->msg_iov),msg->msg_iovlen,false))return e;
-        uint32_t fullSize=0;auto n=NetlinkReceive(static_cast<NetlinkSocket*>(fde->handle),vector.bytes,vector.capacity,flagsVal,fullSize);
+        uint32_t fullSize=0;
+        auto n=NetlinkReceive(socket,vector.bytes,vector.capacity,flagsVal,fullSize);
         if(n<0)return n;
         if(int e=vector.scatter(n))return e;
-        RouteAddress source{16,0,0,0};
+        RouteAddress source{16,0,0,udev ? UdevGroup : 0};
         if(msg->msg_name && msg->msg_namelen && !CopyToUser(reinterpret_cast<uint64_t>(msg->msg_name),&source,msg->msg_namelen<12?msg->msg_namelen:12))return -EFAULT;
         msg->msg_namelen=msg->msg_name?12:0;msg->msg_controllen=0;msg->msg_flags=fullSize>static_cast<uint64_t>(n)?0x20:0;
+        if (credentials) {
+            if (controlCapacity >= sizeof(CredentialMessage)) {
+                const CredentialMessage message{{sizeof(CmsgHdr) + sizeof(UnixCredentials), SOL_SOCKET, 2},
+                                                {0, ProcessReportId(proc, false, 0), ProcessReportId(proc, true, 0)}, 0};
+                if (!CopyToUser(controlAddress, &message, sizeof(message))) return -EFAULT;
+                msg->msg_controllen = sizeof(message);
+            } else msg->msg_flags |= 0x8;
+        }
         if(!CopyToUser(msgVal,msg,sizeof(*msg)))return -EFAULT;
         return (flagsVal&0x20)?fullSize:n;
     }

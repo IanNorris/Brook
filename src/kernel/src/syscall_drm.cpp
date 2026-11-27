@@ -102,6 +102,13 @@ void DrmDiscoveryInitialize()
     }
 }
 
+const DrmDiscoveryNode* DrmDiscoveryActiveNode(unsigned minor)
+{
+    if (minor < 128 || minor > 130 || !DrmRenderEnabled(minor)) return nullptr;
+    const auto& node = g_drmNodes[minor - 128];
+    return node.name ? &node : nullptr;
+}
+
 DrmSysEntry DrmDiscoveryLookup(const char* path)
 {
     if (strncmp(path, "/sys/", 5)) return {};

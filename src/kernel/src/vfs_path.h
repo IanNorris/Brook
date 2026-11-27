@@ -61,6 +61,10 @@ Vnode* VfsOpenAt(const VfsPath& root,const VfsPath& start,const char* text,int f
 // resolved name is reporting only, derived from that walk's final parent/leaf.
 int VfsOpenExecutableAt(const VfsPath& root,const VfsPath& start,const char* text,
                         Vnode** out,char* resolved,uint32_t capacity);
+uint64_t VfsPathMountId(const VfsPath& path);
+uint64_t VfsVnodeMountId(const Vnode* node);
+int VfsStatAtWithMountId(const VfsPath& root,const VfsPath& start,const char* text,
+                         VnodeStat* out,bool followFinal,uint64_t* mountId);
 int VfsStatAt(const VfsPath& root,const VfsPath& start,const char* text,VnodeStat* out,bool followFinal=true);
 int VfsAccessAt(const VfsPath& root,const VfsPath& start,const char* text,uint8_t required,bool realIds=false,bool followFinal=true);
 int VfsReadlinkAt(const VfsPath& root,const VfsPath& start,const char* text,char* out,uint32_t capacity);

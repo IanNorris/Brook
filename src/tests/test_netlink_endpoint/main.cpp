@@ -12,6 +12,7 @@
 #include "../../kernel/src/spinlock.h"
 #include "../../kernel/src/socket_identity.h"
 #include "../../kernel/src/netlink_route.h"
+#include "../../kernel/src/udev_event.h"
 namespace brook {
 struct Process {uint32_t tgid=101,refs=1;uint64_t network=0;bool netAdmin=false;uint64_t wakeupTick=0;std::mutex mutex;std::condition_variable changed;bool wake=false;std::atomic<bool> signal{false};};
 thread_local Process* current;
@@ -91,6 +92,40 @@ int main(){using namespace brook;Process process;current=&process;
  up.index=2;setup(scoped,-22);
  process.network=18;setup(scoped,-95);
  NetlinkUnref(scoped);
+ // The udev multicast path is kernel-only and limited to the initial netns.
+ auto* monitor = make();
+ monitor->protocol = UdevProtocol;
+ assert(!NetlinkBind(monitor, 500, false, UdevGroup));
+ auto* privateMonitor = make();
+ privateMonitor->protocol = UdevProtocol;
+ privateMonitor->networkScope = 1;
+ assert(!NetlinkBind(privateMonitor, 500, false, UdevGroup));
+ UdevEventHeader event;
+ event.subsystemHash = __builtin_bswap32(UdevStringHash("hidraw"));
+ assert(UdevStringHash("hidraw") != UdevStringHash("drm"));
+ UdevFilterInsn filter[] = {
+     {0x20, 0, 0, 24},
+     {0x15, 0, 1, UdevStringHash("hidraw")},
+     {0x06, 0, 0, 0xffffffff},
+     {0x06, 0, 0, 0},
+ };
+ assert(UdevValidateFilter(filter, 4));
+ filter[1].no = 3;
+ assert(!UdevValidateFilter(filter, 4));
+ filter[1].no = 1;
+ monitor->filter = static_cast<UdevFilterInsn*>(kmalloc(sizeof(filter)));
+ memcpy(monitor->filter, filter, sizeof(filter));
+ monitor->filterCount = 4;
+ assert(NetlinkSend(monitor, reinterpret_cast<uint64_t>(&event), sizeof(event), 0) == -95);
+ NetlinkPublishUdev(&event, sizeof(event));
+ assert(NetlinkReceive(monitor, bytes, sizeof(bytes), 0x40, full) == sizeof(event));
+ assert(!memcmp(bytes, &event, sizeof(event)));
+ assert(!NetlinkAvailable(privateMonitor));
+ event.subsystemHash = __builtin_bswap32(UdevStringHash("drm"));
+ NetlinkPublishUdev(&event, sizeof(event));
+ assert(!NetlinkAvailable(monitor));
+ NetlinkUnref(monitor);
+ NetlinkUnref(privateMonitor);
  NetlinkUnref(socket);auto* replacement=make();assert(!NetlinkBind(replacement,500) && replacement->port==500);NetlinkUnref(replacement);NetlinkUnref(other);assert(!g_netlinkSockets && allocated.empty());
  puts("netlink endpoint ownership, queue pressure, readiness, signal and alias checks passed");
 }

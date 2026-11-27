@@ -146,12 +146,26 @@ int VfsOpenExecutableAt(const VfsPath& root,const VfsPath& start,const char* tex
     VfsRememberFileName(node,walk.value.parent,walk.value.leaf);
     *out=node;return 0;
 }
-int VfsStatAt(const VfsPath& root,const VfsPath& start,const char* text,VnodeStat* out,bool followFinal)
+uint64_t VfsPathMountId(const VfsPath& path)
+{
+    return path.attachment ? static_cast<const MountEntry*>(path.attachment)->publication : 0;
+}
+uint64_t VfsVnodeMountId(const Vnode* node)
+{
+    return node && node->mountOwner ? static_cast<const MountEntry*>(node->mountOwner)->publication : 0;
+}
+int VfsStatAtWithMountId(const VfsPath& root,const VfsPath& start,const char* text,
+                        VnodeStat* out,bool followFinal,uint64_t* mountId)
 {
     if(!out)return -22;
     *out={};FileMutationGuard lookup(false);VfsOwnedWalk walk;
     if(int error=VfsWalkAtLocked(root,start,text,walk,{followFinal}))return error;
+    if(mountId)*mountId=VfsPathMountId(walk.value.object);
     return VfsObjectStatLocked(walk.value.object.object,out);
+}
+int VfsStatAt(const VfsPath& root,const VfsPath& start,const char* text,VnodeStat* out,bool followFinal)
+{
+    return VfsStatAtWithMountId(root,start,text,out,followFinal,nullptr);
 }
 int VfsAccessAt(const VfsPath& root,const VfsPath& start,const char* text,uint8_t required,bool realIds,bool followFinal)
 {

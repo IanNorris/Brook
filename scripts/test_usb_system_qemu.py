@@ -311,13 +311,18 @@ class Guest:
                        "-device", "scsi-hd,bus=system-usb.0,drive=system"]
         else:
             storage = ["-device", "usb-storage,id=system-usb,bus=usb.0,port=2,drive=system,bootindex=1"]
+        display = "none"
+        gpu = [] if getattr(args, "no_gop", False) else ["-device", "VGA,vgamem_mb=64"]
+        if render_node := getattr(args, "render_node", None):
+            display = f"egl-headless,rendernode={render_node}"
+            gpu = ["-device", "virtio-vga-gl"]
         self.process = subprocess.Popen(
-            ["qemu-system-x86_64", "-machine", "q35,i8042=off", *acceleration, "-smp", "4", "-m", "4096",
-             "-nodefaults", "-no-reboot", "-display", "none", "-serial", f"file:{self.serial}", *trace,
+            [getattr(args, "qemu", "qemu-system-x86_64"), "-machine", "q35,i8042=off", *acceleration, "-smp", "4", "-m", "4096",
+             "-nodefaults", "-no-reboot", "-display", display, "-serial", f"file:{self.serial}", *trace,
              "-qmp", f"unix:{self.sock},server=on,wait=off",
              "-drive", f'if=pflash,format=raw,readonly=on,file={os.environ["OVMF_CODE"]}',
              "-drive", f"if=pflash,format=raw,file={variables}",
-             *([] if getattr(args, "no_gop", False) else ["-device", "VGA,vgamem_mb=64"]), "-device", "qemu-xhci,id=usb",
+             *gpu, "-device", "qemu-xhci,id=usb",
              "-drive", f"if=none,format=raw,id=other,file={fallback},readonly=on",
              "-device", "usb-storage,bus=usb.0,port=1,drive=other",
              "-drive", f"if=none,format=raw,id=system,file={system},cache=none,discard=unmap",

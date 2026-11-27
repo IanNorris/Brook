@@ -412,7 +412,7 @@ int64_t sys_lstat(uint64_t pathAddr, uint64_t statAddr, uint64_t,
     return do_lstat_internal(pathBuf, statAddr);
 }
 
-static int64_t FstatKernel(uint64_t fd,LinuxStat* st)
+static int64_t FstatKernel(uint64_t fd,LinuxStat* st,uint64_t* mountId=nullptr)
 {
 
     Process* proc = ProcessCurrent();
@@ -451,6 +451,7 @@ static int64_t FstatKernel(uint64_t fd,LinuxStat* st)
         VnodeStat vs{};
         if (VfsStat(vn, &vs) < 0) return -EBADF;
         FillStat(st, vs, vn);
+        if (mountId) *mountId = VfsVnodeMountId(vn);
         return 0;
     }
 
@@ -600,13 +601,14 @@ int64_t sys_fstat(uint64_t fd,uint64_t statAddr,uint64_t,uint64_t,uint64_t,uint6
     return CopyToUser(statAddr,&value,sizeof(value))?0:-EFAULT;
 }
 
-static int FillCurrentDirectoryStat(LinuxStat* result)
+static int FillCurrentDirectoryStat(LinuxStat* result,uint64_t* mountId=nullptr)
 {
     FsSnapshot fs{};
     int error = ProcessFsSnapshot(ProcessCurrent(), &fs);
     if (error) return error;
     VnodeStat metadata{};
     error = VfsPathStat(fs.cwd, &metadata);
+    if (mountId) *mountId = VfsPathMountId(fs.cwd);
     FsSnapshotRelease(&fs);
     if (error) return error;
     FillStat(result, metadata);
@@ -702,7 +704,14 @@ int64_t sys_statx(uint64_t dirfd, uint64_t pathAddr, uint64_t flags,
     // Filled in kernel memory; copyOut writes the user buffer once.
     linux_statx staged{};
     auto* stx = &staged;
-    auto copyOut = [&]() -> int64_t { return CopyToUser(bufAddr, &staged, sizeof(staged)) ? 0 : -EFAULT; };
+    uint64_t mountId = 0;
+    auto copyOut = [&]() -> int64_t {
+        if (mountId) {
+            stx->stx_mask |= 0x1000; // STATX_MNT_ID
+            stx->stx_mnt_id = mountId;
+        }
+        return CopyToUser(bufAddr, &staged, sizeof(staged)) ? 0 : -EFAULT;
+    };
 
     auto fillStatxFromLinuxStat = [&](const LinuxStat& st) {
         auto* raw = reinterpret_cast<uint8_t*>(stx);
@@ -733,8 +742,8 @@ int64_t sys_statx(uint64_t dirfd, uint64_t pathAddr, uint64_t flags,
         if (!(flags & AT_EMPTY_PATH)) return -ENOENT;
         LinuxStat st;
         int64_t ret = static_cast<int>(dirfd) == -100
-            ? FillCurrentDirectoryStat(&st)
-            : FstatKernel(dirfd,&st);
+            ? FillCurrentDirectoryStat(&st, &mountId)
+            : FstatKernel(dirfd, &st, &mountId);
         if (ret < 0) return ret;
         fillStatxFromLinuxStat(st);
         return copyOut();
@@ -746,9 +755,9 @@ int64_t sys_statx(uint64_t dirfd, uint64_t pathAddr, uint64_t flags,
     char resolved[512];
     if(!at.SyntheticName(path,resolved,sizeof(resolved))) {
         LinuxStat dst;
-        if(DrmStatFill(resolved,&dst)) {fillStatxFromLinuxStat(dst);return copyOut();}
+        if(DrmStatFill(resolved, &dst, !(flags & 0x100))) {fillStatxFromLinuxStat(dst);return copyOut();}
     }
-    int ret=VfsStatAt(at.fs.root,at.start(),path,&st,!(flags&0x100));
+    int ret=VfsStatAtWithMountId(at.fs.root, at.start(), path, &st, !(flags & 0x100), &mountId);
     if(ret)return ret==-1?-ENOENT:ret;
 
     // Use the same filesystem metadata as stat/fstatat. Inventing mode0644
