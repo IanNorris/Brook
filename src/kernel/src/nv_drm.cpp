@@ -253,7 +253,7 @@ int64_t NvDrmIoctl(NvDrmFile* f, uint64_t cmd, uint64_t arg) {
         self->wakeupTick = ApicTickCount() + 1; SchedulerBlockInterruptible(self);
         KMutexLock(&file->lock);
         return !HasPendingSignals(); };
-    if (nvdrm::IocType(cmd) == 'd' && nr == nvdrm::kDrmCommandBase + nvdrm::NV_EXEC &&
+    int64_t r;
     if (lockClass == nvdrm::IoctlLock::None) {
         // Syncobj table and fences are self-locked; never pump without the file lock.
         r = nvdrm::Ioctl(f->core, u, cmd, arg, false);
