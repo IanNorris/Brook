@@ -17,7 +17,18 @@ pick their displays through SDL before they touch Vulkan:
 - a 20 s watch thread logs every change of SDL's init mask, display count and
   error string;
 - optional GOT hooks on the main executable's SDL imports (see below);
-- an optional workaround that initialises SDL video for the app.
+- an optional workaround that initialises SDL video for the app;
+- a debug-utils messenger (when the app enables `VK_EXT_debug_utils`): Mesa
+  reports each `vk_error()` site with file and line to messengers, so an error
+  result such as `VK_ERROR_OUT_OF_HOST_MEMORY` can be traced to its source;
+- whether the app passes its own `VkAllocationCallbacks`.
+
+`brook_sdlspy.c` is a companion `LD_PRELOAD` library for what happens before
+the layer loads: the app's `SDL_Init`/`SDL_InitSubSystem`/hints (with caller),
+each distinct `getenv`/`secure_getenv` name and value, selected environment
+variables at start, and every NULL from the malloc family (size, errno,
+caller). It logs only in processes whose executable path contains
+`$BROOK_SDLSPY_EXE` (default `/bg3`) to `$BROOK_VKTRACE_DIR/sdlspy-<pid>.log`.
 
 The layer is diagnostic tooling only, not part of any image.
 
@@ -31,6 +42,12 @@ pins `dlsym`, `dlopen`, `pthread_create`, `pthread_detach` and
 nix-shell -p gcc vulkan-headers --run \
   'gcc -shared -fPIC -O2 -fvisibility=hidden -o libVkLayer_brook_vktrace.so brook_vktrace.c -ldl -lpthread'
 objdump -T libVkLayer_brook_vktrace.so | grep -o 'GLIBC_[0-9.]*' | sort -u   # expect nothing newer than 2.4
+```
+
+Build the spy the same way:
+
+```sh
+nix-shell -p gcc --run 'gcc -shared -fPIC -O2 -fvisibility=hidden -o libbrook_sdlspy.so brook_sdlspy.c -ldl -lpthread'
 ```
 
 ## Install (explicit layer in Steam's HOME)
@@ -54,6 +71,11 @@ bash /data/home/brook-kit/appl.sh 1086940 TAG \
   BROOK_VKTRACE_APP=Baldur BROOK_VKTRACE_SDLVIDEO=1
 ```
 
+Steam replaces `LD_PRELOAD` (it adds its overlay), so the spy goes in through
+the game's launch options with a wrapper, e.g. `/data/home/bg3spy %command%`
+where `bg3spy` appends the spy to `LD_PRELOAD` and `exec`s its arguments
+(set it with the desktop kit's `lo.py` while Steam is closed).
+
 ## Environment
 
 | Variable | Effect |
@@ -61,6 +83,8 @@ bash /data/home/brook-kit/appl.sh 1086940 TAG \
 | `BROOK_VKTRACE_DIR` | Directory for `vktrace-<pid>.log` (default `/tmp`, which is private to the container). |
 | `BROOK_VKTRACE_APP` | Substring of `VkApplicationInfo::pApplicationName`; the hooks and the video workaround apply only to matching apps (BG3: `Baldur`). Unset means every app. Plain logging is always on. |
 | `BROOK_VKTRACE_SDLHOOK` | Patch the executable's GOT/PLT slots for `SDL_Init`, `SDL_InitSubSystem`, `SDL_VideoInit`, `SDL_QuitSubSystem`, `SDL_SetHint`, `SDL_CreateWindow` and the display queries, logging arguments, results and the same-thread `SDL_GetError`. |
+| `BROOK_VKTRACE_NODEBUG` | Do not register the debug-utils messenger. |
+| `BROOK_SDLSPY_EXE` | Spy only: substring of the executable path to trace (default `/bg3`). |
 | `BROOK_VKTRACE_SDLVIDEO` | Workaround (test aid): if SDL video is not initialised at `vkCreateInstance`, call `SDL_InitSubSystem(SDL_INIT_VIDEO)` on the app's thread. Lets BG3 get past "no displays found" on Brook. |
 
 ## Findings it produced
