@@ -8,8 +8,9 @@ let
   launcher = pkgs.writeShellScript "brook-vulkan-run" ''
     case "''${BROOK_VULKAN_DRIVER:-nvk}" in
       nvk) icd=${icds}/nouveau_icd.x86_64.json ;;
+      virtio) icd=${icds}/virtio_icd.x86_64.json ;;
       lavapipe) icd=${icds}/lvp_icd.x86_64.json ;;
-      *) printf '%s\n' 'BROOK_VULKAN_DRIVER must be nvk or lavapipe' >&2; exit 64 ;;
+      *) printf '%s\n' 'BROOK_VULKAN_DRIVER must be nvk, virtio or lavapipe' >&2; exit 64 ;;
     esac
 
     export VK_DRIVER_FILES="$icd" VK_ICD_FILENAMES="$icd"

@@ -5306,6 +5306,22 @@ static int dmabuf_tiled_for(struct wl_client *client){
     if(!mode || !g_drm_intel || !getenv("BROOK_WAYLAND_GPU_SOCKET"))return 0;
     return mode==2 || (client && client==g_xwayland_client);
 }
+/* The RTX path intentionally advertises dev 0 to native clients, so NVK
+ * presents a CPU-readable linear GART buffer to the compositor. Xwayland
+ * needs the real device to initialise GBM and offer DRI3. The opt-in profile
+ * and the NVIDIA DMA-BUF importer must both be installed. */
+static uint64_t dmabuf_feedback_device(struct wl_client *client)
+{
+    if (g_drm_dev || !client || client != g_xwayland_client)
+        return g_drm_dev;
+    if (access("/etc/waylandd-nv-dmabuf", F_OK) != 0 ||
+        access("/nix/profile/share/brook/xwayland-nvk", R_OK) != 0)
+        return 0;
+    struct stat st;
+    if (stat("/dev/dri/renderD130", &st) != 0 || !S_ISCHR(st.st_mode))
+        return 0;
+    return st.st_rdev;
+}
 static void dmabuf_send_feedback(struct wl_resource *fb)
 {
     /* Format table: 16-byte entries { u32 format, u32 pad, u64 modifier }. */
@@ -5338,7 +5354,7 @@ static void dmabuf_send_feedback(struct wl_resource *fb)
     struct wl_array dev;
     wl_array_init(&dev);
     uint64_t *dp = wl_array_add(&dev, sizeof(uint64_t));
-    if (dp) *dp = g_drm_dev;
+    if (dp) *dp = dmabuf_feedback_device(wl_resource_get_client(fb));
     zwp_linux_dmabuf_feedback_v1_send_main_device(fb, &dev);
 
     /* One tranche targeting the same device, all formats in the table. */
