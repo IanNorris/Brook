@@ -74,12 +74,10 @@ static void *run_worker(void *arg) {
 }
 
 int main(int argc, char **argv) {
-    if (argc != 6) fail("usage");
+    if (argc != 4) fail("usage");
     workers = strtoul(argv[1], NULL, 10);
     iterations = strtoul(argv[2], NULL, 10);
     touch = atoi(argv[3]);
-    const uint64_t mutex_start = strtoull(argv[4], NULL, 16);
-    const uint64_t mutex_end = strtoull(argv[5], NULL, 16);
     if (!workers || workers > max_workers || !iterations) fail("arguments");
     file = open("/mmapdata/ASSET.PAK", O_RDONLY);
     struct stat st;
@@ -96,7 +94,7 @@ int main(int argc, char **argv) {
         work[i].slot = i;
         if (pthread_create(&threads[i], NULL, run_worker, &work[i])) fail("pthread_create");
     }
-    uint64_t samples = 0, mutex = 0, other = 0, unlisted = 0;
+    uint64_t samples = 0, blocked = 0, unlisted = 0;
     struct wait_site { char text[128]; uint64_t count; } waits[16] = {0};
     uint64_t began = now();
     pthread_barrier_wait(&start);
@@ -112,12 +110,8 @@ int main(int argc, char **argv) {
             if (count <= 0) continue;
             line[count] = 0;
             ++samples;
-            const char *site = strchr(line, ' ');
-            const uint64_t address = site ? strtoull(site + 1, NULL, 16) : 0;
-            if (strncmp(line, "kmutex", 6) == 0 || strstr(line, "KMutexLock") ||
-                (mutex_start <= address && address < mutex_end)) ++mutex;
-            else if (line[0] != '0') ++other;
             if (line[0] != '0') {
+                ++blocked;
                 unsigned j = 0;
                 while (j < sizeof(waits) / sizeof(*waits) && waits[j].count &&
                        strcmp(waits[j].text, line) != 0) ++j;
@@ -140,8 +134,8 @@ int main(int argc, char **argv) {
         }
     uint64_t ops = (uint64_t)workers * iterations;
     printf("MMAP_RESULT ops=%" PRIu64 " elapsed_ms=%" PRIu64 " ops_per_s=%" PRIu64
-           " wchan_samples=%" PRIu64 " mutex_samples=%" PRIu64 " other_wait_samples=%" PRIu64 "\n",
-           ops, elapsed / 1000000, ops * 1000000000 / elapsed, samples, mutex, other);
+           " wchan_samples=%" PRIu64 " blocked_samples=%" PRIu64 "\n",
+           ops, elapsed / 1000000, ops * 1000000000 / elapsed, samples, blocked);
     printf("MMAP_PHASE mean_ns_map=%" PRIu64 " mean_ns_touch=%" PRIu64 " mean_ns_unmap=%" PRIu64
            " map_ge_1ms=%" PRIu64 " touch_ge_1ms=%" PRIu64 " unmap_ge_1ms=%" PRIu64 "\n",
            total_ns[0] / ops, total_ns[1] / ops, total_ns[2] / ops, slow[0], slow[1], slow[2]);

@@ -5,6 +5,7 @@ import argparse
 import os
 from pathlib import Path
 import shutil
+import struct
 import subprocess
 import sys
 import time
@@ -14,6 +15,53 @@ ROOT = Path(__file__).resolve().parents[1]
 
 def run(*args, **kwargs):
     subprocess.run(args, check=True, **kwargs)
+
+
+def count_mutex_waits(kernel, lines):
+    """Translate sampled PCs using the running ELF, even with a stale embedded map."""
+    image = kernel.read_bytes()
+    header = struct.unpack_from("<16sHHIQQQIHHHHHH", image)
+    if header[0][:6] != b"\x7fELF\x02\x01":
+        raise ValueError("Expected the little-endian ELF64 guest kernel")
+    segments = [struct.unpack_from("<IIQQQQQQ", image, header[5] + n * header[9])
+                for n in range(header[10])]
+
+    def offset(address):
+        return next(start + address - base for kind, _, start, base, _, size, _, _ in segments
+                    if kind == 1 and base <= address < base + size)
+
+    symbols = {}
+    for line in subprocess.check_output(["nm", "-S", kernel], text=True).splitlines():
+        parts = line.split()
+        if len(parts) == 4:
+            symbols[parts[3]] = (int(parts[0], 16), int(parts[1], 16))
+
+    lock, lock_size = symbols["_ZN5brook10KMutexLockEPNS_6KMutexE"]
+    table, table_size = symbols["_ZN5brook15g_ksymAddrTableE"]
+    kernel_map = {}
+    for entry in range(offset(table), offset(table) + table_size, 16):
+        address, name_address = struct.unpack_from("<QQ", image, entry)
+        start = offset(name_address)
+        # ProcWaitShortSymbol strips the argument list before adding +0x...
+        name = image[start:image.index(0, start)].decode().split("(", 1)[0]
+        kernel_map.setdefault(name, []).append(address)
+
+    mutex_samples = 0
+    for line in lines:
+        if not line.startswith("MMAP_WAIT samples="):
+            continue
+        count, _, wait = line.removeprefix("MMAP_WAIT samples=").partition(" site=")
+        label = wait.partition(" ")[2]
+        name, _, displacement = label.partition("+0x")
+        if label.startswith("0x"):
+            addresses = [int(label, 16)]
+        elif displacement:
+            addresses = [base + int(displacement, 16) for base in kernel_map.get(name, [])]
+        else:
+            addresses = []
+        if len(addresses) == 1 and lock <= addresses[0] < lock + lock_size:
+            mutex_samples += int(count)
+    return mutex_samples
 
 
 def main():
@@ -37,10 +85,6 @@ def main():
     run(os.environ["MUSL_CC"], "-static", "-std=c11", "-Wall", "-Wextra", "-Werror", "-O2", "-pthread",
         ROOT / "src/tests/test_file_mmap_guest/main.c", "-o", guest)
     kernel = args.build / "kernel/BROOK.elf"
-    symbols = subprocess.check_output(["nm", "-S", kernel], text=True)
-    address, size, _, _ = next(line.split() for line in symbols.splitlines()
-                              if line.endswith(" _ZN5brook10KMutexLockEPNS_6KMutexE"))
-    mutex_end = int(address, 16) + int(size, 16)
     probe = output / "probe"
     drivers = ["--driver", "xhci"] if args.transport == "usb" else []
     run(sys.executable, ROOT / "scripts/make_uefi_probe.py", "--build", args.build,
@@ -52,7 +96,7 @@ def main():
     startup = output / "INIT.RC"
     startup.write_text("set wm\nset vfb none\nsched eevdf\nkconsole\n"
                        f"run --console --uid 1000 /boot/MMAPQA.ELF "
-                       f"{args.threads} {args.iterations} {int(not args.no_touch)} {address} {mutex_end:x}\n")
+                       f"{args.threads} {args.iterations} {int(not args.no_touch)}\n")
     for path, name in ((marker, "ETC/volatile-desktop"), (startup, "BOOT/INIT.RC"),
                        (guest, "BOOT/MMAPQA.ELF")):
         run("mcopy", "-o", "-i", initrd, path, f"::{name}")
@@ -107,6 +151,7 @@ def main():
                         raise RuntimeError(f"{failure}; see {serial}")
                     if "MMAP_QEMU_PASS" in lines:
                         print("\n".join(line for line in lines if line.startswith("MMAP_")))
+                        print(f"MMAP_CONTENTION mutex_samples={count_mutex_waits(kernel, lines)}")
                         return
                 time.sleep(.1)
             raise RuntimeError(f"Mapping benchmark did not complete; see {serial}")
