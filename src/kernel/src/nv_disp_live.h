@@ -8,6 +8,8 @@ namespace brook {
 bool NvDispHandle(const char* command);
 // The nv-aux lock (debug_hardware.cpp): serialises nv-disp with nv-aux and dp-idle.
 SpinLock* NvAuxSharedLock();
+// Called with the nv-aux lock held. Checks the layout for both display heads.
+bool NvDispBar1PoolFits(uint64_t bar1);
 // D2: with /etc/nv-display = "1\n", bring head-0 flips up at desktop start and let the
 // compositor present into them (falls back to the GOP framebuffer on any failure).
 void NvDisplayDesktopStart();

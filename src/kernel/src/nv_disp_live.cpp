@@ -1,3 +1,4 @@
+#include "nv_bar1_pool.h"
 // RTX 2080 display step 3: the gated live path for nv_disp_runner.h.
 // `bridge hardware nv-disp plan|preflight|noop|flip|continue|abort|status`.
 // Off by default: nothing here runs at boot, and the only GPU accesses are
@@ -75,7 +76,12 @@ struct LiveBackend{
     uint64_t bar0=0,bar1=0,bar1Size=0;bool ok=false,toSerial=false;
     PinnedRegs regs{};PinnedVram vramTop{};PageCache vram{};
     // The top 1 MiB of the aperture (instmem, pushbuffers, sync page) is pinned.
-    volatile uint32_t* VramMap(uint64_t a){return a+(1ull<<20)>=bar1Size?vramTop.Map(bar1+a):vram.Map(bar1+a);}
+    volatile uint32_t* VramMap(uint64_t a){
+#ifdef BROOK_NV_GSP
+        if (VmmNvBar1WriteCombining(bar1) && nvbar1::OverlapsWc(a, 4)) return nullptr;
+#endif
+        return a+(1ull<<20)>=bar1Size?vramTop.Map(bar1+a):vram.Map(bar1+a);
+    }
     uint32_t rd(uint32_t a){volatile uint32_t* p=regs.Map(bar0+a);return p?*p:0xffffffffu;}
     // 27 Nov NVK head freeze: a BAR1 flush (0x070000) is preceded by a BAR1 read of the last
     // BAR1-written word, so every plan/flipper kick that flushes is ordered behind its ring writes
@@ -87,6 +93,9 @@ struct LiveBackend{
     void vwr(uint64_t a,uint32_t v){if(a+4>bar1Size)return;volatile uint32_t* p=VramMap(a);if(p){*p=v;lastVwr=a;}}
     void fill(uint64_t v,uint32_t bytes,uint32_t pitch,uint32_t colour,uint32_t marker,uint32_t lines){
         if(v+bytes>bar1Size||!pitch)return;
+#ifdef BROOK_NV_GSP
+        if (VmmNvBar1WriteCombining(bar1) && nvbar1::OverlapsWc(v, bytes)) return;
+#endif
         const uint64_t markerEnd=uint64_t(lines)*pitch;
         for(uint64_t off=0;off<bytes;off+=4096){
             volatile uint32_t* p=vram.Map(bar1+v+off);if(!p)return;
@@ -186,6 +195,11 @@ bool Configure(){
     // GOP window-0 state (ASSY) sizes the surfaces; the preflight then checks it all.
     const uint32_t wsize=g_backend.rd(0x690224),params=g_backend.rd(0x69022c),planar=g_backend.rd(0x690230);
     g_runner.base=nvdisp::GopFlipConfig(wsize&0xffff,wsize>>16,(planar&0x1fff)<<6,params&0xff,size);
+#ifdef BROOK_NV_GSP
+    if (VmmNvBar1WriteCombining(bar1) &&
+        !nvbar1::DisplayFits(g_runner.base.surf[0].pitch, g_runner.base.surf[0].height,
+                             g_runner.base.surf[0].vram, g_runner.base.instVram, size)) return false;
+#endif
     g_runner.b=&g_backend;g_configured=true;
     KPrintf("nv-disp: bar0 %lx bar1 %lx (%lu MiB) gop %ux%u pitch %u fmt %x\n",
         (unsigned long)bar0,(unsigned long)bar1,(unsigned long)(size>>20),wsize&0xffff,wsize>>16,(planar&0x1fff)<<6,params&0xff);
@@ -269,7 +283,10 @@ uint64_t PresentNowNs(){return TscClockAvailable()?TscClockReadNs():ApicTickCoun
 // (the GOP framebuffer setup), else uncached.
 uint32_t* MapBar1Surface(uint64_t vram,uint64_t bytes){
     const uint64_t pages=(bytes+4095)/4096,phys=g_backend.bar1+vram;
-    if(vram+bytes>g_backend.bar1Size)return nullptr;
+    if (vram > g_backend.bar1Size || bytes > g_backend.bar1Size - vram) return nullptr;
+#ifdef BROOK_NV_GSP
+    if (VmmNvBar1WriteCombining(g_backend.bar1) && nvbar1::OverlapsWc(vram, bytes)) return nullptr;
+#endif
     const uint64_t cache=VmmFramebufferWriteCombining()?VMM_LEAF_PAT:(VMM_CACHE_DISABLE|VMM_WRITE_THRU);
     const VirtualAddress va=VmmAllocPages(pages,VMM_WRITABLE|VMM_NO_EXEC,MemTag::Device,KernelPid);
     if(!va)return nullptr;
@@ -969,6 +986,13 @@ bool NvGlassReadFront(uint32_t* pixels,uint32_t width,uint32_t height,uint64_t* 
     }();
     SpinLockRelease(lock);
     return copied;
+}
+
+bool NvDispBar1PoolFits(uint64_t bar1) {
+    const auto& config = g_runner.base;
+    return g_configured && g_backend.bar1 == bar1 &&
+           nvbar1::DisplayFits(config.surf[0].pitch, config.surf[0].height,
+                               config.surf[0].vram, config.instVram, g_backend.bar1Size);
 }
 
 bool NvDispHandle(const char* command){

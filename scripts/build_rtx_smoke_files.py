@@ -79,7 +79,7 @@ ETC_ALLOWED = {*MARKERS, 'i219-attach', 'i219-reset', 'i219-poll', 'hardware-pay
                # --session desktop only
                'live-store', 'usb-system', 'usb-system-no-fsck', 'usb-system-force-fsck', 'ext2-writeback-mib', 'ext2-stream-io', 'usb-profile-plan.pub', 'usb-system-trim', 'usb-bot-legacy', 'usb-bot-pipeline', 'usb-uas', 'usb-uas-fixture', 'volatile-desktop', 'hardware-bulk', 'usb-audio-mixer', 'dp-idle-seconds', 'nv-display', 'chromium-alsa-device', 'steam-vk-icd',
                # --nv-gsp (GSP-RM M1 bridge verbs) and its firmware record
-               'nv-gsp', 'nv-gsp-firmware', 'nv-gsp-no-autostart', 'nv-drm', 'nv-gsp-registry', 'nv-gsp-no-scrubber', 'usb-system-no-mount', 'nv-gsp-swgen0-ack', 'nv-gsp-primary', 'nv-gsp-no-ce-present', 'nv-gsp-headless-p4', 'nv-gsp-no-bar1-identity', 'nv-drm-vas-invalidate',
+               'nv-gsp', 'nv-gsp-firmware', 'nv-gsp-no-autostart', 'nv-drm', 'nv-drm-bar1-vram', 'nv-gsp-registry', 'nv-gsp-no-scrubber', 'usb-system-no-mount', 'nv-gsp-swgen0-ack', 'nv-gsp-primary', 'nv-gsp-no-ce-present', 'nv-gsp-headless-p4', 'nv-gsp-no-bar1-identity', 'nv-drm-vas-invalidate',
                # waylandd renderD130 dmabuf import (work/nv-dmabuf)
                'waylandd-nv-dmabuf',
                # opt-in Xwayland input tracing (waylandd key delivery, brook-xwm X routing)
@@ -420,6 +420,8 @@ def desktop_payload(args, initrd):
             fat_write(initrd, 'ETC/nv-gsp-no-autostart', b'1\n')
         if args.nv_drm:  # M5: /dev/dri/renderD130 (nouveau uAPI for Mesa NVK) once GSP-RM is up
             fat_write(initrd, 'ETC/nv-drm', b'1\n')
+        if getattr(args, 'nv_drm_bar1_vram', False):
+            fat_write(initrd, 'ETC/nv-drm-bar1-vram', b'1\n')
         if args.nv_gsp_no_bar1_identity:  # A/B: keep-display P4 without the BAR1 identity map
             fat_write(initrd, 'ETC/nv-gsp-no-bar1-identity', b'1\n')
         if getattr(args, 'waylandd_nv_dmabuf', False):  # waylandd imports NVK dmabufs on renderD130
@@ -840,6 +842,8 @@ def main():
     p.add_argument('--nv-drm', action='store_true',
                    help='with --nv-gsp: /etc/nv-drm (M5: /dev/dri/renderD130, the nouveau uAPI subset for Mesa NVK, '
                         'published once GSP-RM is up)')
+    p.add_argument('--nv-drm-bar1-vram', action='store_true',
+                   help='opt in to strict CPU-visible local VRAM through the TU104 BAR1 identity map')
     p.add_argument('--nv-gsp-no-autostart', action='store_true',
                    help='with --nv-gsp: /etc/nv-gsp-no-autostart (no GSP-RM / CE present at boot; verbs only)')
     p.add_argument('--nv-gsp-firmware', type=Path, metavar='NIX_OUT',
@@ -850,6 +854,10 @@ def main():
     args = p.parse_args()
     if args.nv_glass_no_blur and not args.nv_glass:
         p.error('--nv-glass-no-blur requires --nv-glass')
+    if args.nv_drm_bar1_vram and (
+            not (args.session == 'desktop' and args.nv_display and args.nv_gsp and args.nv_drm)
+            or args.nv_gsp_no_autostart or args.nv_gsp_no_bar1_identity or args.nv_gsp_headless_p4):
+        p.error('--nv-drm-bar1-vram requires desktop NV display, GSP autostart, renderD130 and BAR1 identity')
     if args.nv_glass != bool(args.nv_glass_icd):
         p.error('--nv-glass and --nv-glass-icd must be used together')
     if args.nv_glass:

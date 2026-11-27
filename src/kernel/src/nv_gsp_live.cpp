@@ -53,6 +53,7 @@
 #include "kprintf.h"
 #include "tsc_clock.h"
 #include "apic.h"
+#include "nv_bar1_pool.h"
 #include "string.h"
 #include "vfs.h"
 #include "../../shared/update/payload.h"
@@ -607,6 +608,10 @@ RmFiniResult RmUnload(uint64_t budget_us);   // P4 section below
 struct FiniCtx { Front f; uint8_t* unload = nullptr; uint8_t* img = nullptr; uint32_t ubytes = 0, pages = 0; bool ready = false; };
 FiniCtx g_fc;
 bool g_bar1Mapped = false;
+// Published once per boot after BAR1 and display admission. Manual BAR1
+// reprogramming and RM fini are disabled for that boot.
+uint64_t g_visibleBar1 = 0;
+uint64_t EnableVisibleBar1();
 bool FiniReady(Out* o) {
     if (g_fc.ready) return true;
     Front f; uint8_t* unload = nullptr;
@@ -641,6 +646,9 @@ FiniOutcome FiniCore(uint64_t rm_budget_us) {
 }
 void Fini() {
     Out o; o.raw("{\"nv_gsp\":\"fini\"");
+    if (__atomic_load_n(&g_visibleBar1, __ATOMIC_ACQUIRE)) {
+        o.ks("refused", "BAR1 is owned by renderD130 for this boot"); o.send(); return;
+    }
     if (g_finiDone) { o.ks("refused", "already ran this boot (no retry)"); o.send(); return; }
     if (!FiniReady(&o)) { o.send(); return; }
     const Front& f = g_fc.f;
@@ -777,7 +785,7 @@ StaticInfo g_static;
 uint8_t g_staticRaw[kStaticInfoBytes];
 bool g_staticValid = false;
 Bar1Map g_bar1;
-constexpr uint64_t kBar1Bytes = 256ull << 20;   // TU104 BAR1 without ReBAR (design §3.3); checked against the boot map
+constexpr uint64_t kBar1Bytes = nvbar1::kApertureBytes;   // TU104 BAR1 without ReBAR (design §3.3); checked against the boot map
 void StaticJson(Out& o, const StaticInfo& s) {
     o.k("static"); o.raw("{");
     char u[42]; FormatUuid(s.uuid, u);
@@ -1003,7 +1011,9 @@ void Bar1Verb(int mode, uint8_t shift) {
         if (g_bar1Mapped) { o.ks("refused", "already mapped"); }
         else { SpinLockAcquire(lock); (void)Bar1MapLocked(shift); SpinLockRelease(lock); }
     } else if (mode == 2) {
-        if (!g_bar1Mapped) o.ks("refused", "not mapped");
+        if (__atomic_load_n(&g_visibleBar1, __ATOMIC_ACQUIRE))
+            o.ks("refused", "BAR1 is owned by renderD130 for this boot");
+        else if (!g_bar1Mapped) o.ks("refused", "not mapped");
         else { SpinLockAcquire(lock); const bool ok = UnmapBar1Identity(g_bus, *c, g_bar1); SpinLockRelease(lock);
                g_bar1Mapped = false; o.kb("unmapped", ok); }
     }
@@ -1482,7 +1492,6 @@ void AutostartRun(bool display) {
         const uint32_t boot0 = g_bus.rd32(0);
         d.chipset = uint16_t((boot0 >> 20) & 0x1ff); d.revision = uint8_t(boot0 & 0xff); d.pci_device = 0x1e87;
         d.vram_bytes = g_static.fb_length; d.vram_user = g_static.usable_hi > g_static.usable_lo ? g_static.usable_hi - g_static.usable_lo : 0;
-        d.bar1_bytes = kBar1Bytes;
         // GR geometry from RM, as nouveau r570 does (GPU_GET_FERMI_GPC_INFO / _TPC_INFO on the internal
         // subdevice): GRAPH_UNITS = gpcs | tpcs << 8. 27 Nov: we hard-coded 46 "TPCs"; the RTX 2080 has
         // 46 SMs = 23 TPCs, and NVK sizes SLM and per-TPC state from this.
@@ -1516,7 +1525,20 @@ void AutostartRun(bool display) {
         d.nclasses = 5;
         const char chip[] = "TU104", name[] = "NVIDIA GeForce RTX 2080";
         __builtin_memcpy(d.chip, chip, sizeof(chip)); __builtin_memcpy(d.name, name, sizeof(name));
-        d.bar1_bytes = 0;   // no CPU-visible VRAM window yet (BAR1 is the 256 MiB identity map): VRAM|MAPPABLE -> GART
+        d.legacy_mappable_gart = !PathExists("/etc/nv-drm-bar1-vram");
+        if (!d.legacy_mappable_gart) {
+            // Exclude concurrent debug verbs while qualifying the live BAR.
+            bool locked = false;
+            for (int i = 0; i < 50 && !(locked = !__atomic_exchange_n(&g_busy, 1u, __ATOMIC_ACQUIRE)); ++i)
+                SchedulerSleepMs(10);
+            if (locked) {
+                d.bar1_bytes = EnableVisibleBar1();
+                __atomic_store_n(&g_busy, 0u, __ATOMIC_RELEASE);
+            }
+        }
+        KPrintf("nv-drm: BAR1 host-visible %lu MiB, VRAM|MAPPABLE policy %s\n",
+                (unsigned long)(d.bar1_bytes >> 20),
+                d.legacy_mappable_gart ? "legacy GART compatibility" : "strict VRAM");
         NvDrmPublish(d, &g_nvdBackend);
     }
     KPrintf("nv-gsp: autostart %s (p4 %lu us, ce %lu us)\n", g_autostart.status, (unsigned long)g_autostart.p4_us,
@@ -2022,6 +2044,108 @@ bool NvdMmuInvalidate(const ChipOps& c, uint64_t pdb) {
 }
 void NvdMarkDead(uint32_t chid) { if (chid >= nvd::kChidFirst && chid < nvd::kChidFirst + nvd::kChidCount) nvd::g_dead[chid] = true; }
 
+nvdrm::VramHeap g_visibleHeap;
+IrqSpinLock g_visibleLock{};
+struct VisibleBo {
+    uint64_t vram, bytes;
+    MappingBacking* life;
+};
+VisibleBo* g_visibleBos[nvbar1::kBytes / nvdrm::VramHeap::kGranule]{};
+
+bool VisibleSlot(uint64_t vram) {
+    return nvbar1::Contains(vram) && !(vram & (nvdrm::VramHeap::kGranule - 1));
+}
+VisibleBo*& VisibleAt(uint64_t vram) {
+    return g_visibleBos[(vram - nvbar1::kPoolBegin) / nvdrm::VramHeap::kGranule];
+}
+volatile uint32_t* VisibleAlias(uint64_t bar1, uint64_t offset) {
+    return reinterpret_cast<volatile uint32_t*>(PhysToVirt(PhysicalAddress(bar1 + offset)).raw());
+}
+void DrainBar1(uint64_t bar1) {
+    __asm__ volatile("sfence" ::: "memory");
+    // A non-posted read of this BAR follows the CPU's posted writes. The drain
+    // word has its own reserved space and never races with userspace.
+    (void)*VisibleAlias(bar1, nvbar1::kPoolEnd);
+}
+uint64_t EnableVisibleBar1() {
+#if defined(BROOK_NV_DISPLAY)
+    if (!VmmNvBar1WriteCombining(g_bar1Phys)) {
+        KPrintf("nv-drm: BAR1 unavailable: CPU WC aliases not qualified\n");
+        return 0;
+    }
+    SpinLock* lock = NvAuxSharedLock();
+    SpinLockAcquire(lock);
+    const bool layout = NvDispBar1PoolFits(g_bar1Phys);
+    const bool identity = g_bar1Mapped && g_bar1.ok() && g_bar1.invalidated &&
+                          g_bar1.probes == 3 && g_bar1.probes_equal == 3;
+    const bool client = VramRangeIsClient(g_static, nvbar1::kPoolBegin, nvbar1::kWcEnd);
+    bool proven = false;
+    if (layout && identity && client) {
+        auto* word = VisibleAlias(g_bar1Phys, nvbar1::kPoolEnd);
+        const uint32_t old = DispPraminRd(nvbar1::kPoolEnd);
+        if (*word == old) {
+            *word = ~old;
+            DrainBar1(g_bar1Phys);
+            proven = DispPraminRd(nvbar1::kPoolEnd) == ~old;
+            *word = old;
+            DrainBar1(g_bar1Phys);
+            proven = proven && DispPraminRd(nvbar1::kPoolEnd) == old;
+        }
+        if (proven) {
+            g_visibleHeap.Init(nvbar1::kPoolBegin, nvbar1::kPoolEnd);
+            __atomic_store_n(&g_visibleBar1, g_bar1Phys, __ATOMIC_RELEASE);
+        }
+    }
+    SpinLockRelease(lock);
+    KPrintf("nv-drm: BAR1 admission layout=%d identity=%d client=%d write_read=%d\n",
+            layout, identity, client, proven);
+    if (proven) return nvbar1::kBytes;
+#endif
+    return 0;
+}
+void ReleaseVisibleBo(void* object) {
+    auto* bo = static_cast<VisibleBo*>(object);
+    const auto flags = IrqSpinLockAcquire(&g_visibleLock);
+    VisibleAt(bo->vram) = nullptr;
+    (void)g_visibleHeap.Release(bo->vram, bo->bytes);
+    IrqSpinLockRelease(&g_visibleLock, flags);
+    kfree(bo);
+}
+bool NvdVramAllocVisible(void*, uint64_t bytes, uint64_t align, uint64_t* pa) {
+    const uint64_t bar1 = __atomic_load_n(&g_visibleBar1, __ATOMIC_ACQUIRE);
+    if (!bar1 || bytes > nvbar1::kBytes || align > nvbar1::kApertureBytes) return false;
+    auto* bo = static_cast<VisibleBo*>(kmalloc(sizeof(VisibleBo)));
+    if (!bo) return false;
+    const auto flags = IrqSpinLockAcquire(&g_visibleLock);
+    const bool allocated = g_visibleHeap.Alloc(bytes, align, pa);
+    IrqSpinLockRelease(&g_visibleLock, flags);
+    if (!allocated) { kfree(bo); return false; }
+    *bo = {*pa, bytes, nullptr};
+    auto* life = MappingBackingCreate(bo, ReleaseVisibleBo);
+    if (!life) { ReleaseVisibleBo(bo); return false; }
+    bo->life = life;
+    // Clear the entire allocation before publishing it to a different client.
+    auto* cpu = VisibleAlias(bar1, *pa);
+    const uint64_t clear = (bytes + nvdrm::VramHeap::kGranule - 1) & ~(nvdrm::VramHeap::kGranule - 1);
+    constexpr uint64_t wordsPerPage = 4096 / sizeof(*cpu);
+    // The old VMA's translations have been retired before the extent can
+    // return to the allocator. Complete any posted BAR traffic before zeroing.
+    DrainBar1(bar1);
+    for (uint64_t i = 0; i < clear / sizeof(*cpu); i += wordsPerPage) {
+        // Bound IRQ latency and drain each slice on the CPU that wrote it,
+        // before the allocator can be preempted and resume on another CPU.
+        uint64_t irq;
+        __asm__ volatile("pushfq; popq %0; cli" : "=r"(irq) :: "memory");
+        for (uint64_t j = 0; j < wordsPerPage; ++j) cpu[i + j] = 0;
+        DrainBar1(bar1);
+        if (irq & (1u << 9)) __asm__ volatile("sti" ::: "memory");
+    }
+    const auto publish = IrqSpinLockAcquire(&g_visibleLock);
+    VisibleAt(*pa) = bo;
+    IrqSpinLockRelease(&g_visibleLock, publish);
+    return true;
+}
+
 bool NvdVramAlloc(void*, uint64_t bytes, uint64_t align, uint64_t* pa) {
     if (!nvd::g_heapInit) {
         if (g_static.usable_hi <= nvd::kHeapLo) return false;
@@ -2031,7 +2155,14 @@ bool NvdVramAlloc(void*, uint64_t bytes, uint64_t align, uint64_t* pa) {
     }
     return nvd::g_heap.Alloc(bytes, align, pa);
 }
-void NvdVramFree(void*, uint64_t pa, uint64_t bytes) { (void)nvd::g_heap.Release(pa, bytes); }
+void NvdVramFree(void*, uint64_t pa, uint64_t bytes) {
+    if (!VisibleSlot(pa)) { (void)nvd::g_heap.Release(pa, bytes); return; }
+    const auto flags = IrqSpinLockAcquire(&g_visibleLock);
+    auto* bo = VisibleAt(pa);
+    MappingBacking* life = bo && bo->bytes == bytes ? bo->life : nullptr;
+    IrqSpinLockRelease(&g_visibleLock, flags);
+    MappingBackingUnref(life);
+}
 void NvdSysRelease(void* object) {
     auto* p = static_cast<NvDrmSysPages*>(object);
     for (uint64_t o = 0; o < p->bytes; o += 4096) PmmFreePage(PhysicalAddress(p->phys + o));
@@ -2239,6 +2370,8 @@ bool NvdChanSubmit(void*, uint32_t chan, const uint64_t* va, const uint32_t* dw,
         g[ch.gp * 2] = uint32_t(kva); g[ch.gp * 2 + 1] = uint32_t(kva >> 32) | (6u << 10);
         ch.gp = (ch.gp + 1) % 512;
         FlushRange(ch.gpfifo.cpu, 0x1000); FlushRange(ch.kpush.cpu, 0x1000);
+        const uint64_t bar1 = __atomic_load_n(&g_visibleBar1, __ATOMIC_ACQUIRE);
+        if (bar1) DrainBar1(bar1);
         vio.wr32(ch.s.userd + h::USERD_GP_PUT, ch.gp);
         (void)vio.rd32(ch.s.userd + h::USERD_GP_PUT);   // read back before the doorbell (posted-write ordering, 27 Nov)
         g_bus.wr32(c->usermode + h::kDoorbell, ch.token);
@@ -2256,7 +2389,7 @@ bool NvdChanError(void*, uint32_t chan) {
 }
 const nvdrm::Backend g_nvdBackend{nullptr, NvdVramAlloc, NvdVramFree, NvdSysAlloc, NvdSysFree, NvdVasCreate, NvdVasDestroy,
                                   NvdVasMap, NvdVasUnmap, NvdVasFlush, NvdChanCreate, NvdChanDestroy, NvdChanSubmit,
-                                  NvdChanCompleted, NvdChanError, false};
+                                  NvdChanCompleted, NvdChanError, NvdVramAllocVisible};
 
 // `nv-gsp gr clear vas2 [1|2]` (27 Nov NVK Xid 44 A/B): NVK's kernel path without NVK. One VAS
 // from NvdVasCreate, N GR channels from NvdChanCreate (1 or 2, default 2; as nv-drm makes them
@@ -2340,6 +2473,32 @@ out:
     o.send();
 }
 }  // namespace
+
+bool NvGspMapVisibleVram(uint64_t vram, uint64_t size, uint64_t offset,
+                        uint64_t* physical, MappingBacking** life) {
+    const uint64_t bar1 = __atomic_load_n(&g_visibleBar1, __ATOMIC_ACQUIRE);
+    if (!bar1 || !VisibleSlot(vram) || (offset & 4095)) return false;
+    const auto flags = IrqSpinLockAcquire(&g_visibleLock);
+    const auto* bo = VisibleAt(vram);
+    const bool ok = bo && bo->bytes == size && offset < size;
+    if (ok) {
+        *physical = bar1 + vram + offset;
+        *life = bo->life;
+        MappingBackingRef(*life);
+    }
+    IrqSpinLockRelease(&g_visibleLock, flags);
+    return ok;
+}
+
+bool NvGspFlushVisibleVram() {
+    const uint64_t bar1 = __atomic_load_n(&g_visibleBar1, __ATOMIC_ACQUIRE);
+    if (!bar1) return true;
+    // An application may update coherent mapped memory on another CPU, then
+    // submit from here. Drain every CPU before this EXEC can reach the poller.
+    if (!ApicMemoryBarrierAllCpus()) return false;
+    DrainBar1(bar1);
+    return true;
+}
 
 bool NvGspHandle(const char* command) {
     constexpr char prefix[] = "bridge hardware nv-gsp ";

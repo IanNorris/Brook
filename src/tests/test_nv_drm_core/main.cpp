@@ -1,3 +1,4 @@
+#include "../../kernel/src/nv_bar1_pool.h"
 // M5.1: the nouveau uAPI core (nv_drm_core.h) driven through the sequence Mesa NVK 26.0.6 runs
 // when it creates a physical device (winsys/nouveau_device.c, nouveau_context.c,
 // vulkan/runtime/vk_drm_syncobj.c), with user pointers as host addresses.
@@ -84,19 +85,23 @@ static void TestVramHeap() {
 // ---- M5.2 against a fake backend that records PTEs --------------------------------------
 struct Pte { Aper aper; uint64_t pa; uint8_t kind; bool sparse; };
 struct Fake {
-    VramHeap vram;
+    VramHeap vram, visible;
     std::map<uint64_t, uint64_t> sys;   // cookie -> bytes
     uint64_t next_cookie = 0x1000;
     std::map<uint32_t, std::map<uint64_t, Pte>> vas;   // vas -> page va -> pte
     uint32_t next_vas = 1, flushes = 0, destroyed = 0;
     struct Chan { uint32_t vas, engine; std::vector<std::pair<uint32_t, std::vector<uint64_t>>> subs; uint32_t completed = 0; bool error = false; bool full = false; };
     std::map<uint32_t, Chan> chans; uint32_t next_chan = 100, chans_destroyed = 0;
-    uint64_t vram_used() const { return vram.Used(); }
+    uint64_t vram_used() const { return vram.Used() + visible.Used(); }
 };
 static Fake g_fake;
 static const Backend kFakeBe{&g_fake,
     [](void* c, uint64_t bytes, uint64_t align, uint64_t* pa) { return static_cast<Fake*>(c)->vram.Alloc(bytes, align, pa); },
-    [](void* c, uint64_t pa, uint64_t bytes) { assert(static_cast<Fake*>(c)->vram.Release(pa, bytes)); },
+    [](void* c, uint64_t pa, uint64_t bytes) {
+        auto* f = static_cast<Fake*>(c);
+        auto& heap = brook::nvbar1::Contains(pa) ? f->visible : f->vram;
+        assert(heap.Release(pa, bytes));
+    },
     [](void* c, uint64_t bytes, uint64_t* cookie) { auto* f = static_cast<Fake*>(c); *cookie = f->next_cookie; f->next_cookie += 0x1000; f->sys[*cookie] = bytes; return true; },
     [](void* c, uint64_t cookie) { assert(static_cast<Fake*>(c)->sys.erase(cookie) == 1); },
     [](void* c, uint64_t, uint64_t, uint32_t* v) { auto* f = static_cast<Fake*>(c); *v = f->next_vas++; f->vas[*v]; return true; },
@@ -118,7 +123,9 @@ static const Backend kFakeBe{&g_fake,
         x.subs.push_back({seq, v}); return true; },
     [](void* c, uint32_t ch) { return static_cast<Fake*>(c)->chans.at(ch).completed; },
     [](void* c, uint32_t ch) { return static_cast<Fake*>(c)->chans.at(ch).error; },
-    true};
+    [](void* c, uint64_t bytes, uint64_t align, uint64_t* pa) {
+        return static_cast<Fake*>(c)->visible.Alloc(bytes, align, pa);
+    }};
 
 static uint32_t NewBo(File& f, uint64_t size, uint32_t domain, uint8_t kind = 0, GemNew* out = nullptr) {
     GemNew n{}; n.info.size = size; n.info.domain = domain; n.info.tile_flags = uint32_t(kind) << 8;
@@ -137,6 +144,7 @@ static BindOp Sparse(uint64_t va, uint64_t range) { return BindOp{VM_BIND_OP_MAP
 
 static void TestMemory(const DeviceInfo& dev) {
     g_fake.vram.Init(0x140000000ull, 0x140000000ull + (8ull << 20));   // 8 MiB of VRAM for the test
+    g_fake.visible.Init(brook::nvbar1::kPoolBegin, brook::nvbar1::kPoolEnd);
     static File f; f.Init(&dev, &kFakeBe);
     GemNew none{}; none.info.size = 4096; none.info.domain = GEM_DOMAIN_VRAM;
     assert(NvIo(f, NV_GEM_NEW, &none, sizeof(none)) == 0);   // GEM works before VM_INIT
@@ -145,6 +153,7 @@ static void TestMemory(const DeviceInfo& dev) {
     // GEM: VRAM with a kind; GART; VRAM|GART falls back to GART when VRAM is full
     GemNew a{}; const uint32_t ha = NewBo(f, (1 << 20) + 5, GEM_DOMAIN_VRAM | GEM_DOMAIN_MAPPABLE, 0x06, &a);
     assert(ha && a.info.domain == (GEM_DOMAIN_VRAM | GEM_DOMAIN_MAPPABLE) && a.info.size == (1 << 20) + 4096 && a.info.map_handle);
+    assert(FindBo(f, ha)->backing == brook::nvbar1::kPoolBegin && g_fake.vram.Used() == 0);
     GemInfo gi{}; gi.handle = ha; assert(NvIo(f, NV_GEM_INFO, &gi, sizeof(gi)) == 0 && gi.size == a.info.size && ((gi.tile_flags >> 8) & 0xff) == 0x06);
     assert(FindBoByToken(f, gi.map_handle) && FindBoByToken(f, gi.map_handle)->handle == ha && !FindBoByToken(f, gi.map_handle + 4096));
     const uint32_t hg = NewBo(f, 64 << 10, GEM_DOMAIN_GART | GEM_DOMAIN_COHERENT); assert(hg && g_fake.sys.size() == 1);
@@ -152,12 +161,32 @@ static void TestMemory(const DeviceInfo& dev) {
     assert(hbig && NvIo(f, NV_GEM_INFO, &bi, sizeof(bi)) == 0 && (bi.domain & GEM_DOMAIN_GART) && g_fake.sys.size() == 2);
     assert(!NewBo(f, 16 << 20, GEM_DOMAIN_VRAM));   // no fallback without GART
     assert(!NewBo(f, 4096, 0) && !NewBo(f, 4096, GEM_DOMAIN_VRAM | 0x100));
-    {   // a backend without CPU-visible VRAM places VRAM|MAPPABLE in GART (and plain VRAM stays VRAM)
-        static Backend nomap = kFakeBe; nomap.vram_cpu_map = false;
-        static File g; g.Init(&dev, &nomap);
-        GemNew m{}; const uint32_t hm = NewBo(g, 8192, GEM_DOMAIN_VRAM | GEM_DOMAIN_MAPPABLE, 0, &m);
-        GemNew v{}; const uint32_t hv = NewBo(g, 8192, GEM_DOMAIN_VRAM, 0, &v);
-        assert(hm && m.info.domain == (GEM_DOMAIN_GART | GEM_DOMAIN_MAPPABLE) && hv && v.info.domain == GEM_DOMAIN_VRAM);
+    {
+        static Backend nomap = kFakeBe;
+        nomap.vram_alloc_visible = nullptr;
+        static File g;
+        g.Init(&dev, &nomap);
+        GemNew unavailable{};
+        unavailable.info.size = 8192;
+        unavailable.info.domain = GEM_DOMAIN_VRAM | GEM_DOMAIN_GART | GEM_DOMAIN_MAPPABLE;
+        assert(NvIo(g, NV_GEM_NEW, &unavailable, sizeof(unavailable)) == kENOMEM);
+        assert(NewBo(g, 8192, GEM_DOMAIN_VRAM, 0));
+        assert(NewBo(g, 8192, GEM_DOMAIN_GART | GEM_DOMAIN_MAPPABLE, 0));
+        g.Close();
+    }
+    {
+        GemNew exhausted{};
+        exhausted.info.size = brook::nvbar1::kBytes;
+        exhausted.info.domain = GEM_DOMAIN_VRAM | GEM_DOMAIN_GART | GEM_DOMAIN_MAPPABLE;
+        assert(NvIo(f, NV_GEM_NEW, &exhausted, sizeof(exhausted)) == kENOMEM && g_fake.sys.size() == 2);
+
+        DeviceInfo legacy = dev;
+        legacy.legacy_mappable_gart = true;
+        static File g;
+        g.Init(&legacy, &kFakeBe);
+        GemNew m{};
+        assert(NewBo(g, 8192, GEM_DOMAIN_VRAM | GEM_DOMAIN_MAPPABLE, 0, &m));
+        assert(m.info.domain == (GEM_DOMAIN_GART | GEM_DOMAIN_MAPPABLE));
         g.Close();
     }
     auto& pt = g_fake.vas[f.vas];
@@ -575,7 +604,30 @@ static void TestIoctlLocks(const DeviceInfo& dev) {
     assert(g_fake.vram_used() == 0 && g_fake.sys.empty());
 }
 
+static void TestBar1Pool() {
+    using namespace brook::nvbar1;
+    static_assert(DisplayFits(16384, 2160, 0, 255 * kMiB, kApertureBytes));
+    static_assert(!DisplayFits(16384, 2304, 0, 255 * kMiB, kApertureBytes));
+    static_assert(!DisplayFits(16384, 2160, 4 * kMiB, 255 * kMiB, kApertureBytes));
+    static_assert(!DisplayFits(16384, 2160, 0, 254 * kMiB, kApertureBytes));
+    static_assert(!OverlapsWc(0, kPoolBegin));
+    static_assert(OverlapsWc(kPoolBegin - 4, 8));
+    static_assert(OverlapsWc(kPoolEnd, 4096));
+    static_assert(!OverlapsWc(kWcEnd, 4096));
+
+    VramHeap pool;
+    pool.Init(kPoolBegin, kPoolEnd);
+    uint64_t first = 0, rest = 0;
+    assert(pool.Alloc(4096, 2 * kMiB, &first) && first == kPoolBegin);
+    assert(pool.Alloc(kBytes - VramHeap::kGranule, 4096, &rest));
+    uint64_t other = 0;
+    assert(!pool.Alloc(4096, 4096, &other) && !pool.Release(kPoolEnd, 4096));
+    assert(pool.Release(first, 4096) && pool.Release(rest, kBytes - VramHeap::kGranule));
+    assert(pool.Alloc(kBytes, 4096, &other) && other == first);
+}
+
 int main() {
+    TestBar1Pool();
     TestVramHeap();
     DeviceInfo dev;
     dev.valid = true; dev.chipset = 0x164; dev.revision = 0xa1; dev.pci_device = 0x1e87;

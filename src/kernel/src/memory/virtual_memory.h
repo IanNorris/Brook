@@ -83,6 +83,9 @@ bool VmmInit(const BootProtocol* boot);
 // Call immediately after VmmInit, before heap/TTY/AP startup. Failures retain
 // original mappings. First implementation accepts Intel PAT/MTRR only.
 void VmmInitFramebufferMemory(const BootProtocol* boot);
+#if defined(BROOK_NV_GSP) && defined(BROOK_NV_DISPLAY)
+bool VmmNvBar1WriteCombining(uint64_t bar1);
+#endif
 bool VmmFramebufferWriteCombining();
 bool VmmFramebufferCacheFlags(uint64_t physical,uint64_t bytes,uint64_t& flags);
 // Shared HHDM alias for framebuffers within the 16GiB direct map, otherwise 0.

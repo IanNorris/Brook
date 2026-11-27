@@ -5,6 +5,7 @@
 //   dmabuf fd   DMA_BUF_IOCTL_EXPORT_SYNC_FILE / IMPORT_SYNC_FILE (implicit sync), DMA_BUF_IOCTL_SYNC
 //               (no-op: GART pages are coherent), mmap of GART BOs, fstat, SEEK_END.
 #include "nv_drm.h"
+#include "nv_gsp_live.h"
 #include "syscall_drm.h"
 #include "syscall_internal.h"
 #include "syscall.h"
@@ -43,17 +44,17 @@ uint64_t NvPrimeBytes(void* h) { return S(h)->size; }
 uint64_t NvPrimeIdentity(void* h) { return S(h)->identity; }
 bool NvPrimeLinearVram(void* h, uint64_t length, uint64_t* phys) {
     const Shared* s = S(h);
+    // Keep CPU-mappable BOs out of the direct CE/scanout path, whose producer
+    // can otherwise bypass the coherent-memory submission barrier.
     if (!s || !length || !phys || s->aper() != nvdrm::Aper::Vram ||
-        s->kind() || s->tile_mode || length > s->size) return false;
+        (s->domain & nvdrm::GEM_DOMAIN_MAPPABLE) || s->kind() || s->tile_mode || length > s->size) return false;
     *phys = s->backing;
     return true;
 }
-bool NvPrimeMapGart(void* h, uint64_t offset, uint64_t length, uint64_t* phys, MappingBacking** life) {
-    Shared* s = S(h);
-    if (!s || !length || s->aper() != nvdrm::Aper::Sys || offset + length > s->size || offset + length < offset) return false;
-    const auto* pages = reinterpret_cast<const NvDrmSysPages*>(s->backing);
-    *phys = pages->phys + offset; *life = pages->life; MappingBackingRef(pages->life);
-    return true;
+bool NvPrimeMapBo(void* h, uint64_t offset, uint64_t length, uint64_t* phys,
+                  MappingBacking** life, bool* wc) {
+    const Shared* s = S(h);
+    return s && NvDrmMapBacking(s->domain, s->backing, s->size, offset, length, phys, life, wc);
 }
 
 int64_t NvPrimeFdIoctl(void* h, uint64_t cmd, uint64_t arg) {
@@ -66,7 +67,10 @@ int64_t NvPrimeFdIoctl(void* h, uint64_t cmd, uint64_t arg) {
     if (cmd == kSync) {   // struct dma_buf_sync { u64 flags }: READ 1 | WRITE 2, END 4
         uint64_t flags = 0;
         if (!CopyFromUser(&flags, arg, sizeof(flags))) return -EFAULT;
-        return (flags & ~7ull) || !(flags & 3) ? -EINVAL : 0;
+        if ((flags & ~7ull) || !(flags & 3)) return -EINVAL;
+        if ((s->domain & nvdrm::GEM_DOMAIN_VRAM) && (s->domain & nvdrm::GEM_DOMAIN_MAPPABLE) &&
+            (flags & 6) == 6 && !NvGspFlushVisibleVram()) return -EIO;
+        return 0;
     }
     if (cmd != kExport && cmd != kImport) return -25;   // ENOTTY
     FenceIoctl r{};

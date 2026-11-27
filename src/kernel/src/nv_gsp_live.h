@@ -3,6 +3,8 @@
 // autostart (NvGspAutostart). Everything needs /etc/nv-gsp = "1\n" in the initrd, and the
 // GPU-writing verbs (p3, p4, fini) run at most once per boot.
 
+#include <stdint.h>
+
 namespace brook {
 // Handles "bridge hardware nv-gsp ..."; false if the command is not ours.
 bool NvGspHandle(const char* command);
@@ -12,4 +14,13 @@ bool NvGspHandle(const char* command);
 void NvGspAutostart();
 // Headless boot: GSP-RM with a plain p4 (no keep-display, no CE present), on its own thread.
 void NvGspAutostartHeadless();
+struct MappingBacking;
+#ifdef BROOK_NV_GSP
+bool NvGspMapVisibleVram(uint64_t vram, uint64_t size, uint64_t offset,
+                        uint64_t* physical, MappingBacking** life);
+bool NvGspFlushVisibleVram();
+#else
+inline bool NvGspMapVisibleVram(uint64_t, uint64_t, uint64_t, uint64_t*, MappingBacking**) { return false; }
+inline bool NvGspFlushVisibleVram() { return true; }
+#endif
 }

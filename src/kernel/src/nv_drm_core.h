@@ -89,6 +89,7 @@ struct NvDeviceTime { uint8_t version, pad01[7]; uint64_t time; };
 // What the kernel publishes once GSP-RM is up (nv_gsp_live -> NvDrmPublish).
 struct DeviceInfo {
     bool valid = false;
+    bool legacy_mappable_gart = false;
     uint16_t chipset = 0, pci_device = 0; uint8_t revision = 0;
     uint64_t vram_bytes = 0, vram_user = 0, bar1_bytes = 0;
     uint32_t gpc_count = 0, tpc_count = 0;
@@ -153,7 +154,7 @@ struct Backend {
                         uint32_t n, uint32_t seqno);
     uint32_t (*chan_completed)(void* ctx, uint32_t chan);   // last released seqno
     bool (*chan_error)(void* ctx, uint32_t chan);           // RC / MMU fault on the channel
-    bool vram_cpu_map;   // false: no CPU-visible VRAM yet, so VRAM|MAPPABLE BOs are placed in GART
+    bool (*vram_alloc_visible)(void* ctx, uint64_t bytes, uint64_t align, uint64_t* pa) = nullptr;
 };
 
 struct Shared;                    // a PRIME-shared backing (nv_drm_prime.h)
@@ -607,7 +608,8 @@ inline int64_t GemNewIoctl(File& f, const UserAccess& u, uint64_t arg) {
     if (!u.read(u.ctx, &n, arg, sizeof(n))) return kEFAULT;
     if (!f.be) return kENOTTY;
     uint32_t d = n.info.domain;
-    if ((d & GEM_DOMAIN_VRAM) && (d & GEM_DOMAIN_MAPPABLE) && !f.be->vram_cpu_map) d = (d & ~GEM_DOMAIN_VRAM) | GEM_DOMAIN_GART;
+    if ((d & GEM_DOMAIN_VRAM) && (d & GEM_DOMAIN_MAPPABLE) && f.dev && f.dev->legacy_mappable_gart)
+        d = (d & ~GEM_DOMAIN_VRAM) | GEM_DOMAIN_GART;
     const bool vram = d & GEM_DOMAIN_VRAM, gart = d & GEM_DOMAIN_GART;
     if (!n.info.size || n.info.size > (8ull << 30) || (!vram && !gart)) return kEINVAL;
     if (n.info.domain & ~(GEM_DOMAIN_VRAM | GEM_DOMAIN_GART | GEM_DOMAIN_MAPPABLE | GEM_DOMAIN_COHERENT | GEM_DOMAIN_NO_SHARE)) return kEINVAL;
@@ -621,8 +623,13 @@ inline int64_t GemNewIoctl(File& f, const UserAccess& u, uint64_t arg) {
     b.tile_mode = n.info.tile_mode; b.tile_flags = n.info.tile_flags & 0x0000ff00u;
     const uint32_t extra = d & (GEM_DOMAIN_MAPPABLE | GEM_DOMAIN_COHERENT | GEM_DOMAIN_NO_SHARE);
     bool ok = false;
-    if (vram) { ok = f.be->vram_alloc(f.be->ctx, size, n.align > 0x10000 ? n.align : 0x10000, &b.backing); if (ok) b.domain = GEM_DOMAIN_VRAM | extra; }
-    if (!ok && gart) { ok = f.be->sys_alloc(f.be->ctx, size, &b.backing); if (ok) b.domain = GEM_DOMAIN_GART | extra; }
+    const bool visible = vram && (d & GEM_DOMAIN_MAPPABLE);
+    if (vram) {
+        const auto alloc = visible ? f.be->vram_alloc_visible : f.be->vram_alloc;
+        ok = alloc && alloc(f.be->ctx, size, n.align > 0x10000 ? n.align : 0x10000, &b.backing);
+        if (ok) b.domain = GEM_DOMAIN_VRAM | extra;
+    }
+    if (!ok && gart && !visible) { ok = f.be->sys_alloc(f.be->ctx, size, &b.backing); if (ok) b.domain = GEM_DOMAIN_GART | extra; }
     if (!ok) return kENOMEM;
     b.map_token = kMapTokenBase + (uint64_t(h) << 32);
     *slot = b; f.next_handle = h % f.bos.capacity() + 1;

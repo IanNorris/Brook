@@ -20,10 +20,10 @@ NvDrmFile* NvDrmFileCreate();
 void NvDrmFileRef(NvDrmFile* f);
 void NvDrmFileUnref(NvDrmFile* f);
 int64_t NvDrmIoctl(NvDrmFile* f, uint64_t cmd, uint64_t arg);
-// mmap(fd, offset): the GART BO behind a GEM map token. Returns the physical base for
-// [offset, offset+length) and a referenced lifetime (the caller's mapping drops it), or false
-// (unknown token, past the BO, or a VRAM BO: no CPU-visible VRAM yet).
-bool NvDrmMapGart(NvDrmFile* f, uint64_t offset, uint64_t length, uint64_t* phys, MappingBacking** life);
+// Translate a pinned BO range for a user VMA. On success life owns a reference.
+bool NvDrmMapBacking(uint32_t domain, uint64_t backing, uint64_t size, uint64_t offset,
+                     uint64_t length, uint64_t* phys, MappingBacking** life, bool* wc);
+bool NvDrmMapBo(NvDrmFile* f, uint64_t offset, uint64_t length, uint64_t* phys, MappingBacking** life, bool* wc);
 // The file's core under its lock (nullptr if the file has no backend); always unlock.
 nvdrm::File* NvDrmFileLock(NvDrmFile* f);
 void NvDrmFileUnlock(NvDrmFile* f);
@@ -39,5 +39,5 @@ int64_t NvPrimeFdIoctl(void* shared, uint64_t cmd, uint64_t arg);   // DMA_BUF_I
 // Check an opaque, pitch-linear VRAM PRIME source up to length bytes. The
 // caller must hold a reference and keep its producer idle through the copy.
 bool NvPrimeLinearVram(void* shared, uint64_t length, uint64_t* phys);
-bool NvPrimeMapGart(void* shared, uint64_t offset, uint64_t length, uint64_t* phys, MappingBacking** life);
+bool NvPrimeMapBo(void* shared, uint64_t offset, uint64_t length, uint64_t* phys, MappingBacking** life, bool* wc);
 }

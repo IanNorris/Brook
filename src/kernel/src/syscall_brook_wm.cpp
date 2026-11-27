@@ -629,7 +629,9 @@ int64_t sys_brook_wm_set_nv_layer(uint64_t wmId, uint64_t fd, uint64_t offset,
         FdRef ref(proc, static_cast<int>(fd));
         if (!ref || ref->type != FdType::DevNvDri || !ref->handle) return -EBADF;
         const uint64_t length = stride * (h - 1) + uint64_t(w) * 4;
-        if (!brook::NvDrmMapGart(static_cast<brook::NvDrmFile*>(ref->handle), offset, length, &phys, &life)) return -EINVAL;
+        bool wc = false;
+        if (!brook::NvDrmMapBo(static_cast<brook::NvDrmFile*>(ref->handle), offset, length, &phys, &life, &wc)) return -EINVAL;
+        if (wc) { brook::MappingBackingUnref(life); return -EINVAL; }
     }
     brook::NvLayer next{};
     next.phys = phys; next.stride = uint32_t(stride); next.w = w; next.h = h; next.life = life;

@@ -1,3 +1,7 @@
+#if defined(BROOK_NV_GSP) && defined(BROOK_NV_DISPLAY)
+#include "../nv_bar1_pool.h"
+#include "../pci.h"
+#endif
 #include "direct_map_limit.h"
 #include "virtual_memory.h"
 #include "physical_memory.h"
@@ -373,29 +377,23 @@ uint64_t VmmFramebufferMapping(uint64_t physical,uint64_t bytes) {
     return bytes && physical<g_directMapEnd && bytes<=g_directMapEnd-physical ? DIRECT_MAP_BASE+physical : 0;
 }
 
-void VmmInitFramebufferMemory(const BootProtocol* boot)
+static bool PrepareEarlyMmioWc(const BootProtocol* boot, EarlyFramebufferRange range, bool allowFramebuffer)
 {
-    if(!boot) return;
-    const auto& fb=boot->framebuffer;
-    EarlyFramebufferRange range;
-    if(!EarlyFramebufferBounds(fb.physicalBase,fb.width,fb.height,fb.stride,range)) {
-        SerialPuts("FBMEM: unchanged (unsupported framebuffer bounds)\n");return;
-    }
     // The GOP framebuffer is an MMIO aperture, never live allocator/kernel RAM.
     // A missing UEFI descriptor for a PCI hole is allowed; described RAM is not.
     for(uint32_t i=0;i<boot->memoryMapCount;++i) {
         const auto& d=boot->memoryMap[i];
         if(d.pageCount>(~uint64_t{0}-d.physicalStart)/4096) {
-            SerialPuts("FBMEM: unchanged (invalid memory map)\n");return;
+            SerialPuts("MMIO WC: unchanged (invalid memory map)\n");return false;
         }
         const uint64_t end=d.physicalStart+d.pageCount*4096;
         if(d.physicalStart>=range.end || end<=range.begin) continue;
-        if(d.type!=MemoryType::Mmio && d.type!=MemoryType::Reserved && d.type!=MemoryType::Framebuffer) {
-            SerialPuts("FBMEM: unchanged (framebuffer overlaps described RAM)\n");return;
+        if(d.type!=MemoryType::Mmio && d.type!=MemoryType::Reserved && (!allowFramebuffer || d.type!=MemoryType::Framebuffer)) {
+            SerialPuts("MMIO WC: unchanged (framebuffer overlaps described RAM)\n");return false;
         }
     }
     if(range.end>g_directMapEnd || !CpuWriteCombiningReady() || !CpuPrepareFramebufferWc(range.begin,range.end)) {
-        SerialPuts("FBMEM: unchanged (Intel PAT/MTRR WC unavailable)\n");return;
+        SerialPuts("MMIO WC: unchanged (Intel PAT/MTRR WC unavailable)\n");return false;
     }
     struct Memory {
         uint64_t flags=0,cr0=0,cr4=0;
@@ -424,12 +422,56 @@ void VmmInitFramebufferMemory(const BootProtocol* boot)
     static EarlyFramebufferPlan plan;
     auto* root=memory.table(g_kernelCR3.raw());
     if(!MapEarlyFramebufferWc(memory,root,range,plan)) {
-        SerialPrintf("FBMEM: unchanged (%s)\n",plan.failure);return;
+        SerialPrintf("MMIO WC: unchanged (%s)\n",plan.failure);return false;
     }
-    g_framebufferWcRange=range;
-    __atomic_store_n(&g_framebufferWc,true,__ATOMIC_RELEASE);
-    SerialPrintf("FBMEM: effective=WC phys=0x%lx..0x%lx split-tables=%u aliases=identity+HHDM\n",
-                 range.begin,range.end,plan.count);
+    SerialPrintf("%s: effective=WC phys=0x%lx..0x%lx split-tables=%u aliases=identity+HHDM\n",
+                 allowFramebuffer ? "FBMEM" : "NV BAR1", range.begin, range.end, plan.count);
+    return true;
+}
+
+#if defined(BROOK_NV_GSP) && defined(BROOK_NV_DISPLAY)
+static uint64_t g_nvBar1WcBase;
+
+static void PrepareNvBar1Wc(const BootProtocol* boot, EarlyFramebufferRange fb)
+{
+    // Qualify the actual BARs without sizing writes. Leave other GPUs and
+    // headless boots alone. This runs before SMP or user page tables exist.
+    if (!nvbar1::DisplayFits(boot->framebuffer.stride, boot->framebuffer.height, 0,
+                             nvbar1::kWcEnd, nvbar1::kApertureBytes)) return;
+    PciDevice gpu{};
+    if (!PciFindDevice(0x10de, 0x1e87, gpu) || gpu.classCode != 3 ||
+        !(PciConfigRead16(gpu.bus, gpu.dev, gpu.fn, 4) & 2) ||
+        (gpu.bar[1] & 15) != 12 || (gpu.bar[3] & 7) != 4) return;
+    const uint64_t bar1 = uint64_t(gpu.bar[2]) << 32 | (gpu.bar[1] & ~15u);
+    const uint64_t bar3 = uint64_t(gpu.bar[4]) << 32 | (gpu.bar[3] & ~15u);
+    if (!bar1 || bar1 & (nvbar1::kApertureBytes - 1) || bar3 <= bar1 ||
+        bar3 - bar1 != nvbar1::kApertureBytes || fb.begin != bar1 ||
+        fb.end > bar1 + nvbar1::kPoolBegin) return;
+    if (PrepareEarlyMmioWc(boot, {bar1 + nvbar1::kPoolBegin, bar1 + nvbar1::kWcEnd}, false))
+        g_nvBar1WcBase = bar1;
+}
+
+bool VmmNvBar1WriteCombining(uint64_t bar1)
+{
+    return bar1 && bar1 == g_nvBar1WcBase && VmmFramebufferWriteCombining();
+}
+#endif
+
+void VmmInitFramebufferMemory(const BootProtocol* boot)
+{
+    if (!boot) return;
+    const auto& fb = boot->framebuffer;
+    EarlyFramebufferRange range;
+    if (!EarlyFramebufferBounds(fb.physicalBase,fb.width,fb.height,fb.stride,range)) {
+        SerialPuts("FBMEM: unchanged (unsupported framebuffer bounds)\n");
+        return;
+    }
+    if (!PrepareEarlyMmioWc(boot, range, true)) return;
+    g_framebufferWcRange = range;
+    __atomic_store_n(&g_framebufferWc, true, __ATOMIC_RELEASE);
+#if defined(BROOK_NV_GSP) && defined(BROOK_NV_DISPLAY)
+    PrepareNvBar1Wc(boot, range);
+#endif
 }
 
 bool VmmMapPage(PageTable pt, VirtualAddress virtAddr, PhysicalAddress physAddr,

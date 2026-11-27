@@ -424,20 +424,24 @@ static int64_t sys_mmapImpl(uint64_t addr, uint64_t length, uint64_t prot,
             source->intelBuffer=buffer;source->intelPageOffset=relative/4096;
             available=brook::BdwGpuBufferBytes(buffer)-relative;
             brook::BdwGpuBufferUnref(buffer);
-        } else if (entry->type == FdType::NvPrime) {
-            // dmabuf mmap: GART BOs only, as renderD130's own mmap (VRAM has no CPU window yet).
-            if(!(flags&MAP_SHARED))return -EINVAL;
-            uint64_t physical=0;MappingBacking* life=nullptr;
-            if(!brook::NvPrimeMapGart(entry->handle,offset,request.length,&physical,&life))return -EINVAL;
-            source->borrowedPhysical=true;source->physicalBase=physical;source->resourceLifetime=life;
-            available=(request.length+4095)&~uint64_t{4095};
-        } else if (entry->type == FdType::DevNvDri) {
-            // M5: GART BOs only (contiguous pinned pages; their lifetime outlives the BO while mapped).
-            if(!(flags&MAP_SHARED))return -EINVAL;
-            uint64_t physical=0;MappingBacking* life=nullptr;
-            if(!brook::NvDrmMapGart(static_cast<brook::NvDrmFile*>(entry->handle),offset,request.length,&physical,&life))return -EINVAL;
-            source->borrowedPhysical=true;source->physicalBase=physical;source->resourceLifetime=life;   // referenced by NvDrmMapGart
-            available=(request.length+4095)&~uint64_t{4095};
+        } else if (entry->type == FdType::NvPrime || entry->type == FdType::DevNvDri) {
+            if (!(flags & MAP_SHARED)) return -EINVAL;
+            uint64_t physical = 0;
+            MappingBacking* life = nullptr;
+            bool wc = false;
+            const bool mapped = entry->type == FdType::NvPrime
+                ? NvPrimeMapBo(entry->handle, offset, request.length, &physical, &life, &wc)
+                : NvDrmMapBo(static_cast<NvDrmFile*>(entry->handle), offset, request.length, &physical, &life, &wc);
+            if (!mapped) return -EINVAL;
+            source->borrowedPhysical = true;
+            source->physicalBase = physical;
+            source->resourceLifetime = life;
+            if (wc) {
+                if (prot & 4) return -13;
+                request.range.maximumProtection &= ~4u;
+                request.cacheFlags = VMM_LEAF_PAT;
+            }
+            available = (request.length + 4095) & ~uint64_t{4095};
         } else if (entry->type == FdType::DevDri) {
             auto* context=static_cast<DrmCtx*>(entry->handle);if (!context) return -ENODEV;
             DrmMappingGuard guard(context);

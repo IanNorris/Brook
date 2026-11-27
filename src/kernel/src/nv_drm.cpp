@@ -11,6 +11,7 @@
 #include "syscall_time.h"
 #include "kprintf.h"
 #include "memory/mapping_ranges.h"
+#include "nv_gsp_live.h"
 
 namespace brook {
 namespace {
@@ -184,16 +185,27 @@ void NvDrmFileUnref(NvDrmFile* f) {
         kfree(f);
     }
 }
-bool NvDrmMapGart(NvDrmFile* f, uint64_t offset, uint64_t length, uint64_t* phys, MappingBacking** life) {
-    if (!f || !length) return false;
+bool NvDrmMapBacking(uint32_t domain, uint64_t backing, uint64_t size, uint64_t offset,
+                     uint64_t length, uint64_t* phys, MappingBacking** life, bool* wc) {
+    if (!length || offset >= size || length > size - offset) return false;
+    *wc = (domain & nvdrm::GEM_DOMAIN_VRAM) != 0;
+    if (*wc)
+        return (domain & nvdrm::GEM_DOMAIN_MAPPABLE) &&
+               NvGspMapVisibleVram(backing, size, offset, phys, life);
+    const auto* pages = reinterpret_cast<const NvDrmSysPages*>(backing);
+    *phys = pages->phys + offset;
+    *life = pages->life;
+    MappingBackingRef(*life);
+    return true;
+}
+
+bool NvDrmMapBo(NvDrmFile* f, uint64_t offset, uint64_t length, uint64_t* phys,
+                MappingBacking** life, bool* wc) {
+    if (!f) return false;
     KMutexLock(&f->lock);
     const uint64_t token = offset & ~0xffffffffull, rel = offset & 0xffffffffull;
     const nvdrm::Bo* b = nvdrm::FindBoByToken(f->core, token);
-    bool ok = b && b->aper() == nvdrm::Aper::Sys && rel + length <= b->size && rel + length > rel;
-    if (ok) {
-        const auto* pages = reinterpret_cast<const NvDrmSysPages*>(b->backing);
-        *phys = pages->phys + rel; *life = pages->life; MappingBackingRef(pages->life);
-    }
+    const bool ok = b && NvDrmMapBacking(b->domain, b->backing, b->size, rel, length, phys, life, wc);
     KMutexUnlock(&f->lock);
     return ok;
 }
@@ -212,6 +224,8 @@ int64_t NvDrmIoctl(NvDrmFile* f, uint64_t cmd, uint64_t arg) {
         }
     }
     const uint32_t nr = nvdrm::IocNr(cmd);
+    if (nvdrm::IocType(cmd) == 'd' && nr == nvdrm::kDrmCommandBase + nvdrm::NV_EXEC &&
+        nvdrm::IocSize(cmd) == sizeof(nvdrm::Exec) && !NvGspFlushVisibleVram()) return -EIO;
     const nvdrm::IoctlLock lockClass = nvdrm::IoctlLockClass(cmd);
     const bool syncWait = lockClass == nvdrm::IoctlLock::Wait;
     const Process* caller = syncWait ? ProcessCurrent() : nullptr;
