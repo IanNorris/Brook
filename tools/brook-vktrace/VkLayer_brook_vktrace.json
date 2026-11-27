@@ -1,0 +1,14 @@
+{
+  "file_format_version": "1.1.2",
+  "layer": {
+    "name": "VK_LAYER_BROOK_vktrace",
+    "type": "GLOBAL",
+    "library_path": "./libVkLayer_brook_vktrace.so",
+    "api_version": "1.4.0",
+    "implementation_version": "1",
+    "description": "Brook diagnostic call log",
+    "functions": {
+      "vkNegotiateLoaderLayerInterfaceVersion": "brook_vktrace_Negotiate"
+    }
+  }
+}
