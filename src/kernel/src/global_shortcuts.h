@@ -1,6 +1,7 @@
 #pragma once
 #include <stdint.h>
 #include "input.h"
+#include "media_keys.h"
 
 // Desktop-wide keyboard shortcuts, decided before any focused client, raw
 // grabber or pointer-capturing game sees a key. Pure state machine: the
@@ -34,6 +35,9 @@ enum class GlobalShortcutAction : uint8_t {
     DockFocusedWindow, // Super+Shift+S: dock the focused window, or return the page
     CloseDock,         // Escape while the dock is open and unpinned
     CloseWindowMenu,   // Escape while a window menu is open
+    VolumeUp,          // volume keys: the desktop owns the master volume;
+    VolumeDown,        // Up/Down auto-repeat, Mute toggles once per press
+    VolumeMute,
 };
 
 struct GlobalShortcutResult {
@@ -89,6 +93,15 @@ public:
             return r;
         }
         if (m_super) m_superChord = true;
+        if (IsVolumeKey(scan)) {
+            // Never reaches clients (or the launcher), whatever is focused.
+            const bool repeat = Swallowed(scan);
+            SetSwallowed(scan, true);
+            r.deliver = false;
+            if (scan == SC_MUTE) r.action = repeat ? GlobalShortcutAction::None : GlobalShortcutAction::VolumeMute;
+            else r.action = scan == SC_VOLUMEUP ? GlobalShortcutAction::VolumeUp : GlobalShortcutAction::VolumeDown;
+            return r;
+        }
         const bool super = m_super || (mods & INPUT_MOD_SUPER);
         const bool alt = (mods & INPUT_MOD_ALT) != 0;
         if (scan == ScEscape) {

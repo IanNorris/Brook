@@ -73,6 +73,7 @@ TrayInput g_trayInput[32]{};
 uint32_t g_trayHead = 0, g_trayCount = 0;
 bool g_trayPending = false;
 uint16_t g_trayPid = 0;
+uint32_t g_trayMediaPlayers = 0;  // under g_lock; MPRIS players the tray child reported
 uint64_t g_trayIncarnation = 0;
 
 
@@ -258,6 +259,7 @@ void ClearTray()
     g_trayHead = g_trayCount = 0;
     g_trayPid = 0;
     g_trayIncarnation = 0;
+    g_trayMediaPlayers = 0;
 }
 
 template<size_t N> bool TrayString(const char (&text)[N])
@@ -339,6 +341,15 @@ bool ShellServiceAllowsWindowCapture(const Process& proc)
 }
 
 const ChromeTrayState& ShellServiceTrayState() { return g_tray; }
+
+bool ShellServiceQueueMediaKey(uint8_t code)
+{
+    Lock lock;
+    if (!g_trayPid || !g_trayMediaPlayers || g_trayCount == 32) return false;
+    g_trayInput[(g_trayHead + g_trayCount) % 32] = {TrayInputKind::MediaKey, 0, int32_t(code), 0, 0};
+    ++g_trayCount;
+    return true;
+}
 
 void ShellServiceQueueTrayInput(const TrayInput& input)
 {
@@ -583,7 +594,8 @@ int64_t ShellServiceSyscallInvoke(uint64_t op, uint64_t exchange, uint64_t paylo
     auto* proc = ProcessCurrent();
     if (!proc || proc->isThread) return -1;
     const bool tray = op == uint64_t(ShellServiceOp::TrayPublish) ||
-                      op == uint64_t(ShellServiceOp::TrayNextInput);
+                      op == uint64_t(ShellServiceOp::TrayNextInput) ||
+                      op == uint64_t(ShellServiceOp::TrayMediaPlayers);
     if (tray ? proc->euid != DesktopUid : proc->euid != 0) return -1;
     if (!IsShellExecutable(*proc)) {
         if (op == uint64_t(ShellServiceOp::Register))
@@ -591,6 +603,14 @@ int64_t ShellServiceSyscallInvoke(uint64_t op, uint64_t exchange, uint64_t paylo
         return -1;
     }
     if (reserved1 || reserved2) return -22;
+    if (op == uint64_t(ShellServiceOp::TrayMediaPlayers)) {
+        if (exchange || payload || bytes > 64) return -22;
+        Lock lock;
+        if (!TrayChild(*proc)) return -1;
+        ClaimTray(*proc);
+        g_trayMediaPlayers = uint32_t(bytes);
+        return 0;
+    }
     if (tray) {
         if (exchange || !payload) return -22;
         {
@@ -617,6 +637,7 @@ int64_t ShellServiceSyscallInvoke(uint64_t op, uint64_t exchange, uint64_t paylo
         return Present(*proc, exchange, payload);
     case ShellServiceOp::TrayPublish:
     case ShellServiceOp::TrayNextInput:
+    case ShellServiceOp::TrayMediaPlayers:
         return -22;
     }
     return -22;

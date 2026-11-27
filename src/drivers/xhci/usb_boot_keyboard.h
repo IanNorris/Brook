@@ -2,11 +2,12 @@
 
 #include "../../kernel/src/input.h"
 #include "../../shared/input_preferences.h"
+#include "../../kernel/src/media_keys.h"
 
 namespace brook {
 
 // HID boot keyboard usages translated into the desktop scan-code namespace.
-inline constexpr uint8_t UsbBootScanCode[128] = {
+inline constexpr uint8_t UsbBootScanCode[0x82] = {
     0,   0,   0,   0,   30,  48,  46,  32,  // 0x00-0x07: None,None,None,None, A,B,C,D
     18,  33,  34,  35,  23,  36,  37,  38,  // 0x08-0x0F: E,F,G,H, I,J,K,L
     50,  49,  24,  25,  16,  19,  31,  20,  // 0x10-0x17: M,N,O,P, Q,R,S,T
@@ -22,7 +23,8 @@ inline constexpr uint8_t UsbBootScanCode[128] = {
     72,  73,  82,  83,  0x56,   0,   0,   0,   // 0x60-0x67: KP8,KP9,KP0,KP., unused...
     0,   0,   0,   0,   0,   0,   0,   0,   // 0x68-0x6F
     0,   0,   0,   0,   0,   0,   0,   0,   // 0x70-0x77
-    0,   0,   0,   0,   0,   0,   0,   0,   // 0x78-0x7F
+    0,   0,   0,   0,   0,   0,   0,   SC_MUTE, // 0x78-0x7F: ..., Mute
+    SC_VOLUMEUP, SC_VOLUMEDOWN,             // 0x80-0x81: Volume Up, Volume Down
 };
 
 inline constexpr uint8_t UsbBootModifierScans[] = {29, 42, 56, SC_LSUPER, 97, 54, 100, SC_RSUPER};

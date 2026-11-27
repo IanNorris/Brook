@@ -3448,6 +3448,9 @@ static void CompositorRunShortcut(const GlobalShortcutResult& r)
     case GlobalShortcutAction::DockFocusedWindow:WmDockFocusedWindow();break;
     case GlobalShortcutAction::CloseDock:WmDockDismiss();break;
     case GlobalShortcutAction::CloseWindowMenu:WmWindowMenuClose();break;
+    case GlobalShortcutAction::VolumeUp:WmVolumeKey(1);CompositorMarkDirty();break;
+    case GlobalShortcutAction::VolumeDown:WmVolumeKey(-1);CompositorMarkDirty();break;
+    case GlobalShortcutAction::VolumeMute:WmVolumeKey(0);CompositorMarkDirty();break;
     case GlobalShortcutAction::SpawnTerminal:WmSpawnTerminal();break;
     case GlobalShortcutAction::OpenFiles:WmOpenFiles();break;
     case GlobalShortcutAction::OpenTaskManager:WmOpenTaskManager();break;
@@ -3492,6 +3495,20 @@ static void CompositorInputWM()
             CompositorRunShortcut(shortcut);
             if(shortcut.releasePointer)CompositorReconcilePointerCapture();
             if(!shortcut.deliver)continue;
+            // Media keys go to an MPRIS player through the session services
+            // when one exists, else to the focused client (XF86Audio* keysyms).
+            // A routed press keeps its release away from clients too.
+            if(IsMediaPlayerKey(ev.scanCode)) {
+                static uint8_t routed=0;
+                const uint8_t bit=uint8_t(1u<<(ev.scanCode-SC_NEXTSONG));
+                if(ev.type==InputEventType::KeyPress) {
+                    if((routed&bit) || ShellServiceQueueMediaKey(ev.scanCode)) {
+                        if(!(routed&bit))KPrintf("WM: media key %u to MPRIS\n",ev.scanCode);
+                        routed|=bit;continue;
+                    }
+                    KPrintf("WM: media key %u to window %d\n",ev.scanCode,WmGetFocusedWindow());
+                } else if(routed&bit) { routed&=uint8_t(~bit);continue; }
+            }
         } else if(ev.type==InputEventType::MouseButtonDown) {
             g_globalShortcuts.PointerButton();
         }

@@ -60,6 +60,7 @@
 #include "compositor.h"
 #include "usb_boot_keyboard.h"
 #include "usb_fido.h"
+#include "usb_consumer.h"
 #include "fido_hidraw.h"
 #include "keyboard.h"
 #include "device.h"
@@ -1105,6 +1106,9 @@ struct XhciDevice {
     uint64_t scratchPhys;
     XhciHidFn kbd, mouse;
     XhciHidFn fidoIn, fidoOut;
+    XhciHidFn consumer;           // HID Consumer Control (volume/media keys)
+    UsbConsumerLayout* consumerLayout;  // kmalloc'd; read under g_eventRingLock
+    UsbConsumerState consumerKeys;
     uint32_t fidoIdentity;
     uint64_t fidoTxStarted;
     bool fidoTxPending;
@@ -2020,6 +2024,28 @@ static bool XhciFidoCompletion(XhciDevice& dev, const Trb& event)
     return true;
 }
 
+// Consumer Control reports: volume and media keys as evdev key events on the
+// USB keyboard input device. Call with the controller event lock held.
+static bool XhciConsumerCompletion(XhciDevice& dev, const Trb& event)
+{
+    const uint32_t slot = event.control >> 24;
+    if (!XhciHidRingHit(dev.consumer, event, slot, dev.slotId)) return false;
+    if (dev.gone || !dev.consumer.active || !dev.consumerLayout) return true;
+    const uint32_t cc = event.status >> 24, residue = event.status & 0xffffff;
+    if (cc != TRB_CC_SUCCESS && cc != TRB_CC_SHORT_PACKET) {
+        dev.consumer.errorCc = static_cast<uint8_t>(cc);
+        dev.consumer.active = false;
+        dev.consumerKeys.ReleaseAll([](uint8_t sc, bool down) { XhciPushKey(sc, down, 0); });
+        return true;
+    }
+    const uint32_t bytes = residue <= dev.consumer.length ? dev.consumer.length - residue : 0;
+    uint8_t owned = 0, pressed = 0;
+    if (UsbConsumerDecode(*dev.consumerLayout, dev.consumer.report, bytes, &owned, &pressed))
+        dev.consumerKeys.Update(owned, pressed, [](uint8_t sc, bool down) { XhciPushKey(sc, down, 0); });
+    XhciQueueHidTd(*dev.ctrl, dev, dev.consumer);
+    return true;
+}
+
 static void XhciMarkPointer(XhciHidFn& fn, UsbPointerStage stage, uint8_t cc = 0,
                             uint32_t residue = 0, UsbPointerIgnore reason = UsbPointerIgnore::None)
 {
@@ -2057,6 +2083,7 @@ static void XhciDrainController(XhciController& ctrl,bool& wakeNetwork)
                 const uint32_t cc=event.status>>24;
                 if(dev.network && !dev.gone && XhciEcmCompletion(dev,event)){handled=true;wakeNetwork=true;}
                 if (!handled) handled = XhciFidoCompletion(dev, event);
+                if (!handled && XhciConsumerCompletion(dev, event)) { handled = true; wakeInput = true; }
                 for(int which=0;which<2 && !handled;++which) {
                     auto& fn=which?dev.mouse:dev.kbd;
                     if(!XhciHidRingHit(fn,event,slot,dev.slotId))continue;
@@ -3871,7 +3898,7 @@ static void XhciReleaseDeviceDma(XhciDevice& dev)
 {
     const uint32_t ctxSize = CtxEntrySize(*dev.ctrl);
     const uint32_t inputPages = (ctxSize * 33 + 4095) / 4096, outputPages = (ctxSize * 32 + 4095) / 4096;
-    XhciHidFn* fns[] = {&dev.kbd, &dev.mouse, &dev.fidoIn, &dev.fidoOut};
+    XhciHidFn* fns[] = {&dev.kbd, &dev.mouse, &dev.fidoIn, &dev.fidoOut, &dev.consumer};
     constexpr unsigned endpointCount = sizeof(fns) / sizeof(fns[0]);
     const auto saved = IrqSpinLockAcquire(&g_eventRingLock);
     uint64_t hidRing[endpointCount] = {}, hidReport[endpointCount] = {};
@@ -3910,10 +3937,16 @@ static void XhciDeviceGone(uint32_t index)
     XhciEndHid(dev.kbd,true);
     XhciEndHid(dev.mouse,false);
     dev.fidoIn.active = false;
+    const bool hadConsumer = dev.consumer.active;
+    dev.consumer.active = false;
+    dev.consumerKeys.ReleaseAll([](uint8_t sc, bool down) { XhciPushKey(sc, down, 0); });
+    UsbConsumerLayout* consumerLayout = dev.consumerLayout;
+    dev.consumerLayout = nullptr;
     if (dev.network) dev.network->failed = true;
     IrqSpinLockRelease(&g_eventRingLock, saved);
+    if (consumerLayout) kfree(consumerLayout);
     if (dev.fidoIdentity) HidrawDetach(dev.fidoIdentity);
-    if (hadHid) {
+    if (hadHid || hadConsumer) {
         CompositorWake();
         InputWakeWaiters();
     }
@@ -3928,6 +3961,20 @@ static void XhciDeviceGone(uint32_t index)
 static void XhciKeyboardPoll(InputDevice* /*dev*/);
 static void XhciMousePoll(InputDevice* /*dev*/);
 static bool g_kbdRegistered = false, g_mouseRegistered = false;
+
+// The boot keyboards and Consumer Control interfaces share one input device.
+static bool XhciRegisterKeyboardInput()
+{
+    if (g_kbdRegistered) return true;
+    g_usbKbdOps.poll = XhciKeyboardPoll;
+    g_usbKbdDev.ops = &g_usbKbdOps;
+    g_usbKbdDev.head = 0;
+    g_usbKbdDev.tail = 0;
+    if (!InputRegister(&g_usbKbdDev)) return false;
+    g_kbdRegistered = true;
+    SerialPuts("xhci: USB keyboard registered as input device\n");
+    return true;
+}
 
 static void XhciQueueHidTd(XhciController& ctrl, XhciDevice& dev, XhciHidFn& fn)
 {
@@ -3974,15 +4021,7 @@ static bool XhciStartHid(XhciController& ctrl, XhciDevice& dev, XhciHidFn& fn, b
         ep.requestedBytes = fn.length;
         ep.bootProtocol = bootProtocol;
     }
-    if (keyboard && !g_kbdRegistered) {
-        g_usbKbdOps.poll = XhciKeyboardPoll;
-        g_usbKbdDev.ops = &g_usbKbdOps;
-        g_usbKbdDev.head = 0;
-        g_usbKbdDev.tail = 0;
-        if (!InputRegister(&g_usbKbdDev)) return false;
-        g_kbdRegistered = true;
-        SerialPuts("xhci: USB keyboard registered as input device\n");
-    }
+    if (keyboard && !XhciRegisterKeyboardInput()) return false;
     if (!keyboard && !g_mouseRegistered) {
         g_usbMouseOps.poll = XhciMousePoll;
         g_usbMouseDev.ops = &g_usbMouseOps;
@@ -4087,6 +4126,56 @@ static void XhciProbeFido(XhciController& ctrl, XhciDevice& dev, const char* pat
     }
 }
 
+// First non-boot HID interface whose report descriptor has Consumer Control
+// volume or media usages. Its interrupt IN endpoint feeds the keyboard device.
+static void XhciProbeConsumer(XhciController& ctrl, XhciDevice& dev, const char* path)
+{
+    UsbConsumerInterface iface{};
+    unsigned first = 0;
+    while (UsbConsumerFindInterface(dev.rawConfig, dev.rawConfigLen, first, iface)) {
+        first = unsigned(iface.number) + 1;
+        UsbSetupPacket setup{};
+        setup.bmRequestType = 0x81;  // Standard, device to host, interface.
+        setup.bRequest = USB_REQ_GET_DESCRIPTOR;
+        setup.wValue = 0x2200;
+        setup.wIndex = iface.number;
+        setup.wLength = iface.descriptorBytes;
+        uint32_t received = 0;
+        if (!XhciControlTransfer(ctrl, dev, setup, dev.scratch, iface.descriptorBytes,
+                                 dev.scratchPhys, 3, &received) || received != iface.descriptorBytes)
+            continue;
+        if (UsbFidoReportDescriptor(dev.scratch, received)) continue;  // owned by the FIDO path
+        auto* layout = static_cast<UsbConsumerLayout*>(kmalloc(sizeof(UsbConsumerLayout)));
+        if (!layout) { dev.note = "consumer layout allocation failed"; return; }
+        if (!UsbConsumerParse(dev.scratch, received, *layout)) { kfree(layout); continue; }
+        XhciHidFn fn{};
+        fn.iface = iface.number; fn.ep = iface.in; fn.packet = iface.packet; fn.interval = iface.interval;
+        const uint32_t packet = iface.packet & 0x7ffu;
+        fn.length = packet < UsbConsumerReportLimit ? packet : UsbConsumerReportLimit;
+        fn.report = static_cast<uint8_t*>(AllocDmaBuffer(1, fn.reportPhys));
+        if (!fn.length || !fn.report ||
+            !XhciConfigureInterrupt(ctrl, dev, fn.ep, fn.packet, fn.interval, fn.ring, fn.ringPhys,
+                                    fn.enqueue, fn.cycle, fn.dci) ||
+            !XhciRegisterKeyboardInput()) {
+            if (fn.report) FreeDmaBuffer(fn.reportPhys, 1);
+            if (fn.ringPhys) FreeDmaBuffer(fn.ringPhys, 1);
+            kfree(layout);
+            dev.note = "consumer control setup failed";
+            return;
+        }
+        KPrintf("xhci: c%u p%s %04x:%04x consumer control iface %u ep %02x fields %u%s\n", ctrl.index, path,
+                dev.vendorId, dev.productId, iface.number, iface.in, layout->fieldCount,
+                layout->reportIds ? " (report IDs)" : "");
+        const auto saved = IrqSpinLockAcquire(&g_eventRingLock);
+        dev.consumer = fn;
+        dev.consumerLayout = layout;
+        dev.consumer.active = true;
+        XhciQueueHidTd(ctrl, dev, dev.consumer);
+        IrqSpinLockRelease(&g_eventRingLock, saved);
+        return;
+    }
+}
+
 static void XhciFidoCheckTimeouts()
 {
     const auto saved = IrqSpinLockAcquire(&g_eventRingLock);
@@ -4168,6 +4257,7 @@ static int XhciEnumerate(XhciController& ctrl, int parent, uint8_t port, uint32_
             dev.note = "mouse setup failed";
     }
     XhciProbeFido(ctrl, dev, path);
+    XhciProbeConsumer(ctrl, dev, path);
     if (dev.ecm.value && !XhciInitEcm(ctrl, dev)) dev.note = "ECM setup failed";
     if(dev.isMassStorage && !XhciInitMassStorage(ctrl,dev,index))dev.note="storage setup failed";
     if (dev.isHub && XhciHubSetup(ctrl, index)) XhciHubScan(ctrl, index, true);
@@ -4696,7 +4786,7 @@ static int XhciMatchTransferEvent(const XhciController& ctrl, const Trb& evt)
             return static_cast<int>(i);
         if (in(dev.intRingPhys) || in(dev.bulkInRingPhys) || in(dev.bulkOutRingPhys) ||
             in(dev.ep0RingPhys) || in(dev.kbd.ringPhys) || in(dev.mouse.ringPhys) ||
-            in(dev.fidoIn.ringPhys) || in(dev.fidoOut.ringPhys))
+            in(dev.fidoIn.ringPhys) || in(dev.fidoOut.ringPhys) || in(dev.consumer.ringPhys))
             return static_cast<int>(i);
     }
     return -1; // unknown device

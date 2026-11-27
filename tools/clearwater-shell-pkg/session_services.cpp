@@ -24,6 +24,10 @@ constexpr char ItemInterface[] = "org.kde.StatusNotifierItem";
 constexpr char MenuInterface[] = "com.canonical.dbusmenu";
 constexpr char Notifications[] = "org.freedesktop.Notifications";
 constexpr char NotificationsPath[] = "/org/freedesktop/Notifications";
+constexpr char MprisPrefix[] = "org.mpris.MediaPlayer2.";
+constexpr char MprisPath[] = "/org/mpris/MediaPlayer2";
+constexpr char MprisPlayer[] = "org.mpris.MediaPlayer2.Player";
+constexpr unsigned MprisPlayerLimit = 16;
 constexpr int32_t MenuBack = INT32_MIN;
 constexpr unsigned ItemStorage = 32, ItemsPerSender = 4, NoticeStorage = 3;
 constexpr auto LayoutTimeout = std::chrono::milliseconds(1500);
@@ -205,6 +209,8 @@ struct Session {
     bool layoutDirty = false;
     TrayInput contextFallback{};
     ChromeTrayState last{};
+    std::vector<std::string> players;  // MPRIS bus names, most recent last
+    unsigned publishedPlayers = ~0u;
 
     uint32_t Id() { if (!nextId) ++nextId; return nextId++; }
 
@@ -764,8 +770,82 @@ struct Session {
         return false;
     }
 
+    static bool IsPlayer(const char* name)
+    {
+        return name && std::strncmp(name, MprisPrefix, sizeof(MprisPrefix) - 1) == 0 && name[sizeof(MprisPrefix) - 1];
+    }
+    void PlayerAppeared(const char* name)
+    {
+        const auto it = std::find(players.begin(), players.end(), name);
+        if (it != players.end()) players.erase(it);
+        if (players.size() == MprisPlayerLimit) players.erase(players.begin());
+        players.emplace_back(name);
+    }
+    void PlayerGone(const char* name)
+    {
+        const auto it = std::find(players.begin(), players.end(), name);
+        if (it != players.end()) players.erase(it);
+    }
+    void ListPlayers()
+    {
+        auto reply = Request(Hold(dbus_message_new_method_call(DBUS_SERVICE_DBUS, DBUS_PATH_DBUS,
+                                                               DBUS_INTERFACE_DBUS, "ListNames")));
+        DBusMessageIter iter, names;
+        if (!reply || !dbus_message_iter_init(reply.get(), &iter) ||
+            dbus_message_iter_get_arg_type(&iter) != DBUS_TYPE_ARRAY) return;
+        dbus_message_iter_recurse(&iter, &names);
+        for (; dbus_message_iter_get_arg_type(&names) == DBUS_TYPE_STRING; dbus_message_iter_next(&names)) {
+            const char* name = nullptr;
+            dbus_message_iter_get_basic(&names, &name);
+            if (IsPlayer(name)) PlayerAppeared(name);
+        }
+    }
+    std::string PlaybackStatus(const std::string& player)
+    {
+        auto request = Hold(dbus_message_new_method_call(player.c_str(), MprisPath, DBUS_INTERFACE_PROPERTIES, "Get"));
+        const char* interface = MprisPlayer, *property = "PlaybackStatus";
+        if (!request || !dbus_message_append_args(request.get(), DBUS_TYPE_STRING, &interface,
+                                                  DBUS_TYPE_STRING, &property, DBUS_TYPE_INVALID)) return {};
+        auto reply = Request(std::move(request));
+        DBusMessageIter iter;
+        if (!reply || dbus_message_get_type(reply.get()) != DBUS_MESSAGE_TYPE_METHOD_RETURN ||
+            !dbus_message_iter_init(reply.get(), &iter) ||
+            dbus_message_iter_get_arg_type(&iter) != DBUS_TYPE_VARIANT) return {};
+        const char* value = Text(Into(iter));
+        return value ? value : "";
+    }
+    // Media keys: the playing player, else a paused one, else the most
+    // recently started (as GNOME and KDE do).
+    void MediaKey(int32_t code)
+    {
+        const char* method = code == 164 ? "PlayPause" : code == 163 ? "Next" : code == 165 ? "Previous" :
+                             code == 166 ? "Stop" : nullptr;
+        if (!method || players.empty()) return;
+        const std::string* target = nullptr;
+        const std::string* paused = nullptr;
+        for (auto it = players.rbegin(); it != players.rend() && !target; ++it) {
+            const auto state = PlaybackStatus(*it);
+            if (state == "Playing") target = &*it;
+            else if (state == "Paused" && !paused) paused = &*it;
+        }
+        if (!target) target = paused ? paused : &players.back();
+        auto call = Hold(dbus_message_new_method_call(target->c_str(), MprisPath, MprisPlayer, method));
+        if (!call) return;
+        dbus_message_set_no_reply(call.get(), true);
+        std::fprintf(stderr, "CLEARWATER_MPRIS %s -> %s\n", method, target->c_str());
+        Send(std::move(call));
+    }
+    void PublishPlayers(MediaPlayersPublish publish)
+    {
+        const unsigned count = static_cast<unsigned>(players.size());
+        if (!publish || count == publishedPlayers) return;
+        publish(count);
+        publishedPlayers = count;
+    }
+
     void Input(const TrayInput& e)
     {
+        if (e.kind == TrayInputKind::MediaKey) { MediaKey(e.argument); return; }
         if (!menuOwner && layoutOwner && e.owner != layoutOwner) CloseMenu();
         if (e.kind == TrayInputKind::NoticeAction || e.kind == TrayInputKind::CloseNotice) {
             if (notices.empty() || notices.front().view.id != e.owner) return;
@@ -828,8 +908,10 @@ struct Session {
             Same(dbus_message_get_sender(m), DBUS_SERVICE_DBUS)) {
             const char *name, *old, *current;
             if (dbus_message_get_args(m, nullptr, DBUS_TYPE_STRING, &name, DBUS_TYPE_STRING, &old,
-                                      DBUS_TYPE_STRING, &current, DBUS_TYPE_INVALID) &&
-                *name == ':' && *old && !*current) Remove(old);
+                                      DBUS_TYPE_STRING, &current, DBUS_TYPE_INVALID)) {
+                if (*name == ':' && *old && !*current) Remove(old);
+                if (IsPlayer(name)) { if (*current) PlayerAppeared(name); else PlayerGone(name); }
+            }
             return true;
         }
         if (dbus_message_get_type(m) == DBUS_MESSAGE_TYPE_SIGNAL) {
@@ -863,7 +945,7 @@ DBusHandlerResult Dispatch(DBusConnection*, DBusMessage* message, void* raw)
 
 } // namespace
 
-int RunSessionServices(TrayPublish publish, TrayReadInput readInput, int parent)
+int RunSessionServices(TrayPublish publish, TrayReadInput readInput, int parent, MediaPlayersPublish players)
 {
     while (parent == 0 || getppid() == parent) {
         DBusConnection* connection = dbus_bus_get_private(DBUS_BUS_SESSION, nullptr);
@@ -884,6 +966,7 @@ int RunSessionServices(TrayPublish publish, TrayReadInput readInput, int parent)
                                   "type='signal',interface='org.freedesktop.DBus.Properties',member='PropertiesChanged'",
                                   "type='signal',interface='com.canonical.dbusmenu',member='LayoutUpdated'"})
             dbus_bus_add_match(connection, rule, nullptr);
+        service.ListPlayers();
         bool stopping = false;
         while (dbus_connection_read_write_dispatch(connection, 50)) {
             if (parent && getppid() != parent) { stopping = true; break; }
@@ -903,10 +986,12 @@ int RunSessionServices(TrayPublish publish, TrayReadInput readInput, int parent)
                 it = service.notices.erase(it);
             }
             if (stopping || !service.Publish(publish)) { stopping = true; break; }
+            service.PublishPlayers(players);
         }
         dbus_connection_remove_filter(connection, Dispatch, &service);
         dbus_connection_close(connection);
         dbus_connection_unref(connection);
+        if (players) players(0);
         if (stopping || !publish({})) return 0;
         usleep(250000);
     }

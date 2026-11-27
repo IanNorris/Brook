@@ -1,5 +1,6 @@
 #include "fido_hidraw.h"
 #include "keyboard_layout.h"
+#include "media_keys.h"
 // syscall_rw.cpp -- read/write family: read/write/readv/writev/pread64/pwrite64/sendfile.
 //
 // Split from syscall.cpp.
@@ -744,6 +745,9 @@ int64_t sys_read(uint64_t fd, uint64_t bufAddr, uint64_t count,
 
                 uint8_t sc = ev.scanCode;
                 bool release = (ev.type == InputEventType::KeyRelease);
+                // Media keys (evdev 163-166) have no one-byte set-1 form:
+                // with the release bit they would read as other keys.
+                if (IsMediaPlayerKey(sc)) continue;
 
                 // Translate synthetic extended codes back to PS/2 E0-prefixed
                 // two-byte sequences so userspace (DOOM, Quake) sees real scancodes.

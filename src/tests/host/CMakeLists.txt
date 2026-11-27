@@ -868,6 +868,8 @@ add_host_test(test_desktop_overlay_regions)
 add_host_test(test_desktop_overlay_surfaces)
 add_host_test(test_global_shortcuts)
 add_host_test(test_audio_settings)
+add_host_test(test_media_keys)
+target_compile_options(test_media_keys PRIVATE "-iquote${BROOK_ROOT}/src/drivers/xhci" "-iquote${BROOK_ROOT}/src/kernel/src")
 target_compile_options(test_audio_settings PRIVATE "-iquote${BROOK_ROOT}/src/kernel/src")
 target_compile_options(test_global_shortcuts PRIVATE "-iquote${BROOK_ROOT}/src/kernel/src")
 
