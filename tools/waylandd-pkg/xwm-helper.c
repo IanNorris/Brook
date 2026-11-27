@@ -87,6 +87,9 @@ static int emit(struct xwm *wm,const struct bxwm_message *message) {
 }
 static int publish(struct xwm *wm,struct window *w) {
     if (!memcmp(&w->state,&w->last,sizeof(w->state))) return 1;
+    // No geometry yet (track() before a successful refresh, e.g. an unmap first): the compositor
+    // has nothing to place, and a 0x0 window message is invalid on the wire.
+    if (w->state.type==BXWM_WINDOW && (!w->state.width || !w->state.height)) return 1;
     if (!emit(wm,&w->state)) return 0;
     w->last=w->state;return 1;
 }

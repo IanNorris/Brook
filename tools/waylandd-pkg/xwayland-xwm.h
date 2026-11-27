@@ -428,6 +428,12 @@ static int xwayland_control_ready(int fd,uint32_t mask,void *data) {
         struct bxwm_message message;int result=0;unsigned work=0;
         while (work++<64 && (result=bxwm_receive(fd,&g_xwm_stream,&message))>0)
             if (!xwayland_accept_message(&message)) {
+                if (!g_xwm_failed && !bxwm_valid(&message,g_xwayland_generation,1) &&
+                    bxwm_per_window_droppable(&message,g_xwayland_generation)) {
+                    fprintf(stderr,"[waylandd] XWM window message dropped type=%u window=0x%x %ux%u%+d%+d flags=0x%x\n",
+                            message.type,message.window,message.width,message.height,message.x,message.y,message.flags);
+                    continue;
+                }
                 fprintf(stderr,"[waylandd] XWM message rejected type=%u window=0x%x %ux%u%+d%+d flags=0x%x\n",
                         message.type,message.window,message.width,message.height,message.x,message.y,message.flags);
                 XWM_FAIL("helper message");break;

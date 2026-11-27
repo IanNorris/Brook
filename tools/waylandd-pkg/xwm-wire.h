@@ -97,4 +97,13 @@ static int bxwm_valid(const struct bxwm_message *message,uint64_t generation,int
     if (!from_helper && (message->type==BXWM_FOCUS || message->type==BXWM_CLOSE)) return 1;
     return 0;
 }
+/* A helper message that failed bxwm_valid() but is intact framing for this generation and names a
+ * window (a zero or oversized geometry, unknown flags, a bad argument): the compositor drops it for
+ * that window instead of retiring the whole Xwayland generation (28 Nov: an unmapped 0x0 window
+ * message killed every X client, Steam included). */
+static int bxwm_per_window_droppable(const struct bxwm_message *message,uint64_t generation) {
+    return message->version==BXWM_VERSION && generation && message->generation==generation &&
+        !message->reserved && message->window && message->identity &&
+        message->type!=BXWM_READY && message->type!=BXWM_ERROR;
+}
 #endif

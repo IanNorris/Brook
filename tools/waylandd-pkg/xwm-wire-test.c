@@ -34,6 +34,14 @@ int main(void) {
     m.type=BXWM_CONFIGURE;assert(bxwm_valid(&m,7,0));
     m.x=32768;assert(!bxwm_valid(&m,7,0));m.x=0;
     m.width=0;assert(!bxwm_valid(&m,7,0));m.width=320;
+    /* 28 Nov: an unmapped 0x0 window message is invalid but only that window's problem. */
+    m.type=BXWM_WINDOW;m.width=0;m.height=0;m.flags=0;
+    assert(!bxwm_valid(&m,7,1) && bxwm_per_window_droppable(&m,7));
+    assert(!bxwm_per_window_droppable(&m,8));                  /* another generation: fatal */
+    m.window=0;assert(!bxwm_per_window_droppable(&m,7));m.window=123;
+    m.type=BXWM_ERROR;assert(!bxwm_per_window_droppable(&m,7));
+    m.type=BXWM_WINDOW;m.reserved=1;assert(!bxwm_per_window_droppable(&m,7));m.reserved=0;
+    m.width=320;m.height=200;m.flags=BXWM_MAPPED|BXWM_INPUT;
     m.type=BXWM_DESTROY;assert(bxwm_valid(&m,7,1));m.identity=0;assert(!bxwm_valid(&m,7,1));
     /* A truncated final packet is not accepted as a complete event. */
     assert(send(fd[0],&m,13,MSG_NOSIGNAL)==13);close(fd[0]);
