@@ -4,6 +4,16 @@
 namespace brook {
 struct Process;
 RecordLockOwner FileLockOwner(Process* process);
+// flock(2): whole-file locks owned by an open file description (shared by dup
+// and fork), kept in their own per-inode table: Linux flock and fcntl locks
+// never conflict with each other. Owner pid 0xffff never names a process.
+inline RecordLockOwner FlockOwner(uint64_t description) { return {description,0xffff}; }
+// op is Linux LOCK_SH (1), LOCK_EX (2) or LOCK_UN (8), without LOCK_NB.
+// 0, -11 (held by another description), -22 (bad op) or -37 (no memory).
+// A conversion is atomic: on conflict the caller keeps its current lock.
+int FlockApply(RecordLockTable& table,uint64_t description,int op);
+// Drop the description's lock when its last reference closes.
+void FlockRelease(RecordLockTable& table,uint64_t description);
 struct FileLockCloseContext {
     RecordLockOwner owner;
     RecordLockNode* retired=nullptr;

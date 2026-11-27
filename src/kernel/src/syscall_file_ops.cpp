@@ -114,18 +114,6 @@ int64_t sys_truncate(uint64_t pathAddr, uint64_t length, uint64_t,
 }
 
 // ---------------------------------------------------------------------------
-// sys_flock (73) — advisory file locking (stub: always succeeds)
-// ---------------------------------------------------------------------------
-
-int64_t sys_flock(uint64_t fd, uint64_t operation, uint64_t,
-                   uint64_t, uint64_t, uint64_t)
-{
-    (void)fd; (void)operation;
-    // Advisory locking — with a single-user OS, always succeed
-    return 0;
-}
-
-// ---------------------------------------------------------------------------
 // sys_chmod (90) / sys_fchmod (91) / sys_fchmodat (268)
 // — dispatch mode changes through the file's actual mount
 // ---------------------------------------------------------------------------

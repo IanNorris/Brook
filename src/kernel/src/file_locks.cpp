@@ -16,4 +16,16 @@ void FileLockCloseContext::Closing(const FdEntry& entry,void* context) {
     auto& close=*static_cast<FileLockCloseContext*>(context);
     RecordLockReleaseOwner(object->recordLocks,close.owner,close.retired);
 }
+int FlockApply(RecordLockTable& table,uint64_t description,int op) {
+    if(!description || (op!=1 && op!=2 && op!=8))return -22;
+    const uint16_t type=op==1?0:op==2?1:2;
+    RecordLockPlan plan;
+    if(!plan.Prepare(type==2?1:2))return -37;
+    return plan.Set(table,FlockOwner(description),{0,0x7fffffffffffffffULL},type);
+}
+void FlockRelease(RecordLockTable& table,uint64_t description) {
+    RecordLockNode* retired=nullptr;
+    RecordLockReleaseOwner(table,FlockOwner(description),retired);
+    RecordLockFree(retired);
+}
 }

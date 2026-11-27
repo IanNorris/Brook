@@ -18,6 +18,7 @@ struct FileMappingRegistration;
 // shrink remains rejected until resize coordination is enabled.
 struct FileObject {
     RecordLockTable recordLocks;
+    RecordLockTable flockLocks;   // flock(2), owned by open file descriptions
     KMutex gate;
     // Offset reservation/copyout serialization, ordered before gate. Fault page
     // preparation uses backend ops directly and never acquires this mutex.

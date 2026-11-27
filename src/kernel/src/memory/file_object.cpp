@@ -200,6 +200,8 @@ void FileObjectInit(FileObject* object) {
     static uint64_t nextIdentity;
     object->recordLocks.lock.next=object->recordLocks.lock.serving=0;
     object->recordLocks.head=nullptr;
+    object->flockLocks.lock.next=object->flockLocks.lock.serving=0;
+    object->flockLocks.head=nullptr;
     KMutexInit(&object->gate);KMutexInit(&object->ioOffsetGate);object->generation=1;
     object->mappingError=0;object->privateValidPrefix=~uint64_t{0};
     uint64_t previous=__atomic_load_n(&nextIdentity,__ATOMIC_RELAXED);
@@ -221,6 +223,9 @@ void FileObjectInit(FileObject* object) {
 }
 void FileObjectDispose(FileObject* object) {
     if(object->recordLocks.head)KernelPanic("file object: disposing record locks");
+    // A description whose last reference left through an in-flight SCM_RIGHTS
+    // record skips FlockRelease; its whole-file lock dies with the inode.
+    RecordLockFree(object->flockLocks.head);object->flockLocks.head=nullptr;
     if(object->mappings || object->mappingRegistrations || object->writebackVnode)
         KernelPanic("file object: disposing retained inode");
     ClearPages(object);
