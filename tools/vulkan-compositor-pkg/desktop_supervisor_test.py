@@ -189,10 +189,15 @@ with tempfile.TemporaryDirectory(prefix="brook-supervisor-nv-glass-") as tmp:
     fallback = subprocess.run(argv, env=env, capture_output=True, timeout=5, check=True)
     assert b"DESKTOP_SUPERVISOR_NV_FALLBACK renderer declined" in fallback.stderr
     assert seen.read_text().splitlines() == [str(icd), "1", "1", "1", "", "", ""]
+    seen.unlink()
+    subprocess.run(argv + ["--nv-glass-no-blur"], env=dict(env, BROOK_RENDER_BLUR="1"),
+                   capture_output=True, timeout=5, check=True)
+    assert seen.read_text().splitlines() == [str(icd), "1", "0", "1", "", "", ""]
+    seen.unlink()
     icd.unlink()
     unavailable = subprocess.run(argv, env=env, capture_output=True, timeout=5, check=True)
     assert b"DESKTOP_SUPERVISOR_NV_FALLBACK ICD unavailable" in unavailable.stderr
-    assert seen.read_text().splitlines() == [str(icd), "1", "1", "1", "", "", ""]
+    assert not seen.exists()
     for incompatible in (["--partial"], ["--async-partial"], ["--gpu-source", "/tmp/source"]):
         bad = subprocess.run(argv + incompatible, env=env, capture_output=True, timeout=5, check=False)
         assert bad.returncode == 2

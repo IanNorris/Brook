@@ -18,15 +18,15 @@ bool ShellServiceWarmLauncher(uint32_t width, uint32_t height, uint64_t now);
 void ShellServiceEndCapture(uint32_t kindMask);
 void ShellServiceDraw(const WmShellSurface&, uint32_t* pixels, uint32_t stride,
                       uint32_t width, uint32_t height);
-// Taskbars of outputs other than the shell output (shell_output_layout.h).
+// Taskbars without a current shell service list (shell_output_layout.h).
 // The service publishes one list per surface kind, which the shell output
 // uses, so these are built and rasterised in the kernel from the same model
-// builder. slot: 0..ShellServiceDetachedLimit-1, one per extra output.
+// builder. The slot is the output index.
 // Capture returns the content key, or 0 when unavailable (draw a fallback).
 // Compositor thread only.
 // Without BROOK_MULTI_OUTPUT there are no extra outputs: no detached slots.
 #if !defined(BROOK_MULTI_OUTPUT) || BROOK_MULTI_OUTPUT
-inline constexpr uint32_t ShellServiceDetachedLimit = 3;
+inline constexpr uint32_t ShellServiceDetachedLimit = 4;
 uint64_t ShellServiceCaptureDetached(uint32_t slot, const WmShellSurface&, uint32_t width, uint32_t height,
                                      uint64_t now, int32_t mx, int32_t my);
 void ShellServiceDrawDetached(uint32_t slot, const WmShellSurface&, uint32_t* pixels, uint32_t stride,

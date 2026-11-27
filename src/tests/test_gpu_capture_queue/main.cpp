@@ -103,13 +103,30 @@ bool taskbarHidden=false;
 bool WmTaskbarHidden() { return taskbarHidden; }
 // One output: no backend registered, so the compositor's layout falls back
 // to the framebuffer as the single output (multi-output D0).
-void OutputEnumerate(OutputLayout& out) { out = OutputLayout{}; }
+bool twoOutputs=false;
+void OutputEnumerate(OutputLayout& out) {
+    out = OutputLayout{};
+    if(!twoOutputs)return;
+    out.count=2;
+    for(uint32_t i=0;i<out.count;++i){
+        out.outputs[i].connected=out.outputs[i].enabled=true;
+        out.outputs[i].x=int32_t(i*4);out.outputs[i].w=4;out.outputs[i].h=6;
+    }
+}
 bool OutputRegisterBackend(const OutputBackendOps*) { return true; }
 void OutputNotifyChanged() {}
 uint32_t WmShellOutput() { return 0; }
 bool WmTaskbarHiddenOn(uint32_t) { return taskbarHidden; }
-uint64_t ShellServiceCaptureDetached(uint32_t, const WmShellSurface&, uint32_t, uint32_t, uint64_t, int32_t, int32_t) { std::abort(); }
-void ShellServiceDrawDetached(uint32_t, const WmShellSurface&, uint32_t*, uint32_t, uint32_t, uint32_t) { std::abort(); }
+uint64_t ShellServiceCaptureDetached(uint32_t slot, const WmShellSurface& s,
+                                    uint32_t w, uint32_t h, uint64_t, int32_t, int32_t) {
+    CHECK(twoOutputs && slot<2 && s.kind==WmShellSurfaceKind::Taskbar && w==4 && h==6);
+    return 0x500+slot;
+}
+void ShellServiceDrawDetached(uint32_t slot, const WmShellSurface& s, uint32_t* pixels,
+                              uint32_t stride, uint32_t w, uint32_t h) {
+    CHECK(twoOutputs && slot<2 && s.kind==WmShellSurfaceKind::Taskbar && w==4 && h==6);
+    for(uint32_t x=0;x<s.w;++x)pixels[uint64_t(s.y)*stride+s.x+x]=0x00224400+slot;
+}
 WmPalette WmCurrentPalette() {
     static const WmPalette palette = [] { WmPalette value{}; value.taskbar = 0x00abc123; return value; }();
     return palette;
@@ -366,6 +383,16 @@ int main() {
     CompositorBackdropInfo backdropInfo{};CHECK(CompositorGetBackdropInfo(&backdropInfo));
     CHECK(CompositorReadBackdropSpan(backdropInfo,2,1,4,backdrop));
     CHECK(backdrop[0]==0xff001a3a && backdrop[1]==0xff00000a && backdrop[2]==0xff00000b && backdrop[3]==0xff00000c);
+    // The renderer's backdrop capture uses the same output-local wallpaper
+    // placement as software composition, including spans across the seam.
+    g_deskWidth=6;g_deskHeight=2;g_deskOutputCount=2;
+    g_deskOutputs[0]={0,0,3,2};g_deskOutputs[1]={3,0,3,2};
+    CompositorBackdropInfo multiBackdrop{};
+    CHECK(CompositorGetBackdropInfo(&multiBackdrop));
+    CHECK(CompositorReadBackdropSpan(multiBackdrop,0,1,5,backdrop));
+    CHECK(backdrop[0]==0xff00000b && backdrop[1]==0xff00000c && backdrop[2]==0xff00000a &&
+          backdrop[3]==0xff00000b && backdrop[4]==0xff00000c);
+    g_deskWidth=8;g_deskHeight=6;g_deskOutputCount=0;
     uint32_t replacement[]={21,22,23,24,25,26};
     CompositorSetWallpaper(replacement,3,2);
     CHECK(!CompositorReadBackdropSpan(backdropInfo,2,2,4,backdrop));
@@ -885,6 +912,12 @@ int main() {
         shellRunning = false;
         count = RenderDesktopOverlay(pixels,CaptureShellFrame(8,6,603,0,0),rects,keys,records,opaque);
         CHECK(count == 1 && opaque == 1 && pixels[9] == 0 && pixels[47] == 0xffabc123);
+        // Both taskbars use their output-local model even before the shell
+        // service has a list. Their rendered pixels land on opposite sides.
+        twoOutputs = true;
+        count = RenderDesktopOverlay(pixels,CaptureShellFrame(8,6,604,0,0),rects,keys,records,opaque);
+        CHECK(count == 2 && opaque == 3 && pixels[40] == 0xff224400 && pixels[47] == 0xff224401);
+        twoOutputs = false;
         taskbarHidden = true;
         count = RenderDesktopOverlay(pixels,CaptureShellFrame(8,6,604,0,0),rects,keys,records,opaque);
         CHECK(count == 0 && opaque == 0 && !pixels[47]);

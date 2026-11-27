@@ -41,7 +41,13 @@ struct Attr { const char* path; const char* content; };
 Attr g_attrs[7];
 }  // namespace
 
-struct NvDrmFile { uint32_t references; KMutex lock; nvdrm::File core; };
+struct NvDrmFile {
+    uint32_t references;
+    KMutex lock;
+    nvdrm::File core;
+    uint64_t lastPollMs;
+    uint32_t slowGlassWaits;
+};
 
 // ---- completion poller: queued binds/execs and in-flight fences advance without an ioctl.
 namespace {
@@ -80,6 +86,7 @@ void Poller(void*) {
                     nvdrm::Pump(list[i]->core);
                     nvdrm::PumpExec(list[i]->core);
                     busy |= Busy(list[i]->core);
+                    __atomic_store_n(&list[i]->lastPollMs, ApicTickCount(), __ATOMIC_RELAXED);
                 }
                 KMutexUnlock(&list[i]->lock);
             } else {
@@ -204,12 +211,37 @@ int64_t NvDrmIoctl(NvDrmFile* f, uint64_t cmd, uint64_t arg) {
             return r;
         }
     }
-    const nvdrm::UserAccess u{nullptr,
+    const uint32_t nr = nvdrm::IocNr(cmd);
+    const nvdrm::IoctlLock lockClass = nvdrm::IoctlLockClass(cmd);
+    const bool syncWait = lockClass == nvdrm::IoctlLock::Wait;
+    const Process* caller = syncWait ? ProcessCurrent() : nullptr;
+    const bool trace = caller && (!strcmp(caller->exePath, "/boot/VKRENDER.ELF") ||
+                                  !strcmp(caller->exePath, "/BOOT/VKRENDER.ELF"));
+    struct WaitTiming {
+        NvDrmFile* file;
+        uint32_t sleeps = 0;
+        uint64_t maxSleep = 0, maxPollAge = 0;
+    } timing{f};
+    const nvdrm::UserAccess u{trace ? &timing : nullptr,
         [](void*, void* dst, uint64_t src, uint64_t n) { return CopyFromUser(dst, src, n); },
         [](void*, uint64_t dst, const void* src, uint64_t n) { return CopyToUser(dst, src, n); },
         [](void*) { return ClockNowNs(1); },
-        [](void*) { Process* self = ProcessCurrent(); if (!self || HasPendingSignals()) return false;
-                    self->wakeupTick = ApicTickCount() + 1; SchedulerBlockInterruptible(self); return !HasPendingSignals(); }};
+        [](void* ctx) {
+            Process* self = ProcessCurrent();
+            if (!self || HasPendingSignals()) return false;
+            const uint64_t begin = ApicTickCount();
+            self->wakeupTick = begin + 1;
+            SchedulerBlockInterruptible(self);
+            if (auto* t = static_cast<WaitTiming*>(ctx)) {
+                const uint64_t now = ApicTickCount();
+                const uint64_t polled = __atomic_load_n(&t->file->lastPollMs, __ATOMIC_RELAXED);
+                if (now - begin > t->maxSleep) t->maxSleep = now - begin;
+                if (polled && now >= polled && now - polled > t->maxPollAge)
+                    t->maxPollAge = now - polled;
+                ++t->sleeps;
+            }
+            return !HasPendingSignals();
+        }};
     // File-class ioctls that sleep (a synchronous VM_BIND behind queued async binds) release
     // the file lock while blocked, so the poller and other threads keep going (28 Nov).
     nvdrm::UserAccess locked = u;
@@ -221,22 +253,28 @@ int64_t NvDrmIoctl(NvDrmFile* f, uint64_t cmd, uint64_t arg) {
         self->wakeupTick = ApicTickCount() + 1; SchedulerBlockInterruptible(self);
         KMutexLock(&file->lock);
         return !HasPendingSignals(); };
-    const uint32_t nr = nvdrm::IocNr(cmd);
-    const nvdrm::IoctlLock lockClass = nvdrm::IoctlLockClass(cmd);
-    int64_t r;
+    if (nvdrm::IocType(cmd) == 'd' && nr == nvdrm::kDrmCommandBase + nvdrm::NV_EXEC &&
     if (lockClass == nvdrm::IoctlLock::None) {
         // Syncobj table and fences are self-locked; never pump without the file lock.
         r = nvdrm::Ioctl(f->core, u, cmd, arg, false);
     }
-    else if (lockClass == nvdrm::IoctlLock::Wait) {
+    else if (syncWait) {
         // Waits sleep without the file lock (GpuSyncTable has its own). Retire finished work
         // first only when the lock is free: the 1 ms poller pumps otherwise, and blocking here
         // queued every waiting thread behind VM_BIND/EXEC (BG3 level load, 27 Nov).
+        const uint64_t begin = trace ? ApicTickCount() : 0;
         if (KMutexTryLock(&f->lock)) {
             if (f->core.be) { if (f->core.job_count) nvdrm::Pump(f->core); nvdrm::PumpExec(f->core); }
             KMutexUnlock(&f->lock);
         }
+        const uint64_t entered = trace ? ApicTickCount() : 0;
         r = nvdrm::Ioctl(f->core, u, cmd, arg, false);
+        if (trace) {
+            const uint64_t elapsed = ApicTickCount() - begin;
+            if (elapsed >= 30 && __atomic_fetch_add(&f->slowGlassWaits, 1, __ATOMIC_RELAXED) % 20 == 0)
+                KPrintf("nv-drm: glass_wait ms=%lu entry=%lu sleeps=%u max_sleep=%lu poll_age=%lu rc=%ld\n",
+                        elapsed, entered - begin, timing.sleeps, timing.maxSleep, timing.maxPollAge, static_cast<long>(r));
+        }
     }
     else if (nvdrm::IocType(cmd) == 'd' && nr == nvdrm::kDrmCommandBase + nvdrm::NV_GEM_CPU_PREP) {
         nvdrm::CpuPrep prep{};
