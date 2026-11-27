@@ -172,6 +172,61 @@ result as a boost request with no confirmed clock change. If the
 observed state changes, compare GPU duration and presented fps across
 the matched runs.
 
+## gnb5 client upload follow-up
+
+The blur-off control reached 55.3 fps with native vkcube and 50.6 fps
+with the software path. P0 and PCIe Gen3 were observed under load.
+The timed boost comparison was within 0.4 fps. Across 118 timing windows
+in `gnb5-base-k.log`, median upload was 2.245 ms, atlas 0 ms, drawing
+0.585 ms, and the optimal-image-to-output copy 2.907 ms.
+
+The candidate's `gpu` records now include mean `upload_bytes` per
+frame. Compare with the baseline at the same window sizes. Use each
+of an idle desktop, a window with a small animated patch, and a cube
+updating most of its frame. The candidate compares only CPU snapshots
+whose kernel capture changed. It reuses the GPU texture for a kept
+snapshot and uploads the changed bounding rectangle otherwise. A
+padded 1600×1200 BGRA snapshot is 7,680,000 bytes of visible pixels.
+An aligned 64×32 update transfers 8,192 bytes in the planner, excluding
+the other layers. The existing Wayland and WM snapshot copies still
+run for changed client frames. Time `submit_us` as well as upload
+and overall present rate to check the CPU comparison's cost.
+
+Keep the same workload and two-head layout for the blur comparison.
+Record `atlas_us` and `draw_us` at rest, while moving a translucent
+window, and over an animated background. The first measures the atlas
+rebuild passes. The second includes the glass draw. Record atlas
+tile rebuilds/reuses from desktop renderer stats, along with fps.
+The gnb5 sample establishes the blur-off baseline only.
+
+## Remaining copy contracts
+
+The current CE already consumes Glass's pitch-linear output and copies
+each head's crop to scanout. The intermediate copy is needed because
+Mesa 26.0.6 NVK excludes color attachment support for
+`VK_IMAGE_TILING_LINEAR`. Its `DRM_FORMAT_MOD_LINEAR` route creates a
+tiled shadow, so it would retain a copy
+(`src/nouveau/vulkan/nvk_image.c`). The current scanout rings are
+pitch-linear. The next hardware candidate can export a color-renderable
+block-linear image and have CE copy its per-head crops. That needs
+format, modifier, pitch, plane offset and GOB geometry validated
+against the kernel's PRIME metadata. The CE map must use the matching
+PTE kind. Reuse the existing synchronous CE ticket and retain both the
+source and the destination on uncertain completion. Start with a
+known-pattern copy fixture for both crops and their seam, then enable
+the present mode. Keep the current pitch-linear handoff as its fallback.
+
+For client imports, the existing step-2 layer path gives CE a retained
+client BO through `BROOK_SYS_WM_SET_NV_LAYER`. It is currently disabled
+in Glass sets because a GPU-only WM client has no CPU snapshot for the
+renderer. To combine them, advertise a Glass source capability and use
+the desktop GPU source channel to pair a retained DMA-BUF and fence
+with window incarnation and commit. Admit formats and modifiers per
+device before omitting the snapshot. Release the producer buffer only
+after Vulkan stops sampling it, and keep the step-2 CPU fallback lease
+independent. Exercise renderer exit, rejected import, stale commits and
+layer removal beside the first native and software cube proof.
+
 ## Handoff
 
 The boot renderer captures the existing WM scene, rasterizes quads and blur

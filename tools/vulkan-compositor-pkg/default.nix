@@ -72,6 +72,8 @@ pkgs.stdenv.mkDerivation {
     $CC -std=c11 -O2 -Wall -Wextra -Werror -c quad_pass.c -o quad_pass.o
     $CC -std=c11 -O2 -Wall -Wextra -Werror quad_plan_test.c -o brook-quad-plan-test
     ./brook-quad-plan-test
+    $CC -std=c11 -O2 -Wall -Wextra -Werror quad_upload_damage_test.c -o brook-quad-upload-damage-test
+    ./brook-quad-upload-damage-test
     $CC -std=c11 -O2 -Wall -Wextra -Werror desktop_track_test.c -o brook-desktop-track-test
     ./brook-desktop-track-test
     $CC -std=c11 -O2 -Wall -Wextra -Werror graphics_layers_test.c -o brook-graphics-layers-test

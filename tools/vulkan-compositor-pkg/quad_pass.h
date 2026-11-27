@@ -67,6 +67,14 @@ BrookVkResult brook_vk_quad_pass_submit_backdrop(BrookVkQuadPass *,const uint32_
         const struct BrookVkQuadSource *sources,size_t count,const struct BrookVkQuadSource *output,
         const struct QuadPlan *plan,const struct QuadBackdrop *,const struct QuadRect *holes);
 int brook_vk_quad_pass_enable_backdrop(BrookVkQuadPass *);
+/* Optional CPU-readable snapshot with the same stride and offset as its
+ * buffer. A nonzero version stays unchanged only while the contents do.
+ * The caller keeps the pixels stable until GPU completion. */
+struct BrookVkQuadSnapshot { const uint32_t *pixels; uint64_t version; };
+BrookVkResult brook_vk_quad_pass_submit_snapshots(BrookVkQuadPass *,const uint32_t *scene,size_t words,
+        const struct BrookVkQuadSource *sources,size_t count,const struct BrookVkQuadSource *output,
+        const struct QuadPlan *,const struct QuadBackdrop *,const struct QuadRect *holes,
+        const struct BrookVkQuadSnapshot *);
 /* rebuilds/reuses count glass frames that did or did not recapture any
  * tile; tileRebuilds/tileReuses count tiles. With GPU timestamps (always
  * with BROOK_RENDER_BLUR=1 unless BROOK_RENDER_BLUR_TIMING=0): atlasNs sums
@@ -82,7 +90,7 @@ BrookVkResult brook_vk_quad_pass_poll(BrookVkQuadPass *);
 BrookVkResult brook_vk_quad_pass_wait(BrookVkQuadPass *,uint64_t timeoutNs);
 /* VkResult of the last failed submit or wait (0 when none). */
 int brook_vk_quad_pass_last_result(const BrookVkQuadPass *);
-struct BrookVkQuadCpuTiming { uint64_t queueNs,fenceNs,retireNs; unsigned outputImports; };
+struct BrookVkQuadCpuTiming { uint64_t queueNs,fenceNs,retireNs,uploadBytes; unsigned outputImports; };
 struct BrookVkQuadCpuTiming brook_vk_quad_pass_cpu_timing(const BrookVkQuadPass *);
 struct BrookVkQuadFrameTiming { uint64_t uploadNs,atlasNs,drawNs,outputNs; };
 int brook_vk_quad_pass_frame_timing(const BrookVkQuadPass *,struct BrookVkQuadFrameTiming *);
