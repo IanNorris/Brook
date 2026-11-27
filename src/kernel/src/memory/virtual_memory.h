@@ -88,7 +88,7 @@ bool VmmFramebufferCacheFlags(uint64_t physical,uint64_t bytes,uint64_t& flags);
 // Shared HHDM alias for framebuffers within the 16GiB direct map, otherwise 0.
 uint64_t VmmFramebufferMapping(uint64_t physical, uint64_t bytes);
 #ifdef BROOK_HOST_TEST
-void VmmHostSetKernelRoot(PageTable root);
+void VmmHostSetKernelRoot(PageTable root,uint64_t directMapEnd=0);
 bool VmmHostUsesKernelPtLock(PageTable root,VirtualAddress address);
 #ifndef BROOK_STANDALONE_TEST
 // A private test-only root: never attach to a process or switch CR3 to it.

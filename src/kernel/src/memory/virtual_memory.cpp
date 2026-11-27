@@ -56,6 +56,7 @@ static bool HostOwnerExperiment(PageTable) {return false;}
 
 // The kernel's PML4 physical address, captured at init time.
 static PhysicalAddress g_kernelCR3{};
+static uint64_t g_directMapEnd;
 // User PML4s share their upper half with the kernel. An explicit kernel CR3
 // and a shared upper-half leaf must use the same lock as KernelPageTable.
 // Use the PML4 index rather than a canonical-address comparison: the walker
@@ -65,7 +66,10 @@ static IrqSpinLock& PageTableLock(PageTable pt,VirtualAddress address) {
         ? g_kernelPtLock : g_userPtLock;
 }
 #ifdef BROOK_HOST_TEST
-void VmmHostSetKernelRoot(PageTable root) { g_kernelCR3 = root.pml4; }
+void VmmHostSetKernelRoot(PageTable root,uint64_t directMapEnd) {
+    g_kernelCR3=root.pml4;
+    g_directMapEnd=directMapEnd;
+}
 bool VmmHostUsesKernelPtLock(PageTable root,VirtualAddress address) {return &PageTableLock(root,address)==&g_kernelPtLock;}
 #ifndef BROOK_STANDALONE_TEST
 bool VmmHostOwnerExperimentActive(PageTable root) {return HostOwnerExperiment(root);}
@@ -298,8 +302,6 @@ static uint64_t WithInlineOwner(uint64_t raw,uint16_t owner) {
 // ---------------------------------------------------------------------------
 // Public API
 // ---------------------------------------------------------------------------
-
-static uint64_t g_directMapEnd;
 
 static bool CpuHas1GiBPages()
 {

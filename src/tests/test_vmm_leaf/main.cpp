@@ -3052,9 +3052,13 @@ static void kernelAliasInspection() {
     constexpr uint64_t target=0x12345000;
     root[0]=(aliasTestBase+pageSize)|3;pdpt[0]=(aliasTestBase+2*pageSize)|3;
     pd[(target>>21)&511]=(aliasTestBase+3*pageSize)|3;pt[(target>>12)&511]=target|3;
-    VmmHostSetKernelRoot(PageTable(PhysicalAddress(aliasTestBase)));KernelAliasMapping identity{},direct{};
+    const auto rootTable=PageTable(PhysicalAddress(aliasTestBase));
+    VmmHostSetKernelRoot(rootTable,4ull<<30);KernelAliasMapping identity{},direct{};
     CHECK(VmmInspectKernelAliases(target,identity,direct) && identity.present && direct.present &&
           identity.physical==target && direct.physical==target && identity.pageShift==12 && identity.patIndex==0);
+    VmmHostSetKernelRoot(rootTable,aliasTestBase+pageSize);
+    CHECK(!VmmInspectKernelAliases(target,identity,direct)); // PDPT frame at the exclusive bound
+    VmmHostSetKernelRoot(rootTable,4ull<<30);
     aliasTestDeny=true;CHECK(!VmmInspectKernelAliases(target,identity,direct) && !identity.present && !direct.present);
     aliasTestDeny=false;VmmHostSetKernelRoot({});aliasTestBase=0;CHECK(!munmap(region,4*pageSize));
 }
