@@ -225,7 +225,8 @@ void FileObjectDispose(FileObject* object) {
     if(object->recordLocks.head)KernelPanic("file object: disposing record locks");
     // A description whose last reference left through an in-flight SCM_RIGHTS
     // record skips FlockRelease; its whole-file lock dies with the inode.
-    RecordLockFree(object->flockLocks.head);object->flockLocks.head=nullptr;
+    for(auto* node=object->flockLocks.head;node;) { auto* next=node->next;kfree(node);node=next; }
+    object->flockLocks.head=nullptr;
     if(object->mappings || object->mappingRegistrations || object->writebackVnode)
         KernelPanic("file object: disposing retained inode");
     ClearPages(object);
