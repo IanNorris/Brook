@@ -1,3 +1,4 @@
+#include "direct_map_limit.h"
 #include "virtual_memory.h"
 #include "physical_memory.h"
 #include "pte_owner_sidecars.h"
@@ -315,7 +316,7 @@ void VmmInit()
     // hand out page-table pages above the direct map and any subsequent
     // WalkToPtr will fault writing to an unmapped kernel address.
     // (GIMP triggered this with the previous 4GB cap on an 8GB VM.)
-    static constexpr uint64_t DMAP_GB = 16;
+    static constexpr uint64_t DMAP_GB = kDirectMapBytes >> 30;   // direct_map_limit.h (the PMM frees only below it)
     static constexpr uint64_t PAGE_2MB = 0x80ULL; // PS bit
 
     uint64_t* pdptPtr = reinterpret_cast<uint64_t*>(pdptPhys.raw()); // identity-mapped

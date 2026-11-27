@@ -7,6 +7,7 @@
 #include "portio.h"
 #include "string.h"
 #include "../memory/virtual_memory.h"  // PhysToVirt (direct map) for frame poison
+#include "../memory/direct_map_limit.h"
 #include "../ksym_addrs.h"             // KsymFindByAddr for callstack symbolization
 
 // Forward-declared to avoid circular headers.
@@ -791,12 +792,16 @@ void PmmInit(const BootProtocol* proto)
     }
     if (g_totalPages > MAX_PHYS_PAGES) g_totalPages = MAX_PHYS_PAGES;
 
-    // Step 3: Free all regions that the memory map says are usable.
+    // Step 3: Free all regions that the memory map says are usable, inside the kernel direct
+    // map only (direct_map_limit.h); RAM above it stays marked used.
+    uint64_t aboveMapPages = 0;
     for (uint32_t i = 0; i < proto->memoryMapCount; i++)
     {
         const MemoryDescriptor& d = proto->memoryMap[i];
-        if (d.type == MemoryType::Free)
-            MarkRangeFree(d.physicalStart, d.pageCount);
+        if (d.type != MemoryType::Free) continue;
+        const uint64_t below = PagesBelowLimit(d.physicalStart, d.pageCount, kDirectMapBytes);
+        MarkRangeFree(d.physicalStart, below);
+        aboveMapPages += d.pageCount - below;
     }
 
     // Step 4: Re-mark regions that must stay reserved.
@@ -826,6 +831,12 @@ void PmmInit(const BootProtocol* proto)
             MarkRangeUsed(d.physicalStart, d.pageCount);
     }
 
+    // Boot assertion: no free frame outside the direct map.
+    for (uint64_t idx = kDirectMapBytes / PAGE_SIZE; idx < g_totalPages; ++idx)
+        if (!IsUsed(idx)) { SerialPrintf("PMM: FATAL free frame %lx above the direct map\n", (unsigned long)idx); SetUsed(idx); g_freePages--; }
+    if (aboveMapPages)
+        SerialPrintf("PMM: %u MB of RAM above the %u GiB direct map left unused\n",
+                     static_cast<uint32_t>((aboveMapPages * PAGE_SIZE) >> 20), static_cast<uint32_t>(kDirectMapBytes >> 30));
     SerialPrintf("PMM: %u MB free of %u MB total physical\n",
                  static_cast<uint32_t>((g_freePages * PAGE_SIZE) / (1024 * 1024)),
                  static_cast<uint32_t>((g_totalPages * PAGE_SIZE) / (1024 * 1024)));
