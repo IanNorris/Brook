@@ -141,6 +141,8 @@ foreach(_t test_nv_gsp_fw test_nv_gsp_core test_nv_gsp_queue test_nv_gsp_boot te
     target_compile_options(${_t} PRIVATE "-iquote${BROOK_ROOT}/src/kernel/src")
     set_tests_properties(${_t} PROPERTIES ENVIRONMENT "${_nv_gsp_env}")
 endforeach()
+add_host_test(test_nv_drm_slots)
+target_compile_options(test_nv_drm_slots PRIVATE "-iquote${BROOK_ROOT}/src/kernel/src")
 add_host_test(test_nv_drm_core "${BROOK_ROOT}/src/kernel/src/gpu_sync.cpp")
 target_compile_definitions(test_nv_drm_core PRIVATE BROOK_HOST_TEST)
 target_compile_options(test_nv_drm_core PRIVATE -UNDEBUG "-iquote${BROOK_ROOT}/src/kernel/src")

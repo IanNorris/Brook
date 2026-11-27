@@ -36,6 +36,7 @@
 #include "nv_disp_live.h"
 #include "stall_watch.h"
 #include "nv_drm.h"
+#include "nv_drm_slots.h"
 #include "nv_vram_heap.h"
 #include "memory/mapping_ranges.h"
 #include "platform_power.h"
@@ -1946,6 +1947,8 @@ struct Chan {
 };
 Vas g_vas[kMaxVas];
 Chan g_chan[kMaxChans];
+nvdrm::SlotTable<kMaxVas> g_vasSlots;    // slot ownership (create/destroy race, nv_drm_slots.h)
+nvdrm::SlotTable<kMaxChans> g_chanSlots;
 volatile bool g_dead[kChidFirst + kChidCount];
 uint32_t g_grce = 0;                  // GR runlist copy engine (RM engine type), from the device info table
 volatile bool g_minObjects = false;   // `nv-gsp drm minobj on`: only TURING_A + COMPUTE_A on channels (Xid 62 A/B)
@@ -2037,23 +2040,38 @@ bool NvdSysAlloc(void*, uint64_t bytes, uint64_t* cookie) {
 void NvdSysFree(void*, uint64_t cookie) { MappingBackingUnref(reinterpret_cast<NvDrmSysPages*>(cookie)->life); }
 
 bool NvdVasCreate(void*, uint64_t, uint64_t, uint32_t* out) {
-    uint32_t i = 0; while (i < nvd::kMaxVas && nvd::g_vas[i].used) ++i;
-    if (i == nvd::kMaxVas) return false;
+    uint32_t i = 0;
+    if (!nvd::g_vasSlots.Reserve(&i)) return false;   // exclusive until Publish/Release (nv_drm_slots.h)
     nvd::Vas& v = nvd::g_vas[i];
     v = nvd::Vas{}; v.s.base = nvd::kClientBase + i * 0x400; v.s.external = true; v.s.h_vas = v.s.base + grh::kVaspace;
+    bool recovered = false;
     if (!NvdWithRm("VM_INIT vaspace", [&](auto& x, auto&, const ChipOps&) {
-            if (x.OpenVas(v.s)) return true;
-            x.Close(v.s); return false; })) return false;
-    v.used = true; *out = i;
-    KPrintf("nv-drm: VAS %u created (client %x, root %lx)\n", i, v.s.base, (unsigned long)v.s.root);
+            return nvdrm::OpenRecoveringStaleClient(
+                [&] { return x.OpenVas(v.s); },
+                [&] { return v.s.nlive == 0 && x.r.rm_status == nvdrm::kRmErrInsertDuplicateName; },
+                [&] { x.Close(v.s); },
+                [&] {   // a client with this handle outlived its slot: free it (and its object tree)
+                    const bool freed = x.api.Free(v.s.base, 0, v.s.base);
+                    KPrintf("nv-drm: VAS %u: stale RM client %x %s\n", i, v.s.base, freed ? "freed, retrying" : "could not be freed");
+                    const uint32_t base = v.s.base, h_vas = v.s.h_vas;
+                    v.s = GrScope{}; v.s.base = base; v.s.external = true; v.s.h_vas = h_vas;
+                    return freed; },
+                &recovered); })) {
+        nvd::g_vasSlots.Release(i);
+        return false;
+    }
+    v.used = true; nvd::g_vasSlots.Publish(i); *out = i;
+    KPrintf("nv-drm: VAS %u created (client %x, root %lx)%s\n", i, v.s.base, (unsigned long)v.s.root,
+            recovered ? " after freeing a stale client" : "");
     return true;
 }
 void NvdVasDestroy(void*, uint32_t vas) {
-    if (vas >= nvd::kMaxVas || !nvd::g_vas[vas].used) return;
+    if (vas >= nvd::kMaxVas || !nvd::g_vasSlots.Live(vas) || !nvd::g_vas[vas].used) return;
     KPrintf("nv-drm: VAS %u free: %u objects\n", vas, nvd::g_vas[vas].s.nlive);
     (void)NvdWithRm("vaspace free", [&](auto& x, auto&, const ChipOps&) { const uint32_t n = x.Close(nvd::g_vas[vas].s);
         KPrintf("nv-drm: VAS %u freed %u\n", vas, n); return true; });
     nvd::g_vas[vas].used = false;   // page tables stay in the GR arena (bump allocator) until RM unload
+    nvd::g_vasSlots.Release(vas);
 }
 bool NvdVasMap(void*, uint32_t vas, uint64_t va, nvdrm::Aper aper, uint64_t backing, uint64_t off, uint64_t bytes, uint8_t kind) {
     if (vas >= nvd::kMaxVas || !nvd::g_vas[vas].used) return false;
@@ -2078,17 +2096,18 @@ bool NvdVasFlush(void*, uint32_t vas) {
 bool NvdChanCreate(void*, uint32_t vas, uint32_t engine, uint32_t* out) {
     namespace rm = rm570;
     if (vas >= nvd::kMaxVas || !nvd::g_vas[vas].used || engine != 0x01) return false;   // GR only for now
-    uint32_t i = 0; while (i < nvd::kMaxChans && nvd::g_chan[i].used) ++i;
-    uint32_t chid = 0; for (uint32_t k = 0; k < nvd::kChidCount && !chid; ++k) {
-        bool taken = false; for (auto& c : nvd::g_chan) taken |= c.used && c.chid == nvd::kChidFirst + k;
-        if (!taken) chid = nvd::kChidFirst + k; }
-    if (i == nvd::kMaxChans || !chid) return false;
+    // One chid per channel slot (kMaxChans <= kChidCount): reserving the slot reserves the chid,
+    // so concurrent creates in different files can't pick the same slot or chid.
+    static_assert(nvd::kMaxChans <= nvd::kChidCount, "a chid per channel slot");
+    uint32_t i = 0;
+    if (!nvd::g_chanSlots.Reserve(&i)) return false;
+    const uint32_t chid = nvd::kChidFirst + i;
     nvd::Chan& ch = nvd::g_chan[i];
     ch = nvd::Chan{}; ch.vas = vas; ch.chid = chid; nvd::g_dead[chid] = false;
     auto sys = [](M2Sys* m, uint32_t bytes) { DmaRegion d; if (!RmAlloc(bytes, &d)) return false;
         m->cpu = d.cpu; m->bus = d.bus; m->bytes = d.bytes; return true; };
     if (!sys(&ch.gpfifo, 0x1000) || !sys(&ch.kpush, 0x1000) || !sys(&ch.sem, 0x1000) || !MthdbufAlloc(g_gr.mthdbuf_size ? g_gr.mthdbuf_size : 0x1000, &ch.mthdbuf))
-        return false;
+        { nvd::g_chanSlots.Release(i); return false; }   // already-made RM-lifetime regions stay until RM unload
     nvd::Vas& v = nvd::g_vas[vas];
     ch.va = nvd::kRingVa + uint64_t(i) * 0x10000;
     GrScope& s = ch.s;
@@ -2143,8 +2162,8 @@ bool NvdChanCreate(void*, uint32_t vas, uint32_t engine, uint32_t* out) {
         if (!good) x.Close(s);
         return good;
     });
-    if (!ok) return false;
-    ch.used = true; *out = i;
+    if (!ok) { nvd::g_chanSlots.Release(i); return false; }
+    ch.used = true; nvd::g_chanSlots.Publish(i); *out = i;
     KPrintf("nv-drm: channel %u (chid %u) in VAS %u, not scheduled until its first EXEC\n", i, chid, vas);
     return true;
 }
@@ -2154,6 +2173,7 @@ void NvdChanDestroy(void*, uint32_t chan) {
     (void)NvdWithRm("CHANNEL_FREE", [&](auto& x, auto&, const ChipOps&) { const uint32_t n = x.Close(nvd::g_chan[chan].s);
         KPrintf("nv-drm: channel %u freed %u\n", chan, n); return true; });
     nvd::g_chan[chan].used = false;   // its sysmem pages are RM-lifetime regions (freed at RM unload)
+    nvd::g_chanSlots.Release(chan);
 }
 bool NvdSchedule(nvd::Chan& ch) {
     namespace rm = rm570;
