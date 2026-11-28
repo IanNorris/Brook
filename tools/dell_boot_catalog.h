@@ -168,8 +168,6 @@ static int catalog_migrate(void) {
         fputs("BOOT_CATALOG_FAIL wait for legacy guarded boot confirmation before migration\n",stderr);
         return 42;
     }
-    const time_t now=time(NULL);
-    if(now<=0)return 42;
     struct statvfs space;
     if(fstatvfs(dell_catalog_root,&space)||!space.f_frsize||
        space.f_frsize>UINT64_MAX/32 || space.f_bavail>UINT64_MAX/space.f_frsize)return 43;
@@ -198,10 +196,9 @@ static int catalog_migrate(void) {
                                  ((entry->initrdBytes+cluster-1)/cluster)*cluster;
         if(required>UINT64_MAX-pairSpace)return 43;
         required+=pairSpace;
-        if(healthy[slot]) {
-            entry->verifiedDate=(uint64_t)now;
-            entry->verifiedOrder=(uint64_t)used+1;
-        }
+        // The old health banks establish eligibility and generation order,
+        // but did not retain a confirmation timestamp.
+        if(healthy[slot])entry->verifiedOrder=(uint64_t)used+1;
         if((int)record_index==pinned)entry->flags=BROOK_BOOT_CATALOG_PINNED;
         memcpy(entry->kernelSha,record+40,32);
         memcpy(entry->initrdSha,record+72,32);

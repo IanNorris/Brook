@@ -340,14 +340,18 @@ assert not (out/'BOOT0.TBL').exists()
 loader = out/'EFI/BOOT/BOOTX64.EFI'
 loader.parent.mkdir(parents=True)
 loader.write_bytes(bytes(128) + 'BROOK-BOOT-CATALOG-1'.encode('utf-16-le') + bytes(2))
+# A torn first migration table must not supersede the still-valid legacy boot.
+(out/'BOOT0.TBL').write_bytes(b'torn catalog')
 migrated = catalog('migrate')
 assert migrated['restart_required'] and (out/'BOOT0.TBL').read_bytes() == (out/'BOOT1.TBL').read_bytes()
+assert (out/'BOOTCAT.OK').read_bytes() == b''
 slots = catalog('list', '0', '0')
 assert slots['active'] == migrated['id'] and slots['running'] is None
 slot_a, slot_b, slot_c = slots['slots']
-assert slot_a['pinned'] and slot_a['verified_date']
-assert slot_b['id'] == migrated['id'] and slot_b['verified_date']
-assert slot_c['verified_date'] is None
+assert slot_a['pinned'] and slot_a['verified_order'] > 0
+assert slot_b['id'] == migrated['id'] and slot_b['verified_order'] > slot_a['verified_order']
+assert slot_c['verified_order'] == 0
+assert all(slot['verified_date'] is None for slot in slots['slots'])
 assert legacy == {**hashes(), **{name: (out/name).read_bytes()
     for name in ('BOOTSTAT.BIN', 'BOOTST3.BIN')}}
 catalog_attest(slot_b)
@@ -366,7 +370,8 @@ catalog_attest(slot_c, token + 1, True)
 catalog('verify', expected=45)
 catalog_attest(slot_c, token, True)
 assert catalog('verify')['id'] == slot_c['id']
-assert catalog('list', '0', '0')['slots'][-1]['verified_order'] > slot_b['verified_order']
+verified_c = catalog('list', '0', '0')['slots'][-1]
+assert verified_c['verified_order'] > slot_b['verified_order'] and verified_c['verified_date']
 
 # A new transfer on catalog media retains the legacy authenticated wire
 # and extends the catalog. Legacy commands must never mutate this media.
