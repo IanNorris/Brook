@@ -769,7 +769,7 @@ static Vnode* GenPidStat(const ProcessSnapshot& proc)
         "%u (%s) %c %u %u %u 0 -1 0 "
         "0 0 0 0 %lu %lu 0 0 "
         "%d %d %u 0 0 %lu %lu "
-        "0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 %d %u %u "
+        "0 0 0 0 0 0 0 0 0 0 0 0 0 0 %d %u %u "
         "0 0 0 0 0 0 0 0 0 0 0\n",
         proc.viewTid ? proc.viewTid : proc.pid, proc.name, StateChar(proc.state),
         proc.viewTid ? proc.viewParent : proc.parentPid,
