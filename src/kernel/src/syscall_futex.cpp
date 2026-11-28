@@ -412,7 +412,8 @@ static bool RobustRead(Process* actor,AddressSpaceState* space,uint64_t address,
 }
 #include "syscall_futex_pi.inc"
 
-static bool RobustWord(Process* actor,Process* target,AddressSpaceState* space,uint64_t address,bool pending)
+static bool RobustWord(Process* actor,Process* target,AddressSpaceState* space,
+                       uint64_t address,bool pending,bool pi)
 {
     constexpr uint32_t OwnerMask=0x3fffffff,Waiters=0x80000000,Died=0x40000000;
     const uint32_t targetTid = ProcessVisibleTid(target, ProcessPidView(target));
@@ -438,11 +439,11 @@ static bool RobustWord(Process* actor,Process* target,AddressSpaceState* space,u
             auto* word=reinterpret_cast<uint32_t*>(PhysToVirt(physical).raw());
             const uint64_t flags=IrqSpinLockAcquire(&g_futexLock);
             observed=__atomic_load_n(word,__ATOMIC_ACQUIRE);
-            if(pending && !(observed&OwnerMask)) {wake=true;done=true;}
+            if(pending && !(observed&OwnerMask)) {wake=!pi;done=true;}
             else if((observed&OwnerMask)!=targetTid)done=true;
             else if(access&2) {
                 const uint32_t replacement=(observed&Waiters)|Died;
-                wake=(observed&Waiters)!=0;
+                wake=!pi && (observed&Waiters)!=0;
                 done=__atomic_compare_exchange_n(word,&observed,replacement,false,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE);
             }
             IrqSpinLockRelease(&g_futexLock,flags);
@@ -466,6 +467,9 @@ void RobustFutexCleanup(Process* target)
         if(state>=2)return;
         if(__atomic_compare_exchange_n(&target->robustExitState,&state,2,false,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE))break;
     }
+    // Synchronize with an unlock or owner-death handoff that selected this
+    // waiter just before the exit state changed, before reading list_pending.
+    PiFutexCancelProcess(target);
     auto* space=target->addressSpace;
     AddressSpaceRef(space);
     const uint64_t head=__atomic_exchange_n(&target->robustListHead,0,__ATOMIC_ACQ_REL);
@@ -482,13 +486,13 @@ void RobustFutexCleanup(Process* target)
             const uint64_t node=entry&~uint64_t{1};uint64_t next=0,word=0;
             const bool gotNext=RobustRead(actor,space,node,&next,8);
             if(node!=(list.pending&~uint64_t{1}) &&
-               (!address(entry,word) || !RobustWord(actor,target,space,word,false)))break;
+               (!address(entry,word) || !RobustWord(actor,target,space,word,false,(entry&1)!=0)))break;
             if(!gotNext)break;
             entry=next;
         }
         uint64_t word=0;
         if(list.pending && address(list.pending,word))
-            (void)RobustWord(actor,target,space,word,true);
+            (void)RobustWord(actor,target,space,word,true,(list.pending&1)!=0);
     }
     // Read every dying-owner list link before waking a PI successor: glibc
     // immediately reuses the acquired mutex's embedded next pointer when it

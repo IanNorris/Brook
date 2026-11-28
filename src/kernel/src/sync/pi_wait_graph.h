@@ -166,6 +166,19 @@ public:
         return true;
     }
 
+    // A terminating task will never consume a completion. Retire only its
+    // outgoing edge, leaving any ownership already transferred to it for
+    // the normal owner-exit pass.
+    bool Retire(PiIdentity waiter) {
+        const auto* node = Get(waiter);
+        if (!node) return false;
+        if (node->state == PiWaitState::Waiting) DropReference(node->owner);
+        DropReference(waiter);
+        nodes_[waiter.pid] = {};
+        Recompute();
+        return true;
+    }
+
 private:
     static bool Valid(PiIdentity task) { return task.pid < Capacity && task.incarnation; }
     bool Compatible(PiIdentity task) const {

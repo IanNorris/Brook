@@ -102,6 +102,26 @@ static void IdentityAndCapacity() {
     CheckEmpty(graph);
 }
 
+static void RetireDuringOwnerExit() {
+    Graph graph{};
+    assert(graph.Enqueue(A, Task(2), 0, Task(1), 3) == PiGraphResult::Ok);
+    assert(graph.Enqueue(A, Task(3), 1, Task(1), 3) == PiGraphResult::Ok);
+    assert(graph.Enqueue(A, Task(4), 2, Task(1), 3) == PiGraphResult::Ok);
+    assert(!graph.Retire(Task(2, 9)));
+    assert(graph.Retire(Task(2)));
+    assert(graph.Next(A, Task(1))->waiter == Task(3));
+    assert(graph.Donation(Task(1)) == 1);
+    assert(graph.Handoff(A, Task(1), Task(3)) == PiGraphResult::Ok);
+    // Exit can follow the word CAS but precede return from FUTEX_LOCK_PI.
+    // Retiring the completion must preserve the new owner's dependent.
+    assert(graph.Retire(Task(3)));
+    assert(!graph.Get(Task(3)));
+    assert(graph.FirstOwnedBy(Task(3))->waiter == Task(4));
+    assert(graph.Handoff(A, Task(3), Task(4)) == PiGraphResult::Ok);
+    assert(graph.Consume(Task(4)));
+    CheckEmpty(graph);
+}
+
 // Independent slow oracle: donor rank is the minimum base among all tasks
 // that can reach an owner by following the blocking relation. Exercise long
 // chains in both PID directions, merges, grants and cancellations in 20k steps.
@@ -177,6 +197,7 @@ int main() {
     FifoAndDeathTransfer();
     IdentityAndCapacity();
     LinuxPriorityRanks();
+    RetireDuringOwnerExit();
     RandomizedOracle();
     std::puts("test_pi_wait_graph: ALL PASS (including 20000-step oracle)");
 }
