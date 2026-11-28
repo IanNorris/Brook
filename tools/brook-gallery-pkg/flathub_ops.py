@@ -263,7 +263,18 @@ def launch_app(installation, origin, app_id):
     # Brook desktop wrappers use host paths that do not exist in the sandbox.
     for name in ("FONTCONFIG_FILE", "FONTCONFIG_PATH", "GSETTINGS_SCHEMA_DIR"):
         os.environ.pop(name, None)
-    installation.launch(app.get_name(), app.get_arch(), app.get_branch(), app.get_commit(), None)
+    # libflatpak starts the app in the background with inherited output. Keep
+    # that output on the desktop's diagnostic stream so the app cannot hold
+    # the Gallery protocol pipe open or write protocol messages.
+    stdout = sys.stdout.fileno()
+    sys.stdout.flush()
+    saved = os.dup(stdout)
+    try:
+        os.dup2(sys.stderr.fileno(), stdout)
+        installation.launch(app.get_name(), app.get_arch(), app.get_branch(), app.get_commit(), None)
+    finally:
+        os.dup2(saved, stdout)
+        os.close(saved)
 
 
 def main(argv):
