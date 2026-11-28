@@ -425,6 +425,7 @@ add_executable(kernel
     src/procfs_vfs.cpp
     src/net.cpp
     src/core_dump.cpp
+    src/fault_signal_log.cpp
     src/core_autodump.cpp
     src/shutdown.cpp
     src/platform_power.cpp

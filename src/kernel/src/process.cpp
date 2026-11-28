@@ -1,5 +1,6 @@
 #include "path_buffer.h"
 #include "core_autodump.h"
+#include "fault_signal_log.h"
 #include "signal_defaults.h"
 #include "signal_restart.h"
 #include "syscall_timing.h"
@@ -2031,6 +2032,9 @@ extern "C" void IrqSignalProbe(void* raw, FxsaveArea* entryFp,unsigned source) {
     const uint64_t handlerMask=(savedMask|action.mask|((action.flags&SA_NODEFER)?0:(1ULL<<(signum-1)))) & ~((1ULL<<8)|(1ULL<<18));
     const int previousStackFlags=SignalAltstackFlags(proc->sigAltstackSp,proc->sigAltstackSize,proc->sigAltstackFlags,frame.rsp);
     const bool useAlt=(action.flags&SA_ONSTACK) && previousStackFlags==0;
+    if(signum==6)
+        QueueFaultSignalLog(proc,signum,info.si_code,frame.rip,0,true,useAlt || previousStackFlags==1,
+                            FaultSignalSource::Delivery);
     uint64_t userRsp=0;
     const bool valid=UserReturnAddress(action.handler) && PlaceSignalFrame(frame.rsp,proc->sigAltstackSp,
         proc->sigAltstackSize,useAlt,sizeof(SignalFrame)+SIGNAL_FP_EXTRA,&userRsp,previousStackFlags==1);
@@ -2190,6 +2194,14 @@ extern "C" int64_t SyscallCheckSignals(SyscallFrame* frame, int64_t syscallResul
     KernelSigaction sa = ReadSignalAction(pid,signum - 1);
     if (seccompTrap && (sa.handler == 1 || (proc->sigMask & (1ULL << (signum - 1)))))
         sa = {}; // A blocked or ignored synchronous SIGSYS forces the default.
+
+    if (signum==6 && sa.handler!=1) {
+        const int stack=SignalAltstackFlags(proc->sigAltstackSp,proc->sigAltstackSize,
+                                          proc->sigAltstackFlags,frame->rsp);
+        QueueFaultSignalLog(proc,signum,signalInfo.si_code,frame->rcx,0,sa.handler>1,
+                            sa.handler>1 && (stack==1 || (stack==0 && (sa.flags&SA_ONSTACK))),
+                            FaultSignalSource::Delivery);
+    }
 
     // SIG_DFL (0) — default action
     if (sa.handler == 0)

@@ -11,6 +11,7 @@
 #include "boot_stick.h"
 #include "live_store.h"
 #include "core_autodump.h"
+#include "fault_signal_log.h"
 #include "lastlog.h"
 #include "desktop_identity.h"
 namespace brook { void LifecycleChannelConfigure(); void LifecycleChannelStart(); }
@@ -1250,6 +1251,7 @@ __attribute__((noreturn)) static void KernelMainBody(brook::BootProtocol* bootPr
         // barrier, closing the freed-while-mapped cross-domain reuse window.
         brook::PmmStartDrainThread();
         brook::ProcessStartCleanupWorker();
+        brook::StartFaultSignalLog();
 #if !defined(BROOK_SSD_GUARD_CHECK) || defined(BROOK_SSD_GUARDED_DESKTOP)
         brook::CoreAutoStart();
 #endif

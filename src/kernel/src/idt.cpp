@@ -34,6 +34,7 @@
 #include "user_copy.h"
 #include "signal_frame_layout.h"
 #include "signal_altstack.h"
+#include "fault_signal_log.h"
 #include "signal_fp_user.h"
 
 using brook::SerialPrintf;
@@ -297,6 +298,21 @@ extern "C" void ProcessDumpFrameMappers(uint64_t targetPhys);  // BRO-179 (sched
 extern "C" bool PmmDecodePoison(uint64_t qword);  // BRO-179 forensic (physical_memory.cpp)
 extern "C" int  PmmDumpFreeLogNoLock(uint64_t phys);   // BRO-179 fault-context (no g_pmmLock)
 extern "C" bool PmmDecodePoisonNoLock(uint64_t qword); // BRO-179 fault-context (no g_pmmLock)
+
+static int ExceptionToSignal(uint8_t vector)
+{
+    switch (vector) {
+        case 0: case 16: case 19: return 8; // SIGFPE
+        case 1: case 3: return 5; // SIGTRAP
+        case 6: return 4; // SIGILL
+        case 17: return 7; // SIGBUS
+        default: return 11; // SIGSEGV
+    }
+}
+
+static constexpr int32_t SI_KERNEL = 0x80;
+static constexpr int32_t SEGV_MAPERR = 1;
+static constexpr int32_t SEGV_ACCERR = 2;
 
 static void HandleException(uint8_t vector, InterruptFrame* frame, uint64_t errorCode, bool hasErrorCode, bool swapgsDone = false,
                             const uint64_t* capturedFaultAddress = nullptr,int signalOverride = 0)
@@ -698,6 +714,13 @@ static void HandleException(uint8_t vector, InterruptFrame* frame, uint64_t erro
         // Print ELF bounds to disambiguate which binary the process was actually running.
         // Useful when the process name may be stale (e.g. after exec before name update).
         brook::Process* diagProc = brook::ProcessCurrent();
+        const int faultSignal = signalOverride ? signalOverride : ExceptionToSignal(vector);
+        if (diagProc && !swapgsDone && vector < 32) {
+            const auto action = brook::ReadSignalAction(diagProc->tgid, faultSignal - 1);
+            const uint64_t address = vector == 0 || vector == 16 || vector == 19 ? frame->ip : 0;
+            brook::QueueFaultSignalLog(diagProc, faultSignal, SI_KERNEL, frame->ip, address,
+                                      action.handler > 1, false, brook::FaultSignalSource::LegacyException);
+        }
         if (diagProc)
         {
             ExcPutsRaw(cpuTag); ExcPutsRaw("  ELF base=");
@@ -719,12 +742,6 @@ static void HandleException(uint8_t vector, InterruptFrame* frame, uint64_t erro
         // The quiesce wait requires interrupts enabled (sti above).
         // Record a fatal signal separately from the diagnostic exception
         // vector, so wait4 reports a crash rather than a normal exit code.
-        int faultSignal = 11; // SIGSEGV: page/protection and other user faults
-        if (vector == 0 || vector == 16 || vector == 19) faultSignal = 8; // SIGFPE
-        else if (vector == 1 || vector == 3) faultSignal = 5; // SIGTRAP
-        else if (vector == 6) faultSignal = 4; // SIGILL
-        else if (vector == 17) faultSignal = 7; // SIGBUS (alignment check)
-        if(signalOverride)faultSignal=signalOverride;
         if (diagProc)
             brook::SchedulerKillThreadGroup(diagProc->tgid, diagProc,
                                             -static_cast<int>(vector), faultSignal);
@@ -887,24 +904,6 @@ static void HandleDoubleFault(InterruptFrame* frame, uint64_t errorCode)
 // Has access to all GPRs via FullExceptionFrame, enabling signal delivery
 // that redirects user-mode execution to a registered signal handler.
 // ---------------------------------------------------------------------------
-
-// Map exception vectors to Linux signal numbers.
-static int ExceptionToSignal(uint8_t vector)
-{
-    switch (vector) {
-    case  0: return 8;   // #DE → SIGFPE
-    case  6: return 4;   // #UD → SIGILL
-    case 13: return 11;  // #GP → SIGSEGV
-    case 14: return 11;  // #PF → SIGSEGV
-    default: return 11;  // default to SIGSEGV
-    }
-}
-
-// SI_KERNEL code for synchronous exceptions
-static constexpr int32_t SI_KERNEL = 0x80;
-// SEGV_MAPERR / SEGV_ACCERR codes
-static constexpr int32_t SEGV_MAPERR = 1;
-static constexpr int32_t SEGV_ACCERR = 2;
 
 extern "C" void HandleExceptionFull(FullExceptionFrame* ef, uint64_t vector,
                                     brook::FxsaveArea* entryFp)
@@ -1393,6 +1392,19 @@ extern "C" void HandleExceptionFull(FullExceptionFrame* ef, uint64_t vector,
     }
 
     // --- User-mode fault ---
+    auto* proc = brook::ProcessCurrent();
+    const int signum = mappingSignal ? mappingSignal : ExceptionToSignal(static_cast<uint8_t>(vector));
+    const int32_t signalCode = mappingSignal ? mappingSignalCode :
+        vector == 14 ? ((ef->errorCode & 1) ? SEGV_ACCERR : SEGV_MAPERR) : SI_KERNEL;
+    const uint64_t faultAddress = vector == 14 ? cr2 : vector == 6 ? ef->rip : 0;
+    const auto sa = proc ? brook::ReadSignalAction(proc->tgid, signum - 1) : brook::KernelSigaction{};
+    const bool hasHandler = sa.handler > 1;
+    const bool deliver = hasHandler && !(proc->sigMask & (1ULL << (signum - 1)));
+    const int previousStackFlags = deliver ?
+        brook::SignalAltstackFlags(proc->sigAltstackSp, proc->sigAltstackSize, proc->sigAltstackFlags, ef->rsp) : 2;
+    const bool useAlt = (sa.flags & brook::SA_ONSTACK) && previousStackFlags == 0;
+    brook::QueueFaultSignalLog(proc, signum, signalCode, ef->rip, faultAddress, hasHandler,
+                              useAlt || previousStackFlags == 1, brook::FaultSignalSource::Exception);
 
     // For fatal user faults that can carry corruption (#GP non-canonical
     // pointer, #SS bad stack op, #PF unmapped deref), dump all GPRs plus the
@@ -1587,9 +1599,6 @@ extern "C" void HandleExceptionFull(FullExceptionFrame* ef, uint64_t vector,
         }
     }
 
-    brook::Process* proc = brook::ProcessCurrent();
-    int signum = mappingSignal?mappingSignal:ExceptionToSignal(static_cast<uint8_t>(vector));
-
     // BRO-194: classify the faulting user address against every tracked mapping
     // (overrun-past-a-mapping vs wild pointer) for the rare gltron AVX-memcpy
     // crash. Runs once per fatal user fault, before signal delivery / exit.
@@ -1680,13 +1689,9 @@ extern "C" void HandleExceptionFull(FullExceptionFrame* ef, uint64_t vector,
     // Note: COW page faults are handled above (before the kernel/user split)
     // for both kernel-mode and user-mode writes to COW-protected user pages.
 
-    // Check if the process has a handler registered for this signal.
-    const brook::KernelSigaction sa=proc?brook::ReadSignalAction(proc->tgid,signum-1):brook::KernelSigaction{};
-    const bool hasHandler=sa.handler>1;
-
     // A blocked synchronous hardware fault is fatal. A prior handler may have
     // left by nonlocal context restoration, so its diagnostic flag is irrelevant.
-    if (hasHandler && proc && !(proc->sigMask&(1ULL<<(signum-1))))
+    if (deliver)
     {
         if(!brook::UserReturnAddress(sa.handler)) {
             SerialPrintf("SIGNAL: invalid fault handler pid %u address=%lx\n",proc->pid,sa.handler);
@@ -1742,9 +1747,6 @@ extern "C" void HandleExceptionFull(FullExceptionFrame* ef, uint64_t vector,
         const uint64_t handlerMask=(savedMask|sa.mask|
                                   ((sa.flags&brook::SA_NODEFER)?0:(1ULL<<(signum-1)))) &
                                   ~((1ULL<<8)|(1ULL<<18));
-        const int previousStackFlags=brook::SignalAltstackFlags(proc->sigAltstackSp,
-            proc->sigAltstackSize,proc->sigAltstackFlags,ef->rsp);
-        const bool useAlt=(sa.flags&brook::SA_ONSTACK) && previousStackFlags==0;
         uint64_t userRsp=0;
         if(!brook::PlaceSignalFrame(ef->rsp,proc->sigAltstackSp,proc->sigAltstackSize,
                                     useAlt,sizeof(brook::SignalFrame)+brook::SIGNAL_FP_EXTRA,&userRsp,
@@ -1798,14 +1800,9 @@ extern "C" void HandleExceptionFull(FullExceptionFrame* ef, uint64_t vector,
         // Fill siginfo
         sf->info.si_signo = signum;
         sf->info.si_errno = 0;
-        if(mappingSignal)
-            sf->info.si_code=mappingSignalCode;
-        else if (vector == 14)
-            sf->info.si_code = (ef->errorCode & 1) ? SEGV_ACCERR : SEGV_MAPERR;
-        else
-            sf->info.si_code = SI_KERNEL;
+        sf->info.si_code = signalCode;
         // Store faulting address in si_addr (first 8 bytes of _data)
-        *reinterpret_cast<uint64_t*>(&sf->info._data[0]) = cr2;
+        *reinterpret_cast<uint64_t*>(&sf->info._data[0]) = faultAddress;
 
         __asm__ volatile("sti":::"memory");
         const bool copied=brook::SignalFpSaveToUser(mc.fpstate,entryFp->data) &&
