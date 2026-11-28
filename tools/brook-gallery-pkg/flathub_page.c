@@ -1,4 +1,5 @@
 #include "flathub_page.h"
+#include "flathub_actions.h"
 #include <json-glib/json-glib.h>
 
 enum { APP_ID, APP_NAME, APP_SUMMARY, APP_COLUMNS };
@@ -7,6 +8,7 @@ typedef enum { LIST_APPS, LIST_CATEGORIES, APP_DETAILS } View;
 typedef struct {
     GtkWidget *box, *search, *category, *status, *details;
     GtkListStore *apps;
+    FlathubActions *actions;
     guint64 selection;
     guint debounce;
     gboolean destroyed;
@@ -38,6 +40,39 @@ static const char *member_text(JsonObject *object, const char *name)
     JsonNode *node = json_object_get_member(object, name);
     return node && JSON_NODE_HOLDS_VALUE(node) && json_node_get_value_type(node) == G_TYPE_STRING
         ? json_node_get_string(node) : "";
+}
+
+static void append_app(Page *page, JsonObject *app)
+{
+    GtkTreeIter item;
+    gtk_list_store_append(page->apps, &item);
+    gtk_list_store_set(page->apps, &item, APP_ID, member_text(app, "id"),
+                       APP_NAME, member_text(app, "name"), APP_SUMMARY, member_text(app, "summary"), -1);
+}
+
+static gboolean is_local_view(const char *view)
+{
+    return view && (g_str_equal(view, "installed") || g_str_equal(view, "updates"));
+}
+
+static void show_installed(JsonArray *apps, const char *error, guint64 selection, gpointer data)
+{
+    Page *page = data;
+    if (page->destroyed || selection != page->selection) return;
+    if (error) {
+        gtk_label_set_text(GTK_LABEL(page->status), error);
+        return;
+    }
+    gtk_list_store_clear(page->apps);
+    const char *view = gtk_combo_box_get_active_id(GTK_COMBO_BOX(page->category));
+    gtk_label_set_text(GTK_LABEL(page->details), json_array_get_length(apps)
+        ? "Choose an app to view its details."
+        : g_strcmp0(view, "updates") == 0 ? "No app updates found." : "No Flathub apps installed.");
+    gtk_label_set_text(GTK_LABEL(page->status), "");
+    for (guint i = 0; i < json_array_get_length(apps); ++i) {
+        JsonObject *app = json_array_get_object_element(apps, i);
+        if (app) append_app(page, app);
+    }
 }
 
 static void fetch(GTask *task, gpointer source, gpointer data, GCancellable *cancel)
@@ -148,11 +183,7 @@ static void fetched(GObject *source, GAsyncResult *result, gpointer unused)
                 const char *category = json_node_get_string(row);
                 gtk_combo_box_text_append(GTK_COMBO_BOX_TEXT(page->category), category, category);
             } else if (query->view == LIST_APPS && JSON_NODE_HOLDS_OBJECT(row)) {
-                JsonObject *app = json_node_get_object(row);
-                GtkTreeIter item;
-                gtk_list_store_append(page->apps, &item);
-                gtk_list_store_set(page->apps, &item, APP_ID, member_text(app, "id"),
-                    APP_NAME, member_text(app, "name"), APP_SUMMARY, member_text(app, "summary"), -1);
+                append_app(page, json_node_get_object(row));
             }
         }
     }
@@ -187,7 +218,13 @@ static gboolean browse(gpointer data)
     page->debounce = 0;
     const char *query = gtk_entry_get_text(GTK_ENTRY(page->search));
     const char *category = gtk_combo_box_get_active_id(GTK_COMBO_BOX(page->category));
-    if (*query)
+    if (is_local_view(category)) {
+        gtk_list_store_clear(page->apps);
+        gtk_label_set_text(GTK_LABEL(page->details), "");
+        gtk_label_set_text(GTK_LABEL(page->status), g_str_equal(category, "updates")
+            ? "Checking for Flathub updates…" : "Reading installed apps…");
+        flathub_actions_list(page->actions, category, ++page->selection);
+    } else if (*query)
         request(page, LIST_APPS, "search", query);
     else if (category && !g_str_equal(category, "popular") && !g_str_equal(category, "trending"))
         request(page, LIST_APPS, "category", category);
@@ -196,11 +233,19 @@ static gboolean browse(gpointer data)
     return G_SOURCE_REMOVE;
 }
 
+static void operations_changed(gpointer data)
+{
+    Page *page = data;
+    const char *view = gtk_combo_box_get_active_id(GTK_COMBO_BOX(page->category));
+    if (is_local_view(view)) browse(page);
+}
+
 static void browse_changed(GtkWidget *widget, Page *page)
 {
     (void)widget;
     if (!gtk_widget_get_mapped(page->box)) return;
     ++page->selection;
+    flathub_actions_select(page->actions, NULL, FALSE);
     if (page->debounce) g_source_remove(page->debounce);
     page->debounce = g_timeout_add(250, browse, page);
 }
@@ -208,6 +253,8 @@ static void browse_changed(GtkWidget *widget, Page *page)
 static void category_changed(GtkWidget *widget, Page *page)
 {
     gtk_entry_set_text(GTK_ENTRY(page->search), "");
+    gtk_widget_set_sensitive(page->search,
+        !is_local_view(gtk_combo_box_get_active_id(GTK_COMBO_BOX(page->category))));
     browse_changed(widget, page);
 }
 
@@ -227,16 +274,24 @@ static void mapped(GtkWidget *widget, Page *page)
     if (page->selection) return;
     browse(page);
     request(page, LIST_CATEGORIES, "categories", "");
+    flathub_actions_refresh(page->actions);
 }
 
 static void app_selected(GtkTreeSelection *selection, Page *page)
 {
     GtkTreeModel *model;
     GtkTreeIter item;
-    if (!gtk_tree_selection_get_selected(selection, &model, &item)) return;
+    if (!gtk_tree_selection_get_selected(selection, &model, &item)) {
+        flathub_actions_select(page->actions, NULL, FALSE);
+        return;
+    }
     char *id = NULL;
     gtk_tree_model_get(model, &item, APP_ID, &id, -1);
-    if (id) request(page, APP_DETAILS, "details", id);
+    if (id) {
+        const char *view = gtk_combo_box_get_active_id(GTK_COMBO_BOX(page->category));
+        flathub_actions_select(page->actions, id, g_strcmp0(view, "updates") == 0);
+        request(page, APP_DETAILS, "details", id);
+    }
     g_free(id);
 }
 
@@ -254,6 +309,8 @@ GtkWidget *flathub_page_new(void)
     page->category = gtk_combo_box_text_new();
     gtk_combo_box_text_append(GTK_COMBO_BOX_TEXT(page->category), "popular", "Popular");
     gtk_combo_box_text_append(GTK_COMBO_BOX_TEXT(page->category), "trending", "Trending");
+    gtk_combo_box_text_append(GTK_COMBO_BOX_TEXT(page->category), "installed", "Installed");
+    gtk_combo_box_text_append(GTK_COMBO_BOX_TEXT(page->category), "updates", "Updates");
     gtk_combo_box_set_active(GTK_COMBO_BOX(page->category), 0);
     gtk_box_pack_start(GTK_BOX(bar), page->category, FALSE, FALSE, 0);
 
@@ -279,6 +336,8 @@ GtkWidget *flathub_page_new(void)
     page->status = gtk_label_new("");
     gtk_label_set_xalign(GTK_LABEL(page->status), 0);
     gtk_box_pack_start(GTK_BOX(page->box), page->status, FALSE, FALSE, 0);
+    page->actions = flathub_actions_new(page->box, show_installed, operations_changed, page);
+    gtk_box_pack_start(GTK_BOX(page->box), flathub_actions_widget(page->actions), FALSE, FALSE, 0);
     g_signal_connect(page->box, "map", G_CALLBACK(mapped), page);
     g_signal_connect(page->search, "search-changed", G_CALLBACK(browse_changed), page);
     g_signal_connect(page->category, "changed", G_CALLBACK(category_changed), page);

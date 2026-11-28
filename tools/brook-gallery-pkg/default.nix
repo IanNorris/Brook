@@ -1,4 +1,10 @@
 { pkgs ? import ../../nix/nixpkgs.nix {} }:
+let
+  operationsPython = pkgs.python3.withPackages (ps: [ ps.pygobject3 ]);
+  apps = import ../brook-apps-pkg { inherit pkgs; };
+  typelibPath = pkgs.lib.makeSearchPath "lib/girepository-1.0" [ pkgs.flatpak pkgs.ostree pkgs.glib ];
+  libraryPath = pkgs.lib.makeLibraryPath [ pkgs.flatpak pkgs.ostree ];
+in
 pkgs.stdenv.mkDerivation {
   pname = "brook-gallery";
   version = "0.1";
@@ -7,10 +13,15 @@ pkgs.stdenv.mkDerivation {
     cp ${../../src/shared/brook_appearance.h} brook_appearance.h
     cp ${../../src/shared/brook_gtk_appearance.h} brook_gtk_appearance.h
   '';
-  nativeBuildInputs = [ pkgs.pkg-config pkgs.makeWrapper ];
+  nativeBuildInputs = [ pkgs.pkg-config pkgs.makeWrapper operationsPython ];
   buildInputs = [ pkgs.gtk3 pkgs.json-glib ];
   buildPhase = ''
-    $CC -O2 -Wall -Wextra -Werror gallery.c flathub_page.c $(pkg-config --cflags --libs gtk+-3.0 gio-2.0 json-glib-1.0) -o brook-gallery
+    $CC -O2 -Wall -Wextra -Werror gallery.c flathub_page.c flathub_actions.c $(pkg-config --cflags --libs gtk+-3.0 gio-2.0 json-glib-1.0) -o brook-gallery
+  '';
+  doCheck = true;
+  checkPhase = ''
+    GI_TYPELIB_PATH="${typelibPath}" LD_LIBRARY_PATH="${libraryPath}" \
+      ${operationsPython}/bin/python3 -m unittest -v test_flathub_ops test_flathub_catalog
   '';
   installPhase = ''
     mkdir -p $out/bin $out/share/applications $out/share/icons/hicolor/scalable/apps
@@ -18,8 +29,16 @@ pkgs.stdenv.mkDerivation {
     mkdir -p $out/libexec
     makeWrapper ${pkgs.python3}/bin/python3 $out/libexec/brook-flathub-catalog \
       --add-flags "$out/libexec/flathub_catalog.py"
-    install -m644 flathub_catalog.py $out/libexec/
-    wrapProgram $out/bin/brook-gallery --set BROOK_FLATHUB_CATALOG "$out/libexec/brook-flathub-catalog"
+    install -m644 flathub_catalog.py flathub_ops.py flathub.flatpakrepo $out/libexec/
+    makeWrapper ${operationsPython}/bin/python3 $out/libexec/brook-flathub-operations \
+      --add-flags "$out/libexec/flathub_ops.py ${apps}/bin/brook-apps-index" \
+      --prefix GI_TYPELIB_PATH : "${typelibPath}" \
+      --prefix LD_LIBRARY_PATH : "${libraryPath}"
+    makeWrapper ${pkgs.flatpak}/bin/flatpak $out/bin/flatpak \
+      --unset FONTCONFIG_FILE --unset FONTCONFIG_PATH --unset GSETTINGS_SCHEMA_DIR
+    wrapProgram $out/bin/brook-gallery \
+      --set BROOK_FLATHUB_CATALOG "$out/libexec/brook-flathub-catalog" \
+      --set BROOK_FLATHUB_OPERATIONS "$out/libexec/brook-flathub-operations"
     cp brook-gallery.desktop $out/share/applications/
     cp ${../../data/icons/applications.svg} $out/share/icons/hicolor/scalable/apps/brook-gallery.svg
   '';

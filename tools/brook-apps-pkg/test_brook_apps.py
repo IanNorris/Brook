@@ -107,6 +107,18 @@ class Index(Env):
         lines, _, _ = brook_apps.build_index(profile_bin=self.bin)
         self.assertEqual([l.split('\t')[0] for l in lines], ['User'])
 
+    def test_flatpak_user_export_launches_in_user_installation(self):
+        self.desktop('io.github.tfuxu.floodit.desktop',
+                     'Name=Flood It\nExec=flatpak run --branch=stable --arch=x86_64 '
+                     '--command=floodit io.github.tfuxu.floodit\n',
+                     'flatpak/exports/share/applications')
+        (self.root / "flatpak").touch()
+        lines, _, skipped = brook_apps.build_index(profile_bin=self.root)
+        self.assertEqual(skipped, [])
+        self.assertEqual(lines[0].split('\t')[1],
+                         f'{self.root}/flatpak run --user --branch=stable --arch=x86_64 '
+                         '--command=floodit io.github.tfuxu.floodit')
+
 
 class WebApp(unittest.TestCase):
     def test_app_id(self):

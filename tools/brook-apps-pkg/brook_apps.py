@@ -43,18 +43,21 @@ def home():
 def data_home():
     return Path(os.environ.get('XDG_DATA_HOME') or home() / '.local/share')
 
+def user_flatpak_exports():
+    return Path(os.environ.get('FLATPAK_USER_DIR') or data_home() / 'flatpak') / 'exports/share'
+
 
 def entry_dirs():
     """Directories whose .desktop files belong in the user index, in
     precedence order (an earlier directory wins on the same file name)."""
     return [data_home() / 'applications',
-            data_home() / 'flatpak/exports/share/applications',
+            user_flatpak_exports() / 'applications',
             Path('/var/lib/flatpak/exports/share/applications')]
 
 
 def icon_roots():
     return [data_home() / 'icons',
-            data_home() / 'flatpak/exports/share/icons',
+            user_flatpak_exports() / 'icons',
             Path('/var/lib/flatpak/exports/share/icons'),
             Path('/nix/profile/share/icons'),
             Path('/nix/profile/share/pixmaps')]
@@ -91,7 +94,7 @@ def parse_desktop(path):
             'id': Path(path).stem}
 
 
-def translate_exec(exec_line, profile_bin=PROFILE_BIN):
+def translate_exec(exec_line, profile_bin=PROFILE_BIN, *, user_flatpak=False):
     """The launcher command for a desktop Exec line, or None when it cannot be
     expressed safely (env assignments, shell syntax, programs outside the
     profile)."""
@@ -110,6 +113,8 @@ def translate_exec(exec_line, profile_bin=PROFILE_BIN):
         return None
     if any(not a or any(ch not in SAFE_ARG for ch in a) for a in args):
         return None
+    if user_flatpak and program == 'flatpak' and args[:1] == ['run'] and '--user' not in args:
+        args.insert(1, '--user')
     command = ' '.join([str(profile_bin / program)] + args)
     return command if len(command) <= COMMAND_LIMIT else None
 
@@ -179,6 +184,7 @@ def build_index(dirs=None, profile_bin=PROFILE_BIN):
     """(lines, icons, skipped): manifest lines, {icon file: bytes} and the
     entries left out with the reason."""
     seen, lines, icons, skipped = set(), [], {}, []
+    flatpak_dir = user_flatpak_exports() / 'applications'
     for directory in dirs if dirs is not None else entry_dirs():
         if not Path(directory).is_dir():
             continue
@@ -189,7 +195,7 @@ def build_index(dirs=None, profile_bin=PROFILE_BIN):
             entry = parse_desktop(path)
             if not entry:
                 continue
-            command = translate_exec(entry['exec'], profile_bin)
+            command = translate_exec(entry['exec'], profile_bin, user_flatpak=Path(directory) == flatpak_dir)
             if not command:
                 skipped.append((str(path), 'exec'))
                 continue
