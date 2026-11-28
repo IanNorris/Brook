@@ -126,6 +126,28 @@ int main(){using namespace brook;Process process;current=&process;
  assert(!NetlinkAvailable(monitor));
  NetlinkUnref(monitor);
  NetlinkUnref(privateMonitor);
+ // Route notifications reach only initial-network sockets subscribed to a
+ // matching group, record the group as the source, and a full receiver
+ // reports ENOBUFS once before its queued data.
+ {
+  auto* listener=make();assert(!NetlinkBind(listener,0,false,RouteGroupLink|RouteGroupIpv4Address));
+  auto* silent=make();assert(!NetlinkBind(silent,0,false,RouteGroupIpv4Route));
+  auto* scopedListener=make();scopedListener->networkScope=3;assert(!NetlinkBind(scopedListener,0,false,RouteGroupIpv4Address));
+  assert(NetlinkRouteListeners()==2);
+  InterfaceView eth{2,0x11043,1500,0x0f02000a,0x00ffffff,1,{1,2,3,4,5,6},"eth0"};
+  uint8_t built[4096];RouteReply note(built,sizeof(built));note.address(RouteNewAddress,0,0,0,eth);
+  NetlinkPublishRoute(RouteGroupIpv4Address,note,built);
+  uint32_t groups=0;
+  assert(NetlinkReceive(listener,bytes,sizeof(bytes),0x40,full,&groups)==static_cast<int64_t>(note.size()) && groups==RouteGroupIpv4Address);
+  assert(!memcmp(bytes,built,note.size()));
+  assert(!NetlinkAvailable(silent) && !NetlinkAvailable(scopedListener));
+  listener->receiveLimit=sizeof(NetlinkPacket);
+  NetlinkPublishRoute(RouteGroupLink,note,built);NetlinkPublishRoute(RouteGroupLink,note,built);
+  assert(NetlinkReceive(listener,bytes,sizeof(bytes),0x40,full)==-105);
+  assert(NetlinkReceive(listener,bytes,sizeof(bytes),0x40,full,&groups)>0 && groups==RouteGroupLink);
+  assert(NetlinkReceive(listener,bytes,sizeof(bytes),0x40,full)==-EAGAIN);
+  NetlinkUnref(listener);NetlinkUnref(silent);NetlinkUnref(scopedListener);
+ }
  NetlinkUnref(socket);auto* replacement=make();assert(!NetlinkBind(replacement,500) && replacement->port==500);NetlinkUnref(replacement);NetlinkUnref(other);assert(!g_netlinkSockets && allocated.empty());
  puts("netlink endpoint ownership, queue pressure, readiness, signal and alias checks passed");
 }

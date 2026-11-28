@@ -4,12 +4,17 @@
 // inside namespace brook after SpinLock, SocketIdentity, Process, kmalloc/kfree,
 // ProcessRef/ProcessUnref, the user-copy helpers and EINVAL/ENOMEM are declared
 // (split from syscall_netlink.inc).
-struct NetlinkPacket {NetlinkPacket* next;uint32_t length;uint8_t bytes[8192];};
+// groups: the multicast group bit(s) a kernel notification was sent to; 0
+// for unicast replies. Reported as the source sockaddr_nl nl_groups.
+struct NetlinkPacket {NetlinkPacket* next;uint32_t length,groups;uint8_t bytes[8192];};
 struct NetlinkWait;
 struct NetlinkSocket {
     SpinLock lock{};uint32_t refs=1;bool nonblock=false,connected=false;
     uint32_t port=0,type=0,protocol=0,groups=0,queued=0,receiveLimit=65536;
     bool passCredentials=false;
+    // Route notifications dropped for a full queue; the next receive reports
+    // ENOBUFS once, as Linux does, unless NETLINK_NO_ENOBUFS was set.
+    bool overrun=false,noEnobufs=false;
     UdevFilterInsn* filter=nullptr;
     uint16_t filterCount=0;
     uint64_t networkScope=0;

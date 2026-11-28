@@ -46,6 +46,12 @@ int64_t sys_tkill(uint64_t tid, uint64_t sig, uint64_t,
 int64_t sys_kill(uint64_t pid, uint64_t sig, uint64_t,
                   uint64_t, uint64_t, uint64_t);
 
+// inotify.cpp
+int64_t sys_inotify_init(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
+int64_t sys_inotify_init1(uint64_t flagsVal, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
+int64_t sys_inotify_add_watch(uint64_t fdVal, uint64_t pathAddr, uint64_t maskVal, uint64_t, uint64_t, uint64_t);
+int64_t sys_inotify_rm_watch(uint64_t fdVal, uint64_t wdVal, uint64_t, uint64_t, uint64_t, uint64_t);
+
 // syscall_eventfd.cpp
 int64_t sys_eventfd2(uint64_t initval, uint64_t flagsVal, uint64_t,
                        uint64_t, uint64_t, uint64_t);

@@ -69,6 +69,7 @@ enum class FdType : uint8_t
     DevNvDri,      // /dev/dri/renderD130 — nouveau uAPI on GSP-RM (M5, nv_drm.h)
     DevHidraw,     // One open report queue for a FIDO authenticator
     NvPrime,       // dmabuf of one renderD130 GEM BO (nv_drm_prime.h Shared, one reference)
+    Inotify,       // inotify instance (inotify.h InotifyHandle, one reference)
 };
 
 // One descriptor slot. type/handle/flags are the immutable identity of the

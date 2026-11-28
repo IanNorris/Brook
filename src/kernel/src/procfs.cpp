@@ -42,6 +42,7 @@ extern "C" uint32_t FutexDescribeSharedMappings(uint16_t pid, uint64_t incarnati
 #include "proc_wait_info.h"
 #include "thread_diag.h"
 #include "syscall_strace.h"
+#include "inotify.h"
 
 namespace brook {
 
@@ -185,7 +186,7 @@ struct ProcPriv {
     UserNamespace* userNamespace;
     UserAuthority openedAuthority;
     uint8_t mapKind; // 1 UID, 2 GID, 3 setgroups; independent namespace lease
-    bool sysKernelDirectory;
+    uint8_t sysDirectory; // ProcSysDirectory: fixed /proc/sys and /proc/net listings
     bool commandLine;
     bool environment;     // /proc/<pid>/environ (commandLine set too): the environment strings
     uint32_t ownerUid;    // environ: readable by root or this uid only
@@ -417,20 +418,46 @@ static Vnode* GenOverflowId()
     char* end=U64ToDec(text,UserIdOverflow);*end++='\n';*end=0;
     return MakeProcVnode(text,uint32_t(end-text));
 }
+// Fixed listings: /proc/sys, sys/kernel, sys/fs, sys/fs/inotify and /proc/net.
+enum ProcSysDirectory : uint8_t { ProcSysRoot, ProcSysKernel, ProcSysFs, ProcSysFsInotify, ProcNetDirectory };
+static const char* const g_procNetNames[]={"dev","tcp","udp","sockstat","route","if_inet6"};
+static constexpr uint32_t ProcNetFiles=sizeof(g_procNetNames)/sizeof(*g_procNetNames);
+// Order matches InotifyLimitValue's index.
+static const char* const g_procInotifyNames[]={"max_queued_events","max_user_instances","max_user_watches"};
 static int ProcSysReaddir(Vnode* node,DirEntry* out,uint32_t* cookie)
 {
-    const bool kernel=static_cast<ProcPriv*>(node->priv)->sysKernelDirectory;
-    const char* names[]={"overflowuid","overflowgid"};
-    if(*cookie>=(kernel?2u:1u))return 0;
-    *out={};ProcStrCopy(out->name,kernel?names[*cookie]:"kernel",sizeof(out->name));
-    out->isDir=!kernel;++*cookie;return 1;
+    static const char* const root[]={"kernel","fs"};
+    static const char* const kernel[]={"overflowuid","overflowgid"};
+    static const char* const fs[]={"inotify"};
+    struct Listing { const char* const* names; uint32_t count; bool directories; };
+    const Listing listings[]={{root,2,true},{kernel,2,false},{fs,1,true},{g_procInotifyNames,3,false},{g_procNetNames,ProcNetFiles,false}};
+    const uint8_t which=static_cast<ProcPriv*>(node->priv)->sysDirectory;
+    if(which>=sizeof(listings)/sizeof(*listings))return 0;
+    const auto& listing=listings[which];
+    if(*cookie>=listing.count)return 0;
+    *out={};ProcStrCopy(out->name,listing.names[*cookie],sizeof(out->name));
+    out->isDir=listing.directories;++*cookie;return 1;
 }
 static VnodeOps g_procSysDirOps={ProcFileOpen,ProcDirRead,ProcFileWrite,ProcSysReaddir,ProcDirClose,ProcDirStat,nullptr};
-static Vnode* MakeProcSysDirectory(bool kernel)
+static Vnode* MakeProcSysDirectory(uint8_t which)
 {
     auto* node=MakeProcVnode(nullptr,0,true,&g_procSysDirOps);
-    if(node)static_cast<ProcPriv*>(node->priv)->sysKernelDirectory=kernel;
+    if(node)static_cast<ProcPriv*>(node->priv)->sysDirectory=which;
     return node;
+}
+// Read-only inotify limits; the values are enforced by inotify.cpp.
+static Vnode* GenInotifyLimit(uint32_t index)
+{
+    char* text=static_cast<char*>(kmalloc(16));if(!text)return nullptr;
+    char* end=U64ToDec(text,InotifyLimitValue(index));*end++='\n';*end=0;
+    return MakeProcVnode(text,uint32_t(end-text));
+}
+static int ProcInotifyLimitIndex(const char* path)
+{
+    static constexpr char prefix[]="sys/fs/inotify/";
+    if(strncmp(path,prefix,sizeof(prefix)-1))return -1;
+    for(uint32_t i=0;i<3;++i)if(!strcmp(path+sizeof(prefix)-1,g_procInotifyNames[i]))return static_cast<int>(i);
+    return -1;
 }
 static bool ProcOverflowPath(const char* path)
 {
@@ -1331,10 +1358,10 @@ static Vnode* GenNetDev()
     if (!buf) return nullptr;
 
     char* p = buf;
-    p = AppendStr(p, "Inter-|   Receive                            "
+    p = AppendStr(p, "Inter-|   Receive                                                "
                      "|  Transmit\n");
-    p = AppendStr(p, " face |bytes    packets errs drop fifo frame "
-                     "|bytes    packets errs drop fifo colls carrier\n");
+    p = AppendStr(p, " face |bytes    packets errs drop fifo frame compressed multicast"
+                     "|bytes    packets errs drop fifo colls carrier compressed\n");
 
     p = AppendStr(p, "    lo: 0 0 0 0 0 0 0 0  0 0 0 0 0 0 0 0\n");
     uint32_t count = ProcessNetworkScope(ProcessCurrent()) ? 0 : NetIfCount();
@@ -1349,11 +1376,11 @@ static Vnode* GenNetDev()
         p = U64ToDec(p, nif->rxBytes);
         *p++ = ' ';
         p = U64ToDec(p, nif->rxPackets);
-        p = AppendStr(p, " 0 0 0 0  ");
+        p = AppendStr(p, " 0 0 0 0 0 0 ");
         p = U64ToDec(p, nif->txBytes);
         *p++ = ' ';
         p = U64ToDec(p, nif->txPackets);
-        p = AppendStr(p, " 0 0 0 0 0\n");
+        p = AppendStr(p, " 0 0 0 0 0 0\n"); // 8 receive and 8 transmit columns
     }
 
     *p = '\0';
@@ -1509,6 +1536,60 @@ static Vnode* GenNetUdp()
 
     *p = '\0';
     return MakeProcVnode(buf, static_cast<uint32_t>(p - buf));
+}
+
+// ---- /proc/net/route — IPv4 main table (Linux fib_route_seq_show format) ----
+
+static char* AppendHex32(char* p, uint32_t value, unsigned digits)
+{
+    static const char hex[]="0123456789ABCDEF";
+    for (int shift = int(digits) * 4 - 4; shift >= 0; shift -= 4) *p++ = hex[(value >> shift) & 15];
+    return p;
+}
+static char* AppendRouteLine(char* p, const char* name, uint32_t destination, uint32_t gateway,
+                             uint32_t flags, uint32_t mask)
+{
+    char* start = p;
+    p = AppendStr(p, name); *p++ = '\t';
+    p = AppendHex32(p, destination, 8); *p++ = '\t';
+    p = AppendHex32(p, gateway, 8); *p++ = '\t';
+    p = AppendHex32(p, flags, 4);
+    p = AppendStr(p, "\t0\t0\t0\t");
+    p = AppendHex32(p, mask, 8);
+    p = AppendStr(p, "\t0\t0\t0");
+    while (p - start < 127) *p++ = ' ';
+    *p++ = '\n';
+    return p;
+}
+static Vnode* GenNetRoute()
+{
+    InterfaceView views[5]{};
+    const uint32_t count = NetInterfaceViews(views, 5, ProcessNetworkScope(ProcessCurrent()));
+    auto* buf = static_cast<char*>(kmalloc(128 * (1 + 2 * 5)));
+    if (!buf) return nullptr;
+    char* p = buf;
+    const char* header = "Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT";
+    char* start = p;
+    p = AppendStr(p, header);
+    while (p - start < 127) *p++ = ' ';
+    *p++ = '\n';
+    // Values print the in-memory (network-order) word, as Linux does.
+    for (uint32_t i = 0; i < count; ++i) {
+        const auto& v = views[i];
+        if (!v.address || v.hardwareType == 772) continue;
+        if (v.gateway) p = AppendRouteLine(p, v.name, 0, v.gateway, 0x0003, 0); // RTF_UP|RTF_GATEWAY
+        p = AppendRouteLine(p, v.name, v.address & v.netmask, 0, 0x0001, v.netmask);
+    }
+    *p = '\0';
+    return MakeProcVnode(buf, static_cast<uint32_t>(p - buf));
+}
+// ---- /proc/net/if_inet6 — Brook has no IPv6 addresses ----
+static Vnode* GenNetIfInet6()
+{
+    auto* buf = static_cast<char*>(kmalloc(1));
+    if (!buf) return nullptr;
+    buf[0] = 0;
+    return MakeProcVnode(buf, 0);
 }
 
 // ---- /proc/net/sockstat — socket count summary ----
@@ -1949,7 +2030,11 @@ Vnode* ProcFsOpen(const char* relPath, int /*flags*/)
     for (uint32_t i = 0; i < NUM_GLOBAL; ++i)
         if (StrEqProc(resolved, g_globalEntries[i].name)) return g_globalEntries[i].gen();
     if(ProcOverflowPath(resolved))return GenOverflowId();
-    if(StrEqProc(resolved,"sys") || StrEqProc(resolved,"sys/kernel"))return ProcFsOpenDir(resolved);
+    if(StrEqProc(resolved,"sys") || StrEqProc(resolved,"sys/kernel") || StrEqProc(resolved,"sys/fs") ||
+       StrEqProc(resolved,"sys/fs/inotify") || StrEqProc(resolved,"net"))return ProcFsOpenDir(resolved);
+    if(int limit=ProcInotifyLimitIndex(resolved);limit>=0)return GenInotifyLimit(uint32_t(limit));
+    if (StrEqProc(resolved, "net/route")) return GenNetRoute();
+    if (StrEqProc(resolved, "net/if_inet6")) return GenNetIfInet6();
     if (StrEqProc(resolved, "net/dev")) return GenNetDev();
     if (StrEqProc(resolved, "net/tcp")) return GenNetTcp();
     if (StrEqProc(resolved, "net/udp")) return GenNetUdp();
@@ -1971,13 +2056,16 @@ int ProcFsStatPath(const char* relPath, VnodeStat* st)
     if(!resolved.allocate())return -12;
     if(!ResolveProcPath(relPath,resolved,resolved.capacity()))return -1;
     if(ProcOverflowPath(resolved)) {st->size=6;st->mode=0100444;st->isDir=false;return 0;}
-    if (!resolved[0] || StrEqProc(resolved, "net") || StrEqProc(resolved,"sys") || StrEqProc(resolved,"sys/kernel"))
+    if (!resolved[0] || StrEqProc(resolved, "net") || StrEqProc(resolved,"sys") || StrEqProc(resolved,"sys/kernel") ||
+        StrEqProc(resolved,"sys/fs") || StrEqProc(resolved,"sys/fs/inotify"))
     { st->size = 0; st->isDir = true; st->nlink = 2; return 0; }
     for (uint32_t i = 0; i < NUM_GLOBAL; ++i)
         if (StrEqProc(resolved, g_globalEntries[i].name))
         { st->size = 0; st->isDir = false; return 0; }
     if (StrEqProc(resolved, "net/dev") || StrEqProc(resolved, "net/tcp") ||
-        StrEqProc(resolved, "net/udp") || StrEqProc(resolved, "net/sockstat"))
+        StrEqProc(resolved, "net/udp") || StrEqProc(resolved, "net/sockstat") ||
+        StrEqProc(resolved, "net/route") || StrEqProc(resolved, "net/if_inet6") ||
+        ProcInotifyLimitIndex(resolved) >= 0)
     { st->size = 0; st->isDir = false; return 0; }
     ProcLookup path;
     if (!LookupProcPid(resolved, &path)) return -1;
@@ -2004,8 +2092,11 @@ Vnode* ProcFsOpenDir(const char* relPath)
     PathBuffer resolved;
     if(!resolved.allocate() || !ResolveProcPath(relPath,resolved,resolved.capacity()))return nullptr;
     if (!resolved[0]) return MakeProcVnode(nullptr, 0, true, &g_procRootDirOps);
-    if(StrEqProc(resolved,"sys"))return MakeProcSysDirectory(false);
-    if(StrEqProc(resolved,"sys/kernel"))return MakeProcSysDirectory(true);
+    if(StrEqProc(resolved,"sys"))return MakeProcSysDirectory(ProcSysRoot);
+    if(StrEqProc(resolved,"sys/kernel"))return MakeProcSysDirectory(ProcSysKernel);
+    if(StrEqProc(resolved,"sys/fs"))return MakeProcSysDirectory(ProcSysFs);
+    if(StrEqProc(resolved,"sys/fs/inotify"))return MakeProcSysDirectory(ProcSysFsInotify);
+    if(StrEqProc(resolved,"net"))return MakeProcSysDirectory(ProcNetDirectory);
     ProcLookup path;
     if (!LookupProcPid(resolved, &path)) return nullptr;
     if (path.taskRoot) return MakePidDirectory(path, &g_procTaskDirOps);

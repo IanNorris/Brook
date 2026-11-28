@@ -230,6 +230,8 @@ NetIf* NetIfAt(uint32_t idx);
 // Coherent, bounded read-only interface view, including the working loopback.
 // Names/indices remain stable for the lifetime of the registered interface.
 uint32_t NetInterfaceViews(InterfaceView* out,uint32_t capacity,uint64_t scope=0);
+// Start the rtnetlink notification worker (syscall_socket.cpp).
+void NetlinkRouteMonitorStart();
 SocketIdentity NetAllocateSocketIdentity(uint32_t uid,uint32_t gid);
 // Caller protects the handle with an FD reference/lock; identity is immutable.
 bool NetlinkGetIdentity(void* handle,SocketIdentity* out);

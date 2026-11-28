@@ -62,6 +62,9 @@ Vnode* VfsOpenAt(const VfsPath& root,const VfsPath& start,const char* text,int f
 int VfsOpenExecutableAt(const VfsPath& root,const VfsPath& start,const char* text,
                         Vnode** out,char* resolved,uint32_t capacity);
 uint64_t VfsPathMountId(const VfsPath& path);
+// inotify watch identity: mount backing, object type and identity. Bind
+// attachments of one filesystem instance share it. Empty for an empty path.
+InotifyKey VfsPathInotifyKey(const VfsPath& path);
 uint64_t VfsVnodeMountId(const Vnode* node);
 int VfsStatAtWithMountId(const VfsPath& root,const VfsPath& start,const char* text,
                          VnodeStat* out,bool followFinal,uint64_t* mountId);

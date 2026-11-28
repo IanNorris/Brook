@@ -21,6 +21,7 @@
 #include "syscall_poll.h"
 #include "syscall_epoll.h"
 #include "syscall_netlink.h"
+#include "inotify.h"
 #include "syscall_handlers.h"
 
 namespace brook {
@@ -131,6 +132,7 @@ static uint32_t EpollLeafReady(FdEntry* fde, uint32_t events)
     if (!fde) return 0;
 
     if(fde->type==FdType::NetlinkSocket)return NetlinkReady(static_cast<NetlinkSocket*>(fde->handle),events);
+    if(fde->type==FdType::Inotify)return fde->handle?InotifyReady(static_cast<InotifyHandle*>(fde->handle),events):0;
     if(FdNamedFifo(fde))return NamedFifoReady(fde,events);
     if (fde->type == FdType::DevHidraw) return HidrawReady(static_cast<HidrawFile*>(fde->handle), events);
     if(fde->type==FdType::SyncFile && fde->handle)return SyncFileReady(*static_cast<SyncFileData*>(fde->handle),events);
@@ -631,6 +633,7 @@ static int64_t epoll_wait_impl(Process* proc, EpollInstance* ep,
         walk->clearMemo();
         walk->collect(ep);
         NetlinkWaitGroup netlinkWaiters;
+        InotifyWaitGroup inotifyWaiters;
         TimerWaitGroup timerWaiters;
         PipePollGroup namedWaiters;bool namedWaitFailed=false;
         // Pipes, AF_UNIX streams and eventfds use per-object waiter lists, so
@@ -648,6 +651,8 @@ static int64_t epoll_wait_impl(Process* proc, EpollInstance* ep,
                 if (!fde || !fde->handle) continue;
                 if(fde->type==FdType::NetlinkSocket) {
                     if(!netlinkWaiters.add(static_cast<NetlinkSocket*>(fde->handle),proc))namedWaitFailed=true;
+                } else if(fde->type==FdType::Inotify) {
+                    if(!inotifyWaiters.add(static_cast<InotifyHandle*>(fde->handle),proc))namedWaitFailed=true;
                 } else if(FdNamedFifo(fde)) {
                     if(!namedWaiters.add(FdPipe(fde),proc,walk->masks[wfd]|16|8))namedWaitFailed=true;
                 } else if (fde->type == FdType::Pipe) {

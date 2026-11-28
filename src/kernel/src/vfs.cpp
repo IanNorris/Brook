@@ -38,6 +38,17 @@ namespace brook { __attribute__((weak)) void SchedulerYield();
 __attribute__((weak)) void WakeVfsCleanupWorker();
 __attribute__((weak)) bool CompressedVfsCleanupPending();
 __attribute__((weak)) void CompressedVfsCollectRetired(); }
+#include "inotify.h"
+#include "inotify_core.h"
+// Weak so host tests that link vfs.cpp without inotify.cpp still link.
+namespace brook {
+__attribute__((weak)) bool InotifyMayWatch(const InotifyKey&);
+__attribute__((weak)) void InotifyNotify(const InotifyKey&,const InotifyKey&,const char*,uint32_t,uint32_t);
+__attribute__((weak)) void InotifyObjectRemoved(const InotifyKey&);
+__attribute__((weak)) void InotifyBackingGone(const void*);
+__attribute__((weak)) uint32_t InotifyNextCookie();
+__attribute__((weak)) bool InotifyActive();
+}
 
 namespace brook {
 
@@ -336,7 +347,9 @@ static void VfsBackingFreeLocked(MountBacking* backing)
     auto** link=&g_backings;
     while(*link && *link!=backing)link=&(*link)->next;
     if(!*link || backing->references)__builtin_trap();
-    *link=backing->next;kfree(backing);
+    *link=backing->next;
+    if(InotifyBackingGone)InotifyBackingGone(backing); // before the address can be reused
+    kfree(backing);
 }
 static int VfsBackingDropLocked(MountBacking* backing,bool deferFailure=false)
 {
@@ -354,9 +367,86 @@ static int VfsBackingDropLocked(MountBacking* backing,bool deferFailure=false)
 
 // Called under the namespace lock before a newly opened vnode is published.
 // Final close drops the hold only after the backend has finished using it.
+// ---- inotify identities and event delivery ----
+// Bits of Vnode::inotifyFlags.
+static constexpr uint8_t VfsInotifyKeys=1,VfsInotifyWrite=2,VfsInotifySilent=4,VfsInotifyOwnsName=8;
+static bool VfsInotifyActive() { return InotifyActive && InotifyActive(); }
+static bool VfsInotifyMay(const InotifyKey& key) { return InotifyMayWatch && InotifyMayWatch(key); }
+static InotifyKey VfsInotifyKey(const void* attachment,const VfsObject* object)
+{
+    if(!attachment || !object)return {};
+    return {static_cast<const MountEntry*>(attachment)->backing,object->ops,object->identity};
+}
+// Deliver mask to the object's watches and, with name, to the parent's.
+static void VfsInotifyEvent(const InotifyKey& object,const InotifyKey& parent,const char* name,uint32_t mask,uint32_t cookie=0)
+{
+    if(!InotifyNotify || (!VfsInotifyMay(object) && !(name && name[0] && VfsInotifyMay(parent))))return;
+    InotifyNotify(object,parent,name && name[0]?name:nullptr,mask,cookie);
+}
+// Directory-entry event (create/delete/move) in parent.
+static void VfsInotifyEntry(const void* attachment,const VfsObject* parent,const char* name,uint32_t mask,uint32_t cookie=0)
+{
+    VfsInotifyEvent({},VfsInotifyKey(attachment,parent),name,mask,cookie);
+}
+// The object lost a link: its last (or a directory) reports IN_DELETE_SELF
+// and IN_IGNORED; a remaining hard link reports the link-count IN_ATTRIB.
+static void VfsInotifyLinkDropped(const void* attachment,const VfsObject* object,const VnodeStat& stat)
+{
+    const InotifyKey key=VfsInotifyKey(attachment,object);
+    if(!VfsInotifyMay(key))return;
+    if(!stat.isDir)InotifyNotify(key,{},nullptr,InotifyAttrib,0);
+    if((stat.isDir || stat.nlink<=1) && InotifyObjectRemoved)InotifyObjectRemoved(key);
+}
+static InotifyKey VfsInotifyVnodeKey(const Vnode* node)
+{
+    if(node->inotifyFlags&VfsInotifyKeys)return node->inotifyObject;
+    return VfsInotifyKey(node->mountOwner,node->backendObject);
+}
+// Events on an open description: modify, attrib, open and close. Only
+// VFS-admitted vnodes (mountOwner set) have initialized inotify fields.
+static void VfsInotifyVnodeEvent(Vnode* node,uint32_t mask)
+{
+    if(!node || !node->mountOwner || (node->inotifyFlags&VfsInotifySilent))return;
+    if(node->type==VnodeType::Dir)mask|=InotifyIsDir;
+    VfsInotifyEvent(VfsInotifyVnodeKey(node),node->inotifyParent,node->inotifyName,mask);
+}
+static void VfsInotifyForgetName(Vnode* node)
+{
+    if(node->inotifyFlags&VfsInotifyOwnsName)kfree(const_cast<char*>(node->inotifyName));
+    node->inotifyName=nullptr;node->inotifyFlags&=static_cast<uint8_t>(~VfsInotifyOwnsName);
+}
+// Record the opened object and, for regular files, its entry so later
+// IN_MODIFY/IN_CLOSE_* also reach watches on the containing directory.
+static void VfsInotifyRecordOpen(Vnode* node,const void* attachment,const VfsObject* object,
+                                 const void* parentAttachment,const VfsObject* parent,const char* leaf)
+{
+    if(!node || !node->mountOwner)return;
+    node->inotifyObject=VfsInotifyKey(attachment,object);
+    node->inotifyFlags|=VfsInotifyKeys;
+    VfsInotifyForgetName(node);node->inotifyParent={};
+    if(node->type!=VnodeType::File || !parent || !leaf || !leaf[0])return;
+    node->inotifyParent=VfsInotifyKey(parentAttachment,parent);
+    uint32_t length=0;while(leaf[length])++length;
+    // Share the remembered opening path's final component when it matches.
+    if(const char* path=node->directoryPath) {
+        uint32_t total=0;while(path[total])++total;
+        if(total>length && path[total-length-1]=='/') {
+            bool same=true;for(uint32_t i=0;i<length && same;++i)same=path[total-length+i]==leaf[i];
+            if(same){node->inotifyName=path+total-length;return;}
+        }
+    }
+    auto* copy=static_cast<char*>(kmalloc(length+1));
+    if(!copy)return;
+    for(uint32_t i=0;i<=length;++i)copy[i]=leaf[i];
+    node->inotifyName=copy;node->inotifyFlags|=VfsInotifyOwnsName;
+}
+InotifyKey VfsPathInotifyKey(const VfsPath& path) { return VfsInotifyKey(path.attachment,path.object); }
+
 static void VfsAttachMount(Vnode* vnode, MountEntry* mount,int flags)
 {
     vnode->streamPipe=nullptr;vnode->streamOwner=nullptr;vnode->streamRelease=nullptr;
+    vnode->inotifyObject={};vnode->inotifyParent={};vnode->inotifyName=nullptr;
+    vnode->inotifyFlags=static_cast<uint8_t>(((flags&VFS_O_WRITE)?VfsInotifyWrite:0)|((flags&VFS_O_METADATA)?VfsInotifySilent:0));
     VfsMountHold(mount);vnode->mountOwner=mount;
     vnode->mountDataHold=vnode->type!=VnodeType::Dir && !(flags&VFS_O_METADATA);
     if(vnode->mountDataHold && __atomic_fetch_add(&mount->nonDirectoryHolds,uint64_t{1},__ATOMIC_ACQ_REL)==~uint64_t{0})__builtin_trap();
@@ -961,6 +1051,26 @@ Vnode* VfsOpenMode(const char* path, int flags, uint16_t mode)
     return VfsOpenModeChecked(path, flags, mode, nullptr);
 }
 
+// Kernel-internal pathname opens (e.g. the /etc/resolv.conf writer) bypass the
+// retained walk. While watches exist, recover the same identities so their
+// modify/close events reach watchers like any descriptor open.
+static void VfsInotifyLegacyOpenLocked(Vnode* vn,const char* resolved,int flags)
+{
+    if(!vn || !VfsInotifyActive() || !g_rootMount || !g_rootMount->rootIdentityKnown)return;
+    VfsPath root{};if(VfsMountRootLocked(g_rootMount,&root))return;
+    VfsRetainedProvider provider;
+    RetainedWalkResult<VfsPath> result{};
+    const int error=WalkRetainedPath(root,root,resolved,&result,provider,{true});
+    VfsPathRelease(root);
+    if(!error && result.object.object) {
+        VfsInotifyRecordOpen(vn,result.object.attachment,result.object.object,
+                             result.parent.attachment,result.parent.object,result.leaf);
+        if(flags&VFS_O_TRUNC)VfsInotifyVnodeEvent(vn,InotifyModify);
+        if(!(flags&VFS_O_METADATA))VfsInotifyVnodeEvent(vn,InotifyOpen);
+    }
+    VfsPathRelease(result.object);VfsPathRelease(result.parent);
+}
+
 Vnode* VfsOpenModeChecked(const char* path, int flags, uint16_t mode, int* error)
 {
     if (error) *error = 0;
@@ -1054,6 +1164,7 @@ Vnode* VfsOpenModeChecked(const char* path, int flags, uint16_t mode, int* error
         }
         for(uint32_t i=0;i<=length;++i)vn->directoryPath[i]=resolved[i];
     }
+    if(vn)VfsInotifyLegacyOpenLocked(vn,resolved,flags);
     return vn;
 }
 
@@ -1103,7 +1214,9 @@ int VfsChmod(Vnode* vn, uint16_t mode)
     if(VfsMountReadOnly(vn))return -30;
     if (!vn) return -9;
     if (!vn->ops || !vn->ops->chmod) return -95;
-    return vn->ops->chmod(vn, mode);
+    const int result=vn->ops->chmod(vn, mode);
+    if(!result)VfsInotifyVnodeEvent(vn,InotifyAttrib);
+    return result;
 }
 
 int VfsChmodPath(const char* path, uint16_t mode)
@@ -1129,7 +1242,9 @@ int VfsChown(Vnode* vn, uint32_t uid, uint32_t gid)
     if(VfsMountReadOnly(vn))return -30;
     if (!vn) return -9;
     if (!vn->ops || !vn->ops->chown) return -95;
-    return vn->ops->chown(vn, uid, gid);
+    const int result=vn->ops->chown(vn, uid, gid);
+    if(!result)VfsInotifyVnodeEvent(vn,InotifyAttrib);
+    return result;
 }
 
 int VfsChownPath(const char* path, uint32_t uid, uint32_t gid, bool nofollow)
@@ -1188,9 +1303,10 @@ int VfsWrite(Vnode* vn, const void* buf, uint64_t len, uint64_t* offset)
     if(VfsSystemVnodeDenied(vn))return -13;
     if(VfsMountReadOnly(vn))return -30;
     if (!vn || !vn->ops->write) return -1;
-    if(vn->ops->file_object)
-        return FileObjectWrite(vn->ops->file_object(vn),vn,buf,len,offset);
-    return vn->ops->write(vn, buf, len, offset);
+    const int result=vn->ops->file_object ? FileObjectWrite(vn->ops->file_object(vn),vn,buf,len,offset) :
+                                            vn->ops->write(vn, buf, len, offset);
+    if(result>0)VfsInotifyVnodeEvent(vn,InotifyModify);
+    return result;
 }
 
 int VfsAppend(Vnode* vn, const void* buf, uint64_t len, uint64_t* offset)
@@ -1198,10 +1314,12 @@ int VfsAppend(Vnode* vn, const void* buf, uint64_t len, uint64_t* offset)
     if(VfsSystemVnodeDenied(vn))return -13;
     if(VfsMountReadOnly(vn))return -30;
     if (!vn || vn->type != VnodeType::File || !vn->ops->write) return -22;
+    int result=-95; // A stat followed by write would race other opens/truncation.
     if (vn->ops->file_object)
-        return FileObjectAppend(vn->ops->file_object(vn), vn, buf, len, offset);
-    if (vn->ops->append) return vn->ops->append(vn, buf, len, offset);
-    return -95; // A stat followed by write would race other opens/truncation.
+        result=FileObjectAppend(vn->ops->file_object(vn), vn, buf, len, offset);
+    else if (vn->ops->append) result=vn->ops->append(vn, buf, len, offset);
+    if(result>0)VfsInotifyVnodeEvent(vn,InotifyModify);
+    return result;
 }
 
 // Mapping descriptors retain their vnode. Dynamic bindings aggregate separate
@@ -1261,7 +1379,9 @@ static int VfsTruncateLocked(Vnode* vn, uint64_t size)
 int VfsTruncate(Vnode* vn, uint64_t size)
 {
     FileMutationGuard mutation;
-    return VfsTruncateLocked(vn, size);
+    const int result=VfsTruncateLocked(vn, size);
+    if(!result)VfsInotifyVnodeEvent(vn,InotifyModify);
+    return result;
 }
 
 int VfsFallocate(Vnode* vn, uint32_t mode, uint64_t offset, uint64_t length)
@@ -1291,6 +1411,7 @@ int VfsFallocate(Vnode* vn, uint32_t mode, uint64_t offset, uint64_t length)
         const uint64_t keep = reached > st.size ? reached : st.size;
         if (keep < end) VfsTruncateLocked(vn, keep);
     }
+    if(!result)VfsInotifyVnodeEvent(vn,InotifyModify);
     return result;
 }
 
@@ -1407,7 +1528,9 @@ int VfsSetTimes(Vnode* vn, const VnodeTime* times)
     if(VfsMountReadOnly(vn))return -30;
     if (!vn || !vn->ops || !times) return -22;
     if (!vn->ops->set_times) return -95; // EOPNOTSUPP
-    return vn->ops->set_times(vn, times);
+    const int result=vn->ops->set_times(vn, times);
+    if(!result)VfsInotifyVnodeEvent(vn,InotifyAttrib);
+    return result;
 }
 
 int VfsSetTimesPath(const char* path, const VnodeTime* times, bool nofollow)
@@ -1624,6 +1747,10 @@ void VfsClose(Vnode* vn)
 {
     if (!vn) return;
     auto* mount=static_cast<MountEntry*>(vn->mountOwner);
+    if(mount) {
+        VfsInotifyVnodeEvent(vn,(vn->inotifyFlags&VfsInotifyWrite)?InotifyCloseWrite:InotifyCloseNoWrite);
+        VfsInotifyForgetName(vn);
+    }
     const bool dataHold=mount && vn->mountDataHold;
     VfsObject* object=vn->backendObject;
     if(vn->streamRelease)vn->streamRelease(vn);

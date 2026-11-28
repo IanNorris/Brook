@@ -262,6 +262,7 @@ add_executable(kernel
     src/syscall_common.cpp
     src/syscall_signal.cpp
     src/syscall_eventfd.cpp
+    src/inotify.cpp
     src/syscall_timerfd.cpp
     src/syscall_memfd.cpp
     src/syscall_dsp.cpp

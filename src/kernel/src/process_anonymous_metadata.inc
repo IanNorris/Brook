@@ -27,7 +27,7 @@ int ProcessReadAnonymousFdMetadata(Process* viewer, Process* target, uint32_t fd
             if (!sameGroup) { SpinLockRelease(lock); return -13; }
             if (!entry.handle) { SpinLockRelease(lock); return -2; }
             memfd = entry.handle; MemFdHandleRef(memfd); break;
-        case FdType::Pipe: case FdType::UnixSocket: case FdType::EventFd:
+        case FdType::Pipe: case FdType::UnixSocket: case FdType::EventFd: case FdType::Inotify:
         case FdType::EpollFd: case FdType::TimerFd: case FdType::SignalFd:
         case FdType::SyncFile: case FdType::DevKeyboard: case FdType::DevNull:
         case FdType::DevUrandom: case FdType::DevDsp: case FdType::DevTty:
@@ -45,7 +45,7 @@ int ProcessReadAnonymousFdMetadata(Process* viewer, Process* target, uint32_t fd
     if (type == FdType::Pipe && !(flags & 0x04)) out->mode = 0010666;
     else if (type == FdType::UnixSocket) out->mode = 0140666;
     else if (type == FdType::EventFd || type == FdType::EpollFd || type == FdType::TimerFd ||
-             type == FdType::SignalFd || type == FdType::SyncFile) out->mode = 0100666;
+             type == FdType::SignalFd || type == FdType::SyncFile || type == FdType::Inotify) out->mode = 0100666;
     else {
         out->mode = 0020666;
         out->rdev = type == FdType::Pipe || type == FdType::DevTty ? 0x8800 :
