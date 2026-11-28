@@ -5017,10 +5017,10 @@ static int IntToStr(char* buf, int32_t val)
     return pos;
 }
 
-static int UintToStr(char* buf, uint32_t val)
+static int UintToStr(char* buf, uint64_t val)
 {
     if (val == 0) { buf[0] = '0'; return 1; }
-    char tmp[12];
+    char tmp[20];
     int len = 0;
     while (val > 0) { tmp[len++] = '0' + (val % 10); val /= 10; }
     int pos = 0;
@@ -6566,6 +6566,9 @@ void DebugHandleCommand(const char* cmd, uint32_t len)
             for (int j = 0; snaps[i].name[j] && j < 31; j++)
                 buf[p++] = snaps[i].name[j];
             buf[p++] = '\'';
+            const char* ih = " incarnation=";
+            for (int j = 0; ih[j]; j++) buf[p++] = ih[j];
+            p += UintToStr(buf + p, snaps[i].incarnation);
             buf[p++] = '\n';
             DebugReplySend( buf, static_cast<uint32_t>(p));
         }

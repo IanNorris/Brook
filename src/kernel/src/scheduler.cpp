@@ -4403,27 +4403,6 @@ uint32_t SchedulerCountTasks(uint16_t tgid, uint64_t generation)
     return count;
 }
 
-// Return the PID of the Nth active process (0-indexed). Returns false if index is out of range.
-bool SchedulerGetPidByIndex(uint32_t index, uint16_t* outPid)
-{
-    uint64_t flags = SchedLockAcquire(g_allProcLock);
-    uint32_t found = 0;
-    for (uint32_t i = 0; i < g_processCount; ++i)
-    {
-        Process* p = g_allProcesses[i];
-        if (!p) continue;
-        if (found == index)
-        {
-            *outPid = p->pid;
-            SchedLockRelease(g_allProcLock, flags);
-            return true;
-        }
-        ++found;
-    }
-    SchedLockRelease(g_allProcLock, flags);
-    return false;
-}
-
 uint64_t SchedulerGetTotalForks() { return g_totalForks; }
 
 void SchedulerGetReapedTicks(uint64_t& userTicks, uint64_t& sysTicks)

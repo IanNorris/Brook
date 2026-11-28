@@ -822,6 +822,7 @@ static Vnode* GenPidStatus(const ProcessSnapshot& proc)
         "State:\t%s (%s)\n"
         "Tgid:\t%u\n"
         "Pid:\t%u\n"
+        "BrookIncarnation:\t%lu\n"
         "PPid:\t%u\n"
         "Pgid:\t%u\n"
         "Sid:\t%u\n"
@@ -834,6 +835,7 @@ static Vnode* GenPidStatus(const ProcessSnapshot& proc)
         StateStr(proc.state), proc.name,
         proc.viewTid ? proc.viewTgid : proc.tgid,
         proc.viewTid ? proc.viewTid : proc.pid,
+        proc.incarnation,
         proc.viewTid ? proc.viewParent : proc.parentPid,
         proc.viewTid ? proc.viewGroup : proc.pgid,
         proc.viewTid ? proc.viewSession : proc.sid,
@@ -2126,28 +2128,17 @@ static int ProcRootReaddir(Vnode* vn, DirEntry* out, uint32_t* cookie)
     if(idx==NUM_GLOBAL) {
         *out={};ProcStrCopy(out->name,"sys",sizeof(out->name));out->isDir=true;*cookie=idx+1;return 1;
     }
-    // Then: PID directories — use indexed lookup to avoid large heap allocation
-    uint32_t pidIdx = idx - NUM_GLOBAL - 1;
-    uint32_t pid;
-    uint32_t next = idx + 1;
-    if (const auto* view = ProcOpenedPidView(vn)) {
-        ProcessSnapshot snapshot{};
-        if (!SchedulerSnapshotProcView(view, 0, pidIdx + 1, 0, 0, true, &snapshot)) return 0;
-        pid = snapshot.viewTid;
-        next = pid + NUM_GLOBAL + 1;
-    } else {
-        uint16_t globalPid = 0;
-        if (!SchedulerGetPidByIndex(pidIdx, &globalPid)) return 0;
-        pid = globalPid;
-    }
-
-    char pidStr[16];
-    char* p = U64ToDec(pidStr, pid);
-    *p = '\0';
-    ProcStrCopy(out->name, pidStr, sizeof(out->name));
+    // Enumerate thread-group leaders. Individual TIDs remain directly
+    // addressable, but listing them here makes a process walker visit the
+    // same task directory once for every member of its thread group.
+    ProcessSnapshot snapshot{};
+    const uint32_t minPid = idx - NUM_GLOBAL;
+    if (!SchedulerSnapshotProcView(ProcOpenedPidView(vn), 0, minPid,
+                                   0, 0, true, &snapshot)) return 0;
+    *U64ToDec(out->name, snapshot.viewTid) = 0;
     out->size = 0;
     out->isDir = true;
-    *cookie = next;
+    *cookie = snapshot.viewTid + NUM_GLOBAL + 1;
     return 1;
 }
 

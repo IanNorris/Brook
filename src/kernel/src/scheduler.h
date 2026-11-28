@@ -275,9 +275,6 @@ uint32_t SchedulerCountTasks(uint16_t tgid, uint64_t groupIncarnation);
 AddressSpaceState* SchedulerCoreDumpThreads(uint16_t pid,CoreThreadNote*,uint32_t capacity,
                                              CoreProcessNote&,CoreDumpResult&);
 
-// Return the PID of the Nth active process (0-indexed). Returns false if out of range.
-bool SchedulerGetPidByIndex(uint32_t index, uint16_t* outPid);
-
 // Cumulative scheduler stats for /proc/stat
 uint64_t SchedulerGetTotalForks();
 void SchedulerGetReapedTicks(uint64_t& userTicks, uint64_t& sysTicks);
