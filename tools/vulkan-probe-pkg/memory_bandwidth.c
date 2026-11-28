@@ -1,9 +1,12 @@
+#define _POSIX_C_SOURCE 200809L
 #include <errno.h>
 #include <inttypes.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <vulkan/vulkan.h>
 #include "memory_bandwidth_spv.h"
 
@@ -37,7 +40,12 @@ struct Pipeline {
     VkDescriptorSet set;
     VkQueryPool queries;
 };
-struct Parameters { uint32_t words, width, mode; };
+struct Parameters {
+    uint32_t words, width, mode, sweeps;
+    VkDeviceAddress source;
+};
+_Static_assert(offsetof(struct Parameters, source) == 16, "SPIR-V push constant address offset");
+struct Measurement { double gpu_ns, wall_ns; };
 
 static void fail(const char *message)
 {
@@ -102,7 +110,17 @@ static void open_context(struct Context *c, enum Placement placement)
     const VkDeviceQueueCreateInfo queue = {.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
                                            .queueFamilyIndex = c->family, .queueCount = 1,
                                            .pQueuePriorities = &priority};
-    const VkDeviceCreateInfo info = {.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
+    VkPhysicalDeviceBufferDeviceAddressFeatures address = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES,
+    };
+    VkPhysicalDeviceFeatures2 features = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &address,
+    };
+    vkGetPhysicalDeviceFeatures2(c->physical, &features);
+    if (!address.bufferDeviceAddress) fail("Buffer device address unsupported");
+    address.bufferDeviceAddressCaptureReplay = VK_FALSE;
+    address.bufferDeviceAddressMultiDevice = VK_FALSE;
+    const VkDeviceCreateInfo info = {.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .pNext = &address,
                                      .queueCreateInfoCount = 1, .pQueueCreateInfos = &queue};
     CHECK(vkCreateDevice(c->physical, &info, NULL, &c->device));
     vkGetDeviceQueue(c->device, c->family, 0, &c->queue);
@@ -118,7 +136,8 @@ static void open_context(struct Context *c, enum Placement placement)
     CHECK(vkCreateFence(c->device, &fence, NULL, &c->fence));
 }
 
-static struct Allocation allocate(struct Context *c, VkMemoryRequirements req, enum Placement placement)
+static struct Allocation allocate(struct Context *c, VkMemoryRequirements req, enum Placement placement,
+                                  VkMemoryAllocateFlags flags)
 {
     const VkMemoryPropertyFlags host = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
     uint32_t i;
@@ -134,7 +153,11 @@ static struct Allocation allocate(struct Context *c, VkMemoryRequirements req, e
         }
     }
     if (i == c->memory.memoryTypeCount) fail("No memory type meets required residency");
+    const VkMemoryAllocateFlagsInfo address = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO, .flags = flags,
+    };
     const VkMemoryAllocateInfo info = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+                                       .pNext = flags ? &address : NULL,
                                        .allocationSize = req.size, .memoryTypeIndex = i};
     struct Allocation out = {.type = i, .alignment = req.alignment};
     CHECK(vkAllocateMemory(c->device, &info, NULL, &out.memory));
@@ -148,7 +171,9 @@ static struct Buffer buffer(struct Context *c, VkDeviceSize size, VkBufferUsageF
     CHECK(vkCreateBuffer(c->device, &info, NULL, &out.handle));
     VkMemoryRequirements req;
     vkGetBufferMemoryRequirements(c->device, out.handle, &req);
-    out.alloc = allocate(c, req, placement);
+    const VkMemoryAllocateFlags flags = (usage & VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT) ?
+                                       VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT : 0;
+    out.alloc = allocate(c, req, placement, flags);
     CHECK(vkBindBufferMemory(c->device, out.handle, out.alloc.memory, 0));
     return out;
 }
@@ -170,7 +195,7 @@ static struct Texture texture(struct Context *c, uint32_t width, uint32_t height
     CHECK(vkCreateImage(c->device, &info, NULL, &out.image));
     VkMemoryRequirements req;
     vkGetImageMemoryRequirements(c->device, out.image, &req);
-    out.alloc = allocate(c, req, placement);
+    out.alloc = allocate(c, req, placement, 0);
     CHECK(vkBindImageMemory(c->device, out.image, out.alloc.memory, 0));
     const VkImageViewCreateInfo view = {
         .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = out.image,
@@ -257,18 +282,17 @@ static void upload(struct Context *c, VkBuffer dst, VkImage image, uint32_t widt
     vkFreeMemory(c->device, staging.alloc.memory, NULL);
 }
 
-static struct Pipeline pipeline(struct Context *c, VkBuffer input, struct Texture tex, VkBuffer output)
+static struct Pipeline pipeline(struct Context *c, struct Texture tex, VkBuffer output)
 {
     struct Pipeline p;
     const VkDescriptorSetLayoutBinding entries[] = {
-        {0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL},
         {1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL},
         {2, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL},
     };
     const VkDescriptorSetLayoutCreateInfo bindings = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
-                                                      .bindingCount = 3, .pBindings = entries};
+                                                      .bindingCount = 2, .pBindings = entries};
     CHECK(vkCreateDescriptorSetLayout(c->device, &bindings, NULL, &p.bindings));
-    const VkDescriptorPoolSize sizes[] = {{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 2},
+    const VkDescriptorPoolSize sizes[] = {{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1},
                                           {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1}};
     const VkDescriptorPoolCreateInfo pool = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
                                              .maxSets = 1, .poolSizeCount = 2, .pPoolSizes = sizes};
@@ -277,18 +301,15 @@ static struct Pipeline pipeline(struct Context *c, VkBuffer input, struct Textur
                                              .descriptorPool = p.descriptors, .descriptorSetCount = 1,
                                              .pSetLayouts = &p.bindings};
     CHECK(vkAllocateDescriptorSets(c->device, &set, &p.set));
-    const VkDescriptorBufferInfo src = {input, 0, VK_WHOLE_SIZE};
     const VkDescriptorBufferInfo dst = {output, 0, VK_WHOLE_SIZE};
     const VkDescriptorImageInfo img = {tex.sampler, tex.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
     const VkWriteDescriptorSet write[] = {
-        {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = p.set, .dstBinding = 0,
-         .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &src},
         {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = p.set, .dstBinding = 1,
          .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &img},
         {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = p.set, .dstBinding = 2,
          .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &dst},
     };
-    vkUpdateDescriptorSets(c->device, 3, write, 0, NULL);
+    vkUpdateDescriptorSets(c->device, 2, write, 0, NULL);
     const VkPushConstantRange range = {VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(struct Parameters)};
     const VkPipelineLayoutCreateInfo layout = {.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
                                                .setLayoutCount = 1, .pSetLayouts = &p.bindings,
@@ -311,7 +332,14 @@ static struct Pipeline pipeline(struct Context *c, VkBuffer input, struct Textur
     return p;
 }
 
-static double measure(struct Context *c, struct Pipeline p, struct Parameters params)
+static uint64_t monotonic_ns(void)
+{
+    struct timespec t;
+    if (clock_gettime(CLOCK_MONOTONIC, &t) != 0) fail("CLOCK_MONOTONIC unavailable");
+    return (uint64_t)t.tv_sec * 1000000000 + t.tv_nsec;
+}
+
+static struct Measurement measure(struct Context *c, struct Pipeline p, struct Parameters params)
 {
     begin(c);
     vkCmdResetQueryPool(c->cmd, p.queries, 0, 2);
@@ -326,14 +354,16 @@ static double measure(struct Context *c, struct Pipeline p, struct Parameters pa
                                    .dstAccessMask = VK_ACCESS_HOST_READ_BIT};
     vkCmdPipelineBarrier(c->cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
                          0, 1, &host, 0, NULL, 0, NULL);
+    const uint64_t start = monotonic_ns();
     submit(c);
+    const uint64_t wall = monotonic_ns() - start;
     uint64_t time[2];
     CHECK(vkGetQueryPoolResults(c->device, p.queries, 0, 2, sizeof(time), time, sizeof(time[0]),
                                 VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT));
     uint64_t elapsed = time[1] - time[0];
     if (c->timestamp_bits < 64) elapsed &= (1ull << c->timestamp_bits) - 1;
     if (!elapsed) fail("GPU timestamps did not advance");
-    return elapsed * (double)c->props.limits.timestampPeriod;
+    return (struct Measurement){elapsed * (double)c->props.limits.timestampPeriod, (double)wall};
 }
 
 static void verify(const uint32_t *gpu, const struct Parameters params)
@@ -344,6 +374,7 @@ static void verify(const uint32_t *gpu, const struct Parameters params)
             const uint32_t index = params.mode ? (i * 0x9e3779b1u + 0x1735u) & (params.words - 1u) : i;
             expected += value(index);
         }
+        expected *= params.sweeps;
         if (gpu[lane] != expected) {
             fprintf(stderr, "mode %u lane %u expected %08x got %08x\n", params.mode, lane, expected, gpu[lane]);
             exit(1);
@@ -360,7 +391,7 @@ static int compare_ns(const void *a, const void *b)
 int main(int argc, char **argv)
 {
     enum Placement placement = vram;
-    unsigned mib = 64, samples = 7;
+    unsigned mib = 64, samples = 7, target_ms = 60;
     for (int i = 1; i < argc; ++i) {
         if (!strcmp(argv[i], "--placement") && i + 1 < argc) {
             const char *mode = argv[++i];
@@ -368,9 +399,11 @@ int main(int argc, char **argv)
             else if (!strcmp(mode, "gart")) placement = gart;
             else if (!strcmp(mode, "shared")) placement = shared;
             else fail("Unknown placement");
-        } else if (!strcmp(argv[i], "--mib") && i + 1 < argc) mib = number(argv[++i], 8, 256);
+        } else if (!strcmp(argv[i], "--mib") && i + 1 < argc) mib = number(argv[++i], 8, 1024);
         else if (!strcmp(argv[i], "--samples") && i + 1 < argc) samples = number(argv[++i], 3, max_samples);
-        else fail("Usage: vulkan-memory-bandwidth [--placement vram|gart|shared] [--mib 8..256] [--samples 3..16]");
+        else if (!strcmp(argv[i], "--target-ms") && i + 1 < argc) target_ms = number(argv[++i], 1, 500);
+        else fail("Usage: vulkan-memory-bandwidth [--placement vram|gart|shared] [--mib 8..1024] "
+                  "[--samples 3..16] [--target-ms 1..500]");
     }
     if (mib & (mib - 1)) fail("Working-set MiB must be a power of two");
     const uint32_t bytes = mib << 20, words = bytes / 4;
@@ -379,22 +412,29 @@ int main(int argc, char **argv)
     const uint32_t height = words / width;
     struct Context c = {0};
     open_context(&c, placement);
-    if (bytes > c.props.limits.maxStorageBufferRange || height > c.props.limits.maxImageDimension2D ||
+    if (height > c.props.limits.maxImageDimension2D ||
         width > c.props.limits.maxImageDimension2D || c.props.limits.maxMemoryAllocationCount < 4)
         fail("Working set exceeds a Vulkan device limit");
 
     const enum Placement host = placement == shared ? coherent : gart;
-    const struct Buffer input = buffer(&c, bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, placement);
+    const struct Buffer input = buffer(&c, bytes, VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT |
+                                                       VK_BUFFER_USAGE_TRANSFER_DST_BIT, placement);
+    const VkBufferDeviceAddressInfo address_info = {
+        .sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO, .buffer = input.handle,
+    };
+    const VkDeviceAddress source = vkGetBufferDeviceAddress(c.device, &address_info);
+    if (!source) fail("GPU buffer address unavailable");
+    printf("buffer_gpu_va=0x%" PRIx64 "\n", (uint64_t)source);
     const struct Texture tex = texture(&c, width, height, placement);
     const struct Buffer output = buffer(&c, lanes * sizeof(uint32_t), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, host);
     void *mapped;
     CHECK(vkMapMemory(c.device, output.alloc.memory, 0, VK_WHOLE_SIZE, 0, &mapped));
     upload(&c, input.handle, tex.image, width, height, host);
-    const struct Pipeline p = pipeline(&c, input.handle, tex, output.handle);
+    const struct Pipeline p = pipeline(&c, tex, output.handle);
 
-    printf("device=%s placement=%s set_mib=%u texture=%ux%u workgroups=%u upload_chunk_bytes=%d\n",
+    printf("device=%s placement=%s set_mib=%u texture=%ux%u workgroups=%u upload_chunk_bytes=%d timestamp_bits=%u timestamp_period_ns=%.9g\n",
            c.props.deviceName, placement == vram ? "vram" : placement == gart ? "gart" : "software_shared",
-           mib, width, height, lanes / group_size, chunk_bytes);
+           mib, width, height, lanes / group_size, chunk_bytes, c.timestamp_bits, c.props.limits.timestampPeriod);
     const struct Allocation memory[] = {input.alloc, tex.alloc, output.alloc};
     const char *names[] = {"buffer", "texture", "result"};
     for (unsigned i = 0; i < 3; ++i) {
@@ -406,16 +446,33 @@ int main(int argc, char **argv)
 
     const char *modes[] = {"stream", "gather", "texture"};
     for (uint32_t mode = 0; mode < 3; ++mode) {
-        const struct Parameters params = {words, width, mode};
-        (void)measure(&c, p, params);
+        struct Parameters params = {words, width, mode, 1, source};
+        struct Measurement calibration = measure(&c, p, params);
         verify(mapped, params);
-        double ns[max_samples];
-        for (unsigned i = 0; i < samples; ++i) ns[i] = measure(&c, p, params);
+        const double target_ns = target_ms * 1e6;
+        while (calibration.gpu_ns < target_ns && params.sweeps < 4096) {
+            const double scale = target_ns / calibration.gpu_ns * params.sweeps;
+            params.sweeps = scale >= 4095 ? 4096 : (unsigned)scale + 1;
+            calibration = measure(&c, p, params);
+        }
         verify(mapped, params);
-        qsort(ns, samples, sizeof(ns[0]), compare_ns);
-        const double median = (ns[samples / 2] + ns[(samples - 1) / 2]) / 2;
-        printf("mode=%s samples=%u median_ms=%.6f effective_logical_GBps=%.4f best_GBps=%.4f checked_lanes=%u\n",
-               modes[mode], samples, median / 1e6, bytes / median, bytes / ns[0], lanes);
+        double gpu[max_samples], wall[max_samples];
+        for (unsigned i = 0; i < samples; ++i) {
+            const struct Measurement elapsed = measure(&c, p, params);
+            gpu[i] = elapsed.gpu_ns;
+            wall[i] = elapsed.wall_ns;
+        }
+        verify(mapped, params);
+        qsort(gpu, samples, sizeof(gpu[0]), compare_ns);
+        qsort(wall, samples, sizeof(wall[0]), compare_ns);
+        const double median_gpu = (gpu[samples / 2] + gpu[(samples - 1) / 2]) / 2;
+        const double median_wall = (wall[samples / 2] + wall[(samples - 1) / 2]) / 2;
+        const uint64_t logical_bytes = (uint64_t)bytes * params.sweeps;
+        printf("mode=%s samples=%u sweeps=%u logical_bytes=%" PRIu64
+               " gpu_median_ms=%.6f wall_median_ms=%.6f gpu_logical_GBps=%.4f wall_logical_GBps=%.4f "
+               "gpu_min_ms=%.6f checked_lanes=%u\n",
+               modes[mode], samples, params.sweeps, logical_bytes, median_gpu / 1e6, median_wall / 1e6,
+               logical_bytes / median_gpu, logical_bytes / median_wall, gpu[0] / 1e6, lanes);
     }
 
     vkDestroyQueryPool(c.device, p.queries, NULL);

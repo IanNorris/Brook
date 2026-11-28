@@ -13,8 +13,17 @@ keeps its existing placement and kind behavior.
 Turing uses a 64 KiB LPT even when PD0 itself can hold a 2 MiB leaf. The
 three trial modes ask RM for the same external VAS geometry and prefer
 2 MiB physical alignment for allocations at least that large. The
-allocator can fall back to the original alignment under pressure. The
-application's VA may still prevent promotion.
+allocator can fall back to the original alignment under pressure.
+
+Mesa 26.0.6 NVK normally allocates device memory VA at its 4 KiB bind
+alignment and issues one whole-BO VM_BIND at offset zero. Typed image
+aliases can request 16 KiB. Either VA can have a different residue from
+physical VRAM modulo 64 KiB, which prevents even interior large leaves.
+The experimental ICD below prefers 2 MiB VA alignment for ranges of at
+least 2 MiB and 64 KiB alignment for ranges of at least 64 KiB. If that
+placement is unavailable it retries the original alignment. It applies
+to ordinary non-GART allocations and leaves sparse, fixed and replay VA
+allocation, BO size, kind and offsets intact.
 [Turing VMM geometry](https://github.com/torvalds/linux/blob/master/drivers/gpu/drm/nouveau/nvkm/subdev/mmu/vmmtu102.c)
 [NVIDIA r570 big-page selection](https://github.com/NVIDIA/open-gpu-kernel-modules/blob/570.144/src/nvidia/src/kernel/gpu/mmu/arch/pascal/kern_gmmu_gp100.c)
 
@@ -32,9 +41,16 @@ resources for the rest of the boot.
 
 ## Operator recipe
 
-Build the probe once with `nix-build tools/vulkan-probe-pkg`. Stage its
-closure through the existing signed profile workflow. Use the same NVK ICD
-and benchmark binary on each boot. Build three otherwise identical RTX
+Build the probe and optional trial ICD and stage their closures through
+the signed profile workflow. The trial ICD is separate from the desktop
+Mesa. Use its exact store path so the loader picks it for this command.
+
+```sh
+nix-build tools/vulkan-probe-pkg -o build/probe-ai
+nix-build tools/mesa-nvk-pages-pkg -o build/nvk-ai
+```
+
+Use the same ICD and binary on each boot. Build three otherwise identical RTX
 sets from this branch with the existing `--session desktop --nv-gsp --nv-drm`
 flags and add `--nv-drm-pages 4k`, `--nv-drm-pages 64k` or
 `--nv-drm-pages 2m`. Keep BAR1, Glass/blur, power and display settings fixed.
@@ -46,12 +62,28 @@ verb `bridge hardware nv-gsp vm pages` also reports acknowledged leaf
 writes and split counts across all files since boot.
 
 ```sh
+export VK_DRIVER_FILES="<trial-mesa-store-path>/share/vulkan/icd.d/nouveau_icd.x86_64.json"
+export NVK_BROOK_LARGE_VA=1
 vulkan-memory-bandwidth --placement vram --mib 64 --samples 7
+vulkan-memory-bandwidth --placement vram --mib 1024 --samples 7
 vulkan-memory-bandwidth --placement gart --mib 64 --samples 7
 ```
 
-Each workload reads 64 MiB once per sample, reports a GPU timestamp median,
-and checks 16,384 independently calculated output sums. The VRAM case
+Repeat with `NVK_BROOK_LARGE_VA=0` on the same ICD to control for VA
+placement. The probe prints the source buffer GPU VA so the run can
+confirm its alignment. Confirm nonzero large leaves on the aligned runs
+before comparing bandwidth.
+
+Each sample repeats full working-set sweeps in one compute dispatch.
+The probe calibrates toward 60 ms of GPU time by default and reports the
+minimum achieved GPU duration. Use `--target-ms` to change the target.
+The probe reports separate medians from Vulkan GPU timestamps and from
+host monotonic time around submit and fence wait. Setup, uploads and
+output verification are outside both intervals. It checks 16,384
+independently calculated output sums. The 1 GiB run needs a 1 GiB buffer
+and a 1 GiB texture, plus staging and scratch storage. Buffer device
+addresses let the shader access the buffer on devices that limit the
+size of a single storage-buffer descriptor. The VRAM case
 selects a non-host-visible device-local type. The GART case requires a
 coherent host-visible type on a nonlocal heap. Texture and buffer are
 uploaded in fixed 4 MiB slices. NVK's image requirements expose these

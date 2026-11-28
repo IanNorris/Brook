@@ -152,7 +152,31 @@ static void TestRuntimeLeaves() {
     assert(translate(7 * H - S).pa == 0x1001000 && translate(7 * H).pa == 0x1002000);
 }
 
+static void TestNvkWholeBoBind() {
+    // NVK binds the entire allocation with BO offset zero before the
+    // application binds VkDeviceMemory to its buffer. Its stock VA can be
+    // aligned only to bind_align_B, despite larger physical BO alignment.
+    constexpr uint64_t size = 64ull << 20, pa = 0x90000000, base = 0x40000000;
+    for (unsigned mode : {16u, 21u}) {
+        for (uint64_t offset : {4096ull, 16384ull, 0ull}) {
+            Mem m;
+            GmmuBuilder<Mem> b{m, kGmmuV2};
+            assert(b.Init());
+            VmPages pages(b);
+            VmPageWrites writes;
+            const uint64_t va = base + offset;
+            assert(pages.Map(va, pa, size, mode, Aperture::Video, 0, writes));
+            assert(writes.small == (offset ? size / 4096 : 0));
+            assert(writes.big == (!offset && mode == 16 ? size / 65536 : 0));
+            assert(writes.huge == (!offset && mode == 21 ? size / (2 << 20) : 0));
+            const auto end = GmmuWalk(m, kGmmuV2, b.root, b.root_aper, va + size - 1);
+            assert(end.ok && end.pa == pa + size - 1);
+        }
+    }
+}
+
 int main() {
+    TestNvkWholeBoBind();
     TestApertureEviction();
     TestRuntimeLeaves();
     // ---- encodings against nouveau's formulas (gp100_vmm_pde / gp100_vmm_valid)
