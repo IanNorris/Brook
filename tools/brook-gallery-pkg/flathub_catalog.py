@@ -3,6 +3,7 @@
 import argparse
 import hashlib
 from html.parser import HTMLParser
+import io
 import json
 import os
 from pathlib import Path
@@ -33,7 +34,8 @@ def allowed_url(value):
         return (parts.scheme == "https" and parts.port in (None, 443)
                 and parts.username is None and parts.password is None and not parts.fragment
                 and ((parts.hostname == "flathub.org" and parts.path.startswith("/api/v2/"))
-                     or (parts.hostname == "dl.flathub.org" and parts.path.startswith("/repo/"))))
+                     or (parts.hostname == "dl.flathub.org"
+                         and parts.path.startswith(("/repo/", "/media/")))))
     except ValueError:
         return False
 
@@ -133,6 +135,22 @@ def app_details(app_id, description, summary):
     return app
 
 
+def preview_png(data, size):
+    from PIL import Image
+
+    try:
+        with Image.open(io.BytesIO(data), formats=("PNG", "JPEG", "WEBP")) as image:
+            if image.width * image.height > 8_000_000:
+                raise CatalogError("Flathub image is too large to display")
+            # The C UI receives only a bounded, single-frame preview.
+            image.thumbnail(size)
+            output = io.BytesIO()
+            image.convert("RGBA").save(output, format="PNG")
+        return output.getvalue()
+    except (OSError, Image.DecompressionBombError) as error:
+        raise CatalogError("Flathub returned an invalid image") from error
+
+
 class Catalogue:
     def __init__(self, cache, offline=False, opener=None):
         self.cache = Path(cache)
@@ -227,7 +245,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--offline", action="store_true")
     parser.add_argument("operation", choices=("popular", "trending", "categories", "category", "search",
-                                              "details", "media"))
+                                              "details", "icon", "media"))
     parser.add_argument("value", nargs="?", default="")
     args = parser.parse_args(argv)
     root = Path(os.environ.get("XDG_CACHE_HOME") or (Path.home() / ".cache"))
@@ -237,8 +255,9 @@ def main(argv=None):
             data = catalogue.details(args.value)
         elif args.operation == "categories":
             data = catalogue.json("/collection/category")
-        elif args.operation == "media":
-            sys.stdout.buffer.write(catalogue.request(args.value, image=True))
+        elif args.operation in ("icon", "media"):
+            size = (96, 96) if args.operation == "icon" else (360, 300)
+            sys.stdout.buffer.write(preview_png(catalogue.request(args.value, image=True), size))
             return 0
         else:
             query = text_field(args.value, 160)

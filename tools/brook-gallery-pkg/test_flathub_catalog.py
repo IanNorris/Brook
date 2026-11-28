@@ -6,7 +6,10 @@ import unittest
 from email.message import Message
 from pathlib import Path
 
-from flathub_catalog import Catalogue, CatalogError, FlathubRedirect, allowed_url, app_details
+from PIL import Image
+
+from flathub_catalog import (Catalogue, CatalogError, FlathubRedirect, allowed_url,
+                             app_details, preview_png)
 
 
 class Response(io.BytesIO):
@@ -32,6 +35,7 @@ class FlathubCatalogueTest(unittest.TestCase):
     def test_endpoints_and_redirects_are_confined(self):
         self.assertTrue(allowed_url("https://flathub.org/api/v2/search"))
         self.assertTrue(allowed_url("https://dl.flathub.org/repo/image.png"))
+        self.assertTrue(allowed_url("https://dl.flathub.org/media/org/gnome/Calculator/icon.png"))
         for url in ("https://flathub.org.other.invalid/api/v2/search",
                     "http://flathub.org/api/v2/search", "https://flathub.org/help",
                     "https://user@flathub.org/api/v2/search",
@@ -78,7 +82,7 @@ class FlathubCatalogueTest(unittest.TestCase):
                      "developer_name": "Example", "project_license": "GPL-3.0-only",
                      "metadata": {"flathub::verification::verified": True},
                      "screenshots": [{"sizes": [{"src": "https://outside.invalid/paint.png"},
-                                                 {"src": "https://dl.flathub.org/repo/paint.png"}]}]}
+                                                 {"src": "https://dl.flathub.org/media/paint.png"}]}]}
         summary = {"download_size": 100, "metadata": {"permissions": {"shared": ["network"],
                                                                       "devices": ["dri"]}}}
         app = app_details(app_id, appstream, summary)
@@ -86,10 +90,25 @@ class FlathubCatalogueTest(unittest.TestCase):
         self.assertEqual(app["download_bytes"], 100)
         self.assertEqual(app["permissions"], {"shared": ["network"], "devices": ["dri"]})
         self.assertTrue(app["verified"])
-        self.assertEqual(app["screenshots"], [{"url": "https://dl.flathub.org/repo/paint.png", "caption": ""}])
+        self.assertEqual(app["screenshots"], [{"url": "https://dl.flathub.org/media/paint.png", "caption": ""}])
         self.assertIsNone(app_details(app_id, appstream, {})["permissions"])
         with self.assertRaises(CatalogError):
             app_details("org.example.Other", appstream, summary)
+
+    def test_preview_has_bounded_dimensions_and_rejects_other_formats(self):
+        def encode(size, format):
+            stream = io.BytesIO()
+            Image.new("RGB", size, "red").save(stream, format=format)
+            return stream.getvalue()
+
+        preview = preview_png(encode((1000, 600), "JPEG"), (100, 80))
+        with Image.open(io.BytesIO(preview)) as image:
+            self.assertEqual(image.format, "PNG")
+            self.assertEqual(image.size, (100, 60))
+        for unexpected in (b"malformed", encode((12, 12), "GIF"),
+                           encode((3000, 3000), "PNG")):
+            with self.assertRaises(CatalogError):
+                preview_png(unexpected, (100, 80))
 
 
 if __name__ == "__main__":

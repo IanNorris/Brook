@@ -6,9 +6,10 @@ enum { APP_ID, APP_NAME, APP_SUMMARY, APP_COLUMNS };
 typedef enum { LIST_APPS, LIST_CATEGORIES, APP_DETAILS } View;
 
 typedef struct {
-    GtkWidget *box, *search, *category, *status, *details;
+    GtkWidget *box, *search, *category, *status, *details, *icon, *screenshots;
     GtkListStore *apps;
     FlathubActions *actions;
+    GCancellable *media;
     guint64 selection;
     guint debounce;
     gboolean destroyed;
@@ -21,6 +22,38 @@ typedef struct {
     char *value;
 } Query;
 
+typedef struct {
+    guint64 selection;
+    GtkWidget *image;
+    char *url;
+    gboolean icon;
+} Media;
+
+static void media_free(Media *media)
+{
+    g_object_unref(media->image);
+    g_free(media->url);
+    g_free(media);
+}
+
+static void cancel_media(Page *page)
+{
+    if (!page->media) return;
+    g_cancellable_cancel(page->media);
+    g_clear_object(&page->media);
+}
+
+static void reset_details(Page *page, const char *text)
+{
+    cancel_media(page);
+    gtk_widget_hide(page->icon);
+    gtk_image_clear(GTK_IMAGE(page->icon));
+    g_autoptr(GList) children = gtk_container_get_children(GTK_CONTAINER(page->screenshots));
+    for (GList *child = children; child; child = child->next)
+        gtk_widget_destroy(GTK_WIDGET(child->data));
+    gtk_label_set_text(GTK_LABEL(page->details), text);
+}
+
 static void query_free(Query *query)
 {
     g_free(query->operation);
@@ -31,6 +64,7 @@ static void query_free(Query *query)
 static void page_free(Page *page)
 {
     if (page->debounce) g_source_remove(page->debounce);
+    cancel_media(page);
     g_object_unref(page->apps);
     g_free(page);
 }
@@ -101,6 +135,66 @@ static void fetch(GTask *task, gpointer source, gpointer data, GCancellable *can
     g_object_unref(child);
 }
 
+static void load_media(GTask *task, gpointer source, gpointer data, GCancellable *cancel)
+{
+    (void)source;
+    Media *media = data;
+    const char *helper = g_getenv("BROOK_FLATHUB_CATALOG");
+    if (g_task_return_error_if_cancelled(task)) return;
+    if (!helper) {
+        g_task_return_pointer(task, NULL, NULL);
+        return;
+    }
+    const char *argv[] = {helper, "--", media->icon ? "icon" : "media", media->url, NULL};
+    g_autoptr(GError) error = NULL;
+    g_autoptr(GSubprocess) child = g_subprocess_newv(argv,
+        G_SUBPROCESS_FLAGS_STDOUT_PIPE | G_SUBPROCESS_FLAGS_STDERR_SILENCE, &error);
+    g_autoptr(GBytes) bytes = NULL;
+    if (!child || !g_subprocess_communicate(child, NULL, cancel, &bytes, NULL, &error)) {
+        if (child && g_cancellable_is_cancelled(cancel)) g_subprocess_force_exit(child);
+        g_task_return_error(task, g_steal_pointer(&error));
+        return;
+    }
+    if (!g_subprocess_get_successful(child)) {
+        g_task_return_pointer(task, NULL, NULL);
+        return;
+    }
+    g_autoptr(GInputStream) stream = g_memory_input_stream_new_from_bytes(bytes);
+    GdkPixbuf *image = gdk_pixbuf_new_from_stream(stream, cancel, &error);
+    if (image)
+        g_task_return_pointer(task, image, g_object_unref);
+    else
+        g_task_return_error(task, g_steal_pointer(&error));
+}
+
+static void media_loaded(GObject *source, GAsyncResult *result, gpointer unused)
+{
+    (void)unused;
+    Page *page = g_object_get_data(source, "flathub-page");
+    GTask *task = G_TASK(result);
+    Media *media = g_task_get_task_data(task);
+    g_autoptr(GdkPixbuf) image = g_task_propagate_pointer(task, NULL);
+    if (!image || page->destroyed || page->selection != media->selection) return;
+    gtk_image_set_from_pixbuf(GTK_IMAGE(media->image), image);
+    if (media->icon)
+        gtk_widget_show(media->image);
+    else
+        gtk_widget_show_all(gtk_widget_get_parent(media->image));
+}
+
+static void request_media(Page *page, GtkWidget *image, const char *url, gboolean icon)
+{
+    Media *media = g_new0(Media, 1);
+    media->selection = page->selection;
+    media->image = g_object_ref(image);
+    media->url = g_strdup(url);
+    media->icon = icon;
+    GTask *task = g_task_new(G_OBJECT(page->box), page->media, media_loaded, NULL);
+    g_task_set_task_data(task, media, (GDestroyNotify)media_free);
+    g_task_run_in_thread(task, load_media);
+    g_object_unref(task);
+}
+
 static void show_app(Page *page, JsonObject *app)
 {
     GString *text = g_string_new(member_text(app, "name"));
@@ -140,6 +234,27 @@ static void show_app(Page *page, JsonObject *app)
     }
     gtk_label_set_text(GTK_LABEL(page->details), text->str);
     g_string_free(text, TRUE);
+    page->media = g_cancellable_new();
+    const char *icon = member_text(app, "icon");
+    if (*icon) request_media(page, page->icon, icon, TRUE);
+    JsonNode *screenshots = json_object_get_member(app, "screenshots");
+    if (!screenshots || !JSON_NODE_HOLDS_ARRAY(screenshots)) return;
+    JsonArray *items = json_node_get_array(screenshots);
+    for (guint i = 0; i < MIN(json_array_get_length(items), 3); ++i) {
+        JsonObject *item = json_array_get_object_element(items, i);
+        if (!item || !*member_text(item, "url")) continue;
+        GtkWidget *preview = gtk_box_new(GTK_ORIENTATION_VERTICAL, 4);
+        gtk_box_pack_start(GTK_BOX(page->screenshots), preview, FALSE, FALSE, 0);
+        GtkWidget *image = gtk_image_new();
+        gtk_box_pack_start(GTK_BOX(preview), image, FALSE, FALSE, 0);
+        const char *caption = member_text(item, "caption");
+        if (*caption) {
+            GtkWidget *label = gtk_label_new(caption);
+            gtk_label_set_line_wrap(GTK_LABEL(label), TRUE);
+            gtk_box_pack_start(GTK_BOX(preview), label, FALSE, FALSE, 0);
+        }
+        request_media(page, image, member_text(item, "url"), FALSE);
+    }
 }
 
 static void fetched(GObject *source, GAsyncResult *result, gpointer unused)
@@ -216,6 +331,7 @@ static gboolean browse(gpointer data)
 {
     Page *page = data;
     page->debounce = 0;
+    reset_details(page, "");
     const char *query = gtk_entry_get_text(GTK_ENTRY(page->search));
     const char *category = gtk_combo_box_get_active_id(GTK_COMBO_BOX(page->category));
     if (is_local_view(category)) {
@@ -245,6 +361,7 @@ static void browse_changed(GtkWidget *widget, Page *page)
     (void)widget;
     if (!gtk_widget_get_mapped(page->box)) return;
     ++page->selection;
+    reset_details(page, "Choose an app to view its details.");
     flathub_actions_select(page->actions, NULL, FALSE);
     if (page->debounce) g_source_remove(page->debounce);
     page->debounce = g_timeout_add(250, browse, page);
@@ -262,6 +379,7 @@ static void destroyed(GtkWidget *widget, Page *page)
 {
     (void)widget;
     page->destroyed = TRUE;
+    cancel_media(page);
     if (page->debounce) {
         g_source_remove(page->debounce);
         page->debounce = 0;
@@ -279,16 +397,20 @@ static void mapped(GtkWidget *widget, Page *page)
 
 static void app_selected(GtkTreeSelection *selection, Page *page)
 {
+    if (page->destroyed) return;
     GtkTreeModel *model;
     GtkTreeIter item;
     if (!gtk_tree_selection_get_selected(selection, &model, &item)) {
+        ++page->selection;
         flathub_actions_select(page->actions, NULL, FALSE);
+        reset_details(page, "Choose an app to view its details.");
         return;
     }
     char *id = NULL;
     gtk_tree_model_get(model, &item, APP_ID, &id, -1);
     if (id) {
         const char *view = gtk_combo_box_get_active_id(GTK_COMBO_BOX(page->category));
+        reset_details(page, "Reading app details…");
         flathub_actions_select(page->actions, id, g_strcmp0(view, "updates") == 0);
         request(page, APP_DETAILS, "details", id);
     }
@@ -325,13 +447,21 @@ GtkWidget *flathub_page_new(void)
     GtkWidget *scroll = gtk_scrolled_window_new(NULL, NULL);
     gtk_container_add(GTK_CONTAINER(scroll), list);
     gtk_paned_pack1(GTK_PANED(split), scroll, TRUE, FALSE);
+    GtkWidget *detail_box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 12);
+    gtk_container_set_border_width(GTK_CONTAINER(detail_box), 12);
+    page->icon = gtk_image_new();
+    gtk_widget_set_halign(page->icon, GTK_ALIGN_START);
+    gtk_widget_set_no_show_all(page->icon, TRUE);
+    gtk_box_pack_start(GTK_BOX(detail_box), page->icon, FALSE, FALSE, 0);
     page->details = gtk_label_new("Choose an app to view its details.");
     gtk_label_set_line_wrap(GTK_LABEL(page->details), TRUE);
     gtk_label_set_xalign(GTK_LABEL(page->details), 0);
     gtk_label_set_yalign(GTK_LABEL(page->details), 0);
-    gtk_widget_set_margin_start(page->details, 12);
+    gtk_box_pack_start(GTK_BOX(detail_box), page->details, FALSE, FALSE, 0);
+    page->screenshots = gtk_box_new(GTK_ORIENTATION_VERTICAL, 12);
+    gtk_box_pack_start(GTK_BOX(detail_box), page->screenshots, FALSE, FALSE, 0);
     scroll = gtk_scrolled_window_new(NULL, NULL);
-    gtk_container_add(GTK_CONTAINER(scroll), page->details);
+    gtk_container_add(GTK_CONTAINER(scroll), detail_box);
     gtk_paned_pack2(GTK_PANED(split), scroll, TRUE, FALSE);
     page->status = gtk_label_new("");
     gtk_label_set_xalign(GTK_LABEL(page->status), 0);

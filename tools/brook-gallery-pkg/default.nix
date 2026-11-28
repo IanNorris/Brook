@@ -1,6 +1,7 @@
 { pkgs ? import ../../nix/nixpkgs.nix {} }:
 let
   operationsPython = pkgs.python3.withPackages (ps: [ ps.pygobject3 ]);
+  cataloguePython = pkgs.python3.withPackages (ps: [ ps.pillow ]);
   apps = import ../brook-apps-pkg { inherit pkgs; };
   # Brook has no AccountsService/Malcontent system service. In this pinned
   # Flatpak release enabling Malcontent blocks even per-user app deployments
@@ -25,13 +26,14 @@ pkgs.stdenv.mkDerivation {
   doCheck = true;
   checkPhase = ''
     GI_TYPELIB_PATH="${typelibPath}" LD_LIBRARY_PATH="${libraryPath}" \
-      ${operationsPython}/bin/python3 -m unittest -v test_flathub_ops test_flathub_catalog
+      ${operationsPython}/bin/python3 -m unittest -v test_flathub_ops
+    ${cataloguePython}/bin/python3 -m unittest -v test_flathub_catalog
   '';
   installPhase = ''
     mkdir -p $out/bin $out/share/applications $out/share/icons/hicolor/scalable/apps
     install -m755 brook-gallery $out/bin/
     mkdir -p $out/libexec
-    makeWrapper ${pkgs.python3}/bin/python3 $out/libexec/brook-flathub-catalog \
+    makeWrapper ${cataloguePython}/bin/python3 $out/libexec/brook-flathub-catalog \
       --add-flags "$out/libexec/flathub_catalog.py"
     install -m644 flathub_catalog.py flathub_ops.py flathub.flatpakrepo $out/libexec/
     makeWrapper ${operationsPython}/bin/python3 $out/libexec/brook-flathub-operations \
