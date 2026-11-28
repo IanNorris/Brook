@@ -94,6 +94,7 @@ struct GrScope {
     uint64_t root = 0, inst = 0, userd = 0;
     uint64_t va_next = 0x0000004000000000ull;   // context-buffer VAs (clear of RM's window at 4 GiB)
     uint64_t lpt_page = 0; uint32_t lpt_off = 0x1000; Aperture lpt_aper = Aperture::Video;
+    uint32_t big_page_bytes = 0; // the RM default unless explicitly selected
     uint64_t buf_vram[16] = {}, buf_va[16] = {};
     uint32_t promoted = 0, pt_pages = 0;
     uint64_t gpfifo_va = 0;   // 0: the channel never submits (golden, scrubber)
@@ -248,13 +249,16 @@ struct GrCtx {
         if (!builder(s, [](auto&) { return true; })) return false;
         rm::NV_VASPACE_ALLOCATION_PARAMETERS v = {};
         v.index = rm::NV_VASPACE_ALLOCATION_INDEX_GPU_NEW; v.flags = rm::NV_VASPACE_ALLOCATION_FLAGS_IS_EXTERNALLY_OWNED;
+        v.bigPageSize = s.big_page_bytes;
         if (!alloc(s, s.base + grh::kDevice, s.h_vas, rm::FERMI_VASPACE_A, &v, sizeof(v), "RM_ALLOC vaspace")) return false;
         rm::NV0080_CTRL_DMA_SET_PAGE_DIRECTORY_PARAMS pd = {};
         pd.physAddress = s.root; pd.numEntries = 1u << c.gmmu->lv[0].bits;
         pd.flags = rm::SET_PAGE_DIRECTORY_APERTURE_VIDMEM; pd.hVASpace = s.h_vas;
+        // RM may have applied this update before an RPC timeout. A checked
+        // close must verify the unset before recycling the directory pages.
+        s.unset_pd = true;
         if (!api.Control(s.base, s.base + grh::kDevice, rm::NV0080_CTRL_CMD_DMA_SET_PAGE_DIRECTORY, &pd, sizeof(pd)))
             return fail("SET_PAGE_DIRECTORY");
-        s.unset_pd = true;
         return true;
     }
     // A GR0 channel in an existing VAS (s.base/h_vas/root from the VAS scope; s.h_chan, s.chid,
@@ -325,15 +329,18 @@ struct GrCtx {
         ++s.promoted;
         return true;
     }
-    uint32_t Close(GrScope& s) {
+    uint32_t Close(GrScope& s, bool* complete = nullptr) {
         namespace rm = rm570;
         uint32_t freed = 0;
+        const uint32_t expected = s.nlive;
+        bool unset = true;
         while (s.nlive) {
             --s.nlive;
             const uint32_t h = s.live[s.nlive];
             if (h == s.h_vas && s.unset_pd) {
                 rm::NV0080_CTRL_DMA_UNSET_PAGE_DIRECTORY_PARAMS u = {s.h_vas, 0};
-                (void)api.Control(s.base, s.base + grh::kDevice, rm::NV0080_CTRL_CMD_DMA_UNSET_PAGE_DIRECTORY, &u, sizeof(u));
+                unset = api.Control(s.base, s.base + grh::kDevice,
+                                    rm::NV0080_CTRL_CMD_DMA_UNSET_PAGE_DIRECTORY, &u, sizeof(u));
             }
             bool ok;
             if (h == s.base) ok = api.Free(s.base, 0, s.base);
@@ -342,7 +349,13 @@ struct GrCtx {
             if (trace) trace("free", h, 0, ok ? 0 : (api.status ? api.status : 0xffffffffu));
         }
         r.freed += freed;
+        if (complete) *complete = unset && freed == expected;
         return freed;
+    }
+    bool CloseChecked(GrScope& s) {
+        bool complete = false;
+        Close(s, &complete);
+        return complete || fail("RM teardown acknowledgement");
     }
     bool Threed(GrScope& s, uint32_t h) {
         if (!alloc(s, s.h_chan, h, rm570::gr::TURING_A, nullptr, 0, "RM_ALLOC TURING_A")) return false;
