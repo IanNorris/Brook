@@ -92,7 +92,9 @@ echo "Hello from initrd!" | mcopy -i "${INITRD_IMG}.tmp" - "::TEST/HELLO.TXT"
 
 # Create /tmp — needed by graphical apps for runtime state (Wayland sockets,
 # LibreOffice user profile, XDG_RUNTIME_DIR).
-mmd -i "${INITRD_IMG}.tmp" "::TMP" 2>/dev/null || true
+# Preserve lowercase on readdir so Flatpak's proxy binds /tmp at the same
+# pathname inside its case-sensitive sandbox.
+mmd -i "${INITRD_IMG}.tmp" "::tmp" 2>/dev/null || true
 
 # The kernel mounts a real tmpfs for shared-memory files at /dev/shm. Provide the
 # directory so applications discover that backend on a fresh boot.
