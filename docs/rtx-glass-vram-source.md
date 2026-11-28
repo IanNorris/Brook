@@ -128,7 +128,7 @@ scanout capture are different operations with different completion evidence.
    across independent DRM/Vulkan contexts, sample it and read back pixels.
    Verify delayed producer completion and bounded repeat/close cases.
    Require actual VRAM placement for the native gate. GART and
-   `NVK_DEBUG=force_gart` can serve as separately labelled diagnostics.
+   `NVK_DEBUG=gart` can serve as separately labelled diagnostics.
 4. Implement the chosen bounded fallback/readback and fault/lifetime cases.
    Require deterministic fallback pixels when direct import is deliberately
    rejected, plus shape fallback, resize, alias close, producer failure and
@@ -147,6 +147,36 @@ refuses cross-context host-blob PRIME swapchain buffers. It cannot resolve
 RTX VRAM layout, Vulkan import or CE readback. Repeating that guest cannot
 replace the device evidence above. No physical acceptance is claimed here.
 [Xwayland profile](rtx-xwayland-glamor.md)
+
+## Standalone NVIDIA roundtrip
+
+Build `tools/vulkan-probe-pkg` and retain the tested Vulkan loader closure.
+In the RTX desktop session use the same NVK ICD as the intended Xwayland and
+Glass trial. Run the probe with any GART override cleared.
+
+```sh
+PROBES=$(nix-build tools/vulkan-probe-pkg --no-out-link)
+env -u NVK_DEBUG VK_DRIVER_FILES="$NVK_ICD" \
+    "$PROBES/bin/vulkan-nv-image-roundtrip"
+```
+
+The probe checks external support for a 127×65 linear BGRA image, allocates
+device-local memory without requiring CPU visibility, and independently
+checks GEM_INFO through renderD130. It requires the VRAM domain and verifies
+the actual stride, offset, extent and untiled storage. A second Vulkan device
+imports the dedicated image through DMA-BUF. The producer clears each image
+on the GPU, exports its completion as a sync file, and the consumer waits on
+that semaphore before sampling. A host buffer holds the sampled pixels for
+comparison across three allocation and release cycles. The expected outcome
+is three `NV_IMAGE_FRAME_PASS` lines followed by `NV_IMAGE_VRAM_PASS`.
+Each frame reports whether its sync file was observed pending. This probe
+does not force a delayed producer, exercise X11 presentation or qualify
+waylandd's CPU fallback.
+
+The host Lavapipe `--software-control` checks all 24,765 pixels and the three
+color values through the same sampling shader in a single software device.
+The default path correctly rejects the software ICD. Only the RTX run can
+establish DMA-BUF import, sync file and placement behavior on NVK.
 
 The combined branch preserves the fixed fd table, io_uring ENOSYS behavior,
 AQ BAR1 and display-ring implementation. AC and io_uring ancestry are
