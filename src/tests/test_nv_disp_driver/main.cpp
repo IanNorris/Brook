@@ -140,8 +140,10 @@ static void TestLoadv(){
     {DRig g;assert(g.d->Up0());g.Flip(0,10);assert(g.d->f[0].loadvLive&&g.d->f[0].st.completes==10);assert(g.d->Down0());}
     {DRig g;g.c.loadvFrozen=true;assert(g.d->Up0());auto& f=g.d->f[0];
      assert(f.Present(f.Back())==0);g.b.t+=f.kWatchdogUs+1;
+     assert(f.Poll()==FlipState::Armed&&f.latchGraces==1&&f.front==0);
+     g.b.t+=2*f.frameUs+1;
      assert(f.Poll()==FlipState::Failed&&f.front==0&&f.st.completes==0);
-     assert(!f.loadvLive&&f.loadvStuck==1&&f.fail==FlipFail::Timeout);
+     assert(!f.loadvLive&&f.loadvStuck==1&&f.fail==FlipFail::Timeout&&f.latchGraces==1);
      g.c.loadvFrozen=false;assert(g.d->Down0());}
 }
 static void TestLateWindowUpdateKeepsFront(){
@@ -164,7 +166,10 @@ static void TestLateWindowUpdateKeepsFront(){
         assert(flipper.Poll()==FlipState::Armed&&flipper.front==oldFront);
         g.c.wstall.erase(flipper.chid);
         g.c.ExecuteW(flipper.chid,flipper.put);
-        assert(flipper.Poll()==FlipState::Armed&&flipper.front==oldFront);
+        // A delayed compositor first observes matching ARM after the main
+        // watchdog expired. The old code tears the head down in this poll.
+        g.b.t+=flipper.kWatchdogUs+1;
+        assert(flipper.Poll()==FlipState::Armed&&flipper.front==oldFront&&flipper.latchGraces==1);
         const int8_t next=flipper.Back();
         assert(next>=0&&next!=oldFront&&next!=target);
         assert(flipper.Poll()==FlipState::Armed&&flipper.front==oldFront);

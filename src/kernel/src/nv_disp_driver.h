@@ -146,6 +146,13 @@ template<typename B> struct NvDisplayDriver{
             if(!Live(o))continue;
             f[o].TickVblank();
             if(f[o].Poll()==FlipState::Failed)OnFailure(o);
+            if(f[o].latchGraces!=loggedLatchGraces[o]&&loggedLatchGraces[o]<4){
+                loggedLatchGraces[o]=f[o].latchGraces;
+                Line l;l.raw("{\"nv_driver\":\"flip-latch-grace\",\"output\":");l.dec(o);
+                l.raw(",\"n\":");l.dec(f[o].latchGraces);
+                l.raw(",\"poll_gap_us\":");l.dec(f[o].latchGracePollGapUs);
+                l.raw("}\n");b->emit(l.t);
+            }
             if(f[o].rekicks!=loggedRekicks[o]&&loggedRekicks[o]<64){loggedRekicks[o]=f[o].rekicks;
                 Line l;l.raw("{\"nv_driver\":\"flip-rekick\",\"output\":");l.dec(o);l.raw(",\"n\":");l.dec(f[o].rekicks);
                 l.raw(",\"ok\":");l.dec(f[o].rekickOk);l.raw(",\"kick\":\"");l.hex(f[o].lastKickOff);l.raw("\",\"want\":\"");l.hex(f[o].armedTarget);
@@ -166,6 +173,7 @@ template<typename B> struct NvDisplayDriver{
         l.raw(",\"kickmode\":");l.dec(f[o].kickMode);l.raw(",\"rekicks\":");l.dec(f[o].rekicks);l.raw(",\"ok\":");l.dec(f[o].rekickOk);
         l.raw(",\"comp\":");l.dec(f[o].st.completes);l.raw("}\n");b->emit(l.t);}}
     uint32_t loggedRekicks[kDriverOutputs]{};
+    uint32_t loggedLatchGraces[kDriverOutputs]{};
     void OnFailure(uint32_t o){
         ++failures[o];
         const uint32_t ch=ChidWndw(kDriverWindow[o]);

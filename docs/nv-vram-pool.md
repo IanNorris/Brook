@@ -66,3 +66,31 @@ VRAM BO path does not scrub backing on reuse.
    allocator snapshots. Run a VRAM pressure probe separately from the
    matched game measurement. Record which requests fail, fall back,
    and release capacity when the process exits.
+
+## Dual-head latch repair trial
+
+The first pool trial reached the BG3 menu in 393 s, with 3,261 MiB in VRAM,
+458 MiB in GART and zero allocation or VAS-slot failures. Both heads
+stopped flipping during the load, so the frame-rate result is unusable.
+
+Code 3 is Brook's flip watchdog. The TU104 register sample `2c040100`
+shows an idle window update and method executor. The exception register
+`80` names C57E method `UPDATE` with reason zero. Both exception interrupt
+masks were clear and GET, ARM offset and ARM handle matched the submission.
+The offsets still point into the reserved display area below 256 MiB.
+[TU104 registers](https://github.com/NVIDIA/open-gpu-doc/blob/master/manuals/turing/tu104/dev_display_withoffset.ref.txt#L482-L554) ·
+[Exception register](https://github.com/NVIDIA/open-gpu-doc/blob/master/manuals/turing/tu104/dev_display_withoffset.ref.txt#L765-L787) ·
+[C57E window methods](https://github.com/NVIDIA/open-gpu-doc/blob/master/classes/display/clc57e.h#L44-L49)
+
+A late poll can first observe the committed ARM state after the submission
+deadline, then fail before observing any later LOADV. The watchdog now
+allows one two-frame observation window for a matching update after a late
+confirmation or polling gap. The previous front buffer stays owned until
+the latch is confirmed. Persistent stalls and actual exceptions still
+take the usual fallback.
+
+Repeat the exact stock-ICD, no-blur trial with both heads. Capture
+`flip-latch-grace`, `flip-failed`, output removal and Glass fallback lines,
+plus per-head present counters before BG3 and at the menu. Measure presents/s
+only after both heads continue flipping. The retry should report the same
+general VRAM capacity of 7,221 MiB.

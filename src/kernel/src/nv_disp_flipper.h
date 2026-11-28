@@ -135,6 +135,8 @@ template<typename B> struct NvWindowFlipper{
         return state!=FlipState::Failed;
     }
     uint32_t armLine=0,kickLoadv=0,armLoadv=0;
+    uint64_t lastPollUs=0,latchGraceUntilUs=0,latchGracePollGapUs=0;
+    uint32_t latchGraces=0;
     bool armLoadvSure=false;
     uint32_t armLoadvUnsure=0;
     uint32_t lastKickOff=0,lastKickN=0;   // ring offset and word count of the last kick (failure diagnostics)
@@ -162,7 +164,9 @@ template<typename B> struct NvWindowFlipper{
         }
         if(!armLoadvSure)++armLoadvUnsure;
         armLine=b->rd(RegRgPos(head))&0xffff;
-        armedAtUs=b->nowUs();state=FlipState::Armed;return true;}
+        armedAtUs=b->nowUs();
+        lastPollUs=armedAtUs;latchGraceUntilUs=0;
+        state=FlipState::Armed;return true;}
     void Arm(int8_t buf){
         Push p;PushWindowFlip(p,surf[buf],handle,interval);PushWindowUpdate(p,window);
         rekicksThis=0;rekicked=false;
@@ -196,6 +200,9 @@ template<typename B> struct NvWindowFlipper{
         if(state!=FlipState::Armed)return state;
         if(b->rd(kRegExcWin)&(1u<<window)){Fail(FlipFail::Exception);return state;}
         const uint64_t now=b->nowUs();
+        const uint64_t pollGap=now-lastPollUs;
+        lastPollUs=now;
+        const bool hadArmMatch=armLoadvSure;
         if(Complete()){
             const uint32_t line=b->rd(RegRgPos(head))&0xffff;     // first, closest to the detection
             const uint32_t evt=b->rd(RegHeadTimingEvt(head));
@@ -220,6 +227,18 @@ template<typename B> struct NvWindowFlipper{
             return state;
         }
         if(now-armedAtUs>kWatchdogUs){
+            // Under load, the first matching ARM sample can arrive after the
+            // submission watchdog has elapsed. A late poll with an unchanged
+            // counter likewise has no fresh evidence that LOADV is stuck.
+            // Give a matching update one bounded observation window per kick.
+            // Complete still requires a real subsequent LOADV to retire it.
+            const uint64_t observeUs=2*uint64_t(frameUs);
+            if(!latchGraceUntilUs&&armLoadvSure&&(!hadArmMatch||pollGap>=observeUs)){
+                latchGraceUntilUs=now+observeUs;
+                latchGracePollGapUs=pollGap;
+                ++latchGraces;
+            }
+            if(latchGraceUntilUs&&armLoadvSure&&now<latchGraceUntilUs)return state;
             if(armLoadvSure){loadvLive=false;++loadvStuck;}
             Fail(FlipFail::Timeout);
         }
