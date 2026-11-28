@@ -68,7 +68,8 @@ static struct buffer make_buffer(VkDevice device, VkPhysicalDeviceMemoryProperti
 }
 
 static void copy_and_check(VkDevice device, VkQueue queue, VkCommandBuffer cmd,
-                           struct buffer *from, struct buffer *to, uint32_t salt)
+                           struct buffer *from, struct buffer *to, uint32_t salt,
+                           struct buffer *churn, size_t length)
 {
     for (uint32_t i = 0; i < bytes / sizeof(uint32_t); ++i)
         from->data[i] = (i * 2654435761u) ^ salt;
@@ -86,12 +87,27 @@ static void copy_and_check(VkDevice device, VkQueue queue, VkCommandBuffer cmd,
     VkFence fence;
     CHECK(vkCreateFence(device, &fence_info, NULL, &fence));
     CHECK(vkQueueSubmit(queue, 1, &submit, fence));
+    // Keep touching the same BO after submission. The CPU touches disjoint
+    // slots outside the 256 KiB GPU transfer.
+    if (churn) {
+        volatile uint32_t *mapped = churn->data;
+        for (size_t i = bytes; i < length; i += 64 * 1024)
+            mapped[i / sizeof(uint32_t)] = (uint32_t)i ^ salt;
+    }
     CHECK(vkWaitForFences(device, 1, &fence, VK_TRUE, 10000000000ull));
     for (uint32_t i = 0; i < bytes / sizeof(uint32_t); ++i) {
         if (to->data[i] != ((i * 2654435761u) ^ salt)) {
             fprintf(stderr, "GPU copy %u -> %u mismatch at word %u, got 0x%08x\n",
                     from->type, to->type, i, to->data[i]);
             exit(1);
+        }
+    }
+    if (churn) {
+        for (size_t i = bytes; i < length; i += 64 * 1024) {
+            if (churn->data[i / sizeof(uint32_t)] != ((uint32_t)i ^ salt)) {
+                fprintf(stderr, "CPU write lost while GPU transfer was submitted at byte %zu\n", i);
+                exit(1);
+            }
         }
     }
     vkDestroyFence(device, fence, NULL);
@@ -128,8 +144,8 @@ static void check_oversubscription(VkDevice device, VkQueue queue, VkCommandBuff
         }
     }
     for (size_t i = 0; i < count; ++i) {
-        copy_and_check(device, queue, cmd, &local[i], host, (uint32_t)i ^ 0x29ba3d10u);
-        copy_and_check(device, queue, cmd, host, &local[i], (uint32_t)i ^ 0x50b0ce32u);
+        copy_and_check(device, queue, cmd, &local[i], host, (uint32_t)i ^ 0x29ba3d10u, &local[i], length);
+        copy_and_check(device, queue, cmd, host, &local[i], (uint32_t)i ^ 0x50b0ce32u, &local[i], length);
         destroy_buffer(device, &local[i]);
     }
     printf("Persistent-map test PASS, %zu MiB mapped, %zu slots, GPU copies both ways\n",
@@ -207,8 +223,8 @@ int main(int argc, char **argv)
     };
     VkCommandBuffer cmd;
     CHECK(vkAllocateCommandBuffers(device, &cmd_info, &cmd));
-    copy_and_check(device, queue, cmd, &local, &host, 0x1298345d);
-    copy_and_check(device, queue, cmd, &host, &local, 0xba93a155);
+    copy_and_check(device, queue, cmd, &local, &host, 0x1298345d, NULL, 0);
+    copy_and_check(device, queue, cmd, &host, &local, 0xba93a155, NULL, 0);
     printf("%s: %s, local type %u heap %u (%" PRIu64 " bytes), host type %u, %u bytes each way\n",
            control ? "Vulkan control PASS" : "BAR1 round-trip PASS", gpu.deviceName,
            local.type, local.heap, (uint64_t)props.memoryHeaps[local.heap].size, host.type, bytes);
