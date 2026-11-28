@@ -9,7 +9,9 @@ import shutil
 import struct
 import subprocess
 
-from test_rtx_three_slots_qemu import attach, builder, copy_set, partition_extent, tool
+from test_rtx_three_slots_qemu import (
+    attach, builder, copy_set, outside_partition, partition_extent, sha, tool,
+)
 from test_rtx_smoke_update_qemu import Vm, make_fixture_disks
 from hardware import Hardware
 
@@ -58,7 +60,9 @@ def scenario(args):
     shutil.copyfile(args.image, disk)
     _, manifest = tool.load_set(args.files)
     builder.build_image(args.files, manifest["files"], other)
-    offset, _ = partition_extent(disk)
+    extent = partition_extent(disk)
+    offset, _ = extent
+    outside = outside_partition(disk, extent)
     fs = f"{disk}@@{offset}"
     prior = copy_set(args.files, out / "legacy-prev", "legacy-prev")
     directory(fs, "PREV")
@@ -69,6 +73,7 @@ def scenario(args):
     builder.fat_write(fs, "BOOT0.TBL", b"interrupted first publication")
     old_bytes = {name: read_fat(fs, name) for name in ("SET.BIN", "PREV/SET.BIN")}
     protected = {"other_stick": other, **make_fixture_disks(out)}
+    canaries = {name: sha(path) for name, path in protected.items()}
     bridge = Hardware(registry=out / "reg")
     stages = []
 
@@ -111,6 +116,33 @@ def scenario(args):
     boot("f", active - 1)
     builder.fat_write(fs, "BOOT1.TBL", read_fat(fs, "BOOT1.TBL")[:97])
     boot("r", original_active)
+
+    if args.key:
+        upload = copy_set(args.files, out / "signed-update", "signed-update")
+        folder = out / "u"
+        folder.mkdir()
+        vm = Vm(folder, disk, other, protected)
+        try:
+            session = attach(vm, bridge, str(args.operator_seed.resolve()))
+            before = action(bridge, session, "list", "0", "0", prefix="BOOT_CATALOG ")
+            refused = tool.Run(bridge, out / "bad-signature").push(
+                session, upload, args.key, vm.upload, False, False, 240, tamper="signature")
+            assert refused["state"] == "refused" and refused["job"]["exit"]["code"] == 41, refused
+            assert action(bridge, session, "list", "0", "0", prefix="BOOT_CATALOG ") == before
+            receipt = tool.Run(bridge, out / "upload-receipt").push(
+                session, upload, args.key, vm.upload, True, True, 240)
+            assert receipt["state"] == "confirmed", receipt
+            assert receipt["catalog_slot"] == receipt["new_catalog_slot"], receipt
+            listing = action(bridge, receipt["new_session"], "list", "0", "0",
+                             prefix="BOOT_CATALOG ")
+            verified = next(slot for slot in listing["slots"] if slot["id"] == listing["running"])
+            assert verified["name"] == "signed-update" and verified["verified_date"] is not None
+            stages.append({"phase": "signed-update", **listing})
+        finally:
+            vm.close()
+
+    assert outside_partition(disk, extent) == outside
+    assert {name: sha(path) for name, path in protected.items()} == canaries
     (out / "verdict.json").write_text(json.dumps({"passed": True, "stages": stages}, indent=2) + "\n")
     print("BOOT_CATALOG_QEMU_PASS")
 
@@ -119,6 +151,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("files", "image", "operator-seed", "output"):
         parser.add_argument("--" + name, type=Path, required=True)
+    parser.add_argument("--key", type=Path, help="synthetic signer for the signed update check")
     args = parser.parse_args()
     if not args.image.is_file() or not os.access("/dev/kvm", os.R_OK | os.W_OK):
         parser.error("a regular disposable image and KVM access are required")

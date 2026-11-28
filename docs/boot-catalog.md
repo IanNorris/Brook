@@ -30,9 +30,12 @@ request IDs in the receipt for inspection.
 
 Verify the running set after its checks pass to mark it eligible for fallback.
 On the Dell, the guarded-desktop health gate must also pass before verification.
-A failed trial falls back in most-recently-verified order. Pin any long-lived
-known-good set you intend to retain. Removal is refused for a pinned, active
-or running set or for the last verified set. The catalog has
+A trial uses a one-shot ticket. If it restarts before verification, the loader
+tries confirmed slots from newest verification to oldest. It also skips
+confirmed pairs whose files fail length, executable or hash checks. A confirmed
+kernel that passes those checks and then hangs has no catalog-specific watchdog.
+Pin any long-lived known-good set you intend to retain. Removal is refused for
+a pinned, active or running set or for the last verified set. The catalog has
 no fixed small slot rotation. Keep space for the next complete set and use the
 free-space warning, which appears below 128 MiB, to decide when to remove
 unused, unpinned slots.
@@ -46,8 +49,16 @@ inventory with the legacy platform tool, then run `migrate`. List the imported
 slots before uploading or changing the active selection. On media with legacy
 RTX ROOT/PREV or Dell A/B/C pairs, the updater imports eligible pairs and their
 available metadata. Catalog slots use raw kernel and initrd pairs on both
-platforms. A compressed legacy Dell pair needs
-a raw replacement before migration.
+platforms. Compressed pairs need raw replacements before migration. A Dell with
+only a legacy root pair needs the existing guarded A/B bootstrap first.
+
+The loader ignores provisional tables until the first migration has flushed
+both mirrors and published `BOOTCAT.OK`. The active ID and all slot rows are
+stored together in each checksummed generation. On later boots, the loader uses
+the newest intact copy. The RTX signed update and Dell authenticated update
+policies still apply. Authorized tooling writes the local catalog through the
+platform's boot-partition write gate. Catalog checksums detect torn writes and
+payload corruption.
 
 The RTX signed file-set push remains the entry point for uploading new files.
 Its signed manifest covers the set's build time and tag. The catalog stores
