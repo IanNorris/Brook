@@ -31,6 +31,8 @@ def main():
     ap.add_argument('--usb-read-only',action='store_true')
     ap.add_argument('--media-mount',help='Mount marked USB filesystem at this path')
     ap.add_argument('--partition-table',choices=['gpt','mbr'],default='gpt')
+    ap.add_argument('--esp-min-mib', type=int, default=64,
+                    help='Minimum disposable ESP size for tests adding more payloads')
     ap.add_argument('--application-image',type=Path,help='Read-only BRKPACK application file to include on FAT32')
     ap.add_argument('--application-mount',default='/nix')
     ap.add_argument('--volatile-desktop',action='store_true',help='Mount bounded RAM-only /tmp and /data; changes lost on power off')
@@ -38,6 +40,7 @@ def main():
     ap.add_argument('--display-width',type=int,default=0)
     ap.add_argument('--display-height',type=int,default=0)
     args=ap.parse_args()
+    if not 64 <= args.esp_min_mib <= 4095:ap.error('--esp-min-mib must be between 64 and 4095')
     if bool(args.display_width)!=bool(args.display_height) or not (0<=args.display_width<=16384 and 0<=args.display_height<=16384):
         ap.error('Set both display bounds between 1 and 16384')
     display_width=args.display_width or (1280 if args.input_probe else 0)
@@ -113,7 +116,7 @@ def main():
            for p in sorted(payload.rglob('*')) if p.is_file()}
     esp=out/'esp.img'
     mib=1024*1024
-    esp_bytes=max(64*mib,((sum(row['bytes'] for row in files.values())*5//4+64*mib+32*mib-1)//(32*mib))*(32*mib))
+    esp_bytes=max(args.esp_min_mib*mib,((sum(row['bytes'] for row in files.values())*5//4+64*mib+32*mib-1)//(32*mib))*(32*mib))
     with esp.open('xb') as f:f.truncate(esp_bytes)
     run('mkfs.fat','-F','32','-n','BROOK_TEST',esp)
     run('mmd','-i',esp,'::EFI','::EFI/BOOT','::KERNEL')
