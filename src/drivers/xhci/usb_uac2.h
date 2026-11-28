@@ -158,13 +158,72 @@ inline uint32_t Uac2VolumeNotice(const Uac2Playback& p, const uint8_t* data, uin
     return channel == 0 ? channels : channel <= 2 ? channels & (1u << channel) : 0;
 }
 
-inline uint32_t Uac2VolumePercent(int16_t current, int16_t minimum, int16_t limit)
+inline constexpr int16_t Uac2VolumeFromLe(const uint8_t* bytes)
+{
+    const int32_t raw = bytes[0] | (int32_t(bytes[1]) << 8);
+    return int16_t(raw < 0x8000 ? raw : raw - 0x10000);
+}
+
+inline uint32_t Uac2VolumePercent(int16_t current, int16_t minimum, int16_t fullScale)
 {
     if (current <= minimum) return 0;
-    if (current >= limit || limit <= minimum) return 100;
-    const uint32_t range = uint32_t(int(limit) - minimum);
-    return (uint32_t(int(current) - minimum) * 100 + range / 2) / range;
+    if (current >= fullScale) return 100;
+    // Brook applies a linear amplitude percentage at the feature-unit
+    // baseline. These Q8 dB thresholds round that inverse to a whole percent.
+    // Entry n-1 is ceil(20 * 256 * log10((n - 0.5) / 100)).
+    static constexpr int16_t threshold[] = {
+        -11781, -9338, -8202, -7454, -6895, -6449, -6077, -5759, -5481, -5234,
+        -5011, -4809, -4623, -4452, -4293, -4145, -4006, -3875, -3752, -3635,
+        -3523, -3417, -3316, -3220, -3127, -3038, -2952, -2870, -2791, -2714,
+        -2640, -2568, -2499, -2431, -2366, -2302, -2241, -2180, -2122, -2065,
+        -2009, -1955, -1902, -1850, -1800, -1750, -1702, -1655, -1609, -1563,
+        -1519, -1475, -1432, -1390, -1349, -1309, -1269, -1230, -1192, -1154,
+        -1117, -1080, -1045, -1009, -975, -940, -907, -873, -841, -809,
+        -777, -745, -715, -684, -654, -624, -595, -566, -538, -510,
+        -482, -454, -427, -400, -374, -348, -322, -296, -271, -246,
+        -221, -197, -173, -149, -125, -102, -79, -56, -33, -11,
+    };
+    const int32_t offset = int32_t(current) - fullScale;
+    uint32_t lo = 0, hi = sizeof(threshold) / sizeof(threshold[0]);
+    while (lo < hi) {
+        const uint32_t middle = (lo + hi) / 2;
+        if (offset >= threshold[middle]) lo = middle + 1;
+        else hi = middle;
+    }
+    return lo;
 }
+
+// SET_CUR can produce a delayed notice and a readback rounded to the
+// hardware step. Suppress those values without masking a separate movement
+// throughout the notification window. Owned by the feature-unit worker.
+struct Uac2VolumeReadback {
+    int16_t last = 0, request = 0;
+    uint64_t echoUntil = 0;
+    bool known = false;
+
+    bool MatchesWrite(int16_t value, uint16_t step) const {
+        const int32_t delta = int32_t(value) - request;
+        const int32_t tolerance = step < 256 ? step / 2 : 128;
+        return delta >= -tolerance && delta <= tolerance;
+    }
+    void Wrote(int16_t value, uint64_t now) {
+        last = request = value;
+        known = true;
+        echoUntil = now + 100;
+    }
+    void Confirm(int16_t value, uint16_t step) {
+        if (MatchesWrite(value, step)) last = value;
+    }
+    bool Changed(int16_t value, int16_t cap, uint16_t step, uint64_t now) {
+        // A read above the cap requires correction even within one rounding step.
+        if (value <= cap && known && last == value) return false;
+        known = true;
+        last = value;
+        if (value <= cap && now < echoUntil && MatchesWrite(value, step)) return false;
+        echoUntil = 0;
+        return true;
+    }
+};
 
 // Explicit feedback for high speed: frames per microframe in 16.16. Devices
 // differ in how they justify it, so (as Linux does) accept the first shift

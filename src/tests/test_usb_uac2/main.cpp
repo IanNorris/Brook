@@ -58,9 +58,48 @@ int main()
     assert(Uac2VolumeNotice(p, notice, sizeof(notice), 6) == 6);
     notice[5] = 11; // capture feature unit
     assert(Uac2VolumeNotice(p, notice, sizeof(notice), 6) == 0);
-    assert(Uac2VolumePercent(-20 * 256, -100 * 256, Uac2MixerLimitQ8) == 100);
-    assert(Uac2VolumePercent(-60 * 256, -100 * 256, Uac2MixerLimitQ8) == 50);
-    assert(Uac2VolumePercent(-100 * 256, -100 * 256, Uac2MixerLimitQ8) == 0);
+    constexpr uint8_t evoMinWire[] = {0x00, 0x81};
+    constexpr uint8_t evoCapWire[] = {0x00, 0xec};
+    constexpr uint8_t evoMaxWire[] = {0x00, 0x00};
+    constexpr auto min = Uac2VolumeFromLe(evoMinWire);
+    constexpr auto cap = Uac2VolumeFromLe(evoCapWire);
+    constexpr auto deviceMax = Uac2VolumeFromLe(evoMaxWire);
+    static_assert(min == -127 * 256 && cap == Uac2MixerLimitQ8 && deviceMax == 0);
+    assert(Uac2VolumePercent(min, min, cap) == 0);
+    assert(Uac2VolumePercent(cap, min, cap) == 100);
+    assert(Uac2VolumePercent(deviceMax, min, cap) == 100);
+    assert(Uac2VolumeQ8(0, min, cap) == cap); // maximum SET_CUR stays capped
+    assert(Uac2VolumePercent(-21 * 256, min, cap) == 89);
+    assert(Uac2VolumePercent(-26 * 256, min, cap) == 50);
+    assert(Uac2VolumePercent(-40 * 256, min, cap) == 10);
+    assert(Uac2VolumePercent(-60 * 256, min, cap) == 1);
+    assert(Uac2VolumePercent(-70 * 256, min, cap) == 0);
+    uint32_t prior = 0;
+    for (int32_t q8 = min; q8 <= deviceMax; ++q8) {
+        const uint32_t percent = Uac2VolumePercent(int16_t(q8), min, cap);
+        assert(percent >= prior && percent <= 100);
+        prior = percent;
+    }
+    Uac2VolumeReadback left{}, right{};
+    left.Wrote(cap, 1000);
+    right.Wrote(cap, 1000);
+    assert(!left.Changed(cap, cap, 256, 1001));
+    // Apply may be rounded. Neither the rounded readback nor the delayed
+    // exact echo is interpreted as a user change.
+    right.Confirm(cap - 64, 256);
+    assert(!right.Changed(cap - 64, cap, 256, 1001));
+    assert(!right.Changed(cap, cap, 256, 1080));
+    // A real change on either channel can arrive in the same interval.
+    assert(left.Changed(-21 * 256, cap, 256, 1002));
+    assert(!left.Changed(-21 * 256, cap, 256, 1003));
+    right.Wrote(cap, 1200);
+    right.Confirm(-40 * 256, 256); // unrelated immediate readback
+    assert(right.Changed(-40 * 256, cap, 256, 1201));
+    left.Wrote(cap, 1300);
+    assert(left.Changed(cap + 1, cap, 256, 1301)); // never suppress an over-cap reading
+    assert(left.Changed(deviceMax, cap, 256, 1302));
+    right.Wrote(cap, 1400);
+    assert(right.Changed(cap - 64, cap, 256, 1501)); // rounding window expired
     uint8_t readOnly[sizeof(kEvo4)];
     for (unsigned i = 0; i < sizeof(kEvo4); ++i) readOnly[i] = kEvo4[i];
     for (unsigned i = 0; i < sizeof(kEvo4); i += readOnly[i]) {

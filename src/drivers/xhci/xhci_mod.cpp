@@ -5329,8 +5329,11 @@ struct XhciUacStream {
     XhciHidFn notice{};
     uint32_t noticePending = 0, notices = 0, rejectedNotices = 0, noticeData = 0, noticeIndex = 0;
     uint32_t volumeChannels = 0;
-    uint8_t knownChannels = 0;
-    int16_t readbackQ8[3]{};
+    Uac2VolumeReadback volumeReadback[3]{};
+    uint16_t volumeStep[3]{};
+    int16_t deviceVolumeMax = 0;
+    int16_t lastKnobQ8 = 0;
+    uint32_t knobChanges = 0;
     Trb* dataRing = nullptr; uint64_t dataRingPhys = 0; uint32_t dataEnq = 0; bool dataCycle = true;
     Trb* fbRing = nullptr; uint64_t fbRingPhys = 0; uint32_t fbEnq = 0; bool fbCycle = true;
     uint8_t* dataBuf = nullptr; uint64_t dataBufPhys = 0;
@@ -5564,10 +5567,13 @@ static void XhciUacControlThread(void*)
 {
     auto& s = g_uac;
     uint64_t retryAt = 0; uint32_t backoff = 200;
+    int pendingPercent = -1;
+    uint32_t pendingControl = 0;
     while (s.active && !s.stopRequested && !g_devices[s.device].gone) {
         auto& dev = g_devices[s.device];
         const uint32_t pending = __atomic_exchange_n(&s.noticePending, 0u, __ATOMIC_ACQ_REL);
         if (s.volumeControl && pending) {
+            const uint32_t controlBeforeRead = AudioOutputControlState();
             bool external = false;
             int16_t latest = s.volumeMin;
             for (unsigned channel = 0; channel <= 2; ++channel) {
@@ -5575,32 +5581,40 @@ static void XhciUacControlThread(void*)
                 if (!(pending & bit)) continue;
                 int16_t q8 = 0;
                 if (!XhciUacGetVolume(dev, channel, q8)) continue;
-                if ((s.knownChannels & bit) && s.readbackQ8[channel] == q8) continue; // our own SET_CUR
+                if (!s.volumeReadback[channel].Changed(q8, s.volumeMax, s.volumeStep[channel], ApicTickCount())) continue;
                 external = true;
                 if (q8 > latest) latest = q8;
-                s.knownChannels |= bit;
-                s.readbackQ8[channel] = q8;
             }
             if (external) {
-                if (s.mixerMode && !s.fuOverride)
-                    AudioSetHardwareOutputVolume(Uac2VolumePercent(latest, s.volumeMin, s.volumeMax));
-                // Keep the feature-unit baseline at the capped level. The
-                // software mixer applies the new master percent exactly once.
+                s.lastKnobQ8 = latest;
+                ++s.knobChanges;
+                if (s.mixerMode && !s.fuOverride) {
+                    pendingPercent = int(Uac2VolumePercent(latest, s.volumeMin, s.unmutedQ8));
+                    pendingControl = controlBeforeRead;
+                }
                 s.fuKnown = false;
             }
         }
         const uint32_t control = AudioOutputControlState();
+        if (control != pendingControl || s.fuOverride) pendingPercent = -1;
         const bool userUnmuted = (control & AudioUserUnmuteBit) && !(control & BROOK_AUDIO_MUTED);
+        const uint32_t percent = pendingPercent < 0 ? brook_audio_volume(control) : uint32_t(pendingPercent);
         const int16_t want = s.fuOverride ? s.fuOverrideQ8 :
-            (s.mixerMode && userUnmuted && brook_audio_volume(control)) ? s.unmutedQ8 : s.volumeMin;
+            (s.mixerMode && userUnmuted && percent) ? s.unmutedQ8 : s.volumeMin;
         const uint64_t now = ApicTickCount();
         if (s.volumeControl && (!s.fuKnown || want != s.fuCurrentQ8) && now >= retryAt) {
             const bool ok = XhciUacSetVolume(dev, want);
             s.fuCurrentQ8 = want; s.fuKnown = ok;
             KPrintf("uac: EVO4 volume %d/256 dB at tick %u (%s%s)\n", int(want), unsigned(now),
                     s.fuOverride ? "command" : want != s.volumeMin ? "user unmute" : "minimum", ok ? "" : ", FAILED");
-            if (ok) backoff = 200;
-            else { retryAt = now + backoff; if (backoff < 5000) backoff *= 2; }
+            if (ok) {
+                backoff = 200;
+                // Reapply the safe hardware baseline before raising software
+                // gain. Discard the notice if the user changed the mixer during I/O.
+                if (pendingPercent >= 0 && !s.fuOverride && AudioOutputControlState() == pendingControl)
+                    AudioSetHardwareOutputVolume(uint32_t(pendingPercent));
+                pendingPercent = -1;
+            } else { retryAt = now + backoff; if (backoff < 5000) backoff *= 2; }
         }
         SchedulerSleepMs(20);
     }
@@ -5626,8 +5640,12 @@ static bool XhciUacControl(XhciDevice& dev, uint8_t type, uint8_t request, uint1
 static bool XhciUacGetVolume(XhciDevice& dev, unsigned channel, int16_t& q8)
 {
     const auto& d = g_uac.desc;
-    return XhciUacControl(dev, 0xa1, 1, uint16_t(0x0200 | channel),
-                          uint16_t(d.featureId << 8 | d.controlInterface), nullptr, 2, &q8);
+    uint8_t raw[2]{};
+    if (!XhciUacControl(dev, 0xa1, 1, uint16_t(0x0200 | channel),
+                        uint16_t(d.featureId << 8 | d.controlInterface), nullptr, sizeof(raw), raw))
+        return false;
+    q8 = Uac2VolumeFromLe(raw);
+    return true;
 }
 
 static volatile uint32_t g_uacVolumeFailMask = 0;
@@ -5647,12 +5665,13 @@ static bool XhciUacSetVolume(XhciDevice& dev, int16_t q8)
             g_uacVolumeFailCc = dev.lastCc;
             continue;
         }
-        s.knownChannels |= bit;
-        // The device may round to its own step. Use the applied value to
-        // recognise delayed notifications for our own writes.
-        s.readbackQ8[ch] = q8;
-        if (s.notice.dci && XhciUacGetVolume(dev, ch, s.readbackQ8[ch]) &&
-            s.readbackQ8[ch] > s.volumeMax) failed |= bit;
+        auto& readback = s.volumeReadback[ch];
+        readback.Wrote(q8, ApicTickCount());
+        int16_t applied = 0;
+        if (s.notice.dci && XhciUacGetVolume(dev, ch, applied)) {
+            if (applied > s.volumeMax) failed |= bit;
+            else readback.Confirm(applied, s.volumeStep[ch]);
+        }
     }
     g_uacVolumeFailMask = failed;
     if (failed) KPrintf("uac: volume %d/256 dB SET_CUR failed on channel mask %x (cc %u)\n", int(q8), failed,
@@ -5745,16 +5764,19 @@ static void XhciUacStatus(XhciText& t)
     t.s(" registered="); t.u(g_uacAudioRegistered); t.s(" native epoch="); t.u(s.nativeEpoch);
     t.s(" submitted="); t.u(s.nativeSubmitted); t.s(" discontinuity="); t.u(s.nativeDiscontinuity);
     t.s(" clock_ns="); t.u(AudioClockNowNs()); t.nl();
-    t.s("fu current="); t.u(uint16_t(s.fuCurrentQ8)); t.s(" known="); t.u(s.fuKnown); t.s(" override=");
-    t.u(s.fuOverride); t.s(" unmuted_level="); t.u(uint16_t(s.unmutedQ8));
+    auto signedDb = [&](int16_t q8) { if (q8 < 0) t.c('-'); t.u(q8 < 0 ? -int32_t(q8) : q8); };
+    t.s("fu current="); signedDb(s.fuCurrentQ8); t.s(" known="); t.u(s.fuKnown); t.s(" override=");
+    t.u(s.fuOverride); t.s(" unmuted_level="); signedDb(s.unmutedQ8);
     t.s(" channels="); t.x(s.volumeChannels, 2);
     t.s(" mixer_control="); t.x(AudioOutputControlState(), 5); t.nl();
     t.s("volume fail_mask="); t.x(g_uacVolumeFailMask, 2); t.s(" fail_cc="); t.u(g_uacVolumeFailCc);
-    t.s(" min="); t.u(uint16_t(s.volumeMin)); t.s(" max="); t.u(uint16_t(s.volumeMax)); t.nl();
+    t.s(" min_q8="); signedDb(s.volumeMin); t.s(" cap_q8="); signedDb(s.volumeMax);
+    t.s(" device_max_q8="); signedDb(s.deviceVolumeMax); t.nl();
     t.s("volume notice_ep="); t.x(s.desc.noticeEp, 2); t.s(" active="); t.u(s.notice.active);
     t.s(" received="); t.u(s.notices); t.s(" ignored="); t.u(s.rejectedNotices);
     t.s(" last_data="); t.x(s.noticeData, 8); t.s(" last_index="); t.x(s.noticeIndex, 4);
-    t.s(" cc="); t.u(s.notice.errorCc); t.nl();
+    t.s(" cc="); t.u(s.notice.errorCc); t.s(" knob_changes="); t.u(s.knobChanges);
+    t.s(" last_knob_q8="); signedDb(s.lastKnobQ8); t.nl();
     t.s("tone start_tick="); t.u(s.toneStartTick); t.s(" end_tick="); t.u(s.toneEndTick);
     t.s(" now="); t.u(ApicTickCount()); t.nl();
 }
@@ -5819,7 +5841,10 @@ static void XhciUacStart(XhciText& t, uint32_t rate, bool mixer)
     // epoch (the mixer sees the discontinuity and calls restart()).
     s.nativeDiscontinuity = g_uacAudioRegistered;
     s.fuOverride = false; s.fuKnown = false;
-    s.knownChannels = 0; s.noticePending = s.notices = s.rejectedNotices = s.noticeData = s.noticeIndex = 0;
+    for (auto& readback : s.volumeReadback) readback = {};
+    for (auto& step : s.volumeStep) step = 0;
+    s.lastKnobQ8 = 0; s.knobChanges = 0;
+    s.noticePending = s.notices = s.rejectedNotices = s.noticeData = s.noticeIndex = 0;
     s.notice.active = false; s.notice.errorCc = 0; s.notice.dci = 0;
     if (desc.noticeEp && desc.noticeEp != desc.feedbackEp && s.notice.ring && s.notice.report) {
         s.notice.dci = (desc.noticeEp & 15) * 2 + 1;
@@ -5831,17 +5856,20 @@ static void XhciUacStart(XhciText& t, uint32_t rate, bool mixer)
 
     // Playback volume range (feature unit), then the clock rate.
     s.volumeChannels = Uac2StereoVolumeChannels(desc.featureVolumeWriteMask);
-    s.volumeMin = -32768; s.volumeMax = Uac2MixerLimitQ8;
+    s.volumeMin = -32768; s.deviceVolumeMax = 32767;
     const uint16_t fuIndex = uint16_t(desc.featureId << 8 | desc.controlInterface);
     for (unsigned channel = 0; channel <= 2; ++channel) {
         if (!(s.volumeChannels & (1u << channel))) continue;
         uint8_t range[8]{};
         if (!XhciUacControl(dev, 0xa1, 2, uint16_t(0x0200 | channel), fuIndex, nullptr, sizeof(range), range) ||
             !(range[0] || range[1])) { t.s("volume range read failed\n"); return; }
-        const int16_t min = int16_t(range[2] | range[3] << 8), max = int16_t(range[4] | range[5] << 8);
+        const int16_t min = Uac2VolumeFromLe(range + 2), max = Uac2VolumeFromLe(range + 4);
+        const int16_t step = Uac2VolumeFromLe(range + 6);
         if (min > s.volumeMin) s.volumeMin = min;
-        if (max < s.volumeMax) s.volumeMax = max;
+        if (max < s.deviceVolumeMax) s.deviceVolumeMax = max;
+        if (step > 0) s.volumeStep[channel] = uint16_t(step);
     }
+    s.volumeMax = s.deviceVolumeMax < Uac2MixerLimitQ8 ? s.deviceVolumeMax : Uac2MixerLimitQ8;
     if (!s.volumeChannels || s.volumeMin > s.volumeMax) { t.s("safe stereo volume unavailable\n"); return; }
     if (s.unmutedQ8 > s.volumeMax) s.unmutedQ8 = s.volumeMax;
     if (s.unmutedQ8 < s.volumeMin) s.unmutedQ8 = s.volumeMin;
