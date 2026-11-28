@@ -7,6 +7,7 @@
 #include <cstring>
 #include "nv_drm_core.h"
 #include "nv_vram_heap.h"
+#include "nv_gsp/nv_vm_pages.h"
 #include <vector>
 #include <new>
 #include <map>
@@ -15,6 +16,9 @@
 #include <thread>
 #include <atomic>
 #include <mutex>
+#include <array>
+#include <chrono>
+#include <memory>
 
 // Host stubs for the kernel heap and mutex (as test_intel_bdw_buffer).
 extern "C" void* kmalloc(uint64_t n) { return std::malloc(n); }
@@ -204,6 +208,237 @@ static void TestInvalidateRetirement(DeviceInfo dev) {
         g_fake.vas.erase(file.vas);
     }
     g_fake.vram.Init(0x140000000ull, 0x140800000ull);
+}
+
+// Real VmPages behind a shared host backend. Each File has its own writer,
+// tables and flush state, while BO allocation/free share one locked heap.
+// This exercises the core-to-page-table seam without modelling live MMIO.
+struct ConcurrentVmMem {
+    std::map<uint64_t, std::array<uint64_t, 512>> pages;
+    uint64_t next = 0;
+    bool alloc(uint64_t* pa, nvgsp::Aperture* aperture) {
+        *pa = next += kPage;
+        *aperture = nvgsp::Aperture::Video;
+        assert(pages.emplace(*pa, std::array<uint64_t, 512>{}).second);
+        return true;
+    }
+    uint64_t rd64(nvgsp::Aperture aperture, uint64_t address) {
+        assert(aperture == nvgsp::Aperture::Video && !(address & 7));
+        return pages.at(address & ~(kPage - 1))[(address & (kPage - 1)) / 8];
+    }
+    void wr64(nvgsp::Aperture aperture, uint64_t address, uint64_t value) {
+        assert(aperture == nvgsp::Aperture::Video && !(address & 7));
+        pages.at(address & ~(kPage - 1))[(address & (kPage - 1)) / 8] = value;
+    }
+};
+struct ConcurrentVmState {
+    ConcurrentVmMem memory;
+    nvgsp::GmmuBuilder<ConcurrentVmMem> tables{memory, nvgsp::kGmmuV2};
+    nvgsp::VmPages<ConcurrentVmMem> pages{tables};
+    nvgsp::VmPageWrites writes;
+    uint32_t flushes = 0;
+    bool alive = true, fail_next_flush = false;
+    explicit ConcurrentVmState(uint32_t id) {
+        memory.next = uint64_t(id) << 28;
+        assert(tables.Init());
+    }
+    nvgsp::Translation Walk(uint64_t va) {
+        return nvgsp::GmmuWalk(memory, nvgsp::kGmmuV2, tables.root, tables.root_aper, va);
+    }
+};
+template<class Predicate> static void ConcurrentVmWait(Predicate ready) {
+    const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (!ready()) {
+        assert(std::chrono::steady_clock::now() < end);
+        std::this_thread::yield();
+    }
+}
+struct ConcurrentVmBackend {
+    std::mutex heap_lock;
+    VramHeap heap;
+    std::map<uint64_t, uint64_t> allocations;
+    std::array<std::unique_ptr<ConcurrentVmState>, 4> spaces;
+    uint32_t next_vas = 1, destroys = 0;
+    std::atomic<uint32_t> first_flushes{0}, healthy_after_injection{0};
+    std::atomic<bool> injection_entered{false}, failure_observed{false};
+    uint64_t retained_backing = 0;
+    bool retained_until_destroy = false;
+    ConcurrentVmState& State(uint32_t id) {
+        assert(id < spaces.size() && spaces[id] && spaces[id]->alive);
+        return *spaces[id];
+    }
+};
+
+static void TestConcurrentVmIsolation(DeviceInfo dev) {
+    constexpr uint64_t Big = 65536, Huge = 2 << 20;
+    ConcurrentVmBackend backend;
+    backend.heap.Init(0x140000000ull, 0x144000000ull);
+    Backend be{};
+    be.ctx = &backend;
+    be.vram_alloc = [](void* context, uint64_t bytes, uint64_t align, uint64_t* pa) {
+        auto& b = *static_cast<ConcurrentVmBackend*>(context);
+        std::lock_guard<std::mutex> lock(b.heap_lock);
+        if (!b.heap.Alloc(bytes, align, pa)) return false;
+        assert(b.allocations.emplace(*pa, bytes).second);
+        return true;
+    };
+    be.vram_free = [](void* context, uint64_t pa, uint64_t bytes) {
+        auto& b = *static_cast<ConcurrentVmBackend*>(context);
+        std::lock_guard<std::mutex> lock(b.heap_lock);
+        if (pa == b.retained_backing) assert(b.retained_until_destroy);
+        assert(b.allocations.at(pa) == bytes && b.heap.Release(pa, bytes));
+        b.allocations.erase(pa);
+    };
+    be.vas_create = [](void* context, uint64_t, uint64_t, uint32_t* id) {
+        auto& b = *static_cast<ConcurrentVmBackend*>(context);
+        *id = b.next_vas++;
+        assert(*id < b.spaces.size());
+        b.spaces[*id] = std::make_unique<ConcurrentVmState>(*id);
+        return true;
+    };
+    be.vas_destroy = [](void* context, uint32_t id) {
+        auto& b = *static_cast<ConcurrentVmBackend*>(context);
+        auto& s = b.State(id);
+        if (id == 1) {
+            std::lock_guard<std::mutex> lock(b.heap_lock);
+            assert(b.allocations.count(b.retained_backing) == 1);
+            b.retained_until_destroy = true;
+        }
+        s.memory.pages.clear();
+        s.alive = false;
+        ++b.destroys;
+        return true;  // checked quiescence in this host backend
+    };
+    be.vas_map = [](void* context, uint32_t id, uint64_t va, Aper aperture,
+                    uint64_t backing, uint64_t offset, uint64_t bytes, uint8_t kind) {
+        assert(aperture == Aper::Vram);
+        auto& s = static_cast<ConcurrentVmBackend*>(context)->State(id);
+        return s.pages.Map(va, backing + offset, bytes, 21, nvgsp::Aperture::Video, kind, s.writes);
+    };
+    be.vas_unmap = [](void* context, uint32_t id, uint64_t va, uint64_t bytes, bool sparse) {
+        auto& s = static_cast<ConcurrentVmBackend*>(context)->State(id);
+        return s.pages.Unmap(va, bytes, sparse, s.writes);
+    };
+    be.vas_flush = [](void* context, uint32_t id) {
+        auto& b = *static_cast<ConcurrentVmBackend*>(context);
+        auto& s = b.State(id);
+        if (++s.flushes == 1 && id <= 2) {
+            ++b.first_flushes;
+            ConcurrentVmWait([&] { return b.first_flushes == 2; });
+        }
+        if (!s.fail_next_flush) return true;
+        assert(id == 1);
+        s.fail_next_flush = false;
+        b.injection_entered = true;
+        // A healthy VAS must complete map/unmap/remap while this invalidate
+        // is still pending. A device-wide core lock would time out here.
+        ConcurrentVmWait([&] { return b.healthy_after_injection != 0; });
+        std::lock_guard<std::mutex> lock(b.heap_lock);
+        assert(b.allocations.count(b.retained_backing) == 1);
+        return false;
+    };
+    dev.tu102_page_experiment = true;
+    dev.vm_max_page_shift = 21;
+    auto first = std::make_unique<File>();
+    auto second = std::make_unique<File>();
+    File* files[2]{first.get(), second.get()};
+    uint32_t handles[2]{};
+    uint64_t backing[2]{};
+    const auto open = [&](File& f) {
+        f.Init(&dev, &be);
+        NvVmInit init{0xff00000000ull, (1ull << 40) - 0xff00000000ull};
+        assert(NvIo(f, NV_VM_INIT, &init, sizeof(init)) == 0);
+        const uint32_t handle = NewBo(f, 2 * Huge, GEM_DOMAIN_VRAM);
+        assert(handle && !(FindBo(f, handle)->backing & (Huge - 1)));
+        return handle;
+    };
+    for (unsigned i = 0; i != 2; ++i) {
+        handles[i] = open(*files[i]);
+        backing[i] = FindBo(*files[i], handles[i])->backing;
+    }
+    assert(first->vas != second->vas && backing[0] != backing[1]);
+    backend.retained_backing = backing[0];
+    const auto cycle = [&](File& f, uint32_t handle, uint64_t pa, uint32_t round) {
+        auto& s = backend.State(f.vas);
+        const uint64_t va = Huge + uint64_t(round) * 4 * Huge;
+        assert(Bind(f, {Map(handle, va, Huge), Map(handle, va + 2 * Huge, Big, Huge)}) == 0);
+        assert(s.Walk(va).page_shift == 21 && s.Walk(va + 2 * Huge).page_shift == 16);
+        assert(Bind(f, {Unmap(va + kPage, kPage), Unmap(va + 2 * Huge + kPage, kPage)}) == 0);
+        // Walk every page with an independent software decoder. Both VASs
+        // deliberately use the same virtual addresses and distinct backing.
+        for (uint64_t region : {uint64_t(0), 2 * Huge}) {
+            const uint64_t bytes = region ? Big : Huge, offset = region ? Huge : 0;
+            for (uint64_t o = 0; o < bytes; o += kPage) {
+                const auto t = s.Walk(va + region + o + 17);
+                if (o == kPage) assert(!t.ok);
+                else assert(t.ok && t.page_shift == 12 && t.pa == pa + offset + o + 17);
+            }
+        }
+        assert(Bind(f, {Map(handle, va + kPage, kPage, 3 * Huge / 2),
+                        Map(handle, va + 2 * Huge + kPage, kPage, 3 * Huge / 2 + kPage)}) == 0);
+        assert(s.Walk(va + kPage + 9).pa == pa + 3 * Huge / 2 + 9);
+        assert(s.Walk(va + 2 * Huge + kPage + 9).pa == pa + 3 * Huge / 2 + kPage + 9);
+        assert(Bind(f, {Unmap(va, Huge), Unmap(va + 2 * Huge, Big)}) == 0);
+        for (uint64_t o = 0; o < Huge; o += kPage) assert(!s.Walk(va + o).ok);
+        for (uint64_t o = 0; o < Big; o += kPage) assert(!s.Walk(va + 2 * Huge + o).ok);
+        assert(!f.vm_poisoned && f.nmaps == 0);
+    };
+    std::thread failing([&] {
+        for (uint32_t i = 0; i != 32; ++i) cycle(*first, handles[0], backing[0], i);
+        constexpr uint64_t va = 0x40000000;
+        assert(Bind(*first, {Map(handles[0], va, Huge)}) == 0);
+        GemClose close{handles[0], 0};
+        assert(Io(*first, NR_GEM_CLOSE, close) == 0);
+        backend.State(first->vas).fail_next_flush = true;
+        assert(Bind(*first, {Unmap(va, Huge)}) == -5);
+        assert(first->vm_poisoned);
+        const uint32_t flushes = backend.State(first->vas).flushes;
+        assert(Bind(*first, {Unmap(va, Huge)}) == -5);
+        Exec exec{};
+        assert(NvIo(*first, NV_EXEC, &exec, sizeof(exec)) == -5);
+        assert(backend.State(first->vas).flushes == flushes);
+        backend.failure_observed = true;
+    });
+    std::thread healthy([&] {
+        for (uint32_t i = 0; i != 64; ++i) cycle(*second, handles[1], backing[1], i);
+        ConcurrentVmWait([&] { return backend.injection_entered.load(); });
+        for (uint32_t i = 64; i != 96; ++i) {
+            cycle(*second, handles[1], backing[1], i);
+            ++backend.healthy_after_injection;
+        }
+        ConcurrentVmWait([&] { return backend.failure_observed.load(); });
+        cycle(*second, handles[1], backing[1], 96);
+    });
+    failing.join();
+    healthy.join();
+    assert(backend.spaces[1]->writes.split_big == 32 && backend.spaces[1]->writes.split_huge == 32);
+    assert(backend.spaces[2]->writes.split_big == 97 && backend.spaces[2]->writes.split_huge == 97);
+    assert(!second->vm_poisoned && backend.healthy_after_injection == 32);
+    first->Close();
+    assert(backend.retained_until_destroy && !backend.allocations.count(backing[0]));
+    assert(backend.allocations.count(backing[1]) == 1 && backend.spaces[2]->alive);
+    second->Close();
+    assert(backend.destroys == 2 && backend.heap.Used() == 0 && backend.allocations.empty());
+    // A newly opened File gets a fresh VAS and can bind again after the
+    // poisoned predecessor completed checked teardown and released backing.
+    auto reopened = std::make_unique<File>();
+    const uint32_t handle = open(*reopened);
+    assert(reopened->vas == 3 && !reopened->vm_poisoned);
+    cycle(*reopened, handle, FindBo(*reopened, handle)->backing, 0);
+    reopened->Close();
+    assert(backend.destroys == 3 && backend.allocations.empty() && backend.heap.Used() == 0);
+    uint64_t huge = 0, big = 0, split_huge = 0, split_big = 0;
+    for (uint32_t id = 1; id != 4; ++id) {
+        const auto& writes = backend.spaces[id]->writes;
+        huge += writes.huge;
+        big += writes.big;
+        split_huge += writes.split_huge;
+        split_big += writes.split_big;
+    }
+    assert(huge == 131 && big == 130 && split_huge == 130 && split_big == 130);
+    printf("NV_VM_CONCURRENT_ISOLATION_PASS huge=%llu big=%llu demotions=%llu/%llu failed_vas=1 healthy_since_injection=32 healthy_after_failure=1 reopen=checked\n",
+           (unsigned long long)huge, (unsigned long long)big,
+           (unsigned long long)split_huge, (unsigned long long)split_big);
 }
 
 static void TestMemory(const DeviceInfo& dev) {
@@ -828,6 +1063,7 @@ int main() {
     TestExec(dev);
     TestPrime(dev);
     TestInvalidateRetirement(dev);
+    TestConcurrentVmIsolation(dev);
     TestTopologyDrain(dev);
     std::printf("test_nv_drm_core: OK\n");
     return 0;

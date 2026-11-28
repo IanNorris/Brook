@@ -17,6 +17,8 @@
 #include "nv_gsp/nv_gsp_radix3.h"
 #include "nv_gsp/nv_gsp_seq.h"
 #include "nv_gsp/nv_gsp_wpr.h"
+#include "nv_gsp/nv_mmu_invalidate.h"
+#include "nv_gsp/nv_gsp_bar1.h"
 
 using namespace brook::nvgsp;
 namespace rm = brook::nvgsp::rm570;
@@ -233,11 +235,92 @@ static void TestSequencer() {
     assert(r.status == SeqStatus::Ok && r.commands == 0);
 }
 
+struct MmuBus {
+    uint64_t now = 0, prior_done = 0, prior_fb_done = 0, fb_done = 0, trigger_done = 20;
+    uint32_t bad_reg = ~0u;
+    uint32_t command = 0;
+    bool issued = false, fb_issued = false, overwrite = false;
+    std::vector<std::pair<uint32_t, uint32_t>> writes;
+    uint64_t now_us() const { return now; }
+    void udelay(uint32_t us) { now += us; }
+    uint32_t rd32(uint32_t reg) const {
+        if (reg == bad_reg) return ~0u;
+        if (reg == kChipTu104.reg_fb_flush) return now < (fb_issued ? fb_done : prior_fb_done) ? 2 : 0;
+        assert(reg == kChipTu104.reg_mmu_inval_trigger);
+        if (!issued) return now < prior_done ? kMmuTrigger : 0;
+        return now < trigger_done ? command : command & ~kMmuTrigger;
+    }
+    void wr32(uint32_t reg, uint32_t value) {
+        writes.emplace_back(reg, value);
+        if (reg == kChipTu104.reg_fb_flush) {
+            overwrite |= (rd32(reg) & 2) != 0;
+            fb_issued = true;
+        }
+        if (reg == kChipTu104.reg_mmu_inval_trigger) {
+            overwrite |= (rd32(reg) & kMmuTrigger) != 0;
+            issued = true;
+            command = value;
+        }
+    }
+};
+
+static void TestRenderMmuInvalidate() {
+    constexpr uint64_t root = (1ull << 40) | 0x011234000ull;
+    constexpr uint64_t legacyFbBudget = 2000, trialFbBudget = 20000;
+    MmuBus handoff;
+    handoff.prior_done = 120;
+    handoff.fb_done = 3120;
+    handoff.trigger_done = 3170;
+    const auto drained = RenderMmuInvalidate(handoff, kChipTu104, root, true, true, trialFbBudget);
+    assert(drained.status == MmuStatus::Complete && drained.elapsed_us == 50);
+    assert(handoff.now == 3170 && !handoff.overwrite && handoff.writes.size() == 4);
+    assert(handoff.writes[0] == std::make_pair(kChipTu104.reg_fb_flush, 1u));
+    assert(handoff.writes[1] == std::make_pair(kChipTu104.reg_mmu_inval_pdb_lo, 0x112340u));
+    assert(handoff.writes[2] == std::make_pair(kChipTu104.reg_mmu_inval_pdb_hi, 1u));
+    assert(handoff.writes[3] == std::make_pair(kChipTu104.reg_mmu_inval_trigger, 0x800000c1u));
+
+    MmuBus fb;
+    fb.fb_done = 3000;
+    const auto fbFailure = RenderMmuInvalidate(fb, kChipTu104, root, true, false, legacyFbBudget);
+    assert(fbFailure.status == MmuStatus::Framebuffer && fbFailure.word == 2);
+    assert(fb.writes.size() == 1 && !fb.issued);
+    assert(RenderMmuInvalidate(fb, kChipTu104, root, true, false, 500).status ==
+           MmuStatus::PriorFramebuffer);
+    assert(fb.writes.size() == 1 && !fb.overwrite);
+
+    MmuBus stuck;
+    stuck.trigger_done = kMmuTimeoutUs * 3 + 10;
+    const auto timed = RenderMmuInvalidate(stuck, kChipTu104, root, true, false, trialFbBudget);
+    assert(timed.status == MmuStatus::Trigger && timed.word == 0x80000001u);
+    assert(RenderMmuInvalidate(stuck, kChipTu104, root + 4096, true, false, trialFbBudget).status ==
+           MmuStatus::PriorBusy);
+    assert(!Bar1FlushInvalidate(stuck, kChipTu104, root));
+    assert(stuck.writes.size() == 4 && !stuck.overwrite);
+    assert(RenderMmuInvalidate(stuck, kChipTu104, root + 4096, true, false, trialFbBudget).status ==
+           MmuStatus::Complete);
+    assert(stuck.writes.size() == 8 && !stuck.overwrite);
+
+    MmuBus global;
+    assert(RenderMmuInvalidate(global, kChipTu104, root, false, false, legacyFbBudget).status ==
+           MmuStatus::Complete);
+    assert(global.command == 0x80000003 && global.writes.size() == 2);
+    assert(RenderMmuInvalidate(global, kChipTu104, root + 1, true, false, legacyFbBudget).status ==
+           MmuStatus::InvalidPdb);
+    assert(global.writes.size() == 2);
+
+    MmuBus missing;
+    missing.bad_reg = kChipTu104.reg_mmu_inval_trigger;
+    assert(RenderMmuInvalidate(missing, kChipTu104, root, true, false, trialFbBudget).status ==
+           MmuStatus::RegisterUnavailable);
+    assert(missing.writes.empty());
+}
+
 int main() {
     TestWprTrace();
     TestWprDesignDoc();
     TestRadix3();
     TestSequencer();
+    TestRenderMmuInvalidate();
     std::printf("test_nv_gsp_core: OK\n");
     return 0;
 }

@@ -33,6 +33,7 @@
 #include "nv_gsp/nv_gsp_ce_present.h"
 #include "nv_gsp/nv_gsp_m4.h"
 #include "nv_gsp/nv_vm_pages.h"
+#include "nv_gsp/nv_mmu_invalidate.h"
 #include "nv_gsp/nak_m4_kernel.h"
 #include "nv_disp_live.h"
 #include "stall_watch.h"
@@ -623,6 +624,7 @@ bool g_dynamicBar1 = false;
 uint64_t EnableVisibleBar1();
 uint8_t g_nvdPageShift = 12;
 bool g_nvdPageExperiment = false;
+bool g_nvdVasScopedInval = false;
 bool FiniReady(Out* o) {
     if (g_fc.ready) return true;
     Front f; uint8_t* unload = nullptr;
@@ -1571,6 +1573,7 @@ void AutostartRun(bool display) {
         }
         d.vm_max_page_shift = g_nvdPageShift;
         d.tu102_page_experiment = g_nvdPageExperiment;
+        g_nvdVasScopedInval = g_nvdPageExperiment || MarkerSet("/etc/nv-drm-vas-invalidate");
         NvDrmPublish(d, &g_nvdBackend);
     }
     KPrintf("nv-gsp: autostart %s (p4 %lu us, ce %lu us)\n", g_autostart.status, (unsigned long)g_autostart.p4_us,
@@ -1995,6 +1998,7 @@ constexpr uint64_t kRingVa = 0x0000009000000000ull;     // per channel: gpfifo, 
 constexpr uint64_t kHeapLo = 0x140000000ull;            // above CE (0x108..) and GR (0x110..0x130) arenas
 struct Vas {
     bool used = false;
+    bool needs_membar = false, invalidate_uncertain = false;
     uint32_t pid = 0;
     GrScope s;
     VmPageWrites pending, installed;
@@ -2080,22 +2084,32 @@ template <class F> bool NvdWithRm(const char* what, F f) {
     SpinLockRelease(lock);
     return ok;
 }
-// Full MMU invalidate (all VA, all PDB, hub + GPC TLBs) after renderD130 PTE writes; BAR1 keeps
-// the HUB_ONLY form (Bar1FlushInvalidate). NV_PFB_PRI_MMU_INVALIDATE: ALL_VA 0, ALL_PDB 1, HUBTLB_ONLY 2, TRIGGER 31.
-// /etc/nv-drm-vas-invalidate (27 Nov A/B, head-0 flip timeouts under NVK): invalidate only this
-// VAS's PDB (PAGE_ALL only, as nouveau tu102_vmm_flush for non-BAR VMMs) instead of ALL_PDB.
-int g_nvdVasScopedInval = -1;
-bool NvdMmuInvalidate(const ChipOps& c, uint64_t pdb) {
-    if (g_nvdVasScopedInval < 0) g_nvdVasScopedInval = MarkerSet("/etc/nv-drm-vas-invalidate") ? 1 : 0;
-    const uint32_t type = g_nvdVasScopedInval ? 0x1u : 0x3u;
-    g_bus.wr32(c.reg_fb_flush, 1);
-    for (uint32_t i = 0; i < 2000 && (g_bus.rd32(c.reg_fb_flush) & 2); ++i) g_bus.udelay(1);
-    if (g_bus.rd32(c.reg_fb_flush) & 2) return false;
-    g_bus.wr32(c.reg_mmu_inval_pdb_lo, uint32_t(pdb >> 8));
-    g_bus.wr32(c.reg_mmu_inval_pdb_hi, 0);
-    g_bus.wr32(c.reg_mmu_inval_trigger, 0x80000000u | type);
-    for (uint32_t i = 0; i < 200000; ++i) { if (!(g_bus.rd32(c.reg_mmu_inval_trigger) & 0x80000000u)) return true; g_bus.udelay(10); }
-    return false;
+const char* NvdMmuInvalidate(const ChipOps& c, uint32_t vas, bool teardown = false) {
+    auto& v = nvd::g_vas[vas];
+    const bool scoped = teardown || g_nvdVasScopedInval;
+    const bool downgrade = teardown || v.needs_membar;
+    // Allow a longer framebuffer drain in the large-page trial while
+    // bounding the time NV display shares this lock with a failed flush.
+    const auto r = RenderMmuInvalidate(g_bus, c, v.s.root, scoped, downgrade,
+                                       g_nvdPageExperiment ? 20000 : 2000);
+    v.invalidate_uncertain = r.status != MmuStatus::Complete;
+    if (!v.invalidate_uncertain) {
+        v.needs_membar = false;
+        return nullptr;
+    }
+    const char* reason = "invalid PDB";
+    switch (r.status) {
+        case MmuStatus::PriorBusy: reason = "prior invalidate busy"; break;
+        case MmuStatus::PriorFramebuffer: reason = "prior framebuffer flush busy"; break;
+        case MmuStatus::Framebuffer: reason = "framebuffer flush timeout"; break;
+        case MmuStatus::Trigger: reason = "invalidate trigger timeout"; break;
+        case MmuStatus::RegisterUnavailable: reason = "MMIO unavailable"; break;
+        default: break;
+    }
+    KPrintf("nv-drm: MMU vas=%u pid=%u pdb=%lx scoped=%u membar=%u teardown=%u %s reg=%x us=%lu\n",
+            vas, v.pid, (unsigned long)v.s.root, unsigned(scoped), unsigned(downgrade),
+            unsigned(teardown), reason, r.word, (unsigned long)r.elapsed_us);
+    return reason;
 }
 void NvdMarkDead(uint32_t chid) { if (chid >= nvd::kChidFirst && chid < nvd::kChidFirst + nvd::kChidCount) nvd::g_dead[chid] = true; }
 
@@ -2550,8 +2564,13 @@ bool NvdVasDestroy(void*, uint32_t vas) {
     KPrintf("nv-drm: pages pid=%u vas=%u vram4k=%lu vram64k=%lu vram2m=%lu gart4k=%lu\n",
             v.pid, vas, (unsigned long)v.installed.small, (unsigned long)v.installed.big,
             (unsigned long)v.installed.huge, (unsigned long)v.sys_installed);
-    const bool closed = NvdWithRm("vaspace free", [&](auto& x, auto&, const ChipOps&) {
+    const bool closed = NvdWithRm("vaspace free", [&](auto& x, auto&, const ChipOps& c) {
         if (!x.CloseChecked(v.s)) return false;
+        // RM has stopped the clients. Verify that the old root's
+        // translations are gone before recycling its table pages and BOs.
+        if (v.invalidate_uncertain) {
+            if (const char* reason = NvdMmuInvalidate(c, vas, true)) return x.fail(reason);
+        }
         const uint32_t pages = nvd::g_owners.Release(uint8_t(1 + vas));
         KPrintf("nv-drm: VAS %u freed, %u table pages reusable (%u free)\n", vas, pages, nvd::g_owners.free_pages);
         return true;
@@ -2589,14 +2608,15 @@ bool NvdVasUnmap(void*, uint32_t vas, uint64_t va, uint64_t bytes, bool sparse) 
     return NvdWithRm("VM_BIND unmap", [&](auto& x, auto&, const ChipOps&) {
         nvd::Own own(1 + vas, 1 + vas);
         auto& v = nvd::g_vas[vas];
+        v.needs_membar |= g_nvdPageExperiment;
         return x.builder(v.s, [&](auto& b) { return VmPages(b).Unmap(va, bytes, sparse, v.pending); });
     });
 }
 bool NvdVasFlush(void*, uint32_t vas) {
     if (vas >= nvd::kMaxVas || !nvd::g_vas[vas].used) return false;
-    return NvdWithRm("MMU invalidate", [&](auto&, auto&, const ChipOps& c) {
+    return NvdWithRm("MMU invalidate", [&](auto& x, auto&, const ChipOps& c) {
         auto& v = nvd::g_vas[vas];
-        if (!NvdMmuInvalidate(c, v.s.root)) return false;
+        if (const char* reason = NvdMmuInvalidate(c, vas)) return x.fail(reason);
         v.installed.small += v.pending.small;
         v.installed.big += v.pending.big;
         v.installed.huge += v.pending.huge;
@@ -2643,7 +2663,7 @@ bool NvdChanCreate(void*, uint32_t vas, uint32_t engine, uint32_t* out) {
                 return b.Map(ch.va, ch.gpfifo.bus, 0x1000, 12, Aperture::SysCoh, 0, true) &&
                        b.Map(ch.va + 0x1000, ch.kpush.bus, 0x1000, 12, Aperture::SysCoh, 0, true) &&
                        b.Map(ch.va + 0x2000, ch.sem.bus, 0x1000, 12, Aperture::SysCoh, 0, true); })) return false;
-        if (!NvdMmuInvalidate(c, v.s.root)) return x.fail("MMU invalidate (rings)");
+        if (const char* reason = NvdMmuInvalidate(c, vas)) return x.fail(reason);
         // the channel scope shares the VAS page tables (context buffers map into the same root)
         s.root = v.s.root; s.lpt_page = v.s.lpt_page; s.lpt_off = v.s.lpt_off; s.lpt_aper = v.s.lpt_aper;
         uint32_t entries = 0;
