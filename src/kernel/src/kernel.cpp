@@ -136,10 +136,19 @@ static void ConfigureResolverFile()
         if(shift)text[length++]='.';
     }
     append("\noptions single-request no-aaaa\n");
+    // glibc caches the parsed file and reloads only when its inode, size,
+    // mtime or ctime differ (resolv_conf.c file_change_detection). The FAT
+    // initrd reports no timestamps, so a rewrite with the same length (for
+    // example 10.0.2.3 -> 10.0.3.3) would leave every resolver, Chromium's
+    // DnsConfigService included, on the stale server despite the inotify
+    // event. Change the size on every rewrite with one extra newline.
+    static uint32_t lastLength=0;
+    if(length==lastLength)text[length++]='\n';
     auto* file=brook::VfsOpen("/etc/resolv.conf",brook::VFS_O_WRITE|brook::VFS_O_TRUNC);
     uint64_t offset=0;
     const int written=file?brook::VfsWrite(file,text,length,&offset):-2;
     if(file)brook::VfsClose(file);
+    if(written==static_cast<int>(length))lastLength=length;
     if(written!=static_cast<int>(length))
         brook::SerialPrintf("net: resolver file update failed (%d); rebuild initrd if missing\n",written);
     else brook::SerialPrintf("net: retained resolver configuration ready (%u bytes)\n",length);
