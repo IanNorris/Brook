@@ -64,7 +64,7 @@ int FatFsPrivateRecoveryReadPanic(FatPrivateMount* mount,uint8_t* out,uint32_t c
 struct GuardRecoverySlotState;
 // 0 pinned and validated, 1 genuinely absent on a legacy ESP, negative on
 // malformed contents or discovery failure.
-int FatFsPrivateRecoveryPinSlotHealth(FatPrivateMount* mount, const char (&identity)[97]);
+int FatFsPrivateRecoveryPinSlotHealth(FatPrivateMount* mount, const char (&identity)[97], bool third=false);
 int FatFsPrivateRecoverySlotStatus(FatPrivateMount* mount, GuardRecoverySlotState& out);
 // Restore one attempt for the previous slot following checked repair and
 // profile admission. Refuse if the retained journal or selectors changed.

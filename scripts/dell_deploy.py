@@ -252,6 +252,7 @@ def main():
     p.add_argument('--session', required=True); p.add_argument('--pair', type=Path, required=True)
     p.add_argument('--output', type=Path, required=True); p.add_argument('--allow-dirty', action='store_true')
     p.add_argument('--boot-timeout-s', type=int, default=240)
+    p.add_argument('--three-slots',action='store_true',help='Require the three-slot receiver and provisioned ESP')
     p.add_argument('--operator-key-file', type=Path, help='Host private key admitted by the new v3 image')
     p.add_argument('--profile-timeout-s', type=int, default=3600)
     profile = p.add_mutually_exclusive_group()
@@ -319,7 +320,7 @@ def main():
     cmd = [sys.executable, str(ROOT / 'scripts/hardware_update_device.py'), '--session', a.session, '--key-file', str(KEY),
            '--kernel', str(kernel), '--initrd', str(initrd), '--output', str(kernel_output), '--activate', '--restart',
            '--expected-payload-id', manifest['payload_id'], '--helper', 'system', '--boot-timeout-s', str(a.boot_timeout_s)]
-    code = subprocess.call(cmd + next_v3)
+    code = subprocess.call(cmd + next_v3 + (['--three-slots'] if a.three_slots else []))
     receipt_path = kernel_output / 'receipt.json'
     if stage:
         stage.save(kernel_receipt=str(receipt_path.resolve()),

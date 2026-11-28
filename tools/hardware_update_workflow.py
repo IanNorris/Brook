@@ -118,6 +118,10 @@ class UpdateRun:
         # The first reviewed slot-aware binary advertised its argument
         # in the exact usage response before it gained --caps.
         advertised_usage=(2,'','usage: HWUPDATE.ELF BOOT_ID32 TRANSACTION_ID32 [--require-slot-aware]\n')
+        advertised_third=(0,'HWUPDATE_CAPS slot_aware=1 three_slots=1\n','')
+        if reply==advertised_third:
+            if first_install:raise RuntimeError('This boot already has a slot-aware system receiver')
+            return 'three_slot_capable'
         if reply in (advertised,advertised_usage):
             if first_install:raise RuntimeError('This boot already has a slot-aware system receiver')
             return 'slot_aware'
@@ -149,13 +153,15 @@ class UpdateRun:
         finally:os.close(directory)
         self.save(first_install_claim=str(claim))
 
-    def execute(self,session,key_file,kernel_path,initrd_path,activate=False,restart=False,expected_payload_id=None,port=1235,boot_timeout_s=120,helper='usb',pace_bytes_per_second=None,*,first_slot_aware_install=None,next_v3=None):
+    def execute(self,session,key_file,kernel_path,initrd_path,activate=False,restart=False,expected_payload_id=None,port=1235,boot_timeout_s=120,helper='usb',pace_bytes_per_second=None,*,first_slot_aware_install=None,next_v3=None,three_slots=False):
         helpers={'usb':'/boot/HWUPDATE.ELF','system':'/boot/HWUPSYS.ELF'}
         if helper not in helpers:raise ValueError('Expected usb or system update helper')
         if first_slot_aware_install is not None and (helper!='system' or not activate or
                 not isinstance(first_slot_aware_install,str) or
                 not re.fullmatch(r'[0-9a-f]{32}',first_slot_aware_install)):
             raise ValueError('First slot-aware installation requires explicit system activation and a boot ID')
+        if three_slots and (helper!='system' or first_slot_aware_install):
+            raise ValueError('Three-slot updates require an already-provisioned Dell system receiver')
         validate_pacing(pace_bytes_per_second)
         if isinstance(boot_timeout_s,bool) or not isinstance(boot_timeout_s,int) or not 1<=boot_timeout_s<=900:raise ValueError('Boot observation timeout must be 1..900 seconds')
         if next_v3 is not None and (not restart or not
@@ -189,13 +195,16 @@ class UpdateRun:
             if helper=='system':
                 receiver_mode=self.system_receiver_mode(session,boot,doctor.get('guest',{}),
                     first_slot_aware_install is not None)
+            if three_slots and receiver_mode!='three_slot_capable':
+                raise RuntimeError('This boot lacks the three-slot system receiver')
             if receiver_mode=='first_install':
                 bootstat=inspect_bootstat(self.bridge,session,boot)
                 self.save(first_install_bootstat=bootstat)
                 self.reserve_first_install(boot)
             self.save(state='receiver_launch_dispatched',receiver_mode=receiver_mode)
             argv=[helpers[helper],boot,tx]
-            if receiver_mode=='slot_aware':argv.append('--require-slot-aware')
+            if three_slots:argv.append('--require-three-slots')
+            elif receiver_mode in ('slot_aware','three_slot_capable'):argv.append('--require-slot-aware')
             self.bridge.guest_run(session,tx,argv,cwd='/tmp',uid=0,wait_s=2)
             try:
                 listening=self.wait_job(session,tx,lambda r:'HWUPDATE_LISTENING' in r.get('stdout',{}).get('text',''))
@@ -226,7 +235,7 @@ class UpdateRun:
                 if result.get('state')!='staged' or job.get('exit',{}).get('code')!=22:raise RuntimeError('Unexpected staged-only completion')
                 self.save(state='staged_only',storage_modified=False);return self.receipt
             if result.get('state')!='activated' or job.get('exit',{}).get('code')!=0:raise RuntimeError('Activation was not confirmed by both upload and guest job')
-            match=re.search(r'HWUPDATE_ACTIVATED generation=(\d+) slot=([01]) transaction=([0-9a-f]{32})\b',job.get('stdout',{}).get('text',''))
+            match=re.search(r'HWUPDATE_ACTIVATED generation=(\d+) slot=([012]) transaction=([0-9a-f]{32})\b',job.get('stdout',{}).get('text',''))
             if not match or (int(match[1]),int(match[2]),match[3])!=(result['generation'],result['slot'],tx):raise RuntimeError('Activation job/response mismatch')
             self.save(state='activated',generation=result['generation'],slot=result['slot'])
             prompt=doctor.get('capabilities',{}).get('restart_prompt_api')==1

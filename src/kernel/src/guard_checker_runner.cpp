@@ -357,7 +357,7 @@ void Worker(void* arg) {
         if (!GuardSlotKeyValid(guardedBootSlot) || emergency) {
             KPrintf("GUARD_SLOT_UNTRACKED reason=%s\n",emergency?"emergency-loader":"no-loader-key");
         } else if (!handoff) {
-            const int health=FatFsPrivateRecoveryPinSlotHealth(mount,identity);
+            const int health=FatFsPrivateRecoveryPinSlotHealth(mount,identity,guardedBootSlot.slot==2);
             KPrintf("GUARD_SLOT_JOURNAL status=%d generation=%lu slot=%u\n",
                     health,guardedBootSlot.generation,guardedBootSlot.slot);
             trackSlot=health==0;
@@ -664,7 +664,7 @@ void Worker(void* arg) {
     int slotStatus=FatFsPrivateRecoveryPinSlotHealth(mount,identity);
     if(!slotStatus)slotStatus=FatFsPrivateRecoverySlotStatus(mount,rejectedProfile);
     const bool bothRejected=!slotStatus &&
-        rejectedProfile.profileRejected[0] && rejectedProfile.profileRejected[1];
+        !rejectedProfile.generations[2] && rejectedProfile.profileRejected[0] && rejectedProfile.profileRejected[1];
     if(slotStatus<0)KPrintf("GUARD_SLOT_PROFILE_JOURNAL status=%d\n",slotStatus);
 #endif
     uint32_t failAt=0;
