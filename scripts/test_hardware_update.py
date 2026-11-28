@@ -248,5 +248,72 @@ assert all(after[name]==digest for name,digest in before.items() if name.startsw
 assert (out/'SELECT0.BIN').read_bytes()==compressed_record
 assert (out/'SELECT1.BIN').read_bytes()==record(43,1,kernel,initrd)
 
+# Three-slot operator controls and upload use preallocated files. The booted
+# B and pinned A pairs stay byte-identical even when C is the newest trial.
+import zlib
+slot_records=[]
+for slot,letter in enumerate('ABC'):
+    path=out/letter
+    path.mkdir(exist_ok=True)
+    for name,size,data in [('KERNEL.ELF',KERNEL_MAX,kernel),('INITRD.IMG',INITRD_MAX,initrd)]:
+        with (path/name).open('wb') as stream:
+            stream.write(data)
+            stream.truncate(size)
+    raw=record(51+slot,slot,kernel,initrd)
+    slot_records.append(raw)
+    (out/f'SELECT{slot}.BIN').write_bytes(raw)
+    if slot==2:files.extend([path/'KERNEL.ELF',path/'INITRD.IMG',out/'SELECT2.BIN'])
+for index in range(2):
+    (out/f'ROUTE{index}.BIN').write_bytes(bytes(128))
+    files.append(out/f'ROUTE{index}.BIN')
+def bank(indices):
+    sector=bytearray(512)
+    struct.pack_into('<8sQ32s',sector,0,b'BRKSLT01',1,b'd'*32)
+    for entry,slot,starts in indices:
+        struct.pack_into('<Q32sII',sector,48+entry*48,51+slot,
+                         hashlib.sha256(slot_records[slot]).digest(),starts,0)
+    struct.pack_into('<I',sector,508,zlib.crc32(sector[:508]))
+    return sector+bytes(512)
+(out/'BOOTSTAT.BIN').write_bytes(bank([(0,0,0),(1,1,0)]))
+(out/'BOOTST3.BIN').write_bytes(bank([(0,2,2)]))
+(out/'boot-slot').write_bytes(boot_context(1,52,1,slot_records[1]))
+def command(*args,expected=0):
+    env={**os.environ,'BROOK_UPDATE_TEST_ROOT':str(out),'BROOK_UPDATE_TEST_KEY':str(out/'key'),
+        'BROOK_UPDATE_TEST_LOCK':str(out/'lock'),'BROOK_UPDATE_TEST_PORT':'1235',
+        'BROOK_UPDATE_TEST_BOOT_SLOT':str(out/'boot-slot')}
+    run=subprocess.run([str(a.program.resolve()),'--slots',*args],env=env,text=True,capture_output=True)
+    assert run.returncode==expected,(args,run.returncode,run.stdout,run.stderr)
+    return json.loads(run.stdout) if expected==0 else None
+before=hashes()
+assert command('promote','C',expected=33) is None
+assert hashes()==before
+assert command('pin','A')['restart_required'] is False
+assert command('promote','B')['restart_required'] is False
+assert command('promote','A')['restart_required'] is True
+assert command('list')['slots']==[
+    dict(slot='A',generation=51,confirmed=True,running=False,preferred=True,pinned=True),
+    dict(slot='B',generation=52,confirmed=True,running=True,preferred=False,pinned=False),
+    dict(slot='C',generation=53,confirmed=False,running=False,preferred=False,pinned=False)]
+assert command('rollback')['restart_required'] is False
+after=hashes()
+assert all(after[name]==digest for name,digest in before.items() if not name.startswith('ROUTE'))
+def upload_third(port):
+    with socket.create_connection(('127.0.0.1',port)) as connection:
+        plan=authenticate(connection,key,boot,tx)
+        assert (plan['slot'],plan['generation'],plan['selector'])==(2,54,2),plan
+        connection.sendall(record(54,2,kernel,initrd)+kernel+initrd)
+        assert line(connection)['state']=='staged'
+        connection.sendall(b'ACTIVATE')
+        assert line(connection)['state']=='activated'
+before=hashes()
+results.append(run_case('three-slot-upload-preserves-pin',upload_third,0,False,
+                        boot_slot=boot_context(1,52,1,slot_records[1])))
+after=hashes()
+assert all(after[name]==digest for name,digest in before.items() if not name.startswith('C/') and name!='SELECT2.BIN')
+assert (out/'SELECT2.BIN').read_bytes()==record(54,2,kernel,initrd)
+# Publishing generation 54 superseded the promotion preference and retained the pin.
+listed=command('list')['slots']
+assert listed[0]['pinned'] and listed[2]['preferred'] and not listed[2]['confirmed']
+
 (out/'result.json').write_text(json.dumps({'passed':True,'cases':results},indent=2)+'\n')
 print('HARDWARE_UPDATE_HOST_PASS')

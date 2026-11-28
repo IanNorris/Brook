@@ -11,6 +11,7 @@
 #include "memory.h"
 #include "elf.h"
 #include "../../shared/update/payload.h"
+#include "../../shared/update/dell_slot_route.h"
 #include "../../shared/update/recovery_guard.h"
 #include "../../shared/update/guard_slot_health.h"
 #include "../../shared/boot_protocol/boot_protocol.h"
@@ -56,9 +57,9 @@ static void provision(unsigned slot,uint64_t generation,Bytes elf=kernel()) {
     BrookUpdatePut64(r.data()+24,elf.size());BrookUpdatePut64(r.data()+32,initrd.size());
     BrookUpdateHash(elf.data(),elf.size(),r.data()+40);BrookUpdateHash(initrd.data(),initrd.size(),r.data()+72);
     BrookUpdatePut32(r.data()+124,BrookUpdateCrc(r.data(),124));
-    auto directory=slot?u"UPDATES\\B\\":u"UPDATES\\A\\";
+    auto directory=slot==2?u"UPDATES\\C\\":slot?u"UPDATES\\B\\":u"UPDATES\\A\\";
     files[std::u16string(directory)+u"KERNEL.ELF"]=elf;files[std::u16string(directory)+u"INITRD.IMG"]=initrd;
-    files[slot?u"UPDATES\\SELECT1.BIN":u"UPDATES\\SELECT0.BIN"]=r;
+    files[slot==2?u"UPDATES\\SELECT2.BIN":slot?u"UPDATES\\SELECT1.BIN":u"UPDATES\\SELECT0.BIN"]=r;
 }
 static void expect(bool success,uint64_t generation=0) {
     uint8_t *k=nullptr,*i=nullptr;UINTN kb=0,ib=0;
@@ -374,6 +375,70 @@ static void GuardedSlotSelection() {
     files.clear();
 }
 
+static void GuardedThirdSlotSelection()
+{
+    using namespace brook;
+    using Result=bootloader::UpdatePairResult;
+    constexpr char identity[]="01000000000000000000000000000000"
+                               "02000000000000000000000000000000"
+                               "03000000000000000000000000000000";
+    uint8_t disk[32]{};
+    BrookUpdateHash(reinterpret_cast<const uint8_t*>(identity),sizeof(identity)-1,disk);
+    BootGuardSlot keys[3];
+    for(unsigned i=0;i<3;++i) {
+        provision(i,41+i);
+        keys[i]={41+i,i,0,{}};
+        const auto& record=files.at(i==2?u"UPDATES\\SELECT2.BIN":i?u"UPDATES\\SELECT1.BIN":u"UPDATES\\SELECT0.BIN");
+        BrookUpdateHash(record.data(),record.size(),keys[i].selectorDigest);
+    }
+    files[u"UPDATES\\ROUTE0.BIN"]=Bytes(128);files[u"UPDATES\\ROUTE1.BIN"]=Bytes(128);
+    SlotHealthIo ab,c;
+    GuardSlotJournal aHealth,cHealth;
+    for(unsigned i=0;i<2;++i) {
+        assert(GuardSlotStart(aHealth.health,keys[i]));
+        assert(GuardSlotFinish(aHealth.health,keys[i],false));
+    }
+    const auto save=[&](SlotHealthIo& io,GuardSlotJournal& journal,const char16_t* path) {
+        assert(GuardSlotWrite(io,disk,journal.health));
+        assert(GuardSlotRead(io,disk,journal));
+        auto& bytes=files[path];bytes.resize(sizeof(io.sectors));
+        memcpy(bytes.data(),io.sectors,bytes.size());
+    };
+    save(ab,aHealth,u"RECOVERY\\BOOTSTAT.BIN");
+    const auto cKey=GuardSlotBankKey(keys[2]);
+    save(c,cHealth,u"RECOVERY\\BOOTST3.BIN");
+    const auto load=[&](Result expected,unsigned generation) {
+        uint8_t *kernel=nullptr,*initrd=nullptr;UINTN kb=0,ib=0;BootGuardSlot selected{};
+        assert(bootloader::LoadUpdatePair(nullptr,nullptr,kernel,kb,initrd,ib,selected,identity)==expected);
+        assert(selected.generation==generation);
+        if(generation) {
+            assert(kernel&&initrd&&selected.slot==generation-41);
+            bootloader::FreePages(nullptr,(EFI_PHYSICAL_ADDRESS)kernel,kb);
+            bootloader::FreePages(nullptr,(EFI_PHYSICAL_ADDRESS)initrd,ib);
+        } else assert(!kernel&&!initrd);
+        assert(allocations.empty());
+    };
+    load(Result::Loaded,43);
+    assert(GuardSlotStart(cHealth.health,cKey));
+    assert(GuardSlotStart(cHealth.health,cKey));
+    save(c,cHealth,u"RECOVERY\\BOOTST3.BIN");
+    load(Result::Previous,42);
+    files[u"UPDATES\\B\\INITRD.IMG"][0]^=1;
+    load(Result::Previous,41);
+    files[u"UPDATES\\B\\INITRD.IMG"][0]^=1;
+    auto& route=files[u"UPDATES\\ROUTE0.BIN"];
+    memcpy(route.data(),"BRKDLR01",8);BrookUpdatePut64(route.data()+8,1);
+    BrookUpdatePut64(route.data()+16,43);memcpy(route.data()+24,keys[0].selectorDigest,32);
+    BrookUpdatePut32(route.data()+124,BrookUpdateCrc(route.data(),124));
+    load(Result::Loaded,41);
+    // A torn alternate route record must retain the earlier command.
+    files[u"UPDATES\\ROUTE1.BIN"][0]=0xff;
+    load(Result::Loaded,41);
+    files[u"UPDATES\\ROUTE0.BIN"][0]=0xff;
+    load(Result::RecoveryRequired,0);
+    files.clear();
+}
+
 static void EmergencySlotSelection()
 {
     using namespace brook;
@@ -416,6 +481,7 @@ int main() {
     SlotProfileRejectionPolicy();
     SlotHealthPersistence();
     GuardedSlotSelection();
+    GuardedThirdSlotSelection();
     EmergencySlotSelection();
     const char* identity="01000000000000000000000000000000"
                          "02000000000000000000000000000000"

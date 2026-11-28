@@ -205,7 +205,7 @@ inline bool BootHasBootStick(const BootProtocol* p)
 inline bool BootHasGuardSlot(const BootProtocol* p)
 {
     return BootHasTiming(p) && (p->timing.flags & BootTimingGuardSlot) &&
-           p->guardSlot.generation && p->guardSlot.slot < 2 && !p->guardSlot.reserved;
+           p->guardSlot.generation && p->guardSlot.slot < 3 && !p->guardSlot.reserved;
 }
 
 constexpr bool BootEfiRuntimeCodeContains(const MemoryDescriptor* map, uint32_t count, uint64_t address)

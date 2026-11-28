@@ -20,7 +20,7 @@ struct GuardSlotHealthEntry {
 
 struct GuardSlotHealth {
     uint64_t sequence = 0;
-    GuardSlotHealthEntry slots[GuardSlotCount]{};
+    GuardSlotHealthEntry slots[BROOK_UPDATE_ONLINE_SLOTS]{};
 };
 
 inline bool GuardSlotHasDigest(const uint8_t (&digest)[32])
@@ -32,8 +32,25 @@ inline bool GuardSlotHasDigest(const uint8_t (&digest)[32])
 
 inline bool GuardSlotKeyValid(const BootGuardSlot& key)
 {
-    return key.generation && key.slot < GuardSlotCount && !key.reserved &&
+    return key.generation && key.slot < BROOK_UPDATE_ONLINE_SLOTS && !key.reserved &&
            GuardSlotHasDigest(key.selectorDigest);
+}
+
+// Keep legacy BOOTSTAT.BIN intact for older A/B boots. C is stored in
+// entry zero of a second disk-bound, two-sector BOOTST3.BIN journal.
+inline BootGuardSlot GuardSlotBankKey(BootGuardSlot key)
+{
+    if (key.slot == 2) key.slot = 0;
+    return key;
+}
+
+inline bool GuardSlotEligible(const GuardSlotHealth& health, const BootGuardSlot& key)
+{
+    if (!GuardSlotKeyValid(key)) return false;
+    const auto& entry = health.slots[key.slot];
+    if (entry.generation != key.generation ||
+        !BrookUpdateEqual(entry.selectorDigest,key.selectorDigest,sizeof(entry.selectorDigest))) return true;
+    return !entry.profileRejected && entry.starts < GuardSlotFailureLimit;
 }
 
 inline bool GuardSlotMatches(const GuardSlotHealth& health, const BootGuardSlot& key)
