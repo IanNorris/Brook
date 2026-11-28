@@ -36,6 +36,7 @@
 #include <stddef.h>
 #include "nv_gsp_chip.h"
 #include "nv_gmmu.h"
+#include "nv_mmu_invalidate.h"
 
 namespace brook::nvgsp {
 
@@ -127,17 +128,20 @@ struct Bar1Map {
 
 template <class Bus>
 inline bool Bar1FlushInvalidate(Bus& bus, const ChipOps& c, uint64_t pdb, bool strict = false) {
+    // BAR and GR use the same invalidate register pair. Preserve an
+    // outstanding command even when the caller that issued it timed out.
+    if (MmuWaitClear(bus, c.reg_mmu_inval_trigger, kMmuTrigger, MmuStatus::PriorBusy).status !=
+        MmuStatus::Complete) return false;
+    if (MmuWaitClear(bus, c.reg_fb_flush, 2, MmuStatus::PriorFramebuffer, 2000).status !=
+        MmuStatus::Complete) return false;
     bus.wr32(c.reg_fb_flush, 1);
     for (uint32_t i = 0; i < 2000 && (bus.rd32(c.reg_fb_flush) & 2); ++i) bus.udelay(1);
     if (strict && (bus.rd32(c.reg_fb_flush) & 2)) return false;
     bus.wr32(c.reg_mmu_inval_pdb_lo, uint32_t(pdb >> 8));
     bus.wr32(c.reg_mmu_inval_pdb_hi, 0);
     bus.wr32(c.reg_mmu_inval_trigger, 0x80000000u | 0x7);   // PAGE_ALL | HUB_ONLY | ALL_PDB
-    for (uint32_t i = 0; i < 200000; ++i) {
-        if (!(bus.rd32(c.reg_mmu_inval_trigger) & 0x80000000u)) return true;
-        bus.udelay(10);
-    }
-    return false;
+    return MmuWaitClear(bus, c.reg_mmu_inval_trigger, kMmuTrigger, MmuStatus::Trigger).status ==
+        MmuStatus::Complete;
 }
 
 // Read-only part: block -> instance block -> PDB check, PD3 and RM's tree.

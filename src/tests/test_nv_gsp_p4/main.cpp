@@ -599,9 +599,12 @@ int main(int argc, char** argv) {
         Rig r(I, 0x1); r.last = r.Run(); assert(r.last.init_done);
         CePresent cp;
         assert(r.CeOn(cp).ok());
-        const uint64_t video = 0x141ff0000ull;   // 64 KiB below a 2 MiB boundary
+        const uint64_t video = 0x11ff0000ull;   // 64 KiB below a 2 MiB boundary, in reclaimed VRAM
         const uint32_t width = 8, height = 18, pitch = 4096, destPitch = 64;
-        cp.in.si.usable_hi = 0x150000000ull;
+        cp.in.si.usable_hi = 0x15000000ull;
+        cp.in.si.fb_regions = 2;
+        cp.in.si.fb[0] = {0x10000000ull, cp.in.si.usable_hi - 1};
+        cp.in.si.fb[1] = {cp.in.si.usable_hi, cp.in.si.usable_hi + 0x1fffff, 0x200000};
         for (uint32_t y = 0; y < height; ++y)
             for (uint32_t x = 0; x < 2 * width; ++x)
                 r.gpu.SetVram32(video + uint64_t(y) * pitch + x * 4, 0x00ab0000u + y * (2 * width) + x);

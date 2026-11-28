@@ -12,6 +12,7 @@
 #include <stdint.h>
 #include "gpu_sync.h"
 #include "memory/heap.h"
+#include "nv_memory_accounting.h"
 
 namespace brook::nvdrm {
 
@@ -47,6 +48,8 @@ constexpr uint64_t kPage = 4096;
 constexpr uint64_t GP_PCI_VENDOR = 3, GP_PCI_DEVICE = 4, GP_BUS_TYPE = 5, GP_FB_SIZE = 8, GP_CHIPSET_ID = 11,
                    GP_GRAPH_UNITS = 13, GP_PTIMER_TIME = 14, GP_HAS_BO_USAGE = 15, GP_HAS_PAGEFLIP = 16,
                    GP_EXEC_PUSH_MAX = 17, GP_VRAM_BAR_SIZE = 18, GP_VRAM_USED = 19, GP_HAS_VMA_TILEMODE = 20;
+// Optional Brook trial-ICD query. Stock nouveau clients never request it.
+constexpr uint64_t GP_BROOK_VISIBLE_FREE = 0x42524f4f4b000001ull;
 constexpr uint8_t NVIF_SCLASS = 0x01, NVIF_NEW = 0x02, NVIF_DEL = 0x03, NVIF_MTHD = 0x04;
 constexpr int32_t NV_DEVICE = 0x80;
 constexpr uint8_t NV_DEVICE_V0_INFO = 0x00, NV_DEVICE_V0_TIME = 0x01, NV_DEVICE_INFO_V0_PCIE = 0x03;
@@ -132,6 +135,11 @@ struct Channel { bool used = false; int32_t id = 0; uint32_t engine = 0; uint32_
 // ---- M5.2 memory: the hardware side is a backend (live: VRAM heap + PMM pages + GMMU writes
 // over PRAMIN + MMU invalidate; host test: a fake that records PTEs).
 enum class Aper : uint8_t { Vram, Sys };
+struct MemoryStats {
+    uint64_t physical_bytes = 0, user_bytes = 0, allocatable_bytes = 0;
+    uint64_t free_bytes = 0, used_bytes = 0;
+    uint64_t visible_bytes = 0, visible_free_bytes = 0, gart_bytes = 0;
+};
 struct Backend {
     void* ctx;
     bool (*vram_alloc)(void* ctx, uint64_t bytes, uint64_t align, uint64_t* pa);
@@ -158,11 +166,14 @@ struct Backend {
     uint32_t (*chan_completed)(void* ctx, uint32_t chan);   // last released seqno
     bool (*chan_error)(void* ctx, uint32_t chan);           // RC / MMU fault on the channel
     bool (*vram_alloc_visible)(void* ctx, uint64_t bytes, uint64_t align, uint64_t* pa) = nullptr;
+    // Snapshot owns its allocator locks. General pool and BAR pool are disjoint.
+    bool (*memory_stats)(void* ctx, MemoryStats* out) = nullptr;
 };
 
 struct Shared;                    // a PRIME-shared backing (nv_drm_prime.h)
 inline void SharedUnref(Shared* s);
 inline bool SharedFence(Shared* s, uint32_t flags, GpuFence** out);
+inline void SharedMarkQuarantined(Shared* s);
 // Per-file limits. BOs live in lazily allocated chunks (stable Bo pointers); mappings in one
 // sorted array that grows on demand. 27 Nov: Witcher 3 (vkd3d-proton, DX12 placed resources) ran
 // past the old fixed 2048 mappings: VM_BIND -ENOSPC, "Failed to bind image memory", then a crash.
@@ -179,6 +190,7 @@ struct Bo {
     uint32_t tile_mode = 0, tile_flags = 0;
     uint64_t map_token = 0;
     Shared* shared = nullptr;   // exported or imported: the backing belongs to it
+    MemoryOwner* memory_owner = nullptr; // charge moves into Shared on first export
     Bo* invalidate_next = nullptr;
     bool retained_for_invalidate = false;
     Aper aper() const { return (domain & GEM_DOMAIN_VRAM) ? Aper::Vram : Aper::Sys; }
@@ -216,6 +228,7 @@ struct BindJob {
 struct File {
     const DeviceInfo* dev = nullptr;
     const Backend* be = nullptr;
+    MemoryOwner* memory_owner = nullptr; // one reference until Close, optional in host tests
     bool device_obj = false; uint64_t device_token = 0;
     bool vm_init = false; uint64_t vm_kernel_addr = 0, vm_kernel_size = 0; uint32_t vas = 0;
     bool vm_poisoned = false;
@@ -443,7 +456,14 @@ inline int64_t Getparam(File& f, const UserAccess& u, uint64_t arg) {
         case GP_HAS_BO_USAGE: case GP_HAS_PAGEFLIP: g.value = 1; break;
         case GP_EXEC_PUSH_MAX: g.value = 512; break;   // NOUVEAU_GEM_MAX_PUSH
         case GP_VRAM_BAR_SIZE: g.value = d.bar1_bytes; break;
-        case GP_VRAM_USED: g.value = 0; break;
+        case GP_VRAM_USED:
+        case GP_BROOK_VISIBLE_FREE: {
+            MemoryStats stats;
+            if (!f.be || !f.be->memory_stats || !f.be->memory_stats(f.be->ctx, &stats)) return kENOTTY;
+            if (g.param == GP_BROOK_VISIBLE_FREE && stats.visible_free_bytes > stats.visible_bytes) return kENOTTY;
+            g.value = g.param == GP_VRAM_USED ? stats.used_bytes : stats.visible_free_bytes;
+            break;
+        }
         case GP_HAS_VMA_TILEMODE: g.value = 0; break;
         default: return kEINVAL;
     }
@@ -614,6 +634,7 @@ inline void BoPut(File& f, Bo& b) {
     if (--b.refs) return;
     if (b.shared) { SharedUnref(b.shared); --f.nshared; b = Bo{}; return; }   // PRIME: the Shared object frees the backing
     if (f.be) { if (b.aper() == Aper::Vram) f.be->vram_free(f.be->ctx, b.backing, b.size); else f.be->sys_free(f.be->ctx, b.backing); }
+    MemoryOwnerRelease(b.memory_owner, b.aper() == Aper::Vram, b.size);
     b = Bo{};
 }
 inline void RetainUntilInvalidate(File& f, Bo& b) {
@@ -663,8 +684,13 @@ inline int64_t GemNewIoctl(File& f, const UserAccess& u, uint64_t arg) {
         if (!ok) ok = alloc && alloc(f.be->ctx, size, align, &b.backing);
         if (ok) b.domain = GEM_DOMAIN_VRAM | extra;
     }
-    if (!ok && gart && !visible) { ok = f.be->sys_alloc(f.be->ctx, size, &b.backing); if (ok) b.domain = GEM_DOMAIN_GART | extra; }
-    if (!ok) return kENOMEM;
+    if (!ok && gart && !visible) {
+        ok = f.be->sys_alloc(f.be->ctx, size, &b.backing);
+        if (ok) { b.domain = GEM_DOMAIN_GART | extra; if (vram) MemoryOwnerFallback(f.memory_owner); }
+    }
+    if (!ok) { MemoryOwnerFailure(f.memory_owner, size, d); f.why = "GEM backing allocation failed"; return kENOMEM; }
+    b.memory_owner = f.memory_owner;
+    MemoryOwnerCharge(b.memory_owner, b.aper() == Aper::Vram, b.size);
     b.map_token = kMapTokenBase + (uint64_t(h) << 32);
     *slot = b; f.next_handle = h % f.bos.capacity() + 1;
     n.info.handle = h; n.info.domain = b.domain; n.info.size = size; n.info.offset = 0; n.info.map_handle = b.map_token;
@@ -1111,7 +1137,16 @@ inline void File::Close() {
         for (uint32_t i = 0; i < nmaps; ++i) if (!maps[i].sparse) { Bo* b = FindBo(*this, maps[i].bo); if (b) BoPut(*this, *b); }
         nmaps = 0;
         bos.each([&](Bo& b) { if (b.handle && b.handle_open) { b.handle_open = false; BoPut(*this, b); } });
+    } else {
+        // Failed checked teardown deliberately retains each backing reference.
+        // Keep its original owner alive after the File and BO table disappear.
+        bos.each([&](Bo& b) {
+            if (!b.handle) return;
+            if (b.shared) SharedMarkQuarantined(b.shared);
+            else MemoryOwnerQuarantine(b.memory_owner, b.size);
+        });
     }
+    MemoryOwnerClose(memory_owner); memory_owner = nullptr;
     kfree(maps); maps = nullptr; nmaps = cap_maps = 0;
     bos.release();
     GpuFenceUnref(last_exec); last_exec = nullptr;

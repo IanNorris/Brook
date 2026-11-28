@@ -17,6 +17,9 @@
 #include "nv_gsp/nv_gsp_radix3.h"
 #include "nv_gsp/nv_gsp_seq.h"
 #include "nv_gsp/nv_gsp_wpr.h"
+#include "nv_gsp/nv_mmu_invalidate.h"
+#include "nv_gsp/nv_gsp_bar1.h"
+#include "nv_gsp/nv_vram_layout.h"
 
 using namespace brook::nvgsp;
 namespace rm = brook::nvgsp::rm570;
@@ -233,11 +236,170 @@ static void TestSequencer() {
     assert(r.status == SeqStatus::Ok && r.commands == 0);
 }
 
+struct MmuBus {
+    uint64_t now = 0, prior_done = 0, prior_fb_done = 0, fb_done = 0, trigger_done = 20;
+    uint32_t bad_reg = ~0u;
+    uint32_t command = 0;
+    bool issued = false, fb_issued = false, overwrite = false;
+    std::vector<std::pair<uint32_t, uint32_t>> writes;
+    uint64_t now_us() const { return now; }
+    void udelay(uint32_t us) { now += us; }
+    uint32_t rd32(uint32_t reg) const {
+        if (reg == bad_reg) return ~0u;
+        if (reg == kChipTu104.reg_fb_flush) return now < (fb_issued ? fb_done : prior_fb_done) ? 2 : 0;
+        assert(reg == kChipTu104.reg_mmu_inval_trigger);
+        if (!issued) return now < prior_done ? kMmuTrigger : 0;
+        return now < trigger_done ? command : command & ~kMmuTrigger;
+    }
+    void wr32(uint32_t reg, uint32_t value) {
+        writes.emplace_back(reg, value);
+        if (reg == kChipTu104.reg_fb_flush) {
+            overwrite |= (rd32(reg) & 2) != 0;
+            fb_issued = true;
+        }
+        if (reg == kChipTu104.reg_mmu_inval_trigger) {
+            overwrite |= (rd32(reg) & kMmuTrigger) != 0;
+            issued = true;
+            command = value;
+        }
+    }
+};
+
+static void TestRenderMmuInvalidate() {
+    constexpr uint64_t root = (1ull << 40) | 0x011234000ull;
+    constexpr uint64_t legacyFbBudget = 2000, trialFbBudget = 20000;
+    MmuBus handoff;
+    handoff.prior_done = 120;
+    handoff.fb_done = 3120;
+    handoff.trigger_done = 3170;
+    const auto drained = RenderMmuInvalidate(handoff, kChipTu104, root, true, trialFbBudget);
+    assert(drained.status == MmuStatus::Complete && drained.elapsed_us == 50);
+    assert(handoff.now == 3170 && !handoff.overwrite && handoff.writes.size() == 4);
+    assert(handoff.writes[0] == std::make_pair(kChipTu104.reg_fb_flush, 1u));
+    assert(handoff.writes[1] == std::make_pair(kChipTu104.reg_mmu_inval_pdb_lo, 0x112340u));
+    assert(handoff.writes[2] == std::make_pair(kChipTu104.reg_mmu_inval_pdb_hi, 1u));
+    assert(handoff.writes[3] == std::make_pair(kChipTu104.reg_mmu_inval_trigger, 0x800000c1u));
+
+    MmuBus fb;
+    fb.fb_done = 3000;
+    const auto fbFailure = RenderMmuInvalidate(fb, kChipTu104, root, false, legacyFbBudget);
+    assert(fbFailure.status == MmuStatus::Framebuffer && fbFailure.word == 2);
+    assert(fb.writes.size() == 1 && !fb.issued);
+    assert(RenderMmuInvalidate(fb, kChipTu104, root, false, 500).status ==
+           MmuStatus::PriorFramebuffer);
+    assert(fb.writes.size() == 1 && !fb.overwrite);
+
+    MmuBus stuck;
+    stuck.trigger_done = kMmuTimeoutUs * 3 + 10;
+    const auto timed = RenderMmuInvalidate(stuck, kChipTu104, root, false, trialFbBudget);
+    assert(timed.status == MmuStatus::Trigger && timed.word == 0x80000001u);
+    assert(RenderMmuInvalidate(stuck, kChipTu104, root + 4096, false, trialFbBudget).status ==
+           MmuStatus::PriorBusy);
+    assert(!Bar1FlushInvalidate(stuck, kChipTu104, root));
+    assert(stuck.writes.size() == 4 && !stuck.overwrite);
+    assert(RenderMmuInvalidate(stuck, kChipTu104, root + 4096, false, trialFbBudget).status ==
+           MmuStatus::Complete);
+    assert(stuck.writes.size() == 8 && !stuck.overwrite);
+
+    MmuBus invalid;
+    assert(RenderMmuInvalidate(invalid, kChipTu104, root + 1, false, legacyFbBudget).status ==
+           MmuStatus::InvalidPdb);
+    assert(invalid.writes.empty());
+
+    MmuBus missing;
+    missing.bad_reg = kChipTu104.reg_mmu_inval_trigger;
+    assert(RenderMmuInvalidate(missing, kChipTu104, root, false, trialFbBudget).status ==
+           MmuStatus::RegisterUnavailable);
+    assert(missing.writes.empty());
+}
+
+static void TestRenderVasRetirement() {
+    constexpr uint64_t retiringRoot = 0x110040000;
+    constexpr uint64_t otherRoot = 0x110080000;
+    MmuBus bus;
+    bus.fb_done = 3200; // a normal 4 KiB VAS can outwait the old 2 ms cap
+    bus.trigger_done = 3220;
+    bool rmClosed = false;
+    auto invalidate = [&] {
+        assert(rmClosed && bus.writes.empty());
+        return RenderMmuInvalidate(bus, kChipTu104, retiringRoot, true, 20000).status ==
+               MmuStatus::Complete;
+    };
+    assert(!RetireRenderVas([] { return false; }, invalidate));
+    assert(bus.writes.empty());
+    assert(RetireRenderVas([&] {
+        assert(bus.writes.empty());
+        rmClosed = true;
+        return true;
+    }, invalidate));
+    assert(bus.command == 0x800000c1 && bus.now == 3220);
+    assert(bus.writes[1].second == retiringRoot >> 8);
+
+    MmuBus stalled;
+    stalled.trigger_done = kMmuTimeoutUs + 20;
+    const bool reusable = RetireRenderVas([] { return true; }, [&] {
+        return RenderMmuInvalidate(stalled, kChipTu104, retiringRoot, true, 20000).status ==
+               MmuStatus::Complete;
+    });
+    assert(!reusable && stalled.command == 0x800000c1);
+    assert(RenderMmuInvalidate(stalled, kChipTu104, otherRoot, false, 20000).status ==
+           MmuStatus::Complete);
+    assert(stalled.writes[5].second == otherRoot >> 8 && !stalled.overwrite);
+}
+
+static void TestVramLayout() {
+    constexpr uint64_t mib = 1ull << 20;
+    StaticInfo rm;
+    rm.ok = true;
+    rm.fb_length = 8192 * mib;
+    rm.bar1_pde = 0x1f7650000;
+    rm.fb_regions = 5;
+    rm.fb[0] = {0, 0x1f7ffff, 0x1f80000};
+    rm.fb[1] = {0x1f80000, 0x1f3f6ffff};
+    rm.fb[2] = {0x1f3f70000, 0x1f76bffff, 0x3750000};
+    rm.fb[3] = {0x1f76c0000, 0x1f76fffff, 0x40000};
+    rm.fb[4] = {0x1f7700000, 0x1ffffffff, 0x8900000};
+    static brook::nvdrm::VramHeap heap;
+    VramLayout layout;
+    assert(BuildVramLayout(rm, heap, layout));
+    assert(heap.Free() == 7221 * mib + 7 * mib / 16);
+    assert(layout.gr.hi - layout.gr.lo == kGrArenaBytes);
+    assert(layout.ce.hi - layout.ce.lo == kCeArenaBytes);
+    assert(layout.gr.hi == layout.ce.lo && layout.ce.hi < rm.fb[2].base);
+    assert(VramRangeIsClient(rm, layout.gr.lo, layout.ce.hi));
+    assert(!heap.Take(layout.gr.lo, mib) && !heap.Take(layout.ce.lo, mib));
+    assert(heap.Lo() == kDisplayVramEnd && heap.LargestFree(kArenaAlignment) == 3840 * mib);
+    uint64_t glass = 0, large = 0;
+    assert(heap.Alloc(64 * mib, kArenaAlignment, &glass) && glass == kDisplayVramEnd);
+    assert(GlassVramMappingIsClient(rm, glass + 4096, 64 * mib - 4096, 16ull << 30));
+    assert(!GlassVramMappingIsClient(rm, glass - 4096, 8192, 16ull << 30));
+    assert(!GlassVramMappingIsClient(rm, rm.fb[2].base - 4096, 4096, 16ull << 30));
+    assert(heap.Alloc(4096 * mib - glass - 64 * mib, kArenaAlignment, &large));
+    assert(heap.Alloc(32 * mib, kArenaAlignment, &large) && large >= kP5Arena.hi);
+    assert(!heap.Take(kBar1Tables.lo, mib));
+    assert(!heap.Contains(rm.bar1_pde, rm.bar1_pde + mib));
+
+    // Disjoint firmware intervals and inward rounding preserve the
+    // protected hole and discard sub-granule fragments.
+    rm.fb_regions = 4;
+    rm.fb[0] = {0, 0x1fffffff, 1};
+    rm.fb[1] = {0x20000001, 0x2fffffff};
+    rm.fb[2] = {0x30000000, 0x3fffffff, 0, 0, false, false, true};
+    rm.fb[3] = {0x40000000, 0x5fffffff + 32 * mib};
+    assert(BuildVramLayout(rm, heap, layout));
+    assert(heap.Lo() == 0x20010000 && !heap.Contains(0x30000000, 0x31000000));
+    rm.fb[2].limit = rm.fb[3].base;
+    assert(!BuildVramLayout(rm, heap, layout));
+}
+
 int main() {
     TestWprTrace();
     TestWprDesignDoc();
     TestRadix3();
     TestSequencer();
+    TestRenderMmuInvalidate();
+    TestRenderVasRetirement();
+    TestVramLayout();
     std::printf("test_nv_gsp_core: OK\n");
     return 0;
 }

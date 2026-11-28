@@ -5,7 +5,7 @@ let
     galliumDrivers = [ "llvmpipe" "virgl" ];
     vulkanDrivers = [ "nouveau" ];
   }).overrideAttrs (old: {
-    patches = (old.patches or [ ]) ++ [ ./prefer-large-va.patch ];
+    patches = (old.patches or [ ]) ++ [ ./prefer-large-va.patch ./brook-memory-budget.patch ];
     # Pinned nixpkgs declares this output even with Dozen disabled.
     postInstall = old.postInstall + ''
       mkdir -p "$spirv2dxil"

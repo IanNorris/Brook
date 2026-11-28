@@ -39,6 +39,37 @@ resources for the rest of the boot.
 [Nouveau PTE encodings](https://github.com/torvalds/linux/blob/master/drivers/gpu/drm/nouveau/nvkm/subdev/mmu/vmmgp100.c)
 [Nouveau dual-table state transitions](https://github.com/torvalds/linux/blob/master/drivers/gpu/drm/nouveau/nvkm/subdev/mmu/vmm.c)
 
+### Invalidate and recovery
+
+All page modes invalidate all addresses and translation levels of the
+render VAS's VIDMEM root, on both the hub and GPCs. Nouveau TU102
+uses the same scope for regular render VASes. BAR and display keep
+their existing scope. The render path requests a system memory barrier
+and global acknowledgement after an unmap, following RM's TU102
+requirements for PTE downgrades. This includes demotion of a PD0 leaf,
+whose stale directory entry must be invalidated as well as its leaves.
+[TU102 flush](https://github.com/torvalds/linux/blob/master/drivers/gpu/drm/nouveau/nvkm/subdev/mmu/vmmtu102.c)
+[RM r570 TU102 ordering](https://github.com/NVIDIA/open-gpu-kernel-modules/blob/570.144/src/nvidia/src/kernel/gpu/mmu/arch/turing/kern_gmmu_tu102.c)
+
+The previous `MMU invalidate failed: ok` message printed the defaults
+from an unused RPC result. The MMIO failure line now identifies the VAS,
+PID, root, register value and which wait failed. Render VASes allow 20 ms
+for framebuffer drains under load. Both the render and BAR paths wait for
+any outstanding invalidate before changing its registers. A VAS with an
+uncertain bind still fails subsequent binds and EXECs on that file.
+Closing any render VAS, including a markerless 4 KiB VAS, verifies RM
+teardown and a fresh invalidate of its old root before its resources can
+be reused. Reopen the render node to start
+a fresh VAS. An outstanding command on the shared GPU register can still
+prevent other VASes from flushing until the hardware becomes idle.
+
+The `iou1` hardware run used stock NVK and markerless 4 KiB pages. It
+recorded a render invalidate failure after several successful VAS frees.
+The log did not record the hardware register or the failing VAS, so
+teardown is a reproduction lead. The older vgla2 code continued after a
+busy framebuffer at its 2 ms deadline. The AQ base refused that condition
+and reported the same RPC defaults as it did for a trigger timeout.
+
 ## Operator recipe
 
 Build the probe and optional trial ICD and stage their closures through
@@ -73,6 +104,14 @@ Repeat with `NVK_BROOK_LARGE_VA=0` on the same ICD to control for VA
 placement. The probe prints the source buffer GPU VA so the run can
 confirm its alignment. Confirm nonzero large leaves on the aligned runs
 before comparing bandwidth.
+
+For the invalidate regression, repeat the Steam fossilize and BG3 shader
+cache workloads with the same stock Glass ICD used for the baseline.
+Capture the first `nv-drm: MMU vas=` line and the nearby waitstats if it
+recurs. Start the independent bandwidth probe while BG3 owns a VAS and
+repeat it after BG3 exits. A passing trial reaches BG3's menu with
+acknowledged 2 MiB or 64 KiB leaves and lets the independent probe keep
+binding. Compare against the matched explicit `4k` trial mode.
 
 Each sample repeats full working-set sweeps in one compute dispatch.
 The probe calibrates toward 60 ms of GPU time by default and reports the

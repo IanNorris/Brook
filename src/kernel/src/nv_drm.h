@@ -12,6 +12,13 @@ struct MappingBacking;
 struct NvDrmSysPages { uint64_t phys, bytes; MappingBacking* life; };
 void NvDrmPublish(const nvdrm::DeviceInfo& info, const nvdrm::Backend* backend);   // nv_gsp_live, once RM is up
 void NvDrmRetract();                                 // before RM unload
+// Kernel diagnostic only. Original allocation-owner rows include detached
+// PRIME/quarantine charges after the owning render file has closed.
+// Returns total matching rows. Writes min(cap, total-offset) rows, newest
+// owner first. pid=0 selects all. Counts persist while BO references survive.
+uint32_t NvDrmMemoryOwners(nvdrm::MemoryOwnerSnapshot* out, uint32_t cap,
+                          uint32_t offset = 0, uint32_t pid = 0);
+uint64_t NvDrmMemoryAllocationFailures(); // cumulative, including pruned/exited owners
 bool NvDrmNodeEnabled();
 const char* NvDrmSysAttrContent(const char* path);   // /sys/dev/char/226:130/device/*
 bool NvDrmSysIsDir(const char* path);

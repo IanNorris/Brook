@@ -56,6 +56,25 @@ constexpr uint32_t kMaxFiles = 32;
 NvDrmFile* g_files[kMaxFiles];
 KMutex g_filesLock{};
 bool g_pollerStarted = false;
+KMutex g_memoryOwnersLock{};
+nvdrm::MemoryOwner* g_memoryOwners = nullptr;
+void PruneMemoryOwners() { // registry lock held
+    auto** link = &g_memoryOwners;
+    while (auto* owner = *link) {
+        if (__atomic_load_n(&owner->refs, __ATOMIC_ACQUIRE) == 1) {
+            *link = owner->next;
+            nvdrm::MemoryOwnerUnref(owner);
+        } else link = &owner->next;
+    }
+}
+void RegisterMemoryOwner(nvdrm::MemoryOwner* owner) {
+    KMutexLock(&g_memoryOwnersLock);
+    PruneMemoryOwners();
+    nvdrm::MemoryOwnerRef(owner);
+    owner->next = g_memoryOwners;
+    g_memoryOwners = owner;
+    KMutexUnlock(&g_memoryOwnersLock);
+}
 bool Busy(const nvdrm::File& f) {
     if (f.job_count) return true;
     for (const auto& c : f.channels) if (c.used && (c.job_count || c.in_count)) return true;
@@ -170,12 +189,35 @@ NvDrmFile* NvDrmFileCreate() {
     memset(f, 0, sizeof(*f));
     f->references = 1; KMutexInit(&f->lock);
     f->core.Init(&g_dev, g_be);
+    const Process* process = ProcessCurrent();
+    f->core.memory_owner = nvdrm::MemoryOwnerCreate(process ? process->pid : 0);
+    if (!f->core.memory_owner) { f->core.Close(); kfree(f); return nullptr; }
+    RegisterMemoryOwner(f->core.memory_owner);
     if (!Register(f, true)) {
         f->core.Close();
         kfree(f);
         return nullptr;
     }
     return f;
+}
+uint32_t NvDrmMemoryOwners(nvdrm::MemoryOwnerSnapshot* out, uint32_t cap,
+                          uint32_t offset, uint32_t pid) {
+    KMutexLock(&g_memoryOwnersLock);
+    PruneMemoryOwners();
+    uint32_t total = 0, written = 0;
+    for (auto* owner = g_memoryOwners; owner; owner = owner->next) {
+        if (pid && owner->pid != pid) continue;
+        if (total++ < offset || written >= cap || !out) continue;
+        auto& row = out[written++];
+        row.pid = owner->pid;
+        row.identity = owner->identity;
+        row.counters = nvdrm::ReadMemoryOwner(owner);
+    }
+    KMutexUnlock(&g_memoryOwnersLock);
+    return total;
+}
+uint64_t NvDrmMemoryAllocationFailures() {
+    return __atomic_load_n(&nvdrm::g_memory_allocation_failures, __ATOMIC_RELAXED);
 }
 void NvDrmFileRef(NvDrmFile* f) { if (f) __atomic_fetch_add(&f->references, 1, __ATOMIC_RELAXED); }
 void NvDrmFileUnref(NvDrmFile* f) {
@@ -304,7 +346,25 @@ int64_t NvDrmIoctl(NvDrmFile* f, uint64_t cmd, uint64_t arg) {
         KMutexUnlock(&f->lock);
         if (!r) r = nvdrm::WaitCpuPrep(u, prep, fences);
     }
-    else { KMutexLock(&f->lock); r = nvdrm::Ioctl(f->core, locked, cmd, arg); KMutexUnlock(&f->lock); }
+    else {
+        KMutexLock(&f->lock);
+        r = nvdrm::Ioctl(f->core, locked, cmd, arg);
+        if (r == nvdrm::kENOMEM && nr == nvdrm::kDrmCommandBase + nvdrm::NV_GEM_NEW) {
+            const auto c = nvdrm::ReadMemoryOwner(f->core.memory_owner);
+            // Independent of the generic ioctl log's lifetime quota. Bound a
+            // repeated failure storm while retaining the cumulative counters.
+            if (c.allocation_failures <= 8 || !(c.allocation_failures & (c.allocation_failures - 1))) {
+                nvdrm::MemoryStats stats;
+                const bool known = g_be && g_be->memory_stats && g_be->memory_stats(g_be->ctx, &stats);
+                KPrintf("nv-drm: ENOMEM owner=%lu pid=%u size=%lu domain=%x failures=%lu bo_vram=%lu bo_gart=%lu stats=%u general_free=%lu bar_free=%lu\n",
+                        f->core.memory_owner ? f->core.memory_owner->identity : 0,
+                        f->core.memory_owner ? f->core.memory_owner->pid : 0,
+                        c.last_failed_size, c.last_failed_domain, c.allocation_failures,
+                        c.vram_bytes, c.gart_bytes, unsigned(known), stats.free_bytes, stats.visible_free_bytes);
+            }
+        }
+        KMutexUnlock(&f->lock);
+    }
     // M5 bring-up: failing ioctls (except expected waits/busy) go to the kernel log, rate-limited.
     static uint32_t logged = 0;
     if (r < 0 && r != nvdrm::kETIME && r != nvdrm::kEBUSY && logged < 400) {
