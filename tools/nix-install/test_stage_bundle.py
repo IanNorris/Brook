@@ -10,7 +10,7 @@ from zipfile import ZIP_DEFLATED, ZipFile
 from stage_nar import PackedCache
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
-from profile_cache_bundle import validate_push_capacity
+from profile_cache_bundle import cache_inventory, validate_push_capacity
 from stage_profile import cache_capabilities
 
 
@@ -43,6 +43,21 @@ class PackedCacheTest(unittest.TestCase):
             with PackedCache([meta]) as cache:
                 with self.assertRaisesRegex(ValueError, "Missing packed NAR"):
                     cache.archive(name, root / "absent", entry, {})
+
+    def test_local_cache_requires_real_directories(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            cache = root / "cache"
+            cache.mkdir()
+            alias = root / "alias"
+            alias.symlink_to(cache, target_is_directory=True)
+            plan = {"closure": {}}
+            self.assertEqual(cache_inventory(cache, plan), [])
+            with self.assertRaisesRegex(ValueError, "cache directory"):
+                cache_inventory(alias, plan)
+            (cache / "nar").symlink_to(root, target_is_directory=True)
+            with self.assertRaisesRegex(ValueError, "cache directory"):
+                cache_inventory(cache, plan)
 
     def test_capacity_budget_covers_all_files_before_upload(self):
         with tempfile.TemporaryDirectory() as directory:

@@ -86,6 +86,8 @@ add_test(NAME test_selected_qemu COMMAND python3 "${BROOK_ROOT}/scripts/test_sel
 add_test(NAME test_vmware_network COMMAND python3 "${BROOK_ROOT}/scripts/test_vmware_network.py")
 add_test(NAME test_stage_selected_launchers
     COMMAND python3 "${BROOK_ROOT}/tools/nix-install/test_stage_selected_launchers.py")
+add_test(NAME test_stage_usb_nar
+    COMMAND python3 "${BROOK_ROOT}/tools/nix-install/test_stage_usb_nar.py")
 add_test(NAME test_stage_selected_profile
     COMMAND python3 "${BROOK_ROOT}/scripts/test_stage_selected_profile.py")
 add_test(NAME test_brook_profile
@@ -98,7 +100,7 @@ add_test(NAME test_nix_install_links COMMAND python3 "${BROOK_ROOT}/tools/nix-in
 add_test(NAME test_gen_nix_index COMMAND python3 "${BROOK_ROOT}/tools/nix-index/test_gen_nix_index.py")
 add_test(NAME test_nv_gsp_mmiotrace COMMAND python3 -I "${BROOK_ROOT}/scripts/test_nv_gsp_mmiotrace.py")
 add_test(NAME test_nv_gsp_trace_diff COMMAND python3 -I "${BROOK_ROOT}/scripts/test_nv_gsp_trace_diff.py")
-set_tests_properties(test_stage_selected_launchers test_stage_selected_profile test_brook_profile
+set_tests_properties(test_stage_selected_launchers test_stage_usb_nar test_stage_selected_profile test_brook_profile
     PROPERTIES LABELS nix WORKING_DIRECTORY "${BROOK_ROOT}")
 set_tests_properties(test_stage_selected_launchers PROPERTIES SKIP_REGULAR_EXPRESSION "OK [()]skipped=")
 add_host_test(test_profiler_write_all)

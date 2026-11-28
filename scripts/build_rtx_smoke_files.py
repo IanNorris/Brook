@@ -277,6 +277,7 @@ def embed_usb_profile_runtime(args, initrd, profile):
     payload = args.build_root / 'usb-stage.pyz'
     with zipfile.ZipFile(payload, 'x', compression=zipfile.ZIP_STORED) as archive:
         archive.write(ROOT / 'tools/nix-install/stage_usb_profile.py', '__main__.py')
+        archive.write(ROOT / 'tools/nix-install/stage_usb_nar.py', 'stage_usb_nar.py')
     fat_write(initrd, 'BOOT/USBSTAGE.PYZ', payload.read_bytes())
     launcher = (f'export BROOK_STAGE_OPENSSL={shlex.quote(openssl)}\n'
                 f'exec {shlex.quote(python)} -B -E -s /boot/USBSTAGE.PYZ '
