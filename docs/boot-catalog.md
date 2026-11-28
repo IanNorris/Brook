@@ -35,7 +35,8 @@ trial. A failed trial falls back in most-recently-verified order. Pin any
 long-lived known-good set you intend to retain. Removal is refused for a
 pinned, active or running set or for the last verified set. The catalog has
 no fixed small slot rotation. Keep space for the next complete set and use the
-free-space warning to decide when to remove unused, unpinned slots.
+free-space warning, which appears below 128 MiB, to decide when to remove
+unused, unpinned slots.
 
 ## Migration and new sets
 

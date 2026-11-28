@@ -1,11 +1,14 @@
 """Boot catalog host protocol tests using authenticated job fixtures."""
 
+import hashlib
 import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import Mock, patch
 
 from boot_catalog import manage
+import rtx_smoke_update as rtx
 from rtx_smoke_update import Run
 from boot_catalog_protocol import Catalog, HELPERS, validate_dell_metadata
 
@@ -155,6 +158,61 @@ class Tests(unittest.TestCase):
                 result = manage(run, 'rtx', 'original', action, target)
                 self.assertEqual(result['state'], expected)
                 self.assertEqual(result['catalog_job']['operation_id'], 'job-id')
+                self.assertEqual(run.restarts, [])
+
+    def test_rtx_push_matches_slot_ids_and_recovers_only_from_active_row(self):
+        for case in ('matched', 'lost', 'mismatch', 'bad-row'):
+            with self.subTest(case=case):
+                run = FakeRun(self.receipt.with_name(case))
+                blobs = [bytes([index]) for index in range(len(rtx.NAMES))]
+                target = run.activation['id']
+                run.activation['kernel_sha256'] = hashlib.sha256(blobs[1]).hexdigest()
+                run.activation['initrd_sha256'] = hashlib.sha256(blobs[2]).hexdigest()
+                if case == 'bad-row':
+                    run.activation['initrd_sha256'] = '0' * 64
+                run.records[3] = run.activation
+                run.active = target
+                run.bridge = Mock()
+                run.bridge.load_session.return_value = {
+                    'auth_mode': 'v3', 'guest_boot_id': 'a' * 32, 'host': '192.0.2.1',
+                    'operator_key_file': 'operator-key',
+                }
+                run.bridge.doctor.return_value = {
+                    'probe_stage': 'verified', 'reachable': True, 'identity_matches': True,
+                }
+                run.status = Mock(return_value={'root_payload': 'legacy', 'markers': '', 'exit': 0})
+
+                def job(session, operation_id, **_):
+                    if run.bridge.job.call_count == 1:
+                        return {'state': 'running', 'stdout': {'text': 'HWUPDATE_LISTENING\n'}}
+                    return {'state': 'completed', 'exit': {'code': 0}, 'session': session,
+                            'guest_boot_id': 'a' * 32, 'operation_id': operation_id, 'stdout': {
+                                'eof': True, 'text': f'HWRTXUP_UPDATED payload=set-4 catalog_slot={target}\n'}}
+
+                def stream_set(*_, replies, **options):
+                    if case in ('lost', 'bad-row'):
+                        raise ConnectionError('lost final response')
+                    replies.append({'state': 'updated', 'catalog_slot': (
+                        target if case == 'matched' else slot(8)['id'])})
+
+                run.bridge.job.side_effect = job
+                signer = Mock()
+                signer.verify_key.encode.return_value = bytes(32)
+                with (patch.object(rtx, 'load_set', return_value=(blobs, {'payload_id': 'set-4'})),
+                      patch.object(rtx, 'signing_key', return_value=signer),
+                      patch.object(rtx, 'sign', return_value=b'sig'),
+                      patch.object(rtx, 'binary_manifest', return_value=b'manifest'),
+                      patch.object(rtx, 'stream_set', side_effect=stream_set),
+                      patch('binary_bridge.receiver_key')):
+                    result = run.push('original', self.receipt, None, 1235, False, False, 180)
+                success = case in ('matched', 'lost')
+                self.assertEqual(result['state'], 'updated' if success else 'needs_inspection')
+                self.assertEqual(result.get('catalog_slot'), target if success else None)
+                if case == 'lost':
+                    self.assertTrue(result['receipt_recovered'])
+                    self.assertTrue(result['update']['recovered_from_job'])
+                if case == 'bad-row':
+                    self.assertFalse(result['receipt_recovered'])
                 self.assertEqual(run.restarts, [])
 
     def test_missing_or_invalid_dell_metadata_rejected(self):
