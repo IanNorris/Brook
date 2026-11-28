@@ -73,6 +73,7 @@ target_include_directories(test_ramdisk PRIVATE "${BROOK_ROOT}/src/shared/inc_km
 add_host_test(test_usb_bot_recovery)
 add_host_test(test_usb_scsi_cache)
 add_host_test(test_update_payload)
+add_host_test(test_boot_catalog)
 add_host_test(test_recovery_guard)
 add_host_test(test_recovery_guard_transaction)
 add_host_test(test_guard_readonly_view "${BROOK_ROOT}/src/kernel/src/guard_readonly_view.cpp")

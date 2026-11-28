@@ -149,9 +149,14 @@ static inline int BrookBootStorePublishRecord(int root, uint32_t platform, int i
     const char* temp = index ? "BOOT1.NEW" : "BOOT0.NEW";
     const char* path = BrookBootStoreFile(index);
     if (unlinkat(root, temp, 0) && errno != ENOENT) return -1;
-    if (BrookBootStoreWriteNew(root, temp, bytes, length) || fsync(root)) return -1;
-    if ((unlinkat(root, path, 0) && errno != ENOENT) ||
-        renameat(root, temp, root, path) || fsync(root)) return -1;
+    if (BrookBootStoreWriteNew(root, temp, bytes, length) || fsync(root) ||
+        (unlinkat(root, path, 0) && errno != ENOENT) || renameat(root, temp, root, path)) {
+        const int saved = errno;
+        unlinkat(root, temp, 0);
+        errno = saved;
+        return -1;
+    }
+    if (fsync(root)) return -1;
     BrookBootCatalogView check;
     uint8_t* allocation = NULL;
     const int verified = !BrookBootStoreReadRecord(root, path, platform, &check, &allocation) &&
@@ -186,6 +191,8 @@ static inline int BrookBootStorePublish(int root, const BrookBootStore* store,
     return result;
 }
 
+static inline int BrookBootStoreVerifyPair(int root, const BrookBootCatalogEntry* entry);
+
 /* Migration callers stage and attest their legacy payload sources first.
  * Refuse replacing an existing catalog. A partial second mirror is safe.
  */
@@ -198,9 +205,12 @@ static inline int BrookBootStoreCreate(int root, uint32_t platform,
         if (!opened) { BrookBootStoreClose(&store); errno = EEXIST; }
         return -1;
     }
+    if (!count || !BrookBootCatalogByteSize(count)) { errno = EINVAL; return -1; }
     uint64_t generation = 1;
-    for (uint64_t i = 0; i < count; ++i)
+    for (uint64_t i = 0; i < count; ++i) {
+        if (BrookBootStoreVerifyPair(root, &entries[i])) return -1;
         if (entries[i].verifiedOrder > generation) generation = entries[i].verifiedOrder;
+    }
     return BrookBootStorePublish(root, &store, entries, count, active, 0, generation, 1);
 }
 
@@ -411,6 +421,8 @@ static inline BrookBootCatalogEntry* BrookBootStoreEntries(const BrookBootStore*
     return entries;
 }
 
+static inline int BrookBootStoreDelete(int root, uint64_t id);
+
 static inline int BrookBootStoreInstall(int root, const BrookBootStore* store,
                                         BrookBootCatalogEntry* entry, const uint8_t* kernel,
                                         const uint8_t* initrd) {
@@ -434,11 +446,18 @@ static inline int BrookBootStoreInstall(int root, const BrookBootStore* store,
         const int bad = BrookBootStoreWriteNew(slot, "KERNEL.ELF", kernel, (size_t)entry->kernelBytes) ||
                         BrookBootStoreWriteNew(slot, "INITRD.IMG", initrd, (size_t)entry->initrdBytes) ||
                         fsync(slot) || fsync(root) || BrookBootStoreVerifyPair(root, entry);
-        if (!BrookBootStoreCloseResult(slot, bad ? -1 : 0)) {
-            uint64_t generation = store->view.generation;
-            if (!BrookBootStoreArm(root, entry->id, &generation))
-                result = BrookBootStorePublish(root, store, entries, store->view.count + 1,
-                                              entry->id, generation, generation, 0);
+        uint64_t generation = store->view.generation;
+        if (BrookBootStoreCloseResult(slot, bad ? -1 : 0) ||
+            BrookBootStoreArm(root, entry->id, &generation)) {
+            // No commit was attempted. Reclaim our unpublished scratch pair.
+            const int saved = errno;
+            (void)BrookBootStoreDelete(root, entry->id);
+            errno = saved;
+        } else {
+            // After attempting publication, reopening is the only safe way
+            // to tell whether an error left a committed reference.
+            result = BrookBootStorePublish(root, store, entries, store->view.count + 1,
+                                          entry->id, generation, generation, 0);
         }
     }
     free(entries);
@@ -449,7 +468,8 @@ static inline int BrookBootStoreTicketName(const char* name) {
     if (strlen(name) != 23 || strncmp(name, "TRY", 3) ||
         (strcmp(name + 19, ".BIN") && strcmp(name + 19, ".RUN"))) return 0;
     for (unsigned i = 3; i < 19; ++i)
-        if (!((name[i] >= '0' && name[i] <= '9') || (name[i] >= 'a' && name[i] <= 'f'))) return 0;
+        if (!((name[i] >= '0' && name[i] <= '9') || (name[i] >= 'a' && name[i] <= 'f') ||
+              (name[i] >= 'A' && name[i] <= 'F'))) return 0;
     return 1;
 }
 /* Only call after both tables durably dropped this ID. Unknown files are
@@ -461,14 +481,14 @@ static inline int BrookBootStoreDelete(int root, uint64_t id) {
     DIR* dir = fdopendir(slot);
     if (!dir) return BrookBootStoreCloseResult(slot, -1);
     int bad = 0;
+    if (unlinkat(slot, "KERNEL.ELF", 0) && errno != ENOENT) bad = 1;
+    if (unlinkat(slot, "INITRD.IMG", 0) && errno != ENOENT) bad = 1;
     for (;;) {
         errno = 0;
         const struct dirent* entry = readdir(dir);
         if (!entry) { if (errno) bad = 1; break; }
-        if (!strcmp(entry->d_name, "KERNEL.ELF") || !strcmp(entry->d_name, "INITRD.IMG") ||
-            BrookBootStoreTicketName(entry->d_name)) {
-            if (unlinkat(slot, entry->d_name, 0) && errno != ENOENT) bad = 1;
-        }
+        if (BrookBootStoreTicketName(entry->d_name) && unlinkat(slot, entry->d_name, 0) && errno != ENOENT)
+            bad = 1;
     }
     if (fsync(slot)) bad = 1;
     if (closedir(dir)) bad = 1;
@@ -501,18 +521,19 @@ static inline int BrookBootStoreList(int root, const BrookBootStore* store, uint
     if (BrookBootStoreFreeBytes(root, &freeBytes, &cluster)) return -1;
     const uint64_t remaining = view->count - offset;
     const uint64_t end = offset + (remaining < BROOK_BOOT_CATALOG_PAGE ? remaining : BROOK_BOOT_CATALOG_PAGE);
-    printf("BOOT_CATALOG {\"platform\":\"%s\",\"generation\":%" PRIu64 ",\"active\":%" PRIu64
-           ",\"running\":", view->platform == BROOK_BOOT_CATALOG_RTX ? "rtx" : "dell",
+    printf("BOOT_CATALOG {\"platform\":\"%s\",\"generation\":%" PRIu64 ",\"active\":\"%016" PRIx64
+           "\",\"running\":", view->platform == BROOK_BOOT_CATALOG_RTX ? "rtx" : "dell",
            view->generation, view->active);
-    BrookBootStorePrintNumber(running);
+    if (running) printf("\"%016" PRIx64 "\"", running);
+    else fputs("null", stdout);
     printf(",\"free_bytes\":%" PRIu64 ",\"space_warning\":%s,\"next\":", freeBytes,
            freeBytes < BROOK_BOOT_CATALOG_WARNING_BYTES ? "true" : "false");
     BrookBootStorePrintNumber(end < view->count ? end : 0);
     fputs(",\"slots\":[", stdout);
     for (uint64_t i = offset; i < end; ++i) {
         BrookBootCatalogEntry entry;
-        BrookBootCatalogAt(view, i, &entry);
-        printf("%s{\"id\":%" PRIu64 ",\"name\":\"%s\",\"tag\":\"%s\",\"commit\":\"%s\",\"build_time\":",
+        if (!BrookBootCatalogAt(view, i, &entry)) { errno = EIO; return -1; }
+        printf("%s{\"id\":\"%016" PRIx64 "\",\"name\":\"%s\",\"tag\":\"%s\",\"commit\":\"%s\",\"build_time\":",
                i == offset ? "" : ",", entry.id, entry.name, entry.tag, entry.commit);
         BrookBootStorePrintNumber(entry.buildTime);
         fputs(",\"verified_date\":", stdout);
@@ -593,7 +614,7 @@ static inline int BrookBootStoreAction(int root, const BrookBootStore* store, ui
         BrookBootStorePublish(root, store, entries, count, active, trial, generation, remove))) goto done;
     if (remove && BrookBootStoreDelete(root, id))
         fprintf(stderr, "slot %" PRIu64 " removed from catalog; payload cleanup incomplete\n", id);
-    printf("BOOT_CATALOG_ACTION {\"action\":\"%s\",\"id\":%" PRIu64 ",\"restart_required\":%s",
+    printf("BOOT_CATALOG_ACTION {\"action\":\"%s\",\"id\":\"%016" PRIx64 "\",\"restart_required\":%s",
            action, id, activate && id != running ? "true" : "false");
     if (activate) {
         printf(",\"name\":\"%s\",\"kernel_sha256\":\"", target.name);
