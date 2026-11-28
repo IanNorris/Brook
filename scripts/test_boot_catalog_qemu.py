@@ -64,6 +64,9 @@ def scenario(args):
     directory(fs, "PREV")
     for name in ("SET.BIN", "INITRD.IMG", "KERNEL/BROOK.ELF"):
         builder.fat_write(fs, f"PREV/{Path(name).name}", (prior / name).read_bytes())
+    # An interruption while first provisioning a mirror must leave the
+    # existing loader path working until the catalog is explicitly enabled.
+    builder.fat_write(fs, "BOOT0.TBL", b"interrupted first publication")
     old_bytes = {name: read_fat(fs, name) for name in ("SET.BIN", "PREV/SET.BIN")}
     protected = {"other_stick": other, **make_fixture_disks(out)}
     bridge = Hardware(registry=out / "reg")

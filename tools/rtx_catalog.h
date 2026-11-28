@@ -94,7 +94,11 @@ static int catalog_install(const RtxManifest* manifest, uint8_t* const files[RTX
         return result == 1 ? 1 : RTX_E_JOURNAL;
     }
     result = RTX_E_RUNNING;
-    if (catalog_running(&store, status) && catalog_loader_capable(files[RTX_LOADER], manifest->bytes[RTX_LOADER])) {
+    const int bootConfig = RtxFileMatches(BROOK_BOOT_STICK_MOUNT "/BROOK.CFG",
+                                         manifest->bytes[RTX_CFG], manifest->sha[RTX_CFG]);
+    if (bootConfig != 1) snprintf(receipt->failed_step, sizeof(receipt->failed_step), "common BROOK.CFG differs");
+    if (bootConfig == 1 && catalog_running(&store, status) &&
+        catalog_loader_capable(files[RTX_LOADER], manifest->bytes[RTX_LOADER])) {
         BrookBootCatalogEntry entry = {0};
         memcpy(entry.name, manifest->payload_id, strlen(manifest->payload_id));
         memcpy(entry.commit, manifest->commit, strlen(manifest->commit));

@@ -128,17 +128,20 @@ bool LoadPair(EFI_HANDLE image, EFI_BOOT_SERVICES* bs, unsigned platform,
 BootCatalogResult LoadBootCatalog(EFI_HANDLE image, EFI_BOOT_SERVICES* bs, unsigned platform,
     uint8_t*& kernel, UINTN& kb, uint8_t*& initrd, UINTN& ib, BootCatalogHandoff& selected)
 {
+    // First migration publishes both tables before enabling the catalog.
+    // Failure during provisioning leaves the legacy boot path available.
+    FileReadState enabled{};
+    UINTN markerBytes = 0;
+    ReadFile(image, bs, u"BOOTCAT.OK", &markerBytes, 0, 0, &enabled);
+    if (enabled == FileReadState::Missing) return BootCatalogResult::Absent;
+    if (enabled != FileReadState::Empty) return BootCatalogResult::Blocked;
     FirmwareFile tables[2]{{bs}, {bs}};
     BrookBootCatalogView views[2]{};
-    bool present = false;
     for (unsigned i = 0; i < 2; ++i) {
-        FileReadState state{};
         auto& table = tables[i];
-        table.data = ReadFile(image, bs, i ? u"BOOT1.TBL" : u"BOOT0.TBL", &table.bytes, MaxSafeFile, 0, &state);
-        present |= state != FileReadState::Missing;
+        table.data = ReadFile(image, bs, i ? u"BOOT1.TBL" : u"BOOT0.TBL", &table.bytes, MaxSafeFile);
         if (table.data) BrookBootCatalogParse(table.data, table.bytes, platform, &views[i]);
     }
-    if (!present) return BootCatalogResult::Absent;
     const int chosen = BrookBootCatalogChoose(&views[0], &views[1]);
     if (chosen < 0) return BootCatalogResult::Blocked;
     const auto& view = views[chosen];

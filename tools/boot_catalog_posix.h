@@ -108,15 +108,18 @@ static inline int BrookBootStoreOpen(int root, uint32_t platform, BrookBootStore
     memset(store, 0, sizeof(*store));
     store->index = -1;
     store->view.platform = platform;
+    struct stat enabled;
+    if (fstatat(root, BROOK_BOOT_CATALOG_ENABLED_FILE, &enabled, AT_SYMLINK_NOFOLLOW))
+        return errno == ENOENT ? 1 : -1;
+    if (!S_ISREG(enabled.st_mode) || enabled.st_size) { errno = EIO; return -1; }
     BrookBootCatalogView views[2];
     uint8_t* allocations[2];
-    const int a = BrookBootStoreReadRecord(root, BrookBootStoreFile(0), platform, &views[0], &allocations[0]);
-    const int b = BrookBootStoreReadRecord(root, BrookBootStoreFile(1), platform, &views[1], &allocations[1]);
+    BrookBootStoreReadRecord(root, BrookBootStoreFile(0), platform, &views[0], &allocations[0]);
+    BrookBootStoreReadRecord(root, BrookBootStoreFile(1), platform, &views[1], &allocations[1]);
     const int index = BrookBootCatalogChoose(&views[0], &views[1]);
     if (index < 0) {
         free(allocations[0]);
         free(allocations[1]);
-        if (a == 1 && b == 1) return 1;
         errno = EIO;
         return -1;
     }
@@ -211,7 +214,9 @@ static inline int BrookBootStoreCreate(int root, uint32_t platform,
         if (BrookBootStoreVerifyPair(root, &entries[i])) return -1;
         if (entries[i].verifiedOrder > generation) generation = entries[i].verifiedOrder;
     }
-    return BrookBootStorePublish(root, &store, entries, count, active, 0, generation, 1);
+    if (BrookBootStorePublish(root, &store, entries, count, active, 0, generation, 1)) return -1;
+    // Enable only after both tables and payload files have been flushed.
+    return BrookBootStoreWriteNew(root, BROOK_BOOT_CATALOG_ENABLED_FILE, "", 0) || fsync(root) ? -1 : 0;
 }
 
 static inline int BrookBootStoreOpenDirectory(int root, const char* name) {
