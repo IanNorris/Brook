@@ -916,6 +916,7 @@ struct WmShellSurface;
 void WmGetShellTrayGeometry(uint32_t sw, uint32_t sh, int32_t x, int32_t y, WmShellTrayGeometry&);
 bool WmNotificationSurface(uint32_t sw, uint32_t sh, WmShellSurface& surface);
 void WmNotificationVisible(bool visible);
+uint32_t WmNotificationId();
 bool WmNotificationPointer(int32_t x, int32_t y, bool pressed, int button);
 bool WmShellTrayPointer(uint32_t sw, uint32_t sh, int32_t x, int32_t y,
                        bool pressed, int button, int scroll);

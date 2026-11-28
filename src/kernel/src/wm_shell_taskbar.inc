@@ -1692,6 +1692,11 @@ bool WmNotificationSurface(uint32_t sw, uint32_t sh, WmShellSurface& surface)
     return true;
 }
 
+uint32_t WmNotificationId()
+{
+    return g_notificationFrame.content.id;
+}
+
 void WmNotificationVisible(bool visible)
 {
     g_notificationFrame.visible = visible;

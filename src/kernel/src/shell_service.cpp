@@ -416,6 +416,9 @@ static uint64_t CaptureModel(const WmShellSurface& surface, uint32_t width, uint
     // change. Reject lists built with a different palette.
     const auto* palette = reinterpret_cast<const unsigned char*>(&config.palette);
     for (size_t i = 0; i < sizeof(config.palette); ++i) style = (style ^ palette[i]) * 0x100000001b3ull;
+    // Never pair new hit targets with a previously submitted toast.
+    if (surface.kind == WmShellSurfaceKind::Notification)
+        style = (style ^ WmNotificationId()) * 0x100000001b3ull;
     const Geometry geometry{surface, width, height, style};
     const bool changedGeometry = !slot.requested || !SameGeometry(slot.requestedGeometry, geometry);
     const auto input = InputLatestSequence();
@@ -605,7 +608,7 @@ int64_t ShellServiceSyscallInvoke(uint64_t op, uint64_t exchange, uint64_t paylo
         if (!payload || reserved1 || reserved2) return -22;
         KernelOperationGuard guard(proc);
         if (op == uint64_t(ShellServiceOp::SystemNoticeQuery)) {
-            if (!exchange || exchange > UINT32_MAX || bytes != sizeof(ShellSystemNoticeResult)) return -22;
+            if (!exchange || (exchange >> 32) || bytes != sizeof(ShellSystemNoticeResult)) return -22;
             ShellSystemNoticeResult state{};
             if (!SystemNoticeResult(uint32_t(exchange), state.result)) return -2;
             return CopyToUser(payload, &state, sizeof(state)) ? 0 : -14;
