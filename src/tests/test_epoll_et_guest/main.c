@@ -22,6 +22,7 @@
 #include <string.h>
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
+#include <sys/inotify.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/timerfd.h>
@@ -287,6 +288,28 @@ static void test_timer_eventfd(void)
     close(e); close(ep);
 }
 
+// inotify: one edge per queued record (skipped where inotify is absent).
+static void test_inotify(void)
+{
+    int in = inotify_init1(IN_NONBLOCK);
+    char dir[] = "/tmp/epollet.XXXXXX";
+    if (in < 0 || !mkdtemp(dir)) { printf("EPOLL_ET_NOTE inotify skipped errno %d\n", errno); if (in >= 0) close(in); return; }
+    CHECK(inotify_add_watch(in, dir, IN_CREATE) > 0);
+    int ep = epoll_create1(0);
+    CHECK(add(ep, in, EPOLLIN | EPOLLET, 1) == 0);
+    CHECK(wait1(ep, 50, NULL, NULL) == 0);
+    char path[64];
+    for (int i = 0; i < 2; ++i) {
+        snprintf(path, sizeof path, "%s/f%d", dir, i);
+        int fd = open(path, O_CREAT | O_WRONLY, 0600); CHECK(fd >= 0); close(fd);
+        CHECK(wait1(ep, 200, NULL, NULL) == 1);
+        CHECK(wait1(ep, 50, NULL, NULL) == 0);          // unread: no new edge
+    }
+    for (int i = 0; i < 2; ++i) { snprintf(path, sizeof path, "%s/f%d", dir, i); unlink(path); }
+    rmdir(dir);
+    close(ep); close(in);
+}
+
 // mio/tokio-shaped idle loop: one worker blocked in epoll_wait(-1) on a
 // connected unix socket registered IN|OUT|RDHUP|ET. It must report once,
 // then sleep (no spin) until the peer writes or closes.
@@ -350,6 +373,7 @@ int main(void)
     test_level_regression();
     test_timer_eventfd();
     test_tcp_loopback();
+    test_inotify();
     test_mio_idle();
     if (failures) { printf("EPOLL_ET_FAILED %d\n", failures); return 1; }
     printf("EPOLL_ET_OK\n");
