@@ -117,6 +117,8 @@ set(FAT_IMAGE_CPP  "${CMAKE_CURRENT_BINARY_DIR}/fat_test_image.cpp")
 # Resolve against this build environment on every configure. An older cached
 # Python environment can lack Pillow after branding becomes a build input.
 find_program(BROOK_PYTHON3 python3 REQUIRED NO_CACHE)
+include("${BROOK_ROOT}/cmake/CursorArtwork.cmake")
+brook_cursor_artwork("${BROOK_PYTHON3}")
 
 # Compile the Linux userspace ABI separately from the kernel target flags.
 find_program(BROOK_VDSO_CLANG clang REQUIRED NO_CACHE)
@@ -230,6 +232,8 @@ endif()
 # ---------------------------------------------------------------------------
 
 add_executable(kernel
+    "${CMAKE_CURRENT_BINARY_DIR}/cursor_artwork_data.inc"
+    src/cursor_artwork.cpp
     src/kernel_capabilities.cpp
     src/volume_pop.cpp
     "${BOOT_LOGO_HEADER}"

@@ -278,18 +278,16 @@ static long wm_set_cursor_visible(int visible) {
     return syscall(BROOK_SYS_WM_SET_CURSOR_VISIBLE, (long)(visible != 0));
 }
 /* The 6th argument names the window the cursor was set for (tag | wm id):
- * the kernel shows it only over that window's client area. With live preferences,
- * carry the client's initial cursor preference so the compositor can resize
- * its bitmap without reapplying the output scale. */
+ * the kernel shows it only over that window's client area. */
 static long wm_set_cursor_image_for(const uint32_t *pixels, uint32_t w, uint32_t h,
-                                    int32_t hot_x, int32_t hot_y, uint32_t owner_wm, uint32_t size) {
+                                    int32_t hot_x, int32_t hot_y, uint32_t owner_wm) {
     return syscall(BROOK_SYS_WM_SET_CURSOR_IMAGE, (long)pixels, (long)w,
                    (long)h, (long)hot_x, (long)hot_y,
-                   owner_wm ? (long)(BROOK_CURSOR_OWNER_TAG|(size<<BROOK_CURSOR_OWNER_SIZE_SHIFT)|owner_wm) : 0L);
+                   owner_wm ? (long)(BROOK_CURSOR_OWNER_TAG|owner_wm) : 0L);
 }
 static long wm_set_cursor_image(const uint32_t *pixels, uint32_t w, uint32_t h,
                                 int32_t hot_x, int32_t hot_y) {
-    return wm_set_cursor_image_for(pixels, w, h, hot_x, hot_y, 0, 0);
+    return wm_set_cursor_image_for(pixels, w, h, hot_x, hot_y, 0);
 }
 static long wm_get_screen_info(uint32_t *w_out, uint32_t *h_out) {
     uint32_t buf[2] = {0, 0};
@@ -556,7 +554,7 @@ struct brook_surface {
     int     is_cursor;
     int32_t cursor_hot_x;
     int32_t cursor_hot_y;
-    uint32_t cursor_output_scale, cursor_base_size;
+    uint32_t cursor_output_scale;
     uint32_t cursor_owner_wm; /* root window of the surface it was set over */
 
     /* Linked list of all surfaces — used by the input pump. */
@@ -1214,7 +1212,7 @@ static void surface_cursor_commit(struct brook_surface *s) {
          * 1x1 transparent image as set_cursor(NULL): hidden over this
          * window only, and replaced by the next committed cursor buffer. */
         static const uint32_t clear_pixel = 0;
-        long rc = wm_set_cursor_image_for(&clear_pixel, 1, 1, 0, 0, s->cursor_owner_wm, 0);
+        long rc = wm_set_cursor_image_for(&clear_pixel, 1, 1, 0, 0, s->cursor_owner_wm);
         if (rc != 0) fprintf(stderr, "[waylandd] empty cursor surface for wm %u failed rc=%ld\n", s->cursor_owner_wm, rc);
         return;
     }
@@ -1231,14 +1229,22 @@ static void surface_cursor_commit(struct brook_surface *s) {
         if (!dw) dw=1;
         if (!dh) dh=1;
     }
-    struct brook_geometry cursor=*g;cursor.w=dw;cursor.h=dh;
-    static uint32_t pixels[BROOK_CURSOR_PHYSICAL_MAX*BROOK_CURSOR_PHYSICAL_MAX];
-    for (uint32_t y=0;y<dh;++y) for (uint32_t x=0;x<dw;++x) {
-        uint32_t px,py;
-        brook_geometry_pixel(&cursor,image->width,image->height,x,y,&px,&py);
-        pixels[y*dw+x]=image->pixels[(size_t)py*image->width+px];
+    const uint32_t *cursor_pixels=image->pixels;
+    // The client's native pixels already match on a full, untransformed
+    // buffer at the output scale. Sample only when surface geometry requires it.
+    if (dw!=image->width || dh!=image->height || g->transform || g->sx || g->sy ||
+        g->sw!=dw*256 || g->sh!=dh*256) {
+        struct brook_geometry cursor=*g;cursor.w=dw;cursor.h=dh;
+        static uint32_t pixels[BROOK_CURSOR_PHYSICAL_MAX*BROOK_CURSOR_PHYSICAL_MAX];
+        for (uint32_t y=0; y<dh; ++y) for (uint32_t x=0; x<dw; ++x) {
+            uint32_t px,py;
+            brook_geometry_pixel(&cursor,image->width,image->height,x,y,&px,&py);
+            pixels[y*dw+x]=image->pixels[(size_t)py*image->width+px];
+        }
+        cursor_pixels=pixels;
     }
-    wm_set_cursor_image_for(pixels,dw,dh,(int64_t)s->cursor_hot_x*dw/g->w,(int64_t)s->cursor_hot_y*dh/g->h,s->cursor_owner_wm,s->cursor_base_size);
+    wm_set_cursor_image_for(cursor_pixels,dw,dh,(int64_t)s->cursor_hot_x*dw/g->w,
+                            (int64_t)s->cursor_hot_y*dh/g->h,s->cursor_owner_wm);
 }
 static void toplevel_output_size(const struct brook_surface *s, uint32_t *width, uint32_t *height)
 {
@@ -2152,7 +2158,6 @@ struct brook_seat_client {
     struct brook_surface *entered_surface;  /* pointer enter target */
     struct brook_surface *kb_focus;         /* keyboard focus target */
     int cursor_visible;                     /* policy; kernel is mechanism */
-    uint32_t cursor_base_size;
     unsigned refs;
     int32_t pointer_x,pointer_y;
     wl_fixed_t motion_lx,motion_ly;         /* last enter/motion position sent */
@@ -2284,7 +2289,7 @@ static void pointer_set_cursor(struct wl_client *c, struct wl_resource *r,
         while (owner && owner->subsurface_parent) owner = owner->subsurface_parent;
         if (owner && owner->wm_id) {
             static const uint32_t clear_pixel = 0;
-            long rc = wm_set_cursor_image_for(&clear_pixel, 1, 1, 0, 0, owner->wm_id, 0);
+            long rc = wm_set_cursor_image_for(&clear_pixel, 1, 1, 0, 0, owner->wm_id);
             if (rc != 0) fprintf(stderr, "[waylandd] hidden cursor for wm %u failed rc=%ld\n", owner->wm_id, rc);
         } else {
             wm_set_cursor_image(NULL, 0, 0, 0, 0); /* no window known: built-in arrow */
@@ -2300,7 +2305,6 @@ static void pointer_set_cursor(struct wl_client *c, struct wl_resource *r,
                 wl_resource_post_error(r,WL_POINTER_ERROR_ROLE,"surface already has a role");return;
             }
             cs->role=3;cs->is_cursor = 1;
-            cs->cursor_base_size=sc->cursor_base_size;
             cs->cursor_output_scale=sc->entered_surface?surface_output_scale(sc->entered_surface):g_output_scale*BROOK_WL_SCALE_ONE;
             cs->cursor_hot_x = hx;
             cs->cursor_hot_y = hy;
@@ -2486,10 +2490,6 @@ static void seat_bind(struct wl_client *client, void *data,
     sc->seat = r;sc->refs=1;
     sc->client = client;
     sc->cursor_visible = 1;
-    if (syscall(BROOK_SYS_INPUT_PREFERENCES,(long)BROOK_INPUT_PREF_LOCATOR,0L,0L,0L,0L,0L)>=0) {
-        const long size=syscall(BROOK_SYS_INPUT_PREFERENCES,(long)BROOK_INPUT_PREF_CURSOR,0L,0L,0L,0L,0L);
-        if (size>=0 && brook_cursor_size_valid(size)) sc->cursor_base_size=size;
-    }
     sc->keymap_fd = -1;
     sc->next = g_seat_clients;
     g_seat_clients = sc;

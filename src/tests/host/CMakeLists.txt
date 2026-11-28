@@ -868,7 +868,13 @@ add_host_test(test_launch_feedback)
 target_compile_options(test_launch_feedback PRIVATE "-iquote${BROOK_ROOT}/src/kernel/src")
 
 add_host_test(test_input_preferences)
-add_host_test(test_cursor_composition)
+find_program(CURSOR_PYTHON3 python3 REQUIRED NO_CACHE)
+include("${BROOK_ROOT}/cmake/CursorArtwork.cmake")
+brook_cursor_artwork("${CURSOR_PYTHON3}")
+add_host_test(test_cursor_composition
+    "${BROOK_ROOT}/src/kernel/src/cursor_artwork.cpp"
+    "${CMAKE_CURRENT_BINARY_DIR}/cursor_artwork_data.inc")
+target_include_directories(test_cursor_composition PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
 target_compile_options(test_cursor_composition PRIVATE "-iquote${BROOK_ROOT}/src/kernel/src")
 
 add_host_test(test_desktop_metrics)

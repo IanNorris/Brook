@@ -26,7 +26,7 @@
 #include "kvmclock.h"
 #include "tsc_clock.h"
 #include "compositor_scene.h"
-#include "cursor_composition.h"
+#include "cursor_artwork.h"
 #include "spinlock.h"
 #include "memory/mapping_fault_test.h"
 #include "process.h"
@@ -1930,38 +1930,12 @@ static void BlitWallpaperRegion(const SceneRect& region)
 // Hardware cursor — software-rendered pointer
 // ---------------------------------------------------------------------------
 
-// Built-in 12×16 arrow: 1=white, 2=black outline, 0=transparent
-static const uint8_t g_cursorBitmapBuiltin[16][12] = {
-    {2,0,0,0,0,0,0,0,0,0,0,0},
-    {2,2,0,0,0,0,0,0,0,0,0,0},
-    {2,1,2,0,0,0,0,0,0,0,0,0},
-    {2,1,1,2,0,0,0,0,0,0,0,0},
-    {2,1,1,1,2,0,0,0,0,0,0,0},
-    {2,1,1,1,1,2,0,0,0,0,0,0},
-    {2,1,1,1,1,1,2,0,0,0,0,0},
-    {2,1,1,1,1,1,1,2,0,0,0,0},
-    {2,1,1,1,1,1,1,1,2,0,0,0},
-    {2,1,1,1,1,1,1,1,1,2,0,0},
-    {2,1,1,1,1,1,2,2,2,2,2,0},
-    {2,1,1,2,1,1,2,0,0,0,0,0},
-    {2,1,2,0,2,1,1,2,0,0,0,0},
-    {2,2,0,0,2,1,1,2,0,0,0,0},
-    {2,0,0,0,0,2,1,1,2,0,0,0},
-    {0,0,0,0,0,2,2,2,2,0,0,0},
-};
-
 static constexpr uint32_t CURSOR_MAX = CursorCapacity;
 // Client updates publish only the base image. The compositor takes one bounded
 // copy per frame; both CPU save/restore and GPU upload use that same image.
 static SpinLock g_cursorSourceLock;
-// g_cursorSource is read only once g_cursorSourceReady is set (filled by
-// CursorLoadBuiltinPixels or CompositorSetCursorImage), so it starts at zero
-// size to stay in .bss. g_cursorFrame keeps the default: it is read before the
-// first CursorPrepareFrame.
 static CursorImage g_cursorSource{0, 0};
 static CursorImage g_cursorFrame;
-static bool g_cursorSourceReady = false;
-static bool g_cursorBuiltin = true;
 // A client cursor belongs to the window it was set for (its creation
 // identity; 0 means no window, and the image is never shown). Away from
 // that window's client area (desktop, taskbar, WM caption buttons, other
@@ -1970,44 +1944,15 @@ static bool g_cursorBuiltin = true;
 // have pointer focus, so without this the last client cursor (Chromium's
 // resize arrow at its edge) stays on screen everywhere.
 static CursorOwnership g_cursorOwnership;
-static uint32_t g_clientCursorOriginalSize=BROOK_CURSOR_SIZE_DEFAULT;
-// Zero-size starts keep these in .bss: the builtin copy is filled before it is
-// chosen (g_cursorBuiltinReady), and the logical frame is written by
-// ComposeCursor before ScaleCursor reads it.
-static CursorImage g_cursorBuiltinSource{0, 0};
-static bool g_cursorBuiltinReady = false;
+static CursorImage g_cursorArtwork{0, 0};
+static CursorShape g_cursorShapeLoaded = CursorShape::Arrow;
 
 // Saved pixels under the cursor (for restore before re-blit)
 static uint32_t g_cursorSave[CURSOR_MAX * CURSOR_MAX];
 static int32_t  g_cursorSaveX = -1;
 static int32_t  g_cursorSaveY = -1;
 
-static void CursorFillBuiltin(CursorImage& image)
-{
-    image.width = 12;
-    image.height = 16;
-    image.hotX = image.hotY = 0;
-    for (uint32_t i = 0; i < CURSOR_MAX * CURSOR_MAX; ++i) image.pixels[i] = 0;
-    for (uint32_t row = 0; row < 16; ++row)
-        for (uint32_t col = 0; col < 12; ++col) {
-            uint8_t px = g_cursorBitmapBuiltin[row][col];
-            image.pixels[row * CURSOR_MAX + col] = px == 1 ? 0xffffffffu : px == 2 ? 0xff000000u : 0;
-        }
-}
-
-// Caller holds g_cursorSourceLock.
-static void CursorLoadBuiltinPixels()
-{
-    CursorFillBuiltin(g_cursorSource);
-    g_cursorSourceReady = true;
-    g_cursorBuiltin = true;
-}
-
 static CursorShape CompositorCursorShape();
-// Chosen only after CursorFillShape filled it (g_cursorShapeLoaded), so it
-// starts at zero size and stays in .bss.
-static CursorImage g_cursorShapeSource{0, 0};
-static CursorShape g_cursorShapeLoaded = CursorShape::Arrow;
 
 static void CursorPrepareFrame(bool busy, uint64_t now, uint32_t locatorPhase=0)
 {
@@ -2019,25 +1964,16 @@ static void CursorPrepareFrame(bool busy, uint64_t now, uint32_t locatorPhase=0)
     // resize arrows over frame edges and the dock's grip.
     const CursorShape shape = CompositorCursorShape();
     SpinLockAcquire(&g_cursorSourceLock);
-    if (!g_cursorSourceReady) CursorLoadBuiltinPixels();
     const bool showClient = g_cursorOwnership.Update(hover, buttons);
-    const bool builtin = g_cursorBuiltin || !showClient;
-    if (builtin && !g_cursorBuiltin && !g_cursorBuiltinReady) {
-        CursorFillBuiltin(g_cursorBuiltinSource);
-        g_cursorBuiltinReady = true;
+    const bool builtin = !g_cursorSource.width || !showClient;
+    const uint32_t side=CursorArtworkPixels(WmCursorSize(), WmGetAppliedScale());
+    if (builtin && (g_cursorShapeLoaded!=shape || g_cursorArtwork.height!=side)) {
+        FillCursorArtwork(shape,side,g_cursorArtwork);
+        g_cursorShapeLoaded=shape;
     }
-    const CursorImage* chosen = g_cursorBuiltin || showClient ? &g_cursorSource : &g_cursorBuiltinSource;
-    if (builtin && shape != CursorShape::Arrow) {
-        if (g_cursorShapeLoaded != shape && CursorFillShape(shape, g_cursorShapeSource)) g_cursorShapeLoaded = shape;
-        if (g_cursorShapeLoaded == shape) chosen = &g_cursorShapeSource;
-    }
-    const CursorImage& source = *chosen;
-    const uint32_t size=WmCursorSize();
-    const uint32_t cursorScale=builtin?CursorPreferencePercent(WmGetAppliedScale(),size)
-                                      :ClientCursorPreferencePercent(size,g_clientCursorOriginalSize);
-    if (cursorScale!=100) ScaleCursor(source,g_cursorFrame,cursorScale);
-    else g_cursorFrame=source;
-    if (busy) AddCursorBusy(g_cursorFrame,now,WmCurrentPalette().borderActive);
+    g_cursorFrame=builtin?g_cursorArtwork:g_cursorSource;
+    if (busy && (builtin || CursorPixelsHaveAlpha(g_cursorFrame.pixels,g_cursorFrame.width,g_cursorFrame.height)))
+        PaintCursorBusy(g_cursorFrame,side,now,WmCurrentPalette().borderActive);
     if (locatorPhase && CursorPixelsHaveAlpha(g_cursorFrame.pixels,g_cursorFrame.width,g_cursorFrame.height))
         AddCursorLocator(g_cursorFrame,locatorPhase,WmCurrentPalette().borderActive);
     SpinLockRelease(&g_cursorSourceLock);
@@ -2132,13 +2068,13 @@ static void CursorDraw(int32_t mx, int32_t my)
 }
 
 bool CompositorSetCursorImage(const uint32_t* pixels, uint32_t w, uint32_t h,
-                              int32_t hotX, int32_t hotY, uint64_t owner, uint32_t originalSize)
+                              int32_t hotX, int32_t hotY, uint64_t owner)
 {
     if (w > CURSOR_MAX || h > CURSOR_MAX || (w && h && !pixels)) return false;
     Process* self = ProcessCurrent();
     if (self) SchedulerKernelRegionEnter(self);
     SpinLockAcquire(&g_cursorSourceLock);
-    if (w == 0 || h == 0) CursorLoadBuiltinPixels();
+    if (w == 0 || h == 0) g_cursorSource.width = 0;
     else {
         for (uint32_t row = 0; row < CURSOR_MAX; ++row)
             for (uint32_t col = 0; col < CURSOR_MAX; ++col)
@@ -2148,9 +2084,6 @@ bool CompositorSetCursorImage(const uint32_t* pixels, uint32_t w, uint32_t h,
         g_cursorSource.height = h;
         g_cursorSource.hotX = hotX;
         g_cursorSource.hotY = hotY;
-        g_clientCursorOriginalSize = originalSize ? originalSize : WmCursorSize();
-        g_cursorSourceReady = true;
-        g_cursorBuiltin = false;
     }
     g_cursorOwnership.Set(w && h ? owner : 0, WmPointerHoverIdentity(), MouseGetButtons() != 0);
     SpinLockRelease(&g_cursorSourceLock);
@@ -3955,7 +3888,7 @@ static void CompositorReconcilePointerCapture() {
 // client sets its own cursor over its client area anyway.
 static CursorShape CompositorCursorShape()
 {
-    if (WmDockDragActive()) return CursorShape::ResizeH;
+    if (WmDockDragActive()) return CursorShape::DockGrip;
     if (g_wmResizing)
         return CursorShapeForEdges(uint8_t((g_wmResizeLeft ? 1 : 0) | (g_wmResizeTop ? 2 : 0) |
                                            (g_wmResizeRight ? 4 : 0) | (g_wmResizeBottom ? 8 : 0)));
@@ -3965,7 +3898,7 @@ static CursorShape CompositorCursorShape()
     const ShellView sv = ShellPointerView(mx, my, false), dv = ShellPrimaryView();
     const int32_t sx = int32_t(int64_t(mx) - sv.x), sy = int32_t(int64_t(my) - sv.y);
     const int32_t dockX = int32_t(int64_t(mx) - dv.x), dockY = int32_t(int64_t(my) - dv.y);
-    if (WmDockGripAt(dockX, dockY, dv.w, dv.h)) return CursorShape::ResizeH;
+    if (WmDockGripAt(dockX, dockY, dv.w, dv.h)) return CursorShape::DockGrip;
     if (WmLauncherVisible() || WmTaskbarPopupPointerOwned(sx, sy, sv.w, sv.h) || WmWindowMenuOpen() ||
         ShellTaskbarBand(mx, my) ||
         WmDockPointerOwned(dockX, dockY, dv.w, dv.h))
