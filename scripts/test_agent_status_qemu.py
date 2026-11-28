@@ -8,6 +8,7 @@ import re
 import shutil
 import subprocess
 import sys
+from threading import Event
 import time
 import uuid
 
@@ -182,12 +183,24 @@ def main():
 
         # A local Pause is retained while the v3 command channel is busy.
         move(guest, qmp, width - 54, 28)
+        sent = Event()
+
+        def note_progress(stage, _count):
+            if stage == "request_sent":
+                sent.set()
+
+        def hold_command():
+            with hardware.session_lock(guest.session) as session:
+                return hardware.guest_batch(session, ["inject sleep 3000"], progress=note_progress)[0]
+
         with ThreadPoolExecutor(max_workers=1) as worker:
-            command = worker.submit(guest.call, "hw_command", command="inject sleep 2000")
-            time.sleep(0.35)
+            command = worker.submit(hold_command)
+            assert sent.wait(5), "sleep command was not sent"
+            time.sleep(0.5)
             assert not command.done()
             press(qmp)
-            assert "sleep done" in command.result(timeout=8)["reply"]
+            reply = command.result(timeout=8)
+            assert "sleep done" in reply["reply"], reply
         paused = ask("status")
         assert paused["input"] == "paused" and not paused["pause_acknowledged"], paused
         assert "agent is paused" in guest.call("hw_command", command="inject move 50 50")["reply"]
