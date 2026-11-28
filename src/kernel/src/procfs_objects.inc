@@ -6,7 +6,7 @@ static_assert(NUM_PID_ENTRIES==18,"Update retained proc PID entry indices when c
 // comm and brook_syscalls accept writes; their write ops check the target.
 static constexpr uint32_t PROC_PID_COMM=16,PROC_PID_SYSCALL_COUNTS=17;
 
-enum class ProcObjectKind : uint8_t { Root,Net,Pid,Task,Fds,GlobalFile,NetFile,PidFile,FdLink,Self,ThreadSelf,UserMap,Sys,SysKernel,OverflowId,NsDirectory,NsLink,FdInfoDir,FdInfoFile,SysFs,SysFsInotify,InotifyLimit };
+enum class ProcObjectKind : uint8_t { Root,Net,Pid,Task,Fds,GlobalFile,NetFile,PidFile,FdLink,Self,ThreadSelf,UserMap,Sys,SysKernel,OverflowId,NsDirectory,NsLink,FdInfoDir,FdInfoFile,SysFs,SysFsInotify,InotifyLimit,SysRandom,BootId };
 struct ProcObject {
     VfsObject object;
     VfsObject* parent;
@@ -28,7 +28,7 @@ static uint64_t g_procObjectIdentity=2;
 static const VfsObjectOps* ProcObjectOperations();
 static bool ProcObjectDirectory(ProcObjectKind kind)
 {
-    return kind<=ProcObjectKind::Fds || kind==ProcObjectKind::Sys || kind==ProcObjectKind::SysKernel ||
+    return kind<=ProcObjectKind::Fds || kind==ProcObjectKind::Sys || kind==ProcObjectKind::SysKernel || kind==ProcObjectKind::SysRandom ||
            kind==ProcObjectKind::SysFs || kind==ProcObjectKind::SysFsInotify ||
            kind==ProcObjectKind::NsDirectory || kind==ProcObjectKind::FdInfoDir;
 }
@@ -200,7 +200,10 @@ static int ProcObjectLookup(VfsObject* object,const char* name,VfsObject** out,b
             if(StrEqProc(name,g_procInotifyNames[i]))return ProcObjectMake(ProcObjectKind::InotifyLimit,object,nullptr,i,false,out);
         return -2;
     }
+    if(value->kind==ProcObjectKind::SysRandom)
+        return StrEqProc(name,"boot_id")?ProcObjectMake(ProcObjectKind::BootId,object,nullptr,0,false,out):-2;
     if(value->kind==ProcObjectKind::SysKernel) {
+        if(StrEqProc(name,"random"))return ProcObjectMake(ProcObjectKind::SysRandom,object,nullptr,0,false,out);
         if(StrEqProc(name,"overflowuid") || StrEqProc(name,"overflowgid"))
             return ProcObjectMake(ProcObjectKind::OverflowId,object,nullptr,StrEqProc(name,"overflowgid"),false,out);
         return -2;
@@ -370,6 +373,8 @@ static Vnode* ProcObjectOpen(VfsObject* object,int flags,int* error)
     else if(value->kind==ProcObjectKind::Net)node=MakeProcSysDirectory(ProcNetDirectory);
     else if(value->kind==ProcObjectKind::Sys)node=MakeProcSysDirectory(ProcSysRoot);
     else if(value->kind==ProcObjectKind::SysKernel)node=MakeProcSysDirectory(ProcSysKernel);
+    else if(value->kind==ProcObjectKind::SysRandom)node=MakeProcSysDirectory(ProcSysRandom);
+    else if(value->kind==ProcObjectKind::BootId)node=GenBootId();
     else if(value->kind==ProcObjectKind::SysFs)node=MakeProcSysDirectory(ProcSysFs);
     else if(value->kind==ProcObjectKind::SysFsInotify)node=MakeProcSysDirectory(ProcSysFsInotify);
     else if(value->kind==ProcObjectKind::InotifyLimit)node=GenInotifyLimit(value->index);
@@ -411,6 +416,7 @@ static int ProcObjectDirectoryPath(VfsObject* object,char* out,uint32_t capacity
     else if(value->kind==ProcObjectKind::Net)end=AppendStr(end,"net");
     else if(value->kind==ProcObjectKind::Sys)end=AppendStr(end,"sys");
     else if(value->kind==ProcObjectKind::SysKernel)end=AppendStr(end,"sys/kernel");
+    else if(value->kind==ProcObjectKind::SysRandom)end=AppendStr(end,"sys/kernel/random");
     else if(value->kind==ProcObjectKind::SysFs)end=AppendStr(end,"sys/fs");
     else if(value->kind==ProcObjectKind::SysFsInotify)end=AppendStr(end,"sys/fs/inotify");
     else {
