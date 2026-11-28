@@ -375,6 +375,7 @@ void SyscallTableInit()
     g_syscallTable[SYS_FSYNC]           = sys_fsync;
     g_syscallTable[SYS_FDATASYNC]       = sys_fsync;
     g_syscallTable[SYS_SYNC]            = sys_sync;
+    g_syscallTable[SYS_SYNCFS]          = sys_syncfs;
     g_syscallTable[SYS_PIVOT_ROOT]      = sys_pivot_root;
     g_syscallTable[SYS_MOUNT]           = sys_mount;
     g_syscallTable[SYS_UMOUNT2]         = sys_umount2;

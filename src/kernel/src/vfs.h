@@ -402,6 +402,8 @@ extern "C" void VfsClose(Vnode* vn);
 // Flush one vnode, or all mounted filesystems when vn is nullptr. Return the
 // first error while still attempting the other mounts.
 int VfsSync(Vnode* vn);
+// Flush dirty mapped files and storage for the filesystem pinned by vn.
+int VfsSyncFs(Vnode* vn);
 // Final shutdown sync ignores failures from explicitly RAM-only mount backings.
 int VfsSyncForShutdown();
 

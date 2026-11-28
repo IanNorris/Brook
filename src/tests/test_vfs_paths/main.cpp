@@ -203,7 +203,7 @@ void KRwLockWriteUnlock(KRwLock*){namespaceLock.unlock();}
 extern "C" void SerialPrintf(const char*,...){}
 void SerialPuts(const char*){}
 extern "C" void KernelPanic(const char*,...){std::abort();}
-int FileObjectWritebackAll(bool (*)(const Vnode*)){return 0;}
+int FileObjectWritebackAll(bool (*)(const Vnode*,const void*),const void*){return 0;}
 int FileObjectRead(FileObject*,Vnode*,void*,uint64_t,uint64_t*){assert(false);return -5;}
 int FileObjectReadTagged(FileObject* object,Vnode* vn,void* out,uint64_t bytes,uint64_t* offset,UsbReadSource) {
     return FileObjectRead(object,vn,out,bytes,offset);
@@ -1316,6 +1316,19 @@ int main(){
     auto* sameBacking=g_rootMount->backing;assert(sameBacking->references==2);
     const auto syncBeforeAlias=syncCalls[6];assert(!VfsSync(nullptr));
     assert(syncCalls[6]==syncBeforeAlias+1);
+    assert(VfsMount("/sync-peer","objects",7));
+    auto* syncAlias = VfsOpen("/same", VFS_O_READ);
+    assert(syncAlias);
+    const auto selectedCalls = syncCalls[6], peerCalls = syncCalls[7];
+    syncError[7] = -28;
+    assert(!VfsSyncFs(syncAlias));
+    assert(syncCalls[6] == selectedCalls + 1 && syncCalls[7] == peerCalls);
+    syncError[6] = -5;
+    assert(VfsSyncFs(syncAlias) == -5);
+    assert(syncCalls[6] == selectedCalls + 2 && syncCalls[7] == peerCalls);
+    syncError[6] = syncError[7] = 0;
+    VfsClose(syncAlias);
+    assert(VfsUnmount("/sync-peer"));
     g_vfsUnmountViewTest=checkUnmountView;
     assert(VfsUnmount("/same") && sameBacking->references==1 && unmountViewChecks==2);
     g_vfsUnmountViewTest=nullptr;

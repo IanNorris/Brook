@@ -1555,10 +1555,39 @@ int VfsSetTimesPath(const char* path, const VnodeTime* times, bool nofollow)
 // that link vfs.cpp alone keep this no-op.
 __attribute__((weak)) void VfsSyncFailureLog(int, uint8_t, const void*, int, bool) {}
 
-static bool PersistentVnode(const Vnode* vn)
+static bool PersistentVnode(const Vnode* vn, const void*)
 {
     const auto* mount=static_cast<const MountEntry*>(vn->mountOwner);
     return !mount || !mount->backing->volatileBacking;
+}
+
+static int SyncBacking(const MountBacking* backing, bool ignoreError)
+{
+    if (!backing->fsOps->sync) return 0;
+    const int error = backing->fsOps->sync(backing->mountPriv);
+    if (!error) return 0;
+    VfsSyncFailureLog(1, backing->pdrv, reinterpret_cast<const void*>(backing->fsOps->sync), error, ignoreError);
+    return error < 0 ? error : -5;
+}
+
+int VfsSyncFs(Vnode* vn)
+{
+    if (!vn) return -9; // EBADF
+    if (VfsSystemVnodeDenied(vn)) return -13;
+    const auto* mount = static_cast<const MountEntry*>(vn->mountOwner);
+    if (!mount) return 0;
+
+    // The held vnode pins this backing even after a lazy unmount. Include all
+    // writable mappings of the same backing, including those through aliases.
+    const auto* backing = mount->backing;
+    const int writeback = FileObjectWritebackAll([](const Vnode* file, const void* selected) {
+        const auto* attachment = static_cast<const MountEntry*>(file->mountOwner);
+        return attachment && attachment->backing == selected;
+    }, backing);
+    if (writeback) VfsSyncFailureLog(0, backing->pdrv, nullptr, writeback, false);
+    FileMutationGuard mutation;
+    const int flush = SyncBacking(backing, false);
+    return writeback ? writeback : flush;
 }
 
 static int SyncAll(bool shutdown)
@@ -1574,11 +1603,8 @@ static int SyncAll(bool shutdown)
     for(auto* backing=g_backings;backing;) {
         auto* next=backing->next;
         const bool ignoreError=shutdown && backing->volatileBacking;
-        if(backing->fsOps->sync) {
-            int error=backing->fsOps->sync(backing->mountPriv);
-            if(error)VfsSyncFailureLog(1,backing->pdrv,reinterpret_cast<const void*>(backing->fsOps->sync),error,ignoreError);
-            if(!result && error && !ignoreError)result=error<0?error:-5;
-        }
+        const int flush = SyncBacking(backing, ignoreError);
+        if (!result && flush && !ignoreError) result = flush;
         if(!backing->references) {
             int error=VfsBackingUnmountLocked(backing);
             if(error)VfsSyncFailureLog(2,backing->pdrv,nullptr,error,ignoreError);
