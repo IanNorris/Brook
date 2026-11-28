@@ -22,7 +22,10 @@ static constexpr uint32_t InotifyAccess = 0x1, InotifyModify = 0x2, InotifyAttri
     InotifyOneShot = 0x80000000;
 static constexpr uint32_t InotifyAllEvents = 0xfff;
 // Bits inotify_add_watch accepts (Linux ALL_INOTIFY_BITS plus the flags).
-static constexpr uint32_t InotifyWatchBits = InotifyAllEvents | InotifyOnlyDir | InotifyDontFollow |
+// Linux's ALL_INOTIFY_BITS also contains the output-only IN_UNMOUNT, IN_Q_OVERFLOW,
+// IN_IGNORED and IN_ISDIR; GLib passes IN_UNMOUNT (mask 0x1002fce), so accept and ignore them.
+static constexpr uint32_t InotifyWatchBits = InotifyAllEvents | InotifyUnmount | InotifyQueueOverflow |
+    InotifyIgnored | InotifyIsDir | InotifyOnlyDir | InotifyDontFollow |
     InotifyExclUnlink | InotifyMaskCreate | InotifyMaskAdd | InotifyOneShot;
 // Reported regardless of the watch mask.
 static constexpr uint32_t InotifyAlwaysReported = InotifyUnmount | InotifyQueueOverflow | InotifyIgnored;
@@ -98,7 +101,7 @@ public:
     // Returns the watch descriptor, or -errno.
     int addWatch(InotifyInstance* owner, const InotifyKey& key, uint32_t mask) {
         if (!key.valid()) return -22;
-        if ((mask & ~InotifyWatchBits) || !(mask & InotifyAllEvents)) return -22;
+        if ((mask & ~InotifyWatchBits) || !(mask & InotifyWatchBits)) return -22;
         if ((mask & InotifyMaskAdd) && (mask & InotifyMaskCreate)) return -22;
         const uint32_t stored = mask & (InotifyAllEvents | InotifyExclUnlink | InotifyOneShot);
         for (auto* w = buckets[key.hash() % Buckets]; w; w = w->nextHash) {

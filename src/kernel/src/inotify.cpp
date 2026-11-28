@@ -228,7 +228,7 @@ int64_t sys_inotify_add_watch(uint64_t fdVal, uint64_t pathAddr, uint64_t maskVa
     Process* proc = ProcessCurrent();
     if (!proc) return -ENOSYS;
     const uint32_t mask = static_cast<uint32_t>(maskVal);
-    if ((mask & ~InotifyWatchBits) || !(mask & InotifyAllEvents) ||
+    if ((mask & ~InotifyWatchBits) || !(mask & InotifyWatchBits) ||
         ((mask & InotifyMaskAdd) && (mask & InotifyMaskCreate))) return -EINVAL;
     KernelOperationGuard operation(proc);
     FdRef ref(proc, static_cast<int>(fdVal));

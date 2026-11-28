@@ -179,6 +179,16 @@ int main()
     registry.releaseInstance(&b);
     assert(!registry.totalWatches && !registry.mayWatch(dir) && !registry.mayWatch(k1));
     assert(g_live.empty());
+    // GLib's GFileMonitor mask includes the output-only IN_UNMOUNT (0x1002fce); Linux accepts it.
+    {
+        InotifyRegistry glib;
+        InotifyInstance g;
+        g.uid = 1000;
+        assert(!glib.acquireInstance(1000));
+        assert(glib.addWatch(&g, dir, 0x1002fce) > 0);
+        assert(glib.addWatch(&g, dir, IN_UNMOUNT) > 0);   // output-only bit alone is accepted too
+        glib.releaseInstance(&g);
+    }
     puts("inotify core checks passed");
     return 0;
 }
