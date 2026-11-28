@@ -148,9 +148,9 @@ if [ -n "${BROOK_HARDWARE_PAYLOAD_ID:-}" ]; then
     fi
     printf '%s\n' "${BROOK_HARDWARE_PAYLOAD_ID}" | mcopy -i "${INITRD_IMG}.tmp" - "::ETC/hardware-payload-id"
 fi
-# Resolver configuration must be a real retained file: container runtimes use
-# O_PATH and bind mounts, which cannot retain syscall-only synthetic contents.
-# The kernel replaces this RAM-backed seed after DHCP/static configuration.
+# Container runtimes bind the host resolver files using retained paths.
+# The kernel replaces the RAM-backed resolv.conf seed after network setup.
+printf '127.0.0.1 localhost brook\n' | mcopy -i "${INITRD_IMG}.tmp" - "::ETC/HOSTS"
 printf 'nameserver 10.0.2.3\noptions single-request no-aaaa\n' | \
     mcopy -i "${INITRD_IMG}.tmp" - "::ETC/RESOLV.CONF"
 echo "0123456789abcdef0123456789abcdef" | \
