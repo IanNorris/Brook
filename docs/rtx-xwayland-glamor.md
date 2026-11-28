@@ -72,3 +72,23 @@ currently fails because Brook’s virtio PRIME path refuses cross-context
 imports of Venus host blobs. The restriction protects resource and fence
 lifetime. Passing the graphics gate requires a separately verified sharing
 path or a guest backend that can deliver supported DMA-BUFs.
+
+## Comparing Present completion on software and DRI3
+
+Keep the same boot and Xwayland profile for the software ICD A/B. Point the
+game's ICD override at the corresponding manifest, keep
+`MESA_VK_WSI_DEBUG=sw,noshm`, and run
+`vulkan-wsi-probe --present-wait` before starting GK2. That mode uses
+PutImage directly, so X Present events are absent by design. A successful
+geometry reply after the draw can retire its Vulkan present ID. The GK2
+thread capture identifies a wait in its WSI thread. It does not identify a
+call to `vkWaitForPresentKHR`.
+
+Then run the same probe without `MESA_VK_WSI_DEBUG` on the glamor
+profile. Check DRI3/Present, pixel readback, present IDs across reuse, and
+the waylandd DMA-BUF admission log. On BG3 record presents per second and
+the WSI queue's poll/writev counters at the same resolution. A DRI3
+extension listing by itself only demonstrates startup.
+
+See the [Mesa software Present candidate](../tools/mesa-venus-brook-pkg/README.md)
+for the isolated NVK build and probe details.

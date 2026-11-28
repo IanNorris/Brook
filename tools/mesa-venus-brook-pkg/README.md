@@ -1,40 +1,41 @@
-# Isolated Venus software X11 presentation candidate
+# Mesa X11 software Present candidate
 
-Build with `nix-build tools/mesa-venus-brook-pkg --no-out-link --cores 4`.
-This uses the repository's Mesa pin with VirGL/Venus drivers. It does not
-replace the host driver, default desktop profile or guest launcher.
+Build the isolated Venus package with
+`nix-build tools/mesa-venus-brook-pkg --no-out-link --cores 4`.
+It uses the repository's Mesa pin and does not replace the default driver.
+Pass `--arg lavapipe true` for the local software pixel control.
 
-The patch addresses the software X11 PutImage path used with
-`MESA_VK_WSI_DEBUG=sw,noshm`. Venus still renders on the host GPU. PutImage has
-no X Present completion event, so the unpatched path never advances its
-present ID. A client waiting indefinitely for that ID can stall despite
-correct displayed pixels.
+The software X11 WSI path selected by `MESA_VK_WSI_DEBUG=sw,noshm`
+sends PutImage requests directly to the window. It does not submit an X
+Present request. Mesa 26.0.6 returns the image to the acquire queue without
+advancing its Vulkan present ID, so a client waiting for that ID can stall
+while the image itself is already visible.
 
-Checked PutImage requests establish post-draw server processing and detect
-request errors. Connection errors remain surface loss. Only successful
-processing advances the ID under the existing progress mutex, before returning
-the image for reuse. No kernel import/type/fence guard is bypassed.
+The patch batches checked draws with one following GetGeometry reply. The
+reply orders server processing after the last draw and the checked cookies
+retain any draw errors. Successful frames advance the ID before returning
+the image for reuse. DRI3 and software pixmap Present still use their own
+CompleteNotify and IdleNotify paths. The wait path also returns Vulkan's
+timeout result for a timed-out condition variable.
 
-The patch also compares the condition helper's result with `thrd_timedout`,
-rather than errno ETIMEDOUT, to preserve Vulkan's timeout result.
+For RTX, build the corresponding NVK ICD and substitute its manifest in
+the existing test launch. The packaging option `--arg largeVa false`
+isolates the software Present change from the separate large-VA trial.
 
-The conservative checks add an X roundtrip per draw request. The damaged-region
-path can issue one request per row; this is a correctness candidate, not a
-performance acceptance claim. A later optimization must retain error detection,
-post-draw ordering, monotone completion and image-lifetime safety.
+```sh
+nix-build tools/mesa-nvk-pages-pkg --arg largeVa false -o build/nvk-present
+```
 
-Build `tools/vulkan-probe-pkg` and run its `vulkan-wsi-probe` using the candidate's
-`share/vulkan/icd.d/virtio_icd.x86_64.json` in `VK_DRIVER_FILES`:
+Use `tools/vulkan-probe-pkg` to test the exact ICD. Run
+`vulkan-wsi-probe --present-wait` on X11, first with the forced software
+path and then through DRI3 without `MESA_VK_WSI_DEBUG`. It checks eight
+different IDs through image reuse and tests finite and zero-time waits.
+`--present-wait-lost-window` destroys the X window before the first
+present and checks the resulting error. Keep an external process deadline.
+Lavapipe 26.0.6 supports the pixel control and does not advertise
+`VK_KHR_present_wait` by default.
 
-- No arguments: four exact XGetImage color readbacks.
-- `--present-wait`: eight readbacks with distinct IDs across image reuse,
-  finite completion waits and zero-time waits after completion.
-- `--present-wait-lost-window`: destroy the window before presentation and
-  require surface-lost/out-of-date rather than false successful completion.
-- `--large`: 120 full-HD frames with present-ID completion and exact pixels,
-  reporting guest monotonic per-frame durations. This serializes GPU idle,
-  X11 readback and present waits; it is not a game FPS benchmark.
-
-Keep an external observer/deadline. Probe success does not establish game
-rendering, audio or clean-exit acceptance. See the
-checkpoint.
+Run `scripts/test_xwayland_present_qemu.py --help` for the separate
+Xwayland software-pixmap protocol probe. The probe waits on libxcb's
+special-event queue and also exercises poll, verifies CompleteNotify and
+IdleNotify serials and pixmaps, and resubmits a released pixmap.
