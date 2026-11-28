@@ -8,6 +8,7 @@
 #include <stdint.h>
 #include "nv_gsp_m3.h"
 #include "nv_gsp_bar1.h"
+#include "nv_vram_layout.h"
 #include "../nv_ce_present_api.h"
 
 namespace brook::nvgsp {
@@ -163,11 +164,9 @@ template<class VramIo> struct GlassPtIo {
 
 template<class Bus, class VramIo>
 bool CeMapGlass(Bus& bus, const ChipOps& c, VramIo& vram, CePresent& cp, uint64_t pa, uint64_t extent) {
-    constexpr uint64_t page = 1ull << 21;
-    // NVK video memory is entirely outside the low scanout and channel arenas.
-    const uint64_t limit = cp.in.si.usable_hi & ~(page - 1);
-    if (pa < 0x140000000ull || pa >= limit || pa >= kCeGlassMaxPa || !extent ||
-        extent > limit - pa || extent > kCeGlassMaxPa - pa) return false;
+    // NvGlassPresent pins the exact linear BO. Validate the whole rounded
+    // CE mapping independently, including any padding outside the BO.
+    if (!GlassVramMappingIsClient(cp.in.si, pa, extent, kCeGlassMaxPa)) return false;
     const uint32_t first = uint32_t(pa >> 21), last = uint32_t((pa + extent - 1) >> 21);
     bool missing = false;
     for (uint32_t i = first; i <= last; ++i) missing |= !(cp.glass_mapped[i / 64] >> (i % 64) & 1);

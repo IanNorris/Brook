@@ -34,6 +34,7 @@
 #include "nv_gsp/nv_gsp_m4.h"
 #include "nv_gsp/nv_vm_pages.h"
 #include "nv_gsp/nv_mmu_invalidate.h"
+#include "nv_gsp/nv_vram_layout.h"
 #include "nv_gsp/nak_m4_kernel.h"
 #include "nv_disp_live.h"
 #include "stall_watch.h"
@@ -621,6 +622,7 @@ struct {
     uint64_t faults, hits, retargets, revocations, busy, quarantined;
 } g_apertureStats{};
 bool g_dynamicBar1 = false;
+constexpr uint64_t kApertureHeapBytes = 1ull << 30;
 uint64_t EnableVisibleBar1();
 uint8_t g_nvdPageShift = 12;
 bool g_nvdPageExperiment = false;
@@ -796,6 +798,12 @@ uint64_t g_bar1Phys = 0;
 StaticInfo g_static;
 uint8_t g_staticRaw[kStaticInfoBytes];
 bool g_staticValid = false;
+nvdrm::VramHeap g_heap;
+IrqSpinLock g_heapLock{};
+VramLayout g_vramLayout;
+bool g_vramLayoutReady = false;
+uint64_t g_userVramBytes = 0;
+uint64_t g_nvdGartBytes = 0;
 Bar1Map g_bar1;
 constexpr uint64_t kBar1Bytes = nvbar1::kApertureBytes;   // TU104 BAR1 without ReBAR (design §3.3); checked against the boot map
 void StaticJson(Out& o, const StaticInfo& s) {
@@ -848,10 +856,10 @@ bool Bar1Read(uint64_t off, uint32_t* v) {
     *v = reinterpret_cast<volatile uint32_t*>(g_bar1ProbeVa.raw() + (off & 0xfff))[0];
     return true;
 }
-// BAR1 page-table pages (27 Nov fix): VRAM from a client FB arena [0x10ff00000, 0x110000000) that
+// BAR1 page-table pages (27 Nov fix): VRAM from a reserved client FB arena that
 // GSP-RM's static info marks client-usable (checked in Bar1MapLocked), below the GR arena; the
 // old sysmem tree stays selectable with /etc/nv-gsp-bar1-sysmem-tables for A/B.
-constexpr uint64_t kBar1PtLo = 0x10ff00000ull, kBar1PtHi = 0x110000000ull;
+constexpr uint64_t kBar1PtLo = kBar1Tables.lo, kBar1PtHi = kBar1Tables.hi;
 struct Bar1PageAlloc {
     bool vram = true;
     uint64_t next = kBar1PtLo;
@@ -962,7 +970,17 @@ void P4(bool keepDisplay) {
               prepare, arm, wait, g_rmSync);
     g_bus.rec = false;
     g_rmRunning = r.init_done;
-    if (r.static_ok) { g_static = r.si; memcpy(g_staticRaw, r.static_raw, kStaticInfoBytes); g_staticValid = true; }
+    if (r.static_ok) {
+        g_static = r.si;
+        memcpy(g_staticRaw, r.static_raw, kStaticInfoBytes);
+        g_staticValid = true;
+        g_vramLayoutReady = BuildVramLayout(g_static, g_heap, g_vramLayout);
+        KPrintf("nv-drm: RM VRAM layout %s, client %lu MiB, fixed exclusions %lu MiB, engine arenas %lu MiB\n",
+                g_vramLayoutReady ? "ready" : "refused",
+                (unsigned long)(g_vramLayout.rm_client_bytes >> 20),
+                (unsigned long)(g_vramLayout.fixed_client_bytes >> 20),
+                (unsigned long)((kGrArenaBytes + kCeArenaBytes) >> 20));
+    }
     bool mapped = false;
     // 27 Nov split: keep-display boot without patching RM's BAR1 page directory (/etc/nv-gsp-no-bar1-identity)
     if (lock && r.init_done && r.si.ok && PathExists("/etc/nv-gsp-no-bar1-identity"))
@@ -1048,6 +1066,8 @@ void Bar1Verb(int mode, uint8_t shift) {
 
 // ------------------------------------------------------------------ P5 (M2)
 bool g_p5Done = false;
+uint64_t g_m3Scratch = 0;
+M3Buf g_m3Staging[2];
 CePresent g_cePresentState;   // `ce-present on`: the kept CE channel
 const char* Find(const char* h, const char* n) {
     for (; *h; ++h) { uint32_t i = 0; while (n[i] && h[i] == n[i]) ++i; if (!n[i]) return h; }
@@ -1079,9 +1099,25 @@ void P5(uint32_t chid, bool dev, bool m3 = false) {
     if (!c || !g_rmRunning || !g_staticValid) { o.ks("refused", "GSP-RM is not running this boot"); o.send(); return; }
     if (g_p5Done) { o.ks("refused", "already ran this boot (done, or objects left behind)"); o.send(); return; }
     if (g_cePresentState.k.kept) { o.ks("refused", "ce-present holds the M2 handles (ce-present off first)"); o.send(); return; }
+    M3Plan pl; M3Result m3r;
+    if (m3) {
+        const uint64_t surf = uint64_t(pl.width) * pl.bpp * pl.height;
+        // Pin both surfaces for the boot because a timed-out CE can still
+        // have them mapped. Retry before submit reuses the same buffers.
+        const auto irq = IrqSpinLockAcquire(&g_heapLock);
+        const bool reserved = g_vramLayoutReady && surf <= kM3SurfaceBytes &&
+            (g_m3Scratch || g_heap.AllocHigh(2 * kM3SurfaceBytes, kArenaAlignment, &g_m3Scratch));
+        IrqSpinLockRelease(&g_heapLock, irq);
+        if (!reserved) { o.ks("refused", "no M3 VRAM"); o.send(); return; }
+        for (auto& buf : g_m3Staging) {
+            if (!buf.cpu && !M3Sys(surf, &buf)) { o.ks("refused", "no M3 sysmem"); o.send(); return; }
+        }
+        pl.s = g_m3Staging[0]; pl.r = g_m3Staging[1];
+        pl.v1 = g_m3Scratch; pl.v2 = pl.v1 + kM3SurfaceBytes;
+    }
     M2Inputs in;
     in.si = g_static;
-    in.vram_lo = 0x100000000ull; in.vram_hi = in.vram_lo + (1u << 20);   // 4 GiB: far from the display buffers (< 256 MiB)
+    in.vram_lo = kP5Arena.lo; in.vram_hi = kP5Arena.hi;
     in.chid = chid; in.parent_device = dev;
     auto sys = [](M2Sys* m) { DmaRegion d; if (!RmAlloc(0x1000, &d)) return false; m->cpu = d.cpu; m->bus = d.bus; m->bytes = d.bytes; return true; };
     if (!sys(&in.gpfifo) || !sys(&in.push) || !sys(&in.sem)) { o.ks("refused", "no sysmem"); o.send(); return; }
@@ -1097,15 +1133,6 @@ void P5(uint32_t chid, bool dev, bool m3 = false) {
     auto fence = [&] { FlushRange(in.sem.cpu, 64); g_bus.udelay(5); return NowUs() < fenceEnd; };
     struct SubmitSync { M2Inputs& in; void operator()() {
         FlushRange(in.gpfifo.cpu, 0x1000); FlushRange(in.push.cpu, 0x1000); FlushRange(in.sem.cpu, 0x1000); } } ss{in};
-    M3Plan pl; M3Result m3r;
-    if (m3) {
-        const uint64_t surf = uint64_t(pl.width) * pl.bpp * pl.height;
-        pl.v1 = 0x101000000ull; pl.v2 = 0x104000000ull;                   // 4 GiB + 16 / + 64 MiB, client FB
-        if (!M3Sys(surf, &pl.s) || !M3Sys(surf, &pl.r)) { SpinLockRelease(lock); o.ks("refused", "no M3 sysmem"); o.send(); return; }
-        if (!VramRangeIsClient(g_static, pl.v1, pl.v1 + 0x2000000) || !VramRangeIsClient(g_static, pl.v2, pl.v2 + 0x2000000)) {
-            SpinLockRelease(lock); o.ks("refused", "M3 VRAM not in a client FB region"); o.send(); return;
-        }
-    }
     auto flush = [](uint8_t* p, uint64_t n) { FlushRange(p, uint32_t(n)); };
     M3Extra<decltype(flush)> ex{pl, m3r, flush};
     KPrintf("nv-gsp: P5 (M2 objects, NOP + semaphore%s) starting\n", m3 ? ", M3 copy engine" : "");
@@ -1232,11 +1259,12 @@ void CePresentVerb(int mode) {   // 1 on, 2 off, 0 status
     if (mode == 1) {
         if (!c || !g_rmRunning || !g_staticValid) { o.ks("refused", "GSP-RM is not running this boot"); o.send(); return; }
         if (!g_bar1Mapped) { o.ks("refused", "BAR1 is not identity-mapped (p4 keep-display)"); o.send(); return; }
+        if (!g_vramLayoutReady) { o.ks("refused", "no validated CE VRAM arena"); o.send(); return; }
         if (g_cePresentState.k.kept || g_cePresentState.broken) { o.ks("refused", "already on, or failed this boot"); o.send(); return; }
         CePresent& cp = g_cePresentState;
         cp.in = M2Inputs{};
         cp.in.keep = &cp.k; cp.in.si = g_static; cp.in.chid = kM2Chid;
-        cp.in.vram_lo = 0x108000000ull; cp.in.vram_hi = cp.in.vram_lo + (8u << 20);
+        cp.in.vram_lo = g_vramLayout.ce.lo; cp.in.vram_hi = g_vramLayout.ce.hi;
         auto sys = [](M2Sys* m) { DmaRegion d; if (!RmAlloc(0x1000, &d)) return false; m->cpu = d.cpu; m->bus = d.bus; m->bytes = d.bytes; return true; };
         if (!sys(&cp.in.gpfifo) || !sys(&cp.in.push) || !sys(&cp.in.sem)) { o.ks("refused", "no sysmem"); o.send(); return; }
         SpinLock* lock = NvAuxSharedLock();
@@ -1509,13 +1537,15 @@ void AutostartRun(bool display) {
     if (g_rmRunning) {
         g_rmEventHook = RuntimeEvent;
         EventThreadStart();
+    }
+    if (g_rmRunning && g_vramLayoutReady) {
         // M5.1: publish the device for renderD130 (Mesa NVK). Classes: what nouveau lists for a
         // TU104 channel (3D, compute, copy, 2D, inline-to-memory). GPC/TPC: RTX 2080 (6 / 46);
         // TODO read them from RM (GR info) once a safe control is chosen.
         nvdrm::DeviceInfo d;
         const uint32_t boot0 = g_bus.rd32(0);
         d.chipset = uint16_t((boot0 >> 20) & 0x1ff); d.revision = uint8_t(boot0 & 0xff); d.pci_device = 0x1e87;
-        d.vram_bytes = g_static.fb_length; d.vram_user = g_static.usable_hi > g_static.usable_lo ? g_static.usable_hi - g_static.usable_lo : 0;
+        d.vram_bytes = g_static.fb_length;
         // GR geometry from RM, as nouveau r570 does (GPU_GET_FERMI_GPC_INFO / _TPC_INFO on the internal
         // subdevice): GRAPH_UNITS = gpcs | tpcs << 8. 27 Nov: we hard-coded 46 "TPCs"; the RTX 2080 has
         // 46 SMs = 23 TPCs, and NVK sizes SLM and per-TPC state from this.
@@ -1572,6 +1602,16 @@ void AutostartRun(bool display) {
         }
         d.vm_max_page_shift = g_nvdPageShift;
         d.tu102_page_experiment = g_nvdPageExperiment;
+        // NVK's ordinary VRAM heap excludes the separate BAR-backed type.
+        const auto irq = IrqSpinLockAcquire(&g_heapLock);
+        g_userVramBytes = g_heap.Total() - kCeArenaBytes - kGrArenaBytes -
+                          (g_dynamicBar1 ? kApertureHeapBytes : 0);
+        d.vram_user = g_userVramBytes;
+        const auto largest = g_heap.LargestFree();
+        IrqSpinLockRelease(&g_heapLock, irq);
+        KPrintf("nv-drm: VRAM heap %lu MiB general / %lu MiB BAR, largest ordinary extent %lu MiB\n",
+                (unsigned long)(d.vram_user >> 20), (unsigned long)(d.bar1_bytes >> 20),
+                (unsigned long)(largest >> 20));
         NvDrmPublish(d, &g_nvdBackend);
     }
     KPrintf("nv-gsp: autostart %s (p4 %lu us, ce %lu us)\n", g_autostart.status, (unsigned long)g_autostart.p4_us,
@@ -1588,7 +1628,7 @@ void AutostartRun(bool display) {
 namespace {
 // ------------------------------------------------------------------ M4: GR
 // `gr golden` (once per boot, after p4): context-buffer info, the golden context (TURING_A on
-// an RM-managed-VAS channel), the TU10x scrubber. VRAM from [4 GiB + 256 MiB, +512 MiB).
+// an RM-managed-VAS channel), the TU10x scrubber. VRAM from the reserved GR arena.
 GrState g_gr; GrResult g_grLast; bool g_grTried = false;
 uint32_t GrStopLive() {
     if (!g_gr.up || !g_rmRunning || !g_rm) return 0;
@@ -1880,6 +1920,7 @@ void GrVerb(int mode) {   // 1 golden, 2 off, 0 status
     if (mode == 1) {
         if (!c || !g_rmRunning || !g_staticValid) { o.ks("refused", "GSP-RM is not running this boot"); o.send(); return; }
         if (g_grTried) { o.ks("refused", "gr golden already ran this boot"); o.send(); return; }
+        if (!g_vramLayoutReady) { o.ks("refused", "no validated GR VRAM arena"); o.send(); return; }
         g_grTried = true;
         SpinLock* lock = NvAuxSharedLock();
         SpinLockAcquire(lock);
@@ -1891,7 +1932,7 @@ void GrVerb(int mode) {   // 1 golden, 2 off, 0 status
         auto sysalloc = [](uint32_t bytes, M2Sys* m) { return MthdbufAlloc(bytes, m); };   // golden/scrubber method buffers
         const uint64_t t0 = NowUs();
         KPrintf("nv-gsp: GR golden context + scrubber starting\n");
-        g_grLast = RunGrGolden(g_bus, *c, vio, api, g_static, 0x110000000ull, 0x130000000ull, sysalloc, g_gr);
+        g_grLast = RunGrGolden(g_bus, *c, vio, api, g_static, g_vramLayout.gr.lo, g_vramLayout.gr.hi, sysalloc, g_gr);
         const uint64_t us = NowUs() - t0;
         pr.Restore();
         SpinLockRelease(lock);
@@ -1993,7 +2034,6 @@ constexpr uint32_t kMaxVas = 16, kMaxChans = 32, kChidFirst = 8, kChidCount = 56
 constexpr uint32_t kClientBase = 0xc1d20000;            // + vas * 0x400
 constexpr uint64_t kCtxVa = 0x0000008000000000ull;      // kernel-managed (NVK keeps [1<<39, 1<<40) for us)
 constexpr uint64_t kRingVa = 0x0000009000000000ull;     // per channel: gpfifo, kernel push, semaphore
-constexpr uint64_t kHeapLo = 0x140000000ull;            // above CE (0x108..) and GR (0x110..0x130) arenas
 struct Vas {
     bool used = false;
     bool needs_membar = false;
@@ -2012,16 +2052,15 @@ Vas g_vas[kMaxVas];
 Chan g_chan[kMaxChans];
 nvdrm::SlotTable<kMaxVas> g_vasSlots;    // slot ownership (create/destroy race, nv_drm_slots.h)
 nvdrm::SlotTable<kMaxChans> g_chanSlots;
+uint64_t g_vasSlotFailures = 0;
 volatile bool g_dead[kChidFirst + kChidCount];
 uint32_t g_grce = 0;                  // GR runlist copy engine (RM engine type), from the device info table
 volatile bool g_minObjects = false;   // `nv-gsp drm minobj on`: only TURING_A + COMPUTE_A on channels (Xid 62 A/B)
-nvdrm::VramHeap g_heap;
-bool g_heapInit = false;
 // GR arena reuse (nv_vram_recycle.h): owner ids 1..kMaxVas for a VAS (its GMMU tables),
 // kChanOwner + slot for a channel (instance block, USERD, context buffers). Set only inside an
 // NvdWithRm body (under the nv-aux lock) by Own; golden/scrubber allocations stay untracked.
 constexpr uint8_t kChanOwner = 32;
-nvdrm::PageOwners<uint32_t((0x130000000ull - 0x110000000ull) / 0x1000)> g_owners;
+nvdrm::PageOwners<uint32_t(kGrArenaBytes / 0x1000)> g_owners;
 uint8_t g_ownPt = 0, g_ownObj = 0;
 struct Own { Own(uint32_t pt, uint32_t obj) { g_ownPt = uint8_t(pt); g_ownObj = uint8_t(obj); } ~Own() { g_ownPt = g_ownObj = 0; } };
 const VramArenaHooks g_arenaHooks{nullptr,
@@ -2045,7 +2084,7 @@ void NvdPageStats() {
 
 template <class F> bool NvdWithRm(const char* what, F f) {
     const ChipOps* c = ChipForBoot0(g_bus.rd32(0));
-    if (!c || !g_rmRunning || g_finiDone) return false;
+    if (!c || !g_rmRunning || g_finiDone || !g_vramLayoutReady) return false;
     SpinLock* lock = NvAuxSharedLock();
     SpinLockAcquire(lock);
     Pramin<Bar0Bus> pr(g_bus, *c); PraminIo vio{pr};
@@ -2058,7 +2097,7 @@ template <class F> bool NvdWithRm(const char* what, F f) {
     if (!g_gr.up) {   // first use: golden context + scrubber (as `gr golden`), which also sets the GR arena
         auto sysalloc = [](uint32_t bytes, M2Sys* m) { return MthdbufAlloc(bytes, m); };   // golden/scrubber method buffers
         g_grTried = true;
-        g_grLast = RunGrGolden(g_bus, *c, vio, api, g_static, 0x110000000ull, 0x130000000ull, sysalloc, g_gr);
+        g_grLast = RunGrGolden(g_bus, *c, vio, api, g_static, g_vramLayout.gr.lo, g_vramLayout.gr.hi, sysalloc, g_gr);
         ok = g_gr.up;
         if (!ok) KPrintf("nv-drm: GR golden failed: %s at %s\n", g_grLast.status, g_grLast.stage);
     }
@@ -2114,7 +2153,6 @@ struct VisibleBo {
     MappingBacking* life;
 };
 VisibleBo* g_visibleBos[nvbar1::kBytes / nvdrm::VramHeap::kGranule]{};
-constexpr uint64_t kApertureHeapBytes = 1ull << 30;
 VisibleBo* g_apertureBos[kApertureHeapBytes / nvbar1::kSlotBytes]{};
 using VisibleSlots = nvbar1::ApertureSlots<nvbar1::kBytes / nvbar1::kSlotBytes - 1>;
 VisibleSlots g_apertureSlots;
@@ -2351,15 +2389,16 @@ uint64_t EnableVisibleBar1() {
             proven = proven && DispPraminRd(nvbar1::kPoolEnd) == old;
         }
         if (proven) {
-            const uint64_t begin = nvd::kHeapLo;
-            const uint64_t end = begin + kApertureHeapBytes;
-            g_dynamicBar1 = requestedAperture && !nvd::g_heapInit &&
-                g_apertureTableEnd > kBar1PtLo && g_static.usable_hi > end &&
-                VramRangeIsClient(g_static, begin, end) &&
-                g_apertureSlots.Initialize(nvbar1::kBytes / nvbar1::kSlotBytes - 1);
+            uint64_t begin = 0;
+            if (requestedAperture && g_apertureTableEnd > kBar1PtLo &&
+                g_apertureSlots.Initialize(nvbar1::kBytes / nvbar1::kSlotBytes - 1)) {
+                const auto irq = IrqSpinLockAcquire(&g_heapLock);
+                g_dynamicBar1 = g_heap.AllocHigh(kApertureHeapBytes, kArenaAlignment, &begin);
+                IrqSpinLockRelease(&g_heapLock, irq);
+            }
             if (g_dynamicBar1) KMutexInit(&g_apertureLock);
             g_visibleHeap.Init(g_dynamicBar1 ? begin : nvbar1::kPoolBegin,
-                               g_dynamicBar1 ? end : nvbar1::kPoolEnd);
+                               g_dynamicBar1 ? begin + kApertureHeapBytes : nvbar1::kPoolEnd);
             __atomic_store_n(&g_visibleBar1, g_bar1Phys, __ATOMIC_RELEASE);
         }
     }
@@ -2481,17 +2520,20 @@ bool NvdVramAllocVisible(void*, uint64_t bytes, uint64_t align, uint64_t* pa) {
 }
 
 bool NvdVramAlloc(void*, uint64_t bytes, uint64_t align, uint64_t* pa) {
-    if (!nvd::g_heapInit) {
-        const uint64_t begin = g_dynamicBar1 ? nvd::kHeapLo + kApertureHeapBytes : nvd::kHeapLo;
-        if (g_static.usable_hi <= begin) return false;
-        nvd::g_heap.Init(begin, g_static.usable_hi); nvd::g_heapInit = true;
-        KPrintf("nv-drm: VRAM heap %lx..%lx (%lu MiB)\n", (unsigned long)begin, (unsigned long)g_static.usable_hi,
-                (unsigned long)((g_static.usable_hi - begin) >> 20));
-    }
-    return nvd::g_heap.Alloc(bytes, align, pa);
+    const auto irq = IrqSpinLockAcquire(&g_heapLock);
+    const bool allocated = g_vramLayoutReady && g_heap.Alloc(bytes, align, pa);
+    IrqSpinLockRelease(&g_heapLock, irq);
+    return allocated;
 }
 void NvdVramFree(void*, uint64_t pa, uint64_t bytes) {
-    if (!VisibleSlot(pa)) { (void)nvd::g_heap.Release(pa, bytes); return; }
+    if (!VisibleSlot(pa)) {
+        const auto irq = IrqSpinLockAcquire(&g_heapLock);
+        const bool released = g_heap.Release(pa, bytes);
+        IrqSpinLockRelease(&g_heapLock, irq);
+        if (!released) KPrintf("nv-drm: VRAM release refused pa=%lx bytes=%lu\n",
+                              (unsigned long)pa, (unsigned long)bytes);
+        return;
+    }
     const auto flags = IrqSpinLockAcquire(&g_visibleLock);
     auto* bo = VisibleAt(pa);
     MappingBacking* life = bo && bo->bytes == bytes ? bo->life : nullptr;
@@ -2501,6 +2543,7 @@ void NvdVramFree(void*, uint64_t pa, uint64_t bytes) {
 void NvdSysRelease(void* object) {
     auto* p = static_cast<NvDrmSysPages*>(object);
     for (uint64_t o = 0; o < p->bytes; o += 4096) PmmFreePage(PhysicalAddress(p->phys + o));
+    __atomic_fetch_sub(&g_nvdGartBytes, p->bytes, __ATOMIC_RELAXED);
     kfree(p);
 }
 bool NvdSysAlloc(void*, uint64_t bytes, uint64_t* cookie) {
@@ -2510,6 +2553,7 @@ bool NvdSysAlloc(void*, uint64_t bytes, uint64_t* cookie) {
     auto* p = static_cast<NvDrmSysPages*>(kmalloc(sizeof(NvDrmSysPages)));
     if (!p) { for (uint64_t i = 0; i < pages; ++i) PmmFreePage(PhysicalAddress(pa.raw() + i * 4096)); return false; }
     p->phys = pa.raw(); p->bytes = pages * 4096;
+    __atomic_fetch_add(&g_nvdGartBytes, p->bytes, __ATOMIC_RELAXED);
     memset(reinterpret_cast<void*>(PhysToVirt(pa).raw()), 0, p->bytes);
     p->life = MappingBackingCreate(p, NvdSysRelease);
     if (!p->life || p->phys + p->bytes > (1ull << 39)) { if (p->life) MappingBackingUnref(p->life); else NvdSysRelease(p); return false; }
@@ -2518,9 +2562,95 @@ bool NvdSysAlloc(void*, uint64_t bytes, uint64_t* cookie) {
 }
 void NvdSysFree(void*, uint64_t cookie) { MappingBackingUnref(reinterpret_cast<NvDrmSysPages*>(cookie)->life); }
 
+bool NvdMemoryStats(void*, nvdrm::MemoryStats* out) {
+    const auto irq = IrqSpinLockAcquire(&g_heapLock);
+    const uint64_t capacity = g_userVramBytes;
+    if (capacity) {
+        out->physical_bytes = g_static.fb_length;
+        out->user_bytes = out->allocatable_bytes = capacity;
+        out->free_bytes = g_heap.Free();
+        out->used_bytes = capacity - out->free_bytes;
+    }
+    IrqSpinLockRelease(&g_heapLock, irq);
+    if (!capacity) return false;
+    const auto visibleIrq = IrqSpinLockAcquire(&g_visibleLock);
+    out->visible_bytes = g_visibleHeap.Total();
+    out->visible_free_bytes = g_visibleHeap.Free();
+    IrqSpinLockRelease(&g_visibleLock, visibleIrq);
+    out->gart_bytes = __atomic_load_n(&g_nvdGartBytes, __ATOMIC_RELAXED);
+    return true;
+}
+
+void NvdHeapStats(uint32_t offset) {
+    nvdrm::MemoryStats stats;
+    Out o;
+    o.raw("{\"nv_gsp\":\"vm_heap\"");
+    if (!NvdMemoryStats(nullptr, &stats)) {
+        o.ks("status", "render heap unavailable");
+        o.send();
+        return;
+    }
+    const auto irq = IrqSpinLockAcquire(&g_heapLock);
+    const uint64_t largest = g_heap.LargestFree(), largest2m = g_heap.LargestFree(kArenaAlignment);
+    const bool m3Reserved = g_m3Scratch != 0;
+    IrqSpinLockRelease(&g_heapLock, irq);
+    const auto visibleIrq = IrqSpinLockAcquire(&g_visibleLock);
+    const uint64_t largestBar = g_visibleHeap.LargestFree();
+    IrqSpinLockRelease(&g_visibleLock, visibleIrq);
+    o.kd("physical_bytes", stats.physical_bytes);
+    o.kd("total_bytes", stats.user_bytes + stats.visible_bytes);
+    o.kd("free_bytes", stats.free_bytes + stats.visible_free_bytes);
+    o.kd("used_bytes", stats.used_bytes + stats.visible_bytes - stats.visible_free_bytes);
+    o.kd("general_bytes", stats.user_bytes);
+    o.kd("general_free_bytes", stats.free_bytes);
+    o.kd("bar_bytes", stats.visible_bytes);
+    o.kd("bar_free_bytes", stats.visible_free_bytes);
+    o.kd("largest_free_bytes", largest > largestBar ? largest : largestBar);
+    o.kd("largest_general_bytes", largest);
+    o.kd("largest_bar_bytes", largestBar);
+    o.kd("largest_aligned_2m_bytes", largest2m);
+    o.kd("m3_scratch_bytes", m3Reserved ? 2 * kM3SurfaceBytes : 0);
+    o.kd("gart_bytes", stats.gart_bytes);
+    o.kd("rm_client_bytes", g_vramLayout.rm_client_bytes);
+    o.kd("rm_unavailable_bytes", stats.physical_bytes - g_vramLayout.rm_client_bytes);
+    o.kd("fixed_client_excluded_bytes", g_vramLayout.fixed_client_bytes);
+    o.kh("gr_lo", g_vramLayout.gr.lo); o.kh("gr_hi", g_vramLayout.gr.hi);
+    o.kh("ce_lo", g_vramLayout.ce.lo); o.kh("ce_hi", g_vramLayout.ce.hi);
+    o.kd("allocation_failures", NvDrmMemoryAllocationFailures());
+    o.kd("vas_slot_failures", __atomic_load_n(&nvd::g_vasSlotFailures, __ATOMIC_RELAXED));
+    constexpr uint32_t cap = 12;
+    nvdrm::MemoryOwnerSnapshot owners[cap];
+    const uint32_t total = NvDrmMemoryOwners(owners, cap, offset);
+    o.kd("owner_count", total);
+    o.kd("owner_offset", offset);
+    o.k("owners"); o.raw("[");
+    for (uint32_t i = 0; i < cap && offset + i < total; ++i) {
+        const auto& row = owners[i];
+        if (i) o.raw(",");
+        o.raw("{");
+        o.kd("pid", row.pid); o.kd("owner", row.identity);
+        o.kb("closed", row.counters.closed);
+        o.kd("vram_bytes", row.counters.vram_bytes);
+        o.kd("gart_bytes", row.counters.gart_bytes);
+        o.kd("quarantined_bytes", row.counters.quarantined_bytes);
+        o.kd("failures", row.counters.allocation_failures);
+        o.kd("last_failed_bytes", row.counters.last_failed_size);
+        o.kd("gart_fallbacks", row.counters.vram_fallbacks);
+        o.raw("}");
+    }
+    o.raw("]");
+    o.send();
+}
+
 bool NvdVasCreate(void*, uint64_t, uint64_t, uint32_t* out) {
     uint32_t i = 0;
-    if (!nvd::g_vasSlots.Reserve(&i)) return false;   // exclusive until Publish/Release (nv_drm_slots.h)
+    if (!nvd::g_vasSlots.Reserve(&i)) {
+        const auto count = __atomic_add_fetch(&nvd::g_vasSlotFailures, 1, __ATOMIC_RELAXED);
+        if (!(count & (count - 1)))
+            KPrintf("nv-drm: VM_INIT ENOMEM: no free VAS slots, capacity=%u failures=%lu\n",
+                    nvd::kMaxVas, (unsigned long)count);
+        return false;
+    }   // exclusive until Publish/Release (nv_drm_slots.h)
     nvd::Vas& v = nvd::g_vas[i];
     v = nvd::Vas{}; v.s.base = nvd::kClientBase + i * 0x400; v.s.external = true; v.s.h_vas = v.s.base + grh::kVaspace;
     if (auto* p = ProcessCurrent()) v.pid = p->pid;
@@ -2783,7 +2913,7 @@ bool NvdChanError(void*, uint32_t chan) {
 }
 const nvdrm::Backend g_nvdBackend{nullptr, NvdVramAlloc, NvdVramFree, NvdSysAlloc, NvdSysFree, NvdVasCreate, NvdVasDestroy,
                                   NvdVasMap, NvdVasUnmap, NvdVasFlush, NvdChanCreate, NvdChanDestroy, NvdChanSubmit,
-                                  NvdChanCompleted, NvdChanError, NvdVramAllocVisible};
+                                  NvdChanCompleted, NvdChanError, NvdVramAllocVisible, NvdMemoryStats};
 
 // `nv-gsp gr clear vas2 [1|2]` (27 Nov NVK Xid 44 A/B): NVK's kernel path without NVK. One VAS
 // from NvdVasCreate, N GR channels from NvdChanCreate (1 or 2, default 2; as nv-drm makes them
@@ -2911,6 +3041,16 @@ bool NvGspHandle(const char* command) {
     else if (!strcmp(verb, "bar1 unmap")) Bar1Verb(2, 0);
     else if (!strcmp(verb, "bar1 status")) Bar1Verb(0, 0);
     else if (!strcmp(verb, "vm pages")) NvdPageStats();
+    else if (!strcmp(verb, "vm heap")) NvdHeapStats(0);
+    else if (!strncmp(verb, "vm heap ", 8)) {
+        uint32_t offset = 0;
+        const char* p = verb + 8;
+        while (*p >= '0' && *p <= '9' && offset < 1000000)
+            offset = 10 * offset + uint32_t(*p++ - '0');
+        if (*p || p == verb + 8)
+            DebugChannelSend("{\"nv_gsp\":\"error\",\"msg\":\"vm heap expects a decimal owner offset\"}\n");
+        else NvdHeapStats(offset);
+    }
     else if (!strncmp(verb, "p5", 2) && (!verb[2] || verb[2] == ' ')) {
         // p5 [chid N] [dev]
         uint32_t chid = kM2Chid; bool dev = false;

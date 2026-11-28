@@ -19,6 +19,7 @@
 #include "nv_gsp/nv_gsp_wpr.h"
 #include "nv_gsp/nv_mmu_invalidate.h"
 #include "nv_gsp/nv_gsp_bar1.h"
+#include "nv_gsp/nv_vram_layout.h"
 
 using namespace brook::nvgsp;
 namespace rm = brook::nvgsp::rm570;
@@ -346,6 +347,51 @@ static void TestRenderVasRetirement() {
     assert(stalled.writes[5].second == otherRoot >> 8 && !stalled.overwrite);
 }
 
+static void TestVramLayout() {
+    constexpr uint64_t mib = 1ull << 20;
+    StaticInfo rm;
+    rm.ok = true;
+    rm.fb_length = 8192 * mib;
+    rm.bar1_pde = 0x1f7650000;
+    rm.fb_regions = 5;
+    rm.fb[0] = {0, 0x1f7ffff, 0x1f80000};
+    rm.fb[1] = {0x1f80000, 0x1f3f6ffff};
+    rm.fb[2] = {0x1f3f70000, 0x1f76bffff, 0x3750000};
+    rm.fb[3] = {0x1f76c0000, 0x1f76fffff, 0x40000};
+    rm.fb[4] = {0x1f7700000, 0x1ffffffff, 0x8900000};
+    static brook::nvdrm::VramHeap heap;
+    VramLayout layout;
+    assert(BuildVramLayout(rm, heap, layout));
+    assert(heap.Free() == 7221 * mib + 7 * mib / 16);
+    assert(layout.gr.hi - layout.gr.lo == kGrArenaBytes);
+    assert(layout.ce.hi - layout.ce.lo == kCeArenaBytes);
+    assert(layout.gr.hi == layout.ce.lo && layout.ce.hi < rm.fb[2].base);
+    assert(VramRangeIsClient(rm, layout.gr.lo, layout.ce.hi));
+    assert(!heap.Take(layout.gr.lo, mib) && !heap.Take(layout.ce.lo, mib));
+    assert(heap.Lo() == kDisplayVramEnd && heap.LargestFree(kArenaAlignment) == 3840 * mib);
+    uint64_t glass = 0, large = 0;
+    assert(heap.Alloc(64 * mib, kArenaAlignment, &glass) && glass == kDisplayVramEnd);
+    assert(GlassVramMappingIsClient(rm, glass + 4096, 64 * mib - 4096, 16ull << 30));
+    assert(!GlassVramMappingIsClient(rm, glass - 4096, 8192, 16ull << 30));
+    assert(!GlassVramMappingIsClient(rm, rm.fb[2].base - 4096, 4096, 16ull << 30));
+    assert(heap.Alloc(4096 * mib - glass - 64 * mib, kArenaAlignment, &large));
+    assert(heap.Alloc(32 * mib, kArenaAlignment, &large) && large >= kP5Arena.hi);
+    assert(!heap.Take(kBar1Tables.lo, mib));
+    assert(!heap.Contains(rm.bar1_pde, rm.bar1_pde + mib));
+
+    // Disjoint firmware intervals and inward rounding preserve the
+    // protected hole and discard sub-granule fragments.
+    rm.fb_regions = 4;
+    rm.fb[0] = {0, 0x1fffffff, 1};
+    rm.fb[1] = {0x20000001, 0x2fffffff};
+    rm.fb[2] = {0x30000000, 0x3fffffff, 0, 0, false, false, true};
+    rm.fb[3] = {0x40000000, 0x5fffffff + 32 * mib};
+    assert(BuildVramLayout(rm, heap, layout));
+    assert(heap.Lo() == 0x20010000 && !heap.Contains(0x30000000, 0x31000000));
+    rm.fb[2].limit = rm.fb[3].base;
+    assert(!BuildVramLayout(rm, heap, layout));
+}
+
 int main() {
     TestWprTrace();
     TestWprDesignDoc();
@@ -353,6 +399,7 @@ int main() {
     TestSequencer();
     TestRenderMmuInvalidate();
     TestRenderVasRetirement();
+    TestVramLayout();
     std::printf("test_nv_gsp_core: OK\n");
     return 0;
 }

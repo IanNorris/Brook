@@ -26,6 +26,8 @@ struct Shared {
     uint64_t size, backing;     // VRAM pa or sysmem cookie (immutable)
     uint32_t domain, tile_mode, tile_flags;
     uint64_t identity;          // fstat st_ino
+    MemoryOwner* memory_owner;  // original allocation owner, never the importer
+    bool quarantined;
     KMutex lock;                // the fence fields
     GpuFence* write;            // implicit writers (joined)
     GpuFence* read;             // implicit readers (joined)
@@ -44,8 +46,13 @@ inline void SharedRef(Shared* s) { if (s) __atomic_fetch_add(&s->refs, 1, __ATOM
 inline void SharedUnref(Shared* s) {
     if (!s || __atomic_fetch_sub(&s->refs, 1, __ATOMIC_ACQ_REL) != 1) return;
     if (s->be) { if (s->aper() == Aper::Vram) s->be->vram_free(s->be->ctx, s->backing, s->size); else s->be->sys_free(s->be->ctx, s->backing); }
+    MemoryOwnerRelease(s->memory_owner, s->aper() == Aper::Vram, s->size);
     GpuFenceUnref(s->write); GpuFenceUnref(s->read); GpuFenceUnref(s->bookkeep);
     kfree(s);
+}
+inline void SharedMarkQuarantined(Shared* s) {
+    if (s && !__atomic_exchange_n(&s->quarantined, true, __ATOMIC_ACQ_REL))
+        MemoryOwnerQuarantine(s->memory_owner, s->size);
 }
 
 // `slot` = slot join `add`: replace when the old fence completed successfully (bounded chains),
@@ -110,6 +117,7 @@ inline int64_t PrimeExport(File& f, uint32_t handle, Shared** out) {
         s->refs = 1; s->be = f.be; s->size = b->size; s->backing = b->backing;
         s->domain = b->domain; s->tile_mode = b->tile_mode; s->tile_flags = b->tile_flags;
         s->identity = __atomic_add_fetch(&g_shared_identity, 1, __ATOMIC_RELAXED);
+        s->memory_owner = b->memory_owner; b->memory_owner = nullptr;
         KMutexInit(&s->lock);
         b->shared = s; ++f.nshared;   // the BO's reference: BoPut drops it instead of freeing the backing
     }
