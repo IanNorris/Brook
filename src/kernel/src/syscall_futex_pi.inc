@@ -97,7 +97,13 @@ static uint32_t* PiMappedWord(AddressSpaceState* space,uint64_t address)
     return physical?reinterpret_cast<uint32_t*>(PhysToVirt(physical).raw()):nullptr;
 }
 
-static int64_t PiFutexOperation(uint64_t address,uint64_t operation,int op,uint64_t timeout)
+struct PiUnlockObservation {
+    uint32_t word=0;
+    bool observed=false;
+};
+
+static int64_t PiFutexOperation(uint64_t address,uint64_t operation,int op,uint64_t timeout,
+                                PiUnlockObservation& unlock)
 {
     auto* proc=ProcessCurrent();if(!proc || !proc->addressSpace)return -ENOSYS;
     if((operation&FUTEX_CLOCK_REALTIME) && op!=FUTEX_LOCK_PI2)return -ENOSYS;
@@ -133,7 +139,10 @@ static int64_t PiFutexOperation(uint64_t address,uint64_t operation,int op,uint6
             uint32_t observed=__atomic_load_n(word,__ATOMIC_ACQUIRE);
             if(PiOrdinaryQueued(key))result=-EINVAL;
             else if(op==FUTEX_UNLOCK_PI) {
-                if((observed&PiTidMask)!=callerTid)result=-EPERM;
+                if((observed&PiTidMask)!=callerTid) {
+                    unlock={observed,true};
+                    result=-EPERM;
+                }
                 else {
                     const auto* next=PiNextLive(key,PiId(proc));
                     const uint32_t replacement=next?(PiWaiters|ProcessVisibleTid(g_piPins[next->waiter.pid], view)):0;
