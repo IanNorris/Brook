@@ -325,12 +325,16 @@ static void WmVolumePopPlay(uint64_t nowMs)
 }
 
 static void WmVolumeKeyPopupTick(uint64_t nowMs);
+static void WmVolumeShowBriefPopup(uint64_t nowMs);
 void WmVolumeFeedbackTick(uint64_t nowMs)
 {
+    static uint32_t hardwareSerial = 0;
+    const uint32_t nextHardwareSerial = AudioHardwareOutputControlSerial();
     const uint32_t serial = AudioUserOutputControlSerial();
     const uint32_t control = AudioOutputControl();
     if (!g_volumeFeedbackPrimed) {
         g_volumeFeedbackPrimed = true; g_volumeFeedbackSerial = serial; g_volumeFeedbackControl = control;
+        hardwareSerial = nextHardwareSerial;
         return;
     }
     if (serial != g_volumeFeedbackSerial) {
@@ -338,6 +342,12 @@ void WmVolumeFeedbackTick(uint64_t nowMs)
         g_volumeFeedbackSerial = serial;
     }
     g_volumeFeedbackControl = control;
+    if (hardwareSerial != nextHardwareSerial) {
+        hardwareSerial = nextHardwareSerial;
+        g_volumeControl = control;
+        WmVolumeShowBriefPopup(nowMs);
+        CompositorMarkDirty();
+    }
     if (g_volumeFeedback.Tick(nowMs)) WmVolumePopPlay(nowMs);
     WmVolumeKeyPopupTick(nowMs);
     // Release the slot once the 80 ms clip has certainly drained.
@@ -380,12 +390,8 @@ void WmVolumePopupClose()
     g_volumeKeyPopup = false;
 }
 
-void WmVolumeKey(int direction)
+static void WmVolumeShowBriefPopup(uint64_t now)
 {
-    const uint64_t now = ApicTickCount();
-    const uint32_t current = AudioOutputControl();
-    g_volumeControl = current;  // step from the live value, not a stale cache
-    WmVolumeApply(direction ? TaskbarVolumeWheel(current, direction) : TaskbarVolumeToggleMute(current));
     if (g_volumePopupOpen) {
         if (g_volumeKeyPopup) g_volumeKeyPopupUntilMs = now + VolumeKeyPopupMs;
         return;
@@ -396,6 +402,14 @@ void WmVolumeKey(int direction)
     g_volumePopupOpen = true;
     g_volumeKeyPopup = true;
     g_volumeKeyPopupUntilMs = now + VolumeKeyPopupMs;
+}
+
+void WmVolumeKey(int direction)
+{
+    const uint32_t current = AudioOutputControl();
+    g_volumeControl = current;  // step from the live value, not a stale cache
+    WmVolumeApply(direction ? TaskbarVolumeWheel(current, direction) : TaskbarVolumeToggleMute(current));
+    WmVolumeShowBriefPopup(ApicTickCount());
 }
 
 static void WmVolumeKeyPopupTick(uint64_t nowMs)

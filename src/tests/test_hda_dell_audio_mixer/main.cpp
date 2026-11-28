@@ -32,6 +32,15 @@ static bool progress(AudioDeviceProgress* p){++progressCalls;return bridge.progr
 int main(){
     AudioMixerInit();const AudioDriver driver{"dell_hda_test",play,stop,playing,pending,service,submit,progress,restart};assert(AudioRegister(&driver));
     assert(AudioSetOutputControl(BROOK_AUDIO_MUTED|20) && !AudioUserUnmuteRequested());
+    const auto userSerial = AudioUserOutputControlSerial();
+    const auto hardwareSerial = AudioHardwareOutputControlSerial();
+    AudioSetHardwareOutputVolume(80);
+    assert(AudioOutputControl() == (BROOK_AUDIO_MUTED | 80) && !AudioUserUnmuteRequested());
+    assert(AudioUserOutputControlSerial() == userSerial + 1);
+    assert(AudioHardwareOutputControlSerial() == hardwareSerial + 1);
+    AudioSetHardwareOutputVolume(80);
+    AudioSetHardwareOutputVolume(101);
+    assert(AudioHardwareOutputControlSerial() == hardwareSerial + 1);
     assert(AudioSetOutputControl(20) && !AudioUserUnmuteRequested()); // boot/settings do not authorize output
     assert(AudioSetUserOutputControl(BROOK_AUDIO_MUTED|20) && !AudioUserUnmuteRequested());
     assert(!AudioSetUserOutputControl(101) && !AudioUserUnmuteRequested());

@@ -4,10 +4,9 @@
 #include <stdint.h>
 #include "../../kernel/src/media_keys.h"
 
-// HID Consumer Control (usage page 0x0C) for volume and media keys. Keyboards
-// and wireless receivers put these on a non-boot HID interface, usually with
-// report IDs shared with System Control or vendor reports. Pure parsing and
-// decoding; the xHCI driver owns the endpoint.
+// USB HID report-protocol input. A keyboard or wireless receiver can place
+// pointer, keyboard and Consumer and System Control collections on one
+// interface. Parsing and decoding are independent of USB transport.
 namespace brook {
 
 inline constexpr unsigned UsbConsumerDescriptorLimit = 1024;
@@ -17,12 +16,21 @@ inline constexpr unsigned UsbConsumerMaxUsages = 32;
 
 // Media key slots: one bit each in a pressed mask.
 inline constexpr uint8_t UsbConsumerKeys[] = {SC_MUTE, SC_VOLUMEDOWN, SC_VOLUMEUP, SC_NEXTSONG,
-                                              SC_PLAYPAUSE, SC_PREVIOUSSONG, SC_STOPCD};
+                                              SC_PLAYPAUSE, SC_PREVIOUSSONG, SC_STOPCD,
+                                              116, 142, 143}; // KEY_POWER, KEY_SLEEP, KEY_WAKEUP
 inline constexpr unsigned UsbConsumerKeyCount = sizeof(UsbConsumerKeys);
-inline uint8_t UsbConsumerKeyBit(uint8_t evdev)
+inline uint16_t UsbConsumerKeyBit(uint8_t evdev)
 {
     for (unsigned i = 0; i < UsbConsumerKeyCount; ++i)
-        if (UsbConsumerKeys[i] == evdev) return uint8_t(1u << i);
+        if (UsbConsumerKeys[i] == evdev) return uint16_t(1u << i);
+    return 0;
+}
+
+inline uint8_t UsbHidControlKey(uint16_t page, uint16_t usage)
+{
+    if (page == 0x0c) return HidConsumerMediaKey(usage);
+    if (page == 1 && usage >= 0x81 && usage <= 0x83)
+        return UsbConsumerKeys[7 + usage - 0x81];
     return 0;
 }
 
@@ -36,24 +44,45 @@ struct UsbConsumerField {
     uint16_t usageMin = 0, usageMax = 0;  // used when usageCount == 0
     uint8_t usageCount = 0;
     uint16_t usages[UsbConsumerMaxUsages] = {};
-    uint8_t owned = 0;           // key bits this field can report
+    uint16_t page = 0;
+    uint16_t owned = 0;           // key bits this field can report
 
     // Usage for element i (variable) or for array value v. 0 = none.
     uint16_t UsageAt(uint32_t index) const
     {
-        if (usageCount) return index < usageCount ? usages[index] : usages[usageCount - 1];
+        if (usageCount) {
+            if (index < usageCount) return usages[index];
+            return array ? 0 : usages[usageCount - 1];
+        }
         const uint32_t usage = uint32_t(usageMin) + index;
         return usage <= usageMax ? uint16_t(usage) : 0;
     }
+};
+
+struct UsbHidInputReport {
+    uint8_t id = 0;
+    uint16_t bits = 0;
 };
 
 struct UsbConsumerLayout {
     UsbConsumerField fields[UsbConsumerMaxFields];
     uint8_t fieldCount = 0;
     bool reportIds = false;
-    uint8_t Owned(uint8_t reportId) const
+    bool pointer = false;
+    bool keyboard = false;
+    uint8_t collections = 0;
+    uint8_t reportCount = 0;
+    uint8_t usagePageCount = 0;
+    uint16_t usagePages[16]{};
+    UsbHidInputReport reports[16]{};
+    bool ParsedReportProtocol() const { return reportIds || collections > 1 || Owned(0); }
+    bool HasControl() const {
+        for (unsigned i = 0; i < fieldCount; ++i) if (fields[i].owned) return true;
+        return false;
+    }
+    uint16_t Owned(uint8_t reportId) const
     {
-        uint8_t owned = 0;
+        uint16_t owned = 0;
         for (unsigned i = 0; i < fieldCount; ++i)
             if (fields[i].reportId == reportId) owned |= fields[i].owned;
         return owned;
@@ -62,10 +91,11 @@ struct UsbConsumerLayout {
 
 struct UsbConsumerInterface {
     uint8_t number = 0, in = 0, interval = 0;
+    uint8_t subclass = 0, protocol = 0;
     uint16_t packet = 0, descriptorBytes = 0;
 };
 
-// The next non-boot HID interface (alternate 0) at or after `first` with an
+// The next HID interface (alternate 0) at or after `first` with an
 // interrupt IN endpoint and one report descriptor.
 inline bool UsbConsumerFindInterface(const uint8_t* config, size_t bytes, unsigned first,
                                      UsbConsumerInterface& result)
@@ -86,9 +116,10 @@ inline bool UsbConsumerFindInterface(const uint8_t* config, size_t bytes, unsign
         if (d[1] == 4) {
             if (accept()) return true;
             candidate = {};
-            // class HID, subclass 0 (no boot protocol), alternate 0
-            active = length >= 9 && d[2] >= first && d[3] == 0 && d[5] == 3 && d[6] == 0;
-            if (active) candidate.number = d[2];
+            active = length >= 9 && d[2] >= first && d[3] == 0 && d[5] == 3;
+            if (active) {
+                candidate.number = d[2]; candidate.subclass = d[6]; candidate.protocol = d[7];
+            }
         } else if (active && d[1] == 0x21 && length >= 6) {
             const unsigned entries = d[5];
             if (entries > (length - 6) / 3) { active = false; continue; }
@@ -108,8 +139,8 @@ inline bool UsbConsumerFindInterface(const uint8_t* config, size_t bytes, unsign
     return accept();
 }
 
-// Parse a report descriptor; true when at least one Consumer-page input field
-// can report one of the media keys.
+// Parse bounded HID input reports for keyboards, relative pointers and controls.
+// Keep the input lengths for unrelated IDs so a truncated report can be ignored.
 inline bool UsbConsumerParse(const uint8_t* data, size_t bytes, UsbConsumerLayout& out)
 {
     out = UsbConsumerLayout{};
@@ -121,14 +152,15 @@ inline bool UsbConsumerParse(const uint8_t* data, size_t bytes, UsbConsumerLayou
     unsigned usageCount = 0;
     uint32_t usageMin = 0, usageMax = 0;
     bool haveMin = false, haveMax = false;
-    struct Offset { uint8_t id; uint32_t bits; };
-    Offset offsets[16]{};
-    unsigned offsetCount = 0;
-    auto offsetFor = [&](uint8_t id) -> uint32_t* {
-        for (unsigned i = 0; i < offsetCount; ++i) if (offsets[i].id == id) return &offsets[i].bits;
-        if (offsetCount == 16) return nullptr;
-        offsets[offsetCount] = {id, 0};
-        return &offsets[offsetCount++].bits;
+    unsigned collectionDepth = 0;
+    uint32_t application = 0;
+    auto reportFor = [&](uint8_t id) -> UsbHidInputReport* {
+        for (unsigned i = 0; i < out.reportCount; ++i)
+            if (out.reports[i].id == id) return &out.reports[i];
+        if (out.reportCount == 16) return nullptr;
+        auto& report = out.reports[out.reportCount++];
+        report.id = id;
+        return &report;
     };
     auto clearLocal = [&] { usageCount = 0; haveMin = haveMax = false; usageMin = usageMax = 0; };
     auto fullUsage = [&](uint32_t value, unsigned size) { return size == 4 ? value : (g.page << 16) | value; };
@@ -170,36 +202,72 @@ inline bool UsbConsumerParse(const uint8_t* data, size_t bytes, UsbConsumerLayou
             default: break;
             }
         } else if (type == 0) {  // main
-            if (tag == 0x8) {  // Input
-                uint32_t* bits = offsetFor(g.id);
-                if (!bits) return false;
+            if (tag == 0xA) { // Collection
+                if (++collectionDepth == 1) {
+                    application = usageCount ? usages[0] : 0;
+                    if (out.collections < 2) ++out.collections;
+                }
+            } else if (tag == 0xC) { // End Collection
+                if (!collectionDepth) return false;
+                if (!--collectionDepth) application = 0;
+            } else if (tag == 0x8) { // Input
+                auto* report = reportFor(g.id);
+                if (!report || g.size > 32 || g.count > UsbConsumerReportLimit * 8)
+                    return false;
                 const uint32_t width = g.size * g.count;
-                if (g.size > 32 || width > UsbConsumerReportLimit * 8) return false;
-                const bool constant = value & 1, variable = value & 2;
-                uint32_t page = usageCount ? usages[0] >> 16 : haveMin ? usageMin >> 16 : g.page;
-                if (!constant && page == 0x0C && g.size && g.count && g.count <= 255 &&
-                    out.fieldCount < UsbConsumerMaxFields && *bits + width <= UsbConsumerReportLimit * 8) {
+                const unsigned maxBits = (UsbConsumerReportLimit - unsigned(out.reportIds)) * 8;
+                if (report->bits + width > maxBits) return false;
+                const bool constant = value & 1, variable = value & 2, relative = value & 4;
+                const uint16_t page = uint16_t(usageCount ? usages[0] >> 16 :
+                                               haveMin ? usageMin >> 16 : g.page);
+                bool knownPage = false;
+                for (unsigned u = 0; u < out.usagePageCount; ++u)
+                    knownPage |= out.usagePages[u] == page;
+                if (!constant && !knownPage && out.usagePageCount < 16)
+                    out.usagePages[out.usagePageCount++] = page;
+                const bool control = page == 0x0c || (page == 1 && application == 0x10080);
+                const bool pointer = application == 0x10002 && variable &&
+                    (((page == 1 || page == 0x0c) && relative && g.size <= 16) ||
+                     (page == 9 && g.size == 1));
+                const bool keyboard = application == 0x10006 && page == 7 && g.size <= 8;
+                if (!constant && (control || pointer || keyboard) && g.size && g.count &&
+                    g.count <= 255) {
                     UsbConsumerField f{};
                     f.reportId = g.id; f.array = !variable; f.bitSize = uint8_t(g.size); f.count = uint8_t(g.count);
-                    f.bitOffset = uint16_t(*bits); f.logicalMin = g.logicalMin; f.logicalMax = g.logicalMax;
+                    f.bitOffset = report->bits; f.logicalMin = g.logicalMin; f.logicalMax = g.logicalMax;
+                    f.page = page;
                     if (usageCount) {
-                        for (unsigned u = 0; u < usageCount; ++u) f.usages[u] = uint16_t(usages[u]);
+                        for (unsigned u = 0; u < usageCount; ++u) {
+                            if (usages[u] >> 16 != page) continue;
+                            f.usages[u] = uint16_t(usages[u]);
+                        }
                         f.usageCount = uint8_t(usageCount);
-                    } else if (haveMin && haveMax && usageMax >= usageMin) {
+                    } else if (haveMin && haveMax && usageMin >> 16 == page && usageMax >> 16 == page &&
+                               usageMax >= usageMin) {
                         f.usageMin = uint16_t(usageMin); f.usageMax = uint16_t(usageMax);
                     }
-                    const uint32_t span = f.usageCount ? f.usageCount :
-                        (haveMin && haveMax && usageMax >= usageMin) ? uint32_t(f.usageMax - f.usageMin) + 1 : 0;
-                    for (uint32_t u = 0; u < span && u < 0x1000; ++u)
-                        f.owned |= UsbConsumerKeyBit(HidConsumerMediaKey(f.UsageAt(u)));
-                    if (f.owned) out.fields[out.fieldCount++] = f;
+                    const uint32_t span = f.usageCount ? f.usageCount : uint32_t(f.usageMax - f.usageMin) + 1;
+                    if (control) {
+                        for (uint32_t u = 0; u < span && u < 0x1000; ++u)
+                            f.owned |= UsbConsumerKeyBit(UsbHidControlKey(page, f.UsageAt(u)));
+                    }
+                    if (f.owned || pointer || keyboard) {
+                        if (out.fieldCount == UsbConsumerMaxFields) return false;
+                        out.fields[out.fieldCount++] = f;
+                        out.pointer |= pointer;
+                        out.keyboard |= keyboard;
+                    }
                 }
-                *bits += width;
+                report->bits += width;
             }
             clearLocal();
         }
     }
-    return out.fieldCount != 0;
+    if (out.reportIds) {
+        for (unsigned i = 0; i < out.reportCount; ++i)
+            if (!out.reports[i].id) return false;
+    }
+    return !collectionDepth && !depth && out.reportCount;
 }
 
 inline uint32_t UsbConsumerBits(const uint8_t* report, size_t bytes, uint32_t offset, unsigned size)
@@ -213,53 +281,93 @@ inline uint32_t UsbConsumerBits(const uint8_t* report, size_t bytes, uint32_t of
     return value;
 }
 
-// Decode one input report. Returns false for a report this layout does not
-// describe. *owned is the set of keys the report's ID speaks for (keys from
-// other report IDs keep their state); *pressed the keys now held.
-inline bool UsbConsumerDecode(const UsbConsumerLayout& layout, const uint8_t* report, size_t bytes,
-                              uint8_t* owned, uint8_t* pressed)
+struct UsbHidDecoded {
+    uint16_t owned = 0, pressed = 0;
+    uint8_t buttons = 0, buttonMask = 0;
+    int16_t dx = 0, dy = 0, wheel = 0, pan = 0;
+    bool pointer = false, keyboard = false;
+    uint8_t keys[8]{};
+};
+
+inline bool UsbHidDecode(const UsbConsumerLayout& layout, const uint8_t* report, size_t bytes,
+                         UsbHidDecoded& out)
 {
-    *owned = *pressed = 0;
     if (!report || !bytes) return false;
+    out = {};
     uint8_t id = 0;
     if (layout.reportIds) { id = report[0]; ++report; --bytes; }
-    *owned = layout.Owned(id);
-    if (!*owned) return false;
+    bool complete = false;
+    for (unsigned i = 0; i < layout.reportCount; ++i) {
+        const auto& r = layout.reports[i];
+        if (r.id == id && bytes * 8 >= r.bits) complete = true;
+    }
+    if (!complete) return false;
+    unsigned keyCount = 0;
+    bool rollover = false;
     for (unsigned i = 0; i < layout.fieldCount; ++i) {
         const auto& f = layout.fields[i];
         if (f.reportId != id) continue;
+        out.owned |= f.owned;
         for (unsigned e = 0; e < f.count; ++e) {
             const uint32_t raw = UsbConsumerBits(report, bytes, f.bitOffset + e * f.bitSize, f.bitSize);
-            if (!f.array) {
-                if (raw) *pressed |= UsbConsumerKeyBit(HidConsumerMediaKey(f.UsageAt(e)));
-                continue;
-            }
             int32_t v = int32_t(raw);
-            if (f.logicalMin < 0 && f.bitSize < 32 && (raw >> (f.bitSize - 1)) & 1) v = int32_t(raw | ~((1u << f.bitSize) - 1));
-            if (v < f.logicalMin || v > f.logicalMax) continue;  // out of range: no key
-            const uint16_t usage = f.UsageAt(uint32_t(v - f.logicalMin));
-            if (usage) *pressed |= UsbConsumerKeyBit(HidConsumerMediaKey(usage));
+            if (f.logicalMin < 0 && f.bitSize < 32 && raw >> (f.bitSize - 1))
+                v = int32_t(raw | ~((1u << f.bitSize) - 1));
+            const uint16_t usage = !f.array ? f.UsageAt(e) :
+                v >= f.logicalMin && v <= f.logicalMax ? f.UsageAt(uint32_t(int64_t(v) - f.logicalMin)) : 0;
+            if (f.owned) {
+                if (f.array || raw) out.pressed |= UsbConsumerKeyBit(UsbHidControlKey(f.page, usage));
+            } else if (f.page == 7) {
+                out.keyboard = true;
+                if (!usage || (!f.array && !raw)) continue;
+                if (usage >= 0xe0 && usage <= 0xe7) out.keys[0] |= 1u << (usage - 0xe0);
+                else if (usage <= 3 || keyCount == 6) rollover = true;
+                else if (usage <= 255) out.keys[2 + keyCount++] = uint8_t(usage);
+            } else if (f.page == 9 && usage >= 1 && usage <= 3) {
+                out.pointer = true;
+                out.buttonMask |= 1u << (usage - 1);
+                if (raw) out.buttons |= 1u << (usage - 1);
+            } else if (f.page == 1) {
+                out.pointer = true;
+                if (usage == 0x30) out.dx = int16_t(v);
+                if (usage == 0x31) out.dy = int16_t(v);
+                if (usage == 0x38) out.wheel = int16_t(v);
+            } else if (f.page == 0x0c && usage == 0x238) {
+                out.pointer = true;
+                out.pan = int16_t(v);
+            }
         }
     }
-    *pressed &= *owned;
-    return true;
+    if (rollover) out.keyboard = false; // keep the preceding valid key state
+    out.pressed &= out.owned;
+    return out.pointer || out.keyboard || out.owned;
+}
+
+inline bool UsbConsumerDecode(const UsbConsumerLayout& layout, const uint8_t* report, size_t bytes,
+                              uint16_t* owned, uint16_t* pressed)
+{
+    UsbHidDecoded decoded{};
+    UsbHidDecode(layout, report, bytes, decoded);
+    *owned = decoded.owned;
+    *pressed = decoded.pressed;
+    return *owned;
 }
 
 // Per-device held state: emits evdev press/release edges.
 class UsbConsumerState {
 public:
-    template<typename Emit> void Update(uint8_t owned, uint8_t pressed, Emit&& emit)
+    template<typename Emit> void Update(uint16_t owned, uint16_t pressed, Emit&& emit)
     {
-        const uint8_t next = uint8_t((held_ & ~owned) | (pressed & owned));
-        const uint8_t changed = uint8_t(next ^ held_);
+        const uint16_t next = uint16_t((held_ & ~owned) | (pressed & owned));
+        const uint16_t changed = uint16_t(next ^ held_);
         held_ = next;
         for (unsigned i = 0; i < UsbConsumerKeyCount; ++i)
             if (changed & (1u << i)) emit(UsbConsumerKeys[i], (next >> i) & 1u);
     }
-    template<typename Emit> void ReleaseAll(Emit&& emit) { Update(0xff, 0, emit); }
-    uint8_t Held() const { return held_; }
+    template<typename Emit> void ReleaseAll(Emit&& emit) { Update(0xffff, 0, emit); }
+    uint16_t Held() const { return held_; }
 private:
-    uint8_t held_ = 0;
+    uint16_t held_ = 0;
 };
 
 } // namespace brook

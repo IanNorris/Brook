@@ -185,6 +185,7 @@ uint32_t DesktopDiskReadPage(uint32_t first, uint32_t capacity, DesktopDiskPage&
 }
 uint32_t AudioOutputControl() { return BROOK_AUDIO_DEFAULT; }
 bool AudioSetUserOutputControl(uint32_t, bool) { std::abort(); }
+uint32_t AudioHardwareOutputControlSerial() { return 0; }
 uint32_t testScreenW=1024,testScreenH=768;
 extern "C" void CompositorGetPhysDims(uint32_t* w,uint32_t* h) { if(w)*w=testScreenW;if(h)*h=testScreenH; }
 // Multi-output D0: the framebuffer is the one output.

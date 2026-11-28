@@ -45,7 +45,34 @@ int main()
     assert(Uac2ParsePlayback(kEvo4, sizeof(kEvo4), 16, p));
     assert(p.controlInterface == 0 && p.streamInterface == 1 && p.alternate == 2);
     assert(p.clockId == 41 && p.terminalId == 2 && p.featureId == 10 && p.featureChannels == 4);
-    assert(p.featureVolumeMask == 0x1e);
+    assert(p.featureVolumeMask == 0x1e && p.featureVolumeWriteMask == 0x1e);
+    assert(Uac2StereoVolumeChannels(p.featureVolumeWriteMask) == 6);
+    assert(Uac2StereoVolumeChannels(0x19) == 1 && Uac2StereoVolumeChannels(0x18) == 0);
+    assert(p.noticeEp == 0x83 && p.noticeMaxPacket == 6 && p.noticeInterval == 8);
+    uint8_t notice[] = {0, 1, 2, 2, 0, 10};
+    assert(Uac2VolumeNotice(p, notice, sizeof(notice), 6) == 4);
+    assert(Uac2VolumeNotice(p, notice, 5, 6) == 0);
+    notice[2] = 4; // loopback
+    assert(Uac2VolumeNotice(p, notice, sizeof(notice), 6) == 0);
+    notice[1] = 3; notice[2] = 0; notice[3] = 0; // unit memory change
+    assert(Uac2VolumeNotice(p, notice, sizeof(notice), 6) == 6);
+    notice[5] = 11; // capture feature unit
+    assert(Uac2VolumeNotice(p, notice, sizeof(notice), 6) == 0);
+    assert(Uac2VolumePercent(-20 * 256, -100 * 256, Uac2MixerLimitQ8) == 100);
+    assert(Uac2VolumePercent(-60 * 256, -100 * 256, Uac2MixerLimitQ8) == 50);
+    assert(Uac2VolumePercent(-100 * 256, -100 * 256, Uac2MixerLimitQ8) == 0);
+    uint8_t readOnly[sizeof(kEvo4)];
+    for (unsigned i = 0; i < sizeof(kEvo4); ++i) readOnly[i] = kEvo4[i];
+    for (unsigned i = 0; i < sizeof(kEvo4); i += readOnly[i]) {
+        if (readOnly[i] == 26 && readOnly[i + 1] == 0x24 && readOnly[i + 3] == 10) {
+            readOnly[i + 9] = 4; // channel 1 is readable, not writeable
+            break;
+        }
+    }
+    Uac2Playback ro{};
+    assert(Uac2ParsePlayback(readOnly, sizeof(readOnly), 16, ro));
+    assert(ro.featureVolumeMask == 0x1e && ro.featureVolumeWriteMask == 0x1c);
+    assert(Uac2StereoVolumeChannels(ro.featureVolumeWriteMask) == 0);
     assert(p.channels == 4 && p.subslot == 2 && p.bits == 16);
     assert(p.dataEp == 0x01 && p.dataMaxPacket == 104 && p.dataInterval == 1);
     assert(p.feedbackEp == 0x81 && p.feedbackMaxPacket == 4 && p.feedbackInterval == 4);

@@ -120,11 +120,13 @@ bool     AudioUserUnmuteRequested();
 bool     AudioRestoreUserOutputControl(uint32_t control);
 // Increments on every user-originated level/mute change (feedback sounds).
 uint32_t AudioUserOutputControlSerial();
+uint32_t AudioHardwareOutputControlSerial();
 // One atomic snapshot: control in low bits, explicit user authorization bit.
 static constexpr uint32_t AudioUserUnmuteBit=1u<<16;
 uint32_t AudioOutputControlSnapshot();
 // Module-visible snapshot (same value), for drivers that gate hardware gain.
 extern "C" uint32_t AudioOutputControlState();
+extern "C" void AudioSetHardwareOutputVolume(uint32_t percent);
 
 // --- Mixer API ---
 // All samples must be 44100 Hz, stereo, 16-bit signed LE before submission.

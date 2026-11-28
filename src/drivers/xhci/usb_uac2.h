@@ -12,7 +12,10 @@ struct Uac2Playback {
     uint8_t clockId = 0;            // clock source feeding the playback terminal
     uint8_t featureId = 0;          // feature unit fed by the USB streaming terminal
     uint8_t featureChannels = 0;    // logical channels of that feature unit
-    uint32_t featureVolumeMask = 0; // bit n: channel n (0 = master) has a volume control
+    uint32_t featureVolumeMask = 0; // bit n: channel n (0 = master) supports GET_CUR
+    uint32_t featureVolumeWriteMask = 0;
+    uint8_t noticeEp = 0, noticeInterval = 0;
+    uint16_t noticeMaxPacket = 0;
     uint8_t terminalId = 0;         // USB streaming input terminal
     uint8_t streamInterface = 0;
     uint8_t alternate = 0;
@@ -35,11 +38,13 @@ inline bool Uac2ParsePlayback(const uint8_t* d, uint32_t length, uint8_t wantBit
     out = {};
     struct Terminal { uint8_t id, clock; uint16_t type; };
     Terminal terminals[16]{}; unsigned terminalCount = 0;
-    struct Feature { uint8_t id, source, channels; uint32_t volume; };
+    struct Feature { uint8_t id, source, channels; uint32_t volume, write; };
     Feature features[16]{}; unsigned featureCount = 0;
     struct Clock { uint8_t id, input; bool source; };
     Clock clocks[16]{}; unsigned clockCount = 0;
     uint8_t ifNum = 0, ifAlt = 0, ifClass = 0, ifSub = 0;
+    uint8_t controlInterface = 0, noticeEp = 0, noticeInterval = 0;
+    uint16_t noticeMaxPacket = 0;
     // Candidate alternate being collected.
     Uac2Playback cand{}; bool candOk = false;
     auto finish = [&]() {
@@ -55,9 +60,14 @@ inline bool Uac2ParsePlayback(const uint8_t* d, uint32_t length, uint8_t wantBit
         if (type == 4 && len >= 9) {
             finish();
             ifNum = p[2]; ifAlt = p[3]; ifClass = p[5]; ifSub = p[6];
-            if (ifClass == 1 && ifSub == 1) { out.controlInterface = ifNum; cand.controlInterface = ifNum; }
+            if (ifClass == 1 && ifSub == 1 && !ifAlt && p[7] == 0x20) {
+                controlInterface = ifNum;
+                noticeEp = noticeInterval = 0; noticeMaxPacket = 0;
+            }
             if (ifClass == 1 && ifSub == 2 && ifAlt) {
                 candOk = true; cand.streamInterface = ifNum; cand.alternate = ifAlt;
+                cand.controlInterface = controlInterface; cand.noticeEp = noticeEp;
+                cand.noticeInterval = noticeInterval; cand.noticeMaxPacket = noticeMaxPacket;
             }
         } else if (type == 0x24 && ifClass == 1 && ifSub == 1 && len >= 3) {
             const uint8_t sub = p[2];
@@ -69,16 +79,23 @@ inline bool Uac2ParsePlayback(const uint8_t* d, uint32_t length, uint8_t wantBit
                 clocks[clockCount++] = {p[3], p[5], false};
             else if (sub == 6 && len >= 6 && featureCount < 16) {   // feature unit
                 const uint8_t n = uint8_t((len - 6) / 4);
-                uint32_t mask = 0;
+                uint32_t readable = 0, writable = 0;
                 for (uint8_t c = 0; c < n && c < 32; ++c) {
-                    const uint32_t controls = uint32_t(p[5 + 4 * c]) | uint32_t(p[6 + 4 * c]) << 8;
-                    if (controls & 0x0c) mask |= 1u << c; // volume control present
+                    const uint8_t volume = (p[5 + 4 * c] >> 2) & 3;
+                    if (volume & 1) readable |= 1u << c;
+                    if (volume == 3) writable |= 1u << c;
                 }
-                features[featureCount++] = {p[3], p[4], uint8_t(n ? n - 1 : 0), mask};
+                features[featureCount++] = {p[3], p[4], uint8_t(n ? n - 1 : 0), readable, writable};
             }
         } else if (type == 0x24 && candOk && len >= 3) {
             if (p[2] == 1 && len >= 16) { cand.terminalId = p[3]; cand.channels = p[10]; }
             else if (p[2] == 2 && len >= 6) { cand.subslot = p[4]; cand.bits = p[5]; }
+        } else if (type == 5 && len >= 7 && ifClass == 1 && ifSub == 1 && !ifAlt) {
+            const uint16_t packet = uint16_t(p[4] | p[5] << 8);
+            if ((p[3] & 3) == 3 && (p[2] & 0x80) && (p[2] & 0x0f) &&
+                (packet & 0x7ff) >= 6 && p[6] && !noticeEp) {
+                noticeEp = p[2]; noticeInterval = p[6]; noticeMaxPacket = packet;
+            }
         } else if (type == 5 && len >= 7 && candOk) {
             const uint8_t attr = p[3];
             const uint16_t mp = uint16_t(p[4] | p[5] << 8);
@@ -110,10 +127,43 @@ inline bool Uac2ParsePlayback(const uint8_t* d, uint32_t length, uint8_t wantBit
         if (features[i].source == out.terminalId) {
             out.featureId = features[i].id; out.featureChannels = features[i].channels;
             out.featureVolumeMask = features[i].volume;
+            out.featureVolumeWriteMask = features[i].write;
         }
     out.found = out.clockId && out.dataEp && out.feedbackEp && out.subslot && out.channels &&
                 out.dataMaxPacket && (out.dataMaxPacket & 0x7ff) >= out.subslot * out.channels;
     return out.found;
+}
+
+// Brook sends only two playback channels to the EVO4. Channels 3 and 4
+// advertised by feature unit 10 feed its digital loopback and stall SET_CUR.
+inline uint32_t Uac2StereoVolumeChannels(uint32_t mask)
+{
+    if ((mask & 6u) == 6u) return 6u;
+    return mask & 1u; // a master control can also govern both speakers
+}
+
+inline constexpr int16_t Uac2MixerLimitQ8 = -20 * 256;
+inline constexpr unsigned Uac2InterruptBytes = 6;
+
+// Audio 2.0 Table 6-1. Endpoint/interface and vendor notifications do not
+// identify this feature unit. A master change requests a stereo refresh.
+inline uint32_t Uac2VolumeNotice(const Uac2Playback& p, const uint8_t* data, uint32_t length,
+                                uint32_t channels)
+{
+    if (!data || length != Uac2InterruptBytes || data[0] || data[4] != p.controlInterface ||
+        data[5] != p.featureId || !p.featureId) return 0;
+    const uint8_t attribute = data[1], channel = data[2], selector = data[3];
+    if (!(attribute == 1 && selector == 2) &&
+        !(attribute == 3 && (selector == 0 || selector == 2))) return 0;
+    return channel == 0 ? channels : channel <= 2 ? channels & (1u << channel) : 0;
+}
+
+inline uint32_t Uac2VolumePercent(int16_t current, int16_t minimum, int16_t limit)
+{
+    if (current <= minimum) return 0;
+    if (current >= limit || limit <= minimum) return 100;
+    const uint32_t range = uint32_t(int(limit) - minimum);
+    return (uint32_t(int(current) - minimum) * 100 + range / 2) / range;
 }
 
 // Explicit feedback for high speed: frames per microframe in 16.16. Devices

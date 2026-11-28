@@ -14,7 +14,7 @@ static void linuxCodes()
     CHECK(SC_MUTE == 113 && SC_VOLUMEDOWN == 114 && SC_VOLUMEUP == 115);
     CHECK(SC_PLAYPAUSE == 164 && SC_NEXTSONG == 163 && SC_PREVIOUSSONG == 165 && SC_STOPCD == 166);
     // No overlap with Brook's synthetic E0 codes or the Super codes.
-    for (uint8_t sc : UsbConsumerKeys) CHECK(sc < SC_EXT_UP || sc > SC_EXT_PGDN);
+    for (unsigned i = 0; i < 7; ++i) CHECK(UsbConsumerKeys[i] < SC_EXT_UP || UsbConsumerKeys[i] > SC_EXT_PGDN);
     CHECK(IsVolumeKey(113) && IsVolumeKey(115) && !IsVolumeKey(116) && !IsVolumeKey(SC_PLAYPAUSE));
     CHECK(IsMediaPlayerKey(SC_NEXTSONG) && IsMediaPlayerKey(SC_STOPCD) && !IsMediaPlayerKey(SC_MUTE));
 }
@@ -81,21 +81,21 @@ static void consumerArray()
 {
     UsbConsumerLayout l;
     CHECK(UsbConsumerParse(ArrayDescriptor, sizeof(ArrayDescriptor), l));
-    CHECK(l.reportIds && l.fieldCount == 1 && l.fields[0].reportId == 3 && l.fields[0].array);
-    CHECK(l.fields[0].bitOffset == 0 && l.fields[0].bitSize == 16);
-    uint8_t owned = 0, pressed = 0;
+    CHECK(l.reportIds && l.fieldCount == 2 && l.fields[1].reportId == 3 && l.fields[1].array);
+    CHECK(l.fields[1].bitOffset == 0 && l.fields[1].bitSize == 16);
+    uint16_t owned = 0, pressed = 0;
     const uint8_t up[] = {3, 0xE9, 0x00}, none[] = {3, 0, 0}, play[] = {3, 0xCD, 0x00}, sys[] = {2, 0x01};
     CHECK(UsbConsumerDecode(l, up, sizeof(up), &owned, &pressed) && pressed == UsbConsumerKeyBit(SC_VOLUMEUP));
     CHECK(owned == 0x7f);
     CHECK(UsbConsumerDecode(l, play, sizeof(play), &owned, &pressed) && pressed == UsbConsumerKeyBit(SC_PLAYPAUSE));
     CHECK(UsbConsumerDecode(l, none, sizeof(none), &owned, &pressed) && !pressed);
-    CHECK(!UsbConsumerDecode(l, sys, sizeof(sys), &owned, &pressed));  // System Control: not ours
+    CHECK(UsbConsumerDecode(l, sys, sizeof(sys), &owned, &pressed) && pressed == UsbConsumerKeyBit(116));
     const uint8_t unrelated[] = {3, 0x23, 0x02};  // AC Home (0x223)
     CHECK(UsbConsumerDecode(l, unrelated, sizeof(unrelated), &owned, &pressed) && !pressed);
     const uint8_t outOfRange[] = {3, 0xFF, 0xFF};
     CHECK(UsbConsumerDecode(l, outOfRange, sizeof(outOfRange), &owned, &pressed) && !pressed);
     const uint8_t shortReport[] = {3};
-    CHECK(UsbConsumerDecode(l, shortReport, sizeof(shortReport), &owned, &pressed) && !pressed);
+    CHECK(!UsbConsumerDecode(l, shortReport, sizeof(shortReport), &owned, &pressed) && !pressed);
 
     UsbConsumerState s; Edges e;
     auto emit = [&](uint8_t sc, bool down) { e.push_back({sc, down}); };
@@ -111,7 +111,7 @@ static void consumerBitmap()
     UsbConsumerLayout l;
     CHECK(UsbConsumerParse(BitmapDescriptor, sizeof(BitmapDescriptor), l));
     CHECK(!l.reportIds && l.fieldCount == 1 && !l.fields[0].array && l.fields[0].count == 7);
-    uint8_t owned = 0, pressed = 0;
+    uint16_t owned = 0, pressed = 0;
     const uint8_t a[] = {0x01}, b[] = {0x06}, c[] = {0x78}, z[] = {0x80};
     CHECK(UsbConsumerDecode(l, a, 1, &owned, &pressed) && pressed == UsbConsumerKeyBit(SC_VOLUMEUP));
     CHECK(UsbConsumerDecode(l, b, 1, &owned, &pressed) &&
@@ -130,7 +130,7 @@ static void consumerBitmap()
 static void rejects()
 {
     UsbConsumerLayout l;
-    CHECK(!UsbConsumerParse(VendorDescriptor, sizeof(VendorDescriptor), l));
+    CHECK(UsbConsumerParse(VendorDescriptor, sizeof(VendorDescriptor), l) && !l.HasControl());
     CHECK(!UsbConsumerParse(ArrayDescriptor, 5, l));  // truncated mid-item... or no consumer field
     const uint8_t truncated[] = {0x05, 0x0C, 0x26, 0x9C};
     CHECK(!UsbConsumerParse(truncated, sizeof(truncated), l));
@@ -150,8 +150,53 @@ static void findInterface()
     };
     UsbConsumerInterface i{};
     CHECK(UsbConsumerFindInterface(config, sizeof(config), 0, i));
+    CHECK(i.number == 0 && i.subclass == 1 && i.protocol == 1);
+    CHECK(UsbConsumerFindInterface(config, sizeof(config), 1, i));
     CHECK(i.number == 1 && i.in == 0x82 && i.packet == 4 && i.interval == 10 && i.descriptorBytes == 54);
     CHECK(!UsbConsumerFindInterface(config, sizeof(config), 2, i));
+}
+
+// Logitech 046d:c52b rev 12.10, interface 1. The capture lists the four
+// collections separately. Concatenate them as the USB report descriptor.
+// https://github.com/libusb/hidapi/discussions/593 (MI_01, Col01 through Col04)
+static const uint8_t LogitechReceiver[] = {
+    0x05, 0x01, 0x09, 0x02, 0xa1, 0x01, 0x09, 0x01, 0xa1, 0x00,
+    0x85, 0x02, 0x05, 0x09, 0x19, 0x01, 0x29, 0x10, 0x15, 0x00,
+    0x25, 0x01, 0x75, 0x01, 0x95, 0x10, 0x81, 0x02, 0x05, 0x01,
+    0x09, 0x30, 0x09, 0x31, 0x16, 0x01, 0xf8, 0x26, 0xff, 0x07,
+    0x75, 0x0c, 0x95, 0x02, 0x81, 0x06, 0x09, 0x38, 0x15, 0x81,
+    0x25, 0x7f, 0x75, 0x08, 0x95, 0x01, 0x81, 0x06, 0x05, 0x0c,
+    0x0a, 0x38, 0x02, 0x15, 0x81, 0x25, 0x7f, 0x75, 0x08, 0x95,
+    0x01, 0x81, 0x06, 0xc0, 0xc0,
+    0x05, 0x0c, 0x09, 0x01, 0xa1, 0x01, 0x85, 0x03, 0x19, 0x01,
+    0x2a, 0xff, 0x02, 0x15, 0x01, 0x26, 0xff, 0x02, 0x75, 0x10,
+    0x95, 0x02, 0x81, 0x00, 0xc0,
+    0x05, 0x01, 0x09, 0x80, 0xa1, 0x01, 0x85, 0x04, 0x09, 0x82,
+    0x09, 0x81, 0x09, 0x83, 0x15, 0x01, 0x25, 0x03, 0x75, 0x02,
+    0x95, 0x01, 0x81, 0x00, 0x75, 0x06, 0x95, 0x01, 0x81, 0x03, 0xc0,
+    0x06, 0xbc, 0xff, 0x09, 0x88, 0xa1, 0x01, 0x85, 0x08, 0x19,
+    0x01, 0x29, 0xff, 0x15, 0x01, 0x26, 0xff, 0x00, 0x75, 0x08,
+    0x95, 0x01, 0x81, 0x00, 0xc0,
+};
+
+static void mixedReceiver()
+{
+    UsbConsumerLayout l{};
+    CHECK(UsbConsumerParse(LogitechReceiver, sizeof(LogitechReceiver), l));
+    CHECK(l.pointer && l.HasControl() && l.ParsedReportProtocol() && l.reportCount == 4);
+    UsbHidDecoded d{};
+    const uint8_t pointer[] = {2, 3, 0x80, 0xD4, 0xEF, 0x12, 0xFE, 3};
+    CHECK(UsbHidDecode(l, pointer, sizeof(pointer), d));
+    CHECK(d.pointer && !d.owned && d.dx == -44 && d.dy == 302 && d.wheel == -2 && d.pan == 3);
+    CHECK(d.buttons == 3 && d.buttonMask == 7);
+    CHECK(!UsbHidDecode(l, pointer, sizeof(pointer) - 1, d));
+    const uint8_t volume[] = {3, 0xE9, 0, 0xEA, 0};
+    CHECK(UsbHidDecode(l, volume, sizeof(volume), d));
+    CHECK(!d.pointer && d.pressed == (UsbConsumerKeyBit(SC_VOLUMEUP) | UsbConsumerKeyBit(SC_VOLUMEDOWN)));
+    const uint8_t sleep[] = {4, 1}, systemRelease[] = {4, 0}, vendor[] = {8, 9};
+    CHECK(UsbHidDecode(l, sleep, sizeof(sleep), d) && d.pressed == UsbConsumerKeyBit(142));
+    CHECK(UsbHidDecode(l, systemRelease, sizeof(systemRelease), d) && !d.pressed);
+    CHECK(!UsbHidDecode(l, vendor, sizeof(vendor), d));
 }
 
 static void shortcuts()
@@ -186,7 +231,7 @@ static void shortcuts()
 int main()
 {
     linuxCodes(); ps2(); hidUsages(); bootKeyboardVolume(); consumerArray(); consumerBitmap(); rejects();
-    findInterface(); shortcuts();
+    findInterface(); mixedReceiver(); shortcuts();
     std::puts("test_media_keys OK");
     return 0;
 }

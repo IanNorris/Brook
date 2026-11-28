@@ -24,6 +24,7 @@
 #endif
 #ifndef BROOK_HOST_TEST
 #include "vfs.h"
+#include "compositor.h"
 #endif
 
 namespace brook {
@@ -120,6 +121,30 @@ bool AudioSetOutputControl(uint32_t control) {
     return true;
 }
 static uint32_t g_userControlSerial=0;
+static uint32_t g_hardwareControlSerial=0;
+uint32_t AudioHardwareOutputControlSerial()
+{
+    return __atomic_load_n(&g_hardwareControlSerial, __ATOMIC_ACQUIRE);
+}
+
+extern "C" void AudioSetHardwareOutputVolume(uint32_t percent)
+{
+    if (percent > 100) return;
+    uint32_t previous = AudioOutputControlSnapshot();
+    uint32_t desired;
+    do {
+        // The knob can change the volume of a muted mixer. It cannot unmute it
+        // or grant the output authorization disabled by the boot marker.
+        desired = (previous & (BROOK_AUDIO_MUTED | AudioUserUnmuteBit)) | percent;
+        if (desired == previous) return;
+    } while (!__atomic_compare_exchange_n(&g_outputControl, &previous, desired, false,
+                                           __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE));
+    __atomic_add_fetch(&g_userControlSerial, 1u, __ATOMIC_RELEASE);
+    __atomic_add_fetch(&g_hardwareControlSerial, 1u, __ATOMIC_RELEASE);
+#ifndef BROOK_HOST_TEST
+    CompositorWake();
+#endif
+}
 uint32_t AudioUserOutputControlSerial(){return __atomic_load_n(&g_userControlSerial,__ATOMIC_ACQUIRE);}
 bool AudioSetUserOutputControl(uint32_t control,bool explicitUnmute) {
     if(!brook_audio_control_valid(control))return false;
