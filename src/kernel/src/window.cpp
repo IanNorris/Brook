@@ -42,6 +42,7 @@
 #include "launcher_power.h"
 #include "shell.h"
 #include "shell_service.h"
+#include "system_notification.h"
 #include "process.h"
 #include "scheduler.h"
 #include "wayland_provider.h"

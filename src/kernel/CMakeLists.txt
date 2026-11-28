@@ -355,6 +355,7 @@ add_executable(kernel
     src/chrome_launcher.cpp
     src/launcher_model.cpp
     src/shell_service.cpp
+    src/system_notification.cpp
     src/terminal.cpp
     src/rtc.cpp
     src/boot_timezone.cpp

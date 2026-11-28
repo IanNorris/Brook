@@ -37,6 +37,7 @@
 #include "memory/physical_memory.h"
 #include "apic.h"
 #include "klog.h"
+#include "system_notification.h"
 #include "profiler.h"
 #include "module.h"
 #include "audio.h"
@@ -1408,6 +1409,8 @@ static int ExecCommand(int argc, const char* const* argv, bool guardedDesktopBoo
         return 0;
     }
 
+    if (StrEq(cmd, "notifications")) { SystemNoticePrintHistory(); return 0; }
+
     // Built-in: log — dump kernel log
     if (StrEq(cmd, "log"))
     {
@@ -1736,6 +1739,7 @@ static void CmdHelp()
     KPrintf("  reboot             Reboot\n");
     KPrintf("  panic [msg]        Trigger test panic\n");
     KPrintf("  log                Dump kernel log\n");
+    KPrintf("  notifications      Show system notification history\n");
     KPrintf("  modload <path>     Load a kernel module\n");
     KPrintf("  modunload <name>   Unload a kernel module\n");
     KPrintf("  modlist            List loaded modules\n");

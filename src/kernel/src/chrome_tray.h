@@ -24,6 +24,8 @@ struct ChromeTrayMenuRow {
     uint8_t enabled, separator, submenu;
 };
 
+enum class SystemNoticeSeverity : uint8_t { Info, Warning, Critical };
+
 struct ChromeNotice {
     uint32_t id, actionCount;
     char app[64], title[128], body[224];
@@ -107,9 +109,20 @@ inline DesktopRect ChromeNoticeActionRect(const ChromeStyle& s, const DesktopRec
     return {rect.x + pad + int(index) * (width + gap), rect.y + rect.h - pad - h, width, h};
 }
 
+// Shared by the shell renderer and its pointer dispatcher.
+inline int32_t ChromeNoticeHit(const ChromeStyle& style, DesktopRect rect,
+                               uint32_t actions, int32_t x, int32_t y)
+{
+    if (!rect.contains(x, y)) return -2;
+    if (ChromeNoticeCloseRect(style, rect).contains(x, y)) return -1;
+    for (uint32_t i = 0; i < actions; ++i)
+        if (ChromeNoticeActionRect(style, rect, actions, i).contains(x, y)) return int32_t(i);
+    return -2;
+}
+
 void ChromeBuildAppTrayMenu(const ChromeTrayState&, DesktopRect, int32_t mx, int32_t my,
                             const ChromeStyle&, ChromeDisplayList&, bool pinnable = false, bool pinned = false);
 void ChromeBuildNotice(const ChromeNotice&, DesktopRect, int32_t mx, int32_t my,
-                       const ChromeStyle&, ChromeDisplayList&);
+                       const ChromeStyle&, ChromeDisplayList&, SystemNoticeSeverity = SystemNoticeSeverity::Info);
 
 } // namespace brook

@@ -1028,9 +1028,12 @@ void ChromeBuildAppTrayMenu(const ChromeTrayState& state, DesktopRect rect, int3
 }
 
 void ChromeBuildNotice(const ChromeNotice& notice, DesktopRect rect, int32_t mx, int32_t my,
-                       const ChromeStyle& s, ChromeDisplayList& dl)
+                       const ChromeStyle& s, ChromeDisplayList& dl, SystemNoticeSeverity severity)
 {
     PanelFrame(dl, s, rect);
+    if (severity != SystemNoticeSeverity::Info)
+        dl.Fill(rect.x + Px(s, 5), rect.y + Px(s, 12), Px(s, 3), rect.h - Px(s, 24),
+                severity == SystemNoticeSeverity::Critical ? 0xffe5484du : 0xffd99a24u);
     const int x = rect.x + Px(s, 16), y = rect.y + Px(s, 12);
     const auto close = ChromeNoticeCloseRect(s, rect);
     const auto& p = s.P();

@@ -104,6 +104,7 @@ struct ChromeShellModel {
     uint32_t buildFirstRow;
     bool buildPopup;
     ChromeShellKind kind;
+    SystemNoticeSeverity noticeSeverity;
     DesktopRect rect;
     int32_t mouseX, mouseY;
     uint64_t uptimeMs, hudTick;
@@ -187,7 +188,7 @@ inline void BuildShellModel(const ChromeShellModel& model, const ChromeStyle& st
                                model.popupPinnable, model.popupPinned);
         break;
     case ChromeShellKind::Notification:
-        ChromeBuildNotice(model.tray.notice, model.rect, model.mouseX, model.mouseY, style, list);
+        ChromeBuildNotice(model.tray.notice, model.rect, model.mouseX, model.mouseY, style, list, model.noticeSeverity);
         break;
     case ChromeShellKind::PerformanceHud:
         ChromeBuildPerformanceHud({model.rect, model.telemetry.View(), model.hudTick, model.popupPinned,

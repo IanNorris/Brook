@@ -1,4 +1,5 @@
 #include "shell_service.h"
+#include "system_notification.h"
 
 #include "chrome_shell_model.h"
 #include "chrome_shell_wire.h"
@@ -270,7 +271,7 @@ template<size_t N> bool TrayString(const char (&text)[N])
 bool ValidTray(const ChromeTrayState& tray)
 {
     if (tray.itemCount > TrayItemLimit || tray.menuCount > TrayMenuLimit ||
-        tray.notice.actionCount > NoticeActionLimit) return false;
+        tray.notice.actionCount > NoticeActionLimit || SystemNoticeId(tray.notice.id)) return false;
     bool owner = tray.menuCount == 0 && tray.menuOwner == 0;
     for (uint32_t i = 0; i < tray.itemCount; ++i) {
         const auto& item = tray.items[i];
