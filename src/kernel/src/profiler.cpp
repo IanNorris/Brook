@@ -25,7 +25,8 @@
 #include "scheduler.h"
 #include "smp.h"
 #include "serial.h"
-#include "vfs.h"
+#include "vfs_path.h"
+#include "kprintf.h"
 #include "rtc.h"
 #include "memory/heap.h"
 #include "native_tsc_observe.h"
@@ -113,7 +114,14 @@ struct PerCpuBuffer {
     uint32_t          dropped;    // samples dropped when buffer full
 };
 
-static constexpr uint32_t MAX_PROFILER_CPUS = 8;
+// Cover the 12-thread RTX desktop. The ring is large on trace builds, so
+// cap it explicitly and report the actual captured CPU count in PROF_BEGIN.
+static constexpr uint32_t MAX_PROFILER_CPUS = 16;
+static uint32_t ProfileCpuCount()
+{
+    const auto count = SmpGetCpuCount();
+    return count < MAX_PROFILER_CPUS ? count : MAX_PROFILER_CPUS;
+}
 static PerCpuBuffer g_cpuBuf[MAX_PROFILER_CPUS];
 
 // ---------------------------------------------------------------------------
@@ -289,12 +297,97 @@ void ProfilerTraceGpu(uint16_t origin, unsigned stage, uint64_t id,
 // ISR hot path — called from LAPIC timer handler on every CPU
 // ---------------------------------------------------------------------------
 
+// A single opt-in sample. Readers reserve control independently of the ISR.
+// Armed -> Writing is the ISR's sole ownership transfer. While Writing, the
+// command cannot replace the target or read the payload. No remote stack is
+// read and a writer never waits for a reader.
+enum ThreadSamplePhase : uint8_t { Idle, Armed, Writing, Ready, Expired };
+static uint8_t g_threadSamplePhase = ThreadSamplePhase::Idle;
+static bool g_threadSampleControl;
+static uint16_t g_threadSampleTid;
+static uint64_t g_threadSampleIncarnation;
+static uint64_t g_threadSampleDeadline;
+static constexpr uint64_t ThreadSampleTimeoutMs = 250;
+static ProfilerThreadSample g_threadSample;
+
+static bool ThreadSampleMatches(const Process* task)
+{
+    return task &&
+        task->pid == __atomic_load_n(&g_threadSampleTid, __ATOMIC_RELAXED) &&
+        task->incarnation == __atomic_load_n(&g_threadSampleIncarnation, __ATOMIC_RELAXED);
+}
+
+static void SampleWatchedThread(uint64_t rip, uint64_t cs, uint64_t rbp)
+{
+    if (__atomic_load_n(&g_threadSamplePhase, __ATOMIC_ACQUIRE) != ThreadSamplePhase::Armed)
+        return;
+    const auto* task = ProcessCurrent();
+    if (!ThreadSampleMatches(task)) return;
+    uint8_t expected = ThreadSamplePhase::Armed;
+    if (!__atomic_compare_exchange_n(&g_threadSamplePhase, &expected, ThreadSamplePhase::Writing,
+                                     false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+        return;
+    // Rearming can race the preliminary match. Verify the stable target now
+    // that the writer owns it, and never publish a sample taken after expiry.
+    const uint64_t now = ApicTickCount();
+    if (!ThreadSampleMatches(task) || now >= g_threadSampleDeadline) {
+        __atomic_store_n(&g_threadSamplePhase,
+                         now >= g_threadSampleDeadline ? ThreadSamplePhase::Expired : ThreadSamplePhase::Armed,
+                         __ATOMIC_RELEASE);
+        return;
+    }
+    auto& sample = g_threadSample;
+    sample.tick = now;
+    sample.cpu = SmpCurrentCpuIndex();
+    sample.userMode = (cs & 3) != 0;
+    sample.frames[0] = rip;
+    sample.depth = 1;
+    if (!sample.userMode && rbp) {
+        sample.depth += CaptureCallers(sample.cpu, rbp, task->kernelStackBase, task->kernelStackTop,
+                                     sample.frames + 1, ProfilerThreadSample::MaxFrames - 1, false);
+    }
+    __atomic_store_n(&g_threadSamplePhase, ThreadSamplePhase::Ready, __ATOMIC_RELEASE);
+}
+
+int ProfilerPollThreadSample(uint16_t tid, uint64_t incarnation, ProfilerThreadSample& out)
+{
+    if (!tid || !incarnation) return -22;
+    if (__atomic_exchange_n(&g_threadSampleControl, true, __ATOMIC_ACQUIRE)) return -16;
+    struct ReleaseControl {
+        ~ReleaseControl() { __atomic_store_n(&g_threadSampleControl, false, __ATOMIC_RELEASE); }
+    } control;
+
+    auto phase = __atomic_load_n(&g_threadSamplePhase, __ATOMIC_ACQUIRE);
+    if (phase == ThreadSamplePhase::Writing) return -16;
+    const uint64_t now = ApicTickCount();
+    const bool same = tid == g_threadSampleTid && incarnation == g_threadSampleIncarnation;
+    const bool expired = now >= g_threadSampleDeadline;
+    if (phase == ThreadSamplePhase::Ready && same) {
+        out = g_threadSample;
+        __atomic_store_n(&g_threadSamplePhase, ThreadSamplePhase::Idle, __ATOMIC_RELEASE);
+        return 0;
+    }
+    if (phase == ThreadSamplePhase::Armed && !expired) return same ? -11 : -16;
+    if (phase != ThreadSamplePhase::Idle) {
+        if (!__atomic_compare_exchange_n(&g_threadSamplePhase, &phase, ThreadSamplePhase::Idle,
+                                         false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+            return -16;
+        if (same && (phase == ThreadSamplePhase::Expired || (expired && phase == ThreadSamplePhase::Armed))) return -110;
+    }
+    __atomic_store_n(&g_threadSampleTid, tid, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_threadSampleIncarnation, incarnation, __ATOMIC_RELAXED);
+    g_threadSampleDeadline = now + ThreadSampleTimeoutMs;
+    __atomic_store_n(&g_threadSamplePhase, ThreadSamplePhase::Armed, __ATOMIC_RELEASE);
+    return -11;
+}
+
 // Sample every Nth tick to reduce data volume.  10 = one sample per 10ms
 // per CPU.  8 CPUs × 100 Hz × 8s = 6400 samples ≈ 100 KB on disk.
 static constexpr uint32_t SAMPLE_DIVIDER = 10;
 
 void ProfilerSample(uint64_t interruptedRip, uint64_t interruptedCs, uint64_t interruptedRbp)
 {
+    SampleWatchedThread(interruptedRip, interruptedCs, interruptedRbp);
     if (!g_profilerEnabled) return;
 
     // Auto-stop after duration
@@ -507,7 +600,7 @@ static uint32_t FormatEvent(const ProfileSample& s, char* buf)
         buf[p++] = 'C'; buf[p++] = 'S'; buf[p++] = ' ';
         p = AppendDec(buf, p, s.tick);
         buf[p++] = ' ';
-        buf[p++] = '0' + s.cpu;
+        p = AppendDec(buf, p, s.cpu);
         buf[p++] = ' ';
         p = AppendHex4(buf, p, s.pid);
         buf[p++] = ' ';
@@ -527,7 +620,7 @@ static uint32_t FormatEvent(const ProfileSample& s, char* buf)
         buf[p++] = ' ';
         p = AppendHex4(buf, p, s.pid);
         buf[p++] = ' ';
-        buf[p++] = '0' + s.cpu;
+        p = AppendDec(buf, p, s.cpu);
         buf[p++] = ' ';
         buf[p++] = '0' + s.flags;
         buf[p++] = ' ';
@@ -578,18 +671,23 @@ static constexpr uint32_t kProfSyncDrains = 5;
 static constexpr uint32_t kProfDirMax = 96;
 static char g_profileDir[kProfDirMax] = "/boot";
 
-bool ProfilerSetOutputDir(const char* dir)
+// Called only while the start claim is held and the worker is idle.
+static bool ProfileSetOutputDir(const char* dir)
 {
-    if (ProfilerIsRunning() || !dir || dir[0] != '/') return false;
+    if (!dir) dir = "/boot";
+    if (dir[0] != '/') return false;
     uint32_t n = 0;
-    while (dir[n] && dir[n] != ' ' && dir[n] != '\n') { if (++n >= kProfDirMax) return false; }
+    while (dir[n]) {
+        if (n + 1 >= kProfDirMax || static_cast<unsigned char>(dir[n]) < 33 ||
+            static_cast<unsigned char>(dir[n]) > 126)
+            return false;
+        ++n;
+    }
     while (n > 1 && dir[n - 1] == '/') --n;
-    for (uint32_t i = 0; i < n; ++i) g_profileDir[i] = dir[i];
+    __builtin_memcpy(g_profileDir, dir, n);
     g_profileDir[n] = '\0';
     return true;
 }
-
-const char* ProfilerOutputDir() { return g_profileDir; }
 
 // Generate a timestamped profile path: <dir>/PROF_YYYYMMDD_HHMMSS.TXT
 // Falls back to <dir>/profile.txt if RTC is unavailable.
@@ -597,6 +695,8 @@ static void BuildProfilePath(char* out, uint32_t outLen)
 {
     uint32_t i = 0;
     for (const char* p = g_profileDir; *p && i + 1 < outLen; p++) out[i++] = *p;
+    // '/' already includes the separator for a root-level capture.
+    if (i == 1 && out[0] == '/') i = 0;
     uint64_t epoch = RtcNow();
     if (epoch == 0 || outLen < i + 40)
     {
@@ -663,6 +763,7 @@ struct ProfileWriter {
     uint32_t bufPos;
     uint32_t written;   // total sample lines written so far
     int      error;
+    char     path[kProfDirMax + 48];
 };
 
 static void ProfileWriterFlush(ProfileWriter& pw)
@@ -671,6 +772,8 @@ static void ProfileWriterFlush(ProfileWriter& pw)
         pw.error=ProfilerWriteAll([&pw](const char* data,uint32_t length) {
             return VfsWrite(pw.file,data,length,&pw.fileOff);
         },pw.buf,pw.bufPos);
+        if (pw.error)
+            KPrintf("PROFILER: write %s failed (%d) at %lu bytes\n", pw.path, pw.error, pw.fileOff);
         pw.bufPos = 0;
     }
 }
@@ -692,32 +795,34 @@ static void ProfileWriterAppend(ProfileWriter& pw, const char* src, uint32_t len
 // Open the profile file and write the PROF_BEGIN header.
 static bool ProfileWriterOpen(ProfileWriter& pw)
 {
-    char profPath[kProfDirMax + 48];
-    BuildProfilePath(profPath, sizeof(profPath));
-    pw.file     = VfsOpen(profPath, VFS_O_WRITE | VFS_O_CREATE | VFS_O_TRUNC);
-    pw.buf      = nullptr;
-    pw.fileOff  = 0;
-    pw.bufPos   = 0;
-    pw.written  = 0;
-    pw.error    = 0;
-
-    if (!pw.file) {
-        pw.error=-5;
-        SerialPrintf("PROFILER: failed to create %s\n", profPath);
-        return false;
-    }
-    SerialPrintf("PROFILER: writing to %s\n", profPath);
-
+    pw = {};
+    BuildProfilePath(pw.path, sizeof(pw.path));
     pw.buf = static_cast<char*>(kmalloc(kProfBufSize));
     if (!pw.buf) {
-        pw.error=-12;
-        SerialPrintf("PROFILER: kmalloc failed for write buffer\n");
-        VfsClose(pw.file);
-        pw.file = nullptr;
+        pw.error = -12;
+        KPrintf("PROFILER: buffer allocation for %s failed (%d)\n", pw.path, pw.error);
         return false;
     }
 
-    uint32_t cpuCount = SmpGetCpuCount();
+    // Use the same retained object walk as openat(2), from the initial
+    // namespace root. The legacy string walk can miss bind mounts whose
+    // attachment identity does not match a global pathname.
+    VfsPath root{};
+    pw.error = VfsPathRoot(&root);
+    if (!pw.error)
+        pw.file = VfsOpenAt(root, root, pw.path,
+            VFS_O_WRITE | VFS_O_CREATE | VFS_O_EXCL, 0644, 0, &pw.error);
+    VfsPathRelease(root);
+    if (!pw.file) {
+        if (!pw.error) pw.error = -5;
+        kfree(pw.buf);
+        pw.buf = nullptr;
+        KPrintf("PROFILER: create %s failed (%d)\n", pw.path, pw.error);
+        return false;
+    }
+    KPrintf("PROFILER: writing to %s\n", pw.path);
+
+    uint32_t cpuCount = ProfileCpuCount();
     char hdr[80]; uint32_t p = 0;
     p = AppendStr(hdr, p, "PROF_BEGIN ");
     p = AppendDec(hdr, p, cpuCount);
@@ -744,7 +849,7 @@ static bool ProfileWriterOpen(ProfileWriter& pw)
 static void ProfileWriterDrain(ProfileWriter& pw)
 {
     if (!pw.file || pw.error) return;
-    uint32_t cpuCount = SmpGetCpuCount();
+    uint32_t cpuCount = ProfileCpuCount();
     char lineBuf[300];
     for (uint32_t c = 0; c < cpuCount; c++) {
         PerCpuBuffer& buf = g_cpuBuf[c];
@@ -773,7 +878,11 @@ static void ProfileWriterSync(ProfileWriter& pw)
 {
     if (!pw.file) return;
     ProfileWriterFlush(pw);
-    if(!pw.error)pw.error=VfsFsync(pw.file);
+    if (!pw.error) {
+        pw.error = VfsFsync(pw.file);
+        if (pw.error)
+            KPrintf("PROFILER: fsync %s failed (%d)\n", pw.path, pw.error);
+    }
 }
 
 // Write PROF_END, flush and close the file.
@@ -782,7 +891,7 @@ static void ProfileWriterClose(ProfileWriter& pw)
     if (!pw.file) return;
 
     uint32_t dropped = 0;
-    uint32_t cpuCount = SmpGetCpuCount();
+    uint32_t cpuCount = ProfileCpuCount();
     for (uint32_t c = 0; c < cpuCount; c++) dropped += g_cpuBuf[c].dropped;
 
     char ftr[80]; uint32_t p = 0;
@@ -793,8 +902,7 @@ static void ProfileWriterClose(ProfileWriter& pw)
     ftr[p++] = '\n';
     ProfileWriterAppend(pw, ftr, p);
 
-    ProfileWriterFlush(pw);
-    if(!pw.error)pw.error=VfsFsync(pw.file);
+    ProfileWriterSync(pw);
     kfree(pw.buf);
     VfsClose(pw.file);
     pw.file = nullptr;
@@ -851,7 +959,8 @@ static void ProfilerThreadFn(void* /*arg*/)
             continue;
         }
 #endif
-        if (g_profilerEnabled) {
+        if (g_profilerEnabled || g_profilerFlushReq) {
+            // Open even if a short capture stopped before this worker ran.
             // Open the profile file immediately so we can drain into it each
             // second.  This prevents the 4096-slot per-CPU ring buffers from
             // overflowing during long recordings.
@@ -863,7 +972,7 @@ static void ProfilerThreadFn(void* /*arg*/)
                 __atomic_store_n(&g_profilerEnabled,false,__ATOMIC_RELEASE);
             }
 
-            uint32_t cpuCount = SmpGetCpuCount();
+            uint32_t cpuCount = ProfileCpuCount();
             uint32_t drainsSinceSync = 0;
             while (g_profilerEnabled) {
                 Process* self = ProcessCurrent();
@@ -926,10 +1035,6 @@ static void ProfilerThreadFn(void* /*arg*/)
             }
             __atomic_store_n(&g_profilerFlushing, false, __ATOMIC_RELEASE);
         }
-        else if (g_profilerFlushReq) {
-            // Legacy: flush without continuous drain (shouldn't normally hit)
-            g_profilerFlushReq = false;
-        }
     }
 }
 
@@ -964,21 +1069,21 @@ static void StartProfile(uint32_t durationMs)
     __atomic_store_n(&g_profilerEnabled, true, __ATOMIC_RELEASE);
 
     // Wake the profiler thread (it sleeps indefinitely on the disabled flag)
-    if (g_profilerThread)
-        SchedulerUnblock(g_profilerThread);
+    __atomic_store_n(&g_profilerThread->pendingWakeup, 1, __ATOMIC_RELEASE);
+    SchedulerUnblock(g_profilerThread);
 
     SerialPrintf("PROFILER: recording started (%u ms, %u CPUs)\n",
                  durationMs, SmpGetCpuCount());
 }
 
-void ProfilerStart(uint32_t durationMs)
+int ProfilerStart(uint32_t durationMs, const char* outputDir)
 {
     ProfileStartClaim claim;
-    if (!claim.acquired || ProfilerIsRunning()) {
-        SerialPrintf("PROFILER: a capture is running or flushing\n");
-        return;
-    }
+    if (!g_profilerThread) return -19;
+    if (!claim.acquired || ProfilerIsRunning()) return -16;
+    if (!ProfileSetOutputDir(outputDir)) return -22;
     StartProfile(durationMs);
+    return 0;
 }
 
 #ifdef BROOK_GPU_SUBMISSION_TIMING
@@ -989,8 +1094,9 @@ int ProfilerStartFrameTrace(uint32_t durationMs, uint16_t group, uint64_t incarn
     const auto& tsc = NativeTscObserveRead();
     if (!tsc.capable || !tsc.consistent || !tsc.khz) return -95;
     ProfileStartClaim claim;
+    if (!g_profilerThread) return -19;
     if (!claim.acquired || ProfilerIsRunning()) return -16;
-    if (outputDir && !ProfilerSetOutputDir(outputDir)) return -22;
+    if (!ProfileSetOutputDir(outputDir)) return -22;
     g_traceStartTsc = TraceTime();
     g_traceTgid = group;
     g_traceIncarnation = incarnation;

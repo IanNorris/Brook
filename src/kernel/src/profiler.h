@@ -62,10 +62,8 @@ void ProfilerTraceGpu(uint16_t origin, unsigned stage, uint64_t id,
 void ProfilerInit();
 
 // Start profiling for 'durationMs' milliseconds (0 = until ProfilerStop).
-void ProfilerStart(uint32_t durationMs);
-// Directory for capture files (default "/boot"); absolute, no trailing slash needed.
-bool ProfilerSetOutputDir(const char* dir);
-const char* ProfilerOutputDir();
+// Output directory is absolute and defaults to "/boot".
+int ProfilerStart(uint32_t durationMs, const char* outputDir = nullptr);
 
 // Stop profiling early and flush remaining samples.
 void ProfilerStop();
@@ -74,6 +72,21 @@ void ProfilerStop();
 bool ProfilerIsRunning();
 // First output error for the most recently started capture, or zero.
 int ProfilerLastError();
+
+// One sample taken when this exact thread executes on a LAPIC tick.
+// User mode exposes only the interrupted IP. Kernel frames are bounded to
+// the local current stack and executable kernel/module text.
+struct ProfilerThreadSample {
+    static constexpr uint8_t MaxFrames = 8;
+    uint64_t tick;
+    uint64_t frames[MaxFrames];
+    uint32_t cpu;
+    uint8_t depth;
+    bool userMode;
+};
+// First request arms for up to 250 ms; -EAGAIN means retry, -ETIMEDOUT
+// means it did not run at a sampling tick. Success consumes the sample.
+int ProfilerPollThreadSample(uint16_t tid, uint64_t incarnation, ProfilerThreadSample& out);
 
 // Called from the LAPIC timer ISR on every CPU.
 // interruptedRip: the RIP from the interrupt frame.

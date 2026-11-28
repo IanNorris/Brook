@@ -6393,7 +6393,8 @@ void DebugHandleCommand(const char* cmd, uint32_t len)
             "Profiler:\n"
             "  proc dump PID /path [--full] - write a live ELF core\n"
             "  proc autodump on|off|status - control managed crash dumps\n"
-            "  prof start [ms]  - start profiler (ms=0 or omitted: indefinite)\n"
+            "  prof start [ms] [/dir] - start profiler (ms=0 or omitted: indefinite)\n"
+            "  prof sample TID [INC] - arm/poll a running thread's RIP and kernel frames\n"
 #ifdef BROOK_GPU_SUBMISSION_TIMING
             "  prof frame PID MS [/dir] - targeted frame and wait trace (1–4000 ms)\n"
 #endif
@@ -8910,24 +8911,78 @@ void DebugHandleCommand(const char* cmd, uint32_t len)
     }
 #endif
 
+    else if (StrStartsWith(cmd, "prof sample ")) {
+        const char* p = cmd + sizeof("prof sample ") - 1;
+        auto decimal = [&](uint64_t& value) {
+            if (*p < '0' || *p > '9') return false;
+            while (*p >= '0' && *p <= '9') {
+                const uint64_t digit = *p++ - '0';
+                if (value > (~uint64_t(0) - digit) / 10) return false;
+                value = value * 10 + digit;
+            }
+            return true;
+        };
+        uint64_t tid = 0, incarnation = 0;
+        const bool validTid = decimal(tid) && tid && tid < 0xffff;
+        const bool validInc = !*p || (*p++ == ' ' && decimal(incarnation) && incarnation && !*p);
+        if (!validTid || !validInc) {
+            DebugChannelSend("{\"error\":\"usage: prof sample TID [INC]\"}\n");
+            return;
+        }
+        auto* snapshot = static_cast<ProcessSnapshot*>(kmalloc(sizeof(ProcessSnapshot)));
+        if (!snapshot) {
+            DebugChannelSend("{\"errno\":12}\n");
+            return;
+        }
+        const bool valid = SchedulerSnapshotProcess(static_cast<uint16_t>(tid), snapshot) &&
+            (!incarnation || snapshot->incarnation == incarnation) &&
+            snapshot->state != ProcessState::Terminated;
+        if (valid) incarnation = snapshot->incarnation;
+        kfree(snapshot);
+        ProfilerThreadSample sample{};
+        const int err = valid ? ProfilerPollThreadSample(static_cast<uint16_t>(tid), incarnation, sample) : -3;
+        BridgeReply reply;
+        reply.text("{"); reply.field("errno", -err);
+        if (valid) {
+            reply.text(","); reply.field("tid", tid);
+            reply.text(","); reply.field("incarnation", incarnation);
+        }
+        if (!err) {
+            reply.text(","); reply.field("tick_ms", sample.tick);
+            reply.text(","); reply.field("cpu", sample.cpu);
+            reply.text(sample.userMode ? ",\"mode\":\"user\"" : ",\"mode\":\"kernel\"");
+            reply.text(",\"frames\":[");
+            for (uint8_t i = 0; i < sample.depth; ++i) {
+                if (i) reply.text(",");
+                reply.text("\"0x"); reply.number(sample.frames[i], true); reply.text("\"");
+            }
+            reply.text("]");
+        }
+        reply.text("}\n"); reply.send();
+    }
+
     // -----------------------------------------------------------------------
     // prof start [ms] — start profiler
     // -----------------------------------------------------------------------
     else if (StrStartsWith(cmd, "prof start")) {
         const char* rest = cmd + 10;
-        uint32_t durationMs = 0;
-        if (*rest == ' ') {
-            ParseUint(rest + 1, &durationMs);
-            // Optional output directory: prof start MS /abs/dir
-            const char* dir = rest + 1;
-            while (*dir >= '0' && *dir <= '9') ++dir;
-            while (*dir == ' ') ++dir;
-            if (*dir && !ProfilerSetOutputDir(dir)) {
-                DebugChannelSend("ERR: prof start [ms] [/absolute/dir]\n");
-                return;
-            }
+        if (*rest && *rest != ' ') {
+            DebugChannelSend("ERR: prof start [ms] [/absolute/dir]\n");
+            return;
         }
-        ProfilerStart(durationMs);
+        while (*rest == ' ') ++rest;
+        uint32_t durationMs = 0;
+        const char* dir = rest + ParseUint(rest, &durationMs);
+        while (*dir == ' ') ++dir;
+        const int error = ProfilerStart(durationMs, *dir ? dir : nullptr);
+        if (error) {
+            BridgeReply reply;
+            reply.text("ERR: profiler start failed, ");
+            reply.field("errno", -error);
+            reply.text("\n");
+            reply.send();
+            return;
+        }
         if (durationMs > 0) {
             char buf[64];
             int p = 0;
@@ -8956,8 +9011,12 @@ void DebugHandleCommand(const char* cmd, uint32_t len)
     else if (NetStrEq(cmd, "prof status")) {
         if (ProfilerIsRunning()) {
             DebugChannelSend("Profiler: RUNNING\n");
-        } else if(ProfilerLastError()) {
-            DebugChannelSend("Profiler: IDLE (last capture output failed)\n");
+        } else if (const int error = ProfilerLastError()) {
+            BridgeReply reply;
+            reply.text("Profiler: IDLE (last capture output failed) ");
+            reply.field("errno", -error);
+            reply.text("\n");
+            reply.send();
         } else {
             DebugChannelSend("Profiler: IDLE\n");
         }
