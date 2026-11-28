@@ -3,7 +3,7 @@
 // reference is kept (cwd=/proc/self must not create a Process ownership cycle).
 static constexpr uint32_t PROC_PID_EXE=5,PROC_PID_CWD=6,PROC_PID_ROOT=8;
 static_assert(NUM_PID_ENTRIES==16,"Update retained proc PID entry indices when changing the catalog");
-enum class ProcObjectKind : uint8_t { Root,Net,Pid,Task,Fds,GlobalFile,NetFile,PidFile,FdLink,Self,ThreadSelf,UserMap,Sys,SysKernel,OverflowId,NsDirectory,NsLink,FdInfoDir,FdInfoFile };
+enum class ProcObjectKind : uint8_t { Root,Net,Pid,Task,Fds,GlobalFile,NetFile,PidFile,FdLink,Self,ThreadSelf,UserMap,Sys,SysKernel,OverflowId,NsDirectory,NsLink,FdInfoDir,FdInfoFile,SysFs,SysFsInotify,InotifyLimit };
 struct ProcObject {
     VfsObject object;
     VfsObject* parent;
@@ -24,6 +24,7 @@ static const VfsObjectOps* ProcObjectOperations();
 static bool ProcObjectDirectory(ProcObjectKind kind)
 {
     return kind<=ProcObjectKind::Fds || kind==ProcObjectKind::Sys || kind==ProcObjectKind::SysKernel ||
+           kind==ProcObjectKind::SysFs || kind==ProcObjectKind::SysFsInotify ||
            kind==ProcObjectKind::NsDirectory || kind==ProcObjectKind::FdInfoDir;
 }
 static int ProcObjectSnapshot(const ProcObject* object,ProcessSnapshot* snapshot)
@@ -94,7 +95,7 @@ static void ProcObjectDestroy(VfsObject* object)
 static int ProcReportedInode(VfsObject* object,uint64_t* out)
 {
     static_assert(MAX_FDS<=ProcInodeIndexes,"Expand proc inode index domain with the descriptor limit");
-    static_assert(static_cast<uint32_t>(ProcObjectKind::FdInfoFile)<ProcInodeRoles);
+    static_assert(static_cast<uint32_t>(ProcObjectKind::InotifyLimit)<ProcInodeRoles);
     auto* value=static_cast<ProcObject*>(object->priv);
     return ProcInodeNumber(value->incarnation,static_cast<uint32_t>(value->kind),
                            value->taskMember,value->index,*out)?0:-75; // EOVERFLOW
@@ -183,7 +184,15 @@ static int ProcObjectLookup(VfsObject* object,const char* name,VfsObject** out,b
         return ProcObjectMake(ProcObjectKind::Pid,object,&snapshot,0,false,out);
     }
     if(value->kind==ProcObjectKind::Sys) {
+        if(StrEqProc(name,"fs"))return ProcObjectMake(ProcObjectKind::SysFs,object,nullptr,0,false,out);
         return StrEqProc(name,"kernel")?ProcObjectMake(ProcObjectKind::SysKernel,object,nullptr,0,false,out):-2;
+    }
+    if(value->kind==ProcObjectKind::SysFs)
+        return StrEqProc(name,"inotify")?ProcObjectMake(ProcObjectKind::SysFsInotify,object,nullptr,0,false,out):-2;
+    if(value->kind==ProcObjectKind::SysFsInotify) {
+        for(uint32_t i=0;i<3;++i)
+            if(StrEqProc(name,g_procInotifyNames[i]))return ProcObjectMake(ProcObjectKind::InotifyLimit,object,nullptr,i,false,out);
+        return -2;
     }
     if(value->kind==ProcObjectKind::SysKernel) {
         if(StrEqProc(name,"overflowuid") || StrEqProc(name,"overflowgid"))
@@ -191,8 +200,7 @@ static int ProcObjectLookup(VfsObject* object,const char* name,VfsObject** out,b
         return -2;
     }
     if(value->kind==ProcObjectKind::Net) {
-        static const char* names[]={"dev","tcp","udp","sockstat"};
-        for(uint32_t i=0;i<4;++i)if(StrEqProc(name,names[i]))return ProcObjectMake(ProcObjectKind::NetFile,object,nullptr,i,false,out);
+        for(uint32_t i=0;i<ProcNetFiles;++i)if(StrEqProc(name,g_procNetNames[i]))return ProcObjectMake(ProcObjectKind::NetFile,object,nullptr,i,false,out);
         return -2;
     }
     if(value->kind==ProcObjectKind::NsDirectory) {
@@ -352,8 +360,12 @@ static Vnode* ProcObjectOpen(VfsObject* object,int flags,int* error)
     else if(value->kind==ProcObjectKind::NsDirectory)node=MakeProcNsDirectory(snapshot);
     else if(value->kind==ProcObjectKind::UserMap)node=MakeUserMapVnode(value->userNamespace,uint8_t(value->index));
     else if(value->kind==ProcObjectKind::Root)node=MakeProcVnode(nullptr,0,true,&g_procRootDirOps);
-    else if(value->kind==ProcObjectKind::Net) { *error=-95;return nullptr; }
-    else if(value->kind==ProcObjectKind::Sys || value->kind==ProcObjectKind::SysKernel)node=MakeProcSysDirectory(value->kind==ProcObjectKind::SysKernel);
+    else if(value->kind==ProcObjectKind::Net)node=MakeProcSysDirectory(ProcNetDirectory);
+    else if(value->kind==ProcObjectKind::Sys)node=MakeProcSysDirectory(ProcSysRoot);
+    else if(value->kind==ProcObjectKind::SysKernel)node=MakeProcSysDirectory(ProcSysKernel);
+    else if(value->kind==ProcObjectKind::SysFs)node=MakeProcSysDirectory(ProcSysFs);
+    else if(value->kind==ProcObjectKind::SysFsInotify)node=MakeProcSysDirectory(ProcSysFsInotify);
+    else if(value->kind==ProcObjectKind::InotifyLimit)node=GenInotifyLimit(value->index);
     else if(value->kind==ProcObjectKind::OverflowId)node=GenOverflowId();
     else if(value->kind==ProcObjectKind::FdInfoFile) {
         FsSnapshot actor{};
@@ -371,7 +383,8 @@ static Vnode* ProcObjectOpen(VfsObject* object,int flags,int* error)
                                   value->kind==ProcObjectKind::FdInfoDir?&g_procFdInfoDirOps:&g_procPidDirOps);
     } else if(value->kind==ProcObjectKind::GlobalFile)node=g_globalEntries[value->index].gen();
     else if(value->kind==ProcObjectKind::NetFile) {
-        Vnode* (*const generators[])()={GenNetDev,GenNetTcp,GenNetUdp,GenNetSockstat};
+        Vnode* (*const generators[])()={GenNetDev,GenNetTcp,GenNetUdp,GenNetSockstat,GenNetRoute,GenNetIfInet6};
+        static_assert(sizeof(generators)/sizeof(*generators)==ProcNetFiles);
         node=generators[value->index]();
     } else if(value->kind==ProcObjectKind::PidFile)node=g_pidEntries[value->index].gen(snapshot);
     else { *error=-40;return nullptr; }
@@ -391,6 +404,8 @@ static int ProcObjectDirectoryPath(VfsObject* object,char* out,uint32_t capacity
     else if(value->kind==ProcObjectKind::Net)end=AppendStr(end,"net");
     else if(value->kind==ProcObjectKind::Sys)end=AppendStr(end,"sys");
     else if(value->kind==ProcObjectKind::SysKernel)end=AppendStr(end,"sys/kernel");
+    else if(value->kind==ProcObjectKind::SysFs)end=AppendStr(end,"sys/fs");
+    else if(value->kind==ProcObjectKind::SysFsInotify)end=AppendStr(end,"sys/fs/inotify");
     else {
         if(!ProcObjectDirectory(value->kind))return -20;
         if(value->taskMember) {end=U64ToDec(end,snapshot.viewTid ? snapshot.viewTgid : value->tgid);end=AppendStr(end,"/task/");}
