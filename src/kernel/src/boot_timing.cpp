@@ -14,6 +14,7 @@ namespace {
 BootTimingInputs g_inputs{};
 BootGuardSlot g_selectedSlot{};
 BootStick g_bootStick{};
+BootCatalogHandoff g_bootCatalog{};
 bool g_bootStickPresent = false;
 BootTimingSummary g_summary{};
 bool g_ready = false;
@@ -190,9 +191,18 @@ void BootTimingCaptureHandoff(const BootProtocol* protocol)
     if (g_inputs.loaderTimingPresent) g_inputs.loader = protocol->timing;
     if (BootHasGuardSlot(protocol)) g_selectedSlot = protocol->guardSlot;
     if (BootHasBootStick(protocol)) { g_bootStick = protocol->bootStick; g_bootStickPresent = true; }
+    if (BootHasTiming(protocol) && (protocol->timing.flags & BootTimingCatalog))
+        g_bootCatalog = protocol->bootCatalog;
 }
 
 bool BootTimingHandoffStick(BootStick* out) { if (g_bootStickPresent && out) *out = g_bootStick; return g_bootStickPresent; }
+
+bool BootTimingHandoffCatalog(BootCatalogHandoff* out)
+{
+    if (!g_bootCatalog.id || g_bootCatalog.reserved) return false;
+    if (out) *out = g_bootCatalog;
+    return true;
+}
 
 uint32_t BootTimingHandoffFlags() { return g_inputs.loader.flags; }
 BootGuardSlot BootTimingHandoffSlot() { return g_selectedSlot; }

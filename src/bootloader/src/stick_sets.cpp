@@ -31,7 +31,7 @@ static uint32_t DevicePathBytes(const EFI_DEVICE_PATH_PROTOCOL* raw) {
     return 0;
 }
 
-static void FillVolume(EFI_HANDLE image, EFI_BOOT_SERVICES* bs, BootStick& out) {
+void FillStickVolume(EFI_HANDLE image, EFI_BOOT_SERVICES* bs, BootStick& out) {
     EFI_GUID loadedGuid = EFI_LOADED_IMAGE_PROTOCOL_GUID, pathGuid = EFI_DEVICE_PATH_PROTOCOL_GUID;
     EFI_LOADED_IMAGE_PROTOCOL* loaded = nullptr;
     if (EFI_ERROR(bs->HandleProtocol(image, &loadedGuid, reinterpret_cast<void**>(&loaded))) ||
@@ -187,7 +187,7 @@ static bool LoadManaged(EFI_HANDLE image, EFI_BOOT_SERVICES* bs, const uint8_t* 
 bool LoadStickSet(EFI_HANDLE image, EFI_BOOT_SERVICES* bs, uint8_t*& kernel, UINTN& kb,
                   uint8_t*& initrd, UINTN& ib, BootStick& out, bool& managed) {
     out = {};
-    FillVolume(image, bs, out);
+    FillStickVolume(image, bs, out);
     uint8_t records[2][BROOK_STICK_SLOTS_BYTES]{};
     const auto* slots = ReadSlots(image, bs, records, managed);
     if (managed) {

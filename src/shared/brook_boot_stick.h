@@ -10,7 +10,7 @@
  * limited to that partition; every other device stays read-only. DISARM
  * flushes, closes the window and unmounts. */
 enum { BROOK_IOCTL_BOOT_STICK_ARM = 0xb2f0, BROOK_IOCTL_BOOT_STICK_DISARM = 0xb2f1,
-       BROOK_IOCTL_BOOT_STICK_STATUS = 0xb2f2 };
+       BROOK_IOCTL_BOOT_STICK_STATUS = 0xb2f2, BROOK_IOCTL_BOOT_STICK_CATALOG = 0xb2f7 };
 enum { BROOK_BOOT_STICK_RO = 1, BROOK_BOOT_STICK_RW = 2 };
 /* Live-store slot writes (network store updates). STORE_OPEN validates the
  * running set like ARM, then opens a USB write window over one extent of the
@@ -29,6 +29,9 @@ typedef struct BrookStoreWrite { uint64_t offset, data; uint32_t length, reserve
 typedef struct BrookStoreHash { uint64_t bytes; uint8_t sha256[32]; } BrookStoreHash;
 #define BROOK_STORE_WRITE_MAX (4u << 20)
 #define BROOK_BOOT_STICK_MOUNT "/media/bootstick"
+typedef struct BrookBootStickCatalog {
+    uint64_t id, trial;
+} BrookBootStickCatalog;
 typedef struct BrookBootStickStatus {
     uint32_t version;        /* 1 */
     uint32_t armed;          /* 0, BROOK_BOOT_STICK_RO or _RW */

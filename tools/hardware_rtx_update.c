@@ -41,7 +41,7 @@ static int gate_status(BrookBootStickStatus* status) {
 static int arm(int mode) { return ioctl(gate, BROOK_IOCTL_BOOT_STICK_ARM, (unsigned long)mode); }
 static int disarm(void) { return ioctl(gate, BROOK_IOCTL_BOOT_STICK_DISARM, 0); }
 
-static const char* set_name(uint32_t set) { return RtxSlotName(set); }
+static const char* set_name(uint32_t set) { return set == 4 ? "catalog" : RtxSlotName(set); }
 static const char* trial_name(uint32_t trial) {
     return trial == 1 ? "started" : trial == 2 ? "unconfirmed" : trial == 3 ? "mark_failed" : "none";
 }
@@ -195,9 +195,12 @@ done:
     return 0;
 }
 
+#include "rtx_catalog.h"
+
 static int confirm_main(void) {
     BrookBootStickStatus status;
     if (gate_status(&status)) return 3;
+    if (status.set == 4) { char* verify[] = {"verify"}; return catalog_main(1, verify); }
     if (status.set != BROOK_STICK_ROOT) {
         printf("HWRTXUP_CONFIRM_REFUSED set=%s (only a root-set boot can be confirmed)\n", set_name(status.set));
         return 5;
@@ -233,7 +236,7 @@ static int receive(const char* boot, const char* tx) {
         memcmp(header + 8, boot, 32) || memcmp(header + 40, tx, 32)) return 10;
     BrookBootStickStatus status;
     if (gate_status(&status)) return 11;
-    if (!BrookStickSlotValid(status.set)) return 12;
+    if (!BrookStickSlotValid(status.set) && status.set != 4) return 12;
     char line[256];
     snprintf(line, sizeof(line), "{\"state\":\"ready\",\"running_set\":\"%s\",\"trial\":\"%s\",\"max_bytes\":%u}\n",
              set_name(status.set), trial_name(status.trial), RTX_TOTAL_MAX);
@@ -281,16 +284,19 @@ static int receive(const char* boot, const char* tx) {
     }
     RtxReceipt receipt;
     memset(&receipt, 0, sizeof(receipt));
-    if (gate_status(&status) || !BrookStickSlotValid(status.running_location)) {
+    if (gate_status(&status) || (!BrookStickSlotValid(status.running_location) && status.running_location != 4)) {
         disarm(); result = 12; goto done;
     }
     /* The gate attested the running pair before admitting writes. */
-    result = RtxApply(BROOK_BOOT_STICK_MOUNT, &m, files, (int)status.running_location, &receipt);
+    result = catalog_install(&m, files, &status, &receipt);
+    if (result == 1 && BrookStickSlotValid(status.running_location))
+        result = RtxApply(BROOK_BOOT_STICK_MOUNT, &m, files, (int)status.running_location, &receipt);
     const int disarmed = disarm();
     int verified = 0;
     if (!result && !disarmed && !arm(BROOK_BOOT_STICK_RO)) {
         /* Fresh read-only mount: every byte comes back from the stick. */
-        verified = RtxVerifyInstalled(BROOK_BOOT_STICK_MOUNT, &m) == RTX_OK;
+        verified = receipt.catalog_id ? !catalog_verify_install(&m, receipt.catalog_id) :
+                   RtxVerifyInstalled(BROOK_BOOT_STICK_MOUNT, &m) == RTX_OK;
         disarm();
     }
     if (result || disarmed || !verified) {
@@ -303,14 +309,19 @@ static int receive(const char* boot, const char* tx) {
         if (!result) result = 24;
         goto done;
     }
+    char catalog_field[48] = "", catalog_json[64] = "";
+    if (receipt.catalog_id) {
+        snprintf(catalog_field, sizeof(catalog_field), " catalog_slot=%016" PRIx64, receipt.catalog_id);
+        snprintf(catalog_json, sizeof(catalog_json), ",\"catalog_slot\":\"%016" PRIx64 "\"", receipt.catalog_id);
+    }
     printf("HWRTXUP_UPDATED payload=%s prev=%s written=%u unchanged=%u loader_updated=%d prev_rebuilt=%d "
-           "transaction=%s reboot_required=1\n", m.payload_id, receipt.prev_payload_id[0] ? receipt.prev_payload_id : "-",
-           receipt.written, receipt.unchanged, receipt.loader_updated, receipt.prev_rebuilt, tx);
+           "transaction=%s reboot_required=1%s\n", m.payload_id, receipt.prev_payload_id[0] ? receipt.prev_payload_id : "-",
+           receipt.written, receipt.unchanged, receipt.loader_updated, receipt.prev_rebuilt, tx, catalog_field);
     fflush(stdout);
     snprintf(line, sizeof(line), "{\"state\":\"updated\",\"payload_id\":\"%s\",\"prev_payload_id\":\"%s\",\"written\":%u,"
-             "\"unchanged\":%u,\"loader_updated\":%s,\"prev_rebuilt\":%s,\"verified\":true,\"trial\":\"pending\"}\n",
+             "\"unchanged\":%u,\"loader_updated\":%s,\"prev_rebuilt\":%s,\"verified\":true,\"trial\":\"pending\"%s}\n",
              m.payload_id, receipt.prev_payload_id, receipt.written, receipt.unchanged,
-             receipt.loader_updated ? "true" : "false", receipt.prev_rebuilt ? "true" : "false");
+             receipt.loader_updated ? "true" : "false", receipt.prev_rebuilt ? "true" : "false", catalog_json);
     (void)send_line(line);
 done:
     for (unsigned i = 0; i < RTX_FILE_COUNT; ++i) free(files[i]);
@@ -400,6 +411,7 @@ int main(int argc, char** argv) {
     if (gate < 0) return 3;
     if (argc == 2 && !strcmp(argv[1], "--status")) return status_main();
     if (geteuid() != 0) return 3;
+    if (argc >= 3 && !strcmp(argv[1], "--catalog")) return catalog_main(argc - 2, argv + 2);
     if (argc == 2 && !strcmp(argv[1], "--list")) return list_main();
     if (argc == 2 && !strcmp(argv[1], "--confirm")) return confirm_main();
     if (argc == 2 && !strcmp(argv[1], "--unpin")) return slot_main(argv[1], NULL);

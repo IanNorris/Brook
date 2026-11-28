@@ -100,6 +100,7 @@ constexpr uint32_t BootTimingRecovery   = 1u << 3; // recovery pair selected (ke
 constexpr uint32_t BootTimingGuardSlot  = 1u << 4; // verified A/B selector metadata follows timing
 constexpr uint32_t BootTimingGuardEmergency = 1u << 5; // journal required recovery, but no recovery pair verified
 constexpr uint32_t BootTimingBootStick = 1u << 6; // bootStick (volume identity + file set) follows guardSlot
+constexpr uint32_t BootTimingCatalog = 1u << 8; // bootCatalog follows bootStick
 constexpr uint32_t BootTimingHeadless  = 1u << 7; // no GOP: framebuffer is a loader-reserved RAM surface nobody scans out
 
 struct BootTiming
@@ -134,6 +135,14 @@ struct BootStick
     uint32_t trial;              // BROOK_STICK_TRIAL_* (stick_set.h)
     uint8_t  kernelSha256[32];   // digest of the kernel file the loader verified
     uint8_t  initrdSha256[32];
+};
+
+struct BootCatalogHandoff
+{
+    uint64_t id, trial;
+    uint64_t kernelBytes, initrdBytes;
+    uint32_t platform, reserved;
+    uint8_t kernelSha256[32], initrdSha256[32];
 };
 
 struct BootProtocol
@@ -181,6 +190,8 @@ struct BootProtocol
     BootGuardSlot guardSlot;
     // Read only when timing.flags has BootTimingBootStick.
     BootStick bootStick;
+    // Read only with BootTimingCatalog. Older fields keep their exact offsets.
+    BootCatalogHandoff bootCatalog;
 };
 
 // Size of the handoff every version-5 loader provides; never read past it

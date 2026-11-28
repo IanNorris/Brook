@@ -191,7 +191,7 @@ int64_t sys_ioctl(uint64_t fd, uint64_t cmd_raw, uint64_t arg,
     if (!fde || fde->type==FdType::Path) return -EBADF;
 
     if (cmd == BROOK_IOCTL_BOOT_STICK_ARM || cmd == BROOK_IOCTL_BOOT_STICK_DISARM ||
-        cmd == BROOK_IOCTL_BOOT_STICK_STATUS || (cmd >= BROOK_IOCTL_BOOT_STICK_STORE_OPEN &&
+        cmd == BROOK_IOCTL_BOOT_STICK_STATUS || cmd == BROOK_IOCTL_BOOT_STICK_CATALOG || (cmd >= BROOK_IOCTL_BOOT_STICK_STORE_OPEN &&
         cmd <= BROOK_IOCTL_BOOT_STICK_STORE_CLOSE)) {
         if (!ProcessCapable(proc, nullptr, CapSysAdmin)) return -EPERM;
         return BootStickIoctl(static_cast<uint32_t>(cmd), arg,

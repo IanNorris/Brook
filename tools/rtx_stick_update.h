@@ -68,6 +68,7 @@ typedef struct {
     int loader_updated;
     int prev_rebuilt;            /* 0: PREV kept (running set was PREV) */
     int modified;
+    uint64_t catalog_id;
     char failed_step[48];
     char prev_payload_id[49];
 } RtxReceipt;
