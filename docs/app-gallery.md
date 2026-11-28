@@ -33,6 +33,36 @@ base-image components without manifest rows are not automatically counted or
 made removable. Index availability does not establish Brook application
 compatibility; actual workloads are tracked separately.
 
+## Flathub
+
+The Flathub tab browses popular and trending apps, categories and search
+results, with separate Installed and Updates views. App details include
+licence, publisher, verification status, app download estimate and available
+permission metadata. Icons and screenshots are loaded asynchronously from
+the Flathub CDN. The cache supplies previously viewed catalogue information
+when the service is offline. Installed apps can still open offline.
+
+Install and update review the resolved, signed Flatpak transaction. The
+confirmation shows the exact app commit, permissions, download size and
+runtime changes. A catalogue estimate may differ from this resolved plan.
+Declining leaves the installation unchanged. Flatpak uses the desktop
+user's installation and keeps app data at uninstall. The user launcher
+index refreshes after install, update and removal.
+
+The Gallery package supplies Flatpak 1.16.6, built without Malcontent
+because Brook has no AccountsService, and Bubblewrap 0.12.0 for the
+user-namespace bind. Gallery requires the official Flathub repository URL
+and pinned signing key, with summary and commit verification. A mismatched
+remote is refused. The Gallery session needs D-Bus and the Flatpak runtime
+kernel changes for namespace, filesystem sync and OSTree support.
+
+An offline QEMU fixture exercised permission refusal, approval, install,
+GTK4 Mundi launch and removal through actual Gallery clicks. It used the
+packaged Flatpak and Bubblewrap, a preseeded GNOME runtime, genuine upstream
+app commits and a disposable signed local feed. The kernel observed the
+launcher index publication and removal. Live repository install, complete
+portal integration, and GPU-accelerated Flatpak apps need separate testing.
+
 ## Build and launch
 
 ```sh
