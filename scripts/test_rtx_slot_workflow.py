@@ -85,6 +85,14 @@ class SlotTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 rtx.parse_slot_list('HWRTXUP_SLOTS ' + json.dumps(inventory))
 
+    def test_list_keeps_one_damaged_pin_without_confirming_it(self):
+        inventory = slot_list()
+        inventory['slots'][2].update(payload_id=None, confirmed=False, rank=0)
+        self.assertEqual(rtx.parse_slot_list('HWRTXUP_SLOTS ' + json.dumps(inventory)), inventory)
+        inventory['slots'][1]['pinned'] = True
+        with self.assertRaisesRegex(ValueError, 'multiple boot slots marked pinned'):
+            rtx.parse_slot_list('HWRTXUP_SLOTS ' + json.dumps(inventory))
+
     def test_pin_and_unpin_pass_canonical_arguments(self):
         receipt = self.run.pin(SESSION, 'prev2')
         self.assertEqual(receipt['state'], 'pinned')

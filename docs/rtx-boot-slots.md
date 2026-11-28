@@ -23,7 +23,9 @@ python3 scripts/rtx_smoke_update.py unpin --session "$SESSION" --output "$RECEIP
 
 Use the payload ID in `list` to find the actual slot for a named build.
 `rank=1` is the preferred confirmed set and `rank=0` means unconfirmed or
-empty. `list` also reports the free bytes on this FAT partition. Three
+empty. A damaged set can appear as pinned with no payload ID and rank zero.
+It still occupies its reserved slot until the operator unpins it. `list`
+also reports the free bytes on this FAT partition. Three
 88 MB sets use about 264 MB before FAT allocation overhead and temporary
 staging space. The update preflight accounts for the space it needs before
 starting replacement writes. Read the live free-byte count for the

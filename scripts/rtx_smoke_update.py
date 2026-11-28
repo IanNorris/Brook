@@ -80,8 +80,7 @@ def parse_slot_list(text):
         if (type(row.get('confirmed')) is not bool or type(row.get('pinned')) is not bool
                 or type(rank) is not int or rank < 0 or rank > len(SLOTS)
                 or row['confirmed'] != bool(rank) or (rank and rank in ranks)
-                or ((rank or row['pinned']) and payload is None)
-                or (row['pinned'] and not row['confirmed'])):
+                or (rank and payload is None)):
             raise ValueError('invalid boot slot policy state')
         if rank:
             ranks.add(rank)
