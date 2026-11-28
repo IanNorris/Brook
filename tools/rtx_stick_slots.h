@@ -82,8 +82,20 @@ static inline int RtxReadSlots(const char* root, RtxSlots* slots) {
     if (pending < 0 || run < 0) return -1;
     // Legacy media had only PREV. A stray PREV2 has no confirmation record.
     if (BrookStickSetValid(slots->sets[1])) RtxRemember(slots->journal, BROOK_STICK_PREV, slots->sets[1]);
-    if (!pending && !run && BrookStickSetValid(slots->sets[0]))
-        RtxRemember(slots->journal, BROOK_STICK_ROOT, slots->sets[0]);
+    if (BrookStickSetValid(slots->sets[0])) {
+        if (!pending && !run) RtxRemember(slots->journal, BROOK_STICK_ROOT, slots->sets[0]);
+        else {
+            // Pinning an old fallback may be the first BF operation, while
+            // the root installed by the old updater is still on trial.
+            uint64_t bytes = 0;
+            RtxPath(path, sizeof(path), root, run ? "TRIAL.RUN" : "TRIAL.BIN", NULL);
+            uint8_t* marker = RtxReadFile(path, BROOK_STICK_PAYLOAD_ID_BYTES, &bytes);
+            const char* id = BrookStickSetPayloadId(slots->sets[0]);
+            if (marker && bytes == strlen(id) && !memcmp(marker, id, (size_t)bytes))
+                BrookUpdateHash(slots->sets[0], BROOK_STICK_SET_BYTES, slots->journal + 120);
+            free(marker);
+        }
+    }
     return 0;
 }
 static inline int RtxConfirmed(const RtxSlots* slots, unsigned slot) {

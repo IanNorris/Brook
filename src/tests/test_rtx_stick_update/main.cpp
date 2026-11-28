@@ -192,6 +192,23 @@ static void ManagedSlots() {
     assert(!RtxReadSlots(root.c_str(), &slots) && !RtxConfirmed(&slots, BROOK_STICK_PREV));
 }
 
+static void ImportLegacyTrial() {
+    const auto a = SlotSet("legacy-a", 1), b = SlotSet("legacy-b", 2);
+    const auto root = Root();
+    Install(root, b);
+    assert(!mkdir((root + "/PREV").c_str(), 0755));
+    for (unsigned i = 0; i < RTX_FILE_COUNT; ++i) Put(root + "/" + RTX_PREV_NAMES[i], a.files[i]);
+    Put(root + "/TRIAL.RUN", Bytes(b.id.begin(), b.id.end()));
+    RtxSlots slots;
+    assert(!RtxReadSlots(root.c_str(), &slots) && slots.active < 0);
+    assert(BrookStickSlotBound(slots.journal + 120, slots.sets[0]));
+    assert(!RtxConfirmed(&slots, BROOK_STICK_ROOT) && RtxConfirmed(&slots, BROOK_STICK_PREV));
+    slots.journal[19] = BROOK_STICK_PREV;
+    assert(!RtxCommitSlots(root.c_str(), &slots));
+    assert(!RtxReadSlots(root.c_str(), &slots) && slots.active >= 0);
+    assert(BrookStickSlotBound(slots.journal + 120, slots.sets[0]));
+}
+
 int main() {
     const FileSet a = MakeSet("brook-rtx-smoke-aaaa", 0x11), b = MakeSet("brook-rtx-smoke-bbbb", 0x22);
 
@@ -313,6 +330,7 @@ int main() {
         assert(LoaderChoice(root) == "PREV:brook-rtx-smoke-aaaa");
     }
     ManagedSlots();
+    ImportLegacyTrial();
     unsetenv("RTX_TEST_FAIL_AT");
     puts("RTX_STICK_UPDATE_PASS");
 }

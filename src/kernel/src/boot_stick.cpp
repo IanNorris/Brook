@@ -397,6 +397,9 @@ const char* TrialName(uint32_t trial)
 void BootStickConfigure()
 {
     g_stickPresent = BootTimingHandoffStick(&g_stick);
+    if (g_stickPresent && (g_stick.set & BROOK_STICK_MANAGED) &&
+        BrookStickSlotValid(g_stick.set & ~BROOK_STICK_MANAGED))
+        g_stick.set &= ~BROOK_STICK_MANAGED;
     if (Vnode* marker = VfsOpen("/etc/boot-stick-update")) { VfsClose(marker); g_enabled = true; }
     if (!g_enabled) return;
     if (!g_stickPresent || !g_stick.volumeValid) {

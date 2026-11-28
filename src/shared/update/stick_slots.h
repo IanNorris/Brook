@@ -10,6 +10,10 @@
 #define BROOK_STICK_SLOTS_BYTES 156u
 #define BROOK_STICK_SLOTS_COUNT 3u
 #define BROOK_STICK_SLOTS_CAPABILITY "BROOK-STICK-SLOTS-1"
+/* Set in the loader handoff for journal-managed boots. Legacy kernels can
+ * still mount the system volume by GPT identity, but their two-slot update
+ * gate refuses the unfamiliar set value and cannot overwrite a pin. */
+#define BROOK_STICK_MANAGED (1u << 8)
 
 static inline int BrookStickSlotValid(unsigned slot) {
     return slot >= BROOK_STICK_ROOT && slot <= BROOK_STICK_PREV2;

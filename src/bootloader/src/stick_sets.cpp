@@ -192,7 +192,9 @@ bool LoadStickSet(EFI_HANDLE image, EFI_BOOT_SERVICES* bs, uint8_t*& kernel, UIN
     const auto* slots = ReadSlots(image, bs, records, managed);
     if (managed) {
         ConsoleSetQuiet(false);
-        return LoadManaged(image, bs, slots, kernel, kb, initrd, ib, out);
+        if (!LoadManaged(image, bs, slots, kernel, kb, initrd, ib, out)) return false;
+        out.set |= BROOK_STICK_MANAGED;
+        return true;
     }
     const bool pending = Exists(image, bs, u"TRIAL.BIN");
     const bool run = Exists(image, bs, u"TRIAL.RUN");

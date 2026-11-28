@@ -30,6 +30,9 @@ also reports the free bytes on this FAT partition. Three
 staging space. The update preflight accounts for the space it needs before
 starting replacement writes. Read the live free-byte count for the
 selected boot disk before planning a trial.
+New stick images budget five set-sized allocations plus 64 MiB of slack.
+An 88 MiB set therefore yields a 512 MiB ESP, including space for the
+incoming files and a temporary archive during replacement.
 
 `promote` clears trial selection and records the confirmed target as the
 next boot. Add `--restart` to run the existing checked restart workflow.
@@ -40,6 +43,13 @@ running payload ID, and reported slot. The host verifies the initrd digest
 from the authenticated bridge. A legacy guest with matching payload and
 initrd may return `new_boot_legacy` if it cannot report the slot. Further
 remote slot management requires the BF-aware guest tools and kernel.
+On a managed boot, the EFI handoff disables the old two-slot update gate
+even if the retained kernel predates BF. The system-volume identity is
+still passed to that kernel. The common EFI loader and its configuration
+remain in place during promotion.
+Changing the EFI loader in a signed push still uses the existing FAT
+unlink and rename sequence. A power cut between those two calls can
+remove the firmware's default loader path and require recovery media.
 
 ## Desktop helpers
 
