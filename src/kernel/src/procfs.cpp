@@ -768,15 +768,16 @@ static Vnode* GenPidStat(const ProcessSnapshot& proc)
     uint32_t n = ProcFmt(buf, 512,
         "%u (%s) %c %u %u %u 0 -1 0 "
         "0 0 0 0 %lu %lu 0 0 "
-        "20 0 %u 0 0 %lu %lu "
-        "0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 "
-        "0 0 0 0 0 0 0 0 0 0\n",
+        "%d %d %u 0 0 %lu %lu "
+        "0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 %d %u %u "
+        "0 0 0 0 0 0 0 0 0 0 0\n",
         proc.viewTid ? proc.viewTid : proc.pid, proc.name, StateChar(proc.state),
         proc.viewTid ? proc.viewParent : proc.parentPid,
         proc.viewTid ? proc.viewGroup : proc.pgid,
         proc.viewTid ? proc.viewSession : proc.sid,
-        utime, stime, proc.threadCount,
-        vsize, rss);
+        utime, stime, proc.realtimePriority ? -1 - int(proc.realtimePriority) : 20 + int(proc.nice),
+        int(proc.nice), proc.threadCount, vsize, rss, proc.runningOnCpu < 0 ? 0 : proc.runningOnCpu,
+        unsigned(proc.realtimePriority), unsigned(proc.schedulingPolicy));
 
     return MakeProcVnode(buf, n);
 }

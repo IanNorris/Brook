@@ -317,7 +317,7 @@ class Guest:
             display = f"egl-headless,rendernode={render_node}"
             gpu = ["-device", "virtio-vga-gl"]
         self.process = subprocess.Popen(
-            [getattr(args, "qemu", "qemu-system-x86_64"), "-machine", "q35,i8042=off", *acceleration, "-smp", "4", "-m", "4096",
+            [getattr(args, "qemu", "qemu-system-x86_64"), "-machine", "q35,i8042=off", *acceleration, "-smp", str(getattr(args, "cpus", 4)), "-m", "4096",
              "-nodefaults", "-no-reboot", "-display", display, "-serial", f"file:{self.serial}", *trace,
              "-qmp", f"unix:{self.sock},server=on,wait=off",
              "-drive", f'if=pflash,format=raw,readonly=on,file={os.environ["OVMF_CODE"]}',

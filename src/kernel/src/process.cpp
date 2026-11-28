@@ -68,8 +68,8 @@ static_assert(offsetof(Process,pidNamespaceForChildren)>=offsetof(Process,pidNam
               "the future child PID namespace follows the active identities");
 static_assert(offsetof(Process,nofileLimits)>=offsetof(Process,pidNamespaceForChildren)+sizeof(Process::pidNamespaceForChildren),
               "descriptor limits follow PID namespace ownership");
-static_assert(sizeof(Process)-(offsetof(Process,nofileLimits)+sizeof(Process::nofileLimits))<alignof(Process),
-              "descriptor limits end the process tail");
+static_assert(sizeof(Process)-(offsetof(Process,userSchedOrder)+sizeof(Process::userSchedOrder))<alignof(Process),
+              "scheduler state ends the process tail");
 
 namespace {
 IrqSpinLock signalActionLock;
@@ -834,6 +834,7 @@ static Process* ProcessCreateImpl(const uint8_t* elfData, uint64_t elfSize,
     proc->tgid = proc->pid;         // Process is its own thread group leader
     proc->coreLimits={};
     proc->nofileLimits=ResourceLimitDefaultNofile();
+    proc->rtPriorityLimits = {0, RlimitRtPriorityDefaultHard};
     proc->threadLeader = proc;
     proc->state = ProcessState::Ready;
     proc->runningOnCpu = -1;
@@ -1245,6 +1246,7 @@ Process* ProcessFork(Process* parent, uint64_t userRip,
     // Exclude the concurrently replaceable filesystem-context pointer from
     // the raw snapshot. No borrowed reference can escape into an unwind.
     CopyParentProcess(child,parent);
+    child->userSchedWord = UserSchedPack(UserSchedForkConfig(SchedulerGetUserPolicy(parent)));
     child->gpuAppCtx = 0; // Legacy GPU context belongs to the parent, not the fork.
 
     InheritCredentials(child, parent);
@@ -1271,6 +1273,8 @@ Process* ProcessFork(Process* parent, uint64_t userRip,
     (void)SchedulerCoreResourceLimit(parent,0,nullptr,child->coreLimits,false);
     child->nofileLimits=ResourceLimitDefaultNofile();
     (void)SchedulerCoreResourceLimit(parent,0,nullptr,child->nofileLimits,false,RlimitNofile);
+    (void)SchedulerCoreResourceLimit(parent,0,nullptr,child->niceLimits,false,RlimitNice);
+    (void)SchedulerCoreResourceLimit(parent,0,nullptr,child->rtPriorityLimits,false,RlimitRtPriority);
     child->threadLeader = child;
     child->isThread = false;
     child->clearChildTid = 0;
@@ -1462,6 +1466,7 @@ Process* ProcessCreateThread(Process* parent, uint64_t userRip,
 
     // Copy parent process struct as starting point
     CopyParentProcess(thread,parent);
+    thread->userSchedWord = UserSchedPack(UserSchedForkConfig(SchedulerGetUserPolicy(parent)));
     InheritCredentials(thread, parent);
     thread->addressSpace = nullptr;
     thread->fbBacking = nullptr;

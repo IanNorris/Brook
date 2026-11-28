@@ -40,6 +40,7 @@
 #include "sync/krwlock.h"
 #include "kvmclock.h"
 #include "process_ids.h"
+#include "process_user_namespace.h"
 
 #include <stdint.h>
 #include "clock_interval.h"
@@ -396,6 +397,69 @@ static uint32_t g_registeredPolicyCount = 0;
 // PID → Process* lookup (for converting PickNext pid back to Process*).
 static Process* g_pidToProcess[SCHED_MAX_PIDS] = {};
 
+// Keep the pluggable queue authoritative for membership. The mirror permits
+// priority selection without destructive picks or changes to the policy ABI.
+static uint64_t g_userReady[(SCHED_MAX_PIDS + 63) / 64];
+static uint32_t g_userShapedCount;
+// Separate head and tail insertions preserve FIFO ordering on changes.
+static constexpr uint64_t UserSchedOrderStart = uint64_t{1} << 63;
+static uint64_t g_userSchedFront = UserSchedOrderStart;
+static uint64_t g_userSchedOrder = UserSchedOrderStart;
+static uint64_t g_userFairFloor;
+static UserSchedRtBudget g_userRtBudgets[SCHED_MAX_CPUS];
+static bool UserActualDonationLocked(const Process* task);
+static uint8_t PiEffectiveRankLocked(const Process* proc);
+
+uint8_t SchedulerUserPiRank(const Process* task)
+{
+    if (task->isKernelThread) {
+        constexpr uint8_t ranks[] = {0, 115, 120, 125};
+        return ranks[task->schedPriority];
+    }
+    const auto config = SchedulerGetUserPolicy(task);
+    if (UserSchedRealtime(config.policy)) return 100 - config.priority;
+    if (config.policy == UserSchedIdle) return 191;
+    if (config.policy == UserSchedBatch) return 160 + config.nice;
+    return 120 + config.nice;
+}
+
+static bool UserShaped(UserSchedConfig config)
+{
+    return config.policy != UserSchedOther || config.nice != 0;
+}
+
+static void UserPublishTaskLocked(Process* task)
+{
+    if (!task->isKernelThread && UserShaped(SchedulerGetUserPolicy(task))) ++g_userShapedCount;
+}
+
+static void UserReadyMark(Process* task)
+{
+    if (!task->userSchedOrder) {
+        task->userSchedOrder = ++g_userSchedOrder;
+        if (task->userSchedVruntime < g_userFairFloor)
+            task->userSchedVruntime = g_userFairFloor;
+    }
+    g_userReady[task->pid / 64] |= uint64_t{1} << (task->pid % 64);
+}
+
+static void UserReadyUnmark(uint16_t pid)
+{
+    g_userReady[pid / 64] &= ~(uint64_t{1} << (pid % 64));
+}
+
+static void PolicyEnqueueLocked(Process* task)
+{
+    UserReadyMark(task);
+    g_schedOps->Enqueue(g_schedState, task->pid);
+}
+
+static void PolicyDequeueLocked(uint16_t pid)
+{
+    UserReadyUnmark(pid);
+    g_schedOps->Remove(g_schedState, pid);
+}
+
 // Global scheduler lock (interrupt-safe, protects all policy calls).
 static SchedLock g_readyLock{0,0,true,true,0,true};
 
@@ -507,8 +571,21 @@ static void RuntimeChargeLocked(uint32_t cpu, RuntimeSample sample)
 {
     const uint64_t service = g_runtime.Sample(cpu, sample);
     Process* current = g_perCpu[cpu].currentProcess;
-    if (service && current && current != g_perCpu[cpu].idleProcess && g_schedOps)
-        g_schedOps->AccountService(g_schedState, current->pid, service);
+    if (!service || !current || current == g_perCpu[cpu].idleProcess || !g_schedOps)
+        return;
+    g_schedOps->AccountService(g_schedState, current->pid, service);
+    if (!g_userShapedCount) return;
+    const auto config = SchedulerGetUserPolicy(current);
+    current->userSchedService += service;
+    if (!current->isKernelThread &&
+        (UserSchedRealtime(config.policy) || PiEffectiveRankLocked(current) < 100))
+        g_userRtBudgets[cpu].Charge(sample.wallNs, service, UserActualDonationLocked(current));
+    if (!UserSchedRealtime(config.policy)) {
+        auto fair = config;
+        if (current->isKernelThread && current->schedPriority != 0)
+            fair.nice = static_cast<int8_t>((int(current->schedPriority) - 2) * 5);
+        current->userSchedVruntime += UserSchedFairCharge(service, fair);
+    }
 }
 static void RuntimeDispatchLocked(uint32_t cpu, const Process* next)
 {
@@ -963,7 +1040,7 @@ static void ReadyQueueInsertLocked(Process* proc)
         for (;;) __asm__ volatile("hlt");
     }
     SchedTrace(proc, STR_ENQUEUE);
-    g_schedOps->Enqueue(g_schedState, proc->pid);
+    PolicyEnqueueLocked(proc);
     RecordReadyEnqueue(proc);
 }
 
@@ -973,7 +1050,8 @@ static void ReadyQueueRemoveLocked(Process* proc)
     SchedTrace(proc, STR_REMOVE);
     const uint32_t cpu = ThisCpu();
     if (g_perCpu[cpu].currentProcess == proc) RuntimeChargeLocked(cpu, RuntimeNow(cpu));
-    g_schedOps->Remove(g_schedState, proc->pid);
+    PolicyDequeueLocked(proc->pid);
+    proc->userSchedOrder = proc->userSchedService = 0;
     g_schedOps->SetRunnable(g_schedState, proc->pid, false);
     g_readyLatency.Remove(proc->pid, proc->incarnation);
 }
@@ -1000,6 +1078,7 @@ static void PinUserAddressSpaceToCpu(Process* proc, uint32_t cpu)
 }
 
 #include "scheduler_pi.inc"
+#include "scheduler_user_policy.inc"
 
 static Process* PickNextLocked(uint32_t cpu)
 {
@@ -1013,12 +1092,14 @@ static Process* PickNextLocked(uint32_t cpu)
 
     for (uint32_t i = 0; i < tries; ++i)
     {
-        uint16_t pid = PiCandidateLocked(cpu);
+        uint16_t pid = g_userShapedCount ? UserPickLocked(cpu) : PiCandidateLocked(cpu);
         if (pid != SCHED_PID_NONE) {
             g_piDispatchCursor = pid;
-            g_schedOps->Remove(g_schedState, pid);
+            PolicyDequeueLocked(pid);
+        } else if (!g_userShapedCount) {
+            pid = g_schedOps->PickNext(g_schedState);
+            if (pid < SCHED_MAX_PIDS) UserReadyUnmark(pid);
         }
-        else pid = g_schedOps->PickNext(g_schedState);
         if (pid == SCHED_PID_NONE)
             break;
 
@@ -1091,7 +1172,7 @@ static Process* PickNextLocked(uint32_t cpu)
         if (__atomic_load_n(&proc->runningOnCpu, __ATOMIC_ACQUIRE) != -1)
         {
             SchedTrace(proc, STR_PICK_SKIP_RUN);
-            g_schedOps->Enqueue(g_schedState, proc->pid);
+            PolicyEnqueueLocked(proc);
             continue;
         }
         if (ProcessCanRunOnCpu(proc, cpu)
@@ -1546,8 +1627,10 @@ void SchedulerRemoveProcess(Process* proc)
     // released, racing the locked reader and leaving a window where a reused pid
     // could observe a stale mapping.  Cleared here, before SchedulerFreePid makes
     // the pid available for reuse.
-    if (proc->pid > 0 && proc->pid < SCHED_MAX_PIDS)
+    if (proc->pid > 0 && proc->pid < SCHED_MAX_PIDS && g_pidToProcess[proc->pid] == proc) {
+        if (!proc->isKernelThread && UserShaped(SchedulerGetUserPolicy(proc))) --g_userShapedCount;
         g_pidToProcess[proc->pid] = nullptr;
+    }
     SchedLockRelease(g_readyLock, rlf2);
 
     uint64_t alf2 = SchedLockAcquire(g_allProcLock);
@@ -1959,7 +2042,7 @@ static void DoSwitch(Process* oldProc, Process* newProc, bool requeueOld = false
         if (newProc->state == ProcessState::Ready && newProc->pid != 0)
         {
             uint64_t rlfDs = SchedLockAcquire(g_readyLock);
-            g_schedOps->Enqueue(g_schedState, newProc->pid);
+            PolicyEnqueueLocked(newProc);
             SchedLockRelease(g_readyLock, rlfDs);
             SchedTrace(newProc, STR_DS_BAIL_ENQ);
         }
@@ -2460,7 +2543,11 @@ void SchedulerTimerTick(bool allowPreempt, const TimerWakeToken* timerProbe,bool
     const bool piCurrent = g_piDispatch[cur->pid].incarnation == cur->incarnation;
     const bool piPeer = piCandidate != SCHED_PID_NONE &&
         PiEffectiveRankLocked(g_pidToProcess[piCandidate]) <= currentRank;
-    const bool shouldPreempt = piPreempt || (policyPreempt && (!piCurrent || piPeer));
+    bool rotateUser = false;
+    bool userThrottled = false;
+    const bool shouldPreempt = g_userShapedCount ?
+        UserShouldPreemptLocked(cpu, cur, rotateUser, userThrottled) :
+        piPreempt || (policyPreempt && (!piCurrent || piPeer));
     g_perCpu[cpu].decisionActive=false;
     if (!shouldPreempt)
     {
@@ -2499,6 +2586,8 @@ void SchedulerTimerTick(bool allowPreempt, const TimerWakeToken* timerProbe,bool
     // Timeslice expired — notify the same policy, pick next, and switch.
     g_schedOps->TimesliceExpired(g_schedState, cur->pid);
     Process* next = PickNextLocked(cpu);
+    if (!next && userThrottled) next = g_perCpu[cpu].idleProcess;
+    if (rotateUser) cur->userSchedOrder = cur->userSchedService = 0;
 
     if (!next)
     {
@@ -2552,6 +2641,44 @@ void SchedulerYield()
     }
     // DoSwitch claims next + releases g_readyLock (raw) before context_switch.
     DoSwitch(old, next, requeue, /* holdingReadyLock */ true);
+}
+
+void SchedulerUserYield()
+{
+    const auto flags = SchedLockAcquire(g_readyLock);
+    const auto cpu = ThisCpu();
+    auto* current = g_perCpu[cpu].currentProcess;
+    if (!current || current->state != ProcessState::Running) {
+        SchedLockRelease(g_readyLock, flags);
+        return;
+    }
+    const auto sample = RuntimeNow(cpu);
+    RuntimeChargeLocked(cpu, sample);
+    Process* next = nullptr;
+    if (g_userShapedCount) {
+        const uint16_t pid = UserPickLocked(cpu);
+        const bool throttled = UserThrottledLocked(cpu, current);
+        if (pid != SCHED_PID_NONE &&
+            (throttled || UserDispatchRankLocked(cpu, g_pidToProcess[pid]) <= UserDispatchRankLocked(cpu, current)))
+            next = PickNextLocked(cpu);
+        if (!next && throttled) next = g_perCpu[cpu].idleProcess;
+    } else {
+        const uint16_t pid = UserPickLocked(cpu);
+        if (pid != SCHED_PID_NONE &&
+            UserDispatchRankLocked(cpu, g_pidToProcess[pid]) <= UserDispatchRankLocked(cpu, current)) {
+            PolicyDequeueLocked(pid);
+            next = g_pidToProcess[pid];
+            SchedTrace(next, STR_PICK_RETURN);
+        }
+    }
+    if (!next) {
+        SchedLockRelease(g_readyLock, flags);
+        return;
+    }
+    current->state = ProcessState::Ready;
+    current->userSchedOrder = current->userSchedService = 0;
+    SchedTrace(current, STR_READY_YIELD);
+    DoSwitch(current, next, /* requeueOld */ true, /* holdingReadyLock */ true);
 }
 
 SchedulerSwitchInfo SchedulerLastSwitch(uint32_t cpu)
@@ -3953,7 +4080,9 @@ int SchedulerCoreResourceLimit(Process* caller,uint32_t pid,const CoreResourceLi
         const bool sameGroup=SnapshotTgid(caller)==SnapshotTgid(target) && SnapshotGroup(caller)==SnapshotGroup(target);
         if(!sameGroup && !privileged)result=-1;
         else {
-            CoreResourceLimits& slot=resource==RlimitNofile?leader->nofileLimits:leader->coreLimits;
+            CoreResourceLimits& slot = resource == RlimitNofile ? leader->nofileLimits :
+                resource == RlimitNice ? leader->niceLimits :
+                resource == RlimitRtPriority ? leader->rtPriorityLimits : leader->coreLimits;
             previous=slot;
             result=0;
             if(replace){
@@ -3963,6 +4092,145 @@ int SchedulerCoreResourceLimit(Process* caller,uint32_t pid,const CoreResourceLi
         }
     }
     SchedLockRelease(g_allProcLock,lock);
+    return result;
+}
+
+int SchedulerSetUserPolicy(Process* caller, Process* target, UserSchedConfig requested,
+                           UserSchedChange change, bool keepPolicy, bool keepParams)
+{
+    if (!caller || !target || target->isKernelThread) return -3;
+    const bool capable = ProcessCapable(caller, nullptr, CapSysNice);
+    const auto callerIds = ProcessReadIds(caller, false);
+    const auto targetIds = ProcessReadIds(target, false);
+    bool owner = callerIds.effective == targetIds.real ||
+                 callerIds.effective == targetIds.effective;
+    // A delegated namespace capability may authorize acting on another
+    // owner for setpriority, but cannot exceed the target's nice limit.
+    if (!owner && !capable && change == UserSchedChange::Nice) {
+        auto* ns = ProcessUserNamespaceAcquire(target);
+        owner = ProcessCapable(caller, ns, CapSysNice);
+        UserNamespaceRelease(ns);
+    }
+    const auto flags = SchedLockAcquire(g_readyLock);
+    if (target->pid >= SCHED_MAX_PIDS || g_pidToProcess[target->pid] != target ||
+        target->state == ProcessState::Terminated) {
+        SchedLockRelease(g_readyLock, flags);
+        return -3;
+    }
+
+    const auto allFlags = SchedLockAcquire(g_allProcLock);
+    const auto* leader = CoreGroupLeaderLocked(target);
+    const uint64_t niceLimit = leader ? leader->niceLimits.soft : 0;
+    const uint64_t rtLimit = leader ? leader->rtPriorityLimits.soft : 0;
+    SchedLockRelease(g_allProcLock, allFlags);
+    const auto old = SchedulerGetUserPolicy(target);
+    if (change == UserSchedChange::Nice) {
+        const auto nice = requested.nice;
+        requested = old;
+        requested.nice = nice;
+    } else if (change == UserSchedChange::Param) {
+        const auto priority = requested.priority;
+        requested = old;
+        requested.priority = priority;
+    } else if (change == UserSchedChange::Policy) {
+        requested.nice = old.nice;
+    } else {
+        if (keepPolicy) requested.policy = old.policy;
+        if (keepParams) {
+            requested.priority = old.priority;
+            requested.nice = old.nice;
+        }
+    }
+
+    // sched_attr's nice is a fair-policy field. An RT reservation must
+    // not allow unprivileged callers to bank a raise for demotion later.
+    if (change != UserSchedChange::Nice && UserSchedRealtime(requested.policy))
+        requested.nice = old.nice;
+    const int result = change == UserSchedChange::Nice ?
+        UserSchedAdmitNice(old.nice, requested.nice, owner, capable, niceLimit) :
+        UserSchedAdmitPolicy(old, requested, owner, capable, niceLimit, rtLimit);
+    bool changed = false;
+    if (!result && UserSchedPack(requested) != UserSchedPack(old)) {
+        const auto cpu = __atomic_load_n(&target->runningOnCpu, __ATOMIC_ACQUIRE);
+        if (cpu >= 0 && uint32_t(cpu) < SCHED_MAX_CPUS && g_perCpu[cpu].currentProcess == target)
+            RuntimeChargeLocked(cpu, RuntimeNow(cpu));
+        if (UserShaped(old) != UserShaped(requested)) {
+            if (UserShaped(requested)) ++g_userShapedCount;
+            else --g_userShapedCount;
+        }
+        if (requested.priority != old.priority || requested.policy != old.policy ||
+            (!UserSchedRealtime(old.policy) && requested.nice != old.nice)) {
+            target->userSchedService = 0;
+            if (target->userSchedVruntime < g_userFairFloor)
+                target->userSchedVruntime = g_userFairFloor;
+            // Lowering an RT priority puts the task at the head of its
+            // new priority; raising it or changing policy takes the tail.
+            if (UserSchedRealtime(old.policy) && UserSchedRealtime(requested.policy) &&
+                requested.priority < old.priority)
+                target->userSchedOrder = --g_userSchedFront;
+            else if (requested.priority != old.priority || requested.policy != old.policy)
+                target->userSchedOrder = ++g_userSchedOrder;
+        }
+        __atomic_store_n(&target->userSchedWord, UserSchedPack(requested), __ATOMIC_RELEASE);
+        changed = true;
+    }
+    SchedLockRelease(g_readyLock, flags);
+    if (changed) FutexRefreshTaskPriority(target);
+    return result;
+}
+
+int SchedulerUserPriority(Process* caller, uint32_t which, uint32_t who, bool set, int8_t nice)
+{
+    constexpr unsigned ProcessTarget = 0, GroupTarget = 1, UserTarget = 2;
+    if (!caller) return -3;
+    if (which > UserTarget) return -22;
+    const auto* view = ProcessPidView(caller);
+    if (which == ProcessTarget) {
+        auto* target = who ? SchedulerFindVisibleProcessReference(view, who) : caller;
+        if (!target || target->isKernelThread || target->state == ProcessState::Terminated) {
+            if (who && target) ProcessUnref(target);
+            return -3;
+        }
+        const int result = set ? SchedulerSetUserPolicy(caller, target, {0, 0, nice, false},
+                                                        UserSchedChange::Nice) :
+            20 - SchedulerGetUserPolicy(target).nice;
+        if (who) ProcessUnref(target);
+        return result;
+    }
+    const auto targetId = which == UserTarget ?
+        (who ? ProcessResolveId(caller, false, who) : ProcessReadIds(caller, false).real) :
+        (who ? SchedulerTranslateProcessGroup(caller, who, true) : caller->pgid);
+    if (targetId == UserIdInvalid || (which == GroupTarget && !targetId)) return -3;
+
+    // Snapshot eligible identities with references. Setting priorities takes
+    // the ready lock and can propagate PI, so never apply under the registry.
+    auto** tasks = static_cast<Process**>(kmalloc(sizeof(Process*) * SCHED_MAX_PIDS));
+    if (!tasks) return -12;
+    unsigned count = 0;
+    const auto flags = SchedLockAcquire(g_allProcLock);
+    for (unsigned i = 0; i < g_processCount; ++i) {
+        auto* task = g_allProcesses[i];
+        if (!task || task->isKernelThread || task->state == ProcessState::Terminated ||
+            !ProcessVisibleTid(task, view)) continue;
+        if (which == GroupTarget ? task->pgid != targetId :
+            __atomic_load_n(&task->uid, __ATOMIC_RELAXED) != targetId) continue;
+        ProcessRef(task);
+        tasks[count++] = task;
+    }
+    SchedLockRelease(g_allProcLock, flags);
+    int result = -3;
+    for (unsigned i = 0; i < count; ++i) {
+        auto* task = tasks[i];
+        if (set) {
+            const int changed = SchedulerSetUserPolicy(caller, task, {0, 0, nice, false}, UserSchedChange::Nice);
+            if (changed < 0 || result == -3) result = changed;
+        } else {
+            const int priority = 20 - SchedulerGetUserPolicy(task).nice;
+            if (priority > result) result = priority;
+        }
+        ProcessUnref(task);
+    }
+    kfree(tasks);
     return result;
 }
 
@@ -3981,6 +4249,10 @@ static uint32_t CountTasksLocked(uint16_t tgid, uint64_t generation)
 static void FillProcessSnapshot(const Process* p, ProcessSnapshot* out)
 {
     *out = {};
+    const auto config = SchedulerGetUserPolicy(p);
+    out->nice = config.nice;
+    out->schedulingPolicy = config.policy;
+    out->realtimePriority = config.priority;
     out->uid=p->uid;out->euid=p->euid;out->gid=p->gid;out->egid=p->egid;out->suid=p->suid;out->sgid=p->sgid;
     out->pid = p->pid; out->parentPid = p->parentPid;
     out->tgid = SnapshotTgid(p); out->incarnation = p->incarnation;
@@ -4311,6 +4583,7 @@ bool SchedulerSwitchPolicy(const char* name)
     // Do not mix episodes spanning different policies in one report.
     g_readyLatency.Reset();
     newOps->Init(g_schedState);
+    __builtin_memset(g_userReady, 0, sizeof(g_userReady));
     g_policyLedgerBaseNs = g_runtime.Diagnostics().chargedNs;
 
     // Re-register all active processes and enqueue ready ones
@@ -4323,8 +4596,10 @@ bool SchedulerSwitchPolicy(const char* name)
                                 p->state == ProcessState::Terminated,
                                 p->state == ProcessState::Ready,
                                 __atomic_load_n(&p->runningOnCpu, __ATOMIC_ACQUIRE),
-                                p->state == ProcessState::Running))
+                                p->state == ProcessState::Running)) {
+            UserReadyMark(p);
             RecordReadyEnqueue(p);
+        }
     }
     SchedLockRelease(g_allProcLock, allFlags);
 

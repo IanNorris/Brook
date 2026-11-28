@@ -4,6 +4,7 @@
 // Adapted from Enkel OS (IanNorris/Enkel, MIT license).
 
 #include "pid_namespace.h"
+#include "process.h"
 #include "apic.h"
 #include "user_copy.h"
 #include "syscall_internal.h"
@@ -18,7 +19,7 @@ namespace brook {
 int64_t sys_sched_yield(uint64_t, uint64_t, uint64_t,
                          uint64_t, uint64_t, uint64_t)
 {
-    SchedulerYield();
+    SchedulerUserYield();
     return 0;
 }
 
@@ -87,85 +88,188 @@ int64_t sys_sched_setaffinity(uint64_t pid, uint64_t, uint64_t,
     return 0; // no-op
 }
 
-// ---------------------------------------------------------------------------
-// sys_sched_setparam (142) / sys_sched_getparam (143)
-// sys_sched_setscheduler (144) / sys_sched_getscheduler (145)
-// sys_sched_get_priority_max (146) / sys_sched_get_priority_min (147)
-// ---------------------------------------------------------------------------
+// Linux scheduler policy and priority ABIs.
+namespace {
+constexpr uint32_t LegacyResetOnFork = 0x40000000;
+constexpr uint64_t AttrResetOnFork = 1, AttrKeepPolicy = 8, AttrKeepParams = 16;
+constexpr uint32_t AttrMinimumSize = 48;
 
-int64_t sys_sched_setparam(uint64_t pid, uint64_t, uint64_t,
-                            uint64_t, uint64_t, uint64_t)
+struct SchedAttr {
+    uint32_t size, policy;
+    uint64_t flags;
+    int32_t nice;
+    uint32_t priority;
+    uint64_t runtime, deadline, period;
+    uint32_t utilMin, utilMax;
+};
+static_assert(sizeof(SchedAttr) == 56);
+
+struct SchedTarget {
+    Process* caller = ProcessCurrent();
+    Process* task = nullptr;
+    bool referenced = false;
+    int error = 0;
+
+    explicit SchedTarget(uint64_t argument)
+    {
+        const int32_t pid = static_cast<int32_t>(argument);
+        if (pid < 0) { error = -EINVAL; return; }
+        task = pid ? SchedulerFindVisibleProcessReference(ProcessPidView(caller), pid) : caller;
+        referenced = pid && task;
+        if (!task || task->isKernelThread || task->state == ProcessState::Terminated) error = -ESRCH;
+    }
+
+    ~SchedTarget() { if (referenced) ProcessUnref(task); }
+};
+} // namespace
+
+int64_t sys_sched_setparam(uint64_t pid, uint64_t paramAddr, uint64_t,
+                           uint64_t, uint64_t, uint64_t)
 {
-    if (const int error = CheckSchedTarget(pid)) return error;
-    return 0; // pretend success
+    SchedTarget target(pid);
+    if (target.error) return target.error;
+    if (!paramAddr) return -EINVAL;
+    int32_t priority;
+    if (!CopyFromUser(&priority, paramAddr, sizeof(priority))) return -EFAULT;
+    if (priority < 0 || priority > 99) return -EINVAL;
+    return SchedulerSetUserPolicy(target.caller, target.task, {0, uint8_t(priority), 0, false},
+                                  UserSchedChange::Param);
 }
 
 int64_t sys_sched_getparam(uint64_t pid, uint64_t paramAddr, uint64_t,
-                            uint64_t, uint64_t, uint64_t)
+                           uint64_t, uint64_t, uint64_t)
 {
-    if (const int error = CheckSchedTarget(pid)) return error;
-    // Return sched_priority = 0 (default for SCHED_OTHER). The old check
-    // tested readability and then wrote, so a read-only page was written
-    // and a bad pointer reported success.
+    SchedTarget target(pid);
+    if (target.error) return target.error;
     if (!paramAddr) return -EINVAL;
-    const int32_t priority = 0;
+    const int32_t priority = SchedulerGetUserPolicy(target.task).priority;
     return CopyToUser(paramAddr, &priority, sizeof(priority)) ? 0 : -EFAULT;
 }
 
-int64_t sys_sched_setscheduler(uint64_t pid, uint64_t, uint64_t,
-                                uint64_t, uint64_t, uint64_t)
+int64_t sys_sched_setscheduler(uint64_t pid, uint64_t rawPolicy, uint64_t paramAddr,
+                               uint64_t, uint64_t, uint64_t)
 {
-    if (const int error = CheckSchedTarget(pid)) return error;
-    return 0; // pretend success
+    SchedTarget target(pid);
+    if (target.error) return target.error;
+    const auto policy = uint32_t(rawPolicy) & ~LegacyResetOnFork;
+    if (!paramAddr || !UserSchedValidPolicy(policy)) return -EINVAL;
+    int32_t priority;
+    if (!CopyFromUser(&priority, paramAddr, sizeof(priority))) return -EFAULT;
+    if (priority < 0 || priority > 99) return -EINVAL;
+    return SchedulerSetUserPolicy(target.caller, target.task,
+        {uint8_t(policy), uint8_t(priority), 0, bool(uint32_t(rawPolicy) & LegacyResetOnFork)},
+        UserSchedChange::Policy);
 }
 
 int64_t sys_sched_getscheduler(uint64_t pid, uint64_t, uint64_t,
-                                uint64_t, uint64_t, uint64_t)
+                               uint64_t, uint64_t, uint64_t)
 {
-    if (const int error = CheckSchedTarget(pid)) return error;
-    return 0; // SCHED_OTHER
+    SchedTarget target(pid);
+    if (target.error) return target.error;
+    const auto config = SchedulerGetUserPolicy(target.task);
+    return config.policy | (config.resetOnFork ? LegacyResetOnFork : 0);
 }
 
-int64_t sys_sched_get_priority_max(uint64_t policy, uint64_t, uint64_t,
-                                     uint64_t, uint64_t, uint64_t)
+int64_t sys_sched_get_priority_max(uint64_t argument, uint64_t, uint64_t,
+                                   uint64_t, uint64_t, uint64_t)
 {
-    // Linux returns: SCHED_OTHER=0, SCHED_FIFO/RR=99
-    if (policy == 1 || policy == 2) return 99; // SCHED_FIFO / SCHED_RR
-    return 0; // SCHED_OTHER / SCHED_BATCH / SCHED_IDLE
+    const auto policy = uint32_t(argument);
+    if (!UserSchedValidPolicy(policy)) return -EINVAL;
+    return UserSchedRealtime(uint8_t(policy)) ? 99 : 0;
 }
 
-int64_t sys_sched_get_priority_min(uint64_t policy, uint64_t, uint64_t,
-                                     uint64_t, uint64_t, uint64_t)
+int64_t sys_sched_get_priority_min(uint64_t argument, uint64_t, uint64_t,
+                                   uint64_t, uint64_t, uint64_t)
 {
-    if (policy == 1 || policy == 2) return 1; // SCHED_FIFO / SCHED_RR
+    const auto policy = uint32_t(argument);
+    if (!UserSchedValidPolicy(policy)) return -EINVAL;
+    return UserSchedRealtime(uint8_t(policy)) ? 1 : 0;
+}
+
+int64_t sys_sched_rr_get_interval(uint64_t pid, uint64_t address, uint64_t,
+                                 uint64_t, uint64_t, uint64_t)
+{
+    SchedTarget target(pid);
+    if (target.error) return target.error;
+    const auto policy = SchedulerGetUserPolicy(target.task).policy;
+    const uint64_t ns = policy == UserSchedRr ? UserSchedRrNs :
+        policy == UserSchedFifo ? 0 : UserSchedFairQuantumNs;
+    const uint64_t timespec[2] = {0, ns};
+    return CopyToUser(address, timespec, sizeof(timespec)) ? 0 : -EFAULT;
+}
+
+int64_t sys_sched_setattr(uint64_t pid, uint64_t address, uint64_t rawFlags,
+                          uint64_t, uint64_t, uint64_t)
+{
+    if (!address || uint32_t(rawFlags)) return -EINVAL;
+    SchedTarget target(pid);
+    if (target.error) return target.error;
+    uint32_t size;
+    if (!CopyFromUser(&size, address, sizeof(size))) return -EFAULT;
+    if (!size) size = AttrMinimumSize;
+    const auto sizeError = [&]() -> int64_t {
+        const uint32_t supported = sizeof(SchedAttr);
+        return CopyToUser(address, &supported, sizeof(supported)) ? -E2BIG : -EFAULT;
+    };
+    if (size < AttrMinimumSize || size > 4096) return sizeError();
+    SchedAttr attr{};
+    if (!CopyFromUser(&attr, address, size < sizeof(attr) ? size : sizeof(attr))) return -EFAULT;
+    if (size > sizeof(attr)) {
+        for (uint32_t offset = sizeof(attr); offset < size;) {
+            uint8_t tail[64];
+            const uint32_t bytes = size - offset < sizeof(tail) ? size - offset : sizeof(tail);
+            if (!CopyFromUser(tail, address + offset, bytes)) return -EFAULT;
+            for (uint32_t i = 0; i < bytes; ++i) if (tail[i]) return sizeError();
+            offset += bytes;
+        }
+    }
+    if (attr.flags & ~(AttrResetOnFork | AttrKeepPolicy | AttrKeepParams)) return -EINVAL;
+    const bool keepPolicy = attr.flags & AttrKeepPolicy;
+    const bool keepParams = attr.flags & AttrKeepParams;
+    if ((!keepPolicy && !UserSchedValidPolicy(attr.policy)) || (!keepParams && attr.priority > 99))
+        return -EINVAL;
+    return SchedulerSetUserPolicy(target.caller, target.task,
+        {uint8_t(attr.policy), uint8_t(attr.priority), UserSchedClampNice(attr.nice),
+         bool(attr.flags & AttrResetOnFork)},
+        UserSchedChange::Attributes, keepPolicy, keepParams);
+}
+
+int64_t sys_sched_getattr(uint64_t pid, uint64_t address, uint64_t rawSize,
+                          uint64_t rawFlags, uint64_t, uint64_t)
+{
+    const uint32_t size = uint32_t(rawSize);
+    if (!address || size < AttrMinimumSize || size > 4096 || uint32_t(rawFlags)) return -EINVAL;
+    SchedTarget target(pid);
+    if (target.error) return target.error;
+    const auto config = SchedulerGetUserPolicy(target.task);
+    SchedAttr attr{};
+    attr.size = size < sizeof(attr) ? size : sizeof(attr);
+    attr.policy = config.policy;
+    attr.flags = config.resetOnFork ? AttrResetOnFork : 0;
+    attr.nice = config.nice;
+    attr.priority = config.priority;
+    attr.utilMax = 1024;
+    if (!CopyToUser(address, &attr, attr.size)) return -EFAULT;
+    constexpr uint8_t zeros[64]{};
+    for (uint32_t offset = attr.size; offset < size;) {
+        const uint32_t bytes = size - offset < sizeof(zeros) ? size - offset : sizeof(zeros);
+        if (!CopyToUser(address + offset, zeros, bytes)) return -EFAULT;
+        offset += bytes;
+    }
     return 0;
 }
 
 int64_t sys_getpriority(uint64_t which, uint64_t who, uint64_t,
-                         uint64_t, uint64_t, uint64_t)
+                        uint64_t, uint64_t, uint64_t)
 {
-    if (who && which == 0) {
-        if (const int error = CheckSchedTarget(who)) return error;
-    } else if (who && which == 1) {
-        auto* caller = ProcessCurrent();
-        if (ProcessPidView(caller) && !SchedulerTranslateProcessGroup(caller, who, true)) return -ESRCH;
-    }
-    // Linux's successful syscall result is 20 - nice, not libc's signed nice.
-    // All tasks currently expose fixed nice 0; selectors and nice changes
-    // remain compatibility stubs, separate from the scheduler priority hint.
-    return 20;
+    return SchedulerUserPriority(ProcessCurrent(), uint32_t(which), uint32_t(who), false, 0);
 }
 
-int64_t sys_setpriority(uint64_t which, uint64_t who, uint64_t,
-                         uint64_t, uint64_t, uint64_t)
+int64_t sys_setpriority(uint64_t which, uint64_t who, uint64_t nice,
+                        uint64_t, uint64_t, uint64_t)
 {
-    if (who && which == 0) {
-        if (const int error = CheckSchedTarget(who)) return error;
-    } else if (who && which == 1) {
-        auto* caller = ProcessCurrent();
-        if (ProcessPidView(caller) && !SchedulerTranslateProcessGroup(caller, who, true)) return -ESRCH;
-    }
-    return 0; // priority changes are currently ignored
+    return SchedulerUserPriority(ProcessCurrent(), uint32_t(which), uint32_t(who),
+                                 true, UserSchedClampNice(static_cast<int32_t>(nice)));
 }
 
 } // namespace brook

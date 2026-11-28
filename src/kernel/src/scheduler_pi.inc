@@ -11,7 +11,7 @@ void SchedulerSetPiDonation(Process* proc, uint8_t rank)
     auto& entry = g_piDispatch[proc->pid];
     if (entry.incarnation) --g_piDispatchCount;
     entry = {};
-    if (rank < proc->schedPriority && rank < 4 && proc->state != ProcessState::Terminated) {
+    if (rank < SchedulerUserPiRank(proc) && proc->state != ProcessState::Terminated) {
         entry = {proc->incarnation, rank};
         ++g_piDispatchCount;
     }
@@ -21,8 +21,8 @@ void SchedulerSetPiDonation(Process* proc, uint8_t rank)
 static uint8_t PiEffectiveRankLocked(const Process* proc)
 {
     const auto& entry = g_piDispatch[proc->pid];
-    return entry.incarnation == proc->incarnation && entry.rank < proc->schedPriority
-        ? entry.rank : proc->schedPriority;
+    const auto base = SchedulerUserPiRank(proc);
+    return entry.incarnation == proc->incarnation && entry.rank < base ? entry.rank : base;
 }
 
 // Called only with readyLock held. An inherited rank overrides fair-policy
@@ -32,7 +32,7 @@ static uint16_t PiCandidateLocked(uint32_t cpu)
 {
     if (!g_piDispatchCount) return SCHED_PID_NONE;
     uint16_t best = SCHED_PID_NONE;
-    uint8_t rank = 4;
+    uint8_t rank = 255;
     for (unsigned i = 1; i <= SCHED_MAX_PIDS; ++i) {
         const auto pid = static_cast<uint16_t>((g_piDispatchCursor + i) % SCHED_MAX_PIDS);
         auto* proc = g_pidToProcess[pid];
@@ -41,6 +41,8 @@ static uint16_t PiCandidateLocked(uint32_t cpu)
 #ifdef BROOK_SCHED_START_TEST_HOOKS
         if (!StartTestEligible(proc, cpu)) continue;
 #endif
+        // The legacy overlay also lets an equal-or-higher undonated task
+        // run first. Never displace a higher-priority kernel task for PI.
         const auto effective = PiEffectiveRankLocked(proc);
         if (effective >= rank) continue;
         best = pid;

@@ -92,7 +92,8 @@ static rlimit64 ReportedResourceLimit(uint64_t resource)
 // that fails with EMFILE whatever the limit says.
 static bool StoredResourceLimit(uint64_t resource)
 {
-    return resource==RlimitCore || resource==RlimitNofile;
+    return resource==RlimitCore || resource==RlimitNofile ||
+           resource==RlimitNice || resource==RlimitRtPriority;
 }
 static int64_t CoreResourceLimit(uint64_t pid,uint64_t newlimitAddr,uint64_t oldlimitAddr,
                                  uint32_t resource=RlimitCore)

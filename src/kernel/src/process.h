@@ -4,6 +4,7 @@
 
 #include "core_dump.h"
 #include "core_autodump_policy.h"
+#include "user_sched_policy.h"
 #include <stdint.h>
 #include "memory/address.h"
 #include "memory/address_space.h"
@@ -591,6 +592,11 @@ struct Process
     // RLIMIT_NOFILE soft/hard. Authoritative on the group leader under the
     // task registry lock, like coreLimits; set explicitly at birth/fork/exec.
     CoreResourceLimits nofileLimits;
+    CoreResourceLimits niceLimits, rtPriorityLimits;
+    // Policy can be queried outside the ready lock. The ledger below is
+    // protected by that lock and is never copied when creating a task.
+    uint32_t userSchedWord;
+    uint64_t userSchedService, userSchedVruntime, userSchedOrder;
 };
 
 // A completed producer update invalidates any copied desktop-layer snapshot.
@@ -654,6 +660,11 @@ inline SpinLock* ProcessFdLock(Process* proc)
     if (proc->isThread && proc->threadLeader && proc->fds == proc->threadLeader->fds)
         return &proc->threadLeader->fdLock;
     return &proc->fdLock;
+}
+
+inline UserSchedConfig SchedulerGetUserPolicy(const Process* task)
+{
+    return UserSchedUnpack(__atomic_load_n(&task->userSchedWord, __ATOMIC_ACQUIRE));
 }
 
 // ---------------------------------------------------------------------------
