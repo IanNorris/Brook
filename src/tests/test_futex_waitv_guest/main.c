@@ -380,6 +380,174 @@ static void test_cross_process(void)
     printf("FUTEX_WAITV_CROSS_PROCESS done\n");
 }
 
+// Open the Wine-style POSIX shm independently in each process. A queued
+// wake without a store tests key matching directly. The racing round uses
+// exactly one store/wake, so a retry cannot conceal a lost notification.
+enum { RaceWaiters = 6, RaceObjects = 4, RacePage = 4096 };
+enum race_mode { RACE_SINGLE_WAKE, RACE_QUEUED, RACE_TIMEOUT };
+
+struct race_round {
+    unsigned target;
+    enum race_mode mode;
+};
+
+struct race_peer {
+    int commands[2];
+    int reports[2];
+    pid_t pid;
+};
+
+static int race_waiter(const char* name, void* inherited, unsigned id,
+                       int commands, int reports)
+{
+    int fd = shm_open(name, O_RDWR, 0);
+    if (fd < 0) return 1;
+    volatile uint32_t* words = mmap(NULL, RacePage, PROT_READ | PROT_WRITE, MAP_SHARED, fd, RacePage);
+    close(fd);
+    if (words == MAP_FAILED || (const char*)words == (const char*)inherited + RacePage) return 2;
+    munmap(inherited, 2 * RacePage);
+
+    struct race_round round;
+    ssize_t bytes;
+    while ((bytes = read(commands, &round, sizeof(round))) == sizeof(round)) {
+        struct waitv vector[RaceObjects];
+        for (unsigned i = 0; i < RaceObjects; ++i)
+            setw(&vector[i], &words[(i + id) % RaceObjects], 0, 0);
+        const struct timespec deadline = after_ms(CLOCK_MONOTONIC, round.mode == RACE_TIMEOUT ? 40 : 2000);
+        if (write(reports, "r", 1) != 1) return 3;
+        long result = waitv(vector, RaceObjects, &deadline, CLOCK_MONOTONIC);
+        if (write(reports, &result, sizeof(result)) != sizeof(result)) return 4;
+    }
+    return bytes != 0;
+}
+
+static void test_cross_process_race(unsigned iterations)
+{
+    char name[64];
+    snprintf(name, sizeof(name), "/brook-waitv-race-%d", (int)getpid());
+    int fd = shm_open(name, O_RDWR | O_CREAT | O_EXCL, 0600);
+    if (fd < 0) { CHECK(0, "race shm_open errno=%d", errno); return; }
+    struct race_peer peers[RaceWaiters];
+    unsigned started = 0, opened = 0, slept = 0, again = 0, timed_out = 0;
+    void* mapping = MAP_FAILED;
+    if (!ftruncate(fd, 2 * RacePage))
+        mapping = mmap(NULL, 2 * RacePage, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    close(fd);
+    if (mapping == MAP_FAILED) { CHECK(0, "race mmap errno=%d", errno); goto cleanup; }
+    volatile uint32_t* words = (volatile uint32_t*)((char*)mapping + RacePage);
+    for (; opened < RaceWaiters; ++opened) {
+        if (pipe(peers[opened].commands)) break;
+        if (pipe(peers[opened].reports)) {
+            close(peers[opened].commands[0]);
+            close(peers[opened].commands[1]);
+            break;
+        }
+    }
+    if (opened != RaceWaiters) { CHECK(0, "race pipes errno=%d", errno); goto cleanup; }
+    for (; started < RaceWaiters; ++started) {
+        pid_t pid = fork();
+        if (pid < 0) { CHECK(0, "race fork errno=%d", errno); goto cleanup; }
+        if (!pid) {
+            for (unsigned i = 0; i < RaceWaiters; ++i) {
+                close(peers[i].commands[1]);
+                close(peers[i].reports[0]);
+                if (i != started) {
+                    close(peers[i].commands[0]);
+                    close(peers[i].reports[1]);
+                }
+            }
+            _exit(race_waiter(name, mapping, started, peers[started].commands[0], peers[started].reports[1]));
+        }
+        peers[started].pid = pid;
+    }
+    for (unsigned i = 0; i < opened; ++i) {
+        close(peers[i].commands[0]);
+        peers[i].commands[0] = -1;
+        close(peers[i].reports[1]);
+        peers[i].reports[1] = -1;
+    }
+    for (unsigned i = 0; i < iterations + 9; ++i) {
+        const struct race_round round = {
+            .target = i % RaceObjects,
+            .mode = i < 8 ? RACE_QUEUED : i == 8 ? RACE_TIMEOUT : RACE_SINGLE_WAKE,
+        };
+        __atomic_store_n(&words[round.target], 0, __ATOMIC_RELEASE);
+        // Alternate waking before the last waiter can possibly queue, and
+        // immediately after all waiters announce that they are about to wait.
+        const int early = round.mode == RACE_SINGLE_WAKE && (i & 1);
+        unsigned woken = 0, returned = 0;
+        for (unsigned p = 0; p < started; ++p) {
+            if (early && p == started - 1) {
+                __atomic_store_n(&words[round.target], 1, __ATOMIC_RELEASE);
+                long wake = fwake(&words[round.target], INT_MAX, 0);
+                if (wake < 0) { CHECK(0, "early wake result=%ld", wake); goto cleanup; }
+                woken = (unsigned)wake;
+            }
+            char ready;
+            if (write(peers[p].commands[1], &round, sizeof(round)) != sizeof(round) ||
+                read(peers[p].reports[0], &ready, 1) != 1) {
+                CHECK(0, "race control round=%u peer=%u", i, p);
+                goto cleanup;
+            }
+        }
+        if (round.mode == RACE_SINGLE_WAKE && !early) {
+            __atomic_store_n(&words[round.target], 1, __ATOMIC_RELEASE);
+            long wake = fwake(&words[round.target], INT_MAX, 0);
+            if (wake < 0) { CHECK(0, "single wake result=%ld", wake); goto cleanup; }
+            woken = (unsigned)wake;
+        } else if (round.mode == RACE_QUEUED) {
+            const uint64_t deadline = now_ns(CLOCK_MONOTONIC) + 1000000000ull;
+            do {
+                long wake = fwake(&words[round.target], INT_MAX, 0);
+                if (wake < 0) { CHECK(0, "queued wake result=%ld", wake); goto cleanup; }
+                woken += (unsigned)wake;
+                if (woken < started) sleep_ms(1);
+            } while (woken < started && now_ns(CLOCK_MONOTONIC) < deadline);
+            CHECK(woken == started, "queued wake reached %u/%u on object %u", woken, started, round.target);
+        }
+        for (unsigned p = 0; p < started; ++p) {
+            long result;
+            if (read(peers[p].reports[0], &result, sizeof(result)) != sizeof(result)) {
+                CHECK(0, "race result round=%u peer=%u", i, p);
+                goto cleanup;
+            }
+            const long expected = (round.target + RaceObjects - p % RaceObjects) % RaceObjects;
+            if (round.mode == RACE_TIMEOUT && result == -ETIMEDOUT) ++timed_out;
+            else if (round.mode != RACE_TIMEOUT && result == expected) { ++slept; ++returned; }
+            else if (round.mode == RACE_SINGLE_WAKE && result == -EAGAIN) ++again;
+            else {
+                CHECK(0, "race round=%u mode=%u peer=%u result=%ld expected index=%ld",
+                      i, round.mode, p, result, expected);
+                goto cleanup;
+            }
+        }
+        if (returned != woken) {
+            CHECK(0, "race round=%u woke=%u returned=%u", i, woken, returned);
+            goto cleanup;
+        }
+        // Clear the word before it becomes a decoy in the next vector.
+        __atomic_store_n(&words[round.target], 0, __ATOMIC_RELEASE);
+    }
+    printf("FUTEX_WAITV_CROSS_RACE processes=%u race_rounds=%u woke=%u eagain=%u timeouts=%u\n",
+           started + 1, iterations, slept, again, timed_out);
+cleanup:
+    for (unsigned i = 0; i < opened; ++i) {
+        if (peers[i].commands[0] >= 0) close(peers[i].commands[0]);
+        close(peers[i].commands[1]);
+    }
+    for (unsigned i = 0; i < started; ++i) {
+        int status;
+        CHECK(waitpid(peers[i].pid, &status, 0) == peers[i].pid &&
+              WIFEXITED(status) && !WEXITSTATUS(status), "race child %u", i);
+    }
+    for (unsigned i = 0; i < opened; ++i) {
+        close(peers[i].reports[0]);
+        if (peers[i].reports[1] >= 0) close(peers[i].reports[1]);
+    }
+    if (mapping != MAP_FAILED) munmap(mapping, 2 * RacePage);
+    shm_unlink(name);
+}
+
 // A waiter killed while blocked never returns to unqueue its nodes, which
 // live on its kernel stack: process cancellation must unlink every one before
 // that stack can be reaped. Afterwards no node may remain on the shared words.
@@ -837,6 +1005,15 @@ int main(int argc, char** argv)
     if (argc == 4 && !strcmp(argv[1], "fsync-waiter")) return fsync_client(argv[2], 0);
     if (argc == 4 && !strcmp(argv[1], "fsync-waker")) return fsync_client(argv[2], 1);
     if (argc == 2 && !strcmp(argv[1], "fsync")) { test_fsync_model(); printf(failures ? "FUTEX_WAITV_FAIL\n" : "FUTEX_WAITV_OK\n"); return failures != 0; }
+    if (argc == 3 && !strcmp(argv[1], "cross-race")) {
+        char* end;
+        unsigned long rounds = strtoul(argv[2], &end, 10);
+        if (!rounds || rounds > 1000000 || *end) return 2;
+        signal(SIGPIPE, SIG_IGN);
+        test_cross_process_race((unsigned)rounds);
+        puts(failures ? "FUTEX_WAITV_FAIL" : "FUTEX_WAITV_OK");
+        return failures != 0;
+    }
     uint32_t iterations = argc > 1 ? (uint32_t)strtoul(argv[1], 0, 10) : 100000;
     test_arguments();
     test_mismatch_timeout();
@@ -845,6 +1022,7 @@ int main(int argc, char** argv)
     test_proc_futex();
     test_signal();
     test_cross_process();
+    test_cross_process_race(iterations / 100);
     test_killed_waiters();
     test_shm_frames();
     test_fsync_model();

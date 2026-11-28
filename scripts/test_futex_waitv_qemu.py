@@ -37,6 +37,8 @@ def main():
     parser.add_argument('--output', type=Path, required=True, help='New directory for the disposable image and logs')
     parser.add_argument('--build', type=Path, default=root / 'build/release')
     parser.add_argument('--iterations', type=int, default=100000, help='lost-wakeup stress round trips')
+    parser.add_argument('--cross-process-race', action='store_true',
+                        help='run only the independent POSIX-shm cross-process wake stress')
     parser.add_argument('--smp', default='4')
     parser.add_argument('--heap-poison', action='store_true', help='run with heap poison on (faster use-after-free detection)')
     parser.add_argument('--copies', type=int, default=1, help='concurrent test processes')
@@ -53,7 +55,8 @@ def main():
     initrd = base / 'INITRD.IMG'; shutil.copy2(probe / 'payload/INITRD.IMG', initrd)
     run('mcopy', '-i', initrd, elf, '::BOOT/FWAITV.ELF')
     rc = base / 'INIT.RC'; rc.write_text('set wm\nset vfb none\nkconsole\n' + ('heap poison on\n' if args.heap_poison else '') +
-                  ''.join(f'run /boot/FWAITV.ELF {args.iterations}\n' for _ in range(args.copies)))
+                  ''.join(f'run /boot/FWAITV.ELF {"cross-race " if args.cross_process_race else ""}{args.iterations}\n'
+                          for _ in range(args.copies)))
     run('mcopy', '-o', '-i', initrd, rc, '::BOOT/INIT.RC')
     disk = probe / 'probe.raw'
     run('mcopy', '-o', '-i', str(disk) + '@@1048576', initrd, '::INITRD.IMG')
