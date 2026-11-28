@@ -479,6 +479,7 @@ resolve_path:
         ni++;
     }
     proc->name[ni] = '\0';
+    proc->comm[0] = '\0'; // Linux: exec resets comm to the new image's name
 
     DbgPrintf("sys_execve: entering user mode for '%s' pid=%u entry=0x%lx sp=0x%lx\n",
               proc->name, proc->pid, newEntry, newStackPtr);
@@ -524,6 +525,7 @@ resolve_path:
     ProcessVforkRelease(proc);
 
     // Enter user mode — this does NOT return
+    proc->syscallEntryMs = 0; // execve never returns through SyscallDispatchC
     SwitchToUserMode(newStackPtr, newEntry);
     __builtin_unreachable();
 }

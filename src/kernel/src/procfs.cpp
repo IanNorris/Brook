@@ -40,6 +40,8 @@ extern "C" uint32_t FutexDescribeSharedMappings(uint16_t pid, uint64_t incarnati
 #include "ksym_addrs.h"
 #include "fd_table.h"
 #include "proc_wait_info.h"
+#include "thread_diag.h"
+#include "syscall_strace.h"
 
 namespace brook {
 
@@ -837,8 +839,6 @@ static_assert(ProcFd::Pipe==int(FdType::Pipe) && ProcFd::Socket==int(FdType::Soc
               ProcFd::BlockDevice==int(FdType::BlockDevice) && ProcFd::NetlinkSocket==int(FdType::NetlinkSocket),
               "proc_wait_info.h FdType mirror");
 
-static bool SnapshotInWait(const ProcessSnapshot& s)
-{ return s.state == ProcessState::Blocked || s.state == ProcessState::Stopped; }
 
 void ProcDescribeWait(const ProcessSnapshot& snap, ProcWaitDescription* out)
 {
@@ -878,7 +878,9 @@ static Vnode* GenPidSyscall(const ProcessSnapshot& proc)
 {
     auto* buf = static_cast<char*>(kmalloc(256));
     if (!buf) return nullptr;
-    const bool running = !SnapshotInWait(proc) || proc.kernelThread;
+    // Inside a syscall, running or blocked, per the entry stamp; otherwise
+    // the task is in user mode and its live user registers are unknown here.
+    const bool running = proc.kernelThread || !ThreadDiagIsInSyscall(proc.syscallEntryMs);
     uint32_t n = ProcFormatSyscall(buf, 256, running, proc.syscallNr, proc.syscallArgs,
                                    proc.syscallSp, proc.syscallPc);
     return MakeProcVnode(buf, n);
@@ -900,6 +902,145 @@ static Vnode* GenPidWchan(const ProcessSnapshot& proc)
     else
         n = ProcFmt(buf, 128, "%s", wait.kind);
     return MakeProcVnode(buf, n);
+}
+
+// ---- Per-thread names and syscall histogram (thread_diag.h) ----
+
+// Linux reports the per-thread comm in stat field 2 and status Name:.
+static void ProcApplyComm(ProcessSnapshot& view)
+{
+    if (!view.comm[0]) return;
+    char comm[ThreadDiagCommLen];
+    ThreadDiagComm(view.comm, view.name, comm);
+    for (uint32_t i = 0; i < sizeof(view.name); ++i) view.name[i] = i < sizeof(comm) ? comm[i] : 0;
+}
+static Vnode* GenPidStatComm(const ProcessSnapshot& proc)
+{ ProcessSnapshot view = proc; ProcApplyComm(view); return GenPidStat(view); }
+static Vnode* GenPidStatusComm(const ProcessSnapshot& proc)
+{ ProcessSnapshot view = proc; ProcApplyComm(view); return GenPidStatus(view); }
+
+// Copy at most `capacity` bytes of a procfs write from a user or kernel buffer.
+static uint32_t ProcCopyWrite(void* out, const void* data, uint64_t length, uint32_t capacity)
+{
+    const uint32_t n = length < capacity ? static_cast<uint32_t>(length) : capacity;
+    const uint64_t address = reinterpret_cast<uint64_t>(data);
+    if (address < 0x0000800000000000ULL) return static_cast<uint32_t>(CopyFromUserBytes(out, address, n));
+    memcpy(out, data, n);
+    return n;
+}
+
+// Live task named by an open procfs file, or null when it is gone.
+static Process* ProcTaskReference(const ProcPriv* pp)
+{
+    Process* target = pp ? SchedulerFindProcessReference(pp->pid) : nullptr;
+    if (target && (target->incarnation != pp->incarnation || target->state == ProcessState::Terminated)) {
+        ProcessUnref(target); return nullptr;
+    }
+    return target;
+}
+
+static int ProcWritableStat(Vnode* vn, VnodeStat* st)
+{
+    const int result = ProcFileStat(vn, st);
+    st->mode = 0100644;
+    return result;
+}
+
+// comm write: as Linux comm_write, only a task of the caller's thread group.
+static int ProcCommWrite(Vnode* vn, const void* data, uint64_t length, uint64_t* offset)
+{
+    char raw[ThreadDiagCommLen] = {};
+    const uint32_t copied = ProcCopyWrite(raw, data, length, ThreadDiagCommLen - 1);
+    if (length && !copied) return -14;
+    Process* caller = ProcessCurrent();
+    Process* target = ProcTaskReference(static_cast<ProcPriv*>(vn->priv));
+    if (!target) return -3;
+    int result = static_cast<int>(length);
+    if (!caller || caller->tgid != target->tgid) result = -22;
+    else {
+        char comm[ThreadDiagCommLen];
+        ThreadDiagCommFromWrite(raw, copied, comm);
+        for (uint32_t i = 0; i < ThreadDiagCommLen; ++i) target->comm[i] = comm[i];
+    }
+    ProcessUnref(target);
+    if (result > 0) *offset += static_cast<uint64_t>(result);
+    return result;
+}
+
+// brook_syscalls write: any write resets the task's histogram (owner or root).
+static int ProcSyscallCountsWrite(Vnode* vn, const void*, uint64_t length, uint64_t* offset)
+{
+    Process* caller = ProcessCurrent();
+    Process* target = ProcTaskReference(static_cast<ProcPriv*>(vn->priv));
+    if (!target) return -3;
+    int result = static_cast<int>(length ? length : 1);
+    if (!caller || (caller->euid && caller->euid != target->euid)) result = -13;
+    else {
+        for (uint32_t i = 0; i < ThreadDiagSyscallSlots; ++i)
+            __atomic_store_n(&target->syscallCounts[i], 0u, __ATOMIC_RELAXED);
+        __atomic_store_n(&target->syscallCountsResetMs, ApicTickCount(), __ATOMIC_RELAXED);
+    }
+    ProcessUnref(target);
+    if (result > 0) *offset += length;
+    return result;
+}
+
+// O_TRUNC (shell redirection) is accepted and ignored, as on Linux.
+static int ProcIgnoreTruncate(Vnode*, uint64_t) { return 0; }
+static VnodeOps g_procCommOps = {
+    ProcFileOpen, ProcFileRead, ProcCommWrite, nullptr, ProcFileClose, ProcWritableStat, nullptr,
+    nullptr, nullptr, ProcIgnoreTruncate
+};
+static VnodeOps g_procSyscallCountsOps = {
+    ProcFileOpen, ProcFileRead, ProcSyscallCountsWrite, nullptr, ProcFileClose, ProcWritableStat, nullptr,
+    nullptr, nullptr, ProcIgnoreTruncate
+};
+
+static Vnode* ProcTaskFile(char* buf, uint32_t n, VnodeOps* ops, const ProcessSnapshot& proc)
+{
+    Vnode* node = MakeProcVnode(buf, n, false, ops);
+    if (node) {
+        auto* pp = static_cast<ProcPriv*>(node->priv);
+        pp->pid = proc.pid; pp->tgid = proc.tgid;
+        pp->incarnation = proc.incarnation; pp->groupIncarnation = proc.groupIncarnation;
+    }
+    return node;
+}
+
+// /proc/[pid]/comm and /proc/[pid]/task/[tid]/comm: the 15-character comm.
+static Vnode* GenPidComm(const ProcessSnapshot& proc)
+{
+    auto* buf = static_cast<char*>(kmalloc(32));
+    if (!buf) return nullptr;
+    char comm[ThreadDiagCommLen];
+    ThreadDiagComm(proc.comm, proc.name, comm);
+    const uint32_t n = ProcFmt(buf, 32, "%s\n", comm);
+    return ProcTaskFile(buf, n, &g_procCommOps, proc);
+}
+
+// /proc/[pid]/task/[tid]/brook_syscalls (Brook): "nr count name" by count.
+static Vnode* GenPidSyscallCounts(const ProcessSnapshot& proc)
+{
+    constexpr uint32_t Capacity = 16 * 1024;
+    auto* counts = static_cast<uint32_t*>(kmalloc(sizeof(uint32_t) * ThreadDiagSyscallSlots));
+    auto* buf = static_cast<char*>(kmalloc(Capacity));
+    if (!counts || !buf) { kfree(counts); kfree(buf); return nullptr; }
+    uint64_t resetMs = 0;
+    if (Process* target = SchedulerFindProcessReference(proc.pid)) {
+        if (target->incarnation == proc.incarnation) {
+            for (uint32_t i = 0; i < ThreadDiagSyscallSlots; ++i)
+                counts[i] = __atomic_load_n(&target->syscallCounts[i], __ATOMIC_RELAXED);
+            resetMs = __atomic_load_n(&target->syscallCountsResetMs, __ATOMIC_RELAXED);
+        } else memset(counts, 0, sizeof(uint32_t) * ThreadDiagSyscallSlots);
+        ProcessUnref(target);
+    } else memset(counts, 0, sizeof(uint32_t) * ThreadDiagSyscallSlots);
+    const uint64_t now = ApicTickCount();
+    const bool inside = ThreadDiagIsInSyscall(proc.syscallEntryMs);
+    const uint32_t n = ThreadDiagFormatHistogram(counts, now > resetMs ? now - resetMs : 0,
+        inside ? proc.syscallNr : ~uint64_t{0}, ThreadDiagElapsedMs(proc.syscallEntryMs, now),
+        [](uint64_t nr) { return SyscallNameOrNull(nr); }, buf, Capacity);
+    kfree(counts);
+    return ProcTaskFile(buf, n, &g_procSyscallCountsOps, proc);
 }
 
 // /proc/[pid]/futex (Brook) — queued futex/futex_waitv nodes of the task or
@@ -1683,9 +1824,9 @@ struct ProcPidEntry {
 };
 
 static ProcPidEntry g_pidEntries[] = {
-    { "stat",    GenPidStat },
+    { "stat",    GenPidStatComm },
     { "statm",   GenPidStatm },
-    { "status",  GenPidStatus },
+    { "status",  GenPidStatusComm },
     { "cmdline", GenPidCmdline },
     { "maps",    GenPidMaps },
     { "exe",     GenPidExe },
@@ -1699,6 +1840,8 @@ static ProcPidEntry g_pidEntries[] = {
     { "environ", GenPidEnviron },   // appended: retained entry indices stay valid
     { "futex",   GenPidFutex },
     { "shmframes", GenPidShmFrames },
+    { "comm",    GenPidComm },          // writable (thread_diag.h)
+    { "brook_syscalls", GenPidSyscallCounts }, // writable: any write resets
 };
 static constexpr uint32_t NUM_PID_ENTRIES = sizeof(g_pidEntries) / sizeof(g_pidEntries[0]);
 

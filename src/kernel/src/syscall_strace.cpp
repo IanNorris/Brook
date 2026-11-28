@@ -7,6 +7,11 @@
 #include "process.h"
 #include "syscall_strace.h"
 #include "syscall_dispatch.h"
+#include "kprintf.h"
+#include "apic.h"
+#include "spinlock.h"
+#include "user_copy.h"
+#include "thread_diag.h"
 
 namespace brook {
 
@@ -161,6 +166,86 @@ const char* SyscallNameOrNull(uint64_t num)
     }
 }
 
+// ---------------------------------------------------------------------------
+// Strace to the kernel log ring (proc->straceToKlog): one KPrintf line per
+// syscall, so the records reach /dev/klog and the bridge's log reader, rate
+// limited per thread group to StraceKlogLinesPerSecond with a summary of the
+// suppressed count when the next window opens.
+// ---------------------------------------------------------------------------
+
+static constexpr uint32_t StraceKlogLinesPerSecond = 200;
+struct StraceKlogGroup { uint16_t tgid; StraceKlogLimiter limiter; };
+static StraceKlogGroup g_straceKlogGroups[64];
+static IrqSpinLock g_straceKlogLock;
+
+static bool StraceKlogAdmitCurrent(const Process* proc)
+{
+    uint32_t suppressed = 0;
+    bool admit;
+    {
+        const uint64_t now = ApicTickCount();
+        const uint64_t flags = IrqSpinLockAcquire(&g_straceKlogLock);
+        auto& slot = g_straceKlogGroups[proc->tgid % 64];
+        if (slot.tgid != proc->tgid) { slot.tgid = proc->tgid; slot.limiter = {}; }
+        admit = StraceKlogAdmit(slot.limiter, now, StraceKlogLinesPerSecond, &suppressed);
+        IrqSpinLockRelease(&g_straceKlogLock, flags);
+    }
+    if (suppressed)
+        KPrintf("[strace:%u] ... suppressed %u lines for tgid %u (limit %u/s)\n",
+                proc->pid, suppressed, proc->tgid, StraceKlogLinesPerSecond);
+    return admit;
+}
+
+// User path argument index for the syscalls whose first string is worth
+// copying into the record, or -1.
+static int StracePathArgument(uint64_t num)
+{
+    switch (num) {
+    case 2: case 4: case 6: case 21: case 59: case 80: case 82: case 83: case 84:
+    case 87: case 89: case 90: case 92: case 137:
+        return 0;   // open stat lstat access execve chdir rename mkdir rmdir unlink readlink chmod chown statfs
+    case 257: case 258: case 262: case 263: case 267: case 268: case 269: case 280: case 332: case 439:
+        return 1;   // *at variants
+    default:
+        return -1;
+    }
+}
+
+static int64_t SyscallDispatchKlog(Process* proc, const char* name, SyscallFn fn, uint64_t num,
+                                   uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3,
+                                   uint64_t a4, uint64_t a5)
+{
+    const uint64_t args[6] = {a0, a1, a2, a3, a4, a5};
+    char nameBuf[24];
+    if (!name) {
+        char* p = nameBuf + sizeof(nameBuf); *--p = 0; uint64_t v = num;
+        do { *--p = char('0' + v % 10); v /= 10; } while (v && p > nameBuf + 9);
+        const char prefix[] = "syscall_"; p -= 8; for (int i = 0; i < 8; ++i) p[i] = prefix[i];
+        name = p;
+    }
+    char comm[ThreadDiagCommLen];
+    ThreadDiagComm(proc->comm, proc->name, comm);
+    if (!proc->straceErrorsOnly && (num == SYS_EXIT || num == SYS_EXIT_GROUP || num == SYS_EXECVE) &&
+        StraceKlogAdmitCurrent(proc))
+        KPrintf("[strace:%u] %s(0x%lx) [entry] comm=%s\n", proc->pid, name, a0, comm);
+    const int64_t ret = fn(a0, a1, a2, a3, a4, a5);
+    const bool isError = ret < 0 && ret > -4096;
+    if (proc->straceErrorsOnly && !isError) return ret;
+    if (!StraceKlogAdmitCurrent(proc)) return ret;
+    char path[96]; path[0] = 0;
+    const int pathArg = StracePathArgument(num);
+    if (pathArg >= 0 && args[pathArg]) {
+        if (CopyUserCStringResult(args[pathArg], path, sizeof(path)) == -14) { path[0] = '?'; path[1] = 0; }
+    }
+    if (path[0])
+        KPrintf("[strace:%u] %s(0x%lx, 0x%lx, 0x%lx, 0x%lx) \"%s\" = %ld comm=%s\n",
+                proc->pid, name, a0, a1, a2, a3, path, ret, comm);
+    else
+        KPrintf("[strace:%u] %s(0x%lx, 0x%lx, 0x%lx, 0x%lx, 0x%lx, 0x%lx) = %ld comm=%s\n",
+                proc->pid, name, a0, a1, a2, a3, a4, a5, ret, comm);
+    return ret;
+}
+
 int64_t SyscallDispatchTraced(uint64_t num, uint64_t a0, uint64_t a1,
                                uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5)
 {
@@ -183,6 +268,8 @@ int64_t SyscallDispatchTraced(uint64_t num, uint64_t a0, uint64_t a1,
                      num, a0, a1, a2, a3, a4, a5);
         return -38; // -ENOSYS
     }
+    if (proc->straceToKlog)
+        return SyscallDispatchKlog(proc, name, fn, num, a0, a1, a2, a3, a4, a5);
 
     // Successful exec and exit never return to the post-dispatch logger. Emit
     // their attempted operation here; failed exec still gets its error below.
@@ -300,13 +387,21 @@ int64_t SyscallDispatchTraced(uint64_t num, uint64_t a0, uint64_t a1,
 // Strace control functions
 // ---------------------------------------------------------------------------
 
+// filter: StraceCategory bits, plus StraceFilterKlog (1 << 7) to route the
+// records to the kernel log ring instead of the serial port.
+static void StraceApply(brook::Process* p, bool enable, uint32_t filter)
+{
+    p->straceToKlog = enable && (filter & (1u << 7));
+    p->straceFilter = filter & ~(1u << 7);
+    p->straceEnabled = enable;
+}
+
 bool StraceEnablePid(uint32_t pid, bool enable, uint32_t filter)
 {
     using namespace brook;
     Process* p = ProcessFindByPid(static_cast<uint16_t>(pid));
     if (!p) return false;
-    p->straceEnabled = enable;
-    p->straceFilter = filter;
+    StraceApply(p, enable, filter);
     return true;
 }
 
@@ -325,8 +420,7 @@ int StraceEnableName(const char* name, bool enable, uint32_t filter)
                 if (!*b) { match = true; break; }
             }
             if (match) {
-                p->straceEnabled = enable;
-                p->straceFilter = filter;
+                StraceApply(p, enable, filter);
                 count++;
             }
         }
@@ -339,9 +433,6 @@ void StraceEnableAll(bool enable, uint32_t filter)
     using namespace brook;
     for (uint16_t pid = 1; pid < 256; pid++) {
         Process* p = ProcessFindByPid(pid);
-        if (p) {
-            p->straceEnabled = enable;
-            p->straceFilter = filter;
-        }
+        if (p) StraceApply(p, enable, filter);
     }
 }

@@ -58,8 +58,18 @@ extern "C" int64_t SyscallDispatchC(uint64_t a0, uint64_t a1, uint64_t a2,
     uint64_t num;
     asm volatile("movq %%gs:120, %0" : "=r"(num));
 
-    return brook::SyscallDispatchInternal(num, a0, a1, a2, a3, a4, a5);
+    const int64_t result = brook::SyscallDispatchInternal(num, a0, a1, a2, a3, a4, a5);
+    // Thread diagnostics: back in user mode once this returns (thread_diag.h).
+    uint64_t procPtr;
+    asm volatile("movq %%gs:184, %0" : "=r"(procPtr));
+    if (procPtr) reinterpret_cast<brook::Process*>(procPtr)->syscallEntryMs = 0;
+    return result;
 }
+
+namespace brook { extern volatile uint64_t g_lapicTickCount; }
+// Fork/clone must start with a clear stamp and histogram (zeroed tail).
+static_assert(__builtin_offsetof(brook::Process, syscallEntryMs) > __builtin_offsetof(brook::Process, capabilities),
+              "thread diagnostics must not be copied by CopyParentProcess");
 
 extern "C" void SyscallSnapshotCurrentC()
 {
@@ -107,6 +117,11 @@ extern "C" void SyscallSnapshotCurrentC()
     proc->syscallUserR9 = userR9;
     proc->syscallUserR10 = userR10;
     proc->currentSyscallNum = syscallNum;
+    // Thread diagnostics: the published ms floor (one load, no clock read)
+    // marks the task as inside this syscall; count it in the histogram.
+    proc->syscallEntryMs = brook::g_lapicTickCount | brook::ThreadDiagInSyscall;
+    const uint32_t slot = brook::ThreadDiagSlot(syscallNum);
+    if (slot < brook::ThreadDiagSyscallSlots) ++proc->syscallCounts[slot];
     brook::CoreDumpPublishRegisters(proc,{
         userR15,userR14,userR13,userR12,userRbp,userRbx,userRflags,userR10,userR9,userR8,
         syscallNum,userRip,userRdx,userRsi,userRdi,syscallNum,userRip,GDT_USER_CODE,userRflags,

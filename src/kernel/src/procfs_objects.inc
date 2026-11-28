@@ -2,7 +2,10 @@
 // every per-task operation checks the captured incarnation. No Process strong
 // reference is kept (cwd=/proc/self must not create a Process ownership cycle).
 static constexpr uint32_t PROC_PID_EXE=5,PROC_PID_CWD=6,PROC_PID_ROOT=8;
-static_assert(NUM_PID_ENTRIES==16,"Update retained proc PID entry indices when changing the catalog");
+static_assert(NUM_PID_ENTRIES==18,"Update retained proc PID entry indices when changing the catalog");
+// comm and brook_syscalls accept writes; their write ops check the target.
+static constexpr uint32_t PROC_PID_COMM=16,PROC_PID_SYSCALL_COUNTS=17;
+
 enum class ProcObjectKind : uint8_t { Root,Net,Pid,Task,Fds,GlobalFile,NetFile,PidFile,FdLink,Self,ThreadSelf,UserMap,Sys,SysKernel,OverflowId,NsDirectory,NsLink,FdInfoDir,FdInfoFile };
 struct ProcObject {
     VfsObject object;
@@ -17,6 +20,8 @@ struct ProcObject {
     const PidNamespace* pidView;
     UserNamespace* userNamespace;
 };
+static bool ProcWritablePidFile(const ProcObject* value)
+{ return value->kind==ProcObjectKind::PidFile && (value->index==PROC_PID_COMM || value->index==PROC_PID_SYSCALL_COUNTS); }
 static SpinLock g_procObjectLock;
 static ProcObject* g_procObjects;
 static uint64_t g_procObjectIdentity=2;
@@ -125,6 +130,7 @@ static int ProcObjectStat(VfsObject* object,VnodeStat* out)
         // credentials. Syscall stat conversion maps these canonical IDs.
         out->uid=snapshot.euid;out->gid=snapshot.egid;
     }
+    if(ProcWritablePidFile(value))out->mode=0100644;
     if(value->kind==ProcObjectKind::UserMap) {out->mode=0100644;out->uid=value->userNamespace?value->userNamespace->owner:0;}
     if(int error=ProcReportedInode(object,&out->ino))return error;out->dev=0x70726f63;
     // Chromium uses the task-directory link count to detect a single thread.
@@ -159,7 +165,7 @@ static int ProcObjectAccess(VfsObject* object,uint8_t required,bool realIds)
     auto* value=static_cast<ProcObject*>(object->priv);
     if(value->kind==ProcObjectKind::UserMap)
         return ProcessCheckFileAccess(ProcessCurrent(),stat.uid,stat.gid,stat.mode,required,realIds);
-    if(required&2)return -13;
+    if((required&2) && !ProcWritablePidFile(value))return -13;
     return (required&1) && !stat.isDir?-13:0;
 }
 static int ProcObjectLookup(VfsObject* object,const char* name,VfsObject** out,bool=false)
@@ -336,7 +342,8 @@ static Vnode* ProcObjectOpen(VfsObject* object,int flags,int* error)
             *error=0;
         }
     }
-    if(flags&~(VFS_O_METADATA|VFS_O_EXEC|(value->kind==ProcObjectKind::UserMap?(VFS_O_WRITE|VFS_O_READWRITE):0))) { *error=-13;return nullptr; }
+    if(flags&~(VFS_O_METADATA|VFS_O_EXEC|(value->kind==ProcObjectKind::UserMap?(VFS_O_WRITE|VFS_O_READWRITE):0)|
+               (ProcWritablePidFile(value)?(VFS_O_WRITE|VFS_O_READWRITE|VFS_O_TRUNC|VFS_O_CREATE):0))) { *error=-13;return nullptr; }
     if(flags&VFS_O_EXEC) { *error=-13;return nullptr; }
     if(value->kind==ProcObjectKind::UserMap && !(flags&VFS_O_METADATA)) {
         uint8_t requested=flags&VFS_O_READWRITE?6:flags&VFS_O_WRITE?2:4;

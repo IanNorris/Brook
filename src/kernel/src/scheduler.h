@@ -229,6 +229,8 @@ struct ProcessSnapshot {
     uint64_t syscallNr;
     uint64_t syscallArgs[6];
     uint64_t syscallSp, syscallPc;
+    uint64_t syscallEntryMs;   // thread_diag.h stamp; 0 when not inside a syscall
+    char comm[16];             // per-thread comm, empty when unset
     uint64_t blockedSinceMs;
     uint64_t wakeupTick;
     uint64_t blockSites[ProcWaitSiteDepth];
