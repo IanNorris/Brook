@@ -82,6 +82,7 @@ ETC_ALLOWED = {*MARKERS, 'i219-attach', 'i219-reset', 'i219-poll', 'hardware-pay
                'nv-gsp', 'nv-gsp-firmware', 'nv-gsp-no-autostart', 'nv-drm', 'nv-gsp-registry', 'nv-gsp-no-scrubber', 'usb-system-no-mount', 'nv-gsp-swgen0-ack', 'nv-gsp-primary', 'nv-gsp-no-ce-present', 'nv-gsp-headless-p4', 'nv-gsp-no-bar1-identity', 'nv-drm-vas-invalidate',
                # waylandd renderD130 dmabuf import (work/nv-dmabuf)
                'waylandd-nv-dmabuf',
+               'nv-drm-pages-4k', 'nv-drm-pages-64k', 'nv-drm-pages-2m',
                # opt-in Xwayland input tracing (waylandd key delivery, brook-xwm X routing)
                'xwayland-input-trace',
                'waylandd-nv-no-layer', 'nv-glass'}
@@ -432,6 +433,8 @@ def desktop_payload(args, initrd):
             fat_write(initrd, 'ETC/xwayland-input-trace', b'1\n')
         if args.nv_drm_vas_invalidate:  # A/B: renderD130 VM_BIND invalidates its own PDB only
             fat_write(initrd, 'ETC/nv-drm-vas-invalidate', b'1\n')
+        if getattr(args, 'nv_drm_pages', None):
+            fat_write(initrd, 'ETC/nv-drm-pages-' + args.nv_drm_pages, b'1\n')
         if args.nv_gsp_headless_p4:  # A/B: nv-disp drives the heads, GSP-RM boots headless
             fat_write(initrd, 'ETC/nv-gsp-headless-p4', b'1\n')
         if args.nv_gsp_no_ce_present:  # A/B: keep nv-disp, but no CE present at autostart
@@ -830,6 +833,8 @@ def main():
                    help='/etc/xwayland-input-trace: waylandd logs key delivery, brook-xwm logs where X routes presses')
     p.add_argument('--waylandd-nv-dmabuf', action='store_true', help='with --nv-drm: /etc/waylandd-nv-dmabuf (renderD130 dmabuf import)')
     p.add_argument('--nv-drm-vas-invalidate', action='store_true', help='with --nv-drm: VAS-scoped MMU invalidate on VM_BIND (A/B)')
+    p.add_argument('--nv-drm-pages', choices=('4k', '64k', '2m'),
+                   help='matched NVIDIA VRAM VM_BIND trial (choose 4k for the experiment control)')
     p.add_argument('--nv-gsp-headless-p4', action='store_true', help='with --nv-display: GSP-RM boots headless (A/B)')
     p.add_argument('--nv-gsp-no-ce-present', action='store_true', help='with --nv-gsp: autostart without CE present (A/B)')
     p.add_argument('--nv-gsp-primary', action='store_true', help='with --nv-gsp: SET_SYSTEM_INFO bIsPrimary=1 (A/B)')
@@ -848,6 +853,8 @@ def main():
                    help='store-manifest.json of a store built with --nv-gsp-firmware: /etc/nv-gsp-firmware names '
                         'the store copy (the store itself must be the one this set boots)')
     args = p.parse_args()
+    if args.nv_drm_pages and not (args.nv_drm and args.nv_gsp and args.session == 'desktop'):
+        p.error('--nv-drm-pages requires --session desktop --nv-gsp --nv-drm')
     if args.nv_glass_no_blur and not args.nv_glass:
         p.error('--nv-glass-no-blur requires --nv-glass')
     if args.nv_glass != bool(args.nv_glass_icd):

@@ -1,0 +1,33 @@
+#version 450
+
+layout(local_size_x = 128) in;
+layout(set = 0, binding = 0, std430) readonly buffer Source { uint data[]; } source;
+layout(set = 0, binding = 1) uniform usampler2D image_source;
+layout(set = 0, binding = 2, std430) writeonly buffer Result { uint sums[]; } result;
+
+layout(push_constant) uniform Parameters {
+    uint words;
+    uint width;
+    uint mode;
+} params;
+
+// An odd multiplier permutes the power-of-two working set, so every gather
+// reads exactly as many bytes as the streaming case, in scattered order.
+void main()
+{
+    uint lane = gl_GlobalInvocationID.x;
+    uint lanes = gl_NumWorkGroups.x * gl_WorkGroupSize.x;
+    uint sum = 0;
+    for (uint i = lane; i < params.words; i += lanes) {
+        if (params.mode == 0) {
+            sum += source.data[i];
+        } else {
+            uint index = (i * 0x9e3779b1u + 0x1735u) & (params.words - 1u);
+            if (params.mode == 1)
+                sum += source.data[index];
+            else
+                sum += texelFetch(image_source, ivec2(index % params.width, index / params.width), 0).r;
+        }
+    }
+    result.sums[lane] = sum;
+}

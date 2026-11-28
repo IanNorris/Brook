@@ -32,6 +32,7 @@
 #include "nv_gsp/nv_gsp_m3.h"
 #include "nv_gsp/nv_gsp_ce_present.h"
 #include "nv_gsp/nv_gsp_m4.h"
+#include "nv_gsp/nv_vm_pages.h"
 #include "nv_gsp/nak_m4_kernel.h"
 #include "nv_disp_live.h"
 #include "stall_watch.h"
@@ -607,6 +608,8 @@ RmFiniResult RmUnload(uint64_t budget_us);   // P4 section below
 struct FiniCtx { Front f; uint8_t* unload = nullptr; uint8_t* img = nullptr; uint32_t ubytes = 0, pages = 0; bool ready = false; };
 FiniCtx g_fc;
 bool g_bar1Mapped = false;
+uint8_t g_nvdPageShift = 12;
+bool g_nvdPageExperiment = false;
 bool FiniReady(Out* o) {
     if (g_fc.ready) return true;
     Front f; uint8_t* unload = nullptr;
@@ -1517,6 +1520,15 @@ void AutostartRun(bool display) {
         const char chip[] = "TU104", name[] = "NVIDIA GeForce RTX 2080";
         __builtin_memcpy(d.chip, chip, sizeof(chip)); __builtin_memcpy(d.name, name, sizeof(name));
         d.bar1_bytes = 0;   // no CPU-visible VRAM window yet (BAR1 is the 256 MiB identity map): VRAM|MAPPABLE -> GART
+        // Turing uses a fixed 64 KiB LPT geometry even in the 2 MiB mode.
+        if (const auto* ops = ChipForBoot0(boot0);
+            ops && VmPages<M2PtMem<PraminIo>>::Supported(*ops->gmmu)) {
+            if (MarkerSet("/etc/nv-drm-pages-2m")) { g_nvdPageShift = 21; g_nvdPageExperiment = true; }
+            else if (MarkerSet("/etc/nv-drm-pages-64k")) { g_nvdPageShift = 16; g_nvdPageExperiment = true; }
+            else g_nvdPageExperiment = MarkerSet("/etc/nv-drm-pages-4k");
+        }
+        d.vm_max_page_shift = g_nvdPageShift;
+        d.tu102_page_experiment = g_nvdPageExperiment;
         NvDrmPublish(d, &g_nvdBackend);
     }
     KPrintf("nv-gsp: autostart %s (p4 %lu us, ce %lu us)\n", g_autostart.status, (unsigned long)g_autostart.p4_us,
@@ -1939,7 +1951,15 @@ constexpr uint32_t kClientBase = 0xc1d20000;            // + vas * 0x400
 constexpr uint64_t kCtxVa = 0x0000008000000000ull;      // kernel-managed (NVK keeps [1<<39, 1<<40) for us)
 constexpr uint64_t kRingVa = 0x0000009000000000ull;     // per channel: gpfifo, kernel push, semaphore
 constexpr uint64_t kHeapLo = 0x140000000ull;            // above CE (0x108..) and GR (0x110..0x130) arenas
-struct Vas { bool used = false; GrScope s; };
+struct Vas {
+    bool used = false;
+    uint32_t pid = 0;
+    GrScope s;
+    VmPageWrites pending, installed;
+    uint64_t sys_pending = 0, sys_installed = 0;
+};
+VmPageWrites g_pageWrites;
+uint64_t g_sysPageWrites = 0;
 struct Chan {
     bool used = false, scheduled = false; uint32_t vas = 0, chid = 0, gp = 0, token = 0;
     GrScope s; M2Sys gpfifo, kpush, sem, mthdbuf; uint64_t va = 0;
@@ -1964,6 +1984,20 @@ const VramArenaHooks g_arenaHooks{nullptr,
     [](void*, uint64_t bytes, uint64_t align, uint64_t* out) { return (g_ownPt || g_ownObj) && g_owners.Take(bytes, align, out); },
     [](void*, bool pt, uint64_t a, uint64_t bytes) { g_owners.Note(pt ? g_ownPt : g_ownObj, a, bytes); }};
 }  // namespace nvd
+
+void NvdPageStats() {
+    Out o;
+    o.raw("{\"nv_gsp\":\"vm_pages\"");
+    o.kb("experiment", g_nvdPageExperiment);
+    o.kd("max_page_bytes", 1ull << g_nvdPageShift);
+    o.kd("vram_4k_leaves", __atomic_load_n(&nvd::g_pageWrites.small, __ATOMIC_RELAXED));
+    o.kd("vram_64k_leaves", __atomic_load_n(&nvd::g_pageWrites.big, __ATOMIC_RELAXED));
+    o.kd("vram_2m_leaves", __atomic_load_n(&nvd::g_pageWrites.huge, __ATOMIC_RELAXED));
+    o.kd("gart_4k_leaves", __atomic_load_n(&nvd::g_sysPageWrites, __ATOMIC_RELAXED));
+    o.kd("split_64k", __atomic_load_n(&nvd::g_pageWrites.split_big, __ATOMIC_RELAXED));
+    o.kd("split_2m", __atomic_load_n(&nvd::g_pageWrites.split_huge, __ATOMIC_RELAXED));
+    o.send();
+}
 
 template <class F> bool NvdWithRm(const char* what, F f) {
     const ChipOps* c = ChipForBoot0(g_bus.rd32(0));
@@ -2014,6 +2048,7 @@ bool NvdMmuInvalidate(const ChipOps& c, uint64_t pdb) {
     const uint32_t type = g_nvdVasScopedInval ? 0x1u : 0x3u;
     g_bus.wr32(c.reg_fb_flush, 1);
     for (uint32_t i = 0; i < 2000 && (g_bus.rd32(c.reg_fb_flush) & 2); ++i) g_bus.udelay(1);
+    if (g_bus.rd32(c.reg_fb_flush) & 2) return false;
     g_bus.wr32(c.reg_mmu_inval_pdb_lo, uint32_t(pdb >> 8));
     g_bus.wr32(c.reg_mmu_inval_pdb_hi, 0);
     g_bus.wr32(c.reg_mmu_inval_trigger, 0x80000000u | type);
@@ -2057,21 +2092,28 @@ bool NvdVasCreate(void*, uint64_t, uint64_t, uint32_t* out) {
     if (!nvd::g_vasSlots.Reserve(&i)) return false;   // exclusive until Publish/Release (nv_drm_slots.h)
     nvd::Vas& v = nvd::g_vas[i];
     v = nvd::Vas{}; v.s.base = nvd::kClientBase + i * 0x400; v.s.external = true; v.s.h_vas = v.s.base + grh::kVaspace;
-    bool recovered = false;
+    if (auto* p = ProcessCurrent()) v.pid = p->pid;
+    if (g_nvdPageExperiment) v.s.big_page_bytes = 64 * 1024;
+    bool recovered = false, safe_to_reuse = true;
     if (!NvdWithRm("VM_INIT vaspace", [&](auto& x, auto&, const ChipOps&) {
             nvd::Own own(1 + i, 1 + i);
-            return nvdrm::OpenRecoveringStaleClient(
+            const bool opened = nvdrm::OpenRecoveringStaleClient(
                 [&] { return x.OpenVas(v.s); },
                 [&] { return v.s.nlive == 0 && x.r.rm_status == nvdrm::kRmErrInsertDuplicateName; },
-                [&] { x.Close(v.s); },
+                [&] { if (!x.CloseChecked(v.s)) safe_to_reuse = false; },
                 [&] {   // a client with this handle outlived its slot: free it (and its object tree)
                     const bool freed = x.api.Free(v.s.base, 0, v.s.base);
                     KPrintf("nv-drm: VAS %u: stale RM client %x %s\n", i, v.s.base, freed ? "freed, retrying" : "could not be freed");
                     const uint32_t base = v.s.base, h_vas = v.s.h_vas;
+                    const uint32_t big_page_bytes = v.s.big_page_bytes;
                     v.s = GrScope{}; v.s.base = base; v.s.external = true; v.s.h_vas = h_vas;
+                    v.s.big_page_bytes = big_page_bytes;
                     return freed; },
-                &recovered); })) {
-        nvd::g_vasSlots.Release(i);
+                &recovered);
+            if (!opened && safe_to_reuse) nvd::g_owners.Release(uint8_t(1 + i));
+            return opened;
+        })) {
+        if (safe_to_reuse) nvd::g_vasSlots.Release(i);
         return false;
     }
     v.used = true; nvd::g_vasSlots.Publish(i); *out = i;
@@ -2079,35 +2121,75 @@ bool NvdVasCreate(void*, uint64_t, uint64_t, uint32_t* out) {
             recovered ? " after freeing a stale client" : "");
     return true;
 }
-void NvdVasDestroy(void*, uint32_t vas) {
-    if (vas >= nvd::kMaxVas || !nvd::g_vasSlots.Live(vas) || !nvd::g_vas[vas].used) return;
-    KPrintf("nv-drm: VAS %u free: %u objects\n", vas, nvd::g_vas[vas].s.nlive);
-    (void)NvdWithRm("vaspace free", [&](auto& x, auto&, const ChipOps&) { const uint32_t n = x.Close(nvd::g_vas[vas].s);
+bool NvdVasDestroy(void*, uint32_t vas) {
+    if (vas >= nvd::kMaxVas || !nvd::g_vasSlots.Live(vas) || !nvd::g_vas[vas].used) return false;
+    auto& v = nvd::g_vas[vas];
+    KPrintf("nv-drm: pages pid=%u vas=%u vram4k=%lu vram64k=%lu vram2m=%lu gart4k=%lu\n",
+            v.pid, vas, (unsigned long)v.installed.small, (unsigned long)v.installed.big,
+            (unsigned long)v.installed.huge, (unsigned long)v.sys_installed);
+    const bool closed = NvdWithRm("vaspace free", [&](auto& x, auto&, const ChipOps&) {
+        if (!x.CloseChecked(v.s)) return false;
         const uint32_t pages = nvd::g_owners.Release(uint8_t(1 + vas));
-        KPrintf("nv-drm: VAS %u freed %u, %u table pages reusable (%u free)\n", vas, n, pages, nvd::g_owners.free_pages); return true; });
-    nvd::g_vas[vas].used = false;   // page tables stay in the GR arena (bump allocator) until RM unload
-    nvd::g_vasSlots.Release(vas);
+        KPrintf("nv-drm: VAS %u freed, %u table pages reusable (%u free)\n", vas, pages, nvd::g_owners.free_pages);
+        return true;
+    });
+    v.used = false;
+    if (closed) nvd::g_vasSlots.Release(vas);
+    return closed;
 }
 bool NvdVasMap(void*, uint32_t vas, uint64_t va, nvdrm::Aper aper, uint64_t backing, uint64_t off, uint64_t bytes, uint8_t kind) {
     if (vas >= nvd::kMaxVas || !nvd::g_vas[vas].used) return false;
     const bool sys = aper == nvdrm::Aper::Sys;
     const uint64_t pa = sys ? reinterpret_cast<const NvDrmSysPages*>(backing)->phys + off : backing + off;
+    // The r570 TU102 kind table defines uncompressed kinds 0..6.
+    // Compressed kinds need comp-tags, which this nouveau ABI does not expose.
+    if (g_nvdPageExperiment && kind > 6) return false;
     return NvdWithRm("VM_BIND map", [&](auto& x, auto&, const ChipOps&) {
         nvd::Own own(1 + vas, 1 + vas);
-        return x.builder(nvd::g_vas[vas].s, [&](auto& b) {
-            return b.Map(va, pa, bytes, 12, sys ? Aperture::SysCoh : Aperture::Video, kind, sys); }); });
+        auto& v = nvd::g_vas[vas];
+        return x.builder(v.s, [&](auto& b) {
+            VmPageWrites writes;
+            if (!VmPages(b).Map(va, pa, bytes, sys ? 12 : g_nvdPageShift,
+                                 sys ? Aperture::SysCoh : Aperture::Video, kind, writes)) return false;
+            if (sys) v.sys_pending += writes.small;
+            else {
+                v.pending.small += writes.small;
+                v.pending.big += writes.big;
+                v.pending.huge += writes.huge;
+            }
+            return true;
+        });
+    });
 }
 bool NvdVasUnmap(void*, uint32_t vas, uint64_t va, uint64_t bytes, bool sparse) {
     if (vas >= nvd::kMaxVas || !nvd::g_vas[vas].used) return false;
     return NvdWithRm("VM_BIND unmap", [&](auto& x, auto&, const ChipOps&) {
         nvd::Own own(1 + vas, 1 + vas);
-        return x.builder(nvd::g_vas[vas].s, [&](auto& b) {
-            for (uint64_t o = 0; o < bytes; o += 4096) if (!b.UnmapPage(va + o, sparse)) return false;
-            return true; }); });
+        auto& v = nvd::g_vas[vas];
+        return x.builder(v.s, [&](auto& b) { return VmPages(b).Unmap(va, bytes, sparse, v.pending); });
+    });
 }
 bool NvdVasFlush(void*, uint32_t vas) {
     if (vas >= nvd::kMaxVas || !nvd::g_vas[vas].used) return false;
-    return NvdWithRm("MMU invalidate", [&](auto&, auto&, const ChipOps& c) { return NvdMmuInvalidate(c, nvd::g_vas[vas].s.root); });
+    return NvdWithRm("MMU invalidate", [&](auto&, auto&, const ChipOps& c) {
+        auto& v = nvd::g_vas[vas];
+        if (!NvdMmuInvalidate(c, v.s.root)) return false;
+        v.installed.small += v.pending.small;
+        v.installed.big += v.pending.big;
+        v.installed.huge += v.pending.huge;
+        v.installed.split_big += v.pending.split_big;
+        v.installed.split_huge += v.pending.split_huge;
+        v.sys_installed += v.sys_pending;
+        __atomic_fetch_add(&nvd::g_pageWrites.small, v.pending.small, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&nvd::g_pageWrites.big, v.pending.big, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&nvd::g_pageWrites.huge, v.pending.huge, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&nvd::g_pageWrites.split_big, v.pending.split_big, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&nvd::g_pageWrites.split_huge, v.pending.split_huge, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&nvd::g_sysPageWrites, v.sys_pending, __ATOMIC_RELAXED);
+        v.pending = {};
+        v.sys_pending = 0;
+        return true;
+    });
 }
 
 bool NvdChanCreate(void*, uint32_t vas, uint32_t engine, uint32_t* out) {
@@ -2130,6 +2212,7 @@ bool NvdChanCreate(void*, uint32_t vas, uint32_t engine, uint32_t* out) {
     GrScope& s = ch.s;
     s.base = v.s.base; s.chid = chid; s.external = true; s.priv = g_grChanMode != 2; s.h_vas = v.s.h_vas;   // unprivileged channels hung their first RM_FREE (gsp16d/e)
     s.h_chan = v.s.base + 0x100 + i * 0x10; s.gpfifo_va = ch.va; s.va_next = nvd::kCtxVa + (uint64_t(i) << 32);
+    bool safe_to_reuse = true;
     const bool ok = NvdWithRm("CHANNEL_ALLOC", [&](auto& x, auto& vio, const ChipOps& c) {
         namespace h = rm::host;
         nvd::Own own(1 + vas, nvd::kChanOwner + i);
@@ -2177,22 +2260,29 @@ bool NvdChanCreate(void*, uint32_t vas, uint32_t engine, uint32_t* out) {
         // BIND + GPFIFO_SCHEDULE + token wait for the first EXEC (NvdSchedule): a scheduled GR
         // channel left idle ~1 s preceded the RM asserts / Xid 62 seen on 26 Nov.
         (void)vio; (void)c; (void)h::kDoorbell;
-        if (!good) { x.Close(s); nvd::g_owners.Release(uint8_t(nvd::kChanOwner + i)); }
+        if (!good) {
+            safe_to_reuse = x.CloseChecked(s);
+            if (safe_to_reuse) nvd::g_owners.Release(uint8_t(nvd::kChanOwner + i));
+        }
         return good;
     });
-    if (!ok) { nvd::g_chanSlots.Release(i); return false; }
+    if (!ok) { if (safe_to_reuse) nvd::g_chanSlots.Release(i); return false; }
     ch.used = true; nvd::g_chanSlots.Publish(i); *out = i;
     KPrintf("nv-drm: channel %u (chid %u) in VAS %u, not scheduled until its first EXEC\n", i, chid, vas);
     return true;
 }
-void NvdChanDestroy(void*, uint32_t chan) {
-    if (chan >= nvd::kMaxChans || !nvd::g_chan[chan].used) return;
+bool NvdChanDestroy(void*, uint32_t chan) {
+    if (chan >= nvd::kMaxChans || !nvd::g_chan[chan].used) return false;
     KPrintf("nv-drm: channel %u free: %u objects\n", chan, nvd::g_chan[chan].s.nlive);
-    (void)NvdWithRm("CHANNEL_FREE", [&](auto& x, auto&, const ChipOps&) { const uint32_t n = x.Close(nvd::g_chan[chan].s);
+    const bool closed = NvdWithRm("CHANNEL_FREE", [&](auto& x, auto&, const ChipOps&) {
+        if (!x.CloseChecked(nvd::g_chan[chan].s)) return false;
         const uint32_t pages = nvd::g_owners.Release(uint8_t(nvd::kChanOwner + chan));
-        KPrintf("nv-drm: channel %u freed %u, %u arena pages reusable\n", chan, n, pages); return true; });
+        KPrintf("nv-drm: channel %u freed, %u arena pages reusable\n", chan, pages);
+        return true;
+    });
     nvd::g_chan[chan].used = false;   // its sysmem pages are RM-lifetime regions (freed at RM unload)
-    nvd::g_chanSlots.Release(chan);
+    if (closed) nvd::g_chanSlots.Release(chan);
+    return closed;
 }
 bool NvdSchedule(nvd::Chan& ch) {
     namespace rm = rm570;
@@ -2270,17 +2360,15 @@ void GrVas2(uint32_t nchan, bool priv = false) {
     uint32_t vas = 0, ch[2] = {~0u, ~0u}, made = 0; uint64_t rt = 0, push = 0;
     const char* status = "ok";
     const uint32_t W = 256, H = 256, pitch = W * 4; const uint64_t rt_bytes = 0x200000, va_rt = 0x1000000000ull, va_push = 0x1000200000ull;
-    bool rt_mapped = false, push_mapped = false, vas_ok = false;
+    bool vas_ok = false;
     uint32_t done_ok = 0, sample = 0;
     if (!NvdVasCreate(nullptr, 0, 0, &vas)) { status = "VAS create"; goto out; }
     vas_ok = true;
     for (; made < nchan; ++made) if (!NvdChanCreate(nullptr, vas, 1, &ch[made])) { status = "channel create"; goto out; }
     if (!NvdVramAlloc(nullptr, rt_bytes, rt_bytes, &rt)) { status = "VRAM"; goto out; }
     if (!NvdVasMap(nullptr, vas, va_rt, nvdrm::Aper::Vram, rt, 0, rt_bytes, 0)) { status = "map target"; goto out; }
-    rt_mapped = true;
     if (!NvdSysAlloc(nullptr, 0x1000, &push)) { status = "push sysmem"; goto out; }
     if (!NvdVasMap(nullptr, vas, va_push, nvdrm::Aper::Sys, push, 0, 0x1000, 0)) { status = "map push"; goto out; }
-    push_mapped = true;
     if (!NvdVasFlush(nullptr, vas)) { status = "flush"; goto out; }
     for (int pass = 0; pass < int(nchan); ++pass) {
         const uint32_t k = nchan - 1 - uint32_t(pass);   // last channel first, as NVK's chid 9
@@ -2331,11 +2419,10 @@ out:
     o.ks("status", status); o.kd("passes_ok", done_ok); o.kh("sample", sample);
     for (uint32_t k = 0; k < made; ++k) { o.k(k ? "chid1" : "chid0"); o.dec(nvd::g_chan[ch[k]].chid); }
     for (uint32_t k = made; k-- > 0;) NvdChanDestroy(nullptr, ch[k]);
-    if (push_mapped) (void)NvdVasUnmap(nullptr, vas, va_push, 0x1000, false);
-    if (rt_mapped) (void)NvdVasUnmap(nullptr, vas, va_rt, rt_bytes, false);
-    if (push) NvdSysFree(nullptr, push);
-    if (rt) NvdVramFree(nullptr, rt, rt_bytes);
-    if (vas_ok) NvdVasDestroy(nullptr, vas);
+    if (!vas_ok || NvdVasDestroy(nullptr, vas)) {
+        if (push) NvdSysFree(nullptr, push);
+        if (rt) NvdVramFree(nullptr, rt, rt_bytes);
+    }
     KPrintf("nv-gsp: gr clear vas2 (%u channel(s)): %s, %u pass(es) ok\n", nchan, status, done_ok);
     o.send();
 }
@@ -2360,6 +2447,7 @@ bool NvGspHandle(const char* command) {
     else if (!strcmp(verb, "bar1 map 2m")) Bar1Verb(1, 21);
     else if (!strcmp(verb, "bar1 unmap")) Bar1Verb(2, 0);
     else if (!strcmp(verb, "bar1 status")) Bar1Verb(0, 0);
+    else if (!strcmp(verb, "vm pages")) NvdPageStats();
     else if (!strncmp(verb, "p5", 2) && (!verb[2] || verb[2] == ' ')) {
         // p5 [chid N] [dev]
         uint32_t chid = kM2Chid; bool dev = false;
