@@ -1,8 +1,10 @@
 # Desktop time zone
 
-The desktop defaults to `Etc/UTC`. Select an IANA zone when building the boot
-set, for example `build_rtx_smoke_files.py --timezone Europe/London …`.
-`BROOK_TIMEZONE` is the equivalent setting for builders that use
+Generic desktop images default to `Etc/UTC`. Build Ian's RTX set with
+`build_rtx_smoke_files.py --session desktop --desktop-profile ian-rtx …` to
+default to `Europe/London`. An explicit `--timezone` takes precedence, then
+`BROOK_TIMEZONE`, then the selected preset. `BROOK_TIMEZONE` is also the
+setting for builders that use
 `make_initrd.sh`. The Nix shell supplies the pinned `BROOK_ZONEINFO` directory.
 
 The initrd includes the selected TZif file and the UTC fallback under

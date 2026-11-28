@@ -765,7 +765,7 @@ def build_image(files_dir, files, image):
     (image.parent / (image.name + '.sha256')).write_text(f'{sha(image)}  {image.name}\n')
 
 
-def main():
+def parse_args(argv=None):
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument('--output', type=Path, required=True, help='new file-set directory')
     p.add_argument('--build-root', type=Path, required=True, help='new private build directory')
@@ -781,8 +781,10 @@ def main():
     p.add_argument('--display-max', default='1920x1080', metavar='WxH',
                    help='GOP mode cap in BROOK.CFG (kernel supports up to 4096x2160); outside PREV/ fallback')
     p.add_argument('--allow-dirty', action='store_true')
-    p.add_argument('--timezone', default=os.environ.get('BROOK_TIMEZONE') or 'Etc/UTC',
-                   metavar='IANA_ZONE', help='desktop time zone (default Etc/UTC)')
+    p.add_argument('--desktop-profile', choices=('ian-rtx',),
+                   help="deployment preset for Ian's RTX desktop")
+    p.add_argument('--timezone', metavar='IANA_ZONE',
+                   help='desktop time zone (defaults to BROOK_TIMEZONE, then the deployment preset or Etc/UTC)')
     p.add_argument('--keyboard-layout', choices=('gb', 'us'), default='gb')
     p.add_argument('--boot-compression-seed', type=Path,
                    help='sign and enable LZ4 boot payloads with a private 32-byte Ed25519 seed')
@@ -864,7 +866,12 @@ def main():
     p.add_argument('--nv-gsp-firmware-store', type=Path, metavar='STORE_MANIFEST',
                    help='store-manifest.json of a store built with --nv-gsp-firmware: /etc/nv-gsp-firmware names '
                         'the store copy (the store itself must be the one this set boots)')
-    args = p.parse_args()
+    args = p.parse_args(argv)
+    if args.desktop_profile and args.session != 'desktop':
+        p.error('--desktop-profile requires --session desktop')
+    profile_timezone = 'Europe/London' if args.desktop_profile == 'ian-rtx' else 'Etc/UTC'
+    if args.timezone is None:
+        args.timezone = os.environ.get('BROOK_TIMEZONE') or profile_timezone
     if args.nv_drm_pages and not (args.nv_drm and args.nv_gsp and args.session == 'desktop'):
         p.error('--nv-drm-pages requires --session desktop --nv-gsp --nv-drm')
     if args.nv_glass_no_blur and not args.nv_glass:
@@ -930,7 +937,11 @@ def main():
         fields = args.usb_system_trim.split()
         if len(fields) != 3 or not 0 < int(fields[1]) <= int(fields[2]) <= 524288:
             p.error("--usb-system-trim run requires positive MIN_MIB and MAX_MIB")
-    build(args)
+    return args
+
+
+def main():
+    build(parse_args())
 
 
 if __name__ == '__main__':
