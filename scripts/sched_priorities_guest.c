@@ -22,6 +22,14 @@
     _exit(1);                                                                   \
 } } while (0)
 
+// Some musl builds intentionally stub these POSIX wrappers. Test the Linux
+// syscall ABI directly so the fixture works with either static libc.
+#define brook_getscheduler(pid) syscall(SYS_sched_getscheduler, pid)
+#define brook_setscheduler(pid, policy, param) syscall(SYS_sched_setscheduler, pid, policy, param)
+#define brook_setparam(pid, param) syscall(SYS_sched_setparam, pid, param)
+#define brook_rr_interval(pid, quantum) syscall(SYS_sched_rr_get_interval, pid, quantum)
+#define brook_priority_max(policy) syscall(SYS_sched_get_priority_max, policy)
+
 struct sched_attr_test {
     uint32_t size, policy;
     uint64_t flags;
@@ -87,7 +95,7 @@ static void test_abi(void)
     CHECK(getpriority(PRIO_PGRP, 0) <= 0);
     CHECK(getpriority(PRIO_USER, 0) <= 0);
     CHECK(syscall(SYS_getpriority, 99, 0) == -1 && errno == EINVAL);
-    CHECK(sched_get_priority_max(99) == -1 && errno == EINVAL);
+    CHECK(brook_priority_max(99) == -1 && errno == EINVAL);
 
     pid_t child = fork();
     CHECK(child >= 0);
@@ -109,7 +117,7 @@ static void test_abi(void)
         wait_success(grandchild);
         struct sched_attr_test attr = {.size = 48, .policy = SCHED_BATCH, .nice = 12};
         CHECK(syscall(SYS_sched_setattr, 0, &attr, 0) == 0);
-        CHECK(sched_getscheduler(0) == SCHED_BATCH);
+        CHECK(brook_getscheduler(0) == SCHED_BATCH);
         memset(&attr, 0, sizeof(attr));
         CHECK(syscall(SYS_sched_getattr, 0, &attr, 48, 0) == 0);
         CHECK(attr.size == 48 && attr.policy == SCHED_BATCH && attr.nice == 12);
@@ -120,8 +128,8 @@ static void test_abi(void)
         attr.extra = 0;
         CHECK(syscall(SYS_sched_setattr, 0, &attr, 0) == 0);
         struct sched_param param = {0};
-        CHECK(sched_setscheduler(0, SCHED_IDLE, &param) == 0);
-        CHECK(sched_setscheduler(0, SCHED_OTHER, &param) == -1 && errno == EPERM);
+        CHECK(brook_setscheduler(0, SCHED_IDLE, &param) == 0);
+        CHECK(brook_setscheduler(0, SCHED_OTHER, &param) == -1 && errno == EPERM);
         _exit(0);
     }
     wait_success(child);
@@ -152,8 +160,8 @@ static pid_t start_worker(struct workload *shared, unsigned index, int policy,
     if (nice) CHECK(setpriority(PRIO_PROCESS, 0, nice) == 0);
     if (policy) {
         struct sched_param param = {.sched_priority = priority};
-        CHECK(sched_setscheduler(0, policy, &param) == 0);
-        CHECK(sched_getscheduler(0) == policy);
+        CHECK(brook_setscheduler(0, policy, &param) == 0);
+        CHECK(brook_getscheduler(0) == policy);
     }
     atomic_fetch_or(&shared->ready, 1U << index);
     while (!atomic_load_explicit(&shared->stop, memory_order_relaxed)) {
@@ -195,17 +203,45 @@ static void test_fair(void)
     CHECK(munmap(shared, sizeof(*shared)) == 0);
 }
 
+static void test_fifo_head()
+{
+    struct workload *shared = new_workload();
+    struct sched_param high = {.sched_priority = 4};
+    CHECK(brook_setscheduler(0, SCHED_FIFO, &high) == 0);
+    pid_t tasks[2];
+    for (unsigned i = 0; i < 2; ++i) {
+        tasks[i] = fork();
+        CHECK(tasks[i] >= 0);
+        if (!tasks[i]) {
+            atomic_store(&shared->count[i], 1 + atomic_fetch_add(&shared->ready, 1));
+            _exit(0);
+        }
+        struct sched_param lower = {.sched_priority = (int)i + 2};
+        CHECK(brook_setparam(tasks[i], &lower) == 0);
+    }
+    struct sched_param head = {.sched_priority = 1};
+    CHECK(brook_setparam(tasks[0], &head) == 0);
+    CHECK(brook_setparam(tasks[1], &head) == 0);
+    struct sched_param normal = {0};
+    CHECK(brook_setscheduler(0, SCHED_OTHER, &normal) == 0);
+    wait_success(tasks[0]);
+    wait_success(tasks[1]);
+    CHECK(atomic_load(&shared->count[0]) == 2 && atomic_load(&shared->count[1]) == 1);
+    puts("FIFO HEAD PASS successive priority decreases ran newest first");
+    CHECK(munmap(shared, sizeof(*shared)) == 0);
+}
+
 static void test_realtime(void)
 {
     struct rlimit limit;
     CHECK(getrlimit(RLIMIT_RTPRIO, &limit) == 0);
     CHECK(limit.rlim_cur == 0 && limit.rlim_max == 10);
     struct sched_param param = {.sched_priority = 1};
-    CHECK(sched_setscheduler(0, SCHED_FIFO, &param) == -1 && errno == EPERM);
+    CHECK(brook_setscheduler(0, SCHED_FIFO, &param) == -1 && errno == EPERM);
     limit.rlim_cur = 4;
     CHECK(setrlimit(RLIMIT_RTPRIO, &limit) == 0);
     param.sched_priority = 5;
-    CHECK(sched_setscheduler(0, SCHED_FIFO, &param) == -1 && errno == EPERM);
+    CHECK(brook_setscheduler(0, SCHED_FIFO, &param) == -1 && errno == EPERM);
 
     pid_t check = fork();
     CHECK(check >= 0);
@@ -217,20 +253,21 @@ static void test_realtime(void)
         CHECK(getpriority(PRIO_PROCESS, 0) == 0);
         stat_values(0, -3, 2, SCHED_RR);
         struct timespec quantum = {};
-        CHECK(sched_rr_get_interval(0, &quantum) == 0 && quantum.tv_sec == 0 &&
+        CHECK(brook_rr_interval(0, &quantum) == 0 && quantum.tv_sec == 0 &&
               quantum.tv_nsec == 100000000L);
-        int old = sched_getscheduler(0);
+        int old = brook_getscheduler(0);
         CHECK((old & SCHED_RESET_ON_FORK) != 0);
         pid_t ordinary = fork();
         CHECK(ordinary >= 0);
         if (!ordinary) {
-            CHECK(sched_getscheduler(0) == SCHED_OTHER);
+            CHECK(brook_getscheduler(0) == SCHED_OTHER);
             _exit(0);
         }
         wait_success(ordinary);
         _exit(0);
     }
     wait_success(check);
+    test_fifo_head();
 
     struct workload *shared = new_workload();
     pid_t fifo = start_worker(shared, 0, SCHED_FIFO, 4, 0, 1);

@@ -433,10 +433,20 @@ static void UserPublishTaskLocked(Process* task)
     if (!task->isKernelThread && UserShaped(SchedulerGetUserPolicy(task))) ++g_userShapedCount;
 }
 
+static uint64_t UserQueueOrderLocked(bool head)
+{
+    if (head) {
+        if (g_userSchedFront == 1) __builtin_trap(); // Never collide with the unset key.
+        return --g_userSchedFront;
+    }
+    if (g_userSchedOrder == ~uint64_t{0}) __builtin_trap();
+    return ++g_userSchedOrder;
+}
+
 static void UserReadyMark(Process* task)
 {
     if (!task->userSchedOrder) {
-        task->userSchedOrder = ++g_userSchedOrder;
+        task->userSchedOrder = UserQueueOrderLocked(false);
         if (task->userSchedVruntime < g_userFairFloor)
             task->userSchedVruntime = g_userFairFloor;
     }
@@ -4167,9 +4177,9 @@ int SchedulerSetUserPolicy(Process* caller, Process* target, UserSchedConfig req
             // new priority; raising it or changing policy takes the tail.
             if (UserSchedRealtime(old.policy) && UserSchedRealtime(requested.policy) &&
                 requested.priority < old.priority)
-                target->userSchedOrder = --g_userSchedFront;
+                target->userSchedOrder = UserQueueOrderLocked(true);
             else if (requested.priority != old.priority || requested.policy != old.policy)
-                target->userSchedOrder = ++g_userSchedOrder;
+                target->userSchedOrder = UserQueueOrderLocked(false);
         }
         __atomic_store_n(&target->userSchedWord, UserSchedPack(requested), __ATOMIC_RELEASE);
         changed = true;

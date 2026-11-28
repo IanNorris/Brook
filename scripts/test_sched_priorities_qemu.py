@@ -2,7 +2,7 @@
 """Exercise scheduling priorities on a disposable, single-vCPU Brook desktop.
 
 Build scripts/sched_priorities_guest.c as a static Linux x86-64 program,
-then build the USB system fixture with --boot-bin SCHEDTEST=<program>.
+then build the USB system fixture with --boot-bin SCHEDQA=<program>.
 """
 import argparse
 import json
@@ -30,7 +30,7 @@ def main():
     try:
         guest.wait_log("USB_SYSTEM_READY")
         guest.attach()
-        job = guest.job("exec /boot/bin/SCHEDTEST")
+        job = guest.job("exec /boot/bin/SCHEDQA")
         output = job["stdout"]["text"]
         assert "USER_SCHED_PASS" in output, job
         (args.output / "verdict.json").write_text(json.dumps({"output": output}, indent=2) + "\n")

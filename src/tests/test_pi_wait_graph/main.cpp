@@ -85,7 +85,7 @@ static void IdentityAndCapacity() {
     Graph graph{};
     assert(graph.Enqueue(A, Task(32), 1, Task(1), 3) == PiGraphResult::Invalid);
     assert(graph.Enqueue(A, Task(2, 0), 1, Task(1), 3) == PiGraphResult::Invalid);
-    assert(graph.Enqueue(A, Task(2), 4, Task(1), 3) == PiGraphResult::Invalid);
+    assert(graph.Enqueue(A, Task(2), 255, Task(1), 3) == PiGraphResult::Invalid);
     for (unsigned pid = 1; pid < 32; ++pid)
         assert(graph.Enqueue(A, Task(pid), 2, Task(0), 3) == PiGraphResult::Ok);
     assert(graph.TaskAt(0).references == 31);
@@ -161,11 +161,22 @@ static void RandomizedOracle() {
     CheckEmpty(graph);
 }
 
+static void LinuxPriorityRanks()
+{
+    PiWaitGraph<32> graph;
+    assert(graph.Enqueue(A, Task(1), 2, Task(2), 120) == PiGraphResult::Ok);
+    assert(graph.Enqueue(A, Task(3), 130, Task(2), 120) == PiGraphResult::Ok);
+    assert(graph.Donation(Task(2)) == 2 && graph.Next(A, Task(2))->waiter == Task(1));
+    assert(graph.SetBase(Task(1), 139));
+    assert(graph.Donation(Task(2)) == 255 && graph.Next(A, Task(2))->waiter == Task(3));
+}
+
 int main() {
     OwnershipAndRaces();
     ChainsAndMergedDonors();
     FifoAndDeathTransfer();
     IdentityAndCapacity();
+    LinuxPriorityRanks();
     RandomizedOracle();
     std::puts("test_pi_wait_graph: ALL PASS (including 20000-step oracle)");
 }
