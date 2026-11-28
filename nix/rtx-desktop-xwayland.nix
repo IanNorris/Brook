@@ -3,16 +3,20 @@
 { pkgs ? import ./nixpkgs.nix { config.allowUnfree = false; }
 , base
 , driver ? "nvk"
+, nvkIcd ? null
 , waylandd ? pkgs.callPackage ../tools/waylandd-pkg {}
 }:
 let
-  nvk = import ./rtx-desktop-nvk.nix { inherit pkgs base; };
+  nvk = import ./rtx-desktop-nvk.nix { inherit pkgs base nvkIcd; };
   inherit (nvk) mesa;
   gpu = {
-    nvk = { node = "/dev/dri/renderD130"; icd = "nouveau"; };
-    virtio = { node = "/dev/dri/renderD128"; icd = "virtio"; };
+    nvk = { node = "/dev/dri/renderD130"; icd = nvk.nouveauIcd; };
+    virtio = {
+      node = "/dev/dri/renderD128";
+      icd = "${mesa}/share/vulkan/icd.d/virtio_icd.x86_64.json";
+    };
   }.${driver};
-  icd = "${mesa}/share/vulkan/icd.d/${gpu.icd}_icd.x86_64.json";
+  icd = pkgs.lib.escapeShellArg gpu.icd;
   server = "${pkgs.xwayland}/bin/Xwayland";
   xwayland = pkgs.writeShellScript "brook-xwayland-zink" ''
     use_software() {

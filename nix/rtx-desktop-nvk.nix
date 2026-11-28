@@ -1,13 +1,18 @@
-{ pkgs ? import ./nixpkgs.nix { config.allowUnfree = false; }, base }:
+{ pkgs ? import ./nixpkgs.nix { config.allowUnfree = false; }
+, base
+, nvkIcd ? null
+}:
 let
   inherit (pkgs) lib;
   baseProfile = builtins.storePath base;
   mesa = (import ./runtime-graphics.nix { inherit pkgs; }).mesaRuntime;
   loader = pkgs.vulkan-loader;
   icds = "${mesa}/share/vulkan/icd.d";
+  nouveauIcd = if nvkIcd == null then "${icds}/nouveau_icd.x86_64.json"
+               else builtins.storePath nvkIcd;
   launcher = pkgs.writeShellScript "brook-vulkan-run" ''
     case "''${BROOK_VULKAN_DRIVER:-nvk}" in
-      nvk) icd=${icds}/nouveau_icd.x86_64.json ;;
+      nvk) icd=${lib.escapeShellArg nouveauIcd} ;;
       virtio) icd=${icds}/virtio_icd.x86_64.json ;;
       lavapipe) icd=${icds}/lvp_icd.x86_64.json ;;
       *) printf '%s\n' 'BROOK_VULKAN_DRIVER must be nvk, virtio or lavapipe' >&2; exit 64 ;;
@@ -29,13 +34,13 @@ let
   '';
 in
 pkgs.runCommand "brook-rtx-desktop-nvk" {
-  passthru = { inherit mesa loader; inherit (pkgs) vulkan-tools mesa-demos; };
+  passthru = { inherit mesa loader nouveauIcd; inherit (pkgs) vulkan-tools mesa-demos; };
 } ''
   mkdir -p "$out"
   cp -a ${baseProfile}/. "$out/"
   chmod u+w "$out" "$out/bin"
   test -e ${mesa}/lib/dri/zink_dri.so
-  test -f ${icds}/nouveau_icd.x86_64.json
+  test -f ${lib.escapeShellArg nouveauIcd}
   test -f ${icds}/lvp_icd.x86_64.json
   ln -s ${launcher} "$out/bin/brook-vulkan-run"
   for package in ${lib.escapeShellArgs [ pkgs.vulkan-tools pkgs.mesa-demos ]}; do

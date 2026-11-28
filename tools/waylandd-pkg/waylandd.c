@@ -5314,11 +5314,12 @@ static uint64_t dmabuf_feedback_device(struct wl_client *client)
 {
     if (g_drm_dev || !client || client != g_xwayland_client)
         return g_drm_dev;
-    if (access("/etc/waylandd-nv-dmabuf", F_OK) != 0 ||
+    if (!nv_dmabuf_wanted() ||
         access("/nix/profile/share/brook/xwayland-nvk", R_OK) != 0)
         return 0;
+    nv_dmabuf_open();
     struct stat st;
-    if (stat("/dev/dri/renderD130", &st) != 0 || !S_ISCHR(st.st_mode))
+    if (g_nv_fd < 0 || fstat(g_nv_fd, &st) != 0 || !S_ISCHR(st.st_mode))
         return 0;
     return st.st_rdev;
 }

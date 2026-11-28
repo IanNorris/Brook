@@ -21,8 +21,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("files", "store", "operator-seed", "output"):
         parser.add_argument("--" + name, type=Path, required=True)
-    parser.add_argument("--render-node", default="/dev/dri/renderD128",
-                        choices=("/dev/dri/renderD128", "/dev/dri/renderD129"))
+    parser.add_argument("--render-node", default="/dev/dri/renderD128", type=Path)
+    parser.add_argument("--qemu", default="qemu-system-x86_64",
+                        help="Venus-enabled QEMU executable")
     args = parser.parse_args()
     if (pgrep := shutil.which("pgrep")) and subprocess.run(
             [pgrep, "-x", "vmware-vmx"], stdout=subprocess.DEVNULL, check=False).returncode == 0:
@@ -33,6 +34,11 @@ def main():
     args.output.mkdir(mode=0o700, parents=True)
     fixture.adopt_prebuilt(args.files)
     system, fallback = fixture.make_disks(args)
+    if not verify_graphics(args, system, fallback):
+        raise SystemExit(1)
+
+
+def verify_graphics(args, system, fallback):
     guest = fixture.Guest(args, system, fallback, "venus")
     try:
         guest.wait_log("USB_SYSTEM_READY")
@@ -72,8 +78,7 @@ def main():
     (args.output / "verdict.json").write_text(json.dumps({
         "result": "fail" if failures else "pass", "failures": failures,
     }, indent=2) + "\n")
-    if failures:
-        raise SystemExit(1)
+    return not failures
 
 
 if __name__ == "__main__":

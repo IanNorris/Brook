@@ -1,24 +1,30 @@
 # Opt-in Xwayland glamor
 
-Build the profile from the selected desktop or games profile in the checkout
-that combines this branch with the RTX PRIME and Wayland DMA-BUF changes.
+Build the overlay in the integrated RTX desktop checkout. Use the deployed
+desktop profile as its base, including the existing game and audio packages.
+Pass the same NVK ICD as the matched control to keep the AQ large-page variant
+fixed across the comparison.
 
 ```sh
-nix-build nix/rtx-desktop-xwayland.nix --argstr base "$BASE_PROFILE"
+nix-build nix/rtx-desktop-xwayland.nix --argstr base "$BASE_PROFILE" \
+  --argstr nvkIcd "$NVK_ICD"
 ```
 
-Prepare the signed profile plan from the current SSD inventory and launcher
-list with `scripts/make_usb_profile_plan.py --unsigned`. The profile changes
-`bin/Xwayland` and `bin/waylandd`. Install it with the matching RTX boot set,
-built with `--nv-gsp --nv-drm --waylandd-nv-dmabuf`, the validated firmware
-options for that machine, and the usual operator and update keys. Restart the
-session to load the new Xwayland server.
+Omit `nvkIcd` to use the profile's pinned Mesa ICD. The option applies to
+both Xwayland and the probe wrapper. Build an unsigned profile plan with
+`scripts/make_usb_profile_plan.py --unsigned` using the current SSD inventory,
+selection and next sequence. The operator signs and stages it. Keep the
+matched boot set's firmware and display settings, including `--nv-display
+--nv-gsp --nv-drm --waylandd-nv-dmabuf`, and use the profile's `waylandd`
+instead of a separate `--waylandd` override. Keep `--nv-glass-icd` and
+`--steam-vk-icd` on the same ICD for a gameplay comparison.
 
-The profile uses renderD130 and the NVIDIA ICD by default. The opt-in
-waylandd feedback advertises that node to its owned Xwayland client only.
-Native Wayland clients still see the NVIDIA importer’s existing device
-announcement. If the render node takes more than five seconds to appear,
-Xwayland starts in software GLX mode and logs the reason.
+The NVIDIA overlay waits up to five seconds for renderD130, then selects
+software GLX if the node is unavailable. With the profile marker and the
+importer enabled, waylandd sends the device identity from its open import fd
+only to owned Xwayland. Native Wayland clients keep the existing feedback.
+The Intel and virtio backends keep their existing feedback and Intel's tiled
+formats.
 
 Inside a booted RTX session, use these probes as the desktop user.
 
@@ -30,13 +36,33 @@ export DISPLAY=:0
 /nix/profile/bin/brook-run env -u LIBGL_ALWAYS_SOFTWARE DISPLAY=:0 \
   MESA_LOADER_DRIVER_OVERRIDE=zink /nix/profile/bin/brook-vulkan-run glxinfo -B
 /nix/profile/bin/brook-run env -u LIBGL_ALWAYS_SOFTWARE DISPLAY=:0 \
-  MESA_LOADER_DRIVER_OVERRIDE=zink /nix/profile/bin/brook-vulkan-run glxgears -info
+  MESA_LOADER_DRIVER_OVERRIDE=zink timeout 12 stdbuf -oL \
+  /nix/profile/bin/brook-vulkan-run glxgears -info
 ```
 
-Check for DRI3 and Present, the expected GPU and successful frame presentation.
-Check the compositor log for accepted DMA-BUFs and any GART/layout or fence
-refusals. The RTX importer admits CPU-readable linear GART buffers.
-The Xwayland allocation and fence path still needs physical validation.
+Confirm DRI3 and Present, a direct Zink GLX context backed by the RTX 2080,
+and visible frames from both probes. Check that the Wayland importer accepts
+the actual fourcc, modifier and placement. It currently supports pitch-linear
+GART buffers. It waits for producer completion via GEM_CPU_PREP, and an
+uncertain wait withholds buffer release. waylandd does not advertise the
+Wayland syncobj protocol. Keep its implicit fence check active for all
+NVIDIA DMA-BUF commits.
+
+The render node and X extensions are startup checks. Establish the buffer
+path separately. On a build with the Glass DMA-BUF source path, its import
+and release counters should advance for an actual X11 window while snapshots
+do not. Check rendering, move/resize and close on both heads, plus a capture
+with the window visible. Watch for fence timeouts, import refusals and stale
+frames. Confirm the software Xwayland profile still opens X11 windows.
+
+Use the same boot options, game graphics settings, resolution, save, camera
+position and warm-up on control and candidate. For Blender, open the same
+local scene in X11 and time the same viewport orbit on each profile. Record
+the GL renderer. For native BG3 use Vulkan and force SDL to X11 in the
+candidate to exercise XCB WSI. Record a separate Wayland control and confirm
+the actual backend from its logs. Compare median and p95 frame times over the
+same scene and interval and collect the display and producer-fence counters
+alongside each result.
 
 For headless QEMU, build the overlay with `--argstr driver virtio` and include
 the virtio GPU driver in the boot set. Run `scripts/test_rtx_xwayland_qemu.py`
