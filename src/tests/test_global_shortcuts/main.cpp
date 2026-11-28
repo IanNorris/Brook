@@ -230,6 +230,16 @@ static void agentChat()
     CHECK(!up(shortcuts, GlobalShortcuts::ScEscape).deliver);
     CHECK(!up(shortcuts, GlobalShortcuts::ScG).deliver);
     CHECK(down(shortcuts, GlobalShortcuts::ScG, 0).deliver);
+    // AQ's desktop volume controls retain ownership while agent chat is open.
+    for (const auto scan : {SC_VOLUMEUP, SC_VOLUMEDOWN, SC_MUTE}) {
+        const auto first = down(shortcuts, scan, 0, open);
+        const auto action = scan == SC_VOLUMEUP ? Action::VolumeUp :
+                            scan == SC_VOLUMEDOWN ? Action::VolumeDown : Action::VolumeMute;
+        CHECK(!first.deliver && first.action == action);
+        const auto repeat = down(shortcuts, scan, 0, open);
+        CHECK(!repeat.deliver && repeat.action == (scan == SC_MUTE ? Action::None : action));
+        CHECK(!up(shortcuts, scan, 0, open).deliver);
+    }
 }
 
 int main() {
