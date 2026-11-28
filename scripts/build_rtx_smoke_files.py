@@ -86,7 +86,7 @@ ETC_ALLOWED = {*MARKERS, 'i219-attach', 'i219-reset', 'i219-poll', 'hardware-pay
                'nv-drm-pages-4k', 'nv-drm-pages-64k', 'nv-drm-pages-2m',
                # opt-in Xwayland input tracing (waylandd key delivery, brook-xwm X routing)
                'xwayland-input-trace',
-               'waylandd-nv-no-layer', 'nv-glass'}
+               'waylandd-nv-no-layer', 'nv-glass', 'nv-glass-priority'}
 # --tcp-markers: the experimental windowed TCP sender (docs/tcp-sender-pipeline-plan.md), the
 # set scripts/test_guard_repair_handoff_qemu.py exercises. The default sender is stop-and-wait
 # (one MSS per RTT: ~1.2 Mbit/s upload at a 10 ms RTT, 27 Nov desktop speed test).
@@ -657,6 +657,8 @@ def build(args):
     unexpected = sorted(set(etc) - ETC_ALLOWED)
     if unexpected or not set(MARKERS) <= set(etc):
         raise SystemExit(f'Unexpected initrd /etc contents: {etc}')
+    if ('nv-glass-priority' in etc) != args.nv_glass_priority:
+        raise SystemExit('Initrd Glass priority marker differs from the requested trial setting')
     drivers = subprocess.check_output(['mdir', '-b', '-i', str(initrd), '::/DRIVERS'], text=True).split()
     if sorted(d.rsplit('/', 1)[-1].lower() for d in drivers) != sorted(f'{d}.mod' for d in DRIVERS):
         raise SystemExit(f'Unexpected initrd drivers: {drivers}')

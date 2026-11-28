@@ -83,7 +83,7 @@ static void TestGlassPriorityGroup()
     auto run = [&](Api& api, GrScope& s, GrPriorityReply* reply) {
         GrResult result;
         VramArena arena{0x1000, 0x10000, 0x1000};
-        GrCtx ctx{bus, api, vram, chip, arena, result};
+        GrCtx<Bus, Api, Vram> ctx{bus, api, vram, chip, arena, result};
         s.base = client;
         s.h_chan = channel;
         s.h_vas = vas;
