@@ -149,7 +149,7 @@ bool HashFile(const char* path, uint64_t expectedBytes, uint8_t out[32])
     return true;
 }
 
-bool CatalogPairMatches()
+[[maybe_unused]] bool CatalogPairMatches()
 {
     if (!g_catalog.id || g_catalog.platform != BROOK_BOOT_CATALOG_RTX) return false;
     char name[BROOK_BOOT_CATALOG_PATH_BYTES], path[128];
