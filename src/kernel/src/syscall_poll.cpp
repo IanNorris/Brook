@@ -18,6 +18,7 @@
 #include "syscall_poll.h"
 #include "syscall_epoll.h"
 #include "syscall_netlink.h"
+#include "inotify.h"
 #include "syscall_handlers.h"
 
 namespace brook {
@@ -176,6 +177,10 @@ retry_poll:
             fds[i].revents=static_cast<int16_t>(NetlinkReady(static_cast<NetlinkSocket*>(fde->handle),fds[i].events));
             if(fds[i].revents)++ready;continue;
         }
+        if(fde->type==FdType::Inotify && fde->handle) {
+            fds[i].revents=static_cast<int16_t>(InotifyReady(static_cast<InotifyHandle*>(fde->handle),fds[i].events));
+            if(fds[i].revents)++ready;continue;
+        }
         // Socket: check TCP/UDP readiness
         if (fde->type == FdType::Socket && fde->handle)
         {
@@ -309,6 +314,7 @@ retry_poll:
         uint64_t safetyMs = 50;
         uint64_t tcpPoolWaitToken = 0;
         NetlinkWaitGroup netlinkWaiters;
+        InotifyWaitGroup inotifyWaiters;
         TimerWaitGroup timerWaiters;
         PipePollGroup pipeWaiters;
         EventFdWaitGroup eventWaiters;
@@ -321,6 +327,7 @@ retry_poll:
             FdEntry* fde = fde_ref.get();
             if (!fde) continue;
             if(fde->type==FdType::NetlinkSocket && !netlinkWaiters.add(static_cast<NetlinkSocket*>(fde->handle),self))return -ENOMEM;
+            if(fde->type==FdType::Inotify && fde->handle && !inotifyWaiters.add(static_cast<InotifyHandle*>(fde->handle),self))return -ENOMEM;
             if(FdNamedFifo(fde)) {
                 if(!pipeWaiters.add(FdPipe(fde),self,fds[i].events|POLLHUP|POLLERR))return -ENOMEM;
             }
@@ -408,6 +415,7 @@ retry_poll:
             if (fde->type == FdType::DevKeyboard && (fds[i].events & POLLIN) && InputHasEvents())
             { ready++; break; }
             if(fde->type==FdType::NetlinkSocket && NetlinkReady(static_cast<NetlinkSocket*>(fde->handle),fds[i].events)){++ready;break;}
+            if(fde->type==FdType::Inotify && fde->handle && InotifyReady(static_cast<InotifyHandle*>(fde->handle),fds[i].events)){++ready;break;}
             if(FdNamedFifo(fde) && NamedFifoReady(fde,fds[i].events)) {ready++;break;}
             if (fde->type == FdType::Pipe && fde->handle && (fds[i].events & POLLIN))
             {

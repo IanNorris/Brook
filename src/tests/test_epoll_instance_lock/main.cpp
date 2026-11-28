@@ -212,6 +212,14 @@ uint64_t NetTcpPoolWaitRegister(Process*) { return 0; }
 void NetTcpPoolWaitUnregister(uint64_t) {}
 // Fd types the tests never create.
 uint32_t NetlinkReady(NetlinkSocket*, uint32_t) { return 0; }
+// inotify descriptors are never created here.
+uint32_t InotifyReady(InotifyHandle*, uint32_t) { return 0; }
+uint32_t InotifyPending(InotifyHandle*) { return 0; }
+int64_t InotifyReadUser(InotifyHandle*, uint64_t, uint64_t, bool) { return -EBADF; }
+void InotifyRef(InotifyHandle*) {}
+void InotifyUnref(InotifyHandle*) {}
+bool InotifyWaitGroup::add(InotifyHandle*, Process*) { return true; }
+InotifyWaitGroup::~InotifyWaitGroup() {}
 void NetlinkRef(NetlinkSocket*) {}
 void NetlinkUnref(NetlinkSocket*) {}
 uint32_t NamedFifoReady(const FdEntry*, uint32_t) { return 0; }

@@ -35,6 +35,7 @@
 #include "syscall_time.h"
 #include "syscall_rw.h"
 #include "syscall_netlink.h"
+#include "inotify.h"
 #include "syscall_handlers.h"
 #include "nv_drm.h"
 
@@ -383,7 +384,7 @@ int64_t sys_ioctl(uint64_t fd, uint64_t cmd_raw, uint64_t arg,
         if (!CopyFromUser(&requested, arg, sizeof(requested))) return -EFAULT;
         bool nonblock = requested != 0;
         if (fde->type == FdType::Socket || fde->type == FdType::NetlinkSocket || fde->type == FdType::UnixSocket ||
-            FdPipe(fde) || fde->type == FdType::DevTty || fde->type == FdType::DevDsp) {
+            FdPipe(fde) || fde->type == FdType::DevTty || fde->type == FdType::DevDsp || fde->type == FdType::Inotify) {
             // O_NONBLOCK of the shared open file description (H-20).
             OpenFileUpdateStatus(fde->file, 0x800u, nonblock ? 0x800u : 0u);
             if(fde->type==FdType::NetlinkSocket && fde->handle)
@@ -410,6 +411,8 @@ int64_t sys_ioctl(uint64_t fd, uint64_t cmd_raw, uint64_t arg,
             available = static_cast<int>(usd->rxPipe->count());
         } else if(fde->type==FdType::NetlinkSocket && fde->handle) {
             available=static_cast<int>(NetlinkAvailable(static_cast<NetlinkSocket*>(fde->handle)));
+        } else if(fde->type==FdType::Inotify && fde->handle) {
+            available=static_cast<int>(InotifyPending(static_cast<InotifyHandle*>(fde->handle)));
         } else if (fde->type == FdType::Socket && fde->handle) {
             available = 0;
         } else {

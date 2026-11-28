@@ -32,6 +32,7 @@
 #include "syscall_poll.h"
 #include "syscall_rw.h"
 #include "syscall_netlink.h"
+#include "inotify.h"
 #include "syscall_socket.h"
 #include "syscall_handlers.h"
 
@@ -1033,6 +1034,8 @@ int64_t sys_read(uint64_t fd, uint64_t bufAddr, uint64_t count,
 
     if(fde->type==FdType::NetlinkSocket)
         return count?NetlinkReadUser(static_cast<NetlinkSocket*>(fde->handle),bufAddr,count,0):0;
+    if(fde->type==FdType::Inotify && fde->handle)
+        return InotifyReadUser(static_cast<InotifyHandle*>(fde->handle),bufAddr,count,(FdStatus(fde)&0x800)!=0);
 
     // Read from socket (TCP stream or connected UDP)
     if (fde->type == FdType::Socket && fde->handle)

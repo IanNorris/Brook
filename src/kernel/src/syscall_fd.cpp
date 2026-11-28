@@ -24,6 +24,7 @@
 #include "syscall_epoll.h"
 #include "syscall_fd.h"
 #include "syscall_netlink.h"
+#include "inotify.h"
 #include "syscall_handlers.h"
 #include "nv_drm.h"
 #include "apic.h"
@@ -99,6 +100,7 @@ void FinalizeClosedFd(const FdClaimResult& c)
     }
 
     if(c.type==FdType::NetlinkSocket && c.handle)NetlinkUnref(static_cast<NetlinkSocket*>(c.handle));
+    if(c.type==FdType::Inotify && c.handle)InotifyUnref(static_cast<InotifyHandle*>(c.handle));
     if (c.type == FdType::SignalFd && c.handle) SignalFdUnref(static_cast<SignalFd*>(c.handle));
     if (c.type == FdType::DevHidraw) HidrawUnref(static_cast<HidrawFile*>(c.handle));
     if (c.type == FdType::SyncFile && c.handle) SyncFileUnref(static_cast<SyncFileData*>(c.handle));
@@ -306,6 +308,8 @@ void FdBumpRefcount(const FdEntry* fde)
     }
     case FdType::NetlinkSocket:
         NetlinkRef(static_cast<NetlinkSocket*>(fde->handle));break;
+    case FdType::Inotify:
+        InotifyRef(static_cast<InotifyHandle*>(fde->handle));break;
     case FdType::MemFd:
         MemFdRef(static_cast<MemFdData*>(fde->handle));
         break;
@@ -476,7 +480,8 @@ int64_t sys_lseek(uint64_t fd, uint64_t offset, uint64_t whence,
 #endif
     // Linux noop_llseek: the position of these objects is always 0.
     if(fde->type==FdType::SignalFd || fde->type==FdType::EventFd ||
-       fde->type==FdType::TimerFd || fde->type==FdType::EpollFd)return whence<=4?0:-EINVAL;
+       fde->type==FdType::TimerFd || fde->type==FdType::EpollFd ||
+       fde->type==FdType::Inotify)return whence<=4?0:-EINVAL;
     // Streams and terminals: no_llseek (L-63).
     if(fde->type==FdType::SyncFile || fde->type==FdType::Socket ||
        fde->type==FdType::UnixSocket || fde->type==FdType::NetlinkSocket ||

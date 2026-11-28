@@ -376,13 +376,12 @@ void SyscallTableInit()
     g_syscallTable[119] = sys_setresgid;
     g_syscallTable[SYS_CAPGET]          = sys_capget;
     g_syscallTable[SYS_CAPSET]          = sys_capset;
-    // inotify: deliberately unimplemented. Glibc/GLib fall back to
-    // polling/manual checks when inotify_init fails. Returning ENOSYS
-    // quietly avoids UNIMPL serial spam from GIMP / file pickers.
-    g_syscallTable[253]                  = sys_enosys_quiet; // inotify_init
-    g_syscallTable[254]                  = sys_enosys_quiet; // inotify_add_watch
-    g_syscallTable[255]                  = sys_enosys_quiet; // inotify_rm_watch
-    g_syscallTable[294]                  = sys_enosys_quiet; // inotify_init1
+    // inotify (inotify.cpp): Chromium's DnsConfigService and FilePathWatcher,
+    // GLib file monitors and pressure-vessel watch through it.
+    g_syscallTable[253]                  = sys_inotify_init;
+    g_syscallTable[254]                  = sys_inotify_add_watch;
+    g_syscallTable[255]                  = sys_inotify_rm_watch;
+    g_syscallTable[294]                  = sys_inotify_init1;
     g_syscallTable[SYS_GETEUID]         = sys_geteuid;
     g_syscallTable[SYS_GETEGID]         = sys_getegid;
     g_syscallTable[SYS_GETPPID]         = sys_getppid;
