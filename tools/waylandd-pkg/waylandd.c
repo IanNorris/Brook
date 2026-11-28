@@ -4170,8 +4170,10 @@ static int nv_dmabuf_import(int fd, struct brook_dmabuf_buffer *db){
         else { e->bo=ph.handle;e->size=info.size;e->map_handle=info.map_handle;e->next=g_nv_imports;g_nv_imports=e; }
     }
     if (why) {
-        fprintf(stderr,"[waylandd] nv dmabuf refused: %s (%dx%d stride=%u size=%llu)\n",why,db->width,db->height,db->stride,
-                (unsigned long long)size);
+        fprintf(stderr,"[waylandd] nv dmabuf refused: %s (%dx%d stride=%u size=%llu offset=%u modifier=0x%llx domain=0x%x tile_mode=0x%x tile_flags=0x%x map_token=0x%llx cached=%d)\n",
+                why,db->width,db->height,db->stride,(unsigned long long)size,db->offset,(unsigned long long)db->modifier,
+                e?NOUVEAU_GEM_DOMAIN_GART:info.domain,e?0:info.tile_mode,e?0:info.tile_flags,
+                (unsigned long long)(e?e->map_handle:info.map_handle),e!=NULL);
         if (!e) nv_gem_close(ph.handle);   /* a shared handle stays with its other users */
         ++g_nv_refused;return 0;
     }
@@ -5655,9 +5657,10 @@ static void waylandd_status_write(const char *display){
                 image->offer_state, image->producer_fence >= 0, image->group_refs,
                 image->source ? image->source->uses : 0, image->refs, image->offer_identity.window);
     }
-    fprintf(f, "]},\"nv_layer\":{\"sets\":%llu,\"materialized\":%llu,\"detaches\":%llu,\"failed\":%llu,\"snapshots\":%llu,\"imported\":%llu},",
+    fprintf(f, "]},\"nv_layer\":{\"sets\":%llu,\"materialized\":%llu,\"detaches\":%llu,\"failed\":%llu,\"snapshots\":%llu,\"imported\":%llu,\"refused\":%llu,\"producer_wait_max_us\":%llu},",
             (unsigned long long)g_nv_layer_sets,(unsigned long long)g_nv_layer_materialized,(unsigned long long)g_nv_layer_detaches,
-            (unsigned long long)g_nv_layer_failed,(unsigned long long)g_nv_snapshots,(unsigned long long)g_nv_imported);
+            (unsigned long long)g_nv_layer_failed,(unsigned long long)g_nv_snapshots,(unsigned long long)g_nv_imported,
+            (unsigned long long)g_nv_refused,(unsigned long long)g_nv_wait_us_max);
     fprintf(f, "\"readback_bytes\":%llu,\"paths\":{",g_layer_readback_bytes);
     for(unsigned i=0;i<LAYER_PATHS;++i)fprintf(f,"%s\"%s\":%llu",i?",":"",g_layer_path_names[i],g_layer_paths[i]);
     fprintf(f,"},\"windows\":[");
