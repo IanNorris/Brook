@@ -500,7 +500,9 @@ static int image_import(BrookVkQuadPass *p,const struct BrookVkGraphicsBuffer *b
                         VkImageUsageFlags usage,int pin,struct QuadImage *m){
     *m=(struct QuadImage){.pin=-1};
     int ok;
-    if(p->optimalOutput){
+    // A fenced external image is sampled in place. CPU staging buffers have
+    // no producer semaphore and are uploaded into an optimal sampled image.
+    if(p->optimalOutput && b->syncFd<0){
         const uint64_t last=((uint64_t)b->offsetWords+(uint64_t)(b->height-1)*b->strideWords+b->width)*4;
         if(modifier || usage!=VK_IMAGE_USAGE_SAMPLED_BIT || last>b->allocationBytes)return 0;
         ok=import_transfer_buffer(p,b,VK_BUFFER_USAGE_TRANSFER_SRC_BIT,&m->upload,&m->uploadMemory) &&
@@ -544,17 +546,18 @@ static int image_import(BrookVkQuadPass *p,const struct BrookVkGraphicsBuffer *b
     m->offsetWords=b->offsetWords;m->strideWords=b->strideWords;m->usage=usage;m->live=1;m->modifier=modifier;
     ++p->stats.imports;return 1;
 }
-static int image_matches(const struct QuadImage *m,const struct BrookVkGraphicsBuffer *b,uint64_t modifier,const struct stat *id,VkImageUsageFlags usage){
-    return m->live && m->modifier==modifier && m->dev==id->st_dev && m->ino==id->st_ino && m->bytes==b->allocationBytes && m->width==b->width &&
+static int image_matches(const struct QuadImage *m,const struct BrookVkGraphicsBuffer *b,uint64_t modifier,const struct stat *id,VkImageUsageFlags usage,int upload){
+    return m->live && (m->upload!=VK_NULL_HANDLE)==upload && m->modifier==modifier && m->dev==id->st_dev && m->ino==id->st_ino && m->bytes==b->allocationBytes && m->width==b->width &&
            m->height==b->height && m->offsetWords==b->offsetWords && m->strideWords==b->strideWords && m->usage==usage;
 }
 /* Find or import; returns NULL on failure. Cached imports outlive the
  * frame; others are destroyed when it retires. */
 static struct QuadImage *image_get(BrookVkQuadPass *p,const struct BrookVkQuadSource *s,uint64_t modifier,const struct stat *id,VkImageUsageFlags usage){
     const struct BrookVkGraphicsBuffer *b=&s->buffer;
-    for(unsigned i=0;i<QUAD_CACHE_SLOTS;++i)if(image_matches(&p->cache[i],b,modifier,id,usage)){
+    const int upload=p->optimalOutput && b->syncFd<0;
+    for(unsigned i=0;i<QUAD_CACHE_SLOTS;++i)if(image_matches(&p->cache[i],b,modifier,id,usage,upload)){
         p->cache[i].lastUse=p->clock;++p->stats.cacheHits;return &p->cache[i];}
-    for(unsigned i=0;i<p->frameCount;++i)if(image_matches(&p->frame[i],b,modifier,id,usage))return &p->frame[i];
+    for(unsigned i=0;i<p->frameCount;++i)if(image_matches(&p->frame[i],b,modifier,id,usage,upload))return &p->frame[i];
     if(s->cache){
         int slot=-1;
         for(unsigned i=0;i<QUAD_CACHE_SLOTS && slot<0;++i)if(!p->cache[i].live)slot=(int)i;
@@ -952,7 +955,7 @@ static BrookVkResult quad_pass_submit(BrookVkQuadPass *p,const uint32_t *scene,s
             .flags=VK_SEMAPHORE_IMPORT_TEMPORARY_BIT,.handleType=VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT,.fd=fd};
         if(p->importSemaphore(p->device,&sf)!=VK_SUCCESS){close(fd);++p->waitCount;goto reject;}
         waits[p->waitCount]=semaphore;
-        stages[p->waitCount++]=p->optimalOutput?VK_PIPELINE_STAGE_TRANSFER_BIT:VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+        stages[p->waitCount++]=VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
     }
     if(vkResetCommandBuffer(p->command,0)!=VK_SUCCESS || vkResetFences(p->device,1,&p->fence)!=VK_SUCCESS)goto reject;
     VkCommandBufferBeginInfo begin={.sType=VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,.flags=VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
@@ -985,10 +988,13 @@ static BrookVkResult quad_pass_submit(BrookVkQuadPass *p,const uint32_t *scene,s
             immutable[j]&=fixed;
         }
     }
+    uint32_t externalFirst=0;
     if(p->optimalOutput){
-        uint32_t next=1;
+        uint32_t next=1,directCount=0;
+        struct QuadImage *direct[BROOK_VK_MAX_LAYERS];
         for(uint32_t i=1;i<distinctCount;++i){
             struct QuadImage *m=distinct[i];
+            if(!m->upload){direct[directCount++]=m;continue;}
             if(m->uploaded && immutable[i])continue;
             struct BrookVkQuadSnapshot snapshot=snapshots[i];
             if(snapshot.pixels)snapshot.pixels+=m->offsetWords;
@@ -1004,19 +1010,22 @@ static BrookVkResult quad_pass_submit(BrookVkQuadPass *p,const uint32_t *scene,s
             if(!rect.height){m->shadowVersion=snapshot.version;continue;}
             distinct[next]=m;snapshots[next]=snapshot;regions[next]=rect;++next;
         }
+        externalFirst=next;
+        for(uint32_t i=0;i<directCount;++i)distinct[next++]=direct[i];
         distinctCount=next;
     }
     VkBufferMemoryBarrier uploads[BROOK_VK_MAX_LAYERS];
     unsigned uploadCount=0;
     for(uint32_t i=0;i<distinctCount;++i){struct QuadImage *m=distinct[i];const int out=m==target;
-        const int upload=p->optimalOutput && !out;
+        const int upload=p->optimalOutput && m->upload;
+        const int external=!p->optimalOutput || i>=externalFirst;
         barriers[barrierCount++]=(VkImageMemoryBarrier){.sType=VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
             .srcAccessMask=0,.dstAccessMask=out?VK_ACCESS_COLOR_ATTACHMENT_READ_BIT|VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT|
                 VK_ACCESS_INPUT_ATTACHMENT_READ_BIT:upload?VK_ACCESS_TRANSFER_WRITE_BIT:VK_ACCESS_SHADER_READ_BIT,
-            .oldLayout=p->optimalOutput && (out || !m->uploaded)?VK_IMAGE_LAYOUT_UNDEFINED:VK_IMAGE_LAYOUT_GENERAL,
+            .oldLayout=!external && (out || !m->uploaded)?VK_IMAGE_LAYOUT_UNDEFINED:VK_IMAGE_LAYOUT_GENERAL,
             .newLayout=upload?VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL:VK_IMAGE_LAYOUT_GENERAL,
-            .srcQueueFamilyIndex=p->optimalOutput?VK_QUEUE_FAMILY_IGNORED:VK_QUEUE_FAMILY_EXTERNAL,
-            .dstQueueFamilyIndex=p->optimalOutput?VK_QUEUE_FAMILY_IGNORED:p->family,.image=m->image,
+            .srcQueueFamilyIndex=external?VK_QUEUE_FAMILY_EXTERNAL:VK_QUEUE_FAMILY_IGNORED,
+            .dstQueueFamilyIndex=external?p->family:VK_QUEUE_FAMILY_IGNORED,.image=m->image,
             .subresourceRange={.aspectMask=VK_IMAGE_ASPECT_COLOR_BIT,.levelCount=1,.layerCount=1}};
         if(upload)uploads[uploadCount++]=(VkBufferMemoryBarrier){.sType=VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
             .dstAccessMask=VK_ACCESS_TRANSFER_READ_BIT,.srcQueueFamilyIndex=VK_QUEUE_FAMILY_EXTERNAL,
@@ -1142,9 +1151,9 @@ static BrookVkResult quad_pass_submit(BrookVkQuadPass *p,const uint32_t *scene,s
         vkCmdPipelineBarrier(p->command,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
             0,0,NULL,1,&transfer,0,NULL);
     }
-    const uint32_t first=p->optimalOutput?distinctCount:0u;
+    const uint32_t first=externalFirst;
     for(uint32_t i=first;i<distinctCount;++i){const int out=distinct[i]==target;
-        barriers[i].srcAccessMask=out?VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT:0;barriers[i].dstAccessMask=0;
+        barriers[i].srcAccessMask=out?VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT:VK_ACCESS_SHADER_READ_BIT;barriers[i].dstAccessMask=0;
         barriers[i].oldLayout=VK_IMAGE_LAYOUT_GENERAL;barriers[i].newLayout=VK_IMAGE_LAYOUT_GENERAL;
         barriers[i].srcQueueFamilyIndex=p->family;barriers[i].dstQueueFamilyIndex=VK_QUEUE_FAMILY_EXTERNAL;}
     if(distinctCount>first)

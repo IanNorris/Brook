@@ -1658,6 +1658,7 @@ static int render_frame(int drm,struct RenderContext *ctx,uint32_t *visible,uint
             if(source<count && !directSource[source])
                 snapshots[source]=(struct BrookVkQuadSnapshot){client[i].map,client[i].snapshotVersion};
         }
+        if(!brook_vk_quad_pass_set_source_modifiers(ctx->quad,sourceModifier,count)){errno=ENOTSUP;goto done;}
         status=brook_vk_quad_pass_submit_snapshots(ctx->quad,scene,words,inputs,count,&output,ctx->plan,&blur,holes,snapshots);
         const uint64_t waitStart=monotonic_ns();
         if(status==BROOK_VK_PENDING){
@@ -1672,6 +1673,14 @@ static int render_frame(int drm,struct RenderContext *ctx,uint32_t *visible,uint
             _exit(78);
         }
         if(status!=BROOK_VK_COMPLETE){
+            // No GPU submission occurred. Retire the rejected imports so
+            // the provider can paint the tagged CPU fallback and try again.
+            for(unsigned i=0;i<count;++i)if(directOffer[i]){
+                directOffer[i]->retire=1;directOffer[i]->current=0;
+            }
+            for(unsigned i=0;i<count;++i)if(directOffer[i]){
+                result=2;g_appWakeNs=monotonic_ns()+2000000ull;goto done;
+            }
             fprintf(stderr,"DESKTOP_NV_GLASS_QUAD_REJECTED result=%d\n",brook_vk_quad_pass_last_result(ctx->quad));
             errno=ENOTSUP;
             goto done;
@@ -1727,6 +1736,7 @@ static int render_frame(int drm,struct RenderContext *ctx,uint32_t *visible,uint
         }
         graphicsUsed=1;
         ++g_quadSubmitted;
+        for(unsigned i=0;i<layers.count;++i)frameDirect+=layerOffer[i]!=NULL;
         statsShaded=statsDamage=(uint64_t)width*height;
         goto presented_frame;
     }
@@ -2779,6 +2789,13 @@ int main(int argc,char **argv){
     }
     direct_scanout_drain();
     context_close(drm,&ctx);stats_tick(1);
+    if(g_nvGlass){
+        // Context destruction succeeded. Advertise that all retained NVIDIA
+        // sources are safe before closing the channel and releasing the lease.
+        for(unsigned i=0;i<DESKTOP_GPU_OFFERS;++i)if(g_gpuChannel.offers[i].state)
+            g_gpuChannel.offers[i].state=3;
+        desktop_gpu_channel_flush(&g_gpuChannel);
+    }
     desktop_gpu_channel_close(&g_gpuChannel);
     (void)syscall(BROOK_SYS_GPU_HANDOFF_CTL,g_nvGlass?BROOK_GPU_HANDOFF_NV_DETACH:BROOK_GPU_HANDOFF_DETACH,0,0,0,0,0);close(drm);
     fprintf(stderr,"DESKTOP_RENDERER_STOP frames=%u failures=%u retries=%u interval_over_250ms=%u max_interval_ms=%lu\n",frames,failures,retries,gaps,(unsigned long)maxInterval);

@@ -86,7 +86,7 @@ ETC_ALLOWED = {*MARKERS, 'i219-attach', 'i219-reset', 'i219-poll', 'hardware-pay
                'nv-drm-pages-4k', 'nv-drm-pages-64k', 'nv-drm-pages-2m',
                # opt-in Xwayland input tracing (waylandd key delivery, brook-xwm X routing)
                'xwayland-input-trace',
-               'waylandd-nv-no-layer', 'nv-glass'}
+               'waylandd-nv-no-layer', 'waylandd-nv-glass-source', 'nv-glass'}
 # --tcp-markers: the experimental windowed TCP sender (docs/tcp-sender-pipeline-plan.md), the
 # set scripts/test_guard_repair_handoff_qemu.py exercises. The default sender is stop-and-wait
 # (one MSS per RTT: ~1.2 Mbit/s upload at a 10 ms RTT, 27 Nov desktop speed test).
@@ -364,14 +364,16 @@ def embed_nv_glass(args, initrd, rc):
     dependencies = run(['nix-store', '--query', '--requisites', package, mesa],
                        stdout=subprocess.PIPE, text=True).stdout.splitlines()
     fat_write(initrd, 'ETC/nv-glass', b'1\n')
-    # The first Glass path uses ordinary window snapshots, so keep the
-    # imported NVIDIA clients visible through the VFB capture path.
+    if args.nv_glass_source:
+        fat_write(initrd, 'ETC/waylandd-nv-glass-source', b'1\n')
+    # Glass owns composition in both source modes. Keep the legacy layer off.
     fat_write(initrd, 'ETC/waylandd-nv-no-layer', b'1\n')
     return rc + start + b'\n', {
         'package': str(package),
         'services': services,
         'icd': str(icd),
         'blur': not args.nv_glass_no_blur,
+        'direct_source': args.nv_glass_source,
         'icd_sha256': sha(icd),
         'driver': str(library),
         'driver_sha256': sha(library),
@@ -788,6 +790,8 @@ def main():
                    help='/etc markers for the experimental windowed TCP sender (async send + adaptive 16-slot flight)')
     p.add_argument('--nv-glass', action='store_true',
                    help='opt into the RTX Glass renderer; CPU composition is the default')
+    p.add_argument('--nv-glass-source', action='store_true',
+                   help='opt into fenced LINEAR GART client sources for Glass')
     p.add_argument('--nv-glass-no-blur', action='store_true',
                    help='disable backdrop blur for a matched RTX Glass timing control')
     p.add_argument('--nv-glass-icd', type=Path, metavar='NVK_ICD_JSON',
@@ -864,6 +868,8 @@ def main():
     args = p.parse_args()
     if args.nv_drm_pages and not (args.nv_drm and args.nv_gsp and args.session == 'desktop'):
         p.error('--nv-drm-pages requires --session desktop --nv-gsp --nv-drm')
+    if args.nv_glass_source and not args.nv_glass:
+        p.error('--nv-glass-source requires --nv-glass')
     if args.nv_glass_no_blur and not args.nv_glass:
         p.error('--nv-glass-no-blur requires --nv-glass')
     if args.nv_drm_bar1_aperture and not args.nv_drm_bar1_vram:
