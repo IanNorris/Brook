@@ -2337,7 +2337,9 @@ bool DebugHardwareHandleCommand(const char* command,uint32_t length){
             DebugChannelSend("{\"agent_status_error\":\"Invalid operation or argument\"}\n");
             return true;
         }
-        const int error = AgentStatusApply(request, &view, &messages);
+        uint32_t matched = 0;
+        const int error = request.op == AgentOp::Wait ? AgentStatusWait(request, &view, &matched) :
+                                                      AgentStatusApply(request, &view, &messages);
         Reply reply;
         reply.text("{\"agent_status_api\":1,\"id\":"); reply.quoted(request.id);
         reply.text(",\"errno\":"); reply.number(uint64_t(-error));
@@ -2353,6 +2355,19 @@ bool DebugHardwareHandleCommand(const char* command,uint32_t length){
             reply.text(",\"resume_requested\":"); reply.text(view.resumeRequested ? "true" : "false");
             reply.text(",\"step_id\":"); reply.number(view.stepId);
             reply.text(",\"latest_message\":"); reply.number(view.latestMessage);
+            reply.text(",\"event_cursor\":"); reply.number(view.eventCursor);
+            if (request.op == AgentOp::Wait) {
+                reply.text(",\"wait_result\":");
+                reply.quoted(matched ? "event" : view.active ? "timeout" : "inactive");
+                reply.text(",\"events\":[");
+                bool first = true;
+                for (unsigned i = 0; i < unsigned(AgentEvent::Count); ++i) if (matched & (1u << i)) {
+                    if (!first) reply.text(",");
+                    first = false;
+                    reply.quoted(AgentEventName(i));
+                }
+                reply.text("]");
+            }
             if (request.op == AgentOp::Messages) {
                 reply.text(",\"oldest_message\":"); reply.number(messages.oldest);
                 reply.text(",\"messages\":[");

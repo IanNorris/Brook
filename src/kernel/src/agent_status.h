@@ -9,13 +9,21 @@ inline constexpr uint64_t AgentLeaseMs = 600000;
 inline constexpr uint64_t AgentFinishMs = 5000;
 inline constexpr char AgentStatusPrefix[] = "bridge hardware agent-status ";
 
-enum class AgentOp { Begin, Step, Next, Progress, Prompt, Finish, Clear, Status, Say, Messages, Ack };
+enum class AgentOp { Begin, Step, Next, Progress, Prompt, Finish, Clear, Status, Say, Messages, Ack, Wait };
 enum class AgentResult { None, Waiting, Done, Skipped, Cancelled };
 enum class AgentOutcome { Done, Failed, Skipped };
 enum class AgentExtra { None, Skip, Cancel };
 enum class AgentButton { None, Done, Skip, Manual, GiveBack, Pause, Chat, Resume };
 inline constexpr unsigned AgentMessageLimit = 8;
 inline constexpr unsigned AgentChatRows = 4;
+// Event bits are stable protocol values. Cursors survive status updates.
+enum class AgentEvent : unsigned { Message, Pause, Resume, Done, Skip, IllDoIt, GiveBack, Count };
+inline constexpr uint32_t AgentEventMask = (1u << unsigned(AgentEvent::Count)) - 1;
+inline constexpr uint32_t AgentWaitMaxMs = 60000;
+inline const char* AgentEventName(unsigned event) {
+    constexpr const char* names[] = {"message", "pause", "resume", "done", "skip", "ill_do_it", "give_back"};
+    return event < unsigned(AgentEvent::Count) ? names[event] : "unknown";
+}
 struct AgentMessage {
     uint32_t id{};
     uint64_t timeMs{};
@@ -32,7 +40,7 @@ struct AgentStatusCommand {
     AgentOp op{};
     char id[33]{};
     char text[AgentTextLimit + 1]{};
-    uint32_t number{};
+    uint32_t number{}, eventMask{}, since{};
     AgentOutcome outcome{};
     AgentExtra extra{};
 };
@@ -86,9 +94,14 @@ inline bool ParseAgentStatus(const char* p, AgentStatusCommand& out) {
     else if (AgentEqual(op, "say")) out.op = AgentOp::Say;
     else if (AgentEqual(op, "messages")) out.op = AgentOp::Messages;
     else if (AgentEqual(op, "ack")) out.op = AgentOp::Ack;
+    else if (AgentEqual(op, "wait")) out.op = AgentOp::Wait;
     else return false;
     if (out.op == AgentOp::Clear || out.op == AgentOp::Status) return !*p;
     if (*p++ != ' ') return false;
+    if (out.op == AgentOp::Wait)
+        return AgentNumber(p, out.number, AgentWaitMaxMs) && *p++ == ' ' &&
+               AgentNumber(p, out.eventMask, AgentEventMask) && out.eventMask && *p++ == ' ' &&
+               AgentNumber(p, out.since, ~uint32_t{0}) && !*p;
     if (out.op == AgentOp::Messages || out.op == AgentOp::Ack)
         return AgentNumber(p, out.number, ~uint32_t{0}) && !*p && (out.op != AgentOp::Ack || out.number);
     if (out.op == AgentOp::Progress) return AgentNumber(p, out.number, 100) && !*p;
@@ -126,7 +139,7 @@ struct AgentStatusView {
     char goal[AgentTextLimit + 1]{}, previous[AgentTextLimit + 1]{};
     char current[AgentTextLimit + 1]{}, next[AgentTextLimit + 1]{};
     char prompt[AgentTextLimit + 1]{}, finish[AgentTextLimit + 1]{};
-    uint64_t revision{}, promptId{};
+    uint64_t revision{}, promptId{}, generation{};
     uint32_t elapsed{}, expected{}, previousSeconds{};
     int percent{-1};
     AgentOutcome outcome{};
@@ -134,17 +147,25 @@ struct AgentStatusView {
     AgentResult result{};
     bool active{}, visible{}, manual{}, paused{}, acknowledged{}, chat{}, resumeRequested{};
     uint64_t stepId{};
-    uint32_t latestMessage{}, pauseId{};
+    uint32_t latestMessage{}, pauseId{}, eventCursor{};
     char draft[AgentTextLimit + 1]{};
     AgentMessages scrollback{};
 };
 
 struct AgentStatusModel {
     AgentStatusView view{};
-    uint64_t expires{}, started{}, lastMutation{}, promptSerial{}, pausedAt{};
+    uint64_t expires{}, started{}, lastMutation{}, promptSerial{}, pausedAt{}, generation{};
     bool mutated{};
     AgentMessage messages[AgentMessageLimit]{};
     uint32_t latest{}, chatOffset{};
+    uint32_t eventSerial{}, eventLast[unsigned(AgentEvent::Count)]{};
+
+    uint32_t EventsSince(uint32_t since, uint32_t mask) const {
+        uint32_t found = 0;
+        for (unsigned i = 0; i < unsigned(AgentEvent::Count); ++i)
+            if ((mask & (1u << i)) && eventLast[i] > since) found |= 1u << i;
+        return found;
+    }
 
     void Expire(uint64_t now) {
         // A timeout must never silently transfer input back to the agent.
@@ -183,7 +204,10 @@ struct AgentStatusModel {
     int Run(const AgentStatusCommand& c, uint64_t now) {
         Expire(now);
         const bool owns = AgentEqual(c.id, view.id);
-        if (c.op == AgentOp::Status || c.op == AgentOp::Messages) return owns ? 0 : -2;
+        if (c.op == AgentOp::Status || c.op == AgentOp::Messages || c.op == AgentOp::Wait) {
+            if (!owns) return -2;
+            return c.op == AgentOp::Wait && c.since > eventSerial ? -22 : 0;
+        }
         if (c.op == AgentOp::Ack) {
             if (!owns || !view.paused || c.number != view.pauseId) return -2;
             if (!view.acknowledged) {
@@ -195,7 +219,6 @@ struct AgentStatusModel {
         }
         if (c.op == AgentOp::Begin) {
             if (view.active) return owns ? 0 : -16;
-            if (owns) return -17;
         } else if (!owns || !view.active) {
             if (owns && (c.op == AgentOp::Clear || c.op == AgentOp::Finish)) return 0;
             return -2;
@@ -215,7 +238,10 @@ struct AgentStatusModel {
         switch (c.op) {
         case AgentOp::Begin:
             view = {};
+            view.generation = ++generation;
             latest = chatOffset = 0;
+            for (auto& last : eventLast) last = 0;
+            view.eventCursor = eventSerial;
             Copy(view.id, c.id);
             Copy(view.goal, c.text);
             view.active = view.visible = true;
@@ -252,7 +278,8 @@ struct AgentStatusModel {
         case AgentOp::Say: AddMessage(c.text, false, now); break;
         case AgentOp::Status:
         case AgentOp::Messages:
-        case AgentOp::Ack: break;
+        case AgentOp::Ack:
+        case AgentOp::Wait: break;
         }
         view.revision = revision;
         return 0;
@@ -260,7 +287,7 @@ struct AgentStatusModel {
 
     bool Choose(const AgentStatusView& painted, AgentButton button, uint64_t now) {
         Expire(now);
-        if (!view.active || !AgentEqual(painted.id, view.id)) return false;
+        if (!view.active || !AgentEqual(painted.id, view.id) || painted.generation != view.generation) return false;
         if (button == AgentButton::Chat) return ToggleChat(now);
         if (button == AgentButton::Pause) {
             if (view.paused || view.pauseId != painted.pauseId) return false;
@@ -269,6 +296,7 @@ struct AgentStatusModel {
             ++view.pauseId;
             if (!view.pauseId) ++view.pauseId;
             pausedAt = now;
+            Event(AgentEvent::Pause);
             ++view.revision;
             return true;
         }
@@ -284,8 +312,10 @@ struct AgentStatusModel {
         if (view.paused || view.stepId != painted.stepId) return false;
         if (button == AgentButton::Manual && *view.current && !view.manual) {
             view.manual = true;
+            Event(AgentEvent::IllDoIt);
         } else if (button == AgentButton::GiveBack && view.manual) {
             view.manual = view.chat = false;
+            Event(AgentEvent::GiveBack);
         } else if (button == AgentButton::Done && view.manual) {
             view.manual = view.chat = false;
             view.result = AgentResult::Done;
@@ -296,6 +326,8 @@ struct AgentStatusModel {
                 view.result = view.extra == AgentExtra::Skip ? AgentResult::Skipped : AgentResult::Cancelled;
             else return false;
         }
+        if (button == AgentButton::Done) Event(AgentEvent::Done);
+        if (button == AgentButton::Skip) Event(AgentEvent::Skip);
         expires = now + AgentLeaseMs;
         ++view.revision;
         return true;
@@ -334,7 +366,14 @@ struct AgentStatusModel {
     }
 
 private:
+    void Event(AgentEvent event) {
+        // Exhaustion is unreachable in a normal boot. Saturation avoids reuse.
+        if (eventSerial != ~uint32_t{0}) ++eventSerial;
+        eventLast[unsigned(event)] = view.eventCursor = eventSerial;
+    }
+
     void Resume(uint64_t now) {
+        Event(AgentEvent::Resume);
         if (*view.current) started += now - pausedAt;
         view.paused = view.resumeRequested = view.chat = false;
         expires = now + AgentLeaseMs;
@@ -349,6 +388,7 @@ private:
         entry.local = local;
         Copy(entry.text, text);
         view.latestMessage = latest;
+        if (local) Event(AgentEvent::Message);
         chatOffset = 0;
         return entry;
     }
@@ -373,6 +413,7 @@ inline const char* AgentResultName(AgentResult result) {
 
 AgentStatusView AgentStatusSnapshot();
 int AgentStatusApply(const AgentStatusCommand&, AgentStatusView*, AgentMessages*);
+int AgentStatusWait(const AgentStatusCommand&, AgentStatusView*, uint32_t* matched);
 bool AgentStatusChoose(const AgentStatusView&, AgentButton);
 bool AgentStatusToggleChat();
 void AgentStatusChatKey(uint8_t scan, char ascii, uint8_t modifiers);

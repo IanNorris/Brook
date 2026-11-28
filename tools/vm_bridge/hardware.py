@@ -4,6 +4,7 @@ import re
 import fcntl
 import ipaddress
 import json
+import math
 import os
 from pathlib import Path
 import stat
@@ -211,6 +212,44 @@ class Hardware:
 
     def command(self,session,command,**_):
         with self.session_lock(session) as data:return self.guest(data,command)
+
+    AGENT_EVENTS = ("message", "pause", "resume", "done", "skip", "ill_do_it", "give_back")
+
+    def agent_status_id(self, session, **_):
+        """Stable per-operator ID, recovered without a guest request or private-key output."""
+        from bridge_v3 import read_operator_key
+        data = self.load_session(session)
+        if session_auth_mode(data) != 'v3':
+            raise ValueError('Agent status requires an authenticated v3 session')
+        public_key = bytes(read_operator_key(Path(data['operator_key_file'])).verify_key)
+        return {"id": hashlib.sha256(b"Brook agent status v1\0" + public_key).hexdigest()[:32]}
+
+    def agent_status_wait(self, session, status_id=None, timeout_s=60, events=None, since=0, **_):
+        """One boot-pinned guest long poll. No host retry or status polling."""
+        if isinstance(timeout_s, bool) or not isinstance(timeout_s, (int, float)) or not math.isfinite(timeout_s) or not 0 <= timeout_s <= 60:
+            raise ValueError('timeout_s must be a finite number from 0 through 60')
+        if isinstance(since, bool) or not isinstance(since, int) or not 0 <= since <= 0xffffffff:
+            raise ValueError('since must be a uint32 event cursor')
+        events = list(self.AGENT_EVENTS) if events is None else events
+        if not isinstance(events, list) or not events or any(not isinstance(e, str) or e not in self.AGENT_EVENTS for e in events):
+            raise ValueError('events must be a nonempty list of panel event names')
+        mask = sum(1 << i for i, name in enumerate(self.AGENT_EVENTS) if name in events)
+        if status_id is None:
+            status_id = self.agent_status_id(session)['id']
+        validate_id(status_id)
+        milliseconds = math.ceil(timeout_s * 1000)
+        command = f'bridge hardware agent-status wait {status_id} {milliseconds} {mask} {since}'
+        with self.session_lock(session) as data:
+            if session_auth_mode(data) != 'v3':
+                raise ValueError('Agent status requires an authenticated v3 session')
+            result = self.guest(data, command, timeout=timeout_s + 8)
+        if result.get('agent_status_api') != 1 or result.get('id') != status_id:
+            raise RuntimeError(result.get('agent_status_error', 'Agent status wait unavailable on this boot'))
+        if result.get('errno'):
+            raise OSError(result['errno'], 'Agent status wait refused')
+        if result.get('wait_result') not in ('event', 'timeout', 'inactive'):
+            raise RuntimeError('Incomplete agent status wait response')
+        return result
 
     # Synthetic input through the kernel's `inject` debug commands (a registered
     # debug input device, as QEMU input reaches the same compositor queue). Each

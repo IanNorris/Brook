@@ -565,7 +565,12 @@ FlatView #7
             reply=call('initialize',{'protocolVersion':'2025-03-26','capabilities':{},'clientInfo':{'name':'test','version':'1'}})
             self.assertEqual(reply['result']['protocolVersion'],'2025-03-26')
             tools=call('tools/list',{})['result']['tools']
-            self.assertTrue({'vm_stats','vm_guest_run','vm_profile','vm_observe'}.issubset({t['name'] for t in tools}))
+            self.assertTrue({'vm_stats','vm_guest_run','vm_profile','vm_observe',
+                             'hw_agent_status_wait','hw_agent_status_id'}.issubset({t['name'] for t in tools}))
+            wait_tool = next(t for t in tools if t['name'] == 'hw_agent_status_wait')
+            self.assertEqual(wait_tool['inputSchema']['properties']['events']['items']['enum'],
+                             list(server.Hardware.AGENT_EVENTS))
+            self.assertTrue(wait_tool['annotations']['readOnlyHint'])
             result=call('tools/call',{'name':'vm_stats','arguments':{'session':'invalid'}})
             self.assertTrue(result['result']['isError'])
             process.stdin.write('[]\n');process.stdin.flush()

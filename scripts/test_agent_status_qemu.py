@@ -101,10 +101,41 @@ def main():
         qmp.call("device_add", driver="usb-mouse", bus="usb.0", port="4.3", id="status-mouse")
         guest.wait_log("0627:0001 mouse (slot", timeout=20)
         hardware = Hardware(guest.base / "hardware-registry")
-        status_id = uuid.uuid4().hex
+        status_id = hardware.agent_status_id(guest.session)["id"]
+        assert Hardware(guest.base / "hardware-registry").agent_status_id(guest.session)["id"] == status_id
+        wait_results = []
 
         def ask(op, *fields):
             return agent_request(hardware, guest.session, status_id, op, *fields)
+
+        def wait_action(event, action):
+            cursor = ask("status")["event_cursor"]
+            # Position the USB mouse before waiting. The bridge command lane is
+            # serialized, while QMP delivers independent local-seat input.
+            calls = []
+            original_guest = hardware.guest
+            def counted_guest(*args, **kwargs):
+                calls.append(args[1])
+                return original_guest(*args, **kwargs)
+            hardware.guest = counted_guest
+            try:
+                with ThreadPoolExecutor(max_workers=1) as worker:
+                    pending = worker.submit(hardware.agent_status_wait, guest.session, status_id, 5, [event], cursor)
+                    time.sleep(0.3)
+                    assert not pending.done(), "wait returned before input"
+                    start = time.monotonic()
+                    action()
+                    reply = pending.result(timeout=3)
+                    elapsed = time.monotonic() - start
+                assert len(calls) == 1 and "agent-status wait" in calls[0], calls
+            finally:
+                hardware.guest = original_guest
+            assert reply["wait_result"] == "event" and reply["events"] == [event], reply
+            assert elapsed < 2, elapsed
+            wait_results.append(dict(reply, input_to_reply_seconds=elapsed, guest_requests=len(calls)))
+            drained = hardware.agent_status_wait(guest.session, status_id, 0, [event], reply["event_cursor"])
+            assert drained["wait_result"] == "timeout", drained
+            return reply
 
         def frame(label):
             path = guest.base / label
@@ -134,22 +165,26 @@ def main():
         # Default fixture scale is 100%. The status is in the upper right.
         assert changed(width - 422, 14, width - 14, 176, pixels) > 4000
         assert changed(0, 180, 100, 260, pixels) < 40
-        click(guest, qmp, width - 64, 157)
+        move(guest, qmp, width - 64, 157)
+        wait_action("done", lambda: press(qmp))
         consumed = wait_for(ask, response["prompt_id"], 5)
         assert consumed["result"] == "done", consumed
         response = ask("prompt", "skip", "Please press Skip".encode().hex())
         time.sleep(0.5)
-        click(guest, qmp, width - 152, 157)
+        move(guest, qmp, width - 152, 157)
+        wait_action("skip", lambda: press(qmp))
         skipped = wait_for(ask, response["prompt_id"], 5)
         assert skipped["result"] == "skipped", skipped
         # A local takeover blocks bridge input. Give back and Done both
         # release it, with Done marking the step completed.
-        click(guest, qmp, width - 382, 157)
+        move(guest, qmp, width - 382, 157)
+        wait_action("ill_do_it", lambda: press(qmp))
         manual = ask("status")
         assert manual["input"] == "local", manual
         blocked = guest.call("hw_command", command="inject move 50 50")
         assert "local seat owns input" in blocked["reply"], blocked
-        click(guest, qmp, width - 152, 157)
+        move(guest, qmp, width - 152, 157)
+        wait_action("give_back", lambda: press(qmp))
         assert ask("status")["input"] == "agent"
         click(guest, qmp, width - 382, 157)
         assert ask("status")["input"] == "local"
@@ -164,9 +199,11 @@ def main():
         assert ask("status")["input"] == "local"
         injected = guest.call("hw_command", command="inject type remote")
         assert "local seat owns input" in injected["reply"]
-        for letter in ("h", "i", "ret"):
-            key(qmp, letter, True)
-            key(qmp, letter, False)
+        def send_message():
+            for letter in ("h", "i", "ret"):
+                key(qmp, letter, True)
+                key(qmp, letter, False)
+        wait_action("message", send_message)
         messages = ask("messages", 0)
         assert len(messages["messages"]) == 1, messages
         assert messages["messages"][0]["from"] == "local-seat" and messages["messages"][0]["text"] == "hi", messages
@@ -220,6 +257,20 @@ def main():
         assert resumed["input"] == "agent" and resumed["pause_id"] == paused["pause_id"], resumed
         input_reply = guest.call("hw_command", command="inject move 50 50")
         assert "local seat owns input" not in input_reply["reply"]
+        move(guest, qmp, width - 54, 28)
+        waited_pause = wait_action("pause", lambda: press(qmp))
+        ask("ack", waited_pause["pause_id"])
+        wait_action("resume", lambda: press(qmp))
+        cursor = ask("status")["event_cursor"]
+        start = time.monotonic()
+        timeout_reply = hardware.agent_status_wait(guest.session, status_id, 0.15, since=cursor)
+        elapsed = time.monotonic() - start
+        assert timeout_reply["wait_result"] == "timeout" and 0.1 <= elapsed < 2, (timeout_reply, elapsed)
+        timeout_reply["elapsed_seconds"] = elapsed
+        # A fresh client recovers the same active run without creating a panel.
+        restarted = Hardware(guest.base / "hardware-registry")
+        recovered_id = restarted.agent_status_id(guest.session)["id"]
+        assert agent_request(restarted, guest.session, recovered_id, "status")["active"]
         finish = ask("finish", "Checks passed".encode().hex())
         assert finish["visible"] and not finish["active"]
         time.sleep(5.2)
@@ -229,7 +280,8 @@ def main():
              "local_messages": messages, "agent_messages": replies, "chat_frame": chat_frame,
              "paused": paused, "pause_ack": ack, "pause_frame": pause_frame, "reason": reason,
              "restart_refused": power, "resumed": resumed,
-             "finish": finish, "expired": ask("status")}, indent=2) + "\n")
+             "finish": finish, "expired": ask("status"), "waits": wait_results,
+             "wait_timeout": timeout_reply, "recovered_id": recovered_id}, indent=2) + "\n")
     finally:
         guest.stop()
 

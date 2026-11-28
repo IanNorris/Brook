@@ -3,6 +3,7 @@
 #include "compositor.h"
 #include "spinlock.h"
 #include "kprintf.h"
+#include "scheduler.h"
 
 namespace brook {
 namespace {
@@ -46,6 +47,24 @@ int AgentStatusApply(const AgentStatusCommand& command, AgentStatusView* view, A
     if (!result && changed && command.op == AgentOp::Ack)
         KPrintf("AGENT_PAUSE_ACK run=%s pause_id=%u\n", command.id, command.number);
     return result;
+}
+
+int AgentStatusWait(const AgentStatusCommand& command, AgentStatusView* view, uint32_t* matched) {
+    const uint64_t deadline = ApicTickCount() + command.number;
+    for (;;) {
+        SpinLockAcquire(&lock);
+        const auto now = ApicTickCount();
+        const int error = status.Run(command, now);
+        *view = status.Read(now);
+        *matched = error ? 0 : status.EventsSince(command.since, command.eventMask);
+        SpinLockRelease(&lock);
+        if (error || *matched || !view->active || now >= deadline) return error;
+        // One bounded guest-side long poll. No lock is held while sleeping,
+        // so local input, pause and chat remain live. The command transport
+        // has a single reader, so use its existing serialized execution model.
+        const auto left = deadline - now;
+        SchedulerSleepMs(uint32_t(left < 20 ? left : 20));
+    }
 }
 
 bool AgentStatusChoose(const AgentStatusView& painted, AgentButton button) {

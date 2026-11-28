@@ -56,6 +56,8 @@ enable_testing()
 add_host_test(test_capture_policy)
 add_host_test(test_drm_discovery)
 add_host_test(test_agent_status)
+add_host_test(test_agent_status_wait "${BROOK_ROOT}/src/kernel/src/agent_status.cpp")
+target_compile_options(test_agent_status_wait PRIVATE "-iquote${BROOK_ROOT}/src/kernel/src")
 add_host_test(test_ssd_trim_plan)
 target_compile_options(test_ssd_trim_plan PRIVATE "-iquote${BROOK_ROOT}/src/kernel/src")
 # BROOK_SYSTEM admission geometry (usb_system.cpp), up to the grown 3759 groups.
