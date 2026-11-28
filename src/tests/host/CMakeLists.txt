@@ -672,6 +672,8 @@ add_host_test(test_loopback)
 target_compile_options(test_loopback PRIVATE
     "-iquote${BROOK_ROOT}/src/kernel/src"
 )
+add_host_test(test_user_sched)
+target_compile_options(test_user_sched PRIVATE "-iquote${BROOK_ROOT}/src/kernel/src")
 add_host_test(test_sched_policy
     "${BROOK_ROOT}/src/kernel/src/sched_policy.cpp"
 )

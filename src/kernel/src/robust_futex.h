@@ -1,6 +1,8 @@
 #pragma once
 namespace brook {
+
 struct Process;
+void FutexRefreshTaskPriority(Process* task);
 // Current normal exit/exec, or a quiesced target retained by the cleanup queue.
 // Uses the current executing worker as kernel-operation actor, not the target.
 void RobustFutexCleanup(Process* target);

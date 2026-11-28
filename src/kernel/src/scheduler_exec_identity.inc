@@ -11,6 +11,8 @@ void SchedulerCommitExecThreadIdentity(Process* proc)
     if(const auto* leader=CoreGroupLeaderLocked(proc)) {
         proc->coreLimits=leader->coreLimits;
         proc->nofileLimits=leader->nofileLimits;
+        proc->niceLimits=leader->niceLimits;
+        proc->rtPriorityLimits=leader->rtPriorityLimits;
     }
 #endif
     TransferChildSubreaperExecLocked(proc);

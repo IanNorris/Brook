@@ -82,6 +82,7 @@ static bool AddProcessForBirth(Process* proc, Process* parent)
     // policy entry before it reached g_allProcesses and the ready queue.
     if (proc->pid < SCHED_MAX_PIDS)
         g_pidToProcess[proc->pid] = proc;
+    UserPublishTaskLocked(proc);
     g_schedOps->InitProcess(g_schedState, proc->pid, proc->schedPriority);
     g_runtime.Register(proc->pid, proc->incarnation, proc->tgid ? proc->tgid : proc->pid,
                        proc->isThread ? proc->leaderIncarnation : proc->incarnation);

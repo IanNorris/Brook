@@ -54,6 +54,13 @@ uint64_t SchedulerContextSwitchGeneration(unsigned cpu);
 
 // Yield the current timeslice voluntarily.
 extern "C" void SchedulerYield();
+void SchedulerUserYield();
+struct UserSchedConfig;
+uint8_t SchedulerUserPiRank(const Process* task);
+enum class UserSchedChange : uint8_t { Nice, Param, Policy, Attributes };
+int SchedulerSetUserPolicy(Process* caller, Process* target, UserSchedConfig requested,
+                           UserSchedChange change, bool keepPolicy = false, bool keepParams = false);
+int SchedulerUserPriority(Process* caller, uint32_t which, uint32_t who, bool set, int8_t nice);
 
 // Most recent context switch on `cpu`: the process switched away from and
 // how long (TSC ticks) it had held the CPU since the previous switch. Read
@@ -208,6 +215,8 @@ struct ProcessSnapshot {
     uint64_t stackTop;
     uint64_t programBreak;
     int32_t runningOnCpu;
+    int8_t nice;
+    uint8_t schedulingPolicy, realtimePriority;
     uint64_t userTicks;
     uint64_t sysTicks;
     char exePath[256];

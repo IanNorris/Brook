@@ -386,6 +386,9 @@ int64_t sys_sched_getparam(uint64_t, uint64_t paramAddr, uint64_t,
                             uint64_t, uint64_t, uint64_t);
 int64_t sys_sched_setscheduler(uint64_t, uint64_t, uint64_t,
                                 uint64_t, uint64_t, uint64_t);
+int64_t sys_sched_rr_get_interval(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
+int64_t sys_sched_setattr(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
+int64_t sys_sched_getattr(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
 int64_t sys_sched_getscheduler(uint64_t, uint64_t, uint64_t,
                                 uint64_t, uint64_t, uint64_t);
 int64_t sys_sched_get_priority_max(uint64_t policy, uint64_t, uint64_t,

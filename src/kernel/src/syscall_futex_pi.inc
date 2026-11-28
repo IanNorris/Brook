@@ -33,6 +33,13 @@ static void PiSyncPins()
         if(!g_piGraph.TaskAt(pid).references) {g_piPins[pid]=nullptr;ProcessUnref(proc);}
     }
 }
+void FutexRefreshTaskPriority(Process* task)
+{
+    const auto flags = IrqSpinLockAcquire(&g_futexLock);
+    if (g_piGraph.SetBase(PiId(task), SchedulerUserPiRank(task))) PiSyncPins();
+    IrqSpinLockRelease(&g_futexLock, flags);
+}
+
 static bool PiOrdinaryQueued(PiKey key)
 {
     for(auto* node=g_futexBuckets[FutexHash(key.domain,key.offset)];node;node=node->next)
@@ -149,8 +156,8 @@ static int64_t PiFutexOperation(uint64_t address,uint64_t operation,int op,uint6
                         __ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE))result=-EAGAIN;
                     else if(!PiPin(proc) || !PiPin(owner))result=-EINVAL;
                     else {
-                        const auto admitted=g_piGraph.Enqueue(key,PiId(proc),proc->schedPriority,
-                            PiId(owner),owner->schedPriority);
+                        const auto admitted=g_piGraph.Enqueue(key,PiId(proc),SchedulerUserPiRank(proc),
+                            PiId(owner),SchedulerUserPiRank(owner));
                         if(admitted!=PiGraphResult::Ok)result=PiGraphError(admitted);
                         else {
                             g_piWaitAddress[proc->pid]={address,operation};

@@ -336,6 +336,8 @@ void SyscallTableInit()
     g_syscallTable[SYS_WRITEV]          = sys_writev;
     g_syscallTable[SYS_ACCESS]          = sys_access;
     g_syscallTable[SYS_SCHED_YIELD]     = sys_sched_yield;
+    g_syscallTable[314]                = sys_sched_setattr;
+    g_syscallTable[315]                = sys_sched_getattr;
     g_syscallTable[324]                = sys_membarrier;
     g_syscallTable[SYS_NANOSLEEP]       = sys_nanosleep;
     g_syscallTable[SYS_GETPID]          = sys_getpid;
@@ -503,6 +505,7 @@ void SyscallTableInit()
     g_syscallTable[SYS_SCHED_GETSCHEDULER] = sys_sched_getscheduler;
     g_syscallTable[SYS_SCHED_GET_PRIORITY_MAX] = sys_sched_get_priority_max;
     g_syscallTable[SYS_SCHED_GET_PRIORITY_MIN] = sys_sched_get_priority_min;
+    g_syscallTable[148] = sys_sched_rr_get_interval;
     g_syscallTable[SYS_MKDIRAT]         = sys_mkdirat;
     g_syscallTable[SYS_FCHOWNAT]        = sys_fchownat;
     g_syscallTable[SYS_UNLINKAT]        = sys_unlinkat;
