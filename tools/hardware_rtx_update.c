@@ -41,7 +41,7 @@ static int gate_status(BrookBootStickStatus* status) {
 static int arm(int mode) { return ioctl(gate, BROOK_IOCTL_BOOT_STICK_ARM, (unsigned long)mode); }
 static int disarm(void) { return ioctl(gate, BROOK_IOCTL_BOOT_STICK_DISARM, 0); }
 
-static const char* set_name(uint32_t set) { return set == 1 ? "root" : set == 2 ? "PREV" : "legacy"; }
+static const char* set_name(uint32_t set) { return RtxSlotName(set); }
 static const char* trial_name(uint32_t trial) {
     return trial == 1 ? "started" : trial == 2 ? "unconfirmed" : trial == 3 ? "mark_failed" : "none";
 }
@@ -88,6 +88,113 @@ static int status_main(void) {
     return 4;
 }
 
+static int clear_trial_markers(void) {
+    int result = 0;
+    if (unlink(BROOK_BOOT_STICK_MOUNT "/TRIAL.RUN") && errno != ENOENT) result = -1;
+    if (unlink(BROOK_BOOT_STICK_MOUNT "/TRIAL.BIN") && errno != ENOENT) result = -1;
+    sync();
+    return result;
+}
+
+static int list_main(void) {
+    const char* root = BROOK_BOOT_STICK_MOUNT;
+    BrookBootStickStatus status;
+    RtxSlots slots;
+    uint64_t freeBytes = 0, cluster = 0;
+    if (arm(BROOK_BOOT_STICK_RO)) return 4;
+    const int failed = gate_status(&status) || RtxReadSlots(root, &slots) ||
+                       RtxSlotFree(root, &freeBytes, &cluster);
+    if (disarm() || failed) return 6;
+    printf("HWRTXUP_SLOTS {\"generation\":%" PRIu64 ",\"running\":\"%s\","
+           "\"free_bytes\":%" PRIu64 ",\"slots\":[",
+           BrookUpdateGet64(slots.journal + 8), set_name(status.running_location), freeBytes);
+    for (unsigned slot = 1; slot <= BROOK_STICK_SLOTS_COUNT; ++slot) {
+        const uint8_t* record = slots.sets[slot - 1];
+        const int confirmed = RtxConfirmed(&slots, slot);
+        printf("%s{\"slot\":\"%s\",\"payload_id\":", slot == 1 ? "" : ",", set_name(slot));
+        if (BrookStickSetValid(record)) printf("\"%s\"", BrookStickSetPayloadId(record));
+        else fputs("null", stdout);
+        printf(",\"confirmed\":%s,\"pinned\":%s,\"rank\":%u}",
+            confirmed ? "true" : "false", slots.journal[19] == slot ? "true" : "false",
+            confirmed ? BrookStickSlotRank(slots.journal, slot) : 0);
+    }
+    puts("]}");
+    return 0;
+}
+
+static void print_digest(const uint8_t* bytes, char out[65]) {
+    const char hex[] = "0123456789abcdef";
+    for (unsigned i = 0; i < 32; ++i) {
+        out[2 * i] = hex[bytes[i] >> 4];
+        out[2 * i + 1] = hex[bytes[i] & 15];
+    }
+    out[64] = 0;
+}
+
+static int slot_main(const char* operation, const char* name) {
+    const char* root = BROOK_BOOT_STICK_MOUNT;
+    const int promote = !strcmp(operation, "--promote");
+    const int unpin = !strcmp(operation, "--unpin");
+    unsigned slot = 0;
+    if (!unpin) {
+        for (unsigned i = 1; i <= BROOK_STICK_SLOTS_COUNT; ++i)
+            if (!strcmp(set_name(i), name)) slot = i;
+        if (!slot) return 2;
+    }
+    if (arm(BROOK_BOOT_STICK_RW)) {
+        printf("HWRTXUP_SLOT_REFUSED gate errno=%d\n", errno);
+        return 4;
+    }
+    int result = 6;
+    BrookBootStickStatus status;
+    RtxSlots slots;
+    uint64_t loaderBytes = 0;
+    uint8_t* loader = RtxReadFile(BROOK_BOOT_STICK_MOUNT "/EFI/BOOT/BOOTX64.EFI",
+                                  16u * 1024u * 1024u, &loaderBytes);
+    if (!loader || !RtxSupportsSlots(loader, loaderBytes)) {
+        puts("HWRTXUP_SLOT_REFUSED install a three-slot loader first");
+        goto done;
+    }
+    if (gate_status(&status) || RtxReadSlots(root, &slots)) goto done;
+    const uint8_t* record = slot ? slots.sets[slot - 1] : NULL;
+    if (!unpin && (!RtxConfirmed(&slots, slot) || !RtxVerifySlot(root, slot, record))) {
+        puts("HWRTXUP_SLOT_REFUSED target is not a verified confirmed pair");
+        goto done;
+    }
+    if (promote) {
+        const int change = slots.active < 0 || slots.journal[16] != slot ||
+                           BrookStickDigestPresent(slots.journal + 120);
+        RtxRemember(slots.journal, slot, record);
+        memset(slots.journal + 120, 0, 32);
+        if ((change && RtxCommitSlots(root, &slots)) || clear_trial_markers()) goto done;
+    } else {
+        if (!unpin && slots.journal[19] && slots.journal[19] != slot) {
+            puts("HWRTXUP_SLOT_REFUSED unpin the existing retained pair first");
+            goto done;
+        }
+        if (slots.journal[19] != slot) {
+            slots.journal[19] = (uint8_t)slot;
+            if (RtxCommitSlots(root, &slots)) goto done;
+        }
+    }
+    result = 0;
+done:
+    free(loader);
+    if (disarm()) result = 7;
+    if (result) return result;
+    if (promote) {
+        const uint8_t* selected = slots.sets[slot - 1];
+        char kernel[65], initrd[65];
+        print_digest(BrookStickSetKernelSha(selected), kernel);
+        print_digest(BrookStickSetInitrdSha(selected), initrd);
+        printf("HWRTXUP_PROMOTED slot=%s restart_required=%d payload=%s kernel_sha256=%s initrd_sha256=%s\n",
+               set_name(slot), status.running_location != slot, BrookStickSetPayloadId(selected), kernel, initrd);
+    } else if (unpin) puts("HWRTXUP_UNPINNED");
+    else printf("HWRTXUP_PINNED slot=%s payload=%s\n", set_name(slot),
+                BrookStickSetPayloadId(slots.sets[slot - 1]));
+    return 0;
+}
+
 static int confirm_main(void) {
     BrookBootStickStatus status;
     if (gate_status(&status)) return 3;
@@ -102,9 +209,18 @@ static int confirm_main(void) {
         return 5;
     }
     int result = 0;
-    if (unlink(BROOK_BOOT_STICK_MOUNT "/TRIAL.RUN") && errno != ENOENT) result = 6;
-    if (unlink(BROOK_BOOT_STICK_MOUNT "/TRIAL.BIN") && errno != ENOENT) result = 6;
-    sync();
+    RtxSlots slots;
+    if (RtxReadSlots(BROOK_BOOT_STICK_MOUNT, &slots)) result = 6;
+    else if (slots.active >= 0 && !RtxConfirmed(&slots, BROOK_STICK_ROOT)) {
+        if (status.trial != BROOK_STICK_TRIAL_STARTED ||
+            !BrookStickSlotBound(slots.journal + 120, slots.sets[0])) result = 6;
+        else {
+            memset(slots.journal + 120, 0, 32);
+            RtxRemember(slots.journal, BROOK_STICK_ROOT, slots.sets[0]);
+            if (RtxCommitSlots(BROOK_BOOT_STICK_MOUNT, &slots)) result = 6;
+        }
+    }
+    if (!result && clear_trial_markers()) result = 6;
     if (disarm()) result = 7;
     if (result) printf("HWRTXUP_CONFIRM_FAILED code=%d\n", result);
     else printf("HWRTXUP_CONFIRMED trial=%s\n", trial_name(status.trial));
@@ -117,7 +233,7 @@ static int receive(const char* boot, const char* tx) {
         memcmp(header + 8, boot, 32) || memcmp(header + 40, tx, 32)) return 10;
     BrookBootStickStatus status;
     if (gate_status(&status)) return 11;
-    if (status.set != BROOK_STICK_ROOT && status.set != BROOK_STICK_PREV) return 12;
+    if (!BrookStickSlotValid(status.set)) return 12;
     char line[256];
     snprintf(line, sizeof(line), "{\"state\":\"ready\",\"running_set\":\"%s\",\"trial\":\"%s\",\"max_bytes\":%u}\n",
              set_name(status.set), trial_name(status.trial), RTX_TOTAL_MAX);
@@ -165,11 +281,10 @@ static int receive(const char* boot, const char* tx) {
     }
     RtxReceipt receipt;
     memset(&receipt, 0, sizeof(receipt));
-    if (gate_status(&status) || (status.running_location != BROOK_STICK_ROOT && status.running_location != BROOK_STICK_PREV)) {
+    if (gate_status(&status) || !BrookStickSlotValid(status.running_location)) {
         disarm(); result = 12; goto done;
     }
-    /* The running pair is the known-good one: PREV is rebuilt from it only
-     * when it is the root set; when it already is PREV/ it is kept. */
+    /* The gate attested the running pair before admitting writes. */
     result = RtxApply(BROOK_BOOT_STICK_MOUNT, &m, files, (int)status.running_location, &receipt);
     const int disarmed = disarm();
     int verified = 0;
@@ -182,7 +297,8 @@ static int receive(const char* boot, const char* tx) {
         fprintf(stderr, "HWRTXUP_INSTALL_FAILED code=%d step=%s disarm=%d verified=%d\n", result,
                 receipt.failed_step, disarmed, verified);
         snprintf(line, sizeof(line), "{\"state\":\"failed\",\"code\":%d,\"step\":\"%s\",\"verified\":%s,"
-                 "\"storage_modified\":true}\n", result ? result : 24, receipt.failed_step, verified ? "true" : "false");
+                 "\"storage_modified\":%s}\n", result ? result : 24, receipt.failed_step, verified ? "true" : "false",
+                 receipt.modified ? "true" : "false");
         (void)send_line(line);
         if (!result) result = 24;
         goto done;
@@ -284,10 +400,14 @@ int main(int argc, char** argv) {
     if (gate < 0) return 3;
     if (argc == 2 && !strcmp(argv[1], "--status")) return status_main();
     if (geteuid() != 0) return 3;
+    if (argc == 2 && !strcmp(argv[1], "--list")) return list_main();
     if (argc == 2 && !strcmp(argv[1], "--confirm")) return confirm_main();
+    if (argc == 2 && !strcmp(argv[1], "--unpin")) return slot_main(argv[1], NULL);
+    if (argc == 3 && (!strcmp(argv[1], "--pin") || !strcmp(argv[1], "--promote")))
+        return slot_main(argv[1], argv[2]);
     const int store = argc == 4 && !strcmp(argv[3], "--store");
     if ((argc != 3 && !store) || !hex32(argv[1]) || !hex32(argv[2])) {
-        fputs("usage: HWRTXUP.ELF --status | --confirm | BOOT_ID32 TRANSACTION_ID32 [--store]\n", stderr);
+        fputs("usage: HWRTXUP.ELF --status | --list | --confirm | --pin SLOT | --unpin | --promote SLOT | BOOT_ID32 TRANSACTION_ID32 [--store]\n", stderr);
         return 2;
     }
     const int lock = open("/tmp/hardware-update.lock", O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);

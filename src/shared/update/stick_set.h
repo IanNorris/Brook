@@ -56,7 +56,7 @@ static inline int BrookStickSetMatches(const uint8_t* r, const uint8_t* kernel, 
 /* Loader decision. trialPending: TRIAL.BIN exists (root set never booted).
  * trialRun: TRIAL.RUN exists (root set booted once and the host has not
  * confirmed it). Returns the order to try: 1 = root first, 2 = PREV first. */
-enum { BROOK_STICK_ROOT = 1, BROOK_STICK_PREV = 2 };
+enum { BROOK_STICK_ROOT = 1, BROOK_STICK_PREV = 2, BROOK_STICK_PREV2 = 3 };
 enum { BROOK_STICK_TRIAL_NONE = 0, BROOK_STICK_TRIAL_STARTED = 1,
        BROOK_STICK_TRIAL_UNCONFIRMED = 2, BROOK_STICK_TRIAL_MARK_FAILED = 3 };
 static inline int BrookStickFirstSet(int trialPending, int trialRun) {

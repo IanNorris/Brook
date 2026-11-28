@@ -130,7 +130,7 @@ struct BootStick
     uint32_t partitionNumber;    // GPT entry number (1-based)
     uint64_t firstLba, sectors;  // partition extent in 512-byte LBAs
     uint8_t  partitionGuid[16];  // GPT unique partition GUID (on-disk byte order)
-    uint32_t set;                // 0 legacy files, 1 root SET.BIN, 2 PREV/SET.BIN
+    uint32_t set;                // 0 legacy files, 1 root, 2 PREV, 3 PREV2
     uint32_t trial;              // BROOK_STICK_TRIAL_* (stick_set.h)
     uint8_t  kernelSha256[32];   // digest of the kernel file the loader verified
     uint8_t  initrdSha256[32];

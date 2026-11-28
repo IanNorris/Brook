@@ -8,5 +8,5 @@ namespace brook { namespace bootloader {
 // unconfirmed TRIAL.RUN selects PREV first. Fills the boot volume identity.
 // Returns false (no buffers) when neither set verifies.
 bool LoadStickSet(EFI_HANDLE image, EFI_BOOT_SERVICES* bs, uint8_t*& kernel, UINTN& kernelBytes,
-                  uint8_t*& initrd, UINTN& initrdBytes, BootStick& out);
+                  uint8_t*& initrd, UINTN& initrdBytes, BootStick& out, bool& managed);
 }}

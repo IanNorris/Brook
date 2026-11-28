@@ -741,7 +741,9 @@ def build_image(files_dir, files, image):
     """GPT disk with one FAT32 ESP labelled BROOK_RTX, for QEMU (or dd by hand)."""
     mib = 1 << 20
     total = sum(row['bytes'] for row in files.values()) + (files_dir / 'manifest.json').stat().st_size
-    esp_bytes = max(64 * mib, ((total * 5 // 4 + 64 * mib + 32 * mib - 1) // (32 * mib)) * (32 * mib))
+    # Three retained sets, one incoming staging copy and space to archive
+    # the confirmed root before replacing it. Round up for FAT metadata.
+    esp_bytes = max(64 * mib, ((total * 5 + 64 * mib + 32 * mib - 1) // (32 * mib)) * (32 * mib))
     image.parent.mkdir(parents=True, exist_ok=True)
     esp = image.with_suffix('.esp.tmp')
     with esp.open('xb') as f:

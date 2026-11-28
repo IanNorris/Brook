@@ -176,8 +176,11 @@ extern "C" EFI_STATUS EFIAPI EfiMain(EFI_HANDLE imageHandle, EFI_SYSTEM_TABLE* s
     brook::BootStick bootStick{};
     bool stickSet = false;
     if (!recoveryRequested && !updatePair && g_bootConfig.stickSets) {
+        bool managedStick = false;
         stickSet = updatePair = LoadStickSet(imageHandle, systemTable->BootServices,
-            kernelData, kernelFileSize, initrdData, initrdFileSize, bootStick);
+            kernelData, kernelFileSize, initrdData, initrdFileSize, bootStick, managedStick);
+        if (!stickSet && managedStick)
+            Halt(EFI_SECURITY_VIOLATION, u"No verified set in the boot stick slot journal");
         ConsoleSetQuiet(!g_bootConfig.debugText);
     }
     if (recoveryRequested) {

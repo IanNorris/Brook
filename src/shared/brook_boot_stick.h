@@ -35,7 +35,7 @@ typedef struct BrookBootStickStatus {
     uint32_t set;            /* loader: 0 legacy, 1 root, 2 PREV */
     uint32_t trial;          /* loader: BROOK_STICK_TRIAL_* */
     int32_t  last_refusal;   /* 0 or a BROOK_BOOT_STICK_REFUSED_* code */
-    uint32_t running_location; /* set of files == running pair at the last ARM: 1 root, 2 PREV */
+    uint32_t running_location; /* set of files == running pair at the last ARM: 1 root, 2 PREV, 3 PREV2 */
     uint8_t  partition_guid[16];
     uint8_t  kernel_sha256[32];
     uint8_t  initrd_sha256[32];
