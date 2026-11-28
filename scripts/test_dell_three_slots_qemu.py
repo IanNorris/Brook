@@ -102,7 +102,8 @@ def main():
         work = output / phase
         work.mkdir()
         selected = f'Brook update generation {generation} verified'
-        boot(disk, firmware, work, False, selected, 60, True, sata_snapshot=True)
+        boot(disk, firmware, work, False, 'BOOT: complete, entering shell/scheduler', 60, True,
+             sata_snapshot=True, intermediate_marker=selected, failure_marker='*** KERNEL PANIC ***')
         text = (work / 'serial.log').read_text(errors='replace')
         if phase == 'fallback-b' and not re.search(r'Brook guard fallback generation 42', text):
             raise RuntimeError('loader did not report the rollback')
