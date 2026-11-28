@@ -252,7 +252,9 @@ def main():
     p.add_argument('--session', required=True); p.add_argument('--pair', type=Path, required=True)
     p.add_argument('--output', type=Path, required=True); p.add_argument('--allow-dirty', action='store_true')
     p.add_argument('--boot-timeout-s', type=int, default=240)
-    p.add_argument('--three-slots',action='store_true',help='Require the three-slot receiver and provisioned ESP')
+    slots = p.add_mutually_exclusive_group()
+    slots.add_argument('--three-slots',action='store_true',help='Require the three-slot receiver and provisioned ESP')
+    slots.add_argument('--catalog',action='store_true',help='Require the migrated v3 Dell boot catalog')
     p.add_argument('--operator-key-file', type=Path, help='Host private key admitted by the new v3 image')
     p.add_argument('--profile-timeout-s', type=int, default=3600)
     profile = p.add_mutually_exclusive_group()
@@ -309,6 +311,17 @@ def main():
                    '--next-build-id', build_id]
     elif a.operator_key_file:
         p.error('--operator-key-file only applies to a v3 image')
+    slot_options = ['--three-slots'] if a.three_slots else []
+    if a.catalog:
+        if not next_v3 or session.get('auth_mode') != 'v3':
+            p.error('--catalog requires a checked v3 image and original v3 bridge session')
+        from boot_catalog_protocol import validate_dell_metadata
+        try:
+            metadata = validate_dell_metadata((manifest['payload_id'], manifest.get('tag') or '-',
+                                               manifest.get('commit') or '-', str(manifest.get('build_time', 0))))
+        except (KeyError, TypeError, ValueError) as error:
+            p.error(str(error))
+        slot_options = ['--catalog-metadata', *metadata]
     stage = None
     kernel_output = a.output
     if a.profile_plan or a.rollback_profile:
@@ -320,7 +333,7 @@ def main():
     cmd = [sys.executable, str(ROOT / 'scripts/hardware_update_device.py'), '--session', a.session, '--key-file', str(KEY),
            '--kernel', str(kernel), '--initrd', str(initrd), '--output', str(kernel_output), '--activate', '--restart',
            '--expected-payload-id', manifest['payload_id'], '--helper', 'system', '--boot-timeout-s', str(a.boot_timeout_s)]
-    code = subprocess.call(cmd + next_v3 + (['--three-slots'] if a.three_slots else []))
+    code = subprocess.call(cmd + next_v3 + slot_options)
     receipt_path = kernel_output / 'receipt.json'
     if stage:
         stage.save(kernel_receipt=str(receipt_path.resolve()),

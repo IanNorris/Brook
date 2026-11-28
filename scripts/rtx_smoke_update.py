@@ -231,6 +231,11 @@ class Run:
             os.chmod(temporary, 0o600)
             json.dump(self.receipt, stream, indent=2); stream.write('\n'); stream.flush(); os.fsync(stream.fileno())
         temporary.replace(self.output / 'receipt.json')
+        directory = os.open(self.output, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
 
     def job(self, session, argv, predicate=lambda r: r.get('state') == 'completed', timeout=120, name='job', uid=0):
         ident = uuid.uuid4().hex
@@ -386,6 +391,8 @@ class Run:
                 continue
             if caps.get('boot_id') and caps['boot_id'] != boot:
                 fresh = self.bridge.attach(data['host'], data['port'], auth_mode='v3', operator_key_file=operator_file)
+                if fresh['guest_boot_id'] != caps['boot_id']:
+                    raise RuntimeError('Boot changed between verification and attachment')
                 self.save(state='new_boot_attached', new_session=fresh['session'], new_guest_boot_id=fresh['guest_boot_id'],
                           new_build_id=fresh['guest'].get('build_id'), new_initrd_sha256=fresh['guest'].get('initrd_sha256'))
                 return fresh
@@ -554,27 +561,40 @@ class Run:
         self.save(after=after)
         job_updated = job.get('state') == 'completed' and job.get('exit', {}).get('code') == 0 and \
             f'HWRTXUP_UPDATED payload={payload_id} ' in stdout
+        from boot_catalog_protocol import Catalog, checked_catalog_boot, complete_job, is_id
+        catalog = Catalog(self, 'rtx')
+        match = re.search(r'^HWRTXUP_UPDATED (.*)$', stdout, re.MULTILINE)
+        update_fields = dict(re.findall(r'(\w+)=(\S+)', match[1])) if match else {}
+        catalog_slot = update_fields.get('catalog_slot')
+        catalog_reply = 'catalog_slot' in final
+        if catalog_slot is not None or catalog_reply:
+            job_updated = (job_updated and is_id(catalog_slot) and
+                           complete_job(job, session, boot, ident) and
+                           (final.get('state') != 'updated' or final.get('catalog_slot') == catalog_slot))
         if job_updated and final.get('state') != 'updated':
-            # The 'updated' line was lost (slow writes or a dropped stream), but
-            # the guest job finished its verified install. Accept it only when
-            # the stick now reports the new root payload with a pending trial.
-            recovered = after.get('root_payload') == payload_id and 'B' in (after.get('markers') or '') and \
-                after.get('exit') == 0
+            if catalog_slot:
+                inventory = catalog.inventory(session)
+                recovered = inventory['active'] == catalog_slot and any(
+                    slot['id'] == catalog_slot and slot['name'] == payload_id and
+                    slot['kernel_sha256'] == self.receipt['file_sha256']['KERNEL/BROOK.ELF'] and
+                    slot['initrd_sha256'] == self.receipt['file_sha256']['INITRD.IMG'] and
+                    slot['verified_order'] == 0 for slot in inventory['slots'])
+            else:
+                recovered = (after.get('root_payload') == payload_id and
+                             'B' in (after.get('markers') or '') and after.get('exit') == 0)
             self.save(receipt_recovered=recovered)
             if recovered:
-                match = re.search(r'HWRTXUP_UPDATED (.*)', stdout)
-                final = {'state': 'updated', 'recovered_from_job': True,
-                         **dict(re.findall(r'(\w+)=(\S+)', match[1] if match else ''))}
+                final = {'state': 'updated', 'recovered_from_job': True, **update_fields}
         ok = final.get('state') == 'updated' and job_updated
         if not ok:
             # 'refused' promises an unmodified stick: never claim it when the
             # job reports an install or the stick's root payload changed.
-            modified = final.get('storage_modified') or job_updated or \
+            modified = final.get('storage_modified') or job_updated or catalog_reply or catalog_slot or \
                 after.get('root_payload') != (self.receipt.get('before') or {}).get('root_payload') or \
                 job.get('state') != 'completed'
             self.save(state='needs_inspection' if modified else 'refused')
             return self.receipt
-        self.save(state='updated', update=final)
+        self.save(state='updated', update=final, **({'catalog_slot': catalog_slot} if catalog_slot else {}))
         if not restart:
             if data.get('guest_capabilities', {}).get('restart_prompt_api') == 1:
                 self.save(power=self.bridge.power(session, uuid.uuid4().hex, 'pending', reason='boot_update'))
@@ -584,14 +604,28 @@ class Run:
         observed = self.payload_id(new)
         stick = self.status(new)
         self.save(new_payload_id=observed, new_status=stick)
-        if observed != payload_id or stick.get('set') != 'root' or stick.get('trial') != 'started':
+        if catalog_slot:
+            page = catalog.first_page(new)
+            self.save(new_catalog_slot=page['running'])
+            matches_boot = checked_catalog_boot(fresh['guest'], page['running'], catalog_slot,
+                                                self.receipt['file_sha256']['KERNEL/BROOK.ELF'],
+                                                self.receipt['file_sha256']['INITRD.IMG'])
+        else:
+            matches_boot = stick.get('set') == 'root' and stick.get('trial') == 'started'
+        if observed != payload_id or not matches_boot:
             self.save(state='new_boot_unexpected')
             return self.receipt
         self.save(state='new_boot_verified')
         if confirm:
-            code, text = self.confirm(new)
-            self.save(confirm={'exit': code, 'stdout': text}, state='confirmed' if code == 0 else 'confirm_failed',
-                      confirmed_status=self.status(new))
+            if catalog_slot:
+                result = catalog.action(new, self.slot_session(new, mutate=True), 'verify')
+                if result['id'] != catalog_slot:
+                    raise RuntimeError('Verification reply names an unexpected catalog slot')
+                self.save(confirm=result, state='confirmed', confirmed_status=self.status(new))
+            else:
+                code, text = self.confirm(new)
+                self.save(confirm={'exit': code, 'stdout': text}, state='confirmed' if code == 0 else 'confirm_failed',
+                          confirmed_status=self.status(new))
         return self.receipt
 
 
@@ -700,7 +734,7 @@ def main():
                           'receipt': str(a.output / 'receipt.json')}, indent=2))
         sys.exit(1)
     print(json.dumps({k: receipt.get(k) for k in ('state', 'payload_id', 'update', 'new_session', 'new_payload_id',
-                                                  'new_status', 'confirm')}, indent=2))
+                                                  'new_status', 'confirm', 'catalog_slot', 'new_catalog_slot')}, indent=2))
     sys.exit(0 if receipt['state'] in ('updated', 'new_boot_verified', 'confirmed') else 1)
 
 

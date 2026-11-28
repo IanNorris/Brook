@@ -31,6 +31,7 @@ Writes only the new --output directory and --build-root. Run in nix-shell from
 a clean checkout. Never pass a private seed: --operators takes public keys.
 """
 import argparse
+import time
 import hashlib
 import json
 import os
@@ -684,6 +685,7 @@ def build(args):
     files = {name: {'bytes': (staged / name).stat().st_size, 'sha256': sha(staged / name)} for name in NAMES}
     manifest = {
         'format': FORMAT, 'commit': commit, 'dirty': dirty, 'payload_id': payload_id,
+        'build_time': int(time.time()), 'tag': args.payload_tag or '',
         'fat_label': FAT_LABEL, 'files': files,
         'kernel_options': KERNEL_FLAGS, 'loader_options': LOADER_FLAGS,
         'loader_config': config.decode(), 'init_rc': init_rc_bytes.decode(),

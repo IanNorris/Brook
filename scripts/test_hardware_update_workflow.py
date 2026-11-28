@@ -88,6 +88,47 @@ class Tests(unittest.TestCase):
         return UpdateRun(self.bridge,self.output,self.uploader,self.clock.time,self.clock.sleep).execute(
             'original',self.key,self.kernel,self.initrd,activate,restart,'candidate' if restart else None)
     def receipt(self):return json.loads((self.output/'receipt.json').read_text())
+    def test_catalog_activation_is_capability_gated_and_records_large_slot_id(self):
+        metadata = ('candidate', '-', 'a' * 40, '1731900000')
+        generation = 0xAB11001100110011
+        base_job = self.bridge.job
+        capability = 'HWUPDATE_CAPS slot_aware=1 three_slots=1 boot_catalog=1\n'
+
+        def catalog_job(session, ident, **options):
+            job = base_job(session, ident, **options)
+            if ident == self.bridge.cap_job:
+                job['stdout']['text'] = capability
+            elif job['state'] == 'completed':
+                job.update(session=session, operation_id=ident, guest_boot_id='a' * 32)
+                job['stdout'].update(eof=True, text=(
+                    f'HWUPDATE_ACTIVATED generation={generation} slot=0 transaction={ident} reboot_required=1\n'))
+            return job
+
+        def upload_catalog(host, port, key, boot, tx, kernel, initrd, activate):
+            self.assertTrue(activate)
+            self.bridge.activated = True
+            return {'state': 'activated', 'generation': generation, 'slot': 0}
+
+        run = UpdateRun(self.bridge, self.output, upload_catalog, self.clock.time, self.clock.sleep)
+        with patch('hardware_update_workflow.receiver_key'), patch.object(
+                self.bridge, 'load_session', return_value={
+                    'auth_mode': 'v3', 'guest_boot_id': 'a' * 32, 'host': '192.0.2.1', 'port': 1234}):
+            with patch.object(self.bridge, 'job', side_effect=catalog_job):
+                result = run.execute('original', self.key, self.kernel, self.initrd, activate=True,
+                                     helper='system', catalog_metadata=metadata)
+            self.assertEqual(result['catalog_slot'], 'ab11001100110011')
+            self.assertEqual(result['state'], 'activated')
+            self.assertIn(('run', 'original', self.bridge.tx,
+                           ['/boot/HWUPSYS.ELF', 'a' * 32, self.bridge.tx, '--require-catalog', *metadata]),
+                          self.bridge.calls)
+            self.bridge.calls.clear()
+            fallback = UpdateRun(self.bridge, self.root / 'old', upload_catalog, self.clock.time, self.clock.sleep)
+            with self.assertRaisesRegex(RuntimeError, 'lacks the Dell catalog receiver'):
+                fallback.execute('original', self.key, self.kernel, self.initrd, activate=True,
+                                 helper='system', catalog_metadata=metadata)
+            self.assertEqual([call[3] for call in self.bridge.calls if call[0] == 'run'],
+                             [['/boot/HWUPSYS.ELF', '--caps']])
+
     def test_prompt_rejection_stops_before_commit(self):
         self.bridge.blocked={'state':'rejected','prompt_state':'rejected','restart_pending':True}
         with self.assertRaisesRegex(RestartRejected,'remains pending'):
