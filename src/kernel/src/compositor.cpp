@@ -6189,7 +6189,7 @@ int64_t CompositorPresentNvGlass(uint64_t owner, uint64_t display, void* prime,
     g_nvGlassLeases.Reset(display);
     uint32_t expected=0, presented=0;
     int64_t failure=-95;
-    bool repair=false, unsupportedOutput=false;
+    bool repair=false, unsupportedOutput=false, keptOnRetry=false;
     const uint64_t epoch=__atomic_load_n(&g_compositorEpoch,__ATOMIC_ACQUIRE);
     for(uint32_t i=0;i<layout.count;++i) {
         if(!layout.enabled(i))continue;
@@ -6206,7 +6206,7 @@ int64_t CompositorPresentNvGlass(uint64_t owner, uint64_t display, void* prime,
         }
         const int64_t result=NvGlassPresent(head,prime,width,height,stride,layout.rect(i),epoch);
         if(!result) {
-            if(!lease.Acquire(owner,ApicTickCount(),COMPOSITOR_PRESENT_LEASE_MS))return -75;
+            if(!g_nvGlassLeases.Presented(head,owner,ApicTickCount()))return -75;
             presented|=1u<<head;
             if(head==0)g_nvGlassPrimaryPresented=true;
         } else if(result==-5) {
@@ -6218,6 +6218,8 @@ int64_t CompositorPresentNvGlass(uint64_t owner, uint64_t display, void* prime,
             break;
         } else if(result==-11 || result==-116) {
             failure=result;
+            if(result==-11 && !g_scanoutNeedsRepair)
+                keptOnRetry|=g_nvGlassLeases.KeepOnRetry(head,owner,ApicTickCount());
         } else {
             repair|=lease.Release(owner);
             if(failure==-95)failure=result;
@@ -6236,6 +6238,15 @@ int64_t CompositorPresentNvGlass(uint64_t owner, uint64_t display, void* prime,
         g_leasedFramePrivacy={};
     } else if(!expected || unsupportedOutput || (active&expected)!=expected) {
         repair|=g_presentLease.Release(owner);
+    } else if(keptOnRetry && g_scanoutContainsLeasedFrame && g_leasedFrameDisplay==display) {
+        // Extend the existing frame's hold only as far as every head's lease.
+        // Keep its original epoch, time and capture privacy metadata.
+        uint64_t holdUntil=~uint64_t{0};
+        for(uint32_t head=0;head<NvGlassHeads;++head)
+            if((expected&(1u<<head)) && g_nvGlassLeases.heads[head].deadline<holdUntil)
+                holdUntil=g_nvGlassLeases.heads[head].deadline;
+        if(holdUntil>tick && holdUntil>g_presentLease.deadline)
+            (void)g_presentLease.Renew(owner,tick,holdUntil-tick);
     }
     if(repair) {
         g_scanoutNeedsRepair=true;

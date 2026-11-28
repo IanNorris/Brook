@@ -251,6 +251,7 @@ static void renderer_exit_for_restart(const char *cause,long detail){
  * BROOK_GPU_PRESENT_CAP_SCANOUT; BROOK_RENDER_SCANOUT_IMAGES=0|3|4 overrides. */
 static unsigned g_scanoutImages;
 static const char *g_failStage="none";
+static const char kNvPresentStage[]="nv_present";
 #define DESKTOP_OVERLAY_ONLY_NS 250000000ull
 static uint64_t g_lastOverlayOnlyNs,g_overlayOnlySkips,g_overlayBandsKept;
 /* Per presented frame timeline (CLOCK_MONOTONIC us; on the Dell the same TSC
@@ -1669,21 +1670,23 @@ static int render_frame(int drm,struct RenderContext *ctx,uint32_t *visible,uint
             goto done;
         }
         timing[4]=monotonic_ns();
-        stage="nv_present";
+        stage=kNvPresentStage;
         presentStartNs=timing[4];
         const struct BrookGpuNvPresent request={identity.display,ctx->output,width,height,width*4u};
-        const uint64_t retryDeadline=presentStartNs+17000000ull;
+        unsigned presentDelayUs=1000;
         int presentError=0;
         for(;;){
             if(!syscall(BROOK_SYS_GPU_HANDOFF_CTL,BROOK_GPU_HANDOFF_NV_PRESENT,&request,0,0,0,0)){
                 presentError=0;break;
             }
             presentError=errno;
-            if(presentError!=EAGAIN || monotonic_ns()>=retryDeadline)break;
+            const uint64_t now=monotonic_ns();
+            if(presentError!=EAGAIN || !now || now<presentStartNs || now-presentStartNs>=100000000ull)break;
             ++g_nvTiming.retries;
             // The output BO is already complete. Retry the handoff without
-            // repeating scene capture, the quad render or the output copy.
-            usleep(1000);
+            // repeating GPU work. Bound the lifetime of this captured scene.
+            usleep(presentDelayUs);
+            if(presentDelayUs<16000)presentDelayUs*=2;
         }
         if(!g_nvTiming.frames)g_nvTiming.firstNs=timing[0];
         const struct BrookVkQuadCpuTiming cpu=brook_vk_quad_pass_cpu_timing(ctx->quad);
@@ -2725,6 +2728,7 @@ int main(int argc,char **argv){
     }
     struct RenderContext ctx;context_init(&ctx);
     unsigned frames=0,failures=0,gaps=0,retries=0;uint64_t previous=0,maxInterval=0,failureStart=0;
+    unsigned nvPresentDelayUs=0,nvPresentDefers=0;
     int nvFailed=0;
     while(!limit || frames<limit){
         const uint64_t clientPresented=direct_scanout_poll();
@@ -2743,6 +2747,10 @@ int main(int argc,char **argv){
         }
         if(!rendered){
             ++frames;failures=0;failureStart=0;
+            if(nvPresentDelayUs){
+                fprintf(stderr,"DESKTOP_NV_GLASS_PRESENT_RESUMED defers=%u\n",nvPresentDefers);
+                nvPresentDelayUs=nvPresentDefers=0;
+            }
             uint64_t interval=previous && presented>=previous?(presented-previous)/1000000ull:0;
             if(interval>maxInterval)maxInterval=interval;
             if(interval>250)++gaps;
@@ -2756,6 +2764,16 @@ int main(int argc,char **argv){
         }
         else {
             const int failure=errno;uint64_t now=monotonic_ns();++retries;
+            const unsigned delay=desktop_nv_present_retry_delay_us(
+                failure,g_nvGlass && g_failStage==kNvPresentStage,!limit,nvPresentDelayUs);
+            if(delay){
+                if(!nvPresentDelayUs)
+                    fprintf(stderr,"DESKTOP_NV_GLASS_PRESENT_BACKPRESSURE errno=%d stage=%s\n",failure,g_failStage);
+                ++nvPresentDefers;
+                nvPresentDelayUs=delay;
+                usleep(delay);
+                continue;
+            }
             if(++failures==1){failureStart=now;fprintf(stderr,"DESKTOP_RENDERER_RETRY errno=%d stage=%s\n",failure,g_failStage);}
             else if(failures%100==0)fprintf(stderr,"DESKTOP_RENDERER_RETRY errno=%d stage=%s\n",failure,g_failStage);
             if(g_nvGlass && (failure==ENOTSUP || failure==ENODEV || failure==EIO ||

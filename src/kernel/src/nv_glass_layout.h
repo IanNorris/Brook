@@ -31,7 +31,22 @@ inline bool NvGlassFrameCrop(uint32_t width,uint32_t height,uint32_t pitch,
 // its own lease until it presents again or expires. Other heads can progress.
 struct NvGlassLeases {
     CompositorPresentLease heads[NvGlassHeads]{};
+    uint64_t presentedAt[NvGlassHeads]{};
     uint64_t layout=0;
+
+    bool Presented(uint32_t head,uint64_t owner,uint64_t now) {
+        if(!heads[head].Acquire(owner,now,COMPOSITOR_PRESENT_LEASE_MS))return false;
+        presentedAt[head]=now;
+        return true;
+    }
+    bool KeepOnRetry(uint32_t head,uint64_t owner,uint64_t now) {
+        const uint64_t last=presentedAt[head];
+        if(now<last || now-last>=COMPOSITOR_PRESENT_LEASE_STALL_MS)return false;
+        uint64_t keep=COMPOSITOR_PRESENT_LEASE_STALL_MS-(now-last);
+        if(keep>COMPOSITOR_PRESENT_LEASE_MS)keep=COMPOSITOR_PRESENT_LEASE_MS;
+        if(now>~uint64_t{0}-keep || heads[head].deadline>=now+keep)return false;
+        return heads[head].Renew(owner,now,keep);
+    }
 
     uint32_t ActiveMask(uint64_t generation,uint64_t now,uint64_t owner=0) const {
         uint32_t mask=0;

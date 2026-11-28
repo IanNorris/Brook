@@ -421,6 +421,18 @@ static void TestGlassLayoutAndLease(){
     assert(leases.ActiveMask(11,650)==0 && leases.Reset(11));
     assert(leases.heads[0].Acquire(1,700,500));
     assert(leases.Release(1) && leases.ActiveMask(11,700)==0);
+
+    assert(!leases.KeepOnRetry(0,1,1000));  // retry alone cannot grant a lease
+    assert(leases.Presented(0,1,1000)&&leases.Presented(1,1,1000));
+    assert(!leases.KeepOnRetry(0,2,1300));
+    for(uint64_t now=1300;now<=2500;now+=300) {
+        assert(leases.KeepOnRetry(0,1,now));
+        assert(leases.ActiveMask(11,now,1)==(now<1500?3u:1u));
+    }
+    assert(leases.heads[0].deadline==3000&&!leases.KeepOnRetry(0,1,2800));
+    assert(!leases.KeepOnRetry(0,1,3000)&&leases.Expire(3000));
+    assert(leases.Presented(1,1,3050)&&leases.Reset(12));
+    assert(!leases.KeepOnRetry(1,1,3060));
 }
 int main(){
     TestGlassLayoutAndLease();

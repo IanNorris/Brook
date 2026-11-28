@@ -9,6 +9,14 @@ struct DesktopRetry { uint64_t unsupportedSince; };
 static inline unsigned desktop_sync_retry_delay_us(int error){
     return error==ENOTSUP || error==EBUSY || error==E2BIG?50000u:10000u;
 }
+
+/* A busy Glass handoff is a dropped frame, separate from preparation
+ * failures. Only watch mode waits for it indefinitely. */
+static inline unsigned desktop_nv_present_retry_delay_us(int error,int handoff,int watch,unsigned previous){
+    if(error!=EAGAIN || !handoff || !watch)return 0;
+    if(!previous)return 16000u;
+    return previous>=64000u?128000u:previous*2u;
+}
 static inline void desktop_retry_failure(struct DesktopRetry *retry,int error,unsigned active,uint64_t now){
     /* E2BIG: a layer the kernel will not export at all (a corrupt size;
      * oversized copies degrade by dropping layers instead). Like ENOTSUP,

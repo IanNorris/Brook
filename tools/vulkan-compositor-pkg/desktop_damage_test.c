@@ -102,6 +102,18 @@ int main(void){
     assert(desktop_sync_retry_delay_us(EBUSY)==50000);
     assert(desktop_sync_retry_delay_us(EAGAIN)==10000);
     assert(desktop_sync_retry_delay_us(ESTALE)==10000);
+    assert(!desktop_nv_present_retry_delay_us(EAGAIN,0,1,0));
+    assert(!desktop_nv_present_retry_delay_us(EAGAIN,1,0,0));
+    assert(!desktop_nv_present_retry_delay_us(EIO,1,1,16000));
+    assert(!desktop_nv_present_retry_delay_us(ENODEV,1,1,16000));
+    assert(!desktop_nv_present_retry_delay_us(ENOTSUP,1,1,16000));
+    unsigned nvDelay=0;
+    const unsigned nvDelays[]={16000,32000,64000,128000,128000};
+    for(unsigned i=0;i<sizeof(nvDelays)/sizeof(nvDelays[0]);++i){
+        nvDelay=desktop_nv_present_retry_delay_us(EAGAIN,1,1,nvDelay);
+        assert(nvDelay==nvDelays[i]);
+    }
+    assert(desktop_nv_present_retry_delay_us(EAGAIN,1,1,0)==16000);
     struct DesktopDamageState state={0};struct DesktopDamageSet first={0};
     desktop_damage_add(&first,(struct DesktopDamageRect){-5,10,20,30},100,80);
     desktop_damage_add(&first,(struct DesktopDamageRect){0,70,100,80},100,80);

@@ -182,6 +182,16 @@ struct NV_CHANNEL_GROUP_ALLOCATION_PARAMETERS {
 };
 static_assert(sizeof(NV_CHANNEL_GROUP_ALLOCATION_PARAMETERS) == 20, "");
 
+// OpenRM 570.144 ctrla06c.h. Each policy applies only to its target TSG.
+constexpr NvU32 NVA06C_CTRL_CMD_GPFIFO_SCHEDULE = 0xa06c0101;
+constexpr NvU32 NVA06C_CTRL_CMD_SET_TIMESLICE = 0xa06c0103;
+constexpr NvU32 NVA06C_CTRL_CMD_SET_INTERLEAVE_LEVEL = 0xa06c0107;
+constexpr NvU32 NVA06C_CTRL_INTERLEAVE_LEVEL_HIGH = 2;
+struct NVA06C_CTRL_TIMESLICE_PARAMS { alignas(8) NvU64 timesliceUs; };
+struct NVA06C_CTRL_INTERLEAVE_LEVEL_PARAMS { NvU32 tsgInterleaveLevel; };
+static_assert(sizeof(NVA06C_CTRL_TIMESLICE_PARAMS) == 8 &&
+              sizeof(NVA06C_CTRL_INTERLEAVE_LEVEL_PARAMS) == 4, "");
+
 constexpr NvU32 NVA06F_CTRL_CMD_GPFIFO_SCHEDULE = 0xa06f0103;
 constexpr NvU32 NVA06F_CTRL_CMD_BIND            = 0xa06f0104;
 struct NVA06F_CTRL_BIND_PARAMS { NvU32 engineType; };

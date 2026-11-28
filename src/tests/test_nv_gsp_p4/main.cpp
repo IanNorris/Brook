@@ -33,6 +33,105 @@ using brook::NvCeJob; using brook::NvCeRect;
 using namespace brook::nvgsp;
 using synth_fw::Bytes;
 
+static void TestGlassPriorityGroup()
+{
+    namespace rm = rm570;
+    constexpr uint32_t client = 0x10000, device = client + grh::kDevice;
+    constexpr uint32_t channel = client + 0x100, group = channel + 6, vas = client + grh::kVaspace;
+    struct Bus {} bus;
+    struct Vram { void wr32(uint64_t, uint32_t value) { assert(value == 0); } } vram;
+    struct Api {
+        struct Call { uint32_t target, op, value, bytes; };
+        std::vector<Call> calls;
+        uint32_t reject = 0, status = 0, rpc_result = 0;
+        QStatus q = QStatus::Ok;
+        bool timeout = false, fail_free = false, header_reject = false;
+        bool Alloc(uint32_t base, uint32_t parent, uint32_t handle, uint32_t cls, void* p, uint32_t size) {
+            assert(base == client);
+            if (cls == rm::KEPLER_CHANNEL_GROUP_A) {
+                const auto* args = static_cast<rm::NV_CHANNEL_GROUP_ALLOCATION_PARAMETERS*>(p);
+                assert(parent == device && handle == group && size == sizeof(*args));
+                assert(args->hVASpace == vas && args->engineType == rm::gr::RM_ENGINE_TYPE_GR0);
+            } else {
+                const auto* args = static_cast<rm::NV_CHANNEL_ALLOC_PARAMS*>(p);
+                assert(cls == rm::TURING_CHANNEL_GPFIFO_A && handle == channel && size == sizeof(*args));
+                assert(args->hVASpace == (parent == group ? 0 : vas) && args->gpFifoOffset == 0x2000);
+            }
+            calls.push_back({parent, cls, handle, size});
+            return true;
+        }
+        bool Control(uint32_t base, uint32_t target, uint32_t cmd, void* p, uint32_t size) {
+            assert(base == client);
+            uint64_t value = 0;
+            assert(size == 4 || size == 8);
+            std::memcpy(&value, p, size);
+            calls.push_back({target, cmd, uint32_t(value), size});
+            if (cmd != reject) return true;
+            q = timeout ? QStatus::Timeout : header_reject ? QStatus::RpcError : QStatus::Ok;
+            status = (timeout || header_reject) ? 0 : 0x56; // NV_ERR_NOT_SUPPORTED
+            rpc_result = header_reject ? 0x56 : 0;
+            return false;
+        }
+        bool Free(uint32_t base, uint32_t parent, uint32_t object) {
+            assert(base == client);
+            calls.push_back({parent, 0, object, 0});
+            q = QStatus::Ok;
+            return !fail_free;
+        }
+    };
+    ChipOps chip{};
+    auto run = [&](Api& api, GrScope& s, GrPriorityReply* reply) {
+        GrResult result;
+        VramArena arena{0x1000, 0x10000, 0x1000};
+        GrCtx ctx{bus, api, vram, chip, arena, result};
+        s.base = client;
+        s.h_chan = channel;
+        s.h_vas = vas;
+        s.gpfifo_va = 0x2000;
+        return ctx.ChannelInVas(s, {}, 0x1000, reply);
+    };
+    {
+        Api api; GrScope s;
+        assert(run(api, s, nullptr) && s.nlive == 1 && api.calls.size() == 1);
+        assert(api.calls[0].target == device && s.h_priority_group == 0);
+    }
+    {
+        Api api; GrScope s; GrPriorityReply reply;
+        assert(run(api, s, &reply) && s.nlive == 2 && s.h_priority_group == group && !reply.stage);
+        assert(s.parent[0] == device && s.parent[1] == group && api.calls.size() == 5);
+        const auto& bind = api.calls[2];
+        assert(bind.target == channel && bind.op == rm::NVA06F_CTRL_CMD_BIND && bind.value == rm::gr::RM_ENGINE_TYPE_GR0);
+        const auto& high = api.calls[3];
+        assert(high.target == group && high.op == rm::NVA06C_CTRL_CMD_SET_INTERLEAVE_LEVEL && high.value == 2 && high.bytes == 4);
+        const auto& slice = api.calls[4];
+        assert(slice.target == group && slice.op == rm::NVA06C_CTRL_CMD_SET_TIMESLICE &&
+               slice.value == kGlassTimesliceUs && slice.bytes == 8);
+    }
+    for (bool header : {false, true}) {
+        Api api; GrScope s; GrPriorityReply reply;
+        api.reject = rm::NVA06C_CTRL_CMD_SET_TIMESLICE;
+        api.header_reject = header;
+        assert(run(api, s, &reply) && reply.Rejected() && s.nlive == 1 && !s.h_priority_group);
+        assert(std::strcmp(reply.stage, "set timeslice") == 0 && api.calls.size() == 8);
+        assert(!api.calls[5].op && api.calls[5].target == group && api.calls[5].value == channel);
+        assert(!api.calls[6].op && api.calls[6].target == device && api.calls[6].value == group);
+        assert(api.calls[7].target == device && api.calls[7].op == rm::TURING_CHANNEL_GPFIFO_A);
+    }
+    {
+        Api api; GrScope s; GrPriorityReply reply;
+        api.reject = rm::NVA06C_CTRL_CMD_SET_INTERLEAVE_LEVEL;
+        api.timeout = true;
+        assert(!run(api, s, &reply) && !reply.Rejected() && reply.q == QStatus::Timeout);
+        assert(api.calls.size() == 4 && s.nlive == 2); // live caller must close or quarantine
+    }
+    {
+        Api api; GrScope s; GrPriorityReply reply;
+        api.reject = rm::NVA06C_CTRL_CMD_SET_INTERLEAVE_LEVEL;
+        api.fail_free = true;
+        assert(!run(api, s, &reply) && s.priority_cleanup_failed && api.calls.size() == 6);
+    }
+}
+
 static Span S(const Bytes& b) { return Span{b.data(), b.size()}; }
 static bool Load(const std::string& path, Bytes* out) {
     std::ifstream f(path, std::ios::binary);
@@ -297,6 +396,7 @@ static void CheckPayloads(const fake_gpu::FakeRm& rm) {
 }
 
 int main(int argc, char** argv) {
+    TestGlassPriorityGroup();
     const char* record = nullptr;
     uint32_t record_vga = 0x1;
     for (int i = 1; i < argc; ++i) {

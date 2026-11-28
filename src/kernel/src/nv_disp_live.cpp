@@ -251,6 +251,7 @@ struct NvPresenterState{
     // it gave back to the CPU, and the read-back check of sampled pixels.
     uint64_t ceFrames=0,ceBytes=0,ceCpuFrames=0;uint32_t ceVerified=0,ceMismatch=0;
     uint64_t glassFrames=0,glassBytes=0;
+    uint64_t glassAuxBusy=0,glassCeBusy=0,glassSlotBusy=0;
     uint64_t lastSlotTrace=0;uint32_t slotWriteFrame[3]{};
     // A kicked copy (shadow -> px[ceBb]) not yet flipped; its rectangles for a CPU fallback.
     bool ceInflight=false,shadowContig=false;int8_t ceBb=-1;uint32_t ceTicket=0,ceN=0;NvCeRect ceRects[100]{};
@@ -822,6 +823,14 @@ void PresenterStats(bool reset){
             ce.raw(",\"glass_quarantined\":");ce.dec(g_glassUncertainHead==o?1:0);
             ce.raw("}\n");DebugChannelSend(ce.t);
         }
+        {   // lifetime counters, including lock misses outside nv-aux
+            nvdisp::NvDisplayDriver<LiveBackend>::Line retry;
+            retry.raw("{\"nv_display\":\"stats_glass_retry\",\"output\":");retry.dec(o);
+            retry.raw(",\"aux_busy\":");retry.dec(__atomic_load_n(&p.glassAuxBusy,__ATOMIC_RELAXED));
+            retry.raw(",\"ce_busy\":");retry.dec(p.glassCeBusy);
+            retry.raw(",\"slot_busy\":");retry.dec(p.glassSlotBusy);
+            retry.raw("}\n");DebugChannelSend(retry.t);
+        }
         if(o==0){
             nvdisp::NvDisplayDriver<LiveBackend>::Line zc;const NvLayerStats ls=NvLayerStatsGet();
             zc.raw("{\"nv_display\":\"stats_direct\",\"direct_frames\":");zc.dec(p.directFrames);zc.raw(",\"layer_ce\":");zc.dec(p.layerCeFrames);
@@ -949,7 +958,10 @@ int64_t NvGlassPresent(uint32_t head,void* prime,uint32_t width,uint32_t height,
        video>~uint64_t{0}-crop.offset)return -22;
 
     SpinLock* lock=NvAuxSharedLock();
-    if(!SpinLockTryAcquire(lock))return -11;
+    if(!SpinLockTryAcquire(lock)){
+        __atomic_add_fetch(&g_presenter[head].glassAuxBusy,uint64_t{1},__ATOMIC_RELAXED);
+        return -11;
+    }
     const int64_t result=[&]() -> int64_t {
         auto& p=g_presenter[head];
         auto& f=g_driver.f[head];
@@ -960,10 +972,10 @@ int64_t NvGlassPresent(uint32_t head,void* prime,uint32_t width,uint32_t height,
         g_driver.Tick();
         if(!g_driver.Live(head))return -95;
         // The legacy head-0 presenter shares this CE channel.
-        if(g_presenter[0].ceInflight && !CeFinishLocked(kCeWaitUs))return -11;
+        if(g_presenter[0].ceInflight && !CeFinishLocked(kCeWaitUs)){++p.glassCeBusy;return -11;}
         if(!NvGlassReadyLocked(head))return -95;
         const int8_t bb=f.Back();
-        if(bb<0)return -11;
+        if(bb<0){++p.glassSlotBusy;return -11;}
         NvCeJob job{};
         job.width=rect.w;job.height=rect.h;
         job.dst_vram=p.vram[bb];job.dst_pitch=p.pitchPx*4;

@@ -89,6 +89,8 @@ struct GrScope {
     uint32_t base = 0, chid = 0;
     bool external = false, priv = true;
     uint32_t h_vas = 0, h_chan = 0, h_3d = 0;   // RM handles (scrubber uses RM's fixed ones)
+    uint32_t h_priority_group = 0;
+    bool priority_cleanup_failed = false;
     uint32_t live[8] = {}, parent[8] = {}, nlive = 0;
     bool unset_pd = false;
     uint64_t root = 0, inst = 0, userd = 0;
@@ -99,6 +101,14 @@ struct GrScope {
     uint32_t promoted = 0, pt_pages = 0;
     uint64_t gpfifo_va = 0;   // 0: the channel never submits (golden, scrubber)
     uint32_t token = 0;
+};
+
+inline constexpr uint64_t kGlassTimesliceUs = 2000;
+struct GrPriorityReply {
+    const char* stage = nullptr;
+    uint32_t status = 0, rpc = 0;
+    QStatus q = QStatus::Ok;
+    bool Rejected() const { return (q == QStatus::Ok && status != 0) || (q == QStatus::RpcError && rpc != 0); }
 };
 
 struct GrResult {
@@ -261,9 +271,46 @@ struct GrCtx {
             return fail("SET_PAGE_DIRECTORY");
         return true;
     }
+    // An explicit single-channel TSG leaves the ordinary NVK allocation
+    // route unchanged. Keep this group off the runlist until the first EXEC.
+    bool PriorityChannel(GrScope& s, rm570::NV_CHANNEL_ALLOC_PARAMS a, GrPriorityReply& reply) {
+        namespace rm = rm570;
+        const uint32_t device = s.base + grh::kDevice, group = s.h_chan + 6;
+        auto reject = [&](const char* stage) {
+            reply = {stage, api.status, api.rpc_result, api.q};
+            return false;
+        };
+        auto allocate = [&](uint32_t parent, uint32_t handle, uint32_t cls, void* params,
+                            uint32_t bytes, const char* stage) {
+            if (api.Alloc(s.base, parent, handle, cls, params, bytes)) return track(s, handle, parent);
+            reject(stage);
+            // A transport failure does not prove RM left the handle unused.
+            // Track that attempted allocation for checked close/quarantine.
+            if (!reply.Rejected()) (void)track(s, handle, parent);
+            return false;
+        };
+        rm::NV_CHANNEL_GROUP_ALLOCATION_PARAMETERS g = {};
+        g.hVASpace = s.h_vas;
+        g.engineType = rm::gr::RM_ENGINE_TYPE_GR0;
+        if (!allocate(device, group, rm::KEPLER_CHANNEL_GROUP_A, &g, sizeof(g), "group allocation")) return false;
+        a.hVASpace = 0; // inherited from the TSG
+        if (!allocate(group, s.h_chan, rm::TURING_CHANNEL_GPFIFO_A, &a, sizeof(a), "group channel allocation")) return false;
+        rm::NVA06F_CTRL_BIND_PARAMS bind = {rm::gr::RM_ENGINE_TYPE_GR0};
+        if (!api.Control(s.base, s.h_chan, rm::NVA06F_CTRL_CMD_BIND, &bind, sizeof(bind)))
+            return reject("group channel bind");
+        rm::NVA06C_CTRL_INTERLEAVE_LEVEL_PARAMS high = {rm::NVA06C_CTRL_INTERLEAVE_LEVEL_HIGH};
+        if (!api.Control(s.base, group, rm::NVA06C_CTRL_CMD_SET_INTERLEAVE_LEVEL, &high, sizeof(high)))
+            return reject("set interleave");
+        rm::NVA06C_CTRL_TIMESLICE_PARAMS slice = {kGlassTimesliceUs};
+        if (!api.Control(s.base, group, rm::NVA06C_CTRL_CMD_SET_TIMESLICE, &slice, sizeof(slice)))
+            return reject("set timeslice");
+        s.h_priority_group = group;
+        return true;
+    }
+
     // A GR0 channel in an existing VAS (s.base/h_vas/root from the VAS scope; s.h_chan, s.chid,
     // s.gpfifo_va set by the caller). Objects allocated here are freed by Close(s).
-    bool ChannelInVas(GrScope& s, const M2Sys& mthdbuf, uint32_t mthdbuf_size) {
+    bool ChannelInVas(GrScope& s, const M2Sys& mthdbuf, uint32_t mthdbuf_size, GrPriorityReply* priority = nullptr) {
         namespace rm = rm570;
         if (!arena.alloc(0x1000, 0x1000, &s.inst) || !arena.alloc(0x1000, 0x1000, &s.userd)) return fail("VRAM arena");
         zero(s.inst, 0x1000); zero(s.userd, 0x1000);
@@ -287,6 +334,20 @@ struct GrCtx {
         }
         a.internalFlags = (s.priv ? rm::KERNELCHANNEL_PRIVILEGE_ADMIN : 0) | (rm::KERNELCHANNEL_ERROR_NOTIFIER_NONE << 2) |
                           (rm::KERNELCHANNEL_ERROR_NOTIFIER_NONE << 4);
+        if (priority) {
+            if (PriorityChannel(s, a, *priority)) return true;
+            if (!priority->Rejected()) return fail(priority->stage ? priority->stage : "TSG setup");
+            if (!CloseChecked(s)) {
+                s.priority_cleanup_failed = true;
+                return false;
+            }
+            // The unscheduled grouped channel was freed. Restore clean
+            // channel storage before retrying with the device as parent.
+            zero(s.inst, 0x1000);
+            zero(s.userd, 0x1000);
+            if (g_grMthdbufVram) zero(a.mthdbufMem.base, (uint64_t(mthdbuf_size) + 0xfff) & ~0xfffull);
+            else if (mthdbuf.cpu) __builtin_memset(mthdbuf.cpu, 0, mthdbuf_size);
+        }
         return alloc(s, s.base + grh::kDevice, s.h_chan, rm::TURING_CHANNEL_GPFIFO_A, &a, sizeof(a), "RM_ALLOC GR channel");
     }
     // PROMOTE_CTX (nouveau r535_gr_promote_ctx). golden: allocate every buffer (globals kept in bufs).

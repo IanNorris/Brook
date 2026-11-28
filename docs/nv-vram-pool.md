@@ -94,3 +94,47 @@ Repeat the exact stock-ICD, no-blur trial with both heads. Capture
 plus per-head present counters before BG3 and at the menu. Measure presents/s
 only after both heads continue flipping. The retry should report the same
 general VRAM capacity of 7,221 MiB.
+
+### Glass under BG3 load
+
+The latch repair kept both heads up on hardware. Glass later abandoned its
+renderer after repeated `nv_present` EAGAINs. This return can occur after
+the Vulkan fence completes, while the presenter waits for the shared nv-aux
+lock, the previous copy, or an available scanout slot. It does not identify
+the upstream bottleneck by itself. The retry build reports `stats_glass_retry`
+with per-head `aux_busy`, `ce_busy` and `slot_busy` counts.
+
+Glass retries the already rendered image with backoff, then drops that
+attempt and continues watching the desktop if the handoff is still busy.
+A recent complete frame can retain its per-head lease for up to two seconds
+after the last successful present, while the renderer is still retrying.
+A lease that has expired or been released can only be reacquired with a
+successful present. Hard errors and unverified copy completion still use the
+existing fallback and quarantine paths.
+
+`0x709ff4` is a dword access 0x9ff4 bytes into the movable PRAMIN BAR0 window.
+The selected window base determines the backing VRAM address. Brook uses
+PRAMIN for GPU page tables and context structures, including render-driver
+operations that hold nv-aux. A single slow sample with no operation label
+cannot distinguish those accesses or prove that the delay came from a game
+job. The new log labels slow reads recorded under the render driver's lock.
+[TU104 PRAMIN definition](https://github.com/NVIDIA/open-gpu-doc/blob/master/manuals/turing/tu104/dev_ram.ref.txt)
+
+The optional `--nv-glass-priority` trial flag requests one explicit GR
+timeslice group per authenticated Glass channel, HIGH interleave, and a
+2,000 µs slice. If RM refuses setup and the unscheduled objects can be freed,
+Glass opens the ordinary channel. If RM cannot attest cleanup, Brook keeps
+the affected resources out of reuse. The trial keeps the existing global
+runlist policy and graphics/compute preemption mode. An accepted RM request
+does not guarantee that a long game dispatch can be preempted mid-job.
+[NVIDIA RM group controls](https://github.com/NVIDIA/open-gpu-kernel-modules/blob/570.144/src/common/sdk/nvidia/inc/ctrl/ctrla06c.h)
+
+Use `--nv-glass-priority` with the existing stock-NVK, no-blur trial flags.
+Save the `Glass priority` and channel scheduling lines at boot, the
+`DESKTOP_NV_GLASS_PRESENT_BACKPRESSURE` and `DESKTOP_NV_GLASS_PRESENT_RESUMED`
+lines, `nv-disp driver desktop stats` before and after the load, and
+`nv-gsp vm heap` at the menu. Check that Glass remains attached, both heads'
+Glass present counters advance, and actual windows appear in captures.
+For a matched scheduling control, rebuild with only
+`--nv-glass-priority` omitted. Compare the retry counters, GPU fence time,
+and BG3 presents/s in the same scene.

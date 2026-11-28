@@ -37,6 +37,7 @@
 #include "nv_gsp/nv_vram_layout.h"
 #include "nv_gsp/nak_m4_kernel.h"
 #include "nv_disp_live.h"
+#include "desktop_capture_access.h"
 #include "stall_watch.h"
 #include "nv_drm.h"
 #include "nv_drm_slots.h"
@@ -90,13 +91,18 @@ struct Out {
 uint64_t NowUs() { return TscClockAvailable() ? TscClockReadNs() / 1000 : ApicTickCount() * 1000; }
 // Slow BAR0/PRAMIN reads through Bar0Bus (26 Nov GR idle fault: a host read that stalls ~1 s
 // while GR is power-gated). Every read over 1 ms is kept (offset, duration); the drainer logs them.
-struct SlowRead { uint32_t off; uint32_t us; uint64_t at_ms; };
+struct SlowRead { uint32_t off; uint32_t us; uint64_t at_ms; const char* operation; uint32_t ready; };
 constexpr uint32_t kSlowReads = 32;
 SlowRead g_slowRead[kSlowReads]; uint32_t g_slowReadN = 0, g_slowReadLogged = 0, g_slowReadMaxUs = 0, g_slowReadMaxOff = 0;
-inline void NoteSlowRead(uint32_t off, uint64_t us) {
+inline void NoteSlowRead(uint32_t off, uint64_t us, const char* operation) {
     if (us > g_slowReadMaxUs) { g_slowReadMaxUs = uint32_t(us); g_slowReadMaxOff = off; }
     const uint32_t i = __atomic_fetch_add(&g_slowReadN, 1u, __ATOMIC_RELAXED);
-    if (i < kSlowReads) g_slowRead[i] = SlowRead{off, uint32_t(us), NowUs() / 1000};
+    if (i < kSlowReads) {
+        auto& sample = g_slowRead[i];
+        sample.off = off; sample.us = uint32_t(us);
+        sample.at_ms = NowUs() / 1000; sample.operation = operation;
+        __atomic_store_n(&sample.ready, 1u, __ATOMIC_RELEASE);
+    }
 }
 
 // ------------------------------------------------------------- BAR0 bus
@@ -111,6 +117,7 @@ struct Bar0Bus {
     bool failed = false;
     const char* phase = "";
     const char* step = "";
+    const char* praminOperation = nullptr;  // set by the current nv-aux lock holder
     // access log for `nv-gsp trace`: consecutive identical reads collapse
     struct Rec { char op; uint32_t off, val, count; const char* phase; const char* step; };
     static constexpr uint32_t kLog = 1024;
@@ -168,7 +175,8 @@ struct Bar0Bus {
         volatile uint32_t* r = Map(off);
         const uint64_t t0 = NowUs();
         const uint32_t v = r ? *r : 0xffffffffu;
-        const uint64_t dt = NowUs() - t0; if (dt > 1000) NoteSlowRead(off, dt);
+        const uint64_t dt = NowUs() - t0;
+        if (dt > 1000) NoteSlowRead(off, dt, off >= 0x700000 && off < 0x800000 ? praminOperation : nullptr);
         Note('R', off, v); return v;
     }
     void wr32(uint32_t off, uint32_t v) { volatile uint32_t* r = Map(off); Note('W', off, v); if (r) *r = v; }
@@ -626,6 +634,7 @@ constexpr uint64_t kApertureHeapBytes = 1ull << 30;
 uint64_t EnableVisibleBar1();
 uint8_t g_nvdPageShift = 12;
 bool g_nvdPageExperiment = false;
+bool g_nvGlassPriority = false;
 bool FiniReady(Out* o) {
     if (g_fc.ready) return true;
     Front f; uint8_t* unload = nullptr;
@@ -1485,9 +1494,12 @@ void EventThread(void*) {
         __atomic_store_n(&g_busy, 0u, __ATOMIC_RELEASE);
         for (uint32_t i = 0; i < npend; ++i) LogEvent(pend[i], pend_len[i]);
         npend = 0;
-        for (const uint32_t n = g_slowReadN < kSlowReads ? g_slowReadN : kSlowReads; g_slowReadLogged < n; ++g_slowReadLogged) {
+        const uint32_t claimed = __atomic_load_n(&g_slowReadN, __ATOMIC_RELAXED);
+        for (const uint32_t n = claimed < kSlowReads ? claimed : kSlowReads; g_slowReadLogged < n; ++g_slowReadLogged) {
             const SlowRead& sr = g_slowRead[g_slowReadLogged];
-            KPrintf("nv-gsp: slow BAR0 read 0x%x took %u us at %lu ms\n", sr.off, sr.us, (unsigned long)sr.at_ms);
+            if (!__atomic_load_n(&sr.ready, __ATOMIC_ACQUIRE)) break;
+            KPrintf("nv-gsp: slow BAR0 read 0x%x took %u us at %lu ms (%s)\n", sr.off, sr.us,
+                    (unsigned long)sr.at_ms, sr.operation ? sr.operation : "unlabelled");
         }
     }
 }
@@ -1602,6 +1614,7 @@ void AutostartRun(bool display) {
         }
         d.vm_max_page_shift = g_nvdPageShift;
         d.tu102_page_experiment = g_nvdPageExperiment;
+        g_nvGlassPriority = MarkerSet("/etc/nv-glass-priority");
         // NVK's ordinary VRAM heap excludes the separate BAR-backed type.
         const auto irq = IrqSpinLockAcquire(&g_heapLock);
         g_userVramBytes = g_heap.Total() - kCeArenaBytes - kGrArenaBytes -
@@ -2087,6 +2100,7 @@ template <class F> bool NvdWithRm(const char* what, F f) {
     if (!c || !g_rmRunning || g_finiDone || !g_vramLayoutReady) return false;
     SpinLock* lock = NvAuxSharedLock();
     SpinLockAcquire(lock);
+    g_bus.praminOperation = what;
     Pramin<Bar0Bus> pr(g_bus, *c); PraminIo vio{pr};
     RmWait wait; g_rm->wait_deadline_us = NowUs() + 5000000;
     GspDoorbell<Bar0Bus, RmSync> bell{g_bus, *c, g_rmSync};
@@ -2118,6 +2132,7 @@ template <class F> bool NvdWithRm(const char* what, F f) {
         }
     }
     pr.Restore();
+    g_bus.praminOperation = nullptr;
     SpinLockRelease(lock);
     return ok;
 }
@@ -2760,6 +2775,14 @@ bool NvdVasFlush(void*, uint32_t vas) {
 bool NvdChanCreate(void*, uint32_t vas, uint32_t engine, uint32_t* out) {
     namespace rm = rm570;
     if (vas >= nvd::kMaxVas || !nvd::g_vas[vas].used || engine != 0x01) return false;   // GR only for now
+    bool glass_priority = false;
+#if defined(BROOK_NV_DISPLAY)
+    if (g_nvGlassPriority) {
+        auto* process = ProcessCurrent();
+        const uint64_t owner = process ? (process->leaderIncarnation ? process->leaderIncarnation : process->incarnation) : 0;
+        glass_priority = DesktopNvRendererOwnedBy(owner) && DesktopBootRendererAuthorized(process);
+    }
+#endif
     // One chid per channel slot (kMaxChans <= kChidCount): reserving the slot reserves the chid,
     // so concurrent creates in different files can't pick the same slot or chid.
     static_assert(nvd::kMaxChans <= nvd::kChidCount, "a chid per channel slot");
@@ -2789,7 +2812,16 @@ bool NvdChanCreate(void*, uint32_t vas, uint32_t engine, uint32_t* out) {
         // the channel scope shares the VAS page tables (context buffers map into the same root)
         s.root = v.s.root; s.lpt_page = v.s.lpt_page; s.lpt_off = v.s.lpt_off; s.lpt_aper = v.s.lpt_aper;
         uint32_t entries = 0;
-        bool good = x.ChannelInVas(s, ch.mthdbuf, g_gr.mthdbuf_size) && x.Promote(s, g_gr.bufs, false, &entries);
+        GrPriorityReply priority;
+        bool good = x.ChannelInVas(s, ch.mthdbuf, g_gr.mthdbuf_size, glass_priority ? &priority : nullptr);
+        if (s.h_priority_group)
+            KPrintf("nv-drm: Glass priority chid=%u group=%x interleave=high timeslice_us=%lu\n",
+                    chid, s.h_priority_group, (unsigned long)kGlassTimesliceUs);
+        else if (glass_priority && priority.stage)
+            KPrintf("nv-drm: Glass priority chid=%u %s rm=%x rpc=%x q=%u %s\n",
+                    chid, priority.stage, priority.status, priority.rpc, uint32_t(priority.q),
+                    good ? "stock channel" : "channel setup failed");
+        good = good && x.Promote(s, g_gr.bufs, false, &entries);
         KPrintf("nv-drm: chid %u %s, PROMOTE_CTX %u entries (chanmode %u)\n", chid, s.priv ? "admin" : "user", entries, g_grChanMode);
         v.s.lpt_page = s.lpt_page; v.s.lpt_off = s.lpt_off; v.s.lpt_aper = s.lpt_aper;
         // NVK allocates TURING_DMA_COPY_A on its GR channel (nouveau_ws_3d_context_init, ENGINE_COPY)
@@ -2826,7 +2858,7 @@ bool NvdChanCreate(void*, uint32_t vas, uint32_t engine, uint32_t* out) {
         // channel left idle ~1 s preceded the RM asserts / Xid 62 seen on 26 Nov.
         (void)vio; (void)c; (void)h::kDoorbell;
         if (!good) {
-            safe_to_reuse = x.CloseChecked(s);
+            safe_to_reuse = x.CloseChecked(s) && !s.priority_cleanup_failed;
             if (safe_to_reuse) nvd::g_owners.Release(uint8_t(nvd::kChanOwner + i));
         }
         return good;
@@ -2856,8 +2888,13 @@ bool NvdSchedule(nvd::Chan& ch) {
         rm::NVA06F_CTRL_BIND_PARAMS bp = {rm::gr::RM_ENGINE_TYPE_GR0};
         rm::NVA06F_CTRL_GPFIFO_SCHEDULE_PARAMS sp = {1, 0};
         rm::NVC36F_CTRL_GPFIFO_GET_WORK_SUBMIT_TOKEN_PARAMS tk = {};
-        if (!x.api.Control(s.base, s.h_chan, rm::NVA06F_CTRL_CMD_BIND, &bp, sizeof(bp))) return x.fail("BIND");
-        if (!x.api.Control(s.base, s.h_chan, rm::NVA06F_CTRL_CMD_GPFIFO_SCHEDULE, &sp, sizeof(sp))) return x.fail("GPFIFO_SCHEDULE");
+        if (s.h_priority_group) {
+            if (!x.api.Control(s.base, s.h_priority_group, rm::NVA06C_CTRL_CMD_GPFIFO_SCHEDULE, &sp, sizeof(sp)))
+                return x.fail("TSG GPFIFO_SCHEDULE");
+        } else {
+            if (!x.api.Control(s.base, s.h_chan, rm::NVA06F_CTRL_CMD_BIND, &bp, sizeof(bp))) return x.fail("BIND");
+            if (!x.api.Control(s.base, s.h_chan, rm::NVA06F_CTRL_CMD_GPFIFO_SCHEDULE, &sp, sizeof(sp))) return x.fail("GPFIFO_SCHEDULE");
+        }
         if (!x.api.Control(s.base, s.h_chan, rm::NVC36F_CTRL_CMD_GPFIFO_GET_WORK_SUBMIT_TOKEN, &tk, sizeof(tk))) return x.fail("token");
         ch.token = tk.workSubmitToken;
         return true;

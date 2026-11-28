@@ -365,6 +365,8 @@ def embed_nv_glass(args, initrd, rc):
     dependencies = run(['nix-store', '--query', '--requisites', package, mesa],
                        stdout=subprocess.PIPE, text=True).stdout.splitlines()
     fat_write(initrd, 'ETC/nv-glass', b'1\n')
+    if args.nv_glass_priority:
+        fat_write(initrd, 'ETC/nv-glass-priority', b'1\n')
     # The first Glass path uses ordinary window snapshots, so keep the
     # imported NVIDIA clients visible through the VFB capture path.
     fat_write(initrd, 'ETC/waylandd-nv-no-layer', b'1\n')
@@ -373,6 +375,7 @@ def embed_nv_glass(args, initrd, rc):
         'services': services,
         'icd': str(icd),
         'blur': not args.nv_glass_no_blur,
+        **({'priority': True} if args.nv_glass_priority else {}),
         'icd_sha256': sha(icd),
         'driver': str(library),
         'driver_sha256': sha(library),
@@ -796,6 +799,8 @@ def parse_args(argv=None):
                    help='opt into the RTX Glass renderer; CPU composition is the default')
     p.add_argument('--nv-glass-no-blur', action='store_true',
                    help='disable backdrop blur for a matched RTX Glass timing control')
+    p.add_argument('--nv-glass-priority', action='store_true',
+                   help='try high interleave and a short slice for authenticated RTX Glass rendering')
     p.add_argument('--nv-glass-icd', type=Path, metavar='NVK_ICD_JSON',
                    help='exact Mesa NVK ICD in the /nix store on BROOK_SYSTEM, required by --nv-glass')
     p.add_argument('--nv-display', action='store_true',
@@ -878,6 +883,8 @@ def parse_args(argv=None):
         p.error('--nv-drm-pages requires --session desktop --nv-gsp --nv-drm')
     if args.nv_glass_no_blur and not args.nv_glass:
         p.error('--nv-glass-no-blur requires --nv-glass')
+    if args.nv_glass_priority and not args.nv_glass:
+        p.error('--nv-glass-priority requires --nv-glass')
     if args.nv_drm_bar1_aperture and not args.nv_drm_bar1_vram:
         p.error('--nv-drm-bar1-aperture requires --nv-drm-bar1-vram')
     if args.nv_drm_bar1_vram and (
