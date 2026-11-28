@@ -1196,6 +1196,7 @@ __attribute__((noreturn)) static void KernelMainBody(brook::BootProtocol* bootPr
     ConfigureResolverFile();
     if(!KernelWorkerStart("resolver",ResolverRefreshWorker,nullptr))
         brook::SerialPuts("net: resolver refresh worker unavailable\n");
+    brook::NetlinkRouteMonitorStart();
 
     // ---- Syscall table ----
     brook::BootLogoProgress(80, "Syscalls");

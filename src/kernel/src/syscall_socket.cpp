@@ -27,10 +27,57 @@
 #include "syscall_netlink.h"
 #include "syscall_socket.h"
 #include "syscall_handlers.h"
+#include "boot_status.h"
 
 namespace brook {
 
 #include "syscall_netlink.inc"
+
+// ---------------------------------------------------------------------------
+// rtnetlink notifications. Interface state changes in IRQ-locked driver and
+// DHCP paths; this worker compares bounded views and multicasts RTM_NEWLINK,
+// RTM_NEW/DELADDR and RTM_NEW/DELROUTE (initial network only), like the
+// Linux notifications AddressTrackerLinux and `ip monitor` consume.
+// ---------------------------------------------------------------------------
+static void NetlinkRouteMonitorWorker(void*)
+{
+    constexpr uint32_t capacity=8192;
+    auto* bytes=static_cast<uint8_t*>(kmalloc(capacity));
+    if(!bytes){SerialPuts("net: rtnetlink monitor has no buffer\n");return;}
+    InterfaceView previous[5]{};uint32_t previousCount=NetInterfaceViews(previous,5,0);
+    for(;;) {
+        SchedulerSleepMs(NetlinkRouteListeners()?100:500);
+        InterfaceView current[5]{};const uint32_t count=NetInterfaceViews(current,5,0);
+        for(uint32_t i=0;i<count;++i) {
+            const auto& now=current[i];const InterfaceView* before=nullptr;
+            for(uint32_t j=0;j<previousCount && !before;++j)if(previous[j].index==now.index)before=&previous[j];
+            if(!before || before->flags!=now.flags || before->operState!=now.operState) {
+                RouteReply reply(bytes,capacity);
+                reply.link(RouteNewLink,0,0,0,now,before?before->flags^now.flags:~0u);
+                NetlinkPublishRoute(RouteGroupLink,reply,bytes);
+            }
+            const bool addressChanged=before && (before->address!=now.address || before->netmask!=now.netmask);
+            if(addressChanged && before->address) {
+                {RouteReply reply(bytes,capacity);reply.address(RouteDelAddress,0,0,0,*before);NetlinkPublishRoute(RouteGroupIpv4Address,reply,bytes);}
+                {RouteReply reply(bytes,capacity);reply.routes(RouteDelRoute,0,0,0,*before,true,true);NetlinkPublishRoute(RouteGroupIpv4Route,reply,bytes);}
+            }
+            if(now.address && (!before || addressChanged)) {
+                {RouteReply reply(bytes,capacity);reply.address(RouteNewAddress,0,0,0,now);NetlinkPublishRoute(RouteGroupIpv4Address,reply,bytes);}
+                {RouteReply reply(bytes,capacity);reply.routes(RouteNewRoute,0,0,0,now,true,true);NetlinkPublishRoute(RouteGroupIpv4Route,reply,bytes);}
+            } else if(now.address && before->gateway!=now.gateway) {
+                {RouteReply reply(bytes,capacity);reply.routes(RouteDelRoute,0,0,0,*before,true,false);NetlinkPublishRoute(RouteGroupIpv4Route,reply,bytes);}
+                {RouteReply reply(bytes,capacity);reply.routes(RouteNewRoute,0,0,0,now,true,false);NetlinkPublishRoute(RouteGroupIpv4Route,reply,bytes);}
+            }
+        }
+        for(uint32_t i=0;i<count;++i)previous[i]=current[i];
+        previousCount=count;
+    }
+}
+void NetlinkRouteMonitorStart()
+{
+    if(!KernelWorkerStart("rtnl_monitor",NetlinkRouteMonitorWorker,nullptr))
+        SerialPuts("net: rtnetlink monitor unavailable\n");
+}
 
 // ---------------------------------------------------------------------------
 // Socket syscalls
@@ -63,6 +110,7 @@ int64_t sys_socket(uint64_t domain, uint64_t type, uint64_t protocol,
         socket->identity=NetAllocateSocketIdentity(actor.uid,actor.gid);ProcessGroupsRelease(actor.groups);
         if(!socket->identity.inode){kfree(socket);return -ENOMEM;}
         socket->type=type&0xf;socket->nonblock=(type&0x800)!=0;
+        if(protocol==0)socket->receiveLimit=212992; // Linux rmem_default
         SpinLockAcquire(&g_netlinkRegistryLock);socket->next=g_netlinkSockets;g_netlinkSockets=socket;SpinLockRelease(&g_netlinkRegistryLock);
         FdEntry entry{};entry.type=FdType::NetlinkSocket;entry.handle=socket;entry.fdFlags=(type&0x80000)?1:0;
         SocketIdentityLabel(socket->identity.inode,entry.dirPath,sizeof(entry.dirPath));
@@ -209,7 +257,9 @@ int64_t sys_bind(uint64_t fdVal, uint64_t addrVal, uint64_t addrLen,
         RouteAddress address{};if(!CopyFromUser(&address,addrVal,sizeof(address)))return -EFAULT;
         if (address.family != 16) return -EINVAL;
         auto* socket = static_cast<NetlinkSocket*>(fde->handle);
-        const uint32_t groups = socket->protocol == UdevProtocol ? UdevGroup : 0;
+        // NETLINK_ROUTE: any rtnetlink group may be joined (Linux permits
+        // unprivileged receive); Brook publishes link, IPv4 address and route.
+        const uint32_t groups = socket->protocol == UdevProtocol ? UdevGroup : ~uint32_t{0};
         if (address.groups & ~groups) return -95;
         return NetlinkBind(socket, address.port, false, address.groups);
     }
@@ -533,7 +583,43 @@ int64_t sys_setsockopt(uint64_t fdVal, uint64_t levelVal, uint64_t optionVal,
             else __atomic_fetch_and(&socket->groups, ~UdevGroup, __ATOMIC_ACQ_REL);
             return 0;
         }
+        if (levelVal == 270 && socket->protocol == 0) {
+            int32_t value = 0;
+            if (length < sizeof(value)) return -EINVAL;
+            if (!CopyFromUser(&value, valueAddr, sizeof(value))) return -EFAULT;
+            switch (optionVal) {
+            case 1: case 2: { // NETLINK_ADD/DROP_MEMBERSHIP: 1-based group number
+                if (value < 1 || value > 32) return -EINVAL;
+                const uint32_t bit = 1u << (value - 1);
+                if (optionVal == 1) __atomic_fetch_or(&socket->groups, bit, __ATOMIC_ACQ_REL);
+                else __atomic_fetch_and(&socket->groups, ~bit, __ATOMIC_ACQ_REL);
+                return 0;
+            }
+            case 5: // NETLINK_NO_ENOBUFS
+                SpinLockAcquire(&socket->lock);
+                socket->noEnobufs = value != 0;
+                if (socket->noEnobufs) socket->overrun = false;
+                SpinLockRelease(&socket->lock);
+                return 0;
+            // PKTINFO, BROADCAST_ERROR, LISTEN_ALL_NSID, CAP_ACK, EXT_ACK,
+            // GET_STRICT_CHK: accepted; replies never carry the extras.
+            case 3: case 4: case 8: case 10: case 11: case 12: return 0;
+            default: return -92;
+            }
+        }
         if (levelVal != 1) return -92;
+        // SO_SNDBUF, SO_SNDBUFFORCE: sends complete synchronously.
+        if (optionVal == 7 || optionVal == 32) {
+            if (length < sizeof(int32_t)) return -EINVAL;
+            if (!UserBufferReadable(valueAddr, sizeof(int32_t))) return -EFAULT;
+            return 0;
+        }
+        if (optionVal == 33) optionVal = 8; // SO_RCVBUFFORCE
+        if (socket->protocol == 0 && optionVal == 16) { // SO_PASSCRED: kernel sender only
+            if (length < sizeof(int32_t)) return -EINVAL;
+            if (!UserBufferReadable(valueAddr, sizeof(int32_t))) return -EFAULT;
+            return 0;
+        }
         if (socket->protocol == UdevProtocol && (optionVal == 26 || optionVal == 27)) {
             // SO_ATTACH_FILTER and SO_DETACH_FILTER on this receive-only lane.
             struct UserFilter { uint16_t count; uint8_t pad[6]; uint64_t instructions; };
@@ -611,7 +697,7 @@ int64_t sys_getsockopt(uint64_t fdVal, uint64_t levelVal, uint64_t optnameVal,
     if(descriptor->type==FdType::NetlinkSocket) {
         if(levelVal!=1)return -92;
         auto* socket=static_cast<NetlinkSocket*>(descriptor->handle);int32_t value=0;
-        switch(optnameVal){case 3:value=socket->type;break;case 4:value=0;break;case 8:SpinLockAcquire(&socket->lock);value=socket->receiveLimit;SpinLockRelease(&socket->lock);break;case 16:value=__atomic_load_n(&socket->passCredentials,__ATOMIC_ACQUIRE);break;case 38:value=socket->protocol;break;case 39:value=16;break;default:return -92;}
+        switch(optnameVal){case 3:value=socket->type;break;case 4:value=0;break;case 7:value=212992;break;case 8:SpinLockAcquire(&socket->lock);value=socket->receiveLimit;SpinLockRelease(&socket->lock);break;case 16:value=__atomic_load_n(&socket->passCredentials,__ATOMIC_ACQUIRE);break;case 38:value=socket->protocol;break;case 39:value=16;break;default:return -92;}
         uint32_t length=0;if(!CopyFromUser(&length,optlenAddr,4))return -EFAULT;if(length>0x7fffffffu)return -EINVAL;
         uint32_t copied=length<4?length:4;
         if((copied && !CopyToUser(optvalAddr,&value,copied)) || !CopyToUser(optlenAddr,&copied,4))return -EFAULT;return 0;
@@ -1432,11 +1518,11 @@ int64_t sys_recvmsg(uint64_t fdVal, uint64_t msgVal, uint64_t flagsVal,
         if (credentials && controlCapacity >= sizeof(CredentialMessage) &&
             !UserBufferWritable(controlAddress, sizeof(CredentialMessage))) return -EFAULT;
         NetlinkVector vector;if(int e=vector.init(reinterpret_cast<uint64_t>(msg->msg_iov),msg->msg_iovlen,false))return e;
-        uint32_t fullSize=0;
-        auto n=NetlinkReceive(socket,vector.bytes,vector.capacity,flagsVal,fullSize);
+        uint32_t fullSize=0,sourceGroups=0;
+        auto n=NetlinkReceive(socket,vector.bytes,vector.capacity,flagsVal,fullSize,&sourceGroups);
         if(n<0)return n;
         if(int e=vector.scatter(n))return e;
-        RouteAddress source{16,0,0,udev ? UdevGroup : 0};
+        RouteAddress source{16,0,0,sourceGroups};
         if(msg->msg_name && msg->msg_namelen && !CopyToUser(reinterpret_cast<uint64_t>(msg->msg_name),&source,msg->msg_namelen<12?msg->msg_namelen:12))return -EFAULT;
         msg->msg_namelen=msg->msg_name?12:0;msg->msg_controllen=0;msg->msg_flags=fullSize>static_cast<uint64_t>(n)?0x20:0;
         if (credentials) {

@@ -8,6 +8,7 @@
 #include "syscall_internal.h"
 
 #include "udev_event.h"
+#include "netlink_route.h"
 
 namespace brook {
 
@@ -26,6 +27,13 @@ int64_t NetlinkReadUser(NetlinkSocket* s,uint64_t address,uint64_t length,uint64
                        uint64_t source=0,uint64_t sourceLength=0);
 
 void NetlinkPublishUdev(const void* bytes, uint32_t length);
+
+// Multicast a built rtnetlink notification to subscribed route sockets.
+void NetlinkPublishRoute(uint32_t groups,const RouteReply& reply,const uint8_t* bytes);
+// Route sockets in the initial network with any group subscription.
+uint32_t NetlinkRouteListeners();
+// Start the worker that turns interface changes into RTM_NEW*/DEL* events.
+void NetlinkRouteMonitorStart();
 
 int NetlinkInterfaceIoctl(uint64_t command,uint64_t address,uint64_t scope);
 

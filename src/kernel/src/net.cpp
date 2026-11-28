@@ -1673,23 +1673,39 @@ static int NetSendIpv4AsyncNeighbor(uint32_t source,uint32_t destination,uint8_t
 SocketIdentity NetAllocateSocketIdentity(uint32_t uid,uint32_t gid)
 {return {g_socketInodes.allocate(),uid,gid};}
 
+static bool NetDhcpBound(uint32_t index);
 uint32_t NetInterfaceViews(InterfaceView* out,uint32_t capacity,uint64_t scope)
 {
     if(!capacity)return 0;
     uint32_t count=1;
-    out[0]={1,0x49,65536,Ipv4Addr(127,0,0,1),Ipv4Addr(255,0,0,0),772,{},"lo"};
+    // lo: UP|LOOPBACK|RUNNING|LOWER_UP, operstate UNKNOWN as on Linux.
+    out[0]={1,0x10049,65536,Ipv4Addr(127,0,0,1),Ipv4Addr(255,0,0,0),772,{},"lo"};
     if(scope)return count;
+    NetIf* interfaces[NET_MAX_IFS]{};
     const uint64_t flags=IrqSpinLockAcquire(&g_interfaceViewLock);
     for(uint32_t i=0;i<g_netIfCount && count<capacity;++i) {
-        auto* nif=g_netIfs[i];
+        auto* nif=g_netIfs[i];interfaces[count-1]=nif;
         InterfaceView v{};v.index=i+2;v.hardwareType=1;v.mtu=ETH_MTU;
-        // Registration enables the stack's interface; no carrier indication
-        // exists yet, so do not assert IFF_RUNNING or IFF_LOWER_UP for NICs.
-        v.flags=3;v.address=nif->ipAddr;v.netmask=nif->netmask;
+        v.flags=0x1003;v.address=nif->ipAddr;v.netmask=nif->netmask; // UP|BROADCAST|MULTICAST
+        v.gateway=nif==g_netIf?nif->gateway:0; // NetIfForDst's default route
         memcpy(v.mac,nif->mac.b,6);v.name[0]='e';v.name[1]='t';v.name[2]='h';v.name[3]=static_cast<char>('0'+i);
         out[count++]=v;
     }
-    IrqSpinLockRelease(&g_interfaceViewLock,flags);return count;
+    IrqSpinLockRelease(&g_interfaceViewLock,flags);
+    // Carrier from the driver's link state (e1000/i219 STATUS.LU, RTL8153
+    // interrupt notifications). Drivers without one (virtio-net) report a
+    // working link, like Linux without VIRTIO_NET_F_STATUS. Interfaces never
+    // unregister, so the driver snapshot runs outside the view lock.
+    for(uint32_t i=1;i<count;++i) {
+        auto* nif=interfaces[i-1];
+        NetDriverSnapshot snapshot{};
+        const bool known=nif->snapshot && nif->snapshot(nif,&snapshot) && snapshot.linkKnown;
+        const bool carrier=!known || snapshot.linkUp;
+        if(carrier)out[i].flags|=0x10040; // RUNNING|LOWER_UP
+        out[i].operState=carrier?6:2;     // IF_OPER_UP / IF_OPER_DOWN
+        out[i].dynamic=NetDhcpBound(out[i].index-2);
+    }
+    return count;
 }
 
 uint32_t NetMaxSockets() { return MAX_SOCKETS; }
@@ -1900,6 +1916,7 @@ struct DhcpClient {
     uint64_t nextTick;        // background service: next retry deadline
 };
 static DhcpClient g_dhcp[NET_MAX_IFS];
+static bool NetDhcpBound(uint32_t index){return index<NET_MAX_IFS && __atomic_load_n(&g_dhcp[index].done,__ATOMIC_ACQUIRE);}
 
 static int NetIfIndexOf(const NetIf* nif)
 {
