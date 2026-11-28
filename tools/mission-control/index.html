@@ -1,0 +1,364 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>Brook Mission Control</title>
+<style>
+  :root {
+    --bg: #f7f6f2; --panel: #ffffff; --fg: #1d1c1a; --muted: #6b6862; --line: #e2dfd8;
+    --ok: #2f7d4f; --warn: #b5641b; --bad: #b3261e; --bar-bg: #e9e6df; --bar: #4a6fa5;
+    --gap: 16px; --radius: 10px;
+    --sans: system-ui, -apple-system, "Segoe UI", Roboto, "Noto Sans", sans-serif;
+    --serif: "Iowan Old Style", "Palatino Linotype", Palatino, Georgia, serif;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #1a1918; --panel: #242321; --fg: #ece9e3; --muted: #a29e96; --line: #3a3835;
+      --ok: #6cc28f; --warn: #e6a35c; --bad: #f08a80; --bar-bg: #34322f; --bar: #86a8dc;
+    }
+  }
+  * { box-sizing: border-box; }
+  html { -webkit-text-size-adjust: 100%; }
+  body { margin: 0; background: var(--bg); color: var(--fg); font: 15px/1.45 var(--sans); }
+  .mc { display: grid; gap: 28px; max-width: 1200px; margin: 0 auto; padding: 24px 16px 48px; }
+  header { display: flex; justify-content: space-between; align-items: flex-start; gap: var(--gap); flex-wrap: wrap; }
+  h1 { font-family: var(--serif); font-weight: 400; font-size: 30px; line-height: 1.15; margin: 0; text-wrap: balance; }
+  h2 { font-size: 17px; font-weight: 600; margin: 0 0 10px; }
+  .lede { color: var(--muted); margin: 6px 0 0; max-width: 70ch; }
+  .hdr-side { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+  .live { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; color: var(--muted); white-space: nowrap; }
+  .live::before { content: ""; width: 8px; height: 8px; border-radius: 50%; background: var(--muted); }
+  .live.on { color: var(--ok); } .live.on::before { background: var(--ok); }
+  .live.off { color: var(--warn); } .live.off::before { background: var(--warn); }
+  button.small { font: inherit; font-size: 13px; border: 1px solid var(--line); background: var(--panel); color: var(--fg);
+    border-radius: 999px; padding: 3px 10px; cursor: pointer; }
+  .attn { border: 1px solid var(--warn); border-radius: var(--radius); padding: 14px 18px; background: var(--panel); }
+  .attn h2 { color: var(--warn); }
+  .attn ul { margin: 0; padding-left: 1.2em; display: grid; gap: 6px; }
+  .machines { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 12px; }
+  .card { background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); padding: 16px; display: grid; gap: 6px; min-width: 0; }
+  .card .name { font-weight: 600; display: flex; justify-content: space-between; gap: 8px; align-items: baseline; }
+  .k { color: var(--muted); font-size: 12.5px; }
+  .v { overflow-wrap: anywhere; }
+  .pill { display: inline-block; border-radius: 999px; padding: 1px 8px; font-size: 12.5px; border: 1px solid var(--line); white-space: nowrap; font-weight: 400; }
+  .pill.ok { color: var(--ok); border-color: var(--ok); }
+  .pill.warn { color: var(--warn); border-color: var(--warn); }
+  .pill.bad { color: var(--bad); border-color: var(--bad); }
+  .pill.muted { color: var(--muted); }
+  .tbl-wrap { overflow-x: auto; background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); }
+  table { width: 100%; border-collapse: collapse; }
+  th { text-align: left; font-weight: 600; color: var(--muted); font-size: 12.5px; padding: 8px 10px; border-bottom: 1px solid var(--line); white-space: nowrap; }
+  td { padding: 10px; border-bottom: 1px solid var(--line); vertical-align: top; overflow-wrap: break-word; }
+  .mc > *, .cols > * { min-width: 0; }
+  tr:last-child td { border-bottom: 0; }
+  .bar { height: 6px; background: var(--bar-bg); border-radius: 3px; min-width: 80px; overflow: hidden; margin-top: 4px; }
+  .bar > span { display: block; height: 100%; background: var(--bar); transition: width .4s; }
+  .num { font-variant-numeric: tabular-nums; }
+  .detail { color: var(--muted); font-size: 12.5px; margin-top: 2px; }
+  .cols { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 24px; }
+  .feed { list-style: none; margin: 0; padding: 0; display: grid; gap: 10px; }
+  .feed li { display: grid; grid-template-columns: auto 1fr; gap: 10px; align-items: baseline; }
+  .feed time { color: var(--muted); font-size: 12.5px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+  .who { font-weight: 600; }
+  .tabs { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 10px; }
+  .tabs button { font: inherit; font-size: 12.5px; border: 1px solid var(--line); background: var(--bg); color: var(--fg); border-radius: 999px; padding: 2px 10px; cursor: pointer; }
+  .tabs button[aria-pressed="true"] { background: var(--panel); border-color: var(--muted); }
+  .muted { color: var(--muted); }
+  .flash { animation: flash 1.2s ease-out; }
+  @keyframes flash { from { background: color-mix(in srgb, var(--bar) 18%, transparent); } to { background: transparent; } }
+  /* Phone: table rows become small stacked cards. */
+  @media (max-width: 600px) {
+    h1 { font-size: 25px; }
+    thead { display: none; }
+    table, tbody { display: block; }
+    tr { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; padding: 10px 12px; border-bottom: 1px solid var(--line); }
+    tr:last-child { border-bottom: 0; }
+    td { display: block; padding: 0; border: 0; }
+    td[colspan] { flex: 1 1 100%; }
+    .c-name { order: 1; flex: 1 1 auto; font-weight: 600; }
+    .c-status { order: 2; }
+    .c-task { order: 3; flex: 1 1 100%; }
+    .c-where { order: 4; font-size: 12.5px; color: var(--muted); }
+    .c-prog { order: 5; flex: 1 1 auto; display: flex; align-items: center; gap: 8px; }
+    .c-prog .bar { flex: 1; margin: 0; }
+    .c-upd { order: 6; font-size: 12.5px; }
+    .c-title { flex: 1 1 100%; }
+    .c-owner, .c-lane { font-size: 12.5px; color: var(--muted); }
+    .c-tstatus { margin-left: auto; }
+  }
+</style>
+</head>
+<body>
+<div class="mc">
+  <header>
+    <div>
+      <h1>Brook Mission Control</h1>
+      <p class="lede" id="lede">Connecting…</p>
+    </div>
+    <div class="hdr-side">
+      <span class="live" id="live">connecting</span>
+      <button type="button" class="small" id="notify" hidden>Notify me</button>
+    </div>
+  </header>
+
+  <section id="attention" class="attn" hidden>
+    <h2>Waiting on Ian</h2>
+    <ul id="attn"></ul>
+  </section>
+
+  <section>
+    <h2>Machines</h2>
+    <div class="machines" id="machines"></div>
+  </section>
+
+  <section>
+    <h2>Agents</h2>
+    <div class="tbl-wrap">
+      <table class="agents-t">
+        <thead><tr><th>Agent</th><th>Working on</th><th>Where</th><th>Status</th><th>Progress</th><th>Updated</th></tr></thead>
+        <tbody id="agents"></tbody>
+      </table>
+    </div>
+  </section>
+
+  <div class="cols">
+    <section>
+      <h2>Work queue</h2>
+      <div class="tabs" role="group" aria-label="Filter work by status">
+        <button type="button" data-filter="active" aria-pressed="true">Active</button>
+        <button type="button" data-filter="ready">Ready to test</button>
+        <button type="button" data-filter="queued">Backlog</button>
+        <button type="button" data-filter="done">Done</button>
+      </div>
+      <div class="tbl-wrap">
+        <table>
+          <thead><tr><th>Task</th><th>Owner</th><th>Area</th><th>Status</th></tr></thead>
+          <tbody id="tasks"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <section>
+      <h2>Latest</h2>
+      <ul class="feed" id="events"></ul>
+    </section>
+  </div>
+</div>
+
+<script>
+(() => {
+  'use strict';
+  const COLLS = ['agents', 'machines', 'tasks', 'events'];
+  let state = null;            // {agents: {id: row}, ...}
+  let filter = 'active';
+  let lastChanged = null;      // [collection, id] for a brief highlight
+  const STATUS = {
+    running: ['Working', 'ok'], waiting: ['Waiting', 'muted'], blocked: ['Blocked', 'bad'],
+    'needs-ian': ['Needs Ian', 'warn'], done: ['Done', 'muted'], failed: ['Failed', 'bad'],
+    queued: ['Backlog', 'muted'], 'in-progress': ['In progress', 'ok'], ready: ['Ready to test', 'warn'],
+    held: ['Held', 'muted'], testing: ['Testing', 'ok'], idle: ['Idle', 'muted'], up: ['Up', 'ok'],
+    down: ['Down', 'bad'], busy: ['Busy', 'ok']
+  };
+  const $ = (id) => document.getElementById(id);
+  const el = (tag, cls, text) => {
+    const e = document.createElement(tag);
+    if (cls) e.className = cls;
+    if (text !== undefined && text !== null) e.textContent = String(text);
+    return e;
+  };
+  const str = (v) => (v === undefined || v === null || v === '') ? '—' : String(v);
+  const pill = (s) => { const [label, cls] = STATUS[s] || [str(s), 'muted']; return el('span', 'pill ' + cls, label); };
+  const ago = (iso) => {
+    if (!iso) return '—';
+    const t = Date.parse(iso); if (isNaN(t)) return String(iso);
+    const m = Math.round((Date.now() - t) / 60000);
+    if (m < 1) return 'just now'; if (m < 60) return m + ' min ago';
+    const h = Math.round(m / 60); if (h < 24) return h + ' h ago';
+    return Math.round(h / 24) + ' d ago';
+  };
+  const hhmm = (iso) => {
+    const d = new Date(iso); if (isNaN(d)) return '—';
+    const now = new Date();
+    const t = String(d.getHours()).padStart(2, '0') + ':' + String(d.getMinutes()).padStart(2, '0');
+    if (d.toDateString() === now.toDateString()) return t;
+    return d.toLocaleDateString(undefined, { day: 'numeric', month: 'short' }) + ' ' + t;
+  };
+  const rows = (c) => state ? Object.entries(state[c] || {}).map(([id, r]) => Object.assign({}, r, { id })) : [];
+  const flash = (node, c, id) => { if (lastChanged && lastChanged[0] === c && lastChanged[1] === id) node.classList.add('flash'); };
+  const order = { 'needs-ian': 0, blocked: 1, running: 2, testing: 3, waiting: 4, failed: 5, idle: 6, done: 7 };
+
+  function drawLede() {
+    const ag = rows('agents'), tk = rows('tasks');
+    if (!ag.length && !tk.length) { $('lede').textContent = 'Live status of Brook agents, machines and the work queue. Agents report in as they work.'; return; }
+    const working = ag.filter((r) => r.status === 'running' || r.status === 'testing').length;
+    const ian = ag.filter((r) => r.status === 'needs-ian').length + tk.filter((r) => r.status === 'needs-ian').length;
+    const ready = tk.filter((r) => r.status === 'ready').length;
+    const parts = [working + (working === 1 ? ' agent working' : ' agents working')];
+    if (ian) parts.push(ian + (ian === 1 ? ' item needs Ian' : ' items need Ian'));
+    if (ready) parts.push(ready + ' ready to test');
+    $('lede').textContent = parts.join(' · ') + '.';
+  }
+
+  function attnItems() {
+    return [...rows('agents').filter((r) => r.status === 'needs-ian').map((r) => ['agents:' + r.id, r.name || r.id, r.detail || r.task]),
+            ...rows('tasks').filter((r) => r.status === 'needs-ian').map((r) => ['tasks:' + r.id, r.title || r.id, r.note || ''])];
+  }
+
+  function drawAttn() {
+    const items = attnItems();
+    $('attention').hidden = !items.length;
+    $('attn').replaceChildren(...items.map(([, n, d]) => {
+      const li = el('li'); li.append(el('b', null, n)); if (d) li.append(' — ' + d); return li;
+    }));
+  }
+
+  function drawMachines() {
+    const ms = rows('machines').sort((a, b) => String(a.name || a.id).localeCompare(String(b.name || b.id)));
+    if (!ms.length) { $('machines').replaceChildren(el('div', 'muted', 'No machines have reported yet.')); return; }
+    $('machines').replaceChildren(...ms.map((m) => {
+      const c = el('div', 'card');
+      const n = el('div', 'name'); n.append(el('span', null, m.name || m.id), pill(m.state));
+      const row = (k, v) => { const w = el('div'); w.append(el('div', 'k', k), el('div', 'v', str(v))); return w; };
+      const upd = el('div', 'k'); upd.dataset.ago = m.updated || ''; upd.dataset.prefix = 'Updated '; upd.textContent = 'Updated ' + ago(m.updated);
+      c.append(n, row('Running', m.build), row('Doing now', m.activity), upd);
+      flash(c, 'machines', m.id);
+      return c;
+    }));
+  }
+
+  function drawAgents() {
+    const rs = rows('agents').sort((a, b) => (order[a.status] ?? 9) - (order[b.status] ?? 9) || String(b.updated || '').localeCompare(String(a.updated || '')));
+    if (!rs.length) { const tr = el('tr'); const td = el('td', 'muted', 'No agents have reported yet.'); td.colSpan = 6; tr.append(td); $('agents').replaceChildren(tr); return; }
+    $('agents').replaceChildren(...rs.map((r) => {
+      const tr = el('tr');
+      const task = el('td'); task.append(el('div', null, str(r.task)));
+      if (r.detail) task.append(el('div', 'detail', r.detail));
+      const st = el('td'); st.append(pill(r.status));
+      const pr = el('td'); const p = Number(r.progress);
+      if (r.progress !== undefined && r.progress !== null && r.progress !== '' && isFinite(p)) {
+        const bar = el('div', 'bar'); const fill = el('span'); fill.style.width = Math.max(0, Math.min(100, p)) + '%'; bar.append(fill);
+        pr.append(el('div', 'num', Math.round(p) + '%'), bar);
+      } else pr.textContent = '—';
+      const up = el('td', 'muted', ago(r.updated)); up.dataset.ago = r.updated || ''; up.title = r.updated || '';
+      task.className = 'c-task'; st.className = 'c-status'; pr.className = 'c-prog'; up.classList.add('c-upd');
+      tr.append(el('td', 'c-name', r.name || r.id), task, el('td', 'c-where', str(r.machine)), st, pr, up);
+      flash(tr, 'agents', r.id);
+      return tr;
+    }));
+  }
+
+  function drawTasks() {
+    const pick = (r) => filter === 'active' ? ['in-progress', 'testing', 'needs-ian', 'blocked'].includes(r.status)
+      : filter === 'ready' ? r.status === 'ready' : filter === 'queued' ? ['queued', 'held'].includes(r.status) : r.status === 'done';
+    const prio = { high: 0, medium: 1, low: 2 };
+    const rs = rows('tasks').filter(pick).sort((a, b) => (prio[a.priority] ?? 3) - (prio[b.priority] ?? 3) || String(a.title || a.id).localeCompare(String(b.title || b.id)));
+    if (!rs.length) { const tr = el('tr'); const td = el('td', 'muted', 'Nothing here right now.'); td.colSpan = 4; tr.append(td); $('tasks').replaceChildren(tr); return; }
+    $('tasks').replaceChildren(...rs.map((r) => {
+      const tr = el('tr');
+      const t = el('td'); t.append(el('div', null, r.title || r.id));
+      if (r.note) t.append(el('div', 'detail', r.note));
+      const s = el('td'); s.append(pill(r.status));
+      t.className = 'c-title'; s.className = 'c-tstatus';
+      tr.append(t, el('td', 'c-owner', str(r.owner)), el('td', 'c-lane', str(r.lane)), s);
+      flash(tr, 'tasks', r.id);
+      return tr;
+    }));
+  }
+
+  function drawEvents() {
+    const rs = rows('events').sort((a, b) => String(b.at || '').localeCompare(String(a.at || '')) || String(b.id).localeCompare(String(a.id))).slice(0, 30);
+    if (!rs.length) { $('events').replaceChildren(el('li', 'muted', 'No updates yet.')); return; }
+    $('events').replaceChildren(...rs.map((r) => {
+      const li = el('li');
+      const tm = el('time', null, r.at ? hhmm(r.at) : '—'); tm.dateTime = r.at || ''; tm.title = r.at || '';
+      const body = el('div'); body.append(el('span', 'who', (r.who || '') + ' '), String(r.text ?? ''));
+      li.append(tm, body); flash(li, 'events', r.id);
+      return li;
+    }));
+  }
+
+  const DRAW = { agents: [drawAgents], machines: [drawMachines], tasks: [drawTasks], events: [drawEvents] };
+  function draw(c) {
+    if (!state) return;
+    (c ? DRAW[c] : Object.values(DRAW).flat()).forEach((f) => f());
+    drawLede(); drawAttn(); checkNotify();
+    lastChanged = null;
+  }
+
+  document.querySelectorAll('.tabs button').forEach((b) => b.addEventListener('click', () => {
+    filter = b.dataset.filter;
+    document.querySelectorAll('.tabs button').forEach((x) => x.setAttribute('aria-pressed', String(x === b)));
+    drawTasks();
+  }));
+
+  // Relative times tick without a redraw.
+  setInterval(() => {
+    document.querySelectorAll('[data-ago]').forEach((n) => { n.textContent = (n.dataset.prefix || '') + ago(n.dataset.ago); });
+  }, 20000);
+
+  // ---- Browser notifications for new needs-ian items
+  let seenAttn = null;
+  // Browsers only allow notifications on https or localhost, so the button
+  // shows only there (e.g. the build host's own browser), not on plain LAN http.
+  const canNotify = 'Notification' in window && window.isSecureContext;
+  const nbtn = $('notify');
+  function syncNotifyButton() {
+    if (!canNotify) { nbtn.hidden = true; return; }
+    nbtn.hidden = Notification.permission === 'granted';
+    if (Notification.permission === 'denied') { nbtn.textContent = 'Notifications blocked'; nbtn.disabled = true; }
+  }
+  nbtn.addEventListener('click', () => {
+    Notification.requestPermission().then(syncNotifyButton);
+  });
+  syncNotifyButton();
+  function checkNotify() {
+    const items = attnItems();
+    const keys = new Set(items.map((i) => i[0]));
+    if (seenAttn && canNotify && Notification.permission === 'granted') {
+      items.filter((i) => !seenAttn.has(i[0])).forEach(([key, n, d]) => {
+        try { new Notification('Brook: waiting on Ian', { body: n + (d ? ' — ' + d : ''), tag: key }); } catch (e) { /* ignore */ }
+      });
+    }
+    seenAttn = keys;
+  }
+
+  // ---- WebSocket with backoff
+  const live = $('live');
+  let delay = 1000, ws = null, timer = null;
+  function setLive(on, text) { live.className = 'live ' + (on ? 'on' : 'off'); live.textContent = text; }
+  function connect() {
+    const url = (location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/ws';
+    try { ws = new WebSocket(url); } catch (e) { return retry(); }
+    ws.onopen = () => { delay = 1000; setLive(true, 'live'); };
+    ws.onmessage = (ev) => {
+      let m; try { m = JSON.parse(ev.data); } catch (e) { return; }
+      if (m.type === 'state') {
+        state = {}; COLLS.forEach((c) => { state[c] = (m.state && m.state[c]) || {}; });
+        draw();
+      } else if (state && COLLS.includes(m.collection) && typeof m.id === 'string') {
+        if (m.type === 'put' && m.row && typeof m.row === 'object') { state[m.collection][m.id] = m.row; lastChanged = [m.collection, m.id]; }
+        else if (m.type === 'delete') delete state[m.collection][m.id];
+        else return;
+        draw(m.collection);
+      }
+    };
+    ws.onclose = () => retry();
+    ws.onerror = () => { try { ws.close(); } catch (e) { /* ignore */ } };
+  }
+  function retry() {
+    if (ws) { ws.onclose = null; ws.onerror = null; ws = null; }
+    setLive(false, 'reconnecting');
+    timer = setTimeout(() => { timer = null; connect(); }, delay + Math.random() * 500);
+    delay = Math.min(delay * 2, 30000);
+  }
+  // A phone waking from sleep: reconnect at once rather than waiting out the backoff.
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible' && timer) { clearTimeout(timer); timer = null; delay = 1000; connect(); }
+  });
+  connect();
+})();
+</script>
+</body>
+</html>

@@ -1,0 +1,160 @@
+#!/usr/bin/env python3
+"""mc: report into Brook Mission Control in one line.
+
+  mc agent <id> --name "Desktop agent" --machine rtx --status running \\
+                --task "Glass perf" --progress 40 --detail "A/B run 2 of 3"
+  mc machine rtx --state busy --build "<build id>" --activity "Running Glass A/B"
+  mc task <id> --title "..." --owner Codex --lane Compat --status ready --priority high --note "..."
+  mc event --who "Desktop agent" "Glass A/B finished: 61 fps"
+  mc get [collection [id]]         mc delete <collection> <id>
+  mc import <file.json | seed-dir> (rows kept verbatim, timestamps included)
+
+Row commands merge (PATCH) by default; --replace sends the whole row (PUT).
+`--unset field` removes a field; `--set key=value` sets any other field
+(value parsed as JSON when it can be, e.g. --set progress=null).
+
+Env: MC_URL (default http://127.0.0.1:9150), MC_TOKEN_FILE (default
+/data/Programming/Brook/notes/mission-control/token), or MC_TOKEN.
+"""
+
+import argparse
+import json
+import os
+import sys
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+URL = os.environ.get("MC_URL", "http://127.0.0.1:9150").rstrip("/")
+TOKEN_FILE = os.environ.get("MC_TOKEN_FILE", "/data/Programming/Brook/notes/mission-control/token")
+COLLECTIONS = ("agents", "machines", "tasks", "events")
+
+FIELDS = {
+    "agent": ("agents", ["name", "machine", "task", "status", "progress", "detail"]),
+    "machine": ("machines", ["name", "state", "build", "activity"]),
+    "task": ("tasks", ["title", "owner", "lane", "status", "priority", "note"]),
+}
+
+
+def token():
+    t = os.environ.get("MC_TOKEN")
+    if t:
+        return t.strip()
+    try:
+        return Path(TOKEN_FILE).read_text().strip()
+    except OSError as e:
+        sys.exit(f"mc: cannot read token ({e}); set MC_TOKEN_FILE or MC_TOKEN")
+
+
+def call(method, path, body=None, auth=True):
+    data = None if body is None else json.dumps(body).encode()
+    req = urllib.request.Request(URL + path, data=data, method=method)
+    if data is not None:
+        req.add_header("Content-Type", "application/json")
+    if auth:
+        req.add_header("Authorization", "Bearer " + token())
+    try:
+        with urllib.request.urlopen(req, timeout=10) as r:
+            return json.loads(r.read() or b"null")
+    except urllib.error.HTTPError as e:
+        try:
+            msg = json.loads(e.read()).get("error", "")
+        except Exception:
+            msg = ""
+        sys.exit(f"mc: {method} {path}: HTTP {e.code} {msg}")
+    except (urllib.error.URLError, OSError) as e:
+        sys.exit(f"mc: cannot reach {URL} ({getattr(e, 'reason', e)}); is the service running?")
+
+
+def parse_value(v):
+    try:
+        return json.loads(v)
+    except ValueError:
+        return v
+
+
+def row_command(kind, a):
+    coll, fields = FIELDS[kind]
+    body = {}
+    for f in fields:
+        v = getattr(a, f, None)
+        if v is not None:
+            body[f] = v
+    for kv in a.set or []:
+        k, sep, v = kv.partition("=")
+        if not sep:
+            sys.exit(f"mc: --set wants key=value, got {kv!r}")
+        body[k] = parse_value(v)
+    for k in a.unset or []:
+        body[k] = None
+    if not body and not a.replace:
+        sys.exit(f"mc: nothing to set for {kind} {a.id}")
+    res = call("PUT" if a.replace else "PATCH", f"/api/{coll}/{a.id}", body)
+    if not a.quiet:
+        print(json.dumps(res["row"], sort_keys=True))
+
+
+def load_import(src: Path):
+    if src.is_dir():
+        base = src / "data" / "mc" if (src / "data" / "mc").is_dir() else src
+        out = {}
+        for c in COLLECTIONS:
+            for f in sorted((base / c).glob("*.json")) if (base / c).is_dir() else []:
+                if not f.name.startswith("."):
+                    out.setdefault(c, {})[f.stem] = json.loads(f.read_text())
+        return out
+    data = json.loads(src.read_text())
+    return {c: data[c] for c in COLLECTIONS if c in data}
+
+
+def main():
+    p = argparse.ArgumentParser(prog="mc", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    def add_row(kind, help_):
+        sp = sub.add_parser(kind, help=help_)
+        sp.add_argument("id")
+        for f in FIELDS[kind][1]:
+            sp.add_argument("--" + f, type=int if f == "progress" else str)
+        sp.add_argument("--set", action="append", metavar="KEY=VALUE")
+        sp.add_argument("--unset", action="append", metavar="FIELD")
+        sp.add_argument("--replace", action="store_true", help="replace the whole row instead of merging")
+        sp.add_argument("-q", "--quiet", action="store_true")
+
+    add_row("agent", "update an agent row (status: running|testing|waiting|needs-ian|blocked|failed|done|idle)")
+    add_row("machine", "update a machine row (state: up|busy|idle|down)")
+    add_row("task", "update a task row (status: queued|held|in-progress|testing|ready|needs-ian|blocked|done)")
+
+    ev = sub.add_parser("event", help="post a one-line progress note")
+    ev.add_argument("--who", default=os.environ.get("MC_WHO", ""))
+    ev.add_argument("text", nargs="+")
+
+    g = sub.add_parser("get", help="print state, a collection or a row")
+    g.add_argument("collection", nargs="?")
+    g.add_argument("id", nargs="?")
+
+    d = sub.add_parser("delete", help="delete a row")
+    d.add_argument("collection", choices=COLLECTIONS)
+    d.add_argument("id")
+
+    im = sub.add_parser("import", help="bulk-load a JSON file {collection: {id: row}} or a seed directory")
+    im.add_argument("source", type=Path)
+
+    a = p.parse_args()
+    if a.cmd in FIELDS:
+        row_command(a.cmd, a)
+    elif a.cmd == "event":
+        res = call("POST", "/api/events", {"who": a.who, "text": " ".join(a.text)})
+        print(res["id"])
+    elif a.cmd == "get":
+        path = "/api/state" if not a.collection else f"/api/{a.collection}" + (f"/{a.id}" if a.id else "")
+        print(json.dumps(call("GET", path, auth=False), indent=1, sort_keys=True))
+    elif a.cmd == "delete":
+        call("DELETE", f"/api/{a.collection}/{a.id}")
+    elif a.cmd == "import":
+        rows = load_import(a.source)
+        print(json.dumps(call("POST", "/api/import", rows)))
+
+
+if __name__ == "__main__":
+    main()
