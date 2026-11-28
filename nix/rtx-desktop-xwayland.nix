@@ -65,9 +65,9 @@ pkgs.runCommand "brook-rtx-desktop-xwayland-${driver}" {} ''
   rm "$out/bin/Xwayland" "$out/bin/waylandd"
   ln -s ${waylandd}/bin/waylandd "$out/bin/waylandd"
   ln -s ${xwayland} "$out/bin/Xwayland"
-  ln -s ${pkgs.xdpyinfo}/bin/xdpyinfo "$out/bin/xdpyinfo"
+  ln -sfn ${pkgs.xdpyinfo}/bin/xdpyinfo "$out/bin/xdpyinfo"
   ${pkgs.lib.optionalString (driver == "nvk") ''
-    ln -s ${pkgs.writeText "brook-xwayland-nvk" "1
+    ln -sfn ${pkgs.writeText "brook-xwayland-nvk" "1
 "} "$out/share/brook/xwayland-nvk"
   ''}
 ''

@@ -42,7 +42,7 @@ pkgs.runCommand "brook-rtx-desktop-nvk" {
   test -e ${mesa}/lib/dri/zink_dri.so
   test -f ${lib.escapeShellArg nouveauIcd}
   test -f ${icds}/lvp_icd.x86_64.json
-  ln -s ${launcher} "$out/bin/brook-vulkan-run"
+  ln -sfn ${launcher} "$out/bin/brook-vulkan-run"
   for package in ${lib.escapeShellArgs [ pkgs.vulkan-tools pkgs.mesa-demos ]}; do
     for binary in "$package"/bin/*; do
       name=''${binary##*/}
