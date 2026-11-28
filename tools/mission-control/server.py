@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Brook Mission Control: a small push-model status board.
 
-Agents, scripts and machines push rows into four collections (agents,
-machines, tasks, events) over a JSON HTTP API; browsers watch the board on
+Agents, scripts and machines push rows into five collections (agents,
+machines, tasks, events, shots) over a JSON HTTP API; browsers watch the board on
 `/` and receive every change live over a WebSocket at `/ws`.
 
 Standard library only (asyncio HTTP/1.1 plus a minimal RFC 6455 server), so it
@@ -25,12 +25,18 @@ import secrets
 import struct
 import sys
 import tempfile
+import urllib.parse
 from pathlib import Path
 
-COLLECTIONS = ("agents", "machines", "tasks", "events")
+COLLECTIONS = ("agents", "machines", "tasks", "events", "shots")
 STAMPED = ("agents", "machines")  # server sets `updated` on every write
 MAX_EVENTS = 500
 MAX_BODY = 256 * 1024
+MAX_SHOTS = 300
+MAX_MEDIA = 8 * 1024 * 1024
+MEDIA_TYPES = {"png": "image/png", "jpg": "image/jpeg", "webp": "image/webp"}
+MONTH_RE = re.compile(r"^\d{4}-\d{2}$")
+FILE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,120}$")
 MAX_ROWS = 2000  # per non-event collection; a runaway script guard
 ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,95}$")
 WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
@@ -96,6 +102,62 @@ class Store:
         for k in drop:
             del ev[k]
         return drop
+
+
+class Raw:
+    """A non-JSON response body with its own type and extra headers."""
+
+    def __init__(self, data, ctype, extra=""):
+        self.data, self.ctype, self.extra = data, ctype, extra
+
+
+def sniff_image(b):
+    """Return (ext, width, height) from magic bytes, or None. Dimensions may be None."""
+    if b[:8] == b"\x89PNG\r\n\x1a\n":
+        w = h = None
+        if len(b) >= 24 and b[12:16] == b"IHDR":
+            w, h = struct.unpack(">II", b[16:24])
+        return "png", w, h
+    if b[:3] == b"\xff\xd8\xff":
+        w = h = None
+        i = 2
+        try:
+            while i + 9 < len(b):
+                if b[i] != 0xFF:
+                    i += 1
+                    continue
+                m = b[i + 1]
+                if m == 0xFF:
+                    i += 1
+                    continue
+                if m in (0xD8, 0x01) or 0xD0 <= m <= 0xD7:
+                    i += 2
+                    continue
+                (n,) = struct.unpack(">H", b[i + 2:i + 4])
+                if 0xC0 <= m <= 0xCF and m not in (0xC4, 0xC8, 0xCC):
+                    h, w = struct.unpack(">HH", b[i + 5:i + 9])
+                    break
+                i += 2 + n
+        except struct.error:
+            pass
+        return "jpg", w, h
+    if b[:4] == b"RIFF" and b[8:12] == b"WEBP":
+        w = h = None
+        try:
+            kind = b[12:16]
+            if kind == b"VP8X":
+                w = 1 + int.from_bytes(b[24:27], "little")
+                h = 1 + int.from_bytes(b[27:30], "little")
+            elif kind == b"VP8L" and b[20] == 0x2F:
+                v = int.from_bytes(b[21:25], "little")
+                w, h = (v & 0x3FFF) + 1, ((v >> 14) & 0x3FFF) + 1
+            elif kind == b"VP8 " and b[23:26] == b"\x9d\x01\x2a":
+                w = int.from_bytes(b[26:28], "little") & 0x3FFF
+                h = int.from_bytes(b[28:30], "little") & 0x3FFF
+        except (IndexError, ValueError):
+            pass
+        return "webp", w, h
+    return None
 
 
 def check_collection(c):
@@ -173,8 +235,9 @@ class WsClient:
 
 
 class App:
-    def __init__(self, store: Store, token: str, page: Path):
+    def __init__(self, store: Store, token: str, page: Path, media: Path):
         self.store = store
+        self.media = media
         self.token = token
         self.page = page
         self.clients = set()
@@ -240,10 +303,15 @@ class App:
         await self.commit(changes)
         return {"id": rid, "row": row}
 
-    async def delete(self, coll, rid):
+    async def delete(self, coll, rid, purge=False):
         if rid not in self.store.data[coll]:
             raise HttpError(404, "no such row")
-        del self.store.data[coll][rid]
+        row = self.store.data[coll].pop(rid)
+        if coll == "shots":
+            if purge:
+                self.unlink_shot(row)
+            else:
+                self.archive_shot(rid, row)
         await self.commit([("delete", coll, rid)])
         return {"deleted": rid}
 
@@ -258,7 +326,162 @@ class App:
             n += 1
             rid = f"{base}-{n}"
         row = {"at": at, "who": str(who or ""), "text": text}
+        shot = body.get("shot")
+        if shot is not None:
+            if not isinstance(shot, str) or not ID_RE.match(shot):
+                raise HttpError(400, "'shot' must be a shot id")
+            row["shot"] = shot
         return await self.put("events", rid, row, replace=True)
+
+    def unlink_shot(self, row):
+        f = row.get("file")
+        if isinstance(f, str) and FILE_RE.match(f):
+            try:
+                (self.media / f).unlink()
+            except OSError:
+                pass
+
+    def archive_shot(self, rid, row):
+        """Move a shot's file to archive/YYYY-MM/ and append its row to archive.jsonl (never deleted)."""
+        f = row.get("file")
+        month = str(row.get("at", ""))[:7]
+        if not MONTH_RE.match(month):
+            month = "unknown"
+        if isinstance(f, str) and FILE_RE.match(f) and (self.media / f).exists():
+            d = self.media / "archive" / month
+            d.mkdir(parents=True, exist_ok=True)
+            os.replace(self.media / f, d / f)
+        with open(self.media / "archive.jsonl", "a") as out:
+            out.write(json.dumps({"id": rid, "month": month, **row}, sort_keys=True) + "\n")
+            out.flush()
+            os.fsync(out.fileno())
+
+    def archive_rows(self):
+        out = []
+        try:
+            for line in (self.media / "archive.jsonl").read_text().splitlines():
+                try:
+                    r = json.loads(line)
+                    if isinstance(r, dict):
+                        out.append(r)
+                except ValueError:
+                    pass
+        except OSError:
+            pass
+        return out
+
+    def archive_page(self, query):
+        import html as H
+        rows = self.archive_rows()
+        month = query.get("month", [""])[0]
+        head = ("<!doctype html><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'>"
+                "<meta name=color-scheme content='light dark'><title>Screenshot archive</title>"
+                "<style>body{font:15px/1.45 system-ui,sans-serif;max-width:1000px;margin:0 auto;padding:16px}"
+                "figure{display:inline-block;margin:6px;width:200px;vertical-align:top;font-size:12.5px}"
+                "img{width:200px;height:130px;object-fit:cover}</style>"
+                "<h1>Screenshot archive</h1><p><a href=/>Mission Control</a> &middot; <a href=/archive>months</a></p>")
+        if not MONTH_RE.match(month) and month != "unknown":
+            counts = {}
+            for r in rows:
+                counts[r.get("month", "unknown")] = counts.get(r.get("month", "unknown"), 0) + 1
+            items = "".join(f"<li><a href='/archive?month={H.escape(m)}'>{H.escape(m)}</a> ({n})</li>"
+                            for m, n in sorted(counts.items(), reverse=True))
+            return Raw((head + (f"<ul>{items}</ul>" if items else "<p>Nothing archived yet.</p>")).encode(),
+                       "text/html; charset=utf-8")
+        mine = [r for r in rows if r.get("month") == month]
+        mine.sort(key=lambda r: str(r.get("at", "")), reverse=True)
+        try:
+            page = max(0, int(query.get("page", ["0"])[0]))
+        except ValueError:
+            page = 0
+        per = 60
+        figs = []
+        for r in mine[page * per:(page + 1) * per]:
+            f = str(r.get("file", ""))
+            if not FILE_RE.match(f):
+                continue
+            url = f"/archive/{month}/{f}"
+            cap = H.escape(f"{r.get('caption', '')} | {r.get('at', '')} {r.get('agent', '')} {r.get('task', '')}")
+            figs.append(f"<figure><a href='{url}'><img src='{url}' loading=lazy alt=''></a><figcaption>{cap}</figcaption></figure>")
+        nav = f"<p>{H.escape(month)}: {len(mine)} shots"
+        if (page + 1) * per < len(mine):
+            nav += f" &middot; <a href='/archive?month={H.escape(month)}&page={page + 1}'>older</a>"
+        return Raw((head + nav + "</p>" + "".join(figs)).encode(), "text/html; charset=utf-8")
+
+    def serve_archived(self, month, f):
+        if not (MONTH_RE.match(month) or month == "unknown") or not FILE_RE.match(f):
+            raise HttpError(404, "not found")
+        try:
+            data = (self.media / "archive" / month / f).read_bytes()
+        except OSError:
+            raise HttpError(404, "not found")
+        ctype = MEDIA_TYPES.get(f.rsplit(".", 1)[-1], "application/octet-stream")
+        return Raw(data, ctype, "Cache-Control: public, max-age=31536000, immutable\r\n")
+
+    async def upload_media(self, raw, query, headers):
+        info = sniff_image(raw)
+        if info is None:
+            raise HttpError(415, "body is not a PNG, JPEG or WebP image")
+        ext, w, h = info
+
+        def field(name, limit):
+            v = query.get(name, [None])[0]
+            if v is None:
+                v = headers.get("x-mc-" + name)
+                if v is not None:
+                    v = urllib.parse.unquote(v)
+            v = (v or "").strip()
+            return v[:limit]
+
+        task, agent, caption = field("task", 96), field("agent", 96), field("caption", 500)
+        if task and not ID_RE.match(task):
+            raise HttpError(400, "task must be a task id")
+        at = now_iso()
+        base = at.replace("-", "").replace(":", "") + "-" + secrets.token_hex(3)
+        rid, fname = base, f"{base}.{ext}"
+        self.media.mkdir(parents=True, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(prefix=".up-", suffix=".tmp", dir=self.media)
+        try:
+            with os.fdopen(fd, "wb") as f:
+                f.write(raw)
+                f.flush()
+                os.fsync(f.fileno())
+            os.chmod(tmp, 0o644)
+            os.replace(tmp, self.media / fname)
+        except BaseException:
+            try:
+                os.unlink(tmp)
+            except FileNotFoundError:
+                pass
+            raise
+        row = {"at": at, "caption": caption, "file": fname}
+        if task:
+            row["task"] = task
+        if agent:
+            row["agent"] = agent
+        if w and h:
+            row["w"], row["h"] = w, h
+        shots = self.store.data["shots"]
+        shots[rid] = row
+        changes = [("put", "shots", rid, row)]
+        order = sorted(shots, key=lambda k: (str(shots[k].get("at", "")), k))
+        for k in order[: max(0, len(shots) - MAX_SHOTS)]:
+            self.archive_shot(k, shots.pop(k))
+            changes.append(("delete", "shots", k))
+        await self.commit(changes)
+        return {"id": rid, "row": row}
+
+    def serve_media(self, rid):
+        row = self.store.data["shots"].get(rid)
+        f = row.get("file") if row else None
+        if not isinstance(f, str) or not FILE_RE.match(f):
+            raise HttpError(404, "no such shot")
+        try:
+            data = (self.media / f).read_bytes()
+        except OSError:
+            raise HttpError(404, "shot file is gone")
+        ctype = MEDIA_TYPES.get(f.rsplit(".", 1)[-1], "application/octet-stream")
+        return Raw(data, ctype, "Cache-Control: public, max-age=31536000, immutable\r\n")
 
     async def import_rows(self, body):
         """Bulk load {collection: {id: row}} verbatim (keeps given timestamps)."""
@@ -319,7 +542,28 @@ class App:
             return await self.websocket(reader, writer, headers)
 
         body = None
-        length = int(headers.get("content-length", "0") or 0)
+        try:
+            length = int(headers.get("content-length", "0") or 0)
+        except ValueError:
+            return await self.respond(writer, 400, {"error": "bad content-length"})
+        head = method == "HEAD"
+        if method == "POST" and path == "/api/media":
+            query = urllib.parse.parse_qs(target.partition("?")[2])
+            try:
+                self.authorize(headers)
+                if length > MAX_MEDIA:
+                    raise HttpError(413, f"image too large (max {MAX_MEDIA} bytes)")
+                if length <= 0:
+                    raise HttpError(400, "send the image as the request body")
+            except HttpError as e:
+                await self.drain(reader, length)
+                return await self.respond(writer, e.status, {"error": e.message})
+            raw = await asyncio.wait_for(reader.readexactly(length), 60)
+            try:
+                status, result = 201, await self.upload_media(raw, query, headers)
+            except HttpError as e:
+                status, result = e.status, {"error": e.message}
+            return await self.respond(writer, status, result)
         if length > MAX_BODY:
             return await self.respond(writer, 413, {"error": "body too large"})
         if length:
@@ -329,19 +573,28 @@ class App:
             except ValueError:
                 return await self.respond(writer, 400, {"error": "body is not JSON"})
         try:
-            status, result = await self.route(method, path, headers, body)
+            status, result = await self.route(method, path, headers, body, urllib.parse.parse_qs(target.partition("?")[2]))
         except HttpError as e:
             status, result = e.status, {"error": e.message}
-        if isinstance(result, bytes):
+        if isinstance(result, Raw):
+            await self.respond(writer, status, result.data, ctype=result.ctype, head=head, extra=result.extra)
+        elif isinstance(result, bytes):
             await self.respond(writer, status, result, ctype="text/html; charset=utf-8", head=method == "HEAD")
         else:
             await self.respond(writer, status, result, head=method == "HEAD")
 
-    async def route(self, method, path, headers, body):
+    async def route(self, method, path, headers, body, query=None):
+        query = query or {}
         parts = [p for p in path.split("/") if p]
         if method in ("GET", "HEAD"):
             if path in ("/", "/index.html"):
                 return 200, self.page.read_bytes()
+            if path == "/archive":
+                return 200, self.archive_page(query)
+            if len(parts) == 3 and parts[0] == "archive":
+                return 200, self.serve_archived(parts[1], parts[2])
+            if len(parts) == 2 and parts[0] == "media":
+                return 200, self.serve_media(parts[1])
             if path == "/healthz":
                 return 200, {"ok": True, "seq": self.store.seq, "clients": len(self.clients)}
             if path == "/api/state":
@@ -371,21 +624,33 @@ class App:
             check_collection(coll)
             check_id(rid)
             if method == "DELETE":
-                return 200, await self.delete(coll, rid)
+                return 200, await self.delete(coll, rid, purge=query.get("purge") == ["1"])
             return 200, await self.put(coll, rid, body, replace=method == "PUT")
         raise HttpError(404, "not found")
 
-    async def respond(self, writer, status, payload, ctype="application/json", head=False):
+    async def drain(self, reader, length):
+        """Discard an unwanted request body so the client sees our status, not a reset."""
+        left = min(length, 2 * MAX_MEDIA)
+        try:
+            while left > 0:
+                chunk = await asyncio.wait_for(reader.read(min(left, 65536)), 5)
+                if not chunk:
+                    break
+                left -= len(chunk)
+        except (asyncio.TimeoutError, ConnectionError):
+            pass
+
+    async def respond(self, writer, status, payload, ctype="application/json", head=False, extra=""):
         if not isinstance(payload, bytes):
             payload = (json.dumps(payload, indent=None) + "\n").encode()
         reason = {200: "OK", 201: "Created", 400: "Bad Request", 401: "Unauthorized", 404: "Not Found",
-                  405: "Method Not Allowed", 413: "Payload Too Large", 431: "Headers Too Large",
+                  405: "Method Not Allowed", 413: "Payload Too Large", 415: "Unsupported Media Type", 431: "Headers Too Large",
                   507: "Insufficient Storage"}.get(status, "OK")
         hdr = (f"HTTP/1.1 {status} {reason}\r\nContent-Type: {ctype}\r\nContent-Length: {len(payload)}\r\n"
-               "Cache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n"
+               "{cache}X-Content-Type-Options: nosniff\r\n"
                "Content-Security-Policy: default-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; "
                "connect-src 'self' ws: wss:; img-src 'self' data:\r\n"
-               "Connection: close\r\n\r\n")
+               "Connection: close\r\n\r\n").replace("{cache}", extra or "Cache-Control: no-store\r\n")
         writer.write(hdr.encode() + (b"" if head else payload))
         await writer.drain()
 
@@ -477,7 +742,7 @@ async def main_async(args):
             store.trim_events()
             print(f"mission-control: seeded {sum(len(r) for r in rows.values())} rows from {seed}", flush=True)
         store.save()
-    app = App(store, load_token(Path(args.token)), Path(args.page))
+    app = App(store, load_token(Path(args.token)), Path(args.page), Path(args.media))
     hosts = [h.strip() for h in args.bind.split(",") if h.strip()]
     server = await asyncio.start_server(app.handle, hosts, args.port, reuse_address=True)
     names = ", ".join(f"{s.getsockname()[0]}:{s.getsockname()[1]}" for s in server.sockets)
@@ -498,6 +763,7 @@ def main():
     p.add_argument("--token", default=str(data_dir / "token"))
     p.add_argument("--seed", default=str(data_dir / "seed"),
                    help="directory of <collection>/<id>.json rows imported when no state file exists yet")
+    p.add_argument("--media", default=str(data_dir / "media"), help="directory for uploaded screenshots")
     p.add_argument("--page", default=str(HERE / "index.html"))
     args = p.parse_args()
     try:

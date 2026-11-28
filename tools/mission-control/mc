@@ -6,6 +6,7 @@
   mc machine rtx --state busy --build "<build id>" --activity "Running Glass A/B"
   mc task <id> --title "..." --owner Codex --lane Compat --status ready --priority high --note "..."
   mc event --who "Desktop agent" "Glass A/B finished: 61 fps"
+  mc shot <file> --task <task-id> [--agent <id>] --caption "..."   (or: ... | mc shot --from-stdin ...)
   mc get [collection [id]]         mc delete <collection> <id>
   mc import <file.json | seed-dir> (rows kept verbatim, timestamps included)
 
@@ -22,12 +23,13 @@ import json
 import os
 import sys
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
 URL = os.environ.get("MC_URL", "http://127.0.0.1:9150").rstrip("/")
 TOKEN_FILE = os.environ.get("MC_TOKEN_FILE", "/data/Programming/Brook/notes/mission-control/token")
-COLLECTIONS = ("agents", "machines", "tasks", "events")
+COLLECTIONS = ("agents", "machines", "tasks", "events", "shots")
 
 FIELDS = {
     "agent": ("agents", ["name", "machine", "task", "status", "progress", "detail"]),
@@ -46,15 +48,17 @@ def token():
         sys.exit(f"mc: cannot read token ({e}); set MC_TOKEN_FILE or MC_TOKEN")
 
 
-def call(method, path, body=None, auth=True):
-    data = None if body is None else json.dumps(body).encode()
+def call(method, path, body=None, auth=True, raw=None):
+    data = raw if raw is not None else None if body is None else json.dumps(body).encode()
     req = urllib.request.Request(URL + path, data=data, method=method)
-    if data is not None:
+    if raw is not None:
+        req.add_header("Content-Type", "application/octet-stream")
+    elif data is not None:
         req.add_header("Content-Type", "application/json")
     if auth:
         req.add_header("Authorization", "Bearer " + token())
     try:
-        with urllib.request.urlopen(req, timeout=10) as r:
+        with urllib.request.urlopen(req, timeout=60 if raw is not None else 10) as r:
             return json.loads(r.read() or b"null")
     except urllib.error.HTTPError as e:
         try:
@@ -129,6 +133,14 @@ def main():
     ev.add_argument("--who", default=os.environ.get("MC_WHO", ""))
     ev.add_argument("text", nargs="+")
 
+    sh = sub.add_parser("shot", help="upload a screenshot (PNG/JPEG/WebP, max 8 MB) and post an event for it")
+    sh.add_argument("file", nargs="?", type=Path)
+    sh.add_argument("--from-stdin", action="store_true", help="read the image from stdin")
+    sh.add_argument("--task", help="task id the shot belongs to")
+    sh.add_argument("--agent", help="agent id or name (default: $MC_WHO)")
+    sh.add_argument("--caption", default="", help="what the shot shows")
+    sh.add_argument("--no-event", action="store_true", help="upload only; do not post a feed event")
+
     g = sub.add_parser("get", help="print state, a collection or a row")
     g.add_argument("collection", nargs="?")
     g.add_argument("id", nargs="?")
@@ -145,6 +157,19 @@ def main():
         row_command(a.cmd, a)
     elif a.cmd == "event":
         res = call("POST", "/api/events", {"who": a.who, "text": " ".join(a.text)})
+        print(res["id"])
+    elif a.cmd == "shot":
+        if a.from_stdin == bool(a.file):
+            sys.exit("mc: give exactly one of <file> or --from-stdin")
+        try:
+            raw = sys.stdin.buffer.read() if a.from_stdin else a.file.read_bytes()
+        except OSError as e:
+            sys.exit(f"mc: cannot read image ({e})")
+        who = a.agent or os.environ.get("MC_WHO", "")
+        q = {k: v for k, v in (("task", a.task), ("agent", a.agent), ("caption", a.caption)) if v}
+        res = call("POST", "/api/media" + ("?" + urllib.parse.urlencode(q) if q else ""), raw=raw)
+        if not a.no_event:
+            call("POST", "/api/events", {"who": who, "text": a.caption or "posted a screenshot", "shot": res["id"]})
         print(res["id"])
     elif a.cmd == "get":
         path = "/api/state" if not a.collection else f"/api/{a.collection}" + (f"/{a.id}" if a.id else "")
