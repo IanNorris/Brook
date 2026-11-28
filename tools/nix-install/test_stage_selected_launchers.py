@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -85,11 +86,13 @@ class SelectedGenerationTest(unittest.TestCase):
         )
         self.helper.initialize(self.nix)
 
-    def plan(self, digit, app_id, name, command):
+    def plan(self, digit, app_id, name, command, *, populate=None):
         root = self.store / (digit * 32 + "-selection")
         for tool in ("brook-run", "cli-extra", command):
             executable(root / "bin" / tool)
         desktop(root / "share/applications" / (app_id + ".desktop"), name, command)
+        if populate:
+            populate(root)
         archive = subprocess.check_output(["nix-store", "--dump", root])
         digest = base64.b64encode(hashlib.sha256(archive).digest()).decode("ascii")
         closure = {root.name: {"narHash": "sha256-" + digest, "narSize": len(archive),
@@ -144,6 +147,40 @@ class SelectedGenerationTest(unittest.TestCase):
         self.helper.rollback(self.nix, "2" * 32)
         self.assertEqual(self.old_rows.read_bytes(), original)
         self.assertEqual(self.settings.read_text(), "#!/bin/sh\n")
+
+    @unittest.skipUnless(OPENSSL and shutil.which("nix-store"), "requires host OpenSSL and nix-store")
+    def test_real_task_manager_icon_in_signed_profile(self):
+        app_id = "org.brook.TaskManager"
+        asset = "share/icons/breeze/apps/48/utilities-system-monitor.svg"
+        real_entry = ROOT / "tools/brook-task-manager-pkg" / (app_id + ".desktop")
+
+        def populate(profile):
+            shutil.copyfile(real_entry, profile / "share/applications" / real_entry.name)
+            (profile / asset).parent.mkdir(parents=True)
+            (profile / asset).write_text(
+                '<svg xmlns="http://www.w3.org/2000/svg" width="48" height="48">'
+                '<rect width="48" height="48" fill="#00804a"/></svg>')
+
+        plan = self.plan("2", app_id, "Task Manager", "brook-task-manager", populate=populate)
+        private = self.work / "plan.pem"
+        public = self.nix / "etc/brook/stage-plan.pub"
+        subprocess.run([OPENSSL, "genpkey", "-algorithm", "ED25519", "-out", private], check=True)
+        subprocess.run([OPENSSL, "pkey", "-in", private, "-pubout", "-out", public], check=True)
+        document = self.work / "plan.json"
+        document.write_text(json.dumps(plan))
+        signature = self.work / "plan.sig"
+        subprocess.run([OPENSSL, "pkeyutl", "-sign", "-rawin", "-inkey", private,
+                        "-in", document, "-out", signature], check=True)
+        checked, digest = self.helper.verified_plan(document, signature, public, OPENSSL)
+        with patch.object(self.helper.os, "sync"):
+            self.helper.apply(self.nix, checked, digest, "2" * 32, {})
+        row = self.active_rows()[app_id]
+        self.assertEqual(row[2], "utilities-system-monitor.rgba")
+        icons = self.nix / "share/applications/icons"
+        raw = (icons / row[2]).read_bytes()
+        self.assertEqual(len(raw), 24 * 24 * 4)
+        self.assertEqual(struct.unpack_from("<I", raw, (12 * 24 + 12) * 4)[0], 0xff00804a)
+        self.assertTrue((icons / "applications.rgba").is_file())
 
     @unittest.skipUnless(shutil.which("nix-store"), "requires nix-store")
     def test_gallery_version_wins_for_the_same_desktop_id(self):

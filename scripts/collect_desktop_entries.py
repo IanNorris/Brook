@@ -90,27 +90,61 @@ def parse_desktop_file(path):
     return (name, exec_cmd, icon, categories, comment)
 
 
-def find_icon(store_root, icon_name, preferred_sizes=None):
+def find_icon(store_root, icon_name, preferred_sizes=None, *, profile=None, desktop=None):
     """Find an icon file in hicolor icon themes within the nix store.
 
-    Searches for PNG icons at preferred sizes, falling back to any available size.
-    Returns the path to the best match, or None.
+    Managed launchers resolve their icon from their active profile or the
+    package owning the desktop file. Legacy callers may scan the whole store.
     """
     if not icon_name:
         return None
 
-    # Desktop files may use an absolute store path instead of a theme name.
+    # Desktop files may use an absolute guest path instead of a theme name.
     if icon_name.startswith('/nix/store/'):
-        candidate = os.path.join(store_root, icon_name[len('/nix/store/'):])
+        candidate = os.path.join(store_root, icon_name.removeprefix('/nix/store/'))
         return candidate if os.path.isfile(candidate) else None
+    if profile is not None and icon_name.startswith('/nix/profile/'):
+        candidate = profile / icon_name.removeprefix('/nix/profile/')
+        return str(candidate) if candidate.is_file() else None
     icon_name = os.path.splitext(icon_name)[0] if icon_name.endswith(('.png','.svg','.xpm')) else icon_name
+    if not icon_name or '/' in icon_name or '\\' in icon_name:
+        return None
 
     if preferred_sizes is None:
         preferred_sizes = [24, 32, 48, 22, 16, 64, 128, 256]
 
-    # Search all store paths for icon themes
-    icon_dirs = sorted(glob.glob(os.path.join(store_root, '*/share/icons/hicolor')))
+    if profile is not None:
+        shares = [profile / 'share']
+        if desktop is not None:
+            store_path = Path(store_root).resolve()
+            source = desktop.resolve()
+            if source.is_relative_to(store_path):
+                package = source.relative_to(store_path).parts[0]
+                shares.append(store_path / package / 'share')
+        for share in shares:
+            candidate = find_hicolor(
+                [str(share / 'icons/hicolor')], [str(share / 'pixmaps')],
+                icon_name, preferred_sizes)
+            if candidate:
+                return candidate
+        # Some real applications use freedesktop theme names, for example
+        # Task Manager's utilities-system-monitor in the selected Breeze theme.
+        for theme in sorted((profile / 'share/icons').glob('*')):
+            if theme.name == 'hicolor':
+                continue
+            for directory in sorted(theme.glob('*/*')):
+                for extension in ('png', 'svg', 'xpm'):
+                    candidate = directory / f'{icon_name}.{extension}'
+                    if candidate.is_file():
+                        return str(candidate)
+        return None
 
+    icon_dirs = sorted(glob.glob(os.path.join(store_root, '*/share/icons/hicolor')))
+    pixmap_dirs = glob.glob(os.path.join(store_root, '*/share/pixmaps'))
+    return find_hicolor(icon_dirs, pixmap_dirs, icon_name, preferred_sizes)
+
+
+def find_hicolor(icon_dirs, pixmap_dirs, icon_name, preferred_sizes):
     for size in preferred_sizes:
         size_dir = f"{size}x{size}"
         for icon_dir in icon_dirs:
@@ -124,7 +158,6 @@ def find_icon(store_root, icon_name, preferred_sizes=None):
                         return c
 
     # Fallback: search pixmaps directories
-    pixmap_dirs = glob.glob(os.path.join(store_root, '*/share/pixmaps'))
     for pdir in pixmap_dirs:
         for ext in ['.png', '.svg', '.xpm']:
             candidate = os.path.join(pdir, f"{icon_name}{ext}")
@@ -210,7 +243,9 @@ def collect(store_dir, output_dir, *, profile=None, hardware=False, profile_only
     # Brook's own vector icons are always available, including on a sparse
     # image with no desktop applications installed.
     root = Path(__file__).resolve().parent.parent
-    for source in sorted((root/'data/icons').glob('*.svg')):
+    builtin_icons = sorted((root/'data/icons').glob('*.svg'))
+    reserved_icons = {source.stem + '.rgba' for source in builtin_icons}
+    for source in builtin_icons:
         # Use the current B mark, matching the boot screen.
         # Keep the existing output name consumed by the native window manager.
         asset = root/'data/branding/brook-mark.png' if source.stem == 'applications' else source
@@ -265,11 +300,14 @@ def collect(store_dir, output_dir, *, profile=None, hardware=False, profile_only
         # Try to find and convert the icon
         icon_file = ""
         if icon_name:
-            icon_path = find_icon(store_dir, icon_name)
+            icon_path = find_icon(store_dir, icon_name, profile=profile if profile_only else None,
+                                  desktop=Path(df))
             if icon_path:
                 safe_name = ''.join(c for c in icon_name.replace('/', '_').replace(' ', '_') if c.isascii() and (c.isalnum() or c in '-_'))
                 rgba_filename = ("org.gnome.nautilus.rgba" if Path(df).stem == "org.gnome.Nautilus"
                                  else f"{safe_name}.rgba")
+                if rgba_filename in reserved_icons:
+                    rgba_filename = f'pkg-{rgba_filename}'
                 rgba_path = os.path.join(icons_dir, rgba_filename)
                 if convert_icon_to_rgba(icon_path, rgba_path):
                     icon_file = rgba_filename

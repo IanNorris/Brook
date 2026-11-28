@@ -45,6 +45,31 @@ class DesktopEntriesTest(unittest.TestCase):
             self.assertTrue(any(pixel >> 24 > 128 for pixel in mark[:24]))
             self.assertTrue(any(pixel >> 24 > 128 for pixel in mark[-24:]))
 
+    def test_selected_profile_prefers_its_hicolor_and_preserves_builtin(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            store = root / 'store'
+            profile = root / 'profile'
+            (profile / 'share/applications').mkdir(parents=True)
+            (store / 'selected/bin').mkdir(parents=True)
+            (store / 'selected/bin/example').touch()
+            (profile / 'share/applications/example.desktop').write_text(
+                '[Desktop Entry]\nName=Example\nExec=example\nIcon=application\n')
+            for directory, color in [(store / 'old', 'red'), (profile, 'blue')]:
+                icon = directory / 'share/icons/hicolor/24x24/apps/application.svg'
+                icon.parent.mkdir(parents=True)
+                icon.write_text(
+                    '<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24">'
+                    f'<rect width="24" height="24" fill="{color}"/></svg>')
+            output = root / 'applications'
+            with contextlib.redirect_stdout(io.StringIO()):
+                collect.collect(store, output, profile_only=True)
+            self.assertEqual((output / 'applications.idx').read_text().split('\t')[2],
+                             'pkg-application.rgba')
+            raw = (output / 'icons/pkg-application.rgba').read_bytes()
+            self.assertEqual(struct.unpack_from('<I', raw, (12 * 24 + 12) * 4)[0], 0xff0000ff)
+            self.assertNotEqual((output / 'icons/application.rgba').read_bytes(), raw)
+
     def test_browser_wrapper_requires_installed_binary_and_deployed_wrapper(self):
         with tempfile.TemporaryDirectory() as temp:
             root=Path(temp);store=root/'store';package=store/'browser'
