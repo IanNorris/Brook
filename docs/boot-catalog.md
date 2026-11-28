@@ -5,7 +5,6 @@ manages the RTX boot stick and the guarded Dell ESP.
 
 ```sh
 catalog() { python3 scripts/boot_catalog.py --platform rtx --session "$SESSION" "$@"; }
-catalog list
 catalog --output "$RUN/migrate" migrate
 catalog list
 catalog --output "$RUN/activate" activate "$SLOT_ID" --restart
@@ -29,11 +28,11 @@ selection remains pending. Use `--operator-key` on activation when the target
 slot admits a different v3 key. A missing reply leaves the transaction and power
 request IDs in the receipt for inspection.
 
-Verify the running set after its checks pass. The Dell also requires its guarded-desktop health gate to pass before a trial can be verified. This records confirmation for
-fallback and preserves the difference between the last verified set and a
-trial. A failed trial falls back in most-recently-verified order. Pin any
-long-lived known-good set you intend to retain. Removal is refused for a
-pinned, active or running set or for the last verified set. The catalog has
+Verify the running set after its checks pass to mark it eligible for fallback.
+On the Dell, the guarded-desktop health gate must also pass before verification.
+A failed trial falls back in most-recently-verified order. Pin any long-lived
+known-good set you intend to retain. Removal is refused for a pinned, active
+or running set or for the last verified set. The catalog has
 no fixed small slot rotation. Keep space for the next complete set and use the
 free-space warning, which appears below 128 MiB, to decide when to remove
 unused, unpinned slots.
@@ -43,15 +42,19 @@ unused, unpinned slots.
 Start on the existing confirmed, known-good boot with the catalog-aware loader
 and updater already installed through the platform's existing loader
 provisioning procedure. Keep recovery media available. Record the current
-inventory and run `migrate`. Re-list before uploading or changing the active
-selection. On media with legacy RTX ROOT/PREV or Dell A/B/C pairs, the updater
-imports eligible pairs and their available metadata. Catalog slots use raw kernel and initrd pairs on both platforms. A compressed legacy Dell pair
-needs a raw replacement before migration.
+inventory with the legacy platform tool, then run `migrate`. List the imported
+slots before uploading or changing the active selection. On media with legacy
+RTX ROOT/PREV or Dell A/B/C pairs, the updater imports eligible pairs and their
+available metadata. Catalog slots use raw kernel and initrd pairs on both
+platforms. A compressed legacy Dell pair needs
+a raw replacement before migration.
 
 The RTX signed file-set push remains the entry point for uploading new files.
-Its signed manifest covers the set's build time and tag. A catalog update
-receipt includes the assigned `catalog_slot`. Use the normal checked push and
-restart options and verify only after the set passes its checks.
+Its signed manifest covers the set's build time and tag. The catalog stores
+the kernel and initrd per slot. The EFI loader and its boot configuration are
+shared and managed by the loader provisioning procedure. An update receipt
+includes the assigned `catalog_slot`. Use the normal checked push and restart
+options and verify only after the set passes its checks.
 
 For the Dell, build and run the QEMU gate on the exact raw pair, then use
 `dell_deploy.py --catalog` with the usual session, pair and output options.
