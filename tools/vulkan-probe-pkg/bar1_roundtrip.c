@@ -17,7 +17,7 @@
 enum { bytes = 256 * 1024 };
 static const VkMemoryPropertyFlags coherent =
     VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
-static const uint64_t bar_size = 48ull << 20;
+static uint64_t bar_size = 48ull << 20;
 
 struct buffer {
     VkBuffer handle;
@@ -27,12 +27,12 @@ struct buffer {
 };
 
 static struct buffer make_buffer(VkDevice device, VkPhysicalDeviceMemoryProperties *props,
-                                 int local, int control)
+                                 int local, int control, VkDeviceSize length)
 {
     struct buffer out = {0};
     const VkBufferCreateInfo info = {
         .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
-        .size = bytes,
+        .size = length,
         .usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
     };
     CHECK(vkCreateBuffer(device, &info, NULL, &out.handle));
@@ -54,13 +54,16 @@ static struct buffer make_buffer(VkDevice device, VkPhysicalDeviceMemoryProperti
         CHECK(vkAllocateMemory(device, &alloc, NULL, &out.memory));
         CHECK(vkBindBufferMemory(device, out.handle, out.memory, 0));
         void *map;
-        CHECK(vkMapMemory(device, out.memory, 0, bytes, 0, &map));
+        CHECK(vkMapMemory(device, out.memory, 0, length, 0, &map));
         out.data = map;
         out.type = i;
         out.heap = type->heapIndex;
         return out;
     }
-    fprintf(stderr, "No compatible coherent %s memory type\n", local ? "48 MiB local" : "host");
+    if (local)
+        fprintf(stderr, "No compatible coherent local memory type on %" PRIu64 " MiB heap\n",
+                bar_size >> 20);
+    else fprintf(stderr, "No compatible coherent host memory type\n");
     exit(1);
 }
 
@@ -94,13 +97,57 @@ static void copy_and_check(VkDevice device, VkQueue queue, VkCommandBuffer cmd,
     vkDestroyFence(device, fence, NULL);
 }
 
+static void destroy_buffer(VkDevice device, struct buffer *buffer)
+{
+    vkUnmapMemory(device, buffer->memory);
+    vkDestroyBuffer(device, buffer->handle, NULL);
+    vkFreeMemory(device, buffer->memory, NULL);
+}
+
+static void check_oversubscription(VkDevice device, VkQueue queue, VkCommandBuffer cmd,
+                                   VkPhysicalDeviceMemoryProperties *props, struct buffer *host, int control)
+{
+    enum { count = 4, stride = 64 * 1024 };
+    const size_t length = control ? 1024 * 1024 : 192 * 1024 * 1024;
+    const size_t slots = length / stride;
+    const size_t total = count * slots;
+    struct buffer local[count];
+    for (size_t i = 0; i < count; ++i)
+        local[i] = make_buffer(device, props, 1, control, length);
+    for (size_t i = 0; i < total; ++i) {
+        const size_t index = (i * 4093) % total;
+        const size_t word = (index % slots) * stride / sizeof(uint32_t);
+        local[index / slots].data[word] = (uint32_t)index ^ 0x84270f61u;
+    }
+    for (size_t i = total; i-- > 0;) {
+        const size_t index = (i * 5099) % total;
+        const size_t word = (index % slots) * stride / sizeof(uint32_t);
+        if (local[index / slots].data[word] != ((uint32_t)index ^ 0x84270f61u)) {
+            fprintf(stderr, "Mapped slot %zu lost data across eviction\n", index);
+            exit(1);
+        }
+    }
+    for (size_t i = 0; i < count; ++i) {
+        copy_and_check(device, queue, cmd, &local[i], host, (uint32_t)i ^ 0x29ba3d10u);
+        copy_and_check(device, queue, cmd, host, &local[i], (uint32_t)i ^ 0x50b0ce32u);
+        destroy_buffer(device, &local[i]);
+    }
+    printf("Persistent-map test PASS, %zu MiB mapped, %zu slots, GPU copies both ways\n",
+           count * length / (1024 * 1024), total);
+}
+
 int main(int argc, char **argv)
 {
-    const int control = argc == 2 && strcmp(argv[1], "--allow-shared-heap") == 0;
-    if (argc != 1 && !control) {
-        fprintf(stderr, "Usage: %s [--allow-shared-heap]\n", argv[0]);
-        return 2;
+    int control = 0, oversubscribe = 0;
+    for (int i = 1; i < argc; ++i) {
+        if (!strcmp(argv[i], "--allow-shared-heap")) control = 1;
+        else if (!strcmp(argv[i], "--oversubscribe")) oversubscribe = 1;
+        else {
+            fprintf(stderr, "Usage: %s [--allow-shared-heap] [--oversubscribe]\n", argv[0]);
+            return 2;
+        }
     }
+    if (oversubscribe) bar_size = 1ull << 30;
     const VkInstanceCreateInfo init = {.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
     VkInstance instance;
     CHECK(vkCreateInstance(&init, NULL, &instance));
@@ -146,8 +193,8 @@ int main(int argc, char **argv)
 
     VkPhysicalDeviceMemoryProperties props;
     vkGetPhysicalDeviceMemoryProperties(physical, &props);
-    struct buffer local = make_buffer(device, &props, 1, control);
-    struct buffer host = make_buffer(device, &props, 0, control);
+    struct buffer local = make_buffer(device, &props, 1, control, bytes);
+    struct buffer host = make_buffer(device, &props, 0, control, bytes);
     const VkCommandPoolCreateInfo pool_info = {
         .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
         .queueFamilyIndex = family, .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT,
@@ -165,11 +212,10 @@ int main(int argc, char **argv)
     printf("%s: %s, local type %u heap %u (%" PRIu64 " bytes), host type %u, %u bytes each way\n",
            control ? "Vulkan control PASS" : "BAR1 round-trip PASS", gpu.deviceName,
            local.type, local.heap, (uint64_t)props.memoryHeaps[local.heap].size, host.type, bytes);
+    if (oversubscribe) check_oversubscription(device, queue, cmd, &props, &host, control);
     vkDestroyCommandPool(device, pool, NULL);
-    vkDestroyBuffer(device, local.handle, NULL);
-    vkDestroyBuffer(device, host.handle, NULL);
-    vkFreeMemory(device, local.memory, NULL);
-    vkFreeMemory(device, host.memory, NULL);
+    destroy_buffer(device, &local);
+    destroy_buffer(device, &host);
     vkDestroyDevice(device, NULL);
     vkDestroyInstance(instance, NULL);
     return 0;

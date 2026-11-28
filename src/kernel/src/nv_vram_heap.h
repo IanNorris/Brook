@@ -10,7 +10,7 @@ namespace brook::nvdrm {
 class VramHeap {
 public:
     static constexpr uint64_t kGranule = 64ull << 10;
-    static constexpr uint32_t kMaxExtents = 1024;
+    static constexpr uint32_t kMaxExtents = 2048;
 
     // [lo, hi) are rounded inwards to granules.
     void Init(uint64_t lo, uint64_t hi) {

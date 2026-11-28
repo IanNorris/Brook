@@ -343,6 +343,9 @@ static int FutexMappedKey(Process* process,uint64_t address,uint64_t operation,
 {
     owner=process?process->tgid:0;keyAddress=address;
     if(address&3)return -EINVAL;
+    // A revocable MMIO leaf cannot supply the stable physical address used
+    // by waiter diagnostics.
+    if(range && range->backing && range->backing->deviceFault)return -EFAULT;
     if((operation&FUTEX_PRIVATE_FLAG) || !range ||
        range->sharing!=MappingSharing::Shared || !range->backing)return 0;
     constexpr uint64_t SharedDomain=uint64_t{1}<<63;

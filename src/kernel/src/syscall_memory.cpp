@@ -160,6 +160,11 @@ MappingFaultResult ResolveMappingFaultForSpace(Process* actor,AddressSpaceState*
                 (!(access&2) || (leaf&VMM_WRITABLE) || cow))?MappingFaultResult::Resolved:MappingFaultResult::Unhandled;
         }
         const auto kind=snapshot.range.kind;
+        if (kind==MappingKind::Device && snapshot.range.backing && snapshot.range.backing->deviceFault) {
+            if (!(error&4)) return MappingFaultResult::Unhandled;
+            operation.Unlock();
+            return snapshot.range.backing->deviceFault(actor,space,snapshot,page,access);
+        }
         if(kind==MappingKind::Pageable) {
             operation.Unlock();
             return PageableMemoryFault(actor,space,page,access,
@@ -439,6 +444,15 @@ static int64_t sys_mmapImpl(uint64_t addr, uint64_t length, uint64_t prot,
             if (wc) {
                 if (prot & 4) return -13;
                 request.range.maximumProtection &= ~4u;
+                if (life->deviceFault) {
+                    request.range.kind = MappingKind::Device;
+                    request.range.sharing = MappingSharing::Shared;
+                    request.range.leafOwnership = MappingLeafOwnership::Borrowed;
+                    request.range.forkFlags = MappingForkSkip;
+                    request.range.offset = physical; // byte offset into the VRAM BO
+                    request.range.backing = life;
+                    return UserMappingCreate(proc,proc->addressSpace,request);
+                }
                 request.cacheFlags = VMM_LEAF_PAT;
             }
             available = (request.length + 4095) & ~uint64_t{4095};

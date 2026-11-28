@@ -8,6 +8,7 @@
 #include <vector>
 #include "nv_gsp/nv_gmmu.h"
 #include "nv_gsp/nv_gsp_static.h"
+#include "nv_bar1_aperture.h"
 
 using namespace brook::nvgsp;
 
@@ -36,7 +37,52 @@ struct Mem {
     }
 };
 
+static void TestApertureEviction() {
+    using namespace brook::nvbar1;
+    constexpr size_t mapped = 256;
+    constexpr size_t resident = 4 * mapped;
+    ApertureSlots<mapped> pool;
+    assert(!pool.Initialize(mapped + 1));
+    assert(pool.Initialize(mapped));
+    assert(!pool.Initialize(1));
+
+    // Model two allocations with independent lifetime keys and stable GPU
+    // addresses. The host model touches one word in each 64 KiB slot.
+    std::vector<uint32_t> vram(resident), expected(resident);
+    int backing[2]{};
+    std::mt19937 random(0x2080);
+    size_t evictions = 0;
+    for (size_t access = 0; access < 50000; ++access) {
+        const size_t page = random() % resident;
+        uint64_t address = page * kSlotBytes;
+        const void* owner = &backing[page / (resident / 2)];
+        size_t slot = pool.Find(owner, address);
+        if (slot == pool.Invalid) {
+            slot = pool.Candidate();
+            assert(slot != pool.Invalid);
+            evictions += pool.Get(slot).backing != nullptr;
+            assert(pool.Install(slot, owner, address));
+        }
+        size_t gpuPage = pool.Get(slot).vram / kSlotBytes;
+        assert(vram[gpuPage] == expected[page]);
+        if (random() & 1)
+            vram[gpuPage] = expected[page] = random();
+    }
+    assert(evictions > 30000 && vram == expected);
+
+    // A failed revoke preserves the original identity and cannot be reused.
+    const size_t victim = pool.Candidate();
+    const auto previous = pool.Get(victim);
+    pool.Quarantine(victim);
+    assert(pool.Candidate() != victim);
+    assert(pool.Find(previous.backing, previous.vram) == pool.Invalid);
+    assert(!pool.Install(victim, &backing[0], 0));
+    assert(pool.Get(victim).backing == previous.backing);
+    assert(pool.Get(victim).vram == previous.vram);
+}
+
 int main() {
+    TestApertureEviction();
     // ---- encodings against nouveau's formulas (gp100_vmm_pde / gp100_vmm_valid)
     assert(gmmu::Pde(0x1f76c3000ull, Aperture::Video) == ((1ull << 1) | (0x1f76c3000ull >> 4)));
     assert(gmmu::Pde(0x12345000ull, Aperture::SysCoh) == ((2ull << 1) | (1ull << 3) | (0x12345000ull >> 4)));

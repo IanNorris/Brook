@@ -1,9 +1,9 @@
 # RTX 2080 BAR1 trial
 
 The desktop set builder flag `--nv-drm-bar1-vram` enables the trial. Keep
-the rest of the confirmed vas11 recipe, including `--nv-display`,
+the rest of the confirmed vgla3 recipe, including `--nv-display`,
 `--nv-gsp`, `--nv-drm`, the existing store and GSP firmware settings, and
-the same signed-set process. Use an unmodified vas11 recipe as the control.
+the same signed-set process. Use an unmodified vgla3 recipe as the control.
 Disable `BROOK_VKTRACE_HIDE_BAR` for the trial, as it rewrites the reported
 Vulkan memory types.
 
@@ -23,7 +23,7 @@ scanout paths keep using their existing buffer types. In trial mode,
 VRAM|MAPPABLE requests fail with ENOMEM if the pool is unavailable or cannot
 satisfy the allocation. Ordinary device-local VRAM and explicit GART
 requests use their existing allocators. With the flag absent, the boot log
-identifies the vas11 GART compatibility mode for A/B testing.
+identifies the vgla3 GART compatibility mode for A/B testing.
 
 ## Physical acceptance
 
@@ -47,3 +47,21 @@ identifies the vas11 GART compatibility mode for A/B testing.
 
 A standard QEMU guest can check the disabled hardware path. It cannot
 emulate the TU104 BAR1 translation, WC readback, or NVK's real VRAM heap.
+
+## Fault-driven aperture on vgla3
+
+Add `--nv-drm-bar1-aperture` alongside `--nv-drm-bar1-vram` to reserve a
+1 GiB device-local, host-visible heap. It is CPU-accessible through the
+original 48 MiB physical BAR1 client window. The last 64 KiB slot is
+scratch for zeroing new VRAM allocations, leaving 767 slots for faults.
+Both heads and the scanout layout retain vgla3's presentation path.
+The smaller physical window can cause more CPU faults and slot
+retargeting than the 192 MiB expanded-Glass window.
+
+The boot log should report `BAR1 fault aperture 1024 MiB heap`. Use
+`vulkaninfo` to confirm that heap, then run
+`vulkan-bar1-roundtrip --oversubscribe` before benchmarking BG3. The
+probe holds four 192 MiB persistent maps, checks data after eviction
+and copies between host memory and VRAM. Inspect BAR1 status for
+increasing revocations and zero quarantines. Omit the aperture flag to
+select the fixed 48 MiB heap for a control.

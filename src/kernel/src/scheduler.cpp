@@ -2614,24 +2614,31 @@ extern "C" void SchedulerSleepMs(uint32_t ms)
     // Thread exit: clear_child_tid + futex_wake for pthread_join
     if (proc->clearChildTid)
     {
-        // Verify the address is still mapped. After execve the old address
-        // space is gone; if clearChildTid wasn't cleared by the exec path we'd
-        // fault here. Treat an unmapped tidPtr as "nothing to do" rather than
-        // panicking the kernel.
-        PhysicalAddress tidPhys = VmmVirtToPhys(proc->addressSpace->pageTable,
-            VirtualAddress(proc->clearChildTid));
-        if (tidPhys)
+        auto* space = proc->addressSpace;
+        const uint64_t tid = proc->clearChildTid;
+        // Exit cannot use a physical alias after a concurrent unmap or
+        // device-aperture eviction. Keep the VMA and RAM leaf stable until
+        // the atomic store, then drop the mapping lock before waking waiters.
+        bool cleared = false;
+        if (space && !(tid & 3) && tid < 0x0000800000000000ull)
         {
-            auto* tidPtr = reinterpret_cast<volatile uint32_t*>(proc->clearChildTid);
-            __atomic_store_n(tidPtr, 0, __ATOMIC_RELEASE);
-            // Wake any thread waiting in futex(FUTEX_WAIT) on this address
-            // (pthread_join blocks on this via FUTEX_WAIT)
-            FutexWake(proc->tgid, proc->clearChildTid, 1);
+            KRwLockReadLock(&space->mutation);
+            const auto* range = MappingRangeFind(space->ranges, tid);
+            const uint64_t leaf = VmmReadLeaf(space->pageTable, VirtualAddress(tid));
+            constexpr uint64_t needed = VMM_USER | VMM_PRESENT | VMM_WRITABLE;
+            if (range && range->kind != MappingKind::Device && (leaf & needed) == needed) {
+                const auto address = VmmLeafPhysical(leaf).raw() + (tid & 4095);
+                auto* tidPtr = reinterpret_cast<volatile uint32_t*>(PhysToVirt(PhysicalAddress(address)).raw());
+                __atomic_store_n(tidPtr, 0, __ATOMIC_RELEASE);
+                cleared = true;
+            }
+            KRwLockReadUnlock(&space->mutation);
         }
+        if (cleared) FutexWake(proc->tgid, tid, 1);
         else
         {
-            SerialPrintf("SCHED: skip clearChildTid=0x%lx (unmapped) pid=%u\n",
-                         proc->clearChildTid, proc->pid);
+            SerialPrintf("SCHED: skip clearChildTid=0x%lx (no writable RAM leaf) pid=%u\n",
+                         tid, proc->pid);
         }
     }
 

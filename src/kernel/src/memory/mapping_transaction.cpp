@@ -372,8 +372,10 @@ bool MappingTransaction::ValidateMapping(const MappingFaultSnapshot& snapshot, u
     // A scoped file fault only depends on this VMA and this inode's content.
     // A disjoint mmap or munmap must not invalidate its prepared page.
     const bool fileFault=faultScoped_ && old.kind==MappingKind::File && old.backing && old.backing->file;
+    const bool deviceFault=faultScoped_ && old.kind==MappingKind::Device &&
+        old.backing && old.backing->deviceFault;
     if (snapshot.addressSpaceIdentity != space_->identity ||
-        (!fileFault && snapshot.generation != space_->generation)) return false;
+        (!fileFault && !deviceFault && snapshot.generation != space_->generation)) return false;
     const auto* range = MappingRangeFind(space_->ranges,address);
     return range && range->identity == old.identity && range->begin == old.begin && range->end == old.end &&
            range->offset == old.offset && range->backing == old.backing &&

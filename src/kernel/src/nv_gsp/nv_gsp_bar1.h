@@ -126,9 +126,10 @@ struct Bar1Map {
 };
 
 template <class Bus>
-inline bool Bar1FlushInvalidate(Bus& bus, const ChipOps& c, uint64_t pdb) {
+inline bool Bar1FlushInvalidate(Bus& bus, const ChipOps& c, uint64_t pdb, bool strict = false) {
     bus.wr32(c.reg_fb_flush, 1);
     for (uint32_t i = 0; i < 2000 && (bus.rd32(c.reg_fb_flush) & 2); ++i) bus.udelay(1);
+    if (strict && (bus.rd32(c.reg_fb_flush) & 2)) return false;
     bus.wr32(c.reg_mmu_inval_pdb_lo, uint32_t(pdb >> 8));
     bus.wr32(c.reg_mmu_inval_pdb_hi, 0);
     bus.wr32(c.reg_mmu_inval_trigger, 0x80000000u | 0x7);   // PAGE_ALL | HUB_ONLY | ALL_PDB

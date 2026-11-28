@@ -417,8 +417,10 @@ int64_t UserMappingCreate(Process* actor, AddressSpaceState* space, const UserMa
         (request.cacheFlags && (request.range.kind != MappingKind::Device ||
          request.range.leafOwnership != MappingLeafOwnership::Borrowed ||
          request.preparedPages != request.length / 4096))) return failure.Fail("cache-policy",-22);
+    const bool lazyDevice = request.range.kind == MappingKind::Device &&
+        request.range.backing && request.range.backing->deviceFault;
     if (!request.fixed && !request.preparedPages && !request.prepare &&
-        request.range.kind==MappingKind::File) {
+        (request.range.kind == MappingKind::File || lazyDevice)) {
         MappingTransaction operation(actor,space,request.range.backing);
         PmmThrottleForDrain();
         if (!operation.PrepareRanges(1)) return failure.Fail("range-node-storage",-12);
@@ -645,6 +647,7 @@ int64_t UserMappingAdviseFork(Process* actor, AddressSpaceState* space, uint64_t
         if (!range) return -12;
         // Brook pager regions carry fork-time backing state; keep them inherited.
         if (range->kind == MappingKind::Pageable) return -22;
+        if (advice == 11 && range->backing && range->backing->deviceFault) return -22;
         if (advice == 11 && (range->kind == MappingKind::Device || (range->dumpFlags & MappingSecretFd))) return -22; // VM_IO
         if (advice == 18 && (range->backing || range->sharing != MappingSharing::Private ||
             range->leafOwnership != MappingLeafOwnership::Managed ||
@@ -873,6 +876,8 @@ int64_t UserMappingResize(Process* actor,AddressSpaceState* space,uint64_t sourc
         const bool growing=pageable && newLength>oldLength;
         if (snapshot.range.kind==MappingKind::Device && newLength>oldLength) return -22;
         if (newLength==oldLength && !(flags&fixed)) return static_cast<int64_t>(source);
+        // Demand-mapped device leaves keep reverse records at their fault VA.
+        if (snapshot.range.backing && snapshot.range.backing->deviceFault && (flags&fixed)) return -22;
         bool shrink=newLength<oldLength && !(flags&fixed),inPlace=false;
         uint64_t target=source,count=0;
         if (shrink) {

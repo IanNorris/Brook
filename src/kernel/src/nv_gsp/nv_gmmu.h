@@ -75,6 +75,8 @@ struct Translation {
     uint8_t page_shift = 0;
     uint8_t fail_level = 0xff;   // level whose entry was missing (0 = root)
     const char* why = "";
+    uint64_t leaf_address = 0;
+    Aperture leaf_table = Aperture::Video;
 };
 
 // Mem: page-table memory. Required:
@@ -95,6 +97,7 @@ inline Translation GmmuWalk(Mem& m, const GmmuFormat& f, uint64_t root, Aperture
             if (gmmu::PteValid(e0)) {   // 2 MiB page
                 t.ok = true; t.pte = e0; t.aper = gmmu::PteAperture(e0); t.page_shift = L.shift;
                 t.pa = gmmu::FieldAddr(e0) + (va & ((1ull << L.shift) - 1));
+                t.leaf_address = table + idx * L.entry_bytes; t.leaf_table = ta;
                 return t;
             }
             if (gmmu::PdeValid(e0)) {   // big-page PT first
@@ -103,6 +106,8 @@ inline Translation GmmuWalk(Mem& m, const GmmuFormat& f, uint64_t root, Aperture
                 if (gmmu::PteValid(b)) {
                     t.ok = true; t.pte = b; t.aper = gmmu::PteAperture(b); t.page_shift = f.big_shift;
                     t.pa = gmmu::FieldAddr(b) + (va & ((1ull << f.big_shift) - 1));
+                    t.leaf_address = gmmu::FieldAddrBig(e0) + bi * 8;
+                    t.leaf_table = gmmu::PdeAperture(e0);
                     return t;
                 }
             }
@@ -114,6 +119,7 @@ inline Translation GmmuWalk(Mem& m, const GmmuFormat& f, uint64_t root, Aperture
             if (!gmmu::PteValid(e0)) { t.why = "invalid PTE"; t.fail_level = uint8_t(l); return t; }
             t.ok = true; t.pte = e0; t.aper = gmmu::PteAperture(e0); t.page_shift = L.shift;
             t.pa = gmmu::FieldAddr(e0) + (va & ((1ull << L.shift) - 1));
+            t.leaf_address = table + idx * L.entry_bytes; t.leaf_table = ta;
             return t;
         }
         if (!gmmu::PdeValid(e0)) { t.why = "invalid PDE"; t.fail_level = uint8_t(l); return t; }

@@ -4,6 +4,10 @@
 
 namespace brook {
 struct Vnode;
+struct Process;
+struct AddressSpaceState;
+struct MappingFaultSnapshot;
+enum class MappingFaultResult;
 // A descriptor pin is created before publication. Retaining it cannot enter
 // filesystem/object code; its final callback must run outside mapping locks.
 struct MappingBacking {
@@ -12,6 +16,9 @@ struct MappingBacking {
     void (*release)(void*);
     FileObject* file = nullptr; // borrowed; object pin retains the live inode
     Vnode* fileVnode = nullptr; // borrowed; the same object pin owns this vnode
+    // Optional lazy MMIO mapping. It owns leaf publication and revocation.
+    MappingFaultResult (*deviceFault)(Process*, AddressSpaceState*, const MappingFaultSnapshot&,
+                                      uint64_t, uint32_t) = nullptr;
 };
 // Adopts one existing object pin on success; on allocation failure the caller
 // still owns that pin. The descriptor's final callback consumes it exactly once.
