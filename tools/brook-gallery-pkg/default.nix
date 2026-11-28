@@ -6,7 +6,18 @@ let
   # Brook has no AccountsService/Malcontent system service. In this pinned
   # Flatpak release enabling Malcontent blocks even per-user app deployments
   # when the system bus is absent.
-  flatpak = pkgs.flatpak.override { withMalcontent = false; };
+  # Bubblewrap 0.11 resolves the destination after binding a user namespace
+  # token. 0.12 opens the bind mount directly and supports Brook's typed token.
+  bubblewrap = pkgs.bubblewrap.overrideAttrs (final: {
+    version = "0.12.0";
+    src = pkgs.fetchFromGitHub {
+      owner = "containers";
+      repo = "bubblewrap";
+      rev = "v${final.version}";
+      hash = "sha256-VnhJ5bej3/GTHcU8+AkyR7f3J0KKDuoc94SFxo4grhk=";
+    };
+  });
+  flatpak = pkgs.flatpak.override { inherit bubblewrap; withMalcontent = false; };
   typelibPath = pkgs.lib.makeSearchPath "lib/girepository-1.0" [ flatpak pkgs.ostree pkgs.glib ];
   libraryPath = pkgs.lib.makeLibraryPath [ flatpak pkgs.ostree ];
 in
