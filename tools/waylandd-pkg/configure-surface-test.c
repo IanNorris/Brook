@@ -94,8 +94,8 @@ static uint32_t configure_serial(struct wl_display *display, int fd, uint32_t ob
 }
 static void check_managed_resize(struct wl_display *display, struct wl_client *client, int fd)
 {
-    const unsigned previous_scale = g_output_scale;
-    g_output_scale = 2;
+    const unsigned previous_scale = g_output_scale120;
+    g_output_scale120 = 2 * BROOK_WL_SCALE_ONE;
     screen_width = 3200;
     screen_height = 1800;
     struct brook_surface surface = {0};
@@ -167,13 +167,13 @@ static void check_managed_resize(struct wl_display *display, struct wl_client *c
     wl_resource_destroy(surface.xdg_toplevel);
     wl_resource_destroy(surface.xdg_surface);
     wl_resource_destroy(surface.resource);
-    g_output_scale = previous_scale;
+    g_output_scale120 = previous_scale;
 }
 
 static void check_toplevel_versions(struct wl_display *display, struct wl_client *client, int fd)
 {
-    const unsigned previous_scale = g_output_scale;
-    g_output_scale = 2;
+    const unsigned previous_scale = g_output_scale120;
+    g_output_scale120 = 2 * BROOK_WL_SCALE_ONE;
     for (int version = 3; version <= BROOK_XDG_WM_BASE_VERSION; ++version) {
         screen_width = 3200; screen_height = 1800;
         struct brook_surface surface = {0};
@@ -211,7 +211,7 @@ static void check_toplevel_versions(struct wl_display *display, struct wl_client
         while (recv(fd, deleted, sizeof(deleted), MSG_DONTWAIT) > 0) {}
     }
     screen_width = screen_height = 0;
-    g_output_scale = previous_scale;
+    g_output_scale120 = previous_scale;
 }
 int main(void) {
     int sockets[2]; assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) == 0);

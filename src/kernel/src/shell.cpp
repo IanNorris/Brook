@@ -166,8 +166,6 @@ static constexpr const char* g_defaultEnvp[] = {
     // e.g. bsnes-hd failed with "cannot open display: :0". With this list
     // the prefixed value still ends in a valid ",x11" entry.
     "GDK_BACKEND=wayland,x11",
-    "GDK_SCALE=1",
-    "GDK_DPI_SCALE=1",
     "GSETTINGS_BACKEND=memory",
     "GIO_USE_VFS=local",
     "NO_AT_BRIDGE=1",

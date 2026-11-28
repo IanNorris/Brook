@@ -87,9 +87,9 @@ static void test_fractional_protocol(void) {
     assert(surface_pointer_fixed(surface,6)==5*256);
     assert(logical_to_physical(-3,144)==-4);
     applied_percent=135;
-    output_refresh(1);
-    assert(g_output_scale120==162 && g_output_scale==1);
     expected_width=8;expected_height=4;
+    output_refresh(1);
+    assert(g_output_scale120==162 && output_client_scale(client,0)==2);
     commit_pixels(surface,pixels,8,4);
     assert(surface_render(surface));
     assert(native_width==8 && native_height==4 && framebuffer[31]==pixels[31]);

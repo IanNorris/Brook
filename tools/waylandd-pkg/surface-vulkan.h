@@ -80,7 +80,11 @@ static int surface_vulkan_compose(struct brook_surface *root,const struct brook_
         const struct brook_draw *d=draws+i;const struct brook_view *view=d->view;
         const struct brook_image *image=view->image;const struct brook_geometry *g=&view->geometry;
         int64_t x=logical_to_physical(d->x,scale),y=logical_to_physical(d->y,scale);
+        int64_t w=logical_to_physical(d->x+g->w,scale)-x;
+        int64_t h=logical_to_physical(d->y+g->h,scale)-y;
+        /* The compute shader samples nearest. Let the CPU filter fractional shrink. */
         if(!image->pixels || g->transform || ((g->sx|g->sy|g->sw|g->sh)&255) ||
+           (scale % BROOK_WL_SCALE_ONE && (g->sw > w*256 || g->sh > h*256)) ||
            x<-(int64_t)16384 || x>16384 || y<-(int64_t)16384 || y>16384) {
 #ifdef BROOK_WAYLAND_VULKAN_TEST
             ++brook_vulkan_test_fallback;
@@ -89,7 +93,7 @@ static int surface_vulkan_compose(struct brook_surface *root,const struct brook_
         }
         layers[n++]=(struct BrookVkSurfaceLayer){image->pixels,image->width,image->height,
             g->sx/256,g->sy/256,g->sw/256,g->sh/256,(int32_t)x,(int32_t)y,
-            logical_to_physical(d->x+g->w,scale)-x,logical_to_physical(d->y+g->h,scale)-y};
+            (int32_t)w,(int32_t)h};
     }
     BrookVkResult result=brook_vk_surface_compose(renderer,root->vfb_w,root->vfb_h,layers,n,
         root->composite,(size_t)root->vfb_w*root->vfb_h);

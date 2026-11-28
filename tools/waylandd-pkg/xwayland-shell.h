@@ -34,7 +34,7 @@ static int xwayland_attach_client(struct wl_client *client) {
 static bool xwayland_global_filter(const struct wl_client *client,
                                   const struct wl_global *global,void *data) {
     (void)data;
-    if (global==g_xwayland_shell_global || output_global_xwayland_only(global)) return client==g_xwayland_client;
+    if (global==g_xwayland_shell_global) return client==g_xwayland_client;
     return 1;
 }
 static void xwayland_object_destroy(struct wl_client *client,struct wl_resource *resource) {

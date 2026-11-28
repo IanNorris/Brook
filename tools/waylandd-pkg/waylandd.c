@@ -159,7 +159,7 @@ static uint32_t g_trace_input_max_ms, g_trace_dispatch_max_ms;
  * device pixels ("apps scale themselves", told by brook-xwm's Xft.dpi and
  * XSETTINGS); only windows the XWM marks BXWM_SCALED are presented at the
  * output scale (see xwayland-xwm.h). */
-static uint32_t g_output_scale=1;
+static uint32_t g_output_scale=1; /* Xwayland legacy geometry/DPI */
 enum { BROOK_WL_SCALE_ONE=120 };
 static uint32_t g_output_scale120=BROOK_WL_SCALE_ONE;
 
@@ -445,6 +445,9 @@ struct brook_surface {
     int role; /* permanent: 1=xdg, 2=subsurface, 3=cursor, 4=Xwayland */
     struct wl_resource *resource;
     struct wl_resource *fractional_scale;
+    unsigned output_index, output_mask, entered_outputs;
+    uint32_t preferred_scale, preferred_scale120;
+    uint32_t rendered_scale;
     struct pointer_region input_region,pending_input_region;
     int input_region_pending;
     /* A revoked pointer lock stays inhibited for this surface until the
@@ -454,6 +457,7 @@ struct brook_surface {
     struct brook_buffer *pending_buffer;
     uint64_t trace_pending_attachment, trace_pending_epoch;
     int pending_attach;
+    int32_t pending_offset_x, pending_offset_y;
     /* Own committed SHM pixels after releasing the client's buffer. Never use
      * the shared kernel VFB as the backing store for a surface tree. */
     uint32_t *image, *composite;
@@ -725,16 +729,25 @@ static int client_native_scale(struct wl_client *client){
     if(n->native)fprintf(stderr,"[waylandd] client pid=%d: native scale (physical pixels)\n",(int)pid);
     return n->native;
 }
+static uint32_t output_scale120(unsigned index);
+static void output_surface_preferences(struct brook_surface *s);
+static void output_size(unsigned index, uint32_t *width, uint32_t *height);
+
+static const struct brook_surface *surface_output_root(const struct brook_surface *s) {
+    for (unsigned depth = 0; depth < 64 && (s->tree.parent || s->popup_parent); ++depth)
+        s = s->tree.parent ? s->tree.parent->user : s->popup_parent;
+    return s;
+}
+
+
 static uint32_t surface_output_scale(const struct brook_surface *s) {
     if (s->is_cursor && s->cursor_output_scale) return s->cursor_output_scale;
-    bool fractional=s->fractional_scale!=NULL;
-    for (unsigned depth=0; depth<64 && (s->tree.parent || s->popup_parent); ++depth) {
-        s=s->tree.parent?s->tree.parent->user:s->popup_parent;
-        fractional|=s->fractional_scale!=NULL;
-    }
-    if (s->role==4) return xwayland_surface_scale(s)*BROOK_WL_SCALE_ONE;
+    const struct brook_surface *root=surface_output_root(s);
+    if (root->role==4) return xwayland_surface_scale(root)*BROOK_WL_SCALE_ONE;
     if (s->resource && client_native_scale(wl_resource_get_client(s->resource))) return BROOK_WL_SCALE_ONE;
-    return fractional?g_output_scale120:g_output_scale*BROOK_WL_SCALE_ONE;
+    /* Output placement is independent of whether this client requests
+     * fractional-scale or buffers at its preferred integer scale. */
+    return output_scale120(root->output_index);
 }
 static wl_fixed_t surface_pointer_fixed(const struct brook_surface *s,int32_t physical) {
     int64_t value=(int64_t)physical*256*BROOK_WL_SCALE_ONE/surface_output_scale(s);
@@ -754,8 +767,7 @@ static void surface_strip_commit(struct brook_surface *s, struct brook_image *ol
  * output and answers with WM_EVT_RESIZED carrying WM_RESIZE_FULLSCREEN, which
  * configures the client (fullscreen state, output size); leaving restores the
  * earlier geometry the same way. A request made before the window exists is
- * applied when it is created. There is one output, so set_fullscreen's
- * output argument is ignored. */
+ * applied when it is created. The kernel selects the fullscreen output. */
 static void toplevel_apply_fullscreen(struct brook_surface *s) {
     if (!s || !s->wm_id || !s->xdg_toplevel || !!s->want_fullscreen==!!s->toplevel_fullscreen) return;
     long rc=wm_set_fullscreen(s->wm_id,s->want_fullscreen);
@@ -775,7 +787,6 @@ static struct brook_image *nv_layer_image(struct brook_buffer *buffer,int *uncer
 static struct brook_image *intel_dmabuf_snapshot(const struct brook_dmabuf_buffer *db,int *uncertain);
 static struct brook_image *intel_dmabuf_defer(struct brook_buffer *buffer);
 static void intel_pending_poll(void);
-static int output_global_xwayland_only(const struct wl_global *global);
 #include "xwayland-shell.h"
 #include "xwayland-xwm.h"
 
@@ -887,7 +898,11 @@ static void surface_destroy(struct wl_client *c, struct wl_resource *r) {
 }
 static void surface_attach(struct wl_client *c, struct wl_resource *r,
                            struct wl_resource *buffer, int32_t x, int32_t y) {
-    (void)x; (void)y;
+    const bool legacy_offset = wl_resource_get_version(r) < WL_SURFACE_OFFSET_SINCE_VERSION;
+    if (!legacy_offset && (x || y)) {
+        wl_resource_post_error(r, WL_SURFACE_ERROR_INVALID_OFFSET, "attach offsets require wl_surface.offset");
+        return;
+    }
     struct brook_surface *s = wl_resource_get_user_data(r);
     struct brook_buffer *next=buffer?buffer_hold(buffer):NULL;
     if (buffer && !next) {
@@ -898,6 +913,7 @@ static void surface_attach(struct wl_client *c, struct wl_resource *r,
     buffer_drop(s->pending_buffer);
     s->pending_buffer = next;
     s->pending_attach = 1;
+    if (legacy_offset) { s->pending_offset_x = x; s->pending_offset_y = y; }
     s->trace_pending_attachment = 0;
     if (g_buffer_trace.pid && next) {
         pid_t pid;
@@ -921,6 +937,8 @@ static void surface_attach(struct wl_client *c, struct wl_resource *r,
         }
     }
 }
+/* Retained uploads repaint the full view: logical and buffer damage are
+ * both already covered, regardless of transform, viewport or scale. */
 static void surface_damage(struct wl_client *c, struct wl_resource *r,
                            int32_t x, int32_t y, int32_t w, int32_t h) {
     (void)c; (void)r; (void)x; (void)y; (void)w; (void)h;
@@ -1249,7 +1267,7 @@ static void surface_cursor_commit(struct brook_surface *s) {
 static void toplevel_output_size(const struct brook_surface *s, uint32_t *width, uint32_t *height)
 {
     *width = *height = 0;
-    wm_get_screen_info(width, height);
+    output_size(surface_output_root(s)->output_index, width, height);
     const uint32_t scale = surface_output_scale(s);
     *width=physical_to_logical(*width,scale);
     *height=physical_to_logical(*height,scale);
@@ -1463,6 +1481,13 @@ static void surface_commit(struct wl_client *c,struct wl_resource *r) {
         }
     }
     int committed=surface_tree_commit(s,image),published=1;
+    if (s->is_cursor && committed>0) {
+        const int64_t x=(int64_t)s->cursor_hot_x-s->pending_offset_x;
+        const int64_t y=(int64_t)s->cursor_hot_y-s->pending_offset_y;
+        s->cursor_hot_x=x<INT32_MIN?INT32_MIN:x>INT32_MAX?INT32_MAX:(int32_t)x;
+        s->cursor_hot_y=y<INT32_MIN?INT32_MIN:y>INT32_MAX?INT32_MAX:(int32_t)y;
+    }
+    s->pending_offset_x=s->pending_offset_y=0;
     if (!committed) wl_client_post_no_memory(c);
     else if (committed>0 && s->is_cursor) surface_cursor_commit(s);
     else if (committed>0 && !bt_effective_sync(&s->tree)) published=surface_repaint(s);
@@ -1504,7 +1529,10 @@ static void surface_damage_buffer(struct wl_client *c, struct wl_resource *r,
     (void)c; (void)r; (void)x; (void)y; (void)w; (void)h;
 }
 static void surface_offset(struct wl_client *c, struct wl_resource *r, int32_t x, int32_t y) {
-    (void)c; (void)r; (void)x; (void)y;
+    (void)c;
+    struct brook_surface *s=wl_resource_get_user_data(r);
+    s->pending_offset_x=x;
+    s->pending_offset_y=y;
 }
 
 static const struct wl_surface_interface surface_impl = {
@@ -1608,6 +1636,7 @@ static void compositor_create_surface(struct wl_client *client,
     s->next = g_surfaces;
     g_surfaces = s;
     wl_resource_set_implementation(sr, &surface_impl, s, surface_destroy_userdata);
+    output_surface_preferences(s);
 }
 
 static void region_destroy(struct wl_client *c, struct wl_resource *r) {
@@ -1951,6 +1980,7 @@ static void xdg_surface_get_popup(struct wl_client *c, struct wl_resource *r,
     if (!pr) { wl_client_post_no_memory(c); return; }
     wl_resource_set_implementation(pr, &xdg_popup_impl, s, xdg_popup_resource_destroy);
     s->xdg_popup = pr;
+    waylandd_send_enter_for_surface(s->resource);
     fprintf(stderr, "[waylandd] xdg_surface.get_popup id=%u parent_wm=%u size=%dx%d at (%d,%d)\n",
             id, s->popup_parent ? s->popup_parent->wm_id : 0,
             s->popup_w, s->popup_h, s->popup_x, s->popup_y);
@@ -2305,7 +2335,8 @@ static void pointer_set_cursor(struct wl_client *c, struct wl_resource *r,
                 wl_resource_post_error(r,WL_POINTER_ERROR_ROLE,"surface already has a role");return;
             }
             cs->role=3;cs->is_cursor = 1;
-            cs->cursor_output_scale=sc->entered_surface?surface_output_scale(sc->entered_surface):g_output_scale*BROOK_WL_SCALE_ONE;
+            cs->cursor_output_scale=sc->entered_surface?surface_output_scale(sc->entered_surface):g_output_scale120;
+            output_surface_preferences(cs);
             cs->cursor_hot_x = hx;
             cs->cursor_hot_y = hy;
             struct brook_surface *owner = sc->entered_surface;
@@ -2500,21 +2531,13 @@ static void seat_bind(struct wl_client *client, void *data,
         wl_seat_send_name(r, "brook-seat");
 }
 
-/* wl_output. Native clients see one output: the primary (WM_GET_SCREEN_INFO),
- * so they size to one monitor. Xwayland additionally gets one global per
- * further enabled output (WM_GET_OUTPUTS), each at its desktop position:
- * its X screen is the union of its wl_outputs, and with only the primary an
- * X window on another head (Steam Friends at x=4025 beside a 3840-wide head
- * 0) lay outside the X root, so X clamped the pointer to the root and the
- * window never received clicks. We track every bound output resource so
- * that we can send wl_surface.enter to associate surfaces with their output —
- * GDK/GTK refuse to compute a sane natural size for a toplevel that
- * isn't on any monitor, and end up clamping at 65535 px. */
+/* Track per-head output geometry and every bound wl_output resource.
+ * Xwayland uses the physical layout for its X root and continues to bind at 1x. */
 #include "brook-outputs.h"
 struct brook_output {
     struct wl_resource *resource;
     struct wl_listener  destroy;
-    unsigned index;      /* 0 primary; else g_xoutputs[index] (Xwayland only) */
+    unsigned index;      /* 0 primary; BROOK_OUTPUTS_MAX after removal */
     struct brook_output *next;
 };
 static struct brook_output *g_outputs = NULL;
@@ -2525,10 +2548,78 @@ struct brook_xoutput { struct wl_global *global; struct brook_output_desc desc; 
 static struct brook_xoutput g_xoutputs[BROOK_OUTPUTS_MAX];
 static uint64_t g_xoutputs_generation;
 static int g_xoutputs_known;
-static int output_global_xwayland_only(const struct wl_global *global) {
-    for (unsigned i = 1; i < BROOK_OUTPUTS_MAX; ++i)
-        if (global && g_xoutputs[i].global == global) return 1;
-    return 0;
+static uint32_t output_scale120(unsigned index) {
+    if (!index || !g_xoutputs[index].global) return g_output_scale120;
+    const uint32_t percent=g_xoutputs[index].desc.scale_percent;
+    return percent>=100 && percent<=200 ? percent*BROOK_WL_SCALE_ONE/100 : g_output_scale120;
+}
+
+static uint32_t output_integer_scale(uint32_t scale120) {
+    return (scale120+BROOK_WL_SCALE_ONE-1)/BROOK_WL_SCALE_ONE;
+}
+
+static uint32_t output_client_scale(struct wl_client *client, unsigned index) {
+    if (client==g_xwayland_client || client_native_scale(client)) return 1;
+    return output_integer_scale(output_scale120(index));
+}
+
+static void output_size(unsigned index, uint32_t *width, uint32_t *height) {
+    const struct brook_output_desc *d=&g_xoutputs[index].desc;
+    if (d->width && d->height && (!index || g_xoutputs[index].global)) {
+        *width=d->width;
+        *height=d->height;
+    } else if (wm_get_screen_info(width,height)) {
+        *width=g_output_width;
+        *height=g_output_height;
+    }
+}
+
+static void output_surface_preferences(struct brook_surface *s) {
+    struct wl_client *client=wl_resource_get_client(s->resource);
+    const uint32_t units=client==g_xwayland_client ? BROOK_WL_SCALE_ONE : surface_output_scale(s);
+    const uint32_t integer=output_integer_scale(units);
+    if (wl_resource_get_version(s->resource)>=WL_SURFACE_PREFERRED_BUFFER_SCALE_SINCE_VERSION &&
+        s->preferred_scale!=integer) {
+        wl_surface_send_preferred_buffer_scale(s->resource,integer);
+        s->preferred_scale=integer;
+    }
+    if (s->fractional_scale && s->preferred_scale120!=units) {
+        wp_fractional_scale_v1_send_preferred_scale(s->fractional_scale,units);
+        s->preferred_scale120=units;
+    }
+}
+
+static uint64_t output_overlap(const BrookWindowState *window, const struct brook_output_desc *output) {
+    const int64_t wx=window->client_x, wy=window->client_y;
+    const int64_t ox=output->x, oy=output->y;
+    const int64_t x0=wx>ox?wx:ox, y0=wy>oy?wy:oy;
+    const int64_t wx1=wx+window->width, wy1=wy+window->height;
+    const int64_t ox1=ox+output->width, oy1=oy+output->height;
+    const int64_t x1=wx1<ox1?wx1:ox1, y1=wy1<oy1?wy1:oy1;
+    return x1>x0 && y1>y0 ? (uint64_t)(x1-x0)*(y1-y0) : 0;
+}
+
+static void output_select(struct brook_surface *s) {
+    if (!s->xdg_toplevel || !s->wm_id) return;
+    BrookWindowState window={0};
+    if (syscall(BROOK_SYS_WM_WINDOW_STATE,(long)s->wm_id,0L,(long)&window,(long)sizeof(window),0L,0L) ||
+        window.version!=BROOK_WINDOW_STATE_VERSION || window.window!=s->wm_id) return;
+    unsigned best=s->output_index;
+    if (best && !g_xoutputs[best].global) best=0;
+    uint64_t largest=0;
+    unsigned mask=0;
+    for (unsigned i=0;i<BROOK_OUTPUTS_MAX;++i) {
+        if (i && !g_xoutputs[i].global) continue;
+        const uint64_t area=output_overlap(&window,&g_xoutputs[i].desc);
+        if (!area) continue;
+        mask|=1u<<i;
+        if (area>largest || (area==largest && i==s->output_index)) {
+            largest=area;
+            best=i;
+        }
+    }
+    s->output_index=best;
+    s->output_mask=mask?mask:1u<<best;
 }
 
 static void output_resource_destroyed(struct wl_listener *l, void *data) {
@@ -2542,18 +2633,27 @@ static void output_resource_destroyed(struct wl_listener *l, void *data) {
     free(o);
 }
 
-void waylandd_send_enter_for_surface(struct wl_resource *surface_resource);
+static unsigned output_surface_mask(const struct brook_surface *s) {
+    const struct brook_surface *root=surface_output_root(s);
+    if (!(s->xdg_toplevel || s->xdg_popup || s->subsurface_parent)) return 0;
+    return root->output_mask ? root->output_mask : 1u;
+}
+
 void waylandd_send_enter_for_surface(struct wl_resource *surface_resource) {
-    if (!surface_resource) return;
-    struct wl_client *sc = wl_resource_get_client(surface_resource);
-    for (struct brook_output *o = g_outputs; o; o = o->next) {
-        if (o->index) continue; /* the primary only, as before */
-        if (wl_resource_get_client(o->resource) == sc) {
-            wl_surface_send_enter(surface_resource, o->resource);
-            fprintf(stderr, "[waylandd] wl_surface.enter sent (output res=%p)\n",
-                    (void*)o->resource);
-        }
+    struct brook_surface *s=wl_resource_get_user_data(surface_resource);
+    const unsigned mask=output_surface_mask(s);
+    /* Root selection and each surface's previously advertised mask are
+     * separate: a parent and each of its children have separate enter events. */
+    const unsigned previous=s->entered_outputs;
+    struct wl_client *client=wl_resource_get_client(surface_resource);
+    for (struct brook_output *o=g_outputs; o; o=o->next) {
+        if (o->index>=BROOK_OUTPUTS_MAX || wl_resource_get_client(o->resource)!=client) continue;
+        const unsigned bit=1u<<o->index;
+        if ((previous&bit) && !(mask&bit)) wl_surface_send_leave(surface_resource,o->resource);
+        if ((mask&bit) && !(previous&bit)) wl_surface_send_enter(surface_resource,o->resource);
     }
+    s->entered_outputs=mask;
+    output_surface_preferences(s);
 }
 
 static void output_release(struct wl_client *c, struct wl_resource *r) {
@@ -2565,9 +2665,11 @@ static const struct wl_output_interface output_impl = {
 static void output_send_size(struct wl_resource *r, unsigned index) {
     /* wl_output.mode uses device pixels for every client. Xwayland binds
      * at scale 1; its millimetre dimensions still reflect Brook's DPI. */
-    const uint32_t mm_scale = wl_resource_get_client(r) == g_xwayland_client ? g_output_scale : 1;
+    const uint32_t mm_scale = wl_resource_get_client(r)==g_xwayland_client ? g_output_scale : 1;
     const struct brook_output_desc *d = index ? &g_xoutputs[index].desc : NULL;
-    const uint32_t width = d ? d->width : g_output_width, height = d ? d->height : g_output_height;
+    const struct brook_output_desc *primary=&g_xoutputs[0].desc;
+    const uint32_t width = d ? d->width : primary->width ? primary->width : g_output_width;
+    const uint32_t height = d ? d->height : primary->height ? primary->height : g_output_height;
     const int32_t mm_width = (int32_t)(((uint64_t)width * 254 + 480) / 960 / mm_scale);
     const int32_t mm_height = (int32_t)(((uint64_t)height * 254 + 480) / 960 / mm_scale);
     char model[24];snprintf(model, sizeof(model), "vfb-%u", index);
@@ -2581,7 +2683,7 @@ static void output_bind_index(struct wl_client *client, uint32_t version, uint32
 static void output_bind_extra(struct wl_client *client, void *data, uint32_t version, uint32_t id) {
     output_bind_index(client, version, id, (unsigned)(uintptr_t)data);
 }
-/* Xwayland's extra outputs follow WM_GET_OUTPUTS: a head that appears later
+/* Secondary outputs follow WM_GET_OUTPUTS: a head that appears later
  * (head 1 after GSP-RM starts) gets a global; a changed one is resent; a
  * vanished one is removed. Returns 1 when anything changed. */
 static int output_sync_extra(void) {
@@ -2591,7 +2693,7 @@ static int output_sync_extra(void) {
     long n = syscall(BROOK_SYS_WM_GET_OUTPUTS, (long)&header, (long)descs, (long)BROOK_OUTPUTS_MAX);
     if (n < 0) return 0;
     /* Test only (single-head VMs): /etc/waylandd-test-output "WxH+X+Y" adds a
-     * virtual second output for Xwayland when the kernel reports one. */
+     * virtual second output when the kernel reports one. */
     static int test_read; static struct brook_output_desc test_desc;
     if (!test_read) {
         test_read = 1;
@@ -2601,7 +2703,7 @@ static int output_sync_extra(void) {
             if (fscanf(f, "%ux%u%d%d", &w, &h, &x, &y) == 4 && w && h && w <= 16384 && h <= 16384) {
                 test_desc = (struct brook_output_desc){1, x, y, w, h, 60000, 100,
                     BROOK_OUTPUT_CONNECTED | BROOK_OUTPUT_ENABLED, "BROOK-TEST"};
-                fprintf(stderr, "[waylandd] test output %ux%u%+d%+d for Xwayland\n", w, h, x, y);
+                fprintf(stderr, "[waylandd] test output %ux%u%+d%+d\n", w, h, x, y);
             }
             fclose(f);
         }
@@ -2609,6 +2711,9 @@ static int output_sync_extra(void) {
     if (test_desc.width && n == 1) { descs[1] = test_desc; n = 2; }
     if (g_xoutputs_known && header.generation == g_xoutputs_generation) return 0;
     g_xoutputs_known = 1; g_xoutputs_generation = header.generation;
+    const struct brook_output_desc primary=n>0?descs[0]:(struct brook_output_desc){0};
+    const int primary_changed=memcmp(&g_xoutputs[0].desc,&primary,sizeof(primary))!=0;
+    g_xoutputs[0].desc=primary;
     int changed = 0;
     for (unsigned i = 1; i < BROOK_OUTPUTS_MAX; ++i) {
         struct brook_xoutput *x = &g_xoutputs[i];
@@ -2616,16 +2721,31 @@ static int output_sync_extra(void) {
             descs[i].width && descs[i].height && descs[i].width <= INT32_MAX && descs[i].height <= INT32_MAX;
         if (!live) {
             if (x->global) {
-                fprintf(stderr, "[waylandd] Xwayland output %u removed\n", i);
-                wl_global_destroy(x->global); x->global = NULL; changed = 1;
-                for (struct brook_output *o = g_outputs; o; o = o->next) if (o->index == i) o->index = 0;
+                fprintf(stderr, "[waylandd] output %u removed\n", i);
+                for (struct brook_output *o=g_outputs; o; o=o->next) {
+                    if (o->index!=i) continue;
+                    for (struct brook_surface *s=g_surfaces;s;s=s->next)
+                        if ((s->entered_outputs&(1u<<i)) &&
+                            wl_resource_get_client(s->resource)==wl_resource_get_client(o->resource))
+                            wl_surface_send_leave(s->resource,o->resource);
+                    o->index=BROOK_OUTPUTS_MAX;
+                }
+                wl_global_destroy(x->global);
+                x->global=NULL;
+                changed=1;
+                for (struct brook_surface *s=g_surfaces;s;s=s->next) {
+                    s->entered_outputs&=~(1u<<i);
+                    s->output_mask&=~(1u<<i);
+                    if (s->output_index==i) s->output_index=0;
+                }
             }
             continue;
         }
         descs[i].name[sizeof(descs[i].name) - 1] = 0;
         if (x->global && !memcmp(&x->desc, &descs[i], sizeof(descs[i]))) continue;
+        const uint32_t old_scale=output_integer_scale(output_scale120(i));
         x->desc = descs[i]; changed = 1;
-        fprintf(stderr, "[waylandd] Xwayland output %u %ux%u%+d%+d \"%s\"\n", i,
+        fprintf(stderr, "[waylandd] output %u %ux%u%+d%+d \"%s\"\n", i,
                 descs[i].width, descs[i].height, descs[i].x, descs[i].y, descs[i].name);
         if (!x->global) {
             x->global = wl_global_create(g_display, &wl_output_interface, 4, (void *)(uintptr_t)i, output_bind_extra);
@@ -2634,17 +2754,20 @@ static int output_sync_extra(void) {
         for (struct brook_output *o = g_outputs; o; o = o->next) {
             if (o->index != i) continue;
             output_send_size(o->resource, i);
-            if (wl_resource_get_version(o->resource) >= 2) wl_output_send_done(o->resource);
+            if (wl_resource_get_version(o->resource)>=2) {
+                if (old_scale!=output_integer_scale(output_scale120(i)))
+                    wl_output_send_scale(o->resource,output_client_scale(wl_resource_get_client(o->resource),i));
+                wl_output_send_done(o->resource);
+            }
         }
     }
-    return changed;
+    return changed | (primary_changed ? 2 : 0);
 }
 
 static void output_refresh(uint32_t now) {
     g_output_checked_ms = now;
-    (void)output_sync_extra();
+    const bool primary_changed=output_sync_extra()&2;
     const uint32_t previous_scale=g_output_scale120;
-    const uint32_t previous_legacy=g_output_scale;
     output_scale_sample(0);
     const int scale_changed=previous_scale!=g_output_scale120;
     uint32_t width, height;
@@ -2655,20 +2778,40 @@ static void output_refresh(uint32_t now) {
         g_output_width=width;
         g_output_height=height;
     }
-    if (!scale_changed && !size_changed) return;
-    for (struct brook_output *o=g_outputs; o; o=o->next) {
-        const bool xwayland=wl_resource_get_client(o->resource)==g_xwayland_client;
-        output_send_size(o->resource, o->index);
-        if (wl_resource_get_version(o->resource)>=2) {
-            if (previous_legacy!=g_output_scale)
-                wl_output_send_scale(o->resource,xwayland || client_native_scale(wl_resource_get_client(o->resource))?1:g_output_scale);
-            wl_output_send_done(o->resource);
+    if (scale_changed || size_changed || primary_changed) {
+        for (struct brook_output *o=g_outputs; o; o=o->next) {
+            if (o->index) continue;
+            output_send_size(o->resource,0);
+            if (wl_resource_get_version(o->resource)>=2) {
+                if (output_integer_scale(previous_scale)!=output_integer_scale(g_output_scale120))
+                    wl_output_send_scale(o->resource,output_client_scale(wl_resource_get_client(o->resource),0));
+                wl_output_send_done(o->resource);
+            }
         }
     }
-    if (scale_changed) {
-        for (struct brook_surface *surface=g_surfaces; surface; surface=surface->next)
-            if (surface->fractional_scale && !client_native_scale(wl_resource_get_client(surface->fractional_scale)))
-                wp_fractional_scale_v1_send_preferred_scale(surface->fractional_scale,g_output_scale120);
+    for (struct brook_surface *s=g_surfaces; s; s=s->next) output_select(s);
+    for (struct brook_surface *s=g_surfaces; s; s=s->next) {
+        if (s->is_cursor && s->cursor_owner_wm) {
+            struct brook_surface *owner=find_surface_by_wm_id(s->cursor_owner_wm);
+            if (owner && s->cursor_output_scale!=surface_output_scale(owner)) {
+                s->cursor_output_scale=surface_output_scale(owner);
+                surface_cursor_commit(s);
+            }
+        }
+        waylandd_send_enter_for_surface(s->resource);
+        if (s->role==4 || !s->wm_id || !s->rendered_scale ||
+            s->rendered_scale==surface_output_scale(s) || s->configure_size_pending) continue;
+        const uint32_t scale=surface_output_scale(s);
+        if (s->xdg_toplevel && (s->toplevel_maximized || s->toplevel_fullscreen)) {
+            /* The WM owns managed physical bounds. Ask the app to render
+             * them in the new scale instead of resizing from the old view. */
+            s->configure_width=physical_to_logical(s->vfb_w,scale);
+            s->configure_height=physical_to_logical(s->vfb_h,scale);
+            s->configure_size_pending=1;
+            toplevel_send_state(s,s->configure_width,s->configure_height);
+        } else {
+            surface_repaint(s);
+        }
     }
 }
 
@@ -2706,7 +2849,7 @@ static void output_bind_index(struct wl_client *client, uint32_t version, uint32
 
     output_send_size(r, index);
     if (version >= 2) {
-        wl_output_send_scale(r, client==g_xwayland_client || client_native_scale(client)?1:g_output_scale);
+        wl_output_send_scale(r,output_client_scale(client,index));
         if (version >= 4) {
             char name[24];
             if (index) snprintf(name, sizeof(name), "%s", g_xoutputs[index].desc.name[0] ? g_xoutputs[index].desc.name : "BROOK-2");
@@ -2716,6 +2859,9 @@ static void output_bind_index(struct wl_client *client, uint32_t version, uint32
         }
         wl_output_send_done(r);
     }
+    for (struct brook_surface *s=g_surfaces;s;s=s->next)
+        if (wl_resource_get_client(s->resource)==client && (output_surface_mask(s)&(1u<<index)))
+            wl_surface_send_enter(s->resource,r);
 }
 
 /* PS/2 scancode set 1 → XKB keycode (keycode = scancode + 8). */
@@ -3669,7 +3815,8 @@ static void fractional_get(struct wl_client *client,struct wl_resource *manager,
     }
     surface->fractional_scale=resource;
     wl_resource_set_implementation(resource,&fractional_impl,surface,fractional_resource_destroyed);
-    wp_fractional_scale_v1_send_preferred_scale(resource,client_native_scale(client)?BROOK_WL_SCALE_ONE:g_output_scale120);
+    surface->preferred_scale120=0;
+    output_surface_preferences(surface);
 }
 
 static const struct wp_fractional_scale_manager_v1_interface fractional_manager_impl={
@@ -5751,7 +5898,7 @@ int main(int argc, char **argv)
     if (wl_display_init_shm(g_display) < 0)
         fprintf(stderr, "[waylandd] WARN: wl_display_init_shm failed\n");
 
-    if (!wl_global_create(g_display, &wl_compositor_interface, 4, NULL, compositor_bind)) return 1;
+    if (!wl_global_create(g_display, &wl_compositor_interface, 6, NULL, compositor_bind)) return 1;
     if (!wl_global_create(g_display, &xdg_wm_base_interface, BROOK_XDG_WM_BASE_VERSION, NULL, wm_base_bind)) return 1;
     if (!wl_global_create(g_display, &wl_seat_interface, WL_POINTER_AXIS_VALUE120_SINCE_VERSION,
                           NULL, seat_bind)) return 1;

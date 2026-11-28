@@ -194,6 +194,7 @@ static int surface_window(struct brook_surface *s,struct brook_view *view) {
     if (!(s->xdg_toplevel || s->xdg_popup || xwayland)) return 1;
     if (!xwayland && !s->xdg_acked) return 1;
     const uint32_t scale=surface_output_scale(s);
+    s->rendered_scale=scale;
     const uint32_t max_logical=physical_to_logical(16384,scale);
     if (view->geometry.w>max_logical || view->geometry.h>max_logical) return 0;
     const uint32_t width=logical_to_physical(view->geometry.w,scale);
@@ -501,10 +502,11 @@ static int surface_render(struct brook_surface *root) {
         struct brook_geometry physical=*g;
         physical.w=logical_to_physical(d->x+g->w,scale)-dx;
         physical.h=logical_to_physical(d->y+g->h,scale)-dy;
-        /* Bit-exact with pixel_over over brook_geometry_pixel samples; see
-         * surface-blit.h. The first layer lands on the cleared composite. */
+        /* Fractional outputs may get an integer-scale fallback buffer.
+         * Filter the shrink; exact-size buffers keep their native pixels. */
         unsigned flags=(image->opaque?BROOK_BLIT_OPAQUE:view->opaque?BROOK_BLIT_FORCE_ALPHA:0)|
-            (i==0?BROOK_BLIT_DST_CLEAR:0);
+            (i==0?BROOK_BLIT_DST_CLEAR:0)|
+            (scale % BROOK_WL_SCALE_ONE ? BROOK_BLIT_FILTER_SHRINK : 0);
         if (!brook_blit_draw(root->composite,root->vfb_w,root->vfb_h,&physical,image->pixels,
                              image->width,image->height,dx,dy,flags)) return 0;
     }
