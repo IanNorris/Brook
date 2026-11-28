@@ -1970,6 +1970,7 @@ static bool g_cursorBuiltin = true;
 // have pointer focus, so without this the last client cursor (Chromium's
 // resize arrow at its edge) stays on screen everywhere.
 static CursorOwnership g_cursorOwnership;
+static uint32_t g_clientCursorOriginalSize=BROOK_CURSOR_SIZE_DEFAULT;
 // Zero-size starts keep these in .bss: the builtin copy is filled before it is
 // chosen (g_cursorBuiltinReady), and the logical frame is written by
 // ComposeCursor before ScaleCursor reads it.
@@ -2008,7 +2009,7 @@ static CursorShape CompositorCursorShape();
 static CursorImage g_cursorShapeSource{0, 0};
 static CursorShape g_cursorShapeLoaded = CursorShape::Arrow;
 
-static void CursorPrepareFrame(bool busy, uint64_t now)
+static void CursorPrepareFrame(bool busy, uint64_t now, uint32_t locatorPhase=0)
 {
     // Ownership follows the hover except while a button is held, so a drag
     // (selection, WM resize) keeps the cursor it started with.
@@ -2031,10 +2032,14 @@ static void CursorPrepareFrame(bool busy, uint64_t now)
         if (g_cursorShapeLoaded == shape) chosen = &g_cursorShapeSource;
     }
     const CursorImage& source = *chosen;
-    const uint32_t cursorScale = CursorPreferencePercent(WmGetAppliedScale(), WmCursorSize());
-    if (builtin && cursorScale!=100) ScaleCursor(source,g_cursorFrame,cursorScale);
+    const uint32_t size=WmCursorSize();
+    const uint32_t cursorScale=builtin?CursorPreferencePercent(WmGetAppliedScale(),size)
+                                      :ClientCursorPreferencePercent(size,g_clientCursorOriginalSize);
+    if (cursorScale!=100) ScaleCursor(source,g_cursorFrame,cursorScale);
     else g_cursorFrame=source;
     if (busy) AddCursorBusy(g_cursorFrame,now,WmCurrentPalette().borderActive);
+    if (locatorPhase && CursorPixelsHaveAlpha(g_cursorFrame.pixels,g_cursorFrame.width,g_cursorFrame.height))
+        AddCursorLocator(g_cursorFrame,locatorPhase,WmCurrentPalette().borderActive);
     SpinLockRelease(&g_cursorSourceLock);
 }
 static int32_t  g_cursorSaveW = 0;
@@ -2127,7 +2132,7 @@ static void CursorDraw(int32_t mx, int32_t my)
 }
 
 bool CompositorSetCursorImage(const uint32_t* pixels, uint32_t w, uint32_t h,
-                              int32_t hotX, int32_t hotY, uint64_t owner)
+                              int32_t hotX, int32_t hotY, uint64_t owner, uint32_t originalSize)
 {
     if (w > CURSOR_MAX || h > CURSOR_MAX || (w && h && !pixels)) return false;
     Process* self = ProcessCurrent();
@@ -2143,6 +2148,7 @@ bool CompositorSetCursorImage(const uint32_t* pixels, uint32_t w, uint32_t h,
         g_cursorSource.height = h;
         g_cursorSource.hotX = hotX;
         g_cursorSource.hotY = hotY;
+        g_clientCursorOriginalSize = originalSize ? originalSize : WmCursorSize();
         g_cursorSourceReady = true;
         g_cursorBuiltin = false;
     }
@@ -5575,7 +5581,15 @@ static void CompositorLoop()
     // Restore used the old frame's saved bounds. Publish the complete next
     // cursor frame before either CPU drawing or GPU upload begins.
     if (WmIsActive()) WmLaunchFeedbackPoll();
-    CursorPrepareFrame(WmIsActive() && WmLaunchBusy(), loopStartTick);
+    {
+        static CursorLocator locator;
+        int32_t locatorX=0,locatorY=0;
+        MouseGetPosition(&locatorX,&locatorY);
+        const bool cursorShown=WmIsActive() && MouseIsAvailable() && !WmPointerCaptureActive() &&
+            __atomic_load_n(&g_defaultCursorVisible,__ATOMIC_ACQUIRE)!=0;
+        CursorPrepareFrame(WmIsActive() && WmLaunchBusy(), loopStartTick,
+            locator.Phase(cursorShown && WmCursorLocator(),locatorX,locatorY,loopStartTick));
+    }
 
     bool clientFrame = false;
     uint64_t captureScene = 0;

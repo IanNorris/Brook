@@ -1,19 +1,23 @@
 # Input preferences
 
-Settings saves the keyboard layout and cursor size with the other desktop
-preferences. Restart Brook to apply them across the kernel, Wayland, Xwayland
-and new application processes. The settings can also be set under `[Desktop]`
-in `/data/home/.config/brook/settings.ini`.
+Settings saves these preferences under `[Desktop]` in
+`/data/home/.config/brook/settings.ini`. The cursor settings take effect
+when applied. The keyboard layout takes effect after a restart.
 
 - `keyboard_layout=gb` selects UK English. `keyboard_layout=us` selects US
   English. The Dell and RTX image builders expose `--keyboard-layout gb|us`
   and default to GB. Images without a layout marker default to US.
 - `cursor_size=24`, `32`, `48` or `64` selects the cursor theme size and
   scales the built-in arrow and resize cursors relative to size 24. The
-  desktop scale is applied to compositor-owned shapes. Client cursor
-  surfaces already carry their own scale. The compositor accepts images up
-  to 128 pixels per side. When an image is larger than the hardware cursor
-  plane, Brook draws it in the compositor or renderer.
+  desktop scale is applied to compositor-owned shapes. Wayland and
+  Xwayland cursor images keep their output scale and are resized relative to
+  the cursor preference at seat bind. Newly launched apps get the current
+  `XCURSOR_SIZE`. The compositor accepts images up to 128 pixels per side
+  and draws them itself when they exceed the hardware cursor plane.
+- `cursor_locator=1` shows an expanding ring on the first motion after
+  ten seconds of inactivity. Set it to `0` to disable it. The pointer
+  starts in the centre of the primary display and returns there if a
+  layout change leaves it outside all enabled displays.
 
 ## Trace pointer startup
 

@@ -121,9 +121,20 @@ static uint64_t NextPublication(Window& window) {
 static const DesktopMetrics* g_desktopMetrics = &DesktopMetric100;
 static uint32_t g_requestedScale = 100;
 static uint32_t g_cursorSize = BROOK_CURSOR_SIZE_DEFAULT;
+static bool g_cursorLocator = true;
 
 uint32_t WmCursorSize() { return __atomic_load_n(&g_cursorSize, __ATOMIC_ACQUIRE); }
-void WmSetCursorSize(uint32_t size) { __atomic_store_n(&g_cursorSize, size, __ATOMIC_RELEASE); }
+void WmSetCursorSize(uint32_t size)
+{
+    if (__atomic_exchange_n(&g_cursorSize, size, __ATOMIC_ACQ_REL) != size)
+        CompositorWake();
+}
+bool WmCursorLocator() { return __atomic_load_n(&g_cursorLocator, __ATOMIC_ACQUIRE); }
+void WmSetCursorLocator(bool enabled)
+{
+    if (__atomic_exchange_n(&g_cursorLocator, enabled, __ATOMIC_ACQ_REL) != enabled)
+        CompositorWake();
+}
 
 const DesktopMetrics& WmDesktopMetrics() { return *__atomic_load_n(&g_desktopMetrics,__ATOMIC_ACQUIRE); }
 uint32_t WmMetric(uint32_t base) { return static_cast<uint32_t>(WmDesktopMetrics().pixels(static_cast<int>(base))); }
@@ -387,6 +398,7 @@ static void WmRestoreTheme()
     uint32_t pointerSpeed=BROOK_POINTER_SPEED_DEFAULT;
     uint32_t keyboardLayout=KbdDefaultLayout();
     uint32_t cursorSize=BROOK_CURSOR_SIZE_DEFAULT;
+    bool cursorLocator=true;
     uint32_t touchpadTap=BROOK_TOUCHPAD_TAP_DEFAULT;
     VfsPath root{};Vnode* vn=nullptr;
     if(!VfsPathRoot(&root))vn=VfsOpenAt(root,root,"/data/home/.config/brook/settings.ini",0,0,0,nullptr);
@@ -445,6 +457,9 @@ static void WmRestoreTheme()
                         keyboardLayout=brook_keyboard_layout_parse(p+16,keyboardLayout);
                     if (!strncmp(p,"cursor_size=",12))
                         cursorSize=brook_cursor_size_parse(p+12,cursorSize);
+                    if (!strncmp(p,"cursor_locator=",15) &&
+                        (p[15]=='0' || p[15]=='1') && brook_input_tail(p+16))
+                        cursorLocator=p[15]=='1';
                     touchpadTap=brook_touchpad_tap_setting(touchpadTap,p);
                 }
                 if (!more) break;
@@ -473,6 +488,7 @@ static void WmRestoreTheme()
     WmSetProMode(proMode!=0);
     KbdSetLayout(keyboardLayout);
     WmSetCursorSize(cursorSize);
+    WmSetCursorLocator(cursorLocator);
     MouseTouchpadSetSpeed(pointerSpeed);
     MouseTouchpadSetTap(touchpadTap!=0);
     WmSetScale(selectedScale);

@@ -2,6 +2,22 @@
 #include <stdint.h>
 #include "display_output.h"
 namespace brook {
+// Use the primary output on the first usable layout and after an output
+// change that leaves the pointer outside every enabled output.
+inline void PlaceDesktopPointer(const OutputRect* rects,uint32_t count,
+                                bool& placed,int32_t& x,int32_t& y) {
+    const OutputRect* primary=nullptr;
+    for(uint32_t i=0;i<count;++i) {
+        if(rects[i].empty())continue;
+        if(!primary)primary=&rects[i];
+        if(placed&&rects[i].contains(x,y))return;
+    }
+    if(primary) {
+        x=static_cast<int32_t>(int64_t(primary->x)+primary->w/2);
+        y=static_cast<int32_t>(int64_t(primary->y)+primary->h/2);
+        placed=true;
+    }
+}
 // Accumulate fractional DPI gain so slow 150% motion is not rounded away.
 // Deltas passed to applications remain raw; only desktop position uses this.
 inline int32_t AdvanceDesktopPointer(int32_t position,int32_t delta,uint32_t bound,

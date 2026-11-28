@@ -133,6 +133,10 @@ def exercise(output, provider, client, image, layout, size, scale, build):
             if scale != 100:
                 wait_for(vm, serial, f'WM: desktop scale applied {scale}%')
             qmp = Qmp(sock)
+            # Begin at the corner for this fixture's keyboard/client-motion
+            # coordinates, regardless of the default pointer placement.
+            move(qmp, -900, -700)
+            time.sleep(.5)
             # Save both cursor positions with the same static background.
             image_a = screenshot(qmp, folder / 'cursor.ppm')
             move(qmp, 220 if scale>100 else 120, 90)
@@ -145,7 +149,7 @@ def exercise(output, provider, client, image, layout, size, scale, build):
                 send_key(qmp, *chord)
             wait_for(vm, serial, 'INPUT_PREFS_KEYS_PASS', 12)
             diff = ImageChops.difference(image_a, image_b)
-            # With i8042 disabled, the relative USB cursor starts at (0, 0).
+            # The setup above moved the relative USB cursor to (0, 0).
             box = diff.crop((0, 0, 128, 128)).getbbox()
             if not box:
                 raise RuntimeError('No pointer pixels changed at the initial pointer position')

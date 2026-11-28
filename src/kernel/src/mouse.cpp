@@ -130,6 +130,7 @@ static volatile uint32_t g_maxY     = 1080;
 // Zero-initialised (.bss). Guarded by g_pointerPositionLock.
 static brook::OutputRect g_pointerOutputs[brook::OutputMax];
 static uint32_t g_pointerOutputCount;
+static bool g_pointerPlaced;
 static void ClampPointerToOutputsLocked()
 {
     if (!brook::OutputMultiSupported) return; // one rect: the extent clamp is the clamp
@@ -793,9 +794,13 @@ void MouseSetBounds(uint32_t maxX, uint32_t maxY)
 {
     const auto flags=IrqSpinLockAcquire(&g_pointerPositionLock);
     g_maxX=maxX?maxX:1;g_maxY=maxY?maxY:1;
-    g_pointerOutputs[0]={0,0,g_maxX,g_maxY};g_pointerOutputCount=1;
-    if(g_mouseX>=static_cast<int32_t>(g_maxX))g_mouseX=static_cast<int32_t>(g_maxX)-1;
-    if(g_mouseY>=static_cast<int32_t>(g_maxY))g_mouseY=static_cast<int32_t>(g_maxY)-1;
+    const bool active=maxX && maxY;
+    g_pointerOutputs[0]={0,0,g_maxX,g_maxY};
+    g_pointerOutputCount=active?1:0;
+    int32_t x=g_mouseX,y=g_mouseY;
+    if(active)PlaceDesktopPointer(g_pointerOutputs,1,g_pointerPlaced,x,y);
+    else {x=0;y=0;g_pointerPlaced=false;}
+    g_mouseX=x;g_mouseY=y;
     g_fractionX=g_fractionY=0;
     IrqSpinLockRelease(&g_pointerPositionLock,flags);
 }
@@ -820,10 +825,9 @@ void MouseSetOutputBounds(const brook::OutputRect* rects, uint32_t count)
     g_maxX=uint32_t(right);g_maxY=uint32_t(bottom);
     for(uint32_t i=0;i<n;++i)g_pointerOutputs[i]=kept[i];
     g_pointerOutputCount=n;
-    if(g_mouseX>=static_cast<int32_t>(g_maxX))g_mouseX=static_cast<int32_t>(g_maxX)-1;
-    if(g_mouseY>=static_cast<int32_t>(g_maxY))g_mouseY=static_cast<int32_t>(g_maxY)-1;
-    g_fractionX=g_fractionY=0;
-    ClampPointerToOutputsLocked();
+    int32_t x=g_mouseX,y=g_mouseY;
+    PlaceDesktopPointer(kept,n,g_pointerPlaced,x,y);
+    g_mouseX=x;g_mouseY=y;
     g_fractionX=g_fractionY=0;
     IrqSpinLockRelease(&g_pointerPositionLock,flags);
 }

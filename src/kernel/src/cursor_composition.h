@@ -16,6 +16,76 @@ struct CursorImageStorage {
 using CursorImage = CursorImageStorage<CursorCapacity>;
 using HardwareCursorImage = CursorImageStorage<HardwareCursorCapacity>;
 
+inline bool PackHardwareCursor(const CursorImage& image, HardwareCursorImage& packed)
+{
+    if (image.width > HardwareCursorCapacity || image.height > HardwareCursorCapacity)
+        return false;
+    packed.width=image.width;
+    packed.height=image.height;
+    packed.hotX=image.hotX;
+    packed.hotY=image.hotY;
+    for (uint32_t row=0; row<packed.height; ++row)
+        __builtin_memcpy(packed.pixels + row*HardwareCursorCapacity,
+                         image.pixels + row*CursorCapacity, packed.width*sizeof(uint32_t));
+    return true;
+}
+
+struct CursorLocator {
+    static constexpr uint64_t IdleMs = 10000;
+    static constexpr uint32_t DurationMs = 460;
+    uint64_t lastMotion=0, start=0;
+    int32_t x=0, y=0;
+    bool tracking=false;
+
+    uint32_t Phase(bool enabled, int32_t mx, int32_t my, uint64_t now)
+    {
+        if (!enabled || !tracking) {
+            tracking=enabled;
+            x=mx; y=my; lastMotion=now; start=0;
+            return 0;
+        }
+        if (x!=mx || y!=my) {
+            if (now-lastMotion>=IdleMs) start=now;
+            lastMotion=now; x=mx; y=my;
+        }
+        if (!start || now-start>=DurationMs) return 0;
+        return static_cast<uint32_t>(now-start)+1;
+    }
+};
+
+// Compose an expanding ring below the current image without moving its tip.
+inline void AddCursorLocator(CursorImage& frame, uint32_t phase, uint32_t accent)
+{
+    if (!phase || phase>CursorLocator::DurationMs || frame.hotX<0 || frame.hotY<0 ||
+        static_cast<uint32_t>(frame.hotX)>=frame.width || static_cast<uint32_t>(frame.hotY)>=frame.height)
+        return;
+    const int32_t radius=12+static_cast<int32_t>(24*phase/CursorLocator::DurationMs);
+    const int32_t pad=radius+2;
+    const int32_t shiftX=frame.hotX<pad?pad-frame.hotX:0;
+    const int32_t shiftY=frame.hotY<pad?pad-frame.hotY:0;
+    const int32_t hotX=frame.hotX+shiftX,hotY=frame.hotY+shiftY;
+    const uint32_t priorWidth=frame.width,priorHeight=frame.height;
+    const uint32_t extentX=static_cast<uint32_t>(hotX+pad+1),extentY=static_cast<uint32_t>(hotY+pad+1);
+    const uint32_t width=priorWidth+shiftX>extentX?priorWidth+shiftX:extentX;
+    const uint32_t height=priorHeight+shiftY>extentY?priorHeight+shiftY:extentY;
+    if (width>CursorCapacity || height>CursorCapacity) return;
+    const uint32_t alpha=220u*(CursorLocator::DurationMs+1u-phase)/CursorLocator::DurationMs;
+    for (int32_t y=static_cast<int32_t>(height)-1; y>=0; --y)
+        for (int32_t x=static_cast<int32_t>(width)-1; x>=0; --x) {
+            const int32_t sx=x-shiftX,sy=y-shiftY;
+            uint32_t pixel=0;
+            if (sx>=0 && sy>=0 && static_cast<uint32_t>(sx)<priorWidth && static_cast<uint32_t>(sy)<priorHeight)
+                pixel=frame.pixels[sy*CursorCapacity+sx];
+            if (!(pixel>>24)) {
+                const int32_t dx=x-hotX,dy=y-hotY,distance=dx*dx+dy*dy;
+                if (distance>=(radius-1)*(radius-1) && distance<=(radius+1)*(radius+1))
+                    pixel=(alpha<<24)|(accent&0xffffffu);
+            }
+            frame.pixels[y*CursorCapacity+x]=pixel;
+        }
+    frame.width=width; frame.height=height; frame.hotX=hotX; frame.hotY=hotY;
+}
+
 inline bool CursorPixelsHaveAlpha(const uint32_t* pixels, uint32_t width, uint32_t height)
 {
     for (uint32_t row = 0; row < height; ++row)
@@ -89,8 +159,12 @@ inline constexpr uint32_t CursorPreferencePercent(uint32_t desktopScale, uint32_
     return (desktopScale * size + BROOK_CURSOR_SIZE_DEFAULT / 2) / BROOK_CURSOR_SIZE_DEFAULT;
 }
 
-// Scale only compositor-owned logical cursors. Client images are already in
-// physical pixels and must not pass through this a second time.
+inline constexpr uint32_t ClientCursorPreferencePercent(uint32_t size,uint32_t original)
+{
+    return (size*100 + original/2)/original;
+}
+
+// Scale a cursor image without moving the click-point relative to the shape.
 inline void ScaleCursor(const CursorImage& source,CursorImage& frame,uint32_t percent)
 {
     if (!percent) percent=100;

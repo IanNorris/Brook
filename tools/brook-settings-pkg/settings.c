@@ -31,7 +31,8 @@ static void slider_ignore_wheel(GtkWidget *slider){
 }
 static GtkWidget *pointer_slider,*pointer_status,*tap_check;
 static long pointer_speed=-1;
-static GtkWidget *keyboard_choice, *cursor_choice;
+static GtkWidget *keyboard_choice, *cursor_choice, *cursor_locator;
+static int cursor_live;
 static const unsigned cursor_sizes[] = {24, 32, 48, 64};
 static long touchpad_tap=-1;
 static uint32_t audio_control=BROOK_AUDIO_DEFAULT;
@@ -211,6 +212,13 @@ static gboolean follow_status(gpointer unused){
     if(available!=glass_available){glass_available=available;refresh_appearance();}
     return G_SOURCE_CONTINUE;
 }
+static long input_pref(long op,long value) {
+    return syscall(BROOK_SYS_INPUT_PREFERENCES,op,value,0L,0L,0L,0L);
+}
+static unsigned selected_cursor_size(void) {
+    const int index=cursor_choice?gtk_combo_box_get_active(GTK_COMBO_BOX(cursor_choice)):-1;
+    return index>=0 && (unsigned)index<G_N_ELEMENTS(cursor_sizes)?cursor_sizes[index]:BROOK_CURSOR_SIZE_DEFAULT;
+}
 static int save_appearance(uint64_t theme,unsigned scale,uint32_t appearance,
                            gboolean pro_mode,GError **error) {
     char *directory=g_path_get_dirname(settings_path);
@@ -241,9 +249,12 @@ static int save_appearance(uint64_t theme,unsigned scale,uint32_t appearance,
     g_key_file_set_integer(settings,"Desktop","taskbar_metrics",selected_metrics);
     if(pointer_speed>0)g_key_file_set_integer(settings,"Desktop","pointer_speed",(int)pointer_speed);
     g_key_file_set_string(settings,"Desktop","keyboard_layout",
-                          brook_keyboard_layout_name(gtk_combo_box_get_active(GTK_COMBO_BOX(keyboard_choice))));
-    g_key_file_set_integer(settings,"Desktop","cursor_size",
-                           cursor_sizes[gtk_combo_box_get_active(GTK_COMBO_BOX(cursor_choice))]);
+                          brook_keyboard_layout_name(keyboard_choice?
+                              gtk_combo_box_get_active(GTK_COMBO_BOX(keyboard_choice)):(int)BROOK_KEYBOARD_US));
+    g_key_file_set_integer(settings,"Desktop","cursor_size",(int)selected_cursor_size());
+    if(cursor_live)
+        g_key_file_set_integer(settings,"Desktop","cursor_locator",
+                               gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(cursor_locator)));
     if(touchpad_tap>=0)g_key_file_set_integer(settings,"Desktop","touchpad_tap",(int)touchpad_tap);
     /* The kernel saves the master volume itself (~/.config/brook/audio.json);
      * drop the old [Audio] output key so it cannot mislead. */
@@ -322,10 +333,12 @@ static gboolean audio_follow(gpointer unused){
 }
 static int saved_matches_selection(void){
     GKeyFile *file=g_key_file_new();int matches=g_key_file_load_from_file(file,settings_path,0,NULL);
-    const char* names[]={"scale","opacity","blur","taskbar_metrics"};
+    const char* names[]={"scale","opacity","blur","taskbar_metrics","cursor_size","cursor_locator"};
     const int values[]={(int)selected_scale,(int)brook_appearance_opacity(selected_appearance),
-        (int)brook_appearance_blur(selected_appearance),(int)selected_metrics};
-    for(unsigned i=0;matches && i<4;++i){GError *error=NULL;int value=g_key_file_get_integer(file,"Desktop",names[i],&error);
+        (int)brook_appearance_blur(selected_appearance),(int)selected_metrics,(int)selected_cursor_size(),
+        cursor_live?gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(cursor_locator)):0};
+    const unsigned count=cursor_live?G_N_ELEMENTS(values):G_N_ELEMENTS(values)-1;
+    for(unsigned i=0;matches && i<count;++i){GError *error=NULL;int value=g_key_file_get_integer(file,"Desktop",names[i],&error);
         matches=!error && value==values[i];g_clear_error(&error);}
     const char* keys[]={"theme","mode","accent"};
     char hex[8];
@@ -346,9 +359,12 @@ static void apply(GtkButton *button,gpointer unused) {
     long previous_pro_mode=pro_mode_supported?
         syscall(BROOK_SYS_WM_TASKBAR_METRICS,(long)BROOK_TASKBAR_OP_GET_PRO_MODE,0L):-1;
     const gboolean pro_mode=gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(pro_mode_check));
+    const long previous_cursor=cursor_live?input_pref(BROOK_INPUT_PREF_CURSOR,0):0;
+    const long previous_locator=cursor_live?input_pref(BROOK_INPUT_PREF_LOCATOR,0):0;
     selected_metrics=0;
     for(unsigned i=0;i<7;++i)if(gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(metric_choices[i])))selected_metrics|=1u<<i;
     if(previous<0||previous_scale<0||previous_appearance<0||previous_metrics<0||
+       previous_cursor<0||previous_locator<0||
        (pro_mode_supported && !brook_experience_pro_mode_valid((uint64_t)previous_pro_mode))){gtk_label_set_text(GTK_LABEL(status),"Appearance controls need a matching Brook kernel.");return;}
     int applied=syscall(0xB02L,(long)BROOK_THEME_OP_MATERIAL_SET,(long)selected_theme)==0 && syscall(0xB04L,1L,(long)selected_scale)==0;
     if(applied){
@@ -361,9 +377,14 @@ static void apply(GtkButton *button,gpointer unused) {
         if(applied && pro_mode_supported)
             applied=syscall(BROOK_SYS_WM_TASKBAR_METRICS,(long)BROOK_TASKBAR_OP_SET_PRO_MODE,(long)pro_mode)==0;
     }
+    if(applied && cursor_live)
+        applied=input_pref(BROOK_INPUT_PREF_SET_CURSOR,selected_cursor_size())==0 &&
+            input_pref(BROOK_INPUT_PREF_SET_LOCATOR,gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(cursor_locator)))==0;
     GError *error=NULL;
     if(applied && save_appearance(selected_theme,selected_scale,selected_appearance,pro_mode,&error)) {
-        gtk_label_set_text(GTK_LABEL(status),"Settings saved. Keyboard layout and cursor size apply after restart.");
+        gtk_label_set_text(GTK_LABEL(status),cursor_live?
+            "Settings saved. Keyboard layout applies after restart.":
+            "Settings saved. Keyboard layout and cursor size apply after restart.");
         printf("BROOK_SETTINGS_SAVED theme=%s mode=%s accent=%s scale=%u appearance=%u\n",brook_theme_key(sel_theme()),
                brook_mode_key(sel_mode()),brook_hue_key(sel_hue()),selected_scale,selected_appearance);fflush(stdout);return;
     }
@@ -376,6 +397,10 @@ static void apply(GtkButton *button,gpointer unused) {
     restored=(syscall(BROOK_SYS_WM_TASKBAR_METRICS,(long)BROOK_TASKBAR_OP_SET_METRICS,previous_metrics)==0)&&restored;
     if(pro_mode_supported)
         restored=(syscall(BROOK_SYS_WM_TASKBAR_METRICS,(long)BROOK_TASKBAR_OP_SET_PRO_MODE,previous_pro_mode)==0)&&restored;
+    if(cursor_live) {
+        restored=(input_pref(BROOK_INPUT_PREF_SET_CURSOR,previous_cursor)==0)&&restored;
+        restored=(input_pref(BROOK_INPUT_PREF_SET_LOCATOR,previous_locator)==0)&&restored;
+    }
     char *message=g_strdup_printf(restored?"Could not save; previous appearance restored: %s":"Could not save or fully restore appearance: %s",error?error->message:"apply failed");
     gtk_label_set_text(GTK_LABEL(status),message);g_free(message);g_clear_error(&error);
 }
@@ -597,8 +622,10 @@ int main(int argc,char **argv) {
         g_snprintf(size, sizeof(size), "%u", cursor_sizes[i]);
         gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(cursor_choice), size);
     }
-    long layout = syscall(BROOK_SYS_INPUT_PREFERENCES,(long)BROOK_INPUT_PREF_KEYBOARD,0L,0L,0L,0L,0L);
-    long cursor_size = syscall(BROOK_SYS_INPUT_PREFERENCES,(long)BROOK_INPUT_PREF_CURSOR,0L,0L,0L,0L,0L);
+    long layout=input_pref(BROOK_INPUT_PREF_KEYBOARD,0);
+    long cursor_size=input_pref(BROOK_INPUT_PREF_CURSOR,0);
+    const long locator=input_pref(BROOK_INPUT_PREF_LOCATOR,0);
+    cursor_live=locator>=0;
     GKeyFile *input_settings = g_key_file_new();
     if (g_key_file_load_from_file(input_settings, settings_path, 0, NULL)) {
         char *name = g_key_file_get_string(input_settings, "Desktop", "keyboard_layout", NULL);
@@ -613,11 +640,17 @@ int main(int argc,char **argv) {
     for (unsigned i = 0; i < G_N_ELEMENTS(cursor_sizes); ++i)
         if (cursor_size == cursor_sizes[i]) gtk_combo_box_set_active(GTK_COMBO_BOX(cursor_choice), i);
     gtk_widget_set_tooltip_text(keyboard_choice, "Applies when Brook restarts.");
-    gtk_widget_set_tooltip_text(cursor_choice, "Applies when Brook restarts.");
+    gtk_widget_set_tooltip_text(cursor_choice,cursor_live?
+        "Applies immediately. Some apps use their own cursor size.":"Applies when Brook restarts.");
     gtk_grid_attach(GTK_GRID(input), keyboard_label, 0, 0, 1, 1);
     gtk_grid_attach(GTK_GRID(input), keyboard_choice, 1, 0, 1, 1);
     gtk_grid_attach(GTK_GRID(input), cursor_label, 0, 1, 1, 1);
     gtk_grid_attach(GTK_GRID(input), cursor_choice, 1, 1, 1, 1);
+    if(cursor_live) {
+        cursor_locator=gtk_check_button_new_with_label("Show pointer location after inactivity");
+        gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(cursor_locator),locator!=0);
+        gtk_grid_attach(GTK_GRID(input),cursor_locator,0,2,2,1);
+    }
     gtk_box_pack_start(GTK_BOX(box), input, FALSE, FALSE, 4);
 
     GtkWidget *metrics_panel=gtk_expander_new("Taskbar statistics");

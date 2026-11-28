@@ -31,6 +31,8 @@ uint32_t WmGetRequestedScale();
 uint32_t WmGetAppliedScale();
 uint32_t WmCursorSize();
 void WmSetCursorSize(uint32_t size);
+bool WmCursorLocator();
+void WmSetCursorLocator(bool enabled);
 bool WmSetScale(uint32_t percent);
 // Called by the compositor after old-frame input and before new-frame drawing.
 bool WmApplyScalePending();

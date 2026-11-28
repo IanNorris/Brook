@@ -1,5 +1,6 @@
 #include "../../kernel/src/keyboard_layout.h"
 #include "../../kernel/src/cursor_composition.h"
+#include "../../kernel/src/desktop_pointer_motion.h"
 
 #include <cassert>
 #include <initializer_list>
@@ -45,4 +46,45 @@ int main()
     for (unsigned y=0; y<scaled.height; ++y)
         for (unsigned x=0; x<scaled.width; ++x)
             assert(busy.pixels[y*CursorCapacity+x] == scaled.pixels[y*CursorCapacity+x]);
+
+    assert(ClientCursorPreferencePercent(48,24)==200);
+    assert(ClientCursorPreferencePercent(24,48)==50);
+    assert(ClientCursorPreferencePercent(64,64)==100);
+    HardwareCursorImage packed;
+    assert(!PackHardwareCursor(scaled, packed)); // the 86-pixel image uses software/Glass
+    ScaleCursor(source, scaled, CursorPreferencePercent(200, 48));
+    assert(PackHardwareCursor(scaled, packed));
+    assert(packed.width == 48 && packed.height == 64);
+    assert(packed.pixels[4*HardwareCursorCapacity+4] == 0xffffffff);
+
+    bool placed=false;
+    int32_t x=0, y=0;
+    const OutputRect outputs[]={{0,0,3840,2160},{3840,0,3840,2160}};
+    PlaceDesktopPointer(outputs,2,placed,x,y);
+    assert(placed && x==1920 && y==1080);
+    x=5000; y=1200;
+    PlaceDesktopPointer(outputs,2,placed,x,y);
+    assert(x==5000 && y==1200);
+    PlaceDesktopPointer(outputs,1,placed,x,y);
+    assert(x==1920 && y==1080);
+    placed=false; x=0; y=0;
+    const OutputRect single={0,0,800,600};
+    PlaceDesktopPointer(&single,1,placed,x,y);
+    assert(placed && x==400 && y==300);
+
+    CursorLocator locator;
+    assert(locator.Phase(true,0,0,10)==0);
+    assert(locator.Phase(true,1,0,10009)==0);
+    assert(locator.Phase(true,1,0,20008)==0);
+    assert(locator.Phase(true,2,0,20009)==1);
+    assert(locator.Phase(true,2,0,20019)==11);
+    assert(locator.Phase(true,2,0,20469)==0);
+    assert(locator.Phase(false,2,0,40000)==0);
+    assert(locator.Phase(true,3,0,40001)==0);
+    CursorImage located;
+    located.pixels[0]=0xffffffff;
+    AddCursorLocator(located,1,0x123456);
+    assert(located.hotX==14 && located.hotY==14);
+    assert(located.pixels[located.hotY*CursorCapacity+located.hotX]==0xffffffff);
+    assert((located.pixels[located.hotY*CursorCapacity+located.hotX-12]&0xffffff)==0x123456);
 }
