@@ -189,3 +189,26 @@ detach. The NVIDIA-specific hooks query a linear PRIME backing, copy into
 each scanout ring, and read the primary's completed front. Physical NVK,
 dual-head CE scanout, blur and multi-application pacing are trial acceptance
 items.
+
+## vgla3 slot-latch trial
+
+Use the same vgla3 set flags and stage the rebuilt kernel. Use the same
+profile and NVK ICD for matched runs with Glass on and with CPU/CE
+composition. Run native vkcube on each display, move it across the seam,
+and repeat while opening and closing Chromium and Xwayland windows.
+Capture any visible bands with their head, location and time.
+
+A slot stays owned until the window channel reports matching offset, ISO
+and idle state, then that head reports a later LOADV. The watchdog
+handles missing LOADV confirmation through the existing output failure
+path. The CPU presenter holds its last complete front while the layer
+needed to fill a direct hole is missing or undersized. Glass still
+copies a complete crop and CPU/CE still repairs accumulated damage.
+
+Save the output of `nv-disp driver status` and `nv-disp driver desktop
+stats` before and after each workload. The `nv_driver_latch` rows report
+arm confirmation deferred at kick and LOADV stalls per head.
+`nv-display: slot clear` records bring-up clears. `nv-display: slot write`
+reports the first write and periodic writes with head, slot, row bounds
+(end exclusive), frame age and copy path. Check both heads for steadily
+advancing completion counts and any watchdog event.

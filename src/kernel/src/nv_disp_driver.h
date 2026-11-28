@@ -206,7 +206,11 @@ template<typename B> struct NvDisplayDriver{
             l.raw(",\"max_lat_us\":");l.dec(f[o].st.maxLatUs);l.raw(",\"vblanks\":");l.dec(f[o].st.vblanks);l.raw(",\"frames\":");l.dec(f[o].st.frames);
             l.raw(",\"latch_blank\":");l.dec(f[o].st.latchBlank);l.raw(",\"latch_active\":");l.dec(f[o].st.latchActive);
             l.raw(",\"paced\":");l.dec(f[o].st.paced);l.raw(",\"interval\":");l.dec(f[o].interval);l.raw(",\"loadv\":");l.dec(f[o].loadvLive?1:0);l.raw(",\"fail\":");l.dec(uint32_t(f[o].fail));
-            l.raw(",\"ups\":");l.dec(ups[o]);l.raw(",\"downs\":");l.dec(downs[o]);l.raw(",\"failures\":");l.dec(failures[o]);l.raw("}\n");b->emit(l.t);}
+            l.raw(",\"ups\":");l.dec(ups[o]);l.raw(",\"downs\":");l.dec(downs[o]);l.raw(",\"failures\":");l.dec(failures[o]);l.raw("}\n");b->emit(l.t);
+            Line v;v.raw("{\"nv_driver_latch\":");v.dec(o);
+            v.raw(",\"arm_pending_at_kick\":");v.dec(f[o].armLoadvUnsure);
+            v.raw(",\"loadv_stalls\":");v.dec(f[o].loadvStuck);v.raw("}\n");b->emit(v.t);
+        }
     }
     // n flips alternating the back buffer, each waited for (paced: one per frame unless
     // `pace <o> 0`); reports latency, frames and where completions landed (tear test).

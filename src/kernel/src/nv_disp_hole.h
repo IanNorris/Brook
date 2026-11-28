@@ -18,6 +18,14 @@
 
 namespace brook::nvdisp {
 
+// The software frame has no current pixels inside a direct hole. The
+// presenter may only arm a slot when its layer covers the entire rectangle.
+inline bool LayerFillsHole(const DamageRect& hole,uint32_t width,uint32_t height,uint32_t strideBytes) {
+    if(hole.empty())return true;
+    const uint32_t w=uint32_t(hole.x1-hole.x0),h=uint32_t(hole.y1-hole.y0);
+    return width>=w && height>=h && !(strideBytes&3) && strideBytes/4>=w;
+}
+
 inline DamageRect ClipRect(const DamageRect& r, uint32_t width, uint32_t height) {
     DamageRect c{r.x0 < 0 ? 0 : r.x0, r.y0 < 0 ? 0 : r.y0, r.x1 > int32_t(width) ? int32_t(width) : r.x1,
                  r.y1 > int32_t(height) ? int32_t(height) : r.y1};

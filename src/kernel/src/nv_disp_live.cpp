@@ -251,6 +251,7 @@ struct NvPresenterState{
     // it gave back to the CPU, and the read-back check of sampled pixels.
     uint64_t ceFrames=0,ceBytes=0,ceCpuFrames=0;uint32_t ceVerified=0,ceMismatch=0;
     uint64_t glassFrames=0,glassBytes=0;
+    uint64_t lastSlotTrace=0;uint32_t slotWriteFrame[3]{};
     // A kicked copy (shadow -> px[ceBb]) not yet flipped; its rectangles for a CPU fallback.
     bool ceInflight=false,shadowContig=false;int8_t ceBb=-1;uint32_t ceTicket=0,ceN=0;NvCeRect ceRects[100]{};
     uint64_t ceWaitNs=0,ceKicks=0,ceFlipsFromPoll=0;
@@ -279,6 +280,24 @@ uint32_t g_wakeHist[6]{},g_armLineHist[8]{},g_busyHist[5]{};uint64_t g_loopFirst
 // Output 1's desktop rectangle, published for lock-free Info/Count readers.
 uint64_t g_head1Rect=0;   // x | w<<16 | h<<32 | pitch<<48 (pitch in 64-byte units); 0 = not presented
 uint64_t PresentNowNs(){return TscClockAvailable()?TscClockReadNs():ApicTickCount()*1000000ull;}
+struct SlotRows {
+    uint32_t first=0,end=0;
+    void Add(uint32_t y0,uint32_t y1){
+        if(!end||y0<first)first=y0;
+        if(y1>end)end=y1;
+    }
+};
+void TraceSlotWrite(uint32_t head,uint32_t slot,const SlotRows& rows,const char* path){
+    auto& p=g_presenter[head];
+    const uint32_t frame=p.frames+1,previous=p.slotWriteFrame[slot];
+    p.slotWriteFrame[slot]=frame;
+    const uint64_t now=PresentNowNs();
+    if(previous && now-p.lastSlotTrace<10000000000ull)return;
+    p.lastSlotTrace=now;
+    KPrintf("nv-display: slot write head=%u slot=%u rows=%u..%u age=%u first=%u path=%s\n",
+            head,slot,rows.end?rows.first:0,rows.end,previous?frame-previous:0,previous?0:1,path);
+}
+
 // A kernel alias of `bytes` of BAR1 at `vram`, write-combining when PAT slot 4 is WC
 // (the GOP framebuffer setup), else uncached.
 uint32_t* MapBar1Surface(uint64_t vram,uint64_t bytes){
@@ -320,6 +339,7 @@ bool CeFinishLocked(uint32_t budgetUs){
     p.ceWaitNs+=PresentNowNs()-w0;
     if(r==0)return false;
     uint32_t* dst=p.px[p.ceBb];const uint32_t pitch=p.pitchPx,width=p.width,height=p.height;
+    SlotRows rows;
     auto clip=[&](const NvCeRect& q,int32_t* x0,int32_t* y0,int32_t* x1,int32_t* y1){
         *x0=q.x0<0?0:q.x0;*y0=q.y0<0?0:q.y0;*x1=q.x1>int32_t(width)?int32_t(width):q.x1;*y1=q.y1>int32_t(height)?int32_t(height):q.y1;
         return *x1>*x0&&*y1>*y0;};
@@ -347,8 +367,14 @@ bool CeFinishLocked(uint32_t budgetUs){
     }else{g_ceOps=nullptr;++p.ceCpuFrames;KPrintf("nv-display: CE present copy failed; CPU copies from now on\n");
         for(uint32_t i=0;i<p.ceN;++i)cpu(p.ceRects[i]);
         cpuLayer();}
+    for(uint32_t i=0;i<p.ceN;++i){
+        int32_t x0,y0,x1,y1;
+        if(clip(p.ceRects[i],&x0,&y0,&x1,&y1))rows.Add(y0,y1);
+    }
+    if(bo)rows.Add(p.ceLayerRect.y0,p.ceLayerRect.y1);
     p.ceInflight=false;p.ceLayer=false;
     __asm__ volatile("sfence":::"memory");
+    TraceSlotWrite(0,p.ceBb,rows,r==1&&!g_ceVerifyOff?"software-ce":"software-repair");
     if(f.Present(p.ceBb)<0){g_driver.Tick();return true;}
     ++p.frames;NoteFrame(p);
     return true;
@@ -364,35 +390,36 @@ bool CeFinishLocked(uint32_t budgetUs){
 volatile bool g_head0Fence=false;
 int FlipPendingLocked(uint32_t o,const uint32_t* src,uint32_t srcStride){
     auto& p=g_presenter[o];auto& f=g_driver.f[o];
+    if(o==0&&p.ceInflight){(void)CeFinishLocked(kCeWaitUs);return 1;}
+    const DamageRect hole=o==0?p.hole:DamageRect{};
+    NvLayer layer{};
+    // The software frame omits this rectangle. Keep the last complete
+    // frame until the compositor removes the hole or a complete layer arrives.
+    if(!hole.empty()&&(!NvLayerGet(p.holeSlot,p.holeIdentity,&layer,false)||
+       !nvdisp::LayerFillsHole(hole,layer.w,layer.h,layer.stride))){
+        ++p.layerMissing;
+        p.holeFlipped=false;
+        return 0;
+    }
     const int8_t bb=f.Back(o==g_glassUncertainHead?g_glassUncertainDestination:-1);
     if(bb<0){++p.noBuffer;return 0;}
     p.glassEpoch[bb]=0;
     const uint32_t width=p.width,height=p.height;
     uint32_t* dst=p.px[bb];const uint32_t pitch=p.pitchPx;
+    SlotRows rows;
     uint64_t bytes=0;const uint64_t c0=PresentNowNs();
     auto copy=[&](const DamageRect& r){
         const int32_t x0=r.x0<0?0:r.x0,y0=r.y0<0?0:r.y0;
         const int32_t x1=r.x1>int32_t(width)?int32_t(width):r.x1,y1=r.y1>int32_t(height)?int32_t(height):r.y1;
         if(x1<=x0||y1<=y0)return;
         for(int32_t y=y0;y<y1;++y)__builtin_memcpy(dst+uint64_t(y)*pitch+x0,src+uint64_t(y)*srcStride+x0,uint64_t(x1-x0)*4);
+        rows.Add(y0,y1);
         bytes+=uint64_t(x1-x0)*4*uint32_t(y1-y0);
     };
     const bool ce=o==0&&g_ceOps&&!g_ceVerifyOff&&p.shadow&&p.shadowValid;
-    if(ce&&p.ceInflight){(void)CeFinishLocked(kCeWaitUs);return 1;}   // that frame flips now; pending waits for the next idle poll
     bool kicked=false;
-    // Zero-copy step 2: the hole is left out of every copy and filled from the window's layer
-    // last (looked up under the nv-aux lock, which its retire takes, so it stays valid until
-    // the copy is finished). A vanished layer leaves the hole as the copies left it.
-    NvLayer layer{};DamageRect lrect{};
-    const DamageRect hole=o==0?p.hole:DamageRect{};
-    if(!hole.empty()){
-        if(NvLayerGet(p.holeSlot,p.holeIdentity,&layer,false)){
-            lrect=DamageRect{hole.x0,hole.y0,hole.x0+int32_t(layer.w),hole.y0+int32_t(layer.h)};
-            if(lrect.x1>hole.x1)lrect.x1=hole.x1;
-            if(lrect.y1>hole.y1)lrect.y1=hole.y1;
-            if(lrect.empty())layer=NvLayer{};
-        }else ++p.layerMissing;
-    }
+    // Retiring the layer takes the nv-aux lock before releasing its backing.
+    const DamageRect& lrect=hole;
     const uint32_t* bo=layer.phys?reinterpret_cast<const uint32_t*>(PhysToVirt(PhysicalAddress(layer.phys)).raw()):nullptr;
     auto copyOutside=[&](const DamageRect& r){nvdisp::ForEachOutside(r,hole,copy);};
     if(ce){
@@ -422,6 +449,8 @@ int FlipPendingLocked(uint32_t o,const uint32_t* src,uint32_t srcStride){
     __asm__ volatile("sfence":::"memory");
     {const uint64_t c1=PresentNowNs();p.copyNs+=c1-c0;p.copiedBytes+=bytes;if((c1-c0)/1000>p.copyMaxUs)p.copyMaxUs=uint32_t((c1-c0)/1000);}
     if(kicked)return 1;   // CeFinishLocked flips it
+    if(bo)rows.Add(lrect.y0,lrect.y1);
+    TraceSlotWrite(o,bb,rows,"software-cpu");
     if(f.Present(bb)<0){g_driver.Tick();return g_driver.Live(o)?0:-1;}
     ++p.frames;NoteFrame(p);
     return 1;
@@ -668,6 +697,18 @@ bool MapPresenter(NvPresenterState& p,nvdisp::NvWindowFlipper<LiveBackend>& f,co
     p.pending=DamageRects{};
     return true;
 }
+// Preserve the primary GOP frame and clear every other mapped slot before
+// handing the ring to the presenter. The age tracker still repairs stale slots.
+void ClearPresenterSlots(uint32_t head,uint32_t first){
+    auto& p=g_presenter[head];
+    p.lastSlotTrace=0;
+    for(auto& frame:p.slotWriteFrame)frame=0;
+    const uint64_t count=uint64_t(p.pitchPx)*p.height;
+    for(uint32_t slot=first;slot<p.nbuf;++slot)
+        for(uint64_t i=0;i<count;++i)p.px[slot][i]=0xff000000u;
+    __asm__ volatile("sfence":::"memory");
+    KPrintf("nv-display: slot clear head=%u slots=%u..%u rows=0..%u\n",head,first,p.nbuf,p.height);
+}
 // Called with the nv-aux lock held.
 bool PresenterOnLocked(){
     auto& p=g_presenter[0];
@@ -678,6 +719,7 @@ bool PresenterOnLocked(){
     auto& f=g_driver.f[0];
     if(!MapPresenter(p,f,g_driver.HeadZeroThird())){KPrintf("nv-display: BAR1 surface mapping failed\n");(void)g_driver.Down0();return false;}
     // A holds the last GOP frame (AgeRepair::Reset); B and the third are stale.
+    ClearPresenterSlots(0,1);
     p.active=true;g_driver.out0External=true;
     DisplaySetPanicHook(NvPanicHook);
     KPrintf("nv-display: head 0 presents by flipping (%u buffers), WC=%d\n",p.nbuf,VmmFramebufferWriteCombining()?1:0);
@@ -700,9 +742,7 @@ bool Presenter1OnLocked(){
     // first head-1 present (after /nix mounts: seconds, or a long boot-time e2fsck) head 1 would
     // show them (27 Nov: "full-screen corruption on the second monitor during the disk repair").
     // Clear every head-1 buffer to black first. The age repair still treats them as stale.
-    {const uint64_t px=uint64_t(p.pitchPx)*p.height;
-     for(uint32_t b=0;b<3;++b)if(p.px[b])for(uint64_t i=0;i<px;++i)p.px[b][i]=0xff000000u;
-     __asm__ volatile("sfence":::"memory");}
+    ClearPresenterSlots(1,0);
     p.age.Stale(0);   // C held the bring-up test pattern, not a desktop frame
     p.active=true;g_driver.out1External=true;
     KPrintf("nv-display: head 1 presents by flipping (%u buffers) as output 2 at x=%u\n",p.nbuf,g_presenter[0].width);
@@ -957,6 +997,7 @@ int64_t NvGlassPresent(uint32_t head,void* prime,uint32_t width,uint32_t height,
         p.age.Reset();p.shadowValid=false;p.needFull=true;
         p.pending=DamageRects{};p.hole=DamageRect{};p.holeFlipped=false;
         p.glassEpoch[bb]=epoch;
+        TraceSlotWrite(head,bb,{0,p.height},"glass-ce");
         if(f.Present(bb)<0)return -5;
         ++p.frames;++p.glassFrames;p.glassBytes+=bytes;NoteFrame(p);
         return 0;

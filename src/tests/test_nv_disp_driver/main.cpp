@@ -135,13 +135,45 @@ static void TestPacing(){
 }
 // D2 age repair: B is stale at bring-up (full copy); afterwards each buffer gets this
 // frame's damage plus the previous frame's.
-// Completion waits for the LOADV counter (the armed state reaching the scanout); a
-// counter that never moves falls back to armed-state completion and is flagged.
+// A frozen counter cannot establish retirement, even if GET and ARM match.
 static void TestLoadv(){
     {DRig g;assert(g.d->Up0());g.Flip(0,10);assert(g.d->f[0].loadvLive&&g.d->f[0].st.completes==10);assert(g.d->Down0());}
-    {DRig g;g.c.loadvFrozen=true;assert(g.d->Up0());g.d->f[0].paced=false;g.Flip(0,1);
-     for(int k=0;k<200000&&g.d->f[0].state==FlipState::Armed;++k)g.d->Tick();
-     g.Flip(0,3);assert(!g.d->f[0].loadvLive&&g.d->f[0].loadvStuck==1&&g.d->f[0].fail==FlipFail::None);assert(g.d->Down0());}
+    {DRig g;g.c.loadvFrozen=true;assert(g.d->Up0());auto& f=g.d->f[0];
+     assert(f.Present(f.Back())==0);g.b.t+=f.kWatchdogUs+1;
+     assert(f.Poll()==FlipState::Failed&&f.front==0&&f.st.completes==0);
+     assert(!f.loadvLive&&f.loadvStuck==1&&f.fail==FlipFail::Timeout);
+     g.c.loadvFrozen=false;assert(g.d->Down0());}
+}
+static void TestLateWindowUpdateKeepsFront(){
+    DRig g;
+    assert(g.d->Up0()&&g.d->Up1());
+    g.d->f[0].SetThird(g.d->HeadZeroThird());
+    g.d->f[1].SetThird(g.d->HeadOneThird(g.d->f[1].surf[0]));
+    g.c.manualLoadv=true;
+    for(uint32_t head=0;head<2;++head){
+        auto& flipper=g.d->f[head];
+        auto& loadv=g.c.loadvManual[head];
+        loadv=head?~uint32_t{0}-3:7;
+        g.c.wstall.insert(flipper.chid);
+        const int8_t oldFront=flipper.front;
+        const int8_t target=flipper.Back();
+        assert(flipper.Present(target)==0);
+        // Windows can consume the kick after multiple LOADVs. A change in
+        // the head counter alone does not mean this window update latched.
+        loadv+=3;
+        assert(flipper.Poll()==FlipState::Armed&&flipper.front==oldFront);
+        g.c.wstall.erase(flipper.chid);
+        g.c.ExecuteW(flipper.chid,flipper.put);
+        assert(flipper.Poll()==FlipState::Armed&&flipper.front==oldFront);
+        const int8_t next=flipper.Back();
+        assert(next>=0&&next!=oldFront&&next!=target);
+        assert(flipper.Poll()==FlipState::Armed&&flipper.front==oldFront);
+        ++loadv;
+        assert(flipper.Poll()==FlipState::Idle&&flipper.front==target);
+        assert(flipper.Back()==oldFront);
+    }
+    g.c.manualLoadv=false;
+    g.d->Quiesce();
 }
 static void TestAgeRepair(){
     AgeRepair a;a.Reset();std::vector<brook::DamageRect> got;
@@ -287,7 +319,7 @@ struct HoleSim{
     void Fill(const brook::DamageRect& r){for(int32_t y=r.y0;y<r.y1;++y)for(int32_t x=r.x0;x<r.x1;++x)src[y*W+x]=Rnd();}
     void NewLayer(){bo.resize(W*H);for(auto& v:bo)v=Rnd()&0x00ffffffu;}       // XRGB: undefined X byte
     // One compositor frame: damage (output-local) and the requested hole.
-    void Present(const brook::DamageRects& damage,const brook::DamageRect& want){
+    bool Present(const brook::DamageRects& damage,const brook::DamageRect& want,bool layerAvailable=true,uint32_t layerHeight=H){
         brook::DamageRects changed;
         if(!shadowValid){shadow=src;changed=brook::DamageRects::Full(W,H);shadowValid=true;hole=want;}
         else{
@@ -295,12 +327,14 @@ struct HoleSim{
             for(uint32_t i=0;i<damage.count;++i)compared+=HoleDiff(src.data(),W,shadow.data(),W,W,H,damage.rects[i],hole,changed);
         }
         pending.AddAll(changed);
+        if(!hole.empty()&&(!layerAvailable||!LayerFillsHole(hole,W,layerHeight,W*4)))return false;
         const int8_t bb=int8_t((front+1)%3);
         auto& d=buf[bb];
         (void)age.Apply(bb,pending,W,H,[&](const brook::DamageRect& r){ForEachOutside(r,hole,[&](const brook::DamageRect& q){
             for(int32_t y=q.y0;y<q.y1;++y)for(int32_t x=q.x0;x<q.x1;++x)d[y*W+x]=shadow[y*W+x];});});
         if(!hole.empty()){CopyLayerRect(d.data(),W,hole,bo.data()+hole.y0*W+hole.x0,W);++layerCopies;}
         pending=brook::DamageRects{};front=bb;
+        return true;
     }
     // What the head must show: the composed frame with the hole from the layer.
     bool Shows(const std::vector<uint32_t>& b) const{
@@ -335,6 +369,19 @@ static void TestHolePresent(){
     // No stale pixels in any buffer once each has been flipped again (no new damage at all).
     for(int i=0;i<3;++i){s.Present(brook::DamageRects{},none);assert(s.Shows(s.buf[s.front]));}
     for(auto& b:s.buf)assert(s.Shows(b));
+    // A client disappears or shrinks between selection and copy. Keep the
+    // last front and age history until composition restores the old hole.
+    s.NewLayer();s.Fill(h1);assert(s.Present(dmg({h1}),h1));
+    const int8_t front=s.front;const auto frame=s.buf[front];
+    s.Fill(bar);
+    assert(!s.Present(dmg({bar}),h1,false)&&s.front==front&&s.buf[front]==frame);
+    assert(!s.Present(brook::DamageRects{},h1,true,16)&&s.front==front&&s.buf[front]==frame);
+    s.Fill(h1);
+    for(int i=0;i<3;++i){
+        assert(s.Present(brook::DamageRects{},none));
+        assert(s.Shows(s.buf[s.front]));
+    }
+    for(const auto& b:s.buf)assert(s.Shows(b));
     // Without the repair the foreign case is wrong: replay with RepairHole skipped.
     {HoleSim t;t.NewLayer();for(auto& v:t.src)v=t.Rnd();t.Present(brook::DamageRects::Full(64,48),none);
      t.Fill(h1);t.Present(dmg({h1}),h1);
@@ -372,6 +419,7 @@ static void TestGlassLayoutAndLease(){
 }
 int main(){
     TestGlassLayoutAndLease();
+    TestLateWindowUpdateKeepsFront();
     TestSubtractRect();TestHolePresent();
     TestShadowDiff();TestUsToWrap();TestHeadOneThird();TestDown1WithQueuedFrame();
     TestOutput0();TestBothOutputs();TestFailures();TestPacing();TestLoadv();TestAgeRepair();TestTripleMailbox();TestVblankCounter();

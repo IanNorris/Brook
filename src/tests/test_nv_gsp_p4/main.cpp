@@ -625,6 +625,42 @@ int main(int argc, char** argv) {
                        0xffab0000u + y * (2 * width) + width + x);
         const uint32_t ptes = cp.k.ptes;
         assert(r.CePresentOnce(cp, job, {}, &bytes) == 1 && cp.k.ptes == ptes);
+        // Three slots begin with different stale pixels. Ordinary frames
+        // bring partial damage, and a client layer appears and disappears.
+        // The full composed crop must reach each recycled slot.
+        const uint64_t ring[] = {0x4400000, 0x6600000, 0xaa00000};
+        uint32_t source[18][8]{};
+        for (uint32_t y = 0; y < height; ++y)
+            for (uint32_t x = 0; x < width; ++x) {
+                source[y][x] = 0xffab0000u + y * (2 * width) + width + x;
+                for (uint32_t slot = 0; slot < 3; ++slot)
+                    r.gpu.SetVram32(ring[slot] + uint64_t(y) * destPitch + x * 4, 0x01020304u + slot);
+            }
+        auto checkSlot = [&](uint64_t slot) {
+            for (uint32_t y = 0; y < height; ++y)
+                for (uint32_t x = 0; x < width; ++x)
+                    assert(r.gpu.Vram32(slot + uint64_t(y) * destPitch + x * 4) == source[y][x]);
+        };
+        auto paint = [&](uint32_t x,uint32_t y,uint32_t pixel) {
+            source[y][x]=pixel;
+            r.gpu.SetVram32(job.video_src + uint64_t(y)*pitch + x*4,pixel);
+        };
+        for (uint32_t flip = 0; flip < 12; ++flip) {
+            if (flip < 9) paint(0,flip,source[flip][0]^0x0033cc55u);
+            if (flip == 2 || flip == 6) {
+                for (uint32_t y=5;y<height-1;++y)
+                    for (uint32_t x=2;x<width-1;++x) {
+                        const uint32_t background=0xffab0000u+y*(2*width)+width+x;
+                        paint(x,y,flip==2?background^0x00660099u:background);
+                    }
+            }
+            job.dst_vram = ring[flip % 3];
+            assert(r.CePresentOnce(cp, job, {}, &bytes) == 1 && bytes == uint64_t(width) * height * 4);
+            checkSlot(job.dst_vram);
+        }
+        for (const auto slot : ring)checkSlot(slot);
+        assert(cp.k.ptes == ptes);
+
         job.video_src = cp.in.si.usable_hi - 4;
         assert(r.CePresentOnce(cp, job, {}, &bytes) == 0 && !cp.broken);
         assert(r.CeFree(cp) == 7 && r.rm.objs.empty());
