@@ -9,7 +9,7 @@
 #include "Protocol/LoadedImage.h"
 #include "Protocol/SimpleFileSystem.h"
 
-namespace brook::bootloader {
+namespace brook { namespace bootloader {
 namespace {
 constexpr UINTN MaxSafeFile = ~UINTN{0} - EFI_PAGE_SIZE;
 
@@ -160,4 +160,4 @@ BootCatalogResult LoadBootCatalog(EFI_HANDLE image, EFI_BOOT_SERVICES* bs, unsig
     }
     return BootCatalogResult::Blocked;
 }
-}
+}}

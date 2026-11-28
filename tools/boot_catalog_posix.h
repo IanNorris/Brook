@@ -609,7 +609,11 @@ static inline int BrookBootStoreAction(int root, const BrookBootStore* store, ui
         }
         int otherVerified = 0;
         for (uint64_t i = 0; i < count; ++i)
-            if (entries[i].id != id && entries[i].verifiedOrder) { otherVerified = 1; break; }
+            if (target.verifiedOrder && entries[i].id != id && entries[i].verifiedOrder &&
+                !BrookBootStoreVerifyPair(root, &entries[i])) {
+                otherVerified = 1;
+                break;
+            }
         if (target.verifiedOrder && !otherVerified) { errno = EPERM; goto done; }
         --count;
         for (uint64_t i = index; i < count; ++i) entries[i] = entries[i + 1];
