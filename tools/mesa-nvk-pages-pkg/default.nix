@@ -1,18 +1,21 @@
-{ pkgs ? import ../../nix/nixpkgs.nix {} }:
+{ pkgs ? import ../../nix/nixpkgs.nix {}
+, largeVa ? true
+}:
 
 let
   mesa = (pkgs.mesa.override {
     galliumDrivers = [ "llvmpipe" "virgl" ];
     vulkanDrivers = [ "nouveau" ];
   }).overrideAttrs (old: {
-    patches = (old.patches or [ ]) ++ [ ./prefer-large-va.patch ./brook-memory-budget.patch ];
+    patches = (old.patches or [ ]) ++ [ ../mesa-venus-brook-pkg/x11-software-present-wait.patch ]
+      ++ pkgs.lib.optional largeVa ./prefer-large-va.patch ++ [ ./brook-memory-budget.patch ];
     # Pinned nixpkgs declares this output even with Dozen disabled.
     postInstall = old.postInstall + ''
       mkdir -p "$spirv2dxil"
     '';
   });
 in
-pkgs.runCommand "brook-nvk-pages-${mesa.version}" { } ''
+pkgs.runCommand "brook-nvk-${if largeVa then "pages" else "present"}-${mesa.version}" { } ''
   manifest=nouveau_icd.x86_64.json
   mkdir -p "$out/lib" "$out/share/vulkan/icd.d"
   cp "${mesa}/lib/libvulkan_nouveau.so" "$out/lib/"

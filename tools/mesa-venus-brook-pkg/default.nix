@@ -1,8 +1,10 @@
 # Isolated Venus candidate; do not replace the desktop's Mesa until accepted.
-{ pkgs ? import ../../nix/nixpkgs.nix {} }:
+{ pkgs ? import ../../nix/nixpkgs.nix {}
+, lavapipe ? false
+}:
 (pkgs.mesa.override {
   galliumDrivers = [ "virgl" ];
-  vulkanDrivers = [ "virtio" ];
+  vulkanDrivers = if lavapipe then [ "swrast" ] else [ "virtio" ];
   vulkanLayers = [];
   withValgrind = false;
 }).overrideAttrs (old: {
