@@ -325,6 +325,19 @@ class Contracts(unittest.TestCase):
             server.parse_guest_reply(json.dumps(header)+'\n'+json.dumps(records[0]))
         self.assertEqual(server.parse_guest_reply('ordinary reply\n'),{'reply':'ordinary reply'})
 
+    def test_display_stats_keep_both_outputs_and_companion_records(self):
+        first = {'nv_display':'stats','output':0,'presents':399}
+        records = [
+            {'nv_display':'stats','output':1,'presents':400},
+            {'nv_display':'stats_ce','output':0,'glass_frames':399},
+            {'nv_display':'stats_glass_retry','output':0,'aux_busy':1421},
+            {'nv_display':'stats_ce','output':1,'glass_frames':400},
+            {'nv_display':'stats_glass_retry','output':1,'aux_busy':1507},
+        ]
+        wire = 'banner\r\n' + '\r\n'.join(json.dumps(row) for row in [first, *records]) + '\r\n'
+        self.assertEqual(server.parse_guest_reply(wire), {**first, 'records':records})
+        self.assertEqual(server.parse_guest_reply(json.dumps(first)), first)
+
     def test_stats_census_is_opt_in(self):
         data={'guest_debug_port':1234}
         with patch.object(server,'session_lock',return_value=contextlib.nullcontext(data)), \

@@ -138,3 +138,50 @@ Glass present counters advance, and actual windows appear in captures.
 For a matched scheduling control, rebuild with only
 `--nv-glass-priority` omitted. Compare the retry counters, GPU fence time,
 and BG3 presents/s in the same scene.
+
+### Crash diagnostics
+
+The next set adds fatal-signal delivery logging, futex error reporting to
+the kernel ring and per-thread syscall diagnostics. Follow the kernel log
+from launch and keep `FAULT_SIG`, `FAULT_SIG_IMAGE` and `[futexerr]` lines with the last
+heap and display snapshots. For a hang, capture thread comm, current
+syscalls and a per-thread syscall histogram. Leave tracing off for the
+timed control. [Fault signal logging](fault-signal-logging.md) ·
+[Thread diagnostics](thread-diagnostics.md)
+
+On the captured RM map, the fixed 1 MiB P5 reservation starts at 4 GiB.
+The allocator requires each ordinary BO to fit inside one admitted extent,
+so a BO cannot span that reservation or join separate firmware regions.
+The earlier 2.9 GiB pool already placed ordinary BOs above 5 GiB. The new
+pool also admits lower VRAM and moves the arena reservations upward.
+The host tests cover allocation beside the hole, GEM to PRIME to VM_BIND
+above 4 GiB, and CE crops from a source above 4 GiB into the low scanout rings.
+Actual per-BO placement and the cause of the BG3 crashes still need hardware
+evidence.
+
+### Lock contention in the confirmed Glass trial
+
+On `0dfe61ff`, RM accepted both high-interleave channels, the two heads
+stayed on, and all 16 backpressure episodes recovered. The BG3 menu reached
+11.2–12.1 presents/s per head, versus 5.6–5.7 on vgla2w.
+
+The three `stats_glass_retry` counters are lifetime totals. A display stats
+reset starts a new presentation and CE interval but leaves retry totals in
+place. Snapshot the totals before and after a workload on the same boot.
+In the captured run `aux_busy` changed from 15/16 at idle to 1,411/1,497
+at the first menu sample, then to 1,421/1,507 at the second. Only ten
+additional misses per head accrued over the roughly 33 s menu window.
+CE and slot retry counters remained zero. Successful CE waits averaged
+2.7–3.3 ms per frame per head.
+
+The two slow PRAMIN samples were both attributed to `VM_BIND map`.
+This identifies one load-time lock holder. The count of failed try-locks
+does not measure total hold time or identify every holder. Measure the
+load phase separately from steady menu pacing. At the menu, the renderer
+reported roughly 20–27 ms of fence wait and 11–14 ms of GPU upload per
+frame in the later samples. The present retries alone do not explain the
+83–89 ms cadence.
+
+The host bridge parser preserves the leading JSON object's fields and
+adds the remaining objects in wire order under `records`. The display
+stats reply now includes both heads and each companion record.
