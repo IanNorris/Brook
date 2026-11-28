@@ -327,6 +327,28 @@ int main() {
     CHECK(CalendarWeekday(local.date)==5);
     CHECK(RtcNowNs()==epoch+1000000000);
 
+    // A named zone follows its transitions on the existing UTC clock.
+    uint8_t changes[36]{};
+    const uint64_t firstTransition = RtcNow() + 1;
+    auto setChange = [&](size_t index, uint64_t start, int32_t offset) {
+        for (unsigned j = 0; j < 8; ++j)
+            changes[index * 12 + j] = static_cast<uint8_t>(start >> (8 * j));
+        for (unsigned j = 0; j < 4; ++j)
+            changes[index * 12 + 8 + j] = static_cast<uint8_t>(uint32_t(offset) >> (8 * j));
+    };
+    setChange(0, 0, 0);
+    setChange(1, firstTransition, 3600);
+    CHECK(!RtcInstallTimezoneSchedule(changes, sizeof(changes))); // unsorted final row
+    setChange(2, firstTransition + 1, -1800);
+    CHECK(RtcInstallTimezoneSchedule(changes, sizeof(changes)));
+    CHECK(RtcGetTimezoneOffset()==0);
+    page.system_time+=1000000000;
+    CHECK(RtcGetTimezoneOffset()==3600 && RtcNowLocal()==RtcNow()+3600);
+    page.system_time+=1000000000;
+    CHECK(RtcGetTimezoneOffset()==-1800 && RtcNowLocal()==RtcNow()-1800);
+    CHECK(RtcNowNs()==epoch+3000000000);
+    RtcSetTimezoneOffset(0);
+
     // Non-KVM realtime uses the selected millisecond elapsed source.
     g_enabled=false;g_lapicRawTickCount=713;g_lapicTickCount=700;RtcInit();
     const uint64_t fallbackEpoch=g_wallEpochNs;

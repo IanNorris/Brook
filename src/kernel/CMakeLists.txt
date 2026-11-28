@@ -354,6 +354,7 @@ add_executable(kernel
     src/shell_service.cpp
     src/terminal.cpp
     src/rtc.cpp
+    src/boot_timezone.cpp
     src/kvmclock.cpp
     src/vmware_clock.cpp
     src/vmware_tools.cpp

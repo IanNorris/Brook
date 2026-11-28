@@ -29,6 +29,41 @@ static bool g_calendarClockValid = false;
 
 // Timezone offset in seconds east of UTC.
 static int32_t g_tzOffsetSec = 0;
+struct OffsetChange { uint64_t start; int32_t offset; };
+static OffsetChange g_zoneOffsets[RtcMaxTimezoneScheduleBytes / 12];
+static size_t g_zoneOffsetCount;
+
+bool RtcInstallTimezoneSchedule(const uint8_t* data, size_t size)
+{
+    if (!data || g_zoneOffsetCount || !size || size > RtcMaxTimezoneScheduleBytes || size % 12)
+        return false;
+    const size_t count = size / 12;
+    for (size_t i = 0; i < count; ++i) {
+        uint64_t start = 0;
+        uint32_t offsetBits = 0;
+        for (unsigned j = 0; j < 8; ++j) start |= uint64_t{data[i * 12 + j]} << (8 * j);
+        for (unsigned j = 0; j < 4; ++j) offsetBits |= uint32_t{data[i * 12 + 8 + j]} << (8 * j);
+        const int32_t offset = static_cast<int32_t>(offsetBits);
+        if (offset < -86400 || offset > 86400 || (!i && start != 0) ||
+            (i && start <= g_zoneOffsets[i - 1].start))
+            return false;
+        g_zoneOffsets[i] = {start, offset};
+    }
+    g_zoneOffsetCount = count;
+    return true;
+}
+
+static int32_t RtcTimezoneOffsetAt(uint64_t epoch)
+{
+    if (!g_zoneOffsetCount) return g_tzOffsetSec;
+    size_t lo = 0, hi = g_zoneOffsetCount;
+    while (hi - lo > 1) {
+        const size_t mid = lo + (hi - lo) / 2;
+        if (g_zoneOffsets[mid].start <= epoch) lo = mid;
+        else hi = mid;
+    }
+    return g_zoneOffsets[lo].offset;
+}
 
 // Last CMOS second used by fallback timer-frequency discipline.
 static uint64_t g_lastRtcSec = 0;
@@ -272,18 +307,21 @@ uint64_t RtcNow()
 
 uint64_t RtcNowLocal()
 {
-    int64_t local = static_cast<int64_t>(RtcNow()) + g_tzOffsetSec;
+    const auto epoch = RtcNow();
+    int64_t local = static_cast<int64_t>(epoch) + RtcTimezoneOffsetAt(epoch);
     return (local > 0) ? static_cast<uint64_t>(local) : 0;
 }
 
 CalendarClock RtcReadTaskbarClock()
 {
     if (!g_calendarClockValid) return {};
-    return CalendarLocalClock(RtcNow(), RtcGetTimezoneOffset());
+    const auto epoch = RtcNow();
+    return CalendarLocalClock(epoch, RtcTimezoneOffsetAt(epoch));
 }
 
 void RtcSetTimezoneOffset(int32_t offsetSec)
 {
+    g_zoneOffsetCount = 0;
     g_tzOffsetSec = offsetSec;
     int32_t hrs = offsetSec / 3600;
     int32_t mins = (offsetSec % 3600) / 60;
@@ -293,7 +331,7 @@ void RtcSetTimezoneOffset(int32_t offsetSec)
 
 int32_t RtcGetTimezoneOffset()
 {
-    return g_tzOffsetSec;
+    return RtcTimezoneOffsetAt(RtcNow());
 }
 
 static void U32ToStr(char* buf, uint32_t val, int width)

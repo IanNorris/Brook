@@ -841,6 +841,7 @@ __attribute__((noreturn)) static void KernelMainBody(brook::BootProtocol* bootPr
     // xkbcomp. Symlinks resolve lazily, so /nix may mount later. Non-fatal:
     // the exec-path busybox aliases still cover a missing entry.
     brook::CompatPathsProvisionBoot();
+    brook::RtcConfigureBootTimezone();
 
     // Optional read-only-media desktop: keep runtime sockets and user settings
     // on bounded tmpfs instances. No persistent disk is replaced by default.

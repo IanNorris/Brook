@@ -7,6 +7,8 @@
 namespace brook {
 
 struct Vnode;
+// Boot-only: presents the pinned RAM initrd entry as an IANA zoneinfo symlink.
+int FatFsInstallBootLocaltime(const char* target);
 struct FatImageLease;
 struct FatPrivateMount;
 struct Device;

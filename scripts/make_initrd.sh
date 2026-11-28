@@ -9,6 +9,8 @@
 #   scripts/make_initrd.sh [--release|--debug]
 #
 # Output: build/<type>/esp/INITRD.IMG
+# BROOK_TIMEZONE selects the IANA zone (default Etc/UTC).
+# BROOK_ZONEINFO selects the tzdata directory (set by shell.nix).
 # BROOK_CA_BUNDLE selects the root CA bundle (set by shell.nix).
 # BROOK_PROVIDER_PAYLOAD optionally packages a validated SteamRT provider cache
 # and its matching installed host loader (steamrt_provider_cache.py --loader).
@@ -114,6 +116,16 @@ echo "0-7" | mcopy -i "${INITRD_IMG}.tmp" - "::SYS/DEVICES/SYSTEM/CPU/ONLINE"
 # autolaunch. A deterministic ID is sufficient for Brook's single-VM
 # development images and avoids toolkit startup stalls.
 mmd -i "${INITRD_IMG}.tmp" "::ETC" 2>/dev/null || true
+
+zoneinfo="${BROOK_ZONEINFO:-}"
+if [ -z "$zoneinfo" ]; then
+    for directory in /usr/share/zoneinfo /etc/zoneinfo; do
+        if [ -r "$directory/Etc/UTC" ]; then zoneinfo="$directory"; break; fi
+    done
+fi
+python3 "${SCRIPT_DIR}/pack_boot_timezone.py" "${INITRD_IMG}.tmp" \
+    "${BROOK_TIMEZONE:-Etc/UTC}" "${zoneinfo:?Set BROOK_ZONEINFO to the tzdata directory}"
+
 # Opt-in boot markers for isolated hardware-driver experiments. These are
 # existence-based flags, never a way to replace existing initrd files.
 if [ -n "${BROOK_INITRD_MARKERS:-}" ]; then

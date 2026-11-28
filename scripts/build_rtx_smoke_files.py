@@ -74,7 +74,7 @@ I219_STAGES = {'probe': (), 'attach': ('i219-attach',), 'reset': ('i219-reset',)
 MARKERS = ('usb-read-only', 'audio-muted', 'hw-inventory', 'boot-status', 'boot-stick-update')
 # Exact /etc contents allowed in the initrd (lower-case FAT names).
 ETC_ALLOWED = {*MARKERS, 'i219-attach', 'i219-reset', 'i219-poll', 'hardware-payload-id', 'resolv.conf', 'machine-id', 'ssl',
-               'keyboard-layout',
+               'keyboard-layout', 'timezone', 'brook-tz-offsets', 'localtime',
                'bridge-v3-operators', 'rtx-update-signer', 'restart-prompt-seconds',
                # --session desktop only
                'live-store', 'usb-system', 'usb-system-no-fsck', 'usb-system-force-fsck', 'ext2-writeback-mib', 'ext2-stream-io', 'usb-profile-plan.pub', 'usb-system-trim', 'usb-bot-legacy', 'usb-bot-pipeline', 'usb-uas', 'usb-uas-fixture', 'volatile-desktop', 'hardware-bulk', 'usb-audio-mixer', 'dp-idle-seconds', 'nv-display', 'chromium-alsa-device', 'steam-vk-icd',
@@ -619,7 +619,7 @@ def build(args):
     if args.i219_poll:
         markers += ('i219-poll',)
     env = dict(os.environ, BROOK_BUILD_DIR=str(stage), BROOK_INITRD_MARKERS=','.join(markers),
-               BROOK_HARDWARE_PAYLOAD_ID=payload_id)
+               BROOK_HARDWARE_PAYLOAD_ID=payload_id, BROOK_TIMEZONE=args.timezone)
     if args.session == 'desktop':
         # +32 MiB for the 28.7 MB GSP firmware set when it rides in the initrd
         env['BROOK_INITRD_KIB'] = '57344' if args.nv_gsp_firmware else '24576'
@@ -692,6 +692,7 @@ def build(args):
         'i219_stage': args.i219_stage,
         'i219_poll': args.i219_poll,
         'keyboard_layout': args.keyboard_layout,
+        'timezone': args.timezone,
         'nv_gsp': {'verbs': bool(args.nv_gsp), 'firmware': nv_gsp_fw},
         **({'nv_glass': glass} if glass else {}),
         'helpers': helpers,
@@ -780,6 +781,8 @@ def main():
     p.add_argument('--display-max', default='1920x1080', metavar='WxH',
                    help='GOP mode cap in BROOK.CFG (kernel supports up to 4096x2160); outside PREV/ fallback')
     p.add_argument('--allow-dirty', action='store_true')
+    p.add_argument('--timezone', default=os.environ.get('BROOK_TIMEZONE') or 'Etc/UTC',
+                   metavar='IANA_ZONE', help='desktop time zone (default Etc/UTC)')
     p.add_argument('--keyboard-layout', choices=('gb', 'us'), default='gb')
     p.add_argument('--boot-compression-seed', type=Path,
                    help='sign and enable LZ4 boot payloads with a private 32-byte Ed25519 seed')

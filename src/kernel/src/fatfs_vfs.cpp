@@ -9,9 +9,9 @@
 #endif
 #include "vfs.h"
 #include "vfs_object.h"
+#include "vfs_path.h"
 #if defined(BROOK_SSD_GUARD_PENDING_TEST) || defined(BROOK_SSD_GUARDED_DESKTOP)
 #include "mount_namespace.h"
-#include "vfs_path.h"
 #endif
 #if defined(BROOK_SSD_AUTO_RECOVERY) && defined(BROOK_SSD_GUARDED_DESKTOP)
 #include "ac_shutdown_record.h"
@@ -1553,6 +1553,37 @@ struct FatPathObject {
     FatPathObject* next;
 };
 static const VfsObjectOps* FatObjectOperations();
+// Pin only the empty /etc/localtime entry on the boot ramdisk. Its binding
+// follows retained inode identity, never names or contents on other media.
+static VfsPath g_bootLocaltime;
+static char g_bootLocaltimeTarget[128];
+
+#ifndef BROOK_HOST_TEST
+int FatFsInstallBootLocaltime(const char* target)
+{
+    if (g_bootLocaltime.object) return -16;
+    if (strlen(target) >= sizeof(g_bootLocaltimeTarget)) return -36;
+
+    VfsPath root{}, link{};
+    int error = VfsPathRoot(&root);
+    if (!error) error = VfsPathResolve(root, root, "/etc/localtime", &link, false);
+    if (!error && (link.attachment != root.attachment ||
+                   link.object->ops != FatObjectOperations() ||
+                   static_cast<FatPathObject*>(link.object->priv)->mount->pdrv != 0))
+        error = -22;
+    VnodeStat stat{};
+    if (!error) error = VfsPathStat(link, &stat);
+    if (!error && ((stat.mode & 0170000) != 0100000 || stat.size != 0)) error = -22;
+    VfsPathRelease(root);
+    if (error) {
+        VfsPathRelease(link);
+        return error;
+    }
+    StrCopyLocal(g_bootLocaltimeTarget, target, sizeof(g_bootLocaltimeTarget));
+    g_bootLocaltime = link;
+    return 0;
+}
+#endif
 static uint64_t FatObjectIdentity(const FF_OBJECT& object)
 {
     return (object.object.attr&AM_DIR)?FatDirectoryIdentityBit|(uint64_t{object.object.sclust}+1):
@@ -1694,6 +1725,11 @@ static int FatObjectStat(VfsObject* object,VnodeStat* stat)
         stat->mode=stat->isDir?0040755:0100755;
         if(FatBootArtifact(retained->mount,object->identity))stat->mode=stat->isDir?0040700:0100600;
         if(live.object.attr&AM_RDO)stat->mode&=~0222;
+        if (object == g_bootLocaltime.object) {
+            stat->isSymlink = true;
+            stat->mode = 0120777;
+            stat->size = strlen(g_bootLocaltimeTarget);
+        }
     }
     KMutexUnlock(&g_fatLock);return error;
 }
@@ -1733,7 +1769,14 @@ static int FatObjectParent(VfsObject* object,VfsObject** out,bool=false)
     int error=result==FR_OK?FatInternObjectLocked(retained->mount,parent,out):FrToErrno(result);
     KMutexUnlock(&g_fatLock);return error;
 }
-static int FatObjectReadlink(VfsObject*,char*,uint32_t){return -22;}
+static int FatObjectReadlink(VfsObject* object, char* out, uint32_t capacity)
+{
+    if (object != g_bootLocaltime.object) return -22;
+    uint32_t count = strlen(g_bootLocaltimeTarget);
+    if (capacity < count) count = capacity;
+    if (count) memcpy(out, g_bootLocaltimeTarget, count);
+    return static_cast<int>(count);
+}
 static Vnode* FatObjectOpen(VfsObject* object,int flags,int* error)
 {
     int localError=0;if(!error)error=&localError;*error=0;
