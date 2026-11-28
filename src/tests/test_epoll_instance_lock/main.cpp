@@ -223,6 +223,7 @@ void NetTcpPoolWaitUnregister(uint64_t) {}
 uint32_t NetlinkReady(NetlinkSocket*, uint32_t) { return 0; }
 // inotify descriptors are never created here.
 uint32_t InotifyReady(InotifyHandle*, uint32_t) { return 0; }
+uint64_t InotifyGeneration(InotifyHandle*) { return 0; }
 uint32_t InotifyPending(InotifyHandle*) { return 0; }
 int64_t InotifyReadUser(InotifyHandle*, uint64_t, uint64_t, bool) { return -EBADF; }
 void InotifyRef(InotifyHandle*) {}

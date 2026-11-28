@@ -65,6 +65,9 @@ struct InotifyInstance {
     InotifyEvent overflow{nullptr, -1, InotifyQueueOverflow, 0, 0, {0}};
     bool overflowQueued = false;
     void* waiters = nullptr; // owned by inotify.cpp
+    // EPOLLET "in" generation: advanced for every queued record (Linux
+    // wakes the group's wait queue per event). Monotonic.
+    uint64_t generation = 0;
 };
 
 class InotifyRegistry {
@@ -261,6 +264,7 @@ private:
         owner->tail = event;
         ++owner->events;
         owner->bytes += InotifyEventHeader + event->len;
+        __atomic_fetch_add(&owner->generation, 1, __ATOMIC_ACQ_REL);
         if (ready) ready(owner);
     }
 

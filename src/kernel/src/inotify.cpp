@@ -103,6 +103,11 @@ void InotifyUnref(InotifyHandle* handle)
     kfree(handle);
 }
 
+uint64_t InotifyGeneration(InotifyHandle* handle)
+{
+    return __atomic_load_n(&handle->instance.generation, __ATOMIC_ACQUIRE);
+}
+
 uint32_t InotifyReady(InotifyHandle* handle, uint32_t events)
 {
     // POLLIN|POLLRDNORM while any record is queued; never writable.

@@ -36,6 +36,8 @@ uint64_t InotifyLimitValue(uint32_t index);
 void InotifyRef(InotifyHandle* handle);
 void InotifyUnref(InotifyHandle* handle);
 uint32_t InotifyReady(InotifyHandle* handle, uint32_t events);
+// EPOLLET generation (queued records), loaded before InotifyReady.
+uint64_t InotifyGeneration(InotifyHandle* handle);
 uint32_t InotifyPending(InotifyHandle* handle); // FIONREAD bytes
 int64_t InotifyReadUser(InotifyHandle* handle, uint64_t address, uint64_t length, bool nonblock);
 

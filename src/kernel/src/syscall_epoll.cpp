@@ -309,6 +309,13 @@ static EpollSourceSnapshot EpollLeafSnapshot(FdEntry* fde, uint32_t events)
         s.edge = true;
         break;
     }
+    case FdType::Inotify: {
+        auto* inotify = static_cast<InotifyHandle*>(fde->handle);
+        s.identity = reinterpret_cast<uintptr_t>(inotify);
+        s.inGeneration = InotifyGeneration(inotify);
+        s.edge = true;
+        break;
+    }
     case FdType::NetlinkSocket: {
         auto* netlink = static_cast<NetlinkSocket*>(fde->handle);
         s.identity = reinterpret_cast<uintptr_t>(netlink);
