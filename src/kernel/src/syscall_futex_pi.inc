@@ -149,11 +149,14 @@ static int64_t PiFutexOperation(uint64_t address,uint64_t operation,int op,uint6
                     if(!next && g_piGraph.HasKey(key))result=-EINVAL;
                     else if(!__atomic_compare_exchange_n(word,&observed,replacement,false,
                                 __ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE))result=-EAGAIN;
-                    else if(next) {
-                        const auto successor=next->waiter;
-                        wake=g_piPins[successor.pid];ProcessRef(wake);
-                        (void)g_piGraph.Handoff(key,PiId(proc),successor);
-                        PiSyncPins();
+                    else {
+                        result=0;
+                        if(next) {
+                            const auto successor=next->waiter;
+                            wake=g_piPins[successor.pid];ProcessRef(wake);
+                            (void)g_piGraph.Handoff(key,PiId(proc),successor);
+                            PiSyncPins();
+                        }
                     }
                 }
             } else if((observed&PiTidMask)==callerTid)result=-35;
