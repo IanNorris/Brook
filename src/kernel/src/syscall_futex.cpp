@@ -3,6 +3,7 @@
 // Split from syscall.cpp.
 // Adapted from Enkel OS (IanNorris/Enkel, MIT license).
 
+#include "kprintf.h"
 #include "futex_timeout.h"
 #include "futex_waitv.h"
 #include "panic.h"
@@ -977,7 +978,7 @@ static void FutexLogError(const char* call, int64_t r, uint64_t uaddr, uint64_t 
     if (__atomic_fetch_add(&logged, 1, __ATOMIC_RELAXED) >= 200) return;
     Process* proc = ProcessCurrent();
     uint32_t word = 0; const bool readable = !(uaddr & 3) && uaddr && CopyFromUser(&word, uaddr, sizeof(word));
-    SerialPrintf("[futexerr] %s err=%ld pid=%u tgid=%u (%s) uaddr=0x%lx op=0x%lx cmd=%lu val=0x%lx a4=0x%lx a5=0x%lx a6=0x%lx word=%s0x%x\n",
+    KPrintf("[futexerr] %s err=%ld pid=%u tgid=%u (%s) uaddr=0x%lx op=0x%lx cmd=%lu val=0x%lx a4=0x%lx a5=0x%lx a6=0x%lx word=%s0x%x\n",
                  call, (long)-r, proc ? unsigned(proc->pid) : 0u, proc ? unsigned(proc->tgid) : 0u, proc ? proc->name : "?",
                  (unsigned long)uaddr, (unsigned long)op, (unsigned long)(op & 0x7f), (unsigned long)val,
                  (unsigned long)a4, (unsigned long)a5, (unsigned long)a6, readable ? "" : "?", word);
