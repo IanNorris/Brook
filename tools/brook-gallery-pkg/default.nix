@@ -2,8 +2,12 @@
 let
   operationsPython = pkgs.python3.withPackages (ps: [ ps.pygobject3 ]);
   apps = import ../brook-apps-pkg { inherit pkgs; };
-  typelibPath = pkgs.lib.makeSearchPath "lib/girepository-1.0" [ pkgs.flatpak pkgs.ostree pkgs.glib ];
-  libraryPath = pkgs.lib.makeLibraryPath [ pkgs.flatpak pkgs.ostree ];
+  # Brook has no AccountsService/Malcontent system service. In this pinned
+  # Flatpak release enabling Malcontent blocks even per-user app deployments
+  # when the system bus is absent.
+  flatpak = pkgs.flatpak.override { withMalcontent = false; };
+  typelibPath = pkgs.lib.makeSearchPath "lib/girepository-1.0" [ flatpak pkgs.ostree pkgs.glib ];
+  libraryPath = pkgs.lib.makeLibraryPath [ flatpak pkgs.ostree ];
 in
 pkgs.stdenv.mkDerivation {
   pname = "brook-gallery";
@@ -33,8 +37,9 @@ pkgs.stdenv.mkDerivation {
     makeWrapper ${operationsPython}/bin/python3 $out/libexec/brook-flathub-operations \
       --add-flags "$out/libexec/flathub_ops.py ${apps}/bin/brook-apps-index" \
       --prefix GI_TYPELIB_PATH : "${typelibPath}" \
-      --prefix LD_LIBRARY_PATH : "${libraryPath}"
-    makeWrapper ${pkgs.flatpak}/bin/flatpak $out/bin/flatpak \
+      --prefix LD_LIBRARY_PATH : "${libraryPath}" \
+      --set-default SSL_CERT_FILE "${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt"
+    makeWrapper ${flatpak}/bin/flatpak $out/bin/flatpak \
       --unset FONTCONFIG_FILE --unset FONTCONFIG_PATH --unset GSETTINGS_SCHEMA_DIR
     wrapProgram $out/bin/brook-gallery \
       --set BROOK_FLATHUB_CATALOG "$out/libexec/brook-flathub-catalog" \
