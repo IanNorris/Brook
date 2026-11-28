@@ -13,6 +13,7 @@ struct SystemNotice {
 
 uint32_t SystemNoticePublish(const SystemNotice&);
 bool SystemNoticeResolve(uint32_t key);
+bool SystemNoticeResult(uint32_t id, int32_t& result);
 bool SystemNoticeCurrent(ChromeNotice&, SystemNoticeSeverity&);
 bool SystemNoticeDispatch(uint32_t id, int32_t action);
 void SystemNoticePrintHistory();
@@ -82,6 +83,16 @@ public:
         for (auto& e : entries) {
             if (!e.id || e.result != Pending || e.notice.key != key) continue;
             e.result = -3;
+            return true;
+        }
+        return false;
+    }
+
+    bool Result(uint32_t id, int32_t& result) const
+    {
+        for (const auto& e : entries) {
+            if (!id || e.id != id || !SystemNoticeId(e.notice.key)) continue;
+            result = e.result;
             return true;
         }
         return false;

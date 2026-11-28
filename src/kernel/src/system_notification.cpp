@@ -46,6 +46,14 @@ bool SystemNoticeCurrent(ChromeNotice& content, SystemNoticeSeverity& severity)
     return entry != nullptr;
 }
 
+bool SystemNoticeResult(uint32_t id, int32_t& result)
+{
+    SpinLockAcquire(&lock);
+    const bool found = queue.Result(id, result);
+    SpinLockRelease(&lock);
+    return found;
+}
+
 bool SystemNoticeDispatch(uint32_t id, int32_t action)
 {
     void (*invoke)(uint32_t) = nullptr;

@@ -48,6 +48,14 @@ int main()
     assert(restartAction == 0 && queue.Act(next, restartAction, invoke));
     invoke(restartAction);
     assert(calls == 2 && selected == 0);
+    int32_t result = 0;
+    assert(!queue.Result(next, result)); // trusted producer actions stay internal
+    ostp.key = 0x80000001u;
+    ostp.action = nullptr;
+    const auto service = queue.Publish(ostp);
+    assert(queue.Result(service, result) && result == SystemNoticeQueue::Pending);
+    assert(queue.Act(service, 1, invoke) && !invoke);
+    assert(queue.Result(service, result) && result == 1);
     for (uint32_t i = 0; i < SystemNoticeQueue::Capacity; ++i) {
         ostp.key = i + 1;
         assert(queue.Publish(ostp));

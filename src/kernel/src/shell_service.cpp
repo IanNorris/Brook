@@ -599,6 +599,31 @@ int64_t ShellServiceSyscallInvoke(uint64_t op, uint64_t exchange, uint64_t paylo
 {
     auto* proc = ProcessCurrent();
     if (!proc || proc->isThread) return -1;
+    if (op == uint64_t(ShellServiceOp::SystemNoticePost) ||
+        op == uint64_t(ShellServiceOp::SystemNoticeQuery)) {
+        if (proc->euid || proc->userNamespace) return -1;
+        if (!payload || reserved1 || reserved2) return -22;
+        KernelOperationGuard guard(proc);
+        if (op == uint64_t(ShellServiceOp::SystemNoticeQuery)) {
+            if (!exchange || exchange > UINT32_MAX || bytes != sizeof(ShellSystemNoticeResult)) return -22;
+            ShellSystemNoticeResult state{};
+            if (!SystemNoticeResult(uint32_t(exchange), state.result)) return -2;
+            return CopyToUser(payload, &state, sizeof(state)) ? 0 : -14;
+        }
+        if (exchange || bytes != sizeof(ShellSystemNotice)) return -22;
+        ShellSystemNotice request{};
+        if (!CopyFromUser(&request, payload, sizeof(request))) return -14;
+        const auto& view = request.notice;
+        if (!request.key || SystemNoticeId(request.key) || view.id ||
+            request.severity > unsigned(SystemNoticeSeverity::Critical) ||
+            view.actionCount > NoticeActionLimit || !view.title[0] ||
+            !TrayString(view.app) || !TrayString(view.title) || !TrayString(view.body)) return -22;
+        for (uint32_t i = 0; i < view.actionCount; ++i)
+            if (!view.actions[i][0] || !TrayString(view.actions[i])) return -22;
+        const auto id = SystemNoticePublish({request.key | 0x80000000u,
+                                             SystemNoticeSeverity(request.severity), view, nullptr});
+        return id ? int64_t(id) : -28;
+    }
     const bool tray = op == uint64_t(ShellServiceOp::TrayPublish) ||
                       op == uint64_t(ShellServiceOp::TrayNextInput) ||
                       op == uint64_t(ShellServiceOp::TrayMediaPlayers);
@@ -644,6 +669,8 @@ int64_t ShellServiceSyscallInvoke(uint64_t op, uint64_t exchange, uint64_t paylo
     case ShellServiceOp::TrayPublish:
     case ShellServiceOp::TrayNextInput:
     case ShellServiceOp::TrayMediaPlayers:
+    case ShellServiceOp::SystemNoticePost:
+    case ShellServiceOp::SystemNoticeQuery:
         return -22;
     }
     return -22;

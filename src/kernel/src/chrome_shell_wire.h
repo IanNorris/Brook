@@ -13,7 +13,18 @@ inline constexpr uint32_t ShellTextLimit = 4096;
 inline constexpr uint32_t ShellAssetLimit = 128 * 24 * 24 + 256;
 // TrayMediaPlayers (tray child): bytes = MPRIS player count, no payload. Added
 // without a version bump: an older kernel refuses it, an older shell never sends it.
-enum class ShellServiceOp : uint64_t { Register, Receive, Present, TrayPublish, TrayNextInput, TrayMediaPlayers };
+enum class ShellServiceOp : uint64_t { Register, Receive, Present, TrayPublish, TrayNextInput, TrayMediaPlayers, SystemNoticePost = 16, SystemNoticeQuery };
+
+// Host-root system services share the kernel's retained notification queue.
+struct ShellSystemNotice {
+    uint32_t key;
+    uint32_t severity; // 0 info, 1 warning, 2 critical
+    ChromeNotice notice; // id must be zero; action labels are display text
+};
+
+struct ShellSystemNoticeResult {
+    int32_t result; // -3 producer-resolved, -2 pending, -1 closed, >=0 action index
+};
 
 struct ShellExchange {
     uint64_t sequence;
