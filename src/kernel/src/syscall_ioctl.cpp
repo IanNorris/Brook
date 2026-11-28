@@ -9,6 +9,7 @@
 #include "ahci_system_volume.h"
 #include "boot_timing_runtime.h"
 #include "guard_checker_runner.h"
+#include "../../shared/update/boot_catalog.h"
 #include "process_user_namespace.h"
 #include "../../shared/brook_system_esp.h"
 #include "../../shared/brook_boot_stick.h"
@@ -199,17 +200,37 @@ int64_t sys_ioctl(uint64_t fd, uint64_t cmd_raw, uint64_t arg,
             [](void* to, uint64_t from, uint64_t n) { return CopyFromUser(to, from, n); });
     }
 
-    if (cmd == BROOK_IOCTL_GET_SYSTEM_ESP_BOOT_SLOT) {
+    if (cmd == BROOK_IOCTL_GET_SYSTEM_ESP_BOOT_SLOT ||
+        cmd == BROOK_IOCTL_GET_SYSTEM_ESP_BOOT_CATALOG) {
         static_assert(sizeof(BrookSystemEspBootSlot) == 56);
+        static_assert(sizeof(BrookSystemEspBootCatalog) == 104);
         if (!ProcessCapable(proc, nullptr, CapSysAdmin)) return -EPERM;
         if (fde->type != FdType::Vnode || !fde->handle) return -25;
         auto* node = static_cast<Vnode*>(fde->handle);
         if (node->type != VnodeType::Dir) return -25;
         if (!AhciSystemVolumeOwnsRoot(node)) return -ENODEV;
+        BootCatalogHandoff catalog{};
+        const bool fromCatalog = BootTimingHandoffCatalog(&catalog) && catalog.platform == BROOK_BOOT_CATALOG_DELL;
+        if (cmd == BROOK_IOCTL_GET_SYSTEM_ESP_BOOT_CATALOG) {
+            if (!fromCatalog) return -ENODEV;
+            BrookSystemEspBootCatalog result{};
+            result.id = catalog.id;
+            result.trial = catalog.trial;
+            result.kernel_bytes = catalog.kernelBytes;
+            result.initrd_bytes = catalog.initrdBytes;
+#if defined(BROOK_SSD_GUARDED_DESKTOP)
+            result.confirm_ready = GuardedDesktopCatalogConfirmReady();
+#endif
+            __builtin_memcpy(result.kernel_sha256, catalog.kernelSha256, sizeof(result.kernel_sha256));
+            __builtin_memcpy(result.initrd_sha256, catalog.initrdSha256, sizeof(result.initrd_sha256));
+            return CopyToUser(arg, &result, sizeof(result)) ? 0 : -EFAULT;
+        }
         BrookSystemEspBootSlot result{};
         result.version = BROOK_ESP_BOOT_SLOT_VERSION;
         const auto slot = BootTimingHandoffSlot();
-        if (GuardSlotKeyValid(slot)) {
+        if (fromCatalog) {
+            result.mode = BROOK_ESP_BOOT_SLOT_CATALOG;
+        } else if (GuardSlotKeyValid(slot)) {
             result.mode = BROOK_ESP_BOOT_SLOT_VERIFIED;
             result.generation = slot.generation;
             result.slot = slot.slot;

@@ -1,6 +1,6 @@
-/* Opt-in RAM maintenance uploader. Fixed preprovisioned files only; no shell,
- * arbitrary paths, creation, truncation, bootloader writes or automatic reset.
- * Bulk bytes use a separate socket, never the line debug-command parser. */
+/* Opt-in maintenance uploader. Writes only to fixed legacy files or to
+ * managed Dell catalog paths under the guarded ESP. No bootloader writes or
+ * automatic reset. Bulk bytes use a separate authenticated connection. */
 #define _GNU_SOURCE
 #include <arpa/inet.h>
 #include <errno.h>
@@ -403,6 +403,10 @@ static int hex32(const char* p) {
     for(unsigned i=0;i<32;i++)if(!((p[i]>='0'&&p[i]<='9')||(p[i]>='a'&&p[i]<='f')))return 0;
     return 1;
 }
+#if defined(BROOK_UPDATE_SYSTEM) || defined(BROOK_UPDATE_TEST)
+#include "dell_boot_catalog.h"
+#endif
+
 static int serve(int client,const char* key,const char* boot,const char* transaction) {
     uint8_t header[104];
 #ifdef BROOK_BRIDGE_V3
@@ -418,6 +422,10 @@ static int serve(int client,const char* key,const char* boot,const char* transac
     int promote=!memcmp(header,"BRPROMOT",8);
 #ifdef BROOK_BRIDGE_V3
     if(transport.operation!=(promote?2:1))return 10;
+#endif
+#if defined(BROOK_UPDATE_SYSTEM) || defined(BROOK_UPDATE_TEST)
+    if(dell_catalog_root>=0 && dell_catalog.index>=0)
+        return promote ? 31 : catalog_serve(client,transaction);
 #endif
     uint8_t records[3][128]={{0}};if(read_records(records))return 11;
     int newest=BrookUpdateNewest(records[0],records[1]);if(newest<0&&selector_count==2)return 12;
@@ -512,19 +520,27 @@ done:
 int main(int argc,char** argv) {
 #if defined(BROOK_UPDATE_SYSTEM)
     if(argc==2 && !strcmp(argv[1],"--caps")) {
-        return puts("HWUPDATE_CAPS slot_aware=1 three_slots=1") < 0 ? 3 : 0;
+        return puts("HWUPDATE_CAPS slot_aware=1 three_slots=1 boot_catalog=1") < 0 ? 3 : 0;
     }
 #endif
     int control=0, require_third=0;
 #if defined(BROOK_UPDATE_SYSTEM) || defined(BROOK_UPDATE_TEST)
     control=(argc==3||argc==4)&&!strcmp(argv[1],"--slots");
+    const int catalog_command=(argc>=3&&argc<=5)&&!strcmp(argv[1],"--catalog");
+    const int catalog_upload=argc==8&&!strcmp(argv[3],"--require-catalog");
+    control|=catalog_command;
+    if(catalog_upload &&
+       (!catalog_copy_text(dell_catalog_metadata.name,sizeof(dell_catalog_metadata.name),argv[4],0) ||
+        !catalog_copy_text(dell_catalog_metadata.tag,sizeof(dell_catalog_metadata.tag),argv[5],1) ||
+        !catalog_copy_text(dell_catalog_metadata.commit,sizeof(dell_catalog_metadata.commit),argv[6],1) ||
+        !catalog_decimal(argv[7],&dell_catalog_metadata.buildTime)))return 2;
 #endif
     int arguments=argc==3;
 #if defined(BROOK_UPDATE_SYSTEM) || defined(BROOK_UPDATE_TEST)
     // Host workflows pass this last argument for system updates. An older
     // receiver rejects it before listening, even on an older fallback pair.
     require_third=argc==4&&!strcmp(argv[3],"--require-three-slots");
-    arguments|=require_third||(argc==4&&!strcmp(argv[3],"--require-slot-aware"));
+    arguments|=catalog_upload||require_third||(argc==4&&!strcmp(argv[3],"--require-slot-aware"));
 #endif
     if(!control&&(!arguments||!hex32(argv[1])||!hex32(argv[2]))){
         fputs("usage: HWUPDATE.ELF BOOT_ID32 TRANSACTION_ID32 [--require-slot-aware]\n",stderr);return 2;
@@ -579,6 +595,23 @@ int main(int argc,char** argv) {
 #endif
 #if defined(BROOK_UPDATE_SYSTEM) || defined(BROOK_UPDATE_TEST)
     {
+#ifdef BROOK_UPDATE_TEST
+        const char* fixture_root=getenv("BROOK_UPDATE_TEST_CATALOG_ROOT");
+        dell_catalog_root=fixture_root?
+            open(fixture_root,O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC):directory;
+        if(dell_catalog_root<0)goto done;
+#else
+        dell_catalog_root=system_esp;
+#endif
+        const int catalog_state=BrookBootStoreOpen(dell_catalog_root,BROOK_BOOT_CATALOG_DELL,&dell_catalog);
+        if(catalog_state<0){result=45;goto done;}
+        if(!catalog_state && !catalog_upload && !catalog_command){result=45;goto done;}
+        if(catalog_state && catalog_upload){result=45;goto done;}
+        if(catalog_command && strcmp(argv[2],"migrate")) {
+            result=catalog_control(argc,argv);
+            goto done;
+        }
+        if(!catalog_state && catalog_upload)goto start_listener;
         struct stat info;
         if(!fstatat(directory,"SELECT2.BIN",&info,AT_SYMLINK_NOFOLLOW)) {
             if(!S_ISREG(info.st_mode)||info.st_size!=128)goto done;
@@ -594,6 +627,10 @@ int main(int argc,char** argv) {
             selector_count=3;
         } else if(errno!=ENOENT)goto done;
         if(require_third&&selector_count!=3){result=31;goto done;}
+        if(catalog_command) {
+            result=catalog_control(argc,argv);
+            goto done;
+        }
         if(control) {
             const int needsName=!strcmp(argv[2],"pin")||!strcmp(argv[2],"promote");
             if(needsName!=(argc==4)){result=2;goto done;}
@@ -601,6 +638,7 @@ int main(int argc,char** argv) {
             goto done;
         }
     }
+start_listener:
 #endif
     (void)require_third;
     listener=socket(AF_INET,SOCK_STREAM|SOCK_CLOEXEC,0);if(listener<0)goto done;
@@ -630,6 +668,12 @@ done:
 #endif
     if(client>=0)close(client);
     if(listener>=0)close(listener);
+#if defined(BROOK_UPDATE_SYSTEM) || defined(BROOK_UPDATE_TEST)
+    if(dell_catalog_root>=0)BrookBootStoreClose(&dell_catalog);
+#ifdef BROOK_UPDATE_TEST
+    if(dell_catalog_root>=0 && dell_catalog_root!=directory)close(dell_catalog_root);
+#endif
+#endif
     if(directory>=0)close(directory);
 #ifdef BROOK_UPDATE_SYSTEM
     if(system_esp>=0)close(system_esp);
