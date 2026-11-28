@@ -66,6 +66,8 @@ static constexpr int kSockets = 16;
 static bool g_sockGate[kSockets];
 static bool g_sockInside[kSockets];
 static bool g_sockReadable[kSockets];
+static bool g_sockWritable[kSockets];
+static uint64_t g_sockGen[kSockets];
 static unsigned g_eventFdFrees;
 static unsigned g_epollFrees;
 
@@ -197,17 +199,24 @@ EventFdSnapshot EventFdReady(EventFdData* efd, uint32_t events) {
 }
 bool EventFdWaitGroup::add(EventFdData*, Process*) { return true; }
 EventFdWaitGroup::~EventFdWaitGroup() {}
-bool SockPollReady(int si, bool read, bool) {
+bool SockPollReady(int si, bool read, bool write) {
     if (si >= 0 && si < kSockets && Ld(g_sockGate[si])) {
         St(g_sockInside[si], true);
         while (Ld(g_sockGate[si])) SleepUs(100);
         St(g_sockInside[si], false);
     }
-    return read && si >= 0 && si < kSockets && Ld(g_sockReadable[si]);
+    if (si < 0 || si >= kSockets) return false;
+    return (read && Ld(g_sockReadable[si])) || (write && Ld(g_sockWritable[si]));
+}
+void SockPollGenerations(int si, uint64_t* in, uint64_t* out) {
+    *in = *out = si >= 0 && si < kSockets ? Ld(g_sockGen[si]) : 0;
 }
 bool SockPollHangup(int) { return false; }
 void SockSetPollWaiter(int, Process*) {}
 void SockClearPollWaiter(int, Process*) {}
+void WakeProcess(Process*) {}
+// The real pipe subscription/notify code: it advances the edge generations.
+#include "pipe_poll.inc"
 uint64_t NetTcpPoolWaitRegister(Process*) { return 0; }
 void NetTcpPoolWaitUnregister(uint64_t) {}
 // Fd types the tests never create.
@@ -227,6 +236,7 @@ NamedFifoOpen* FdNamedFifo(const FdEntry*) { return nullptr; }
 uint32_t SignalFdReady(Process*, SignalFd*, uint32_t) { return 0; }
 uint32_t UnixSocketReady(UnixSocketData*, uint32_t) { return 0; }
 bool TimerFdReady(TimerFdData*) { return false; }
+bool TimerFdReadyGeneration(TimerFdData*, uint64_t* fired) { *fired = 0; return false; }
 uint64_t TimerFdDeadline(TimerFdData*, uint64_t*) { return ~0ull; }
 bool AudioMixerGetProgress(AudioStreamId, AudioStreamProgress*) { return false; }
 } // namespace brook
@@ -387,6 +397,184 @@ static void TestEdgeTriggered() {
     CHECK(Wait(ep, ev, 2, 0) == 1 && ev[0].data.u64 == 6);
     CHECK(Wait(ep, ev, 2, 0) == 0);
     TestClose(e); TestClose(ep);
+}
+
+
+// ---------------------------------------------------------------------------
+// Edge-triggered semantics for every edge-capable source (epoll_edge.h)
+// ---------------------------------------------------------------------------
+static void TestEdgeDecision() {
+    using namespace epoll_bits;
+    EpollSourceSnapshot now{9, 3, 4, Out, true};
+    EpollEdgeMark mark{};
+    CHECK(EpollEdgeReport(In | Out | Edge, false, mark, now) == Out);     // initial report
+    mark = EpollEdgeMarkFor(now);
+    CHECK(EpollEdgeReport(In | Out | Edge, false, mark, now) == 0);       // no new edge
+    CHECK(EpollEdgeReport(In | Out, false, mark, now) == Out);            // level-triggered
+    CHECK(EpollEdgeReport(In | Out | OneShot, true, mark, now) == 0);     // one-shot fired
+    now.inGeneration = 4;                                                 // data arrived ...
+    now.ready = Out;                                                      // ... and was consumed
+    CHECK(EpollEdgeReport(Out | Edge, false, mark, now) == 0);            // "in" edge is not an "out" edge
+    now.ready = In | Out;
+    CHECK(EpollEdgeReport(In | Out | Edge, false, mark, now) == (In | Out)); // whole readiness
+    CHECK(EpollEdgeReport(RdHup | Edge, false, mark, now) == (In | Out));    // RDHUP selects "in"
+    now = {9, 3, 4, 0, true};
+    CHECK(EpollEdgeReport(In | Edge, false, mark, now) == 0);             // edge but not ready
+    now = {9, 3, 5, Hup, true};
+    CHECK(EpollEdgeReport(In | Edge, false, mark, now) == Hup);           // HUP on either edge
+    now = {10, 3, 4, Out, true};
+    CHECK(EpollEdgeReport(Out | Edge, false, mark, now) == Out);          // new identity
+    now = {0, 0, 0, In, false};
+    CHECK(EpollEdgeReport(In | Edge, false, EpollEdgeMark{}, now) == In); // no generations: LT
+    CHECK(EpollEdgeReport(In | Edge, false, EpollEdgeMark{}, now) == In);
+    CHECK(EpollCtlFlagsError(1, In | Exclusive, 0) == 0);
+    CHECK(EpollCtlFlagsError(1, In | Exclusive | Edge, 0) == 0);
+    CHECK(EpollCtlFlagsError(1, In | Exclusive | OneShot, 0) == -EINVAL);
+    CHECK(EpollCtlFlagsError(3, In | Exclusive, In) == -EINVAL);
+    CHECK(EpollCtlFlagsError(3, In, In | Exclusive) == -EINVAL);
+    CHECK(EpollCtlFlagsError(3, In | OneShot, In) == 0);
+    CHECK(EpollCtlFlagsError(2, 0, In | Exclusive) == 0);
+    // Timer expiries are the timerfd "in" generation, never reset by settime/read.
+    TimerFdState timer{};
+    timer.armed = true; timer.deadline = 100; timer.interval = 50;
+    timer.refresh(99); CHECK(timer.fired == 0);
+    timer.refresh(100); CHECK(timer.fired == 1 && timer.pending == 1);
+    timer.refresh(160); CHECK(timer.fired == 1 && timer.pending == 2); // unread: no new edge
+    timer.pending = 0; timer.refresh(199); CHECK(timer.fired == 1);    // read
+    timer.refresh(260); CHECK(timer.fired == 2 && timer.pending == 2);
+}
+
+// The Claude Desktop tokio spin: a connected, always-writable socket with
+// EPOLLIN|EPOLLOUT|EPOLLRDHUP|EPOLLET reports EPOLLOUT once, then only after
+// a new readiness edge. A level-triggered registration still reports always.
+static void TestEdgeSocket() {
+    constexpr int si = 5;
+    St(g_sockWritable[si], true); St(g_sockReadable[si], false); St(g_sockGen[si], uint64_t(1));
+    const int ep = Create(), lt = Create(), s = MakeSocket(si);
+    CHECK(Ctl(ep, EPOLL_CTL_ADD, s, 0x80002005u, 1) == 0);
+    CHECK(Ctl(lt, EPOLL_CTL_ADD, s, EPOLLIN | EPOLLOUT, 2) == 0);
+    EpollEvent ev[4];
+    CHECK(Wait(ep, ev, 4, 0) == 1 && ev[0].events == EPOLLOUT && ev[0].data.u64 == 1);
+    for (int i = 0; i < 100; ++i) CHECK(Wait(ep, ev, 4, 0) == 0);
+    CHECK(Wait(ep, ev, 4, 20) == 0);                         // blocks for the timeout
+    for (int i = 0; i < 3; ++i) CHECK(Wait(lt, ev, 4, 0) == 1 && ev[0].events == EPOLLOUT);
+    // Data arrives: one report carrying the whole readiness.
+    St(g_sockReadable[si], true); Inc(g_sockGen[si]);
+    CHECK(Wait(ep, ev, 4, 0) == 1 && ev[0].events == (EPOLLIN | EPOLLOUT));
+    CHECK(Wait(ep, ev, 4, 0) == 0);                          // unread data: no new edge
+    // A blocked ET waiter wakes for the next edge (the stub sleep rescans).
+    Thread waiter([&] { EpollEvent w[4]; CHECK(Wait(ep, w, 4, 2000) == 1); });
+    SleepMs(20);
+    Inc(g_sockGen[si]);
+    waiter.join();
+    // MOD re-arms: reported again while ready, without a new edge.
+    CHECK(Ctl(ep, EPOLL_CTL_MOD, s, 0x80002005u, 3) == 0);
+    CHECK(Wait(ep, ev, 4, 0) == 1 && ev[0].data.u64 == 3);
+    CHECK(Wait(ep, ev, 4, 0) == 0);
+    // Readiness without an edge after a MOD that found the fd not ready.
+    St(g_sockReadable[si], false); St(g_sockWritable[si], false);
+    CHECK(Ctl(ep, EPOLL_CTL_MOD, s, 0x80002005u, 4) == 0);
+    CHECK(Wait(ep, ev, 4, 0) == 0);
+    St(g_sockWritable[si], true); Inc(g_sockGen[si]);       // e.g. connect completed
+    CHECK(Wait(ep, ev, 4, 0) == 1 && ev[0].events == EPOLLOUT && ev[0].data.u64 == 4);
+    CHECK(Wait(ep, ev, 4, 0) == 0);
+    for (int fd : {ep, lt, s}) TestClose(fd);
+    St(g_sockWritable[si], false);
+}
+
+// Real PipeBuffer: write() advances the "in" generation, read() the "out".
+static void TestEdgePipe() {
+    auto* pipe = PipeBufferCreate(64);
+    pipe->readers = 1; pipe->writers = 1;
+    const int rd = FdAlloc(g_proc, FdType::Pipe, pipe, 0, 0, 0);
+    const int wr = FdAlloc(g_proc, FdType::Pipe, pipe, 0, 1, 0);
+    const int ep = Create();
+    CHECK(Ctl(ep, EPOLL_CTL_ADD, rd, EPOLLIN | EPOLLET, 10) == 0);
+    CHECK(Ctl(ep, EPOLL_CTL_ADD, wr, EPOLLOUT | EPOLLET, 11) == 0);
+    EpollEvent ev[4];
+    CHECK(Wait(ep, ev, 4, 0) == 1 && ev[0].data.u64 == 11);   // writable once
+    CHECK(Wait(ep, ev, 4, 0) == 0);
+    char buf[64] = {};
+    CHECK(pipe->write("abc", 3) == 3);
+    CHECK(Wait(ep, ev, 4, 0) == 1 && ev[0].data.u64 == 10 && ev[0].events == EPOLLIN);
+    CHECK(Wait(ep, ev, 4, 0) == 0);
+    CHECK(pipe->write("d", 1) == 1);                            // more data, still unread
+    CHECK(Wait(ep, ev, 4, 0) == 1 && ev[0].data.u64 == 10);
+    CHECK(Wait(ep, ev, 4, 0) == 0);
+    CHECK(pipe->read(buf, 64) == 4);                            // space freed: writer edge
+    CHECK(Wait(ep, ev, 4, 0) == 1 && ev[0].data.u64 == 11);
+    CHECK(Wait(ep, ev, 4, 0) == 0);
+    // Fill the pipe: no writer report until the reader frees space.
+    while (pipe->write(buf, 64)) {}
+    CHECK(Wait(ep, ev, 4, 0) == 1 && ev[0].data.u64 == 10);   // the data edge only
+    CHECK(Wait(ep, ev, 4, 30) == 0);
+    CHECK(pipe->read(buf, 8) == 8);
+    CHECK(Wait(ep, ev, 4, 0) == 1 && ev[0].data.u64 == 11 && ev[0].events == EPOLLOUT);
+    CHECK(Wait(ep, ev, 4, 0) == 0);
+    // Writer close: the reader sees one EOF edge (readable).
+    while (pipe->read(buf, 64)) {}
+    CHECK(Wait(ep, ev, 4, 0) == 1 && ev[0].data.u64 == 11);
+    __atomic_store_n(&pipe->writers, 0u, __ATOMIC_RELEASE); PipePollNotify(pipe, 1 | 4);
+    CHECK(Wait(ep, ev, 4, 0) >= 1);
+    CHECK(Wait(ep, ev, 4, 0) == 0);
+    for (int fd : {ep, rd, wr}) TestClose(fd);
+    PipeBufferFree(pipe);
+}
+
+// EPOLLONESHOT (level and edge): one report, then disabled until MOD.
+static void TestOneShot() {
+    const int ep = Create(), e = EventFd(1), f = EventFd(1);
+    CHECK(Ctl(ep, EPOLL_CTL_ADD, e, EPOLLIN | EPOLLONESHOT, 20) == 0);
+    CHECK(Ctl(ep, EPOLL_CTL_ADD, f, EPOLLIN | EPOLLONESHOT | EPOLLET, 21) == 0);
+    EpollEvent ev[4];
+    CHECK(Wait(ep, ev, 4, 0) == 2);
+    CHECK(Wait(ep, ev, 4, 0) == 0);
+    Signal(e, 1); Signal(f, 1);                                 // new edges do not re-arm
+    CHECK(Wait(ep, ev, 4, 0) == 0);
+    CHECK(EpollPollReady(ProcessCurrent(), Instance(ep)) == 0);
+    CHECK(Ctl(ep, EPOLL_CTL_MOD, e, EPOLLIN | EPOLLONESHOT, 22) == 0);
+    CHECK(Wait(ep, ev, 4, 0) == 1 && ev[0].data.u64 == 22);
+    CHECK(Wait(ep, ev, 4, 0) == 0);
+    CHECK(Ctl(ep, EPOLL_CTL_MOD, f, EPOLLIN | EPOLLET, 23) == 0); // back to plain ET
+    CHECK(Wait(ep, ev, 4, 0) == 1 && ev[0].data.u64 == 23);
+    CHECK(Wait(ep, ev, 4, 0) == 0);
+    Signal(f, 1);
+    CHECK(Wait(ep, ev, 4, 0) == 1 && ev[0].data.u64 == 23);
+    // EPOLLEXCLUSIVE: accepted on ADD (wake-all is a valid implementation),
+    // refused with ONESHOT and on MOD.
+    const int g = EventFd(0);
+    CHECK(Ctl(ep, EPOLL_CTL_ADD, g, EPOLLIN | EPOLLONESHOT | (1u << 28), 0) == -EINVAL);
+    CHECK(Ctl(ep, EPOLL_CTL_ADD, g, EPOLLIN | (1u << 28), 24) == 0);
+    CHECK(Ctl(ep, EPOLL_CTL_MOD, g, EPOLLIN, 25) == -EINVAL);
+    for (int fd : {ep, e, f, g}) TestClose(fd);
+}
+
+// Several waiters on one instance: every edge is delivered exactly once.
+static void TestEdgeConcurrentWaiters() {
+    constexpr int si = 6;
+    St(g_sockWritable[si], true); St(g_sockGen[si], uint64_t(0));
+    const int ep = Create(), s = MakeSocket(si);
+    CHECK(Ctl(ep, EPOLL_CTL_ADD, s, EPOLLOUT | EPOLLET, 1) == 0);
+    unsigned reports = 0; bool stop = false;
+    auto loop = [&] {
+        EpollEvent ev[4];
+        while (!Ld(stop)) { int n = Wait(ep, ev, 4, 1); if (n > 0) Add(reports, unsigned(n)); }
+    };
+    Thread a(loop), b(loop), c(loop);
+    constexpr unsigned kEdges = 300;
+    bool lost = false;
+    for (unsigned i = 0; i <= kEdges && !lost; ++i) {
+        if (i) Inc(g_sockGen[si]);
+        const uint64_t end = NowNs() + 2000000000ull;
+        while (Ld(reports) < i + 1 && NowNs() < end) SleepUs(50);
+        lost = Ld(reports) < i + 1;
+    }
+    SleepMs(20);
+    St(stop, true); a.join(); b.join(); c.join();
+    CHECK(!lost);
+    CHECK(Ld(reports) == kEdges + 1);
+    for (int fd : {ep, s}) TestClose(fd);
+    St(g_sockWritable[si], false);
 }
 
 // Several threads wait on one instance while others ADD/MOD/DEL and signal.
@@ -610,6 +798,11 @@ int main() {
     TestIndependentInstances();
     TestNested();
     TestEdgeTriggered();
+    TestEdgeDecision();
+    TestEdgeSocket();
+    TestEdgePipe();
+    TestOneShot();
+    TestEdgeConcurrentWaiters();
     TestCtlWaitStress();
     TestCloseDuringWait();
     TestSyncFileWake();

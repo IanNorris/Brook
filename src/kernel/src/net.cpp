@@ -335,8 +335,15 @@ static void SetSocketWaiterLocked(Socket& socket, Process* waiter)
     ProcessUnref(old);
 }
 
+// A readiness wake point: advance the EPOLLET generation first (the caller
+// holds socket.lock), then hand over the registered waiter, if any.
+static void SocketEdgeLocked(Socket& socket)
+{
+    __atomic_fetch_add(&socket.pollGeneration, 1, __ATOMIC_ACQ_REL);
+}
 static Process* TakeSocketWaiterLocked(Socket& socket)
 {
+    SocketEdgeLocked(socket);
     Process* waiter = socket.pollWaiter;
     socket.pollWaiter = nullptr;
     return waiter; // transfer the stored liveness ref to the caller
@@ -3705,10 +3712,14 @@ void HandleTcp(const Ipv4Header* ip, const void* payload, uint32_t len,uint64_t 
                            || s.tcpFinRecv || act.justConnected || windowChanged;
         Process* waiter = nullptr;
         Process* workerWaiter = nullptr;
-        if (s.pollWaiter && shouldWake)
+        // Edge even without a registered waiter (EPOLLET users scan later).
+        if (shouldWake)
         {
             waiter = TakeSocketWaiterLocked(s);
         }
+        // A handshake completing on a queued child makes its listener
+        // acceptable: that listener's edge and wake.
+        const int acceptListener = act.justConnected ? s.listenSockIdx : -1;
         if(shouldWake && g_tcpWorkerWaiter[i]) workerWaiter=TakeTcpWorkerWaiterLocked(i);
 
         bool sendAck = false;
@@ -3760,6 +3771,20 @@ void HandleTcp(const Ipv4Header* ip, const void* payload, uint32_t len,uint64_t 
             __atomic_store_n(&workerWaiter->pendingWakeup,1,__ATOMIC_RELEASE);
             SchedulerUnblock(workerWaiter);
             ProcessUnref(workerWaiter);
+        }
+        if (acceptListener >= 0 && acceptListener < static_cast<int>(MAX_SOCKETS)) {
+            SocketBorrow listenerBorrow(static_cast<uint32_t>(acceptListener));
+            if (listenerBorrow) {
+                Socket& listener = g_sockets[acceptListener];
+                SpinLockAcquire(&listener.lock);
+                Process* listenWaiter = listener.listening ? TakeSocketWaiterLocked(listener) : nullptr;
+                SpinLockRelease(&listener.lock);
+                if (listenWaiter) {
+                    __atomic_store_n(&listenWaiter->pendingWakeup, 1, __ATOMIC_RELEASE);
+                    SchedulerUnblock(listenWaiter);
+                    ProcessUnref(listenWaiter);
+                }
+            }
         }
 
         return; // handled
@@ -3873,6 +3898,8 @@ void HandleTcp(const Ipv4Header* ip, const void* payload, uint32_t len,uint64_t 
                                || child.tcpState == TcpState::CloseWait);
             if (publish) {
                 s.acceptQueue[s.acceptQueueCount++] = childIdx;
+                // An already-established child is acceptable now (listener edge).
+                __atomic_fetch_add(&s.pollGeneration, 1, __ATOMIC_ACQ_REL);
             } else {
                 // Rejected children must not enter graceful FIN wait in RX,
                 // even if a concurrent ACK completed the handshake already.
@@ -4809,6 +4836,16 @@ bool SockPollReady(int sockIdx, bool checkRead, bool checkWrite)
             return true;
     }
     return false;
+}
+
+void SockPollGenerations(int sockIdx, uint64_t* in, uint64_t* out)
+{
+    *in = *out = 0;
+    if (sockIdx < 0 || sockIdx >= static_cast<int>(MAX_SOCKETS)) return;
+    const uint64_t generation = __atomic_load_n(&g_sockets[sockIdx].pollGeneration, __ATOMIC_ACQUIRE);
+    *in = generation;
+    // Asynchronous-send admission also depends on the shared worker pool.
+    *out = generation + TcpAsyncPoolGeneration();
 }
 
 bool SockPollHangup(int sockIdx)

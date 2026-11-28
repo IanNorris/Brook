@@ -20,6 +20,7 @@ struct NetlinkSocket {
     uint64_t networkScope=0;
     SocketIdentity identity{};NetlinkSocket* next=nullptr;
     NetlinkPacket *head=nullptr,*tail=nullptr;NetlinkWait* waiters=nullptr;
+    volatile uint64_t inGeneration=0; // EPOLLET: bumped under lock per queued packet
 };
 struct NetlinkWait {NetlinkSocket* socket;Process* process;NetlinkWait *nextSocket,*nextGroup;};
 void NetlinkRef(NetlinkSocket* s);

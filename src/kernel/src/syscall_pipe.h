@@ -32,12 +32,13 @@ uint32_t NamedFifoReady(const FdEntry* entry,uint32_t events);
 
 // Wake any process blocked inside epoll_wait on this pipe. Called from
 // sys_write / sys_sendmsg / sys_close after mutating pipe state in a way
-// that could transition a watched fd to ready.
-static inline void PipeWakeEpoll(PipeBuffer* pipe)
+// that could transition a watched fd to ready. `edges` names the epoll edge
+// this creates: 1 after queuing data, 4 after consuming it (freeing space).
+static inline void PipeWakeEpoll(PipeBuffer* pipe, uint32_t edges = 1 | 4)
 {
     if (!pipe) return;
     SpinLockAcquire(&pipe->lock);PipeWakeEpollRaw(pipe);SpinLockRelease(&pipe->lock);
-    PipePollNotify(pipe, 1 | 4);
+    PipePollNotifyEdges(pipe, 1 | 4, edges);
 }
 
 } // namespace brook

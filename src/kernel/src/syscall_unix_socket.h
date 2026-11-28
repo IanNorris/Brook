@@ -104,6 +104,9 @@ struct UnixSocketData {
     // Process inside epoll_wait watching this listening socket for readable
     // (= new pending connection). Cleared + SchedulerUnblock'd on connect.
     Process* volatile epollWaiter;
+    // EPOLLET generation of a listening socket: bumped (before the wake)
+    // whenever a connection is queued.
+    volatile uint64_t listenGeneration;
     PipeBuffer* rxPipe;
     PipeBuffer* txPipe;
     UnixFdQueue* incomingFds; // fds arriving on rxPipe
@@ -164,6 +167,7 @@ uint32_t UnixSocketReady(UnixSocketData* socket,uint32_t events);
 static inline void UnixListenWakeEpoll(UnixSocketData* usd)
 {
     if (!usd) return;
+    __atomic_fetch_add(&usd->listenGeneration, 1, __ATOMIC_ACQ_REL);
     Process* ew = usd->epollWaiter;
     if (ew) {
         usd->epollWaiter = nullptr;

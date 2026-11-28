@@ -5,6 +5,7 @@
 
 #include "process.h"
 #include "sync/kmutex.h"
+#include "epoll_edge.h"
 
 namespace brook {
 
@@ -15,9 +16,13 @@ struct EpollEntry {
     uint32_t events;  // requested events
     uint64_t data;    // user data (uint64)
     uint64_t file = 0; // the open file description's identity (0 = unknown: match by fd only)
-    uint64_t eventFdIdentity = 0; // zero means initial/MOD delivery is pending
-    uint64_t inGeneration = 0;
-    uint64_t outGeneration = 0;
+    // Edge-trigger / one-shot state (see epoll_edge.h). ADD and MOD assign a
+    // fresh entry, so the mark is zero (initial report pending) and the
+    // one-shot latch is clear. armSeq names the registration that produced
+    // the mark: a scan commits only into the registration it observed.
+    EpollEdgeMark mark{};
+    uint64_t armSeq = 0;
+    bool disabled = false; // EPOLLONESHOT fired; re-armed by MOD
 #if defined(BROOK_EPOLL_TARGET_DIAGNOSTICS)
     // Diagnostic only: a changed type/handle proves a representation mismatch,
     // not necessarily close/reuse (aliases may have distinct wrappers).

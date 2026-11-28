@@ -425,6 +425,9 @@ struct Socket {
 
     // Poll waiter — owns a Process liveness reference until cleared or woken.
     Process* pollWaiter;
+    // EPOLLET generation: advanced (atomically) at every readiness wake
+    // point, whether or not a waiter is registered. Reset with the payload.
+    volatile uint64_t pollGeneration;
 
     // Spinlock protecting rxBuf/rxHead/rxTail/rxCount and TCP state fields.
     // Acquired by RX (HandleTcp) and userspace syscall paths. Permanent slot
@@ -483,6 +486,8 @@ bool SockPollReady(int sockIdx, bool checkRead, bool checkWrite);
 uint64_t NetTcpPoolWaitRegister(Process* waiter);
 void NetTcpPoolWaitUnregister(uint64_t token);
 bool SockPollHangup(int sockIdx);
+// EPOLLET generations (epoll_edge.h); read before SockPollReady.
+void SockPollGenerations(int sockIdx, uint64_t* in, uint64_t* out);
 uint32_t SockRxCount(int sockIdx);
 void SockSetPollWaiter(int sockIdx, Process* waiter);
 // Remove only this registration, even after its numeric FD starts closing.

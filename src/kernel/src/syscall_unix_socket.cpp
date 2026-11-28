@@ -494,7 +494,7 @@ int64_t UnixSocketWriteSome(UnixSocketData* socket,bool nonblock,
             if(result==-EPIPE && !noSignal)ProcessSendSignal(ProcessCurrent(),13);
             if(result>0 || (!result && socket->socketType==5)) {
                 if(auto* reader=pipe->readerWaiter) {pipe->readerWaiter=nullptr;WakeProcess(reader);}
-                PipeWakeEpoll(pipe);
+                PipeWakeEpoll(pipe,1);
             }
             return result;
         }
@@ -532,7 +532,7 @@ int64_t UnixSocketReadSome(UnixSocketData* socket,bool nonblock,
         if(n || received) {
             if(!peek) {
                 if(auto* writer=pipe->writerWaiter) {pipe->writerWaiter=nullptr;WakeProcess(writer);}
-                PipeWakeEpoll(pipe);
+                PipeWakeEpoll(pipe,4);
             }
             if(userTarget && n && !CopyToUser(reinterpret_cast<uint64_t>(userTarget),bytes,n)) {
                 // Callers release rights only from successful reads; the

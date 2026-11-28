@@ -400,7 +400,7 @@ static int64_t WriteToPinnedFdByType(Process* proc,FdEntry* fde,uint64_t fd,
                     pipe->readerWaiter = nullptr;
                     WakeProcess(reader);
                 }
-                PipeWakeEpoll(pipe);
+                PipeWakeEpoll(pipe, 1);
                 break;
             }
             Process* self = ProcessCurrent();
@@ -413,7 +413,7 @@ static int64_t WriteToPinnedFdByType(Process* proc,FdEntry* fde,uint64_t fd,
                 written += chunk;
                 Process* reader = pipe->readerWaiter;
                 if (reader) { pipe->readerWaiter = nullptr; WakeProcess(reader); }
-                PipeWakeEpoll(pipe);
+                PipeWakeEpoll(pipe, 1);
                 break;
             }
             self->wakeupTick = ApicTickCount() + 10;

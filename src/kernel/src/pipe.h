@@ -14,7 +14,12 @@ namespace brook {
 struct Process;  // forward declaration for waiter
 struct PipePollNode;
 struct PipeBuffer;
+// Wake poll subscriptions whose events intersect `events`; first advances
+// the pipe's edge generations for those directions (1 = in, 4 = out).
 void PipePollNotify(PipeBuffer* pipe, uint32_t events);
+// The same wake, advancing only the `edges` generations (a write wakes both
+// directions' subscribers but is only an "in" edge).
+void PipePollNotifyEdges(PipeBuffer* pipe, uint32_t events, uint32_t edges);
 
 // Kernel pipe buffer — ring buffer with reader/writer reference counts.
 // Blocking read/write via SchedulerBlock() when buffer is empty/full.
@@ -68,6 +73,13 @@ struct PipeBuffer
     // readability. Set by epoll_wait_impl before it blocks, cleared on wake.
     // Writers check this after appending data and SchedulerUnblock() it.
     Process* volatile epollWaiter = nullptr;
+
+    // Edge generations for EPOLLET (epoll_edge.h), bumped by PipePollNotify
+    // before it wakes anyone: in = data written or an end closed/shut down
+    // (readers' events), out = space freed or an end closed/shut down
+    // (writers' events). Monotonic; read with acquire by epoll scans.
+    volatile uint64_t inGeneration = 0;
+    volatile uint64_t outGeneration = 0;
 
     uint32_t count() const
     {

@@ -66,6 +66,7 @@ static bool NetlinkQueueLocked(NetlinkSocket* s,NetlinkPacket* first,uint32_t co
     NetlinkPacket* last=first;while(last->next)last=last->next;
     if(s->tail)s->tail->next=first;else s->head=first;
     s->tail=last;s->queued+=static_cast<uint32_t>(need);
+    __atomic_fetch_add(&s->inGeneration,1,__ATOMIC_ACQ_REL); // EPOLLET edge
     for(auto* n=s->waiters;n;n=n->nextSocket)WakeProcess(n->process);
     return true;
 }
@@ -185,6 +186,7 @@ void NetlinkPublishUdev(const void* bytes, uint32_t length)
                 socket->tail = packet;
                 socket->queued += sizeof(NetlinkPacket);
                 packet = nullptr;
+                __atomic_fetch_add(&socket->inGeneration, 1, __ATOMIC_ACQ_REL);
                 for (auto* waiter = socket->waiters; waiter; waiter = waiter->nextSocket)
                     WakeProcess(waiter->process);
             }
