@@ -837,7 +837,8 @@ def main():
     p.add_argument('--xwayland-input-trace', action='store_true',
                    help='/etc/xwayland-input-trace: waylandd logs key delivery, brook-xwm logs where X routes presses')
     p.add_argument('--waylandd-nv-dmabuf', action='store_true', help='with --nv-drm: /etc/waylandd-nv-dmabuf (renderD130 dmabuf import)')
-    p.add_argument('--nv-drm-vas-invalidate', action='store_true', help='with --nv-drm: VAS-scoped MMU invalidate on VM_BIND (A/B)')
+    p.add_argument('--nv-drm-vas-invalidate', action='store_true',
+                   help='keep the historical VAS-invalidate marker for older kernels')
     p.add_argument('--nv-drm-pages', choices=('4k', '64k', '2m'),
                    help='matched NVIDIA VRAM VM_BIND trial (choose 4k for the experiment control)')
     p.add_argument('--nv-gsp-headless-p4', action='store_true', help='with --nv-display: GSP-RM boots headless (A/B)')

@@ -271,7 +271,7 @@ static void TestRenderMmuInvalidate() {
     handoff.prior_done = 120;
     handoff.fb_done = 3120;
     handoff.trigger_done = 3170;
-    const auto drained = RenderMmuInvalidate(handoff, kChipTu104, root, true, true, trialFbBudget);
+    const auto drained = RenderMmuInvalidate(handoff, kChipTu104, root, true, trialFbBudget);
     assert(drained.status == MmuStatus::Complete && drained.elapsed_us == 50);
     assert(handoff.now == 3170 && !handoff.overwrite && handoff.writes.size() == 4);
     assert(handoff.writes[0] == std::make_pair(kChipTu104.reg_fb_flush, 1u));
@@ -281,38 +281,69 @@ static void TestRenderMmuInvalidate() {
 
     MmuBus fb;
     fb.fb_done = 3000;
-    const auto fbFailure = RenderMmuInvalidate(fb, kChipTu104, root, true, false, legacyFbBudget);
+    const auto fbFailure = RenderMmuInvalidate(fb, kChipTu104, root, false, legacyFbBudget);
     assert(fbFailure.status == MmuStatus::Framebuffer && fbFailure.word == 2);
     assert(fb.writes.size() == 1 && !fb.issued);
-    assert(RenderMmuInvalidate(fb, kChipTu104, root, true, false, 500).status ==
+    assert(RenderMmuInvalidate(fb, kChipTu104, root, false, 500).status ==
            MmuStatus::PriorFramebuffer);
     assert(fb.writes.size() == 1 && !fb.overwrite);
 
     MmuBus stuck;
     stuck.trigger_done = kMmuTimeoutUs * 3 + 10;
-    const auto timed = RenderMmuInvalidate(stuck, kChipTu104, root, true, false, trialFbBudget);
+    const auto timed = RenderMmuInvalidate(stuck, kChipTu104, root, false, trialFbBudget);
     assert(timed.status == MmuStatus::Trigger && timed.word == 0x80000001u);
-    assert(RenderMmuInvalidate(stuck, kChipTu104, root + 4096, true, false, trialFbBudget).status ==
+    assert(RenderMmuInvalidate(stuck, kChipTu104, root + 4096, false, trialFbBudget).status ==
            MmuStatus::PriorBusy);
     assert(!Bar1FlushInvalidate(stuck, kChipTu104, root));
     assert(stuck.writes.size() == 4 && !stuck.overwrite);
-    assert(RenderMmuInvalidate(stuck, kChipTu104, root + 4096, true, false, trialFbBudget).status ==
+    assert(RenderMmuInvalidate(stuck, kChipTu104, root + 4096, false, trialFbBudget).status ==
            MmuStatus::Complete);
     assert(stuck.writes.size() == 8 && !stuck.overwrite);
 
-    MmuBus global;
-    assert(RenderMmuInvalidate(global, kChipTu104, root, false, false, legacyFbBudget).status ==
-           MmuStatus::Complete);
-    assert(global.command == 0x80000003 && global.writes.size() == 2);
-    assert(RenderMmuInvalidate(global, kChipTu104, root + 1, true, false, legacyFbBudget).status ==
+    MmuBus invalid;
+    assert(RenderMmuInvalidate(invalid, kChipTu104, root + 1, false, legacyFbBudget).status ==
            MmuStatus::InvalidPdb);
-    assert(global.writes.size() == 2);
+    assert(invalid.writes.empty());
 
     MmuBus missing;
     missing.bad_reg = kChipTu104.reg_mmu_inval_trigger;
-    assert(RenderMmuInvalidate(missing, kChipTu104, root, true, false, trialFbBudget).status ==
+    assert(RenderMmuInvalidate(missing, kChipTu104, root, false, trialFbBudget).status ==
            MmuStatus::RegisterUnavailable);
     assert(missing.writes.empty());
+}
+
+static void TestRenderVasRetirement() {
+    constexpr uint64_t retiringRoot = 0x110040000;
+    constexpr uint64_t otherRoot = 0x110080000;
+    MmuBus bus;
+    bus.fb_done = 3200; // a normal 4 KiB VAS can outwait the old 2 ms cap
+    bus.trigger_done = 3220;
+    bool rmClosed = false;
+    auto invalidate = [&] {
+        assert(rmClosed && bus.writes.empty());
+        return RenderMmuInvalidate(bus, kChipTu104, retiringRoot, true, 20000).status ==
+               MmuStatus::Complete;
+    };
+    assert(!RetireRenderVas([] { return false; }, invalidate));
+    assert(bus.writes.empty());
+    assert(RetireRenderVas([&] {
+        assert(bus.writes.empty());
+        rmClosed = true;
+        return true;
+    }, invalidate));
+    assert(bus.command == 0x800000c1 && bus.now == 3220);
+    assert(bus.writes[1].second == retiringRoot >> 8);
+
+    MmuBus stalled;
+    stalled.trigger_done = kMmuTimeoutUs + 20;
+    const bool reusable = RetireRenderVas([] { return true; }, [&] {
+        return RenderMmuInvalidate(stalled, kChipTu104, retiringRoot, true, 20000).status ==
+               MmuStatus::Complete;
+    });
+    assert(!reusable && stalled.command == 0x800000c1);
+    assert(RenderMmuInvalidate(stalled, kChipTu104, otherRoot, false, 20000).status ==
+           MmuStatus::Complete);
+    assert(stalled.writes[5].second == otherRoot >> 8 && !stalled.overwrite);
 }
 
 int main() {
@@ -321,6 +352,7 @@ int main() {
     TestRadix3();
     TestSequencer();
     TestRenderMmuInvalidate();
+    TestRenderVasRetirement();
     std::printf("test_nv_gsp_core: OK\n");
     return 0;
 }

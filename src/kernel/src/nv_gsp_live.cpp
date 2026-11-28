@@ -624,7 +624,6 @@ bool g_dynamicBar1 = false;
 uint64_t EnableVisibleBar1();
 uint8_t g_nvdPageShift = 12;
 bool g_nvdPageExperiment = false;
-bool g_nvdVasScopedInval = false;
 bool FiniReady(Out* o) {
     if (g_fc.ready) return true;
     Front f; uint8_t* unload = nullptr;
@@ -1573,7 +1572,6 @@ void AutostartRun(bool display) {
         }
         d.vm_max_page_shift = g_nvdPageShift;
         d.tu102_page_experiment = g_nvdPageExperiment;
-        g_nvdVasScopedInval = g_nvdPageExperiment || MarkerSet("/etc/nv-drm-vas-invalidate");
         NvDrmPublish(d, &g_nvdBackend);
     }
     KPrintf("nv-gsp: autostart %s (p4 %lu us, ce %lu us)\n", g_autostart.status, (unsigned long)g_autostart.p4_us,
@@ -1998,7 +1996,7 @@ constexpr uint64_t kRingVa = 0x0000009000000000ull;     // per channel: gpfifo, 
 constexpr uint64_t kHeapLo = 0x140000000ull;            // above CE (0x108..) and GR (0x110..0x130) arenas
 struct Vas {
     bool used = false;
-    bool needs_membar = false, invalidate_uncertain = false;
+    bool needs_membar = false;
     uint32_t pid = 0;
     GrScope s;
     VmPageWrites pending, installed;
@@ -2086,14 +2084,10 @@ template <class F> bool NvdWithRm(const char* what, F f) {
 }
 const char* NvdMmuInvalidate(const ChipOps& c, uint32_t vas, bool teardown = false) {
     auto& v = nvd::g_vas[vas];
-    const bool scoped = teardown || g_nvdVasScopedInval;
     const bool downgrade = teardown || v.needs_membar;
-    // Allow a longer framebuffer drain in the large-page trial while
-    // bounding the time NV display shares this lock with a failed flush.
-    const auto r = RenderMmuInvalidate(g_bus, c, v.s.root, scoped, downgrade,
-                                       g_nvdPageExperiment ? 20000 : 2000);
-    v.invalidate_uncertain = r.status != MmuStatus::Complete;
-    if (!v.invalidate_uncertain) {
+    // Bound the time NV display shares this lock with a failed drain.
+    const auto r = RenderMmuInvalidate(g_bus, c, v.s.root, downgrade, 20000);
+    if (r.status == MmuStatus::Complete) {
         v.needs_membar = false;
         return nullptr;
     }
@@ -2106,8 +2100,8 @@ const char* NvdMmuInvalidate(const ChipOps& c, uint32_t vas, bool teardown = fal
         case MmuStatus::RegisterUnavailable: reason = "MMIO unavailable"; break;
         default: break;
     }
-    KPrintf("nv-drm: MMU vas=%u pid=%u pdb=%lx scoped=%u membar=%u teardown=%u %s reg=%x us=%lu\n",
-            vas, v.pid, (unsigned long)v.s.root, unsigned(scoped), unsigned(downgrade),
+    KPrintf("nv-drm: MMU vas=%u pid=%u pdb=%lx membar=%u teardown=%u %s reg=%x us=%lu\n",
+            vas, v.pid, (unsigned long)v.s.root, unsigned(downgrade),
             unsigned(teardown), reason, r.word, (unsigned long)r.elapsed_us);
     return reason;
 }
@@ -2565,12 +2559,10 @@ bool NvdVasDestroy(void*, uint32_t vas) {
             v.pid, vas, (unsigned long)v.installed.small, (unsigned long)v.installed.big,
             (unsigned long)v.installed.huge, (unsigned long)v.sys_installed);
     const bool closed = NvdWithRm("vaspace free", [&](auto& x, auto&, const ChipOps& c) {
-        if (!x.CloseChecked(v.s)) return false;
-        // RM has stopped the clients. Verify that the old root's
-        // translations are gone before recycling its table pages and BOs.
-        if (v.invalidate_uncertain) {
-            if (const char* reason = NvdMmuInvalidate(c, vas, true)) return x.fail(reason);
-        }
+        if (!RetireRenderVas([&] { return x.CloseChecked(v.s); }, [&] {
+                if (const char* reason = NvdMmuInvalidate(c, vas, true)) return x.fail(reason);
+                return true;
+            })) return false;
         const uint32_t pages = nvd::g_owners.Release(uint8_t(1 + vas));
         KPrintf("nv-drm: VAS %u freed, %u table pages reusable (%u free)\n", vas, pages, nvd::g_owners.free_pages);
         return true;
@@ -2608,7 +2600,7 @@ bool NvdVasUnmap(void*, uint32_t vas, uint64_t va, uint64_t bytes, bool sparse) 
     return NvdWithRm("VM_BIND unmap", [&](auto& x, auto&, const ChipOps&) {
         nvd::Own own(1 + vas, 1 + vas);
         auto& v = nvd::g_vas[vas];
-        v.needs_membar |= g_nvdPageExperiment;
+        v.needs_membar = true;
         return x.builder(v.s, [&](auto& b) { return VmPages(b).Unmap(va, bytes, sparse, v.pending); });
     });
 }

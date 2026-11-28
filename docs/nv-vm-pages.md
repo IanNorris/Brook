@@ -41,7 +41,7 @@ resources for the rest of the boot.
 
 ### Invalidate and recovery
 
-The trial modes invalidate all addresses and translation levels of the
+All page modes invalidate all addresses and translation levels of the
 render VAS's VIDMEM root, on both the hub and GPCs. Nouveau TU102
 uses the same scope for regular render VASes. BAR and display keep
 their existing scope. The render path requests a system memory barrier
@@ -53,14 +53,22 @@ whose stale directory entry must be invalidated as well as its leaves.
 
 The previous `MMU invalidate failed: ok` message printed the defaults
 from an unused RPC result. The MMIO failure line now identifies the VAS,
-PID, root, register value and which wait failed. The trial allows 20 ms
+PID, root, register value and which wait failed. Render VASes allow 20 ms
 for framebuffer drains under load. Both the render and BAR paths wait for
 any outstanding invalidate before changing its registers. A VAS with an
 uncertain bind still fails subsequent binds and EXECs on that file.
-Closing it verifies RM teardown and a fresh invalidate of its old root
-before its resources can be reused. Reopen the render node to start
+Closing any render VAS, including a markerless 4 KiB VAS, verifies RM
+teardown and a fresh invalidate of its old root before its resources can
+be reused. Reopen the render node to start
 a fresh VAS. An outstanding command on the shared GPU register can still
 prevent other VASes from flushing until the hardware becomes idle.
+
+The `iou1` hardware run used stock NVK and markerless 4 KiB pages. It
+recorded a render invalidate failure after several successful VAS frees.
+The log did not record the hardware register or the failing VAS, so
+teardown is a reproduction lead. The older vgla2 code continued after a
+busy framebuffer at its 2 ms deadline. The AQ base refused that condition
+and reported the same RPC defaults as it did for a trigger timeout.
 
 ## Operator recipe
 
