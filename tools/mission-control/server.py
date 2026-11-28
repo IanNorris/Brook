@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
 """Brook Mission Control: a small push-model status board.
 
-Agents, scripts and machines push rows into five collections (agents,
-machines, tasks, events, shots) over a JSON HTTP API; browsers watch the board on
+Agents, scripts and machines push rows into collections (agents,
+machines, tasks, events, shots, plus acks and summons for summoning Ian) over a JSON HTTP API; browsers watch the board on
 `/` and receive every change live over a WebSocket at `/ws`.
 
 Standard library only (asyncio HTTP/1.1 plus a minimal RFC 6455 server), so it
 runs on any Python 3.9+ without a nix shell.
 
-Reads are open; writes need `Authorization: Bearer <token>`, where the token
+Reads are open (as is POST /api/ack, Ian's acknowledgement); writes need `Authorization: Bearer <token>`, where the token
 lives in a mode-600 file generated on first run.
 """
 
@@ -28,11 +28,14 @@ import tempfile
 import urllib.parse
 from pathlib import Path
 
-COLLECTIONS = ("agents", "machines", "tasks", "events", "shots")
+COLLECTIONS = ("agents", "machines", "tasks", "events", "shots", "acks", "summons")
 STAMPED = ("agents", "machines")  # server sets `updated` on every write
 MAX_EVENTS = 500
 MAX_BODY = 256 * 1024
 MAX_SHOTS = 300
+MAX_ACKS = 500
+MAX_SUMMONS = 100
+ACKABLE = ("agents", "tasks", "summons")  # collections a row can be acknowledged in
 MAX_MEDIA = 8 * 1024 * 1024
 MEDIA_TYPES = {"png": "image/png", "jpg": "image/jpeg", "webp": "image/webp"}
 MONTH_RE = re.compile(r"^\d{4}-\d{2}$")
@@ -46,6 +49,10 @@ DEFAULT_DIR = Path("/data/Programming/Brook/notes/mission-control")
 
 def now_iso():
     return dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def now_iso_ms():
+    return dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
 
 
 class HttpError(Exception):
@@ -314,6 +321,52 @@ class App:
                 self.archive_shot(rid, row)
         await self.commit([("delete", coll, rid)])
         return {"deleted": rid}
+
+    def trim_by_at(self, coll, limit):
+        """Keep the newest `limit` rows of coll (by `at`); return the ids dropped."""
+        rows = self.store.data[coll]
+        if len(rows) <= limit:
+            return []
+        drop = sorted(rows, key=lambda k: (str(rows[k].get("at", "")), k))[: len(rows) - limit]
+        for k in drop:
+            del rows[k]
+        return drop
+
+    async def post_ack(self, body):
+        """Ian acknowledges a needs-ian row or a summons. Open on the LAN: no token."""
+        coll, rid, detail = body.get("collection"), body.get("id"), body.get("detail", "")
+        if coll not in ACKABLE:
+            raise HttpError(400, f"'collection' must be one of {', '.join(ACKABLE)}")
+        if not isinstance(rid, str) or not ID_RE.match(rid):
+            raise HttpError(400, "'id' must be a row id")
+        if rid not in self.store.data[coll]:
+            raise HttpError(404, "no such row")
+        if not isinstance(detail, str):
+            raise HttpError(400, "'detail' must be a string")
+        key = f"{coll}:{rid}"
+        row = {"id": rid, "collection": coll, "at": now_iso_ms(), "detail": detail[:500]}
+        self.store.data["acks"][key] = row
+        changes = [("put", "acks", key, row)] + [("delete", "acks", d) for d in self.trim_by_at("acks", MAX_ACKS)]
+        await self.commit(changes)
+        return {"id": key, "row": row}
+
+    async def post_summon(self, body):
+        msg, who = body.get("message"), body.get("who", "")
+        if not isinstance(msg, str) or not msg.strip():
+            raise HttpError(400, "summon needs a non-empty 'message'")
+        if not isinstance(who, str):
+            raise HttpError(400, "'who' must be a string")
+        at = now_iso_ms()
+        rid = "s" + at.replace("-", "").replace(":", "").replace(".", "")[:-1] + secrets.token_hex(2)
+        row = {"at": at, "who": who[:96], "message": msg[:500]}
+        self.store.data["summons"][rid] = row
+        changes = [("put", "summons", rid, row)]
+        for d in self.trim_by_at("summons", MAX_SUMMONS):
+            changes.append(("delete", "summons", d))
+            if self.store.data["acks"].pop(f"summons:{d}", None) is not None:
+                changes.append(("delete", "acks", f"summons:{d}"))
+        await self.commit(changes)
+        return {"id": rid, "row": row}
 
     async def post_event(self, body):
         who, text = body.get("who"), body.get("text")
@@ -612,9 +665,15 @@ class App:
 
         if method not in ("PUT", "PATCH", "DELETE", "POST"):
             raise HttpError(405, "method not allowed")
+        if method == "POST" and path == "/api/ack":  # the one open write: Ian's acknowledgement
+            if not isinstance(body, dict):
+                raise HttpError(400, "body must be a JSON object")
+            return 200, await self.post_ack(body)
         self.authorize(headers)
         if method in ("PUT", "PATCH", "POST") and not isinstance(body, dict):
             raise HttpError(400, "body must be a JSON object")
+        if method == "POST" and path == "/api/summon":
+            return 201, await self.post_summon(body)
         if method == "POST" and path == "/api/events":
             return 201, await self.post_event(body)
         if method == "POST" and path == "/api/import":

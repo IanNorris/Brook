@@ -306,6 +306,75 @@ class MissionControlTest(unittest.TestCase):
         self.start()
         self.assertEqual(len(self.req("GET", "/api/shots", auth=False)), 300)
 
+    # ---- summoning Ian
+    def test_ack_needs_no_token_and_is_validated(self):
+        self.req("PUT", "/api/agents/a1", {"name": "A", "status": "needs-ian", "detail": "Switch the KVM"})
+        body = {"collection": "agents", "id": "a1", "detail": "Switch the KVM"}
+        r = self.req("POST", "/api/ack", body, auth=False)
+        self.assertEqual((r["id"], r["row"]["collection"], r["row"]["id"]), ("agents:a1", "agents", "a1"))
+        self.assertTrue(r["row"]["at"].endswith("Z"))
+        self.assertEqual(self.req("GET", "/api/acks/agents:a1", auth=False)["detail"], "Switch the KVM")
+        self.assertIn("agents:a1", self.req("GET", "/api/state", auth=False)["acks"])
+        self.assertEqual(self.status_of("POST", "/api/ack", {"collection": "agents", "id": "nope"}, auth=False), 404)
+        self.assertEqual(self.status_of("POST", "/api/ack", {"collection": "events", "id": "x"}, auth=False), 400)
+        self.assertEqual(self.status_of("POST", "/api/ack", {"collection": "agents", "id": "bad id"}, auth=False), 400)
+        # other writes to acks still need the token
+        self.assertEqual(self.status_of("PUT", "/api/acks/x", {"id": "x"}, auth=False), 401)
+
+    def test_summon_needs_token_and_acks_over_websocket(self):
+        self.assertEqual(self.status_of("POST", "/api/summon", {"message": "hi"}, auth=False), 401)
+        self.assertEqual(self.status_of("POST", "/api/summon", {"message": " "}), 400)
+        ws = WsTestClient(self.port)
+        try:
+            self.assertEqual(ws.recv()["type"], "state")
+            r = self.req("POST", "/api/summon", {"who": "Desktop agent", "message": "Switch the KVM"})
+            sid = r["id"]
+            m = ws.recv()
+            self.assertEqual((m["type"], m["collection"], m["id"], m["row"]["message"]), ("put", "summons", sid, "Switch the KVM"))
+            self.req("POST", "/api/ack", {"collection": "summons", "id": sid}, auth=False)
+            m = ws.recv()
+            self.assertEqual((m["type"], m["collection"], m["id"]), ("put", "acks", f"summons:{sid}"))
+            self.assertEqual((m["row"]["collection"], m["row"]["id"]), ("summons", sid))
+        finally:
+            ws.close()
+
+    def mc(self, *args, timeout=15):
+        env = dict(os.environ, MC_URL=f"http://127.0.0.1:{self.port}", MC_TOKEN=self.token)
+        return subprocess.Popen([sys.executable, str(HERE / "mc"), *args], env=env,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+
+    def test_mc_wait_ack_returns_on_ack(self):
+        self.req("PUT", "/api/agents/a1", {"name": "A", "status": "needs-ian", "detail": "d"})
+        p = self.mc("wait-ack", "agents", "a1", "--timeout", "10", "--interval", "0.2")
+        time.sleep(0.8)
+        self.assertIsNone(p.poll())  # still blocked
+        self.req("POST", "/api/ack", {"collection": "agents", "id": "a1", "detail": "d"}, auth=False)
+        out, err = p.communicate(timeout=10)
+        self.assertEqual(p.returncode, 0, err)
+        self.assertEqual(json.loads(out)["id"], "a1")
+        # a later ack releases a fresh wait; timeout exits non-zero
+        p = self.mc("wait-ack", "agents", "a1", "--timeout", "0.6", "--interval", "0.2")
+        p.communicate(timeout=10)
+        self.assertEqual(p.returncode, 1)
+        self.assertIn("agents:a1", json.loads(self.mc("acks").communicate(timeout=10)[0]))
+
+    def test_mc_summon_wait(self):
+        p = self.mc("summon", "--who", "t", "--wait", "--timeout", "10", "--interval", "0.2", "Please", "look")
+        sid = p.stdout.readline().strip()
+        self.assertEqual(self.req("GET", f"/api/summons/{sid}", auth=False)["message"], "Please look")
+        self.req("POST", "/api/ack", {"collection": "summons", "id": sid}, auth=False)
+        out, err = p.communicate(timeout=10)
+        self.assertEqual(p.returncode, 0, err)
+        self.assertEqual(json.loads(out)["id"], sid)
+
+    def test_acks_and_summons_are_capped(self):
+        rows = {f"s{i:04d}": {"at": f"2026-01-01T00:{i // 60:02d}:{i % 60:02d}Z", "who": "w", "message": str(i)} for i in range(100)}
+        self.req("POST", "/api/import", {"summons": rows})
+        self.req("POST", "/api/summon", {"message": "newest"})
+        sm = self.req("GET", "/api/summons", auth=False)
+        self.assertEqual(len(sm), 100)
+        self.assertNotIn("s0000", sm)
+
     def test_persistence_across_restart(self):
         self.req("PUT", "/api/tasks/t1", {"title": "Persist me", "status": "ready"})
         self.req("POST", "/api/events", {"who": "t", "text": "kept"})

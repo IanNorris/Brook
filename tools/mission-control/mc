@@ -7,6 +7,8 @@
   mc task <id> --title "..." --owner Codex --lane Compat --status ready --priority high --note "..."
   mc event --who "Desktop agent" "Glass A/B finished: 61 fps"
   mc shot <file> --task <task-id> [--agent <id>] --caption "..."   (or: ... | mc shot --from-stdin ...)
+  mc summon "Please switch the KVM to the desktop" [--wait [--timeout s]]
+  mc acks                          mc wait-ack <collection> <id> [--timeout s]
   mc get [collection [id]]         mc delete <collection> <id>
   mc import <file.json | seed-dir> (rows kept verbatim, timestamps included)
 
@@ -22,6 +24,7 @@ import argparse
 import json
 import os
 import sys
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -29,7 +32,7 @@ from pathlib import Path
 
 URL = os.environ.get("MC_URL", "http://127.0.0.1:9150").rstrip("/")
 TOKEN_FILE = os.environ.get("MC_TOKEN_FILE", "/data/Programming/Brook/notes/mission-control/token")
-COLLECTIONS = ("agents", "machines", "tasks", "events", "shots")
+COLLECTIONS = ("agents", "machines", "tasks", "events", "shots", "acks", "summons")
 
 FIELDS = {
     "agent": ("agents", ["name", "machine", "task", "status", "progress", "detail"]),
@@ -68,6 +71,35 @@ def call(method, path, body=None, auth=True, raw=None):
         sys.exit(f"mc: {method} {path}: HTTP {e.code} {msg}")
     except (urllib.error.URLError, OSError) as e:
         sys.exit(f"mc: cannot reach {URL} ({getattr(e, 'reason', e)}); is the service running?")
+
+
+def find_ack(collection, rid):
+    try:
+        req = urllib.request.Request(f"{URL}/api/acks/{collection}:{rid}")
+        with urllib.request.urlopen(req, timeout=10) as r:
+            return json.loads(r.read())
+    except urllib.error.HTTPError as e:
+        if e.code == 404:
+            return None
+        sys.exit(f"mc: GET acks/{collection}:{rid}: HTTP {e.code}")
+    except (urllib.error.URLError, OSError):
+        return False  # server unreachable right now: keep polling
+
+
+def wait_ack(collection, rid, timeout, interval, baseline="unset"):
+    """Block until Ian acknowledges collection/id after this call started. Exit 1 on timeout."""
+    if baseline == "unset":
+        first = find_ack(collection, rid)
+        baseline = first["at"] if first else None
+    end = time.monotonic() + timeout if timeout else None
+    while True:
+        ack = find_ack(collection, rid)
+        if ack and ack.get("at") != baseline:
+            print(json.dumps(ack, sort_keys=True))
+            return
+        if end is not None and time.monotonic() >= end:
+            sys.exit(f"mc: no acknowledgement of {collection}/{rid} within {timeout:g}s")
+        time.sleep(interval)
 
 
 def parse_value(v):
@@ -141,6 +173,21 @@ def main():
     sh.add_argument("--caption", default="", help="what the shot shows")
     sh.add_argument("--no-event", action="store_true", help="upload only; do not post a feed event")
 
+    sm = sub.add_parser("summon", help="chime and show a message to Ian without changing any row")
+    sm.add_argument("message", nargs="+")
+    sm.add_argument("--who", default=os.environ.get("MC_WHO", ""))
+    sm.add_argument("--wait", action="store_true", help="block until Ian acknowledges it")
+
+    sub.add_parser("acks", help="print Ian's acknowledgements")
+
+    wa = sub.add_parser("wait-ack", help="block until Ian acknowledges <collection> <id> (agents|tasks|summons)")
+    wa.add_argument("collection", choices=("agents", "tasks", "summons"))
+    wa.add_argument("id")
+
+    for sp in (sm, wa):
+        sp.add_argument("--timeout", type=float, default=0, help="give up after this many seconds (default: wait forever)")
+        sp.add_argument("--interval", type=float, default=2, help=argparse.SUPPRESS)
+
     g = sub.add_parser("get", help="print state, a collection or a row")
     g.add_argument("collection", nargs="?")
     g.add_argument("id", nargs="?")
@@ -171,6 +218,15 @@ def main():
         if not a.no_event:
             call("POST", "/api/events", {"who": who, "text": a.caption or "posted a screenshot", "shot": res["id"]})
         print(res["id"])
+    elif a.cmd == "summon":
+        res = call("POST", "/api/summon", {"who": a.who, "message": " ".join(a.message)})
+        print(res["id"], flush=True)
+        if a.wait:
+            wait_ack("summons", res["id"], a.timeout, a.interval, baseline=None)
+    elif a.cmd == "acks":
+        print(json.dumps(call("GET", "/api/acks", auth=False), indent=1, sort_keys=True))
+    elif a.cmd == "wait-ack":
+        wait_ack(a.collection, a.id, a.timeout, a.interval)
     elif a.cmd == "get":
         path = "/api/state" if not a.collection else f"/api/{a.collection}" + (f"/{a.id}" if a.id else "")
         print(json.dumps(call("GET", path, auth=False), indent=1, sort_keys=True))

@@ -45,6 +45,36 @@ Row commands merge; `--replace` sends the whole row, `--unset f` drops a field,
 `--set k=v` sets any other field. Env: `MC_URL` (default
 `http://127.0.0.1:9150`), `MC_TOKEN_FILE` or `MC_TOKEN`.
 
+## Summon Ian
+
+When Ian has an action to take, set `--status needs-ian` with a `--detail`
+(agents) or `--note` (tasks) that says exactly what to do, or send a one-off
+message that changes no row:
+
+    mc agent <id> --status needs-ian --detail "Switch the KVM to the desktop"
+    mc summon "Please switch the KVM to the desktop" [--wait [--timeout s]]
+    mc wait-ack agents <id> [--timeout s]      # blocks until Ian acknowledges (polls every 2 s)
+    mc acks                                    # same as: mc get acks
+
+The page shows a slide-in panel at the top (sticky on phones) listing who is
+asking, the text, how long ago, with Open (scrolls to the row) and Acknowledge.
+Browser notifications do not work over plain LAN http, so the page also plays a
+two-note Web Audio chime when a needs-ian row appears or its detail changes
+(not for items already waiting at page load), repeats it every ~5 min while
+anything waits (snooze 30 min in the panel), flashes the tab title and turns
+the favicon dot orange. Sound needs one click on "Enable sound" in the header
+(remembered in localStorage; browsers block audio until a user gesture).
+
+- `POST /api/ack {collection: agents|tasks|summons, id, detail?}` is open on
+  the LAN (no token). It records `acks/<collection>:<id>` = `{id, collection, at, detail}`
+  and pushes it over the WebSocket. A row counts as acknowledged while its
+  `detail` equals the acked one; a new detail re-summons Ian.
+- `POST /api/summon {message, who?}` (token required) creates `summons/<id>`
+  = `{at, who, message}`, shown in the same panel and acknowledged the same way
+  (`collection: summons`). Newest 100 summons and 500 acks are kept.
+- `mc wait-ack <collection> <id>` returns when an ack newer than the one present
+  at start appears (exit 0, prints the ack); `--timeout` exits 1.
+
 ## Screenshots
 
     mc shot shot.png --task <task-id> [--agent <id>] --caption "what it shows"
