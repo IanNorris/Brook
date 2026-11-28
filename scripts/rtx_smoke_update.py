@@ -4,6 +4,10 @@
   signer-public --key KEY                 print the Ed25519 public key (hex) for
                                           build_rtx_smoke_files.py --update-signer
   status  --session S                     loader set/trial, gate state, PREV payload
+  list    --session S                     list retained sets, pins and FAT free space
+  promote SLOT --session S [--output DIR] [--restart]
+  pin     SLOT --session S [--output DIR]   retain a confirmed set
+  unpin   --session S [--output DIR]
   push    --session S --files DIR --key KEY --output NEW_DIR [--restart [--confirm]]
   confirm --session S                     mark the running root set good (drop TRIAL.RUN)
   profile-bootstrap --session S --output DIR
@@ -22,7 +26,8 @@ every digest in RAM, then its kernel gate allows writes to the boot stick's
 own partition only. --restart sends hw_power restart (ACPI reset), waits for a
 new boot id on the same endpoint, attaches a new session and checks the new
 payload ID and the loader's trial state. --confirm then removes TRIAL.RUN so
-the new set stays selected; without it, the next reset falls back to PREV/.
+the new set stays selected; without it, the next reset selects the newest
+confirmed set. promote selects a confirmed set without copying payloads.
 Mutations are never retried: inspect receipt.json and the guest job IDs first.
 """
 import argparse, hashlib, json, os, re, socket, struct, sys, time, uuid
@@ -35,6 +40,68 @@ DOMAIN = b'BROOK-RTX-STICK-MANIFEST-V1\0'
 SEED_LABEL = b'brook-rtx-stick-update-signing-v1\0'
 NAMES = ('EFI/BOOT/BOOTX64.EFI', 'KERNEL/BROOK.ELF', 'INITRD.IMG', 'BROOK.CFG', 'README.TXT', 'manifest.json', 'SET.BIN')
 UPDATE, STICK = 2, 3
+SLOTS = ('root', 'PREV', 'PREV2')
+PAYLOAD_PATTERN = r'[A-Za-z0-9._-]{1,47}'
+
+
+def slot_name(value):
+    for slot in SLOTS:
+        if slot.casefold() == value.casefold():
+            return slot
+    raise argparse.ArgumentTypeError('slot must be root, PREV or PREV2')
+
+
+def slot_record(text, marker):
+    records = [line[len(marker) + 1:] for line in text.splitlines()
+               if line.startswith(marker + ' ')]
+    if len(records) != 1:
+        raise ValueError(f'expected one {marker} record; inspect the guest job')
+    return records[0]
+
+
+def parse_slot_list(text):
+    inventory = json.loads(slot_record(text, 'HWRTXUP_SLOTS'))
+    if (not isinstance(inventory, dict) or inventory.get('running') not in SLOTS
+            or any(type(inventory.get(field)) is not int or inventory[field] < 0
+                   for field in ('generation', 'free_bytes'))):
+        raise ValueError('invalid boot slot inventory')
+    rows = inventory.get('slots')
+    if not isinstance(rows, list) or len(rows) != len(SLOTS):
+        raise ValueError('invalid boot slot rows')
+    seen, ranks, pins = set(), set(), 0
+    for row in rows:
+        if not isinstance(row, dict) or row.get('slot') not in SLOTS or row['slot'] in seen:
+            raise ValueError('invalid or duplicate boot slot')
+        seen.add(row['slot'])
+        payload, rank = row.get('payload_id'), row.get('rank')
+        if (payload is not None and
+                (not isinstance(payload, str) or not re.fullmatch(PAYLOAD_PATTERN, payload))):
+            raise ValueError('invalid boot slot payload ID')
+        if (type(row.get('confirmed')) is not bool or type(row.get('pinned')) is not bool
+                or type(rank) is not int or rank < 0 or rank > len(SLOTS)
+                or row['confirmed'] != bool(rank) or (rank and rank in ranks)
+                or ((rank or row['pinned']) and payload is None)
+                or (row['pinned'] and not row['confirmed'])):
+            raise ValueError('invalid boot slot policy state')
+        if rank:
+            ranks.add(rank)
+        pins += row['pinned']
+    if pins > 1:
+        raise ValueError('multiple boot slots marked pinned')
+    return inventory
+
+
+def parse_promotion(text, slot):
+    record = slot_record(text, 'HWRTXUP_PROMOTED')
+    match = re.fullmatch(
+        rf'slot=(?P<slot>root|PREV|PREV2) restart_required=(?P<restart_required>[01]) '
+        rf'payload=(?P<payload>{PAYLOAD_PATTERN}) kernel_sha256=(?P<kernel_sha256>[a-f0-9]{{64}}) '
+        r'initrd_sha256=(?P<initrd_sha256>[a-f0-9]{64})', record)
+    if not match or match['slot'] != slot:
+        raise ValueError('invalid promotion result or unexpected slot; inspect the guest job')
+    result = match.groupdict()
+    result['restart_required'] = result['restart_required'] == '1'
+    return result
 
 
 def signing_key(key_file):
@@ -168,7 +235,8 @@ class Run:
 
     def job(self, session, argv, predicate=lambda r: r.get('state') == 'completed', timeout=120, name='job', uid=0):
         ident = uuid.uuid4().hex
-        self.save(**{name + '_id': ident})
+        if name:
+            self.save(**{name + '_id': ident})
         self.bridge.guest_run(session, ident, argv, cwd='/tmp', uid=uid, wait_s=2)
         end = time.monotonic() + timeout
         while time.monotonic() < end:
@@ -197,6 +265,92 @@ class Run:
     def confirm(self, session):
         _, result = self.job(session, ['/boot/HWRTXUP.ELF', '--confirm'], name='confirm_job')
         return result.get('exit', {}).get('code'), result.get('stdout', {}).get('text', '').strip()
+
+    def slot_session(self, session, mutate=False):
+        data = self.bridge.load_session(session)
+        if data.get('auth_mode') != 'v3':
+            raise RuntimeError('boot slot management requires a v3 session')
+        if mutate:
+            doctor = self.bridge.doctor(session)
+            if (doctor.get('probe_stage') != 'verified' or not doctor.get('reachable')
+                    or not doctor.get('identity_matches')):
+                raise RuntimeError('session is not reachable on its pinned boot')
+        return data
+
+    def slot_job(self, session, data, action, slot=None):
+        argv = ['/boot/HWRTXUP.ELF', '--' + action]
+        if slot is not None:
+            argv.append(slot)
+        ident, result = self.job(session, argv, name=None if action == 'list' else action + '_job')
+        if action != 'list':
+            self.save(slot_job=result)
+        stdout = result.get('stdout') or {}
+        stderr = result.get('stderr') or {}
+        if (result.get('state') != 'completed' or (result.get('exit') or {}).get('code') != 0
+                or result.get('operation_id') != ident or result.get('session') != session
+                or result.get('guest_boot_id') != data['guest_boot_id']
+                or not stdout.get('eof') or stdout.get('gaps') or stdout.get('read_error')):
+            detail = (stderr.get('text') or stdout.get('text') or '').strip()
+            raise RuntimeError(f'{action} failed or returned an incomplete result; inspect guest job {ident}: {detail}')
+        return stdout.get('text', '')
+
+    def list_slots(self, session):
+        data = self.slot_session(session)
+        return parse_slot_list(self.slot_job(session, data, 'list'))
+
+    def start_slot_mutation(self, session, action, slot=None):
+        data = self.slot_session(session, mutate=True)
+        if self.output:
+            self.output.mkdir(parents=True, exist_ok=False, mode=0o700)
+        self.save(state='prepared', session=session, guest_boot_id=data['guest_boot_id'],
+                  action=action, slot=slot)
+        return data
+
+    def pin(self, session, slot):
+        slot = slot_name(slot)
+        data = self.start_slot_mutation(session, 'pin', slot)
+        record = slot_record(self.slot_job(session, data, 'pin', slot), 'HWRTXUP_PINNED')
+        match = re.fullmatch(rf'slot={slot} payload=({PAYLOAD_PATTERN})', record)
+        if not match:
+            raise ValueError('invalid pin result; inspect the guest job')
+        self.save(state='pinned', payload_id=match[1])
+        return self.receipt
+
+    def unpin(self, session):
+        data = self.start_slot_mutation(session, 'unpin')
+        text = self.slot_job(session, data, 'unpin')
+        if text.splitlines().count('HWRTXUP_UNPINNED') != 1:
+            raise ValueError('invalid unpin result; inspect the guest job')
+        self.save(state='unpinned')
+        return self.receipt
+
+    def promote(self, session, slot, restart=False, boot_timeout=180):
+        slot = slot_name(slot)
+        if restart and boot_timeout <= 0:
+            raise ValueError('boot timeout must be positive')
+        data = self.start_slot_mutation(session, 'promote', slot)
+        target = parse_promotion(self.slot_job(session, data, 'promote', slot), slot)
+        if not target['restart_required']:
+            self.save(state='already_running', target=target)
+            return self.receipt
+        self.save(state='promoted', target=target)
+        if restart:
+            fresh = self.restart(session, data, data['operator_key_file'], data['guest_boot_id'],
+                                 boot_timeout, reason='boot_update')
+            new = fresh['session']
+            observed = self.payload_id(new)
+            stick = self.status(new)
+            matches = (observed == target['payload']
+                       and fresh['guest'].get('initrd_sha256') == target['initrd_sha256'])
+            state = 'new_boot_unexpected'
+            if matches:
+                if stick.get('set') == slot and stick.get('trial') == 'none':
+                    state = 'new_boot_verified'
+                elif stick.get('set') in (None, 'legacy') and stick.get('trial') in (None, 'none'):
+                    state = 'new_boot_legacy'
+            self.save(state=state,
+                      new_session=new, new_payload_id=observed, new_status=stick)
+        return self.receipt
 
     def restart(self, session, data, operator_file, boot, timeout, reason=None):
         from hardware_update_workflow import RestartRejected, wait_restart
@@ -237,7 +391,7 @@ class Run:
                           new_build_id=fresh['guest'].get('build_id'), new_initrd_sha256=fresh['guest'].get('initrd_sha256'))
                 return fresh
             time.sleep(1)
-        raise TimeoutError('no new boot observed; inspect power request ' + power_id + ' (Ian: press reset; PREV/ boots)')
+        raise TimeoutError('no new boot observed; inspect power request ' + power_id)
 
     def profile_target(self, session):
         guest = self.bridge.load_session(session)
@@ -448,6 +602,16 @@ def main():
     s = sub.add_parser('signer-public'); s.add_argument('--key', type=Path, required=True)
     for name in ('status', 'confirm'):
         s = sub.add_parser(name); s.add_argument('--session', required=True)
+    for name in ('list', 'pin', 'unpin', 'promote'):
+        s = sub.add_parser(name)
+        s.add_argument('--session', required=True)
+        if name in ('pin', 'promote'):
+            s.add_argument('slot', type=slot_name)
+        if name != 'list':
+            s.add_argument('--output', type=Path, help='save a receipt in a new directory')
+        if name == 'promote':
+            s.add_argument('--restart', action='store_true')
+            s.add_argument('--boot-timeout-s', type=int, default=180)
     s = sub.add_parser('store', help='write a live-store image into a store slot over the network')
     s.add_argument('--session', required=True); s.add_argument('--store', type=Path, required=True)
     s.add_argument('--key', type=Path, required=True); s.add_argument('--output', type=Path, required=True)
@@ -487,6 +651,27 @@ def main():
         print(json.dumps(run.status(a.session), indent=2)); return
     if a.command == 'confirm':
         code, text = run.confirm(a.session); print(text); sys.exit(code or 0)
+    if a.command in ('list', 'pin', 'unpin', 'promote'):
+        try:
+            if a.command == 'list':
+                print(json.dumps(run.list_slots(a.session), indent=2))
+                return
+            if a.command == 'promote':
+                result = run.promote(a.session, a.slot, a.restart, a.boot_timeout_s)
+            elif a.command == 'pin':
+                result = run.pin(a.session, a.slot)
+            else:
+                result = run.unpin(a.session)
+        except (OSError, ValueError, RuntimeError) as error:
+            # Never overwrite a previous receipt if preparation failed.
+            if run.receipt:
+                state = run.receipt.get('state')
+                run.save(state=state if state == 'restart_rejected' else 'needs_inspection',
+                         error=str(error))
+            print(json.dumps(run.receipt or {'state': 'refused', 'error': str(error)}, indent=2))
+            sys.exit(1)
+        print(json.dumps(result, indent=2))
+        sys.exit(1 if result['state'] == 'new_boot_unexpected' else 0)
     if a.command == 'profile-recover':
         run.profile_target(a.session)
         run.output.mkdir(parents=True, exist_ok=False)
