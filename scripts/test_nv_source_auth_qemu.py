@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import time
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -20,13 +21,17 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--build', type=Path, required=True)
     parser.add_argument('--output', type=Path, required=True)
+    parser.add_argument('--allow-concurrent-qemu', action='store_true',
+                        help='allow this bounded 1 GiB gate beside another QEMU after checking resources')
     args = parser.parse_args()
     for name in ('MUSL_CC', 'OVMF_CODE', 'OVMF_VARS'):
         if not os.environ.get(name):
             parser.error('run in nix-shell')
     active = subprocess.run(['pgrep', '-af', '^([^ ]*/)?(qemu-system-x86_64|vmware-vmx)( |$)'], capture_output=True, text=True)
-    if active.returncode == 0:
+    if active.returncode == 0 and (not args.allow_concurrent_qemu or 'vmware-vmx' in active.stdout):
         parser.error('another guest is active\n' + active.stdout)
+    if active.returncode == 0:
+        print('Concurrent QEMU recorded for this 1 GiB gate:\n' + active.stdout, file=sys.stderr)
     out = args.output.resolve()
     out.mkdir(parents=True, exist_ok=False)
     binary = out / 'NVAUTH.ELF'
@@ -45,7 +50,7 @@ def main():
     shutil.copyfile(os.environ['OVMF_VARS'], variables)
     serial = out / 'serial.log'
     command = ['qemu-system-x86_64', '-machine', 'q35', '-accel', 'kvm', '-cpu', 'host',
-               '-smp', '4', '-m', '512', '-nodefaults', '-display', 'none',
+               '-smp', '4', '-m', '1024', '-nodefaults', '-display', 'none',
                '-serial', f'file:{serial}', '-monitor', 'none', '-nic', 'none', '-no-reboot',
                '-device', 'VGA', '-drive', 'if=pflash,format=raw,readonly=on,file=' + os.environ['OVMF_CODE'],
                '-drive', f'if=pflash,format=raw,file={variables}',
@@ -73,6 +78,7 @@ def main():
     passed = 'NV_SOURCE_AUTH_PASS' in text and not any(m in text for m in ('NV_SOURCE_AUTH_FAIL', 'KERNEL PANIC', 'PANIC_HEX:'))
     result = dict(passed=passed, kernel_sha256=hashlib.sha256((args.build / 'kernel/BROOK.elf').read_bytes()).hexdigest(),
                   probe_sha256=hashlib.sha256(binary.read_bytes()).hexdigest(), network=False, bridge=False,
+                  concurrent_guests=active.stdout.splitlines(),
                   lines=[line for line in text.splitlines() if 'NV_SOURCE_AUTH_' in line])
     (out / 'result.json').write_text(json.dumps(result, indent=2) + '\n')
     print(json.dumps(result, indent=2))

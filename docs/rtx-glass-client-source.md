@@ -76,10 +76,12 @@ run the pure host geometry, upload damage, import-cache and ownership tests.
 They do not establish physical NVK Vulkan import support or performance.
 
 The small headless authentication regression runs the exact Release kernel
-with a static UID1000 probe, 512 MiB RAM, no NIC and no bridge connection.
+with a static UID1000 probe, 1 GiB RAM, no NIC and no bridge connection.
 It verifies malformed descriptors, regular files and ordinary connected
 seqpacket peers cannot authenticate as the NVIDIA renderer. It refuses to
-start while another QEMU or VMware guest is active.
+start while another QEMU or VMware guest is active. After checking host
+resources, `--allow-concurrent-qemu` permits the bounded 1 GiB gate beside
+another QEMU and records the overlap. VMware remains excluded.
 
 ```sh
 nix-shell --run 'python3 scripts/test_nv_source_auth_qemu.py --build build/release --output build/proof/qemu-auth'
