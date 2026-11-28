@@ -501,6 +501,9 @@ static bool PeekShebang(const char* path, char* outInterp, uint32_t interpSize,
 // Spawn a process from a binary path with arguments
 // ---------------------------------------------------------------------------
 
+// `run --strace-klog`: consumed by the next SpawnProcess (thread_diag.h).
+static bool g_spawnStraceKlog = false;
+
 static int SpawnProcess(const char* path, int argc, const char* const* argv,
                              uint32_t uidOverride = CredentialUnchanged,
                              uint32_t gidOverride = CredentialUnchanged,
@@ -594,6 +597,8 @@ static int SpawnProcess(const char* path, int argc, const char* const* argv,
     }
     proc->straceEnabled = strace || straceErrors;
     proc->straceErrorsOnly = straceErrors;
+    proc->straceToKlog = g_spawnStraceKlog && proc->straceEnabled;
+    g_spawnStraceKlog = false;
     if(consoleOutput) {
         for(unsigned fd=1;fd<=2;++fd) {
             proc->fds[fd].type=FdType::DebugConsole;
@@ -1136,6 +1141,7 @@ static int ExecCommand(int argc, const char* const* argv, bool guardedDesktopBoo
         uint32_t gidOverride = CredentialUnchanged;
         bool strace = false;
         bool straceErrors = false;
+        bool straceKlog = false;
         bool runOnce = false;
         bool quiet = false;
         bool service = false;
@@ -1157,6 +1163,10 @@ static int ExecCommand(int argc, const char* const* argv, bool guardedDesktopBoo
                 pathIdx += 2;
             } else if (StrEq(argv[pathIdx], "--strace")) {
                 strace = true;
+                pathIdx++;
+            } else if (StrEq(argv[pathIdx], "--strace-klog")) {
+                strace = true;
+                straceKlog = true;
                 pathIdx++;
             } else if (StrEq(argv[pathIdx], "--strace-errors")) {
                 straceErrors = true;
@@ -1184,7 +1194,7 @@ static int ExecCommand(int argc, const char* const* argv, bool guardedDesktopBoo
 
         if (pathIdx >= argc)
         {
-            KPrintf("usage: run [--as <name>] [--uid <uid>] [--gid <gid>] [--strace] [--quiet|--console] [--once] [--service] <path> [args...]\n");
+            KPrintf("usage: run [--as <name>] [--uid <uid>] [--gid <gid>] [--strace|--strace-klog] [--quiet|--console] [--once] [--service] <path> [args...]\n");
             return -1;
         }
 
@@ -1268,6 +1278,7 @@ static int ExecCommand(int argc, const char* const* argv, bool guardedDesktopBoo
             StrCopy(shebangPath, interpStore[depth], sizeof(shebangPath));
         }
 
+        g_spawnStraceKlog = straceKlog;
         if (argv0Override)
         {
             const char* newArgv[32];
@@ -1648,17 +1659,19 @@ static int ExecCommand(int argc, const char* const* argv, bool guardedDesktopBoo
         return 0;
     }
 
-    // Built-in: strace <pid|name|all> [off] — enable/disable syscall tracing
+    // Built-in: strace <pid|name|all> [off|klog] — enable/disable syscall tracing
     if (StrEq(cmd, "strace"))
     {
         if (argc < 2) {
-            KPrintf("Usage: strace <pid|name|all> [off]\n");
+            KPrintf("Usage: strace <pid|name|all> [off|klog]\n");
             return 0;
         }
         bool enable = !(argc >= 3 && StrEq(argv[2], "off"));
+        // klog: records go to the kernel log ring (rate limited), not serial.
+        const uint32_t straceFilter = argc >= 3 && StrEq(argv[2], "klog") ? 1u << 7 : 0;
 
         if (StrEq(argv[1], "all")) {
-            StraceEnableAll(enable);
+            StraceEnableAll(enable, straceFilter);
             KPrintf("strace %s for all processes\n", enable ? "ON" : "OFF");
         } else {
             // Try as pid first
@@ -1667,12 +1680,12 @@ static int ExecCommand(int argc, const char* const* argv, bool guardedDesktopBoo
             while (*s >= '0' && *s <= '9')
                 pid = pid * 10 + (*s++ - '0');
             if (*s == '\0' && pid > 0) {
-                if (StraceEnablePid(pid, enable))
+                if (StraceEnablePid(pid, enable, straceFilter))
                     KPrintf("strace %s for pid %u\n", enable ? "ON" : "OFF", pid);
                 else
                     KPrintf("pid %u not found\n", pid);
             } else {
-                int count = StraceEnableName(argv[1], enable);
+                int count = StraceEnableName(argv[1], enable, straceFilter);
                 KPrintf("strace %s for %d process(es) matching '%s'\n",
                         enable ? "ON" : "OFF", count, argv[1]);
             }
@@ -1722,7 +1735,7 @@ static void CmdHelp()
     KPrintf("  volume [level|mute|unmute]  Master sound level, 0..100\n");
     KPrintf("  sched [policy]     Show/switch scheduler policy\n");
     KPrintf("  display [WxH]      Show/change display mode\n");
-    KPrintf("  strace <pid|name|all> [off]  Syscall tracing\n");
+    KPrintf("  strace <pid|name|all> [off|klog]  Syscall tracing (klog: to the log ring)\n");
     KPrintf("  help               Show this help\n");
 }
 

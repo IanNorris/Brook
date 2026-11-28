@@ -4294,6 +4294,8 @@ static void FillProcessSnapshot(const Process* p, ProcessSnapshot* out)
     out->syscallArgs[2] = p->syscallUserRdx; out->syscallArgs[3] = p->syscallUserR10;
     out->syscallArgs[4] = p->syscallUserR8;  out->syscallArgs[5] = p->syscallUserR9;
     out->syscallSp = p->syscallUserRsp; out->syscallPc = p->syscallUserRip;
+    out->syscallEntryMs = __atomic_load_n(&p->syscallEntryMs, __ATOMIC_RELAXED);
+    for (uint32_t k = 0; k + 1 < sizeof(out->comm); ++k) out->comm[k] = p->comm[k];
     out->blockedSinceMs = __atomic_load_n(&p->blockedSinceMs, __ATOMIC_RELAXED);
     out->wakeupTick = p->wakeupTick;
     for (uint32_t i = 0; i < ProcWaitSiteDepth; ++i) out->blockSites[i] = p->blockSites[i];

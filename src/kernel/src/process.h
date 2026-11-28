@@ -3,6 +3,7 @@
 #include "proc_wait_info.h"
 
 #include "core_dump.h"
+#include "thread_diag.h"
 #include "core_autodump_policy.h"
 #include "user_sched_policy.h"
 #include <stdint.h>
@@ -469,6 +470,10 @@ struct Process
 
     // Process name (for debug output)
     char name[32];
+    // Linux per-thread comm set by prctl(PR_SET_NAME) or a /proc comm write
+    // (thread_diag.h). Empty means "use name"; inherited by fork/clone,
+    // cleared by exec. Kernel-internal name matching keeps using name.
+    char comm[16];
 
     // Absolute path of the current executable for /proc/self/exe.
     char exePath[PathMax];
@@ -484,6 +489,7 @@ struct Process
     bool ttyEcho;
     bool straceEnabled;  // Per-process syscall tracing
     bool straceErrorsOnly; // Only log syscalls that return errors
+    bool straceToKlog;     // Strace lines go to the kernel log ring (KPrintf), rate limited
     uint32_t straceFilter; // 0=all, bitmask of StraceCategory for selective tracing
 
     // Signal state
@@ -575,6 +581,14 @@ struct Process
     // state==Blocked; read racily by procfs and the debug bridge.
     uint64_t blockedSinceMs;
     uint64_t blockSites[ProcWaitSiteDepth];
+    // Thread diagnostics (thread_diag.h), after `capabilities` so fork and
+    // clone start zeroed. syscallEntryMs: entry ms | ThreadDiagInSyscall
+    // while inside a syscall, 0 after it returns. syscallCounts: per-number
+    // counts since birth or the last brook_syscalls write. Written by the
+    // task itself; read racily by procfs.
+    uint64_t syscallEntryMs;
+    uint64_t syscallCountsResetMs;
+    uint32_t syscallCounts[ThreadDiagSyscallSlots];
 
     // Independent live-task membership and owned namespace storage reference.
     // Exchange only through process_fs.h; logical exit retires before reaping.

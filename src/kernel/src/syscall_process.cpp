@@ -676,6 +676,19 @@ int64_t sys_prctl(uint64_t option, uint64_t arg2, uint64_t arg3,
         __atomic_store_n(&proc->addressSpace->dumpable,arg2!=0,__ATOMIC_RELEASE);
         return 0;
     }
+    if (option == 15 || option == 16) { // PR_SET_NAME / PR_GET_NAME: per-thread comm
+        auto* proc = ProcessCurrent();
+        if (!proc) return -ESRCH;
+        char comm[ThreadDiagCommLen] = {};
+        if (option == 15) {
+            const int copied = CopyUserCStringResult(arg2, comm, sizeof(comm));
+            if (copied && copied != -36) return -EFAULT; // -36: truncated to 15, as Linux
+            for (uint32_t i = 0; i < sizeof(comm); ++i) proc->comm[i] = comm[i];
+            return 0;
+        }
+        ThreadDiagComm(proc->comm, proc->name, comm);
+        return CopyToUser(arg2, comm, sizeof(comm)) ? 0 : -EFAULT;
+    }
     if(option==36 || option==37) { // PR_SET/GET_CHILD_SUBREAPER
         const int result=SchedulerChildSubreaperControl(ProcessCurrent(),option==36,arg2!=0);
         if(result<0)return result;

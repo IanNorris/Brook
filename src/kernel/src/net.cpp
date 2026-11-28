@@ -6366,7 +6366,7 @@ void DebugHandleCommand(const char* cmd, uint32_t len)
             "  wm focus IDX          - focus window by index\n"
             "\n"
             "Syscall tracing:\n"
-            "  strace <pid|name|all> [filter]  - enable strace\n"
+            "  strace <pid|name|all> [filter] [klog]  - enable strace (klog: KPrintf ring, 200 lines/s per tgid)\n"
             "  strace off <pid|name|all>       - disable strace\n"
             "  Filters: net file mem proc sig io (combine with spaces)\n"
             "  Example: strace all net         - trace only network syscalls\n"
@@ -9414,6 +9414,7 @@ void DebugHandleCommand(const char* cmd, uint32_t len)
             else if (StrStartsWith(ap, "sig"))  { filter |= 16; ap += 3; }
             else if (StrStartsWith(ap, "io"))   { filter |= 32; ap += 2; }
             else if (StrStartsWith(ap, "other")) { filter |= 64; ap += 5; }
+            else if (StrStartsWith(ap, "klog")) { filter |= 128; ap += 4; } // to the kernel log ring, 200 lines/s
             else break;
             while (*ap == ' ' || *ap == ',') ap++;
         }
