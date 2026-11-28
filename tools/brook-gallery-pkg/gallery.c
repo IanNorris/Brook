@@ -1,4 +1,5 @@
 #define _GNU_SOURCE
+#include "flathub_page.h"
 #include <gtk/gtk.h>
 #include <errno.h>
 #include <stdio.h>
@@ -359,7 +360,10 @@ int main(int argc,char **argv) {
     window=gtk_window_new(GTK_WINDOW_TOPLEVEL);gtk_window_set_title(GTK_WINDOW(window),"App Gallery");gtk_window_set_default_size(GTK_WINDOW(window),920,700);
     gtk_window_set_icon_name(GTK_WINDOW(window),"brook-gallery");
     g_signal_connect(window,"delete-event",G_CALLBACK(close_requested),NULL);g_signal_connect(window,"destroy",G_CALLBACK(gtk_main_quit),NULL);
-    GtkWidget *box=gtk_box_new(GTK_ORIENTATION_VERTICAL,12);gtk_container_set_border_width(GTK_CONTAINER(box),20);gtk_container_add(GTK_CONTAINER(window),box);
+    GtkWidget *tabs=gtk_notebook_new();gtk_container_add(GTK_CONTAINER(window),tabs);
+    GtkWidget *box=gtk_box_new(GTK_ORIENTATION_VERTICAL,12);gtk_container_set_border_width(GTK_CONTAINER(box),20);
+    gtk_notebook_append_page(GTK_NOTEBOOK(tabs),box,gtk_label_new("Nix"));
+    gtk_notebook_append_page(GTK_NOTEBOOK(tabs),flathub_page_new(),gtk_label_new("Flathub"));
     GtkWidget *heading=gtk_label_new("Apps for Brook");gtk_widget_set_halign(heading,GTK_ALIGN_START);gtk_box_pack_start(GTK_BOX(box),heading,FALSE,FALSE,0);
     GtkWidget *row=gtk_box_new(GTK_ORIENTATION_HORIZONTAL,12);gtk_box_pack_start(GTK_BOX(box),row,FALSE,FALSE,0);
     search=gtk_search_entry_new();gtk_entry_set_placeholder_text(GTK_ENTRY(search),"Search packages, editors, games…");gtk_box_pack_start(GTK_BOX(row),search,TRUE,TRUE,0);
