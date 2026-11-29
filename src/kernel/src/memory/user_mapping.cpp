@@ -212,6 +212,12 @@ bool UserMappingBufferRead(MappingBacking* descriptor,uint64_t offset,void* dest
     }
     return true;
 }
+const void* UserMappingBufferPage(MappingBacking* descriptor,uint64_t page) {
+    if(!descriptor || descriptor->release!=ReleaseBufferMapping)return nullptr;
+    const auto* buffer=static_cast<const BufferMapping*>(descriptor->object);
+    if(!buffer || page>=buffer->pages)return nullptr;
+    return reinterpret_cast<const void*>(PhysToVirt(buffer->frames[page].physical).raw());
+}
 static int PrepareBufferAlias(MappingTransaction& operation,const UserMappingRequest& request,void*) {
     auto* buffer=static_cast<BufferMapping*>(request.range.backing->object);
     for (uint64_t i=0;i<request.preparedPages;++i) {

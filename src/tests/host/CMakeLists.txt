@@ -148,6 +148,7 @@ foreach(_t test_nv_gsp_fw test_nv_gsp_core test_nv_gsp_queue test_nv_gsp_boot te
     set_tests_properties(${_t} PROPERTIES ENVIRONMENT "${_nv_gsp_env}")
 endforeach()
 add_host_test(test_direct_map_limit)
+add_host_test(test_source_write_gate)
 target_compile_options(test_direct_map_limit PRIVATE "-iquote${BROOK_ROOT}/src/kernel/src")
 add_host_test(test_nv_drm_slots)
 target_compile_options(test_nv_drm_slots PRIVATE "-iquote${BROOK_ROOT}/src/kernel/src")

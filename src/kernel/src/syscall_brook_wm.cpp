@@ -147,8 +147,10 @@ int64_t sys_brook_wm_begin_source_write(uint64_t wmId,uint64_t incarnation,uint6
                                          uint64_t b,uint64_t c,uint64_t d)
 {
     Process* proc=ProcessCurrent();if(!proc)return -ESRCH;
-    if(!wmId || wmId>0xffffffffULL || a || b || c || d)return -EINVAL;
-    return brook::WmBeginSourceWrite(proc,static_cast<uint32_t>(wmId),incarnation);
+    constexpr uint64_t flags=BROOK_WM_SOURCE_WRITE_FORCE|BROOK_WM_SOURCE_WRITE_CURRENT;
+    const bool current=a&BROOK_WM_SOURCE_WRITE_CURRENT;
+    if(!wmId || wmId>0xffffffffULL || (a&~flags) || b || c || d || (current && incarnation))return -EINVAL;
+    return brook::WmBeginSourceWrite(proc,static_cast<uint32_t>(wmId),incarnation,a&BROOK_WM_SOURCE_WRITE_FORCE,current);
 }
 int64_t sys_brook_wm_query_source_commit(uint64_t wmId,uint64_t incarnation,uint64_t generation,
                                           uint64_t output,uint64_t a,uint64_t b)

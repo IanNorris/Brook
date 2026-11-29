@@ -4119,6 +4119,31 @@ bool WmCopyDesktopLayers(const WmDesktopLayers& layers,const WmDesktopLayerCopy*
     }
     return WmDesktopLayersCurrent(layers);
 }
+static Window* CaptureLayerWindowLocked(const WmDesktopLayer& layer) {
+    for(uint32_t i=0;i<WM_MAX_WINDOWS;++i){
+        Window& w=g_windows[i];
+        if(w.proc && w.wmId==layer.window && w.creationIdentity==layer.incarnation)return &w;
+    }
+    return nullptr;
+}
+bool WmCaptureReadersEnter(const WmDesktopLayers& layers,WmCaptureReaders* readers) {
+    if(!readers || layers.count>WM_MAX_WINDOWS)return false;
+    VfbGuard guard;const uint64_t now=ApicTickCount();
+    for(uint32_t i=0;i<layers.count;++i)
+        if(Window* w=CaptureLayerWindowLocked(layers.layers[i]))if(w->sourceGate.Writing(now))return false;
+    readers->count=layers.count;
+    for(uint32_t i=0;i<layers.count;++i){
+        readers->seen[i]=0;
+        if(Window* w=CaptureLayerWindowLocked(layers.layers[i]))(void)w->sourceGate.EnterRead(now,&readers->seen[i]);
+    }
+    return true;
+}
+bool WmCaptureReadersLeave(const WmDesktopLayers& layers,const WmCaptureReaders& readers) {
+    VfbGuard guard;bool clean=true;
+    for(uint32_t i=0;i<layers.count && i<readers.count;++i)
+        if(Window* w=CaptureLayerWindowLocked(layers.layers[i]))clean&=w->sourceGate.LeaveRead(readers.seen[i]);
+    return clean;
+}
 void WmReleaseDesktopLayers(WmDesktopLayers* layers) {
     if(!layers)return;
     const uint32_t count=layers->count<=WM_MAX_WINDOWS?layers->count:0;
@@ -4154,7 +4179,7 @@ bool WmNvLayerPublish(Process* proc, uint32_t wmId, uint64_t identity)
     VfbGuard guard;
     Window* w = WmFindWindowById(proc, wmId);
     if (!w || w->creationIdentity != identity) return false;
-    w->sourceWriteActive=false;
+    w->sourceWriteActive=false;w->sourceGate.EndWrite();
     w->externalCaptured = false;
     w->publishedGeneration=NextPublication(*w);
     w->externalW = w->externalH = 0;
@@ -4168,7 +4193,7 @@ void WmSignalDirtyById(Process* proc, uint32_t wmId)
     VfbGuard guard;
     Window* w = WmFindWindowById(proc, wmId);
     if (!w) return;
-    w->sourceWriteActive=false;
+    w->sourceWriteActive=false;w->sourceGate.EndWrite();
     // This syscall publishes CPU-written VFB content, including a surface
     // switching from dmabuf to SHM. Stop sampling any previous GL buffer.
     w->externalCaptured = false;
@@ -4178,13 +4203,15 @@ void WmSignalDirtyById(Process* proc, uint32_t wmId)
     CompositorWake();
 }
 
-int64_t WmBeginSourceWrite(Process* proc,uint32_t wmId,uint64_t incarnation)
+int64_t WmBeginSourceWrite(Process* proc,uint32_t wmId,uint64_t incarnation,bool force,bool current)
 {
-    if(!proc || !wmId || !incarnation)return -22;
+    if(!proc || !wmId || (!incarnation && !current))return -22;
     VfbGuard guard;Window* w=WmFindWindowById(proc,wmId);
     if(!w)return -2;
-    if(w->creationIdentity!=incarnation)return -116;
+    if(!current && w->creationIdentity!=incarnation)return -116;
     if(w->sourceWriteActive && w->sourceWriteEpoch==w->publicationGeneration)return -16;
+    // A capture is copying this VFB: the owner waits its turn, or forces and fails that capture.
+    if(const int busy=w->sourceGate.BeginWrite(ApicTickCount(),force))return busy;
     w->sourceCommitGeneration=0;w->sourceCommit=0;
     w->sourceWriteEpoch=w->publicationGeneration;w->sourceWriteActive=true;return 0;
 }
@@ -4194,11 +4221,11 @@ int64_t WmPublishSourceCommit(Process* proc,uint32_t wmId,uint64_t incarnation,u
     VfbGuard guard;Window* w=WmFindWindowById(proc,wmId);
     if(!w)return -2;
     if(w->creationIdentity!=incarnation)return -116;
-    if(!w->sourceWriteActive || w->sourceWriteEpoch!=w->publicationGeneration){w->sourceWriteActive=false;return -116;}
+    if(!w->sourceWriteActive || w->sourceWriteEpoch!=w->publicationGeneration){w->sourceWriteActive=false;w->sourceGate.EndWrite();return -116;}
     if(!w->vfb || w->publicationGeneration>=~uint64_t{0}-1)return -75;
     w->externalCaptured=false;w->externalW=w->externalH=0;
     w->publishedGeneration=NextPublication(*w);
-    w->sourceCommitGeneration=w->publishedGeneration;w->sourceCommit=commit;w->sourceWriteActive=false;
+    w->sourceCommitGeneration=w->publishedGeneration;w->sourceCommit=commit;w->sourceWriteActive=false;w->sourceGate.EndWrite();
     w->vfbDirty=1;CompositorWake();return 0;
 }
 int64_t WmQuerySourceCommit(uint32_t wmId,uint64_t incarnation,uint64_t generation,uint64_t* commit)

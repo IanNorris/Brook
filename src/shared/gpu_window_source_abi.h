@@ -35,6 +35,12 @@
 /* Invalidate the previous proof before modifying a shared VFB. A crash during
  * writing leaves it untagged until the owner publishes a completed snapshot. */
 #define BROOK_SYS_WM_BEGIN_SOURCE_WRITE 0xB21
+/* Third argument. Without it the call returns EAGAIN while a renderer capture
+ * is copying the VFB; with it the write proceeds and that capture is retried. */
+#define BROOK_WM_SOURCE_WRITE_FORCE 1
+/* The owner's window whatever its incarnation (pass 0): for a provider that only
+ * needs the capture exclusion and publishes untagged. */
+#define BROOK_WM_SOURCE_WRITE_CURRENT 2
 /* A content identity, never a window title or a reusable slot alone. The
  * provider obtains the incarnation from the OS and the commit from its
  * retained surface tree. Device/inode identifies the retained DMA-BUF across

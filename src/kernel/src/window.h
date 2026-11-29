@@ -1,5 +1,6 @@
 #pragma once
 #include "wm_capture_protection.h"
+#include "source_write_gate.h"
 #include "../../shared/brook_caption_strip.h"
 #include "launcher_model.h"
 
@@ -76,6 +77,12 @@ bool WmAcquireDesktopLayers(WmDesktopLayers* out);
 // releases the independent clone with WmReleaseDesktopLayers.
 bool WmRetainDesktopLayers(const WmDesktopLayers& source,WmDesktopLayers* out);
 bool WmDesktopLayersCurrent(const WmDesktopLayers& layers);
+// Reader side of the VFB rewrite gate for a retained snapshot. Enter fails while any of its
+// windows is being rewritten (nothing is entered then). Leave returns false when a rewrite
+// began on any of them in between: the copied pixels must not be used.
+struct WmCaptureReaders { uint64_t seen[WM_MAX_WINDOWS]; uint32_t count; };
+bool WmCaptureReadersEnter(const WmDesktopLayers& layers,WmCaptureReaders* readers);
+bool WmCaptureReadersLeave(const WmDesktopLayers& layers,const WmCaptureReaders& readers);
 bool WmGpuSourceProviderMatches(uint32_t window,uint64_t incarnation,uint32_t pid,uint64_t providerIncarnation);
 // Capture may tolerate changing decoration text/focus while retaining the
 // same backing publication and geometry.
@@ -256,6 +263,7 @@ struct Window
     uint64_t publicationGeneration,publishedGeneration;
     uint64_t sourceCommitGeneration,sourceCommit,sourceWriteEpoch;
     bool sourceWriteActive;
+    SourceWriteGate sourceGate;   // capture/rewrite exclusion on the shared VFB (source_write_gate.h)
 
     // Per-window input ring (Phase B).  When the WM routes an event
     // to this window (mouse over client area, or keyboard while focused),
@@ -696,7 +704,9 @@ void WmDestroyWindowById(Process* proc, uint32_t wmId);
 void WmSignalDirtyById(Process* proc, uint32_t wmId);
 int64_t WmPublishSourceCommit(Process* proc,uint32_t wmId,uint64_t incarnation,uint64_t commit);
 int64_t WmQuerySourceCommit(uint32_t wmId,uint64_t incarnation,uint64_t generation,uint64_t* commit);
-int64_t WmBeginSourceWrite(Process* proc,uint32_t wmId,uint64_t incarnation);
+// force: enter even while a capture is reading (that capture then fails and is retried).
+// current: the caller's window whatever its incarnation (incarnation must be 0).
+int64_t WmBeginSourceWrite(Process* proc,uint32_t wmId,uint64_t incarnation,bool force=false,bool current=false);
 // Reserve an incarnation/generation identity for publication after GPU completion.
 struct WmCaptureToken {
     uint32_t wmId,w,h;
