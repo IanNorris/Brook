@@ -96,6 +96,8 @@ ETC_ALLOWED = {*MARKERS, 'i219-attach', 'i219-reset', 'i219-poll', 'hardware-pay
                'nv-disp-usage-bounds',
                # phase-0 RM-owned display boot: no direct bring-up, firmware picture kept, `nv-disp rm` verbs
                'nv-disp-rm',
+               # opt-out of the automatic display underflow mode RED and latch poll (`nv-disp underflow`)
+               'nv-disp-underflow-off',
                # the retained /etc/hosts seed container runtimes bind (make_initrd.sh)
                'hosts',
                # trial: Glass waits this many ms after its render fence before presenting
@@ -507,6 +509,8 @@ def desktop_payload(args, initrd):
             fat_write(initrd, 'ETC/nv-disp-usage-bounds', b'1\n')
         if getattr(args, 'nv_disp_rm', False):  # phase 0: firmware picture kept, GSP-RM up, `nv-disp rm` spike verbs
             fat_write(initrd, 'ETC/nv-disp-rm', b'1\n')
+        if getattr(args, 'no_nv_disp_underflow', False):  # opt-out: no automatic underflow RED mode / poll
+            fat_write(initrd, 'ETC/nv-disp-underflow-off', b'1\n')
     if args.tcp_markers:  # experimental windowed TCP sender (upload throughput)
         for name in TCP_MARKERS:
             fat_write(initrd, f'ETC/{name}', b'1\n')
@@ -884,6 +888,9 @@ def parse_args(argv=None):
     p.add_argument('--nv-disp-rm', action='store_true',
                    help='with --nv-display --nv-gsp: /etc/nv-disp-rm (phase 0 of the RM-owned display: no direct '
                         'bring-up, the firmware picture stays, GSP-RM boots keep-display, `nv-disp rm` spike verbs)')
+    p.add_argument('--no-nv-disp-underflow', action='store_true',
+                   help='with --nv-display: /etc/nv-disp-underflow-off (no automatic underflow mode RED or 5 s latch '
+                        'poll; the `nv-disp underflow` verbs still work)')
     p.add_argument('--panic-ingest-url-file', type=Path,
                    default=Path('/data/Programming/Brook/shared/dell/panic-ingest-url'),
                    help='file holding the panic scanner URL for the panic QR (same as the Dell build); '
@@ -999,6 +1006,8 @@ def parse_args(argv=None):
                 or args.nv_dp_link_watch or args.nv_disp_usage_bounds):
             p.error('--nv-disp-rm needs GSP autostart with the BAR1 identity map and no direct-path trials '
                     '(link watch, DP reconnect, usage bounds)')
+    if args.no_nv_disp_underflow and not args.nv_display:
+        p.error('--no-nv-disp-underflow requires --nv-display')
     if args.nv_glass_modifiers and not args.nv_glass_source:
         p.error('--nv-glass-modifiers requires --nv-glass-source')
     if args.nv_glass_vram_source and not args.nv_glass_source:

@@ -18,6 +18,7 @@
 // 810 MHz memory, P0 is the boost range (1.5-1.9 GHz core) with 7 GHz memory. RM moves the
 // PCIe link with it (P8 at 2.5 GT/s, P0 at 8 GT/s; seen on hardware 27 Nov).
 #include <stdint.h>
+#include "nv_disp_underflow.h"
 
 namespace brook::nvtelem {
 
@@ -146,6 +147,7 @@ struct Sample {
     Util util;
     PcieLink gpu, port;
     uint64_t vram_bytes = 0, gart_bytes = 0;   // all nv-drm owners
+    nvdisp::UnderflowSnap uf;                  // display underflow totals the poll keeps (no RM control to read)
 };
 
 // Readers copy under a sequence counter (one writer: the sampler).
@@ -229,6 +231,13 @@ inline uint32_t FormatProc(const Sample& s, uint64_t now_ms, char* out, uint32_t
     FormatLink(t, "pcie_port", s.port);
     t.kv("vram_bytes", s.vram_bytes); t.kv("gart_bytes", s.gart_bytes);
     t.kv("gart_permille", Permille(s.gart_bytes, s.vram_bytes + s.gart_bytes));
+    t.s("underflow_auto "); t.u(s.uf.autoOn ? 1 : 0); t.s(" watch "); t.u(s.uf.watch ? 1 : 0); t.s("\n");
+    for (uint32_t h = 0; h < nvdisp::kUnderflowHeads; ++h) {
+        const auto& u = s.uf.h[h];
+        t.s("underflow_head"); t.u(h); t.s(" total "); t.u(u.total); t.s(" epfifo_total "); t.u(u.epfifo);
+        t.s(" last_age_s "); if (u.seen) t.u(nvdisp::UnderflowAgeS(u, s.uf.nowMs)); else t.s("none");
+        t.s(" mode "); t.s(nvdisp::UnderflowSnapMode(u)); t.s(" enabled "); t.u(u.enabled ? 1 : 0); t.s("\n");
+    }
     t.s("verdict "); t.s(Verdict(s)); t.s("\n");
     t.s("clocks unavailable (GSP-RM 570.144 TU10x exports no CLK, PERF_LIMITS, PMGR or THERMAL controls)\n");
     return t.n;

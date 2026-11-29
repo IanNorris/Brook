@@ -110,13 +110,15 @@ static void TestVerdictAndText() {
     s.temp_mc = 84000;
     assert(strstr(Verdict(s), "thermal"));
 
-    char buf[1536];
+    char buf[2048];
     Sample none;
     assert(FormatProc(none, 100, buf, sizeof(buf)) == strlen("valid 0\n") && !strcmp(buf, "valid 0\n"));
     Sample t; t.at_ms = 1000; t.seq = 7; t.temp_mc = 45500; t.rm = true; t.pstate_mask = 1; t.rm_link = 0x10830140u;
     t.util.samples = 20; t.util.avg[kGr] = 9512; t.util.max[kGr] = 10000; t.util.avg[kFb] = 4100;
     t.gpu = DecodePcie(0x003u | (16u << 4), 0x1083, 3); t.port = DecodePcie(0x003u | (8u << 4), 0x1083, 3);
     t.vram_bytes = 3ull << 30; t.gart_bytes = 1ull << 30;
+    t.uf.autoOn = true; t.uf.nowMs = 100000;
+    t.uf.h[0] = {3, 1, 70000, true, true, true, 1};
     const uint32_t n = FormatProc(t, 1500, buf, sizeof(buf));
     const std::string text(buf, n);
     assert(text.size() == strlen(buf));
@@ -124,7 +126,9 @@ static void TestVerdictAndText() {
                           "util_samples 20\n", "gr_util_x100 9512\n", "gr_util_max_x100 10000\n", "fb_util_x100 4100\n",
                           "rm_link 8.0GT/s x8\n", "pcie_gpu 8.0GT/s x8 cap 8.0GT/s x16 target 8.0GT/s\n",
                           "pcie_port 8.0GT/s x8 cap 8.0GT/s x8 target 8.0GT/s\n", "vram_bytes 3221225472\n",
-                          "gart_bytes 1073741824\n", "gart_permille 250\n", "verdict P0 and GR busy", "clocks unavailable"};
+                          "gart_bytes 1073741824\n", "gart_permille 250\n", "underflow_auto 1 watch 0\n",
+                          "underflow_head0 total 3 epfifo_total 1 last_age_s 30 mode red enabled 1\n",
+                          "underflow_head1 total 0 epfifo_total 0 last_age_s none mode none enabled 0\n", "verdict P0 and GR busy", "clocks unavailable"};
     for (const char* w : want) {
         if (text.find(w) == std::string::npos) { std::fprintf(stderr, "missing %s in:\n%s", w, buf); assert(false); }
     }

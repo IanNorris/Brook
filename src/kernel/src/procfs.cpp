@@ -692,7 +692,7 @@ static Vnode* GenAppSnapshot()
 // lines; "valid 0" before the first sample or without GSP-RM.
 static Vnode* GenBrookGpu()
 {
-    constexpr uint32_t cap = 1536;
+    constexpr uint32_t cap = 2048;
     auto* buf = static_cast<char*>(kmalloc(cap));
     if (!buf) return nullptr;
     return MakeProcVnode(buf, NvGpuTelemetryProcText(buf, cap));

@@ -2220,6 +2220,7 @@ void TelemetryThread(void*) {
         SpinLock* lock = NvAuxSharedLock();
         if (!SpinLockTryAcquire(lock)) { __atomic_store_n(&g_busy, 0u, __ATOMIC_RELEASE); ++st.skipped; continue; }
         s.temp_mc = nvtelem::DecodeTempMilliC(g_bus.rd32(nvtelem::kTempReg));
+        NvDispUnderflowSnapshotLocked(s.uf);
         const ChipOps* c = st.rm && g_staticValid ? ChipForBoot0(g_bus.rd32(0)) : nullptr;
         if (c) {
             const uint64_t t0 = NowUs();
@@ -2297,6 +2298,10 @@ void OutTelemetry(Out& o, const nvtelem::Sample& s, const TelemRm& r, const nvte
     o.kd("rm_errors", g_telem.rm_errors); o.kd("util_errors", g_telem.util_errors); o.kh("util_status", g_telem.util_status);
     o.kd("rm_us_last", g_telem.rm_us_last); o.kd("rm_us_max", g_telem.rm_us_max);
     o.raw("}");
+    {   // the totals the display poll keeps (nv_disp_underflow.h); no RM control
+        nvdisp::JsonBuf<768> u; nvdisp::UnderflowSnapJson(u, s.uf);
+        o.k("underflow"); o.raw(u.t);
+    }
     o.ks("verdict", nvtelem::Verdict(s));
     o.ks("clocks", "unavailable: GSP-RM 570.144 TU10x exports no CLK, PERF_LIMITS, PMGR or THERMAL controls; pstate is the clock proxy");
     o.raw("}");
@@ -2435,6 +2440,7 @@ void PerfVerb(int mode) {   // 0 status, 1 boost (internal 2X), 2 clear, 3 boost
         // 29 Nov telemetry: die temperature (BAR0, under the lock like every Bar0Bus access) and the
         // GPUMON perfmon ring (its whole 10 s window), plus pstate/link again into the sample.
         ts.temp_mc = nvtelem::DecodeTempMilliC(g_bus.rd32(nvtelem::kTempReg));
+        NvDispUnderflowSnapshotLocked(ts.uf);
         tr = TelemetryRmRead(api, hc, hs, ts, true, 0);
     }
     // No GET_LEVEL_INFO_V2 here (opt-in `perf levels` only): on 26 Nov an all-domain-bits probe of it

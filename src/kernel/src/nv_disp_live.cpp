@@ -1420,13 +1420,32 @@ bool UnderflowGetLocked(uint32_t head){
     const bool ok=DispRm(nvdisp::kRmGetRgUnderflowProp,&p,sizeof(p),st);
     g_underflow.h[head].Fold(ok,st,p);return ok;
 }
-void UnderflowPollHook(){   // RM event drainer, nv-aux lock held
-    const uint32_t live=LiveHeadsLocked();
-    if(!g_underflow.watch||!live||DisplaySequenceOpenLocked(live)){++g_underflow.pollSkips;return;}
-    ++g_underflow.polls;
+// RM event drainer (about 1 Hz), nv-aux lock held, RM up: the automatic RED mode and poll (default on;
+// /etc/nv-disp-underflow-off disables both, the verbs still work), and `watch on`'s faster poll.
+// SET retries every kAutoRetryMs until every live head has it (a head that returns after leaving is
+// SET again); each latch read is an RM round trip under the display lock, so the automatic poll is
+// every kAutoPollMs. Nothing here runs inside a modeset or supervisor sequence of ours.
+void UnderflowPollHook(){
+    auto& t=g_underflow;const uint32_t live=LiveHeadsLocked();const uint64_t now=ApicTickCount();
+    t.HeadsGone(live);
+    if(!live)return;   // no head up: nothing to set or read (not a skipped poll)
+    const bool open=DisplaySequenceOpenLocked(live);
+    if(!open&&nvdisp::UnderflowSetDue(t.AutoOn(),live,t.EnabledMask(),t.tried,now,t.lastTryMs)){
+        t.tried=true;t.lastTryMs=now;
+        for(uint32_t h=0;h<nvdisp::kUnderflowHeads;++h)if((live&(1u<<h))&&!t.h[h].enabled){
+            nvdisp::RmUnderflowProp p=nvdisp::UnderflowSet(h,nvdisp::kUnderflowModeRed);uint32_t st=0;
+            if(DispRm(nvdisp::kRmSetRgUnderflowProp,&p,sizeof(p),st)){t.h[h].NoteSet(nvdisp::kUnderflowModeRed);KPrintf("nv-disp: underflow mode red set on head %u\n",h);}
+            else if(++t.setFails==1||t.setFails%12==0)KPrintf("nv-disp: underflow mode set on head %u failed (rm 0x%x, %u so far), retrying\n",h,st,t.setFails);
+        }
+    }
+    if(!nvdisp::UnderflowPollDue(nvdisp::UnderflowPollPeriodMs(t.AutoOn(),t.watch),t.polled,now,t.lastPollMs))return;
+    if(open){++t.pollSkips;return;}
+    t.polled=true;t.lastPollMs=now;++t.polls;
     for(uint32_t h=0;h<nvdisp::kUnderflowHeads;++h)if(live&(1u<<h)&&UnderflowGetLocked(h)){
-        const auto& u=g_underflow.h[h].last;
-        if(u.underflow||u.epfifoUnderflow)KPrintf("nv-disp: underflow head=%u rg=%u epfifo=%u total=%lu\n",h,u.underflow,u.epfifoUnderflow,(unsigned long)g_underflow.h[h].detected);
+        auto& hd=t.h[h];const auto& u=hd.last;
+        if(!u.underflow&&!u.epfifoUnderflow)continue;
+        hd.NoteFound(now);
+        if(nvdisp::UnderflowLogDue(hd.log,now))KPrintf("nv-disp: underflow head=%u rg=%u epfifo=%u total=%lu epfifo_total=%lu at %lu s\n",h,u.underflow,u.epfifoUnderflow,(unsigned long)hd.detected,(unsigned long)hd.epfifo,(unsigned long)(now/1000));
     }
 }
 void UnderflowVerb(const char* v){
@@ -1436,7 +1455,7 @@ void UnderflowVerb(const char* v){
     else if(!strcmp(v,"watch on"))watch=1;else if(!strcmp(v,"watch off"))watch=0;
     else{DebugChannelSend("{\"nv_disp\":\"error\",\"msg\":\"Expected underflow [red|repeat|watch on|off]\"}\n");return;}
     SpinLock* lock=NvAuxSharedLock();SpinLockAcquire(lock);
-    if(watch>=0){g_underflow.watch=watch==1;SetSecondHook(watch==1?UnderflowPollHook:nullptr);}
+    if(watch>=0){g_underflow.watch=watch==1;SetSecondHook(watch==1||g_underflow.AutoOn()?UnderflowPollHook:nullptr);}
     const uint32_t live=LiveHeadsLocked();
     nvdisp::JsonBuf<1024> j;j.raw("{\"nv_disp\":\"underflow\"");
     if(DisplaySequenceOpenLocked(live))j.ks("refused","a display sequence of ours is open");
@@ -1444,11 +1463,12 @@ void UnderflowVerb(const char* v){
         if(set>=0){j.ks("set",nvdisp::UnderflowModeName(uint32_t(set)));j.raw(",\"set_result\":[");bool first=true;
             for(uint32_t h=0;h<nvdisp::kUnderflowHeads;++h)if(live&(1u<<h)){
                 nvdisp::RmUnderflowProp p=nvdisp::UnderflowSet(h,uint32_t(set));uint32_t st=0;const bool ok=DispRm(nvdisp::kRmSetRgUnderflowProp,&p,sizeof(p),st);
+                if(ok)g_underflow.h[h].NoteSet(uint32_t(set));   // an operator's mode stands: the automatic SET skips this head
                 if(!first)j.raw(",");first=false;j.raw("{\"head\":");j.dec(h);j.kd("ok",ok?1:0);j.kh("status",st);j.raw("}");}
             j.raw("]");}
         for(uint32_t h=0;h<nvdisp::kUnderflowHeads;++h)if(live&(1u<<h))(void)UnderflowGetLocked(h);
     }
-    j.kd("watch",g_underflow.watch?1:0);j.kd("live_heads",live);j.raw(",\"heads\":[");
+    j.kd("watch",g_underflow.watch?1:0);j.kd("auto",g_underflow.AutoOn()?1:0);j.kd("live_heads",live);j.raw(",\"heads\":[");
     {bool first=true;for(uint32_t h=0;h<nvdisp::kUnderflowHeads;++h)if(live&(1u<<h)){if(!first)j.raw(",");first=false;nvdisp::UnderflowHeadJson(j,h,g_underflow.h[h]);}}
     j.raw("]}\n");
     SpinLockRelease(lock);DebugChannelSend(j.t);
@@ -1929,7 +1949,12 @@ void NvDisplayDesktopStart(){
 #endif
         return;
     }
+    g_underflow.markerOff=MarkerSet("/etc/nv-disp-underflow-off");
+    if(g_underflow.AutoOn())SetSecondHook(UnderflowPollHook);   // inert until GSP-RM runs and a head is live
+    else KPrintf("nv-disp: automatic underflow mode/poll off (/etc/nv-disp-underflow-off)\n");
     Process* t=KernelThreadCreate("nv_display",DesktopStartThread,nullptr,3);
     if(t)SchedulerAddProcess(t);else KPrintf("nv-display: thread start failed\n");
 }
+// Telemetry (nv_gpu_telemetry.h): the totals the poll keeps, no RM control. Caller holds the nv-aux lock.
+void NvDispUnderflowSnapshotLocked(nvdisp::UnderflowSnap& out){out=nvdisp::UnderflowTake(g_underflow,ApicTickCount());}
 } // namespace brook

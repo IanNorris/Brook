@@ -2,6 +2,7 @@
 // RTX 2080 display step 3, live path: `bridge hardware nv-disp ...` (see
 // nv_disp_runner.h for the verbs). Off by default; nothing runs at boot.
 #include "spinlock.h"
+#include "nv_disp_underflow.h"
 
 namespace brook {
 // Handles "bridge hardware nv-disp <verb>"; false if the command is not ours.
@@ -39,6 +40,12 @@ NvHead0Arm NvDispHead0Fence(bool on, const char* why);
 void NvDispSnapLocked(const char* why);
 void NvDispSnap(const char* why);
 void NvDispSetBar1Diag(uint32_t (*pramin)(uint64_t), uint64_t pd3Addr, uint64_t pd3Want);
+// Display underflow totals for telemetry (nv_disp_underflow.h). Caller holds NvAuxSharedLock; no RM control.
+#ifdef BROOK_NV_DISPLAY
+void NvDispUnderflowSnapshotLocked(nvdisp::UnderflowSnap& out);
+#else
+inline void NvDispUnderflowSnapshotLocked(nvdisp::UnderflowSnap&) {}
+#endif
 // Suspend/restore dp-idle (idle-off, link watch) around a head-1 session.
 void DpIdleSuspendForDisplay(bool suspend);
 // dp-idle (debug_hardware.cpp), lock-free: the AUX channel dp-idle has blanked (D3), or ~0u;
