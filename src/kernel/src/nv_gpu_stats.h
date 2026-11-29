@@ -68,6 +68,59 @@ struct HwFence {
     }
     void Reset() { samples = implausible = 0; gpu = {}; notice = {}; last_submit_ns = last_stamp_ns = last_notice_ns = 0; }
 };
+// Engine state at fence signal (debug, with the statistics on): when the backend first sees a
+// new completed seqno it reads every engine's FIFO engine status word (BAR0 0x2640 + 8 * the
+// engine's FIFO tag) and hands them here. Was any engine still busy with this channel's context
+// when the driver saw the release? Only the newest completion of a read is sampled.
+// Word layout ASSUMED from nouveau gk104_engn_status (also what nouveau's non-GSP tu102 path
+// uses); not in the open 570.144 headers and unverified on TU104 under GSP-RM:
+//   31 busy, 30 faulted, 28 next id is a TSG, 27:16 next id, 15 ctx switch, 14 save, 13 load,
+//   12 id is a TSG, 11:0 id. The current context is `id` when loaded (13 alone) or being saved
+//   (15+14), `next` when being loaded (15+13); a switch (15+14+13) involves both.
+// Ids are matched against the channel's chid (channel-type contexts only) and, when the backend
+// knows it, its TSG id; `tsg` counts busy engines holding a TSG context we cannot attribute.
+// `solo` counts samples where an engine was busy and no other counted channel had work in
+// flight (so the busy context is this channel's unless it belongs to RM or the CE presenter).
+constexpr uint32_t kFenceEngines = 16, kFenceEngCounted = 8, kNoTsg = ~0u;
+struct EngStatus {
+    static bool Bad(uint32_t v) { return v == ~0u || (v >> 16) == 0xbadf; }   // PRI error / unmapped
+    static bool Busy(uint32_t v) { return !Bad(v) && (v >> 31); }
+    static bool IdCurrent(uint32_t v) { const uint32_t s = (v >> 13) & 7; return s == 1 || s == 6 || s == 7; }
+    static bool NextCurrent(uint32_t v) { const uint32_t s = (v >> 13) & 7; return s == 5 || s == 7; }
+    static bool Is(uint32_t id, bool tsg, uint32_t chid, uint32_t tsgid) { return tsg ? tsgid != kNoTsg && id == tsgid : id == chid; }
+    static bool Holds(uint32_t v, uint32_t chid, uint32_t tsgid) {
+        return (IdCurrent(v) && Is(v & 0xfff, (v >> 12) & 1, chid, tsgid)) ||
+               (NextCurrent(v) && Is((v >> 16) & 0xfff, (v >> 28) & 1, chid, tsgid));
+    }
+    static bool HoldsTsg(uint32_t v) { return (IdCurrent(v) && ((v >> 12) & 1)) || (NextCurrent(v) && ((v >> 28) & 1)); }
+};
+struct FenceBusy {
+    uint64_t sampled = 0, busy = 0, any_busy = 0, tsg_busy = 0, solo_busy = 0, bad = 0;
+    uint64_t eng[kFenceEngCounted] = {};    // by engine index: samples where that engine held this channel's context
+    uint32_t last_raw = 0, last_eng = 0;    // the first busy engine (any context) of the newest sample that had one
+    uint32_t seen = 0; bool seen_valid = true;   // a new channel's semaphore starts at 0; false: the next read is a baseline
+    bool Fresh(uint32_t done) const { return !(__atomic_load_n(&seen_valid, __ATOMIC_RELAXED) && __atomic_load_n(&seen, __ATOMIC_RELAXED) == done); }
+    void Sample(uint32_t done, uint32_t chid, uint32_t tsgid, const uint32_t* raw, uint32_t n, bool solo) {
+        if (seen_valid && done == seen) return;
+        const bool baseline = !seen_valid;
+        seen = done; seen_valid = true;
+        if (baseline) return;
+        ++sampled;
+        bool mine = false, any = false, tsg = false, unread = false;
+        for (uint32_t i = 0; i < n && i < kFenceEngines; ++i) {
+            const uint32_t v = raw[i];
+            if (EngStatus::Bad(v)) { unread = true; continue; }
+            if (!EngStatus::Busy(v)) continue;
+            if (!any) { last_raw = v; last_eng = i; }
+            any = true;
+            if (EngStatus::Holds(v, chid, tsgid)) { mine = true; if (i < kFenceEngCounted) ++eng[i]; }
+            else if (tsgid == kNoTsg && EngStatus::HoldsTsg(v)) tsg = true;
+        }
+        busy += mine; any_busy += any; tsg_busy += tsg; solo_busy += any && solo; bad += unread;
+    }
+    void Reset() { const uint32_t s = seen; const bool v = seen_valid; *this = FenceBusy{}; seen = s; seen_valid = v; }
+    void Rebase() { Reset(); seen_valid = false; }   // the statistics were off: the next read is a baseline, not a completion
+};
 struct ChanStats {
     // identity, set by the backend at channel create (kept across resets)
     bool live = false, glass = false;
@@ -177,6 +230,13 @@ public:
         c.queue.Add(Span(queued_us, submit_us)); c.gpu.Add(gpu); c.total.Add(Span(queued_us, t));
         ++c.hist[HistBucket(gpu)];
         if (c.in_flight && !--c.in_flight) EndActive(c, t);
+    }
+
+    // Statistics on, this channel has a counted job in flight and no other channel has (FenceBusy::solo).
+    bool Solo(uint32_t slot) {
+        if (slot >= kMaxChans) return false;
+        Guard g(*this);
+        return on_ && ch_[slot].in_flight && active_ == 1;
     }
 
     // A syncobj wait ioctl returned. rc: 0 signalled, kETIME (-62) timed out, anything else an error.

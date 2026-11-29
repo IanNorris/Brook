@@ -204,6 +204,57 @@ static void TestHwFence() {
     assert(h.samples == 1 && h.gpu.sum == 500 && h.notice.sum == 100);
 }
 
+// Engine status at fence signal: decode of the (assumed gk104) status word, per-completion
+// counting once per newly seen seqno, chid vs TSG matching, the baseline after a rebase.
+static void TestFenceBusy() {
+    // busy | ctx valid (load) | id 17, channel-type
+    const uint32_t ch17 = 0x80000000u | (1u << 13) | 17;
+    // busy | switch (chsw+save+load) | id 5 (TSG) -> next 17 (channel)
+    const uint32_t sw = 0x80000000u | (7u << 13) | (1u << 12) | 5 | (17u << 16);
+    // busy | loading next: next 9 (TSG); `id` field 17 is stale (not current)
+    const uint32_t load = 0x80000000u | (5u << 13) | 17 | (1u << 28) | (9u << 16);
+    const uint32_t idle = (1u << 13) | 17;                 // context valid, engine idle
+    assert(EngStatus::Busy(ch17) && !EngStatus::Busy(idle) && EngStatus::Bad(0xbadf1100u) && !EngStatus::Busy(0xbadf1100u) && EngStatus::Bad(~0u));
+    assert(EngStatus::Holds(ch17, 17, kNoTsg) && !EngStatus::Holds(ch17, 18, kNoTsg));
+    assert(EngStatus::Holds(sw, 17, kNoTsg) && EngStatus::Holds(sw, 99, 5) && !EngStatus::Holds(sw, 5, kNoTsg));
+    assert(!EngStatus::Holds(load, 17, kNoTsg) && EngStatus::Holds(load, 1, 9) && EngStatus::HoldsTsg(load) && !EngStatus::HoldsTsg(ch17));
+
+    FenceBusy f;
+    uint32_t raw[3] = {idle, idle, idle};
+    assert(!f.Fresh(0));                                   // a new channel's semaphore reads 0: nothing completed
+    f.Sample(0, 17, kNoTsg, raw, 3, false); assert(f.sampled == 0);
+    assert(f.Fresh(1));
+    f.Sample(1, 17, kNoTsg, raw, 3, false);
+    assert(f.sampled == 1 && f.busy == 0 && f.any_busy == 0 && !f.Fresh(1));
+    f.Sample(1, 17, kNoTsg, raw, 3, true); assert(f.sampled == 1);   // same seqno again: not a new completion
+    raw[1] = ch17; f.Sample(2, 17, kNoTsg, raw, 3, true);
+    assert(f.sampled == 2 && f.busy == 1 && f.any_busy == 1 && f.solo_busy == 1 && f.eng[1] == 1 && f.eng[0] == 0);
+    assert(f.last_raw == ch17 && f.last_eng == 1);
+    raw[0] = load; raw[1] = idle; raw[2] = 0xbadf1100u; f.Sample(3, 17, kNoTsg, raw, 3, false);   // someone's TSG, one unreadable
+    assert(f.sampled == 3 && f.busy == 1 && f.any_busy == 2 && f.tsg_busy == 1 && f.bad == 1 && f.solo_busy == 1);
+    assert(f.last_raw == load && f.last_eng == 0);
+    f.Sample(4, 17, 9, raw, 3, false);                     // TSG id known: the same word is ours
+    assert(f.busy == 2 && f.eng[0] == 1 && f.tsg_busy == 1);
+    uint32_t many[kFenceEngines]; for (auto& v : many) v = ch17;
+    f.Sample(5, 17, kNoTsg, many, kFenceEngines + 4, false);   // n is capped; counted engines are the first 8
+    assert(f.busy == 3 && f.eng[0] == 2 && f.eng[kFenceEngCounted - 1] == 1);
+    f.Reset(); assert(f.sampled == 0 && f.busy == 0 && f.eng[0] == 0 && !f.Fresh(5));   // reset keeps the last seqno
+    f.Rebase(); assert(f.Fresh(5));
+    f.Sample(9, 17, kNoTsg, many, 1, false); assert(f.sampled == 0 && !f.Fresh(9));   // baseline: not a completion
+    f.Sample(10, 17, kNoTsg, many, 1, false); assert(f.sampled == 1 && f.busy == 1);
+
+    // Solo: only this channel has a counted job in flight.
+    g_now = 950000; S.SetEnabled(false); S.SetEnabled(true);
+    S.ChanOpen(3, 20, 1, false); S.ChanOpen(4, 21, 1, false);
+    assert(!S.Solo(3));
+    Job a = Queue(3); Submit(a); assert(S.Solo(3) && !S.Solo(4));
+    Job b = Queue(4); Submit(b); assert(!S.Solo(3) && !S.Solo(4));
+    g_now += 10; Complete(b); assert(S.Solo(3));
+    S.SetEnabled(false); assert(!S.Solo(3)); assert(!S.Solo(kMaxChans));
+    S.SetEnabled(true); Complete(a);
+    assert(g_depth == 0);
+}
+
 // Syncobj waits are kept by process: outcome, duration and the real length of the 1 ms sleeps.
 static Snapshot WaitSample() { static Snapshot s; g_stats.Sample(&s); return s; }
 static void TestWaits() {
@@ -244,6 +295,7 @@ int main() {
     TestSwitch();
     TestIdentity();
     TestHwFence();
+    TestFenceBusy();
     TestWaits();
     std::printf("test_nv_gpu_stats: ok\n");
     return 0;

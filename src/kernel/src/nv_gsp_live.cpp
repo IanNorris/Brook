@@ -675,18 +675,48 @@ uint64_t NvdPtimerNs() {
     }
     return 0;
 }
-constexpr uint32_t kGpuStatsRows = 8;    // ~560 bytes a row at worst; Out holds 6000
+// Engine status at fence signal (nvgpustats::FenceBusy), guarded by g_gpuStatsLock. The engine
+// list is RM's device info table (FIFO_TAG = the PFIFO engine status index, RM engine type),
+// captured with the first channel's GRCE lookup; until then nothing is read. With the statistics
+// on, NvdChanCompleted reads 0x2640 + 8 * tag for every listed engine when it first sees a new
+// seqno (layout assumed from nouveau gk104, see nv_gpu_stats.h). Channel contexts are matched by
+// chid; RM assigns the TSG ids (implicit TSGs too) and does not tell us, so TSG contexts are
+// counted as `tsg` and `solo` instead.
+nvgpustats::FenceBusy g_fenceBusy[nvgpustats::kMaxChans];
+uint32_t g_engTag[nvgpustats::kFenceEngines], g_engType[nvgpustats::kFenceEngines];
+uint32_t g_engN = 0;   // published (release) after g_engTag/g_engType and the page mapping
+constexpr uint32_t kEngStatus = 0x2640;
+void NvdFenceBusySample(uint32_t chan, uint32_t chid, uint32_t done) {
+    auto& fb = g_fenceBusy[chan];
+    if (!fb.Fresh(done)) return;
+    const uint32_t n = __atomic_load_n(&g_engN, __ATOMIC_ACQUIRE);
+    if (!n) return;
+    uint32_t raw[nvgpustats::kFenceEngines];
+    for (uint32_t i = 0; i < n; ++i) raw[i] = g_bus.rd32(kEngStatus + g_engTag[i] * 8);
+    const bool solo = nvgpustats::g_stats.Solo(chan);   // takes g_gpuStatsLock itself
+    const auto irq = IrqSpinLockAcquire(&g_gpuStatsLock);
+    fb.Sample(done, chid, nvgpustats::kNoTsg, raw, n, solo);
+    IrqSpinLockRelease(&g_gpuStatsLock, irq);
+}
+void NvdFenceBusyRebase() {
+    const auto irq = IrqSpinLockAcquire(&g_gpuStatsLock);
+    for (auto& f : g_fenceBusy) f.Rebase();
+    IrqSpinLockRelease(&g_gpuStatsLock, irq);
+}
+constexpr uint32_t kGpuStatsRows = 6;    // ~720 bytes a row at worst (with "fence"); Out holds 6000
 void NvdGpuStatsVerb(const char* arg) {
     auto& stats = nvgpustats::g_stats;
     stats.SetHooks(&g_gpuStatsHooks);
     if (!strcmp(arg, "on") || !strcmp(arg, "off") || !strcmp(arg, "hw")) {
         __atomic_store_n(&g_hwFenceOn, arg[0] == 'h', __ATOMIC_RELEASE);
+        if (arg[1] != 'f' && !stats.Enabled()) NvdFenceBusyRebase();   // seqnos seen while off are not completions
         stats.SetEnabled(arg[1] != 'f');
     }
     else if (!strcmp(arg, "reset")) {
         stats.Reset();
         const auto irq = IrqSpinLockAcquire(&g_gpuStatsLock);
         for (auto& h : g_hwFence) h.Reset();
+        for (auto& f : g_fenceBusy) f.Reset();
         IrqSpinLockRelease(&g_gpuStatsLock, irq);
     }
     else if (*arg) { DebugChannelSend("{\"nv_gsp\":\"error\",\"msg\":\"gpu stats expects on, hw, off or reset\"}\n"); return; }
@@ -705,6 +735,13 @@ void NvdGpuStatsVerb(const char* arg) {
     o.k("hist_upper_us"); o.raw("[");
     for (uint32_t b = 0; b + 1 < nvgpustats::kHistBuckets; ++b) { if (b) o.raw(","); o.dec(nvgpustats::HistUpperUs(b)); }
     o.raw("]");
+    {   // engines read for "fence" (index = position here): [FIFO tag, RM engine type]
+        const uint32_t n = __atomic_load_n(&g_engN, __ATOMIC_ACQUIRE);
+        o.k("fence_engines"); o.raw("[");
+        for (uint32_t i = 0; i < n; ++i) { o.raw(i ? ",[" : "["); o.dec(g_engTag[i]); o.raw(","); o.dec(g_engType[i]); o.raw("]"); }
+        o.raw("]");
+        o.ks("fence_match", "chid");   // TSG ids are RM's and unknown here: TSG contexts count as tsg, not busy
+    }
     o.k("channels"); o.raw("[");
     uint32_t rows = 0, omitted = 0;
     for (uint32_t pass = 0; pass < 2; ++pass) {
@@ -732,6 +769,17 @@ void NvdGpuStatsVerb(const char* arg) {
                 o.k("gpu_us"); o.raw("{"); o.kd("avg", gpu.Avg(n)); o.kd("max", gpu.max); o.raw("}");
                 o.k("notice_us"); o.raw("{"); o.kd("avg", notice.Avg(n)); o.kd("max", notice.max); o.raw("}");
                 o.k("last_ns"); o.raw("["); o.dec(raw[0]); o.raw(","); o.dec(raw[1]); o.raw(","); o.dec(raw[2]); o.raw("]}");
+            }
+            {   // engine status when the driver first saw each new seqno (nvgpustats::FenceBusy)
+                const uint32_t slot = uint32_t(&c - snap.chan);
+                const auto irq = IrqSpinLockAcquire(&g_gpuStatsLock);
+                const nvgpustats::FenceBusy fb = g_fenceBusy[slot];
+                IrqSpinLockRelease(&g_gpuStatsLock, irq);
+                o.k("fence"); o.raw("{"); o.kd("n", fb.sampled); o.kd("busy", fb.busy); o.kd("any", fb.any_busy);
+                o.kd("tsg", fb.tsg_busy); o.kd("solo", fb.solo_busy); o.kd("bad", fb.bad);
+                o.k("eng"); o.raw("[");
+                for (uint32_t e = 0; e < nvgpustats::kFenceEngCounted; ++e) { if (e) o.raw(","); o.dec(fb.eng[e]); }
+                o.raw("]"); o.kh("raw", fb.last_raw); o.kd("raw_eng", fb.last_eng); o.raw("}");
             }
             o.raw("}");
         }
@@ -3381,6 +3429,18 @@ bool NvdChanCreate(void*, uint32_t vas, uint32_t engine, uint32_t* out) {
                         t.entries[k].engineData[rm::ENGINE_INFO_TYPE_RUNLIST] == gr_rl) nvd::g_grce = e;
                 }
                 KPrintf("nv-drm: GR runlist %u copy engine (GRCE) engine type 0x%x\n", gr_rl, nvd::g_grce);
+                if (!__atomic_load_n(&g_engN, __ATOMIC_RELAXED)) {   // engine list for the fence statistics (g_fenceBusy)
+                    uint32_t n = 0;
+                    for (uint32_t k = 0; k < t.numEntries && k < rm::kDevInfoMaxEntries && n < nvgpustats::kFenceEngines; ++k) {
+                        const uint32_t tag = t.entries[k].engineData[rm::ENGINE_INFO_TYPE_FIFO_TAG];
+                        bool dup = tag >= 64;   // 0x2640 + 8 * 63 stays in the 0x2000 page
+                        for (uint32_t j = 0; j < n && !dup; ++j) dup = g_engTag[j] == tag;
+                        if (dup) continue;
+                        g_engTag[n] = tag; g_engType[n] = t.entries[k].engineData[rm::ENGINE_INFO_TYPE_RM_ENGINE_TYPE]; ++n;
+                    }
+                    (void)g_bus.Map(kEngStatus);   // map the page now, under the nv-aux lock: Bar0Bus::Map is not locked
+                    __atomic_store_n(&g_engN, n, __ATOMIC_RELEASE);
+                }
             }
         }
         good = good && x.alloc(s, s.h_chan, s.h_chan + 1, rm::gr::TURING_A, nullptr, 0, "RM_ALLOC TURING_A") &&
@@ -3403,7 +3463,7 @@ bool NvdChanCreate(void*, uint32_t vas, uint32_t engine, uint32_t* out) {
     });
     if (!ok) { if (safe_to_reuse) nvd::g_chanSlots.Release(i); return false; }
     nvgpustats::g_stats.ChanOpen(i, chid, v.pid, s.h_priority_group != 0);
-    { const auto irq = IrqSpinLockAcquire(&g_gpuStatsLock); g_hwFence[i] = {}; IrqSpinLockRelease(&g_gpuStatsLock, irq); }
+    { const auto irq = IrqSpinLockAcquire(&g_gpuStatsLock); g_hwFence[i] = {}; g_fenceBusy[i] = {}; IrqSpinLockRelease(&g_gpuStatsLock, irq); }
     ch.used = true; nvd::g_chanSlots.Publish(i); *out = i;
     KPrintf("nv-drm: channel %u (chid %u) in VAS %u, not scheduled until its first EXEC\n", i, chid, vas);
     return true;
@@ -3506,6 +3566,7 @@ uint32_t NvdChanCompleted(void*, uint32_t chan) {
             IrqSpinLockRelease(&g_gpuStatsLock, irq);
         }
     }
+    if (nvgpustats::g_stats.Enabled() && g_rmRunning) NvdFenceBusySample(chan, nvd::g_chan[chan].chid, done);   // debug only
     return done;
 }
 bool NvdChanError(void*, uint32_t chan) {
