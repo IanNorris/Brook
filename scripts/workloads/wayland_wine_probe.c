@@ -195,7 +195,12 @@ int main(void)
     parent_buffer.busy = 1;
     wl_surface_attach(parent, parent_buffer.wl, 0, 0);
     wl_surface_damage(parent, 0, 0, INT32_MAX, INT32_MAX);
-    child_frame(0xffc00000u);            /* the first child commit, before the parent maps */
+    /* The first child commit comes before the parent maps; no frame callback can be expected
+     * for an unmapped window, so do not wait for one. */
+    buffer_fill(&child_buffers[0], 0xffc00000u); child_buffers[0].busy = 1;
+    wl_surface_attach(child, child_buffers[0].wl, 0, 0);
+    wl_surface_damage(child, 0, 0, INT32_MAX, INT32_MAX);
+    wl_surface_commit(child);
     wl_surface_commit(parent);
     wl_display_roundtrip(display);
 

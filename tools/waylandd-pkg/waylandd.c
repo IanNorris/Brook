@@ -4800,6 +4800,23 @@ static void gpu_window_channel_drain(void){
     }
 }
 /* Returns 1 delivered, 0 unsupported/not delivered, -1 uncertain delivery. */
+static uint64_t g_gpu_covering_offers;
+/* The topmost layer shows `image`, is opaque, sits at the window origin and is as large as
+ * the root's own view: the layers beneath it are hidden. */
+static int gpu_covering_layer(const struct brook_surface *root,const struct brook_draw *draws,unsigned count,
+                              const struct brook_image *image){
+    static int enabled=-1;
+    if(enabled<0){const char *e=getenv("BROOK_WAYLAND_GPU_COVERING");enabled=!e || strcmp(e,"0");}
+    /* NVIDIA only: the Intel backend sends such windows as layered offers. */
+    if(!enabled || !g_nv_glass_source || count<2 || !root->tree.current || !root->tree.current->value)return 0;
+    const struct brook_draw *top=&draws[count-1];
+    const struct brook_view *own=root->tree.current->value;
+    if(top->view==own || top->view->image!=image || top->x || top->y)return 0;
+    const struct brook_dmabuf_buffer *db=image->source?image->source->dmabuf:NULL;
+    if(!db || !(top->view->opaque || db->fourcc==0x34325258))return 0;
+    return top->view->geometry.w>0 && top->view->geometry.w==own->geometry.w &&
+           top->view->geometry.h>0 && top->view->geometry.h==own->geometry.h && !top->view->geometry.transform;
+}
 static int gpu_window_offer(struct brook_image *image){
     if(!image || !image->source || !image->source->dmabuf || image->producer_fence<0 || !gpu_window_channel_connect()){++g_gpu_offer_no_channel;return 0;}
     struct brook_surface *root=NULL;
@@ -4813,7 +4830,14 @@ static int gpu_window_offer(struct brook_image *image){
     if(!gpu_offer_root_ready(root)){++g_gpu_offer_no_root;return 0;}
     struct brook_draw draws[64];unsigned count=0;
     if(!surface_layers(root,draws,&count)){++g_gpu_offer_layers;return 0;}
-    if(count>=2){
+    /* A game under Wine's Wayland driver: an SHM toplevel with the Vulkan client area in a
+     * subsurface on top. When that topmost layer is opaque and covers the whole window,
+     * nothing beneath it can show, so it is offered alone as the window's content, exactly
+     * like a single-surface window. (A layered offer would need the SHM parent uploaded to a
+     * GPU buffer, which only the Intel backend can do.) BROOK_WAYLAND_GPU_COVERING=0 disables. */
+    unsigned pick=0;
+    if(count>=2 && gpu_covering_layer(root,draws,count,image)){pick=count-1;++g_gpu_covering_offers;}
+    else if(count>=2){
         int layered=0;for(unsigned i=0;i<count;++i)layered|=draws[i].view->image==image;
         const int sent=layered?gpu_window_offer_layers(root,draws,count):0;
         if(sent==1)return 1;
@@ -4821,8 +4845,8 @@ static int gpu_window_offer(struct brook_image *image){
         if(sent==2)return -2;
         ++g_gpu_offer_layers;return 0;
     }
-    if(draws[0].view->image!=image){++g_gpu_offer_layers;return 0;}
-    const struct brook_view *view=draws[0].view;const struct brook_geometry *g=&view->geometry;
+    if(draws[pick].view->image!=image){++g_gpu_offer_layers;return 0;}
+    const struct brook_view *view=draws[pick].view;const struct brook_geometry *g=&view->geometry;
     const struct brook_dmabuf_buffer *db=image->source->dmabuf;
     const uint32_t scale=surface_output_scale(root);
     /* exact: the buffer is the VFB, pixel for pixel. scaled: any other
@@ -4886,7 +4910,7 @@ static int gpu_window_offer(struct brook_image *image){
     if(sent==1){const uint64_t now_us=g_now_us();pace_add(root->role==4,PACE_OFFER,image->pace_commit_us,now_us);image->pace_offer_us=now_us;}
     if(sent==1 && root->role==4){
         ++g_gpu_xwayland_offers;
-        if(xwayland_early_frames() && now_us_since(root->pace_callback_us)>=XWAYLAND_FRAME_MIN_US && draws[0].view==root->tree.current->value){
+        if(xwayland_early_frames() && now_us_since(root->pace_callback_us)>=XWAYLAND_FRAME_MIN_US && draws[pick].view==root->tree.current->value){
             ++g_pace_early_callbacks;surface_send_frame_callbacks(root,g_now_ms());}
     }
     if(sent==1){++root->publish_commit;image->offer_tree_commit=root->tree.current->commit;
@@ -5837,11 +5861,12 @@ static void waylandd_status_write(const char *display){
                 image->source ? image->source->uses : 0, image->refs, image->offer_identity.window);
     }
     fprintf(f, "]},\"source_write\":{\"waited\":%llu,\"forced\":%llu", g_source_write_waits, g_source_write_forced);
-    fprintf(f, "},\"nv_layer\":{\"sets\":%llu,\"materialized\":%llu,\"detaches\":%llu,\"failed\":%llu,\"snapshots\":%llu,\"imported\":%llu,\"refused\":%llu,\"producer_wait_max_us\":%llu,\"vram_imported\":%llu,\"vram_unreadable\":%llu},",
+    fprintf(f, "},\"nv_layer\":{\"sets\":%llu,\"materialized\":%llu,\"detaches\":%llu,\"failed\":%llu,\"snapshots\":%llu,\"imported\":%llu,\"refused\":%llu,\"producer_wait_max_us\":%llu,\"vram_imported\":%llu,\"vram_unreadable\":%llu,\"covering_offers\":%llu},",
             (unsigned long long)g_nv_layer_sets,(unsigned long long)g_nv_layer_materialized,(unsigned long long)g_nv_layer_detaches,
             (unsigned long long)g_nv_layer_failed,(unsigned long long)g_nv_snapshots,(unsigned long long)g_nv_imported,
             (unsigned long long)g_nv_refused,(unsigned long long)g_nv_wait_us_max,
-            (unsigned long long)g_nv_vram_imported,(unsigned long long)g_nv_vram_unreadable);
+            (unsigned long long)g_nv_vram_imported,(unsigned long long)g_nv_vram_unreadable,
+            (unsigned long long)g_gpu_covering_offers);
     fprintf(f, "\"readback_bytes\":%llu,\"paths\":{",g_layer_readback_bytes);
     for(unsigned i=0;i<LAYER_PATHS;++i)fprintf(f,"%s\"%s\":%llu",i?",":"",g_layer_path_names[i],g_layer_paths[i]);
     fprintf(f,"},\"windows\":[");
