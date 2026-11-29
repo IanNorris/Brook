@@ -15,6 +15,7 @@
 #include "sched_lock_trace.h"
 #include "sched_lock_owner.h"
 #include "sched_lock_stats.h"
+#include "lock_watch.h"
 #include "sched_lock_claim.h"
 #include "kernel_region.h"
 #include "timer_irq_arrivals.h"
@@ -246,6 +247,7 @@ static inline uint64_t SchedLockAcquire(SchedLock& lock,const char* caller=__bui
     if(lock.ownerObserved && g_readyOwner.Enabled())g_readyOwner.Acquired(SmpCurrentCpuIndex(),ticket);
     LockTraceAcquired(trace);
     if(stats)SchedLockStatsAcquired(lock,caller,line,contended,statCpu,startTsc,startSteal);
+    LockWatchAcquire(&lock,LockWatchKind::Scheduler);
     return flags;
 }
 
@@ -255,6 +257,7 @@ static inline void SchedLockRelease(SchedLock& lock, uint64_t savedFlags)
     SchedLockStatsReleasing(lock);
     const auto trace=LockTraceReleasing(lock);
     if(lock.ownerObserved && g_readyOwner.Owner())g_readyOwner.Releasing(SmpCurrentCpuIndex(),__atomic_load_n(&lock.serving,__ATOMIC_RELAXED));
+    LockWatchRelease(&lock);
     __atomic_fetch_add(&lock.serving, 1, __ATOMIC_RELEASE);
     LockTraceReleased(trace);
     if (savedFlags & 0x200)
@@ -277,6 +280,7 @@ static inline void SchedLockReleaseRaw(SchedLock& lock)
     SchedLockStatsReleasing(lock);
     const auto trace=LockTraceReleasing(lock);
     if(lock.ownerObserved && g_readyOwner.Owner())g_readyOwner.Releasing(SmpCurrentCpuIndex(),__atomic_load_n(&lock.serving,__ATOMIC_RELAXED));
+    LockWatchRelease(&lock);
     __atomic_fetch_add(&lock.serving, 1, __ATOMIC_RELEASE);
     LockTraceReleased(trace);
 }
@@ -2289,7 +2293,11 @@ void SchedulerTimerTick(bool allowPreempt, const TimerWakeToken* timerProbe,bool
                     IrqAccountingIncrement(counts.staleTicketWaits);
                     SchedLockWaitForTicket(g_readyLock,ticket,"irq-accounting-try-wrap");
                 },TicketNoHook{},[&](uint32_t ticket){acquiredTicket=ticket;trace=LockTraceReserved(g_readyLock,ticket,"irq-accounting-try");});
-                if(acquired){g_readyOwner.Acquired(runtimeCpu,acquiredTicket);LockTraceAcquired(trace);}
+                if(acquired){
+                    g_readyOwner.Acquired(runtimeCpu,acquiredTicket);
+                    LockTraceAcquired(trace);
+                    LockWatchAcquire(&g_readyLock,LockWatchKind::Scheduler);
+                }
                 uint64_t afterFlags;__asm__ volatile("pushfq; pop %0" : "=r"(afterFlags) :: "memory");
                 if((afterFlags^runtimeFlags)&0x200)IrqAccountingIncrement(counts.ifErrors);
                 IrqAccountingIncrement(acquired?counts.successes:counts.deferred);

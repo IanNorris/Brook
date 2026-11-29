@@ -1,5 +1,8 @@
 #include "serial.h"
 #include "panic_serial.h"
+#ifdef __BROOK_KERNEL__
+#include "lock_watch.h"
+#endif
 
 namespace brook {
 
@@ -11,17 +14,9 @@ struct SerialSpinlock {
 };
 static SerialSpinlock g_serialLock = {0, 0};
 
-// Per-CPU saved flags (max 64 CPUs). Nesting not supported — serial lock
-// is never taken recursively.
-static uint64_t g_serialSavedFlags[64];
-
-static inline uint32_t SerialThisCpu()
-{
-    uint32_t id;
-    __asm__ volatile("mov $1, %%eax; cpuid; shr $24, %%ebx; mov %%ebx, %0"
-                     : "=r"(id) : : "eax","ebx","ecx","edx");
-    return id < 64 ? id : 0;
-}
+// Protected by the ticket: the owner reads its flags before advancing
+// serving. No dependence on a dense hardware APIC ID space.
+static uint64_t g_serialSavedFlags;
 
 static inline void SerialLockAcquire()
 {
@@ -31,8 +26,8 @@ static inline void SerialLockAcquire()
     // re-entry were possible, the inner call would advance `serving`
     // past the outer call's ticket and the outer's "serving == ticket"
     // wait would never succeed — a self-induced ticket-skip deadlock.
-    // SerialPrintf is short (~tens of microseconds at 115200 baud), so
-    // spinning with interrupts disabled is acceptable.
+    // After boot this lock serializes publication to the software tail;
+    // producers do not wait for the UART while they own it.
     uint64_t flags;
     __asm__ volatile("pushfq; pop %0; cli" : "=r"(flags) :: "memory");
 
@@ -41,12 +36,18 @@ static inline void SerialLockAcquire()
     while (__atomic_load_n(&g_serialLock.serving, __ATOMIC_ACQUIRE) != ticket)
         __asm__ volatile("pause" ::: "memory");
 
-    g_serialSavedFlags[SerialThisCpu()] = flags;
+    g_serialSavedFlags = flags;
+#ifdef __BROOK_KERNEL__
+    LockWatchAcquire(&g_serialLock,LockWatchKind::Serial);
+#endif
 }
 
 static inline void SerialLockRelease()
 {
-    uint64_t flags = g_serialSavedFlags[SerialThisCpu()];
+    uint64_t flags = g_serialSavedFlags;
+#ifdef __BROOK_KERNEL__
+    LockWatchRelease(&g_serialLock);
+#endif
     __atomic_fetch_add(&g_serialLock.serving, 1, __ATOMIC_RELEASE);
 
     // Restore interrupt flag after releasing the lock.
@@ -91,6 +92,61 @@ static constexpr uint32_t kSerialTailBytes = 65536;
 static char g_serialTail[kSerialTailBytes];
 static uint64_t g_serialTailHead;   // total bytes ever recorded
 
+#ifdef __BROOK_KERNEL__
+static bool g_serialDeferred;
+static uint64_t g_serialDrained;
+static bool g_serialPendingLf;
+void SerialDeferredEnable()
+{
+    SerialLockAcquire();
+    g_serialDrained = SerialTailTotal();
+    __atomic_store_n(&g_serialDeferred, true, __ATOMIC_RELEASE);
+    SerialLockRelease();
+}
+
+void SerialDeferredDrain()
+{
+    if (!__atomic_load_n(&g_serialDeferred, __ATOMIC_ACQUIRE) ||
+        __atomic_load_n(&g_panicInProgress, __ATOMIC_ACQUIRE) ||
+        g_serialDrained == SerialTailTotal()) return;
+    // Only the boot CPU drains after deferred mode begins. Read the UART
+    // outside the producer lock, including the FIFO capability port.
+    const uint8_t status = inb(COM1_LSR);
+    if (status == 0xff || !(status & 0x20)) return;
+    const unsigned width = (inb(COM1_FCR) & 0xc0) == 0xc0 ? 16 : 1;
+
+    // Timer IRQ: take an idle lock only and stage at most one FIFO. Producers
+    // can publish while the subsequent port writes run.
+    uint32_t serving = __atomic_load_n(&g_serialLock.serving, __ATOMIC_ACQUIRE);
+    uint32_t next = serving;
+    if (!__atomic_compare_exchange_n(&g_serialLock.next, &next, serving + 1,
+                                    false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return;
+    const uint64_t head = SerialTailTotal();
+    if (head - g_serialDrained > kSerialTailBytes) {
+        g_serialDrained = head - kSerialTailBytes;
+        g_serialPendingLf = false;
+    }
+    uint8_t bytes[16];
+    unsigned count = 0;
+    while (count < width && g_serialDrained != head) {
+        const char c = g_serialTail[g_serialDrained & (kSerialTailBytes - 1)];
+        if (c == '\n' && !g_serialPendingLf) {
+            bytes[count++] = '\r';
+            g_serialPendingLf = true;
+        } else {
+            bytes[count++] = static_cast<uint8_t>(c);
+            ++g_serialDrained;
+            g_serialPendingLf = false;
+        }
+    }
+    __atomic_fetch_add(&g_serialLock.serving, 1, __ATOMIC_RELEASE);
+    for (unsigned i = 0; i < count; ++i) {
+        if (__atomic_load_n(&g_panicInProgress, __ATOMIC_ACQUIRE)) return;
+        outb(COM1_DATA, bytes[i]);
+    }
+}
+#endif
+
 uint64_t SerialTailTotal()
 {
     return __atomic_load_n(&g_serialTailHead, __ATOMIC_ACQUIRE);
@@ -118,6 +174,9 @@ void SerialPutChar(char c)
 {
     if (__atomic_load_n(&g_panicInProgress,__ATOMIC_ACQUIRE)) return;
     g_serialTail[__atomic_fetch_add(&g_serialTailHead, 1, __ATOMIC_RELAXED) & (kSerialTailBytes - 1)] = c;
+#ifdef __BROOK_KERNEL__
+    if (__atomic_load_n(&g_serialDeferred, __ATOMIC_ACQUIRE)) return;
+#endif
     if (c == '\n') {
         // QEMU serial stdio expects CRLF
         while ((inb(COM1_LSR) & 0x20) == 0)

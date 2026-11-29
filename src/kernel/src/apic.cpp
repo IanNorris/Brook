@@ -470,6 +470,7 @@ extern "C" void LapicTimerHandlerInner(uint64_t interruptedRip, uint64_t interru
     const auto timerProbe=TimerWakeTimingBegin(interruptedRip,interruptedCs);
     LapicWrite(LapicReg::EOI, 0);
     brook::StallWatchTick(interruptedRip);
+    if (SmpCurrentCpuIndex() == 0) SerialDeferredDrain();
 
     // BRO-179: passive TLB-epoch flush. If the quarantine drainer has bumped the
     // epoch, this CPU does its full flush here (IF=1 safe point) and publishes,
@@ -1459,6 +1460,7 @@ static uint64_t TlbLockAcquireServicing(uint32_t myCpu)
         g_lockDiag[myCpu].line = __LINE__;
         __atomic_store_n(&g_lockDiag[myCpu].held, 1u, __ATOMIC_RELEASE);
     }
+    LockWatchAcquire(&g_tlbRequest.lock,LockWatchKind::IrqSpin);
     return flags;
 }
 
