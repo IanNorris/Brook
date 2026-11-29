@@ -14,6 +14,7 @@
 //   bridge hardware nv-gsp p5        M2: RM client/device/channel, NOP + semaphore (nv_gsp_m2.h)
 //   bridge hardware nv-gsp gpu stats [on|hw|off|reset]   nv-drm per-channel EXEC timing and
 //                                    occupancy estimate (nv_gpu_stats.h; off by default)
+//   bridge hardware nv-gsp gpu waits            syncobj waits by process, same switch and window
 // With GSP-RM up, a pre-reset quiesce hook runs the RM fini (UNLOADING_GUEST_DRIVER,
 // FWSEC-SB, booter_unload) before nv-disp's quiesce and the FLR, so WPR2 is cleared.
 //
@@ -726,6 +727,37 @@ void NvdGpuStatsVerb(const char* arg) {
     }
     o.raw("]");
     o.kd("omitted", omitted);
+    o.send();
+}
+// `nv-gsp gpu waits`: syncobj waits by process for the same window (nvgpustats::WaitRow).
+void NvdGpuWaitsVerb() {
+    static nvgpustats::Snapshot snap;   // verbs are serialised (g_busy)
+    nvgpustats::g_stats.SetHooks(&g_gpuStatsHooks);
+    nvgpustats::g_stats.Sample(&snap);
+    Out o;
+    o.raw("{\"nv_gsp\":\"gpu_waits\"");
+    o.ks("scope", "syncobj wait ioctls by process; completion is polled (1 ms poller or an ioctl's pump) and the waiter "
+                  "rechecks after each 1 ms sleep, so last_sleep_us bounds completion seen by the driver -> waiter");
+    o.kb("enabled", snap.enabled); o.kd("window_ms", snap.window_us / 1000); o.kd("unlisted", snap.wait_unlisted);
+    o.k("hist_upper_us"); o.raw("[");
+    for (uint32_t b = 0; b + 1 < nvgpustats::kHistBuckets; ++b) { if (b) o.raw(","); o.dec(nvgpustats::HistUpperUs(b)); }
+    o.raw("]");
+    o.k("processes"); o.raw("[");
+    bool first = true;
+    for (const auto& r : snap.wait) {
+        if (!r.used) continue;
+        o.raw(first ? "{" : ",{"); first = false;
+        o.kd("pid", r.pid); o.kd("waits", r.waits); o.kd("ok", r.ok); o.kd("timeouts", r.timeouts); o.kd("errors", r.errors);
+        o.kd("immediate", r.immediate); o.kd("no_fence", r.missing); o.kd("timeline", r.timeline);
+        o.kd("slept", r.slept); o.kd("sleeps", r.sleeps);
+        o.k("wait_us"); o.raw("{"); o.kd("avg", r.dur.Avg(r.waits)); o.kd("max", r.dur.max); o.raw("}");
+        o.k("longest_sleep_us"); o.raw("{"); o.kd("avg", r.longest_sleep.Avg(r.slept)); o.kd("max", r.longest_sleep.max); o.raw("}");
+        o.k("last_sleep_us"); o.raw("{"); o.kd("avg", r.last_sleep.Avg(r.slept)); o.kd("max", r.last_sleep.max); o.raw("}");
+        o.k("hist"); o.raw("[");
+        for (uint32_t b = 0; b < nvgpustats::kHistBuckets; ++b) { if (b) o.raw(","); o.dec(r.hist[b]); }
+        o.raw("]}");
+    }
+    o.raw("]");
     o.send();
 }
 bool FiniReady(Out* o) {
@@ -3319,6 +3351,7 @@ bool NvGspHandle(const char* command) {
     else if (!strcmp(verb, "vm shadow")) NvdPtShadowVerb("");
     else if (!strncmp(verb, "vm shadow ", 10)) NvdPtShadowVerb(verb + 10);
     else if (!strcmp(verb, "gpu stats")) NvdGpuStatsVerb("");
+    else if (!strcmp(verb, "gpu waits")) NvdGpuWaitsVerb();
     else if (!strncmp(verb, "gpu stats ", 10)) NvdGpuStatsVerb(verb + 10);
     else if (!strcmp(verb, "vm heap")) NvdHeapStats(0);
     else if (!strncmp(verb, "vm heap ", 8)) {

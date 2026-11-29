@@ -80,7 +80,23 @@ struct ChanStats {
     uint64_t active_us = 0;
     uint64_t active_since = 0;          // valid while in_flight
 };
+// Syncobj waits (binary and timeline) by process: how long the caller was in the ioctl, how
+// it ended, and how long its 1 ms sleeps really took. The waiter rechecks its fences after
+// every sleep, so last_sleep bounds "the driver completed the fence -> the waiter saw it".
+constexpr uint32_t kWaitRows = 8;
+struct WaitRow {
+    uint32_t pid = 0; bool used = false;
+    uint64_t waits = 0, ok = 0, timeouts = 0, errors = 0;
+    uint64_t immediate = 0;             // returned without sleeping
+    uint64_t missing = 0;               // ended with a syncobj that had no fence (never submitted)
+    uint64_t timeline = 0;              // of waits: SYNCOBJ_TIMELINE_WAIT (the rest are SYNCOBJ_WAIT)
+    uint64_t slept = 0, sleeps = 0;     // waits that slept, and their sleeps in total
+    Interval dur, longest_sleep, last_sleep;   // microseconds; the sleep intervals over `slept`
+    uint64_t hist[kHistBuckets] = {};   // of dur
+};
 struct Snapshot {
+    WaitRow wait[kWaitRows]; uint64_t wait_unlisted = 0;   // waits from processes beyond kWaitRows
+
     bool enabled = false;
     uint64_t window_us = 0, any_active_us = 0, contended_us = 0;
     uint32_t active_chans = 0;
@@ -163,8 +179,29 @@ public:
         if (c.in_flight && !--c.in_flight) EndActive(c, t);
     }
 
+    // A syncobj wait ioctl returned. rc: 0 signalled, kETIME (-62) timed out, anything else an error.
+    void WaitDone(uint32_t pid, bool timeline, uint64_t start_us, uint32_t sleeps, uint64_t longest_us,
+                  uint64_t last_us, int64_t rc, bool missing) {
+        if (!start_us) return;
+        Guard g(*this);
+        if (!on_ || start_us < epoch_us_) return;
+        WaitRow* row = nullptr;
+        for (auto& r : waits_) if (r.used && r.pid == pid) { row = &r; break; }
+        if (!row) for (auto& r : waits_) if (!r.used) { row = &r; r = WaitRow{}; r.used = true; r.pid = pid; break; }
+        if (!row) { ++wait_unlisted_; return; }
+        const uint64_t d = Span(start_us, Now(g.h));
+        ++row->waits; row->dur.Add(d); ++row->hist[HistBucket(d)];
+        if (rc == 0) ++row->ok; else if (rc == -62) ++row->timeouts; else ++row->errors;
+        if (timeline) ++row->timeline;
+        if (missing) ++row->missing;
+        if (!sleeps) ++row->immediate;
+        else { ++row->slept; row->sleeps += sleeps; row->longest_sleep.Add(longest_us); row->last_sleep.Add(last_us); }
+    }
+
     void Sample(Snapshot* out) {
         Guard g(*this);
+        for (uint32_t i = 0; i < kWaitRows; ++i) out->wait[i] = waits_[i];
+        out->wait_unlisted = wait_unlisted_;
         const uint64_t t = on_ ? Now(g.h) : stop_us_;
         out->enabled = on_;
         out->window_us = Span(start_us_, t);
@@ -199,6 +236,8 @@ private:
             if (!flight) { n.in_flight = c.in_flight; n.active_since = c.active_since; }
             c = n;
         }
+        for (auto& r : waits_) r = WaitRow{};
+        wait_unlisted_ = 0;
         if (flight) active_ = 0;
         any_us_ = contended_us_ = 0;
     }
@@ -210,8 +249,26 @@ private:
     uint64_t start_us_ = 0, stop_us_ = 0;
     uint64_t any_us_ = 0, any_since_ = 0, contended_us_ = 0, contended_since_ = 0;
     ChanStats ch_[kMaxChans];
+    WaitRow waits_[kWaitRows]; uint64_t wait_unlisted_ = 0;
 };
 
 inline Stats g_stats;   // one GPU
+
+// On the waiter's stack, around a syncobj wait loop. Does nothing while the statistics are off.
+struct WaitProbe {
+    uint64_t start = 0, sleep_begin = 0, longest = 0, last = 0; uint32_t sleeps = 0;
+    WaitProbe() { if (g_stats.Enabled()) start = g_stats.Queued(); }
+    void BeforeSleep() { if (start) sleep_begin = g_stats.Queued(); }
+    void AfterSleep() {
+        if (!start) return;
+        const uint64_t now = g_stats.Queued();
+        last = now > sleep_begin ? now - sleep_begin : 0;
+        if (last > longest) longest = last;
+        ++sleeps;
+    }
+    void Done(uint32_t pid, bool timeline, int64_t rc, bool missing) {
+        if (start) g_stats.WaitDone(pid, timeline, start, sleeps, longest, last, rc, missing);
+    }
+};
 
 }  // namespace brook::nvgpustats

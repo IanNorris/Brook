@@ -204,6 +204,35 @@ static void TestHwFence() {
     assert(h.samples == 1 && h.gpu.sum == 500 && h.notice.sum == 100);
 }
 
+// Syncobj waits are kept by process: outcome, duration and the real length of the 1 ms sleeps.
+static Snapshot WaitSample() { static Snapshot s; g_stats.Sample(&s); return s; }
+static void TestWaits() {
+    g_stats.SetHooks(&kHooks);
+    g_now = 900000; g_stats.SetEnabled(false); g_stats.SetEnabled(true);
+    {   WaitProbe p; g_now += 150000; p.BeforeSleep(); g_now += 1000; p.AfterSleep();
+        p.BeforeSleep(); g_now += 40000; p.AfterSleep(); p.BeforeSleep(); g_now += 1200; p.AfterSleep();
+        p.Done(42, false, 0, false); }
+    {   WaitProbe p; p.Done(42, true, 0, false); }                    // already signalled
+    {   WaitProbe p; g_now += 5000; p.BeforeSleep(); g_now += 1000; p.AfterSleep(); p.Done(42, false, -62, true); }
+    {   WaitProbe p; p.Done(7, false, -22, true); }
+    Snapshot s = WaitSample();
+    const WaitRow* a = nullptr; const WaitRow* b = nullptr;
+    for (const auto& r : s.wait) { if (r.used && r.pid == 42) a = &r; if (r.used && r.pid == 7) b = &r; }
+    assert(a && b);
+    assert(a->waits == 3 && a->ok == 2 && a->timeouts == 1 && a->errors == 0 && a->immediate == 1 && a->missing == 1 && a->timeline == 1);
+    assert(a->slept == 2 && a->sleeps == 4 && a->longest_sleep.max == 40000 && a->last_sleep.sum == 1200 + 1000);
+    assert(a->dur.max == 192200 && a->hist[kHistBuckets - 1] == 1 && a->hist[0] == 1);
+    assert(b->waits == 1 && b->errors == 1 && b->missing == 1);
+    for (uint32_t pid = 100; pid < 100 + kWaitRows; ++pid) { WaitProbe p; p.Done(pid, false, 0, false); }
+    assert(WaitSample().wait_unlisted == 2);                              // two rows were already taken
+    g_stats.Reset(); s = WaitSample();
+    for (const auto& r : s.wait) assert(!r.used);
+    assert(s.wait_unlisted == 0);
+    g_stats.SetEnabled(false);
+    {   WaitProbe p; assert(p.start == 0); p.BeforeSleep(); p.AfterSleep(); p.Done(1, false, 0, false); }
+    for (const auto& r : WaitSample().wait) assert(!r.used);
+}
+
 int main() {
     TestBuckets();
     S.SetHooks(&kHooks);
@@ -215,6 +244,7 @@ int main() {
     TestSwitch();
     TestIdentity();
     TestHwFence();
+    TestWaits();
     std::printf("test_nv_gpu_stats: ok\n");
     return 0;
 }

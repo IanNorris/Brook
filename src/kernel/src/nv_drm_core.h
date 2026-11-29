@@ -312,6 +312,7 @@ inline int64_t SyncobjWait(File& f, const UserAccess& u, uint64_t arg) {
         if (!(s[i] = f.syncs.Get(h[i]))) { for (uint32_t j = 0; j < i; ++j) GpuSyncUnref(s[j]); return kEINVAL; }
     const bool all = w.flags & DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL, submit = w.flags & DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT;
     int64_t rc = 0;
+    nvgpustats::WaitProbe probe; bool unsubmitted = false;
     for (;;) {
         uint32_t done = 0, first = ~0u; bool missing = false, failed = false;
         for (uint32_t i = 0; i < w.count_handles; ++i) {
@@ -321,11 +322,16 @@ inline int64_t SyncobjWait(File& f, const UserAccess& u, uint64_t arg) {
             GpuFenceUnref(fe);
             if (st) { ++done; if (first == ~0u) first = i; if (st == 2) failed = true; }
         }
+        unsubmitted = missing;
         if (missing && !submit) { rc = kEINVAL; break; }
         if ((all && done == w.count_handles) || (!all && done)) { w.first_signaled = first; rc = failed ? -5 : 0; break; }
         if (u.now_ns(u.ctx) >= uint64_t(w.timeout_nsec < 0 ? 0 : w.timeout_nsec)) { rc = kETIME; break; }
-        if (!u.sleep_tick(u.ctx)) { rc = -4; break; }   // -EINTR
+        probe.BeforeSleep();
+        const bool awake = u.sleep_tick(u.ctx);
+        probe.AfterSleep();
+        if (!awake) { rc = -4; break; }   // -EINTR
     }
+    probe.Done(f.memory_owner ? f.memory_owner->pid : 0, false, rc, unsubmitted);
     for (uint32_t i = 0; i < w.count_handles; ++i) GpuSyncUnref(s[i]);
     if (rc == 0 && !u.write(u.ctx, arg, &w, sizeof(w))) return kEFAULT;
     return rc;
@@ -384,6 +390,7 @@ inline int64_t TimelineWait(File& f, const UserAccess& u, uint64_t arg) {
     const bool all = w.flags & DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL, submit = w.flags & DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT,
                avail = w.flags & DRM_SYNCOBJ_WAIT_FLAGS_WAIT_AVAILABLE;
     int64_t rc = 0;
+    nvgpustats::WaitProbe probe; bool unsubmitted = false;
     for (;;) {
         uint32_t done = 0, first = ~0u; bool missing = false, failed = false;
         for (uint32_t i = 0; i < w.count_handles; ++i) {
@@ -393,11 +400,16 @@ inline int64_t TimelineWait(File& f, const UserAccess& u, uint64_t arg) {
             GpuFenceUnref(fe);
             if (st) { ++done; if (first == ~0u) first = i; if (st == 2) failed = true; }
         }
+        unsubmitted = missing;
         if (missing && !submit && !avail) { rc = kEINVAL; break; }
         if ((all && done == w.count_handles) || (!all && done)) { w.first_signaled = first; rc = failed ? -5 : 0; break; }
         if (u.now_ns(u.ctx) >= uint64_t(w.timeout_nsec < 0 ? 0 : w.timeout_nsec)) { rc = kETIME; break; }
-        if (!u.sleep_tick(u.ctx)) { rc = -4; break; }
+        probe.BeforeSleep();
+        const bool awake = u.sleep_tick(u.ctx);
+        probe.AfterSleep();
+        if (!awake) { rc = -4; break; }
     }
+    probe.Done(f.memory_owner ? f.memory_owner->pid : 0, true, rc, unsubmitted);
     for (uint32_t i = 0; i < w.count_handles; ++i) GpuSyncUnref(s[i]);
     if (rc == 0 && !u.write(u.ctx, arg, &w, sizeof(w))) return kEFAULT;
     return rc;
