@@ -61,5 +61,19 @@ int main()
         assert(queue.Publish(ostp));
     }
     assert(!queue.Publish(SystemNotice{100, SystemNoticeSeverity::Critical, {}, nullptr}));
+    SystemNoticeQueue stack;
+    ostp.key = 1;
+    const auto older = stack.Publish(ostp, 100);
+    critical.timeoutMs = 50;
+    const auto newer = stack.Publish(critical, 110);
+    assert(stack.Current()->id == newer);
+    assert(stack.Next(stack.Current(), true)->id == older);
+    assert(!stack.Expire(159) && stack.Expire(160));
+    assert(stack.Current()->id == older);
+    assert(stack.Next(nullptr, false)->id == newer);
+    assert(stack.Next(nullptr, false)->result == -4);
+    const auto lower = ChromeNoticeStackRect(style, 3840, 2100, 0, rect.y + rect.h);
+    assert(lower.x == rect.x && lower.y == rect.y + rect.h + int(style.M(8)));
+    assert(!ChromeNoticeStackRect(style, 3840, 200, 0, rect.y + rect.h).w);
     puts("SYSTEM_NOTIFICATION_PASS primary-right placement, dedupe, action round-trip, retained history");
 }

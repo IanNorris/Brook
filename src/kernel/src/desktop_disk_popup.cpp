@@ -1,4 +1,5 @@
 #include "desktop_disk_popup.h"
+#include "system_notification.h"
 #include "apic.h"
 #include "memory/heap.h"
 #include "process.h"
@@ -20,7 +21,7 @@ struct Volume {
 
 static bool g_started;
 static bool g_visible;
-static bool g_wakeQueued;
+static bool g_wakeQueued, g_checkSpace;
 static uint32_t g_request;
 static KSemaphore g_open;
 static SpinLock g_snapshotLock;
@@ -116,14 +117,42 @@ void Measure(uint32_t request)
     Publish(volumes, count);
 }
 
+void CheckSystemSpace()
+{
+    static constexpr SystemNotice warning{0x4449534bu,SystemNoticeSeverity::Warning,
+        {0,0,"Brook","Low disk space","Free space on the system volume",{}},nullptr};
+    VfsSpace space{};
+    bool measured = false;
+    bool low = false;
+    const char* paths[] = {"/nix/store", "/data/home"};
+    for (const char* path : paths) {
+        auto* node = VfsOpen(path, VFS_O_METADATA);
+        if (!node) continue;
+        const bool valid = !VfsMountReadOnly(node) && VfsSpaceInfo(node, &space) == 0 && space.type == 0xef53;
+        VfsRelease(node);
+        if (!valid || !space.blocks || !space.blockSize) continue;
+        measured = true;
+        const auto oneGiB = (uint64_t{1} << 30) / space.blockSize;
+        low |= space.availableBlocks < oneGiB && space.availableBlocks < space.blocks / 10;
+    }
+    if (!measured) return;
+    // A local dismiss stays dismissed until the condition changes.
+    static bool previousLow;
+    if (low && !previousLow) SystemNoticePublish(warning);
+    if (!low && previousLow) SystemNoticeResolve(warning.key);
+    previousLow = low;
+}
+
 void Worker(void*)
 {
     uint32_t served = 0;
     uint64_t last = 0;
     for (;;) {
-        while (!Visible()) {
+        if (__atomic_exchange_n(&g_checkSpace, false, __ATOMIC_ACQ_REL)) CheckSystemSpace();
+        if (!Visible()) {
             KSemaphoreWait(&g_open);
             __atomic_store_n(&g_wakeQueued, false, __ATOMIC_RELEASE);
+            continue;
         }
         const auto request = __atomic_load_n(&g_request, __ATOMIC_ACQUIRE);
         const auto now = ApicTickCount();
@@ -143,6 +172,14 @@ void DesktopDiskWorkerStart()
     Process* worker = KernelThreadCreate("disk-volumes", Worker, nullptr, 3);
     if (worker) SchedulerAddProcess(worker);
     else __atomic_store_n(&g_started, false, __ATOMIC_RELEASE);
+}
+
+void DesktopDiskPollSpace(uint64_t now)
+{
+    static uint64_t next = 0;
+    if (now < next) return;
+    next = now + 30000;
+    if (!__atomic_exchange_n(&g_checkSpace, true, __ATOMIC_ACQ_REL)) KSemaphoreSignal(&g_open);
 }
 
 void DesktopDiskSetVisible(bool visible)

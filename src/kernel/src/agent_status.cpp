@@ -1,4 +1,5 @@
 #include "agent_status.h"
+#include "system_notification.h"
 #include "apic.h"
 #include "compositor.h"
 #include "spinlock.h"
@@ -44,6 +45,10 @@ int AgentStatusApply(const AgentStatusCommand& command, AgentStatusView* view, A
     SpinLockRelease(&lock);
     Changed(changed);
     Audit(posted, command.id);
+#ifndef BROOK_HOST_TEST
+    if (posted.id) SystemNoticePublish({0x41474348u,SystemNoticeSeverity::Info,
+        {0,0,"Brook","Message from the agent","Open the agent panel to read it",{}},nullptr,6000});
+#endif
     if (!result && changed && command.op == AgentOp::Ack)
         KPrintf("AGENT_PAUSE_ACK run=%s pause_id=%u\n", command.id, command.number);
     return result;

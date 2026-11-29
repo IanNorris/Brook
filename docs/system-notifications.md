@@ -1,11 +1,70 @@
-# System notifications
+# Clearwater notifications
 
-Kernel producers call `SystemNoticePublish` with a stable condition key, severity, text and up to three labelled actions. `SystemNoticeResolve` withdraws a pending condition when the producer observes recovery. The producer owns what an action does. Callbacks run outside the notice lock on the shell input path and should hand long-lived work to the owning service. The restart action delegates to the existing shutdown coordinator.
+Application and system notices share the top-right stack on the primary
+display. Each stack shows up to three cards, with room limited by the output
+height. Critical notices take priority. System notices take precedence over
+application notices at the same severity. A modal restart prompt retains
+its own confirmation UI.
 
-Host-root service processes can publish through the Clearwater shell syscall `0xB24`, operation `SystemNoticePost`, with exchange zero and a `ShellSystemNotice` payload. Use a nonzero key below bit 31 and an appropriate severity, zero the incoming notice ID, and pass the exact payload size. A positive return is the notification ID. Query it using `SystemNoticeQuery` with that ID as exchange and a `ShellSystemNoticeResult` output. The result is pending, closed, producer-resolved or a zero-based action index. A completed or displaced ID eventually leaves the bounded history. Service actions do not run commands by themselves. App D-Bus notifications still use the session worker and its app action routing.
+The list icon beside the clock opens **Notifications**. The panel keeps
+recent notices after dismissal, expiration, or action. Scroll to see older
+entries. System history belongs to the kernel and survives a Clearwater
+restart. Application history belongs to the D-Bus session worker. The history
+is bounded and starts fresh across guest boots.
 
-Clearwater draws both kinds through the same toast surface on the primary output. The position and button hit geometry use the same layout helpers. A short severity stripe distinguishes warning and critical notices. A system notice stays queued until a button or close action, or until the producer resolves its condition. A duplicate pending notice with unchanged content returns the existing ID. Updated content receives a new ID, invalidating actions on the old revision. Critical notices take precedence over warnings and informational notices. Temporary UI occlusion delays display without dropping the record.
+## Application API
 
-The kernel owns the system queue, so it survives Clearwater restarts. The Kernel Console command `notifications` shows the bounded current-boot history, including the chosen action. Reboot starts a new history. Producers should republish still-active conditions after startup when appropriate.
+Clearwater owns `org.freedesktop.Notifications` on the session bus. Apps can
+use Notify, CloseNotification, GetCapabilities and GetServerInformation.
+Clearwater accepts the urgency hint and supports replacement and action
+signals. It renders notification text as plain text. The standard sender
+identity scopes replacements and the action route. A replacement keeps its
+D-Bus ID and receives a fresh presentation revision, so a queued click on an
+older card is discarded. [Desktop Notifications Specification](https://specifications.freedesktop.org/notification/latest/)
 
-Dell OSTP's deferred notice uses this path. **Restart now** uses the checked shutdown coordinator. **Later** records the action and leaves the existing restart-pending taskbar entry available. Automatic first-boot handling retains the quirk's own policy. Interactive restart countdowns retain their separate confirmation flow.
+A Flatpak with an existing permission for this bus name can use the same API
+through its D-Bus proxy. The Notification portal for apps that use only
+`org.freedesktop.portal.Desktop` is a separate integration.
+
+## System API
+
+Kernel components call `SystemNoticePublish` with a stable condition key,
+severity, text, up to three labelled actions, and an optional timeout in
+milliseconds. Zero keeps the notice until an action or producer resolution.
+`SystemNoticeResolve` withdraws a pending condition when the producer observes
+recovery. A duplicate pending notification with unchanged content retains its
+ID and expiry. Updated content gets a new ID. Callbacks execute outside the
+queue lock and should pass long work to the existing service.
+
+Host-root services can post through Clearwater shell syscall `0xB24`,
+operation `SystemNoticePost`, with exchange zero and `ShellSystemNotice` as
+the payload. Provide a nonzero key below bit 31, a severity, a zero incoming
+notice ID and the exact payload size. A positive return is the notification
+ID. Query it using `SystemNoticeQuery`, with the ID as exchange and
+`ShellSystemNoticeResult` as output. Results include pending, dismissed,
+producer-resolved, expired, and a zero-based action index. The kernel console
+command `notifications` lists the retained system history.
+
+A checked update restart uses **Restart now** and **Later**. Signed profile
+updates announce successful activation or rollback after publication. The
+Glass supervisor uses a restricted notice event for permanent fallback. A
+background storage check posts a low-space condition on writable ext2. Agent
+messages post a generic reminder to open the panel.
+
+The existing Dell OSTP producer at `a8ac0365` uses the same warning API and
+checked restart coordinator. Its **Later** action leaves the restart taskbar
+entry available. The same layout sends this notice to the primary display.
+
+## Build and verify
+
+Rebuild the matching Clearwater shell with the kernel. Shell wire version 18
+carries the stack and history snapshots. Rebuild the Glass supervisor and the
+stage-profile helper for their producer hooks. A guest with the version 17
+shell needs the matching version 18 shell before it can render the new UI.
+
+In a disposable guest, post a root system notice and two application notices
+through D-Bus. Check their order and placement, choose **Later** and query the
+system result, then let the application notices expire and open the tray
+history. On Dell, use the same check with the OSTP deferred notice and the
+matching shell. Cancel any checked restart that was requested for an action
+test.

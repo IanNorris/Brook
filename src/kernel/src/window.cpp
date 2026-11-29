@@ -3299,6 +3299,7 @@ bool WmCaptureShellModel(const WmShellSurface& placed, uint32_t screenW, uint32_
     case WmShellSurfaceKind::AppTrayMenu:
     case WmShellSurfaceKind::AppTrayTooltip:
     case WmShellSurfaceKind::Notification:
+    case WmShellSurfaceKind::NotificationHistory:
         WmCaptureAppTray(s, screenW, screenH, mx, my, model);
         break;
     }
@@ -4038,6 +4039,7 @@ BrookDesktopSurface WmShellSurfaceRecord(const WmShellSurface& surface,uint64_t 
     case WmShellSurfaceKind::Dock: kind=BROOK_DESKTOP_SURFACE_DOCK;break;
     case WmShellSurfaceKind::AppTrayMenu: kind=BROOK_DESKTOP_SURFACE_TRAY_FLYOUT;break;
     case WmShellSurfaceKind::AppTrayTooltip: kind=BROOK_DESKTOP_SURFACE_TOOLTIP;break;
+    case WmShellSurfaceKind::NotificationHistory:
     case WmShellSurfaceKind::Notification: kind=BROOK_DESKTOP_SURFACE_BOOT_SUMMARY;break;
     }
     return ChromeShellSurfaceRecord(kind,{surface.x,surface.y,int(surface.w),int(surface.h)},surface.material,key,

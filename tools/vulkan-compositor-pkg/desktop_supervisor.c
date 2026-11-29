@@ -1,4 +1,4 @@
-#define _POSIX_C_SOURCE 200809L
+#define _GNU_SOURCE
 #include <errno.h>
 #include <signal.h>
 #include <stdio.h>
@@ -10,6 +10,16 @@
 #include <unistd.h>
 #include "desktop_supervisor_restart.h"
 #include "gpu_window_source_abi.h"
+#if __has_include("brook_notification.h")
+#include "brook_notification.h"
+#else
+#include "../../src/shared/brook_notification.h"
+#endif
+
+static void notice_glass_fallback(void) {
+    (void)syscall(BROOK_SYS_CLEARWATER_SHELL, (long)BROOK_SHELL_NOTICE_EVENT,
+                  (long)BROOK_NOTICE_GLASS_FALLBACK, 0L, 0L, 0L, 0L);
+}
 
 static volatile sig_atomic_t stopping=0;
 static void stop(int signalNumber){
@@ -47,6 +57,7 @@ int main(int argc,char **argv){
     if(nvIcd){
         if(access(nvIcd,R_OK)!=0){
             fprintf(stderr,"DESKTOP_SUPERVISOR_NV_FALLBACK ICD unavailable: %s\n",nvIcd);
+            notice_glass_fallback();
             return 0;
         }
         if(setenv("VK_DRIVER_FILES",nvIcd,1) || setenv("BROOK_RENDER_NV_GLASS","1",1) ||
@@ -137,6 +148,7 @@ int main(int argc,char **argv){
         if(nvIcd && pid>0 && WIFEXITED(status) && WEXITSTATUS(status)==DESKTOP_NV_UNSUPPORTED){
             // Renderer rejected a permanent configuration, including dual-head.
             fprintf(stderr,"DESKTOP_SUPERVISOR_NV_FALLBACK renderer declined this configuration\n");
+            notice_glass_fallback();
             return 0;
         }
         const bool finished_ok=monotonic_ns(&finished_ns);

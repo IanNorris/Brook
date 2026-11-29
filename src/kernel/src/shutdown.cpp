@@ -1,4 +1,5 @@
 #include "shutdown.h"
+#include "system_notification.h"
 #include "hda_observe.h"
 #include "window.h"
 #include "debug_jobs.h"
@@ -687,7 +688,14 @@ ShutdownRestartStatus ShutdownRestartPromptStatus(const char* requestId) {
 void ShutdownRestartPending(RestartReason reason) {
     SpinLockAcquire(&lock);
     if (restartPending!=RestartReason::BootUpdate) restartPending=reason;
+    const auto pending = restartPending;
     SpinLockRelease(&lock);
+    if (pending == RestartReason::BootUpdate || pending == RestartReason::SoftwareUpdate) {
+        SystemNotice notice{0x52535441u, SystemNoticeSeverity::Warning,
+            {0,2,"Brook","Restart needed","Restart to finish installing the update",{"Restart now","Later"}},
+            [](uint32_t action){if (!action) ShutdownRestartPendingNow();}};
+        SystemNoticePublish(notice);
+    }
     CompositorMarkDirty();CompositorWake();
 }
 void ShutdownRestartPendingNow() {

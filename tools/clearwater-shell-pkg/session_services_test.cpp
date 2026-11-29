@@ -330,9 +330,16 @@ uint32_t Notify(int timeout, uint32_t replace = 0)
     dbus_message_unref(reply);
     return id;
 }
-void Action(TrayInputKind kind, uint32_t owner, int32_t n = 0)
+void Action(TrayInputKind kind, uint32_t owner, int32_t n = 0, uint32_t noticeRevision = 0)
 {
-    const TrayInput event{kind, owner, n, 50, 60};
+    int32_t x=50;
+    if (kind == TrayInputKind::CloseNotice || kind == TrayInputKind::NoticeAction) {
+        x = int32_t(noticeRevision);
+        if (!x) for (uint32_t i = 0; i < state.noticeCount; ++i)
+            if (state.notices[i].content.id == owner) x = int32_t(state.notices[i].revision);
+        assert(x);
+    }
+    const TrayInput event{kind, owner, n, x, 60};
     assert(write(inputFd, &event, sizeof(event)) == sizeof(event));
 }
 }
@@ -578,16 +585,26 @@ int main()
     dbus_connection_close(second);
     dbus_connection_unref(second);
 
-    const uint32_t note = Notify(2000);
-    assert(Notify(2000, note) == note);
-    Wait([] { return state.notice.id && state.notice.actionCount == 1; });
-    assert(state.notice.id == note);
+    const uint32_t note = Notify(0);
+    Wait([&] { return state.noticeCount == 1 && state.notices[0].content.id == note; });
+    const auto stale = state.notices[0].revision;
+    assert(Notify(0, note) == note);
+    const uint32_t also = Notify(0);
+    Wait([&] { return state.noticeCount == 2 && state.notices[0].revision != stale; });
+    assert(state.notices[1].content.id == also);
+    Action(TrayInputKind::CloseNotice, note, 0, stale);
+    Action(TrayInputKind::CloseNotice, also);
+    Wait([&] { return state.noticeCount == 1 && state.notice.id == note; });
     Action(TrayInputKind::NoticeAction, note);
     Wait([] { return actionInvoked && closed && !state.notice.id; });
+    assert(state.historyCount >= 2);
+    assert(state.history[0].state == NoticeHistoryState::Dismissed);
+    assert(state.history[1].state == NoticeHistoryState::Acted);
     closed = false;
     Notify(300);
     Wait([] { return state.notice.id != 0; });
     Wait([] { return closed && !state.notice.id; });
+    assert(state.history[0].state == NoticeHistoryState::Expired);
     closed = false;
     const uint32_t explicitClose = Notify(0);
     Wait([] { return state.notice.id != 0; });

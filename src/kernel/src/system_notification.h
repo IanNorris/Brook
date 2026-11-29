@@ -9,12 +9,17 @@ struct SystemNotice {
     ChromeNotice content;
     // Runs after the queue lock is released. The argument is the action index.
     void (*action)(uint32_t);
+    uint32_t timeoutMs = 0;
 };
 
 uint32_t SystemNoticePublish(const SystemNotice&);
 bool SystemNoticeResolve(uint32_t key);
 bool SystemNoticeResult(uint32_t id, int32_t& result);
 bool SystemNoticeCurrent(ChromeNotice&, SystemNoticeSeverity&);
+uint32_t SystemNoticeStack(ChromeNoticeCard*, uint32_t capacity);
+uint32_t SystemNoticeHistory(ChromeNoticeHistoryItem*, uint32_t capacity);
+bool SystemNoticeHasHistory();
+void SystemNoticeTick(uint64_t now);
 bool SystemNoticeDispatch(uint32_t id, int32_t action);
 void SystemNoticePrintHistory();
 
@@ -23,7 +28,8 @@ inline constexpr bool SystemNoticeId(uint32_t id) { return (id & 0x80000000u) !=
 struct SystemNoticeEntry {
     SystemNotice notice;
     uint32_t id;
-    int32_t result; // -2: pending, -1: closed, -3: resolved by producer
+    int32_t result; // -2 pending, -1 dismissed, -3 resolved, -4 expired
+    uint64_t posted, deadline;
 };
 
 // Used under the notification lock. Keep completed records until room is
@@ -33,7 +39,7 @@ public:
     static constexpr uint32_t Capacity = 16;
     static constexpr int32_t Pending = -2;
 
-    uint32_t Publish(const SystemNotice& notice)
+    uint32_t Publish(const SystemNotice& notice, uint64_t now = 0)
     {
         if (!notice.key || notice.content.actionCount > NoticeActionLimit) return 0;
         uint32_t slot = Capacity;
@@ -51,19 +57,37 @@ public:
         sequence = (sequence + 1) & 0x7fffffffu;
         if (!sequence) sequence = 1;
         const uint32_t id = sequence | 0x80000000u;
-        entries[slot] = {notice, id, Pending};
+        entries[slot] = {notice, id, Pending, now, notice.timeoutMs ? now + notice.timeoutMs : 0};
         return id;
     }
 
-    const SystemNoticeEntry* Current() const
+    const SystemNoticeEntry* Current() const { return Next(nullptr, true); }
+
+    const SystemNoticeEntry* Next(const SystemNoticeEntry* after, bool live) const
     {
         const SystemNoticeEntry* best = nullptr;
-        for (const auto& e : entries) {
-            if (!e.id || e.result != Pending) continue;
-            if (!best || e.notice.severity > best->notice.severity ||
-                (e.notice.severity == best->notice.severity && Older(e.id, best->id))) best = &e;
+        const auto before = [&](const SystemNoticeEntry& a, const SystemNoticeEntry& b) {
+            if (!live) return Older(b.id, a.id); // newest first in history
+            return a.notice.severity != b.notice.severity ? a.notice.severity > b.notice.severity :
+                                                            Older(a.id, b.id);
+        };
+        for (const auto& entry : entries) {
+            if (!entry.id || (live && entry.result != Pending) || (after && !before(*after, entry)))
+                continue;
+            if (!best || before(entry, *best)) best = &entry;
         }
         return best;
+    }
+
+    bool Expire(uint64_t now)
+    {
+        bool expired = false;
+        for (auto& entry : entries) {
+            if (!entry.id || entry.result != Pending || !entry.deadline || now < entry.deadline) continue;
+            entry.result = -4;
+            expired = true;
+        }
+        return expired;
     }
 
     bool Act(uint32_t id, int32_t action, void (*&invoke)(uint32_t))
@@ -117,7 +141,7 @@ private:
 
     static bool Same(const SystemNotice& a, const SystemNotice& b)
     {
-        if (a.severity != b.severity || a.action != b.action ||
+        if (a.severity != b.severity || a.action != b.action || a.timeoutMs != b.timeoutMs ||
             a.content.actionCount != b.content.actionCount ||
             !Equal(a.content.app, b.content.app, sizeof(a.content.app)) ||
             !Equal(a.content.title, b.content.title, sizeof(a.content.title)) ||

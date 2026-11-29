@@ -161,6 +161,7 @@ static ChromeTrayState fixtureTray{};
 static TrayInput fixtureLastTrayInput{};
 static unsigned fixtureTrayEvents{};
 const ChromeTrayState& ShellServiceTrayState() { return fixtureTray; }
+bool SystemNoticeHasHistory() { return false; }
 void ShellServiceQueueTrayInput(const TrayInput& event) {
     CHECK(fixtureTray.itemCount);
     ++fixtureTrayEvents;

@@ -1,5 +1,6 @@
 #include "system_notification.h"
 #include "compositor.h"
+#include "apic.h"
 #include "kprintf.h"
 #include "spinlock.h"
 
@@ -7,6 +8,7 @@ namespace brook {
 namespace {
 SpinLock lock{};
 SystemNoticeQueue queue;
+bool hasHistory;
 
 void Changed()
 {
@@ -18,7 +20,8 @@ void Changed()
 uint32_t SystemNoticePublish(const SystemNotice& notice)
 {
     SpinLockAcquire(&lock);
-    const uint32_t id = queue.Publish(notice);
+    const uint32_t id = queue.Publish(notice, ApicTickCount());
+    if (id) __atomic_store_n(&hasHistory, true, __ATOMIC_RELEASE);
     SpinLockRelease(&lock);
     if (id) Changed();
     return id;
@@ -44,6 +47,51 @@ bool SystemNoticeCurrent(ChromeNotice& content, SystemNoticeSeverity& severity)
     }
     SpinLockRelease(&lock);
     return entry != nullptr;
+}
+
+bool SystemNoticeHasHistory()
+{
+    return __atomic_load_n(&hasHistory, __ATOMIC_ACQUIRE);
+}
+
+uint32_t SystemNoticeStack(ChromeNoticeCard* out, uint32_t capacity)
+{
+    SpinLockAcquire(&lock);
+    uint32_t count = 0;
+    for (auto* entry = queue.Next(nullptr, true); entry && count < capacity; entry = queue.Next(entry, true)) {
+        auto& card = out[count++];
+        card = {entry->notice.content, entry->notice.severity, entry->id};
+        card.content.id = entry->id;
+    }
+    SpinLockRelease(&lock);
+    return count;
+}
+
+uint32_t SystemNoticeHistory(ChromeNoticeHistoryItem* out, uint32_t capacity)
+{
+    SpinLockAcquire(&lock);
+    uint32_t count = 0;
+    for (auto* entry = queue.Next(nullptr, false); entry && count < capacity; entry = queue.Next(entry, false)) {
+        auto& item = out[count++];
+        __builtin_memcpy(item.app, entry->notice.content.app, sizeof(item.app)-1);
+        __builtin_memcpy(item.title, entry->notice.content.title, sizeof(item.title)-1);
+        item.app[sizeof(item.app)-1] = item.title[sizeof(item.title)-1] = 0;
+        item.tick = entry->posted;
+        item.state = entry->result == SystemNoticeQueue::Pending ? NoticeHistoryState::Pending :
+            entry->result == -4 ? NoticeHistoryState::Expired : entry->result == -3 ? NoticeHistoryState::Closed :
+            entry->result < 0 ? NoticeHistoryState::Dismissed : NoticeHistoryState::Acted;
+    }
+    SpinLockRelease(&lock);
+    return count;
+}
+
+void SystemNoticeTick(uint64_t now)
+{
+    if (!SystemNoticeHasHistory()) return;
+    SpinLockAcquire(&lock);
+    const bool expired = queue.Expire(now);
+    SpinLockRelease(&lock);
+    if (expired) Changed();
 }
 
 bool SystemNoticeResult(uint32_t id, int32_t& result)
@@ -73,7 +121,7 @@ void SystemNoticePrintHistory()
         SpinLockRelease(&lock);
         if (!e.id) continue;
         const char* result = e.result == SystemNoticeQueue::Pending ? "pending" :
-                             e.result == -3 ? "resolved" : e.result < 0 ? "dismissed" :
+                             e.result == -4 ? "expired" : e.result == -3 ? "resolved" : e.result < 0 ? "dismissed" :
                              e.notice.content.actions[e.result];
         KPrintf("notification %x severity=%u [%s] %s: %s\n", e.id,
                 unsigned(e.notice.severity), result, e.notice.content.app, e.notice.content.title);
