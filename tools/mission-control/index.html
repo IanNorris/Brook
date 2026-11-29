@@ -403,7 +403,7 @@
         <label class="chk"><input type="checkbox" id="drop-burn"> Burn after reading</label>
         <button type="submit" class="small" id="drop-send">Drop</button>
       </div>
-      <div class="hint muted" id="drop-hint">End-to-end encrypted for your paired devices only. The server keeps ciphertext in memory, never saved.</div>
+      <div class="hint muted" id="drop-hint">End-to-end encrypted to your chosen devices; the server only holds ciphertext, in memory, until it expires.</div>
     </form>
   </div>
 </section>
@@ -1244,7 +1244,7 @@
     }
     const list = [...drops.values()].sort((a, b) => String(b.created).localeCompare(String(a.created)));
     const intro = el('div', 'k', dropMyFp ? 'This device: ' + dropMyFp : '');
-    if (!list.length) { box.replaceChildren(intro, el('div', 'muted', 'No drops. Send a password or a link to your other devices; it is encrypted here, kept only in server memory and disappears when it expires.')); return; }
+    if (!list.length) { box.replaceChildren(intro, el('div', 'muted', 'No drops. Send a password or a link to your other devices; it is end-to-end encrypted to the devices you choose; the server only holds ciphertext, in memory, until it expires.')); return; }
     box.replaceChildren(intro, ...list.map((d) => {
       const c = el('div', 'drop'); c.dataset.drop = d.id;
       const head = el('div', 'd-head');

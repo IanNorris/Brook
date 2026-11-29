@@ -79,6 +79,8 @@ Without certificates the server stays on plain http (tests, first run).
 
 ## Drop (Ian-only, paired devices, end-to-end encrypted)
 
+End-to-end encrypted to your chosen devices; the server only holds ciphertext, in memory, until it expires.
+
 Each paired browser keeps a non-extractable ECDH P-256 key in IndexedDB and registers its public key (`POST /api/drops/key {pub}`;
 fingerprint shown in the device list as `drop_key`). To send, the browser encrypts for every recipient device (ephemeral ECDH, HKDF-SHA256,
 AES-256-GCM, AAD binds sender and recipient) and posts `POST /api/drops {to: "all"|<device>, ciphertexts: {<device>: {epk, iv, ct}}, ttl, burn}`.
