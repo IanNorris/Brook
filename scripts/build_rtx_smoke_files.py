@@ -90,7 +90,9 @@ ETC_ALLOWED = {*MARKERS, 'i219-attach', 'i219-reset', 'i219-poll', 'hardware-pay
                # opt-in nv-drm per-channel EXEC timing and occupancy (`nv-gsp gpu stats`)
                'nv-drm-gpu-stats',
                # the retained /etc/hosts seed container runtimes bind (make_initrd.sh)
-               'hosts'}
+               'hosts',
+               # trial: Glass waits this many ms after its render fence before presenting
+               'nv-glass-settle-ms'}
 # --tcp-markers: the experimental windowed TCP sender (docs/tcp-sender-pipeline-plan.md), the
 # set scripts/test_guard_repair_handoff_qemu.py exercises. The default sender is stop-and-wait
 # (one MSS per RTT: ~1.2 Mbit/s upload at a 10 ms RTT, 27 Nov desktop speed test).
@@ -371,6 +373,8 @@ def embed_nv_glass(args, initrd, rc):
     fat_write(initrd, 'ETC/nv-glass', b'1\n')
     if args.nv_glass_priority:
         fat_write(initrd, 'ETC/nv-glass-priority', b'1\n')
+    if getattr(args, 'nv_glass_settle_ms', 0):
+        fat_write(initrd, 'ETC/nv-glass-settle-ms', f'{args.nv_glass_settle_ms}\n'.encode())
     if args.nv_glass_source:
         fat_write(initrd, 'ETC/waylandd-nv-glass-source', b'1\n')
     if args.nv_glass_vram_source:
@@ -911,6 +915,9 @@ def parse_args(argv=None):
     p.add_argument('--nv-drm', action='store_true',
                    help='with --nv-gsp: /etc/nv-drm (M5: /dev/dri/renderD130, the nouveau uAPI subset for Mesa NVK, '
                         'published once GSP-RM is up)')
+    p.add_argument('--nv-glass-settle-ms', type=int, default=0, metavar='MS',
+                   help='with --nv-glass: /etc/nv-glass-settle-ms (trial: Glass waits MS ms, 1 to 200, after its '
+                        'render fence before presenting; also settable at run time in /tmp/brook-nv-glass-settle-ms)')
     p.add_argument('--nv-drm-gpu-stats', action='store_true',
                    help='with --nv-drm: /etc/nv-drm-gpu-stats (debug: per-channel EXEC timing and occupancy, '
                         'read with the `nv-gsp gpu stats` verb)')
@@ -939,6 +946,8 @@ def parse_args(argv=None):
         args.timezone = os.environ.get('BROOK_TIMEZONE') or profile_timezone
     if args.nv_drm_pages and not (args.nv_drm and args.nv_gsp and args.session == 'desktop'):
         p.error('--nv-drm-pages requires --session desktop --nv-gsp --nv-drm')
+    if args.nv_glass_settle_ms and not (args.nv_glass and 1 <= args.nv_glass_settle_ms <= 200):
+        p.error('--nv-glass-settle-ms requires --nv-glass and a value from 1 to 200')
     if args.nv_drm_gpu_stats and not (args.nv_drm and args.nv_gsp):
         p.error('--nv-drm-gpu-stats requires --nv-gsp --nv-drm')
     if args.nv_glass_modifiers and not args.nv_glass_source:

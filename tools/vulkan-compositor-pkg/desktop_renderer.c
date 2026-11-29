@@ -254,6 +254,29 @@ static void renderer_exit_for_restart(const char *cause,long detail){
 static unsigned g_scanoutImages;
 static const char *g_failStage="none";
 static const char kNvPresentStage[]="nv_present";
+/* Trial switch for the one-frame band seen when the GPU is slow (P8): wait
+ * this long after the render fence before presenting or reusing staging
+ * buffers. If the band goes away, the fence signalled before the submission
+ * finished. /etc/nv-glass-settle-ms or /tmp/brook-nv-glass-settle-ms hold the
+ * delay in milliseconds (1 to 200); the /tmp file is re-read every second so
+ * the delay can be changed on a running desktop. Off when neither exists. */
+static unsigned desktop_nv_settle_read(const char *path){
+    FILE *f=fopen(path,"r");unsigned ms=0;
+    if(!f)return 0;
+    if(fscanf(f,"%u",&ms)!=1 || ms>200)ms=0;
+    fclose(f);return ms;
+}
+static void desktop_nv_settle(void){
+    static uint64_t checked;static unsigned ms;static int announced=-1;
+    const uint64_t now=monotonic_ns();
+    if(!checked || now-checked>=1000000000ull){
+        checked=now?now:1;
+        ms=desktop_nv_settle_read("/tmp/brook-nv-glass-settle-ms");
+        if(!ms)ms=desktop_nv_settle_read("/etc/nv-glass-settle-ms");
+        if((int)ms!=announced){announced=(int)ms;fprintf(stderr,"DESKTOP_NV_GLASS_SETTLE ms=%u\n",ms);}
+    }
+    if(ms)usleep(ms*1000u);
+}
 #define DESKTOP_OVERLAY_ONLY_NS 250000000ull
 static uint64_t g_lastOverlayOnlyNs,g_overlayOnlySkips,g_overlayBandsKept;
 /* Per presented frame timeline (CLOCK_MONOTONIC us; on the Dell the same TSC
@@ -1740,6 +1763,7 @@ static int render_frame(int drm,struct RenderContext *ctx,uint32_t *visible,uint
             result=3; // recovered fence, no frame presented
             goto done;
         }
+        desktop_nv_settle();
         timing[4]=monotonic_ns();
         stage=kNvPresentStage;
         presentStartNs=timing[4];
