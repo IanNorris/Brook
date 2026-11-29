@@ -450,6 +450,59 @@ static Vnode* GenOverflowId()
     char* end=U64ToDec(text,UserIdOverflow);*end++='\n';*end=0;
     return MakeProcVnode(text,uint32_t(end-text));
 }
+static int ProcUserNsLimitRead(Vnode* node, void* buffer, uint64_t length, uint64_t* offset)
+{
+    const auto* opened = static_cast<ProcPriv*>(node->priv);
+    char text[16];
+    char* end = U64ToDec(text, ProcessUserNamespaceLimitRead(opened->userNamespace));
+    *end++ = '\n';
+    const uint64_t bytes = end - text;
+    if (*offset >= bytes) return 0;
+    if (length > bytes - *offset) length = bytes - *offset;
+    memcpy(buffer, text + *offset, length);
+    *offset += length;
+    return static_cast<int>(length);
+}
+static int ProcUserNsLimitWrite(Vnode* node, const void* data, uint64_t length, uint64_t* offset)
+{
+    if (*offset || !length || length > 16) return -22;
+    auto* opened = static_cast<ProcPriv*>(node->priv);
+    if (int error = ProcessUserNamespaceLimitWrite(opened->userNamespace, static_cast<const char*>(data), length))
+        return error;
+    *offset += length;
+    return static_cast<int>(length);
+}
+static int ProcUserNsLimitStat(Vnode* node, VnodeStat* stat)
+{
+    const int result = ProcFileStat(node, stat);
+    const auto* opened = static_cast<ProcPriv*>(node->priv);
+    stat->mode = opened->userNamespace ? 0100644 : 0100444;
+    stat->uid = opened->userNamespace ? opened->userNamespace->owner : 0;
+    return result;
+}
+static VnodeOps g_procUserNsLimitOps = {ProcFileOpen, ProcUserNsLimitRead, ProcUserNsLimitWrite,
+                                        nullptr, ProcFileClose, ProcUserNsLimitStat, nullptr};
+
+static Vnode* OpenProcUserNsLimit(int flags, int* error)
+{
+    auto* scope = ProcessUserNamespaceAcquire(ProcessCurrent());
+    if ((flags & (VFS_O_WRITE | VFS_O_READWRITE)) && !ProcessUserNamespaceLimitCanWrite(scope)) {
+        UserNamespaceRelease(scope);
+        *error = -13;
+        return nullptr;
+    }
+    auto* node = MakeProcVnode(nullptr, 0, false, &g_procUserNsLimitOps);
+    if (!node) {
+        UserNamespaceRelease(scope);
+        *error = -12;
+        return nullptr;
+    }
+    static_cast<ProcPriv*>(node->priv)->userNamespace = scope;
+    return node;
+}
+
+// Read-only reporting of Brook's fixed unmapped-ID policy. These values are
+// shared with credential conversion, not mutable sysctl compatibility stubs.
 static Vnode* GenBootId()
 {
     auto* text = static_cast<char*>(kmalloc(sizeof(g_procBootId)));
@@ -2066,7 +2119,7 @@ static Vnode* GenPidUserMap(const ProcessSnapshot& snap,uint8_t kind) {
     auto* vn=MakeUserMapVnode(ns,kind);UserNamespaceRelease(ns);return vn;
 }
 
-Vnode* ProcFsOpen(const char* relPath, int /*flags*/)
+Vnode* ProcFsOpen(const char* relPath, int flags)
 {
     PathBuffer resolved;
     if(!resolved.allocate() || !ResolveProcPath(relPath,resolved,resolved.capacity()))return nullptr;
