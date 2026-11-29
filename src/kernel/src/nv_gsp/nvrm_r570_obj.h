@@ -235,6 +235,7 @@ namespace host {
 constexpr uint32_t NOP = 0x0008, SEM_ADDR_LO = 0x005c, SEM_ADDR_HI = 0x0060, SEM_PAYLOAD_LO = 0x0064,
                    SEM_PAYLOAD_HI = 0x0068, SEM_EXECUTE = 0x006c;
 constexpr uint32_t SEM_EXECUTE_RELEASE = 1, SEM_EXECUTE_RELEASE_WFI = 1u << 20;
+constexpr uint32_t SEM_EXECUTE_RELEASE_TIMESTAMP = 1u << 25;   // NVC36F: also write the 64-bit PTIMER ns at semaphore + 8
 constexpr uint32_t USERD_GP_GET = 0x88, USERD_GP_PUT = 0x8c;
 constexpr uint32_t kUsermodeBase = 0xbb0000, kDoorbell = 0x90;   // TU102 usermode (vfn 0xb80000 + 0x30000)
 inline uint32_t IncHeader(uint32_t subc, uint32_t mthd, uint32_t count) {

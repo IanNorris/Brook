@@ -649,19 +649,37 @@ const nvgpustats::Hooks g_gpuStatsHooks{
     [](uint64_t flags) { IrqSpinLockRelease(&g_gpuStatsLock, flags); }};
 // `nv-gsp gpu stats [on|off|reset]`: the switch, a new window, and one JSON object. Rows are
 // live channels, those with work in the window first, at most kGpuStatsRows.
-constexpr uint32_t kGpuStatsRows = 12;   // ~330 bytes a row at worst; Out holds 6000
+// Hardware fence times (nvgpustats::HwFence), guarded by g_gpuStatsLock. With the statistics
+// on, NvdChanSubmit asks for the timer on the job's semaphore release (SEM_EXECUTE
+// RELEASE_TIMESTAMP: the 64-bit PTIMER time in nanoseconds lands 8 bytes after the payload)
+// and reads PTIMER itself; NvdChanCompleted reads both when it first sees a new seqno. Not
+// yet run on hardware: `implausible` and the raw `last` triple show whether the clocks agree.
+nvgpustats::HwFence g_hwFence[nvgpustats::kMaxChans];
+uint64_t NvdPtimerNs() {
+    for (int tries = 0; tries < 3; ++tries) {
+        const uint32_t hi = g_bus.rd32(0x9410), lo = g_bus.rd32(0x9400);
+        if (g_bus.rd32(0x9410) == hi) return uint64_t(hi) << 32 | lo;
+    }
+    return 0;
+}
+constexpr uint32_t kGpuStatsRows = 8;    // ~560 bytes a row at worst; Out holds 6000
 void NvdGpuStatsVerb(const char* arg) {
     auto& stats = nvgpustats::g_stats;
     stats.SetHooks(&g_gpuStatsHooks);
     if (!strcmp(arg, "on") || !strcmp(arg, "off")) stats.SetEnabled(arg[1] == 'n');
-    else if (!strcmp(arg, "reset")) stats.Reset();
+    else if (!strcmp(arg, "reset")) {
+        stats.Reset();
+        const auto irq = IrqSpinLockAcquire(&g_gpuStatsLock);
+        for (auto& h : g_hwFence) h.Reset();
+        IrqSpinLockRelease(&g_gpuStatsLock, irq);
+    }
     else if (*arg) { DebugChannelSend("{\"nv_gsp\":\"error\",\"msg\":\"gpu stats expects on, off or reset\"}\n"); return; }
     static nvgpustats::Snapshot snap;   // verbs are serialised (g_busy); too large for the stack
     stats.Sample(&snap);
     Out o;
     o.raw("{\"nv_gsp\":\"gpu_stats\"");
     o.ks("scope", "driver estimate from EXEC submit and completion times, not a hardware counter; "
-                  "gpu_us includes waiting for a timeslice and ends when the 1 ms poller or an ioctl retires the job");
+                  "gpu_us includes waiting for a timeslice and ends when the 1 ms poller or an ioctl retires the job; hw splits it at the semaphore release using the GPU timer (newest release only)");
     o.kb("enabled", snap.enabled);
     o.kd("window_ms", snap.window_us / 1000);
     o.kd("any_active_us", snap.any_active_us); o.kd("any_active_permille", nvgpustats::Permille(snap.any_active_us, snap.window_us));
@@ -686,6 +704,18 @@ void NvdGpuStatsVerb(const char* arg) {
             for (uint32_t b = 0; b < nvgpustats::kHistBuckets; ++b) { if (b) o.raw(","); o.dec(c.hist[b]); }
             o.raw("]");
             o.kd("active_us", c.active_us); o.kd("occupancy_permille", nvgpustats::Permille(c.active_us, snap.window_us));
+            {   // hardware split of gpu_us: submit -> semaphore release (GPU timer) -> first read by the driver
+                const uint32_t slot = uint32_t(&c - snap.chan);
+                const auto irq = IrqSpinLockAcquire(&g_gpuStatsLock);
+                const uint64_t n = g_hwFence[slot].samples, bad = g_hwFence[slot].implausible;
+                const nvgpustats::Interval gpu = g_hwFence[slot].gpu, notice = g_hwFence[slot].notice;
+                const uint64_t raw[3] = {g_hwFence[slot].last_submit_ns, g_hwFence[slot].last_stamp_ns, g_hwFence[slot].last_notice_ns};
+                IrqSpinLockRelease(&g_gpuStatsLock, irq);
+                o.k("hw"); o.raw("{"); o.kd("samples", n); o.kd("implausible", bad);
+                o.k("gpu_us"); o.raw("{"); o.kd("avg", gpu.Avg(n)); o.kd("max", gpu.max); o.raw("}");
+                o.k("notice_us"); o.raw("{"); o.kd("avg", notice.Avg(n)); o.kd("max", notice.max); o.raw("}");
+                o.k("last_ns"); o.raw("["); o.dec(raw[0]); o.raw(","); o.dec(raw[1]); o.raw(","); o.dec(raw[2]); o.raw("]}");
+            }
             o.raw("}");
         }
     }
@@ -3043,6 +3073,7 @@ bool NvdChanCreate(void*, uint32_t vas, uint32_t engine, uint32_t* out) {
     });
     if (!ok) { if (safe_to_reuse) nvd::g_chanSlots.Release(i); return false; }
     nvgpustats::g_stats.ChanOpen(i, chid, v.pid, s.h_priority_group != 0);
+    { const auto irq = IrqSpinLockAcquire(&g_gpuStatsLock); g_hwFence[i] = {}; IrqSpinLockRelease(&g_gpuStatsLock, irq); }
     ch.used = true; nvd::g_chanSlots.Publish(i); *out = i;
     KPrintf("nv-drm: channel %u (chid %u) in VAS %u, not scheduled until its first EXEC\n", i, chid, vas);
     return true;
@@ -3107,6 +3138,13 @@ bool NvdChanSubmit(void*, uint32_t chan, const uint64_t* va, const uint32_t* dw,
         const uint64_t sem_va = ch.va + 0x2000;
         p[0] = h::IncHeader(0, h::SEM_ADDR_LO, 3); p[1] = uint32_t(sem_va); p[2] = uint32_t(sem_va >> 32); p[3] = seq;
         p[4] = h::IncHeader(0, h::SEM_EXECUTE, 1); p[5] = h::SEM_EXECUTE_RELEASE | h::SEM_EXECUTE_RELEASE_WFI;
+        if (nvgpustats::g_stats.Enabled()) {            // debug only: also write the GPU's timer (g_hwFence)
+            p[5] |= h::SEM_EXECUTE_RELEASE_TIMESTAMP;
+            const uint64_t now_ns = NvdPtimerNs();
+            const auto irq = IrqSpinLockAcquire(&g_gpuStatsLock);
+            g_hwFence[chan].Submitted(seq, now_ns);
+            IrqSpinLockRelease(&g_gpuStatsLock, irq);
+        }
         const uint64_t kva = ch.va + 0x1000 + slot * 32;
         g[ch.gp * 2] = uint32_t(kva); g[ch.gp * 2 + 1] = uint32_t(kva >> 32) | (6u << 10);
         ch.gp = (ch.gp + 1) % 512;
@@ -3123,7 +3161,22 @@ bool NvdChanSubmit(void*, uint32_t chan, const uint64_t* va, const uint32_t* dw,
 }
 uint32_t NvdChanCompleted(void*, uint32_t chan) {
     if (chan >= nvd::kMaxChans || !nvd::g_chan[chan].used) return 0;
-    return __atomic_load_n(reinterpret_cast<const uint32_t*>(nvd::g_chan[chan].sem.cpu), __ATOMIC_ACQUIRE);
+    const uint32_t* sem = reinterpret_cast<const uint32_t*>(nvd::g_chan[chan].sem.cpu);
+    const uint32_t done = __atomic_load_n(sem, __ATOMIC_ACQUIRE);
+    if (nvgpustats::g_stats.Enabled() && g_rmRunning) {
+        // The release writes the payload and its timestamp together; a second release
+        // between the two reads would pair them wrongly, so read the payload again.
+        const uint64_t stamp = __atomic_load_n(reinterpret_cast<const uint64_t*>(sem + 2), __ATOMIC_ACQUIRE);
+        auto& hw = g_hwFence[chan];
+        if (__atomic_load_n(sem, __ATOMIC_ACQUIRE) == done &&
+            !(__atomic_load_n(&hw.seen_valid, __ATOMIC_RELAXED) && __atomic_load_n(&hw.seen, __ATOMIC_RELAXED) == done)) {
+            const uint64_t now_ns = NvdPtimerNs();
+            const auto irq = IrqSpinLockAcquire(&g_gpuStatsLock);
+            hw.Noticed(done, stamp, now_ns);
+            IrqSpinLockRelease(&g_gpuStatsLock, irq);
+        }
+    }
+    return done;
 }
 bool NvdChanError(void*, uint32_t chan) {
     return chan >= nvd::kMaxChans || !nvd::g_chan[chan].used || nvd::g_dead[nvd::g_chan[chan].chid] || !g_rmRunning;

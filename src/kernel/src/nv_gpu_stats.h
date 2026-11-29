@@ -42,6 +42,32 @@ struct Interval {
     void Add(uint64_t us) { sum += us; if (us > max) max = us; }
     uint64_t Avg(uint64_t count) const { return count ? sum / count : 0; }
 };
+// Hardware completion times, when the backend can supply them (live: the job's semaphore
+// release also writes the GPU's timer, and the backend reads the same timer at submit and
+// when it first sees the new seqno). Splits the driver's submitted->completed interval into
+// gpu (submit -> the GPU released the semaphore) and notice (release -> the driver read
+// it). Only the newest release is sampled: jobs that complete between two reads are skipped.
+// The caller serialises access.
+struct HwFence {
+    static constexpr uint32_t kSlots = 128;
+    uint64_t samples = 0, implausible = 0;
+    Interval gpu, notice;                               // microseconds
+    uint64_t last_submit_ns = 0, last_stamp_ns = 0, last_notice_ns = 0;   // raw, for checking the clocks agree
+    uint32_t seq[kSlots] = {}; uint64_t submit_ns[kSlots] = {};
+    uint32_t seen = 0; bool seen_valid = false;
+    void Submitted(uint32_t seqno, uint64_t now_ns) { seq[seqno % kSlots] = seqno; submit_ns[seqno % kSlots] = now_ns ? now_ns : 1; }
+    void Noticed(uint32_t done, uint64_t stamp_ns, uint64_t now_ns) {
+        if (seen_valid && done == seen) return;
+        seen = done; seen_valid = true;
+        const uint32_t i = done % kSlots;
+        if (seq[i] != done || !submit_ns[i]) return;    // submitted without a stamp, or overwritten
+        const uint64_t sub = submit_ns[i]; submit_ns[i] = 0;
+        last_submit_ns = sub; last_stamp_ns = stamp_ns; last_notice_ns = now_ns;
+        if (stamp_ns < sub || now_ns < stamp_ns || now_ns - sub > 60000000000ull) { ++implausible; return; }
+        ++samples; gpu.Add((stamp_ns - sub) / 1000); notice.Add((now_ns - stamp_ns) / 1000);
+    }
+    void Reset() { samples = implausible = 0; gpu = {}; notice = {}; last_submit_ns = last_stamp_ns = last_notice_ns = 0; }
+};
 struct ChanStats {
     // identity, set by the backend at channel create (kept across resets)
     bool live = false, glass = false;

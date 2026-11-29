@@ -179,6 +179,31 @@ static void TestIdentity() {
     assert(g_depth == 0);
 }
 
+// Hardware stamps: one sample per newly seen seqno, split at the GPU's release time.
+static void TestHwFence() {
+    HwFence h;
+    h.Noticed(0, 0, 1000);                              // nothing submitted yet
+    assert(h.samples == 0 && h.implausible == 0);
+    h.Submitted(5, 1000000); h.Noticed(5, 151000000, 151400000);
+    assert(h.samples == 1 && h.gpu.sum == 150000 && h.notice.sum == 400 && h.gpu.max == 150000);
+    h.Noticed(5, 151000000, 160000000);                 // the same seqno again: no second sample
+    assert(h.samples == 1);
+    h.Submitted(6, 200000000); h.Submitted(7, 201000000);
+    h.Noticed(7, 203000000, 203900000);                 // 6 completed unseen: only 7 is sampled
+    assert(h.samples == 2 && h.gpu.sum == 152000 && h.notice.max == 900);
+    h.Noticed(9, 1, 2);                                 // never stamped at submit
+    assert(h.samples == 2 && h.implausible == 0);
+    h.Submitted(10, 500000000); h.Noticed(10, 400000000, 600000000);   // released before it was submitted
+    assert(h.implausible == 1 && h.samples == 2 && h.last_stamp_ns == 400000000);
+    h.Submitted(11, 500000000); h.Noticed(11, 700000000, 600000000);   // noticed before it was released
+    assert(h.implausible == 2);
+    h.Submitted(12 + HwFence::kSlots, 900000000); h.Noticed(12, 900000100, 900000200);   // slot reused by a later job
+    assert(h.samples == 2 && h.implausible == 2);
+    h.Reset(); assert(h.samples == 0 && h.implausible == 0 && h.gpu.max == 0);
+    h.Noticed(12 + HwFence::kSlots, 900500000, 900600000);             // the table survives a reset
+    assert(h.samples == 1 && h.gpu.sum == 500 && h.notice.sum == 100);
+}
+
 int main() {
     TestBuckets();
     S.SetHooks(&kHooks);
@@ -189,6 +214,7 @@ int main() {
     TestInFlightAndReset();
     TestSwitch();
     TestIdentity();
+    TestHwFence();
     std::printf("test_nv_gpu_stats: ok\n");
     return 0;
 }
