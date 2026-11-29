@@ -51,6 +51,7 @@ struct nv_gem_new {struct nv_gem_info info;uint32_t channel_hint,align;};
 enum { NV_GEM_VRAM=2, NV_GEM_GART=4, NV_GEM_MAPPABLE=8 };
 _Static_assert(sizeof(struct nv_gem_new)==48,"Nouveau GEM_NEW ABI");
 static int g_nvGlass;
+#define DESKTOP_NV_UNTRACKED_BYTES (4u<<20)
 static struct {
     uint64_t client,backdrop,chrome,overlay,submit,wait,present;
     struct BrookVkQuadFrameTiming gpu;
@@ -1312,6 +1313,12 @@ static int render_frame(int drm,struct RenderContext *ctx,uint32_t *visible,uint
             if((keptMask&(1u<<i)) && desktop_client_bands_match(held,content.sourceStrideWords,content.sourceX,content.sourceY,
                                                                 content.sourceWidthUsed,content.sourceHeightUsed)){
                 trackWindow->content=held->bands;++g_clientStats.bandReuses;
+            }else if(g_nvGlass && !(keptMask&(1u<<i)) && client[i].size>=DESKTOP_NV_UNTRACKED_BYTES){
+                /* A large layer that was just recopied has changed, and NV Glass
+                 * redraws the whole frame: hashing every pixel of a 4K game frame
+                 * buys nothing. Without a track the next frame is drawn in full;
+                 * once the window stops publishing its kept pixels are hashed once. */
+                trackOk=0;
             }else if(!desktop_track_bands(&trackWindow->content,client[i].map,client[i].size/4,content.sourceStrideWords,
                     content.sourceX,content.sourceY,content.sourceWidthUsed,content.sourceHeightUsed,NULL))trackOk=0;
             else desktop_client_store_bands(held,&trackWindow->content,content.sourceStrideWords,content.sourceX,content.sourceY,
