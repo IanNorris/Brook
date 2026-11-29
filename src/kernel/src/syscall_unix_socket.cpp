@@ -556,4 +556,16 @@ int64_t UnixSocketReadSome(UnixSocketData* socket,bool nonblock,
     }
 }
 
+// /proc/<pid>/fdinfo: bytes waiting to be read on this end, and bytes this end wrote that the
+// peer has not read. The caller holds the owning fd's lock; the counts are racy by nature.
+void UnixSocketQueuedBytes(const void* handle, uint32_t* rx, uint32_t* tx)
+{
+    const auto* socket = static_cast<const UnixSocketData*>(handle);
+    const auto queued = [](const PipeBuffer* pipe) {
+        return pipe && pipe->magic == PipeBufferLive ? pipe->count() : ~0u;
+    };
+    *rx = queued(socket->rxPipe);
+    *tx = queued(socket->txPipe);
+}
+
 } // namespace brook

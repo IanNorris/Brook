@@ -291,6 +291,9 @@ struct FdSnapshot {
     uint32_t flags;     // statusFlags (O_* flags)
     uint64_t seekPos;
     char     path[64];  // dirPath or type name
+    // AF_UNIX sockets: bytes queued for this end to read, and written by it but not yet read
+    // by the peer. ~0u when not applicable. A racy diagnostic read, not a readiness test.
+    uint32_t rxQueued, txQueued;
 };
 
 // Get the Nth open fd for a process. Returns the fd number in outFd, info in outSnap.

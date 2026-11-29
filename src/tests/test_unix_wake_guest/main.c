@@ -136,11 +136,36 @@ static int phase(const char *name, unsigned rounds, int extra_poller, int server
     return failed || slow;
 }
 
+// Brook's /proc/<pid>/fdinfo/<fd> reports the bytes queued on an AF_UNIX socket.
+static int fdinfo_value(int fd, const char *key)
+{
+    char path[64], text[256]; snprintf(path, sizeof(path), "/proc/self/fdinfo/%d", fd);
+    FILE *f = fopen(path, "r");
+    if (!f) return -2;
+    const size_t n = fread(text, 1, sizeof(text) - 1, f); fclose(f); text[n] = 0;
+    const char *at = strstr(text, key);
+    return at ? atoi(at + strlen(key)) : -1;
+}
+static int fdinfo_check(void)
+{
+    int pair[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, pair)) return 1;
+    const struct message m = {1, 0, 1};
+    if (send_one(pair[0], &m) < 0 || send_one(pair[0], &m) < 0) return 1;
+    const int rx = fdinfo_value(pair[1], "rx_queued:"), tx = fdinfo_value(pair[0], "tx_queued:");
+    const int idle = fdinfo_value(pair[0], "rx_queued:");
+    close(pair[0]); close(pair[1]);
+    if (rx == -2) { fprintf(stderr, "UNIX_WAKE_FDINFO skipped (no /proc fdinfo)\n"); return 0; }
+    fprintf(stderr, "UNIX_WAKE_FDINFO rx_queued=%d tx_queued=%d idle_rx=%d want=%d\n", rx, tx, idle, (int)(2 * sizeof(m)));
+    return !(rx == (int)(2 * sizeof(m)) && tx == rx && idle == 0);
+}
+
 int main(void)
 {
     
     signal(SIGPIPE, SIG_IGN);
-    int bad = 0;
+    int bad = fdinfo_check();
+    if (bad) fprintf(stderr, "UNIX_WAKE_FAIL fdinfo\n");
     bad |= phase("epoll_server", 150000, 0, 0);
     bad |= phase("two_pollers", 150000, 1, 0);
     bad |= phase("ppoll_server", 150000, 0, 1);

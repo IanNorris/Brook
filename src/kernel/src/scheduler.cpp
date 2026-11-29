@@ -3,6 +3,7 @@
 #include "process_fs.h"
 #include "user_copy.h"
 #include "scheduler.h"
+#include "pipe.h"
 #include "seccomp.h"
 #include "pid_namespace.h"
 #include "cpu_idle.h"
@@ -4455,6 +4456,14 @@ Process* SchedulerGetCpuProcess(uint32_t cpuIndex)
     return nullptr;
 }
 
+// syscall_unix_socket.cpp: bytes queued in each direction of an AF_UNIX socket.
+void UnixSocketQueuedBytes(const void* socket, uint32_t* rx, uint32_t* tx);
+// The caller holds the fd lock, which keeps the slot and its socket alive.
+static void FdQueuedBytes(const FdEntry& fde, uint32_t* rx, uint32_t* tx)
+{
+    *rx = *tx = ~0u;
+    if (fde.type == FdType::UnixSocket && fde.handle) UnixSocketQueuedBytes(fde.handle, rx, tx);
+}
 #include "scheduler_fd_snapshot.inc"
 
 bool SchedulerRegisterPolicy(const SchedOps* ops)

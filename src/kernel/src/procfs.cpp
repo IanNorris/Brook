@@ -2211,13 +2211,18 @@ static int ProcFdInfoReaddir(Vnode* node,DirEntry* out,uint32_t* cookie)
 
 static Vnode* GenPidFdInfo(const FdSnapshot& fd)
 {
-    auto* text=static_cast<char*>(kmalloc(64));
+    auto* text=static_cast<char*>(kmalloc(128));
     if(!text)return nullptr;
     // Linux reports status flags in octal. Keep this read-only view scoped to
     // offset and flags until Brook has provider-independent mount IDs.
     char octal[12];char* first=octal+sizeof(octal)-1;
     *first=0;uint32_t flags=fd.flags;
     do { *--first=char('0'+(flags&7));flags>>=3; } while(flags);
+    // Brook extension for AF_UNIX sockets: bytes waiting to be read on this end and bytes this
+    // end wrote that the peer has not read. Tells "event sent but reader asleep" from "never sent".
+    if(fd.rxQueued!=~0u || fd.txQueued!=~0u)
+        return MakeProcVnode(text,ProcFmt(text,128,"pos:\t%lu\nflags:\t0%s\nrx_queued:\t%u\ntx_queued:\t%u\n",
+                                          fd.seekPos,first,fd.rxQueued==~0u?0:fd.rxQueued,fd.txQueued==~0u?0:fd.txQueued));
     return MakeProcVnode(text,ProcFmt(text,64,"pos:\t%lu\nflags:\t0%s\n",fd.seekPos,first));
 }
 

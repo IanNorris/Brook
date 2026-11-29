@@ -13,7 +13,7 @@ struct Process {
     FdEntry* fds;
     SpinLock fdLock;
 };
-struct FdSnapshot { uint8_t type; uint32_t flags; uint64_t seekPos; char path[64]; };
+struct FdSnapshot { uint8_t type; uint32_t flags; uint64_t seekPos; char path[64]; uint32_t rxQueued, txQueued; };
 static Process* g_allProcesses[2];
 static uint32_t g_processCount;
 static SpinLock g_allProcLock;
@@ -34,6 +34,7 @@ static void SchedulerYield()
         if (onRelease) onRelease();
     }
 }
+static void FdQueuedBytes(const FdEntry&, uint32_t* rx, uint32_t* tx) { *rx = *tx = ~0u; }
 #include "../../kernel/src/scheduler_fd_snapshot.inc"
 }
 
