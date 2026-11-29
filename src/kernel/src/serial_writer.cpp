@@ -1,17 +1,9 @@
 #include "apic.h"
 // serial_writer.cpp — Async serial/TTY output via lockless MPSC queue.
 //
-// All userspace writes (sys_write fd 1/2) and profiler drain output enqueue
-// into g_serialQueue.  A dedicated kernel thread (serial_wr) is the sole
-// consumer: it is the only code that ever calls SerialPutChar after the
-// scheduler starts, so the serial lock is no longer needed in the writer
-// thread's hot path.
-//
-// The queue is a lockless MPSC slot ring (see mpscqueue.h).  Producers claim
-// slots atomically and return immediately after memcpy; no lock, no busy-wait
-// on the UART.  Only serial_wr busy-waits on COM1_LSR, and it holds the
-// serial lock for ≤ one slot (≤ 512 bytes ≈ 44 ms) at a time, allowing
-// direct SerialPrintf callers (kernel init, KernelPanic) to still interleave.
+// Userspace writes and profiler output queue here. After the scheduler is
+// initialized, SerialPutChar appends to the serial tail and the boot CPU
+// timer drains the UART with bounded, nonblocking writes.
 
 #include "serial_writer.h"
 #include "mpscqueue.h"
@@ -49,10 +41,6 @@ static void SerialWriterThreadFn(void* /*arg*/)
         uint32_t n = g_serialQueue.dequeue(slot, sizeof(slot));
 
         if (n > 0) {
-            // serial_wr is the only post-boot UART writer, so the lock hold
-            // is just for safety against early-boot SerialPrintf calls and
-            // KernelPanic.  One slot (≤ 512 B) takes at most ~44 ms at
-            // 115200 baud — acceptable since those callers are rare.
             SerialLock();
             for (uint32_t i = 0; i < n; ++i)
                 SerialPutChar(slot[i]);
@@ -96,6 +84,7 @@ void SerialWriterInit()
                                        2 /* NORMAL priority */);
     if (g_writerProc) {
         SchedulerAddProcess(g_writerProc);
+        SerialDeferredEnable();
         SerialPrintf("SERIAL_WRITER: thread created pid=%u\n", g_writerProc->pid);
     }
 }

@@ -443,6 +443,7 @@ add_executable(kernel
     src/boot_timing.cpp
     src/apic.cpp
     src/stall_watch.cpp
+    src/lock_watch.cpp
     src/tlb_test.cpp
     src/tty.cpp
     src/sync/kmutex.cpp
@@ -747,6 +748,8 @@ set_source_files_properties(
     src/tsc_clock.cpp
     src/apic.cpp
     src/stall_watch.cpp
+    src/lock_watch.cpp
+    "${BROOK_ROOT}/src/shared/src_km/serial.cpp"
     src/tlb_test.cpp
     src/scheduler.cpp
     "${BROOK_ROOT}/src/modules/sched_rr.cpp"

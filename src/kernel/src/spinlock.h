@@ -1,6 +1,7 @@
 #pragma once
 
 #include <stdint.h>
+#include "lock_watch.h"
 
 namespace brook {
 
@@ -39,10 +40,12 @@ static inline void SpinLockAcquire(SpinLock* lock)
     uint32_t ticket = __atomic_fetch_add(&lock->next, 1, __ATOMIC_RELAXED);
     while (__atomic_load_n(&lock->serving, __ATOMIC_ACQUIRE) != ticket)
         __asm__ volatile("pause" ::: "memory");
+    LockWatchAcquire(lock, LockWatchKind::Spin);
 }
 
 static inline void SpinLockRelease(SpinLock* lock)
 {
+    LockWatchRelease(lock);
     __atomic_fetch_add(&lock->serving, 1, __ATOMIC_RELEASE);
 }
 
@@ -62,8 +65,10 @@ static inline bool SpinLockTryAcquire(SpinLock* lock)
         return false; // held or has waiters
     // Claim ticket `next` only if `next` is still unchanged. On success we
     // hold the lock (serving == our ticket already).
-    return __atomic_compare_exchange_n(&lock->next, &next, next + 1,
-                                       false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED);
+    const bool acquired=__atomic_compare_exchange_n(&lock->next,&next,next+1,
+                                                     false,__ATOMIC_ACQUIRE,__ATOMIC_RELAXED);
+    if(acquired)LockWatchAcquire(lock,LockWatchKind::Spin);
+    return acquired;
 }
 
 // ---------------------------------------------------------------------------
@@ -107,6 +112,7 @@ static inline uint64_t IrqSpinLockAcquireImpl(IrqSpinLock* lock,
     (void)file; (void)line;
 #endif
 
+    LockWatchAcquire(lock,LockWatchKind::IrqSpin);
     return flags;
 }
 
@@ -137,12 +143,14 @@ static inline bool IrqSpinLockTryAcquireImpl(IrqSpinLock* lock, uint64_t* savedF
 #else
     (void)file;(void)line;
 #endif
+    LockWatchAcquire(lock,LockWatchKind::IrqSpin);
     *savedFlags=flags;
     return true;
 }
 
 static inline void IrqSpinLockRelease(IrqSpinLock* lock, uint64_t savedFlags)
 {
+    LockWatchRelease(lock);
 #ifdef __BROOK_KERNEL__
     uint32_t cpu;
     __asm__ volatile("movl %%gs:176, %0" : "=r"(cpu));

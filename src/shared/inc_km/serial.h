@@ -22,6 +22,10 @@ extern "C" void SerialVPrintf(const char* fmt, __builtin_va_list args);
 // serial diagnostics for the last-log record. Lock-free; a snapshot taken
 // while writers lap it may contain a few torn bytes near the oldest end.
 uint64_t SerialTailTotal();
+#ifdef __BROOK_KERNEL__
+void SerialDeferredEnable();
+void SerialDeferredDrain(); // bounded, nonblocking; boot CPU timer
+#endif
 // Copy up to capacity newest bytes, oldest first, starting after the first
 // newline in the window when one exists. Returns bytes copied (no NUL).
 uint32_t SerialTailSnapshot(char* out, uint32_t capacity);
