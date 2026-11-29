@@ -616,6 +616,18 @@ class MissionControlTest(unittest.TestCase):
         self.assertEqual(self.hreq("GET", "/api/messages?thread=coordinator&unread_by=coordinator")["messages"], [])
         self.assertIn(m1["id"], self.req("GET", "/api/state")["messages"])
 
+    def test_mark_all_read_and_ian_read_migration(self):
+        tok = self.pair()
+        for th, who in (("t-1", "a"), ("t-2", "b")):
+            self.hreq("POST", "/api/messages", {"thread": th, "from": who, "to": "ian", "text": "x"}, bearer=self.token)
+        # per thread, then all threads; a device token marks as the user ian, whatever the device
+        self.assertEqual(self.hreq("POST", "/api/messages/read", {"thread": "t-1"}, device=tok)["marked"], 1)
+        self.assertEqual(self.hreq("POST", "/api/messages/read", {"all": True}, device=tok)["marked"], 1)
+        self.assertEqual(self.hreq("POST", "/api/messages/read", {"all": True}, device=tok)["marked"], 0)
+        self.assertEqual(self.hreq("GET", "/api/messages?unread_by=ian")["messages"], [])
+        self.assertEqual(self.hstatus("POST", "/api/messages/read", {}, device=tok), 400)
+        self.assertEqual(self.hstatus("POST", "/api/messages/read", {"all": True}, anon=True), 401)
+
     def test_messages_websocket_delivery(self):
         tok = self.pair()
         ws = WsTestClient(self.port, self.token)
@@ -1037,6 +1049,37 @@ class AppBase(unittest.IsolatedAsyncioTestCase):
 
     def puts(self):
         return [m for m in self.sent if m.get("collection") == "jobs" and m["type"] == "put"]
+
+
+class ReadMigrationTest(unittest.TestCase):
+    def test_old_messages_to_ian_marked_read_once(self):
+        import datetime
+        sys.path.insert(0, str(HERE))
+        import server
+        now = datetime.datetime.now(datetime.timezone.utc)
+        iso = lambda h: (now - datetime.timedelta(hours=h)).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+        rows = {
+            "m000000001": {"thread": "a", "from": "a", "to": "ian", "text": "old", "at": iso(30)},
+            "m000000002": {"thread": "a", "from": "a", "to": "ian", "text": "recent", "at": iso(1)},
+            "m000000003": {"thread": "a", "from": "a", "to": "coord", "text": "old, not to ian", "at": iso(30)},
+            "m000000004": {"thread": "a", "from": "ian", "to": "a", "text": "mine", "at": iso(30)},
+        }
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "state.json"
+            p.write_text(json.dumps({"messages": rows, "mseq": 4}))
+            st = server.Store(p)
+            self.assertEqual(st.read_migrated, 1)
+            self.assertTrue(st.needs_save)
+            m = st.data["messages"]
+            self.assertEqual(m["m000000001"]["readBy"], ["ian"])
+            self.assertNotIn("readBy", m["m000000002"])
+            self.assertNotIn("readBy", m["m000000003"])
+            st.save()
+            m2 = server.Store(p)  # runs once: a later restart does not touch newer messages
+            self.assertEqual(m2.read_migrated, 0)
+            self.assertFalse(m2.needs_save)
+            m2.data["messages"]["m000000002"]["at"] = iso(40)
+            self.assertEqual(server.Store(p).data["messages"]["m000000002"].get("readBy"), None)
 
 
 class JobsAppTest(AppBase):

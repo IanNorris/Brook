@@ -360,7 +360,8 @@
       <div class="summon-box">
         <div class="summon-head">
           <h2 id="summon-title">Ian needed</h2>
-          <button type="button" class="small" id="snooze">Snooze 30 min</button>
+          <span class="btns"><button type="button" class="small" id="mark-all-read">Mark all read</button>
+          <button type="button" class="small" id="snooze">Snooze 30 min</button></span>
         </div>
         <button type="button" class="small" id="sound-hint" hidden>Click to enable sound</button>
         <ul id="summon-list"></ul>
@@ -414,7 +415,7 @@
 <section class="chat" id="chat" role="dialog" aria-label="Chat" hidden>
   <div class="chat-head">
     <h2 id="chat-title">Chat</h2>
-    <div class="btns"><span class="muted k" id="chat-who"></span><button type="button" class="small" id="chat-close">Close</button></div>
+    <div class="btns"><span class="muted k" id="chat-who"></span><button type="button" class="small" id="thread-read" title="Mark every message in this conversation read">Mark thread read</button><button type="button" class="small" id="chat-close">Close</button></div>
   </div>
   <div class="threads" id="threads" role="group" aria-label="Choose who to message"></div>
   <div class="msgs-wrap"><div class="msgs" id="msgs" aria-live="polite" tabindex="0" aria-label="Messages"></div>
@@ -981,6 +982,10 @@
 
   // ---- Summon Ian: panel, chime, tab title
   const firstSeen = {};        // key -> ms; tasks carry no timestamp, so use when this page first saw them
+  // Only messages that arrive AFTER this page loaded its first snapshot (higher id, and recent) may chime.
+  let baseMsgId = null;
+  const MAX_ALERT_AGE = 12 * 3600 * 1000;
+  const canAlert = (i) => i.coll !== 'messages' || (baseMsgId !== null && String(i.id) > baseMsgId && Date.now() - i.since < MAX_ALERT_AGE);
   let prevPending = null;      // Set of pending keys at the last draw (null before the first one)
   let snoozeUntil = 0, lastChime = 0, flashOn = false;
   const SOUND_KEY = 'mc-sound';
@@ -1145,13 +1150,13 @@
   function checkChime() {
     const items = pendingItems();
     const keys = new Set(items.map((i) => i.key));
-    const fresh = prevPending && items.some((i) => !prevPending.has(i.key));
+    const fresh = prevPending && items.some((i) => !prevPending.has(i.key) && canAlert(i));
     if (!prevPending && items.length) lastChime = Date.now();  // already waiting on load: no chime now
     prevPending = keys;
     if (fresh && soundOn && Date.now() >= snoozeUntil) chime();
   }
   setInterval(() => {  // reminder every ~5 min while anything still waits
-    if (!state || !prevPending || !prevPending.size || !soundOn) return;
+    if (!state || !prevPending || !prevPending.size || !soundOn || !pendingItems().some(canAlert)) return;
     if (Date.now() >= snoozeUntil && Date.now() - lastChime >= 5 * 60000) chime();
     if (snoozeUntil && Date.now() >= snoozeUntil) { snoozeUntil = 0; drawSummon(); }
   }, 15000);
@@ -1393,7 +1398,7 @@
   });
   const DROP_HINT = $('drop-hint').textContent;
   function syncDropMode(quiet) {
-    const on = curThread === DROP;
+    const on = curThread === DROP; $('thread-read').hidden = on;
     const ready = dropKeyState === 'ready';
     $('compose').hidden = on; $('compose-hint').hidden = on; $('dropform').hidden = !on || !ready;
     if (on && !quiet) { dropUnseen.clear(); $('drop-note').hidden = true; loadDropDevices(); loadDrops(); }
@@ -1461,6 +1466,16 @@
       } catch (e) { /* the next delta retries */ }
     }, 400);
   }
+  async function markRead(body, btn) {
+    if (btn) btn.disabled = true;
+    try {
+      const r = await fetch('/api/messages/read', { method: 'POST', headers: csrf({ 'Content-Type': 'application/json' }), body: JSON.stringify(body) });
+      if (r.status === 401) return dropDevice();
+    } catch (e) { /* the button stays usable */ }
+    if (btn) btn.disabled = false;
+  }
+  $('mark-all-read').addEventListener('click', (e) => markRead({ all: true }, e.currentTarget));
+  $('thread-read').addEventListener('click', (e) => { if (curThread !== DROP) markRead({ thread: curThread }, e.currentTarget); });
   async function ackMessage(it, btn) {
     btn.disabled = true;
     try {
@@ -1583,6 +1598,7 @@
       let m; try { m = JSON.parse(ev.data); } catch (e) { return; }
       if (m.type === 'state') {
         state = {}; COLLS.forEach((c) => { state[c] = (m.state && m.state[c]) || {}; });
+        if (baseMsgId === null) baseMsgId = Object.keys(state.messages).reduce((a, k) => (k > a ? k : a), '');  // first snapshot only: a reconnect keeps it
         draw();
       } else if (m.type === 'drop' || m.type === 'drop-delete') { onDropMsg(m);
       } else if (m.type === 'activity' && m.machine && m.row) {

@@ -885,7 +885,8 @@ def main():
     ib.add_argument("--json", action="store_true")
 
     rd = sub.add_parser("read", help="mark a thread's messages read")
-    rd.add_argument("thread")
+    rd.add_argument("thread", nargs="?", default="coordinator")
+    rd.add_argument("--all", action="store_true", help="mark every thread read")
     rd.add_argument("--as", dest="as_", metavar="AGENT_ID", help="reader (default: $MC_WHO, else the thread)")
 
     wm = sub.add_parser("wait-msg", help="block until a new message arrives in a thread")
@@ -1003,7 +1004,8 @@ def main():
         me = who_am_i(a) or a.thread
         print_msgs(fetch_messages(a.thread, since=a.since or "", unread_by=me if a.unread else ""), a.json)
     elif a.cmd == "read":
-        res = call("POST", "/api/messages/read", {"thread": a.thread, "by": who_am_i(a) or a.thread})
+        body = {"all": True, "by": who_am_i(a) or a.thread} if a.all else {"thread": a.thread, "by": who_am_i(a) or a.thread}
+        res = call("POST", "/api/messages/read", body)
         print(res["marked"])
     elif a.cmd == "wait-msg":
         wait_msg(a.thread, a.timeout, a.frm, a.since, a.json, who_am_i(a), a.interval)

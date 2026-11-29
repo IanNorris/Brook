@@ -207,6 +207,7 @@ class Store:
         self.seq = 0
         self.mseq = 0
         self.kseq = 0
+        self.migrations = {}
         if path.exists():
             raw = json.loads(path.read_text())
             for c in COLLECTIONS:
@@ -216,6 +217,8 @@ class Store:
             self.seq = int(raw.get("seq", 0))
             self.mseq = int(raw.get("mseq", 0))
             self.kseq = int(raw.get("kseq", 0))
+            if isinstance(raw.get("migrations"), dict):
+                self.migrations = dict(raw["migrations"])
             for k in self.data["marks"]:
                 if k[1:].isdigit():
                     self.kseq = max(self.kseq, int(k[1:]))
@@ -223,6 +226,8 @@ class Store:
                 if k[1:].isdigit():
                     self.mseq = max(self.mseq, int(k[1:]))
         self.migrated = self.migrate_messages()
+        self.needs_save = path.exists() and "ian_read_v1" not in self.migrations
+        self.read_migrated = self.migrate_ian_read() if path.exists() else self.mark_migrated()
 
     def migrate_messages(self):
         """A conversation is the thread between Ian and one party. Old replies sat in a separate
@@ -240,8 +245,35 @@ class Store:
                 n += 1
         return n
 
+    def mark_migrated(self):
+        self.migrations["ian_read_v1"] = now_iso()
+        return 0
+
+    def migrate_ian_read(self, max_age_hours=12):
+        """One time: read state for Ian is per user (readBy contains 'ian'), and before that fix a
+        re-paired browser could show a backlog as unread. Everything addressed to Ian and older than
+        max_age_hours counts as read. Returns the count marked. Runs once (recorded in 'migrations')."""
+        if "ian_read_v1" in self.migrations:
+            return 0
+        cutoff = time.time() - max_age_hours * 3600
+        n = 0
+        for m in self.data["messages"].values():
+            if m.get("from") == "ian" or "ian" in (m.get("readBy") or []):
+                continue
+            if m.get("to") != "ian" and m.get("thread") != "ian":
+                continue
+            try:
+                at = dt.datetime.fromisoformat(str(m.get("at")).replace("Z", "+00:00")).timestamp()
+            except ValueError:
+                at = 0  # no usable timestamp: treat as old
+            if at < cutoff:
+                m["readBy"] = list(m.get("readBy") or []) + ["ian"]
+                n += 1
+        self.mark_migrated()
+        return n
+
     def snapshot(self):
-        return {"seq": self.seq, "mseq": self.mseq, "kseq": self.kseq, **self.data}
+        return {"seq": self.seq, "mseq": self.mseq, "kseq": self.kseq, "migrations": self.migrations, **self.data}
 
     def save(self):
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -765,14 +797,15 @@ class App:
         else:
             raise HttpError(401, "marking read needs a paired browser or the agent token")
         thread = body.get("thread")
-        if not isinstance(thread, str) or not ID_RE.match(thread):
-            raise HttpError(400, "'thread' is required")
+        every = body.get("all") is True  # mark every thread read ("Mark all read")
+        if not every and (not isinstance(thread, str) or not ID_RE.match(thread)):
+            raise HttpError(400, "'thread' is required (or all: true)")
         only = body.get("id")  # optional: mark just this one message, not the whole thread
         if only is not None and (not isinstance(only, str) or not ID_RE.match(only)):
             raise HttpError(400, "'id' must be a message id")
         changes = []
         for mid, m in self.store.data["messages"].items():
-            if (only is not None and mid != only) or m.get("thread") != thread or m.get("from") == by or by in (m.get("readBy") or []):
+            if (only is not None and mid != only) or (not every and m.get("thread") != thread) or m.get("from") == by or by in (m.get("readBy") or []):
                 continue
             m["readBy"] = list(m.get("readBy") or []) + [by]
             changes.append(("put", "messages", mid, m))
@@ -1959,9 +1992,12 @@ async def main_async(args):
             store.trim_events()
             print(f"mission-control: seeded {sum(len(r) for r in rows.values())} rows from {seed}", flush=True)
         store.save()
-    elif store.migrated:
+    elif store.migrated or store.needs_save:
         store.save()
-        print(f"mission-control: moved {store.migrated} 'ian'-thread messages into their senders' threads", flush=True)
+        if store.read_migrated:
+            print(f"mission-control: marked {store.read_migrated} old messages to Ian as read", flush=True)
+        if store.migrated:
+            print(f"mission-control: moved {store.migrated} 'ian'-thread messages into their senders' threads", flush=True)
     app = App(store, load_token(Path(args.token)), Path(args.page), Path(args.media), state_path.parent)
     hosts = [h.strip() for h in args.bind.split(",") if h.strip()]
     tls_dir = Path(args.tls_dir) if args.tls_dir else state_path.parent / "tls"
