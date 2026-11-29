@@ -3,6 +3,7 @@
 #include "quad_pass_spv.h"
 #include "quad_upload_damage.h"
 #include <fcntl.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
@@ -37,6 +38,8 @@ enum { QUAD_FIXED_TIMESTAMPS=6, QUAD_TIMESTAMP_COUNT=QUAD_FIXED_TIMESTAMPS+QUAD_
 
 /* One imported linear BGRA8 image. live: slot holds an import. set: the sampled
  * source descriptor, or for an output its input-attachment descriptor. */
+#define QUAD_SHADOW_REST_BYTES (4u<<20)
+enum { QUAD_SHADOW_REST_FRAMES=120 };
 struct QuadImage {
     dev_t dev;ino_t ino;uint64_t bytes,lastUse;
     uint32_t width,height,offsetWords,strideWords;VkImageUsageFlags usage;
@@ -45,6 +48,10 @@ struct QuadImage {
     VkBuffer upload;
     VkDeviceMemory uploadMemory;
     uint32_t *shadow;int shadowValid;uint64_t shadowVersion;
+    /* The snapshot version whose pixels the image holds, with or without a shadow. */
+    uint64_t uploadedVersion;
+    /* Frames left before the shadow is tried again after whole-layer changes. */
+    unsigned shadowRest;
     VkDescriptorSet linear; /* sampled with linearSampler (backdrop capture), made on first use */
 };
 struct BrookVkQuadPass {
@@ -58,6 +65,8 @@ struct BrookVkQuadPass {
     uint64_t sourceModifiers[BROOK_VK_MAX_LAYERS];
     struct QuadImage cache[QUAD_CACHE_SLOTS],frame[QUAD_FRAME_SLOTS];unsigned frameCount;
     int optimalOutput;
+    /* Fenced client buffers: copied into Glass's own image instead of sampled in place. */
+    int copyFenced;uint64_t copyChecked;
     struct QuadImage optimalTarget;
     VkBuffer frameOutput;
     VkDeviceMemory frameOutputMemory;
@@ -507,13 +516,33 @@ static int image_create(BrookVkQuadPass *p,int fd,const struct BrookVkGraphicsBu
     if(vkCreateImageView(p->device,&view,NULL,&m->view)!=VK_SUCCESS){m->view=VK_NULL_HANDLE;return 0;}
     return 1;
 }
+/* How a fenced client buffer reaches the frame. "sample" (the default) imports it as a
+ * LINEAR image and samples it in place. "copy" imports it as a buffer and copies it into an
+ * optimal image Glass owns, after the producer's fence: it needs nothing from the driver that
+ * the CPU staging path does not already use. BROOK_RENDER_NV_SOURCE=copy, or either marker
+ * file, selects copy; /tmp can be changed while Glass runs (read once a second) for an A/B. */
+static int quad_fenced_copy(BrookVkQuadPass *p){
+    const uint64_t now=quad_now_ns();
+    if(!p->copyChecked || now-p->copyChecked>=UINT64_C(1000000000)){
+        const char *mode=getenv("BROOK_RENDER_NV_SOURCE");
+        const int copy=(mode && !strcmp(mode,"copy")) || !access("/etc/nv-glass-source-copy",F_OK) ||
+            !access("/tmp/brook-nv-glass-source-copy",F_OK);
+        if(copy!=p->copyFenced || !p->copyChecked)fprintf(stderr,"QUAD_FENCED_SOURCE mode=%s\n",copy?"copy":"sample");
+        p->copyFenced=copy;p->copyChecked=now?now:1;
+    }
+    return p->copyFenced;
+}
+static int quad_source_uploads(const BrookVkQuadPass *p,const struct BrookVkGraphicsBuffer *b){
+    return p->optimalOutput && (b->syncFd<0 || p->copyFenced);
+}
 static int image_import(BrookVkQuadPass *p,const struct BrookVkGraphicsBuffer *b,uint64_t modifier,const struct stat *id,
                         VkImageUsageFlags usage,int pin,struct QuadImage *m){
     *m=(struct QuadImage){.pin=-1};
     int ok;
-    // A fenced external image is sampled in place. CPU staging buffers have
-    // no producer semaphore and are uploaded into an optimal sampled image.
-    if(p->optimalOutput && b->syncFd<0){
+    // A fenced external image is sampled in place unless copy mode is on. CPU
+    // staging buffers have no producer semaphore and are always uploaded into
+    // an optimal sampled image.
+    if(quad_source_uploads(p,b)){
         const uint64_t last=((uint64_t)b->offsetWords+(uint64_t)(b->height-1)*b->strideWords+b->width)*4;
         if(modifier || usage!=VK_IMAGE_USAGE_SAMPLED_BIT || last>b->allocationBytes)return 0;
         ok=import_transfer_buffer(p,b,VK_BUFFER_USAGE_TRANSFER_SRC_BIT,&m->upload,&m->uploadMemory) &&
@@ -565,7 +594,7 @@ static int image_matches(const struct QuadImage *m,const struct BrookVkGraphicsB
  * frame; others are destroyed when it retires. */
 static struct QuadImage *image_get(BrookVkQuadPass *p,const struct BrookVkQuadSource *s,uint64_t modifier,const struct stat *id,VkImageUsageFlags usage){
     const struct BrookVkGraphicsBuffer *b=&s->buffer;
-    const int upload=p->optimalOutput && b->syncFd<0;
+    const int upload=quad_source_uploads(p,b);
     for(unsigned i=0;i<QUAD_CACHE_SLOTS;++i)if(image_matches(&p->cache[i],b,modifier,id,usage,upload)){
         p->cache[i].lastUse=p->clock;++p->stats.cacheHits;return &p->cache[i];}
     for(unsigned i=0;i<p->frameCount;++i)if(image_matches(&p->frame[i],b,modifier,id,usage,upload))return &p->frame[i];
@@ -875,6 +904,7 @@ BrookVkResult brook_vk_quad_pass_submit_snapshots(BrookVkQuadPass *p,const uint3
         const struct QuadPlan *plan,const struct QuadBackdrop *backdrop,const struct QuadRect *holes,
         const struct BrookVkQuadSnapshot *sourceSnapshots)
 {
+    if(p && p->optimalOutput)(void)quad_fenced_copy(p); /* one mode for the whole submission */
     const BrookVkResult result=quad_pass_submit(p,scene,words,sources,count,output,plan,backdrop,holes,sourceSnapshots);
     if(p)memset(p->sourceModifiers,0,sizeof(p->sourceModifiers));
     return result;
@@ -966,7 +996,8 @@ static BrookVkResult quad_pass_submit(BrookVkQuadPass *p,const uint32_t *scene,s
             .flags=VK_SEMAPHORE_IMPORT_TEMPORARY_BIT,.handleType=VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT,.fd=fd};
         if(p->importSemaphore(p->device,&sf)!=VK_SUCCESS){close(fd);++p->waitCount;goto reject;}
         waits[p->waitCount]=semaphore;
-        stages[p->waitCount++]=VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+        // A copied source is read by the transfer that precedes the draw.
+        stages[p->waitCount++]=images[i]->upload?VK_PIPELINE_STAGE_TRANSFER_BIT:VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
     }
     if(vkResetCommandBuffer(p->command,0)!=VK_SUCCESS || vkResetFences(p->device,1,&p->fence)!=VK_SUCCESS)goto reject;
     VkCommandBufferBeginInfo begin={.sType=VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,.flags=VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
@@ -1009,16 +1040,26 @@ static BrookVkResult quad_pass_submit(BrookVkQuadPass *p,const uint32_t *scene,s
             if(m->uploaded && immutable[i])continue;
             struct BrookVkQuadSnapshot snapshot=snapshots[i];
             if(snapshot.pixels)snapshot.pixels+=m->offsetWords;
-            if(snapshot.pixels && m->shadowValid && snapshot.version && snapshot.version==m->shadowVersion)
+            if(snapshot.pixels && m->uploaded && snapshot.version && snapshot.version==m->uploadedVersion)
                 continue;
             const uint64_t bytes=(uint64_t)m->width*m->height*4;
+            /* A layer that changes everywhere (a game, a video) gains nothing from the
+             * shadow and pays a full copy into it every frame. Rest it for a while. */
+            if(snapshot.pixels && m->shadowRest){
+                --m->shadowRest;m->shadowValid=0;
+                distinct[next]=m;snapshots[next]=(struct BrookVkQuadSnapshot){NULL,snapshot.version};
+                regions[next]=(struct QuadUploadRect){0,0,m->width,m->height};++next;
+                continue;
+            }
             if(snapshot.pixels && !m->shadow && bytes<=64*1024*1024ull-p->shadowBytes){
                 m->shadow=malloc((size_t)bytes);
                 if(m->shadow)p->shadowBytes+=bytes;
             }
             struct QuadUploadRect rect={0,0,m->width,m->height};
             if(snapshot.pixels && m->shadowValid)rect=quad_upload_damage(snapshot.pixels,m->strideWords,m->shadow,m->width,m->height);
-            if(!rect.height){m->shadowVersion=snapshot.version;continue;}
+            if(!rect.height){m->shadowVersion=m->uploadedVersion=snapshot.version;continue;}
+            if(m->shadowValid && bytes>=QUAD_SHADOW_REST_BYTES &&
+               (uint64_t)rect.width*rect.height*4>=bytes-bytes/4)m->shadowRest=QUAD_SHADOW_REST_FRAMES;
             distinct[next]=m;snapshots[next]=snapshot;regions[next]=rect;++next;
         }
         externalFirst=next;
@@ -1182,7 +1223,7 @@ static BrookVkResult quad_pass_submit(BrookVkQuadPass *p,const uint32_t *scene,s
     for(unsigned i=1;i<=uploadCount;++i){
         struct QuadImage *m=distinct[i];
         m->uploaded=1;m->shadowValid=m->shadow && snapshots[i].pixels;
-        m->shadowVersion=snapshots[i].version;
+        m->shadowVersion=m->uploadedVersion=snapshots[i].version;
         if(m->shadowValid)quad_upload_save(m->shadow,m->width,snapshots[i].pixels,m->strideWords,regions[i]);
     }
     if(glass){
