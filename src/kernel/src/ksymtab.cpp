@@ -256,7 +256,7 @@ EXPORT_SYMBOL(NetWakeMsiPollThread);
 // Audio
 EXPORT_SYMBOL(AudioRegister);
 EXPORT_SYMBOL(AudioOutputControlState);
-EXPORT_SYMBOL(AudioSetHardwareOutputVolume);
+EXPORT_SYMBOL(AudioTrySetHardwareOutputVolume);
 EXPORT_SYMBOL(AudioRegisterWithHdaStatus);
 EXPORT_SYMBOL(AudioMixerRequestDefaultStaging);
 EXPORT_SYMBOL(AudioClockNowNs);

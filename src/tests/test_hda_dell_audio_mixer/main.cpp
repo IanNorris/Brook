@@ -34,12 +34,15 @@ int main(){
     assert(AudioSetOutputControl(BROOK_AUDIO_MUTED|20) && !AudioUserUnmuteRequested());
     const auto userSerial = AudioUserOutputControlSerial();
     const auto hardwareSerial = AudioHardwareOutputControlSerial();
-    AudioSetHardwareOutputVolume(80);
+    const auto initialControl = AudioOutputControlState();
+    assert(AudioTrySetHardwareOutputVolume(80,initialControl));
     assert(AudioOutputControl() == (BROOK_AUDIO_MUTED | 80) && !AudioUserUnmuteRequested());
     assert(AudioUserOutputControlSerial() == userSerial + 1);
     assert(AudioHardwareOutputControlSerial() == hardwareSerial + 1);
-    AudioSetHardwareOutputVolume(80);
-    AudioSetHardwareOutputVolume(101);
+    assert(!AudioTrySetHardwareOutputVolume(30,initialControl)); // stale USB read
+    assert(AudioOutputControl() == (BROOK_AUDIO_MUTED | 80));
+    assert(AudioTrySetHardwareOutputVolume(80,AudioOutputControlState()));
+    assert(!AudioTrySetHardwareOutputVolume(101,AudioOutputControlState()));
     assert(AudioHardwareOutputControlSerial() == hardwareSerial + 1);
     assert(AudioSetOutputControl(20) && !AudioUserUnmuteRequested()); // boot/settings do not authorize output
     assert(AudioSetUserOutputControl(BROOK_AUDIO_MUTED|20) && !AudioUserUnmuteRequested());

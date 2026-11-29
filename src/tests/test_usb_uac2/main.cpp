@@ -100,6 +100,21 @@ int main()
     assert(left.Changed(deviceMax, cap, 256, 1302));
     right.Wrote(cap, 1400);
     assert(right.Changed(cap - 64, cap, 256, 1501)); // rounding window expired
+    // EVO4: a capped maximum and its echo followed by several real turns
+    // within the echo window. The mapped level must keep falling.
+    Uac2VolumeReadback evo{};
+    assert(evo.Changed(deviceMax, cap, 256, 2000));
+    evo.Wrote(cap, 2001);
+    evo.Confirm(cap, 256);
+    assert(!evo.Changed(cap, cap, 256, 2002));
+    const int16_t down[] = {-5760, -6399, -7424};
+    uint32_t previous = 100;
+    for (auto q8 : down) {
+        assert(evo.Changed(q8, cap, 256, 2020));
+        const auto next = Uac2VolumePercent(q8, min, cap);
+        assert(next < previous && q8 < cap);
+        previous = next;
+    }
     uint8_t readOnly[sizeof(kEvo4)];
     for (unsigned i = 0; i < sizeof(kEvo4); ++i) readOnly[i] = kEvo4[i];
     for (unsigned i = 0; i < sizeof(kEvo4); i += readOnly[i]) {

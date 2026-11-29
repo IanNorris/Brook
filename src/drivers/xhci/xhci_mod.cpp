@@ -88,7 +88,7 @@ MODULE_IMPORT_SYMBOL(KernelWorkerStart);
 MODULE_IMPORT_SYMBOL(AudioRegister);
 MODULE_IMPORT_SYMBOL(AudioClockNowNs);
 MODULE_IMPORT_SYMBOL(AudioOutputControlState);
-MODULE_IMPORT_SYMBOL(AudioSetHardwareOutputVolume);
+MODULE_IMPORT_SYMBOL(AudioTrySetHardwareOutputVolume);
 MODULE_IMPORT_SYMBOL(SchedulerSleepMs);
 MODULE_IMPORT_SYMBOL(PlatformPowerAddQuiesce);
 MODULE_IMPORT_SYMBOL(PciQuiesceFunctionForReset);
@@ -5330,6 +5330,7 @@ struct XhciUacStream {
     uint32_t noticePending = 0, notices = 0, rejectedNotices = 0, noticeData = 0, noticeIndex = 0;
     uint32_t volumeChannels = 0;
     Uac2VolumeReadback volumeReadback[3]{};
+    bool volumeUnsafe = false;
     uint16_t volumeStep[3]{};
     int16_t deviceVolumeMax = 0;
     int16_t lastKnobQ8 = 0;
@@ -5478,6 +5479,8 @@ static void XhciUacQueueData()
     Trb& trb = XhciUacSlot(s.dataRing, s.dataEnq, s.dataCycle, index);
     const uint32_t frames = s.pacer.Next();
     uint8_t* out = s.dataBuf + index * UAC_DATA_SLOT;
+    const bool unsafe = __atomic_load_n(&s.volumeUnsafe, __ATOMIC_ACQUIRE);
+    const bool mixerAuthorized = !s.volumeControl || (AudioOutputControlState() & AudioUserUnmuteBit);
     if (s.flushRequested) { s.mixRead = s.mixWrite; s.primed = false; s.flushRequested = false; }
     for (uint32_t f = 0; f < frames; ++f) {
         int32_t left = 0, right = 0;
@@ -5488,12 +5491,13 @@ static void XhciUacQueueData()
             if (!s.primed && level >= UAC_MIX_PRIME) s.primed = true;
             if (s.primed && level) {
                 const uint32_t at = (s.mixRead % UAC_MIX_FRAMES) * 2;
-                left = g_uacMix[at]; right = g_uacMix[at + 1];
+                if (mixerAuthorized) { left = g_uacMix[at]; right = g_uacMix[at + 1]; }
                 __atomic_store_n(&s.mixRead, s.mixRead + 1, __ATOMIC_RELEASE);
                 ++s.mixFramesOut;
             } else if (s.primed) { s.primed = false; ++s.mixUnderflows; }
         }
         if (s.tone.Active()) { const int16_t v = s.tone.NextSample(); left += v; right += v; }
+        if (unsafe) left = right = 0;
         if (left > 32767) left = 32767; else if (left < -32768) left = -32768;
         if (right > 32767) right = 32767; else if (right < -32768) right = -32768;
         for (uint32_t c = 0; c < s.desc.channels; ++c) {
@@ -5558,62 +5562,92 @@ static void XhciUacThread(void*)
     s.running = false;
 }
 
-// Feature-unit level, on its own worker so a slow or failing control
-// endpoint can never stall the isochronous refill: explicit override, else
-// (mixer mode) the user's explicit unmute of an unmuted mixer, else minimum.
+// Keep feature-unit I/O off the isochronous refill worker. A knob change
+// supersedes the local target until Brook changes the mixer again.
 // Failures back off from 200 ms to 5 s.
 static volatile bool g_uacControlRunning = false;
 static void XhciUacControlThread(void*)
 {
     auto& s = g_uac;
     uint64_t retryAt = 0; uint32_t backoff = 200;
-    int pendingPercent = -1;
-    uint32_t pendingControl = 0;
+    uint32_t observedControl = AudioOutputControlState();
+    int16_t previousBaseline = 0;
+    int16_t target = s.volumeMin;
+    bool writePending = false;
+    bool first = true;
+    uint32_t overCapChannels = 0;
     while (s.active && !s.stopRequested && !g_devices[s.device].gone) {
         auto& dev = g_devices[s.device];
+        const uint32_t controlBeforeRead = AudioOutputControlState();
+        bool external = false;
+        int16_t latest = s.volumeMin;
         const uint32_t pending = __atomic_exchange_n(&s.noticePending, 0u, __ATOMIC_ACQ_REL);
         if (s.volumeControl && pending) {
-            const uint32_t controlBeforeRead = AudioOutputControlState();
-            bool external = false;
-            int16_t latest = s.volumeMin;
             for (unsigned channel = 0; channel <= 2; ++channel) {
                 const uint8_t bit = 1u << channel;
                 if (!(pending & bit)) continue;
                 int16_t q8 = 0;
                 if (!XhciUacGetVolume(dev, channel, q8)) continue;
+                if (q8 > s.volumeMax) overCapChannels |= bit;
+                else overCapChannels &= ~uint32_t(bit);
                 if (!s.volumeReadback[channel].Changed(q8, s.volumeMax, s.volumeStep[channel], ApicTickCount())) continue;
                 external = true;
                 if (q8 > latest) latest = q8;
             }
-            if (external) {
-                s.lastKnobQ8 = latest;
-                ++s.knobChanges;
-                if (s.mixerMode && !s.fuOverride) {
-                    pendingPercent = int(Uac2VolumePercent(latest, s.volumeMin, s.unmutedQ8));
-                    pendingControl = controlBeforeRead;
-                }
-                s.fuKnown = false;
-            }
         }
         const uint32_t control = AudioOutputControlState();
-        if (control != pendingControl || s.fuOverride) pendingPercent = -1;
+        const bool override = s.fuOverride;
         const bool userUnmuted = (control & AudioUserUnmuteBit) && !(control & BROOK_AUDIO_MUTED);
-        const uint32_t percent = pendingPercent < 0 ? brook_audio_volume(control) : uint32_t(pendingPercent);
-        const int16_t want = s.fuOverride ? s.fuOverrideQ8 :
-            (s.mixerMode && userUnmuted && percent) ? s.unmutedQ8 : s.volumeMin;
+        const int16_t baseline = override ? s.fuOverrideQ8 :
+            (s.mixerMode && userUnmuted && brook_audio_volume(control)) ? s.unmutedQ8 : s.volumeMin;
+        const bool local = first || control != observedControl || baseline != previousBaseline;
+        first = false;
+        observedControl = control;
+        previousBaseline = baseline;
         const uint64_t now = ApicTickCount();
-        if (s.volumeControl && (!s.fuKnown || want != s.fuCurrentQ8) && now >= retryAt) {
-            const bool ok = XhciUacSetVolume(dev, want);
-            s.fuCurrentQ8 = want; s.fuKnown = ok;
-            KPrintf("uac: EVO4 volume %d/256 dB at tick %u (%s%s)\n", int(want), unsigned(now),
-                    s.fuOverride ? "command" : want != s.volumeMin ? "user unmute" : "minimum", ok ? "" : ", FAILED");
+        if (external) {
+            s.lastKnobQ8 = latest;
+            ++s.knobChanges;
+            s.fuCurrentQ8 = latest;
+            s.fuKnown = true;
+            const auto percent = Uac2VolumePercent(latest, s.volumeMin, s.volumeMax);
+            // Repeated over-cap notices keep the same pending correction.
+            // An in-range physical change cancels a stale correction.
+            bool accepted = false;
+            if (!local && control == controlBeforeRead && s.mixerMode && !override) {
+                accepted = AudioTrySetHardwareOutputVolume(percent, control);
+                if (accepted) {
+                    observedControl = (control & (AudioUserUnmuteBit | BROOK_AUDIO_MUTED)) | percent;
+                    previousBaseline = userUnmuted && percent ? s.unmutedQ8 : s.volumeMin;
+                    target = s.volumeMax;
+                    writePending = overCapChannels != 0;
+                }
+            }
+            if (overCapChannels) {
+                __atomic_store_n(&s.volumeUnsafe, true, __ATOMIC_RELEASE);
+                if (!accepted) { target = baseline; writePending = true; }
+            } else if (accepted) {
+                __atomic_store_n(&s.volumeUnsafe, false, __ATOMIC_RELEASE);
+            } else if (override || !s.mixerMode) {
+                target = baseline;
+                writePending = latest != baseline;
+            }
+        }
+        if (local) {
+            target = baseline;
+            writePending = overCapChannels || !s.fuKnown || s.fuCurrentQ8 != baseline;
+        }
+        if (s.volumeControl && writePending && now >= retryAt) {
+            const bool ok = XhciUacSetVolume(dev, target);
+            s.fuCurrentQ8 = target; s.fuKnown = ok;
+            KPrintf("uac: EVO4 volume %d/256 dB at tick %u (%s%s)\n", int(target), unsigned(now),
+                    override ? "command" : local ? "local mixer" : "volume correction", ok ? "" : ", FAILED");
             if (ok) {
+                writePending = false;
+                overCapChannels = 0;
+                retryAt = 0;
                 backoff = 200;
-                // Reapply the safe hardware baseline before raising software
-                // gain. Discard the notice if the user changed the mixer during I/O.
-                if (pendingPercent >= 0 && !s.fuOverride && AudioOutputControlState() == pendingControl)
-                    AudioSetHardwareOutputVolume(uint32_t(pendingPercent));
-                pendingPercent = -1;
+                __atomic_store_n(&s.volumeUnsafe, false, __ATOMIC_RELEASE);
             } else { retryAt = now + backoff; if (backoff < 5000) backoff *= 2; }
         }
         SchedulerSleepMs(20);
@@ -5668,9 +5702,13 @@ static bool XhciUacSetVolume(XhciDevice& dev, int16_t q8)
         auto& readback = s.volumeReadback[ch];
         readback.Wrote(q8, ApicTickCount());
         int16_t applied = 0;
-        if (s.notice.dci && XhciUacGetVolume(dev, ch, applied)) {
-            if (applied > s.volumeMax) failed |= bit;
-            else readback.Confirm(applied, s.volumeStep[ch]);
+        if (s.notice.dci) {
+            if (XhciUacGetVolume(dev, ch, applied)) {
+                if (applied > s.volumeMax) failed |= bit;
+                else readback.Confirm(applied, s.volumeStep[ch]);
+            } else if (__atomic_load_n(&s.volumeUnsafe, __ATOMIC_ACQUIRE)) {
+                failed |= bit;
+            }
         }
     }
     g_uacVolumeFailMask = failed;
@@ -5841,6 +5879,7 @@ static void XhciUacStart(XhciText& t, uint32_t rate, bool mixer)
     // epoch (the mixer sees the discontinuity and calls restart()).
     s.nativeDiscontinuity = g_uacAudioRegistered;
     s.fuOverride = false; s.fuKnown = false;
+    __atomic_store_n(&s.volumeUnsafe, false, __ATOMIC_RELEASE);
     for (auto& readback : s.volumeReadback) readback = {};
     for (auto& step : s.volumeStep) step = 0;
     s.lastKnobQ8 = 0; s.knobChanges = 0;
