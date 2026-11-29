@@ -43,11 +43,43 @@ extern "C" uint32_t FutexDescribeSharedMappings(uint16_t pid, uint64_t incarnati
 #include "thread_diag.h"
 #include "syscall_strace.h"
 #include "inotify.h"
+#include "strong_random.h"
+
+uint64_t SoftRandU64();
 
 namespace brook {
 
 
 // ---- Helpers ----
+
+static constexpr char ProcBootIdPath[] = "sys/kernel/random/boot_id";
+static constexpr char ProcUserNsLimitPath[] = "sys/user/max_user_namespaces";
+static constexpr uint32_t ProcBootIdBytes = 37;
+static char g_procBootId[ProcBootIdBytes + 1];
+
+static void InitBootId()
+{
+    uint8_t bytes[16];
+    if (!StrongRandomBytes(bytes, sizeof(bytes))) {
+        // A boot ID is a public boot discriminator, not an authentication secret.
+        for (unsigned offset = 0; offset < sizeof(bytes); offset += 8) {
+            const auto word = SoftRandU64();
+            for (unsigned i = 0; i < 8; ++i) bytes[offset + i] = uint8_t(word >> (8 * i));
+        }
+    }
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    const char* hex = "0123456789abcdef";
+    auto* out = g_procBootId;
+    for (unsigned i = 0; i < sizeof(bytes); ++i) {
+        if (i == 4 || i == 6 || i == 8 || i == 10) *out++ = '-';
+        *out++ = hex[bytes[i] >> 4];
+        *out++ = hex[bytes[i] & 15];
+    }
+    *out = '\n';
+}
+
+
 
 static uint32_t ProcStrLen(const char* s)
 {
@@ -418,25 +450,88 @@ static Vnode* GenOverflowId()
     char* end=U64ToDec(text,UserIdOverflow);*end++='\n';*end=0;
     return MakeProcVnode(text,uint32_t(end-text));
 }
+static int ProcUserNsLimitRead(Vnode* node, void* buffer, uint64_t length, uint64_t* offset)
+{
+    const auto* opened = static_cast<ProcPriv*>(node->priv);
+    char text[16];
+    char* end = U64ToDec(text, ProcessUserNamespaceLimitRead(opened->userNamespace));
+    *end++ = '\n';
+    const uint64_t bytes = end - text;
+    if (*offset >= bytes) return 0;
+    if (length > bytes - *offset) length = bytes - *offset;
+    memcpy(buffer, text + *offset, length);
+    *offset += length;
+    return static_cast<int>(length);
+}
+static int ProcUserNsLimitWrite(Vnode* node, const void* data, uint64_t length, uint64_t* offset)
+{
+    if (*offset || !length || length > 16) return -22;
+    auto* opened = static_cast<ProcPriv*>(node->priv);
+    if (int error = ProcessUserNamespaceLimitWrite(opened->userNamespace, static_cast<const char*>(data), length))
+        return error;
+    *offset += length;
+    return static_cast<int>(length);
+}
+static int ProcUserNsLimitStat(Vnode* node, VnodeStat* stat)
+{
+    const int result = ProcFileStat(node, stat);
+    const auto* opened = static_cast<ProcPriv*>(node->priv);
+    stat->mode = opened->userNamespace ? 0100644 : 0100444;
+    stat->uid = opened->userNamespace ? opened->userNamespace->owner : 0;
+    return result;
+}
+static VnodeOps g_procUserNsLimitOps = {ProcFileOpen, ProcUserNsLimitRead, ProcUserNsLimitWrite,
+                                        nullptr, ProcFileClose, ProcUserNsLimitStat, nullptr};
+
+static Vnode* OpenProcUserNsLimit(int flags, int* error)
+{
+    auto* scope = ProcessUserNamespaceAcquire(ProcessCurrent());
+    if ((flags & (VFS_O_WRITE | VFS_O_READWRITE)) && !ProcessUserNamespaceLimitCanWrite(scope)) {
+        UserNamespaceRelease(scope);
+        *error = -13;
+        return nullptr;
+    }
+    auto* node = MakeProcVnode(nullptr, 0, false, &g_procUserNsLimitOps);
+    if (!node) {
+        UserNamespaceRelease(scope);
+        *error = -12;
+        return nullptr;
+    }
+    static_cast<ProcPriv*>(node->priv)->userNamespace = scope;
+    return node;
+}
+
+// Read-only reporting of Brook's fixed unmapped-ID policy. These values are
+// shared with credential conversion, not mutable sysctl compatibility stubs.
+static Vnode* GenBootId()
+{
+    auto* text = static_cast<char*>(kmalloc(sizeof(g_procBootId)));
+    if (!text) return nullptr;
+    memcpy(text, g_procBootId, sizeof(g_procBootId));
+    return MakeProcVnode(text, ProcBootIdBytes);
+}
+
 // Fixed listings: /proc/sys, sys/kernel, sys/fs, sys/fs/inotify and /proc/net.
-enum ProcSysDirectory : uint8_t { ProcSysRoot, ProcSysKernel, ProcSysFs, ProcSysFsInotify, ProcNetDirectory };
+enum ProcSysDirectory : uint8_t { ProcSysRoot, ProcSysKernel, ProcSysFs, ProcSysFsInotify, ProcNetDirectory, ProcSysRandom, ProcSysUser };
 static const char* const g_procNetNames[]={"dev","tcp","udp","sockstat","route","if_inet6"};
 static constexpr uint32_t ProcNetFiles=sizeof(g_procNetNames)/sizeof(*g_procNetNames);
 // Order matches InotifyLimitValue's index.
 static const char* const g_procInotifyNames[]={"max_queued_events","max_user_instances","max_user_watches"};
 static int ProcSysReaddir(Vnode* node,DirEntry* out,uint32_t* cookie)
 {
-    static const char* const root[]={"kernel","fs"};
-    static const char* const kernel[]={"overflowuid","overflowgid"};
+    static const char* const root[]={"kernel","fs","user"};
+    static const char* const kernel[]={"overflowuid","overflowgid","random"};
     static const char* const fs[]={"inotify"};
     struct Listing { const char* const* names; uint32_t count; bool directories; };
-    const Listing listings[]={{root,2,true},{kernel,2,false},{fs,1,true},{g_procInotifyNames,3,false},{g_procNetNames,ProcNetFiles,false}};
+    static const char* const random[]={"boot_id"};
+    static const char* const user[]={"max_user_namespaces"};
+    const Listing listings[]={{root,3,true},{kernel,3,false},{fs,1,true},{g_procInotifyNames,3,false},{g_procNetNames,ProcNetFiles,false},{random,1,false},{user,1,false}};
     const uint8_t which=static_cast<ProcPriv*>(node->priv)->sysDirectory;
     if(which>=sizeof(listings)/sizeof(*listings))return 0;
     const auto& listing=listings[which];
     if(*cookie>=listing.count)return 0;
     *out={};ProcStrCopy(out->name,listing.names[*cookie],sizeof(out->name));
-    out->isDir=listing.directories;++*cookie;return 1;
+    out->isDir=listing.directories || (which==ProcSysKernel && *cookie==2);++*cookie;return 1;
 }
 static VnodeOps g_procSysDirOps={ProcFileOpen,ProcDirRead,ProcFileWrite,ProcSysReaddir,ProcDirClose,ProcDirStat,nullptr};
 static Vnode* MakeProcSysDirectory(uint8_t which)
@@ -2004,7 +2099,7 @@ static Vnode* MakePidDirectory(const ProcLookup& path, VnodeOps* ops)
 
 static Vnode* MakeProcNsDirectory(const ProcessSnapshot&);
 
-void ProcFsInit() { SerialPuts("procfs: initialised\n"); }
+void ProcFsInit() { InitBootId(); SerialPuts("procfs: initialised\n"); }
 
 static uint8_t ProcMapKind(const char* name) {
     return StrEqProc(name,"uid_map")?1:StrEqProc(name,"gid_map")?2:StrEqProc(name,"setgroups")?3:0;
@@ -2024,16 +2119,19 @@ static Vnode* GenPidUserMap(const ProcessSnapshot& snap,uint8_t kind) {
     auto* vn=MakeUserMapVnode(ns,kind);UserNamespaceRelease(ns);return vn;
 }
 
-Vnode* ProcFsOpen(const char* relPath, int /*flags*/)
+Vnode* ProcFsOpen(const char* relPath, int flags)
 {
     PathBuffer resolved;
     if(!resolved.allocate() || !ResolveProcPath(relPath,resolved,resolved.capacity()))return nullptr;
     if (!resolved[0]) return ProcFsOpenDir(resolved);
     for (uint32_t i = 0; i < NUM_GLOBAL; ++i)
         if (StrEqProc(resolved, g_globalEntries[i].name)) return g_globalEntries[i].gen();
+    if(StrEqProc(resolved,ProcBootIdPath))return GenBootId();
+    if(StrEqProc(resolved,ProcUserNsLimitPath)) { int error; return OpenProcUserNsLimit(flags,&error); }
     if(ProcOverflowPath(resolved))return GenOverflowId();
     if(StrEqProc(resolved,"sys") || StrEqProc(resolved,"sys/kernel") || StrEqProc(resolved,"sys/fs") ||
-       StrEqProc(resolved,"sys/fs/inotify") || StrEqProc(resolved,"net"))return ProcFsOpenDir(resolved);
+       StrEqProc(resolved,"sys/fs/inotify") || StrEqProc(resolved,"sys/user") ||
+       StrEqProc(resolved,"sys/kernel/random") || StrEqProc(resolved,"net"))return ProcFsOpenDir(resolved);
     if(int limit=ProcInotifyLimitIndex(resolved);limit>=0)return GenInotifyLimit(uint32_t(limit));
     if (StrEqProc(resolved, "net/route")) return GenNetRoute();
     if (StrEqProc(resolved, "net/if_inet6")) return GenNetIfInet6();
@@ -2057,9 +2155,24 @@ int ProcFsStatPath(const char* relPath, VnodeStat* st)
     PathBuffer resolved;
     if(!resolved.allocate())return -12;
     if(!ResolveProcPath(relPath,resolved,resolved.capacity()))return -1;
+    if (StrEqProc(resolved, ProcBootIdPath)) {
+        *st = {};
+        st->mode = 0100444; st->size = ProcBootIdBytes; st->nlink = 1;
+        return 0;
+    }
+    if (StrEqProc(resolved, ProcUserNsLimitPath)) {
+        *st = {};
+        auto* scope = ProcessUserNamespaceAcquire(ProcessCurrent());
+        st->mode = scope ? 0100644 : 0100444;
+        st->uid = scope ? scope->owner : 0;
+        st->nlink = 1;
+        UserNamespaceRelease(scope);
+        return 0;
+    }
     if(ProcOverflowPath(resolved)) {st->size=6;st->mode=0100444;st->isDir=false;return 0;}
     if (!resolved[0] || StrEqProc(resolved, "net") || StrEqProc(resolved,"sys") || StrEqProc(resolved,"sys/kernel") ||
-        StrEqProc(resolved,"sys/fs") || StrEqProc(resolved,"sys/fs/inotify"))
+        StrEqProc(resolved,"sys/fs") || StrEqProc(resolved,"sys/fs/inotify") ||
+        StrEqProc(resolved,"sys/kernel/random") || StrEqProc(resolved,"sys/user"))
     { st->size = 0; st->isDir = true; st->nlink = 2; return 0; }
     for (uint32_t i = 0; i < NUM_GLOBAL; ++i)
         if (StrEqProc(resolved, g_globalEntries[i].name))
@@ -2096,6 +2209,8 @@ Vnode* ProcFsOpenDir(const char* relPath)
     if (!resolved[0]) return MakeProcVnode(nullptr, 0, true, &g_procRootDirOps);
     if(StrEqProc(resolved,"sys"))return MakeProcSysDirectory(ProcSysRoot);
     if(StrEqProc(resolved,"sys/kernel"))return MakeProcSysDirectory(ProcSysKernel);
+    if(StrEqProc(resolved,"sys/kernel/random"))return MakeProcSysDirectory(ProcSysRandom);
+    if(StrEqProc(resolved,"sys/user"))return MakeProcSysDirectory(ProcSysUser);
     if(StrEqProc(resolved,"sys/fs"))return MakeProcSysDirectory(ProcSysFs);
     if(StrEqProc(resolved,"sys/fs/inotify"))return MakeProcSysDirectory(ProcSysFsInotify);
     if(StrEqProc(resolved,"net"))return MakeProcSysDirectory(ProcNetDirectory);

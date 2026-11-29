@@ -10,6 +10,9 @@ void ProcessSignalInfoToUser(Process* viewer,SignalInfo* info);
 UserNamespace* ProcessUserNamespaceAcquire(Process* process);
 // Caller owns the unpublished child or is changing its own single-threaded task.
 int ProcessUserNamespaceCreate(Process* task);
+uint32_t ProcessUserNamespaceLimitRead(const UserNamespace* scope);
+int ProcessUserNamespaceLimitWrite(UserNamespace* scope, const char* text, uint32_t length);
+bool ProcessUserNamespaceLimitCanWrite(const UserNamespace* scope);
 bool ProcessCapable(Process* process,UserNamespace* target,unsigned capability);
 // Scalar socket metadata only; grants no memory, directory, or FD-open capability.
 struct SocketIdentity;

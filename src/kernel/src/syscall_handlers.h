@@ -257,6 +257,7 @@ int64_t sys_link(uint64_t oldAddr, uint64_t newAddr, uint64_t,
 // syscall_file_ops.cpp
 int64_t sys_sync(uint64_t, uint64_t, uint64_t,
                  uint64_t, uint64_t, uint64_t);
+int64_t sys_syncfs(uint64_t fd, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
 int64_t sys_fsync(uint64_t fd, uint64_t, uint64_t,
                   uint64_t, uint64_t, uint64_t);
 int64_t sys_ftruncate(uint64_t fd, uint64_t length, uint64_t,

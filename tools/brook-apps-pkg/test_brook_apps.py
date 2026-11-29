@@ -6,6 +6,7 @@ import struct
 import sys
 import tempfile
 import unittest
+from unittest import mock
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -35,6 +36,10 @@ class Env(unittest.TestCase):
         self.old = dict(os.environ)
         os.environ['XDG_DATA_HOME'] = str(self.root / 'share')
         os.environ['HOME'] = str(self.root)
+        os.environ.pop('FLATPAK_USER_DIR', None)
+        entry_dirs = brook_apps.entry_dirs
+        self.enterContext(mock.patch.object(brook_apps, 'entry_dirs',
+                                            side_effect=lambda: entry_dirs()[:2]))
 
     def tearDown(self):
         os.environ.clear()
@@ -106,6 +111,18 @@ class Index(Env):
         self.desktop('org.x.App.desktop', 'Name=Flatpak\nExec=flatpak run org.x.App\n', 'flatpak/exports/share/applications')
         lines, _, _ = brook_apps.build_index(profile_bin=self.bin)
         self.assertEqual([l.split('\t')[0] for l in lines], ['User'])
+
+    def test_flatpak_user_export_launches_in_user_installation(self):
+        self.desktop('io.github.tfuxu.floodit.desktop',
+                     'Name=Flood It\nExec=flatpak run --branch=stable --arch=x86_64 '
+                     '--command=floodit io.github.tfuxu.floodit\n',
+                     'flatpak/exports/share/applications')
+        (self.root / "flatpak").touch()
+        lines, _, skipped = brook_apps.build_index(profile_bin=self.root)
+        self.assertEqual(skipped, [])
+        self.assertEqual(lines[0].split('\t')[1],
+                         f'{self.root}/flatpak run --user --branch=stable --arch=x86_64 '
+                         '--command=floodit io.github.tfuxu.floodit')
 
 
 class WebApp(unittest.TestCase):

@@ -3152,9 +3152,15 @@ static int Ext2VnodeChmod(Vnode* vn, uint16_t mode)
 static int Ext2SetInodeOwner(Ext2Mount* mnt, uint32_t ino, uint32_t uid, uint32_t gid)
 {
     Process* cur = ProcessCurrent();
-    if (cur && !ProcessCapable(cur,nullptr,CapChown)) return -1;
     Ext2Inode data;
     if (!Ext2ReadInode(mnt, ino, &data)) return -5;
+    if (cur && !ProcessCapable(cur, nullptr, CapChown)) {
+        const uint32_t owner = Ext2Uid(data);
+        const uint32_t group = Ext2Gid(data);
+        const auto access = ProcessFileAccess(cur, owner, gid, data.i_mode);
+        if (!access.owner || (uid != 0xffffffffu && uid != owner) ||
+            (gid != 0xffffffffu && gid != group && !access.group)) return -1;
+    }
     if (uid != 0xffffffffu) Ext2SetUid(data, uid);
     if (gid != 0xffffffffu) Ext2SetGid(data, gid);
     if ((data.i_mode & EXT2_S_IFMT) == EXT2_S_IFREG) {

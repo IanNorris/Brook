@@ -32,6 +32,10 @@ int main(){using namespace brook;
  caps.permitted=caps.effective=0;UserCapabilitiesExec(caps,true,true);assert(!caps.permitted);
  auto* parent=static_cast<UserNamespace*>(std::malloc(sizeof(UserNamespace)));*parent={};
  auto* held=static_cast<UserNamespace*>(std::malloc(sizeof(UserNamespace)));*held={};held->parent=parent;
+ parent->descendantLimit=1;
+ assert(UserNamespaceReserveDescendant(parent));held->chargedToAncestors=true;
+ assert(!UserNamespaceReserveDescendant(parent));
+ assert(!UserNamespaceReserveDescendant(held) && held->descendants==0);
  UserNamespaceRetain(parent);UserNamespaceRelease(parent);UserNamespaceRetain(held);UserNamespaceRelease(held);
  assert(frees==0);UserNamespaceRelease(held);assert(frees==2);puts("user namespace policy/lifetime passed");
 }
