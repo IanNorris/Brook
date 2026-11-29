@@ -142,7 +142,7 @@ static constexpr const char* g_defaultEnvp[] = {
     "NETSURFRES=/nix/store/gmnvrjdanknxjyp3ccjch8jybi126ayy-netsurf-brook-3.11-brook/share/netsurf/",
     "WAYLAND_DISPLAY=wayland-0",
     "DISPLAY=:0",
-    "XDG_RUNTIME_DIR=/tmp",
+    "XDG_RUNTIME_DIR=/run/user/1000",
     "TMPDIR=/tmp",
     "XCURSOR_PATH=/nix/store/aaipci08wnfa7d64lmd5vyn9l2bkihg5-brook-cursor-theme-0.1/share/icons",
     "XCURSOR_THEME=default",
@@ -1211,7 +1211,7 @@ static int ExecCommand(int argc, const char* const* argv, bool guardedDesktopBoo
                 if (*q == '/') base = q + 1;
             // The boot GPU provider is the same waylandd built with the Vulkan
             // compositor but runs as INTLWL.ELF; a second server would steal
-            // /tmp/wayland-0 and route every later app to CPU composition.
+            // the session socket and route every later app to CPU composition.
             const bool providerRunning = StrEq(base, "waylandd") &&
                 SchedulerFindProcessByBaseName("INTLWL.ELF");
             if (providerRunning || SchedulerFindProcessByBaseName(base))

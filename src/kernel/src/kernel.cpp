@@ -853,27 +853,45 @@ __attribute__((noreturn)) static void KernelMainBody(brook::BootProtocol* bootPr
     brook::CompatPathsProvisionBoot();
     brook::RtcConfigureBootTimezone();
 
-    // Optional read-only-media desktop: keep runtime sockets and user settings
-    // on bounded tmpfs instances. No persistent disk is replaced by default.
-    brook::VnodeStat volatileDesktop{};
-    if (brook::VfsStatPath("/etc/volatile-desktop", &volatileDesktop) == 0) {
-        const char* paths[] = {"/tmp", "/data"};
+    // Provision the desktop session and its legacy socket alias before any
+    // services start. The root-owned parents prevent other users replacing
+    // the runtime directory or alias.
+    {
+        constexpr char sessionPath[] = "/run/user";
+        constexpr char tmpPath[] = "/tmp";
+        constexpr char dataPath[] = "/data";
+        static_assert(brook::DesktopUid == 1000);
+        const char* paths[] = {sessionPath, tmpPath, dataPath};
         for (const char* path : paths) {
-            const uint16_t mode = path == paths[0] ? 01777 : 0755;
+            brook::VnodeStat st{};
+            if (path == dataPath && brook::VfsStatPath("/etc/volatile-desktop", &st) != 0) continue;
+            const uint16_t mode = path == tmpPath ? 01777 : 0755;
             brook::VfsPath root{}, target{};
             int error = brook::VfsPathRoot(&root);
             brook::VnodeStat stat{};
-            if (!error) {
-                error = brook::VfsStatAt(root, root, path, &stat);
-                if (error == -2) error = brook::VfsMkdirAt(root, root, path, mode, 0);
-                if (!error) error = brook::VfsPathResolve(root, root, path, &target);
+            if (!error && path == sessionPath) {
+                error = brook::VfsStatAt(root, root, "/run", &stat, false);
+                if (error == -2) error = brook::VfsMkdirAt(root, root, "/run", 0755, 0);
             }
             if (!error) {
-                const uint64_t quota = desktopShmBytes / 2 & ~uint64_t{4095};
+                error = brook::VfsStatAt(root, root, path, &stat, false);
+                if (error == -2) error = brook::VfsMkdirAt(root, root, path, mode, 0);
+                if (!error) error = brook::VfsPathResolve(root, root, path, &target, false);
+            }
+            if (!error) {
+                const uint64_t quota = path == sessionPath ? brook::TmpfsDefaultBytes :
+                    desktopShmBytes / 2 & ~uint64_t{4095};
                 auto* instance = brook::TmpfsCreate(0, 0, nullptr, 6, &error, mode, quota);
                 if (instance) {
-                    error = brook::VfsMountNamespaceMountFresh(brook::VfsMountNamespaceInitial(), target,
-                        "tmpfs", brook::TmpfsOperations(), instance, 0, 6);
+                    if (path == sessionPath)
+                        error = brook::TmpfsSeedEntry(instance, "1000", 0040700, 0, nullptr,
+                                                     brook::DesktopUid, brook::DesktopGid);
+                    if (path == tmpPath)
+                        error = brook::TmpfsSeedEntry(instance, "wayland-0", 0120777, 0,
+                                                     "/run/user/1000/wayland-0");
+                    if (!error)
+                        error = brook::VfsMountNamespaceMountFresh(brook::VfsMountNamespaceInitial(), target,
+                            "tmpfs", brook::TmpfsOperations(), instance, 0, 6);
                     if (error) brook::TmpfsDestroy(instance);
                 }
             }

@@ -11,8 +11,8 @@ SESSION_ENV = Path(__file__).resolve().parents[1] / "data/nix-wrappers/brook-ses
 
 def launch(root, **overrides):
     return subprocess.run(
-        ["bash", "-c", 'source "$1" "$2" || exit; exec env', "brook-run",
-         str(SESSION_ENV), str(root)],
+        ["bash", "-c", 'source "$1" "$2" "$3" || exit; exec env', "brook-run",
+         str(SESSION_ENV), str(root), str(root / "run/user")],
         env={"PATH": os.environ["PATH"], **overrides},
         capture_output=True,
         text=True,
@@ -21,7 +21,8 @@ def launch(root, **overrides):
 
 with TemporaryDirectory(prefix="brook-session-test-") as temporary:
     root = Path(temporary)
-    runtime = root / f"brook-{os.geteuid()}"
+    runtime = root / "run/user" / str(os.geteuid())
+    runtime.mkdir(mode=0o700, parents=True)
 
     result = launch(root, XDG_RUNTIME_DIR=str(root), XDG_SESSION_TYPE="x11")
     assert result.returncode == 0, result.stderr
@@ -30,7 +31,7 @@ with TemporaryDirectory(prefix="brook-session-test-") as temporary:
     assert env["XDG_CONFIG_DIRS"] == "/nix/profile/etc/xdg:/etc/xdg"
     assert env["GSETTINGS_SCHEMA_DIR"] == "/nix/profile/share/brook/gsettings"
     assert env["XDG_RUNTIME_DIR"] == str(runtime)
-    assert env["WAYLAND_DISPLAY"] == str(root / "wayland-0")
+    assert env["WAYLAND_DISPLAY"] == "wayland-0"
     assert env["QT_QPA_PLATFORMTHEME"] == "kde" and env["KDE_SESSION_VERSION"] == "6"
     assert runtime.stat().st_uid == os.geteuid()
     assert stat.S_IMODE(runtime.stat().st_mode) == 0o700
@@ -54,3 +55,12 @@ with TemporaryDirectory(prefix="brook-session-test-") as temporary:
     assert result.returncode != 0 and "private runtime directory" in result.stderr
     assert stat.S_IMODE(target.stat().st_mode) == 0o755
     assert not result.stdout
+
+    runtime.unlink()
+    result = launch(root)
+    assert result.returncode == 0, result.stderr
+    env = dict(line.split("=", 1) for line in result.stdout.splitlines())
+    assert env["WAYLAND_DISPLAY"] == str(root / "wayland-0")
+    legacy = root / f"brook-{os.geteuid()}"
+    assert env["XDG_RUNTIME_DIR"] == str(legacy)
+    assert stat.S_IMODE(legacy.stat().st_mode) == 0o700
