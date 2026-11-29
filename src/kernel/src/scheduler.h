@@ -37,6 +37,12 @@ void SchedulerBlock(Process* proc);
 // its wait records and unwind resources after return, then reach the ordinary
 // kernel-operation boundary. Never use for mutex/ownership-grant waits.
 void SchedulerBlockInterruptible(Process* proc);
+// Like SchedulerBlockInterruptible, but a pending ordinary signal does not
+// refuse the wait (senders still wake it). Only group termination (SIGKILL,
+// a fatal default signal, exit_group) cancels admission and resumes it. For
+// waits that check signals themselves or must not return EINTR; callers must
+// recheck ProcessFatalPending() (process.h) after every return.
+void SchedulerBlockKillable(Process* proc);
 
 // Unblock a process — move it from Blocked back to Ready queue.
 void SchedulerUnblock(Process* proc);

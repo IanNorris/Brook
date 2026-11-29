@@ -115,6 +115,29 @@ int main(){using namespace brook;
     CHECK(run(1,0,false,true,ProcessState::Stopped)==1);
     CHECK(stateAtYield==ProcessState::Stopped && removes==0 && voluntary==0);
     timerPending=1;CHECK(run(0,0,false,true)==0);timerPending=0;
+    // Killable waits (socket receives, tty input, vfork, wait4): a pending
+    // ordinary signal does not refuse admission (the caller checks signals
+    // itself); group termination does, and the wait is registered so
+    // SchedulerMarkTerminated resumes it while blocked.
+    auto killable=[&](uint64_t pending,bool terminal){
+        Process p;p.sigPending=pending;p.terminalPending=terminal;g_perCpu[0].currentProcess=&p;
+        removes=voluntary=yields=0;irq=true;bool registered=false;
+        hook=[&](Process* q){registered=q->depth==1;};
+        SchedulerBlockKillable(&p);hook={};
+        CHECK(irq && !p.interruptibleWait && !p.depth && registered);return yields;
+    };
+    CHECK(killable(0,false)==1);
+    CHECK(killable(1,false)==1);
+    CHECK(killable(0,true)==0);
+    CHECK(killable(1,true)==0);
+    {
+        // Registration is visible to the terminator while blocked.
+        Process p;g_perCpu[0].currentProcess=&p;bool seen=false;irq=true;
+        afterReadyRelease=[&]{seen=p.interruptibleWait && p.state==ProcessState::Blocked;};
+        hook=[&](Process*){};
+        SchedulerBlockKillable(&p);hook={};afterReadyRelease={};
+        CHECK(seen && !p.interruptibleWait);
+    }
     // Deterministic actual-body interleaving: last unlocked signal check found
     // none, signal publishes before block admission, unrelated code clears wake.
     hook=[](Process* p){__atomic_fetch_or(&p->sigPending,uint64_t(1),__ATOMIC_RELEASE);p->pendingWakeup=0;};

@@ -40,8 +40,16 @@ static inline void BlockRecordWaitSite(Process* proc, const void* frame)
 #endif
 }
 
-static void SchedulerBlockImpl(Process* proc, bool interruptible)
+// Uninterruptible: only an explicit wake (or wakeupTick) ends the wait.
+// Killable: also ends when the task's group is being terminated (fatal signal,
+// exit_group): SchedulerMarkTerminated resumes the registered wait, which the
+// caller observes as terminalPending. Ordinary signals do not end admission.
+// Interruptible: killable, and a deliverable pending signal ends admission.
+enum class BlockMode : uint8_t { Uninterruptible, Killable, Interruptible };
+
+static void SchedulerBlockImpl(Process* proc, BlockMode mode)
 {
+    const bool cancellable = mode != BlockMode::Uninterruptible;
     // UAF guard — same rationale as in DoSwitch.
     {
 #ifndef BROOK_SCHED_BLOCK_HOST_TEST
@@ -67,7 +75,7 @@ static void SchedulerBlockImpl(Process* proc, bool interruptible)
             proc->interruptibleWait = false;
             SchedLockRelease(g_readyLock, flags);
         }
-    } registration{proc, interruptible};
+    } registration{proc, cancellable};
 
     // Disable interrupts across the entire block+yield sequence to prevent
     // SchedulerTimerTick from firing between setting Blocked and yielding,
@@ -82,7 +90,7 @@ static void SchedulerBlockImpl(Process* proc, bool interruptible)
     // Registration and cancellation check are atomic with terminal publication.
     // If publication won before registration, return for caller-owned cleanup;
     // if it wins after, SchedulerMarkTerminated wakes this registered wait.
-    if (interruptible) {
+    if (cancellable) {
         proc->interruptibleWait = true;
         if (proc->terminalPending) {
             SchedLockRelease(g_readyLock, rlf3);
@@ -116,7 +124,7 @@ static void SchedulerBlockImpl(Process* proc, bool interruptible)
         return;
     }
 
-    if (interruptible) {
+    if (mode == BlockMode::Interruptible) {
         const uint64_t pending = ProcessPendingSignals(proc) |
                                  PosixTimerPending(proc);
         const uint64_t mask = __atomic_load_n(&proc->sigMask, __ATOMIC_ACQUIRE);
@@ -163,7 +171,7 @@ static void SchedulerBlockImpl(Process* proc, bool interruptible)
 __attribute__((noinline)) void SchedulerBlock(Process* proc)
 {
     BlockRecordWaitSite(proc, __builtin_frame_address(0));
-    SchedulerBlockImpl(proc, false);
+    SchedulerBlockImpl(proc, BlockMode::Uninterruptible);
 }
 
 __attribute__((noinline)) void SchedulerBlockInterruptible(Process* proc)
@@ -172,7 +180,17 @@ __attribute__((noinline)) void SchedulerBlockInterruptible(Process* proc)
     // Keep even otherwise-unprotected waits alive until their caller unwinds.
     // Leave retains the latch until syscall return; it is not a terminal boundary.
     SchedulerKernelRegionEnter(proc);
-    SchedulerBlockImpl(proc, true);
+    SchedulerBlockImpl(proc, BlockMode::Interruptible);
+    SchedulerKernelRegionLeave(proc);
+}
+
+__attribute__((noinline)) void SchedulerBlockKillable(Process* proc)
+{
+    BlockRecordWaitSite(proc, __builtin_frame_address(0));
+    // As above: termination defers to the caller's unwind, which must check
+    // terminalPending (ProcessFatalPending) after every return.
+    SchedulerKernelRegionEnter(proc);
+    SchedulerBlockImpl(proc, BlockMode::Killable);
     SchedulerKernelRegionLeave(proc);
 }
 

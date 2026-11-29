@@ -176,7 +176,7 @@ int64_t InotifyReadUser(InotifyHandle* handle, uint64_t address, uint64_t length
         // stays pending for SchedulerBlock.
         if (!waiters.nodes && waiters.add(handle, self)) continue;
         self->wakeupTick = ApicTickCount() + (waiters.nodes ? 100 : 10);
-        SchedulerBlock(self);
+        SchedulerBlockKillable(self);
     }
     if (result > 0 && !CopyToUser(address, staged, static_cast<uint32_t>(result))) result = -EFAULT;
     kfree(staged);

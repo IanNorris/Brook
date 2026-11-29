@@ -184,6 +184,8 @@ void WakeProcess(Process* p) { if(harness::g_wakeHook)harness::g_wakeHook(p); }
 void (*g_schedulerBlockHook)(brook::Process*);
 namespace brook {
 void SchedulerBlock(Process* p) { if(g_schedulerBlockHook)g_schedulerBlockHook(p);else g_pendingSignals=true; }
+// Killable waits are ordinary blocks to these tests (they replaced SchedulerBlock).
+void SchedulerBlockKillable(Process* p) { SchedulerBlock(p); }
 void SchedulerBlockInterruptible(Process* p) { if(harness::g_blockInterruptibleHook)harness::g_blockInterruptibleHook(p);else g_pendingSignals=true; }
 void SchedulerUnblock(Process* p) { if(harness::g_wakeHook)harness::g_wakeHook(p); }
 void KMutexInit(KMutex*) {}
