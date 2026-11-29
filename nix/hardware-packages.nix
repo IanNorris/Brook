@@ -38,9 +38,7 @@ let
     cat > $out/bin/hardware-dbus <<'SCRIPT'
     #!${pkgs.bash}/bin/bash
     export PATH=/nix/profile/bin:/boot/BIN
-    export XDG_RUNTIME_DIR=/tmp/brook-1000
-    mkdir -p "$XDG_RUNTIME_DIR"
-    chmod 700 "$XDG_RUNTIME_DIR"
+    source ${../data/nix-wrappers/brook-session-env.sh} /tmp || exit 1
     exec /nix/profile/bin/brook-dbus --config-file=/nix/profile/bin/brook-session.conf --address=unix:path=/tmp/brook-session-bus --nofork
     SCRIPT
     cat > $out/bin/hardware-message <<'SCRIPT'
