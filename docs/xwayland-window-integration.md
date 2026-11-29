@@ -217,6 +217,24 @@ to the existing native window operations. Maximize/minimize state flows back
 through X properties. This implements full-window maximization rather than
 independent horizontal/vertical modes; fullscreen is not implemented here.
 
+`_NET_WM_MOVERESIZE` accepts button 0 as well as 1 (29 Nov). EWMH lets a
+client leave the button unspecified, and Chromium/Electron always do for
+mouse drags (`X11Window::DispatchHostWindowDragMovement` sends 1 only for
+touch); the earlier button-1-only filter silently dropped every edge resize
+and drag move of frameless Electron windows (Claude Desktop). Directions 0-7
+start the kernel's interactive resize (`WM_BEGIN_RESIZE`), 8 its move. The
+keyboard variants (9, 10), cancel (11) and other buttons have no native
+counterpart and are logged and ignored; the kernel drag ends on primary
+release either way. The kernel applies the size on release (no live
+configure), clamped only to its global 200x100 minimum, so brook-xwm fits
+each native configure to the window's `WM_NORMAL_HINTS` (PMinSize, else
+PBaseSize; PMaxSize unless below the min) keeping the unmoved edge fixed,
+and waylandd's client-geometry path then resizes the native window to the
+fitted X size. Maximized, minimized and fullscreen configures are not
+fitted. Windows carry `_NET_WM_ALLOWED_ACTIONS`. Proof:
+`scripts/test_xwayland_moveresize_qemu.py` with
+`scripts/workloads/x11_moveresize_probe.c` (QEMU, int29c set copy).
+
 The fixed-message stream has bounded queues, framing for partial/coalesced
 reads, and fail-closed generation retirement on EOF, malformed messages or queue
 exhaustion. XID incarnations reject stale commands. Transient parent references

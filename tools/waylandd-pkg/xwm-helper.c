@@ -34,6 +34,7 @@ struct xwm {
     xcb_atom_t serial,protocols,delete_window,take_focus,hints,transient,motif;
     xcb_atom_t utf8,name,supporting,supported,active,wm_state;
     xcb_atom_t time_property,net_state,max_h,max_v,fullscreen,moveresize,change_state,net_pid;
+    xcb_atom_t allowed_actions,actions[8];unsigned action_count;
     xcb_timestamp_t timestamp;
     uint32_t time_counter;
     struct bxwm_message pending_focus;
@@ -296,6 +297,49 @@ static int initial_fullscreen(struct xwm *wm,xcb_window_t window) {
     }
     free(reply);return found;
 }
+/* ICCCM 4.1.2.3 WM_NORMAL_HINTS: flags, x, y, width, height, min_width,
+ * min_height, max_width, max_height, ... PMinSize (16) gives the minimum,
+ * else PBaseSize (8) stands in for it; PMaxSize (32) the maximum. A max
+ * smaller than the min, or zero, is ignored rather than pinning the window. */
+struct size_limits { uint32_t min_w,min_h,max_w,max_h; };
+static struct size_limits size_limits(struct xwm *wm,xcb_window_t window) {
+    struct size_limits l={0,0,0,0};
+    xcb_get_property_reply_t *reply=property(wm,window,XCB_ATOM_WM_NORMAL_HINTS,18);
+    if (reply && reply->format==32 && xcb_get_property_value_length(reply)>=9*4) {
+        const uint32_t *v=xcb_get_property_value(reply);
+        const int32_t *s=(const int32_t *)v;
+        if ((v[0]&16) && s[5]>0 && s[6]>0) { l.min_w=(uint32_t)s[5];l.min_h=(uint32_t)s[6]; }
+        else if ((v[0]&8) && xcb_get_property_value_length(reply)>=17*4 && s[15]>0 && s[16]>0) {
+            l.min_w=(uint32_t)s[15];l.min_h=(uint32_t)s[16];
+        }
+        if ((v[0]&32) && s[7]>0 && s[8]>0) { l.max_w=(uint32_t)s[7];l.max_h=(uint32_t)s[8]; }
+        if (l.max_w && l.max_w<l.min_w) l.max_w=0;
+        if (l.max_h && l.max_h<l.min_h) l.max_h=0;
+    }
+    free(reply);return l;
+}
+/* Fit a native size (an interactive resize ends here) to the client's
+ * limits. The edge that did not move stays put: a resize from the left or
+ * top that ran below the minimum grows back towards the moved edge. The
+ * published geometry then carries this configure's serial, so waylandd
+ * resizes the native window to match. Maximized and fullscreen sizes are
+ * the output's, not a resize, and are left alone. */
+static void fit_size_limits(struct xwm *wm,const struct window *w,unsigned flags,uint32_t values[4]) {
+    if (flags&(BXWM_MAXIMIZED|BXWM_FULLSCREEN|BXWM_MINIMIZED)) return;
+    const struct size_limits l=size_limits(wm,w->state.window);
+    int32_t x=(int32_t)values[0],y=(int32_t)values[1];uint32_t width=values[2],height=values[3];
+    uint32_t fit_w=width,fit_h=height;
+    if (l.min_w && fit_w<l.min_w) fit_w=l.min_w;
+    if (l.max_w && fit_w>l.max_w) fit_w=l.max_w;
+    if (l.min_h && fit_h<l.min_h) fit_h=l.min_h;
+    if (l.max_h && fit_h>l.max_h) fit_h=l.max_h;
+    if (fit_w==width && fit_h==height) return;
+    const int64_t old_right=(int64_t)w->state.x+w->state.width,old_bottom=(int64_t)w->state.y+w->state.height;
+    if (x!=w->state.x && (int64_t)x+width==old_right) x=(int32_t)(old_right-(int64_t)fit_w);
+    if (y!=w->state.y && (int64_t)y+height==old_bottom) y=(int32_t)(old_bottom-(int64_t)fit_h);
+    if (x<-32768 || x>32767 || y<-32768 || y>32767) return;
+    values[0]=(uint32_t)x;values[1]=(uint32_t)y;values[2]=fit_w;values[3]=fit_h;
+}
 static int command(struct xwm *wm,const struct bxwm_message *message) {
     if (!bxwm_valid(message,wm->generation,0)) return 0;
     struct window *w=find(wm,message->window);
@@ -315,6 +359,7 @@ static int command(struct xwm *wm,const struct bxwm_message *message) {
             xcb_change_property(wm->xcb,XCB_PROP_MODE_REPLACE,message->window,wm->wm_state,wm->wm_state,32,2,state);
         }
         uint32_t values[]={(uint32_t)message->x,(uint32_t)message->y,message->width,message->height};
+        fit_size_limits(wm,w,message->flags,values);
         xcb_configure_window(wm->xcb,message->window,XCB_CONFIG_WINDOW_X|XCB_CONFIG_WINDOW_Y|
             XCB_CONFIG_WINDOW_WIDTH|XCB_CONFIG_WINDOW_HEIGHT,values);
         // ICCCM 4.1.5/4.2.3: tell the client its root-relative client-area
@@ -323,8 +368,8 @@ static int command(struct xwm *wm,const struct bxwm_message *message) {
         // windows are never reparented here, so this matches the real one.
         xcb_configure_notify_event_t notify={.response_type=XCB_CONFIGURE_NOTIFY,
             .event=message->window,.window=message->window,.above_sibling=XCB_WINDOW_NONE,
-            .x=(int16_t)message->x,.y=(int16_t)message->y,.width=(uint16_t)message->width,
-            .height=(uint16_t)message->height,.border_width=0,.override_redirect=0};
+            .x=(int16_t)values[0],.y=(int16_t)values[1],.width=(uint16_t)values[2],
+            .height=(uint16_t)values[3],.border_width=0,.override_redirect=0};
         xcb_send_event(wm->xcb,0,message->window,XCB_EVENT_MASK_STRUCTURE_NOTIFY,(const char *)&notify);
         break;
     }
@@ -410,6 +455,10 @@ static int event(struct xwm *wm,xcb_generic_event_t *generic) {
         if (w) {
             uint32_t state[]={1,XCB_WINDOW_NONE};
             xcb_change_property(wm->xcb,XCB_PROP_MODE_REPLACE,e->window,wm->wm_state,wm->wm_state,32,2,state);
+            // EWMH _NET_WM_ALLOWED_ACTIONS: every native window operation.
+            if (wm->allowed_actions && wm->action_count)
+                xcb_change_property(wm->xcb,XCB_PROP_MODE_REPLACE,e->window,wm->allowed_actions,XCB_ATOM_ATOM,32,
+                    wm->action_count,wm->actions);
         }
         // InputOnly windows do not get native presentation, but still need
         // their ordinary X11 map request honored (grabs/focus/event routing).
@@ -509,9 +558,21 @@ static int event(struct xwm *wm,xcb_generic_event_t *generic) {
             w->state.serial=serial;w->serial_high_water=serial;
         } else if (w && !(w->state.flags&BXWM_OVERRIDE) && (w->state.flags&BXWM_MAPPED)) {
             struct bxwm_message request=w->state;
-            if (e->type==wm->moveresize && e->data.data32[3]==1 && e->data.data32[2]<=8) {
-                request.type=e->data.data32[2]==8?BXWM_BEGIN_MOVE:BXWM_BEGIN_RESIZE;
-                request.x=(int32_t)e->data.data32[2];
+            if (e->type==wm->moveresize) {
+                // EWMH: data.l[3] is the button driving the drag, 0 when the
+                // client does not say. Chromium and Electron always send 0
+                // for mouse drags (1 only for touch), GTK and Steam send 1.
+                // The native drag follows the primary button until release;
+                // other buttons, the keyboard variants (9, 10) and cancel
+                // (11) have no native counterpart and are ignored: a drag
+                // the native side began still ends on button release.
+                const uint32_t direction=e->data.data32[2],button=e->data.data32[3];
+                if (wm->trace || direction>8 || button>1)
+                    fprintf(stderr,"[brook-xwm] moveresize 0x%x direction=%u button=%u%s\n",w->state.window,
+                            direction,button,direction>8 || button>1?" ignored":"");
+                if (direction>8 || button>1) return 1;
+                request.type=direction==8?BXWM_BEGIN_MOVE:BXWM_BEGIN_RESIZE;
+                request.x=(int32_t)direction;
             } else if (e->type==wm->change_state && e->data.data32[0]==3) request.type=BXWM_MINIMIZE;
             else if (wm->protocol>=2 && e->type==wm->net_state && e->data.data32[0]<=2 &&
                 (e->data.data32[1]==wm->fullscreen || e->data.data32[2]==wm->fullscreen)) {
@@ -642,10 +703,23 @@ static int initialize(struct xwm *wm,int wm_fd) {
     xcb_change_property(wm->xcb,XCB_PROP_MODE_REPLACE,wm->root,wm->supporting,XCB_ATOM_WINDOW,32,1,&wm->support);
     xcb_change_property(wm->xcb,XCB_PROP_MODE_REPLACE,wm->support,wm->supporting,XCB_ATOM_WINDOW,32,1,&wm->support);
     xcb_change_property(wm->xcb,XCB_PROP_MODE_REPLACE,wm->support,wm->name,wm->utf8,8,9,"Brook XWM");
-    xcb_atom_t supported[]={wm->supporting,wm->name,wm->active,wm->net_state,wm->max_h,wm->max_v,
-        wm->moveresize,wm->fullscreen};
+    wm->allowed_actions=atom(wm,"_NET_WM_ALLOWED_ACTIONS");
+    static const char *const action_names[]={"_NET_WM_ACTION_MOVE","_NET_WM_ACTION_RESIZE",
+        "_NET_WM_ACTION_MINIMIZE","_NET_WM_ACTION_MAXIMIZE_HORZ","_NET_WM_ACTION_MAXIMIZE_VERT",
+        "_NET_WM_ACTION_CLOSE","_NET_WM_ACTION_FULLSCREEN"};
+    for (unsigned i=0;i<sizeof(action_names)/sizeof(action_names[0]);++i) {
+        if (i==6 && wm->protocol<2) break; // fullscreen requests are protocol 2
+        xcb_atom_t action=atom(wm,action_names[i]);
+        if (action) wm->actions[wm->action_count++]=action;
+    }
+    xcb_atom_t supported[16];uint32_t supported_count=0;
+    const xcb_atom_t always[]={wm->supporting,wm->name,wm->active,wm->net_state,wm->max_h,wm->max_v,
+        wm->moveresize,wm->allowed_actions};
+    for (unsigned i=0;i<sizeof(always)/sizeof(always[0]);++i) if (always[i]) supported[supported_count++]=always[i];
+    if (wm->protocol>=2) supported[supported_count++]=wm->fullscreen;
+    for (unsigned i=0;i<wm->action_count;++i) supported[supported_count++]=wm->actions[i];
     xcb_change_property(wm->xcb,XCB_PROP_MODE_REPLACE,wm->root,wm->supported,XCB_ATOM_ATOM,32,
-        sizeof(supported)/sizeof(supported[0])-(wm->protocol>=2?0:1),supported);
+        supported_count,supported);
     if (wm->scale>1 && !publish_scale_hints(wm)) return 0;
     set_root_cursor(wm,screens.data);
     if (wm->trace) trace_select(wm);
