@@ -850,6 +850,34 @@ class MissionControlTest(unittest.TestCase):
         self.assertEqual(p.returncode, 0, err)
         self.assertIn("ian -> coordinator: auth works", out)
 
+    def test_wait_msg_and_wait_ack_give_up_after_sustained_failures(self):
+        base = dict(os.environ, MC_TOKEN=self.token, MC_FAIL_LIMIT="2")
+        run = lambda env, *a: subprocess.run([sys.executable, str(HERE / "mc"), *a], env=env, capture_output=True, text=True, timeout=30)
+        for name, env in (("refused", dict(base, MC_URL="http://127.0.0.1:1")),
+                          ("bad token", dict(base, MC_URL=f"http://127.0.0.1:{self.port}", MC_TOKEN="wrong-token-wrong-token-wrong"))):
+            p = run(env, "wait-msg", "coordinator", "--interval", "0.3", "--from", "ian")
+            self.assertNotEqual(p.returncode, 0, name)
+            self.assertIn("listening on", p.stderr)
+            self.assertIn("restart this wait", p.stderr, name)
+            p = run(env, "wait-ack", "agents", "x", "--interval", "0.3")
+            self.assertNotEqual(p.returncode, 0, name)
+            self.assertTrue("restart this wait" in p.stderr or "HTTP 401" in p.stderr, p.stderr)
+
+    def test_wait_msg_retries_silently_through_a_brief_restart(self):
+        env = dict(os.environ, MC_TOKEN=self.token, MC_URL=f"http://127.0.0.1:{self.port}", MC_FAIL_LIMIT="20")
+        p = subprocess.Popen([sys.executable, str(HERE / "mc"), "wait-msg", "coordinator", "--from", "ian", "--timeout", "25", "--interval", "0.3"],
+                             env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        time.sleep(1.0)
+        self.stop()
+        time.sleep(1.5)
+        self.start()
+        time.sleep(1.5)
+        self.assertIsNone(p.poll())
+        self.hreq("POST", "/api/messages", {"thread": "coordinator", "text": "after restart"}, device=self.pair())
+        out, err = p.communicate(timeout=25)
+        self.assertEqual(p.returncode, 0, err)
+        self.assertIn("after restart", out)
+
     def test_mc_wait_msg_survives_restart_with_auth(self):
         # the websocket must reconnect with the Bearer token after the server restarts
         p = self.mc("wait-msg", "coordinator", "--timeout", "30", "--interval", "0.3", "--from", "ian")

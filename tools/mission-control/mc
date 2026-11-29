@@ -70,6 +70,7 @@ def ssl_context():
         except (OSError, ssl.SSLError) as e:
             sys.exit(f"mc: cannot load the CA file {CA_FILE} ({e}); set MC_CAFILE")
     return _ctx
+FAIL_LIMIT = float(os.environ.get("MC_FAIL_LIMIT", "60"))  # seconds of consecutive failures before a wait gives up
 COLLECTIONS = ("agents", "machines", "tasks", "events", "shots", "acks", "summons", "messages", "jobs")
 
 FIELDS = {
@@ -130,8 +131,16 @@ def wait_ack(collection, rid, timeout, interval, baseline="unset"):
         first = find_ack(collection, rid)
         baseline = first["at"] if first else None
     end = time.monotonic() + timeout if timeout else None
+    print(f"mc: waiting for an acknowledgement of {collection}/{rid} on {URL}", file=sys.stderr, flush=True)
+    bad_since = None
     while True:
         ack = find_ack(collection, rid)
+        if ack is False:  # unreachable, TLS or similar: retry briefly-down servers silently, give up after FAIL_LIMIT
+            bad_since = bad_since or time.monotonic()
+            if time.monotonic() - bad_since >= FAIL_LIMIT:
+                sys.exit(f"mc: wait-ack: {URL} unreachable or refusing for {FAIL_LIMIT:g}s; restart this wait (check MC_URL and the CA)")
+        else:
+            bad_since = None
         if ack and ack.get("at") != baseline:
             print(json.dumps(ack, sort_keys=True))
             return
@@ -240,12 +249,24 @@ def wait_msg(thread, timeout, frm, since, as_json, me, poll=5.0):
     """Block until a message newer than `since` arrives in `thread`. Survives restarts and long idle waits:
     the WebSocket only wakes us; every wake-up (and a slow 60 s timer) re-reads over HTTP, so nothing is missed
     across reconnects. While the socket is down we poll every `poll` s (no busy loop)."""
+    fail = {"since": None, "why": ""}
+
+    def failing(why):
+        fail["since"] = fail["since"] or time.monotonic()
+        fail["why"] = str(why)
+        if time.monotonic() - fail["since"] >= FAIL_LIMIT:
+            sys.exit(f"mc: wait-msg {thread}: {URL} failing for {FAIL_LIMIT:g}s ({fail['why']}); restart this wait (check MC_URL, the token and the CA)")
+
     def fresh(base):
         try:
             ms = fetch_messages(thread, since=base, frm=frm)
-        except SystemExit:
-            return None  # server down right now (or a stale token; the next poll re-reads the token file)
+        except SystemExit as e:
+            failing(e)  # server down right now (or a stale token; the next poll re-reads the token file)
+            return None
+        fail["since"] = None
         return [m for m in ms if m.get("from") != me or frm]
+
+    print(f"mc: listening on {URL} for {thread}" + (f" from {frm}" if frm else "") + (f" as {me}" if me else ""), file=sys.stderr, flush=True)
 
     if since is None:
         since = ""
@@ -254,7 +275,8 @@ def wait_msg(thread, timeout, frm, since, as_json, me, poll=5.0):
                 every = fetch_messages(thread)
                 since = every[-1]["id"] if every else ""
                 break
-            except SystemExit:
+            except SystemExit as e:
+                failing(e)
                 time.sleep(poll)
     end = time.monotonic() + timeout if timeout else None
     ws = None
