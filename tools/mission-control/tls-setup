@@ -60,30 +60,47 @@ def main():
     p.add_argument("--dir", type=Path, default=DEFAULT_DIR)
     p.add_argument("--san", action="append", default=[], metavar="DNS:name|IP:addr")
     p.add_argument("--port", type=int, default=9150)
+    p.add_argument("--new-ca", action="store_true", help="replace the CA (needed when the LAN address or names change: the CA is name-constrained)")
     a = p.parse_args()
     d = a.dir
     d.mkdir(parents=True, exist_ok=True)
     os.chmod(d, 0o700)
     ossl = openssl_cmd()
     ca_key, ca_crt = d / "ca.key", d / "ca.crt"
-    if not (ca_key.exists() and ca_crt.exists()):
-        old = os.umask(0o077)
-        try:
-            run(ossl, "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes", "-keyout", str(ca_key),
-                "-out", str(ca_crt), "-days", "3650", "-subj", "/CN=Brook Mission Control local CA",
-                "-addext", "basicConstraints=critical,CA:TRUE,pathlen:0", "-addext", "keyUsage=critical,keyCertSign,cRLSign",
-                "-addext", "subjectKeyIdentifier=hash")
-        finally:
-            os.umask(old)
-        print("created a new CA")
-    os.chmod(ca_key, 0o600)
-    os.chmod(ca_crt, 0o644)
     sans = ["DNS:localhost", "IP:127.0.0.1", "IP:::1", "DNS:" + socket.gethostname()]
     ip = lan_ip()
     if ip:
         sans.append("IP:" + ip)
     sans += a.san
     sans = list(dict.fromkeys(sans))
+    names_file = d / "ca-names.txt"
+    if (ca_key.exists() and ca_crt.exists()) and not a.new_ca:
+        allowed = set(names_file.read_text().split()) if names_file.exists() else set()
+        missing = [x for x in sans if x not in allowed]
+        if missing:
+            sys.exit("tls-setup: the CA is name-constrained and does not permit " + ", ".join(missing) + "; re-run with --new-ca (the CA must then be reinstalled on devices)")
+    else:
+        # The CA may only ever vouch for this board's own names, so a stolen ca.key cannot impersonate any other site.
+        nc = []
+        for x in sans:
+            kind, _, val = x.partition(":")
+            if kind == "IP":
+                mask = "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff" if ":" in val else "255.255.255.255"
+                nc.append(f"permitted;IP:{val}/{mask}")
+            else:
+                nc.append(f"permitted;DNS:{val}")
+        old = os.umask(0o077)
+        try:
+            run(ossl, "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes", "-keyout", str(ca_key),
+                "-out", str(ca_crt), "-days", "1825", "-subj", "/CN=Brook Mission Control local CA (this board only)",
+                "-addext", "basicConstraints=critical,CA:TRUE,pathlen:0", "-addext", "keyUsage=critical,keyCertSign,cRLSign",
+                "-addext", "subjectKeyIdentifier=hash", "-addext", "nameConstraints=critical," + ",".join(nc))
+        finally:
+            os.umask(old)
+        names_file.write_text("\n".join(sans) + "\n")
+        print("created a new name-constrained CA")
+    os.chmod(ca_key, 0o600)
+    os.chmod(ca_crt, 0o644)
     with tempfile.TemporaryDirectory(dir=d) as t:
         t = Path(t)
         ext = t / "ext"

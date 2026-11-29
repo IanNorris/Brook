@@ -1457,6 +1457,23 @@ class TlsTest(unittest.TestCase):
                         "-out", wrong.name, "-days", "1", "-subj", "/CN=other"], check=True, capture_output=True)
         self.assertNotEqual(run("get", "agents", MC_CAFILE=wrong.name).returncode, 0)
 
+    def test_ca_is_name_constrained_and_rejects_other_sites(self):
+        ossl, d = find_openssl(), self.dir / "tls"
+        text = subprocess.run([ossl, "x509", "-in", str(self.ca), "-noout", "-ext", "nameConstraints"], capture_output=True, text=True).stdout
+        self.assertIn("critical", text)
+        self.assertIn("127.0.0.1", text)
+        self.assertNotIn("example.com", text)
+        ext = self.dir / "leaf.ext"
+        ext.write_text("subjectAltName=DNS:example.com\nbasicConstraints=CA:FALSE\nextendedKeyUsage=serverAuth\n")
+        for cmd in ([ossl, "req", "-new", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes", "-keyout", str(self.dir / "l.key"), "-out", str(self.dir / "l.csr"), "-subj", "/CN=example.com"],
+                    [ossl, "x509", "-req", "-in", str(self.dir / "l.csr"), "-CA", str(self.ca), "-CAkey", str(d / "ca.key"), "-CAcreateserial", "-CAserial", str(self.dir / "l.srl"), "-out", str(self.dir / "l.crt"), "-days", "2", "-extfile", str(ext)]):
+            subprocess.run(cmd, check=True, capture_output=True)
+        v = subprocess.run([ossl, "verify", "-CAfile", str(self.ca), "-verify_hostname", "example.com", str(self.dir / "l.crt")], capture_output=True, text=True)
+        self.assertNotEqual(v.returncode, 0)
+        self.assertIn("permitted subtree violation", v.stdout + v.stderr)
+        ok = subprocess.run([ossl, "verify", "-CAfile", str(self.ca), "-verify_ip", "127.0.0.1", str(d / "server.crt")], capture_output=True, text=True)
+        self.assertEqual(ok.returncode, 0, ok.stdout + ok.stderr)
+
     def test_agent_token_still_403_on_drops_over_tls(self):
         with self.assertRaises(urllib.error.HTTPError) as cm:
             self.get("/api/drops")

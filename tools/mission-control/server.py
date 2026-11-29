@@ -1765,7 +1765,7 @@ CA_PAGE = """<!doctype html>
 h1{font-size:22px}h2{font-size:17px;margin:1.4em 0 .3em}.fp{font:15px/1.5 ui-monospace,monospace;background:#8882;padding:8px 10px;border-radius:8px;overflow-wrap:anywhere}
 a.btn{display:inline-block;border:1px solid #8888;border-radius:8px;padding:8px 14px;text-decoration:none}</style></head><body>
 <h1>Brook Mission Control: install the CA once</h1>
-<p>Mission Control serves HTTPS with a certificate from a private Brook CA. Install the CA on each of your devices, check the
+<p>Mission Control serves HTTPS with a certificate from a private Brook CA. This CA is constrained to this board only: it is limited by a critical name constraint to the board's own address and names, so devices will not accept it for any other website. Install the CA on each of your devices, check the
 fingerprint matches, then open the board over https.</p>
 <p><a class="btn" href="/ca.crt">Download ca.crt</a></p>
 <h2>SHA-256 fingerprint</h2><div class="fp">@FP@</div>
