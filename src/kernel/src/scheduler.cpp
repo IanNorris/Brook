@@ -1559,10 +1559,10 @@ static void ForkChildTrampoline()
         "mov 8(%%rax), %%r11\n\t"      // R11 = user RFLAGS (preserved)
         "mov 0(%%rax), %%rcx\n\t"      // RCX = user RIP (preserved)
         // Build IRETQ frame: push SS, RSP, RFLAGS, CS, RIP
-        "pushq $0x23\n\t"              // SS = user data segment
+        "pushq $" BROOK_SEL_LITERAL(BROOK_SEL_USER_DATA) "\n\t"              // SS = user data segment
         "pushq 16(%%rax)\n\t"          // RSP = user stack
         "pushq 8(%%rax)\n\t"           // RFLAGS
-        "pushq $0x2B\n\t"              // CS = user code segment
+        "pushq $" BROOK_SEL_LITERAL(BROOK_SEL_USER_CODE) "\n\t"              // CS = user code segment
         "pushq 0(%%rax)\n\t"           // RIP = user return address
         "xor %%eax, %%eax\n\t"         // RAX = 0 (fork child return)
         "swapgs\n\t"

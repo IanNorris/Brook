@@ -1,3 +1,4 @@
+#include "gdt.h"
 #include "ioapic_route_policy.h"
 #include "apic.h"
 #include "stall_watch.h"
@@ -276,14 +277,15 @@ void ValidateIretFrame(const uint64_t* frame)
     bool bad = false;
 
     // Validate CS is a known selector
-    if (cs != 0x08 && cs != 0x2B && cs != 0x28)
+    if (cs != GDT_KERNEL_CODE && cs != GDT_USER_CODE &&
+        cs != (GDT_USER_CODE & ~3u) && !GdtIsCompatCode(cs))
     {
         SerialPrintf("!!! IRET VALIDATE: bad CS=0x%lx\n", cs);
         bad = true;
     }
 
     // Validate SS matches expected value for the privilege level
-    uint64_t expectedSs = (cs & 3) ? 0x23 : 0x10;
+    uint64_t expectedSs = (cs & 3) ? GDT_USER_DATA : GDT_KERNEL_DATA;
     if (ss != expectedSs && ss != 0)
     {
         SerialPrintf("!!! IRET VALIDATE: bad SS=0x%lx (expected 0x%lx) CS=0x%lx\n",

@@ -91,7 +91,7 @@
 .endm
 
 // Macro for an exception without a CPU-pushed error code.
-.macro EXCEPTION_STUB_NOERR vector
+.macro EXCEPTION_STUB_NOERR vector, handler=HandleExceptionFull
 .global ExceptionStub\vector
 .type ExceptionStub\vector, @function
 ExceptionStub\vector:
@@ -135,7 +135,7 @@ ExceptionStub\vector:
 
     // C requires DF clear. The CPU-saved user flags remain in the IRET frame.
     cld
-    call HandleExceptionFull
+    call \handler
 
     // BRO-187: restore FPU after the handler, then RSP = frame base (r14).
     FPU_RESTORE_FROM_R15
@@ -248,3 +248,20 @@ ExceptionStub\vector:
 EXCEPTION_STUB_NOERR 6
 EXCEPTION_STUB_ERR 13
 EXCEPTION_STUB_ERR 14
+
+
+#ifdef BROOK_IA32_ENTRY
+// A software interrupt uses the same full hardware return frame as #UD.
+EXCEPTION_STUB_NOERR 128, HandleIa32Int80
+
+// AMD compat SYSCALL switches to CPL0 but leaves the unsanitized user RSP
+// active. Return ENOSYS without accessing that stack or calling C. SFMASK
+// keeps maskable interrupts off; NMI uses IST and paranoid GS handling.
+.global Ia32RejectCstar
+.type Ia32RejectCstar, @function
+Ia32RejectCstar:
+    movl %ecx, %ecx
+    movq $-38, %rax
+    sysretl
+.size Ia32RejectCstar, .-Ia32RejectCstar
+#endif
