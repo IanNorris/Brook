@@ -454,7 +454,7 @@ retry_poll:
                 }
                 if ((fds[i].events & POLLOUT) &&
                     usd->state == UnixSocketData::State::Connected && usd->txPipe &&
-                    (usd->txPipe->space() > 0 ||
+                    (usd->txPipe->unixWritable() ||
                      __atomic_load_n(&usd->txPipe->readers, __ATOMIC_ACQUIRE) == 0))
                 { ready++; break; }
             }

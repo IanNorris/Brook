@@ -107,6 +107,10 @@ struct UnixSocketData {
     // EPOLLET generation of a listening socket: bumped (before the wake)
     // whenever a connection is queued.
     volatile uint64_t listenGeneration;
+    // SO_SNDBUF / SO_RCVBUF as stored and reported (doubled, as Linux does);
+    // 0 = default. A set send buffer becomes the tx direction's fixed limit.
+    uint32_t sendBuffer;
+    uint32_t receiveBuffer;
     PipeBuffer* rxPipe;
     PipeBuffer* txPipe;
     UnixFdQueue* incomingFds; // fds arriving on rxPipe
@@ -174,6 +178,30 @@ static inline void UnixListenWakeEpoll(UnixSocketData* usd)
         WakeProcess(ew);
     }
 }
+
+// A new direction whose send limit follows the writing socket's SO_SNDBUF.
+PipeBuffer* UnixCreateDirection(const UnixSocketData* writer);
+void UnixSetSendLimit(PipeBuffer* pipe, uint32_t limit);
+
+// Layout-compatible with struct iovec.
+struct UnixIoSegment { uint64_t base; uint64_t length; };
+// Bytes to send: user (or kernel) segments consumed in order.
+struct UnixSendSource {
+    const UnixIoSegment* vectors;
+    uint64_t count;
+    bool user;
+    uint64_t index = 0, offset = 0;
+    // Copy the next bytes; returns how many (short after a user fault).
+    uint64_t Copy(char* target, uint64_t length);
+};
+int64_t UnixSocketSend(UnixSocketData* socket, bool nonblock, UnixSendSource& source, uint64_t length,
+                       const UnixFdSnap* descriptors, int count, bool noSignal,
+                       const UnixSenderCredentials* explicitCredentials);
+// Stream writev/sendmsg straight from a kernel snapshot of user iovecs.
+int64_t UnixSocketWriteVector(UnixSocketData* socket, bool nonblock, const UnixIoSegment* vectors,
+                              uint64_t count, uint64_t length, const UnixFdSnap* descriptors = nullptr,
+                              int descriptorCount = 0, bool noSignal = false,
+                              const UnixSenderCredentials* explicitCredentials = nullptr);
 
 int64_t UnixSocketWriteSome(UnixSocketData* socket,bool nonblock,
                             const char* bytes,uint64_t length,

@@ -9,6 +9,7 @@
 #include "syscall_pipe.h"
 #include "syscall_unix_socket.h"
 #include "syscall_socket.h"
+#include "unix_stream_queue.h"
 
 namespace brook {
 
@@ -34,144 +35,6 @@ UnixSenderCredentials UnixCurrentCredentials(Process* process)
 uint64_t UnixCurrentIncarnation(Process* process)
 {
     return process->isThread?process->leaderIncarnation:process->incarnation;
-}
-
-// The direction's pipe lock protects BOTH bytes and descriptor ownership.
-// Publishing descriptors separately lets a receiver steal them before their
-// bytes arrive; unsynchronized receivers can also install the same ref twice.
-static int64_t UnixStreamTryWrite(PipeBuffer* pipe, UnixFdQueue* queue,
-                                  const char* bytes, uint64_t length,
-                                  const UnixFdSnap* descriptors=nullptr, int count=0,
-                                  const UnixSenderCredentials* explicitCredentials=nullptr,bool record=false) {
-    auto* process = ProcessCurrent();
-    const auto sender = explicitCredentials ? *explicitCredentials :
-        UnixCaptureCredentials(process, ProcessReadIds(process,false).real, ProcessReadIds(process,true).real);
-    SpinLockAcquire(&pipe->lock);
-    bool merge = false;
-    if (!record && queue && queue->credentialHead != queue->credentialTail) {
-        auto& previous = queue->credentials[(queue->credentialHead + UNIX_FD_QUEUE_CAP - 1) % UNIX_FD_QUEUE_CAP];
-        merge = previous.sender.incarnation == sender.incarnation &&
-            previous.sender.raw.pid == sender.raw.pid &&
-            previous.sender.raw.uid == sender.raw.uid && previous.sender.raw.gid == sender.raw.gid;
-    }
-    const bool credentialRoom = !queue || merge ||
-        (queue->credentialHead + 1) % UNIX_FD_QUEUE_CAP != queue->credentialTail;
-    int64_t result=-EAGAIN;
-    if (!pipe->readers || pipe->unixReadShutdown || pipe->unixWriteShutdown) result=-EPIPE;
-    else if (!length && !record) result=0;
-    else if (record && length>=pipe->capacity) result=-90; // EMSGSIZE; never publish a prefix.
-    else if ((record?length<=pipe->space():pipe->space()!=0) && credentialRoom &&
-             (!count || (queue && (queue->head-queue->tail+UNIX_FD_QUEUE_CAP)%UNIX_FD_QUEUE_CAP+count<UNIX_FD_QUEUE_CAP))) {
-        uint32_t n=pipe->space();if (length<n)n=static_cast<uint32_t>(length);
-        if (n || record) {
-            for(int i=0;i<count;++i) {
-                queue->msgs[queue->head]=descriptors[i];
-                queue->offsets[queue->head]=queue->written;
-                queue->records[queue->head]=queue->credentialHead;
-                queue->head=(queue->head+1)%UNIX_FD_QUEUE_CAP;
-            }
-            uint32_t first=pipe->capacity-pipe->head;if(first>n)first=n;
-            if(first)memcpy(pipe->data+pipe->head,bytes,first);
-            if(n>first)memcpy(pipe->data,bytes+first,n-first);
-            pipe->head=(pipe->head+n)%pipe->capacity;
-            if(queue) {
-                queue->written += n;
-                if (merge) queue->credentials[(queue->credentialHead + UNIX_FD_QUEUE_CAP - 1) % UNIX_FD_QUEUE_CAP].end = queue->written;
-                else {
-                    queue->credentials[queue->credentialHead] = {queue->written, sender};
-                    queue->credentialHead = (queue->credentialHead + 1) % UNIX_FD_QUEUE_CAP;
-                }
-            }
-        }
-        result=n;
-    }
-    SpinLockRelease(&pipe->lock);return result;
-}
-static uint32_t UnixStreamTryRead(PipeBuffer* pipe, UnixFdQueue* queue,
-                                  char* bytes, uint64_t length,
-                                  UnixFdSnap* descriptors, int& count, UnixSenderCredentials* sender,
-                                  bool record=false,bool* consumed=nullptr,uint64_t* recordLength=nullptr,
-                                  bool peek=false) {
-    count=0;SpinLockAcquire(&pipe->lock);
-    if(consumed)*consumed=false;
-    if(recordLength)*recordLength=0;
-    if(record) {
-        if(!queue || queue->credentialTail==queue->credentialHead) {SpinLockRelease(&pipe->lock);return 0;}
-        const uint32_t slot=queue->credentialTail;
-        const auto& span=queue->credentials[slot];
-        const uint64_t size=span.end-queue->read;
-        uint32_t n=static_cast<uint32_t>(size<length?size:length);
-        if(sender)*sender=span.sender;
-        if(peek) {
-            // MSG_PEEK copies the record and leaves it, and its rights, queued.
-            uint32_t first=pipe->capacity-pipe->tail;if(first>n)first=n;
-            if(first)memcpy(bytes,pipe->data+pipe->tail,first);
-            if(n>first)memcpy(bytes+first,pipe->data,n-first);
-            if(consumed)*consumed=true;
-            if(recordLength)*recordLength=size;
-            SpinLockRelease(&pipe->lock);return n;
-        }
-        while(queue->tail!=queue->head && queue->records[queue->tail]==slot) {
-            descriptors[count++]=queue->msgs[queue->tail];
-            queue->tail=(queue->tail+1)%UNIX_FD_QUEUE_CAP;
-        }
-        uint32_t first=pipe->capacity-pipe->tail;if(first>n)first=n;
-        if(first)memcpy(bytes,pipe->data+pipe->tail,first);
-        if(n>first)memcpy(bytes+first,pipe->data,n-first);
-        // A short receive discards the rest of this record, including bytes
-        // beyond the supplied buffer. Following records remain untouched.
-        pipe->tail=(pipe->tail+static_cast<uint32_t>(size))%pipe->capacity;
-        queue->read=span.end;queue->credentialTail=(slot+1)%UNIX_FD_QUEUE_CAP;
-        if(consumed)*consumed=true;
-        if(recordLength)*recordLength=size;
-        SpinLockRelease(&pipe->lock);return n;
-    }
-    uint32_t n=pipe->count();if(length<n)n=static_cast<uint32_t>(length);
-    if(peek) {
-        // MSG_PEEK: copy without consuming bytes, rights or credentials.
-        // .NET waits for readability with a one-byte peek, so consuming here
-        // silently drops the first byte of the next message.
-        if(queue && n && sender && queue->credentialTail != queue->credentialHead) {
-            auto& span = queue->credentials[queue->credentialTail];
-            *sender = span.sender;
-            if (span.end - queue->read < n) n = static_cast<uint32_t>(span.end - queue->read);
-        }
-        uint32_t first=pipe->capacity-pipe->tail;if(first>n)first=n;
-        if(n)memcpy(bytes,pipe->data+pipe->tail,first);
-        if(n>first)memcpy(bytes+first,pipe->data,n-first);
-        SpinLockRelease(&pipe->lock);return n;
-    }
-    if(queue && n) {
-        if (sender && queue->credentialTail != queue->credentialHead) {
-            auto& span = queue->credentials[queue->credentialTail];
-            *sender = span.sender;
-            if (span.end - queue->read < n) n = static_cast<uint32_t>(span.end - queue->read);
-        }
-        // Stop before the next distinct descriptor group. A one-byte receive
-        // must never collect rights attached to a later byte in the stream.
-        bool first=true;uint64_t offset=0;
-        for(int i=queue->tail;i!=queue->head;i=(i+1)%UNIX_FD_QUEUE_CAP) {
-            uint64_t at=queue->offsets[i];
-            if(first) {offset=at;first=false;}
-            else if(at!=offset) {
-                if(at<queue->read+n)n=static_cast<uint32_t>(at-queue->read);
-                break;
-            }
-        }
-        while(queue->tail!=queue->head && queue->offsets[queue->tail]<queue->read+n) {
-            descriptors[count++]=queue->msgs[queue->tail];
-            queue->tail=(queue->tail+1)%UNIX_FD_QUEUE_CAP;
-        }
-        queue->read+=n;
-        while (queue->credentialTail != queue->credentialHead &&
-               queue->credentials[queue->credentialTail].end <= queue->read)
-            queue->credentialTail = (queue->credentialTail + 1) % UNIX_FD_QUEUE_CAP;
-    }
-    uint32_t first=pipe->capacity-pipe->tail;if(first>n)first=n;
-    if(n)memcpy(bytes,pipe->data+pipe->tail,first);
-    if(n>first)memcpy(bytes+first,pipe->data,n-first);
-    pipe->tail=(pipe->tail+n)%pipe->capacity;
-    SpinLockRelease(&pipe->lock);return n;
 }
 
 static inline int UnixFdQueueCount(const UnixFdQueue* q)
@@ -336,7 +199,10 @@ static void UnixDiscardIncoming(PipeBuffer* pipe, UnixFdQueue* queue)
         discarded[count++] = queue->msgs[queue->tail];
         queue->tail = (queue->tail + 1) % UNIX_FD_QUEUE_CAP;
     }
+    // Queued bytes can never be read now; return their memory and budget.
+    PipeChunk* chunks = pipe->chunked ? UnixQueueDiscard(pipe) : nullptr;
     SpinLockRelease(&pipe->lock);
+    UnixQueueFree(chunks);
     for (int i = 0; i < count; ++i) UnixFdSnapRelease(&discarded[i]);
 }
 
@@ -415,6 +281,28 @@ int UnixInstallSocket(Process* process, UnixSocketData* socket, uint32_t flags,
     return fd;
 }
 
+PipeBuffer* UnixCreateDirection(const UnixSocketData* writer)
+{
+    const uint32_t limit = writer && writer->sendBuffer ? writer->sendBuffer : UnixSendBufferDefault;
+    auto* pipe = PipeBufferCreateUnix(limit);
+    if (pipe) pipe->limitLocked = writer && writer->sendBuffer;
+    return pipe;
+}
+
+// SO_SNDBUF on a connected socket: the new limit applies to queued bytes at
+// once; a larger one can release a blocked writer.
+void UnixSetSendLimit(PipeBuffer* pipe, uint32_t limit)
+{
+    SpinLockAcquire(&pipe->lock);
+    __atomic_store_n(&pipe->streamLimit, limit, __ATOMIC_RELAXED);
+    pipe->limitLocked = true;
+    Process* writer = pipe->unixWritable() ? pipe->writerWaiter : nullptr;
+    if (writer) pipe->writerWaiter = nullptr;
+    SpinLockRelease(&pipe->lock);
+    if (writer) WakeProcess(writer);
+    PipeWakeEpoll(pipe, 4);
+}
+
 void UnixShutdownDirection(PipeBuffer* pipe, bool writer)
 {
     SpinLockAcquire(&pipe->lock);
@@ -448,65 +336,200 @@ uint32_t UnixSocketReady(UnixSocketData* socket,uint32_t events)
     bool writeClosed=tx->unixReadShutdown || tx->unixWriteShutdown || !tx->readers;
     bool room=socket->socketType!=5 || (socket->peerIncomingFds &&
         (socket->peerIncomingFds->credentialHead+1)%UNIX_FD_QUEUE_CAP!=socket->peerIncomingFds->credentialTail);
-    bool writable=(tx->space() && room) || writeClosed;
+    bool writable=(tx->unixWritable() && room) || writeClosed;
     SpinLockRelease(&tx->lock);
     return ((events&1)&&readable?1u:0u) | ((events&4)&&writable?4u:0u) |
         ((events&0x2000)&&readClosed?0x2000u:0u) | (readClosed&&writeClosed?0x10u:0u);
 }
 
-// User payloads never reach the ring copies, which run under pipe->lock: a
-// demand fault would sleep under the spinlock and a raced unmap would fault
-// the kernel. Small transfers use the inline buffer, larger ones kmalloc.
-// Kernel callers (recvmsg/sendmsg vector staging) pass upper-half pointers.
-struct UnixSocketStage {
-    char* bytes=nullptr;
-    char inline_[2048];
-    bool owned=false;
-    char* Get(uint64_t length) {
-        if(length<=sizeof(inline_)) return bytes=inline_;
-        bytes=static_cast<char*>(kmalloc(length));owned=bytes!=nullptr;return bytes;
-    }
-    ~UnixSocketStage(){if(owned)kfree(bytes);}
-};
+// The direction's pipe lock protects BOTH bytes and descriptor ownership:
+// rights and sender credentials are published in the same critical section
+// as the bytes they belong to. Publishing descriptors separately lets a
+// receiver steal them before their bytes arrive; unsynchronized receivers
+// can also install the same ref twice. Byte copies run outside that lock
+// (unix_stream_queue.h): user memory may fault and sleep.
+
 static bool UnixUserPointer(const void* bytes)
 {
     return reinterpret_cast<uint64_t>(bytes)<0x0000800000000000ULL;
 }
+
+uint64_t UnixSendSource::Copy(char* target,uint64_t length)
+{
+    uint64_t done=0;
+    while(done<length && index<count) {
+        uint64_t part=vectors[index].length-offset;
+        if(part>length-done)part=length-done;
+        if(part) {
+            uint64_t got=part;
+            if(user) got=CopyFromUserBytes(target+done,vectors[index].base+offset,part);
+            else memcpy(target+done,reinterpret_cast<const char*>(vectors[index].base)+offset,part);
+            done+=got;offset+=got;
+            if(got!=part)return done;
+        }
+        if(offset==vectors[index].length) {++index;offset=0;}
+    }
+    return done;
+}
+
+// Record the bytes just published: rights at the first byte of this write,
+// and the sender's credentials (a new span unless the last one is the same
+// sender, which a stream extends). Caller holds the pipe lock.
+static void UnixPublishMetadata(UnixFdQueue* queue,uint64_t bytes,const UnixFdSnap* descriptors,int count,
+                                const UnixSenderCredentials& sender,bool record)
+{
+    if(!queue)return;
+    for(int i=0;i<count;++i) {
+        queue->msgs[queue->head]=descriptors[i];
+        queue->offsets[queue->head]=queue->written;
+        queue->records[queue->head]=queue->credentialHead;
+        queue->head=(queue->head+1)%UNIX_FD_QUEUE_CAP;
+    }
+    bool merge=false;
+    if(!record && queue->credentialHead!=queue->credentialTail) {
+        auto& previous=queue->credentials[(queue->credentialHead+UNIX_FD_QUEUE_CAP-1)%UNIX_FD_QUEUE_CAP];
+        merge=previous.sender.incarnation==sender.incarnation && previous.sender.raw.pid==sender.raw.pid &&
+            previous.sender.raw.uid==sender.raw.uid && previous.sender.raw.gid==sender.raw.gid;
+    }
+    queue->written+=bytes;
+    if(merge)queue->credentials[(queue->credentialHead+UNIX_FD_QUEUE_CAP-1)%UNIX_FD_QUEUE_CAP].end=queue->written;
+    else {
+        queue->credentials[queue->credentialHead]={queue->written,sender};
+        queue->credentialHead=(queue->credentialHead+1)%UNIX_FD_QUEUE_CAP;
+    }
+}
+
+// Linux stream semantics: a blocking send waits until every byte is queued
+// (a signal ends it early with the count so far); a nonblocking one queues
+// what fits and fails with EAGAIN only when nothing does. A record is queued
+// whole or not at all.
+int64_t UnixSocketSend(UnixSocketData* socket,bool nonblock,UnixSendSource& source,uint64_t length,
+                       const UnixFdSnap* descriptors,int count,bool noSignal,
+                       const UnixSenderCredentials* explicitCredentials)
+{
+    if(socket->state!=UnixSocketData::State::Connected || !socket->txPipe)return -ENOTCONN;
+    auto* pipe=socket->txPipe;
+    auto* queue=socket->peerIncomingFds;
+    const bool record=socket->socketType==5;
+    if(record && length>=PIPE_BUF_UNIX_SIZE)return -90; // EMSGSIZE
+    auto* process=ProcessCurrent();
+    const auto sender=explicitCredentials ? *explicitCredentials :
+        UnixCaptureCredentials(process,ProcessReadIds(process,false).real,ProcessReadIds(process,true).real);
+    uint64_t done=0;
+    bool rightsPending=count>0;
+    auto pipeError=[&]()->int64_t {
+        if(done)return static_cast<int64_t>(done);
+        if(!noSignal)ProcessSendSignal(process,13);
+        return -EPIPE;
+    };
+    for(;;) {
+        KMutexLock(&pipe->writeGate);
+        UnixWriteSlot slot;
+        int64_t refusal=0;
+        bool published=false;
+        Process* reader=nullptr;
+        SpinLockAcquire(&pipe->lock);
+        if(!pipe->readers || pipe->unixReadShutdown || pipe->unixWriteShutdown) refusal=-EPIPE;
+        else if(!length && !record) refusal=1;
+        else {
+            const uint64_t want=length-done;
+            if(!record)UnixQueueAutotune(pipe,want);
+            const uint64_t room=UnixQueueRoom(pipe);
+            const bool credentialRoom=!queue ||
+                (queue->credentialHead+1)%UNIX_FD_QUEUE_CAP!=queue->credentialTail ||
+                (!record && queue->credentialHead!=queue->credentialTail); // may extend the last span
+            const bool rightsRoom=!rightsPending || (queue &&
+                (queue->head-queue->tail+UNIX_FD_QUEUE_CAP)%UNIX_FD_QUEUE_CAP+count<UNIX_FD_QUEUE_CAP);
+            if(record && length>pipe->streamLimit) refusal=-90;
+            else if((record ? want<=room : room!=0) && credentialRoom && rightsRoom) {
+                if(!want) {
+                    // An empty record: rights and credentials only.
+                    UnixPublishMetadata(queue,0,descriptors,count,sender,true);
+                    rightsPending=false;published=true;
+                    reader=pipe->readerWaiter;pipe->readerWaiter=nullptr;
+                    PipeWakeEpollRaw(pipe);
+                } else UnixQueuePlanWrite(pipe,want<room?want:room,record,slot);
+            } else {
+                refusal=-EAGAIN;
+                if(!nonblock && !socket->nonblock)pipe->writerWaiter=process;
+            }
+        }
+        SpinLockRelease(&pipe->lock);
+        if(refusal || published) {
+            KMutexUnlock(&pipe->writeGate);
+            if(reader)WakeProcess(reader);
+            if(published) {PipePollNotifyEdges(pipe,1|4,1);return 0;}
+            if(refusal==1)return 0;
+            if(refusal==-90)return -90;
+            if(refusal==-EPIPE)return pipeError();
+            if(nonblock || socket->nonblock)return done?static_cast<int64_t>(done):-EAGAIN;
+            __atomic_fetch_add(&pipe->fullWriteWaits,1,__ATOMIC_RELAXED);
+            process->wakeupTick=ApicTickCount()+10;SchedulerBlock(process);
+            if(HasPendingSignals()) {
+                SpinLockAcquire(&pipe->lock);
+                if(pipe->writerWaiter==process)pipe->writerWaiter=nullptr;
+                SpinLockRelease(&pipe->lock);
+                return done?static_cast<int64_t>(done):-EINTR;
+            }
+            continue;
+        }
+        // Fill the slot with the lock dropped: a private chunk, or the tail's
+        // free space which no reader touches until it is published.
+        uint64_t got=0;
+        if(UnixQueueAllocate(slot)) {
+            got=source.Copy(slot.target,slot.length);
+            if(record && got!=slot.length)got=0; // never publish part of a record
+        }
+        const bool fault=got!=slot.length;
+        bool closed=false;
+        SpinLockAcquire(&pipe->lock);
+        closed=!pipe->readers || pipe->unixReadShutdown || pipe->unixWriteShutdown;
+        if(closed)got=0;
+        PipeChunk* unused=UnixQueuePublish(pipe,slot,static_cast<uint32_t>(got));
+        if(got) {
+            UnixPublishMetadata(queue,got,descriptors,rightsPending?count:0,sender,record);
+            rightsPending=false;
+            reader=pipe->readerWaiter;pipe->readerWaiter=nullptr;
+            PipeWakeEpollRaw(pipe);
+        }
+        SpinLockRelease(&pipe->lock);
+        KMutexUnlock(&pipe->writeGate);
+        if(unused)kfree(unused);
+        if(got) {
+            if(reader)WakeProcess(reader);
+            PipePollNotifyEdges(pipe,1|4,1);
+        }
+        done+=got;
+        if(closed)return pipeError();
+        if(fault) {
+            if(done)return static_cast<int64_t>(done);
+            return slot.target ? -EFAULT : -ENOMEM;
+        }
+        if(record || done==length)return static_cast<int64_t>(done);
+    }
+}
+
 int64_t UnixSocketWriteSome(UnixSocketData* socket,bool nonblock,
                             const char* bytes,uint64_t length,
                             const UnixFdSnap* descriptors,int count,bool noSignal,
                             const UnixSenderCredentials* explicitCredentials) {
-    if(socket->state!=UnixSocketData::State::Connected || !socket->txPipe)return -ENOTCONN;
-    auto* pipe=socket->txPipe;
-    UnixSocketStage staged;
-    if(socket->socketType==5 && length>=pipe->capacity)return -90;
-    if(length && UnixUserPointer(bytes)) {
-        // A record is staged whole; a stream write takes at most one ring's
-        // worth per call and may return short, as before.
-        if(socket->socketType!=5 && length>=pipe->capacity)length=pipe->capacity-1;
-        if(!staged.Get(length))return -ENOMEM;
-        if(!CopyFromUser(staged.bytes,reinterpret_cast<uint64_t>(bytes),length))return -EFAULT;
-        bytes=staged.bytes;
-    }
-    for(;;) {
-        auto result=UnixStreamTryWrite(pipe,socket->peerIncomingFds,bytes,length,descriptors,count,explicitCredentials,socket->socketType==5);
-        if(result!=-EAGAIN) {
-            if(result==-EPIPE && !noSignal)ProcessSendSignal(ProcessCurrent(),13);
-            if(result>0 || (!result && socket->socketType==5)) {
-                if(auto* reader=pipe->readerWaiter) {pipe->readerWaiter=nullptr;WakeProcess(reader);}
-                PipeWakeEpoll(pipe,1);
-            }
-            return result;
-        }
-        if(nonblock || socket->nonblock)return -EAGAIN;
-        auto* self=ProcessCurrent();pipe->writerWaiter=self;
-        self->wakeupTick=ApicTickCount()+10;SchedulerBlock(self);
-        if(HasPendingSignals()) {
-            if(pipe->writerWaiter==self)pipe->writerWaiter=nullptr;
-            return -EINTR;
-        }
-    }
+    const UnixIoSegment segment{reinterpret_cast<uint64_t>(bytes),length};
+    UnixSendSource source{&segment,1,length && UnixUserPointer(bytes)};
+    return UnixSocketSend(socket,nonblock,source,length,descriptors,count,noSignal,explicitCredentials);
 }
+
+int64_t UnixSocketWriteVector(UnixSocketData* socket,bool nonblock,const UnixIoSegment* vectors,uint64_t count,
+                              uint64_t length,const UnixFdSnap* descriptors,int descriptorCount,bool noSignal,
+                              const UnixSenderCredentials* explicitCredentials)
+{
+    UnixSendSource source{vectors,count,true};
+    return UnixSocketSend(socket,nonblock,source,length,descriptors,descriptorCount,noSignal,explicitCredentials);
+}
+
+// A stream read returns what is queued up to `length`, stopping before the
+// next group of rights (a one-byte receive must never collect rights
+// attached to a later byte) and, when credentials are requested, at the end
+// of the sender's span. A record read consumes one whole record.
 int64_t UnixSocketReadSome(UnixSocketData* socket,bool nonblock,
                            char* bytes,uint64_t length,UnixFdSnap* descriptors,int& count,
                            UnixSenderCredentials* sender,uint64_t* recordLength,bool* consumed,bool peek) {
@@ -514,45 +537,133 @@ int64_t UnixSocketReadSome(UnixSocketData* socket,bool nonblock,
     if(consumed)*consumed=false;
     if(recordLength)*recordLength=0;
     if(socket->state!=UnixSocketData::State::Connected || !socket->rxPipe)return -ENOTCONN;
-    if(!length && socket->socketType!=5)return 0;
+    const bool record=socket->socketType==5;
+    if(!length && !record)return 0;
     auto* pipe=socket->rxPipe;
-    UnixSocketStage staged;
-    char* userTarget=nullptr;
-    if(length && UnixUserPointer(bytes)) {
-        // The ring holds at most capacity-1 bytes, so no read returns more.
-        if(length>=pipe->capacity)length=pipe->capacity-1;
-        if(!staged.Get(length))return -ENOMEM;
-        userTarget=bytes;bytes=staged.bytes;
-    }
+    auto* queue=socket->incomingFds;
+    const bool user=length && UnixUserPointer(bytes);
+    auto copy=[&](uint64_t at,const char* source,uint64_t part)->uint64_t {
+        if(user)return CopyToUserBytes(reinterpret_cast<uint64_t>(bytes)+at,source,part);
+        memcpy(bytes+at,source,part);return part;
+    };
+    auto* self=ProcessCurrent();
     for(;;) {
-        bool received=false;
-        auto n=UnixStreamTryRead(pipe,socket->incomingFds,bytes,length,descriptors,count,sender,
-            socket->socketType==5,&received,recordLength,peek);
-        if(consumed)*consumed=received;
-        if(n || received) {
-            if(!peek) {
-                if(auto* writer=pipe->writerWaiter) {pipe->writerWaiter=nullptr;WakeProcess(writer);}
-                PipeWakeEpoll(pipe,4);
+        KMutexLock(&pipe->readGate);
+        SpinLockAcquire(&pipe->lock);
+        uint64_t n=0,size=0;
+        bool have=false;
+        uint32_t slot=0;
+        if(record) {
+            if(queue && queue->credentialTail!=queue->credentialHead) {
+                slot=queue->credentialTail;
+                const auto& span=queue->credentials[slot];
+                size=span.end-queue->read;
+                n=size<length?size:length;
+                if(sender)*sender=span.sender;
+                have=true;
             }
-            if(userTarget && n && !CopyToUser(reinterpret_cast<uint64_t>(userTarget),bytes,n)) {
-                // Callers release rights only from successful reads; the
-                // dequeued rights of a faulting read are dropped here.
-                for(int i=0;i<count;++i)UnixFdSnapRelease(&descriptors[i]);
-                count=0;
-                return -EFAULT;
+        } else {
+            n=pipe->streamQueued;if(length<n)n=length;
+            if(queue && n) {
+                if(sender && queue->credentialTail!=queue->credentialHead) {
+                    const auto& span=queue->credentials[queue->credentialTail];
+                    *sender=span.sender;
+                    if(span.end-queue->read<n)n=span.end-queue->read;
+                }
+                if(!peek) {
+                    bool first=true;uint64_t offset=0;
+                    for(int i=queue->tail;i!=queue->head;i=(i+1)%UNIX_FD_QUEUE_CAP) {
+                        const uint64_t at=queue->offsets[i];
+                        if(first) {offset=at;first=false;}
+                        else if(at!=offset) {
+                            if(at<queue->read+n)n=at-queue->read;
+                            break;
+                        }
+                    }
+                }
             }
-            return n;
+            have=n!=0;
         }
-        if(!__atomic_load_n(&pipe->writers,__ATOMIC_ACQUIRE) ||
-           __atomic_load_n(&pipe->unixReadShutdown,__ATOMIC_ACQUIRE) ||
-           __atomic_load_n(&pipe->unixWriteShutdown,__ATOMIC_ACQUIRE))return 0;
-        if(nonblock || socket->nonblock)return -EAGAIN;
-        auto* self=ProcessCurrent();pipe->readerWaiter=self;
-        self->wakeupTick=ApicTickCount()+10;SchedulerBlock(self);
-        if(HasReadInterruptSignal()) {
-            if(pipe->readerWaiter==self)pipe->readerWaiter=nullptr;
-            return -EINTR;
+        if(!have) {
+            const bool closed=!pipe->writers || pipe->unixReadShutdown || pipe->unixWriteShutdown;
+            const bool wait=!closed && !nonblock && !socket->nonblock;
+            if(wait)pipe->readerWaiter=self;
+            SpinLockRelease(&pipe->lock);
+            KMutexUnlock(&pipe->readGate);
+            if(closed)return 0;
+            if(!wait)return -EAGAIN;
+            self->wakeupTick=ApicTickCount()+10;SchedulerBlock(self);
+            if(HasReadInterruptSignal()) {
+                SpinLockAcquire(&pipe->lock);
+                if(pipe->readerWaiter==self)pipe->readerWaiter=nullptr;
+                SpinLockRelease(&pipe->lock);
+                return -EINTR;
+            }
+            continue;
         }
+        const UnixReadCursor cursor=UnixQueueCursor(pipe);
+        SpinLockRelease(&pipe->lock);
+        const uint64_t copied=UnixQueueCopyOut(cursor,n,copy);
+        if(copied!=n) {
+            // Nothing is consumed by a faulting record read or a stream read
+            // that copied nothing; a stream read keeps the prefix it copied.
+            if(record || !copied) {KMutexUnlock(&pipe->readGate);return -EFAULT;}
+            n=copied;
+        }
+        if(peek) {
+            // MSG_PEEK leaves bytes, rights and credentials queued. .NET waits
+            // for readability with a one-byte peek, so consuming here
+            // silently drops the first byte of the next message.
+            KMutexUnlock(&pipe->readGate);
+            if(record) {
+                if(consumed)*consumed=true;
+                if(recordLength)*recordLength=size;
+            }
+            return static_cast<int64_t>(n);
+        }
+        PipeChunk* release=nullptr;
+        Process* writer=nullptr;
+        SpinLockAcquire(&pipe->lock);
+        const bool wasWritable=pipe->unixWritable();
+        if(record) {
+            while(queue->tail!=queue->head && queue->records[queue->tail]==slot) {
+                descriptors[count++]=queue->msgs[queue->tail];
+                queue->tail=(queue->tail+1)%UNIX_FD_QUEUE_CAP;
+            }
+            // A short receive discards the rest of this record, including
+            // bytes beyond the supplied buffer. Later records stay queued.
+            UnixQueueConsume(pipe,size,release);
+            queue->read=queue->credentials[slot].end;
+            queue->credentialTail=(slot+1)%UNIX_FD_QUEUE_CAP;
+        } else {
+            if(queue) {
+                while(queue->tail!=queue->head && queue->offsets[queue->tail]<queue->read+n) {
+                    descriptors[count++]=queue->msgs[queue->tail];
+                    queue->tail=(queue->tail+1)%UNIX_FD_QUEUE_CAP;
+                }
+                queue->read+=n;
+                while(queue->credentialTail!=queue->credentialHead &&
+                      queue->credentials[queue->credentialTail].end<=queue->read)
+                    queue->credentialTail=(queue->credentialTail+1)%UNIX_FD_QUEUE_CAP;
+            }
+            UnixQueueConsume(pipe,n,release);
+        }
+        // Wake writers once the queue has drained to half its limit (and on
+        // every read after that while one is still waiting), not per read.
+        const bool notify=pipe->unixWritable() &&
+            (!wasWritable || count || record || pipe->writerWaiter);
+        if(notify) {
+            writer=pipe->writerWaiter;pipe->writerWaiter=nullptr;
+            PipeWakeEpollRaw(pipe);
+        }
+        SpinLockRelease(&pipe->lock);
+        KMutexUnlock(&pipe->readGate);
+        UnixQueueFree(release);
+        if(writer)WakeProcess(writer);
+        if(notify)PipePollNotifyEdges(pipe,1|4,4);
+        if(consumed)*consumed=record;
+        if(recordLength)*recordLength=size;
+        return static_cast<int64_t>(n);
     }
 }
 
