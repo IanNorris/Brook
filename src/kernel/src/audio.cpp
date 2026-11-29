@@ -127,23 +127,22 @@ uint32_t AudioHardwareOutputControlSerial()
     return __atomic_load_n(&g_hardwareControlSerial, __ATOMIC_ACQUIRE);
 }
 
-extern "C" void AudioSetHardwareOutputVolume(uint32_t percent)
+extern "C" bool AudioTrySetHardwareOutputControl(uint32_t control, uint32_t expected)
 {
-    if (percent > 100) return;
-    uint32_t previous = AudioOutputControlSnapshot();
-    uint32_t desired;
-    do {
-        // The knob can change the volume of a muted mixer. It cannot unmute it
-        // or grant the output authorization disabled by the boot marker.
-        desired = (previous & (BROOK_AUDIO_MUTED | AudioUserUnmuteBit)) | percent;
-        if (desired == previous) return;
-    } while (!__atomic_compare_exchange_n(&g_outputControl, &previous, desired, false,
-                                           __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE));
+    if (!brook_audio_control_valid(control)) return false;
+    // Hardware can report mute, but cannot grant output authorization. If
+    // the user changed the mixer during USB I/O, their newer choice wins.
+    const uint32_t desired = (expected & AudioUserUnmuteBit) | control;
+    uint32_t previous = expected;
+    if (!__atomic_compare_exchange_n(&g_outputControl, &previous, desired, false,
+                                      __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return false;
+    if (desired == expected) return true;
     __atomic_add_fetch(&g_userControlSerial, 1u, __ATOMIC_RELEASE);
     __atomic_add_fetch(&g_hardwareControlSerial, 1u, __ATOMIC_RELEASE);
 #ifndef BROOK_HOST_TEST
     CompositorWake();
 #endif
+    return true;
 }
 uint32_t AudioUserOutputControlSerial(){return __atomic_load_n(&g_userControlSerial,__ATOMIC_ACQUIRE);}
 bool AudioSetUserOutputControl(uint32_t control,bool explicitUnmute) {

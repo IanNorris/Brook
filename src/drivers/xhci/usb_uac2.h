@@ -14,6 +14,7 @@ struct Uac2Playback {
     uint8_t featureChannels = 0;    // logical channels of that feature unit
     uint32_t featureVolumeMask = 0; // bit n: channel n (0 = master) supports GET_CUR
     uint32_t featureVolumeWriteMask = 0;
+    uint32_t featureMuteMask = 0;
     uint8_t noticeEp = 0, noticeInterval = 0;
     uint16_t noticeMaxPacket = 0;
     uint8_t terminalId = 0;         // USB streaming input terminal
@@ -38,7 +39,7 @@ inline bool Uac2ParsePlayback(const uint8_t* d, uint32_t length, uint8_t wantBit
     out = {};
     struct Terminal { uint8_t id, clock; uint16_t type; };
     Terminal terminals[16]{}; unsigned terminalCount = 0;
-    struct Feature { uint8_t id, source, channels; uint32_t volume, write; };
+    struct Feature { uint8_t id, source, channels; uint32_t volume, write, mute; };
     Feature features[16]{}; unsigned featureCount = 0;
     struct Clock { uint8_t id, input; bool source; };
     Clock clocks[16]{}; unsigned clockCount = 0;
@@ -79,13 +80,14 @@ inline bool Uac2ParsePlayback(const uint8_t* d, uint32_t length, uint8_t wantBit
                 clocks[clockCount++] = {p[3], p[5], false};
             else if (sub == 6 && len >= 6 && featureCount < 16) {   // feature unit
                 const uint8_t n = uint8_t((len - 6) / 4);
-                uint32_t readable = 0, writable = 0;
+                uint32_t readable = 0, writable = 0, mute = 0;
                 for (uint8_t c = 0; c < n && c < 32; ++c) {
                     const uint8_t volume = (p[5 + 4 * c] >> 2) & 3;
+                    if (p[5 + 4 * c] & 1) mute |= 1u << c;
                     if (volume & 1) readable |= 1u << c;
                     if (volume == 3) writable |= 1u << c;
                 }
-                features[featureCount++] = {p[3], p[4], uint8_t(n ? n - 1 : 0), readable, writable};
+                features[featureCount++] = {p[3], p[4], uint8_t(n ? n - 1 : 0), readable, writable, mute};
             }
         } else if (type == 0x24 && candOk && len >= 3) {
             if (p[2] == 1 && len >= 16) { cand.terminalId = p[3]; cand.channels = p[10]; }
@@ -128,6 +130,7 @@ inline bool Uac2ParsePlayback(const uint8_t* d, uint32_t length, uint8_t wantBit
             out.featureId = features[i].id; out.featureChannels = features[i].channels;
             out.featureVolumeMask = features[i].volume;
             out.featureVolumeWriteMask = features[i].write;
+            out.featureMuteMask = features[i].mute;
         }
     out.found = out.clockId && out.dataEp && out.feedbackEp && out.subslot && out.channels &&
                 out.dataMaxPacket && (out.dataMaxPacket & 0x7ff) >= out.subslot * out.channels;
@@ -144,18 +147,22 @@ inline uint32_t Uac2StereoVolumeChannels(uint32_t mask)
 
 inline constexpr int16_t Uac2MixerLimitQ8 = -20 * 256;
 inline constexpr unsigned Uac2InterruptBytes = 6;
+inline constexpr unsigned Uac2MuteNoticeShift = 8;
 
 // Audio 2.0 Table 6-1. Endpoint/interface and vendor notifications do not
 // identify this feature unit. A master change requests a stereo refresh.
-inline uint32_t Uac2VolumeNotice(const Uac2Playback& p, const uint8_t* data, uint32_t length,
-                                uint32_t channels)
+inline uint32_t Uac2FeatureNotice(const Uac2Playback& p, const uint8_t* data, uint32_t length,
+                                 uint32_t volumeChannels, uint32_t muteChannels)
 {
     if (!data || length != Uac2InterruptBytes || data[0] || data[4] != p.controlInterface ||
         data[5] != p.featureId || !p.featureId) return 0;
     const uint8_t attribute = data[1], channel = data[2], selector = data[3];
-    if (!(attribute == 1 && selector == 2) &&
-        !(attribute == 3 && (selector == 0 || selector == 2))) return 0;
-    return channel == 0 ? channels : channel <= 2 ? channels & (1u << channel) : 0;
+    if (channel > 2 || (attribute != 1 && attribute != 3)) return 0;
+    const uint32_t affected = channel == 0 ? 7u : 1u << channel;
+    const bool unspecified = attribute == 3 && selector == 0;
+    const uint32_t volume = (unspecified || selector == 2) ? affected & volumeChannels : 0;
+    const uint32_t mute = (unspecified || selector == 1) ? affected & muteChannels : 0;
+    return volume | (mute << Uac2MuteNoticeShift);
 }
 
 inline constexpr int16_t Uac2VolumeFromLe(const uint8_t* bytes)
@@ -217,12 +224,22 @@ struct Uac2VolumeReadback {
     bool Changed(int16_t value, int16_t cap, uint16_t step, uint64_t now) {
         // A read above the cap requires correction even within one rounding step.
         if (value <= cap && known && last == value) return false;
+        if (value <= cap && now < echoUntil && MatchesWrite(value, step)) return false;
         known = true;
         last = value;
-        if (value <= cap && now < echoUntil && MatchesWrite(value, step)) return false;
-        echoUntil = 0;
         return true;
     }
+};
+
+// An accepted physical reading replaces any pending software target. Only
+// an over-cap channel leaves a write pending after a knob update.
+struct Uac2VolumeWritePlan {
+    int16_t target = 0;
+    bool pending = false;
+    bool capCorrection = false;
+
+    void Set(int16_t level, bool needed) { target = level; pending = needed; capCorrection = false; }
+    void Knob(int16_t cap, bool overCap) { target = cap; pending = capCorrection = overCap; }
 };
 
 // Explicit feedback for high speed: frames per microframe in 16.16. Devices

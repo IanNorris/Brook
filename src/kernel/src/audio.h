@@ -126,7 +126,7 @@ static constexpr uint32_t AudioUserUnmuteBit=1u<<16;
 uint32_t AudioOutputControlSnapshot();
 // Module-visible snapshot (same value), for drivers that gate hardware gain.
 extern "C" uint32_t AudioOutputControlState();
-extern "C" void AudioSetHardwareOutputVolume(uint32_t percent);
+extern "C" bool AudioTrySetHardwareOutputControl(uint32_t control, uint32_t expected);
 
 // --- Mixer API ---
 // All samples must be 44100 Hz, stereo, 16-bit signed LE before submission.
