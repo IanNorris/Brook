@@ -216,6 +216,60 @@ int main(int argc,char **argv) {
     request.data.data32[2]=0;
     xcb_send_event(c,0,screen->root,XCB_EVENT_MASK_SUBSTRUCTURE_REDIRECT|XCB_EVENT_MASK_SUBSTRUCTURE_NOTIFY,(const char *)&request);
     xcb_flush(c);action=receive(control,BXWM_BEGIN_RESIZE,id,0,0,0);assert(action.x==0 && action.identity==configured.identity);
+    // Chromium/Electron send button 0 ("unspecified") for mouse drags: both
+    // size and move directions start the native operation.
+    request.data.data32[3]=0;request.data.data32[2]=4;
+    xcb_send_event(c,0,screen->root,XCB_EVENT_MASK_SUBSTRUCTURE_REDIRECT|XCB_EVENT_MASK_SUBSTRUCTURE_NOTIFY,(const char *)&request);
+    xcb_flush(c);action=receive(control,BXWM_BEGIN_RESIZE,id,0,0,0);assert(action.x==4 && action.identity==configured.identity);
+    request.data.data32[2]=8;
+    xcb_send_event(c,0,screen->root,XCB_EVENT_MASK_SUBSTRUCTURE_REDIRECT|XCB_EVENT_MASK_SUBSTRUCTURE_NOTIFY,(const char *)&request);
+    xcb_flush(c);action=receive(control,BXWM_BEGIN_MOVE,id,0,0,0);assert(action.identity==configured.identity);
+    // Cancel (11), keyboard (9/10) and non-primary buttons have no native
+    // counterpart: the next resize seen is the following valid request.
+    const uint32_t ignored[][2]={{11,0},{9,0},{10,0},{3,3},{1,2}};
+    for (size_t i=0;i<sizeof(ignored)/sizeof(ignored[0]);++i) {
+        request.data.data32[2]=ignored[i][0];request.data.data32[3]=ignored[i][1];
+        xcb_send_event(c,0,screen->root,XCB_EVENT_MASK_SUBSTRUCTURE_REDIRECT|XCB_EVENT_MASK_SUBSTRUCTURE_NOTIFY,(const char *)&request);
+    }
+    request.data.data32[2]=7;request.data.data32[3]=0;
+    xcb_send_event(c,0,screen->root,XCB_EVENT_MASK_SUBSTRUCTURE_REDIRECT|XCB_EVENT_MASK_SUBSTRUCTURE_NOTIFY,(const char *)&request);
+    xcb_flush(c);action=receive(control,BXWM_BEGIN_RESIZE,id,0,0,0);assert(action.x==7);
+    {
+        // The window offers every native action.
+        xcb_atom_t allowed=atom(c,"_NET_WM_ALLOWED_ACTIONS"),resize_action=atom(c,"_NET_WM_ACTION_RESIZE");
+        xcb_get_property_reply_t *actions=xcb_get_property_reply(c,xcb_get_property(c,0,id,allowed,XCB_ATOM_ATOM,0,16),NULL);
+        int has_resize=0;
+        assert(actions && actions->format==32);
+        for (int i=0;i<xcb_get_property_value_length(actions)/4;++i)
+            if (((xcb_atom_t *)xcb_get_property_value(actions))[i]==resize_action) has_resize=1;
+        assert(has_resize);free(actions);
+    }
+    {
+        // WM_NORMAL_HINTS: a native size below the minimum (an interactive
+        // resize from the left edge) grows back with the right edge fixed;
+        // above the maximum it shrinks with the origin fixed.
+        uint32_t hints[18]={0};hints[0]=16|32;hints[5]=500;hints[6]=300;hints[7]=900;hints[8]=700;
+        xcb_change_property(c,XCB_PROP_MODE_REPLACE,id,XCB_ATOM_WM_NORMAL_HINTS,XCB_ATOM_WM_SIZE_HINTS,32,18,hints);
+        xcb_flush(c);
+        const int32_t right=configured.x+(int32_t)configured.width;
+        struct bxwm_message narrow=configured;narrow.width=300;narrow.height=200;narrow.x=right-300;
+        send_command(control,narrow,BXWM_CONFIGURE);
+        struct bxwm_message fitted=receive(control,BXWM_WINDOW,id,124,500,300);
+        assert(fitted.x==right-500 && fitted.y==configured.y);
+        xcb_get_geometry_reply_t *g=xcb_get_geometry_reply(c,xcb_get_geometry(c,id),NULL);
+        assert(g && g->width==500 && g->height==300 && g->x==right-500);free(g);
+        struct bxwm_message wide=configured;wide.width=1000;wide.height=800;
+        send_command(control,wide,BXWM_CONFIGURE);
+        fitted=receive(control,BXWM_WINDOW,id,124,900,700);
+        assert(fitted.x==configured.x && fitted.y==configured.y);
+        // A maximum below the minimum is malformed and does not pin the size.
+        hints[7]=100;hints[8]=100;
+        xcb_change_property(c,XCB_PROP_MODE_REPLACE,id,XCB_ATOM_WM_NORMAL_HINTS,XCB_ATOM_WM_SIZE_HINTS,32,18,hints);
+        xcb_flush(c);
+        send_command(control,wide,BXWM_CONFIGURE);receive(control,BXWM_WINDOW,id,124,1000,800);
+        xcb_delete_property(c,id,XCB_ATOM_WM_NORMAL_HINTS);xcb_flush(c);
+        send_command(control,configured,BXWM_CONFIGURE);receive(control,BXWM_WINDOW,id,124,640,360);
+    }
     request.type=atom(c,"WM_CHANGE_STATE");memset(&request.data,0,sizeof(request.data));request.data.data32[0]=3;
     xcb_send_event(c,0,screen->root,XCB_EVENT_MASK_SUBSTRUCTURE_REDIRECT|XCB_EVENT_MASK_SUBSTRUCTURE_NOTIFY,(const char *)&request);
     xcb_flush(c);action=receive(control,BXWM_MINIMIZE,id,0,0,0);assert(action.identity==configured.identity);
