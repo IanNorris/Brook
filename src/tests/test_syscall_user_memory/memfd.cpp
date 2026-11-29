@@ -97,7 +97,7 @@ static void TtyAndUnixStreamUnlockedCopies() {
     int64_t vector[2]={-1,-1};(void)vector;
     auto* a=static_cast<brook::UnixSocketData*>(calloc(1,sizeof(brook::UnixSocketData)));
     auto* b=static_cast<brook::UnixSocketData*>(calloc(1,sizeof(brook::UnixSocketData)));
-    auto* ab=brook::PipeBufferCreate(65536);ab->readers=ab->writers=1;
+    auto* ab=brook::PipeBufferCreateUnix(262144);ab->readers=ab->writers=1;
     a->state=b->state=brook::UnixSocketData::State::Connected;a->socketType=b->socketType=1;
     a->txPipe=ab;b->rxPipe=ab;a->refCount=b->refCount=1;
     __builtin_memcpy(reinterpret_cast<void*>(UserAddress(PageSize)),"stream-bytes",12);

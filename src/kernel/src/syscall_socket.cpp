@@ -18,6 +18,7 @@
 #include "syscall_timerfd.h"
 #include "syscall_memfd.h"
 #include "syscall_unix_socket.h"
+#include "unix_stream_queue.h"
 #include "syscall_drm.h"
 #include "syscall_poll.h"
 #include "syscall_epoll.h"
@@ -336,8 +337,10 @@ int64_t sys_connect(uint64_t fdVal, uint64_t addrVal, uint64_t addrLen,
         // The pending slot owns the server endpoints before connect returns.
         // A successful local stream connect queues a connection; it does not
         // wait for accept, and must survive the client closing immediately.
-        auto* pipeCS = PipeBufferCreate(PIPE_BUF_UNIX_SIZE);
-        auto* pipeSC = PipeBufferCreate(PIPE_BUF_UNIX_SIZE);
+        // The client's SO_SNDBUF bounds client->server; the accepted end
+        // starts with the default, as on Linux.
+        auto* pipeCS = UnixCreateDirection(usd);
+        auto* pipeSC = UnixCreateDirection(nullptr);
         auto* fdqCS = static_cast<UnixFdQueue*>(kmalloc(sizeof(UnixFdQueue)));
         auto* fdqSC = static_cast<UnixFdQueue*>(kmalloc(sizeof(UnixFdQueue)));
         if (!pipeCS || !pipeSC || !fdqCS || !fdqSC) {
@@ -699,6 +702,25 @@ int64_t sys_setsockopt(uint64_t fdVal, uint64_t levelVal, uint64_t optionVal,
         return SockSetReuse(index, optionVal == 2 ? SocketReuse::Address : SocketReuse::Port,
                            requested != 0);
     }
+    if (descriptor->type == FdType::UnixSocket && levelVal == 1 &&
+        (optionVal == 7 || optionVal == 32 || optionVal == 8 || optionVal == 33)) {
+        // SO_SNDBUF(FORCE) / SO_RCVBUF(FORCE): Linux stores twice the request,
+        // clamped to wmem_max/rmem_max and the minimum.
+        int32_t requested = 0;
+        if (length < sizeof(requested)) return -EINVAL;
+        if (!CopyFromUser(&requested, valueAddr, sizeof(requested))) return -EFAULT;
+        auto* socket = static_cast<UnixSocketData*>(descriptor->handle);
+        const bool send = optionVal == 7 || optionVal == 32;
+        const uint32_t value = UnixBufferFromRequest(requested, send);
+        if (!send) { __atomic_store_n(&socket->receiveBuffer, value, __ATOMIC_RELAXED); return 0; }
+        SpinLockAcquire(&g_unixRegistryLock);
+        socket->sendBuffer = value;
+        PipeBuffer* pipe = socket->state == UnixSocketData::State::Connected ? socket->txPipe : nullptr;
+        if (pipe) PipeBufferHold(pipe);
+        SpinLockRelease(&g_unixRegistryLock);
+        if (pipe) { UnixSetSendLimit(pipe, value); PipeBufferDrop(pipe); }
+        return 0;
+    }
     if (descriptor->type == FdType::UnixSocket && levelVal == 1 && optionVal == 16) {
         if (length < sizeof(int32_t)) return -EINVAL;
         if (!UserBufferReadable(valueAddr, sizeof(int32_t))) return -EFAULT;
@@ -797,14 +819,15 @@ int64_t sys_getsockopt(uint64_t fdVal, uint64_t levelVal, uint64_t optnameVal,
         case 39: // SO_DOMAIN
             value = AF_UNIX;
             break;
-        case 7: // SO_SNDBUF
-        case 8: { // SO_RCVBUF
-            PipeBuffer* pipe = option == 7 ? socket->txPipe : socket->rxPipe;
-            if (!pipe || !pipe->capacity) return -ENOTCONN;
-            // Ring buffers reserve one byte to distinguish full from empty.
-            value = static_cast<int32_t>(pipe->capacity - 1);
+        case 7: { // SO_SNDBUF: the doubled stored value (the live limit once connected)
+            PipeBuffer* pipe = socket->state == UnixSocketData::State::Connected ? socket->txPipe : nullptr;
+            value = static_cast<int32_t>(pipe ? __atomic_load_n(&pipe->streamLimit, __ATOMIC_RELAXED) :
+                                         socket->sendBuffer ? socket->sendBuffer : UnixSendBufferDefault);
             break;
         }
+        case 8: // SO_RCVBUF: stored and reported; stream receive queues are bounded by the sender
+            value = static_cast<int32_t>(socket->receiveBuffer ? socket->receiveBuffer : UnixReceiveBufferDefault);
+            break;
         default: return -92; // ENOPROTOOPT, never success with untouched output.
         }
     } else {
@@ -1196,9 +1219,9 @@ int64_t sys_socketpair(uint64_t domain, uint64_t type, uint64_t protocol,
     KernelOperationGuard operation(proc);
 
     // Allocate two PipeBuffers — one for each direction
-    auto* pipeAtoB = PipeBufferCreate(PIPE_BUF_UNIX_SIZE);
+    auto* pipeAtoB = UnixCreateDirection(nullptr);
     if (!pipeAtoB) return -ENOMEM;
-    auto* pipeBtoA = PipeBufferCreate(PIPE_BUF_UNIX_SIZE);
+    auto* pipeBtoA = UnixCreateDirection(nullptr);
     if (!pipeBtoA) { PipeBufferDestroy(pipeAtoB); return -ENOMEM; }
     auto* fdqAtoB = static_cast<UnixFdQueue*>(kmalloc(sizeof(UnixFdQueue)));
     if (!fdqAtoB) { PipeBufferDestroy(pipeAtoB); PipeBufferDestroy(pipeBtoA); return -ENOMEM; }
@@ -1458,24 +1481,30 @@ int64_t sys_sendmsg(uint64_t fdVal, uint64_t msgVal, uint64_t flagsVal,
         if(result<0)return failControl(static_cast<int>(result));
         return result; // The record, including empty payload rights, owns the snapshots.
     }
-    int64_t total=0;
-    for(uint64_t i=0;i<msg->msg_iovlen;++i) {
-        auto& iov=msg->msg_iov[i];if(!iov.iov_len)continue;
-        if(!UserBufferReadable(reinterpret_cast<uint64_t>(iov.iov_base),iov.iov_len)) {
-            for(int j=0;j<pendingCount;++j)UnixFdSnapRelease(&pendingSnaps[j]);
-            return total?total:-EFAULT;
+    // A stream sendmsg is one send over the whole vector, copied straight
+    // from the user iovecs; rights ride on its first byte.
+    struct VectorStage {
+        UnixIoSegment* entries=nullptr;
+        ~VectorStage(){if(entries)kfree(entries);}
+    } vector;
+    uint64_t length=0;
+    if(msg->msg_iovlen) {
+        vector.entries=static_cast<UnixIoSegment*>(kmalloc(msg->msg_iovlen*sizeof(UnixIoSegment)));
+        if(!vector.entries)return failControl(-ENOMEM);
+        if(!CopyFromUser(vector.entries,reinterpret_cast<uint64_t>(msg->msg_iov),msg->msg_iovlen*sizeof(UnixIoSegment)))
+            return failControl(-EFAULT);
+        for(uint64_t i=0;i<msg->msg_iovlen;++i) {
+            if(vector.entries[i].length>0x7fffffffffffffffULL-length)return failControl(-EINVAL);
+            length+=vector.entries[i].length;
         }
-        auto n=UnixSocketWriteSome(usd,(flagsVal&0x40)||(FdStatus(fde)&0x800),
-            static_cast<const char*>(iov.iov_base),iov.iov_len,pendingSnaps,pendingCount,(flagsVal&0x4000)!=0,
-            hasExplicitCredentials?&explicitCredentials:nullptr);
-        if(n>0) {pendingCount=0;total+=n;}
-        if(n<0 || static_cast<uint64_t>(n)<iov.iov_len) {
-            for(int j=0;j<pendingCount;++j)UnixFdSnapRelease(&pendingSnaps[j]);
-            return total?total:n;
-        }
+        if(length>0x7ffff000ULL)length=0x7ffff000ULL; // Linux MAX_RW_COUNT
     }
-    for(int j=0;j<pendingCount;++j)UnixFdSnapRelease(&pendingSnaps[j]);
-    return total;
+    // Rights need a byte to ride on (an empty stream send carries none).
+    if(!length) {for(int j=0;j<pendingCount;++j)UnixFdSnapRelease(&pendingSnaps[j]);return 0;}
+    auto n=UnixSocketWriteVector(usd,(flagsVal&0x40)||(FdStatus(fde)&0x800),vector.entries,msg->msg_iovlen,length,
+        pendingSnaps,pendingCount,(flagsVal&0x4000)!=0,hasExplicitCredentials?&explicitCredentials:nullptr);
+    if(n<=0)for(int j=0;j<pendingCount;++j)UnixFdSnapRelease(&pendingSnaps[j]);
+    return n;
     }
 
     if (fde->type != FdType::Socket || !fde->handle) return -EBADF;
