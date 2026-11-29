@@ -44,6 +44,7 @@ extern "C" uint32_t FutexDescribeSharedMappings(uint16_t pid, uint64_t incarnati
 #include "syscall_strace.h"
 #include "inotify.h"
 #include "strong_random.h"
+#include "nv_gsp_live.h"
 
 uint64_t SoftRandU64();
 
@@ -685,6 +686,18 @@ static Vnode* GenAppSnapshot()
         uint32_t(state.error),state.source[0]?state.source:"-",hash);
     return MakeProcVnode(buf,n);
 }
+
+#ifdef BROOK_NV_GSP
+// /proc/brook_gpu — the RTX telemetry sampler's newest sample (nv_gpu_telemetry.h): "key value"
+// lines; "valid 0" before the first sample or without GSP-RM.
+static Vnode* GenBrookGpu()
+{
+    constexpr uint32_t cap = 1536;
+    auto* buf = static_cast<char*>(kmalloc(cap));
+    if (!buf) return nullptr;
+    return MakeProcVnode(buf, NvGpuTelemetryProcText(buf, cap));
+}
+#endif
 
 // /proc/uptime — seconds idle_seconds
 static Vnode* GenUptime()
@@ -1981,6 +1994,9 @@ static ProcGlobalEntry g_globalEntries[] = {
     { "stat",    GenStat },
     { "meminfo", GenMeminfo },
     { "brook_app_snapshot", GenAppSnapshot },
+#ifdef BROOK_NV_GSP
+    { "brook_gpu", GenBrookGpu },
+#endif
     { "uptime",  GenUptime },
     { "version", GenVersion },
     { "loadavg", GenLoadavg },

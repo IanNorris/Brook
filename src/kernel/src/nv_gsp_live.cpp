@@ -15,6 +15,12 @@
 //   bridge hardware nv-gsp gpu stats [on|hw|off|reset]   nv-drm per-channel EXEC timing and
 //                                    occupancy estimate (nv_gpu_stats.h; off by default)
 //   bridge hardware nv-gsp gpu waits            syncobj waits by process, same switch and window
+//   bridge hardware nv-gsp perf status          pstate, RM link, power/aux/TDP, plus a `telemetry`
+//                                    block: PMU perfmon util, die temperature, PCIe of the GPU and
+//                                    its upstream port, nv-drm VRAM/GART by process (read-only)
+//   bridge hardware nv-gsp perf sample [rm on|rm off|status]   the 1 Hz sampler behind
+//                                    /proc/brook_gpu (its RM part is off by default)
+//   bridge hardware nv-gsp perf levels <level> <domain-hex>   opt-in PERF_GET_LEVEL_INFO_V2 probe
 // With GSP-RM up, a pre-reset quiesce hook runs the RM fini (UNLOADING_GUEST_DRIVER,
 // FWSEC-SB, booter_unload) before nv-disp's quiesce and the FLR, so WPR2 is cleared.
 //
@@ -46,6 +52,7 @@
 #include "nv_drm.h"
 #include "nv_drm_slots.h"
 #include "nv_gpu_stats.h"
+#include "nv_gpu_telemetry.h"
 #include "nv_vram_recycle.h"
 #include "nv_vram_heap.h"
 #include "memory/mapping_ranges.h"
@@ -1497,6 +1504,7 @@ namespace {
 // Xid), MMU fault and OS error records are decoded; LIBOS prints are only counted. With
 // /etc/nv-gsp-pstate-poll, GET_CURRENT_PSTATE every 5 s on RM's internal subdevice, logged on
 // change (off by default until it is shown safe on its own).
+void TelemetryStart(bool forced);   // the 1 Hz telemetry sampler (below, with `perf status`)
 struct NoWait { bool operator()() { return false; } };
 // Events captured under the nv-aux lock (RPC waits and the drainer), logged by the drainer later.
 constexpr uint32_t kEvPend = 16, kEvPendBytes = 1536;   // NOCAT records are 1244 B
@@ -1689,6 +1697,7 @@ void AutostartRun(bool display) {
     if (g_rmRunning) {
         g_rmEventHook = RuntimeEvent;
         EventThreadStart();
+        TelemetryStart(false);   // opt out: /etc/nv-gsp-no-telemetry
     }
     if (g_rmRunning && g_vramLayoutReady) {
         // M5.1: publish the device for renderD130 (Mesa NVK). Classes: what nouveau lists for a
@@ -2022,17 +2031,292 @@ void PerfWatchVerb(uint32_t ms, uint32_t secs) {
     if (t) SchedulerAddProcess(t); else { g_perfWatch.running = false; o.ks("refused", "thread start failed"); o.send(); return; }
     o.kd("period_ms", ms); o.kd("seconds", secs); o.ks("output", "kernel log: perf_watch lines on change, perf_watch_done at the end"); o.send();
 }
-void PerfVerb(int mode) {   // 0 status, 1 boost (internal 2X), 2 clear, 3 boost public (PERF_BOOST)
-    Out o; o.raw("{\"nv_gsp\":\"perf\"");
+// ---- 29 Nov read-only telemetry (nv_gpu_telemetry.h): pstate, PMU perfmon utilisation, RM link,
+// die temperature, PCIe link of both ends, nv-drm VRAM/GART placement. No clocks: this firmware
+// exports no CLK/PERF_LIMITS/PMGR/THERMAL control (perf-p8-research.md 4.1).
+// Upstream port of the GPU: the type-1 function on bus 0 whose secondary bus is the GPU's.
+struct PciFn { uint8_t bus = 0, dev = 0, fn = 0; bool ok = false; };
+uint8_t PcieCapOf(uint8_t b, uint8_t d, uint8_t f) {
+    if (!(PciConfigRead16(b, d, f, 6) & 0x10)) return 0;
+    uint8_t o = PciConfigRead8(b, d, f, 0x34) & 0xfc;
+    for (unsigned k = 0; o >= 0x40 && k < 48; ++k) { if (PciConfigRead8(b, d, f, o) == 0x10) return o; o = PciConfigRead8(b, d, f, uint8_t(o + 1)) & 0xfc; }
+    return 0;
+}
+nvtelem::PcieLink ReadPcieLink(const PciFn& p) {
+    if (!p.ok) return {};
+    const uint8_t c = PcieCapOf(p.bus, p.dev, p.fn);
+    if (!c) return {};
+    return nvtelem::DecodePcie(PciConfigRead32(p.bus, p.dev, p.fn, uint8_t(c + 0x0c)), PciConfigRead16(p.bus, p.dev, p.fn, uint8_t(c + 0x12)),
+                               PciConfigRead16(p.bus, p.dev, p.fn, uint8_t(c + 0x30)));
+}
+struct TelemetryPci { PciFn gpu, port; bool looked = false; };
+TelemetryPci g_telemPci;
+const TelemetryPci& TelemetryPciFns() {   // callers hold g_busy; the first one fills it
+    TelemetryPci& t = g_telemPci;
+    if (t.looked) return t;
+    TelemetryPci n;
+    for (uint32_t i = 0; i < PciBootInventoryCount() && !n.gpu.ok; ++i) {
+        PciBootEntry e{};
+        if (PciBootInventoryRead(i, &e) && e.device.vendorId == 0x10de && e.device.classCode == 0x03 && e.device.fn == 0) {
+            n.gpu.bus = e.device.bus; n.gpu.dev = e.device.dev; n.gpu.ok = true;
+        }
+    }
+    for (uint32_t d = 0; n.gpu.ok && d < 32 && !n.port.ok; ++d)
+        for (uint32_t f = 0; f < 8 && !n.port.ok; ++f) {
+            if ((PciConfigRead32(0, uint8_t(d), uint8_t(f), 0) & 0xffff) == 0xffff) continue;
+            if ((PciConfigRead8(0, uint8_t(d), uint8_t(f), 0x0e) & 0x7f) == 1 && PciConfigRead8(0, uint8_t(d), uint8_t(f), 0x19) == n.gpu.bus) {
+                n.port.dev = uint8_t(d); n.port.fn = uint8_t(f); n.port.ok = true;
+            }
+        }
+    n.looked = true;
+    t = n;
+    return t;
+}
+// nv-drm owners, largest first, with the process name; totals over all owners. Takes the
+// owner registry mutex: never call with the nv-aux lock held.
+constexpr uint32_t kTelemOwners = 16;
+uint32_t TelemetryOwners(nvtelem::OwnerBytes* rows, uint32_t cap, uint64_t& vram, uint64_t& gart) {
+    static nvdrm::MemoryOwnerSnapshot snap[kTelemOwners];   // callers hold g_busy
+    const uint32_t total = NvDrmMemoryOwners(snap, kTelemOwners, 0);
+    const uint32_t n = total < kTelemOwners ? total : kTelemOwners;
+    vram = gart = 0;
+    uint32_t w = 0;
+    for (uint32_t i = 0; i < n; ++i) {
+        const auto& c = snap[i].counters;
+        vram += c.vram_bytes; gart += c.gart_bytes;
+        if (c.closed || (!c.vram_bytes && !c.gart_bytes) || w >= cap) continue;
+        nvtelem::OwnerBytes& r = rows[w++];
+        r = nvtelem::OwnerBytes{}; r.pid = snap[i].pid; r.vram = c.vram_bytes; r.gart = c.gart_bytes; r.fallbacks = c.vram_fallbacks;
+        if (Process* p = ProcessFindByPid(uint16_t(snap[i].pid)))
+            for (uint32_t k = 0; k + 1 < sizeof(r.comm) && k < sizeof(p->comm) && p->comm[k]; ++k) r.comm[k] = p->comm[k];
+    }
+    nvtelem::SortOwners(rows, w);
+    return w;
+}
+// RM part of a sample, nv-aux lock held: pstate, RM link status, and (with util) the GPUMON
+// perfmon ring summarised after `after_ns`. The 55,888-byte request and reply need their own
+// scratch (both users hold the nv-aux lock).
+alignas(8) uint8_t g_telemScratch[sizeof(rm570::rpc_gsp_rm_control_v03_00) + nvtelem::kUtilParamsBytes + 64];
+alignas(8) uint8_t g_telemUtil[nvtelem::kUtilParamsBytes];
+struct TelemRm { bool pstate_ok = false, link_ok = false, util_ok = false; uint32_t util_status = 0; };
+TelemRm TelemetryRmRead(LiveRmApi& api, uint32_t hc, uint32_t hs, nvtelem::Sample& s, bool util, uint64_t after_ns) {
+    TelemRm r;
+    uint32_t ps = 0;
+    r.pstate_ok = api.Control(hc, hs, 0x20802068u, &ps, sizeof(ps));   // PERF_GET_CURRENT_PSTATE
+    PerfBusInfo bi; r.link_ok = PerfBusInfoRead(api, hc, hs, bi);
+    s.rm = r.pstate_ok; s.pstate_mask = r.pstate_ok ? ps : 0; s.rm_link = r.link_ok ? bi.v[0] : ~0u;
+    if (util) {
+        uint8_t* const buf = api.buf; const uint32_t cap = api.bufcap;
+        api.buf = g_telemScratch; api.bufcap = sizeof(g_telemScratch);
+        nvtelem::UtilRequest(g_telemUtil);
+        r.util_ok = api.Control(hc, hs, 0x20802096u, g_telemUtil, nvtelem::kUtilParamsBytes) &&   // PERF_GET_GPUMON_PERFMON_UTIL_SAMPLES_V2
+                    nvtelem::SummariseUtil(g_telemUtil, nvtelem::kUtilParamsBytes, after_ns, s.util);
+        r.util_status = api.status;
+        api.buf = buf; api.bufcap = cap;
+    }
+    return r;
+}
+// The 1 Hz sampler, started with the RM event drainer. Without RM sampling (the default) it
+// reads only the die temperature (one BAR0 read under the nv-aux lock), PCIe config space of
+// both ends and nv-drm's owner counters. With `perf sample rm on` (or /etc/nv-gsp-telemetry-rm
+// at start) it adds pstate and the RM link every second and the GPUMON ring every 4 s (the
+// ring holds 10 s); those RPCs run under the nv-aux lock and the time held is reported.
+struct TelemetryState { volatile bool started = false, rm = false; uint32_t samples = 0, skipped = 0, rm_errors = 0, util_errors = 0;
+                        uint32_t rm_us_last = 0, rm_us_max = 0, util_status = 0; uint64_t util_after_ns = 0; nvtelem::Util util; };
+TelemetryState g_telem;
+nvtelem::Published g_telemPub;
+void TelemetryThread(void*) {
+    TelemetryState& st = g_telem;
+    for (uint32_t tick = 0;; ++tick) {
+        SchedulerSleepMs(1000);
+        if (!g_rmRunning || !g_rm || g_finiDone) continue;
+        if (__atomic_exchange_n(&g_busy, 1u, __ATOMIC_ACQUIRE)) { ++st.skipped; continue; }   // a verb is talking to RM
+        nvtelem::Sample s;
+        TelemetryOwners(nullptr, 0, s.vram_bytes, s.gart_bytes);
+        const TelemetryPci& pci = TelemetryPciFns();
+        s.gpu = ReadPcieLink(pci.gpu); s.port = ReadPcieLink(pci.port);
+        SpinLock* lock = NvAuxSharedLock();
+        if (!SpinLockTryAcquire(lock)) { __atomic_store_n(&g_busy, 0u, __ATOMIC_RELEASE); ++st.skipped; continue; }
+        s.temp_mc = nvtelem::DecodeTempMilliC(g_bus.rd32(nvtelem::kTempReg));
+        const ChipOps* c = st.rm && g_staticValid ? ChipForBoot0(g_bus.rd32(0)) : nullptr;
+        if (c) {
+            const uint64_t t0 = NowUs();
+            RmWait wait; g_rm->wait_deadline_us = NowUs() + 1000000;
+            GspDoorbell<Bar0Bus, RmSync> bell{g_bus, *c, g_rmSync};
+            alignas(8) static uint8_t scratch[kRmApiBuf];
+            LiveRmApi api(g_rm->ch, g_rm->rx, g_rm->rxcap, wait, bell, scratch);
+            const bool util = tick % 4 == 0;
+            const TelemRm r = TelemetryRmRead(api, g_static.h_internal_client, g_static.h_internal_subdevice, s, util, st.util_after_ns);
+            g_liveEv.total += api.ev.total; g_liveEv.rc += api.ev.rc; g_liveEv.mmu += api.ev.mmu_fault;
+            if (!r.pstate_ok || !r.link_ok) ++st.rm_errors;
+            if (util) {
+                st.util_status = r.util_status;
+                if (!r.util_ok) ++st.util_errors;
+                else if (s.util.samples) { st.util = s.util; st.util_after_ns = s.util.newest_ns; }
+            }
+            st.rm_us_last = uint32_t(NowUs() - t0); if (st.rm_us_last > st.rm_us_max) st.rm_us_max = st.rm_us_last;
+        }
+        SpinLockRelease(lock);
+        __atomic_store_n(&g_busy, 0u, __ATOMIC_RELEASE);
+        if (s.rm) s.util = st.util;   // the newest GPUMON window (up to 4 s old)
+        s.at_ms = NowUs() / 1000; s.seq = ++st.samples;
+        g_telemPub.Publish(s);
+    }
+}
+void TelemetryStart(bool forced) {
+    if (!forced && PathExists("/etc/nv-gsp-no-telemetry")) { KPrintf("nv-gsp: telemetry sampler off (/etc/nv-gsp-no-telemetry)\n"); return; }
+    if (__atomic_exchange_n(&g_telem.started, true, __ATOMIC_ACQ_REL)) return;
+    if (PathExists("/etc/nv-gsp-telemetry-rm")) g_telem.rm = true;
+    Process* t = KernelThreadCreate("nv_gpu_telem", TelemetryThread, nullptr, 2);
+    if (t) SchedulerAddProcess(t); else { g_telem.started = false; KPrintf("nv-gsp: telemetry thread failed\n"); }
+}
+void OutLink(Out& o, const char* key, const nvtelem::PcieLink& l, const PciFn& f) {
+    o.k(key); o.raw("{");
+    o.kb("valid", l.valid);
+    if (l.valid) {
+        o.kd("gts_x10", nvtelem::GtsTenths(l.speed)); o.kd("width", l.width);
+        o.kd("cap_gts_x10", nvtelem::GtsTenths(l.cap_speed)); o.kd("cap_width", l.cap_width);
+        o.kd("target_gts_x10", nvtelem::GtsTenths(l.target_speed)); o.kb("training", l.training);
+    }
+    o.kd("bus", f.bus); o.kd("dev", f.dev); o.kd("fn", f.fn);
+    o.raw("}");
+}
+// `perf status`'s telemetry block; `s` carries the RM fields the caller read under the lock.
+void OutTelemetry(Out& o, const nvtelem::Sample& s, const TelemRm& r, const nvtelem::OwnerBytes* rows, uint32_t nrows) {
+    o.k("telemetry"); o.raw("{");
+    const int p = nvtelem::PstateIndex(s.pstate_mask);
+    if (p >= 0) o.kd("pstate", uint32_t(p)); else o.ks("pstate", "unknown");
+    if (s.temp_mc != nvtelem::kNoTemp) o.kd("temp_mc", uint32_t(s.temp_mc < 0 ? 0 : s.temp_mc)); else o.ks("temp_mc", "unknown");
+    o.k("util"); o.raw("{");
+    o.kb("ok", r.util_ok); o.kh("status", r.util_status); o.kd("samples", s.util.samples);
+    o.kd("window_ms", s.util.newest_ns > s.util.oldest_ns ? (s.util.newest_ns - s.util.oldest_ns) / 1000000 : 0);
+    o.kd("gr_x100", s.util.avg[nvtelem::kGr]); o.kd("gr_max_x100", s.util.max[nvtelem::kGr]);
+    o.kd("fb_x100", s.util.avg[nvtelem::kFb]); o.kd("fb_max_x100", s.util.max[nvtelem::kFb]);
+    o.kd("nvenc_x100", s.util.avg[nvtelem::kNvenc]); o.kd("nvdec_x100", s.util.avg[nvtelem::kNvdec]);
+    o.raw("}");
+    o.k("pcie"); o.raw("{");
+    const TelemetryPci& pci = TelemetryPciFns();
+    OutLink(o, "gpu", s.gpu, pci.gpu); OutLink(o, "port", s.port, pci.port);
+    if (s.rm_link != ~0u) { o.kd("rm_gts_x10", nvtelem::GtsTenths(nvtelem::RmLinkSpeed(s.rm_link))); o.kd("rm_width", nvtelem::RmLinkWidth(s.rm_link)); }
+    o.raw("}");
+    o.k("memory"); o.raw("{");
+    o.kd("vram_bytes", s.vram_bytes); o.kd("gart_bytes", s.gart_bytes);
+    o.kd("gart_permille", nvtelem::Permille(s.gart_bytes, s.vram_bytes + s.gart_bytes));
+    o.k("owners"); o.raw("[");
+    for (uint32_t i = 0; i < nrows; ++i) {
+        const auto& w = rows[i];
+        if (i) o.raw(",");
+        o.raw("{"); o.kd("pid", w.pid); o.ks("comm", w.comm); o.kd("vram_mib", w.vram >> 20); o.kd("gart_mib", w.gart >> 20);
+        o.kd("gart_permille", nvtelem::Permille(w.gart, w.vram + w.gart)); o.kd("gart_fallbacks", w.fallbacks); o.raw("}");
+    }
+    o.raw("]}");
+    o.k("sampler"); o.raw("{");
+    o.kb("running", g_telem.started); o.kb("rm", g_telem.rm); o.kd("samples", g_telem.samples); o.kd("skipped", g_telem.skipped);
+    o.kd("rm_errors", g_telem.rm_errors); o.kd("util_errors", g_telem.util_errors); o.kh("util_status", g_telem.util_status);
+    o.kd("rm_us_last", g_telem.rm_us_last); o.kd("rm_us_max", g_telem.rm_us_max);
+    o.raw("}");
+    o.ks("verdict", nvtelem::Verdict(s));
+    o.ks("clocks", "unavailable: GSP-RM 570.144 TU10x exports no CLK, PERF_LIMITS, PMGR or THERMAL controls; pstate is the clock proxy");
+    o.raw("}");
+}
+// `perf sample on|rm on|rm off|status`: the 1 Hz sampler (it runs from RM start unless
+// /etc/nv-gsp-no-telemetry; on starts it anyway) and its RM part (off by default). status prints
+// the newest published sample as the /proc/brook_gpu lines.
+void PerfSampleVerb(const char* arg) {
+    Out o; o.raw("{\"nv_gsp\":\"perf sample\"");
+    if (!g_rmRunning) { o.ks("refused", "GSP-RM is not running this boot"); o.send(); return; }
+    if (!strcmp(arg, "on")) TelemetryStart(true);
+    else if (!strcmp(arg, "rm on")) { g_telem.rm = true; TelemetryStart(true); }
+    else if (!strcmp(arg, "rm off")) g_telem.rm = false;
+    else if (strcmp(arg, "status")) { o.ks("refused", "expected on|rm on|rm off|status"); o.send(); return; }
+    o.kb("running", g_telem.started); o.kb("rm", g_telem.rm); o.kd("samples", g_telem.samples); o.kd("skipped", g_telem.skipped);
+    o.kd("rm_us_last", g_telem.rm_us_last); o.kd("rm_us_max", g_telem.rm_us_max);
+    nvtelem::Sample s;
+    if (g_telemPub.Read(s)) {
+        static char text[1536];
+        nvtelem::FormatProc(s, NowUs() / 1000, text, sizeof(text));
+        o.k("lines"); o.raw("[");
+        for (char* q = text; *q;) {
+            char* e = q; while (*e && *e != '\n') ++e;
+            const char saved = *e; *e = 0;
+            if (q != text) o.raw(",");
+            o.str(q); *e = saved; q = saved ? e + 1 : e;
+        }
+        o.raw("]");
+    }
+    o.send();
+}
+// `perf levels <level> <domain-hex>` (opt-in probe, perf-p8-research.md Phase 4): PERF_GET_LEVEL_
+// INFO_V2 0x2080200b, one domain bit per call (at most 8), flags 0, list size 1, with
+// GET_CURRENT_PSTATE as a health check after each; stops at the first failure. The
+// NV2080_CTRL_CLK_DOMAIN_* values are not in the 570 open headers, so the caller names the bit.
+// On 26 Nov an all-bits probe at level 8 (INVALID_ARGUMENT) was followed by RESET_REQUIRED for
+// the rest of the boot (probably the PMU death of that build). Not part of status or the sampler.
+void PerfLevelsVerb(uint32_t level, uint32_t mask) {
+    Out o; o.raw("{\"nv_gsp\":\"perf levels\""); o.kd("level", level); o.kh("mask", mask);
     const ChipOps* c = ChipForBoot0(g_bus.rd32(0));
-    if (!c || !g_rmRunning || !g_gr.up) { o.ks("refused", "needs GSP-RM and `gr golden` this boot"); o.send(); return; }
+    if (!c || !g_rmRunning || !g_staticValid) { o.ks("refused", "GSP-RM is not running this boot"); o.send(); return; }
+    if (!mask) { o.ks("refused", "expected perf levels <level> <domain-hex>"); o.send(); return; }
     SpinLock* lock = NvAuxSharedLock();
     SpinLockAcquire(lock);
     RmWait wait; g_rm->wait_deadline_us = NowUs() + 5000000;
     GspDoorbell<Bar0Bus, RmSync> bell{g_bus, *c, g_rmSync};
     alignas(8) static uint8_t scratch[kRmApiBuf];
     LiveRmApi api(g_rm->ch, g_rm->rx, g_rm->rxcap, wait, bell, scratch);
-    const uint32_t hc = g_gr.scrub.base, hs = g_gr.scrub.base + grh::kSubdevice;
+    const uint32_t hc = g_gr.up ? g_gr.scrub.base : g_static.h_internal_client;
+    const uint32_t hs = g_gr.up ? g_gr.scrub.base + grh::kSubdevice : g_static.h_internal_subdevice;
+    struct Clk { uint32_t flags, domain, cur, def, min, max; };
+    struct { uint32_t level, flags; Clk list[32]; uint32_t n; } p;
+    static_assert(sizeof(p) == 780, "PERF_GET_LEVEL_INFO_V2_PARAMS");
+    o.k("domains"); o.raw("[");
+    uint32_t done = 0;
+    for (uint32_t b = 0; b < 32 && done < 8; ++b) {
+        if (!(mask & (1u << b))) continue;
+        __builtin_memset(&p, 0, sizeof(p));
+        p.level = level; p.list[0].domain = 1u << b; p.n = 1;
+        const bool ok = api.Control(hc, hs, 0x2080200bu, &p, sizeof(p));
+        const uint32_t st = api.status;
+        uint32_t ps = 0;
+        const bool health = api.Control(hc, hs, 0x20802068u, &ps, sizeof(ps));
+        if (done++) o.raw(",");
+        o.raw("{"); o.kh("domain", 1u << b); o.kb("ok", ok); o.kh("status", st); o.kd("q", uint32_t(api.q));
+        if (ok) { o.kh("flags", p.list[0].flags); o.kd("current_khz", p.list[0].cur); o.kd("default_khz", p.list[0].def);
+                  o.kd("min_khz", p.list[0].min); o.kd("max_khz", p.list[0].max); }
+        o.kb("health_ok", health); o.kh("pstate_mask", ps); o.raw("}");
+        if (!ok || !health) break;
+    }
+    o.raw("]");
+    SpinLockRelease(lock);
+    KPrintf("nv-gsp: perf levels level %u mask 0x%x: %u calls, rm 0x%x\n", level, mask, done, api.status);
+    o.send();
+}
+void PerfVerb(int mode) {   // 0 status, 1 boost (internal 2X), 2 clear, 3 boost public (PERF_BOOST)
+    Out o; o.raw("{\"nv_gsp\":\"perf\"");
+    const ChipOps* c = ChipForBoot0(g_bus.rd32(0));
+    // status is read-only: without `gr golden` it uses RM's internal client (as `perf watch` does)
+    const bool internal = mode == 0 && !g_gr.up;
+    if (!c || !g_rmRunning || (!internal && !g_gr.up) || (internal && !g_staticValid)) {
+        o.ks("refused", "needs GSP-RM (and `gr golden` for boost/clear) this boot"); o.send(); return; }
+    // telemetry inputs that take sleeping locks or config space, before the nv-aux spinlock
+    constexpr uint32_t kRows = 6;
+    nvtelem::OwnerBytes rows[kRows];
+    nvtelem::Sample ts;
+    uint32_t nrows = 0;
+    if (mode == 0) {
+        nrows = TelemetryOwners(rows, kRows, ts.vram_bytes, ts.gart_bytes);
+        const TelemetryPci& pci = TelemetryPciFns();
+        ts.gpu = ReadPcieLink(pci.gpu); ts.port = ReadPcieLink(pci.port);
+    }
+    TelemRm tr;
+    SpinLock* lock = NvAuxSharedLock();
+    SpinLockAcquire(lock);
+    RmWait wait; g_rm->wait_deadline_us = NowUs() + 5000000;
+    GspDoorbell<Bar0Bus, RmSync> bell{g_bus, *c, g_rmSync};
+    alignas(8) static uint8_t scratch[kRmApiBuf];
+    LiveRmApi api(g_rm->ch, g_rm->rx, g_rm->rxcap, wait, bell, scratch);
+    const uint32_t hc = internal ? g_static.h_internal_client : g_gr.scrub.base;
+    const uint32_t hs = internal ? g_static.h_internal_subdevice : g_gr.scrub.base + grh::kSubdevice;
+    o.ks("client", internal ? "internal" : "scrub");
     if (mode == 3) {   // phase 3 (Ian approved 27 Nov): public NV2080_CTRL_CMD_PERF_BOOST, BOOST_TO_MAX for 60 s (the nvidia-smi/CUDA path)
         struct { uint32_t flags, duration; } b = {2u, 60u};
         const bool ok = api.Control(hc, hs, 0x2080200au, &b, sizeof(b));
@@ -2066,12 +2350,17 @@ void PerfVerb(int mode) {   // 0 status, 1 boost (internal 2X), 2 clear, 3 boost
             o.raw("["); o.dec(tok ? 1 : 0); o.raw(","); o.dec(t.input); o.raw(","); o.dec(t.vPstateType); o.raw("]");
         }
         o.raw("]");
+        // 29 Nov telemetry: die temperature (BAR0, under the lock like every Bar0Bus access) and the
+        // GPUMON perfmon ring (its whole 10 s window), plus pstate/link again into the sample.
+        ts.temp_mc = nvtelem::DecodeTempMilliC(g_bus.rd32(nvtelem::kTempReg));
+        tr = TelemetryRmRead(api, hc, hs, ts, true, 0);
     }
-    // No GET_LEVEL_INFO_V2 here: on 26 Nov an all-domain-bits probe of it (rm 0x1f) was followed by
-    // every RM_ALLOC failing NV_ERR_RESET_REQUIRED (PDB_PROP_GPU_IN_FATAL_ERROR) for the rest of the
-    // boot. Clock domains are not in the open 570.144 headers; don't probe them.
+    // No GET_LEVEL_INFO_V2 here (opt-in `perf levels` only): on 26 Nov an all-domain-bits probe of it
+    // (rm 0x1f) was followed by every RM_ALLOC failing NV_ERR_RESET_REQUIRED (PDB_PROP_GPU_IN_FATAL_ERROR)
+    // for the rest of the boot. Clock domains are not in the open 570.144 headers.
     SpinLockRelease(lock);
     KPrintf("nv-gsp: perf %s: pstate mask 0x%x (rm 0x%x)\n", mode == 1 ? "boost" : mode == 2 ? "clear" : mode == 3 ? "boost public" : "status", pstate, api.status);
+    if (mode == 0) OutTelemetry(o, ts, tr, rows, nrows);
     o.send();
 }
 void GrVerb(int mode) {   // 1 golden, 2 off, 0 status
@@ -3302,6 +3591,12 @@ out:
 }
 }  // namespace
 
+bool NvGpuTelemetryRead(nvtelem::Sample* out) { return out && g_telemPub.Read(*out); }
+uint32_t NvGpuTelemetryProcText(char* out, uint32_t cap) {
+    nvtelem::Sample s;
+    if (!g_telemPub.Read(s)) s = nvtelem::Sample{};
+    return nvtelem::FormatProc(s, NowUs() / 1000, out, cap);
+}
 bool NvGspMapVisibleVram(uint64_t vram, uint64_t size, uint64_t offset,
                         uint64_t* physical, MappingBacking** life) {
     const uint64_t bar1 = __atomic_load_n(&g_visibleBar1, __ATOMIC_ACQUIRE);
@@ -3405,6 +3700,18 @@ bool NvGspHandle(const char* command) {
         uint32_t v[2] = {250, 15}; int k = -1; const char* p = verb + 10;
         while (*p && k < 2) { while (*p == ' ') ++p; if (*p >= '0' && *p <= '9') { ++k; if (k < 2) { v[k] = 0; while (*p >= '0' && *p <= '9') v[k] = v[k] * 10 + uint32_t(*p++ - '0'); } } else break; }
         PerfWatchVerb(v[0], v[1]);
+    }
+    else if (!strcmp(verb, "perf sample on")) PerfSampleVerb("on");
+    else if (!strcmp(verb, "perf sample rm on")) PerfSampleVerb("rm on");
+    else if (!strcmp(verb, "perf sample rm off")) PerfSampleVerb("rm off");
+    else if (!strcmp(verb, "perf sample") || !strcmp(verb, "perf sample status")) PerfSampleVerb("status");
+    else if (!strncmp(verb, "perf levels ", 12)) {
+        uint32_t level = 0, mask = 0; const char* p = verb + 12;
+        while (*p >= '0' && *p <= '9') level = level * 10 + uint32_t(*p++ - '0');
+        while (*p == ' ') ++p;
+        if (p[0] == '0' && p[1] == 'x') p += 2;
+        for (; (*p >= '0' && *p <= '9') || (*p >= 'a' && *p <= 'f'); ++p) mask = mask * 16 + uint32_t(*p <= '9' ? *p - '0' : *p - 'a' + 10);
+        PerfLevelsVerb(level, *p ? 0u : mask);
     }
     else if (!strcmp(verb, "perf boost")) PerfVerb(1);
     else if (!strcmp(verb, "perf boost public")) PerfVerb(3);

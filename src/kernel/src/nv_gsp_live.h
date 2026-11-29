@@ -15,7 +15,14 @@ void NvGspAutostart();
 // Headless boot: GSP-RM with a plain p4 (no keep-display, no CE present), on its own thread.
 void NvGspAutostartHeadless();
 struct MappingBacking;
+namespace nvtelem { struct Sample; }
 #ifdef BROOK_NV_GSP
+// RTX telemetry (nv_gpu_telemetry.h): the 1 Hz sampler's newest sample (die temperature, PCIe
+// link of both ends, nv-drm VRAM/GART bytes; pstate and PMU utilisation when its RM part is on).
+// False before the first sample. Any thread; copies under a sequence counter.
+bool NvGpuTelemetryRead(nvtelem::Sample* out);
+// The /proc/brook_gpu text ("key value" lines); returns the length.
+uint32_t NvGpuTelemetryProcText(char* out, uint32_t cap);
 bool NvGspMapVisibleVram(uint64_t vram, uint64_t size, uint64_t offset,
                         uint64_t* physical, MappingBacking** life);
 bool NvGspFlushVisibleVram();
@@ -26,6 +33,7 @@ bool NvGspDpRetrainLocked(unsigned head, unsigned sor, unsigned link,
                           unsigned rate, unsigned lanes, uint8_t cap2, uint8_t cap3,
                           uint32_t& retryMs, const char*& stage);
 #else
+inline bool NvGpuTelemetryRead(nvtelem::Sample*) { return false; }
 inline bool NvGspMapVisibleVram(uint64_t, uint64_t, uint64_t, uint64_t*, MappingBacking**) { return false; }
 inline bool NvGspFlushVisibleVram() { return true; }
 #endif
