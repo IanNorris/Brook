@@ -565,14 +565,15 @@ int64_t ReceiveTcpToUserVector(int sockIdx, const iovec* vectors, uint64_t vecto
 }
 
 int64_t ReceiveUdpToUser(int sockIdx, uint64_t address, uint64_t count, SockAddrIn* source,
-                         bool peek, uint32_t* fullLength)
+                         bool dontwait, bool peek, uint32_t* fullLength)
 {
     // A UDP datagram is at most 64 KiB; longer reads cannot receive more.
     const uint32_t size = static_cast<uint32_t>(count < 65536 ? count : 65536);
     if (size && !UserBufferWritable(address, size)) return -EFAULT;
     auto* staged = static_cast<uint8_t*>(kmalloc(size ? size : 1));
     if (!staged) return -ENOMEM;
-    int result = SockRecvFrom(sockIdx, staged, size, source, peek, fullLength);
+    int result = SockRecvFromWait(sockIdx, staged, size, source,
+                                  (dontwait ? SOCK_RECV_DONTWAIT : 0) | (peek ? SOCK_RECV_PEEK : 0), fullLength);
     if (result > 0 && !CopyToUser(address, staged, static_cast<uint32_t>(result)))
         result = -EFAULT;
     kfree(staged);
@@ -1126,18 +1127,12 @@ int64_t sys_read(uint64_t fd, uint64_t bufAddr, uint64_t count,
         {
             return ReceiveTcpToUser(sockIdx, bufAddr, count, nonblock);
         }
-        // UDP: read() pulls one datagram from the rx queue.  SockRecvFrom
-        // returns -EAGAIN when empty; non-blocking sockets propagate that,
-        // blocking sockets spin-poll briefly (matches existing TCP behaviour).
+        // UDP: read() takes one datagram, blocking (without spinning) until
+        // one arrives unless the socket is non-blocking.
         SockAddrIn unused = {};
-        for (;;) {
-            const int64_t ret = ReceiveUdpToUser(sockIdx, bufAddr, count, &unused);
-            if (ret >= 0 || ret == -EFAULT || ret == -ENOMEM) return ret;
-            if (nonblock) return -EAGAIN;
-            if (HasPendingSignals()) return -EINTR;
-            // Yield briefly so the NIC ISR / poll path can deliver packets.
-            __asm__ volatile("pause");
-        }
+        const int64_t ret = ReceiveUdpToUser(sockIdx, bufAddr, count, &unused, nonblock);
+        if (ret >= 0 || ret == -EFAULT || ret == -ENOMEM || ret == -EINTR) return ret;
+        return -EAGAIN;
     }
 
     // Read from timerfd — returns uint64 expiry count, blocks until armed+expired

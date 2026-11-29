@@ -586,8 +586,11 @@ static void DebugTcpThread(void* /*arg*/)
             // --- Check for incoming commands (non-blocking) ---
             if (SockPollReady(clientSock, true, false)) {
                 char tmp[128];
-                int n = SockRecv(clientSock, tmp, sizeof(tmp) - 1);
-                if (n <= 0) goto client_done; // disconnect or error
+                // Never block this service loop: readiness was just seen, and a
+                // raced drain (-EAGAIN) only means there is nothing yet.
+                int n = SockRecv(clientSock, tmp, sizeof(tmp) - 1, true);
+                if (n == -11) n = 0;
+                else if (n <= 0) goto client_done; // disconnect or error
                 // Accumulate into cmdBuf, dispatch on newline
                 for (int i = 0; i < n; i++) {
                     if (framedClient && cmdLen > 0 && partialDeadline && ApicTickCount() >= partialDeadline) {

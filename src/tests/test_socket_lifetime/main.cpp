@@ -2255,7 +2255,9 @@ int main() {
         int deadlineResult=0,signalResult=0,emptySignal=0;
         std::thread waiting([&]{
             currentProcess=reader;
+            s.rcvTimeoutMs=500; // SO_RCVTIMEO: the only receive deadline
             deadlineResult=SockRecvFlags(i,out.data(),100,SOCK_RECV_PEEK|SOCK_RECV_WAITALL);
+            s.rcvTimeoutMs=0;
             __atomic_store_n(&reader->sigPending,1,__ATOMIC_RELEASE);
             signalResult=SockRecvFlags(i,out.data(),100,SOCK_RECV_PEEK|SOCK_RECV_WAITALL);
             uint8_t sink[8];SockRecv(i,sink,sizeof(sink),true);
@@ -2268,6 +2270,37 @@ int main() {
         TcpEnqueueData(s,more,sizeof(more));s.tcpRcvNxt+=sizeof(more);s.tcpFinRecv=true;
         assert(SockRecvFlags(i,out.data(),100,SOCK_RECV_PEEK|SOCK_RECV_WAITALL)==6);
         assert(SockRecv(i,out.data(),100,true)==6 && SockRecvFlags(i,out.data(),100,SOCK_RECV_PEEK)==0);
+        delete reader;
+    }
+    SockClose(i);
+    // A blocking TCP receive has no built-in deadline: idle connections wait
+    // past the old 30 s ETIMEDOUT. SO_RCVTIMEO ends the wait with EAGAIN,
+    // a signal with EINTR, and SHUT_RD (from another thread) with EOF.
+    i=create();setupTcp(i);
+    {
+        auto& s=g_sockets[i];
+        auto* reader=new Process{};reader->refCount=1;reader->pid=193;
+        std::atomic<int> timed{0},interrupted{0};std::atomic<uint64_t> waited{0};
+        std::thread t([&]{
+            currentProcess=reader;uint8_t b[4];
+            assert(SockSetReceiveTimeout(i,60000)==0);
+            const uint64_t start=ticks.load();
+            timed=SockRecv(i,b,sizeof(b));waited=ticks.load()-start;
+            assert(SockSetReceiveTimeout(i,0)==0);
+            __atomic_store_n(&reader->sigPending,1,__ATOMIC_RELEASE);
+            interrupted=SockRecv(i,b,sizeof(b));
+            __atomic_store_n(&reader->sigPending,0,__ATOMIC_RELEASE);
+            currentProcess=nullptr;
+        });
+        t.join();
+        assert(timed==-11 && waited>=60000 && interrupted==-4);
+        uint32_t ms=1;assert(SockGetReceiveTimeout(i,&ms)==0 && ms==0);
+        std::atomic<int> shut{1};
+        std::thread blocked([&]{currentProcess=reader;uint8_t b[4];shut=SockRecv(i,b,sizeof(b));currentProcess=nullptr;});
+        while(!s.pollWaiter)std::this_thread::yield();
+        assert(SockShutdown(i,0)==0 && s.rxShutdown && SockPollReady(i,true,false));
+        blocked.join();
+        assert(shut.load()==0);
         delete reader;
     }
     SockClose(i);
@@ -2310,6 +2343,33 @@ int main() {
         assert(SockRecvFrom(u,out,sizeof(out),nullptr,true,&full)==3 && full==3 && !memcmp(out,"2nd",3));
         assert(SockRecvFrom(u,out,sizeof(out),nullptr,false,&full)==3);
         assert(SockRecvFrom(u,out,sizeof(out),nullptr,true,&full)==-11);
+        // Blocking receive: woken by a datagram; SO_RCVTIMEO gives EAGAIN;
+        // a signal EINTR; SHUT_RD (ENOTCONN when unconnected, as on Linux) EOF.
+        auto* reader=new Process{};reader->refCount=1;reader->pid=194;
+        std::atomic<int> got{0},timed{0},interrupted{0},eof{1};
+        std::thread t([&]{
+            currentProcess=reader;
+            got=SockRecvFromWait(u,out,sizeof(out),nullptr,0,&full);
+            assert(SockSetReceiveTimeout(u,1000)==0);
+            const uint64_t start=ticks.load();
+            timed=SockRecvFromWait(u,out,sizeof(out),nullptr,0);
+            assert(ticks.load()-start>=1000);
+            assert(SockSetReceiveTimeout(u,0)==0);
+            __atomic_store_n(&reader->sigPending,1,__ATOMIC_RELEASE);
+            interrupted=SockRecvFromWait(u,out,sizeof(out),nullptr,0);
+            __atomic_store_n(&reader->sigPending,0,__ATOMIC_RELEASE);
+            eof=SockRecvFromWait(u,out,sizeof(out),nullptr,0);
+            currentProcess=nullptr;
+        });
+        while(!g_sockets[u].pollWaiter)std::this_thread::yield();
+        SockDeliverUdp(2,53,1,5354,second,3);
+        // Wait for the fourth (indefinite) receive to register, then shut it down.
+        while(interrupted.load()!=-4 || !__atomic_load_n(&g_sockets[u].pollWaiter,__ATOMIC_ACQUIRE))std::this_thread::yield();
+        assert(SockShutdown(u,0)==-107);
+        t.join();
+        assert(got==3 && full==3 && timed==-11 && interrupted==-4 && eof==0);
+        assert(SockShutdown(u,1)==-107 && SockSendTo(u,"x",1,nullptr)==-32);
+        delete reader;
         SockClose(u);
     }
     // An application that stops reading costs one counter per datagram, and

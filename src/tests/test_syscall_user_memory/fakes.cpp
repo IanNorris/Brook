@@ -278,6 +278,12 @@ int SockRecvFrom(int,void* buffer,uint32_t length,SockAddrIn* source,bool peek,u
 }
 int SockRecv(int,void*,uint32_t,bool) { return -EAGAIN; }
 int SockRecvFlags(int,void*,uint32_t,uint32_t,uint32_t) { return -EAGAIN; }
+int SockRecvFromWait(int socket,void* buffer,uint32_t length,SockAddrIn* source,uint32_t flags,uint32_t* fullLength) {
+    return SockRecvFrom(socket,buffer,length,source,(flags&SOCK_RECV_PEEK)!=0,fullLength);
+}
+int SockSetReceiveTimeout(int,uint32_t) { return 0; }
+int SockGetReceiveTimeout(int,uint32_t* milliseconds) { *milliseconds=0; return 0; }
+int SockShutdown(int,int) { return 0; }
 void SockGetLocal(int,uint32_t* ip,uint16_t* port) { *ip=g_net.localIp;*port=g_net.localPort; }
 void SockGetRemote(int,uint32_t* ip,uint16_t* port) { *ip=g_net.remoteIp;*port=g_net.remotePort; }
 int SockAccept(int,SockAddrIn* address,bool*) {

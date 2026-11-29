@@ -8,6 +8,10 @@
 // read, MSG_PEEK|MSG_DONTWAIT on an empty socket (EAGAIN), recvmsg with
 // MSG_PEEK, poll and EPOLLET readiness after a peek, MSG_PEEK|MSG_WAITALL,
 // MSG_WAITALL, TCP MSG_TRUNC and readv. Loopback UDP: MSG_PEEK and MSG_TRUNC.
+// Blocking receives: UDP recv woken by a later datagram, a TCP recv idle for
+// 40 s then fed (Brook used to fail it with ETIMEDOUT after 30 s), SO_RCVTIMEO
+// (EAGAIN after 1 s, both), a signal without SA_RESTART (EINTR, both) and
+// shutdown(SHUT_RD) from another thread (EOF, both).
 // NIC TCP: the host connects through the user-mode network forward and sends
 // a large body in irregular writes; the guest checks it with the same loop.
 //
@@ -17,6 +21,7 @@
 #include <errno.h>
 #include <netinet/in.h>
 #include <poll.h>
+#include <signal.h>
 #include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -265,6 +270,95 @@ static int UdpPeek(void)
     return 0;
 }
 
+struct Later { int fd; int ms; const void* data; size_t size; const struct sockaddr_in* to; int shut; pthread_t target; int sig; };
+
+static void* LaterThread(void* arg)
+{
+    struct Later* l = arg;
+    Sleep(l->ms);
+    if (l->sig) pthread_kill(l->target, l->sig);
+    else if (l->shut) shutdown(l->fd, SHUT_RD);
+    else if (l->to) sendto(l->fd, l->data, l->size, 0, (const struct sockaddr*)l->to, sizeof(*l->to));
+    else SendAll(l->fd, l->data, l->size);
+    return NULL;
+}
+
+static void OnSignal(int sig) { (void)sig; }
+
+// Run recv on fd while a helper thread acts after ms; returns recv's result.
+static ssize_t RecvWith(int fd, char* buf, size_t size, struct Later* later, double* waited)
+{
+    later->target = pthread_self();
+    pthread_t t;
+    double start = Now();
+    pthread_create(&t, NULL, LaterThread, later);
+    ssize_t n = recv(fd, buf, size, 0);
+    int saved = errno;
+    *waited = Now() - start;
+    pthread_join(t, NULL);
+    errno = saved;
+    return n;
+}
+
+static int BlockingReceives(void)
+{
+    struct sigaction sa = {.sa_handler = OnSignal}; // no SA_RESTART: EINTR
+    sigaction(SIGUSR1, &sa, NULL);
+    char buf[64]; double waited = 0; ssize_t n;
+    // UDP: a blocking recv waits for the datagram sent 0.5 s later.
+    int u = socket(AF_INET, SOCK_DGRAM, 0), v = socket(AF_INET, SOCK_DGRAM, 0);
+    struct sockaddr_in at = {.sin_family = AF_INET, .sin_port = htons(4304), .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+    CHECK(u >= 0 && v >= 0 && bind(u, (struct sockaddr*)&at, sizeof(at)) == 0, "udp bind");
+    struct Later later = {.fd = v, .ms = 500, .data = "late", .size = 4, .to = &at};
+    n = RecvWith(u, buf, sizeof(buf), &later, &waited);
+    CHECK(n == 4 && !memcmp(buf, "late", 4) && waited > 0.4, "udp blocking recv n=%zd waited=%.3f", n, waited);
+    struct timeval tv = {1, 0}, back = {0, 0};
+    socklen_t backLen = sizeof(back);
+    CHECK(setsockopt(u, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv)) == 0 &&
+          getsockopt(u, SOL_SOCKET, SO_RCVTIMEO, &back, &backLen) == 0 && back.tv_sec == 1 && back.tv_usec == 0,
+          "udp SO_RCVTIMEO set/get");
+    double start = Now();
+    errno = 0;
+    n = recv(u, buf, sizeof(buf), 0);
+    waited = Now() - start;
+    CHECK(n == -1 && (errno == EAGAIN || errno == EWOULDBLOCK) && waited > 0.9 && waited < 5, "udp timeout n=%zd waited=%.3f", n, waited);
+    struct timeval forever = {0, 0};
+    setsockopt(u, SOL_SOCKET, SO_RCVTIMEO, &forever, sizeof(forever));
+    later = (struct Later){.ms = 300, .sig = SIGUSR1};
+    errno = 0;
+    n = RecvWith(u, buf, sizeof(buf), &later, &waited);
+    CHECK(n == -1 && errno == EINTR, "udp signal n=%zd", n);
+    later = (struct Later){.fd = u, .ms = 300, .shut = 1};
+    n = RecvWith(u, buf, sizeof(buf), &later, &waited);
+    CHECK(n == 0 && waited > 0.2, "udp shutdown n=%zd waited=%.3f", n, waited);
+    close(u); close(v);
+    // TCP: idle for 40 s (past the old 30 s ETIMEDOUT), then data arrives.
+    int c, s;
+    if (Pair(4305, &c, &s)) return -1;
+    later = (struct Later){.fd = c, .ms = 40000, .data = "idle", .size = 4};
+    n = RecvWith(s, buf, sizeof(buf), &later, &waited);
+    CHECK(n == 4 && !memcmp(buf, "idle", 4) && waited > 39, "tcp idle recv n=%zd waited=%.3f", n, waited);
+    backLen = sizeof(back);
+    CHECK(setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv)) == 0 &&
+          getsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &back, &backLen) == 0 && back.tv_sec == 1, "tcp SO_RCVTIMEO set/get");
+    start = Now();
+    errno = 0;
+    n = recv(s, buf, sizeof(buf), 0);
+    waited = Now() - start;
+    CHECK(n == -1 && (errno == EAGAIN || errno == EWOULDBLOCK) && waited > 0.9 && waited < 5, "tcp timeout n=%zd waited=%.3f", n, waited);
+    setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &forever, sizeof(forever));
+    later = (struct Later){.ms = 300, .sig = SIGUSR1};
+    errno = 0;
+    n = RecvWith(s, buf, sizeof(buf), &later, &waited);
+    CHECK(n == -1 && errno == EINTR, "tcp signal n=%zd", n);
+    later = (struct Later){.fd = s, .ms = 300, .shut = 1};
+    n = RecvWith(s, buf, sizeof(buf), &later, &waited);
+    CHECK(n == 0 && waited > 0.2, "tcp shutdown n=%zd waited=%.3f", n, waited);
+    close(c); close(s);
+    printf("MSG_PEEK blocking receives ok (udp wake, tcp 40 s idle, SO_RCVTIMEO, EINTR, SHUT_RD)\n");
+    return 0;
+}
+
 static int NicStream(void)
 {
     int l = Listen(NicPort, 0);
@@ -288,6 +382,7 @@ int main(int argc, char** argv)
     LoopbackStream(4303, 15348, 0, "loopback-15k");
     LoopbackFlags();
     UdpPeek();
+    BlockingReceives();
     if (nic) NicStream();
     printf(failures ? "MSG_PEEK_FAILED %d\n" : "MSG_PEEK_OK\n", failures);
     return failures != 0;

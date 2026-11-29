@@ -478,7 +478,7 @@ int64_t sys_sendto(uint64_t fdVal, uint64_t bufVal, uint64_t lenVal,
     int ret = SockSendTo(sockIdx, payload, static_cast<uint32_t>(lenVal),
                           destVal ? &destination : nullptr);
     kfree(payload);
-    if (ret < 0) return ret==-101 ? ret : -EIO;
+    if (ret < 0) return ret==-101 || ret==-32 ? ret : -EIO;
     return static_cast<int64_t>(lenVal);
 }
 
@@ -559,9 +559,10 @@ int64_t sys_recvfrom(uint64_t fdVal, uint64_t bufVal, uint64_t lenVal,
     if (srcVal && !addrLenVal) return -EFAULT;
     SockAddrIn source {};
     uint32_t fullLength = 0;
-    const int64_t ret = ReceiveUdpToUser(sockIdx, bufVal, lenVal, &source,
+    const bool udpNonblock = (flagsVal & 0x40) || brook::SockIsNonblock(sockIdx);
+    const int64_t ret = ReceiveUdpToUser(sockIdx, bufVal, lenVal, &source, udpNonblock,
                                          (flagsVal & MsgPeek) != 0, &fullLength);
-    if (ret == -EFAULT || ret == -ENOMEM) return ret;
+    if (ret == -EFAULT || ret == -ENOMEM || ret == -EINTR) return ret;
     if (ret < 0) return -EAGAIN;
     if (srcVal) {
         if (int64_t error = CopySockAddrToUser(srcVal, addrLenVal, &source, sizeof(source)))
@@ -671,6 +672,23 @@ int64_t sys_setsockopt(uint64_t fdVal, uint64_t levelVal, uint64_t optionVal,
         SpinLockAcquire(&socket->lock);socket->receiveLimit=2*limit;SpinLockRelease(&socket->lock);return 0;
     }
     if (descriptor->type != FdType::UnixSocket && descriptor->type != FdType::Socket) return -88;
+    if (descriptor->type == FdType::Socket && levelVal == 1 && (optionVal == 20 || optionVal == 66)) {
+        // SO_RCVTIMEO_OLD/NEW: struct timeval / __kernel_sock_timeval, both
+        // two 64-bit fields on x86-64. Linux: usec outside [0, 1e6) is EDOM,
+        // {0,0} waits forever, a negative time does not wait at all.
+        struct { int64_t sec, usec; } value{};
+        if (length < sizeof(value)) return -EINVAL;
+        if (!CopyFromUser(&value, valueAddr, sizeof(value))) return -EFAULT;
+        if (value.usec < 0 || value.usec >= 1000000) return -33; // EDOM
+        uint64_t milliseconds = 0;
+        if (value.sec < 0) milliseconds = 1;
+        else if (value.sec || value.usec) {
+            const uint64_t total = static_cast<uint64_t>(value.sec) * 1000 + (static_cast<uint64_t>(value.usec) + 999) / 1000;
+            milliseconds = value.sec > 0xffffffffLL / 1000 || total > 0xffffffffULL ? 0 : total; // beyond ~49 days: forever
+        }
+        const int index = static_cast<int>(reinterpret_cast<uintptr_t>(descriptor->handle)) - 1;
+        return SockSetReceiveTimeout(index, static_cast<uint32_t>(milliseconds));
+    }
     if (descriptor->type == FdType::Socket && levelVal == 1 &&
         (optionVal == 2 || optionVal == 8 || optionVal == 15)) {
         int32_t requested;
@@ -731,6 +749,19 @@ int64_t sys_getsockopt(uint64_t fdVal, uint64_t levelVal, uint64_t optnameVal,
         return 0;
     }
     if (level != 1) return entry->type == FdType::UnixSocket ? -95 : -92;
+    if (entry->type == FdType::Socket && (option == 20 || option == 66)) { // SO_RCVTIMEO
+        uint32_t milliseconds = 0;
+        const int index = static_cast<int>(reinterpret_cast<uintptr_t>(entry->handle)) - 1;
+        if (int error = SockGetReceiveTimeout(index, &milliseconds)) return error;
+        const struct { int64_t sec, usec; } value{milliseconds / 1000, (milliseconds % 1000) * 1000LL};
+        uint32_t length = 0;
+        if (!CopyFromUser(&length, optlenAddr, sizeof(length))) return -EFAULT;
+        if (length > 0x7fffffffu) return -EINVAL;
+        const uint32_t copied = length < sizeof(value) ? length : sizeof(value);
+        if ((copied && !CopyToUser(optvalAddr, &value, copied)) || !CopyToUser(optlenAddr, &copied, sizeof(copied)))
+            return -EFAULT;
+        return 0;
+    }
     // Linux socklen_t is 32-bit, and negative lengths are invalid.
     if (!UserBufferReadable(optlenAddr, sizeof(uint32_t)) ||
         !UserBufferWritable(optlenAddr, sizeof(uint32_t))) return -EFAULT;
@@ -907,8 +938,19 @@ int64_t sys_shutdown(uint64_t fdVal, uint64_t howVal, uint64_t,
     FdRef fd(proc,static_cast<int>(fdVal));if(!fd)return -EBADF;
     if(fd->type!=FdType::UnixSocket && fd->type!=FdType::Socket && fd->type!=FdType::NetlinkSocket)return -88; // ENOTSOCK
     const int how=static_cast<int>(howVal);if(how<0 || how>2)return -EINVAL;
-    // Internet socket shutdown needs a separate TCP/UDP state transition.
-    if(fd->type!=FdType::UnixSocket)return -95; // EOPNOTSUPP
+    if(fd->type==FdType::Socket && fd->handle) {
+        // SHUT_RD wakes blocked receivers, which then read EOF once the
+        // queue is empty; UDP SHUT_WR makes sends fail with EPIPE. TCP
+        // half-close (a FIN while the socket stays open) is not implemented:
+        // SHUT_WR is refused, and SHUT_RDWR applies only its read half.
+        const int index=static_cast<int>(reinterpret_cast<uintptr_t>(fd->handle))-1;
+        const bool stream=brook::SockIsStream(index);
+        if(stream && how==1)return -95;
+        const int result=brook::SockShutdown(index,stream?0:how);
+        if(result<0)return result;
+        return stream && how==2 ? -95 : 0;
+    }
+    if(fd->type!=FdType::UnixSocket)return -95; // EOPNOTSUPP (netlink)
     auto* socket=static_cast<UnixSocketData*>(fd->handle);
     // Unbound/listening Unix shutdown also has Linux semantics, but is outside
     // this connected-stream implementation. Do not silently claim success.
@@ -1668,9 +1710,10 @@ int64_t sys_recvmsg(uint64_t fdVal, uint64_t msgVal, uint64_t flagsVal,
 
     brook::SockAddrIn srcAddr {};
     uint32_t fullLength = 0;
-    const int64_t ret = ReceiveUdpToUser(sockIdx, first.iov_base, len, &srcAddr,
+    const bool udpNonblock = dontwait || brook::SockIsNonblock(sockIdx);
+    const int64_t ret = ReceiveUdpToUser(sockIdx, first.iov_base, len, &srcAddr, udpNonblock,
                                          (flagsVal & MsgPeek) != 0, &fullLength);
-    if (ret == -EFAULT || ret == -ENOMEM) return ret;
+    if (ret == -EFAULT || ret == -ENOMEM || ret == -EINTR) return ret;
     if (ret < 0) return -EAGAIN;
 
     if (msg->msg_name && msg->msg_namelen >= sizeof(brook::SockAddrIn)) {

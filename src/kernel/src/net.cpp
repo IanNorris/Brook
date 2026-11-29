@@ -2806,6 +2806,7 @@ int SockSendTo(int sockIdx, const void* buf, uint32_t len,
     uint16_t dstPort;
 
     SpinLockAcquire(&s.lock);
+    if (s.txShutdown) { SpinLockRelease(&s.lock); return -32; } // EPIPE after SHUT_WR
     if (dest) {
         dstIp   = dest->sin_addr;
         dstPort = ntohs(dest->sin_port);
@@ -4685,6 +4686,92 @@ static uint32_t TcpReceiveGrowthLocked(Socket& s, uint32_t read, uint64_t now)
     return s.rxLimit * 2 < Socket::RX_MAX ? s.rxLimit * 2 : Socket::RX_MAX;
 }
 
+// SO_RCVTIMEO: absolute receive deadline in ApicTickCount ms, 0 = none.
+static uint64_t SocketReceiveDeadline(const Socket& s)
+{
+    const uint32_t timeout = __atomic_load_n(&s.rcvTimeoutMs, __ATOMIC_RELAXED);
+    return timeout ? ApicTickCount() + timeout : 0;
+}
+
+// Blocked receivers recheck every 100 ms (a competing poller may own the
+// single waiter slot) and no later than their deadline.
+static uint64_t SocketReceiveWakeTick(uint64_t deadline)
+{
+    const uint64_t recheck = ApicTickCount() + 100;
+    return deadline && deadline < recheck ? deadline : recheck;
+}
+
+int SockSetReceiveTimeout(int sockIdx, uint32_t milliseconds)
+{
+    if (sockIdx < 0 || sockIdx >= static_cast<int>(MAX_SOCKETS) || !g_sockUsed[sockIdx]) return -9;
+    __atomic_store_n(&g_sockets[sockIdx].rcvTimeoutMs, milliseconds, __ATOMIC_RELAXED);
+    return 0;
+}
+
+int SockGetReceiveTimeout(int sockIdx, uint32_t* milliseconds)
+{
+    if (sockIdx < 0 || sockIdx >= static_cast<int>(MAX_SOCKETS) || !g_sockUsed[sockIdx]) return -9;
+    *milliseconds = __atomic_load_n(&g_sockets[sockIdx].rcvTimeoutMs, __ATOMIC_RELAXED);
+    return 0;
+}
+
+int SockShutdown(int sockIdx, int how)
+{
+    if (sockIdx < 0 || sockIdx >= static_cast<int>(MAX_SOCKETS) || !g_sockUsed[sockIdx]) return -9;
+    Socket& s = g_sockets[sockIdx];
+    SpinLockAcquire(&s.lock);
+    if (how == 0 || how == 2) s.rxShutdown = true;
+    if (how == 1 || how == 2) s.txShutdown = true;
+    const bool connected = s.type == SOCK_STREAM
+        ? s.tcpState != TcpState::Closed && s.tcpState != TcpState::Listen
+        : s.connected;
+    // Wake a blocked receiver or poller: the socket now reads EOF.
+    Process* waiter = TakeSocketWaiterLocked(s);
+    SpinLockRelease(&s.lock);
+    if (waiter) {
+        __atomic_store_n(&waiter->pendingWakeup, 1, __ATOMIC_RELEASE);
+        SchedulerUnblock(waiter);
+        ProcessUnref(waiter);
+    }
+    // Linux sets the flags and wakes waiters even when it reports ENOTCONN
+    // (the idiom for waking a thread blocked on an unconnected UDP socket).
+    return connected ? 0 : -107;
+}
+
+int SockRecvFromWait(int sockIdx, void* buf, uint32_t len, SockAddrIn* src,
+                     uint32_t flags, uint32_t* fullLength)
+{
+    if (sockIdx < 0 || sockIdx >= static_cast<int>(MAX_SOCKETS) || !g_sockUsed[sockIdx]) return -1;
+    Socket& s = g_sockets[sockIdx];
+    if (s.type != SOCK_DGRAM) return -95;
+    const bool dontwait = (flags & SOCK_RECV_DONTWAIT) != 0;
+    const bool peek = (flags & SOCK_RECV_PEEK) != 0;
+    Process* self = SchedulerCurrentProcess();
+    const uint64_t deadline = SocketReceiveDeadline(s);
+    for (;;) {
+        const int result = SockRecvFrom(sockIdx, buf, len, src, peek, fullLength);
+        if (result != -11) return result;
+        SpinLockAcquire(&s.lock);
+        if (s.rxCount) { SpinLockRelease(&s.lock); continue; } // raced with delivery
+        // Queued datagrams come first; after SHUT_RD an empty queue is EOF.
+        const int error = s.rxShutdown ? 0 :
+            (dontwait || !self || (deadline && ApicTickCount() >= deadline)) ? -11 : 1;
+        if (error != 1) {
+            SpinLockRelease(&s.lock);
+            if (!error && fullLength) *fullLength = 0;
+            return error;
+        }
+        SetSocketWaiterLocked(s, self);
+        self->wakeupTick = SocketReceiveWakeTick(deadline);
+        SpinLockRelease(&s.lock);
+        SchedulerBlock(self);
+        SpinLockAcquire(&s.lock);
+        if (s.pollWaiter == self) SetSocketWaiterLocked(s, nullptr);
+        SpinLockRelease(&s.lock);
+        if (self->sigPending & ~self->sigMask) return -4;
+    }
+}
+
 int SockRecv(int sockIdx, void* buf, uint32_t len, bool dontwait)
 {
     return SockRecvFlags(sockIdx, buf, len, dontwait ? SOCK_RECV_DONTWAIT : 0);
@@ -4707,27 +4794,31 @@ int SockRecvFlags(int sockIdx, void* buf, uint32_t len, uint32_t flags, uint32_t
     // Test readiness, install the waiter and consume under the same lock.
     // Competing readers can drain a prior readiness indication; keep waiting
     // against the original deadline instead of manufacturing an early timeout.
+    // A blocking receive waits indefinitely (an idle connection is normal)
+    // unless SO_RCVTIMEO is set, which ends the wait with EAGAIN as on Linux.
     Process* self=SchedulerCurrentProcess();
-    const uint64_t hardDeadline=ApicTickCount()+30000;
+    const uint64_t deadline=SocketReceiveDeadline(s);
     bool settle = false; // MSG_PEEK|MSG_WAITALL: stop waiting, peek what is queued
     for (;;) {
         SpinLockAcquire(&s.lock);
         const uint32_t queued = s.rxCount > offset ? s.rxCount - offset : 0;
-        const bool final = s.tcpRstRecv || s.tcpFinRecv || s.tcpState == TcpState::Closed;
+        const bool final = s.tcpRstRecv || s.tcpFinRecv || s.rxShutdown || s.tcpState == TcpState::Closed;
+        const bool expired = deadline && ApicTickCount() >= deadline;
         // retain the lock through the ring copy below
         if (queued && (!peekAll || settle || queued >= len || final || !self ||
-                       TcpReceiveFree(s) == 0 || ApicTickCount() >= hardDeadline)) break;
+                       TcpReceiveFree(s) == 0 || expired)) break;
         if (!queued) {
+            // Queued bytes come first; then RST, then EOF (FIN or SHUT_RD).
             const int error=s.tcpRstRecv?-104:
-                (s.tcpFinRecv || s.tcpState==TcpState::Closed)?0:
-                (dontwait || !self)?-11:ApicTickCount()>=hardDeadline?-110:1;
+                (s.tcpFinRecv || s.rxShutdown || s.tcpState==TcpState::Closed)?0:
+                (dontwait || !self || expired)?-11:1;
             if(error!=1) {
                 SpinLockRelease(&s.lock);
                 return error;
             }
         }
         SetSocketWaiterLocked(s, self);
-        self->wakeupTick=ApicTickCount()+100;
+        self->wakeupTick=SocketReceiveWakeTick(deadline);
         SpinLockRelease(&s.lock);
         SchedulerBlock(self);
         SpinLockAcquire(&s.lock);
@@ -4850,6 +4941,7 @@ bool SockPollReady(int sockIdx, bool checkRead, bool checkWrite)
         }
         if (s.rxCount > 0) return true;
         if (s.tcpFinRecv) return true; // EOF is readable
+        if (s.rxShutdown) return true; // SHUT_RD: reads return EOF
         if (s.tcpRstRecv) return true; // RST is readable (returns ECONNRESET)
         if (s.type == SOCK_STREAM &&
             s.tcpState != TcpState::Established &&
@@ -5263,7 +5355,7 @@ void DebugChannelPoll()
     if (!SockPollReady(g_debugSockIdx, true, false)) return;
 
     char buf[256];
-    int n = SockRecv(g_debugSockIdx, buf, sizeof(buf) - 1);
+    int n = SockRecv(g_debugSockIdx, buf, sizeof(buf) - 1, true); // poll path: never block
     if (n <= 0) {
         if (n == 0) {
             SerialPrintf("debug: channel closed by host\n");

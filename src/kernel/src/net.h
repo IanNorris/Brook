@@ -347,6 +347,9 @@ struct Socket {
     bool      bound;
     bool      connected;
     bool      nonblock;    // SOCK_NONBLOCK — connect returns EINPROGRESS, recv returns EAGAIN
+    volatile bool rxShutdown; // shutdown(SHUT_RD): an empty receive queue reads EOF
+    bool      txShutdown;  // shutdown(SHUT_WR) on UDP: sends fail with EPIPE
+    uint32_t  rcvTimeoutMs; // SO_RCVTIMEO in ms; 0 = block indefinitely
     // Power-of-two backing storage, with an independently configurable limit.
     static constexpr uint32_t RX_DEFAULT = 128 * 1024;
     static constexpr uint32_t RX_MIN = 2304;
@@ -485,6 +488,18 @@ enum : uint32_t {
     SOCK_RECV_DONTWAIT = 1, SOCK_RECV_PEEK = 2, SOCK_RECV_DISCARD = 4, SOCK_RECV_WAITALL = 8,
 };
 int  SockRecvFlags(int sockIdx, void* buf, uint32_t len, uint32_t flags, uint32_t offset = 0);
+// Blocking UDP receive: waits for a datagram unless SOCK_RECV_DONTWAIT, up
+// to SO_RCVTIMEO (-11 after it); -4 on a signal, 0 after SHUT_RD. Takes
+// SOCK_RECV_DONTWAIT and SOCK_RECV_PEEK.
+int  SockRecvFromWait(int sockIdx, void* buf, uint32_t len, SockAddrIn* src,
+                      uint32_t flags, uint32_t* fullLength = nullptr);
+// SO_RCVTIMEO in milliseconds (0 = none).
+int  SockSetReceiveTimeout(int sockIdx, uint32_t milliseconds);
+int  SockGetReceiveTimeout(int sockIdx, uint32_t* milliseconds);
+// Sets SHUT_RD/SHUT_WR flags and wakes a blocked receiver. Returns 0, or
+// -107 (ENOTCONN, flags still set, as on Linux) for an unconnected socket.
+// TCP SHUT_WR (FIN without close) is not implemented; callers refuse it.
+int  SockShutdown(int sockIdx, int how);
 bool SockIsStream(int sockIdx);  // returns true for SOCK_STREAM (TCP)
 int  SockSetReceiveBuffer(int sockIdx, int32_t requested);
 int  SockGetReceiveBuffer(int sockIdx);

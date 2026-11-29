@@ -33,11 +33,12 @@ int64_t ReceiveTcpToUser(int sockIdx, uint64_t address, uint64_t count, bool don
 // The same over a kernel snapshot of a user iovec array (recvmsg, readv).
 int64_t ReceiveTcpToUserVector(int sockIdx, const iovec* vectors, uint64_t vectorCount,
                                bool dontwait, uint64_t msgFlags);
-// One UDP datagram, staged in kernel memory and copied out. Returns the
-// SockRecvFrom result (-EAGAIN when the queue is empty) or -EFAULT. peek
-// leaves it queued; fullLength receives its untruncated size.
+// One UDP datagram, staged in kernel memory and copied out. Blocks unless
+// dontwait (MSG_DONTWAIT/O_NONBLOCK), up to SO_RCVTIMEO. Returns the length,
+// -EAGAIN, -EINTR, 0 after SHUT_RD, or -EFAULT. peek leaves it queued;
+// fullLength receives its untruncated size.
 int64_t ReceiveUdpToUser(int sockIdx, uint64_t address, uint64_t count, SockAddrIn* source,
-                         bool peek = false, uint32_t* fullLength = nullptr);
+                         bool dontwait, bool peek = false, uint32_t* fullLength = nullptr);
 // Linux sockaddr output: copy min(*addrLen, actual) bytes, then store actual.
 int64_t CopySockAddrToUser(uint64_t address, uint64_t addrLen, const void* value, uint32_t actual);
 
