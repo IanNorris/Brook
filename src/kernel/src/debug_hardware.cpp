@@ -779,6 +779,14 @@ void DpIdleSuspendForDisplay(bool suspend){
     else{__atomic_store_n(&g_dpIdle.lastActivityMs,ApicTickCount(),__ATOMIC_RELEASE);
         __atomic_store_n(&g_dpIdle.watch,savedWatch,__ATOMIC_RELEASE);__atomic_store_n(&g_dpIdle.seconds,savedSecs,__ATOMIC_RELEASE);}
 }
+// Perf hold's awake mask (NvDispAwakeHeads): lock-free, any thread. The AUX channel whose sink
+// dp-idle has put in D3 (blanked is set once D3 was acknowledged and cleared once a wake
+// retrained the link), or ~0u; and the AUX sink-detect (HPD) bit, -1 while unmapped.
+uint32_t DpIdleBlankedAux(){
+    return __atomic_load_n(&g_dpIdle.blanked,__ATOMIC_ACQUIRE)?__atomic_load_n(&g_dpIdle.ch,__ATOMIC_RELAXED):~0u;}
+int NvAuxSinkDetect(uint32_t ch){
+    if(!__atomic_load_n(&g_nvMapDone,__ATOMIC_ACQUIRE)||ch>7)return -1;
+    return DpIdleSinkPresent(ch)?1:0;}
 // Pre-reset GPU reset. A warm reset does not reset the display engine, and
 // after nv-disp / nv-aux display writes the next POST hung with no video.
 // If such a write happened this boot, the last quiesce step resets the GPU

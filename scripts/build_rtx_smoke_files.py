@@ -89,8 +89,9 @@ ETC_ALLOWED = {*MARKERS, 'i219-attach', 'i219-reset', 'i219-poll', 'hardware-pay
                'waylandd-nv-no-layer', 'waylandd-nv-glass-source', 'waylandd-nv-vram-source', 'waylandd-nv-modifiers', 'nv-drm-tiled-bo', 'nv-glass', 'nv-glass-priority', 'lock-watch',
                # opt-in nv-drm per-channel EXEC timing and occupancy (`nv-gsp gpu stats`)
                'nv-drm-gpu-stats',
-               # opt-in automatic PERF_BOOST hold (`nv-gsp perf hold`): first line display|busy, optional minutes cap
-               'nv-perf-hold',
+               # automatic PERF_BOOST hold (`nv-gsp perf hold`, on by default in display mode): optional
+               # configuration (first line display|busy, optional cap minutes, 0 = unlimited), and the opt-out
+               'nv-perf-hold', 'nv-perf-hold-off',
                # opt-in display usage-bounds trial (head-1 window MAX_PIXELS_FETCHED_PER_LINE, MIN_FRAME_IDLE)
                'nv-disp-usage-bounds',
                # phase-0 RM-owned display boot: no direct bring-up, firmware picture kept, `nv-disp rm` verbs
@@ -457,8 +458,11 @@ def desktop_payload(args, initrd):
             fat_write(initrd, 'ETC/nv-drm', b'1\n')
             if args.nv_drm_gpu_stats:  # debug: per-channel EXEC timing and occupancy counters
                 fat_write(initrd, 'ETC/nv-drm-gpu-stats', b'1\n')
-            if args.nv_perf_hold:  # trial: renewable PERF_BOOST hold (display: always with a presenter; busy: while in use)
-                cap = f'{args.nv_perf_hold_max_min}\n' if args.nv_perf_hold_max_min else ''
+            # PERF_BOOST hold: on by default (display mode: while a monitor is awake or a client submits)
+            if getattr(args, 'no_nv_perf_hold', False):
+                fat_write(initrd, 'ETC/nv-perf-hold-off', b'1\n')
+            elif args.nv_perf_hold:  # optional configuration: mode, cap minutes
+                cap = f'{args.nv_perf_hold_max_min}\n' if args.nv_perf_hold_max_min is not None else ''
                 fat_write(initrd, 'ETC/nv-perf-hold', f'{args.nv_perf_hold}\n{cap}'.encode())
         if getattr(args, 'nv_drm_bar1_vram', False):
             fat_write(initrd, 'ETC/nv-drm-bar1-vram', b'1\n')
@@ -944,10 +948,13 @@ def parse_args(argv=None):
                    help='with --nv-drm: /etc/nv-drm-gpu-stats (debug: per-channel EXEC timing and occupancy, '
                         'read with the `nv-gsp gpu stats` verb)')
     p.add_argument('--nv-perf-hold', choices=('display', 'busy'),
-                   help='with --nv-gsp --nv-drm: /etc/nv-perf-hold (trial: renew a 60 s PERF_BOOST every 20 s; display = while a '
-                        'desktop presenter is live, busy = while clients submit; read with `nv-gsp perf hold`)')
+                   help='with --nv-gsp --nv-drm: write the optional /etc/nv-perf-hold configuration (the hold renews a 60 s '
+                        'PERF_BOOST every 20 s and is on by default in display mode = while a monitor is awake or a client '
+                        'submits; busy = while clients or Glass are busy; read with `nv-gsp perf hold`)')
     p.add_argument('--nv-perf-hold-max-min', type=int, metavar='N',
-                   help='with --nv-perf-hold: stop holding after N minutes of continuous hold (1-240; default 60)')
+                   help='with --nv-perf-hold: stop holding after N minutes of continuous hold (0 = unlimited, the default; 1-240)')
+    p.add_argument('--no-nv-perf-hold', action='store_true',
+                   help='with --nv-gsp --nv-drm: /etc/nv-perf-hold-off (no automatic PERF_BOOST hold; `nv-gsp perf hold on` still enables it)')
     p.add_argument('--nv-drm-bar1-vram', action='store_true',
                    help='opt in to strict CPU-visible local VRAM through the TU104 BAR1 identity map')
     p.add_argument('--nv-drm-bar1-aperture', action='store_true',
@@ -977,10 +984,12 @@ def parse_args(argv=None):
         p.error('--nv-glass-settle-ms requires --nv-glass and a value from 1 to 200')
     if args.nv_drm_gpu_stats and not (args.nv_drm and args.nv_gsp):
         p.error('--nv-drm-gpu-stats requires --nv-gsp --nv-drm')
-    if args.nv_perf_hold and not (args.nv_drm and args.nv_gsp):
-        p.error('--nv-perf-hold requires --nv-gsp --nv-drm')
-    if args.nv_perf_hold_max_min is not None and (not args.nv_perf_hold or not 1 <= args.nv_perf_hold_max_min <= 240):
-        p.error('--nv-perf-hold-max-min requires --nv-perf-hold and 1 to 240 minutes')
+    if (args.nv_perf_hold or args.no_nv_perf_hold) and not (args.nv_drm and args.nv_gsp):
+        p.error('--nv-perf-hold and --no-nv-perf-hold require --nv-gsp --nv-drm')
+    if args.nv_perf_hold and args.no_nv_perf_hold:
+        p.error('--nv-perf-hold and --no-nv-perf-hold are mutually exclusive')
+    if args.nv_perf_hold_max_min is not None and (not args.nv_perf_hold or not 0 <= args.nv_perf_hold_max_min <= 240):
+        p.error('--nv-perf-hold-max-min requires --nv-perf-hold and 0 (unlimited) to 240 minutes')
     if args.nv_disp_usage_bounds and not args.nv_display:
         p.error('--nv-disp-usage-bounds requires --nv-display')
     if args.nv_disp_rm:

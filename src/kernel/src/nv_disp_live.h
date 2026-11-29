@@ -41,4 +41,15 @@ void NvDispSnap(const char* why);
 void NvDispSetBar1Diag(uint32_t (*pramin)(uint64_t), uint64_t pd3Addr, uint64_t pd3Want);
 // Suspend/restore dp-idle (idle-off, link watch) around a head-1 session.
 void DpIdleSuspendForDisplay(bool suspend);
+// dp-idle (debug_hardware.cpp), lock-free: the AUX channel dp-idle has blanked (D3), or ~0u;
+// the AUX controller's sink-detect (HPD) bit for `ch`: 1/0, or -1 when unknown.
+uint32_t DpIdleBlankedAux();
+int NvAuxSinkDetect(uint32_t ch);
+// Display heads a viewer can see (bit per head), for nv-gsp perf hold. A head is awake when the
+// desktop presents on it (presenter active, driver output Live), its sink is attached (HPD),
+// the link watch (when on) last saw its link trained or has not sampled it yet, and dp-idle
+// has not put its sink in D3. Lock-free (atomic loads of state the display code already keeps,
+// one read-only AUX status register): never takes the nv-aux lock.
+uint32_t NvDispAwakeHeads();
+inline bool NvDispAnyHeadAwake() { return NvDispAwakeHeads() != 0; }
 }

@@ -1262,6 +1262,25 @@ void NvDispSnapLocked(const char* why){
 void NvDispSnap(const char* why){SpinLock* lock=NvAuxSharedLock();SpinLockAcquire(lock);NvDispSnapLocked(why);SpinLockRelease(lock);}
 namespace { void SnapOnFail(uint32_t){NvDispSnapLocked("flip-failed");} }
 void NvDispSetCePresent(const NvCeOps* ops){if(!ops&&g_presenter[0].ceInflight)(void)CeFinishLocked(kCeWaitUs);g_ceOps=ops;}
+// nv_disp_live.h. Every input is written by its owner under the nv-aux lock (presenter, driver
+// output, link watch) or g_dpIdleLock (dp-idle) and read here with single atomic loads, so a
+// reader may see a state one transition old: the perf hold debounces "asleep" for 10 s.
+uint32_t NvDispAwakeHeads(){
+    const uint32_t blanked=DpIdleBlankedAux();
+    const bool watch=__atomic_load_n(&g_dpWatchEnabled,__ATOMIC_ACQUIRE);
+    uint32_t mask=0;
+    for(uint32_t h=0;h<nvdisp::kDriverOutputs;++h){
+        if(!__atomic_load_n(&g_presenter[h].active,__ATOMIC_ACQUIRE))continue;   // the desktop presents here
+        if(__atomic_load_n(reinterpret_cast<const uint8_t*>(&g_driver.out[h]),__ATOMIC_ACQUIRE)!=uint8_t(nvdisp::OutState::Live))continue;
+        const uint32_t aux=kDpWatchRoutes[h].aux;
+        if(blanked==aux)continue;                                 // dp-idle: sink in D3
+        if(NvAuxSinkDetect(aux)==0)continue;                      // HPD low: unplugged, KVM away, monitor off
+        if(watch){const auto s=nvdisp::DpLinkState(__atomic_load_n(reinterpret_cast<const uint8_t*>(&g_dpWatch[h].state),__ATOMIC_ACQUIRE));
+            if(s!=nvdisp::DpLinkState::Trained&&s!=nvdisp::DpLinkState::Idle)continue;}   // lost, untrained, unreadable, mismatch
+        mask|=1u<<h;
+    }
+    return mask;
+}
 
 static bool NvGlassReadyLocked(uint32_t head){
     return head<NvGlassHeads && g_ceOps && !g_ceVerifyOff && !g_glassUncertainSource &&

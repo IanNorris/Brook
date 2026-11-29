@@ -1,15 +1,25 @@
 #pragma once
-// nv-gsp perf hold (off by default): keep GSP-RM's P-state up with the public
-// NV2080_CTRL_CMD_PERF_BOOST (BOOST_TO_MAX), renewed while the GPU is in use. On hardware
-// (29 Nov) a one-frame fault followed P-state TRANSITIONS, a boost lasted 45-70 s whatever
-// duration was asked for, and re-issuing was accepted: so the hold asks for the same 60 s as
-// `perf boost public` and renews every 20 s, well before the shortest observed expiry.
+// nv-gsp perf hold (on by default in display mode since 29 Nov; /etc/nv-perf-hold-off disables
+// it): keep GSP-RM's P-state up with the public NV2080_CTRL_CMD_PERF_BOOST (BOOST_TO_MAX). RM
+// does not know Brook's heads are in use, so with two monitors every P-state TRANSITION it makes
+// by itself costs a one-frame display underflow (a visible band); holding one P-state removes
+// it. On hardware (29 Nov) a boost lasted 45-70 s whatever duration was asked for and
+// re-issuing was accepted: so the hold asks for the same 60 s as `perf boost public` and renews
+// every 20 s, well before the shortest observed expiry. Not renewing releases it: RM drops the
+// boost by itself when it expires (within about a minute).
 //
-//   display  hold whenever the hold is on and a desktop presenter is live (no transitions at all)
+//   display  (default) hold while a monitor is awake (the display code's awake mask: a live,
+//            presented head, link up, not put to sleep by dp-idle), and for kAsleepReleaseMs after
+//            the last head went to sleep (a DP reconnect or KVM switch-back does not flap it);
+//            also while a non-Glass client submitted in the last 2 s, whatever the displays do
 //   busy     hold while "active": a non-Glass client submitted in the last 2 s, Glass submitted
 //            at 30 jobs/s or more, or a Glass job took over 12 ms (submit -> completion seen),
 //            the last two over the interval since the previous tick
-// Not active (or off): nothing is requested; RM drops the boost by itself when it expires.
+//   bench    (`perf hold bench [minutes]`, either mode) hold for that long whatever the displays
+//            and clients do, then back to the mode's rules; `off` cancels it
+// The temperature guard (80 C / 75 C) applies to every reason, bench included. The optional cap
+// (0 = unlimited, the default) stops the mode's rules after that much continuous hold; a bench
+// is not stopped by it.
 //
 // No kernel dependencies (host test: src/tests/test_nv_perf_hold). Policy is driven by one
 // thread (and the status verb, serialised with it by the caller); Feed is written lock-free
@@ -20,13 +30,16 @@ namespace brook::nvperfhold {
 
 constexpr uint32_t kBoostS = 60;              // requested BOOST_TO_MAX duration (as `perf boost public`)
 constexpr uint64_t kRenewMs = 20000;          // renew while holding
-constexpr uint64_t kClientWindowMs = 2000;    // busy: a non-Glass submit keeps the hold this long
+constexpr uint64_t kClientWindowMs = 2000;    // a non-Glass submit keeps the hold this long
 constexpr uint32_t kGlassJobsPerS = 30;       // busy: Glass submit rate that counts as active
 constexpr uint32_t kGlassSlowUs = 12000;      // busy: a Glass job slower than this counts as active
 constexpr uint32_t kMaxChans = 32;            // backend channel slots (nvd::kMaxChans)
+constexpr uint64_t kAsleepReleaseMs = 10000;  // display: no head awake this long releases the hold
+constexpr uint32_t kBenchDefaultMin = 30, kBenchMinMin = 1, kBenchMaxMin = 240;   // `perf hold bench [minutes]`
+constexpr uint64_t kLogGapMs = 10000;         // state-change log lines at most this often
 
 enum class Mode : uint8_t { Off, Busy, Display };
-enum class Reason : uint8_t { None, Display, Client, GlassRate, GlassSlow };
+enum class Reason : uint8_t { None, Display, Client, GlassRate, GlassSlow, Bench };
 inline const char* ModeName(Mode m) { return m == Mode::Busy ? "busy" : m == Mode::Display ? "display" : "off"; }
 inline const char* ReasonName(Reason r) {
     switch (r) {
@@ -34,6 +47,7 @@ inline const char* ReasonName(Reason r) {
     case Reason::Client: return "client";
     case Reason::GlassRate: return "glass-rate";
     case Reason::GlassSlow: return "glass-slow";
+    case Reason::Bench: return "bench";
     default: return "none";
     }
 }
@@ -41,18 +55,18 @@ inline const char* ReasonName(Reason r) {
 // One tick's inputs: counts since the previous tick.
 struct Tick {
     uint64_t now_ms = 0;
-    bool display_live = false;                // a desktop presenter is up (display mode)
+    bool awake = false;                       // display: at least one head awake (NvDispAnyHeadAwake)
     uint32_t client_jobs = 0, glass_jobs = 0; // submits: non-Glass, Glass
     uint32_t glass_worst_us = 0;              // slowest Glass job completed in the interval
     bool has_temp = false; int32_t temp_c = 0;   // GPU die temperature, when known
 };
 
-// Trial-use limits (owner's conditions, 29 Nov): a cap on continuous holding since the hold was
-// armed (busy: time covered by successful requests; display: wall time spent holding), after
-// which it stays stopped until re-armed; and a temperature guard with hysteresis (inactive
-// while the temperature is unknown).
-constexpr uint64_t kMaxHoldDefaultS = 3600;
-constexpr uint32_t kMaxHoldMinMin = 1, kMaxHoldMaxMin = 240;   // `perf hold max <minutes>`
+// Limits: an optional cap on continuous holding since the hold was armed (busy: time covered
+// by successful requests; display: wall time spent holding), after which the mode's rules stay
+// stopped until re-armed (0 = unlimited, the default since 29 Nov: displays awake are held all
+// day); and a temperature guard with hysteresis (inactive while the temperature is unknown).
+constexpr uint64_t kMaxHoldDefaultS = 0;
+constexpr uint32_t kMaxHoldMaxMin = 240;      // `perf hold max <minutes>`: 0 = unlimited, else 1..240
 constexpr int32_t kHotC = 80, kCoolC = 75;
 enum class State : uint8_t { Off, Idle, Holding, Capped, Hot };
 inline const char* StateName(State s) {
@@ -65,28 +79,64 @@ inline const char* StateName(State s) {
     }
 }
 
+// Boot configuration: /etc/nv-perf-hold-off disables the hold; otherwise display mode, unless
+// the optional /etc/nv-perf-hold says `busy` on its first line. Its optional second line is
+// the cap in minutes (0 = unlimited, 1..240; anything else keeps the default).
+struct BootConfig { Mode mode = Mode::Display; bool cap_set = false; uint32_t cap_min = 0; };
+inline BootConfig ParseBootConfig(bool off_marker, const char* config /* null: no file */) {
+    BootConfig c;
+    if (off_marker) { c.mode = Mode::Off; return c; }
+    if (!config) return c;
+    const char* t = config;
+    if (t[0] == 'b' && t[1] == 'u' && t[2] == 's' && t[3] == 'y' && (t[4] == '\n' || t[4] == 0 || t[4] == '\r')) c.mode = Mode::Busy;
+    while (*t && *t != '\n') ++t;
+    if (!*t) return c;
+    ++t;
+    uint32_t min = 0; bool digits = false;
+    for (; *t >= '0' && *t <= '9' && min < 100000; ++t) { min = min * 10 + uint32_t(*t - '0'); digits = true; }
+    if (digits && (*t == 0 || *t == '\n' || *t == '\r') && min <= kMaxHoldMaxMin) { c.cap_set = true; c.cap_min = min; }
+    return c;
+}
+
 class Policy {
 public:
     // Busy or Display arms the hold (and re-arms it: the cap timer and a capped stop reset).
-    // Off stops renewing (no clear: the last boost runs out by itself). A new mode starts from
-    // a fresh interval and client history; counters and the last request time are kept.
+    // Off stops renewing (no clear: the last boost runs out by itself) and cancels a bench. A
+    // new mode starts from a fresh interval, client and display history; counters and the last
+    // request time are kept.
     void SetMode(Mode m, uint64_t now_ms) {
         mode_ = m; have_tick_ = have_client_ = false; active_ = false; reason_ = Reason::None;
         capped_ = false; holding_ = false; hold_ms_ = 0; held_at_arm_ms_ = HeldMs(now_ms);
+        awake_ = false; have_asleep_ = false;
+        if (m == Mode::Off) bench_until_ms_ = 0;
     }
     Mode mode() const { return mode_; }
     void SetMaxHoldS(uint64_t s) { max_hold_ms_ = s * 1000; }
     uint64_t MaxHoldS() const { return max_hold_ms_ / 1000; }
+    // Hold for `minutes` from now whatever the displays and clients do (refused while off).
+    bool StartBench(uint32_t minutes, uint64_t now_ms) {
+        if (mode_ == Mode::Off || minutes < kBenchMinMin || minutes > kBenchMaxMin) return false;
+        bench_until_ms_ = now_ms + uint64_t(minutes) * 60000;
+        return true;
+    }
+    uint64_t BenchLeftMs(uint64_t now_ms) const { return bench_until_ms_ > now_ms ? bench_until_ms_ - now_ms : 0; }
     // Returns true when a boost should be requested now; the caller then reports Done().
     bool Step(const Tick& t) {
         const uint64_t interval = have_tick_ && t.now_ms > last_tick_ms_ ? t.now_ms - last_tick_ms_ : 1000;
         const bool first = !have_tick_;
         have_tick_ = true; last_tick_ms_ = t.now_ms;
         if (t.client_jobs) { have_client_ = true; last_client_ms_ = t.now_ms; }
+        const bool client = have_client_ && t.now_ms - last_client_ms_ < kClientWindowMs;
+        // display: awake now, or asleep for less than kAsleepReleaseMs since it was last awake
+        if (t.awake) { awake_ = true; have_asleep_ = false; }
+        else if (awake_) { awake_ = false; have_asleep_ = true; asleep_since_ms_ = t.now_ms; }
+        const bool display = t.awake || (have_asleep_ && t.now_ms - asleep_since_ms_ < kAsleepReleaseMs);
+        if (bench_until_ms_ && t.now_ms >= bench_until_ms_) bench_until_ms_ = 0;
         reason_ = Reason::None;
-        if (mode_ == Mode::Display) { if (t.display_live) reason_ = Reason::Display; }
+        if (mode_ != Mode::Off && bench_until_ms_) reason_ = Reason::Bench;
+        else if (mode_ == Mode::Display) { if (display) reason_ = Reason::Display; else if (client) reason_ = Reason::Client; }
         else if (mode_ == Mode::Busy) {
-            if (have_client_ && t.now_ms - last_client_ms_ < kClientWindowMs) reason_ = Reason::Client;
+            if (client) reason_ = Reason::Client;
             else if (uint64_t(t.glass_jobs) * 1000 >= uint64_t(kGlassJobsPerS) * interval) reason_ = Reason::GlassRate;
             else if (t.glass_worst_us > kGlassSlowUs) reason_ = Reason::GlassSlow;
         }
@@ -97,11 +147,11 @@ public:
         else if (t.temp_c >= kHotC) hot_ = true;
         else if (t.temp_c <= kCoolC) hot_ = false;
         if (hot_ && !was_hot) entered_hot_ = true;
-        // continuous-hold cap since armed
+        // continuous-hold cap since armed (0 = none); a bench is not stopped by it
         if (mode_ == Mode::Display && holding_ && !first) hold_ms_ += interval;
         if (mode_ == Mode::Busy) hold_ms_ = HeldMs(t.now_ms) - held_at_arm_ms_;
-        if (mode_ != Mode::Off && !capped_ && hold_ms_ >= max_hold_ms_) { capped_ = true; entered_cap_ = true; }
-        holding_ = mode_ != Mode::Off && active_ && !hot_ && !capped_;
+        if (mode_ != Mode::Off && max_hold_ms_ && !capped_ && hold_ms_ >= max_hold_ms_) { capped_ = true; entered_cap_ = true; }
+        holding_ = mode_ != Mode::Off && active_ && !hot_ && (!capped_ || reason_ == Reason::Bench);
         return holding_ && (!have_request_ || t.now_ms - last_request_ms_ >= kRenewMs);
     }
     void Done(bool ok, uint64_t now_ms) {
@@ -112,15 +162,16 @@ public:
     }
     State state() const {
         if (mode_ == Mode::Off) return State::Off;
+        if (holding_) return State::Holding;   // (a bench holds through the cap, never through the guard)
         if (capped_) return State::Capped;
-        if (hot_) return State::Hot;
-        return holding_ ? State::Holding : State::Idle;
+        return hot_ ? State::Hot : State::Idle;
     }
-    // One-shot: true once after the cap / the temperature guard engaged (the caller logs a line).
+    // One-shot: true once after the cap / the temperature guard engaged.
     bool TakeEnteredCap() { const bool e = entered_cap_; entered_cap_ = false; return e; }
     bool TakeEnteredHot() { const bool e = entered_hot_; entered_hot_ = false; return e; }
     bool active() const { return active_; }
     Reason reason() const { return reason_; }
+    bool capped() const { return capped_; }
     uint64_t requests() const { return requests_; }
     uint64_t failures() const { return failures_; }
     uint64_t HoldSinceArmMs() const { return hold_ms_; }
@@ -142,9 +193,33 @@ private:
     Reason reason_ = Reason::None;
     bool active_ = false, have_tick_ = false, have_client_ = false, have_request_ = false, have_ok_ = false;
     bool hot_ = false, capped_ = false, holding_ = false, entered_cap_ = false, entered_hot_ = false;
+    bool awake_ = false, have_asleep_ = false;
     uint64_t last_tick_ms_ = 0, last_client_ms_ = 0, last_request_ms_ = 0, last_ok_ms_ = 0, closed_ms_ = 0;
     uint64_t max_hold_ms_ = kMaxHoldDefaultS * 1000, hold_ms_ = 0, held_at_arm_ms_ = 0;
+    uint64_t asleep_since_ms_ = 0, bench_until_ms_ = 0;
     uint64_t requests_ = 0, failures_ = 0;
+};
+
+// One log line per state change, at most one per kLogGapMs unless forced (an operator verb): a
+// change inside the gap is held back and reported once the gap has passed, if the state then
+// still differs from the last one logged, with the number of changes folded into that line.
+// Poll every tick. Starts at Idle (an armed hold before its first tick).
+class StateLog {
+public:
+    bool Take(State s, uint64_t now_ms, bool force, State* from, uint32_t* folded) {
+        if (s != last_) { ++changes_; last_ = s; }
+        if (s == logged_) return false;
+        if (!force && have_line_ && now_ms - at_ms_ < kLogGapMs) return false;
+        *from = logged_; *folded = changes_ ? changes_ - 1 : 0;
+        logged_ = s; changes_ = 0; at_ms_ = now_ms; have_line_ = true;
+        return true;
+    }
+
+private:
+    bool have_line_ = false;
+    State logged_ = State::Idle, last_ = State::Idle;
+    uint32_t changes_ = 0;
+    uint64_t at_ms_ = 0;
 };
 
 // Submit/completion side. While off, the submit and completion paths only test On(). A
