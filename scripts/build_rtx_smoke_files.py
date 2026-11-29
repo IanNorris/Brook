@@ -86,7 +86,7 @@ ETC_ALLOWED = {*MARKERS, 'i219-attach', 'i219-reset', 'i219-poll', 'hardware-pay
                'nv-drm-pages-4k', 'nv-drm-pages-64k', 'nv-drm-pages-2m',
                # opt-in Xwayland input tracing (waylandd key delivery, brook-xwm X routing)
                'xwayland-input-trace',
-               'waylandd-nv-no-layer', 'waylandd-nv-glass-source', 'waylandd-nv-vram-source', 'nv-glass', 'nv-glass-priority'}
+               'waylandd-nv-no-layer', 'waylandd-nv-glass-source', 'waylandd-nv-vram-source', 'waylandd-nv-modifiers', 'nv-glass', 'nv-glass-priority'}
 # --tcp-markers: the experimental windowed TCP sender (docs/tcp-sender-pipeline-plan.md), the
 # set scripts/test_guard_repair_handoff_qemu.py exercises. The default sender is stop-and-wait
 # (one MSS per RTT: ~1.2 Mbit/s upload at a 10 ms RTT, 27 Nov desktop speed test).
@@ -371,6 +371,8 @@ def embed_nv_glass(args, initrd, rc):
         fat_write(initrd, 'ETC/waylandd-nv-glass-source', b'1\n')
     if args.nv_glass_vram_source:
         fat_write(initrd, 'ETC/waylandd-nv-vram-source', b'1\n')
+    if args.nv_glass_modifiers:
+        fat_write(initrd, 'ETC/waylandd-nv-modifiers', b'1\n')
     # Glass owns composition in both source modes. Keep the legacy layer off.
     fat_write(initrd, 'ETC/waylandd-nv-no-layer', b'1\n')
     return rc + start + b'\n', {
@@ -381,6 +383,7 @@ def embed_nv_glass(args, initrd, rc):
         **({'priority': True} if args.nv_glass_priority else {}),
         'direct_source': args.nv_glass_source,
         **({'vram_source': True} if args.nv_glass_vram_source else {}),
+        **({'modifiers': True} if args.nv_glass_modifiers else {}),
         'icd_sha256': sha(icd),
         'driver': str(library),
         'driver_sha256': sha(library),
@@ -806,6 +809,9 @@ def parse_args(argv=None):
                    help='opt into the RTX Glass renderer; CPU composition is the default')
     p.add_argument('--nv-glass-source', action='store_true',
                    help='opt into fenced LINEAR GART client sources for Glass')
+    p.add_argument('--nv-glass-modifiers', action='store_true',
+                   help='with --nv-glass-source: offer NVIDIA block-linear modifiers and the real GPU device to '
+                        'Wayland clients, so their swapchain images are sampled in place by Glass')
     p.add_argument('--nv-glass-vram-source', action='store_true',
                    help='with --nv-glass-source: also admit LINEAR VRAM client buffers (no CPU fallback yet)')
     p.add_argument('--nv-glass-no-blur', action='store_true',
@@ -892,6 +898,8 @@ def parse_args(argv=None):
         args.timezone = os.environ.get('BROOK_TIMEZONE') or profile_timezone
     if args.nv_drm_pages and not (args.nv_drm and args.nv_gsp and args.session == 'desktop'):
         p.error('--nv-drm-pages requires --session desktop --nv-gsp --nv-drm')
+    if args.nv_glass_modifiers and not args.nv_glass_source:
+        p.error('--nv-glass-modifiers requires --nv-glass-source')
     if args.nv_glass_vram_source and not args.nv_glass_source:
         p.error('--nv-glass-vram-source requires --nv-glass-source')
     if args.nv_glass_source and not args.nv_glass:

@@ -50,10 +50,37 @@
 #define BROOK_GPU_WINDOW_LAYER_TILED_X 2u
 #define BROOK_GPU_WINDOW_LAYER_TILED_Y 4u
 #define BROOK_GPU_WINDOW_LAYER_TILING (BROOK_GPU_WINDOW_LAYER_TILED_X|BROOK_GPU_WINDOW_LAYER_TILED_Y)
+/* The layer's buffer is NVIDIA block-linear as NVK on Turing lays out a colour target
+ * (DRM_FORMAT_MOD_NVIDIA_BLOCK_LINEAR_2D: no compression, desktop sector layout, GOB kind
+ * version 2, PTE kind 0x06). Bits 8..11 carry log2 of the block height in GOBs (0..5).
+ * A block is one 64-byte, 8-row GOB wide; stride is the producer's row pitch in pixels and
+ * words covers whole blocks. Not combined with the Intel tilings. Version 3 only. */
+#define BROOK_GPU_WINDOW_LAYER_NV_BLOCK 8u
+#define BROOK_GPU_WINDOW_LAYER_NV_HEIGHT_SHIFT 8u
+#define BROOK_GPU_WINDOW_LAYER_NV_HEIGHT_MASK (0xfu<<BROOK_GPU_WINDOW_LAYER_NV_HEIGHT_SHIFT)
+/* Any layout other than pitch-linear: the renderer imports it with its DRM modifier. */
+#define BROOK_GPU_WINDOW_LAYER_MODIFIED (BROOK_GPU_WINDOW_LAYER_TILING|BROOK_GPU_WINDOW_LAYER_NV_BLOCK)
+#define BROOK_DRM_MOD_NV_TURING_BLOCK(heightLog2) \
+    ((uint64_t)((heightLog2)&0xfu)|(1ull<<4)|(0x06ull<<12)|(2ull<<20)|(1ull<<22)|(0x03ull<<56))
+static inline uint32_t brook_gpu_window_layer_nv_height(uint32_t flags){
+    return (flags&BROOK_GPU_WINDOW_LAYER_NV_HEIGHT_MASK)>>BROOK_GPU_WINDOW_LAYER_NV_HEIGHT_SHIFT;
+}
+/* Layer flags for an NVIDIA modifier this wire can carry, or 0. */
+static inline uint32_t brook_gpu_window_nv_layer_flags(uint64_t modifier){
+    for(uint32_t h=0;h<=5;++h)if(modifier==BROOK_DRM_MOD_NV_TURING_BLOCK(h))
+        return BROOK_GPU_WINDOW_LAYER_NV_BLOCK|(h<<BROOK_GPU_WINDOW_LAYER_NV_HEIGHT_SHIFT);
+    return 0;
+}
+/* Bytes of a one-level block-linear surface: blocks of 64 bytes by 8<<h rows. */
+static inline uint64_t brook_gpu_window_nv_block_bytes(uint32_t width,uint32_t height,uint32_t heightLog2){
+    const uint64_t rows=8ull<<heightLog2,across=((uint64_t)width*4u+63u)/64u,down=((uint64_t)height+rows-1u)/rows;
+    return across*down*(512ull<<heightLog2);
+}
 #define BROOK_DRM_MOD_I915_X_TILED 0x0100000000000001ull
 #define BROOK_DRM_MOD_I915_Y_TILED 0x0100000000000002ull
 static inline uint64_t brook_gpu_window_layer_modifier(uint32_t flags){
-    return (flags&BROOK_GPU_WINDOW_LAYER_TILED_X)?BROOK_DRM_MOD_I915_X_TILED:
+    return (flags&BROOK_GPU_WINDOW_LAYER_NV_BLOCK)?BROOK_DRM_MOD_NV_TURING_BLOCK(brook_gpu_window_layer_nv_height(flags)):
+        (flags&BROOK_GPU_WINDOW_LAYER_TILED_X)?BROOK_DRM_MOD_I915_X_TILED:
         (flags&BROOK_GPU_WINDOW_LAYER_TILED_Y)?BROOK_DRM_MOD_I915_Y_TILED:0;
 }
 #define BROOK_GPU_WINDOW_OFFER 1u
@@ -160,8 +187,13 @@ struct BrookGpuWindowLayersPacket {
 static inline int brook_gpu_window_layer_valid(const struct BrookGpuWindowLayer *l){
     if(!l || !l->words || l->words>UINT32_MAX || !l->width || !l->height || l->width>16384 || l->height>16384 ||
        l->stride<l->width || l->stride>16384 || (l->fourcc!=0x34325241 && l->fourcc!=0x34325258) ||
-       (l->flags&~(BROOK_GPU_WINDOW_LAYER_OPAQUE|BROOK_GPU_WINDOW_LAYER_TILING)) || !l->inode ||
+       (l->flags&~(BROOK_GPU_WINDOW_LAYER_OPAQUE|BROOK_GPU_WINDOW_LAYER_MODIFIED|BROOK_GPU_WINDOW_LAYER_NV_HEIGHT_MASK)) || !l->inode ||
        (uint64_t)l->offset+(uint64_t)(l->height-1)*l->stride+l->width>l->words)return 0;
+    if(l->flags&BROOK_GPU_WINDOW_LAYER_NV_BLOCK){
+        const uint32_t h=brook_gpu_window_layer_nv_height(l->flags);
+        if((l->flags&BROOK_GPU_WINDOW_LAYER_TILING) || h>5 || l->offset ||
+           brook_gpu_window_nv_block_bytes(l->width,l->height,h)>l->words*4u)return 0;
+    }else if(l->flags&BROOK_GPU_WINDOW_LAYER_NV_HEIGHT_MASK)return 0;
     if(l->flags&BROOK_GPU_WINDOW_LAYER_TILING){
         const int x=(l->flags&BROOK_GPU_WINDOW_LAYER_TILED_X)!=0;
         if((l->flags&BROOK_GPU_WINDOW_LAYER_TILING)==BROOK_GPU_WINDOW_LAYER_TILING || (l->offset&1023u) ||

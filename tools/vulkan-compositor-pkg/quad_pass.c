@@ -532,8 +532,9 @@ static int quad_fenced_copy(BrookVkQuadPass *p){
     }
     return p->copyFenced;
 }
-static int quad_source_uploads(const BrookVkQuadPass *p,const struct BrookVkGraphicsBuffer *b){
-    return p->optimalOutput && (b->syncFd<0 || p->copyFenced);
+/* A buffer with a DRM modifier is not pitch-linear bytes: it can only be sampled in place. */
+static int quad_source_uploads(const BrookVkQuadPass *p,const struct BrookVkGraphicsBuffer *b,uint64_t modifier){
+    return p->optimalOutput && (b->syncFd<0 || (p->copyFenced && !modifier));
 }
 static int image_import(BrookVkQuadPass *p,const struct BrookVkGraphicsBuffer *b,uint64_t modifier,const struct stat *id,
                         VkImageUsageFlags usage,int pin,struct QuadImage *m){
@@ -542,7 +543,7 @@ static int image_import(BrookVkQuadPass *p,const struct BrookVkGraphicsBuffer *b
     // A fenced external image is sampled in place unless copy mode is on. CPU
     // staging buffers have no producer semaphore and are always uploaded into
     // an optimal sampled image.
-    if(quad_source_uploads(p,b)){
+    if(quad_source_uploads(p,b,modifier)){
         const uint64_t last=((uint64_t)b->offsetWords+(uint64_t)(b->height-1)*b->strideWords+b->width)*4;
         if(modifier || usage!=VK_IMAGE_USAGE_SAMPLED_BIT || last>b->allocationBytes)return 0;
         ok=import_transfer_buffer(p,b,VK_BUFFER_USAGE_TRANSFER_SRC_BIT,&m->upload,&m->uploadMemory) &&
@@ -594,7 +595,7 @@ static int image_matches(const struct QuadImage *m,const struct BrookVkGraphicsB
  * frame; others are destroyed when it retires. */
 static struct QuadImage *image_get(BrookVkQuadPass *p,const struct BrookVkQuadSource *s,uint64_t modifier,const struct stat *id,VkImageUsageFlags usage){
     const struct BrookVkGraphicsBuffer *b=&s->buffer;
-    const int upload=quad_source_uploads(p,b);
+    const int upload=quad_source_uploads(p,b,modifier);
     for(unsigned i=0;i<QUAD_CACHE_SLOTS;++i)if(image_matches(&p->cache[i],b,modifier,id,usage,upload)){
         p->cache[i].lastUse=p->clock;++p->stats.cacheHits;return &p->cache[i];}
     for(unsigned i=0;i<p->frameCount;++i)if(image_matches(&p->frame[i],b,modifier,id,usage,upload))return &p->frame[i];

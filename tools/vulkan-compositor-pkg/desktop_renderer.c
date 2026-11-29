@@ -1073,8 +1073,10 @@ static int render_frame(int drm,struct RenderContext *ctx,uint32_t *visible,uint
     struct BrookDesktopLayers backdrop={.version=BROOK_DESKTOP_LAYERS_VERSION};
     struct BrookVkExternalSource sources[BROOK_VK_MAX_LAYERS];
     uint64_t sourceModifier[BROOK_VK_MAX_LAYERS]={0};
-    /* Tiled offers only for frames the quad pass draws (see g_desktopGpuTiledOk). */
-    g_desktopGpuTiledOk=pending && ctx->quad && brook_vk_renderer_modifiers(ctx->renderer) && !getenv("BROOK_RENDER_TEST_BLOCKED_FENCE");
+    /* Tiled offers only for frames the quad pass draws (see g_desktopGpuTiledOk). NV Glass
+     * always draws with the quad pass; its frames are synchronous, so there is no pending
+     * frame object. That is where an NVIDIA block-linear client buffer is sampled in place. */
+    g_desktopGpuTiledOk=(pending || g_nvGlass) && ctx->quad && brook_vk_renderer_modifiers(ctx->renderer) && !getenv("BROOK_RENDER_TEST_BLOCKED_FENCE");
     uint8_t directSource[BROOK_VK_MAX_LAYERS]={0};
     struct DesktopGpuOffer *directOffer[BROOK_VK_MAX_LAYERS]={0};uint8_t mergedUsed[BROOK_VK_MAX_LAYERS]={0};
     struct DesktopGpuOffer *preselected[BROOK_DESKTOP_LAYER_LIMIT]={0};uint32_t skipMask=0,keepMask=0,keptMask=0;

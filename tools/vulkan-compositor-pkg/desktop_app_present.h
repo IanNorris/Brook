@@ -240,7 +240,7 @@ struct DesktopDirectBuffer { uint32_t width,height,stride,offset,fourcc,flags; u
     uint32_t srcX,srcY,srcWidth,srcHeight,dstWidth,dstHeight; };
 static inline enum DesktopDirectReason desktop_direct_buffer_ok(const struct DesktopDirectBuffer *b,uint32_t width,uint32_t height){
     if(b->fourcc!=0x34325258u && !(b->fourcc==0x34325241u && (b->flags&BROOK_GPU_WINDOW_LAYER_OPAQUE)))return DESKTOP_DIRECT_FORMAT;
-    if(b->flags&BROOK_GPU_WINDOW_LAYER_TILED_Y)return DESKTOP_DIRECT_TILING_Y;
+    if(b->flags&(BROOK_GPU_WINDOW_LAYER_TILED_Y|BROOK_GPU_WINDOW_LAYER_NV_BLOCK))return DESKTOP_DIRECT_TILING_Y;
     if(b->width!=width || b->height!=height || b->srcX || b->srcY || b->srcWidth!=width || b->srcHeight!=height ||
        b->dstWidth!=width || b->dstHeight!=height)return DESKTOP_DIRECT_SCALED;
     const int x=(b->flags&BROOK_GPU_WINDOW_LAYER_TILED_X)!=0;

@@ -4270,12 +4270,13 @@ struct brook_nv_import {
     uint64_t size, map_handle;
     const uint8_t *map;   /* lazily mapped, read-only, unmapped with the last reference */
     int vram;             /* device-local: never CPU-mapped (g_nv_vram_source) */
+    uint64_t block;       /* NVIDIA block-linear modifier of the storage, or 0 for pitch-linear */
     struct brook_nv_import *next;
 };
 static struct brook_nv_import *g_nv_imports;
 static uint64_t g_nv_imported, g_nv_refused, g_nv_snapshots, g_nv_wait_us_max;
 /* VRAM buffers admitted, and commits whose pixels were wanted on the CPU and could not be had. */
-static uint64_t g_nv_vram_imported, g_nv_vram_unreadable;
+static uint64_t g_nv_vram_imported, g_nv_vram_unreadable, g_nv_block_imported;
 static int nv_dmabuf_wanted(void){
     const char *v=getenv("BROOK_WAYLAND_NV_DMABUF");
     if (v) return !strcmp(v,"1");
@@ -4284,9 +4285,14 @@ static int nv_dmabuf_wanted(void){
 /* Block-linear NVIDIA modifiers in the format table: only for a future GPU present path.
  * Mesa never sends them to this compositor (main_device mismatch -> LINEAR prime blit), and
  * the CPU path refuses them. Off unless BROOK_WAYLAND_NV_MODIFIERS=1. */
+static int g_nv_modifiers_wanted=-1;
 static int nv_dmabuf_block_linear_advertised(void){
-    const char *v=getenv("BROOK_WAYLAND_NV_MODIFIERS");
-    return g_nv_fd>=0 && v && !strcmp(v,"1");
+    /* With the Glass source channel a block-linear buffer can be shown: Glass imports it with
+     * its modifier and samples it in place, so the client's swapchain image never leaves VRAM.
+     * /etc/waylandd-nv-modifiers (or the environment variable) turns the offer on. */
+    if(g_nv_modifiers_wanted<0){const char *v=getenv("BROOK_WAYLAND_NV_MODIFIERS");
+        g_nv_modifiers_wanted=v?!strcmp(v,"1"):access("/etc/waylandd-nv-modifiers",F_OK)==0;}
+    return g_nv_fd>=0 && g_nv_modifiers_wanted && g_nv_glass_source;
 }
 /* renderD130 appears only after GSP-RM's autostart, seconds after waylandd starts (27 Nov
  * hardware try: "unavailable (No such file or directory)" at startup). So the open is retried
@@ -4329,21 +4335,39 @@ static int nv_dmabuf_import(int fd, struct brook_dmabuf_buffer *db){
     if (!e && ioctl(g_nv_fd,DRM_IOCTL_NOUVEAU_GEM_INFO,&info)) why="GEM_INFO failed";
     const uint64_t size=e?e->size:info.size;
     const int vram=!e && !(info.domain&NOUVEAU_GEM_DOMAIN_GART);
+    /* A block-linear buffer (the client's own swapchain image) is taken only when it was
+     * offered, the modifier is exactly what NVK on Turing lays out, and the kernel's record of
+     * the BO agrees: PTE kind 0x06 and the same block height. Only Glass can read it. */
+    struct brook_nv_block_linear layout_nv={0};
+    const int block=nv_dmabuf_block_linear_advertised() && brook_nv_turing_modifier_supported(db->modifier) &&
+        brook_nv_parse_modifier(db->modifier,&layout_nv);
     if (!why && !e) {
-        if (vram && !(g_nv_vram_source && g_nv_glass_source)) why="VRAM BO (no CPU window; needs the GPU present path)";
+        if (block) {
+            if (((info.tile_flags>>8)&0xff)!=BROOK_NV_TU_KIND_GENERIC || (info.tile_mode>>4)!=layout_nv.height_log2)
+                why="block-linear modifier does not match the BO's kind/tile_mode";
+        }
+        else if (vram && !(g_nv_vram_source && g_nv_glass_source)) why="VRAM BO (no CPU window; needs the GPU present path)";
         else if (((info.tile_flags>>8)&0xff) || info.tile_mode) why="tiled BO (kind/tile_mode set) declared linear";
         else if (!vram && !info.map_handle) why="BO not mappable";
     }
-    if (!why && db->modifier!=BROOK_DMABUF_MOD_LINEAR && db->modifier!=BROOK_DMABUF_MOD_IMPLICIT) why="modifier";
-    if (!why) {
+    if (!why && e && e->block!=(block?db->modifier:0)) why="modifier differs from this BO's first import";
+    if (!why && !block && db->modifier!=BROOK_DMABUF_MOD_LINEAR && db->modifier!=BROOK_DMABUF_MOD_IMPLICIT) why="modifier";
+    if (!why && block) {
+        if (db->offset || (db->stride&3) || db->stride<(uint32_t)db->width*4u ||
+            brook_nv_block_linear_bytes((uint32_t)db->width*4u,(uint32_t)db->height,layout_nv.height_log2)>size)
+            why="block-linear layout exceeds the BO";
+    }
+    if (!why && !block) {
         const struct BrookDmabufLayout layout={(uint32_t)db->width,(uint32_t)db->height,db->fourcc,db->stride,db->offset,0,BROOK_DMABUF_MOD_LINEAR};
         if (BrookDmabufValidate(&layout,size,0)!=BROOK_DMABUF_LAYOUT_OK) why="layout exceeds the BO";
     }
     if (!why && !e) {
         e=calloc(1,sizeof(*e));
         if (!e) why="out of memory";
-        else { e->bo=ph.handle;e->size=info.size;e->map_handle=info.map_handle;e->vram=vram;e->next=g_nv_imports;g_nv_imports=e;
-               if(vram)++g_nv_vram_imported; }
+        else { e->bo=ph.handle;e->size=info.size;e->map_handle=info.map_handle;e->vram=vram;e->block=block?db->modifier:0;
+               e->next=g_nv_imports;g_nv_imports=e;
+               if(vram)++g_nv_vram_imported;
+               if(block)++g_nv_block_imported; }
     }
     if (why) {
         fprintf(stderr,"[waylandd] nv dmabuf refused: %s (%dx%d stride=%u size=%llu offset=%u modifier=0x%llx domain=0x%x tile_mode=0x%x tile_flags=0x%x map_token=0x%llx cached=%d)\n",
@@ -4355,7 +4379,7 @@ static int nv_dmabuf_import(int fd, struct brook_dmabuf_buffer *db){
     }
     // GEM_INFO proved pitch-linear storage, so an implicit modifier has the
     // same interpretation on the fenced producer channel.
-    if(g_nv_glass_source)db->modifier=BROOK_DMABUF_MOD_LINEAR;
+    if(g_nv_glass_source && !block)db->modifier=BROOK_DMABUF_MOD_LINEAR;
     ++e->refs;db->nv_bo=e->bo;++g_nv_imported;
     return 1;
 }
@@ -4367,7 +4391,7 @@ static struct brook_image *nv_dmabuf_copy(const struct brook_dmabuf_buffer *db){
     struct brook_nv_import *e=g_nv_imports;
     while(e && e->bo!=db->nv_bo)e=e->next;
     if(!e)return NULL;
-    if (e->vram) {   /* no CPU window: the caller keeps the window's previous pixels */
+    if (e->vram || e->block) {   /* no CPU view: the caller keeps the window's previous pixels */
         if(!(g_nv_vram_unreadable++&(g_nv_vram_unreadable-1)))
             fprintf(stderr,"[waylandd] nv dmabuf: VRAM buffer %dx%d needed on the CPU and cannot be read (count=%llu)\n",
                     db->width,db->height,(unsigned long long)g_nv_vram_unreadable);
@@ -4430,8 +4454,9 @@ static struct brook_nv_import *nv_import_find(uint32_t bo){
     return e;
 }
 static int nv_dmabuf_is_vram(const struct brook_dmabuf_buffer *db){
+    /* Also true for a block-linear buffer wherever it lives: its bytes are not rows. */
     const struct brook_nv_import *e=db && db->nv_bo?nv_import_find(db->nv_bo):NULL;
-    return e && e->vram;
+    return e && (e->vram || e->block);
 }
 static int nv_layer_candidate(const struct brook_surface *s,const struct brook_dmabuf_buffer *db){
     return nv_layer_wanted() && db->nv_bo && !nv_dmabuf_is_vram(db) && db->fourcc==0x34325258 && s->xdg_toplevel && !s->subsurface_parent &&
@@ -4875,7 +4900,8 @@ static int gpu_window_offer(struct brook_image *image){
         g->sx>=0 && g->sy>=0 && g->sw>0 && g->sh>0 && g->sx+g->sw<=(int64_t)image->width*256 && g->sy+g->sh<=(int64_t)image->height*256 &&
         g->w>0 && g->h>0 && logical_to_physical(g->w,scale)<=16384 && logical_to_physical(g->h,scale)<=16384;
     const uint32_t tileFlags=db->modifier==BROOK_DRM_MOD_I915_X_TILED?BROOK_GPU_WINDOW_LAYER_TILED_X:
-        db->modifier==BROOK_DRM_MOD_I915_Y_TILED?BROOK_GPU_WINDOW_LAYER_TILED_Y:0;
+        db->modifier==BROOK_DRM_MOD_I915_Y_TILED?BROOK_GPU_WINDOW_LAYER_TILED_Y:
+        db->nv_bo?brook_gpu_window_nv_layer_flags(db->modifier):0;
     if(g->transform || (!exact && !scaled) || (db->stride&3) || (db->offset&3) || (db->modifier && !tileFlags) ||
        (tileFlags && !gpu_layers_enabled())){++g_gpu_offer_geometry;return 0;}
     /* An X window resized by the native WM waits for a buffer of the new
@@ -5046,7 +5072,8 @@ static int gpu_window_offer_layers(struct brook_surface *root,const struct brook
         if(image->pending_cpu==1){
             const struct brook_dmabuf_buffer *db=image->source && image->source->dmabuf?image->source->dmabuf:NULL;
             const uint32_t tileFlags=!db?0:db->modifier==BROOK_DRM_MOD_I915_X_TILED?BROOK_GPU_WINDOW_LAYER_TILED_X:
-                db->modifier==BROOK_DRM_MOD_I915_Y_TILED?BROOK_GPU_WINDOW_LAYER_TILED_Y:0;
+                db->modifier==BROOK_DRM_MOD_I915_Y_TILED?BROOK_GPU_WINDOW_LAYER_TILED_Y:
+                db->nv_bo?brook_gpu_window_nv_layer_flags(db->modifier):0;
             if(!db || image->pending_fd<0 || image->uncertain || (db->modifier && !tileFlags) || (db->stride&3) || (db->offset&3) ||
                image->offer_state>=2){++g_gpu_group_skip_buffer;return 0;}
             if(image->producer_fence<0){++g_gpu_group_wait;return 2;}
@@ -5433,7 +5460,11 @@ params_make_buffer(struct wl_client *c, struct wl_resource *r, uint32_t id,
     /* Tiled layouts are checked as linear plus the tile pitch/offset rules. */
     const int tiling=brook_tiling_from_modifier(p->modifier);
     const int tiled=tiling>0 && dmabuf_tiled_for(c);
-    const struct BrookDmabufLayout layout={(uint32_t)width,(uint32_t)height,format,p->stride,p->offset,flags,tiled?0:p->modifier};
+    /* An offered NVIDIA block-linear buffer: the generic checks treat it as rows; the import
+     * checks the block layout against the BO. */
+    const int nv_block=nv_dmabuf_block_linear_advertised() && brook_nv_turing_modifier_supported(p->modifier);
+    const struct BrookDmabufLayout layout={(uint32_t)width,(uint32_t)height,format,p->stride,p->offset,flags,
+        tiled || nv_block?0:p->modifier};
     enum BrookDmabufLayoutError error=BrookDmabufValidate(&layout,UINT64_MAX,1);
     if (error==BROOK_DMABUF_LAYOUT_OK && tiled && ((p->stride&(tiling==BROOK_TILING_X?511u:127u)) || (p->offset&4095u)))
         error=BROOK_DMABUF_LAYOUT_BOUNDS;
@@ -5557,8 +5588,16 @@ static int dmabuf_tiled_for(struct wl_client *client){
  * presents a CPU-readable linear GART buffer to the compositor. Xwayland
  * needs the real device to initialise GBM and offer DRI3. The opt-in profile
  * and the NVIDIA DMA-BUF importer must both be installed. */
+static int nv_dmabuf_block_linear_advertised(void);
 static uint64_t dmabuf_feedback_device(struct wl_client *client)
 {
+    /* With block-linear buffers on offer the client must see the compositor on its own GPU:
+     * Mesa compares this device with the render node's major/minor, and only then presents
+     * the swapchain image itself instead of blitting to a LINEAR one. */
+    if (!g_drm_dev && nv_dmabuf_block_linear_advertised()) {
+        struct stat nv;
+        if (!fstat(g_nv_fd, &nv) && S_ISCHR(nv.st_mode)) return nv.st_rdev;
+    }
     if (g_drm_dev || !client || client != g_xwayland_client)
         return g_drm_dev;
     if (!nv_dmabuf_wanted() ||
@@ -5878,12 +5917,12 @@ static void waylandd_status_write(const char *display){
                 image->source ? image->source->uses : 0, image->refs, image->offer_identity.window);
     }
     fprintf(f, "]},\"source_write\":{\"waited\":%llu,\"forced\":%llu", g_source_write_waits, g_source_write_forced);
-    fprintf(f, "},\"nv_layer\":{\"sets\":%llu,\"materialized\":%llu,\"detaches\":%llu,\"failed\":%llu,\"snapshots\":%llu,\"imported\":%llu,\"refused\":%llu,\"producer_wait_max_us\":%llu,\"vram_imported\":%llu,\"vram_unreadable\":%llu,\"covering_offers\":%llu},",
+    fprintf(f, "},\"nv_layer\":{\"sets\":%llu,\"materialized\":%llu,\"detaches\":%llu,\"failed\":%llu,\"snapshots\":%llu,\"imported\":%llu,\"refused\":%llu,\"producer_wait_max_us\":%llu,\"vram_imported\":%llu,\"vram_unreadable\":%llu,\"covering_offers\":%llu,\"block_linear_imported\":%llu},",
             (unsigned long long)g_nv_layer_sets,(unsigned long long)g_nv_layer_materialized,(unsigned long long)g_nv_layer_detaches,
             (unsigned long long)g_nv_layer_failed,(unsigned long long)g_nv_snapshots,(unsigned long long)g_nv_imported,
             (unsigned long long)g_nv_refused,(unsigned long long)g_nv_wait_us_max,
             (unsigned long long)g_nv_vram_imported,(unsigned long long)g_nv_vram_unreadable,
-            (unsigned long long)g_gpu_covering_offers);
+            (unsigned long long)g_gpu_covering_offers,(unsigned long long)g_nv_block_imported);
     fprintf(f, "\"readback_bytes\":%llu,\"paths\":{",g_layer_readback_bytes);
     for(unsigned i=0;i<LAYER_PATHS;++i)fprintf(f,"%s\"%s\":%llu",i?",":"",g_layer_path_names[i],g_layer_paths[i]);
     fprintf(f,"},\"windows\":[");

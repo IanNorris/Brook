@@ -149,6 +149,50 @@ int main(void)
         assert(!nv_dmabuf_import(14, vn));                      /* source channel alone is not enough */
         g_nv_glass_source = 0;
     }
+    /* block-linear: only when offered, and only when the kernel's record of the BO agrees */
+    {
+        for (unsigned i = 0; i < BROOK_NV_MOD_COUNT; ++i) {
+            const uint64_t m = brook_nv_turing_modifier(i);
+            assert(m == BROOK_DRM_MOD_NV_TURING_BLOCK(5u - i));
+            const uint32_t flags = brook_gpu_window_nv_layer_flags(m);
+            assert((flags & BROOK_GPU_WINDOW_LAYER_NV_BLOCK) && brook_gpu_window_layer_nv_height(flags) == 5u - i);
+            assert(brook_gpu_window_layer_modifier(flags) == m);
+        }
+        assert(!brook_gpu_window_nv_layer_flags(0) && !brook_gpu_window_nv_layer_flags(BROOK_DRM_MOD_I915_Y_TILED));
+        assert(brook_gpu_window_nv_block_bytes(64, 64, 0) == brook_nv_block_linear_bytes(256, 64, 0));
+        assert(brook_gpu_window_nv_block_bytes(3840, 2160, 4) == brook_nv_block_linear_bytes(3840 * 4, 2160, 4));
+        const uint64_t h0 = brook_nv_turing_modifier(5);        /* block height 2^0 GOBs */
+        const uint64_t need = brook_nv_block_linear_bytes(256, 64, 0);
+        struct BrookGpuWindowLayer wire = {.words = need / 4, .device = 1, .inode = 1, .stride = 64, .width = 64, .height = 64,
+            .fourcc = 0x34325258, .flags = brook_gpu_window_nv_layer_flags(h0), .srcWidth = 64, .srcHeight = 64,
+            .dstWidth = 64, .dstHeight = 64};
+        assert(brook_gpu_window_layer_valid(&wire));
+        wire.words -= 1; assert(!brook_gpu_window_layer_valid(&wire)); wire.words += 1;          /* a short block */
+        wire.offset = 1; assert(!brook_gpu_window_layer_valid(&wire)); wire.offset = 0;
+        wire.flags |= BROOK_GPU_WINDOW_LAYER_TILED_X; assert(!brook_gpu_window_layer_valid(&wire));
+        wire.flags = 3u << BROOK_GPU_WINDOW_LAYER_NV_HEIGHT_SHIFT; assert(!brook_gpu_window_layer_valid(&wire));   /* height without the flag */
+        wire.flags = BROOK_GPU_WINDOW_LAYER_NV_BLOCK | (6u << BROOK_GPU_WINDOW_LAYER_NV_HEIGHT_SHIFT);
+        assert(!brook_gpu_window_layer_valid(&wire));
+        const int before = closes;
+        g_nv_glass_source = 1; g_nv_modifiers_wanted = 1;
+        mock(5, 2 /* VRAM */, need); bos[5].tile_flags = 0x06u << 8;
+        struct brook_dmabuf_buffer *bl2 = buf(64, 64, 256, h0), *bl3 = buf(64, 64, 256, 0);
+        assert(nv_dmabuf_import(15, bl2) && bl2->nv_bo == 5 && bl2->modifier == h0 && nv_dmabuf_is_vram(bl2));
+        assert(g_nv_block_imported == 1 && !nv_dmabuf_copy(bl2));
+        assert(!nv_dmabuf_import(15, bl3) && g_nv_imports->refs == 1);     /* the same BO declared linear */
+        dmabuf_buffer_unref(bl2); assert(closes == before + 1 && !g_nv_imports);
+        mock(6, 2, need); bos[6].tile_flags = 0x06u << 8; bos[6].tile_mode = 1u << 4;   /* BO is height 2^1 */
+        struct brook_dmabuf_buffer *mis = buf(64, 64, 256, h0);
+        assert(!nv_dmabuf_import(16, mis));
+        mock(6, 2, need); struct brook_dmabuf_buffer *pitch = buf(64, 64, 256, h0);     /* BO is pitch-linear */
+        assert(!nv_dmabuf_import(16, pitch));
+        mock(6, 2, need - 512); bos[6].tile_flags = 0x06u << 8; struct brook_dmabuf_buffer *small = buf(64, 64, 256, h0);
+        assert(!nv_dmabuf_import(16, small));
+        g_nv_modifiers_wanted = 0;
+        mock(6, 2, need); bos[6].tile_flags = 0x06u << 8; struct brook_dmabuf_buffer *off = buf(64, 64, 256, h0);
+        assert(!nv_dmabuf_import(16, off));                                 /* not offered: refused as before */
+        g_nv_glass_source = 0; g_nv_modifiers_wanted = -1;
+    }
     /* a refused second import of a BO in use keeps the first user's handle */
     mock(7, NOUVEAU_GEM_DOMAIN_GART, 16384); struct brook_dmabuf_buffer *g = buf(64, 16, 256, 0), *big = buf(64, 80, 256, 0);
     assert(nv_dmabuf_import(17, g) && !nv_dmabuf_import(17, big) && bos[7].live && g_nv_imports->refs == 1);
@@ -156,7 +200,9 @@ int main(void)
     free(v); free(k); free(s); free(bl); free(big);
     /* the format table: block-linear entries only when asked for */
     assert(!nv_dmabuf_block_linear_advertised());
-    setenv("BROOK_WAYLAND_NV_MODIFIERS", "1", 1); assert(nv_dmabuf_block_linear_advertised());
+    setenv("BROOK_WAYLAND_NV_MODIFIERS", "1", 1); g_nv_modifiers_wanted = -1;
+    assert(!nv_dmabuf_block_linear_advertised());            /* nothing could show them without the Glass source channel */
+    g_nv_glass_source = 1; assert(nv_dmabuf_block_linear_advertised());
     g_nv_fd = -1; assert(!nv_dmabuf_block_linear_advertised());
     puts("NV_DMABUF_PASS modifiers/import/sharing/fence-wait/snapshot/refusals");
     return 0;
