@@ -17,6 +17,9 @@
 #include "pid_namespace_ids.h"
 #include "signal_return.h"
 #include "task_capacity.h"
+#ifdef BROOK_IA32_ENTRY
+#include "ia32_signal.h"
+#endif
 
 namespace brook {
 
@@ -212,6 +215,9 @@ struct SavedContext
     uint64_t cr3;       // Page table physical address
     uint64_t fsBase;    // FS segment base (TLS)
     uint64_t gsBase;    // User GS base; inactive MSR_KERNEL_GS_BASE in kernel
+#ifdef BROOK_IA32_ENTRY
+    Ia32TlsState ia32Tls;
+#endif
 };
 
 static_assert(__builtin_offsetof(SavedContext, gsBase) == 88, "context_switch.S GS offset");
@@ -511,6 +517,10 @@ struct Process
     bool     inSignalHandler;   // Legacy diagnostic hint, not delivery authority
     bool     inSignalHandlerOnAltStack; // Legacy hint; use actual user RSP instead
     bool     sigReturnPending;  // Set by sys_rt_sigreturn, handled by SyscallCheckSignals
+#ifdef BROOK_IA32_ENTRY
+    Ia32NativeBases ia32NativeBases;
+    Ia32FaultSignal ia32FaultSignal;
+#endif
     CoreRegisterSample coreRegisters;
     CoreResourceLimits coreLimits; // group leader, protected by the task registry lock
     uint64_t currentSyscallNum;  // Syscall number (RAX) saved per-process for SA_RESTART

@@ -289,6 +289,10 @@ bool CpuHasRdrand()
 // SYSCALL / SYSRET MSR setup
 // ---------------------------------------------------------------------------
 
+#ifdef BROOK_IA32_ENTRY
+extern "C" void Ia32RejectCstar();
+#endif
+
 void CpuInitSyscallMsrs(uint64_t lstarEntry)
 {
     // STAR MSR: [63:48] = SYSRET CS/SS base, [47:32] = SYSCALL CS
@@ -301,9 +305,15 @@ void CpuInitSyscallMsrs(uint64_t lstarEntry)
     // LSTAR: the RIP that SYSCALL jumps to.
     WriteMsr(MSR_LSTAR, lstarEntry);
 
-    // CSTAR: compatibility-mode SYSCALL target.  We don't support compat mode;
-    // set to 0 so it faults immediately if somehow reached.
+#ifdef BROOK_IA32_ENTRY
+    // Leave SYSENTER disabled even if firmware set up its independent MSRs.
+    uint32_t eax, ebx, ecx, edx;
+    __asm__ volatile("cpuid" : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx) : "0"(1u), "2"(0u));
+    if (edx & (1u << 11)) WriteMsr(0x174, 0); // IA32_SYSENTER_CS
+    WriteMsr(MSR_CSTAR, reinterpret_cast<uint64_t>(&Ia32RejectCstar));
+#else
     WriteMsr(MSR_CSTAR, 0);
+#endif
 
     // FMASK: RFLAGS bits to clear on SYSCALL.
     // Clear IF (bit 9) so interrupts are disabled on entry.

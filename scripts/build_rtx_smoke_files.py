@@ -598,6 +598,8 @@ def build(args):
 
     if args.nv_gsp:
         KERNEL_FLAGS['BROOK_NV_GSP'] = 'ON'
+    if args.ia32_wow64:
+        KERNEL_FLAGS['BROOK_IA32_ENTRY'] = 'ON'
     args.build_root.mkdir(mode=0o700, parents=True)
     operators = args.build_root / 'operators.pub'
     operators.write_bytes(policy)
@@ -795,6 +797,8 @@ def parse_args(argv=None):
     p.add_argument('--display-max', default='1920x1080', metavar='WxH',
                    help='GOP mode cap in BROOK.CFG (kernel supports up to 4096x2160); outside PREV/ fallback')
     p.add_argument('--allow-dirty', action='store_true')
+    p.add_argument('--ia32-wow64', action='store_true',
+                   help='enable the mixed-mode IA-32 entry path used by Wine WoW64')
     p.add_argument('--desktop-profile', choices=('ian-rtx',),
                    help="deployment preset for Ian's RTX desktop")
     p.add_argument('--timezone', metavar='IANA_ZONE',

@@ -11,6 +11,7 @@
 // Adapted from Enkel OS (IanNorris/Enkel, MIT license).
 
 #include "process.h"
+#include "gdt.h"
 #include "pid_namespace.h"
 #include "seccomp.h"
 #include "robust_futex.h"
@@ -130,6 +131,22 @@ static void CopyParentProcess(Process* child, Process* parent) {
            offsetof(Process,cwdDisplay)-nnpEnd);
     memcpy(reinterpret_cast<char*>(child)+displayEnd,reinterpret_cast<const char*>(parent)+displayEnd,
            offsetof(Process,capabilities)-displayEnd);
+#ifdef BROOK_IA32_ENTRY
+    // A running parent can have changed a selector since its last switch.
+    // Capture the live selectors and bases for a fork or native clone.
+    if (parent == ProcessCurrent()) {
+        uint64_t flags;
+        __asm__ volatile("pushfq; pop %0; cli" : "=r"(flags) :: "memory");
+        child->savedCtx.ia32Tls.selectors = Ia32ReadSelectors();
+        child->savedCtx.fsBase = child->fsBase = ReadMsr(0xC0000100U);
+        child->savedCtx.gsBase = ReadMsr(MSR_KERNEL_GS_BASE);
+        __asm__ volatile("push %0; popfq" :: "r"(flags) : "memory", "cc");
+    } else {
+        // A remote debug thread has no compat TLS of its own. The target
+        // can be running and changing its state concurrently.
+        child->savedCtx.ia32Tls = {};
+    }
+#endif
     ProcessNamespacesInherit(child,parent);
     ProcessFsReadDisplay(parent,child->cwdDisplay,sizeof(child->cwdDisplay));
     child->oomEpisode=__atomic_load_n(&parent->oomEpisode,__ATOMIC_ACQUIRE);
@@ -468,6 +485,9 @@ static bool SetupTLS(Process* proc, uint64_t stackVirtBase, uint64_t guardPages)
 {
     proc->fsBase = 0;
     proc->savedCtx.gsBase = 0;
+#ifdef BROOK_IA32_ENTRY
+    proc->ia32NativeBases = {};
+#endif
     if (proc->elf.tlsTotalSize == 0) return true;
 
     uint64_t tlsPages = (proc->elf.tlsTotalSize + 64 + 4095) / 4096;
@@ -540,6 +560,9 @@ static bool SetupTLS(Process* proc, uint64_t stackVirtBase, uint64_t guardPages)
     }
 
     proc->fsBase = tcbAddr;
+#ifdef BROOK_IA32_ENTRY
+    proc->ia32NativeBases.fs = tcbAddr;
+#endif
     return true;
 }
 
@@ -1468,6 +1491,9 @@ Process* ProcessCreateThread(Process* parent, uint64_t userRip,
     // Copy parent process struct as starting point
     CopyParentProcess(thread,parent);
     thread->userSchedWord = UserSchedPack(UserSchedForkConfig(SchedulerGetUserPolicy(parent)));
+#ifdef BROOK_IA32_ENTRY
+    thread->ia32FaultSignal = {};
+#endif
     InheritCredentials(thread, parent);
     thread->addressSpace = nullptr;
     thread->fbBacking = nullptr;
@@ -1810,6 +1836,9 @@ static uint64_t ProcessExecImpl(Process* proc, const uint8_t* elfData, uint64_t 
     proc->inSignalHandler = false;
     proc->inSignalHandlerOnAltStack = false;
     proc->sigReturnPending = false;
+#ifdef BROOK_IA32_ENTRY
+    proc->ia32FaultSignal = {};
+#endif
     // exec() replaces the program image; a previously-registered crash
     // entry point is no longer valid (it pointed into the old VAS).
     proc->crashEntry = 0;
@@ -2005,6 +2034,9 @@ extern "C" void IrqSignalProbe(void* raw, FxsaveArea* entryFp,unsigned source) {
     if((frame.cs&3)!=3)return;
     Process* proc=ProcessCurrent();if(!proc || proc->isKernelThread)return;
     CoreDumpCaptureIrq(proc,frame);
+    // A caught native signal can run after the task returns to native mode.
+    // Do not publish a 64-bit signal frame with a compatibility CS here.
+    if(GdtIsCompatCode(frame.cs))return;
     if(!irqSignalProbeMode || (irqSignalProbeMode==2 && source!=1))return;
     uint64_t pending=(ProcessPendingSignals(proc)|PosixTimerPending(proc))&~proc->sigMask;
     if(!pending)return;
@@ -2110,7 +2142,27 @@ extern "C" int64_t SyscallCheckSignals(SyscallFrame* frame, int64_t syscallResul
         // Copy introduced a new protected operation after the entry boundary.
         if(SchedulerKernelOperationBoundary()) { SchedulerYield();__builtin_trap(); }
         const SignalMcontext& mc=context.uc_mcontext;
-        if(!copied || !PrepareSignalReturn(frame->returnState,mc.rip,mc.rsp,mc.eflags,mc.rcx)) {
+#ifdef BROOK_IA32_ENTRY
+        const auto faultFrame = proc->ia32FaultSignal.ucontext;
+        const bool boundFaultReturn = faultFrame && frame->rsp == faultFrame;
+        const bool compatReturn = GdtIsCompatCode(mc.cs);
+        bool prepared = false;
+        if (copied && boundFaultReturn && !mc.fs && !mc.gs) {
+            if (compatReturn) {
+                prepared = Ia32FaultSignalTlsValid(*proc) &&
+                    PrepareIa32SignalReturn(frame->returnState,mc.rip,mc.rsp,mc.eflags,mc.rcx,mc.cs,mc.ss);
+            } else {
+                prepared = PrepareIa32NativeDispatch(frame->returnState,mc.rip,mc.rsp,
+                                                      mc.eflags,mc.rcx,mc.cs,mc.ss);
+            }
+        } else if (copied && !boundFaultReturn && !compatReturn) {
+            prepared = PrepareSignalReturn(frame->returnState,mc.rip,mc.rsp,mc.eflags,mc.rcx);
+        }
+#else
+        const bool prepared = copied &&
+            PrepareSignalReturn(frame->returnState,mc.rip,mc.rsp,mc.eflags,mc.rcx);
+#endif
+        if (!prepared) {
             SerialPrintf("SIGRETURN: invalid context pid %u\n",proc->pid);
             SchedulerKillThreadGroup(proc->tgid,proc,128+11,11);
             SchedulerExitCurrentProcess(128+11,11);
@@ -2121,6 +2173,16 @@ extern "C" int64_t SyscallCheckSignals(SyscallFrame* frame, int64_t syscallResul
         // hardware here would be overwritten by that wrapper on return.
         memcpy(entryFp->data,restoredFp.data,sizeof(entryFp->data));
         proc->sigMask = context.uc_sigmask & ~((1ULL<<8)|(1ULL<<18));
+#ifdef BROOK_IA32_ENTRY
+        if (boundFaultReturn) {
+            if (compatReturn) {
+                Ia32RestoreFaultSignal(*proc);
+            } else {
+                // The native dispatcher starts with the handler's live TLS.
+                proc->ia32FaultSignal = {};
+            }
+        }
+#endif
 
         // Restore all registers from mcontext into the SyscallFrame
         frame->rcx    = mc.rip;      // user RIP (sysret uses RCX)

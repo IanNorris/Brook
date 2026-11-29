@@ -53,6 +53,14 @@ function(add_host_test TEST_NAME)
 endfunction()
 
 enable_testing()
+# Build the selector fixture under both maps, regardless of the kernel gate.
+foreach(map native compat)
+    add_executable(test_ia32_entry_${map} "${BROOK_ROOT}/src/tests/test_ia32_entry/main.cpp")
+    target_compile_options(test_ia32_entry_${map} PRIVATE -Wall -Wextra -Werror -O2)
+    add_test(NAME test_ia32_entry_${map} COMMAND test_ia32_entry_${map})
+endforeach()
+target_compile_definitions(test_ia32_entry_compat PRIVATE BROOK_IA32_ENTRY=1)
+
 add_host_test(test_capture_policy)
 add_host_test(test_drm_discovery)
 add_host_test(test_agent_status)

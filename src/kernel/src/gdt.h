@@ -1,21 +1,34 @@
 #pragma once
 #include <stdint.h>
 
-// GDT selector constants (byte offsets into the GDT table).
-// Layout is chosen so that SYSCALL/SYSRET work with the STAR MSR:
-//   STAR[47:32] = 0x08 → SYSCALL loads CS=0x08 (kernel code), SS=0x10 (kernel data)
-//   STAR[63:48] = 0x18 → SYSRET  loads SS=0x20 (user data),   CS=0x28 (user code)
-// Index 0: null, 1: kernel code, 2: kernel data,
-//       3: null (SYSRET anchor), 4: user data, 5: user code, 6-7: TSS
-static constexpr uint16_t GDT_KERNEL_CODE = 0x08;
-static constexpr uint16_t GDT_KERNEL_DATA = 0x10;
-static constexpr uint16_t GDT_USER_DATA   = 0x20 | 3;
-static constexpr uint16_t GDT_USER_CODE   = 0x28 | 3;
-static constexpr uint16_t GDT_TSS         = 0x30;   // TSS selector (RPL=0)
+#include "x86_selectors.h"
 
-// STAR MSR fields.
-static constexpr uint16_t GDT_STAR_KERNEL = 0x08;  // STAR[47:32]
-static constexpr uint16_t GDT_STAR_USER   = 0x18;  // STAR[63:48]
+// STAR names the kernel code slot and the base for user SYSRET selectors.
+static constexpr uint16_t GDT_KERNEL_CODE = BROOK_SEL_KERNEL_CODE;
+static constexpr uint16_t GDT_KERNEL_DATA = BROOK_SEL_KERNEL_DATA;
+static constexpr uint16_t GDT_USER_DATA = BROOK_SEL_USER_DATA;
+static constexpr uint16_t GDT_USER_CODE = BROOK_SEL_USER_CODE;
+static constexpr uint16_t GDT_TSS = BROOK_SEL_TSS;
+static constexpr uint16_t GDT_STAR_KERNEL = GDT_KERNEL_CODE;
+static constexpr uint16_t GDT_STAR_USER = BROOK_SEL_STAR_USER;
+
+static_assert(GDT_KERNEL_DATA == GDT_STAR_KERNEL + 8);
+static_assert(GDT_USER_DATA == ((GDT_STAR_USER + 8) | 3));
+static_assert(GDT_USER_CODE == ((GDT_STAR_USER + 16) | 3));
+static_assert(GDT_TSS == (GDT_USER_CODE & ~3u) + 8);
+#ifdef BROOK_IA32_ENTRY
+static_assert(BROOK_SEL_USER32_CODE == (GDT_STAR_USER | 3));
+#endif
+
+constexpr bool GdtIsCompatCode(uint64_t selector)
+{
+#ifdef BROOK_IA32_ENTRY
+    return selector == BROOK_SEL_USER32_CODE;
+#else
+    (void)selector;
+    return false;
+#endif
+}
 
 // IST slots in the TSS (1-indexed; 0 = no IST).
 static constexpr uint8_t IST_DOUBLE_FAULT = 1;  // IST1 → dedicated double-fault stack
@@ -29,6 +42,26 @@ struct GdtEntry {
     uint8_t  granularity;  // high nibble: flags, low nibble: limit high
     uint8_t  baseHigh;
 } __attribute__((packed));
+
+constexpr GdtEntry GdtSegment(uint32_t base, uint32_t limit, uint8_t access, uint8_t flags)
+{
+    return {
+        static_cast<uint16_t>(limit & 0xffff), static_cast<uint16_t>(base & 0xffff),
+        static_cast<uint8_t>(base >> 16), access,
+        static_cast<uint8_t>(flags | ((limit >> 16) & 0xf)), static_cast<uint8_t>(base >> 24)
+    };
+}
+
+#ifdef BROOK_IA32_ENTRY
+// Set the accessed bits before write-protecting the table. Compat CS and
+// user data cover the 32-bit address range, with D/B=1 and 4 KiB granularity.
+inline constexpr GdtEntry GdtUser32Segment = GdtSegment(0, 0xfffff, 0xfb, 0xc0);
+inline constexpr GdtEntry GdtUserDataSegment = GdtSegment(0, 0xfffff, 0xf3, 0xc0);
+inline constexpr GdtEntry GdtUser64Segment = GdtSegment(0, 0xffff, 0xfb, 0x20);
+#else
+inline constexpr GdtEntry GdtUserDataSegment = GdtSegment(0, 0xffff, 0xf2, 0x00);
+inline constexpr GdtEntry GdtUser64Segment = GdtSegment(0, 0xffff, 0xfa, 0x20);
+#endif
 
 // A 64-bit TSS descriptor occupies TWO consecutive 8-byte GDT slots.
 struct TssDescriptor {
@@ -65,13 +98,17 @@ static constexpr uint32_t GDT_MAX_CPUS = 64;
 // and load the TSS via ltr.  Must be called before IdtInit.
 void GdtInit();
 
-// Initialise per-CPU GDT/TSS for an AP. Allocates a new TSS, patches the
-// BSP's GDT table (adding a new TSS descriptor), and returns the TSS selector.
-// The AP must then lgdt + ltr on its own core.
+// Initialise the AP's TSS and GDT descriptor. The AP loads its own table
+// and TSS selector before it starts scheduling.
 uint16_t GdtInitAp(uint32_t cpuIndex);
 
 // Load the GDT and TSS selector on the current CPU (for AP use after GdtInitAp).
-void GdtLoadOnAp(uint16_t tssSelector);
+void GdtLoadOnAp(uint32_t cpuIndex, uint16_t tssSelector);
+
+#ifdef BROOK_IA32_ENTRY
+namespace brook { struct Ia32TlsState; }
+void GdtInstallTls(const brook::Ia32TlsState& state);
+#endif
 
 // Set TSS.RSP0 — the kernel stack loaded by the CPU on ring 3 → ring 0
 // transitions (interrupts, exceptions, but NOT SYSCALL).
@@ -83,8 +120,8 @@ void GdtSetTssRsp0ForCpu(uint32_t cpuIndex, uint64_t stackTop);
 // Get the TSS for a specific CPU.
 Tss64* GdtGetTss(uint32_t cpuIndex);
 
-// Write-protect the GDT page(s) after all APs have booted.
-// Any stray write will trigger a #PF at the offending instruction.
+// Write-protect the shared GDT after AP startup in the default build.
+// The opt-in IA-32 CPU-local tables contain live TLS slots.
 void GdtWriteProtect();
 
 // Base address of the per-CPU IST NMI stacks (g_nmiStacks[0][0]).  Each CPU's

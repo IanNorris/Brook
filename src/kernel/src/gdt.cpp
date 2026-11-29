@@ -1,4 +1,7 @@
 #include "gdt.h"
+#ifdef BROOK_IA32_ENTRY
+#include "ia32_tls.h"
+#endif
 #include "serial.h"
 #include "memory/virtual_memory.h"
 
@@ -20,21 +23,47 @@ uint8_t g_kernelStack[65536];  // 64 KB
 // Exported for KernelMain to switch stacks.
 void* g_kernelStackTop = static_cast<void*>(g_kernelStack + sizeof(g_kernelStack) - 16);
 
-// ---- GDT storage ----
-// Layout: [null, k-code, k-data, null(sysret anchor), u-data, u-code, TSS0(16B), TSS1(16B), ...]
-// TSS takes two 8-byte GDT slots (a 64-bit system descriptor).
-// We allocate space for up to GDT_MAX_CPUS TSS descriptors.
-//
-// Fixed entries: 6 × 8 = 48 bytes (0x00..0x2F)
-// TSS entries: GDT_MAX_CPUS × 16 bytes starting at 0x30
-
-static constexpr uint32_t GDT_FIXED_ENTRIES = 6;
+// A 64-bit TSS occupies two slots after the fixed descriptors.
+static constexpr uint32_t GDT_FIXED_ENTRIES = GDT_TSS / sizeof(GdtEntry);
+#ifdef BROOK_IA32_ENTRY
+// TLS entries are changed on each CPU independently during a context switch.
+// Keep each CPU's entries in their own two cache lines.
+static constexpr uint32_t GDT_TOTAL_SLOTS = 16;
+static_assert(brook::Ia32TlsFirst + brook::Ia32TlsCount <= GDT_TOTAL_SLOTS);
+alignas(64) static GdtEntry g_cpuGdt[GDT_MAX_CPUS][GDT_TOTAL_SLOTS];
+#else
 static constexpr uint32_t GDT_TOTAL_SLOTS = GDT_FIXED_ENTRIES + GDT_MAX_CPUS * 2;
 
-// Raw GDT as array of 8-byte entries — page-aligned so we can write-protect
-// the page after boot to catch stray writes (BRO-GP-DIAG).
-static GdtEntry g_gdtRaw[GDT_TOTAL_SLOTS] __attribute__((aligned(4096)));
-static GdtDescriptor g_gdtDesc;
+// Page-aligned for write protection once all CPUs have loaded their TSS.
+alignas(4096) static GdtEntry g_gdtRaw[GDT_TOTAL_SLOTS];
+#endif
+
+static GdtEntry* GdtTable(uint32_t cpu)
+{
+#ifdef BROOK_IA32_ENTRY
+    return g_cpuGdt[cpu];
+#else
+    (void)cpu;
+    return g_gdtRaw;
+#endif
+}
+
+static uint32_t TssSlot(uint32_t cpu)
+{
+#ifdef BROOK_IA32_ENTRY
+    (void)cpu;
+    return GDT_FIXED_ENTRIES;
+#else
+    return GDT_FIXED_ENTRIES + cpu * 2;
+#endif
+}
+
+static void LoadGdt(uint32_t cpu)
+{
+    const GdtDescriptor desc{GDT_TOTAL_SLOTS * sizeof(GdtEntry) - 1,
+                             reinterpret_cast<uint64_t>(GdtTable(cpu))};
+    __asm__ volatile("lgdt %0" : : "m"(desc) : "memory");
+}
 
 // Per-CPU TSS instances.
 static Tss64 g_tssArray[GDT_MAX_CPUS];
@@ -68,23 +97,9 @@ bool GdtProfilerStackBounds(uint32_t cpu, uint64_t frame, uint64_t& base, uint64
            contains(g_nmiStacks[cpu], sizeof(g_nmiStacks[cpu]));
 }
 
-// Track how many CPUs have been initialized.
-static uint32_t g_cpuTssCount = 0;
-
-static void SetGdtEntry(GdtEntry& e, uint32_t base, uint32_t limit,
-                        uint8_t access, uint8_t granularity)
+static void SetTssDescriptor(uint32_t cpu, const Tss64* tss)
 {
-    e.limitLow    = static_cast<uint16_t>(limit & 0xFFFF);
-    e.baseLow     = static_cast<uint16_t>(base & 0xFFFF);
-    e.baseMiddle  = static_cast<uint8_t>((base >> 16) & 0xFF);
-    e.access      = access;
-    e.granularity = static_cast<uint8_t>(granularity | ((limit >> 16) & 0x0F));
-    e.baseHigh    = static_cast<uint8_t>((base >> 24) & 0xFF);
-}
-
-static void SetTssDescriptorAt(uint32_t gdtSlotIndex, const Tss64* tss)
-{
-    auto* d = reinterpret_cast<TssDescriptor*>(&g_gdtRaw[gdtSlotIndex]);
+    auto* d = reinterpret_cast<TssDescriptor*>(&GdtTable(cpu)[TssSlot(cpu)]);
     uint64_t base  = reinterpret_cast<uint64_t>(tss);
     uint32_t limit = static_cast<uint32_t>(sizeof(Tss64) - 1);
 
@@ -100,13 +115,16 @@ static void SetTssDescriptorAt(uint32_t gdtSlotIndex, const Tss64* tss)
 
 void GdtInit()
 {
-    // Set up the fixed segment descriptors.
-    SetGdtEntry(g_gdtRaw[0], 0, 0, 0x00, 0x00);          // 0x00: null
-    SetGdtEntry(g_gdtRaw[1], 0, 0xFFFF, 0x9A, 0x20);     // 0x08: Ring 0 64-bit code
-    SetGdtEntry(g_gdtRaw[2], 0, 0xFFFF, 0x92, 0x00);     // 0x10: Ring 0 data
-    SetGdtEntry(g_gdtRaw[3], 0, 0, 0x00, 0x00);           // 0x18: null (STAR anchor)
-    SetGdtEntry(g_gdtRaw[4], 0, 0xFFFF, 0xF2, 0x00);     // 0x20: Ring 3 data
-    SetGdtEntry(g_gdtRaw[5], 0, 0xFFFF, 0xFA, 0x20);     // 0x28: Ring 3 64-bit code
+    auto* entries = GdtTable(0);
+    entries[0] = {};                                         // null
+    entries[GDT_KERNEL_CODE >> 3] = GdtSegment(0, 0xffff, 0x9a, 0x20);
+    entries[GDT_KERNEL_DATA >> 3] = GdtSegment(0, 0xffff, 0x92, 0x00);
+    entries[3] = {};                                         // reserved
+#ifdef BROOK_IA32_ENTRY
+    entries[BROOK_SEL_USER32_CODE >> 3] = GdtUser32Segment;
+#endif
+    entries[GDT_USER_DATA >> 3] = GdtUserDataSegment;
+    entries[GDT_USER_CODE >> 3] = GdtUser64Segment;
 
     // Populate BSP TSS (CPU 0): IST1 = double-fault stack, IST2 = NMI stack.
     void* dfTop = static_cast<void*>(g_dfStacks[0] + sizeof(g_dfStacks[0]) - 16);
@@ -115,15 +133,8 @@ void GdtInit()
     g_tssArray[0].ist[1]         = reinterpret_cast<uint64_t>(nmiTop);
     g_tssArray[0].ioBitmapOffset = static_cast<uint16_t>(sizeof(Tss64));
 
-    // TSS descriptor for CPU 0 starts at GDT slot 6 (byte offset 0x30).
-    SetTssDescriptorAt(GDT_FIXED_ENTRIES, &g_tssArray[0]);
-    g_cpuTssCount = 1;
-
-    // GDT descriptor covers all possible entries (oversizing is harmless).
-    g_gdtDesc.limit = static_cast<uint16_t>(sizeof(g_gdtRaw) - 1);
-    g_gdtDesc.base  = reinterpret_cast<uint64_t>(&g_gdtRaw);
-
-    __asm__ volatile("lgdt %0" : : "m"(g_gdtDesc));
+    SetTssDescriptor(0, &g_tssArray[0]);
+    LoadGdt(0);
 
     // Reload data segment registers.
     __asm__ volatile(
@@ -146,7 +157,7 @@ void GdtInit()
         ::: "rax", "memory"
     );
 
-    // Load TSS — selector 0x30, RPL=0.
+    // Load the BSP TSS.
     __asm__ volatile("ltr %0" : : "r"(static_cast<uint16_t>(GDT_TSS)));
 }
 
@@ -164,22 +175,16 @@ uint16_t GdtInitAp(uint32_t cpuIndex)
     tss->ist[1]         = reinterpret_cast<uint64_t>(nmiTop);
     tss->ioBitmapOffset = static_cast<uint16_t>(sizeof(Tss64));
 
-    // TSS descriptor: CPU N uses GDT slots (6 + N*2) and (6 + N*2 + 1).
-    uint32_t slotIndex = GDT_FIXED_ENTRIES + cpuIndex * 2;
-    SetTssDescriptorAt(slotIndex, tss);
-
-    // Selector = slot byte offset.
-    uint16_t selector = static_cast<uint16_t>(slotIndex * sizeof(GdtEntry));
-    if (cpuIndex >= g_cpuTssCount)
-        g_cpuTssCount = cpuIndex + 1;
-
-    return selector;
+#ifdef BROOK_IA32_ENTRY
+    __builtin_memcpy(GdtTable(cpuIndex), GdtTable(0), GDT_FIXED_ENTRIES * sizeof(GdtEntry));
+#endif
+    SetTssDescriptor(cpuIndex, tss);
+    return static_cast<uint16_t>(TssSlot(cpuIndex) * sizeof(GdtEntry));
 }
 
-void GdtLoadOnAp(uint16_t tssSelector)
+void GdtLoadOnAp(uint32_t cpuIndex, uint16_t tssSelector)
 {
-    // Reload GDT (same table, shared across CPUs).
-    __asm__ volatile("lgdt %0" : : "m"(g_gdtDesc));
+    LoadGdt(cpuIndex);
 
     // Reload segment registers.
     __asm__ volatile(
@@ -221,8 +226,23 @@ Tss64* GdtGetTss(uint32_t cpuIndex)
     return &g_tssArray[cpuIndex];
 }
 
+#ifdef BROOK_IA32_ENTRY
+void GdtInstallTls(const brook::Ia32TlsState& state)
+{
+    // Called on the CPU that owns the table, with interrupts disabled.
+    GdtDescriptor desc;
+    __asm__ volatile("sgdt %0" : "=m"(desc) :: "memory");
+    auto* table = reinterpret_cast<GdtEntry*>(desc.base);
+    __builtin_memcpy(&table[brook::Ia32TlsFirst], state.entries, sizeof(state.entries));
+}
+#endif
+
 void GdtWriteProtect()
 {
+#ifdef BROOK_IA32_ENTRY
+    // The experimental CPU-local tables contain live writable TLS slots.
+    SerialPrintf("GDT: CPU-local tables with writable IA-32 TLS slots\n");
+#else
     // Make the GDT page(s) read-only. Any stray write will trigger a #PF
     // with the exact faulting RIP, letting us identify the culprit.
     uint64_t gdtAddr = reinterpret_cast<uint64_t>(&g_gdtRaw[0]);
@@ -241,4 +261,5 @@ void GdtWriteProtect()
 
     SerialPrintf("GDT: write-protected %lu bytes at 0x%lx\n",
                  sizeof(g_gdtRaw), gdtAddr);
+#endif
 }
