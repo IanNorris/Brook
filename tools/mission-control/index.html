@@ -108,6 +108,40 @@
   .summon button.primary { background: var(--warn); color: var(--bg); border-color: var(--warn); font-weight: 600; }
   .hl { outline: 2px solid var(--warn); outline-offset: -2px; }
   @media (prefers-reduced-motion: reduce) { .summon-box { animation: none; } .flash { animation: none; } }
+  /* Chat drawer */
+  .badge { display: inline-block; min-width: 18px; padding: 0 5px; border-radius: 999px; background: var(--warn); color: var(--bg);
+    font-size: 11.5px; font-weight: 600; line-height: 18px; text-align: center; margin-left: 4px; }
+  .badge[hidden] { display: none; }
+  button.small:focus-visible, .chat button:focus-visible, .chat textarea:focus-visible, .chat input:focus-visible { outline: 2px solid var(--bar); outline-offset: 2px; }
+  .chat { position: fixed; z-index: 8; right: 16px; bottom: 16px; width: min(440px, calc(100vw - 32px)); height: min(620px, calc(100vh - 32px));
+    display: grid; grid-template-rows: auto auto 1fr auto; background: var(--panel); border: 1px solid var(--muted); border-radius: var(--radius);
+    box-shadow: 0 6px 28px rgba(0,0,0,.28); overflow: hidden; }
+  .chat[hidden] { display: none; }
+  .chat-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; padding: 8px 12px; border-bottom: 1px solid var(--line); }
+  .chat-head h2 { margin: 0; font-size: 15px; }
+  .chat-head .btns { display: flex; gap: 6px; align-items: center; }
+  .threads { display: flex; gap: 6px; flex-wrap: wrap; padding: 8px 12px; border-bottom: 1px solid var(--line); max-height: 96px; overflow-y: auto; }
+  .threads button { font: inherit; font-size: 12.5px; border: 1px solid var(--line); background: var(--bg); color: var(--fg); border-radius: 999px; padding: 2px 10px; cursor: pointer; }
+  .threads button[aria-pressed="true"] { background: var(--panel); border-color: var(--muted); font-weight: 600; }
+  .msgs { overflow-y: auto; padding: 10px 12px; display: grid; gap: 8px; align-content: start; min-height: 0; }
+  .msg { display: grid; gap: 1px; max-width: 92%; justify-self: start; border: 1px solid var(--line); border-radius: 10px; padding: 6px 10px; background: var(--bg); }
+  .msg.mine { justify-self: end; border-color: var(--bar); }
+  .msg .meta { font-size: 12px; color: var(--muted); }
+  .msg .meta b { color: var(--fg); }
+  .msg .body { white-space: pre-wrap; overflow-wrap: anywhere; }
+  .compose { display: grid; grid-template-columns: 1fr auto; gap: 8px; padding: 8px 12px; border-top: 1px solid var(--line); align-items: end; }
+  .compose textarea { font: inherit; resize: none; min-height: 40px; max-height: 120px; border: 1px solid var(--line); border-radius: 8px; padding: 6px 8px; background: var(--bg); color: var(--fg); width: 100%; }
+  .compose button.small { min-height: 40px; padding: 3px 16px; }
+  .pairbox { display: grid; gap: 8px; padding: 12px; border-top: 1px solid var(--line); }
+  .pairbox input { font: inherit; border: 1px solid var(--line); border-radius: 8px; padding: 8px; background: var(--bg); color: var(--fg); min-width: 0; width: 100%; }
+  .pairbox .row { display: flex; gap: 8px; flex-wrap: wrap; }
+  .pairbox .row input { flex: 1 1 140px; }
+  .pairbox .err { color: var(--bad); font-size: 12.5px; min-height: 1em; }
+  .agent-msg { margin-left: 8px; font-weight: 400; }
+  @media (max-width: 600px) {
+    .chat { inset: auto 0 0 0; width: auto; height: min(78vh, 640px); border-radius: var(--radius) var(--radius) 0 0; }
+  }
+  @media (prefers-reduced-motion: reduce) { .chat { transition: none; } }
   /* Phone: table rows become small stacked cards. */
   @media (max-width: 600px) {
     .summon { position: sticky; top: 0; padding: 0 8px; margin-top: 8px; }
@@ -152,6 +186,8 @@
     </div>
     <div class="hdr-side">
       <span class="live" id="live">connecting</span>
+      <button type="button" class="small" id="chat-open" aria-controls="chat">Chat<span class="badge" id="chat-badge" hidden></span></button>
+      <button type="button" class="small" id="pair-btn">Pair this browser</button>
       <button type="button" class="small" id="sound" aria-pressed="false">Enable sound</button>
       <button type="button" class="small" id="notify" hidden>Notify me</button>
     </div>
@@ -206,6 +242,30 @@
   </div>
 </div>
 
+<section class="chat" id="chat" role="dialog" aria-label="Chat" hidden>
+  <div class="chat-head">
+    <h2 id="chat-title">Chat</h2>
+    <div class="btns"><span class="muted k" id="chat-who"></span><button type="button" class="small" id="chat-close">Close</button></div>
+  </div>
+  <div class="threads" id="threads" role="group" aria-label="Choose who to message"></div>
+  <div class="msgs" id="msgs" aria-live="polite"></div>
+  <div id="chat-foot">
+    <form class="compose" id="compose" hidden>
+      <textarea id="compose-text" rows="1" maxlength="4000" placeholder="Message (Enter to send, Shift+Enter for a new line)" aria-label="Message"></textarea>
+      <button type="submit" class="small" id="send">Send</button>
+    </form>
+    <form class="pairbox" id="pairbox" hidden>
+      <div class="muted">Sending needs a paired browser. Run <code>mc pair</code> on the host and enter the code (valid 10 minutes, single use).</div>
+      <div class="row">
+        <input id="pair-code" autocomplete="off" autocapitalize="characters" spellcheck="false" placeholder="Pairing code, e.g. ABCD-2345" aria-label="Pairing code">
+        <input id="pair-name" autocomplete="off" maxlength="40" placeholder="Device name" aria-label="Device name">
+      </div>
+      <div class="row"><button type="submit" class="small" id="pair-go">Pair</button></div>
+      <div class="err" id="pair-err" role="alert"></div>
+    </form>
+  </div>
+</section>
+
 <div class="lb" id="lb" role="dialog" aria-modal="true" aria-label="Screenshot viewer" hidden>
   <div class="lb-img"><img id="lb-img" alt=""></div>
   <div class="lb-bar">
@@ -219,7 +279,7 @@
 <script>
 (() => {
   'use strict';
-  const COLLS = ['agents', 'machines', 'tasks', 'events', 'shots', 'acks', 'summons'];
+  const COLLS = ['agents', 'machines', 'tasks', 'events', 'shots', 'acks', 'summons', 'messages'];
   let state = null;            // {agents: {id: row}, ...}
   let filter = 'active';
   let lastChanged = null;      // [collection, id] for a brief highlight
@@ -374,7 +434,11 @@
       } else pr.textContent = '—';
       const up = el('td', 'muted', ago(r.updated)); up.dataset.ago = r.updated || ''; up.title = r.updated || '';
       task.className = 'c-task'; st.className = 'c-status'; pr.className = 'c-prog'; up.classList.add('c-upd');
-      tr.append(el('td', 'c-name', r.name || r.id), task, el('td', 'c-where', str(r.machine)), st, pr, up);
+      const nm = el('td', 'c-name', r.name || r.id);
+      const mb = el('button', 'small agent-msg', 'Message'); mb.type = 'button';
+      mb.setAttribute('aria-label', 'Message ' + (r.name || r.id));
+      mb.addEventListener('click', () => openChat(r.id)); nm.append(mb);
+      tr.append(nm, task, el('td', 'c-where', str(r.machine)), st, pr, up);
       flash(tr, 'agents', r.id); tr.dataset.row = 'agents:' + r.id;
       return tr;
     }));
@@ -419,7 +483,7 @@
     }));
   }
 
-  const DRAW = { agents: [drawAgents], machines: [drawMachines], tasks: [drawTasks], events: [drawEvents], shots: [drawTasks, drawGallery, drawEvents], acks: [], summons: [] };
+  const DRAW = { agents: [drawAgents, drawChatThreads], machines: [drawMachines], tasks: [drawTasks], events: [drawEvents], shots: [drawTasks, drawGallery, drawEvents], acks: [], summons: [], messages: [drawChat] };
   function draw(c) {
     if (!state) return;
     (c ? DRAW[c] : Object.values(DRAW).flat()).forEach((f) => f());
@@ -488,6 +552,9 @@
       const d = r.note || '';
       if (!acked('tasks', r.id, d)) out.push({ coll: 'tasks', id: r.id, who: r.title || r.id, text: d, since: NaN });
     });
+    rows('messages').filter((r) => r.to === 'ian' && r.from !== 'ian' && !(r.readBy || []).includes('ian')).forEach((r) => {
+      out.push({ coll: 'messages', id: r.id, thread: r.thread, who: 'Message from ' + (r.from || '?'), text: r.text || '', since: Date.parse(r.at) });
+    });
     rows('summons').forEach((r) => {
       if (!(state.acks && state.acks['summons:' + r.id])) out.push({ coll: 'summons', id: r.id, who: r.who || 'Summons', text: r.message || '', since: Date.parse(r.at) });
     });
@@ -534,10 +601,13 @@
       if (it.text) t.append(' — ' + it.text);
       const ago_ = el('span', 's-ago', ago(new Date(it.since).toISOString())); ago_.dataset.ago = new Date(it.since).toISOString();
       const btns = el('div', 's-btns');
-      if (it.coll !== 'summons') {
+      if (it.coll === 'messages') {
+        const o = el('button', 'small', 'Reply'); o.type = 'button'; o.addEventListener('click', () => openChat(it.thread === 'ian' ? 'ian' : it.thread)); btns.append(o);
+      } else if (it.coll !== 'summons') {
         const o = el('button', 'small', 'Open'); o.type = 'button'; o.addEventListener('click', () => openRow(it.coll, it.id)); btns.append(o);
       }
-      const k = el('button', 'small primary', 'Acknowledge'); k.type = 'button'; k.addEventListener('click', () => sendAck(it, k)); btns.append(k);
+      const k = el('button', 'small primary', it.coll === 'messages' && !deviceToken ? 'Pair to acknowledge' : 'Acknowledge'); k.type = 'button';
+      k.addEventListener('click', () => (it.coll === 'messages' ? ackMessage(it, k) : sendAck(it, k))); btns.append(k);
       li.append(t, ago_, btns);
       return li;
     }));
@@ -611,6 +681,140 @@
     if (Date.now() >= snoozeUntil && Date.now() - lastChime >= 5 * 60000) chime();
     if (snoozeUntil && Date.now() >= snoozeUntil) { snoozeUntil = 0; drawSummon(); }
   }, 15000);
+
+  // ---- Chat (paired browsers only send; everyone on the LAN can read)
+  const DEV_KEY = 'mc-device';
+  let deviceToken = '', deviceName = '', chatOpenFlag = false, curThread = 'coordinator', markTimer = null;
+  try { deviceToken = localStorage.getItem(DEV_KEY) || ''; } catch (e) { /* storage unavailable */ }
+  const devHeaders = (extra) => Object.assign({ 'X-MC-Device': deviceToken }, extra || {});
+  const msgRows = () => rows('messages').sort((a, b) => String(a.id).localeCompare(String(b.id)));
+  const unreadForIan = (m) => m.from !== 'ian' && !(m.readBy || []).includes('ian');
+  const threadLabel = (t) => t === 'coordinator' ? 'Coordinator' : t === 'codex' ? 'Codex' : t === 'all' ? 'All' : t === 'ian' ? 'To Ian'
+    : ((state && state.agents[t] && state.agents[t].name) || t);
+  function threadIds() {
+    const ids = ['coordinator', 'codex', 'all', 'ian'];
+    rows('agents').forEach((a) => { if (!ids.includes(a.id)) ids.push(a.id); });
+    msgRows().forEach((m) => { if (!ids.includes(m.thread)) ids.push(m.thread); });
+    return ids;
+  }
+  function unreadCount(t) { return msgRows().filter((m) => (!t || m.thread === t) && unreadForIan(m)).length; }
+  function syncPairUi() {
+    $('pair-btn').textContent = deviceToken ? 'Paired' + (deviceName ? ': ' + deviceName : '') : 'Pair this browser';
+    $('pair-btn').title = deviceToken ? 'Click to unpair this browser' : '';
+    $('compose').hidden = !deviceToken; $('pairbox').hidden = !!deviceToken;
+    $('chat-who').textContent = deviceToken ? 'sending as ian' : '';
+  }
+  function drawChatThreads() {
+    if (!state) return;
+    const total = unreadCount();
+    $('chat-badge').hidden = !total; $('chat-badge').textContent = total;
+    if (!chatOpenFlag) return;
+    $('threads').replaceChildren(...threadIds().map((t) => {
+      const b = el('button', null, threadLabel(t)); b.type = 'button'; b.setAttribute('aria-pressed', String(t === curThread));
+      const n = unreadCount(t);
+      if (n) { const g = el('span', 'badge', n); b.append(g); b.setAttribute('aria-label', threadLabel(t) + ', ' + n + ' unread'); }
+      b.addEventListener('click', () => { curThread = t; drawChat(); });
+      return b;
+    }));
+  }
+  function drawChat() {
+    drawChatThreads();
+    if (!state || !chatOpenFlag) return;
+    $('chat-title').textContent = 'Chat: ' + threadLabel(curThread);
+    const list = msgRows().filter((m) => m.thread === curThread);
+    const box = $('msgs');
+    const atEnd = box.scrollHeight - box.scrollTop - box.clientHeight < 40;
+    if (!list.length) { box.replaceChildren(el('div', 'muted', curThread === 'ian' ? 'Messages addressed to Ian appear here.' : 'No messages yet.')); }
+    else box.replaceChildren(...list.map((m) => {
+      const d = el('div', 'msg' + (m.from === 'ian' ? ' mine' : ''));
+      const meta = el('div', 'meta'); meta.append(el('b', null, m.from || '?'), ' · ' + hhmm(m.at));
+      if ((m.readBy || []).length) meta.append(' · read by ' + m.readBy.join(', '));
+      d.append(meta, el('div', 'body', m.text));
+      return d;
+    }));
+    if (atEnd || box.dataset.thread !== curThread) box.scrollTop = box.scrollHeight;
+    box.dataset.thread = curThread;
+    scheduleMarkRead();
+  }
+  function scheduleMarkRead() {
+    if (!deviceToken || !chatOpenFlag || markTimer || document.visibilityState === 'hidden') return;
+    if (!msgRows().some((m) => m.thread === curThread && unreadForIan(m))) return;
+    markTimer = setTimeout(async () => {
+      markTimer = null;
+      try {
+        const r = await fetch('/api/messages/read', { method: 'POST', headers: devHeaders({ 'Content-Type': 'application/json' }), body: JSON.stringify({ thread: curThread }) });
+        if (r.status === 401) dropDevice();
+      } catch (e) { /* the next delta retries */ }
+    }, 400);
+  }
+  async function ackMessage(it, btn) {
+    if (!deviceToken) { openChat(it.thread); return; }
+    btn.disabled = true;
+    try {
+      const r = await fetch('/api/messages/read', { method: 'POST', headers: devHeaders({ 'Content-Type': 'application/json' }), body: JSON.stringify({ thread: it.thread }) });
+      if (r.status === 401) { dropDevice(); throw new Error('unpaired'); }
+      if (!r.ok) throw new Error('HTTP ' + r.status);
+    } catch (e) { btn.disabled = false; btn.textContent = 'Retry'; }
+  }
+  function dropDevice() {
+    deviceToken = ''; deviceName = '';
+    try { localStorage.removeItem(DEV_KEY); } catch (e) { /* ignore */ }
+    syncPairUi(); if (state) drawSummon();
+  }
+  function openChat(t) {
+    if (t) curThread = t;
+    chatOpenFlag = true; $('chat').hidden = false; syncPairUi(); drawChat();
+    (deviceToken ? $('compose-text') : $('pair-code')).focus();
+  }
+  function closeChat() { chatOpenFlag = false; $('chat').hidden = true; $('chat-open').focus(); }
+  $('chat-open').addEventListener('click', () => (chatOpenFlag ? closeChat() : openChat()));
+  $('chat-close').addEventListener('click', closeChat);
+  $('chat').addEventListener('keydown', (e) => { if (e.key === 'Escape') closeChat(); });
+  $('pair-btn').addEventListener('click', () => {
+    if (!deviceToken) return openChat();
+    if (confirm('Unpair this browser? It will no longer be able to send messages.')) dropDevice();
+  });
+  $('compose').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const ta = $('compose-text'), text = ta.value.trim();
+    if (!text) return;
+    $('send').disabled = true;
+    try {
+      const r = await fetch('/api/messages', { method: 'POST', headers: devHeaders({ 'Content-Type': 'application/json' }), body: JSON.stringify({ thread: curThread, text }) });
+      if (r.status === 401) { dropDevice(); throw new Error('This browser is no longer paired.'); }
+      if (!r.ok) throw new Error('HTTP ' + r.status);
+      ta.value = '';
+      const j = await r.json();
+      if (state && j && j.row) { state.messages[j.id] = j.row; drawChat(); }  // the WebSocket echo is idempotent
+    } catch (err) { $('send').textContent = 'Retry'; setTimeout(() => { $('send').textContent = 'Send'; }, 3000); }
+    $('send').disabled = false; ta.focus();
+  });
+  $('compose-text').addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); $('compose').requestSubmit(); }
+  });
+  $('pairbox').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    $('pair-err').textContent = '';
+    try {
+      const r = await fetch('/api/pair', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ code: $('pair-code').value, name: $('pair-name').value || 'browser' }) });
+      const j = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error(j.error || 'HTTP ' + r.status);
+      deviceToken = j.token; deviceName = j.name;
+      try { localStorage.setItem(DEV_KEY, deviceToken); } catch (err) { /* works until reload */ }
+      $('pair-code').value = '';
+      syncPairUi(); drawChat(); if (state) drawSummon(); $('compose-text').focus();
+    } catch (err) { $('pair-err').textContent = String(err.message || err); }
+  });
+  document.addEventListener('visibilitychange', scheduleMarkRead);
+  (async () => {  // is the remembered token still valid?
+    if (!deviceToken) { syncPairUi(); return; }
+    try {
+      const r = await fetch('/api/device', { headers: devHeaders() });
+      if (r.status === 401) dropDevice(); else if (r.ok) deviceName = (await r.json()).name || '';
+    } catch (e) { /* offline: keep it */ }
+    syncPairUi();
+  })();
 
   // ---- WebSocket with backoff
   const live = $('live');

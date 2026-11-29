@@ -9,7 +9,9 @@ Standard library only (asyncio HTTP/1.1 plus a minimal RFC 6455 server), so it
 runs on any Python 3.9+ without a nix shell.
 
 Reads are open (as is POST /api/ack, Ian's acknowledgement); writes need `Authorization: Bearer <token>`, where the token
-lives in a mode-600 file generated on first run.
+lives in a mode-600 file generated on first run. Chat messages (`messages`) can also be posted, as "ian", by a paired
+browser: `mc pair` prints a single-use code that the page exchanges for a device token (kept hashed in devices.json and sent
+in the X-MC-Device header). The agent write token is never given to a page.
 """
 
 import argparse
@@ -25,16 +27,23 @@ import secrets
 import struct
 import sys
 import tempfile
+import time
 import urllib.parse
 from pathlib import Path
 
-COLLECTIONS = ("agents", "machines", "tasks", "events", "shots", "acks", "summons")
+COLLECTIONS = ("agents", "machines", "tasks", "events", "shots", "acks", "summons", "messages")
 STAMPED = ("agents", "machines")  # server sets `updated` on every write
 MAX_EVENTS = 500
 MAX_BODY = 256 * 1024
 MAX_SHOTS = 300
 MAX_ACKS = 500
 MAX_SUMMONS = 100
+MAX_MESSAGES = 2000  # newest kept in state; older rows are appended to messages-archive.jsonl
+MAX_TEXT = 4000
+PAIR_TTL = 600  # seconds a pairing code stays valid
+PAIR_MAX_FAILS = 5  # wrong codes before all pending codes are discarded
+PAIR_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+DEVICE_HEADER = "x-mc-device"
 ACKABLE = ("agents", "tasks", "summons")  # collections a row can be acknowledged in
 MAX_MEDIA = 8 * 1024 * 1024
 MEDIA_TYPES = {"png": "image/png", "jpg": "image/jpeg", "webp": "image/webp"}
@@ -71,6 +80,7 @@ class Store:
         self.path = path
         self.data = {c: {} for c in COLLECTIONS}
         self.seq = 0
+        self.mseq = 0
         if path.exists():
             raw = json.loads(path.read_text())
             for c in COLLECTIONS:
@@ -78,9 +88,13 @@ class Store:
                 if isinstance(rows, dict):
                     self.data[c] = {k: v for k, v in rows.items() if isinstance(v, dict)}
             self.seq = int(raw.get("seq", 0))
+            self.mseq = int(raw.get("mseq", 0))
+            for k in self.data["messages"]:
+                if k[1:].isdigit():
+                    self.mseq = max(self.mseq, int(k[1:]))
 
     def snapshot(self):
-        return {"seq": self.seq, **self.data}
+        return {"seq": self.seq, "mseq": self.mseq, **self.data}
 
     def save(self):
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -242,8 +256,13 @@ class WsClient:
 
 
 class App:
-    def __init__(self, store: Store, token: str, page: Path, media: Path):
+    def __init__(self, store: Store, token: str, page: Path, media: Path, data_dir: Path = None):
         self.store = store
+        self.data_dir = Path(data_dir) if data_dir else store.path.parent
+        self.devices_path = self.data_dir / "devices.json"
+        self.devices = self.load_devices()
+        self.pair_codes = {}  # code -> expiry (monotonic)
+        self.pair_fails = 0
         self.media = media
         self.token = token
         self.page = page
@@ -278,6 +297,186 @@ class App:
                 await self.broadcast({"type": "put", "seq": seq, "collection": ch[1], "id": ch[2], "row": ch[3]})
             else:
                 await self.broadcast({"type": "delete", "seq": seq, "collection": ch[1], "id": ch[2]})
+
+
+    # ---- pairing and devices
+    def load_devices(self):
+        try:
+            d = json.loads(self.devices_path.read_text())
+            return {k: v for k, v in d.items() if isinstance(v, dict) and isinstance(v.get("hash"), str)}
+        except (OSError, ValueError, AttributeError):
+            return {}
+
+    def save_devices(self):
+        self.data_dir.mkdir(parents=True, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(prefix=".devices-", suffix=".tmp", dir=self.data_dir)
+        try:
+            os.fchmod(fd, 0o600)
+            with os.fdopen(fd, "w") as f:
+                json.dump(self.devices, f, indent=1, sort_keys=True)
+                f.write("\n")
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, self.devices_path)
+        except BaseException:
+            try:
+                os.unlink(tmp)
+            except FileNotFoundError:
+                pass
+            raise
+
+    def device_name(self, headers):
+        """Name of the paired device whose token is in the X-MC-Device header, else None."""
+        tok = headers.get(DEVICE_HEADER, "").strip()
+        if not tok:
+            return None
+        h = hashlib.sha256(tok.encode()).hexdigest()
+        found = None
+        for name, d in self.devices.items():  # no early exit: constant-ish time
+            if hmac.compare_digest(d["hash"], h):
+                found = name
+        return found
+
+    def is_agent(self, headers):
+        got = headers.get("authorization", "")
+        return got.startswith("Bearer ") and hmac.compare_digest(got[7:].strip().encode(), self.token.encode())
+
+    def new_pair_code(self):
+        now = time.monotonic()
+        self.pair_codes = {c: t for c, t in self.pair_codes.items() if t > now}
+        raw = "".join(secrets.choice(PAIR_ALPHABET) for _ in range(8))
+        code = raw[:4] + "-" + raw[4:]
+        self.pair_codes[code] = now + PAIR_TTL
+        expires = (dt.datetime.now(dt.timezone.utc) + dt.timedelta(seconds=PAIR_TTL)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        self.pair_fails = 0
+        return {"code": code, "expires": expires, "ttl": PAIR_TTL}
+
+    def pair(self, body):
+        code = str(body.get("code", "")).strip().upper().replace(" ", "")
+        if len(code) == 8:
+            code = code[:4] + "-" + code[4:]
+        name = re.sub(r"\s+", " ", str(body.get("name", "")).strip())[:40] or "browser"
+        now = time.monotonic()
+        self.pair_codes = {c: t for c, t in self.pair_codes.items() if t > now}
+        ok = None
+        for c in self.pair_codes:  # compare against every code
+            if hmac.compare_digest(c.encode(), code.encode()):
+                ok = c
+        if ok is None:
+            self.pair_fails += 1
+            if self.pair_fails >= PAIR_MAX_FAILS:
+                self.pair_codes.clear()
+                self.pair_fails = 0
+            raise HttpError(401, "pairing code is wrong, expired or already used")
+        del self.pair_codes[ok]  # single use
+        base, n = name, 1
+        while name in self.devices:
+            n += 1
+            name = f"{base[:36]}-{n}"
+        tok = secrets.token_urlsafe(32)
+        self.devices[name] = {"hash": hashlib.sha256(tok.encode()).hexdigest(), "created": now_iso()}
+        self.save_devices()
+        return {"token": tok, "name": name}
+
+    def unpair(self, name):
+        if name not in self.devices:
+            raise HttpError(404, "no such device")
+        del self.devices[name]
+        self.save_devices()
+        return {"deleted": name}
+
+    # ---- messages
+    def message_filter(self, query):
+        thread = query.get("thread", [""])[0]
+        since = query.get("since", [""])[0]
+        frm = query.get("from", [""])[0]
+        unread_by = query.get("unread_by", [""])[0]
+        out = []
+        for mid, m in self.store.data["messages"].items():
+            if thread and m.get("thread") != thread:
+                continue
+            if since and not mid > since:
+                continue
+            if frm and m.get("from") != frm:
+                continue
+            if unread_by and (m.get("from") == unread_by or unread_by in (m.get("readBy") or [])):
+                continue
+            out.append(dict(m, id=mid))
+        out.sort(key=lambda m: m["id"])
+        try:
+            limit = int(query.get("limit", ["0"])[0])
+        except ValueError:
+            limit = 0
+        if limit > 0:
+            out = out[-limit:]
+        return {"messages": out}
+
+    async def post_message(self, headers, body):
+        dev = self.device_name(headers)
+        if dev is not None:
+            who = "ian"
+        elif self.is_agent(headers):
+            who = body.get("from")
+            if not isinstance(who, str) or not ID_RE.match(who):
+                raise HttpError(400, "'from' must be an agent id")
+            if who == "ian":
+                raise HttpError(403, "'ian' is reserved for paired browsers")
+        else:
+            raise HttpError(401, "sending needs a paired browser (X-MC-Device) or Authorization: Bearer <token>")
+        thread, text = body.get("thread"), body.get("text")
+        if not isinstance(thread, str) or not ID_RE.match(thread):
+            raise HttpError(400, "'thread' must be coordinator, an agent id, codex, ian or all")
+        if not isinstance(text, str) or not text.strip():
+            raise HttpError(400, "message needs non-empty 'text'")
+        if len(text) > MAX_TEXT:
+            raise HttpError(400, f"text too long (max {MAX_TEXT} chars)")
+        self.store.mseq += 1
+        mid = f"m{self.store.mseq:09d}"
+        row = {"thread": thread, "from": who, "to": thread, "text": text, "at": now_iso_ms()}
+        if dev is not None:
+            row["device"] = dev
+        self.store.data["messages"][mid] = row
+        changes = [("put", "messages", mid, row)]
+        dropped = self.trim_messages()
+        changes += [("delete", "messages", d) for d in dropped]
+        await self.commit(changes)
+        return {"id": mid, "row": row}
+
+    def trim_messages(self):
+        rows = self.store.data["messages"]
+        if len(rows) <= MAX_MESSAGES:
+            return []
+        drop = sorted(rows)[: len(rows) - MAX_MESSAGES]
+        self.data_dir.mkdir(parents=True, exist_ok=True)
+        with open(self.data_dir / "messages-archive.jsonl", "a") as out:
+            for k in drop:
+                out.write(json.dumps({"id": k, **rows.pop(k)}, sort_keys=True) + "\n")
+            out.flush()
+            os.fsync(out.fileno())
+        return drop
+
+    async def read_messages(self, headers, body):
+        dev = self.device_name(headers)
+        if dev is not None:
+            by = "ian"
+        elif self.is_agent(headers):
+            by = body.get("by")
+            if not isinstance(by, str) or not ID_RE.match(by):
+                raise HttpError(400, "'by' must be an agent id")
+        else:
+            raise HttpError(401, "marking read needs a paired browser or the agent token")
+        thread = body.get("thread")
+        if not isinstance(thread, str) or not ID_RE.match(thread):
+            raise HttpError(400, "'thread' is required")
+        changes = []
+        for mid, m in self.store.data["messages"].items():
+            if m.get("thread") != thread or m.get("from") == by or by in (m.get("readBy") or []):
+                continue
+            m["readBy"] = list(m.get("readBy") or []) + [by]
+            changes.append(("put", "messages", mid, m))
+        if changes:
+            await self.commit(changes)
+        return {"marked": len(changes), "by": by}
 
     # ---- mutations
     def authorize(self, headers):
@@ -652,6 +851,16 @@ class App:
                 return 200, {"ok": True, "seq": self.store.seq, "clients": len(self.clients)}
             if path == "/api/state":
                 return 200, self.store.snapshot()
+            if path == "/api/messages":
+                return 200, self.message_filter(query)
+            if path == "/api/device":
+                name = self.device_name(headers)
+                if name is None:
+                    raise HttpError(401, "not a paired device")
+                return 200, {"name": name}
+            if path == "/api/devices":
+                self.authorize(headers)
+                return 200, {"devices": [{"name": n, "created": d.get("created", "")} for n, d in sorted(self.devices.items())]}
             if len(parts) == 2 and parts[0] == "api":
                 check_collection(parts[1])
                 return 200, self.store.data[parts[1]]
@@ -669,9 +878,19 @@ class App:
             if not isinstance(body, dict):
                 raise HttpError(400, "body must be a JSON object")
             return 200, await self.post_ack(body)
-        self.authorize(headers)
         if method in ("PUT", "PATCH", "POST") and not isinstance(body, dict):
             raise HttpError(400, "body must be a JSON object")
+        if method == "POST" and path == "/api/pair":  # open, but needs a live single-use code
+            return 201, self.pair(body)
+        if method == "POST" and path == "/api/messages":  # paired device or agent token
+            return 201, await self.post_message(headers, body)
+        if method == "POST" and path == "/api/messages/read":
+            return 200, await self.read_messages(headers, body)
+        self.authorize(headers)
+        if method == "POST" and path == "/api/pair/code":
+            return 201, self.new_pair_code()
+        if method == "DELETE" and len(parts) == 3 and parts[:2] == ["api", "devices"]:
+            return 200, self.unpair(urllib.parse.unquote(parts[2]))
         if method == "POST" and path == "/api/summon":
             return 201, await self.post_summon(body)
         if method == "POST" and path == "/api/events":
@@ -704,7 +923,7 @@ class App:
             payload = (json.dumps(payload, indent=None) + "\n").encode()
         reason = {200: "OK", 201: "Created", 400: "Bad Request", 401: "Unauthorized", 404: "Not Found",
                   405: "Method Not Allowed", 413: "Payload Too Large", 415: "Unsupported Media Type", 431: "Headers Too Large",
-                  507: "Insufficient Storage"}.get(status, "OK")
+                  403: "Forbidden", 507: "Insufficient Storage"}.get(status, "OK")
         hdr = (f"HTTP/1.1 {status} {reason}\r\nContent-Type: {ctype}\r\nContent-Length: {len(payload)}\r\n"
                "{cache}X-Content-Type-Options: nosniff\r\n"
                "Content-Security-Policy: default-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; "
@@ -801,7 +1020,7 @@ async def main_async(args):
             store.trim_events()
             print(f"mission-control: seeded {sum(len(r) for r in rows.values())} rows from {seed}", flush=True)
         store.save()
-    app = App(store, load_token(Path(args.token)), Path(args.page), Path(args.media))
+    app = App(store, load_token(Path(args.token)), Path(args.page), Path(args.media), state_path.parent)
     hosts = [h.strip() for h in args.bind.split(",") if h.strip()]
     server = await asyncio.start_server(app.handle, hosts, args.port, reuse_address=True)
     names = ", ".join(f"{s.getsockname()[0]}:{s.getsockname()[1]}" for s in server.sockets)

@@ -9,6 +9,11 @@
   mc shot <file> --task <task-id> [--agent <id>] --caption "..."   (or: ... | mc shot --from-stdin ...)
   mc summon "Please switch the KVM to the desktop" [--wait [--timeout s]]
   mc acks                          mc wait-ack <collection> <id> [--timeout s]
+  mc say <thread> "text" [--as <agent-id>]   thread: coordinator | <agent-id> | codex | ian | all
+  mc inbox <thread> [--since <id> | --unread] [--json]     mc read <thread>
+  mc wait-msg <thread> [--timeout s] [--from ian]   block until a new message arrives (exit 1 on timeout)
+  mc pair                          print a single-use code (valid 10 min) to pair a browser
+  mc devices                       mc unpair <name>
   mc get [collection [id]]         mc delete <collection> <id>
   mc import <file.json | seed-dir> (rows kept verbatim, timestamps included)
 
@@ -21,8 +26,11 @@ Env: MC_URL (default http://127.0.0.1:9150), MC_TOKEN_FILE (default
 """
 
 import argparse
+import base64
 import json
 import os
+import socket
+import struct
 import sys
 import time
 import urllib.error
@@ -32,7 +40,7 @@ from pathlib import Path
 
 URL = os.environ.get("MC_URL", "http://127.0.0.1:9150").rstrip("/")
 TOKEN_FILE = os.environ.get("MC_TOKEN_FILE", "/data/Programming/Brook/notes/mission-control/token")
-COLLECTIONS = ("agents", "machines", "tasks", "events", "shots", "acks", "summons")
+COLLECTIONS = ("agents", "machines", "tasks", "events", "shots", "acks", "summons", "messages")
 
 FIELDS = {
     "agent": ("agents", ["name", "machine", "task", "status", "progress", "detail"]),
@@ -100,6 +108,157 @@ def wait_ack(collection, rid, timeout, interval, baseline="unset"):
         if end is not None and time.monotonic() >= end:
             sys.exit(f"mc: no acknowledgement of {collection}/{rid} within {timeout:g}s")
         time.sleep(interval)
+
+
+
+# ---- chat
+
+def who_am_i(a=None):
+    return (getattr(a, "as_", None) or os.environ.get("MC_WHO") or "").strip()
+
+
+def fmt_msg(m):
+    return f"[{m.get('id')}] {m.get('at', '')} {m.get('from', '?')} -> {m.get('thread', '?')}: {m.get('text', '')}"
+
+
+def print_msgs(msgs, as_json=False):
+    for m in msgs:
+        print(json.dumps(m, sort_keys=True) if as_json else fmt_msg(m), flush=True)
+
+
+def fetch_messages(thread, since="", unread_by="", frm="", auth=False, quiet=False):
+    q = {"thread": thread}
+    for k, v in (("since", since), ("unread_by", unread_by), ("from", frm)):
+        if v:
+            q[k] = v
+    return call("GET", "/api/messages?" + urllib.parse.urlencode(q), auth=auth)["messages"]
+
+
+class WsListener:
+    """Tiny blocking WebSocket client: yields the JSON text frames the server pushes."""
+
+    def __init__(self):
+        u = urllib.parse.urlparse(URL)
+        host, port = u.hostname, u.port or (443 if u.scheme == "https" else 80)
+        if u.scheme == "https":
+            import ssl
+            self.sock = ssl.create_default_context().wrap_socket(socket.create_connection((host, port), timeout=10), server_hostname=host)
+        else:
+            self.sock = socket.create_connection((host, port), timeout=10)
+        key = base64.b64encode(os.urandom(16)).decode()
+        self.sock.sendall((f"GET /ws HTTP/1.1\r\nHost: {u.netloc}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                           f"Sec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n").encode())
+        head = b""
+        while b"\r\n\r\n" not in head:
+            c = self.sock.recv(1)
+            if not c:
+                raise ConnectionError("closed during handshake")
+            head += c
+        if not head.startswith(b"HTTP/1.1 101"):
+            raise ConnectionError("websocket upgrade refused")
+
+    def _read(self, n):
+        out = b""
+        while len(out) < n:
+            c = self.sock.recv(n - len(out))
+            if not c:
+                raise ConnectionError("closed")
+            out += c
+        return out
+
+    def frame(self, timeout):
+        """Next text frame (parsed JSON), None after `timeout` seconds of silence; raises on drop."""
+        self.sock.settimeout(max(0.05, timeout))
+        while True:
+            try:
+                b1, b2 = self._read(2)
+            except socket.timeout:
+                return None
+            self.sock.settimeout(30)
+            n = b2 & 0x7F
+            if n == 126:
+                (n,) = struct.unpack("!H", self._read(2))
+            elif n == 127:
+                (n,) = struct.unpack("!Q", self._read(8))
+            data = self._read(n)
+            op = b1 & 0x0F
+            if op == 0x8:
+                raise ConnectionError("closed by server")
+            if op == 0x9:  # ping: masked pong
+                mask = os.urandom(4)
+                self.sock.sendall(bytes([0x8A, 0x80 | len(data)]) + mask + bytes(b ^ mask[i & 3] for i, b in enumerate(data)))
+            elif op == 0x1:
+                try:
+                    return json.loads(data)
+                except ValueError:
+                    pass
+            self.sock.settimeout(max(0.05, timeout))
+
+    def close(self):
+        try:
+            self.sock.close()
+        except OSError:
+            pass
+
+
+def wait_msg(thread, timeout, frm, since, as_json, me, poll=5.0):
+    """Block until a message newer than `since` arrives in `thread`. Survives restarts and long idle waits:
+    the WebSocket only wakes us; every wake-up (and a slow 60 s timer) re-reads over HTTP, so nothing is missed
+    across reconnects. While the socket is down we poll every `poll` s (no busy loop)."""
+    def fresh(base):
+        try:
+            ms = fetch_messages(thread, since=base, frm=frm, auth=False)
+        except SystemExit:
+            return None  # server down right now
+        return [m for m in ms if m.get("from") != me or frm]
+
+    if since is None:
+        since = ""
+        while True:
+            try:
+                every = fetch_messages(thread)
+                since = every[-1]["id"] if every else ""
+                break
+            except SystemExit:
+                time.sleep(poll)
+    end = time.monotonic() + timeout if timeout else None
+    ws = None
+    backoff = 1.0
+    try:
+        while True:
+            left = None if end is None else end - time.monotonic()
+            if left is not None and left <= 0:
+                sys.exit(f"mc: no new message in {thread} within {timeout:g}s")
+            if ws is None:
+                try:
+                    ws = WsListener()
+                    backoff = 1.0
+                except (OSError, ConnectionError):
+                    ws = None
+            got = fresh(since)
+            if got:
+                print_msgs(got[:1], as_json)
+                return
+            step = 60.0 if left is None else min(60.0, left)
+            if ws is not None:
+                wake = time.monotonic() + step
+                try:
+                    while True:
+                        f = ws.frame(wake - time.monotonic())
+                        if f is None:
+                            break
+                        if f.get("collection") == "messages" and f.get("type") == "put":
+                            break
+                except (OSError, ConnectionError):
+                    ws.close()
+                    ws = None
+                    time.sleep(min(backoff, max(0.05, step)))
+                    backoff = min(backoff * 2, 30.0)
+            else:
+                time.sleep(min(poll, max(0.05, step)))
+    finally:
+        if ws is not None:
+            ws.close()
 
 
 def parse_value(v):
@@ -178,6 +337,36 @@ def main():
     sm.add_argument("--who", default=os.environ.get("MC_WHO", ""))
     sm.add_argument("--wait", action="store_true", help="block until Ian acknowledges it")
 
+    sy = sub.add_parser("say", help="send a chat message to a thread")
+    sy.add_argument("thread")
+    sy.add_argument("text", nargs="+")
+    sy.add_argument("--as", dest="as_", metavar="AGENT_ID", help="sender (default: $MC_WHO, else coordinator)")
+
+    ib = sub.add_parser("inbox", help="print messages in a thread")
+    ib.add_argument("thread")
+    ib.add_argument("--since", help="only messages after this id")
+    ib.add_argument("--unread", action="store_true", help="only messages you have not read (see mc read)")
+    ib.add_argument("--as", dest="as_", metavar="AGENT_ID", help="reader for --unread (default: $MC_WHO, else the thread)")
+    ib.add_argument("--json", action="store_true")
+
+    rd = sub.add_parser("read", help="mark a thread's messages read")
+    rd.add_argument("thread")
+    rd.add_argument("--as", dest="as_", metavar="AGENT_ID", help="reader (default: $MC_WHO, else the thread)")
+
+    wm = sub.add_parser("wait-msg", help="block until a new message arrives in a thread")
+    wm.add_argument("thread")
+    wm.add_argument("--timeout", type=float, default=0, help="give up after this many seconds (exit 1); default: wait forever")
+    wm.add_argument("--from", dest="frm", default="", help="only messages from this sender (e.g. ian)")
+    wm.add_argument("--since", help="return messages after this id (default: only ones arriving from now)")
+    wm.add_argument("--as", dest="as_", metavar="AGENT_ID", help="ignore this sender's own messages (default: $MC_WHO)")
+    wm.add_argument("--json", action="store_true")
+    wm.add_argument("--interval", type=float, default=5, help=argparse.SUPPRESS)
+
+    sub.add_parser("pair", help="print a single-use code (valid 10 minutes) to pair a browser")
+    sub.add_parser("devices", help="list paired browsers")
+    up = sub.add_parser("unpair", help="revoke a paired browser")
+    up.add_argument("name")
+
     sub.add_parser("acks", help="print Ian's acknowledgements")
 
     wa = sub.add_parser("wait-ack", help="block until Ian acknowledges <collection> <id> (agents|tasks|summons)")
@@ -223,6 +412,30 @@ def main():
         print(res["id"], flush=True)
         if a.wait:
             wait_ack("summons", res["id"], a.timeout, a.interval, baseline=None)
+    elif a.cmd == "say":
+        who = who_am_i(a) or "coordinator"
+        res = call("POST", "/api/messages", {"thread": a.thread, "from": who, "text": " ".join(a.text)})
+        print(res["id"])
+    elif a.cmd == "inbox":
+        me = who_am_i(a) or a.thread
+        print_msgs(fetch_messages(a.thread, since=a.since or "", unread_by=me if a.unread else ""), a.json)
+    elif a.cmd == "read":
+        res = call("POST", "/api/messages/read", {"thread": a.thread, "by": who_am_i(a) or a.thread})
+        print(res["marked"])
+    elif a.cmd == "wait-msg":
+        wait_msg(a.thread, a.timeout, a.frm, a.since, a.json, who_am_i(a), a.interval)
+    elif a.cmd == "pair":
+        res = call("POST", "/api/pair/code", {})
+        print(f"Pairing code: {res['code']}  (single use, valid until {res['expires']}, 10 minutes)")
+    elif a.cmd == "devices":
+        ds = call("GET", "/api/devices")["devices"]
+        for d in ds:
+            print(f"{d['name']}\t{d['created']}")
+        if not ds:
+            print("no paired devices")
+    elif a.cmd == "unpair":
+        call("DELETE", "/api/devices/" + urllib.parse.quote(a.name, safe=""))
+        print("unpaired " + a.name)
     elif a.cmd == "acks":
         print(json.dumps(call("GET", "/api/acks", auth=False), indent=1, sort_keys=True))
     elif a.cmd == "wait-ack":

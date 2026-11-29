@@ -388,6 +388,207 @@ class MissionControlTest(unittest.TestCase):
         self.assertEqual(st["machines"], {})  # seed is not re-imported once state exists
         self.assertEqual((self.dir / "token").read_text().strip(), self.token)
 
+    # ---- pairing and chat
+    def hreq(self, method, path, body=None, device=None, bearer=None):
+        data = None if body is None else json.dumps(body).encode()
+        r = urllib.request.Request(f"http://127.0.0.1:{self.port}{path}", data=data, method=method)
+        if device:
+            r.add_header("X-MC-Device", device)
+        if bearer:
+            r.add_header("Authorization", "Bearer " + bearer)
+        with urllib.request.urlopen(r, timeout=5) as resp:
+            return json.loads(resp.read())
+
+    def hstatus(self, *a, **kw):
+        try:
+            self.hreq(*a, **kw)
+            return 200
+        except urllib.error.HTTPError as e:
+            return e.code
+
+    def pair(self, name="phone"):
+        code = self.req("POST", "/api/pair/code", {})["code"]
+        return self.hreq("POST", "/api/pair", {"code": code, "name": name})["token"]
+
+    def test_pairing_code_single_use_and_device_token(self):
+        self.assertEqual(self.status_of("POST", "/api/pair/code", {}, auth=False), 401)  # code needs the agent token
+        c = self.req("POST", "/api/pair/code", {})
+        self.assertRegex(c["code"], r"^[A-Z2-9]{4}-[A-Z2-9]{4}$")
+        self.assertEqual(c["ttl"], 600)
+        r = self.hreq("POST", "/api/pair", {"code": c["code"].lower(), "name": "Ian phone"})
+        self.assertEqual(r["name"], "Ian phone")
+        self.assertEqual(self.hstatus("POST", "/api/pair", {"code": c["code"], "name": "again"}), 401)  # single use
+        tok = r["token"]
+        self.assertGreaterEqual(len(tok), 32)
+        self.assertEqual(self.hreq("GET", "/api/device", device=tok)["name"], "Ian phone")
+        # stored hashed, mode 600, no plaintext token
+        raw = (self.dir / "devices.json").read_text()
+        self.assertNotIn(tok, raw)
+        self.assertEqual(os.stat(self.dir / "devices.json").st_mode & 0o777, 0o600)
+        self.assertEqual(self.hstatus("GET", "/api/device"), 401)
+        self.assertEqual(self.hstatus("GET", "/api/device", device="nope"), 401)
+        # a duplicate device name gets a suffix
+        self.assertEqual(self.pair("Ian phone") and True, True)
+        names = [d["name"] for d in self.req("GET", "/api/devices")["devices"]]
+        self.assertEqual(names, ["Ian phone", "Ian phone-2"])
+        self.assertEqual(self.status_of("GET", "/api/devices", auth=False), 401)
+        # survives a restart
+        self.stop()
+        self.start()
+        self.assertEqual(self.hreq("GET", "/api/device", device=tok)["name"], "Ian phone")
+        # revoke
+        self.assertEqual(self.status_of("DELETE", "/api/devices/Ian%20phone", auth=False), 401)
+        self.req("DELETE", "/api/devices/Ian%20phone")
+        self.assertEqual(self.hstatus("GET", "/api/device", device=tok), 401)
+        self.assertEqual(self.hstatus("POST", "/api/messages", {"thread": "coordinator", "text": "x"}, device=tok), 401)
+        self.assertEqual(self.status_of("DELETE", "/api/devices/Ian%20phone"), 404)
+
+    def test_pairing_code_expires_and_brute_force_locks(self):
+        self.stop()
+        env = dict(os.environ)
+        # expiry: patch the TTL through a tiny wrapper process
+        wrapper = self.dir / "short.py"
+        wrapper.write_text("import sys, runpy\nsys.path.insert(0, %r)\nimport server\nserver.PAIR_TTL = 1\n"
+                           "sys.argv = ['server.py'] + sys.argv[1:]\nserver.main()\n" % str(HERE))
+        self.proc = subprocess.Popen(
+            [sys.executable, str(wrapper), "--bind", "127.0.0.1", "--port", str(self.port), "--state", str(self.dir / "state.json"),
+             "--token", str(self.dir / "token"), "--seed", str(self.dir / "seed"), "--media", str(self.dir / "media")],
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=env)
+        for _ in range(100):
+            try:
+                self.req("GET", "/healthz", auth=False)
+                break
+            except (urllib.error.URLError, ConnectionError):
+                time.sleep(0.05)
+        code = self.req("POST", "/api/pair/code", {})["code"]
+        time.sleep(1.3)
+        self.assertEqual(self.hstatus("POST", "/api/pair", {"code": code, "name": "late"}), 401)
+        # five wrong guesses discard every pending code
+        code = self.req("POST", "/api/pair/code", {})["code"]
+        for _ in range(5):
+            self.assertEqual(self.hstatus("POST", "/api/pair", {"code": "AAAA-AAAA"}), 401)
+        self.assertEqual(self.hstatus("POST", "/api/pair", {"code": code}), 401)
+
+    def test_messages_post_and_read_with_both_auth_types(self):
+        tok = self.pair()
+        self.assertEqual(self.hstatus("POST", "/api/messages", {"thread": "coordinator", "text": "hi"}), 401)  # no token
+        self.assertEqual(self.hstatus("POST", "/api/messages", {"thread": "coordinator", "text": "hi"}, device="bad"), 401)
+        m1 = self.hreq("POST", "/api/messages", {"thread": "coordinator", "text": "hello", "from": "spoof"}, device=tok)
+        self.assertEqual(m1["row"]["from"], "ian")  # a device always posts as ian
+        self.assertRegex(m1["id"], r"^m\d{9}$")
+        self.assertRegex(m1["row"]["at"], r"^\d{4}-.*Z$")
+        m2 = self.hreq("POST", "/api/messages", {"thread": "ian", "from": "agent-1", "text": "ready?"}, bearer=self.token)
+        self.assertEqual((m2["row"]["from"], m2["row"]["to"]), ("agent-1", "ian"))
+        self.assertGreater(m2["id"], m1["id"])
+        self.assertEqual(self.hstatus("POST", "/api/messages", {"thread": "ian", "from": "ian", "text": "x"}, bearer=self.token), 403)
+        self.assertEqual(self.hstatus("POST", "/api/messages", {"thread": "ian", "text": "x"}, bearer=self.token), 400)
+        self.assertEqual(self.hstatus("POST", "/api/messages", {"thread": "bad thread", "from": "a", "text": "x"}, bearer=self.token), 400)
+        self.assertEqual(self.hstatus("POST", "/api/messages", {"thread": "all", "from": "a", "text": " "}, bearer=self.token), 400)
+        # a device token does not authorize other writes
+        self.assertEqual(self.hstatus("PUT", "/api/agents/a1", {"name": "x"}, device=tok), 401)
+        # reading is open
+        got = self.hreq("GET", "/api/messages?thread=ian")["messages"]
+        self.assertEqual([m["text"] for m in got], ["ready?"])
+        self.assertEqual([m["id"] for m in self.hreq("GET", f"/api/messages?since={m1['id']}")["messages"]], [m2["id"]])
+        self.assertEqual(len(self.hreq("GET", "/api/messages?unread_by=ian")["messages"]), 1)  # his own are never unread to him
+        # read receipts: device marks as ian; agent token marks as an agent
+        self.assertEqual(self.hstatus("POST", "/api/messages/read", {"thread": "ian"}), 401)
+        self.assertEqual(self.hreq("POST", "/api/messages/read", {"thread": "ian"}, device=tok)["marked"], 1)
+        self.assertEqual(self.hreq("POST", "/api/messages/read", {"thread": "ian"}, device=tok)["marked"], 0)
+        self.assertEqual(self.hreq("GET", "/api/messages?thread=ian")["messages"][0]["readBy"], ["ian"])
+        self.assertEqual(self.hreq("POST", "/api/messages/read", {"thread": "coordinator", "by": "coordinator"}, bearer=self.token)["marked"], 1)
+        self.assertEqual(self.hreq("GET", "/api/messages?thread=coordinator&unread_by=coordinator")["messages"], [])
+        self.assertIn(m1["id"], self.req("GET", "/api/state", auth=False)["messages"])
+
+    def test_messages_websocket_delivery(self):
+        tok = self.pair()
+        ws = WsTestClient(self.port)
+        self.assertEqual(ws.recv()["type"], "state")
+        m = self.hreq("POST", "/api/messages", {"thread": "codex", "text": "build it"}, device=tok)
+        ev = ws.recv()
+        self.assertEqual((ev["type"], ev["collection"], ev["id"]), ("put", "messages", m["id"]))
+        self.assertEqual(ev["row"]["text"], "build it")
+        self.hreq("POST", "/api/messages/read", {"thread": "codex", "by": "codex"}, bearer=self.token)
+        ev = ws.recv()
+        self.assertEqual(ev["row"]["readBy"], ["codex"])  # read receipt delta
+        ws.close()
+
+    def test_messages_archive_beyond_cap(self):
+        rows = {f"m{i:09d}": {"thread": "all", "from": "a", "to": "all", "text": str(i), "at": "2026-01-01T00:00:00.000Z"}
+                for i in range(1, 2001)}
+        self.req("POST", "/api/import", {"messages": rows})
+        self.stop()
+        self.start()  # mseq is recovered from the ids
+        for i in range(3):
+            r = self.hreq("POST", "/api/messages", {"thread": "all", "from": "a", "text": f"new{i}"}, bearer=self.token)
+        self.assertEqual(r["id"], "m000002003")
+        st = self.req("GET", "/api/messages", auth=False)["messages"]
+        self.assertEqual(len(st), 2000)
+        self.assertEqual(st[0]["id"], "m000000004")
+        lines = [json.loads(l) for l in (self.dir / "messages-archive.jsonl").read_text().splitlines()]
+        self.assertEqual([l["id"] for l in lines], ["m000000001", "m000000002", "m000000003"])
+        self.assertEqual(lines[0]["text"], "1")
+        self.hreq("POST", "/api/messages", {"thread": "all", "from": "a", "text": "again"}, bearer=self.token)
+        self.assertEqual(len((self.dir / "messages-archive.jsonl").read_text().splitlines()), 4)  # append-only
+
+    def test_mc_say_inbox_read(self):
+        out, err = self.mc("say", "coordinator", "hello", "there", "--as", "agent-7").communicate(timeout=10)
+        self.assertRegex(out.strip(), r"^m\d{9}$", err)
+        out, _ = self.mc("inbox", "coordinator", "--unread", "--as", "coordinator").communicate(timeout=10)
+        self.assertIn("agent-7 -> coordinator: hello there", out)
+        mid = out.split("]")[0].lstrip("[")
+        self.mc("read", "coordinator", "--as", "coordinator").communicate(timeout=10)
+        out, _ = self.mc("inbox", "coordinator", "--unread", "--as", "coordinator").communicate(timeout=10)
+        self.assertEqual(out, "")
+        out, _ = self.mc("inbox", "coordinator", "--since", mid).communicate(timeout=10)
+        self.assertEqual(out, "")
+        out, _ = self.mc("inbox", "coordinator", "--json").communicate(timeout=10)
+        self.assertEqual(json.loads(out)["readBy"], ["coordinator"])
+
+    def test_mc_wait_msg_returns_on_new_message_and_times_out(self):
+        tok = self.pair()
+        self.hreq("POST", "/api/messages", {"thread": "agent-1", "text": "old"}, device=tok)
+        p = self.mc("wait-msg", "agent-1", "--timeout", "15", "--from", "ian")
+        time.sleep(1.0)
+        self.assertIsNone(p.poll())  # the old message does not release it
+        self.hreq("POST", "/api/messages", {"thread": "agent-1", "from": "codex", "text": "wrong sender"}, bearer=self.token)
+        self.hreq("POST", "/api/messages", {"thread": "other", "text": "wrong thread"}, device=tok)
+        time.sleep(0.5)
+        self.assertIsNone(p.poll())
+        self.hreq("POST", "/api/messages", {"thread": "agent-1", "text": "go ahead"}, device=tok)
+        out, err = p.communicate(timeout=10)
+        self.assertEqual(p.returncode, 0, err)
+        self.assertIn("ian -> agent-1: go ahead", out)
+        t0 = time.monotonic()
+        p = self.mc("wait-msg", "agent-1", "--timeout", "1")
+        p.communicate(timeout=10)
+        self.assertEqual(p.returncode, 1)
+        self.assertLess(time.monotonic() - t0, 6)
+
+    def test_mc_wait_msg_survives_server_restart(self):
+        p = self.mc("wait-msg", "coordinator", "--timeout", "30", "--interval", "0.3")
+        time.sleep(0.8)
+        self.stop()
+        time.sleep(1.0)
+        self.start()
+        time.sleep(1.5)
+        self.assertIsNone(p.poll())
+        self.hreq("POST", "/api/messages", {"thread": "coordinator", "from": "agent-2", "text": "after restart"}, bearer=self.token)
+        out, err = p.communicate(timeout=15)
+        self.assertEqual(p.returncode, 0, err)
+        self.assertIn("after restart", out)
+
+    def test_mc_pair_devices_unpair(self):
+        out, err = self.mc("pair").communicate(timeout=10)
+        self.assertIn("Pairing code: ", out, err)
+        code = out.split("Pairing code: ")[1].split()[0]
+        tok = self.hreq("POST", "/api/pair", {"code": code, "name": "laptop"})["token"]
+        out, _ = self.mc("devices").communicate(timeout=10)
+        self.assertTrue(out.startswith("laptop\t"))
+        self.assertNotIn(tok, out)
+        self.mc("unpair", "laptop").communicate(timeout=10)
+        self.assertEqual(self.hstatus("GET", "/api/device", device=tok), 401)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
