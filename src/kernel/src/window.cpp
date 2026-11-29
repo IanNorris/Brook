@@ -4146,6 +4146,16 @@ static Window* CaptureLayerWindowLocked(const WmDesktopLayer& layer) {
     }
     return nullptr;
 }
+bool WmSourceReadEnter(Window* window,uint64_t* seen) {
+    if(!window || !seen)return false;
+    VfbGuard guard;
+    return window->sourceGate.EnterRead(ApicTickCount(),seen);
+}
+bool WmSourceReadLeave(Window* window,uint64_t seen) {
+    if(!window)return true;
+    VfbGuard guard;
+    return window->sourceGate.LeaveRead(seen);
+}
 bool WmCaptureReadersEnter(const WmDesktopLayers& layers,WmCaptureReaders* readers) {
     if(!readers || layers.count>WM_MAX_WINDOWS)return false;
     VfbGuard guard;const uint64_t now=ApicTickCount();

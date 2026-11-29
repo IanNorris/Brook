@@ -81,6 +81,10 @@ bool WmDesktopLayersCurrent(const WmDesktopLayers& layers);
 // windows is being rewritten (nothing is entered then). Leave returns false when a rewrite
 // began on any of them in between: the copied pixels must not be used.
 struct WmCaptureReaders { uint64_t seen[WM_MAX_WINDOWS]; uint32_t count; };
+// The same gate for one window, for the kernel compositor's own VFB blit. Enter fails while
+// the owner is rewriting the VFB; Leave returns false when a rewrite began in between.
+bool WmSourceReadEnter(Window* window,uint64_t* seen);
+bool WmSourceReadLeave(Window* window,uint64_t seen);
 bool WmCaptureReadersEnter(const WmDesktopLayers& layers,WmCaptureReaders* readers);
 bool WmCaptureReadersLeave(const WmDesktopLayers& layers,const WmCaptureReaders& readers);
 bool WmGpuSourceProviderMatches(uint32_t window,uint64_t incarnation,uint32_t pid,uint64_t providerIncarnation);
