@@ -561,13 +561,34 @@ static OutputRect GeometryOutputRect(int x, int y, int clientW, int clientH, boo
                            uint32_t(clientH + title + 2 * border > 0 ? clientH + title + 2 * border : 0)};
     return OutputRectOrPrimary(layout, OutputIndexForRect(layout, outer));
 }
-static WmRect WorkAreaForWindow(const Window& w)
+static WmRect WorkAreaForWindow(const Window& w, bool preferLargestOverlap = false)
 {
     if constexpr (!OutputMultiSupported) return WorkAreaForOutput(w.desktopMetrics(), CompositorPrimaryOutputRect(), true);
     OutputLayout layout;
     CompositorGetOutputs(layout);
-    const uint32_t index = WindowOutputIndex(layout, w);
+    const uint32_t index = preferLargestOverlap ? OutputIndexForLargestOverlap(layout, WindowOuterRect(w))
+                                               : WindowOutputIndex(layout, w);
     return WorkAreaForOutput(w.desktopMetrics(), OutputRectOrPrimary(layout, index), index == 0 || !layout.enabled(index));
+}
+
+static bool SavedCaptionReachable(const Window& w)
+{
+    if constexpr (!OutputMultiSupported) return false;
+    OutputLayout layout;
+    CompositorGetOutputs(layout);
+    if (!layout.multi()) return false;
+    const auto& metrics = w.desktopMetrics();
+    const uint32_t captionHeight = metrics.title();
+    const OutputRect caption{w.savedX, w.savedY, uint32_t(w.savedW + 2 * metrics.border()), captionHeight};
+    const uint64_t minArea = uint64_t(metrics.captionButton()) * captionHeight;
+    for (uint32_t i = 0; i < layout.count; ++i) {
+        if (!layout.enabled(i)) continue;
+        const WmRect area = WorkAreaForOutput(metrics, layout.rect(i), i == 0);
+        if (area.w > 0 && area.h > 0 &&
+            OutputOverlapArea(caption, {area.x, area.y, uint32_t(area.w), uint32_t(area.h)}) >= minArea)
+            return true;
+    }
+    return false;
 }
 // The side dock lives on the primary output.
 static void DockOutputDims(uint32_t* w, uint32_t* h)
@@ -1673,10 +1694,9 @@ static void SetMaximizedLocked(int idx, bool enable, bool acknowledge = false)
     const auto savedX=w.savedX,savedY=w.savedY;
     const auto savedW=w.savedW,savedH=w.savedH;
 
-    // The work area of the output holding the window.
-    const WmRect area = WorkAreaForWindow(w);
     if (w.state == WindowState::Normal)
     {
+        const WmRect area = WorkAreaForWindow(w, true);
         const int64_t width = static_cast<int64_t>(area.w) - (w.noChrome ? 0 : 2 * w.metric(WM_BORDER_WIDTH));
         const int64_t height = static_cast<int64_t>(area.h) -
             (w.noChrome ? 0 : w.metric(WM_TITLE_BAR_HEIGHT) + 2 * w.metric(WM_BORDER_WIDTH));
@@ -1698,18 +1718,18 @@ static void SetMaximizedLocked(int idx, bool enable, bool acknowledge = false)
     }
     else
     {
-        // Restore, kept reachable on the output the saved geometry is on.
+        // Keep a saved position across the seam when the caption is still
+        // reachable. Clamp an off-screen caption after an output change.
         const OutputRect out = GeometryOutputRect(w.savedX, w.savedY, w.savedW, w.savedH, w.noChrome, w.desktopMetrics());
         const auto restored = ReframeDesktopWindowOn(
             {w.savedX,w.savedY,w.savedW,w.savedH,w.noChrome},
             w.desktopMetrics(),w.desktopMetrics(),out.x,out.y,int(out.w),int(WmDesktopHeight(out.h)),
-            !w.noChrome && w.focusable);
+            !w.noChrome && w.focusable && !SavedCaptionReachable(w));
         w.x = static_cast<int16_t>(restored.x);
         w.y = static_cast<int16_t>(restored.y);
         newW = w.savedW;
         newH = w.savedH;
         w.state = WindowState::Normal;
-        DockKeepOutLocked(w);
     }
 
     // Route through WmResizeWindow so terminal VFBs / SIGWINCH paths fire.
@@ -1717,7 +1737,7 @@ static void SetMaximizedLocked(int idx, bool enable, bool acknowledge = false)
     if (!ResizeWindowLocked(idx,newW,newH)) {
         w.x=oldX;w.y=oldY;w.clientW=oldW;w.clientH=oldH;w.state=oldState;
         w.savedX=savedX;w.savedY=savedY;w.savedW=savedW;w.savedH=savedH;
-    }
+    } else if (!enable) DockKeepOutLocked(w);
     w.proc->fbDestX=w.clientX();w.proc->fbDestY=w.clientY();
 }
 

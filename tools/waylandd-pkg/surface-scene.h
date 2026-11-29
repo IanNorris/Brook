@@ -178,6 +178,7 @@ static void surface_unmap(struct brook_surface *s) {
     }
     memset(&s->size_hints,0,sizeof(s->size_hints));memset(&s->pending_size_hints,0,sizeof(s->pending_size_hints));s->size_hints_pending=0;
     s->toplevel_maximized=s->toplevel_resizing=s->toplevel_fullscreen=0;s->configure_width=s->configure_height=0;s->configure_size_pending=s->configure_size_acked=0;s->configure_size_serial=0;
+    s->restore_width=s->restore_height=0;s->managed_physical_w=s->managed_physical_h=0;
     scene_owner_unref(s->scene);s->scene=NULL;s->scene_disabled=0;
     if (s->wm_id) wm_destroy_window(s->wm_id);   /* the kernel detaches its nv layer */
     nv_layer_forget(s);

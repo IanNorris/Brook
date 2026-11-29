@@ -499,6 +499,8 @@ struct brook_surface {
      * applied once the kernel window exists. */
     int  toplevel_fullscreen,want_fullscreen;
     int32_t configure_width,configure_height;
+    int32_t restore_width,restore_height;
+    uint32_t managed_physical_w,managed_physical_h;
     int32_t bounds_width,bounds_height;
     int configure_size_pending,configure_size_acked;
     uint32_t configure_size_serial;
@@ -741,6 +743,7 @@ static int client_native_scale(struct wl_client *client){
     return n->native;
 }
 static uint32_t output_scale120(unsigned index);
+static void output_select(struct brook_surface *s);
 static void output_surface_preferences(struct brook_surface *s);
 static void output_size(unsigned index, uint32_t *width, uint32_t *height);
 
@@ -1524,6 +1527,8 @@ static void surface_commit(struct wl_client *c,struct wl_resource *r) {
     image_unref(strip_older);
     if (committed>0 && published && configure_committed) {
         s->configure_size_pending=s->configure_size_acked=0;
+        if (!s->toplevel_maximized && !s->toplevel_fullscreen)
+            s->restore_width=s->restore_height=0;
         if(s->toplevel_resizing && s->wm_id) {
             // Finish only after the acknowledging commit has succeeded. Sending
             // this beside the resize would let clients coalesce away its size.
@@ -2829,8 +2834,8 @@ static void output_refresh(uint32_t now) {
         if (s->xdg_toplevel && (s->toplevel_maximized || s->toplevel_fullscreen)) {
             /* The WM owns managed physical bounds. Ask the app to render
              * them in the new scale instead of resizing from the old view. */
-            s->configure_width=physical_to_logical(s->vfb_w,scale);
-            s->configure_height=physical_to_logical(s->vfb_h,scale);
+            s->configure_width=physical_to_logical(s->managed_physical_w,scale);
+            s->configure_height=physical_to_logical(s->managed_physical_h,scale);
             s->configure_size_pending=1;
             toplevel_send_state(s,s->configure_width,s->configure_height);
         } else {
@@ -3238,18 +3243,38 @@ static void dispatch_surface_event(struct brook_surface *s,
          * the new size — the client will allocate a fresh buffer at
          * those dimensions, ack_configure, and commit. */
         if (s->xdg_toplevel && s->xdg_surface) {
-            const int32_t scale = (int32_t)surface_output_scale(s);
-            int32_t neww = physical_to_logical(e->x,scale), newh = physical_to_logical(e->y,scale);
             const int was_managed = s->toplevel_maximized || s->toplevel_fullscreen;
             s->toplevel_fullscreen = (e->reserved & WM_RESIZE_FULLSCREEN) != 0;
             s->toplevel_maximized = !s->toplevel_fullscreen && (e->reserved & WM_RESIZE_MAXIMIZED) != 0;
             const int managed = s->toplevel_maximized || s->toplevel_fullscreen;
             s->toplevel_resizing = !managed && !was_managed && (e->reserved & WM_RESIZE_RESIZING) != 0;
+            if (managed && !was_managed && !(s->configure_size_pending && s->restore_width && s->restore_height)) {
+                const uint32_t before = s->rendered_scale ? s->rendered_scale : surface_output_scale(s);
+                const struct brook_view *view = s->tree.current ? s->tree.current->value : NULL;
+                // Clients without explicit window geometry use the committed
+                // logical view, avoiding a lossy physical-to-logical round trip.
+                s->restore_width = s->window_geometry_w > 0 ? s->window_geometry_w :
+                    (int32_t)(view ? view->geometry.w : physical_to_logical(s->vfb_w,before));
+                s->restore_height = s->window_geometry_h > 0 ? s->window_geometry_h :
+                    (int32_t)(view ? view->geometry.h : physical_to_logical(s->vfb_h,before));
+            }
+            if (managed || was_managed) {
+                // The WM has already placed the new rectangle. Refresh the
+                // destination before converting its physical work area.
+                output_select(s);
+                waylandd_send_enter_for_surface(s->resource);
+            }
+            const uint32_t scale = surface_output_scale(s);
+            int32_t neww = physical_to_logical(e->x,scale), newh = physical_to_logical(e->y,scale);
+            s->managed_physical_w = managed ? e->x : 0;
+            s->managed_physical_h = managed ? e->y : 0;
             if (!managed && was_managed) {
-                // The WM saved a buffer rectangle, including any CSD
-                // shadows. A 0x0 restore asks the client to restore its
-                // previous logical window geometry and decoration together.
-                neww = newh = 0;
+                // Use the old logical window geometry, before managed
+                // chrome changed the client's shadow margins.
+                if (s->restore_width > 0 && s->restore_height > 0) {
+                    neww = s->restore_width;
+                    newh = s->restore_height;
+                }
             } else if (!managed && s->deco_sent_mode > 0) {
                 // xdg_toplevel.configure uses window geometry. The VFB and
                 // the WM's outer client rectangle include client shadows.

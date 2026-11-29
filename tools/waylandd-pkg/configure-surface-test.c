@@ -13,6 +13,7 @@ static long test_syscall(long,...);
 static unsigned created_windows;
 static uint32_t screen_width, screen_height;
 static uint32_t remap_vfb[4];
+static BrookWindowState managed_window;
 static long test_syscall(long number,...) {
     if (number==0xB06) { errno=EOPNOTSUPP;return -1; }
     if (number==BROOK_SYS_WM_GET_SCREEN_INFO) {
@@ -23,6 +24,12 @@ static long test_syscall(long number,...) {
         va_list ap;va_start(ap,number);long w=va_arg(ap,long),h=va_arg(ap,long);
         (void)va_arg(ap,long);struct brook_wm_create_out *out=(void *)va_arg(ap,long);va_end(ap);
         assert(w==2 && h==2);++created_windows;*out=(struct brook_wm_create_out){2,2,(uintptr_t)remap_vfb};
+    }
+    if (number==BROOK_SYS_WM_WINDOW_STATE) {
+        va_list ap; va_start(ap,number);
+        (void)va_arg(ap,long); (void)va_arg(ap,long);
+        BrookWindowState *out=(void *)va_arg(ap,long); va_end(ap);
+        *out=managed_window;
     }
     return 0;
 }
@@ -119,29 +126,41 @@ static void check_managed_resize(struct wl_display *display, struct wl_client *c
     surface.deco_sent_mode = 1;
     surface.vfb_w = 1700; surface.vfb_h = 1054;
     surface.window_geometry_w = 800; surface.window_geometry_h = 477;
+    // The old buffer is at 200%, but the WM picked the secondary output
+    // at 125%. Configure must use the destination before the periodic poll.
+    g_xoutputs[0].desc.width = screen_width;
+    g_xoutputs[0].desc.height = screen_height;
+    g_xoutputs[1].global = (void *)&g_xoutputs[1];
+    g_xoutputs[1].desc = (struct brook_output_desc){
+        .x=3200, .width=3200, .height=1800, .scale_percent=125};
+    managed_window = (BrookWindowState){.version=BROOK_WINDOW_STATE_VERSION,
+        .window=1,.client_x=3200,.width=3200,.height=1704};
     xdg_toplevel_set_maximized(client, surface.xdg_toplevel);
     struct brook_wm_event event = {.type = WM_EVT_RESIZED, .x = 3200, .y = 1704,
                                    .reserved = WM_RESIZE_MAXIMIZED};
     dispatch_window_event(&surface, &event, 0);
     const uint32_t now_maximized = configure_serial(display, fd, object);
-    assert(observed_width == 1600 && observed_height == 852);
+    assert(surface.output_index == 1 && observed_width == 2560 && observed_height == 1363);
     assert(observed_states == (1u << XDG_TOPLEVEL_STATE_MAXIMIZED));
     xdg_surface_ack_configure(client, surface.xdg_surface, now_maximized);
 
     // Restore using GTK's own control. Include the old kernel's resizing bit
     // to exercise the compatibility path if the provider is updated first.
     surface.vfb_w = 3200; surface.vfb_h = 1704;
-    surface.window_geometry_w = 1600; surface.window_geometry_h = 852;
+    surface.window_geometry_w = 2560; surface.window_geometry_h = 1363;
+    managed_window.client_x=100;
+    managed_window.width=1700; managed_window.height=1054;
     xdg_toplevel_unset_maximized(client, surface.xdg_toplevel);
     event.x = 1700; event.y = 1054; event.reserved = WM_RESIZE_RESIZING;
     dispatch_window_event(&surface, &event, 0);
     const uint32_t restored = configure_serial(display, fd, object);
-    assert(now_maximized != restored && !observed_width && !observed_height && !observed_states);
+    assert(now_maximized != restored && observed_width == 800 && observed_height == 477 && !observed_states);
+    assert(surface.output_index == 0);
 
-    // A focus configure arriving before a new buffer retains the 0x0 restore.
+    // A focus configure arriving before a new buffer retains the restore size.
     toplevel_set_activated(&surface, 1);
     const uint32_t activated = configure_serial(display, fd, object);
-    assert(activated != restored && !observed_width && !observed_height);
+    assert(activated != restored && observed_width == 800 && observed_height == 477);
     assert(observed_states == (1u << XDG_TOPLEVEL_STATE_ACTIVATED));
     xdg_surface_ack_configure(client, surface.xdg_surface, activated);
 
@@ -163,10 +182,31 @@ static void check_managed_resize(struct wl_display *display, struct wl_client *c
     assert(observed_width == 900 && observed_height == 527);
     assert(observed_states == (1u << XDG_TOPLEVEL_STATE_ACTIVATED));
 
+    // A client without set_window_geometry uses its logical buffer view.
+    // 501 logical pixels at 125% round to 626 physical pixels, and dividing
+    // that number back would incorrectly offer 500 on restore.
+    surface.window_geometry_w=surface.window_geometry_h=0;
+    surface.configure_size_pending=0;
+    surface.vfb_w=626; surface.vfb_h=416; surface.rendered_scale=150;
+    struct brook_image *view_image=calloc(1,sizeof(*view_image));
+    assert(view_image);
+    view_image->refs=1; view_image->width=501; view_image->height=333;
+    assert(surface_tree_commit(&surface,view_image)); image_unref(view_image);
+    event=(struct brook_wm_event){.type=WM_EVT_RESIZED,.x=3200,.y=1704,.reserved=WM_RESIZE_MAXIMIZED};
+    dispatch_window_event(&surface,&event,0);
+    configure_serial(display,fd,object);
+    event=(struct brook_wm_event){.type=WM_EVT_RESIZED,.x=626,.y=416};
+    dispatch_window_event(&surface,&event,0);
+    configure_serial(display,fd,object);
+    assert(observed_width==501 && observed_height==333);
+
     surface.wm_id = 0;
     wl_resource_destroy(surface.xdg_toplevel);
     wl_resource_destroy(surface.xdg_surface);
     wl_resource_destroy(surface.resource);
+    g_xoutputs[0] = (struct brook_xoutput){0};
+    g_xoutputs[1] = (struct brook_xoutput){0};
+    managed_window = (BrookWindowState){0};
     g_output_scale120 = previous_scale;
 }
 

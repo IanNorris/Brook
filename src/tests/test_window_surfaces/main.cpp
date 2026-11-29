@@ -187,12 +187,18 @@ uint32_t AudioOutputControl() { return BROOK_AUDIO_DEFAULT; }
 bool AudioSetUserOutputControl(uint32_t, bool) { std::abort(); }
 uint32_t AudioHardwareOutputControlSerial() { return 0; }
 uint32_t testScreenW=1024,testScreenH=768;
+OutputRect testSecondary{};
 extern "C" void CompositorGetPhysDims(uint32_t* w,uint32_t* h) { if(w)*w=testScreenW;if(h)*h=testScreenH; }
-// Multi-output D0: the framebuffer is the one output.
 void CompositorGetOutputs(OutputLayout& out) {
     out=OutputLayout{};uint32_t w=0,h=0;CompositorGetPhysDims(&w,&h);
     if(!w||!h)return;
     out.count=1;out.outputs[0].connected=out.outputs[0].enabled=true;out.outputs[0].w=w;out.outputs[0].h=h;
+    if (!testSecondary.empty()) {
+        auto& second=out.outputs[out.count++];
+        second.connected=second.enabled=true;
+        second.x=testSecondary.x;second.y=testSecondary.y;
+        second.w=testSecondary.w;second.h=testSecondary.h;
+    }
 }
 bool CompositorGetOutputRect(uint32_t index,OutputRect* rect) {
     OutputLayout l;CompositorGetOutputs(l);if(!l.enabled(index))return false;if(rect)*rect=l.rect(index);return true;
@@ -1411,6 +1417,32 @@ int main() {
         g_launcherActive = &g_emptyLauncher;
         g_launcherModel.Init();
         g_taskbarPageTarget = -1;
+    }
+
+    // Maximize a seam-spanning window whose centre is on the shorter
+    // secondary head while most of its pixels are on the primary.
+    if constexpr (OutputMultiSupported) {
+        testScreenW=3840;testScreenH=2160;testSecondary={3840,0,3840,900};
+        auto* client=static_cast<Process*>(std::calloc(1,sizeof(Process)));CHECK(client);
+        client->pid=client->tgid=9;client->incarnation=99;
+        const int idx=WmCreateWindow(client,3450,650,900,480,"Across the seam",1,true);
+        CHECK(idx>=0);
+        auto& w=g_windows[idx];
+        w.vfb=reinterpret_cast<uint32_t*>(0x1000);
+        WmMoveWindow(idx,3450,650);
+        const auto work=WorkAreaForOutput(w.desktopMetrics(),{0,0,3840,2160},true);
+        WmSetMaximized(idx,true);
+        CHECK(w.state==WindowState::Maximized && w.x==work.x && w.y==work.y);
+        CHECK(w.outerWidth()==uint32_t(work.w) && w.outerHeight()==uint32_t(work.h));
+        WmSetMaximized(idx,false);
+        CHECK(w.state==WindowState::Normal && w.x==3450 && w.y==650 && w.clientW==900 && w.clientH==480);
+        WmMoveWindow(idx,3700,200);
+        const auto secondWork=WorkAreaForOutput(w.desktopMetrics(),testSecondary,false);
+        WmSetMaximized(idx,true);
+        CHECK(w.x==secondWork.x && w.y==secondWork.y && w.outerHeight()==uint32_t(secondWork.h));
+        WmSetMaximized(idx,false);
+        CHECK(w.x==3700 && w.y==200 && w.clientW==900 && w.clientH==480);
+        w.vfb=nullptr;WmDestroyWindow(idx);std::free(client);testSecondary={};
     }
 
     // Fullscreen: the client covers the whole output without chrome, and while
