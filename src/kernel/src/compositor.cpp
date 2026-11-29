@@ -3175,6 +3175,7 @@ static void CompositorLoopWM(bool& clientFrame, uint64_t& captureScene)
 
             anyBelowBlitted = true;
 
+            bool redrawTorn = false;
             // CPU path: blit window content into the backbuffer. GPU path skips
             // this — content is composited on the GPU from the window's texture
             // (vfbDirty is left set so the GPU present knows to upload it).
@@ -3194,13 +3195,26 @@ static void CompositorLoopWM(bool& clientFrame, uint64_t& captureScene)
                         MarkDirtyRect(g_direct.hole.left,g_direct.hole.top,g_direct.hole.right,g_direct.hole.bottom);
                     clientFrame |= freshClient;
                 } else if (blitW && blitH) {
+                    // The window's owner rewrites its VFB in place. Read it as the renderer's
+                    // capture does: wait briefly for a rewrite under way, then hold the owner
+                    // off while the rows are copied, so the frame on screen is never the top
+                    // of one client frame over the bottom of another.
+                    uint64_t gateSeen = 0;
+                    bool reading = false;
+                    if (!layered)
+                        for (unsigned wait = 0; !(reading = WmSourceReadEnter(w, &gateSeen)) && wait < 8; ++wait)
+                            SchedulerSleepMs(1);
                     const bool copied = BlitWindowVfb(localVfb, blitW, blitH, localStride,
                                                       w->clientX(), w->clientY(), cpuPartial ? &cpuDamage : nullptr,
                                                       backdropPending, layered);
                     backdropPending=false;
                     clientFrame |= freshClient && copied;
+                    // Copied across a rewrite (the owner forced its way in, or never finished):
+                    // draw this window again next frame.
+                    redrawTorn = !layered && (!reading || !WmSourceReadLeave(w, gateSeen));
                 }
-                w->vfbDirty = 0;  // single-writer (compositor thread), no race
+                w->vfbDirty = redrawTorn ? 1 : 0;  // single-writer (compositor thread), no race
+                if (redrawTorn) CompositorWake();
             }
         }
         if (layered) NvLayerPut(layer);
