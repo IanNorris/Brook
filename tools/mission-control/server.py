@@ -100,8 +100,13 @@ class Store:
         n = 0
         for m in self.data["messages"].values():
             frm = m.get("from")
-            if m.get("thread") == "ian" and isinstance(frm, str) and frm not in ("", "ian"):
+            if m.get("thread") != "ian":
+                continue
+            if isinstance(frm, str) and frm not in ("", "ian"):
                 m["thread"], m["to"] = frm, "ian"
+                n += 1
+            elif frm == "ian":  # Ian typed into the old "To Ian" tab: it was a reply to the coordinator
+                m["thread"], m["to"] = "coordinator", "coordinator"
                 n += 1
         return n
 

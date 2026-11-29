@@ -567,13 +567,14 @@ class MissionControlTest(unittest.TestCase):
         st["messages"] = {
             "m000000001": {"thread": "ian", "from": "coordinator", "to": "ian", "text": "old reply", "at": "2026-11-01T00:00:00.000Z"},
             "m000000002": {"thread": "coordinator", "from": "ian", "to": "coordinator", "text": "question", "at": "2026-11-01T00:00:01.000Z"},
+            "m000000004": {"thread": "ian", "from": "ian", "to": "ian", "text": "typed in To Ian", "at": "2026-11-01T00:00:03.000Z"},
             "m000000003": {"thread": "ian", "from": "agent-9", "to": "ian", "text": "ping", "at": "2026-11-01T00:00:02.000Z", "readBy": ["ian"]},
         }
-        st["mseq"] = 3
+        st["mseq"] = 4
         path.write_text(json.dumps(st))
         self.start()
         self.assertEqual(self.hreq("GET", "/api/messages?thread=ian")["messages"], [])
-        self.assertEqual([m["text"] for m in self.hreq("GET", "/api/messages?thread=coordinator")["messages"]], ["old reply", "question"])
+        self.assertEqual([m["text"] for m in self.hreq("GET", "/api/messages?thread=coordinator")["messages"]], ["old reply", "question", "typed in To Ian"])
         m = self.hreq("GET", "/api/messages?thread=agent-9")["messages"][0]
         self.assertEqual((m["from"], m["to"], m["readBy"]), ("agent-9", "ian", ["ian"]))
         self.assertEqual(json.loads(path.read_text())["messages"]["m000000001"]["thread"], "coordinator")  # persisted
