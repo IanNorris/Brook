@@ -103,6 +103,56 @@ static void TestCoreWords(){
     assert(hp.enableEnd&&hp.disableEnd>hp.enableEnd);
 }
 
+// Golden: the default (no /etc/nv-disp-usage-bounds) core pushbuffer and head plan, so any
+// change to the default method stream shows up here (hashes taken before the trial existed).
+static uint64_t Fnv(uint64_t h,const void* d,size_t n){const uint8_t* q=(const uint8_t*)d;for(size_t i=0;i<n;++i){h^=q[i];h*=0x100000001b3ull;}return h;}
+static uint64_t PlanHash(const Plan& p){uint64_t h=0xcbf29ce484222325ull;
+    for(uint32_t i=0;i<p.count;++i){const Step& s=p.steps[i];const uint32_t f[]={uint32_t(s.op),s.reg,s.mask,s.value,s.timeoutMs,uint32_t(s.vram),uint32_t(s.vram>>32),s.x,s.y,s.z};h=Fnv(h,f,sizeof(f));}
+    return h;}
+static void TestDefaultStreamGolden(){
+    {HeadConfig c;HeadPushes hp;BuildHeadPushes(c,hp);
+     assert(hp.core.count==654&&hp.replayEnd==2316&&hp.rungEnd==2352&&hp.enableEnd==2520&&hp.unblankEnd==2564&&hp.disableEnd==2616);
+     assert(Fnv(0xcbf29ce484222325ull,hp.core.words,hp.core.count*4)==0xfb7a36603e42bab9ull);}
+    Rom r=MakeRom();Vbios v=r.V();Core c;c.cfg.base=GopFlipConfig(3840,2160,16384,0xcf,256ull<<20);
+    assert(ResolveHeadConfig(v,4,c.cfg,c.dpout));c.vb=&v;c.Gop();
+    ReadCoreReplay(c.cfg,[&](uint32_t a){return c.rd(a);});
+    static InstImage img;static HeadPushes hp;static Plan p;img=InstImage{};hp=HeadPushes{};p=Plan{};
+    assert(BuildHeadPlan(c.cfg,img,hp,p)==Err::Ok);
+    assert(hp.core.count==654&&hp.enableEnd==2520&&p.count==282);
+    assert(Fnv(0xcbf29ce484222325ull,hp.core.words,hp.core.count*4)==0xc1aa4a1353b05a86ull&&PlanHash(p)==0xd06f87a6bccec18aull);
+}
+
+// /etc/nv-disp-usage-bounds: window 2's MAX_PIXELS_FETCHED_PER_LINE = head 1's active width
+// (0x00117fff -> 0x00110f00) and HEAD_SET_MIN_FRAME_IDLE(1) = 59 leading / 3 trailing lines
+// pushed after the head enable; everything else in the stream as without the marker.
+static void TestUsageBoundsTrial(){
+    HeadMode m;assert(HeadActiveWidth(m)==3840&&TrialWindowUsage(0x00117fff,m)==0x00110f00);
+    uint32_t w=0;assert(MinFrameIdle(m,0,w)&&w==0x0003003b);           // 2222 - (58+1 + 2160) = 3
+    assert(MinFrameIdle(m,0xfffe0000u,w)&&w==0x00050039);              // yAdjust -2: leading 57, trailing 5
+    {HeadMode o=m;o.viewport=0x08600f00;assert(MinFrameIdle(o,0,w)&&w==0x000b0043);} // 2144 high: overscan 8
+    assert(!MinFrameIdle(m,0xffc60000u,w));                          // yAdjust -58: leading 1 < 2, nothing pushed
+    {HeadMode z=m;z.blankStart=z.blankEnd;assert(TrialWindowUsage(0x00117fff,z)==0x00117fff);}
+    HeadConfig d;HeadPushes a,b;BuildHeadPushes(d,a);
+    HeadConfig t;t.usageBoundsTrial=true;BuildHeadPushes(t,b);
+    assert(b.core.count==a.core.count+2&&b.rungEnd==a.rungEnd&&b.enableEnd==a.enableEnd+8);
+    assert(!memcmp(a.core.words,b.core.words,a.rungEnd));             // replay and rung unchanged
+    auto find=[](const HeadPushes& h,uint32_t hdr){for(uint32_t i=h.rungEnd/4;i<h.enableEnd/4;++i)if(h.core.words[i]==hdr)return i;return ~0u;};
+    const uint32_t ra=find(a,PushHeader(0x2464,5)),rb=find(b,PushHeader(0x2464,5));
+    assert(ra!=~0u&&rb==ra&&!memcmp(a.core.words+a.rungEnd/4,b.core.words+b.rungEnd/4,(ra+6)*4-a.rungEnd)); // up to the raster block
+    assert(b.core.words[rb+6]==PushHeader(0x2618,1)&&b.core.words[rb+7]==0x0003003b);
+    const uint32_t ua=find(a,PushHeader(0x1110,1)),ub=find(b,PushHeader(0x1110,1));
+    assert(ua!=~0u&&ub==ua+2&&a.core.words[ua+1]==0x00117fff&&b.core.words[ub+1]==0x00110f00);
+    for(uint32_t i=ra+6;i<a.core.count;++i)if(i!=ua+1)assert(a.core.words[i]==b.core.words[i+2]);
+    // The whole plan still builds and runs on the fake; a surface wider than the bound is refused.
+    Rom r=MakeRom();Vbios v=r.V();Core c;c.cfg.base=GopFlipConfig(3840,2160,16384,0xcf,256ull<<20);
+    assert(ResolveHeadConfig(v,4,c.cfg,c.dpout));c.cfg.usageBoundsTrial=true;
+    static InstImage img;static HeadPushes hp;static Plan p;img=InstImage{};hp=HeadPushes{};p=Plan{};
+    c.vb=&v;c.img=&img;c.hp=&hp;c.Gop();ReadCoreReplay(c.cfg,[&](uint32_t x){return c.rd(x);});
+    assert(BuildHeadPlan(c.cfg,img,hp,p)==Err::Ok);
+    assert(Run(p,0,p.count,c)==p.count&&c.updates==3&&!c.superOnHead0);
+    HeadConfig wide=c.cfg;wide.base.surf[1].width=3904;assert(BuildHeadPlan(wide,img,hp,p)==Err::Usage);
+}
+
 static Rom g_rom;
 static void Setup(Core& c,InstImage& img,HeadPushes& hp,Plan& p,Vbios& v){
     g_rom=MakeRom();v=g_rom.V();
@@ -413,7 +463,7 @@ static void Dump(){
 int main(int argc,char** argv){
     if(argc>1&&!strcmp(argv[1],"--dump")){Dump();return 0;}
     TestAux();TestHeadRunner();
-    TestVbios();TestRealVbios();TestPllAndSf();TestCoreWords();
+    TestVbios();TestRealVbios();TestPllAndSf();TestCoreWords();TestDefaultStreamGolden();TestUsageBoundsTrial();
     TestUnblankSegment();TestHeadPlan();TestRefusesWhenHead0Pending();TestUndocumentedResetLogged();TestRungSupervisorFailsFast();TestOpenStageReleased();TestHead0FlagFinishesStages();TestAbortUnkicked();
     TestStagesFromEventStatus();TestCoreExceptionAtModeset();TestVpll0Gate();TestTrainingFailure();
     puts("test_nv_disp_head: ok");return 0;

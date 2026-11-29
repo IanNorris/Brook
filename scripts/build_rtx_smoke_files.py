@@ -91,6 +91,8 @@ ETC_ALLOWED = {*MARKERS, 'i219-attach', 'i219-reset', 'i219-poll', 'hardware-pay
                'nv-drm-gpu-stats',
                # opt-in automatic PERF_BOOST hold (`nv-gsp perf hold`): first line display|busy, optional minutes cap
                'nv-perf-hold',
+               # opt-in display usage-bounds trial (head-1 window MAX_PIXELS_FETCHED_PER_LINE, MIN_FRAME_IDLE)
+               'nv-disp-usage-bounds',
                # the retained /etc/hosts seed container runtimes bind (make_initrd.sh)
                'hosts',
                # trial: Glass waits this many ms after its render fence before presenting
@@ -495,6 +497,8 @@ def desktop_payload(args, initrd):
             fat_write(initrd, 'ETC/nv-gsp-registry', ('\n'.join(lines) + '\n').encode())
     if args.nv_display:  # desktop presents by flipping head 0 (D2); GOP copy otherwise
         fat_write(initrd, 'ETC/nv-display', b'1\n')
+        if getattr(args, 'nv_disp_usage_bounds', False):  # trial: realistic window usage bounds at the head-1 modeset
+            fat_write(initrd, 'ETC/nv-disp-usage-bounds', b'1\n')
     if args.tcp_markers:  # experimental windowed TCP sender (upload throughput)
         for name in TCP_MARKERS:
             fat_write(initrd, f'ETC/{name}', b'1\n')
@@ -863,6 +867,9 @@ def parse_args(argv=None):
                    help='trial RM-assisted recovery of both previously trained RTX DP links')
     p.add_argument('--nv-display', action='store_true',
                    help='desktop image: /etc/nv-display = 1 (RTX head-0 flip presentation at desktop start)')
+    p.add_argument('--nv-disp-usage-bounds', action='store_true',
+                   help='with --nv-display: /etc/nv-disp-usage-bounds (trial: head-1 window usage bounds at the '
+                        'active width and HEAD_SET_MIN_FRAME_IDLE, as NVIDIA modeset programs them)')
     p.add_argument('--panic-ingest-url-file', type=Path,
                    default=Path('/data/Programming/Brook/shared/dell/panic-ingest-url'),
                    help='file holding the panic scanner URL for the panic QR (same as the Dell build); '
@@ -964,6 +971,8 @@ def parse_args(argv=None):
         p.error('--nv-perf-hold requires --nv-gsp --nv-drm')
     if args.nv_perf_hold_max_min is not None and (not args.nv_perf_hold or not 1 <= args.nv_perf_hold_max_min <= 240):
         p.error('--nv-perf-hold-max-min requires --nv-perf-hold and 1 to 240 minutes')
+    if args.nv_disp_usage_bounds and not args.nv_display:
+        p.error('--nv-disp-usage-bounds requires --nv-display')
     if args.nv_glass_modifiers and not args.nv_glass_source:
         p.error('--nv-glass-modifiers requires --nv-glass-source')
     if args.nv_glass_vram_source and not args.nv_glass_source:

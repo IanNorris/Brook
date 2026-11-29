@@ -222,9 +222,12 @@ bool ReadVbios(){
     }
     return true;
 }
+bool MarkerSet(const char* path);
 bool ConfigureHead(){
     if(!ReadVbios())return false;
     nvdisp::HeadConfig c{};c.base=g_runner.base;
+    // Usage-bounds trial (nv_disp_head.h TrialWindowUsage/MinFrameIdle), off unless the marker is set.
+    c.usageBoundsTrial=MarkerSet("/etc/nv-disp-usage-bounds");
     nvdisp::HeadMode& m=c.mode;
     m.outputResource=g_backend.rd(0x68a004);m.pclkHz=g_backend.rd(0x68a00c);m.outputScaler=g_backend.rd(0x68a014);
     m.dither=g_backend.rd(0x68a018);m.maxOutputScale=g_backend.rd(0x68a02c);m.usageBounds=g_backend.rd(0x68a030);
@@ -235,6 +238,9 @@ bool ConfigureHead(){
     // The hard-coded DP/IED scripts were disassembled from this exact image (90.04.0b.00.86).
     g_head.resolved=nvdisp::ResolveHeadConfig(g_head.vb,4,g_head.cfg,g_head.dpout,kVbiosHash);
     g_head.b=&g_backend;
+    if(c.usageBoundsTrial){uint32_t idle=0;const bool mfi=nvdisp::MinFrameIdle(m,g_backend.rd(nvdisp::RegArm(nvdisp::kChidCore,0x245c)),idle);
+        KPrintf("nv-disp: usage-bounds trial: window usage 0x%x, head-1 min frame idle %s0x%x (ARM now)\n",
+                nvdisp::TrialWindowUsage(c.windowUsage,m),mfi?"":"none ",idle);}
     return true;
 }
 

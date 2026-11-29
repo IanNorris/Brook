@@ -419,6 +419,7 @@ struct HeadConfig{
     PllLimits vpll0{};             // VBIOS limits of VPLL0, for the VPLL0 frequency gate
     DpSf sf{};
     uint32_t windowFmtUsage=0xf, windowUsage=0x00117fff; // corec57d_init values
+    bool usageBoundsTrial=false;   // /etc/nv-disp-usage-bounds (off by default): see TrialWindowUsage
     uint32_t routeRestore=0x03;    // 0x612508[4:0] the VBIOS left (probe 058a8cd8: 0x603 -> SOR2, already routed)
     int32_t watermarkOverride=0x15;// GOP's head-0 DP watermark for the identical mode/link (0x616550 = 0x08000015);
                                    // nouveau's formula gives 18 ("close to vbios numbers, but not right", nv50.c 1252). -1 = formula
@@ -431,6 +432,31 @@ template<typename Rd> inline void ReadCoreReplay(HeadConfig& c,Rd rd){
 // Core ring segments: [replay] [rung: notifier-only UPDATE] [enable] [disable].
 constexpr uint32_t kReplaySkipWord=2; // core ring: [0,1] SET_CONTEXT_DMA_NOTIFIER, [2] first replay header
 struct HeadPushes{Push core;uint32_t replayEnd=0,rungEnd=0,enableEnd=0,unblankEnd=0,disableEnd=0;};
+// Usage-bounds trial (29 Nov underflow research; /etc/nv-disp-usage-bounds, off by default).
+// NVIDIA's modeset layer (open-gpu-kernel-modules 570.144 nvkms-evo3.c EvoSetViewportInOutC3,
+// SetScalingUsageBoundsOneWindow5; nvGetMaxPixelsFetchedPerLine in nvkms-evo3.h) programs each
+// attached window's WINDOW_SET_WINDOW_USAGE_BOUNDS MAX_PIXELS_FETCHED_PER_LINE (14:0) from the
+// real viewport width instead of nouveau's 0x7fff, and that is what the firmware's IMP reads.
+// We use the head's active width (the GOP's own window-0 ARM value 0x110f00 is exactly that;
+// nvkms would add 22 = 3862 for 3840) and keep every other field as today. Not a known fix.
+inline uint32_t HeadActiveWidth(const HeadMode& m){return m.Hblanks()>m.Hblanke()?m.Hblanks()-m.Hblanke():0;}
+inline uint32_t TrialWindowUsage(uint32_t usage,const HeadMode& m){
+    const uint32_t w=HeadActiveWidth(m);return w&&w<=0x7fff?(usage&~0x7fffu)|w:usage;}
+// HEAD_SET_MIN_FRAME_IDLE (core 0x2218 + head*0x400: LEADING 14:0, TRAILING 30:16; clc57d.h) as
+// nvComputeMinFrameIdle computes it (nvkms-evo3.c 1324-1365), on the raw method words: the active
+// height is BLANK_START.y - BLANK_END.y, overscan = active/2 - SIZE_OUT.h/2, yAdjust is
+// VIEWPORT_POINT_OUT_ADJUST.y (signed, 31:16), leading = BLANK_END.y + overscan + yAdjust + 1,
+// trailing = RASTER_SIZE.h - (leading + SIZE_OUT.h). False (push nothing) when leading < 2.
+inline bool MinFrameIdle(const HeadMode& m,uint32_t pointOutAdjust,uint32_t& word){
+    const int32_t vbe=int32_t(m.Vblanke()&0x7fff),vbs=int32_t(m.Vblanks()&0x7fff),vt=int32_t(m.Vtotal()&0x7fff),outH=int32_t((m.viewport>>16)&0x7fff);
+    if(vbs<=vbe||outH>vbs-vbe)return false;
+    const int32_t lead=vbe+((vbs-vbe)/2-outH/2)+int32_t(int16_t(pointOutAdjust>>16))+1,trail=vt-(lead+outH);
+    if(lead<2||lead>0x7fff||trail<0||trail>0x7fff)return false;
+    word=(uint32_t(trail)<<16)|uint32_t(lead);return true;
+}
+inline uint32_t CoreReplayValue(const HeadConfig& c,uint32_t mthd){
+    for(uint32_t i=0;i<kCoreReplayCount;++i)if(CoreReplayMthd(i)==mthd)return c.coreReplayVal[i];
+    return 0;}
 inline uint32_t SorCtl(const HeadConfig& c){
     return (1u<<c.head)|((c.dp.link==2?c57d::SOR_PROTOCOL_DP_B:c57d::SOR_PROTOCOL_DP_A)<<8);}
 inline void BuildHeadPushes(const HeadConfig& c,HeadPushes& out){
@@ -447,9 +473,12 @@ inline void BuildHeadPushes(const HeadConfig& c,HeadPushes& out){
     out.rungEnd=p.count*4;
     p.Mthd(c57d::SorSetControl(c.sor),SorCtl(c));                    // sorc37d_ctrl
     PushHeadEnable(p,c.head,c.mode);
+    uint32_t minIdle=0;                                              // trial only (MinFrameIdle)
+    if(c.usageBoundsTrial&&MinFrameIdle(c.mode,CoreReplayValue(c,c57d::HeadM(c.head,0x05c)),minIdle))
+        p.Mthd(c57d::HeadM(c.head,0x218),minIdle);
     p.Mthd(c57d::WindowSetControl(c.window),c.head);                 // window -> head
     p.Mthd(c57d::WindowFormatUsage(c.window),c.windowFmtUsage,0u);
-    p.Mthd(c57d::WindowUsage(c.window),c.windowUsage);
+    p.Mthd(c57d::WindowUsage(c.window),c.usageBoundsTrial?TrialWindowUsage(c.windowUsage,c.mode):c.windowUsage);
     PushCoreUpdate(p,0,0,true);                                       // corec37d_update, notifier at 0
     out.enableEnd=p.count*4;
     // `head1 unblank` segment: SET_GET_BLANKING_CTRL(head) = UNBLANK in its own UPDATE, while
@@ -590,6 +619,8 @@ inline Err BuildHeadPlan(HeadConfig c,InstImage& img,HeadPushes& pushes,Plan& p)
     c.base.coreChannel=true;c.base.extraWindowChid=ChidWndw(c.window); // head-1 window: sync + ISO bound up front
     if(c.head==0||c.head>3||c.sor>3||c.window>7||c.dp.nr<1||c.dp.nr>4)return Err::Bounds;
     if(Err e=Validate(c.base);e!=Err::Ok)return e;
+    // Trial bounds below the fetched width would be a window exception (HeadSurface = surf[1]'s width).
+    if(c.usageBoundsTrial&&c.base.surf[1].width>(TrialWindowUsage(c.windowUsage,c.mode)&0x7fff))return Err::Usage;
     if(Err e=BuildInstImage(c.base,img);e!=Err::Ok)return e;
     BuildHeadPushes(c,pushes);if(pushes.core.overflow)return Err::PushFull;
     if(!PushHead0MatchesArm(c,pushes.core))return Err::Usage;
