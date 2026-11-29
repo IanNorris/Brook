@@ -536,7 +536,7 @@ static int ProcObjectFollow(const VfsPath& source,VfsPath* out)
     if(value->kind==ProcObjectKind::NsLink) {
         VfsObject* target=nullptr;
         if(int error=ProcNamespaceObject(value->pid,value->incarnation,value->tgid,value->group,
-            static_cast<ProcNamespaceKind>(value->index),&target))return error;
+            static_cast<ProcNamespaceKind>(value->index),&target,value->parent))return error;
         *out={source.attachment,target};VfsPathRetain(*out);VfsObjectRelease(target);return 1;
     }
     if(value->kind==ProcObjectKind::FdLink) {
