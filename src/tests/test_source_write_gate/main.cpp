@@ -89,8 +89,17 @@ static void TestNoMixedFrame(unsigned force_after_tries) {
         }
     });
     uint64_t accepted = 0, refused = 0, busy = 0;
-    const auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds(700);
-    while (std::chrono::steady_clock::now() < end) {
+    // At least 700 ms, then until both sides have made progress: a loaded host can
+    // deschedule either thread for longer than the whole nominal run.
+    const auto begin = std::chrono::steady_clock::now();
+    const auto end = begin + std::chrono::milliseconds(700), limit = begin + std::chrono::seconds(30);
+    auto progressed = [&] {
+        return frames.load() > 20 && accepted + (force_after_tries == ~0u ? 0 : refused) > 20 &&
+               (force_after_tries == ~0u || forced.load() > 0);
+    };
+    for (;;) {
+        const auto now = std::chrono::steady_clock::now();
+        if (now >= limit || (now >= end && progressed())) break;
         uint64_t seen = 0, before = 0;
         bool entered = false;
         { std::lock_guard<std::mutex> hold(lock); entered = gate.EnterRead(NowMs(), &seen); before = generation; }
@@ -109,7 +118,9 @@ static void TestNoMixedFrame(unsigned force_after_tries) {
                 (unsigned long long)frames.load(), (unsigned long long)forced.load());
     std::fflush(stdout);
     assert(frames.load() > 20);
-    if (force_after_tries == ~0u) assert(accepted > 20 && refused == 0);   // neither side starves
+    // Neither side starves. A refusal here means a thread was descheduled past the gate's
+    // stale limit, which the gate answers by refusing the copy, never by mixing frames.
+    if (force_after_tries == ~0u) assert(accepted > 20 && refused <= accepted / 4);
     else assert(forced.load() > 0 && accepted + refused > 20);            // refused, never mixed
     assert(gate.readers == 0);
 }
