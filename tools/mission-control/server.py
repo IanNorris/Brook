@@ -35,7 +35,7 @@ import time
 import urllib.parse
 from pathlib import Path
 
-COLLECTIONS = ("agents", "machines", "tasks", "events", "shots", "acks", "summons", "messages", "jobs")
+COLLECTIONS = ("agents", "machines", "tasks", "events", "shots", "acks", "summons", "messages", "jobs", "marks")
 STAMPED = ("agents", "machines")  # server sets `updated` on every write
 MAX_EVENTS = 500
 MAX_BODY = 256 * 1024
@@ -44,6 +44,9 @@ MAX_ACKS = 500
 MAX_SUMMONS = 100
 MAX_MESSAGES = 2000  # newest kept in state; older rows are appended to messages-archive.jsonl
 MAX_TEXT = 4000
+MAX_MARKS = 1000
+MARK_MACHINES = ("rtx", "dell", "host")
+MAX_MARK_NOTE = 300
 JOB_KINDS = ("copy", "deploy", "build", "test", "download", "other")
 JOB_STATES = ("running", "done", "failed", "cancelled")
 JOB_UNITS = ("bytes", "files", "steps", "tests")
@@ -203,6 +206,7 @@ class Store:
         self.data = {c: {} for c in COLLECTIONS}
         self.seq = 0
         self.mseq = 0
+        self.kseq = 0
         if path.exists():
             raw = json.loads(path.read_text())
             for c in COLLECTIONS:
@@ -211,6 +215,10 @@ class Store:
                     self.data[c] = {k: v for k, v in rows.items() if isinstance(v, dict)}
             self.seq = int(raw.get("seq", 0))
             self.mseq = int(raw.get("mseq", 0))
+            self.kseq = int(raw.get("kseq", 0))
+            for k in self.data["marks"]:
+                if k[1:].isdigit():
+                    self.kseq = max(self.kseq, int(k[1:]))
             for k in self.data["messages"]:
                 if k[1:].isdigit():
                     self.mseq = max(self.mseq, int(k[1:]))
@@ -233,7 +241,7 @@ class Store:
         return n
 
     def snapshot(self):
-        return {"seq": self.seq, "mseq": self.mseq, **self.data}
+        return {"seq": self.seq, "mseq": self.mseq, "kseq": self.kseq, **self.data}
 
     def save(self):
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -658,6 +666,79 @@ class App:
         dropped = self.trim_messages()
         changes += [("delete", "messages", d) for d in dropped]
         await self.commit(changes)
+        return {"id": mid, "row": row}
+
+    async def post_mark(self, headers, body):
+        """POST /api/marks {client_at?, note?, machine?, thread?}: Ian's "now". Paired devices only.
+        The server stamps `at` (ms) the instant the request is handled; `client_at` is the device's own clock."""
+        at_ms = time.time()
+        dev = self.device_name(headers)
+        if dev is None:
+            raise HttpError(403, "only a paired device can mark")
+        note = body.get("note", "")
+        if note is None:
+            note = ""
+        if not isinstance(note, str) or len(note) > MAX_MARK_NOTE:
+            raise HttpError(400, f"'note' must be a one-line string (max {MAX_MARK_NOTE} chars)")
+        note = " ".join(note.split())
+        machine, thread, cat = body.get("machine"), body.get("thread"), body.get("client_at")
+        if machine is not None and (not isinstance(machine, str) or not ID_RE.match(machine)):
+            raise HttpError(400, "'machine' must be a machine id (rtx, dell, host)")
+        if thread is not None and (not isinstance(thread, str) or not ID_RE.match(thread)):
+            raise HttpError(400, "'thread' must be a thread id")
+        if isinstance(cat, (int, float)) and not isinstance(cat, bool):
+            cat = iso_at(cat / 1000.0) if 0 < cat < 4e12 else None  # epoch ms from Date.now()
+        elif isinstance(cat, str):
+            cat = cat[:40] if parse_iso(cat) is not None else None
+        else:
+            cat = None
+        self.store.kseq += 1
+        mid = f"k{self.store.kseq:09d}"
+        row = {"at": iso_at(at_ms), "device": dev}
+        if cat:
+            row["client_at"] = cat
+        if note:
+            row["note"] = note
+        if machine:
+            row["machine"] = machine.lower()
+        if thread:
+            row["thread"] = thread
+        self.store.data["marks"][mid] = row
+        changes = [("put", "marks", mid, row)]
+        changes += [("delete", "marks", d) for d in self.trim_by_at("marks", MAX_MARKS)]
+        await self.commit(changes)
+        return {"id": mid, "row": row}
+
+    async def update_mark(self, headers, body):
+        """POST /api/marks/update {id, note?, machine?}: the quick note box that pops up after a press.
+        Only the pressing device, and never the timestamps."""
+        dev = self.device_name(headers)
+        mid, row = body.get("id"), None
+        if dev is None:
+            raise HttpError(403, "only a paired device can edit a mark")
+        if isinstance(mid, str):
+            row = self.store.data["marks"].get(mid)
+        if row is None:
+            raise HttpError(404, "no such mark")
+        if row.get("device") != dev:
+            raise HttpError(403, "a mark can only be edited by the device that made it")
+        if "note" in body:
+            note = body["note"] or ""
+            if not isinstance(note, str) or len(note) > MAX_MARK_NOTE:
+                raise HttpError(400, f"'note' must be a one-line string (max {MAX_MARK_NOTE} chars)")
+            note = " ".join(note.split())
+            row.pop("note", None)
+            if note:
+                row["note"] = note
+        if "machine" in body:
+            machine = body["machine"]
+            if machine in (None, ""):
+                row.pop("machine", None)
+            elif isinstance(machine, str) and ID_RE.match(machine):
+                row["machine"] = machine.lower()
+            else:
+                raise HttpError(400, "'machine' must be a machine id (rtx, dell, host)")
+        await self.commit([("put", "marks", mid, row)])
         return {"id": mid, "row": row}
 
     def trim_messages(self):
@@ -1669,6 +1750,10 @@ class App:
                             "Cache-Control: no-store\r\n" + self.cookie_header(tok))
         if method == "POST" and path == "/api/messages":  # paired device or agent token
             return 201, await self.post_message(headers, body)
+        if method == "POST" and path == "/api/marks/update":
+            return 200, await self.update_mark(headers, body)
+        if method == "POST" and path == "/api/marks":  # paired devices only
+            return 201, await self.post_mark(headers, body)
         if method == "POST" and path == "/api/messages/read":
             return 200, await self.read_messages(headers, body)
         self.authorize(headers)

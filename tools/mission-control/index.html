@@ -113,6 +113,17 @@
   .bar > span { display: block; height: 100%; background: var(--bar); transition: width .4s; }
   .num { font-variant-numeric: tabular-nums; }
   .detail { color: var(--muted); font-size: 12.5px; margin-top: 2px; }
+  .mark-btn { font-weight: 700; font-size: 15px; padding: 6px 18px; border-color: var(--bar); background: var(--bar); color: #fff; }
+  .mark-btn .kbd { margin-left: 8px; font-size: 11px; font-weight: 600; opacity: .8; border: 1px solid currentColor; border-radius: 4px; padding: 0 4px; }
+  .mark-btn:active { transform: scale(.97); }
+  .markbox { position: fixed; z-index: 60; right: 16px; top: 64px; width: min(420px, calc(100vw - 32px)); display: flex; flex-wrap: wrap; gap: 8px; align-items: center;
+    background: var(--panel); border: 1px solid var(--bar); border-radius: 10px; padding: 10px; box-shadow: 0 6px 24px rgba(0,0,0,.25); }
+  .markbox[hidden] { display: none; }
+  .markbox .mark-when { flex: 1 1 100%; font-size: 12.5px; color: var(--muted); font-variant-numeric: tabular-nums; }
+  .markbox input { flex: 1 1 200px; font: inherit; padding: 6px 8px; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); color: var(--fg); }
+  .markbox select { font: inherit; padding: 6px; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); color: var(--fg); }
+  .msg.markrow { border-color: var(--bar); border-style: dashed; justify-self: stretch; max-width: 100%; }
+  .feed .markrow .who { color: var(--bar); }
   .feed { list-style: none; margin: 0; padding: 0; display: grid; gap: 10px; }
   .feed li { display: grid; grid-template-columns: auto 1fr; gap: 10px; align-items: baseline; }
   .feed time { color: var(--muted); font-size: 12.5px; font-variant-numeric: tabular-nums; white-space: nowrap; }
@@ -335,6 +346,7 @@
     </div>
     <div class="hdr-side">
       <span class="live" id="live">connecting</span>
+      <button type="button" class="small mark-btn" id="mark-btn" title="Record a timestamped mark right now (key: M)" aria-keyshortcuts="M">Mark<span class="kbd" aria-hidden="true">M</span></button>
       <button type="button" class="small" id="chat-open" aria-controls="chat">Chat<span class="badge" id="chat-badge" hidden></span></button>
       <button type="button" class="small" id="sound" aria-pressed="false">Enable sound</button>
       <button type="button" class="small" id="sound-test">Test sound</button>
@@ -391,6 +403,14 @@
 </div>
 </div>
 
+<form class="markbox" id="markbox" hidden autocomplete="off" aria-label="Mark note">
+  <div class="mark-when" id="mark-when"></div>
+  <input type="text" id="mark-note" maxlength="300" placeholder="What did you see? (optional)" aria-label="Mark note">
+  <select id="mark-machine" aria-label="Machine"><option value="">machine?</option><option>rtx</option><option>dell</option><option>host</option></select>
+  <button type="submit" class="small" id="mark-save">Save</button>
+  <button type="button" class="small" id="mark-skip">Skip</button>
+</form>
+
 <section class="chat" id="chat" role="dialog" aria-label="Chat" hidden>
   <div class="chat-head">
     <h2 id="chat-title">Chat</h2>
@@ -432,7 +452,7 @@
 <script>
 (() => {
   'use strict';
-  const COLLS = ['agents', 'machines', 'tasks', 'events', 'shots', 'acks', 'summons', 'messages', 'jobs'];
+  const COLLS = ['agents', 'machines', 'tasks', 'events', 'shots', 'acks', 'summons', 'messages', 'jobs', 'marks'];
   let state = null;            // {agents: {id: row}, ...}
   let filter = 'active';
   let lastChanged = null;      // [collection, id] for a brief highlight
@@ -728,16 +748,18 @@
     }));
   }
 
+  const hmsms = (iso) => { const d = new Date(iso); return isNaN(d) ? '—' : d.toTimeString().slice(0, 8) + '.' + String(d.getMilliseconds()).padStart(3, '0'); };
+  const markText = (k) => [k.machine, k.note, k.device && 'by ' + k.device].filter(Boolean).join(' · ');
   function drawEvents() {
-    const rs = rows('events').sort((a, b) => String(b.at || '').localeCompare(String(a.at || '')) || String(b.id).localeCompare(String(a.id))).slice(0, 30);
+    const rs = rows('events').concat(rows('marks').map((k) => Object.assign(k, { mark: true, who: 'Mark', text: markText(k) }))).sort((a, b) => String(b.at || '').localeCompare(String(a.at || '')) || String(b.id).localeCompare(String(a.id))).slice(0, 30);
     if (!rs.length) { $('events').replaceChildren(el('li', 'muted', 'No updates yet.')); return; }
     $('events').replaceChildren(...rs.map((r) => {
-      const li = el('li');
-      const tm = el('time', null, r.at ? hhmm(r.at) : '—'); tm.dateTime = r.at || ''; tm.title = r.at || '';
+      const li = el('li', r.mark ? 'markrow' : null);
+      const tm = el('time', null, r.at ? (r.mark ? hmsms(r.at) : hhmm(r.at)) : '—'); tm.dateTime = r.at || ''; tm.title = r.at || '';
       const body = el('div'); body.append(el('span', 'who', (r.who || '') + ' '), String(r.text ?? ''));
       const sh = r.shot && state.shots[r.shot] ? Object.assign({}, state.shots[r.shot], { id: r.shot }) : null;
       if (sh) body.append(thumb([sh], 0, r.text));
-      li.append(tm, body); flash(li, 'events', r.id);
+      li.append(tm, body); flash(li, r.mark ? 'marks' : 'events', r.id);
       return li;
     }));
   }
@@ -902,7 +924,7 @@
     drawJobs();
   });
 
-  const DRAW = { agents: [drawAgents, drawChatThreads, drawMachines], machines: [drawMachines], tasks: [drawTasks], events: [drawEvents], shots: [drawTasks, drawGallery, drawEvents], acks: [], summons: [], messages: [drawChat], jobs: [drawJobs, drawMachines] };
+  const DRAW = { agents: [drawAgents, drawChatThreads, drawMachines], machines: [drawMachines], tasks: [drawTasks], events: [drawEvents], shots: [drawTasks, drawGallery, drawEvents], acks: [], summons: [], messages: [drawChat], jobs: [drawJobs, drawMachines], marks: [drawEvents, drawChat] };
   function draw(c) {
     if (!state) return;
     (c ? DRAW[c] : Object.values(DRAW).flat()).forEach((f) => f());
@@ -1403,12 +1425,19 @@
     if (!state || !chatOpenFlag) return;
     if (curThread === DROP) { $('chat-title').textContent = 'Drop (only your devices)'; return drawDrops(); }
     $('chat-title').textContent = 'Chat: ' + threadLabel(curThread);
-    const list = msgRows().filter((m) => m.thread === curThread);
+    const list = msgRows().filter((m) => m.thread === curThread)
+      .concat(rows('marks').filter((k) => k.thread === curThread).map((k) => Object.assign(k, { mark: true })))
+      .sort((a, b) => String(a.at || '').localeCompare(String(b.at || '')) || String(a.id).localeCompare(String(b.id)));
     const box = $('msgs');
     const atEnd = box.scrollHeight - box.scrollTop - box.clientHeight < 40;
     const prevCount = +box.dataset.count || 0, fresh = box.dataset.thread !== curThread;
     if (!list.length) { box.replaceChildren(el('div', 'muted', 'No messages yet.')); }
     else box.replaceChildren(...list.map((m) => {
+      if (m.mark) {
+        const d = el('div', 'msg markrow'), meta = el('div', 'meta');
+        meta.append(el('b', null, 'Mark'), ' · ' + hmsms(m.at));
+        d.append(meta, el('div', 'body', markText(m))); return d;
+      }
       const d = el('div', 'msg' + (m.from === 'ian' ? ' mine' : ''));
       const meta = el('div', 'meta'); meta.append(el('b', null, m.from || '?'), ' · ' + hhmm(m.at));
       if ((m.readBy || []).length) meta.append(' · read by ' + m.readBy.join(', '));
@@ -1472,6 +1501,54 @@
     if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); $('compose').requestSubmit(); }
   });
   document.addEventListener('visibilitychange', scheduleMarkRead);
+
+  // ---- Mark: the server stamps the press itself (ms); the note box only decorates the stored row afterwards
+  let lastMarkId = '', markHide = null;
+  const markMachineGuess = () => {
+    const a = chatOpenFlag && state && state.agents[curThread];
+    const m = a && a.machine ? String(a.machine).toLowerCase() : '';
+    if (['rtx', 'dell', 'host'].includes(m)) return m;
+    try { return localStorage.getItem('mc-mark-machine') || ''; } catch (e) { return ''; }
+  };
+  const closeMarkBox = () => { $('markbox').hidden = true; clearTimeout(markHide); };
+  async function pressMark() {
+    const clientAt = Date.now(), machine = markMachineGuess();
+    const thread = chatOpenFlag && curThread !== DROP && curThread !== 'all' ? curThread : undefined;
+    const btn = $('mark-btn'); btn.classList.add('pressed');
+    try {
+      const r = await fetch('/api/marks', { method: 'POST', headers: csrf({ 'Content-Type': 'application/json' }), body: JSON.stringify({ client_at: clientAt, machine: machine || undefined, thread }) });
+      if (r.status === 401) return dropDevice();
+      if (!r.ok) throw new Error('HTTP ' + r.status);
+      const j = await r.json();
+      lastMarkId = j.id;
+      if (state && j.row) { state.marks[j.id] = j.row; lastChanged = ['marks', j.id]; draw('marks'); }
+      $('mark-when').textContent = 'Marked ' + hmsms(j.row.at) + ' (server time)';
+      $('mark-machine').value = machine; $('mark-note').value = '';
+      $('markbox').hidden = false; $('mark-note').focus();
+      clearTimeout(markHide); markHide = setTimeout(closeMarkBox, 20000);
+    } catch (e) { btn.textContent = 'Retry'; setTimeout(() => { btn.replaceChildren('Mark', Object.assign(el('span', 'kbd', 'M'), { ariaHidden: 'true' })); }, 2500); }
+    btn.classList.remove('pressed');
+  }
+  $('mark-btn').addEventListener('click', pressMark);
+  $('markbox').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const machine = $('mark-machine').value, note = $('mark-note').value.trim();
+    try { localStorage.setItem('mc-mark-machine', machine); } catch (err) { /* storage unavailable */ }
+    closeMarkBox();
+    if (!lastMarkId) return;
+    try {
+      const r = await fetch('/api/marks/update', { method: 'POST', headers: csrf({ 'Content-Type': 'application/json' }), body: JSON.stringify({ id: lastMarkId, note, machine }) });
+      if (r.ok) { const j = await r.json(); if (state && j.row) { state.marks[j.id] = j.row; draw('marks'); } }
+    } catch (err) { /* the mark itself is already stored */ }
+  });
+  $('mark-skip').addEventListener('click', closeMarkBox);
+  $('markbox').addEventListener('keydown', (e) => { if (e.key === 'Escape') closeMarkBox(); });
+  document.addEventListener('keydown', (e) => {
+    if ((e.key !== 'm' && e.key !== 'M') || e.ctrlKey || e.metaKey || e.altKey || e.repeat || e.isComposing) return;
+    const t = e.target, tag = t && t.tagName;
+    if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || (t && t.isContentEditable)) return;
+    e.preventDefault(); pressMark();
+  });
   (async () => {
     // A browser paired before cookies still holds its token in localStorage: trade it for the cookie once, then forget it.
     let old = ''; try { old = localStorage.getItem('mc-device') || ''; } catch (e) { /* storage unavailable */ }

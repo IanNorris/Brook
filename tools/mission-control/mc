@@ -15,6 +15,8 @@
   mc reply <thread> "text" [--as <agent-id>]   reply to Ian in that thread (= say <thread> --to ian)
   mc inbox <thread> [--since <id> | --unread] [--json]     mc read <thread>
   mc wait-msg <thread> [--timeout s] [--from ian]   block until a new message arrives (exit 1 on timeout)
+  mc marks [--machine M] [--since <iso|id>] [--json]   Ian's Mark presses (server timestamps, ms)
+  mc wait-mark [--machine M] [--timeout s] [--json]    block until Ian presses Mark (exit 1 on timeout / after 60 s of connection failure)
   mc job start <id> --kind copy|deploy|build|test|download|other --title "..." [--total N --unit bytes|files|steps|tests]
                     [--agent X --machine Y --task T]       live progress of a long operation (shown on the board)
   mc job update <id> [--done N] [--pct P] [--stage "..."] [--log "line"] [--total N] [--unit U]
@@ -71,7 +73,7 @@ def ssl_context():
             sys.exit(f"mc: cannot load the CA file {CA_FILE} ({e}); set MC_CAFILE")
     return _ctx
 FAIL_LIMIT = float(os.environ.get("MC_FAIL_LIMIT", "60"))  # seconds of consecutive failures before a wait gives up
-COLLECTIONS = ("agents", "machines", "tasks", "events", "shots", "acks", "summons", "messages", "jobs")
+COLLECTIONS = ("agents", "machines", "tasks", "events", "shots", "acks", "summons", "messages", "jobs", "marks")
 
 FIELDS = {
     "agent": ("agents", ["name", "machine", "goal", "task", "step", "status", "progress", "detail"]),
@@ -305,6 +307,100 @@ def wait_msg(thread, timeout, frm, since, as_json, me, poll=5.0):
                         if f is None:
                             break
                         if f.get("collection") == "messages" and f.get("type") == "put":
+                            break
+                except (OSError, ConnectionError):
+                    ws.close()
+                    ws = None
+                    time.sleep(min(backoff, max(0.05, step)))
+                    backoff = min(backoff * 2, 30.0)
+            else:
+                time.sleep(min(poll, max(0.05, step)))
+    finally:
+        if ws is not None:
+            ws.close()
+
+
+def fmt_mark(m):
+    return (f"[{m.get('id')}] {m.get('at', '')} mark by {m.get('device', '?')}" + (f" on {m['machine']}" if m.get("machine") else "")
+            + (f" (thread {m['thread']})" if m.get("thread") else "") + (f": {m['note']}" if m.get("note") else "")
+            + (f" [client {m['client_at']}]" if m.get("client_at") else ""))
+
+
+def print_marks(ms, as_json=False):
+    for m in ms:
+        print(json.dumps(m, sort_keys=True) if as_json else fmt_mark(m), flush=True)
+
+
+def fetch_marks(machine="", since=""):
+    rows = call("GET", "/api/marks")
+    out = [dict(r, id=i) for i, r in rows.items()]
+    if machine:
+        out = [m for m in out if str(m.get("machine", "")).lower() == machine.lower()]
+    if since:
+        if re.match(r"^k\d+$", since):
+            out = [m for m in out if m["id"] > since]
+        else:
+            out = [m for m in out if str(m.get("at", "")) > since]
+    out.sort(key=lambda m: (m.get("at", ""), m["id"]))
+    return out
+
+
+def wait_mark(machine, timeout, as_json, poll=5.0):
+    """Block until a mark newer than now arrives. Same shape as wait_msg: the WebSocket only wakes us,
+    every wake-up (and a 60 s timer) re-reads over HTTP; a sustained failure exits non-zero."""
+    fail = {"since": None, "why": ""}
+
+    def failing(why):
+        fail["since"] = fail["since"] or time.monotonic()
+        fail["why"] = str(why)
+        if time.monotonic() - fail["since"] >= FAIL_LIMIT:
+            sys.exit(f"mc: wait-mark: {URL} failing for {FAIL_LIMIT:g}s ({fail['why']}); restart this wait (check MC_URL, the token and the CA)")
+
+    def fresh(base):
+        try:
+            ms = fetch_marks(machine, since=base)
+        except SystemExit as e:
+            failing(e)
+            return None
+        fail["since"] = None
+        return ms
+
+    print(f"mc: listening on {URL} for marks" + (f" on {machine}" if machine else ""), file=sys.stderr, flush=True)
+    base = None
+    while base is None:
+        try:
+            every = call("GET", "/api/marks")
+            base = max(every) if every else ""
+        except SystemExit as e:
+            failing(e)
+            time.sleep(poll)
+    end = time.monotonic() + timeout if timeout else None
+    ws = None
+    backoff = 1.0
+    try:
+        while True:
+            left = None if end is None else end - time.monotonic()
+            if left is not None and left <= 0:
+                sys.exit(f"mc: no new mark within {timeout:g}s")
+            if ws is None:
+                try:
+                    ws = WsListener()
+                    backoff = 1.0
+                except (OSError, ConnectionError):
+                    ws = None
+            got = fresh(base)
+            if got:
+                print_marks(got[:1], as_json)
+                return
+            step = 60.0 if left is None else min(60.0, left)
+            if ws is not None:
+                wake = time.monotonic() + step
+                try:
+                    while True:
+                        f = ws.frame(wake - time.monotonic())
+                        if f is None:
+                            break
+                        if f.get("collection") == "marks" and f.get("type") == "put":
                             break
                 except (OSError, ConnectionError):
                     ws.close()
@@ -801,6 +897,16 @@ def main():
     wm.add_argument("--json", action="store_true")
     wm.add_argument("--interval", type=float, default=5, help=argparse.SUPPRESS)
 
+    mk = sub.add_parser("marks", help="list Ian's Mark presses (server timestamps)")
+    mk.add_argument("--machine", default="")
+    mk.add_argument("--since", default="", help="an ISO time or a mark id: only newer marks")
+    mk.add_argument("--json", action="store_true")
+    wk = sub.add_parser("wait-mark", help="block until Ian presses Mark")
+    wk.add_argument("--machine", default="")
+    wk.add_argument("--timeout", type=float, default=0, help="give up after this many seconds (exit 1); default: wait forever")
+    wk.add_argument("--json", action="store_true")
+    wk.add_argument("--interval", type=float, default=5, help=argparse.SUPPRESS)
+
     add_job_parser(sub)
 
     st = sub.add_parser("step", help="say what an agent is doing right now (cheap; never fails the caller)")
@@ -901,6 +1007,10 @@ def main():
         print(res["marked"])
     elif a.cmd == "wait-msg":
         wait_msg(a.thread, a.timeout, a.frm, a.since, a.json, who_am_i(a), a.interval)
+    elif a.cmd == "marks":
+        print_marks(fetch_marks(a.machine, a.since), a.json)
+    elif a.cmd == "wait-mark":
+        wait_mark(a.machine, a.timeout, a.json, a.interval)
     elif a.cmd == "pair":
         res = call("POST", "/api/pair/code", {})
         print(f"Pairing code: {res['code']}  (single use, valid until {res['expires']}, 10 minutes)")

@@ -726,6 +726,74 @@ class MissionControlTest(unittest.TestCase):
         self.assertEqual(p.returncode, 1)
         self.assertLess(time.monotonic() - t0, 6)
 
+    def test_marks_record_server_time_and_notes(self):
+        tok = self.pair("phone")
+        self.assertEqual(self.hstatus("POST", "/api/marks", {}, anon=True), 401)
+        self.assertEqual(self.hstatus("POST", "/api/marks", {}, bearer=self.token), 403)  # agents cannot press Mark
+        t0 = time.time()
+        m = self.hreq("POST", "/api/marks", {"client_at": int(t0 * 1000) - 5000, "machine": "RTX", "thread": "agent-1"}, device=tok)
+        t1 = time.time()
+        self.assertRegex(m["id"], r"^k\d{9}$")
+        row = m["row"]
+        self.assertRegex(row["at"], r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$")  # ms precision
+        self.assertTrue(t0 - 0.002 <= __import__("calendar").timegm(time.strptime(row["at"][:19], "%Y-%m-%dT%H:%M:%S")) + int(row["at"][20:23]) / 1000 <= t1 + 1)
+        self.assertEqual((row["device"], row["machine"], row["thread"]), ("phone", "rtx", "agent-1"))
+        self.assertRegex(row["client_at"], r"^\d{4}-.*Z$")
+        self.assertNotIn("note", row)
+        self.assertEqual(self.hstatus("POST", "/api/marks", {"note": "x" * 301}, device=tok), 400)
+        self.assertEqual(self.hstatus("POST", "/api/marks", {"machine": "bad id"}, device=tok), 400)
+        # the quick note box fills the row afterwards; only the same device may, and never the times
+        u = self.hreq("POST", "/api/marks/update", {"id": m["id"], "note": "  tearing\non scroll ", "machine": "dell", "at": "x"}, device=tok)
+        self.assertEqual((u["row"]["note"], u["row"]["machine"], u["row"]["at"]), ("tearing on scroll", "dell", row["at"]))
+        other = self.pair("tablet")
+        self.assertEqual(self.hstatus("POST", "/api/marks/update", {"id": m["id"], "note": "hax"}, device=other), 403)
+        self.assertEqual(self.hstatus("POST", "/api/marks/update", {"id": "k999999999"}, device=tok), 404)
+        self.assertIn(m["id"], self.req("GET", "/api/state")["marks"])
+
+    def test_marks_websocket_and_cap(self):
+        tok = self.pair()
+        ws = WsTestClient(self.port, self.token)
+        self.assertEqual(ws.recv()["type"], "state")
+        m = self.hreq("POST", "/api/marks", {"note": "now"}, device=tok)
+        ev = ws.recv()
+        self.assertEqual((ev["type"], ev["collection"], ev["id"], ev["row"]["note"]), ("put", "marks", m["id"], "now"))
+        ws.close()
+        rows = {f"k{i:09d}": {"at": f"2026-01-01T00:00:{i % 60:02d}.000Z", "device": "d"} for i in range(1, 1001)}
+        self.req("POST", "/api/import", {"marks": rows})
+        self.hreq("POST", "/api/marks", {}, device=tok)
+        self.assertEqual(len(self.req("GET", "/api/marks")), 1000)
+
+    def test_mc_marks_and_wait_mark(self):
+        tok = self.pair()
+        a = self.hreq("POST", "/api/marks", {"machine": "rtx", "note": "first"}, device=tok)
+        self.hreq("POST", "/api/marks", {"machine": "dell", "note": "second"}, device=tok)
+        out, _ = self.mc("marks", "--machine", "rtx").communicate(timeout=10)
+        self.assertIn("first", out)
+        self.assertNotIn("second", out)
+        out, _ = self.mc("marks", "--since", a["id"], "--json").communicate(timeout=10)
+        self.assertEqual([json.loads(l)["note"] for l in out.splitlines()], ["second"])
+        out, _ = self.mc("marks", "--since", "2999-01-01T00:00:00Z").communicate(timeout=10)
+        self.assertEqual(out.strip(), "")
+        p = self.mc("wait-mark", "--machine", "rtx", "--timeout", "15")
+        time.sleep(1.0)
+        self.assertIsNone(p.poll())  # existing marks do not release it
+        self.hreq("POST", "/api/marks", {"machine": "dell"}, device=tok)
+        time.sleep(0.5)
+        self.assertIsNone(p.poll())  # wrong machine
+        self.hreq("POST", "/api/marks", {"machine": "rtx", "note": "glitch"}, device=tok)
+        out, err = p.communicate(timeout=10)
+        self.assertEqual(p.returncode, 0, err)
+        self.assertIn("glitch", out)
+        p = self.mc("wait-mark", "--timeout", "1")
+        p.communicate(timeout=10)
+        self.assertEqual(p.returncode, 1)
+
+    def test_wait_mark_gives_up_after_sustained_failures(self):
+        env = dict(os.environ, MC_TOKEN=self.token, MC_FAIL_LIMIT="2", MC_URL="http://127.0.0.1:1")
+        p = subprocess.run([sys.executable, str(HERE / "mc"), "wait-mark", "--interval", "0.3"], env=env, capture_output=True, text=True, timeout=30)
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn("restart this wait", p.stderr)
+
     def test_mc_wait_msg_survives_server_restart(self):
         p = self.mc("wait-msg", "coordinator", "--timeout", "30", "--interval", "0.3")
         time.sleep(0.8)

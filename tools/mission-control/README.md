@@ -46,6 +46,8 @@ Row commands merge; `--replace` sends the whole row, `--unset f` drops a field,
 `http://127.0.0.1:9150`), `MC_TOKEN_FILE` or `MC_TOKEN`. All of `mc` (reads, `get`, `wait-msg` and its WebSocket) sends
 the Bearer token; `wait-msg` re-reads the token file on every reconnect.
 
+**Marks.** Paired devices press Mark (button or `M`) to POST `/api/marks`; the server stamps `at` (ms) and the row lands in the `marks` collection (last 1000). `mc marks [--machine M] [--since <iso|id>] [--json]`, `mc wait-mark [--machine M] [--timeout s]`.
+
 ## Jobs, steps and machine activity
 
 `jobs` collection: `kind` (copy|deploy|build|test|download|other), `title`, `agent`, `machine`, `task`, `stage`,
