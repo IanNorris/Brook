@@ -13,6 +13,9 @@ bool NvDispBar1PoolFits(uint64_t bar1);
 // D2: with /etc/nv-display = "1\n", bring head-0 flips up at desktop start and let the
 // compositor present into them (falls back to the GOP framebuffer on any failure).
 void NvDisplayDesktopStart();
+// True on an /etc/nv-disp-rm boot (RM-owned display, phase 0): the direct path stays off, the
+// desktop draws on the GOP framebuffer and there is no NV presenter for Glass.
+bool NvDispRmBoot();
 // The authenticated renderer must keep the PRIME producer idle through this
 // synchronous CE copy. A successful call may queue the flip for next vblank.
 // The caller serializes with compositor presentation/layout changes.

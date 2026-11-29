@@ -181,6 +181,9 @@ static int64_t NvRendererHandoff(uint64_t op, uint64_t arg)
         auto* marker = VfsOpen("/etc/nv-glass");
         if (!marker) return -ENODEV;
         VfsClose(marker);
+        // RM display boot: no NV presenter this boot. ENODEV is the renderer's permanent
+        // "unsupported" answer (desktop_renderer.c NV attach), so its supervisor falls back once.
+        if (NvDispRmBoot()) return -ENODEV;
         if (!NvGlassAvailable()) return -EAGAIN;
         uint64_t empty = 0;
         if (!__atomic_compare_exchange_n(&g_nvRendererOwner, &empty, owner, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)

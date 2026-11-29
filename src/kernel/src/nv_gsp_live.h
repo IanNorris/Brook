@@ -14,6 +14,9 @@ bool NvGspHandle(const char* command);
 void NvGspAutostart();
 // Headless boot: GSP-RM with a plain p4 (no keep-display, no CE present), on its own thread.
 void NvGspAutostartHeadless();
+// /etc/nv-disp-rm boot: GSP-RM keep-display p4 (BAR1 identity map, compositor scanout writes held
+// off across the boot) on its own thread; no CE present, no head fence (no direct heads).
+void NvGspAutostartDispRm();
 struct MappingBacking;
 namespace nvtelem { struct Sample; }
 #ifdef BROOK_NV_GSP

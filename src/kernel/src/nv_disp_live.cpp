@@ -141,6 +141,9 @@ alignas(DriverT) uint8_t g_driverStorage[sizeof(DriverT)];
 alignas(RunnerT) uint8_t g_runnerStorage[sizeof(RunnerT)];
 alignas(HeadT) uint8_t g_headStorage[sizeof(HeadT)];
 bool g_runnersBuilt=false;
+// /etc/nv-disp-rm boot (phase 0 of the RM-owned display, notes render/rm-display-design.md):
+// set once at desktop start, before any display register is touched; never cleared.
+bool g_dispRmBoot=false;
 void SnapOnFail(uint32_t o);
 void EnsureRunners(){
     if(g_runnersBuilt)return;
@@ -1262,6 +1265,7 @@ static bool NvGlassReadyLocked(uint32_t head){
               !__atomic_load_n(&g_head0Fence,__ATOMIC_ACQUIRE));
 }
 
+bool NvDispRmBoot(){return g_dispRmBoot;}
 bool NvGlassAvailable(){
     SpinLock* lock=NvAuxSharedLock();
     if(!SpinLockTryAcquire(lock))return false;
@@ -1564,6 +1568,10 @@ bool NvDispHandle(const char* command){
     if(strncmp(rest,"dump",4)==0&&(rest[4]==0||rest[4]==' ')){NvDispDump(rest+4);return true;}
     if(strncmp(rest,"underflow",9)==0&&(rest[9]==0||rest[9]==' ')){UnderflowVerb(rest+9);return true;}
     if(strcmp(rest,"imp")==0){ImpVerb();return true;}
+    // RM display boot: the direct path never touches the display; read-only verbs only.
+    if(g_dispRmBoot&&!(strncmp(rest,"status",6)==0||strcmp(rest,"snap")==0||strncmp(rest,"plan",4)==0||strcmp(rest,"head1 status")==0)){
+        DebugChannelSend("{\"nv_disp\":\"refused\",\"msg\":\"/etc/nv-disp-rm boot: the display belongs to GSP-RM (nv-disp rm ...)\"}\n");
+        return true;}
     SpinLock* lock=NvAuxSharedLock();
     SpinLockAcquire(lock);
     EnsureRunners();
@@ -1664,6 +1672,19 @@ void NvDisplayDesktopStart(){
     if(!MarkerSet("/etc/nv-display")){
 #if defined(BROOK_NV_GSP)
         NvGspAutostartHeadless();
+#endif
+        return;
+    }
+    // /etc/nv-disp-rm: no direct bring-up (no channel connect, modeset, presenter, supervisor or
+    // DP trainer). The firmware picture stays as found and the desktop stays on the GOP software
+    // path; GSP-RM boots keep-display (BAR1 identity map) without waiting for lit heads.
+    if(MarkerSet("/etc/nv-disp-rm")){
+        g_dispRmBoot=true;
+        KPrintf("nv-display: /etc/nv-disp-rm: direct bring-up skipped, firmware picture kept, desktop on the GOP framebuffer\n");
+#if defined(BROOK_NV_GSP)
+        NvGspAutostartDispRm();
+#else
+        KPrintf("nv-display: built without BROOK_NV_GSP; GSP-RM does not boot\n");
 #endif
         return;
     }

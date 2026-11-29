@@ -633,6 +633,13 @@ void DpIdleWorker(void*){
     // Marker autostart: wait for the root filesystem, read it once.
     for(int i=0;i<120&&!g_dpIdle.seconds;++i){
         if(auto* file=VfsOpen("/etc/dp-idle-seconds",VFS_O_STREAM)){
+            // /etc/nv-disp-rm ("1\n"): the RM display boot runs no register-AUX DPCD writes or retrains.
+            if(auto* rm=VfsOpen("/etc/nv-disp-rm",VFS_O_STREAM)){
+                VnodeStat rs{};uint64_t ro=0;char rt[2]{};
+                const bool on=!VfsStat(rm,&rs)&&!rs.isDir&&rs.size==2&&VfsRead(rm,rt,2,&ro)==2&&rt[0]=='1'&&rt[1]=='\n';
+                VfsRelease(rm);
+                if(on){KPrintf("dp-idle: /etc/nv-disp-rm boot; idle-off marker ignored\n");VfsRelease(file);break;}
+            }
             char data[40]{};uint64_t off=0;VnodeStat st{};
             if(!VfsStat(file,&st)&&!st.isDir&&st.size&&st.size<sizeof(data)&&VfsRead(file,data,st.size,&off)==int(st.size)){
                 const char* q=data;uint32_t secs=0,ch=3,sor=1,link=2;

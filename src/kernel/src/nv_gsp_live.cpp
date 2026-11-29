@@ -53,6 +53,7 @@
 #include "nv_gsp/nv_vram_layout.h"
 #include "nv_gsp/nak_m4_kernel.h"
 #include "nv_disp_live.h"
+#include "compositor.h"
 #include "desktop_capture_access.h"
 #include "stall_watch.h"
 #include "nv_drm.h"
@@ -1540,11 +1541,12 @@ void Trace(uint32_t from) {
 }  // namespace
 
 namespace {
-void AutostartRun(bool display);
+void AutostartRun(bool display, bool dispRm = false);
 void AutostartHeadlessThread(void*) {
     SchedulerSleepMs(10000);   // root filesystem, USB system and network first
     AutostartRun(false);
 }
+void AutostartDispRmThread(void*) { AutostartRun(false, true); }
 }  // namespace
 void NvGspAutostart() { AutostartRun(true); }
 // Headless boot (no GOP, BootTimingHeadless): GSP-RM still boots, with a plain p4 (no heads to
@@ -1553,6 +1555,10 @@ void NvGspAutostart() { AutostartRun(true); }
 void NvGspAutostartHeadless() {
     Process* t = KernelThreadCreate("nv_gsp_auto", AutostartHeadlessThread, nullptr, 3);
     if (t) SchedulerAddProcess(t); else KPrintf("nv-gsp: headless autostart thread failed\n");
+}
+void NvGspAutostartDispRm() {
+    Process* t = KernelThreadCreate("nv_gsp_auto", AutostartDispRmThread, nullptr, 3);
+    if (t) SchedulerAddProcess(t); else KPrintf("nv-gsp: RM display autostart thread failed\n");
 }
 namespace {
 // ---- RM async events outside RPCs (26 Nov): every 500 ms, when no verb runs and the nv-aux
@@ -1724,13 +1730,17 @@ void EventThreadStart() {
 
 namespace {
 void PerfHoldBoot();   // perf hold section below
-void AutostartRun(bool display) {
+// dispRm (/etc/nv-disp-rm boot): no direct heads (display stays false for the fence and CE
+// present), but P4 runs keep-display so BAR1 is identity-mapped and the GOP software path keeps
+// reaching VRAM. The compositor's scanout lock is held across P4 instead of the presenter's
+// nv-aux deferral: no CPU write reaches BAR1 while RM switches it to virtual mode.
+void AutostartRun(bool display, bool dispRm) {
     if (!MarkerSet("/etc/nv-gsp")) { g_autostart.status = "no /etc/nv-gsp"; return; }
     // 27 Nov display A/B split: nv-disp keeps driving the heads, but GSP-RM boots as if headless
     // (plain p4: no keep-display, no BAR1 identity map, no CE present, no head-0 fence).
     if (display && PathExists("/etc/nv-gsp-headless-p4")) { KPrintf("nv-gsp: autostart headless p4 with nv-disp running (/etc/nv-gsp-headless-p4)\n"); display = false; }
     if (PathExists("/etc/nv-gsp-no-autostart")) { g_autostart.status = "opted out"; KPrintf("nv-gsp: autostart off (/etc/nv-gsp-no-autostart)\n"); return; }
-    if (display) SchedulerSleepMs(3000);   // let the desktop settle after the head bring-up
+    if (display || dispRm) SchedulerSleepMs(3000);   // let the desktop settle after the head bring-up
     bool got = false;
     for (int i = 0; i < 100 && !(got = !__atomic_exchange_n(&g_busy, 1u, __ATOMIC_ACQUIRE)); ++i) SchedulerSleepMs(100);
     if (!got) { g_autostart.status = "busy (a verb held the GPU)"; return; }
@@ -1740,9 +1750,16 @@ void AutostartRun(bool display) {
     // Fence head-0 flips across the RM bring-up and CE present on (26 Nov: window 0 was re-armed
     // with a foreign ISO ctxdma 0xfb000000 while flips ran, and head 0 died with an exception).
     const NvHead0Arm before = display ? NvDispHead0Fence(true, "p4 start") : NvHead0Arm{};
-    P4(display);   // keep-display only when heads are lit
+    if (dispRm) CompositorLockScanoutForDisplayChange();
+    P4(display || dispRm);   // keep-display only when heads are lit (or the firmware's are kept)
+    if (dispRm) CompositorUnlockScanoutForDisplayChange();
     g_autostart.p4_us = NowUs() - t0;
-    if (!display) g_autostart.status = g_rmRunning ? "rm (headless)" : "p4 failed (no RM)";
+    if (dispRm) {
+        g_autostart.status = !g_rmRunning ? "p4 failed (no RM)" : g_bar1Mapped ? "rm (RM display boot, BAR1 identity)"
+                                                                               : "rm (RM display boot), BAR1 NOT mapped";
+        if (g_rmRunning && !g_bar1Mapped)
+            KPrintf("nv-gsp: RM display boot without the BAR1 identity map: GOP framebuffer writes no longer reach VRAM\n");
+    } else if (!display) g_autostart.status = g_rmRunning ? "rm (headless)" : "p4 failed (no RM)";
     else if (g_rmRunning && g_bar1Mapped && PathExists("/etc/nv-gsp-no-ce-present")) {
         g_autostart.status = "rm up, CE present off (/etc/nv-gsp-no-ce-present)";   // 27 Nov display A/B split
     } else if (g_rmRunning && g_bar1Mapped) {

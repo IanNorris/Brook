@@ -93,6 +93,8 @@ ETC_ALLOWED = {*MARKERS, 'i219-attach', 'i219-reset', 'i219-poll', 'hardware-pay
                'nv-perf-hold',
                # opt-in display usage-bounds trial (head-1 window MAX_PIXELS_FETCHED_PER_LINE, MIN_FRAME_IDLE)
                'nv-disp-usage-bounds',
+               # phase-0 RM-owned display boot: no direct bring-up, firmware picture kept, `nv-disp rm` verbs
+               'nv-disp-rm',
                # the retained /etc/hosts seed container runtimes bind (make_initrd.sh)
                'hosts',
                # trial: Glass waits this many ms after its render fence before presenting
@@ -443,7 +445,7 @@ def desktop_payload(args, initrd):
     # RTX DP sink idle-off: 5 min, AUX ch 3 / SOR1 link B (the GOP's lit head on this desktop).
     if getattr(args, 'nv_dp_link_watch', False):
         fat_write(initrd, 'ETC/nv-dp-link-watch', b'1\n')
-    else:
+    elif not getattr(args, 'nv_disp_rm', False):  # the RM display boot runs no DP trainer
         fat_write(initrd, 'ETC/dp-idle-seconds', b'300 3 1 2\n')
     if getattr(args, 'nv_dp_reconnect', False):
         fat_write(initrd, 'ETC/nv-dp-reconnect', b'1\n')
@@ -499,6 +501,8 @@ def desktop_payload(args, initrd):
         fat_write(initrd, 'ETC/nv-display', b'1\n')
         if getattr(args, 'nv_disp_usage_bounds', False):  # trial: realistic window usage bounds at the head-1 modeset
             fat_write(initrd, 'ETC/nv-disp-usage-bounds', b'1\n')
+        if getattr(args, 'nv_disp_rm', False):  # phase 0: firmware picture kept, GSP-RM up, `nv-disp rm` spike verbs
+            fat_write(initrd, 'ETC/nv-disp-rm', b'1\n')
     if args.tcp_markers:  # experimental windowed TCP sender (upload throughput)
         for name in TCP_MARKERS:
             fat_write(initrd, f'ETC/{name}', b'1\n')
@@ -704,6 +708,9 @@ def build(args):
         raise SystemExit('Initrd DP link watch must match the trial setting and run without dp-idle')
     if ('nv-dp-reconnect' in etc) != getattr(args, 'nv_dp_reconnect', False):
         raise SystemExit('Initrd DP reconnect marker differs from the requested trial setting')
+    disp_rm = getattr(args, 'nv_disp_rm', False)
+    if ('nv-disp-rm' in etc) != disp_rm or (disp_rm and 'dp-idle-seconds' in etc):
+        raise SystemExit('Initrd RM display marker must match the setting and run without dp-idle')
     drivers = subprocess.check_output(['mdir', '-b', '-i', str(initrd), '::/DRIVERS'], text=True).split()
     if sorted(d.rsplit('/', 1)[-1].lower() for d in drivers) != sorted(f'{d}.mod' for d in DRIVERS):
         raise SystemExit(f'Unexpected initrd drivers: {drivers}')
@@ -870,6 +877,9 @@ def parse_args(argv=None):
     p.add_argument('--nv-disp-usage-bounds', action='store_true',
                    help='with --nv-display: /etc/nv-disp-usage-bounds (trial: head-1 window usage bounds at the '
                         'active width and HEAD_SET_MIN_FRAME_IDLE, as NVIDIA modeset programs them)')
+    p.add_argument('--nv-disp-rm', action='store_true',
+                   help='with --nv-display --nv-gsp: /etc/nv-disp-rm (phase 0 of the RM-owned display: no direct '
+                        'bring-up, the firmware picture stays, GSP-RM boots keep-display, `nv-disp rm` spike verbs)')
     p.add_argument('--panic-ingest-url-file', type=Path,
                    default=Path('/data/Programming/Brook/shared/dell/panic-ingest-url'),
                    help='file holding the panic scanner URL for the panic QR (same as the Dell build); '
@@ -973,6 +983,13 @@ def parse_args(argv=None):
         p.error('--nv-perf-hold-max-min requires --nv-perf-hold and 1 to 240 minutes')
     if args.nv_disp_usage_bounds and not args.nv_display:
         p.error('--nv-disp-usage-bounds requires --nv-display')
+    if args.nv_disp_rm:
+        if not (args.nv_display and args.nv_gsp and args.session == 'desktop'):
+            p.error('--nv-disp-rm requires --nv-display --nv-gsp --session desktop')
+        if (args.nv_gsp_no_autostart or args.nv_gsp_headless_p4 or args.nv_gsp_no_bar1_identity
+                or args.nv_dp_link_watch or args.nv_disp_usage_bounds):
+            p.error('--nv-disp-rm needs GSP autostart with the BAR1 identity map and no direct-path trials '
+                    '(link watch, DP reconnect, usage bounds)')
     if args.nv_glass_modifiers and not args.nv_glass_source:
         p.error('--nv-glass-modifiers requires --nv-glass-source')
     if args.nv_glass_vram_source and not args.nv_glass_source:
