@@ -2448,7 +2448,12 @@ void PerfHoldThread(void*) {
         SchedulerSleepMs(1000);
         if (!g_perfFeed.On()) continue;
         if (!g_rmRunning || !g_rm || g_finiDone || !g_gr.up) continue;   // the scrubber scope's subdevice, as PerfVerb
-        if (__atomic_exchange_n(&g_busy, 1u, __ATOMIC_ACQUIRE)) { ++g_perfHoldRun.skipped; continue; }   // a verb is talking to RM
+        // A verb or another 1 Hz RM poller (the telemetry sampler wakes on the same second) is
+        // talking to RM: wait a little rather than lose the tick, or the two could stay in step
+        // and one of them never run.
+        bool mine = false;
+        for (int tries = 0; tries < 10 && !(mine = !__atomic_exchange_n(&g_busy, 1u, __ATOMIC_ACQUIRE)); ++tries) SchedulerSleepMs(20);
+        if (!mine) { ++g_perfHoldRun.skipped; continue; }
         if (g_perfFeed.On()) {
             const uint64_t now = NowUs() / 1000;
             nvperfhold::Tick t = g_perfFeed.Take();
