@@ -2,7 +2,12 @@
 // RTX 2080 display step 3: the gated live path for nv_disp_runner.h.
 // `bridge hardware nv-disp plan|preflight|noop|flip|continue|abort|status`.
 // Boot-time presentation and link observation are gated by their image markers.
-// Bridge tests and the pre-reset quiesce hook also use this path. BAR0 registers and the BAR1 VRAM
+// Bridge tests and the pre-reset quiesce hook also use this path.
+//   bridge hardware nv-disp dump <head> [front|slot <n>] [rows <y0> <y1>] <path>
+//       read-only: rows [y0,y1) (default all) of the head's front (default) or given slot,
+//       copied through BAR1 in ~1 ms nv-aux holds, to <path> as a header line + raw XRGB8888
+//       rows (nv_vram_dump.h); one JSON status (bytes, FNV-1a, timings, torn).
+// BAR0 registers and the BAR1 VRAM
 // pages named by the plan are mapped uncached on demand; the run holds the
 // nv-aux lock (serialised with nv-aux and dp-idle) and busy-waits on the TSC.
 #include "nv_disp_live.h"
@@ -16,6 +21,7 @@
 #include "nv_glass_layout.h"
 #include "nv_drm.h"
 #include "nv_layer.h"
+#include "nv_vram_dump.h"
 #if defined(BROOK_NV_GSP)
 #include "nv_gsp_live.h"
 #endif
@@ -1360,12 +1366,118 @@ bool NvDispBar1PoolFits(uint64_t bar1) {
                                config.surf[0].vram, config.instVram, g_backend.bar1Size);
 }
 
+namespace {
+// `nv-disp dump <head> [front|slot <n>] [rows <y0> <y1>] <path>`: read-only copy of a scanout
+// slot through its BAR1 alias (nv_vram_dump.h has the file format). BAR1 reads are uncached
+// PCIe round trips (~1 ms per 3840-pixel row), so the copy runs in nv-aux holds of about
+// 1 ms with kDumpGapMs between them; a present that meets a hold returns busy and is redone
+// by the next loop, as with any nv-aux holder. Nothing is written to the GPU or the slot.
+constexpr uint64_t kDumpHoldNs=1000000;
+constexpr uint32_t kDumpGapMs=1;
+struct DumpSig{bool ok=false;const uint32_t* px=nullptr;uint64_t vram=0;uint32_t width=0,height=0,pitchPx=0;
+    uint32_t written=0;uint64_t glass=0;bool ceTarget=false;};
+// nv-aux lock held, runners built.
+DumpSig DumpSigLocked(uint32_t head,uint32_t slot){
+    const auto& p=g_presenter[head];DumpSig s{};
+    s.ok=p.active&&g_driver.Live(head)&&slot<p.nbuf&&slot<3&&p.px[slot];
+    if(!s.ok)return s;
+    s.px=p.px[slot];s.vram=p.vram[slot];s.width=p.width;s.height=p.height;s.pitchPx=p.pitchPx;
+    s.written=p.slotWriteFrame[slot];s.glass=p.glassEpoch[slot];
+    s.ceTarget=head==0&&p.ceInflight&&p.ceBb==int8_t(slot);
+    return s;
+}
+void DumpRefuse(const char* why){
+    char b[320];nvdump::Json j(b,sizeof(b),"nv_disp","dump");j.kb("ok",false);j.ks("error",why);j.End();DebugChannelSend(b);
+}
+// Writes `header` then `data` to a new or truncated file; 0 or a negative VFS error.
+int DumpWriteFile(const char* path,const void* header,uint64_t headerBytes,const void* data,uint64_t bytes){
+    int error=0;
+    Vnode* file=VfsOpenModeChecked(path,VFS_O_WRITE|VFS_O_CREATE|VFS_O_TRUNC,0644,&error);
+    if(!file)return error?error:-2;
+    uint64_t offset=0;
+    auto put=[&](const void* src,uint64_t n){
+        const auto* b=static_cast<const uint8_t*>(src);
+        while(n){const uint64_t piece=n<(1u<<20)?n:(1u<<20);
+            const int w=VfsWrite(file,b,piece,&offset);
+            if(w<=0)return w?w:-5;
+            b+=w;n-=uint64_t(w);}
+        return 0;
+    };
+    int r=put(header,headerBytes);
+    if(!r)r=put(data,bytes);
+    VfsClose(file);
+    return r;
+}
+void NvDispDump(const char* args){
+    nvdump::ScanoutArgs a{};
+    if(const char* e=nvdump::ParseScanoutArgs(args,&a)){DumpRefuse(e);return;}
+    const uint64_t t0=PresentNowNs();
+    SpinLock* lock=NvAuxSharedLock();
+    // First hold: resolve the slot and its geometry (the buffer is allocated unlocked).
+    SpinLockAcquire(lock);
+    if(!g_runnersBuilt||!g_presenter[a.head].active||!g_driver.Live(a.head)){SpinLockRelease(lock);DumpRefuse("presenter not live on this head");return;}
+    if(a.front){const int8_t front=g_driver.f[a.head].front;a.slot=front>=0?uint32_t(front):~0u;}
+    const DumpSig sig=DumpSigLocked(a.head,a.slot);
+    SpinLockRelease(lock);
+    if(!sig.ok){DumpRefuse(a.front?"no front slot":"slot out of range or not mapped");return;}
+    nvdump::ScanoutHeader h{};
+    if(const char* e=nvdump::ResolveRows(a,sig.height,&h.y0,&h.y1)){DumpRefuse(e);return;}
+    h.head=a.head;h.slot=a.slot;h.vram=sig.vram;h.width=sig.width;h.height=sig.height;h.pitch=sig.pitchPx*4;
+    const uint64_t bytes=h.DataBytes(),pages=(bytes+4095)/4096;
+    const VirtualAddress va=VmmAllocPages(pages,VMM_WRITABLE|VMM_NO_EXEC,MemTag::KernelData,KernelPid);
+    if(!va){DumpRefuse("cannot allocate the copy buffer");return;}
+    uint32_t* buf=reinterpret_cast<uint32_t*>(va.raw());
+    // Copy in bounded holds. The slot must keep its mapping and geometry; a write to it
+    // between or during holds (CPU, Glass or CE present) marks the copy torn.
+    uint32_t y=h.y0,chunks=0;uint64_t holdMaxNs=0,copyNs=0;bool frontMoved=false;const char* lost=nullptr;
+    while(y<h.y1){
+        if(chunks)SchedulerSleepMs(kDumpGapMs);
+        SpinLockAcquire(lock);
+        const uint64_t c0=PresentNowNs();
+        const DumpSig now=DumpSigLocked(a.head,a.slot);
+        if(!now.ok||now.px!=sig.px||now.vram!=sig.vram||now.width!=sig.width||now.height!=sig.height||now.pitchPx!=sig.pitchPx){
+            SpinLockRelease(lock);lost="the slot was unmapped or reconfigured during the copy";break;}
+        const auto& f=g_driver.f[a.head];
+        if(!chunks){h.ns=c0;h.front=f.front;h.armed=f.armed;h.retired=f.retired;}
+        if(f.front!=int8_t(a.slot))frontMoved=true;
+        if(now.written!=sig.written||now.glass!=sig.glass||now.ceTarget)h.torn=true;
+        do{nvdump::PackRows(buf+uint64_t(y-h.y0)*h.width,sig.px,sig.pitchPx,h.width,y,y+1);++y;}
+        while(y<h.y1&&PresentNowNs()-c0<kDumpHoldNs);
+        if(DumpSigLocked(a.head,a.slot).ceTarget)h.torn=true;   // a CE copy kicked into it is still landing
+        const uint64_t d=PresentNowNs()-c0;
+        SpinLockRelease(lock);
+        copyNs+=d;if(d>holdMaxNs)holdMaxNs=d;++chunks;
+    }
+    if(lost){VmmFreePages(va,pages);DumpRefuse(lost);return;}
+    const uint64_t c1=PresentNowNs();
+    const uint64_t hash=nvdump::Fnv1a(buf,bytes);
+    char header[nvdump::kHeaderMax];
+    const uint32_t headerBytes=nvdump::FormatHeader(header,sizeof(header),h);
+    const int w=headerBytes?DumpWriteFile(a.path,header,headerBytes,buf,bytes):-75;
+    VmmFreePages(va,pages);
+    const uint64_t t1=PresentNowNs();
+    char b[1024];nvdump::Json j(b,sizeof(b),"nv_disp","dump");
+    j.kb("ok",w==0);
+    if(w){j.ks("error","cannot write the file");j.ki("vfs_error",w);}
+    j.ks("path",a.path);j.kd("head",h.head);j.kd("slot",h.slot);j.kh("vram",h.vram);
+    j.kd("width",h.width);j.kd("height",h.height);j.kd("pitch",h.pitch);j.kd("y0",h.y0);j.kd("y1",h.y1);
+    j.ks("format","XRGB8888");j.kd("ns",h.ns);j.ki("front",h.front);j.ki("armed",h.armed);j.ki("retired",h.retired);
+    j.kb("torn",h.torn);j.kb("front_moved",frontMoved);
+    j.kd("bytes",bytes);j.kd("header_bytes",headerBytes);j.kd("file_bytes",w?0:bytes+headerBytes);j.kh("fnv1a64",hash);
+    j.kd("chunks",chunks);j.kd("hold_max_us",holdMaxNs/1000);j.kd("copy_us",copyNs/1000);
+    j.kd("hash_write_us",(t1-c1)/1000);j.kd("total_us",(t1-t0)/1000);j.End();
+    DebugChannelSend(b);
+}
+} // namespace
+
 bool NvDispHandle(const char* command){
     static const char prefix[]="bridge hardware nv-disp";
     const uint32_t n=sizeof(prefix)-1;
     if(strncmp(command,prefix,n)!=0||(command[n]&&command[n]!=' '))return false;
     const char* rest=command+n;while(*rest==' ')++rest;
     if(strcmp(rest,"link-watch")==0){DpWatchStatus();return true;}
+    // Read-only and self-locking: before the lazy Configure below.
+    if(strncmp(rest,"dump",4)==0&&(rest[4]==0||rest[4]==' ')){NvDispDump(rest+4);return true;}
     SpinLock* lock=NvAuxSharedLock();
     SpinLockAcquire(lock);
     EnsureRunners();

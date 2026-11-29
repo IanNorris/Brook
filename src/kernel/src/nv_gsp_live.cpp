@@ -21,6 +21,9 @@
 //   bridge hardware nv-gsp perf sample [rm on|rm off|status]   the 1 Hz sampler behind
 //                                    /proc/brook_gpu (its RM part is off by default)
 //   bridge hardware nv-gsp perf levels <level> <domain-hex>   opt-in PERF_GET_LEVEL_INFO_V2 probe
+//   bridge hardware nv-gsp vram dump <offset> <bytes> <path>   read-only: VRAM bytes through
+//                                    PRAMIN (4-byte aligned, <= 64 MiB, inside VRAM) in ~1 ms
+//                                    nv-aux holds, raw to <path>; JSON: bytes, FNV-1a, timings
 // With GSP-RM up, a pre-reset quiesce hook runs the RM fini (UNLOADING_GUEST_DRIVER,
 // FWSEC-SB, booter_unload) before nv-disp's quiesce and the FLR, so WPR2 is cleared.
 //
@@ -55,6 +58,7 @@
 #include "nv_gpu_telemetry.h"
 #include "nv_vram_recycle.h"
 #include "nv_vram_heap.h"
+#include "nv_vram_dump.h"
 #include "memory/mapping_ranges.h"
 #include "memory/mapping_transaction.h"
 #include "memory/mapping_fault.h"
@@ -3623,6 +3627,76 @@ bool NvGspFlushVisibleVram() {
     return true;
 }
 
+namespace {
+// `vram dump <offset> <bytes> <path>`: read-only. PRAMIN reads (one UC BAR0 round trip per
+// word) under nv-aux in holds of about 1 ms, the window restored before each release, then
+// the chunk goes to the file unlocked. Only the window base register is written (save/restore).
+constexpr uint64_t kVramHoldUs = 1000;
+constexpr uint32_t kVramStageBytes = 256u << 10, kVramGapMs = 1;
+void VramDumpVerb(const char* args) {
+    auto refuse = [](const char* why) {
+        char b[320]; nvdump::Json j(b, sizeof(b), "nv_gsp", "vram dump"); j.kb("ok", false); j.ks("error", why); j.End(); DebugChannelSend(b);
+    };
+    nvdump::VramArgs a{};
+    if (const char* e = nvdump::ParseVramArgs(args, &a)) { refuse(e); return; }
+    if (!g_bus.bar0) { Gpu g{}; if (FindGpu(g)) g_bus.bar0 = g.bar0; }
+    const ChipOps* c = g_bus.bar0 ? ChipForBoot0(g_bus.rd32(0)) : nullptr;
+    if (!c) { refuse("no supported NVIDIA GPU"); return; }
+    const bool fromStatic = g_staticValid && g_static.fb_length;
+    const uint64_t vramBytes = fromStatic ? g_static.fb_length : FbSizeFromReg(g_bus.rd32(c->reg_fb_size));
+    if (const char* e = nvdump::CheckVramRange(a.offset, a.bytes, vramBytes)) { refuse(e); return; }
+    const VirtualAddress va = VmmAllocPages(kVramStageBytes / 4096, VMM_WRITABLE | VMM_NO_EXEC, MemTag::KernelData, KernelPid);
+    if (!va) { refuse("cannot allocate the staging buffer"); return; }
+    uint32_t* stage = reinterpret_cast<uint32_t*>(va.raw());
+    int error = 0;
+    Vnode* file = VfsOpenModeChecked(a.path, VFS_O_WRITE | VFS_O_CREATE | VFS_O_TRUNC, 0644, &error);
+    if (!file) { VmmFreePages(va, kVramStageBytes / 4096); refuse("cannot open the file"); return; }
+    const uint64_t t0 = NowUs();
+    uint64_t done = 0, fileOff = 0, holdMaxUs = 0, readUs = 0, writeUs = 0; uint32_t chunks = 0; int w = 0;
+    nvdump::Fnv1a64 hash;
+    SpinLock* lock = NvAuxSharedLock();
+    while (done < a.bytes && !w) {
+        if (chunks) SchedulerSleepMs(kVramGapMs);
+        const uint64_t want = a.bytes - done < kVramStageBytes ? a.bytes - done : kVramStageBytes;
+        uint32_t words = 0;
+        SpinLockAcquire(lock);
+        const uint64_t h0 = NowUs();
+        {
+            g_bus.praminOperation = "vram dump";
+            Pramin<Bar0Bus> pr(g_bus, *c);
+            while (uint64_t(words) * 4 < want) {
+                stage[words] = pr.rd32(a.offset + done + uint64_t(words) * 4); ++words;
+                if (!(words & 255) && NowUs() - h0 >= kVramHoldUs) break;
+            }
+            pr.Restore();
+            g_bus.praminOperation = nullptr;
+        }
+        const uint64_t hold = NowUs() - h0;
+        SpinLockRelease(lock);
+        readUs += hold; if (hold > holdMaxUs) holdMaxUs = hold; ++chunks;
+        const uint64_t got = uint64_t(words) * 4;
+        hash.Add(stage, got);
+        const uint64_t w0 = NowUs();
+        for (uint64_t put = 0; put < got && !w;) {
+            const int n = VfsWrite(file, reinterpret_cast<uint8_t*>(stage) + put, got - put, &fileOff);
+            if (n <= 0) w = n ? n : -5; else put += uint64_t(n);
+        }
+        writeUs += NowUs() - w0;
+        if (!w) done += got;
+    }
+    VfsClose(file);
+    VmmFreePages(va, kVramStageBytes / 4096);
+    char b[768]; nvdump::Json j(b, sizeof(b), "nv_gsp", "vram dump");
+    j.kb("ok", w == 0);
+    if (w) { j.ks("error", "cannot write the file"); j.ki("vfs_error", w); }
+    j.ks("path", a.path); j.kh("offset", a.offset); j.kd("requested", a.bytes); j.kd("bytes", done);
+    j.kh("vram_bytes", vramBytes); j.ks("vram_size_from", fromStatic ? "gsp static info" : "fb size register");
+    j.kh("fnv1a64", hash.h); j.kd("chunks", chunks); j.kd("hold_max_us", holdMaxUs); j.kd("read_us", readUs);
+    j.kd("write_us", writeUs); j.kd("total_us", NowUs() - t0); j.End();
+    DebugChannelSend(b);
+}
+}  // namespace
+
 bool NvGspHandle(const char* command) {
     constexpr char prefix[] = "bridge hardware nv-gsp ";
     if (strncmp(command, prefix, sizeof(prefix) - 1)) return false;
@@ -3648,6 +3722,7 @@ bool NvGspHandle(const char* command) {
     else if (!strcmp(verb, "gpu stats")) NvdGpuStatsVerb("");
     else if (!strcmp(verb, "gpu waits")) NvdGpuWaitsVerb();
     else if (!strncmp(verb, "gpu stats ", 10)) NvdGpuStatsVerb(verb + 10);
+    else if (!strncmp(verb, "vram dump", 9) && (!verb[9] || verb[9] == ' ')) VramDumpVerb(verb + 9);
     else if (!strcmp(verb, "vm heap")) NvdHeapStats(0);
     else if (!strncmp(verb, "vm heap ", 8)) {
         uint32_t offset = 0;
