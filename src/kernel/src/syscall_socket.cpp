@@ -547,21 +547,27 @@ int64_t sys_recvfrom(uint64_t fdVal, uint64_t bufVal, uint64_t lenVal,
     // For TCP sockets, use SockRecv (stream receive)
     if (brook::SockIsStream(sockIdx))
     {
+        // MSG_PEEK must leave the bytes queued: Chromium's idle-socket check,
+        // OpenSSL and NSPR peek reused connections, and a consuming peek
+        // silently drops bytes from the stream (corrupt WebSocket frames).
         const bool nonblock = (flagsVal & 0x40) || brook::SockIsNonblock(sockIdx);
-        return ReceiveTcpToUser(sockIdx, bufVal, lenVal, nonblock);
+        return ReceiveTcpToUser(sockIdx, bufVal, lenVal, nonblock, flagsVal);
     }
 
     // UDP path: payload and source address are staged in kernel memory.
+    // MSG_PEEK leaves the datagram queued; MSG_TRUNC returns its real size.
     if (srcVal && !addrLenVal) return -EFAULT;
     SockAddrIn source {};
-    const int64_t ret = ReceiveUdpToUser(sockIdx, bufVal, lenVal, &source);
+    uint32_t fullLength = 0;
+    const int64_t ret = ReceiveUdpToUser(sockIdx, bufVal, lenVal, &source,
+                                         (flagsVal & MsgPeek) != 0, &fullLength);
     if (ret == -EFAULT || ret == -ENOMEM) return ret;
     if (ret < 0) return -EAGAIN;
     if (srcVal) {
         if (int64_t error = CopySockAddrToUser(srcVal, addrLenVal, &source, sizeof(source)))
             return error;
     }
-    return ret;
+    return (flagsVal & MsgTrunc) ? static_cast<int64_t>(fullLength) : ret;
 }
 
 int64_t sys_setsockopt(uint64_t fdVal, uint64_t levelVal, uint64_t optionVal,
@@ -1628,43 +1634,27 @@ int64_t sys_recvmsg(uint64_t fdVal, uint64_t msgVal, uint64_t flagsVal,
     if(brook::SockIsStream(sockIdx)) {
         // TCP has no datagram header. Stage one stream read, then scatter it
         // outside the socket lock; user faults must never hold that lock.
-        if(flagsVal&~(0x40ULL|0x4000ULL|0x40000000ULL))return -95;
+        // MSG_PEEK, MSG_TRUNC and MSG_WAITALL follow tcp_recvmsg; see
+        // ReceiveTcpToUserVector.
+        if(flagsVal&~(MsgPeek|MsgTrunc|MsgWaitAll|0x40ULL|0x4000ULL|0x40000000ULL))return -95;
         struct Allocations {
             void* vectors=nullptr;
-            void* bytes=nullptr;
-            ~Allocations(){kfree(bytes);kfree(vectors);}
+            ~Allocations(){kfree(vectors);}
         } allocated;
-        const uint64_t vectorBytes=msg->msg_iovlen*sizeof(*msg->msg_iov);
+        static_assert(sizeof(*msg->msg_iov)==sizeof(iovec));
+        const uint64_t vectorBytes=msg->msg_iovlen*sizeof(iovec);
         if(vectorBytes) {
             allocated.vectors=kmalloc(static_cast<uint32_t>(vectorBytes));
             if(!allocated.vectors)return -ENOMEM;
             if(!CopyFromUser(allocated.vectors,reinterpret_cast<uint64_t>(msg->msg_iov),vectorBytes))return -EFAULT;
         }
-        auto vectors=static_cast<decltype(msg->msg_iov)>(allocated.vectors);
+        auto vectors=static_cast<const iovec*>(allocated.vectors);
         uint64_t capacity=0;
         for(uint64_t i=0;i<msg->msg_iovlen;++i)
             if(__builtin_add_overflow(capacity,vectors[i].iov_len,&capacity) || capacity>0x7fffffffffffffffULL)return -EINVAL;
-        const uint32_t count=static_cast<uint32_t>(capacity<65536?capacity:65536);
-        uint32_t remaining=count;
-        for(uint64_t i=0;i<msg->msg_iovlen && remaining;++i) {
-            const uint32_t bytes=static_cast<uint32_t>(vectors[i].iov_len<remaining?vectors[i].iov_len:remaining);
-            if(bytes && !UserBufferWritable(reinterpret_cast<uint64_t>(vectors[i].iov_base),bytes))return -EFAULT;
-            remaining-=bytes;
-        }
-        int result=0;
-        if(count) {
-            allocated.bytes=kmalloc(count);if(!allocated.bytes)return -ENOMEM;
-            const bool nonblock=dontwait || brook::SockIsNonblock(sockIdx);
-            result=brook::SockRecv(sockIdx,allocated.bytes,count,nonblock);
-            if(result<0)return result;
-            uint32_t copied=0;
-            for(uint64_t i=0;i<msg->msg_iovlen && copied<static_cast<uint32_t>(result);++i) {
-                const uint32_t left=static_cast<uint32_t>(result)-copied;
-                const uint32_t bytes=static_cast<uint32_t>(vectors[i].iov_len<left?vectors[i].iov_len:left);
-                if(bytes && !CopyToUser(reinterpret_cast<uint64_t>(vectors[i].iov_base),static_cast<uint8_t*>(allocated.bytes)+copied,bytes))return -EFAULT;
-                copied+=bytes;
-            }
-        }
+        const bool nonblock=dontwait || brook::SockIsNonblock(sockIdx);
+        const int64_t result=ReceiveTcpToUserVector(sockIdx,vectors,msg->msg_iovlen,nonblock,flagsVal);
+        if(result<0)return result;
         msg->msg_flags=0;msg->msg_controllen=0;msg->msg_namelen=0;
         if(!CopyToUser(msgVal,msg,sizeof(*msg)))return -EFAULT;
         return result;
@@ -1677,7 +1667,9 @@ int64_t sys_recvmsg(uint64_t fdVal, uint64_t msgVal, uint64_t flagsVal,
     const uint32_t len = static_cast<uint32_t>(first.iov_len < 65536 ? first.iov_len : 65536);
 
     brook::SockAddrIn srcAddr {};
-    const int64_t ret = ReceiveUdpToUser(sockIdx, first.iov_base, len, &srcAddr);
+    uint32_t fullLength = 0;
+    const int64_t ret = ReceiveUdpToUser(sockIdx, first.iov_base, len, &srcAddr,
+                                         (flagsVal & MsgPeek) != 0, &fullLength);
     if (ret == -EFAULT || ret == -ENOMEM) return ret;
     if (ret < 0) return -EAGAIN;
 
@@ -1686,10 +1678,11 @@ int64_t sys_recvmsg(uint64_t fdVal, uint64_t msgVal, uint64_t flagsVal,
         msg->msg_namelen = sizeof(brook::SockAddrIn);
     }
 
-    msg->msg_flags = 0;
+    // MSG_TRUNC in msg_flags reports a datagram longer than the buffer.
+    msg->msg_flags = fullLength > static_cast<uint64_t>(ret) ? 0x20 : 0;
     msg->msg_controllen = 0;
     if(!CopyToUser(msgVal,msg,sizeof(*msg)))return -EFAULT;
-    return ret;
+    return (flagsVal & MsgTrunc) ? static_cast<int64_t>(fullLength) : ret;
 }
 
 int64_t sys_sendmmsg(uint64_t fdVal, uint64_t msgvecVal, uint64_t vlenVal,

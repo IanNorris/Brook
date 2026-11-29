@@ -77,6 +77,7 @@ std::atomic<int> updateAckSlot{-1};
 std::atomic<bool> pauseAllocation{false}, allocating{false}, releaseAllocation{false};
 std::atomic<uint64_t> ticks{1};
 thread_local brook::Process* currentProcess = nullptr;
+std::atomic<unsigned> tcpSegmentsSent{0};
 struct TestWorker {brook::Process* process=nullptr;brook::KernelThreadFn fn=nullptr;void* arg=nullptr;bool scheduled=false;};
 TestWorker testWorkers[16]{};bool failWorkerCreate=false;
 std::atomic<bool> pauseWorkerCreate{false},workerCreating{false},releaseWorkerCreate{false};
@@ -220,6 +221,7 @@ int SocketLifetimeTestTransmit(uint32_t src, uint32_t dst, uint8_t proto,
     }
     assert(proto == IP_PROTO_TCP);
     const auto* tcp = static_cast<const TcpHeader*>(data);
+    ++tcpSegmentsSent;
     if (tcp->flags & TCP_FIN) { ++sentFins; lastFinSequence=ntohl(tcp->seqNum); }
     if ((tcp->flags & TCP_PSH) && len>sizeof(TcpHeader)) {
         if(verifyQueuePayload){
@@ -2195,6 +2197,80 @@ int main() {
         assert(SockSetReceiveBuffer(i,0)==0 && SockGetReceiveBuffer(i)==int(Socket::RX_MIN));
     }
     SockClose(i);
+    // MSG_PEEK copies without consuming and without touching flow control:
+    // no window-update ACK, no growth accounting, readiness unchanged. A
+    // consuming peek lost two thirds of a body read as {peek, peek, recv}.
+    i=create();setupTcp(i);
+    {
+        auto& s=g_sockets[i];
+        std::vector<uint8_t> stream(s.rxLimit);
+        for(size_t n=0;n<stream.size();++n)stream[n]=static_cast<uint8_t>(n*7+n/251);
+        s.rxTail=s.rxHead=s.rxCapacity-300; // the ring wraps inside the stream
+        TcpEnqueueData(s,stream.data(),static_cast<uint32_t>(stream.size()));
+        s.tcpRcvNxt+=static_cast<uint32_t>(stream.size());
+        const uint32_t queued=s.rxCount,tail=s.rxTail,drained=s.tcpRxDrained;
+        const uint64_t generation=s.pollGeneration;
+        const unsigned sent=tcpSegmentsSent.load();
+        uint8_t one=0;
+        assert(SockRecvFlags(i,&one,1,SOCK_RECV_PEEK)==1 && one==stream[0]);
+        std::vector<uint8_t> out(8192);
+        for(int pass=0;pass<2;++pass){
+            assert(SockRecvFlags(i,out.data(),4096,SOCK_RECV_PEEK|SOCK_RECV_DONTWAIT)==4096);
+            assert(!memcmp(out.data(),stream.data(),4096));
+        }
+        assert(SockRecvFlags(i,out.data(),4096,SOCK_RECV_PEEK,5000)==4096 && !memcmp(out.data(),stream.data()+5000,4096));
+        assert(SockRecvFlags(i,out.data(),4096,SOCK_RECV_PEEK,queued-10)==10 && !memcmp(out.data(),stream.data()+queued-10,10));
+        assert(SockRecvFlags(i,out.data(),4096,SOCK_RECV_PEEK|SOCK_RECV_DONTWAIT,queued)==-11);
+        assert(SockRecvFlags(i,nullptr,4096,SOCK_RECV_PEEK)==4096); // MSG_PEEK|MSG_TRUNC
+        // Window full: a waiting MSG_WAITALL peek cannot get more, so it
+        // returns at once (no block, which would advance the fixture clock).
+        assert(TcpReceiveFree(s)==0);
+        {auto* peeker=new Process{};peeker->refCount=1;peeker->pid=192;int result=0;const uint64_t before=ticks.load();
+         std::thread t([&]{currentProcess=peeker;result=SockRecvFlags(i,out.data(),8192,SOCK_RECV_PEEK|SOCK_RECV_WAITALL,queued-100);currentProcess=nullptr;});
+         t.join();assert(result==100 && ticks.load()==before && !memcmp(out.data(),stream.data()+queued-100,100));delete peeker;}
+        assert(s.rxCount==queued && s.rxTail==tail && s.tcpRxDrained==drained && s.pollGeneration==generation);
+        assert(tcpSegmentsSent.load()==sent && SockPollReady(i,true,false));
+        // {peek, peek, recv} delivers the exact stream; consuming reads (only)
+        // reopen the constrained window.
+        std::vector<uint8_t> got;
+        for(;;){
+            uint8_t a[1000],b[1000],c[1000];
+            const int pa=SockRecvFlags(i,a,sizeof(a),SOCK_RECV_PEEK|SOCK_RECV_DONTWAIT);
+            if(pa==-11)break;
+            const int pb=SockRecvFlags(i,b,sizeof(b),SOCK_RECV_PEEK|SOCK_RECV_DONTWAIT);
+            const int pc=SockRecv(i,c,sizeof(c),true);
+            assert(pa>0 && pa==pb && pb==pc && !memcmp(a,b,pa) && !memcmp(a,c,pa));
+            got.insert(got.end(),c,c+pc);
+        }
+        assert(got==stream && s.rxCount==0 && tcpSegmentsSent.load()>sent);
+        assert(!SockPollReady(i,true,false));
+        // TCP MSG_TRUNC discards: the next read starts after the skipped bytes.
+        const uint8_t more[]={1,2,3,4,5,6};
+        TcpEnqueueData(s,more,sizeof(more));s.tcpRcvNxt+=sizeof(more);
+        assert(SockRecvFlags(i,nullptr,3,SOCK_RECV_DISCARD)==3);
+        assert(SockRecv(i,&one,1,true)==1 && one==4);
+        // MSG_PEEK|MSG_WAITALL waits, but returns what is queued on a signal,
+        // the receive deadline or EOF; an empty peek then reports EOF.
+        auto* reader=new Process{};reader->refCount=1;reader->pid=191;
+        int deadlineResult=0,signalResult=0,emptySignal=0;
+        std::thread waiting([&]{
+            currentProcess=reader;
+            deadlineResult=SockRecvFlags(i,out.data(),100,SOCK_RECV_PEEK|SOCK_RECV_WAITALL);
+            __atomic_store_n(&reader->sigPending,1,__ATOMIC_RELEASE);
+            signalResult=SockRecvFlags(i,out.data(),100,SOCK_RECV_PEEK|SOCK_RECV_WAITALL);
+            uint8_t sink[8];SockRecv(i,sink,sizeof(sink),true);
+            emptySignal=SockRecvFlags(i,out.data(),100,SOCK_RECV_PEEK|SOCK_RECV_WAITALL);
+            __atomic_store_n(&reader->sigPending,0,__ATOMIC_RELEASE);
+            currentProcess=nullptr;
+        });
+        waiting.join();
+        assert(deadlineResult==2 && signalResult==2 && out[0]==5 && out[1]==6 && emptySignal==-4);
+        TcpEnqueueData(s,more,sizeof(more));s.tcpRcvNxt+=sizeof(more);s.tcpFinRecv=true;
+        assert(SockRecvFlags(i,out.data(),100,SOCK_RECV_PEEK|SOCK_RECV_WAITALL)==6);
+        assert(SockRecv(i,out.data(),100,true)==6 && SockRecvFlags(i,out.data(),100,SOCK_RECV_PEEK)==0);
+        delete reader;
+    }
+    SockClose(i);
     {
         const int u=create(SOCK_DGRAM);
         auto& s=g_sockets[u];
@@ -2217,6 +2293,23 @@ int main() {
             assert(bytes[0]==static_cast<uint8_t>(n));
         }
         assert(SockRecvFrom(u,bytes,sizeof(bytes),nullptr)==-11);
+        SockClose(u);
+    }
+    // UDP MSG_PEEK returns the head datagram without dequeuing it, and the
+    // real length is reported for MSG_TRUNC.
+    {
+        const int u=create(SOCK_DGRAM);bindPort(u,5354);
+        const uint8_t first[]="hello world",second[]="2nd";
+        SockDeliverUdp(2,53,1,5354,first,11);SockDeliverUdp(2,53,1,5354,second,3);
+        uint8_t out[16]{};uint32_t full=0;SockAddrIn from{};
+        for(int pass=0;pass<2;++pass){
+            assert(SockRecvFrom(u,out,4,&from,true,&full)==4 && full==11 && !memcmp(out,"hell",4) && from.sin_port==htons(53));
+        }
+        assert(SockRecvFrom(u,out,sizeof(out),nullptr,true,&full)==11 && full==11);
+        assert(SockRecvFrom(u,out,2,nullptr,false,&full)==2 && full==11);
+        assert(SockRecvFrom(u,out,sizeof(out),nullptr,true,&full)==3 && full==3 && !memcmp(out,"2nd",3));
+        assert(SockRecvFrom(u,out,sizeof(out),nullptr,false,&full)==3);
+        assert(SockRecvFrom(u,out,sizeof(out),nullptr,true,&full)==-11);
         SockClose(u);
     }
     // An application that stops reading costs one counter per datagram, and

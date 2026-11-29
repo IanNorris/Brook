@@ -271,6 +271,18 @@ inline uint32_t TcpConsumeReceived(Socket& s, void* dst, uint32_t len)
     return copyLen;
 }
 
+// MSG_PEEK: copy up to len readable bytes that start offset bytes past the
+// read pointer, leaving the ring, the window and the reassembly state as they
+// were. dst may be null (MSG_PEEK|MSG_TRUNC counts without copying).
+inline uint32_t TcpPeekReceived(const Socket& s, void* dst, uint32_t len, uint32_t offset = 0)
+{
+    if (offset >= s.rxCount) return 0;
+    const uint32_t available = s.rxCount - offset;
+    const uint32_t copyLen = available < len ? available : len;
+    SockRingRead(s, (s.rxTail + offset) & (s.rxCapacity - 1), dst, copyLen);
+    return copyLen;
+}
+
 // Rebase readable and future bytes to the new tail without changing the
 // sequence numbers represented by their ring offsets. fresh must be zeroed
 // and at least as large as the current capacity. Returns the old storage.

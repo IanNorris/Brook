@@ -453,8 +453,10 @@ int SockBind(int sockIdx, const SockAddrIn* addr, SocketBindActor actor = {});
 int  SockConnect(int sockIdx, const SockAddrIn* addr);
 int  SockSendTo(int sockIdx, const void* buf, uint32_t len,
                 const SockAddrIn* dest);
+// One datagram, or -11 when none is queued. peek leaves it queued (MSG_PEEK);
+// fullLength receives its real size, which may exceed len (MSG_TRUNC).
 int  SockRecvFrom(int sockIdx, void* buf, uint32_t len,
-                  SockAddrIn* src);
+                  SockAddrIn* src, bool peek = false, uint32_t* fullLength = nullptr);
 // Sleepable process context only; must not be called from an IRQ handler.
 // SockSend accepts a trusted kernel buffer; SockSendUser stages user memory.
 int  SockSend(int sockIdx, const void* buf, uint32_t len);
@@ -471,6 +473,18 @@ int  SockSendUserVector(int sockIdx, const TcpSendVector* vectors, unsigned coun
 // spinlock; syscall callers stage bytes here and fault-aware copy to userspace
 // only after return.
 int  SockRecv(int sockIdx, void* buf, uint32_t len, bool dontwait = false);
+// Flag-aware stream receive (one Linux tcp_recvmsg step).
+//   SOCK_RECV_PEEK: copy from offset bytes past the read pointer and leave the
+//     queue, the advertised window and ACK state untouched.
+//   SOCK_RECV_WAITALL (with PEEK): wait until offset+len bytes are queued, or
+//     EOF, reset, a signal, the receive deadline or a full window (no more
+//     bytes can arrive), then peek what is queued.
+//   SOCK_RECV_DISCARD: consume without copying (TCP MSG_TRUNC); buf may be null.
+// buf may also be null with PEEK (MSG_PEEK|MSG_TRUNC only counts).
+enum : uint32_t {
+    SOCK_RECV_DONTWAIT = 1, SOCK_RECV_PEEK = 2, SOCK_RECV_DISCARD = 4, SOCK_RECV_WAITALL = 8,
+};
+int  SockRecvFlags(int sockIdx, void* buf, uint32_t len, uint32_t flags, uint32_t offset = 0);
 bool SockIsStream(int sockIdx);  // returns true for SOCK_STREAM (TCP)
 int  SockSetReceiveBuffer(int sockIdx, int32_t requested);
 int  SockGetReceiveBuffer(int sockIdx);

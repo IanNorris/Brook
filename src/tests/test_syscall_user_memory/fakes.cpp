@@ -268,14 +268,16 @@ uint32_t SmpGetCpuCount() { return 4; }
 int SockListen(int,int,SocketBindActor) { return -1; }
 int SockSetReuse(int,SocketReuse,bool) { return 0; }
 int SockGetReuse(int,SocketReuse) { return 0; }
-int SockRecvFrom(int,void* buffer,uint32_t length,SockAddrIn* source) {
+int SockRecvFrom(int,void* buffer,uint32_t length,SockAddrIn* source,bool peek,uint32_t* fullLength) {
     if(!g_net.datagramReady)return -EAGAIN;
-    ++g_net.receives;g_net.datagramReady=false;
+    ++g_net.receives;if(!peek)g_net.datagramReady=false;
+    if(fullLength)*fullLength=g_net.datagramLength;
     const uint32_t n=g_net.datagramLength<length?g_net.datagramLength:length;
     __builtin_memcpy(buffer,g_net.datagram,n);if(source)*source=g_net.source;
     return static_cast<int>(n);
 }
 int SockRecv(int,void*,uint32_t,bool) { return -EAGAIN; }
+int SockRecvFlags(int,void*,uint32_t,uint32_t,uint32_t) { return -EAGAIN; }
 void SockGetLocal(int,uint32_t* ip,uint16_t* port) { *ip=g_net.localIp;*port=g_net.localPort; }
 void SockGetRemote(int,uint32_t* ip,uint16_t* port) { *ip=g_net.remoteIp;*port=g_net.remotePort; }
 int SockAccept(int,SockAddrIn* address,bool*) {

@@ -2894,7 +2894,7 @@ int SockGetReceiveBuffer(int sockIdx)
 }
 
 int SockRecvFrom(int sockIdx, void* buf, uint32_t len,
-                 SockAddrIn* src)
+                 SockAddrIn* src, bool peek, uint32_t* fullLength)
 {
     if (sockIdx < 0 || sockIdx >= static_cast<int>(MAX_SOCKETS)) return -1;
     if (!g_sockUsed[sockIdx]) return -1;
@@ -2944,9 +2944,12 @@ int SockRecvFrom(int sockIdx, void* buf, uint32_t len,
     const uint32_t dataTail = (s.rxTail + sizeof(header)) & (s.rxCapacity - 1);
     const uint32_t copyLen = dgLen < len ? dgLen : len;
     SockRingRead(s, dataTail, buf, copyLen);
-    s.rxTail = (dataTail + dgLen) & (s.rxCapacity - 1); // skips any truncated remainder
-    s.rxCount = count - (sizeof(header) + dgLen);
+    if (!peek) { // MSG_PEEK leaves the whole datagram at the head of the queue
+        s.rxTail = (dataTail + dgLen) & (s.rxCapacity - 1); // skips any truncated remainder
+        s.rxCount = count - (sizeof(header) + dgLen);
+    }
     SpinLockRelease(&s.lock);
+    if (fullLength) *fullLength = dgLen;
 
     if (src) {
         src->sin_family = AF_INET;
@@ -4684,6 +4687,11 @@ static uint32_t TcpReceiveGrowthLocked(Socket& s, uint32_t read, uint64_t now)
 
 int SockRecv(int sockIdx, void* buf, uint32_t len, bool dontwait)
 {
+    return SockRecvFlags(sockIdx, buf, len, dontwait ? SOCK_RECV_DONTWAIT : 0);
+}
+
+int SockRecvFlags(int sockIdx, void* buf, uint32_t len, uint32_t flags, uint32_t offset)
+{
     if (sockIdx < 0 || sockIdx >= static_cast<int>(MAX_SOCKETS)) return -1;
     if (!g_sockUsed[sockIdx]) return -1;
 
@@ -4691,20 +4699,32 @@ int SockRecv(int sockIdx, void* buf, uint32_t len, bool dontwait)
     if (s.type != SOCK_STREAM) return -95;
     if (!len) return 0;
 
+    const bool dontwait = (flags & SOCK_RECV_DONTWAIT) != 0;
+    const bool peek = (flags & SOCK_RECV_PEEK) != 0;
+    const bool peekAll = peek && (flags & SOCK_RECV_WAITALL) && !dontwait;
+    if (!peek) offset = 0;
+
     // Test readiness, install the waiter and consume under the same lock.
     // Competing readers can drain a prior readiness indication; keep waiting
     // against the original deadline instead of manufacturing an early timeout.
     Process* self=SchedulerCurrentProcess();
     const uint64_t hardDeadline=ApicTickCount()+30000;
+    bool settle = false; // MSG_PEEK|MSG_WAITALL: stop waiting, peek what is queued
     for (;;) {
         SpinLockAcquire(&s.lock);
-        if (s.rxCount) break; // retain the lock through the ring copy below
-        const int error=s.tcpRstRecv?-104:
-            (s.tcpFinRecv || s.tcpState==TcpState::Closed)?0:
-            (dontwait || !self)?-11:ApicTickCount()>=hardDeadline?-110:1;
-        if(error!=1) {
-            SpinLockRelease(&s.lock);
-            return error;
+        const uint32_t queued = s.rxCount > offset ? s.rxCount - offset : 0;
+        const bool final = s.tcpRstRecv || s.tcpFinRecv || s.tcpState == TcpState::Closed;
+        // retain the lock through the ring copy below
+        if (queued && (!peekAll || settle || queued >= len || final || !self ||
+                       TcpReceiveFree(s) == 0 || ApicTickCount() >= hardDeadline)) break;
+        if (!queued) {
+            const int error=s.tcpRstRecv?-104:
+                (s.tcpFinRecv || s.tcpState==TcpState::Closed)?0:
+                (dontwait || !self)?-11:ApicTickCount()>=hardDeadline?-110:1;
+            if(error!=1) {
+                SpinLockRelease(&s.lock);
+                return error;
+            }
         }
         SetSocketWaiterLocked(s, self);
         self->wakeupTick=ApicTickCount()+100;
@@ -4712,14 +4732,28 @@ int SockRecv(int sockIdx, void* buf, uint32_t len, bool dontwait)
         SchedulerBlock(self);
         SpinLockAcquire(&s.lock);
         if(s.pollWaiter==self)SetSocketWaiterLocked(s, nullptr);
+        const bool partial = peekAll && s.rxCount > offset;
         SpinLockRelease(&s.lock);
-        if(self->sigPending & ~self->sigMask)return -4;
+        if(self->sigPending & ~self->sigMask) {
+            // Linux returns the bytes a waiting MSG_WAITALL peek already has.
+            if (!partial) return -4;
+            settle = true;
+        }
+    }
+
+    // A peek copies from the ring and changes nothing else: no consumption,
+    // no window growth accounting and no window-update ACK.
+    if (peek) {
+        const uint32_t copyLen = TcpPeekReceived(s, buf, len, offset);
+        SpinLockRelease(&s.lock);
+        return static_cast<int>(copyLen);
     }
 
     // Stream read — no framing, just read bytes from the resident kernel ring.
     // Capture free space BEFORE consuming, to decide whether window was constrained.
+    // SOCK_RECV_DISCARD passes a null destination: the ring skips the bytes.
     uint32_t freeBefore = TcpReceiveFree(s);
-    const uint32_t copyLen = TcpConsumeReceived(s, buf, len);
+    const uint32_t copyLen = TcpConsumeReceived(s, (flags & SOCK_RECV_DISCARD) ? nullptr : buf, len);
     uint32_t freeAfter = TcpReceiveFree(s);
     const uint32_t growth = TcpReceiveGrowthLocked(s, copyLen, ApicTickCount());
     TcpState stateSnap = s.tcpState;

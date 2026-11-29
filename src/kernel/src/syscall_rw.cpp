@@ -470,29 +470,109 @@ int64_t sys_write(uint64_t fd, uint64_t bufAddr, uint64_t count,
 // a userspace pointer: even a previously validated writable page may need CoW
 // or be remapped before that copy, and fault resolution can sleep on mapping
 // mutexes. Stage resident kernel bytes, then copy out after the socket unlocks.
-int64_t ReceiveTcpToUser(int sockIdx, uint64_t address, uint64_t count, bool dontwait)
+int64_t ReceiveTcpToUser(int sockIdx, uint64_t address, uint64_t count, bool dontwait, uint64_t msgFlags)
 {
-    if (!count) return 0;
-    const uint32_t size = static_cast<uint32_t>(count < 65536 ? count : 65536);
-    if (!UserBufferWritable(address, size)) return -EFAULT;
-    KernelOperationGuard operation(ProcessCurrent());
-    auto* staged = static_cast<uint8_t*>(kmalloc(size));
-    if (!staged) return -ENOMEM;
-    int result = brook::SockRecv(sockIdx, staged, size, dontwait);
-    if (result > 0 && !CopyToUser(address, staged, static_cast<uint32_t>(result)))
-        result = -EFAULT;
-    kfree(staged);
-    return result;
+    const iovec vector{address, count};
+    return ReceiveTcpToUserVector(sockIdx, &vector, 1, dontwait, msgFlags);
 }
 
-int64_t ReceiveUdpToUser(int sockIdx, uint64_t address, uint64_t count, SockAddrIn* source)
+namespace {
+// Walks a user iovec snapshot; pieces of at most one stage at a time.
+struct UserVectorCursor {
+    const iovec* vectors;
+    uint64_t count, index = 0, offset = 0;
+    template <typename F> bool Visit(uint64_t bytes, F&& piece) const {
+        uint64_t i = index, at = offset, done = 0;
+        while (done < bytes && i < count) {
+            uint64_t part = vectors[i].iov_len - at;
+            if (part > bytes - done) part = bytes - done;
+            if (part && !piece(vectors[i].iov_base + at, done, part)) return false;
+            done += part; at += part;
+            if (at == vectors[i].iov_len) { ++i; at = 0; }
+        }
+        return true;
+    }
+    void Advance(uint64_t bytes) {
+        while (bytes && index < count) {
+            const uint64_t part = vectors[index].iov_len - offset < bytes ? vectors[index].iov_len - offset : bytes;
+            bytes -= part; offset += part;
+            if (offset == vectors[index].iov_len) { ++index; offset = 0; }
+        }
+        while (index < count && !vectors[index].iov_len) ++index;
+    }
+};
+}
+
+// One Linux tcp_recvmsg call over a user iovec snapshot. The ring copy holds
+// the socket spinlock, so bytes are staged in kernel memory (at most 64 KiB
+// per step) and copied out after each step. MSG_PEEK leaves the bytes queued
+// and the window untouched; MSG_TRUNC discards (or, with MSG_PEEK, only
+// counts) without copying; MSG_WAITALL keeps receiving until the request is
+// full, EOF, an error or a signal. Bytes already received win over a later
+// error, as on Linux.
+int64_t ReceiveTcpToUserVector(int sockIdx, const iovec* vectors, uint64_t vectorCount,
+                               bool dontwait, uint64_t msgFlags)
+{
+    uint64_t total = 0;
+    for (uint64_t i = 0; i < vectorCount; ++i) {
+        if (vectors[i].iov_len > VnodeWriteLimit - total) { total = VnodeWriteLimit; break; }
+        total += vectors[i].iov_len;
+    }
+    if (!total) return 0;
+    const bool peek = (msgFlags & MsgPeek) != 0;
+    const bool noCopy = (msgFlags & MsgTrunc) != 0;
+    const bool waitAll = (msgFlags & MsgWaitAll) && !dontwait;
+    static constexpr uint64_t StageBytes = 65536;
+    const uint32_t stageSize = static_cast<uint32_t>(total < StageBytes ? total : StageBytes);
+    UserVectorCursor cursor{vectors, vectorCount};
+    cursor.Advance(0);
+    auto writable = [&](uint64_t bytes) {
+        return cursor.Visit(bytes, [](uint64_t address, uint64_t, uint64_t part) {
+            return UserBufferWritable(address, part);
+        });
+    };
+    if (!noCopy && !writable(stageSize)) return -EFAULT;
+    KernelOperationGuard operation(ProcessCurrent());
+    uint8_t* staged = nullptr;
+    if (!noCopy) {
+        staged = static_cast<uint8_t*>(kmalloc(stageSize));
+        if (!staged) return -ENOMEM;
+    }
+    uint64_t done = 0;
+    int64_t result = 0;
+    for (;;) {
+        const uint32_t size = static_cast<uint32_t>(total - done < StageBytes ? total - done : StageBytes);
+        if (done && !noCopy && !writable(size)) break;
+        // After the first step only MSG_WAITALL may block for more bytes.
+        uint32_t flags = (dontwait || (done && !waitAll)) ? SOCK_RECV_DONTWAIT : 0;
+        if (peek) flags |= SOCK_RECV_PEEK | (waitAll ? SOCK_RECV_WAITALL : 0);
+        else if (noCopy) flags |= SOCK_RECV_DISCARD;
+        const int got = brook::SockRecvFlags(sockIdx, staged, size, flags,
+                                             peek ? static_cast<uint32_t>(done) : 0);
+        if (got <= 0) { result = got; break; }
+        if (staged && !cursor.Visit(static_cast<uint64_t>(got), [&](uint64_t address, uint64_t at, uint64_t part) {
+                return CopyToUser(address, staged + at, part);
+            })) { result = -EFAULT; break; }
+        cursor.Advance(static_cast<uint64_t>(got));
+        done += static_cast<uint64_t>(got);
+        if (done >= total) break;
+        // A short peek already waited as long as it should; a short plain
+        // step means the queue is empty and only MSG_WAITALL waits for more.
+        if (static_cast<uint32_t>(got) < size && (peek || !waitAll)) break;
+    }
+    kfree(staged);
+    return done ? static_cast<int64_t>(done) : result;
+}
+
+int64_t ReceiveUdpToUser(int sockIdx, uint64_t address, uint64_t count, SockAddrIn* source,
+                         bool peek, uint32_t* fullLength)
 {
     // A UDP datagram is at most 64 KiB; longer reads cannot receive more.
     const uint32_t size = static_cast<uint32_t>(count < 65536 ? count : 65536);
     if (size && !UserBufferWritable(address, size)) return -EFAULT;
     auto* staged = static_cast<uint8_t*>(kmalloc(size ? size : 1));
     if (!staged) return -ENOMEM;
-    int result = SockRecvFrom(sockIdx, staged, size, source);
+    int result = SockRecvFrom(sockIdx, staged, size, source, peek, fullLength);
     if (result > 0 && !CopyToUser(address, staged, static_cast<uint32_t>(result)))
         result = -EFAULT;
     kfree(staged);
@@ -1227,6 +1307,20 @@ int64_t sys_readv(uint64_t fd, uint64_t iovAddr, uint64_t iovcnt,
         return PipeVectorIo(proc,entry.get(),fd,iovAddr,iovcnt,false);
     if(entry->type==FdType::UnixSocket && static_cast<UnixSocketData*>(entry->handle)->socketType==5)
         return UnixRecordVectorIo(entry.get(),iovAddr,iovcnt,false);
+    // A TCP readv is one receive across the vector: it must not block for a
+    // later iovec once earlier ones hold bytes.
+    if(entry->type==FdType::Socket && entry->handle && FdOpenForReading(entry.get())) {
+        const int sockIdx=static_cast<int>(reinterpret_cast<uintptr_t>(entry->handle))-1;
+        if(brook::SockIsStream(sockIdx)) {
+            iovec* vectors=static_cast<iovec*>(kmalloc(iovcnt?iovcnt*sizeof(iovec):1));
+            if(!vectors)return -ENOMEM;
+            int64_t result=-EFAULT;
+            if(!iovcnt || CopyFromUser(vectors,iovAddr,iovcnt*sizeof(iovec)))
+                result=ReceiveTcpToUserVector(sockIdx,vectors,iovcnt,brook::SockIsNonblock(sockIdx),0);
+            kfree(vectors);
+            return result;
+        }
+    }
     int64_t total = 0;
     for (uint64_t i = 0; i < iovcnt; ++i)
     {

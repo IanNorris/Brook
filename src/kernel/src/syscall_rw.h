@@ -17,18 +17,29 @@ inline bool FdOpenForReading(const FdEntry* fde) { return (FdStatus(fde) & 3) !=
 // narrowing a 64-bit request (which can wrap to zero or a negative result).
 static constexpr uint64_t VnodeWriteLimit = 0x7ffff000ULL;
 
-struct SockAddrIn;
-int64_t ReceiveTcpToUser(int sockIdx, uint64_t address, uint64_t count, bool dontwait);
-// One UDP datagram, staged in kernel memory and copied out. Returns the
-// SockRecvFrom result (-EAGAIN when the queue is empty) or -EFAULT.
-int64_t ReceiveUdpToUser(int sockIdx, uint64_t address, uint64_t count, SockAddrIn* source);
-// Linux sockaddr output: copy min(*addrLen, actual) bytes, then store actual.
-int64_t CopySockAddrToUser(uint64_t address, uint64_t addrLen, const void* value, uint32_t actual);
-
 struct iovec {
     uint64_t iov_base;
     uint64_t iov_len;
 };
+
+// Linux recv flags honoured by the TCP and UDP receive helpers.
+static constexpr uint64_t MsgPeek = 0x2, MsgTrunc = 0x20, MsgWaitAll = 0x100;
+
+struct SockAddrIn;
+// TCP receive with Linux MSG_PEEK / MSG_TRUNC / MSG_WAITALL semantics.
+// dontwait covers MSG_DONTWAIT and O_NONBLOCK.
+int64_t ReceiveTcpToUser(int sockIdx, uint64_t address, uint64_t count, bool dontwait,
+                         uint64_t msgFlags = 0);
+// The same over a kernel snapshot of a user iovec array (recvmsg, readv).
+int64_t ReceiveTcpToUserVector(int sockIdx, const iovec* vectors, uint64_t vectorCount,
+                               bool dontwait, uint64_t msgFlags);
+// One UDP datagram, staged in kernel memory and copied out. Returns the
+// SockRecvFrom result (-EAGAIN when the queue is empty) or -EFAULT. peek
+// leaves it queued; fullLength receives its untruncated size.
+int64_t ReceiveUdpToUser(int sockIdx, uint64_t address, uint64_t count, SockAddrIn* source,
+                         bool peek = false, uint32_t* fullLength = nullptr);
+// Linux sockaddr output: copy min(*addrLen, actual) bytes, then store actual.
+int64_t CopySockAddrToUser(uint64_t address, uint64_t addrLen, const void* value, uint32_t actual);
 
 // One sequenced-packet operation spans the whole vector. Snapshot the vector
 // and fault/copy user pages outside the transport spinlock before publication.
