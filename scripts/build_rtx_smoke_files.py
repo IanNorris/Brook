@@ -88,7 +88,9 @@ ETC_ALLOWED = {*MARKERS, 'i219-attach', 'i219-reset', 'i219-poll', 'hardware-pay
                'xwayland-input-trace',
                'waylandd-nv-no-layer', 'waylandd-nv-glass-source', 'waylandd-nv-vram-source', 'waylandd-nv-modifiers', 'nv-drm-tiled-bo', 'nv-glass', 'nv-glass-priority', 'lock-watch',
                # opt-in nv-drm per-channel EXEC timing and occupancy (`nv-gsp gpu stats`)
-               'nv-drm-gpu-stats'}
+               'nv-drm-gpu-stats',
+               # the retained /etc/hosts seed container runtimes bind (make_initrd.sh)
+               'hosts'}
 # --tcp-markers: the experimental windowed TCP sender (docs/tcp-sender-pipeline-plan.md), the
 # set scripts/test_guard_repair_handoff_qemu.py exercises. The default sender is stop-and-wait
 # (one MSS per RTT: ~1.2 Mbit/s upload at a 10 ms RTT, 27 Nov desktop speed test).
