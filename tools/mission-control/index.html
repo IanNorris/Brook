@@ -27,6 +27,20 @@
   .page > .shell { flex: 1 1 0; min-width: 0; }
   .shell { display: grid; grid-template-columns: 320px minmax(0, 1fr); gap: 24px; align-items: start; padding: 20px 20px 48px; max-width: 2200px; margin: 0 auto; }
   .mc { display: grid; gap: 24px; min-width: 0; }
+  .mc-scroll { display: grid; gap: 24px; min-width: 0; }
+  .hint { font-size: 11.5px; padding: 0 12px 6px; }
+  header { padding: 14px 0 10px; background: var(--bg); border-bottom: 1px solid var(--line); }
+  /* Wide: app shell. Nothing scrolls but the sidebar, the main column and the message list. */
+  @media (min-width: 901px) {
+    html, body { height: 100%; overflow: hidden; }
+    .page { height: 100vh; height: 100dvh; align-items: stretch; }
+    .page > .shell { height: 100%; padding: 0; gap: 0; align-items: stretch; max-width: none; margin: 0; }
+    .page .side { position: static; max-height: none; height: 100%; padding: 18px 16px 24px 20px; }
+    .mc { height: 100%; min-height: 0; display: flex; flex-direction: column; gap: 0; }
+    .mc > header { flex: none; padding: 16px 24px 12px; }
+    .mc-scroll { flex: 1 1 0; min-height: 0; overflow-y: auto; align-content: start; padding: 20px 24px 48px; overscroll-behavior: contain; }
+    .chat { position: static; height: 100%; }
+  }
   .side { position: sticky; top: 12px; max-height: calc(100vh - 24px); overflow-y: auto; display: grid; gap: 18px; align-content: start;
     padding: 2px 6px 2px 0; overscroll-behavior: contain; }
   .side h2 { font-size: 15px; margin-bottom: 8px; }
@@ -186,6 +200,7 @@
     .shell { grid-template-columns: minmax(0, 1fr); gap: 16px; padding: 16px 12px 40px; }
     .side { position: static; max-height: none; overflow: visible; padding: 0; }
     .side-toggle { display: flex; }
+    header { position: sticky; top: 0; z-index: 7; margin: -16px -12px 0; padding: 12px; }
     .side:not(.open) > .side-body { display: none; }
     .side-body { display: grid; gap: 18px; }
   }
@@ -251,7 +266,7 @@
       <button type="button" class="small" id="notify" hidden>Notify me</button>
     </div>
   </header>
-
+<div class="mc-scroll">
   <div class="summon-wrap">
     <section class="summon" id="summon" aria-label="Waiting on Ian" aria-live="polite" hidden>
       <div class="summon-box">
@@ -288,6 +303,7 @@
   </div>
 </div>
 </div>
+</div>
 
 <section class="chat" id="chat" role="dialog" aria-label="Chat" hidden>
   <div class="chat-head">
@@ -299,9 +315,10 @@
     <button type="button" class="newpill" id="newpill" hidden>New messages \u2193</button></div>
   <div id="chat-foot">
     <form class="compose" id="compose">
-      <textarea id="compose-text" rows="1" maxlength="4000" placeholder="Message (Enter sends, Shift+Enter: new line)" aria-label="Message"></textarea>
+      <textarea id="compose-text" rows="1" maxlength="4000" placeholder="Message&hellip;" title="Enter sends, Shift+Enter adds a new line" aria-describedby="compose-hint" aria-label="Message"></textarea>
       <button type="submit" class="small" id="send">Send</button>
     </form>
+    <div class="hint muted" id="compose-hint">Enter sends &middot; Shift+Enter new line</div>
   </div>
 </section>
 </div>
