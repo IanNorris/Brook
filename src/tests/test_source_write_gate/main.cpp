@@ -50,6 +50,13 @@ static void TestStates() {
     assert(g.BeginWrite(701 + SourceWriteGate::kReaderTurnMs + 1, false) == 0);   // the capture went away
     g.EndWrite();
     g = SourceWriteGate{};
+    // a reader that never leaves stops blocking rewrites; if it does leave late it is refused
+    assert(g.EnterRead(900, &seen));
+    assert(g.BeginWrite(900 + SourceWriteGate::kStaleMs - 1, false) == -11);
+    assert(g.BeginWrite(900 + SourceWriteGate::kStaleMs, false) == 0 && g.readers == 0);
+    g.EndWrite();
+    assert(!g.LeaveRead(seen) && g.readers == 0);
+    g = SourceWriteGate{};
     // a re-begin of the same rewrite is one rewrite
     assert(g.BeginWrite(600, false) == 0);
     const uint64_t writes = g.writes;
