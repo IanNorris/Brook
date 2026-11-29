@@ -13,6 +13,7 @@
 #include "gpu_sync.h"
 #include "memory/heap.h"
 #include "nv_memory_accounting.h"
+#include "nv_gpu_stats.h"
 
 namespace brook::nvdrm {
 
@@ -128,6 +129,7 @@ struct ExecJob {
     ExecPush push[kMaxPushes];
     GpuFence* waits[16] = {};
     GpuFence* done = nullptr;
+    uint64_t queued_us = 0;   // nv_gpu_stats.h stamp; 0 while the statistics are off
 };
 struct Channel { bool used = false; int32_t id = 0; uint32_t engine = 0; uint32_t nobj = 0;
                  struct { uint64_t token; uint32_t handle; int32_t oclass; } obj[kMaxObjects] = {};
@@ -135,7 +137,8 @@ struct Channel { bool used = false; int32_t id = 0; uint32_t engine = 0; uint32_
                  bool dead = false;         // RC / fault: every later EXEC fails
                  uint32_t next_seqno = 1;
                  ExecJob* jobs[kMaxExecJobs] = {}; uint32_t job_head = 0, job_count = 0;   // waiting for fences / ring room
-                 struct { uint32_t seqno; GpuFence* fence; } inflight[kMaxInflight] = {}; uint32_t in_head = 0, in_count = 0; };
+                 struct { uint32_t seqno; GpuFence* fence; uint64_t queued_us, submit_us; } inflight[kMaxInflight] = {};   // stamps: nv_gpu_stats.h, 0 = not counted
+                 uint32_t in_head = 0, in_count = 0; };
 
 // ---- M5.2 memory: the hardware side is a backend (live: VRAM heap + PMM pages + GMMU writes
 // over PRAMIN + MMU invalidate; host test: a fake that records PTEs).
@@ -1051,6 +1054,7 @@ inline void PumpChannel(File& f, Channel& c) {
         auto& x = c.inflight[c.in_head];
         if (!c.dead && int32_t(done - x.seqno) < 0) break;
         GpuFenceComplete(x.fence, !c.dead || int32_t(done - x.seqno) >= 0);
+        if (x.submit_us) nvgpustats::g_stats.Complete(c.hw, x.queued_us, x.submit_us);   // completion as seen by this pump
         GpuFenceUnref(x.fence); x = {};
         c.in_head = (c.in_head + 1) % kMaxInflight; --c.in_count;
     }
@@ -1072,6 +1076,7 @@ inline void PumpChannel(File& f, Channel& c) {
             ++c.next_seqno;
             auto& x = c.inflight[(c.in_head + c.in_count) % kMaxInflight];
             x.seqno = seq; x.fence = j->done; j->done = nullptr; ++c.in_count;
+            if (j->queued_us) { x.queued_us = j->queued_us; x.submit_us = nvgpustats::g_stats.Submit(c.hw, j->queued_us); }
         }
         FreeJob(j, false);   // a failed wait or dead channel fails its fence
         c.jobs[c.job_head] = nullptr; c.job_head = (c.job_head + 1) % kMaxExecJobs; --c.job_count;
@@ -1121,6 +1126,7 @@ inline int64_t ExecIoctl(File& f, const UserAccess& u, uint64_t arg) {
     for (uint32_t i = 0; i < e.sig_count; ++i) { GpuSync* s = f.syncs.Get(sigs[i].handle); SyncPointSignal(s, sigs[i].timeline_value, j->done); GpuSyncUnref(s); }
     GpuFenceRef(j->done); GpuFenceUnref(f.last_exec); f.last_exec = j->done;
     PrimeNoteExec(f, j->done);   // implicit-sync fallback for shared BOs (nv_drm_prime.h)
+    if (nvgpustats::g_stats.Enabled() && c->engine == 0x01) j->queued_us = nvgpustats::g_stats.Queued();   // off: this branch only
     c->jobs[(c->job_head + c->job_count) % kMaxExecJobs] = j; ++c->job_count;
     PumpChannel(f, *c);
     return 0;

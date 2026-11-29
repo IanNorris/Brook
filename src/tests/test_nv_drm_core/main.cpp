@@ -741,6 +741,60 @@ static void TestExec(const DeviceInfo& dev) {
     assert(g_fake.chans.empty() && g_fake.chans_destroyed == 3 && g_fake.vram_used() == 0 && g_fake.sys.empty());
 }
 
+// ---- GPU statistics (nv_gpu_stats.h) through EXEC: where the three stamps are taken ---------
+static uint64_t g_statsNow = 0;
+static void TestGpuStats(const DeviceInfo& dev) {
+    auto& stats = nvgpustats::g_stats;
+    static const nvgpustats::Hooks hooks{[] { return g_statsNow; }, nullptr, nullptr};
+    g_fake.vram.Init(0x140000000ull, 0x140000000ull + (8ull << 20));
+    static File f; f.Init(&dev, &kFakeBe);
+    NvVmInit vm{0xff00000000ull, (1ull << 40) - 0xff00000000ull}; assert(NvIo(f, NV_VM_INIT, &vm, sizeof(vm)) == 0);
+    const uint32_t next = g_fake.next_chan; g_fake.next_chan = 5; assert(!g_fake.chans.count(5));   // a slot the statistics track
+    NvChannelAlloc ca{}; ca.tt_ctxdma_handle = 0x01; assert(NvIo(f, NV_CHANNEL_ALLOC, &ca, sizeof(ca)) == 0);
+    g_fake.next_chan = next;
+    Channel* c = FindChannel(f, ca.channel); assert(c && c->hw == 5);
+    auto& hw = g_fake.chans[c->hw];
+    NvGetparam g{GP_PCI_DEVICE, 0};
+    auto pump = [&] { assert(NvIo(f, NV_GETPARAM, &g, sizeof(g)) == 0); };
+    static nvgpustats::Snapshot s;
+    // off: a job carries no stamps and nothing is counted
+    stats.SetHooks(&hooks); g_statsNow = 500;
+    assert(!stats.Enabled() && Exe(f, ca.channel, {{0x100000, 8, 0}}) == 0 && c->in_count == 1);
+    assert(c->inflight[c->in_head].queued_us == 0 && c->inflight[c->in_head].submit_us == 0);
+    // turned on with that job in flight: its completion is ignored
+    g_statsNow = 1000; stats.SetEnabled(true);
+    hw.completed = 1; pump(); assert(c->in_count == 0);
+    stats.Sample(&s); assert(s.enabled && s.chan[5].jobs == 0 && s.chan[5].in_flight == 0);
+    // queued at EXEC behind a pending wait fence, submitted by a later pump, retired by another
+    DrmSyncobjCreate sy{0, 0}; assert(Io(f, NR_SYNCOBJ_CREATE, sy) == 0);
+    GpuFence* gate = GpuFenceCreate(false);
+    { GpuSync* x = f.syncs.Get(sy.handle); assert(GpuSyncReplace(x, gate)); GpuSyncUnref(x); }
+    assert(Exe(f, ca.channel, {{0x200000, 8, 0}}, {{SYNC_SYNCOBJ, sy.handle, 0}}) == 0 && c->job_count == 1 && c->jobs[c->job_head]->queued_us == 1000);
+    g_statsNow = 1400; assert(GpuFenceComplete(gate, true)); GpuFenceUnref(gate);
+    pump(); assert(c->job_count == 0 && c->in_count == 1 && c->inflight[c->in_head].submit_us == 1400);
+    g_statsNow = 2400; stats.Sample(&s);   // in flight at the sample
+    assert(s.chan[5].jobs == 0 && s.chan[5].in_flight == 1 && s.chan[5].active_us == 1000 && s.any_active_us == 1000);
+    g_statsNow = 3400; pump(); assert(c->in_count == 1);   // the GPU has not released the seqno: still in flight
+    g_statsNow = 3900; hw.completed = 2; pump(); assert(c->in_count == 0);
+    // two more in flight together (submitted directly by EXEC), retired by one pump
+    assert(Exe(f, ca.channel, {{0x300000, 8, 0}}) == 0);
+    g_statsNow = 4100; assert(Exe(f, ca.channel, {{0x400000, 8, 0}}) == 0 && c->in_count == 2);
+    g_statsNow = 4900; hw.completed = 4; pump(); assert(c->in_count == 0);
+    g_statsNow = 6000; stats.Sample(&s);
+    const auto& cs = s.chan[5];
+    assert(s.window_us == 5000 && cs.jobs == 3 && cs.in_flight == 0 && cs.peak == 2);
+    assert(cs.queue.sum == 400 && cs.queue.max == 400 && cs.gpu.sum == 2500 + 1000 + 800 && cs.gpu.max == 2500 && cs.total.max == 2900);
+    assert(cs.hist[nvgpustats::HistBucket(2500)] == 1 && cs.hist[nvgpustats::HistBucket(1000)] == 1 && cs.hist[nvgpustats::HistBucket(800)] == 1);
+    assert(cs.active_us == 2500 + 1000 && s.any_active_us == 3500 && s.contended_us == 0);
+    // teardown retires what is in flight, so the channel does not stay active
+    assert(Exe(f, ca.channel, {{0x500000, 8, 0}}) == 0 && c->in_count == 1);
+    g_statsNow = 6200; f.Close();
+    g_statsNow = 7000; stats.Sample(&s);
+    assert(s.chan[5].jobs == 4 && s.chan[5].in_flight == 0 && s.chan[5].active_us == 3700 && s.active_chans == 0);
+    stats.SetEnabled(false); stats.SetHooks(nullptr);
+    assert(g_fake.chans.empty() && g_fake.vram_used() == 0);
+}
+
 // ---- PRIME (nv_drm_prime.h): export/import between files, ownership, implicit fences --------
 static void TestPrime(const DeviceInfo& dev) {
     g_fake.vram.Init(0x140000000ull, 0x140000000ull + (8ull << 20));
@@ -1069,6 +1123,7 @@ int main() {
     TestInvalidateRetirement(dev);
     TestConcurrentVmIsolation(dev);
     TestTopologyDrain(dev);
+    TestGpuStats(dev);
     std::printf("test_nv_drm_core: OK\n");
     return 0;
 }

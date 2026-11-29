@@ -12,6 +12,8 @@
 //   bridge hardware nv-gsp static [off]        parsed GET_GSP_STATIC_INFO + 1536 raw bytes at off
 //   bridge hardware nv-gsp bar1 map [2m]|unmap|status   interim display handover (nv_gsp_bar1.h)
 //   bridge hardware nv-gsp p5        M2: RM client/device/channel, NOP + semaphore (nv_gsp_m2.h)
+//   bridge hardware nv-gsp gpu stats [on|off|reset]   nv-drm per-channel EXEC timing and
+//                                    occupancy estimate (nv_gpu_stats.h; off by default)
 // With GSP-RM up, a pre-reset quiesce hook runs the RM fini (UNLOADING_GUEST_DRIVER,
 // FWSEC-SB, booter_unload) before nv-disp's quiesce and the FLR, so WPR2 is cleared.
 //
@@ -42,6 +44,7 @@
 #include "stall_watch.h"
 #include "nv_drm.h"
 #include "nv_drm_slots.h"
+#include "nv_gpu_stats.h"
 #include "nv_vram_recycle.h"
 #include "nv_vram_heap.h"
 #include "memory/mapping_ranges.h"
@@ -636,6 +639,60 @@ uint64_t EnableVisibleBar1();
 uint8_t g_nvdPageShift = 12;
 bool g_nvdPageExperiment = false;
 bool g_nvGlassPriority = false;
+// nv-drm GPU statistics (nv_gpu_stats.h): per-channel EXEC timing and occupancy, off unless
+// /etc/nv-drm-gpu-stats or `nv-gsp gpu stats on`. The lock is a leaf: taken by the core at
+// submit/retire (under a file lock) and here, held for a few stores, never around other locks.
+IrqSpinLock g_gpuStatsLock{};
+const nvgpustats::Hooks g_gpuStatsHooks{
+    [] { return NowUs(); },
+    [] { return uint64_t(IrqSpinLockAcquire(&g_gpuStatsLock)); },
+    [](uint64_t flags) { IrqSpinLockRelease(&g_gpuStatsLock, flags); }};
+// `nv-gsp gpu stats [on|off|reset]`: the switch, a new window, and one JSON object. Rows are
+// live channels, those with work in the window first, at most kGpuStatsRows.
+constexpr uint32_t kGpuStatsRows = 12;   // ~330 bytes a row at worst; Out holds 6000
+void NvdGpuStatsVerb(const char* arg) {
+    auto& stats = nvgpustats::g_stats;
+    stats.SetHooks(&g_gpuStatsHooks);
+    if (!strcmp(arg, "on") || !strcmp(arg, "off")) stats.SetEnabled(arg[1] == 'n');
+    else if (!strcmp(arg, "reset")) stats.Reset();
+    else if (*arg) { DebugChannelSend("{\"nv_gsp\":\"error\",\"msg\":\"gpu stats expects on, off or reset\"}\n"); return; }
+    static nvgpustats::Snapshot snap;   // verbs are serialised (g_busy); too large for the stack
+    stats.Sample(&snap);
+    Out o;
+    o.raw("{\"nv_gsp\":\"gpu_stats\"");
+    o.ks("scope", "driver estimate from EXEC submit and completion times, not a hardware counter; "
+                  "gpu_us includes waiting for a timeslice and ends when the 1 ms poller or an ioctl retires the job");
+    o.kb("enabled", snap.enabled);
+    o.kd("window_ms", snap.window_us / 1000);
+    o.kd("any_active_us", snap.any_active_us); o.kd("any_active_permille", nvgpustats::Permille(snap.any_active_us, snap.window_us));
+    o.kd("contended_us", snap.contended_us); o.kd("contended_permille", nvgpustats::Permille(snap.contended_us, snap.window_us));
+    o.kd("active_channels", snap.active_chans);
+    o.k("hist_upper_us"); o.raw("[");
+    for (uint32_t b = 0; b + 1 < nvgpustats::kHistBuckets; ++b) { if (b) o.raw(","); o.dec(nvgpustats::HistUpperUs(b)); }
+    o.raw("]");
+    o.k("channels"); o.raw("[");
+    uint32_t rows = 0, omitted = 0;
+    for (uint32_t pass = 0; pass < 2; ++pass) {
+        for (const auto& c : snap.chan) {
+            if (!c.live || (c.jobs || c.in_flight ? pass != 0 : pass != 1)) continue;
+            if (rows == kGpuStatsRows) { ++omitted; continue; }
+            o.raw(rows++ ? ",{" : "{");
+            o.kd("chid", c.chid); o.kd("pid", c.pid); o.kb("glass_priority", c.glass);
+            o.kd("jobs", c.jobs); o.kd("in_flight", c.in_flight); o.kd("peak", c.peak);
+            auto span = [&](const char* key, const nvgpustats::Interval& v) {
+                o.k(key); o.raw("{"); o.kd("avg", v.Avg(c.jobs)); o.kd("max", v.max); o.raw("}"); };
+            span("queue_us", c.queue); span("gpu_us", c.gpu); span("total_us", c.total);
+            o.k("hist"); o.raw("[");
+            for (uint32_t b = 0; b < nvgpustats::kHistBuckets; ++b) { if (b) o.raw(","); o.dec(c.hist[b]); }
+            o.raw("]");
+            o.kd("active_us", c.active_us); o.kd("occupancy_permille", nvgpustats::Permille(c.active_us, snap.window_us));
+            o.raw("}");
+        }
+    }
+    o.raw("]");
+    o.kd("omitted", omitted);
+    o.send();
+}
 bool FiniReady(Out* o) {
     if (g_fc.ready) return true;
     Front f; uint8_t* unload = nullptr;
@@ -1633,6 +1690,11 @@ void AutostartRun(bool display) {
         d.tiled_bos = MarkerSet("/etc/nv-drm-tiled-bo");
         if (d.tiled_bos) KPrintf("nv-drm: tiled BOs reported (HAS_VMA_TILEMODE): NVK exposes DRM format modifiers\n");
         g_nvGlassPriority = MarkerSet("/etc/nv-glass-priority");
+        nvgpustats::g_stats.SetHooks(&g_gpuStatsHooks);
+        if (MarkerSet("/etc/nv-drm-gpu-stats")) {
+            nvgpustats::g_stats.SetEnabled(true);
+            KPrintf("nv-drm: GPU statistics on (/etc/nv-drm-gpu-stats); read with `nv-gsp gpu stats`\n");
+        }
         // NVK's ordinary VRAM heap excludes the separate BAR-backed type.
         const auto irq = IrqSpinLockAcquire(&g_heapLock);
         g_userVramBytes = g_heap.Total() - kCeArenaBytes - kGrArenaBytes -
@@ -2980,6 +3042,7 @@ bool NvdChanCreate(void*, uint32_t vas, uint32_t engine, uint32_t* out) {
         return good;
     });
     if (!ok) { if (safe_to_reuse) nvd::g_chanSlots.Release(i); return false; }
+    nvgpustats::g_stats.ChanOpen(i, chid, v.pid, s.h_priority_group != 0);
     ch.used = true; nvd::g_chanSlots.Publish(i); *out = i;
     KPrintf("nv-drm: channel %u (chid %u) in VAS %u, not scheduled until its first EXEC\n", i, chid, vas);
     return true;
@@ -2994,6 +3057,7 @@ bool NvdChanDestroy(void*, uint32_t chan) {
         return true;
     });
     nvd::g_chan[chan].used = false;   // its sysmem pages are RM-lifetime regions (freed at RM unload)
+    nvgpustats::g_stats.ChanClose(chan);
     if (closed) nvd::g_chanSlots.Release(chan);
     return closed;
 }
@@ -3196,6 +3260,8 @@ bool NvGspHandle(const char* command) {
     else if (!strcmp(verb, "vm pages")) NvdPageStats();
     else if (!strcmp(verb, "vm shadow")) NvdPtShadowVerb("");
     else if (!strncmp(verb, "vm shadow ", 10)) NvdPtShadowVerb(verb + 10);
+    else if (!strcmp(verb, "gpu stats")) NvdGpuStatsVerb("");
+    else if (!strncmp(verb, "gpu stats ", 10)) NvdGpuStatsVerb(verb + 10);
     else if (!strcmp(verb, "vm heap")) NvdHeapStats(0);
     else if (!strncmp(verb, "vm heap ", 8)) {
         uint32_t offset = 0;

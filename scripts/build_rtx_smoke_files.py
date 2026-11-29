@@ -86,7 +86,9 @@ ETC_ALLOWED = {*MARKERS, 'i219-attach', 'i219-reset', 'i219-poll', 'hardware-pay
                'nv-drm-pages-4k', 'nv-drm-pages-64k', 'nv-drm-pages-2m',
                # opt-in Xwayland input tracing (waylandd key delivery, brook-xwm X routing)
                'xwayland-input-trace',
-               'waylandd-nv-no-layer', 'waylandd-nv-glass-source', 'waylandd-nv-vram-source', 'waylandd-nv-modifiers', 'nv-drm-tiled-bo', 'nv-glass', 'nv-glass-priority', 'lock-watch'}
+               'waylandd-nv-no-layer', 'waylandd-nv-glass-source', 'waylandd-nv-vram-source', 'waylandd-nv-modifiers', 'nv-drm-tiled-bo', 'nv-glass', 'nv-glass-priority', 'lock-watch',
+               # opt-in nv-drm per-channel EXEC timing and occupancy (`nv-gsp gpu stats`)
+               'nv-drm-gpu-stats'}
 # --tcp-markers: the experimental windowed TCP sender (docs/tcp-sender-pipeline-plan.md), the
 # set scripts/test_guard_repair_handoff_qemu.py exercises. The default sender is stop-and-wait
 # (one MSS per RTT: ~1.2 Mbit/s upload at a 10 ms RTT, 27 Nov desktop speed test).
@@ -441,6 +443,8 @@ def desktop_payload(args, initrd):
             fat_write(initrd, 'ETC/nv-gsp-no-autostart', b'1\n')
         if args.nv_drm:  # M5: /dev/dri/renderD130 (nouveau uAPI for Mesa NVK) once GSP-RM is up
             fat_write(initrd, 'ETC/nv-drm', b'1\n')
+            if args.nv_drm_gpu_stats:  # debug: per-channel EXEC timing and occupancy counters
+                fat_write(initrd, 'ETC/nv-drm-gpu-stats', b'1\n')
         if getattr(args, 'nv_drm_bar1_vram', False):
             fat_write(initrd, 'ETC/nv-drm-bar1-vram', b'1\n')
         if getattr(args, 'nv_drm_bar1_aperture', False):
@@ -905,6 +909,9 @@ def parse_args(argv=None):
     p.add_argument('--nv-drm', action='store_true',
                    help='with --nv-gsp: /etc/nv-drm (M5: /dev/dri/renderD130, the nouveau uAPI subset for Mesa NVK, '
                         'published once GSP-RM is up)')
+    p.add_argument('--nv-drm-gpu-stats', action='store_true',
+                   help='with --nv-drm: /etc/nv-drm-gpu-stats (debug: per-channel EXEC timing and occupancy, '
+                        'read with the `nv-gsp gpu stats` verb)')
     p.add_argument('--nv-drm-bar1-vram', action='store_true',
                    help='opt in to strict CPU-visible local VRAM through the TU104 BAR1 identity map')
     p.add_argument('--nv-drm-bar1-aperture', action='store_true',
@@ -930,6 +937,8 @@ def parse_args(argv=None):
         args.timezone = os.environ.get('BROOK_TIMEZONE') or profile_timezone
     if args.nv_drm_pages and not (args.nv_drm and args.nv_gsp and args.session == 'desktop'):
         p.error('--nv-drm-pages requires --session desktop --nv-gsp --nv-drm')
+    if args.nv_drm_gpu_stats and not (args.nv_drm and args.nv_gsp):
+        p.error('--nv-drm-gpu-stats requires --nv-gsp --nv-drm')
     if args.nv_glass_modifiers and not args.nv_glass_source:
         p.error('--nv-glass-modifiers requires --nv-glass-source')
     if args.nv_glass_vram_source and not args.nv_glass_source:

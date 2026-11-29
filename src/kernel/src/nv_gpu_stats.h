@@ -1,0 +1,191 @@
+#pragma once
+// nv-drm GPU statistics (debug, off by default): per-channel EXEC timing and a busy estimate.
+//
+// Every figure here is the driver's view, not a hardware counter. A job is "on the GPU" from
+// the moment chan_submit returned (GPFIFO entries written, doorbell rung) until the driver
+// noticed its semaphore release. That interval therefore includes waiting for a runlist
+// timeslice behind other channels, and its end is only as fine as whoever retires the job:
+// the nv_drm_poll thread (1 ms while work is in flight) or an ioctl on the same file.
+//
+//   queue   queued (EXEC accepted) -> submitted: waiting in the driver for wait fences,
+//           earlier jobs, held topology (binds), ring room, the pump; includes chan_submit
+//   gpu     submitted -> completion noticed
+//   total   queued -> completion noticed
+//   active  per channel, the union of its jobs' [submitted, completed) intervals; over a
+//           window, active / window is the channel's occupancy. "any" is the union over all
+//           channels, "contended" the time two or more channels were active together.
+//
+// No kernel dependencies (host test: src/tests/test_nv_gpu_stats). The clock and the lock are
+// injected; timestamps that feed the interval sums are read under the lock, so they are
+// ordered the same way as the state changes even with several files pumping at once.
+#include <stdint.h>
+
+namespace brook::nvgpustats {
+
+constexpr uint32_t kMaxChans = 32;      // backend channel slots (nvd::kMaxChans)
+constexpr uint32_t kHistBuckets = 10;   // gpu interval: <0.25 ms, <0.5, <1, <2, <4, <8, <16, <32, <64, >=64 ms
+constexpr uint64_t kHistFirstUs = 250;
+constexpr uint32_t HistBucket(uint64_t us) {
+    uint32_t b = 0;
+    for (uint64_t limit = kHistFirstUs; b + 1 < kHistBuckets && us >= limit; limit <<= 1) ++b;
+    return b;
+}
+constexpr uint64_t HistUpperUs(uint32_t bucket) { return kHistFirstUs << bucket; }   // exclusive; the last bucket is open
+constexpr uint64_t Permille(uint64_t part, uint64_t whole) {
+    if (!whole) return 0;
+    const uint64_t p = part * 1000 / whole;
+    return p > 1000 ? 1000 : p;
+}
+
+struct Interval {
+    uint64_t sum = 0, max = 0;
+    void Add(uint64_t us) { sum += us; if (us > max) max = us; }
+    uint64_t Avg(uint64_t count) const { return count ? sum / count : 0; }
+};
+struct ChanStats {
+    // identity, set by the backend at channel create (kept across resets)
+    bool live = false, glass = false;
+    uint32_t chid = 0, pid = 0;
+    // counters since the last reset
+    uint64_t jobs = 0;                  // completed (retired) jobs
+    uint32_t in_flight = 0, peak = 0;   // submitted, not yet retired
+    Interval queue, gpu, total;
+    uint64_t hist[kHistBuckets] = {};
+    uint64_t active_us = 0;
+    uint64_t active_since = 0;          // valid while in_flight
+};
+struct Snapshot {
+    bool enabled = false;
+    uint64_t window_us = 0, any_active_us = 0, contended_us = 0;
+    uint32_t active_chans = 0;
+    ChanStats chan[kMaxChans];          // active_us includes the open interval up to the sample
+};
+struct Hooks {
+    uint64_t (*now_us)();
+    uint64_t (*lock)();                 // may be null (single-threaded host test)
+    void (*unlock)(uint64_t);
+};
+
+class Stats {
+public:
+    void SetHooks(const Hooks* h) { __atomic_store_n(&hooks_, h, __ATOMIC_RELEASE); }
+    // The only thing the submission path does while the statistics are off.
+    bool Enabled() const { return __atomic_load_n(&on_, __ATOMIC_RELAXED); }
+
+    // Off -> on starts a new window from nothing: jobs stamped earlier are ignored when they
+    // submit or complete. On -> off freezes the window at this moment.
+    void SetEnabled(bool enable) {
+        Guard g(*this);
+        const uint64_t t = Now(g.h);
+        if (enable && !on_) { Clear(true); epoch_us_ = start_us_ = t; }
+        if (!enable && on_) stop_us_ = t;
+        __atomic_store_n(&on_, enable, __ATOMIC_RELAXED);
+    }
+    // New window. While on, jobs in flight stay in flight (their channels stay active from now).
+    void Reset() {
+        Guard g(*this);
+        const uint64_t t = Now(g.h);
+        Clear(!on_);
+        for (auto& c : ch_) if (c.in_flight) { c.peak = c.in_flight; c.active_since = t; }
+        any_since_ = contended_since_ = start_us_ = stop_us_ = t;
+    }
+
+    // Backend, channel create/destroy (not the hot path; called whether or not stats are on).
+    void ChanOpen(uint32_t slot, uint32_t chid, uint32_t pid, bool glass) {
+        if (slot >= kMaxChans) return;
+        Guard g(*this);
+        Retire(ch_[slot], Now(g.h));
+        ch_[slot] = ChanStats{};
+        ch_[slot].live = true; ch_[slot].glass = glass; ch_[slot].chid = chid; ch_[slot].pid = pid;
+    }
+    void ChanClose(uint32_t slot) {
+        if (slot >= kMaxChans) return;
+        Guard g(*this);
+        Retire(ch_[slot], Now(g.h));
+        ch_[slot].live = false;
+    }
+
+    // EXEC accepted. Call only when Enabled(); the result goes with the job (never 0).
+    uint64_t Queued() const { return Now(__atomic_load_n(&hooks_, __ATOMIC_ACQUIRE)); }
+    // chan_submit succeeded. Returns the submit stamp to keep with the in-flight entry, or 0
+    // when the job is not counted (stats off, or queued before they were turned on).
+    uint64_t Submit(uint32_t slot, uint64_t queued_us) {
+        if (slot >= kMaxChans || !queued_us) return 0;
+        Guard g(*this);
+        if (!on_ || queued_us < epoch_us_) return 0;
+        const uint64_t t = Now(g.h);
+        ChanStats& c = ch_[slot];
+        if (!c.in_flight++) {
+            c.active_since = t;
+            if (!active_++) any_since_ = t;
+            else if (active_ == 2) contended_since_ = t;
+        }
+        if (c.in_flight > c.peak) c.peak = c.in_flight;
+        return t;
+    }
+    // The job's fence was completed (success or failure) by whoever pumped the channel.
+    void Complete(uint32_t slot, uint64_t queued_us, uint64_t submit_us) {
+        if (slot >= kMaxChans || !submit_us) return;
+        Guard g(*this);
+        if (!on_ || submit_us < epoch_us_) return;
+        const uint64_t t = Now(g.h);
+        ChanStats& c = ch_[slot];
+        const uint64_t gpu = Span(submit_us, t);
+        ++c.jobs;
+        c.queue.Add(Span(queued_us, submit_us)); c.gpu.Add(gpu); c.total.Add(Span(queued_us, t));
+        ++c.hist[HistBucket(gpu)];
+        if (c.in_flight && !--c.in_flight) EndActive(c, t);
+    }
+
+    void Sample(Snapshot* out) {
+        Guard g(*this);
+        const uint64_t t = on_ ? Now(g.h) : stop_us_;
+        out->enabled = on_;
+        out->window_us = Span(start_us_, t);
+        out->active_chans = active_;
+        out->any_active_us = any_us_ + (active_ ? Span(any_since_, t) : 0);
+        out->contended_us = contended_us_ + (active_ >= 2 ? Span(contended_since_, t) : 0);
+        for (uint32_t i = 0; i < kMaxChans; ++i) {
+            out->chan[i] = ch_[i];
+            if (ch_[i].in_flight) out->chan[i].active_us += Span(ch_[i].active_since, t);
+        }
+    }
+
+private:
+    struct Guard {
+        Stats& s; const Hooks* h; uint64_t flags = 0;
+        explicit Guard(Stats& stats) : s(stats), h(__atomic_load_n(&stats.hooks_, __ATOMIC_ACQUIRE)) { if (h && h->lock) flags = h->lock(); }
+        ~Guard() { if (h && h->lock) h->unlock(flags); }
+    };
+    static uint64_t Now(const Hooks* h) { const uint64_t t = h ? h->now_us() : 0; return t ? t : 1; }
+    static uint64_t Span(uint64_t from, uint64_t to) { return to > from ? to - from : 0; }
+    void EndActive(ChanStats& c, uint64_t t) {
+        c.active_us += Span(c.active_since, t);
+        if (active_ == 2) contended_us_ += Span(contended_since_, t);
+        if (active_ && !--active_) any_us_ += Span(any_since_, t);
+    }
+    void Retire(ChanStats& c, uint64_t t) { if (c.in_flight) { c.in_flight = 0; EndActive(c, t); } }
+    // Zero the counters and keep each channel's identity; `flight` also forgets jobs in flight.
+    void Clear(bool flight) {
+        for (auto& c : ch_) {
+            ChanStats n;
+            n.live = c.live; n.glass = c.glass; n.chid = c.chid; n.pid = c.pid;
+            if (!flight) { n.in_flight = c.in_flight; n.active_since = c.active_since; }
+            c = n;
+        }
+        if (flight) active_ = 0;
+        any_us_ = contended_us_ = 0;
+    }
+
+    const Hooks* hooks_ = nullptr;
+    bool on_ = false;
+    uint32_t active_ = 0;               // channels with a job in flight
+    uint64_t epoch_us_ = 0;             // last off -> on
+    uint64_t start_us_ = 0, stop_us_ = 0;
+    uint64_t any_us_ = 0, any_since_ = 0, contended_us_ = 0, contended_since_ = 0;
+    ChanStats ch_[kMaxChans];
+};
+
+inline Stats g_stats;   // one GPU
+
+}  // namespace brook::nvgpustats

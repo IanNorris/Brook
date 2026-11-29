@@ -1,0 +1,194 @@
+// nv-drm GPU statistics (nv_gpu_stats.h): interval sums, the per-channel union of in-flight
+// intervals, global any/contended time, histogram buckets, reset and the off state, with a
+// hand-moved clock.
+#include <cassert>
+#include <cstdio>
+#include <cstring>
+#include "nv_gpu_stats.h"
+
+using namespace brook::nvgpustats;
+
+static uint64_t g_now = 0;
+static uint32_t g_locks = 0, g_depth = 0;
+static const Hooks kHooks{
+    [] { return g_now; },
+    [] { assert(g_depth == 0); ++g_depth; ++g_locks; return uint64_t(0x5a); },
+    [](uint64_t flags) { assert(flags == 0x5a && g_depth == 1); --g_depth; }};
+
+struct Job { uint32_t chan; uint64_t queued, submitted; };
+static Stats S;
+static Job Queue(uint32_t chan) { return Job{chan, S.Enabled() ? S.Queued() : 0, 0}; }
+static void Submit(Job& j) { j.submitted = S.Submit(j.chan, j.queued); }
+static void Complete(const Job& j) { S.Complete(j.chan, j.queued, j.submitted); }
+static Snapshot Sample() { static Snapshot s; S.Sample(&s); return s; }
+
+static void TestBuckets() {
+    assert(HistBucket(0) == 0 && HistBucket(249) == 0 && HistBucket(250) == 1 && HistBucket(499) == 1);
+    assert(HistBucket(500) == 2 && HistBucket(999) == 2 && HistBucket(1000) == 3 && HistBucket(1999) == 3);
+    assert(HistBucket(2000) == 4 && HistBucket(4000) == 5 && HistBucket(8000) == 6 && HistBucket(16000) == 7);
+    assert(HistBucket(32000) == 8 && HistBucket(63999) == 8 && HistBucket(64000) == 9 && HistBucket(~0ull) == 9);
+    assert(HistUpperUs(0) == 250 && HistUpperUs(8) == 64000);
+    assert(Permille(0, 0) == 0 && Permille(1, 4) == 250 && Permille(5, 4) == 1000 && Permille(4, 4) == 1000);
+}
+
+// Off: nothing is stamped, nothing is counted and the lock is never taken by the job path.
+static void TestOff() {
+    g_now = 1000;
+    assert(!S.Enabled());
+    const uint32_t locks = g_locks;
+    Job j = Queue(1); assert(j.queued == 0);
+    g_now += 100; Submit(j); assert(j.submitted == 0);
+    g_now += 100; Complete(j);
+    assert(g_locks == locks);
+    const Snapshot s = Sample();
+    assert(!s.enabled && s.window_us == 0 && s.any_active_us == 0 && s.contended_us == 0 && s.active_chans == 0);
+    for (const auto& c : s.chan) assert(!c.jobs && !c.in_flight && !c.peak && !c.active_us && !c.queue.sum);
+}
+
+static void TestSequential() {
+    g_now = 10000; S.SetEnabled(true);
+    // job 1: queue 300, gpu 700; job 2: queue 0, gpu 3000; idle gaps between
+    Job a = Queue(1); g_now += 300; Submit(a); g_now += 700; Complete(a);
+    g_now += 1000;
+    Job b = Queue(1); Submit(b); g_now += 3000; Complete(b);
+    g_now += 5000;
+    const Snapshot s = Sample();
+    const ChanStats& c = s.chan[1];
+    assert(s.enabled && s.window_us == 10000);
+    assert(c.jobs == 2 && c.in_flight == 0 && c.peak == 1);
+    assert(c.queue.sum == 300 && c.queue.max == 300 && c.queue.Avg(c.jobs) == 150);
+    assert(c.gpu.sum == 3700 && c.gpu.max == 3000 && c.gpu.Avg(c.jobs) == 1850);
+    assert(c.total.sum == 4000 && c.total.max == 3000);
+    assert(c.hist[HistBucket(700)] == 1 && c.hist[HistBucket(3000)] == 1);
+    uint64_t n = 0; for (uint64_t h : c.hist) n += h;
+    assert(n == 2);
+    assert(c.active_us == 3700 && Permille(c.active_us, s.window_us) == 370);
+    assert(s.any_active_us == 3700 && s.contended_us == 0 && s.active_chans == 0);
+    assert(s.chan[0].jobs == 0 && s.chan[2].jobs == 0);
+}
+
+// Two jobs of one channel in flight together: active time is the union, the gpu sum is not.
+static void TestOverlapOneChannel() {
+    g_now = 50000; S.Reset();
+    Job a = Queue(3), b = Queue(3);
+    Submit(a);                    // 50000
+    g_now += 1000; Submit(b);     // 51000 (queued 1000)
+    g_now += 2000; Complete(a);   // 53000: a gpu 3000
+    g_now += 4000; Complete(b);   // 57000: b gpu 6000
+    g_now += 3000;                // window 10000
+    const Snapshot s = Sample();
+    const ChanStats& c = s.chan[3];
+    assert(c.jobs == 2 && c.peak == 2 && c.in_flight == 0);
+    assert(c.gpu.sum == 9000 && c.gpu.max == 6000 && c.queue.sum == 1000 && c.total.sum == 10000 && c.total.max == 7000);
+    assert(c.active_us == 7000);  // [50000, 57000), not 9000
+    assert(s.any_active_us == 7000 && s.contended_us == 0 && s.window_us == 10000);
+    assert(s.chan[1].jobs == 0);  // the earlier window is gone
+}
+
+// Two channels: any = union over both, contended = both active.
+static void TestTwoChannels() {
+    g_now = 100000; S.Reset();
+    Job a = Queue(4), b = Queue(5);
+    Submit(a);                    // ch4 active from 100000
+    g_now += 2000; Submit(b);     // ch5 from 102000: contended starts
+    g_now += 3000; Complete(a);   // 105000: contended 3000, ch4 active 5000
+    g_now += 4000; Complete(b);   // 109000: ch5 active 7000
+    g_now += 1000;
+    Job c = Queue(4); Submit(c); g_now += 500; Complete(c);   // alone again: +500 any, no contention
+    g_now += 9500;                // window 20000
+    const Snapshot s = Sample();
+    assert(s.window_us == 20000);
+    assert(s.chan[4].active_us == 5500 && s.chan[4].jobs == 2 && s.chan[5].active_us == 7000 && s.chan[5].jobs == 1);
+    assert(s.any_active_us == 9500 && s.contended_us == 3000);
+    assert(Permille(s.any_active_us, s.window_us) == 475 && Permille(s.contended_us, s.window_us) == 150);
+    assert(Permille(s.chan[5].active_us, s.window_us) == 350);
+}
+
+// A sample taken with work in flight includes the open intervals without closing them.
+static void TestInFlightAndReset() {
+    g_now = 200000; S.Reset();
+    Job a = Queue(6); g_now += 100; Submit(a);   // 200100
+    Job b = Queue(7); g_now += 900; Submit(b);   // 201000
+    g_now += 4000;                               // 205000
+    Snapshot s = Sample();
+    assert(s.window_us == 5000 && s.active_chans == 2);
+    assert(s.chan[6].in_flight == 1 && s.chan[6].jobs == 0 && s.chan[6].active_us == 4900);
+    assert(s.chan[7].in_flight == 1 && s.chan[7].active_us == 4000);
+    assert(s.any_active_us == 4900 && s.contended_us == 4000);
+    g_now += 1000; s = Sample();                 // sampling twice does not double count
+    assert(s.chan[6].active_us == 5900 && s.any_active_us == 5900 && s.contended_us == 5000);
+
+    // reset while on: counters start again, the jobs stay in flight and active from the reset
+    S.Reset();                                   // 206000
+    g_now += 2000; s = Sample();
+    assert(s.enabled && s.window_us == 2000 && s.active_chans == 2);
+    assert(s.chan[6].jobs == 0 && s.chan[6].in_flight == 1 && s.chan[6].peak == 1 && s.chan[6].active_us == 2000);
+    assert(s.any_active_us == 2000 && s.contended_us == 2000);
+    Complete(a);                                 // 208000: gpu spans the reset (7900), active does not
+    g_now += 1000; Complete(b);                  // 209000
+    g_now += 1000; s = Sample();                 // window 4000
+    assert(s.chan[6].jobs == 1 && s.chan[6].gpu.sum == 7900 && s.chan[6].queue.sum == 100 && s.chan[6].active_us == 2000);
+    assert(s.chan[7].jobs == 1 && s.chan[7].gpu.sum == 8000 && s.chan[7].active_us == 3000);
+    assert(s.any_active_us == 3000 && s.contended_us == 2000 && s.active_chans == 0 && s.window_us == 4000);
+}
+
+// Off freezes the window; jobs that straddle off/on are dropped whole; on starts from nothing.
+static void TestSwitch() {
+    g_now = 300000; S.Reset();
+    Job a = Queue(8); Submit(a);
+    Job q = Queue(8);                            // queued while on, submitted while off
+    g_now += 1000; S.SetEnabled(false);          // 301000
+    assert(!S.Enabled());
+    g_now += 5000; Complete(a); Submit(q); assert(q.submitted == 0);
+    Snapshot s = Sample();
+    assert(!s.enabled && s.window_us == 1000 && s.chan[8].jobs == 0 && s.chan[8].active_us == 1000 && s.any_active_us == 1000);
+    g_now += 1000; assert(Sample().window_us == 1000);
+    S.Reset(); s = Sample();                     // reset while off: empty, nothing in flight
+    assert(s.window_us == 0 && s.chan[8].in_flight == 0 && s.active_chans == 0 && s.any_active_us == 0);
+
+    g_now += 1000; S.SetEnabled(true);           // 308000
+    Complete(a); Complete(q);                    // stamped in the earlier period: ignored
+    Job old = Job{8, 300500, 0}; Submit(old); assert(old.submitted == 0);
+    g_now += 500;
+    s = Sample();
+    assert(s.enabled && s.window_us == 500 && s.chan[8].jobs == 0 && s.chan[8].in_flight == 0 && s.any_active_us == 0);
+    Job n = Queue(8); Submit(n); g_now += 250; Complete(n);
+    s = Sample();
+    assert(s.chan[8].jobs == 1 && s.chan[8].gpu.sum == 250 && s.chan[8].hist[1] == 1 && s.chan[8].active_us == 250);
+    Complete(n);                                 // a repeated completion cannot underflow in_flight
+    assert(Sample().chan[8].in_flight == 0 && Sample().active_chans == 0);
+}
+
+// Channel identity comes from the backend; a slot's counters do not survive its next owner.
+static void TestIdentity() {
+    g_now = 400000; S.Reset();
+    S.ChanOpen(9, 17, 1234, true);
+    Job a = Queue(9); Submit(a); g_now += 2000;
+    Snapshot s = Sample();
+    assert(s.chan[9].live && s.chan[9].glass && s.chan[9].chid == 17 && s.chan[9].pid == 1234 && s.chan[9].in_flight == 1);
+    S.Reset(); s = Sample();
+    assert(s.chan[9].live && s.chan[9].pid == 1234 && s.chan[9].in_flight == 1);   // identity kept
+    g_now += 1000; S.ChanClose(9);               // closed with a job in flight: the interval ends
+    g_now += 1000; s = Sample();
+    assert(!s.chan[9].live && s.chan[9].in_flight == 0 && s.chan[9].active_us == 1000 && s.any_active_us == 1000 && s.active_chans == 0);
+    S.ChanOpen(9, 18, 77, false); s = Sample();
+    assert(s.chan[9].live && !s.chan[9].glass && s.chan[9].chid == 18 && s.chan[9].pid == 77 && s.chan[9].active_us == 0 && s.chan[9].jobs == 0);
+    // out-of-range slots are ignored
+    Job x = Queue(kMaxChans); Submit(x); assert(x.submitted == 0); Complete(x);
+    S.ChanOpen(kMaxChans, 1, 1, false); S.ChanClose(kMaxChans);
+    assert(g_depth == 0);
+}
+
+int main() {
+    TestBuckets();
+    S.SetHooks(&kHooks);
+    TestOff();
+    TestSequential();
+    TestOverlapOneChannel();
+    TestTwoChannels();
+    TestInFlightAndReset();
+    TestSwitch();
+    TestIdentity();
+    std::printf("test_nv_gpu_stats: ok\n");
+    return 0;
+}
