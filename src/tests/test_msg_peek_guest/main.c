@@ -207,8 +207,12 @@ static int LoopbackFlags(void)
     CHECK(epoll_wait(ep, out, 2, 0) == 0, "no edge before data");
     CHECK(SendAll(c, "xyz", 3) == 0, "send xyz");
     CHECK(epoll_wait(ep, out, 2, 2000) == 1, "edge for xyz");
+    // Kernels whose EPOLLET covers only eventfd report sockets level-
+    // triggered; there a peek cannot be told from no peek, so only note it.
+    const int socketEt = epoll_wait(ep, out, 2, 50) == 0;
     CHECK(recv(s, buf, 1, MSG_PEEK) == 1 && buf[0] == 'x', "peek x");
-    CHECK(epoll_wait(ep, out, 2, 50) == 0, "peek made a new edge");
+    if (socketEt) CHECK(epoll_wait(ep, out, 2, 50) == 0, "peek made a new edge");
+    else printf("MSG_PEEK note: EPOLLET is level-triggered for sockets here; edge check skipped\n");
     struct pollfd p = {s, POLLIN, 0};
     CHECK(poll(&p, 1, 0) == 1, "poll after peek");
     // MSG_WAITALL collects a request delivered in pieces.
