@@ -20,6 +20,7 @@ def main():
     parser.add_argument("--kernel", type=Path, help="Use an exact baseline kernel ELF")
     parser.add_argument("--accel", choices=("tcg", "kvm"), default="tcg")
     parser.add_argument("--cpus", type=int, default=12)
+    parser.add_argument("--storage", choices=("ahci", "usb"), default="ahci")
     parser.add_argument("--timeout", type=float, default=180)
     parser.add_argument("--lock-watch", action="store_true")
     parser.add_argument("--verify-watchdog", action="store_true",
@@ -42,7 +43,7 @@ def main():
         "--output", boot, "--display-width", "800", "--display-height", "600",
     ], check=True, env=dict(os.environ, BROOK_INITRD_KIB="8192"))
     script = output / "INIT.RC"
-    script.write_text("set wm\nset vfb none\nkconsole\nrun --console --uid 1000 /boot/BLSTORM.ELF\n")
+    script.write_text("set wm\nset vfb none\nkconsole\nsched eevdf\nrun --console --uid 1000 /boot/BLSTORM.ELF\n")
     initrd = boot / "payload/INITRD.IMG"
     disk = boot / "probe.raw"
     for path in (script, guest):
@@ -64,12 +65,16 @@ def main():
         "qemu-system-x86_64", "-machine", "q35", "-accel", args.accel,
         "-cpu", "host" if args.accel == "kvm" else "max", "-smp", str(args.cpus), "-m", "1024",
         "-nodefaults", "-display", "none", "-nic", "none", "-no-reboot",
-        "-device", "VGA", "-device", "qemu-xhci,id=usb",
+        "-device", "VGA",
         "-drive", f"if=pflash,format=raw,readonly=on,file={os.environ['OVMF_CODE']}",
         "-drive", f"if=pflash,format=raw,file={vars_file}",
         "-drive", f"if=none,id=boot,format=raw,readonly=on,file={disk}",
-        "-device", "usb-storage,bus=usb.0,drive=boot,bootindex=1", "-serial", f"file:{serial}",
+        "-serial", f"file:{serial}",
     ]
+    if args.storage == "ahci":
+        argv += ["-device", "ide-hd,bus=ide.0,drive=boot,bootindex=1"]
+    else:
+        argv += ["-device", "qemu-xhci,id=usb", "-device", "usb-storage,bus=usb.0,drive=boot,bootindex=1"]
     (output / "argv.json").write_text(json.dumps(argv, indent=2) + "\n")
     result = "timeout"
     with (output / "qemu.log").open("wb") as log:
@@ -78,11 +83,12 @@ def main():
             end = time.monotonic() + args.timeout
             while vm.poll() is None and time.monotonic() < end:
                 text = serial.read_text(errors="replace") if serial.is_file() else ""
-                if "BL_STORM_FAIL" in text or "=== KERNEL FAULT ===" in text:
+                if any(marker in text for marker in ("BL_STORM_FAIL", "=== KERNEL FAULT ===", "=== HALTED ===")):
                     result = "guest failure"
                     break
                 phases = ("idle", "launch", "user-spin", "unix-eof", "tcp-eof")
-                if ("BL_STORM_PASS " in text and
+                if (f"SMP: {args.cpus}/{args.cpus} CPUs online" in text and "Switched to 'eevdf'" in text and
+                        "BL_STORM_PASS " in text and
                         all(f"BL_LATENCY phase={phase} " in text for phase in phases)):
                     if not args.verify_watchdog or (
                         "BL_LOCK_WATCH_FIXTURE_DONE" in text

@@ -18,6 +18,7 @@
 #include <unistd.h>
 
 #define WORKERS 7
+#define BURSTS 6
 #define RELOADS 8
 #define ROUNDS 32
 #define FIXTURE "/boot/BLSTORM.ELF"
@@ -106,8 +107,7 @@ static int tcp_eof_socket(void)
     need(client >= 0 && connect(client, (struct sockaddr*)&address, length) == 0,
          "TCP loopback connect");
     int server = accept(listener, NULL, NULL);
-    need(server >= 0 && shutdown(server, SHUT_WR) == 0, "TCP loopback FIN");
-    close(server);
+    need(server >= 0 && close(server) == 0, "TCP loopback peer close");
     close(listener);
     return client;
 }
@@ -197,6 +197,29 @@ static void churn(unsigned id)
     close(notify);
 }
 
+static void launch_burst(struct latency *launch)
+{
+    for(unsigned i=0;i<WORKERS;++i){
+        pid_t pid=fork();
+        need(pid>=0,"fork");
+        if(!pid){
+            char id[16],count[16];
+            snprintf(id,sizeof(id),"%u",i);
+            snprintf(count,sizeof(count),"%u",RELOADS);
+            execl(FIXTURE,FIXTURE,id,count,(char*)0);
+            need(0,"initial exec");
+        }
+    }
+    unsigned done=0;
+    while(done<WORKERS){
+        int status=0;
+        pid_t pid=waitpid(-1,&status,WNOHANG);
+        need(pid>=0,"waitpid");
+        if(pid){need(WIFEXITED(status)&&WEXITSTATUS(status)==0,"worker exit");++done;}
+        frame(launch);
+    }
+}
+
 int main(int argc,char **argv)
 {
     if(argc==3){
@@ -215,29 +238,11 @@ int main(int argc,char **argv)
     for (unsigned i = 0; i < SPINNER_SAMPLES; ++i) frame(&idle);
     report("idle", &idle, 0);
     const uint64_t start=nanoseconds();
-    for(unsigned i=0;i<WORKERS;++i){
-        pid_t pid=fork();
-        need(pid>=0,"fork");
-        if(!pid){
-            char id[16],count[16];
-            snprintf(id,sizeof(id),"%u",i);
-            snprintf(count,sizeof(count),"%u",RELOADS);
-            execl(FIXTURE,FIXTURE,id,count,(char*)0);
-            need(0,"initial exec");
-        }
-    }
-    unsigned done=0;
     struct latency launch = {.deadline = start};
-    while(done<WORKERS){
-        int status=0;
-        pid_t pid=waitpid(-1,&status,WNOHANG);
-        need(pid>=0,"waitpid");
-        if(pid){need(WIFEXITED(status)&&WEXITSTATUS(status)==0,"worker exit");++done;}
-        frame(&launch);
-    }
-    report("launch", &launch, WORKERS * RELOADS);
-    printf("BL_STORM_PASS workers=%d execs=%d rounds=%d elapsed_ms=%llu\n",
-           WORKERS,WORKERS*RELOADS,WORKERS*RELOADS*ROUNDS,
+    for (unsigned i = 0; i < BURSTS; ++i) launch_burst(&launch);
+    report("launch", &launch, BURSTS * WORKERS * RELOADS);
+    printf("BL_STORM_PASS bursts=%d workers=%d execs=%d rounds=%d elapsed_ms=%llu\n",
+           BURSTS, WORKERS, BURSTS*WORKERS*RELOADS, BURSTS*WORKERS*RELOADS*ROUNDS,
            (unsigned long long)((nanoseconds()-start)/1000000));
     periodic_with_spinners("user-spin", USER_SPIN);
     periodic_with_spinners("unix-eof", UNIX_EOF);
