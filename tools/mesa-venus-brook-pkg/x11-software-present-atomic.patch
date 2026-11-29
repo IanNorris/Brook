@@ -1,0 +1,66 @@
+--- a/src/vulkan/wsi/wsi_common_x11.c
++++ b/src/vulkan/wsi/wsi_common_x11.c
+@@ -1115,6 +1115,8 @@
+    xcb_connection_t *                           conn;
+    xcb_window_t                                 window;
+    xcb_gc_t                                     gc;
++   /* Software presents larger than one request are drawn here first. */
++   xcb_pixmap_t                                 sw_frame_pixmap;
+    uint32_t                                     depth;
+    VkExtent2D                                   extent;
+ 
+@@ -1516,7 +1518,8 @@
+       if ((max_req_len << 2) < hdr_len + stride_b)
+          return VK_ERROR_SURFACE_LOST_KHR;
+       num_lines = ((max_req_len << 2) - hdr_len) / stride_b;
+-      request_capacity = DIV_ROUND_UP(chain->extent.height, num_lines);
++      /* One more for the copy of the finished frame to the window. */
++      request_capacity = DIV_ROUND_UP(chain->extent.height, num_lines) + 1;
+    }
+ 
+    xcb_void_cookie_t single_cookie;
+@@ -1556,13 +1559,23 @@
+                                image->base.row_pitches[0] * chain->extent.height,
+                                image->base.cpu_map);
+    } else {
++      /* The frame does not fit one request. Sent straight to the window, the
++       * server (Xwayland) may show it between two pieces: the top of this
++       * frame over the bottom of the last one. Draw the pieces into a pixmap
++       * and put the finished frame on the window with a single CopyArea. */
++      if (!chain->sw_frame_pixmap) {
++         chain->sw_frame_pixmap = xcb_generate_id(chain->conn);
++         xcb_create_pixmap(chain->conn, chain->depth, chain->sw_frame_pixmap,
++                           chain->window, chain->extent.width,
++                           chain->extent.height);
++      }
+       int y_start = 0;
+       int y_todo = chain->extent.height;
+       while (y_todo) {
+          int this_lines = MIN2(num_lines, (unsigned)y_todo);
+          cookies[request_count++] =
+             xcb_put_image_checked(chain->conn, XCB_IMAGE_FORMAT_Z_PIXMAP,
+-                                  chain->window,
++                                  chain->sw_frame_pixmap,
+                                   chain->gc,
+                                   image->base.row_pitches[0] / 4,
+                                   this_lines,
+@@ -1572,6 +1585,10 @@
+          y_start += this_lines;
+          y_todo -= this_lines;
+       }
++      cookies[request_count++] =
++         xcb_copy_area_checked(chain->conn, chain->sw_frame_pixmap,
++                               chain->window, chain->gc, 0, 0, 0, 0,
++                               chain->extent.width, chain->extent.height);
+    }
+ 
+    /* PutImage does not generate Present events. The geometry reply establishes
+@@ -2472,6 +2489,8 @@
+ 
+    for (uint32_t i = 0; i < chain->base.image_count; i++)
+       x11_image_finish(chain, pAllocator, &chain->images[i]);
++   if (chain->sw_frame_pixmap)
++      xcb_free_pixmap(chain->conn, chain->sw_frame_pixmap);
+ #ifdef HAVE_X11_DRM
+    xcb_void_cookie_t cookie;
+    xcb_unregister_for_special_event(chain->conn, chain->special_event);

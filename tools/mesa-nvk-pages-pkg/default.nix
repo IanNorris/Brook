@@ -1,5 +1,8 @@
 { pkgs ? import ../../nix/nixpkgs.nix {}
 , largeVa ? true
+# Frames larger than one X request are drawn to a pixmap and copied to the
+# window in one request, so Xwayland cannot show half of one.
+, atomicPresent ? true
 }:
 
 let
@@ -8,6 +11,7 @@ let
     vulkanDrivers = [ "nouveau" ];
   }).overrideAttrs (old: {
     patches = (old.patches or [ ]) ++ [ ../mesa-venus-brook-pkg/x11-software-present-wait.patch ]
+      ++ pkgs.lib.optional atomicPresent ../mesa-venus-brook-pkg/x11-software-present-atomic.patch
       ++ pkgs.lib.optional largeVa ./prefer-large-va.patch ++ [ ./brook-memory-budget.patch ];
     # Pinned nixpkgs declares this output even with Dozen disabled.
     postInstall = old.postInstall + ''
