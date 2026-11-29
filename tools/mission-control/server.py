@@ -493,9 +493,12 @@ class App:
         thread = body.get("thread")
         if not isinstance(thread, str) or not ID_RE.match(thread):
             raise HttpError(400, "'thread' is required")
+        only = body.get("id")  # optional: mark just this one message, not the whole thread
+        if only is not None and (not isinstance(only, str) or not ID_RE.match(only)):
+            raise HttpError(400, "'id' must be a message id")
         changes = []
         for mid, m in self.store.data["messages"].items():
-            if m.get("thread") != thread or m.get("from") == by or by in (m.get("readBy") or []):
+            if (only is not None and mid != only) or m.get("thread") != thread or m.get("from") == by or by in (m.get("readBy") or []):
                 continue
             m["readBy"] = list(m.get("readBy") or []) + [by]
             changes.append(("put", "messages", mid, m))

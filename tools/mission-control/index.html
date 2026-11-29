@@ -849,7 +849,7 @@
     if (!deviceToken) { openChat(it.thread); return; }
     btn.disabled = true;
     try {
-      const r = await fetch('/api/messages/read', { method: 'POST', headers: devHeaders({ 'Content-Type': 'application/json' }), body: JSON.stringify({ thread: it.thread }) });
+      const r = await fetch('/api/messages/read', { method: 'POST', headers: devHeaders({ 'Content-Type': 'application/json' }), body: JSON.stringify({ thread: it.thread, id: it.id }) });
       if (r.status === 401) { dropDevice(); throw new Error('unpaired'); }
       if (!r.ok) throw new Error('HTTP ' + r.status);
     } catch (e) { btn.disabled = false; btn.textContent = 'Retry'; }

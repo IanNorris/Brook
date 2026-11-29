@@ -496,6 +496,15 @@ class MissionControlTest(unittest.TestCase):
         self.assertEqual(len(self.hreq("GET", "/api/messages?unread_by=ian")["messages"]), 1)  # his own are never unread to him
         # read receipts: device marks as ian; agent token marks as an agent
         self.assertEqual(self.hstatus("POST", "/api/messages/read", {"thread": "ian"}), 401)
+        # regression: acknowledging one message must not mark its whole thread read
+        ma = self.hreq("POST", "/api/messages", {"thread": "t-ack", "from": "a", "to": "ian", "text": "one"}, bearer=self.token)
+        mb = self.hreq("POST", "/api/messages", {"thread": "t-ack", "from": "a", "to": "ian", "text": "two"}, bearer=self.token)
+        self.assertEqual(self.hreq("POST", "/api/messages/read", {"thread": "t-ack", "id": ma["id"]}, device=tok)["marked"], 1)
+        got = {m["id"]: m.get("readBy") or [] for m in self.hreq("GET", "/api/messages?thread=t-ack")["messages"]}
+        self.assertEqual((got[ma["id"]], got[mb["id"]]), (["ian"], []))
+        self.assertEqual(self.hreq("POST", "/api/messages/read", {"thread": "t-ack", "id": ma["id"]}, device=tok)["marked"], 0)
+        self.assertEqual(self.hstatus("POST", "/api/messages/read", {"thread": "t-ack", "id": "bad id"}, device=tok), 400)
+        self.assertEqual(self.hreq("POST", "/api/messages/read", {"thread": "t-ack"}, device=tok)["marked"], 1)
         self.assertEqual(self.hreq("POST", "/api/messages/read", {"thread": "agent-1"}, device=tok)["marked"], 1)
         self.assertEqual(self.hreq("POST", "/api/messages/read", {"thread": "agent-1"}, device=tok)["marked"], 0)
         self.assertEqual(self.hreq("GET", "/api/messages?thread=agent-1")["messages"][0]["readBy"], ["ian"])
