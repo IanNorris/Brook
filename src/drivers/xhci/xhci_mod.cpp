@@ -1954,16 +1954,11 @@ static InputDeviceOps g_usbKbdOps = { "usb_kbd", nullptr };
 
 // Track previous report for key up/down detection
 
-// Key presses seen (any USB keyboard) and the latest scancodes, reported
-// from the hotplug worker so typing is visible on the console.
-static volatile uint32_t g_keyPresses = 0;
-static volatile uint8_t g_keyRecent[16];
+// One readiness event when the first USB key arrives.
+static uint32_t g_keyPresses;
 static void XhciPushKey(uint8_t scancode, bool pressed, uint8_t modifiers)
 {
-    if (pressed) {
-        const uint32_t n = __atomic_fetch_add(&g_keyPresses, 1, __ATOMIC_RELAXED);
-        g_keyRecent[n % 16] = scancode;
-    }
+    if (pressed) __atomic_add_fetch(&g_keyPresses, 1, __ATOMIC_RELAXED);
     InputEvent ev{};
     ev.type = pressed ? InputEventType::KeyPress : InputEventType::KeyRelease;
     ev.scanCode = scancode;
@@ -4788,20 +4783,10 @@ static void XhciHotplugThread(void*)
         XhciUacHotplugTick();
         XhciPollDrainEvents();
         XhciFidoCheckTimeouts();
-        // Echo the first keyboard input on the console (bounded).
-        static uint32_t reported = 0;
-        const uint32_t keys = __atomic_load_n(&g_keyPresses, __ATOMIC_RELAXED);
-        if (keys != reported && reported < 64) {
-            char text[80]; XhciText t{text, sizeof(text), 0};
-            uint32_t first = keys >= 8 ? keys - 8 : 0;
-            if (reported > first) first = reported;
-            for (uint32_t k = first; k < keys; ++k) {
-                t.s(" 0x"); t.x(g_keyRecent[k % 16], 2);
-            }
-            text[t.len] = 0;
-            KPrintf("xhci: USB keyboard input: %u key presses (scancodes%s)%s\n", keys, text,
-                    keys >= 64 ? "; further key logging suppressed" : "");
-            reported = keys;
+        static bool keyboardReported;
+        if (!keyboardReported && __atomic_load_n(&g_keyPresses, __ATOMIC_ACQUIRE)) {
+            keyboardReported = true;
+            KPrintf("xhci: USB keyboard input ready\n");
         }
         static uint32_t mouseReported = 0;
         const uint32_t moves = __atomic_load_n(&g_mouseReports, __ATOMIC_RELAXED);

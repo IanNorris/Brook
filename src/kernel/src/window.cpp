@@ -1,3 +1,4 @@
+#include "session_lock.h"
 #include "boot_timing.h"
 #include "boot_timing_runtime.h"
 #include "chrome_material.h"
@@ -1455,6 +1456,7 @@ WmHitResult WmHitTest(int32_t mx, int32_t my)
 
 static void FocusWindowLocked(int idx)
 {
+    if (SessionLocked()) return;
     g_taskbarPageTarget = -1;
     if (idx < 0 || idx >= static_cast<int>(WM_MAX_WINDOWS)) return;
     if (!g_windows[idx].proc) return;
@@ -2185,6 +2187,7 @@ uint64_t WmCaptureProtectionEpoch()
 
 int WmCheckWindowCapture(uint32_t id, uint64_t incarnation)
 {
+    if (SessionLocked()) return -13;
     VfbGuard guard;
     if (!id || id > WM_MAX_WINDOWS) return -2;
     const auto& window = g_windows[id - 1];
@@ -3835,6 +3838,7 @@ static bool DesktopLayerLocked(const Window& w,WmDesktopLayer& out,bool retain) 
     return true;
 }
 bool WmAcquireDesktopLayers(WmDesktopLayers* out) {
+    if (SessionLocked()) return false;
     if(!out)return false;
     *out={};bool success=true;
     { VfbGuard guard;int sorted[WM_MAX_WINDOWS];const uint32_t count=WmGetZOrder(sorted,WM_MAX_WINDOWS);
@@ -4274,6 +4278,7 @@ int64_t WmQuerySourceCommit(uint32_t wmId,uint64_t incarnation,uint64_t generati
 
 bool WmReserveCapture(Process* proc,uint32_t wmId,uint32_t width,uint32_t height,WmCaptureToken* out)
 {
+    if (SessionLocked()) return false;
     VfbGuard guard;
     auto* win=WmFindWindowById(proc,wmId);
     if (!win || !width || !height || !out || win->publicationGeneration>=~uint64_t{0}-1) return false;
@@ -4304,6 +4309,7 @@ bool WmReserveBoundCapture(const WmCaptureToken& binding,uint32_t width,uint32_t
 }
 bool WmCaptureCurrent(const WmCaptureToken& token)
 {
+    if (SessionLocked()) return false;
     VfbGuard guard;return CaptureWindowLocked(token)!=nullptr;
 }
 bool WmCompleteCapture(const WmCaptureToken& token)
@@ -4440,9 +4446,16 @@ bool WmInputPush(Window* win, const InputEvent& ev, int16_t localX, int16_t loca
     return true;
 }
 
+void WmDiscardLockedInput()
+{
+    VfbGuard guard;
+    for (auto& window : g_windows)
+        __atomic_store_n(&window.inputTail, __atomic_load_n(&window.inputHead, __ATOMIC_ACQUIRE), __ATOMIC_RELEASE);
+}
+
 uint32_t WmInputPop(Window* win, Window::WmInputEvent* out, uint32_t max)
 {
-    if (!win || !out || !max) return 0;
+    if (SessionLocked() || !win || !out || !max) return 0;
     uint32_t produced = 0;
     while (produced < max)
     {

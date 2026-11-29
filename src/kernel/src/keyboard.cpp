@@ -1,4 +1,5 @@
 // keyboard.cpp — compiled with -mgeneral-regs-only (ISR file).
+#include "session_lock.h"
 #include "keyboard.h"
 #include "keyboard_layout.h"
 #include "vfs.h"
@@ -137,7 +138,7 @@ extern "C" void KbdIrqHandlerInner(void)
     // SerialPrintf here — this is a temporary diagnostic). Remove once F12's code
     // is known and the direct binding is corrected.
     if (g_ctrlHeld)
-        SerialPrintf("KBD: ctrl+scancode=0x%x e0=%d\n", (unsigned)sc, (int)g_e0Prefix);
+        if (!SessionLocked()) SerialPrintf("KBD: ctrl+scancode=0x%x e0=%d\n", (unsigned)sc, (int)g_e0Prefix);
 
     // Ctrl+Shift+ScrollLock → NON-DESTRUCTIVE hang dump (BRO-176). Reuses the
     // ScrollLock scancode (0x46) which is proven to reach this handler, with
@@ -367,6 +368,7 @@ extern "C" void KbdPushCodepoint(uint16_t cp)
 
 void KbdPushChar(char c)
 {
+    if (SessionLocked()) return;
     BufPush(c);
 }
 

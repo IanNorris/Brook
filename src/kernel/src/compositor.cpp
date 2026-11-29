@@ -1,3 +1,5 @@
+#include "session_lock.h"
+#include "rtc.h"
 #include "boot_timing_runtime.h"
 #include "chrome_material.h"
 #include "chrome_alpha.h"
@@ -479,6 +481,7 @@ static uint32_t g_debugFrameWindowId;
 static uint64_t g_debugFrameWindowIncarnation;
 static uint64_t g_debugFrameProtectionEpoch;
 static uint64_t g_captureSceneRevision=1;
+static uint64_t g_debugFrameSessionEpoch;
 static bool g_debugFrameOverlay=false;
 static bool g_debugFrameOverlayCursor=true;
 static uint32_t g_debugFrameFlags; // BROOK_DEBUG_FRAME_FLAG_* of the pending root capture
@@ -510,7 +513,8 @@ static constexpr uint64_t DEBUG_FRAME_LEASE_MS=30000;
 
 static void ExpireDebugFrameLocked()
 {
-    if (g_debugFrame.token && ApicTickCount()>=g_debugFrameDeadline)
+    if (g_debugFrame.token && (ApicTickCount()>=g_debugFrameDeadline ||
+        g_debugFrameSessionEpoch!=SessionLockCaptureEpoch()))
         g_debugFrame={};
 }
 
@@ -530,6 +534,7 @@ DebugFrameSnapshot CompositorRequestDebugFrame(uint64_t owner,bool overlay,bool 
     g_debugFrameOwner=owner;
     g_debugFrameWindowId=windowId;
     g_debugFrameWindowIncarnation=windowIncarnation;
+    g_debugFrameSessionEpoch=SessionLockCaptureEpoch();
     g_debugFrameOverlay=overlay;g_debugFrameOverlayCursor=overlayCursor;g_debugFrameFlags=flags;
     g_debugFrame.state=DebugFrameState::Pending;
     g_debugFrameDeadline=ApicTickCount()+DEBUG_FRAME_LEASE_MS;
@@ -553,6 +558,7 @@ DebugFrameSnapshot CompositorRequestDebugFrameOptions(uint64_t owner,uint32_t fl
                                                       uint64_t windowIncarnation,int* error)
 {
     if(error)*error=0;
+    if(SessionLocked() && windowId){if(error)*error=-13;return {};}
     if (!(flags & BROOK_DEBUG_FRAME_FLAG_WINDOW_BUFFER)) {
         const int result = windowId ? WmCheckWindowCapture(windowId, windowIncarnation) : 0;
         if (result) {
@@ -583,6 +589,7 @@ DebugFrameSnapshot CompositorRequestDebugFrameOptions(uint64_t owner,uint32_t fl
         g_debugFrame={};g_debugOverlayBands={};g_debugOverlaySurfaces={};g_debugFrame.token=token=++g_debugFrameNextToken;
         g_debugFrameOwner=owner;
         g_debugFrameWindowId=windowId;g_debugFrameWindowIncarnation=windowIncarnation;
+        g_debugFrameSessionEpoch=SessionLockCaptureEpoch();
         g_debugFrameOverlay=false;g_debugFrameOverlayCursor=false;g_debugFrameFlags=flags;
         g_debugFrame.state=DebugFrameState::Pending;g_debugFrameWindowFill=true;
         g_debugFrameDeadline=ApicTickCount()+DEBUG_FRAME_LEASE_MS;
@@ -612,7 +619,8 @@ DebugFrameSnapshot CompositorDebugFrameStatus(uint32_t token,uint64_t owner)
 {
     CompositorMutexGuard guard(&g_debugFrameLock);
     ExpireDebugFrameLocked();
-    if (!token || token!=g_debugFrame.token || owner!=g_debugFrameOwner) {
+    if (!token || token!=g_debugFrame.token || owner!=g_debugFrameOwner ||
+        g_debugFrameSessionEpoch!=SessionLockCaptureEpoch()) {
         DebugFrameSnapshot expired{};expired.token=token;expired.state=DebugFrameState::Expired;return expired;
     }
     if (!g_debugFrameOverlay && g_debugFrame.state == DebugFrameState::Ready &&
@@ -683,6 +691,7 @@ int64_t CompositorReadDebugFrame(uint32_t token,uint64_t owner,uint64_t offset,v
     ExpireDebugFrameLocked();
     if(!token || token!=g_debugFrame.token || owner!=g_debugFrameOwner)return -116;
     if(g_debugFrame.state!=DebugFrameState::Ready)return -11;
+    if(g_debugFrameSessionEpoch!=SessionLockCaptureEpoch())return -13;
     if (!g_debugFrameOverlay && g_debugFrameProtectionEpoch != WmCaptureProtectionEpoch()) return -13;
     if (g_debugFrameWindowId) {
         const int result = WmCheckWindowCapture(g_debugFrameWindowId, g_debugFrameWindowIncarnation);
@@ -691,7 +700,8 @@ int64_t CompositorReadDebugFrame(uint32_t token,uint64_t owner,uint64_t offset,v
     const uint64_t length=uint64_t(g_debugFrame.width)*g_debugFrame.height*4;
     if(!destination || bytes>65536 || offset>length || bytes>length-offset)return -22;
     if(bytes)memcpy(destination,reinterpret_cast<const uint8_t*>(g_debugFrame.address)+offset,bytes);
-    if (!g_debugFrameOverlay && g_debugFrameProtectionEpoch != WmCaptureProtectionEpoch()) {
+    if (g_debugFrameSessionEpoch!=SessionLockCaptureEpoch() ||
+        (!g_debugFrameOverlay && g_debugFrameProtectionEpoch != WmCaptureProtectionEpoch())) {
         if (bytes) memset(destination, 0, bytes);
         return -13;
     }
@@ -715,7 +725,8 @@ static void CaptureCompletedDebugFrame(uint64_t epoch,const DebugFrameGeometry& 
 {
     CompositorMutexGuard guard(&g_debugFrameLock);
     ExpireDebugFrameLocked();
-    if (g_debugFrame.state!=DebugFrameState::Pending || g_debugFrameOverlay || g_debugFrameWindowFill) return;
+    if (SessionLocked() || g_debugFrame.state!=DebugFrameState::Pending ||
+        g_debugFrameOverlay || g_debugFrameWindowFill) return;
     if (g_debugFrameWindowId &&
         WmCheckWindowCapture(g_debugFrameWindowId, g_debugFrameWindowIncarnation)) {
         g_debugFrame.state = DebugFrameState::Failed;
@@ -1012,6 +1023,7 @@ static void CaptureUnref(CaptureRequest* request)
 int CompositorCaptureExternal(Process* caller,const WmCaptureToken& token,
                               MappingBacking* lease,int32_t producer,uint32_t source,uint32_t sourceFormat)
 {
+    if (SessionLocked()) return -13;
     if (!CompositorGpuActive() || !lease) return -95;
     if (!GpuCaptureFormatSupported(sourceFormat)) return -22;
     auto* request=static_cast<CaptureRequest*>(kmalloc(sizeof(CaptureRequest)));
@@ -2928,6 +2940,7 @@ static void CompositorLoopWM(bool& clientFrame, uint64_t& captureScene)
     // open menu left by an exited tray service.
     ShellServiceBeginFrame(ApicTickCount());
     CompositorInputWM();
+    if (SessionLocked()) return;
     DragProbeStep();
     // Consume a worker-built launcher only after clicks against the old frame
     // are handled. One snapshot then serves geometry, render and GPU compose.
@@ -3517,6 +3530,14 @@ static void CompositorInputWM()
     bool localSeat = false;
     while (InputPollSeatEvent(&ev, &localSeat))
     {
+        if (localSeat && ev.type==InputEventType::KeyPress && ev.scanCode==0x26 &&
+            (ev.modifiers & INPUT_MOD_SUPER) && SessionLockBegin()) {
+            (void)WmPointerCaptureReleaseByUser();
+            CompositorReconcilePointerCapture();
+            g_globalShortcuts = {};
+            return;
+        }
+        if (ev.sequence && ev.sequence <= SessionLockInputCutoff()) continue;
 #ifndef BROOK_HOST_TEST
         if (ev.type >= InputEventType::MouseMove)
             BootTimingPointerMark(BootPointerEvent::Wm, static_cast<uint8_t>(ev.type));
@@ -4772,6 +4793,14 @@ static void CompositorPresentGPU(uint32_t dirtyMinY, uint32_t dirtyMaxY)
     //    texture, so window animation does NOT dirty this.
     EnsureDesktopTex(gpu);
     if (!g_desktopTex) return;
+    if (SessionLocked()) {
+        UploadLayerTexture(gpu,g_desktopTex,0,0,g_deskWidth,g_deskHeight,0);
+        gpu->BeginFrame(0);
+        GpuComposeLayer(gpu,g_desktopTex,0,0,g_deskWidth,g_deskHeight,
+                        0,0,g_deskWidth,g_deskHeight,false);
+        gpu->EndFrame();
+        return;
+    }
     if (g_desktopTexNeedsFull)
     {
         UploadLayerTexture(gpu,g_desktopTex,0,0,g_deskWidth,g_deskHeight,0);
@@ -5337,7 +5366,8 @@ OutputRect CompositorPrimaryOutputRect()
     return rect;
 }
 
-static bool CompositorFlipSoftware(bool clientFrame = false, bool hardwareCursor = false)
+static bool CompositorFlipSoftware(bool clientFrame = false, bool hardwareCursor = false,
+                                   bool* allOutputs = nullptr)
 {
     CompositorMutexGuard geometry(&g_scanoutMappingLock);
 #if defined(BROOK_SSD_AUTO_RECOVERY) && defined(BROOK_BDW_SCANOUT_FLIP)
@@ -5401,7 +5431,7 @@ static bool CompositorFlipSoftware(bool clientFrame = false, bool hardwareCursor
     } else {
     OutputLayout outputs;
     CompositorGetOutputs(outputs);
-    bool presentedAny=false;
+    bool presentedAny=false, everyOutput=true;
     for(uint32_t i=0;i<outputs.count;++i){
         const auto* backend=outputs.backends[i];
         if(!outputs.enabled(i) || !backend || !backend->Present)continue;
@@ -5412,9 +5442,11 @@ static bool CompositorFlipSoftware(bool clientFrame = false, bool hardwareCursor
         if(local.empty())continue;
         OutputBuffer buffer{};
         const uint32_t id=outputs.backendIds[i];
-        if(backend->AcquireBack && !backend->AcquireBack(id,&buffer))continue;
+        if(backend->AcquireBack && !backend->AcquireBack(id,&buffer)){everyOutput=false;continue;}
         presentedAny=true;
-        flushed|=backend->Present(id,buffer,local)>0;
+        const bool sent=backend->Present(id,buffer,local)>0;
+        everyOutput &= sent;
+        flushed |= sent;
     }
     // No registered output (the layout fell back to the framebuffer size):
     // the framebuffer itself is the one output.
@@ -5426,7 +5458,9 @@ static bool CompositorFlipSoftware(bool clientFrame = false, bool hardwareCursor
         OutputBuffer buffer{};
         if(GopOutputAcquire(0,&buffer))flushed=GopOutputPresent(0,buffer,damage)>0;
     }
+    if(allOutputs)*allOutputs=flushed && everyOutput;
     }
+    if constexpr (!OutputMultiSupported) if(allOutputs)*allOutputs=flushed;
     // Cursor, chrome and kernel-console redraws cannot establish app health.
     if (flushed && clientFrame) CompositorRecordDesktopPresent();
     if(g_scanoutContainsLeasedFrame){
@@ -5493,6 +5527,163 @@ CompositorIdleStats CompositorReadIdleStats(bool reset)
     CompositorMutexGuard geometry(&g_scanoutMappingLock);
     const auto s=g_idleStats;if(reset)g_idleStats={};return s;
 }
+// Only the compositor writes this image. Operator captures copy the same
+// private backbuffer, without reading a potentially stale hardware front.
+static void CaptureLockedFrame(uint64_t epoch)
+{
+    CompositorMutexGuard guard(&g_debugFrameLock);
+    ExpireDebugFrameLocked();
+    if (g_debugFrame.state!=DebugFrameState::Pending ||
+        g_debugFrameSessionEpoch!=SessionLockCaptureEpoch()) return;
+    if (g_debugFrameOverlay || g_debugFrameWindowId || g_debugFrameWindowFill) {
+        g_debugFrame.state=DebugFrameState::Failed;
+        return;
+    }
+    CompositorMutexGuard geometry(&g_scanoutMappingLock);
+    if (!g_backBuffer || g_physFbWidth>g_deskWidth || g_physFbHeight>g_deskHeight) return;
+    if (!EnsureDebugFrameBufferLocked(uint64_t(g_physFbWidth)*g_physFbHeight*4)) return;
+    auto* dst=reinterpret_cast<uint32_t*>(g_debugFrameBuffer.raw());
+    for (uint32_t y=0;y<g_physFbHeight;++y)
+        memcpy(dst+uint64_t(y)*g_physFbWidth,g_backBuffer+uint64_t(y)*g_backBufStride,g_physFbWidth*4);
+    g_debugFrameCleanAddress=0;
+    g_debugFrame.width=g_debugFrame.stride=g_physFbWidth;
+    g_debugFrame.height=g_physFbHeight;
+    g_debugFrame.address=g_debugFrameBuffer.raw();
+    g_debugFrame.source=BROOK_DEBUG_FRAME_SOURCE_FRONT;
+    g_debugFrame.epoch=epoch;
+    g_debugFrame.tick=ApicTickCount();
+    g_debugFrameDeadline=g_debugFrame.tick+DEBUG_FRAME_LEASE_MS;
+    g_debugFrameProtectionEpoch=WmCaptureProtectionEpoch();
+    g_debugFrame.state=DebugFrameState::Ready;
+}
+
+static void DrawLockScreen(const SessionLockView& view)
+{
+    BlitWallpaper();
+    for (uint32_t y=0;y<g_deskHeight;++y) {
+        auto* row=g_backBuffer+uint64_t(y)*g_backBufStride;
+        for (uint32_t x=0;x<g_deskWidth;++x) row[x]=((row[x]&0xfcfcfcu)>>2)|0xff000000u;
+    }
+    char clock[24]{}, masked[LockPasswordMax+1]{};
+    RtcFormatTaskbar(clock,RtcNowLocal(),false);
+    OutputLayout layout;
+    CompositorGetOutputs(layout);
+    for (uint32_t i=0;i<layout.count;++i) {
+        if (!layout.enabled(i)) continue;
+        const auto rect=layout.rect(i);
+        if(rect.x<0 || rect.y<0)continue;
+        auto text=[&](const char* line,int y,const FontAtlas& font,uint32_t colour){
+            const auto width=MeasureConsoleText(line,font);
+            if (width<=rect.w && y>=0 && y+font.lineHeight<=int(rect.h))
+                DrawConsoleText(g_backBuffer,g_backBufStride,g_deskWidth,g_deskHeight,line,
+                                rect.x+(rect.w-width)/2,rect.y+y,colour,font);
+        };
+        const int middle=int(rect.h/2);
+        const auto& title=DesktopFontForScale(200);
+        text(clock,middle-105,title,0xffffff);
+        text("Session locked",middle-49,title,0xffffff);
+        if (view.credential==LockCredential::Absent) {
+            text("Press Enter or click to unlock",middle+14,g_fontAtlas,0xdce9fa);
+        } else if (view.credential==LockCredential::Invalid) {
+            text("Local password unavailable",middle+14,g_fontAtlas,0xf1b7ae);
+        } else {
+            const uint32_t fieldWidth=rect.w>420?400:rect.w;
+            const int left=rect.x+int(rect.w-fieldWidth)/2;
+            if (middle+12+34<=int(rect.h) && rect.x+int(rect.w)<=int(g_deskWidth) &&
+                rect.y+int(rect.h)<=int(g_deskHeight)) {
+                for (int y=middle+12;y<middle+46;++y) {
+                    auto* row=g_backBuffer+uint64_t(rect.y+y)*g_backBufStride+left;
+                    for (uint32_t x=0;x<fieldWidth;++x)
+                        row[x]=(x<2 || x+2>=fieldWidth || y<middle+14 || y>=middle+44)
+                            ? 0xff526b89 : 0xff161f2b;
+                }
+            }
+            const uint32_t glyph=MeasureConsoleText("*",g_fontAtlas);
+            const uint32_t capacity=glyph && fieldWidth>20 ? (fieldWidth-20)/glyph : 0;
+            const uint32_t shown=view.entered<capacity?view.entered:capacity;
+            for (uint32_t j=0;j<shown;++j) masked[j]='*';
+            masked[shown]=0;
+            text(shown?masked:"Password",middle+18,g_fontAtlas,0xffffff);
+            const char* status="Type your password, then press Enter";
+            if (view.result==LockResult::Checking) status="Checking password";
+            if (view.result==LockResult::Incorrect) status="Incorrect password. Try again shortly.";
+            if (view.result==LockResult::Unavailable) status="Password check unavailable. Try again shortly.";
+            text(status,middle+60,g_fontAtlas,0xdce9fa);
+        }
+        if (AgentStatusAvailable()) text("Agent active",middle+93,g_fontAtlas,0xdce9fa);
+    }
+}
+
+static void CompositorLockedFrame()
+{
+    const uint64_t epoch=__atomic_add_fetch(&g_compositorEpoch,1,__ATOMIC_ACQ_REL);
+    DrainDeferredPageFrees(epoch);
+    ShellServiceBeginFrame(ApicTickCount());
+    static uint64_t paintedEpoch, paintedRevision, paintedDisplay, paintedMinute;
+    const auto lockEpoch=SessionLockCaptureEpoch();
+    const bool newLock=paintedEpoch!=lockEpoch;
+    if (newLock) {
+        WmDiscardLockedInput();
+        TtySuppressDisplay(true);
+        g_cursorVisible=false;
+        g_direct={};
+        if (g_primaryPresenter && g_primaryPresenter->setHole) g_primaryPresenter->setHole(nullptr);
+    }
+    {
+        CompositorMutexGuard geometry(&g_scanoutMappingLock);
+        g_presentLease.Clear();
+        if (g_gopWriter) {
+            g_gopWriterRevoked=true;
+            return;
+        }
+#if defined(BROOK_NV_DISPLAY) && !defined(BROOK_HOST_TEST)
+        g_nvGlassLeases={};
+        g_nvGlassPrimaryPresented=false;
+#endif
+    }
+    if (!g_backBuffer) return;
+    SessionLockTick();
+    if (!SessionLocked()) {
+        WmDiscardLockedInput();
+        CompositorMarkDirty();
+        return;
+    }
+    if (!newLock) {
+        InputEvent event{};
+        bool local=false;
+        while (InputPollSeatEvent(&event,&local)) SessionLockSeatEvent(event,local);
+    }
+    const auto view=SessionLockRead();
+    const auto minute=RtcNow()/60;
+    if (newLock || paintedRevision!=view.revision || paintedDisplay!=g_displayGeneration || paintedMinute!=minute) {
+        DisplayPrepareCursor(nullptr,0,0);
+        DisplayCommitCursor();
+#if defined(BROOK_SSD_AUTO_RECOVERY) && defined(BROOK_BDW_SCANOUT_FLIP)
+        BdwCursorUpdate(0,false,0,0,nullptr,0,0,0);
+#endif
+        {
+            CompositorMutexGuard geometry(&g_scanoutMappingLock);
+            if (!g_backBuffer) return;
+            DrawLockScreen(view);
+            g_backBufferOverlayOmitted=false;
+        }
+        bool all=false;
+        if (CompositorGpuActive()) {
+            CompositorPresentGPU(0,g_deskHeight);
+            all=true;
+        } else {
+            CompositorFlipSoftware(false,false,&all);
+        }
+        if (all) {
+            paintedEpoch=lockEpoch;
+            paintedRevision=view.revision;
+            paintedDisplay=g_displayGeneration;
+            paintedMinute=minute;
+        }
+    }
+    CaptureLockedFrame(epoch);
+}
+
 static void CompositorLoop()
 {
     CompositorMutexGuard displayFrame(&g_linearDisplayFrameLock);
@@ -5501,6 +5692,7 @@ static void CompositorLoop()
         return;
     const uint64_t frameStartNs=FrameNowNs();
     CompositorExpirePresentLease();
+    if (SessionLocked()) { CompositorLockedFrame(); return; }
     if (ShutdownReadyForManualPowerOff()) {
         static uint64_t presentedDisplay;
         const uint64_t epoch = __atomic_add_fetch(&g_compositorEpoch, 1, __ATOMIC_ACQ_REL);
@@ -5594,6 +5786,7 @@ static void CompositorLoop()
     if (WmIsActive())
     {
         CompositorLoopWM(clientFrame, captureScene);
+        if (SessionLocked()) { CompositorLockedFrame(); return; }
     }
     else
     {
@@ -6012,6 +6205,7 @@ int CompositorReserveGopWrite(CompositorGopWrite& write,const CompositorPresentR
 {
     if(!regions || !count || count>COMPOSITOR_MAX_REGIONS || !display || !backdrop || !owner)return -22;
     CompositorMutexGuard geometry(&g_scanoutMappingLock);
+    if(SessionLocked())return -11;
     if(g_gopWriter)return -16;
     if(!CompositorCanBlitGopLocked() || CompositorGpuActive())return -95;
     if(!RefreshBackdropStyle() || display!=g_displayGeneration || backdrop!=g_backdropGeneration)return -116;
@@ -6077,7 +6271,7 @@ int CompositorFinishGopWrite(const CompositorGopWrite& write,int result,bool tou
         if(!write.token || write.token!=g_gopWriter || write.owner!=g_gopWriterOwner)return -116;
         const uint64_t tick=ApicTickCount();
         if(!result){
-            if(g_gopWriterRevoked || !RefreshBackdropStyle() || write.display!=g_displayGeneration ||
+            if(SessionLocked() || g_gopWriterRevoked || !RefreshBackdropStyle() || write.display!=g_displayGeneration ||
                write.backdrop!=g_backdropGeneration || (write.partial &&
                (!g_presentLease.Active(tick) || g_presentLease.owner!=write.owner ||
                 (wroteGop && !g_leasedFramePrivacy.matches(privacy)))))result=-116;
@@ -6096,7 +6290,7 @@ int CompositorFinishGopWrite(const CompositorGopWrite& write,int result,bool tou
 #if defined(BROOK_SSD_AUTO_RECOVERY) && defined(BROOK_BDW_SCANOUT_FLIP) && defined(BROOK_BDW_ZERO_COPY_SCANOUT)
         // Only an admitted, completed renderer frame may renew on a clean
         // deferral. Do not resurrect an expired or revoked lease.
-        if(result==-11 && !touched && !g_gopWriterRevoked && !g_scanoutNeedsRepair &&
+        if(result==-11 && !SessionLocked() && !touched && !g_gopWriterRevoked && !g_scanoutNeedsRepair &&
            g_scanoutContainsLeasedFrame && g_presentLease.Active(tick) && g_presentLease.owner==write.owner &&
            RefreshBackdropStyle() && write.display==g_displayGeneration && write.backdrop==g_backdropGeneration &&
            BdwZeroCopyCanHoldFront(write.owner))
@@ -6120,6 +6314,7 @@ int CompositorPresentProbe(uint32_t x,uint32_t y,uint32_t width,uint32_t height,
     int result=0;bool touched=false;
     {
         CompositorMutexGuard geometry(&g_scanoutMappingLock);
+        if(SessionLocked())return -11;
         if(g_gopWriter)return -16;
         if(expectedDisplay && expectedDisplay!=g_displayGeneration)return -116;
         if(expectedBackdrop && (!RefreshBackdropStyle() || expectedBackdrop!=g_backdropGeneration))return -116;
@@ -6180,6 +6375,7 @@ int CompositorPresentRegions(const CompositorPresentRegion* regions,uint32_t cou
     int result=0;bool touched=false;uint32_t minY=~uint32_t{0},maxY=0;
     {
         CompositorMutexGuard geometry(&g_scanoutMappingLock);
+        if(SessionLocked())return -11;
         if(g_gopWriter)return -16;
         const uint64_t now=ApicTickCount();
         if(!RefreshBackdropStyle() || display!=g_displayGeneration || backdrop!=g_backdropGeneration ||
@@ -6246,6 +6442,7 @@ int64_t CompositorPresentNvGlass(uint64_t owner, uint64_t display, void* prime,
     CompositorMutexGuard frame(&g_linearDisplayFrameLock);
     CompositorMutexGuard geometry(&g_scanoutMappingLock);
     const uint64_t now=ApicTickCount();
+    if (SessionLocked())return -11;
     if (!owner || !display || display!=g_displayGeneration ||
         width!=g_deskWidth || height!=g_deskHeight) return -116;
     if (!DesktopNvRendererOwnedBy(owner) || g_gopWriter || !g_presentLease.CanAcquire(owner,now))
@@ -6509,7 +6706,7 @@ void CompositorSetWallpaper(uint32_t* pixels, uint32_t w, uint32_t h)
 uint64_t CompositorScanoutMap(Process* proc,ScanoutMapResult* out)
 {
     CompositorMutexGuard snapshot(&g_scanoutMappingLock);
-    if (!proc || !out || !g_backBuffer || g_managedBackBufferPages) return 0;
+    if (SessionLockEnabled() || !proc || !out || !g_backBuffer || g_managedBackBufferPages) return 0;
     uint64_t bytes=static_cast<uint64_t>(g_backBufStride)*g_deskHeight*4;
     auto* backing=UserMappingBufferSnapshot(reinterpret_cast<uint64_t>(g_backBuffer),(bytes+4095)&~uint64_t{4095});
     if (!backing) return 0;
@@ -6523,6 +6720,7 @@ uint64_t CompositorScanoutMap(Process* proc,ScanoutMapResult* out)
 
 int CompositorScanoutFlip(uint32_t minY, uint32_t maxY)
 {
+    if (SessionLockEnabled()) return -95;
     CompositorMutexGuard geometry(&g_scanoutMappingLock);
     if(g_gopWriter)return -16;
     if (g_managedBackBufferPages) return -95;

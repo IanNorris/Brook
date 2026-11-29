@@ -1,3 +1,4 @@
+#include "session_lock.h"
 #include "agent_status.h"
 #include "../../shared/brook_debug_frame.h"
 #include "core_dump.h"
@@ -6379,6 +6380,10 @@ void DebugHandleCommand(const char* cmd, uint32_t len)
     }
     if (NetStrEq(cmd,"bridge frame") || NetStrEq(cmd,"bridge frame request") ||
         StrStartsWith(cmd,"bridge frame status ") || StrStartsWith(cmd,"bridge frame window ")) {
+        if (SessionLocked() && !DebugChannelReplyAuthenticated()) {
+            DebugChannelSend("{\"frame_error\":\"Authenticated operator required\"}\n");
+            return;
+        }
         DebugFrameSnapshot frame{};
         if (StrStartsWith(cmd,"bridge frame status ")) {
             uint32_t token=0;const char* argument=cmd+20;
@@ -6422,7 +6427,7 @@ void DebugHandleCommand(const char* cmd, uint32_t len)
         // Raw panic capture can be offered only before any exclusion has
         // been armed, because the surviving pixels have no scene metadata.
         uint32_t panicStride=0;
-        const auto* panicFrame=WmCaptureProtectionEpoch()?nullptr:CompositorGetPhysFb(&panicStride);
+        const auto* panicFrame=(SessionLocked() || WmCaptureProtectionEpoch())?nullptr:CompositorGetPhysFb(&panicStride);
         r.text(",\"panic_address\":\"0x");r.number(reinterpret_cast<uint64_t>(panicFrame),true);
         r.text("\",");r.field("panic_stride",panicStride);r.text("}\n");r.send();return;
     }
@@ -9174,6 +9179,10 @@ void DebugHandleCommand(const char* cmd, uint32_t len)
     else if (StrStartsWith(cmd, "inject ")) {
         const char* sub = cmd + 7;
 #ifndef BROOK_HOST_TEST
+        if (SessionLocked()) {
+            DebugChannelSend("inject: desktop is locked\n");
+            return;
+        }
         if (AgentStatusBlocksRemoteInput() && !StrStartsWith(sub, "keyup ")) {
             uint8_t button = 0; bool down = false;
             const bool release = StrStartsWith(sub, "button ") && InjectParseButton(sub + 7, &button, &down) && !down;
@@ -9380,7 +9389,7 @@ void DebugHandleCommand(const char* cmd, uint32_t len)
 
             for (int i = 0; text[i]; i++) {
 #ifndef BROOK_HOST_TEST
-                if (AgentStatusBlocksRemoteInput()) {
+                if (SessionLocked() || AgentStatusBlocksRemoteInput()) {
                     DebugChannelSend("inject: local seat owns input or agent is paused\n");
                     return;
                 }

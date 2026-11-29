@@ -75,7 +75,7 @@ MARKERS = ('usb-read-only', 'audio-muted', 'hw-inventory', 'boot-status', 'boot-
 # Exact /etc contents allowed in the initrd (lower-case FAT names).
 ETC_ALLOWED = {*MARKERS, 'i219-attach', 'i219-reset', 'i219-poll', 'hardware-payload-id', 'resolv.conf', 'machine-id', 'ssl',
                'keyboard-layout', 'timezone', 'brook-tz-offsets', 'localtime',
-               'bridge-v3-operators', 'rtx-update-signer', 'restart-prompt-seconds',
+               'bridge-v3-operators', 'rtx-update-signer', 'restart-prompt-seconds', 'session-lock', 'session-lock.argon2',
                # --session desktop only
                'live-store', 'usb-system', 'usb-system-no-fsck', 'usb-system-force-fsck', 'ext2-writeback-mib', 'ext2-stream-io', 'usb-profile-plan.pub', 'usb-system-trim', 'usb-bot-legacy', 'usb-bot-pipeline', 'usb-uas', 'usb-uas-fixture', 'volatile-desktop', 'hardware-bulk', 'usb-audio-mixer', 'brook-notifications', 'dp-idle-seconds', 'nv-display', 'nv-dp-link-watch', 'nv-dp-reconnect', 'chromium-alsa-device', 'steam-vk-icd',
                # --nv-gsp (GSP-RM M1 bridge verbs) and its firmware record
@@ -443,6 +443,14 @@ def desktop_payload(args, initrd):
     if getattr(args, 'brook_notifications', False):
         fat_write(initrd, 'ETC/brook-notifications', b'1\n')
     embed_terminal_shortcut(initrd)
+    if getattr(args, 'session_lock', False):
+        fat_write(initrd, 'ETC/session-lock', b'1\n')
+        if args.session_lock_record is not None:
+            record = args.session_lock_record.read_bytes()
+            if (len(record) != 56 or record[:8] != b'BRKLCK\x01\x00'
+                    or not any(record[8:24]) or not any(record[24:])):
+                raise SystemExit('Invalid session lock verifier')
+            fat_write(initrd, 'ETC/session-lock.argon2', record)
     fat_write(initrd, 'ETC/volatile-desktop', b'1\n')
     fat_write(initrd, 'ETC/keyboard-layout', (args.keyboard_layout + '\n').encode())
     fat_write(initrd, 'ETC/hardware-bulk', b'1\n')
@@ -886,6 +894,10 @@ def parse_args(argv=None):
                    help='observe both DP links and EDID on the qualified RTX board; disable experimental dp-idle')
     p.add_argument('--nv-dp-reconnect', action='store_true',
                    help='trial RM-assisted recovery of both previously trained RTX DP links')
+    p.add_argument('--session-lock', action='store_true',
+                   help='enable the opt-in kernel session lock and its display fences')
+    p.add_argument('--session-lock-record', type=Path, metavar='VERIFIER',
+                   help='password verifier for --session-lock (see make_session_lock_record.py)')
     p.add_argument('--nv-display', action='store_true',
                    help='desktop image: /etc/nv-display = 1 (RTX head-0 flip presentation at desktop start)')
     p.add_argument('--nv-disp-usage-bounds', action='store_true',
@@ -988,6 +1000,10 @@ def parse_args(argv=None):
         args.nv_dp_link_watch = True
     if args.nv_dp_link_watch and (not args.nv_display or args.session != 'desktop'):
         p.error('--nv-dp-link-watch requires --nv-display --session desktop')
+    if args.session_lock_record is not None and not args.session_lock:
+        p.error('--session-lock-record requires --session-lock')
+    if args.session_lock and args.session != 'desktop':
+        p.error('--session-lock requires --session desktop')
     if args.desktop_profile and args.session != 'desktop':
         p.error('--desktop-profile requires --session desktop')
     profile_timezone = 'Europe/London' if args.desktop_profile == 'ian-rtx' else 'Etc/UTC'

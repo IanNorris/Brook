@@ -1,3 +1,4 @@
+#include "session_lock.h"
 #include "framebuffer_fence.h"
 #include "tty.h"
 #include "tty_framebuffer_gate.h"
@@ -629,7 +630,7 @@ void TtySetRegion(uint32_t x, uint32_t y, uint32_t w, uint32_t h)
 
 void TtySuppressDisplay(bool suppress)
 {
-    __atomic_store_n(&g_displaySuppressed,suppress,__ATOMIC_RELEASE);
+    __atomic_store_n(&g_displaySuppressed,suppress || SessionLocked(),__ATOMIC_RELEASE);
 }
 
 bool TtyDisplaySuppressed(){return __atomic_load_n(&g_displaySuppressed,__ATOMIC_ACQUIRE);}
