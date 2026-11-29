@@ -31,6 +31,7 @@
 #include "nv_gsp_rmapi.h"
 #include "nv_gsp_static.h"
 #include "nv_gmmu.h"
+#include "nv_pt_shadow.h"
 
 namespace brook::nvgsp {
 
@@ -78,14 +79,24 @@ struct M2PtMem {
     VramIo& v;
     VramArena& arena;
     uint32_t pages = 0;
+    PtShadow* shadow = nullptr;   // host copies of the table pages (nv_pt_shadow.h); reads skip the device
     bool alloc(uint64_t* addr, Aperture* aper) {
         if (!arena.alloc(0x1000, 0x1000, addr, true)) return false;
         for (uint32_t i = 0; i < 0x1000; i += 4) v.wr32(*addr + i, 0);
+        if (shadow) shadow->Zeroed(*addr);
         *aper = Aperture::Video; ++pages;
         return true;
     }
-    uint64_t rd64(Aperture, uint64_t a) { return v.rd32(a) | (uint64_t(v.rd32(a + 4)) << 32); }
-    void wr64(Aperture, uint64_t a, uint64_t x) { v.wr32(a + 4, uint32_t(x >> 32)); v.wr32(a, uint32_t(x)); }
+    uint64_t device_rd64(uint64_t a) { return v.rd32(a) | (uint64_t(v.rd32(a + 4)) << 32); }
+    uint64_t rd64(Aperture, uint64_t a) {
+        uint64_t x;
+        if (shadow && shadow->Read(a, &x)) return x;
+        return device_rd64(a);
+    }
+    void wr64(Aperture, uint64_t a, uint64_t x) {
+        v.wr32(a + 4, uint32_t(x >> 32)); v.wr32(a, uint32_t(x));
+        if (shadow) shadow->Write(a, x);
+    }
 };
 
 // A channel RunM2 leaves alive (the CE presenter): what later submissions,

@@ -2,6 +2,7 @@
 // static-info parser (nv_gsp/nv_gsp_static.h) on a hand-built reply.
 #include <cassert>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <map>
 #include <random>
@@ -10,6 +11,8 @@
 #include "nv_gsp/nv_gsp_static.h"
 #include "nv_bar1_aperture.h"
 #include "nv_gsp/nv_vm_pages.h"
+#include "nv_gsp/nv_gsp_m2.h"
+#include "nv_vram_recycle.h"
 
 using namespace brook::nvgsp;
 
@@ -175,7 +178,173 @@ static void TestNvkWholeBoBind() {
     }
 }
 
+// ---- page-table shadow (nv_gsp/nv_pt_shadow.h) behind M2PtMem ------------------------------
+// A VRAM model that counts device accesses, as PRAMIN would see them.
+struct CountingVram {
+    std::map<uint64_t, uint32_t> words;
+    uint64_t reads = 0, writes = 0;
+    uint32_t rd32(uint64_t a) { ++reads; auto it = words.find(a); return it == words.end() ? 0 : it->second; }
+    void wr32(uint64_t a, uint32_t v) { ++writes; words[a] = v; }
+};
+struct ShadowHost {
+    uint32_t live = 0, limit = UINT32_MAX;
+    static void* Page(void* ctx) {
+        auto* h = static_cast<ShadowHost*>(ctx);
+        if (h->live >= h->limit) return nullptr;
+        ++h->live;
+        auto* p = static_cast<uint8_t*>(std::malloc(0x1000));
+        std::memset(p, 0xa5, 0x1000);   // Zeroed must not rely on a clean page
+        return p;
+    }
+    static void Free(void* ctx, void* p) { --static_cast<ShadowHost*>(ctx)->live; std::free(p); }
+};
+constexpr uint64_t kShadowLo = 0x40000000;
+constexpr uint32_t kShadowPages = 4096;
+struct ShadowRig {
+    CountingVram vram;
+    VramArena arena;
+    ShadowHost host;
+    PtShadowHooks hooks{&host, ShadowHost::Page, ShadowHost::Free};
+    std::vector<uint64_t*> slots = std::vector<uint64_t*>(kShadowPages, nullptr);
+    PtShadow shadow;
+    brook::nvdrm::PageOwners<kShadowPages> owners;
+    VramArenaHooks arena_hooks{this,
+        [](void* c, uint64_t bytes, uint64_t align, uint64_t* out) {
+            return static_cast<ShadowRig*>(c)->owners.Take(bytes, align, out); },
+        [](void* c, bool, uint64_t a, uint64_t bytes) {
+            auto* r = static_cast<ShadowRig*>(c);
+            r->shadow.Forget(a, bytes); r->owners.Note(r->owner, a, bytes); }};
+    uint8_t owner = 1;
+    uint64_t root = 0;
+    explicit ShadowRig(bool with_shadow) {
+        arena.lo = arena.next = kShadowLo; arena.hi = kShadowLo + uint64_t(kShadowPages) * 0x1000;
+        owners.Init(kShadowLo); arena.hooks = &arena_hooks;
+        if (with_shadow) shadow.Init(kShadowLo, slots.data(), kShadowPages, &hooks);
+    }
+    ~ShadowRig() { shadow.Clear(); assert(host.live == 0); }
+    template <class F> bool With(F f) {
+        M2PtMem<CountingVram> ptm{vram, arena, 0, shadow.ready() ? &shadow : nullptr};
+        GmmuBuilder<M2PtMem<CountingVram>> b{ptm, kGmmuV2};
+        if (root) b.Adopt(root, Aperture::Video); else if (!b.Init()) return false;
+        root = b.root;
+        return f(b);
+    }
+    uint32_t VerifyAll() {
+        uint32_t cursor = 0, checked = 0; uint64_t a, s, d;
+        M2PtMem<CountingVram> device{vram, arena};
+        return shadow.Verify([&](uint64_t at) { return device.device_rd64(at); }, &cursor, UINT32_MAX, &checked, &a, &s, &d);
+    }
+};
+
+static void TestPtShadow() {
+    constexpr uint64_t S = 4096;
+    // The same random bind/unbind sequence with and without the shadow must leave the same
+    // device words, with far fewer device reads.
+    ShadowRig plain(false), fast(true);
+    std::mt19937_64 rng(2080);
+    struct Live { uint64_t va, bytes; uint8_t limit; };
+    std::vector<Live> live;
+    for (int step = 0; step < 600; ++step) {
+        const bool unmap = !live.empty() && rng() % 3 == 0;
+        uint64_t va, bytes, pa = 0; uint8_t limit = 12; bool sparse = false;
+        if (unmap) {
+            const size_t i = rng() % live.size();
+            // a sparse unmap splits every 2 MiB leaf it covers, and VmPages reserves two splits per call
+            va = live[i].va; bytes = live[i].bytes; sparse = live[i].limit != 21 && (rng() & 1);
+            live.erase(live.begin() + long(i));
+        } else {
+            static const uint8_t shifts[] = {12, 12, 16, 21};
+            limit = shifts[rng() % 4];
+            const uint64_t unit = 1ull << limit;
+            bytes = unit * (1 + rng() % (limit == 21 ? 3 : 24));
+            va = (1ull << 32) * (rng() % 3) + (64ull << 20) * (rng() % 64) + unit * (rng() % 8);
+            pa = 0x200000000ull + unit * (rng() % 4096);
+            bool overlap = false;
+            for (auto& l : live) overlap |= l.va < va + bytes + (4ull << 20) && va < l.va + l.bytes + (4ull << 20);
+            if (overlap) continue;
+            live.push_back({va, bytes, limit});
+        }
+        bool results[2];
+        int k = 0;
+        for (ShadowRig* r : {&plain, &fast}) {
+            VmPageWrites w;
+            results[k++] = r->With([&](auto& b) {
+                return unmap ? VmPages(b).Unmap(va, bytes, sparse, w)
+                             : VmPages(b).Map(va, pa, bytes, limit, Aperture::Video, 0, w); });
+        }
+        assert(results[0] == results[1]);
+        assert(results[0]);
+    }
+    assert(plain.vram.words == fast.vram.words);
+    assert(plain.vram.writes == fast.vram.writes);
+    const uint64_t fast_reads = fast.vram.reads;   // before the comparison below reads the device
+    assert(fast.VerifyAll() == 0);
+    assert(fast.shadow.stats.misses == 0 && fast.shadow.stats.hits > 0);
+    std::printf("pt shadow: device reads %llu -> %llu, writes %llu, pages %u\n",
+                (unsigned long long)plain.vram.reads, (unsigned long long)fast_reads,
+                (unsigned long long)fast.vram.writes, fast.shadow.stats.pages);
+    assert(fast_reads == 0 && plain.vram.reads > 10000);
+
+    // A foreign writer (RM's reserved PDEs): stale until Reload, then exact.
+    {
+        ShadowRig r(true);
+        uint64_t t[3]; Aperture ap[3];
+        assert(r.With([&](auto& b) { return b.Path(0x100000000ull, 3, t, ap); }));
+        const uint64_t slot = t[2] + 8 * 8, pde = gmmu::Pde(0x7654000, Aperture::Video);
+        r.vram.words[slot] = uint32_t(pde); r.vram.words[slot + 4] = uint32_t(pde >> 32);
+        assert(r.VerifyAll() == 1);
+        M2PtMem<CountingVram> device{r.vram, r.arena};
+        for (uint64_t page : t) r.shadow.Reload(page, [&](uint64_t a) { return device.device_rd64(a); });
+        assert(r.VerifyAll() == 0 && r.shadow.stats.reloads == 3);
+        M2PtMem<CountingVram> ptm{r.vram, r.arena, 0, &r.shadow};
+        assert(ptm.rd64(Aperture::Video, slot) == pde);
+    }
+    // A released table page reused as an object page, then as a table again, never reads stale.
+    {
+        ShadowRig r(true);
+        VmPageWrites w;
+        assert(r.With([&](auto& b) { return VmPages(b).Map(0x10000000, 0x200000000ull, 16 * S, 12, Aperture::Video, 0, w); }));
+        const uint32_t pages = r.shadow.stats.pages;
+        assert(pages >= 5 && r.owners.Count(1) == pages);
+        // VAS destroyed: its pages return to the free list (the live glue also forgets them here)
+        assert(r.owners.Release(1) == pages);
+        r.root = 0; r.owner = 2;
+        uint64_t object = 0;
+        assert(r.arena.alloc(0x1000, 0x1000, &object));                  // an object takes the old root
+        assert(r.shadow.stats.pages == pages - 1);
+        for (uint32_t i = 0; i < 0x1000; i += 4) r.vram.wr32(object + i, 0xdeadbeef);
+        M2PtMem<CountingVram> ptm{r.vram, r.arena, 0, &r.shadow};
+        assert(ptm.rd64(Aperture::Video, object) == 0xdeadbeefdeadbeefull);   // from the device
+        assert(r.With([&](auto& b) { return VmPages(b).Map(0x10000000, 0x300000000ull, 16 * S, 12, Aperture::Video, 0, w); }));
+        assert(r.VerifyAll() == 0);
+        const Translation tr = GmmuWalk(ptm, kGmmuV2, r.root, Aperture::Video, 0x10000000 + 5 * S);
+        assert(tr.ok && tr.pa == 0x300000000ull + 5 * S);
+    }
+    // Host allocation failure and the off switch fall back to device reads and stay correct.
+    {
+        ShadowRig r(true);
+        r.host.limit = 2;
+        VmPageWrites w;
+        assert(r.With([&](auto& b) { return VmPages(b).Map(0x20000000, 0x200000000ull, 600 * S, 12, Aperture::Video, 0, w); }));
+        assert(r.shadow.stats.alloc_failures > 0 && r.shadow.stats.pages == 2 && r.shadow.stats.misses > 0);
+        assert(r.VerifyAll() == 0);
+        r.shadow.enabled = false;
+        const uint64_t reads = r.vram.reads;
+        assert(r.With([&](auto& b) { return VmPages(b).Unmap(0x20000000, 600 * S, false, w); }));
+        assert(r.vram.reads > reads);
+        r.shadow.Clear();
+        assert(r.shadow.stats.pages == 0);
+        r.shadow.enabled = true; r.host.limit = UINT32_MAX;
+        assert(r.With([&](auto& b) { return VmPages(b).Map(0x20000000, 0x400000000ull, 600 * S, 12, Aperture::Video, 0, w); }));
+        assert(r.VerifyAll() == 0);   // pages adopted without a copy stay device-read; new ones are exact
+        M2PtMem<CountingVram> ptm{r.vram, r.arena, 0, &r.shadow};
+        const Translation tr = GmmuWalk(ptm, kGmmuV2, r.root, Aperture::Video, 0x20000000 + 599 * S);
+        assert(tr.ok && tr.pa == 0x400000000ull + 599 * S);
+    }
+}
+
 int main() {
+    TestPtShadow();
     TestNvkWholeBoBind();
     TestApertureEviction();
     TestRuntimeLeaves();
