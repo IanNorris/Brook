@@ -67,6 +67,38 @@ static long scene_ctl(int fd,unsigned op,const void *arg,size_t size) {
 static void scene_owner_unref(struct brook_scene_owner *owner) {
     if (owner && !--owner->refs) { close(owner->fd);free(owner); }
 }
+/* Snapshot pixel storage. Every commit of a CPU buffer allocates a copy and the previous
+ * commit's copy is freed. For a 4K window that is 33 MB, above malloc's mmap threshold, so
+ * each commit mapped fresh pages (8,100 page faults and as many zeroed pages) and unmapped the
+ * old ones (a TLB shootdown on every CPU). Blocks of 1 MiB or more are kept here and handed
+ * back for a request of exactly the same size, so a steadily committing window reuses the
+ * same resident memory. At most four blocks are held; the oldest is released first. */
+#define PIXEL_POOL_MIN_BYTES ((size_t)1<<20)
+enum { PIXEL_POOL_SLOTS=4 };
+static struct { uint32_t *pixels;size_t bytes; } g_pixel_pool[PIXEL_POOL_SLOTS];
+static unsigned g_pixel_pool_next;
+static unsigned long long g_pixel_pool_hits,g_pixel_pool_misses;
+static uint32_t *pixel_alloc(size_t bytes) {
+    if (bytes>=PIXEL_POOL_MIN_BYTES) {
+        for (unsigned i=0;i<PIXEL_POOL_SLOTS;++i) if (g_pixel_pool[i].pixels && g_pixel_pool[i].bytes==bytes) {
+            uint32_t *pixels=g_pixel_pool[i].pixels;g_pixel_pool[i].pixels=NULL;g_pixel_pool[i].bytes=0;
+            ++g_pixel_pool_hits;return pixels;
+        }
+        ++g_pixel_pool_misses;
+    }
+    return malloc(bytes);
+}
+static void pixel_free(uint32_t *pixels,size_t bytes) {
+    if (!pixels) return;
+    if (bytes<PIXEL_POOL_MIN_BYTES) { free(pixels);return; }
+    unsigned slot=PIXEL_POOL_SLOTS;
+    for (unsigned i=0;i<PIXEL_POOL_SLOTS;++i) if (!g_pixel_pool[i].pixels) { slot=i;break; }
+    if (slot==PIXEL_POOL_SLOTS) {
+        slot=g_pixel_pool_next;g_pixel_pool_next=(g_pixel_pool_next+1)%PIXEL_POOL_SLOTS;
+        free(g_pixel_pool[slot].pixels);
+    }
+    g_pixel_pool[slot].pixels=pixels;g_pixel_pool[slot].bytes=bytes;
+}
 static void image_ref(void *value) { if (value) ++((struct brook_image *)value)->refs; }
 static void image_unref(void *value) {
     struct brook_image *image=value;
@@ -80,13 +112,13 @@ static void image_unref(void *value) {
         buffer_drop(image->source);
     }
     image_gem_free(image);
-    free(image->pixels);free(image);
+    pixel_free(image->pixels,(size_t)image->width*image->height*4);free(image);
 }
 static struct brook_image *image_snapshot(const uint8_t *src,int w,int h,int stride,uint32_t format) {
     if (!src || w<=0 || h<=0 || w>16384 || h>16384 || stride<0 ||
         (uint64_t)stride<(uint64_t)w*4 || (format!=WL_SHM_FORMAT_ARGB8888 && format!=WL_SHM_FORMAT_XRGB8888)) return NULL;
     struct brook_image *image=calloc(1,sizeof(*image));if (!image) return NULL;
-    image->pixels=malloc((size_t)w*h*4);
+    image->pixels=pixel_alloc((size_t)w*h*4);
     if (!image->pixels) { free(image);return NULL; }
     image->refs=1;image->width=w;image->height=h;image->format=format==WL_SHM_FORMAT_ARGB8888?1:2;image->opaque=image->format==2;
     for (int y=0;y<h;++y) {
