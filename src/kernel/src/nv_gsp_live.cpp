@@ -12,7 +12,7 @@
 //   bridge hardware nv-gsp static [off]        parsed GET_GSP_STATIC_INFO + 1536 raw bytes at off
 //   bridge hardware nv-gsp bar1 map [2m]|unmap|status   interim display handover (nv_gsp_bar1.h)
 //   bridge hardware nv-gsp p5        M2: RM client/device/channel, NOP + semaphore (nv_gsp_m2.h)
-//   bridge hardware nv-gsp gpu stats [on|off|reset]   nv-drm per-channel EXEC timing and
+//   bridge hardware nv-gsp gpu stats [on|hw|off|reset]   nv-drm per-channel EXEC timing and
 //                                    occupancy estimate (nv_gpu_stats.h; off by default)
 // With GSP-RM up, a pre-reset quiesce hook runs the RM fini (UNLOADING_GUEST_DRIVER,
 // FWSEC-SB, booter_unload) before nv-disp's quiesce and the FLR, so WPR2 is cleared.
@@ -655,6 +655,7 @@ const nvgpustats::Hooks g_gpuStatsHooks{
 // and reads PTIMER itself; NvdChanCompleted reads both when it first sees a new seqno. Not
 // yet run on hardware: `implausible` and the raw `last` triple show whether the clocks agree.
 nvgpustats::HwFence g_hwFence[nvgpustats::kMaxChans];
+bool g_hwFenceOn = false;   // `nv-gsp gpu stats hw`: separate, so the driver-view statistics do not depend on the release change
 uint64_t NvdPtimerNs() {
     for (int tries = 0; tries < 3; ++tries) {
         const uint32_t hi = g_bus.rd32(0x9410), lo = g_bus.rd32(0x9400);
@@ -666,14 +667,17 @@ constexpr uint32_t kGpuStatsRows = 8;    // ~560 bytes a row at worst; Out holds
 void NvdGpuStatsVerb(const char* arg) {
     auto& stats = nvgpustats::g_stats;
     stats.SetHooks(&g_gpuStatsHooks);
-    if (!strcmp(arg, "on") || !strcmp(arg, "off")) stats.SetEnabled(arg[1] == 'n');
+    if (!strcmp(arg, "on") || !strcmp(arg, "off") || !strcmp(arg, "hw")) {
+        __atomic_store_n(&g_hwFenceOn, arg[0] == 'h', __ATOMIC_RELEASE);
+        stats.SetEnabled(arg[1] != 'f');
+    }
     else if (!strcmp(arg, "reset")) {
         stats.Reset();
         const auto irq = IrqSpinLockAcquire(&g_gpuStatsLock);
         for (auto& h : g_hwFence) h.Reset();
         IrqSpinLockRelease(&g_gpuStatsLock, irq);
     }
-    else if (*arg) { DebugChannelSend("{\"nv_gsp\":\"error\",\"msg\":\"gpu stats expects on, off or reset\"}\n"); return; }
+    else if (*arg) { DebugChannelSend("{\"nv_gsp\":\"error\",\"msg\":\"gpu stats expects on, hw, off or reset\"}\n"); return; }
     static nvgpustats::Snapshot snap;   // verbs are serialised (g_busy); too large for the stack
     stats.Sample(&snap);
     Out o;
@@ -681,6 +685,7 @@ void NvdGpuStatsVerb(const char* arg) {
     o.ks("scope", "driver estimate from EXEC submit and completion times, not a hardware counter; "
                   "gpu_us includes waiting for a timeslice and ends when the 1 ms poller or an ioctl retires the job; hw splits it at the semaphore release using the GPU timer (newest release only)");
     o.kb("enabled", snap.enabled);
+    o.kb("hw_stamps", __atomic_load_n(&g_hwFenceOn, __ATOMIC_ACQUIRE));
     o.kd("window_ms", snap.window_us / 1000);
     o.kd("any_active_us", snap.any_active_us); o.kd("any_active_permille", nvgpustats::Permille(snap.any_active_us, snap.window_us));
     o.kd("contended_us", snap.contended_us); o.kd("contended_permille", nvgpustats::Permille(snap.contended_us, snap.window_us));
@@ -3138,7 +3143,7 @@ bool NvdChanSubmit(void*, uint32_t chan, const uint64_t* va, const uint32_t* dw,
         const uint64_t sem_va = ch.va + 0x2000;
         p[0] = h::IncHeader(0, h::SEM_ADDR_LO, 3); p[1] = uint32_t(sem_va); p[2] = uint32_t(sem_va >> 32); p[3] = seq;
         p[4] = h::IncHeader(0, h::SEM_EXECUTE, 1); p[5] = h::SEM_EXECUTE_RELEASE | h::SEM_EXECUTE_RELEASE_WFI;
-        if (nvgpustats::g_stats.Enabled()) {            // debug only: also write the GPU's timer (g_hwFence)
+        if (__atomic_load_n(&g_hwFenceOn, __ATOMIC_RELAXED)) {   // debug only: also write the GPU's timer (g_hwFence)
             p[5] |= h::SEM_EXECUTE_RELEASE_TIMESTAMP;
             const uint64_t now_ns = NvdPtimerNs();
             const auto irq = IrqSpinLockAcquire(&g_gpuStatsLock);
@@ -3163,7 +3168,7 @@ uint32_t NvdChanCompleted(void*, uint32_t chan) {
     if (chan >= nvd::kMaxChans || !nvd::g_chan[chan].used) return 0;
     const uint32_t* sem = reinterpret_cast<const uint32_t*>(nvd::g_chan[chan].sem.cpu);
     const uint32_t done = __atomic_load_n(sem, __ATOMIC_ACQUIRE);
-    if (nvgpustats::g_stats.Enabled() && g_rmRunning) {
+    if (__atomic_load_n(&g_hwFenceOn, __ATOMIC_RELAXED) && g_rmRunning) {
         // The release writes the payload and its timestamp together; a second release
         // between the two reads would pair them wrongly, so read the payload again.
         const uint64_t stamp = __atomic_load_n(reinterpret_cast<const uint64_t*>(sem + 2), __ATOMIC_ACQUIRE);
