@@ -47,7 +47,7 @@ struct NvDrmFile {
     KMutex lock;
     nvdrm::File core;
     uint64_t lastPollMs;
-    uint32_t slowGlassWaits;
+    uint32_t slowGlassWaits, glassWaitTimeouts;
 };
 
 // ---- completion poller: queued binds/execs and in-flight fences advance without an ioctl.
@@ -327,9 +327,19 @@ int64_t NvDrmIoctl(NvDrmFile* f, uint64_t cmd, uint64_t arg) {
         r = nvdrm::Ioctl(f->core, u, cmd, arg, false);
         if (trace) {
             const uint64_t elapsed = ApicTickCount() - begin;
-            if (elapsed >= 30 && __atomic_fetch_add(&f->slowGlassWaits, 1, __ATOMIC_RELAXED) % 20 == 0)
-                KPrintf("nv-drm: glass_wait ms=%lu entry=%lu sleeps=%u max_sleep=%lu poll_age=%lu rc=%ld\n",
-                        elapsed, entered - begin, timing.sleeps, timing.maxSleep, timing.maxPollAge, static_cast<long>(r));
+            // Slow successes are sampled. Preserve the first prolonged
+            // timeout even when it falls between samples.
+            bool report = false;
+            if (r == nvdrm::kETIME && elapsed >= 150) {
+                const uint32_t n = __atomic_add_fetch(&f->glassWaitTimeouts, 1u, __ATOMIC_RELAXED);
+                report = n <= 4 || !(n & (n - 1));
+            } else if (elapsed >= 30) {
+                report = __atomic_fetch_add(&f->slowGlassWaits, 1, __ATOMIC_RELAXED) % 20 == 0;
+            }
+            if (report)
+                KPrintf("nv-drm: glass_wait pid=%u ms=%lu entry=%lu sleeps=%u max_sleep=%lu poll_age=%lu rc=%ld\n",
+                        f->core.memory_owner ? f->core.memory_owner->pid : 0, elapsed, entered - begin,
+                        timing.sleeps, timing.maxSleep, timing.maxPollAge, static_cast<long>(r));
         }
     }
     else if (nvdrm::IocType(cmd) == 'd' && nr == nvdrm::kDrmCommandBase + nvdrm::NV_GEM_CPU_PREP) {

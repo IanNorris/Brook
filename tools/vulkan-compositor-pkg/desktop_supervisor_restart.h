@@ -6,7 +6,7 @@
 #include "gpu_window_source_abi.h"
 
 enum { DESKTOP_PROMPT_RESTARTS = 3 };
-enum { DESKTOP_NV_RETRY = 75, DESKTOP_NV_UNSUPPORTED = 78 };
+enum { DESKTOP_NV_RETRY = 75, DESKTOP_NV_COOLDOWN = 77, DESKTOP_NV_UNSUPPORTED = 78 };
 #define DESKTOP_PROMPT_WINDOW_NS 60000000000ull
 #define DESKTOP_STABLE_RUN_NS 30000000000ull
 
@@ -33,6 +33,10 @@ static inline bool desktop_claim_prompt_restart(struct DesktopRestartPolicy *pol
 static inline unsigned desktop_restart_delay(struct DesktopRestartPolicy *policy, int status,
                                              bool clock_ok, uint64_t now_ns, uint64_t runtime_ns)
 {
+    if(status>=0 && WIFEXITED(status) && WEXITSTATUS(status)==DESKTOP_NV_COOLDOWN){
+        policy->retry_s=30;
+        return 30;
+    }
     if (runtime_ns >= DESKTOP_STABLE_RUN_NS)
         policy->retry_s = 1;
 

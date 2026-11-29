@@ -137,7 +137,8 @@ int main(int argc,char **argv){
         const uint64_t runtime_ns=pid>0 && started_ok && finished_ok && finished_ns>=started_ns?
             finished_ns-started_ns:0;
         const unsigned delay=desktop_restart_delay(&restart,status,finished_ok,finished_ns,runtime_ns);
-        if(nvIcd && pid>0 && WIFEXITED(status) && WEXITSTATUS(status)==DESKTOP_NV_RETRY)
+        if(nvIcd && pid>0 && WIFEXITED(status) &&
+           (WEXITSTATUS(status)==DESKTOP_NV_RETRY || WEXITSTATUS(status)==DESKTOP_NV_COOLDOWN))
             fprintf(stderr,"DESKTOP_SUPERVISOR_NV_REARM retry_s=%u\n",delay);
         if(pid>0)fprintf(stderr,"DESKTOP_SUPERVISOR_EXIT status=%d retry_s=%u\n",status,delay);
         sleep_seconds(delay);

@@ -103,10 +103,24 @@ int main(void){
     assert(desktop_sync_retry_delay_us(EAGAIN)==10000);
     assert(desktop_sync_retry_delay_us(ESTALE)==10000);
     assert(!desktop_nv_present_retry_delay_us(EAGAIN,0,1,0));
-    assert(desktop_nv_fence_grace_ns(100,1245000100ull)==1755000000ull);
-    assert(!desktop_nv_fence_grace_ns(100,3000000100ull));
-    assert(!desktop_nv_fence_grace_ns(100,99));
-    assert(!desktop_nv_fence_grace_ns(0,0));
+    assert(DESKTOP_NV_FENCE_INITIAL_NS > 63000000);
+    struct DesktopNvFenceWait slow={0};
+    const uint64_t firstTimeout=1245000000ull;
+    uint64_t at=firstTimeout;
+    assert(desktop_nv_fence_retry_ns(&slow,at)==50000000);
+    assert(slow.timeouts==1);
+    at+=slow.waitNs;
+    assert(desktop_nv_fence_retry_ns(&slow,at)==100000000);
+    // Continue waiting for the same fence until the full window expires.
+    while(at<firstTimeout+DESKTOP_NV_FAILURE_NS){
+        at+=slow.waitNs;
+        const uint64_t delay=desktop_nv_fence_retry_ns(&slow,at);
+        assert((delay!=0)==(at<firstTimeout+DESKTOP_NV_FAILURE_NS));
+    }
+    assert(slow.timeouts>=DESKTOP_NV_MIN_FAILURES);
+    struct DesktopNvFenceWait noClock={0};
+    for(unsigned i=0;i<40 && desktop_nv_fence_retry_ns(&noClock,0);++i){}
+    assert(noClock.requestedNs>=DESKTOP_NV_FAILURE_NS);
     assert(!desktop_nv_present_retry_delay_us(EAGAIN,1,0,0));
     assert(!desktop_nv_present_retry_delay_us(EIO,1,1,16000));
     assert(!desktop_nv_present_retry_delay_us(ENODEV,1,1,16000));

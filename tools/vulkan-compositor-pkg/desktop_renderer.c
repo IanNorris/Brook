@@ -1679,25 +1679,39 @@ static int render_frame(int drm,struct RenderContext *ctx,uint32_t *visible,uint
         statsSubmitStart=monotonic_ns();
         status=brook_vk_quad_pass_submit_backdrop(ctx->quad,scene,words,inputs,count,&output,ctx->plan,&blur,holes);
         const uint64_t waitStart=monotonic_ns();
+        struct DesktopNvFenceWait nvWait={0};
         if(status==BROOK_VK_PENDING){
             stage="nv_quad_wait";
-            status=brook_vk_quad_pass_wait(ctx->quad,1000000000ull);
-            // A scheduler stall can outlast the first wait. Give the same
-            // fence the remainder of a bounded grace period before rearming.
-            const uint64_t grace=desktop_nv_fence_grace_ns(waitStart,monotonic_ns());
-            if(status==BROOK_VK_PENDING && grace)
-                status=brook_vk_quad_pass_wait(ctx->quad,grace);
+            status=brook_vk_quad_pass_wait(ctx->quad,DESKTOP_NV_FENCE_INITIAL_NS);
+            while(status==BROOK_VK_PENDING){
+                const uint64_t next=desktop_nv_fence_retry_ns(&nvWait,monotonic_ns());
+                if(nvWait.timeouts==1)fprintf(stderr,"DESKTOP_NV_GLASS_FENCE_LATE stage=%s\n",stage);
+                if(!next)break;
+                // Hold inputs and the output buffer until the same fence
+                // retires. The scanout lease can expire while waiting.
+                status=brook_vk_quad_pass_wait(ctx->quad,next);
+            }
         }
         if(status==BROOK_VK_PENDING || status==BROOK_VK_UNCERTAIN){
             // Do not release device objects through userspace while work is uncertain.
-            fprintf(stderr,"DESKTOP_NV_GLASS_REARM stage=%s state=%s vk_result=%d elapsed_ms=%llu\n",
+            fprintf(stderr,"DESKTOP_NV_GLASS_REARM stage=%s state=%s vk_result=%d elapsed_ms=%llu timeouts=%u\n",
                 stage,status==BROOK_VK_PENDING?"pending":"uncertain",brook_vk_quad_pass_last_result(ctx->quad),
-                (unsigned long long)((monotonic_ns()-statsSubmitStart)/1000000ull));
-            _exit(DESKTOP_NV_RETRY);
+                (unsigned long long)((monotonic_ns()-statsSubmitStart)/1000000ull),nvWait.timeouts);
+            _exit(status==BROOK_VK_PENDING?DESKTOP_NV_COOLDOWN:DESKTOP_NV_RETRY);
         }
         if(status!=BROOK_VK_COMPLETE){
             fprintf(stderr,"DESKTOP_NV_GLASS_QUAD_REJECTED result=%d\n",brook_vk_quad_pass_last_result(ctx->quad));
             errno=ENOTSUP;
+            goto done;
+        }
+        if(nvWait.timeouts){
+            // The resources are safe to release now. This scene is stale.
+            fprintf(stderr,"DESKTOP_NV_GLASS_FENCE_RETIRED drop=1 timeouts=%u waited_ms=%llu\n",
+                nvWait.timeouts,(unsigned long long)((monotonic_ns()-waitStart)/1000000ull));
+            ++g_nvTiming.dropped;
+            ctx->damage=(struct DesktopDamageState){0};
+            if(g_trackDisplayed)g_trackDisplayed->valid=0;
+            result=3; // recovered fence, no frame presented
             goto done;
         }
         timing[4]=monotonic_ns();
@@ -2775,13 +2789,18 @@ int main(int argc,char **argv){
         stats_tick(0);
         const int rendered=render_frame(drm,&ctx,&visible,&presented,NULL,0,0,1,NULL);
         if(g_nvGlass && rendered>=0)nv_trim_window_sources(drm,&ctx,monotonic_ns());
+        if(!rendered || (g_nvGlass && rendered>0)){failures=0;failureStart=0;}
         if(rendered==2){
             const uint64_t until=idle_until(),now=monotonic_ns();
             (void)desktop_channel_wait(&g_gpuChannel,until>now?(int)((until-now+999999ull)/1000000ull):0);
             continue;
         }
+        if(rendered==3){
+            usleep(16000);
+            continue;
+        }
         if(!rendered){
-            ++frames;failures=0;failureStart=0;
+            ++frames;
             if(nvPresentDelayUs){
                 fprintf(stderr,"DESKTOP_NV_GLASS_PRESENT_RESUMED defers=%u\n",nvPresentDefers);
                 nvPresentDelayUs=nvPresentDefers=0;
@@ -2802,6 +2821,7 @@ int main(int argc,char **argv){
             const unsigned delay=desktop_nv_present_retry_delay_us(
                 failure,g_nvGlass && g_failStage==kNvPresentStage,!limit,nvPresentDelayUs);
             if(delay){
+                failures=0;failureStart=0;
                 if(!nvPresentDelayUs)
                     fprintf(stderr,"DESKTOP_NV_GLASS_PRESENT_BACKPRESSURE errno=%d stage=%s\n",failure,g_failStage);
                 ++nvPresentDefers;
@@ -2811,13 +2831,10 @@ int main(int argc,char **argv){
             }
             if(++failures==1){failureStart=now;fprintf(stderr,"DESKTOP_RENDERER_RETRY errno=%d stage=%s\n",failure,g_failStage);}
             else if(failures%100==0)fprintf(stderr,"DESKTOP_RENDERER_RETRY errno=%d stage=%s\n",failure,g_failStage);
-            if(g_nvGlass && (failure==ENOTSUP || failure==ENODEV || failure==EIO ||
-               (failureStart && now-failureStart>=5000000000ull))){
-                const int unsupported=(failure==ENOTSUP || failure==ENODEV) &&
-                    g_failStage!=kNvPresentStage;
-                fprintf(stderr,"DESKTOP_NV_GLASS_%s stage=%s errno=%d\n",
-                    unsupported?"FALLBACK":"REARM",g_failStage,failure);
-                nvFailed=unsupported?DESKTOP_NV_UNSUPPORTED:DESKTOP_NV_RETRY;
+            if(g_nvGlass && failures>=DESKTOP_NV_MIN_FAILURES && failureStart &&
+               now>=failureStart && now-failureStart>=DESKTOP_NV_FAILURE_NS){
+                fprintf(stderr,"DESKTOP_NV_GLASS_REARM stage=%s errno=%d failures=%u\n",g_failStage,failure,failures);
+                nvFailed=DESKTOP_NV_COOLDOWN;
                 break;
             }
             if(limit && ((failureStart && now>=failureStart && now-failureStart>=5000000000ull) || failures>=500))break;
