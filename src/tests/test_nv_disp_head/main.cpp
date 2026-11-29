@@ -54,6 +54,10 @@ static void TestRealVbios(){
     DcbOutp o{};assert(ParseDcb(v,4,o)&&o.orMask==4&&o.link==1&&o.ccb==7&&o.hashm==0x0f44);
     DpOut dp{};assert(FindDpOut(v,o.hasht,o.hashm,dp)&&dp.entry==0x60e1&&dp.beforeLt==0x611f&&dp.disableLt==0x5c55);
     DpCfg c{};assert(DpDrive(v,dp,0,0,0,c)&&c.dc==0x15&&c.pe==0x01&&c.pu==0x2);
+    DcbOutp gop{};
+    DpOut gopTable{};
+    assert(ParseDcb(v,0,gop)&&gop.type==6&&gop.orMask==2&&gop.link==2);
+    assert(FindDpOut(v,gop.hasht,gop.hashm,gopTable)&&DpDrive(v,gopTable,0,2,1,c));
     HeadConfig hc;hc.base=GopFlipConfig(3840,2160,16384,0xcf,256ull<<20);DpOut out{};
     assert(VbiosHash(Vbios{d.data(),131072})==0xbb33ca0a);                        // the image the scripts came from
     assert(ResolveHeadConfig(Vbios{d.data(),131072},4,hc,out,0xbb33ca0a)&&hc.vpll.N==58&&hc.vpll.fN==0x1800&&hc.vpll.P==3);
@@ -312,6 +316,47 @@ static void TestTrainingFailure(){
     Setup(e,i3,h3,p3,v3);e.sink.dpcd[0x0d]=1;                        // ASSR (eDP)
     assert(Run(p3,0,p3.count,e)==p3.phaseBegin[uint32_t(HPhase::DpTrain)]&&e.tr.err==-9);
 }
+static void TestPowerCycledGopLink()
+{
+    Core c;
+    const Rom rom=MakeRom();
+    const Vbios vb=rom.V();
+    DcbOutp dcb{};
+    DpOut table{};
+    assert(ParseDcb(vb,0,dcb)&&FindDpOut(vb,dcb.hasht,dcb.hashm,table));
+    DpLink link{};
+    link.sor=1;
+    link.link=2;
+    c.sink.dpcd[kDpcdPower]=2;
+    c.sink.dpcd[1]=0x1e; // HBR3 sink with an HBR2 source.
+    memcpy(link.dpcd,c.sink.dpcd,sizeof(link.dpcd));
+    struct Io {
+        Core& core;
+        const Vbios& vb;
+        const DpOut& table;
+        uint32_t waited=0;
+        uint32_t rd(uint32_t a){return core.rd(a);}
+        void wr(uint32_t a,uint32_t v){core.wr(a,v);}
+        void udelay(uint32_t us){waited+=us;}
+        int aux(bool read,uint32_t addr,uint8_t* data,uint32_t count){
+            auto& sink=core.sink;
+            if(!read&&addr==kDpcdPower){assert(count==1&&*data==1);waited=0;}
+            else assert(sink.dpcd[kDpcdPower]==1&&waited>=1000);
+            if(read){sink.Update();memcpy(data,sink.dpcd+addr,count);}
+            else memcpy(sink.dpcd+addr,data,count);
+            return 0;
+        }
+        bool drive(uint32_t,uint8_t pc,uint8_t vs,uint8_t pe,DpCfg& config){
+            return DpDrive(vb,table,pc,vs,pe,config);
+        }
+    } io{c,vb,table};
+    DpTrainResult result{};
+    assert(DpTrain(io,link,result)&&result.crTries>=2&&result.eqTries>=2);
+    assert(c.sink.dpcd[kDpcdLinkBw]==0x14&&c.sink.dpcd[kDpcdTpSet]==0);
+    assert((result.conf[0]&3)==2&&((result.conf[0]>>3)&3)==1);
+    for(uint32_t addr:c.written)assert(addr>=0x61c92c&&addr<0x61ca00);
+}
+
 // ---- AUX transfer (nv_aux_xfer.h) against the controller model
 static void TestAux(){
     Core c;struct Io{Core& c;uint32_t rd(uint32_t a){return c.rd(a);} void wr(uint32_t a,uint32_t v){c.wr(a,v);} void udelay(uint32_t){}} io{c};
@@ -462,6 +507,7 @@ static void Dump(){
 }
 int main(int argc,char** argv){
     if(argc>1&&!strcmp(argv[1],"--dump")){Dump();return 0;}
+    TestPowerCycledGopLink();
     TestAux();TestHeadRunner();
     TestVbios();TestRealVbios();TestPllAndSf();TestCoreWords();TestDefaultStreamGolden();TestUsageBoundsTrial();
     TestUnblankSegment();TestHeadPlan();TestRefusesWhenHead0Pending();TestUndocumentedResetLogged();TestRungSupervisorFailsFast();TestOpenStageReleased();TestHead0FlagFinishesStages();TestAbortUnkicked();
