@@ -6,6 +6,7 @@ import struct
 import sys
 import tempfile
 import unittest
+from unittest import mock
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -35,6 +36,10 @@ class Env(unittest.TestCase):
         self.old = dict(os.environ)
         os.environ['XDG_DATA_HOME'] = str(self.root / 'share')
         os.environ['HOME'] = str(self.root)
+        os.environ.pop('FLATPAK_USER_DIR', None)
+        entry_dirs = brook_apps.entry_dirs
+        self.enterContext(mock.patch.object(brook_apps, 'entry_dirs',
+                                            side_effect=lambda: entry_dirs()[:2]))
 
     def tearDown(self):
         os.environ.clear()
