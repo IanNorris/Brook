@@ -593,6 +593,11 @@ static int xwayland_start(const char *server,const char *helper,const char *disp
         args[n++]=(char *)server;args[n++]=(char *)display;args[n++]="-rootless";
         args[n++]="-wm";args[n++]=wm_fd;args[n++]="-displayfd";args[n++]=display_fd;
         args[n++]="-nolisten";args[n++]="tcp";args[n++]="-noreset";args[n++]="-ac";
+        /* Mesa's software X11 WSI sends a frame as PutImage requests cut at the server's
+         * maximum request length (16 MB by default), and Xwayland may commit the window
+         * between two pieces: a fixed tear line in a 4K game. With a larger limit a frame up
+         * to 64 MB is one request, which the server applies atomically. */
+        args[n++]="-maxbigreqsize";args[n++]="64";
         if (software) { args[n++]="-shm";args[n++]="+extension";args[n++]="GLX";args[n++]="+iglx"; }
         else { args[n++]="-glamor";args[n++]="gl"; }
         if (dumb) args[n++]="-dumbSched";
