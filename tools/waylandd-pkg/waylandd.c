@@ -1081,6 +1081,21 @@ static int root_callbacks_due(const struct brook_surface *root,const struct broo
         g_now_us()-root->pace_callback_us>=XWAYLAND_FRAME_MIN_US;
 }
 static struct wl_event_source *g_frame_timer;
+/* The frame clock keeps an absolute 60 Hz deadline. Re-arming a fixed 16 ms
+ * after each tick added the time the loop spent in commits (a 4K snapshot
+ * and source write take several ms) to every period, so a client that draws
+ * on the callback ran below 60 even when its frame fitted in one period. A
+ * tick that is already overdue fires on the next loop pass and restarts the
+ * phase there: missed ticks are dropped, never replayed in a burst. */
+enum { FRAME_CLOCK_PERIOD_US=16667 };
+static uint64_t g_frame_deadline_us;
+static int frame_clock_delay_ms(uint64_t *deadline,uint64_t now_us){
+    uint64_t next=*deadline+FRAME_CLOCK_PERIOD_US;
+    if(!*deadline || next<=now_us || next-now_us>2*FRAME_CLOCK_PERIOD_US){*deadline=now_us;return 1;}
+    *deadline=next;
+    return (int)((next-now_us+999)/1000);
+}
+static int frame_clock_next_ms(uint64_t now_us){return frame_clock_delay_ms(&g_frame_deadline_us,now_us);}
 static void output_refresh_due(uint32_t now);
 static int frame_clock_tick(void *unused) {
     (void)unused;
@@ -1102,7 +1117,7 @@ static int frame_clock_tick(void *unused) {
         if(pending)continue;
         if (root->wm_id || surface->is_cursor) surface_send_frame_callbacks(surface, now);
     }
-    wl_event_source_timer_update(g_frame_timer, 16);
+    wl_event_source_timer_update(g_frame_timer, frame_clock_next_ms(g_now_us()));
     return 0;
 }
 /* Why a surface's committed frame callbacks are not being sent: the same
