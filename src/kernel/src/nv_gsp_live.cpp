@@ -24,6 +24,8 @@
 //   bridge hardware nv-gsp vram dump <offset> <bytes> <path>   read-only: VRAM bytes through
 //                                    PRAMIN (4-byte aligned, <= 64 MiB, inside VRAM) in ~1 ms
 //                                    nv-aux holds, raw to <path>; JSON: bytes, FNV-1a, timings
+//   bridge hardware nv-gsp perf hold [on|busy|off|max <min>]   renewable PERF_BOOST hold (nv_perf_hold.h;
+//                                    off unless /etc/nv-perf-hold), status JSON
 // With GSP-RM up, a pre-reset quiesce hook runs the RM fini (UNLOADING_GUEST_DRIVER,
 // FWSEC-SB, booter_unload) before nv-disp's quiesce and the FLR, so WPR2 is cleared.
 //
@@ -56,6 +58,7 @@
 #include "nv_drm_slots.h"
 #include "nv_gpu_stats.h"
 #include "nv_gpu_telemetry.h"
+#include "nv_perf_hold.h"
 #include "nv_vram_recycle.h"
 #include "nv_vram_heap.h"
 #include "nv_vram_dump.h"
@@ -1713,6 +1716,7 @@ void EventThreadStart() {
 }  // namespace
 
 namespace {
+void PerfHoldBoot();   // perf hold section below
 void AutostartRun(bool display) {
     if (!MarkerSet("/etc/nv-gsp")) { g_autostart.status = "no /etc/nv-gsp"; return; }
     // 27 Nov display A/B split: nv-disp keeps driving the heads, but GSP-RM boots as if headless
@@ -1818,6 +1822,7 @@ void AutostartRun(bool display) {
         d.tiled_bos = MarkerSet("/etc/nv-drm-tiled-bo");
         if (d.tiled_bos) KPrintf("nv-drm: tiled BOs reported (HAS_VMA_TILEMODE): NVK exposes DRM format modifiers\n");
         g_nvGlassPriority = MarkerSet("/etc/nv-glass-priority");
+        PerfHoldBoot();   // /etc/nv-perf-hold (off by default)
         nvgpustats::g_stats.SetHooks(&g_gpuStatsHooks);
         if (MarkerSet("/etc/nv-drm-gpu-stats")) {
             nvgpustats::g_stats.SetEnabled(true);
@@ -2413,6 +2418,121 @@ void PerfVerb(int mode) {   // 0 status, 1 boost (internal 2X), 2 clear, 3 boost
     SpinLockRelease(lock);
     KPrintf("nv-gsp: perf %s: pstate mask 0x%x (rm 0x%x)\n", mode == 1 ? "boost" : mode == 2 ? "clear" : mode == 3 ? "boost public" : "status", pstate, api.status);
     if (mode == 0) OutTelemetry(o, ts, tr, rows, nrows);
+    o.send();
+}
+// `perf hold [on|busy|off|max <minutes>]` (nv_perf_hold.h): an automatic, renewable
+// NV2080_CTRL_CMD_PERF_BOOST (BOOST_TO_MAX, kBoostS), the same public control as `perf boost
+// public`. Off unless /etc/nv-perf-hold (first line `busy` = busy mode, else display mode;
+// optional second line: the cap in minutes) or the verb. The nv_perf_hold thread (low
+// priority) ticks once a second and issues the control as the other RM pollers do: it takes
+// g_busy (so it never runs beside a verb) and try-locks nv-aux (so it never waits behind
+// nv-drm or the display), skipping the tick otherwise; the nv_drm poller is not used because
+// an RM round trip under nv-aux would stall its 1 ms pumping. Policy state is touched only
+// with g_busy held (this thread, the verb); the submit/completion feed is lock-free.
+nvperfhold::Policy g_perfHold;
+nvperfhold::Feed g_perfFeed;
+struct { bool started, has_temp; int temp_c; uint64_t ticks, skipped, last_status; } g_perfHoldRun{};   // temp: the last tick's
+// The die temperature for the guard: the telemetry sampler's last 1 Hz reading, if it is
+// valid and no older than 10 s. Unknown otherwise (sampler off or skipping): the guard is
+// then inactive and the status says null.
+bool NvPerfHoldTemperatureC(int* out) {
+    nvtelem::Sample s;
+    if (!g_telemPub.Read(s) || !s.at_ms || s.temp_mc == nvtelem::kNoTemp) return false;
+    const uint64_t now = NowUs() / 1000;
+    if (now < s.at_ms || now - s.at_ms > 10000) return false;
+    *out = s.temp_mc / 1000;
+    return true;
+}
+void PerfHoldThread(void*) {
+    for (;;) {
+        SchedulerSleepMs(1000);
+        if (!g_perfFeed.On()) continue;
+        if (!g_rmRunning || !g_rm || g_finiDone || !g_gr.up) continue;   // the scrubber scope's subdevice, as PerfVerb
+        if (__atomic_exchange_n(&g_busy, 1u, __ATOMIC_ACQUIRE)) { ++g_perfHoldRun.skipped; continue; }   // a verb is talking to RM
+        if (g_perfFeed.On()) {
+            const uint64_t now = NowUs() / 1000;
+            nvperfhold::Tick t = g_perfFeed.Take();
+            t.now_ms = now;
+            t.display_live = g_ceActiveFlag || g_perfFeed.GlassLive();   // CE presenter up, or the Glass renderer has a channel
+            int temp = 0;
+            t.has_temp = NvPerfHoldTemperatureC(&temp); t.temp_c = temp;
+            g_perfHoldRun.has_temp = t.has_temp; g_perfHoldRun.temp_c = temp;
+            ++g_perfHoldRun.ticks;
+            const bool want = g_perfHold.Step(t);
+            if (g_perfHold.TakeEnteredCap())
+                KPrintf("nv-gsp: perf hold capped after %lu s of holding (max %lu s): stopped renewing until `perf hold on|busy`\n",
+                        (unsigned long)(g_perfHold.HoldSinceArmMs() / 1000), (unsigned long)g_perfHold.MaxHoldS());
+            if (g_perfHold.TakeEnteredHot())
+                KPrintf("nv-gsp: perf hold: GPU at %d C (>= %d C): not renewing until <= %d C\n", temp, nvperfhold::kHotC, nvperfhold::kCoolC);
+            SpinLock* lock = NvAuxSharedLock();
+            if (want && SpinLockTryAcquire(lock)) {   // not acquired: no request this tick, the next one retries
+                const ChipOps* c = ChipForBoot0(g_bus.rd32(0));
+                bool ok = false;
+                if (c) {
+                    RmWait wait; g_rm->wait_deadline_us = NowUs() + 1000000;
+                    GspDoorbell<Bar0Bus, RmSync> bell{g_bus, *c, g_rmSync};
+                    alignas(8) static uint8_t scratch[kRmApiBuf];
+                    LiveRmApi api(g_rm->ch, g_rm->rx, g_rm->rxcap, wait, bell, scratch);
+                    struct { uint32_t flags, duration; } b = {2u, nvperfhold::kBoostS};   // NV2080_CTRL_PERF_BOOST_PARAMS: BOOST_TO_MAX
+                    ok = api.Control(g_gr.scrub.base, g_gr.scrub.base + grh::kSubdevice, 0x2080200au, &b, sizeof(b));
+                    g_perfHoldRun.last_status = api.status;
+                    g_liveEv.total += api.ev.total; g_liveEv.rc += api.ev.rc; g_liveEv.mmu += api.ev.mmu_fault;
+                }
+                SpinLockRelease(lock);
+                g_perfHold.Done(ok, now);
+                if (!ok) KPrintf("nv-gsp: perf hold: PERF_BOOST failed (rm 0x%lx)\n", (unsigned long)g_perfHoldRun.last_status);
+            } else if (want) ++g_perfHoldRun.skipped;
+        }
+        __atomic_store_n(&g_busy, 0u, __ATOMIC_RELEASE);
+    }
+}
+// Arm (Busy/Display) or stop (Off). Callers hold g_busy, or run before the thread exists.
+void PerfHoldSet(nvperfhold::Mode m) {
+    g_perfHold.SetMode(m, NowUs() / 1000);
+    g_perfFeed.SetOn(m != nvperfhold::Mode::Off);
+    if (m == nvperfhold::Mode::Off || g_perfHoldRun.started) return;
+    Process* t = KernelThreadCreate("nv_perf_hold", PerfHoldThread, nullptr, 3);
+    if (t) { g_perfHoldRun.started = true; SchedulerAddProcess(t); }
+    else KPrintf("nv-gsp: perf hold thread failed\n");
+}
+void PerfHoldBoot() {   // /etc/nv-perf-hold: "busy" or anything else (display), optional second line minutes
+    auto* f = VfsOpen("/etc/nv-perf-hold", VFS_O_STREAM); if (!f) return;
+    uint64_t off = 0; char t[32]{};
+    const int n = VfsRead(f, t, sizeof(t) - 1, &off); VfsRelease(f);
+    const bool busy = n >= 4 && t[0] == 'b' && t[1] == 'u' && t[2] == 's' && t[3] == 'y' && (t[4] == '\n' || t[4] == 0 || t[4] == '\r');
+    const char* p = t; while (*p && *p != '\n') ++p;
+    uint32_t min = 0; if (*p) for (++p; *p >= '0' && *p <= '9' && min < 100000; ++p) min = min * 10 + uint32_t(*p - '0');
+    if (min >= nvperfhold::kMaxHoldMinMin && min <= nvperfhold::kMaxHoldMaxMin) g_perfHold.SetMaxHoldS(uint64_t(min) * 60);
+    PerfHoldSet(busy ? nvperfhold::Mode::Busy : nvperfhold::Mode::Display);
+    KPrintf("nv-gsp: perf hold %s from /etc/nv-perf-hold (max %lu s); read with `nv-gsp perf hold`\n",
+            nvperfhold::ModeName(g_perfHold.mode()), (unsigned long)g_perfHold.MaxHoldS());
+}
+void PerfHoldVerb(const char* arg) {
+    Out o; o.raw("{\"nv_gsp\":\"perf hold\"");
+    if (!strcmp(arg, "on")) PerfHoldSet(nvperfhold::Mode::Display);
+    else if (!strcmp(arg, "busy")) PerfHoldSet(nvperfhold::Mode::Busy);
+    else if (!strcmp(arg, "off")) PerfHoldSet(nvperfhold::Mode::Off);
+    else if (!strncmp(arg, "max ", 4)) {
+        uint32_t min = 0; const char* p = arg + 4;
+        for (; *p >= '0' && *p <= '9' && min < 100000; ++p) min = min * 10 + uint32_t(*p - '0');
+        if (*p || min < nvperfhold::kMaxHoldMinMin || min > nvperfhold::kMaxHoldMaxMin) { o.ks("refused", "max expects 1 to 240 (minutes)"); o.send(); return; }
+        g_perfHold.SetMaxHoldS(uint64_t(min) * 60);
+    }
+    else if (*arg) { o.ks("refused", "expected perf hold [on|busy|off|max <minutes>]"); o.send(); return; }
+    const uint64_t now = NowUs() / 1000;
+    const bool has_temp = g_perfHoldRun.has_temp; const int temp = g_perfHoldRun.temp_c;   // as of the last tick
+    o.kb("enabled", g_perfFeed.On()); o.ks("mode", nvperfhold::ModeName(g_perfHold.mode()));
+    o.ks("state", nvperfhold::StateName(g_perfHold.state())); o.kb("active", g_perfHold.active());
+    o.ks("reason", nvperfhold::ReasonName(g_perfHold.reason()));
+    o.kd("requests", g_perfHold.requests()); o.kd("failures", g_perfHold.failures()); o.kh("last_status", g_perfHoldRun.last_status);
+    o.kd("held_s", g_perfHold.HeldMs(now) / 1000);
+    o.kd("hold_since_arm_s", g_perfHold.HoldSinceArmMs() / 1000); o.kd("max_hold_s", g_perfHold.MaxHoldS());
+    o.k("temp_c"); if (has_temp) { if (temp < 0) { o.raw("-"); o.dec(uint64_t(-int64_t(temp))); } else o.dec(uint64_t(temp)); } else o.raw("null");
+    uint64_t age = 0;
+    o.k("last_request_age_ms"); if (g_perfHold.LastRequestAge(now, &age)) o.dec(age); else o.raw("null");
+    o.kd("boost_s", nvperfhold::kBoostS); o.kd("renew_s", nvperfhold::kRenewMs / 1000);
+    o.kb("thread", g_perfHoldRun.started); o.kd("ticks", g_perfHoldRun.ticks); o.kd("skipped", g_perfHoldRun.skipped);
+    o.kb("gr_up", g_gr.up);   // requests wait for the GR golden context (the scrubber scope's subdevice)
     o.send();
 }
 void GrVerb(int mode) {   // 1 golden, 2 off, 0 status
@@ -3361,12 +3481,13 @@ bool NvdVasFlush(void*, uint32_t vas) {
 bool NvdChanCreate(void*, uint32_t vas, uint32_t engine, uint32_t* out) {
     namespace rm = rm570;
     if (vas >= nvd::kMaxVas || !nvd::g_vas[vas].used || engine != 0x01) return false;   // GR only for now
-    bool glass_priority = false;
+    bool glass_priority = false, glass = false;   // glass: the desktop's NV renderer (perf hold's Glass counters)
 #if defined(BROOK_NV_DISPLAY)
-    if (g_nvGlassPriority) {
+    {
         auto* process = ProcessCurrent();
         const uint64_t owner = process ? (process->leaderIncarnation ? process->leaderIncarnation : process->incarnation) : 0;
-        glass_priority = DesktopNvRendererOwnedBy(owner) && DesktopBootRendererAuthorized(process);
+        glass = DesktopNvRendererOwnedBy(owner);
+        if (g_nvGlassPriority) glass_priority = glass && DesktopBootRendererAuthorized(process);
     }
 #endif
     // One chid per channel slot (kMaxChans <= kChidCount): reserving the slot reserves the chid,
@@ -3463,6 +3584,7 @@ bool NvdChanCreate(void*, uint32_t vas, uint32_t engine, uint32_t* out) {
     });
     if (!ok) { if (safe_to_reuse) nvd::g_chanSlots.Release(i); return false; }
     nvgpustats::g_stats.ChanOpen(i, chid, v.pid, s.h_priority_group != 0);
+    g_perfFeed.Open(i, glass);
     { const auto irq = IrqSpinLockAcquire(&g_gpuStatsLock); g_hwFence[i] = {}; g_fenceBusy[i] = {}; IrqSpinLockRelease(&g_gpuStatsLock, irq); }
     ch.used = true; nvd::g_chanSlots.Publish(i); *out = i;
     KPrintf("nv-drm: channel %u (chid %u) in VAS %u, not scheduled until its first EXEC\n", i, chid, vas);
@@ -3479,6 +3601,7 @@ bool NvdChanDestroy(void*, uint32_t chan) {
     });
     nvd::g_chan[chan].used = false;   // its sysmem pages are RM-lifetime regions (freed at RM unload)
     nvgpustats::g_stats.ChanClose(chan);
+    g_perfFeed.Close(chan);
     if (closed) nvd::g_chanSlots.Release(chan);
     return closed;
 }
@@ -3535,6 +3658,7 @@ bool NvdChanSubmit(void*, uint32_t chan, const uint64_t* va, const uint32_t* dw,
             g_hwFence[chan].Submitted(seq, now_ns);
             IrqSpinLockRelease(&g_gpuStatsLock, irq);
         }
+        if (g_perfFeed.On()) g_perfFeed.Submitted(chan, seq, NowUs());   // perf hold (nv_perf_hold.h): off = this branch only
         const uint64_t kva = ch.va + 0x1000 + slot * 32;
         g[ch.gp * 2] = uint32_t(kva); g[ch.gp * 2 + 1] = uint32_t(kva >> 32) | (6u << 10);
         ch.gp = (ch.gp + 1) % 512;
@@ -3566,6 +3690,7 @@ uint32_t NvdChanCompleted(void*, uint32_t chan) {
             IrqSpinLockRelease(&g_gpuStatsLock, irq);
         }
     }
+    if (g_perfFeed.On() && g_perfFeed.Fresh(chan, done)) g_perfFeed.Completed(chan, done, NowUs());   // Glass job time (perf hold)
     if (nvgpustats::g_stats.Enabled() && g_rmRunning) NvdFenceBusySample(chan, nvd::g_chan[chan].chid, done);   // debug only
     return done;
 }
@@ -3852,6 +3977,8 @@ bool NvGspHandle(const char* command) {
     else if (!strcmp(verb, "perf boost")) PerfVerb(1);
     else if (!strcmp(verb, "perf boost public")) PerfVerb(3);
     else if (!strcmp(verb, "perf clear")) PerfVerb(2);
+    else if (!strcmp(verb, "perf hold")) PerfHoldVerb("");
+    else if (!strncmp(verb, "perf hold ", 10)) PerfHoldVerb(verb + 10);
     else if (!strcmp(verb, "ce-present on")) CePresentVerb(1);
     else if (!strcmp(verb, "ce-present off")) CePresentVerb(2);
     else if (!strcmp(verb, "ce-present status")) CePresentVerb(0);

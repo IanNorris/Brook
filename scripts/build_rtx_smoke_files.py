@@ -89,6 +89,8 @@ ETC_ALLOWED = {*MARKERS, 'i219-attach', 'i219-reset', 'i219-poll', 'hardware-pay
                'waylandd-nv-no-layer', 'waylandd-nv-glass-source', 'waylandd-nv-vram-source', 'waylandd-nv-modifiers', 'nv-drm-tiled-bo', 'nv-glass', 'nv-glass-priority', 'lock-watch',
                # opt-in nv-drm per-channel EXEC timing and occupancy (`nv-gsp gpu stats`)
                'nv-drm-gpu-stats',
+               # opt-in automatic PERF_BOOST hold (`nv-gsp perf hold`): first line display|busy, optional minutes cap
+               'nv-perf-hold',
                # the retained /etc/hosts seed container runtimes bind (make_initrd.sh)
                'hosts',
                # trial: Glass waits this many ms after its render fence before presenting
@@ -451,6 +453,9 @@ def desktop_payload(args, initrd):
             fat_write(initrd, 'ETC/nv-drm', b'1\n')
             if args.nv_drm_gpu_stats:  # debug: per-channel EXEC timing and occupancy counters
                 fat_write(initrd, 'ETC/nv-drm-gpu-stats', b'1\n')
+            if args.nv_perf_hold:  # trial: renewable PERF_BOOST hold (display: always with a presenter; busy: while in use)
+                cap = f'{args.nv_perf_hold_max_min}\n' if args.nv_perf_hold_max_min else ''
+                fat_write(initrd, 'ETC/nv-perf-hold', f'{args.nv_perf_hold}\n{cap}'.encode())
         if getattr(args, 'nv_drm_bar1_vram', False):
             fat_write(initrd, 'ETC/nv-drm-bar1-vram', b'1\n')
         if getattr(args, 'nv_drm_bar1_aperture', False):
@@ -921,6 +926,11 @@ def parse_args(argv=None):
     p.add_argument('--nv-drm-gpu-stats', action='store_true',
                    help='with --nv-drm: /etc/nv-drm-gpu-stats (debug: per-channel EXEC timing and occupancy, '
                         'read with the `nv-gsp gpu stats` verb)')
+    p.add_argument('--nv-perf-hold', choices=('display', 'busy'),
+                   help='with --nv-gsp --nv-drm: /etc/nv-perf-hold (trial: renew a 60 s PERF_BOOST every 20 s; display = while a '
+                        'desktop presenter is live, busy = while clients submit; read with `nv-gsp perf hold`)')
+    p.add_argument('--nv-perf-hold-max-min', type=int, metavar='N',
+                   help='with --nv-perf-hold: stop holding after N minutes of continuous hold (1-240; default 60)')
     p.add_argument('--nv-drm-bar1-vram', action='store_true',
                    help='opt in to strict CPU-visible local VRAM through the TU104 BAR1 identity map')
     p.add_argument('--nv-drm-bar1-aperture', action='store_true',
@@ -950,6 +960,10 @@ def parse_args(argv=None):
         p.error('--nv-glass-settle-ms requires --nv-glass and a value from 1 to 200')
     if args.nv_drm_gpu_stats and not (args.nv_drm and args.nv_gsp):
         p.error('--nv-drm-gpu-stats requires --nv-gsp --nv-drm')
+    if args.nv_perf_hold and not (args.nv_drm and args.nv_gsp):
+        p.error('--nv-perf-hold requires --nv-gsp --nv-drm')
+    if args.nv_perf_hold_max_min is not None and (not args.nv_perf_hold or not 1 <= args.nv_perf_hold_max_min <= 240):
+        p.error('--nv-perf-hold-max-min requires --nv-perf-hold and 1 to 240 minutes')
     if args.nv_glass_modifiers and not args.nv_glass_source:
         p.error('--nv-glass-modifiers requires --nv-glass-source')
     if args.nv_glass_vram_source and not args.nv_glass_source:
