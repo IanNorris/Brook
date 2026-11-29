@@ -62,7 +62,7 @@ Browser notifications do not work over plain LAN http, so the page also plays a
 two-note Web Audio chime when a needs-ian row appears or its detail changes
 (not for items already waiting at page load), repeats it every ~5 min while
 anything waits (snooze 30 min in the panel), flashes the tab title and turns
-the favicon dot orange. Sound needs one click on "Enable sound" in the header
+the favicon dot orange. Sound needs one click on "Enable sound" in the header (a "Test sound" button sits beside it; after a reload, any click resumes audio, and the summon panel shows "Click to enable sound" while the browser still blocks it)
 (remembered in localStorage; browsers block audio until a user gesture).
 
 - `POST /api/ack {collection: agents|tasks|summons, id, detail?}` is open on

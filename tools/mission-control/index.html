@@ -241,6 +241,7 @@
       <button type="button" class="small" id="chat-open" aria-controls="chat">Chat<span class="badge" id="chat-badge" hidden></span></button>
       <button type="button" class="small" id="pair-btn">Pair this browser</button>
       <button type="button" class="small" id="sound" aria-pressed="false">Enable sound</button>
+      <button type="button" class="small" id="sound-test">Test sound</button>
       <button type="button" class="small" id="notify" hidden>Notify me</button>
     </div>
   </header>
@@ -252,6 +253,7 @@
           <h2 id="summon-title">Ian needed</h2>
           <button type="button" class="small" id="snooze">Snooze 30 min</button>
         </div>
+        <button type="button" class="small" id="sound-hint" hidden>Click to enable sound</button>
         <ul id="summon-list"></ul>
       </div>
     </section>
@@ -675,6 +677,7 @@
     const snoozed = Date.now() < snoozeUntil;
     $('snooze').textContent = snoozed ? 'Snoozed until ' + hhmm(new Date(snoozeUntil).toISOString()) + ' (resume)' : 'Snooze 30 min';
     syncTitle(items.length > 0);
+    drawSoundHint();
   }
   $('snooze').addEventListener('click', () => {
     snoozeUntil = Date.now() < snoozeUntil ? 0 : Date.now() + 30 * 60000;
@@ -692,40 +695,61 @@
     flashOn = !flashOn; syncTitle(true);
   }, 1000);
 
-  // Chime: two soft sine notes, ~0.5 s.
+  // Chime: two soft sine notes on ONE shared AudioContext, created/resumed inside a user gesture.
   function ensureCtx() {
     if (!actx) { const C = window.AudioContext || window.webkitAudioContext; if (C) actx = new C(); }
-    if (actx && actx.state === 'suspended') actx.resume().catch(() => {});
+    if (actx && actx.state !== 'running' && actx.state !== 'closed') { try { actx.resume().catch(() => {}); } catch (e) { /* ignore */ } }
     return actx;
   }
-  function chime() {
-    const c = ensureCtx();
-    if (!c || c.state !== 'running') return;
-    const t0 = c.currentTime + 0.02;
+  function playNotes(c) {
+    const now = c.currentTime;
     [[784, 0], [1046.5, 0.2]].forEach(([f, dt]) => {
+      const t = now + dt;
       const o = c.createOscillator(), g = c.createGain();
-      o.type = 'sine'; o.frequency.value = f;
-      g.gain.setValueAtTime(0.0001, t0 + dt);
-      g.gain.exponentialRampToValueAtTime(0.18, t0 + dt + 0.02);
-      g.gain.exponentialRampToValueAtTime(0.0001, t0 + dt + 0.3);
+      o.type = 'sine'; o.frequency.setValueAtTime(f, t);
+      g.gain.setValueAtTime(0.25, t);
+      g.gain.exponentialRampToValueAtTime(0.0001, t + 0.4);
       o.connect(g); g.connect(c.destination);
-      o.start(t0 + dt); o.stop(t0 + dt + 0.32);
+      o.start(t); o.stop(now + dt + 0.6);
     });
     lastChime = Date.now();
   }
-  const sbtn = $('sound');
+  // Returns true if played (or queued behind a pending resume); false if the browser still blocks audio.
+  async function chime() {
+    const c = ensureCtx();
+    if (!c) return false;
+    if (c.state !== 'running') { try { await c.resume(); } catch (e) { /* needs a gesture */ } }
+    console.log('[mc] audioContext.state =', c.state);
+    if (c.state !== 'running') { audioBlocked = true; drawSoundHint(); return false; }
+    audioBlocked = false; drawSoundHint();
+    playNotes(c);
+    return true;
+  }
+  let audioBlocked = false;
+  const sbtn = $('sound'), tbtn = $('sound-test');
   function syncSound() {
     sbtn.textContent = soundOn ? 'Sound on' : 'Enable sound';
     sbtn.setAttribute('aria-pressed', String(soundOn));
+  }
+  function drawSoundHint() {
+    const h = $('sound-hint');
+    if (h) h.hidden = !(soundOn && (audioBlocked || (actx ? actx.state !== 'running' : true)) && !$('summon').hidden);
   }
   sbtn.addEventListener('click', () => {
     soundOn = !soundOn;
     try { localStorage.setItem(SOUND_KEY, soundOn ? '1' : '0'); } catch (e) { /* ignore */ }
     syncSound();
-    if (soundOn) { ensureCtx(); setTimeout(chime, 50); }  // confirmation chime
+    if (soundOn) { ensureCtx(); chime(); }  // inside the click gesture; confirmation chime
+    else drawSoundHint();
   });
-  // A remembered "on" still needs a user gesture before the browser lets audio play.
-  const unlock = () => { if (soundOn) ensureCtx(); };
+  tbtn.addEventListener('click', () => { ensureCtx(); chime(); });
+  $('sound-hint').addEventListener('click', () => { ensureCtx(); chime(); });
+  // Any later gesture resumes a suspended context (e.g. after a reload with sound remembered).
+  const unlock = () => {
+    if (!soundOn) return;
+    const c = ensureCtx();
+    if (c) c.resume().then(() => { drawSoundHint(); }, () => {});
+  };
   ['pointerdown', 'keydown', 'touchstart'].forEach((ev) => document.addEventListener(ev, unlock, { passive: true }));
   syncSound();
 
