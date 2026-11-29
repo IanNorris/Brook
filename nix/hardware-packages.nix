@@ -19,12 +19,11 @@ let
     #!${pkgs.bash}/bin/bash
     export PATH=/nix/profile/bin:/boot/BIN
     export HOME=/data/home DISPLAY=:0
+    export XDG_CONFIG_HOME=$HOME/.config XDG_CACHE_HOME=$HOME/.cache XDG_DATA_HOME=$HOME/.local/share
     source ${../data/nix-wrappers/brook-session-env.sh} /tmp || exit 1
     export GDK_BACKEND=wayland,x11 SDL_VIDEODRIVER=wayland
     export FONTCONFIG_FILE=${fonts}/etc/fonts/fonts.conf FONTCONFIG_PATH=${fonts}/etc/fonts
     export XCURSOR_PATH=${cursors}/share/icons XCURSOR_THEME=default
-    export XDG_DATA_DIRS=/nix/profile/share
-    export XDG_CONFIG_HOME=$HOME/.config XDG_CACHE_HOME=$HOME/.cache XDG_DATA_HOME=$HOME/.local/share
     export SSL_CERT_FILE=${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt
     mkdir -p "$XDG_CONFIG_HOME" "$XDG_CACHE_HOME" "$XDG_DATA_HOME"
     exec "$@"

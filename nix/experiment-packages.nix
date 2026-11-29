@@ -38,7 +38,6 @@ let
     export FONTCONFIG_PATH=${fonts}/etc/fonts
     export XCURSOR_PATH=${cursors}/share/icons
     export XCURSOR_THEME=default
-    export XDG_DATA_DIRS=/nix/profile/share
     exec "$@"
     EOF
     cat > $out/bin/brook-ladybird <<'EOF'

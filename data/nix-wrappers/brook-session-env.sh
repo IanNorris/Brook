@@ -13,6 +13,24 @@ fi
 
 export XDG_SESSION_TYPE=wayland
 
+export XDG_DATA_DIRS="${XDG_DATA_DIRS:-/usr/share}"
+case ":$XDG_DATA_DIRS:" in
+    *":/nix/profile/share:"*) ;;
+    *) XDG_DATA_DIRS="/nix/profile/share:$XDG_DATA_DIRS" ;;
+esac
+brook_exports=(/var/lib/flatpak/exports/share)
+if (( EUID != 0 )); then
+    brook_flatpak_data="${FLATPAK_USER_DIR:-${XDG_DATA_HOME:-${HOME:-/data/home}/.local/share}/flatpak}"
+    brook_exports+=("$brook_flatpak_data/exports/share")
+fi
+for brook_export in "${brook_exports[@]}"; do
+    case ":$XDG_DATA_DIRS:" in
+        *":$brook_export:"*) ;;
+        *) XDG_DATA_DIRS="$XDG_DATA_DIRS:$brook_export" ;;
+    esac
+done
+unset brook_export brook_exports brook_flatpak_data
+
 export XDG_CONFIG_DIRS="${XDG_CONFIG_DIRS:-/nix/profile/etc/xdg:/etc/xdg}"
 export GSETTINGS_SCHEMA_DIR="${GSETTINGS_SCHEMA_DIR:-/nix/profile/share/brook/gsettings}"
 

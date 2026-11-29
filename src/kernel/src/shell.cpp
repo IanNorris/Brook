@@ -115,6 +115,16 @@ static char g_shellCwd[256] = "";
 // True while executing a boot script (before scheduler starts)
 static bool g_scriptMode = false;
 
+#define BROOK_SYSTEM_DATA_DIRS "XDG_DATA_DIRS=/nix/profile/share:/nix/store/jmp6v1wk4cwrm0m9ba8ri9ah8y4745g7-brook-fonts-0.1/share:/usr/share:/var/lib/flatpak/exports/share"
+static constexpr char kSystemDataDirs[] = BROOK_SYSTEM_DATA_DIRS;
+static constexpr char kDesktopDataDirs[] = BROOK_SYSTEM_DATA_DIRS
+    ":/data/home/.local/share/flatpak/exports/share";
+#undef BROOK_SYSTEM_DATA_DIRS
+
+const char* ShellLaunchEnvironmentEntry(const char* entry, uint32_t uid) {
+    return entry == kSystemDataDirs && uid == DesktopUid ? kDesktopDataDirs : entry;
+}
+
 // Default environment for spawned processes
 //
 // Exposed via ShellGetDefaultEnvp() so other in-kernel spawners (e.g.
@@ -204,7 +214,7 @@ static constexpr const char* g_defaultEnvp[] = {
     "XDG_CONFIG_DIRS=/nix/profile/etc/xdg:/etc/xdg",
     "GSETTINGS_SCHEMA_DIR=/nix/profile/share/brook/gsettings",
     "XDG_DATA_HOME=/data/home/.local/share",
-    "XDG_DATA_DIRS=/nix/profile/share:/nix/store/jmp6v1wk4cwrm0m9ba8ri9ah8y4745g7-brook-fonts-0.1/share:/usr/share",
+    kSystemDataDirs,
     // Python: avoid write attempts to read-only nix store, skip user site
     "PYTHONDONTWRITEBYTECODE=1",
     "PYTHONNOUSERSITE=1",
@@ -544,7 +554,7 @@ static int SpawnProcess(const char* path, int argc, const char* const* argv,
     LaunchIdentityEnvironment(userEnv, false, uid);
     LaunchIdentityEnvironment(loginEnv, true, uid);
     for (int i = 0; i <= envc; ++i) {
-        launchEnv[i] = defaults[i];
+        launchEnv[i] = ShellLaunchEnvironmentEntry(defaults[i], uid);
         if (defaults[i] && StrEq(defaults[i], "USER=root")) launchEnv[i] = userEnv;
         if (defaults[i] && StrEq(defaults[i], "LOGNAME=root")) launchEnv[i] = loginEnv;
         if (defaults[i] && StrEq(defaults[i], "XCURSOR_SIZE=24")) launchEnv[i] = cursorSize;
@@ -1907,7 +1917,7 @@ Process* ShellCreateDebugJob(int argc, const char* const* argv, const char* cwd,
     const auto* defaults=ShellGetDefaultEnvp();
     for (int i=0;defaults[i];++i) {
         if (n>=127) return nullptr;
-        const char* value=defaults[i];
+        const char* value=ShellLaunchEnvironmentEntry(defaults[i], uid);
         if (StrEq(value,"USER=root")) value=user;
         if (StrEq(value,"LOGNAME=root")) value=login;
         if (StrEq(value,"XCURSOR_SIZE=24")) value=ShellCursorSizeEnv();

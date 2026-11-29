@@ -57,6 +57,7 @@ Process* ShellCreateDebugJob(int argc, const char* const* argv, const char* cwd,
 //
 // Returns a NULL-terminated array of "KEY=VALUE" strings.
 const char* const* ShellGetDefaultEnvp();
+const char* ShellLaunchEnvironmentEntry(const char* entry, uint32_t uid);
 
 // Number of entries (excluding the terminating nullptr) in
 // ShellGetDefaultEnvp().
