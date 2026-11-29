@@ -68,15 +68,26 @@ machine's `last_activity`/`active_agent`/`active_step`; the card shows it, the n
 and the machine's activity and keeps the last 200 actions per machine (`activity.json`, `GET /api/activity?machine=M&limit=10`),
 not in the events feed; cards list the last 10.
 
-## Drop (Ian-only, paired devices)
+## HTTPS and the local CA
 
-`/api/drops` (list), `POST /api/drops {text, to: "all"|<device>, ttl: seconds, burn}`, `GET /api/drops/<id>` (reveal;
-burn-after-reading deletes it when a recipient other than the sender reads it), `DELETE /api/drops/<id>`,
-`GET /api/drops/devices`. Paired devices only: the agent token gets 403 on all of them and `mc` has no drop commands.
-Memory only (never in state.json, files, the archive, events or logs; a restart wipes them), content up to 4 KB, TTL
-default 10 min and at most 24 h, deleted on expiry. Only target devices get WebSocket messages (`drop`, `drop-delete`),
-and those carry metadata only: the content is fetched on Reveal. Responses are `Cache-Control: no-store`.
-Known limitation: plain HTTP on the LAN is not encrypted in transit; serving over TLS is the future fix.
+`./tls-setup` creates a private CA and the server certificate in `<data dir>/tls/` (ca.key and server.key mode 0600; SANs: localhost,
+127.0.0.1, ::1, the host name and LAN address, plus `--san`). When `server.crt`, `server.key` and `ca.crt` are present (`--tls-dir`,
+`MC_TLS=0` to disable) the server speaks TLS on its port, marks the device cookie `Secure`, and serves a plain-HTTP side port 9151
+(`--http-port`, 0 = off) that only returns `/ca.crt` and a fingerprint/install page `/ca`; every other path redirects to https.
+`mc` pins the CA (`MC_CAFILE`, default `<notes>/tls/ca.crt`) and defaults to https when it exists; the WebSocket is wss.
+Without certificates the server stays on plain http (tests, first run).
+
+## Drop (Ian-only, paired devices, end-to-end encrypted)
+
+Each paired browser keeps a non-extractable ECDH P-256 key in IndexedDB and registers its public key (`POST /api/drops/key {pub}`;
+fingerprint shown in the device list as `drop_key`). To send, the browser encrypts for every recipient device (ephemeral ECDH, HKDF-SHA256,
+AES-256-GCM, AAD binds sender and recipient) and posts `POST /api/drops {to: "all"|<device>, ciphertexts: {<device>: {epk, iv, ct}}, ttl, burn}`.
+`GET /api/drops` lists metadata, `GET /api/drops/<id>` returns the caller's own ciphertext (burn after reading deletes it when a recipient other
+than the sender fetches it), `DELETE /api/drops/<id>`, `GET /api/drops/devices` gives names, fingerprints and public keys. The server never
+sees plaintext (a `text` field is rejected), keeps drops in memory only (never in state.json, files, archive, events or logs; restart wipes
+them), caps content at 4 KB and TTL at 24 h, and pushes only metadata, only to the target devices' WebSockets. The agent token gets 403
+on every drop route and `mc` has no drop commands. Threat model: protects against LAN sniffing and server-side reads; not against a
+compromised paired device or altered Mission Control code on the build host. Devices without a key cannot receive drops.
 
 ## Summon Ian
 
@@ -227,5 +238,7 @@ authorization**: an agent must still confirm destructive or permission-changing
 actions through its coordinator, whatever a message says.
 
 ## Test
+
+Includes TLS tests (need an openssl binary or `$OPENSSL`) and a headless-Chromium Drop test (skipped when Chromium and playwright are absent).
 
     python3 test_mission_control.py

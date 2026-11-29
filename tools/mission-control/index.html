@@ -403,7 +403,7 @@
         <label class="chk"><input type="checkbox" id="drop-burn"> Burn after reading</label>
         <button type="submit" class="small" id="drop-send">Drop</button>
       </div>
-      <div class="hint muted" id="drop-hint">Only your paired devices. Kept in server memory, never saved; plain HTTP on the LAN is not encrypted in transit.</div>
+      <div class="hint muted" id="drop-hint">End-to-end encrypted for your paired devices only. The server keeps ciphertext in memory, never saved.</div>
     </form>
   </div>
 </section>
@@ -1094,14 +1094,68 @@
     dropDevice();
   }
 
-  // ---- Drop: Ian-only ephemeral notes between paired devices. Content is never in `state`, never pushed
-  //      (only metadata arrives over the WebSocket) and is fetched on Reveal; cleared on delete, expiry and leaving the tab.
+  // ---- Drop: Ian-only ephemeral notes between paired devices, END-TO-END ENCRYPTED in the browser (WebCrypto).
+  //      This device holds a non-extractable ECDH P-256 private key in IndexedDB and registers only the public key.
+  //      Sender: per recipient an ephemeral ECDH key -> HKDF-SHA256 -> AES-256-GCM. The server stores ciphertext only;
+  //      the WebSocket carries metadata only. Plaintext exists only here, while revealed, and is wiped on hide/leave/expiry.
   const DROP = '__drop';
-  const drops = new Map();        // id -> metadata
-  const revealed = new Map();     // id -> content (only while the Drop tab is open)
-  let dropDevices = [], dropUnseen = new Set(), dropSending = false;
+  const drops = new Map();        // id -> metadata (never content)
+  const revealed = new Map();     // id -> plaintext, only while the Drop tab is open
+  let dropDevices = [], dropUnseen = new Set(), dropSending = false, dropMe = '', dropMyFp = '', dropKeyState = 'checking';
   const dropFetch = (path, opt) => fetch(path, Object.assign({ cache: 'no-store' }, opt || {}));
-  function wipeRevealed() { revealed.clear(); }
+  const hasCrypto = !!(window.crypto && crypto.subtle && window.indexedDB);
+  const enc = new TextEncoder(), dec = new TextDecoder();
+  const b64 = (buf) => { let s = ''; new Uint8Array(buf).forEach((c) => { s += String.fromCharCode(c); }); return btoa(s); };
+  const unb64 = (t) => Uint8Array.from(atob(t), (c) => c.charCodeAt(0));
+  const fpOf = async (raw) => { const h = [...new Uint8Array(await crypto.subtle.digest('SHA-256', raw))].map((x) => x.toString(16).padStart(2, '0')).join(''); return [0, 4, 8, 12].map((i) => h.slice(i, i + 4)).join('-'); };
+  function idb(mode, fn) {
+    return new Promise((res, rej) => {
+      const open = indexedDB.open('mc-drop', 1);
+      open.onupgradeneeded = () => open.result.createObjectStore('keys');
+      open.onerror = () => rej(open.error);
+      open.onsuccess = () => {
+        const tx = open.result.transaction('keys', mode), st = tx.objectStore('keys'); let out;
+        out = fn(st); tx.oncomplete = () => { open.result.close(); res(out instanceof IDBRequest ? out.result : out); }; tx.onerror = () => rej(tx.error);
+      };
+    });
+  }
+  async function myKeyPair(create) {
+    let kp = await idb('readonly', (st) => st.get('me'));
+    if (!kp && create) {
+      kp = await crypto.subtle.generateKey({ name: 'ECDH', namedCurve: 'P-256' }, false, ['deriveBits']);  // private key not extractable
+      await idb('readwrite', (st) => st.put(kp, 'me'));
+    }
+    return kp || null;
+  }
+  async function setupDropKey() {
+    if (!hasCrypto) { dropKeyState = 'unsupported'; return; }
+    try {
+      const kp = await myKeyPair(true);
+      const raw = await crypto.subtle.exportKey('raw', kp.publicKey);
+      const r = await dropFetch('/api/drops/key', { method: 'POST', headers: csrf({ 'Content-Type': 'application/json' }), body: JSON.stringify({ pub: b64(raw) }) });
+      if (r.status === 401) return dropDevice();
+      if (!r.ok) throw new Error('HTTP ' + r.status);
+      dropMyFp = (await r.json()).fp; dropKeyState = 'ready';
+    } catch (e) { dropKeyState = 'failed'; }
+  }
+  async function loadDropDevices(retried) {
+    try {
+      const r = await dropFetch('/api/drops/devices'); if (!r.ok) return;
+      const j = await r.json(); dropMe = j.me; dropDevices = j.devices || [];
+      const mine = dropDevices.find((d) => d.name === dropMe);
+      if (hasCrypto) {
+        const kp = await myKeyPair(false).catch(() => null);
+        let raw = kp ? b64(await crypto.subtle.exportKey('raw', kp.publicKey)) : null;
+        if (!kp || !mine || mine.pub !== raw) { await setupDropKey(); return retried ? undefined : loadDropDevices(true); }  // first load, or the server's copy is stale
+        dropMyFp = mine.fp; dropKeyState = 'ready';
+      } else dropKeyState = 'unsupported';
+      const sel = $('drop-to'), cur = sel.value;
+      sel.replaceChildren(...[['all', 'All my devices']].concat(dropDevices.filter((d) => d.name !== dropMe)
+        .map((d) => [d.name, d.name + (d.fp ? ' (' + d.fp + ')' : ' (not set up)')])).map(([v, t]) => { const o = el('option', null, t); o.value = v; if (/not set up/.test(t)) o.disabled = true; return o; }));
+      if ([...sel.options].some((o) => o.value === cur && !o.disabled)) sel.value = cur;
+      syncDropMode(true);
+    } catch (e) { /* offline */ }
+  }
   async function loadDrops() {
     try {
       const r = await dropFetch('/api/drops');
@@ -1111,19 +1165,33 @@
       drawDrops();
     } catch (e) { /* offline */ }
   }
-  async function loadDropDevices() {
-    try {
-      const r = await dropFetch('/api/drops/devices'); if (!r.ok) return;
-      const j = await r.json(); dropDevices = (j.devices || []).filter((n) => n !== j.me);
-      const sel = $('drop-to'), cur = sel.value;
-      sel.replaceChildren(...[['all', 'All my devices']].concat(dropDevices.map((n) => [n, n])).map(([v, t]) => { const o = el('option', null, t); o.value = v; return o; }));
-      if ([...sel.options].some((o) => o.value === cur)) sel.value = cur;
-    } catch (e) { /* offline */ }
+  async function aesKey(priv, epkRaw, info) {
+    const epk = await crypto.subtle.importKey('raw', epkRaw, { name: 'ECDH', namedCurve: 'P-256' }, false, []);
+    const bits = await crypto.subtle.deriveBits({ name: 'ECDH', public: epk }, priv, 256);
+    const base = await crypto.subtle.importKey('raw', bits, 'HKDF', false, ['deriveKey']);
+    return crypto.subtle.deriveKey({ name: 'HKDF', hash: 'SHA-256', salt: new Uint8Array(32), info: enc.encode(info) }, base, { name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']);
+  }
+  const dropInfo = (from, to) => 'brook-drop-v1|' + from + '|' + to;
+  async function encryptFor(plain, recipient) {   // recipient: {name, pub}
+    const eph = await crypto.subtle.generateKey({ name: 'ECDH', namedCurve: 'P-256' }, true, ['deriveBits']);
+    const rpub = await crypto.subtle.importKey('raw', unb64(recipient.pub), { name: 'ECDH', namedCurve: 'P-256' }, false, []);
+    const bits = await crypto.subtle.deriveBits({ name: 'ECDH', public: rpub }, eph.privateKey, 256);
+    const base = await crypto.subtle.importKey('raw', bits, 'HKDF', false, ['deriveKey']);
+    const key = await crypto.subtle.deriveKey({ name: 'HKDF', hash: 'SHA-256', salt: new Uint8Array(32), info: enc.encode(dropInfo(dropMe, recipient.name)) }, base, { name: 'AES-GCM', length: 256 }, false, ['encrypt']);
+    const iv = crypto.getRandomValues(new Uint8Array(12));
+    const ct = await crypto.subtle.encrypt({ name: 'AES-GCM', iv, additionalData: enc.encode(dropInfo(dropMe, recipient.name)) }, key, enc.encode(plain));
+    return { epk: b64(await crypto.subtle.exportKey('raw', eph.publicKey)), iv: b64(iv), ct: b64(ct) };
+  }
+  async function decryptDrop(d, c) {
+    const kp = await myKeyPair(false); if (!kp) throw new Error('no key on this device');
+    const info = dropInfo(d.from, dropMe);
+    const key = await aesKey(kp.privateKey, unb64(c.epk), info);
+    return dec.decode(await crypto.subtle.decrypt({ name: 'AES-GCM', iv: unb64(c.iv), additionalData: enc.encode(info) }, key, unb64(c.ct)));
   }
   function onDropMsg(m) {
     if (m.type === 'drop' && m.row && m.row.id) {
       const fresh = !drops.has(m.row.id); drops.set(m.row.id, m.row);
-      if (fresh && m.row.from !== deviceName) {
+      if (fresh && m.row.from !== dropMe) {
         dropUnseen.add(m.row.id);
         const note = 'New drop from ' + m.row.from;
         $('drop-note').textContent = note; $('drop-note').hidden = false;
@@ -1134,6 +1202,7 @@
     if (!dropUnseen.size) $('drop-note').hidden = true;
     drawChatThreads(); if (chatOpenFlag && curThread === DROP) drawDrops();
   }
+  function wipeRevealed() { revealed.clear(); }
   $('drop-note').addEventListener('click', () => { openChat(DROP); });
   const leftIn = (d) => Math.max(0, Math.round((Date.parse(d.expires) - Date.now()) / 1000));
   const fmtLeft = (s) => s >= 3600 ? Math.floor(s / 3600) + 'h ' + String(Math.floor(s % 3600 / 60)).padStart(2, '0') + 'm' : Math.floor(s / 60) + ':' + String(s % 60).padStart(2, '0');
@@ -1150,8 +1219,13 @@
       const r = await dropFetch('/api/drops/' + encodeURIComponent(d.id));
       if (r.status === 401) return dropDevice();
       if (!r.ok) { drops.delete(d.id); return drawDrops(); }
-      const j = await r.json(); revealed.set(d.id, j.text); dropUnseen.delete(d.id);
-      if (j.burn && j.from !== deviceName) drops.set(d.id, Object.assign({}, d, { burned: true }));  // the server already deleted it
+      const j = await r.json();
+      let text;
+      try { text = await decryptDrop(d, j.ciphertext); } catch (e) { text = null; }
+      dropUnseen.delete(d.id);
+      if (j.burn && j.from !== dropMe) drops.set(d.id, Object.assign({}, d, { burned: true }));  // the server already deleted it
+      if (text === null) { drops.set(d.id, Object.assign({}, drops.get(d.id) || d, { undecryptable: true })); }
+      else revealed.set(d.id, text);
       drawChatThreads(); drawDrops();
     } catch (e) { btn.disabled = false; }
   }
@@ -1162,17 +1236,25 @@
   function drawDrops() {
     if (!(chatOpenFlag && curThread === DROP)) return;
     const box = $('msgs'); box.dataset.thread = DROP;
+    if (dropKeyState === 'unsupported' || dropKeyState === 'failed') {
+      const b = el('div', 'drop'); b.append(el('div', null, dropKeyState === 'unsupported'
+        ? 'Drop needs a secure page (https) with WebCrypto. Open Mission Control over https after installing the CA.' : 'Could not set up this device for Drop.'));
+      if (dropKeyState === 'failed') { const s = el('button', 'small', 'Set up this device for Drop'); s.type = 'button'; s.addEventListener('click', async () => { await setupDropKey(); loadDropDevices(); }); b.append(s); }
+      box.replaceChildren(b); return;
+    }
     const list = [...drops.values()].sort((a, b) => String(b.created).localeCompare(String(a.created)));
-    if (!list.length) { box.replaceChildren(el('div', 'muted', 'No drops. Send a password or a link to your other devices; it disappears when it expires.')); return; }
-    box.replaceChildren(...list.map((d) => {
+    const intro = el('div', 'k', dropMyFp ? 'This device: ' + dropMyFp : '');
+    if (!list.length) { box.replaceChildren(intro, el('div', 'muted', 'No drops. Send a password or a link to your other devices; it is encrypted here, kept only in server memory and disappears when it expires.')); return; }
+    box.replaceChildren(intro, ...list.map((d) => {
       const c = el('div', 'drop'); c.dataset.drop = d.id;
       const head = el('div', 'd-head');
-      head.append(el('b', null, d.from === deviceName ? 'You' : d.from), ' → ' + (d.to === 'all' ? 'all devices' : d.to === deviceName ? 'you' : d.to));
+      head.append(el('b', null, d.from === dropMe ? 'You' : d.from), el('span', 'k', d.from_fp ? '[' + d.from_fp + ']' : ''), ' → ' + (d.to === 'all' ? 'all devices' : d.to === dropMe ? 'you' : d.to));
       const left = el('span', 'k num', ''); left.dataset.exp = d.expires; left.textContent = d.burned ? 'burned' : 'expires in ' + fmtLeft(leftIn(d));
       head.append(left);
       if (d.burn) head.append(el('span', 'pill warn', d.burned ? 'burned' : 'burn after reading'));
       c.append(head);
       const btns = el('div', 'd-btns');
+      if (d.undecryptable) c.append(el('div', 'k', 'Could not decrypt: this device\'s key changed or the drop was altered.'));
       if (revealed.has(d.id)) {
         const text = revealed.get(d.id);
         c.append(el('div', 'd-body', text));
@@ -1187,7 +1269,7 @@
         const hide = el('button', 'small', 'Hide'); hide.type = 'button';
         hide.addEventListener('click', () => { revealed.delete(d.id); drawDrops(); });
         btns.append(hide);
-      } else {
+      } else if (!d.undecryptable) {
         const rv = el('button', 'small', 'Reveal'); rv.type = 'button'; rv.addEventListener('click', () => revealDrop(d, rv)); btns.append(rv);
       }
       const del = el('button', 'small', d.burned ? 'Dismiss' : 'Delete'); del.type = 'button'; del.addEventListener('click', () => deleteDrop(d)); btns.append(del);
@@ -1205,23 +1287,31 @@
   $('dropform').addEventListener('submit', async (e) => {
     e.preventDefault();
     const ta = $('drop-text'), text = ta.value;
-    if (!text.trim() || dropSending) return;
-    if (new TextEncoder().encode(text).length > 4096) { $('drop-hint').textContent = 'Too long: a drop is limited to 4 KB.'; return; }
+    if (!text.trim() || dropSending || dropKeyState !== 'ready') return;
+    if (enc.encode(text).length > 4096) { $('drop-hint').textContent = 'Too long: a drop is limited to 4 KB.'; return; }
     dropSending = true; $('drop-send').disabled = true;
     try {
+      await loadDropDevices();   // fresh recipient keys
+      const to = $('drop-to').value;
+      const targets = dropDevices.filter((d) => d.pub && (to === 'all' || d.name === to || d.name === dropMe));
+      const ciphertexts = {};
+      for (const t of targets) ciphertexts[t.name] = await encryptFor(text, t);
       const r = await dropFetch('/api/drops', { method: 'POST', headers: csrf({ 'Content-Type': 'application/json' }),
-        body: JSON.stringify({ text, to: $('drop-to').value, ttl: +$('drop-ttl').value, burn: $('drop-burn').checked }) });
+        body: JSON.stringify({ ciphertexts, to, ttl: +$('drop-ttl').value, burn: $('drop-burn').checked }) });
       if (r.status === 401) return dropDevice();
-      if (!r.ok) throw new Error('HTTP ' + r.status);
-      ta.value = ''; const d = await r.json(); drops.set(d.id, d); drawDrops();
+      if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error || 'HTTP ' + r.status);
+      ta.value = ''; const d = await r.json(); drops.set(d.id, d); $('drop-hint').textContent = DROP_HINT; drawDrops();
     } catch (err) { $('drop-hint').textContent = 'Could not send: ' + (err.message || err); }
     dropSending = false; $('drop-send').disabled = false;
   });
-  function syncDropMode() {
+  const DROP_HINT = $('drop-hint').textContent;
+  function syncDropMode(quiet) {
     const on = curThread === DROP;
-    $('compose').hidden = on; $('compose-hint').hidden = on; $('dropform').hidden = !on;
-    if (on) { dropUnseen.clear(); $('drop-note').hidden = true; loadDropDevices(); loadDrops(); }
-    else wipeRevealed();
+    const ready = dropKeyState === 'ready';
+    $('compose').hidden = on; $('compose-hint').hidden = on; $('dropform').hidden = !on || !ready;
+    if (on && !quiet) { dropUnseen.clear(); $('drop-note').hidden = true; loadDropDevices(); loadDrops(); }
+    else if (!on) wipeRevealed();
+    if (on && quiet) drawDrops();
   }
 
   function drawChatThreads() {
@@ -1342,7 +1432,7 @@
     const url = (location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/ws';
     try { ws = new WebSocket(url); } catch (e) { return retry(); }
     ws.onopen = () => {
-      delay = 1000; setLive(true, 'live'); loadDrops();
+      delay = 1000; setLive(true, 'live'); loadDrops(); if (hasCrypto) loadDropDevices();
       fetch('/api/activity?limit=10', { cache: 'no-store' }).then((r) => r.ok ? r.json() : {}).then((j) => {
         Object.keys(actCache).forEach((k) => delete actCache[k]); Object.assign(actCache, j); if (state) drawMachines();
       }).catch(() => { /* offline */ });

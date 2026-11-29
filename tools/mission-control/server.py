@@ -27,6 +27,7 @@ import json
 import os
 import re
 import secrets
+import ssl
 import struct
 import sys
 import tempfile
@@ -66,6 +67,7 @@ PAIR_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
 DEVICE_HEADER = "x-mc-device"
 CSRF_HEADER = "x-mc-csrf"
 COOKIE_NAME = "mc_device"
+COOKIE_SECURE = False  # set by main() when serving TLS: the device cookie then carries the Secure attribute
 COOKIE_MAX_AGE = 400 * 24 * 3600  # browsers cap cookie lifetime at about 400 days
 PAIR_IP_FREE = 3  # wrong codes from one address before it starts to back off
 PAIR_BACKOFF_MAX = 300  # seconds
@@ -517,7 +519,7 @@ class App:
 
     @staticmethod
     def cookie_header(tok, max_age=COOKIE_MAX_AGE):
-        return f"Set-Cookie: {COOKIE_NAME}={tok}; HttpOnly; SameSite=Strict; Path=/; Max-Age={max_age}\r\n"
+        return f"Set-Cookie: {COOKIE_NAME}={tok}; HttpOnly; SameSite=Strict; Path=/; Max-Age={max_age}{'; Secure' if COOKIE_SECURE else ''}\r\n"
 
     def is_agent(self, headers):
         got = headers.get("authorization", "")
@@ -586,7 +588,7 @@ class App:
             raise HttpError(404, "no such device")
         del self.devices[name]
         self.save_devices()
-        for k in [k for k, d in self.drops.items() if name in (d["from"], d["to"])]:
+        for k in [k for k, d in self.drops.items() if name in d["cts"]]:
             del self.drops[k]
         for c in list(self.clients):  # a revoked device's live sockets die with its token
             if c.device == name:
@@ -734,15 +736,37 @@ class App:
         await self.commit(changes)
         return {"id": rid, "row": row}
 
-    # ---- drops: Ian-only ephemeral notes between his own paired devices (devices only, memory only)
+    # ---- drops: Ian-only ephemeral notes between his own paired devices (devices only, memory only, end-to-end encrypted)
+    # The browsers encrypt: an ephemeral ECDH P-256 key per recipient, HKDF-SHA256, AES-256-GCM. The server only ever holds
+    # ciphertext and each device's PUBLIC key, so it cannot read a drop. Nothing here is saved or logged.
+    @staticmethod
+    def key_fp(pub_b64):
+        h = hashlib.sha256(base64.b64decode(pub_b64)).hexdigest()
+        return "-".join(h[i:i + 4] for i in range(0, 16, 4))
+
+    @staticmethod
+    def check_b64(v, what, lo, hi):
+        if not isinstance(v, str) or not re.fullmatch(r"[A-Za-z0-9+/]+={0,2}", v):
+            raise HttpError(400, f"{what} must be base64")
+        try:
+            n = len(base64.b64decode(v, validate=True))
+        except ValueError:
+            raise HttpError(400, f"{what} must be base64")
+        if not lo <= n <= hi:
+            raise HttpError(400, f"{what} has a bad length")
+        return v
+
+    def device_pub(self, name):
+        return (self.devices.get(name) or {}).get("pub")
+
     def drop_meta(self, d):
-        """What may be pushed or listed: everything except the content."""
-        return {"id": d["id"], "from": d["from"], "to": d["to"], "created": iso_at(d["created"]),
-                "expires": iso_at(d["expires"]), "burn": d["burn"], "size": len(d["text"].encode())}
+        """What may be pushed or listed: no content, only who/when."""
+        return {"id": d["id"], "from": d["from"], "from_fp": d["from_fp"], "to": d["to"], "created": iso_at(d["created"]),
+                "expires": iso_at(d["expires"]), "burn": d["burn"]}
 
     def drop_names(self, d):
-        """Devices that may see this drop: the sender plus the target (every paired device for 'all')."""
-        return set(self.devices) | {d["from"]} if d["to"] == "all" else {d["from"], d["to"]}
+        """Devices that may see this drop: exactly those it was encrypted for."""
+        return set(d["cts"])
 
     async def send_devices(self, names, msg):
         """Deliver to the WebSockets of the named paired devices only (never to agent-token sockets)."""
@@ -764,9 +788,6 @@ class App:
         for d in self.purge_expired_drops():
             await self.send_devices(self.drop_names(d), {"type": "drop-delete", "id": d["id"], "why": "expired"})
 
-    def drop_visible(self, d, name):
-        return name in self.drop_names(d)
-
     async def drops_route(self, method, who, parts, body):
         if who[0] != "device":
             raise HttpError(403, "drops are for paired devices only")
@@ -776,20 +797,42 @@ class App:
 
         def out(status, obj):
             return status, Raw(json.dumps(obj).encode() + b"\n", "application/json", nostore)
+        if parts[2:] == ["key"] and method == "POST":  # register this device's public key
+            if not isinstance(body, dict):
+                raise HttpError(400, "body must be a JSON object")
+            pub = self.check_b64(body.get("pub"), "pub", 65, 65)
+            if base64.b64decode(pub)[0] != 4:
+                raise HttpError(400, "pub must be an uncompressed P-256 point")
+            self.devices[me]["pub"] = pub
+            self.save_devices()
+            return out(200, {"fp": self.key_fp(pub)})
         if len(parts) == 2:
             if method == "GET":
-                mine = [self.drop_meta(d) for d in self.drops.values() if self.drop_visible(d, me)]
+                mine = [self.drop_meta(d) for d in self.drops.values() if me in d["cts"]]
                 return out(200, {"drops": sorted(mine, key=lambda m: m["created"])})
             if method == "POST":
                 if not isinstance(body, dict):
                     raise HttpError(400, "body must be a JSON object")
-                text, to = body.get("text"), body.get("to", "all")
-                if not isinstance(text, str) or not text:
-                    raise HttpError(400, "drop needs non-empty 'text'")
-                if len(text.encode()) > DROP_MAX_BYTES:
-                    raise HttpError(413, f"drop is limited to {DROP_MAX_BYTES} bytes")
+                if "text" in body:
+                    raise HttpError(400, "drops are end-to-end encrypted: send 'ciphertexts', never plaintext")
+                to = body.get("to", "all")
                 if to != "all" and to not in self.devices:
                     raise HttpError(400, "'to' must be 'all' or a paired device name")
+                if not self.device_pub(me):
+                    raise HttpError(409, "this device has no Drop key yet: set up this device for Drop")
+                want = {n for n, dv in self.devices.items() if dv.get("pub")} if to == "all" else {to}
+                if to != "all" and not self.device_pub(to):
+                    raise HttpError(409, f"{to} has no Drop key yet: set up that device for Drop")
+                want.add(me)
+                cts = body.get("ciphertexts")
+                if not isinstance(cts, dict) or set(cts) != want:
+                    raise HttpError(400, "'ciphertexts' must hold exactly one entry per recipient device: " + ", ".join(sorted(want)))
+                clean = {}
+                for n, c in cts.items():
+                    if not isinstance(c, dict):
+                        raise HttpError(400, "each ciphertext must be an object {epk, iv, ct}")
+                    clean[n] = {"epk": self.check_b64(c.get("epk"), "epk", 65, 65), "iv": self.check_b64(c.get("iv"), "iv", 12, 12),
+                                "ct": self.check_b64(c.get("ct"), "ct", 17, DROP_MAX_BYTES + 16)}
                 ttl = body.get("ttl", DROP_DEFAULT_TTL)
                 if isinstance(ttl, bool) or not isinstance(ttl, (int, float)) or ttl <= 0:
                     raise HttpError(400, "'ttl' must be a positive number of seconds")
@@ -800,19 +843,22 @@ class App:
                 if len(self.drops) >= DROP_MAX:
                     raise HttpError(507, "too many drops waiting")
                 now = self.clock()
-                d = {"id": secrets.token_urlsafe(9), "from": me, "to": to, "text": text, "created": now, "expires": now + ttl, "burn": burn}
+                d = {"id": secrets.token_urlsafe(9), "from": me, "from_fp": self.key_fp(self.device_pub(me)), "to": to, "cts": clean,
+                     "created": now, "expires": now + ttl, "burn": burn}
                 self.drops[d["id"]] = d
                 meta = self.drop_meta(d)
                 await self.send_devices(self.drop_names(d), {"type": "drop", "row": meta})
                 return out(201, meta)
-        if len(parts) == 3 and parts[2] == "devices" and method == "GET":  # names a drop can be addressed to
-            return out(200, {"me": me, "devices": sorted(self.devices)})
+        if len(parts) == 3 and parts[2] == "devices" and method == "GET":  # who can receive, with public keys and fingerprints
+            devs = [{"name": n, "fp": self.key_fp(dv["pub"]) if dv.get("pub") else None, "pub": dv.get("pub")}
+                    for n, dv in sorted(self.devices.items())]
+            return out(200, {"me": me, "devices": devs})
         if len(parts) == 3:
             d = self.drops.get(parts[2])
-            if d is None or not self.drop_visible(d, me):
+            if d is None or me not in d["cts"]:
                 raise HttpError(404, "no such drop")
-            if method == "GET":  # reveal: the only way content leaves the server
-                res = dict(self.drop_meta(d), text=d["text"])
+            if method == "GET":  # reveal: the caller's own ciphertext (still encrypted) leaves the server
+                res = dict(self.drop_meta(d), ciphertext=d["cts"][me])
                 if d["burn"] and me != d["from"]:
                     del self.drops[d["id"]]
                     await self.send_devices(self.drop_names(d), {"type": "drop-delete", "id": d["id"], "why": "burned"})
@@ -1542,7 +1588,8 @@ class App:
                 return 200, {"name": name}
             if path == "/api/devices":
                 self.authorize(headers)
-                return 200, {"devices": [{"name": n, "created": d.get("created", "")} for n, d in sorted(self.devices.items())]}
+                return 200, {"devices": [{"name": n, "created": d.get("created", ""), "drop_key": self.key_fp(d["pub"]) if d.get("pub") else None}
+                                         for n, d in sorted(self.devices.items())]}
             if len(parts) == 2 and parts[0] == "api":
                 check_collection(parts[1])
                 return 200, self.store.data[parts[1]]
@@ -1711,6 +1758,64 @@ def read_seed_dir(root: Path):
                 out.setdefault(c, {})[f.stem] = row
     return out
 
+CA_PAGE = """<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark"><title>Install the Brook CA</title>
+<style>body{font:16px/1.5 system-ui,sans-serif;max-width:640px;margin:6vh auto;padding:0 16px}code{overflow-wrap:anywhere}
+h1{font-size:22px}h2{font-size:17px;margin:1.4em 0 .3em}.fp{font:15px/1.5 ui-monospace,monospace;background:#8882;padding:8px 10px;border-radius:8px;overflow-wrap:anywhere}
+a.btn{display:inline-block;border:1px solid #8888;border-radius:8px;padding:8px 14px;text-decoration:none}</style></head><body>
+<h1>Brook Mission Control: install the CA once</h1>
+<p>Mission Control serves HTTPS with a certificate from a private Brook CA. Install the CA on each of your devices, check the
+fingerprint matches, then open the board over https.</p>
+<p><a class="btn" href="/ca.crt">Download ca.crt</a></p>
+<h2>SHA-256 fingerprint</h2><div class="fp">@FP@</div>
+<p>Compare it with the one you were given before trusting the CA.</p>
+<h2>Android</h2><p>Settings, Security, Encryption and credentials, Install a certificate, CA certificate, pick ca.crt (accept the warning).</p>
+<h2>iPhone / iPad</h2><p>Open ca.crt, Settings shows "Profile Downloaded", install it, then Settings, General, About, Certificate Trust Settings and enable it.</p>
+<h2>Chromium / Chrome (desktop)</h2><p>Settings, Privacy and security, Security, Manage certificates, Authorities (Linux: Settings, Manage certificates, Authorities), Import ca.crt, trust for websites.</p>
+<h2>Firefox</h2><p>Settings, Privacy &amp; Security, Certificates, View Certificates, Authorities, Import, tick "Trust this CA to identify websites".</p>
+<p><a href="@HTTPS@">Open Mission Control over https</a></p>
+</body></html>
+"""
+
+
+def ca_fingerprint(crt_path):
+    der = ssl.PEM_cert_to_DER_cert(Path(crt_path).read_text())
+    h = hashlib.sha256(der).hexdigest().upper()
+    return ":".join(h[i:i + 2] for i in range(0, len(h), 2))
+
+
+async def serve_plain(reader, writer, ca_path, https_port):
+    """The plain-HTTP side door: the CA download and its fingerprint page; everything else redirects to https."""
+    try:
+        head = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), 10)
+        lines = head.decode("latin-1").split("\r\n")
+        method, target = (lines[0].split(" ") + ["", ""])[:2]
+        host = next((ln.split(":", 1)[1].strip() for ln in lines[1:] if ln.lower().startswith("host:")), "")
+        hostname = host.rsplit(":", 1)[0] if not host.startswith("[") else host.split("]")[0] + "]"
+        path = target.split("?", 1)[0]
+        https = f"https://{hostname or 'localhost'}:{https_port}"
+        if method not in ("GET", "HEAD"):
+            status, ctype, extra, body = "405 Method Not Allowed", "text/plain", "", b"use https\n"
+        elif path == "/ca.crt":
+            status, ctype, extra, body = "200 OK", "application/x-x509-ca-cert", 'Content-Disposition: attachment; filename="brook-mission-control-ca.crt"\r\n', Path(ca_path).read_bytes()
+        elif path in ("/ca", "/ca/"):
+            page = CA_PAGE.replace("@FP@", ca_fingerprint(ca_path)).replace("@HTTPS@", https + "/")
+            status, ctype, extra, body = "200 OK", "text/html; charset=utf-8", "", page.encode()
+        else:
+            status, ctype, extra, body = "301 Moved Permanently", "text/plain", f"Location: {https}{target}\r\n", b"moved to https\n"
+        writer.write((f"HTTP/1.1 {status}\r\nContent-Type: {ctype}\r\nContent-Length: {len(body)}\r\n{extra}"
+                      "X-Content-Type-Options: nosniff\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n").encode()
+                     + (b"" if method == "HEAD" else body))
+        await writer.drain()
+    except (asyncio.TimeoutError, asyncio.IncompleteReadError, asyncio.LimitOverrunError, ConnectionError, OSError):
+        pass
+    finally:
+        try:
+            writer.close()
+        except Exception:
+            pass
+
 
 async def main_async(args):
     state_path = Path(args.state)
@@ -1729,9 +1834,21 @@ async def main_async(args):
         print(f"mission-control: moved {store.migrated} 'ian'-thread messages into their senders' threads", flush=True)
     app = App(store, load_token(Path(args.token)), Path(args.page), Path(args.media), state_path.parent)
     hosts = [h.strip() for h in args.bind.split(",") if h.strip()]
-    server = await asyncio.start_server(app.handle, hosts, args.port, reuse_address=True)
+    tls_dir = Path(args.tls_dir) if args.tls_dir else state_path.parent / "tls"
+    crt, key, ca = tls_dir / "server.crt", tls_dir / "server.key", tls_dir / "ca.crt"
+    ctx = plain = None
+    if not args.no_tls and crt.exists() and key.exists() and ca.exists():
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+        ctx.load_cert_chain(str(crt), str(key))
+        global COOKIE_SECURE
+        COOKIE_SECURE = True
+    server = await asyncio.start_server(app.handle, hosts, args.port, reuse_address=True, ssl=ctx)
     names = ", ".join(f"{s.getsockname()[0]}:{s.getsockname()[1]}" for s in server.sockets)
-    print(f"mission-control: listening on {names}", flush=True)
+    print(f"mission-control: listening on {names}" + (" (https)" if ctx else " (plain http: no TLS certificate in " + str(tls_dir) + ")"), flush=True)
+    if ctx and args.http_port:
+        plain = await asyncio.start_server(lambda r, w: serve_plain(r, w, ca, args.port), hosts, args.http_port, reuse_address=True)
+        print("mission-control: CA download and https redirect on port " + str(args.http_port), flush=True)
     sweeper = asyncio.create_task(app.job_loop())
     async with server:
         await server.serve_forever()
@@ -1746,6 +1863,11 @@ def main():
                    help="comma-separated addresses to listen on (default 0.0.0.0 = LAN and localhost; "
                         "127.0.0.1 for local only)")
     p.add_argument("--port", type=int, default=int(env("MC_PORT", "9150")))
+    p.add_argument("--tls-dir", default=env("MC_TLS_DIR"),
+                   help="directory with server.crt, server.key and ca.crt (made by tls-setup; default: tls/ next to the state file); serves https when present")
+    p.add_argument("--no-tls", action="store_true", default=env("MC_TLS") == "0")
+    p.add_argument("--http-port", type=int, default=int(env("MC_HTTP_PORT", "9151")),
+                   help="plain-HTTP port that serves only /ca.crt and /ca and redirects the rest to https (0 = off)")
     p.add_argument("--state", default=str(data_dir / "state.json"))
     p.add_argument("--token", default=str(data_dir / "token"))
     p.add_argument("--seed", default=str(data_dir / "seed"),

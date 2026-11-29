@@ -35,8 +35,10 @@ class WsRefused(Exception):
 class WsTestClient:
     """Minimal blocking WebSocket client (masked text frames)."""
 
-    def __init__(self, port, token=None, cookie=None, device=None, extra=""):
+    def __init__(self, port, token=None, cookie=None, device=None, extra="", ctx=None):
         self.sock = socket.create_connection(("127.0.0.1", port), timeout=5)
+        if ctx:
+            self.sock = ctx.wrap_socket(self.sock, server_hostname="127.0.0.1")
         key = base64.b64encode(os.urandom(16)).decode()
         auth = ""
         if token:
@@ -1181,14 +1183,22 @@ for _n in dir(MissionControlTest):
         setattr(ActivityCliTest, _n, None)
 
 class DropTest(MissionControlTest):
-    """Ian-only ephemeral drops between paired devices."""
+    """Ian-only ephemeral end-to-end encrypted drops between paired devices. The server only ever sees ciphertext
+    (random bytes stand in for it here; the real WebCrypto flow runs in DropBrowserTest)."""
 
     def setUp(self):
         super().setUp()
         self.phone, self.laptop, self.tv = self.pair("phone"), self.pair("laptop"), self.pair("tv")
+        self.keys = {}
+        for n, tok in (("phone", self.phone), ("laptop", self.laptop), ("tv", self.tv)):
+            self.keys[n] = base64.b64encode(b"\x04" + os.urandom(64)).decode()
+            self.hreq("POST", "/api/drops/key", {"pub": self.keys[n]}, device=tok)
 
-    def drop(self, tok, body):
-        return self.hreq("POST", "/api/drops", body, device=tok)
+    def cts(self, names, plain=b"CIPHERTEXT-not-plain"):
+        return {n: {"epk": self.keys[n], "iv": base64.b64encode(os.urandom(12)).decode(), "ct": base64.b64encode(plain + os.urandom(16)).decode()} for n in names}
+
+    def drop(self, tok, to="all", names=("phone", "laptop", "tv"), **kw):
+        return self.hreq("POST", "/api/drops", dict({"to": to, "ciphertexts": self.cts(names)}, **kw), device=tok)
 
     def ws_msgs(self, c, n=1, wait=3):
         c.sock.settimeout(wait)
@@ -1201,58 +1211,80 @@ class DropTest(MissionControlTest):
         return out
 
     def test_agent_token_gets_403_on_every_drop_route_and_unauth_401(self):
-        d = self.drop(self.phone, {"text": "hunter2"})
-        for m, p, b in (("GET", "/api/drops", None), ("POST", "/api/drops", {"text": "x"}), ("GET", f"/api/drops/{d['id']}", None),
-                        ("DELETE", f"/api/drops/{d['id']}", None), ("GET", "/api/drops/devices", None)):
+        d = self.drop(self.phone)
+        for m, p, b in (("GET", "/api/drops", None), ("POST", "/api/drops", {"to": "all"}), ("GET", f"/api/drops/{d['id']}", None),
+                        ("DELETE", f"/api/drops/{d['id']}", None), ("GET", "/api/drops/devices", None), ("POST", "/api/drops/key", {"pub": self.keys["tv"]})):
             self.assertEqual(self.hstatus(m, p, b), 403, (m, p))
             self.assertEqual(self.hstatus(m, p, b, anon=True), 401, (m, p))
         self.assertEqual(self.hreq("GET", "/api/drops", device=self.phone)["drops"][0]["id"], d["id"])  # still there
 
-    def test_drops_never_in_state_files_archive_or_log(self):
-        secret = "S3CRET-drop-text-9f2"
-        d = self.drop(self.phone, {"text": secret, "to": "laptop"})
-        self.assertNotIn("text", d)  # create returns metadata only
-        self.assertNotIn(secret, json.dumps(self.req("GET", "/api/state")))
-        self.assertNotIn(secret, self.req("GET", "/api/events").__str__())
+    def test_server_stores_only_ciphertext_and_rejects_plaintext(self):
+        self.assertEqual(self.hstatus("POST", "/api/drops", {"to": "all", "text": "hunter2"}, device=self.phone), 400)
+        marker = b"PLAINTEXT-MARKER-9f2"
+        d = self.hreq("POST", "/api/drops", {"to": "laptop", "ciphertexts": self.cts(["phone", "laptop"], plain=b"opaque")}, device=self.phone)
+        self.assertEqual(set(d), {"id", "from", "from_fp", "to", "created", "expires", "burn"})  # metadata only
+        got = self.hreq("GET", f"/api/drops/{d['id']}", device=self.laptop)
+        self.assertEqual(set(got["ciphertext"]), {"epk", "iv", "ct"})
+        self.assertNotIn(marker.decode(), json.dumps(self.req("GET", "/api/state")))
         self.req("POST", "/api/events", {"who": "t", "text": "force a state write"})
         for f in self.dir.rglob("*"):
-            if f.is_file():
-                self.assertNotIn(secret.encode(), f.read_bytes(), str(f))
-        self.assertNotIn(secret.encode(), self.req("GET", "/archive"))
+            if f.is_file() and f.name != "devices.json":
+                self.assertNotIn(d["id"].encode(), f.read_bytes(), str(f))
+        devs = (self.dir / "devices.json").read_text()
+        self.assertNotIn("ciphertext", devs)
+        self.assertNotIn(self.hreq("GET", f"/api/drops/{d['id']}", device=self.phone)["ciphertext"]["ct"], devs)
         self.stop()
         self.start()  # restart wipes drops
         self.assertEqual(self.hreq("GET", "/api/drops", device=self.laptop)["drops"], [])
-        self.stop()  # the server prints nothing but start-up lines, so the captured output cannot hold a body
-        self.assertNotIn(secret, self.proc.stdout.read() if not self.proc.stdout.closed else "")
-        self.start()
 
-    def test_content_only_on_reveal_and_responses_are_no_store(self):
-        d = self.drop(self.phone, {"text": "p@ss"})
-        lst = self.hreq("GET", "/api/drops", device=self.laptop)["drops"]
-        self.assertNotIn("text", lst[0])
+    def test_ciphertext_must_match_the_recipients(self):
+        names = {"phone", "laptop"}
+        self.assertEqual(self.hstatus("POST", "/api/drops", {"to": "laptop", "ciphertexts": self.cts(["laptop"])}, device=self.phone), 400)  # sender missing
+        self.assertEqual(self.hstatus("POST", "/api/drops", {"to": "laptop", "ciphertexts": self.cts(["phone", "laptop", "tv"])}, device=self.phone), 400)
+        self.assertEqual(self.hstatus("POST", "/api/drops", {"to": "all", "ciphertexts": self.cts(names)}, device=self.phone), 400)  # tv missing
+        bad = self.cts(names)
+        bad["laptop"]["iv"] = "AAAA"
+        self.assertEqual(self.hstatus("POST", "/api/drops", {"to": "laptop", "ciphertexts": bad}, device=self.phone), 400)
+        self.assertEqual(self.hstatus("POST", "/api/drops", {"to": "nobody", "ciphertexts": self.cts(names)}, device=self.phone), 400)
+        self.assertEqual(self.hstatus("POST", "/api/drops", {"to": "laptop", "ciphertexts": self.cts(names), "ttl": -1}, device=self.phone), 400)
+        big = self.cts(names, plain=b"x" * 4200)
+        self.assertEqual(self.hstatus("POST", "/api/drops", {"to": "laptop", "ciphertexts": big}, device=self.phone), 400)
+
+    def test_device_without_key_cannot_send_or_receive(self):
+        self.pair("nokey")
+        self.assertEqual(self.hstatus("POST", "/api/drops", {"to": "nokey", "ciphertexts": self.cts(["phone"])}, device=self.phone), 409)
+        d = self.drop(self.phone)  # "all" simply leaves out devices that have no key
+        self.assertEqual(self.hreq("GET", "/api/drops", device=self.laptop)["drops"][0]["id"], d["id"])
+        nokey = self.pair("nokey2")
+        self.assertEqual(self.hstatus("POST", "/api/drops", {"to": "all", "ciphertexts": self.cts(["phone"])}, device=nokey), 409)
+        self.assertEqual(self.hreq("GET", "/api/drops", device=nokey)["drops"], [])
+        self.assertEqual(self.hstatus("POST", "/api/drops/key", {"pub": "AAAA"}, device=self.phone), 400)
+
+    def test_key_fingerprints_in_device_list(self):
+        devs = {d["name"]: d for d in self.req("GET", "/api/devices")["devices"]}
+        self.assertRegex(devs["phone"]["drop_key"], r"^[0-9a-f]{4}(-[0-9a-f]{4}){3}$")
+        self.assertNotIn("pub", devs["phone"])
+        lst = self.hreq("GET", "/api/drops/devices", device=self.laptop)
+        self.assertEqual((lst["me"], {d["name"] for d in lst["devices"]} >= {"phone", "laptop", "tv"}), ("laptop", True))
+
+    def test_responses_are_no_store(self):
+        d = self.drop(self.phone)
         r = urllib.request.Request(f"http://127.0.0.1:{self.port}/api/drops/{d['id']}", headers={"X-MC-Device": self.laptop})
         with urllib.request.urlopen(r, timeout=5) as resp:
             self.assertIn("no-store", resp.headers["Cache-Control"])
-            self.assertEqual(json.loads(resp.read())["text"], "p@ss")
-
-    def test_validation_and_size_cap(self):
-        self.assertEqual(self.hstatus("POST", "/api/drops", {"text": "x" * 4097}, device=self.phone), 413)
-        self.assertEqual(self.hstatus("POST", "/api/drops", {"text": "é" * 2049}, device=self.phone), 413)
-        self.assertEqual(self.hstatus("POST", "/api/drops", {"text": "x" * 4096}, device=self.phone), 200)
-        self.assertEqual(self.hstatus("POST", "/api/drops", {"text": ""}, device=self.phone), 400)
-        self.assertEqual(self.hstatus("POST", "/api/drops", {"text": "a", "to": "nobody"}, device=self.phone), 400)
-        self.assertEqual(self.hstatus("POST", "/api/drops", {"text": "a", "ttl": -1}, device=self.phone), 400)
-        long = self.drop(self.phone, {"text": "a", "ttl": 10 ** 9})
-        import calendar
-        left = calendar.timegm(time.strptime(long["expires"][:19], "%Y-%m-%dT%H:%M:%S")) - time.time()
-        self.assertLessEqual(left, 24 * 3600 + 5)  # capped at 24 h
 
     def test_ttl_expiry(self):
-        d = self.drop(self.phone, {"text": "short", "ttl": 0.6})
+        d = self.drop(self.phone, ttl=0.6)
         self.assertEqual(len(self.hreq("GET", "/api/drops", device=self.laptop)["drops"]), 1)
         time.sleep(1.0)
         self.assertEqual(self.hreq("GET", "/api/drops", device=self.laptop)["drops"], [])
         self.assertEqual(self.hstatus("GET", f"/api/drops/{d['id']}", device=self.laptop), 404)
+
+    def test_ttl_is_capped_at_24h(self):
+        import calendar
+        d = self.drop(self.phone, ttl=10 ** 9)
+        left = calendar.timegm(time.strptime(d["expires"][:19], "%Y-%m-%dT%H:%M:%S")) - time.time()
+        self.assertLessEqual(left, 24 * 3600 + 5)
 
     def test_targeting_over_websocket_and_agent_sockets_get_nothing(self):
         ph, lp, tv, ag = (WsTestClient(self.port, cookie=self.phone), WsTestClient(self.port, cookie=self.laptop),
@@ -1260,7 +1292,7 @@ class DropTest(MissionControlTest):
         try:
             for c in (ph, lp, tv, ag):
                 self.assertEqual(c.recv()["type"], "state")
-            d = self.drop(self.phone, {"text": "only laptop", "to": "laptop"})
+            d = self.drop(self.phone, to="laptop", names=("phone", "laptop"))
             self.assertEqual(self.ws_msgs(lp)[0]["type"], "drop")
             self.assertEqual(self.ws_msgs(ph)[0]["row"]["id"], d["id"])  # the sender sees its own
             self.assertEqual(self.ws_msgs(tv, wait=1), [])
@@ -1268,23 +1300,23 @@ class DropTest(MissionControlTest):
             self.assertEqual(self.hreq("GET", "/api/drops", device=self.tv)["drops"], [])
             self.assertEqual(self.hstatus("GET", f"/api/drops/{d['id']}", device=self.tv), 404)
             self.assertEqual(self.hstatus("DELETE", f"/api/drops/{d['id']}", device=self.tv), 404)
-            self.drop(self.phone, {"text": "everyone"})
+            self.drop(self.phone)
             for c in (ph, lp, tv):
                 m = self.ws_msgs(c)[0]
                 self.assertEqual((m["type"], m["row"]["to"]), ("drop", "all"))
-                self.assertNotIn("text", json.dumps(m))
+                self.assertNotIn("ciphertext", json.dumps(m))
             self.assertEqual(self.ws_msgs(ag, wait=1), [])
         finally:
             for c in (ph, lp, tv, ag):
                 c.close()
 
     def test_burn_after_reading(self):
-        d = self.drop(self.phone, {"text": "once", "burn": True})
-        self.assertEqual(self.hreq("GET", f"/api/drops/{d['id']}", device=self.phone)["text"], "once")  # the sender peeking does not burn
+        d = self.drop(self.phone, burn=True)
+        self.hreq("GET", f"/api/drops/{d['id']}", device=self.phone)  # the sender peeking does not burn
         lp, tv = WsTestClient(self.port, cookie=self.laptop), WsTestClient(self.port, cookie=self.tv)
         try:
             lp.recv(), tv.recv()
-            self.assertEqual(self.hreq("GET", f"/api/drops/{d['id']}", device=self.laptop)["text"], "once")
+            self.hreq("GET", f"/api/drops/{d['id']}", device=self.laptop)
             for c in (lp, tv):
                 m = self.ws_msgs(c)[0]
                 self.assertEqual((m["type"], m["id"], m["why"]), ("drop-delete", d["id"], "burned"))
@@ -1293,7 +1325,7 @@ class DropTest(MissionControlTest):
         self.assertEqual(self.hstatus("GET", f"/api/drops/{d['id']}", device=self.tv), 404)
 
     def test_delete_propagates_and_recipient_can_delete(self):
-        d = self.drop(self.phone, {"text": "x"})
+        d = self.drop(self.phone, to="laptop", names=("phone", "laptop"))
         ph, lp = WsTestClient(self.port, cookie=self.phone), WsTestClient(self.port, cookie=self.laptop)
         try:
             ph.recv(), lp.recv()
@@ -1305,8 +1337,8 @@ class DropTest(MissionControlTest):
         self.assertEqual(self.hreq("GET", "/api/drops", device=self.phone)["drops"], [])
 
     def test_cookie_writes_need_csrf_and_unpair_removes_drops(self):
-        self.assertEqual(self.creq("POST", "/api/drops", {"text": "x"}, cookie=self.phone, csrf=False)[0], 403)
-        self.drop(self.phone, {"text": "x", "to": "laptop"})
+        self.assertEqual(self.creq("POST", "/api/drops/key", {"pub": self.keys["phone"]}, cookie=self.phone, csrf=False)[0], 403)
+        self.drop(self.phone, to="laptop", names=("phone", "laptop"))
         self.req("DELETE", "/api/devices/phone")
         self.assertEqual(self.hreq("GET", "/api/drops", device=self.laptop)["drops"], [])
 
@@ -1314,6 +1346,217 @@ class DropTest(MissionControlTest):
 for _n in dir(MissionControlTest):
     if _n.startswith("test_") and _n not in DropTest.__dict__:
         setattr(DropTest, _n, None)
+
+
+def find_openssl():
+    import glob
+    import shutil
+    exe = os.environ.get("OPENSSL") or shutil.which("openssl")
+    if exe:
+        return exe
+    found = sorted(glob.glob("/nix/store/*-openssl-3*-bin/bin/openssl"))
+    return found[-1] if found else None
+
+
+@unittest.skipUnless(find_openssl(), "no openssl binary for tls-setup")
+class TlsTest(unittest.TestCase):
+    """HTTPS with a private CA, the plain-HTTP CA side door, Secure cookie, wss and mc over https."""
+
+    def setUp(self):
+        import ssl
+        self.ssl = ssl
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self.tmp.name)
+        env = dict(os.environ, OPENSSL=find_openssl())
+        out = subprocess.run([sys.executable, str(HERE / "tls-setup"), "--dir", str(self.dir / "tls"), "--san", "DNS:mc.test"], env=env,
+                             capture_output=True, text=True, check=True).stdout
+        self.fp = next(ln.split(": ", 1)[1] for ln in out.splitlines() if "fingerprint" in ln)
+        self.ca = self.dir / "tls" / "ca.crt"
+        self.assertEqual(oct((self.dir / "tls" / "ca.key").stat().st_mode & 0o777), "0o600")
+        self.assertEqual(oct((self.dir / "tls" / "server.key").stat().st_mode & 0o777), "0o600")
+        self.port, self.http_port = free_port(), free_port()
+        self.proc = subprocess.Popen([sys.executable, str(HERE / "server.py"), "--bind", "127.0.0.1", "--port", str(self.port), "--http-port", str(self.http_port),
+                                      "--state", str(self.dir / "state.json"), "--token", str(self.dir / "token"), "--seed", str(self.dir / "seed"),
+                                      "--media", str(self.dir / "media")], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        self.ctx = ssl.create_default_context(cafile=str(self.ca))
+        for _ in range(100):
+            try:
+                self.get("/healthz", auth=False)
+                break
+            except (urllib.error.URLError, ConnectionError, OSError):
+                time.sleep(0.05)
+        self.token = (self.dir / "token").read_text().strip()
+
+    def tearDown(self):
+        self.proc.terminate()
+        self.proc.wait(5)
+        self.proc.stdout.close()
+        self.tmp.cleanup()
+
+    def get(self, path, auth=True, method="GET", body=None, headers=None):
+        r = urllib.request.Request(f"https://127.0.0.1:{self.port}{path}", method=method, data=None if body is None else json.dumps(body).encode())
+        if auth:
+            r.add_header("Authorization", "Bearer " + self.token)
+        for k, v in (headers or {}).items():
+            r.add_header(k, v)
+        return urllib.request.urlopen(r, timeout=5, context=self.ctx)
+
+    def test_https_verifies_against_the_private_ca_only(self):
+        self.assertEqual(json.loads(self.get("/healthz", auth=False).read()), {"ok": True})
+        with self.assertRaises(urllib.error.URLError):  # the system store does not trust it
+            urllib.request.urlopen(f"https://127.0.0.1:{self.port}/healthz", timeout=5)
+        with self.assertRaises(Exception):  # plain http to the TLS port is not served
+            urllib.request.urlopen(f"http://127.0.0.1:{self.port}/healthz", timeout=3).read()
+
+    def test_plain_port_serves_ca_and_redirects_to_https(self):
+        base = f"http://127.0.0.1:{self.http_port}"
+        self.assertEqual(urllib.request.urlopen(base + "/ca.crt", timeout=5).read(), self.ca.read_bytes())
+        page = urllib.request.urlopen(base + "/ca", timeout=5).read().decode()
+        self.assertIn(self.fp, page)
+        self.assertIn("Android", page)
+
+        class NoRedirect(urllib.request.HTTPRedirectHandler):
+            def redirect_request(self, *a, **k):
+                return None
+        for path in ("/", "/api/state", "/index.html?x=1"):
+            with self.assertRaises(urllib.error.HTTPError) as cm:
+                urllib.request.build_opener(NoRedirect).open(base + path, timeout=5)
+            self.assertEqual(cm.exception.code, 301)
+            self.assertEqual(cm.exception.headers["Location"], f"https://127.0.0.1:{self.port}{path}")
+        self.assertNotIn(b"mission", urllib.request.urlopen(base + "/ca.crt", timeout=5).read().lower())  # only the cert, no board data
+
+    def test_cookie_is_secure_and_requires_pairing(self):
+        code = json.loads(self.get("/api/pair/code", method="POST", body={}).read())["code"]
+        resp = self.get("/api/pair", auth=False, method="POST", body={"code": code, "name": "phone"}, headers={"Content-Type": "application/json"})
+        self.assertIn("Secure", resp.headers["Set-Cookie"])
+        self.assertIn("HttpOnly", resp.headers["Set-Cookie"])
+        with self.assertRaises(urllib.error.HTTPError) as cm:
+            self.get("/api/state", auth=False)
+        self.assertEqual(cm.exception.code, 401)
+
+    def test_websocket_over_tls(self):
+        c = WsTestClient(self.port, self.token, ctx=self.ctx)
+        try:
+            self.assertEqual(c.recv()["type"], "state")
+        finally:
+            c.close()
+
+    def test_mc_uses_https_with_the_pinned_ca(self):  # also: a CA that did not sign the server is refused
+        env = dict(os.environ, MC_URL=f"https://127.0.0.1:{self.port}", MC_TOKEN=self.token, MC_CAFILE=str(self.ca))
+        run = lambda *a, **k: subprocess.run([sys.executable, str(HERE / "mc"), *a], env=dict(env, **k), capture_output=True, text=True, timeout=30)
+        self.assertEqual(run("agent", "tls-a", "--status", "running").returncode, 0)
+        self.assertEqual(json.loads(run("get", "agents", "tls-a").stdout)["status"], "running")
+        p = run("job", "run", "tlsjob", "--", "bash", "-c", "echo [1/2] x; exit 4")
+        self.assertEqual(p.returncode, 4)
+        self.assertEqual(json.loads(run("get", "jobs", "tlsjob").stdout)["state"], "failed")
+        pair = run("pair")
+        self.assertEqual(pair.returncode, 0)
+        self.assertIn("Pairing code:", pair.stdout)
+        wrong = tempfile.NamedTemporaryFile(suffix=".crt")
+        subprocess.run([find_openssl(), "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes", "-keyout", "/dev/null",
+                        "-out", wrong.name, "-days", "1", "-subj", "/CN=other"], check=True, capture_output=True)
+        self.assertNotEqual(run("get", "agents", MC_CAFILE=wrong.name).returncode, 0)
+
+    def test_agent_token_still_403_on_drops_over_tls(self):
+        with self.assertRaises(urllib.error.HTTPError) as cm:
+            self.get("/api/drops")
+        self.assertEqual(cm.exception.code, 403)
+
+
+def load_playwright():
+    """(sync_playwright, chromium path) or None. Looks on the normal path first, then in the nix store."""
+    import glob
+    import shutil
+    chrome = os.environ.get("MC_TEST_CHROMIUM") or shutil.which("chromium") or next(iter(sorted(glob.glob("/nix/store/*-chromium-[0-9]*/bin/chromium"))[-1:]), None)
+    if not chrome:
+        return None
+    for pat in ("/nix/store/*python3.13-playwright-*/lib/python3.13/site-packages", "/nix/store/*python3.13-greenlet-*/lib/python3.13/site-packages",
+                "/nix/store/*python3.13-pyee-*/lib/python3.13/site-packages", "/nix/store/*python3.13-typing-extensions-*/lib/python3.13/site-packages"):
+        for p in sorted(glob.glob(pat))[-1:]:
+            if p not in sys.path:
+                sys.path.append(p)
+    try:
+        from playwright.sync_api import sync_playwright
+    except ImportError:
+        return None
+    return sync_playwright, chrome
+
+
+PLAYWRIGHT = load_playwright()
+
+
+@unittest.skipUnless(PLAYWRIGHT, "no headless Chromium with playwright")
+class DropBrowserTest(MissionControlTest):
+    """The real end-to-end flow in headless Chromium: A sends to B, B decrypts, C (not targeted) sees nothing,
+    and the server only ever receives ciphertext."""
+
+    def open_device(self, browser, name):
+        tok = self.pair(name)
+        ctx = browser.new_context(viewport={"width": 1400, "height": 900})
+        ctx.add_cookies([{"name": "mc_device", "value": tok, "url": f"http://127.0.0.1:{self.port}"}])
+        page = ctx.new_page()
+        page.goto(f"http://127.0.0.1:{self.port}/")
+        page.click("#chat-open")
+        page.click("#threads button:last-child")  # the Drop chip
+        page.wait_for_selector("#dropform:not([hidden])", timeout=15000)  # key generated and registered
+        return ctx, page
+
+    def test_encrypt_decrypt_between_two_devices_and_a_third_sees_nothing(self):
+        sync_playwright, chrome = PLAYWRIGHT
+        secret = "correct horse battery staple 9f2"
+        with sync_playwright() as p:
+            browser = p.chromium.launch(executable_path=chrome, args=["--no-sandbox"])
+            try:
+                (ca, a), (cb, b), (cc, c) = (self.open_device(browser, n) for n in ("dev-a", "dev-b", "dev-c"))
+                sent = []
+                a.on("request", lambda r: sent.append((r.url, r.post_data or "")) if r.method == "POST" else None)
+                for pg in (a, b, c):  # every device must know every other device's key before sending
+                    pg.reload(); pg.click("#chat-open"); pg.click("#threads button:last-child"); pg.wait_for_selector("#dropform:not([hidden])", timeout=15000)
+                opts = a.eval_on_selector_all("#drop-to option", "els => els.map(e => [e.value, e.disabled])")
+                self.assertIn(["dev-b", False], opts)
+                a.select_option("#drop-to", "dev-b")
+                a.fill("#drop-text", secret)
+                a.click("#drop-send")
+                b.wait_for_selector(".drop", timeout=10000)
+                self.assertNotIn(secret, b.inner_text("#msgs"))  # hidden until Reveal
+                b.click(".drop .d-btns button:has-text('Reveal')")
+                b.wait_for_selector(".drop .d-body", timeout=10000)
+                self.assertEqual(b.inner_text(".drop .d-body"), secret)
+                self.assertRegex(b.inner_text(".drop .d-head"), r"dev-a\s*\[[0-9a-f]{4}-")  # sender fingerprint shown
+                time.sleep(1.0)
+                self.assertEqual(c.locator(".drop").count(), 0)
+                self.assertEqual(self.hreq("GET", "/api/drops", device=self.pair("dev-c2"))["drops"], [])
+                posts = [d for u, d in sent if u.endswith("/api/drops")]
+                self.assertTrue(posts)
+                self.assertTrue(all(secret not in d for d in posts), "plaintext reached the server")
+                # burn after reading, to all: B opens it, then it vanishes from A and C and cannot be fetched again
+                a.select_option("#drop-to", "all")
+                a.check("#drop-burn")
+                a.fill("#drop-text", "burn-me-7")
+                a.click("#drop-send")
+                c.wait_for_selector(".drop", timeout=10000)
+                b.wait_for_selector(".drop:has-text('burn after reading')", timeout=10000)
+                b.locator(".drop:has-text('burn after reading') .d-btns button:has-text('Reveal')").click()
+                b.wait_for_selector(".drop .d-body:has-text('burn-me-7')", timeout=10000)
+                c.wait_for_function("document.querySelectorAll('.drop').length === 0", timeout=10000)
+                self.assertEqual(self.hreq("GET", "/api/drops", device=self.pair("dev-b2"))["drops"], [])
+                # delete propagates to the other device's DOM
+                a.fill("#drop-text", "to-delete")
+                a.select_option("#drop-to", "dev-b")
+                a.click("#drop-send")
+                b.wait_for_selector(".drop:has-text('dev-a') >> nth=0", timeout=10000)
+                n = b.locator(".drop").count()
+                b.locator(".drop").first.locator("button:has-text('Delete')").click()
+                a.wait_for_function(f"document.querySelectorAll('.drop').length < {n + 1}", timeout=10000)
+                for ctx in (ca, cb, cc):
+                    ctx.close()
+            finally:
+                browser.close()
+
+
+for _n in dir(MissionControlTest):
+    if _n.startswith("test_") and _n not in DropBrowserTest.__dict__:
+        setattr(DropBrowserTest, _n, None)
 
 
 class ProgressParseTest(unittest.TestCase):

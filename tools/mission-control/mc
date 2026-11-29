@@ -52,8 +52,24 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
-URL = os.environ.get("MC_URL", "http://127.0.0.1:9150").rstrip("/")
-TOKEN_FILE = os.environ.get("MC_TOKEN_FILE", "/data/Programming/Brook/notes/mission-control/token")
+NOTES_DIR = "/data/Programming/Brook/notes/mission-control"
+TOKEN_FILE = os.environ.get("MC_TOKEN_FILE", NOTES_DIR + "/token")
+CA_FILE = os.environ.get("MC_CAFILE", NOTES_DIR + "/tls/ca.crt")  # pinned CA for https
+# https when the local CA exists (the service serves TLS once tls-setup has run); MC_URL always wins
+URL = os.environ.get("MC_URL", "https://127.0.0.1:9150" if os.path.exists(CA_FILE) else "http://127.0.0.1:9150").rstrip("/")
+_ctx = None
+
+
+def ssl_context():
+    """TLS context that trusts ONLY the Mission Control CA (pinned), not the system store."""
+    global _ctx
+    if _ctx is None:
+        import ssl
+        try:
+            _ctx = ssl.create_default_context(cafile=CA_FILE)
+        except (OSError, ssl.SSLError) as e:
+            sys.exit(f"mc: cannot load the CA file {CA_FILE} ({e}); set MC_CAFILE")
+    return _ctx
 COLLECTIONS = ("agents", "machines", "tasks", "events", "shots", "acks", "summons", "messages", "jobs")
 
 FIELDS = {
@@ -83,7 +99,7 @@ def call(method, path, body=None, auth=True, raw=None):
     if auth:
         req.add_header("Authorization", "Bearer " + token())
     try:
-        with urllib.request.urlopen(req, timeout=60 if raw is not None else 10) as r:
+        with urllib.request.urlopen(req, timeout=60 if raw is not None else 10, context=ssl_context() if URL.startswith("https") else None) as r:
             return json.loads(r.read() or b"null")
     except urllib.error.HTTPError as e:
         try:
@@ -98,7 +114,7 @@ def call(method, path, body=None, auth=True, raw=None):
 def find_ack(collection, rid):
     try:
         req = urllib.request.Request(f"{URL}/api/acks/{collection}:{rid}", headers={"Authorization": "Bearer " + token()})
-        with urllib.request.urlopen(req, timeout=10) as r:
+        with urllib.request.urlopen(req, timeout=10, context=ssl_context() if URL.startswith("https") else None) as r:
             return json.loads(r.read())
     except urllib.error.HTTPError as e:
         if e.code == 404:
@@ -156,8 +172,7 @@ class WsListener:
         u = urllib.parse.urlparse(URL)
         host, port = u.hostname, u.port or (443 if u.scheme == "https" else 80)
         if u.scheme == "https":
-            import ssl
-            self.sock = ssl.create_default_context().wrap_socket(socket.create_connection((host, port), timeout=10), server_hostname=host)
+            self.sock = ssl_context().wrap_socket(socket.create_connection((host, port), timeout=10), server_hostname=host)
         else:
             self.sock = socket.create_connection((host, port), timeout=10)
         key = base64.b64encode(os.urandom(16)).decode()
@@ -858,6 +873,11 @@ def main():
     elif a.cmd == "pair":
         res = call("POST", "/api/pair/code", {})
         print(f"Pairing code: {res['code']}  (single use, valid until {res['expires']}, 10 minutes)")
+        try:
+            pub = Path(CA_FILE).parent.joinpath("public-url").read_text().strip()
+        except OSError:
+            pub = URL + "/"
+        print(f"Open {pub} in the browser to pair (install the CA first from the http port 9151 /ca page if this device has not)")
     elif a.cmd == "devices":
         ds = call("GET", "/api/devices")["devices"]
         for d in ds:
