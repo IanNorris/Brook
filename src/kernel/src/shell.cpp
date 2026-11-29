@@ -138,7 +138,6 @@ static constexpr const char* g_defaultEnvp[] = {
     "SSL_CERT_FILE=/nix/etc/ssl/certs/ca-bundle.crt",
     "CURL_CA_BUNDLE=/nix/etc/ssl/certs/ca-bundle.crt",
     "ALSA_CONFIG_PATH=/nix/etc/asound.conf",
-    "TZ=UTC0",
     "NETSURFRES=/nix/store/gmnvrjdanknxjyp3ccjch8jybi126ayy-netsurf-brook-3.11-brook/share/netsurf/",
     "WAYLAND_DISPLAY=wayland-0",
     "DISPLAY=:0",
@@ -205,7 +204,7 @@ static constexpr const char* g_defaultEnvp[] = {
     "XDG_CONFIG_DIRS=/nix/profile/etc/xdg:/etc/xdg",
     "GSETTINGS_SCHEMA_DIR=/nix/profile/share/brook/gsettings",
     "XDG_DATA_HOME=/data/home/.local/share",
-    "XDG_DATA_DIRS=/nix/store/jmp6v1wk4cwrm0m9ba8ri9ah8y4745g7-brook-fonts-0.1/share:/usr/share",
+    "XDG_DATA_DIRS=/nix/profile/share:/nix/store/jmp6v1wk4cwrm0m9ba8ri9ah8y4745g7-brook-fonts-0.1/share:/usr/share",
     // Python: avoid write attempts to read-only nix store, skip user site
     "PYTHONDONTWRITEBYTECODE=1",
     "PYTHONNOUSERSITE=1",
