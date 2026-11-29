@@ -15,6 +15,31 @@ struct CursorImageStorage {
 using CursorImage = CursorImageStorage<CursorCapacity>;
 using HardwareCursorImage = CursorImageStorage<HardwareCursorCapacity>;
 
+// Cursor surfaces reach the compositor in output pixels, after Wayland
+// buffer scale and viewport processing. Use the current preferred canvas
+// size for every surface while preserving its aspect ratio and hotspot.
+inline void ResizeClientCursor(const CursorImage& source, uint32_t side, CursorImage& result)
+{
+    const uint32_t largest = source.width > source.height ? source.width : source.height;
+    if (!largest || largest == side) { result = source; return; }
+    result = {};
+    const auto extent = [&](uint32_t size) {
+        const uint32_t scaled = (size * side + largest / 2) / largest;
+        return scaled ? scaled : 1u;
+    };
+    result.width = extent(source.width);
+    result.height = extent(source.height);
+    result.hotX = int64_t(source.hotX) * result.width / source.width;
+    result.hotY = int64_t(source.hotY) * result.height / source.height;
+    for (uint32_t y = 0; y < result.height; ++y) {
+        const uint32_t sy = ((2 * y + 1) * source.height) / (2 * result.height);
+        for (uint32_t x = 0; x < result.width; ++x) {
+            const uint32_t sx = ((2 * x + 1) * source.width) / (2 * result.width);
+            result.pixels[y * CursorCapacity + x] = source.pixels[sy * CursorCapacity + sx];
+        }
+    }
+}
+
 inline bool PackHardwareCursor(const CursorImage& image, HardwareCursorImage& packed)
 {
     if (image.width > HardwareCursorCapacity || image.height > HardwareCursorCapacity)

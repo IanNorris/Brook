@@ -69,23 +69,12 @@ static int TaskbarPinIndex(int target, int base = TaskbarPinBase)
 
 static int TaskbarPrimaryWindow(const LauncherSnapshot& catalog, const LauncherItem& item)
 {
-    bool uniqueAppId = item.appId[0];
-    if (uniqueAppId) {
-        for (unsigned i = 0; i < catalog.count; ++i) {
-            const auto& other = catalog.items[i];
-            if (other.valid && &other != &item && !strcmp(other.appId, item.appId)) {
-                uniqueAppId = false;
-                break;
-            }
-        }
-    }
     int result = -1;
     for (unsigned i = 0; i < WM_MAX_WINDOWS; ++i) {
         const auto& w = g_windows[i];
         if (!w.proc || !w.visible || !w.focusable) continue;
-        const bool matches = w.taskbarCatalogId[0] ? !strcmp(w.taskbarCatalogId, item.catalogId)
-                                                  : uniqueAppId && !strcmp(w.appId, item.appId);
-        if (!matches) continue;
+        if (!w.taskbarCatalogId[0] && !LauncherWindowIdentityRank(item, w.appId)) continue;
+        if (FindLauncherWindowItem(catalog.items, catalog.count, w.taskbarCatalogId, w.appId) != &item) continue;
         if (w.focused) return int(i);
         if (result < 0 || w.zOrder > g_windows[result].zOrder) result = int(i);
     }
@@ -1482,18 +1471,7 @@ int WmTaskbarHitTest(int32_t mx, int32_t my, uint32_t screenW, uint32_t screenH)
 
 static const LauncherItem* TaskbarWindowItem(const Window& window, const LauncherSnapshot& catalog)
 {
-    const LauncherItem* byAppId = nullptr;
-    bool ambiguous = false;
-    for (unsigned i = 0; i < catalog.count; ++i) {
-        const auto& item = catalog.items[i];
-        if (!item.valid) continue;
-        if (window.taskbarCatalogId[0] && !strcmp(window.taskbarCatalogId, item.catalogId)) return &item;
-        if (window.appId[0] && item.appId[0] && !strcmp(window.appId, item.appId)) {
-            ambiguous |= byAppId != nullptr;
-            byAppId = &item;
-        }
-    }
-    return ambiguous ? nullptr : byAppId;
+    return FindLauncherWindowItem(catalog.items, catalog.count, window.taskbarCatalogId, window.appId);
 }
 
 bool WmTaskbarStatsContains(int32_t x, int32_t y, uint32_t sw, uint32_t sh)

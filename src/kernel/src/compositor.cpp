@@ -1935,6 +1935,8 @@ static constexpr uint32_t CURSOR_MAX = CursorCapacity;
 // copy per frame; both CPU save/restore and GPU upload use that same image.
 static SpinLock g_cursorSourceLock;
 static CursorImage g_cursorSource{0, 0};
+static CursorImage g_cursorScaledSource{0, 0};
+static uint32_t g_cursorScaledSide;
 static CursorImage g_cursorFrame;
 // A client cursor belongs to the window it was set for (its creation
 // identity; 0 means no window, and the image is never shown). Away from
@@ -1971,7 +1973,14 @@ static void CursorPrepareFrame(bool busy, uint64_t now, uint32_t locatorPhase=0)
         FillCursorArtwork(shape,side,g_cursorArtwork);
         g_cursorShapeLoaded=shape;
     }
-    g_cursorFrame=builtin?g_cursorArtwork:g_cursorSource;
+    if (builtin) g_cursorFrame=g_cursorArtwork;
+    else {
+        if (g_cursorScaledSide != side) {
+            ResizeClientCursor(g_cursorSource,side,g_cursorScaledSource);
+            g_cursorScaledSide=side;
+        }
+        g_cursorFrame=g_cursorScaledSource;
+    }
     if (busy && (builtin || CursorPixelsHaveAlpha(g_cursorFrame.pixels,g_cursorFrame.width,g_cursorFrame.height)))
         PaintCursorBusy(g_cursorFrame,side,now,WmCurrentPalette().borderActive);
     if (locatorPhase && CursorPixelsHaveAlpha(g_cursorFrame.pixels,g_cursorFrame.width,g_cursorFrame.height))
@@ -2074,6 +2083,7 @@ bool CompositorSetCursorImage(const uint32_t* pixels, uint32_t w, uint32_t h,
     Process* self = ProcessCurrent();
     if (self) SchedulerKernelRegionEnter(self);
     SpinLockAcquire(&g_cursorSourceLock);
+    g_cursorScaledSide=0;
     if (w == 0 || h == 0) g_cursorSource.width = 0;
     else {
         for (uint32_t row = 0; row < CURSOR_MAX; ++row)
@@ -2534,10 +2544,16 @@ static uint32_t RenderDesktopOverlay(uint32_t* pixels, const ShellFrame& frame,
     return frame.count;
 }
 
-uint64_t CompositorOverlayGeneration()
+static void NoteOverlayQuery()
 {
     const uint64_t now=ApicTickCount();
-    if(__atomic_exchange_n(&g_overlayQueryTick,now?now:1,__ATOMIC_ACQ_REL)==0)CompositorWake();
+    const uint64_t previous=__atomic_exchange_n(&g_overlayQueryTick,now?now:1,__ATOMIC_ACQ_REL);
+    if(!previous || now<previous || now-previous>OVERLAY_SUBSCRIPTION_MS)CompositorWake();
+}
+
+uint64_t CompositorOverlayGeneration()
+{
+    NoteOverlayQuery();
     return __atomic_load_n(&g_overlayGeneration,__ATOMIC_ACQUIRE);
 }
 
@@ -2582,6 +2598,7 @@ static void PublishOverlayCursor(uint64_t now,bool visible)
 template<class Recorder, uint32_t Side>
 static void ReadOverlayCursor(Recorder& out, uint64_t knownSerial)
 {
+    NoteOverlayQuery();
     int32_t mx=0,my=0;MouseGetPosition(&mx,&my);
     SpinLockAcquire(&g_overlayCursorLock);
     const CursorImage& image=g_overlayCursorImage;

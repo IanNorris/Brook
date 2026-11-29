@@ -19,8 +19,8 @@ def read_index(path):
     rows = []
     for line in raw.decode("utf-8").split("\n"):
         fields = line.removesuffix("\r").split("\t")
-        if (len(fields) == 5 and fields[0] and fields[1] and fields[4]
-                and len(fields[4].encode("utf-8")) < 128):
+        if (5 <= len(fields) <= 8 and fields[0] and fields[1] and fields[4]
+                and all(len(value.encode("utf-8")) < 128 for value in fields[4:5] + fields[6:])):
             rows.append(fields)
     return rows
 
@@ -101,7 +101,7 @@ def merge_indexes(nix, profile, old, new):
     published = set()
     rows = []
     for old_row in read_index(old / INDEX):
-        title, command, icon, categories, app_id = old_row
+        title, command, icon, categories, app_id = old_row[:5]
         if app_id in published:
             continue
         safe = desktop_command(command, nix, profile)
@@ -117,7 +117,7 @@ def merge_indexes(nix, profile, old, new):
             if not row[2]:
                 row[2] = keep_icon(old, new, icon)
         elif safe and title.casefold() not in titles:
-            row = [title, safe, keep_icon(old, new, icon), categories, app_id]
+            row = [title, safe, keep_icon(old, new, icon), categories, app_id, *old_row[5:]]
             titles.add(title.casefold())
         else:
             continue

@@ -15,7 +15,7 @@ The script scans <nix_disk_mount>/store/*/share/applications/*.desktop
 and <nix_disk_mount>/store/*/share/icons/hicolor/ for matching icons.
 
 Output manifest format (applications.idx):
-    Name<TAB>Exec<TAB>IconFile<TAB>Categories<TAB>AppId[<TAB>Comment]
+    Name<TAB>Exec<TAB>IconFile<TAB>Categories<TAB>AppId[<TAB>Comment[<TAB>StartupWMClass[<TAB>IconName]]]
     Qalculate!<TAB>qalculate-gtk<TAB>qalculate.rgba<TAB>Utility;Calculator;
 """
 
@@ -49,8 +49,14 @@ EXTRA_ENTRIES = [
 ]
 
 
+def icon_identity(value):
+    if 0 < len(value) < 128 and value.isascii() and all(c.isalnum() or c in '._-' for c in value):
+        return value
+    return ""
+
+
 def parse_desktop_file(path):
-    """Parse a .desktop file and return (Name, Exec, Icon, Categories, Comment) or None."""
+    """Parse a .desktop file and return its launcher fields or None."""
     cp = configparser.ConfigParser(interpolation=None)
     cp.read(path, encoding='utf-8')
 
@@ -87,7 +93,7 @@ def parse_desktop_file(path):
             exec_parts.append(part)
     exec_cmd = shlex.join(exec_parts)
 
-    return (name, exec_cmd, icon, categories, comment)
+    return name, exec_cmd, icon, categories, comment, icon_identity(entry.get("StartupWMClass", "").strip())
 
 
 def find_icon(store_root, icon_name, preferred_sizes=None, *, profile=None, desktop=None):
@@ -267,7 +273,7 @@ def collect(store_dir, output_dir, *, profile=None, hardware=False, profile_only
         if result is None:
             continue
 
-        name, exec_cmd, icon_name, categories, comment = result
+        name, exec_cmd, icon_name, categories, comment, startup_class = result
 
         # Managed launchers use case-insensitive title ownership.
         title_key = name.casefold() if profile_only else name
@@ -344,7 +350,7 @@ def collect(store_dir, output_dir, *, profile=None, hardware=False, profile_only
         if binary_name in ('brook-nautilus', 'brook-quake2', 'brook-task-manager'):
             exec_cmd = '--uid 1000 ' + exec_cmd
 
-        entries.append((name, exec_cmd, icon_file, categories, Path(df).stem, comment))
+        entries.append((name, exec_cmd, icon_file, categories, Path(df).stem, comment, startup_class, icon_identity(icon_name)))
         print(f"  App: {name} [{exec_cmd}]")
 
     # Synthetic entries for games with a Brook play wrapper but no .desktop file.
@@ -357,16 +363,17 @@ def collect(store_dir, output_dir, *, profile=None, hardware=False, profile_only
             print(f"  Skip extra: {name} [{probe}] — binary not found in store")
             continue
         seen_names.add(name)
-        entries.append((name, wrapper_exec, icon_file, categories, probe, ""))
+        entries.append((name, wrapper_exec, icon_file, categories, probe, "", "", ""))
         print(f"  App (wrapper): {name} [{wrapper_exec}]")
 
     # Write manifest
     idx_path = os.path.join(output_dir, 'applications.idx')
     with open(idx_path, 'w') as f:
-        for name, exec_cmd, icon_file, categories, app_id, comment in sorted(entries):
+        for name, exec_cmd, icon_file, categories, app_id, comment, startup_class, icon_name in sorted(entries):
             fields = [name, exec_cmd, icon_file, categories, app_id]
-            if comment:
-                fields.append(comment)
+            fields.extend([comment, startup_class, icon_name])
+            while len(fields) > 5 and not fields[-1]:
+                fields.pop()
             f.write('\t'.join(fields) + '\n')
 
     print(f"\nWrote {len(entries)} entries to {idx_path}")

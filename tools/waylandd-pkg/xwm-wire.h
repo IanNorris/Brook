@@ -19,6 +19,7 @@ enum {
     /* With BROOK_XWM_CLIENT_PID=1: x is the X client's process ID (X-Resource, else
      * _NET_WM_PID), so launch feedback can find the launch it belongs to. */
     BXWM_CLIENT_PID=10,
+    BXWM_APP_ID=11, /* optional WM_CLASS identity in title[] */
     BXWM_CONFIGURE=16, BXWM_FOCUS=17, BXWM_CLOSE=18,
     BXWM_MAPPED=1u<<0, BXWM_OVERRIDE=1u<<1, BXWM_INPUT=1u<<2,
     BXWM_CLIENT_CHROME=1u<<3,
@@ -85,6 +86,8 @@ static int bxwm_valid(const struct bxwm_message *message,uint64_t generation,int
     if (from_helper && (message->type==BXWM_MAXIMIZE || message->type==BXWM_FULLSCREEN_REQUEST))
         return message->x>=0 && message->x<=2;
     if (from_helper && message->type==BXWM_BEGIN_RESIZE) return message->x>=0 && message->x<=7;
+    if (from_helper && message->type==BXWM_APP_ID)
+        return message->title[sizeof(message->title)-1]==0;
     if (from_helper && message->type==BXWM_CLIENT_PID) return message->x>0 && message->x<=65535;
     if (from_helper && message->type==BXWM_DESTROY) return 1;
     if (from_helper && message->type==BXWM_WINDOW)

@@ -26,6 +26,19 @@ int main()
     CHECK(packed.hotX==first.hotX && packed.hotY==first.hotY);
     const uint32_t mark=20*CursorCapacity+15;
     CHECK(first.pixels[mark] && packed.pixels[20*HardwareCursorCapacity+15]==first.pixels[mark]);
+    // The same attached client cursor updates twice without a new buffer,
+    // preserving the hotspot, alpha, aspect and the hardware-plane limit.
+    static CursorImage client, scaled;
+    client.width=24; client.height=12; client.hotX=6; client.hotY=3; client.pixels[0]=0xffffffff;
+    ResizeClientCursor(client,48,scaled);
+    CHECK(scaled.width==48 && scaled.height==24 && scaled.hotX==12 && scaled.hotY==6);
+    CHECK(scaled.pixels[0]==0xffffffff && PackHardwareCursor(scaled,packed));
+    ResizeClientCursor(client,96,scaled);
+    CHECK(scaled.width==96 && scaled.height==48 && scaled.hotX==24 && scaled.hotY==12);
+    CHECK(scaled.pixels[0]==0xffffffff && !PackHardwareCursor(scaled,packed));
+    client.pixels[0]=0;
+    ResizeClientCursor(client,96,scaled);
+    CHECK(!CursorPixelsHaveAlpha(scaled.pixels,scaled.width,scaled.height));
     static struct Guarded {uint64_t before=0x12345678;CursorImage cursor;uint64_t after=0x87654321;} bounds;
     FillCursorArtwork(CursorShape::Arrow,128,bounds.cursor);
     PaintCursorBusy(bounds.cursor,128,700,0xff00ddaa);

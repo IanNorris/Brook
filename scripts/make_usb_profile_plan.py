@@ -16,6 +16,7 @@ Use --unsigned in place of both key arguments to hand the exact document
 and its cache to the signing operator.
 """
 import argparse
+import hashlib
 import json
 from pathlib import Path
 import subprocess
@@ -24,6 +25,7 @@ import sys
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'scripts'))
 import stage_closure as stage  # noqa: E402
+from collect_desktop_entries import parse_desktop_file  # noqa: E402
 from usb_profile_plan import checked_document, checked_plan  # noqa: E402
 
 
@@ -49,7 +51,8 @@ def main():
     selection = json.loads(args.selection.read_text())
     profile = args.profile.resolve()
     launchers = selection['manifest']['launcherIds'] + args.launcher_id
-    exported = {entry.stem for entry in (profile / 'share/applications').glob('*.desktop')}
+    exported = {entry.stem for entry in (profile / 'share/applications').glob('*.desktop')
+                if parse_desktop_file(entry)}
     if exported != set(launchers):
         raise SystemExit(f'profile desktop files {sorted(exported)} differ from launchers {launchers}')
     packages = list(selection['packages'])
@@ -88,7 +91,8 @@ def main():
     summary = {'sequence': checked['sequence'], 'profile': checked['profile']['root'],
                'closure': len(checked['closure']), 'present': len(checked['closure']) - len(new),
                'new': new, 'new_nar_bytes': nar_bytes, 'launcher_ids': launchers,
-               'space': checked['profile'].get('space'), 'plan_sha256': digest}
+               'space': checked['profile'].get('space'), 'plan_sha256': digest,
+               'signature': 'unsigned' if args.unsigned else 'signed'}
     (args.output / 'summary.json').write_text(json.dumps(summary, indent=1) + '\n')
     print(json.dumps({key: value for key, value in summary.items() if key != 'new'}))
 

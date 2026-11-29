@@ -641,7 +641,7 @@ int main(int argc,char **argv) {
         if (cursor_size == cursor_sizes[i]) gtk_combo_box_set_active(GTK_COMBO_BOX(cursor_choice), i);
     gtk_widget_set_tooltip_text(keyboard_choice, "Applies when Brook restarts.");
     gtk_widget_set_tooltip_text(cursor_choice,cursor_live?
-        "Applies immediately. Some apps use their own cursor size.":"Applies when Brook restarts.");
+        "Applies across the desktop when you save.":"Applies when Brook restarts.");
     gtk_grid_attach(GTK_GRID(input), keyboard_label, 0, 0, 1, 1);
     gtk_grid_attach(GTK_GRID(input), keyboard_choice, 1, 0, 1, 1);
     gtk_grid_attach(GTK_GRID(input), cursor_label, 0, 1, 1, 1);

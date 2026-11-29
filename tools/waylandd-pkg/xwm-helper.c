@@ -43,6 +43,7 @@ struct xwm {
      * original wire use; 2 adds fullscreen requests and BXWM_SCALED windows,
      * which an older waylandd would reject as malformed. */
     int protocol;
+    int app_ids;
     int client_pids; /* BROOK_XWM_CLIENT_PID=1: waylandd accepts BXWM_CLIENT_PID */
     /* BROOK_XWM_TRACE=1 (waylandd sets it for /etc/xwayland-input-trace):
      * log where X routes each button and key press. xi_opcode is XInput's
@@ -148,6 +149,30 @@ static void decide_scale(struct xwm *wm,struct window *w) {
             (!best || other->activity>best->activity)) best=other;
     w->inferred_parent=best?best->state.window:XCB_WINDOW_NONE;
 }
+/* ICCCM WM_CLASS is two terminated strings, instance followed by class.
+ * Use the class when present and report removal as an empty identity. */
+static int publish_app_id(struct xwm *wm,struct window *w) {
+    if (!wm->app_ids || (w->state.flags&(BXWM_MAPPED|BXWM_OVERRIDE))!=BXWM_MAPPED) return 1;
+    struct bxwm_message message=w->state;
+    message.type=BXWM_APP_ID;
+    memset(message.title,0,sizeof(message.title));
+    xcb_get_property_reply_t *reply=property(wm,w->state.window,XCB_ATOM_WM_CLASS,64);
+    if (reply && reply->type==XCB_ATOM_STRING && reply->format==8 && !reply->bytes_after) {
+        const char *value=xcb_get_property_value(reply);
+        const size_t size=xcb_get_property_value_length(reply);
+        const char *instance_end=memchr(value,0,size);
+        if (instance_end && (size_t)(instance_end+1-value)<size) {
+            const char *klass=instance_end+1;
+            const char *end=memchr(klass,0,size-(size_t)(klass-value));
+            if (end) {
+                const size_t length=*klass ? (size_t)(end-klass) : (size_t)(instance_end-value);
+                if (length<sizeof(message.title)) memcpy(message.title,*klass?klass:value,length);
+            }
+        }
+    }
+    free(reply);
+    return emit(wm,&message);
+}
 /* The X client's process: X-Resource reports the server's own peer
  * credentials; _NET_WM_PID is the client's claim, used only as a fallback.
  * Either only lets launch feedback recognise this window's launch. */
@@ -228,6 +253,7 @@ static int refresh(struct xwm *wm,struct window *w) {
     if (newly_mapped)
         fprintf(stderr,"[brook-xwm] map 0x%x %ux%u%+d%+d flags=0x%x parent=0x%x \"%.40s\"\n",w->state.window,
                 w->state.width,w->state.height,w->state.x,w->state.y,w->state.flags,w->state.parent,w->state.title);
+    if (newly_mapped && !publish_app_id(wm,w)) return 0;
     if (newly_mapped && wm->client_pids && !(w->state.flags&BXWM_OVERRIDE)) {
         uint32_t pid=client_pid(wm,w->state.window);
         if (pid) {
@@ -531,6 +557,7 @@ static int event(struct xwm *wm,xcb_generic_event_t *generic) {
             return 1;
         }
         w=find(wm,e->window);
+        if (w && e->atom==XCB_ATOM_WM_CLASS && !publish_app_id(wm,w)) return 0;
         if (w && e->atom==wm->transient) w->state.parent_identity=0;
         break;
     }
@@ -744,6 +771,8 @@ int main(int argc,char **argv) {
     if (protocol && !strcmp(protocol,"2")) wm.protocol=2;
     const char *client_pids=getenv("BROOK_XWM_CLIENT_PID");
     wm.client_pids=client_pids && !strcmp(client_pids,"1");
+    const char *app_ids=getenv("BROOK_XWM_APP_ID");
+    wm.app_ids=app_ids && !strcmp(app_ids,"1");
     const char *trace=getenv("BROOK_XWM_TRACE");
     wm.trace=trace && !strcmp(trace,"1");
     if (scale && scale[0]>='1' && scale[0]<='4' && !scale[1]) wm.scale=(uint32_t)(scale[0]-'0');

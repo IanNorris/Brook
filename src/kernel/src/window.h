@@ -852,6 +852,7 @@ struct LauncherItem {
     char catalogId[33], specification[33];
     char title[48];
     char appId[128];       // desktop basename without .desktop (optional manifest field)
+    char startupClass[128], iconName[128]; // optional cosmetic window identities
     char executable[64];  // executable basename for native/older manifest matching
     char scriptPath[128];  // e.g. "/boot/SHORTCUTS/QUAKE.RC" or exec command
     char description[64];  // shortcut "# desc:" (launcher row subtitle); may be empty

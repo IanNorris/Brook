@@ -119,8 +119,19 @@ int main(int argc,char **argv) {
     xcb_atom_t motif=atom(c,"_MOTIF_WM_HINTS");uint8_t malformed_hint[3]={2,0,0};
     xcb_change_property(c,XCB_PROP_MODE_REPLACE,id,motif,XCB_ATOM_STRING,8,3,malformed_hint);
     xcb_change_property(c,XCB_PROP_MODE_REPLACE,id,protocols,XCB_ATOM_ATOM,32,2,supported);
+    const char original_class[]="claude-desktop\0com.anthropic.Claude";
+    xcb_change_property(c,XCB_PROP_MODE_REPLACE,id,XCB_ATOM_WM_CLASS,XCB_ATOM_STRING,8,
+                        sizeof(original_class),original_class);
     xcb_map_window(c,id);xcb_flush(c);
     struct bxwm_message initial=receive(control,BXWM_WINDOW,id,0,320,200);
+    if (getenv("BROOK_XWM_APP_ID")) {
+        struct bxwm_message app=receive(control,BXWM_APP_ID,id,0,0,0);
+        assert(app.identity==initial.identity && !strcmp(app.title,"com.anthropic.Claude"));
+        xcb_delete_property(c,id,XCB_ATOM_WM_CLASS);xcb_flush(c);
+        app=receive(control,BXWM_APP_ID,id,0,0,0);
+        assert(app.identity==initial.identity && !app.title[0]);
+        puts("XWM_APP_ID_PASS");
+    }
     xcb_client_message_event_t association={.response_type=XCB_CLIENT_MESSAGE,.format=32,.window=id,.type=serial};
     association.data.data32[0]=123;
     if(getenv("BROOK_XWM_EXPECT_SYNTHETIC_REJECTION")) {

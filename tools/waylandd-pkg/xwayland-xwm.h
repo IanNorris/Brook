@@ -3,6 +3,7 @@
 struct brook_xwindow {
     struct brook_xwindow *next;
     struct bxwm_message state;
+    char app_id[64];
     struct brook_surface *surface;
     BrookWindowState native;
     int native_valid,initial_placement;
@@ -346,6 +347,7 @@ static void xwayland_pair_surfaces(void) {
         if (s->xwindow && s->xwindow!=w) { XWM_DROP(w,"surface already paired");continue; }
         if (!w->surface) {
             w->surface=s;s->xwindow=w;w->native_valid=0;w->initial_placement=0;
+            snprintf(s->app_id,sizeof(s->app_id),"%s",w->app_id);
             snprintf(s->title,sizeof(s->title),"%s",w->state.title[0]?w->state.title:"X11 application");
             if (!surface_repaint(s)) XWM_DROP(w,"native window");
         }
@@ -360,6 +362,15 @@ static int xwayland_accept_message(const struct bxwm_message *message) {
     struct brook_xwindow *w=*link;
     if (message->type==BXWM_DESTROY) {
         if (w && w->state.identity==message->identity) { *link=w->next;xwayland_unpair(w);free(w); }
+        return 1;
+    }
+    if (message->type==BXWM_APP_ID) {
+        if (!w || w->state.identity!=message->identity || (w->state.flags&BXWM_OVERRIDE)) return 1;
+        snprintf(w->app_id,sizeof(w->app_id),"%s",message->title);
+        if (w->surface) {
+            snprintf(w->surface->app_id,sizeof(w->surface->app_id),"%s",w->app_id);
+            if (w->surface->wm_id) wm_set_app_id(w->surface->wm_id,w->app_id);
+        }
         return 1;
     }
     if (message->type==BXWM_CLIENT_PID) {
@@ -625,7 +636,7 @@ static int xwayland_start(const char *server,const char *helper,const char *disp
         // BROOK_XWM_CLIENT_PID: this waylandd accepts BXWM_CLIENT_PID (a
         // separate opt-in, so an older helper keeps protocol 2).
         if (setenv("BROOK_XWM_PROTOCOL","2",1) || setenv("BROOK_XWM_SCALE",scale,1) ||
-            setenv("BROOK_XWM_CLIENT_PID","1",1)) _exit(126);
+            setenv("BROOK_XWM_CLIENT_PID","1",1) || setenv("BROOK_XWM_APP_ID","1",1)) _exit(126);
         if (g_input_trace && setenv("BROOK_XWM_TRACE","1",1)) _exit(126);
         execl(helper,helper,wm_fd,control_fd,generation,(char *)NULL);_exit(127);
     }

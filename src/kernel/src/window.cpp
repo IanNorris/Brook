@@ -35,6 +35,7 @@
 #include "kvmclock.h"
 #include "shutdown.h"
 #include "launcher_command.h"
+#include "launcher_window_identity.h"
 #include "launcher_user_manifest.h"
 #include "web_app_title.h"
 #include "launch_feedback.h"
@@ -1143,13 +1144,10 @@ static const uint32_t* WindowIcon(const Window& w, const LauncherSnapshot& launc
         if (matched) *matched = &item;
         return item.iconPixels;
     };
-    // Explicit desktop identity takes precedence over executable/name guesses.
-    for (uint32_t i = 0; i < launcher.count; ++i)
-    {
-        const LauncherItem& item = launcher.items[i];
-        if (item.valid && (matched || item.iconPixels) && w.appId[0] && item.appId[0] && WmEqualI(w.appId, item.appId))
-            return use(item);
-    }
+    // Resolve through the very same catalog entry and preloaded icon
+    // used by the launcher and by taskbar pins.
+    if (const auto* item = FindLauncherWindowItem(launcher.items, launcher.count, w.taskbarCatalogId, w.appId))
+        return item->iconPixels || matched ? use(*item) : launcher.applicationIcon;
     const char* executable = w.proc ? WmBaseName(w.proc->exePath) : "";
     for (uint32_t i = 0; i < launcher.count; ++i)
     {
@@ -2691,12 +2689,14 @@ static bool LauncherLoadDesktopEntries(LauncherSnapshot& launcher)
         *end = 0;
         if (end > line && end[-1] == '\r') end[-1] = 0;
         if (!*line) { if (!more) break; line = end + 1; continue; }
-        char* fields[6] = {line, nullptr, nullptr, nullptr, nullptr, nullptr};
+        char* fields[8] = {line};
         uint32_t count = 1;
-        for (char* p = line; *p && count < 6; ++p)
+        for (char* p = line; *p && count < 8; ++p)
             if (*p == '\t') { *p = 0; fields[count++] = p + 1; }
         if (count < 2 || !fields[0][0] || strlen(fields[1]) >= sizeof(LauncherItem{}.scriptPath) ||
-            (count >= 5 && strlen(fields[4]) >= sizeof(LauncherItem{}.appId))) { ok = false; break; }
+            (count >= 5 && strlen(fields[4]) >= sizeof(LauncherItem{}.appId)) ||
+            (count >= 7 && strlen(fields[6]) >= sizeof(LauncherItem{}.startupClass)) ||
+            (count >= 8 && strlen(fields[7]) >= sizeof(LauncherItem{}.iconName))) { ok = false; break; }
         char executable[64] = {};
         if (LauncherExecutable(fields[1], executable, sizeof(executable)))
         {
@@ -2716,7 +2716,9 @@ static bool LauncherLoadDesktopEntries(LauncherSnapshot& launcher)
             WmStrCopy(item->scriptPath, fields[1], sizeof(item->scriptPath));
             WmStrCopy(item->executable, executable, sizeof(item->executable));
             WmStrCopy(item->appId, count >= 5 ? fields[4] : "", sizeof(item->appId));
-            if (count == 6 && fields[5][0]) WmStrCopy(item->description, fields[5], sizeof(item->description));
+            WmStrCopy(item->startupClass, count >= 7 ? fields[6] : "", sizeof(item->startupClass));
+            WmStrCopy(item->iconName, count >= 8 ? fields[7] : "", sizeof(item->iconName));
+            if (count >= 6 && fields[5][0]) WmStrCopy(item->description, fields[5], sizeof(item->description));
             // A desktop file's Categories= replaces a same-title shortcut's
             // declared category only when it maps to one.
             if (count >= 4 && *LauncherModel::HintFromDesktopCategories(fields[3]))
