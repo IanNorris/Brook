@@ -19,6 +19,12 @@ struct MappingBacking;
 bool NvGspMapVisibleVram(uint64_t vram, uint64_t size, uint64_t offset,
                         uint64_t* physical, MappingBacking** life);
 bool NvGspFlushVisibleVram();
+// Caller holds NvAuxSharedLock. Event consumption does not issue an RPC.
+bool NvGspDpSubscribeLocked();
+uint32_t NvGspDpTakeEventsLocked();
+bool NvGspDpRetrainLocked(unsigned head, unsigned sor, unsigned link,
+                          unsigned rate, unsigned lanes, uint8_t cap2, uint8_t cap3,
+                          uint32_t& retryMs, const char*& stage);
 #else
 inline bool NvGspMapVisibleVram(uint64_t, uint64_t, uint64_t, uint64_t*, MappingBacking**) { return false; }
 inline bool NvGspFlushVisibleVram() { return true; }

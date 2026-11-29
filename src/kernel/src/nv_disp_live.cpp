@@ -1,15 +1,16 @@
 #include "nv_bar1_pool.h"
 // RTX 2080 display step 3: the gated live path for nv_disp_runner.h.
 // `bridge hardware nv-disp plan|preflight|noop|flip|continue|abort|status`.
-// Off by default: nothing here runs at boot, and the only GPU accesses are
-// made from these explicit bridge commands (and the pre-reset quiesce hook,
-// which only acts while a run is live). BAR0 registers and the BAR1 VRAM
+// Boot-time presentation and link observation are gated by their image markers.
+// Bridge tests and the pre-reset quiesce hook also use this path. BAR0 registers and the BAR1 VRAM
 // pages named by the plan are mapped uncached on demand; the run holds the
 // nv-aux lock (serialised with nv-aux and dp-idle) and busy-waits on the TSC.
 #include "nv_disp_live.h"
 #include "nv_disp_runner.h"
 #include "nv_disp_head_runner.h"
 #include "nv_disp_driver.h"
+#include "nv_dp_link_watch.h"
+#include "nv_dp_rm.h"
 #include "nv_ce_present_api.h"
 #include "nv_disp_hole.h"
 #include "nv_glass_layout.h"
@@ -207,12 +208,16 @@ bool Configure(){
 }
 // Step 4: the VBIOS image (PROM window, read-only), head-1 mode copied from
 // head 0's ARM state (same monitor model on both DP outputs), table resolve.
-bool ConfigureHead(){
+bool ReadVbios(){
     if(!g_vbiosRead){
         if((g_backend.rd(0x300000)&0xffff)!=0xaa55){DebugChannelSend("{\"nv_head1\":\"error\",\"msg\":\"no VBIOS at PROM 0x300000\"}\n");return false;}
         for(uint32_t i=0;i<sizeof(g_vbios);i+=4){const uint32_t w=g_backend.rd(0x300000+i);memcpy(g_vbios+i,&w,4);}
         g_vbiosRead=true;
     }
+    return true;
+}
+bool ConfigureHead(){
+    if(!ReadVbios())return false;
     nvdisp::HeadConfig c{};c.base=g_runner.base;
     nvdisp::HeadMode& m=c.mode;
     m.outputResource=g_backend.rd(0x68a004);m.pclkHz=g_backend.rd(0x68a00c);m.outputScaler=g_backend.rd(0x68a014);
@@ -265,6 +270,7 @@ struct NvPresenterState{
 };
 static_assert(NvGlassHeads==nvdisp::kDriverOutputs);
 NvPresenterState g_presenter[nvdisp::kDriverOutputs]{};
+nvdisp::DpReconnect g_dpReconnect[nvdisp::kDriverOutputs]{};
 const NvCeOps* g_ceOps=nullptr;       // set/cleared under the nv-aux lock
 // If the CE semaphore times out, the engine may still access both BOs.
 void* g_glassUncertainSource=nullptr; // keep a single quarantined PRIME until reboot
@@ -526,6 +532,7 @@ int PresentOutput(uint32_t o,const uint32_t* src,uint32_t srcStride,const Damage
     if(!SpinLockTryAcquire(lock)){++p.busy;return kPresenterBusy;}
     auto& f=g_driver.f[o];
     if(!p.active||!g_driver.Live(o)){SpinLockRelease(lock);return -1;}
+    if(g_dpReconnect[o].drain){SpinLockRelease(lock);return kPresenterBusy;}
     g_driver.Tick();
     if(!g_driver.Live(o)){SpinLockRelease(lock);return -1;}
     const uint32_t width=p.width,height=p.height;
@@ -677,6 +684,7 @@ uint32_t NvPrimaryPoll(){
         // buffer equals the shadow here (between frames), so it is the copy source.
         for(uint32_t o=0;o<2;++o){
             auto& p=g_presenter[o];
+            if(g_dpReconnect[o].drain)continue;
             if(!p.active||!g_driver.Live(o)||(p.pending.empty()&&!p.pending.full&&!(o==0&&HoleNeedsFlip(p)))||g_driver.f[o].state!=nvdisp::FlipState::Idle||p.ceInflight)continue;
             if(o==0&&__atomic_load_n(&g_head0Fence,__ATOMIC_ACQUIRE))continue;
             uint32_t stride=0;const uint32_t* src=CompositorPresentSource(&stride);
@@ -919,6 +927,259 @@ bool MarkerSet(const char* path){auto* f=VfsOpen(path,VFS_O_STREAM);if(!f)return
     VnodeStat st{};uint64_t offset=0;char t[2]{};bool ok=!VfsStat(f,&st)&&!st.isDir&&!st.isSymlink&&st.size==2&&
         VfsRead(f,t,2,&offset)==2&&t[0]=='1'&&t[1]=='\n';VfsRelease(f);return ok;}
 bool FileExists(const char* path){auto* f=VfsOpen(path,VFS_O_STREAM);if(!f)return false;VfsRelease(f);return true;}
+// Board routes from the same pinned VBIOS as the head-1 bring-up. Validate
+// each ARM DP protocol/attachment before touching its AUX channel.
+struct DpWatchRoute { uint8_t aux, sor, link; };
+constexpr DpWatchRoute kDpWatchRoutes[] = {{3, 1, 2}, {4, 2, 1}};
+nvdisp::DpLinkWatch g_dpWatch[2]{};
+uint64_t g_dpEdidRetry[2]{};
+bool g_dpWatchEnabled = false;
+bool g_dpRecoverEnabled = false;
+uint32_t g_dpWatchBusy = 0;
+uint32_t g_dpWatchEvents = 0;
+
+const char* DpWatchStateName(nvdisp::DpLinkState state)
+{
+    switch (state) {
+    case nvdisp::DpLinkState::Idle: return "inactive";
+    case nvdisp::DpLinkState::RouteMismatch: return "route-mismatch";
+    case nvdisp::DpLinkState::Disconnected: return "disconnected";
+    case nvdisp::DpLinkState::Unreadable: return "unreadable";
+    case nvdisp::DpLinkState::Untrained: return "untrained";
+    case nvdisp::DpLinkState::Trained: return "trained";
+    }
+    return "unknown";
+}
+
+struct DpWatchIo {
+    uint32_t rd(uint32_t reg) { return g_backend.rd(reg); }
+    void wr(uint32_t reg, uint32_t value) { g_backend.wr(reg, value); }
+    void udelay(uint32_t us) {
+        const uint64_t end = g_backend.nowUs() + us;
+        while (g_backend.nowUs() < end) g_backend.relax();
+    }
+};
+
+bool ReadWatchEdid(NvAux<DpWatchIo>& aux, uint64_t& hash)
+{
+    const uint64_t deadline = g_backend.nowUs() + 4000;
+    hash = 0xcbf29ce484222325ull;
+    uint8_t data[128]{};
+    unsigned blocks = 1;
+    for (unsigned block = 0; block < blocks; ++block) {
+        uint8_t offset = uint8_t(block * 128);
+        uint32_t size = 1;
+        bool ok = aux.Xfer(4, 0x50, &offset, size, 1) == 0; // I2C write + MOT
+        for (unsigned i = 0; ok && i < sizeof(data); i += 16) {
+            if (g_backend.nowUs() >= deadline) { ok = false; break; }
+            size = 16;
+            ok = aux.Xfer(5, 0x50, data + i, size, 1) == 0 && size == 16;
+        }
+        size = 0;
+        (void)aux.Xfer(1, 0x50, nullptr, size, 1); // terminate the I2C operation
+        if (!ok || !nvdisp::DpEdidBlockValid(data, block == 0)) return false;
+        if (!block) {
+            if (data[126] > 1) return false; // no segment-pointer writes in the watch
+            blocks += data[126];
+        }
+        for (uint8_t byte : data) hash = (hash ^ byte) * 0x100000001b3ull;
+    }
+    return true;
+}
+
+bool PollDisplayLink(unsigned head, uint64_t now, bool hpdEvent)
+{
+    using nvdisp::DpLinkState;
+    auto& watch = g_dpWatch[head];
+    auto& reconnect = g_dpReconnect[head];
+    if (!hpdEvent && !reconnect.drain && now < watch.nextSample) return false;
+    const auto route = kDpWatchRoutes[head];
+    const uint32_t arm = g_backend.rd(nvdisp::RegArm(nvdisp::kChidCore,
+                                           nvdisp::c57d::SorSetControl(route.sor)));
+    const bool attached = (arm & 0xffu) == (1u << head) &&
+                          ((arm >> 8) & 15u) == (route.link == 1 ? nvdisp::c57d::SOR_PROTOCOL_DP_A
+                                                              : nvdisp::c57d::SOR_PROTOCOL_DP_B);
+    DpLinkState state = DpLinkState::Idle;
+    uint8_t status[6]{};
+    bool edidChanged = false, edidRead = false;
+    unsigned lanes = 0;
+    uint8_t rate = 0, caps[4]{};
+    bool train = false;
+    const bool wasDraining = reconnect.drain;
+    reconnect.drain = false;
+    const bool active = g_presenter[head].active && g_driver.Live(head);
+    if (active && !attached) state = DpLinkState::RouteMismatch;
+    if (active && attached) {
+        DpWatchIo io;
+        NvAux<DpWatchIo> aux{io, route.aux};
+        if (!(aux.R(0xd958) & 0x10000000u)) state = DpLinkState::Disconnected;
+        else {
+            state = DpLinkState::Unreadable;
+            const int acquired = aux.Acquire();
+            if (acquired == 0) {
+                // SINK_COUNT through ADJUST_REQUEST. Keep per-transaction
+                // retries low: flips and RM share this lock.
+                uint8_t link[2]{};
+                uint32_t count = sizeof(link);
+                const bool config = aux.Xfer(kAuxNativeRead, 0x100, link, count, 1) == 0 &&
+                                    count == sizeof(link);
+                if (config) { lanes = link[1] & 0x1f; rate = link[0]; }
+                count = sizeof(status);
+                if (config && aux.Xfer(kAuxNativeRead, 0x202, status, count, 1) == 0 &&
+                    count == sizeof(status)) {
+                    state = nvdisp::DpLinkTrained(status, lanes) ?
+                            DpLinkState::Trained : DpLinkState::Untrained;
+                    const bool entering = watch.state != state;
+                    const bool upd = (status[2] & 0xc0u) != 0;
+                    const bool edidDue = watch.needEdid || entering || (upd && !watch.lastUpdate);
+                    if (hpdEvent || (edidDue && now >= g_dpEdidRetry[head])) {
+                        g_dpEdidRetry[head] = now + 5000;
+                        uint64_t hash = 0;
+                        edidRead = ReadWatchEdid(aux, hash);
+                        if (edidRead) edidChanged = watch.Edid(hash);
+                    }
+                    if (g_dpRecoverEnabled && state == DpLinkState::Untrained &&
+                        (wasDraining || reconnect.CanTrain(now, watch.edidHash))) {
+                        uint64_t hash = 0;
+                        uint8_t power = 0, mst = 0, repeater = 0;
+                        auto read = [&](uint32_t address, uint8_t* bytes, uint32_t n) {
+                            uint32_t length = n;
+                            return aux.Xfer(kAuxNativeRead, address, bytes, length, 1) == 0 &&
+                                   length == n;
+                        };
+                        train = ReadWatchEdid(aux, hash) && reconnect.CanTrain(now, hash) &&
+                            read(0, caps, sizeof(caps)) && caps[0] >= 0x11 &&
+                            caps[1] >= reconnect.rate && (caps[2] & 0x1f) >= reconnect.lanes &&
+                            read(0x600, &power, 1) && (power & 7u) == 1 &&
+                            read(0x111, &mst, 1) && !(mst & 1u) &&
+                            (!read(0xf0002, &repeater, 1) || !repeater);
+                    }
+                }
+                aux.Release();
+            } else if (acquired == -17) aux.Release(); // our grant timed out
+        }
+    }
+    const bool update = (status[2] & 0xc0u) != 0;
+    const auto previous = watch.state;
+    const bool changed = watch.Sample(now, state, update);
+    if (edidRead) watch.needEdid = false;
+    if (changed || edidChanged)
+        KPrintf("nv-dp-watch: head=%u aux=%u %s -> %s lanes=%u dpcd=%02x%02x%02x edid_changed=%u\n",
+                head, route.aux, DpWatchStateName(previous), DpWatchStateName(state), lanes,
+                status[0], status[1], status[2], unsigned(edidChanged));
+    if (!g_dpRecoverEnabled) return false;
+    if (changed && state == DpLinkState::Disconnected) reconnect.NewDisconnect();
+    const bool trained = state == DpLinkState::Trained &&
+        nvdisp::DpLinkConfigValid(rate, lanes);
+    if (trained && watch.edidValid) reconnect.Remember(watch.edidHash, rate, lanes);
+    if (reconnect.Observe(trained && rate == reconnect.rate && lanes == reconnect.lanes)) {
+        auto& presenter = g_presenter[head];
+        presenter.needFull = true;
+        presenter.shadowValid = false;
+        presenter.age.Reset();
+        return true;
+    }
+#if defined(BROOK_NV_GSP)
+    if (train) {
+        const auto& presenter = g_presenter[head];
+        const auto& flip = g_driver.f[head];
+        if (flip.state != nvdisp::FlipState::Idle || presenter.ceInflight) {
+            // One worker interval for the pending flip to drain. Never start
+            // training while either a copy or an UPDATE still owns this slot.
+            reconnect.drain = !wasDraining;
+        } else {
+            uint32_t retryMs = 0;
+            const char* stage = "";
+            const bool ok = NvGspDpRetrainLocked(head, route.sor, route.link,
+                                                reconnect.rate, reconnect.lanes, caps[2], caps[3],
+                                                retryMs, stage);
+            reconnect.Attempt(now, retryMs);
+            KPrintf("nv-dp-watch: head=%u RM retrain=%u stage=%s try=%u retry_ms=%u\n",
+                    head, unsigned(ok), stage, reconnect.attempts, retryMs);
+        }
+    }
+#else
+    (void)train;
+#endif
+    return false;
+}
+
+void DpWatchThread(void*)
+{
+    for (;;) {
+        SchedulerSleepMs(g_dpRecoverEnabled ? 100 : 1000);
+        SpinLock* lock = NvAuxSharedLock();
+        if (!SpinLockTryAcquire(lock)) {
+            __atomic_add_fetch(&g_dpWatchBusy, 1u, __ATOMIC_RELAXED);
+            continue;
+        }
+        const uint64_t now = ApicTickCount();
+        bool hpdEvent = false, repaint = false;
+#if defined(BROOK_NV_GSP)
+        if (g_dpRecoverEnabled) {
+            hpdEvent = NvGspDpTakeEventsLocked() != 0;
+            if (hpdEvent) ++g_dpWatchEvents;
+        }
+#endif
+        for (unsigned head = 0; head < 2; ++head) repaint |= PollDisplayLink(head, now, hpdEvent);
+        SpinLockRelease(lock);
+        if (repaint) { CompositorMarkDirty(); CompositorWake(); }
+    }
+}
+
+void StartDpWatch()
+{
+    if (!MarkerSet("/etc/nv-dp-link-watch")) return;
+    SpinLock* lock = NvAuxSharedLock();
+    SpinLockAcquire(lock);
+    const bool match = ReadVbios() &&
+        nvdisp::VbiosHash(nvdisp::Vbios{g_vbios, sizeof(g_vbios)}) == kVbiosHash;
+    SpinLockRelease(lock);
+    if (!match) { KPrintf("nv-dp-watch: board routes not qualified\n"); return; }
+#if defined(BROOK_NV_GSP)
+    g_dpRecoverEnabled = MarkerSet("/etc/nv-dp-reconnect");
+    if (g_dpRecoverEnabled) {
+        SpinLockAcquire(lock);
+        const bool events = NvGspDpSubscribeLocked();
+        SpinLockRelease(lock);
+        KPrintf("nv-dp-watch: RM HPD and IRQ subscription %s\n", events ? "ready" : "incomplete");
+    }
+#endif
+    if (auto* thread = KernelThreadCreate("nv_dp_watch", DpWatchThread, nullptr, 3)) {
+        __atomic_store_n(&g_dpWatchEnabled, true, __ATOMIC_RELEASE);
+        SchedulerAddProcess(thread);
+    } else KPrintf("nv-dp-watch: thread start failed\n");
+}
+
+void DpWatchStatus()
+{
+    SpinLock* lock = NvAuxSharedLock();
+    SpinLockAcquire(lock);
+    const nvdisp::DpLinkWatch snapshot[] = {g_dpWatch[0], g_dpWatch[1]};
+    const nvdisp::DpReconnect recovery[] = {g_dpReconnect[0], g_dpReconnect[1]};
+    const uint32_t events = g_dpWatchEvents;
+    SpinLockRelease(lock);
+    for (unsigned head = 0; head < 2; ++head) {
+        const auto& watch = snapshot[head];
+        nvdisp::HeadRunner<LiveBackend>::Line line;
+        line.raw("{\"nv_dp_watch\":1,\"enabled\":");
+        line.dec(__atomic_load_n(&g_dpWatchEnabled, __ATOMIC_ACQUIRE));
+        line.raw(",\"head\":"); line.dec(head);
+        line.raw(",\"aux\":"); line.dec(kDpWatchRoutes[head].aux);
+        line.raw(",\"state\":\""); line.raw(DpWatchStateName(watch.state)); line.raw("\"");
+        line.raw(",\"losses\":"); line.dec(watch.losses);
+        line.raw(",\"reconnects\":"); line.dec(watch.reconnects);
+        line.raw(",\"sink_updates\":"); line.dec(watch.sinkUpdates);
+        line.raw(",\"edid_changes\":"); line.dec(watch.edidChanges);
+        line.raw(",\"edid_valid\":"); line.dec(watch.edidValid);
+        line.raw(",\"hpd_irq_wakes\":"); line.dec(events);
+        line.raw(",\"train_tries\":"); line.dec(recovery[head].attempts);
+        line.raw(",\"confirm_samples\":"); line.dec(recovery[head].confirmed);
+        line.raw(",\"busy\":"); line.dec(__atomic_load_n(&g_dpWatchBusy, __ATOMIC_RELAXED));
+        line.raw("}\n"); DebugChannelSend(line.t);
+    }
+}
+
 void DesktopStartThread(void*){
     SpinLock* lock=NvAuxSharedLock();
     SpinLockAcquire(lock);
@@ -941,6 +1202,7 @@ void DesktopStartThread(void*){
 #if defined(BROOK_NV_GSP)
     NvGspAutostart();   // GSP-RM (p4 keep-display) + CE present, unless /etc/nv-gsp-no-autostart
 #endif
+    StartDpWatch();
 }
 
 } // namespace
@@ -1015,6 +1277,7 @@ int64_t NvGlassPresent(uint32_t head,void* prime,uint32_t width,uint32_t height,
         auto& p=g_presenter[head];
         auto& f=g_driver.f[head];
         if(!NvGlassReadyLocked(head))return -95;
+        if(g_dpReconnect[head].drain)return -11;
         const uint64_t second=__atomic_load_n(&g_head1Rect,__ATOMIC_ACQUIRE);
         if(rect.w!=p.width || rect.h!=p.height || rect.y ||
            rect.x!=int32_t(head ? second&0xffff : 0))return -116;
@@ -1101,13 +1364,14 @@ bool NvDispHandle(const char* command){
     static const char prefix[]="bridge hardware nv-disp";
     const uint32_t n=sizeof(prefix)-1;
     if(strncmp(command,prefix,n)!=0||(command[n]&&command[n]!=' '))return false;
+    const char* rest=command+n;while(*rest==' ')++rest;
+    if(strcmp(rest,"link-watch")==0){DpWatchStatus();return true;}
     SpinLock* lock=NvAuxSharedLock();
     SpinLockAcquire(lock);
     EnsureRunners();
     // Configure lazily (PCI config reads + a few window-state reads) unless a run is live.
     const bool headLive=g_head.st.live||g_head.st.paused;
     if(!g_configured||(!g_runner.st.live&&!g_runner.st.paused&&!headLive)){if(!Configure()){SpinLockRelease(lock);return true;}}
-    const char* rest=command+n;while(*rest==' ')++rest;
     if(strncmp(rest,"driver",6)==0&&(rest[6]==0||rest[6]==' ')){
         g_driver.b=&g_backend;g_driver.r0=&g_runner;g_driver.r1=&g_head;
         const char* v=rest+6;while(*v==' ')++v;

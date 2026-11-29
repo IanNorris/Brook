@@ -77,7 +77,7 @@ ETC_ALLOWED = {*MARKERS, 'i219-attach', 'i219-reset', 'i219-poll', 'hardware-pay
                'keyboard-layout', 'timezone', 'brook-tz-offsets', 'localtime',
                'bridge-v3-operators', 'rtx-update-signer', 'restart-prompt-seconds',
                # --session desktop only
-               'live-store', 'usb-system', 'usb-system-no-fsck', 'usb-system-force-fsck', 'ext2-writeback-mib', 'ext2-stream-io', 'usb-profile-plan.pub', 'usb-system-trim', 'usb-bot-legacy', 'usb-bot-pipeline', 'usb-uas', 'usb-uas-fixture', 'volatile-desktop', 'hardware-bulk', 'usb-audio-mixer', 'dp-idle-seconds', 'nv-display', 'chromium-alsa-device', 'steam-vk-icd',
+               'live-store', 'usb-system', 'usb-system-no-fsck', 'usb-system-force-fsck', 'ext2-writeback-mib', 'ext2-stream-io', 'usb-profile-plan.pub', 'usb-system-trim', 'usb-bot-legacy', 'usb-bot-pipeline', 'usb-uas', 'usb-uas-fixture', 'volatile-desktop', 'hardware-bulk', 'usb-audio-mixer', 'dp-idle-seconds', 'nv-display', 'nv-dp-link-watch', 'nv-dp-reconnect', 'chromium-alsa-device', 'steam-vk-icd',
                # --nv-gsp (GSP-RM M1 bridge verbs) and its firmware record
                'nv-gsp', 'nv-gsp-firmware', 'nv-gsp-no-autostart', 'nv-drm', 'nv-drm-bar1-vram', 'nv-gsp-registry', 'nv-gsp-no-scrubber', 'usb-system-no-mount', 'nv-gsp-swgen0-ack', 'nv-gsp-primary', 'nv-gsp-no-ce-present', 'nv-gsp-headless-p4', 'nv-gsp-no-bar1-identity', 'nv-drm-vas-invalidate',
                # waylandd renderD130 dmabuf import (work/nv-dmabuf)
@@ -427,7 +427,12 @@ def desktop_payload(args, initrd):
     fat_write(initrd, 'ETC/hardware-bulk', b'1\n')
     fat_write(initrd, 'ETC/usb-audio-mixer', b'1\n')
     # RTX DP sink idle-off: 5 min, AUX ch 3 / SOR1 link B (the GOP's lit head on this desktop).
-    fat_write(initrd, 'ETC/dp-idle-seconds', b'300 3 1 2\n')
+    if getattr(args, 'nv_dp_link_watch', False):
+        fat_write(initrd, 'ETC/nv-dp-link-watch', b'1\n')
+    else:
+        fat_write(initrd, 'ETC/dp-idle-seconds', b'300 3 1 2\n')
+    if getattr(args, 'nv_dp_reconnect', False):
+        fat_write(initrd, 'ETC/nv-dp-reconnect', b'1\n')
     if args.nv_gsp:  # GSP-RM: bridge verbs, and at desktop start p4 keep-display + CE present
         fat_write(initrd, 'ETC/nv-gsp', b'1\n')
         if args.nv_gsp_no_autostart:  # opt out of the boot-time GSP-RM + CE present
@@ -669,6 +674,11 @@ def build(args):
         raise SystemExit(f'Unexpected initrd /etc contents: {etc}')
     if ('nv-glass-priority' in etc) != args.nv_glass_priority:
         raise SystemExit('Initrd Glass priority marker differs from the requested trial setting')
+    link_watch = getattr(args, 'nv_dp_link_watch', False)
+    if ('nv-dp-link-watch' in etc) != link_watch or (link_watch and 'dp-idle-seconds' in etc):
+        raise SystemExit('Initrd DP link watch must match the trial setting and run without dp-idle')
+    if ('nv-dp-reconnect' in etc) != getattr(args, 'nv_dp_reconnect', False):
+        raise SystemExit('Initrd DP reconnect marker differs from the requested trial setting')
     drivers = subprocess.check_output(['mdir', '-b', '-i', str(initrd), '::/DRIVERS'], text=True).split()
     if sorted(d.rsplit('/', 1)[-1].lower() for d in drivers) != sorted(f'{d}.mod' for d in DRIVERS):
         raise SystemExit(f'Unexpected initrd drivers: {drivers}')
@@ -824,6 +834,10 @@ def parse_args(argv=None):
                    help='try high interleave and a short slice for authenticated RTX Glass rendering')
     p.add_argument('--nv-glass-icd', type=Path, metavar='NVK_ICD_JSON',
                    help='exact Mesa NVK ICD in the /nix store on BROOK_SYSTEM, required by --nv-glass')
+    p.add_argument('--nv-dp-link-watch', action='store_true',
+                   help='observe both DP links and EDID on the qualified RTX board; disable experimental dp-idle')
+    p.add_argument('--nv-dp-reconnect', action='store_true',
+                   help='trial RM-assisted recovery of both previously trained RTX DP links')
     p.add_argument('--nv-display', action='store_true',
                    help='desktop image: /etc/nv-display = 1 (RTX head-0 flip presentation at desktop start)')
     p.add_argument('--panic-ingest-url-file', type=Path,
@@ -895,6 +909,12 @@ def parse_args(argv=None):
                    help='store-manifest.json of a store built with --nv-gsp-firmware: /etc/nv-gsp-firmware names '
                         'the store copy (the store itself must be the one this set boots)')
     args = p.parse_args(argv)
+    if args.nv_dp_reconnect:
+        if not args.nv_gsp or args.nv_gsp_no_autostart:
+            p.error('--nv-dp-reconnect requires GSP-RM autostart')
+        args.nv_dp_link_watch = True
+    if args.nv_dp_link_watch and (not args.nv_display or args.session != 'desktop'):
+        p.error('--nv-dp-link-watch requires --nv-display --session desktop')
     if args.desktop_profile and args.session != 'desktop':
         p.error('--desktop-profile requires --session desktop')
     profile_timezone = 'Europe/London' if args.desktop_profile == 'ian-rtx' else 'Etc/UTC'
