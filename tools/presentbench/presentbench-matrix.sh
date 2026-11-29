@@ -47,7 +47,7 @@ if [ $quick = 1 ] && [ ${#cases[@]} = 0 ]; then
         "wl-shm|--path wl-shm --buffers 3"
         "wl-dmabuf-linear-gart|--path wl-dmabuf --modifier linear --placement gart --buffers 3"
         "wl-dmabuf-linear-vram|--path wl-dmabuf --modifier linear --placement vram --buffers 3"
-        "wl-vk|--path wl-vk --buffers 3"
+        "wl-vk|--path wl-vk --buffers 3 --wsi-debug none"
     )
     seconds=$s
 elif [ ${#cases[@]} = 0 ]; then
@@ -127,8 +127,24 @@ for r in rows:
 w = [max(len(row[i]) for row in out) for i in range(len(hdr))]
 for row in out: print('  '.join(c.ljust(w[i]) for i, c in enumerate(row)).rstrip())
 EOF
-else
-    cp "$results" "$table"
+else # no python (QEMU store): a bash table of the main fields
+    num() { [[ $2 =~ \"$1\":([0-9.]+) ]] && printf '%s' "${BASH_REMATCH[1]}" || printf -- '-'; }
+    {
+        printf '%-28s %-3s %-8s %-7s %-7s %-7s %-7s %-8s %-8s %s\n' case rc pres/s p50 p99 max cpu/f present chunks torn
+        while IFS= read -r l; do
+            [[ $l =~ \"label\":\"([^\"]*)\" ]] && lab=${BASH_REMATCH[1]} || lab=?
+            [[ $l =~ \"rc\":([0-9]+) ]] && rc=${BASH_REMATCH[1]} || rc=?
+            [[ $l =~ \"interval_ms\":\{[^}]*\"p50\":([0-9.]+)[^}]*\"p99\":([0-9.]+),\"max\":([0-9.]+) ]] && iv="${BASH_REMATCH[1]} ${BASH_REMATCH[2]} ${BASH_REMATCH[3]}" || iv="- - -"
+            [[ $l =~ \"process\":([0-9.]+) ]] && cpu=${BASH_REMATCH[1]} || cpu=-
+            [[ $l =~ \"present_ms\":\{[^}]*\"mean\":([0-9.]+) ]] && pr=${BASH_REMATCH[1]} || pr=-
+            [[ $l =~ \"tear\":\{\"samples\":([0-9]+),\"torn\":([0-9]+) ]] && tn="${BASH_REMATCH[2]}/${BASH_REMATCH[1]}" || tn=-
+            [[ $l =~ \"stall\":1 ]] && tn=STALL
+            [[ $l =~ \"error\" ]] && { printf '%-28s %-3s FAILED\n' "$lab" "$rc"; continue; }
+            read -r p50 p99 mx <<<"$iv"
+            printf '%-28s %-3s %-8s %-7s %-7s %-7s %-7s %-8s %-8s %s\n' "$lab" "$rc" "$(num presents_per_s "$l")" "$p50" "$p99" "$mx" \
+                "$cpu" "$pr" "$(num chunks_per_frame "$l")" "$tn"
+        done < "$results"
+    } > "$table"
 fi
 cat "$table"
 echo "presentbench-matrix: results $results table $table" >&2

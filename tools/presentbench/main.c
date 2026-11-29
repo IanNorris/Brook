@@ -451,6 +451,7 @@ static void print_json(FILE *f, struct pb_stats *st, const struct kvset *before,
                "\"shm_import\":%d,\"gpu_work\":%u,\"device\":", o->fps, o->large_va, o->chunk_rows, o->chunk_delay_us,
             o->x11_sync, o->shm_import, o->gpu_work);
     json_str(f, g_device);
+    fprintf(f, ",\"mono_start_s\":%.3f,\"mono_end_s\":%.3f", st->t_start, st->t_end);
     fprintf(f, ",\"iter\":%d,\"stall\":%d,\"frames\":%llu,\"measured_frames\":%llu,\"seconds\":%.3f,"
                "\"presents_per_s\":%.2f", g_iter, stall, (unsigned long long)st->frames,
             (unsigned long long)st->warm_frames, secs, pps);
@@ -715,7 +716,7 @@ static void usage(void)
 "  --tear-hz F               x11: GetImage tear monitor on a second connection (10; 0 = off)\n"
 "  --fullscreen              wl: xdg_toplevel.set_fullscreen\n"
 "  --no-fence-wait           wl-dmabuf: commit before the GPU finishes (implicit sync)\n"
-"  --device N --gpu-work N --cell PX --no-timestamps --wsi-debug STR\n"
+"  --device N --gpu-work N --cell PX --no-timestamps --wsi-debug STR|none (none = unset)\n"
 "  --label L --json-out FILE --status-file FILE --out-dir DIR --hook-before CMD --hook-after CMD -v -q\n"
 "  --list                    print devices and capabilities\n"
 "  --decode FILE...          decode markers in captured frames (PNG, P6 PPM; --decode-raw WxH for BGRX)\n"
@@ -838,7 +839,8 @@ int main(int argc, char **argv)
     if (o->buffers > 16) o->buffers = 16;
     if (o->path == PATH_X11_VK || o->path == PATH_WL_VK) {
         if (o->render == RENDER_CPU) pb_fail("the *-vk paths need --render gpu");
-        if (o->wsi_debug) setenv("MESA_VK_WSI_DEBUG", o->wsi_debug, 1);
+        if (o->wsi_debug && !strcmp(o->wsi_debug, "none")) unsetenv("MESA_VK_WSI_DEBUG");
+        else if (o->wsi_debug) setenv("MESA_VK_WSI_DEBUG", o->wsi_debug, 1);
     }
     if (o->out_dir) mkdir(o->out_dir, 0755);
     struct sigaction sa = {.sa_handler = SIG_IGN};
