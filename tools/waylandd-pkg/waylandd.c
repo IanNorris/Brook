@@ -790,6 +790,9 @@ static struct brook_image *intel_dmabuf_snapshot(const struct brook_dmabuf_buffe
 static struct brook_image *intel_dmabuf_defer(struct brook_buffer *buffer);
 static struct brook_image *nv_glass_defer(struct brook_buffer *buffer);
 static int g_nv_glass_source;
+/* /etc/waylandd-nv-vram-source (with the Glass source channel): admit LINEAR VRAM client
+ * buffers. They have no CPU mapping: only the renderer can read them. */
+static int g_nv_vram_source;
 
 static void intel_pending_poll(void);
 #include "xwayland-shell.h"
@@ -4253,10 +4256,13 @@ struct brook_nv_import {
     uint32_t bo, refs;
     uint64_t size, map_handle;
     const uint8_t *map;   /* lazily mapped, read-only, unmapped with the last reference */
+    int vram;             /* device-local: never CPU-mapped (g_nv_vram_source) */
     struct brook_nv_import *next;
 };
 static struct brook_nv_import *g_nv_imports;
 static uint64_t g_nv_imported, g_nv_refused, g_nv_snapshots, g_nv_wait_us_max;
+/* VRAM buffers admitted, and commits whose pixels were wanted on the CPU and could not be had. */
+static uint64_t g_nv_vram_imported, g_nv_vram_unreadable;
 static int nv_dmabuf_wanted(void){
     const char *v=getenv("BROOK_WAYLAND_NV_DMABUF");
     if (v) return !strcmp(v,"1");
@@ -4309,10 +4315,11 @@ static int nv_dmabuf_import(int fd, struct brook_dmabuf_buffer *db){
     struct drm_nouveau_gem_info info={.handle=ph.handle};
     if (!e && ioctl(g_nv_fd,DRM_IOCTL_NOUVEAU_GEM_INFO,&info)) why="GEM_INFO failed";
     const uint64_t size=e?e->size:info.size;
+    const int vram=!e && !(info.domain&NOUVEAU_GEM_DOMAIN_GART);
     if (!why && !e) {
-        if (!(info.domain&NOUVEAU_GEM_DOMAIN_GART)) why="VRAM BO (no CPU window; needs the GPU present path)";
+        if (vram && !(g_nv_vram_source && g_nv_glass_source)) why="VRAM BO (no CPU window; needs the GPU present path)";
         else if (((info.tile_flags>>8)&0xff) || info.tile_mode) why="tiled BO (kind/tile_mode set) declared linear";
-        else if (!info.map_handle) why="BO not mappable";
+        else if (!vram && !info.map_handle) why="BO not mappable";
     }
     if (!why && db->modifier!=BROOK_DMABUF_MOD_LINEAR && db->modifier!=BROOK_DMABUF_MOD_IMPLICIT) why="modifier";
     if (!why) {
@@ -4322,7 +4329,8 @@ static int nv_dmabuf_import(int fd, struct brook_dmabuf_buffer *db){
     if (!why && !e) {
         e=calloc(1,sizeof(*e));
         if (!e) why="out of memory";
-        else { e->bo=ph.handle;e->size=info.size;e->map_handle=info.map_handle;e->next=g_nv_imports;g_nv_imports=e; }
+        else { e->bo=ph.handle;e->size=info.size;e->map_handle=info.map_handle;e->vram=vram;e->next=g_nv_imports;g_nv_imports=e;
+               if(vram)++g_nv_vram_imported; }
     }
     if (why) {
         fprintf(stderr,"[waylandd] nv dmabuf refused: %s (%dx%d stride=%u size=%llu offset=%u modifier=0x%llx domain=0x%x tile_mode=0x%x tile_flags=0x%x map_token=0x%llx cached=%d)\n",
@@ -4346,6 +4354,12 @@ static struct brook_image *nv_dmabuf_copy(const struct brook_dmabuf_buffer *db){
     struct brook_nv_import *e=g_nv_imports;
     while(e && e->bo!=db->nv_bo)e=e->next;
     if(!e)return NULL;
+    if (e->vram) {   /* no CPU window: the caller keeps the window's previous pixels */
+        if(!(g_nv_vram_unreadable++&(g_nv_vram_unreadable-1)))
+            fprintf(stderr,"[waylandd] nv dmabuf: VRAM buffer %dx%d needed on the CPU and cannot be read (count=%llu)\n",
+                    db->width,db->height,(unsigned long long)g_nv_vram_unreadable);
+        return NULL;
+    }
     if (!e->map) {
         void *m=mmap(NULL,(size_t)e->size,PROT_READ,MAP_SHARED,g_nv_fd,(off_t)e->map_handle);
         if (m==MAP_FAILED) { fprintf(stderr,"[waylandd] nv dmabuf: mmap failed: %s\n",strerror(errno));return NULL; }
@@ -4402,8 +4416,12 @@ static struct brook_nv_import *nv_import_find(uint32_t bo){
     while (e && e->bo!=bo) e=e->next;
     return e;
 }
+static int nv_dmabuf_is_vram(const struct brook_dmabuf_buffer *db){
+    const struct brook_nv_import *e=db && db->nv_bo?nv_import_find(db->nv_bo):NULL;
+    return e && e->vram;
+}
 static int nv_layer_candidate(const struct brook_surface *s,const struct brook_dmabuf_buffer *db){
-    return nv_layer_wanted() && db->nv_bo && db->fourcc==0x34325258 && s->xdg_toplevel && !s->subsurface_parent &&
+    return nv_layer_wanted() && db->nv_bo && !nv_dmabuf_is_vram(db) && db->fourcc==0x34325258 && s->xdg_toplevel && !s->subsurface_parent &&
            !s->children && !s->viewport && !s->is_cursor && s->role==1 && !s->geometry.transform && s->deco_sent_mode!=2;
 }
 /* Wait for the producer (as nv_dmabuf_snapshot), then an image that holds the buffer. */
@@ -5244,7 +5262,13 @@ static void intel_pending_poll(void){
             }
         }
         uint32_t trace_copy_done=image->trace_queued_ms?g_now_ms():0;
-        if(!ready){
+        /* A VRAM buffer the renderer did not take has no CPU view. The producer has finished,
+         * so give the buffer back and keep the window's previous pixels; the client is not at
+         * fault and must not be disconnected. */
+        const int unreadable=!ready && !uncertain && nv && nv_dmabuf_is_vram(image->source->dmabuf);
+        if(unreadable){
+            buffer_release(image->source);buffer_drop(image->source);image->source=NULL;
+        }else if(!ready){
             if (uncertain) image_buffer_trace(image, BUFFER_UNCERTAIN, NULL);
             ++g_intel_failed;
             image->uncertain=1;if(uncertain)image->source->uncertain=1;
@@ -5813,10 +5837,11 @@ static void waylandd_status_write(const char *display){
                 image->source ? image->source->uses : 0, image->refs, image->offer_identity.window);
     }
     fprintf(f, "]},\"source_write\":{\"waited\":%llu,\"forced\":%llu", g_source_write_waits, g_source_write_forced);
-    fprintf(f, "},\"nv_layer\":{\"sets\":%llu,\"materialized\":%llu,\"detaches\":%llu,\"failed\":%llu,\"snapshots\":%llu,\"imported\":%llu,\"refused\":%llu,\"producer_wait_max_us\":%llu},",
+    fprintf(f, "},\"nv_layer\":{\"sets\":%llu,\"materialized\":%llu,\"detaches\":%llu,\"failed\":%llu,\"snapshots\":%llu,\"imported\":%llu,\"refused\":%llu,\"producer_wait_max_us\":%llu,\"vram_imported\":%llu,\"vram_unreadable\":%llu},",
             (unsigned long long)g_nv_layer_sets,(unsigned long long)g_nv_layer_materialized,(unsigned long long)g_nv_layer_detaches,
             (unsigned long long)g_nv_layer_failed,(unsigned long long)g_nv_snapshots,(unsigned long long)g_nv_imported,
-            (unsigned long long)g_nv_refused,(unsigned long long)g_nv_wait_us_max);
+            (unsigned long long)g_nv_refused,(unsigned long long)g_nv_wait_us_max,
+            (unsigned long long)g_nv_vram_imported,(unsigned long long)g_nv_vram_unreadable);
     fprintf(f, "\"readback_bytes\":%llu,\"paths\":{",g_layer_readback_bytes);
     for(unsigned i=0;i<LAYER_PATHS;++i)fprintf(f,"%s\"%s\":%llu",i?",":"",g_layer_path_names[i],g_layer_paths[i]);
     fprintf(f,"},\"windows\":[");
@@ -5880,6 +5905,7 @@ int main(int argc, char **argv)
             run_seconds = atoi(argv[++i]);
     }
     g_nv_glass_source=access("/etc/waylandd-nv-glass-source",F_OK)==0;
+    g_nv_vram_source=g_nv_glass_source && access("/etc/waylandd-nv-vram-source",F_OK)==0;
     if(g_nv_glass_source && !gpu_socket)gpu_socket=BROOK_GPU_WINDOW_NV_SOCKET;
     if(gpu_socket && (setenv("BROOK_WAYLAND_GPU_SOCKET",gpu_socket,1) ||
        setenv("BROOK_WAYLAND_INTEL_ASYNC","1",1) || setenv("BROOK_WAYLAND_SNAPSHOT_FENCE","1",1)))return 1;

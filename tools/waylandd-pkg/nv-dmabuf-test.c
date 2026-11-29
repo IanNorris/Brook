@@ -134,6 +134,21 @@ int main(void)
     mock(6, NOUVEAU_GEM_DOMAIN_GART, 65536); struct brook_dmabuf_buffer *bl = buf(64, 64, 256, brook_nv_turing_modifier(1));
     assert(!nv_dmabuf_import(16, bl) && closes == 6);
     assert(!nv_dmabuf_import(30, s));
+    /* VRAM is admitted only with the Glass source channel and its marker; it is never mapped */
+    {
+        const int before_closes = closes, before_maps = maps;
+        g_nv_glass_source = g_nv_vram_source = 1;
+        mock(2, 2 /* VRAM */, 65536); struct brook_dmabuf_buffer *vr = buf(64, 64, 256, BROOK_DMABUF_MOD_LINEAR);
+        assert(nv_dmabuf_import(12, vr) && vr->nv_bo == 2 && nv_dmabuf_is_vram(vr) && g_nv_vram_imported == 1);
+        assert(!nv_dmabuf_copy(vr) && maps == before_maps && g_nv_vram_unreadable == 1);
+        mock(3, 2 /* VRAM */, 65536); bos[3].tile_mode = 4; struct brook_dmabuf_buffer *vt = buf(64, 64, 256, 0);
+        assert(!nv_dmabuf_import(13, vt));                      /* tiled VRAM stays refused */
+        dmabuf_buffer_unref(vr); assert(closes == before_closes + 2 && !g_nv_imports);
+        g_nv_vram_source = 0;
+        mock(4, 2 /* VRAM */, 65536); struct brook_dmabuf_buffer *vn = buf(64, 64, 256, 0);
+        assert(!nv_dmabuf_import(14, vn));                      /* source channel alone is not enough */
+        g_nv_glass_source = 0;
+    }
     /* a refused second import of a BO in use keeps the first user's handle */
     mock(7, NOUVEAU_GEM_DOMAIN_GART, 16384); struct brook_dmabuf_buffer *g = buf(64, 16, 256, 0), *big = buf(64, 80, 256, 0);
     assert(nv_dmabuf_import(17, g) && !nv_dmabuf_import(17, big) && bos[7].live && g_nv_imports->refs == 1);
