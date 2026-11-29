@@ -169,7 +169,8 @@ class SelectedDeploymentPreflightTest(unittest.TestCase):
                                profile_plan=plan, rollback_profile=None, push_profile_cache=False,
                                profile_timeout_s=10)
         bridge = Mock()
-        bridge.load_session.return_value = {"host": "test", "port": 1234, "guest_boot_id": "fake"}
+        bridge.load_session.return_value = {"host": "test", "port": 1234, "guest_boot_id": "fake",
+                                            "guest_capabilities": {"restart_prompt_api": 1}}
         journal = Mock(output=args.output / "profile")
         journal.receipt = {"profile_files": {
             path.name: dell_deploy.sha(path) for path in (document, signature)}}
@@ -225,6 +226,7 @@ class SelectedDeploymentPreflightTest(unittest.TestCase):
         self.assertEqual([call.args[2][2] for call in bridge.guest_run.call_args_list],
                          ["cache-capabilities", "apply"])
         self.assertEqual(journal.save.call_args.kwargs["state"], "profile_verified")
+        bridge.power.assert_not_called()
         checks = [call.kwargs for call in journal.save.call_args_list
                   if call.kwargs.get("state") == "selected_profile_preflight_verified"]
         self.assertEqual(checks[0]["selected_profile_required"]["missing_store_paths"], 0)

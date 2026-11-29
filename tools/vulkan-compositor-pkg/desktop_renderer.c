@@ -17,6 +17,7 @@
 #include "desktop_damage.h"
 #include "desktop_graphics_damage.h"
 #include "desktop_retry.h"
+#include "desktop_supervisor_restart.h"
 #include "desktop_tile.h"
 #include "overlay_copy.h"
 #include "desktop_overlay_cache.h"
@@ -60,7 +61,7 @@ static struct {
 struct map_offset {uint32_t handle,pad;uint64_t offset,flags,extensions;};
 struct prime {uint32_t handle,flags;int32_t fd;};
 struct gem_close {uint32_t handle,pad;};
-struct Source {uint32_t handle;int fd;uint64_t size;void *map;unsigned smallUses;uint64_t serial;};
+struct Source {uint32_t handle;int fd;uint64_t size;void *map;unsigned smallUses;uint64_t serial,lastUseNs;};
 struct RenderContext {
     BrookVkRenderer *renderer;int output;uint32_t width,height;uint64_t outputBytes;
     BrookVkGraphicsPass *graphics;
@@ -728,10 +729,35 @@ static int source_open(int drm,uint64_t size,struct Source *out){
     out->fd=prime.fd;return 0;
 fail: source_close(drm,out);return -1;
 }
-static int source_ensure(int drm,uint64_t size,struct Source *source){
+static uint64_t monotonic_ns(void);
+static int source_ensure_owned(int drm,uint64_t size,struct Source *source,BrookVkQuadPass *quad){
     if(!size)return -1;
-    if(source->handle && !desktop_source_should_resize(source->size,size,&source->smallUses))return 0;
-    source_close(drm,source);return source_open(drm,size,source);
+    if(!source->handle || desktop_source_should_resize(source->size,size,&source->smallUses)){
+        if(g_nvGlass)brook_vk_quad_pass_forget_source(quad,source->fd);
+        source_close(drm,source);
+        if(source_open(drm,size,source))return -1;
+    }
+    if(quad && g_nvGlass)source->lastUseNs=monotonic_ns();
+    return 0;
+}
+static int source_ensure(int drm,uint64_t size,struct Source *source){
+    return source_ensure_owned(drm,size,source,NULL);
+}
+static void nv_trim_window_sources(int drm,struct RenderContext *ctx,uint64_t now){
+    // This is the synchronous NV path. Every previously submitted draw
+    // retired before we got here. Release both references to expired BOs.
+    for(unsigned i=0;i<BROOK_DESKTOP_LAYER_LIMIT;++i){
+        if(desktop_source_idle(ctx->client[i].lastUseNs,now)){
+            brook_vk_quad_pass_forget_source(ctx->quad,ctx->client[i].fd);
+            source_close(drm,&ctx->client[i]);
+            desktop_client_forget(&ctx->clientHeld[i]);
+        }
+        if(desktop_source_idle(ctx->chrome[i].lastUseNs,now)){
+            brook_vk_quad_pass_forget_source(ctx->quad,ctx->chrome[i].fd);
+            source_close(drm,&ctx->chrome[i]);
+            desktop_chrome_forget(&ctx->chromeHeld[i]);
+        }
+    }
 }
 static int batch_output_ensure(struct RenderContext *ctx,uint64_t bytes){
     if(!bytes || bytes>BROOK_GPU_OUTPUT_MAX_BYTES)return -1;
@@ -743,7 +769,6 @@ static int batch_output_ensure(struct RenderContext *ctx,uint64_t bytes){
     if(size<0 || (uint64_t)size<bytes || (size&3) || lseek(fd,0,SEEK_SET)!=0){close(fd);return -1;}
     ctx->batchOutput=fd;ctx->batchOutputBytes=(uint64_t)size;return 0;
 }
-static uint64_t monotonic_ns(void);
 /* Returns the generation of the captured content (0 if untracked) through
  * generation. Waits in the kernel for completion where supported. */
 /* bands/opaque/keys: in, the held capture whose pixels are in output (an
@@ -1104,7 +1129,7 @@ static int render_frame(int drm,struct RenderContext *ctx,uint32_t *visible,uint
             preselected[i]=desktop_gpu_channel_select(&g_gpuChannel,&layers.layers[i],width,height,&candidate,frame);
             if(preselected[i]){skipMask|=1u<<i;layers.layers[i].pixels=layers.layers[i].capacity=0;continue;}
         }
-        if(source_ensure(drm,layers.layers[i].bytes,&client[i])){
+        if(source_ensure_owned(drm,layers.layers[i].bytes,&client[i],ctx->quad)){
             /* Degrade rather than stall: no buffer for this window this frame. */
             desktop_client_forget(&ctx->clientHeld[i]);
             dropMask|=1u<<i;skipMask|=1u<<i;layers.layers[i].pixels=layers.layers[i].capacity=0;continue;
@@ -1303,6 +1328,7 @@ static int render_frame(int drm,struct RenderContext *ctx,uint32_t *visible,uint
             desktop_chrome_keep_request(held,&decor);
             if(!syscall(BROOK_SYS_DESKTOP_LAYERS,BROOK_DESKTOP_CHROME_TRACKED_KEEP,&decor,sizeof(decor),0,0,0)){
                 keptChrome=1;c->pixels=(uintptr_t)chrome[i].map;c->capacity=chrome[i].size;++g_chromeStats.keeps;
+                if(g_nvGlass)chrome[i].lastUseNs=monotonic_ns();
             }else{
                 ++g_chromeStats.keepMisses;desktop_chrome_forget(held);
                 decor=(struct BrookDesktopLayers){.version=BROOK_DESKTOP_LAYERS_VERSION};decor.layers[0].window=l->window;
@@ -1312,7 +1338,7 @@ static int render_frame(int drm,struct RenderContext *ctx,uint32_t *visible,uint
             desktop_chrome_forget(held);
             if(syscall(BROOK_SYS_DESKTOP_LAYERS,BROOK_DESKTOP_CHROME_QUERY,&decor,sizeof(decor),0,0,0))goto done;
             if(c->bytes){
-                if(source_ensure(drm,c->bytes,&chrome[i]))goto done;
+                if(source_ensure_owned(drm,c->bytes,&chrome[i],ctx->quad))goto done;
                 c->pixels=(uintptr_t)chrome[i].map;c->capacity=chrome[i].size;
             }
             decor.reserved=0;
@@ -1656,13 +1682,18 @@ static int render_frame(int drm,struct RenderContext *ctx,uint32_t *visible,uint
         if(status==BROOK_VK_PENDING){
             stage="nv_quad_wait";
             status=brook_vk_quad_pass_wait(ctx->quad,1000000000ull);
+            // A scheduler stall can outlast the first wait. Give the same
+            // fence the remainder of a bounded grace period before rearming.
+            const uint64_t grace=desktop_nv_fence_grace_ns(waitStart,monotonic_ns());
+            if(status==BROOK_VK_PENDING && grace)
+                status=brook_vk_quad_pass_wait(ctx->quad,grace);
         }
         if(status==BROOK_VK_PENDING || status==BROOK_VK_UNCERTAIN){
             // Do not release device objects through userspace while work is uncertain.
-            fprintf(stderr,"DESKTOP_NV_GLASS_FALLBACK stage=%s state=%s vk_result=%d elapsed_ms=%llu\n",
+            fprintf(stderr,"DESKTOP_NV_GLASS_REARM stage=%s state=%s vk_result=%d elapsed_ms=%llu\n",
                 stage,status==BROOK_VK_PENDING?"pending":"uncertain",brook_vk_quad_pass_last_result(ctx->quad),
                 (unsigned long long)((monotonic_ns()-statsSubmitStart)/1000000ull));
-            _exit(78);
+            _exit(DESKTOP_NV_RETRY);
         }
         if(status!=BROOK_VK_COMPLETE){
             fprintf(stderr,"DESKTOP_NV_GLASS_QUAD_REJECTED result=%d\n",brook_vk_quad_pass_last_result(ctx->quad));
@@ -2652,10 +2683,13 @@ int main(int argc,char **argv){
         for(unsigned retry=0;retry<100;++retry){
             if(drm<0)drm=open("/dev/dri/renderD130",O_RDWR|O_CLOEXEC);
             if(drm>=0 && !syscall(BROOK_SYS_GPU_HANDOFF_CTL,BROOK_GPU_HANDOFF_NV_ATTACH,0,0,0,0,0))break;
-            if(retry==99 || (drm>=0 && errno!=EAGAIN && errno!=EBUSY)){
-                fprintf(stderr,"DESKTOP_NV_GLASS_FALLBACK display or CE unavailable errno=%d\n",errno);
+            const int error=errno;
+            const int unsupported=error==EPERM || error==EACCES || error==EINVAL ||
+                error==ENOSYS || error==ENOTSUP || (drm>=0 && error==ENODEV);
+            if(retry==99 || unsupported){
+                fprintf(stderr,"DESKTOP_NV_GLASS_%s attach errno=%d\n",unsupported?"FALLBACK":"REARM",error);
                 if(drm>=0)close(drm);
-                return 78;
+                return unsupported?DESKTOP_NV_UNSUPPORTED:DESKTOP_NV_RETRY;
             }
             usleep(100000);
         }
@@ -2740,6 +2774,7 @@ int main(int argc,char **argv){
         uint32_t visible=0;uint64_t presented=0;
         stats_tick(0);
         const int rendered=render_frame(drm,&ctx,&visible,&presented,NULL,0,0,1,NULL);
+        if(g_nvGlass && rendered>=0)nv_trim_window_sources(drm,&ctx,monotonic_ns());
         if(rendered==2){
             const uint64_t until=idle_until(),now=monotonic_ns();
             (void)desktop_channel_wait(&g_gpuChannel,until>now?(int)((until-now+999999ull)/1000000ull):0);
@@ -2778,8 +2813,11 @@ int main(int argc,char **argv){
             else if(failures%100==0)fprintf(stderr,"DESKTOP_RENDERER_RETRY errno=%d stage=%s\n",failure,g_failStage);
             if(g_nvGlass && (failure==ENOTSUP || failure==ENODEV || failure==EIO ||
                (failureStart && now-failureStart>=5000000000ull))){
-                fprintf(stderr,"DESKTOP_NV_GLASS_FALLBACK stage=%s errno=%d\n",g_failStage,failure);
-                nvFailed=1;
+                const int unsupported=(failure==ENOTSUP || failure==ENODEV) &&
+                    g_failStage!=kNvPresentStage;
+                fprintf(stderr,"DESKTOP_NV_GLASS_%s stage=%s errno=%d\n",
+                    unsupported?"FALLBACK":"REARM",g_failStage,failure);
+                nvFailed=unsupported?DESKTOP_NV_UNSUPPORTED:DESKTOP_NV_RETRY;
                 break;
             }
             if(limit && ((failureStart && now>=failureStart && now-failureStart>=5000000000ull) || failures>=500))break;
@@ -2792,5 +2830,5 @@ int main(int argc,char **argv){
     (void)syscall(BROOK_SYS_GPU_HANDOFF_CTL,g_nvGlass?BROOK_GPU_HANDOFF_NV_DETACH:BROOK_GPU_HANDOFF_DETACH,0,0,0,0,0);close(drm);
     fprintf(stderr,"DESKTOP_RENDERER_STOP frames=%u failures=%u retries=%u interval_over_250ms=%u max_interval_ms=%lu\n",frames,failures,retries,gaps,(unsigned long)maxInterval);
     if(g_gpuDirectLayers)fprintf(stderr,"DESKTOP_RENDERER_GPU_SOURCE_LAYERS=%llu\n",(unsigned long long)g_gpuDirectLayers);
-    return nvFailed?78:limit && frames!=limit?1:0;
+    return nvFailed?nvFailed:limit && frames!=limit?1:0;
 }

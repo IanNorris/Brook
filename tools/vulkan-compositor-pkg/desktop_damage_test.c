@@ -103,6 +103,10 @@ int main(void){
     assert(desktop_sync_retry_delay_us(EAGAIN)==10000);
     assert(desktop_sync_retry_delay_us(ESTALE)==10000);
     assert(!desktop_nv_present_retry_delay_us(EAGAIN,0,1,0));
+    assert(desktop_nv_fence_grace_ns(100,1245000100ull)==1755000000ull);
+    assert(!desktop_nv_fence_grace_ns(100,3000000100ull));
+    assert(!desktop_nv_fence_grace_ns(100,99));
+    assert(!desktop_nv_fence_grace_ns(0,0));
     assert(!desktop_nv_present_retry_delay_us(EAGAIN,1,0,0));
     assert(!desktop_nv_present_retry_delay_us(EIO,1,1,16000));
     assert(!desktop_nv_present_retry_delay_us(ENODEV,1,1,16000));

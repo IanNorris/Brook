@@ -6,6 +6,7 @@
 #include "gpu_window_source_abi.h"
 
 enum { DESKTOP_PROMPT_RESTARTS = 3 };
+enum { DESKTOP_NV_RETRY = 75, DESKTOP_NV_UNSUPPORTED = 78 };
 #define DESKTOP_PROMPT_WINDOW_NS 60000000000ull
 #define DESKTOP_STABLE_RUN_NS 30000000000ull
 

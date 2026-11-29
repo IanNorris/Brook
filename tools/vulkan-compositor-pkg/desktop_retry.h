@@ -10,6 +10,12 @@ static inline unsigned desktop_sync_retry_delay_us(int error){
     return error==ENOTSUP || error==EBUSY || error==E2BIG?50000u:10000u;
 }
 
+static inline uint64_t desktop_nv_fence_grace_ns(uint64_t start,uint64_t now){
+    const uint64_t budget=3000000000ull;
+    if(!start || now<start || now-start>=budget)return 0;
+    return budget-(now-start);
+}
+
 /* A busy Glass handoff is a dropped frame, separate from preparation
  * failures. Only watch mode waits for it indefinitely. */
 static inline unsigned desktop_nv_present_retry_delay_us(int error,int handoff,int watch,unsigned previous){

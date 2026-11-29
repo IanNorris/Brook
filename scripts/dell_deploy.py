@@ -226,9 +226,6 @@ def stage_profile(args, *, bridge=None, bulk_port=1236, usb_system=False):
                 journal.save(damaged_store_paths=damaged, profile_job=result)
             raise RuntimeError(f'Profile job failed: {result}')
         journal.save(state='profile_verified', profile_job=result)
-        if a.profile_plan and guest.get('guest_capabilities',{}).get('restart_prompt_api')==1:
-            journal.save(restart_pending=bridge.power(a.session,uuid.uuid4().hex,'pending',
-                                                      reason='software_update'))
     except Exception as error:
         journal.save(state='needs_inspection', error=str(error))
         raise

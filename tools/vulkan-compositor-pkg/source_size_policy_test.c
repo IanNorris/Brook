@@ -11,5 +11,9 @@ int main(void){
     for(unsigned i=0;i<40;++i)assert(!desktop_source_should_resize(16384,4096,&small));
     assert(!desktop_source_should_resize(16384,4097,&small) && !small);
     assert(!desktop_source_should_resize(16384,0,&small));
+    assert(!desktop_source_idle(0,DESKTOP_SOURCE_IDLE_NS+1));
+    assert(!desktop_source_idle(12,11));
+    assert(!desktop_source_idle(12,DESKTOP_SOURCE_IDLE_NS+11));
+    assert(desktop_source_idle(12,DESKTOP_SOURCE_IDLE_NS+12));
     puts("DESKTOP_SOURCE_SIZE_POLICY_PASS");return 0;
 }

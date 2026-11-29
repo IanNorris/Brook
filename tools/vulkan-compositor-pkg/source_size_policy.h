@@ -1,6 +1,11 @@
 #pragma once
 #include <stdint.h>
 
+#define DESKTOP_SOURCE_IDLE_NS UINT64_C(2000000000)
+static inline int desktop_source_idle(uint64_t used, uint64_t now){
+    return used && now>=used && now-used>=DESKTOP_SOURCE_IDLE_NS;
+}
+
 /* Retain headroom through transient changes. After 60 consecutive uses at
  * one quarter of capacity or less, recreate at the current required size.
  * The caller must ensure no previous GPU operation can still use the buffer. */

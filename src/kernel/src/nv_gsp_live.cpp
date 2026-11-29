@@ -813,6 +813,11 @@ VramLayout g_vramLayout;
 bool g_vramLayoutReady = false;
 uint64_t g_userVramBytes = 0;
 uint64_t g_nvdGartBytes = 0;
+struct GlassGartAudit {
+    uint64_t allocs = 0, frees = 0, allocated = 0, freed = 0, peak = 0;
+};
+GlassGartAudit g_glassGart;
+IrqSpinLock g_glassGartLock{};
 Bar1Map g_bar1;
 constexpr uint64_t kBar1Bytes = nvbar1::kApertureBytes;   // TU104 BAR1 without ReBAR (design §3.3); checked against the boot map
 void StaticJson(Out& o, const StaticInfo& s) {
@@ -2630,6 +2635,12 @@ void NvdSysRelease(void* object) {
     auto* p = static_cast<NvDrmSysPages*>(object);
     for (uint64_t o = 0; o < p->bytes; o += 4096) PmmFreePage(PhysicalAddress(p->phys + o));
     __atomic_fetch_sub(&g_nvdGartBytes, p->bytes, __ATOMIC_RELAXED);
+    if (p->glass) {
+        const auto irq = IrqSpinLockAcquire(&g_glassGartLock);
+        ++g_glassGart.frees;
+        g_glassGart.freed += p->bytes;
+        IrqSpinLockRelease(&g_glassGartLock, irq);
+    }
     kfree(p);
 }
 bool NvdSysAlloc(void*, uint64_t bytes, uint64_t* cookie) {
@@ -2639,6 +2650,17 @@ bool NvdSysAlloc(void*, uint64_t bytes, uint64_t* cookie) {
     auto* p = static_cast<NvDrmSysPages*>(kmalloc(sizeof(NvDrmSysPages)));
     if (!p) { for (uint64_t i = 0; i < pages; ++i) PmmFreePage(PhysicalAddress(pa.raw() + i * 4096)); return false; }
     p->phys = pa.raw(); p->bytes = pages * 4096;
+    const auto* process = ProcessCurrent();
+    p->glass = process && DesktopNvRendererOwnedBy(process->leaderIncarnation ?
+        process->leaderIncarnation : process->incarnation);
+    if (p->glass) {
+        const auto irq = IrqSpinLockAcquire(&g_glassGartLock);
+        ++g_glassGart.allocs;
+        g_glassGart.allocated += p->bytes;
+        const uint64_t resident = g_glassGart.allocated - g_glassGart.freed;
+        if (resident > g_glassGart.peak) g_glassGart.peak = resident;
+        IrqSpinLockRelease(&g_glassGartLock, irq);
+    }
     __atomic_fetch_add(&g_nvdGartBytes, p->bytes, __ATOMIC_RELAXED);
     memset(reinterpret_cast<void*>(PhysToVirt(pa).raw()), 0, p->bytes);
     p->life = MappingBackingCreate(p, NvdSysRelease);
@@ -2697,6 +2719,14 @@ void NvdHeapStats(uint32_t offset) {
     o.kd("largest_aligned_2m_bytes", largest2m);
     o.kd("m3_scratch_bytes", m3Reserved ? 2 * kM3SurfaceBytes : 0);
     o.kd("gart_bytes", stats.gart_bytes);
+    const auto auditIrq = IrqSpinLockAcquire(&g_glassGartLock);
+    const GlassGartAudit glass = g_glassGart;
+    IrqSpinLockRelease(&g_glassGartLock, auditIrq);
+    o.k("glass_gart"); o.raw("{");
+    o.kd("allocations", glass.allocs); o.kd("frees", glass.frees);
+    o.kd("allocated_bytes", glass.allocated); o.kd("freed_bytes", glass.freed);
+    o.kd("live_bytes", glass.allocated - glass.freed); o.kd("peak_bytes", glass.peak);
+    o.raw("}");
     o.kd("rm_client_bytes", g_vramLayout.rm_client_bytes);
     o.kd("rm_unavailable_bytes", stats.physical_bytes - g_vramLayout.rm_client_bytes);
     o.kd("fixed_client_excluded_bytes", g_vramLayout.fixed_client_bytes);
@@ -2771,7 +2801,9 @@ bool NvdVasCreate(void*, uint64_t, uint64_t, uint32_t* out) {
 bool NvdVasDestroy(void*, uint32_t vas) {
     if (vas >= nvd::kMaxVas || !nvd::g_vasSlots.Live(vas) || !nvd::g_vas[vas].used) return false;
     auto& v = nvd::g_vas[vas];
-    KPrintf("nv-drm: pages pid=%u vas=%u vram4k=%lu vram64k=%lu vram2m=%lu gart4k=%lu\n",
+    // These totals count successful PTE writes over the life of the VAS.
+    // Rebinds add writes and unmapping does not subtract from them.
+    KPrintf("nv-drm: pages pid=%u vas=%u vram4k=%lu vram64k=%lu vram2m=%lu gart4k=%lu cumulative\n",
             v.pid, vas, (unsigned long)v.installed.small, (unsigned long)v.installed.big,
             (unsigned long)v.installed.huge, (unsigned long)v.sys_installed);
     const bool closed = NvdWithRm("vaspace free", [&](auto& x, auto&, const ChipOps& c) {

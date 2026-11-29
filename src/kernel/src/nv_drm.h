@@ -9,7 +9,7 @@ namespace brook {
 struct MappingBacking;
 // GART BO pages (live backend sys_alloc cookie): contiguous, freed when `life` drops to zero
 // (the BO and every CPU mapping of it hold a reference).
-struct NvDrmSysPages { uint64_t phys, bytes; MappingBacking* life; };
+struct NvDrmSysPages { uint64_t phys, bytes; MappingBacking* life; bool glass; };
 void NvDrmPublish(const nvdrm::DeviceInfo& info, const nvdrm::Backend* backend);   // nv_gsp_live, once RM is up
 void NvDrmRetract();                                 // before RM unload
 // Kernel diagnostic only. Original allocation-owner rows include detached

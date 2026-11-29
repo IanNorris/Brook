@@ -97,6 +97,17 @@ static void image_destroy(BrookVkQuadPass *p,struct QuadImage *m){
     if(m->pin>=0)close(m->pin);
     *m=(struct QuadImage){.pin=-1};
 }
+void brook_vk_quad_pass_forget_source(BrookVkQuadPass *p,int fd){
+    struct stat id;
+    if(!p || p->pending || p->uncertain || fd<0 || fstat(fd,&id) || !id.st_ino)return;
+    for(unsigned i=0;i<QUAD_CACHE_SLOTS;++i){
+        struct QuadImage *m=&p->cache[i];
+        if(m->live && m->dev==id.st_dev && m->ino==id.st_ino){
+            image_destroy(p,m);
+            ++p->stats.evictions;
+        }
+    }
+}
 static uint64_t quad_now_ns(void){
     struct timespec now;
     if(clock_gettime(CLOCK_MONOTONIC,&now))return 0;
