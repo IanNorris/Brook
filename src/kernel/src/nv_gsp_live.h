@@ -38,6 +38,18 @@ bool NvGspDpRetrainLocked(unsigned head, unsigned sor, unsigned link,
 // Caller holds NvAuxSharedLock. One NV5070 underflow/IMP control on RM's display object
 // (nv_disp_underflow.h allow-list); status is RM's NV_STATUS or an nvdisp::kRmStatus* word.
 bool NvGspDispControlLocked(uint32_t cmd, void* params, uint32_t size, uint32_t& status);
+// `nv-disp rm ...` (nv_disp_rm.h), caller holds NvAuxSharedLock: kind 0 RM_ALLOC (handle under
+// parent, class = code), 1 RM_CONTROL (cmd = code on handle), 2 RM_FREE. status is RM's NV_STATUS
+// or an nvdisp::kRmStatus* word.
+bool NvGspDispRmCallLocked(uint32_t kind, uint32_t client, uint32_t parent, uint32_t handle, uint32_t code,
+                           void* params, uint32_t size, uint32_t& status);
+struct NvGspDispRmInfo {
+    bool rmUp, bar1Identity, internalRoot, internalCommon;   // internal*: the diagnostics' lazy objects
+    uint32_t internalClient, internalDevice, internalSubdevice;
+};
+NvGspDispRmInfo NvGspDispRmInfoGet();
+// Allocates (once) the internal client's NV04_DISPLAY_COMMON 0x00730000 the DP retrain uses.
+bool NvGspDispInternalCommonLocked(bool& allocated, uint32_t& status);
 // Called about once a second from the RM event drainer, nv-aux lock held, no RPC in flight
 // (nullptr: none). Not called while RM is down or a verb owns the RM channel.
 void NvGspSetSecondHook(void (*hook)());

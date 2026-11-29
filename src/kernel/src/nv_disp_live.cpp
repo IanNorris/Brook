@@ -7,6 +7,10 @@
 //       read-only: rows [y0,y1) (default all) of the head's front (default) or given slot,
 //       copied through BAR1 in ~1 ms nv-aux holds, to <path> as a header line + raw XRGB8888
 //       rows (nv_vram_dump.h); one JSON status (bytes, FNV-1a, timings, torn).
+//   bridge hardware nv-disp rm status|client|instmem|common|root|static|manual-dp|discover|
+//       core alloc|core free|core update|free
+//       RM-owned display phase-0 spikes (nv_disp_rm.h); all but status/discover need the
+//       /etc/nv-disp-rm boot.
 // BAR0 registers and the BAR1 VRAM
 // pages named by the plan are mapped uncached on demand; the run holds the
 // nv-aux lock (serialised with nv-aux and dp-idle) and busy-waits on the TSC.
@@ -17,6 +21,7 @@
 #include "nv_dp_link_watch.h"
 #include "nv_dp_rm.h"
 #include "nv_disp_underflow.h"
+#include "nv_disp_rm.h"
 #include "nv_ce_present_api.h"
 #include "nv_disp_hole.h"
 #include "nv_glass_layout.h"
@@ -1558,6 +1563,222 @@ void NvDispDump(const char* args){
 }
 } // namespace
 
+// ---- `nv-disp rm ...`: RM-owned display phase-0 spike verbs (nv_disp_rm.h). One reversible RM
+// step each, one JSON object: the RM status of every call and a register snapshot around it.
+// status is register reads only (any boot); discover is read-only (any boot, direct driver
+// down); the rest need the /etc/nv-disp-rm boot. Serialised: one verb at a time, every RM call
+// under the nv-aux lock as the other display RM controls; never beside a live direct driver.
+#if defined(BROOK_NV_GSP)
+namespace {
+namespace rmd=nvdisp::rmd;
+using RmJson=nvdisp::JsonBuf<8192>;
+rmd::State g_rmSpike{};
+volatile uint32_t g_rmSpikeBusy=0;
+alignas(8) uint8_t g_rmJsonStorage[sizeof(RmJson)];
+rmd::EdidV2 g_rmEdid;                        // 2 KiB EDID reply (verbs are serialised)
+bool RmDirectLive(){return g_runnersBuilt&&(g_driver.AnyLive()||g_runner.st.live||g_runner.st.paused||g_head.st.live||g_head.st.paused);}
+uint32_t RmRd(uint32_t r){return g_backend.rd(r);}
+// BAR1 writes reach VRAM before RM or the display reads them (nouveau nv50_dmac_kick).
+bool RmBar1Flush(){g_backend.wr(nvdisp::kRegBar1Flush,1);const uint64_t end=g_backend.nowUs()+2000;
+    while(g_backend.rd(nvdisp::kRegBar1Flush)&2){if(g_backend.nowUs()>end)return false;g_backend.relax();}return true;}
+// Zero [vram, vram+bytes) through the BAR1 identity map, flush, and check sample words through
+// PRAMIN (independent of BAR1). False when a write did not land.
+bool RmZeroVram(uint64_t vram,uint32_t bytes,uint32_t& checked){
+    checked=0;for(uint32_t o=0;o<bytes;o+=4)g_backend.vwr(vram+o,0);
+    if(!RmBar1Flush()||!g_snapPramin)return false;
+    const uint32_t probe[]={0,4,0x1ffc,0x2000,bytes/2,bytes-4};
+    for(uint32_t o:probe){if(o>=bytes)continue;if(g_snapPramin(vram+o)!=0)return false;++checked;}
+    return true;}
+struct RmCalls{
+    RmJson& j;bool first=true;uint32_t n=0,failed=0;
+    bool call(rmd::Kind k,const char* what,uint32_t client,uint32_t parent,uint32_t handle,uint32_t code,void* p,uint32_t size){
+        if(first)j.raw(",\"calls\":[");
+        uint32_t st=0;const bool ok=NvGspDispRmCallLocked(uint32_t(k),client,parent,handle,code,p,size,st);
+        rmd::CallJson(j,first,k,what,k==rmd::Kind::Free?0:code,handle,st);first=false;++n;if(!ok)++failed;return ok;}
+    void close(){if(first)j.raw(",\"calls\":[");j.raw("]");first=false;}
+};
+void RmDiscover(RmJson& j,RmCalls& c,const NvGspDispRmInfo& info){
+    uint32_t client=rmd::kClient,common=rmd::kCommon;const char* who="own";
+    if(!g_rmSpike.common){
+        client=info.internalClient;common=0x00730000;who="internal";
+        bool allocated=false;uint32_t st=0;const bool ok=NvGspDispInternalCommonLocked(allocated,st);
+        if(allocated){if(c.first)j.raw(",\"calls\":[");rmd::CallJson(j,c.first,rmd::Kind::Alloc,"NV04_DISPLAY_COMMON (internal)",rmd::kClassCommon,common,st);
+            c.first=false;++c.n;if(!ok)++c.failed;}
+        if(!ok){c.close();j.ks("client",who);return;}
+    }
+    // nouveau's per-output order (r535 outp_new / detect / inherit / edid_get): one display id at a time.
+    rmd::Supported sup{};const bool supOk=c.call(rmd::Kind::Control,"GET_SUPPORTED",client,0,common,rmd::kCmdGetSupported,&sup,sizeof(sup));
+    uint32_t active[4]{},ids=supOk?sup.displayMask:0;bool activeOk[4]{};
+    for(uint32_t h=0;h<4;++h){rmd::Active a{0,h,0,0};
+        activeOk[h]=c.call(rmd::Kind::Control,"GET_ACTIVE",client,0,common,rmd::kCmdGetActive,&a,sizeof(a));
+        if(activeOk[h]){active[h]=a.displayId;ids|=a.displayId;}}
+    struct Out{uint32_t id,edidBytes,edidFnv;rmd::OrInfo o;bool orOk,csOk,connected,edidOk;} outs[8]{};uint32_t nOut=0;
+    for(uint32_t b=0;b<32&&nOut<8;++b){const uint32_t id=1u<<b;if(!(ids&id))continue;Out& o=outs[nOut++];o.id=id;
+        o.o=rmd::OrInfo{};o.o.displayId=id;o.orOk=c.call(rmd::Kind::Control,"OR_GET_INFO",client,0,common,rmd::kCmdOrGetInfo,&o.o,sizeof(o.o));
+        rmd::ConnectState cs{};cs.displayMask=id;
+        o.csOk=c.call(rmd::Kind::Control,"GET_CONNECT_STATE",client,0,common,rmd::kCmdGetConnectState,&cs,sizeof(cs));
+        o.connected=o.csOk&&(cs.displayMask&id);
+        if(o.connected){
+            __builtin_memset(&g_rmEdid,0,sizeof(g_rmEdid));g_rmEdid.displayId=id;
+            o.edidOk=c.call(rmd::Kind::Control,"GET_EDID_V2",client,0,common,rmd::kCmdGetEdidV2,&g_rmEdid,sizeof(g_rmEdid));
+            if(o.edidOk&&g_rmEdid.bufferSize<=rmd::kEdidMax){o.edidBytes=g_rmEdid.bufferSize;o.edidFnv=rmd::Fnv1a(g_rmEdid.edidBuffer,g_rmEdid.bufferSize);}
+            else o.edidOk=false;
+        }
+    }
+    c.close();
+    j.ks("client",who);j.kh("supported",sup.displayMask);j.kh("supported_ddc",sup.displayMaskDDC);
+    j.raw(",\"heads\":[");for(uint32_t h=0;h<4;++h){if(h)j.raw(",");j.raw("{\"head\":");j.dec(h);j.kd("ok",activeOk[h]);j.kh("display",active[h]);j.raw("}");}j.raw("]");
+    j.raw(",\"outputs\":[");
+    for(uint32_t i=0;i<nOut;++i){const Out& o=outs[i];if(i)j.raw(",");j.raw("{\"id\":");j.hex(o.id);j.kd("or_ok",o.orOk);
+        if(o.orOk){j.kd("type",o.o.type);j.kd("sor",o.o.index);j.kd("protocol",o.o.protocol);j.kd("location",o.o.location);
+            j.kd("dcb",o.o.dcbIndex);j.kd("lit_by_vbios",o.o.bIsLitByVbios);j.kd("dynamic",o.o.bIsDispDynamic);}
+        j.kd("connect_ok",o.csOk);j.kd("connected",o.connected);j.kd("edid_ok",o.edidOk);
+        if(o.edidOk){j.kd("edid_bytes",o.edidBytes);j.kh("edid_fnv",o.edidFnv);}j.raw("}");}
+    j.raw("]");
+}
+void RmVerb(const char* args){
+    const rmd::Verb v=rmd::ParseVerb(args);
+    if(v==rmd::Verb::Unknown){
+        DebugChannelSend("{\"nv_disp_rm\":\"?\",\"error\":\"verbs: status client instmem common root static manual-dp discover core alloc|free|update free\"}\n");return;}
+    if(__atomic_exchange_n(&g_rmSpikeBusy,1u,__ATOMIC_ACQUIRE)){DebugChannelSend("{\"nv_disp_rm\":\"busy\"}\n");return;}
+    RmJson& j=*new(g_rmJsonStorage) RmJson{};   // one buffer, owned while g_rmSpikeBusy is held
+    j.raw("{\"nv_disp_rm\":\"");j.raw(rmd::VerbName(v));j.raw("\"");
+    SpinLock* lock=NvAuxSharedLock();
+    SpinLockAcquire(lock);
+    EnsureRunners();
+    if(!g_configured&&!Configure()){SpinLockRelease(lock);
+        DebugChannelSend("{\"nv_disp_rm\":\"error\",\"error\":\"display BARs not configured\"}\n");
+        __atomic_store_n(&g_rmSpikeBusy,0u,__ATOMIC_RELEASE);return;}
+    const NvGspDispRmInfo info=NvGspDispRmInfoGet();
+    rmd::Gate g;g.markerBoot=g_dispRmBoot;g.rmUp=info.rmUp;g.directLive=RmDirectLive();g.bar1Identity=info.bar1Identity&&g_snapPramin;
+    j.ks("boot",g_dispRmBoot?"rm":"direct");
+    rmd::State& s=g_rmSpike;
+    const rmd::Check chk=rmd::Prereq(v,s,g);
+    if(!chk.ok()){if(chk.error)j.ks("error",chk.error);if(chk.need)j.ks("need",chk.need);
+        rmd::StateJson(j,s);SpinLockRelease(lock);j.raw("}\n");DebugChannelSend(j.t);__atomic_store_n(&g_rmSpikeBusy,0u,__ATOMIC_RELEASE);return;}
+    const rmd::Layout L=rmd::LayoutFor(g_backend.bar1Size);
+    const rmd::Snap before=rmd::TakeSnap(RmRd);
+    RmCalls c{j};
+    const uint32_t ic=info.internalClient,isub=info.internalSubdevice;
+    rmd::UpdateWatch watch;bool watched=false;
+    switch(v){
+    case rmd::Verb::Status:{
+        j.kd("rm_up",info.rmUp);j.kd("bar1_identity",g.bar1Identity);j.kd("direct_live",g.directLive);
+        j.raw(",\"objects\":{\"client\":");if(s.client&rmd::kHaveClient)j.hex(rmd::kClient);else j.raw("null");
+        j.raw(",\"device\":");if(s.client&rmd::kHaveDevice)j.hex(rmd::kDevice);else j.raw("null");
+        j.raw(",\"subdevice\":");if(s.client&rmd::kHaveSubdevice)j.hex(rmd::kSubdevice);else j.raw("null");
+        j.raw(",\"common\":");if(s.common)j.hex(rmd::kCommon);else j.raw("null");
+        j.raw(",\"root\":");if(s.root)j.hex(rmd::kRoot);else j.raw("null");
+        j.raw(",\"core\":");if(s.core)j.hex(rmd::kCore);else j.raw("null");
+        j.raw(",\"instmem\":");if(s.instmem)j.hex(s.inst);else j.raw("null");
+        j.raw(",\"core_push\":");if(s.corePush)j.hex(s.corePushVram);else j.raw("null");
+        j.raw(",\"internal\":{\"client\":");j.hex(info.internalClient);j.kd("nvc570",info.internalRoot);j.kd("common",info.internalCommon);j.raw("}}");
+        const rmd::InstRegs ir=rmd::DecodeInst(before.v[0],before.v[1]);
+        j.raw(",\"inst\":{\"valid\":");j.dec(ir.valid);j.kd("target",ir.target);j.kh("addr",ir.addr);j.raw("}");
+        j.kh("layout_inst",L.inst);j.kh("layout_core_push",L.corePush);
+        j.ks("core_state",rmd::CoreStateName(before.v[3]));
+        rmd::SnapJson1(j,before);
+        j.raw(",\"heads\":[");rmd::HeadJson(j,0,RmRd);j.raw(",");rmd::HeadJson(j,1,RmRd);j.raw("]");
+        rmd::StateJson(j,s);SpinLockRelease(lock);j.raw("}\n");DebugChannelSend(j.t);
+        __atomic_store_n(&g_rmSpikeBusy,0u,__ATOMIC_RELEASE);return;}
+    case rmd::Verb::Client:{
+        if(!(s.client&rmd::kHaveClient)){rmd::ClientAlloc a{};a.hClient=rmd::kClient;a.processID=~0u;
+            const char nm[]="brook-disp";__builtin_memcpy(a.processName,nm,sizeof(nm));
+            if(c.call(rmd::Kind::Alloc,"NV01_ROOT",rmd::kClient,0,rmd::kClient,rmd::kClassRoot,&a,sizeof(a)))s.client|=rmd::kHaveClient;}
+        if((s.client&rmd::kHaveClient)&&!(s.client&rmd::kHaveDevice)){rmd::DeviceAlloc d{};d.hClientShare=rmd::kClient;
+            if(c.call(rmd::Kind::Alloc,"NV01_DEVICE_0",rmd::kClient,rmd::kClient,rmd::kDevice,rmd::kClassDevice,&d,sizeof(d)))s.client|=rmd::kHaveDevice;}
+        if((s.client&rmd::kHaveDevice)&&!(s.client&rmd::kHaveSubdevice)){rmd::SubdeviceAlloc sd{0};
+            if(c.call(rmd::Kind::Alloc,"NV20_SUBDEVICE_0",rmd::kClient,rmd::kDevice,rmd::kSubdevice,rmd::kClassSubdevice,&sd,sizeof(sd)))s.client|=rmd::kHaveSubdevice;}
+        c.close();j.ks("client","own");break;}
+    case rmd::Verb::Instmem:{
+        const rmd::InstRegs fw=rmd::DecodeInst(before.v[0],before.v[1]);
+        if(fw.valid&&fw.addr<L.inst+nvdisp::kInstBytes&&L.inst<fw.addr+nvdisp::kInstBytes){c.close();j.ks("error","the firmware's instance memory is in this block");break;}
+        uint32_t checked=0;
+        if(!RmZeroVram(L.inst,nvdisp::kInstBytes,checked)){c.close();j.ks("error","zeroing the block through BAR1 did not reach VRAM");j.kd("checked",checked);break;}
+        rmd::WriteInstMem p=rmd::InstMemParams(L.inst);
+        if(c.call(rmd::Kind::Control,"WRITE_INST_MEM",ic,0,isub,rmd::kCmdWriteInstMem,&p,sizeof(p))){s.instmem=true;s.inst=L.inst;}
+        c.close();j.kh("inst",L.inst);j.kd("bytes",nvdisp::kInstBytes);j.kd("ramht_bytes",nvdisp::kHashBytes);j.kd("zero_checked",checked);break;}
+    case rmd::Verb::Common:
+        if(c.call(rmd::Kind::Alloc,"NV04_DISPLAY_COMMON",rmd::kClient,rmd::kDevice,rmd::kCommon,rmd::kClassCommon,nullptr,0))s.common=true;
+        c.close();j.ks("client","own");break;
+    case rmd::Verb::Root:
+        if(c.call(rmd::Kind::Alloc,"NVC570_DISPLAY",rmd::kClient,rmd::kDevice,rmd::kRoot,rmd::kClassDisp,nullptr,0))s.root=true;
+        c.close();j.ks("client","own");break;
+    case rmd::Verb::Static:{
+        rmd::StaticInfo si{};rmd::NumHeads nh{};rmd::AllHeadMask hm{};rmd::Supported sp{};
+        const bool a=c.call(rmd::Kind::Control,"GET_STATIC_INFO",ic,0,isub,rmd::kCmdGetStaticInfo,&si,sizeof(si));
+        const bool b=c.call(rmd::Kind::Control,"GET_NUM_HEADS",rmd::kClient,0,rmd::kCommon,rmd::kCmdGetNumHeads,&nh,sizeof(nh));
+        const bool d=c.call(rmd::Kind::Control,"GET_ALL_HEAD_MASK",rmd::kClient,0,rmd::kCommon,rmd::kCmdGetAllHeadMask,&hm,sizeof(hm));
+        const bool e=c.call(rmd::Kind::Control,"GET_SUPPORTED",rmd::kClient,0,rmd::kCommon,rmd::kCmdGetSupported,&sp,sizeof(sp));
+        c.close();
+        if(a){j.raw(",\"static\":{\"fe_hw_sys_cap\":");j.hex(si.feHwSysCap);j.kh("window_present_mask",si.windowPresentMask);
+            j.kd("fb_remapper",si.bFbRemapperEnabled);j.kd("num_heads",si.numHeads);j.kd("i2c_port",si.i2cPort);
+            j.kh("internal_active_mask",si.internalDispActiveMask);j.kh("edp_mask",si.embeddedDisplayPortMask);
+            j.kd("ext_mux",si.bExternalMuxSupported);j.kd("int_mux",si.bInternalMuxSupported);j.kd("num_disp_channels",si.numDispChannels);j.raw("}");}
+        if(b)j.kd("num_heads",nh.numHeads);if(d)j.kh("head_mask",hm.headMask);
+        if(e){j.kh("supported",sp.displayMask);j.kh("supported_ddc",sp.displayMaskDDC);}
+        break;}
+    case rmd::Verb::ManualDp:{
+        rmd::ManualDp m{0};
+        if(c.call(rmd::Kind::Control,"DP_SET_MANUAL_DISPLAYPORT",rmd::kClient,0,rmd::kCommon,rmd::kCmdSetManualDp,&m,sizeof(m)))s.manualDp=true;
+        c.close();break;}
+    case rmd::Verb::Discover: RmDiscover(j,c,info);break;
+    case rmd::Verb::CoreAlloc:{
+        uint32_t checked=0;
+        if(!RmZeroVram(L.corePush,nvdisp::kPushBytes,checked)){c.close();j.ks("error","zeroing the pushbuffer page through BAR1 did not reach VRAM");break;}
+        rmd::ChannelPushbuffer pb=rmd::CorePushbufferParams(L.corePush);
+        if(c.call(rmd::Kind::Control,"CHANNEL_PUSHBUFFER",ic,0,isub,rmd::kCmdChannelPushbuffer,&pb,sizeof(pb))){
+            s.corePush=true;s.corePushVram=L.corePush;
+            rmd::ChannelDmaAlloc a=rmd::CoreAllocParams(s.corePut);
+            if(c.call(rmd::Kind::Alloc,"NVC57D_CORE_CHANNEL_DMA",rmd::kClient,rmd::kRoot,rmd::kCore,rmd::kClassCore,&a,sizeof(a)))s.core=true;
+        }
+        c.close();j.kh("push",L.corePush);j.kh("put_start",s.corePut);j.ks("core_state",rmd::CoreStateName(RmRd(nvdisp::RegChnStatus(nvdisp::kChidCore))));break;}
+    case rmd::Verb::CoreFree:{
+        const uint32_t put=RmRd(nvdisp::RegPut(nvdisp::kChidCore));   // nouveau r535_core_fini keeps PUT for the next alloc
+        if(c.call(rmd::Kind::Free,"NVC57D_CORE_CHANNEL_DMA",rmd::kClient,rmd::kRoot,rmd::kCore,0,nullptr,0)){s.core=false;s.corePut=put&0xffc;}
+        c.close();j.kh("suspend_put",put);break;}
+    case rmd::Verb::CoreUpdate:{
+        c.close();
+        rmd::CorePush p;
+        if(!rmd::PackCoreUpdate(s.corePut,p)){j.ks("error","the 4 KiB ring would wrap (core free, core alloc)");break;}
+        for(uint32_t i=0;i<p.n;++i)g_backend.vwr(s.corePushVram+p.start+i*4,p.w[i]);
+        bool landed=RmBar1Flush()&&g_snapPramin;
+        for(uint32_t i=0;landed&&i<p.n;++i)landed=g_snapPramin(s.corePushVram+p.start+i*4)==p.w[i];
+        if(!landed){j.ks("error","the pushbuffer words did not reach VRAM; PUT not written");break;}
+        g_backend.wr(nvdisp::RegPut(nvdisp::kChidCore),p.put);s.corePut=p.put;++s.updates;
+        j.kh("start",p.start);j.kd("words",p.n);
+        watch.put=p.put;watched=true;
+        // up to 500 ms, one sample a millisecond, each under the lock (BAR0 page cache)
+        const uint64_t t0=g_backend.nowUs();
+        for(uint64_t now=t0;now-t0<500000;now=g_backend.nowUs()){
+            watch.Feed(uint32_t(now-t0),RmRd(nvdisp::RegGet(nvdisp::kChidCore)),RmRd(nvdisp::RegChnStatus(nvdisp::kChidCore)),
+                       RmRd(nvdisp::kRegCtrlDisp),RmRd(nvdisp::kRegExcOther),RmRd(nvdisp::RegExcept(nvdisp::kChidCore)),
+                       RmRd(rmd::kRegSuperStat),RmRd(nvdisp::kRegIntrDispatch));
+            SpinLockRelease(lock);SchedulerSleepMs(1);SpinLockAcquire(lock);
+        }
+        break;}
+    case rmd::Verb::Free:{
+        rmd::FreeStep steps[6];const uint32_t n=rmd::FreePlan(s,steps);
+        if(s.core)s.corePut=RmRd(nvdisp::RegPut(nvdisp::kChidCore))&0xffc;
+        for(uint32_t i=0;i<n;++i)if(c.call(rmd::Kind::Free,steps[i].what,rmd::kClient,steps[i].parent,steps[i].handle,0,nullptr,0))rmd::FreeApply(s,steps[i]);
+        c.close();j.raw(",\"kept\":[");bool f=true;
+        if(s.instmem){j.raw("\"instmem\"");f=false;}if(s.manualDp){if(!f)j.raw(",");j.raw("\"manual_dp\"");}j.raw("]");
+        break;}
+    default: c.close();break;
+    }
+    const rmd::Snap after=rmd::TakeSnap(RmRd);
+    SpinLockRelease(lock);
+    if(watched)watch.Json(j);
+    j.kd("failed",c.failed);
+    rmd::SnapJson(j,before,after);rmd::StateJson(j,s);
+    j.raw("}\n");DebugChannelSend(j.t);
+    __atomic_store_n(&g_rmSpikeBusy,0u,__ATOMIC_RELEASE);
+}
+} // namespace
+#else
+namespace { void RmVerb(const char*){DebugChannelSend("{\"nv_disp_rm\":\"error\",\"error\":\"built without BROOK_NV_GSP\"}\n");} }
+#endif
+
 bool NvDispHandle(const char* command){
     static const char prefix[]="bridge hardware nv-disp";
     const uint32_t n=sizeof(prefix)-1;
@@ -1568,6 +1789,7 @@ bool NvDispHandle(const char* command){
     if(strncmp(rest,"dump",4)==0&&(rest[4]==0||rest[4]==' ')){NvDispDump(rest+4);return true;}
     if(strncmp(rest,"underflow",9)==0&&(rest[9]==0||rest[9]==' ')){UnderflowVerb(rest+9);return true;}
     if(strcmp(rest,"imp")==0){ImpVerb();return true;}
+    if(strncmp(rest,"rm",2)==0&&(rest[2]==0||rest[2]==' ')){RmVerb(rest+2);return true;}   // self-locking
     // RM display boot: the direct path never touches the display; read-only verbs only.
     if(g_dispRmBoot&&!(strncmp(rest,"status",6)==0||strcmp(rest,"snap")==0||strncmp(rest,"plan",4)==0||strcmp(rest,"head1 status")==0)){
         DebugChannelSend("{\"nv_disp\":\"refused\",\"msg\":\"/etc/nv-disp-rm boot: the display belongs to GSP-RM (nv-disp rm ...)\"}\n");

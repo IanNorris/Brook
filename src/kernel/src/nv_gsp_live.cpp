@@ -4101,6 +4101,50 @@ bool NvGspDispControlLocked(uint32_t cmd, void* params, uint32_t size, uint32_t&
     });
 }
 
+// `nv-disp rm ...` spike verbs (nv_disp_rm.h): one RM_ALLOC / RM_CONTROL / RM_FREE on the
+// caller's handles, each with its own 500 ms reply deadline. No allow-list: the verbs are gated
+// by nv_disp_live.cpp (marker boot, prerequisites, direct driver down).
+bool NvGspDispRmCallLocked(uint32_t kind, uint32_t client, uint32_t parent, uint32_t handle, uint32_t code,
+                           void* params, uint32_t size, uint32_t& status)
+{
+    status = nvdisp::kRmStatusNoRm;
+    if (!g_rmRunning || !g_rm || !g_staticValid || g_finiDone) return false;
+    const ChipOps* c = ChipForBoot0(g_bus.rd32(0));
+    if (!c) return false;
+    g_rm->wait_deadline_us = NowUs() + 500000;
+    RmWait wait;
+    GspDoorbell<Bar0Bus, RmSync> bell{g_bus, *c, g_rmSync};
+    alignas(8) static uint8_t scratch[kRmApiBuf];
+    LiveRmApi api(g_rm->ch, g_rm->rx, g_rm->rxcap, wait, bell, scratch);
+    const bool ok = kind == 0 ? api.Alloc(client, parent, handle, code, params, size)
+                  : kind == 1 ? api.Control(client, handle, code, params, size)
+                  : api.Free(client, parent, handle);
+    status = api.status ? api.status : ok ? 0 : nvdisp::kRmStatusTransport | uint32_t(api.q);
+    return ok;
+}
+
+NvGspDispRmInfo NvGspDispRmInfoGet()
+{
+    NvGspDispRmInfo i{};
+    i.rmUp = g_rmRunning && g_rm && g_staticValid && !g_finiDone;
+    i.bar1Identity = g_bar1Mapped;
+    i.internalRoot = g_dispObjectAllocated; i.internalCommon = g_dpDisplayAllocated;
+    i.internalClient = g_static.h_internal_client; i.internalDevice = g_static.h_internal_device;
+    i.internalSubdevice = g_static.h_internal_subdevice;
+    return i;
+}
+
+// The internal client's NV04_DISPLAY_COMMON (the DP retrain's object, kept for the boot).
+bool NvGspDispInternalCommonLocked(bool& allocated, uint32_t& status)
+{
+    allocated = false; status = 0;
+    if (g_dpDisplayAllocated) return true;
+    allocated = true;
+    g_dpDisplayAllocated = NvGspDispRmCallLocked(0, g_static.h_internal_client, g_static.h_internal_device, kDpDisplayObject,
+                                                 nvdisp::kRmDisplayCommonClass, nullptr, 0, status);
+    return g_dpDisplayAllocated;
+}
+
 void NvGspSetSecondHook(void (*hook)()) { __atomic_store_n(&g_secondHook, hook, __ATOMIC_RELEASE); }
 
 bool NvGspDpRetrainLocked(unsigned head, unsigned sor, unsigned link,
