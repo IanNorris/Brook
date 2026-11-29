@@ -58,6 +58,10 @@ template<typename B> struct NvWindowFlipper{
     Surface surf[kMaxBuffers]{};
     FlipState state=FlipState::Off;FlipFail fail=FlipFail::None;
     int8_t front=0,armed=-1,queued=-1;
+    // LOADV makes the new slot the logical front. Retain the previous
+    // scanout for one more LOADV before any producer can overwrite it.
+    int8_t retired=-1;
+    uint32_t retiredLoadv=0,lastLoadv=0;
     uint64_t armedAtUs=0;uint32_t armedTarget=0,armedIso=0;
     FlipStats st{};
     uint32_t interval=0;     // MIN_PRESENT_INTERVAL (0 = GOP value; 1 waits on MPI, see design §7)
@@ -73,7 +77,7 @@ template<typename B> struct NvWindowFlipper{
     void SetThird(const Surface& c){surf[2]=c;nbuf=3;}
     void Init(B* backend,uint32_t window_,uint32_t head_,uint64_t ringVram,uint32_t putBytes,const Surface& a,const Surface& bb,int8_t frontBuf){
         b=backend;window=window_;chid=ChidWndw(window_);head=head_;ring=ringVram;put=putBytes;
-        surf[0]=a;surf[1]=bb;surf[2]=Surface{};nbuf=2;front=frontBuf;armed=queued=-1;state=FlipState::Idle;fail=FlipFail::None;st=FlipStats{};
+        surf[0]=a;surf[1]=bb;surf[2]=Surface{};nbuf=2;front=frontBuf;armed=queued=retired=-1;state=FlipState::Idle;fail=FlipFail::None;st=FlipStats{};
         kickLoadv=armLoadv=0;armLoadvSure=false;loadvLive=true;
         lastVline=0;latchFrame=~0ull;probeCount=probeWant=0;
         vtotal=b->rd(RegArm(kChidCore,0x2064+head_*0x400))>>16;
@@ -172,11 +176,24 @@ template<typename B> struct NvWindowFlipper{
         rekicksThis=0;rekicked=false;
         if(ArmWords(p.words,p.count,handle,uint32_t(surf[buf].vram>>8)))armed=buf;
     }
+    bool ScanoutOwns(int8_t buf) const {
+        return buf>=0&&(buf==front||buf==armed||buf==retired);
+    }
+    bool HardwareArmed(int8_t buf) const {
+        return buf>=0&&buf<int8_t(nbuf)&&
+               b->rd(RegArm(chid,c57e::SET_CONTEXT_DMA_ISO0))==handle&&
+               b->rd(RegArm(chid,c57e::SET_OFFSET0))==uint32_t(surf[buf].vram>>8);
+    }
+    void ReleaseRetired(uint32_t loadv) {
+        const uint32_t delta=loadv-retiredLoadv;
+        if(retired>=0&&delta&&delta<0x80000000u)retired=-1;
+    }
     // Present buffer `buf` at the next vblank. 0 = armed now, 1 = queued (mailbox:
     // replaces an older queued frame), -1 = not live.
     int Present(int8_t buf){
-        if(buf<0||buf>=int8_t(nbuf))return -1;
+        if(buf<0||buf>=int8_t(nbuf)||ScanoutOwns(buf))return -1;
         if(state==FlipState::Idle){++st.presents;
+            if(queued>=0){queued=-1;++st.replaced;}
             // With LOADV completion an armed flip shows at the next vblank anyway, so only
             // the scanline fallback needs the one-per-frame gate.
             if(paced&&!loadvLive&&st.frames==latchFrame){queued=buf;++st.paced;return 1;}
@@ -188,13 +205,15 @@ template<typename B> struct NvWindowFlipper{
     bool Complete(){
         if(!ArmMatches()){armLoadvSure=false;return false;}
         const uint32_t loadv=b->rd(RegLoadvCounter(head));
+        ReleaseRetired(loadv);
         if(!armLoadvSure){
             // LOADVs before the channel took UPDATE belong to the previous
             // frame. Start counting only after the full armed state matches.
             armLoadv=loadv;armLoadvSure=true;return false;
         }
-        if(loadv==armLoadv)return false;
-        loadvLive=true;return true;}
+        const uint32_t delta=loadv-armLoadv;
+        if(!delta||delta>=0x80000000u)return false;
+        lastLoadv=loadv;loadvLive=true;return true;}
     // Non-blocking; call every compositor loop / driver tick.
     FlipState Poll(){
         if(state!=FlipState::Armed)return state;
@@ -211,7 +230,12 @@ template<typename B> struct NvWindowFlipper{
             if(vtotal)++st.lineHist[(uint64_t(line)*8/vtotal)>7?7:(uint64_t(line)*8/vtotal)];
             if(probeCount<probeWant&&probeCount<kProbeMax)probe[probeCount++]=Sample{armLine,line,lat,evt};
             if(rekicked){++rekickOk;rekicked=false;}
-            if(armed>=0)front=armed;armed=-1;state=FlipState::Idle;
+            if(armed>=0){
+                retired=front;
+                retiredLoadv=lastLoadv;
+                front=armed;
+            }
+            armed=-1;state=FlipState::Idle;
             st.lastLatchLine=line;
             if(InBlank(line))++st.latchBlank;else ++st.latchActive;
             latchFrame=st.frames;
@@ -248,8 +272,13 @@ template<typename B> struct NvWindowFlipper{
     // Mailbox: a buffer neither on screen nor armed nor queued; with all taken, the queued
     // (not yet kicked) one is reclaimed for the newer frame.
     int8_t Back(int8_t excluded=-1){
-        for(int8_t i=0;i<int8_t(nbuf);++i)if(i!=front&&i!=armed&&i!=queued&&i!=excluded)return i;
-        if(queued>=0&&queued!=excluded){const int8_t q=queued;queued=-1;++st.replaced;return q;}
+        if(!Live())return -1;
+        if(retired>=0)ReleaseRetired(b->rd(RegLoadvCounter(head)));
+        for(int8_t i=0;i<int8_t(nbuf);++i)
+            if(!ScanoutOwns(i)&&i!=queued&&i!=excluded)return i;
+        if(queued>=0&&queued!=excluded&&!ScanoutOwns(queued)){
+            const int8_t q=queued;queued=-1;++st.replaced;return q;
+        }
         return -1;}
     // Synchronous submission for teardown (restore / hide): waits for anything in
     // flight, kicks the words, waits until ARM shows (iso, offset). Bounded.
@@ -275,6 +304,7 @@ struct AgeRepair{
     static constexpr uint32_t kBufs=3;
     brook::DamageRects missing[kBufs]{};
     void Reset(){for(auto& m:missing)m=brook::DamageRects{};missing[1].full=missing[2].full=true;} // buffer 0 (A) holds the last GOP frame
+    void InvalidateAll(){for(auto& m:missing){m={};m.full=true;}}
     void Stale(int8_t bb){if(bb>=0&&bb<int8_t(kBufs)){missing[bb]=brook::DamageRects{};missing[bb].full=true;}}
     template<typename F> uint32_t Apply(int8_t bb,const brook::DamageRects& d,uint32_t w,uint32_t h,F copy){
         if(bb<0||bb>=int8_t(kBufs))return 0;

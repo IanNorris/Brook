@@ -226,7 +226,10 @@ template<typename B> struct NvDisplayDriver{
         if(!Live(o)){Msg("refused","output not live");return;}
         uint32_t done=0;const uint64_t tb=b->nowUs();
         for(uint32_t i=0;i<n&&Live(o);++i){
-            const int8_t bb=f[o].Back();if(bb<0||Present(o,bb)<0)break;
+            const uint64_t ready=b->nowUs();
+            int8_t bb=f[o].Back();
+            while(bb<0&&Live(o)&&b->nowUs()-ready<500000){Tick();b->relax();bb=f[o].Back();}
+            if(bb<0||Present(o,bb)<0)break;
             const uint64_t t0=b->nowUs();
             while(Live(o)&&(f[o].state==FlipState::Armed||f[o].queued>=0)&&b->nowUs()-t0<500000){Tick();b->relax();}
             if(Live(o)&&f[o].state==FlipState::Idle)++done;else break;
