@@ -5916,7 +5916,8 @@ static void waylandd_status_write(const char *display){
                 image->offer_state, image->producer_fence >= 0, image->group_refs,
                 image->source ? image->source->uses : 0, image->refs, image->offer_identity.window);
     }
-    fprintf(f, "]},\"source_write\":{\"waited\":%llu,\"forced\":%llu", g_source_write_waits, g_source_write_forced);
+    fprintf(f, "]},\"source_write\":{\"waited\":%llu,\"forced\":%llu,\"snapshot_pool_hits\":%llu,\"snapshot_pool_misses\":%llu",
+            g_source_write_waits, g_source_write_forced, g_pixel_pool_hits, g_pixel_pool_misses);
     fprintf(f, "},\"nv_layer\":{\"sets\":%llu,\"materialized\":%llu,\"detaches\":%llu,\"failed\":%llu,\"snapshots\":%llu,\"imported\":%llu,\"refused\":%llu,\"producer_wait_max_us\":%llu,\"vram_imported\":%llu,\"vram_unreadable\":%llu,\"covering_offers\":%llu,\"block_linear_imported\":%llu},",
             (unsigned long long)g_nv_layer_sets,(unsigned long long)g_nv_layer_materialized,(unsigned long long)g_nv_layer_detaches,
             (unsigned long long)g_nv_layer_failed,(unsigned long long)g_nv_snapshots,(unsigned long long)g_nv_imported,
