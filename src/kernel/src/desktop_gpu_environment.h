@@ -19,7 +19,8 @@ constexpr bool DesktopEnvPrefix(const char* value,const char* prefix) {
     return true;
 }
 template<uint32_t N> constexpr DesktopGpuEnvironment<N> DesktopBuildGpuEnvironment(
-    const char* const (&source)[N],bool virtio,bool direct,const DesktopMesaPaths* mesa=nullptr,const char* intelIcd=nullptr) {
+    const char* const (&source)[N],bool virtio,bool direct,const DesktopMesaPaths* mesa=nullptr,const char* intelIcd=nullptr,
+    bool shmPresent=false) {
     DesktopGpuEnvironment<N> out{};uint32_t count=0;
     for(uint32_t i=0;i<N && source[i];++i) {
         if(!virtio && (DesktopEnvPrefix(source[i],"MESA_LOADER_DRIVER_OVERRIDE=") ||
@@ -32,7 +33,11 @@ template<uint32_t N> constexpr DesktopGpuEnvironment<N> DesktopBuildGpuEnvironme
         out.entries[count++]=source[i];
     }
     if(!virtio && intelIcd){out.entries[count++]=intelIcd;out.entries[count++]="BROOK_I915_PARTIAL_CAPTURE=1";}
-    out.entries[count++]=direct?"MESA_VK_WSI_DEBUG=":"MESA_VK_WSI_DEBUG=sw,noshm";
+    // Staged presentation is Mesa's software WSI. "noshm" makes its X11 path send each frame as
+    // PutImage requests to the window, split at the maximum request length: Xwayland can commit
+    // between the pieces of a large frame. shmPresent leaves MIT-SHM on, so a frame is one
+    // PresentPixmap of a shared-memory pixmap.
+    out.entries[count++]=direct?"MESA_VK_WSI_DEBUG=":shmPresent?"MESA_VK_WSI_DEBUG=sw":"MESA_VK_WSI_DEBUG=sw,noshm";
     out.entries[count++]=direct?"BROOK_VULKAN_PRESENTATION=direct":"BROOK_VULKAN_PRESENTATION=staged";
     for(uint32_t i=0;i<count;++i) {
         const char* entry=out.entries[i];

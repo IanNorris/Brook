@@ -229,6 +229,8 @@ static const char* ShellCursorSizeEnv()
 static constexpr auto g_directEnvironment=DesktopBuildGpuEnvironment(g_defaultEnvp,true,true);
 static constexpr auto g_stagedEnvironment=DesktopBuildGpuEnvironment(g_defaultEnvp,true,false);
 static constexpr auto g_nonVirtioEnvironment=DesktopBuildGpuEnvironment(g_defaultEnvp,false,false);
+// /etc/vk-wsi-shm-present: atomic software presents on X11 (see desktop_gpu_environment.h).
+static constexpr auto g_nonVirtioShmEnvironment=DesktopBuildGpuEnvironment(g_defaultEnvp,false,false,nullptr,nullptr,true);
 // The Dell's staged Mesa closure differs from the QEMU image's closure. Only
 // select it after its actual loader components can be opened on this boot.
 static constexpr DesktopMesaPaths g_dellMesaPaths{
@@ -271,7 +273,11 @@ const char* const* ShellGetDefaultEnvp() {
         && !fontConfig.isDir;
     const auto* app=GpuAppGet();
     if(!app){
-        if(!DellMesaAvailable())return g_nonVirtioEnvironment.forProfile(profileFonts);
+        if(!DellMesaAvailable()){
+            VnodeStat shmPresent{};
+            return (!VfsLstatPath("/etc/vk-wsi-shm-present",&shmPresent) && !shmPresent.isDir?
+                g_nonVirtioShmEnvironment:g_nonVirtioEnvironment).forProfile(profileFonts);
+        }
         return (BdwAutomaticRenderRequested() && DellVulkanAvailable()?
             g_dellVulkanEnvironment:g_dellMesaEnvironment).forProfile(profileFonts);
     }

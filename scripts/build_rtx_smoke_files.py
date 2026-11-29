@@ -86,7 +86,9 @@ ETC_ALLOWED = {*MARKERS, 'i219-attach', 'i219-reset', 'i219-poll', 'hardware-pay
                'nv-drm-pages-4k', 'nv-drm-pages-64k', 'nv-drm-pages-2m',
                # opt-in Xwayland input tracing (waylandd key delivery, brook-xwm X routing)
                'xwayland-input-trace',
-               'waylandd-nv-no-layer', 'waylandd-nv-glass-source', 'nv-glass', 'nv-glass-priority'}
+               'waylandd-nv-no-layer', 'waylandd-nv-glass-source', 'nv-glass', 'nv-glass-priority',
+               # atomic software X11 presents: MESA_VK_WSI_DEBUG=sw instead of sw,noshm
+               'vk-wsi-shm-present'}
 # --tcp-markers: the experimental windowed TCP sender (docs/tcp-sender-pipeline-plan.md), the
 # set scripts/test_guard_repair_handoff_qemu.py exercises. The default sender is stop-and-wait
 # (one MSS per RTT: ~1.2 Mbit/s upload at a 10 ms RTT, 27 Nov desktop speed test).
@@ -434,6 +436,8 @@ def desktop_payload(args, initrd):
             fat_write(initrd, 'ETC/nv-drm-bar1-aperture', b'1\n')
         if args.nv_gsp_no_bar1_identity:  # A/B: keep-display P4 without the BAR1 identity map
             fat_write(initrd, 'ETC/nv-gsp-no-bar1-identity', b'1\n')
+        if getattr(args, 'vk_wsi_shm_present', False):
+            fat_write(initrd, 'ETC/vk-wsi-shm-present', b'1\n')
         if getattr(args, 'waylandd_nv_dmabuf', False):  # waylandd imports NVK dmabufs on renderD130
             fat_write(initrd, 'ETC/waylandd-nv-dmabuf', b'1\n')
             # per-launch opt-out of the session's MESA_VK_WSI_DEBUG=sw,noshm (native Wayland only)
@@ -801,6 +805,8 @@ def parse_args(argv=None):
                    help='/etc markers for the experimental windowed TCP sender (async send + adaptive 16-slot flight)')
     p.add_argument('--nv-glass', action='store_true',
                    help='opt into the RTX Glass renderer; CPU composition is the default')
+    p.add_argument('--vk-wsi-shm-present', action='store_true',
+                   help='/etc/vk-wsi-shm-present: session default MESA_VK_WSI_DEBUG=sw (MIT-SHM PresentPixmap) instead of sw,noshm')
     p.add_argument('--nv-glass-source', action='store_true',
                    help='opt into fenced LINEAR GART client sources for Glass')
     p.add_argument('--nv-glass-no-blur', action='store_true',
