@@ -92,6 +92,18 @@ class Store:
             for k in self.data["messages"]:
                 if k[1:].isdigit():
                     self.mseq = max(self.mseq, int(k[1:]))
+        self.migrated = self.migrate_messages()
+
+    def migrate_messages(self):
+        """A conversation is the thread between Ian and one party. Old replies sat in a separate
+        'ian' thread; move each one from sender X into thread X (to=ian). Returns the count moved."""
+        n = 0
+        for m in self.data["messages"].values():
+            frm = m.get("from")
+            if m.get("thread") == "ian" and isinstance(frm, str) and frm not in ("", "ian"):
+                m["thread"], m["to"] = frm, "ian"
+                n += 1
+        return n
 
     def snapshot(self):
         return {"seq": self.seq, "mseq": self.mseq, **self.data}
@@ -423,16 +435,24 @@ class App:
                 raise HttpError(403, "'ian' is reserved for paired browsers")
         else:
             raise HttpError(401, "sending needs a paired browser (X-MC-Device) or Authorization: Bearer <token>")
-        thread, text = body.get("thread"), body.get("text")
+        thread, text, to = body.get("thread"), body.get("text"), body.get("to")
         if not isinstance(thread, str) or not ID_RE.match(thread):
-            raise HttpError(400, "'thread' must be coordinator, an agent id, codex, ian or all")
+            raise HttpError(400, "'thread' must be coordinator, an agent id, codex or all")
+        if dev is not None:
+            to = thread
+        else:
+            if to is not None and (not isinstance(to, str) or not ID_RE.match(to)):
+                raise HttpError(400, "'to' must be an id such as ian")
+            if thread == "ian":  # legacy: `say ian` replies in the sender's own thread
+                thread, to = who, "ian"
+            to = to or thread
         if not isinstance(text, str) or not text.strip():
             raise HttpError(400, "message needs non-empty 'text'")
         if len(text) > MAX_TEXT:
             raise HttpError(400, f"text too long (max {MAX_TEXT} chars)")
         self.store.mseq += 1
         mid = f"m{self.store.mseq:09d}"
-        row = {"thread": thread, "from": who, "to": thread, "text": text, "at": now_iso_ms()}
+        row = {"thread": thread, "from": who, "to": to, "text": text, "at": now_iso_ms()}
         if dev is not None:
             row["device"] = dev
         self.store.data["messages"][mid] = row
@@ -1020,6 +1040,9 @@ async def main_async(args):
             store.trim_events()
             print(f"mission-control: seeded {sum(len(r) for r in rows.values())} rows from {seed}", flush=True)
         store.save()
+    elif store.migrated:
+        store.save()
+        print(f"mission-control: moved {store.migrated} 'ian'-thread messages into their senders' threads", flush=True)
     app = App(store, load_token(Path(args.token)), Path(args.page), Path(args.media), state_path.parent)
     hosts = [h.strip() for h in args.bind.split(",") if h.strip()]
     server = await asyncio.start_server(app.handle, hosts, args.port, reuse_address=True)

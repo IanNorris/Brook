@@ -9,7 +9,8 @@
   mc shot <file> --task <task-id> [--agent <id>] --caption "..."   (or: ... | mc shot --from-stdin ...)
   mc summon "Please switch the KVM to the desktop" [--wait [--timeout s]]
   mc acks                          mc wait-ack <collection> <id> [--timeout s]
-  mc say <thread> "text" [--as <agent-id>]   thread: coordinator | <agent-id> | codex | ian | all
+  mc say <thread> "text" [--to ian] [--as <agent-id>]   thread: coordinator | <agent-id> | codex | all
+  mc reply <thread> "text" [--as <agent-id>]   reply to Ian in that thread (= say <thread> --to ian)
   mc inbox <thread> [--since <id> | --unread] [--json]     mc read <thread>
   mc wait-msg <thread> [--timeout s] [--from ian]   block until a new message arrives (exit 1 on timeout)
   mc pair                          print a single-use code (valid 10 min) to pair a browser
@@ -118,7 +119,8 @@ def who_am_i(a=None):
 
 
 def fmt_msg(m):
-    return f"[{m.get('id')}] {m.get('at', '')} {m.get('from', '?')} -> {m.get('thread', '?')}: {m.get('text', '')}"
+    to, thread = m.get("to") or m.get("thread", "?"), m.get("thread", "?")
+    return f"[{m.get('id')}] {m.get('at', '')} {m.get('from', '?')} -> {to}{'' if to == thread else ' (thread ' + thread + ')'}: {m.get('text', '')}"
 
 
 def print_msgs(msgs, as_json=False):
@@ -341,6 +343,12 @@ def main():
     sy.add_argument("thread")
     sy.add_argument("text", nargs="+")
     sy.add_argument("--as", dest="as_", metavar="AGENT_ID", help="sender (default: $MC_WHO, else coordinator)")
+    sy.add_argument("--to", help="addressee, default the thread; `--to ian` chimes Ian and stays in this thread")
+
+    rp = sub.add_parser("reply", help="reply to Ian in a thread (same as say <thread> --to ian)")
+    rp.add_argument("thread")
+    rp.add_argument("text", nargs="+")
+    rp.add_argument("--as", dest="as_", metavar="AGENT_ID", help="sender (default: $MC_WHO, else the thread)")
 
     ib = sub.add_parser("inbox", help="print messages in a thread")
     ib.add_argument("thread")
@@ -412,9 +420,14 @@ def main():
         print(res["id"], flush=True)
         if a.wait:
             wait_ack("summons", res["id"], a.timeout, a.interval, baseline=None)
-    elif a.cmd == "say":
-        who = who_am_i(a) or "coordinator"
-        res = call("POST", "/api/messages", {"thread": a.thread, "from": who, "text": " ".join(a.text)})
+    elif a.cmd in ("say", "reply"):
+        who = who_am_i(a) or ("coordinator" if a.cmd == "say" else a.thread)
+        body = {"thread": a.thread, "from": who, "text": " ".join(a.text)}
+        if a.cmd == "reply":
+            body["to"] = "ian"
+        elif a.to:
+            body["to"] = a.to
+        res = call("POST", "/api/messages", body)
         print(res["id"])
     elif a.cmd == "inbox":
         me = who_am_i(a) or a.thread

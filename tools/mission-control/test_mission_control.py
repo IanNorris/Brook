@@ -478,24 +478,27 @@ class MissionControlTest(unittest.TestCase):
         self.assertRegex(m1["id"], r"^m\d{9}$")
         self.assertRegex(m1["row"]["at"], r"^\d{4}-.*Z$")
         m2 = self.hreq("POST", "/api/messages", {"thread": "ian", "from": "agent-1", "text": "ready?"}, bearer=self.token)
-        self.assertEqual((m2["row"]["from"], m2["row"]["to"]), ("agent-1", "ian"))
+        # legacy `say ian`: stored in the sender's own thread, addressed to ian
+        self.assertEqual((m2["row"]["thread"], m2["row"]["from"], m2["row"]["to"]), ("agent-1", "agent-1", "ian"))
         self.assertGreater(m2["id"], m1["id"])
         self.assertEqual(self.hstatus("POST", "/api/messages", {"thread": "ian", "from": "ian", "text": "x"}, bearer=self.token), 403)
         self.assertEqual(self.hstatus("POST", "/api/messages", {"thread": "ian", "text": "x"}, bearer=self.token), 400)
+        self.assertEqual(self.hstatus("POST", "/api/messages", {"thread": "coordinator", "from": "c", "to": "bad id", "text": "x"}, bearer=self.token), 400)
         self.assertEqual(self.hstatus("POST", "/api/messages", {"thread": "bad thread", "from": "a", "text": "x"}, bearer=self.token), 400)
         self.assertEqual(self.hstatus("POST", "/api/messages", {"thread": "all", "from": "a", "text": " "}, bearer=self.token), 400)
         # a device token does not authorize other writes
         self.assertEqual(self.hstatus("PUT", "/api/agents/a1", {"name": "x"}, device=tok), 401)
         # reading is open
-        got = self.hreq("GET", "/api/messages?thread=ian")["messages"]
+        got = self.hreq("GET", "/api/messages?thread=agent-1")["messages"]
         self.assertEqual([m["text"] for m in got], ["ready?"])
+        self.assertEqual(self.hreq("GET", "/api/messages?thread=ian")["messages"], [])
         self.assertEqual([m["id"] for m in self.hreq("GET", f"/api/messages?since={m1['id']}")["messages"]], [m2["id"]])
         self.assertEqual(len(self.hreq("GET", "/api/messages?unread_by=ian")["messages"]), 1)  # his own are never unread to him
         # read receipts: device marks as ian; agent token marks as an agent
         self.assertEqual(self.hstatus("POST", "/api/messages/read", {"thread": "ian"}), 401)
-        self.assertEqual(self.hreq("POST", "/api/messages/read", {"thread": "ian"}, device=tok)["marked"], 1)
-        self.assertEqual(self.hreq("POST", "/api/messages/read", {"thread": "ian"}, device=tok)["marked"], 0)
-        self.assertEqual(self.hreq("GET", "/api/messages?thread=ian")["messages"][0]["readBy"], ["ian"])
+        self.assertEqual(self.hreq("POST", "/api/messages/read", {"thread": "agent-1"}, device=tok)["marked"], 1)
+        self.assertEqual(self.hreq("POST", "/api/messages/read", {"thread": "agent-1"}, device=tok)["marked"], 0)
+        self.assertEqual(self.hreq("GET", "/api/messages?thread=agent-1")["messages"][0]["readBy"], ["ian"])
         self.assertEqual(self.hreq("POST", "/api/messages/read", {"thread": "coordinator", "by": "coordinator"}, bearer=self.token)["marked"], 1)
         self.assertEqual(self.hreq("GET", "/api/messages?thread=coordinator&unread_by=coordinator")["messages"], [])
         self.assertIn(m1["id"], self.req("GET", "/api/state", auth=False)["messages"])
@@ -530,6 +533,50 @@ class MissionControlTest(unittest.TestCase):
         self.assertEqual(lines[0]["text"], "1")
         self.hreq("POST", "/api/messages", {"thread": "all", "from": "a", "text": "again"}, bearer=self.token)
         self.assertEqual(len((self.dir / "messages-archive.jsonl").read_text().splitlines()), 4)  # append-only
+
+    def test_conversation_is_one_thread_with_from_and_to(self):
+        tok = self.pair()
+        a = self.hreq("POST", "/api/messages", {"thread": "coordinator", "text": "status?"}, device=tok)["row"]
+        self.assertEqual((a["thread"], a["from"], a["to"]), ("coordinator", "ian", "coordinator"))
+        # explicit --to ian keeps the reply in the thread
+        b = self.hreq("POST", "/api/messages", {"thread": "coordinator", "from": "coordinator", "to": "ian", "text": "fine"}, bearer=self.token)["row"]
+        self.assertEqual((b["thread"], b["from"], b["to"]), ("coordinator", "coordinator", "ian"))
+        self.assertEqual([m["text"] for m in self.hreq("GET", "/api/messages?thread=coordinator")["messages"]], ["status?", "fine"])
+        # only messages to ian are unread for him; marking the thread read clears them
+        un = self.hreq("GET", "/api/messages?unread_by=ian")["messages"]
+        self.assertEqual([m["text"] for m in un], ["fine"])
+        self.assertEqual(self.hreq("POST", "/api/messages/read", {"thread": "coordinator"}, device=tok)["marked"], 1)
+
+    def test_mc_reply_and_say_to(self):
+        out, err = self.mc("reply", "coordinator", "on", "it", "--as", "coordinator").communicate(timeout=10)
+        self.assertRegex(out.strip(), r"^m\d{9}$", err)
+        out, err = self.mc("say", "agent-3", "--to", "ian", "need", "input", "--as", "agent-3").communicate(timeout=10)
+        self.assertRegex(out.strip(), r"^m\d{9}$", err)
+        out, _ = self.mc("say", "ian", "legacy", "--as", "agent-4").communicate(timeout=10)
+        ms = {m["from"]: m for m in self.hreq("GET", "/api/messages")["messages"]}
+        for who, thread in (("coordinator", "coordinator"), ("agent-3", "agent-3"), ("agent-4", "agent-4")):
+            self.assertEqual((ms[who]["thread"], ms[who]["to"]), (thread, "ian"))
+        # default sender of `reply` is the thread itself ($MC_WHO unset)
+        self.mc("reply", "agent-5", "hi").communicate(timeout=10)
+        self.assertEqual(self.hreq("GET", "/api/messages?thread=agent-5")["messages"][0]["from"], "agent-5")
+
+    def test_migrates_ian_thread_messages_to_sender_threads(self):
+        self.stop()
+        path = self.dir / "state.json"
+        st = json.loads(path.read_text()) if path.exists() else {}
+        st["messages"] = {
+            "m000000001": {"thread": "ian", "from": "coordinator", "to": "ian", "text": "old reply", "at": "2026-11-01T00:00:00.000Z"},
+            "m000000002": {"thread": "coordinator", "from": "ian", "to": "coordinator", "text": "question", "at": "2026-11-01T00:00:01.000Z"},
+            "m000000003": {"thread": "ian", "from": "agent-9", "to": "ian", "text": "ping", "at": "2026-11-01T00:00:02.000Z", "readBy": ["ian"]},
+        }
+        st["mseq"] = 3
+        path.write_text(json.dumps(st))
+        self.start()
+        self.assertEqual(self.hreq("GET", "/api/messages?thread=ian")["messages"], [])
+        self.assertEqual([m["text"] for m in self.hreq("GET", "/api/messages?thread=coordinator")["messages"]], ["old reply", "question"])
+        m = self.hreq("GET", "/api/messages?thread=agent-9")["messages"][0]
+        self.assertEqual((m["from"], m["to"], m["readBy"]), ("agent-9", "ian", ["ian"]))
+        self.assertEqual(json.loads(path.read_text())["messages"]["m000000001"]["thread"], "coordinator")  # persisted
 
     def test_mc_say_inbox_read(self):
         out, err = self.mc("say", "coordinator", "hello", "there", "--as", "agent-7").communicate(timeout=10)
