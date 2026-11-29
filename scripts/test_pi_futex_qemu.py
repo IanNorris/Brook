@@ -33,6 +33,8 @@ def main():
     parser.add_argument("--elf", type=Path, required=True)
     parser.add_argument("--smp", type=int, default=4)
     parser.add_argument("--timeout", type=float, default=180)
+    parser.add_argument("--tcg", action="store_true", help="Use software emulation instead of KVM")
+    parser.add_argument("--mapping-cow", action="store_true", help="Run the test-kernel prefault/CoW barrier")
     args = parser.parse_args()
     if subprocess.run(["pgrep", "-x", "vmware-vmx"], stdout=subprocess.DEVNULL).returncode == 0:
         parser.error("A VMware guest is active")
@@ -45,7 +47,8 @@ def main():
         "--display-width", "800", "--display-height", "600",
         env=dict(os.environ, BROOK_INITRD_KIB="8192"))
     rc = output / "INIT.RC"
-    rc.write_text("set wm\nset vfb none\nkconsole\nrun --console --uid 1000 /boot/PIFUTEX.ELF\n")
+    uid, mode = (0, " --mapping-cow") if args.mapping_cow else (1000, "")
+    rc.write_text(f"set wm\nset vfb none\nkconsole\nrun --console --uid {uid} /boot/PIFUTEX.ELF{mode}\n")
     initrd = boot / "payload/INITRD.IMG"
     for source in (guest, rc):
         run("mcopy", "-o", "-i", initrd, source, f"::BOOT/{source.name}")
@@ -55,7 +58,8 @@ def main():
     shutil.copyfile(os.environ["OVMF_VARS"], vars_file)
     vars_file.chmod(0o600)
     serial = output / "serial.log"
-    argv = ["qemu-system-x86_64", "-machine", "q35", "-accel", "kvm", "-cpu", "host",
+    accel, cpu = ("tcg", "max") if args.tcg else ("kvm", "host")
+    argv = ["qemu-system-x86_64", "-machine", "q35", "-accel", accel, "-cpu", cpu,
             "-smp", str(args.smp), "-m", "1024", "-nodefaults", "-display", "none", "-nic", "none",
             "-no-reboot", "-device", "VGA", "-device", "qemu-xhci,id=usb",
             "-drive", f"if=pflash,format=raw,readonly=on,file={os.environ['OVMF_CODE']}",

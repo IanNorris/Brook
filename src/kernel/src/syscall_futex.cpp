@@ -15,6 +15,7 @@
 #include "string.h"
 #include "memory/file_object.h"
 #include "memory/user_mapping.h"
+#include "memory/mapping_fault_test.h"
 #include "tsc_clock.h"
 #include "user_copy.h"
 #include "syscall_internal.h"
@@ -1000,6 +1001,7 @@ static void FutexLogError(const char* call, int64_t r, uint64_t uaddr, uint64_t 
     KPrintf("[futexerr] id=%u %s err=%ld pid=%u tid=%u rip=0x%lx op=0x%lx %s_word=%s0x%x\n",
             id,call,(long)-r,pid,tid,rip,(unsigned long)op,
             unlock.observed?"checked":"after",readable?"":"?",word);
+    if (unlock.stage) KPrintf("[futexerr-pi] id=%u stage=%s\n",id,unlock.stage);
     KPrintf("[futexerr-args] id=%u uaddr=0x%lx val=0x%lx a4=0x%lx a5=0x%lx a6=0x%lx tgid=%u (%s)\n",
             id,(unsigned long)uaddr,(unsigned long)val,(unsigned long)a4,(unsigned long)a5,
             (unsigned long)a6,proc?unsigned(proc->tgid):0u,proc?proc->name:"?");

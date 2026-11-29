@@ -86,20 +86,48 @@ static void PiFutexCancelProcess(Process* proc)
 
 // Must run with a mapping transaction held, after writable prefault. Access the
 // physical alias: cleanup may be executing in a different address space.
-static uint32_t* PiMappedWord(AddressSpaceState* space,uint64_t address)
+static uint32_t* PiMappedWord(AddressSpaceState* space,uint64_t address, bool* faultable=nullptr)
 {
     const auto* range=MappingRangeFind(space->ranges,address);
     if(!range || range->kind==MappingKind::Device || (range->protection&3)!=3 ||
        range->end-address<4)return nullptr;
     const auto leaf=VmmReadLeaf(space->pageTable,VirtualAddress(address));
-    if((leaf&(VMM_PRESENT|VMM_USER|VMM_WRITABLE))!=(VMM_PRESENT|VMM_USER|VMM_WRITABLE))return nullptr;
+    if((leaf&(VMM_PRESENT|VMM_USER|VMM_WRITABLE))!=(VMM_PRESENT|VMM_USER|VMM_WRITABLE)) {
+        if(faultable) *faultable=!(leaf&VMM_PRESENT) ||
+            ((leaf&(VMM_USER|PTE_COW_BIT))==(VMM_USER|PTE_COW_BIT) &&
+             range->sharing==MappingSharing::Private &&
+             range->leafOwnership==MappingLeafOwnership::Managed);
+        return nullptr;
+    }
     const auto physical=VmmVirtToPhys(space->pageTable,VirtualAddress(address));
     return physical?reinterpret_cast<uint32_t*>(PhysToVirt(physical).raw()):nullptr;
+}
+
+// A sibling fork can restore CoW after prefault returns. Inspect the PTE
+// with the mapping lock held, then retry preparation outside both locks.
+static int PiLockUserWord(Process* actor, AddressSpaceState* space, uint64_t address,
+                          MappingTransaction& mapping, uint32_t*& word,
+                          const char*& stage, bool testAdmission=false)
+{
+    for(unsigned attempt=0;attempt<8;++attempt) {
+        const bool prepared=RobustEnsurePage(actor,space,address,3);
+        stage=prepared?"word-revalidate":"word-prefault";
+        if(prepared && testAdmission &&
+           !MappingFaultTestBarrier(space,address&~uint64_t{4095},5))return -EFAULT;
+        if(!mapping.LockFaultRange(address))return -ENOMEM;
+        bool faultable=false;
+        word=PiMappedWord(space,address,&faultable);
+        if(word)return 0;
+        mapping.Unlock();
+        if(!prepared || !faultable)return -EFAULT;
+    }
+    return -EAGAIN;
 }
 
 struct PiUnlockObservation {
     uint32_t word=0;
     bool observed=false;
+    const char* stage=nullptr;
 };
 
 static int64_t PiFutexOperation(uint64_t address,uint64_t operation,int op,uint64_t timeout,
@@ -108,11 +136,17 @@ static int64_t PiFutexOperation(uint64_t address,uint64_t operation,int op,uint6
     auto* proc=ProcessCurrent();if(!proc || !proc->addressSpace)return -ENOSYS;
     if((operation&FUTEX_CLOCK_REALTIME) && op!=FUTEX_LOCK_PI2)return -ENOSYS;
     if(address&3)return -EINVAL;
-    if(!UserBufferWritable(address,4) || !UserBufferReadable(address,4))return -EFAULT;
+    if(!UserBufferWritable(address,4) || !UserBufferReadable(address,4)) {
+        unlock.stage="access-check";
+        return -EFAULT;
+    }
     FutexWaitDeadline deadline{};
     if(op!=FUTEX_UNLOCK_PI && op!=FUTEX_TRYLOCK_PI && timeout) {
         timespec request{};uint64_t value=0;
-        if(!CopyFromUser(&request,timeout,sizeof(request)))return -EFAULT;
+        if(!CopyFromUser(&request,timeout,sizeof(request))) {
+            unlock.stage="timeout-copy";
+            return -EFAULT;
+        }
         if(!FutexTimeoutNanoseconds(request.tv_sec,request.tv_nsec,&value))return -EINVAL;
         const unsigned clock=op==FUTEX_LOCK_PI || (operation&FUTEX_CLOCK_REALTIME)?0:1;
         if(!FutexMakeDeadline(false,value,ClockNowNs(clock),clock,&deadline))return -EINVAL;
@@ -128,11 +162,14 @@ static int64_t PiFutexOperation(uint64_t address,uint64_t operation,int op,uint6
     // publication lock. Never expose EAGAIN/EINVAL for valid blocking PI lock
     // admission: pthread callers expect either ownership or a defined error.
     for(;;) {
-        if(!RobustEnsurePage(proc,proc->addressSpace,address,3))return -EFAULT;
         {
             MappingTransaction mapping(proc,proc->addressSpace);
-            if(!mapping.LockFaultRange(address))return -ENOMEM;
-            auto* word=PiMappedWord(proc->addressSpace,address);if(!word)return -EFAULT;
+            uint32_t* word=nullptr;
+            const char* stage=nullptr;
+            if(const int error=PiLockUserWord(proc,proc->addressSpace,address,mapping,word,stage,true)) {
+                unlock.stage=stage;
+                return error;
+            }
             if(int error=FutexMappedKey(proc,address,operation,
                 MappingRangeFind(proc->addressSpace->ranges,address),key.domain,key.offset))return error;
             const auto flags=IrqSpinLockAcquire(&g_futexLock);
@@ -233,7 +270,9 @@ static int64_t PiFutexOperation(uint64_t address,uint64_t operation,int op,uint6
         if(interrupted || expired)(void)g_piGraph.Cancel(PiId(proc),interrupted?SignalRestartNoIntr:-ETIMEDOUT);
         int completion=0;
         if(g_piGraph.Consume(PiId(proc),&completion)) {
-            PiSyncPins();IrqSpinLockRelease(&g_futexLock,flags);return completion;
+            PiSyncPins();IrqSpinLockRelease(&g_futexLock,flags);
+            if(completion==-EFAULT)unlock.stage="owner-exit";
+            return completion;
         }
         // Spurious wakeups never report ownership. The existing node remains
         // linked across timer-hint rearming, closing the lost-wakeup interval.
@@ -278,14 +317,19 @@ static void PiFutexOwnerExit(Process* target)
             if(wake)WakeProcess(waiter);
             ProcessUnref(waiter);continue;
         }
-        bool readable=space && RobustEnsurePage(actor,space,user.address,3);
         bool wake=false;
         {
             MappingTransaction mapping(actor,space);
-            readable=readable && mapping.LockFaultRange(user.address);
-            auto* word=readable?PiMappedWord(space,user.address):nullptr;
+            uint32_t* word=nullptr;
+            const char* stage=nullptr;
+            const int prepare=PiLockUserWord(actor,space,user.address,mapping,word,stage);
+            if(prepare==-EAGAIN) {
+                AddressSpaceUnref(space);
+                ProcessUnref(waiter);
+                continue;
+            }
             uint64_t domain=0,offset=0;
-            readable=word && !FutexMappedKey(waiter,user.address,user.operation,
+            const bool readable=word && !FutexMappedKey(waiter,user.address,user.operation,
                 MappingRangeFind(space->ranges,user.address),domain,offset) && key==PiKey{domain,offset};
             const auto flags=IrqSpinLockAcquire(&g_futexLock);
             const auto* next=PiNextLive(key,PiId(target));

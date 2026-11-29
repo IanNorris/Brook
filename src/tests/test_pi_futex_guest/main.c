@@ -11,6 +11,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/syscall.h>
+#include <sys/mman.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -356,10 +357,72 @@ static int namespace_cases(void)
     return !WIFEXITED(status) || WEXITSTATUS(status) != 0;
 }
 
-int main(void)
+static atomic_int cow_waiter_result;
+
+static void *cow_waiter(void *address)
 {
-    int failed = run_cases("initial");
-    failed |= namespace_cases();
+    uint32_t *word = address;
+    const long result = futex_call(word, FUTEX_LOCK_PI, 0, 0, NULL, 0);
+    atomic_store(&cow_waiter_result, result ? errno : 0);
+    if (!result) CHECK(futex_call(word, FUTEX_UNLOCK_PI, 0, 0, NULL, 0));
+    return NULL;
+}
+
+static int fork_after_pi_prefault(void)
+{
+    case_name = "fork-after-pi-prefault";
+    alarm(20);
+    const long control = 0xB30; // BROOK_MAPPING_TEST_HOOKS only
+    uint32_t *word = mmap(NULL, 4096, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS, -1, 0);
+    REQUIRE(word != MAP_FAILED);
+    *word = 0;
+    CHECK(futex_call(word, FUTEX_LOCK_PI, 0, 0, NULL, 0));
+    const uint32_t child_word = *word;
+    CHECK(syscall(control, 0L, word, 4096L, 5L, 1L, 0L));
+    atomic_store(&cow_waiter_result, -1);
+    pthread_t waiter;
+    CHECK(pthread_create(&waiter, NULL, cow_waiter, word));
+    long phase;
+    do {
+        phase = syscall(control, 1L, 0L, 0L, 0L, 0L, 0L);
+        REQUIRE(phase >= 0);
+        if (!(phase & (1 << 16))) sched_yield();
+    } while (!(phase & (1 << 16)));
+
+    int gate[2];
+    CHECK(pipe(gate));
+    const pid_t child = fork();
+    REQUIRE(child >= 0);
+    if (!child) {
+        close(gate[1]);
+        char byte;
+        _exit(read(gate[0], &byte, 1) == 1 && *word == child_word ? 0 : 1);
+    }
+    close(gate[0]);
+    CHECK(syscall(control, 2L, 0L, 0L, 0L, 0L, 0L));
+    while (atomic_load(&cow_waiter_result) < 0 &&
+           !(__atomic_load_n(word, __ATOMIC_ACQUIRE) & FUTEX_WAITERS))
+        sched_yield();
+    CHECK(futex_call(word, FUTEX_UNLOCK_PI, 0, 0, NULL, 0));
+    CHECK(pthread_join(waiter, NULL));
+    REQUIRE(write(gate[1], "x", 1) == 1);
+    close(gate[1]);
+    int status;
+    REQUIRE(waitpid(child, &status, 0) == child);
+    const int error = atomic_load(&cow_waiter_result);
+    fprintf(stderr, "PI_STRESS_COW waiter_errno=%d child_unchanged=%d\n", error, status == 0);
+    return error || status || *word != 0;
+}
+
+int main(int argc, char **argv)
+{
+    int failed;
+    if (argc == 2 && !strcmp(argv[1], "--mapping-cow")) {
+        failed = fork_after_pi_prefault();
+    } else {
+        failed = run_cases("initial");
+        failed |= namespace_cases();
+    }
     fprintf(stderr, "PI_STRESS_END result=%s\n", failed ? "fail" : "pass");
     return failed;
 }
