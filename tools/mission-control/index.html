@@ -23,6 +23,8 @@
   * { box-sizing: border-box; }
   html { -webkit-text-size-adjust: 100%; }
   body { margin: 0; background: var(--bg); color: var(--fg); font: 15px/1.45 var(--sans); }
+  .page { display: flex; align-items: flex-start; }
+  .page > .shell { flex: 1 1 0; min-width: 0; }
   .shell { display: grid; grid-template-columns: 320px minmax(0, 1fr); gap: 24px; align-items: start; padding: 20px 20px 48px; max-width: 2200px; margin: 0 auto; }
   .mc { display: grid; gap: 24px; min-width: 0; }
   .side { position: sticky; top: 12px; max-height: calc(100vh - 24px); overflow-y: auto; display: grid; gap: 18px; align-content: start;
@@ -143,17 +145,23 @@
     font-size: 11.5px; font-weight: 600; line-height: 18px; text-align: center; margin-left: 4px; }
   .badge[hidden] { display: none; }
   button.small:focus-visible, .chat button:focus-visible, .chat textarea:focus-visible, .chat input:focus-visible { outline: 2px solid var(--bar); outline-offset: 2px; }
-  .chat { position: fixed; z-index: 8; right: 16px; bottom: 16px; width: min(440px, calc(100vw - 32px)); height: min(620px, calc(100vh - 32px));
-    display: grid; grid-template-rows: auto auto auto 1fr auto; background: var(--panel); border: 1px solid var(--muted); border-radius: var(--radius);
-    box-shadow: 0 6px 28px rgba(0,0,0,.28); overflow: hidden; }
+  /* Docked right panel: a flex column, so only .msgs scrolls and the composer stays at the bottom. */
+  .chat { position: sticky; top: 0; align-self: flex-start; flex: 0 0 clamp(380px, 24vw, 440px); width: clamp(380px, 24vw, 440px);
+    height: 100vh; height: 100dvh; display: flex; flex-direction: column; background: var(--panel); border-left: 1px solid var(--line); overflow: hidden; }
+  .chat > * { flex: none; }
+  .msgs-wrap { position: relative; flex: 1 1 0; min-height: 0; display: flex; }
+  .newpill { position: absolute; left: 50%; bottom: 8px; transform: translateX(-50%); border-radius: 999px; box-shadow: 0 2px 10px rgba(0,0,0,.3);
+    background: var(--bar); color: var(--bg); border: 0; font: inherit; font-size: 12.5px; font-weight: 600; padding: 4px 14px; cursor: pointer; }
+  .newpill[hidden] { display: none; }
+  .newpill:focus-visible { outline: 2px solid var(--fg); outline-offset: 2px; }
   .chat[hidden] { display: none; }
   .chat-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; padding: 6px 10px; border-bottom: 1px solid var(--line); }
   .chat-head h2 { margin: 0; font-size: 15px; }
   .chat-head .btns { display: flex; gap: 6px; align-items: center; }
-  .threads { display: flex; gap: 6px; flex-wrap: wrap; padding: 5px 10px; border-bottom: 1px solid var(--line); max-height: 64px; overflow-y: auto; }
+  .threads { display: flex; gap: 6px; flex-wrap: wrap; padding: 5px 10px; border-bottom: 1px solid var(--line); }
   .threads button { font: inherit; font-size: 12.5px; border: 1px solid var(--line); background: var(--bg); color: var(--fg); border-radius: 999px; padding: 2px 10px; cursor: pointer; }
   .threads button[aria-pressed="true"] { background: var(--panel); border-color: var(--muted); font-weight: 600; }
-  .msgs { overflow-y: auto; padding: 8px 10px; display: grid; gap: 6px; align-content: start; min-height: 0; }
+  .msgs { flex: 1 1 auto; min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding: 8px 10px; display: grid; gap: 6px; align-content: start; }
   .msg { display: grid; gap: 1px; max-width: 92%; justify-self: start; border: 1px solid var(--line); border-radius: 10px; padding: 6px 10px; background: var(--bg); }
   .msg.mine { justify-self: end; border-color: var(--bar); }
   .msg .meta { font-size: 12px; color: var(--muted); }
@@ -173,10 +181,8 @@
   .pairbox .err { color: var(--bad); font-size: 12.5px; }
   .pairbox .err:empty { display: none; }
   .agent-msg { margin-left: 8px; font-weight: 400; }
-  @media (min-width: 901px) {
-    .chat { top: 0; right: 0; bottom: 0; left: auto; width: 420px; height: auto; border-radius: 0; border-width: 0 0 0 1px; }
-  }
   @media (max-width: 900px) {
+    .chat { position: fixed; z-index: 8; top: 0; right: 0; bottom: 0; left: auto; width: min(420px, 100vw); height: auto; box-shadow: 0 6px 28px rgba(0,0,0,.35); }
     .shell { grid-template-columns: minmax(0, 1fr); gap: 16px; padding: 16px 12px 40px; }
     .side { position: static; max-height: none; overflow: visible; padding: 0; }
     .side-toggle { display: flex; }
@@ -185,7 +191,7 @@
   }
   @media (min-width: 901px) { .side-body { display: grid; gap: 18px; } }
   @media (max-width: 600px) {
-    .chat { inset: auto 0 0 0; width: auto; height: min(78vh, 640px); border-radius: var(--radius) var(--radius) 0 0; }
+    .chat { inset: auto 0 0 0; width: auto; height: min(78vh, 640px); height: min(78dvh, 640px); border: 1px solid var(--muted); border-radius: var(--radius) var(--radius) 0 0; }
   }
   @media (prefers-reduced-motion: reduce) { .chat { transition: none; } }
   /* Phone: table rows become small stacked cards. */
@@ -210,6 +216,7 @@
 </style>
 </head>
 <body>
+<div class="page">
 <div class="shell">
 <aside class="side" id="side" aria-label="Machines and work queue">
   <button type="button" class="small side-toggle" id="side-toggle" aria-expanded="false" aria-controls="side-body"><span>Machines and work queue</span><span aria-hidden="true" id="side-caret">+</span></button>
@@ -258,11 +265,6 @@
     </section>
   </div>
 
-  <section id="attention" class="attn" hidden>
-    <h2>Waiting on Ian</h2>
-    <ul id="attn"></ul>
-  </section>
-
   <section>
     <h2>Agents</h2>
     <div class="tbl-wrap">
@@ -293,14 +295,16 @@
     <div class="btns"><span class="muted k" id="chat-who"></span><button type="button" class="small" id="chat-close">Close</button></div>
   </div>
   <div class="threads" id="threads" role="group" aria-label="Choose who to message"></div>
-  <div class="msgs" id="msgs" aria-live="polite"></div>
+  <div class="msgs-wrap"><div class="msgs" id="msgs" aria-live="polite" tabindex="0" aria-label="Messages"></div>
+    <button type="button" class="newpill" id="newpill" hidden>New messages \u2193</button></div>
   <div id="chat-foot">
     <form class="compose" id="compose">
-      <textarea id="compose-text" rows="1" maxlength="4000" placeholder="Message (Enter to send, Shift+Enter for a new line)" aria-label="Message"></textarea>
+      <textarea id="compose-text" rows="1" maxlength="4000" placeholder="Message (Enter sends, Shift+Enter: new line)" aria-label="Message"></textarea>
       <button type="submit" class="small" id="send">Send</button>
     </form>
   </div>
 </section>
+</div>
 
 <div class="lb" id="lb" role="dialog" aria-modal="true" aria-label="Screenshot viewer" hidden>
   <div class="lb-img"><img id="lb-img" alt=""></div>
@@ -433,14 +437,6 @@
             ...rows('tasks').filter((r) => r.status === 'needs-ian').map((r) => ['tasks:' + r.id, r.title || r.id, r.note || ''])];
   }
 
-  function drawAttn() {
-    const items = attnItems();
-    $('attention').hidden = !items.length;
-    $('attn').replaceChildren(...items.map(([, n, d]) => {
-      const li = el('li'); li.append(el('b', null, n)); if (d) li.append(' — ' + d); return li;
-    }));
-  }
-
   function drawMachines() {
     const ms = rows('machines').sort((a, b) => String(a.name || a.id).localeCompare(String(b.name || b.id)));
     if (!ms.length) { $('machines').replaceChildren(el('div', 'muted', 'No machines have reported yet.')); return; }
@@ -532,7 +528,7 @@
   function draw(c) {
     if (!state) return;
     (c ? DRAW[c] : Object.values(DRAW).flat()).forEach((f) => f());
-    drawLede(); drawAttn(); checkNotify(); drawSummon(); checkChime();
+    drawLede(); checkNotify(); drawSummon(); checkChime();
     lastChanged = null;
   }
 
@@ -758,7 +754,7 @@
 
   // ---- Chat (this page is only served to a paired browser; its HttpOnly cookie authenticates every request)
   const csrf = (extra) => Object.assign({ 'X-MC-CSRF': '1' }, extra || {});  // required with the cookie on every write
-  let deviceName = '', chatOpenFlag = false, curThread = 'coordinator', markTimer = null;
+  let forceBottom = false, deviceName = '', chatOpenFlag = false, curThread = 'coordinator', markTimer = null;
   const msgRows = () => rows('messages').sort((a, b) => String(a.id).localeCompare(String(b.id)));
   const unreadForIan = (m) => m.from !== 'ian' && !(m.readBy || []).includes('ian');
   const threadLabel = (t) => t === 'coordinator' ? 'Coordinator' : t === 'codex' ? 'Codex' : t === 'all' ? 'All' : t === 'ian' ? 'To Ian'
@@ -800,6 +796,7 @@
     const list = msgRows().filter((m) => m.thread === curThread);
     const box = $('msgs');
     const atEnd = box.scrollHeight - box.scrollTop - box.clientHeight < 40;
+    const prevCount = +box.dataset.count || 0, fresh = box.dataset.thread !== curThread;
     if (!list.length) { box.replaceChildren(el('div', 'muted', 'No messages yet.')); }
     else box.replaceChildren(...list.map((m) => {
       const d = el('div', 'msg' + (m.from === 'ian' ? ' mine' : ''));
@@ -808,8 +805,10 @@
       d.append(meta, el('div', 'body', m.text));
       return d;
     }));
-    if (atEnd || box.dataset.thread !== curThread) box.scrollTop = box.scrollHeight;
-    box.dataset.thread = curThread;
+    if (atEnd || fresh || forceBottom) { box.scrollTop = box.scrollHeight; $('newpill').hidden = true; }
+    else if (list.length > prevCount) $('newpill').hidden = false;
+    forceBottom = false;
+    box.dataset.thread = curThread; box.dataset.count = list.length;
     scheduleMarkRead();
   }
   function scheduleMarkRead() {
@@ -834,12 +833,15 @@
   function dropDevice() { location.reload(); }  // no valid cookie: the server answers with the pairing page
   function openChat(t) {
     if (t) curThread = t;
-    chatOpenFlag = true; $('chat').hidden = false; syncPairUi(); drawChat();
+    chatOpenFlag = true; $('chat').hidden = false; $('msgs').dataset.thread = ''; syncPairUi(); drawChat();
     $('compose-text').focus();
   }
-  function closeChat() { chatOpenFlag = false; $('chat').hidden = true; $('chat-open').focus(); }
+  function closeChat() { chatOpenFlag = false; $('newpill').hidden = true; $('chat').hidden = true; $('chat-open').focus(); }
   $('chat-open').addEventListener('click', () => (chatOpenFlag ? closeChat() : openChat()));
   $('chat-close').addEventListener('click', closeChat);
+  const toBottom = () => { const b = $('msgs'); b.scrollTop = b.scrollHeight; $('newpill').hidden = true; };
+  $('newpill').addEventListener('click', () => { toBottom(); $('compose-text').focus(); });
+  $('msgs').addEventListener('scroll', () => { const b = $('msgs'); if (b.scrollHeight - b.scrollTop - b.clientHeight < 40) $('newpill').hidden = true; });
   $('chat').addEventListener('keydown', (e) => { if (e.key === 'Escape') closeChat(); });
   $('compose').addEventListener('submit', async (e) => {
     e.preventDefault();
@@ -850,7 +852,7 @@
       const r = await fetch('/api/messages', { method: 'POST', headers: csrf({ 'Content-Type': 'application/json' }), body: JSON.stringify({ thread: curThread, text }) });
       if (r.status === 401) { dropDevice(); throw new Error('This browser is no longer paired.'); }
       if (!r.ok) throw new Error('HTTP ' + r.status);
-      ta.value = '';
+      ta.value = ''; forceBottom = true;
       const j = await r.json();
       if (state && j && j.row) { state.messages[j.id] = j.row; drawChat(); }  // the WebSocket echo is idempotent
     } catch (err) { $('send').textContent = 'Retry'; setTimeout(() => { $('send').textContent = 'Send'; }, 3000); }
