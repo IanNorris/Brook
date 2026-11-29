@@ -315,20 +315,34 @@ __attribute__((unused)) static uint32_t pixel_straight(uint32_t px) {
 }
 /* 2 means the OS invalidated an earlier tagged snapshot, 1 means this
  * provider is using an older kernel/no tagged channel, 0 means retry later. */
+/* A renderer capture may be copying this VFB. Give it up to this long to
+ * finish before rewriting the pixels; after that the write is forced and the
+ * kernel fails that capture instead of handing out a mixed frame. */
+#define BROOK_SOURCE_WRITE_WAIT_US 30000u
+#define BROOK_SOURCE_WRITE_POLL_US 250u
 static int surface_begin_source_write(struct brook_surface *root,uint64_t *incarnation){
     if(incarnation)*incarnation=0;
 #ifdef BROOK_WAYLAND_SOURCE_COMMIT_TAG
     const char *channel=getenv("BROOK_WAYLAND_GPU_SOCKET");
-    if(channel && *channel){
-        BrookWindowState state={0};
-        if(syscall(BROOK_SYS_WM_WINDOW_STATE,(long)root->wm_id,0L,(long)&state,(long)sizeof(state),0L,0L))return 0;
+    const int tagged=channel && *channel;
+    BrookWindowState state={0};
+    /* An untagged publication needs only the capture exclusion, not the identity proof. */
+    if(tagged && syscall(BROOK_SYS_WM_WINDOW_STATE,(long)root->wm_id,0L,(long)&state,(long)sizeof(state),0L,0L))return 0;
+    for(unsigned waited=0;;waited+=BROOK_SOURCE_WRITE_POLL_US){
+        const long force=waited>=BROOK_SOURCE_WRITE_WAIT_US?BROOK_WM_SOURCE_WRITE_FORCE:0;
         errno=0;
-        if(!syscall(BROOK_SYS_WM_BEGIN_SOURCE_WRITE,(long)root->wm_id,(long)state.incarnation,0L,0L,0L,0L)){
+        if(!syscall(BROOK_SYS_WM_BEGIN_SOURCE_WRITE,(long)root->wm_id,(long)state.incarnation,
+                    force|(tagged?0:BROOK_WM_SOURCE_WRITE_CURRENT),0L,0L,0L)){
+            if(waited)++g_source_write_waits;
+            if(force)++g_source_write_forced;
+            if(!tagged)return 1;
             if(incarnation)*incarnation=state.incarnation;
             return 2;
         }
-        if(errno!=ENOSYS)return 0;
+        if(errno!=EAGAIN || force)break;
+        usleep(BROOK_SOURCE_WRITE_POLL_US);
     }
+    if(tagged && errno!=ENOSYS)return 0;
 #else
     (void)root;
 #endif

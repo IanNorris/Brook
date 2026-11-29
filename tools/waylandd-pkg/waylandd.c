@@ -783,6 +783,8 @@ static void nv_layer_forget(struct brook_surface *s);
 struct brook_buffer;struct brook_dmabuf_buffer;
 static int nv_layer_candidate(const struct brook_surface *s,const struct brook_dmabuf_buffer *db);
 static struct brook_image *nv_layer_image(struct brook_buffer *buffer,int *uncertain);
+/* VFB rewrites that waited for a renderer capture, and those forced after the wait (status file). */
+static unsigned long long g_source_write_waits, g_source_write_forced;
 #include "surface-scene.h"
 static struct brook_image *intel_dmabuf_snapshot(const struct brook_dmabuf_buffer *db,int *uncertain);
 static struct brook_image *intel_dmabuf_defer(struct brook_buffer *buffer);
@@ -5762,7 +5764,8 @@ static void waylandd_status_write(const char *display){
                 image->offer_state, image->producer_fence >= 0, image->group_refs,
                 image->source ? image->source->uses : 0, image->refs, image->offer_identity.window);
     }
-    fprintf(f, "]},\"nv_layer\":{\"sets\":%llu,\"materialized\":%llu,\"detaches\":%llu,\"failed\":%llu,\"snapshots\":%llu,\"imported\":%llu},",
+    fprintf(f, "]},\"source_write\":{\"waited\":%llu,\"forced\":%llu", g_source_write_waits, g_source_write_forced);
+    fprintf(f, "},\"nv_layer\":{\"sets\":%llu,\"materialized\":%llu,\"detaches\":%llu,\"failed\":%llu,\"snapshots\":%llu,\"imported\":%llu},",
             (unsigned long long)g_nv_layer_sets,(unsigned long long)g_nv_layer_materialized,(unsigned long long)g_nv_layer_detaches,
             (unsigned long long)g_nv_layer_failed,(unsigned long long)g_nv_snapshots,(unsigned long long)g_nv_imported);
     fprintf(f, "\"readback_bytes\":%llu,\"paths\":{",g_layer_readback_bytes);

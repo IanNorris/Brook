@@ -104,6 +104,8 @@ static long test_syscall(long number, ...)
     if(number==BROOK_SYS_GPU_BUFFER_TRY_CPU_READ){va_end(args);if(try_error){errno=try_error;return -1;}return 0;}
     if(number==BROOK_SYS_WM_SIGNAL_DIRTY || number==BROOK_SYS_WM_DESTROY_WINDOW){va_end(args);return 0;}
     if (number==0xB06) { va_end(args);return open("/dev/null",O_RDWR); }
+    /* Untagged builds bracket VFB rewrites too; this kernel model predates the call. */
+    if(number==BROOK_SYS_WM_BEGIN_SOURCE_WRITE){va_end(args);errno=ENOSYS;return -1;}
     assert(number==0xB07);(void)va_arg(args,long);long op=va_arg(args,long);va_end(args);
     if (op!=SCENE_CTL_CAPTURE_DMABUF) return 0;
     ++calls;errno=result_errno;return result;
