@@ -1975,7 +1975,7 @@ static void CursorPrepareFrame(bool busy, uint64_t now, uint32_t locatorPhase=0)
     if (busy && (builtin || CursorPixelsHaveAlpha(g_cursorFrame.pixels,g_cursorFrame.width,g_cursorFrame.height)))
         PaintCursorBusy(g_cursorFrame,side,now,WmCurrentPalette().borderActive);
     if (locatorPhase && CursorPixelsHaveAlpha(g_cursorFrame.pixels,g_cursorFrame.width,g_cursorFrame.height))
-        AddCursorLocator(g_cursorFrame,locatorPhase,WmCurrentPalette().borderActive);
+        AddCursorLocator(g_cursorFrame,locatorPhase,side);
     SpinLockRelease(&g_cursorSourceLock);
 }
 static int32_t  g_cursorSaveW = 0;

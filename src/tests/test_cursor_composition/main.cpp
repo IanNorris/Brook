@@ -30,9 +30,10 @@ int main()
     FillCursorArtwork(CursorShape::Arrow,128,bounds.cursor);
     PaintCursorBusy(bounds.cursor,128,700,0xff00ddaa);
     CHECK(!PackHardwareCursor(bounds.cursor,packed));
-    AddCursorLocator(bounds.cursor,1,0x123456);
+    AddCursorLocator(bounds.cursor,1,128);
     CHECK(bounds.cursor.width==128 && bounds.cursor.height==128);
-    CHECK((bounds.cursor.pixels[bounds.cursor.hotY*CursorCapacity+bounds.cursor.hotX+12]&0xffffff)==0x123456);
+    CHECK(bounds.cursor.pixels[bounds.cursor.hotY*CursorCapacity+bounds.cursor.hotX+46]==0xffffffff);
+    CHECK(bounds.cursor.pixels[bounds.cursor.hotY*CursorCapacity+bounds.cursor.hotX+51]==0xff000000);
     CHECK(bounds.before==0x12345678 && bounds.after==0x87654321);
 
     // Ownership: a window's cursor shows only over that window, the arrow

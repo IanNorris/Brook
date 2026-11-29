@@ -31,7 +31,8 @@ inline bool PackHardwareCursor(const CursorImage& image, HardwareCursorImage& pa
 
 struct CursorLocator {
     static constexpr uint64_t IdleMs = 10000;
-    static constexpr uint32_t DurationMs = 460;
+    static constexpr uint32_t PulseMs = 350;
+    static constexpr uint32_t DurationMs = 2 * PulseMs;
     uint64_t lastMotion=0, start=0;
     int32_t x=0, y=0;
     bool tracking=false;
@@ -53,13 +54,22 @@ struct CursorLocator {
 };
 
 // Compose an expanding ring below the current image without moving its tip.
-inline void AddCursorLocator(CursorImage& frame, uint32_t phase, uint32_t accent)
+inline void AddCursorLocator(CursorImage& frame, uint32_t phase, uint32_t side)
 {
     if (!phase || phase>CursorLocator::DurationMs || frame.hotX<0 || frame.hotY<0 ||
         static_cast<uint32_t>(frame.hotX)>=frame.width || static_cast<uint32_t>(frame.hotY)>=frame.height)
         return;
-    const int32_t radius=12+static_cast<int32_t>(24*phase/CursorLocator::DurationMs);
-    const int32_t pad=radius+2;
+    const uint32_t elapsed = (phase - 1) % CursorLocator::PulseMs;
+    const int32_t halfWidth = side >= 48 ? 5 : 4;
+    const int32_t limit = (CursorCapacity - 1) / 2 - halfWidth;
+    const int32_t desiredStart = 25 + static_cast<int32_t>(side / 4);
+    const int32_t start = desiredStart < limit - 12 ? desiredStart : limit - 12;
+    const int32_t radius = start + (limit - start) * static_cast<int32_t>(elapsed) / CursorLocator::PulseMs;
+    const int32_t pad = radius + halfWidth;
+    const int32_t outer = pad * pad;
+    const int32_t inner = (radius - halfWidth) * (radius - halfWidth);
+    const int32_t whiteInner = (radius - halfWidth + 2) * (radius - halfWidth + 2);
+    const int32_t whiteOuter = (radius + halfWidth - 2) * (radius + halfWidth - 2);
     const uint32_t priorWidth=frame.width,priorHeight=frame.height;
     const auto shift=[&](int32_t hotspot,uint32_t extent) {
         const int32_t room=static_cast<int32_t>(CursorCapacity-extent);
@@ -74,7 +84,7 @@ inline void AddCursorLocator(CursorImage& frame, uint32_t phase, uint32_t accent
         return unionWidth<CursorCapacity?unionWidth:CursorCapacity;
     };
     const uint32_t width=extent(hotX,priorWidth+shiftX),height=extent(hotY,priorHeight+shiftY);
-    const uint32_t alpha=220u*(CursorLocator::DurationMs+1u-phase)/CursorLocator::DurationMs;
+    const uint32_t alpha = 255u - (elapsed > 210 ? 255u * (elapsed - 210) / 140u : 0u);
     for (int32_t y=static_cast<int32_t>(height)-1; y>=0; --y)
         for (int32_t x=static_cast<int32_t>(width)-1; x>=0; --x) {
             const int32_t sx=x-shiftX,sy=y-shiftY;
@@ -83,8 +93,8 @@ inline void AddCursorLocator(CursorImage& frame, uint32_t phase, uint32_t accent
                 pixel=frame.pixels[sy*CursorCapacity+sx];
             if (!(pixel>>24)) {
                 const int32_t dx=x-hotX,dy=y-hotY,distance=dx*dx+dy*dy;
-                if (distance>=(radius-1)*(radius-1) && distance<=(radius+1)*(radius+1))
-                    pixel=(alpha<<24)|(accent&0xffffffu);
+                if (distance >= inner && distance <= outer)
+                    pixel = (alpha << 24) | (distance >= whiteInner && distance <= whiteOuter ? 0xffffffu : 0u);
             }
             frame.pixels[y*CursorCapacity+x]=pixel;
         }

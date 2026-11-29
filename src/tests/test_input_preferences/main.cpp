@@ -54,13 +54,21 @@ int main()
     assert(locator.Phase(true,1,0,20008)==0);
     assert(locator.Phase(true,2,0,20009)==1);
     assert(locator.Phase(true,2,0,20019)==11);
-    assert(locator.Phase(true,2,0,20469)==0);
+    assert(locator.Phase(true,2,0,20359)==CursorLocator::PulseMs+1);
+    assert(locator.Phase(true,2,0,20709)==0);
     assert(locator.Phase(false,2,0,40000)==0);
     assert(locator.Phase(true,3,0,40001)==0);
     CursorImage located;
     located.pixels[0]=0xffffffff;
-    AddCursorLocator(located,1,0x123456);
-    assert(located.hotX==14 && located.hotY==14);
+    AddCursorLocator(located,1,24);
+    assert(located.hotX==35 && located.hotY==35);
     assert(located.pixels[located.hotY*CursorCapacity+located.hotX]==0xffffffff);
-    assert((located.pixels[located.hotY*CursorCapacity+located.hotX-12]&0xffffff)==0x123456);
+    assert(located.pixels[located.hotY*CursorCapacity+located.hotX-31]==0xffffffff);
+    assert(located.pixels[located.hotY*CursorCapacity+located.hotX-35]==0xff000000);
+    CursorImage hidpi;
+    hidpi.pixels[0]=0xff123456;
+    AddCursorLocator(hidpi,CursorLocator::PulseMs+1,48);
+    assert(hidpi.hotX==42 && hidpi.hotY==42);
+    assert(hidpi.pixels[hidpi.hotY*CursorCapacity+hidpi.hotX]==0xff123456);
+    assert(hidpi.pixels[hidpi.hotY*CursorCapacity+hidpi.hotX-37]==0xffffffff);
 }
