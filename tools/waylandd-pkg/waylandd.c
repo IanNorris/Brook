@@ -393,10 +393,15 @@ static void buffer_drop(struct brook_buffer *buffer) {
     free(buffer);
 }
 static void buffer_begin_use(struct brook_buffer *buffer) { ++buffer->uses; }
+/* Events sent to each client, for the status file: a client asleep on its socket either
+ * has them queued (lost wakeup, client-side race) or was never sent them. */
+enum { CLIENT_SENT_RELEASE, CLIENT_SENT_FRAME_DONE, CLIENT_COMMIT, CLIENT_SENT_KINDS };
+static void client_count(struct wl_client *client, int kind);
 static void buffer_release(struct brook_buffer *buffer) {
     if (!buffer || !buffer->uses) return;
     if (!--buffer->uses && !buffer->uncertain && buffer->resource) {
         wl_buffer_send_release(buffer->resource);
+        client_count(wl_resource_get_client(buffer->resource), CLIENT_SENT_RELEASE);
         if (g_buffer_trace.pid && buffer->trace_epoch == g_buffer_trace.epoch && buffer->trace_cycle)
             buffer_trace_record(BUFFER_RELEASE, buffer->trace_serial, 0, buffer->trace_cycle, 0, 0, NULL);
     }
@@ -605,6 +610,7 @@ struct client_latency {
     pid_t pid;
     uint64_t connection;
     struct client_latency_data data;
+    uint64_t counts[CLIENT_SENT_KINDS];   /* since the client connected; never reset */
 };
 
 static struct wl_list g_latency_clients = {&g_latency_clients, &g_latency_clients};
@@ -634,6 +640,11 @@ static struct client_latency *latency_client(struct wl_client *client) {
     wl_client_add_destroy_listener(client, &stats->destroy);
     wl_list_insert(g_latency_clients.prev, &stats->link);
     return stats;
+}
+
+static void client_count(struct wl_client *client, int kind) {
+    struct client_latency *stats = client ? latency_client(client) : NULL;
+    if (stats) ++stats->counts[kind];
 }
 
 static struct brook_surface *latency_toplevel(struct brook_surface *s) {
@@ -1025,6 +1036,7 @@ static void surface_send_frame_callbacks_upto(struct brook_surface *surface, uin
         latency_frame_done(surface, callback, now, presented);
         callback->done = 1;
         wl_callback_send_done(callback->resource, now);
+        client_count(wl_resource_get_client(callback->resource), CLIENT_SENT_FRAME_DONE);
         wl_resource_destroy(callback->resource);
     }
 }
@@ -1333,6 +1345,7 @@ static int toplevel_send_state(struct brook_surface *s,int32_t width,int32_t hei
 static void surface_commit(struct wl_client *c,struct wl_resource *r) {
     struct brook_surface *s=wl_resource_get_user_data(r);
     latency_commit(s, c);
+    client_count(c, CLIENT_COMMIT);
     if(s->opaque_pending){
         s->opaque_set=s->pending_opaque_set;s->opaque_x=s->pending_opaque_x;s->opaque_y=s->pending_opaque_y;
         s->opaque_w=s->pending_opaque_w;s->opaque_h=s->pending_opaque_h;s->opaque_pending=0;
@@ -5749,8 +5762,12 @@ static void latency_stats_json(FILE *f) {
     int first = 1;
     struct client_latency *client;
     wl_list_for_each(client, &g_latency_clients, link) {
-        fprintf(f, "%s{\"pid\":%d,\"connection\":%llu,\"commit_to_callback_done\":",
-                first ? "" : ",", (int)client->pid, (unsigned long long)client->connection);
+        fprintf(f, "%s{\"pid\":%d,\"connection\":%llu,\"sent\":{\"buffer_release\":%llu,\"frame_done\":%llu},"
+                   "\"commits\":%llu,\"commit_to_callback_done\":",
+                first ? "" : ",", (int)client->pid, (unsigned long long)client->connection,
+                (unsigned long long)client->counts[CLIENT_SENT_RELEASE],
+                (unsigned long long)client->counts[CLIENT_SENT_FRAME_DONE],
+                (unsigned long long)client->counts[CLIENT_COMMIT]);
         first = 0;
         latency_frame_json(f, &client->data.commit_to_done);
         fputs(",\"callback_done_to_next_commit\":", f);
