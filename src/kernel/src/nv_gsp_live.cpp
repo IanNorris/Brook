@@ -25,6 +25,7 @@
 // retried in the same boot. The direct nv-disp path and the GOP are not
 // touched: only GSP/SEC2 falcon registers are written.
 #include "nv_gsp_live.h"
+#include "nv_dp_rm.h"
 #include "nv_gsp/nv_gsp_p3.h"
 #include "nv_gsp/nv_gsp_rm.h"
 #include "nv_gsp/nv_gsp_bar1.h"
@@ -1377,8 +1378,18 @@ struct NoWait { bool operator()() { return false; } };
 constexpr uint32_t kEvPend = 16, kEvPendBytes = 1536;   // NOCAT records are 1244 B
 alignas(8) uint8_t g_evPend[kEvPend][kEvPendBytes];
 uint32_t g_evPendLen[kEvPend], g_evPendN = 0;
+constexpr uint32_t kDpDisplayObject = 0x00730000;
+constexpr uint32_t kDpHpdObject = 0x007e0000, kDpIrqObject = 0x007e0001;
+bool g_dpDisplayAllocated = false, g_dpHpdSubscribed = false, g_dpIrqSubscribed = false;
+uint32_t g_dpEventMask = 0;
+
 void RuntimeEvent(const uint8_t* m, uint32_t len) {   // nv-aux lock held
     const uint32_t fn = Get32(m + offsetof(rm570::rpc_message_header_v, function));
+    if (fn == rm570::NV_VGPU_MSG_EVENT_POST_EVENT && len >= kRpcHdr) {
+        g_dpEventMask |= nvdisp::DpRmEventMask(m + kRpcHdr, len - kRpcHdr, g_static.h_internal_client,
+                                            g_dpHpdSubscribed ? kDpHpdObject : 0,
+                                            g_dpIrqSubscribed ? kDpIrqObject : 0);
+    }
     if (fn == rm570::NV_VGPU_MSG_EVENT_GSP_RUN_CPU_SEQUENCER && g_rm && len > kRpcHdr) {
         // GSP-RM asks the CPU to run a register sequence (nouveau r535_gsp_msg_run_cpu_sequencer)
         const ChipOps* c = ChipForBoot0(g_bus.rd32(0));
@@ -3255,6 +3266,89 @@ bool NvGspHandle(const char* command) {
     } else DebugChannelSend("{\"nv_gsp\":\"error\",\"msg\":\"Expected status|p3|p4 [keep-display]|fini|static [off]|bar1 map [2m]|unmap|status|p5|log|trace [from]\"}\n");
     __atomic_store_n(&g_busy, 0u, __ATOMIC_RELEASE);
     return true;
+}
+
+namespace {
+template <typename F> bool DpWithRmLocked(F cb)
+{
+    if (!g_rmRunning || !g_rm || !g_staticValid || g_finiDone) return false;
+    const ChipOps* c = ChipForBoot0(g_bus.rd32(0));
+    if (!c) return false;
+    // The display and CE share nv-aux. Bound the entire operation.
+    g_rm->wait_deadline_us = NowUs() + 75000;
+    RmWait wait;
+    GspDoorbell<Bar0Bus, RmSync> bell{g_bus, *c, g_rmSync};
+    alignas(8) static uint8_t scratch[kRmApiBuf];
+    LiveRmApi api(g_rm->ch, g_rm->rx, g_rm->rxcap, wait, bell, scratch);
+    return cb(api);
+}
+}
+
+bool NvGspDpSubscribeLocked()
+{
+    return DpWithRmLocked([](LiveRmApi& api) {
+        const auto client = g_static.h_internal_client;
+        const auto subdevice = g_static.h_internal_subdevice;
+        auto subscribe = [&](uint32_t handle, uint32_t index) {
+            constexpr uint32_t callbackEx = 0x007e;
+            struct EventAlloc {
+                uint32_t client, source, cls, index;
+                uint64_t callback;
+            } params{client, 0, callbackEx, 0x04000000u | index, 0};
+            if (!api.Alloc(client, subdevice, handle, callbackEx, &params, sizeof(params))) return false;
+            struct Notification {
+                uint32_t event, action;
+                uint32_t state, info32, info16;
+            } notify{index, 2, 0, 0, 0};
+            if (api.Control(client, subdevice, 0x20800301, &notify, sizeof(notify))) return true;
+            api.Free(client, subdevice, handle);
+            return false;
+        };
+        g_dpHpdSubscribed = subscribe(kDpHpdObject, nvdisp::kRmHotplugNotify);
+        g_dpIrqSubscribed = subscribe(kDpIrqObject, nvdisp::kRmDpIrqNotify);
+        return g_dpHpdSubscribed && g_dpIrqSubscribed;
+    });
+}
+
+uint32_t NvGspDpTakeEventsLocked()
+{
+    const uint32_t mask = g_dpEventMask;
+    g_dpEventMask = 0;
+    return mask;
+}
+
+bool NvGspDpRetrainLocked(unsigned head, unsigned sor, unsigned link,
+                          unsigned rate, unsigned lanes, uint8_t cap2, uint8_t cap3,
+                          uint32_t& retryMs, const char*& stage)
+{
+    retryMs = 0;
+    stage = "invalid link";
+    if (!nvdisp::DpLinkConfigValid(rate, lanes)) return false;
+    stage = "RM unavailable";
+    return DpWithRmLocked([&](LiveRmApi& api) {
+        using namespace nvdisp;
+        const auto client = g_static.h_internal_client;
+        if (!g_dpDisplayAllocated) {
+            stage = "display allocation";
+            g_dpDisplayAllocated = api.Alloc(client, g_static.h_internal_device, kDpDisplayObject,
+                                              kRmDisplayCommonClass, nullptr, 0);
+            if (!g_dpDisplayAllocated) return false;
+        }
+        stage = "active display";
+        DpRmActive active{0, head, 0, 0};
+        if (!api.Control(client, kDpDisplayObject, kRmGetActive, &active, sizeof(active)) ||
+            !active.displayId || (active.displayId & (active.displayId - 1))) return false;
+        DpRmOutput out{};
+        out.displayId = active.displayId;
+        stage = "SOR validation";
+        if (!api.Control(client, kDpDisplayObject, kRmGetOutput, &out, sizeof(out)) ||
+            !DpRmRouteMatches(active, out, sor, link)) return false;
+        auto train = DpRmTrainSink(active.displayId, rate, lanes, cap2, cap3);
+        stage = "link training";
+        const bool ok = api.Control(client, kDpDisplayObject, kRmDpCtrl, &train, sizeof(train));
+        if (!ok && (api.status == 0x03 || api.status == 0x17)) retryMs = train.retryMs;
+        return ok && !train.error;
+    });
 }
 
 }  // namespace brook

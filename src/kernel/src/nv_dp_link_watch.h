@@ -60,6 +60,57 @@ struct DpLinkWatch {
     }
 };
 
+struct DpReconnect {
+    uint64_t edid = 0;
+    uint64_t nextAttempt = 0;
+    uint8_t rate = 0, lanes = 0;
+    uint8_t attempts = 0, confirmed = 0;
+    bool drain = false, needsRepaint = false;
+
+    void Remember(uint64_t hash, uint8_t linkRate, uint8_t linkLanes)
+    {
+        if (lanes) return;
+        edid = hash;
+        rate = linkRate;
+        lanes = linkLanes;
+    }
+
+    bool CanTrain(uint64_t now, uint64_t hash) const
+    {
+        return lanes && hash == edid && now >= nextAttempt && attempts < 3;
+    }
+
+    void Attempt(uint64_t now, uint32_t retryMs)
+    {
+        drain = false;
+        needsRepaint = true;
+        ++attempts;
+        nextAttempt = now + (retryMs > 1000 ? retryMs : 1000);
+    }
+
+    void NewDisconnect()
+    {
+        attempts = 0;
+        nextAttempt = 0;
+    }
+
+    bool Observe(bool trained)
+    {
+        if (!trained) {
+            confirmed = 0;
+            return false;
+        }
+        drain = false;
+        if (confirmed < 2) ++confirmed;
+        if (confirmed < 2) return false;
+        attempts = 0;
+        nextAttempt = 0;
+        const bool repaint = needsRepaint;
+        needsRepaint = false;
+        return repaint;
+    }
+};
+
 inline bool DpEdidBlockValid(const uint8_t* data, bool base)
 {
     if (base) {

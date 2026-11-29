@@ -1,4 +1,5 @@
 #include "nv_dp_link_watch.h"
+#include "nv_dp_rm.h"
 #include <cstdio>
 #include <cstdlib>
 
@@ -38,5 +39,48 @@ int main()
     CHECK(DpEdidBlockValid(edid, true));
     edid[50] = 1;
     CHECK(!DpEdidBlockValid(edid, true));
-    puts("NV_DP_LINK_WATCH_PASS lane status, independent heads, silent loss, reconnect and EDID");
+
+    DpReconnect recovery[2];
+    recovery[0].Remember(10, 0x14, 4);
+    recovery[1].Remember(11, 0x1e, 4);
+    CHECK(recovery[0].CanTrain(2000, 10) && !recovery[0].CanTrain(2000, 11));
+    recovery[0].Attempt(2000, 1300);
+    CHECK(!recovery[0].CanTrain(3299, 10) && recovery[0].CanTrain(3300, 10));
+    CHECK(recovery[1].CanTrain(2000, 11));
+    recovery[0].Attempt(3300, 0);
+    recovery[0].Attempt(4300, 0);
+    CHECK(!recovery[0].CanTrain(5300, 10));
+    CHECK(!recovery[0].Observe(true));
+    CHECK(!recovery[0].Observe(false));
+    CHECK(!recovery[0].Observe(true) && recovery[0].Observe(true));
+    CHECK(!recovery[0].Observe(true) && recovery[0].CanTrain(5300, 10));
+    recovery[0].Attempt(5300, 1300);
+    CHECK(!recovery[0].CanTrain(5400, 10));
+    recovery[0].NewDisconnect();
+    CHECK(recovery[0].CanTrain(5400, 10) && !recovery[0].CanTrain(5400, 11));
+
+    DpRmActive active{0, 1, 0, 8};
+    DpRmOutput route{};
+    route.displayId = 8;
+    route.index = 2;
+    route.type = 2;
+    route.protocol = 8;
+    CHECK(DpRmRouteMatches(active, route, 2, 1));
+    CHECK(!DpRmRouteMatches(active, route, 1, 2));
+    route.dynamic = 1;
+    CHECK(!DpRmRouteMatches(active, route, 2, 1));
+    CHECK(DpLinkConfigValid(0x14, 4) && !DpLinkConfigValid(0, 4));
+    const auto train = DpRmTrainSink(8, 0x14, 4, 0xa0, 0);
+    CHECK(train.displayId == 8 && train.data == 0x1404);
+    CHECK(train.command == ((1u << 13) | (1u << 10) | (1u << 7) | 3u));
+
+    uint8_t event[40]{};
+    event[0] = 0x22; event[4] = 0x33; event[24] = 8;
+    event[29] = 4; event[33] = 8;
+    CHECK(DpRmEventMask(event, sizeof(event), 0x22, 0x33, 0x44) == 12);
+    CHECK(!DpRmEventMask(event, sizeof(event) - 1, 0x22, 0x33, 0x44));
+    CHECK(!DpRmEventMask(event, sizeof(event), 0x23, 0x33, 0x44));
+    event[4] = 0x44; event[24] = 4;
+    CHECK(DpRmEventMask(event, 36, 0x22, 0x33, 0x44) == 4);
+    puts("NV_DP_LINK_WATCH_PASS lane status, two-head retries, EDID, RM route, train and events");
 }
