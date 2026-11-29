@@ -249,7 +249,7 @@ struct NvPresenterState{
     uint64_t vram[3]{};   // VRAM (== BAR1) offsets of px[]
     // CE present path (head 0, `nv-gsp ce-present on`): frames the copy engine wrote, frames
     // it gave back to the CPU, and the read-back check of sampled pixels.
-    uint64_t ceFrames=0,ceBytes=0,ceCpuFrames=0;uint32_t ceVerified=0,ceMismatch=0;
+    uint64_t ceFrames=0,ceBytes=0,ceCpuFrames=0,ceWriteOwned=0;uint32_t ceVerified=0,ceMismatch=0;
     uint64_t glassFrames=0,glassBytes=0;
     uint64_t glassAuxBusy=0,glassCeBusy=0,glassSlotBusy=0;
     uint64_t lastSlotTrace=0;uint32_t slotWriteFrame[3]{};
@@ -260,7 +260,7 @@ struct NvPresenterState{
     // Zero-copy step 2 (head 0): the hole (output-local; empty = none) and whose layer fills it,
     // the layer frame (seq) the last flip copied, and, for the kicked copy, the layer it reads.
     DamageRect hole{};uint32_t holeSlot=0;uint64_t holeIdentity=0,holeSeqFlipped=0;bool holeFlipped=false;
-    bool ceLayer=false;DamageRect ceLayerRect{};uint64_t ceLayerPhys=0;uint32_t ceLayerStride=0;
+    bool ceLayer=false;NvLayer ceLayerRef{};DamageRect ceLayerRect{};uint64_t ceLayerPhys=0;uint32_t ceLayerStride=0;
     uint64_t directFrames=0,layerCeFrames=0,layerCpuFrames=0,holeRepairs=0,layerMissing=0,layerVerified=0;
 };
 static_assert(NvGlassHeads==nvdisp::kDriverOutputs);
@@ -270,6 +270,8 @@ const NvCeOps* g_ceOps=nullptr;       // set/cleared under the nv-aux lock
 void* g_glassUncertainSource=nullptr; // keep a single quarantined PRIME until reboot
 int8_t g_glassUncertainDestination=-1;
 uint32_t g_glassUncertainHead=NvGlassHeads;
+int8_t g_softwareUncertainDestination=-1;
+NvLayer g_softwareUncertainLayer{}; // pinned after an unconfirmed DMA read
 bool g_ceVerifyOff=false;             // a read-back mismatch turned the CE path off this boot
 // The compositor loop hook (completion, queued arms, wake time).
 uint64_t g_pollNs=0;uint32_t g_polls=0,g_pollMaxUs=0,g_pollBusy=0;
@@ -328,9 +330,20 @@ void NoteFrame(NvPresenterState& p){
 void NoteCpu(NvPresenterState& p,uint64_t t0){
     const uint64_t d=PresentNowNs()-t0;p.cpuNs+=d;if(d/1000>p.cpuMaxUs)p.cpuMaxUs=uint32_t(d/1000);}
 // ---- CE present (head 0): finish the kicked copy. Waits up to budgetUs (0 = check),
-// spot-checks it through BAR1 against the shadow, CPU-copies its rectangles if the copy
-// failed, then flips. False = still running (only with a short budget).
+// spot-checks it through BAR1 against the shadow, then flips. An uncertain
+// completion quarantines its destination and sources. False = still running (only with a short budget).
 constexpr uint32_t kCeWaitUs=100000;
+bool SlotWritableLocked(uint32_t head,int8_t slot,bool ce){
+    auto& f=g_driver.f[head];
+    if(!f.ScanoutOwns(slot)&&!f.HardwareArmed(slot))return true;
+    if(ce){
+        auto& p=g_presenter[head];
+        if(++p.ceWriteOwned<=4)
+            KPrintf("nv-display: blocked CE write head=%u slot=%d front=%d armed=%d retired=%d\n",
+                    head,int(slot),int(f.front),int(f.armed),int(f.retired));
+    }
+    return false;
+}
 bool CeFinishLocked(uint32_t budgetUs){
     auto& p=g_presenter[0];
     if(!p.ceInflight)return true;
@@ -339,6 +352,29 @@ bool CeFinishLocked(uint32_t budgetUs){
     const int r=g_ceOps?g_ceOps->wait(p.ceTicket,budgetUs):-1;
     p.ceWaitNs+=PresentNowNs()-w0;
     if(r==0)return false;
+    if(r<0){
+        g_softwareUncertainDestination=p.ceBb;
+        g_softwareUncertainLayer=p.ceLayerRef;
+        p.ceLayerRef={};
+        p.ceInflight=false;p.ceLayer=false;
+        // The engine may still read the shadow. Its pages stay allocated,
+        // but fall back to the compositor image as the software source.
+        p.shadow=nullptr;p.shadowValid=false;p.shadowContig=false;
+        p.age.InvalidateAll();p.needFull=true;
+        p.pending=DamageRects::Full(p.width,p.height);
+        g_ceOps=nullptr;g_ceVerifyOff=true;
+        KPrintf("nv-display: software CE completion uncertain; quarantining slot %d and its sources\n",int(p.ceBb));
+        return true;
+    }
+    const NvLayer layerRef=p.ceLayerRef;
+    p.ceLayerRef={};
+    if(!f.Live()||!SlotWritableLocked(0,p.ceBb,true)){
+        p.ceInflight=false;p.ceLayer=false;
+        p.age.Stale(p.ceBb);
+        p.pending=DamageRects::Full(p.width,p.height);
+        NvLayerPut(layerRef);
+        return true;
+    }
     uint32_t* dst=p.px[p.ceBb];const uint32_t pitch=p.pitchPx,width=p.width,height=p.height;
     SlotRows rows;
     auto clip=[&](const NvCeRect& q,int32_t* x0,int32_t* y0,int32_t* x1,int32_t* y1){
@@ -365,9 +401,8 @@ bool CeFinishLocked(uint32_t budgetUs){
                 cpuLayer();}
             else if(bo)++p.layerCeFrames;
         }else if(bo)++p.layerCeFrames;
-    }else{g_ceOps=nullptr;++p.ceCpuFrames;KPrintf("nv-display: CE present copy failed; CPU copies from now on\n");
-        for(uint32_t i=0;i<p.ceN;++i)cpu(p.ceRects[i]);
-        cpuLayer();}
+    }
+    NvLayerPut(layerRef);
     for(uint32_t i=0;i<p.ceN;++i){
         int32_t x0,y0,x1,y1;
         if(clip(p.ceRects[i],&x0,&y0,&x1,&y1))rows.Add(y0,y1);
@@ -393,17 +428,26 @@ int FlipPendingLocked(uint32_t o,const uint32_t* src,uint32_t srcStride){
     auto& p=g_presenter[o];auto& f=g_driver.f[o];
     if(o==0&&p.ceInflight){(void)CeFinishLocked(kCeWaitUs);return 1;}
     const DamageRect hole=o==0?p.hole:DamageRect{};
-    NvLayer layer{};
+    struct LayerPin {
+        NvLayer layer{};
+        ~LayerPin(){NvLayerPut(layer);}
+    } layerPin;
+    auto& layer=layerPin.layer;
     // The software frame omits this rectangle. Keep the last complete
     // frame until the compositor removes the hole or a complete layer arrives.
-    if(!hole.empty()&&(!NvLayerGet(p.holeSlot,p.holeIdentity,&layer,false)||
+    if(!hole.empty()&&(!NvLayerGet(p.holeSlot,p.holeIdentity,&layer,true)||
        !nvdisp::LayerFillsHole(hole,layer.w,layer.h,layer.stride))){
         ++p.layerMissing;
         p.holeFlipped=false;
         return 0;
     }
-    const int8_t bb=f.Back(o==g_glassUncertainHead?g_glassUncertainDestination:-1);
+    const int8_t excluded=o==g_glassUncertainHead?g_glassUncertainDestination:
+                          o==0?g_softwareUncertainDestination:-1;
+    const int8_t bb=f.Back(excluded);
     if(bb<0){++p.noBuffer;return 0;}
+    const bool ce=o==0&&g_ceOps&&!g_ceVerifyOff&&p.shadow&&p.shadowValid;
+    if(!SlotWritableLocked(o,bb,ce)){++p.noBuffer;return 0;}
+    if(p.glassEpoch[bb])p.age.Stale(bb);
     p.glassEpoch[bb]=0;
     const uint32_t width=p.width,height=p.height;
     uint32_t* dst=p.px[bb];const uint32_t pitch=p.pitchPx;
@@ -417,7 +461,6 @@ int FlipPendingLocked(uint32_t o,const uint32_t* src,uint32_t srcStride){
         rows.Add(y0,y1);
         bytes+=uint64_t(x1-x0)*4*uint32_t(y1-y0);
     };
-    const bool ce=o==0&&g_ceOps&&!g_ceVerifyOff&&p.shadow&&p.shadowValid;
     bool kicked=false;
     // Retiring the layer takes the nv-aux lock before releasing its backing.
     const DamageRect& lrect=hole;
@@ -437,7 +480,8 @@ int FlipPendingLocked(uint32_t o,const uint32_t* src,uint32_t srcStride){
             if(bo){job.layer_phys=layer.phys;job.layer_stride=layer.stride;job.layer_dst=NvCeRect{lrect.x0,lrect.y0,lrect.x1,lrect.y1};}
             r=g_ceOps->kick(job,&ceBytes,&ticket);}
         if(r==1){kicked=true;bytes+=ceBytes;p.ceBytes+=ceBytes;++p.ceKicks;p.ceInflight=true;p.ceBb=bb;p.ceTicket=ticket;p.ceN=n;
-            p.ceLayer=bo!=nullptr;p.ceLayerRect=lrect;p.ceLayerPhys=layer.phys;p.ceLayerStride=layer.stride;}
+            p.ceLayer=bo!=nullptr;p.ceLayerRect=lrect;p.ceLayerPhys=layer.phys;p.ceLayerStride=layer.stride;
+            p.ceLayerRef=layer;layer.life=nullptr;}
         else{if(r<0){g_ceOps=nullptr;KPrintf("nv-display: CE present kick failed; CPU copies from now on\n");}
             if(n)++p.ceCpuFrames;for(uint32_t i=0;i<n;++i)copy(DamageRect{p.ceRects[i].x0,p.ceRects[i].y0,p.ceRects[i].x1,p.ceRects[i].y1});
             if(bo){nvdisp::CopyLayerRect(dst,pitch,lrect,bo,layer.stride/4);++p.layerCpuFrames;bytes+=uint64_t(lrect.x1-lrect.x0)*4*uint32_t(lrect.y1-lrect.y0);}}
@@ -485,7 +529,10 @@ int PresentOutput(uint32_t o,const uint32_t* src,uint32_t srcStride,const Damage
     g_driver.Tick();
     if(!g_driver.Live(o)){SpinLockRelease(lock);return -1;}
     const uint32_t width=p.width,height=p.height;
-    if(o==0&&p.ceInflight)(void)CeFinishLocked(kCeWaitUs);   // the copy reads the shadow the diff is about to update
+    if(o==0&&p.ceInflight&&!CeFinishLocked(kCeWaitUs)){
+        SpinLockRelease(lock);
+        return kPresenterBusy; // defer the shadow update until CE stops reading it
+    }
     DamageRects input=damageIn;
     if(p.needFull){input=DamageRects::Full(width,height);p.needFull=false;}
     // Only what really changed against the shadow goes over the link (D3).
@@ -715,7 +762,7 @@ bool PresenterOnLocked(){
     auto& p=g_presenter[0];
     if(p.active)return true;
     // An abandoned Glass destination still belongs to the old CE work.
-    if(g_glassUncertainHead==0)return false;
+    if(g_glassUncertainHead==0||g_softwareUncertainDestination>=0)return false;
     if(!g_driver.Up0())return false;
     auto& f=g_driver.f[0];
     if(!MapPresenter(p,f,g_driver.HeadZeroThird())){KPrintf("nv-display: BAR1 surface mapping failed\n");(void)g_driver.Down0();return false;}
@@ -829,6 +876,8 @@ void PresenterStats(bool reset){
             retry.raw(",\"aux_busy\":");retry.dec(__atomic_load_n(&p.glassAuxBusy,__ATOMIC_RELAXED));
             retry.raw(",\"ce_busy\":");retry.dec(p.glassCeBusy);
             retry.raw(",\"slot_busy\":");retry.dec(p.glassSlotBusy);
+            retry.raw(",\"ce_write_owned\":");retry.dec(p.ceWriteOwned);
+            retry.raw(",\"software_ce_quarantined\":");retry.dec(o==0&&g_softwareUncertainDestination>=0);
             retry.raw("}\n");DebugChannelSend(retry.t);
         }
         if(o==0){
@@ -975,7 +1024,7 @@ int64_t NvGlassPresent(uint32_t head,void* prime,uint32_t width,uint32_t height,
         if(g_presenter[0].ceInflight && !CeFinishLocked(kCeWaitUs)){++p.glassCeBusy;return -11;}
         if(!NvGlassReadyLocked(head))return -95;
         const int8_t bb=f.Back();
-        if(bb<0){++p.glassSlotBusy;return -11;}
+        if(bb<0||!SlotWritableLocked(head,bb,true)){++p.glassSlotBusy;return -11;}
         NvCeJob job{};
         job.width=rect.w;job.height=rect.h;
         job.dst_vram=p.vram[bb];job.dst_pitch=p.pitchPx*4;
@@ -1006,7 +1055,7 @@ int64_t NvGlassPresent(uint32_t head,void* prime,uint32_t width,uint32_t height,
 
         // Ages describe CPU buffers, so every buffer must be repaired on
         // demand when that producer takes the head back.
-        p.age.Reset();p.shadowValid=false;p.needFull=true;
+        p.age.InvalidateAll();p.shadowValid=false;p.needFull=true;
         p.pending=DamageRects{};p.hole=DamageRect{};p.holeFlipped=false;
         p.glassEpoch[bb]=epoch;
         TraceSlotWrite(head,bb,{0,p.height},"glass-ce");
@@ -1084,7 +1133,7 @@ bool NvDispHandle(const char* command){
             PresenterStatus();SpinLockRelease(lock);return true;}
         // The diagnostics can reinitialize or flip fixed scanout slots.
         // Leave them unavailable while a Glass copy still owns one.
-        if(g_glassUncertainSource && strncmp(v,"status",6)!=0) {
+        if((g_glassUncertainSource||g_softwareUncertainDestination>=0) && strncmp(v,"status",6)!=0) {
             DebugChannelSend("{\"nv_disp\":\"refused\",\"msg\":\"Glass destination quarantined\"}\n");
             SpinLockRelease(lock);return true;
         }
@@ -1099,7 +1148,7 @@ bool NvDispHandle(const char* command){
         DebugChannelSend(g_directOff?"{\"nv_disp\":\"direct\",\"enabled\":false}\n":"{\"nv_disp\":\"direct\",\"enabled\":true}\n");
         return true;}
     if(strncmp(rest,"snap",4)==0){NvDispSnapLocked("bridge");SpinLockRelease(lock);DebugChannelSend("{\"nv_disp\":\"snap\",\"msg\":\"see the kernel log (nv_snap lines)\"}\n");return true;}
-    if((g_driver.AnyLive()||g_glassUncertainSource)&&
+    if((g_driver.AnyLive()||g_glassUncertainSource||g_softwareUncertainDestination>=0)&&
        strncmp(rest,"status",6)!=0&&strncmp(rest,"head1 status",12)!=0){
         DebugChannelSend("{\"nv_disp\":\"refused\",\"msg\":\"the resident driver owns the display (nv-disp driver down)\"}\n");
         SpinLockRelease(lock);return true;

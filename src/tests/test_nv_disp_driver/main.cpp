@@ -25,7 +25,10 @@ struct DRig{
         assert(Arm(1,c57e::SET_CONTEXT_DMA_ISO0)==kHandleGop&&Arm(1,c57e::SET_OFFSET0)==0);
         assert((c.R(RegChnCtl(1))&0x13)==0x01&&c.R(RegPbLo(1))==1);
         assert(c.R(RegArm(kChidCore,c57d::HeadRasterSize(0)))==r0->base.gop.headRaster);}
-    void Flip(uint32_t o,uint32_t n){for(uint32_t i=0;i<n;++i){const int8_t bb=d->Back(o);assert(bb>=0&&d->Present(o,bb)>=0);
+    void Flip(uint32_t o,uint32_t n){for(uint32_t i=0;i<n;++i){
+        int8_t bb=d->Back(o);
+        for(int k=0;k<5000&&bb<0;++k){d->Tick();bb=d->Back(o);}
+        assert(bb>=0&&d->Present(o,bb)>=0);
         for(int k=0;k<5000&&(d->f[o].state==FlipState::Armed||d->f[o].queued>=0);++k)d->Tick();
         assert(d->f[o].state==FlipState::Idle&&d->f[o].front==bb);}}
 };
@@ -45,12 +48,6 @@ static void TestOutput0(){
     g.Flip(0,1);assert(g.Arm(1,c57e::SET_OFFSET0)==uint32_t(g.r0->cfg.surf[1].vram>>8));
     g.Flip(0,200);                                                      // ring wraps (16 words per flip)
     assert(g.d->f[0].st.completes==201&&g.d->f[0].st.wraps>=3&&g.d->f[0].fail==FlipFail::None);
-    // mailbox: a second present while armed replaces the queued one
-    g.c.wstall.insert(1);g.d->f[0].paced=false;
-    assert(g.d->Present(0,g.d->Back(0))==0&&g.d->Present(0,0)==1&&g.d->Present(0,1)==1&&g.d->f[0].st.replaced==1);
-    g.c.wstall.erase(1);g.c.ExecuteW(1,g.d->f[0].put);                // the engine catches up
-    for(int k=0;k<10;++k)g.d->Tick();
-    assert(g.d->f[0].state==FlipState::Idle&&g.d->f[0].front==1&&g.d->f[0].queued==-1);g.d->f[0].paced=true;
     assert(g.d->Down0()&&!g.d->Live(0));
     g.Gop0();assert(g.c.R(kRegInstTarget)==1&&g.c.R(kRegInstAddr)==0&&!g.r0->st.live);
     assert(g.Arm(1,c57e::SET_CONTEXT_DMA_NOTIFIER)==0);
@@ -93,15 +90,21 @@ static void TestBothOutputs(){
 static void TestFailures(){
     // A wedged window 0: the flip times out, the restore cannot land, the abort runs and
     // instmem stays valid under the live reference (guard).
-    {DRig g;assert(g.d->Up0());g.Flip(0,1);g.d->f[0].paced=false;g.c.wstall.insert(1);
-     assert(g.d->Present(0,g.d->Back(0))==0);
+    {DRig g;assert(g.d->Up0());g.Flip(0,1);g.d->f[0].paced=false;
+     int8_t back=-1;
+     for(int i=0;i<32&&back<0;++i)back=g.d->Back(0);
+     g.c.wstall.insert(1);
+     assert(back>=0&&g.d->Present(0,back)==0);
      for(int k=0;k<200000&&g.d->Live(0);++k)g.d->Tick();
      assert(!g.d->Live(0)&&g.d->out[0]==OutState::Failed&&g.d->f[0].fail==FlipFail::Timeout&&g.d->failures[0]==1);
      assert(g.b.Count("\"nv_driver\":\"flip-failed\"")==1&&!g.r0->st.live&&g.c.R(kRegInstTarget)==9);
      assert(g.d->Down0()&&g.d->out[0]==OutState::Off);}             // a failed output can be cleared
     // A transient wedge: the flip fails but the restore lands: head 0 back on the GOP surface.
-    {DRig g;assert(g.d->Up0());g.Flip(0,1);g.d->f[0].paced=false;g.c.wstall.insert(1);
-     assert(g.d->Present(0,g.d->Back(0))==0);
+    {DRig g;assert(g.d->Up0());g.Flip(0,1);g.d->f[0].paced=false;
+     int8_t back=-1;
+     for(int i=0;i<32&&back<0;++i)back=g.d->Back(0);
+     g.c.wstall.insert(1);
+     assert(back>=0&&g.d->Present(0,back)==0);
      for(int k=0;k<200000&&g.d->f[0].state==FlipState::Armed;++k){g.d->f[0].TickVblank();(void)g.d->f[0].Poll();}
      g.c.wstall.erase(1);g.c.ExecuteW(1,g.d->f[0].put);g.d->Tick();
      assert(g.d->out[0]==OutState::Failed);g.Gop0();assert(g.c.R(kRegInstTarget)==1);}
@@ -175,6 +178,8 @@ static void TestLateWindowUpdateKeepsFront(){
         assert(flipper.Poll()==FlipState::Armed&&flipper.front==oldFront);
         ++loadv;
         assert(flipper.Poll()==FlipState::Idle&&flipper.front==target);
+        assert(flipper.retired==oldFront && flipper.Back()!=oldFront);
+        ++loadv;
         assert(flipper.Back()==oldFront);
     }
     g.c.manualLoadv=false;
@@ -201,20 +206,75 @@ static void TestAgeRepair(){
     assert(a.Apply(0,rows,3840,2160,cp)==1&&got.size()==1&&got[0]==rows.rects[0]);got.clear();
     assert(a.Apply(9,d[1],3840,2160,cp)==0);
 }
-// Mailbox with three buffers: never blocks; a reclaimed queued buffer is reused.
+// Each fake head gets multiple software presents per LOADV. Snapshot the
+// scanning and pending bytes so replacing software-queued work cannot modify them.
 static void TestTripleMailbox(){
-    DRig g;assert(g.d->Up0());auto& f=g.d->f[0];
-    Surface t=g.d->HeadZeroThird();assert(t.vram==0x8800000);f.SetThird(t);
-    g.c.wstall.insert(1);
-    int8_t b1=f.Back();assert(f.Present(b1)==0);                       // armed (engine stalled: stays armed)
-    int8_t b2=f.Back();assert(b2>=0&&b2!=b1&&b2!=f.front&&f.Present(b2)==1);
-    int8_t b3=f.Back();assert(b3==b2&&f.st.replaced==1);               // all three taken: the queued one is reclaimed
-    assert(f.Present(b3)==1&&f.queued==b3);
-    g.c.wstall.erase(1);g.c.ExecuteW(1,f.put);
-    for(int k=0;k<5000&&(f.state==FlipState::Armed||f.queued>=0);++k)g.d->Tick();
-    assert(f.state==FlipState::Idle&&f.front==b3);
-    assert(g.d->Down0());
+    DRig g;
+    assert(g.d->Up0()&&g.d->Up1());
+    g.d->f[0].SetThird(g.d->HeadZeroThird());
+    g.d->f[1].SetThird(g.d->HeadOneThird(g.d->f[1].surf[0]));
+    g.c.manualLoadv=true;
+    for(uint32_t head=0;head<2;++head){
+        auto& f=g.d->f[head];
+        auto& loadv=g.c.loadvManual[head];
+        loadv=100;
+        int image[3]={10,11,12};
+        const auto old=f.front;
+        const auto first=f.Back();
+        assert(first>=0&&f.Present(first)==0&&f.HardwareArmed(first));
+        const auto spare=f.Back();
+        assert(spare>=0&&spare!=first&&spare!=old);
+        assert(f.Present(spare)==1);
+        for(int n=0;n<25;++n){
+            const auto slot=f.Back();
+            assert(slot==spare && !f.ScanoutOwns(slot) && !f.HardwareArmed(slot));
+            image[slot]=20+n;
+            assert(f.Present(slot)==1&&f.queued==spare);
+            assert(image[old]==10 && image[first]==11);
+            assert(f.Present(old)<0 && f.Present(first)<0);
+        }
+        assert(f.st.replaced==25);
+        // A hardware-owned offset can be detected even when the software
+        // slots have not been updated. Restore the fake register afterwards.
+        auto& offset=g.c.R(RegArm(f.chid,c57e::SET_OFFSET0));
+        const uint32_t saved=offset;
+        offset=uint32_t(f.surf[spare].vram>>8);
+        assert(f.HardwareArmed(spare));
+        offset=saved;
+        ++loadv;
+        assert(f.Poll()==FlipState::Armed&&f.front==first&&f.armed==spare);
+        assert(f.retired==old&&f.Back()==-1);
+        assert(f.Present(old)<0&&f.Present(spare)<0&&image[old]==10);
+        ++loadv;
+        assert(f.Poll()==FlipState::Idle&&f.front==spare&&f.retired==first);
+        assert(f.Back()==old && image[spare]==44);
+        ++loadv;
+        assert(f.Back()!=spare && !f.ScanoutOwns(first));
+    }
+    g.c.manualLoadv=false;
+    g.d->Quiesce();
 }
+
+static void TestGlassToSoftwareRepairsEverySlot(){
+    constexpr int width=32,height=24;
+    AgeRepair age;
+    age.Reset();
+    age.InvalidateAll();
+    int pixels[3][width*height]{};
+    int expected[width*height]{};
+    for(int i=0;i<width*height;++i)expected[i]=i;
+    for(int8_t slot : {int8_t(1),int8_t(0),int8_t(2)}){
+        const int row=slot*4;
+        for(int x=0;x<width;++x)expected[row*width+x]=999;
+        const auto damage=brook::DamageRects::Rows(row,row+1,width);
+        assert(age.Apply(slot,damage,width,height,[&](const brook::DamageRect& r){
+            assert((r==brook::DamageRect{0,0,width,height}));
+            memcpy(pixels[slot],expected,sizeof(expected));
+        })==1);
+        assert(!memcmp(pixels[slot],expected,sizeof(expected)));
+    }
+}
+
 static void TestVblankCounter(){
     DRig g;assert(g.d->Up0());
     g.c.R(0x611800)=0x4;g.d->Tick();assert(g.d->f[0].st.vblanks==1&&g.c.R(0x611800)==0);
@@ -437,7 +497,7 @@ static void TestGlassLayoutAndLease(){
 int main(){
     TestGlassLayoutAndLease();
     TestLateWindowUpdateKeepsFront();
-    TestSubtractRect();TestHolePresent();
+    TestSubtractRect();TestHolePresent();TestGlassToSoftwareRepairsEverySlot();
     TestShadowDiff();TestUsToWrap();TestHeadOneThird();TestDown1WithQueuedFrame();
     TestOutput0();TestBothOutputs();TestFailures();TestPacing();TestLoadv();TestAgeRepair();TestTripleMailbox();TestVblankCounter();
     TestMsToVblank();
