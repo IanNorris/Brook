@@ -83,6 +83,7 @@ bool WmDesktopLayersCurrent(const WmDesktopLayers& layers);
 struct WmCaptureReaders { uint64_t seen[WM_MAX_WINDOWS]; uint32_t count; };
 // The same gate for one window, for the kernel compositor's own VFB blit. Enter fails while
 // the owner is rewriting the VFB; Leave returns false when a rewrite began in between.
+struct Window;
 bool WmSourceReadEnter(Window* window,uint64_t* seen);
 bool WmSourceReadLeave(Window* window,uint64_t seen);
 bool WmCaptureReadersEnter(const WmDesktopLayers& layers,WmCaptureReaders* readers);
