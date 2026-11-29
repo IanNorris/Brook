@@ -28,10 +28,10 @@ template<typename Io> struct NvAux{
     }
     void Release(){W(0xd954,R(0xd954)&~0x00710000u);held=false;}
     // One transaction of up to 16 bytes. 0 ok, -5 I/O, -6 no sink / NACK, -11 retries exhausted.
-    int Xfer(uint32_t type,uint32_t addr,uint8_t* data,uint32_t& size){
+    int Xfer(uint32_t type,uint32_t addr,uint8_t* data,uint32_t& size,uint32_t attempts=32){
         if(size>16)size=16;
         if(!(R(0xd958)&0x10000000))return -6;
-        for(uint32_t retries=0;retries<32;++retries){
+        for(uint32_t retries=0;retries<attempts;++retries){
             if(retries)io.udelay(400);
             if(!(type&1))for(uint32_t i=0;i<16;i+=4){uint32_t v=0;for(uint32_t b=0;b<4&&i+b<size;++b)v|=uint32_t(data[i+b])<<(8*b);W(0xd930+i,v);}
             W(0xd950,addr);
