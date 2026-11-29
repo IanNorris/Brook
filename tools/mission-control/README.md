@@ -111,6 +111,14 @@ anything waits (snooze 30 min in the panel), flashes the tab title and turns
 the favicon dot orange. Sound needs one click on "Enable sound" in the header (a "Test sound" button sits beside it; after a reload, any click resumes audio, and the summon panel shows "Click to enable sound" while the browser still blocks it)
 (remembered in localStorage; browsers block audio until a user gesture).
 
+- `POST /api/close {collection: tasks|agents, id, action}` (paired device with
+  the CSRF header, or the agent token): tasks take done / ready / queued /
+  in-progress / reopen / archive / unarchive; agents take archive / unarchive.
+  Records `closedAt`/`closedBy` and posts an event ("Ian closed <title>").
+  Archived rows stay in state with `archived: true`; the board hides them behind
+  "Show archived" toggles, and an agent that reports again (`mc agent`/`mc step`)
+  un-archives itself. CLI: `mc task <id> --status done`, `mc task <id> --archive`,
+  `mc agent <id> --archive`.
 - `POST /api/ack {collection: agents|tasks|summons, id, detail?}` needs a
   paired device (cookie plus `X-MC-CSRF`; the agent token is refused). It records `acks/<collection>:<id>` = `{id, collection, at, detail}`
   and pushes it over the WebSocket. A row counts as acknowledged while its

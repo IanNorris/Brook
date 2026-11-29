@@ -341,6 +341,57 @@ class MissionControlTest(unittest.TestCase):
         # other writes to acks still need the token
         self.assertEqual(self.status_of("PUT", "/api/acks/x", {"id": "x"}, auth=False), 401)
 
+    # ---- closing tasks and tidying agents from the board
+    def test_close_tasks_and_archive_agents(self):
+        self.req("PUT", "/api/tasks/t1", {"title": "Glass perf", "status": "ready"})
+        self.req("PUT", "/api/agents/a1", {"name": "A", "status": "done"})
+        tok = self.pair("Ian phone")
+        c = lambda body, csrf=True: self.creq("POST", "/api/close", body, cookie=tok, csrf=csrf)
+        self.assertEqual(c({"collection": "tasks", "id": "t1", "action": "done"}, csrf=False)[0], 403)
+        self.assertEqual(c({"collection": "tasks", "id": "t1", "action": "done"})[0], 200)
+        row = self.req("GET", "/api/tasks/t1")
+        self.assertEqual((row["status"], row["closedBy"]), ("done", "Ian phone"))
+        self.assertTrue(row["closedAt"].endswith("Z"))
+        ev = [(e["who"], e["text"]) for e in self.req("GET", "/api/events").values()]
+        self.assertIn(("Ian phone", "closed Glass perf"), ev)
+        for act, st in (("reopen", "in-progress"), ("ready", "ready"), ("queued", "queued"), ("in-progress", "in-progress")):
+            self.assertEqual(c({"collection": "tasks", "id": "t1", "action": act})[0], 200)
+            self.assertEqual(self.req("GET", "/api/tasks/t1")["status"], st)
+        self.assertEqual(c({"collection": "tasks", "id": "t1", "action": "archive"})[0], 200)
+        row = self.req("GET", "/api/tasks/t1")
+        self.assertIs(row["archived"], True)
+        self.assertEqual(row["status"], "in-progress")  # kept as it was
+        self.assertEqual(c({"collection": "tasks", "id": "t1", "action": "unarchive"})[0], 200)
+        self.assertNotIn("archived", self.req("GET", "/api/tasks/t1"))
+        # validation
+        self.assertEqual(c({"collection": "tasks", "id": "nope", "action": "done"})[0], 404)
+        self.assertEqual(c({"collection": "tasks", "id": "t1", "action": "bogus"})[0], 400)
+        self.assertEqual(c({"collection": "agents", "id": "a1", "action": "done"})[0], 400)
+        self.assertEqual(c({"collection": "events", "id": "x", "action": "archive"})[0], 400)
+        self.assertEqual(self.hstatus("POST", "/api/close", {"collection": "tasks", "id": "t1", "action": "done"}, anon=True), 401)
+        # agents: archive, then a new report brings it back
+        self.assertEqual(c({"collection": "agents", "id": "a1", "action": "archive"})[0], 200)
+        self.assertIs(self.req("GET", "/api/agents/a1")["archived"], True)
+        self.req("POST", "/api/step", {"agent": "a1", "text": "back at it"})
+        self.assertNotIn("archived", self.req("GET", "/api/agents/a1"))
+        self.req("POST", "/api/close", {"collection": "agents", "id": "a1", "action": "archive"})  # agent token works too
+        self.req("PATCH", "/api/agents/a1", {"status": "running"})
+        self.assertNotIn("archived", self.req("GET", "/api/agents/a1"))
+        # agent token: status done via PATCH stamps closedAt; mc --archive
+        self.req("PATCH", "/api/tasks/t1", {"status": "done"})
+        row = self.req("GET", "/api/tasks/t1")
+        self.assertEqual((row["closedBy"], bool(row["closedAt"])), ("agent", True))
+        p = self.mc("task", "t1", "--archive", "-q")
+        p.communicate(timeout=10)
+        self.assertEqual(p.returncode, 0)
+        self.assertIs(self.req("GET", "/api/tasks/t1")["archived"], True)
+        p = self.mc("agent", "a1", "--archive", "-q")
+        p.communicate(timeout=10)
+        self.assertIs(self.req("GET", "/api/agents/a1")["archived"], True)
+        p = self.mc("agent", "a1", "--status", "running", "--archive")
+        _, err = p.communicate(timeout=10)
+        self.assertNotEqual(p.returncode, 0)
+
     def test_summon_needs_token_and_acks_over_websocket(self):
         self.assertEqual(self.status_of("POST", "/api/summon", {"message": "hi"}, auth=False), 401)
         self.assertEqual(self.status_of("POST", "/api/summon", {"message": " "}), 400)
@@ -1528,6 +1579,62 @@ def load_playwright():
 
 
 PLAYWRIGHT = load_playwright()
+
+
+@unittest.skipUnless(PLAYWRIGHT, "no headless Chromium with playwright")
+class CloseBrowserTest(MissionControlTest):
+    """The board's close-down UI in headless Chromium (light and dark)."""
+
+    def test_close_menu_and_archive_toggles(self):
+        sync_playwright, chrome = PLAYWRIGHT
+        self.req("PUT", "/api/tasks/t1", {"title": "Glass perf", "status": "in-progress", "owner": "Codex", "lane": "Perf"})
+        self.req("PUT", "/api/tasks/t2", {"title": "<b>Old</b> task", "status": "done"})
+        self.req("PUT", "/api/agents/fin", {"name": "Finished", "status": "done"})
+        self.req("PUT", "/api/agents/run", {"name": "Runner", "status": "running"})
+        tok = self.pair("Ian phone")
+        shots = os.environ.get("MC_TEST_SHOTS")
+        with sync_playwright() as p:
+            browser = p.chromium.launch(executable_path=chrome, args=["--no-sandbox"])
+            try:
+                for scheme in ("light", "dark"):
+                    ctx = browser.new_context(viewport={"width": 1400, "height": 900}, color_scheme=scheme)
+                    ctx.add_cookies([{"name": "mc_device", "value": tok, "url": f"http://127.0.0.1:{self.port}"}])
+                    page = ctx.new_page()
+                    errs = []
+                    page.on("pageerror", lambda e: errs.append(str(e)))
+                    page.goto(f"http://127.0.0.1:{self.port}/")
+                    page.wait_for_selector("[data-row='agents:run']", timeout=8000)
+                    if scheme == "light":
+                        page.wait_for_selector("[data-row='tasks:t1']")
+                        self.assertEqual(page.locator("[data-row='agents:run'] button:has-text('Archive')").count(), 0)  # running and fresh
+                        page.click("[data-row='tasks:t1'] .more-btn")
+                        self.assertEqual(page.locator("[data-row='tasks:t1'] .rmenu button").all_inner_texts(),
+                                         ["Mark done", "Move to Ready", "Move to Backlog", "Archive"])
+                        if shots:
+                            page.screenshot(path=f"{shots}/close-{scheme}.png")
+                        page.click("[data-row='tasks:t1'] .rmenu button:has-text('Mark done')")
+                        page.wait_for_selector("[data-row='tasks:t1']", state="detached")
+                        page.click(".tabs button[data-filter='done']")
+                        page.click("[data-row='tasks:t1'] .more-btn")
+                        page.click("[data-row='tasks:t1'] .rmenu button:has-text('Archive')")
+                        page.wait_for_selector("[data-row='tasks:t1']", state="detached")
+                        page.check("#arch-t")
+                        page.wait_for_selector("[data-row='tasks:t1'].archived")
+                        page.click("[data-row='agents:fin'] button:has-text('Archive')")
+                        page.wait_for_selector("[data-row='agents:fin']", state="detached")
+                        page.check("#arch-a")
+                        page.wait_for_selector("[data-row='agents:fin'].archived")
+                        self.assertEqual(self.req("GET", "/api/tasks/t1")["closedBy"], "Ian phone")
+                        self.assertEqual(page.locator("[data-row='tasks:t2'] .ttl b").count(), 0)  # textContent only
+                    else:
+                        page.click(".tabs button[data-filter='done']")
+                        page.check("#arch-t"); page.check("#arch-a")
+                        page.wait_for_selector("[data-row='tasks:t1'].archived")
+                        if shots:
+                            page.screenshot(path=f"{shots}/close-{scheme}.png")
+                    ctx.close()
+            finally:
+                browser.close()
 
 
 @unittest.skipUnless(PLAYWRIGHT, "no headless Chromium with playwright")

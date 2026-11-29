@@ -706,6 +706,13 @@ def row_command(kind, a):
         body[k] = parse_value(v)
     for k in a.unset or []:
         body[k] = None
+    if getattr(a, "archive", False) and kind in ("agent", "task"):
+        if body or a.replace:
+            sys.exit(f"mc: --archive stands alone (it hides {kind} {a.id}); run the update separately")
+        res = call("POST", "/api/close", {"collection": coll, "id": a.id, "action": "archive"})
+        if not a.quiet:
+            print(json.dumps(res["row"], sort_keys=True))
+        return
     if not body and not a.replace:
         sys.exit(f"mc: nothing to set for {kind} {a.id}")
     res = call("PUT" if a.replace else "PATCH", f"/api/{coll}/{a.id}", body)
@@ -739,6 +746,8 @@ def main():
         sp.add_argument("--unset", action="append", metavar="FIELD")
         sp.add_argument("--replace", action="store_true", help="replace the whole row instead of merging")
         sp.add_argument("-q", "--quiet", action="store_true")
+        if kind in ("agent", "task"):
+            sp.add_argument("--archive", action="store_true", help=f"hide this {kind} from the board (kept in state; a new report un-archives an agent)")
 
     add_row("agent", "update an agent row (status: running|testing|waiting|needs-ian|blocked|failed|done|idle)")
     add_row("machine", "update a machine row (state: up|busy|idle|down)")

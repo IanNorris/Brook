@@ -70,6 +70,14 @@
   .titem .strip { margin-top: 3px; gap: 4px; }
   .titem .thumb { width: 40px; height: 27px; border-radius: 4px; }
   .side .tabs { margin-bottom: 8px; gap: 4px; }
+  .more-btn { font: inherit; font-size: 14px; line-height: 1; border: 1px solid transparent; background: none; color: var(--muted); border-radius: 6px; padding: 0 6px; min-height: 22px; cursor: pointer; flex: none; }
+  .more-btn:hover, .more-btn[aria-expanded="true"] { border-color: var(--line); color: var(--fg); }
+  .more-btn:focus-visible, .rmenu button:focus-visible, .showarch:focus-visible { outline: 2px solid var(--bar); outline-offset: 2px; }
+  .rmenu { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 3px; }
+  .rmenu button { font: inherit; font-size: 12px; border: 1px solid var(--line); background: var(--bg); color: var(--fg); border-radius: 999px; padding: 1px 8px; cursor: pointer; }
+  .rmenu button:disabled { opacity: .5; cursor: default; }
+  .showarch { font: inherit; font-size: 12px; color: var(--muted); display: flex; gap: 5px; align-items: center; margin: 6px 0 0; cursor: pointer; }
+  .archived { opacity: .65; }
   .side .tabs button { font-size: 12px; padding: 1px 8px; }
   .tabs button:focus-visible { outline: 2px solid var(--bar); outline-offset: 2px; }
   header { display: flex; justify-content: space-between; align-items: flex-start; gap: var(--gap); flex-wrap: wrap; }
@@ -314,6 +322,7 @@
         <button type="button" data-filter="queued">Backlog</button>
         <button type="button" data-filter="done">Done</button>
       </div>
+      <label class="showarch" id="arch-t-l" hidden><input type="checkbox" id="arch-t"> Show archived</label>
       <ul class="tlist" id="tasks"></ul>
     </section>
   </div>
@@ -358,6 +367,7 @@
 
   <section>
     <h2>Agents</h2>
+    <label class="showarch" id="arch-a-l" hidden><input type="checkbox" id="arch-a"> Show archived agents</label>
     <div class="tbl-wrap">
       <table class="agents-t">
         <thead><tr><th>Agent</th><th>Working on</th><th>Where</th><th>Status</th><th>Progress</th><th>Updated</th></tr></thead>
@@ -466,6 +476,7 @@
   const actCache = {};         // machine id -> newest-first list of recent bridge actions
   const openActs = new Set();  // machine ids whose recent-actions list is expanded
   const rows = (c) => state ? Object.entries(state[c] || {}).map(([id, r]) => Object.assign({}, r, { id })) : [];
+  const visible = (c) => rows(c).filter((r) => !r.archived);
   const flash = (node, c, id) => { if (lastChanged && lastChanged[0] === c && lastChanged[1] === id) node.classList.add('flash'); };
   const order = { 'needs-ian': 0, blocked: 1, running: 2, testing: 3, waiting: 4, failed: 5, idle: 6, done: 7 };
 
@@ -532,7 +543,7 @@
   });
 
   function drawLede() {
-    const ag = rows('agents'), tk = rows('tasks');
+    const ag = visible('agents'), tk = visible('tasks');
     if (!ag.length && !tk.length) { $('lede').textContent = 'Live status of Brook agents, machines and the work queue. Agents report in as they work.'; return; }
     const working = ag.filter((r) => r.status === 'running' || r.status === 'testing').length;
     const ian = ag.filter((r) => r.status === 'needs-ian').length + tk.filter((r) => r.status === 'needs-ian').length;
@@ -544,8 +555,8 @@
   }
 
   function attnItems() {
-    return [...rows('agents').filter((r) => r.status === 'needs-ian').map((r) => ['agents:' + r.id, r.name || r.id, r.detail || r.task]),
-            ...rows('tasks').filter((r) => r.status === 'needs-ian').map((r) => ['tasks:' + r.id, r.title || r.id, r.note || ''])];
+    return [...visible('agents').filter((r) => r.status === 'needs-ian').map((r) => ['agents:' + r.id, r.name || r.id, r.detail || r.task]),
+            ...visible('tasks').filter((r) => r.status === 'needs-ian').map((r) => ['tasks:' + r.id, r.title || r.id, r.note || ''])];
   }
 
   function drawMachines() {
@@ -608,8 +619,53 @@
     }));
   }
 
+  // ---- Closing tasks down / tidying agents (paired browsers; POST /api/close)
+  let menuFor = null;          // 'tasks:id' / 'agents:id' whose menu is open
+  const STALE_MS = 24 * 3600 * 1000;
+  const isStale = (r) => { const t = Date.parse(r.updated); return !isNaN(t) && Date.now() - t > STALE_MS; };
+  async function closeRow(coll, id, action, btn) {
+    btn.disabled = true;
+    try {
+      const r = await fetch('/api/close', { method: 'POST', headers: csrf({ 'Content-Type': 'application/json' }), body: JSON.stringify({ collection: coll, id, action }) });
+      if (r.status === 401) { dropDevice(); throw new Error('unpaired'); }
+      if (!r.ok) throw new Error('HTTP ' + r.status);
+      const j = await r.json();
+      menuFor = null;
+      if (state && j && j.row) { state[coll][id] = j.row; draw(coll); }  // the WebSocket echo is idempotent
+    } catch (e) { btn.disabled = false; btn.textContent = 'Retry'; }
+  }
+  function moreButton(coll, r) {
+    const key = coll + ':' + r.id, b = el('button', 'more-btn', '\u22ef'); b.type = 'button';
+    b.setAttribute('aria-haspopup', 'true'); b.setAttribute('aria-expanded', String(menuFor === key));
+    b.setAttribute('aria-label', 'Actions for ' + (r.title || r.name || r.id));
+    b.addEventListener('click', () => { menuFor = menuFor === key ? null : key; draw(coll); });
+    return b;
+  }
+  function menuRow(coll, r, items) {
+    const m = el('div', 'rmenu'); m.setAttribute('role', 'group');
+    items.forEach(([label, action]) => { const b = el('button', null, label); b.type = 'button'; b.addEventListener('click', () => closeRow(coll, r.id, action, b)); m.append(b); });
+    return m;
+  }
+  function taskActions(r) {
+    if (r.archived) return [['Restore', 'unarchive']];
+    const out = [];
+    if (r.status === 'done') out.push(['Reopen', 'reopen']);
+    else out.push(['Mark done', 'done']);
+    if (r.status !== 'ready') out.push(['Move to Ready', 'ready']);
+    if (r.status !== 'queued') out.push(['Move to Backlog', 'queued']);
+    if (r.status !== 'in-progress') out.push(['Move to In progress', 'in-progress']);
+    out.push(['Archive', 'archive']);
+    return out;
+  }
+  document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && menuFor) { const c = menuFor.split(':')[0]; menuFor = null; draw(c); } });
+  $('arch-t').addEventListener('change', drawTasks);
+  $('arch-a').addEventListener('change', drawAgents);
+
   function drawAgents() {
-    const rs = rows('agents').sort((a, b) => (order[a.status] ?? 9) - (order[b.status] ?? 9) || String(b.updated || '').localeCompare(String(a.updated || '')));
+    const nArch = rows('agents').filter((r) => r.archived).length;
+    $('arch-a-l').hidden = !nArch; if (!nArch) $('arch-a').checked = false;
+    const showA = $('arch-a').checked;
+    const rs = rows('agents').filter((r) => showA || !r.archived).sort((a, b) => (order[a.status] ?? 9) - (order[b.status] ?? 9) || String(b.updated || '').localeCompare(String(a.updated || '')));
     if (!rs.length) { const tr = el('tr'); const td = el('td', 'muted', 'No agents have reported yet.'); td.colSpan = 6; tr.append(td); $('agents').replaceChildren(tr); return; }
     $('agents').replaceChildren(...rs.map((r) => {
       const tr = el('tr');
@@ -632,6 +688,9 @@
       const mb = el('button', 'small agent-msg', 'Message'); mb.type = 'button';
       mb.setAttribute('aria-label', 'Message ' + (r.name || r.id));
       mb.addEventListener('click', () => openChat(r.id)); nm.append(mb);
+      if (r.archived) tr.classList.add('archived');
+      const acts = r.archived ? [['Restore', 'unarchive']] : (r.status === 'done' || isStale(r)) ? [['Archive', 'archive']] : [];
+      if (acts.length) { acts.forEach(([label, action]) => { const b = el('button', 'small agent-msg', label); b.type = 'button'; b.addEventListener('click', () => closeRow('agents', r.id, action, b)); nm.append(b); }); }
       tr.append(nm, task, el('td', 'c-where', str(r.machine)), st, pr, up);
       flash(tr, 'agents', r.id); tr.dataset.row = 'agents:' + r.id;
       return tr;
@@ -642,14 +701,20 @@
     const pick = (r) => filter === 'active' ? ['in-progress', 'testing', 'needs-ian', 'blocked'].includes(r.status)
       : filter === 'ready' ? r.status === 'ready' : filter === 'queued' ? ['queued', 'held'].includes(r.status) : r.status === 'done';
     const prio = { high: 0, medium: 1, low: 2 };
-    const rs = rows('tasks').filter(pick).sort((a, b) => (prio[a.priority] ?? 3) - (prio[b.priority] ?? 3) || String(a.title || a.id).localeCompare(String(b.title || b.id)));
+    const nArch = rows('tasks').filter((r) => r.archived).length;
+    $('arch-t-l').hidden = filter !== 'done' || !nArch;
+    const showT = filter === 'done' && $('arch-t').checked;
+    const rs = rows('tasks').filter((r) => r.archived ? showT : pick(r)).sort((a, b) => (prio[a.priority] ?? 3) - (prio[b.priority] ?? 3) || String(a.title || a.id).localeCompare(String(b.title || b.id)));
     if (!rs.length) { $('tasks').replaceChildren(el('li', 'muted', 'Nothing here right now.')); return; }
     const allShots = shotsNewestFirst();
     $('tasks').replaceChildren(...rs.map((r) => {
       const li = el('li', 'titem');
-      const t1 = el('div', 't1'); t1.append(el('span', 'ttl', r.title || r.id), pill(r.status));
+      const t1 = el('div', 't1'); t1.append(el('span', 'ttl', r.title || r.id), pill(r.status), moreButton('tasks', r));
+      if (r.archived) li.classList.add('archived');
       const t2 = el('div', 't2'); t2.append(el('span', null, str(r.owner)), '·', el('span', null, str(r.lane)));
       li.append(t1, t2);
+      if (menuFor === 'tasks:' + r.id) li.append(menuRow('tasks', r, taskActions(r)));
+      if (r.closedAt && r.status === 'done') t2.append('·', el('span', null, 'closed ' + ago(r.closedAt) + (r.closedBy ? ' by ' + r.closedBy : '')));
       if (r.note) li.append(el('div', 'detail', r.note));
       const mine = allShots.filter((x) => x.task === r.id);
       if (mine.length) {
@@ -907,11 +972,11 @@
       return !!a && (a.detail || '') === (detail || '');
     };
     const out = [];
-    rows('agents').filter((r) => r.status === 'needs-ian').forEach((r) => {
+    visible('agents').filter((r) => r.status === 'needs-ian').forEach((r) => {
       const d = r.detail || r.task || '';
       if (!acked('agents', r.id, d)) out.push({ coll: 'agents', id: r.id, who: r.name || r.id, text: d, since: Date.parse(r.updated) });
     });
-    rows('tasks').filter((r) => r.status === 'needs-ian').forEach((r) => {
+    visible('tasks').filter((r) => r.status === 'needs-ian').forEach((r) => {
       const d = r.note || '';
       if (!acked('tasks', r.id, d)) out.push({ coll: 'tasks', id: r.id, who: r.title || r.id, text: d, since: NaN });
     });

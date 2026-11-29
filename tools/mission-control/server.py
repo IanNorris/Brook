@@ -725,6 +725,10 @@ class App:
         base = {} if replace else rows.get(rid, {})
         row = merge(base, body) if not replace else {k: v for k, v in body.items() if v is not None}
         row = self.stamp(coll, row)
+        if coll == "agents" and "archived" not in body:
+            row.pop("archived", None)  # reporting again brings an archived agent back
+        if coll == "tasks" and row.get("status") == "done" and rows.get(rid, {}).get("status") != "done" and "closedAt" not in body:
+            row["closedAt"], row["closedBy"] = now_iso(), "agent"
         if coll == "agents" and isinstance(body.get("step"), str) and body["step"]:
             row["step_at"] = now_iso()
         rows[rid] = row
@@ -975,6 +979,7 @@ class App:
         now = self.clock()
         row = self.agent_row(agent, machine, create=True)
         row["step"], row["step_at"], row["updated"] = text.strip()[:300], iso_at(now), now_iso()
+        row.pop("archived", None)
         for k in ("task", "goal"):
             if isinstance(body.get(k), str) and body[k].strip():
                 row[k] = body[k].strip()[:300]
@@ -1262,6 +1267,42 @@ class App:
             if self.store.data["acks"].pop(f"summons:{d}", None) is not None:
                 changes.append(("delete", "acks", f"summons:{d}"))
         await self.commit(changes)
+        return {"id": rid, "row": row}
+
+    CLOSE_TASK = {"done": "done", "ready": "ready", "queued": "queued", "in-progress": "in-progress", "reopen": "in-progress"}
+    CLOSE_LABEL = {"done": "closed {t}", "ready": "moved {t} to Ready", "queued": "moved {t} to Backlog",
+                   "in-progress": "moved {t} to In progress", "reopen": "reopened {t}",
+                   "archive": "archived {t}", "unarchive": "restored {t}"}
+
+    async def post_close(self, who, body):
+        """POST /api/close {collection: tasks|agents, id, action}: close a task or tidy an agent row (paired device or agent token)."""
+        coll, rid, action = body.get("collection"), body.get("id"), body.get("action")
+        if coll not in ("tasks", "agents"):
+            raise HttpError(400, "'collection' must be tasks or agents")
+        if not isinstance(rid, str) or not ID_RE.match(rid):
+            raise HttpError(400, "'id' must be a row id")
+        ok = ("archive", "unarchive") if coll == "agents" else tuple(self.CLOSE_TASK) + ("archive", "unarchive")
+        if action not in ok:
+            raise HttpError(400, f"'action' must be one of {', '.join(ok)}")
+        row = self.store.data[coll].get(rid)
+        if row is None:
+            raise HttpError(404, "no such row")
+        row = dict(row)
+        by = who[1] if who[0] == "device" else "agent"
+        row["closedAt"], row["closedBy"] = now_iso(), by
+        if action == "archive":
+            row["archived"] = True
+        elif action == "unarchive":
+            row.pop("archived", None)
+        else:
+            row["status"] = self.CLOSE_TASK[action]
+            row.pop("archived", None)
+        if coll == "agents":
+            row["updated"] = now_iso()
+        self.store.data[coll][rid] = row
+        await self.commit([("put", coll, rid, row)])
+        title = str(row.get("title") or row.get("name") or rid)[:120]
+        await self.post_event({"who": by, "text": self.CLOSE_LABEL[action].format(t=title)})
         return {"id": rid, "row": row}
 
     async def post_event(self, body):
@@ -1609,6 +1650,10 @@ class App:
             if who[0] != "device":
                 raise HttpError(403, "only a paired device can acknowledge")
             return 200, await self.post_ack(body)
+        if method == "POST" and path == "/api/close":  # paired devices and the agent token
+            if not isinstance(body, dict):
+                raise HttpError(400, "body must be a JSON object")
+            return 200, await self.post_close(who, body)
         if method == "POST" and path == "/api/device/unpair":  # a paired browser forgets itself
             if who[0] != "device":
                 raise HttpError(403, "only a paired device can unpair itself")
