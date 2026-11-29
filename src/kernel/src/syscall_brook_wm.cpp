@@ -849,7 +849,9 @@ int64_t sys_brook_wm_set_cursor_image(uint64_t pixelsAddr, uint64_t w,
         KRwLockWriteUnlock(&proc->addressSpace->mutation);
     }
     uint64_t owner = brook::WmPointerHoverIdentityOf(proc);
-    if ((ownerArg & ~0xFFFFFFull) == BROOK_CURSOR_OWNER_TAG) {
+    const auto tag = ownerArg & ~0xFFFFFFull;
+    const bool nativeSize = tag == BROOK_CURSOR_NATIVE_TAG;
+    if (tag == BROOK_CURSOR_OWNER_TAG || nativeSize) {
         // Accept older providers that populated the optional size byte.
         // A tagged wmId that is not the caller's (closed meanwhile) keeps the
         // image unowned rather than attaching it to an unrelated window.
@@ -858,7 +860,7 @@ int64_t sys_brook_wm_set_cursor_image(uint64_t pixelsAddr, uint64_t w,
     // Cursor publication reads kernel memory only, after releasing the AS lock.
     if (!result && !brook::CompositorSetCursorImage(reinterpret_cast<const uint32_t*>(staged),
             static_cast<uint32_t>(w), static_cast<uint32_t>(h),
-            static_cast<int32_t>(hotX), static_cast<int32_t>(hotY), owner)) result = -EINVAL;
+            static_cast<int32_t>(hotX), static_cast<int32_t>(hotY), owner, nativeSize)) result = -EINVAL;
     kfree(staged);
     return result;
 }

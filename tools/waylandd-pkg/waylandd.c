@@ -1097,11 +1097,13 @@ static int frame_clock_delay_ms(uint64_t *deadline,uint64_t now_us){
 }
 static int frame_clock_next_ms(uint64_t now_us){return frame_clock_delay_ms(&g_frame_deadline_us,now_us);}
 static void output_refresh_due(uint32_t now);
+static void cursor_shape_refresh(uint32_t now);
 static int frame_clock_tick(void *unused) {
     (void)unused;
     intel_pending_poll();
     uint32_t now = g_now_ms();
     output_refresh_due(now);
+    cursor_shape_refresh(now);
     if (g_trace_frames) {
         if (g_trace_ticks && now - g_trace_last_tick > g_trace_tick_max_ms)
             g_trace_tick_max_ms = now - g_trace_last_tick;
@@ -2230,6 +2232,8 @@ struct brook_seat_client {
     struct wl_resource *keyboard;
     struct wl_client   *client;
     struct brook_surface *entered_surface;  /* pointer enter target */
+    struct brook_surface *cursor_surface;
+    uint32_t cursor_enter_serial, cursor_shape, cursor_shape_side;
     struct brook_surface *kb_focus;         /* keyboard focus target */
     int cursor_visible;                     /* policy; kernel is mechanism */
     unsigned refs;
@@ -2263,9 +2267,19 @@ static void pointer_stop_finger_scroll(struct brook_seat_client *sc, uint32_t no
     wl_pointer_send_frame(sc->pointer);
 }
 
+static void seat_clear_cursor(struct brook_seat_client *seat)
+{
+    if (seat->cursor_surface) seat->cursor_surface->cursor_owner_wm = 0;
+    seat->cursor_surface = NULL;
+    seat->cursor_shape = 0;
+    seat->cursor_shape_side = 0;
+}
+
 static void seat_clients_scrub_surface(struct brook_surface *s) {
     for (struct brook_seat_client *sc = g_seat_clients; sc; sc = sc->next) {
+        if (sc->cursor_surface == s) seat_clear_cursor(sc);
         if (sc->entered_surface == s) {
+            seat_clear_cursor(sc);
             if (!sc->cursor_visible)
                 wm_set_cursor_visible(1);
             sc->entered_surface = NULL;
@@ -2350,6 +2364,7 @@ static void pointer_set_cursor(struct wl_client *c, struct wl_resource *r,
         }
         return;
     }
+    seat_clear_cursor(sc);
     sc->cursor_visible = surface != NULL;
     seat_apply_cursor_visibility(sc);
 
@@ -2386,6 +2401,7 @@ static void pointer_set_cursor(struct wl_client *c, struct wl_resource *r,
             struct brook_surface *owner = sc->entered_surface;
             while (owner && owner->subsurface_parent) owner = owner->subsurface_parent;
             cs->cursor_owner_wm = owner ? owner->wm_id : 0;
+            sc->cursor_surface = cs;
         }
 
         /* set_cursor selects committed content. Pending attachments and
@@ -2404,11 +2420,14 @@ static void pointer_resource_destroy(struct wl_resource *r) {
     struct brook_seat_client *sc = seat_for_resource(r);
     pointer_objects_remove_pointer(r);
     if (sc && sc->pointer == r) {
+        seat_clear_cursor(sc);
         sc->pointer = NULL;
         sc->finger_axes = 0;
     }
     seat_unref(sc);
 }
+#include "cursor-shape.h"
+
 static void keyboard_release(struct wl_client *c, struct wl_resource *r) {
     (void)c; wl_resource_destroy(r);
 }
@@ -2956,8 +2975,10 @@ static void pointer_enter_if_needed(struct brook_seat_client *sc,
         }
         sc->finger_axes = 0;
     }
+    seat_clear_cursor(sc);
     if (s) {
-        wl_pointer_send_enter(sc->pointer, next_serial(), s->resource, lx, ly);
+        sc->cursor_enter_serial = next_serial();
+        wl_pointer_send_enter(sc->pointer, sc->cursor_enter_serial, s->resource, lx, ly);
         sc->motion_lx = lx; sc->motion_ly = ly;
         if (wl_resource_get_version(sc->pointer) >= 5)
             wl_pointer_send_frame(sc->pointer);
@@ -3215,6 +3236,7 @@ static void dispatch_surface_event(struct brook_surface *s,
             if (wl_resource_get_version(sc->pointer) >= 5)
                 wl_pointer_send_frame(sc->pointer);
         }
+        seat_clear_cursor(sc);
         sc->entered_surface = NULL;
         break;
     }
@@ -6104,6 +6126,7 @@ int main(int argc, char **argv)
     if (!wl_global_create(g_display, &xdg_wm_base_interface, BROOK_XDG_WM_BASE_VERSION, NULL, wm_base_bind)) return 1;
     if (!wl_global_create(g_display, &wl_seat_interface, WL_POINTER_AXIS_VALUE120_SINCE_VERSION,
                           NULL, seat_bind)) return 1;
+    if (!wl_global_create(g_display,&wp_cursor_shape_manager_v1_interface,1,NULL,cursor_shape_bind)) return 1;
     if (!wl_global_create(g_display,&zwp_relative_pointer_manager_v1_interface,1,NULL,relative_manager_bind)) return 1;
     if (!wl_global_create(g_display,&zwp_pointer_constraints_v1_interface,1,NULL,pointer_constraints_bind)) return 1;
     if (!wl_global_create(g_display, &brook_capture_manager_v1_interface, 1, NULL, capture_manager_bind)) return 1;

@@ -1946,6 +1946,7 @@ static CursorImage g_cursorFrame;
 // have pointer focus, so without this the last client cursor (Chromium's
 // resize arrow at its edge) stays on screen everywhere.
 static CursorOwnership g_cursorOwnership;
+static bool g_cursorSourceNative;
 static CursorImage g_cursorArtwork{0, 0};
 static CursorShape g_cursorShapeLoaded = CursorShape::Arrow;
 
@@ -1974,6 +1975,7 @@ static void CursorPrepareFrame(bool busy, uint64_t now, uint32_t locatorPhase=0)
         g_cursorShapeLoaded=shape;
     }
     if (builtin) g_cursorFrame=g_cursorArtwork;
+    else if (g_cursorSourceNative) g_cursorFrame=g_cursorSource;
     else {
         if (g_cursorScaledSide != side) {
             ResizeClientCursor(g_cursorSource,side,g_cursorScaledSource);
@@ -2077,13 +2079,14 @@ static void CursorDraw(int32_t mx, int32_t my)
 }
 
 bool CompositorSetCursorImage(const uint32_t* pixels, uint32_t w, uint32_t h,
-                              int32_t hotX, int32_t hotY, uint64_t owner)
+                              int32_t hotX, int32_t hotY, uint64_t owner, bool nativeSize)
 {
     if (w > CURSOR_MAX || h > CURSOR_MAX || (w && h && !pixels)) return false;
     Process* self = ProcessCurrent();
     if (self) SchedulerKernelRegionEnter(self);
     SpinLockAcquire(&g_cursorSourceLock);
     g_cursorScaledSide=0;
+    g_cursorSourceNative=nativeSize;
     if (w == 0 || h == 0) g_cursorSource.width = 0;
     else {
         for (uint32_t row = 0; row < CURSOR_MAX; ++row)

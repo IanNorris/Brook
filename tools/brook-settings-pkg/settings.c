@@ -1,5 +1,8 @@
 #define _GNU_SOURCE
 #include <gtk/gtk.h>
+#ifdef GDK_WINDOWING_WAYLAND
+#include <gdk/gdkwayland.h>
+#endif
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
@@ -215,6 +218,17 @@ static gboolean follow_status(gpointer unused){
 static long input_pref(long op,long value) {
     return syscall(BROOK_SYS_INPUT_PREFERENCES,op,value,0L,0L,0L,0L);
 }
+static void gtk_cursor_size(uint32_t size)
+{
+#ifdef GDK_WINDOWING_WAYLAND
+    if (brook_cursor_size_valid(size) && GDK_IS_WAYLAND_DISPLAY(gdk_display_get_default()))
+        g_object_set(gtk_settings_get_default(), "gtk-cursor-theme-name", "default",
+                     "gtk-cursor-theme-size", (int)size, NULL);
+#else
+    (void)size;
+#endif
+}
+
 static unsigned selected_cursor_size(void) {
     const int index=cursor_choice?gtk_combo_box_get_active(GTK_COMBO_BOX(cursor_choice)):-1;
     return index>=0 && (unsigned)index<G_N_ELEMENTS(cursor_sizes)?cursor_sizes[index]:BROOK_CURSOR_SIZE_DEFAULT;
@@ -382,6 +396,7 @@ static void apply(GtkButton *button,gpointer unused) {
             input_pref(BROOK_INPUT_PREF_SET_LOCATOR,gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(cursor_locator)))==0;
     GError *error=NULL;
     if(applied && save_appearance(selected_theme,selected_scale,selected_appearance,pro_mode,&error)) {
+        gtk_cursor_size(selected_cursor_size());
         gtk_label_set_text(GTK_LABEL(status),cursor_live?
             "Settings saved. Keyboard layout applies after restart.":
             "Settings saved. Keyboard layout and cursor size apply after restart.");
@@ -389,6 +404,7 @@ static void apply(GtkButton *button,gpointer unused) {
                brook_mode_key(sel_mode()),brook_hue_key(sel_hue()),selected_scale,selected_appearance);fflush(stdout);return;
     }
     if(applied && saved_matches_selection()) {
+        gtk_cursor_size(selected_cursor_size());
         gtk_label_set_text(GTK_LABEL(status),"Appearance applied; file updated, but save durability is unconfirmed.");g_clear_error(&error);return;
     }
     int restored=syscall(0xB02L,(long)BROOK_THEME_OP_MATERIAL_SET,previous)==0;
@@ -624,6 +640,7 @@ int main(int argc,char **argv) {
     }
     long layout=input_pref(BROOK_INPUT_PREF_KEYBOARD,0);
     long cursor_size=input_pref(BROOK_INPUT_PREF_CURSOR,0);
+    gtk_cursor_size((uint32_t)cursor_size);
     const long locator=input_pref(BROOK_INPUT_PREF_LOCATOR,0);
     cursor_live=locator>=0;
     GKeyFile *input_settings = g_key_file_new();

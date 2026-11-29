@@ -5,6 +5,7 @@
 , patchelf ? (import ../../nix/nixpkgs.nix {}).patchelf
 , xkbcomp ? (import ../../nix/nixpkgs.nix {}).xorg.xkbcomp
 , libxkbfile ? (import ../../nix/nixpkgs.nix {}).xorg.libxkbfile
+, libXcursor ? (import ../../nix/nixpkgs.nix {}).libxcursor
 , libX11 ? (import ../../nix/nixpkgs.nix {}).xorg.libX11
 , libxcb ? (import ../../nix/nixpkgs.nix {}).libxcb
 , libxcb-cursor ? (import ../../nix/nixpkgs.nix {}).libxcb-cursor
@@ -22,7 +23,11 @@
 # patchelf's the result so the dynamic linker on Brook resolves
 # wayland + libc out of the Nix disk image.
 
-stdenv.mkDerivation {
+let
+  cursors = import ../brook-cursor-theme {};
+  cursorProtocols = "cursor-shape-v1-protocol.c tablet-v2-protocol.c";
+  cursorFlags = "-I${libXcursor.dev}/include '-DBROOK_WAYLAND_CURSOR_DIR=\"${cursors}/share/icons/default/cursors\"'";
+in stdenv.mkDerivation {
   pname = "waylandd-brook";
   version = "0.1-brook";
 
@@ -53,7 +58,7 @@ stdenv.mkDerivation {
   '';
 
   nativeBuildInputs = [ patchelf wayland-scanner ] ++ (if enableVulkanCompositor then [ glslang python3 ] else []);
-  buildInputs = [ wayland libxcb libxcb-cursor ] ++ (if enableVulkanCompositor then [ vulkanHeaders vulkanLoader ] else []);
+  buildInputs = [ wayland libxcb libxcb-cursor libXcursor ] ++ (if enableVulkanCompositor then [ vulkanHeaders vulkanLoader ] else []);
   nativeCheckInputs = [ xkbcomp xorgserver python3 ];
   checkInputs = [ libxkbfile libX11 ];
   doCheck = true;
@@ -65,107 +70,107 @@ stdenv.mkDerivation {
     ./surface-blit-test
     $CC -O2 -UNDEBUG -Wall -Wextra intel-pending-drain-test.c -o intel-pending-drain-test
     ./intel-pending-drain-test
-    $CC -O2 -UNDEBUG -Wall -Wextra -I${wayland.dev}/include -I. \
+    $CC -O2 -UNDEBUG -Wall -Wextra -I${wayland.dev}/include -I. ${cursorFlags} \
         display-scale-test.c xdg-shell-protocol.c xdg-decoration-protocol.c viewporter-protocol.c fractional-scale-protocol.c \
-        linux-dmabuf-unstable-v1-protocol.c kde-server-decoration-protocol.c text-input-v3-protocol.c xwayland-shell-v1-protocol.c relative-pointer-v1-protocol.c pointer-constraints-v1-protocol.c idle-inhibit-unstable-v1-protocol.c \
-        -L${wayland}/lib -lwayland-server -o display-scale-test
+        linux-dmabuf-unstable-v1-protocol.c kde-server-decoration-protocol.c text-input-v3-protocol.c xwayland-shell-v1-protocol.c relative-pointer-v1-protocol.c pointer-constraints-v1-protocol.c idle-inhibit-unstable-v1-protocol.c ${cursorProtocols} \
+        -L${wayland}/lib -lwayland-server -lXcursor -o display-scale-test
     ./display-scale-test
-    $CC -O2 -UNDEBUG -Wall -Wextra -I${wayland.dev}/include -I. \
+    $CC -O2 -UNDEBUG -Wall -Wextra -I${wayland.dev}/include -I. ${cursorFlags} \
         pointer-constraints-test.c xdg-shell-protocol.c xdg-decoration-protocol.c viewporter-protocol.c fractional-scale-protocol.c \
-        linux-dmabuf-unstable-v1-protocol.c kde-server-decoration-protocol.c text-input-v3-protocol.c xwayland-shell-v1-protocol.c relative-pointer-v1-protocol.c pointer-constraints-v1-protocol.c idle-inhibit-unstable-v1-protocol.c \
-        -L${wayland}/lib -lwayland-server -o pointer-constraints-test
+        linux-dmabuf-unstable-v1-protocol.c kde-server-decoration-protocol.c text-input-v3-protocol.c xwayland-shell-v1-protocol.c relative-pointer-v1-protocol.c pointer-constraints-v1-protocol.c idle-inhibit-unstable-v1-protocol.c ${cursorProtocols} \
+        -L${wayland}/lib -lwayland-server -lXcursor -o pointer-constraints-test
     ./pointer-constraints-test
-    $CC -O2 -UNDEBUG -Wall -Wextra -I${wayland.dev}/include -I. \
+    $CC -O2 -UNDEBUG -Wall -Wextra -I${wayland.dev}/include -I. ${cursorFlags} \
         idle-inhibit-test.c xdg-shell-protocol.c xdg-decoration-protocol.c viewporter-protocol.c fractional-scale-protocol.c \
-        linux-dmabuf-unstable-v1-protocol.c kde-server-decoration-protocol.c text-input-v3-protocol.c xwayland-shell-v1-protocol.c relative-pointer-v1-protocol.c pointer-constraints-v1-protocol.c idle-inhibit-unstable-v1-protocol.c \
-        -L${wayland}/lib -lwayland-server -o idle-inhibit-test
+        linux-dmabuf-unstable-v1-protocol.c kde-server-decoration-protocol.c text-input-v3-protocol.c xwayland-shell-v1-protocol.c relative-pointer-v1-protocol.c pointer-constraints-v1-protocol.c idle-inhibit-unstable-v1-protocol.c ${cursorProtocols} \
+        -L${wayland}/lib -lwayland-server -lXcursor -o idle-inhibit-test
     ./idle-inhibit-test
     $CC -O2 -UNDEBUG -Wall -Wextra -I${libxkbfile.dev}/include -I${libX11.dev}/include \
         keyboard-keymap-test.c -L${libxkbfile}/lib -L${libX11}/lib \
         -lxkbfile -lX11 -o keyboard-keymap-test
     ./keyboard-keymap-test ${xkbcomp}/bin/xkbcomp
-    $CC -O2 -UNDEBUG -Wall -Wextra -I${wayland.dev}/include -I. \
+    $CC -O2 -UNDEBUG -Wall -Wextra -I${wayland.dev}/include -I. ${cursorFlags} \
         output-identity-test.c xdg-shell-protocol.c xdg-decoration-protocol.c viewporter-protocol.c fractional-scale-protocol.c \
-        linux-dmabuf-unstable-v1-protocol.c kde-server-decoration-protocol.c text-input-v3-protocol.c xwayland-shell-v1-protocol.c relative-pointer-v1-protocol.c pointer-constraints-v1-protocol.c idle-inhibit-unstable-v1-protocol.c \
-        -L${wayland}/lib -lwayland-server -o output-identity-test
+        linux-dmabuf-unstable-v1-protocol.c kde-server-decoration-protocol.c text-input-v3-protocol.c xwayland-shell-v1-protocol.c relative-pointer-v1-protocol.c pointer-constraints-v1-protocol.c idle-inhibit-unstable-v1-protocol.c ${cursorProtocols} \
+        -L${wayland}/lib -lwayland-server -lXcursor -o output-identity-test
     ./output-identity-test
     $CC -O2 -UNDEBUG -Wall -Wextra surface-tree-test.c -o surface-tree-test
     ./surface-tree-test
-    $CC -O2 -Wall -Wextra -I${wayland.dev}/include -I. \
+    $CC -O2 -Wall -Wextra -I${wayland.dev}/include -I. ${cursorFlags} \
         text-input-test.c text-input-v3-protocol.c \
         -L${wayland}/lib -lwayland-server -o text-input-test
     ./text-input-test
-    $CC -O2 -Wall -Wextra -I${wayland.dev}/include -I. \
+    $CC -O2 -Wall -Wextra -I${wayland.dev}/include -I. ${cursorFlags} \
         surface-frame-test.c xdg-shell-protocol.c xdg-decoration-protocol.c viewporter-protocol.c fractional-scale-protocol.c \
-        linux-dmabuf-unstable-v1-protocol.c kde-server-decoration-protocol.c text-input-v3-protocol.c xwayland-shell-v1-protocol.c relative-pointer-v1-protocol.c pointer-constraints-v1-protocol.c idle-inhibit-unstable-v1-protocol.c \
-        -L${wayland}/lib -lwayland-server -o surface-frame-test
+        linux-dmabuf-unstable-v1-protocol.c kde-server-decoration-protocol.c text-input-v3-protocol.c xwayland-shell-v1-protocol.c relative-pointer-v1-protocol.c pointer-constraints-v1-protocol.c idle-inhibit-unstable-v1-protocol.c ${cursorProtocols} \
+        -L${wayland}/lib -lwayland-server -lXcursor -o surface-frame-test
     ./surface-frame-test
-    $CC -O2 -UNDEBUG -Wall -Wextra -I${wayland.dev}/include -I. \
+    $CC -O2 -UNDEBUG -Wall -Wextra -I${wayland.dev}/include -I. ${cursorFlags} \
         retained-surface-test.c xdg-shell-protocol.c xdg-decoration-protocol.c viewporter-protocol.c fractional-scale-protocol.c \
-        linux-dmabuf-unstable-v1-protocol.c kde-server-decoration-protocol.c text-input-v3-protocol.c xwayland-shell-v1-protocol.c relative-pointer-v1-protocol.c pointer-constraints-v1-protocol.c idle-inhibit-unstable-v1-protocol.c \
-        -L${wayland}/lib -lwayland-server -o retained-surface-test
+        linux-dmabuf-unstable-v1-protocol.c kde-server-decoration-protocol.c text-input-v3-protocol.c xwayland-shell-v1-protocol.c relative-pointer-v1-protocol.c pointer-constraints-v1-protocol.c idle-inhibit-unstable-v1-protocol.c ${cursorProtocols} \
+        -L${wayland}/lib -lwayland-server -lXcursor -o retained-surface-test
     ./retained-surface-test
-    $CC -O2 -UNDEBUG -Wall -Wextra -I${wayland.dev}/include -I. \
+    $CC -O2 -UNDEBUG -Wall -Wextra -I${wayland.dev}/include -I. ${cursorFlags} \
         dmabuf-import-test.c xdg-shell-protocol.c xdg-decoration-protocol.c viewporter-protocol.c fractional-scale-protocol.c \
-        linux-dmabuf-unstable-v1-protocol.c kde-server-decoration-protocol.c text-input-v3-protocol.c xwayland-shell-v1-protocol.c relative-pointer-v1-protocol.c pointer-constraints-v1-protocol.c idle-inhibit-unstable-v1-protocol.c \
-        -L${wayland}/lib -lwayland-server -o dmabuf-import-test
+        linux-dmabuf-unstable-v1-protocol.c kde-server-decoration-protocol.c text-input-v3-protocol.c xwayland-shell-v1-protocol.c relative-pointer-v1-protocol.c pointer-constraints-v1-protocol.c idle-inhibit-unstable-v1-protocol.c ${cursorProtocols} \
+        -L${wayland}/lib -lwayland-server -lXcursor -o dmabuf-import-test
     ./dmabuf-import-test
-    $CC -O2 -UNDEBUG -Wall -Wextra -I${wayland.dev}/include -I. \
+    $CC -O2 -UNDEBUG -Wall -Wextra -I${wayland.dev}/include -I. ${cursorFlags} \
         dmabuf-params-test.c xdg-shell-protocol.c xdg-decoration-protocol.c viewporter-protocol.c fractional-scale-protocol.c \
-        linux-dmabuf-unstable-v1-protocol.c kde-server-decoration-protocol.c text-input-v3-protocol.c xwayland-shell-v1-protocol.c relative-pointer-v1-protocol.c pointer-constraints-v1-protocol.c idle-inhibit-unstable-v1-protocol.c \
-        -L${wayland}/lib -lwayland-server -o dmabuf-params-test
+        linux-dmabuf-unstable-v1-protocol.c kde-server-decoration-protocol.c text-input-v3-protocol.c xwayland-shell-v1-protocol.c relative-pointer-v1-protocol.c pointer-constraints-v1-protocol.c idle-inhibit-unstable-v1-protocol.c ${cursorProtocols} \
+        -L${wayland}/lib -lwayland-server -lXcursor -o dmabuf-params-test
     ./dmabuf-params-test
-    $CC -O2 -UNDEBUG -Wall -Wextra -I${wayland.dev}/include -I. \
+    $CC -O2 -UNDEBUG -Wall -Wextra -I${wayland.dev}/include -I. ${cursorFlags} \
         nv-dmabuf-test.c xdg-shell-protocol.c xdg-decoration-protocol.c viewporter-protocol.c fractional-scale-protocol.c \
-        linux-dmabuf-unstable-v1-protocol.c kde-server-decoration-protocol.c text-input-v3-protocol.c xwayland-shell-v1-protocol.c relative-pointer-v1-protocol.c pointer-constraints-v1-protocol.c idle-inhibit-unstable-v1-protocol.c \
-        -L${wayland}/lib -lwayland-server -o nv-dmabuf-test
+        linux-dmabuf-unstable-v1-protocol.c kde-server-decoration-protocol.c text-input-v3-protocol.c xwayland-shell-v1-protocol.c relative-pointer-v1-protocol.c pointer-constraints-v1-protocol.c idle-inhibit-unstable-v1-protocol.c ${cursorProtocols} \
+        -L${wayland}/lib -lwayland-server -lXcursor -o nv-dmabuf-test
     ./nv-dmabuf-test
-    $CC -O2 -UNDEBUG -Wall -Wextra -I${wayland.dev}/include -I. \
+    $CC -O2 -UNDEBUG -Wall -Wextra -I${wayland.dev}/include -I. ${cursorFlags} \
         configure-surface-test.c xdg-shell-protocol.c xdg-decoration-protocol.c viewporter-protocol.c fractional-scale-protocol.c \
-        linux-dmabuf-unstable-v1-protocol.c kde-server-decoration-protocol.c text-input-v3-protocol.c xwayland-shell-v1-protocol.c relative-pointer-v1-protocol.c pointer-constraints-v1-protocol.c idle-inhibit-unstable-v1-protocol.c \
-        -L${wayland}/lib -lwayland-server -lwayland-client -o configure-surface-test
+        linux-dmabuf-unstable-v1-protocol.c kde-server-decoration-protocol.c text-input-v3-protocol.c xwayland-shell-v1-protocol.c relative-pointer-v1-protocol.c pointer-constraints-v1-protocol.c idle-inhibit-unstable-v1-protocol.c ${cursorProtocols} \
+        -L${wayland}/lib -lwayland-server -lXcursor -lwayland-client -o configure-surface-test
     ./configure-surface-test
-    $CC -O2 -UNDEBUG -Wall -Wextra -I${wayland.dev}/include -I. \
+    $CC -O2 -UNDEBUG -Wall -Wextra -I${wayland.dev}/include -I. ${cursorFlags} \
         scene-surface-test.c xdg-shell-protocol.c xdg-decoration-protocol.c viewporter-protocol.c fractional-scale-protocol.c \
-        linux-dmabuf-unstable-v1-protocol.c kde-server-decoration-protocol.c text-input-v3-protocol.c xwayland-shell-v1-protocol.c relative-pointer-v1-protocol.c pointer-constraints-v1-protocol.c idle-inhibit-unstable-v1-protocol.c \
-        -L${wayland}/lib -lwayland-server -o scene-surface-test
+        linux-dmabuf-unstable-v1-protocol.c kde-server-decoration-protocol.c text-input-v3-protocol.c xwayland-shell-v1-protocol.c relative-pointer-v1-protocol.c pointer-constraints-v1-protocol.c idle-inhibit-unstable-v1-protocol.c ${cursorProtocols} \
+        -L${wayland}/lib -lwayland-server -lXcursor -o scene-surface-test
     ./scene-surface-test
-    $CC -O2 -UNDEBUG -Wall -Wextra -I${wayland.dev}/include -I. \
+    $CC -O2 -UNDEBUG -Wall -Wextra -I${wayland.dev}/include -I. ${cursorFlags} \
         viewport-test.c xdg-shell-protocol.c xdg-decoration-protocol.c viewporter-protocol.c fractional-scale-protocol.c \
-        linux-dmabuf-unstable-v1-protocol.c kde-server-decoration-protocol.c text-input-v3-protocol.c xwayland-shell-v1-protocol.c relative-pointer-v1-protocol.c pointer-constraints-v1-protocol.c idle-inhibit-unstable-v1-protocol.c \
-        -L${wayland}/lib -lwayland-server -o viewport-test
+        linux-dmabuf-unstable-v1-protocol.c kde-server-decoration-protocol.c text-input-v3-protocol.c xwayland-shell-v1-protocol.c relative-pointer-v1-protocol.c pointer-constraints-v1-protocol.c idle-inhibit-unstable-v1-protocol.c ${cursorProtocols} \
+        -L${wayland}/lib -lwayland-server -lXcursor -o viewport-test
     ./viewport-test
-    $CC -O2 -UNDEBUG -Wall -Wextra -I${wayland.dev}/include -I. \
+    $CC -O2 -UNDEBUG -Wall -Wextra -I${wayland.dev}/include -I. ${cursorFlags} \
         pointer-hit-test.c xdg-shell-protocol.c xdg-decoration-protocol.c viewporter-protocol.c fractional-scale-protocol.c \
-        linux-dmabuf-unstable-v1-protocol.c kde-server-decoration-protocol.c text-input-v3-protocol.c xwayland-shell-v1-protocol.c relative-pointer-v1-protocol.c pointer-constraints-v1-protocol.c idle-inhibit-unstable-v1-protocol.c \
-        -L${wayland}/lib -lwayland-server -o pointer-hit-test
+        linux-dmabuf-unstable-v1-protocol.c kde-server-decoration-protocol.c text-input-v3-protocol.c xwayland-shell-v1-protocol.c relative-pointer-v1-protocol.c pointer-constraints-v1-protocol.c idle-inhibit-unstable-v1-protocol.c ${cursorProtocols} \
+        -L${wayland}/lib -lwayland-server -lXcursor -o pointer-hit-test
     ./pointer-hit-test
-    $CC -O2 -UNDEBUG -Wall -Wextra -I${wayland.dev}/include -I. \
+    $CC -O2 -UNDEBUG -Wall -Wextra -I${wayland.dev}/include -I. ${cursorFlags} \
         pointer-scroll-test.c xdg-shell-protocol.c xdg-decoration-protocol.c viewporter-protocol.c fractional-scale-protocol.c \
-        linux-dmabuf-unstable-v1-protocol.c kde-server-decoration-protocol.c text-input-v3-protocol.c xwayland-shell-v1-protocol.c relative-pointer-v1-protocol.c pointer-constraints-v1-protocol.c idle-inhibit-unstable-v1-protocol.c \
-        -L${wayland}/lib -lwayland-server -o pointer-scroll-test
+        linux-dmabuf-unstable-v1-protocol.c kde-server-decoration-protocol.c text-input-v3-protocol.c xwayland-shell-v1-protocol.c relative-pointer-v1-protocol.c pointer-constraints-v1-protocol.c idle-inhibit-unstable-v1-protocol.c ${cursorProtocols} \
+        -L${wayland}/lib -lwayland-server -lXcursor -o pointer-scroll-test
     ./pointer-scroll-test
-    $CC -O2 -UNDEBUG -Wall -Wextra -I${wayland.dev}/include -I. \
+    $CC -O2 -UNDEBUG -Wall -Wextra -I${wayland.dev}/include -I. ${cursorFlags} \
         capture-release-test.c xdg-shell-protocol.c xdg-decoration-protocol.c viewporter-protocol.c fractional-scale-protocol.c \
-        linux-dmabuf-unstable-v1-protocol.c kde-server-decoration-protocol.c text-input-v3-protocol.c xwayland-shell-v1-protocol.c relative-pointer-v1-protocol.c pointer-constraints-v1-protocol.c idle-inhibit-unstable-v1-protocol.c \
-        -L${wayland}/lib -lwayland-server -o capture-release-test
+        linux-dmabuf-unstable-v1-protocol.c kde-server-decoration-protocol.c text-input-v3-protocol.c xwayland-shell-v1-protocol.c relative-pointer-v1-protocol.c pointer-constraints-v1-protocol.c idle-inhibit-unstable-v1-protocol.c ${cursorProtocols} \
+        -L${wayland}/lib -lwayland-server -lXcursor -o capture-release-test
     ./capture-release-test
     ${if enableVulkanCompositor then ''
-      $CC -O2 -UNDEBUG -Wall -Wextra -DBROOK_DIRECT_TEST -I${wayland.dev}/include -I. \
+      $CC -O2 -UNDEBUG -Wall -Wextra -DBROOK_DIRECT_TEST -I${wayland.dev}/include -I. ${cursorFlags} \
           capture-release-test.c xdg-shell-protocol.c xdg-decoration-protocol.c viewporter-protocol.c fractional-scale-protocol.c \
-          linux-dmabuf-unstable-v1-protocol.c kde-server-decoration-protocol.c text-input-v3-protocol.c xwayland-shell-v1-protocol.c relative-pointer-v1-protocol.c pointer-constraints-v1-protocol.c idle-inhibit-unstable-v1-protocol.c \
-          -L${wayland}/lib -lwayland-server -o direct-release-test
+          linux-dmabuf-unstable-v1-protocol.c kde-server-decoration-protocol.c text-input-v3-protocol.c xwayland-shell-v1-protocol.c relative-pointer-v1-protocol.c pointer-constraints-v1-protocol.c idle-inhibit-unstable-v1-protocol.c ${cursorProtocols} \
+          -L${wayland}/lib -lwayland-server -lXcursor -o direct-release-test
       ./direct-release-test
     '' else ""}
-    $CC -O2 -UNDEBUG -Wall -Wextra -I${wayland.dev}/include -I. \
+    $CC -O2 -UNDEBUG -Wall -Wextra -I${wayland.dev}/include -I. ${cursorFlags} \
         xwayland-shell-test.c xdg-shell-protocol.c xdg-decoration-protocol.c viewporter-protocol.c fractional-scale-protocol.c \
-        linux-dmabuf-unstable-v1-protocol.c kde-server-decoration-protocol.c text-input-v3-protocol.c xwayland-shell-v1-protocol.c relative-pointer-v1-protocol.c pointer-constraints-v1-protocol.c idle-inhibit-unstable-v1-protocol.c \
-        -L${wayland}/lib -lwayland-server -o xwayland-shell-test
+        linux-dmabuf-unstable-v1-protocol.c kde-server-decoration-protocol.c text-input-v3-protocol.c xwayland-shell-v1-protocol.c relative-pointer-v1-protocol.c pointer-constraints-v1-protocol.c idle-inhibit-unstable-v1-protocol.c ${cursorProtocols} \
+        -L${wayland}/lib -lwayland-server -lXcursor -o xwayland-shell-test
     ./xwayland-shell-test
-    $CC -O2 -UNDEBUG -Wall -Wextra -I${wayland.dev}/include -I. \
+    $CC -O2 -UNDEBUG -Wall -Wextra -I${wayland.dev}/include -I. ${cursorFlags} \
         xwayland-bridge-test.c xdg-shell-protocol.c xdg-decoration-protocol.c viewporter-protocol.c fractional-scale-protocol.c \
-        linux-dmabuf-unstable-v1-protocol.c kde-server-decoration-protocol.c text-input-v3-protocol.c xwayland-shell-v1-protocol.c relative-pointer-v1-protocol.c pointer-constraints-v1-protocol.c idle-inhibit-unstable-v1-protocol.c \
-        -L${wayland}/lib -lwayland-server -o xwayland-bridge-test
+        linux-dmabuf-unstable-v1-protocol.c kde-server-decoration-protocol.c text-input-v3-protocol.c xwayland-shell-v1-protocol.c relative-pointer-v1-protocol.c pointer-constraints-v1-protocol.c idle-inhibit-unstable-v1-protocol.c ${cursorProtocols} \
+        -L${wayland}/lib -lwayland-server -lXcursor -o xwayland-bridge-test
     ./xwayland-bridge-test
     $CC -O2 -UNDEBUG -Wall -Wextra xwm-wire-test.c -o xwm-wire-test
     ./xwm-wire-test
@@ -186,6 +191,11 @@ stdenv.mkDerivation {
   '';
 
   buildPhase = ''
+    CURSOR_XML=${wayland-protocols}/share/wayland-protocols/staging/cursor-shape/cursor-shape-v1.xml
+    TABLET_XML=${wayland-protocols}/share/wayland-protocols/stable/tablet/tablet-v2.xml
+    wayland-scanner server-header "$CURSOR_XML" cursor-shape-v1-server-protocol.h
+    wayland-scanner private-code "$CURSOR_XML" cursor-shape-v1-protocol.c
+    wayland-scanner private-code "$TABLET_XML" tablet-v2-protocol.c
     XDG_XML=${wayland-protocols}/share/wayland-protocols/stable/xdg-shell/xdg-shell.xml
     DECO_XML=${wayland-protocols}/share/wayland-protocols/unstable/xdg-decoration/xdg-decoration-unstable-v1.xml
     FS_XML=${wayland-protocols}/share/wayland-protocols/staging/fractional-scale/fractional-scale-v1.xml
@@ -248,10 +258,10 @@ stdenv.mkDerivation {
 
     $CC -O2 -Wall -Wextra \
         ${if enableVulkanCompositor then "-DBROOK_WAYLAND_VULKAN_COMPOSITOR renderer.c surface.c -I${vulkanHeaders}/include" else ""} \
-        -I${wayland.dev}/include -I. \
+        -I${wayland.dev}/include -I. ${cursorFlags} \
         waylandd.c xdg-shell-protocol.c xdg-decoration-protocol.c viewporter-protocol.c fractional-scale-protocol.c \
-        linux-dmabuf-unstable-v1-protocol.c kde-server-decoration-protocol.c text-input-v3-protocol.c xwayland-shell-v1-protocol.c relative-pointer-v1-protocol.c pointer-constraints-v1-protocol.c idle-inhibit-unstable-v1-protocol.c \
-        -L${wayland}/lib -lwayland-server ${if enableVulkanCompositor then "-L${vulkanLoader}/lib -lvulkan" else ""} \
+        linux-dmabuf-unstable-v1-protocol.c kde-server-decoration-protocol.c text-input-v3-protocol.c xwayland-shell-v1-protocol.c relative-pointer-v1-protocol.c pointer-constraints-v1-protocol.c idle-inhibit-unstable-v1-protocol.c ${cursorProtocols} \
+        -L${wayland}/lib -lwayland-server -lXcursor ${if enableVulkanCompositor then "-L${vulkanLoader}/lib -lvulkan" else ""} \
         -Wl,-rpath,${wayland}/lib:${stdenv.cc.libc}/lib${if enableVulkanCompositor then ":${vulkanLoader}/lib" else ""} \
         -o waylandd
     $CC -O2 -Wall -Wextra -I${libxcb.dev}/include -I${libxcb-cursor.dev}/include xwm-helper.c \
