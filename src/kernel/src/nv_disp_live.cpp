@@ -16,6 +16,7 @@
 #include "nv_disp_driver.h"
 #include "nv_dp_link_watch.h"
 #include "nv_dp_rm.h"
+#include "nv_disp_underflow.h"
 #include "nv_ce_present_api.h"
 #include "nv_disp_hole.h"
 #include "nv_glass_layout.h"
@@ -841,6 +842,7 @@ void PresenterStatus(){
         DebugChannelSend(l.t);
     }
 }
+nvdisp::UnderflowTotals g_underflow{};   // `nv-disp underflow` running totals (nv-aux lock)
 // `driver desktop stats [reset]`: per-head counters over a window (pacing, LOADV, CPU).
 struct StatsMark{uint64_t us=0,pollNs=0;uint32_t polls=0;
     uint32_t presents[2]{},completes[2]{},replaced[2]{},loadv[2]{},frames[2]{},hist[2][4]{};uint64_t vblanks[2]{},cpuNs[2]{};};
@@ -930,6 +932,7 @@ void PresenterStats(bool reset){
         for(uint32_t i=0;i<6;++i){if(i)t.raw(",");t.dec(g_wakeHist[i]);}t.raw("],\"arm_line\":[");
         for(uint32_t i=0;i<8;++i){if(i)t.raw(",");t.dec(g_armLineHist[i]);}t.raw("],\"busy\":[");
         for(uint32_t i=0;i<5;++i){if(i)t.raw(",");t.dec(g_busyHist[i]);}t.raw("]}\n");DebugChannelSend(t.t);}
+    {nvdisp::JsonBuf<512> u;nvdisp::UnderflowTotalsJson(u,g_underflow);DebugChannelSend(u.t);} // lifetime; no RM control here
     l.raw("{\"nv_display\":\"stats_poll\",\"us\":");l.dec(us);l.raw(",\"polls\":");l.dec(now.polls-a.polls);
     l.raw(",\"poll_busy\":");l.dec(g_pollBusy);l.raw(",\"poll_cpu_us\":");l.dec((now.pollNs-a.pollNs)/1000);l.raw(",\"poll_max_us\":");l.dec(g_pollMaxUs);l.raw("}\n");
     DebugChannelSend(l.t);
@@ -1365,6 +1368,81 @@ bool NvGlassReadFront(uint32_t* pixels,uint32_t width,uint32_t height,uint64_t* 
     return copied;
 }
 
+// ---- `nv-disp underflow [red|repeat|watch on|off]` and `nv-disp imp` (nv_disp_underflow.h):
+// NV5070 RG-underflow and IMP controls on GSP-RM's display object for the live heads. They run
+// under the nv-aux lock, which every modeset, supervisor sequence, flip kick and display RM
+// control (DP retrain) of ours takes and runs to completion under, and are refused while a
+// bridge step-3 / head-1 run is paused outside the resident driver or a supervisor stage is
+// pending. The stats record only prints the totals; the opt-in 1 Hz watch polls from the RM
+// event drainer (NvGspSetSecondHook), the periodic context that already issues RM controls.
+#if defined(BROOK_NV_GSP)
+bool DispRm(uint32_t cmd,void* p,uint32_t n,uint32_t& st){return NvGspDispControlLocked(cmd,p,n,st);}
+void SetSecondHook(void(*h)()){NvGspSetSecondHook(h);}
+#else
+bool DispRm(uint32_t,void*,uint32_t,uint32_t& st){st=nvdisp::kRmStatusNoRm;return false;}
+void SetSecondHook(void(*)()){}
+#endif
+uint32_t LiveHeadsLocked(){uint32_t m=0;if(g_runnersBuilt)for(uint32_t o=0;o<2;++o)if(g_driver.Live(o))m|=1u<<o;return m;}
+bool DisplaySequenceOpenLocked(uint32_t live){
+    if(g_runnersBuilt&&(((g_runner.st.live||g_runner.st.paused)&&!g_driver.Live(0))||((g_head.st.live||g_head.st.paused)&&!g_driver.Live(1))))return true;
+    return live&&g_configured&&(g_backend.rd(nvdisp::kRegCtrlDisp)&0x7);   // supervisor 1-3 pending
+}
+bool UnderflowGetLocked(uint32_t head){
+    nvdisp::RmUnderflowProp p=nvdisp::UnderflowGet(head);uint32_t st=0;
+    const bool ok=DispRm(nvdisp::kRmGetRgUnderflowProp,&p,sizeof(p),st);
+    g_underflow.h[head].Fold(ok,st,p);return ok;
+}
+void UnderflowPollHook(){   // RM event drainer, nv-aux lock held
+    const uint32_t live=LiveHeadsLocked();
+    if(!g_underflow.watch||!live||DisplaySequenceOpenLocked(live)){++g_underflow.pollSkips;return;}
+    ++g_underflow.polls;
+    for(uint32_t h=0;h<nvdisp::kUnderflowHeads;++h)if(live&(1u<<h)&&UnderflowGetLocked(h)){
+        const auto& u=g_underflow.h[h].last;
+        if(u.underflow||u.epfifoUnderflow)KPrintf("nv-disp: underflow head=%u rg=%u epfifo=%u total=%lu\n",h,u.underflow,u.epfifoUnderflow,(unsigned long)g_underflow.h[h].detected);
+    }
+}
+void UnderflowVerb(const char* v){
+    while(*v==' ')++v;
+    int set=-1,watch=-1;
+    if(!*v){}else if(!strcmp(v,"red"))set=int(nvdisp::kUnderflowModeRed);else if(!strcmp(v,"repeat"))set=int(nvdisp::kUnderflowModeRepeat);
+    else if(!strcmp(v,"watch on"))watch=1;else if(!strcmp(v,"watch off"))watch=0;
+    else{DebugChannelSend("{\"nv_disp\":\"error\",\"msg\":\"Expected underflow [red|repeat|watch on|off]\"}\n");return;}
+    SpinLock* lock=NvAuxSharedLock();SpinLockAcquire(lock);
+    if(watch>=0){g_underflow.watch=watch==1;SetSecondHook(watch==1?UnderflowPollHook:nullptr);}
+    const uint32_t live=LiveHeadsLocked();
+    nvdisp::JsonBuf<1024> j;j.raw("{\"nv_disp\":\"underflow\"");
+    if(DisplaySequenceOpenLocked(live))j.ks("refused","a display sequence of ours is open");
+    else{
+        if(set>=0){j.ks("set",nvdisp::UnderflowModeName(uint32_t(set)));j.raw(",\"set_result\":[");bool first=true;
+            for(uint32_t h=0;h<nvdisp::kUnderflowHeads;++h)if(live&(1u<<h)){
+                nvdisp::RmUnderflowProp p=nvdisp::UnderflowSet(h,uint32_t(set));uint32_t st=0;const bool ok=DispRm(nvdisp::kRmSetRgUnderflowProp,&p,sizeof(p),st);
+                if(!first)j.raw(",");first=false;j.raw("{\"head\":");j.dec(h);j.kd("ok",ok?1:0);j.kh("status",st);j.raw("}");}
+            j.raw("]");}
+        for(uint32_t h=0;h<nvdisp::kUnderflowHeads;++h)if(live&(1u<<h))(void)UnderflowGetLocked(h);
+    }
+    j.kd("watch",g_underflow.watch?1:0);j.kd("live_heads",live);j.raw(",\"heads\":[");
+    {bool first=true;for(uint32_t h=0;h<nvdisp::kUnderflowHeads;++h)if(live&(1u<<h)){if(!first)j.raw(",");first=false;nvdisp::UnderflowHeadJson(j,h,g_underflow.h[h]);}}
+    j.raw("]}\n");
+    SpinLockRelease(lock);DebugChannelSend(j.t);
+}
+void ImpVerb(){   // read-only: IMP_ENABLE, and MCLK_SWITCH_FEATURE_OUTPUTS per live head
+    SpinLock* lock=NvAuxSharedLock();SpinLockAcquire(lock);
+    const uint32_t live=LiveHeadsLocked();
+    nvdisp::JsonBuf<1024> j;j.raw("{\"nv_disp\":\"imp\"");
+    if(DisplaySequenceOpenLocked(live))j.ks("refused","a display sequence of ours is open");
+    else{
+        nvdisp::RmImpParam e=nvdisp::ImpGet(nvdisp::kImpIndexEnable,0);uint32_t st=0;const bool ok=DispRm(nvdisp::kRmImpSetGetParameter,&e,sizeof(e),st);
+        j.raw(",\"imp_enable\":{\"ok\":");j.dec(ok?1:0);j.kh("status",st);if(ok)j.kd("value",e.value);j.raw("}");
+        j.raw(",\"mclk_switch\":[");bool first=true;
+        for(uint32_t h=0;h<nvdisp::kUnderflowHeads;++h)if(live&(1u<<h)){
+            nvdisp::RmImpParam m=nvdisp::ImpGet(nvdisp::kImpIndexMclkSwitch,h);const bool mok=DispRm(nvdisp::kRmImpSetGetParameter,&m,sizeof(m),st);
+            if(!first)j.raw(",");first=false;nvdisp::ImpMclkJson(j,h,mok,st,m.value);}
+        j.raw("]");
+    }
+    j.kd("live_heads",live);j.raw("}\n");
+    SpinLockRelease(lock);DebugChannelSend(j.t);
+}
+
 bool NvDispBar1PoolFits(uint64_t bar1) {
     const auto& config = g_runner.base;
     return g_configured && g_backend.bar1 == bar1 &&
@@ -1484,6 +1562,8 @@ bool NvDispHandle(const char* command){
     if(strcmp(rest,"link-watch")==0){DpWatchStatus();return true;}
     // Read-only and self-locking: before the lazy Configure below.
     if(strncmp(rest,"dump",4)==0&&(rest[4]==0||rest[4]==' ')){NvDispDump(rest+4);return true;}
+    if(strncmp(rest,"underflow",9)==0&&(rest[9]==0||rest[9]==' ')){UnderflowVerb(rest+9);return true;}
+    if(strcmp(rest,"imp")==0){ImpVerb();return true;}
     SpinLock* lock=NvAuxSharedLock();
     SpinLockAcquire(lock);
     EnsureRunners();

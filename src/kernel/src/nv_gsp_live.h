@@ -32,9 +32,17 @@ uint32_t NvGspDpTakeEventsLocked();
 bool NvGspDpRetrainLocked(unsigned head, unsigned sor, unsigned link,
                           unsigned rate, unsigned lanes, uint8_t cap2, uint8_t cap3,
                           uint32_t& retryMs, const char*& stage);
+// Caller holds NvAuxSharedLock. One NV5070 underflow/IMP control on RM's display object
+// (nv_disp_underflow.h allow-list); status is RM's NV_STATUS or an nvdisp::kRmStatus* word.
+bool NvGspDispControlLocked(uint32_t cmd, void* params, uint32_t size, uint32_t& status);
+// Called about once a second from the RM event drainer, nv-aux lock held, no RPC in flight
+// (nullptr: none). Not called while RM is down or a verb owns the RM channel.
+void NvGspSetSecondHook(void (*hook)());
 #else
 inline bool NvGpuTelemetryRead(nvtelem::Sample*) { return false; }
 inline bool NvGspMapVisibleVram(uint64_t, uint64_t, uint64_t, uint64_t*, MappingBacking**) { return false; }
 inline bool NvGspFlushVisibleVram() { return true; }
+inline bool NvGspDispControlLocked(uint32_t, void*, uint32_t, uint32_t& status) { status = 0xffffffffu; return false; }
+inline void NvGspSetSecondHook(void (*)()) {}
 #endif
 }

@@ -40,6 +40,7 @@
 // touched: only GSP/SEC2 falcon registers are written.
 #include "nv_gsp_live.h"
 #include "nv_dp_rm.h"
+#include "nv_disp_underflow.h"
 #include "nv_gsp/nv_gsp_p3.h"
 #include "nv_gsp/nv_gsp_rm.h"
 #include "nv_gsp/nv_gsp_bar1.h"
@@ -1567,8 +1568,12 @@ alignas(8) uint8_t g_evPend[kEvPend][kEvPendBytes];
 uint32_t g_evPendLen[kEvPend], g_evPendN = 0;
 constexpr uint32_t kDpDisplayObject = 0x00730000;
 constexpr uint32_t kDpHpdObject = 0x007e0000, kDpIrqObject = 0x007e0001;
+bool g_dispObjectAllocated = false;   // NVC570 (NvGspDispControlLocked)
 bool g_dpDisplayAllocated = false, g_dpHpdSubscribed = false, g_dpIrqSubscribed = false;
 uint32_t g_dpEventMask = 0;
+// nv-disp's once-a-second work (`nv-disp underflow watch on`): called by the drainer below with
+// the nv-aux lock and g_busy held, so it may issue RM controls (NvGspDispControlLocked).
+void (*volatile g_secondHook)() = nullptr;
 
 void RuntimeEvent(const uint8_t* m, uint32_t len) {   // nv-aux lock held
     const uint32_t fn = Get32(m + offsetof(rm570::rpc_message_header_v, function));
@@ -1692,6 +1697,8 @@ void EventThread(void*) {
                 } else ++g_liveEv.pstate_errors;
                 g_liveEv.total += api.ev.total; g_liveEv.rc += api.ev.rc; g_liveEv.mmu += api.ev.mmu_fault;
             }
+            if (ticks % 2 == 0 && g_staticValid)
+                if (void (*hook)() = __atomic_load_n(&g_secondHook, __ATOMIC_ACQUIRE)) hook();
         }
         SpinLockRelease(lock);
         __atomic_store_n(&g_busy, 0u, __ATOMIC_RELEASE);
@@ -4050,6 +4057,34 @@ uint32_t NvGspDpTakeEventsLocked()
     g_dpEventMask = 0;
     return mask;
 }
+
+// One NV5070 control on GSP-RM's NVC570 display object (nv_disp_underflow.h), allocated on first
+// use on the internal device as nouveau's r535 disp oneinit does ((class << 16), no params) and
+// never freed. Only the underflow GET/SET and read-only IMP GET pass; anything else is refused.
+bool NvGspDispControlLocked(uint32_t cmd, void* params, uint32_t size, uint32_t& status)
+{
+    using namespace nvdisp;
+    status = kRmStatusNoRm;
+    const bool underflow = (cmd == kRmGetRgUnderflowProp || cmd == kRmSetRgUnderflowProp) && size == sizeof(RmUnderflowProp);
+    const bool imp = cmd == kRmImpSetGetParameter && size == sizeof(RmImpParam) &&
+                     static_cast<const RmImpParam*>(params)->operation == kImpGet;
+    if (!underflow && !imp) { status = kRmStatusRefused; return false; }
+    return DpWithRmLocked([&](LiveRmApi& api) {
+        const auto client = g_static.h_internal_client;
+        auto fail = [&](bool ok) { status = api.status ? api.status : ok ? 0 : kRmStatusTransport | uint32_t(api.q); return ok; };
+        if (!g_dispObjectAllocated) {
+            g_dispObjectAllocated = api.Alloc(client, g_static.h_internal_device, kRmDispObject, kRmDispClass, nullptr, 0);
+            if (!g_dispObjectAllocated) {
+                KPrintf("nv-gsp: NVC570 display object alloc failed (rm 0x%x)\n", api.status);
+                return fail(false);
+            }
+            KPrintf("nv-gsp: NVC570 display object 0x%x allocated (underflow/IMP diagnostics)\n", kRmDispObject);
+        }
+        return fail(api.Control(client, kRmDispObject, cmd, params, size));
+    });
+}
+
+void NvGspSetSecondHook(void (*hook)()) { __atomic_store_n(&g_secondHook, hook, __ATOMIC_RELEASE); }
 
 bool NvGspDpRetrainLocked(unsigned head, unsigned sor, unsigned link,
                           unsigned rate, unsigned lanes, uint8_t cap2, uint8_t cap3,
