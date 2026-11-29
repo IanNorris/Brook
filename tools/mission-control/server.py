@@ -8,10 +8,13 @@ machines, tasks, events, shots, plus acks and summons for summoning Ian) over a 
 Standard library only (asyncio HTTP/1.1 plus a minimal RFC 6455 server), so it
 runs on any Python 3.9+ without a nix shell.
 
-Reads are open (as is POST /api/ack, Ian's acknowledgement); writes need `Authorization: Bearer <token>`, where the token
-lives in a mode-600 file generated on first run. Chat messages (`messages`) can also be posted, as "ian", by a paired
-browser: `mc pair` prints a single-use code that the page exchanges for a device token (kept hashed in devices.json and sent
-in the X-MC-Device header). The agent write token is never given to a page.
+Nothing is readable or writable without credentials. Every route needs either the agent token
+(`Authorization: Bearer <token>`, from a mode-600 file generated on first run; used by mc and agents) or a paired device.
+`mc pair` prints a single-use code; the pairing page (the only thing an unauthenticated browser gets, at `/`) exchanges it
+for a device token, which the server sets as an HttpOnly SameSite=Strict cookie (kept hashed in devices.json). The
+X-MC-Device header is still accepted for compatibility. Writes made with the cookie also need an `X-MC-CSRF` header.
+The agent write token is never given to a page. Only POST /api/pair (rate-limited), POST /api/pair/cookie (header
+migration) and a bare /healthz are open.
 """
 
 import argparse
@@ -44,6 +47,12 @@ PAIR_TTL = 600  # seconds a pairing code stays valid
 PAIR_MAX_FAILS = 5  # wrong codes before all pending codes are discarded
 PAIR_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
 DEVICE_HEADER = "x-mc-device"
+CSRF_HEADER = "x-mc-csrf"
+COOKIE_NAME = "mc_device"
+COOKIE_MAX_AGE = 400 * 24 * 3600  # browsers cap cookie lifetime at about 400 days
+PAIR_IP_FREE = 3  # wrong codes from one address before it starts to back off
+PAIR_BACKOFF_MAX = 300  # seconds
+PAIR_IP_RESET = 900  # seconds of quiet that forget an address's failures
 ACKABLE = ("agents", "tasks", "summons")  # collections a row can be acknowledged in
 MAX_MEDIA = 8 * 1024 * 1024
 MEDIA_TYPES = {"png": "image/png", "jpg": "image/jpeg", "webp": "image/webp"}
@@ -54,6 +63,53 @@ ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,95}$")
 WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 HERE = Path(__file__).resolve().parent
 DEFAULT_DIR = Path("/data/Programming/Brook/notes/mission-control")
+
+
+PAIR_PAGE = b"""<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark"><title>Pair this browser</title>
+<style>
+body{font:16px/1.45 system-ui,sans-serif;max-width:420px;margin:12vh auto;padding:0 16px}
+h1{font-size:20px}form{display:grid;gap:10px}
+input,button{font:inherit;padding:8px 10px;border:1px solid #8888;border-radius:8px;min-width:0}
+button{cursor:pointer}.err{color:#b3261e;min-height:1.4em}.muted{opacity:.7;font-size:14px}
+</style></head><body>
+<h1>Pair this browser</h1>
+<p class="muted">Run <code>mc pair</code> on the host, then enter the code (10 minutes, single use).</p>
+<form id="f" hidden>
+<input id="code" autocomplete="off" autocapitalize="characters" spellcheck="false" placeholder="Code, e.g. ABCD-2345" aria-label="Pairing code">
+<input id="name" autocomplete="off" maxlength="40" placeholder="Device name" aria-label="Device name">
+<button type="submit" id="go">Pair</button>
+<div class="err" id="err" role="alert"></div>
+</form>
+<script>
+(async () => {
+  const f = document.getElementById('f'), err = document.getElementById('err');
+  const KEY = 'mc-device';
+  const authed = async () => { try { return (await fetch('/api/device', { cache: 'no-store' })).ok; } catch (e) { return false; } };
+  let old = ''; try { old = localStorage.getItem(KEY) || ''; } catch (e) { /* storage unavailable */ }
+  if (old) {  // a browser paired before cookies: trade its stored token for the cookie once, then forget it
+    try {
+      const r = await fetch('/api/pair/cookie', { method: 'POST', headers: { 'X-MC-Device': old, 'X-MC-CSRF': '1' } });
+      if (r.ok || r.status === 401) { try { localStorage.removeItem(KEY); } catch (e) { /* ignore */ } }
+      if (r.ok && await authed()) { location.reload(); return; }
+      if (r.ok) err.textContent = 'This browser is paired but is blocking cookies.';
+    } catch (e) { /* offline: fall through to the form */ }
+  }
+  f.hidden = false;
+  f.addEventListener('submit', async (e) => {
+    e.preventDefault(); err.textContent = '';
+    try {
+      const r = await fetch('/api/pair', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-MC-CSRF': '1' },
+        body: JSON.stringify({ code: document.getElementById('code').value, name: document.getElementById('name').value || 'browser' }) });
+      const j = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error(j.error || 'HTTP ' + r.status);
+      if (await authed()) location.reload(); else err.textContent = 'Paired, but this browser is blocking cookies.';
+    } catch (x) { err.textContent = String(x.message || x); }
+  });
+})();
+</script></body></html>
+"""
 
 
 def now_iso():
@@ -233,6 +289,7 @@ class WsClient:
         self.reader = reader
         self.writer = writer
         self.closed = False
+        self.device = None  # paired device this socket authenticated as (None for the agent token)
         self.lock = asyncio.Lock()
 
     async def send_frame(self, opcode, payload: bytes):
@@ -280,6 +337,7 @@ class App:
         self.devices = self.load_devices()
         self.pair_codes = {}  # code -> expiry (monotonic)
         self.pair_fails = 0
+        self.pair_ips = {}  # ip -> [consecutive fails, blocked until (monotonic), last fail (monotonic)]
         self.media = media
         self.token = token
         self.page = page
@@ -342,9 +400,8 @@ class App:
                 pass
             raise
 
-    def device_name(self, headers):
-        """Name of the paired device whose token is in the X-MC-Device header, else None."""
-        tok = headers.get(DEVICE_HEADER, "").strip()
+    def lookup_device(self, tok):
+        tok = (tok or "").strip()
         if not tok:
             return None
         h = hashlib.sha256(tok.encode()).hexdigest()
@@ -353,6 +410,36 @@ class App:
             if hmac.compare_digest(d["hash"], h):
                 found = name
         return found
+
+    @staticmethod
+    def cookie_token(headers):
+        for part in headers.get("cookie", "").split(";"):
+            k, _, v = part.strip().partition("=")
+            if k == COOKIE_NAME:
+                return v.strip()
+        return ""
+
+    def device_via(self, headers):
+        """(name, via) of the paired device in the X-MC-Device header or the cookie, else (None, None)."""
+        name = self.lookup_device(headers.get(DEVICE_HEADER, ""))
+        if name is not None:
+            return name, "header"
+        name = self.lookup_device(self.cookie_token(headers))
+        return (name, "cookie") if name is not None else (None, None)
+
+    def device_name(self, headers):
+        return self.device_via(headers)[0]
+
+    def identify(self, headers):
+        """('agent', None, None) for the Bearer token, ('device', name, 'header'|'cookie'), or None."""
+        if self.is_agent(headers):
+            return ("agent", None, None)
+        name, via = self.device_via(headers)
+        return ("device", name, via) if name is not None else None
+
+    @staticmethod
+    def cookie_header(tok, max_age=COOKIE_MAX_AGE):
+        return f"Set-Cookie: {COOKIE_NAME}={tok}; HttpOnly; SameSite=Strict; Path=/; Max-Age={max_age}\r\n"
 
     def is_agent(self, headers):
         got = headers.get("authorization", "")
@@ -368,7 +455,26 @@ class App:
         self.pair_fails = 0
         return {"code": code, "expires": expires, "ttl": PAIR_TTL}
 
-    def pair(self, body):
+    def pair_ip_gate(self, ip):
+        now = time.monotonic()
+        if len(self.pair_ips) > 1000:
+            self.pair_ips = {k: v for k, v in self.pair_ips.items() if now - v[2] < PAIR_IP_RESET}
+        e = self.pair_ips.get(ip)
+        if e and now - e[2] > PAIR_IP_RESET:
+            del self.pair_ips[ip]
+        elif e and e[1] > now:
+            raise HttpError(429, f"too many wrong codes from this address; wait {int(e[1] - now) + 1}s")
+
+    def pair_ip_fail(self, ip):
+        now = time.monotonic()
+        e = self.pair_ips.setdefault(ip, [0, 0.0, now])
+        e[0] += 1
+        e[2] = now
+        if e[0] >= PAIR_IP_FREE:
+            e[1] = now + min(PAIR_BACKOFF_MAX, 2 ** (e[0] - PAIR_IP_FREE + 1))
+
+    def pair(self, body, ip=""):
+        self.pair_ip_gate(ip)
         code = str(body.get("code", "")).strip().upper().replace(" ", "")
         if len(code) == 8:
             code = code[:4] + "-" + code[4:]
@@ -380,11 +486,13 @@ class App:
             if hmac.compare_digest(c.encode(), code.encode()):
                 ok = c
         if ok is None:
+            self.pair_ip_fail(ip)
             self.pair_fails += 1
             if self.pair_fails >= PAIR_MAX_FAILS:
                 self.pair_codes.clear()
                 self.pair_fails = 0
             raise HttpError(401, "pairing code is wrong, expired or already used")
+        self.pair_ips.pop(ip, None)
         del self.pair_codes[ok]  # single use
         base, n = name, 1
         while name in self.devices:
@@ -400,6 +508,9 @@ class App:
             raise HttpError(404, "no such device")
         del self.devices[name]
         self.save_devices()
+        for c in list(self.clients):  # a revoked device's live sockets die with its token
+            if c.device == name:
+                self.drop(c)
         return {"deleted": name}
 
     # ---- messages
@@ -560,7 +671,7 @@ class App:
         return drop
 
     async def post_ack(self, body):
-        """Ian acknowledges a needs-ian row or a summons. Open on the LAN: no token."""
+        """Ian acknowledges a needs-ian row or a summons: paired devices only."""
         coll, rid, detail = body.get("collection"), body.get("id"), body.get("detail", "")
         if coll not in ACKABLE:
             raise HttpError(400, f"'collection' must be one of {', '.join(ACKABLE)}")
@@ -853,7 +964,9 @@ class App:
             except ValueError:
                 return await self.respond(writer, 400, {"error": "body is not JSON"})
         try:
-            status, result = await self.route(method, path, headers, body, urllib.parse.parse_qs(target.partition("?")[2]))
+            peer = writer.get_extra_info("peername")
+            status, result = await self.route(method, path, headers, body, urllib.parse.parse_qs(target.partition("?")[2]),
+                                              ip=str(peer[0]) if peer else "")
         except HttpError as e:
             status, result = e.status, {"error": e.message}
         if isinstance(result, Raw):
@@ -863,10 +976,33 @@ class App:
         else:
             await self.respond(writer, status, result, head=method == "HEAD")
 
-    async def route(self, method, path, headers, body, query=None):
+    async def route(self, method, path, headers, body, query=None, ip=""):
         query = query or {}
         parts = [p for p in path.split("/") if p]
-        if method in ("GET", "HEAD"):
+        who = self.identify(headers)
+        reading = method in ("GET", "HEAD")
+        if method == "POST" and path == "/api/pair/cookie":  # migrate a header-paired browser to the cookie
+            name = self.lookup_device(headers.get(DEVICE_HEADER, ""))
+            if name is None:
+                raise HttpError(401, "not a paired device")
+            return 200, Raw(b'{"name": %s}\n' % json.dumps(name).encode(), "application/json",
+                            "Cache-Control: no-store\r\n" + self.cookie_header(headers[DEVICE_HEADER].strip()))
+        if who is None:
+            if reading and path in ("/", "/index.html"):
+                return 200, PAIR_PAGE  # the only thing an unpaired browser gets
+            if reading and path == "/healthz":
+                return 200, {"ok": True}
+            if method == "POST" and path == "/api/pair":  # open, but needs a live single-use code
+                if not isinstance(body, dict):
+                    raise HttpError(400, "body must be a JSON object")
+                res = self.pair(body, ip)
+                tok = res.pop("token")
+                return 201, Raw(json.dumps(res).encode() + b"\n", "application/json",
+                                "Cache-Control: no-store\r\n" + self.cookie_header(tok))
+            raise HttpError(401, "pairing required: pair this browser or send Authorization: Bearer <token>")
+        if not reading and who[2] == "cookie" and headers.get(CSRF_HEADER, "") == "":
+            raise HttpError(403, "cookie-authenticated writes need an X-MC-CSRF header")
+        if reading:
             if path in ("/", "/index.html"):
                 return 200, self.page.read_bytes()
             if path == "/archive":
@@ -876,7 +1012,7 @@ class App:
             if len(parts) == 2 and parts[0] == "media":
                 return 200, self.serve_media(parts[1])
             if path == "/healthz":
-                return 200, {"ok": True, "seq": self.store.seq, "clients": len(self.clients)}
+                return 200, {"ok": True, "seq": self.store.seq, "clients": len(self.clients)}  # authenticated: full detail
             if path == "/api/state":
                 return 200, self.store.snapshot()
             if path == "/api/messages":
@@ -902,14 +1038,25 @@ class App:
 
         if method not in ("PUT", "PATCH", "DELETE", "POST"):
             raise HttpError(405, "method not allowed")
-        if method == "POST" and path == "/api/ack":  # the one open write: Ian's acknowledgement
+        if method == "POST" and path == "/api/ack":  # Ian's acknowledgement: paired devices only
             if not isinstance(body, dict):
                 raise HttpError(400, "body must be a JSON object")
+            if who[0] != "device":
+                raise HttpError(403, "only a paired device can acknowledge")
             return 200, await self.post_ack(body)
+        if method == "POST" and path == "/api/device/unpair":  # a paired browser forgets itself
+            if who[0] != "device":
+                raise HttpError(403, "only a paired device can unpair itself")
+            res = self.unpair(who[1])
+            return 200, Raw(json.dumps(res).encode() + b"\n", "application/json",
+                            "Cache-Control: no-store\r\n" + self.cookie_header("", 0))
         if method in ("PUT", "PATCH", "POST") and not isinstance(body, dict):
             raise HttpError(400, "body must be a JSON object")
-        if method == "POST" and path == "/api/pair":  # open, but needs a live single-use code
-            return 201, self.pair(body)
+        if method == "POST" and path == "/api/pair":  # already authenticated: pairing again just adds a device
+            res = self.pair(body, ip)
+            tok = res.pop("token")
+            return 201, Raw(json.dumps(res).encode() + b"\n", "application/json",
+                            "Cache-Control: no-store\r\n" + self.cookie_header(tok))
         if method == "POST" and path == "/api/messages":  # paired device or agent token
             return 201, await self.post_message(headers, body)
         if method == "POST" and path == "/api/messages/read":
@@ -951,7 +1098,7 @@ class App:
             payload = (json.dumps(payload, indent=None) + "\n").encode()
         reason = {200: "OK", 201: "Created", 400: "Bad Request", 401: "Unauthorized", 404: "Not Found",
                   405: "Method Not Allowed", 413: "Payload Too Large", 415: "Unsupported Media Type", 431: "Headers Too Large",
-                  403: "Forbidden", 507: "Insufficient Storage"}.get(status, "OK")
+                  403: "Forbidden", 429: "Too Many Requests", 507: "Insufficient Storage"}.get(status, "OK")
         hdr = (f"HTTP/1.1 {status} {reason}\r\nContent-Type: {ctype}\r\nContent-Length: {len(payload)}\r\n"
                "{cache}X-Content-Type-Options: nosniff\r\n"
                "Content-Security-Policy: default-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; "
@@ -961,6 +1108,12 @@ class App:
         await writer.drain()
 
     async def websocket(self, reader, writer, headers):
+        who = self.identify(headers)
+        if who is None:
+            return await self.respond(writer, 401, {"error": "pairing required"})
+        origin = headers.get("origin")
+        if origin and urllib.parse.urlparse(origin).netloc != headers.get("host", ""):
+            return await self.respond(writer, 403, {"error": "cross-origin WebSocket refused"})
         key = headers.get("sec-websocket-key")
         if not key:
             return await self.respond(writer, 400, {"error": "missing Sec-WebSocket-Key"})
@@ -969,6 +1122,7 @@ class App:
                       f"Sec-WebSocket-Accept: {accept}\r\n\r\n").encode())
         await writer.drain()
         client = WsClient(reader, writer)
+        client.device = who[1]
         await client.send_json({"type": "state", "state": self.store.snapshot()})
         self.clients.add(client)
         pinger = asyncio.create_task(self.ping_loop(client))

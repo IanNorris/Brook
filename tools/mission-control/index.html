@@ -239,7 +239,6 @@
     <div class="hdr-side">
       <span class="live" id="live">connecting</span>
       <button type="button" class="small" id="chat-open" aria-controls="chat">Chat<span class="badge" id="chat-badge" hidden></span></button>
-      <button type="button" class="small" id="pair-btn">Pair this browser</button>
       <button type="button" class="small" id="sound" aria-pressed="false">Enable sound</button>
       <button type="button" class="small" id="sound-test">Test sound</button>
       <button type="button" class="small" id="notify" hidden>Notify me</button>
@@ -293,24 +292,13 @@
     <h2 id="chat-title">Chat</h2>
     <div class="btns"><span class="muted k" id="chat-who"></span><button type="button" class="small" id="chat-close">Close</button></div>
   </div>
-  <form class="pairbox" id="pairbox" hidden>
-    <div class="muted">Run <code>mc pair</code> on the host, then enter the code (10 min, single use).</div>
-    <div class="row">
-      <input id="pair-code" autocomplete="off" autocapitalize="characters" spellcheck="false" placeholder="Code, e.g. ABCD-2345" aria-label="Pairing code">
-      <input id="pair-name" autocomplete="off" maxlength="40" placeholder="Device name" aria-label="Device name">
-      <button type="submit" class="small" id="pair-go">Pair</button>
-      <button type="button" class="small" id="pair-skip">Not now</button>
-    </div>
-    <div class="err" id="pair-err" role="alert"></div>
-  </form>
   <div class="threads" id="threads" role="group" aria-label="Choose who to message"></div>
   <div class="msgs" id="msgs" aria-live="polite"></div>
   <div id="chat-foot">
-    <form class="compose" id="compose" hidden>
+    <form class="compose" id="compose">
       <textarea id="compose-text" rows="1" maxlength="4000" placeholder="Message (Enter to send, Shift+Enter for a new line)" aria-label="Message"></textarea>
       <button type="submit" class="small" id="send">Send</button>
     </form>
-    <div class="pairnote muted" id="pairnote" hidden>Not paired, so you can read but not send. <button type="button" class="linkbtn" id="pair-show">Pair</button></div>
   </div>
 </section>
 
@@ -644,8 +632,9 @@
   async function sendAck(item, btn) {
     btn.disabled = true;
     try {
-      const r = await fetch('/api/ack', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+      const r = await fetch('/api/ack', { method: 'POST', headers: csrf({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({ collection: item.coll, id: item.id, detail: item.text }) });
+      if (r.status === 401) { dropDevice(); throw new Error('unpaired'); }
       if (!r.ok) throw new Error('HTTP ' + r.status);
       const j = await r.json();
       if (state && j && j.row) { state.acks[j.id] = j.row; draw('acks'); }  // the WebSocket echo is idempotent
@@ -669,7 +658,7 @@
       } else if (it.coll !== 'summons') {
         const o = el('button', 'small', 'Open'); o.type = 'button'; o.addEventListener('click', () => openRow(it.coll, it.id)); btns.append(o);
       }
-      const k = el('button', 'small primary', it.coll === 'messages' && !deviceToken ? 'Pair to acknowledge' : 'Acknowledge'); k.type = 'button';
+      const k = el('button', 'small primary', 'Acknowledge'); k.type = 'button';
       k.addEventListener('click', () => (it.coll === 'messages' ? ackMessage(it, k) : sendAck(it, k))); btns.append(k);
       li.append(t, ago_, btns);
       return li;
@@ -767,11 +756,9 @@
     if (snoozeUntil && Date.now() >= snoozeUntil) { snoozeUntil = 0; drawSummon(); }
   }, 15000);
 
-  // ---- Chat (paired browsers only send; everyone on the LAN can read)
-  const DEV_KEY = 'mc-device';
-  let deviceToken = '', deviceName = '', chatOpenFlag = false, curThread = 'coordinator', markTimer = null;
-  try { deviceToken = localStorage.getItem(DEV_KEY) || ''; } catch (e) { /* storage unavailable */ }
-  const devHeaders = (extra) => Object.assign({ 'X-MC-Device': deviceToken }, extra || {});
+  // ---- Chat (this page is only served to a paired browser; its HttpOnly cookie authenticates every request)
+  const csrf = (extra) => Object.assign({ 'X-MC-CSRF': '1' }, extra || {});  // required with the cookie on every write
+  let deviceName = '', chatOpenFlag = false, curThread = 'coordinator', markTimer = null;
   const msgRows = () => rows('messages').sort((a, b) => String(a.id).localeCompare(String(b.id)));
   const unreadForIan = (m) => m.from !== 'ian' && !(m.readBy || []).includes('ian');
   const threadLabel = (t) => t === 'coordinator' ? 'Coordinator' : t === 'codex' ? 'Codex' : t === 'all' ? 'All' : t === 'ian' ? 'To Ian'
@@ -783,24 +770,15 @@
     return ids;
   }
   function unreadCount(t) { return msgRows().filter((m) => (!t || m.thread === t) && unreadForIan(m)).length; }
-  const PAIR_SKIP = 'mc-pair-dismissed';
-  let pairDismissed = false;
-  try { pairDismissed = sessionStorage.getItem(PAIR_SKIP) === '1'; } catch (e) { /* ignore */ }
-  function setPairDismissed(v) { pairDismissed = v; try { if (v) sessionStorage.setItem(PAIR_SKIP, '1'); else sessionStorage.removeItem(PAIR_SKIP); } catch (e) { /* ignore */ } }
   function syncPairUi() {
-    $('pair-btn').hidden = !!deviceToken;  // the header button only offers pairing; unpair lives in the chat header
-    $('pair-btn').textContent = 'Pair this browser';
-    $('compose').hidden = !deviceToken;
-    $('pairbox').hidden = !!deviceToken || pairDismissed;
-    $('pairnote').hidden = !!deviceToken || !pairDismissed;
     const who = $('chat-who'); who.replaceChildren();
-    if (deviceToken) {
-      const u = el('button', 'linkbtn', 'Unpair'); u.type = 'button'; u.addEventListener('click', unpairHere);
-      who.append('Paired as ' + (deviceName || 'this browser') + ' \u00b7 ', u);
-    }
+    const u = el('button', 'linkbtn', 'Unpair'); u.type = 'button'; u.addEventListener('click', unpairHere);
+    who.append('Paired as ' + (deviceName || 'this browser') + ' \u00b7 ', u);
   }
-  function unpairHere() {
-    if (confirm('Unpair this browser? It will no longer be able to send messages.')) { setPairDismissed(true); dropDevice(); }
+  async function unpairHere() {
+    if (!confirm('Unpair this browser? It will need a new code to open Mission Control again.')) return;
+    try { await fetch('/api/device/unpair', { method: 'POST', headers: csrf() }); } catch (e) { /* reload shows the state */ }
+    dropDevice();
   }
   function drawChatThreads() {
     if (!state) return;
@@ -835,49 +813,41 @@
     scheduleMarkRead();
   }
   function scheduleMarkRead() {
-    if (!deviceToken || !chatOpenFlag || markTimer || document.visibilityState === 'hidden') return;
+    if (!chatOpenFlag || markTimer || document.visibilityState === 'hidden') return;
     if (!msgRows().some((m) => m.thread === curThread && unreadForIan(m))) return;
     markTimer = setTimeout(async () => {
       markTimer = null;
       try {
-        const r = await fetch('/api/messages/read', { method: 'POST', headers: devHeaders({ 'Content-Type': 'application/json' }), body: JSON.stringify({ thread: curThread }) });
+        const r = await fetch('/api/messages/read', { method: 'POST', headers: csrf({ 'Content-Type': 'application/json' }), body: JSON.stringify({ thread: curThread }) });
         if (r.status === 401) dropDevice();
       } catch (e) { /* the next delta retries */ }
     }, 400);
   }
   async function ackMessage(it, btn) {
-    if (!deviceToken) { openChat(it.thread); return; }
     btn.disabled = true;
     try {
-      const r = await fetch('/api/messages/read', { method: 'POST', headers: devHeaders({ 'Content-Type': 'application/json' }), body: JSON.stringify({ thread: it.thread, id: it.id }) });
+      const r = await fetch('/api/messages/read', { method: 'POST', headers: csrf({ 'Content-Type': 'application/json' }), body: JSON.stringify({ thread: it.thread, id: it.id }) });
       if (r.status === 401) { dropDevice(); throw new Error('unpaired'); }
       if (!r.ok) throw new Error('HTTP ' + r.status);
     } catch (e) { btn.disabled = false; btn.textContent = 'Retry'; }
   }
-  function dropDevice() {
-    deviceToken = ''; deviceName = '';
-    try { localStorage.removeItem(DEV_KEY); } catch (e) { /* ignore */ }
-    syncPairUi(); if (state) drawSummon();
-  }
+  function dropDevice() { location.reload(); }  // no valid cookie: the server answers with the pairing page
   function openChat(t) {
     if (t) curThread = t;
     chatOpenFlag = true; $('chat').hidden = false; syncPairUi(); drawChat();
-    (deviceToken ? $('compose-text') : pairDismissed ? $('chat-close') : $('pair-code')).focus();
+    $('compose-text').focus();
   }
-  function closeChat() { if (!deviceToken) { setPairDismissed(true); syncPairUi(); } chatOpenFlag = false; $('chat').hidden = true; $('chat-open').focus(); }
+  function closeChat() { chatOpenFlag = false; $('chat').hidden = true; $('chat-open').focus(); }
   $('chat-open').addEventListener('click', () => (chatOpenFlag ? closeChat() : openChat()));
   $('chat-close').addEventListener('click', closeChat);
   $('chat').addEventListener('keydown', (e) => { if (e.key === 'Escape') closeChat(); });
-  $('pair-btn').addEventListener('click', () => { setPairDismissed(false); openChat(); });
-  $('pair-show').addEventListener('click', () => { setPairDismissed(false); syncPairUi(); $('pair-code').focus(); });
-  $('pair-skip').addEventListener('click', () => { setPairDismissed(true); syncPairUi(); $('chat-close').focus(); });
   $('compose').addEventListener('submit', async (e) => {
     e.preventDefault();
     const ta = $('compose-text'), text = ta.value.trim();
     if (!text) return;
     $('send').disabled = true;
     try {
-      const r = await fetch('/api/messages', { method: 'POST', headers: devHeaders({ 'Content-Type': 'application/json' }), body: JSON.stringify({ thread: curThread, text }) });
+      const r = await fetch('/api/messages', { method: 'POST', headers: csrf({ 'Content-Type': 'application/json' }), body: JSON.stringify({ thread: curThread, text }) });
       if (r.status === 401) { dropDevice(); throw new Error('This browser is no longer paired.'); }
       if (!r.ok) throw new Error('HTTP ' + r.status);
       ta.value = '';
@@ -889,28 +859,22 @@
   $('compose-text').addEventListener('keydown', (e) => {
     if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); $('compose').requestSubmit(); }
   });
-  $('pairbox').addEventListener('submit', async (e) => {
-    e.preventDefault();
-    $('pair-err').textContent = '';
-    try {
-      const r = await fetch('/api/pair', { method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ code: $('pair-code').value, name: $('pair-name').value || 'browser' }) });
-      const j = await r.json().catch(() => ({}));
-      if (!r.ok) throw new Error(j.error || 'HTTP ' + r.status);
-      deviceToken = j.token; deviceName = j.name;
-      try { localStorage.setItem(DEV_KEY, deviceToken); } catch (err) { /* works until reload */ }
-      $('pair-code').value = '';
-      syncPairUi(); drawChat(); if (state) drawSummon(); $('compose-text').focus();
-    } catch (err) { $('pair-err').textContent = String(err.message || err); }
-  });
   document.addEventListener('visibilitychange', scheduleMarkRead);
-  (async () => {  // is the remembered token still valid?
-    if (!deviceToken) { syncPairUi(); if (!pairDismissed) openChat(); return; }
+  (async () => {
+    // A browser paired before cookies still holds its token in localStorage: trade it for the cookie once, then forget it.
+    let old = ''; try { old = localStorage.getItem('mc-device') || ''; } catch (e) { /* storage unavailable */ }
+    if (old) {
+      try {
+        const r = await fetch('/api/pair/cookie', { method: 'POST', headers: { 'X-MC-Device': old, 'X-MC-CSRF': '1' } });
+        if (r.ok || r.status === 401) { try { localStorage.removeItem('mc-device'); } catch (e) { /* ignore */ } }
+      } catch (e) { /* offline: try again next load */ }
+    }
     try {
-      const r = await fetch('/api/device', { headers: devHeaders() });
-      if (r.status === 401) dropDevice(); else if (r.ok) deviceName = (await r.json()).name || '';
-    } catch (e) { /* offline: keep it */ }
-    syncPairUi(); if (!deviceToken && !pairDismissed) openChat();
+      const r = await fetch('/api/device');
+      if (r.status === 401) return dropDevice();
+      if (r.ok) deviceName = (await r.json()).name || '';
+    } catch (e) { /* offline: keep going */ }
+    syncPairUi();
   })();
 
   // ---- WebSocket with backoff
@@ -933,7 +897,10 @@
         draw(m.collection);
       }
     };
-    ws.onclose = () => retry();
+    ws.onclose = async () => {
+      try { const r = await fetch('/api/device', { cache: 'no-store' }); if (r.status === 401) return dropDevice(); } catch (e) { /* offline */ }
+      retry();
+    };
     ws.onerror = () => { try { ws.close(); } catch (e) { /* ignore */ } };
   }
   function retry() {

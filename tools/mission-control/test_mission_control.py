@@ -25,18 +25,34 @@ def free_port():
         return s.getsockname()[1]
 
 
+class WsRefused(Exception):
+    def __init__(self, status):
+        super().__init__(status)
+        self.status = status
+
+
 class WsTestClient:
     """Minimal blocking WebSocket client (masked text frames)."""
 
-    def __init__(self, port):
+    def __init__(self, port, token=None, cookie=None, device=None, extra=""):
         self.sock = socket.create_connection(("127.0.0.1", port), timeout=5)
         key = base64.b64encode(os.urandom(16)).decode()
-        self.sock.sendall((f"GET /ws HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nUpgrade: websocket\r\n"
+        auth = ""
+        if token:
+            auth += f"Authorization: Bearer {token}\r\n"
+        if cookie:
+            auth += f"Cookie: mc_device={cookie}\r\n"
+        if device:
+            auth += f"X-MC-Device: {device}\r\n"
+        self.sock.sendall((f"GET /ws HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nUpgrade: websocket\r\n{auth}{extra}"
                            f"Connection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n").encode())
         head = b""
         while b"\r\n\r\n" not in head:
             head += self.sock.recv(1)
-        assert head.startswith(b"HTTP/1.1 101"), head
+        self.status = int(head.split(b" ", 2)[1])
+        if self.status != 101:
+            self.sock.close()
+            raise WsRefused(self.status)
         accept = base64.b64encode(hashlib.sha1((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest())
         assert b"Sec-WebSocket-Accept: " + accept in head, head  # browsers reject a wrong accept
 
@@ -120,10 +136,10 @@ class MissionControlTest(unittest.TestCase):
 
     def test_token_file_and_seed(self):
         self.assertEqual(os.stat(self.dir / "token").st_mode & 0o777, 0o600)
-        st = self.req("GET", "/api/state", auth=False)
+        st = self.req("GET", "/api/state")
         self.assertEqual(st["machines"]["rtx"]["updated"], "2026-01-01T00:00:00Z")
         self.assertEqual(list(st["machines"]), ["rtx"])  # dotfile metadata ignored
-        self.assertIn(b"Brook Mission Control", self.req("GET", "/", auth=False))
+        self.assertIn(b"Brook Mission Control", self.req("GET", "/"))
 
     def test_writes_need_token(self):
         body = {"name": "x"}
@@ -138,21 +154,21 @@ class MissionControlTest(unittest.TestCase):
 
     def test_merge_replace_delete(self):
         self.req("PUT", "/api/agents/a1", {"name": "A", "status": "running", "progress": 10, "updated": "old"})
-        row = self.req("GET", "/api/agents/a1", auth=False)
+        row = self.req("GET", "/api/agents/a1")
         self.assertNotEqual(row["updated"], "old")  # server stamps updated
         self.req("PATCH", "/api/agents/a1", {"progress": 40, "detail": "step 2"})
-        row = self.req("GET", "/api/agents/a1", auth=False)
+        row = self.req("GET", "/api/agents/a1")
         self.assertEqual((row["name"], row["status"], row["progress"], row["detail"]), ("A", "running", 40, "step 2"))
         self.req("PATCH", "/api/agents/a1", {"detail": None})
-        self.assertNotIn("detail", self.req("GET", "/api/agents/a1", auth=False))
+        self.assertNotIn("detail", self.req("GET", "/api/agents/a1"))
         self.req("PUT", "/api/agents/a1", {"name": "B"})
-        row = self.req("GET", "/api/agents/a1", auth=False)
+        row = self.req("GET", "/api/agents/a1")
         self.assertEqual(set(row), {"name", "updated"})
         # tasks are not stamped
         self.req("PUT", "/api/tasks/t1", {"title": "T", "status": "queued"})
-        self.assertNotIn("updated", self.req("GET", "/api/tasks/t1", auth=False))
+        self.assertNotIn("updated", self.req("GET", "/api/tasks/t1"))
         self.req("DELETE", "/api/agents/a1")
-        self.assertEqual(self.status_of("GET", "/api/agents/a1", auth=False), 404)
+        self.assertEqual(self.status_of("GET", "/api/agents/a1"), 404)
 
     def test_events_stamped_and_capped(self):
         r = self.req("POST", "/api/events", {"who": "Desktop agent", "text": "hello"})
@@ -160,13 +176,13 @@ class MissionControlTest(unittest.TestCase):
         self.assertTrue(r["row"]["at"].endswith("Z"))
         rows = {f"e{i:04d}": {"at": f"2026-01-01T00:{i // 60:02d}:{i % 60:02d}Z", "who": "w", "text": str(i)} for i in range(600)}
         self.req("POST", "/api/import", {"events": rows})
-        ev = self.req("GET", "/api/events", auth=False)
+        ev = self.req("GET", "/api/events")
         self.assertEqual(len(ev), 500)
         self.assertIn(r["id"], ev)  # newest kept, oldest dropped
         self.assertNotIn("e0000", ev)
 
     def test_websocket_deltas_to_two_clients(self):
-        c1, c2 = WsTestClient(self.port), WsTestClient(self.port)
+        c1, c2 = WsTestClient(self.port, self.token), WsTestClient(self.port, self.token)
         try:
             for c in (c1, c2):
                 first = c.recv()
@@ -220,14 +236,15 @@ class MissionControlTest(unittest.TestCase):
         self.assertTrue(row["file"].endswith(".png"))
         self.assertEqual((self.dir / "media" / row["file"]).read_bytes(), img)
         self.assertFalse(list((self.dir / "media").glob(".up-*")))
-        r = urllib.request.urlopen(f"http://127.0.0.1:{self.port}/media/{res['id']}", timeout=5)  # open read
+        r = urllib.request.urlopen(urllib.request.Request(f"http://127.0.0.1:{self.port}/media/{res['id']}",
+                                                          headers={"Authorization": "Bearer " + self.token}), timeout=5)
         self.assertEqual(r.read(), img)
         self.assertEqual(r.headers["Content-Type"], "image/png")
         self.assertIn("immutable", r.headers["Cache-Control"])
         self.assertEqual(r.headers["X-Content-Type-Options"], "nosniff")
-        self.assertEqual(self.status_of("GET", "/media/nope", auth=False), 404)
-        self.assertEqual(self.status_of("GET", "/media/..%2Fstate.json", auth=False), 404)
-        self.assertIn(res["id"], self.req("GET", "/api/shots", auth=False))
+        self.assertEqual(self.status_of("GET", "/media/nope"), 404)
+        self.assertEqual(self.status_of("GET", "/media/..%2Fstate.json"), 404)
+        self.assertIn(res["id"], self.req("GET", "/api/shots"))
         # header fields work too; bad task id rejected
         r2 = urllib.request.Request(f"http://127.0.0.1:{self.port}/api/media", data=img, method="POST",
                                     headers={"Authorization": "Bearer " + self.token, "X-MC-Caption": "via%20header"})
@@ -240,8 +257,8 @@ class MissionControlTest(unittest.TestCase):
         # plain DELETE archives; ?purge=1 really deletes
         self.req("DELETE", f"/api/shots/{res['id']}")
         self.assertFalse((self.dir / "media" / row["file"]).exists())
-        self.assertEqual(self.status_of("GET", f"/media/{res['id']}", auth=False), 404)
-        self.assertEqual(self.req("GET", f"/archive/{res['row']['at'][:7]}/{row['file']}", auth=False), img)
+        self.assertEqual(self.status_of("GET", f"/media/{res['id']}"), 404)
+        self.assertEqual(self.req("GET", f"/archive/{res['row']['at'][:7]}/{row['file']}"), img)
         st, r3 = self.upload(img)
         self.req("DELETE", f"/api/shots/{r3['id']}?purge=1")
         self.assertFalse(list((self.dir / "media" / "archive").glob(f"*/{r3['row']['file']}")))
@@ -258,14 +275,14 @@ class MissionControlTest(unittest.TestCase):
         st, res = self.upload(webp)
         self.assertEqual((st, res["row"]["w"], res["row"]["h"], res["row"]["file"][-5:]), (201, 100, 50, ".webp"))
         # over the cap: refused with a proper status, nothing stored
-        before = len(self.req("GET", "/api/shots", auth=False))
+        before = len(self.req("GET", "/api/shots"))
         st, res = self.upload(self.png(pad=8 * 1024 * 1024))
         self.assertEqual(st, 413)
-        self.assertEqual(len(self.req("GET", "/api/shots", auth=False)), before)
+        self.assertEqual(len(self.req("GET", "/api/shots")), before)
         self.assertEqual(self.upload(self.png(pad=8 * 1024 * 1024 - 100))[0], 201)  # just under is fine
 
     def test_shots_retention_and_ws_delivery(self):
-        c = WsTestClient(self.port)
+        c = WsTestClient(self.port, self.token)
         try:
             self.assertEqual(c.recv()["type"], "state")
             st, res = self.upload(self.png(), "?task=t1&caption=first")
@@ -283,7 +300,7 @@ class MissionControlTest(unittest.TestCase):
             (media / name).write_bytes(self.png())
             rows[f"old{i:04d}"] = {"at": f"2026-01-01T00:{i // 60:02d}:{i % 60:02d}Z", "caption": str(i), "file": name}
         self.req("POST", "/api/import", {"shots": rows})
-        c = WsTestClient(self.port)
+        c = WsTestClient(self.port, self.token)
         try:
             c.recv()
             st, res = self.upload(self.png())
@@ -291,7 +308,7 @@ class MissionControlTest(unittest.TestCase):
             self.assertEqual([(m["type"], m["id"]) for m in got], [("put", res["id"]), ("delete", "old0000")])
         finally:
             c.close()
-        shots = self.req("GET", "/api/shots", auth=False)
+        shots = self.req("GET", "/api/shots")
         self.assertEqual(len(shots), 300)
         self.assertNotIn("old0000", shots)
         self.assertFalse((media / "old0000.png").exists())  # moved, not deleted
@@ -299,39 +316,39 @@ class MissionControlTest(unittest.TestCase):
         self.assertTrue((media / "old0001.png").exists())
         index = [json.loads(l) for l in (media / "archive.jsonl").read_text().splitlines()]
         self.assertEqual([(r["id"], r["month"], r["caption"]) for r in index], [("old0000", "2026-01", "0")])
-        self.assertIn(b"2026-01", self.req("GET", "/archive", auth=False))
-        self.assertIn(b"old0000.png", self.req("GET", "/archive?month=2026-01", auth=False))
-        self.assertEqual(self.status_of("GET", "/archive/2026-01/..%2Ftoken", auth=False), 404)
+        self.assertIn(b"2026-01", self.req("GET", "/archive"))
+        self.assertIn(b"old0000.png", self.req("GET", "/archive?month=2026-01"))
+        self.assertEqual(self.status_of("GET", "/archive/2026-01/..%2Ftoken"), 404)
         self.stop()
         self.start()
-        self.assertEqual(len(self.req("GET", "/api/shots", auth=False)), 300)
+        self.assertEqual(len(self.req("GET", "/api/shots")), 300)
 
     # ---- summoning Ian
     def test_ack_needs_no_token_and_is_validated(self):
         self.req("PUT", "/api/agents/a1", {"name": "A", "status": "needs-ian", "detail": "Switch the KVM"})
         body = {"collection": "agents", "id": "a1", "detail": "Switch the KVM"}
-        r = self.req("POST", "/api/ack", body, auth=False)
+        r = self.hreq("POST", "/api/ack", body, device=self.dev())
         self.assertEqual((r["id"], r["row"]["collection"], r["row"]["id"]), ("agents:a1", "agents", "a1"))
         self.assertTrue(r["row"]["at"].endswith("Z"))
-        self.assertEqual(self.req("GET", "/api/acks/agents:a1", auth=False)["detail"], "Switch the KVM")
-        self.assertIn("agents:a1", self.req("GET", "/api/state", auth=False)["acks"])
-        self.assertEqual(self.status_of("POST", "/api/ack", {"collection": "agents", "id": "nope"}, auth=False), 404)
-        self.assertEqual(self.status_of("POST", "/api/ack", {"collection": "events", "id": "x"}, auth=False), 400)
-        self.assertEqual(self.status_of("POST", "/api/ack", {"collection": "agents", "id": "bad id"}, auth=False), 400)
+        self.assertEqual(self.req("GET", "/api/acks/agents:a1")["detail"], "Switch the KVM")
+        self.assertIn("agents:a1", self.req("GET", "/api/state")["acks"])
+        self.assertEqual(self.hstatus("POST", "/api/ack", {"collection": "agents", "id": "nope"}, device=self.dev()), 404)
+        self.assertEqual(self.hstatus("POST", "/api/ack", {"collection": "events", "id": "x"}, device=self.dev()), 400)
+        self.assertEqual(self.hstatus("POST", "/api/ack", {"collection": "agents", "id": "bad id"}, device=self.dev()), 400)
         # other writes to acks still need the token
         self.assertEqual(self.status_of("PUT", "/api/acks/x", {"id": "x"}, auth=False), 401)
 
     def test_summon_needs_token_and_acks_over_websocket(self):
         self.assertEqual(self.status_of("POST", "/api/summon", {"message": "hi"}, auth=False), 401)
         self.assertEqual(self.status_of("POST", "/api/summon", {"message": " "}), 400)
-        ws = WsTestClient(self.port)
+        ws = WsTestClient(self.port, self.token)
         try:
             self.assertEqual(ws.recv()["type"], "state")
             r = self.req("POST", "/api/summon", {"who": "Desktop agent", "message": "Switch the KVM"})
             sid = r["id"]
             m = ws.recv()
             self.assertEqual((m["type"], m["collection"], m["id"], m["row"]["message"]), ("put", "summons", sid, "Switch the KVM"))
-            self.req("POST", "/api/ack", {"collection": "summons", "id": sid}, auth=False)
+            self.hreq("POST", "/api/ack", {"collection": "summons", "id": sid}, device=self.dev())
             m = ws.recv()
             self.assertEqual((m["type"], m["collection"], m["id"]), ("put", "acks", f"summons:{sid}"))
             self.assertEqual((m["row"]["collection"], m["row"]["id"]), ("summons", sid))
@@ -348,7 +365,7 @@ class MissionControlTest(unittest.TestCase):
         p = self.mc("wait-ack", "agents", "a1", "--timeout", "10", "--interval", "0.2")
         time.sleep(0.8)
         self.assertIsNone(p.poll())  # still blocked
-        self.req("POST", "/api/ack", {"collection": "agents", "id": "a1", "detail": "d"}, auth=False)
+        self.hreq("POST", "/api/ack", {"collection": "agents", "id": "a1", "detail": "d"}, device=self.dev())
         out, err = p.communicate(timeout=10)
         self.assertEqual(p.returncode, 0, err)
         self.assertEqual(json.loads(out)["id"], "a1")
@@ -361,8 +378,8 @@ class MissionControlTest(unittest.TestCase):
     def test_mc_summon_wait(self):
         p = self.mc("summon", "--who", "t", "--wait", "--timeout", "10", "--interval", "0.2", "Please", "look")
         sid = p.stdout.readline().strip()
-        self.assertEqual(self.req("GET", f"/api/summons/{sid}", auth=False)["message"], "Please look")
-        self.req("POST", "/api/ack", {"collection": "summons", "id": sid}, auth=False)
+        self.assertEqual(self.req("GET", f"/api/summons/{sid}")["message"], "Please look")
+        self.hreq("POST", "/api/ack", {"collection": "summons", "id": sid}, device=self.dev())
         out, err = p.communicate(timeout=10)
         self.assertEqual(p.returncode, 0, err)
         self.assertEqual(json.loads(out)["id"], sid)
@@ -371,7 +388,7 @@ class MissionControlTest(unittest.TestCase):
         rows = {f"s{i:04d}": {"at": f"2026-01-01T00:{i // 60:02d}:{i % 60:02d}Z", "who": "w", "message": str(i)} for i in range(100)}
         self.req("POST", "/api/import", {"summons": rows})
         self.req("POST", "/api/summon", {"message": "newest"})
-        sm = self.req("GET", "/api/summons", auth=False)
+        sm = self.req("GET", "/api/summons")
         self.assertEqual(len(sm), 100)
         self.assertNotIn("s0000", sm)
 
@@ -382,20 +399,21 @@ class MissionControlTest(unittest.TestCase):
         self.stop()
         self.assertFalse(list(self.dir.glob(".state-*.tmp")))
         self.start()
-        st = self.req("GET", "/api/state", auth=False)
+        st = self.req("GET", "/api/state")
         self.assertEqual(st["tasks"]["t1"]["title"], "Persist me")
         self.assertEqual([e["text"] for e in st["events"].values()], ["kept"])
         self.assertEqual(st["machines"], {})  # seed is not re-imported once state exists
         self.assertEqual((self.dir / "token").read_text().strip(), self.token)
 
     # ---- pairing and chat
-    def hreq(self, method, path, body=None, device=None, bearer=None):
+    def hreq(self, method, path, body=None, device=None, bearer=None, anon=False):
+        """JSON request; defaults to the agent token unless a device token (X-MC-Device) is given or anon=True."""
         data = None if body is None else json.dumps(body).encode()
         r = urllib.request.Request(f"http://127.0.0.1:{self.port}{path}", data=data, method=method)
         if device:
             r.add_header("X-MC-Device", device)
-        if bearer:
-            r.add_header("Authorization", "Bearer " + bearer)
+        if bearer or not (device or anon):
+            r.add_header("Authorization", "Bearer " + (bearer or self.token))
         with urllib.request.urlopen(r, timeout=5) as resp:
             return json.loads(resp.read())
 
@@ -406,26 +424,58 @@ class MissionControlTest(unittest.TestCase):
         except urllib.error.HTTPError as e:
             return e.code
 
+    def pair_raw(self, name="phone", code=None):
+        """Pair and return (name, Set-Cookie header value)."""
+        code = code or self.req("POST", "/api/pair/code", {})["code"]
+        r = urllib.request.Request(f"http://127.0.0.1:{self.port}/api/pair", data=json.dumps({"code": code, "name": name}).encode(), method="POST")
+        with urllib.request.urlopen(r, timeout=5) as resp:
+            return json.loads(resp.read())["name"], resp.headers["Set-Cookie"]
+
     def pair(self, name="phone"):
-        code = self.req("POST", "/api/pair/code", {})["code"]
-        return self.hreq("POST", "/api/pair", {"code": code, "name": name})["token"]
+        """Pair and return the device token (taken from the cookie the server sets)."""
+        return self.pair_raw(name)[1].split(";")[0].split("=", 1)[1]
+
+    def dev(self):
+        if not hasattr(self, "_dev"):
+            self._dev = self.pair("ack-device")
+        return self._dev
+
+    def creq(self, method, path, body=None, cookie=None, csrf=True, extra=None):
+        """Request authenticated only by the cookie (like a browser). Returns (status, headers, raw body)."""
+        data = None if body is None else json.dumps(body).encode()
+        r = urllib.request.Request(f"http://127.0.0.1:{self.port}{path}", data=data, method=method)
+        if cookie:
+            r.add_header("Cookie", "mc_device=" + cookie)
+        if csrf:
+            r.add_header("X-MC-CSRF", "1")
+        for k, v in (extra or {}).items():
+            r.add_header(k, v)
+        try:
+            with urllib.request.urlopen(r, timeout=5) as resp:
+                return resp.status, resp.headers, resp.read()
+        except urllib.error.HTTPError as e:
+            return e.code, e.headers, e.read()
 
     def test_pairing_code_single_use_and_device_token(self):
         self.assertEqual(self.status_of("POST", "/api/pair/code", {}, auth=False), 401)  # code needs the agent token
         c = self.req("POST", "/api/pair/code", {})
         self.assertRegex(c["code"], r"^[A-Z2-9]{4}-[A-Z2-9]{4}$")
         self.assertEqual(c["ttl"], 600)
-        r = self.hreq("POST", "/api/pair", {"code": c["code"].lower(), "name": "Ian phone"})
+        rq = urllib.request.Request(f"http://127.0.0.1:{self.port}/api/pair", method="POST",
+                                    data=json.dumps({"code": c["code"].lower(), "name": "Ian phone"}).encode())
+        with urllib.request.urlopen(rq, timeout=5) as resp:
+            r, cookie = json.loads(resp.read()), resp.headers["Set-Cookie"]
         self.assertEqual(r["name"], "Ian phone")
-        self.assertEqual(self.hstatus("POST", "/api/pair", {"code": c["code"], "name": "again"}), 401)  # single use
-        tok = r["token"]
+        self.assertNotIn("token", r)  # the secret only travels in the HttpOnly cookie
+        self.assertEqual(self.hstatus("POST", "/api/pair", {"code": c["code"], "name": "again"}, anon=True), 401)  # single use
+        tok = cookie.split(";")[0].split("=", 1)[1]
         self.assertGreaterEqual(len(tok), 32)
         self.assertEqual(self.hreq("GET", "/api/device", device=tok)["name"], "Ian phone")
         # stored hashed, mode 600, no plaintext token
         raw = (self.dir / "devices.json").read_text()
         self.assertNotIn(tok, raw)
         self.assertEqual(os.stat(self.dir / "devices.json").st_mode & 0o777, 0o600)
-        self.assertEqual(self.hstatus("GET", "/api/device"), 401)
+        self.assertEqual(self.hstatus("GET", "/api/device", anon=True), 401)
         self.assertEqual(self.hstatus("GET", "/api/device", device="nope"), 401)
         # a duplicate device name gets a suffix
         self.assertEqual(self.pair("Ian phone") and True, True)
@@ -448,7 +498,7 @@ class MissionControlTest(unittest.TestCase):
         env = dict(os.environ)
         # expiry: patch the TTL through a tiny wrapper process
         wrapper = self.dir / "short.py"
-        wrapper.write_text("import sys, runpy\nsys.path.insert(0, %r)\nimport server\nserver.PAIR_TTL = 1\n"
+        wrapper.write_text("import sys, runpy\nsys.path.insert(0, %r)\nimport server\nserver.PAIR_TTL = 1\nserver.PAIR_IP_FREE = 1000\n"
                            "sys.argv = ['server.py'] + sys.argv[1:]\nserver.main()\n" % str(HERE))
         self.proc = subprocess.Popen(
             [sys.executable, str(wrapper), "--bind", "127.0.0.1", "--port", str(self.port), "--state", str(self.dir / "state.json"),
@@ -462,16 +512,16 @@ class MissionControlTest(unittest.TestCase):
                 time.sleep(0.05)
         code = self.req("POST", "/api/pair/code", {})["code"]
         time.sleep(1.3)
-        self.assertEqual(self.hstatus("POST", "/api/pair", {"code": code, "name": "late"}), 401)
+        self.assertEqual(self.hstatus("POST", "/api/pair", {"code": code, "name": "late"}, anon=True), 401)
         # five wrong guesses discard every pending code
         code = self.req("POST", "/api/pair/code", {})["code"]
         for _ in range(5):
-            self.assertEqual(self.hstatus("POST", "/api/pair", {"code": "AAAA-AAAA"}), 401)
-        self.assertEqual(self.hstatus("POST", "/api/pair", {"code": code}), 401)
+            self.assertEqual(self.hstatus("POST", "/api/pair", {"code": "AAAA-AAAA"}, anon=True), 401)
+        self.assertEqual(self.hstatus("POST", "/api/pair", {"code": code}, anon=True), 401)
 
     def test_messages_post_and_read_with_both_auth_types(self):
         tok = self.pair()
-        self.assertEqual(self.hstatus("POST", "/api/messages", {"thread": "coordinator", "text": "hi"}), 401)  # no token
+        self.assertEqual(self.hstatus("POST", "/api/messages", {"thread": "coordinator", "text": "hi"}, anon=True), 401)  # no token
         self.assertEqual(self.hstatus("POST", "/api/messages", {"thread": "coordinator", "text": "hi"}, device="bad"), 401)
         m1 = self.hreq("POST", "/api/messages", {"thread": "coordinator", "text": "hello", "from": "spoof"}, device=tok)
         self.assertEqual(m1["row"]["from"], "ian")  # a device always posts as ian
@@ -495,7 +545,7 @@ class MissionControlTest(unittest.TestCase):
         self.assertEqual([m["id"] for m in self.hreq("GET", f"/api/messages?since={m1['id']}")["messages"]], [m2["id"]])
         self.assertEqual(len(self.hreq("GET", "/api/messages?unread_by=ian")["messages"]), 1)  # his own are never unread to him
         # read receipts: device marks as ian; agent token marks as an agent
-        self.assertEqual(self.hstatus("POST", "/api/messages/read", {"thread": "ian"}), 401)
+        self.assertEqual(self.hstatus("POST", "/api/messages/read", {"thread": "ian"}, anon=True), 401)
         # regression: acknowledging one message must not mark its whole thread read
         ma = self.hreq("POST", "/api/messages", {"thread": "t-ack", "from": "a", "to": "ian", "text": "one"}, bearer=self.token)
         mb = self.hreq("POST", "/api/messages", {"thread": "t-ack", "from": "a", "to": "ian", "text": "two"}, bearer=self.token)
@@ -510,11 +560,11 @@ class MissionControlTest(unittest.TestCase):
         self.assertEqual(self.hreq("GET", "/api/messages?thread=agent-1")["messages"][0]["readBy"], ["ian"])
         self.assertEqual(self.hreq("POST", "/api/messages/read", {"thread": "coordinator", "by": "coordinator"}, bearer=self.token)["marked"], 1)
         self.assertEqual(self.hreq("GET", "/api/messages?thread=coordinator&unread_by=coordinator")["messages"], [])
-        self.assertIn(m1["id"], self.req("GET", "/api/state", auth=False)["messages"])
+        self.assertIn(m1["id"], self.req("GET", "/api/state")["messages"])
 
     def test_messages_websocket_delivery(self):
         tok = self.pair()
-        ws = WsTestClient(self.port)
+        ws = WsTestClient(self.port, self.token)
         self.assertEqual(ws.recv()["type"], "state")
         m = self.hreq("POST", "/api/messages", {"thread": "codex", "text": "build it"}, device=tok)
         ev = ws.recv()
@@ -534,7 +584,7 @@ class MissionControlTest(unittest.TestCase):
         for i in range(3):
             r = self.hreq("POST", "/api/messages", {"thread": "all", "from": "a", "text": f"new{i}"}, bearer=self.token)
         self.assertEqual(r["id"], "m000002003")
-        st = self.req("GET", "/api/messages", auth=False)["messages"]
+        st = self.req("GET", "/api/messages")["messages"]
         self.assertEqual(len(st), 2000)
         self.assertEqual(st[0]["id"], "m000000004")
         lines = [json.loads(l) for l in (self.dir / "messages-archive.jsonl").read_text().splitlines()]
@@ -639,12 +689,177 @@ class MissionControlTest(unittest.TestCase):
         out, err = self.mc("pair").communicate(timeout=10)
         self.assertIn("Pairing code: ", out, err)
         code = out.split("Pairing code: ")[1].split()[0]
-        tok = self.hreq("POST", "/api/pair", {"code": code, "name": "laptop"})["token"]
+        tok = self.pair_raw("laptop", code)[1].split(";")[0].split("=", 1)[1]
         out, _ = self.mc("devices").communicate(timeout=10)
         self.assertTrue(out.startswith("laptop\t"))
         self.assertNotIn(tok, out)
         self.mc("unpair", "laptop").communicate(timeout=10)
         self.assertEqual(self.hstatus("GET", "/api/device", device=tok), 401)
+
+
+    # ---- lock-down: nothing without the agent token or a paired device
+    def raw_status(self, path, method="GET", extra=None):
+        st, hd, body = self.creq(method, path, csrf=False, extra=extra)
+        return st, body
+
+    def test_unauthenticated_requests_are_refused(self):
+        self.req("PUT", "/api/agents/a1", {"name": "Secret agent"})
+        for path in ("/api/state", "/api/agents", "/api/agents/a1", "/api/messages", "/api/shots", "/api/acks/x:y",
+                     "/media/x", "/archive", "/archive?month=2026-01", "/archive/2026-01/x.png", "/api/devices", "/api/device",
+                     "/nope"):
+            st, body = self.raw_status(path)
+            self.assertEqual(st, 401, path)
+            self.assertNotIn(b"Secret agent", body)
+        for bad in ({"Authorization": "Bearer wrong-token-wrong"}, {"X-MC-Device": "nope"}, {"Cookie": "mc_device=nope"}):
+            self.assertEqual(self.raw_status("/api/state", extra=bad)[0], 401)
+        # `/` is a minimal pairing page: no board data, no names, no counts
+        st, body = self.raw_status("/")
+        self.assertEqual(st, 200)
+        self.assertIn(b"/api/pair", body)
+        for leak in (b"RTX", b"Secret agent", b"/api/state", b"/ws", b"agents"):
+            self.assertNotIn(leak, body)
+        self.assertIn(b"Brook Mission Control", self.req("GET", "/"))  # the agent token gets the real page
+        self.assertEqual(self.raw_status("/healthz")[1].strip(), b'{"ok": true}')  # liveness only
+        with self.assertRaises(WsRefused) as cm:
+            WsTestClient(self.port)
+        self.assertEqual(cm.exception.status, 401)
+        with self.assertRaises(WsRefused):
+            WsTestClient(self.port, "wrong-token-wrong")
+        with self.assertRaises(WsRefused):
+            WsTestClient(self.port, cookie="nope")
+        # acknowledging is Ian's: a paired device only, not the agent token
+        self.req("PUT", "/api/agents/a1", {"name": "A", "status": "needs-ian"})
+        self.assertEqual(self.status_of("POST", "/api/ack", {"collection": "agents", "id": "a1"}), 403)
+        self.assertEqual(self.status_of("POST", "/api/ack", {"collection": "agents", "id": "a1"}, auth=False), 401)
+
+    def test_cookie_flow_and_csrf(self):
+        name, cookie = self.pair_raw("Ian phone")
+        self.assertEqual(name, "Ian phone")
+        attrs = [a.strip() for a in cookie.split(";")]
+        tok = attrs[0].split("=", 1)[1]
+        self.assertTrue(attrs[0].startswith("mc_device="))
+        for want in ("HttpOnly", "SameSite=Strict", "Path=/"):
+            self.assertIn(want, attrs)
+        self.assertNotIn("Secure", attrs)
+        age = [a for a in attrs if a.startswith("Max-Age=")]
+        self.assertGreaterEqual(int(age[0].split("=")[1]), 86400 * 300)
+        # the cookie alone authenticates the page, API, media, archive and WebSocket
+        st, _, body = self.creq("GET", "/", cookie=tok, csrf=False)
+        self.assertEqual((st, b"Brook Mission Control" in body), (200, True))
+        self.assertEqual(self.creq("GET", "/api/state", cookie=tok, csrf=False)[0], 200)
+        self.assertEqual(self.creq("GET", "/media/nope", cookie=tok, csrf=False)[0], 404)
+        self.assertEqual(self.creq("GET", "/archive", cookie=tok, csrf=False)[0], 200)
+        self.assertEqual(json.loads(self.creq("GET", "/api/device", cookie=tok, csrf=False)[2])["name"], "Ian phone")
+        ws = WsTestClient(self.port, cookie=tok)
+        self.assertEqual(ws.recv()["type"], "state")
+        ws.close()
+        # cross-site WebSocket handshakes are refused even with a valid cookie
+        with self.assertRaises(WsRefused) as cm:
+            WsTestClient(self.port, cookie=tok, extra="Origin: http://evil.example\r\n")
+        self.assertEqual(cm.exception.status, 403)
+        # CSRF: a cookie-authenticated write needs the custom header
+        msg = {"thread": "coordinator", "text": "hi"}
+        self.assertEqual(self.creq("POST", "/api/messages", msg, cookie=tok, csrf=False)[0], 403)
+        st, _, body = self.creq("POST", "/api/messages", msg, cookie=tok)
+        self.assertEqual((st, json.loads(body)["row"]["from"]), (201, "ian"))
+        self.assertEqual(self.creq("POST", "/api/messages/read", {"thread": "coordinator"}, cookie=tok, csrf=False)[0], 403)
+        self.assertEqual(self.creq("POST", "/api/messages/read", {"thread": "coordinator"}, cookie=tok)[0], 200)
+        self.req("PUT", "/api/agents/a1", {"name": "A", "status": "needs-ian"})
+        ack = {"collection": "agents", "id": "a1"}
+        self.assertEqual(self.creq("POST", "/api/ack", ack, cookie=tok, csrf=False)[0], 403)
+        self.assertEqual(self.creq("POST", "/api/ack", ack, cookie=tok)[0], 200)
+        # a device never gets agent-only writes, with or without the header
+        self.assertEqual(self.creq("PUT", "/api/agents/a2", {"name": "x"}, cookie=tok)[0], 401)
+        # the agent token is not subject to the CSRF header
+        self.assertEqual(self.status_of("PUT", "/api/agents/a3", {"name": "x"}), 200)
+        # a device forgets itself: cookie cleared, token revoked
+        st, hd, _ = self.creq("POST", "/api/device/unpair", cookie=tok)
+        self.assertEqual(st, 200)
+        self.assertIn("Max-Age=0", hd["Set-Cookie"])
+        self.assertEqual(self.creq("GET", "/api/state", cookie=tok, csrf=False)[0], 401)
+
+    def test_header_token_migrates_to_cookie(self):
+        tok = self.pair("Old browser")  # a browser paired before cookies holds this in localStorage
+        self.assertEqual(self.creq("GET", "/api/state", cookie=tok, csrf=False)[0], 200)
+        self.assertEqual(self.creq("GET", "/api/state", csrf=False, extra={"X-MC-Device": tok})[0], 200)  # header still accepted
+        self.assertEqual(self.creq("POST", "/api/pair/cookie", extra={"X-MC-Device": "nope"})[0], 401)
+        self.assertEqual(self.creq("POST", "/api/pair/cookie")[0], 401)
+        self.assertEqual(self.creq("POST", "/api/pair/cookie", cookie=tok)[0], 401)  # the header is what authenticates it
+        st, hd, body = self.creq("POST", "/api/pair/cookie", extra={"X-MC-Device": tok})
+        self.assertEqual((st, json.loads(body)["name"]), (200, "Old browser"))
+        self.assertIn(f"mc_device={tok}", hd["Set-Cookie"])
+        for want in ("HttpOnly", "SameSite=Strict", "Path=/"):
+            self.assertIn(want, hd["Set-Cookie"])
+        # survives a restart: devices.json is unchanged, so already-paired browsers keep working
+        self.stop()
+        self.start()
+        self.assertEqual(self.creq("GET", "/api/state", cookie=tok, csrf=False)[0], 200)
+
+    def test_revoking_a_device_closes_its_websocket(self):
+        _, tok = self.pair_raw("Ian phone")
+        tok = tok.split(";")[0].split("=", 1)[1]
+        other = self.pair("Other")
+        ws, ws2, agent = WsTestClient(self.port, cookie=tok), WsTestClient(self.port, device=other), WsTestClient(self.port, self.token)
+        for c in (ws, ws2, agent):
+            self.assertEqual(c.recv()["type"], "state")
+        self.req("DELETE", "/api/devices/Ian%20phone")
+        ws.sock.settimeout(3)
+        with self.assertRaises((ConnectionError, OSError)):
+            ws.recv()
+        self.assertEqual(self.creq("GET", "/api/state", cookie=tok, csrf=False)[0], 401)
+        with self.assertRaises(WsRefused):
+            WsTestClient(self.port, cookie=tok)
+        self.req("POST", "/api/events", {"who": "t", "text": "still here"})  # other sockets are untouched
+        for c in (ws2, agent):
+            self.assertEqual(c.recv()["row"]["text"], "still here")
+            c.close()
+
+    def test_pairing_backs_off_per_ip(self):
+        code = self.req("POST", "/api/pair/code", {})["code"]
+        for _ in range(3):
+            self.assertEqual(self.hstatus("POST", "/api/pair", {"code": "AAAA-AAAA"}, anon=True), 401)
+        # the third failure starts a back-off: even the right code is refused for now
+        self.assertEqual(self.hstatus("POST", "/api/pair", {"code": code}, anon=True), 429)
+        self.assertEqual(self.hstatus("POST", "/api/pair", {"code": code}, anon=True), 429)
+        time.sleep(2.2)
+        self.assertEqual(self.hreq("POST", "/api/pair", {"code": code}, anon=True)["name"], "browser")  # back-off over, code intact
+
+    def test_mc_get_and_wait_msg_authenticate(self):
+        out, err = self.mc("get", "agents").communicate(timeout=10)
+        self.assertEqual(out.strip(), "{}", err)
+        env = dict(os.environ, MC_URL=f"http://127.0.0.1:{self.port}", MC_TOKEN="wrong-token-wrong")
+        p = subprocess.Popen([sys.executable, str(HERE / "mc"), "get", "agents"], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        self.assertNotEqual(p.wait(10), 0)
+        # wait-msg re-reads the token file: a wrong/stale token just retries until the file is fixed
+        tokfile = self.dir / "mc-token"
+        tokfile.write_text("wrong-token-wrong\n")
+        env = {k: v for k, v in os.environ.items() if k != "MC_TOKEN"}
+        env.update(MC_URL=f"http://127.0.0.1:{self.port}", MC_TOKEN_FILE=str(tokfile))
+        p = subprocess.Popen([sys.executable, str(HERE / "mc"), "wait-msg", "coordinator", "--timeout", "20", "--from", "ian", "--interval", "0.3"],
+                             env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        time.sleep(1.0)
+        self.assertIsNone(p.poll())
+        tokfile.write_text(self.token + "\n")
+        time.sleep(1.0)
+        tok = self.pair()
+        self.hreq("POST", "/api/messages", {"thread": "coordinator", "text": "auth works"}, device=tok)
+        out, err = p.communicate(timeout=25)
+        self.assertEqual(p.returncode, 0, err)
+        self.assertIn("ian -> coordinator: auth works", out)
+
+    def test_mc_wait_msg_survives_restart_with_auth(self):
+        # the websocket must reconnect with the Bearer token after the server restarts
+        p = self.mc("wait-msg", "coordinator", "--timeout", "30", "--interval", "0.3", "--from", "ian")
+        time.sleep(0.8)
+        self.stop()
+        time.sleep(0.5)
+        self.start()
+        time.sleep(2.5)
+        self.assertIsNone(p.poll())
+        self.hreq("POST", "/api/messages", {"thread": "coordinator", "text": "post-restart"}, device=self.pair())
+        out, err = p.communicate(timeout=20)
+        self.assertEqual(p.returncode, 0, err)
+        self.assertIn("post-restart", out)
 
 
 if __name__ == "__main__":

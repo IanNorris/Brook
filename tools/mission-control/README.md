@@ -4,8 +4,8 @@ A small status board for the build host. Agents, scripts and machines push
 status in over HTTP; browsers on the LAN watch it update live over a
 WebSocket. Standard-library Python 3, one asyncio process, no dependencies.
 
-- Page: `http://<build-host>:9150/` (LAN and localhost)
-- Read API: `GET /api/state`, `GET /api/<collection>`, `GET /api/<collection>/<id>`, `GET /healthz`
+- Page: `http://<build-host>:9150/` (LAN and localhost). Nothing is readable without the agent token or a paired browser; see Access control below.
+- Read API (agent token or paired device): `GET /api/state`, `GET /api/<collection>`, `GET /api/<collection>/<id>`, `GET /healthz`
 - Write API (needs `Authorization: Bearer <token>`):
   `PUT /api/<collection>/<id>` (replace), `PATCH` (merge; a `null` value
   removes a field), `DELETE`, `POST /api/events` with `{who, text}` (server
@@ -43,7 +43,8 @@ checkout moves. Overrides (`MC_PORT`, `MC_BIND`, `MC_DATA_DIR`) go in
 
 Row commands merge; `--replace` sends the whole row, `--unset f` drops a field,
 `--set k=v` sets any other field. Env: `MC_URL` (default
-`http://127.0.0.1:9150`), `MC_TOKEN_FILE` or `MC_TOKEN`.
+`http://127.0.0.1:9150`), `MC_TOKEN_FILE` or `MC_TOKEN`. All of `mc` (reads, `get`, `wait-msg` and its WebSocket) sends
+the Bearer token; `wait-msg` re-reads the token file on every reconnect.
 
 ## Summon Ian
 
@@ -65,8 +66,8 @@ anything waits (snooze 30 min in the panel), flashes the tab title and turns
 the favicon dot orange. Sound needs one click on "Enable sound" in the header (a "Test sound" button sits beside it; after a reload, any click resumes audio, and the summon panel shows "Click to enable sound" while the browser still blocks it)
 (remembered in localStorage; browsers block audio until a user gesture).
 
-- `POST /api/ack {collection: agents|tasks|summons, id, detail?}` is open on
-  the LAN (no token). It records `acks/<collection>:<id>` = `{id, collection, at, detail}`
+- `POST /api/ack {collection: agents|tasks|summons, id, detail?}` needs a
+  paired device (cookie plus `X-MC-CSRF`; the agent token is refused). It records `acks/<collection>:<id>` = `{id, collection, at, detail}`
   and pushes it over the WebSocket. A row counts as acknowledged while its
   `detail` equals the acked one; a new detail re-summons Ian.
 - `POST /api/summon {message, who?}` (token required) creates `summons/<id>`
@@ -85,7 +86,7 @@ Uploads the image (PNG/JPEG/WebP, magic bytes checked, max 8 MB) via
 `X-MC-Task/Agent/Caption` headers, percent-encoded) and posts a feed event
 `who=<agent or $MC_WHO>`, `text=<caption>` carrying `shot=<id>` (`--no-event` skips it).
 Rows live in the `shots` collection (`{task?, agent?, caption, at, file, w?, h?}`);
-files are served openly at `GET /media/<id>` (immutable cache) and shown as
+files are served at `GET /media/<id>` (auth required like everything else) (immutable cache) and shown as
 thumbnails on task rows, in "Latest screenshots", and in the feed, with a
 keyboard-friendly lightbox (Esc, left/right). Thumbnails are the originals
 scaled by CSS.
@@ -114,19 +115,39 @@ wrote and who it is for (`to: ian` for replies). Old messages in a separate
 `state.json`; older ones are appended to `<MC_DATA_DIR>/messages-archive.jsonl`
 (never deleted).
 
-**Pairing (how Ian gets to send).** Anyone on the LAN can view the board, so
-sending needs a paired browser. On the host run `mc pair`: it prints a code like
-`ABCD-2345`, valid 10 minutes and usable once (five wrong guesses discard all
-pending codes). Opening the page prompts once (an inline, dismissible
-form at the top of the chat drawer; the dismissal is remembered for the session),
-or click "Pair this browser", enter the code and a device name. Once paired the
-form is hidden and the chat header shows "Paired as <name> · Unpair". The server returns a long random device token; the page
-keeps it in localStorage and sends it as `X-MC-Device`. The server stores only its
-SHA-256 in `<MC_DATA_DIR>/devices.json` (mode 600) with the name and created time.
-`mc devices` lists paired browsers, `mc unpair <name>` revokes one (its next
-request gets 401 and the page falls back to the pairing form). The agent write
-token is never sent to the page. A device token only authorizes posting
-messages as `ian` and marking them read, nothing else.
+**Access control: nothing is open.** Every route needs either the agent token
+(`Authorization: Bearer <token>`; `mc` and agents) or a paired device. There is no
+localhost exception. An unauthenticated browser gets only a minimal pairing page at `/`
+(a code box and a device name; no board data, names or counts); everything else,
+including `/api/*`, `/ws`, `/media`, `/archive`, answers 401. The only unauthenticated
+endpoints are `POST /api/pair` (rate-limited), `POST /api/pair/cookie` (needs the old
+`X-MC-Device` header) and `GET /healthz`, which returns just `{"ok": true}`.
+
+**Pairing.** On the host run `mc pair`: it prints a code like
+`ABCD-2345`, valid 10 minutes and usable once. Open the page, enter the code and a
+device name. The server replies with `Set-Cookie: mc_device=<token>; HttpOnly;
+SameSite=Strict; Path=/; Max-Age=34560000` (no `Secure`: LAN http), so the page, `/ws`,
+media, archive and API all authenticate without JavaScript ever seeing the secret. The server
+stores only the SHA-256 in `<MC_DATA_DIR>/devices.json` (mode 600) with the name and
+created time. The chat header shows "Paired as <name> · Unpair" (`POST /api/device/unpair`
+revokes this device and clears the cookie). `mc devices` lists paired browsers, `mc unpair
+<name>` revokes one: its cookie stops working at once and its live WebSocket connections
+are closed; the page then shows the pairing page.
+Rate limiting: five wrong codes (any address) discard all pending codes; each address also
+backs off after 3 wrong codes (2 s, doubling to 5 min; HTTP 429, forgotten after 15 min
+of quiet).
+**CSRF.** A write authenticated only by the cookie must also carry a custom header
+(`X-MC-CSRF: 1`, which the page sets on every fetch); without it the server answers 403.
+Together with SameSite=Strict this blocks cross-site form posts. The WebSocket upgrade
+checks the cookie (or Bearer / `X-MC-Device`) and answers 401 before upgrading, and
+refuses a cross-origin `Origin`. Requests with the Bearer token or the `X-MC-Device`
+header need no CSRF header.
+**Migration.** `X-MC-Device` is still accepted. A browser paired before cookies holds
+its token in localStorage; the pairing page (and the main page) posts it once to
+`POST /api/pair/cookie` (authenticated by that header), which sets the cookie, then
+deletes the localStorage copy, so no re-pairing is needed. The agent write
+token is never sent to the page. A device authorizes only posting messages as `ian`,
+marking them read, acknowledging, and reading; every other write needs the agent token.
 
 **API.** `POST /api/messages {thread, text}` (paired device: `from` is forced to
 `ian`, `to` is the thread; agent token: also `from: <agent-id>` and optional
@@ -136,8 +157,8 @@ legacy `thread: "ian"` is stored in the sender's own thread with `to: ian`) retu
 `{messages: [...]}` oldest first. `POST /api/messages/read {thread}` marks the
 other parties' messages in the thread read (device: by `ian`; agent token: also
 `by: <id>`), adding to `readBy`. New messages and read receipts are pushed over the
-WebSocket as ordinary `put` deltas on `messages`. Reads are open like the rest of
-the board: anyone on the LAN can read the chat, only paired devices or agents can write.
+WebSocket as ordinary `put` deltas on `messages`. Reading the chat needs
+the agent token or a paired device like everything else; only those can write too.
 
 **Page.** The Chat button (unread badge) opens a drawer: pick Coordinator, Codex,
 All or an agent (each agent row also has a Message button), read the

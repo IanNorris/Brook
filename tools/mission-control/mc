@@ -84,7 +84,7 @@ def call(method, path, body=None, auth=True, raw=None):
 
 def find_ack(collection, rid):
     try:
-        req = urllib.request.Request(f"{URL}/api/acks/{collection}:{rid}")
+        req = urllib.request.Request(f"{URL}/api/acks/{collection}:{rid}", headers={"Authorization": "Bearer " + token()})
         with urllib.request.urlopen(req, timeout=10) as r:
             return json.loads(r.read())
     except urllib.error.HTTPError as e:
@@ -128,7 +128,7 @@ def print_msgs(msgs, as_json=False):
         print(json.dumps(m, sort_keys=True) if as_json else fmt_msg(m), flush=True)
 
 
-def fetch_messages(thread, since="", unread_by="", frm="", auth=False, quiet=False):
+def fetch_messages(thread, since="", unread_by="", frm="", auth=True, quiet=False):
     q = {"thread": thread}
     for k, v in (("since", since), ("unread_by", unread_by), ("from", frm)):
         if v:
@@ -148,8 +148,12 @@ class WsListener:
         else:
             self.sock = socket.create_connection((host, port), timeout=10)
         key = base64.b64encode(os.urandom(16)).decode()
+        try:
+            auth = "Bearer " + token()  # re-read from the token file on every (re)connect
+        except SystemExit as e:
+            raise ConnectionError(str(e))
         self.sock.sendall((f"GET /ws HTTP/1.1\r\nHost: {u.netloc}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
-                           f"Sec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n").encode())
+                           f"Authorization: {auth}\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n").encode())
         head = b""
         while b"\r\n\r\n" not in head:
             c = self.sock.recv(1)
@@ -157,7 +161,8 @@ class WsListener:
                 raise ConnectionError("closed during handshake")
             head += c
         if not head.startswith(b"HTTP/1.1 101"):
-            raise ConnectionError("websocket upgrade refused")
+            self.sock.close()
+            raise ConnectionError("websocket upgrade refused: " + head.split(b"\r\n")[0].decode("latin-1"))
 
     def _read(self, n):
         out = b""
@@ -209,9 +214,9 @@ def wait_msg(thread, timeout, frm, since, as_json, me, poll=5.0):
     across reconnects. While the socket is down we poll every `poll` s (no busy loop)."""
     def fresh(base):
         try:
-            ms = fetch_messages(thread, since=base, frm=frm, auth=False)
+            ms = fetch_messages(thread, since=base, frm=frm)
         except SystemExit:
-            return None  # server down right now
+            return None  # server down right now (or a stale token; the next poll re-reads the token file)
         return [m for m in ms if m.get("from") != me or frm]
 
     if since is None:
@@ -450,12 +455,12 @@ def main():
         call("DELETE", "/api/devices/" + urllib.parse.quote(a.name, safe=""))
         print("unpaired " + a.name)
     elif a.cmd == "acks":
-        print(json.dumps(call("GET", "/api/acks", auth=False), indent=1, sort_keys=True))
+        print(json.dumps(call("GET", "/api/acks"), indent=1, sort_keys=True))
     elif a.cmd == "wait-ack":
         wait_ack(a.collection, a.id, a.timeout, a.interval)
     elif a.cmd == "get":
         path = "/api/state" if not a.collection else f"/api/{a.collection}" + (f"/{a.id}" if a.id else "")
-        print(json.dumps(call("GET", path, auth=False), indent=1, sort_keys=True))
+        print(json.dumps(call("GET", path), indent=1, sort_keys=True))
     elif a.cmd == "delete":
         call("DELETE", f"/api/{a.collection}/{a.id}")
     elif a.cmd == "import":
