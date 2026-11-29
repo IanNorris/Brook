@@ -779,6 +779,15 @@ static inline void ProcessUnref(Process* p)
 {
     if (p) __atomic_sub_fetch(&p->refCount, 1, __ATOMIC_ACQ_REL);
 }
+// True once this task's group is being terminated (SIGKILL, a fatal default
+// signal, exit_group) while the task still runs kernel code: termination is
+// deferred to its kernel-operation boundary. Every blocking wait loop must
+// return (any error; the task exits at the boundary, so it is never seen).
+// SchedulerMarkTerminated resumes killable/interruptible waits when it sets it.
+static inline bool ProcessFatalPending(const Process* p)
+{
+    return p && __atomic_load_n(&p->terminalPending, __ATOMIC_ACQUIRE);
+}
 
 // Fork the current process, creating a child with a copy of its address space.
 // The caller must provide the user-mode context so the child can resume.

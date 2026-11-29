@@ -205,6 +205,7 @@ void SchedulerBlockInterruptible(Process* p) {
     }
     SchedulerBlock(p);
 }
+void SchedulerBlockKillable(Process* p) { SchedulerBlock(p); }
 void SchedulerUnblock(Process*) { ++wakes; }
 extern "C" void SchedulerYield() { std::this_thread::yield(); }
 void SerialPuts(const char*) {}
@@ -2304,6 +2305,26 @@ int main() {
         delete reader;
     }
     SockClose(i);
+    // A blocked TCP receive ends when its group is being terminated (SIGKILL,
+    // exit_group) even with every signal masked and no data: the deferred
+    // termination (terminalPending) must not be lost in the wait loop.
+    i=create();setupTcp(i);
+    {
+        auto* reader=new Process{};reader->refCount=1;reader->pid=195;reader->sigMask=~0ULL;
+        std::atomic<int> killed{1};
+        std::thread blocked([&]{currentProcess=reader;uint8_t b[4];killed=SockRecv(i,b,sizeof(b));currentProcess=nullptr;});
+        while(!__atomic_load_n(&g_sockets[i].pollWaiter,__ATOMIC_ACQUIRE))std::this_thread::yield();
+        __atomic_store_n(&reader->sigPending,1ULL<<8,__ATOMIC_RELEASE); // masked: no effect
+        __atomic_store_n(&reader->terminalPending,true,__ATOMIC_RELEASE);
+        blocked.join();
+        assert(killed.load()==-4);
+        // Already terminating: the receive does not wait at all.
+        currentProcess=reader;uint8_t b[4];
+        assert(SockRecvFlags(i,b,sizeof(b),SOCK_RECV_PEEK|SOCK_RECV_WAITALL)==-4);
+        currentProcess=nullptr;
+        delete reader;
+    }
+    SockClose(i);
     {
         const int u=create(SOCK_DGRAM);
         auto& s=g_sockets[u];
@@ -2369,6 +2390,26 @@ int main() {
         t.join();
         assert(got==3 && full==3 && timed==-11 && interrupted==-4 && eof==0);
         assert(SockShutdown(u,1)==-107 && SockSendTo(u,"x",1,nullptr)==-32);
+        delete reader;
+        SockClose(u);
+    }
+    // The same for a blocked UDP receive (the BG3 zombie: SIGKILL left a
+    // thread in recvfrom forever because only sigPending was checked).
+    {
+        const int u=create(SOCK_DGRAM);bindPort(u,5355);
+        auto* reader=new Process{};reader->refCount=1;reader->pid=196;reader->sigMask=~0ULL;
+        std::atomic<int> killed{1};
+        std::thread blocked([&]{currentProcess=reader;uint8_t b[16];killed=SockRecvFromWait(u,b,sizeof(b),nullptr,0);currentProcess=nullptr;});
+        while(!__atomic_load_n(&g_sockets[u].pollWaiter,__ATOMIC_ACQUIRE))std::this_thread::yield();
+        __atomic_store_n(&reader->terminalPending,true,__ATOMIC_RELEASE);
+        blocked.join();
+        assert(killed.load()==-4);
+        currentProcess=reader;uint8_t b[16];
+        assert(SockRecvFromWait(u,b,sizeof(b),nullptr,SOCK_RECV_PEEK)==-4);
+        // Queued data still comes first (the task exits at its boundary).
+        SockDeliverUdp(2,53,1,5355,"ok",2);
+        assert(SockRecvFromWait(u,b,sizeof(b),nullptr,0)==2);
+        currentProcess=nullptr;
         delete reader;
         SockClose(u);
     }

@@ -363,7 +363,7 @@ int64_t sys_clone(uint64_t flags, uint64_t newStack, uint64_t parentTidAddr,
     {
         while (__atomic_load_n(&parent->vforkWaiting, __ATOMIC_ACQUIRE) &&
                !__atomic_load_n(&parent->terminalPending, __ATOMIC_ACQUIRE))
-            SchedulerBlock(parent);
+            SchedulerBlockKillable(parent); // a kill of the parent resumes it
     }
 
     return visibleTid;
@@ -535,7 +535,7 @@ static int WaitChildEvent(Process* caller, int selector, uint32_t id,
         // Exit publication sets pendingWakeup on every parent-group waiter;
         // SchedulerBlock consumes it even if notification preceded the block.
         caller->wakeupTick = ApicTickCount() + 1000;
-        SchedulerBlock(caller);
+        SchedulerBlockKillable(caller);
         if (ChildWaitInterrupted(caller)) return -EINTR;
     }
 }

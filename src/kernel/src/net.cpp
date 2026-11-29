@@ -4067,12 +4067,15 @@ int SockConnect(int sockIdx, const SockAddrIn* addr)
 
         uint64_t deadline = ApicTickCount() + 5000;
         while (s.tcpState == TcpState::SynSent && ApicTickCount() < deadline) {
+            // A killed connector leaves at once; close tears the socket down.
+            if (ProcessFatalPending(self)) return -4;
             SpinLockAcquire(&s.lock);
             SetSocketWaiterLocked(s, self);
             self->wakeupTick = ApicTickCount() + 5000;
             SpinLockRelease(&s.lock);
-            SchedulerBlock(self);
+            SchedulerBlockKillable(self);
         }
+        if (ProcessFatalPending(self)) return -4;
 
         if (s.tcpState == TcpState::Established) {
             SerialPrintf("[PROFILE] tcp_established t=%lums%s\n",
@@ -4701,6 +4704,17 @@ static uint64_t SocketReceiveWakeTick(uint64_t deadline)
     return deadline && deadline < recheck ? deadline : recheck;
 }
 
+// A blocked receiver returns EINTR for a deliverable signal, and always when
+// its group is being terminated (SIGKILL, fatal signal, exit_group). Those
+// waits are killable: SchedulerMarkTerminated resumes them at once.
+static bool SocketReceiveInterrupted(Process* self)
+{
+    if (ProcessFatalPending(self)) return true;
+    const uint64_t pending = __atomic_load_n(&self->sigPending, __ATOMIC_ACQUIRE) |
+                             PosixTimerPending(self);
+    return (pending & ~__atomic_load_n(&self->sigMask, __ATOMIC_ACQUIRE)) != 0;
+}
+
 int SockSetReceiveTimeout(int sockIdx, uint32_t milliseconds)
 {
     if (sockIdx < 0 || sockIdx >= static_cast<int>(MAX_SOCKETS) || !g_sockUsed[sockIdx]) return -9;
@@ -4751,6 +4765,7 @@ int SockRecvFromWait(int sockIdx, void* buf, uint32_t len, SockAddrIn* src,
     for (;;) {
         const int result = SockRecvFrom(sockIdx, buf, len, src, peek, fullLength);
         if (result != -11) return result;
+        const bool interrupted = self && SocketReceiveInterrupted(self); // takes the timer lock
         SpinLockAcquire(&s.lock);
         if (s.rxCount) { SpinLockRelease(&s.lock); continue; } // raced with delivery
         // Queued datagrams come first; after SHUT_RD an empty queue is EOF.
@@ -4761,14 +4776,15 @@ int SockRecvFromWait(int sockIdx, void* buf, uint32_t len, SockAddrIn* src,
             if (!error && fullLength) *fullLength = 0;
             return error;
         }
+        if (interrupted) { SpinLockRelease(&s.lock); return -4; }
         SetSocketWaiterLocked(s, self);
         self->wakeupTick = SocketReceiveWakeTick(deadline);
         SpinLockRelease(&s.lock);
-        SchedulerBlock(self);
+        SchedulerBlockKillable(self);
         SpinLockAcquire(&s.lock);
         if (s.pollWaiter == self) SetSocketWaiterLocked(s, nullptr);
         SpinLockRelease(&s.lock);
-        if (self->sigPending & ~self->sigMask) return -4;
+        if (SocketReceiveInterrupted(self)) return -4;
     }
 }
 
@@ -4817,15 +4833,17 @@ int SockRecvFlags(int sockIdx, void* buf, uint32_t len, uint32_t flags, uint32_t
                 return error;
             }
         }
+        if (ProcessFatalPending(self)) { SpinLockRelease(&s.lock); return -4; }
         SetSocketWaiterLocked(s, self);
         self->wakeupTick=SocketReceiveWakeTick(deadline);
         SpinLockRelease(&s.lock);
-        SchedulerBlock(self);
+        SchedulerBlockKillable(self);
         SpinLockAcquire(&s.lock);
         if(s.pollWaiter==self)SetSocketWaiterLocked(s, nullptr);
         const bool partial = peekAll && s.rxCount > offset;
         SpinLockRelease(&s.lock);
-        if(self->sigPending & ~self->sigMask) {
+        if (ProcessFatalPending(self)) return -4;
+        if(SocketReceiveInterrupted(self)) {
             // Linux returns the bytes a waiting MSG_WAITALL peek already has.
             if (!partial) return -4;
             settle = true;

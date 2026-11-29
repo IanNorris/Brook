@@ -890,7 +890,7 @@ int64_t sys_read(uint64_t fd, uint64_t bufAddr, uint64_t count,
                         InputRemoveWaiter(proc);
                         goto got_event_nc;
                     }
-                    SchedulerBlock(proc);
+                    SchedulerBlockKillable(proc);
                     if (HasPendingSignals())
                         return out.Total() > 0 ? out.Result() : -EINTR;
                     continue;
@@ -947,7 +947,7 @@ int64_t sys_read(uint64_t fd, uint64_t bufAddr, uint64_t count,
                     InputRemoveWaiter(proc);
                     goto got_event_cooked;
                 }
-                SchedulerBlock(proc);
+                SchedulerBlockKillable(proc);
                 if (HasPendingSignals())
                     return lineLen > 0 ? static_cast<int64_t>(lineLen) : -EINTR;
                 continue;
