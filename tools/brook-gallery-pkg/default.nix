@@ -46,14 +46,24 @@ pkgs.stdenv.mkDerivation {
     mkdir -p $out/libexec
     makeWrapper ${cataloguePython}/bin/python3 $out/libexec/brook-flathub-catalog \
       --add-flags "$out/libexec/flathub_catalog.py"
-    install -m644 flathub_catalog.py flathub_ops.py flathub.flatpakrepo $out/libexec/
+    install -m644 flathub_catalog.py flathub_ops.py flathub.flatpakrepo portal_stub.py $out/libexec/
     makeWrapper ${operationsPython}/bin/python3 $out/libexec/brook-flathub-operations \
       --add-flags "$out/libexec/flathub_ops.py ${apps}/bin/brook-apps-index" \
       --prefix GI_TYPELIB_PATH : "${typelibPath}" \
       --prefix LD_LIBRARY_PATH : "${libraryPath}" \
       --set-default SSL_CERT_FILE "${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt"
+    makeWrapper ${operationsPython}/bin/python3 $out/libexec/brook-portal-stub \
+      --add-flags "$out/libexec/portal_stub.py" \
+      --prefix GI_TYPELIB_PATH : "${typelibPath}"
+    mkdir -p $out/share/dbus-1/services
+    cat > $out/share/dbus-1/services/org.freedesktop.portal.Desktop.service <<SERVICE
+    [D-BUS Service]
+    Name=org.freedesktop.portal.Desktop
+    Exec=$out/libexec/brook-portal-stub
+    SERVICE
     makeWrapper ${flatpak}/bin/flatpak $out/bin/flatpak \
-      --unset FONTCONFIG_FILE --unset FONTCONFIG_PATH --unset GSETTINGS_SCHEMA_DIR
+      --unset FONTCONFIG_FILE --unset FONTCONFIG_PATH --unset GSETTINGS_SCHEMA_DIR \
+      --set-default SSL_CERT_FILE "${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt"
     wrapProgram $out/bin/brook-gallery \
       --set BROOK_FLATHUB_CATALOG "$out/libexec/brook-flathub-catalog" \
       --set BROOK_FLATHUB_OPERATIONS "$out/libexec/brook-flathub-operations"
