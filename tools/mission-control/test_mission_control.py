@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """API tests for Brook Mission Control. Run: python3 test_mission_control.py"""
 
+import asyncio
 import base64
 import hashlib
 import json
@@ -860,6 +861,481 @@ class MissionControlTest(unittest.TestCase):
         out, err = p.communicate(timeout=20)
         self.assertEqual(p.returncode, 0, err)
         self.assertIn("post-restart", out)
+
+
+class AppBase(unittest.IsolatedAsyncioTestCase):
+    """An in-process App with a fake clock and a recording broadcast (no sockets)."""
+
+    async def asyncSetUp(self):
+        sys.path.insert(0, str(HERE))
+        import server
+        self.server = server
+        self.tmp = tempfile.TemporaryDirectory()
+        d = Path(self.tmp.name)
+        self.app = server.App(server.Store(d / "state.json"), "t" * 20, HERE / "index.html", d / "media", d)
+        self.t = 1_800_000_000.0
+        self.app.clock = lambda: self.t
+        self.sent = []
+
+        async def bc(msg):
+            self.sent.append(msg)
+        self.app.broadcast = bc
+
+    async def asyncTearDown(self):
+        for rid in list(self.app.job_meta):
+            self.app.cancel_flush(rid)
+        self.tmp.cleanup()
+
+    def puts(self):
+        return [m for m in self.sent if m.get("collection") == "jobs" and m["type"] == "put"]
+
+
+class JobsAppTest(AppBase):
+    """The jobs collection: validation, rate, throttling, stale, expiry."""
+
+    async def test_create_defaults_validation_and_pct(self):
+        r = await self.app.put_job("j1", {"kind": "bogus", "title": "Build", "done": 5, "total": 20, "unit": "steps", "junk": 1})
+        row = r["row"]
+        self.assertEqual((row["state"], row["kind"], row["pct"], row["title"]), ("running", "other", 25.0, "Build"))
+        self.assertNotIn("junk", row)
+        self.assertTrue(row["started"].endswith("Z"))
+        for bad in ({"pct": -1}, {"done": "x"}, {"state": "weird"}, {"unit": "parsecs"}, {"pct": True}):
+            with self.assertRaises(self.server.HttpError):
+                await self.app.put_job("j1", bad)
+        r = await self.app.put_job("j1", {"log": "a\nb"})
+        self.assertEqual(r["row"]["log_tail"], ["b"])
+        for i in range(8):
+            self.t += 1
+            r = await self.app.put_job("j1", {"log": f"line {i}"})
+        self.assertEqual(r["row"]["log_tail"], [f"line {i}" for i in range(3, 8)])
+
+    async def test_rate_and_eta_from_recent_updates(self):
+        await self.app.put_job("c", {"kind": "copy", "unit": "bytes", "total": 4_000_000_000, "done": 0})
+        for i in range(1, 6):
+            self.t += 1
+            r = await self.app.put_job("c", {"done": i * 100_000_000})
+        row = r["row"]
+        self.assertAlmostEqual(row["rate"], 100_000_000, delta=1)
+        self.assertEqual(row["eta"], 35)  # 3.5e9 left at 1e8/s
+        self.t += 1
+        r = await self.app.put_job("c", {"state": "done"})
+        self.assertEqual((r["row"]["pct"], r["row"]["done"]), (100, 4_000_000_000))
+        self.assertNotIn("rate", r["row"])
+        self.assertIn("finished", r["row"])
+
+    async def test_failed_keeps_error_and_restart_resets(self):
+        await self.app.put_job("f", {"title": "Deploy"})
+        r = await self.app.put_job("f", {"state": "failed", "error": "ssh refused"})
+        self.assertEqual((r["row"]["state"], r["row"]["error"]), ("failed", "ssh refused"))
+        self.t += 5
+        r = await self.app.put_job("f", {"title": "Deploy again", "kind": "deploy"}, replace=True)
+        self.assertEqual(r["row"]["state"], "running")
+        self.assertNotIn("error", r["row"])
+        self.assertNotIn("finished", r["row"])
+
+    async def test_updates_are_coalesced_and_pushes_limited_to_2hz(self):
+        await self.app.put_job("p", {"total": 1000, "unit": "bytes"})
+        self.sent.clear()
+        throttled = 0
+        for i in range(1, 41):  # 40 updates inside one second of fake time
+            self.t += 0.025
+            r = await self.app.put_job("p", {"done": i})
+            throttled += bool(r.get("throttled"))
+        self.assertGreaterEqual(throttled, 30)  # only a few per second are processed individually
+        self.assertEqual(self.app.store.data["jobs"]["p"]["done"], 40)  # but nothing is lost
+        self.assertLessEqual(len(self.puts()), 3)  # first push, then at most one per 0.5 s
+        await asyncio.sleep(JOB_FLUSH_WAIT)  # the pending flush delivers the latest values
+        self.assertEqual(self.puts()[-1]["row"]["done"], 40)
+
+    async def test_stale_after_120s_and_cleared_by_update(self):
+        await self.app.put_job("s", {"title": "Slow"})
+        self.t += 100
+        self.assertEqual(await self.app.sweep_jobs(), ([], []))
+        self.t += 30
+        self.sent.clear()
+        self.assertEqual((await self.app.sweep_jobs())[0], ["s"])
+        self.assertTrue(self.app.store.data["jobs"]["s"]["stale"])
+        self.assertTrue(self.puts()[-1]["row"]["stale"])
+        self.assertEqual((await self.app.sweep_jobs())[0], [])  # reported once
+        r = await self.app.put_job("s", {"stage": "alive"})
+        self.assertNotIn("stale", r["row"])
+
+    async def test_finished_jobs_expire_to_history_keeping_200(self):
+        await self.app.put_job("d", {"title": "Done one", "state": "done"})
+        await self.app.put_job("r", {"title": "Still running"})
+        self.t += 599
+        self.assertEqual((await self.app.sweep_jobs())[1], [])
+        self.t += 2
+        self.sent.clear()
+        self.assertEqual((await self.app.sweep_jobs())[1], ["d"])
+        self.assertIn("r", self.app.store.data["jobs"])
+        self.assertNotIn("d", self.app.store.data["jobs"])
+        self.assertIn({"type": "delete", "collection": "jobs", "id": "d"}, [{k: m[k] for k in ("type", "collection", "id")} for m in self.sent if m["type"] == "delete"])
+        self.assertEqual([h["id"] for h in self.app.history_rows()], ["d"])
+        for i in range(210):
+            self.app.add_history([{"id": f"h{i}"}])
+        hist = self.app.history_rows()
+        self.assertEqual((len(hist), hist[-1]["id"]), (200, "h209"))
+
+    async def test_state_survives_restart(self):
+        await self.app.put_job("k", {"title": "Keep", "done": 1, "total": 2})
+        self.app.store.save()
+        again = self.server.Store(self.app.store.path)
+        self.assertEqual(again.data["jobs"]["k"]["title"], "Keep")
+
+
+JOB_FLUSH_WAIT = 0.7
+
+
+class JobsCliTest(MissionControlTest):
+    """mc job ... against a live throwaway server."""
+
+    def mcj(self, *args, stdin=None, check=True):
+        env = dict(os.environ, MC_URL=f"http://127.0.0.1:{self.port}", MC_TOKEN=self.token)
+        p = subprocess.run([sys.executable, str(HERE / "mc"), "job", *args], env=env, input=stdin, capture_output=True, timeout=60)
+        return p
+
+    def job(self, rid):
+        return self.req("GET", f"/api/jobs/{rid}")
+
+    def test_start_update_done_fail(self):
+        self.assertEqual(self.mcj("start", "a", "--kind", "copy", "--title", "Copy", "--total", "100", "--unit", "bytes", "--agent", "x", "--machine", "rtx").returncode, 0)
+        self.assertEqual(self.mcj("update", "a", "--done", "40", "--stage", "half", "--log", "hello").returncode, 0)
+        j = self.job("a")
+        self.assertEqual((j["pct"], j["stage"], j["log_tail"], j["machine"], j["state"]), (40.0, "half", ["hello"], "rtx", "running"))
+        self.mcj("done", "a", "--detail", "ok")
+        self.assertEqual((self.job("a")["state"], self.job("a")["pct"]), ("done", 100))
+        self.mcj("start", "b", "--title", "B")
+        self.mcj("fail", "b", "--error", "boom")
+        self.assertEqual((self.job("b")["state"], self.job("b")["error"]), ("failed", "boom"))
+
+    def test_run_parses_progress_and_propagates_exit_code(self):
+        script = 'echo "[3/10] CC a.o"; echo "[10/10] Linking" >&2; echo "plain"; exit 7'
+        p = self.mcj("run", "r1", "--kind", "build", "--title", "Run", "--", "bash", "-c", script)
+        self.assertEqual(p.returncode, 7)
+        self.assertEqual(p.stdout.decode(), "[3/10] CC a.o\nplain\n")  # streams stay separate and unchanged
+        self.assertEqual(p.stderr.decode(), "[10/10] Linking\n")
+        j = self.job("r1")
+        self.assertEqual((j["state"], j["kind"]), ("failed", "build"))
+        self.assertIn("exit code 7", j["error"])
+        p = self.mcj("run", "r2", "--", "bash", "-c", "echo ok")
+        self.assertEqual((p.returncode, self.job("r2")["state"]), (0, "done"))
+        p = self.mcj("run", "r3", "--", "/nonexistent-command")
+        self.assertEqual((p.returncode, self.job("r3")["state"]), (127, "failed"))
+
+    def test_run_posts_stage_and_progress_while_running(self):
+        script = 'echo "[4/8] midway"; sleep 2.5; echo "[8/8] end"'
+        env = dict(os.environ, MC_URL=f"http://127.0.0.1:{self.port}", MC_TOKEN=self.token)
+        p = subprocess.Popen([sys.executable, str(HERE / "mc"), "job", "run", "live", "--", "bash", "-c", script], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        seen = None
+        for _ in range(20):
+            time.sleep(0.2)
+            try:
+                j = self.job("live")
+            except urllib.error.HTTPError:
+                continue
+            if j.get("done") == 4:
+                seen = j
+                break
+        p.communicate(timeout=20)
+        self.assertIsNotNone(seen)
+        self.assertEqual((seen["state"], seen["total"], seen["unit"], seen["stage"], seen["pct"]), ("running", 8, "steps", "[4/8] midway", 50.0))
+        self.assertEqual(self.job("live")["state"], "done")
+
+    def test_run_survives_unreachable_server(self):
+        env = dict(os.environ, MC_URL="http://127.0.0.1:1", MC_TOKEN=self.token)
+        p = subprocess.run([sys.executable, str(HERE / "mc"), "job", "run", "x", "--", "bash", "-c", "echo hi; exit 3"], env=env, capture_output=True, timeout=60)
+        self.assertEqual((p.returncode, p.stdout), (3, b"hi\n"))
+
+    def test_pipe_counts_bytes_and_passes_data_through(self):
+        data = os.urandom(3_000_000)
+        p = self.mcj("pipe", "pp", "--total", str(len(data)), "--title", "Pipe", stdin=data)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(p.stdout, data)
+        j = self.job("pp")
+        self.assertEqual((j["state"], j["done"], j["total"], j["unit"], j["kind"]), ("done", len(data), len(data), "bytes", "copy"))
+
+    def test_copy_counts_bytes_for_files_and_directories(self):
+        src = self.dir / "srcdir"
+        (src / "sub").mkdir(parents=True)
+        (src / "a.bin").write_bytes(os.urandom(1_500_000))
+        (src / "sub" / "b.bin").write_bytes(os.urandom(700_000))
+        dst = self.dir / "out"
+        dst.mkdir()
+        p = self.mcj("copy", "cp1", "--title", "Copy dir", str(src), str(dst))
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual((dst / "srcdir" / "sub" / "b.bin").read_bytes(), (src / "sub" / "b.bin").read_bytes())
+        j = self.job("cp1")
+        self.assertEqual((j["state"], j["total"], j["done"], j["unit"]), ("done", 2_200_000, 2_200_000, "bytes"))
+        f = self.dir / "one.bin"
+        f.write_bytes(b"x" * 1234)
+        self.assertEqual(self.mcj("copy", "cp2", str(f), str(self.dir / "two.bin")).returncode, 0)
+        self.assertEqual((self.dir / "two.bin").read_bytes(), b"x" * 1234)
+        self.assertEqual(self.job("cp2")["total"], 1234)
+
+for _n in dir(MissionControlTest):  # JobsCliTest reuses the server fixture only; do not rerun the inherited tests
+    if _n.startswith("test_") and _n not in JobsCliTest.__dict__:
+        setattr(JobsCliTest, _n, None)
+
+
+class ActivityAppTest(AppBase):
+    """Agent steps, machine activity and the bridge activity ring (in-process, fake clock)."""
+
+    async def asyncSetUp(self):
+        await super().asyncSetUp()
+        self.app.store.data["machines"]["rtx"] = {"name": "RTX desktop", "state": "up", "updated": "2026-01-01T00:00:00Z"}
+
+    async def test_step_updates_agent_and_stamps_machine(self):
+        r = await self.app.post_step({"agent": "a1", "text": "launching BG3", "machine": "rtx", "task": "§7 games", "goal": "Trial int29b"})
+        row = r["row"]
+        self.assertEqual((row["step"], row["task"], row["goal"], row["machine"]), ("launching BG3", "§7 games", "Trial int29b", "rtx"))
+        self.assertTrue(row["step_at"].endswith("Z"))
+        m = self.app.store.data["machines"]["rtx"]
+        self.assertEqual((m["active_agent"], m["active_step"]), ("a1", "launching BG3"))
+        self.assertTrue(m["last_activity"].endswith("Z"))
+        self.assertEqual(m["updated"], "2026-01-01T00:00:00Z")  # the machine's own update time is untouched
+        for bad in ({"agent": "a1", "text": " "}, {"agent": "bad id", "text": "x"}, {"text": "x"}):
+            with self.assertRaises(self.server.HttpError):
+                await self.app.post_step(bad)
+
+    async def test_steps_push_at_most_2hz_latest_wins(self):
+        await self.app.post_step({"agent": "a1", "text": "s0", "machine": "rtx"})
+        self.sent.clear()
+        for i in range(1, 30):
+            self.t += 0.02
+            await self.app.post_step({"agent": "a1", "text": f"s{i}", "machine": "rtx"})
+        self.assertLessEqual(len([m for m in self.sent if m["collection"] == "agents"]), 2)
+        self.assertEqual(self.app.store.data["agents"]["a1"]["step"], "s29")
+        await asyncio.sleep(JOB_FLUSH_WAIT)
+        last = [m for m in self.sent if m["collection"] == "agents"][-1]
+        self.assertEqual(last["row"]["step"], "s29")
+        for k in list(self.app.push_meta.values()):
+            if k.get("timer"):
+                k["timer"].cancel()
+
+    async def test_patch_agent_step_sets_step_at(self):
+        await self.app.put("agents", "a2", {"name": "A2", "machine": "rtx", "step": "doing x"}, replace=False)
+        row = self.app.store.data["agents"]["a2"]
+        self.assertTrue(row["step_at"].endswith("Z"))
+        self.assertEqual(self.app.store.data["machines"]["rtx"]["active_step"], "doing x")
+
+    async def test_job_from_agent_stamps_machine(self):
+        await self.app.put_job("j", {"title": "Deploy", "agent": "a3", "machine": "RTX desktop", "stage": "staging"})
+        m = self.app.store.data["machines"]["rtx"]
+        self.assertEqual((m["active_agent"], m["active_step"]), ("a3", "Deploy: staging"))
+
+    async def test_activity_updates_step_ring_and_validates(self):
+        await self.app.put("agents", "a4", {"name": "A4"}, replace=False)
+        r = await self.app.post_activity({"agent": "a4", "machine": "rtx", "op": "hw_launch", "summary": "launched BG3", "ok": False, "ms": 420})
+        self.assertEqual((r["row"]["op"], r["row"]["ok"], r["row"]["ms"]), ("hw_launch", False, 420))
+        a = self.app.store.data["agents"]["a4"]
+        self.assertEqual(a["step"], "launched BG3 (failed)")
+        self.assertEqual(self.app.store.data["machines"]["rtx"]["active_agent"], "a4")
+        self.assertEqual(self.sent[-1]["type"], "activity")
+        self.assertNotIn("events", {m.get("collection") for m in self.sent})  # not in the main feed
+        for bad in ({"machine": "rtx", "op": "x", "summary": "s"}, {"agent": "a", "op": "x", "summary": "s"},
+                    {"agent": "a", "machine": "rtx", "op": "bad op!", "summary": "s"}, {"agent": "a", "machine": "rtx", "op": "x", "summary": ""},
+                    {"agent": "a", "machine": "rtx", "op": "x", "summary": "s", "ok": "yes"}, {"agent": "a", "machine": "rtx", "op": "x", "summary": "s", "ms": -1}):
+            with self.assertRaises(self.server.HttpError):
+                await self.app.post_activity(bad)
+        # unknown agents do not get a row from the bridge hook, but the machine ring still records the action
+        await self.app.post_activity({"agent": "bridge", "machine": "rtx", "op": "hw_screenshot", "summary": "screenshot head 0"})
+        self.assertNotIn("bridge", self.app.store.data["agents"])
+
+    async def test_activity_ring_keeps_200_per_machine_and_persists(self):
+        for i in range(230):
+            self.t += 1
+            await self.app.post_activity({"agent": "bridge", "machine": "rtx", "op": "hw_command", "summary": f"cmd {i}"})
+        ring = self.app.activity["rtx"]
+        self.assertEqual((len(ring), ring[0]["summary"], ring[-1]["summary"]), (200, "cmd 30", "cmd 229"))
+        page = self.app.activity_page({"limit": ["10"]})
+        self.assertEqual([r["summary"] for r in page["rtx"]][:2], ["cmd 229", "cmd 228"])
+        self.assertEqual(len(page["rtx"]), 10)
+        self.app.save_activity()
+        self.assertEqual(len(self.app.load_activity()["rtx"]), 200)
+
+
+class ActivityCliTest(MissionControlTest):
+    def test_step_and_activity_commands(self):
+        env = dict(os.environ, MC_URL=f"http://127.0.0.1:{self.port}", MC_TOKEN=self.token, MC_AGENT="")
+        run = lambda *a, **k: subprocess.run([sys.executable, str(HERE / "mc"), *a], env=dict(env, **k), capture_output=True, timeout=30)
+        self.assertEqual(run("step", "ag", "profiling", "10", "s", "--machine", "rtx", "--task", "§7").returncode, 0)
+        a = self.req("GET", "/api/agents/ag")
+        self.assertEqual((a["step"], a["task"], a["machine"]), ("profiling 10 s", "§7", "rtx"))
+        self.assertEqual(run("agent", "ag", "--goal", "Trial int29b").returncode, 0)
+        self.assertEqual(self.req("GET", "/api/agents/ag")["goal"], "Trial int29b")
+        self.assertEqual(run("activity", "ag", "--machine", "rtx", "--op", "hw_launch", "--summary", "launched").returncode, 0)
+        self.assertEqual(run("activity", "--machine", "rtx", "--op", "hw_command", "--summary", "ls", "--fail", "--ms", "12", MC_AGENT="mcagent").returncode, 0)
+        ring = self.req("GET", "/api/activity?machine=rtx")["rtx"]
+        self.assertEqual([(r["agent"], r["op"], r["ok"]) for r in ring], [("mcagent", "hw_command", False), ("ag", "hw_launch", True)])
+        self.assertEqual(self.req("GET", "/api/machines/rtx")["active_agent"], "mcagent")
+        # fire and forget: an unreachable server never fails the caller
+        p = subprocess.run([sys.executable, str(HERE / "mc"), "step", "ag", "x"], env=dict(env, MC_URL="http://127.0.0.1:1"), capture_output=True, timeout=30)
+        self.assertEqual((p.returncode, p.stderr), (0, b""))
+        self.assertEqual(self.status_of("POST", "/api/activity", {"agent": "a", "machine": "rtx", "op": "x"}, auth=False), 401)
+        self.assertEqual(self.status_of("POST", "/api/activity", {"agent": "a", "machine": "rtx", "op": "x"}), 400)
+
+
+for _n in dir(MissionControlTest):
+    if _n.startswith("test_") and _n not in ActivityCliTest.__dict__:
+        setattr(ActivityCliTest, _n, None)
+
+class DropTest(MissionControlTest):
+    """Ian-only ephemeral drops between paired devices."""
+
+    def setUp(self):
+        super().setUp()
+        self.phone, self.laptop, self.tv = self.pair("phone"), self.pair("laptop"), self.pair("tv")
+
+    def drop(self, tok, body):
+        return self.hreq("POST", "/api/drops", body, device=tok)
+
+    def ws_msgs(self, c, n=1, wait=3):
+        c.sock.settimeout(wait)
+        out = []
+        try:
+            for _ in range(n):
+                out.append(c.recv())
+        except (socket.timeout, TimeoutError):
+            pass
+        return out
+
+    def test_agent_token_gets_403_on_every_drop_route_and_unauth_401(self):
+        d = self.drop(self.phone, {"text": "hunter2"})
+        for m, p, b in (("GET", "/api/drops", None), ("POST", "/api/drops", {"text": "x"}), ("GET", f"/api/drops/{d['id']}", None),
+                        ("DELETE", f"/api/drops/{d['id']}", None), ("GET", "/api/drops/devices", None)):
+            self.assertEqual(self.hstatus(m, p, b), 403, (m, p))
+            self.assertEqual(self.hstatus(m, p, b, anon=True), 401, (m, p))
+        self.assertEqual(self.hreq("GET", "/api/drops", device=self.phone)["drops"][0]["id"], d["id"])  # still there
+
+    def test_drops_never_in_state_files_archive_or_log(self):
+        secret = "S3CRET-drop-text-9f2"
+        d = self.drop(self.phone, {"text": secret, "to": "laptop"})
+        self.assertNotIn("text", d)  # create returns metadata only
+        self.assertNotIn(secret, json.dumps(self.req("GET", "/api/state")))
+        self.assertNotIn(secret, self.req("GET", "/api/events").__str__())
+        self.req("POST", "/api/events", {"who": "t", "text": "force a state write"})
+        for f in self.dir.rglob("*"):
+            if f.is_file():
+                self.assertNotIn(secret.encode(), f.read_bytes(), str(f))
+        self.assertNotIn(secret.encode(), self.req("GET", "/archive"))
+        self.stop()
+        self.start()  # restart wipes drops
+        self.assertEqual(self.hreq("GET", "/api/drops", device=self.laptop)["drops"], [])
+        self.stop()  # the server prints nothing but start-up lines, so the captured output cannot hold a body
+        self.assertNotIn(secret, self.proc.stdout.read() if not self.proc.stdout.closed else "")
+        self.start()
+
+    def test_content_only_on_reveal_and_responses_are_no_store(self):
+        d = self.drop(self.phone, {"text": "p@ss"})
+        lst = self.hreq("GET", "/api/drops", device=self.laptop)["drops"]
+        self.assertNotIn("text", lst[0])
+        r = urllib.request.Request(f"http://127.0.0.1:{self.port}/api/drops/{d['id']}", headers={"X-MC-Device": self.laptop})
+        with urllib.request.urlopen(r, timeout=5) as resp:
+            self.assertIn("no-store", resp.headers["Cache-Control"])
+            self.assertEqual(json.loads(resp.read())["text"], "p@ss")
+
+    def test_validation_and_size_cap(self):
+        self.assertEqual(self.hstatus("POST", "/api/drops", {"text": "x" * 4097}, device=self.phone), 413)
+        self.assertEqual(self.hstatus("POST", "/api/drops", {"text": "é" * 2049}, device=self.phone), 413)
+        self.assertEqual(self.hstatus("POST", "/api/drops", {"text": "x" * 4096}, device=self.phone), 200)
+        self.assertEqual(self.hstatus("POST", "/api/drops", {"text": ""}, device=self.phone), 400)
+        self.assertEqual(self.hstatus("POST", "/api/drops", {"text": "a", "to": "nobody"}, device=self.phone), 400)
+        self.assertEqual(self.hstatus("POST", "/api/drops", {"text": "a", "ttl": -1}, device=self.phone), 400)
+        long = self.drop(self.phone, {"text": "a", "ttl": 10 ** 9})
+        import calendar
+        left = calendar.timegm(time.strptime(long["expires"][:19], "%Y-%m-%dT%H:%M:%S")) - time.time()
+        self.assertLessEqual(left, 24 * 3600 + 5)  # capped at 24 h
+
+    def test_ttl_expiry(self):
+        d = self.drop(self.phone, {"text": "short", "ttl": 0.6})
+        self.assertEqual(len(self.hreq("GET", "/api/drops", device=self.laptop)["drops"]), 1)
+        time.sleep(1.0)
+        self.assertEqual(self.hreq("GET", "/api/drops", device=self.laptop)["drops"], [])
+        self.assertEqual(self.hstatus("GET", f"/api/drops/{d['id']}", device=self.laptop), 404)
+
+    def test_targeting_over_websocket_and_agent_sockets_get_nothing(self):
+        ph, lp, tv, ag = (WsTestClient(self.port, cookie=self.phone), WsTestClient(self.port, cookie=self.laptop),
+                          WsTestClient(self.port, cookie=self.tv), WsTestClient(self.port, self.token))
+        try:
+            for c in (ph, lp, tv, ag):
+                self.assertEqual(c.recv()["type"], "state")
+            d = self.drop(self.phone, {"text": "only laptop", "to": "laptop"})
+            self.assertEqual(self.ws_msgs(lp)[0]["type"], "drop")
+            self.assertEqual(self.ws_msgs(ph)[0]["row"]["id"], d["id"])  # the sender sees its own
+            self.assertEqual(self.ws_msgs(tv, wait=1), [])
+            self.assertEqual(self.ws_msgs(ag, wait=1), [])
+            self.assertEqual(self.hreq("GET", "/api/drops", device=self.tv)["drops"], [])
+            self.assertEqual(self.hstatus("GET", f"/api/drops/{d['id']}", device=self.tv), 404)
+            self.assertEqual(self.hstatus("DELETE", f"/api/drops/{d['id']}", device=self.tv), 404)
+            self.drop(self.phone, {"text": "everyone"})
+            for c in (ph, lp, tv):
+                m = self.ws_msgs(c)[0]
+                self.assertEqual((m["type"], m["row"]["to"]), ("drop", "all"))
+                self.assertNotIn("text", json.dumps(m))
+            self.assertEqual(self.ws_msgs(ag, wait=1), [])
+        finally:
+            for c in (ph, lp, tv, ag):
+                c.close()
+
+    def test_burn_after_reading(self):
+        d = self.drop(self.phone, {"text": "once", "burn": True})
+        self.assertEqual(self.hreq("GET", f"/api/drops/{d['id']}", device=self.phone)["text"], "once")  # the sender peeking does not burn
+        lp, tv = WsTestClient(self.port, cookie=self.laptop), WsTestClient(self.port, cookie=self.tv)
+        try:
+            lp.recv(), tv.recv()
+            self.assertEqual(self.hreq("GET", f"/api/drops/{d['id']}", device=self.laptop)["text"], "once")
+            for c in (lp, tv):
+                m = self.ws_msgs(c)[0]
+                self.assertEqual((m["type"], m["id"], m["why"]), ("drop-delete", d["id"], "burned"))
+        finally:
+            lp.close(), tv.close()
+        self.assertEqual(self.hstatus("GET", f"/api/drops/{d['id']}", device=self.tv), 404)
+
+    def test_delete_propagates_and_recipient_can_delete(self):
+        d = self.drop(self.phone, {"text": "x"})
+        ph, lp = WsTestClient(self.port, cookie=self.phone), WsTestClient(self.port, cookie=self.laptop)
+        try:
+            ph.recv(), lp.recv()
+            self.hreq("DELETE", f"/api/drops/{d['id']}", device=self.laptop)  # a recipient may delete
+            for c in (ph, lp):
+                self.assertEqual(self.ws_msgs(c)[0], {"type": "drop-delete", "id": d["id"], "why": "deleted"})
+        finally:
+            ph.close(), lp.close()
+        self.assertEqual(self.hreq("GET", "/api/drops", device=self.phone)["drops"], [])
+
+    def test_cookie_writes_need_csrf_and_unpair_removes_drops(self):
+        self.assertEqual(self.creq("POST", "/api/drops", {"text": "x"}, cookie=self.phone, csrf=False)[0], 403)
+        self.drop(self.phone, {"text": "x", "to": "laptop"})
+        self.req("DELETE", "/api/devices/phone")
+        self.assertEqual(self.hreq("GET", "/api/drops", device=self.laptop)["drops"], [])
+
+
+for _n in dir(MissionControlTest):
+    if _n.startswith("test_") and _n not in DropTest.__dict__:
+        setattr(DropTest, _n, None)
+
+
+class ProgressParseTest(unittest.TestCase):
+    def setUp(self):
+        import importlib.machinery
+        import importlib.util
+        loader = importlib.machinery.SourceFileLoader("mc_cli", str(HERE / "mc"))
+        spec = importlib.util.spec_from_loader("mc_cli", loader)
+        self.mc = importlib.util.module_from_spec(spec)
+        loader.exec_module(self.mc)
+
+    def test_patterns(self):
+        p = self.mc.parse_progress
+        self.assertEqual(p("[57/240] Building CXX object x.o"), {"done": 57, "total": 240, "unit": "steps"})
+        self.assertEqual(p("[ 7/240] Linking"), {"done": 7, "total": 240, "unit": "steps"})
+        self.assertEqual(p("      Start  5: foo"), {})
+        self.assertEqual(p("12/48 Test #12: vm_boot ......   Passed  1.2 sec"), {"done": 12, "total": 48, "unit": "tests"})
+        self.assertEqual(p("  1,234,567  50%  10.00MB/s    0:00:01"), {"done": 1234567, "unit": "bytes", "pct": 50, "total": 2469134})
+        self.assertEqual(p("Downloading... 43%"), {"pct": 43.0})
+        self.assertEqual(p("\x1b[32m[ 61%]\x1b[0m Built target x"), {"pct": 61.0})
+        self.assertEqual(p("error: 250% over budget"), {})
+        self.assertEqual(p("nothing here"), {})
 
 
 if __name__ == "__main__":

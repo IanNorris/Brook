@@ -2,7 +2,7 @@
 """Brook Mission Control: a small push-model status board.
 
 Agents, scripts and machines push rows into collections (agents,
-machines, tasks, events, shots, plus acks and summons for summoning Ian) over a JSON HTTP API; browsers watch the board on
+machines, tasks, events, shots, jobs, plus acks and summons for summoning Ian) over a JSON HTTP API; browsers watch the board on
 `/` and receive every change live over a WebSocket at `/ws`.
 
 Standard library only (asyncio HTTP/1.1 plus a minimal RFC 6455 server), so it
@@ -34,7 +34,7 @@ import time
 import urllib.parse
 from pathlib import Path
 
-COLLECTIONS = ("agents", "machines", "tasks", "events", "shots", "acks", "summons", "messages")
+COLLECTIONS = ("agents", "machines", "tasks", "events", "shots", "acks", "summons", "messages", "jobs")
 STAMPED = ("agents", "machines")  # server sets `updated` on every write
 MAX_EVENTS = 500
 MAX_BODY = 256 * 1024
@@ -43,6 +43,23 @@ MAX_ACKS = 500
 MAX_SUMMONS = 100
 MAX_MESSAGES = 2000  # newest kept in state; older rows are appended to messages-archive.jsonl
 MAX_TEXT = 4000
+JOB_KINDS = ("copy", "deploy", "build", "test", "download", "other")
+JOB_STATES = ("running", "done", "failed", "cancelled")
+JOB_UNITS = ("bytes", "files", "steps", "tests")
+JOB_TEXT = ("title", "agent", "machine", "task", "stage", "detail", "error")
+JOB_NUMS = ("pct", "done", "total")
+JOB_ACCEPT_PER_S = 4  # updates per job per second that are processed individually; the rest are coalesced
+JOB_PUSH_GAP = 0.5  # seconds between WebSocket pushes of one job's progress (2 Hz)
+JOB_STALE = 120  # seconds without an update before a running job shows as stale
+JOB_KEEP = 600  # seconds a finished job stays on the board before moving to history
+JOB_HISTORY = 200
+DROP_MAX_BYTES = 4096
+DROP_DEFAULT_TTL = 600  # seconds
+DROP_MAX_TTL = 24 * 3600
+DROP_MAX = 100
+ACTIVITY_RING = 200  # recent bridge/step actions kept per machine
+ACTIVITY_OPS = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,47}$")
+JOB_RATE_WINDOW = 10.0  # seconds of progress samples used for the rate
 PAIR_TTL = 600  # seconds a pairing code stays valid
 PAIR_MAX_FAILS = 5  # wrong codes before all pending codes are discarded
 PAIR_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
@@ -118,6 +135,53 @@ def now_iso():
 
 def now_iso_ms():
     return dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
+
+
+def iso_at(ts):
+    return dt.datetime.fromtimestamp(ts, dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
+
+
+def parse_iso(s):
+    for fmt in ("%Y-%m-%dT%H:%M:%S.%fZ", "%Y-%m-%dT%H:%M:%SZ"):
+        try:
+            return dt.datetime.strptime(s, fmt).replace(tzinfo=dt.timezone.utc).timestamp()
+        except (ValueError, TypeError):
+            pass
+    return None
+
+
+def clean_job(body):
+    """Validate a job patch: known fields only, bounded text and numbers. null passes through (deletes the field)."""
+    out = {}
+    for k, v in body.items():
+        if k in JOB_TEXT:
+            if v is not None and not isinstance(v, (str, int, float)):
+                raise HttpError(400, f"{k} must be text")
+            out[k] = None if v is None else str(v)[:300]
+        elif k in JOB_NUMS:
+            if v is not None:
+                if isinstance(v, bool) or not isinstance(v, (int, float)) or v != v or v in (float("inf"), float("-inf")) or v < 0:
+                    raise HttpError(400, f"{k} must be a non-negative number or null")
+                v = min(v, 1e18)
+            out[k] = v
+        elif k == "kind":
+            out[k] = v if v in JOB_KINDS else "other"
+        elif k == "unit":
+            if v is not None and v not in JOB_UNITS:
+                raise HttpError(400, f"unit must be one of {', '.join(JOB_UNITS)}")
+            out[k] = v
+        elif k == "state":
+            if v not in JOB_STATES:
+                raise HttpError(400, f"state must be one of {', '.join(JOB_STATES)}")
+            out[k] = v
+        elif k == "log":
+            if v is not None:
+                out[k] = str(v).replace("\r", "").splitlines()[-1][:200] if str(v).strip() else None
+        elif k == "log_tail":
+            if v is not None and not isinstance(v, list):
+                raise HttpError(400, "log_tail must be a list of lines")
+            out[k] = None if v is None else [str(x)[:200] for x in v][-5:]
+    return out
 
 
 class HttpError(Exception):
@@ -342,6 +406,15 @@ class App:
         self.token = token
         self.page = page
         self.clients = set()
+        self.clock = time.time  # tests substitute a fake clock
+        self.job_meta = {}  # id -> {"accepted": [ts], "samples": [(ts, done)], "pushed": ts, "timer": handle}
+        self.jobs_history_path = self.data_dir / "jobs-history.json"
+        self.state_dirty = False
+        self.push_meta = {}  # (coll, id) -> {"pushed": ts, "timer": handle}: 2 Hz cap for agent steps and machine activity
+        self.activity_path = self.data_dir / "activity.json"
+        self.activity = self.load_activity()  # machine id -> [rows], oldest first
+        self.activity_dirty = False
+        self.drops = {}  # id -> drop; MEMORY ONLY, never saved, never in state/events/archive/logs; restart wipes them
 
     # ---- broadcasting
     async def broadcast(self, msg):
@@ -362,10 +435,15 @@ class App:
         except Exception:
             pass
 
-    async def commit(self, changes):
-        """changes: list of ("put", coll, id, row) / ("delete", coll, id)."""
+    async def commit(self, changes, save=True):
+        """changes: list of ("put", coll, id, row) / ("delete", coll, id). save=False defers the disk write
+        (job progress ticks); the job loop writes the state out within a few seconds."""
         self.store.seq += 1
-        self.store.save()
+        if save:
+            self.store.save()
+            self.state_dirty = False
+        else:
+            self.state_dirty = True
         seq = self.store.seq
         for ch in changes:
             if ch[0] == "put":
@@ -508,6 +586,8 @@ class App:
             raise HttpError(404, "no such device")
         del self.devices[name]
         self.save_devices()
+        for k in [k for k, d in self.drops.items() if name in (d["from"], d["to"])]:
+            del self.drops[k]
         for c in list(self.clients):  # a revoked device's live sockets die with its token
             if c.device == name:
                 self.drop(c)
@@ -636,22 +716,454 @@ class App:
             raise HttpError(507, f"{coll} is full ({MAX_ROWS} rows)")
 
     async def put(self, coll, rid, body, replace):
+        if coll == "jobs":
+            return await self.put_job(rid, body, replace)
         rows = self.store.data[coll]
         self.room_for(coll, rid)
         base = {} if replace else rows.get(rid, {})
         row = merge(base, body) if not replace else {k: v for k, v in body.items() if v is not None}
         row = self.stamp(coll, row)
+        if coll == "agents" and isinstance(body.get("step"), str) and body["step"]:
+            row["step_at"] = now_iso()
         rows[rid] = row
         changes = [("put", coll, rid, row)]
+        if coll == "agents" and row.get("machine") and row.get("step_at") and "step" in body:
+            changes += self.touch_machine(row["machine"], rid, row.get("step"), self.clock())
         if coll == "events":
             changes += [("delete", "events", d) for d in self.store.trim_events()]
         await self.commit(changes)
         return {"id": rid, "row": row}
 
+    # ---- drops: Ian-only ephemeral notes between his own paired devices (devices only, memory only)
+    def drop_meta(self, d):
+        """What may be pushed or listed: everything except the content."""
+        return {"id": d["id"], "from": d["from"], "to": d["to"], "created": iso_at(d["created"]),
+                "expires": iso_at(d["expires"]), "burn": d["burn"], "size": len(d["text"].encode())}
+
+    def drop_names(self, d):
+        """Devices that may see this drop: the sender plus the target (every paired device for 'all')."""
+        return set(self.devices) | {d["from"]} if d["to"] == "all" else {d["from"], d["to"]}
+
+    async def send_devices(self, names, msg):
+        """Deliver to the WebSockets of the named paired devices only (never to agent-token sockets)."""
+        for c in list(self.clients):
+            if c.device is not None and c.device in names:
+                try:
+                    await asyncio.wait_for(c.send_json(msg), 5)
+                except Exception:
+                    self.drop(c)
+
+    def purge_expired_drops(self):
+        now = self.clock()
+        gone = [d for d in self.drops.values() if d["expires"] <= now]
+        for d in gone:
+            del self.drops[d["id"]]
+        return gone
+
+    async def sweep_drops(self):
+        for d in self.purge_expired_drops():
+            await self.send_devices(self.drop_names(d), {"type": "drop-delete", "id": d["id"], "why": "expired"})
+
+    def drop_visible(self, d, name):
+        return name in self.drop_names(d)
+
+    async def drops_route(self, method, who, parts, body):
+        if who[0] != "device":
+            raise HttpError(403, "drops are for paired devices only")
+        me = who[1]
+        await self.sweep_drops()
+        nostore = "Cache-Control: no-store\r\n"
+
+        def out(status, obj):
+            return status, Raw(json.dumps(obj).encode() + b"\n", "application/json", nostore)
+        if len(parts) == 2:
+            if method == "GET":
+                mine = [self.drop_meta(d) for d in self.drops.values() if self.drop_visible(d, me)]
+                return out(200, {"drops": sorted(mine, key=lambda m: m["created"])})
+            if method == "POST":
+                if not isinstance(body, dict):
+                    raise HttpError(400, "body must be a JSON object")
+                text, to = body.get("text"), body.get("to", "all")
+                if not isinstance(text, str) or not text:
+                    raise HttpError(400, "drop needs non-empty 'text'")
+                if len(text.encode()) > DROP_MAX_BYTES:
+                    raise HttpError(413, f"drop is limited to {DROP_MAX_BYTES} bytes")
+                if to != "all" and to not in self.devices:
+                    raise HttpError(400, "'to' must be 'all' or a paired device name")
+                ttl = body.get("ttl", DROP_DEFAULT_TTL)
+                if isinstance(ttl, bool) or not isinstance(ttl, (int, float)) or ttl <= 0:
+                    raise HttpError(400, "'ttl' must be a positive number of seconds")
+                ttl = min(float(ttl), DROP_MAX_TTL)
+                burn = body.get("burn", False)
+                if not isinstance(burn, bool):
+                    raise HttpError(400, "'burn' must be true or false")
+                if len(self.drops) >= DROP_MAX:
+                    raise HttpError(507, "too many drops waiting")
+                now = self.clock()
+                d = {"id": secrets.token_urlsafe(9), "from": me, "to": to, "text": text, "created": now, "expires": now + ttl, "burn": burn}
+                self.drops[d["id"]] = d
+                meta = self.drop_meta(d)
+                await self.send_devices(self.drop_names(d), {"type": "drop", "row": meta})
+                return out(201, meta)
+        if len(parts) == 3 and parts[2] == "devices" and method == "GET":  # names a drop can be addressed to
+            return out(200, {"me": me, "devices": sorted(self.devices)})
+        if len(parts) == 3:
+            d = self.drops.get(parts[2])
+            if d is None or not self.drop_visible(d, me):
+                raise HttpError(404, "no such drop")
+            if method == "GET":  # reveal: the only way content leaves the server
+                res = dict(self.drop_meta(d), text=d["text"])
+                if d["burn"] and me != d["from"]:
+                    del self.drops[d["id"]]
+                    await self.send_devices(self.drop_names(d), {"type": "drop-delete", "id": d["id"], "why": "burned"})
+                return out(200, res)
+            if method == "DELETE":
+                del self.drops[d["id"]]
+                await self.send_devices(self.drop_names(d), {"type": "drop-delete", "id": d["id"], "why": "deleted"})
+                return out(200, {"deleted": d["id"]})
+        raise HttpError(405 if len(parts) in (2, 3) else 404, "method not allowed")
+
+    # ---- agent steps and machine activity
+    def load_activity(self):
+        try:
+            d = json.loads(self.activity_path.read_text())
+            return {k: [r for r in v if isinstance(r, dict)][-ACTIVITY_RING:] for k, v in d.items() if isinstance(v, list)}
+        except (OSError, ValueError, AttributeError):
+            return {}
+
+    def save_activity(self):
+        fd, tmp = tempfile.mkstemp(prefix=".activity-", suffix=".tmp", dir=self.data_dir)
+        try:
+            with os.fdopen(fd, "w") as f:
+                json.dump(self.activity, f, separators=(",", ":"))
+            os.replace(tmp, self.activity_path)
+        except BaseException:
+            try:
+                os.unlink(tmp)
+            except FileNotFoundError:
+                pass
+            raise
+        self.activity_dirty = False
+
+    def find_machine(self, name):
+        rows = self.store.data["machines"]
+        if name in rows:
+            return name
+        low = str(name).lower()
+        for k, m in rows.items():
+            if k.lower() == low or str(m.get("name", "")).lower() == low:
+                return k
+        return None
+
+    def touch_machine(self, machine, agent, text, now):
+        """Stamp a machine row with the latest agent activity; returns the changes to broadcast (not yet sent)."""
+        mid = self.find_machine(machine)
+        if mid is None:
+            return []
+        row = self.store.data["machines"][mid]
+        row["last_activity"] = iso_at(now)
+        row["active_agent"] = agent
+        if text:
+            row["active_step"] = str(text)[:200]
+        return [("put", "machines", mid, row)]
+
+    async def commit_throttled(self, changes):
+        """Commit changes, but push each (coll, id) at most every JOB_PUSH_GAP seconds; the newest row wins."""
+        now = self.clock()
+        send = []
+        for ch in changes:
+            if ch[0] != "put":
+                send.append(ch)
+                continue
+            meta = self.push_meta.setdefault((ch[1], ch[2]), {})
+            if now - meta.get("pushed", 0) >= JOB_PUSH_GAP:
+                t = meta.pop("timer", None)
+                if t:
+                    t.cancel()
+                meta["pushed"] = now
+                send.append(ch)
+            elif "timer" not in meta:
+                key = (ch[1], ch[2])
+                meta["timer"] = asyncio.get_running_loop().call_later(
+                    JOB_PUSH_GAP - (now - meta["pushed"]), lambda k=key: asyncio.ensure_future(self.flush_row(*k)))
+        self.state_dirty = True
+        if send:
+            await self.commit(send, save=False)
+        else:
+            self.store.seq += 1
+
+    async def flush_row(self, coll, rid):
+        meta = self.push_meta.get((coll, rid), {})
+        meta.pop("timer", None)
+        row = self.store.data[coll].get(rid)
+        if row is not None:
+            meta["pushed"] = self.clock()
+            await self.commit([("put", coll, rid, row)], save=False)
+
+    def agent_row(self, agent, machine=None, create=False):
+        rows = self.store.data["agents"]
+        if agent not in rows:
+            if not create:
+                return None
+            self.room_for("agents", agent)
+            rows[agent] = {"name": agent, "status": "running"}
+        row = rows[agent]
+        if machine and not row.get("machine"):
+            row["machine"] = machine
+        return row
+
+    def check_agent_id(self, v, what="agent"):
+        if not isinstance(v, str) or not ID_RE.match(v):
+            raise HttpError(400, f"'{what}' must be an agent id")
+        return v
+
+    async def post_step(self, body):
+        """POST /api/step {agent, text, machine?, task?, goal?}: the cheap 'what I am doing now' update."""
+        agent = self.check_agent_id(body.get("agent"))
+        text = body.get("text")
+        if not isinstance(text, str) or not text.strip():
+            raise HttpError(400, "step needs non-empty 'text'")
+        machine = body.get("machine")
+        if machine is not None and (not isinstance(machine, str) or len(machine) > 96):
+            raise HttpError(400, "'machine' must be a machine id")
+        now = self.clock()
+        row = self.agent_row(agent, machine, create=True)
+        row["step"], row["step_at"], row["updated"] = text.strip()[:300], iso_at(now), now_iso()
+        for k in ("task", "goal"):
+            if isinstance(body.get(k), str) and body[k].strip():
+                row[k] = body[k].strip()[:300]
+        if machine:
+            row["machine"] = machine
+        changes = [("put", "agents", agent, row)]
+        if row.get("machine"):
+            changes += self.touch_machine(row["machine"], agent, row["step"], now)
+        await self.commit_throttled(changes)
+        return {"id": agent, "row": row}
+
+    async def post_activity(self, body):
+        """POST /api/activity {agent, machine, op, summary, ok, ms}: one debug-bridge action."""
+        agent = self.check_agent_id(body.get("agent"))
+        machine, op, summary = body.get("machine"), body.get("op"), body.get("summary")
+        if not isinstance(machine, str) or not machine or len(machine) > 96:
+            raise HttpError(400, "'machine' must be a machine id")
+        if not isinstance(op, str) or not ACTIVITY_OPS.match(op):
+            raise HttpError(400, "'op' must be a short name such as hw_launch")
+        if not isinstance(summary, str) or not summary.strip():
+            raise HttpError(400, "'summary' must be non-empty text")
+        ok = body.get("ok", True)
+        ms = body.get("ms")
+        if not isinstance(ok, bool):
+            raise HttpError(400, "'ok' must be true or false")
+        if ms is not None and (isinstance(ms, bool) or not isinstance(ms, (int, float)) or ms < 0):
+            raise HttpError(400, "'ms' must be a non-negative number")
+        now = self.clock()
+        mid = self.find_machine(machine) or machine
+        entry = {"at": iso_at(now), "agent": agent, "machine": mid, "op": op, "summary": summary.strip()[:300], "ok": ok}
+        if ms is not None:
+            entry["ms"] = int(ms)
+        ring = self.activity.setdefault(mid, [])
+        ring.append(entry)
+        del ring[:-ACTIVITY_RING]
+        self.activity_dirty = True
+        changes = []
+        row = self.agent_row(agent, machine)
+        text = entry["summary"] + ("" if ok else " (failed)")
+        if row is not None:
+            row["step"], row["step_at"], row["updated"] = text[:300], entry["at"], now_iso()
+            changes.append(("put", "agents", agent, row))
+        changes += self.touch_machine(machine, agent, text, now)
+        if changes:
+            await self.commit_throttled(changes)
+        await self.broadcast({"type": "activity", "machine": mid, "row": entry})
+        return {"machine": mid, "row": entry}
+
+    def activity_page(self, query):
+        try:
+            limit = max(1, min(ACTIVITY_RING, int(query.get("limit", ["10"])[0])))
+        except ValueError:
+            limit = 10
+        want = query.get("machine", [""])[0]
+        return {m: list(reversed(r[-limit:])) for m, r in self.activity.items() if not want or m == want}
+
+    # ---- jobs: live progress of long-running operations
+    def job_rate(self, rid, row, now):
+        """Rate (units/s) over the last JOB_RATE_WINDOW seconds of `done` samples, and the ETA from it."""
+        meta = self.job_meta.setdefault(rid, {})
+        samples = meta.setdefault("samples", [])
+        d = row.get("done")
+        if not isinstance(d, (int, float)):
+            row.pop("rate", None)
+            row.pop("eta", None)
+            return
+        if samples and d < samples[-1][1]:
+            samples.clear()  # the counter restarted
+        samples.append((now, d))
+        while len(samples) > 2 and now - samples[0][0] > JOB_RATE_WINDOW:
+            samples.pop(0)
+        t0, d0 = samples[0]
+        if now - t0 >= 0.4 and d > d0:
+            rate = (d - d0) / (now - t0)
+            row["rate"] = round(rate, 3)
+            total = row.get("total")
+            if isinstance(total, (int, float)) and total > d:
+                row["eta"] = int((total - d) / rate)
+            else:
+                row.pop("eta", None)
+        elif d <= d0 and now - t0 >= JOB_RATE_WINDOW / 2:
+            row.pop("rate", None)  # no progress lately
+            row.pop("eta", None)
+
+    async def put_job(self, rid, body, replace=False):
+        now = self.clock()
+        patch = clean_job(body)
+        rows = self.store.data["jobs"]
+        old = rows.get(rid)
+        if old is None or replace:
+            self.room_for("jobs", rid)
+            self.job_meta.pop(rid, None)
+            row = {"state": "running", "kind": "other", "title": rid, "started": iso_at(now)}
+        else:
+            row = dict(old)
+        line = patch.pop("log", None)
+        row = merge(row, patch)
+        if line:
+            row["log_tail"] = (row.get("log_tail") or [])[-4:] + [line]
+        state = row.get("state", "running")
+        was_running = old is None or old.get("state", "running") == "running"
+        done, total = row.get("done"), row.get("total")
+        if "pct" not in patch and isinstance(done, (int, float)) and isinstance(total, (int, float)) and total > 0:
+            row["pct"] = round(min(100.0, done * 100.0 / total), 1)
+        if isinstance(row.get("pct"), (int, float)):
+            row["pct"] = min(100, row["pct"])
+        row["updated"] = iso_at(now)
+        row.pop("stale", None)
+        if state == "running":
+            row.pop("finished", None)
+            self.job_rate(rid, row, now)
+        else:
+            row.setdefault("finished", iso_at(now))
+            for k in ("rate", "eta"):
+                row.pop(k, None)
+            if state == "done":
+                row["pct"] = 100
+                if isinstance(total, (int, float)):
+                    row["done"] = total
+        rows[rid] = row
+        meta = self.job_meta.setdefault(rid, {})
+        acc = meta.setdefault("accepted", [])
+        acc[:] = [t for t in acc if now - t < 1.0]
+        important = old is None or replace or state != "running" or not was_running
+        throttled = not important and len(acc) >= JOB_ACCEPT_PER_S
+        if not throttled:
+            acc.append(now)
+        if row.get("machine") and row.get("agent"):
+            for ch in self.touch_machine(row["machine"], row["agent"], f"{row.get('title', rid)}" + (f": {row['stage']}" if row.get("stage") else ""), now):
+                await self.commit_throttled([ch])
+        if important:
+            self.cancel_flush(rid)
+            meta["pushed"] = now
+            await self.commit([("put", "jobs", rid, row)], save=True)
+        else:
+            await self.push_job(rid, now)
+        res = {"id": rid, "row": row}
+        if throttled:
+            res["throttled"] = True
+        return res
+
+    def cancel_flush(self, rid):
+        t = self.job_meta.get(rid, {}).pop("timer", None)
+        if t:
+            t.cancel()
+
+    async def push_job(self, rid, now):
+        """Broadcast a progress tick now if the last push was JOB_PUSH_GAP ago, else schedule one for then."""
+        meta = self.job_meta.setdefault(rid, {})
+        if now - meta.get("pushed", 0) >= JOB_PUSH_GAP:
+            self.cancel_flush(rid)
+            meta["pushed"] = now
+            await self.commit([("put", "jobs", rid, self.store.data["jobs"][rid])], save=False)
+        elif "timer" not in meta:
+            wait = JOB_PUSH_GAP - (now - meta["pushed"])
+            meta["timer"] = asyncio.get_running_loop().call_later(wait, lambda: asyncio.ensure_future(self.flush_job(rid)))
+
+    async def flush_job(self, rid):
+        meta = self.job_meta.get(rid, {})
+        meta.pop("timer", None)
+        row = self.store.data["jobs"].get(rid)
+        if row is not None and row.get("state") == "running":
+            meta["pushed"] = self.clock()
+            await self.commit([("put", "jobs", rid, row)], save=False)
+
+    def history_rows(self):
+        try:
+            rows = json.loads(self.jobs_history_path.read_text())
+            return [r for r in rows if isinstance(r, dict)] if isinstance(rows, list) else []
+        except (OSError, ValueError):
+            return []
+
+    def add_history(self, rows_):
+        hist = (self.history_rows() + rows_)[-JOB_HISTORY:]
+        fd, tmp = tempfile.mkstemp(prefix=".jobs-history-", suffix=".tmp", dir=self.data_dir)
+        try:
+            with os.fdopen(fd, "w") as f:
+                json.dump(hist, f, separators=(",", ":"))
+            os.replace(tmp, self.jobs_history_path)
+        except BaseException:
+            try:
+                os.unlink(tmp)
+            except FileNotFoundError:
+                pass
+            raise
+
+    async def sweep_jobs(self):
+        """Mark running jobs with no update for JOB_STALE seconds as stale; move finished jobs older than
+        JOB_KEEP to the history file. Returns (stale ids, expired ids)."""
+        now = self.clock()
+        stale, expired, changes = [], [], []
+        rows = self.store.data["jobs"]
+        for rid, row in list(rows.items()):
+            if row.get("state", "running") == "running":
+                t = parse_iso(row.get("updated"))
+                if t is not None and now - t > JOB_STALE and not row.get("stale"):
+                    row["stale"] = True
+                    stale.append(rid)
+                    changes.append(("put", "jobs", rid, row))
+            else:
+                t = parse_iso(row.get("finished"))
+                if t is None or now - t > JOB_KEEP:
+                    expired.append(rid)
+        if expired:
+            self.add_history([dict(rows[r], id=r) for r in expired])
+            for rid in expired:
+                del rows[rid]
+                self.cancel_flush(rid)
+                self.job_meta.pop(rid, None)
+                changes.append(("delete", "jobs", rid))
+        if changes:
+            await self.commit(changes)
+        elif self.state_dirty:
+            self.store.save()
+            self.state_dirty = False
+        return stale, expired
+
+    async def job_loop(self):
+        while True:
+            await asyncio.sleep(5)
+            try:
+                if self.activity_dirty:
+                    self.save_activity()
+                await self.sweep_jobs()
+                await self.sweep_drops()
+            except Exception as e:  # keep sweeping whatever went wrong once
+                print(f"mission-control: job sweep failed: {e!r}", flush=True)
+
     async def delete(self, coll, rid, purge=False):
         if rid not in self.store.data[coll]:
             raise HttpError(404, "no such row")
         row = self.store.data[coll].pop(rid)
+        if coll == "jobs":
+            self.cancel_flush(rid)
+            self.job_meta.pop(rid, None)
         if coll == "shots":
             if purge:
                 self.unlink_shot(row)
@@ -1002,6 +1514,8 @@ class App:
             raise HttpError(401, "pairing required: pair this browser or send Authorization: Bearer <token>")
         if not reading and who[2] == "cookie" and headers.get(CSRF_HEADER, "") == "":
             raise HttpError(403, "cookie-authenticated writes need an X-MC-CSRF header")
+        if parts[:2] == ["api", "drops"]:
+            return await self.drops_route(method, who, parts, body)
         if reading:
             if path in ("/", "/index.html"):
                 return 200, self.page.read_bytes()
@@ -1017,6 +1531,10 @@ class App:
                 return 200, self.store.snapshot()
             if path == "/api/messages":
                 return 200, self.message_filter(query)
+            if path == "/api/activity":
+                return 200, self.activity_page(query)
+            if path == "/api/jobs-history":
+                return 200, {"jobs": list(reversed(self.history_rows()))}
             if path == "/api/device":
                 name = self.device_name(headers)
                 if name is None:
@@ -1068,6 +1586,10 @@ class App:
             return 200, self.unpair(urllib.parse.unquote(parts[2]))
         if method == "POST" and path == "/api/summon":
             return 201, await self.post_summon(body)
+        if method == "POST" and path == "/api/step":
+            return 200, await self.post_step(body)
+        if method == "POST" and path == "/api/activity":
+            return 201, await self.post_activity(body)
         if method == "POST" and path == "/api/events":
             return 201, await self.post_event(body)
         if method == "POST" and path == "/api/import":
@@ -1210,8 +1732,10 @@ async def main_async(args):
     server = await asyncio.start_server(app.handle, hosts, args.port, reuse_address=True)
     names = ", ".join(f"{s.getsockname()[0]}:{s.getsockname()[1]}" for s in server.sockets)
     print(f"mission-control: listening on {names}", flush=True)
+    sweeper = asyncio.create_task(app.job_loop())
     async with server:
         await server.serve_forever()
+    sweeper.cancel()
 
 
 def main():

@@ -46,6 +46,38 @@ Row commands merge; `--replace` sends the whole row, `--unset f` drops a field,
 `http://127.0.0.1:9150`), `MC_TOKEN_FILE` or `MC_TOKEN`. All of `mc` (reads, `get`, `wait-msg` and its WebSocket) sends
 the Bearer token; `wait-msg` re-reads the token file on every reconnect.
 
+## Jobs, steps and machine activity
+
+`jobs` collection: `kind` (copy|deploy|build|test|download|other), `title`, `agent`, `machine`, `task`, `stage`,
+`pct` (null = indeterminate bar), `done`/`total`/`unit`, server-computed `rate` and `eta`, `state`
+(running|done|failed|cancelled), `started`/`updated`/`finished`, `detail`/`error`, `log_tail` (last 5 lines).
+The server processes at most 4 updates per job per second (the rest are merged, latest wins) and pushes at most 2 per
+second; a running job silent for 120 s is flagged `stale`; finished jobs stay 10 min, then move to
+`jobs-history.json` (last 200, `GET /api/jobs-history`, "Recent jobs" button).
+
+    mc job start|update|done|fail|cancel <id> ...
+    mc job run <id> --kind build --title "..." -- <command...>    # streams output, parses progress, keeps exit code
+    mc job copy <id> --title "..." [--rsync] <src> <dst>
+    ... | mc job pipe <id> --total BYTES | ...
+
+Agents have `goal`, `task` and `step` (+ `step_at`): `mc step <agent> "text" [--machine M] [--task T] [--goal G]`
+(`POST /api/step`, throttled to 2 pushes/s per agent). Any step or job from an agent with a `machine` stamps the
+machine's `last_activity`/`active_agent`/`active_step`; the card shows it, the newest activity time and a pulse dot
+(active in the last 2 min). `POST /api/activity {agent, machine, op, summary, ok, ms}` (or `mc activity <agent>
+--machine M --op hw_launch --summary "..." [--fail] [--ms N]`) records a debug-bridge action: it sets the agent's step
+and the machine's activity and keeps the last 200 actions per machine (`activity.json`, `GET /api/activity?machine=M&limit=10`),
+not in the events feed; cards list the last 10.
+
+## Drop (Ian-only, paired devices)
+
+`/api/drops` (list), `POST /api/drops {text, to: "all"|<device>, ttl: seconds, burn}`, `GET /api/drops/<id>` (reveal;
+burn-after-reading deletes it when a recipient other than the sender reads it), `DELETE /api/drops/<id>`,
+`GET /api/drops/devices`. Paired devices only: the agent token gets 403 on all of them and `mc` has no drop commands.
+Memory only (never in state.json, files, the archive, events or logs; a restart wipes them), content up to 4 KB, TTL
+default 10 min and at most 24 h, deleted on expiry. Only target devices get WebSocket messages (`drop`, `drop-delete`),
+and those carry metadata only: the content is fetched on Reveal. Responses are `Cache-Control: no-store`.
+Known limitation: plain HTTP on the LAN is not encrypted in transit; serving over TLS is the future fix.
+
 ## Summon Ian
 
 When Ian has an action to take, set `--status needs-ian` with a `--detail`

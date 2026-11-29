@@ -3,6 +3,8 @@
 
   mc agent <id> --name "Desktop agent" --machine rtx --status running \\
                 --task "Glass perf" --progress 40 --detail "A/B run 2 of 3"
+  mc step <agent-id> "launching BG3" [--machine rtx] [--task "§7 games"] [--goal "..."]   latest concrete action (fire and forget)
+  mc activity <agent> --machine rtx --op hw_launch --summary "launched BG3" [--ok|--fail] [--ms 420]   one bridge action
   mc machine rtx --state busy --build "<build id>" --activity "Running Glass A/B"
   mc task <id> --title "..." --owner Codex --lane Compat --status ready --priority high --note "..."
   mc event --who "Desktop agent" "Glass A/B finished: 61 fps"
@@ -13,6 +15,13 @@
   mc reply <thread> "text" [--as <agent-id>]   reply to Ian in that thread (= say <thread> --to ian)
   mc inbox <thread> [--since <id> | --unread] [--json]     mc read <thread>
   mc wait-msg <thread> [--timeout s] [--from ian]   block until a new message arrives (exit 1 on timeout)
+  mc job start <id> --kind copy|deploy|build|test|download|other --title "..." [--total N --unit bytes|files|steps|tests]
+                    [--agent X --machine Y --task T]       live progress of a long operation (shown on the board)
+  mc job update <id> [--done N] [--pct P] [--stage "..."] [--log "line"] [--total N] [--unit U]
+  mc job done <id> [--detail "..."]      mc job fail <id> --error "..."      mc job cancel <id>
+  mc job run <id> --kind build --title "..." -- <command...>   run it, stream its output, report progress, keep its exit code
+  mc job copy <id> --title "..." [--rsync] <src> <dst>         byte-counting copy, total = source size
+  ssh host cat big | mc job pipe <id> --total BYTES [--title ...] | consumer     count bytes passing through
   mc pair                          print a single-use code (valid 10 min) to pair a browser
   mc devices                       mc unpair <name>
   mc get [collection [id]]         mc delete <collection> <id>
@@ -30,9 +39,13 @@ import argparse
 import base64
 import json
 import os
+import re
+import signal
 import socket
 import struct
+import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -41,10 +54,10 @@ from pathlib import Path
 
 URL = os.environ.get("MC_URL", "http://127.0.0.1:9150").rstrip("/")
 TOKEN_FILE = os.environ.get("MC_TOKEN_FILE", "/data/Programming/Brook/notes/mission-control/token")
-COLLECTIONS = ("agents", "machines", "tasks", "events", "shots", "acks", "summons", "messages")
+COLLECTIONS = ("agents", "machines", "tasks", "events", "shots", "acks", "summons", "messages", "jobs")
 
 FIELDS = {
-    "agent": ("agents", ["name", "machine", "task", "status", "progress", "detail"]),
+    "agent": ("agents", ["name", "machine", "goal", "task", "step", "status", "progress", "detail"]),
     "machine": ("machines", ["name", "state", "build", "activity"]),
     "task": ("tasks", ["title", "owner", "lane", "status", "priority", "note"]),
 }
@@ -268,6 +281,373 @@ def wait_msg(thread, timeout, frm, since, as_json, me, poll=5.0):
             ws.close()
 
 
+# ---- jobs: live progress of long-running operations
+
+JOB_KINDS = ("copy", "deploy", "build", "test", "download", "other")
+JOB_UNITS = ("bytes", "files", "steps", "tests")
+ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
+CTEST_RE = re.compile(r"^\s*(\d+)/(\d+)\s+Test\b")
+STEP_RE = re.compile(r"^\s*\[\s*(\d+)/(\d+)\]")
+RSYNC_RE = re.compile(r"^\s*([\d,]+)\s+(\d{1,3})%\s+[\d.]+\s*[kMGT]?B/s")
+PCT_RE = re.compile(r"(?<![\w.])(\d{1,3}(?:\.\d+)?)\s*%")
+
+
+def num(v):
+    """Parse a CLI number: ints stay ints."""
+    try:
+        f = float(v)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"not a number: {v!r}")
+    return int(f) if f == int(f) else f
+
+
+def parse_progress(line):
+    """Progress fields found in one output line (ninja/cmake [n/N], ctest n/N Test, rsync progress2, NN%)."""
+    line = ANSI_RE.sub("", line)
+    m = CTEST_RE.match(line)
+    if m:
+        return {"done": int(m.group(1)), "total": int(m.group(2)), "unit": "tests"}
+    m = STEP_RE.match(line)
+    if m:
+        return {"done": int(m.group(1)), "total": int(m.group(2)), "unit": "steps"}
+    m = RSYNC_RE.match(line)
+    if m:
+        out = {"done": int(m.group(1).replace(",", "")), "unit": "bytes", "pct": int(m.group(2))}
+        if out["pct"] >= 2:
+            out["total"] = round(out["done"] * 100 / out["pct"])  # rsync does not print the total
+        return out
+    pcts = PCT_RE.findall(line)
+    if pcts:
+        p = float(pcts[-1])
+        if 0 <= p <= 100:
+            return {"pct": p}
+    return {}
+
+
+def try_call(method, path, body):
+    """call() that never exits the process: wrappers must not die because the board is down."""
+    try:
+        return call(method, path, body)
+    except SystemExit as e:
+        if os.environ.get("MC_JOB_VERBOSE"):
+            sys.stderr.write(f"{e}\n")
+        return None
+
+
+class Reporter:
+    """Posts job updates from a background thread, at most one per `gap` seconds, latest values winning,
+    so a slow or absent server never delays the wrapped command."""
+
+    def __init__(self, rid, gap=1.0):
+        self.rid, self.gap = rid, gap
+        self.pending, self.lock, self.wake = {}, threading.Lock(), threading.Event()
+        self.stop, self.last, self.down_until = False, 0.0, 0.0
+        self.thread = threading.Thread(target=self.loop, daemon=True)
+        self.thread.start()
+
+    def update(self, **patch):
+        with self.lock:
+            self.pending.update(patch)
+        self.wake.set()
+
+    def send(self):
+        with self.lock:
+            patch, self.pending = self.pending, {}
+        if not patch:
+            return
+        self.last = time.monotonic()
+        if self.last < self.down_until:
+            return
+        if try_call("PATCH", f"/api/jobs/{self.rid}", patch) is None:
+            self.down_until = self.last + 15  # server unreachable: stop trying for a bit
+
+    def loop(self):
+        while not self.stop:
+            self.wake.wait(1.0)
+            self.wake.clear()
+            if self.stop:
+                break
+            wait = self.last + self.gap - time.monotonic()
+            if wait > 0:
+                time.sleep(wait)
+            self.send()
+
+    def finish(self, state, **patch):
+        self.stop = True
+        self.wake.set()
+        self.thread.join(5)
+        self.pending.update(patch, state=state)
+        self.down_until = 0
+        self.send()
+
+
+def job_ident(a):
+    return {"agent": a.agent or os.environ.get("MC_WHO") or None,
+            "machine": a.machine or os.environ.get("MC_MACHINE") or None, "task": a.task}
+
+
+def job_start(a, **extra):
+    body = {"state": "running", "kind": a.kind, "title": a.title or a.id}
+    body.update({k: v for k, v in job_ident(a).items() if v})
+    if getattr(a, "total", None) is not None:
+        body["total"] = a.total
+    if getattr(a, "unit", None):
+        body["unit"] = a.unit
+    if getattr(a, "stage", None):
+        body["stage"] = a.stage
+    body.update(extra)
+    try_call("PUT", f"/api/jobs/{a.id}", body)
+
+
+def exit_code(rc):
+    return 128 - rc if rc < 0 else rc
+
+
+def job_run(a, cmd, start=True, keep_total=False):
+    if not cmd:
+        sys.exit("mc job run: give a command after --")
+    if start:
+        job_start(a)
+    rep = Reporter(a.id, 1.0)
+    tail, got_signal = [], []
+    try:
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=None)
+    except OSError as e:
+        sys.stderr.write(f"mc job run: {e}\n")
+        rep.finish("failed", error=f"cannot run {cmd[0]}: {e.strerror or e}")
+        sys.exit(127)
+
+    def fwd(sig, _frame):
+        got_signal.append(sig)
+        try:
+            proc.send_signal(sig)
+        except OSError:
+            pass
+    old = {s: signal.signal(s, fwd) for s in (signal.SIGINT, signal.SIGTERM)}
+
+    def pump(src, dst):
+        buf = b""
+        while True:
+            chunk = os.read(src.fileno(), 65536)
+            if not chunk:
+                break
+            dst.write(chunk)
+            dst.flush()
+            buf += chunk
+            parts = re.split(rb"[\r\n]", buf)
+            buf = parts.pop()
+            if len(buf) > 8192:
+                buf = buf[-8192:]
+            for raw in parts:
+                text = ANSI_RE.sub("", raw.decode("utf-8", "replace")).strip()
+                if not text:
+                    continue
+                patch = {"stage": text[:120]}
+                patch.update(parse_progress(text))
+                if keep_total:
+                    patch.pop("total", None)  # the copy already knows the real source size
+                if tail[-1:] != [text[:200]]:
+                    tail.append(text[:200])
+                    del tail[:-5]
+                patch["log_tail"] = list(tail)
+                rep.update(**patch)
+    ts = [threading.Thread(target=pump, args=(proc.stdout, sys.stdout.buffer), daemon=True),
+          threading.Thread(target=pump, args=(proc.stderr, sys.stderr.buffer), daemon=True)]
+    for t in ts:
+        t.start()
+    while True:
+        try:
+            rc = proc.wait()
+            break
+        except KeyboardInterrupt:
+            continue
+    for t in ts:
+        t.join(2)
+    for s, h in old.items():
+        signal.signal(s, h)
+    code = exit_code(rc)
+    if got_signal:
+        rep.finish("cancelled", detail="interrupted")
+    elif rc == 0:
+        rep.finish("done", detail=tail[-1] if tail else None)
+    else:
+        rep.finish("failed", error=(f"killed by signal {-rc}" if rc < 0 else f"exit code {rc}") + (f": {tail[-1]}" if tail else ""))
+    sys.exit(code)
+
+
+def dir_size(path):
+    n = 0
+    for root, _dirs, files in os.walk(path):
+        for f in files:
+            p = os.path.join(root, f)
+            if not os.path.islink(p):
+                try:
+                    n += os.path.getsize(p)
+                except OSError:
+                    pass
+    return n
+
+
+def copy_one(src, dst, progress):
+    with open(src, "rb") as fi, open(dst, "wb") as fo:
+        while True:
+            b = fi.read(1 << 20)
+            if not b:
+                break
+            fo.write(b)
+            progress(len(b))
+    try:
+        import shutil
+        shutil.copystat(src, dst)
+    except OSError:
+        pass
+
+
+def job_copy(a):
+    src, dst = Path(a.src), Path(a.dst)
+    if not src.exists():
+        sys.exit(f"mc job copy: {src} does not exist")
+    total = dir_size(src) if src.is_dir() else src.stat().st_size
+    a.kind, a.total, a.unit = "copy", total, "bytes"
+    job_start(a)
+    if a.rsync:
+        return job_run(a, ["rsync", "-a", "--info=progress2", str(src), str(dst)], start=False, keep_total=True)
+    rep = Reporter(a.id, 0.5)
+    done = [0]
+
+    def progress(n):
+        done[0] += n
+        rep.update(done=done[0])
+    try:
+        if src.is_dir():
+            top = dst / src.name if dst.is_dir() else dst
+            files = [(r, f) for r, _d, fs in os.walk(src) for f in fs]
+            for i, (r, f) in enumerate(files, 1):
+                sp = Path(r) / f
+                tp = top / sp.relative_to(src)
+                tp.parent.mkdir(parents=True, exist_ok=True)
+                rep.update(stage=f"{sp.relative_to(src)} ({i}/{len(files)} files)")
+                if sp.is_symlink():
+                    if tp.is_symlink() or tp.exists():
+                        tp.unlink()
+                    tp.symlink_to(os.readlink(sp))
+                else:
+                    copy_one(sp, tp, progress)
+            top.mkdir(parents=True, exist_ok=True)
+        else:
+            tp = dst / src.name if dst.is_dir() else dst
+            rep.update(stage=f"copying {src.name}")
+            copy_one(src, tp, progress)
+    except OSError as e:
+        rep.finish("failed", error=str(e), done=done[0])
+        sys.exit(f"mc job copy: {e}")
+    rep.finish("done", detail=f"{done[0]} bytes copied", done=done[0])
+
+
+def job_pipe(a):
+    a.kind = a.kind or "copy"
+    a.unit = "bytes"
+    job_start(a, done=0, stage="streaming")
+    rep = Reporter(a.id, 0.5)
+    done = 0
+    try:
+        rin, rout = sys.stdin.fileno(), sys.stdout.fileno()
+        while True:
+            chunk = os.read(rin, 1 << 20)
+            if not chunk:
+                break
+            view = memoryview(chunk)
+            while view:
+                view = view[os.write(rout, view):]
+            done += len(chunk)
+            rep.update(done=done)
+    except BrokenPipeError:
+        rep.finish("failed", error="downstream closed the pipe", done=done)
+        sys.exit(141)
+    except KeyboardInterrupt:
+        rep.finish("cancelled", detail="interrupted", done=done)
+        sys.exit(130)
+    rep.finish("done", detail=f"{done} bytes", done=done)
+
+
+def job_command(a, cmd):
+    if a.jcmd == "start":
+        job_start(a)
+        print(a.id)
+    elif a.jcmd == "update":
+        body = {k: getattr(a, k) for k in ("done", "pct", "stage", "total", "unit", "detail") if getattr(a, k, None) is not None}
+        if a.log:
+            body["log"] = a.log
+        if not body:
+            sys.exit("mc job update: nothing to update")
+        call("PATCH", f"/api/jobs/{a.id}", body)
+    elif a.jcmd in ("done", "fail", "cancel"):
+        body = {"state": {"done": "done", "fail": "failed", "cancel": "cancelled"}[a.jcmd]}
+        if a.jcmd == "fail":
+            body["error"] = a.error
+        elif a.detail:
+            body["detail"] = a.detail
+        call("PATCH", f"/api/jobs/{a.id}", body)
+    elif a.jcmd == "run":
+        job_run(a, cmd)
+    elif a.jcmd == "copy":
+        job_copy(a)
+    elif a.jcmd == "pipe":
+        job_pipe(a)
+
+
+def add_job_parser(sub):
+    jp = sub.add_parser("job", help="live progress for long operations (copies, deploys, builds, tests)")
+    js = jp.add_subparsers(dest="jcmd", required=True)
+
+    def common(sp, kind=True, ident=True):
+        sp.add_argument("id")
+        if kind:
+            sp.add_argument("--kind", choices=JOB_KINDS, default="other")
+        sp.add_argument("--title", default="")
+        if ident:
+            sp.add_argument("--agent", help="owner agent id (default: $MC_WHO)")
+            sp.add_argument("--machine", help="machine id (default: $MC_MACHINE)")
+            sp.add_argument("--task", help="task id this job belongs to")
+
+    s = js.add_parser("start", help="create (or restart) a job row")
+    common(s)
+    s.add_argument("--total", type=num)
+    s.add_argument("--unit", choices=JOB_UNITS)
+    s.add_argument("--stage")
+    u = js.add_parser("update", help="report progress")
+    u.add_argument("id")
+    u.add_argument("--done", type=num)
+    u.add_argument("--total", type=num)
+    u.add_argument("--pct", type=num)
+    u.add_argument("--unit", choices=JOB_UNITS)
+    u.add_argument("--stage")
+    u.add_argument("--detail")
+    u.add_argument("--log", help="append one line to the job's short log tail")
+    d = js.add_parser("done", help="mark finished")
+    d.add_argument("id")
+    d.add_argument("--detail")
+    f = js.add_parser("fail", help="mark failed")
+    f.add_argument("id")
+    f.add_argument("--error", required=True)
+    c = js.add_parser("cancel", help="mark cancelled")
+    c.add_argument("id")
+    c.add_argument("--detail")
+    r = js.add_parser("run", help="run a command (after --), stream its output, report parsed progress, keep its exit code")
+    common(r)
+    r.add_argument("--total", type=num)
+    r.add_argument("--unit", choices=JOB_UNITS)
+    cp = js.add_parser("copy", help="byte-counting copy of a file or directory")
+    common(cp, kind=False)
+    cp.add_argument("--rsync", action="store_true", help="use rsync -a --info=progress2 instead of the built-in copy")
+    cp.add_argument("src")
+    cp.add_argument("dst")
+    pp = js.add_parser("pipe", help="count bytes passing stdin to stdout")
+    common(pp)
+    pp.add_argument("--total", type=num, help="expected bytes (omit for an indeterminate bar)")
+    pp.set_defaults(kind=None)
+
+
 def parse_value(v):
     try:
         return json.loads(v)
@@ -375,6 +755,24 @@ def main():
     wm.add_argument("--json", action="store_true")
     wm.add_argument("--interval", type=float, default=5, help=argparse.SUPPRESS)
 
+    add_job_parser(sub)
+
+    st = sub.add_parser("step", help="say what an agent is doing right now (cheap; never fails the caller)")
+    st.add_argument("agent")
+    st.add_argument("text", nargs="+")
+    st.add_argument("--machine", default=os.environ.get("MC_MACHINE") or None)
+    st.add_argument("--task")
+    st.add_argument("--goal")
+    ac = sub.add_parser("activity", help="record one debug-bridge action on a machine (never fails the caller)")
+    ac.add_argument("agent", nargs="?", default=os.environ.get("MC_AGENT") or "bridge")
+    ac.add_argument("--machine", required=True)
+    ac.add_argument("--op", required=True)
+    ac.add_argument("--summary", required=True)
+    ok = ac.add_mutually_exclusive_group()
+    ok.add_argument("--ok", dest="ok", action="store_true", default=True)
+    ok.add_argument("--fail", dest="ok", action="store_false")
+    ac.add_argument("--ms", type=num)
+
     sub.add_parser("pair", help="print a single-use code (valid 10 minutes) to pair a browser")
     sub.add_parser("devices", help="list paired browsers")
     up = sub.add_parser("unpair", help="revoke a paired browser")
@@ -401,8 +799,23 @@ def main():
     im = sub.add_parser("import", help="bulk-load a JSON file {collection: {id: row}} or a seed directory")
     im.add_argument("source", type=Path)
 
-    a = p.parse_args()
-    if a.cmd in FIELDS:
+    argv, cmd = sys.argv[1:], []
+    if argv[:2] == ["job", "run"] and "--" in argv:  # everything after -- is the command, untouched
+        i = argv.index("--")
+        argv, cmd = argv[:i], argv[i + 1:]
+    a = p.parse_args(argv)
+    if a.cmd == "job":
+        job_command(a, cmd)
+    elif a.cmd == "step":
+        body = {"agent": a.agent, "text": " ".join(a.text)}
+        body.update({k: v for k, v in (("machine", a.machine), ("task", a.task), ("goal", a.goal)) if v})
+        try_call("POST", "/api/step", body)
+    elif a.cmd == "activity":
+        body = {"agent": a.agent, "machine": a.machine, "op": a.op, "summary": a.summary, "ok": a.ok}
+        if a.ms is not None:
+            body["ms"] = a.ms
+        try_call("POST", "/api/activity", body)
+    elif a.cmd in FIELDS:
         row_command(a.cmd, a)
     elif a.cmd == "event":
         res = call("POST", "/api/events", {"who": a.who, "text": " ".join(a.text)})
