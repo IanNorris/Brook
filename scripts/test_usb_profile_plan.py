@@ -8,7 +8,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from dell_deploy import usb_store_diff
-from usb_profile_plan import checked_plan
+from usb_profile_plan import checked_document, checked_plan
 
 
 def stream(text):
@@ -55,6 +55,12 @@ class UsbPlanTests(unittest.TestCase):
                     sign(sequence=invalid)
                     with self.assertRaisesRegex(ValueError, 'signed sequence'):
                         checked_plan(base, base / 'good.pub')
+                unsigned = json.dumps({**plan, 'sequence': 4}).encode()
+                signature.unlink()
+                document.write_bytes(unsigned)
+                self.assertEqual(checked_document(unsigned)[0]['sequence'], 4)
+                with self.assertRaises(FileNotFoundError):
+                    checked_plan(base, base / 'good.pub')
                 sign(sequence=4)
                 self.assertEqual(checked_plan(base, base / 'good.pub')[0]['sequence'], 4)
                 with self.assertRaises(subprocess.CalledProcessError):

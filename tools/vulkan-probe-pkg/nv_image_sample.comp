@@ -1,0 +1,13 @@
+#version 450
+layout(local_size_x=8, local_size_y=8) in;
+layout(binding=0) uniform sampler2D sourceImage;
+layout(binding=1, std430) buffer Output { uint pixels[]; } outputBuffer;
+void main()
+{
+    uvec2 xy = gl_GlobalInvocationID.xy;
+    uvec2 extent = uvec2(textureSize(sourceImage, 0));
+    if (any(greaterThanEqual(xy, extent)))
+        return;
+    vec4 rgba = texelFetch(sourceImage, ivec2(xy), 0);
+    outputBuffer.pixels[xy.y * extent.x + xy.x] = packUnorm4x8(rgba);
+}

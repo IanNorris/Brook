@@ -1,4 +1,6 @@
 #pragma once
+
+#define BROOK_GPU_WINDOW_NV_SOCKET "/tmp/brook-nv-glass-source.sock"
 #include <stdint.h>
 /* Validate that a connected, accepted provider socket originated from the
  * current owner incarnation of this OS window. Arguments: socket fd, window

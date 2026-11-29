@@ -788,6 +788,9 @@ static unsigned long long g_source_write_waits, g_source_write_forced;
 #include "surface-scene.h"
 static struct brook_image *intel_dmabuf_snapshot(const struct brook_dmabuf_buffer *db,int *uncertain);
 static struct brook_image *intel_dmabuf_defer(struct brook_buffer *buffer);
+static struct brook_image *nv_glass_defer(struct brook_buffer *buffer);
+static int g_nv_glass_source;
+
 static void intel_pending_poll(void);
 #include "xwayland-shell.h"
 #include "xwayland-xwm.h"
@@ -1432,6 +1435,9 @@ static void surface_commit(struct wl_client *c,struct wl_resource *r) {
                                             trace_attachment, buffer->trace_cycle, trace_surface, buffer->uses, NULL);
                     buffer_release(buffer);
                 }
+            } else if (db->nv_bo && g_nv_glass_source && !s->is_cursor) {
+                image=nv_glass_defer(buffer);
+                if(!image){wl_client_post_implementation_error(c,"Unable to queue NVIDIA buffer completion");return;}
             } else if (db->nv_bo && nv_layer_candidate(s,db)) {
                 /* nv-drm, zero-copy step 2: wait for the producer, then hold the buffer. */
                 buffer_begin_use(buffer);
@@ -4319,17 +4325,38 @@ static int nv_dmabuf_import(int fd, struct brook_dmabuf_buffer *db){
         else { e->bo=ph.handle;e->size=info.size;e->map_handle=info.map_handle;e->next=g_nv_imports;g_nv_imports=e; }
     }
     if (why) {
-        fprintf(stderr,"[waylandd] nv dmabuf refused: %s (%dx%d stride=%u size=%llu)\n",why,db->width,db->height,db->stride,
-                (unsigned long long)size);
+        fprintf(stderr,"[waylandd] nv dmabuf refused: %s (%dx%d stride=%u size=%llu offset=%u modifier=0x%llx domain=0x%x tile_mode=0x%x tile_flags=0x%x map_token=0x%llx cached=%d)\n",
+                why,db->width,db->height,db->stride,(unsigned long long)size,db->offset,(unsigned long long)db->modifier,
+                e?NOUVEAU_GEM_DOMAIN_GART:info.domain,e?0:info.tile_mode,e?0:info.tile_flags,
+                (unsigned long long)(e?e->map_handle:info.map_handle),e!=NULL);
         if (!e) nv_gem_close(ph.handle);   /* a shared handle stays with its other users */
         ++g_nv_refused;return 0;
     }
+    // GEM_INFO proved pitch-linear storage, so an implicit modifier has the
+    // same interpretation on the fenced producer channel.
+    if(g_nv_glass_source)db->modifier=BROOK_DMABUF_MOD_LINEAR;
     ++e->refs;db->nv_bo=e->bo;++g_nv_imported;
     return 1;
 }
 static uint64_t nv_now_us(void){ struct timespec t;clock_gettime(CLOCK_MONOTONIC,&t);return (uint64_t)t.tv_sec*1000000u+(uint64_t)t.tv_nsec/1000u; }
 /* Wait (bounded) for the producer's implicit fence, then copy the pixels. A failed or timed
  * out wait does not prove the GPU stopped writing: *uncertain withholds wl_buffer.release. */
+// Maps and copies only after the caller has checked the producer fence.
+static struct brook_image *nv_dmabuf_copy(const struct brook_dmabuf_buffer *db){
+    struct brook_nv_import *e=g_nv_imports;
+    while(e && e->bo!=db->nv_bo)e=e->next;
+    if(!e)return NULL;
+    if (!e->map) {
+        void *m=mmap(NULL,(size_t)e->size,PROT_READ,MAP_SHARED,g_nv_fd,(off_t)e->map_handle);
+        if (m==MAP_FAILED) { fprintf(stderr,"[waylandd] nv dmabuf: mmap failed: %s\n",strerror(errno));return NULL; }
+        e->map=m;
+    }
+    struct brook_image *image=image_snapshot(e->map+db->offset,db->width,db->height,db->stride,
+        db->fourcc==0x34325258?WL_SHM_FORMAT_XRGB8888:WL_SHM_FORMAT_ARGB8888);
+    if (image) { g_layer_readback_bytes+=(uint64_t)db->width*db->height*4;++g_nv_snapshots; }
+    return image;
+}
+
 static struct brook_image *nv_dmabuf_snapshot(const struct brook_dmabuf_buffer *db,int *uncertain){
     *uncertain=0;
     struct brook_nv_import *e=g_nv_imports;
@@ -4351,15 +4378,7 @@ static struct brook_image *nv_dmabuf_snapshot(const struct brook_dmabuf_buffer *
     }
     const uint64_t waited=nv_now_us()-t0;
     if (waited>g_nv_wait_us_max) g_nv_wait_us_max=waited;
-    if (!e->map) {
-        void *m=mmap(NULL,(size_t)e->size,PROT_READ,MAP_SHARED,g_nv_fd,(off_t)e->map_handle);
-        if (m==MAP_FAILED) { fprintf(stderr,"[waylandd] nv dmabuf: mmap failed: %s\n",strerror(errno));return NULL; }
-        e->map=m;
-    }
-    struct brook_image *image=image_snapshot(e->map+db->offset,db->width,db->height,db->stride,
-        db->fourcc==0x34325258?WL_SHM_FORMAT_XRGB8888:WL_SHM_FORMAT_ARGB8888);
-    if (image) { g_layer_readback_bytes+=(uint64_t)db->width*db->height*4;++g_nv_snapshots; }
-    return image;
+    return nv_dmabuf_copy(db);
 }
 
 /* ---- Zero-copy step 2: show the client's GART BO directly (WM_SET_NV_LAYER).
@@ -5041,11 +5060,11 @@ static int gpu_window_offer_layers(struct brook_surface *root,const struct brook
     ++g_gpu_group_offers;++g_layer_offer_frames;
     return 1;
 }
-static struct brook_image *intel_dmabuf_defer(struct brook_buffer *buffer){
+static struct brook_image *gpu_dmabuf_defer(struct brook_buffer *buffer,int nv){
     if(!buffer || !buffer->dmabuf || g_intel_pending_count>=INTEL_PENDING_LIMIT)return NULL;
     const struct brook_dmabuf_buffer *db=buffer->dmabuf;
-    struct drm_prime_handle prime={db->bo_handle,O_CLOEXEC|O_RDWR,-1};
-    if(ioctl(g_drm_fd,DRM_IOC(0x2d,sizeof(prime)),&prime) || prime.fd<0)return NULL;
+    struct drm_prime_handle prime={nv?db->nv_bo:db->bo_handle,O_CLOEXEC|O_RDWR,-1};
+    if(ioctl(nv?g_nv_fd:g_drm_fd,DRM_IOC(0x2d,sizeof(prime)),&prime) || prime.fd<0)return NULL;
     struct brook_image *image=calloc(1,sizeof(*image));if(!image){close(prime.fd);return NULL;}
     image->refs=1;image->width=db->width;image->height=db->height;image->format=db->fourcc==0x34325258?2:1;
     image->source=buffer;++buffer->refs;buffer_begin_use(buffer);
@@ -5053,10 +5072,16 @@ static struct brook_image *intel_dmabuf_defer(struct brook_buffer *buffer){
     image->queued_ms=g_now_ms();if(!image->queued_ms)image->queued_ms=1;
     if(getenv("BROOK_WAYLAND_GPU_TIMING"))image->trace_queued_ms=g_now_ms();
     const char *fenced=getenv("BROOK_WAYLAND_SNAPSHOT_FENCE");
-    image->producer_fence_required=fenced && !strcmp(fenced,"1");
+    image->producer_fence_required=nv || (fenced && !strcmp(fenced,"1"));
     image_ref(image);intel_pending_append(image);++g_intel_queued;
     intel_pending_schedule();
     return image;
+}
+static struct brook_image *intel_dmabuf_defer(struct brook_buffer *buffer){
+    return gpu_dmabuf_defer(buffer,0);
+}
+static struct brook_image *nv_glass_defer(struct brook_buffer *buffer){
+    return gpu_dmabuf_defer(buffer,1);
 }
 /* Returns 1 when the producer fence has signalled successfully, 0 when it is
  * still pending, and -1 when completion is failed or unknown. */
@@ -5080,11 +5105,12 @@ static int intel_snapshot_retained(struct brook_image *image){
         if(ready<0){image->want_pixels=0;return 0;} /* Release path reports it. */
         image_trace_producer_ready(image);
     }
-    errno=0;long result=syscall(BROOK_SYS_GPU_BUFFER_TRY_CPU_READ,(long)image->pending_fd,0L,0L,0L,0L,0L);
+    const int nv=image->source->dmabuf->nv_bo!=0;
+    errno=0;long result=nv?0:syscall(BROOK_SYS_GPU_BUFFER_TRY_CPU_READ,(long)image->pending_fd,0L,0L,0L,0L,0L);
     if(result<0 && (errno==EAGAIN || errno==EINTR)){++g_intel_busy;return EAGAIN;}
     image->want_pixels=0;
     if(result)return 0;
-    struct brook_image *copy=intel_dmabuf_copy(image->source->dmabuf);if(!copy)return 0;
+    struct brook_image *copy=nv?nv_dmabuf_copy(image->source->dmabuf):intel_dmabuf_copy(image->source->dmabuf);if(!copy)return 0;
     image->pixels=copy->pixels;copy->pixels=NULL;image_unref(copy);image->pending_cpu=0;++g_intel_retained_snapshots;
     image_buffer_trace(image, BUFFER_CPU_COPY, NULL);
     for(struct brook_surface *surface=g_surfaces;surface;surface=surface->next){
@@ -5104,17 +5130,22 @@ static void intel_pending_poll(void){
         if(!g_intel_pending_head)g_intel_pending_tail=NULL;
         --g_intel_pending_count;image->pending_next=NULL;
         if(image->trace_queued_ms && !image->trace_first_poll_ms)image->trace_first_poll_ms=g_now_ms();
+        const int nv=image->source->dmabuf->nv_bo!=0;
         int fence_error=0;
         if(image->producer_fence_required){
             if(image->producer_fence<0){
-                errno=0;long fd=syscall(BROOK_SYS_GPU_BUFFER_SNAPSHOT_FENCE,(long)image->pending_fd,0L,0L,0L,0L,0L);
+                long fd;
+                if(nv){
+                    struct {uint32_t flags;int32_t fd;} fence={1,-1}; /* DMA_BUF_SYNC_READ */
+                    fd=ioctl(image->pending_fd,0xc0086202u,&fence)==0?fence.fd:-1;
+                }else fd=syscall(BROOK_SYS_GPU_BUFFER_SNAPSHOT_FENCE,(long)image->pending_fd,0L,0L,0L,0L,0L);
                 if(fd<0 && (errno==EAGAIN || errno==EINTR)){++g_intel_fence_pending;intel_retry_after(INTEL_RETRY_MS);intel_pending_append(image);continue;}
                 if(fd<0)fence_error=errno?errno:EIO;
                 else {image->producer_fence=(int)fd;++g_intel_fences;}
             }
             if(!fence_error && image->producer_fence>=0){
                 if(image->offer_state==3){
-                    errno=0;long recovered=g_gpu_window_dead<0?-1:
+                    errno=0;long recovered=nv || g_gpu_window_dead<0?-1:
                         syscall(BROOK_SYS_GPU_WINDOW_PEER_RECOVERY,(long)g_gpu_window_dead,(long)BROOK_GPU_WINDOW_PEER_DRAIN,
                                 (long)image->pending_fd,0L,0L,0L);
                     if(recovered<0 && (errno==EAGAIN || errno==EINTR)){
@@ -5150,7 +5181,7 @@ static void intel_pending_poll(void){
                 }
             }
 #ifdef BROOK_WAYLAND_VULKAN_COMPOSITOR
-            if(!fence_error && image->producer_fence>=0 && !image->direct_attempted){
+            if(!nv && !fence_error && image->producer_fence>=0 && !image->direct_attempted){
                 image->direct_attempted=1;
                 for(struct brook_surface *s=g_surfaces;s;s=s->next){
                     struct brook_view *view=s->tree.current?s->tree.current->value:NULL;
@@ -5170,7 +5201,7 @@ static void intel_pending_poll(void){
         if(fence_error){
             image_buffer_trace(image, BUFFER_UNCERTAIN, NULL);
             ++g_intel_failed;image->uncertain=1;image->source->uncertain=1;
-            fprintf(stderr,"[waylandd] Intel producer fence failed: errno=%d; release withheld\n",fence_error);
+            fprintf(stderr,"[waylandd] %s buffer completion failed: errno=%d; release withheld\n",nv?"NVIDIA":"Intel",fence_error);
             if(image->source->resource)wl_client_post_implementation_error(wl_resource_get_client(image->source->resource),"GPU producer completion could not be verified");
             if(image->producer_fence>=0)close(image->producer_fence);
             close(image->pending_fd);image->pending_fd=-1;image->pending_cpu=2;image_unref(image);continue;
@@ -5194,12 +5225,12 @@ static void intel_pending_poll(void){
         uint32_t trace_try_start=image->trace_queued_ms?g_now_ms():0,trace_try_done=trace_try_start;
         int uncertain=0,ready=had_pixels;
         if(!had_pixels){
-            errno=0;long result=syscall(BROOK_SYS_GPU_BUFFER_TRY_CPU_READ,(long)image->pending_fd,0L,0L,0L,0L,0L);
+            errno=0;long result=nv?0:syscall(BROOK_SYS_GPU_BUFFER_TRY_CPU_READ,(long)image->pending_fd,0L,0L,0L,0L,0L);
             trace_try_done=image->trace_queued_ms?g_now_ms():0;
             int error=result<0?errno:0;
             if(result<0 && (error==EAGAIN || error==EINTR)){++g_intel_busy;intel_retry_after(INTEL_RETRY_MS);intel_pending_append(image);continue;}
             struct brook_image *copy=NULL;
-            if(!result)copy=intel_dmabuf_copy(image->source->dmabuf);
+            if(!result)copy=nv?nv_dmabuf_copy(image->source->dmabuf):intel_dmabuf_copy(image->source->dmabuf);
             else {
                 /* Never fall back to a blocking wait in the event loop.  Without
                  * a successful transition the producer's completion is unknown. */
@@ -5461,6 +5492,23 @@ static int dmabuf_tiled_for(struct wl_client *client){
     if(!mode || !g_drm_intel || !getenv("BROOK_WAYLAND_GPU_SOCKET"))return 0;
     return mode==2 || (client && client==g_xwayland_client);
 }
+/* The RTX path intentionally advertises dev 0 to native clients, so NVK
+ * presents a CPU-readable linear GART buffer to the compositor. Xwayland
+ * needs the real device to initialise GBM and offer DRI3. The opt-in profile
+ * and the NVIDIA DMA-BUF importer must both be installed. */
+static uint64_t dmabuf_feedback_device(struct wl_client *client)
+{
+    if (g_drm_dev || !client || client != g_xwayland_client)
+        return g_drm_dev;
+    if (!nv_dmabuf_wanted() ||
+        access("/nix/profile/share/brook/xwayland-nvk", R_OK) != 0)
+        return 0;
+    nv_dmabuf_open();
+    struct stat st;
+    if (g_nv_fd < 0 || fstat(g_nv_fd, &st) != 0 || !S_ISCHR(st.st_mode))
+        return 0;
+    return st.st_rdev;
+}
 static void dmabuf_send_feedback(struct wl_resource *fb)
 {
     /* Format table: 16-byte entries { u32 format, u32 pad, u64 modifier }. */
@@ -5493,7 +5541,7 @@ static void dmabuf_send_feedback(struct wl_resource *fb)
     struct wl_array dev;
     wl_array_init(&dev);
     uint64_t *dp = wl_array_add(&dev, sizeof(uint64_t));
-    if (dp) *dp = g_drm_dev;
+    if (dp) *dp = dmabuf_feedback_device(wl_resource_get_client(fb));
     zwp_linux_dmabuf_feedback_v1_send_main_device(fb, &dev);
 
     /* One tranche targeting the same device, all formats in the table. */
@@ -5765,9 +5813,10 @@ static void waylandd_status_write(const char *display){
                 image->source ? image->source->uses : 0, image->refs, image->offer_identity.window);
     }
     fprintf(f, "]},\"source_write\":{\"waited\":%llu,\"forced\":%llu", g_source_write_waits, g_source_write_forced);
-    fprintf(f, "},\"nv_layer\":{\"sets\":%llu,\"materialized\":%llu,\"detaches\":%llu,\"failed\":%llu,\"snapshots\":%llu,\"imported\":%llu},",
+    fprintf(f, "},\"nv_layer\":{\"sets\":%llu,\"materialized\":%llu,\"detaches\":%llu,\"failed\":%llu,\"snapshots\":%llu,\"imported\":%llu,\"refused\":%llu,\"producer_wait_max_us\":%llu},",
             (unsigned long long)g_nv_layer_sets,(unsigned long long)g_nv_layer_materialized,(unsigned long long)g_nv_layer_detaches,
-            (unsigned long long)g_nv_layer_failed,(unsigned long long)g_nv_snapshots,(unsigned long long)g_nv_imported);
+            (unsigned long long)g_nv_layer_failed,(unsigned long long)g_nv_snapshots,(unsigned long long)g_nv_imported,
+            (unsigned long long)g_nv_refused,(unsigned long long)g_nv_wait_us_max);
     fprintf(f, "\"readback_bytes\":%llu,\"paths\":{",g_layer_readback_bytes);
     for(unsigned i=0;i<LAYER_PATHS;++i)fprintf(f,"%s\"%s\":%llu",i?",":"",g_layer_path_names[i],g_layer_paths[i]);
     fprintf(f,"},\"windows\":[");
@@ -5830,6 +5879,8 @@ int main(int argc, char **argv)
             && i + 1 < argc)
             run_seconds = atoi(argv[++i]);
     }
+    g_nv_glass_source=access("/etc/waylandd-nv-glass-source",F_OK)==0;
+    if(g_nv_glass_source && !gpu_socket)gpu_socket=BROOK_GPU_WINDOW_NV_SOCKET;
     if(gpu_socket && (setenv("BROOK_WAYLAND_GPU_SOCKET",gpu_socket,1) ||
        setenv("BROOK_WAYLAND_INTEL_ASYNC","1",1) || setenv("BROOK_WAYLAND_SNAPSHOT_FENCE","1",1)))return 1;
     if (!!xwayland_server!=!!xwm_helper || xdisplay[0]!=':' || !xdisplay[1] ||

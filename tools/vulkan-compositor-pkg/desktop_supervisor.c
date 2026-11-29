@@ -9,6 +9,7 @@
 #include <time.h>
 #include <unistd.h>
 #include "desktop_supervisor_restart.h"
+#include "gpu_window_source_abi.h"
 
 static volatile sig_atomic_t stopping=0;
 static void stop(int signalNumber){
@@ -52,6 +53,11 @@ int main(int argc,char **argv){
            setenv("BROOK_RENDER_BLUR",nvNoBlur?"0":"1",nvNoBlur) || setenv("BROOK_RENDER_PIPELINE","1",1) ||
            unsetenv("BROOK_RENDER_PARTIAL") || unsetenv("BROOK_RENDER_ASYNC_PARTIAL") ||
            unsetenv("BROOK_DESKTOP_GPU_SOCKET"))return 1;
+        if(access("/etc/waylandd-nv-glass-source",F_OK)==0){
+            if(setenv("BROOK_DESKTOP_GPU_SOCKET",BROOK_GPU_WINDOW_NV_SOCKET,1) ||
+               setenv("BROOK_RENDER_SELECTIVE_CAPTURE","1",1) ||
+               setenv("BROOK_RENDER_GPU_SOURCE_TRACE","1",1))return 1;
+        }
     }
 #ifdef BROOK_SUPERVISOR_DIAGNOSTIC_REUSE_BACKDROP
     if(setenv("BROOK_RENDER_REUSE_TILE_BACKDROP","1",1))return 1;

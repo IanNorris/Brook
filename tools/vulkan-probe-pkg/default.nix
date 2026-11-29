@@ -78,6 +78,9 @@ pkgs.stdenv.mkDerivation {
     $CC -D_GNU_SOURCE -std=c11 -O2 -Wall -Wextra -Werror \
       -I${pkgs.libdrm.dev}/include/libdrm virtgpu-sync-file.c -o virtgpu-sync-file
     $CC -std=c11 -O2 -Wall -Wextra -Werror bar1_roundtrip.c -lvulkan -o vulkan-bar1-roundtrip
+    glslangValidator -V --target-env vulkan1.1 nv_image_sample.comp -o nv_image_sample.spv
+    python3 -c 'import struct; from pathlib import Path; d=Path("nv_image_sample.spv").read_bytes(); print("static const uint32_t nv_image_sample_spv[] = {" + ",".join(hex(v) for (v,) in struct.iter_unpack("<I", d)) + "};")' > nv_image_sample_spv.h
+    $CC -std=c11 -O2 -Wall -Wextra -Werror nv_image_roundtrip.c -lvulkan -o vulkan-nv-image-roundtrip
     glslangValidator -V --target-env vulkan1.2 memory_bandwidth.comp -o memory_bandwidth.spv
     python3 -c 'import struct; from pathlib import Path; d=Path("memory_bandwidth.spv").read_bytes(); print("static const uint32_t memory_code[] = {" + ",".join(hex(v) for (v,) in struct.iter_unpack("<I", d)) + "};")' > memory_bandwidth_spv.h
     $CC -std=c11 -O2 -Wall -Wextra -Werror memory_bandwidth.c -lvulkan -o vulkan-memory-bandwidth
@@ -87,7 +90,7 @@ pkgs.stdenv.mkDerivation {
     runHook preInstall
     mkdir -p $out/bin
     cp vulkan-probe vulkan-external-image-probe vulkan-external-image-roundtrip vulkan-wsi-probe virtgpu-query virtgpu-context gem-capacity virtgpu-blob virtgpu-sync-file vulkan-bar1-roundtrip $out/bin/
-    cp vulkan-memory-bandwidth $out/bin/
+    cp vulkan-memory-bandwidth vulkan-nv-image-roundtrip $out/bin/
     runHook postInstall
   '';
 }

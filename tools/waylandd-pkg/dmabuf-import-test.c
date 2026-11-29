@@ -3,8 +3,11 @@
 #include <stdarg.h>
 #include <stdlib.h>
 #include <sys/ioctl.h>
+#include <unistd.h>
+static int test_access(const char *path, int mode);
 static int test_ioctl(int fd, unsigned long request, ...);
 static void *test_calloc(size_t count, size_t size);
+#define access test_access
 #define ioctl test_ioctl
 #define calloc test_calloc
 #define main brook_waylandd_main
@@ -12,6 +15,15 @@ static void *test_calloc(size_t count, size_t size);
 #undef main
 #undef calloc
 #undef ioctl
+#undef access
+
+static int xwayland_nvk_profile;
+static int test_access(const char *path, int mode)
+{
+    if (!strcmp(path, "/nix/profile/share/brook/xwayland-nvk"))
+        return xwayland_nvk_profile ? 0 : -1;
+    return access(path, mode);
+}
 
 static uint32_t live[8];
 static unsigned closes, info_calls;
@@ -61,6 +73,32 @@ int main(void)
     int sockets[2]; assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) == 0);
     struct wl_display *display = wl_display_create(); assert(display);
     struct wl_client *client = wl_client_create(display, sockets[0]); assert(client);
+    /* The standard backend keeps its original device feedback. With NVIDIA
+     * selected, advertise the open import device only to owned Xwayland. */
+    g_xwayland_client = client;
+    g_drm_dev = 1234;
+    assert(dmabuf_feedback_device(client) == 1234);
+    assert(dmabuf_feedback_device(NULL) == 1234);
+    g_drm_dev = 0;
+    assert(setenv("BROOK_WAYLAND_NV_DMABUF", "1", 1) == 0);
+    assert(dmabuf_feedback_device(client) == 0);
+    xwayland_nvk_profile = 1;
+    g_nv_fd = open("/dev/null", O_RDONLY | O_CLOEXEC);
+    assert(g_nv_fd >= 0);
+    struct stat imported_device;
+    assert(fstat(g_nv_fd, &imported_device) == 0);
+    assert(dmabuf_feedback_device(client) == (uint64_t)imported_device.st_rdev);
+    assert(dmabuf_feedback_device(NULL) == 0);
+    assert(setenv("BROOK_WAYLAND_NV_DMABUF", "0", 1) == 0);
+    assert(dmabuf_feedback_device(client) == 0);
+    assert(setenv("BROOK_WAYLAND_NV_DMABUF", "1", 1) == 0);
+    close(g_nv_fd);
+    assert(dmabuf_feedback_device(client) == 0);
+    g_nv_fd = -1;
+    g_xwayland_client = NULL;
+    assert(unsetenv("BROOK_WAYLAND_NV_DMABUF") == 0);
+    puts("DMABUF_FEEDBACK_DEVICE_PASS native/Intel/owned-Xwayland/profile/open-importer");
+
     g_drm_fd = 42;
     struct wl_resource *a1 = buffer(client, 2, 10), *a2 = buffer(client, 3, 11);
     assert(closes == 0 && info_calls == 1 && g_dmabuf_imports->refs == 2);

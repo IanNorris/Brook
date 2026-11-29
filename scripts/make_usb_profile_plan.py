@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Sign an incremental USB-system profile plan for the RTX desktop.
+"""Prepare an incremental USB-system profile plan for the RTX desktop.
 
 The plan names a realised selected-desktop profile (for example the
 nix/rtx-desktop-games.nix overlay of the SSD's current profile). Its bridge
@@ -10,7 +10,10 @@ nix-shell (openssl and nix are needed):
   python3 scripts/make_usb_profile_plan.py --selection <store>/profile-selection.json \
     --present <store>/profile/closure.txt --profile <result> --sequence N \
     --launcher-id brook-quake2 ... --package name=<store path> ... \
-    --key <plan key> --output <new directory>
+    --key <plan key> --public-key <public key> --output <new directory>
+
+Use --unsigned in place of both key arguments to hand the exact document
+and its cache to the signing operator.
 """
 import argparse
 import json
@@ -21,7 +24,7 @@ import sys
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'scripts'))
 import stage_closure as stage  # noqa: E402
-from usb_profile_plan import checked_plan  # noqa: E402
+from usb_profile_plan import checked_document, checked_plan  # noqa: E402
 
 
 def main():
@@ -33,11 +36,16 @@ def main():
     parser.add_argument('--sequence', type=int, required=True)
     parser.add_argument('--launcher-id', action='append', default=[], help='launcher added to the base set')
     parser.add_argument('--package', action='append', default=[], help='NAME=STORE_PATH row added to the receipt')
-    parser.add_argument('--key', type=Path, required=True)
-    parser.add_argument('--public-key', type=Path, required=True)
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument('--key', type=Path)
+    mode.add_argument('--unsigned', action='store_true')
+    parser.add_argument('--public-key', type=Path)
     parser.add_argument('--output', type=Path, required=True)
     args = parser.parse_args()
-    stage.verify_private_key(args.key)
+    if bool(args.key) != bool(args.public_key):
+        parser.error('--key and --public-key must be used together')
+    if args.key:
+        stage.verify_private_key(args.key)
     selection = json.loads(args.selection.read_text())
     profile = args.profile.resolve()
     launchers = selection['manifest']['launcherIds'] + args.launcher_id
@@ -55,12 +63,16 @@ def main():
     stage.upstream_has = lambda *_: False
     plan = stage.generate_plan(profile, (), None, False, packages, launcher_ids=launchers)
     plan['sequence'] = args.sequence
+    encoded = (json.dumps(plan, sort_keys=True, separators=(',', ':')) + '\n').encode()
+    checked, digest = checked_document(encoded)
     args.output.mkdir(mode=0o700)
     (args.output / 'cache/nar').mkdir(parents=True)
     document = args.output / 'stage-plan.json'
-    document.write_text(json.dumps(plan, sort_keys=True, separators=(',', ':')) + '\n')
-    subprocess.run(['openssl', 'pkeyutl', '-sign', '-rawin', '-inkey', args.key, '-in', document,
-                    '-out', args.output / 'stage-plan.sig'], check=True)
+    document.write_bytes(encoded)
+    if args.key:
+        subprocess.run(['openssl', 'pkeyutl', '-sign', '-rawin', '-inkey', args.key, '-in', document,
+                        '-out', args.output / 'stage-plan.sig'], check=True)
+        checked_plan(args.output, args.public_key)
     new = sorted(set(plan['closure']) - present)
     nar_bytes = 0
     for name in new:
@@ -73,7 +85,6 @@ def main():
             f"StorePath: /nix/store/{name}\nURL: {relative}\nCompression: none\n"
             f"NarHash: {entry['narHash']}\nNarSize: {entry['narSize']}\n"
             f"References: {' '.join(entry['references'])}\n")
-    checked, digest, _ = checked_plan(args.output, args.public_key)
     summary = {'sequence': checked['sequence'], 'profile': checked['profile']['root'],
                'closure': len(checked['closure']), 'present': len(checked['closure']) - len(new),
                'new': new, 'new_nar_bytes': nar_bytes, 'launcher_ids': launchers,
