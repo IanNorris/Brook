@@ -36,6 +36,9 @@
 #include "signal_altstack.h"
 #include "fault_signal_log.h"
 #include "signal_fp_user.h"
+#ifdef BROOK_IA32_ENTRY
+#include "seccomp.h"
+#endif
 
 using brook::SerialPrintf;
 using brook::IoApicUnmaskIrq;
@@ -905,6 +908,42 @@ static void HandleDoubleFault(InterruptFrame* frame, uint64_t errorCode)
 // that redirects user-mode execution to a registered signal handler.
 // ---------------------------------------------------------------------------
 
+#ifdef BROOK_IA32_ENTRY
+extern "C" void ExceptionStub128();
+
+extern "C" void HandleIa32Int80(FullExceptionFrame* frame)
+{
+    constexpr uint32_t Ia32Getpid = 20;
+    constexpr uint32_t Ia32SetThreadArea = 243;
+    constexpr uint32_t Ia32GetThreadArea = 244;
+    constexpr int64_t Unsupported = -38;
+    const auto number = static_cast<uint32_t>(frame->rax);
+    frame->rax = Unsupported;
+    if (frame->cs != GDT_USER_CODE && !GdtIsCompatCode(frame->cs)) return;
+    auto* proc = brook::ProcessCurrent();
+    // The checkpoint has no i386 seccomp filter ABI. Deny even getpid
+    // in processes that installed native filters instead of bypassing them.
+    if (!proc || proc->isKernelThread || brook::SeccompLoad(proc)) return;
+    if (number == Ia32Getpid) {
+        frame->rax = brook::ProcessVisibleTgid(proc, brook::ProcessPidView(proc));
+    } else if (number == Ia32SetThreadArea || number == Ia32GetThreadArea) {
+        // The user copy may fault and sleep. Hold the task's kernel region
+        // until the return boundary, as on the native syscall path.
+        brook::SchedulerKernelRegionEnter(proc);
+        __asm__ volatile("sti" ::: "memory");
+        frame->rax = brook::Ia32ThreadArea(proc, number == Ia32SetThreadArea,
+                                          static_cast<uint32_t>(frame->rbx),
+                                          static_cast<uint16_t>(frame->ss));
+        __asm__ volatile("cli" ::: "memory");
+        brook::SchedulerKernelRegionLeave(proc);
+        if (brook::SchedulerKernelOperationBoundary()) {
+            brook::SchedulerYield();
+            __builtin_trap();
+        }
+    }
+}
+#endif
+
 extern "C" void HandleExceptionFull(FullExceptionFrame* ef, uint64_t vector,
                                     brook::FxsaveArea* entryFp)
 {
@@ -1689,6 +1728,21 @@ extern "C" void HandleExceptionFull(FullExceptionFrame* ef, uint64_t vector,
     // Note: COW page faults are handled above (before the kernel/user split)
     // for both kernel-mode and user-mode writes to COW-protected user pages.
 
+#ifdef BROOK_IA32_ENTRY
+    const bool compatFault = GdtIsCompatCode(ef->cs);
+    brook::Ia32FaultSignal compatSignal{};
+    if (compatFault && proc &&
+        (vector != 6 || ef->ss != GDT_USER_DATA ||
+         !brook::UserCompatReturnAddress(ef->rip) || !brook::UserCompatReturnAddress(ef->rsp) ||
+         !hasHandler || !brook::UserReturnAddress(sa.restorer) ||
+         !brook::Ia32CaptureFaultSignal(*proc, compatSignal))) {
+        captureFatalRegisters();
+        __asm__ volatile("sti" ::: "memory");
+        brook::SchedulerKillThreadGroup(proc->tgid, proc, 128 + signum, signum);
+        brook::SchedulerExitCurrentProcess(128 + signum, signum);
+    }
+#endif
+
     // A blocked synchronous hardware fault is fatal. A prior handler may have
     // left by nonlocal context restoration, so its diagnostic flag is irrelevant.
     if (deliver)
@@ -1802,6 +1856,13 @@ extern "C" void HandleExceptionFull(FullExceptionFrame* ef, uint64_t vector,
         sf->info.si_errno = 0;
         sf->info.si_code = signalCode;
         // Store faulting address in si_addr (first 8 bytes of _data)
+#ifdef BROOK_IA32_ENTRY
+        if (compatFault) {
+            sf->uc.uc_flags |= 2 | 4; // UC_SIGCONTEXT_SS | UC_STRICT_RESTORE_SS
+            mc.cs = static_cast<uint16_t>(ef->cs);
+            sf->info.si_code = 2; // ILL_ILLOPN
+        }
+#endif
         *reinterpret_cast<uint64_t*>(&sf->info._data[0]) = faultAddress;
 
         __asm__ volatile("sti":::"memory");
@@ -1823,6 +1884,15 @@ extern "C" void HandleExceptionFull(FullExceptionFrame* ef, uint64_t vector,
         proc->sigMask=handlerMask;
         proc->inSignalHandler=true;
         if(useAlt)proc->inSignalHandlerOnAltStack=true;
+
+#ifdef BROOK_IA32_ENTRY
+        if (compatFault) {
+            compatSignal.ucontext = userRsp + __builtin_offsetof(brook::SignalFrame, uc);
+            brook::Ia32EnterFaultHandler(*proc, compatSignal);
+            ef->cs = GDT_USER_CODE;
+            ef->ss = GDT_USER_DATA;
+        }
+#endif
 
         // Redirect execution: modify the FullExceptionFrame so IRETQ returns
         // to the signal handler with the right arguments.
@@ -2234,6 +2304,10 @@ void IdtInit(brook::Framebuffer* fb)
     SetIdtEntry(45, reinterpret_cast<void*>(IrqHandler45));
     SetIdtEntry(46, reinterpret_cast<void*>(IrqHandler46));
     SetIdtEntry(47, reinterpret_cast<void*>(IrqHandler47));
+
+#ifdef BROOK_IA32_ENTRY
+    SetIdtEntry(0x80, reinterpret_cast<void*>(ExceptionStub128), 0, /*dpl=*/3);
+#endif
 
     g_idtDesc.limit = static_cast<uint16_t>(sizeof(g_idt) - 1);
     g_idtDesc.base  = reinterpret_cast<uint64_t>(&g_idt);

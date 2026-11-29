@@ -515,6 +515,9 @@ resolve_path:
     __atomic_or_fetch(AddressSpaceTlbMaskPtr(proc),1ULL<<cpu,__ATOMIC_RELEASE);
     SmpSetCurrentCr3(cpu,cr3);
     __asm__ volatile("mov %0, %%cr3" : : "r"(cr3) : "memory");
+#ifdef BROOK_IA32_ENTRY
+    Ia32ResetTls(proc->savedCtx.ia32Tls);
+#endif
     proc->savedCtx.fsBase = proc->fsBase;
     proc->savedCtx.gsBase = 0;
     WriteMsr(0xC0000100U, proc->fsBase);

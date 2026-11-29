@@ -48,7 +48,7 @@ def audit(instructions, error_vector=None, profile="irq", probe_target=None, tar
         i += 1
         return ins
 
-    if error_vector == 6:
+    if error_vector in (6, 128):
         take("push", "0")
     for reg in REGS:
         take("push", reg)
@@ -150,7 +150,7 @@ def audit(instructions, error_vector=None, profile="irq", probe_target=None, tar
 
 
 def nominated(name):
-    return (name in {"ExceptionStub6", "ExceptionStub13", "ExceptionStub14"} or name in SPECIAL_ENTRIES
+    return (name in {"ExceptionStub6", "ExceptionStub13", "ExceptionStub14", "ExceptionStub128"} or name in SPECIAL_ENTRIES
             or any(part in name for part in ("SharedIrqStub", "KbdIrqHandler", "MouseIrqHandler")) and not name.endswith("Inner")
             or "RegisterTestIrqWrapper" in name)
 
@@ -348,12 +348,21 @@ def main():
         missing=required-symbols.keys()
         if missing:
             parser.error("missing required symbols: " + ", ".join(sorted(missing)))
+        if "ExceptionStub128" in symbols:
+            mandatory["ExceptionStub128"] = 128
         signal_check=symbols["SyscallCheckSignals"]
         irq_signal_probe=symbols["IrqSignalProbe"]
         targets={"timer":symbols["LapicTimerHandlerInner"], "resched":symbols["ReschedIpiHandlerInner"],
                  "validator":symbols["ValidateIretFrame"]}
     for name, data, ins in functions(args.elf):
         seen.add(name)
+        if name == "Ia32RejectCstar":
+            expected = bytes.fromhex("89 c9 48 c7 c0 da ff ff ff 0f 07")
+            if data != expected:
+                report["failed"].append({"function": name, "reason": "CSTAR touched stack or changed return contract"})
+            else:
+                report["checked"].append({"function": name, "checks": ["CSTAR-leaf-ENOSYS", "no-user-stack-access"]})
+            continue
         if name=="BrookSyscallDispatcher":
             try:
                 contract=syscall_fp_contract(ins,signal_check)
@@ -378,6 +387,8 @@ def main():
             continue
         try:
             result = audit(ins, vector, profile, irq_signal_probe, targets)
+            if name == "ExceptionStub128" and int(result["call_target"], 16) != symbols.get("HandleIa32Int80"):
+                raise Invalid("int80 dispatch target changed")
             if profile == "tlb":
                 result["scalar_callee"] = scalar_leaf(args.elf, int(result["call_target"], 16))
             report["checked"].append({"function": name, **result})

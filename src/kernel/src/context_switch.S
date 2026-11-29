@@ -82,6 +82,18 @@ context_switch:
     orq %rcx, %rdx
     movq %rdx, 88(%rdi)
 
+#ifdef BROOK_IA32_ENTRY
+    // Install the incoming CPU-local GDT slots and reload selectors after
+    // saving both outgoing bases. The three pushes also align the C call.
+    pushq %r8
+    pushq %r10
+    pushq %rsi
+    call Ia32SwitchTls
+    popq %rsi
+    popq %r10
+    popq %r8
+#endif
+
     // --- Restore new context ---
 
     // Switch CR3 if different

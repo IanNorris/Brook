@@ -46,10 +46,18 @@ int64_t sys_arch_prctl(uint64_t code, uint64_t addr, uint64_t,
         uint64_t flags;
         __asm__ volatile("pushfq; pop %0; cli" : "=r"(flags) :: "memory");
         if (code == ARCH_SET_GS) {
+#ifdef BROOK_IA32_ENTRY
+            Ia32ClearGs();
+            proc->ia32NativeBases.gs = addr;
+#endif
             proc->savedCtx.gsBase = addr;
             // Kernel GS is active here. Change only the parked user base.
             WriteMsr(MSR_KERNEL_GS_BASE, addr);
         } else {
+#ifdef BROOK_IA32_ENTRY
+            Ia32ClearFs();
+            proc->ia32NativeBases.fs = addr;
+#endif
             proc->fsBase = addr;
             proc->savedCtx.fsBase = addr;
             WriteMsr(0xC0000100U, addr);
@@ -258,6 +266,9 @@ int64_t sys_clone(uint64_t flags, uint64_t newStack, uint64_t parentTidAddr,
     {
         // Thread creation: share address space
         uint64_t tls = (flags & CLONE_SETTLS) ? tlsAddr : parent->fsBase;
+#ifdef BROOK_IA32_ENTRY
+        if (!(flags & CLONE_SETTLS)) tls = ReadMsr(0xC0000100U);
+#endif
         child = ProcessCreateThread(parent, userRip, userRsp, userRflags, tls,(flags & CLONE_FS)!=0);
         if (!child) return -ENOMEM;
 
@@ -268,6 +279,13 @@ int64_t sys_clone(uint64_t flags, uint64_t newStack, uint64_t parentTidAddr,
         child = ProcessFork(parent, userRip, userRsp, userRflags,(flags & CLONE_FS)!=0);
         if (!child) return -ENOMEM;
     }
+#ifdef BROOK_IA32_ENTRY
+    if (flags & CLONE_SETTLS) {
+        child->fsBase = child->savedCtx.fsBase = tlsAddr;
+        child->savedCtx.ia32Tls.selectors.fs = 0;
+        child->ia32NativeBases.fs = tlsAddr;
+    }
+#endif
     // CLONE_CHILD_CLEARTID: cleared and woken when the child exits, for
     // threads and forks alike (glibc's _Fork relies on both TID flags).
     if (flags & CLONE_CHILD_CLEARTID)

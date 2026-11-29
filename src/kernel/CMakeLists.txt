@@ -8,6 +8,7 @@ if(BROOK_BRIDGE_V3 AND BROOK_QEMU_LEGACY_OUTBOUND_DEBUG)
 endif()
 option(BROOK_MAPPING_TEST_HOOKS "Enable guest-controlled mapping fault barriers (test kernels only)" OFF)
 option(BROOK_EPOLL_TARGET_DIAGNOSTICS "Record epoll target representations for opt-in investigation" OFF)
+option(BROOK_IA32_ENTRY "Enable the mixed-mode IA-32 entry checkpoint" OFF)
 option(BROOK_REGISTER_TEST_HOOKS "Enable controlled kernel register probes (test kernels only)" OFF)
 option(BROOK_GPU_CAPTURE_FAULT_TEST "Enable exact-signature GPU capture panic test (test kernels only)" OFF)
 option(BROOK_BDW_COHERENT_RENDER "Qualify coherent Broadwell LLC render data" OFF)
@@ -244,6 +245,7 @@ add_executable(kernel
     src/fw_cfg.cpp
     src/gdt.cpp
     src/idt.cpp
+    src/ia32_tls.cpp
     src/input.cpp
     src/keyboard.cpp
     src/kprintf.cpp
@@ -723,6 +725,9 @@ if(BROOK_MAPPING_TEST_HOOKS)
     target_sources(kernel PRIVATE src/memory/mapping_fault_test.cpp)
     target_compile_definitions(kernel PRIVATE BROOK_MAPPING_TEST_HOOKS=1)
 endif()
+if(BROOK_IA32_ENTRY)
+    target_compile_definitions(kernel PRIVATE BROOK_IA32_ENTRY=1)
+endif()
 if(BROOK_REGISTER_TEST_HOOKS)
     target_sources(kernel PRIVATE src/register_test.cpp src/register_test.S)
     target_compile_definitions(kernel PRIVATE BROOK_REGISTER_TEST_HOOKS=1)
@@ -741,6 +746,7 @@ target_compile_definitions(kernel PRIVATE BROOK_SMP_BOOT_TEST_STAGE=${BROOK_SMP_
 # panic.cpp is included because KernelPanic may be called from interrupt context.
 set_source_files_properties(
     src/idt.cpp
+    src/ia32_tls.cpp
     src/gpu_completion.cpp
     src/kvmclock.cpp
     src/vmware_clock.cpp
