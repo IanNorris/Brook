@@ -100,6 +100,11 @@ struct DeviceInfo {
     char chip[16] = {}, name[64] = {};
     uint8_t vm_max_page_shift = 12;
     bool tu102_page_experiment = false;
+    // Report NOUVEAU_GETPARAM_HAS_VMA_TILEMODE. NVK then allocates image memory with its PTE
+    // kind and tile mode at GEM_NEW (kept in the BO and returned by GEM_INFO, as this driver
+    // already does) and exposes VK_EXT_image_drm_format_modifier, which is what lets a
+    // swapchain image be shared as a block-linear dma-buf. Off unless /etc/nv-drm-tiled-bo.
+    bool tiled_bos = false;
 };
 
 // User memory and the clock, injected (live: CopyFromUser/CopyToUser; host test: memcpy).
@@ -464,7 +469,7 @@ inline int64_t Getparam(File& f, const UserAccess& u, uint64_t arg) {
             g.value = g.param == GP_VRAM_USED ? stats.used_bytes : stats.visible_free_bytes;
             break;
         }
-        case GP_HAS_VMA_TILEMODE: g.value = 0; break;
+        case GP_HAS_VMA_TILEMODE: g.value = f.dev && f.dev->tiled_bos ? 1 : 0; break;
         default: return kEINVAL;
     }
     return u.write(u.ctx, arg, &g, sizeof(g)) ? 0 : kEFAULT;

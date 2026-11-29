@@ -1020,6 +1020,10 @@ int main() {
         g = {GP_EXEC_PUSH_MAX, 0}; assert(NvIo(f, NV_GETPARAM, &g, sizeof(g)) == 0 && g.value == 512);
         g = {GP_VRAM_BAR_SIZE, 0}; assert(NvIo(f, NV_GETPARAM, &g, sizeof(g)) == 0 && g.value == (256ull << 20));
         g = {GP_HAS_VMA_TILEMODE, 7}; assert(NvIo(f, NV_GETPARAM, &g, sizeof(g)) == 0 && g.value == 0);
+        // opt-in: with tiled BOs reported NVK allocates images with their kind and exposes modifiers
+        const_cast<DeviceInfo*>(f.dev)->tiled_bos = true;
+        g = {GP_HAS_VMA_TILEMODE, 7}; assert(NvIo(f, NV_GETPARAM, &g, sizeof(g)) == 0 && g.value == 1);
+        const_cast<DeviceInfo*>(f.dev)->tiled_bos = false;
         g = {99, 0}; assert(NvIo(f, NV_GETPARAM, &g, sizeof(g)) == kEINVAL);
         struct { NvifIoctl io; NvifMthd m; NvDeviceInfo info; } mi{};
         mi.io.type = NVIF_MTHD; mi.io.owner = 0xff; mi.io.object = 0x1234; mi.m.method = NV_DEVICE_V0_INFO;

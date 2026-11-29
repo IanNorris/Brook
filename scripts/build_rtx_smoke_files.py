@@ -86,7 +86,7 @@ ETC_ALLOWED = {*MARKERS, 'i219-attach', 'i219-reset', 'i219-poll', 'hardware-pay
                'nv-drm-pages-4k', 'nv-drm-pages-64k', 'nv-drm-pages-2m',
                # opt-in Xwayland input tracing (waylandd key delivery, brook-xwm X routing)
                'xwayland-input-trace',
-               'waylandd-nv-no-layer', 'waylandd-nv-glass-source', 'waylandd-nv-vram-source', 'waylandd-nv-modifiers', 'nv-glass', 'nv-glass-priority'}
+               'waylandd-nv-no-layer', 'waylandd-nv-glass-source', 'waylandd-nv-vram-source', 'waylandd-nv-modifiers', 'nv-drm-tiled-bo', 'nv-glass', 'nv-glass-priority'}
 # --tcp-markers: the experimental windowed TCP sender (docs/tcp-sender-pipeline-plan.md), the
 # set scripts/test_guard_repair_handoff_qemu.py exercises. The default sender is stop-and-wait
 # (one MSS per RTT: ~1.2 Mbit/s upload at a 10 ms RTT, 27 Nov desktop speed test).
@@ -373,6 +373,8 @@ def embed_nv_glass(args, initrd, rc):
         fat_write(initrd, 'ETC/waylandd-nv-vram-source', b'1\n')
     if args.nv_glass_modifiers:
         fat_write(initrd, 'ETC/waylandd-nv-modifiers', b'1\n')
+        # NVK only has DRM format modifiers when the kernel reports tiled BOs.
+        fat_write(initrd, 'ETC/nv-drm-tiled-bo', b'1\n')
     # Glass owns composition in both source modes. Keep the legacy layer off.
     fat_write(initrd, 'ETC/waylandd-nv-no-layer', b'1\n')
     return rc + start + b'\n', {
