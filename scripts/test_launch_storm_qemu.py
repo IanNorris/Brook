@@ -41,6 +41,7 @@ def main():
     subprocess.run([
         sys.executable, ROOT / "scripts/make_uefi_probe.py", "--build", args.build,
         "--output", boot, "--display-width", "800", "--display-height", "600",
+        "--driver", "sched_eevdf",
     ], check=True, env=dict(os.environ, BROOK_INITRD_KIB="8192"))
     script = output / "INIT.RC"
     script.write_text("set wm\nset vfb none\nkconsole\nsched eevdf\nrun --console --uid 1000 /boot/BLSTORM.ELF\n")
@@ -68,7 +69,7 @@ def main():
         "-device", "VGA",
         "-drive", f"if=pflash,format=raw,readonly=on,file={os.environ['OVMF_CODE']}",
         "-drive", f"if=pflash,format=raw,file={vars_file}",
-        "-drive", f"if=none,id=boot,format=raw,readonly=on,file={disk}",
+        "-drive", f"if=none,id=boot,format=raw,snapshot=on,file={disk}",
         "-serial", f"file:{serial}",
     ]
     if args.storage == "ahci":

@@ -3,7 +3,7 @@
 
 namespace brook {
 
-enum class LockWatchKind : uint8_t { Spin, IrqSpin, Mutex, Serial };
+enum class LockWatchKind : uint8_t { Spin, IrqSpin, Mutex, Serial, Scheduler };
 
 #if defined(__BROOK_KERNEL__) && !defined(BROOK_HOST_TEST)
 extern bool g_lockWatchEnabled;

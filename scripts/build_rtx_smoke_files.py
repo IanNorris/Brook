@@ -86,7 +86,7 @@ ETC_ALLOWED = {*MARKERS, 'i219-attach', 'i219-reset', 'i219-poll', 'hardware-pay
                'nv-drm-pages-4k', 'nv-drm-pages-64k', 'nv-drm-pages-2m',
                # opt-in Xwayland input tracing (waylandd key delivery, brook-xwm X routing)
                'xwayland-input-trace',
-               'waylandd-nv-no-layer', 'nv-glass', 'nv-glass-priority'}
+               'waylandd-nv-no-layer', 'nv-glass', 'nv-glass-priority', 'lock-watch'}
 # --tcp-markers: the experimental windowed TCP sender (docs/tcp-sender-pipeline-plan.md), the
 # set scripts/test_guard_repair_handoff_qemu.py exercises. The default sender is stop-and-wait
 # (one MSS per RTT: ~1.2 Mbit/s upload at a 10 ms RTT, 27 Nov desktop speed test).
@@ -620,6 +620,8 @@ def build(args):
     short = commit[:8] + ('-dirty' if dirty else '')
     payload_id = f'brook-rtx-smoke-{short}' + (f'-{args.payload_tag}' if args.payload_tag else '')
     markers = (*MARKERS, *I219_STAGES[args.i219_stage])
+    if getattr(args, "lock_watch", False):
+        markers += ("lock-watch",)
     if args.i219_poll:
         markers += ('i219-poll',)
     env = dict(os.environ, BROOK_BUILD_DIR=str(stage), BROOK_INITRD_MARKERS=','.join(markers),
@@ -657,6 +659,8 @@ def build(args):
     unexpected = sorted(set(etc) - ETC_ALLOWED)
     if unexpected or not set(MARKERS) <= set(etc):
         raise SystemExit(f'Unexpected initrd /etc contents: {etc}')
+    if ("lock-watch" in etc) != getattr(args, "lock_watch", False):
+        raise SystemExit("Initrd lock-watch marker differs from the requested setting")
     if ('nv-glass-priority' in etc) != args.nv_glass_priority:
         raise SystemExit('Initrd Glass priority marker differs from the requested trial setting')
     drivers = subprocess.check_output(['mdir', '-b', '-i', str(initrd), '::/DRIVERS'], text=True).split()
@@ -801,6 +805,8 @@ def parse_args(argv=None):
                    help='opt into the RTX Glass renderer; CPU composition is the default')
     p.add_argument('--nv-glass-no-blur', action='store_true',
                    help='disable backdrop blur for a matched RTX Glass timing control')
+    p.add_argument("--lock-watch", action="store_true",
+                   help="record long kernel lock holds and acquisition stacks during a diagnostic trial")
     p.add_argument('--nv-glass-priority', action='store_true',
                    help='try high interleave and a short slice for authenticated RTX Glass rendering')
     p.add_argument('--nv-glass-icd', type=Path, metavar='NVK_ICD_JSON',

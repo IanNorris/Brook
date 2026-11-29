@@ -109,8 +109,14 @@ void SerialDeferredDrain()
     if (!__atomic_load_n(&g_serialDeferred, __ATOMIC_ACQUIRE) ||
         __atomic_load_n(&g_panicInProgress, __ATOMIC_ACQUIRE) ||
         g_serialDrained == SerialTailTotal()) return;
-    // Timer IRQ: take an idle lock only. Never queue behind a producer on the
-    // interrupted CPU or wait for a slow or absent UART.
+    // Only the boot CPU drains after deferred mode begins. Read the UART
+    // outside the producer lock, including the FIFO capability port.
+    const uint8_t status = inb(COM1_LSR);
+    if (status == 0xff || !(status & 0x20)) return;
+    const unsigned width = (inb(COM1_FCR) & 0xc0) == 0xc0 ? 16 : 1;
+
+    // Timer IRQ: take an idle lock only and stage at most one FIFO. Producers
+    // can publish while the subsequent port writes run.
     uint32_t serving = __atomic_load_n(&g_serialLock.serving, __ATOMIC_ACQUIRE);
     uint32_t next = serving;
     if (!__atomic_compare_exchange_n(&g_serialLock.next, &next, serving + 1,
@@ -120,25 +126,24 @@ void SerialDeferredDrain()
         g_serialDrained = head - kSerialTailBytes;
         g_serialPendingLf = false;
     }
-    const uint8_t status = inb(COM1_LSR);
-    if (status != 0xff && (status & 0x20)) {
-        // On an enabled 16550 FIFO THRE means all 16 slots are free.
-        // For older UARTs emit only one byte per observation.
-        const unsigned width = (inb(COM1_FCR) & 0xc0) == 0xc0 ? 16 : 1;
-        for (unsigned i = 0; i < width && g_serialDrained != head; ++i) {
-            if (__atomic_load_n(&g_panicInProgress, __ATOMIC_ACQUIRE)) break;
-            const char c = g_serialTail[g_serialDrained & (kSerialTailBytes - 1)];
-            if (c == '\n' && !g_serialPendingLf) {
-                outb(COM1_DATA, '\r');
-                g_serialPendingLf = true;
-            } else {
-                outb(COM1_DATA, static_cast<uint8_t>(c));
-                ++g_serialDrained;
-                g_serialPendingLf = false;
-            }
+    uint8_t bytes[16];
+    unsigned count = 0;
+    while (count < width && g_serialDrained != head) {
+        const char c = g_serialTail[g_serialDrained & (kSerialTailBytes - 1)];
+        if (c == '\n' && !g_serialPendingLf) {
+            bytes[count++] = '\r';
+            g_serialPendingLf = true;
+        } else {
+            bytes[count++] = static_cast<uint8_t>(c);
+            ++g_serialDrained;
+            g_serialPendingLf = false;
         }
     }
     __atomic_fetch_add(&g_serialLock.serving, 1, __ATOMIC_RELEASE);
+    for (unsigned i = 0; i < count; ++i) {
+        if (__atomic_load_n(&g_panicInProgress, __ATOMIC_ACQUIRE)) return;
+        outb(COM1_DATA, bytes[i]);
+    }
 }
 #endif
 
