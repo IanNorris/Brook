@@ -260,6 +260,7 @@ static const char kNvPresentStage[]="nv_present";
  * finished. /etc/nv-glass-settle-ms or /tmp/brook-nv-glass-settle-ms hold the
  * delay in milliseconds (1 to 200); the /tmp file is re-read every second so
  * the delay can be changed on a running desktop. Off when neither exists. */
+static uint64_t monotonic_ns(void);
 static unsigned desktop_nv_settle_read(const char *path){
     FILE *f=fopen(path,"r");unsigned ms=0;
     if(!f)return 0;
