@@ -15,6 +15,8 @@
 #include <limits.h>
 #include <signal.h>
 #include <strings.h>
+#include <time.h>
+#include "input_preferences.h"
 #include "xwm-wire.h"
 
 struct window {
@@ -50,6 +52,10 @@ struct xwm {
      * major opcode once raw events are selected on the root. */
     int trace;uint8_t xi_opcode;
     uint32_t scale,client_mask;
+    uint32_t cursor_size,settings_serial;
+    uint64_t cursor_next_ms;
+    int cursor_live;
+    xcb_screen_t *screen;
     const char *scaled_apps;
     uint32_t scaled_clients[64];
     unsigned scaled_client_count;
@@ -631,42 +637,60 @@ static int event(struct xwm *wm,xcb_generic_event_t *generic) {
  * the toolkit, Chromium) and Xcursor.size live in RESOURCE_MANAGER; GTK reads
  * Gdk/WindowScalingFactor and the unscaled font DPI from XSETTINGS. An
  * existing Xft.dpi (an earlier xrdb -merge) is left alone. */
-static void xsettings_int(uint8_t *buffer,size_t *used,const char *name,int32_t value) {
+static void xsettings_int(uint8_t *buffer,size_t *used,const char *name,int32_t value,uint32_t serial) {
     const uint16_t length=(uint16_t)strlen(name);
     buffer[*used]=0;buffer[*used+1]=0;memcpy(buffer+*used+2,&length,2);*used+=4;
     memcpy(buffer+*used,name,length);*used+=(length+3u)&~3u;
-    const uint32_t serial=0;memcpy(buffer+*used,&serial,4);memcpy(buffer+*used+4,&value,4);*used+=8;
+    memcpy(buffer+*used,&serial,4);memcpy(buffer+*used+4,&value,4);*used+=8;
 }
 static int publish_scale_hints(struct xwm *wm) {
-    const uint32_t dpi=96*wm->scale,cursor=24*wm->scale;
+    const uint32_t dpi=96*wm->scale,cursor=wm->cursor_size*wm->scale;
     xcb_atom_t resources=atom(wm,"RESOURCE_MANAGER");
     if (!resources) return 0;
     xcb_get_property_reply_t *old=property(wm,wm->root,resources,16384);
-    const char *text=old && old->format==8?xcb_get_property_value(old):"";
-    size_t length=old && old->format==8?(size_t)xcb_get_property_value_length(old):0;
-    if (!memmem(text,length,"Xft.dpi:",8)) {
+    if (!old) return 0;
+    if (!old->bytes_after && (!old->format || old->format==8)) {
+        const char *text=xcb_get_property_value(old);
+        const size_t length=(size_t)xcb_get_property_value_length(old);
         char *merged=malloc(length+96);
         if (!merged) { free(old);return 0; }
-        memcpy(merged,text,length);
-        if (length && merged[length-1]!='\n') merged[length++]='\n';
-        length+=(size_t)snprintf(merged+length,96,"Xft.dpi:\t%u\nXcursor.size:\t%u\n",dpi,cursor);
-        xcb_change_property(wm->xcb,XCB_PROP_MODE_REPLACE,wm->root,resources,XCB_ATOM_STRING,8,(uint32_t)length,merged);
+        size_t used=0;
+        for (size_t at=0;at<length;) {
+            const char *line=text+at;
+            const char *end=memchr(line,'\n',length-at);
+            const size_t bytes=end?(size_t)(end+1-line):length-at;
+            if (bytes<13 || memcmp(line,"Xcursor.size:",13)) {
+                memcpy(merged+used,line,bytes);used+=bytes;
+            }
+            at+=bytes;
+        }
+        if (used && merged[used-1]!='\n') merged[used++]='\n';
+        if (wm->scale>1 && !memmem(merged,used,"Xft.dpi:",8))
+            used+=(size_t)snprintf(merged+used,96,"Xft.dpi:\t%u\n",dpi);
+        used+=(size_t)snprintf(merged+used,48,"Xcursor.size:\t%u\n",cursor);
+        xcb_change_property(wm->xcb,XCB_PROP_MODE_REPLACE,wm->root,resources,XCB_ATOM_STRING,8,(uint32_t)used,merged);
         free(merged);
     }
     free(old);
-    uint8_t settings[256]={0};size_t used=12;uint32_t count=4,serial=1;
-    memcpy(settings+4,&serial,4);memcpy(settings+8,&count,4); // byte 0: LSBFirst
-    xsettings_int(settings,&used,"Xft/DPI",(int32_t)(dpi*1024));
-    xsettings_int(settings,&used,"Gdk/WindowScalingFactor",(int32_t)wm->scale);
-    xsettings_int(settings,&used,"Gdk/UnscaledDPI",96*1024);
-    xsettings_int(settings,&used,"Gtk/CursorThemeSize",(int32_t)cursor);
+
     xcb_atom_t selection=atom(wm,"_XSETTINGS_S0"),data=atom(wm,"_XSETTINGS_SETTINGS"),manager=atom(wm,"MANAGER");
     if (!selection || !data || !manager) return 0;
     xcb_get_selection_owner_reply_t *owner=xcb_get_selection_owner_reply(wm->xcb,
         xcb_get_selection_owner(wm->xcb,selection),NULL);
-    const int taken=owner && owner->owner!=XCB_WINDOW_NONE;free(owner);
-    if (taken) return 1; // Another settings daemon already answers clients.
+    if (!owner) return 0;
+    const xcb_window_t current=owner->owner;
+    free(owner);
+    if (current!=XCB_WINDOW_NONE && current!=wm->support) return 1;
+
+    uint8_t settings[256]={0};size_t used=12;
+    const uint32_t count=4,serial=++wm->settings_serial;
+    memcpy(settings+4,&serial,4);memcpy(settings+8,&count,4); // byte 0: LSBFirst
+    xsettings_int(settings,&used,"Xft/DPI",(int32_t)(dpi*1024),1);
+    xsettings_int(settings,&used,"Gdk/WindowScalingFactor",(int32_t)wm->scale,1);
+    xsettings_int(settings,&used,"Gdk/UnscaledDPI",96*1024,1);
+    xsettings_int(settings,&used,"Gtk/CursorThemeSize",(int32_t)cursor,serial);
     xcb_change_property(wm->xcb,XCB_PROP_MODE_REPLACE,wm->support,data,data,8,(uint32_t)used,settings);
+    if (current!=XCB_WINDOW_NONE) return 1;
     xcb_set_selection_owner(wm->xcb,wm->support,selection,XCB_CURRENT_TIME);
     xcb_client_message_event_t announce={.response_type=XCB_CLIENT_MESSAGE,.format=32,
         .window=wm->root,.type=manager};
@@ -692,11 +716,37 @@ static void set_root_cursor(struct xwm *wm,xcb_screen_t *screen) {
     }
     xcb_cursor_context_free(context);
 }
+static uint32_t read_cursor_preference(void) {
+#ifdef BROOK_XWM_TEST_CURSOR_SOURCE
+    const char *source=getenv("BROOK_XWM_CURSOR_FD");
+    if (source) {
+        uint32_t value;
+        return pread(atoi(source),&value,sizeof(value),0)==sizeof(value)?value:0;
+    }
+#endif
+    const long size=syscall(BROOK_SYS_INPUT_PREFERENCES,(long)BROOK_INPUT_PREF_CURSOR,0L,0L,0L,0L,0L);
+    return size>=0 && size<=UINT32_MAX && brook_cursor_size_valid((uint32_t)size)?(uint32_t)size:0;
+}
+static int refresh_cursor_preference(struct xwm *wm) {
+    if (!wm->cursor_live) return 1;
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC,&ts)) return 1;
+    const uint64_t now=(uint64_t)ts.tv_sec*1000+ts.tv_nsec/1000000;
+    if (now<wm->cursor_next_ms) return 1;
+    wm->cursor_next_ms=now+100;
+    const uint32_t size=read_cursor_preference();
+    if (!brook_cursor_size_valid(size) || size==wm->cursor_size) return 1;
+    wm->cursor_size=size;
+    if (!publish_scale_hints(wm)) return 0;
+    set_root_cursor(wm,wm->screen);
+    return 1;
+}
 static int initialize(struct xwm *wm,int wm_fd) {
     wm->xcb=xcb_connect_to_fd(wm_fd,NULL);
     if (!wm->xcb || xcb_connection_has_error(wm->xcb)) return 0;
     xcb_screen_iterator_t screens=xcb_setup_roots_iterator(xcb_get_setup(wm->xcb));
     if (!screens.rem) return 0;
+    wm->screen=screens.data;
     wm->root=screens.data->root;wm->client_mask=xcb_get_setup(wm->xcb)->resource_id_mask;
     // Rootless Xwayland only creates Wayland surfaces for manually redirected
     // X windows. Synthetic serial events in an Xvfb control cannot prove this.
@@ -747,7 +797,10 @@ static int initialize(struct xwm *wm,int wm_fd) {
     for (unsigned i=0;i<wm->action_count;++i) supported[supported_count++]=wm->actions[i];
     xcb_change_property(wm->xcb,XCB_PROP_MODE_REPLACE,wm->root,wm->supported,XCB_ATOM_ATOM,32,
         supported_count,supported);
-    if (wm->scale>1 && !publish_scale_hints(wm)) return 0;
+    wm->cursor_size=read_cursor_preference();
+    wm->cursor_live=brook_cursor_size_valid(wm->cursor_size);
+    if (!wm->cursor_live) wm->cursor_size=BROOK_CURSOR_SIZE_DEFAULT;
+    if ((wm->cursor_live || wm->scale>1) && !publish_scale_hints(wm)) return 0;
     set_root_cursor(wm,screens.data);
     if (wm->trace) trace_select(wm);
     xcb_flush(wm->xcb);
@@ -790,7 +843,7 @@ int main(int argc,char **argv) {
             if (!command(&wm,&message)) { success=0;break; }
         }
         if (result<0 || !success || bxwm_flush(wm.control,&wm.stream)<0) { success=0;break; }
-        if (xcb_flush(wm.xcb)<=0) { success=0;break; }
+        if (!refresh_cursor_preference(&wm) || xcb_flush(wm.xcb)<=0) { success=0;break; }
         // Synchronous replies above may have read other X events into XCB's
         // userspace queue. Service one before sleeping on the now-empty fd.
         if ((e=xcb_poll_for_queued_event(wm.xcb))) {
@@ -799,7 +852,7 @@ int main(int argc,char **argv) {
         if (work==64 || commands==64) continue;
         struct pollfd fds[]={{xcb_get_file_descriptor(wm.xcb),POLLIN,0},
             {wm.control,POLLIN|(wm.stream.count?POLLOUT:0),0}};
-        if (poll(fds,2,-1)<0 && errno!=EINTR) { success=0;break; }
+        if (poll(fds,2,wm.cursor_live?100:-1)<0 && errno!=EINTR) { success=0;break; }
         if ((fds[0].revents|fds[1].revents)&(POLLERR|POLLHUP|POLLNVAL)) { success=0;break; }
     }
     if (wm.failed || (wm.xcb && xcb_connection_has_error(wm.xcb))) success=0;

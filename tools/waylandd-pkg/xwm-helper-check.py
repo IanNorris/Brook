@@ -47,21 +47,28 @@ def main():
                 display = os.read(read_fd, 32).strip()
                 if not display.isdigit() or server.poll() is not None:
                     raise RuntimeError('isolated X server failed readiness')
-                with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as wm, _control_pair() as control:
+                with (socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as wm,
+                      _control_pair() as control, tempfile.TemporaryFile() as cursor):
                     # Connecting directly avoids any fallback to ambient DISPLAY.
                     wm.connect('/tmp/.X11-unix/X' + display.decode())
                     theme = dict(os.environ, XCURSOR_PATH=write_cursor_theme(tmp), XCURSOR_THEME='default',
                                  XCURSOR_SIZE='8')
+                    cursor_fds = ()
+                    fixture_env = dict(os.environ)
+                    if os.getenv('BROOK_XWM_CURSOR_TEST'):
+                        os.pwrite(cursor.fileno(), struct.pack('=I', 24), 0)
+                        cursor_fds = (cursor.fileno(),)
+                        theme['BROOK_XWM_CURSOR_FD'] = fixture_env['BROOK_XWM_CURSOR_FD'] = str(cursor.fileno())
                     helper = subprocess.Popen([str(args.helper), str(wm.fileno()),
                                                str(control[0].fileno()), '7'],
-                                              pass_fds=(wm.fileno(), control[0].fileno()), stdout=log, stderr=log,
+                                              pass_fds=(wm.fileno(), control[0].fileno()) + cursor_fds, stdout=log, stderr=log,
                                               env=theme)
                     processes.append(helper)
                     control[0].close()
                     expect = '%dx%d+%d+%d' % (CURSOR_SIZE + CURSOR_HOT)
                     result = subprocess.run([str(args.fixture), ':' + display.decode(), str(control[1].fileno())],
-                                            pass_fds=(control[1].fileno(),), timeout=30,
-                                            env=dict(os.environ, BROOK_XWM_EXPECT_ROOT_CURSOR=expect))
+                                            pass_fds=(control[1].fileno(),) + cursor_fds, timeout=30,
+                                            env=dict(fixture_env, BROOK_XWM_EXPECT_ROOT_CURSOR=expect))
                     if result.returncode:
                         raise RuntimeError('XWM fixture failed')
             finally:

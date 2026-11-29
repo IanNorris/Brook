@@ -21,8 +21,12 @@ using HardwareCursorImage = CursorImageStorage<HardwareCursorCapacity>;
 inline void ResizeClientCursor(const CursorImage& source, uint32_t side, CursorImage& result)
 {
     const uint32_t largest = source.width > source.height ? source.width : source.height;
-    if (!largest || largest == side) { result = source; return; }
-    result = {};
+    if (!source.width || !source.height || !side || largest == side ||
+        (largest == 1 && !(source.pixels[0] >> 24))) {
+        result = source;
+        return;
+    }
+    __builtin_memset(result.pixels, 0, sizeof(result.pixels));
     const auto extent = [&](uint32_t size) {
         const uint32_t scaled = (size * side + largest / 2) / largest;
         return scaled ? scaled : 1u;
@@ -31,12 +35,13 @@ inline void ResizeClientCursor(const CursorImage& source, uint32_t side, CursorI
     result.height = extent(source.height);
     result.hotX = int64_t(source.hotX) * result.width / source.width;
     result.hotY = int64_t(source.hotY) * result.height / source.height;
+    uint8_t columns[CursorCapacity];
+    for (uint32_t x = 0; x < result.width; ++x)
+        columns[x] = ((2 * x + 1) * source.width) / (2 * result.width);
     for (uint32_t y = 0; y < result.height; ++y) {
         const uint32_t sy = ((2 * y + 1) * source.height) / (2 * result.height);
-        for (uint32_t x = 0; x < result.width; ++x) {
-            const uint32_t sx = ((2 * x + 1) * source.width) / (2 * result.width);
-            result.pixels[y * CursorCapacity + x] = source.pixels[sy * CursorCapacity + sx];
-        }
+        for (uint32_t x = 0; x < result.width; ++x)
+            result.pixels[y * CursorCapacity + x] = source.pixels[sy * CursorCapacity + columns[x]];
     }
 }
 

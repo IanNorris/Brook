@@ -15,6 +15,50 @@ static xcb_atom_t atom(xcb_connection_t *c,const char *name) {
     xcb_intern_atom_reply_t *r=xcb_intern_atom_reply(c,xcb_intern_atom(c,0,strlen(name),name),NULL);
     assert(r);xcb_atom_t result=r->atom;free(r);return result;
 }
+static void check_live_cursor(xcb_connection_t *c,xcb_window_t root,xcb_window_t settings_window,
+                              xcb_atom_t data,int fd,uint32_t size,uint32_t serial) {
+    assert(pwrite(fd,&size,sizeof(size),0)==sizeof(size));
+    xcb_atom_t resource=atom(c,"RESOURCE_MANAGER");
+    char expected[32];
+    const int expected_bytes=snprintf(expected,sizeof(expected),"Xcursor.size:\t%u\n",size*2);
+    const uint64_t deadline=now()+2000;
+    do {
+        xcb_get_property_reply_t *r=xcb_get_property_reply(
+            c,xcb_get_property(c,0,settings_window,data,data,0,256),NULL);
+        assert(r && r->format==8 && xcb_get_property_value_length(r)>=12);
+        const uint8_t *bytes=xcb_get_property_value(r);
+        uint32_t current,count;
+        memcpy(&current,bytes+4,4);memcpy(&count,bytes+8,4);
+        if (current<serial) { free(r);usleep(10000);continue; }
+        assert(current==serial && count==4);
+        unsigned found=0;
+        for (size_t at=12,i=0;i<count;++i) {
+            uint16_t length;memcpy(&length,bytes+at+2,2);
+            const char *name=(const char *)bytes+at+4;
+            at+=4+((length+3u)&~3u);
+            if (length==sizeof("Gtk/CursorThemeSize")-1 && !memcmp(name,"Gtk/CursorThemeSize",length)) {
+                uint32_t changed,value;
+                memcpy(&changed,bytes+at,4);memcpy(&value,bytes+at+4,4);
+                assert(changed==serial && value==size*2);
+                ++found;
+            }
+            at+=8;
+            assert(at<=(size_t)xcb_get_property_value_length(r));
+        }
+        free(r);assert(found==1);
+        r=xcb_get_property_reply(c,xcb_get_property(c,0,root,resource,XCB_ATOM_STRING,0,4096),NULL);
+        assert(r && r->format==8);
+        const char *text=xcb_get_property_value(r);
+        const size_t length=xcb_get_property_value_length(r);
+        const char *match=memmem(text,length,expected,(size_t)expected_bytes);
+        assert(match && memmem(text,length,"Brook.fixture: retained\n",24));
+        assert(memmem(text,length,"Xcursor.size:",13)==match);
+        assert(!memmem(match+13,length-(size_t)(match+13-text),"Xcursor.size:",13));
+        free(r);
+        return;
+    } while (now()<deadline);
+    assert(0 && "X11 cursor size update did not arrive");
+}
 static struct bxwm_message receive(int fd,uint32_t type,xcb_window_t window,uint64_t serial,unsigned width,unsigned height) {
     uint64_t deadline=now()+5000;struct bxwm_message m;
     while (now()<deadline) {
@@ -417,7 +461,8 @@ int main(int argc,char **argv) {
     assert(owner && owner->owner!=XCB_WINDOW_NONE);
     xcb_atom_t settings_atom=atom(c,"_XSETTINGS_SETTINGS");
     xcb_get_property_reply_t *settings=xcb_get_property_reply(c,xcb_get_property(c,0,owner->owner,
-        settings_atom,settings_atom,0,256),NULL);free(owner);
+        settings_atom,settings_atom,0,256),NULL);
+    const xcb_window_t settings_window=owner->owner;free(owner);
     assert(settings && settings->format==8);
     const uint8_t *bytes=xcb_get_property_value(settings);size_t length=(size_t)xcb_get_property_value_length(settings);
     uint32_t count;memcpy(&count,bytes+8,4);assert(!bytes[0] && count==4);
@@ -431,6 +476,17 @@ int main(int argc,char **argv) {
         if (name_length==15 && !memcmp(name,"Gdk/UnscaledDPI",15)) unscaled=value;
     }
     free(settings);assert(scaling==2 && font_dpi==192*1024 && unscaled==96*1024);
+    const char *cursor_fd=getenv("BROOK_XWM_CURSOR_FD");
+    if (cursor_fd) {
+        static const char resources[]="Xft.dpi:\t192\nXcursor.size:\t48\nBrook.fixture: retained\n";
+        xcb_generic_error_t *error=xcb_request_check(c,xcb_change_property_checked(
+            c,XCB_PROP_MODE_REPLACE,screen->root,atom(c,"RESOURCE_MANAGER"),XCB_ATOM_STRING,8,
+            sizeof(resources)-1,resources));
+        assert(!error);
+        check_live_cursor(c,screen->root,settings_window,settings_atom,atoi(cursor_fd),48,2);
+        check_live_cursor(c,screen->root,settings_window,settings_atom,atoi(cursor_fd),32,3);
+        puts("XWM_CURSOR_LIVE_PASS two preference changes and resource preservation");
+    }
     // Per-app "scaled by the system": a listed WM_CLASS marks its X client;
     // that client's later override-redirect popup follows and is anchored to
     // its active window. Another client stays native.

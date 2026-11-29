@@ -36,9 +36,15 @@ int main()
     ResizeClientCursor(client,96,scaled);
     CHECK(scaled.width==96 && scaled.height==48 && scaled.hotX==24 && scaled.hotY==12);
     CHECK(scaled.pixels[0]==0xffffffff && !PackHardwareCursor(scaled,packed));
+    ResizeClientCursor(client,32,scaled);
+    CHECK(scaled.width==32 && scaled.height==16 && scaled.hotX==8 && scaled.hotY==4);
+    CHECK(scaled.pixels[0]==0xffffffff && PackHardwareCursor(scaled,packed));
     client.pixels[0]=0;
     ResizeClientCursor(client,96,scaled);
     CHECK(!CursorPixelsHaveAlpha(scaled.pixels,scaled.width,scaled.height));
+    client.width=1;client.height=1;client.hotX=0;client.hotY=0;
+    ResizeClientCursor(client,128,scaled);
+    CHECK(scaled.width==1 && scaled.height==1 && !scaled.pixels[0]);
     static struct Guarded {uint64_t before=0x12345678;CursorImage cursor;uint64_t after=0x87654321;} bounds;
     FillCursorArtwork(CursorShape::Arrow,128,bounds.cursor);
     PaintCursorBusy(bounds.cursor,128,700,0xff00ddaa);

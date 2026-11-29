@@ -175,12 +175,12 @@ stdenv.mkDerivation {
         --helper "$PWD/brook-xwm" --fixture "$PWD/xwm-helper-test"
     # Xvfb cannot generate Xwayland's direct serial event. The fixture-only
     # helper accepts SendEvent to exercise the remaining association lifecycle.
-    $CC -O2 -UNDEBUG -Wall -Wextra -DBROOK_XWM_TEST_SYNTHETIC_SERIAL -I${libxcb.dev}/include \
+    $CC -O2 -UNDEBUG -Wall -Wextra -DBROOK_XWM_TEST_SYNTHETIC_SERIAL -DBROOK_XWM_TEST_CURSOR_SOURCE -I${libxcb.dev}/include \
         -I${libxcb-cursor.dev}/include xwm-helper.c \
         -L${libxcb}/lib -L${libxcb-cursor}/lib -lxcb -lxcb-composite -lxcb-cursor -lxcb-res -lxcb-xinput -o xwm-helper-fixture
     BROOK_XWM_APP_ID=1 python3 xwm-helper-check.py --xvfb ${xorgserver}/bin/Xvfb \
         --helper "$PWD/xwm-helper-fixture" --fixture "$PWD/xwm-helper-test"
-    BROOK_XWM_PROTOCOL=2 BROOK_XWM_SCALE=2 BROOK_XWAYLAND_SCALED_APPS="other, brook-scaled-test" \
+    BROOK_XWM_CURSOR_TEST=1 BROOK_XWM_PROTOCOL=2 BROOK_XWM_SCALE=2 BROOK_XWAYLAND_SCALED_APPS="other, brook-scaled-test" \
         python3 xwm-helper-check.py --xvfb ${xorgserver}/bin/Xvfb \
         --helper "$PWD/xwm-helper-fixture" --fixture "$PWD/xwm-helper-test"
   '';

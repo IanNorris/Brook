@@ -2098,6 +2098,7 @@ bool CompositorSetCursorImage(const uint32_t* pixels, uint32_t w, uint32_t h,
     g_cursorOwnership.Set(w && h ? owner : 0, WmPointerHoverIdentity(), MouseGetButtons() != 0);
     SpinLockRelease(&g_cursorSourceLock);
     if (self) SchedulerKernelRegionLeave(self);
+    CompositorWake();
     return true;
 }
 
