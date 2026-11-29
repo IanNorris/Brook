@@ -127,12 +127,12 @@ uint32_t AudioHardwareOutputControlSerial()
     return __atomic_load_n(&g_hardwareControlSerial, __ATOMIC_ACQUIRE);
 }
 
-extern "C" bool AudioTrySetHardwareOutputVolume(uint32_t percent, uint32_t expected)
+extern "C" bool AudioTrySetHardwareOutputControl(uint32_t control, uint32_t expected)
 {
-    if (percent > 100) return false;
-    // Keep mute and authorization. If the user changed the mixer during the
-    // USB transfer, their newer choice wins.
-    const uint32_t desired = (expected & (BROOK_AUDIO_MUTED | AudioUserUnmuteBit)) | percent;
+    if (!brook_audio_control_valid(control)) return false;
+    // Hardware can report mute, but cannot grant output authorization. If
+    // the user changed the mixer during USB I/O, their newer choice wins.
+    const uint32_t desired = (expected & AudioUserUnmuteBit) | control;
     uint32_t previous = expected;
     if (!__atomic_compare_exchange_n(&g_outputControl, &previous, desired, false,
                                       __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return false;
