@@ -55,19 +55,27 @@ user-namespace bind. Gallery requires the official Flathub repository URL
 and pinned signing key, with summary and commit verification. A mismatched
 remote is refused. The Gallery session needs D-Bus and the Flatpak runtime
 kernel changes for namespace, filesystem sync and OSTree support.
+The packaged CLI and Gallery helper use the desktop user's cache for
+download scratch when TMPDIR is unset or points at /tmp. A fresh runtime
+install needs space for both its download and its expanded files.
+
+Brook supplies a session D-Bus portal stub for FileChooser, OpenURI and
+Settings. File chooser and URI requests complete with a portal failure
+response. Settings returns an empty map. Apps can start and detect the
+services. Selecting or sharing files and opening URLs through the portal
+require a desktop backend and the Documents portal.
 
 An offline QEMU fixture exercised permission refusal, approval, install,
 GTK4 Mundi launch and removal through actual Gallery clicks. It used the
 packaged Flatpak and Bubblewrap, a preseeded GNOME runtime, genuine upstream
 app commits and a disposable signed local feed. The kernel observed the
-launcher index publication and removal. Live repository install, complete
-portal integration, and GPU-accelerated Flatpak apps need separate testing.
+launcher index publication and removal. GPU-accelerated Flatpak apps need
+separate testing.
 
 ## Build and launch
 
 ```sh
 nix-build tools/brook-gallery-pkg -o build/brook-gallery
-python3 -m unittest discover -s tools/brook-gallery-pkg -p 'test_*.py' -v
 ```
 
 Fresh experiment profiles include Gallery and its desktop entry.

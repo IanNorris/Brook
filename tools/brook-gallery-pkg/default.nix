@@ -20,6 +20,18 @@ let
   flatpak = pkgs.flatpak.override { inherit bubblewrap; withMalcontent = false; };
   typelibPath = pkgs.lib.makeSearchPath "lib/girepository-1.0" [ flatpak pkgs.ostree pkgs.glib ];
   libraryPath = pkgs.lib.makeLibraryPath [ flatpak pkgs.ostree ];
+  # OSTree can unpack large deltas into GLib's temporary directory. Brook's
+  # default /tmp is a small RAM filesystem. Use the desktop user's disk cache.
+  diskScratch = ''
+    if [ -z "''${TMPDIR:-}" ] || [ "$TMPDIR" = /tmp ]; then
+      if [ -n "''${XDG_CACHE_HOME:-}" ] || [ -n "''${HOME:-}" ]; then
+        scratch="''${XDG_CACHE_HOME:-$HOME/.cache}/brook-flatpak-tmp"
+        if ${pkgs.coreutils}/bin/mkdir -m 700 -p "$scratch"; then
+          export TMPDIR="$scratch"
+        fi
+      fi
+    fi
+  '';
 in
 pkgs.stdenv.mkDerivation {
   pname = "brook-gallery";
@@ -51,6 +63,7 @@ pkgs.stdenv.mkDerivation {
       --add-flags "$out/libexec/flathub_ops.py ${apps}/bin/brook-apps-index" \
       --prefix GI_TYPELIB_PATH : "${typelibPath}" \
       --prefix LD_LIBRARY_PATH : "${libraryPath}" \
+      --run ${pkgs.lib.escapeShellArg diskScratch} \
       --set-default SSL_CERT_FILE "${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt"
     makeWrapper ${operationsPython}/bin/python3 $out/libexec/brook-portal-stub \
       --add-flags "$out/libexec/portal_stub.py" \
@@ -63,6 +76,7 @@ pkgs.stdenv.mkDerivation {
     SERVICE
     makeWrapper ${flatpak}/bin/flatpak $out/bin/flatpak \
       --unset FONTCONFIG_FILE --unset FONTCONFIG_PATH --unset GSETTINGS_SCHEMA_DIR \
+      --run ${pkgs.lib.escapeShellArg diskScratch} \
       --set-default SSL_CERT_FILE "${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt"
     wrapProgram $out/bin/brook-gallery \
       --set BROOK_FLATHUB_CATALOG "$out/libexec/brook-flathub-catalog" \
