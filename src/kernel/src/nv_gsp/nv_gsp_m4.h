@@ -149,8 +149,15 @@ struct GrCtx {
         return track(s, h, parent);
     }
     bool zero(uint64_t a, uint64_t bytes) { for (uint64_t o = 0; o < bytes; o += 4) vram.wr32(a + o, 0); return true; }
+    PtShadow* pt_shadow = nullptr;   // nv-drm: host copies of this arena's table pages
+    // RM was handed this table page and may have written entries into it: take the device contents.
+    void reload_shadow(uint64_t page) {
+        if (!pt_shadow) return;
+        M2PtMem<VramIo> device{vram, arena};
+        pt_shadow->Reload(page, [&](uint64_t at) { return device.device_rd64(at); });
+    }
     template <class F> bool builder(GrScope& s, F f) {
-        M2PtMem<VramIo> ptm{vram, arena};
+        M2PtMem<VramIo> ptm{vram, arena, 0, pt_shadow};
         GmmuBuilder<M2PtMem<VramIo>> b{ptm, *c.gmmu};
         if (s.root) { b.Adopt(s.root, Aperture::Video); b.lpt_page = s.lpt_page; b.lpt_off = s.lpt_off; b.lpt_aper = s.lpt_aper; }
         else if (!b.Init()) return fail("GMMU root");
@@ -191,8 +198,9 @@ struct GrCtx {
             rm::NV0080_CTRL_DMA_SET_PAGE_DIRECTORY_PARAMS pd = {};
             pd.physAddress = s.root; pd.numEntries = 1u << c.gmmu->lv[0].bits;
             pd.flags = rm::SET_PAGE_DIRECTORY_APERTURE_VIDMEM; pd.hVASpace = s.h_vas;
-            if (!api.Control(s.base, s.base + grh::kDevice, rm::NV0080_CTRL_CMD_DMA_SET_PAGE_DIRECTORY, &pd, sizeof(pd)))
-                return fail("SET_PAGE_DIRECTORY");
+            const bool set = api.Control(s.base, s.base + grh::kDevice, rm::NV0080_CTRL_CMD_DMA_SET_PAGE_DIRECTORY, &pd, sizeof(pd));
+            reload_shadow(s.root);
+            if (!set) return fail("SET_PAGE_DIRECTORY");
             s.unset_pd = true;
         } else {
             // RM's window [4 GiB, 4.5 GiB): hand RM the directory path down to its 512 MiB level.
@@ -212,8 +220,10 @@ struct GrCtx {
                 cp.levels[i].aperture = 1;   // video memory
                 cp.levels[i].pageShift = c.gmmu->lv[i].shift;
             }
-            if (!api.Control(s.base, s.h_vas, g::NV90F1_CTRL_CMD_VASPACE_COPY_SERVER_RESERVED_PDES, &cp, sizeof(cp)))
-                return fail("COPY_SERVER_RESERVED_PDES");
+            const bool copied = api.Control(s.base, s.h_vas, g::NV90F1_CTRL_CMD_VASPACE_COPY_SERVER_RESERVED_PDES, &cp, sizeof(cp));
+            // RM has written its PDEs into these directory pages (or may have, on a failure).
+            for (uint32_t i = 0; i < depth; ++i) reload_shadow(t[i]);
+            if (!copied) return fail("COPY_SERVER_RESERVED_PDES");
         }
         // channel memory: instance block + USERD (VRAM), method buffer (sysmem)
         if (!arena.alloc(0x1000, 0x1000, &s.inst) || !arena.alloc(0x1000, 0x1000, &s.userd)) return fail("VRAM arena");
@@ -267,8 +277,9 @@ struct GrCtx {
         // RM may have applied this update before an RPC timeout. A checked
         // close must verify the unset before recycling the directory pages.
         s.unset_pd = true;
-        if (!api.Control(s.base, s.base + grh::kDevice, rm::NV0080_CTRL_CMD_DMA_SET_PAGE_DIRECTORY, &pd, sizeof(pd)))
-            return fail("SET_PAGE_DIRECTORY");
+        const bool set = api.Control(s.base, s.base + grh::kDevice, rm::NV0080_CTRL_CMD_DMA_SET_PAGE_DIRECTORY, &pd, sizeof(pd));
+        reload_shadow(s.root);
+        if (!set) return fail("SET_PAGE_DIRECTORY");
         return true;
     }
     // An explicit single-channel TSG leaves the ordinary NVK allocation

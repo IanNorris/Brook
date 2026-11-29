@@ -2076,9 +2076,27 @@ constexpr uint8_t kChanOwner = 32;
 nvdrm::PageOwners<uint32_t(kGrArenaBytes / 0x1000)> g_owners;
 uint8_t g_ownPt = 0, g_ownObj = 0;
 struct Own { Own(uint32_t pt, uint32_t obj) { g_ownPt = uint8_t(pt); g_ownObj = uint8_t(obj); } ~Own() { g_ownPt = g_ownObj = 0; } };
+// Host copies of the render VAS table pages (nv_pt_shadow.h): VM_BIND reads them instead of
+// PRAMIN. All use is under the nv-aux lock. /etc/nv-drm-no-pt-shadow or `nv-gsp vm shadow off`
+// turns it off; `nv-gsp vm shadow verify` compares every copy with the device.
+uint64_t* g_ptShadowSlots[kGrArenaBytes / 0x1000];
+const PtShadowHooks g_ptShadowHooks{nullptr,
+    [](void*) -> void* {
+        const PhysicalAddress p = PmmAllocPage(MemTag::Device, KernelPid);
+        return p ? reinterpret_cast<void*>(PhysToVirt(p).raw()) : nullptr; },
+    [](void*, void* page) { PmmFreePage(VirtToPhys(VirtualAddress(reinterpret_cast<uint64_t>(page)))); }};
+PtShadow g_ptShadow;
+// Releases an owner's arena pages for reuse; their table copies go with them.
+uint32_t ReleaseOwner(uint8_t owner) {
+    if (owner != g_owners.kUntracked && owner != g_owners.kFree)
+        for (uint32_t i = 0; i < uint32_t(kGrArenaBytes / 0x1000); ++i)
+            if (g_owners.own[i] == owner) g_ptShadow.Forget(g_owners.lo + uint64_t(i) * 0x1000);
+    return g_owners.Release(owner);
+}
 const VramArenaHooks g_arenaHooks{nullptr,
     [](void*, uint64_t bytes, uint64_t align, uint64_t* out) { return (g_ownPt || g_ownObj) && g_owners.Take(bytes, align, out); },
-    [](void*, bool pt, uint64_t a, uint64_t bytes) { g_owners.Note(pt ? g_ownPt : g_ownObj, a, bytes); }};
+    // Every allocation from the arena passes here, so a reused page never keeps an old copy.
+    [](void*, bool pt, uint64_t a, uint64_t bytes) { g_ptShadow.Forget(a, bytes); g_owners.Note(pt ? g_ownPt : g_ownObj, a, bytes); }};
 }  // namespace nvd
 
 void NvdPageStats() {
@@ -2092,6 +2110,55 @@ void NvdPageStats() {
     o.kd("gart_4k_leaves", __atomic_load_n(&nvd::g_sysPageWrites, __ATOMIC_RELAXED));
     o.kd("split_64k", __atomic_load_n(&nvd::g_pageWrites.split_big, __ATOMIC_RELAXED));
     o.kd("split_2m", __atomic_load_n(&nvd::g_pageWrites.split_huge, __ATOMIC_RELAXED));
+    o.send();
+}
+
+template <class F> bool NvdWithRm(const char* what, F f);
+// `nv-gsp vm shadow [on|off|verify]`: counters, the switch, and a device comparison of every copy
+// (64 pages per lock hold, so the display keeps its turns).
+void NvdPtShadowVerb(const char* arg) {
+    auto& sh = nvd::g_ptShadow;
+    SpinLock* lock = NvAuxSharedLock();
+    uint64_t bad = 0, pages = 0, bad_addr = 0, bad_shadow = 0, bad_device = 0;
+    bool verified = false, verify_ok = true;
+    if (!strcmp(arg, "on") || !strcmp(arg, "off")) {
+        SpinLockAcquire(lock);
+        sh.enabled = arg[1] == 'n';
+        if (!sh.enabled) sh.Clear();   // copies made before a later `on` start from fresh table pages only
+        SpinLockRelease(lock);
+    } else if (!strcmp(arg, "verify")) {
+        verified = true;
+        for (uint32_t cursor = 0; verify_ok && sh.ready() && cursor < uint32_t(kGrArenaBytes / 0x1000);) {
+            verify_ok = NvdWithRm("page-table shadow verify", [&](auto&, auto& vio, const ChipOps&) {
+                uint32_t checked = 0; uint64_t a = 0, s = 0, d = 0;
+                const uint32_t n = sh.Verify(
+                    [&](uint64_t at) { return vio.rd32(at) | (uint64_t(vio.rd32(at + 4)) << 32); },
+                    &cursor, 64, &checked, &a, &s, &d);
+                if (n && !bad) { bad_addr = a; bad_shadow = s; bad_device = d; }
+                bad += n; pages += checked;
+                return true;
+            });
+        }
+        if (bad) KPrintf("nv-drm: page-table shadow MISMATCH entries=%lu first=%lx shadow=%lx device=%lx\n",
+                         (unsigned long)bad, (unsigned long)bad_addr, (unsigned long)bad_shadow, (unsigned long)bad_device);
+    } else if (*arg) {
+        DebugChannelSend("{\"nv_gsp\":\"error\",\"msg\":\"vm shadow expects on, off or verify\"}\n");
+        return;
+    }
+    SpinLockAcquire(lock);
+    const PtShadowStats st = sh.stats;
+    const bool enabled = sh.enabled, ready = sh.ready();
+    SpinLockRelease(lock);
+    Out o;
+    o.raw("{\"nv_gsp\":\"vm_shadow\"");
+    o.kb("ready", ready); o.kb("enabled", enabled);
+    o.kd("pages", st.pages); o.kd("peak_pages", st.peak_pages);
+    o.kd("read_hits", st.hits); o.kd("read_misses", st.misses);
+    o.kd("writes", st.writes); o.kd("reloads", st.reloads); o.kd("alloc_failures", st.alloc_failures);
+    if (verified) {
+        o.kb("verify_complete", verify_ok); o.kd("verify_pages", pages); o.kd("verify_bad_entries", bad);
+        if (bad) { o.kh("bad_addr", bad_addr); o.kh("bad_shadow", bad_shadow); o.kh("bad_device", bad_device); }
+    }
     o.send();
 }
 
@@ -2117,9 +2184,13 @@ template <class F> bool NvdWithRm(const char* what, F f) {
     }
     if (ok && g_gr.arena.hooks != &nvd::g_arenaHooks) {   // reuse released VAS/channel memory from here on
         nvd::g_owners.Init(g_gr.arena.lo); g_gr.arena.hooks = &nvd::g_arenaHooks;
+        nvd::g_ptShadow.Init(g_gr.arena.lo, nvd::g_ptShadowSlots, uint32_t(kGrArenaBytes / 0x1000), &nvd::g_ptShadowHooks);
+        if (MarkerSet("/etc/nv-drm-no-pt-shadow")) nvd::g_ptShadow.enabled = false;
+        KPrintf("nv-drm: page-table shadow %s\n", nvd::g_ptShadow.enabled ? "on" : "off (marker)");
     }
     if (ok) {
         GrCtx<Bar0Bus, LiveRmApi, PraminIo> x{g_bus, api, vio, *c, g_gr.arena, r};
+        if (nvd::g_ptShadow.ready()) x.pt_shadow = &nvd::g_ptShadow;
         // Failures only (28 Nov): per-object successes filled the 512-line log during games.
         x.trace = [](const char* w, uint32_t h, uint32_t cls, uint32_t st) {
             if (st) KPrintf("nv-drm: rm %s %x class %x -> %x at %lu ms\n", w, h, cls, st, (unsigned long)(NowUs() / 1000)); };
@@ -2686,7 +2757,7 @@ bool NvdVasCreate(void*, uint64_t, uint64_t, uint32_t* out) {
                     v.s.big_page_bytes = big_page_bytes;
                     return freed; },
                 &recovered);
-            if (!opened && safe_to_reuse) nvd::g_owners.Release(uint8_t(1 + i));
+            if (!opened && safe_to_reuse) nvd::ReleaseOwner(uint8_t(1 + i));
             return opened;
         })) {
         if (safe_to_reuse) nvd::g_vasSlots.Release(i);
@@ -2708,7 +2779,7 @@ bool NvdVasDestroy(void*, uint32_t vas) {
                 if (const char* reason = NvdMmuInvalidate(c, vas, true)) return x.fail(reason);
                 return true;
             })) return false;
-        const uint32_t pages = nvd::g_owners.Release(uint8_t(1 + vas));
+        const uint32_t pages = nvd::ReleaseOwner(uint8_t(1 + vas));
         KPrintf("nv-drm: VAS %u freed, %u table pages reusable (%u free)\n", vas, pages, nvd::g_owners.free_pages);
         return true;
     });
@@ -2859,7 +2930,7 @@ bool NvdChanCreate(void*, uint32_t vas, uint32_t engine, uint32_t* out) {
         (void)vio; (void)c; (void)h::kDoorbell;
         if (!good) {
             safe_to_reuse = x.CloseChecked(s) && !s.priority_cleanup_failed;
-            if (safe_to_reuse) nvd::g_owners.Release(uint8_t(nvd::kChanOwner + i));
+            if (safe_to_reuse) nvd::ReleaseOwner(uint8_t(nvd::kChanOwner + i));
         }
         return good;
     });
@@ -2873,7 +2944,7 @@ bool NvdChanDestroy(void*, uint32_t chan) {
     KPrintf("nv-drm: channel %u free: %u objects\n", chan, nvd::g_chan[chan].s.nlive);
     const bool closed = NvdWithRm("CHANNEL_FREE", [&](auto& x, auto&, const ChipOps&) {
         if (!x.CloseChecked(nvd::g_chan[chan].s)) return false;
-        const uint32_t pages = nvd::g_owners.Release(uint8_t(nvd::kChanOwner + chan));
+        const uint32_t pages = nvd::ReleaseOwner(uint8_t(nvd::kChanOwner + chan));
         KPrintf("nv-drm: channel %u freed, %u arena pages reusable\n", chan, pages);
         return true;
     });
@@ -3078,6 +3149,8 @@ bool NvGspHandle(const char* command) {
     else if (!strcmp(verb, "bar1 unmap")) Bar1Verb(2, 0);
     else if (!strcmp(verb, "bar1 status")) Bar1Verb(0, 0);
     else if (!strcmp(verb, "vm pages")) NvdPageStats();
+    else if (!strcmp(verb, "vm shadow")) NvdPtShadowVerb("");
+    else if (!strncmp(verb, "vm shadow ", 10)) NvdPtShadowVerb(verb + 10);
     else if (!strcmp(verb, "vm heap")) NvdHeapStats(0);
     else if (!strncmp(verb, "vm heap ", 8)) {
         uint32_t offset = 0;
