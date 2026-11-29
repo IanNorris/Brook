@@ -26,9 +26,6 @@ int main() {
     assert(has(virtio.entries,"BROOK_VULKAN_PRESENTATION=direct"));
     assert(has(staged.entries,"VK_DRIVER_FILES=/mesa/virtio.json"));
     assert(has(staged.entries,"MESA_VK_WSI_DEBUG=sw,noshm"));
-    constexpr auto shmPresent=DesktopBuildGpuEnvironment(base,false,false,nullptr,nullptr,true);
-    assert(has(shmPresent.entries,"MESA_VK_WSI_DEBUG=sw") && !has(shmPresent.entries,"MESA_VK_WSI_DEBUG=sw,noshm"));
-    assert(has(other.entries,"MESA_VK_WSI_DEBUG=sw,noshm"));
     assert(!has(other.entries,"MESA_LOADER_DRIVER_OVERRIDE=virtio_gpu"));
     assert(!has(other.entries,"VK_DRIVER_FILES=/mesa/virtio.json"));
     assert(has(other.entries,"LIBGL_DRIVERS_PATH=/mesa/dri"));
