@@ -1820,7 +1820,8 @@ void AutostartRun(bool display, bool dispRm) {
         d.nclasses = 5;
         const char chip[] = "TU104", name[] = "NVIDIA GeForce RTX 2080";
         __builtin_memcpy(d.chip, chip, sizeof(chip)); __builtin_memcpy(d.name, name, sizeof(name));
-        d.legacy_mappable_gart = !PathExists("/etc/nv-drm-bar1-vram");
+        const bool fixedOverflow = MarkerSet("/etc/nv-drm-bar1-pool");
+        d.legacy_mappable_gart = !fixedOverflow && !PathExists("/etc/nv-drm-bar1-vram");
         if (!d.legacy_mappable_gart) {
             // Exclude concurrent debug verbs while qualifying the live BAR.
             bool locked = false;
@@ -1831,9 +1832,12 @@ void AutostartRun(bool display, bool dispRm) {
                 __atomic_store_n(&g_busy, 0u, __ATOMIC_RELEASE);
             }
         }
+        d.fixed_bar_gart_overflow = fixedOverflow && d.bar1_bytes == nvbar1::kBytes &&
+                                   !MarkerSet("/etc/nv-drm-bar1-aperture");
         KPrintf("nv-drm: BAR1 host-visible %lu MiB, VRAM|MAPPABLE policy %s\n",
                 (unsigned long)(d.bar1_bytes >> 20),
-                d.legacy_mappable_gart ? "legacy GART compatibility" : "strict VRAM");
+                d.legacy_mappable_gart ? "legacy GART compatibility" :
+                d.fixed_bar_gart_overflow ? "fixed VRAM, GART overflow if requested" : "strict VRAM");
         // Turing uses a fixed 64 KiB LPT geometry even in the 2 MiB mode.
         if (const auto* ops = ChipForBoot0(boot0);
             ops && VmPages<M2PtMem<PraminIo>>::Supported(*ops->gmmu)) {
@@ -3385,6 +3389,7 @@ void NvdHeapStats(uint32_t offset) {
         o.kd("failures", row.counters.allocation_failures);
         o.kd("last_failed_bytes", row.counters.last_failed_size);
         o.kd("gart_fallbacks", row.counters.vram_fallbacks);
+        o.kd("bar_overflows", row.counters.bar_overflows);
         o.raw("}");
     }
     o.raw("]");

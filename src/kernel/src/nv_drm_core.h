@@ -97,6 +97,7 @@ struct NvDeviceTime { uint8_t version, pad01[7]; uint64_t time; };
 struct DeviceInfo {
     bool valid = false;
     bool legacy_mappable_gart = false;
+    bool fixed_bar_gart_overflow = false;
     uint16_t chipset = 0, pci_device = 0; uint8_t revision = 0;
     uint64_t vram_bytes = 0, vram_user = 0, bar1_bytes = 0;
     uint32_t gpc_count = 0, tpc_count = 0;
@@ -715,9 +716,9 @@ inline int64_t GemNewIoctl(File& f, const UserAccess& u, uint64_t arg) {
         if (!ok) ok = alloc && alloc(f.be->ctx, size, align, &b.backing);
         if (ok) b.domain = GEM_DOMAIN_VRAM | extra;
     }
-    if (!ok && gart && !visible) {
+    if (!ok && gart && (!visible || (f.dev && f.dev->fixed_bar_gart_overflow))) {
         ok = f.be->sys_alloc(f.be->ctx, size, &b.backing);
-        if (ok) { b.domain = GEM_DOMAIN_GART | extra; if (vram) MemoryOwnerFallback(f.memory_owner); }
+        if (ok) { b.domain = GEM_DOMAIN_GART | extra; if (vram) MemoryOwnerFallback(f.memory_owner, visible); }
     }
     if (!ok) { MemoryOwnerFailure(f.memory_owner, size, d); f.why = "GEM backing allocation failed"; return kENOMEM; }
     b.memory_owner = f.memory_owner;

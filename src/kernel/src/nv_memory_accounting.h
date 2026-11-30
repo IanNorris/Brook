@@ -10,7 +10,7 @@ namespace brook::nvdrm {
 struct MemoryOwnerCounters {
     uint64_t vram_bytes = 0, gart_bytes = 0, peak_bytes = 0;
     uint64_t quarantined_bytes = 0, allocation_failures = 0, failed_bytes = 0;
-    uint64_t last_failed_size = 0, vram_fallbacks = 0;
+    uint64_t last_failed_size = 0, vram_fallbacks = 0, bar_overflows = 0;
     uint32_t last_failed_domain = 0;
     bool closed = false;
 };
@@ -82,10 +82,11 @@ inline void MemoryOwnerFailure(MemoryOwner* owner, uint64_t bytes, uint32_t doma
     owner->counters.last_failed_domain = domain;
     KMutexUnlock(&owner->lock);
 }
-inline void MemoryOwnerFallback(MemoryOwner* owner) {
+inline void MemoryOwnerFallback(MemoryOwner* owner, bool bar = false) {
     if (!owner) return;
     KMutexLock(&owner->lock);
     ++owner->counters.vram_fallbacks;
+    if (bar) ++owner->counters.bar_overflows;
     KMutexUnlock(&owner->lock);
 }
 inline void MemoryOwnerClose(MemoryOwner* owner) {

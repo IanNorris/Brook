@@ -83,7 +83,7 @@ ETC_ALLOWED = {*MARKERS, 'i219-attach', 'i219-reset', 'i219-poll', 'hardware-pay
                'nv-gsp', 'nv-gsp-firmware', 'nv-gsp-no-autostart', 'nv-drm', 'nv-drm-bar1-vram', 'nv-gsp-registry', 'nv-gsp-no-scrubber', 'usb-system-no-mount', 'nv-gsp-swgen0-ack', 'nv-gsp-primary', 'nv-gsp-no-ce-present', 'nv-gsp-headless-p4', 'nv-gsp-no-bar1-identity', 'nv-drm-vas-invalidate',
                # waylandd renderD130 dmabuf import (work/nv-dmabuf)
                'waylandd-nv-dmabuf',
-               'nv-drm-bar1-aperture',
+               'nv-drm-bar1-aperture', 'nv-drm-bar1-pool',
                'nv-drm-pages-4k', 'nv-drm-pages-64k', 'nv-drm-pages-2m',
                # opt-in Xwayland input tracing (waylandd key delivery, brook-xwm X routing)
                'xwayland-input-trace',
@@ -482,6 +482,8 @@ def desktop_payload(args, initrd):
                 fat_write(initrd, 'ETC/nv-perf-hold', f'{args.nv_perf_hold}\n{cap}'.encode())
         if getattr(args, 'nv_drm_bar1_vram', False):
             fat_write(initrd, 'ETC/nv-drm-bar1-vram', b'1\n')
+        if getattr(args, 'nv_drm_bar1_pool', False):
+            fat_write(initrd, 'ETC/nv-drm-bar1-pool', b'1\n')
         if getattr(args, 'nv_drm_bar1_aperture', False):
             fat_write(initrd, 'ETC/nv-drm-bar1-aperture', b'1\n')
         if args.nv_gsp_no_bar1_identity:  # A/B: keep-display P4 without the BAR1 identity map
@@ -759,6 +761,8 @@ def build(args):
     if ('nv-dp-reconnect' in etc) != getattr(args, 'nv_dp_reconnect', False):
         raise SystemExit('Initrd DP reconnect marker differs from the requested trial setting')
     disp_rm = getattr(args, 'nv_disp_rm', False)
+    if ('nv-drm-bar1-pool' in etc) != getattr(args, 'nv_drm_bar1_pool', False):
+        raise SystemExit('Initrd fixed BAR1 overflow marker differs from requested setting')
     if ('nv-disp-rm' in etc) != disp_rm or (disp_rm and 'dp-idle-seconds' in etc):
         raise SystemExit('Initrd RM display marker must match the setting and run without dp-idle')
     drivers = subprocess.check_output(['mdir', '-b', '-i', str(initrd), '::/DRIVERS'], text=True).split()
@@ -1016,6 +1020,8 @@ def parse_args(argv=None):
                    help='with --nv-gsp --nv-drm: /etc/nv-perf-hold-off (no automatic PERF_BOOST hold; `nv-gsp perf hold on` still enables it)')
     p.add_argument('--nv-drm-bar1-vram', action='store_true',
                    help='opt in to strict CPU-visible local VRAM through the TU104 BAR1 identity map')
+    p.add_argument('--nv-drm-bar1-pool', action='store_true',
+                   help='use the fixed 48 MiB BAR1 pool with GART overflow when requested')
     p.add_argument('--nv-drm-bar1-aperture', action='store_true',
                    help='trial a 1 GiB CPU-visible VRAM heap with fault-driven BAR1 slots')
     p.add_argument('--nv-gsp-no-autostart', action='store_true',
@@ -1076,12 +1082,15 @@ def parse_args(argv=None):
         p.error('--nv-glass-no-blur requires --nv-glass')
     if args.nv_glass_priority and not args.nv_glass:
         p.error('--nv-glass-priority requires --nv-glass')
+    if args.nv_drm_bar1_pool and (args.nv_drm_bar1_vram or args.nv_drm_bar1_aperture or args.nv_disp_rm):
+        p.error('--nv-drm-bar1-pool conflicts with the strict or fault-driven BAR1 options and RM display')
     if args.nv_drm_bar1_aperture and not args.nv_drm_bar1_vram:
         p.error('--nv-drm-bar1-aperture requires --nv-drm-bar1-vram')
-    if args.nv_drm_bar1_vram and (
+    if (args.nv_drm_bar1_vram or args.nv_drm_bar1_pool) and (
             not (args.session == 'desktop' and args.nv_display and args.nv_gsp and args.nv_drm)
             or args.nv_gsp_no_autostart or args.nv_gsp_no_bar1_identity or args.nv_gsp_headless_p4):
-        p.error('--nv-drm-bar1-vram requires desktop NV display, GSP autostart, renderD130 and BAR1 identity')
+        flag = '--nv-drm-bar1-pool' if args.nv_drm_bar1_pool else '--nv-drm-bar1-vram'
+        p.error(f'{flag} requires desktop NV display, GSP autostart, renderD130 and BAR1 identity')
     if args.nv_glass != bool(args.nv_glass_icd):
         p.error('--nv-glass and --nv-glass-icd must be used together')
     if args.nv_glass:

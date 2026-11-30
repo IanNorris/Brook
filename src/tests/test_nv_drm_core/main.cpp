@@ -441,6 +441,49 @@ static void TestConcurrentVmIsolation(DeviceInfo dev) {
            (unsigned long long)split_huge, (unsigned long long)split_big);
 }
 
+static void TestFixedBarOverflow() {
+    using namespace brook::nvbar1;
+    DeviceInfo dev;
+    dev.valid = true;
+    dev.bar1_bytes = kBytes;
+    dev.fixed_bar_gart_overflow = true;
+    Backend backend = kFakeBe;
+    backend.memory_stats = [](void* ctx, MemoryStats* out) {
+        const auto& pool = static_cast<const Fake*>(ctx)->visible;
+        out->visible_bytes = pool.Total();
+        out->visible_free_bytes = pool.Free();
+        return true;
+    };
+    g_fake.visible.Init(kPoolBegin, kPoolEnd);
+    static File file;
+    file.Init(&dev, &backend);
+    file.memory_owner = MemoryOwnerCreate(43);
+    auto read_param = [&](uint64_t param) {
+        NvGetparam request{param, 0};
+        assert(NvIo(file, NV_GETPARAM, &request, sizeof(request)) == 0);
+        return request.value;
+    };
+    constexpr uint32_t strict = GEM_DOMAIN_VRAM | GEM_DOMAIN_MAPPABLE;
+    constexpr uint32_t eligible = strict | GEM_DOMAIN_GART;
+    assert(read_param(GP_VRAM_BAR_SIZE) == kBytes && read_param(GP_BROOK_VISIBLE_FREE) == kBytes);
+    GemNew full{};
+    assert(NewBo(file, kBytes, eligible, 0, &full) && full.info.domain == strict);
+    assert(read_param(GP_VRAM_BAR_SIZE) == kBytes && read_param(GP_BROOK_VISIBLE_FREE) == 0);
+    assert(!NewBo(file, kPage, strict));
+    GemNew overflow{};
+    assert(NewBo(file, kPage, eligible, 0, &overflow));
+    assert(overflow.info.domain == (GEM_DOMAIN_GART | GEM_DOMAIN_MAPPABLE));
+    const auto counters = ReadMemoryOwner(file.memory_owner);
+    assert(counters.vram_bytes == kBytes && counters.gart_bytes == kPage && counters.vram_fallbacks == 1 && counters.bar_overflows == 1);
+    assert(!read_param(GP_BROOK_VISIBLE_FREE));
+    GemClose close{full.info.handle, 0};
+    assert(Io(file, NR_GEM_CLOSE, close) == 0 && read_param(GP_BROOK_VISIBLE_FREE) == kBytes);
+    assert(NewBo(file, kPage, eligible, 0, &full) && full.info.domain == strict);
+    assert(read_param(GP_BROOK_VISIBLE_FREE) == kBytes - VramHeap::kGranule);
+    file.Close();
+    assert(g_fake.visible.Free() == kBytes && g_fake.sys.empty());
+    g_fake.visible.Init(0, 0);
+}
 static void TestMemory(const DeviceInfo& dev) {
     g_fake.vram.Init(0x140000000ull, 0x140000000ull + (8ull << 20));   // 8 MiB of VRAM for the test
     g_fake.visible.Init(brook::nvbar1::kPoolBegin, brook::nvbar1::kPoolEnd);
@@ -1140,6 +1183,7 @@ static void TestBar1Pool() {
 
 int main() {
     TestBar1Pool();
+    TestFixedBarOverflow();
     TestVramHeap();
     DeviceInfo dev;
     dev.valid = true; dev.chipset = 0x164; dev.revision = 0xa1; dev.pci_device = 0x1e87;
