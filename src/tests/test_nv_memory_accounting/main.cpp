@@ -86,7 +86,7 @@ int main() {
     DeviceInfo dev{}; dev.valid = true; dev.vram_bytes = 8ull << 30; dev.vram_user = 8 << 20;
     auto make_file = [&](uint32_t pid) {
         auto f = std::make_unique<File>(); f->Init(&dev, &be); f->memory_owner = MemoryOwnerCreate(pid); assert(f->memory_owner);
-        NvVmInit vm{0xff00000000ull, (1ull << 40) - 0xff00000000ull};
+        NvVmInit vm{kKernelVaBase, kVasLimit - kKernelVaBase};
         assert(Io(*f, kDrmCommandBase + NV_VM_INIT, vm) == 0); return f;
     };
     auto first = make_file(41);
