@@ -484,6 +484,64 @@ static void TestFixedBarOverflow() {
     assert(g_fake.visible.Free() == kBytes && g_fake.sys.empty());
     g_fake.visible.Init(0, 0);
 }
+static void TestBar1ProgramFilter() {
+    using namespace brook::nvbar1;
+    constexpr char list[] = "bg3\r\nbg3_dx11.exe\n";
+    Bar1PoolPrograms parsed;
+    assert(parsed.Set("", 0) && parsed.Allows(nullptr));
+    assert(parsed.Set("1\n", 2) && parsed.Allows("/boot/VKRENDER.ELF"));
+    assert(!parsed.Set("dir/bg3", 7));
+    assert(!parsed.Set(list, Bar1PoolPrograms::Capacity + 1));
+    assert(parsed.Set(list, sizeof(list) - 1));
+    assert(parsed.Allows("/games/bin/bg3") && parsed.Allows("bg3_dx11.exe"));
+    assert(!parsed.Allows("/games/bin/bg3-helper") && !parsed.Allows(nullptr));
+
+    DeviceInfo dev;
+    dev.valid = true;
+    dev.bar1_bytes = kBytes;
+    dev.fixed_bar_gart_overflow = true;
+    dev.bar1_pool_programs = parsed;
+    Backend backend = kFakeBe;
+    backend.memory_stats = [](void* ctx, MemoryStats* out) {
+        const auto& pool = static_cast<const Fake*>(ctx)->visible;
+        out->visible_bytes = pool.Total();
+        out->visible_free_bytes = pool.Free();
+        return true;
+    };
+    g_fake.visible.Init(kPoolBegin, kPoolEnd);
+    static File file;
+    file.Init(&dev, &backend);
+    auto ioctl = [&](const char* path, uint32_t nr, auto& request) {
+        UserAccess caller = U;
+        caller.executable = path;
+        return Ioctl(file, caller, Cmd(kDrmCommandBase + nr, sizeof(request)), uint64_t(&request));
+    };
+    constexpr uint32_t requested = GEM_DOMAIN_VRAM | GEM_DOMAIN_MAPPABLE;
+    // The same render file may be shared. Only the current allocating task's
+    // executable controls admission and the BAR heap it sees.
+    for (const char* path : {"/boot/VKRENDER.ELF", "/nix/bin/chromium", "/games/bg3-helper"}) {
+        NvGetparam bar{GP_VRAM_BAR_SIZE, 0}, free{GP_BROOK_VISIBLE_FREE, 0};
+        assert(ioctl(path, NV_GETPARAM, bar) == 0 && bar.value == 0);
+        assert(ioctl(path, NV_GETPARAM, free) == 0 && free.value == 0);
+        GemNew bo{};
+        bo.info.domain = requested;
+        bo.info.size = kPage;
+        assert(ioctl(path, NV_GEM_NEW, bo) == 0);
+        assert(bo.info.domain == (GEM_DOMAIN_GART | GEM_DOMAIN_MAPPABLE));
+    }
+    assert(g_fake.visible.Free() == kBytes);
+    const char* game = "/games/bin/bg3";
+    NvGetparam bar{GP_VRAM_BAR_SIZE, 0}, free{GP_BROOK_VISIBLE_FREE, 0};
+    assert(ioctl(game, NV_GETPARAM, bar) == 0 && bar.value == kBytes);
+    GemNew bo{};
+    bo.info.domain = requested;
+    bo.info.size = kPage;
+    assert(ioctl(game, NV_GEM_NEW, bo) == 0 && bo.info.domain == requested);
+    assert(ioctl(game, NV_GETPARAM, free) == 0 && free.value == kBytes - VramHeap::kGranule);
+    file.Close();
+    assert(g_fake.visible.Free() == kBytes && g_fake.sys.empty());
+    g_fake.visible.Init(0, 0);
+}
 static void TestMemory(const DeviceInfo& dev) {
     g_fake.vram.Init(0x140000000ull, 0x140000000ull + (8ull << 20));   // 8 MiB of VRAM for the test
     g_fake.visible.Init(brook::nvbar1::kPoolBegin, brook::nvbar1::kPoolEnd);
@@ -1184,6 +1242,7 @@ static void TestBar1Pool() {
 int main() {
     TestBar1Pool();
     TestFixedBarOverflow();
+    TestBar1ProgramFilter();
     TestVramHeap();
     DeviceInfo dev;
     dev.valid = true; dev.chipset = 0x164; dev.revision = 0xa1; dev.pci_device = 0x1e87;

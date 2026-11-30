@@ -13,6 +13,14 @@ domain. Strict VRAM still returns ENOMEM on exhaustion. The
 The original `--nv-drm-bar1-vram` flag retains strict VRAM placement. The
 marker-off placement and the fault-driven experiment retain their previous policies.
 
+For the BG3-only run, add `--nv-drm-bar1-program bg3` to the set builder.
+Repeat the flag for each eligible executable. The marker carries one exact,
+case-sensitive ELF basename per line. Confirm the name against
+`/proc/<pid>/exe` for the actual game process. An empty marker or the old
+`1` marker allows all programs. Other clients see a zero-sized BAR heap and
+use the default GART placement for mappable allocations. Selection follows
+the calling process even when render file descriptors are shared.
+
 On the first monitored RTX boot check the 48 MiB admission and the Vulkan
 host-visible, device-local heap. Capture owner GART fallbacks and BAR free
 bytes. Run BG3 with the same ICD and display settings as the marker-off

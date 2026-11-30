@@ -277,6 +277,20 @@ bool MarkerSet(const char* path) {
     VfsRelease(f); return ok;
 }
 
+bool ReadBar1PoolPrograms(nvdrm::Bar1PoolPrograms& programs) {
+    auto* file = VfsOpen("/etc/nv-drm-bar1-pool", VFS_O_STREAM);
+    if (!file) return false;
+    VnodeStat st{};
+    char text[nvdrm::Bar1PoolPrograms::Capacity];
+    uint64_t offset = 0;
+    const bool ok = !VfsStat(file, &st) && !st.isDir && st.size <= sizeof(text) &&
+        (!st.size || VfsRead(file, text, st.size, &offset) == int(st.size)) &&
+        programs.Set(text, uint32_t(st.size));
+    VfsRelease(file);
+    if (!ok) KPrintf("nv-drm: invalid BAR1 program list, pool marker ignored\n");
+    return ok;
+}
+
 // ------------------------------------------------------------ firmware
 // /etc/nv-gsp-firmware: one line, the firmware root (".../lib/firmware"):
 // "/boot/nvgsp" when the set rides in the signed initrd, or a /nix/store
@@ -1820,7 +1834,7 @@ void AutostartRun(bool display, bool dispRm) {
         d.nclasses = 5;
         const char chip[] = "TU104", name[] = "NVIDIA GeForce RTX 2080";
         __builtin_memcpy(d.chip, chip, sizeof(chip)); __builtin_memcpy(d.name, name, sizeof(name));
-        const bool fixedOverflow = MarkerSet("/etc/nv-drm-bar1-pool");
+        const bool fixedOverflow = ReadBar1PoolPrograms(d.bar1_pool_programs);
         d.legacy_mappable_gart = !fixedOverflow && !PathExists("/etc/nv-drm-bar1-vram");
         if (!d.legacy_mappable_gart) {
             // Exclude concurrent debug verbs while qualifying the live BAR.

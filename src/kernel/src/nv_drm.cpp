@@ -320,8 +320,8 @@ int64_t NvDrmIoctl(NvDrmFile* f, uint64_t cmd, uint64_t arg) {
         nvdrm::IocSize(cmd) == sizeof(nvdrm::Exec) && !NvGspFlushVisibleVram()) return -EIO;
     const nvdrm::IoctlLock lockClass = nvdrm::IoctlLockClass(cmd);
     const bool syncWait = lockClass == nvdrm::IoctlLock::Wait;
-    const Process* caller = syncWait ? ProcessCurrent() : nullptr;
-    const bool trace = caller && (!strcmp(caller->exePath, "/boot/VKRENDER.ELF") ||
+    const Process* caller = ProcessCurrent();
+    const bool trace = syncWait && caller && (!strcmp(caller->exePath, "/boot/VKRENDER.ELF") ||
                                   !strcmp(caller->exePath, "/BOOT/VKRENDER.ELF"));
     struct WaitTiming {
         NvDrmFile* file;
@@ -347,7 +347,7 @@ int64_t NvDrmIoctl(NvDrmFile* f, uint64_t cmd, uint64_t arg) {
                 ++t->sleeps;
             }
             return !HasPendingSignals();
-        }};
+        }, caller ? caller->exePath : nullptr};
     // File-class ioctls that sleep (a synchronous VM_BIND behind queued async binds) release
     // the file lock while blocked, so the poller and other threads keep going (28 Nov).
     nvdrm::UserAccess locked = u;

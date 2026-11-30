@@ -483,7 +483,7 @@ def desktop_payload(args, initrd):
         if getattr(args, 'nv_drm_bar1_vram', False):
             fat_write(initrd, 'ETC/nv-drm-bar1-vram', b'1\n')
         if getattr(args, 'nv_drm_bar1_pool', False):
-            fat_write(initrd, 'ETC/nv-drm-bar1-pool', b'1\n')
+            fat_write(initrd, 'ETC/nv-drm-bar1-pool', nv_bar1_pool_marker(getattr(args, 'nv_drm_bar1_program', [])))
         if getattr(args, 'nv_drm_bar1_aperture', False):
             fat_write(initrd, 'ETC/nv-drm-bar1-aperture', b'1\n')
         if args.nv_gsp_no_bar1_identity:  # A/B: keep-display P4 without the BAR1 identity map
@@ -879,6 +879,16 @@ def build_image(files_dir, files, image):
     (image.parent / (image.name + '.sha256')).write_text(f'{sha(image)}  {image.name}\n')
 
 
+def nv_bar1_pool_marker(programs):
+    if any(not name or name == '1' or any(
+            not 32 <= ord(char) <= 126 or char in '/\\' for char in name) for name in programs):
+        raise ValueError('BAR1 program names must be executable basenames in printable ASCII')
+    marker = ''.join(name + '\n' for name in programs).encode('ascii')
+    if len(marker) > 512:
+        raise ValueError('BAR1 program list exceeds 512 bytes')
+    return marker
+
+
 def parse_args(argv=None):
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument('--output', type=Path, required=True, help='new file-set directory')
@@ -1022,6 +1032,8 @@ def parse_args(argv=None):
                    help='opt in to strict CPU-visible local VRAM through the TU104 BAR1 identity map')
     p.add_argument('--nv-drm-bar1-pool', action='store_true',
                    help='use the fixed 48 MiB BAR1 pool with GART overflow when requested')
+    p.add_argument('--nv-drm-bar1-program', action='append', default=[], metavar='BASENAME',
+                   help='reserve the fixed pool for this executable basename, repeatable')
     p.add_argument('--nv-drm-bar1-aperture', action='store_true',
                    help='trial a 1 GiB CPU-visible VRAM heap with fault-driven BAR1 slots')
     p.add_argument('--nv-gsp-no-autostart', action='store_true',
@@ -1082,6 +1094,13 @@ def parse_args(argv=None):
         p.error('--nv-glass-no-blur requires --nv-glass')
     if args.nv_glass_priority and not args.nv_glass:
         p.error('--nv-glass-priority requires --nv-glass')
+    if args.nv_drm_bar1_program:
+        if not args.nv_drm_bar1_pool:
+            p.error('--nv-drm-bar1-program requires --nv-drm-bar1-pool')
+        try:
+            nv_bar1_pool_marker(args.nv_drm_bar1_program)
+        except ValueError as error:
+            p.error(str(error))
     if args.nv_drm_bar1_pool and (args.nv_drm_bar1_vram or args.nv_drm_bar1_aperture or args.nv_disp_rm):
         p.error('--nv-drm-bar1-pool conflicts with the strict or fault-driven BAR1 options and RM display')
     if args.nv_drm_bar1_aperture and not args.nv_drm_bar1_vram:

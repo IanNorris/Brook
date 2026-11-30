@@ -13,6 +13,7 @@
 #include "gpu_sync.h"
 #include "memory/heap.h"
 #include "nv_memory_accounting.h"
+#include "nv_bar1_pool_programs.h"
 #include "nv_gpu_stats.h"
 #include "nv_exec_dump.h"
 
@@ -110,6 +111,7 @@ struct DeviceInfo {
     // already does) and exposes VK_EXT_image_drm_format_modifier, which is what lets a
     // swapchain image be shared as a block-linear dma-buf. Off unless /etc/nv-drm-tiled-bo.
     bool tiled_bos = false;
+    Bar1PoolPrograms bar1_pool_programs{};
 };
 
 // User memory and the clock, injected (live: CopyFromUser/CopyToUser; host test: memcpy).
@@ -122,6 +124,7 @@ struct UserAccess {
     // releases the file lock while it blocks (28 Nov): code that sleeps must revalidate any
     // File state it checked before the sleep.
     bool (*sleep_tick)(void* ctx);
+    const char* executable = nullptr;
 };
 
 constexpr uint32_t kMaxChannels = 16, kMaxObjects = 8, kMaxSyncobjs = 256;
@@ -486,9 +489,15 @@ inline int64_t Getparam(File& f, const UserAccess& u, uint64_t arg) {
         case GP_PTIMER_TIME: g.value = u.now_ns(u.ctx); break;
         case GP_HAS_BO_USAGE: case GP_HAS_PAGEFLIP: g.value = 1; break;
         case GP_EXEC_PUSH_MAX: g.value = 512; break;   // NOUVEAU_GEM_MAX_PUSH
-        case GP_VRAM_BAR_SIZE: g.value = d.bar1_bytes; break;
+        case GP_VRAM_BAR_SIZE:
+            g.value = d.bar1_pool_programs.Allows(u.executable) ? d.bar1_bytes : 0;
+            break;
         case GP_VRAM_USED:
         case GP_BROOK_VISIBLE_FREE: {
+            if (g.param == GP_BROOK_VISIBLE_FREE && !d.bar1_pool_programs.Allows(u.executable)) {
+                g.value = 0;
+                break;
+            }
             MemoryStats stats;
             if (!f.be || !f.be->memory_stats || !f.be->memory_stats(f.be->ctx, &stats)) return kENOTTY;
             if (g.param == GP_BROOK_VISIBLE_FREE && stats.visible_free_bytes > stats.visible_bytes) return kENOTTY;
@@ -689,7 +698,8 @@ inline int64_t GemNewIoctl(File& f, const UserAccess& u, uint64_t arg) {
     if (!u.read(u.ctx, &n, arg, sizeof(n))) return kEFAULT;
     if (!f.be) return kENOTTY;
     uint32_t d = n.info.domain;
-    if ((d & GEM_DOMAIN_VRAM) && (d & GEM_DOMAIN_MAPPABLE) && f.dev && f.dev->legacy_mappable_gart)
+    if ((d & GEM_DOMAIN_VRAM) && (d & GEM_DOMAIN_MAPPABLE) && f.dev &&
+        (f.dev->legacy_mappable_gart || !f.dev->bar1_pool_programs.Allows(u.executable)))
         d = (d & ~GEM_DOMAIN_VRAM) | GEM_DOMAIN_GART;
     const bool vram = d & GEM_DOMAIN_VRAM, gart = d & GEM_DOMAIN_GART;
     if (!n.info.size || n.info.size > (8ull << 30) || (!vram && !gart)) return kEINVAL;
