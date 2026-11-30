@@ -8,6 +8,7 @@
 #endif
 #endif
 #include "boot_status.h"
+#include "system_notification.h"
 #include "boot_stick.h"
 #include "live_store.h"
 #include "core_autodump.h"
@@ -1038,6 +1039,7 @@ __attribute__((noreturn)) static void KernelMainBody(brook::BootProtocol* bootPr
     brook::KsymDump();
     brook::NetConfigureBoot();
     brook::BootStatusConfigure();
+    brook::SystemNotificationsConfigure();
     brook::BootStickConfigure();
     brook::UsbSystemConfigure();
     const bool usbSystemRequested=brook::UsbSystemRequested();

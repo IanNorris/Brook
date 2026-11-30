@@ -12,6 +12,8 @@ struct SystemNotice {
     uint32_t timeoutMs = 0;
 };
 
+void SystemNotificationsConfigure();
+bool SystemNotificationsEnabled();
 uint32_t SystemNoticePublish(const SystemNotice&);
 bool SystemNoticeResolve(uint32_t key);
 bool SystemNoticeResult(uint32_t id, int32_t& result);

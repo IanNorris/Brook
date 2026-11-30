@@ -181,7 +181,8 @@ static TaskbarLayout GetTaskbarLayout(uint32_t screenW, uint32_t screenH)
                                   __atomic_load_n(&g_agentIndicatorState, __ATOMIC_ACQUIRE) != 0,
                                   WmGetTaskbarMetrics(), ids, total, focused, buildText, g_hudMode == WmHudMode::Compact,
                                   labels, ShellServiceTrayState().itemCount, ShutdownRestartPromptStatus().pending,
-                                  SystemNoticeHasHistory() || ShellServiceTrayState().historyCount);
+                                  SystemNotificationsEnabled() &&
+                                      (SystemNoticeHasHistory() || ShellServiceTrayState().historyCount));
 }
 
 // Network indicator. The compositor thread refreshes this cache at most once
@@ -1575,6 +1576,12 @@ void WmGetShellTrayGeometry(uint32_t sw, uint32_t sh, int32_t x, int32_t y, WmSh
     g_taskbarPopupPin.RetainAppMenu(owner);
     const auto style = WmChromeStyle();
     const auto hud = WmInteractiveHudLayout(sw, sh);
+    if (!SystemNotificationsEnabled() && tray.notice.id) {
+        const auto notice = ChromeNoticeRect(style, sw, WmDesktopHeight(sh), tray.notice.actionCount);
+        if (hud.w <= 0 || notice.x >= hud.x + hud.w || hud.x >= notice.x + notice.w ||
+            notice.y >= hud.y + hud.h || hud.y >= notice.y + notice.h)
+            out.notice = notice;
+    }
     // The window menu borrows the tray menu's surface (wm_window_menu.inc).
     if (g_windowMenu.open) {
         out.popup = WindowMenuRectLocked(sw, sh);
@@ -1626,7 +1633,7 @@ bool WmShellTrayPointer(uint32_t sw, uint32_t sh, int32_t x, int32_t y,
     if (WindowMenuPointer(sw, sh, x, y, pressed, button) ||
         TaskbarContextMenuPointer(sw, sh, x, y, pressed, button)) return true;
     const auto& tray = ShellServiceTrayState();
-    if (!tray.itemCount) return false;
+    if (!tray.itemCount && (SystemNotificationsEnabled() || !tray.notice.id)) return false;
     WmShellTrayGeometry geometry{};
     WmGetShellTrayGeometry(sw, sh, x, y, geometry);
     const auto style = WmChromeStyle();
@@ -1650,6 +1657,16 @@ bool WmShellTrayPointer(uint32_t sw, uint32_t sh, int32_t x, int32_t y,
                 if (row.enabled && !row.separator && ChromeTrayMenuRowRect(style, geometry.popup, i, true).contains(x, y))
                     send(pinned ? TrayInputKind::MenuSelectPinned : TrayInputKind::MenuSelect, tray.menuOwner, row.id);
             }
+        }
+        return true;
+    }
+    if (!SystemNotificationsEnabled() && geometry.notice.contains(x, y) &&
+        !WmLauncherVisible() && !WmVolumePopupVisible() && !WmTrayFlyoutVisible()) {
+        if (pressed && !button) {
+            const auto action = ChromeNoticeHit(style, geometry.notice, tray.notice.actionCount, x, y);
+            if (action >= -1)
+                ShellServiceQueueTrayInput({action < 0 ? TrayInputKind::CloseNotice :
+                    TrayInputKind::NoticeAction, tray.notice.id, action, int32_t(tray.noticeRevision), 0});
         }
         return true;
     }
@@ -1686,8 +1703,8 @@ bool WmNotificationSurface(uint32_t sw, uint32_t sh, WmShellSurface& surface)
 {
     auto& frame = g_notificationFrame;
     frame = {};
-    if (!g_wmActive || WmLauncherVisible() || WmVolumePopupVisible() || WmTrayFlyoutVisible())
-        return false;
+    if (!SystemNotificationsEnabled() || !g_wmActive || WmLauncherVisible() ||
+        WmVolumePopupVisible() || WmTrayFlyoutVisible()) return false;
     const auto& app = ShellServiceTrayState();
     const auto style = WmChromeStyle();
     const uint32_t height = WmDesktopHeight(sh);
@@ -1739,7 +1756,12 @@ bool WmNotificationSurface(uint32_t sw, uint32_t sh, WmShellSurface& surface)
     return true;
 }
 
-uint64_t WmNotificationKey() { return g_notificationFrame.key; }
+uint64_t WmNotificationKey()
+{
+    if (SystemNotificationsEnabled()) return g_notificationFrame.key;
+    const auto& tray = ShellServiceTrayState();
+    return (uint64_t(tray.notice.id) << 32) | tray.noticeRevision;
+}
 void WmNotificationVisible(bool visible) { g_notificationFrame.visible = visible; }
 
 bool WmNotificationPointer(int32_t x, int32_t y, uint32_t sw, uint32_t sh, bool pressed, int button, int scroll)
@@ -1805,6 +1827,10 @@ static void WmCaptureAppTray(const WmShellSurface& surface, uint32_t sw, uint32_
     model.mouseY = y;
     if (surface.kind == WmShellSurfaceKind::Notification) {
         model.kind = ChromeShellKind::Notification;
+        if (!SystemNotificationsEnabled()) {
+            model.tray.notice = tray.notice;
+            return;
+        }
         model.tray.noticeCount = g_notificationFrame.count;
         for (uint32_t i = 0; i < model.tray.noticeCount; ++i) {
             model.tray.notices[i] = g_notificationFrame.cards[i];

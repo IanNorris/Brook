@@ -57,10 +57,15 @@ entry available. The same layout sends this notice to the primary display.
 
 ## Build and verify
 
-Rebuild the matching Clearwater shell with the kernel. Shell wire version 18
-carries the stack and history snapshots. Rebuild the Glass supervisor and the
-stage-profile helper for their producer hooks. A guest with the version 17
-shell needs the matching version 18 shell before it can render the new UI.
+Add `--brook-notifications` to the RTX desktop set to embed
+`/etc/brook-notifications` and enable the stack, new system notices, and
+history tray. Without the marker the original single application toast,
+taskbar, and restart prompt remain active.
+
+Both variants use shell wire 18. The RTX set builder builds and embeds
+`CWSHELL.ELF` from the same checkout for every desktop set. Kernel-only
+staging must carry the matching shell. Rebuild the Glass supervisor and
+stage-profile helper when testing their system notice hooks.
 
 In a disposable guest, post a root system notice and two application notices
 through D-Bus. Check their order and placement, choose **Later** and query the

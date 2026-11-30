@@ -3,12 +3,14 @@
 #include "apic.h"
 #include "kprintf.h"
 #include "spinlock.h"
+#include "vfs.h"
 
 namespace brook {
 namespace {
 SpinLock lock{};
 SystemNoticeQueue queue;
 bool hasHistory;
+bool enabled;
 
 void Changed()
 {
@@ -17,8 +19,23 @@ void Changed()
 }
 }
 
+void SystemNotificationsConfigure()
+{
+    if (auto* marker = VfsOpen("/etc/brook-notifications")) {
+        VfsClose(marker);
+        enabled = true;
+        KPrintf("Clearwater notification history enabled\n");
+    }
+}
+
+bool SystemNotificationsEnabled()
+{
+    return enabled;
+}
+
 uint32_t SystemNoticePublish(const SystemNotice& notice)
 {
+    if (!SystemNotificationsEnabled()) return 0;
     SpinLockAcquire(&lock);
     const uint32_t id = queue.Publish(notice, ApicTickCount());
     if (id) __atomic_store_n(&hasHistory, true, __ATOMIC_RELEASE);

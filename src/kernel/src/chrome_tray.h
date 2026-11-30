@@ -53,6 +53,7 @@ struct ChromeTrayState {
     ChromeTrayItem items[TrayItemLimit];
     ChromeTrayMenuRow menu[TrayMenuLimit];
     ChromeNotice notice;
+    uint32_t noticeRevision;
     uint32_t noticeCount, historyCount;
     ChromeNoticeCard notices[NoticeStackLimit];
     ChromeNoticeHistoryItem history[NoticeHistoryLimit];

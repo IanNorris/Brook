@@ -2351,7 +2351,6 @@ static ShellFrame CaptureShellFrame(uint32_t width, uint32_t height, uint64_t no
     const uint32_t count = WmShellSurfaces(owner.w, owner.h, ownerMx, ownerMy, surfaces, tray.popup, tray.menu,
                                           tray.notice, tray.windowMenu, restartVisible && owner.output==0);
     WmShellSurface notification{};
-    WmNotificationVisible(false);
     const bool notificationAvailable = !restartVisible && WmNotificationSurface(primary.w, primary.h, notification);
     uint32_t kindMask = 0;
     bool diskVisible = false;
@@ -3612,7 +3611,8 @@ static void CompositorInputWM()
                     WmTaskbarStatsContains(sx, sy, sv.w, sv.h);
             int32_t restartX, restartY;
             uint32_t restartW, restartH;
-            const bool notificationEvent = !WmRestartPromptRect(dv.w,dv.h,&restartX,&restartY,&restartW,&restartH) &&
+            const bool notificationEvent = SystemNotificationsEnabled() &&
+                    !WmRestartPromptRect(dv.w,dv.h,&restartX,&restartY,&restartW,&restartH) &&
                     WmNotificationPointer(dx,dy,dv.w,dv.h,kind==DesktopPointerEvent::Down,ev.scanCode,
                                           kind==DesktopPointerEvent::Scroll ? LauncherScroll120(ev) : 0);
             const bool trayEvent = notificationEvent || ((!taskbarPanel || statsContext) && WmShellTrayPointer(sv.w, sv.h, sx, sy,
@@ -5883,8 +5883,11 @@ static void CompositorThreadFn(void* /*arg*/)
         // Shutdown must also drain window state when there is no window
         // manager scene or rendering has been halted.
         ShutdownCompositorPoll();
-        SystemNoticeTick(ApicTickCount());
-        if (WmIsActive()) DesktopDiskPollSpace(ApicTickCount());
+        if (SystemNotificationsEnabled()) {
+            const auto now = ApicTickCount();
+            SystemNoticeTick(now);
+            if (WmIsActive()) DesktopDiskPollSpace(now);
+        }
         {
             static uint64_t revision;
             static uint32_t elapsed;

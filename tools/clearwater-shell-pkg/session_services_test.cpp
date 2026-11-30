@@ -588,6 +588,7 @@ int main()
     const uint32_t note = Notify(0);
     Wait([&] { return state.noticeCount == 1 && state.notices[0].content.id == note; });
     const auto stale = state.notices[0].revision;
+    assert(state.notice.id == note && state.noticeRevision == stale);
     assert(Notify(0, note) == note);
     const uint32_t also = Notify(0);
     Wait([&] { return state.noticeCount == 2 && state.notices[0].revision != stale; });

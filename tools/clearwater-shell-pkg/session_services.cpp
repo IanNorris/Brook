@@ -960,7 +960,10 @@ struct Session {
                 if (notice.severity != severity || state.noticeCount == NoticeStackLimit) continue;
                 state.notices[state.noticeCount++] = {notice.view, notice.severity, notice.revision};
             }
-        if (state.noticeCount) state.notice = state.notices[0].content;
+        if (!notices.empty()) {
+            state.notice = notices.front().view;
+            state.noticeRevision = notices.front().revision;
+        }
         state.historyCount = history.size();
         for (size_t i = 0; i < history.size(); ++i) state.history[i] = history[i].item;
         if (!std::memcmp(&last, &state, sizeof(state))) return true;

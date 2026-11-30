@@ -272,6 +272,7 @@ bool ValidTray(const ChromeTrayState& tray)
 {
     if (tray.itemCount > TrayItemLimit || tray.menuCount > TrayMenuLimit ||
         tray.notice.actionCount > NoticeActionLimit || SystemNoticeId(tray.notice.id) ||
+        (tray.notice.id && !tray.noticeRevision) ||
         tray.noticeCount > NoticeStackLimit || tray.historyCount > NoticeHistoryLimit) return false;
     for (uint32_t i = 0; i < tray.noticeCount; ++i) {
         const auto& card = tray.notices[i];
@@ -616,6 +617,7 @@ int64_t ShellServiceSyscallInvoke(uint64_t op, uint64_t exchange, uint64_t paylo
     auto* proc = ProcessCurrent();
     if (!proc || proc->isThread) return -1;
     if (op == BROOK_SHELL_NOTICE_EVENT) {
+        if (!SystemNotificationsEnabled()) return -95;
         if (payload || bytes || reserved1 || reserved2) return -22;
         if (proc->userNamespace) return -1;
         if (exchange == BROOK_NOTICE_GLASS_FALLBACK) {
@@ -642,6 +644,7 @@ int64_t ShellServiceSyscallInvoke(uint64_t op, uint64_t exchange, uint64_t paylo
     if (op == uint64_t(ShellServiceOp::SystemNoticePost) ||
         op == uint64_t(ShellServiceOp::SystemNoticeQuery)) {
         if (proc->euid || proc->userNamespace) return -1;
+        if (!SystemNotificationsEnabled()) return -95;
         if (!payload || reserved1 || reserved2) return -22;
         KernelOperationGuard guard(proc);
         if (op == uint64_t(ShellServiceOp::SystemNoticeQuery)) {
