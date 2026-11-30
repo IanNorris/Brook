@@ -115,9 +115,12 @@ struct ChromeShellModel {
     bool network, diskPopup;
     bool dockPinned, dockResizing;
     bool popupPinnable, popupPinned;
-    char text[128], detail[64]; // launcher header, tooltip or flyout address
+    // Temperature flyouts carry GPU activity in text and GPU temperature in
+    // detail. Older shells ignore the fields for a non-network flyout.
+    char text[128], detail[64];
     bool forceApps;
     bool shutdownFailed, retryShutdown, forcePowerOff, forceRestart;
+    DesktopBuildNotes buildNotes;
 };
 
 static_assert(__is_trivially_copyable(ChromeShellModel));
@@ -167,7 +170,7 @@ inline void BuildShellModel(const ChromeShellModel& model, const ChromeStyle& st
     case ChromeShellKind::TrayFlyout:
         if (model.buildPopup) {
             ChromeBuildBuildPopup(model.buildLayout, model.buildInfo, model.buildFirstRow, model.popupPinned,
-                                  model.mouseX, model.mouseY, style, list);
+                                  model.mouseX, model.mouseY, style, list, model.buildNotes.text);
         } else if (model.calendar) {
             ChromeBuildCalendar(model.calendarLayout, model.calendarMonth, model.calendarToday, model.popupPinned,
                                 model.mouseX, model.mouseY, style, list);
@@ -182,7 +185,8 @@ inline void BuildShellModel(const ChromeShellModel& model, const ChromeStyle& st
                                   history, model.hudTick, model.popupPinned, model.mouseX, model.mouseY, style, list);
         } else
             ChromeBuildTrayFlyout({model.rect, model.network, model.networkConnected, model.text, model.telemetry.View(),
-                                   model.popupPinned, model.mouseX, model.mouseY}, style, list);
+                                   model.popupPinned, model.mouseX, model.mouseY,
+                                   ChromeShellBoot::Optional(model.detail), model.text}, style, list);
         break;
     case ChromeShellKind::AppTrayMenu:
         ChromeBuildAppTrayMenu(model.tray, model.rect, model.mouseX, model.mouseY, style, list,

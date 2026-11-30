@@ -585,6 +585,7 @@ DesktopStatsPanel WmDetailedStatsSelected();
 bool WmDiskFlyoutSelected();
 bool WmStatsFlyoutScroll(int32_t mx, int32_t my, int delta120, uint32_t width, uint32_t height);
 bool WmDiskFlyoutScroll(int32_t mx, int32_t my, int delta120, uint32_t width, uint32_t height);
+bool WmBuildFlyoutScroll(int32_t mx, int32_t my, int delta120, uint32_t width, uint32_t height);
 bool WmTrayFlyoutVisible();
 bool WmTrayFlyoutPress(int32_t mx, int32_t my, uint32_t width, uint32_t height);
 void WmTrayFlyoutClose();

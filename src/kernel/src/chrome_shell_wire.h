@@ -7,7 +7,7 @@
 namespace brook {
 
 inline constexpr uint64_t ShellServiceSyscall = BROOK_SYS_CLEARWATER_SHELL;
-inline constexpr uint32_t ShellServiceVersion = 18;
+inline constexpr uint32_t ShellServiceVersion = 19;
 inline constexpr uint32_t ShellCommandLimit = 1536;
 inline constexpr uint32_t ShellTextLimit = 4096;
 // One 24x24 icon per launcher row, plus room for the material gradient.

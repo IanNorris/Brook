@@ -12,6 +12,7 @@
 // Linux /proc layout that busybox ps/top expect.
 
 #include "procfs.h"
+#include "boot_stick.h"
 #include "futex_waitv.h"
 extern "C" uint32_t FutexSnapshotTask(uint32_t pid, brook::FutexTaskSnapshot* out, uint32_t capacity);
 extern "C" uint32_t FutexDescribeSharedMappings(uint16_t pid, uint64_t incarnation, char* buffer, uint32_t capacity);
@@ -2027,10 +2028,44 @@ struct ProcGlobalEntry {
     Vnode* (*gen)();
 };
 
+static Vnode* GenBrookBootPartitions()
+{
+    auto* rows = static_cast<BootStickGptEntry*>(kmalloc(BootStickGptEntryLimit * sizeof(BootStickGptEntry)));
+    if (!rows) return nullptr;
+    char disk[6]{};
+    const int count = BootStickGptEntries(rows, BootStickGptEntryLimit, disk);
+    // Each row fits in 128 bytes, including a 36-character label and GUID,
+    // three decimal fields and delimiters.
+    auto* buf = static_cast<char*>(kmalloc(128 * (BootStickGptEntryLimit + 1)));
+    if (!buf) { kfree(rows); return nullptr; }
+    char* p = buf;
+    if (count < 0) {
+        p = AppendStr(p, "error\t");
+        p = AppendU64(p, uint64_t(-count));
+        *p++ = '\n';
+    } else {
+        p = AppendStr(p, "disk\tentry\ttype_guid\tfirst_lba\tlast_lba\tloader\tgpt_label\n");
+        for (int i = 0; i < count; ++i) {
+            const auto& row = rows[i];
+            p = AppendStr(p, disk); *p++ = '\t';
+            p = AppendU64(p, row.number); *p++ = '\t';
+            p = AppendStr(p, row.type); *p++ = '\t';
+            p = AppendU64(p, row.first); *p++ = '\t';
+            p = AppendU64(p, row.last); *p++ = '\t';
+            *p++ = row.loaderVolume ? '1' : '0'; *p++ = '\t';
+            p = AppendStr(p, row.name); *p++ = '\n';
+        }
+    }
+    *p = 0;
+    kfree(rows);
+    return MakeProcVnode(buf, static_cast<uint32_t>(p - buf));
+}
+
 static ProcGlobalEntry g_globalEntries[] = {
     { "stat",    GenStat },
     { "meminfo", GenMeminfo },
     { "brook_app_snapshot", GenAppSnapshot },
+    { "brook_boot_partitions", GenBrookBootPartitions },
 #ifdef BROOK_NV_GSP
     { "brook_gpu", GenBrookGpu },
 #endif

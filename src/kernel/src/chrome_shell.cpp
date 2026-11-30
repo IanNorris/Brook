@@ -1157,13 +1157,13 @@ DesktopRect ChromeTrayFlyoutPinRect(const ChromeStyle& s, DesktopRect panel)
     return TaskbarPopupPinRect(*s.metrics, panel, Px(s, FlyoutPad), PanelHeaderHeight(s));
 }
 
-int ChromeTrayFlyoutHeight(const ChromeStyle& s, bool network, bool live, unsigned powerRows)
+int ChromeTrayFlyoutHeight(const ChromeStyle& s, bool network, bool live, unsigned powerRows, bool gpu)
 {
     const int row = s.Line(CF::Label), rowGap = Px(s, 5);
-    int h = 2 * Px(s, FlyoutPad) + PanelHeaderHeight(s) + Px(s, FlyoutGap);
-    if (!live) return h + row;
-    if (network) return h + 3 * row + 2 * rowGap;
-    const int rows = 2 + static_cast<int>(powerRows);
+    const int h = 2 * Px(s, FlyoutPad) + PanelHeaderHeight(s) + Px(s, FlyoutGap);
+    if (network) return h + (live ? 3 * row + 2 * rowGap : row);
+    if (!live) return h + (gpu ? 2 * row + rowGap : row);
+    const int rows = 2 + static_cast<int>(powerRows) + (gpu ? 2 : 0);
     return h + s.Line(CF::Hero) + Px(s, FlyoutGap) + Px(s, FlyoutGraph) + Px(s, FlyoutGap) + rows * row + (rows - 1) * rowGap;
 }
 
@@ -1284,29 +1284,37 @@ void ChromeBuildTrayFlyout(const ChromeTrayFlyoutModel& m, const ChromeStyle& s,
         return;
     }
     const bool live = t.thermal && t.latest.pkgC >= 0;
+    const bool gpu = m.gpuTemperature && *m.gpuTemperature;
     const ThermalSample& now = t.pointCount && t.points ? t.points[t.pointCount - 1] : t.latest;
     PanelHeader(dl, s, x, y, headerW, ChromeGlyph::Temperature, "Temperature",
-                live ? ThermalWord(now.pkgC, t.tjmax) : "Unavailable",
+                live ? ThermalWord(now.pkgC, t.tjmax) : gpu ? "RTX 2080" : "Unavailable",
                 live ? ThermalInk(s, now.pkgC, t.tjmax, pal.ok) : pal.mutedText);
     y += PanelHeaderHeight(s) + Px(s, FlyoutGap);
-    if (!live) { dl.Text(CF::Label, x, y, "No temperature sensor reported.", pal.secondaryText, w); return; }
-    char value[24];
-    ThermalText(value, now.pkgC, true);
-    dl.Text(CF::Hero, x, y, value, pal.text, w);
-    if (t.rapl) {
-        char power[24];
-        PowerText(power, now.pkgMw);
-        dl.Text(CF::Body, x + s.TextWidth(value, CF::Hero) + Px(s, 8), y + s.Font(CF::Hero).ascent - s.Font(CF::Body).ascent,
-                power, pal.secondaryText);
+    if (live) {
+        char value[24];
+        ThermalText(value, now.pkgC, true);
+        dl.Text(CF::Hero, x, y, value, pal.text, w);
+        if (t.rapl) {
+            char power[24];
+            PowerText(power, now.pkgMw);
+            dl.Text(CF::Body, x + s.TextWidth(value, CF::Hero) + Px(s, 8), y + s.Font(CF::Hero).ascent - s.Font(CF::Body).ascent,
+                    power, pal.secondaryText);
+        }
+        y += s.Line(CF::Hero) + Px(s, FlyoutGap);
+        ThermalBars(dl, s, GraphBox(dl, s, {x, y, w, Px(s, FlyoutGraph)}), t);
+        y += Px(s, FlyoutGraph) + Px(s, FlyoutGap);
+        y = PanelRow(dl, s, x, y, w, "Sensor", "CPU package");
+        char limit[24];
+        ThermalText(limit, static_cast<int32_t>(t.tjmax ? t.tjmax : 100), true);
+        y = PanelRow(dl, s, x, y, w, "Throttles at", limit);
+        y = PowerRows(dl, s, x, y, w, t.power);
+    } else if (!gpu) {
+        dl.Text(CF::Label, x, y, "No temperature sensor reported.", pal.secondaryText, w);
     }
-    y += s.Line(CF::Hero) + Px(s, FlyoutGap);
-    ThermalBars(dl, s, GraphBox(dl, s, {x, y, w, Px(s, FlyoutGraph)}), t);
-    y += Px(s, FlyoutGraph) + Px(s, FlyoutGap);
-    y = PanelRow(dl, s, x, y, w, "Sensor", "CPU package");
-    char limit[24];
-    ThermalText(limit, static_cast<int32_t>(t.tjmax ? t.tjmax : 100), true);
-    y = PanelRow(dl, s, x, y, w, "Throttles at", limit);
-    PowerRows(dl, s, x, y, w, t.power);
+    if (gpu) {
+        y = PanelRow(dl, s, x, y, w, "GPU temperature", m.gpuTemperature);
+        PanelRow(dl, s, x, y, w, "GPU activity", m.gpuActivity && *m.gpuActivity ? m.gpuActivity : "Unavailable");
+    }
 }
 
 ChromeDiskPopupLayout ChromeDiskPopupLayoutFor(const ChromeStyle& s, DesktopRect anchor, int screenW,
@@ -2113,8 +2121,59 @@ template<class Field> static void BuildInfoFields(const DesktopBuildInfo& info, 
     emit("Uptime", uptime);
 }
 
+template<class Emit> static void BuildNotesRows(const char* notes, unsigned columns, Emit emit)
+{
+    if (!notes || columns < 3) return;
+    bool title = true;
+    while (*notes) {
+        const char* end = notes;
+        while (*end && *end != '\n') ++end;
+        const char* part = notes;
+        notes = *end ? end + 1 : end;
+        while (part < end && *part == ' ') ++part;
+        while (end > part && end[-1] == ' ') --end;
+        if (part == end) continue;
+        if (title) {
+            // Treat a Markdown heading as the title, with plain text accepted.
+            const char* heading = part;
+            while (heading < end && *heading == '#') ++heading;
+            if (heading > part && heading < end && *heading == ' ') part = heading + 1;
+            emit("What's in this build", CF::Small);
+        } else if (end - part >= 2 && part[1] == ' ' &&
+                   (*part == '-' || *part == '+' || *part == '*')) {
+            part += 2;
+        }
+        bool first = true;
+        while (part < end) {
+            while (part < end && *part == ' ') ++part;
+            if (part == end) break;
+            char row[BuildIdCapacity];
+            unsigned used = 0, word = 0;
+            const char* afterWord = nullptr;
+            const unsigned limit = columns < sizeof(row) ? columns : sizeof(row) - 1;
+            if (!title) { row[used++] = first ? '-' : ' '; row[used++] = ' '; }
+            while (part < end && used < limit) {
+                const auto ch = static_cast<unsigned char>(*part++);
+                if (ch == ' ') { word = used; afterWord = part; }
+                row[used++] = ch >= 32 && ch <= 126 ? char(ch) : '?';
+                // The chrome font has a small fixed glyph set. Replace one
+                // unsupported UTF-8 code point with one glyph.
+                if (ch >= 0xc0)
+                    while (part < end && (static_cast<unsigned char>(*part) & 0xc0) == 0x80) ++part;
+            }
+            if (part < end && *part != ' ' && afterWord) { used = word; part = afterWord; }
+            while (used && row[used - 1] == ' ') --used;
+            row[used] = 0;
+            emit(row, CF::Mono);
+            first = false;
+        }
+        title = false;
+    }
+}
+
 ChromeBuildPopupLayout ChromeBuildPopupLayoutFor(const ChromeStyle& s, DesktopRect anchor, int screenW,
-                                                 int taskbarY, const DesktopBuildInfo& info, bool keepPinReachable)
+                                                 int taskbarY, const DesktopBuildInfo& info, bool keepPinReachable,
+                                                 const char* notes)
 {
     ChromeBuildPopupLayout out{};
     const int pad = Px(s, FlyoutPad), margin = Px(s, 8), footer = Px(s, 28);
@@ -2133,7 +2192,13 @@ ChromeBuildPopupLayout ChromeBuildPopupLayoutFor(const ChromeStyle& s, DesktopRe
         while (value[count]) ++count;
         out.totalRows += 1 + (count + out.columns - 1) / out.columns;
     });
-    const bool paged = available < int(out.totalRows) * out.rowHeight;
+    const auto metadataRows = out.totalRows;
+    BuildNotesRows(notes, out.columns, [&](const char*, CF) { ++out.totalRows; });
+    const bool hasNotes = out.totalRows != metadataRows;
+    // Keep a note page below the shell's fixed text budget on tall outputs.
+    constexpr unsigned kMaxNotesPageRows = 24;
+    const bool paged = available < int(out.totalRows) * out.rowHeight ||
+                       (hasNotes && out.totalRows > kMaxNotesPageRows);
     const int fit = (available - (paged ? footer : 0)) / out.rowHeight;
     if (fit < 1) {
         if (keepPinReachable && available >= 0) {
@@ -2143,6 +2208,7 @@ ChromeBuildPopupLayout ChromeBuildPopupLayoutFor(const ChromeStyle& s, DesktopRe
         return out;
     }
     out.pageRows = unsigned(fit) < out.totalRows ? unsigned(fit) : out.totalRows;
+    if (hasNotes && out.pageRows > kMaxNotesPageRows) out.pageRows = kMaxNotesPageRows;
     const int h = header + int(out.pageRows) * out.rowHeight + (paged ? footer : 0);
     out.panel = TaskbarTooltipBox(anchor, w, h, taskbarY, margin, screenW, margin);
     const auto& p = out.panel;
@@ -2157,7 +2223,8 @@ ChromeBuildPopupLayout ChromeBuildPopupLayoutFor(const ChromeStyle& s, DesktopRe
 }
 
 void ChromeBuildBuildPopup(const ChromeBuildPopupLayout& l, const DesktopBuildInfo& info, uint32_t first,
-                           bool pinned, int32_t mx, int32_t my, const ChromeStyle& s, ChromeDisplayList& dl)
+                           bool pinned, int32_t mx, int32_t my, const ChromeStyle& s, ChromeDisplayList& dl,
+                           const char* notes)
 {
     if (l.panel.w <= 0) return;
     const int pad = Px(s, FlyoutPad), x = l.panel.x + pad;
@@ -2174,6 +2241,9 @@ void ChromeBuildBuildPopup(const ChromeBuildPopupLayout& l, const DesktopBuildIn
         const int y = l.body.y + int(at - first) * l.rowHeight;
         ChromeElidedText(dl, s, font, x, y, text, color, l.body.w);
     };
+    BuildNotesRows(notes, l.columns, [&](const char* text, CF font) {
+        line(text, font, font == CF::Small ? p.mutedText : p.text);
+    });
     BuildInfoFields(info, [&](const char* label, const char* value) {
         line(label, CF::Small, p.mutedText);
         while (*value) {

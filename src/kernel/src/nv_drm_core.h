@@ -19,6 +19,8 @@ namespace brook::nvdrm {
 
 constexpr int64_t kEINVAL = -22, kENOENT = -2, kENOMEM = -12, kEFAULT = -14, kENOTTY = -25, kETIME = -62,
                   kEBUSY = -16, kENOSPC = -28, kEEXIST = -17;
+constexpr uint64_t kVasLimit = 1ull << 40;
+constexpr uint64_t kKernelVaBase = 1ull << 39;
 
 // DRM ioctl number layout: dir 31:30, size 29:16, type 15:8 ('d'), nr 7:0.
 constexpr uint32_t IocNr(uint64_t cmd) { return uint32_t(cmd & 0xff); }
@@ -497,7 +499,8 @@ inline int64_t VmInit(File& f, const UserAccess& u, uint64_t arg) {
     NvVmInit v{};
     if (!u.read(u.ctx, &v, arg, sizeof(v))) return kEFAULT;
     if (f.vm_init) return kEBUSY;
-    if (!v.kernel_managed_size || (v.kernel_managed_addr & (kPage - 1)) || v.kernel_managed_addr + v.kernel_managed_size > (1ull << 40))
+    if (!v.kernel_managed_size || ((v.kernel_managed_addr | v.kernel_managed_size) & (kPage - 1)) ||
+        v.kernel_managed_addr > kKernelVaBase || v.kernel_managed_size > kVasLimit - v.kernel_managed_addr)
         return kEINVAL;
     if (f.be && !f.be->vas_create(f.be->ctx, v.kernel_managed_addr, v.kernel_managed_size, &f.vas)) return kENOMEM;
     f.vm_init = true; f.vm_kernel_addr = v.kernel_managed_addr; f.vm_kernel_size = v.kernel_managed_size;
@@ -785,8 +788,11 @@ inline int64_t CpuPrepIoctl(File& f, const UserAccess& u, uint64_t arg) {
 // User range [0, kernel_managed_addr); mappings are 4 KiB aligned. MAP needs free VA or a
 // sparse region; UNMAP splits mappings it partly covers. A memory-backed unmap inside a sparse
 // region leaves the hole sparse; UNMAP|SPARSE removes a sparse region.
+inline bool ClientVaRange(uint64_t va, uint64_t range) {
+    return range && !((va | range) & (kPage - 1)) && va < kKernelVaBase && range <= kKernelVaBase - va;
+}
 inline bool VaValid(const File& f, uint64_t va, uint64_t range) {
-    return range && !((va | range) & (kPage - 1)) && va + range > va && va + range <= f.vm_kernel_addr;
+    return ClientVaRange(va, range) && va + range <= f.vm_kernel_addr;
 }
 // The list is sorted by va; memory-backed mappings may lie inside sparse regions (overlap).
 inline bool Overlaps(const Mapping& m, uint64_t va, uint64_t end) { return m.va < end && m.va + m.range > va; }

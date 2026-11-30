@@ -3649,6 +3649,7 @@ static void CompositorInputWM()
                     WmLauncherScroll(LauncherScroll120(ev),sv.w,sv.h);
                 else if(kind==DesktopPointerEvent::Scroll &&
                         !WmDiskFlyoutScroll(sx,sy,LauncherScroll120(ev),sv.w,sv.h) &&
+                        !WmBuildFlyoutScroll(sx,sy,LauncherScroll120(ev),sv.w,sv.h) &&
                         !WmStatsFlyoutScroll(sx,sy,LauncherScroll120(ev),sv.w,sv.h) &&
                         (ev.scanCode || ev.ascii))
                     WmVolumeScroll(sx,sy,static_cast<int8_t>(ev.scanCode),sv.w,sv.h);

@@ -271,11 +271,14 @@ struct ChromeTrayFlyoutModel {
     ChromeTelemetryModel telemetry;
     bool pinned = false;
     int32_t mouseX = -1, mouseY = -1;
+    const char* gpuTemperature = nullptr;
+    const char* gpuActivity = nullptr;
 };
 DesktopRect ChromeTrayFlyoutPinRect(const ChromeStyle&, DesktopRect);
 // live: the network is connected, or a package temperature is available.
 // powerRows: ChromePowerRows() of the Temperature flyout's power model.
-int ChromeTrayFlyoutHeight(const ChromeStyle& style, bool network, bool live, unsigned powerRows = 0);
+int ChromeTrayFlyoutHeight(const ChromeStyle& style, bool network, bool live, unsigned powerRows = 0,
+                         bool gpu = false);
 void ChromeBuildTrayFlyout(const ChromeTrayFlyoutModel&, const ChromeStyle&, ChromeDisplayList&);
 
 struct ChromeDiskPopupLayout {
@@ -320,9 +323,11 @@ struct ChromeBuildPopupLayout {
     int rowHeight;
 };
 ChromeBuildPopupLayout ChromeBuildPopupLayoutFor(const ChromeStyle&, DesktopRect anchor, int screenW,
-                                                 int taskbarY, const DesktopBuildInfo&, bool keepPinReachable = false);
+                                                 int taskbarY, const DesktopBuildInfo&, bool keepPinReachable = false,
+                                                 const char* notes = nullptr);
 void ChromeBuildBuildPopup(const ChromeBuildPopupLayout&, const DesktopBuildInfo&, uint32_t first,
-                           bool pinned, int32_t mouseX, int32_t mouseY, const ChromeStyle&, ChromeDisplayList&);
+                           bool pinned, int32_t mouseX, int32_t mouseY, const ChromeStyle&, ChromeDisplayList&,
+                           const char* notes = nullptr);
 
 struct ChromePerformanceHudModel {
     DesktopRect rect;

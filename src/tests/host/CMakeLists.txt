@@ -93,6 +93,7 @@ add_test(NAME test_analyze_gpu_wait_profile COMMAND python3 "${BROOK_ROOT}/scrip
 add_test(NAME test_kernel_capabilities COMMAND python3 "${BROOK_ROOT}/scripts/test_kernel_capabilities.py")
 add_test(NAME test_selected_qemu COMMAND python3 "${BROOK_ROOT}/scripts/test_selected_qemu.py")
 add_test(NAME test_vmware_network COMMAND python3 "${BROOK_ROOT}/scripts/test_vmware_network.py")
+add_test(NAME test_rtx_release_notes COMMAND python3 "${BROOK_ROOT}/scripts/test_rtx_release_notes.py")
 add_test(NAME test_stage_selected_launchers
     COMMAND python3 "${BROOK_ROOT}/tools/nix-install/test_stage_selected_launchers.py")
 add_test(NAME test_stage_usb_nar
@@ -1383,6 +1384,8 @@ add_host_test(test_rtx_stick_update
     "${BROOK_ROOT}/src/third_party/monocypher/monocypher.c"
     "${BROOK_ROOT}/src/third_party/monocypher/monocypher-ed25519.c")
 target_include_directories(test_rtx_stick_update PRIVATE "${BROOK_ROOT}/src/third_party/monocypher")
+add_host_test(test_rtx_stick_browse)
+target_compile_options(test_rtx_stick_browse PRIVATE "-iquote${BROOK_ROOT}/src/kernel/src")
 
 # Debug-channel inject verbs: button / relative-motion argument parsing (net.cpp).
 add_host_test(test_inject_parse)
