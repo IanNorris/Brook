@@ -2724,7 +2724,7 @@ namespace {
 namespace nvd {
 constexpr uint32_t kMaxVas = 16, kMaxChans = 32, kChidFirst = 8, kChidCount = 56;
 constexpr uint32_t kClientBase = 0xc1d20000;            // + vas * 0x400
-constexpr uint64_t kCtxVa = 0x0000008000000000ull;      // kernel-managed (NVK keeps [1<<39, 1<<40) for us)
+constexpr uint64_t kCtxVa = nvdrm::kKernelVaBase;
 constexpr uint64_t kRingVa = 0x0000009000000000ull;     // per channel: gpfifo, kernel push, semaphore
 struct Vas {
     bool used = false;
@@ -3494,7 +3494,7 @@ bool NvdVasDestroy(void*, uint32_t vas) {
     return closed;
 }
 bool NvdVasMap(void*, uint32_t vas, uint64_t va, nvdrm::Aper aper, uint64_t backing, uint64_t off, uint64_t bytes, uint8_t kind) {
-    if (vas >= nvd::kMaxVas || !nvd::g_vas[vas].used) return false;
+    if (vas >= nvd::kMaxVas || !nvd::g_vas[vas].used || !nvdrm::ClientVaRange(va, bytes)) return false;
     const bool sys = aper == nvdrm::Aper::Sys;
     const uint64_t pa = sys ? reinterpret_cast<const NvDrmSysPages*>(backing)->phys + off : backing + off;
     // The r570 TU102 kind table defines uncompressed kinds 0..6.
@@ -3518,7 +3518,7 @@ bool NvdVasMap(void*, uint32_t vas, uint64_t va, nvdrm::Aper aper, uint64_t back
     });
 }
 bool NvdVasUnmap(void*, uint32_t vas, uint64_t va, uint64_t bytes, bool sparse) {
-    if (vas >= nvd::kMaxVas || !nvd::g_vas[vas].used) return false;
+    if (vas >= nvd::kMaxVas || !nvd::g_vas[vas].used || !nvdrm::ClientVaRange(va, bytes)) return false;
     return NvdWithRm("VM_BIND unmap", [&](auto& x, auto&, const ChipOps&) {
         nvd::Own own(1 + vas, 1 + vas);
         auto& v = nvd::g_vas[vas];
@@ -3576,7 +3576,7 @@ bool NvdChanCreate(void*, uint32_t vas, uint32_t engine, uint32_t* out) {
     nvd::Vas& v = nvd::g_vas[vas];
     ch.va = nvd::kRingVa + uint64_t(i) * 0x10000;
     GrScope& s = ch.s;
-    s.base = v.s.base; s.chid = chid; s.external = true; s.priv = g_grChanMode != 2; s.h_vas = v.s.h_vas;   // unprivileged channels hung their first RM_FREE (gsp16d/e)
+    s.base = v.s.base; s.chid = chid; s.external = true; s.h_vas = v.s.h_vas;
     s.h_chan = v.s.base + 0x100 + i * 0x10; s.gpfifo_va = ch.va; s.va_next = nvd::kCtxVa + (uint64_t(i) << 32);
     bool safe_to_reuse = true;
     const bool ok = NvdWithRm("CHANNEL_ALLOC", [&](auto& x, auto& vio, const ChipOps& c) {
@@ -3600,7 +3600,7 @@ bool NvdChanCreate(void*, uint32_t vas, uint32_t engine, uint32_t* out) {
                     chid, priority.stage, priority.status, priority.rpc, uint32_t(priority.q),
                     good ? "stock channel" : "channel setup failed");
         good = good && x.Promote(s, g_gr.bufs, false, &entries);
-        KPrintf("nv-drm: chid %u %s, PROMOTE_CTX %u entries (chanmode %u)\n", chid, s.priv ? "admin" : "user", entries, g_grChanMode);
+        KPrintf("nv-drm: chid %u user, restricted PROMOTE_CTX %u entries\n", chid, entries);
         v.s.lpt_page = s.lpt_page; v.s.lpt_off = s.lpt_off; v.s.lpt_aper = s.lpt_aper;
         // NVK allocates TURING_DMA_COPY_A on its GR channel (nouveau_ws_3d_context_init, ENGINE_COPY)
         // and uses it for fills/copies: the GR runlist's copy engine (GRCE), as nouveau's
@@ -3778,7 +3778,7 @@ const nvdrm::Backend g_nvdBackend{nullptr, NvdVramAlloc, NvdVramFree, NvdSysAllo
 // submitted through NvdChanSubmit on the last channel, then on the first. Pixels read via PRAMIN.
 void GrVas2(uint32_t nchan, bool priv = false) {
     namespace h = rm570::host;
-    Out o; o.raw("{\"nv_gsp\":\"gr clear vas2\""); o.kd("channels", nchan); o.kb("priv_reg", priv); o.kd("chanmode", g_grChanMode);
+    Out o; o.raw("{\"nv_gsp\":\"gr clear vas2\""); o.kd("channels", nchan); o.kb("priv_reg", priv); o.kd("chanmode", 2);
     const ChipOps* c = ChipForBoot0(g_bus.rd32(0));
     if (!c || !g_rmRunning || !g_gr.up) { o.ks("refused", "needs GSP-RM and gr golden this boot"); o.send(); return; }
     uint32_t vas = 0, ch[2] = {~0u, ~0u}, made = 0; uint64_t rt = 0, push = 0;
@@ -4022,9 +4022,9 @@ bool NvGspHandle(const char* command) {
     else if (!strcmp(verb, "gr clear vas2 1")) GrVas2(1);
     else if (!strcmp(verb, "gr clear vas2 priv")) GrVas2(1, true);
     else if (!strncmp(verb, "gr chanmode ", 12) && verb[12] >= '0' && verb[12] <= '2' && !verb[13]) {
-        g_grChanMode = uint32_t(verb[12] - '0');
-        Out o; o.raw("{\"nv_gsp\":\"gr chanmode\""); o.kd("mode", g_grChanMode);
-        o.ks("meaning", g_grChanMode == 0 ? "admin, no unrestricted map" : g_grChanMode == 1 ? "admin + unrestricted map" : "user"); o.send();
+        Out o; o.raw("{\"nv_gsp\":\"gr chanmode\""); o.kd("mode", 2);
+        if (verb[12] != '2') o.ks("refused", "render channels require USER privilege");
+        o.ks("meaning", "user with restricted map"); o.send();
     }
     else if (!strncmp(verb, "nocat ", 6)) { uint32_t k = 0; for (const char* q = verb + 6; *q >= '0' && *q <= '9'; ++q) k = k * 10 + uint32_t(*q - '0'); NocatVerb(k); }
     else if (!strcmp(verb, "perf status")) PerfVerb(0);
