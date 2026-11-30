@@ -19,6 +19,7 @@
 #include <string>
 #include <vector>
 #include "nv_gsp/nv_gsp_rm.h"
+#include "nv_gsp/nv_gsp_completion_irq.h"
 #include "nv_gsp/nak_m4_kernel.h"
 #include "nv_gsp/nv_gsp_bar1.h"
 #include "nv_gsp/nv_gsp_m2.h"
@@ -433,7 +434,28 @@ static void CheckPayloads(const fake_gpu::FakeRm& rm) {
     assert(rm.registry == reg && reg.size() == 0x75);
 }
 
+static void TestGrCompletionRoute() {
+    using namespace brook::nvgsp;
+    RmInterruptTable table{};
+    assert(FindGrCompletionRoute(table).error);
+    table.count = 129;
+    assert(FindGrCompletionRoute(table).error);
+    table.count = 2;
+    table.entries[0] = {82, 0, 0, 34, 67}; // OFA1 in RM 570, GR0 in RM 535
+    table.entries[1] = {84, 0, 0, 43, 255};
+    const auto route = FindGrCompletionRoute(table);
+    assert(!route.error && route.vector == 255);
+    table.entries[1].nonstall = ~uint32_t(0);
+    assert(FindGrCompletionRoute(table).error);
+    table.entries[1].nonstall = 34;
+    assert(FindGrCompletionRoute(table).error);
+    table.entries[1].nonstall = 67;
+    table.entries[0].engineIdx = kRm570McGr0;
+    assert(FindGrCompletionRoute(table).error);
+}
+
 int main(int argc, char** argv) {
+    TestGrCompletionRoute();
     TestGlassPriorityGroup();
     const char* record = nullptr;
     uint32_t record_vga = 0x1;
