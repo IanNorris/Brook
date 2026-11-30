@@ -56,6 +56,7 @@ static void TestGlassPriorityGroup()
                 const auto* args = static_cast<rm::NV_CHANNEL_ALLOC_PARAMS*>(p);
                 assert(cls == rm::TURING_CHANNEL_GPFIFO_A && handle == channel && size == sizeof(*args));
                 assert(args->hVASpace == (parent == group ? 0 : vas) && args->gpFifoOffset == 0x2000);
+                assert(!(args->flags & rm::NVOS04_PRIVILEGED_CHANNEL_TRUE) && !(args->internalFlags & 3u));
             }
             calls.push_back({parent, cls, handle, size});
             return true;
@@ -94,6 +95,10 @@ static void TestGlassPriorityGroup()
         Api api; GrScope s;
         assert(run(api, s, nullptr) && s.nlive == 1 && api.calls.size() == 1);
         assert(api.calls[0].target == device && s.h_priority_group == 0);
+        assert(s.userspace && !s.Admin());
+        assert(GrAllowsContextBuffer(s, rm::gr::BUF_PRIV_ACCESS_MAP));
+        assert(!GrAllowsContextBuffer(s, rm::gr::BUF_UNRESTRICTED_PRIV_ACCESS_MAP));
+        assert(GrAllowsContextBuffer(GrScope{}, rm::gr::BUF_UNRESTRICTED_PRIV_ACCESS_MAP));
     }
     {
         Api api; GrScope s; GrPriorityReply reply;
@@ -326,6 +331,39 @@ struct Rig {
         GrResult g = RunGrGolden(gpu, kChipTu104, vram, api, last.si, 0x110000000ull, 0x120000000ull, sysalloc, st);
         vram.Restore();
         return g;
+    }
+    void GrRestrictedChannel(GrState& st) {
+        GrApiW wait{this};
+        GspDoorbell<fake_gpu::FakeGpu, NoSync> bell{gpu, kChipTu104, sync};
+        static uint8_t scratch[kRmApiBuf];
+        GrApi api(ch.get(), rx.data(), uint32_t(rx.size()), wait, bell, scratch);
+        Pramin<fake_gpu::FakeGpu> vram(gpu, kChipTu104);
+        GrResult result{};
+        GrCtx<fake_gpu::FakeGpu, GrApi, decltype(vram)> ctx{gpu, api, vram, kChipTu104, st.arena, result};
+        GrScope scope{};
+        scope.base = grh::kUser;
+        scope.chid = kGrUserChid;
+        scope.external = true;
+        scope.h_chan = scope.base + grh::kChannel;
+        scope.h_vas = scope.base + grh::kVaspace;
+        scope.gpfifo_va = kGrVaGp;
+        assert(ctx.OpenVas(scope));
+        DmaRegion fifo;
+        assert(arena(0x1000, &fifo));
+        assert(ctx.builder(scope, [&](auto& tables) {
+            return tables.Map(scope.gpfifo_va, fifo.bus, 0x1000, 12, Aperture::SysCoh, 0, true);
+        }));
+        assert(ctx.ChannelInVas(scope, {}, st.mthdbuf_size) && scope.userspace && !scope.Admin());
+        unsigned before = rm.promotes;
+        uint32_t entries = 0;
+        auto missing = st.bufs;
+        for (uint32_t i = 0; i < missing.n; ++i)
+            if (missing.b[i].id == rm570::gr::BUF_PRIV_ACCESS_MAP) missing.b[i].vram = 0;
+        assert(!ctx.Promote(scope, missing, false, &entries) && rm.promotes == before);
+        assert(!ctx.Promote(scope, st.bufs, true, &entries) && rm.promotes == before);
+        assert(ctx.Promote(scope, st.bufs, false, &entries) && entries == 8 && rm.promotes == before + 1);
+        assert(ctx.CloseChecked(scope));
+        vram.Restore();
     }
     GrResult GrClear(GrState& st, GrClearPlan& pl, GrClearResult& cr) {
         GrApiW wait{this};
@@ -789,6 +827,7 @@ int main(int argc, char** argv) {
         if (!g.ok()) std::fprintf(stderr, "GR: %s at %s (rm %x) fake: %s / %s\n", g.status, g.stage, g.rm_status, r.rm.gr_error.c_str(), r.rm.error.c_str());
         assert(g.ok() && g.golden_ok && g.scrubber_ok && st.up);
         assert(g.golden_entries == 9 && g.scrubber_entries == 8 && r.rm.golden_built && r.rm.scrub_war && r.rm.threed_allocs == 2);
+        r.GrRestrictedChannel(st);
         assert(r.rm.objs.size() == 6);                                 // the scrubber scope stays; the golden one is gone
         assert(st.bufs.b[1].id == rm570::gr::BUF_PAGEPOOL && st.bufs.b[1].vram && !st.bufs.b[2].vram && g.vram_used > 0x700000);   // globals kept
         // ---- step 3: a user GR channel clears a pitch-linear target (small: the fake writes pixel by pixel)

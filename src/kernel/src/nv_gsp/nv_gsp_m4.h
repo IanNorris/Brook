@@ -74,12 +74,6 @@ inline void GrBuildBufs(const rm570::gr::GET_CONTEXT_BUFFERS_INFO_PARAMS& p, GrB
 // `gr mthdbuf sys` restores the nouveau-style sysmem buffer. Formerly: put the method buffer in VRAM instead of
 // sysmem (nouveau uses sysmem; this only tests whether a sysmem DMA is the faulting one).
 inline bool g_grMthdbufVram = true;
-// renderD130 GR channel privilege (27 Nov, NVK Xid 44 A/B): 0 = ADMIN channel, UNRESTRICTED_PRIV_ACCESS_MAP
-// left out of the non-golden PROMOTE_CTX (as before); 1 = ADMIN + the golden UNRESTRICTED map promoted
-// into the channel; 2 = USER channel (nouveau's user channels, nouveau_abi16 priv=false).
-// Default 1: an ADMIN channel without the unrestricted map MMU-faults (RC Xid 44) on FECS's
-// SET_FALCON04 priv-reg method, which NVK's init push uses (gsp17j A/B on hardware, 27 Nov).
-inline uint32_t g_grChanMode = 1;
 // A/B (26 Nov): skip the TU10x scrubber channel (BUG4208224 WAR) after golden, as CPU-RM does with
 // RmForceGrScrubberChannel=0. Live: /etc/nv-gsp-no-scrubber.
 inline bool g_grSkipScrubber = false;
@@ -88,6 +82,7 @@ inline bool g_grSkipScrubber = false;
 struct GrScope {
     uint32_t base = 0, chid = 0;
     bool external = false, priv = true;
+    bool userspace = false; // can execute a push supplied by renderD130
     uint32_t h_vas = 0, h_chan = 0, h_3d = 0;   // RM handles (scrubber uses RM's fixed ones)
     uint32_t h_priority_group = 0;
     bool priority_cleanup_failed = false;
@@ -101,7 +96,13 @@ struct GrScope {
     uint32_t promoted = 0, pt_pages = 0;
     uint64_t gpfifo_va = 0;   // 0: the channel never submits (golden, scrubber)
     uint32_t token = 0;
+
+    bool Admin() const { return priv && !userspace; }
 };
+
+inline bool GrAllowsContextBuffer(const GrScope& s, uint16_t id) {
+    return id != rm570::gr::BUF_UNRESTRICTED_PRIV_ACCESS_MAP || s.Admin();
+}
 
 inline constexpr uint64_t kGlassTimesliceUs = 2000;
 struct GrPriorityReply {
@@ -231,7 +232,7 @@ struct GrCtx {
         static rm::NV_CHANNEL_ALLOC_PARAMS a;
         __builtin_memset(&a, 0, sizeof(a));
         a.gpFifoOffset = s.gpfifo_va; a.gpFifoEntries = 0x1000 / 8;    // golden/scrubber: 0, they never submit (nouveau)
-        a.flags = (s.priv ? rm::NVOS04_PRIVILEGED_CHANNEL_TRUE : 0) | ((s.chid % 8) << rm::NVOS04_USERD_INDEX_VALUE_SHIFT) |
+        a.flags = (s.Admin() ? rm::NVOS04_PRIVILEGED_CHANNEL_TRUE : 0) | ((s.chid % 8) << rm::NVOS04_USERD_INDEX_VALUE_SHIFT) |
                   ((s.chid / 8) << rm::NVOS04_USERD_INDEX_PAGE_VALUE_SHIFT) | rm::NVOS04_USERD_INDEX_PAGE_FIXED_TRUE;
         a.hVASpace = s.h_vas;
         a.engineType = rm::gr::RM_ENGINE_TYPE_GR0;
@@ -246,7 +247,7 @@ struct GrCtx {
         } else {
             a.mthdbufMem = {mthdbuf.bus, mthdbuf_size, rm::ADDR_SYSMEM, 0};
         }
-        a.internalFlags = (s.priv ? rm::KERNELCHANNEL_PRIVILEGE_ADMIN : 0) | (rm::KERNELCHANNEL_ERROR_NOTIFIER_NONE << 2) |
+        a.internalFlags = (s.Admin() ? rm::KERNELCHANNEL_PRIVILEGE_ADMIN : 0) | (rm::KERNELCHANNEL_ERROR_NOTIFIER_NONE << 2) |
                           (rm::KERNELCHANNEL_ERROR_NOTIFIER_NONE << 4);
         return alloc(s, s.base + grh::kDevice, s.h_chan, rm::TURING_CHANNEL_GPFIFO_A, &a, sizeof(a), "RM_ALLOC GR channel");
     }
@@ -319,16 +320,17 @@ struct GrCtx {
         return true;
     }
 
-    // A GR0 channel in an existing VAS (s.base/h_vas/root from the VAS scope; s.h_chan, s.chid,
-    // s.gpfifo_va set by the caller). Objects allocated here are freed by Close(s).
+    // A render-node GR0 channel in an existing VAS. Both the grouped path
+    // and its stock-channel fallback must use the same USER allocation.
     bool ChannelInVas(GrScope& s, const M2Sys& mthdbuf, uint32_t mthdbuf_size, GrPriorityReply* priority = nullptr) {
         namespace rm = rm570;
+        s.userspace = true;
         if (!arena.alloc(0x1000, 0x1000, &s.inst) || !arena.alloc(0x1000, 0x1000, &s.userd)) return fail("VRAM arena");
         zero(s.inst, 0x1000); zero(s.userd, 0x1000);
         static rm::NV_CHANNEL_ALLOC_PARAMS a;
         __builtin_memset(&a, 0, sizeof(a));
         a.gpFifoOffset = s.gpfifo_va; a.gpFifoEntries = 0x1000 / 8;
-        a.flags = (s.priv ? rm::NVOS04_PRIVILEGED_CHANNEL_TRUE : 0) | ((s.chid % 8) << rm::NVOS04_USERD_INDEX_VALUE_SHIFT) |
+        a.flags = ((s.chid % 8) << rm::NVOS04_USERD_INDEX_VALUE_SHIFT) |
                   ((s.chid / 8) << rm::NVOS04_USERD_INDEX_PAGE_VALUE_SHIFT) | rm::NVOS04_USERD_INDEX_PAGE_FIXED_TRUE;
         a.hVASpace = s.h_vas;
         a.engineType = rm::gr::RM_ENGINE_TYPE_GR0;
@@ -343,7 +345,7 @@ struct GrCtx {
         } else {
             a.mthdbufMem = {mthdbuf.bus, mthdbuf_size, rm::ADDR_SYSMEM, 0};
         }
-        a.internalFlags = (s.priv ? rm::KERNELCHANNEL_PRIVILEGE_ADMIN : 0) | (rm::KERNELCHANNEL_ERROR_NOTIFIER_NONE << 2) |
+        a.internalFlags = (rm::KERNELCHANNEL_ERROR_NOTIFIER_NONE << 2) |
                           (rm::KERNELCHANNEL_ERROR_NOTIFIER_NONE << 4);
         if (priority) {
             if (PriorityChannel(s, a, *priority)) return true;
@@ -364,11 +366,21 @@ struct GrCtx {
     // PROMOTE_CTX (nouveau r535_gr_promote_ctx). golden: allocate every buffer (globals kept in bufs).
     bool Promote(GrScope& s, GrBufs& bufs, bool golden, uint32_t* entries) {
         namespace g = rm570::gr;
+        if (s.userspace) {
+            bool restricted = false;
+            for (uint32_t i = 0; i < bufs.n; ++i) {
+                const auto& b = bufs.b[i];
+                if (b.id == g::BUF_PRIV_ACCESS_MAP)
+                    restricted = b.global && b.ro && b.size && b.vram;
+            }
+            if (golden || !restricted) return fail("restricted context map missing");
+        }
         static g::PROMOTE_CTX_PARAMS p;
         __builtin_memset(&p, 0, sizeof(p));
         p.engineType = 1; p.hChanClient = s.base; p.hObject = s.h_chan;
         for (uint32_t i = 0; i < bufs.n; ++i) {
             GrBuf& b = bufs.b[i];
+            if (!GrAllowsContextBuffer(s, b.id)) continue;
             const bool alloc_now = golden || !b.global;
             g::PROMOTE_CTX_BUFFER_ENTRY& e = p.promoteEntry[p.entryCount];
             e.bufferId = b.id; e.bInitialize = b.init && alloc_now;
@@ -380,7 +392,6 @@ struct GrCtx {
                 if (golden && b.global) b.vram = mem;
                 if (b.id == g::BUF_PRIV_ACCESS_MAP) e.bNonmapped = 1;
             } else {
-                if (b.id == g::BUF_UNRESTRICTED_PRIV_ACCESS_MAP && !(g_grChanMode == 1 && s.priv)) continue;
                 mem = b.vram;
             }
             s.buf_vram[i] = mem;

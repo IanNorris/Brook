@@ -169,7 +169,7 @@ static void TestInvalidateRetirement(DeviceInfo dev) {
         File& file = f[test];
         g_fake.vram.Init(0x140010000ull, 0x141000000ull);
         file.Init(&dev, &kFakeBe);
-        NvVmInit init{0xff00000000ull, (1ull << 40) - 0xff00000000ull};
+        NvVmInit init{kKernelVaBase, kVasLimit - kKernelVaBase};
         assert(NvIo(file, NV_VM_INIT, &init, sizeof(init)) == 0);
         const uint32_t handle = NewBo(file, 2 << 20, GEM_DOMAIN_VRAM, 6);
         assert(handle && (FindBo(file, handle)->backing & ((2 << 20) - 1)) == 0);
@@ -346,7 +346,7 @@ static void TestConcurrentVmIsolation(DeviceInfo dev) {
     uint64_t backing[2]{};
     const auto open = [&](File& f) {
         f.Init(&dev, &be);
-        NvVmInit init{0xff00000000ull, (1ull << 40) - 0xff00000000ull};
+        NvVmInit init{kKernelVaBase, kVasLimit - kKernelVaBase};
         assert(NvIo(f, NV_VM_INIT, &init, sizeof(init)) == 0);
         const uint32_t handle = NewBo(f, 2 * Huge, GEM_DOMAIN_VRAM);
         assert(handle && !(FindBo(f, handle)->backing & (Huge - 1)));
@@ -448,7 +448,7 @@ static void TestMemory(const DeviceInfo& dev) {
     GemNew none{}; none.info.size = 4096; none.info.domain = GEM_DOMAIN_VRAM;
     assert(NvIo(f, NV_GEM_NEW, &none, sizeof(none)) == 0);   // GEM works before VM_INIT
     { GemClose c{none.info.handle, 0}; assert(Io(f, NR_GEM_CLOSE, c) == 0 && g_fake.vram_used() == 0); }
-    NvVmInit vm{0xff00000000ull, (1ull << 40) - 0xff00000000ull}; assert(NvIo(f, NV_VM_INIT, &vm, sizeof(vm)) == 0 && f.vas == 1);
+    NvVmInit vm{kKernelVaBase, kVasLimit - kKernelVaBase}; assert(NvIo(f, NV_VM_INIT, &vm, sizeof(vm)) == 0 && f.vas == 1);
     // GEM: VRAM with a kind; GART; VRAM|GART falls back to GART when VRAM is full
     GemNew a{}; const uint32_t ha = NewBo(f, (1 << 20) + 5, GEM_DOMAIN_VRAM | GEM_DOMAIN_MAPPABLE, 0x06, &a);
     assert(ha && a.info.domain == (GEM_DOMAIN_VRAM | GEM_DOMAIN_MAPPABLE) && a.info.size == (1 << 20) + 4096 && a.info.map_handle);
@@ -502,7 +502,7 @@ static void TestMemory(const DeviceInfo& dev) {
         assert(Bind(f, {bad}) == kEINVAL);
     }
     assert(Bind(f, {Map(ha, 0x400000, 4096, (1 << 20) + 4096)}) == kEINVAL);     // past the BO
-    assert(Bind(f, {Map(ha, 0xff00000000ull - 4096, 8192)}) == kEINVAL);         // into the kernel-managed range
+    assert(Bind(f, {Map(ha, kKernelVaBase - 4096, 8192)}) == kEINVAL);         // into the kernel-managed range
     assert(Bind(f, {Map(ha, 0x400001, 4096)}) == kEINVAL);
     // GEM_CLOSE while mapped keeps the memory; unmapping frees it
     const uint64_t used = g_fake.vram_used();
@@ -560,7 +560,7 @@ static void TestTopologyDrain(DeviceInfo dev) {
     dev.tu102_page_experiment = true;
     static File f;
     f.Init(&dev, &kFakeBe);
-    NvVmInit init{0xff00000000ull, (1ull << 40) - 0xff00000000ull};
+    NvVmInit init{kKernelVaBase, kVasLimit - kKernelVaBase};
     assert(NvIo(f, NV_VM_INIT, &init, sizeof(init)) == 0);
     const uint32_t handle = NewBo(f, 3 * kPage, GEM_DOMAIN_VRAM);
     constexpr uint64_t start = 0x200000ull;
@@ -611,7 +611,7 @@ static void TestTopologyDrain(DeviceInfo dev) {
 static void TestExec(const DeviceInfo& dev) {
     g_fake.vram.Init(0x140000000ull, 0x140000000ull + (8ull << 20));
     static File f; f.Init(&dev, &kFakeBe);
-    NvVmInit vm{0xff00000000ull, (1ull << 40) - 0xff00000000ull}; assert(NvIo(f, NV_VM_INIT, &vm, sizeof(vm)) == 0);
+    NvVmInit vm{kKernelVaBase, kVasLimit - kKernelVaBase}; assert(NvIo(f, NV_VM_INIT, &vm, sizeof(vm)) == 0);
     NvChannelAlloc ca{}; ca.tt_ctxdma_handle = 0x01; assert(NvIo(f, NV_CHANNEL_ALLOC, &ca, sizeof(ca)) == 0);
     Channel* c = FindChannel(f, ca.channel); assert(c && g_fake.chans.count(c->hw) && g_fake.chans[c->hw].vas == f.vas && g_fake.chans[c->hw].engine == 1);
     auto& hw = g_fake.chans[c->hw];
@@ -748,7 +748,7 @@ static void TestGpuStats(const DeviceInfo& dev) {
     static const nvgpustats::Hooks hooks{[] { return g_statsNow; }, nullptr, nullptr};
     g_fake.vram.Init(0x140000000ull, 0x140000000ull + (8ull << 20));
     static File f; f.Init(&dev, &kFakeBe);
-    NvVmInit vm{0xff00000000ull, (1ull << 40) - 0xff00000000ull}; assert(NvIo(f, NV_VM_INIT, &vm, sizeof(vm)) == 0);
+    NvVmInit vm{kKernelVaBase, kVasLimit - kKernelVaBase}; assert(NvIo(f, NV_VM_INIT, &vm, sizeof(vm)) == 0);
     const uint32_t next = g_fake.next_chan; g_fake.next_chan = 5; assert(!g_fake.chans.count(5));   // a slot the statistics track
     NvChannelAlloc ca{}; ca.tt_ctxdma_handle = 0x01; assert(NvIo(f, NV_CHANNEL_ALLOC, &ca, sizeof(ca)) == 0);
     g_fake.next_chan = next;
@@ -799,7 +799,7 @@ static void TestGpuStats(const DeviceInfo& dev) {
 static void TestPrime(const DeviceInfo& dev) {
     g_fake.vram.Init(0x140000000ull, 0x140000000ull + (8ull << 20));
     static File a, b; a.Init(&dev, &kFakeBe); b.Init(&dev, &kFakeBe);
-    NvVmInit vm{0xff00000000ull, (1ull << 40) - 0xff00000000ull};
+    NvVmInit vm{kKernelVaBase, kVasLimit - kKernelVaBase};
     assert(NvIo(a, NV_VM_INIT, &vm, sizeof(vm)) == 0 && NvIo(b, NV_VM_INIT, &vm, sizeof(vm)) == 0);
     {   DrmGetCap c{DRM_CAP_PRIME, 0}; assert(Io(a, NR_GET_CAP, c) == 0 && c.value == (DRM_PRIME_CAP_IMPORT | DRM_PRIME_CAP_EXPORT)); }
     // a block-linear VRAM render target (kind 0x06, tile_mode = GOB height log2 5) and a linear GART buffer
@@ -906,7 +906,7 @@ static void TestPrime(const DeviceInfo& dev) {
 // sorted, the BO cap fails cleanly with ENOSPC, and Close frees everything.
 static void TestScale(const DeviceInfo& dev) {
     static File f; f.Init(&dev, &kFakeBe);
-    NvVmInit vm{0xff00000000ull, (1ull << 40) - 0xff00000000ull}; assert(NvIo(f, NV_VM_INIT, &vm, sizeof(vm)) == 0);
+    NvVmInit vm{kKernelVaBase, kVasLimit - kKernelVaBase}; assert(NvIo(f, NV_VM_INIT, &vm, sizeof(vm)) == 0);
     const size_t sys0 = g_fake.sys.size();
     constexpr uint32_t N = 5000;
     std::vector<uint32_t> h(N);
@@ -953,7 +953,7 @@ static void TestIoctlLocks(const DeviceInfo& dev) {
     assert(IoctlLockClass(0x5401) == IoctlLock::File);   // not a DRM ioctl
 
     static File f; f.Init(&dev, &kFakeBe);
-    NvVmInit vm{0xff00000000ull, (1ull << 40) - 0xff00000000ull}; assert(NvIo(f, NV_VM_INIT, &vm, sizeof(vm)) == 0);
+    NvVmInit vm{kKernelVaBase, kVasLimit - kKernelVaBase}; assert(NvIo(f, NV_VM_INIT, &vm, sizeof(vm)) == 0);
     auto& pt = g_fake.vas[f.vas];
     {   // sync VM_BIND behind a queued async bind: the BO closes while the bind sleeps unlocked
         const uint32_t h = NewBo(f, 8192, GEM_DOMAIN_GART); assert(h);
@@ -1064,7 +1064,14 @@ int main() {
         DrmSyncobjDestroy d{h, 0}; assert(Io(f, NR_SYNCOBJ_DESTROY, d) == 0 && Io(f, NR_SYNCOBJ_DESTROY, d) == kEINVAL);
     }
     {   // nouveau_ws_device_new order: VM_INIT, NVIF device NEW, GETPARAMs, DEVICE_INFO
-        NvVmInit vm{0xff00000000ull, (1ull << 40) - 0xff00000000ull};
+        NvVmInit high{kKernelVaBase + 4096, kVasLimit - kKernelVaBase - 4096};
+        assert(NvIo(f, NV_VM_INIT, &high, sizeof(high)) == kEINVAL && !f.vm_init);
+        NvVmInit overflow{kKernelVaBase, uint64_t(0) - 4096};
+        assert(NvIo(f, NV_VM_INIT, &overflow, sizeof(overflow)) == kEINVAL && !f.vm_init);
+        assert(ClientVaRange(kKernelVaBase - 4096, 4096));
+        assert(!ClientVaRange(kKernelVaBase - 4096, 8192));
+        assert(!ClientVaRange(kKernelVaBase, 4096));
+        NvVmInit vm{kKernelVaBase, kVasLimit - kKernelVaBase};
         assert(NvIo(f, NV_VM_INIT, &vm, sizeof(vm)) == 0 && NvIo(f, NV_VM_INIT, &vm, sizeof(vm)) == kEBUSY);
         struct { NvifIoctl io; NvifNew nw; uint8_t dev[16]; } an{};
         an.io.type = NVIF_NEW; an.io.owner = 0xff; an.nw.oclass = NV_DEVICE; an.nw.object = 0x1234; an.nw.token = 0x1234;
