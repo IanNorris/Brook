@@ -1834,6 +1834,15 @@ void AutostartRun(bool display, bool dispRm) {
         }
         d.fixed_bar_gart_overflow = fixedOverflow && d.bar1_bytes == nvbar1::kBytes &&
                                    !MarkerSet("/etc/nv-drm-bar1-aperture");
+        // The pool mode is a trial on top of the default policy. If the fixed pool was not
+        // admitted (BAR1 not qualified, the verb lock never came free, or a conflicting
+        // aperture marker), every mappable VRAM request would fail with no overflow: go back
+        // to the default placement instead, and report no BAR heap.
+        if (fixedOverflow && !d.fixed_bar_gart_overflow && !PathExists("/etc/nv-drm-bar1-vram")) {
+            KPrintf("nv-drm: /etc/nv-drm-bar1-pool not admitted (BAR1 %lu MiB); using the default GART placement\n",
+                    (unsigned long)(d.bar1_bytes >> 20));
+            d.legacy_mappable_gart = true; d.bar1_bytes = 0;
+        }
         KPrintf("nv-drm: BAR1 host-visible %lu MiB, VRAM|MAPPABLE policy %s\n",
                 (unsigned long)(d.bar1_bytes >> 20),
                 d.legacy_mappable_gart ? "legacy GART compatibility" :
