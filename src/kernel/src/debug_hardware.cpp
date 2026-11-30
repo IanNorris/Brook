@@ -50,6 +50,9 @@
 extern "C" void NvDisplayMarkWritten(); // debug_hardware.cpp: pre-reset GPU reset trigger
 #include "nv_disp_live.h"
 #include "nv_aux_reply.h"
+#if defined(BROOK_NV_DISPLAY)
+#include "nv_disp_head.h"
+#endif
 #include "input.h"
 #include "process.h"
 #include "memory/virtual_memory.h"
@@ -435,6 +438,28 @@ bool NvAuxHandleLocked(const char* command){
         if(!found||(bar0&1)||!(PciConfigRead16(gpu.bus,gpu.dev,gpu.fn,4)&2)){NvAuxSend("{\"aux_error\":\"no GPU BAR0\"}\n");return true;}
         (void)bar0;
         if(!g_nvAuxWin){NvAuxSend("{\"aux_error\":\"map\"}\n");return true;}
+#if defined(BROOK_NV_DISPLAY)
+        if(rtMode){
+            nvdisp::DpTrainResult result{};
+            if(NvDispRetrainSinkLocked(ch,sor,link,result)){
+                AuxReply reply;
+                reply.text("{\"aux_api\":1,"); reply.field("ch",ch);
+                reply.text(","); reply.field("cr",result.cr);
+                reply.text(","); reply.field("eq",result.eq);
+                reply.text(","); reply.field("cr_tries",result.crTries);
+                reply.text(","); reply.field("eq_tries",result.eqTries);
+                reply.text(","); reply.field("lane01",result.stat[0]);
+                reply.text(","); reply.field("lane23",result.stat[1]);
+                reply.text(","); reply.field("align",result.stat[2]);
+                reply.text(","); reply.field("rc",result.err < 0 ? -result.err : result.err);
+                reply.text(",\"err\":"); reply.quoted(result.stage);
+                reply.text(",\"bytes\":0,\"hex\":\"\"}\n"); reply.send();
+                KPrintf("nv-aux: full retrain aux=%u sor=%u link=%u cr=%u eq=%u rc=%d %s\n",
+                        ch,sor,link,unsigned(result.cr),unsigned(result.eq),result.err,result.stage);
+                return true;
+            }
+        }
+#endif
         volatile uint32_t* reg=reinterpret_cast<volatile uint32_t*>(g_nvAuxWin.raw());
         const uint32_t base=ch*0x50;
         auto R=[&](uint32_t off)->uint32_t{return reg[(off-0xd000)/4];};

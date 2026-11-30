@@ -65,19 +65,26 @@ struct DpReconnect {
     uint64_t nextAttempt = 0;
     uint8_t rate = 0, lanes = 0;
     uint8_t attempts = 0, confirmed = 0;
-    bool drain = false, needsRepaint = false;
+    bool drain = false, needsRepaint = false, edidKnown = false;
 
-    void Remember(uint64_t hash, uint8_t linkRate, uint8_t linkLanes)
+    void Remember(uint8_t linkRate, uint8_t linkLanes)
     {
         if (lanes) return;
-        edid = hash;
         rate = linkRate;
         lanes = linkLanes;
     }
 
-    bool CanTrain(uint64_t now, uint64_t hash) const
+    void RememberEdid(uint64_t hash)
     {
-        return lanes && hash == edid && now >= nextAttempt && attempts < 3;
+        if (edidKnown) return;
+        edid = hash;
+        edidKnown = true;
+    }
+
+    bool CanTrain(uint64_t now, bool haveEdid, uint64_t hash) const
+    {
+        return lanes && (!edidKnown || !haveEdid || hash == edid) &&
+               now >= nextAttempt && attempts < 3;
     }
 
     void Attempt(uint64_t now, uint32_t retryMs)

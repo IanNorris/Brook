@@ -175,20 +175,22 @@ struct DpLink{
     uint32_t Loff()const{return sor*0x800+(link==2?0x80:0);}
     bool Tps3()const{return dpcd[0]>=0x12&&(dpcd[2]&0x40);}
 };
-struct DpTrainResult{bool spreadNote=false;bool cr=false,eq=false;uint8_t stat[6]{},conf[4]{},pc2conf[2]{};uint32_t crTries=0,eqTries=0,drives=0;int err=0;};
+struct DpTrainResult{bool spreadNote=false;bool cr=false,eq=false;uint8_t stat[6]{},conf[4]{},pc2conf[2]{};uint32_t crTries=0,eqTries=0,drives=0;int err=0;const char* stage="";};
 // Io for training: rd/wr (BAR0), aux(read,addr,buf,n) -> 0 ok, udelay(us),
 // and drive(lane,pc,vs,pe,DpCfg&) -> VBIOS table lookup (false = no entry).
-template<typename Io> struct DpTrainer{
+template<bool Recovery, typename Io> struct DpTrainer{
     Io& io;const DpLink& l;DpTrainResult& r;uint8_t pc2stat=0;
     void Mask(uint32_t a,uint32_t m,uint32_t v){io.wr(a,(io.rd(a)&~m)|v);}
     // gm107_sor_dp_pattern (soff-based: 0x110 link A, 0x12c link B) + DPCD 0x102 (H7 202-226)
-    void Pattern(uint8_t p){
+    int Pattern(uint8_t p){
         static const uint32_t d[]={0x10101010,0x01010101,0x02020202,0x03030303,0x1b1b1b1b};
         Mask(((l.link&1)?0x61c110:0x61c12c)+l.Soff(),0x1f1f1f1f,d[p]);
-        uint8_t tp=0;io.aux(true,kDpcdTpSet,&tp,1);
+        uint8_t tp=0;
+        const int status=io.aux(true,kDpcdTpSet,&tp,1);
+        if(Recovery&&status)return status;
         tp=uint8_t((tp&~0x0f)|(p!=4?p:7));
         if(p)tp|=0x20;else tp&=uint8_t(~0x20);
-        io.aux(false,kDpcdTpSet,&tp,1);
+        return io.aux(false,kDpcdTpSet,&tp,1);
     }
     // nvkm_dp_train_drive (H7 131-200) + gm200_sor_dp_drive (H8 33-55)
     int Drive(bool pc){
@@ -225,52 +227,74 @@ template<typename Io> struct DpTrainer{
         for(uint32_t i=0;i<l.nr;++i)if((((r.stat[i>>1]>>((i&1)*4))&0xf)&bits)!=bits)return false;return true;}
     bool Cr(){ // nvkm_dp_train_cr (H7 275-310)
         uint8_t voltage=r.conf[0]&3;uint32_t tries=0;bool done=false,abort=false;
-        Pattern(1);
-        const uint32_t us=l.dpcd[0]<0x14?(l.dpcd[0x0e]&0x7f)*4000u:0;
+        const int pattern=Pattern(1);
+        if(Recovery&&pattern){r.err=pattern;return false;}
+        const uint32_t us=l.dpcd[0]<0x14?ReadIntervalUs():0;
         do{
-            if(Drive(false)||Sense(false,us?us:100)){r.err=-5;break;}
+            if(Drive(false)||Sense(false,us?us:100)){if(!Recovery||!r.err)r.err=-5;break;}
             done=true;
             for(uint32_t i=0;i<l.nr;++i)if(!(((r.stat[i>>1]>>((i&1)*4))&0xf)&1)){done=false;if(r.conf[i]&0x4)abort=true;break;}
             if((r.conf[0]&3)!=voltage){voltage=r.conf[0]&3;tries=0;}
             ++r.crTries;
-        }while(!done&&!abort&&++tries<5);
+        }while(!done&&!abort&&++tries<5&&(!Recovery||r.crTries<20));
         return done;
     }
     bool Eq(){ // nvkm_dp_train_eq (H7 228-273); TPS4 needs DPCD 1.4, not this sink
         const bool pc=l.Tps3();bool eq=false,cr=true;uint32_t tries=0;
-        Pattern(l.Tps3()?3:2);
-        const uint32_t us=(l.dpcd[0x0e]&0x7f)*4000u;
+        const int pattern=Pattern(l.Tps3()?3:2);
+        if(Recovery&&pattern){r.err=pattern;return false;}
+        const uint32_t us=ReadIntervalUs();
         do{
-            if((tries&&Drive(pc))||Sense(pc,us?us:400)){r.err=-5;break;}
-            eq=(r.stat[2]&1)!=0;
-            for(uint32_t i=0;i<l.nr&&eq;++i){const uint8_t ln=uint8_t((r.stat[i>>1]>>((i&1)*4))&0xf);
-                if(!(ln&1))cr=false;
-                if(!(ln&2)||!(ln&4))eq=false;}
+            if((tries&&Drive(pc))||Sense(pc,us?us:400)){if(!Recovery||!r.err)r.err=-5;break;}
+            if constexpr (Recovery) {
+                cr=LanesHave(1);
+                eq=cr&&(r.stat[2]&1)&&LanesHave(7);
+            } else {
+                eq=(r.stat[2]&1)!=0;
+                for(uint32_t i=0;i<l.nr&&eq;++i){const uint8_t ln=uint8_t((r.stat[i>>1]>>((i&1)*4))&0xf);
+                    if(!(ln&1))cr=false;
+                    if(!(ln&2)||!(ln&4))eq=false;}
+            }
             ++r.eqTries;
         }while(!eq&&cr&&++tries<=5);
         return eq;
     }
+    uint32_t ReadIntervalUs()const{
+        const uint32_t interval=l.dpcd[kDpcdRdInterval]&0x7f;
+        return (Recovery&&interval>4?4:interval)*4000u;
+    }
     bool Run(){ // nvkm_dp_train_link (H7 312-366), sink only (no LTTPRs on this path)
         // The plan programs EF and skips the ASSR branch: refuse sinks that differ.
+        if(Recovery)r.stage="sink capabilities";
         if(!(l.dpcd[2]&0x80)){r.err=-8;return false;}            // DPCD 0x002 bit7 ENHANCED_FRAME_CAP
         if(l.dpcd[0x0d]&1){r.err=-9;return false;}               // DPCD 0x00d bit0 ASSR (eDP) not handled
+        if(Recovery)r.stage="sink power D0";
         uint8_t d0=1;if(io.aux(false,kDpcdPower,&d0,1)){r.err=-6;return false;}
         io.udelay(1000);
         // Spread: mirror only the sink's MSA downspread bit (DPCD 0x107 bit4) to the
         // source state the GOP left in 0x00ea80 bit4; never write 0xea80.
+        if(Recovery)r.stage="sink link settings";
         {uint8_t ds=0;if(io.aux(true,0x107,&ds,1)){r.err=-6;return false;}
          const bool src=(io.rd(0x00ea80)>>4)&1;r.spreadNote=src&&!(l.dpcd[3]&1); // source spreads, sink cannot follow
          const bool on=src&&(l.dpcd[3]&1);ds=uint8_t((ds&~0x10)|(on?0x10:0));
          if(io.aux(false,0x107,&ds,1)){r.err=-6;return false;}}
         uint8_t sink[2]={uint8_t(l.bw),uint8_t(l.nr|(l.ef?0x80:0))};
         if(io.aux(false,kDpcdLinkBw,sink,2)){r.err=-6;return false;}
-        r.cr=Cr();if(r.cr)r.eq=Eq();
-        Pattern(0);
-        return r.cr&&r.eq;
+        if(Recovery)r.stage="clock recovery";
+        r.cr=Cr();
+        if(r.cr){if(Recovery)r.stage="channel equalization";r.eq=Eq();}
+        const int disable=Pattern(0);
+        if constexpr (Recovery) {
+            if(r.cr&&r.eq)r.stage=disable?"disable training pattern":"";
+            if(disable&&!r.err)r.err=disable;
+        }
+        return r.cr&&r.eq&&(!Recovery||!disable);
     }
 };
-template<typename Io> inline bool DpTrain(Io& io,const DpLink& l,DpTrainResult& r){
-    r=DpTrainResult{};DpTrainer<Io> t{io,l,r};return t.Run();
+// Preserve head bring-up's original training. Recovery uses the bounded,
+// error-aware algorithm only after the desktop reconnect marker is admitted.
+template<bool Recovery = false, typename Io> inline bool DpTrain(Io& io,const DpLink& l,DpTrainResult& r){
+    r=DpTrainResult{};DpTrainer<Recovery, Io> t{io,l,r};return t.Run();
 }
 
 // ------------------------------------------------------- SOR/DP op lists
