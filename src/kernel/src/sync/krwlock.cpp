@@ -123,6 +123,22 @@ void KRwLockInit(KRwLock* rw)
     rw->trackOwnership = true;
 }
 
+bool KRwLockTryReadLock(KRwLock* rw)
+{
+    Process* self = SchedulerCurrentProcess();
+    if (!self) return false;
+    SchedulerKernelRegionEnter(self);
+    const uint64_t flags = RwGuardAcquire(rw);
+    const bool acquired = !rw->writerActive && !rw->writersWaiting && !rw->readWaitHead;
+    if (acquired) {
+        ++rw->readerCount;
+        if (rw->trackOwnership) self->heldReadLock = rw;
+    }
+    RwGuardRelease(rw, flags);
+    if (!acquired) SchedulerKernelRegionLeave(self);
+    return acquired;
+}
+
 void KRwLockReadLock(KRwLock* rw)
 {
     Process* self = SchedulerCurrentProcess();

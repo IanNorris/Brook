@@ -4,14 +4,17 @@
 #include <pthread.h>
 #include <signal.h>
 #include <stdint.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/prctl.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/types.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 /* Own-process data only; output never contains argv contents. */
@@ -47,7 +50,93 @@ static void *thread_check(void *unused) {
     char path[128];snprintf(path,sizeof(path),"/proc/self/task/%ld/cmdline",syscall(SYS_gettid));
     int fd=open(path,O_RDONLY);CHECK(fd>=0);expect_fd(fd,expected,expected_size);close(fd);return NULL;
 }
+static atomic_uint mapping_operations;
+static int mapping_fd;
+
+static uint64_t monotonic_us(void)
+{
+    struct timespec ts;
+    CHECK(clock_gettime(CLOCK_MONOTONIC, &ts) == 0);
+    return (uint64_t)ts.tv_sec * 1000000 + (uint64_t)ts.tv_nsec / 1000;
+}
+
+static void *change_mappings(void *unused)
+{
+    (void)unused;
+    const size_t length = 16 * 4096;
+    for (;;) {
+        char *anon = mmap(NULL, length, PROT_READ | PROT_WRITE,
+                          MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        char *file = mmap(NULL, length, PROT_READ,
+                          MAP_PRIVATE, mapping_fd, 0);
+        CHECK(anon != MAP_FAILED && file != MAP_FAILED);
+        anon[0] = *(volatile char *)file;
+        CHECK(!mprotect(anon, length, PROT_READ));
+        CHECK(!munmap(file, length) && !munmap(anon, length));
+        atomic_fetch_add(&mapping_operations, 1);
+    }
+    return NULL;
+}
+
+static int mapping_storm(void)
+{
+    int ready[2];
+    CHECK(pipe(ready) == 0);
+    const pid_t target = fork();
+    CHECK(target >= 0);
+    if (!target) {
+        close(ready[0]);
+        CHECK(!prctl(PR_SET_NAME, "proc-map-target", 0, 0, 0));
+        mapping_fd = open("/proc/self/exe", O_RDONLY);
+        CHECK(mapping_fd >= 0);
+        pthread_t workers[6];
+        for (size_t i = 0; i < sizeof(workers) / sizeof(*workers); ++i)
+            CHECK(!pthread_create(&workers[i], NULL, change_mappings, NULL));
+        while (atomic_load(&mapping_operations) < 20) usleep(1000);
+        token_write(ready[1], 'R');
+        for (;;) pause();
+    }
+    close(ready[1]);
+    token_read(ready[0], 'R');
+    close(ready[0]);
+    const char *names[] = {"comm", "cmdline", "stat"};
+    unsigned completed[3] = {0}, again = 0;
+    uint64_t max_us[3] = {0};
+    const uint64_t deadline = monotonic_us() + 2000000;
+    do {
+        for (size_t i = 0; i < sizeof(names) / sizeof(*names); ++i) {
+            char path[96], data[512];
+            snprintf(path, sizeof(path), "/proc/%ld/%s", (long)target, names[i]);
+            const uint64_t start = monotonic_us();
+            int fd = open(path, O_RDONLY);
+            CHECK(fd >= 0);
+            const ssize_t n = read(fd, data, sizeof(data) - 1);
+            const int error = errno;
+            CHECK(!close(fd));
+            const uint64_t elapsed = monotonic_us() - start;
+            if (elapsed > max_us[i]) max_us[i] = elapsed;
+            if (i == 1 && n < 0 && error == EAGAIN) {
+                ++again;
+                continue;
+            }
+            CHECK(n > 0);
+            data[n] = 0;
+            if (i == 0) CHECK(!strcmp(data, "proc-map-target\n"));
+            if (i == 1) CHECK(memchr(data, 0, n));
+            if (i == 2) CHECK(strstr(data, "(proc-map-target)"));
+            ++completed[i];
+        }
+    } while (monotonic_us() < deadline);
+    CHECK(kill(target, SIGKILL) == 0 && waitpid(target, NULL, 0) == target);
+    CHECK(completed[0] >= 20 && completed[1] >= 20 && completed[2] >= 20);
+    printf("PROC_MAPPING_STORM_PASS comm=%u cmdline=%u stat=%u retries=%u max_us=%llu/%llu/%llu\n",
+           completed[0], completed[1], completed[2], again, (unsigned long long)max_us[0],
+           (unsigned long long)max_us[1], (unsigned long long)max_us[2]);
+    return 0;
+}
+
 int main(int argc,char **argv) {
+    if(argc==2 && !strcmp(argv[1],"--mapping-storm")) return mapping_storm();
     if(argc==4 && !strcmp(argv[1],"--after-exec")) {
         int input=atoi(argv[2]),output=atoi(argv[3]);
         token_write(output,'X');token_read(input,'Q');return 0;

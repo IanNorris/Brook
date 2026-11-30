@@ -293,9 +293,13 @@ static int ProcFileRead(Vnode* vn, void* buf, uint64_t len, uint64_t* offset)
         const uint32_t capacity=len>EXEC_ARG_BYTES?EXEC_ARG_BYTES:static_cast<uint32_t>(len);
         auto* staged=static_cast<uint8_t*>(kmalloc(capacity));
         if (!staged) { AddressSpaceUnref(space);return -12; }
-        const uint32_t copied=UserMappingReadArguments(space,*offset,staged,capacity,false,pp->environment);
+        const int result = pp->environment
+            ? static_cast<int>(UserMappingReadArguments(space, *offset, staged, capacity, false, true))
+            : UserMappingTryReadArguments(space, *offset, staged, capacity);
         AddressSpaceUnref(space);
+        if (result <= 0) { kfree(staged); return result; }
         // Destination can fault; no foreign AS gate or frame reference is held.
+        const auto copied = static_cast<uint32_t>(result);
         uint32_t delivered=copied;
         if (reinterpret_cast<uint64_t>(buf)<0x0000800000000000ULL)
             delivered=CopyToUserBytes(reinterpret_cast<uint64_t>(buf),staged,copied);

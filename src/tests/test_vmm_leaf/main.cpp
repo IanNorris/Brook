@@ -163,6 +163,7 @@ void KRwLockInit(KRwLock* lock) {
     rwRegistry[lock]=std::make_unique<std::shared_mutex>();
 }
 void KRwLockReadLock(KRwLock* lock) { hostMutex(lock).lock_shared(); }
+bool KRwLockTryReadLock(KRwLock* lock) { return hostMutex(lock).try_lock_shared(); }
 void KRwLockReadUnlock(KRwLock* lock) { hostMutex(lock).unlock_shared(); }
 void KRwLockWriteLock(KRwLock* lock) {
     if(pageAccessPauseOnce && lock==pageAccessPauseMutex) {
@@ -1361,6 +1362,19 @@ static void liveMappingClone() {
     CHECK(UserMappingReadArguments(source,0,argumentBytes,sizeof(argumentBytes))==0);
     CHECK(UserMappingProtect(&actor,source,va.raw()+pageSize,pageSize,1)==0);
     CHECK(UserMappingReadArguments(source,0,argumentBytes,sizeof(argumentBytes))==7);
+    CHECK(!std::memcmp(argumentBytes,"A\0B\0C\0\0",7));
+    // The procfs read reports retry without waiting for the target AS writer.
+    Gate heldWriter;
+    std::thread writer([&] {
+        KRwLockWriteLock(&source->mutation);
+        heldWriter.park();
+        KRwLockWriteUnlock(&source->mutation);
+    });
+    heldWriter.wait(1);
+    CHECK(UserMappingTryReadArguments(source,0,argumentBytes,sizeof(argumentBytes))==-11);
+    heldWriter.release();
+    writer.join();
+    CHECK(UserMappingTryReadArguments(source,0,argumentBytes,sizeof(argumentBytes))==7);
     CHECK(!std::memcmp(argumentBytes,"A\0B\0C\0\0",7));
     CHECK(UserMappingReadArguments(source,2,argumentBytes,3)==3);
     CHECK(!std::memcmp(argumentBytes,"B\0C",3));

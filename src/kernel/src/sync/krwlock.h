@@ -47,6 +47,9 @@ void KRwLockInit(KRwLock* rw);
 // Acquire for reading. Blocks if a writer is active or writers are waiting.
 void KRwLockReadLock(KRwLock* rw);
 
+// Acquire a reader without entering the wait queue or bypassing queued writers.
+bool KRwLockTryReadLock(KRwLock* rw);
+
 // Release a read lock. If this was the last reader and writers are waiting,
 // wakes the next writer.
 void KRwLockReadUnlock(KRwLock* rw);

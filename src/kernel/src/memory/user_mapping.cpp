@@ -143,9 +143,10 @@ bool UserMappingReadResidentPage(AddressSpaceState* space,uint64_t address,uint6
     KRwLockWriteUnlock(&space->mutation);
     return valid;
 }
-uint32_t UserMappingReadArguments(AddressSpaceState* space,uint64_t offset,void* buffer,uint32_t capacity,bool forCoreDump,bool environment) {
-    if (!space || space->kernel || !buffer || !capacity) return 0;
-    KRwLockWriteLock(&space->mutation);
+// The caller holds AS.mutation. A shared owner can publish an absent leaf,
+// but clearing or replacing an existing leaf requires the exclusive lock.
+static uint32_t ReadArgumentsLocked(AddressSpaceState* space, uint64_t offset, void* buffer,
+                                    uint32_t capacity, bool forCoreDump, bool environment) {
     uint32_t copied=0;
     const uint64_t begin=environment?space->argumentEnd:space->argumentStart,end=environment?space->environmentEnd:space->argumentEnd;
     if (begin>=VIRTUAL_NULL_GUARD && end>=begin && end<0x0000800000000000ULL &&
@@ -155,7 +156,7 @@ uint32_t UserMappingReadArguments(AddressSpaceState* space,uint64_t offset,void*
         const auto* tail=MappingRangeFind(space->ranges,end-1);
         const uint64_t last=VmmReadLeaf(space->pageTable,VirtualAddress(end-1));
         if (!tail || tail->kind==MappingKind::Device || !(tail->protection&1) || !(last&VMM_PRESENT) || !(last&VMM_USER)) {
-            KRwLockWriteUnlock(&space->mutation);return 0;
+            return 0;
         }
         uint64_t address=begin+offset,remaining=end-address;
         if (remaining>capacity) remaining=capacity;
@@ -171,9 +172,28 @@ uint32_t UserMappingReadArguments(AddressSpaceState* space,uint64_t offset,void*
             copied+=chunk;address+=chunk;remaining-=chunk;
         }
     }
+    return copied;
+}
+
+uint32_t UserMappingReadArguments(AddressSpaceState* space, uint64_t offset, void* buffer,
+                                  uint32_t capacity, bool forCoreDump, bool environment)
+{
+    if (!space || space->kernel || !buffer || !capacity) return 0;
+    KRwLockWriteLock(&space->mutation);
+    const auto copied = ReadArgumentsLocked(space, offset, buffer, capacity, forCoreDump, environment);
     KRwLockWriteUnlock(&space->mutation);
     return copied;
 }
+
+int UserMappingTryReadArguments(AddressSpaceState* space, uint64_t offset, void* buffer, uint32_t capacity)
+{
+    if (!space || space->kernel || !buffer || !capacity) return 0;
+    if (!KRwLockTryReadLock(&space->mutation)) return -11;
+    const auto copied = ReadArgumentsLocked(space, offset, buffer, capacity, false, false);
+    KRwLockReadUnlock(&space->mutation);
+    return static_cast<int>(copied);
+}
+
 struct BufferFrame { PhysicalAddress physical; uint64_t retired; };
 struct BufferMapping { KMutex retirementLock;uint64_t pages;BufferFrame frames[1]; };
 static void ReleaseBufferMapping(void* object) {

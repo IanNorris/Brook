@@ -49,6 +49,8 @@ bool UserMappingReadResidentPage(AddressSpaceState*,uint64_t address,uint64_t id
 // environment: the exec environment strings instead of the arguments (/proc/<pid>/environ).
 uint32_t UserMappingReadArguments(AddressSpaceState* space, uint64_t offset, void* buffer, uint32_t capacity, bool forCoreDump = false,
                                   bool environment = false);
+// Procfs cmdline. Returns -EAGAIN when a mutation owns the address space.
+int UserMappingTryReadArguments(AddressSpaceState* space, uint64_t offset, void* buffer, uint32_t capacity);
 // Source allocation must remain owned while the snapshot translates and pins
 // its pages. The returned descriptor owns those pins independently of the source.
 MappingBacking* UserMappingBufferSnapshot(uint64_t kernelAddress,uint64_t length);
