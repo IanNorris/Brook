@@ -608,6 +608,83 @@ static void TestTopologyDrain(DeviceInfo dev) {
     assert(g_fake.vram.Used() == 0);
 }
 
+static void TestExecDump(const DeviceInfo& dev) {
+    namespace dump = brook::nvexec;
+    g_fake.vram.Init(0x140000000ull, 0x140000000ull + (8ull << 20));
+    Backend backend = kFakeBe;
+    static uint32_t reads;
+    static std::vector<std::vector<uint8_t>> no_prefetch;
+    reads = 0;
+    no_prefetch.clear();
+    backend.chan_submit = [](void* ctx, uint32_t slot, const uint64_t* va, const uint32_t* dw,
+                             const uint8_t* np, uint32_t n, uint32_t seq) {
+        no_prefetch.emplace_back(np, np + n);
+        return kFakeBe.chan_submit(ctx, slot, va, dw, np, n, seq);
+    };
+    backend.capture_read = [](void*, uint64_t cookie, uint64_t offset, uint64_t bytes, void* out) {
+        ++reads;
+        for (uint64_t i = 0; i < bytes; ++i)
+            static_cast<uint8_t*>(out)[i] = uint8_t((cookie >> 12) + (offset + i) % 251);
+        return true;
+    };
+    static File file;
+    file.Init(&dev, &backend);
+    file.capture_pid = 42; file.capture_file = 1; file.capture_incarnation = 7;
+    NvVmInit vm{kKernelVaBase, kVasLimit - kKernelVaBase};
+    assert(NvIo(file, NV_VM_INIT, &vm, sizeof(vm)) == 0);
+    NvChannelAlloc ca{}; ca.tt_ctxdma_handle = 0x01;
+    assert(NvIo(file, NV_CHANNEL_ALLOC, &ca, sizeof(ca)) == 0);
+    auto* channel = FindChannel(file, ca.channel);
+    auto& hardware = g_fake.chans.at(channel->hw);
+    const auto left = NewBo(file, 4096, GEM_DOMAIN_GART);
+    const auto right = NewBo(file, 4096, GEM_DOMAIN_GART);
+    const auto vram = NewBo(file, 4096, GEM_DOMAIN_VRAM);
+    assert(left && right && vram);
+    assert(Bind(file, {Map(left, 0x100000, 4096), Map(right, 0x101000, 4096),
+                       Map(vram, 0x102000, 4096)}) == 0);
+    const auto pushes = std::vector<ExecPush>{{0x100ffc, 8, 0}, {0x102000, 4, EXEC_PUSH_NO_PREFETCH}};
+    assert(Exe(file, ca.channel, pushes) == 0 && reads == 0);
+    hardware.completed = 1;
+    PumpExec(file);
+
+    dump::Job job[2]{};
+    dump::Push captured[4]{};
+    dump::Map start[3]{}, end[3]{};
+    dump::Object objects[2 * kMaxObjects]{};
+    uint8_t bytes[10]{};
+    auto& cap = g_execCapture;
+    cap = {};
+    cap.state = dump::State::Armed; cap.pid = 42; cap.incarnation = 7; cap.generation = 1;
+    cap.target = 2; cap.capacity = sizeof(bytes);
+    cap.jobs = job; cap.pushes = captured; cap.words = bytes;
+    cap.start = start; cap.end = end; cap.objects = objects;
+    g_execCaptureOps.now_us = [] { static uint64_t now = 10; return ++now; };
+    __atomic_store_n(&g_execCapturePid, 42, __ATOMIC_RELEASE);
+    assert(Exe(file, ca.channel, pushes) == 0 && reads == 2);
+    hardware.completed = 2;
+    PumpExec(file);
+    assert(hardware.subs[0].second == hardware.subs[1].second);
+    assert(no_prefetch[0] == no_prefetch[1] && no_prefetch[0] == (std::vector<uint8_t>{0, 1}));
+    assert(cap.bytes == 8 && cap.nstart == 3 && job[0].sequence == 2);
+    const uint64_t left_cookie = FindBo(file, left)->backing, right_cookie = FindBo(file, right)->backing;
+    for (unsigned i = 0; i < 4; ++i) {
+        assert(bytes[i] == uint8_t((left_cookie >> 12) + (4092 + i) % 251));
+        assert(bytes[4 + i] == uint8_t((right_cookie >> 12) + i));
+    }
+    assert(captured[0].reason == dump::Captured && captured[1].reason == dump::Vram);
+    assert(captured[1].flags == EXEC_PUSH_NO_PREFETCH);
+    assert(job[0].queued_us < job[0].submitted_us && job[0].submitted_us < job[0].completed_us);
+    assert(Exe(file, ca.channel, {{0x104000, 4, 0}, {0x101000, 4, 0}}) == 0 && reads == 2);
+    assert(captured[2].reason == dump::Unmapped && captured[3].reason == dump::Budget);
+    assert(cap.truncated && cap.nend == 3 && cap.state == dump::State::Draining && !g_execCapturePid);
+    hardware.completed = 3;
+    PumpExec(file);
+    assert(!cap.pending && job[1].completed_us > job[1].submitted_us);
+    file.Close();
+    cap = {};
+    g_execCaptureOps = {};
+}
+
 static void TestExec(const DeviceInfo& dev) {
     g_fake.vram.Init(0x140000000ull, 0x140000000ull + (8ull << 20));
     static File f; f.Init(&dev, &kFakeBe);
@@ -1126,6 +1203,7 @@ int main() {
     TestIoctlLocks(dev);
     TestScale(dev);
     TestExec(dev);
+    TestExecDump(dev);
     TestPrime(dev);
     TestInvalidateRetirement(dev);
     TestConcurrentVmIsolation(dev);

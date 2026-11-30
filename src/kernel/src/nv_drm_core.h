@@ -14,6 +14,7 @@
 #include "memory/heap.h"
 #include "nv_memory_accounting.h"
 #include "nv_gpu_stats.h"
+#include "nv_exec_dump.h"
 
 namespace brook::nvdrm {
 
@@ -131,6 +132,7 @@ struct ExecJob {
     ExecPush push[kMaxPushes];
     GpuFence* waits[16] = {};
     GpuFence* done = nullptr;
+    uint64_t dump_cookie = 0;
     uint64_t queued_us = 0;   // nv_gpu_stats.h stamp; 0 while the statistics are off
 };
 struct Channel { bool used = false; int32_t id = 0; uint32_t engine = 0; uint32_t nobj = 0;
@@ -139,7 +141,7 @@ struct Channel { bool used = false; int32_t id = 0; uint32_t engine = 0; uint32_
                  bool dead = false;         // RC / fault: every later EXEC fails
                  uint32_t next_seqno = 1;
                  ExecJob* jobs[kMaxExecJobs] = {}; uint32_t job_head = 0, job_count = 0;   // waiting for fences / ring room
-                 struct { uint32_t seqno; GpuFence* fence; uint64_t queued_us, submit_us; } inflight[kMaxInflight] = {};   // stamps: nv_gpu_stats.h, 0 = not counted
+                 struct { uint32_t seqno; GpuFence* fence; uint64_t queued_us, submit_us, dump_cookie; } inflight[kMaxInflight] = {};   // stamps: nv_gpu_stats.h, 0 = not counted
                  uint32_t in_head = 0, in_count = 0; };
 
 // ---- M5.2 memory: the hardware side is a backend (live: VRAM heap + PMM pages + GMMU writes
@@ -178,6 +180,7 @@ struct Backend {
     bool (*vram_alloc_visible)(void* ctx, uint64_t bytes, uint64_t align, uint64_t* pa) = nullptr;
     // Snapshot owns its allocator locks. General pool and BAR pool are disjoint.
     bool (*memory_stats)(void* ctx, MemoryStats* out) = nullptr;
+    bool (*capture_read)(void* ctx, uint64_t cookie, uint64_t offset, uint64_t bytes, void* out) = nullptr;
 };
 
 struct Shared;                    // a PRIME-shared backing (nv_drm_prime.h)
@@ -239,6 +242,8 @@ struct BindJob {
 };
 
 struct File {
+    uint32_t capture_pid = 0;
+    uint64_t capture_incarnation = 0, capture_file = 0;
     const DeviceInfo* dev = nullptr;
     const Backend* be = nullptr;
     MemoryOwner* memory_owner = nullptr; // one reference until Close, optional in host tests
@@ -1061,6 +1066,8 @@ struct Exec { uint32_t channel, push_count, wait_count, sig_count; uint64_t wait
 static_assert(sizeof(Exec) == 40);
 constexpr uint32_t EXEC_PUSH_NO_PREFETCH = 1;
 
+#include "nv_drm_exec_dump.inc"
+
 inline void FreeJob(ExecJob* j, bool ok) {
     for (uint32_t i = 0; i < j->nwaits; ++i) GpuFenceUnref(j->waits[i]);
     if (j->done) { GpuFenceComplete(j->done, ok); GpuFenceUnref(j->done); }
@@ -1074,8 +1081,12 @@ inline void PumpChannel(File& f, Channel& c) {
     while (c.in_count) {
         auto& x = c.inflight[c.in_head];
         if (!c.dead && int32_t(done - x.seqno) < 0) break;
-        GpuFenceComplete(x.fence, !c.dead || int32_t(done - x.seqno) >= 0);
-        if (x.submit_us) nvgpustats::g_stats.Complete(c.hw, x.queued_us, x.submit_us);   // completion as seen by this pump
+        const bool completed = int32_t(done - x.seqno) >= 0;
+        GpuFenceComplete(x.fence, !c.dead || completed);
+        if (x.submit_us | x.dump_cookie) {
+            if (x.submit_us) nvgpustats::g_stats.Complete(c.hw, x.queued_us, x.submit_us);
+            if (x.dump_cookie) CaptureFinish(x.dump_cookie, completed);
+        }
         GpuFenceUnref(x.fence); x = {};
         c.in_head = (c.in_head + 1) % kMaxInflight; --c.in_count;
     }
@@ -1097,7 +1108,12 @@ inline void PumpChannel(File& f, Channel& c) {
             ++c.next_seqno;
             auto& x = c.inflight[(c.in_head + c.in_count) % kMaxInflight];
             x.seqno = seq; x.fence = j->done; j->done = nullptr; ++c.in_count;
-            if (j->queued_us) { x.queued_us = j->queued_us; x.submit_us = nvgpustats::g_stats.Submit(c.hw, j->queued_us); }
+            if (j->queued_us | j->dump_cookie) {
+                if (j->queued_us) { x.queued_us = j->queued_us; x.submit_us = nvgpustats::g_stats.Submit(c.hw, j->queued_us); }
+                if (j->dump_cookie) { x.dump_cookie = j->dump_cookie; CaptureSubmit(j->dump_cookie, seq); }
+            }
+        } else if (j->dump_cookie) {
+            CaptureFinish(j->dump_cookie, false);
         }
         FreeJob(j, false);   // a failed wait or dead channel fails its fence
         c.jobs[c.job_head] = nullptr; c.job_head = (c.job_head + 1) % kMaxExecJobs; --c.job_count;
@@ -1105,7 +1121,12 @@ inline void PumpChannel(File& f, Channel& c) {
 }
 inline void PumpExec(File& f) { for (auto& c : f.channels) if (c.used && (c.job_count || c.in_count)) PumpChannel(f, c); }
 inline void ChannelTeardown(File& f, Channel& c) {
-    while (c.job_count) { FreeJob(c.jobs[c.job_head], false); c.jobs[c.job_head] = nullptr; c.job_head = (c.job_head + 1) % kMaxExecJobs; --c.job_count; }
+    while (c.job_count) {
+        auto*& job = c.jobs[c.job_head];
+        if (job->dump_cookie) CaptureFinish(job->dump_cookie, false);
+        FreeJob(job, false); job = nullptr;
+        c.job_head = (c.job_head + 1) % kMaxExecJobs; --c.job_count;
+    }
     if (f.be) {
         c.dead = true;
         PumpChannel(f, c);
@@ -1148,6 +1169,8 @@ inline int64_t ExecIoctl(File& f, const UserAccess& u, uint64_t arg) {
     GpuFenceRef(j->done); GpuFenceUnref(f.last_exec); f.last_exec = j->done;
     PrimeNoteExec(f, j->done);   // implicit-sync fallback for shared BOs (nv_drm_prime.h)
     if (nvgpustats::g_stats.Enabled() && c->engine == 0x01) j->queued_us = nvgpustats::g_stats.Queued();   // off: this branch only
+    if (const uint32_t pid = __atomic_load_n(&g_execCapturePid, __ATOMIC_ACQUIRE); pid && pid == f.capture_pid)
+        j->dump_cookie = CaptureExec(f, *c, *j, e.sig_count);
     c->jobs[(c->job_head + c->job_count) % kMaxExecJobs] = j; ++c->job_count;
     PumpChannel(f, *c);
     return 0;

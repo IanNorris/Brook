@@ -3859,9 +3859,18 @@ uint32_t NvdChanCompleted(void*, uint32_t chan) {
 bool NvdChanError(void*, uint32_t chan) {
     return chan >= nvd::kMaxChans || !nvd::g_chan[chan].used || nvd::g_dead[nvd::g_chan[chan].chid] || !g_rmRunning;
 }
+bool NvdCaptureRead(void*, uint64_t cookie, uint64_t offset, uint64_t size, void* destination) {
+    // The file's live mapping pins this backing. The system allocator already
+    // zeroes the same PMM pages through the kernel direct map before publishing.
+    const auto* pages = reinterpret_cast<const NvDrmSysPages*>(cookie);
+    if (!pages || offset > pages->bytes || size > pages->bytes - offset) return false;
+    const auto address = PhysToVirt(PhysicalAddress(pages->phys + offset));
+    memcpy(destination, reinterpret_cast<const void*>(address.raw()), size);
+    return true;
+}
 const nvdrm::Backend g_nvdBackend{nullptr, NvdVramAlloc, NvdVramFree, NvdSysAlloc, NvdSysFree, NvdVasCreate, NvdVasDestroy,
                                   NvdVasMap, NvdVasUnmap, NvdVasFlush, NvdChanCreate, NvdChanDestroy, NvdChanSubmit,
-                                  NvdChanCompleted, NvdChanError, NvdVramAllocVisible, NvdMemoryStats};
+                                  NvdChanCompleted, NvdChanError, NvdVramAllocVisible, NvdMemoryStats, NvdCaptureRead};
 
 // `nv-gsp gr clear vas2 [1|2]` (27 Nov NVK Xid 44 A/B): NVK's kernel path without NVK. One VAS
 // from NvdVasCreate, N GR channels from NvdChanCreate (1 or 2, default 2; as nv-drm makes them
@@ -4053,6 +4062,13 @@ bool NvGspHandle(const char* command) {
     if (strncmp(command, prefix, sizeof(prefix) - 1)) return false;
     const char* verb = command + sizeof(prefix) - 1;
     if (!MarkerSet("/etc/nv-gsp")) { DebugChannelSend("{\"nv_gsp\":\"error\",\"msg\":\"/etc/nv-gsp marker not set\"}\n"); return true; }
+    constexpr char execDump[] = "gpu exec dump";
+    if (!strncmp(verb, execDump, sizeof(execDump) - 1) &&
+        (!verb[sizeof(execDump) - 1] || verb[sizeof(execDump) - 1] == ' ')) {
+        if (DebugChannelReplyAuthenticated()) NvDrmExecDumpVerb(verb + sizeof(execDump) - 1);
+        else DebugChannelSend("{\"nv_gsp\":\"error\",\"msg\":\"authenticated operator required\"}\n");
+        return true;
+    }
     if (__atomic_exchange_n(&g_busy, 1u, __ATOMIC_ACQUIRE)) { DebugChannelSend("{\"nv_gsp\":\"error\",\"msg\":\"busy\"}\n"); return true; }
     if (!strcmp(verb, "status")) Status();
     else if (!strcmp(verb, "p3")) P3();

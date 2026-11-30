@@ -12,6 +12,10 @@
 #include "kprintf.h"
 #include "memory/mapping_ranges.h"
 #include "nv_gsp_live.h"
+#include "memory/virtual_memory.h"
+#include "nv_vram_dump.h"
+#include "net.h"
+#include "build_info.h"
 
 namespace brook {
 namespace {
@@ -139,6 +143,10 @@ bool Register(NvDrmFile* f, bool add) {
 }
 }  // namespace
 
+#if defined(BROOK_NV_GSP) && !defined(BROOK_HOST_TEST)
+#include "nv_drm_exec_dump_live.inc"
+#endif
+
 static void Hex(char* out, uint32_t v) {
     static const char d[] = "0123456789abcdef";
     char t[12]; int n = 0;
@@ -150,6 +158,16 @@ static void Hex(char* out, uint32_t v) {
 }
 
 void NvDrmPublish(const nvdrm::DeviceInfo& info, const nvdrm::Backend* backend) {
+#if defined(BROOK_NV_GSP) && !defined(BROOK_HOST_TEST)
+    if (!g_be) {
+        nvdrm::g_execCaptureOps = {
+            [] { KMutexLock(&g_execDumpLock); },
+            [] { KMutexUnlock(&g_execDumpLock); },
+            [] { return ClockNowNs(1) / 1000; },
+        };
+        __atomic_store_n(&g_execDumpReady, true, __ATOMIC_RELEASE);
+    }
+#endif
     g_dev = info; g_dev.valid = true;
     if (!g_be) g_be = LockedBackend(backend);   // published once per boot (nv_gsp_live)
     // libdrm drmGetDevices2: literal attribute files, PCI slot of the real GPU (02:00.0).
@@ -192,6 +210,11 @@ NvDrmFile* NvDrmFileCreate() {
     const Process* process = ProcessCurrent();
     f->core.memory_owner = nvdrm::MemoryOwnerCreate(process ? process->pid : 0);
     if (!f->core.memory_owner) { f->core.Close(); kfree(f); return nullptr; }
+    if (process) {
+        f->core.capture_pid = process->tgid ? process->tgid : process->pid;
+        f->core.capture_incarnation = process->isThread ? process->leaderIncarnation : process->incarnation;
+    }
+    f->core.capture_file = f->core.memory_owner->identity;
     RegisterMemoryOwner(f->core.memory_owner);
     if (!Register(f, true)) {
         f->core.Close();
