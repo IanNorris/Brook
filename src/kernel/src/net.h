@@ -572,6 +572,9 @@ using DebugReplyWriter = int (*)(void*, const char*, uint32_t);
 bool DebugChannelSetReplyWriter(DebugReplyWriter writer, void* context, bool authenticated);
 void DebugChannelClearReplyWriter();
 bool DebugChannelReplyAuthenticated();
+#else
+// Without bridge v3 no debug reply comes from an authenticated operator.
+inline bool DebugChannelReplyAuthenticated() { return false; }
 #endif
 
 // Dispatch a debug command string (used by both outbound and listener channels).

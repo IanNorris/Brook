@@ -108,6 +108,7 @@ bool ShellServiceHasSession(){return promptDesktop;}
 volatile uint32_t* CompositorGetPhysFb(uint32_t*){static uint32_t pixel;return promptDesktop?&pixel:nullptr;}
 void CompositorMarkDirty(){}
 void CompositorWake(){}
+uint32_t SystemNoticePublish(const SystemNotice&){return 0;}
 uint32_t FwCfgReadFile(const char*,void*,uint32_t){return 0;}
 bool UsbBootReadReset(UsbBootResetReport&){return false;}
 void SerialPrintf(const char*,...){}
