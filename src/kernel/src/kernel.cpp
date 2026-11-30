@@ -1,3 +1,4 @@
+#include "session_lock.h"
 #include "syscall_drm.h"
 #include "hw_inventory.h"
 #include "debug_hardware.h"
@@ -1182,6 +1183,7 @@ __attribute__((noreturn)) static void KernelMainBody(brook::BootProtocol* bootPr
     // Provision with boot-time kernel authority after every storage mount is
     // available, before scheduler kernel threads acquire ordinary credentials.
     PrepareDesktopHome();
+    brook::SessionLockConfigure();
 
     // ---- IO Benchmark (uncomment to run before compositor starts) ----
     // RunIOBenchmarkSuite();

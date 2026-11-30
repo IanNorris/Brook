@@ -1001,6 +1001,10 @@ target_compile_definitions(test_debug_hardware_recovery PRIVATE BROOK_SSD_AUTO_R
 add_host_test(test_recovery_debug_policy)
 add_host_test(test_debug_bridge_v3_policy)
 target_compile_options(test_debug_bridge_v3_policy PRIVATE "-iquote${BROOK_ROOT}/src/kernel/src")
+add_host_test(test_session_lock "${BROOK_ROOT}/src/kernel/src/session_lock_crypto.cpp"
+    "${BROOK_ROOT}/src/third_party/monocypher/monocypher.c")
+target_compile_options(test_session_lock PRIVATE "-iquote${BROOK_ROOT}/src/kernel/src"
+    "-iquote${BROOK_ROOT}/src/third_party/monocypher")
 add_host_test(test_display_power)
 target_compile_options(test_display_power PRIVATE "-iquote${BROOK_ROOT}/src/kernel/src")
 add_host_test(test_intel_bdw_inventory)

@@ -1,3 +1,4 @@
+#include "session_lock.h"
 #include "path_limits.h"
 #pragma once
 #include "proc_wait_info.h"
@@ -666,12 +667,18 @@ inline void ProcessInputPush(Process* proc, const InputEvent& ev)
 // Pop an input event from a process's per-process queue (non-blocking).
 inline bool ProcessInputPop(Process* proc, InputEvent* out)
 {
-    uint32_t tail = __atomic_load_n(&proc->inputTail, __ATOMIC_ACQUIRE);
-    if (tail == __atomic_load_n(&proc->inputHead, __ATOMIC_ACQUIRE))
-        return false;
-    *out = proc->inputQueue[tail];
-    __atomic_store_n(&proc->inputTail, (tail + 1) % Process::INPUT_QUEUE_SIZE, __ATOMIC_RELEASE);
-    return true;
+    while (!brook::SessionLocked()) {
+        uint32_t tail = __atomic_load_n(&proc->inputTail, __ATOMIC_ACQUIRE);
+        if (tail == __atomic_load_n(&proc->inputHead, __ATOMIC_ACQUIRE)) return false;
+        const InputEvent event = proc->inputQueue[tail];
+        __atomic_store_n(&proc->inputTail, (tail + 1) % Process::INPUT_QUEUE_SIZE, __ATOMIC_RELEASE);
+        const uint64_t cutoff = SessionLockInputCutoff();
+        if (!SessionLocked() && (!cutoff || event.sequence > cutoff)) {
+            *out = event;
+            return true;
+        }
+    }
+    return false;
 }
 
 // Kernel thread entry point signature.

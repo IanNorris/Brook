@@ -1,3 +1,4 @@
+#include "session_lock.h"
 #include "fido_hidraw.h"
 // syscall_poll.cpp -- poll/ppoll/select/pselect6 and shared wait-deadline helpers.
 //
@@ -164,7 +165,7 @@ retry_poll:
         {
             if (fds[i].events & POLLIN)
             {
-                if (InputHasEvents())
+                if ((!SessionLocked() && InputHasEvents()))
                 {
                     fds[i].revents |= POLLIN;
                     ready++;
@@ -412,7 +413,7 @@ retry_poll:
             if (fde->type == FdType::TimerFd && fde->handle && (fds[i].events & POLLIN) &&
                 TimerFdReady(static_cast<TimerFdData*>(fde->handle)))
             { ready++; break; }
-            if (fde->type == FdType::DevKeyboard && (fds[i].events & POLLIN) && InputHasEvents())
+            if (fde->type == FdType::DevKeyboard && (fds[i].events & POLLIN) && (!SessionLocked() && InputHasEvents()))
             { ready++; break; }
             if(fde->type==FdType::NetlinkSocket && NetlinkReady(static_cast<NetlinkSocket*>(fde->handle),fds[i].events)){++ready;break;}
             if(fde->type==FdType::Inotify && fde->handle && InotifyReady(static_cast<InotifyHandle*>(fde->handle),fds[i].events)){++ready;break;}

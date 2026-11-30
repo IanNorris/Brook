@@ -345,6 +345,8 @@ add_executable(kernel
     src/compositor_scene.cpp
     src/window.cpp
     src/agent_status.cpp
+    src/session_lock.cpp
+    src/session_lock_crypto.cpp
     src/desktop_disk_popup.cpp
     src/desktop_stats_popup.cpp
     src/desktop_task_manager.cpp
@@ -494,6 +496,10 @@ target_include_directories(kernel PRIVATE
     "${BROOK_ROOT}/src/third_party/lz4"          # lz4.h
 )
 
+set(monocypher "${BROOK_ROOT}/src/third_party/monocypher")
+target_sources(kernel PRIVATE "${monocypher}/monocypher.c")
+target_include_directories(kernel PRIVATE "${monocypher}")
+
 if(BROOK_BRIDGE_V3)
     set(operator_keys "")
     set(policy_bytes 0)
@@ -526,10 +532,9 @@ if(BROOK_BRIDGE_V3)
     endforeach()
     string(REPLACE "\n" "\\n" operator_keys_literal "${operator_keys}")
     configure_file(src/debug_bridge_v3_keys.h.in debug_bridge_v3_keys.h @ONLY)
-    set(monocypher "${BROOK_ROOT}/src/third_party/monocypher")
     target_sources(kernel PRIVATE src/debug_bridge_v3.cpp
         "${BROOK_ROOT}/src/shared/update/bridge_v3.c"
-        "${monocypher}/monocypher.c" "${monocypher}/monocypher-ed25519.c")
+        "${monocypher}/monocypher-ed25519.c")
     target_include_directories(kernel PRIVATE "${CMAKE_CURRENT_BINARY_DIR}" "${monocypher}")
     target_compile_definitions(kernel PRIVATE BROOK_BRIDGE_V3=1)
 endif()

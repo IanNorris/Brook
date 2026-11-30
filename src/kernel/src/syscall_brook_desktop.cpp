@@ -1,3 +1,4 @@
+#include "session_lock.h"
 #include "intel_bdw_scanout_target.h"
 // syscall_brook_desktop.cpp -- Brook desktop syscalls: layer capture, scene graph, debug frame, overlay.
 //
@@ -216,6 +217,7 @@ static int64_t CaptureDesktopBackdrop(uint64_t owner,uint64_t op,uint64_t addres
 #endif
 int64_t sys_brook_desktop_layers(uint64_t op,uint64_t address,uint64_t size,uint64_t a,uint64_t b,uint64_t c)
 {
+    if (brook::SessionLocked()) return -13;
 #if (defined(BROOK_SSD_AUTO_RECOVERY) || defined(BROOK_NV_DISPLAY)) && !defined(BROOK_HOST_TEST)
     auto* proc=ProcessCurrent();if(!proc)return -ESRCH;
     KernelOperationGuard operation(proc);
@@ -497,7 +499,7 @@ int64_t sys_brook_scene_ctl(uint64_t fd,uint64_t op,uint64_t arg,uint64_t size,
 int64_t sys_brook_debug_frame(uint64_t op,uint64_t token,uint64_t destination,uint64_t length,uint64_t offset,uint64_t reserved)
 {
     auto* proc=ProcessCurrent();if(!proc)return -ESRCH;
-    if(proc->euid!=0)return -EPERM;
+    if(proc->euid!=0 || proc->userNamespace)return -EPERM;
     KernelOperationGuard operation(proc);
     if(reserved || token>0xffffffffULL)return -EINVAL;
     const uint64_t owner=proc->incarnation;
@@ -576,6 +578,7 @@ int64_t sys_brook_debug_frame(uint64_t op,uint64_t token,uint64_t destination,ui
 // lease; it shares the single capture slot with root debug screenshots.
 int64_t sys_brook_desktop_overlay(uint64_t op,uint64_t token,uint64_t destination,uint64_t length,uint64_t offset,uint64_t reserved)
 {
+    if (brook::SessionLocked()) return -13;
 #if (defined(BROOK_SSD_AUTO_RECOVERY) || defined(BROOK_NV_DISPLAY)) && !defined(BROOK_HOST_TEST)
     auto* proc=ProcessCurrent();if(!proc)return -ESRCH;
     KernelOperationGuard operation(proc);

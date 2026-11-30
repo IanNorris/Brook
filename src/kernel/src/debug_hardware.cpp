@@ -1,3 +1,4 @@
+#include "session_lock.h"
 #include "debug_hardware.h"
 #include "agent_status.h"
 #include "debug_epoch.h"
@@ -954,6 +955,7 @@ bool DebugHardwareHandleCommand(const char* command,uint32_t length){
             r.text(",\"kernel_sha256\":null,\"kernel_sha256_source\":\"unavailable_loader_elf_digest\"");
         }
 #endif
+        if (SessionLockEnabled()) r.text(",\"session_lock_api\":1");
         r.text(",\"backlight_api\":1,\"pci_inventory_api\":1,\"build_id\":");r.quoted(BuildGitHash());r.text(",\"build_date\":");r.quoted(BuildDate());
         HardwarePayloadId(r);
         r.text(",");r.field("logical_cpus",SmpGetCpuCount());
@@ -2184,6 +2186,24 @@ bool DebugHardwareHandleCommand(const char* command,uint32_t length){
         }
         r.text("]}\n");r.send();return true;
     }
+#if !defined(BROOK_HOST_TEST)
+    const bool lockStatus=!strcmp(command,"bridge hardware lock-status");
+    if (lockStatus || !strcmp(command,"bridge hardware unlock")) {
+        if (!DebugChannelReplyAuthenticated()) {
+            DebugChannelSend("{\"session_lock_error\":\"Authenticated operator required\"}\n");
+            return true;
+        }
+        const bool accepted=lockStatus || SessionLockOperatorUnlock();
+        Reply r;
+        r.text("{\"session_lock_api\":1,\"enabled\":");r.text(SessionLockEnabled()?"true":"false");
+        const auto view=SessionLockRead();
+        r.text(",\"locked\":");r.text(view.locked?"true":"false");
+        r.text(",\"password_check\":");r.number(uint32_t(view.result));
+        r.text(",");r.field("retry_ms",view.retryMs);
+        r.text(",\"accepted\":");r.text(accepted?"true":"false");
+        r.text("}\n");r.send();return true;
+    }
+#endif
     constexpr char backlightPrefix[]="bridge hardware backlight ";
     if(Prefix(command,backlightPrefix)){
         const char* p=command+sizeof(backlightPrefix)-1;bool ok=true;
@@ -2363,7 +2383,8 @@ bool DebugHardwareHandleCommand(const char* command,uint32_t length){
             reply.text(",\"visible\":"); reply.text(view.visible ? "true" : "false");
             reply.text(",\"prompt_id\":"); reply.number(view.promptId);
             reply.text(",\"result\":"); reply.quoted(AgentResultName(view.result));
-            reply.text(",\"input\":"); reply.quoted(view.paused ? "paused" :
+            reply.text(",\"desktop_locked\":"); reply.text(SessionLocked() ? "true" : "false");
+            reply.text(",\"input\":"); reply.quoted(SessionLocked() ? "locked" : view.paused ? "paused" :
                                                        (view.manual || view.chat) ? "local" : view.active ? "agent" : "free");
             reply.text(",\"pause_id\":"); reply.number(view.pauseId);
             reply.text(",\"pause_acknowledged\":"); reply.text(view.acknowledged ? "true" : "false");

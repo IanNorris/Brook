@@ -213,6 +213,22 @@ class Hardware:
     def command(self,session,command,**_):
         with self.session_lock(session) as data:return self.guest(data,command)
 
+    def _session_lock_command(self, data, verb):
+        if session_auth_mode(data) != 'v3':
+            raise ValueError('Session lock needs an authenticated v3 session')
+        result = self.guest(data, f'bridge hardware {verb}')
+        if result.get('session_lock_api') != 1:
+            raise RuntimeError(result.get('session_lock_error', 'Session lock unavailable on this boot'))
+        return result
+
+    def lock_status(self, session, **_):
+        with self.session_lock(session) as data:
+            return self._session_lock_command(data, 'lock-status')
+
+    def unlock(self, session, **_):
+        with self.session_lock(session) as data:
+            return self._session_lock_command(data, 'unlock')
+
     AGENT_EVENTS = ("message", "pause", "resume", "done", "skip", "ill_do_it", "give_back")
 
     def agent_status_id(self, session, **_):
@@ -291,10 +307,16 @@ class Hardware:
                 cmds.append('inject combo '+keys)
         results=[]
         with self.session_lock(session) as data:
+            if data.get('guest_capabilities', {}).get('session_lock_api') == 1:
+                lock = self._session_lock_command(data, 'lock-status')
+                if lock.get('locked'):
+                    return {'session':session,'completed':0,'requested':len(cmds),
+                            'results':[], 'reason':'Desktop is locked'}
             for c in cmds:
                 r=self.guest(data,c)
                 reply=r.get('reply','') if isinstance(r,dict) else str(r)
-                ok=isinstance(reply,str) and reply.startswith('inject:')
+                ok=(isinstance(reply,str) and reply.startswith('inject:') and
+                    'desktop is locked' not in reply and 'agent is paused' not in reply)
                 results.append({'command':c,'reply':reply,'ok':ok})
                 if not ok:break
         return {'session':session,'completed':sum(1 for x in results if x['ok']),'requested':len(cmds),'results':results}

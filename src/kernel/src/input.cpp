@@ -1,3 +1,4 @@
+#include "session_lock.h"
 #include "input.h"
 #include "boot_timing_runtime.h"
 #include "serial.h"
@@ -145,11 +146,12 @@ bool InputRegisterRemote(InputDevice* dev)
 
 bool InputPollEvent(InputEvent* out)
 {
-    return InputPollSeatEvent(out, nullptr);
+    return !SessionLocked() && InputPollSeatEvent(out, nullptr);
 }
 
 bool InputPollSeatEvent(InputEvent* out, bool* localSeat)
 {
+    if (!localSeat && SessionLocked()) return false;
     // Round-robin across devices so no single device starves others.
     for (uint32_t i = 0; i < g_inputDeviceCount; ++i)
     {

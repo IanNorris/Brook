@@ -3,6 +3,7 @@
 // Split from syscall.cpp.
 // Adapted from Enkel OS (IanNorris/Enkel, MIT license).
 
+#include "session_lock.h"
 #include "cpu.h"
 #include "user_access_scope.h"
 #include "drm_map_tokens.h"
@@ -499,6 +500,7 @@ static int64_t sys_mmapImpl(uint64_t addr, uint64_t length, uint64_t prot,
                 return UserMappingCreate(proc,proc->addressSpace,request);
             }
             source->borrowedPhysical=!source->kernelBase;source->physicalBase=physical;
+            if(source->borrowedPhysical && SessionLockEnabled()) return -13;
             // Raw /dev/fb0 must agree with the kernel's physical cache type.
             // Managed per-process VFB RAM keeps its ordinary write-back mapping.
             if(source->borrowedPhysical && ((physical&4095) ||
