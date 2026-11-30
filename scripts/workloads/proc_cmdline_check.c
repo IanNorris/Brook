@@ -78,7 +78,7 @@ static void *change_mappings(void *unused)
     return NULL;
 }
 
-static int mapping_storm(void)
+static int mapping_storm(const char *file_path)
 {
     int ready[2];
     CHECK(pipe(ready) == 0);
@@ -87,7 +87,7 @@ static int mapping_storm(void)
     if (!target) {
         close(ready[0]);
         CHECK(!prctl(PR_SET_NAME, "proc-map-target", 0, 0, 0));
-        mapping_fd = open("/proc/self/exe", O_RDONLY);
+        mapping_fd = open(file_path, O_RDONLY);
         CHECK(mapping_fd >= 0);
         pthread_t workers[6];
         for (size_t i = 0; i < sizeof(workers) / sizeof(*workers); ++i)
@@ -136,7 +136,8 @@ static int mapping_storm(void)
 }
 
 int main(int argc,char **argv) {
-    if(argc==2 && !strcmp(argv[1],"--mapping-storm")) return mapping_storm();
+    if (argc >= 2 && !strcmp(argv[1], "--mapping-storm"))
+        return mapping_storm(argc == 3 ? argv[2] : "/proc/self/exe");
     if(argc==4 && !strcmp(argv[1],"--after-exec")) {
         int input=atoi(argv[2]),output=atoi(argv[3]);
         token_write(output,'X');token_read(input,'Q');return 0;
