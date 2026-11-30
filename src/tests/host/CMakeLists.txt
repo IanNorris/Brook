@@ -1380,6 +1380,8 @@ add_host_test(test_rtx_stick_update
     "${BROOK_ROOT}/src/third_party/monocypher/monocypher.c"
     "${BROOK_ROOT}/src/third_party/monocypher/monocypher-ed25519.c")
 target_include_directories(test_rtx_stick_update PRIVATE "${BROOK_ROOT}/src/third_party/monocypher")
+add_host_test(test_rtx_stick_browse)
+target_compile_options(test_rtx_stick_browse PRIVATE "-iquote${BROOK_ROOT}/src/kernel/src")
 
 # Debug-channel inject verbs: button / relative-motion argument parsing (net.cpp).
 add_host_test(test_inject_parse)

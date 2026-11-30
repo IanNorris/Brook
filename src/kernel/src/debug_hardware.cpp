@@ -56,6 +56,7 @@ extern "C" void NvDisplayMarkWritten(); // debug_hardware.cpp: pre-reset GPU res
 #include "input.h"
 #include "process.h"
 #include "memory/virtual_memory.h"
+#include "memory/heap.h"
 #include "cpu.h"
 #include "panic_snapshot.h"
 #include "intel_bdw_gtt_probe.h"
@@ -954,6 +955,30 @@ bool DebugHardwareHandleCommand(const char* command,uint32_t length){
     if(!strcmp(command,"bridge hardware gpu-reset status")){NvGpuResetStatus();return true;}
 #endif
 #if !defined(BROOK_HOST_TEST)
+    if (!strcmp(command, "bridge hardware boot-partitions")) {
+        auto* rows = static_cast<BootStickGptEntry*>(kmalloc(BootStickGptEntryLimit * sizeof(BootStickGptEntry)));
+        char disk[6]{};
+        const int count = rows ? BootStickGptEntries(rows, BootStickGptEntryLimit, disk) : -12;
+        Reply header;
+        header.text("{\"boot_partitions\":");
+        header.number(count < 0 ? 0 : uint64_t(count));
+        header.text(",\"errno\":"); header.number(count < 0 ? uint64_t(-count) : 0);
+        header.text("}\n"); header.send();
+        for (int i = 0; i < count; ++i) {
+            const auto& row = rows[i];
+            Reply out;
+            out.text("{\"disk\":"); out.quoted(disk);
+            out.text(","); out.field("entry", row.number);
+            out.text(",\"type_guid\":"); out.quoted(row.type);
+            out.text(","); out.field("first_lba", row.first);
+            out.text(","); out.field("last_lba", row.last);
+            out.text(row.loaderVolume ? ",\"loader\":true" : ",\"loader\":false");
+            out.text(",\"gpt_label\":"); out.quoted(row.name);
+            out.text("}\n"); out.send();
+        }
+        if (rows) kfree(rows);
+        return true;
+    }
     if(!strcmp(command,"bridge hardware loader-breadcrumb")){
         // LOADER.TXT / HALT.TXT from the loader volume (read-only arm). Text fields, JSON-quoted.
         static char buf[260];Reply r;r.text("{\"loader_breadcrumb\":1");
