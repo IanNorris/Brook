@@ -508,17 +508,23 @@ static void TestBar1SizeCap() {
 
     DeviceInfo dev;
     dev.valid = true;
-    dev.bar1_bytes = kBytes;
+    dev.bar1_bytes = kStaticBytes;
     dev.fixed_bar_gart_overflow = true;
     dev.bar1_pool_programs = parsed;
     Backend backend = kFakeBe;
+    backend.vram_free = [](void* ctx, uint64_t pa, uint64_t bytes) {
+        assert(static_cast<Fake*>(ctx)->visible.Release(pa, bytes));
+    };
     backend.memory_stats = [](void* ctx, MemoryStats* out) {
         const auto& pool = static_cast<const Fake*>(ctx)->visible;
         out->visible_bytes = pool.Total();
         out->visible_free_bytes = pool.Free();
         return true;
     };
-    g_fake.visible.Init(kPoolBegin, kPoolEnd);
+    constexpr uint64_t base = 6ull << 30;
+    const uint64_t split = base + kStaticWindows[0].Size();
+    g_fake.visible.Init(base, split);
+    assert(g_fake.visible.AddRange(split, base + kStaticBytes));
     static File file;
     file.Init(&dev, &backend);
     file.memory_owner = MemoryOwnerCreate(44);
@@ -543,16 +549,16 @@ static void TestBar1SizeCap() {
     GemNew local{}, sys{};
     assert(alloc(sys, strict, limit + 1) == kENOMEM);
     assert(alloc(sys, eligible, limit + 1) == 0 && sys.info.domain == (GEM_DOMAIN_GART | GEM_DOMAIN_MAPPABLE));
-    assert(query(GP_VRAM_BAR_SIZE) == kBytes && query(GP_BROOK_VISIBLE_FREE) == kBytes);
+    assert(query(GP_VRAM_BAR_SIZE) == kStaticBytes && query(GP_BROOK_VISIBLE_FREE) == kStaticBytes);
     assert(alloc(local, strict, limit) == 0 && local.info.domain == strict);
-    assert(query(GP_BROOK_VISIBLE_FREE) == kBytes - limit);
+    assert(query(GP_BROOK_VISIBLE_FREE) == kStaticBytes - limit);
     Shared* shared = nullptr;
     assert(PrimeExport(file, local.info.handle, &shared) == 0);
     GemClose close{local.info.handle, 0};
     assert(Io(file, NR_GEM_CLOSE, close) == 0);
     assert(ReadMemoryOwner(file.memory_owner).bar_pool_bytes == limit);
     SharedUnref(shared);
-    assert(query(GP_BROOK_VISIBLE_FREE) == kBytes && ReadMemoryOwner(file.memory_owner).bar_pool_bytes == 0);
+    assert(query(GP_BROOK_VISIBLE_FREE) == kStaticBytes && ReadMemoryOwner(file.memory_owner).bar_pool_bytes == 0);
 
     const uint64_t sizes[] = {64ull << 10, 512ull << 10, limit, 8ull << 20, (8ull << 20) + kPage};
     for (uint64_t size : sizes)
@@ -565,8 +571,12 @@ static void TestBar1SizeCap() {
     assert(counts.bar_sizes[2].pool.count == 2 && counts.bar_sizes[2].pool.bytes == 2 * limit);
     assert(counts.bar_sizes[3].oversize.count == 3 && counts.bar_sizes[3].oversize.bytes == 2 * (limit + kPage) + (8ull << 20));
     assert(counts.bar_sizes[4].oversize.count == 1 && counts.bar_sizes[4].oversize.bytes == (8ull << 20) + kPage);
+    for (unsigned i = 0; i < 38; ++i)
+        assert(alloc(local, eligible, limit) == 0 && local.info.domain == strict);
+    assert(query(GP_VRAM_BAR_SIZE) == kStaticBytes);
+    assert(ReadMemoryOwner(file.memory_owner).bar_pool_bytes > 76 * kMiB);
     file.Close();
-    assert(g_fake.visible.Free() == kBytes && g_fake.sys.empty());
+    assert(g_fake.visible.Free() == kStaticBytes && g_fake.sys.empty());
     g_fake.visible.Init(0, 0);
 }
 static void TestBar1ProgramFilter() {
@@ -627,6 +637,70 @@ static void TestBar1ProgramFilter() {
     assert(g_fake.visible.Free() == kBytes && g_fake.sys.empty());
     g_fake.visible.Init(0, 0);
 }
+static void TestStaticBar1() {
+    using namespace brook::nvbar1;
+    constexpr uint64_t base = 6ull << 30, granule = VramHeap::kGranule;
+    static_assert(kStaticBytes == 186 * kMiB);
+    static_assert(StaticDisplayFits(16384, 2160, 0, 255 * kMiB, 256 * kMiB));
+    static_assert(!StaticDisplayFits(7680, 1080, 0, 255 * kMiB, 256 * kMiB));
+    const bool cpuSlot[] = {true, false, true, false, false, false};
+    static bool poolPage[kApertureBytes / granule];
+    for (uint64_t offset = 0; offset < kStaticBytes; offset += granule) {
+        const uint64_t bar = StaticBarOffset(offset);
+        assert(!poolPage[bar / granule] && !StaticDisplayAlias(bar, granule));
+        poolPage[bar / granule] = true;
+    }
+    // Model both heads' CPU slots, per-word debug writes and bulk fills,
+    // including fills spanning a boundary. The drain word/instmem stay out.
+    for (unsigned slot = 0; slot < 6; ++slot) {
+        const auto offset = slot * kScanoutSlot;
+        assert(StaticDisplayAlias(offset, 16384ull * 2160) == cpuSlot[slot]);
+        assert(StaticDisplayAlias(offset, 4) == cpuSlot[slot]);
+        assert(poolPage[offset / granule] != cpuSlot[slot]);
+    }
+    assert(!StaticDisplayAlias(kScanoutSlot - 4, 8));
+    assert(!StaticDisplayAlias(3 * kScanoutSlot - 4, 8));
+    assert(StaticDisplayAlias(kPoolEnd, kApertureBytes - kPoolEnd));
+
+    DeviceInfo dev;
+    dev.valid = true;
+    dev.bar1_bytes = kStaticBytes;
+    dev.fixed_bar_gart_overflow = true;
+    const auto split = base + kStaticWindows[0].Size();
+    g_fake.visible.Init(base, split);
+    assert(g_fake.visible.AddRange(split, base + kStaticBytes));
+    Backend be = kFakeBe;
+    be.vram_free = [](void* context, uint64_t pa, uint64_t bytes) {
+        assert(static_cast<Fake*>(context)->visible.Release(pa, bytes));
+    };
+    static File file;
+    file.Init(&dev, &be);
+    file.memory_owner = MemoryOwnerCreate(44);
+    auto* owner = file.memory_owner;
+    MemoryOwnerRef(owner);
+    constexpr uint32_t domain = GEM_DOMAIN_VRAM | GEM_DOMAIN_MAPPABLE;
+    GemNew impossible{};
+    impossible.info.size = kStaticWindows[1].Size() + granule;
+    impossible.info.domain = domain;
+    assert(NvIo(file, NV_GEM_NEW, &impossible, sizeof(impossible)) == kENOMEM);
+    GemNew request{};
+    assert(NewBo(file, kStaticWindows[1].Size(), domain, 0, &request));
+    auto* bo = FindBo(file, request.info.handle);
+    assert(bo && bo->backing == split && StaticBarOffset(bo->backing - base) == kStaticWindows[1].begin);
+    assert(NewBo(file, kStaticWindows[0].Size(), domain, 0));
+    assert(!g_fake.visible.Free());
+    assert(NewBo(file, granule, domain | GEM_DOMAIN_GART, 0, &request));
+    assert(request.info.domain == (GEM_DOMAIN_GART | GEM_DOMAIN_MAPPABLE));
+    auto counters = ReadMemoryOwner(owner);
+    assert(counters.bar_pool_bytes == kStaticBytes && counters.gart_bytes == granule && counters.bar_overflows == 1);
+    file.Close();
+    counters = ReadMemoryOwner(owner);
+    assert(counters.bar_pool_bytes == 0 && counters.gart_bytes == 0 && counters.bar_overflows == 1);
+    MemoryOwnerUnref(owner);
+    assert(g_fake.visible.Free() == kStaticBytes && g_fake.sys.empty());
+    g_fake.visible.Init(0, 0);
+}
+
 static void TestMemory(const DeviceInfo& dev) {
     g_fake.vram.Init(0x140000000ull, 0x140000000ull + (8ull << 20));   // 8 MiB of VRAM for the test
     g_fake.visible.Init(brook::nvbar1::kPoolBegin, brook::nvbar1::kPoolEnd);
@@ -1329,6 +1403,7 @@ int main() {
     TestFixedBarOverflow();
     TestBar1ProgramFilter();
     TestBar1SizeCap();
+    TestStaticBar1();
     TestVramHeap();
     DeviceInfo dev;
     dev.valid = true; dev.chipset = 0x164; dev.revision = 0xa1; dev.pci_device = 0x1e87;

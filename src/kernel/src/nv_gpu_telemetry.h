@@ -120,7 +120,7 @@ inline bool SummariseUtil(const uint8_t* p, uint32_t size, uint64_t after_ns, Ut
 }
 
 // ---- memory placement (nv-drm owners): VRAM vs GART (sysmem) bytes.
-struct OwnerBytes { uint32_t pid = 0; uint64_t vram = 0, gart = 0, fallbacks = 0; char comm[16] = {}; };
+struct OwnerBytes { uint32_t pid = 0; uint64_t vram = 0, gart = 0, fallbacks = 0, bar = 0, bar_overflows = 0; char comm[16] = {}; };
 inline uint32_t Permille(uint64_t part, uint64_t whole) {
     if (!whole) return 0;
     const uint64_t p = part * 1000 / whole;

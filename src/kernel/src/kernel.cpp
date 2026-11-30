@@ -671,17 +671,6 @@ __attribute__((noreturn)) static void KernelMainBody(brook::BootProtocol* bootPr
     brook::KPuts("\nKernel running.\n");
     brook::BootLogoProgress(20, "ACPI");
 
-    // ---- SMP: boot Application Processors ----
-    if (acpiOk)
-    {
-        uint32_t cpuCount = brook::SmpInit();
-        brook::KPrintf("SMP          %u CPU(s) online\n", cpuCount);
-        // APs now wait in their bootstrap loop and can answer the TSC
-        // rendezvous. Decide the elapsed clock before any user process.
-        brook::TscClockSelect();
-    }
-    brook::BootLogoProgress(30, "SMP");
-
     // ---- Device / VFS layer ----
     brook::BootLogoProgress(35, "Filesystem");
     brook::VfsInit();
@@ -785,6 +774,21 @@ __attribute__((noreturn)) static void KernelMainBody(brook::BootProtocol* bootPr
 #endif
     if(const int keyPolicy=brook::FatFsProtectBootKey())
         KernelPanic("initrd: hardware update key policy failed (%d)",keyPolicy);
+
+#if defined(BROOK_NV_GSP) && defined(BROOK_NV_DISPLAY)
+    brook::NvGspPrepareStaticBar1(bootProtocol);
+#endif
+
+    // ---- SMP: boot Application Processors ----
+    if (acpiOk)
+    {
+        uint32_t cpuCount = brook::SmpInit();
+        brook::KPrintf("SMP          %u CPU(s) online\n", cpuCount);
+        // APs now wait in their bootstrap loop and can answer the TSC
+        // rendezvous. Decide the elapsed clock before any user process.
+        brook::TscClockSelect();
+    }
+    brook::BootLogoProgress(40, "SMP");
 
     // Child attachments require the root identity to exist first.
     brook::VfsMount("/proc", "procfs", 0);

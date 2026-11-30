@@ -28,4 +28,37 @@ constexpr bool DisplayFits(uint32_t pitch, uint32_t height, uint64_t surface,
 constexpr bool OverlapsWc(uint64_t offset, uint64_t size) {
     return size && offset < kWcEnd && (offset >= kPoolBegin || size > kPoolBegin - offset);
 }
+// Fixed 4K ring: A/B on head 0, C/D on head 1, then the two third slots.
+constexpr uint64_t kScanoutSlot = 34 * kMiB;
+struct Window {
+    uint64_t begin, end;
+    constexpr uint64_t Size() const { return end - begin; }
+    constexpr bool Overlaps(uint64_t start, uint64_t bytes) const {
+        return bytes && start < end && (start >= begin || bytes > begin - start);
+    }
+};
+constexpr Window kStaticWindows[] = {
+    {kScanoutSlot, 2 * kScanoutSlot},
+    {3 * kScanoutSlot, kPoolEnd},
+};
+constexpr uint64_t kStaticBytes = kStaticWindows[0].Size() + kStaticWindows[1].Size();
+
+constexpr bool StaticDisplayFits(uint32_t pitch, uint32_t height, uint64_t surface,
+                                 uint64_t instmem, uint64_t aperture) {
+    return surface == 0 && DisplayFits(pitch, height, surface, instmem, aperture) &&
+           ((uint64_t(pitch) * height + 2 * kMiB - 1) & ~(2 * kMiB - 1)) == kScanoutSlot;
+}
+
+constexpr bool StaticDisplayAlias(uint64_t start, uint64_t bytes) {
+    return bytes && start < kApertureBytes && bytes <= kApertureBytes - start &&
+           !kStaticWindows[0].Overlaps(start, bytes) && !kStaticWindows[1].Overlaps(start, bytes);
+}
+
+// One linear CPU mapping per BO. The allocator admits each window separately
+// even though their VRAM ranges are consecutive.
+constexpr uint64_t StaticBarOffset(uint64_t offset) {
+    const auto first = kStaticWindows[0];
+    return offset < first.Size() ? first.begin + offset :
+                                   kStaticWindows[1].begin + offset - first.Size();
+}
 }

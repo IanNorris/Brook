@@ -1036,7 +1036,7 @@ def parse_args(argv=None):
     p.add_argument('--nv-drm-bar1-vram', action='store_true',
                    help='opt in to strict CPU-visible local VRAM through the TU104 BAR1 identity map')
     p.add_argument('--nv-drm-bar1-pool', action='store_true',
-                   help='use the fixed 48 MiB BAR1 pool with GART overflow when requested')
+                   help='use the static 186 MiB BAR1 pool with GART overflow when requested')
     p.add_argument('--nv-drm-bar1-program', action='append', default=[], metavar='BASENAME',
                    help='reserve the fixed pool for this executable basename, repeatable')
     p.add_argument('--nv-drm-bar1-max-bo-kib', type=int, metavar='N',
@@ -1116,7 +1116,8 @@ def parse_args(argv=None):
         p.error('--nv-drm-bar1-aperture requires --nv-drm-bar1-vram')
     if (args.nv_drm_bar1_vram or args.nv_drm_bar1_pool) and (
             not (args.session == 'desktop' and args.nv_display and args.nv_gsp and args.nv_drm)
-            or args.nv_gsp_no_autostart or args.nv_gsp_no_bar1_identity or args.nv_gsp_headless_p4):
+            or args.nv_gsp_no_autostart or args.nv_gsp_no_bar1_identity or args.nv_gsp_headless_p4
+            or (args.nv_drm_bar1_pool and args.nv_gsp_no_ce_present)):
         flag = '--nv-drm-bar1-pool' if args.nv_drm_bar1_pool else '--nv-drm-bar1-vram'
         p.error(f'{flag} requires desktop NV display, GSP autostart, renderD130 and BAR1 identity')
     if args.nv_glass != bool(args.nv_glass_icd):

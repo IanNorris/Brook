@@ -203,7 +203,10 @@ inline int CePresentKick(Bus& bus, const ChipOps& c, VramIo& vram, CePresent& cp
     const bool layer = job.layer_phys != 0;
     const bool glass = job.video_src != 0;
     if (!job.width || !job.height) return 0;
-    if (glass) {
+    const bool readback = job.readback_phys != 0;
+    if (readback) {
+        if (job.src || job.n || layer || glass || job.width > 4096 || job.height > 2160) return 0;
+    } else if (glass) {
         if (job.src || job.n || layer || job.width > 8192 || job.height > 8192 || job.video_pitch < job.width * 4 ||
             (job.video_pitch & 3) || job.video_pitch > 8192 * 4) return 0;
     } else if (!job.src || job.src_stride_px < job.width || (!job.n && !layer) || job.n > 100) return 0;
@@ -215,13 +218,21 @@ inline int CePresentKick(Bus& bus, const ChipOps& c, VramIo& vram, CePresent& cp
     const uintptr_t end = s + (uint64_t(job.height - 1) * job.src_stride_px + job.width) * 4;
     const uintptr_t lo = s & ~uintptr_t(0xfff), hi = (end + 0xfff) & ~uintptr_t(0xfff);
     const bool inside = cp.bb_hi && lo >= cp.bb_lo && hi <= cp.bb_hi;
-    if (!glass && (!inside || v2p(cp.bb_lo) != cp.bb_pa_first || v2p(cp.bb_hi - 0x1000) != cp.bb_pa_last)) {
+    if (!glass && !readback && (!inside || v2p(cp.bb_lo) != cp.bb_pa_first || v2p(cp.bb_hi - 0x1000) != cp.bb_pa_last)) {
         if (!CeMapBackBuffer(bus, c, vram, cp, lo, hi, v2p)) { cp.broken = true; return -1; }
     }
     static uint32_t w[1024];   // one presenter, called under the nv-aux lock
     uint32_t n = 0;
     uint64_t bytes = 0;
-    if (glass) {
+    if (readback) {
+        const uint32_t row = job.width * 4;
+        bytes = uint64_t(row) * job.height;
+        if (!CeMapLayer(bus, c, vram, cp, job.readback_phys, bytes)) return 0;
+        const CeRect rect{kCeVaVram + job.dst_vram, kCeVaLayer + job.readback_phys,
+                          job.dst_pitch, row, row, job.height};
+        n += CeCopyWords(w + n, rect, false);
+        ++cp.st.rects;
+    } else if (glass) {
         const uint32_t row = job.width * 4;
         const uint64_t extent = uint64_t(job.video_pitch) * (job.height - 1) + row;
         if (!CeMapGlass(bus, c, vram, cp, job.video_src, extent)) {

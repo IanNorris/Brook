@@ -4,8 +4,10 @@
 // failure fallbacks and the head-0 invariant check, against the shared fake engine.
 #include "../test_nv_disp_head/head_fake.h"
 #include "nv_disp_driver.h"
+#include "nv_bar1_pool.h"
 #include "nv_disp_hole.h"
 #include "nv_glass_layout.h"
+#include "nv_ce_present_api.h"
 static Rom g_rom;
 
 struct DRig{
@@ -148,6 +150,34 @@ static void TestLoadv(){
      assert(f.Poll()==FlipState::Failed&&f.front==0&&f.st.completes==0);
      assert(!f.loadvLive&&f.loadvStuck==1&&f.fail==FlipFail::Timeout&&f.latchGraces==1);
      g.c.loadvFrozen=false;assert(g.d->Down0());}
+}
+static void TestStaticBar1Fallback() {
+    using namespace brook::nvbar1;
+    DRig g;
+    assert(g.d->Up0() && g.d->Up1());
+    g.d->f[0].SetThird(g.d->HeadZeroThird());
+    g.d->f[1].SetThird(g.d->HeadOneThird(g.d->f[1].surf[0]));
+    for (uint32_t head = 0; head < 2; ++head) {
+        auto& f = g.d->f[head];
+        assert(StaticDisplayAlias(f.surf[0].vram, SurfBytes(f.surf[0])));
+        assert(!StaticDisplayAlias(f.surf[1].vram, SurfBytes(f.surf[1])));
+        assert(!StaticDisplayAlias(f.surf[2].vram, SurfBytes(f.surf[2])));
+        const int8_t glass = f.Back(0);
+        assert(glass == 1 && f.Present(glass) >= 0);
+        for (unsigned i = 0; i < 5000 && f.front != glass; ++i) g.d->Tick();
+        assert(f.front == glass);
+        assert(f.Back(0) == 2);
+        // Glass loses its spare destination. Its software slot stays
+        // reachable once the old front retires.
+        for (unsigned i = 0; i < 5000 && f.ScanoutOwns(0); ++i) {
+            g.d->Tick();
+            f.ReleaseRetired(g.b.rd(RegLoadvCounter(f.head)));
+        }
+        assert(!f.ScanoutOwns(0) && f.Present(0) >= 0);
+        for (unsigned i = 0; i < 5000 && f.front != 0; ++i) g.d->Tick();
+        assert(f.front == 0);
+    }
+    g.d->Quiesce();
 }
 static void TestLateWindowUpdateKeepsFront(){
     DRig g;
@@ -494,9 +524,46 @@ static void TestGlassLayoutAndLease(){
     assert(leases.Presented(1,1,3050)&&leases.Reset(12));
     assert(!leases.KeepOnRetry(1,1,3060));
 }
+static void TestCaptureTimeoutDoesNotInterruptPresent(){
+    using namespace brook;
+    static unsigned captureKicks;
+    static int captureWait;
+    static unsigned presentKicks;
+    const NvCeOps presentation{
+        [](const NvCeJob&, uint64_t*, uint32_t* ticket) { *ticket = ++presentKicks; return 1; },
+        [](uint32_t, uint32_t) { return 1; }
+    };
+    const NvCeOps capture{
+        [](const NvCeJob&, uint64_t*, uint32_t* ticket) { *ticket = ++captureKicks; return 1; },
+        [](uint32_t ticket, uint32_t) { assert(ticket == captureKicks); return captureWait; }
+    };
+    NvCeReadback readback;
+    readback.SetOps(&capture);
+    NvCeJob job{};
+    uint64_t bytes = 0;
+    uint32_t ticket = 0;
+    assert(readback.Copy(job, &bytes, 20000) == 0 && captureKicks == 1 && readback.pending == 1);
+    assert(readback.Copy(job, &bytes, 20000) == 0 && captureKicks == 1);
+    assert(presentation.kick(job, &bytes, &ticket) == 1 && presentation.wait(ticket, 0) == 1);
+    captureWait = 1;
+    assert(readback.Copy(job, &bytes, 20000) == 1 && captureKicks == 2 && !readback.pending);
+    captureWait = -1;
+    assert(readback.Copy(job, &bytes, 20000) == -1 && captureKicks == 3 && !readback.Available());
+    assert(presentation.kick(job, &bytes, &ticket) == 1 && presentation.wait(ticket, 0) == 1);
+    assert(readback.Copy(job, &bytes, 20000) == 0 && captureKicks == 3 && presentKicks == 2);
+    NvCeReadback detached;
+    detached.SetOps(&capture);
+    captureWait = 0;
+    assert(detached.Copy(job, &bytes, 20000) == 0 && detached.pending);
+    detached.SetOps(nullptr);
+    detached.SetOps(&capture);
+    assert(!detached.Available() && captureKicks == 4);
+}
 int main(){
     TestGlassLayoutAndLease();
     TestLateWindowUpdateKeepsFront();
+    TestStaticBar1Fallback();
+    TestCaptureTimeoutDoesNotInterruptPresent();
     TestSubtractRect();TestHolePresent();TestGlassToSoftwareRepairsEverySlot();
     TestShadowDiff();TestUsToWrap();TestHeadOneThird();TestDown1WithQueuedFrame();
     TestOutput0();TestBothOutputs();TestFailures();TestPacing();TestLoadv();TestAgeRepair();TestTripleMailbox();TestVblankCounter();

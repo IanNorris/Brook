@@ -6,6 +6,9 @@
 #include <stdint.h>
 
 namespace brook {
+struct BootProtocol;
+// Read the pool configuration and prepare all CPU aliases before starting APs.
+void NvGspPrepareStaticBar1(const BootProtocol* boot);
 // Handles "bridge hardware nv-gsp ..."; false if the command is not ours.
 bool NvGspHandle(const char* command);
 // Called by nv-disp's desktop-start thread once head 0 presents: with /etc/nv-gsp set and

@@ -85,6 +85,10 @@ bool VmmInit(const BootProtocol* boot);
 void VmmInitFramebufferMemory(const BootProtocol* boot);
 #if defined(BROOK_NV_GSP) && defined(BROOK_NV_DISPLAY)
 bool VmmNvBar1WriteCombining(uint64_t bar1);
+void VmmPrepareNvStaticBar1(const BootProtocol* boot);
+bool VmmNvStaticBar1Ready(uint64_t bar1);
+bool VmmNvStaticBar1Prepared(uint64_t bar1);
+bool VmmNvBar1DisplayAlias(uint64_t bar1, uint64_t offset, uint64_t bytes);
 #endif
 bool VmmFramebufferWriteCombining();
 bool VmmFramebufferCacheFlags(uint64_t physical,uint64_t bytes,uint64_t& flags);

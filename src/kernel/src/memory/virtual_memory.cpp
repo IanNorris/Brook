@@ -431,6 +431,7 @@ static bool PrepareEarlyMmioWc(const BootProtocol* boot, EarlyFramebufferRange r
 
 #if defined(BROOK_NV_GSP) && defined(BROOK_NV_DISPLAY)
 static uint64_t g_nvBar1WcBase;
+static unsigned g_nvStaticBar1Wc;
 
 static void PrepareNvBar1Wc(const BootProtocol* boot, EarlyFramebufferRange fb)
 {
@@ -455,6 +456,43 @@ bool VmmNvBar1WriteCombining(uint64_t bar1)
 {
     return bar1 && bar1 == g_nvBar1WcBase && VmmFramebufferWriteCombining();
 }
+void VmmPrepareNvStaticBar1(const BootProtocol* boot)
+{
+    if (!VmmNvBar1WriteCombining(g_nvBar1WcBase) ||
+        !nvbar1::StaticDisplayFits(boot->framebuffer.stride, boot->framebuffer.height,
+                                   0, nvbar1::kWcEnd, nvbar1::kApertureBytes)) return;
+    // The BSP is still the only online CPU. Leave the existing WC range
+    // and the already live GOP framebuffer alone.
+    for (unsigned i = 0; i < 2; ++i) {
+        const auto w = nvbar1::kStaticWindows[i];
+        const auto end = w.end < nvbar1::kPoolBegin ? w.end : nvbar1::kPoolBegin;
+        if (PrepareEarlyMmioWc(boot, {g_nvBar1WcBase + w.begin, g_nvBar1WcBase + end}, false))
+            g_nvStaticBar1Wc |= 1u << i;
+    }
+}
+
+bool VmmNvStaticBar1Ready(uint64_t bar1)
+{
+    return VmmNvBar1WriteCombining(bar1) && g_nvStaticBar1Wc == 3;
+}
+
+bool VmmNvStaticBar1Prepared(uint64_t bar1)
+{
+    return VmmNvBar1WriteCombining(bar1) && g_nvStaticBar1Wc;
+}
+
+bool VmmNvBar1DisplayAlias(uint64_t bar1, uint64_t offset, uint64_t bytes)
+{
+    if (!VmmNvBar1WriteCombining(bar1)) return true;
+    if (nvbar1::OverlapsWc(offset, bytes)) return false;
+    if (VmmNvStaticBar1Ready(bar1)) return nvbar1::StaticDisplayAlias(offset, bytes);
+    for (unsigned i = 0; i < 2; ++i) {
+        if ((g_nvStaticBar1Wc & (1u << i)) && nvbar1::kStaticWindows[i].Overlaps(offset, bytes))
+            return false;
+    }
+    return true;
+}
+
 #endif
 
 void VmmInitFramebufferMemory(const BootProtocol* boot)

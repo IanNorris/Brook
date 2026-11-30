@@ -282,12 +282,14 @@ struct Rig {
         return m;
     }
     // CE presenter: a kept channel with the copy object bound (`nv-gsp ce-present on`).
-    M2Result CeOn(CePresent& cp) {
+    M2Result CeOn(CePresent& cp, uint32_t client = m2h::kClient, uint32_t chid = kM2Chid) {
         struct W { Rig* r; bool operator()() { return r->Wait(); } } wait{this};
         GspDoorbell<fake_gpu::FakeGpu, NoSync> bell{gpu, kChipTu104, sync};
         Pramin<fake_gpu::FakeGpu> vram(gpu, kChipTu104);
         cp.in = M2Inputs{};
         cp.in.keep = &cp.k;
+        cp.in.client = client;
+        cp.in.chid = chid;
         cp.in.si = last.si;
         cp.in.vram_lo = 0x108000000ull; cp.in.vram_hi = 0x108800000ull;
         auto sys = [&](M2Sys* s) { DmaRegion d; assert(arena(0x1000, &d)); s->cpu = d.cpu; s->bus = d.bus; s->bytes = d.bytes; };
@@ -754,6 +756,16 @@ int main(int argc, char** argv) {
         assert(cp.st.map_pages == 1);                                       // one 2 MiB PTE
         assert(r.CeFree(cp) == 7 && r.rm.objs.empty());
     }
+    // Capture uses a distinct RM client and chid. The fake RM models one
+    // channel at a time, so check independent kept-channel teardown here.
+    {
+        Rig r(I, 0x1); r.last = r.Run(); assert(r.last.init_done);
+        CePresent capture;
+        constexpr uint32_t client = m2h::kClient + 1;
+        assert(r.CeOn(capture, client, 5).ok() && capture.k.client == client);
+        assert(r.rm.objs.count(client) == 1 && r.rm.objs.count(m2h::kClient) == 0);
+        assert(r.CeFree(capture) == 7 && r.rm.objs.empty());
+    }
     // ---- Glass: pitch-linear video source outside low scanout VRAM
     {
         Rig r(I, 0x1); r.last = r.Run(); assert(r.last.init_done);
@@ -823,6 +835,20 @@ int main(int argc, char** argv) {
         }
         for (const auto slot : ring)checkSlot(slot);
         assert(cp.k.ptes == ptes);
+
+        DmaRegion captured{};
+        assert(r.arena(width * height * 4, &captured));
+        NvCeJob readback{};
+        readback.width = width; readback.height = height;
+        readback.dst_vram = ring[0]; readback.dst_pitch = destPitch;
+        readback.readback_phys = captured.bus;
+        assert(r.CePresentOnce(cp, readback, {}, &bytes) == 1 && bytes == uint64_t(width) * height * 4);
+        const auto* pixels = reinterpret_cast<const uint32_t*>(captured.cpu);
+        for (uint32_t y = 0; y < height; ++y)
+            for (uint32_t x = 0; x < width; ++x)
+                assert(pixels[y * width + x] == source[y][x]);
+        readback.video_src = video;
+        assert(r.CePresentOnce(cp, readback, {}, &bytes) == 0 && !cp.broken);
 
         job.video_src = cp.in.si.usable_hi - 4;
         assert(r.CePresentOnce(cp, job, {}, &bytes) == 0 && !cp.broken);

@@ -665,8 +665,11 @@ uint64_t g_visibleBar1 = 0;
 uint64_t g_apertureTableEnd = 0;
 nvbar1::FaultCounters g_apertureStats{};
 bool g_dynamicBar1 = false;
+uint64_t g_staticBar1Vram = 0;
+uint64_t g_staticBar1Reservation = 0;
 constexpr uint64_t kApertureHeapBytes = 1ull << 30;
-uint64_t EnableVisibleBar1();
+uint64_t EnableVisibleBar1(bool staticPool);
+bool NvdMemoryStats(void*, nvdrm::MemoryStats* out);
 uint8_t g_nvdPageShift = 12;
 bool g_nvdPageExperiment = false;
 bool g_nvGlassPriority = false;
@@ -872,7 +875,7 @@ FiniOutcome FiniCore(uint64_t rm_budget_us) {
 }
 void Fini() {
     Out o; o.raw("{\"nv_gsp\":\"fini\"");
-    if (__atomic_load_n(&g_visibleBar1, __ATOMIC_ACQUIRE)) {
+    if (__atomic_load_n(&g_visibleBar1, __ATOMIC_ACQUIRE) || g_staticBar1Reservation) {
         o.ks("refused", "BAR1 is owned by renderD130 for this boot"); o.send(); return;
     }
     if (g_finiDone) { o.ks("refused", "already ran this boot (no retry)"); o.send(); return; }
@@ -1104,7 +1107,11 @@ bool Bar1MapLocked(uint8_t shift) {
         g_bar1 = Bar1Map{}; g_bar1.status = "BAR1 table arena not in a client FB region"; return false;
     }
     KPrintf("nv-gsp: BAR1 identity tables in %s\n", pa.vram ? "VRAM (client FB arena 0x10ff00000)" : "sysmem (A/B)");
-    const uint64_t probes[3] = {0x0, 0x4343000, 0xff13000};   // GOP surface, a back buffer, the nv-disp instmem MiB
+    uint64_t back = 0x4343000;
+#if defined(BROOK_NV_DISPLAY)
+    if (VmmNvStaticBar1Prepared(g_bar1Phys)) back = 2 * nvbar1::kScanoutSlot;
+#endif
+    const uint64_t probes[3] = {0x0, back, 0xff13000};   // GOP, CPU-visible back slot, instmem
     g_bar1 = MapBar1Identity(g_bus, *ChipForBoot0(g_bus.rd32(0)), pa, g_static.bar1_pde, kBar1Bytes, probes, 3,
                              [](uint64_t off, uint32_t* v) { return Bar1Read(off, v); }, shift);
     g_apertureTableEnd = pa.vram && shift == 16 && g_bar1.ok() && g_bar1.invalidated
@@ -1260,7 +1267,7 @@ void Bar1Verb(int mode, uint8_t shift) {
         if (g_bar1Mapped) { o.ks("refused", "already mapped"); }
         else { SpinLockAcquire(lock); (void)Bar1MapLocked(shift); SpinLockRelease(lock); }
     } else if (mode == 2) {
-        if (__atomic_load_n(&g_visibleBar1, __ATOMIC_ACQUIRE))
+        if (__atomic_load_n(&g_visibleBar1, __ATOMIC_ACQUIRE) || g_staticBar1Reservation)
             o.ks("refused", "BAR1 is owned by renderD130 for this boot");
         else if (!g_bar1Mapped) o.ks("refused", "not mapped");
         else { SpinLockAcquire(lock); const bool ok = UnmapBar1Identity(g_bus, *c, g_bar1); SpinLockRelease(lock);
@@ -1286,6 +1293,9 @@ bool g_p5Done = false;
 uint64_t g_m3Scratch = 0;
 M3Buf g_m3Staging[2];
 CePresent g_cePresentState;   // `ce-present on`: the kept CE channel
+CePresent g_ceCaptureState;   // separate GP FIFO, semaphore and VAS for static-pool readback
+constexpr uint32_t kCeCaptureClient = m2h::kClient + 1, kCeCaptureChid = 5;
+constexpr uint64_t kCeCaptureArena = 2ull << 20;
 const char* Find(const char* h, const char* n) {
     for (; *h; ++h) { uint32_t i = 0; while (n[i] && h[i] == n[i]) ++i; if (!n[i]) return h; }
     return nullptr;
@@ -1394,8 +1404,13 @@ void P5(uint32_t chid, bool dev, bool m3 = false) {
 // 4 GiB + 128 MiB), then nv-disp's head-0 presents kick copies through g_ceOps (CeKickHook/CeWaitHook). `off` and every
 // RM fini (verb or pre-reset) clear the hook under the nv-aux lock first, then free the objects.
 uint32_t g_ceOnUs = 0; const char* g_ceOnStatus = "never"; const ChipOps* g_ceChip = nullptr;
-struct CeHookSync { void operator()() {
-    FlushRange(g_cePresentState.in.gpfifo.cpu, 0x1000); FlushRange(g_cePresentState.in.push.cpu, 0x1000); } };
+struct CeHookSync {
+    CePresent& channel;
+    void operator()() {
+        FlushRange(channel.in.gpfifo.cpu, 0x1000);
+        FlushRange(channel.in.push.cpu, 0x1000);
+    }
+};
 // Kernel VA -> physical. The direct map (2 MiB pages, where nv-disp's contiguous shadow
 // lives) is linear; VMALLOC pages go through the page tables.
 uint64_t CeV2P(uintptr_t a) {
@@ -1403,16 +1418,21 @@ uint64_t CeV2P(uintptr_t a) {
     const PhysicalAddress p = VmmVirtToPhys(KernelPageTable, VirtualAddress(a));
     return p ? p.raw() : 0;
 }
-int CeKickHook(const NvCeJob& job, uint64_t* bytes, uint32_t* ticket) {   // nv-aux lock held
+int CeKickChannel(CePresent& channel, const NvCeJob& job, uint64_t* bytes, uint32_t* ticket) {
     const ChipOps* c = g_ceChip;
     if (!c || !g_rmRunning) return 0;
     Pramin<Bar0Bus> pr(g_bus, *c);
     PraminIo vio{pr};
-    CeHookSync sync;
+    CeHookSync sync{channel};
     const bool rec = g_bus.rec; g_bus.rec = false;
-    const int r = CePresentKick(g_bus, *c, vio, g_cePresentState, job, CeV2P, sync, bytes, ticket);
+    const int r = CePresentKick(g_bus, *c, vio, channel, job, CeV2P, sync, bytes, ticket);
     g_bus.rec = rec;
     pr.Restore();
+    return r;
+}
+int CeKickHook(const NvCeJob& job, uint64_t* bytes, uint32_t* ticket) {   // nv-aux lock held
+    if (job.readback_phys) return 0;
+    const int r = CeKickChannel(g_cePresentState, job, bytes, ticket);
     if (r < 0) { g_cePresentState.active = false; g_ceActiveFlag = false; KPrintf("nv-gsp: CE present kick failed (%s)\n", g_cePresentState.last_error); }
     return r;
 }
@@ -1431,25 +1451,79 @@ int CeWaitHook(uint32_t ticket, uint32_t budget_us) {   // nv-aux lock held
     return r;
 }
 const NvCeOps g_ceOps{CeKickHook, CeWaitHook};
+int CeCaptureKickHook(const NvCeJob& job, uint64_t* bytes, uint32_t* ticket) {
+    if (!job.readback_phys) return 0;
+    return CeKickChannel(g_ceCaptureState, job, bytes, ticket);
+}
+int CeCaptureWaitHook(uint32_t ticket, uint32_t budget_us) {
+    if (!g_rmRunning) return -1;
+    const int r = CePresentWait(g_bus, g_ceCaptureState, ticket, budget_us, [] { __asm__ volatile("pause"); });
+    if (r < 0) g_ceCaptureState.active = false;
+    return r;
+}
+const NvCeOps g_ceCaptureOps{CeCaptureKickHook, CeCaptureWaitHook};
+
+M2Result CeStartChannel(CePresent& cp, const ChipOps& chip, uint64_t lo, uint64_t hi,
+                        uint32_t client, uint32_t chid) {
+    cp.in = M2Inputs{};
+    cp.in.keep = &cp.k; cp.in.si = g_static; cp.in.client = client; cp.in.chid = chid;
+    cp.in.vram_lo = lo; cp.in.vram_hi = hi;
+    auto dma = [](uint32_t bytes, M2Sys* page) {
+        DmaRegion region;
+        if (!RmAlloc(bytes, &region)) return false;
+        *page = {region.cpu, region.bus, region.bytes};
+        return true;
+    };
+    if (!dma(0x1000, &cp.in.gpfifo) || !dma(0x1000, &cp.in.push) || !dma(0x1000, &cp.in.sem)) {
+        M2Result failure;
+        failure.status = "no sysmem";
+        return failure;
+    }
+    Pramin<Bar0Bus> pr(g_bus, chip);
+    PraminIo vio{pr};
+    RmWait wait;
+    g_rm->wait_deadline_us = NowUs() + 5000000;
+    GspDoorbell<Bar0Bus, RmSync> bell{g_bus, chip, g_rmSync};
+    const uint64_t fenceEnd = NowUs() + 2000000;
+    auto fence = [&] { FlushRange(cp.in.sem.cpu, 64); g_bus.udelay(5); return NowUs() < fenceEnd; };
+    CeHookSync sync{cp};
+    const M2Result result = RunM2(g_bus, chip, vio, cp.in, g_rm->ch, g_rm->rx, g_rm->rxcap,
+                                 wait, bell, dma, fence, sync, CeExtra{});
+    pr.Restore();
+    cp.active = result.ok() && cp.k.kept;
+    cp.broken = !cp.active;
+    return result;
+}
+
 // Clear the hook (nv-aux lock: no present is mid-submission afterwards), then free the objects
 // while RM runs. wait_lock=false (pre-reset): try the lock for 100 ms.
 bool CePresentStop(bool wait_lock, uint32_t* freed) {
     *freed = 0;
-    if (!g_cePresentState.k.kept && !g_cePresentState.active) return true;
+    if (!g_cePresentState.k.kept && !g_ceCaptureState.k.kept && !g_cePresentState.active) return true;
     SpinLock* lock = NvAuxSharedLock();
     bool held = false;
     if (wait_lock) { SpinLockAcquire(lock); held = true; }
     else { const uint64_t end = NowUs() + 100000; while (!(held = SpinLockTryAcquire(lock)) && NowUs() < end) __asm__ volatile("pause"); }
-    if (held) NvDispSetCePresent(nullptr);   // finishes a kicked copy, then nv-disp copies with the CPU
+    if (held) {
+#if defined(BROOK_NV_DISPLAY)
+        NvDispSetCeReadback(nullptr);
+#endif
+        NvDispSetCePresent(nullptr);
+    }
+    g_ceCaptureState.active = false;
+    if (g_ceCaptureState.inflight) g_ceCaptureState.broken = true;
     g_cePresentState.active = false; g_ceActiveFlag = false;         // (without the lock: kicks are refused from here on)
     if (held) SpinLockRelease(lock);
-    if (g_cePresentState.k.kept && g_rmRunning && g_rm) {
+    if ((g_cePresentState.k.kept || g_ceCaptureState.k.kept) && g_rmRunning && g_rm) {
         RmWait wait; g_rm->wait_deadline_us = NowUs() + 1000000;
         const ChipOps* c = ChipForBoot0(g_bus.rd32(0));
         GspDoorbell<Bar0Bus, RmSync> bell{g_bus, *c, g_rmSync};
         alignas(8) static uint8_t scratch[kRmApiBuf];
         RmApi<RmWait, GspDoorbell<Bar0Bus, RmSync>> api(g_rm->ch, g_rm->rx, g_rm->rxcap, wait, bell, scratch);
-        *freed = M2FreeKept(g_cePresentState.k, api);
+        const uint32_t captureObjects = g_ceCaptureState.k.nlive;
+        *freed = M2FreeKept(g_ceCaptureState.k, api);
+        if (*freed != captureObjects) g_ceCaptureState.broken = true;
+        *freed += M2FreeKept(g_cePresentState.k, api);
     }
     g_cePresentState.k.kept = false;
     return held;
@@ -1466,6 +1540,8 @@ void CeStatsJson(Out& o) {
       o.k("last_timeout"); o.raw("{"); o.kd("at_ms", t.at_us / 1000); o.kd("kick_age_us", t.kick_age_us); o.kd("poll_gap_us", t.poll_gap_us);
       o.kd("spin_us", t.spin_us); o.kh("sem", t.sem); o.kh("want", t.want); o.kd("polls", t.polls); o.kd("job_bytes", t.job_bytes); o.raw("}"); }
     o.kd("refused", st.refused); o.kd("timeouts", st.timeouts); o.kd("slot", cp.slot); o.kb("big_pages", cp.big);
+    o.kb("capture_active", g_ceCaptureState.active && !g_ceCaptureState.broken);
+    o.kd("capture_timeouts", g_ceCaptureState.st.timeouts);
     o.kd("wait_us_sum", st.wait_us_sum); o.kd("waits_blocked", st.waits_blocked); o.kd("inflight", cp.inflight);
     o.kh("bb_lo", cp.bb_lo); o.kh("bb_hi", cp.bb_hi); o.kd("pt_pages", cp.k.pt_pages); o.kd("ptes", cp.k.ptes);
     o.kh("arena_next", cp.k.arena.next);
@@ -1479,25 +1555,16 @@ void CePresentVerb(int mode) {   // 1 on, 2 off, 0 status
         if (!g_vramLayoutReady) { o.ks("refused", "no validated CE VRAM arena"); o.send(); return; }
         if (g_cePresentState.k.kept || g_cePresentState.broken) { o.ks("refused", "already on, or failed this boot"); o.send(); return; }
         CePresent& cp = g_cePresentState;
-        cp.in = M2Inputs{};
-        cp.in.keep = &cp.k; cp.in.si = g_static; cp.in.chid = kM2Chid;
-        cp.in.vram_lo = g_vramLayout.ce.lo; cp.in.vram_hi = g_vramLayout.ce.hi;
-        auto sys = [](M2Sys* m) { DmaRegion d; if (!RmAlloc(0x1000, &d)) return false; m->cpu = d.cpu; m->bus = d.bus; m->bytes = d.bytes; return true; };
-        if (!sys(&cp.in.gpfifo) || !sys(&cp.in.push) || !sys(&cp.in.sem)) { o.ks("refused", "no sysmem"); o.send(); return; }
         SpinLock* lock = NvAuxSharedLock();
         SpinLockAcquire(lock);
-        Pramin<Bar0Bus> pr(g_bus, *c);
-        PraminIo vio{pr};
-        RmWait wait; g_rm->wait_deadline_us = NowUs() + 5000000;
-        GspDoorbell<Bar0Bus, RmSync> bell{g_bus, *c, g_rmSync};
-        auto mthd = [](uint32_t bytes, M2Sys* m) { DmaRegion d; if (!RmAlloc(bytes, &d)) return false;
-            m->cpu = d.cpu; m->bus = d.bus; m->bytes = d.bytes; return true; };
-        const uint64_t fenceEnd = NowUs() + 2000000;
-        auto fence = [&] { FlushRange(cp.in.sem.cpu, 64); g_bus.udelay(5); return NowUs() < fenceEnd; };
-        CeHookSync ss;
         const uint64_t t0 = NowUs();
-        const M2Result m = RunM2(g_bus, *c, vio, cp.in, g_rm->ch, g_rm->rx, g_rm->rxcap, wait, bell, mthd, fence, ss, CeExtra{});
-        pr.Restore();
+#if defined(BROOK_NV_DISPLAY)
+        const bool separateCapture = VmmNvStaticBar1Prepared(g_bar1Phys);
+#else
+        const bool separateCapture = false;
+#endif
+        const uint64_t presentEnd = g_vramLayout.ce.hi - (separateCapture ? kCeCaptureArena : 0);
+        const M2Result m = CeStartChannel(cp, *c, g_vramLayout.ce.lo, presentEnd, m2h::kClient, kM2Chid);
         g_ceOnUs = uint32_t(NowUs() - t0);
         g_ceOnStatus = m.status;
         if (m.ok() && cp.k.kept) {
@@ -1506,7 +1573,16 @@ void CePresentVerb(int mode) {   // 1 on, 2 off, 0 status
             (void)g_bus.rd32(c->reg_mmu_inval_pdb_lo); (void)g_bus.rd32(c->usermode);
             g_ceChip = c; cp.active = true; g_ceActiveFlag = true; NvDispSetCePresent(&g_ceOps);
         }
-        else cp.broken = true;
+#if defined(BROOK_NV_DISPLAY)
+        if (cp.active && separateCapture && !g_ceCaptureState.broken) {
+            g_ceCaptureState = CePresent{};
+            const M2Result capture = CeStartChannel(g_ceCaptureState, *c, presentEnd, g_vramLayout.ce.hi,
+                                                    kCeCaptureClient, kCeCaptureChid);
+            if (g_ceCaptureState.active) NvDispSetCeReadback(&g_ceCaptureOps);
+            KPrintf("nv-gsp: isolated BAR1 capture CE %s at %s (chid %u)\n",
+                    capture.status, capture.stage, kCeCaptureChid);
+        }
+#endif
         SpinLockRelease(lock);
         o.ks("stage", m.stage); o.ks("status", m.status); o.kh("rm_status", m.rm_status); o.kh("ce_engine", m.ce_engine);
         o.kd("runlist", m.runlist); o.kh("token", m.token); o.kd("allocated", m.allocated); o.kd("freed", m.freed);
@@ -1562,6 +1638,15 @@ void AutostartHeadlessThread(void*) {
 }
 void AutostartDispRmThread(void*) { AutostartRun(false, true); }
 }  // namespace
+#if defined(BROOK_NV_DISPLAY)
+void NvGspPrepareStaticBar1(const BootProtocol* boot) {
+    nvdrm::Bar1PoolPrograms config;
+    if (ReadBar1PoolPrograms(config) &&
+        !PathExists("/etc/nv-drm-bar1-vram") && !MarkerSet("/etc/nv-drm-bar1-aperture") &&
+        !MarkerSet("/etc/nv-disp-rm") && !PathExists("/etc/nv-gsp-no-ce-present"))
+        VmmPrepareNvStaticBar1(boot);
+}
+#endif
 void NvGspAutostart() { AutostartRun(true); }
 // Headless boot (no GOP, BootTimingHeadless): GSP-RM still boots, with a plain p4 (no heads to
 // keep) and no CE present; the GPU works without displays and RM's power management still
@@ -1834,28 +1919,27 @@ void AutostartRun(bool display, bool dispRm) {
         d.nclasses = 5;
         const char chip[] = "TU104", name[] = "NVIDIA GeForce RTX 2080";
         __builtin_memcpy(d.chip, chip, sizeof(chip)); __builtin_memcpy(d.name, name, sizeof(name));
-        const bool fixedOverflow = ReadBar1PoolPrograms(d.bar1_pool_programs);
-        d.legacy_mappable_gart = !fixedOverflow && !PathExists("/etc/nv-drm-bar1-vram");
-        if (!d.legacy_mappable_gart) {
+        const bool staticPool = ReadBar1PoolPrograms(d.bar1_pool_programs);
+        const bool legacyBar = PathExists("/etc/nv-drm-bar1-vram");
+        const bool aperture = MarkerSet("/etc/nv-drm-bar1-aperture");
+        const bool staticEligible = staticPool && display && !dispRm && !legacyBar && !aperture;
+        d.legacy_mappable_gart = !legacyBar;
+        if (staticEligible || legacyBar) {
             // Exclude concurrent debug verbs while qualifying the live BAR.
             bool locked = false;
             for (int i = 0; i < 50 && !(locked = !__atomic_exchange_n(&g_busy, 1u, __ATOMIC_ACQUIRE)); ++i)
                 SchedulerSleepMs(10);
             if (locked) {
-                d.bar1_bytes = EnableVisibleBar1();
+                d.bar1_bytes = EnableVisibleBar1(staticEligible);
                 __atomic_store_n(&g_busy, 0u, __ATOMIC_RELEASE);
             }
         }
-        d.fixed_bar_gart_overflow = fixedOverflow && d.bar1_bytes == nvbar1::kBytes &&
-                                   !MarkerSet("/etc/nv-drm-bar1-aperture");
-        // The pool mode is a trial on top of the default policy. If the fixed pool was not
-        // admitted (BAR1 not qualified, the verb lock never came free, or a conflicting
-        // aperture marker), every mappable VRAM request would fail with no overflow: go back
-        // to the default placement instead, and report no BAR heap.
-        if (fixedOverflow && !d.fixed_bar_gart_overflow && !PathExists("/etc/nv-drm-bar1-vram")) {
-            KPrintf("nv-drm: /etc/nv-drm-bar1-pool not admitted (BAR1 %lu MiB); using the default GART placement\n",
-                    (unsigned long)(d.bar1_bytes >> 20));
-            d.legacy_mappable_gart = true; d.bar1_bytes = 0;
+        d.fixed_bar_gart_overflow = staticEligible && d.bar1_bytes == nvbar1::kStaticBytes;
+        if (d.fixed_bar_gart_overflow) d.legacy_mappable_gart = false;
+        if (staticPool && !d.fixed_bar_gart_overflow) {
+            d.bar1_pool_programs = {};
+            KPrintf("nv-drm: /etc/nv-drm-bar1-pool not admitted (%s)\n",
+                    staticEligible ? "aperture qualification failed" : "conflicting display or BAR1 mode");
         }
         KPrintf("nv-drm: BAR1 host-visible %lu MiB, VRAM|MAPPABLE policy %s\n",
                 (unsigned long)(d.bar1_bytes >> 20),
@@ -1884,7 +1968,7 @@ void AutostartRun(bool display, bool dispRm) {
         // NVK's ordinary VRAM heap excludes the separate BAR-backed type.
         const auto irq = IrqSpinLockAcquire(&g_heapLock);
         g_userVramBytes = g_heap.Total() - kCeArenaBytes - kGrArenaBytes -
-                          (g_dynamicBar1 ? kApertureHeapBytes : 0);
+                          (g_dynamicBar1 ? kApertureHeapBytes : 0) - g_staticBar1Reservation;
         d.vram_user = g_userVramBytes;
         const auto largest = g_heap.LargestFree();
         IrqSpinLockRelease(&g_heapLock, irq);
@@ -2197,6 +2281,7 @@ uint32_t TelemetryOwners(nvtelem::OwnerBytes* rows, uint32_t cap, uint64_t& vram
         if (c.closed || (!c.vram_bytes && !c.gart_bytes) || w >= cap) continue;
         nvtelem::OwnerBytes& r = rows[w++];
         r = nvtelem::OwnerBytes{}; r.pid = snap[i].pid; r.vram = c.vram_bytes; r.gart = c.gart_bytes; r.fallbacks = c.vram_fallbacks;
+        r.bar = c.bar_pool_bytes; r.bar_overflows = c.bar_overflows;
         if (Process* p = ProcessFindByPid(uint16_t(snap[i].pid)))
             for (uint32_t k = 0; k + 1 < sizeof(r.comm) && k < sizeof(p->comm) && p->comm[k]; ++k) r.comm[k] = p->comm[k];
     }
@@ -2313,12 +2398,18 @@ void OutTelemetry(Out& o, const nvtelem::Sample& s, const TelemRm& r, const nvte
     o.k("memory"); o.raw("{");
     o.kd("vram_bytes", s.vram_bytes); o.kd("gart_bytes", s.gart_bytes);
     o.kd("gart_permille", nvtelem::Permille(s.gart_bytes, s.vram_bytes + s.gart_bytes));
+    nvdrm::MemoryStats memory{};
+    if (NvdMemoryStats(nullptr, &memory)) {
+        o.kd("bar_bytes", memory.visible_bytes);
+        o.kd("bar_free_bytes", memory.visible_free_bytes);
+    }
     o.k("owners"); o.raw("[");
     for (uint32_t i = 0; i < nrows; ++i) {
         const auto& w = rows[i];
         if (i) o.raw(",");
         o.raw("{"); o.kd("pid", w.pid); o.ks("comm", w.comm); o.kd("vram_mib", w.vram >> 20); o.kd("gart_mib", w.gart >> 20);
-        o.kd("gart_permille", nvtelem::Permille(w.gart, w.vram + w.gart)); o.kd("gart_fallbacks", w.fallbacks); o.raw("}");
+        o.kd("gart_permille", nvtelem::Permille(w.gart, w.vram + w.gart)); o.kd("gart_fallbacks", w.fallbacks);
+        o.kd("bar_bytes", w.bar); o.kd("bar_overflows", w.bar_overflows); o.raw("}");
     }
     o.raw("]}");
     o.k("sampler"); o.raw("{");
@@ -2849,6 +2940,21 @@ struct CensusRow { uint32_t pid, files; nvdrm::CensusTotals t; };
 NvDrmCensusFile g_censusFiles[32];   // verbs are serialised (g_busy)
 nvdrm::CensusDetail g_censusDetail;
 CensusRow g_censusRows[32];
+void CensusBarOwner(Out& o, uint32_t pid) {
+    constexpr uint32_t cap = 8;
+    nvdrm::MemoryOwnerSnapshot owners[cap];
+    uint64_t bytes = 0, overflows = 0;
+    for (uint32_t offset = 0;; offset += cap) {
+        const uint32_t total = NvDrmMemoryOwners(owners, cap, offset, pid);
+        for (uint32_t i = 0; i < cap && offset + i < total; ++i) {
+            bytes += owners[i].counters.bar_pool_bytes;
+            overflows += owners[i].counters.bar_overflows;
+        }
+        if (total <= offset + cap) break;
+    }
+    o.kd("owner_bar_bytes", bytes);
+    o.kd("owner_bar_overflows", overflows);
+}
 void NvdPageCensusVerb(const char* arg) {
     uint32_t pid = 0;
     const char* p = arg;
@@ -2879,10 +2985,15 @@ void NvdPageCensusVerb(const char* arg) {
     Out o;
     o.raw("{\"nv_gsp\":\"vm_census\"");
     o.kb("cumulative", false);
+    nvdrm::MemoryStats memory{};
+    if (NvdMemoryStats(nullptr, &memory)) {
+        o.kd("bar_bytes", memory.visible_bytes);
+        o.kd("bar_free_bytes", memory.visible_free_bytes);
+    }
     o.kd("max_page_bytes", 1ull << g_nvdPageShift);
     o.kd("files", nfiles); o.kd("busy", busy); o.kd("hold_us_max", hold_max); o.kd("walk_us", walk_us);
     if (pid) {
-        o.kd("pid", pid); CensusComm(o, pid);
+        o.kd("pid", pid); CensusComm(o, pid); CensusBarOwner(o, pid);
         CensusBytes(o, all); CensusCauses(o, all, true);
         o.k("classes"); o.raw("[");
         for (uint32_t i = 0; i < nvdrm::kCensusClasses; ++i) {
@@ -2903,7 +3014,8 @@ void NvdPageCensusVerb(const char* arg) {
         o.k("procs"); o.raw("[");
         for (uint32_t i = 0; i < nrows && i < kShown; ++i) {
             o.raw(i ? ",{" : "{"); o.kd("pid", rows[i].pid); CensusComm(o, rows[i].pid); o.kd("files", rows[i].files);
-            CensusBytes(o, rows[i].t); CensusCauses(o, rows[i].t, false); o.raw("}");
+            CensusBytes(o, rows[i].t); CensusCauses(o, rows[i].t, false);
+            CensusBarOwner(o, rows[i].pid); o.raw("}");
         }
         o.raw("]"); o.kd("omitted", nrows > kShown ? nrows - kShown : 0);
     }
@@ -3035,7 +3147,7 @@ struct VisibleBo {
     uint64_t vram, bytes;
     MappingBacking* life;
 };
-VisibleBo* g_visibleBos[nvbar1::kBytes / nvdrm::VramHeap::kGranule]{};
+VisibleBo* g_visibleBos[nvbar1::kStaticBytes / nvdrm::VramHeap::kGranule]{};
 VisibleBo* g_apertureBos[kApertureHeapBytes / nvbar1::kSlotBytes]{};
 constexpr size_t kVisibleSlots = nvbar1::kBytes / nvbar1::kSlotBytes - 1;
 using VisibleSlots = nvbar1::ApertureSlots<kVisibleSlots>;
@@ -3116,16 +3228,67 @@ MappingFaultResult VisibleBarFault(Process* actor, AddressSpaceState* space,
                                   bar1, bo->vram, bo->bytes, RevokeBarSlot, RetargetBarSlot);
 }
 
-uint64_t EnableVisibleBar1() {
+// Runs only under nv-aux before publishing renderD130. Resolve all leaves
+// first, while the aperture still has its identity map.
+bool ProgramStaticBar1(uint64_t base) {
+    const auto* chip = ChipForBoot0(g_bus.rd32(0));
+    if (!chip || !g_apertureTableEnd) return false;
+    Pramin<Bar0Bus> pr(g_bus, *chip);
+    struct ReadPt {
+        Pramin<Bar0Bus>& pr;
+        uint64_t rd64(Aperture aperture, uint64_t address) {
+            return aperture == Aperture::Video ? pr.rd64(address) : 0;
+        }
+    } pt{pr};
+    static uint64_t leaves[nvbar1::kStaticBytes / nvbar1::kSlotBytes];
+    const bool ok = [&] {
+        for (uint64_t i = 0; i < sizeof(leaves) / sizeof(*leaves); ++i) {
+            const auto offset = nvbar1::StaticBarOffset(i * nvbar1::kSlotBytes);
+            const auto t = GmmuWalk(pt, *chip->gmmu, g_bar1.pdb, Aperture::Video, offset);
+            if (!t.ok || t.page_shift != 16 || t.aper != Aperture::Video ||
+                t.leaf_table != Aperture::Video || t.leaf_address < kBar1PtLo ||
+                t.leaf_address >= g_apertureTableEnd ||
+                t.pte != gmmu::Pte(offset, Aperture::Video))
+                return false;
+            leaves[i] = t.leaf_address;
+        }
+        for (uint64_t i = 0; i < sizeof(leaves) / sizeof(*leaves); ++i) {
+            const auto pte = gmmu::Pte(base + i * nvbar1::kSlotBytes, Aperture::Video);
+            pr.wr32(leaves[i], 0);
+            pr.wr32(leaves[i] + 4, uint32_t(pte >> 32));
+            pr.wr32(leaves[i], uint32_t(pte));
+            if (pr.rd64(leaves[i]) != pte) return false;
+        }
+        if (!Bar1FlushInvalidate(g_bus, *chip, g_bar1.pdb, true)) return false;
+        uint64_t vram = base;
+        for (const auto& w : nvbar1::kStaticWindows) {
+            auto* cpu = VisibleAlias(g_bar1Phys, w.begin);
+            const uint32_t saved = pr.rd32(vram);
+            if (*cpu != saved) return false;
+            pr.wr32(vram, ~saved);
+            const bool matched = *cpu == ~saved;
+            pr.wr32(vram, saved);
+            if (!matched) return false;
+            vram += w.Size();
+        }
+        return true;
+    }();
+    pr.Restore();
+    return ok;
+}
+
+uint64_t EnableVisibleBar1(bool staticPool) {
 #if defined(BROOK_NV_DISPLAY)
     const bool requestedAperture = MarkerSet("/etc/nv-drm-bar1-aperture");
-    if (!VmmNvBar1WriteCombining(g_bar1Phys)) {
+    if (!VmmNvBar1WriteCombining(g_bar1Phys) ||
+        (staticPool && !VmmNvStaticBar1Ready(g_bar1Phys))) {
         KPrintf("nv-drm: BAR1 unavailable: CPU WC aliases not qualified\n");
         return 0;
     }
     SpinLock* lock = NvAuxSharedLock();
     SpinLockAcquire(lock);
-    const bool layout = NvDispBar1PoolFits(g_bar1Phys);
+    const bool layout = staticPool ? NvDispStaticBar1Fits(g_bar1Phys) :
+                                      NvDispBar1PoolFits(g_bar1Phys);
     const bool identity = g_bar1Mapped && g_bar1.ok() && g_bar1.invalidated &&
                           g_bar1.probes == 3 && g_bar1.probes_equal == 3;
     const bool client = VramRangeIsClient(g_static, nvbar1::kPoolBegin, nvbar1::kWcEnd);
@@ -3143,6 +3306,29 @@ uint64_t EnableVisibleBar1() {
         }
         if (proven) {
             uint64_t begin = 0;
+            if (staticPool) {
+                const auto irq = IrqSpinLockAcquire(&g_heapLock);
+                const bool reserved = g_heap.AllocHigh(nvbar1::kStaticBytes, kArenaAlignment, &begin);
+                IrqSpinLockRelease(&g_heapLock, irq);
+                if (reserved) g_staticBar1Reservation = nvbar1::kStaticBytes;
+                if (!reserved || !ProgramStaticBar1(begin)) {
+                    SpinLockRelease(lock);
+                    KPrintf("nv-drm: static BAR1 refused (%s)\n",
+                            reserved ? "PTE programming or invalidate; backing reserved" : "no contiguous VRAM");
+                    return 0;
+                }
+                g_staticBar1Vram = begin;
+                const uint64_t split = begin + nvbar1::kStaticWindows[0].Size();
+                g_visibleHeap.Init(begin, split);
+                g_visibleHeap.AddRange(split, begin + nvbar1::kStaticBytes);
+                __atomic_store_n(&g_visibleBar1, g_bar1Phys, __ATOMIC_RELEASE);
+                SpinLockRelease(lock);
+                KPrintf("nv-drm: static BAR1 %lu MiB, offsets %lu..%lu and %lu..%lu MiB, VRAM %lx\n",
+                        nvbar1::kStaticBytes / nvbar1::kMiB,
+                        nvbar1::kStaticWindows[0].begin / nvbar1::kMiB, nvbar1::kStaticWindows[0].end / nvbar1::kMiB,
+                        nvbar1::kStaticWindows[1].begin / nvbar1::kMiB, nvbar1::kStaticWindows[1].end / nvbar1::kMiB, begin);
+                return nvbar1::kStaticBytes;
+            }
             if (requestedAperture && g_apertureTableEnd > kBar1PtLo &&
                 g_aperture.slots.Initialize(nvbar1::kBytes / nvbar1::kSlotBytes - 1)) {
                 const auto irq = IrqSpinLockAcquire(&g_heapLock);
@@ -3179,7 +3365,7 @@ void ReleaseVisibleBo(void* object) {
 }
 bool NvdVramAllocVisible(void*, uint64_t bytes, uint64_t align, uint64_t* pa) {
     const uint64_t bar1 = __atomic_load_n(&g_visibleBar1, __ATOMIC_ACQUIRE);
-    if (!bar1 || bytes > (g_dynamicBar1 ? kApertureHeapBytes : nvbar1::kBytes) ||
+    if (!bar1 || bytes > g_visibleHeap.Total() ||
         align > nvbar1::kApertureBytes) return false;
     auto* bo = static_cast<VisibleBo*>(kmalloc(sizeof(VisibleBo)));
     if (!bo) return false;
@@ -3251,7 +3437,7 @@ bool NvdVramAllocVisible(void*, uint64_t bytes, uint64_t align, uint64_t* pa) {
         return true;
     }
     // Clear the entire allocation before publishing it to a different client.
-    auto* cpu = VisibleAlias(bar1, *pa);
+    auto* cpu = VisibleAlias(bar1, g_staticBar1Vram ? nvbar1::StaticBarOffset(*pa - g_staticBar1Vram) : *pa);
     const uint64_t clear = (bytes + nvdrm::VramHeap::kGranule - 1) & ~(nvdrm::VramHeap::kGranule - 1);
     constexpr uint64_t wordsPerPage = 4096 / sizeof(*cpu);
     // The old VMA's translations have been retired before the extent can
@@ -3894,7 +4080,8 @@ bool NvGspMapVisibleVram(uint64_t vram, uint64_t size, uint64_t offset,
     const auto* bo = VisibleAt(vram);
     const bool ok = bo && bo->bytes == size && offset < size;
     if (ok) {
-        *physical = g_dynamicBar1 ? offset : bar1 + vram + offset;
+        const uint64_t barOffset = g_staticBar1Vram ? nvbar1::StaticBarOffset(vram - g_staticBar1Vram) : vram;
+        *physical = g_dynamicBar1 ? offset : bar1 + barOffset + offset;
         *life = bo->life;
         MappingBackingRef(*life);
     }
