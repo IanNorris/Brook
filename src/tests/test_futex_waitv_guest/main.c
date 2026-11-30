@@ -2,11 +2,13 @@
 // features Proton/Wine fsync and esync depend on. Prints FUTEX_WAITV_OK or
 // FUTEX_WAITV_FAIL on stdout (the serial log).
 #define _GNU_SOURCE
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
 #include <pthread.h>
 #include <signal.h>
+#include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -997,6 +999,42 @@ static void test_nofile(void)
     printf("FUTEX_WAITV_NOFILE done\n");
 }
 
+static void test_proc_fs_limits(void)
+{
+    DIR* fs = opendir("/proc/sys/fs");
+    CHECK(fs != NULL, "open sys/fs: %s", strerror(errno));
+    if (!fs) return;
+    bool saw_file_max = false, saw_nr_open = false, saw_inotify = false;
+    struct dirent* entry;
+    while ((entry = readdir(fs)) != NULL) {
+        if (!strcmp(entry->d_name, "file-max")) saw_file_max = true;
+        if (!strcmp(entry->d_name, "nr_open")) saw_nr_open = true;
+        if (!strcmp(entry->d_name, "inotify")) saw_inotify = true;
+    }
+    CHECK(saw_file_max && saw_nr_open && saw_inotify, "incomplete sys/fs listing");
+    const char* files[] = {
+        "file-max", "nr_open", "inotify/max_queued_events",
+        "inotify/max_user_instances", "inotify/max_user_watches",
+    };
+    for (size_t i = 0; i < sizeof(files) / sizeof(*files); ++i) {
+        struct stat st;
+        int fd = openat(dirfd(fs), files[i], O_RDONLY);
+        CHECK(fd >= 0, "open %s: %s", files[i], strerror(errno));
+        if (fd < 0) continue;
+        CHECK(fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && !(st.st_mode & 0222),
+              "read-only regular file %s", files[i]);
+        char text[32] = {0};
+        ssize_t n = read(fd, text, sizeof(text) - 1);
+        close(fd);
+        char* end;
+        unsigned long value = strtoul(text, &end, 10);
+        CHECK(n > 1 && end != text && *end == '\n' && end[1] == '\0' &&
+              value >= (i == 0 ? 8192u : 1u), "unexpected %s content: %s", files[i], text);
+        printf("FUTEX_WAITV_PROC_FS %s %lu\n", files[i], value);
+    }
+    closedir(fs);
+}
+
 int main(int argc, char** argv)
 {
     setvbuf(stdout, 0, _IOLBF, 0);
@@ -1016,6 +1054,7 @@ int main(int argc, char** argv)
     }
     uint32_t iterations = argc > 1 ? (uint32_t)strtoul(argv[1], 0, 10) : 100000;
     test_arguments();
+    test_proc_fs_limits();
     test_mismatch_timeout();
     test_index();
     test_multi_waiters();

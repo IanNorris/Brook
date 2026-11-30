@@ -39,6 +39,7 @@ extern "C" uint32_t FutexDescribeSharedMappings(uint16_t pid, uint64_t incarnati
 #include "string.h"
 #include "ksym_addrs.h"
 #include "fd_table.h"
+#include "resource_limits.h"
 #include "proc_wait_info.h"
 #include "thread_diag.h"
 #include "syscall_strace.h"
@@ -518,6 +519,31 @@ static const char* const g_procNetNames[]={"dev","tcp","udp","sockstat","route",
 static constexpr uint32_t ProcNetFiles=sizeof(g_procNetNames)/sizeof(*g_procNetNames);
 // Order matches InotifyLimitValue's index.
 static const char* const g_procInotifyNames[]={"max_queued_events","max_user_instances","max_user_watches"};
+// file-max describes the aggregate capacity of the fixed per-task fd tables.
+// nr_open is the maximum accepted hard RLIMIT_NOFILE, a separate limit.
+static constexpr struct {
+    const char* name;
+    uint64_t value;
+} g_procFsLimits[] = {
+    {"file-max", uint64_t(MAX_PROCESSES) * MAX_FDS},
+    {"nr_open", RlimitNrOpen},
+};
+static constexpr uint32_t ProcFsLimitCount = sizeof(g_procFsLimits) / sizeof(*g_procFsLimits);
+
+static int ProcFsLimitIndex(const char* name)
+{
+    for (uint32_t i = 0; i < ProcFsLimitCount; ++i)
+        if (!strcmp(name, g_procFsLimits[i].name)) return static_cast<int>(i);
+    return -1;
+}
+
+static int ProcFsLimitPathIndex(const char* path)
+{
+    static constexpr char prefix[] = "sys/fs/";
+    if (strncmp(path, prefix, sizeof(prefix) - 1)) return -1;
+    return ProcFsLimitIndex(path + sizeof(prefix) - 1);
+}
+
 static int ProcSysReaddir(Vnode* node,DirEntry* out,uint32_t* cookie)
 {
     static const char* const root[]={"kernel","fs","user"};
@@ -530,6 +556,14 @@ static int ProcSysReaddir(Vnode* node,DirEntry* out,uint32_t* cookie)
     const uint8_t which=static_cast<ProcPriv*>(node->priv)->sysDirectory;
     if(which>=sizeof(listings)/sizeof(*listings))return 0;
     const auto& listing=listings[which];
+    if (which == ProcSysFs && *cookie > 0) {
+        const uint32_t index = *cookie - 1;
+        if (index >= ProcFsLimitCount) return 0;
+        *out = {};
+        ProcStrCopy(out->name, g_procFsLimits[index].name, sizeof(out->name));
+        ++*cookie;
+        return 1;
+    }
     if(*cookie>=listing.count)return 0;
     *out={};ProcStrCopy(out->name,listing.names[*cookie],sizeof(out->name));
     out->isDir=listing.directories || (which==ProcSysKernel && *cookie==2);++*cookie;return 1;
@@ -541,11 +575,10 @@ static Vnode* MakeProcSysDirectory(uint8_t which)
     if(node)static_cast<ProcPriv*>(node->priv)->sysDirectory=which;
     return node;
 }
-// Read-only inotify limits; the values are enforced by inotify.cpp.
-static Vnode* GenInotifyLimit(uint32_t index)
+static Vnode* GenProcLimit(uint64_t value)
 {
-    char* text=static_cast<char*>(kmalloc(16));if(!text)return nullptr;
-    char* end=U64ToDec(text,InotifyLimitValue(index));*end++='\n';*end=0;
+    char* text=static_cast<char*>(kmalloc(22));if(!text)return nullptr;
+    char* end=U64ToDec(text,value);*end++='\n';*end=0;
     return MakeProcVnode(text,uint32_t(end-text));
 }
 static int ProcInotifyLimitIndex(const char* path)
@@ -2148,7 +2181,9 @@ Vnode* ProcFsOpen(const char* relPath, int flags)
     if(StrEqProc(resolved,"sys") || StrEqProc(resolved,"sys/kernel") || StrEqProc(resolved,"sys/fs") ||
        StrEqProc(resolved,"sys/fs/inotify") || StrEqProc(resolved,"sys/user") ||
        StrEqProc(resolved,"sys/kernel/random") || StrEqProc(resolved,"net"))return ProcFsOpenDir(resolved);
-    if(int limit=ProcInotifyLimitIndex(resolved);limit>=0)return GenInotifyLimit(uint32_t(limit));
+    if(int limit=ProcInotifyLimitIndex(resolved);limit>=0)return GenProcLimit(InotifyLimitValue(uint32_t(limit)));
+    if (int limit = ProcFsLimitPathIndex(resolved); limit >= 0)
+        return GenProcLimit(g_procFsLimits[limit].value);
     if (StrEqProc(resolved, "net/route")) return GenNetRoute();
     if (StrEqProc(resolved, "net/if_inet6")) return GenNetIfInet6();
     if (StrEqProc(resolved, "net/dev")) return GenNetDev();
@@ -2185,6 +2220,7 @@ int ProcFsStatPath(const char* relPath, VnodeStat* st)
         UserNamespaceRelease(scope);
         return 0;
     }
+    if (ProcFsLimitPathIndex(resolved) >= 0) { st->size = 0; st->mode = 0100444; st->isDir = false; return 0; }
     if(ProcOverflowPath(resolved)) {st->size=6;st->mode=0100444;st->isDir=false;return 0;}
     if (!resolved[0] || StrEqProc(resolved, "net") || StrEqProc(resolved,"sys") || StrEqProc(resolved,"sys/kernel") ||
         StrEqProc(resolved,"sys/fs") || StrEqProc(resolved,"sys/fs/inotify") ||

@@ -6,7 +6,7 @@ static_assert(NUM_PID_ENTRIES==18,"Update retained proc PID entry indices when c
 // comm and brook_syscalls accept writes; their write ops check the target.
 static constexpr uint32_t PROC_PID_COMM=16,PROC_PID_SYSCALL_COUNTS=17;
 
-enum class ProcObjectKind : uint8_t { Root,Net,Pid,Task,Fds,GlobalFile,NetFile,PidFile,FdLink,Self,ThreadSelf,UserMap,Sys,SysKernel,OverflowId,NsDirectory,NsLink,FdInfoDir,FdInfoFile,SysFs,SysFsInotify,InotifyLimit,SysRandom,BootId,SysUser,UserNsLimit };
+enum class ProcObjectKind : uint8_t { Root,Net,Pid,Task,Fds,GlobalFile,NetFile,PidFile,FdLink,Self,ThreadSelf,UserMap,Sys,SysKernel,OverflowId,NsDirectory,NsLink,FdInfoDir,FdInfoFile,SysFs,SysFsInotify,InotifyLimit,SysRandom,BootId,SysUser,UserNsLimit,FsLimit };
 struct ProcObject {
     VfsObject object;
     VfsObject* parent;
@@ -100,7 +100,7 @@ static void ProcObjectDestroy(VfsObject* object)
 static int ProcReportedInode(VfsObject* object,uint64_t* out)
 {
     static_assert(MAX_FDS<=ProcInodeIndexes,"Expand proc inode index domain with the descriptor limit");
-    static_assert(static_cast<uint32_t>(ProcObjectKind::UserNsLimit)<ProcInodeRoles);
+    static_assert(static_cast<uint32_t>(ProcObjectKind::FsLimit)<ProcInodeRoles);
     auto* value=static_cast<ProcObject*>(object->priv);
     return ProcInodeNumber(value->incarnation,static_cast<uint32_t>(value->kind),
                            value->taskMember,value->index,*out)?0:-75; // EOVERFLOW
@@ -208,8 +208,13 @@ static int ProcObjectLookup(VfsObject* object,const char* name,VfsObject** out,b
         if(StrEqProc(name,"fs"))return ProcObjectMake(ProcObjectKind::SysFs,object,nullptr,0,false,out);
         return StrEqProc(name,"kernel")?ProcObjectMake(ProcObjectKind::SysKernel,object,nullptr,0,false,out):-2;
     }
-    if(value->kind==ProcObjectKind::SysFs)
-        return StrEqProc(name,"inotify")?ProcObjectMake(ProcObjectKind::SysFsInotify,object,nullptr,0,false,out):-2;
+    if (value->kind == ProcObjectKind::SysFs) {
+        if (StrEqProc(name, "inotify"))
+            return ProcObjectMake(ProcObjectKind::SysFsInotify, object, nullptr, 0, false, out);
+        const int index = ProcFsLimitIndex(name);
+        if (index < 0) return -2;
+        return ProcObjectMake(ProcObjectKind::FsLimit, object, nullptr, index, false, out);
+    }
     if(value->kind==ProcObjectKind::SysFsInotify) {
         for(uint32_t i=0;i<3;++i)
             if(StrEqProc(name,g_procInotifyNames[i]))return ProcObjectMake(ProcObjectKind::InotifyLimit,object,nullptr,i,false,out);
@@ -397,7 +402,8 @@ static Vnode* ProcObjectOpen(VfsObject* object,int flags,int* error)
     }
     else if(value->kind==ProcObjectKind::SysFs)node=MakeProcSysDirectory(ProcSysFs);
     else if(value->kind==ProcObjectKind::SysFsInotify)node=MakeProcSysDirectory(ProcSysFsInotify);
-    else if(value->kind==ProcObjectKind::InotifyLimit)node=GenInotifyLimit(value->index);
+    else if(value->kind==ProcObjectKind::InotifyLimit)node=GenProcLimit(InotifyLimitValue(value->index));
+    else if (value->kind == ProcObjectKind::FsLimit) node = GenProcLimit(g_procFsLimits[value->index].value);
     else if(value->kind==ProcObjectKind::OverflowId)node=GenOverflowId();
     else if(value->kind==ProcObjectKind::FdInfoFile) {
         FsSnapshot actor{};

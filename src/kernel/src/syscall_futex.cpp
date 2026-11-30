@@ -1016,6 +1016,10 @@ int64_t sys_futex_waitv(uint64_t waitersAddr, uint64_t count, uint64_t flags,
                         uint64_t timeoutAddr, uint64_t clockid, uint64_t arg6)
 {
     const int64_t r = SysFutexWaitvImpl(waitersAddr, count, flags, timeoutAddr, clockid, arg6);
+    // Wine probes syscall availability with an empty vector. Linux returns
+    // EINVAL, and Wine treats that result as support. Quiet only this call.
+    if (r == -EINVAL && !waitersAddr && !count && !flags && !timeoutAddr && !clockid)
+        return r;
     if (!FutexErrorExpected(r)) FutexLogError("futex_waitv", r, 0, flags, count, waitersAddr, timeoutAddr, clockid);
     return r;
 }
