@@ -202,6 +202,7 @@ struct Bo {
     uint32_t handle = 0;    // 0 = free slot
     uint32_t refs = 0;      // the handle (1) + each mapping
     bool handle_open = false;
+    bool bar_pool = false;
     uint32_t domain = 0;    // VRAM or GART (+MAPPABLE/COHERENT/NO_SHARE as requested)
     uint64_t size = 0, backing = 0;   // VRAM pa or sysmem cookie
     uint32_t tile_mode = 0, tile_flags = 0;
@@ -675,7 +676,7 @@ inline void BoPut(File& f, Bo& b) {
     if (--b.refs) return;
     if (b.shared) { SharedUnref(b.shared); --f.nshared; b = Bo{}; return; }   // PRIME: the Shared object frees the backing
     if (f.be) { if (b.aper() == Aper::Vram) f.be->vram_free(f.be->ctx, b.backing, b.size); else f.be->sys_free(f.be->ctx, b.backing); }
-    MemoryOwnerRelease(b.memory_owner, b.aper() == Aper::Vram, b.size);
+    MemoryOwnerRelease(b.memory_owner, b.aper() == Aper::Vram, b.size, b.bar_pool);
     b = Bo{};
 }
 inline void RetainUntilInvalidate(File& f, Bo& b) {
@@ -715,7 +716,9 @@ inline int64_t GemNewIoctl(File& f, const UserAccess& u, uint64_t arg) {
     const uint32_t extra = d & (GEM_DOMAIN_MAPPABLE | GEM_DOMAIN_COHERENT | GEM_DOMAIN_NO_SHARE);
     bool ok = false;
     const bool visible = vram && (d & GEM_DOMAIN_MAPPABLE);
-    if (vram) {
+    const bool pool = visible && f.dev && f.dev->fixed_bar_gart_overflow;
+    const bool oversize = pool && f.dev->bar1_pool_programs.Oversize(n.info.size);
+    if (vram && !oversize) {
         const auto alloc = visible ? f.be->vram_alloc_visible : f.be->vram_alloc;
         const uint64_t align = n.align > 0x10000 ? n.align : 0x10000;
         constexpr uint64_t huge = 2ull << 20;
@@ -724,15 +727,18 @@ inline int64_t GemNewIoctl(File& f, const UserAccess& u, uint64_t arg) {
         ok = f.dev && f.dev->tu102_page_experiment && alloc && size >= huge && align < huge &&
              alloc(f.be->ctx, size, huge, &b.backing);
         if (!ok) ok = alloc && alloc(f.be->ctx, size, align, &b.backing);
-        if (ok) b.domain = GEM_DOMAIN_VRAM | extra;
+        if (ok) { b.domain = GEM_DOMAIN_VRAM | extra; b.bar_pool = pool; }
     }
-    if (!ok && gart && (!visible || (f.dev && f.dev->fixed_bar_gart_overflow))) {
+    if (!ok && gart && (!visible || pool)) {
         ok = f.be->sys_alloc(f.be->ctx, size, &b.backing);
-        if (ok) { b.domain = GEM_DOMAIN_GART | extra; if (vram) MemoryOwnerFallback(f.memory_owner, visible); }
+        if (ok) {
+            b.domain = GEM_DOMAIN_GART | extra;
+            if (vram) MemoryOwnerFallback(f.memory_owner, size, pool, oversize);
+        }
     }
-    if (!ok) { MemoryOwnerFailure(f.memory_owner, size, d); f.why = "GEM backing allocation failed"; return kENOMEM; }
+    if (!ok) { MemoryOwnerFailure(f.memory_owner, size, d, oversize); f.why = "GEM backing allocation failed"; return kENOMEM; }
     b.memory_owner = f.memory_owner;
-    MemoryOwnerCharge(b.memory_owner, b.aper() == Aper::Vram, b.size);
+    MemoryOwnerCharge(b.memory_owner, b.aper() == Aper::Vram, b.size, b.bar_pool);
     b.map_token = kMapTokenBase + (uint64_t(h) << 32);
     *slot = b; f.next_handle = h % f.bos.capacity() + 1;
     n.info.handle = h; n.info.domain = b.domain; n.info.size = size; n.info.offset = 0; n.info.map_handle = b.map_token;

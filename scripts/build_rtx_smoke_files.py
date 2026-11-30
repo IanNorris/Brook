@@ -483,7 +483,8 @@ def desktop_payload(args, initrd):
         if getattr(args, 'nv_drm_bar1_vram', False):
             fat_write(initrd, 'ETC/nv-drm-bar1-vram', b'1\n')
         if getattr(args, 'nv_drm_bar1_pool', False):
-            fat_write(initrd, 'ETC/nv-drm-bar1-pool', nv_bar1_pool_marker(getattr(args, 'nv_drm_bar1_program', [])))
+            fat_write(initrd, 'ETC/nv-drm-bar1-pool', nv_bar1_pool_marker(
+                getattr(args, 'nv_drm_bar1_program', []), getattr(args, 'nv_drm_bar1_max_bo_kib', None)))
         if getattr(args, 'nv_drm_bar1_aperture', False):
             fat_write(initrd, 'ETC/nv-drm-bar1-aperture', b'1\n')
         if args.nv_gsp_no_bar1_identity:  # A/B: keep-display P4 without the BAR1 identity map
@@ -879,13 +880,17 @@ def build_image(files_dir, files, image):
     (image.parent / (image.name + '.sha256')).write_text(f'{sha(image)}  {image.name}\n')
 
 
-def nv_bar1_pool_marker(programs):
-    if any(not name or name == '1' or any(
+def nv_bar1_pool_marker(programs, max_bo_kib=None):
+    if any(not name or name == '1' or name.startswith('max-bo-kib=') or any(
             not 32 <= ord(char) <= 126 or char in '/\\' for char in name) for name in programs):
         raise ValueError('BAR1 program names must be executable basenames in printable ASCII')
     marker = ''.join(name + '\n' for name in programs).encode('ascii')
+    if max_bo_kib is not None:
+        if not 64 <= max_bo_kib <= 49152:
+            raise ValueError('--nv-drm-bar1-max-bo-kib must be 64 through 49152')
+        marker += f'max-bo-kib={max_bo_kib}\n'.encode('ascii')
     if len(marker) > 512:
-        raise ValueError('BAR1 program list exceeds 512 bytes')
+        raise ValueError('BAR1 pool marker exceeds 512 bytes')
     return marker
 
 
@@ -1034,6 +1039,8 @@ def parse_args(argv=None):
                    help='use the fixed 48 MiB BAR1 pool with GART overflow when requested')
     p.add_argument('--nv-drm-bar1-program', action='append', default=[], metavar='BASENAME',
                    help='reserve the fixed pool for this executable basename, repeatable')
+    p.add_argument('--nv-drm-bar1-max-bo-kib', type=int, metavar='N',
+                   help='skip the fixed BAR1 pool for BOs larger than N KiB (64–49152)')
     p.add_argument('--nv-drm-bar1-aperture', action='store_true',
                    help='trial a 1 GiB CPU-visible VRAM heap with fault-driven BAR1 slots')
     p.add_argument('--nv-gsp-no-autostart', action='store_true',
@@ -1094,11 +1101,13 @@ def parse_args(argv=None):
         p.error('--nv-glass-no-blur requires --nv-glass')
     if args.nv_glass_priority and not args.nv_glass:
         p.error('--nv-glass-priority requires --nv-glass')
-    if args.nv_drm_bar1_program:
-        if not args.nv_drm_bar1_pool:
-            p.error('--nv-drm-bar1-program requires --nv-drm-bar1-pool')
+    if args.nv_drm_bar1_max_bo_kib is not None and not args.nv_drm_bar1_pool:
+        p.error('--nv-drm-bar1-max-bo-kib requires --nv-drm-bar1-pool')
+    if args.nv_drm_bar1_program and not args.nv_drm_bar1_pool:
+        p.error('--nv-drm-bar1-program requires --nv-drm-bar1-pool')
+    if args.nv_drm_bar1_pool:
         try:
-            nv_bar1_pool_marker(args.nv_drm_bar1_program)
+            nv_bar1_pool_marker(args.nv_drm_bar1_program, args.nv_drm_bar1_max_bo_kib)
         except ValueError as error:
             p.error(str(error))
     if args.nv_drm_bar1_pool and (args.nv_drm_bar1_vram or args.nv_drm_bar1_aperture or args.nv_disp_rm):

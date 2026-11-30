@@ -287,7 +287,7 @@ bool ReadBar1PoolPrograms(nvdrm::Bar1PoolPrograms& programs) {
         (!st.size || VfsRead(file, text, st.size, &offset) == int(st.size)) &&
         programs.Set(text, uint32_t(st.size));
     VfsRelease(file);
-    if (!ok) KPrintf("nv-drm: invalid BAR1 program list, pool marker ignored\n");
+    if (!ok) KPrintf("nv-drm: invalid BAR1 pool configuration, marker ignored\n");
     return ok;
 }
 
@@ -1861,6 +1861,8 @@ void AutostartRun(bool display, bool dispRm) {
                 (unsigned long)(d.bar1_bytes >> 20),
                 d.legacy_mappable_gart ? "legacy GART compatibility" :
                 d.fixed_bar_gart_overflow ? "fixed VRAM, GART overflow if requested" : "strict VRAM");
+        if (d.fixed_bar_gart_overflow && d.bar1_pool_programs.max_bo_kib)
+            KPrintf("nv-drm: BAR1 pool maximum BO %u KiB\n", d.bar1_pool_programs.max_bo_kib);
         // Turing uses a fixed 64 KiB LPT geometry even in the 2 MiB mode.
         if (const auto* ops = ChipForBoot0(boot0);
             ops && VmPages<M2PtMem<PraminIo>>::Supported(*ops->gmmu)) {
@@ -3394,13 +3396,26 @@ void NvdHeapStats(uint32_t offset) {
     o.kh("ce_lo", g_vramLayout.ce.lo); o.kh("ce_hi", g_vramLayout.ce.hi);
     o.kd("allocation_failures", NvDrmMemoryAllocationFailures());
     o.kd("vas_slot_failures", __atomic_load_n(&nvd::g_vasSlotFailures, __ATOMIC_RELAXED));
-    constexpr uint32_t cap = 12;
-    nvdrm::MemoryOwnerSnapshot owners[cap];
+    // Keep a worst-case histogram page within Out's 6000-byte reply buffer.
+    constexpr uint32_t maxOwners = 12;
+    const uint32_t cap = stats.visible_bytes ? 4 : maxOwners;
+    nvdrm::MemoryOwnerSnapshot owners[maxOwners];
     const uint32_t total = NvDrmMemoryOwners(owners, cap, offset);
     o.kd("owner_count", total);
     o.kd("owner_offset", offset);
+    if (offset < total && total - offset > cap) o.kd("owner_next_offset", offset + cap);
+    if (stats.visible_bytes) {
+        o.k("bar_size_limits_bytes"); o.raw("[");
+        for (uint64_t limit : nvdrm::kBarSizeLimits) {
+            if (limit != nvdrm::kBarSizeLimits[0]) o.raw(",");
+            o.dec(limit);
+        }
+        o.raw(",null]");
+        o.k("bar_size_fields");
+        o.raw("[\"pool_count\",\"pool_bytes\",\"overflow_count\",\"overflow_bytes\",\"oversize_count\",\"oversize_bytes\"]");
+    }
     o.k("owners"); o.raw("[");
-    for (uint32_t i = 0; i < cap && offset + i < total; ++i) {
+    for (uint32_t i = 0; offset < total && i < cap && i < total - offset; ++i) {
         const auto& row = owners[i];
         if (i) o.raw(",");
         o.raw("{");
@@ -3413,6 +3428,21 @@ void NvdHeapStats(uint32_t offset) {
         o.kd("last_failed_bytes", row.counters.last_failed_size);
         o.kd("gart_fallbacks", row.counters.vram_fallbacks);
         o.kd("bar_overflows", row.counters.bar_overflows);
+        o.kd("bar_oversize", row.counters.bar_oversize);
+        o.kd("bar_pool_bytes", row.counters.bar_pool_bytes);
+        if (stats.visible_bytes) {
+            o.k("bar_sizes"); o.raw("[");
+            for (uint32_t j = 0; j < nvdrm::kBarSizeClasses; ++j) {
+                const auto& size = row.counters.bar_sizes[j];
+                if (j) o.raw(",");
+                o.raw("[");
+                o.dec(size.pool.count); o.raw(","); o.dec(size.pool.bytes); o.raw(",");
+                o.dec(size.overflow.count); o.raw(","); o.dec(size.overflow.bytes); o.raw(",");
+                o.dec(size.oversize.count); o.raw(","); o.dec(size.oversize.bytes);
+                o.raw("]");
+            }
+            o.raw("]");
+        }
         o.raw("}");
     }
     o.raw("]");

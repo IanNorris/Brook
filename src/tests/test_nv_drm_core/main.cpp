@@ -475,11 +475,96 @@ static void TestFixedBarOverflow() {
     assert(overflow.info.domain == (GEM_DOMAIN_GART | GEM_DOMAIN_MAPPABLE));
     const auto counters = ReadMemoryOwner(file.memory_owner);
     assert(counters.vram_bytes == kBytes && counters.gart_bytes == kPage && counters.vram_fallbacks == 1 && counters.bar_overflows == 1);
+    assert(counters.bar_pool_bytes == kBytes && counters.bar_oversize == 0);
+    assert(counters.bar_sizes[0].overflow.count == 1 && counters.bar_sizes[0].overflow.bytes == kPage);
+    assert(counters.bar_sizes[kBarSizeClasses - 1].pool.count == 1);
     assert(!read_param(GP_BROOK_VISIBLE_FREE));
     GemClose close{full.info.handle, 0};
     assert(Io(file, NR_GEM_CLOSE, close) == 0 && read_param(GP_BROOK_VISIBLE_FREE) == kBytes);
     assert(NewBo(file, kPage, eligible, 0, &full) && full.info.domain == strict);
     assert(read_param(GP_BROOK_VISIBLE_FREE) == kBytes - VramHeap::kGranule);
+    file.Close();
+    assert(g_fake.visible.Free() == kBytes && g_fake.sys.empty());
+    g_fake.visible.Init(0, 0);
+}
+static void TestBar1SizeCap() {
+    using namespace brook::nvbar1;
+    Bar1PoolPrograms parsed;
+    auto set = [&](const char* text) { return parsed.Set(text, strlen(text)); };
+    assert(set("max-bo-kib=2048\n") && parsed.Allows(nullptr));
+    assert(set("bg3\r\nmax-bo-kib=2048\r\n") && parsed.Allows("/games/bg3"));
+    assert(!parsed.Allows("/games/bg3-helper"));
+    for (const char* bad : {"max-bo-kib=", "max-bo-kib=63", "max-bo-kib=49153", "max-bo-kib=-64",
+                            "max-bo-kib=64foo", "max-bo-kib=64\nmax-bo-kib=65"}) {
+        assert(!set(bad));
+        assert(parsed.max_bo_kib == 2048 && parsed.Allows("bg3"));
+    }
+    assert(set("max-bo-kib=64") && parsed.max_bo_kib == 64);
+    assert(set("max-bo-kib=49152") && !parsed.Oversize(kBytes));
+    assert(set("bg3\n") && !parsed.Oversize(kBytes));
+    assert(set("bg3\nmax-bo-kib=2048\n"));
+    constexpr uint64_t limit = 2ull << 20;
+    assert(!parsed.Oversize(limit) && parsed.Oversize(limit + 1));
+
+    DeviceInfo dev;
+    dev.valid = true;
+    dev.bar1_bytes = kBytes;
+    dev.fixed_bar_gart_overflow = true;
+    dev.bar1_pool_programs = parsed;
+    Backend backend = kFakeBe;
+    backend.memory_stats = [](void* ctx, MemoryStats* out) {
+        const auto& pool = static_cast<const Fake*>(ctx)->visible;
+        out->visible_bytes = pool.Total();
+        out->visible_free_bytes = pool.Free();
+        return true;
+    };
+    g_fake.visible.Init(kPoolBegin, kPoolEnd);
+    static File file;
+    file.Init(&dev, &backend);
+    file.memory_owner = MemoryOwnerCreate(44);
+    assert(file.memory_owner);
+    UserAccess caller = U;
+    caller.executable = "/games/bg3";
+    auto ioctl = [&](uint32_t nr, auto& request) {
+        return Ioctl(file, caller, Cmd(kDrmCommandBase + nr, sizeof(request)), uint64_t(&request));
+    };
+    auto query = [&](uint64_t param) {
+        NvGetparam query{param, 0};
+        assert(ioctl(NV_GETPARAM, query) == 0);
+        return query.value;
+    };
+    constexpr uint32_t strict = GEM_DOMAIN_VRAM | GEM_DOMAIN_MAPPABLE, eligible = strict | GEM_DOMAIN_GART;
+    auto alloc = [&](GemNew& request, uint32_t domain, uint64_t size) {
+        request = {};
+        request.info.domain = domain;
+        request.info.size = size;
+        return ioctl(NV_GEM_NEW, request);
+    };
+    GemNew local{}, sys{};
+    assert(alloc(sys, strict, limit + 1) == kENOMEM);
+    assert(alloc(sys, eligible, limit + 1) == 0 && sys.info.domain == (GEM_DOMAIN_GART | GEM_DOMAIN_MAPPABLE));
+    assert(query(GP_VRAM_BAR_SIZE) == kBytes && query(GP_BROOK_VISIBLE_FREE) == kBytes);
+    assert(alloc(local, strict, limit) == 0 && local.info.domain == strict);
+    assert(query(GP_BROOK_VISIBLE_FREE) == kBytes - limit);
+    Shared* shared = nullptr;
+    assert(PrimeExport(file, local.info.handle, &shared) == 0);
+    GemClose close{local.info.handle, 0};
+    assert(Io(file, NR_GEM_CLOSE, close) == 0);
+    assert(ReadMemoryOwner(file.memory_owner).bar_pool_bytes == limit);
+    SharedUnref(shared);
+    assert(query(GP_BROOK_VISIBLE_FREE) == kBytes && ReadMemoryOwner(file.memory_owner).bar_pool_bytes == 0);
+
+    const uint64_t sizes[] = {64ull << 10, 512ull << 10, limit, 8ull << 20, (8ull << 20) + kPage};
+    for (uint64_t size : sizes)
+        assert(alloc(local, eligible, size) == 0);
+    const auto counts = ReadMemoryOwner(file.memory_owner);
+    assert(counts.bar_oversize == 4 && counts.bar_overflows == 0);
+    assert(counts.bar_pool_bytes == (64ull << 10) + (512ull << 10) + limit);
+    assert(counts.bar_sizes[0].pool.count == 1 && counts.bar_sizes[0].pool.bytes == 64ull << 10);
+    assert(counts.bar_sizes[1].pool.count == 1 && counts.bar_sizes[1].pool.bytes == 512ull << 10);
+    assert(counts.bar_sizes[2].pool.count == 2 && counts.bar_sizes[2].pool.bytes == 2 * limit);
+    assert(counts.bar_sizes[3].oversize.count == 3 && counts.bar_sizes[3].oversize.bytes == 2 * (limit + kPage) + (8ull << 20));
+    assert(counts.bar_sizes[4].oversize.count == 1 && counts.bar_sizes[4].oversize.bytes == (8ull << 20) + kPage);
     file.Close();
     assert(g_fake.visible.Free() == kBytes && g_fake.sys.empty());
     g_fake.visible.Init(0, 0);
@@ -1243,6 +1328,7 @@ int main() {
     TestBar1Pool();
     TestFixedBarOverflow();
     TestBar1ProgramFilter();
+    TestBar1SizeCap();
     TestVramHeap();
     DeviceInfo dev;
     dev.valid = true; dev.chipset = 0x164; dev.revision = 0xa1; dev.pci_device = 0x1e87;
