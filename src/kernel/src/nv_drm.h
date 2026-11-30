@@ -4,6 +4,7 @@
 // every other image it stays off and all of these refuse.
 #include <stdint.h>
 #include "nv_drm_core.h"
+#include "nv_drm_page_census.h"
 
 namespace brook {
 struct MappingBacking;
@@ -31,6 +32,11 @@ int64_t NvDrmIoctl(NvDrmFile* f, uint64_t cmd, uint64_t arg);
 bool NvDrmMapBacking(uint32_t domain, uint64_t backing, uint64_t size, uint64_t offset,
                      uint64_t length, uint64_t* phys, MappingBacking** life, bool* wc);
 bool NvDrmMapBo(NvDrmFile* f, uint64_t offset, uint64_t length, uint64_t* phys, MappingBacking** life, bool* wc);
+// `nv-gsp vm census` (nv_drm_page_census.h): one row per open file, each counted under its own
+// lock and released before the next. pid != 0 keeps that process's files (and files too busy to
+// read, pid unknown) and accumulates their VRAM mappings into detail.
+struct NvDrmCensusFile { uint32_t pid; bool open, busy; uint64_t hold_us; nvdrm::CensusTotals t; };
+uint32_t NvDrmPageCensus(NvDrmCensusFile* out, uint32_t cap, uint32_t pid, nvdrm::CensusDetail* detail);
 // The file's core under its lock (nullptr if the file has no backend); always unlock.
 nvdrm::File* NvDrmFileLock(NvDrmFile* f);
 void NvDrmFileUnlock(NvDrmFile* f);

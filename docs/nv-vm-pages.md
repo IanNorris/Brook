@@ -90,7 +90,16 @@ Omit `--nv-drm-pages` to restore markerless behavior.
 Run each placement in a fresh process. Save stdout, the process PID and
 the `nv-drm: pages pid=...` line emitted when its VAS closes. The debug
 verb `bridge hardware nv-gsp vm pages` also reports acknowledged leaf
-writes and split counts across all files since boot.
+writes and split counts across all files since boot (`"cumulative":true`).
+`bridge hardware nv-gsp vm census [pid]` reports the live state instead:
+VRAM bytes on 4 KiB, 64 KiB and 2 MiB leaves per process, predicted from
+nv-drm's mapping lists (nv_drm_page_census.h), with the cause of every
+4 KiB byte (`small`, `va_misaligned`, `edges`, `max_shift`, `in_sparse`)
+and of 64 KiB bytes that are not 2 MiB (`lt_2m`, `misaligned_2m`,
+`edges_2m`, `max_shift`). With a pid it adds a size-class histogram and
+the twelve largest mappings that still have 4 KiB bytes. `split_bytes`
+counts partial-unmap remnants, whose demoted leaves the prediction does
+not see.
 
 ```sh
 export VK_DRIVER_FILES="<trial-mesa-store-path>/share/vulkan/icd.d/nouveau_icd.x86_64.json"

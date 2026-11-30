@@ -2781,6 +2781,7 @@ const VramArenaHooks g_arenaHooks{nullptr,
 void NvdPageStats() {
     Out o;
     o.raw("{\"nv_gsp\":\"vm_pages\"");
+    o.kb("cumulative", true);   // leaf writes since boot; the live state is `vm census`
     o.kb("experiment", g_nvdPageExperiment);
     o.kd("max_page_bytes", 1ull << g_nvdPageShift);
     o.kd("vram_4k_leaves", __atomic_load_n(&nvd::g_pageWrites.small, __ATOMIC_RELAXED));
@@ -2789,6 +2790,95 @@ void NvdPageStats() {
     o.kd("gart_4k_leaves", __atomic_load_n(&nvd::g_sysPageWrites, __ATOMIC_RELAXED));
     o.kd("split_64k", __atomic_load_n(&nvd::g_pageWrites.split_big, __ATOMIC_RELAXED));
     o.kd("split_2m", __atomic_load_n(&nvd::g_pageWrites.split_huge, __ATOMIC_RELAXED));
+    o.send();
+}
+
+// `nv-gsp vm census [pid]`: live leaf sizes from nv-drm's mapping lists (nv_drm_page_census.h),
+// predicted for the ranges as mapped now (partial-unmap remnants, `split_bytes`, may really be
+// on 4 KiB). No pid: a row per process, largest first. With a pid: its VRAM mappings by size
+// class and the largest that still have 4 KiB bytes, with the cause.
+void CensusCauses(Out& o, const nvdrm::CensusTotals& t, bool big) {
+    o.k("c4k"); o.raw("{");
+    for (uint32_t i = 0; i < nvgsp::kC4Count; ++i) if (i != nvgsp::kC4Gart) o.kd(nvgsp::kPageCause4k[i], t.pages.c4k[i]);
+    o.raw("}");
+    if (!big) return;
+    o.k("c64k"); o.raw("{");
+    for (uint32_t i = 0; i < nvgsp::kC64Count; ++i) o.kd(nvgsp::kPageCause64k[i], t.pages.c64k[i]);
+    o.raw("}");
+}
+void CensusBytes(Out& o, const nvdrm::CensusTotals& t) {
+    o.kd("vram_4k", t.Vram4k()); o.kd("vram_64k", t.pages.b64k); o.kd("vram_2m", t.pages.b2m);
+    o.kd("gart", t.gart); o.kd("maps", t.maps); o.kd("sparse_bytes", t.sparse); o.kd("split_bytes", t.split);
+    if (t.approx) o.kd("approx", t.approx);
+}
+void CensusComm(Out& o, uint32_t pid) {
+    char comm[16] = {};
+    if (Process* p = pid ? ProcessFindByPid(uint16_t(pid)) : nullptr)
+        for (uint32_t k = 0; k + 1 < sizeof(comm) && k < sizeof(p->comm) && p->comm[k] && p->comm[k] != '"' && p->comm[k] != '\\'; ++k) comm[k] = p->comm[k];
+    o.ks("comm", comm);
+}
+struct CensusRow { uint32_t pid, files; nvdrm::CensusTotals t; };
+NvDrmCensusFile g_censusFiles[32];   // verbs are serialised (g_busy)
+nvdrm::CensusDetail g_censusDetail;
+CensusRow g_censusRows[32];
+void NvdPageCensusVerb(const char* arg) {
+    uint32_t pid = 0;
+    const char* p = arg;
+    while (*p >= '0' && *p <= '9' && pid < 1000000) pid = pid * 10 + uint32_t(*p++ - '0');
+    if (*p || (arg[0] && !pid)) { DebugChannelSend("{\"nv_gsp\":\"error\",\"msg\":\"vm census expects an optional decimal pid\"}\n"); return; }
+    NvDrmCensusFile* const files = g_censusFiles;
+    nvdrm::CensusDetail& detail = g_censusDetail;
+    detail = nvdrm::CensusDetail{};
+    const uint64_t t0 = NowUs();
+    const uint32_t n = NvDrmPageCensus(files, 32, pid, pid ? &detail : nullptr);
+    const uint64_t walk_us = NowUs() - t0;
+    CensusRow* const rows = g_censusRows;
+    uint32_t nrows = 0, busy = 0, nfiles = 0;
+    uint64_t hold_max = 0;
+    nvdrm::CensusTotals all;
+    for (uint32_t i = 0; i < n; ++i) {
+        if (files[i].busy) { ++busy; continue; }
+        ++nfiles; all.Add(files[i].t);
+        if (files[i].hold_us > hold_max) hold_max = files[i].hold_us;
+        uint32_t r = 0;
+        while (r < nrows && rows[r].pid != files[i].pid) ++r;
+        if (r == nrows) rows[nrows++] = CensusRow{files[i].pid, 0, {}};
+        rows[r].t.Add(files[i].t); ++rows[r].files;
+    }
+    auto total = [](const nvdrm::CensusTotals& t) { return t.pages.b4k + t.pages.b64k + t.pages.b2m; };
+    for (uint32_t i = 1; i < nrows; ++i)
+        for (uint32_t j = i; j && total(rows[j - 1].t) < total(rows[j].t); --j) { const CensusRow x = rows[j]; rows[j] = rows[j - 1]; rows[j - 1] = x; }
+    Out o;
+    o.raw("{\"nv_gsp\":\"vm_census\"");
+    o.kb("cumulative", false);
+    o.kd("max_page_bytes", 1ull << g_nvdPageShift);
+    o.kd("files", nfiles); o.kd("busy", busy); o.kd("hold_us_max", hold_max); o.kd("walk_us", walk_us);
+    if (pid) {
+        o.kd("pid", pid); CensusComm(o, pid);
+        CensusBytes(o, all); CensusCauses(o, all, true);
+        o.k("classes"); o.raw("[");
+        for (uint32_t i = 0; i < nvdrm::kCensusClasses; ++i) {
+            const auto& c = detail.cls[i];
+            o.raw(i ? ",{" : "{"); o.ks("class", nvdrm::kCensusClassName[i]); o.kd("bytes", c.bytes); o.kd("count", c.count); o.kd("b4k", c.b4k); o.raw("}");
+        }
+        o.raw("]"); o.k("top4k"); o.raw("[");
+        for (uint32_t i = 0; i < detail.ntop; ++i) {
+            const auto& r = detail.top[i];
+            o.raw(i ? ",{" : "{"); o.kh("va", r.va); o.kd("bytes", r.bytes); o.kd("b4k", r.b4k); o.kd("bo_size", r.bo_size);
+            o.kh("bo_offset", r.bo_offset); o.kd("kind", r.kind); o.kb("in_sparse", r.in_sparse); o.kb("split", r.split);
+            o.ks("cause", nvgsp::kPageCause4k[r.cause]); o.raw("}");
+        }
+        o.raw("]");
+    } else {
+        o.k("total"); o.raw("{"); CensusBytes(o, all); CensusCauses(o, all, true); o.raw("}");
+        constexpr uint32_t kShown = 10;
+        o.k("procs"); o.raw("[");
+        for (uint32_t i = 0; i < nrows && i < kShown; ++i) {
+            o.raw(i ? ",{" : "{"); o.kd("pid", rows[i].pid); CensusComm(o, rows[i].pid); o.kd("files", rows[i].files);
+            CensusBytes(o, rows[i].t); CensusCauses(o, rows[i].t, false); o.raw("}");
+        }
+        o.raw("]"); o.kd("omitted", nrows > kShown ? nrows - kShown : 0);
+    }
     o.send();
 }
 
@@ -3974,6 +4064,8 @@ bool NvGspHandle(const char* command) {
     else if (!strcmp(verb, "bar1 unmap")) Bar1Verb(2, 0);
     else if (!strcmp(verb, "bar1 status")) Bar1Verb(0, 0);
     else if (!strcmp(verb, "vm pages")) NvdPageStats();
+    else if (!strcmp(verb, "vm census")) NvdPageCensusVerb("");
+    else if (!strncmp(verb, "vm census ", 10)) NvdPageCensusVerb(verb + 10);
     else if (!strcmp(verb, "vm shadow")) NvdPtShadowVerb("");
     else if (!strncmp(verb, "vm shadow ", 10)) NvdPtShadowVerb(verb + 10);
     else if (!strcmp(verb, "gpu stats")) NvdGpuStatsVerb("");

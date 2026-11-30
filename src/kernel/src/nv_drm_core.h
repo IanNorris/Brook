@@ -204,7 +204,10 @@ struct Bo {
     Aper aper() const { return (domain & GEM_DOMAIN_VRAM) ? Aper::Vram : Aper::Sys; }
     uint8_t kind() const { return uint8_t((tile_flags >> 8) & 0xff); }
 };
-struct Mapping { uint64_t va, range, bo_offset; uint32_t bo; bool sparse; };   // bo = handle, 0 for a sparse region
+// bo = handle, 0 for a sparse region. kind and split are diagnostics only (`nv-gsp vm census`):
+// the PTE kind the MAP wrote, and a remnant of a partial unmap (its large leaves may be demoted).
+struct Mapping { uint64_t va, range, bo_offset; uint32_t bo; bool sparse; uint8_t kind = 0; bool split = false; };
+static_assert(sizeof(Mapping) == 32);
 struct BoTable {
     Bo* chunk[kMaxBos / kBoChunk] = {};
     uint32_t nchunks = 0;
@@ -859,7 +862,7 @@ inline int64_t BindApply(File& f, const BindOp& o) {
             return kENOMEM;
         }
         ++b->refs;
-        return InsertMapping(f, {va, o.range, o.bo_offset, b->handle, false}) ? 0 : kENOSPC;
+        return InsertMapping(f, {va, o.range, o.bo_offset, b->handle, false, kind}) ? 0 : kENOSPC;
     }
     // UNMAP: one overlapped mapping of the requested kind at a time (memory-backed, or sparse
     // regions with UNMAP|SPARSE), splitting partial overlaps; restart after each change.
@@ -893,9 +896,9 @@ inline int64_t BindApply(File& f, const BindOp& o) {
         }
         EraseMapping(f, i);
         uint32_t pieces = 0;
-        if (m.va < a) { Mapping l = m; l.range = a - m.va; if (!InsertMapping(f, l)) return kENOSPC; ++pieces; }
+        if (m.va < a) { Mapping l = m; l.range = a - m.va; l.split = !m.sparse; if (!InsertMapping(f, l)) return kENOSPC; ++pieces; }
         if (m.va + m.range > z) {
-            Mapping r = m; r.va = z; r.range = m.va + m.range - z; if (!m.sparse) r.bo_offset = m.bo_offset + (z - m.va);
+            Mapping r = m; r.va = z; r.range = m.va + m.range - z; r.split = !m.sparse; if (!m.sparse) r.bo_offset = m.bo_offset + (z - m.va);
             if (!InsertMapping(f, r)) return kENOSPC; ++pieces;
         }
         if (!m.sparse) if (Bo* b = FindBo(f, m.bo)) {

@@ -251,6 +251,33 @@ bool NvDrmMapBo(NvDrmFile* f, uint64_t offset, uint64_t length, uint64_t* phys,
     KMutexUnlock(&f->lock);
     return ok;
 }
+uint32_t NvDrmPageCensus(NvDrmCensusFile* out, uint32_t cap, uint32_t pid, nvdrm::CensusDetail* detail) {
+    NvDrmFile* list[kMaxFiles]; uint32_t n = 0, w = 0;
+    KMutexLock(&g_filesLock);
+    for (auto* f : g_files) if (f && TryRef(f)) list[n++] = f;
+    KMutexUnlock(&g_filesLock);
+    for (uint32_t i = 0; i < n; ++i) {
+        NvDrmCensusFile r{};
+        // The VM_BIND lock, one file at a time and never across output. Try-lock: a file whose
+        // ioctl holds it for ~50 ms is reported busy rather than stalling the verb.
+        bool locked = false;
+        for (int k = 0; k < 50 && !(locked = KMutexTryLock(&list[i]->lock)); ++k) SchedulerSleepMs(1);
+        if (locked) {
+            nvdrm::File& c = list[i]->core;
+            r.pid = c.memory_owner ? c.memory_owner->pid : 0;
+            r.open = c.be != nullptr;
+            if (r.open && (!pid || r.pid == pid)) {
+                const uint64_t t0 = ClockNowNs(1);
+                nvdrm::CensusFile(c, r.t, pid ? detail : nullptr);
+                r.hold_us = (ClockNowNs(1) - t0) / 1000;
+            }
+            KMutexUnlock(&list[i]->lock);
+        } else r.busy = true;
+        if ((r.open || r.busy) && (!pid || r.busy || r.pid == pid) && w < cap) out[w++] = r;
+        NvDrmFileUnref(list[i]);
+    }
+    return w;
+}
 nvdrm::File* NvDrmFileLock(NvDrmFile* f) { KMutexLock(&f->lock); return f->core.be ? &f->core : nullptr; }
 void NvDrmFileUnlock(NvDrmFile* f) { KMutexUnlock(&f->lock); }
 int64_t NvDrmIoctl(NvDrmFile* f, uint64_t cmd, uint64_t arg) {
