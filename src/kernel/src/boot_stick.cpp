@@ -5,9 +5,11 @@
 // grants is a USB write window over the one partition the firmware loaded
 // this boot from, and only between ARM(RW) and DISARM.
 #include "boot_stick.h"
+#include "boot_stick_inventory.h"
 #include "usb_system.h"
 #include "live_store_record.h"
 #include "memory/virtual_memory.h"
+#include "memory/heap.h"
 #include "boot_timing_runtime.h"
 #include "boot_protocol/boot_protocol.h"
 #include "device.h"
@@ -420,6 +422,46 @@ int BootStickDiskIndex()
         if(index>=100)return -1;
     }
     return p!=dev->name+3 && *p=='p'?index:-1;
+}
+
+int BootStickGptEntries(BootStickGptEntry* rows, uint32_t capacity, char disk[6])
+{
+    Device* partition = BootStickPartition();
+    Device* parent = partition ? PartitionParentDevice(partition) : nullptr;
+    if (!parent || !parent->ops || !parent->ops->read) return -19;
+    const uint64_t sectors = DeviceBlockCount(parent);
+    if (DeviceBlockSize(parent) != 512 || sectors > ~uint64_t{0} / 512) return -22;
+    uint8_t sector[512];
+    StrictGptHeader header{};
+    const auto read = [&](uint64_t lba, void* data, uint32_t length) {
+        return parent->ops->read(parent, lba * 512, data, length) == int(length);
+    };
+    if (!read(1, sector, sizeof(sector))) return -5;
+    if (StrictGptCheckHeader(sector, 512, sectors, false, header) != StrictGptResult::Ok) return -22;
+    if (header.count > capacity || !g_stick.partitionNumber || g_stick.partitionNumber > header.count) return -22;
+    const uint32_t bytes = header.count * header.entrySize;
+    auto* entries = static_cast<uint8_t*>(kmalloc(bytes));
+    if (!entries) return -12;
+    int count = -22;
+    if (!read(header.entriesLba, entries, bytes)) count = -5;
+    else if (StrictCrc32(entries, bytes) == header.entriesCrc) {
+        const uint8_t* loader = entries + (g_stick.partitionNumber - 1) * header.entrySize;
+        BootStickGptEntry boot{};
+        if (BootStickDecodeGptEntry(header, loader, g_stick.partitionNumber, true, boot) &&
+            boot.first == g_stick.firstLba && boot.last - boot.first + 1 == g_stick.sectors &&
+            BrookUpdateEqual(loader + 16, g_stick.partitionGuid, 16)) {
+            count = 0;
+            for (uint32_t i = 0; i < header.count; ++i) {
+                if (BootStickDecodeGptEntry(header, entries + i * header.entrySize, i + 1,
+                                            i + 1 == g_stick.partitionNumber, rows[count])) ++count;
+            }
+            unsigned i = 0;
+            while (i < 5 && parent->name[i]) { disk[i] = parent->name[i]; ++i; }
+            disk[i] = 0;
+        }
+    }
+    kfree(entries);
+    return count;
 }
 
 void BootStickStatusLine()

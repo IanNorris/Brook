@@ -1,6 +1,8 @@
 /* Boot-stick self-update receiver for the RAM-only smoke stick (HWRTXUP.ELF).
  *
  *   HWRTXUP.ELF --status            read-only: loader set/trial and gate state
+ *   HWRTXUP.ELF --list PATH         list a directory on the loader FAT volume
+ *   HWRTXUP.ELF --read PATH         stream a regular file from that volume
  *   HWRTXUP.ELF --confirm           the running root set booted: drop TRIAL.RUN
  *   HWRTXUP.ELF BOOT_ID TRANSACTION receive one signed file set on TCP 1235
  *
@@ -26,6 +28,7 @@
 #include <unistd.h>
 #include "../src/shared/brook_boot_stick.h"
 #include "rtx_stick_update.h"
+#include "rtx_stick_browse.h"
 #include "../src/third_party/monocypher/monocypher-ed25519.h"
 #include "bridge_v3_posix.h"
 
@@ -40,6 +43,36 @@ static int gate_status(BrookBootStickStatus* status) {
 }
 static int arm(int mode) { return ioctl(gate, BROOK_IOCTL_BOOT_STICK_ARM, (unsigned long)mode); }
 static int disarm(void) { return ioctl(gate, BROOK_IOCTL_BOOT_STICK_DISARM, 0); }
+
+static volatile sig_atomic_t browse_interrupted;
+static void browse_signal(int signum) { (void)signum; browse_interrupted = 1; }
+
+static int browse_main(const char* path, int directory)
+{
+    struct sigaction action = {.sa_handler = browse_signal};
+    sigemptyset(&action.sa_mask);
+    if (sigaction(SIGHUP, &action, NULL) || sigaction(SIGTERM, &action, NULL) ||
+        sigaction(SIGINT, &action, NULL) || sigaction(SIGPIPE, &action, NULL)) {
+        perror("HWRTXUP browse signals");
+        return 3;
+    }
+    if (arm(BROOK_BOOT_STICK_RO)) { perror("HWRTXUP read-only arm"); return 4; }
+    const int root = open(BROOK_BOOT_STICK_MOUNT, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    int result = -1;
+    if (root >= 0) {
+        const int input = RtxBrowseOpen(root, path, directory);
+        if (input >= 0) {
+            result = directory ? RtxBrowseDirectory(input, STDOUT_FILENO, &browse_interrupted)
+                               : RtxBrowseFile(input, STDOUT_FILENO, &browse_interrupted);
+        }
+        const int error = errno;
+        close(root);
+        errno = error;
+    }
+    if (result) perror("HWRTXUP browse");
+    if (disarm()) { perror("HWRTXUP disarm"); return 7; }
+    return result ? 5 : 0;
+}
 
 static const char* set_name(uint32_t set) { return set == 1 ? "root" : set == 2 ? "PREV" : "legacy"; }
 static const char* trial_name(uint32_t trial) {
@@ -285,9 +318,11 @@ int main(int argc, char** argv) {
     if (argc == 2 && !strcmp(argv[1], "--status")) return status_main();
     if (geteuid() != 0) return 3;
     if (argc == 2 && !strcmp(argv[1], "--confirm")) return confirm_main();
+    if (argc == 3 && (!strcmp(argv[1], "--list") || !strcmp(argv[1], "--read")))
+        return browse_main(argv[2], !strcmp(argv[1], "--list"));
     const int store = argc == 4 && !strcmp(argv[3], "--store");
     if ((argc != 3 && !store) || !hex32(argv[1]) || !hex32(argv[2])) {
-        fputs("usage: HWRTXUP.ELF --status | --confirm | BOOT_ID32 TRANSACTION_ID32 [--store]\n", stderr);
+        fputs("usage: HWRTXUP.ELF --status | --list PATH | --read PATH | --confirm | BOOT_ID32 TRANSACTION_ID32 [--store]\n", stderr);
         return 2;
     }
     const int lock = open("/tmp/hardware-update.lock", O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);

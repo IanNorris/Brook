@@ -19,6 +19,15 @@ inline unsigned BootStickUsbDiskName(unsigned index,char* name) {
     return end;
 }
 int BootStickDiskIndex();
+constexpr uint32_t BootStickGptEntryLimit = 128;
+struct BootStickGptEntry {
+    uint64_t first, last; // inclusive, in 512-byte LBAs
+    uint32_t number;
+    char type[37], name[37]; // canonical GUID and GPT label
+    bool loaderVolume;
+};
+// Inventory of the loader's actual USB disk. No partitions are mounted.
+int BootStickGptEntries(BootStickGptEntry* rows, uint32_t capacity, char disk[6]);
 // Read-only read of a small file in the loader volume root (arms RO, reads, disarms). 0 = read.
 int BootStickReadRootFile(const char* name, char* buf, uint32_t cap, uint32_t* len);
 // BROOK_IOCTL_BOOT_STICK_*; caller has checked CAP_SYS_ADMIN.
