@@ -1680,6 +1680,16 @@ static void addressFileGateScope() {
         request.length=pageSize;
         const auto mapped=UserMappingCreate(&actor,space,request);
         CHECK(mapped>0);
+        CHECK(UserMappingProtect(&actor,space,mapped,pageSize,0)==0);
+        UserMappingRequest anonymous{};
+        anonymous.range=rangeRecord(0,pageSize,nullptr);
+        anonymous.length=pageSize;
+        anonymous.preparedPages=1;
+        anonymous.prepare=prepareMappingPages;
+        const auto anonymousAddress=UserMappingCreate(&actor,space,anonymous);
+        CHECK(anonymousAddress>0);
+        CHECK(UserMappingProtect(&actor,space,anonymousAddress,pageSize,1)==0);
+        CHECK(UserMappingRemove(&actor,space,anonymousAddress,pageSize)==0);
         failHeapAfter=0;
         CHECK(UserMappingRemove(&actor,space,mapped,pageSize)==0);
         CHECK(failHeapAfter==0);

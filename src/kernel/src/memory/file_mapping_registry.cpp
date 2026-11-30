@@ -126,6 +126,15 @@ void FileMappingGateSet::SortPins() {
     for(uint64_t root=count_/2;root>0;--root)sift(root-1,count_);
     for(uint64_t end=count_;end>1;--end) { swap(0,end-1);sift(0,end-1); }
 }
+bool FileMappingGateSet::HoldsFile(const FileObject* file) const {
+    uint64_t first=0,last=count_;
+    while(first<last) {
+        const uint64_t middle=first+(last-first)/2;
+        if(pins_[middle].file->orderId<file->orderId) first=middle+1;
+        else last=middle;
+    }
+    return first<count_ && pins_[first].file==file;
+}
 bool FileMappingGateSet::Lock(AddressSpaceState* space,MappingBacking* incoming,MappingBacking* onlyBacking,
                               uint64_t begin,uint64_t end) {
     if(space_ || count_)KernelPanic("file mapping: recursive gate set");
@@ -159,7 +168,20 @@ bool FileMappingGateSet::Lock(AddressSpaceState* space,MappingBacking* incoming,
         SortPins();
         for(uint64_t i=0;i<count_;++i)KMutexLock(&pins_[i].file->gate);
         KRwLockWriteLock(&space->mutation);
-        if(space->generation==generation) { space_=space;return true; }
+        bool covered=space->generation==generation;
+        if(!covered && end!=~uint64_t{0}) {
+            // Disjoint changes do not invalidate this lock set. The caller
+            // reads current ranges under mutation; extra pinned files remain
+            // harmless, but any newly participating inode requires a retry.
+            covered=true;
+            for(auto* node=MappingRangeFirstEndingAfter(space->ranges,begin);
+                node && node->range.begin<end;node=node->next) {
+                auto* backing=node->range.backing;
+                if(backing && backing->file && (!onlyBacking || backing==onlyBacking) &&
+                   !HoldsFile(backing->file)) { covered=false;break; }
+            }
+        }
+        if(covered) { space_=space;return true; }
         KRwLockWriteUnlock(&space->mutation);
         for(uint64_t i=count_;i>0;--i)KMutexUnlock(&pins_[i-1].file->gate);
         ReleasePins();

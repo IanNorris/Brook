@@ -96,11 +96,11 @@ void MappingTransaction::LockInsertion() {
     fileGates_.LockInsertion(space_,incoming_);
     locked_=true;++lockEpoch_;
 }
-bool MappingTransaction::LockRemoval(uint64_t begin,uint64_t end) {
-    if(locked_ || faultScoped_ || incoming_ || onlyBacking_)
-        KernelPanic("mapping: invalid removal lock");
-    const bool acquired=end-begin==4096 ? fileGates_.LockAddress(space_,begin) :
-        fileGates_.Lock(space_,nullptr,nullptr,begin,end);
+bool MappingTransaction::LockInterval(uint64_t begin,uint64_t end) {
+    if(locked_ || faultScoped_ || onlyBacking_ || begin>=end)
+        KernelPanic("mapping: invalid interval lock");
+    const bool acquired=!incoming_ && end-begin==4096 ? fileGates_.LockAddress(space_,begin) :
+        fileGates_.Lock(space_,incoming_,nullptr,begin,end);
     if(!acquired)return false;
     locked_=true;++lockEpoch_;return true;
 }
@@ -327,9 +327,13 @@ bool MappingTransaction::ProtectMapping(uint64_t begin, uint64_t end, uint32_t p
            !FileObjectExposeRangeLocked(backing->file,backing->fileVnode,
                 range.offset+left-range.begin,range.offset+right-range.begin))return false;
     }
-    if (!VmmProtectRange(space_->pageTable,begin,end,protection,PrivateLeaf,this)) return false;
+    uint64_t touched=0;
+    if (!VmmProtectRange(space_->pageTable,begin,end,protection,PrivateLeaf,this,&touched)) return false;
     if (!ranges_.Protect(space_->ranges,begin,end,protection)) KernelPanic("mapping: protection preflight changed under lock");
-    Changed(); return true;
+    const bool alreadyPending=shootdown_;
+    Changed(touched!=0);
+    if (touched==1 && !alreadyPending && end-begin==4096) shootdownAddress_=begin;
+    return true;
 }
 bool MappingTransaction::SetDumpExcluded(uint64_t begin,uint64_t end,bool exclude) {
     if (!locked_ || faultScoped_) KernelPanic("mapping: dump policy without lock or in fault scope");

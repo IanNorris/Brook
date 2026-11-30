@@ -30,8 +30,8 @@ public:
     bool Lock(); // OOM acquiring the file set leaves metadata unchanged
     // Dedicated to a single disjoint insertion; cannot retire existing ranges.
     void LockInsertion();
-    // Acquire only the gates needed to remove or split ranges in this extent.
-    bool LockRemoval(uint64_t begin,uint64_t end);
+    // Acquire the incoming gate and only the existing gates in this extent.
+    bool LockInterval(uint64_t begin,uint64_t end);
     bool LockSingleRemoval(uint64_t begin,uint64_t end);
     // Leaf-only scope: current range gate + AS mutation, with generation retry.
     // Shared mode permits publication into an absent leaf. Detach and COW

@@ -54,6 +54,7 @@ private:
     void ReleasePins();
     bool Add(MappingBacking* backing);
     void SortPins();
+    bool HoldsFile(const FileObject* file) const;
     Pin local_[8]{};
     Pin* pins_=local_;
     uint64_t capacity_=8,count_=0;

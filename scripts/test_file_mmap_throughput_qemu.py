@@ -82,6 +82,8 @@ def main():
     parser.add_argument("--iterations", type=int, default=100000)
     parser.add_argument("--max-pages", type=int, choices=range(1, 33), default=1)
     parser.add_argument("--no-touch", action="store_true")
+    parser.add_argument("--mixed-protect", action="store_true",
+                        help="mix anonymous and file mmap/mprotect/munmap with other mapped inodes")
     parser.add_argument("--check-remap", action="store_true")
     parser.add_argument("--transport", choices=("virtio", "usb"), default="usb")
     parser.add_argument("--timeout", type=float, default=900)
@@ -107,7 +109,8 @@ def main():
     startup = output / "INIT.RC"
     startup.write_text("set wm\nset vfb none\nsched eevdf\nkconsole\n"
                        f"run --console --uid 1000 /boot/MMAPQA.ELF "
-                       f"{args.threads} {args.iterations} {int(not args.no_touch)} {args.max_pages} {int(args.check_remap)}\n")
+                       f"{args.threads} {args.iterations} {int(not args.no_touch)} {args.max_pages} "
+                       f"{int(args.check_remap)} {int(args.mixed_protect)}\n")
     for path, name in ((marker, "ETC/volatile-desktop"), (startup, "BOOT/INIT.RC"),
                        (guest, "BOOT/MMAPQA.ELF")):
         run("mcopy", "-o", "-i", initrd, path, f"::{name}")
@@ -118,6 +121,9 @@ def main():
     tree.mkdir()
     (tree / "BROOK.MNT").write_text("/mmapdata\n")
     (tree / "ASSET.PAK").write_bytes(b"M")
+    if args.mixed_protect:
+        for i in range(32):
+            (tree / f"OTHER-{i:02}.PAK").write_bytes(b"O")
     ext2 = output / "ext2.raw"
     with ext2.open("wb") as image:
         image.truncate(256 * 1024 * 1024)

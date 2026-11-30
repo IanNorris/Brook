@@ -213,7 +213,7 @@ using VmmPrivateLeafQuery = bool (*)(VirtualAddress, uint64_t leaf, void* contex
 // Preserve backing and ownership through PROT_NONE. Writable private shared
 // frames keep/get CoW; borrowed/shared-object leaves must return false in query.
 bool VmmProtectRange(PageTable pt, uint64_t begin, uint64_t end, uint32_t protection,
-                     VmmPrivateLeafQuery query, void* context);
+                     VmmPrivateLeafQuery query, void* context, uint64_t* touched=nullptr);
 // Prepare intermediate tables without changing leaves. Empty tables left by
 // failure remain AS-owned. Used before a destructive fixed replacement commit.
 bool VmmPrepareRange(PageTable pt, uint64_t begin, uint64_t end);

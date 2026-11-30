@@ -657,9 +657,9 @@ PageableMemoryRetirement::PageableMemoryRetirement(Process* actor):actor_(actor)
 }
 uint64_t PageableMemoryRetirement::Count(const MappingRangeTable& table,uint64_t begin,uint64_t end) {
     uint64_t pages=0;
-    for(auto* node=table.head;node && node->range.begin<end;node=node->next) {
+    for(auto* node=MappingRangeFirstEndingAfter(table,begin);node && node->range.begin<end;node=node->next) {
         const auto& range=node->range;
-        if(range.kind!=MappingKind::Pageable || range.end<=begin)continue;
+        if(range.kind!=MappingKind::Pageable)continue;
         const uint64_t left=range.begin>begin?range.begin:begin,right=range.end<end?range.end:end;
         pages+=(right-left)/4096;
     }
@@ -675,9 +675,9 @@ bool PageableMemoryRetirement::Prepare(uint64_t pages) {
 }
 bool PageableMemoryRetirement::Capture(AddressSpaceState* space,uint64_t begin,uint64_t end) {
     if(count_ || committed_)KernelPanic("paging: repeated retirement capture");
-    for(auto* node=space->ranges.head;node && node->range.begin<end;node=node->next) {
+    for(auto* node=MappingRangeFirstEndingAfter(space->ranges,begin);node && node->range.begin<end;node=node->next) {
         const auto& range=node->range;
-        if(range.kind!=MappingKind::Pageable || range.end<=begin)continue;
+        if(range.kind!=MappingKind::Pageable)continue;
         if(!space->pagingAdmission.Exclusive() || !range.backing || range.backing->release!=ReleaseRegion)return false;
         auto* region=static_cast<Region*>(range.backing->object);
         const uint64_t left=range.begin>begin?range.begin:begin,right=range.end<end?range.end:end;

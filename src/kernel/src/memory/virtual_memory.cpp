@@ -970,7 +970,8 @@ static uint64_t ProtectLeaf(VirtualAddress address, VmmOwnedLeaf owned, void* op
     return result;
 }
 bool VmmProtectRange(PageTable pt, uint64_t begin, uint64_t end, uint32_t protection,
-                     VmmPrivateLeafQuery query, void* context) {
+                     VmmPrivateLeafQuery query, void* context, uint64_t* touched) {
+    if (touched) *touched=0;
     if ((protection & ~7u) || !ValidLeafRange(pt,begin,end)) return false;
     uint64_t irq = IrqSpinLockAcquire(&g_userPtLock);
     auto* table = reinterpret_cast<uint64_t*>(PhysToVirt(pt.pml4).raw());
@@ -980,6 +981,7 @@ bool VmmProtectRange(PageTable pt, uint64_t begin, uint64_t end, uint32_t protec
     if (result) {
         count = 0;
         if (!WalkLeafRange(table,4,0,begin,end,false,nullptr,&update,count,ProtectLeaf,extended,true)) __builtin_trap();
+        if (touched) *touched=count;
     }
     IrqSpinLockRelease(&g_userPtLock,irq); return result;
 }
