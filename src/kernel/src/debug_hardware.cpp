@@ -87,16 +87,16 @@ uint16_t PchWatchdogTestRead16(uint16_t port);
 uint32_t PchWatchdogTestRead32(uint16_t port);
 #endif
 // Read a small complete marker from the boot initrd without caching file data.
-static unsigned ReadBootMetadata(const char* path, char* bytes, unsigned capacity)
+static unsigned ReadBootMetadata(const char* path, char* bytes, unsigned capacity, bool line = true)
 {
     auto* file = VfsOpen(path, VFS_O_STREAM);
     if (!file) return 0;
     VnodeStat stat{};
     uint64_t offset = 0;
     const bool complete = !VfsStat(file, &stat) && !stat.isDir && !stat.isSymlink &&
-                          stat.size >= 2 && stat.size <= capacity &&
+                          stat.size >= (line ? 2u : 1u) && stat.size <= capacity &&
                           VfsRead(file, bytes, stat.size, &offset) == static_cast<int>(stat.size) &&
-                          bytes[stat.size - 1] == '\n';
+                          (!line || bytes[stat.size - 1] == '\n');
     VfsRelease(file);
     return complete ? unsigned(stat.size) : 0;
 }
@@ -129,6 +129,16 @@ bool HardwareBuildProvenanceRead(DesktopBuildProvenance& provenance)
     char bytes[BuildProvenanceLimit];
     const unsigned length = ReadBootMetadata("/etc/build-provenance", bytes, sizeof(bytes));
     return ParseDesktopBuildProvenance(bytes, length, provenance);
+}
+
+void HardwareBuildNotesRead(DesktopBuildNotes& notes)
+{
+    notes = {};
+    const auto length = ReadBootMetadata("/etc/brook-release-notes", notes.text, BuildReleaseNotesLimit, false);
+    for (unsigned i = 0; i < length; ++i) {
+        if (!notes.text[i]) { notes.text[0] = 0; return; }
+    }
+    notes.text[length] = 0;
 }
 namespace {
 using Reply=BridgeReplyBuffer<DebugChannelSend>;

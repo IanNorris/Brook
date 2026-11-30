@@ -7,6 +7,11 @@ namespace brook {
 inline constexpr unsigned BuildIdCapacity = 96;
 inline constexpr unsigned BuildCommitCapacity = 65;
 inline constexpr unsigned BuildProvenanceLimit = 128;
+inline constexpr unsigned BuildReleaseNotesLimit = 4096;
+
+struct DesktopBuildNotes {
+    char text[BuildReleaseNotesLimit + 1];
+};
 
 enum class BuildTimestampSource : uint8_t { Unknown, Clock, SourceDateEpoch };
 

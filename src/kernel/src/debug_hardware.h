@@ -7,6 +7,8 @@ bool DebugHardwareHandleCommand(const char* command,uint32_t length);
 bool HardwarePayloadIdRead(char* id,uint32_t capacity);
 struct DesktopBuildProvenance;
 bool HardwareBuildProvenanceRead(DesktopBuildProvenance& provenance);
+struct DesktopBuildNotes;
+void HardwareBuildNotesRead(DesktopBuildNotes& notes);
 // Runs the existing one-shot, CPU-0 bootstrap on explicit first-use opt-in.
 // A failed or uncertain attempt is never automatically replayed in this boot.
 bool DebugHardwareAutoInitializeIntel();

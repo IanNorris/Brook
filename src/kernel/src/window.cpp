@@ -382,6 +382,7 @@ bool WmSetTheme(uint32_t legacyPalette)
 // (empty on QEMU and other images without /etc/hardware-payload-id).
 static char g_buildPayloadId[BuildIdCapacity];
 static DesktopBuildProvenance g_buildProvenance;
+static DesktopBuildNotes g_buildNotes;
 
 // Startup I/O runs in the shell's activation path, never during rendering.
 // Accept only a complete bounded file and an exact supported numeric ID.
@@ -393,6 +394,7 @@ static void WmRestoreTheme()
         SerialPrintf("WM: build label payload %s\n", g_buildPayloadId);
     else g_buildPayloadId[0] = 0;
     HardwareBuildProvenanceRead(g_buildProvenance);
+    HardwareBuildNotesRead(g_buildNotes);
     BrookThemeSettings themeSettings=brook_theme_settings_init();
     uint32_t selectedScale = 100;
     uint32_t appearance=WmGetAppearance();

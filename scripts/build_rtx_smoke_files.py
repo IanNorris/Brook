@@ -46,6 +46,7 @@ import zlib
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'scripts'))
 from bridge_keyless_image import require_keyless_disk, require_keyless_image  # noqa: E402
+from build_dell_image import build_provenance  # noqa: E402
 from bridge_operator_policy import validate_operator_policy  # noqa: E402
 
 FORMAT = 'brook-rtx-smoke-v3'
@@ -108,6 +109,9 @@ ETC_ALLOWED = {*MARKERS, 'i219-attach', 'i219-reset', 'i219-poll', 'hardware-pay
 TCP_MARKERS = ('arp-async-probe', 'tcp-async-neighbor', 'tcp-try-transmit', 'tcp-async-send',
                'tcp-producer-wake', 'tcp-async-retry-1ms', 'tcp-worker-waiter', 'tcp-adaptive-flight16')
 ETC_ALLOWED |= set(TCP_MARKERS)
+RELEASE_NOTES_LIMIT = 4096
+RELEASE_NOTES_PATH = 'ETC/brook-release-notes'
+ETC_ALLOWED.update(('brook-release-notes', 'build-provenance'))
 # Desktop live stick (--session desktop): the VMware RC session over the RAM
 # store, plus the RTX status helper. If the store does not mount, the services
 # fail to start and the kernel console, bridge and remote update stay usable.
@@ -603,7 +607,26 @@ def etc_listing(image):
     return sorted(line.rstrip('/').rsplit('/', 1)[-1].lower() for line in out.splitlines() if line.startswith('::/'))
 
 
+def read_release_notes(path):
+    if path is None:
+        return None
+    try:
+        with path.open('rb') as source:
+            data = source.read(RELEASE_NOTES_LIMIT + 1)
+        if len(data) > RELEASE_NOTES_LIMIT:
+            raise ValueError('must be at most 4096 bytes')
+        notes = data.decode('utf-8').replace('\r\n', '\n').replace('\t', ' ')
+        if any((ord(c) < 32 and c != '\n') or ord(c) == 127 for c in notes):
+            raise ValueError('unsupported control character')
+        if not notes.strip():
+            raise ValueError('must contain a title or text')
+        return notes
+    except (OSError, ValueError) as exc:
+        raise SystemExit(f'--release-notes: {path}: {exc}') from exc
+
+
 def build(args):
+    release_notes = read_release_notes(args.release_notes)
     for tool in ('mcopy', 'mmd', 'mtype', 'mdir', 'mkfs.fat', 'sfdisk', 'cmake', 'ninja'):
         if not shutil.which(tool):
             raise SystemExit(f'Missing {tool}; run inside nix-shell')
@@ -690,6 +713,10 @@ def build(args):
     env.pop('BROOK_PROVIDER_PAYLOAD', None)
     run(['bash', ROOT / 'scripts/make_initrd.sh', '--release'], env=env)
     initrd = stage / 'esp/INITRD.IMG'
+    provenance, assembly = build_provenance(commit, dirty, None)
+    fat_write(initrd, 'ETC/build-provenance', provenance)
+    if release_notes is not None:
+        fat_write(initrd, RELEASE_NOTES_PATH, release_notes.encode('utf-8'))
     run(['mmd', '-i', initrd, '::BOOT'])
     init_rc = args.build_root / 'INIT.RC'
     init_rc_bytes = INIT_RC
@@ -717,6 +744,9 @@ def build(args):
     unexpected = sorted(set(etc) - ETC_ALLOWED)
     if unexpected or not set(MARKERS) <= set(etc):
         raise SystemExit(f'Unexpected initrd /etc contents: {etc}')
+    if release_notes is not None and subprocess.check_output(
+            ['mtype', '-i', initrd, '::/' + RELEASE_NOTES_PATH]) != release_notes.encode('utf-8'):
+        raise SystemExit('Initrd release notes differ from the manifest text')
     if ("lock-watch" in etc) != getattr(args, "lock_watch", False):
         raise SystemExit("Initrd lock-watch marker differs from the requested setting")
     if ('brook-notifications' in etc) != getattr(args, 'brook_notifications', False):
@@ -761,6 +791,8 @@ def build(args):
     files = {name: {'bytes': (staged / name).stat().st_size, 'sha256': sha(staged / name)} for name in NAMES}
     manifest = {
         'format': FORMAT, 'commit': commit, 'dirty': dirty, 'payload_id': payload_id,
+        'assembly': assembly,
+        'release_notes': release_notes,
         'fat_label': FAT_LABEL, 'files': files,
         'kernel_options': KERNEL_FLAGS, 'loader_options': LOADER_FLAGS,
         'loader_config': config.decode(), 'init_rc': init_rc_bytes.decode(),
@@ -851,6 +883,8 @@ def parse_args(argv=None):
     p.add_argument('--update-signer', type=Path, required=True,
                    help='file with the boot-stick update Ed25519 public key (hex); see scripts/rtx_smoke_update.py signer-public')
     p.add_argument('--payload-tag', help='suffix for the payload ID (a trivially different set for update tests)')
+    p.add_argument('--release-notes', type=Path, metavar='FILE',
+                   help='UTF-8 title and bullet lines for the build popup, up to 4096 bytes')
     p.add_argument('--image', type=Path, help='also write a raw GPT/FAT32 disk image here')
     p.add_argument('--i219-stage', choices=sorted(I219_STAGES), default='probe',
                    help='I219-V bring-up stage at boot (default probe: read-only)')

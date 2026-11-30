@@ -678,6 +678,7 @@ static void WmCalendarNavigate(int32_t x, int32_t y, uint32_t sw, uint32_t sh)
 }
 
 static uint32_t g_buildPopupFirst;
+static int32_t g_buildScrollRemainder;
 
 static DesktopBuildInfo WmBuildInformation(uint64_t uptimeMs)
 {
@@ -701,7 +702,7 @@ static ChromeBuildPopupLayout WmBuildPopupLayout(uint32_t sw, uint32_t sh, const
     auto anchor = bar.build;
     const bool pinned = g_taskbarPopupPin.Is(TaskbarPopup::Build);
     if (!anchor.w && pinned) anchor = {int(sw) - int(WmMetric(16)), bar.y, int(WmMetric(16)), 1};
-    return ChromeBuildPopupLayoutFor(WmChromeStyle(), anchor, int(sw), bar.y, info, pinned);
+    return ChromeBuildPopupLayoutFor(WmChromeStyle(), anchor, int(sw), bar.y, info, pinned, g_buildNotes.text);
 }
 
 static void WmBuildPopupNavigate(int32_t x, int32_t y, uint32_t sw, uint32_t sh)
@@ -711,6 +712,16 @@ static void WmBuildPopupNavigate(int32_t x, int32_t y, uint32_t sw, uint32_t sh)
                          layout.next.contains(x, y) ? int64_t(layout.pageRows) : 0;
     if (step)
         g_buildPopupFirst = DesktopDiskPageStep(g_buildPopupFirst, layout.totalRows, layout.pageRows, step);
+}
+
+bool WmBuildFlyoutScroll(int32_t x, int32_t y, int delta120, uint32_t sw, uint32_t sh)
+{
+    if (WmTaskbarPopupAt(x, y, sw, sh) != TaskbarPopup::Build) return false;
+    const auto layout = WmBuildPopupLayout(sw, sh, WmBuildInformation(ApicTickCount()));
+    const int64_t movement = g_buildScrollRemainder + int64_t(delta120);
+    g_buildScrollRemainder = int32_t(movement % 120);
+    g_buildPopupFirst = DesktopDiskPageStep(g_buildPopupFirst, layout.totalRows, layout.pageRows, -(movement / 120));
+    return true;
 }
 
 static DesktopRect WmTrayFlyoutLayout(uint32_t sw, uint32_t sh, TaskbarPopup popup);
@@ -779,7 +790,10 @@ bool WmTrayFlyoutPress(int32_t mx, int32_t my, uint32_t sw, uint32_t sh)
     g_trayFlyout = next == g_trayFlyout ? WmTrayFlyout::None : next;
     if (g_trayFlyout != WmTrayFlyout::None) {
         if (g_trayFlyout == WmTrayFlyout::Calendar) g_calendarMonth = {};
-        if (g_trayFlyout == WmTrayFlyout::Build) g_buildPopupFirst = 0;
+        if (g_trayFlyout == WmTrayFlyout::Build) {
+            g_buildPopupFirst = 0;
+            g_buildScrollRemainder = 0;
+        }
         if (WmDiskFlyoutSelected()) g_diskPopupFirst = g_diskScrollRemainder = 0;
         if (WmDetailedStatsSelected() == DesktopStatsPanel::CpuMemory) {
             g_cpuFirstRow = g_cpuScrollRemainder = g_statsContentOffset = 0;
@@ -1045,6 +1059,7 @@ static void WmCaptureTrayFlyout(const WmShellSurface& surface, uint32_t sw, uint
         snapshot.buildPopup = true;
         snapshot.buildLayout = layout;
         snapshot.buildInfo = info;
+        snapshot.buildNotes = g_buildNotes;
         if (layout.pageRows)
             g_buildPopupFirst = DesktopDiskPageFirst(g_buildPopupFirst, layout.totalRows, layout.pageRows);
         snapshot.buildFirstRow = g_buildPopupFirst;

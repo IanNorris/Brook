@@ -118,6 +118,7 @@ struct ChromeShellModel {
     char text[128], detail[64]; // launcher header, tooltip or flyout address
     bool forceApps;
     bool shutdownFailed, retryShutdown, forcePowerOff, forceRestart;
+    DesktopBuildNotes buildNotes;
 };
 
 static_assert(__is_trivially_copyable(ChromeShellModel));
@@ -167,7 +168,7 @@ inline void BuildShellModel(const ChromeShellModel& model, const ChromeStyle& st
     case ChromeShellKind::TrayFlyout:
         if (model.buildPopup) {
             ChromeBuildBuildPopup(model.buildLayout, model.buildInfo, model.buildFirstRow, model.popupPinned,
-                                  model.mouseX, model.mouseY, style, list);
+                                  model.mouseX, model.mouseY, style, list, model.buildNotes.text);
         } else if (model.calendar) {
             ChromeBuildCalendar(model.calendarLayout, model.calendarMonth, model.calendarToday, model.popupPinned,
                                 model.mouseX, model.mouseY, style, list);
