@@ -41,7 +41,8 @@ struct VfsFreshMountVisibility {
     const VfsPath& root;
     bool (*covers)(const void* existing, const void* requested);
 };
-int VfsMountNamespaceMountDeviceMetadata(MountNamespace*,const VfsPath&,const VfsFsOps*,void*);
+// Publish immutable, kernel-owned data with locked restrictions at boot.
+int VfsMountNamespaceMountBootMetadata(MountNamespace*,const VfsPath&,const VfsFsOps*,void*);
 int VfsMountNamespaceMountFresh(MountNamespace* ns,const VfsPath& target,
     const char* fsName,const VfsFsOps* ops,void* privateData,uint8_t pdrv=0,uint64_t attributes=0,
     uint64_t* publication=nullptr);

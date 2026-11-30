@@ -101,7 +101,7 @@ int Mount(Tmpfs* fs, const char* path, VfsPath& anchor)
             if (!error) error = VfsPathResolve(root, root, path, &target);
         }
         if (!error)
-            error = VfsMountNamespaceMountDeviceMetadata(VfsMountNamespaceInitial(), target,
+            error = VfsMountNamespaceMountBootMetadata(VfsMountNamespaceInitial(), target,
                                                         TmpfsOperations(), fs);
         if (!error && !VfsPathResolve(root, root, path, &anchor))
             VfsPathBrokerTransparentRegister(anchor);

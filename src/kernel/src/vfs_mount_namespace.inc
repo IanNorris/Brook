@@ -363,7 +363,7 @@ static int VfsFreshMountRestrictionsLocked(MountNamespace* ns, const VfsFsOps* o
 
 static int MountFreshWithVisibility(MountNamespace* ns,const VfsPath& inputTarget,
     const char* fsName,const VfsFsOps* ops,void* privateData,uint8_t pdrv,uint64_t attributes,
-    uint64_t* publication,const VfsFreshMountVisibility* visibility,bool guardProfile=false,bool deviceMetadata=false)
+    uint64_t* publication,const VfsFreshMountVisibility* visibility,bool guardProfile=false,bool bootMetadata=false)
 {
     if(publication)*publication=0;
     if(!ns || !inputTarget.object || !inputTarget.attachment || !fsName || !ops || !privateData)return -22;
@@ -382,9 +382,9 @@ static int MountFreshWithVisibility(MountNamespace* ns,const VfsPath& inputTarge
     if((proc || devpts || mqueue) && ns->initial)return -95;
     if(guardProfile && (ns->initial || !StrEq(fsName,"ext2") ||
                        attributes!=MountRestrictionMask))return -95;
-    if(deviceMetadata && (!ns->initial || !StrEq(fsName,"tmpfs") ||
+    if(bootMetadata && (!ns->initial || !StrEq(fsName,"tmpfs") ||
                           attributes!=MountRestrictionMask))return -95;
-    if(!guardProfile && !deviceMetadata && attributes && ((attributes&~MountRestrictionMask) ||
+    if(!guardProfile && !bootMetadata && attributes && ((attributes&~MountRestrictionMask) ||
        (!proc && !devpts && !mqueue && ((attributes!=6 && attributes!=2) || !StrEq(fsName,"tmpfs")))))return -95;
     // Registered tables/callbacks are permanently provider-pinned. Unregistered
     // or mismatched tables cannot become a backing through this entry point.
@@ -424,7 +424,7 @@ static int MountFreshWithVisibility(MountNamespace* ns,const VfsPath& inputTarge
     mount->rootDevice=stat.dev;mount->attributes=attributes;
     if(proc || mqueue)mount->lockedAttributes=MountNoSuid|MountNoDev|MountNoExec;
     if(devpts)mount->lockedAttributes=MountReadOnly|MountNoSuid|MountNoExec;
-    if(guardProfile || deviceMetadata)mount->lockedAttributes=MountRestrictionMask;
+    if(guardProfile || bootMetadata)mount->lockedAttributes=MountRestrictionMask;
     mount->lockedAttributes |= inheritedRestrictions;
     StrCopy(mount->physicalRoot,"/",sizeof(mount->physicalRoot));
     mount->covered=target;VfsPathRetain(target);mount->used=true;mount->linked=true;
@@ -439,7 +439,7 @@ int VfsMountNamespaceMountFresh(MountNamespace* ns,const VfsPath& target,
     return MountFreshWithVisibility(ns,target,fsName,ops,privateData,pdrv,attributes,publication,nullptr);
 }
 
-int VfsMountNamespaceMountDeviceMetadata(MountNamespace* ns,const VfsPath& target,
+int VfsMountNamespaceMountBootMetadata(MountNamespace* ns,const VfsPath& target,
                                         const VfsFsOps* ops,void* privateData)
 {
     return MountFreshWithVisibility(ns, target, "tmpfs", ops, privateData, 0,

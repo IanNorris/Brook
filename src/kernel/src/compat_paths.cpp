@@ -92,6 +92,48 @@ void Report(void*, const char* path, const char* event, int error)
     SerialPrintf("VFS: compat path %s %s (%d)\n", path, event, error);
 }
 
+// Flatpak probes the system installation before resolving user deployments.
+// Publish an empty repository without trusting a user-writable FAT directory.
+void ProvisionFlatpakSystem(BootContext& boot)
+{
+    constexpr char installation[] = "/var/lib/flatpak";
+    const char* parents[] = {"/var", "/var/lib", installation};
+    int error = 0;
+    for (const char* path : parents) {
+        error = Probe(&boot, path);
+        if (error == -2) error = MakeDirectory(&boot, path);
+        if (error) break;
+    }
+    if (!error) {
+        const int contents = Entries(&boot, installation);
+        if (contents > 0) return;
+        error = contents;
+    }
+
+    VfsPath target{};
+    if (!error) error = VfsPathResolve(boot.root, boot.root, installation, &target, false);
+    Tmpfs* instance = error ? nullptr : TmpfsCreateMetadataFs(&error, false);
+    if (instance) {
+        // Match the layout from ostree init --mode=bare-user-only.
+        const char* directories[] = {"repo", "repo/objects", "repo/refs", "repo/refs/heads",
+            "repo/refs/mirrors", "repo/refs/remotes", "repo/extensions", "repo/state",
+            "repo/tmp", "repo/tmp/cache"};
+        for (const char* directory : directories) {
+            error = TmpfsSeedMetadata(instance, directory, 0040555, nullptr, nullptr, 0);
+            if (error) break;
+        }
+        constexpr char config[] =
+            "[core]\nrepo_version=1\nmode=bare-user-only\nmin-free-space-size=500MB\n";
+        if (!error) error = TmpfsSeedMetadata(instance, "repo/config", 0100444, nullptr,
+                                              config, sizeof(config) - 1);
+        if (!error) error = VfsMountNamespaceMountBootMetadata(VfsMountNamespaceInitial(), target,
+                                                               TmpfsOperations(), instance);
+        if (error) TmpfsDestroy(instance);
+    }
+    VfsPathRelease(target);
+    Report(&boot, installation, error ? "empty-repo-unavailable" : "empty-repo-ready", error);
+}
+
 } // namespace
 
 CompatPathSummary CompatPathsProvisionBoot()
@@ -105,6 +147,7 @@ CompatPathSummary CompatPathsProvisionBoot()
     }
     const CompatPathOps ops{&boot, Probe, MakeDirectory, Entries, MountTmpfs, Symlink, Report};
     summary = CompatPathsProvision(kCompatPathLinks, kCompatPathLinkCount, ops);
+    ProvisionFlatpakSystem(boot);
     VfsPathRelease(boot.root);
     SerialPrintf("VFS: compat paths mounted=%u links=%u skipped=%u failed=%u (tmpfs 0755 root,nodev,nosuid)\n",
                  summary.mounted, summary.links, summary.skipped, summary.failed);
