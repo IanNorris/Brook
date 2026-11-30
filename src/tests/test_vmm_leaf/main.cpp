@@ -14,6 +14,8 @@
 #include <unordered_map>
 #include <vector>
 #include <sys/mman.h>
+#include <unistd.h>
+#include "nv_bar1_fault.h"
 #include "memory/mapping_transaction.h"
 #include "memory/user_mapping.h"
 #include "memory/mapping_access_timing.h"
@@ -30,6 +32,7 @@
 #include "robust_futex.h"
 #include "vfs.h"
 #include "panic.h"
+#include <sys/wait.h>
 
 #define CHECK(c) do { if (!(c)) { std::fprintf(stderr,"FAIL line %d: %s\n",__LINE__,#c); std::abort(); } } while (0)
 using namespace brook;
@@ -130,8 +133,10 @@ Process* expectedDestroy = nullptr;
 ProcessCleanupCompletion* expectedCompletion = nullptr;
 AddressSpaceState* lateRetirement = nullptr;
 unsigned cleanupWakeups = 0;
+const char* expectedPanic = nullptr;
 }
 extern "C" void KernelPanic(const char* format,...) {
+    if (expectedPanic) _exit(std::strcmp(format, expectedPanic) ? 4 : 91);
     va_list args;va_start(args,format);std::vfprintf(stderr,format,args);va_end(args);std::abort();
 }
 namespace brook {
@@ -1089,6 +1094,185 @@ static void borrowedDeviceCachePolicies() {
     }
     std::puts("DEVICE CACHE PASS WB/UC/WC leaves, fork, hidden restoration, move and borrowed lifetime");
 }
+namespace {
+struct Bar1FaultFixture {
+    static constexpr size_t Slots = 2;
+    nvbar1::FaultAperture<Slots> aperture;
+    nvbar1::FaultCounters stats{};
+    AddressSpaceState* space;
+    uint64_t bar, boVram = 0x180000000;
+    unsigned drains = 0;
+    uint64_t expectDetached = 0;
+
+    bool Revoke(size_t slot) {
+        return nvbar1::RevokeBarSlot(aperture, stats, slot, bar, [&](uint64_t address) {
+            CHECK(address == bar);
+            if (expectDetached) {
+                CHECK(!VmmReadLeaf(space->pageTable, VirtualAddress(expectDetached)));
+                expectDetached = 0;
+            }
+            ++drains;
+            return true;
+        });
+    }
+    static MappingFaultResult Fault(Process* actor, AddressSpaceState* space,
+                                    const MappingFaultSnapshot& snapshot, uint64_t page, uint32_t access) {
+        auto& f = *static_cast<Bar1FaultFixture*>(snapshot.range.backing->object);
+        return nvbar1::VisibleBarFault(f.aperture, f.stats, actor, space, snapshot, page, access,
+            f.bar, f.boVram, 3 * nvbar1::kSlotBytes,
+            [&](size_t slot, uint64_t bar) { CHECK(bar == f.bar); return f.Revoke(slot); },
+            [&](uint64_t barOffset, uint64_t vram) {
+                CHECK(!f.expectDetached);
+                CHECK(barOffset == nvbar1::SlotBarOffset(0) || barOffset == nvbar1::SlotBarOffset(1));
+                CHECK(vram >= f.boVram && vram < f.boVram + 3 * nvbar1::kSlotBytes);
+                return true;
+            });
+    }
+};
+}
+
+static void bar1DeviceFaults() {
+    const auto root = table();
+    VmmHostSetKernelRoot(root);
+    auto* space = AddressSpaceCreate(34);
+    CHECK(space);
+    AddressSpacePublish(space);
+    Process actor{};
+    actor.addressSpace = space;
+    PhysicalAddress busPages[Bar1FaultFixture::Slots * nvbar1::kSlotBytes / pageSize];
+    for (size_t i = 0; i < sizeof(busPages) / sizeof(busPages[0]); ++i) {
+        busPages[i] = PmmAllocPage();
+        CHECK(busPages[i] && busPages[i].raw() == busPages[0].raw() + i * pageSize);
+    }
+    Bar1FaultFixture fixture{{}, {}, space, busPages[0].raw() - nvbar1::kPoolBegin};
+    CHECK(fixture.aperture.slots.Initialize(Bar1FaultFixture::Slots));
+    KMutexInit(&fixture.aperture.lock);
+    auto* backing = MappingBackingCreate(&fixture, [](void*) {});
+    CHECK(backing);
+    backing->deviceFault = Bar1FaultFixture::Fault;
+
+    const uint64_t base = va.raw(), nextPage = base + pageSize;
+    const uint64_t secondSlot = base + 2 * pageSize, thirdSlot = base + 3 * pageSize;
+    const uint64_t changed = base + 4 * pageSize;
+    auto add = [&](uint64_t page, uint64_t offset) {
+        UserMappingRequest request{};
+        request.range = rangeRecord(0, pageSize, backing, 3, 3);
+        request.range.kind = MappingKind::Device;
+        request.range.sharing = MappingSharing::Shared;
+        request.range.leafOwnership = MappingLeafOwnership::Borrowed;
+        request.range.offset = offset;
+        request.hint = page;
+        request.length = pageSize;
+        request.fixed = true;
+        CHECK(UserMappingCreate(&actor, space, request) == static_cast<int64_t>(page));
+    };
+    add(base, 0);
+    add(nextPage, pageSize);
+    add(secondSlot, nvbar1::kSlotBytes);
+    add(thirdSlot, 2 * nvbar1::kSlotBytes);
+    add(changed, 2 * nvbar1::kSlotBytes + pageSize);
+
+    auto snapshot = [&](uint64_t page) {
+        MappingFaultSnapshot result{};
+        MappingTransaction txn(&actor, space);
+        CHECK(txn.LockFaultRange(page, true) && txn.CaptureRange(page, 2, result));
+        return result;
+    };
+    auto fault = [&](uint64_t page) {
+        const auto range = snapshot(page);
+        return backing->deviceFault(&actor, space, range, page, 2);
+    };
+    auto checkLeaf = [&](uint64_t page, size_t frame) {
+        const VirtualAddress virtualAddress(page);
+        const uint64_t found = VmmReadLeaf(space->pageTable, virtualAddress);
+        CHECK((found & VMM_LEAF_CACHE_MASK) == VMM_LEAF_PAT);
+        CHECK((found & (VMM_PRESENT | VMM_USER | VMM_WRITABLE | VMM_NO_EXEC)) ==
+              (VMM_PRESENT | VMM_USER | VMM_WRITABLE | VMM_NO_EXEC));
+        CHECK(VmmLeafPhysical(found) == busPages[frame] && VmmGetPageTag(space->pageTable, virtualAddress) == MemTag::Device);
+        CHECK(PmmGetRefCount(busPages[frame]) == 1);
+    };
+
+    // run the exact old sequence in a child. The panic hook checks the reason
+    // and exits without unwinding through a deliberately locked transaction.
+    const auto snapshotForOldOrder = snapshot(base);
+    const pid_t child = fork();
+    CHECK(child >= 0);
+    if (!child) {
+        expectedPanic = "mapping: staging a page under lock";
+        MappingTransaction txn(&actor, space);
+        if (!txn.Prepare(0, 1) || !txn.LockFaultRange(base, true) ||
+            !txn.ValidateRange(snapshotForOldOrder, base, 2)) _exit(2);
+        txn.StagePage(0, busPages[0], false);
+        _exit(3);
+    }
+    int status = 0;
+    CHECK(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 91);
+
+    CHECK(fault(base) == MappingFaultResult::Resolved);
+    checkLeaf(base, 0);
+    CHECK(fixture.stats.retargets == 1 && fixture.aperture.aliasCount[0] == 1);
+    CHECK(fault(nextPage) == MappingFaultResult::Resolved);
+    checkLeaf(nextPage, 1);
+    CHECK(fault(base) == MappingFaultResult::Resolved); // already mapped
+    CHECK(fixture.stats.retargets == 1 && fixture.stats.hits == 2 && fixture.aperture.aliasCount[0] == 2);
+    CHECK(fault(secondSlot) == MappingFaultResult::Resolved);
+    checkLeaf(secondSlot, nvbar1::kSlotBytes / pageSize);
+
+    // Both live slots have active forward user copies. Reuse must be refused.
+    UserAccessLease pin{};
+    space->userAccess.Add(pin);
+    CHECK(pin.ranges.Add(base, 3 * pageSize));
+    const auto beforeBusy = heapAllocations.load();
+    CHECK(fault(thirdSlot) == MappingFaultResult::IoError);
+    CHECK(!VmmReadLeaf(space->pageTable, VirtualAddress(thirdSlot)));
+    CHECK(fixture.stats.busy == 2 && fixture.stats.retargets == 2 && !fixture.drains);
+    CHECK(heapAllocations == beforeBusy);
+    CHECK(space->userAccess.Remove(pin));
+
+    fixture.expectDetached = base;
+    CHECK(fault(thirdSlot) == MappingFaultResult::Resolved);
+    CHECK(!fixture.expectDetached && fixture.drains == 1 && fixture.stats.revocations == 1);
+    CHECK(!VmmReadLeaf(space->pageTable, VirtualAddress(base)));
+    CHECK(!VmmReadLeaf(space->pageTable, VirtualAddress(nextPage)));
+    checkLeaf(thirdSlot, 0);
+    checkLeaf(secondSlot, nvbar1::kSlotBytes / pageSize);
+
+    const auto stale = snapshot(changed);
+    CHECK(UserMappingProtect(&actor, space, changed, pageSize, 1) == 0);
+    const auto beforeStale = heapAllocations.load();
+    CHECK(backing->deviceFault(&actor, space, stale, changed, 2) == MappingFaultResult::Resolved);
+    CHECK(heapAllocations == beforeStale && !VmmReadLeaf(space->pageTable, VirtualAddress(changed)));
+    CHECK(PmmGetRefCount(busPages[1]) == 1 && !maps(busPages[1]) && fixture.aperture.aliasCount[0] == 1);
+
+    const auto oom = snapshot(base);
+    const auto beforeOOM = heapAllocations.load();
+    failHeapAfter = 0;
+    CHECK(backing->deviceFault(&actor, space, oom, base, 2) == MappingFaultResult::OutOfMemory);
+    CHECK(heapAllocations == beforeOOM && fixture.stats.retargets == 3 && fixture.drains == 1);
+    CHECK(!VmmReadLeaf(space->pageTable, VirtualAddress(base)));
+
+    KMutexLock(&fixture.aperture.lock);
+    for (size_t slot = 0; slot < Bar1FaultFixture::Slots; ++slot) {
+        CHECK(fixture.Revoke(slot));
+        auto* retained = static_cast<const MappingBacking*>(fixture.aperture.slots.Get(slot).backing);
+        fixture.aperture.slots.Vacate(slot);
+        MappingBackingUnref(const_cast<MappingBacking*>(retained));
+    }
+    KMutexUnlock(&fixture.aperture.lock);
+    MappingBackingUnref(backing);
+    AddressSpaceUnref(space);
+    CHECK(ProcessCleanupStep());
+    for (auto page : busPages) {
+        CHECK(PmmGetRefCount(page) == 1 && !maps(page));
+        PmmFreePage(page);
+    }
+    PmmFreePage(root.pml4);
+    VmmHostSetKernelRoot({});
+    empty();
+    CHECK(heapAllocations == 0);
+    std::puts("BAR1 FAULT PASS old-order panic/WC publication/hit/eviction/busy/stale/OOM");
+}
+
 static void failedCloneAcknowledgement() {
     auto root=table();VmmHostSetKernelRoot(root);
     auto* source=AddressSpaceCreate(36);auto* child=AddressSpaceCreate(37);CHECK(source&&child);
@@ -3303,6 +3487,8 @@ static void pageableOwnerRoundTrip() {
 
 int main(int argc,char** argv) {
     if(argc==2 && !std::strcmp(argv[1],"--benchmark-mapping-lookup")) { rangeLookupBenchmark();return 0; }
+    if (argc == 2 && !std::strcmp(argv[1], "--bar1-fault")) { bar1DeviceFaults(); return 0; }
+    bar1DeviceFaults();
     kernelAliasInspection();robustExitQueue();low32Mappings();pageableTableSkeleton();
     accessedLeafAging();competingInstallAndDetach();rejectUnrepresentableOwner();ownedRangeRetirement();ownedSingleRetirement();detachReinstall();largeLeafAndBorrowedFrame();occupiedAncestors();failureAndInPlace();
     cowRetirement(false);for(unsigned i=0;i<32;++i)cowRetirement(true);

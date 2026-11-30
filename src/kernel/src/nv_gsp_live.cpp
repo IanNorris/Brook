@@ -83,7 +83,7 @@
 #include "tsc_clock.h"
 #include "apic.h"
 #include "nv_bar1_pool.h"
-#include "nv_bar1_aperture.h"
+#include "nv_bar1_fault.h"
 #include "string.h"
 #include "vfs.h"
 #include "../../shared/update/payload.h"
@@ -649,9 +649,7 @@ bool g_bar1Mapped = false;
 // reprogramming and RM fini are disabled for that boot.
 uint64_t g_visibleBar1 = 0;
 uint64_t g_apertureTableEnd = 0;
-struct {
-    uint64_t faults, hits, retargets, revocations, busy, quarantined;
-} g_apertureStats{};
+nvbar1::FaultCounters g_apertureStats{};
 bool g_dynamicBar1 = false;
 constexpr uint64_t kApertureHeapBytes = 1ull << 30;
 uint64_t EnableVisibleBar1();
@@ -3010,17 +3008,9 @@ struct VisibleBo {
 };
 VisibleBo* g_visibleBos[nvbar1::kBytes / nvdrm::VramHeap::kGranule]{};
 VisibleBo* g_apertureBos[kApertureHeapBytes / nvbar1::kSlotBytes]{};
-using VisibleSlots = nvbar1::ApertureSlots<nvbar1::kBytes / nvbar1::kSlotBytes - 1>;
-VisibleSlots g_apertureSlots;
-struct BarAlias {
-    BarAlias* next;
-    uint64_t space, va;
-    uint32_t inSlot;
-};
-BarAlias* g_apertureAliases[VisibleSlots::Invalid]{};
-uint16_t g_apertureAliasCount[VisibleSlots::Invalid]{};
-constexpr uint16_t kBarAliasLimit = 1024;
-KMutex g_apertureLock{};
+constexpr size_t kVisibleSlots = nvbar1::kBytes / nvbar1::kSlotBytes - 1;
+using VisibleSlots = nvbar1::ApertureSlots<kVisibleSlots>;
+nvbar1::FaultAperture<kVisibleSlots> g_aperture;
 bool g_apertureScratchPoisoned = false;
 
 bool VisibleSlot(uint64_t vram) {
@@ -3080,143 +3070,21 @@ bool RetargetBarSlot(uint64_t barOffset, uint64_t vram) {
     return success;
 }
 
-uint64_t SlotBarOffset(size_t slot) {
-    return nvbar1::kPoolBegin + slot * nvbar1::kSlotBytes;
-}
-
 bool RevokeBarSlot(size_t slot, uint64_t bar1) {
-    // A record may outlive its VMA. The AS identity is never reused, and
-    // identical bus addresses from some other mapping are left alone.
-    for (auto* a = g_apertureAliases[slot]; a;) {
-        const uint64_t identity = a->space;
-        auto* space = AddressSpaceNextReference(a->space - 1, a->space);
-        if (!space) {
-            do { a = a->next; } while (a && a->space == identity);
-            continue;
-        }
-        KRwLockWriteLock(&space->mutation);
-        bool busy = false, detached = false;
-        do {
-            const auto va = VirtualAddress(a->va);
-            const auto pa = PhysicalAddress(bar1 + SlotBarOffset(slot) + a->inSlot);
-            const auto leaf = VmmReadLeaf(space->pageTable, va);
-            if (VmmLeafBacked(leaf) && VmmLeafPhysical(leaf) == pa) {
-                if (space->userAccess.CoversPage(a->va)) busy = true;
-                else {
-                    (void)VmmDetachOwnedPageIfMatches(space->pageTable, va, pa);
-                    detached = true;
-                }
-            }
-            a = a->next;
-        } while (a && a->space == identity);
-        // A concurrent munmap may have removed the leaf but not yet sent its
-        // shootdown. A missing leaf alone does not permit reuse.
-        const uint64_t cr3 = space->pageTable.pml4.raw();
-        KRwLockWriteUnlock(&space->mutation);
-        if (!busy || detached) TlbShootdownUser(cr3, 0, ~uint64_t{0});
-        AddressSpaceUnref(space);
-        if (busy) {
-            __atomic_fetch_add(&g_apertureStats.busy, 1, __ATOMIC_RELAXED);
-            return false;
-        }
-    }
-    if (!ApicMemoryBarrierAllCpus()) return false;
-    DrainBar1(bar1);
-    while (auto* a = g_apertureAliases[slot]) {
-        g_apertureAliases[slot] = a->next;
-        kfree(a);
-    }
-    g_apertureAliasCount[slot] = 0;
-    __atomic_fetch_add(&g_apertureStats.revocations, 1, __ATOMIC_RELAXED);
-    return true;
+    return nvbar1::RevokeBarSlot(g_aperture, g_apertureStats, slot, bar1, [](uint64_t address) {
+        if (!ApicMemoryBarrierAllCpus()) return false;
+        DrainBar1(address);
+        return true;
+    });
 }
 
 MappingFaultResult VisibleBarFault(Process* actor, AddressSpaceState* space,
-                                   const MappingFaultSnapshot& snapshot, uint64_t page, uint32_t access) {
+                                  const MappingFaultSnapshot& snapshot, uint64_t page, uint32_t access) {
     const auto bar1 = __atomic_load_n(&g_visibleBar1, __ATOMIC_ACQUIRE);
-    auto* backing = snapshot.range.backing;
-    auto* bo = static_cast<VisibleBo*>(backing->object);
-    const uint64_t offset = snapshot.range.offset + page - snapshot.range.begin;
-    if (!bar1 || !g_dynamicBar1 || offset >= bo->bytes) return MappingFaultResult::IoError;
-    const uint64_t vram = bo->vram + (offset & ~(nvbar1::kSlotBytes - 1));
-    const uint32_t inSlot = offset & (nvbar1::kSlotBytes - 1);
-    auto* record = static_cast<BarAlias*>(kmalloc(sizeof(BarAlias)));
-    if (!record) return MappingFaultResult::OutOfMemory;
-
-    MappingFaultResult result = MappingFaultResult::IoError;
-    KMutexLock(&g_apertureLock);
-    __atomic_fetch_add(&g_apertureStats.faults, 1, __ATOMIC_RELAXED);
-    size_t slot = g_apertureSlots.Find(backing, vram);
-    if (slot != VisibleSlots::Invalid)
-        __atomic_fetch_add(&g_apertureStats.hits, 1, __ATOMIC_RELAXED);
-    // Repeated mmap/unmap at new virtual addresses can leave weak records
-    // until pressure. Bound them by revoking the aliases on this slot.
-    if (slot != VisibleSlots::Invalid && g_apertureAliasCount[slot] >= kBarAliasLimit &&
-        !RevokeBarSlot(slot, bar1)) {
-        KMutexUnlock(&g_apertureLock);
-        kfree(record);
-        return MappingFaultResult::OutOfMemory;
-    }
-    if (slot == VisibleSlots::Invalid) {
-        for (size_t candidate = g_apertureSlots.Candidate(); candidate != VisibleSlots::Invalid;) {
-            const size_t newer = g_apertureSlots.Newer(candidate);
-            auto* old = const_cast<MappingBacking*>(
-                static_cast<const MappingBacking*>(g_apertureSlots.Get(candidate).backing));
-            if (old && !RevokeBarSlot(candidate, bar1)) {
-                candidate = newer;
-                continue;
-            }
-            if (!RetargetBarSlot(SlotBarOffset(candidate), vram)) {
-                g_apertureSlots.Quarantine(candidate);
-                __atomic_fetch_add(&g_apertureStats.quarantined, 1, __ATOMIC_RELAXED);
-                // Either old or new may be reachable on a failed invalidate.
-                // No CPU alias to it is installed, but retain both VRAM BOs.
-                MappingBackingRef(backing);
-            } else {
-                MappingBackingRef(backing);
-                (void)g_apertureSlots.Install(candidate, backing, vram);
-                MappingBackingUnref(old);
-                slot = candidate;
-                __atomic_fetch_add(&g_apertureStats.retargets, 1, __ATOMIC_RELAXED);
-            }
-            break;
-        }
-    }
-    if (slot != VisibleSlots::Invalid) {
-        MappingTransaction publish(actor, space);
-        if (publish.Prepare(0, 1) && publish.LockFaultRange(page, true)) {
-            if (!publish.ValidateRange(snapshot, page, access)) {
-                result = MappingFaultResult::Resolved; // retry against the current VMA
-            } else {
-                const auto va = VirtualAddress(page);
-                const auto physical = PhysicalAddress(bar1 + SlotBarOffset(slot) + inSlot);
-                const uint64_t flags = VMM_USER | VMM_NO_EXEC | VMM_LEAF_PAT |
-                                       (snapshot.range.protection & 2 ? VMM_WRITABLE : 0);
-                if (publish.StagePage(0, physical, false)) {
-                    const auto installed = publish.Publish(0, va, flags, MemTag::Device, space->allocationPid);
-                    if (installed == VmmMapResult::Mapped) {
-                        auto** alias = &g_apertureAliases[slot];
-                        while (*alias && ((*alias)->space < space->identity ||
-                               ((*alias)->space == space->identity && (*alias)->va < page)))
-                            alias = &(*alias)->next;
-                        if (!*alias || (*alias)->space != space->identity || (*alias)->va != page) {
-                            *record = {*alias, space->identity, page, inSlot};
-                            *alias = record;
-                            record = nullptr;
-                            ++g_apertureAliasCount[slot];
-                        } else (*alias)->inSlot = inSlot;
-                        result = MappingFaultResult::Resolved;
-                    } else if (installed == VmmMapResult::Occupied &&
-                               (VmmReadLeaf(space->pageTable, va) & VMM_PRESENT)) {
-                        result = MappingFaultResult::Resolved;
-                    }
-                }
-            }
-        } else result = MappingFaultResult::OutOfMemory;
-    }
-    KMutexUnlock(&g_apertureLock);
-    kfree(record);
-    return result;
+    if (!bar1 || !g_dynamicBar1) return MappingFaultResult::IoError;
+    const auto* bo = static_cast<const VisibleBo*>(snapshot.range.backing->object);
+    return nvbar1::VisibleBarFault(g_aperture, g_apertureStats, actor, space, snapshot, page, access,
+                                  bar1, bo->vram, bo->bytes, RevokeBarSlot, RetargetBarSlot);
 }
 
 uint64_t EnableVisibleBar1() {
@@ -3247,12 +3115,12 @@ uint64_t EnableVisibleBar1() {
         if (proven) {
             uint64_t begin = 0;
             if (requestedAperture && g_apertureTableEnd > kBar1PtLo &&
-                g_apertureSlots.Initialize(nvbar1::kBytes / nvbar1::kSlotBytes - 1)) {
+                g_aperture.slots.Initialize(nvbar1::kBytes / nvbar1::kSlotBytes - 1)) {
                 const auto irq = IrqSpinLockAcquire(&g_heapLock);
                 g_dynamicBar1 = g_heap.AllocHigh(kApertureHeapBytes, kArenaAlignment, &begin);
                 IrqSpinLockRelease(&g_heapLock, irq);
             }
-            if (g_dynamicBar1) KMutexInit(&g_apertureLock);
+            if (g_dynamicBar1) KMutexInit(&g_aperture.lock);
             g_visibleHeap.Init(g_dynamicBar1 ? begin : nvbar1::kPoolBegin,
                                g_dynamicBar1 ? begin + kApertureHeapBytes : nvbar1::kPoolEnd);
             __atomic_store_n(&g_visibleBar1, g_bar1Phys, __ATOMIC_RELEASE);
@@ -3296,19 +3164,19 @@ bool NvdVramAllocVisible(void*, uint64_t bytes, uint64_t align, uint64_t* pa) {
     if (g_dynamicBar1 && !allocated) {
         // Slots hold an allocation live after its final VMA disappears. On
         // pressure, retire cached aliases so closed BOs can return their VRAM.
-        KMutexLock(&g_apertureLock);
-        for (size_t slot = g_apertureSlots.Candidate(); slot != VisibleSlots::Invalid;) {
-            const size_t next = g_apertureSlots.Newer(slot);
+        KMutexLock(&g_aperture.lock);
+        for (size_t slot = g_aperture.slots.Candidate(); slot != VisibleSlots::Invalid;) {
+            const size_t next = g_aperture.slots.Newer(slot);
             auto* old = const_cast<MappingBacking*>(
-                static_cast<const MappingBacking*>(g_apertureSlots.Get(slot).backing));
+                static_cast<const MappingBacking*>(g_aperture.slots.Get(slot).backing));
             if (old && RevokeBarSlot(slot, bar1)) {
-                g_apertureSlots.Vacate(slot);
+                g_aperture.slots.Vacate(slot);
                 MappingBackingUnref(old);
                 if ((allocated = allocate())) break;
             }
             slot = next;
         }
-        KMutexUnlock(&g_apertureLock);
+        KMutexUnlock(&g_aperture.lock);
     }
     if (!allocated) { kfree(bo); return false; }
     *bo = {*pa, bytes, nullptr};
@@ -3323,9 +3191,9 @@ bool NvdVramAllocVisible(void*, uint64_t bytes, uint64_t align, uint64_t* pa) {
         auto* target = VisibleAlias(bar1, scratch);
         const uint64_t clear = (bytes + nvbar1::kSlotBytes - 1) & ~(nvbar1::kSlotBytes - 1);
         for (uint64_t offset = 0; offset < clear; offset += nvbar1::kSlotBytes) {
-            KMutexLock(&g_apertureLock);
+            KMutexLock(&g_aperture.lock);
             if (g_apertureScratchPoisoned) {
-                KMutexUnlock(&g_apertureLock);
+                KMutexUnlock(&g_aperture.lock);
                 MappingBackingUnref(life);
                 return false;
             }
@@ -3340,7 +3208,7 @@ bool NvdVramAllocVisible(void*, uint64_t bytes, uint64_t align, uint64_t* pa) {
                     if (irq & (1u << 9)) __asm__ volatile("sti" ::: "memory");
                 }
             } else g_apertureScratchPoisoned = true;
-            KMutexUnlock(&g_apertureLock);
+            KMutexUnlock(&g_aperture.lock);
             if (!retargeted) {
                 // Keep the failed scratch target reserved. A failed flush
                 // may have left it translated even though allocation failed.
