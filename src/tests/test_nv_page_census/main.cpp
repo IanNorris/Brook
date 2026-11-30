@@ -229,7 +229,7 @@ static void TestFile() {
     static const nvdrm::Backend be = RigBackend();
     static nvdrm::DeviceInfo dev; dev.valid = true; dev.vm_max_page_shift = 21; dev.tu102_page_experiment = true;
     static nvdrm::File f; f.Init(&dev, &be);
-    nvdrm::NvVmInit vm{0xff00000000ull, (1ull << 40) - 0xff00000000ull};
+    nvdrm::NvVmInit vm{nvdrm::kKernelVaBase, nvdrm::kVasLimit - nvdrm::kKernelVaBase};   // NVK's private VA split (as the accounting test)
     assert(NvIo(f, nvdrm::NV_VM_INIT, &vm, sizeof(vm)) == 0);
     const uint32_t big = NewBo(f, 8 * H + 5 * S, nvdrm::GEM_DOMAIN_VRAM);   // 2 MiB placed, 4 KiB tail
     const uint32_t mid = NewBo(f, 5 * B, nvdrm::GEM_DOMAIN_VRAM);           // 64 KiB placed
