@@ -54,8 +54,8 @@ uint32_t DpIdleBlankedAux();
 int NvAuxSinkDetect(uint32_t ch);
 // Display heads a viewer can see (bit per head), for nv-gsp perf hold. A head is awake when the
 // desktop presents on it (presenter active, driver output Live), its sink is attached (HPD),
-// the link watch (when on) last saw its link trained or has not sampled it yet, and dp-idle
-// has not put its sink in D3. Lock-free (atomic loads of state the display code already keeps,
+// and the link watch (when on) last saw its link trained or has not sampled it yet. No head
+// is awake once dp-idle has put its sink in D3 (the user is idle). Lock-free (atomic loads of state the display code already keeps,
 // one read-only AUX status register): never takes the nv-aux lock.
 uint32_t NvDispAwakeHeads();
 inline bool NvDispAnyHeadAwake() { return NvDispAwakeHeads() != 0; }

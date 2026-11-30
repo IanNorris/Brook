@@ -1267,13 +1267,16 @@ void NvDispSetCePresent(const NvCeOps* ops){if(!ops&&g_presenter[0].ceInflight)(
 // reader may see a state one transition old: the perf hold debounces "asleep" for 10 s.
 uint32_t NvDispAwakeHeads(){
     const uint32_t blanked=DpIdleBlankedAux();
+    // dp-idle sleeps only the sink it manages, but it fires on user idleness: once it has, nobody
+    // is watching the other head either, so the desktop counts as asleep (no P0 hold overnight
+    // because a second monitor stayed lit). Activity wakes dp-idle's sink and with it the hold.
+    if(blanked!=~0u)return 0;
     const bool watch=__atomic_load_n(&g_dpWatchEnabled,__ATOMIC_ACQUIRE);
     uint32_t mask=0;
     for(uint32_t h=0;h<nvdisp::kDriverOutputs;++h){
         if(!__atomic_load_n(&g_presenter[h].active,__ATOMIC_ACQUIRE))continue;   // the desktop presents here
         if(__atomic_load_n(reinterpret_cast<const uint8_t*>(&g_driver.out[h]),__ATOMIC_ACQUIRE)!=uint8_t(nvdisp::OutState::Live))continue;
         const uint32_t aux=kDpWatchRoutes[h].aux;
-        if(blanked==aux)continue;                                 // dp-idle: sink in D3
         if(NvAuxSinkDetect(aux)==0)continue;                      // HPD low: unplugged, KVM away, monitor off
         if(watch){const auto s=nvdisp::DpLinkState(__atomic_load_n(reinterpret_cast<const uint8_t*>(&g_dpWatch[h].state),__ATOMIC_ACQUIRE));
             if(s!=nvdisp::DpLinkState::Trained&&s!=nvdisp::DpLinkState::Idle)continue;}   // lost, untrained, unreadable, mismatch
