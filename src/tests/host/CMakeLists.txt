@@ -804,6 +804,7 @@ target_compile_options(test_vmm_leaf PRIVATE
 )
 target_link_options(test_vmm_leaf PRIVATE -Wl,--gc-sections)
 set_tests_properties(test_vmm_leaf PROPERTIES LABELS stress)
+add_test(NAME test_nv_bar1_fault COMMAND test_vmm_leaf --bar1-fault)
 if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
     target_compile_options(test_vmm_leaf PRIVATE -Wno-error=class-memaccess -Wno-error=attributes -Wno-error=array-bounds)
 endif()
