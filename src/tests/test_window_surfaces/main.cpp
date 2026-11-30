@@ -160,10 +160,12 @@ CalendarClock RtcReadTaskbarClock() { return fixtureClock; }
 static ChromeTrayState fixtureTray{};
 static TrayInput fixtureLastTrayInput{};
 static unsigned fixtureTrayEvents{};
+static bool fixtureNotificationsEnabled;
 const ChromeTrayState& ShellServiceTrayState() { return fixtureTray; }
 bool SystemNoticeHasHistory() { return false; }
+bool SystemNotificationsEnabled() { return fixtureNotificationsEnabled; }
 void ShellServiceQueueTrayInput(const TrayInput& event) {
-    CHECK(fixtureTray.itemCount);
+    CHECK(fixtureTray.itemCount || fixtureTray.notice.id);
     ++fixtureTrayEvents;
     fixtureLastTrayInput = event;
 }
@@ -1172,6 +1174,21 @@ int main() {
         WmGetShellTrayGeometry(sw, sh, 10, 10, geometry);
         CHECK(!geometry.menu && !WmTaskbarPopupPinned());
         CHECK(!WmShellTrayPointer(sw, sh, 10, 10, true, 0, 0) && fixtureTrayEvents == 1);
+        fixtureTray = {};
+        fixtureTray.notice.id = 4;
+        fixtureTray.notice.actionCount = 1;
+        fixtureTray.noticeRevision = 7;
+        fixtureTray.historyCount = 1;
+        WmGetShellTrayGeometry(sw, sh, 10, 10, geometry);
+        CHECK(geometry.notice.w && !GetTaskbarLayout(sw, sh).notifications.w);
+        const auto action = ChromeNoticeActionRect(WmChromeStyle(), geometry.notice, 1, 0);
+        CHECK(WmShellTrayPointer(sw, sh, action.x, action.y, true, 0, 0));
+        CHECK(fixtureLastTrayInput.kind == TrayInputKind::NoticeAction &&
+              fixtureLastTrayInput.owner == 4 && fixtureLastTrayInput.x == 7);
+        fixtureNotificationsEnabled = true;
+        WmGetShellTrayGeometry(sw, sh, 10, 10, geometry);
+        CHECK(!geometry.notice.w && GetTaskbarLayout(sw, sh).notifications.w);
+        fixtureNotificationsEnabled = false;
         fixtureTray = {};
     }
     // In stage 3 the shell renders from this kernel model, and pointer presses
