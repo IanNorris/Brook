@@ -107,6 +107,14 @@ class DecoderTest(unittest.TestCase):
         self.assertEqual(len(report["per_readback"]), 1)
         self.assertEqual(report["trailing_jobs_without_readback"], 1)
 
+    def test_ce_constant_fill_does_not_reuse_old_source_address(self):
+        words = packet(m.NVC5B5_OFFSET_IN_UPPER, 4, 0, 0x20000, 0, 0x10000)
+        words += packet(m.NVC5B5_SET_REMAP_COMPONENTS, 4, 4 | (3 << 16))
+        words += packet(m.NVC5B5_LINE_LENGTH_IN, 4, 8, 1)
+        words += immediate(m.NVC5B5_LAUNCH_DMA, 4, 1 | (1 << 10))
+        report = self.decode(capture([[words]]))
+        self.assertEqual(report["totals"]["copy_bytes_by_direction"], {"inline->VRAM": 32})
+
     def test_remapped_address_is_unresolved(self):
         blob = capture([[macro("BIND_VB", 0, 0, 0x20000, 64)]], remap=True)
         self.assertEqual(self.decode(blob)["totals"]["resource_counts"]["vertex"], {"unresolved": 1})

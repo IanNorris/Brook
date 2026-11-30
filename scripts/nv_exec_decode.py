@@ -204,6 +204,9 @@ class Report:
         if not valid:
             self.channel.bindings.pop(key, None)
             return
+        previous = self.channel.bindings.get(key)
+        if kind in ("render_target", "depth_target") and previous != (address, engine):
+            self.counts["render_target_address_changes"] += 1
         self.channel.bindings[key] = (address, engine)
         self.resource(key, address, engine)
 
@@ -302,7 +305,7 @@ def pair(words, index, low_first=False):
     return (upper << 32) | lower
 
 
-def resource_method(report, cls, sub, method, value, registers):
+def resource_method(report, cls, sub, method, value, previous, registers):
     engine = "3D" if cls in THREED else "compute"
     for kind, high, low in (
         ("texture_pool", m.NVC597_SET_TEX_HEADER_POOL_A, m.NVC597_SET_TEX_HEADER_POOL_B),
@@ -363,7 +366,8 @@ def resource_method(report, cls, sub, method, value, registers):
         report.bind(sub, "depth_target", 0, address(registers, m.NVC597_SET_ZT_A, method), engine)
         return True
     if method in (m.NVC597_SET_CT_SELECT, m.NVC597_SET_ZT_FORMAT) or indexed(method, m.NVC597_SET_COLOR_TARGET_FORMAT, 8) is not None:
-        report.counts["render_target_state_changes"] += 1
+        if previous != value:
+            report.counts["render_target_state_changes"] += 1
         return True
     if method == m.NVC597_CLEAR_SURFACE:
         report.counts["clears"] += 1
@@ -444,6 +448,8 @@ def packet(report, sub, first, opcode, data):
         # Incrementing packets can include methods following SET_OBJECT.
         if opcode in (m.NVC36F_DMA_INCR_OPCODE_VALUE, m.NVC36F_DMA_ONEINCR_OPCODE_VALUE):
             first += WORD.size
+        if opcode == m.NVC36F_DMA_ONEINCR_OPCODE_VALUE:
+            opcode = m.NVC36F_DMA_NONINCR_OPCODE_VALUE
         data = data[1:]
     cls = channel.klass(sub, report) if first not in HOST else channel.classes.get(sub)
     if opcode == m.NVC36F_DMA_ONEINCR_OPCODE_VALUE and cls in THREED + COMPUTE:
@@ -461,11 +467,14 @@ def packet(report, sub, first, opcode, data):
             report.counts[f"host_{HOST[method]}"] += 1
             if method == m.NVC36F_SEM_EXECUTE:
                 report.counts[f"host_semaphore_op_{bits(value, m.NVC36F_SEM_EXECUTE_OPERATION)}"] += 1
+            if method == m.NVC36F_SEMAPHORED:
+                report.counts[f"host_legacy_semaphore_op_{bits(value, m.NVC36F_SEMAPHORED_OPERATION)}"] += 1
             if method == m.NVC36F_MEM_OP_D:
                 report.counts[f"host_memory_op_{bits(value, m.NVC36F_MEM_OP_D_OPERATION)}"] += 1
             continue
         if cls is None:
             cls = channel.klass(sub, report)
+        previous = registers.get(method)
         registers[method] = value
         if cls in THREED and indexed(method, m.NVC597_LOAD_CONSTANT_BUFFER, 16) is not None:
             if not inline_constant:
@@ -477,7 +486,7 @@ def packet(report, sub, first, opcode, data):
         elif (cls == m.CLASS_9039 and method == m.NV9039_LOAD_INLINE_DATA
               or cls in COMPUTE and method == m.NVC5C0_LOAD_INLINE_DATA):
             report.counts["inline_dma_words"] += 1
-        elif cls in THREED + COMPUTE and resource_method(report, cls, sub, method, value, registers):
+        elif cls in THREED + COMPUTE and resource_method(report, cls, sub, method, value, previous, registers):
             pass
         elif transfer_method(report, cls, method, value, registers):
             pass
