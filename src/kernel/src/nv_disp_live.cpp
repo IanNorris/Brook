@@ -1171,7 +1171,6 @@ void StartDpWatch()
     SpinLockRelease(lock);
     if (!match) { KPrintf("nv-dp-watch: board routes not qualified\n"); return; }
 #if defined(BROOK_NV_GSP)
-    g_dpRecoverEnabled = MarkerSet("/etc/nv-dp-reconnect");
     if (g_dpRecoverEnabled) {
         SpinLockAcquire(lock);
         const bool events = NvGspDpSubscribeLocked();
@@ -1221,8 +1220,14 @@ void DpWatchStatus()
 }
 
 void DesktopStartThread(void*){
+#if defined(BROOK_NV_GSP)
+    const bool recover = MarkerSet("/etc/nv-dp-reconnect");
+#endif
     SpinLock* lock=NvAuxSharedLock();
     SpinLockAcquire(lock);
+#if defined(BROOK_NV_GSP)
+    g_dpRecoverEnabled = recover;
+#endif
     EnsureRunners();
     bool ok=Configure();
     if(ok){g_driver.b=&g_backend;g_driver.r0=&g_runner;g_driver.r1=&g_head;ok=PresenterOnLocked();}
@@ -1515,7 +1520,7 @@ bool NvDispRetrainSinkLocked(uint32_t channel, uint32_t sor, uint32_t link,
                              nvdisp::DpTrainResult& result)
 {
     using namespace nvdisp;
-    if (!g_backend.ok || !g_vbiosRead ||
+    if (!g_dpRecoverEnabled || !g_backend.ok || !g_vbiosRead ||
         VbiosHash(Vbios{g_vbios, sizeof(g_vbios)}) != kVbiosHash) return false;
     result.err = -22;
     result.stage = "inactive DP route";

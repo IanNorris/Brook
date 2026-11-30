@@ -21,7 +21,9 @@ It records the rate and lane count from the boot-trained link even if EDID fails
 On the RTX, capture the initial trained state of both heads before switching the KVM. Repeat the observer recipe, including direct monitor power cycling, and check `hpd_irq_wakes`, per-head `train_tries`, the RM retrain result in the log and two confirmation samples. Verify that both screens regain signal, their frames update under Glass, and an unaffected head keeps presenting during a single-monitor cycle. Keep the normal set as the fallback.
 
 If automatic training fails, capture its RM stage before trying the manual
-path. On the qualified board use `bridge hardware nv-aux retrain 3 1 2`
+path. The manual recovery algorithm uses the same boot marker
+(`/etc/nv-dp-reconnect`) as automatic training. On normal sets the
+`nv-aux retrain` verb and the dp-idle wake worker use the legacy trainer. On the qualified board use `bridge hardware nv-aux retrain 3 1 2`
 for head 0 or `bridge hardware nv-aux retrain 4 2 1` for head 1. Save
 the `cr_tries`, `eq_tries` and `err` fields and check link-watch again
 after 1, 3 and 10 seconds. The manual path uses the actual SOR clock and

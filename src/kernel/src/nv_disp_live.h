@@ -8,7 +8,8 @@ namespace brook {
 // Handles "bridge hardware nv-disp <verb>"; false if the command is not ours.
 bool NvDispHandle(const char* command);
 namespace nvdisp { struct DpTrainResult; }
-// Manual recovery for a qualified resident route. Caller holds nv-aux.
+// Opt-in recovery for a qualified resident route. Caller holds nv-aux.
+// False leaves dispatch to the legacy auxiliary retrain.
 bool NvDispRetrainSinkLocked(uint32_t channel, uint32_t sor, uint32_t link,
                              nvdisp::DpTrainResult& result);
 // The nv-aux lock (debug_hardware.cpp): serialises nv-disp with nv-aux and dp-idle.
