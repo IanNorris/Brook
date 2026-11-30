@@ -164,6 +164,8 @@ bool WmVolumePopupVisible(){return volumeVisible;}
 void WmVolumePopupGetRect(uint32_t,uint32_t,int32_t* x,int32_t* y,uint32_t* w,uint32_t* h){*x=4;*y=1;*w=2;*h=2;}
 bool WmPointerCaptureActive(){return false;}
 bool WmIsActive(){return false;}
+bool WmNotificationSurface(uint32_t, uint32_t, WmShellSurface&) { return false; }
+void WmNotificationVisible(bool) {}
 bool WmRestartPromptRect(uint32_t,uint32_t,int32_t*,int32_t*,uint32_t*,uint32_t*){return false;}
 bool WmRestartPromptPress(int32_t,int32_t,uint32_t,uint32_t){return false;}
 bool WmRestartPendingPress(int32_t,int32_t,uint32_t,uint32_t){return false;}

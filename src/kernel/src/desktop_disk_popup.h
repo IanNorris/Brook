@@ -81,6 +81,7 @@ inline uint32_t DesktopDiskPageStep(uint32_t first, uint32_t total, uint32_t pag
 }
 
 void DesktopDiskWorkerStart();
+void DesktopDiskPollSpace(uint64_t now);
 void DesktopDiskSetVisible(bool visible);
 uint32_t DesktopDiskVolumeCount();
 uint32_t DesktopDiskReadPage(uint32_t first, uint32_t capacity, DesktopDiskPage& out);

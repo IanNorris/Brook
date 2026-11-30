@@ -16,6 +16,7 @@ pkgs.stdenv.mkDerivation {
     cp ${../../scripts/workloads/intel_sdl_same_title_probe.c} intel_sdl_same_title_probe.c
     cp ${../../scripts/workloads/desktop_pair_pixel_probe.c} desktop_pair_pixel_probe.c
     cp ${../../src/shared/wm_window_state.h} wm_window_state.h
+    cp ${../../src/shared/brook_notification.h} brook_notification.h
     cp ${../../src/shared/brook_debug_frame.h} brook_debug_frame.h
     cp ${../../src/shared/brook_theme.h} brook_theme.h
     cp ${../../src/shared/brook_chrome_shadow.h} brook_chrome_shadow.h

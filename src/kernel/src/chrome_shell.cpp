@@ -108,7 +108,7 @@ static int ClockMaxAdvance(const ChromeStyle& s, const char* set, CF font)
 ChromeTaskbarLayout ChromeTaskbarLayoutFor(const ChromeStyle& s, uint32_t screenW, uint32_t screenH,
                                            const CalendarClock& clock, bool agent, uint32_t enabledMetrics,
                                            const int* ids, int total, int focused, const char* buildText,
-                                           bool compactHud, const char* const* labels, uint32_t trayAppCount, bool restartPending)
+                                           bool compactHud, const char* const* labels, uint32_t trayAppCount, bool restartPending, bool notifications)
 {
     ChromeTaskbarLayout l = {};
     l.nextIndex = -1;
@@ -167,6 +167,7 @@ ChromeTaskbarLayout ChromeTaskbarLayoutFor(const ChromeStyle& s, uint32_t screen
         const int width = 2 * pad + Px(s, 16) + Px(s, 4) + s.TextWidth("100" BROOK_CHROME_DEGREE, CF::Label);
         reserve(l.metrics[6], width > trayTarget ? width : trayTarget);
     }
+    if (notifications) reserve(l.notifications, Px(s, 36));
     reserve(l.volume, trayTarget);
     reserve(l.network, trayTarget);
     if (enabledMetrics & (1u << 2)) reserve(l.metrics[2], trayTarget);
@@ -523,6 +524,17 @@ void ChromeBuildTaskbar(const ChromeTaskbarModel& m, const ChromeStyle& s, Chrom
     }
     target(apps, m.launcherOpen);
     centeredIcon(apps, m.appsIcon, mark);
+    if (l.notifications.w) {
+        const auto& n = l.notifications;
+        target(n, false);
+        // Three lines use the same glyph at every desktop scale.
+        const int x = n.x + (n.w - Px(s, 14)) / 2;
+        const int y = n.y + (n.h - Px(s, 12)) / 2;
+        for (int i = 0; i < 3; ++i) {
+            dl.Fill(x, y + Px(s, 4) * i, Px(s, 2), Px(s, 2), p.taskText);
+            dl.Fill(x + Px(s, 4), y + Px(s, 4) * i, Px(s, 10), Px(s, 2), p.taskText);
+        }
+    }
     if (m.tray) for (uint32_t i = 0; i < l.trayAppCount; ++i) {
         const auto& item = m.tray->items[i];
         const auto& r = l.trayApps[i];
@@ -1028,9 +1040,12 @@ void ChromeBuildAppTrayMenu(const ChromeTrayState& state, DesktopRect rect, int3
 }
 
 void ChromeBuildNotice(const ChromeNotice& notice, DesktopRect rect, int32_t mx, int32_t my,
-                       const ChromeStyle& s, ChromeDisplayList& dl)
+                       const ChromeStyle& s, ChromeDisplayList& dl, SystemNoticeSeverity severity)
 {
     PanelFrame(dl, s, rect);
+    if (severity != SystemNoticeSeverity::Info)
+        dl.Fill(rect.x + Px(s, 5), rect.y + Px(s, 12), Px(s, 3), rect.h - Px(s, 24),
+                severity == SystemNoticeSeverity::Critical ? 0xffe5484du : 0xffd99a24u);
     const int x = rect.x + Px(s, 16), y = rect.y + Px(s, 12);
     const auto close = ChromeNoticeCloseRect(s, rect);
     const auto& p = s.P();
@@ -2178,6 +2193,39 @@ void ChromeBuildBuildPopup(const ChromeBuildPopupLayout& l, const DesktopBuildIn
         };
         button(l.previous, ChromeGlyph::ChevronUp, first != 0);
         button(l.next, ChromeGlyph::ChevronDown, first + l.pageRows < l.totalRows);
+    }
+}
+
+void ChromeBuildNoticeStack(const ChromeTrayState& tray, const DesktopRect* rects, DesktopRect bounds,
+                            int32_t mx, int32_t my, const ChromeStyle& s, ChromeDisplayList& list)
+{
+    if (tray.noticeCount > 1) PanelFrame(list, s, bounds);
+    for (uint32_t i = 0; i < tray.noticeCount && i < NoticeStackLimit; ++i) {
+        const auto& card = tray.notices[i];
+        ChromeBuildNotice(card.content, rects[i], mx, my, s, list, card.severity);
+    }
+}
+
+void ChromeBuildNoticeHistory(const ChromeTrayState& tray, DesktopRect rect, int32_t mx, int32_t my,
+                              const ChromeStyle& s, ChromeDisplayList& list)
+{
+    const auto& palette = s.P();
+    PanelFrame(list, s, rect);
+    const auto close = ChromeNoticeCloseRect(s, rect);
+    if (close.contains(mx, my)) list.MaterialRect(close, s.MaterialColor(palette.taskHover), s.M(6));
+    list.Glyph(ChromeGlyph::Close, close.x+(close.w-s.M(16))/2, close.y+(close.h-s.M(16))/2, palette.taskText);
+    const int x=rect.x+s.M(16), textWidth=rect.w-s.M(32);
+    ChromeElidedText(list, s, CF::Strong, x, rect.y+s.M(14), "Notifications", palette.text, textWidth);
+    if (!tray.historyCount) {
+        ChromeElidedText(list, s, CF::Label, x, rect.y+s.M(50), "No recent notifications", palette.mutedText, textWidth);
+        return;
+    }
+    for (uint32_t i=0; i<tray.historyCount && i<NoticeHistoryLimit; ++i) {
+        const int y=rect.y+s.M(44)+int(i)*s.M(40);
+        if (y+int(s.M(40))>rect.y+rect.h) break;
+        const auto& item=tray.history[i];
+        ChromeElidedText(list, s, CF::Strong, x, y, item.title, palette.text, textWidth);
+        ChromeElidedText(list, s, CF::Small, x, y+s.M(19), item.app, palette.mutedText, textWidth);
     }
 }
 

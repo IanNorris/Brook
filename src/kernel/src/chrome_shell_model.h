@@ -7,7 +7,7 @@
 namespace brook {
 
 enum class ChromeShellKind : uint8_t {
-    Taskbar, Launcher, VolumePopup, Tooltip, BootSummary, TrayFlyout, PerformanceHud, AppTrayMenu, Notification, Dock, None = 0xff,
+    Taskbar, Launcher, VolumePopup, Tooltip, BootSummary, TrayFlyout, PerformanceHud, AppTrayMenu, Notification, Dock, NotificationHistory, None = 0xff,
 };
 
 struct ChromeShellConfig {
@@ -104,6 +104,8 @@ struct ChromeShellModel {
     uint32_t buildFirstRow;
     bool buildPopup;
     ChromeShellKind kind;
+    SystemNoticeSeverity noticeSeverity;
+    DesktopRect noticeRects[NoticeStackLimit];
     DesktopRect rect;
     int32_t mouseX, mouseY;
     uint64_t uptimeMs, hudTick;
@@ -187,7 +189,12 @@ inline void BuildShellModel(const ChromeShellModel& model, const ChromeStyle& st
                                model.popupPinnable, model.popupPinned);
         break;
     case ChromeShellKind::Notification:
-        ChromeBuildNotice(model.tray.notice, model.rect, model.mouseX, model.mouseY, style, list);
+        if (model.tray.noticeCount) {
+            ChromeBuildNoticeStack(model.tray, model.noticeRects, model.rect, model.mouseX, model.mouseY, style, list);
+        } else ChromeBuildNotice(model.tray.notice, model.rect, model.mouseX, model.mouseY, style, list, model.noticeSeverity);
+        break;
+    case ChromeShellKind::NotificationHistory:
+        ChromeBuildNoticeHistory(model.tray, model.rect, model.mouseX, model.mouseY, style, list);
         break;
     case ChromeShellKind::PerformanceHud:
         ChromeBuildPerformanceHud({model.rect, model.telemetry.View(), model.hudTick, model.popupPinned,

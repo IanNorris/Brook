@@ -42,6 +42,7 @@
 #include "window.h"
 #include "nv_layer.h"
 #include "desktop_shell_surfaces.h"
+#include "system_notification.h"
 #include "agent_status.h"
 #include "desktop_disk_popup.h"
 #include "desktop_stats_popup.h"
@@ -2321,6 +2322,7 @@ static ShellFrame CaptureShellFrame(uint32_t width, uint32_t height, uint64_t no
     frame.height = height;
     g_agentStatusPainted = {};
     ShellServiceBeginFrame(now);
+    WmNotificationVisible(false);
     if (!width || !height) {
         DesktopDiskSetVisible(false);
         DesktopStatsSetVisible(DesktopStatsPanel::None);
@@ -2348,6 +2350,8 @@ static ShellFrame CaptureShellFrame(uint32_t width, uint32_t height, uint64_t no
     frame.agentMouseY = int32_t(int64_t(my) - primary.y);
     const uint32_t count = WmShellSurfaces(owner.w, owner.h, ownerMx, ownerMy, surfaces, tray.popup, tray.menu,
                                           tray.notice, tray.windowMenu, restartVisible && owner.output==0);
+    WmShellSurface notification{};
+    const bool notificationAvailable = !restartVisible && WmNotificationSurface(primary.w, primary.h, notification);
     uint32_t kindMask = 0;
     bool diskVisible = false;
     auto statsPanel = DesktopStatsPanel::None;
@@ -2395,6 +2399,7 @@ static ShellFrame CaptureShellFrame(uint32_t width, uint32_t height, uint64_t no
     };
     for (uint32_t i = 0; i < count; ++i) {
         const auto& surface = surfaces[i];
+        if (notificationAvailable && surface.kind == WmShellSurfaceKind::BootSummary) continue;
         if (multi && owner.output != 0 && surface.kind == WmShellSurfaceKind::Dock) continue;
         kindMask |= 1u << uint32_t(surface.kind);
         diskVisible |= surface.kind == WmShellSurfaceKind::DiskFlyout;
@@ -2425,6 +2430,24 @@ static ShellFrame CaptureShellFrame(uint32_t width, uint32_t height, uint64_t no
         const uint32_t top = WmDesktopHeight(view.h);
         const WmShellSurface bar{WmShellSurfaceKind::Taskbar, 0, int32_t(top), view.w, view.h - top, true};
         append(bar, view, ShellServiceCaptureDetached(i, bar, view.w, view.h, now, localMx, localMy), uint8_t(i + 1));
+    }
+    if (notificationAvailable) {
+        bool free = true;
+        for (uint32_t i = 0; i < frame.count; ++i) {
+            if (frame.views[i].output != primary.output) continue;
+            const auto& other = frame.surfaces[i];
+            if (int64_t(notification.x) < int64_t(other.x) + other.w &&
+                int64_t(other.x) < int64_t(notification.x) + notification.w &&
+                int64_t(notification.y) < int64_t(other.y) + other.h &&
+                int64_t(other.y) < int64_t(notification.y) + notification.h) free = false;
+        }
+        if (free) {
+            const int32_t x=int32_t(int64_t(mx)-primary.x),y=int32_t(int64_t(my)-primary.y);
+            const uint32_t prevCount = frame.count;
+            kindMask |= 1u << uint32_t(notification.kind);
+            append(notification,primary,ShellServiceCapture(notification,primary.w,primary.h,now,x,y),0);
+            WmNotificationVisible(frame.count != prevCount);
+        }
     }
     if (restartVisible) {
         const int32_t x=int32_t(int64_t(mx)-primary.x),y=int32_t(int64_t(my)-primary.y);
@@ -3586,9 +3609,15 @@ static void CompositorInputWM()
             if(overlay)WmPointerSetHover(-1);
             const bool statsContext = taskbarPanel && kind == DesktopPointerEvent::Down && ev.scanCode == 1 &&
                     WmTaskbarStatsContains(sx, sy, sv.w, sv.h);
-            const bool trayEvent = (!taskbarPanel || statsContext) && WmShellTrayPointer(sv.w, sv.h, sx, sy,
+            int32_t restartX, restartY;
+            uint32_t restartW, restartH;
+            const bool notificationEvent = SystemNotificationsEnabled() &&
+                    !WmRestartPromptRect(dv.w,dv.h,&restartX,&restartY,&restartW,&restartH) &&
+                    WmNotificationPointer(dx,dy,dv.w,dv.h,kind==DesktopPointerEvent::Down,ev.scanCode,
+                                          kind==DesktopPointerEvent::Scroll ? LauncherScroll120(ev) : 0);
+            const bool trayEvent = notificationEvent || ((!taskbarPanel || statsContext) && WmShellTrayPointer(sv.w, sv.h, sx, sy,
                     kind == DesktopPointerEvent::Down, ev.scanCode,
-                    kind == DesktopPointerEvent::Scroll ? LauncherScroll120(ev) : 0);
+                    kind == DesktopPointerEvent::Scroll ? LauncherScroll120(ev) : 0));
             overlay |= trayEvent;
             if(g_desktopPointerGate.consume(kind,ev.scanCode,overlay)) {
                 if (trayEvent) { WmPointerSetHover(-1); continue; }
@@ -5854,6 +5883,11 @@ static void CompositorThreadFn(void* /*arg*/)
         // Shutdown must also drain window state when there is no window
         // manager scene or rendering has been halted.
         ShutdownCompositorPoll();
+        if (SystemNotificationsEnabled()) {
+            const auto now = ApicTickCount();
+            SystemNoticeTick(now);
+            if (WmIsActive()) DesktopDiskPollSpace(now);
+        }
         {
             static uint64_t revision;
             static uint32_t elapsed;

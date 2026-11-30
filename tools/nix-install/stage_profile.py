@@ -255,9 +255,13 @@ def mutation_lock(nix):
         lock.rmdir()
 
 
-def notify(nix):
+def notify(nix, *, rolled_back=False):
     if nix == Path("/nix"):
-        ctypes.CDLL(None).syscall(0xB03)
+        syscall = ctypes.CDLL(None).syscall
+        syscall(0xB03)
+        # BROOK_SYS_CLEARWATER_SHELL, BROOK_SHELL_NOTICE_EVENT.
+        # This is a best-effort notice after the new generation is durable.
+        syscall(0xB24, 18, 3 if rolled_back else 2, 0, 0, 0, 0)
 
 
 def apply(nix, plan, digest, transaction, tools, *, packed_cache=None):
@@ -319,7 +323,7 @@ def rollback(nix, transaction):
         if current != ".brook-profile-" + transaction:
             raise ValueError("A newer profile is active; refusing to roll it back")
         switch(home, previous)
-    notify(nix)
+    notify(nix, rolled_back=True)
 
 
 def copy_legacy_launcher(source, destination, owner):

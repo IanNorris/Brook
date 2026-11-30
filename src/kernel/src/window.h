@@ -912,7 +912,12 @@ void WmLauncherToggle();
 
 // Is the launcher popup currently visible?
 struct WmShellTrayGeometry;
+struct WmShellSurface;
 void WmGetShellTrayGeometry(uint32_t sw, uint32_t sh, int32_t x, int32_t y, WmShellTrayGeometry&);
+bool WmNotificationSurface(uint32_t sw, uint32_t sh, WmShellSurface& surface);
+void WmNotificationVisible(bool visible);
+uint64_t WmNotificationKey();
+bool WmNotificationPointer(int32_t x, int32_t y, uint32_t sw, uint32_t sh, bool pressed, int button, int scroll);
 bool WmShellTrayPointer(uint32_t sw, uint32_t sh, int32_t x, int32_t y,
                        bool pressed, int button, int scroll);
 // The window menu (title bar right-click, xdg show_window_menu). x/y: the

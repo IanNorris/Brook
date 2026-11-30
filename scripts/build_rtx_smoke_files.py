@@ -77,7 +77,7 @@ ETC_ALLOWED = {*MARKERS, 'i219-attach', 'i219-reset', 'i219-poll', 'hardware-pay
                'keyboard-layout', 'timezone', 'brook-tz-offsets', 'localtime',
                'bridge-v3-operators', 'rtx-update-signer', 'restart-prompt-seconds',
                # --session desktop only
-               'live-store', 'usb-system', 'usb-system-no-fsck', 'usb-system-force-fsck', 'ext2-writeback-mib', 'ext2-stream-io', 'usb-profile-plan.pub', 'usb-system-trim', 'usb-bot-legacy', 'usb-bot-pipeline', 'usb-uas', 'usb-uas-fixture', 'volatile-desktop', 'hardware-bulk', 'usb-audio-mixer', 'dp-idle-seconds', 'nv-display', 'nv-dp-link-watch', 'nv-dp-reconnect', 'chromium-alsa-device', 'steam-vk-icd',
+               'live-store', 'usb-system', 'usb-system-no-fsck', 'usb-system-force-fsck', 'ext2-writeback-mib', 'ext2-stream-io', 'usb-profile-plan.pub', 'usb-system-trim', 'usb-bot-legacy', 'usb-bot-pipeline', 'usb-uas', 'usb-uas-fixture', 'volatile-desktop', 'hardware-bulk', 'usb-audio-mixer', 'brook-notifications', 'dp-idle-seconds', 'nv-display', 'nv-dp-link-watch', 'nv-dp-reconnect', 'chromium-alsa-device', 'steam-vk-icd',
                # --nv-gsp (GSP-RM M1 bridge verbs) and its firmware record
                'nv-gsp', 'nv-gsp-firmware', 'nv-gsp-no-autostart', 'nv-drm', 'nv-drm-bar1-vram', 'nv-gsp-registry', 'nv-gsp-no-scrubber', 'usb-system-no-mount', 'nv-gsp-swgen0-ack', 'nv-gsp-primary', 'nv-gsp-no-ce-present', 'nv-gsp-headless-p4', 'nv-gsp-no-bar1-identity', 'nv-drm-vas-invalidate',
                # waylandd renderD130 dmabuf import (work/nv-dmabuf)
@@ -440,6 +440,8 @@ def desktop_payload(args, initrd):
     shell = Path(subprocess.check_output(['nix-build', '-o', str(roots / 'clearwater-shell'),
         str(ROOT / 'tools/clearwater-shell-pkg/default.nix')], text=True).strip())
     embed_clearwater_executables(initrd, supervisor / 'bin/CWSUP.ELF', shell / 'bin/CWSHELL.ELF')
+    if getattr(args, 'brook_notifications', False):
+        fat_write(initrd, 'ETC/brook-notifications', b'1\n')
     embed_terminal_shortcut(initrd)
     fat_write(initrd, 'ETC/volatile-desktop', b'1\n')
     fat_write(initrd, 'ETC/keyboard-layout', (args.keyboard_layout + '\n').encode())
@@ -709,6 +711,8 @@ def build(args):
         raise SystemExit(f'Unexpected initrd /etc contents: {etc}')
     if ("lock-watch" in etc) != getattr(args, "lock_watch", False):
         raise SystemExit("Initrd lock-watch marker differs from the requested setting")
+    if ('brook-notifications' in etc) != getattr(args, 'brook_notifications', False):
+        raise SystemExit('Initrd notifications marker differs from the requested trial setting')
     if ('nv-glass-priority' in etc) != args.nv_glass_priority:
         raise SystemExit('Initrd Glass priority marker differs from the requested trial setting')
     link_watch = getattr(args, 'nv_dp_link_watch', False)
@@ -876,6 +880,8 @@ def parse_args(argv=None):
                    help='try high interleave and a short slice for authenticated RTX Glass rendering')
     p.add_argument('--nv-glass-icd', type=Path, metavar='NVK_ICD_JSON',
                    help='exact Mesa NVK ICD in the /nix store on BROOK_SYSTEM, required by --nv-glass')
+    p.add_argument('--brook-notifications', action='store_true',
+                   help='trial stacked Clearwater notifications and the history tray')
     p.add_argument('--nv-dp-link-watch', action='store_true',
                    help='observe both DP links and EDID on the qualified RTX board; disable experimental dp-idle')
     p.add_argument('--nv-dp-reconnect', action='store_true',
@@ -974,6 +980,8 @@ def parse_args(argv=None):
                    help='store-manifest.json of a store built with --nv-gsp-firmware: /etc/nv-gsp-firmware names '
                         'the store copy (the store itself must be the one this set boots)')
     args = p.parse_args(argv)
+    if args.brook_notifications and args.session != 'desktop':
+        p.error('--brook-notifications requires --session desktop')
     if args.nv_dp_reconnect:
         if not args.nv_gsp or args.nv_gsp_no_autostart:
             p.error('--nv-dp-reconnect requires GSP-RM autostart')
