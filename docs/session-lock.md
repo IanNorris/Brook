@@ -24,8 +24,9 @@ An enrollment UI and authenticated live password replacement can build on
 the same record format separately.
 
 On an operator-authenticated v3 bridge, `bridge hardware lock-status` reports
-the kernel state, and `bridge hardware unlock` dismisses the session lock,
-shows a short system notice and writes a kernel audit record. Bridge
+the kernel state, and `bridge hardware unlock` dismisses the session lock
+and writes a kernel audit record. With `--brook-notifications`, it also shows
+a short system notice. Bridge
 injection never types into the password field. Existing debug operators have
 system maintenance authority, including access to root jobs. The lock
 restricts interactive presentation and capture. Powered-off media,
@@ -39,7 +40,9 @@ scanout and both RTX heads before enabling lock on idle.
 
 ## Trial set
 
-Build an RTX desktop set with `--session-lock`. For a password-protected
+Build an RTX desktop set with `--session-lock`, and add
+`--brook-notifications` to trial the unlock toast. Both variants embed the
+matching wire-18 Clearwater shell. For a password-protected
 trial, use `scripts/make_session_lock_record.py` from a private terminal with
 `argon2-cffi` available, then pass the resulting file as
 `--session-lock-record`. Keep the verifier and trial set private, and rebuild
