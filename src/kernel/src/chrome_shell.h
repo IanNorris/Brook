@@ -323,9 +323,11 @@ struct ChromeBuildPopupLayout {
     int rowHeight;
 };
 ChromeBuildPopupLayout ChromeBuildPopupLayoutFor(const ChromeStyle&, DesktopRect anchor, int screenW,
-                                                 int taskbarY, const DesktopBuildInfo&, bool keepPinReachable = false);
+                                                 int taskbarY, const DesktopBuildInfo&, bool keepPinReachable = false,
+                                                 const char* notes = nullptr);
 void ChromeBuildBuildPopup(const ChromeBuildPopupLayout&, const DesktopBuildInfo&, uint32_t first,
-                           bool pinned, int32_t mouseX, int32_t mouseY, const ChromeStyle&, ChromeDisplayList&);
+                           bool pinned, int32_t mouseX, int32_t mouseY, const ChromeStyle&, ChromeDisplayList&,
+                           const char* notes = nullptr);
 
 struct ChromePerformanceHudModel {
     DesktopRect rect;

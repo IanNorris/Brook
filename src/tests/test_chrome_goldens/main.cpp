@@ -1009,6 +1009,38 @@ void Shell(const std::string& prefix, uint32_t theme, const DesktopMetrics& m) {
             auto unknown = ChromeListOn(storage);
             RenderSnapshot(model, s, unknown);
             Check(prefix + "build-popup-unknown", unknown, s, model.rect.x, model.rect.y, model.rect.w, model.rect.h);
+
+            std::strcpy(info.id, "i29-release-notes");
+            std::strcpy(info.kernelCommit, "409bdd20f1f496eee7b9272d77a84743409bdd20");
+            std::strcpy(info.initrd.assembledUtc, "2026-11-30T05:57:00Z");
+            std::strcpy(model.buildNotes.text, "# Desktop test build\n\n- Glass enabled\n* Two displays\nKeep previous build");
+            model.buildLayout = ChromeBuildPopupLayoutFor(s, anchor, 256, 250, info, false, model.buildNotes.text);
+            model.rect = model.buildLayout.panel;
+            const auto& notesLayout = model.buildLayout;
+            if (!notesLayout.next.w || notesLayout.pageRows >= notesLayout.totalRows) std::abort();
+            std::string notesRows;
+            for (uint32_t page = 0; page < notesLayout.totalRows; page += notesLayout.pageRows) {
+                model.buildFirstRow = page;
+                auto pageList = ChromeListOn(storage);
+                RenderSnapshot(model, s, pageList);
+                for (uint32_t j = 0; j < pageList.Count(); ++j) {
+                    const auto& command = pageList.At(j);
+                    if (command.op != ChromeOp::Text || command.y < notesLayout.body.y) continue;
+                    notesRows += pageList.TextAt(command.arg);
+                    notesRows += '\n';
+                }
+            }
+            for (const char* field : {"What's in this build", "Desktop test build", "- Glass enabled",
+                                      "- Two displays", "- Keep previous build", "Kernel Git commit", "2026-11-30"}) {
+                if (notesRows.find(field) == std::string::npos) std::abort();
+            }
+            std::memset(model.buildNotes.text, 'A', BuildReleaseNotesLimit);
+            model.buildLayout = ChromeBuildPopupLayoutFor(s, anchor, 256, 4320, info, false, model.buildNotes.text);
+            model.rect = model.buildLayout.panel;
+            if (!model.buildLayout.next.w || model.buildLayout.pageRows >= model.buildLayout.totalRows) std::abort();
+            model.buildFirstRow = 0;
+            auto longest = ChromeListOn(storage);
+            RenderSnapshot(model, s, longest);
         }
         model.popupPinned = false;
     }
