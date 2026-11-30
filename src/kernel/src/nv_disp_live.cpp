@@ -1585,7 +1585,7 @@ bool NvDispRetrainSinkLocked(uint32_t channel, uint32_t sor, uint32_t link,
                 }
             } training{io, aux, vb, table};
             NvDisplayMarkWritten();
-            if (DpTrain(training, source, result)) {
+            if (DpTrain<true>(training, source, result)) {
                 io.udelay(1000);
                 const bool active = ReadDpExact(aux, nvdisp::kDpcdLaneStatus, result.stat,
                                                 sizeof(result.stat), 3) &&

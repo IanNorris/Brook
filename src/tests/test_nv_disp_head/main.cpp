@@ -335,6 +335,7 @@ static void TestPowerCycledGopLink()
         const Vbios& vb;
         const DpOut& table;
         uint32_t waited=0;
+        bool failPatternRead=false;
         uint32_t rd(uint32_t a){return core.rd(a);}
         void wr(uint32_t a,uint32_t v){core.wr(a,v);}
         void udelay(uint32_t us){waited+=us;}
@@ -342,6 +343,7 @@ static void TestPowerCycledGopLink()
             auto& sink=core.sink;
             if(!read&&addr==kDpcdPower){assert(count==1&&*data==1);waited=0;}
             else assert(sink.dpcd[kDpcdPower]==1&&waited>=1000);
+            if(read&&addr==kDpcdTpSet&&failPatternRead)return -6;
             if(read){sink.Update();memcpy(data,sink.dpcd+addr,count);}
             else memcpy(sink.dpcd+addr,data,count);
             return 0;
@@ -351,10 +353,16 @@ static void TestPowerCycledGopLink()
         }
     } io{c,vb,table};
     DpTrainResult result{};
-    assert(DpTrain(io,link,result)&&result.crTries>=2&&result.eqTries>=2);
+    assert(DpTrain<true>(io,link,result)&&result.crTries>=2&&result.eqTries>=2);
     assert(c.sink.dpcd[kDpcdLinkBw]==0x14&&c.sink.dpcd[kDpcdTpSet]==0);
     assert((result.conf[0]&3)==2&&((result.conf[0]>>3)&3)==1);
     for(uint32_t addr:c.written)assert(addr>=0x61c92c&&addr<0x61ca00);
+
+    // The strict algorithm refuses the failed sink pattern read, while the
+    // original head bring-up still writes its training pattern as before.
+    io.failPatternRead=true;
+    assert(!DpTrain<true>(io,link,result)&&result.err==-6&&!result.cr);
+    assert(DpTrain(io,link,result)&&result.cr&&result.eq);
 }
 
 // ---- AUX transfer (nv_aux_xfer.h) against the controller model
