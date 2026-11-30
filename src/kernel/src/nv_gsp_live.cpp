@@ -44,6 +44,7 @@
 #include "nv_disp_underflow.h"
 #include "nv_gsp/nv_gsp_p3.h"
 #include "nv_gsp/nv_gsp_rm.h"
+#include "nv_gsp/nv_gsp_completion_irq.h"
 #include "nv_gsp/nv_gsp_bar1.h"
 #include "nv_gsp/nv_gsp_m2.h"
 #include "nv_gsp/nv_gsp_m3.h"
@@ -3952,6 +3953,7 @@ void VramDumpVerb(const char* args) {
     j.kd("write_us", writeUs); j.kd("total_us", NowUs() - t0); j.End();
     DebugChannelSend(b);
 }
+void CompletionRouteVerb();
 }  // namespace
 
 bool NvGspHandle(const char* command) {
@@ -3978,6 +3980,7 @@ bool NvGspHandle(const char* command) {
     else if (!strncmp(verb, "vm shadow ", 10)) NvdPtShadowVerb(verb + 10);
     else if (!strcmp(verb, "gpu stats")) NvdGpuStatsVerb("");
     else if (!strcmp(verb, "gpu waits")) NvdGpuWaitsVerb();
+    else if (!strcmp(verb, "gpu completion route")) CompletionRouteVerb();
     else if (!strncmp(verb, "gpu stats ", 10)) NvdGpuStatsVerb(verb + 10);
     else if (!strncmp(verb, "vram dump", 9) && (!verb[9] || verb[9] == ' ')) VramDumpVerb(verb + 9);
     else if (!strcmp(verb, "vm heap")) NvdHeapStats(0);
@@ -4081,6 +4084,39 @@ template <typename F> bool DpWithRmLocked(F cb)
     alignas(8) static uint8_t scratch[kRmApiBuf];
     LiveRmApi api(g_rm->ch, g_rm->rx, g_rm->rxcap, wait, bell, scratch);
     return cb(api);
+}
+
+void CompletionRouteVerb()
+{
+    Out out;
+    out.raw("{\"nv_gsp\":\"gpu completion route\"");
+    GrCompletionRoute route{0, "RM interrupt table unavailable"};
+    uint32_t status = 0, count = 0;
+    SpinLock* lock = NvAuxSharedLock();
+    SpinLockAcquire(lock);
+    const bool read = DpWithRmLocked([&](LiveRmApi& api) {
+        static RmInterruptTable table;
+        table = {};
+        const bool ok = api.Control(g_static.h_internal_client, g_static.h_internal_subdevice,
+                                    kRmGetInterruptTable, &table, sizeof(table));
+        status = api.status;
+        if (ok) {
+            count = table.count;
+            route = FindGrCompletionRoute(table);
+        }
+        return ok;
+    });
+    SpinLockRelease(lock);
+    out.kb("table_read", read);
+    out.kh("rm_status", status);
+    out.kd("entries", count);
+    if (route.error) out.ks("reason", route.error);
+    else {
+        out.kd("gr0_nonstall", route.vector);
+        out.kd("vfn_leaf", route.vector / 32);
+        out.kh("vfn_mask", uint32_t(1) << (route.vector % 32));
+    }
+    out.send();
 }
 }
 
