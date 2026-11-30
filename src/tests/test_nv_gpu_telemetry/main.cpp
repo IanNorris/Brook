@@ -142,6 +142,30 @@ static void TestVerdictAndText() {
     assert(m == 15 && small[15] == 0 && !strncmp(small, "valid 1\nage_ms ", 15));
 }
 
+static void TestPopupActivity() {
+    Sample sample;
+    char activity[64];
+    assert(!SampleFresh(sample, 1000));
+    FormatPopupActivity(sample, activity, sizeof(activity));
+    assert(!strcmp(activity, "Unavailable"));
+    sample.at_ms = 1000;
+    assert(!SampleFresh(sample, 999));
+    assert(SampleFresh(sample, 4000) && !SampleFresh(sample, 4001));
+    sample.gpu = DecodePcie(0x103, 0x1081, 3);
+    FormatPopupActivity(sample, activity, sizeof(activity));
+    assert(!strcmp(activity, "PCIe 1 x8"));
+    sample.rm = true;
+    sample.pstate_mask = 0x100;
+    FormatPopupActivity(sample, activity, sizeof(activity));
+    assert(!strcmp(activity, "P8 / PCIe 1 x8"));
+    sample.pstate_mask = 1;
+    sample.util.samples = 1;
+    sample.util.avg[kGr] = 9550;
+    sample.gpu.speed = 3;
+    FormatPopupActivity(sample, activity, sizeof(activity));
+    assert(!strcmp(activity, "P0 / 96% / PCIe 3 x8"));
+}
+
 int main() {
     TestTemp();
     TestPstate();
@@ -150,6 +174,7 @@ int main() {
     TestOwners();
     TestPublished();
     TestVerdictAndText();
+    TestPopupActivity();
     std::printf("test_nv_gpu_telemetry: OK\n");
     return 0;
 }

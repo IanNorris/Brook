@@ -1157,13 +1157,13 @@ DesktopRect ChromeTrayFlyoutPinRect(const ChromeStyle& s, DesktopRect panel)
     return TaskbarPopupPinRect(*s.metrics, panel, Px(s, FlyoutPad), PanelHeaderHeight(s));
 }
 
-int ChromeTrayFlyoutHeight(const ChromeStyle& s, bool network, bool live, unsigned powerRows)
+int ChromeTrayFlyoutHeight(const ChromeStyle& s, bool network, bool live, unsigned powerRows, bool gpu)
 {
     const int row = s.Line(CF::Label), rowGap = Px(s, 5);
-    int h = 2 * Px(s, FlyoutPad) + PanelHeaderHeight(s) + Px(s, FlyoutGap);
-    if (!live) return h + row;
-    if (network) return h + 3 * row + 2 * rowGap;
-    const int rows = 2 + static_cast<int>(powerRows);
+    const int h = 2 * Px(s, FlyoutPad) + PanelHeaderHeight(s) + Px(s, FlyoutGap);
+    if (network) return h + (live ? 3 * row + 2 * rowGap : row);
+    if (!live) return h + (gpu ? 2 * row + rowGap : row);
+    const int rows = 2 + static_cast<int>(powerRows) + (gpu ? 2 : 0);
     return h + s.Line(CF::Hero) + Px(s, FlyoutGap) + Px(s, FlyoutGraph) + Px(s, FlyoutGap) + rows * row + (rows - 1) * rowGap;
 }
 
@@ -1284,29 +1284,37 @@ void ChromeBuildTrayFlyout(const ChromeTrayFlyoutModel& m, const ChromeStyle& s,
         return;
     }
     const bool live = t.thermal && t.latest.pkgC >= 0;
+    const bool gpu = m.gpuTemperature && *m.gpuTemperature;
     const ThermalSample& now = t.pointCount && t.points ? t.points[t.pointCount - 1] : t.latest;
     PanelHeader(dl, s, x, y, headerW, ChromeGlyph::Temperature, "Temperature",
-                live ? ThermalWord(now.pkgC, t.tjmax) : "Unavailable",
+                live ? ThermalWord(now.pkgC, t.tjmax) : gpu ? "RTX 2080" : "Unavailable",
                 live ? ThermalInk(s, now.pkgC, t.tjmax, pal.ok) : pal.mutedText);
     y += PanelHeaderHeight(s) + Px(s, FlyoutGap);
-    if (!live) { dl.Text(CF::Label, x, y, "No temperature sensor reported.", pal.secondaryText, w); return; }
-    char value[24];
-    ThermalText(value, now.pkgC, true);
-    dl.Text(CF::Hero, x, y, value, pal.text, w);
-    if (t.rapl) {
-        char power[24];
-        PowerText(power, now.pkgMw);
-        dl.Text(CF::Body, x + s.TextWidth(value, CF::Hero) + Px(s, 8), y + s.Font(CF::Hero).ascent - s.Font(CF::Body).ascent,
-                power, pal.secondaryText);
+    if (live) {
+        char value[24];
+        ThermalText(value, now.pkgC, true);
+        dl.Text(CF::Hero, x, y, value, pal.text, w);
+        if (t.rapl) {
+            char power[24];
+            PowerText(power, now.pkgMw);
+            dl.Text(CF::Body, x + s.TextWidth(value, CF::Hero) + Px(s, 8), y + s.Font(CF::Hero).ascent - s.Font(CF::Body).ascent,
+                    power, pal.secondaryText);
+        }
+        y += s.Line(CF::Hero) + Px(s, FlyoutGap);
+        ThermalBars(dl, s, GraphBox(dl, s, {x, y, w, Px(s, FlyoutGraph)}), t);
+        y += Px(s, FlyoutGraph) + Px(s, FlyoutGap);
+        y = PanelRow(dl, s, x, y, w, "Sensor", "CPU package");
+        char limit[24];
+        ThermalText(limit, static_cast<int32_t>(t.tjmax ? t.tjmax : 100), true);
+        y = PanelRow(dl, s, x, y, w, "Throttles at", limit);
+        y = PowerRows(dl, s, x, y, w, t.power);
+    } else if (!gpu) {
+        dl.Text(CF::Label, x, y, "No temperature sensor reported.", pal.secondaryText, w);
     }
-    y += s.Line(CF::Hero) + Px(s, FlyoutGap);
-    ThermalBars(dl, s, GraphBox(dl, s, {x, y, w, Px(s, FlyoutGraph)}), t);
-    y += Px(s, FlyoutGraph) + Px(s, FlyoutGap);
-    y = PanelRow(dl, s, x, y, w, "Sensor", "CPU package");
-    char limit[24];
-    ThermalText(limit, static_cast<int32_t>(t.tjmax ? t.tjmax : 100), true);
-    y = PanelRow(dl, s, x, y, w, "Throttles at", limit);
-    PowerRows(dl, s, x, y, w, t.power);
+    if (gpu) {
+        y = PanelRow(dl, s, x, y, w, "GPU temperature", m.gpuTemperature);
+        PanelRow(dl, s, x, y, w, "GPU activity", m.gpuActivity && *m.gpuActivity ? m.gpuActivity : "Unavailable");
+    }
 }
 
 ChromeDiskPopupLayout ChromeDiskPopupLayoutFor(const ChromeStyle& s, DesktopRect anchor, int screenW,

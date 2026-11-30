@@ -803,6 +803,31 @@ void Shell(const std::string& prefix, uint32_t theme, const DesktopMetrics& m) {
         }
         telemetry.power = {};
     }
+    model.network = false;
+    std::strcpy(model.detail, "51 " BROOK_CHROME_DEGREE "C");
+    std::strcpy(model.text, "P0 / 96% / PCIe 3 x8");
+    for (bool cpu : {true, false}) {
+        telemetry.thermal = cpu;
+        model.rect = {0, 0, int(s.M(304)), ChromeTrayFlyoutHeight(s, false, cpu, ChromePowerRows(telemetry.power), true)};
+        ChromeDisplayList list = ChromeListOn(storage);
+        RenderSnapshot(model, s, list);
+        unsigned gpuLabels = 0;
+        bool cpuSensor = false;
+        for (uint32_t i = 0; i < list.Count(); ++i) {
+            const auto& cmd = list.At(i);
+            if (cmd.op != ChromeOp::Text) continue;
+            const char* text = list.TextAt(cmd.arg);
+            if (!std::strcmp(text, "GPU temperature") || !std::strcmp(text, "GPU activity") ||
+                !std::strcmp(text, model.detail) || !std::strcmp(text, model.text)) {
+                ++gpuLabels;
+                if (cmd.y < 0 || cmd.y + s.Line(ChromeFont::Label) > model.rect.h) std::abort();
+            }
+            if (!std::strcmp(text, "CPU package")) cpuSensor = true;
+        }
+        if (gpuLabels != 4 || cpuSensor != cpu) std::abort();
+    }
+    telemetry.thermal = true;
+    model.detail[0] = 0;
     if (prefix == "glass-100-" || prefix == "opaque-light-150-" || prefix == "opaque-dark-200-") {
         model.diskPopup = true;
         model.popupPinned = true;

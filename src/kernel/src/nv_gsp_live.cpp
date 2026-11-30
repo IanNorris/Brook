@@ -3853,7 +3853,9 @@ out:
 }
 }  // namespace
 
-bool NvGpuTelemetryRead(nvtelem::Sample* out) { return out && g_telemPub.Read(*out); }
+bool NvGpuTelemetryRead(nvtelem::Sample* out) {
+    return out && g_telemPub.Read(*out) && nvtelem::SampleFresh(*out, NowUs() / 1000);
+}
 uint32_t NvGpuTelemetryProcText(char* out, uint32_t cap) {
     nvtelem::Sample s;
     if (!g_telemPub.Read(s)) s = nvtelem::Sample{};

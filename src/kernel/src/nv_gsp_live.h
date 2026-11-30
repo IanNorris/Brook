@@ -22,7 +22,7 @@ namespace nvtelem { struct Sample; }
 #ifdef BROOK_NV_GSP
 // RTX telemetry (nv_gpu_telemetry.h): the 1 Hz sampler's newest sample (die temperature, PCIe
 // link of both ends, nv-drm VRAM/GART bytes; pstate and PMU utilisation when its RM part is on).
-// False before the first sample. Any thread; copies under a sequence counter.
+// False before the first sample or when stale. Any thread; copies under a sequence counter.
 bool NvGpuTelemetryRead(nvtelem::Sample* out);
 // The /proc/brook_gpu text ("key value" lines); returns the length.
 uint32_t NvGpuTelemetryProcText(char* out, uint32_t cap);

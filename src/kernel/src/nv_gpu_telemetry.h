@@ -150,6 +150,10 @@ struct Sample {
     nvdisp::UnderflowSnap uf;                  // display underflow totals the poll keeps (no RM control to read)
 };
 
+inline bool SampleFresh(const Sample& s, uint64_t now_ms) {
+    return s.at_ms && now_ms >= s.at_ms && now_ms - s.at_ms <= 3000;
+}
+
 // Readers copy under a sequence counter (one writer: the sampler).
 struct Published {
     uint32_t seq = 0;                 // odd while the writer is copying
@@ -202,6 +206,26 @@ struct Text {
     void gts(uint32_t code) { const uint32_t t = GtsTenths(code); if (!t) { s("?"); return; } u(t / 10); s("."); u(t % 10); }
     void kv(const char* k, uint64_t v) { s(k); s(" "); u(v); s("\n"); }
 };
+
+// Width-conscious readout for the owned Clearwater temperature-popup model.
+inline void FormatPopupActivity(const Sample& s, char* out, uint32_t cap) {
+    Text text(out, cap);
+    const int pstate = s.rm ? PstateIndex(s.pstate_mask) : -1;
+    if (pstate >= 0) { text.s("P"); text.u(uint32_t(pstate)); }
+    if (s.rm && s.util.samples) {
+        if (text.n) text.s(" / ");
+        text.u((s.util.avg[kGr] + 50) / 100);
+        text.s("%");
+    }
+    if (s.gpu.valid && s.gpu.width && GtsTenths(s.gpu.speed)) {
+        if (text.n) text.s(" / ");
+        text.s("PCIe ");
+        text.u(s.gpu.speed);
+        text.s(" x");
+        text.u(s.gpu.width);
+    }
+    if (!text.n) text.s("Unavailable");
+}
 inline void FormatLink(Text& t, const char* key, const PcieLink& l) {
     t.s(key); t.s(" ");
     if (!l.valid) { t.s("unknown\n"); return; }
