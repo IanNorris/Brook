@@ -5,6 +5,7 @@ struct Process;
 // Caller must own a live Process reference (or be the running process).
 // Acquisition and retention occur together under the publication lock.
 FsContext* ProcessFsAcquire(Process* process);
+bool ProcessFsShares(const Process* process, const FsContext* context);
 // Consume an owned context in the task's existing namespace. Old contents are
 // released after publication unlock; this is not an unshare operation.
 void ProcessFsReplaceOwned(Process* process,FsContext* owned);

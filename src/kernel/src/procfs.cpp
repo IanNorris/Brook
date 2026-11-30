@@ -991,6 +991,12 @@ static Vnode* GenPidStatus(const ProcessSnapshot& proc)
         ProcessReportId(ProcessCurrent(),true,proc.sgid),ProcessReportId(ProcessCurrent(),true,proc.egid),
         proc.threadCount, unsigned(proc.noNewPrivs), proc.seccompFiltered ? 2u : 0u);
 
+    // Linux starts this list at the PID namespace of the proc mount.
+    n += ProcFmt(buf + n, ProcStatusCapacity - n, "NSpid:");
+    for (unsigned i = 0; i < proc.namespaceTidCount; ++i)
+        n += ProcFmt(buf + n, ProcStatusCapacity - n, "\t%u", proc.namespaceTids[i]);
+    n += ProcFmt(buf + n, ProcStatusCapacity - n, "\n");
+
     auto* node = MakeProcVnode(buf, n);
     if (node) {
         auto* status = static_cast<ProcPriv*>(node->priv);
@@ -1382,6 +1388,46 @@ static int ProcAcquireFsTarget(uint16_t pid,uint64_t incarnation,uint16_t tgid,u
     int error=live->incarnation==incarnation && live->tgid==tgid &&
               (live->isThread?live->leaderIncarnation:live->incarnation)==group?ProcessFsSnapshot(live,out):-2;
     ProcessUnref(live);return error;
+}
+// A session broker can open a dumpable same-credential peer's root to
+// identify that peer. Only callers with the initial filesystem root and
+// PID view may do this, including when they can see another /proc mount.
+// Keep the other magic links scoped to the original thread-group policy.
+static int ProcAcquirePeerRoot(uint16_t pid,uint64_t incarnation,FsSnapshot* out)
+{
+    auto* self = ProcessCurrent();
+    if (!self || ProcessPidView(self)) return -13;
+    FsSnapshot caller{};
+    int error = ProcessFsSnapshot(self,&caller);
+    const bool hostRoot = !error && VfsPathIsInitialRootFromCallback(caller.root);
+    FsSnapshotRelease(&caller);
+    if (!hostRoot) return -13;
+    auto* target = SchedulerFindProcessReference(pid);
+    if (!target) return -2;
+    bool exists = false;
+    auto* space = SchedulerReferenceProcessAddressSpace(pid,incarnation,&exists);
+    error = -2;
+    if (target->incarnation == incarnation && space) {
+        error = -13;
+        if (ProcessCanInspectPeerRoot(self,target) &&
+            __atomic_load_n(&space->dumpable,__ATOMIC_ACQUIRE)) {
+            error = ProcessFsSnapshot(target,out);
+            if (!error) {
+                auto* current = SchedulerReferenceProcessAddressSpace(pid,incarnation,&exists);
+                const bool valid = current == space &&
+                    __atomic_load_n(&space->dumpable,__ATOMIC_ACQUIRE) &&
+                    ProcessCanInspectPeerRoot(self,target);
+                AddressSpaceUnref(current);
+                if (!valid) {
+                    FsSnapshotRelease(out);
+                    error = -13;
+                }
+            }
+        }
+    }
+    AddressSpaceUnref(space);
+    ProcessUnref(target);
+    return error;
 }
 // Legacy proc content generation is reporting only; normal following uses the
 // retained magic-link target below. Called within a VFS namespace transaction.

@@ -1,5 +1,5 @@
 // Included before retained proc objects. A namespace link resolves against the
-// captured task incarnation. Followed mount and user namespaces own leases.
+// captured task incarnation. Followed mount, user and PID namespaces own leases.
 // Other descriptors expose immutable namespace identity and type.
 enum class ProcNamespaceKind : uint8_t { Mount, User, Pid, Net };
 static constexpr const char* ProcNamespaceNames[]{"mnt", "user", "pid", "net"};
@@ -31,11 +31,12 @@ struct ProcNamespaceDescriptor {
     VfsObject object;
     MountNamespace* mount;
     UserNamespace* user;
+    const PidNamespace* pid;
     VfsObject* bindParent;
     ProcNamespaceKind kind;
 };
 static int ProcReadNamespaceIdentity(Process* task, ProcNamespaceKind kind, uint64_t& identity,
-                                     MountNamespace*& mount, UserNamespace*& user)
+                                     MountNamespace*& mount, UserNamespace*& user, const PidNamespace*& pid)
 {
     switch(kind) {
         case ProcNamespaceKind::Mount: {
@@ -51,7 +52,9 @@ static int ProcReadNamespaceIdentity(Process* task, ProcNamespaceKind kind, uint
             break;
         }
         case ProcNamespaceKind::Pid:
-            identity=PidNamespaceTag(ProcessPidView(task));
+            pid=ProcessPidView(task);
+            PidNamespaceRetain(pid);
+            identity=PidNamespaceTag(pid);
             break;
         case ProcNamespaceKind::Net:
             identity=ProcessNetworkScope(task);
@@ -68,6 +71,7 @@ static void ProcNamespaceDestroy(VfsObject* object)
     auto* value=static_cast<ProcNamespaceDescriptor*>(object->priv);
     VfsObjectRelease(value->bindParent);
     UserNamespaceRelease(value->user);
+    PidNamespaceRelease(value->pid);
     VfsMountNamespaceHandleRelease(value->mount);
     kfree(value);
 }
@@ -112,6 +116,18 @@ int ProcFsOpenedNamespaceType(const Vnode* node)
     return ProcNamespaceTypes[static_cast<unsigned>(value->kind)];
 }
 
+int ProcFsOpenedNamespaces(const Vnode* node, UserNamespace** user, const PidNamespace** pid)
+{
+    *user = nullptr;
+    *pid = nullptr;
+    if (!node || !node->backendObject || node->backendObject->ops != &g_procNamespaceOps)
+        return -22;
+    const auto* token = static_cast<const ProcNamespaceDescriptor*>(node->backendObject->priv);
+    if (token->kind == ProcNamespaceKind::User) *user = token->user;
+    else if (token->kind == ProcNamespaceKind::Pid) *pid = token->pid;
+    return ProcNamespaceTypes[static_cast<unsigned>(token->kind)];
+}
+
 static int ProcNamespaceObject(uint16_t pid,uint64_t incarnation,uint16_t tgid,uint64_t group,
                                ProcNamespaceKind kind,VfsObject** out,VfsObject* linkParent=nullptr)
 {
@@ -119,12 +135,14 @@ static int ProcNamespaceObject(uint16_t pid,uint64_t incarnation,uint16_t tgid,u
     if(int error=ProcAcquireNamespaceTask(pid,incarnation,tgid,group,&task))return error;
     MountNamespace* mount=nullptr;
     UserNamespace* user=nullptr;
+    const PidNamespace* view=nullptr;
     uint64_t identity=0;
-    const int error=ProcReadNamespaceIdentity(task,kind,identity,mount,user);
+    const int error=ProcReadNamespaceIdentity(task,kind,identity,mount,user,view);
     ProcessUnref(task);
     auto* value=error?nullptr:static_cast<ProcNamespaceDescriptor*>(kmalloc(sizeof(ProcNamespaceDescriptor)));
     if(!value) {
         UserNamespaceRelease(user);
+        PidNamespaceRelease(view);
         VfsMountNamespaceHandleRelease(mount);
         return error?error:-12;
     }
@@ -132,7 +150,7 @@ static int ProcNamespaceObject(uint16_t pid,uint64_t incarnation,uint16_t tgid,u
     // proc directory for mount reporting without re-resolving any pathname.
     auto* bindParent=kind==ProcNamespaceKind::User?linkParent:nullptr;
     VfsObjectRetain(bindParent);
-    *value={{&g_procNamespaceOps,value,identity,1},mount,user,bindParent,kind};
+    *value={{&g_procNamespaceOps,value,identity,1},mount,user,view,bindParent,kind};
     *out=&value->object;return 0;
 }
 static int ProcNamespaceReadlink(uint16_t pid,uint64_t incarnation,uint16_t tgid,uint64_t group,

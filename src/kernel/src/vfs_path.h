@@ -43,6 +43,8 @@ int VfsPathResolve(const VfsPath& root,const VfsPath& start,const char* text,
 // Reporting only, including current backend directory names after rename.
 // Backend callbacks already run inside a VFS namespace transaction. Only
 // those callbacks may use this non-locking reporting variant.
+// Only in a VFS namespace callback. Compare retained root identity.
+bool VfsPathIsInitialRootFromCallback(const VfsPath& path);
 int VfsPathDirectoryPathFromCallback(const VfsPath& path,char* out,uint32_t capacity);
 int VfsPathDirectoryPath(const VfsPath& path,char* out,uint32_t capacity);
 int VfsPathDirectoryPathInRoot(const VfsPath& root,const VfsPath& path,char* out,uint32_t capacity);

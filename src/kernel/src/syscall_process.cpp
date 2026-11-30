@@ -6,6 +6,7 @@
 #include "process_namespaces.h"
 #include "process_fs.h"
 #include "process_user_namespace.h"
+#include "procfs_vfs.h"
 
 #include "posix_timer.h"
 #include "sysv_sem.h"
@@ -396,13 +397,40 @@ int64_t sys_vfork(uint64_t, uint64_t, uint64_t,
     return sys_clone(CLONE_VFORK, 0, 0, 0, 0, 0);
 }
 
-// ---------------------------------------------------------------------------
-// sys_clone3 (435)
-// ---------------------------------------------------------------------------
-// Extended clone with struct clone_args. We extract fields and delegate
-// to sys_clone so all thread/fork logic stays in one place.
-// glibc and musl try clone3 first and fall back to clone on ENOSYS;
-// implementing it avoids that fallback and silences the UNIMPL noise.
+int64_t sys_setns(uint64_t fd, uint64_t typeArg, uint64_t, uint64_t, uint64_t, uint64_t)
+{
+    constexpr int CloneNewUser = 0x10000000;
+    const int type = static_cast<int>(typeArg);
+    auto* task = ProcessCurrent();
+    if (!task) return -ESRCH;
+    FdRef entry(task, static_cast<int>(fd));
+    if (!entry) return -EBADF;
+    if (entry->type != FdType::Vnode) return -EINVAL;
+    UserNamespace* user = nullptr;
+    const PidNamespace* pid = nullptr;
+    const int actualType = ProcFsOpenedNamespaces(static_cast<Vnode*>(entry->handle), &user, &pid);
+    if (actualType < 0 || (type && type != actualType)) return -EINVAL;
+    if (actualType == CloneNewPid) {
+        if (!PidNamespaceContains(ProcessPidView(task), pid)) return -EINVAL;
+        auto* currentUser = ProcessUserNamespaceAcquire(task);
+        const bool allowed = ProcessCapable(task, currentUser, CapSysAdmin) &&
+                             ProcessCapable(task, PidNamespaceOwner(pid), CapSysAdmin);
+        UserNamespaceRelease(currentUser);
+        if (!allowed) return -EPERM;
+        return ProcessPidSetNamespaceForChildren(task, pid);
+    }
+    if (actualType != CloneNewUser) return -EINVAL;
+
+    auto* context = ProcessFsAcquire(task);
+    if (!context) return -EINVAL;
+    const bool exclusive = SchedulerCanChangeUserNamespace(task, context);
+    // Match the chroot authority boundary used by unshare(CLONE_NEWUSER).
+    const bool namespaceRoot = exclusive && FsContextHasNamespaceRoot(context);
+    FsContextRelease(context);
+    if (!exclusive) return -EINVAL;
+    if (!namespaceRoot) return -EPERM;
+    return ProcessUserNamespaceJoin(task, user);
+}
 
 int64_t sys_unshare(uint64_t flags,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t)
 {
@@ -451,6 +479,14 @@ struct CloneArgs {
     uint64_t set_tid_size;
     uint64_t cgroup;
 };
+
+// ---------------------------------------------------------------------------
+// sys_clone3 (435)
+// ---------------------------------------------------------------------------
+// Extended clone with struct clone_args. We extract fields and delegate
+// to sys_clone so all thread/fork logic stays in one place.
+// glibc and musl try clone3 first and fall back to clone on ENOSYS;
+// implementing it avoids that fallback and silences the UNIMPL noise.
 
 int64_t sys_clone3(uint64_t argsPtr, uint64_t size, uint64_t,
                     uint64_t, uint64_t, uint64_t)

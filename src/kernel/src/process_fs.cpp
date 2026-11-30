@@ -11,6 +11,13 @@ FsContext* ProcessFsAcquire(Process* process)
     FsContext* context=process->fsContext;FsContextRetain(context);
     IrqSpinLockRelease(&g_fsPublicationLock,irqFlags);return context;
 }
+bool ProcessFsShares(const Process* process, const FsContext* context)
+{
+    const auto flags = IrqSpinLockAcquire(&g_fsPublicationLock);
+    const bool same = process->fsContext == context;
+    IrqSpinLockRelease(&g_fsPublicationLock, flags);
+    return same;
+}
 void ProcessFsReplaceOwned(Process* process,FsContext* owned)
 {
     if(!process) { FsContextRelease(owned);return; }

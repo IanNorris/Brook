@@ -3181,6 +3181,27 @@ static bool SameGroup(const Process* member, const Process* target)
         (member->isThread ? member->leaderIncarnation : member->incarnation) == group;
 }
 
+bool SchedulerCanChangeUserNamespace(const Process* task, const FsContext* context)
+{
+    // Dead siblings can retain filesystem and address-space leases into the
+    // new exec image. Check for live owners instead of counting those leases.
+    const auto flags = SchedLockAcquire(g_allProcLock);
+    bool exclusive = true;
+    for (uint32_t i = 0; i < g_processCount; ++i) {
+        const auto* peer = g_allProcesses[i];
+        if (peer == task) continue;
+        if (peer->state == ProcessState::Terminated &&
+            __atomic_load_n(&peer->reapable, __ATOMIC_ACQUIRE) &&
+            __atomic_load_n(&peer->runningOnCpu, __ATOMIC_ACQUIRE) < 0) continue;
+        if (SameGroup(peer, task) || ProcessFsShares(peer, context)) {
+            exclusive = false;
+            break;
+        }
+    }
+    SchedLockRelease(g_allProcLock, flags);
+    return exclusive;
+}
+
 uint32_t SchedulerCollectVisibleSignalTargets(Process* caller, int32_t selector,
                                                Process** targets, uint32_t capacity)
 {
@@ -4272,7 +4293,8 @@ static uint32_t CountTasksLocked(uint16_t tgid, uint64_t generation)
     return count;
 }
 
-static void FillProcessSnapshot(const Process* p, ProcessSnapshot* out)
+static void FillProcessSnapshot(const Process* p, ProcessSnapshot* out,
+                                const PidNamespace* view = nullptr)
 {
     *out = {};
     const auto config = SchedulerGetUserPolicy(p);
@@ -4281,6 +4303,13 @@ static void FillProcessSnapshot(const Process* p, ProcessSnapshot* out)
     out->realtimePriority = config.priority;
     out->uid=p->uid;out->euid=p->euid;out->gid=p->gid;out->egid=p->egid;out->suid=p->suid;out->sgid=p->sgid;
     out->pid = p->pid; out->parentPid = p->parentPid;
+    if (!view) out->namespaceTids[out->namespaceTidCount++] = p->pid;
+    bool visible = !view;
+    for (unsigned depth = 0; depth < p->pidNamespaceIds.count; ++depth) {
+        const auto& entry = p->pidNamespaceIds.entries[depth];
+        if (entry.ns == view) visible = true;
+        if (visible) out->namespaceTids[out->namespaceTidCount++] = entry.tid;
+    }
     out->tgid = SnapshotTgid(p); out->incarnation = p->incarnation;
     out->groupIncarnation = SnapshotGroup(p);
     out->threadCount = CountTasksLocked(out->tgid, out->groupIncarnation);
@@ -4358,7 +4387,7 @@ bool SchedulerSnapshotProcView(const PidNamespace* view, uint32_t tid, uint32_t 
         }
     }
     if (selected) {
-        FillProcessSnapshot(selected, out);
+        FillProcessSnapshot(selected, out, view);
         out->viewTid = lowest;
         out->viewTgid = ProcessVisibleTgid(selected, view);
         out->viewGroup = ProcessVisibleGroup(selected, view, false);
