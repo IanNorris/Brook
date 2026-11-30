@@ -1,0 +1,24 @@
+--- a/common/flatpak-run.c
++++ b/common/flatpak-run.c
+@@ -596,6 +596,9 @@
+   {"VK_DRIVER_FILES", NULL},
+   {"VK_ICD_FILENAMES", NULL},
+   {"VK_LAYER_PATH", NULL},
++  {"GBM_BACKENDS_PATH", NULL},
++  {"LIBGL_DRIVERS_PATH", NULL},
++  {"LIBVA_DRIVERS_PATH", NULL},
+   {"__EGL_EXTERNAL_PLATFORM_CONFIG_DIRS", NULL},
+   {"__EGL_EXTERNAL_PLATFORM_CONFIG_FILENAMES", NULL},
+   {"__EGL_VENDOR_LIBRARY_DIRS", NULL},
+--- a/doc/flatpak-run.xml
++++ b/doc/flatpak-run.xml
+@@ -121,6 +121,9 @@
+             <member>XKB_CONFIG_ROOT</member>
+             <member>GIO_EXTRA_MODULES</member>
+             <member>GDK_BACKEND</member>
++            <member>GBM_BACKENDS_PATH</member>
++            <member>LIBGL_DRIVERS_PATH</member>
++            <member>LIBVA_DRIVERS_PATH</member>
+             <member>VK_ADD_DRIVER_FILES</member>
+             <member>VK_ADD_LAYER_PATH</member>
+             <member>VK_DRIVER_FILES</member>

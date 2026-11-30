@@ -18,7 +18,10 @@ let
     };
   });
   flatpak = (pkgs.flatpak.override { inherit bubblewrap; withMalcontent = false; }).overrideAttrs (old: {
-    patches = (old.patches or []) ++ [ ./flatpak-proxy-fat-root.patch ];
+    patches = (old.patches or []) ++ [
+      ./flatpak-proxy-fat-root.patch
+      ./flatpak-runtime-graphics-env.patch
+    ];
   });
   typelibPath = pkgs.lib.makeSearchPath "lib/girepository-1.0" [ flatpak pkgs.ostree pkgs.glib ];
   libraryPath = pkgs.lib.makeLibraryPath [ flatpak pkgs.ostree ];
