@@ -18,6 +18,7 @@ PUSH = struct.Struct("<2Q4I")
 MAP = struct.Struct("<5Q4I")
 OBJECT = struct.Struct("<Q4I")
 WORD = struct.Struct("<I")
+DESCRIPTOR = struct.Struct("<2Q2I")
 LIMITS = {"jobs": (JOB, 256), "pushes": (PUSH, 256 * 512),
           "words": (WORD, (64 << 20) // 4),
           "mappings_start": (MAP, 131072), "mappings_end": (MAP, 131072),
@@ -75,10 +76,15 @@ def load_capture(path):
             if header.get("time_unit") != "us":
                 raise DecodeError("unsupported timestamp unit")
             sections = header.get("sections")
-            if not isinstance(sections, dict) or set(sections) != set(LIMITS):
+            if not isinstance(sections, dict) or set(sections) - {"descriptors"} != set(LIMITS):
                 raise DecodeError("invalid section directory")
             cursor, result = 0, {}
-            for name, (record, limit) in LIMITS.items():
+            layout = LIMITS
+            if "descriptors" in sections:
+                if header.get("descriptor_encoding") != "nvk_turing_bindless":
+                    raise DecodeError("unsupported constant-buffer descriptor encoding")
+                layout = {**LIMITS, "descriptors": (DESCRIPTOR, 16384)}
+            for name, (record, limit) in layout.items():
                 section = sections[name]
                 length, offset = section["length"], section["offset"]
                 if type(length) is not int or type(offset) is not int or offset != cursor:
@@ -146,11 +152,13 @@ class Channel:
     classes: dict = field(default_factory=dict)
     registers: dict = field(default_factory=dict)
     bindings: dict = field(default_factory=dict)
+    vertex_enabled: dict = field(default_factory=dict)
 
     def invalidate(self):
         self.classes.clear()
         self.registers.clear()
         self.bindings.clear()
+        self.vertex_enabled.clear()
 
     def set_object(self, sub, value, report):
         cls = self.objects.get(value)
@@ -163,6 +171,7 @@ class Channel:
                 cls = declared
         if self.classes.get(sub) != cls:
             self.registers.pop(sub, None)
+            self.vertex_enabled.pop(sub, None)
             self.bindings = {key: va for key, va in self.bindings.items() if key[0] != sub}
         self.classes[sub] = cls
 
@@ -181,8 +190,9 @@ class Channel:
 
 
 class Report:
-    def __init__(self, file, maps, channel):
+    def __init__(self, file, maps, channel, descriptors):
         self.file, self.maps, self.channel = file, maps, channel
+        self.descriptors = descriptors
         self.assumed = False
         self.counts, self.macros, self.state = Counter(), Counter(), Counter()
         self.resources, self.copies, self.gart = {}, [], {}
@@ -210,22 +220,29 @@ class Report:
         self.channel.bindings[key] = (address, engine)
         self.resource(key, address, engine)
 
-    def draw(self, indexed_draw, kind, count=None):
-        self.counts[f"draw_{kind}"] += 1
+    def draw(self, sub, indexed_draw, kind, count=None, draws=1):
+        if draws is None:
+            self.counts["indirect_calls_with_unknown_draw_count"] += 1
+            return
+        self.counts[f"draw_{kind}"] += draws
+        self.counts["draws_with_known_count"] += draws
         if count is not None:
             self.counts["indices" if indexed_draw else "vertices"] += count
         domains = set()
         for key, (address, engine) in self.channel.bindings.items():
-            if engine != "3D":
+            owner, resource, slot = key
+            if engine != "3D" or owner != sub or (resource == "index" and not indexed_draw):
+                continue
+            if resource == "vertex" and not self.channel.vertex_enabled.get(sub, 0) & (1 << slot):
                 continue
             item = self.resource(key, address, engine)
             if item["domain"] == "GART":
-                domains.add(key[1])
-        for kind in ("vertex", "index", "constant"):
-            if kind in domains:
-                self.counts[f"draws_with_gart_{kind}"] += 1
+                domains.add(resource)
+        for resource in ("vertex", "index", "constant"):
+            if resource in domains:
+                self.counts[f"draws_with_gart_{resource}"] += draws
         if "vertex" in domains or "index" in domains:
-            self.counts["draws_with_gart_vertex_or_index"] += 1
+            self.counts["draws_with_gart_vertex_or_index"] += draws
 
     def copy(self, engine, src, dst, size, inline=False):
         source, dest = self.maps.at(self.file, src), self.maps.at(self.file, dst)
@@ -250,6 +267,10 @@ def macro(report, cls, sub, method, data):
     if index is None:
         return False
     name = m.MME[index]
+    for selector in (m.NVC597_SET_CONSTANT_BUFFER_SELECTOR_A,
+                     m.NVC597_SET_CONSTANT_BUFFER_SELECTOR_B,
+                     m.NVC597_SET_CONSTANT_BUFFER_SELECTOR_C):
+        report.channel.registers.get(sub, {}).pop(selector, None)
     report.macros[name] += 1
     if any(word is None for word in data):
         report.counts["macro_with_uncaptured_data"] += 1
@@ -261,15 +282,22 @@ def macro(report, cls, sub, method, data):
         count = data[1] if direct and len(data) > 1 else None
         if direct and data and data[0]:
             report.counts["multi_indexed_continuations" if indexed_draw else "multi_direct_continuations"] += 1
+        draws = 1
         if not direct and cls >= m.CLASS_C597 and name != "XFB_DRAW_INDIRECT":
             # nvk_cmd_draw.c:4506–4510,4606–4610,4685–4693,4747–4755.
             report.resource((sub, "indirect_draw_parameters", 0), pair(data, 0), "3D")
             if name.endswith("_COUNT"):
                 report.resource((sub, "indirect_draw_count", 0), pair(data, 2), "3D")
+                report.counts["indirect_count_draw_upper_bound"] += (data[4] or 0) if len(data) > 4 else 0
+                draws = None
+            else:
+                draws = data[2] if len(data) > 2 else None
+        elif name in ("DRAW_INDIRECT", "DRAW_INDEXED_INDIRECT"):
+            draws = data[0] if data else None
         if name == "XFB_DRAW_INDIRECT" and cls >= m.CLASS_C597:
             # nvk_cmd_draw.c:4859–4864.
             report.resource((sub, "transform_feedback_counter", 0), pair(data, 2), "3D")
-        report.draw(indexed_draw, DRAWS[name], count)
+        report.draw(sub, indexed_draw, DRAWS[name], count, draws)
     elif name == "CLEAR":
         report.counts["clears"] += 1
     elif name == "BIND_IB":
@@ -280,13 +308,26 @@ def macro(report, cls, sub, method, data):
         # nvk_cmd_draw.c:4012–4017.
         va = pair(data, 1)
         report.bind(sub, "vertex", data[0], va, "3D", va != 0)
+    elif name == "SET_VB_ENABLES" and data and data[0] is not None:
+        # nvk_cmd_draw.c:1792–1813
+        report.channel.vertex_enabled[sub] = data[0]
     elif name == "BIND_CBUF_DESC" and data and data[0] is not None:
         slot = (data[0] & 15) * 32 + (data[0] >> 4)
         # nvk_cmd_draw.c:3600–3635,3751–3770. Turing fetches the actual
         # buffer address from a descriptor in GPU memory; legacy inlines it.
         if cls >= m.CLASS_C597:
-            report.resource((sub, "constant_descriptor", slot), pair(data, 1), "3D")
-            report.bind(sub, "constant", slot, None, "3D")
+            report.counts["mme_dma_constant_binds"] += 1
+            descriptor = pair(data, 1)
+            item = report.resource((sub, "constant_descriptor", slot), descriptor, "3D")
+            value, reason = report.descriptors.get(descriptor, (0, None))
+            if reason is not None:
+                item["descriptor_status"] = REASONS[reason]
+            if reason == 0 and cls == m.CLASS_C597:
+                # nvk_descriptor_types.h:74–83, nvk_cmd_draw.c:3627–3632
+                va, size = (value & ((1 << 45) - 1)) << 4, (value >> 45) << 4
+                report.bind(sub, "constant", slot, va, "3D", size != 0)
+            else:
+                report.bind(sub, "constant", slot, None, "3D")
         elif len(data) >= 4:
             va = pair(data, 1, low_first=True)
             report.bind(sub, "constant", slot, va, "3D", data[3] != 0)
@@ -333,6 +374,14 @@ def resource_method(report, cls, sub, method, value, previous, registers):
                     report.resource(key, va, owner)
             return True
         return False
+    for bank, fmt in enumerate((m.NVC597_SET_VERTEX_STREAM_A_FORMAT, m.NVC597_SET_VERTEX_STREAM_B_FORMAT)):
+        slot = indexed(method, fmt, 16)
+        if slot is not None:
+            enabled = report.channel.vertex_enabled.get(sub, 0) & ~(1 << (bank * 16 + slot))
+            if bits(value, m.NVC597_SET_VERTEX_STREAM_FORMAT_ENABLE):
+                enabled |= 1 << (bank * 16 + slot)
+            report.channel.vertex_enabled[sub] = enabled
+            return True
     for bank, (upper, lower) in enumerate((
         (m.NVC597_SET_VERTEX_STREAM_A_LOCATION_A, m.NVC597_SET_VERTEX_STREAM_A_LOCATION_B),
         (m.NVC597_SET_VERTEX_STREAM_B_LOCATION_A, m.NVC597_SET_VERTEX_STREAM_B_LOCATION_B),
@@ -373,10 +422,10 @@ def resource_method(report, cls, sub, method, value, previous, registers):
         report.counts["clears"] += 1
         return True
     if method in (m.NVC597_DRAW_VERTEX_ARRAY, m.NVC597_DRAW_VERTEX_ARRAY_BEGIN_END_B):
-        report.draw(False, "direct", value)
+        report.draw(sub, False, "direct", value)
         return True
     if method in (m.NVC597_DRAW_INDEX_BUFFER, m.NVC597_DRAW_INDEX_BUFFER_BEGIN_END_B):
-        report.draw(True, "indexed", value)
+        report.draw(sub, True, "indexed", value)
         return True
     return False
 
@@ -560,12 +609,24 @@ def top_methods(state):
             for (cls, method), count in sorted(state.items(), key=lambda item: (-item[1], item[0]))[:30]]
 
 
+def bind_rate(counts):
+    draws = counts["draws_with_known_count"]
+    if not draws or counts["indirect_calls_with_unknown_draw_count"]:
+        return None
+    return counts["mme_dma_constant_binds"] / draws
+
+
 def decode(path, width=None, height=None):
     header, data = load_capture(path)
     maps = Mappings(data["mappings_start"], data["mappings_end"])
     inventory = defaultdict(dict)
     for file, channel, handle, cls, _ in data["objects"]:
         inventory[file, channel][handle] = cls
+    descriptors = defaultdict(dict)
+    for va, value, job, reason in data.get("descriptors", ()):
+        if job >= len(data["jobs"]) or reason >= len(REASONS):
+            raise DecodeError("invalid descriptor record")
+        descriptors[job].setdefault(va, (value, reason))
     channels = {}
     counts, macros, state, bytes_by_direction = Counter(), Counter(), Counter(), Counter()
     by_resource, gart, jobs, readbacks = defaultdict(Counter), {}, [], []
@@ -584,7 +645,7 @@ def decode(path, width=None, height=None):
         key = (file, channel)
         if key not in channels:
             channels[key] = Channel(inventory[key])
-        report = Report(file, maps, channels[key])
+        report = Report(file, maps, channels[key], descriptors.get(len(jobs), {}))
         pushes = data["pushes"][start:start + count]
         decode_pushes(report, pushes, data["words"])
         counts.update(report.counts)
@@ -616,12 +677,13 @@ def decode(path, width=None, height=None):
                      "completed_us": completed, "queue_us": submitted - queued if submitted else None,
                      "gpu_us": completed - submitted if completed else None,
                      "assumed_subchannels": report.assumed, "counts": report.counts,
-                     "macros": report.macros, "other_top30": top_methods(report.state),
+                     "macros": report.macros, "bindless_binds_per_draw": bind_rate(report.counts), "other_top30": top_methods(report.state),
                      "resource_counts": dict(resource_summary), "resources": list(report.resources.values()),
                      "copies": report.copies, "copy_bytes_by_direction": report.copy_bytes,
                      "full_frame_readback_candidate": readback, "readback_bytes": readback_bytes})
         if readback:
             readbacks.append({"first_job": frame_start, "last_job": len(jobs) - 1, "counts": dict(frame_counts),
+                              "bindless_binds_per_draw": bind_rate(frame_counts),
                               "copy_bytes_by_direction": dict(frame_copy_bytes),
                               "summed_observed_gpu_us": frame_gpu_us, "summed_observed_queue_us": frame_queue_us})
             frame_queue_us = frame_gpu_us = 0
@@ -631,7 +693,7 @@ def decode(path, width=None, height=None):
     if expected != len(data["pushes"]):
         raise DecodeError("orphaned push records")
     return {"capture": header, "assumed_subchannels": any(job["assumed_subchannels"] for job in jobs),
-            "jobs": jobs, "totals": {"counts": counts, "macros": macros, "other_top30": top_methods(state),
+            "jobs": jobs, "totals": {"counts": counts, "macros": macros, "bindless_binds_per_draw": bind_rate(counts), "other_top30": top_methods(state),
                                       "resource_counts": dict(by_resource), "copy_bytes_by_direction": bytes_by_direction},
             "gart_engine_bos": list(gart.values()), "per_readback": readbacks,
             "trailing_jobs_without_readback": len(jobs) - frame_start}

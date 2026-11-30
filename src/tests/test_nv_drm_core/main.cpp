@@ -613,6 +613,8 @@ static void TestExecDump(const DeviceInfo& dev) {
     g_fake.vram.Init(0x140000000ull, 0x140000000ull + (8ull << 20));
     Backend backend = kFakeBe;
     static uint32_t reads;
+    static bool descriptorProbe;
+    descriptorProbe = false;
     static std::vector<std::vector<uint8_t>> no_prefetch;
     reads = 0;
     no_prefetch.clear();
@@ -623,6 +625,15 @@ static void TestExecDump(const DeviceInfo& dev) {
     };
     backend.capture_read = [](void*, uint64_t cookie, uint64_t offset, uint64_t bytes, void* out) {
         ++reads;
+        if (descriptorProbe) {
+            constexpr uint32_t bind = (5u << 29) | (3u << 16) | (0x3808u / 4);
+            const uint32_t command[] = {bind, 0x20, 0, 0x101000, bind, 0x20, 0, 0x102000};
+            const uint64_t descriptor = (uint64_t{4} << 45) | (0x102000 >> 4);
+            if (bytes == sizeof(command)) memcpy(out, command, bytes);
+            else if (bytes == sizeof(descriptor)) memcpy(out, &descriptor, bytes);
+            else return false;
+            return true;
+        }
         for (uint64_t i = 0; i < bytes; ++i)
             static_cast<uint8_t*>(out)[i] = uint8_t((cookie >> 12) + (offset + i) % 251);
         return true;
@@ -632,7 +643,7 @@ static void TestExecDump(const DeviceInfo& dev) {
     file.capture_pid = 42; file.capture_file = 1; file.capture_incarnation = 7;
     NvVmInit vm{kKernelVaBase, kVasLimit - kKernelVaBase};
     assert(NvIo(file, NV_VM_INIT, &vm, sizeof(vm)) == 0);
-    NvChannelAlloc ca{}; ca.tt_ctxdma_handle = 0x01;
+    NvChannelAlloc ca{}; ca.fb_ctxdma_handle = 0xffffffff; ca.tt_ctxdma_handle = 0x01;
     assert(NvIo(file, NV_CHANNEL_ALLOC, &ca, sizeof(ca)) == 0);
     auto* channel = FindChannel(file, ca.channel);
     auto& hardware = g_fake.chans.at(channel->hw);
@@ -680,6 +691,24 @@ static void TestExecDump(const DeviceInfo& dev) {
     hardware.completed = 3;
     PumpExec(file);
     assert(!cap.pending && job[1].completed_us > job[1].submitted_us);
+
+    struct { NvifIoctl io; NvifNew nw; } object{};
+    object.io.type = NVIF_NEW; object.io.route = 0xff; object.io.token = uint64_t(ca.channel);
+    object.nw.handle = 0x88; object.nw.object = 8; object.nw.oclass = 0xc597;
+    assert(NvIo(file, NV_NVIF, &object, sizeof(object)) == 0);
+    descriptorProbe = true;
+    cap.state = dump::State::Done;
+    assert(cap.Arm(42, 7, 1, 32));
+    dump::Descriptor descriptors[2]{};
+    uint8_t descriptorWords[32]{};
+    cap.jobs = job; cap.pushes = captured; cap.words = descriptorWords;
+    cap.start = start; cap.end = end; cap.objects = objects; cap.descriptors = descriptors;
+    __atomic_store_n(&g_execCapturePid, 42, __ATOMIC_RELEASE);
+    assert(Exe(file, ca.channel, {{0x100000, sizeof(descriptorWords), 0}}) == 0);
+    assert(cap.ndescriptors == 2 && reads == 4);
+    assert(descriptors[0].va == 0x101000 && descriptors[0].reason == dump::Captured &&
+           descriptors[0].value == ((uint64_t{4} << 45) | (0x102000 >> 4)));
+    assert(descriptors[1].va == 0x102000 && descriptors[1].reason == dump::Vram && !descriptors[1].value);
     file.Close();
     cap = {};
     g_execCaptureOps = {};

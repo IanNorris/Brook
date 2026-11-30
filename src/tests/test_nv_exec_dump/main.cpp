@@ -32,6 +32,44 @@ int main() {
     assert(capture.Lookup(capture.Cookie(0)) == jobs);
     ++capture.generation;
     assert(!capture.Lookup((10u << 16) | 1));
+    Capture state;
+    assert(!state.TakeCancel() && !state.TakeWrite(0, 100));
+    assert(state.Arm(42, 7, 4, 4096) && state.Accepting());
+    assert(state.pid == 42 && state.incarnation == 7 && state.target == 4 && state.capacity == 4096);
+    assert(!state.Arm(42, 8, 4, 4096) && state.incarnation == 7);
+    state.jobs = jobs;
+    state.njobs = state.pending = 1;
+    state.state = State::Capturing;
+    const auto cookie = state.Cookie(0);
+    state.Drain(1000);
+    assert(!state.Accepting() && state.Lookup(cookie) == jobs);
+    assert(!state.TakeWrite(1099, 100));
+    assert(state.TakeWrite(1100, 100));
+    assert(!state.TakeCancel() && !state.TakeWrite(1100, 100) && !state.Lookup(cookie));
+    state.state = State::Done;
+    assert(state.Arm(42, 8, 1, 4096) && !state.Lookup(cookie));
+    assert(state.TakeCancel() && !state.TakeCancel());
+    state.state = State::Cancelled;
+    assert(state.Arm(42, 9, 1, 4096));
+    state.Drain(5000);
+    assert(state.TakeWrite(5000, 100)); // no outstanding jobs
+
+    constexpr uint32_t bind = (5u << 29) | (3u << 16) | (0x3808u / 4);
+    const uint32_t words[] = {(1u << 29) | (1u << 16) | 0x100, bind, bind, 0x21, 0, 0x2008};
+    const Push split[] = {{0, 0, 16, 0, Captured, 0}, {0, 16, 8, 0, Captured, 0}};
+    unsigned descriptors = 0;
+    ScanDescriptorCalls(split, 2, reinterpret_cast<const uint8_t*>(words), [&](uint64_t va) {
+        assert(va == 0x2008);
+        ++descriptors;
+        return true;
+    });
+    assert(descriptors == 1); // no match in the unrelated packet payload
+    const Push unreadable[] = {split[0], {0, 0, 8, 0, Vram, 0}};
+    ScanDescriptorCalls(unreadable, 2, reinterpret_cast<const uint8_t*>(words), [&](uint64_t) {
+        assert(false);
+        return false;
+    });
+
     const Push record{0x0102030405060708, 0, 0x11223344, 0, Vram, 0};
     const auto* wire = reinterpret_cast<const uint8_t*>(&record);
     assert(wire[0] == 8 && wire[7] == 1 && wire[16] == 0x44 && wire[19] == 0x11 && wire[24] == Vram);

@@ -50,11 +50,22 @@ The capture does not claim a VRAM page size from these records.
 Report the JSON with the broker status. The practical checks are
 `draws_with_gart_vertex_or_index`, `draws_with_gart_constant`,
 `gart_engine_bos`, `resource_counts` and `copy_bytes_by_direction`.
-A Turing bindless constant-buffer macro contains the address of a descriptor.
-Its residency is reported as `constant_descriptor`. The final shader
-address, which the GPU reads from that descriptor, is unresolved in a
-push-only capture. Texture and sampler results describe the pools; image
-data referenced through texture descriptors is outside this capture.
+A TU104 NVK bindless constant-buffer macro contains the address of a
+descriptor. Its residency is reported as `constant_descriptor`. The
+capture also reads the eight-byte descriptor at EXEC acceptance when
+it is in safely readable GART. Records are keyed by job and descriptor
+VA. VRAM and unreadable descriptors retain a reason and leave the final
+target unresolved. This samples the contents at acceptance. The GPU
+can observe a later descriptor update. The decoder still accepts old
+push-only captures and leaves those targets unresolved.
+
+The optional descriptors section is capped at 16,384 records. An
+unknown GPU-supplied indirect count is reported with the command's
+upper bound. `bindless_binds_per_draw` is emitted when the draw count
+is known. A non-indexed draw never inherits index residency, and
+vertex residency at draw time requires a known enabled slot. Texture
+and sampler results describe the pools. Image data referenced through
+texture descriptors is outside this capture.
 Bindings established before the first captured job are visible only if the
 capture contains a subsequent state update. Unavailable push data can also
 leave state unknown.

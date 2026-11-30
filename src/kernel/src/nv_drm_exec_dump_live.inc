@@ -9,10 +9,6 @@ uint64_t g_execDumpPages;
 char g_execDumpPath[nvdump::kMaxPath];
 constexpr uint64_t kExecDrainUs = 1000000;
 
-bool ExecDumpBusy(ed::State state) {
-    return state == ed::State::Armed || state == ed::State::Capturing ||
-           state == ed::State::Draining || state == ed::State::Writing;
-}
 const char* ExecDumpState(ed::State state) {
     switch (state) {
     case ed::State::Idle: return "idle";
@@ -37,6 +33,8 @@ void ExecDumpStatus(const char* error = nullptr) {
         json.kd("pid", cap.pid); json.kd("jobs", cap.njobs);
         json.kd("pending", cap.pending); json.kd("bytes", cap.bytes);
         json.kb("truncated", cap.truncated); json.kb("maps_truncated", cap.maps_truncated);
+        json.kd("descriptors", cap.ndescriptors);
+        json.kb("descriptors_truncated", cap.descriptors_truncated);
         json.ks("path", g_execDumpPath); json.ki("write_result", cap.write_result);
     }
     json.ks("scope", "target render files; push copies under file lock; status finalizes file");
@@ -58,6 +56,7 @@ void ExecDumpRelease(ed::State state, int result) {
         g_execDumpPages = 0;
         capture.jobs = nullptr; capture.pushes = nullptr; capture.words = nullptr;
         capture.start = nullptr; capture.end = nullptr; capture.objects = nullptr;
+        capture.descriptors = nullptr;
     }
     if (storage) VmmFreePages(storage, pages);
 }
@@ -71,12 +70,15 @@ int ExecDumpWrite(const ed::Capture& cap, const char* path) {
         {"mappings_start", cap.start, cap.nstart * sizeof(ed::Map)},
         {"mappings_end", cap.end, cap.nend * sizeof(ed::Map)},
         {"objects", cap.objects, cap.nobjects * sizeof(ed::Object)},
+        {"descriptors", cap.descriptors, cap.ndescriptors * sizeof(ed::Descriptor)},
     };
     char header[1024];
     nvdump::Json json(header, sizeof(header), "magic", "BROOKEXEC1");
     json.kd("version", 1); json.ks("time_unit", "us"); json.ks("tree", BuildGitHash());
     json.kd("pid", cap.pid); json.kd("jobs", cap.njobs); json.kd("pushes", cap.npushes);
     json.kb("truncated", cap.truncated); json.kb("maps_truncated", cap.maps_truncated);
+    json.kb("descriptors_truncated", cap.descriptors_truncated);
+    json.ks("descriptor_encoding", "nvk_turing_bindless");
     json.k("sections"); json.raw("{");
     uint64_t offset = 0;
     for (const auto& section : sections) {
@@ -170,7 +172,7 @@ void NvDrmExecDumpVerb(const char* args) {
         uint64_t generation = 0, incarnation = 0;
         {
             nvdrm::ExecCaptureGuard lock;
-            if (capture.state == ed::State::Armed || capture.state == ed::State::Capturing) {
+            if (capture.Accepting()) {
                 pid = capture.pid;
                 generation = capture.generation;
                 incarnation = capture.incarnation;
@@ -184,17 +186,13 @@ void NvDrmExecDumpVerb(const char* args) {
         {
             nvdrm::ExecCaptureGuard lock;
             if (targetExited && capture.generation == generation &&
-                (capture.state == ed::State::Armed || capture.state == ed::State::Capturing)) {
+                capture.Accepting()) {
                 capture.truncated = true;
-                capture.drain_us = nvdrm::g_execCaptureOps.now_us();
-                capture.state = ed::State::Draining;
+                capture.Drain(nvdrm::g_execCaptureOps.now_us());
                 __atomic_store_n(&nvdrm::g_execCapturePid, 0, __ATOMIC_RELEASE);
             }
-            if (capture.state == ed::State::Draining &&
-                (!capture.pending || nvdrm::g_execCaptureOps.now_us() - capture.drain_us >= kExecDrainUs)) {
-                capture.state = ed::State::Writing;
-                write = true;
-            }
+            if (capture.state == ed::State::Draining)
+                write = capture.TakeWrite(nvdrm::g_execCaptureOps.now_us(), kExecDrainUs);
         }
         if (write) {
             ExecDumpOtherEndMaps();
@@ -208,8 +206,7 @@ void NvDrmExecDumpVerb(const char* args) {
         bool cancel;
         {
             nvdrm::ExecCaptureGuard lock;
-            cancel = ExecDumpBusy(capture.state) && capture.state != ed::State::Writing;
-            if (cancel) capture.state = ed::State::Writing; // claim storage until released
+            cancel = capture.TakeCancel();
         }
         if (cancel) ExecDumpRelease(ed::State::Cancelled, 0);
         ExecDumpStatus(cancel ? nullptr : "no cancellable capture");
@@ -242,39 +239,34 @@ void NvDrmExecDumpVerb(const char* args) {
     bool alreadyBusy;
     {
         nvdrm::ExecCaptureGuard lock;
-        alreadyBusy = ExecDumpBusy(capture.state);
+        alreadyBusy = capture.Busy();
     }
     if (alreadyBusy) { ExecDumpStatus("busy"); return; }
 
     const uint32_t bytes = mib << 20;
     const uint64_t allocation = bytes + jobs * (sizeof(ed::Job) + nvdrm::kMaxPushes * sizeof(ed::Push) +
                                                nvdrm::kMaxObjects * sizeof(ed::Object)) +
-                                2 * ed::MaxMaps * sizeof(ed::Map);
+                                2 * ed::MaxMaps * sizeof(ed::Map) +
+                                ed::MaxDescriptors * sizeof(ed::Descriptor);
     const uint64_t pages = (allocation + 4095) / 4096;
     auto storage = VmmAllocPages(pages, VMM_WRITABLE | VMM_NO_EXEC, MemTag::KernelData, KernelPid);
     if (!storage) { ExecDumpStatus("capture allocation failed"); return; }
     bool armed = false;
     {
         nvdrm::ExecCaptureGuard lock;
-        if (!ExecDumpBusy(capture.state)) {
-            const uint64_t generation = capture.generation + 1;
-            capture = ed::Capture{};
-            capture.generation = generation;
-            capture.pid = process.tgid;
-            capture.incarnation = process.groupIncarnation;
-            capture.target = jobs;
-            capture.capacity = bytes;
+        if (capture.Arm(process.tgid, process.groupIncarnation, jobs, bytes)) {
             auto* ptr = reinterpret_cast<uint8_t*>(storage.raw());
             capture.jobs = reinterpret_cast<ed::Job*>(ptr); ptr += jobs * sizeof(ed::Job);
             capture.pushes = reinterpret_cast<ed::Push*>(ptr); ptr += jobs * nvdrm::kMaxPushes * sizeof(ed::Push);
             capture.objects = reinterpret_cast<ed::Object*>(ptr); ptr += jobs * nvdrm::kMaxObjects * sizeof(ed::Object);
             capture.start = reinterpret_cast<ed::Map*>(ptr); ptr += ed::MaxMaps * sizeof(ed::Map);
             capture.end = reinterpret_cast<ed::Map*>(ptr); ptr += ed::MaxMaps * sizeof(ed::Map);
+            capture.descriptors = reinterpret_cast<ed::Descriptor*>(ptr);
+            ptr += ed::MaxDescriptors * sizeof(ed::Descriptor);
             capture.words = ptr;
             g_execDumpStorage = storage;
             g_execDumpPages = pages;
             nvdump::CopyPath(g_execDumpPath, path);
-            capture.state = ed::State::Armed;
             __atomic_store_n(&nvdrm::g_execCapturePid, capture.pid, __ATOMIC_RELEASE);
             armed = true;
         }

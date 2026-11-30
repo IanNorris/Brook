@@ -26,7 +26,7 @@ def macro(name, *words):
     return packet(offset + stride * m.MME.index(name), 0, *words, op=5)
 
 
-def capture(streams, *, remap=False):
+def capture(streams, *, remap=False, descriptors=None):
     pushes, words, jobs = b"", b"", b""
     push_count = 0
     for index, pushes_in_job in enumerate(streams):
@@ -46,9 +46,15 @@ def capture(streams, *, remap=False):
     for name, raw in zip(d.LIMITS, (jobs, pushes, words, start, end, objects)):
         sections[name] = {"offset": len(payload), "length": len(raw)}
         payload += raw
+    extra = {}
+    if descriptors is not None:
+        packed = b"".join(d.DESCRIPTOR.pack(*record) for record in descriptors)
+        sections["descriptors"] = {"offset": len(payload), "length": len(packed)}
+        payload += packed
+        extra["descriptor_encoding"] = "nvk_turing_bindless"
     return json.dumps({"magic": "BROOKEXEC1", "version": 1, "pid": 42, "time_unit": "us",
                        "jobs": len(streams), "pushes": push_count,
-                       "truncated": False, "sections": sections}).encode() + b"\n" + payload
+                       "truncated": False, "sections": sections, **extra}).encode() + b"\n" + payload
 
 
 class DecoderTest(unittest.TestCase):
@@ -60,6 +66,7 @@ class DecoderTest(unittest.TestCase):
 
     def test_engines_and_residency(self):
         first = packet(m.NVC36F_SET_OBJECT, 0, 10) + macro("BIND_VB", 1, 0, 0x20100, 256)
+        first += macro("SET_VB_ENABLES", 2)
         first += macro("BIND_IB", 0, 0x10100, 64, 0)
         first += packet(m.NVC597_SET_CONSTANT_BUFFER_SELECTOR_A, 0, 64, 0, 0x20200)
         first += immediate(m.NVC597_BIND_GROUP_CONSTANT_BUFFER[0], 0, 1)
@@ -97,7 +104,7 @@ class DecoderTest(unittest.TestCase):
             self.assertEqual(counts[name], value, name)
         self.assertEqual(totals["copy_bytes_by_direction"], {"VRAM->GART": 48, "VRAM->VRAM": 8, "inline->GART": 4})
         self.assertEqual(totals["resource_counts"]["vertex"], {"GART": 2})
-        self.assertEqual(totals["resource_counts"]["index"], {"VRAM": 2})
+        self.assertEqual(totals["resource_counts"]["index"], {"VRAM": 1})
         self.assertEqual(totals["resource_counts"]["constant"], {"GART": 2})
         self.assertEqual(totals["resource_counts"]["texture_pool"], {"VRAM": 2})
         self.assertEqual(report["gart_engine_bos"], [{"file": 1, "bo": 2, "size": 65536, "jobs": 2}])
@@ -106,6 +113,34 @@ class DecoderTest(unittest.TestCase):
         self.assertEqual(report["jobs"][0]["gpu_us"], 18)
         self.assertEqual(len(report["per_readback"]), 1)
         self.assertEqual(report["trailing_jobs_without_readback"], 1)
+
+    def test_descriptor_reads_and_active_draw_bindings(self):
+        words = macro("BIND_VB", 1, 0, 0x20100, 64)
+        words += macro("BIND_IB", 0, 0x20200, 64, 0)
+        words += macro("SET_VB_ENABLES", 0)
+        words += packet(m.NVC597_SET_CONSTANT_BUFFER_SELECTOR_A, 0, 64, 0, 0x20300)
+        words += macro("BIND_CBUF_DESC", 0x20, 0, 0x20400)
+        words += immediate(m.NVC597_BIND_GROUP_CONSTANT_BUFFER[0], 0, 1)
+        words += macro("DRAW_INDIRECT", 0, 0x10100, 3, 16)
+        words += macro("DRAW_INDEXED_INDIRECT", 0, 0x10100, 2, 20)
+        desc = (4 << 45) | (0x20500 >> 4)
+        report = self.decode(capture([[words]], descriptors=[(0x20400, desc, 0, 0)]))
+        job = report["jobs"][0]
+        self.assertEqual(job["counts"]["draw_indirect"], 3)
+        self.assertEqual(job["counts"]["draw_indexed_indirect"], 2)
+        self.assertEqual(job["counts"]["draws_with_gart_vertex_or_index"], 2)
+        self.assertNotIn("draws_with_gart_vertex", job["counts"])
+        self.assertEqual(job["counts"]["draws_with_gart_constant"], 5)
+        self.assertEqual(job["bindless_binds_per_draw"], 0.2)
+        constants = {item["slot"]: item["address"] for item in job["resources"] if item["kind"] == "constant"}
+        self.assertEqual(constants, {2: 0x20500, 0: None})
+
+    def test_indirect_count_reports_a_bound(self):
+        words = macro("DRAW_INDEXED_INDIRECT_COUNT", 0, 0x10100, 0, 0x20100, 10, 20)
+        job = self.decode(capture([[words]]))["jobs"][0]
+        self.assertEqual(job["counts"]["indirect_calls_with_unknown_draw_count"], 1)
+        self.assertEqual(job["counts"]["indirect_count_draw_upper_bound"], 10)
+        self.assertIsNone(job["bindless_binds_per_draw"])
 
     def test_ce_constant_fill_does_not_reuse_old_source_address(self):
         words = packet(m.NVC5B5_OFFSET_IN_UPPER, 4, 0, 0x20000, 0, 0x10000)
