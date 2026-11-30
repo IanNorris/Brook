@@ -17,7 +17,9 @@ let
       hash = "sha256-VnhJ5bej3/GTHcU8+AkyR7f3J0KKDuoc94SFxo4grhk=";
     };
   });
-  flatpak = pkgs.flatpak.override { inherit bubblewrap; withMalcontent = false; };
+  flatpak = (pkgs.flatpak.override { inherit bubblewrap; withMalcontent = false; }).overrideAttrs (old: {
+    patches = (old.patches or []) ++ [ ./flatpak-proxy-fat-root.patch ];
+  });
   typelibPath = pkgs.lib.makeSearchPath "lib/girepository-1.0" [ flatpak pkgs.ostree pkgs.glib ];
   libraryPath = pkgs.lib.makeLibraryPath [ flatpak pkgs.ostree ];
   # OSTree can unpack large deltas into GLib's temporary directory. Brook's
