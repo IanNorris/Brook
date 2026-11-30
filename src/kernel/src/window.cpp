@@ -13,6 +13,8 @@
 
 #include "window.h"
 #include "nv_layer.h"
+#include "nv_gsp_live.h"
+#include "nv_gpu_telemetry.h"
 #include "keyboard.h"
 #include "../../shared/input_preferences.h"
 #include "idle_inhibit.h"
