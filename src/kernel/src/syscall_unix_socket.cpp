@@ -310,9 +310,8 @@ void UnixShutdownDirection(PipeBuffer* pipe, bool writer)
     else __atomic_store_n(&pipe->unixReadShutdown,true,__ATOMIC_RELEASE);
     // Wake both local and peer operations, including the thread which is
     // cancelling a blocked receive. References remain until actual close.
-    auto* reader=pipe->readerWaiter;pipe->readerWaiter=nullptr;
+    pipe->wakeReadersLocked(WakeProcess);
     auto* waitingWriter=pipe->writerWaiter;pipe->writerWaiter=nullptr;
-    if(reader) WakeProcess(reader);
     if(waitingWriter) WakeProcess(waitingWriter);
     PipeWakeEpollRaw(pipe);
     SpinLockRelease(&pipe->lock);
@@ -427,7 +426,6 @@ int64_t UnixSocketSend(UnixSocketData* socket,bool nonblock,UnixSendSource& sour
         UnixWriteSlot slot;
         int64_t refusal=0;
         bool published=false;
-        Process* reader=nullptr;
         SpinLockAcquire(&pipe->lock);
         if(!pipe->readers || pipe->unixReadShutdown || pipe->unixWriteShutdown) refusal=-EPIPE;
         else if(!length && !record) refusal=1;
@@ -446,7 +444,7 @@ int64_t UnixSocketSend(UnixSocketData* socket,bool nonblock,UnixSendSource& sour
                     // An empty record: rights and credentials only.
                     UnixPublishMetadata(queue,0,descriptors,count,sender,true);
                     rightsPending=false;published=true;
-                    reader=pipe->readerWaiter;pipe->readerWaiter=nullptr;
+                    pipe->wakeReadersLocked(WakeProcess);
                     PipeWakeEpollRaw(pipe);
                 } else UnixQueuePlanWrite(pipe,want<room?want:room,record,slot);
             } else {
@@ -457,7 +455,6 @@ int64_t UnixSocketSend(UnixSocketData* socket,bool nonblock,UnixSendSource& sour
         SpinLockRelease(&pipe->lock);
         if(refusal || published) {
             KMutexUnlock(&pipe->writeGate);
-            if(reader)WakeProcess(reader);
             if(published) {PipePollNotifyEdges(pipe,1|4,1);return 0;}
             if(refusal==1)return 0;
             if(refusal==-90)return -90;
@@ -489,14 +486,13 @@ int64_t UnixSocketSend(UnixSocketData* socket,bool nonblock,UnixSendSource& sour
         if(got) {
             UnixPublishMetadata(queue,got,descriptors,rightsPending?count:0,sender,record);
             rightsPending=false;
-            reader=pipe->readerWaiter;pipe->readerWaiter=nullptr;
+            pipe->wakeReadersLocked(WakeProcess);
             PipeWakeEpollRaw(pipe);
         }
         SpinLockRelease(&pipe->lock);
         KMutexUnlock(&pipe->writeGate);
         if(unused)kfree(unused);
         if(got) {
-            if(reader)WakeProcess(reader);
             PipePollNotifyEdges(pipe,1|4,1);
         }
         done+=got;
@@ -547,6 +543,7 @@ int64_t UnixSocketReadSome(UnixSocketData* socket,bool nonblock,
         memcpy(bytes+at,source,part);return part;
     };
     auto* self=ProcessCurrent();
+    KernelOperationGuard operation(self);
     for(;;) {
         KMutexLock(&pipe->readGate);
         SpinLockAcquire(&pipe->lock);
@@ -587,18 +584,16 @@ int64_t UnixSocketReadSome(UnixSocketData* socket,bool nonblock,
         if(!have) {
             const bool closed=!pipe->writers || pipe->unixReadShutdown || pipe->unixWriteShutdown;
             const bool wait=!closed && !nonblock && !socket->nonblock;
-            if(wait)pipe->readerWaiter=self;
+            PipeReadWaiter waiter{self};
+            if(wait)pipe->addReadWaitLocked(waiter);
             SpinLockRelease(&pipe->lock);
             KMutexUnlock(&pipe->readGate);
             if(closed)return 0;
             if(!wait)return -EAGAIN;
-            self->wakeupTick=ApicTickCount()+10;SchedulerBlock(self);
-            if(HasReadInterruptSignal()) {
-                SpinLockAcquire(&pipe->lock);
-                if(pipe->readerWaiter==self)pipe->readerWaiter=nullptr;
-                SpinLockRelease(&pipe->lock);
-                return -EINTR;
-            }
+            self->wakeupTick=0;
+            SchedulerBlockInterruptible(self);
+            pipe->removeReadWait(waiter);
+            if(ProcessFatalPending(self) || HasReadInterruptSignal())return -EINTR;
             continue;
         }
         const UnixReadCursor cursor=UnixQueueCursor(pipe);

@@ -256,10 +256,92 @@ static void* forker(void* arg)
     return NULL;
 }
 
+enum { BLOCKED_READERS = 4 };
+struct blocked_reader {
+    int fd;
+    atomic_int tid;
+    ssize_t result;
+    int error;
+    char byte;
+};
+
+static void* blocked_read(void* arg)
+{
+    struct blocked_reader* reader=arg;
+    atomic_store(&reader->tid,(int)gettid());
+    reader->result=read(reader->fd,&reader->byte,1);
+    reader->error=errno;
+    return NULL;
+}
+
+static int wait_until_readers_sleep(struct blocked_reader* readers, int count)
+{
+    for(unsigned retry=0;retry<200;++retry) {
+        int asleep=0;
+        for(int i=0;i<count;++i) {
+            char path[80], line[256];
+            int tid=atomic_load(&readers[i].tid);
+            if(!tid)continue;
+            snprintf(path,sizeof(path),"/proc/%d/stat",tid);
+            FILE* fp=fopen(path,"r");
+            if(!fp)continue;
+            char* state=fgets(line,sizeof(line),fp)?strrchr(line,')'):NULL;
+            if(state && state[1]==' ' && state[2]=='S')++asleep;
+            fclose(fp);
+        }
+        if(asleep==count)return 0;
+        usleep(5000);
+    }
+    return -1;
+}
+
+static void interrupt_read(int signal_number) { (void)signal_number; }
+
+static int check_blocking_readers(int use_socket)
+{
+    struct sigaction action={.sa_handler=interrupt_read};
+    sigemptyset(&action.sa_mask);
+    if(sigaction(SIGUSR1,&action,NULL))return 1;
+    for(int phase=0;phase<3;++phase) {
+        struct blocked_reader readers[BLOCKED_READERS]={0};
+        pthread_t threads[BLOCKED_READERS];
+        int fds[2];
+        if(use_socket?socketpair(AF_UNIX,SOCK_STREAM,0,fds):pipe(fds))return 2;
+        const int count=phase==2?1:BLOCKED_READERS;
+        for(int i=0;i<count;++i) {
+            readers[i].fd=fds[0];
+            if(pthread_create(&threads[i],NULL,blocked_read,&readers[i]))return 3;
+        }
+        if(wait_until_readers_sleep(readers,count))return 4;
+        if(phase==0) {
+            if(write(fds[1],"xxxx",BLOCKED_READERS)!=BLOCKED_READERS)return 5;
+        } else if(phase==1) {
+            if(use_socket?shutdown(fds[1],SHUT_WR):close(fds[1]))return 6;
+        } else if(pthread_kill(threads[0],SIGUSR1))return 7;
+        for(int i=0;i<count;++i) {
+            if(pthread_join(threads[i],NULL))return 8;
+            if(phase==0 && (readers[i].result!=1 || readers[i].byte!='x'))return 9;
+            if(phase==1 && readers[i].result!=0)return 10;
+            if(phase==2 && (readers[i].result!=-1 || readers[i].error!=EINTR))return 11;
+        }
+        if(phase!=1 || use_socket)close(fds[1]);
+        close(fds[0]);
+    }
+    return 0;
+}
+
 int main(int argc, char** argv)
 {
     int seconds = argc > 1 ? atoi(argv[1]) : 60;
     signal(SIGPIPE, SIG_IGN);
+    for(int socket=0;socket<=1;++socket) {
+        int error=check_blocking_readers(socket);
+        if(error) {
+            printf("PIPE_POLL_STRESS_FAIL blocking readers socket=%d check=%d errno=%d\n",socket,error,errno);
+            fflush(stdout);
+            return 1;
+        }
+    }
     for (int i = 0; i < POOL; ++i) atomic_init(&pool[i], -1);
     const char* dir = access("/tmp", W_OK) == 0 ? "/tmp" : ".";
     snprintf(fifo_path, sizeof(fifo_path), "%s/pps-fifo-%d", dir, (int)getpid());
@@ -296,7 +378,7 @@ int main(int argc, char** argv)
     atomic_store(&stop, 1);
     for (int i = 0; i < n; ++i) pthread_join(threads[i], NULL);
     unlink(fifo_path); unlink(socket_path);
-    printf("PIPE_POLL_STRESS_OK poll=%ld create=%ld emfile=%ld send=%ld recv=%ld trunc=%ld fork=%ld close=%ld\n",
+    printf("PIPE_POLL_STRESS_OK readers=pipe,unix/data,eof,eintr poll=%ld create=%ld emfile=%ld send=%ld recv=%ld trunc=%ld fork=%ld close=%ld\n",
            counters[0], counters[1], counters[2], counters[3], counters[4], counters[5], counters[6], counters[7]);
     fflush(stdout);
     return 0;

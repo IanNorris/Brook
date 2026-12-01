@@ -42,8 +42,7 @@
             {
                 // Wake blocked reader
                 SpinLockAcquire(&pipe->lock);
-                Process* reader=pipe->readerWaiter;pipe->readerWaiter=nullptr;
-                if(reader)WakeProcess(reader);
+                pipe->wakeReadersLocked(WakeProcess);
                 SpinLockRelease(&pipe->lock);
                 PipeWakeEpoll(pipe, 1);
                 if(packet && written<count)continue;
@@ -67,8 +66,7 @@
             {
                 written += chunk;
                 SpinLockAcquire(&pipe->lock);
-                Process* reader=pipe->readerWaiter;pipe->readerWaiter=nullptr;
-                if(reader)WakeProcess(reader);
+                pipe->wakeReadersLocked(WakeProcess);
                 SpinLockRelease(&pipe->lock);
                 PipeWakeEpoll(pipe, 1);
                 if(packet && written<count)continue;

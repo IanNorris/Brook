@@ -5,6 +5,7 @@
 #include "process.h"
 #include "shell.h"
 #include "scheduler.h"
+#include "syscall_internal.h"
 #include "compositor.h"
 #include "window.h"
 #include "font_atlas.h"
@@ -1258,13 +1259,9 @@ void TerminalWriteInput(int termIdx, const char* data, uint32_t len)
     }
 
     // Wake whoever is blocked reading the stdin pipe (may be bash, vi, etc.)
-    Process* reader = pipe->readerWaiter;
-    if (reader && reader->state == ProcessState::Blocked)
-    {
-        pipe->readerWaiter = nullptr;
-        reader->pendingWakeup = 1;
-        SchedulerUnblock(reader);
-    }
+    SpinLockAcquire(&pipe->lock);
+    if (!pipe->empty()) pipe->wakeReadersLocked(WakeProcess);
+    SpinLockRelease(&pipe->lock);
 }
 
 Terminal* TerminalGet(int idx)

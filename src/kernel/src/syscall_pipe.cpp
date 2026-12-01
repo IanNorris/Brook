@@ -24,10 +24,11 @@ void PipeReleaseEnd(PipeBuffer* pipe, bool writer)
     SpinLockAcquire(&pipe->lock);
     const bool lastEnd = __atomic_fetch_sub(writer ? &pipe->writers : &pipe->readers,
                                             1, __ATOMIC_RELEASE) == 1;
-    Process* waiter = writer ? pipe->readerWaiter : pipe->writerWaiter;
-    if (writer) pipe->readerWaiter = nullptr;
-    else pipe->writerWaiter = nullptr;
-    if (waiter) WakeProcess(waiter);
+    if (writer) pipe->wakeReadersLocked(WakeProcess);
+    else if (auto* waiter = pipe->writerWaiter) {
+        pipe->writerWaiter = nullptr;
+        WakeProcess(waiter);
+    }
     PipeWakeEpollRaw(pipe);
     bool destroy = __atomic_load_n(&pipe->readers, __ATOMIC_ACQUIRE) == 0 &&
                    __atomic_load_n(&pipe->writers, __ATOMIC_ACQUIRE) == 0;
