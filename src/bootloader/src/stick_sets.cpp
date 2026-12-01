@@ -1,12 +1,12 @@
 // Boot-stick file sets (STICK_SETS=1): root set, PREV/ set and a one-shot
-// trial marker. See src/shared/update/stick_set.h for the record format.
+// trial marker. See src/shared/update/stick_slots.h for the record format.
 #include "stick_sets.h"
 #include "fs.h"
 #include "memory.h"
 #include "boot_payload.h"
 #include "console.h"
 #include "recovery_device_path.h"
-#include "../../shared/update/stick_set.h"
+#include "../../shared/update/stick_slots.h"
 #include "../../shared/update/executable.h"
 #include "../../shared/update/feature_flag_boot.h"
 #include "../../shared/update/feature_flag_journal_io.h"
@@ -33,7 +33,7 @@ static uint32_t DevicePathBytes(const EFI_DEVICE_PATH_PROTOCOL* raw) {
     return 0;
 }
 
-static void FillVolume(EFI_HANDLE image, EFI_BOOT_SERVICES* bs, BootStick& out) {
+void FillStickVolume(EFI_HANDLE image, EFI_BOOT_SERVICES* bs, BootStick& out) {
     EFI_GUID loadedGuid = EFI_LOADED_IMAGE_PROTOCOL_GUID, pathGuid = EFI_DEVICE_PATH_PROTOCOL_GUID;
     EFI_LOADED_IMAGE_PROTOCOL* loaded = nullptr;
     if (EFI_ERROR(bs->HandleProtocol(image, &loadedGuid, reinterpret_cast<void**>(&loaded))) ||
@@ -129,16 +129,21 @@ static bool KeptTrial(EFI_HANDLE image, EFI_BOOT_SERVICES* bs) {
     return DeleteKeepMarker(image, bs) && match;
 }
 
-static bool LoadSet(EFI_HANDLE image, EFI_BOOT_SERVICES* bs, bool prev, uint8_t*& kernel, UINTN& kb,
-                    uint8_t*& initrd, UINTN& ib, BootStick& out) {
+static bool LoadSet(EFI_HANDLE image, EFI_BOOT_SERVICES* bs, unsigned slot, uint8_t*& kernel, UINTN& kb,
+                    uint8_t*& initrd, UINTN& ib, BootStick& out, const uint8_t* expected = nullptr) {
     kernel = initrd = nullptr; kb = ib = 0;
+    static const char16_t* const records[] = {u"SET.BIN", u"PREV\\SET.BIN", u"PREV2\\SET.BIN"};
+    static const char16_t* const kernels[] = {u"KERNEL\\BROOK.ELF", u"PREV\\BROOK.ELF", u"PREV2\\BROOK.ELF"};
+    static const char16_t* const initrds[] = {u"INITRD.IMG", u"PREV\\INITRD.IMG", u"PREV2\\INITRD.IMG"};
+    const auto index = slot - 1;
     UINTN rn = 0;
-    uint8_t* record = ReadFile(image, bs, prev ? u"PREV\\SET.BIN" : u"SET.BIN", &rn, BROOK_STICK_SET_BYTES);
+    uint8_t* record = ReadFile(image, bs, records[index], &rn, BROOK_STICK_SET_BYTES);
     if (!record) return false;
-    bool ok = rn == BROOK_STICK_SET_BYTES && BrookStickSetValid(record);
+    bool ok = rn == BROOK_STICK_SET_BYTES && BrookStickSetValid(record) &&
+        (!expected || BrookStickSlotBound(expected, record));
     if (ok) {
-        kernel = ReadFile(image, bs, prev ? u"PREV\\BROOK.ELF" : u"KERNEL\\BROOK.ELF", &kb, BROOK_STICK_SET_KERNEL_MAX);
-        initrd = kernel ? ReadFile(image, bs, prev ? u"PREV\\INITRD.IMG" : u"INITRD.IMG", &ib,
+        kernel = ReadFile(image, bs, kernels[index], &kb, BROOK_STICK_SET_KERNEL_MAX);
+        initrd = kernel ? ReadFile(image, bs, initrds[index], &ib,
                                    BROOK_STICK_SET_INITRD_MAX) : nullptr;
         ok = kernel && initrd && BrookStickSetMatches(record, kernel, kb, initrd, ib) &&
              ExpandBootPayload(bs, kernel, kb, BootPayloadKind::Kernel, BROOK_STICK_SET_KERNEL_MAX) &&
@@ -160,10 +165,70 @@ static bool LoadSet(EFI_HANDLE image, EFI_BOOT_SERVICES* bs, bool prev, uint8_t*
     return ok;
 }
 
+static const uint8_t* ReadSlots(EFI_HANDLE image, EFI_BOOT_SERVICES* bs,
+                                uint8_t (&records)[2][BROOK_STICK_SLOTS_BYTES], bool& managed) {
+    managed = false;
+    for (unsigned i = 0; i < 2; ++i) {
+        UINTN bytes = 0;
+        FileReadState state{};
+        auto* data = ReadFile(image, bs, i ? u"SLOT1.BIN" : u"SLOT0.BIN", &bytes,
+                              BROOK_STICK_SLOTS_BYTES, 0, &state);
+        managed |= state != FileReadState::Missing;
+        if (data) {
+            if (bytes == BROOK_STICK_SLOTS_BYTES)
+                for (unsigned j = 0; j < bytes; ++j) records[i][j] = data[j];
+            FreePages(bs, reinterpret_cast<EFI_PHYSICAL_ADDRESS>(data), bytes);
+        }
+    }
+    const int index = BrookStickSlotsNewest(records[0], records[1]);
+    return index < 0 ? nullptr : records[index];
+}
+
+static bool LoadManaged(EFI_HANDLE image, EFI_BOOT_SERVICES* bs, const uint8_t* slots,
+                        uint8_t*& kernel, UINTN& kb, uint8_t*& initrd, UINTN& ib, BootStick& out) {
+    // The authenticated update receiver checks this capability in incoming EFI.
+    ConsolePrintLine(u"BROOK-STICK-SLOTS-1");
+    if (!slots) return false;
+    const auto* pending = slots + 120;
+    if (BrookStickDigestPresent(pending)) {
+        const bool fresh = Exists(image, bs, u"TRIAL.BIN");
+        const bool run = Exists(image, bs, u"TRIAL.RUN");
+        const bool marked = fresh && !run && DeleteKeepMarker(image, bs) &&
+            RenameRootFile(image, bs, u"TRIAL.BIN", u"TRIAL.RUN");
+        if (marked || (!fresh && run && KeptTrial(image, bs))) {
+            out.trial = BROOK_STICK_TRIAL_STARTED;
+            if (LoadSet(image, bs, BROOK_STICK_ROOT, kernel, kb, initrd, ib, out, pending)) {
+                out.set = BROOK_STICK_ROOT;
+                ConsolePrintLine(u"Brook stick: trial boot of the new set (one attempt)");
+                return true;
+            }
+        }
+        out.trial = BROOK_STICK_TRIAL_UNCONFIRMED;
+    }
+    for (unsigned i = 0; i < BROOK_STICK_SLOTS_COUNT && slots[16 + i]; ++i) {
+        const unsigned slot = slots[16 + i];
+        if (!LoadSet(image, bs, slot, kernel, kb, initrd, ib, out, BrookStickSlotExpected(slots, slot))) continue;
+        out.set = slot;
+        ConsolePrintLine(slot == BROOK_STICK_ROOT ? u"Brook stick: root set verified" :
+            slot == BROOK_STICK_PREV ? u"Brook stick: confirmed set PREV verified" :
+                                     u"Brook stick: confirmed set PREV2 verified");
+        return true;
+    }
+    return false;
+}
+
 bool LoadStickSet(EFI_HANDLE image, EFI_BOOT_SERVICES* bs, uint8_t*& kernel, UINTN& kb,
-                  uint8_t*& initrd, UINTN& ib, BootStick& out) {
+                  uint8_t*& initrd, UINTN& ib, BootStick& out, bool& managed) {
     out = {};
-    FillVolume(image, bs, out);
+    FillStickVolume(image, bs, out);
+    uint8_t records[2][BROOK_STICK_SLOTS_BYTES]{};
+    const auto* slots = ReadSlots(image, bs, records, managed);
+    if (managed) {
+        ConsoleSetQuiet(false);
+        if (!LoadManaged(image, bs, slots, kernel, kb, initrd, ib, out)) return false;
+        out.set |= BROOK_STICK_MANAGED;
+        return true;
+    }
     const bool pending = Exists(image, bs, u"TRIAL.BIN");
     const bool run = Exists(image, bs, u"TRIAL.RUN");
     int first = BrookStickFirstSet(pending, run);
@@ -183,7 +248,7 @@ bool LoadStickSet(EFI_HANDLE image, EFI_BOOT_SERVICES* bs, uint8_t*& kernel, UIN
     }
     for (int attempt = 0; attempt < 2; ++attempt) {
         const bool prev = (attempt == 0) == (first == BROOK_STICK_PREV);
-        if (LoadSet(image, bs, prev, kernel, kb, initrd, ib, out)) {
+        if (LoadSet(image, bs, prev ? BROOK_STICK_PREV : BROOK_STICK_ROOT, kernel, kb, initrd, ib, out)) {
             out.set = prev ? BROOK_STICK_PREV : BROOK_STICK_ROOT;
             ConsoleSetQuiet(false);
             if (prev) ConsolePrintLine(out.trial == BROOK_STICK_TRIAL_UNCONFIRMED

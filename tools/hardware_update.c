@@ -1,6 +1,6 @@
-/* Opt-in RAM maintenance uploader. Fixed preprovisioned files only; no shell,
- * arbitrary paths, creation, truncation, bootloader writes or automatic reset.
- * Bulk bytes use a separate socket, never the line debug-command parser. */
+/* Opt-in maintenance uploader. Writes only to fixed legacy files or to
+ * managed Dell catalog paths under the guarded ESP. No bootloader writes or
+ * automatic reset. Bulk bytes use a separate authenticated connection. */
 #define _GNU_SOURCE
 #include <arpa/inet.h>
 #include <errno.h>
@@ -12,6 +12,7 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #ifdef BROOK_UPDATE_SYSTEM
 #include <sys/statfs.h>
 #include <sys/ioctl.h>
@@ -21,12 +22,16 @@
 #include "../src/shared/update/payload.h"
 #include "../src/shared/update/executable.h"
 #include "../src/shared/update/boot_compression_magic.h"
+#include "../src/shared/update/dell_slot_route.h"
 #ifdef BROOK_BRIDGE_V3
 #include "bridge_v3_posix.h"
 static BridgeV3Posix transport;
 static uint64_t data_deadline;
 #endif
-static const char* names[6]={"A/KERNEL.ELF","A/INITRD.IMG","B/KERNEL.ELF","B/INITRD.IMG","SELECT0.BIN","SELECT1.BIN"};
+enum { SelectFile=6, RouteFile=9 };
+static const char* names[]={"A/KERNEL.ELF","A/INITRD.IMG","B/KERNEL.ELF","B/INITRD.IMG",
+    "C/KERNEL.ELF","C/INITRD.IMG","SELECT0.BIN","SELECT1.BIN","SELECT2.BIN","ROUTE0.BIN","ROUTE1.BIN"};
+static unsigned selector_count=2;
 static int directory=-1;
 #ifdef BROOK_UPDATE_SYSTEM
 static int system_esp=-1;
@@ -35,7 +40,7 @@ static unsigned mutated;
 static int open_existing(unsigned index) {
     int fd=openat(directory,names[index],O_RDWR|O_CLOEXEC|O_NOFOLLOW);
     if(fd<0)return -1;
-    struct stat st;uint64_t want=index>=4?128:(index%2?BROOK_UPDATE_INITRD_MAX:BROOK_UPDATE_KERNEL_MAX);
+    struct stat st;uint64_t want=index>=SelectFile?128:(index%2?BROOK_UPDATE_INITRD_MAX:BROOK_UPDATE_KERNEL_MAX);
     if(fstat(fd,&st)||!S_ISREG(st.st_mode)||st.st_nlink!=1||(uint64_t)st.st_size!=want){close(fd);errno=EINVAL;return -1;}
     return fd;
 }
@@ -82,17 +87,16 @@ static int pair_valid(const uint8_t* record,int verified_running) {
     if(hash_file(slot*2+1,(size_t)BrookUpdateGet64(record+32),h,&initrd_compressed))return -1;
     return (verified_running || !initrd_compressed) && BrookUpdateEqual(h,record+72,32);
 }
-static int read_records(uint8_t record[2][128]) {
-    for(unsigned i=0;i<2;i++) {
-        int fd=open_existing(4+i);if(fd<0)return -1;
+static int read_records(uint8_t record[3][128]) {
+    for(unsigned i=0;i<selector_count;i++) {
+        int fd=open_existing(SelectFile+i);if(fd<0)return -1;
         int result=file_read(fd,record[i],128);if(close(fd))result=-1;if(result)return -1;
     }
     return 0;
 }
-static int selectors_unchanged(const uint8_t before[2][128]) {
-    uint8_t now[2][128];
-    return !read_records(now) && BrookUpdateEqual(before[0],now[0],sizeof(now[0])) &&
-        BrookUpdateEqual(before[1],now[1],sizeof(now[1]));
+static int selectors_unchanged(const uint8_t before[3][128]) {
+    uint8_t now[3][128];
+    return !read_records(now) && BrookUpdateEqual((const uint8_t*)before,(const uint8_t*)now,selector_count*sizeof(now[0]));
 }
 
 #if defined(BROOK_UPDATE_SYSTEM) || defined(BROOK_UPDATE_TEST)
@@ -126,7 +130,7 @@ static int journal_absent(void) {
 
 // 0: verified live A/B selector, 1: a proven non-slot or legacy boot, -1:
 // missing/stale data on a tracked installation. Never guess a victim there.
-static int running_selector(const uint8_t records[2][128],int* active) {
+static int running_selector(const uint8_t records[3][128],int* active) {
 #if defined(BROOK_UPDATE_SYSTEM) || defined(BROOK_UPDATE_TEST)
     struct BrookSystemEspBootSlot boot;
     if(load_boot_slot(&boot))return errno==ENOTTY && journal_absent()?1:-1;
@@ -137,8 +141,8 @@ static int running_selector(const uint8_t records[2][128],int* active) {
         if(boot.generation || boot.slot || !digest_is_zero)return -1;
         return boot.mode==BROOK_ESP_BOOT_SLOT_RECOVERY || journal_absent()?1:-1;
     }
-    if(boot.mode!=BROOK_ESP_BOOT_SLOT_VERIFIED || !boot.generation || boot.slot>1 || digest_is_zero)return -1;
-    for(unsigned i=0;i<2;++i) {
+    if(boot.mode!=BROOK_ESP_BOOT_SLOT_VERIFIED || !boot.generation || boot.slot>=selector_count || digest_is_zero)return -1;
+    for(unsigned i=0;i<selector_count;++i) {
         const uint8_t* record=records[i];
         if(!BrookUpdateRecordValid(record) || BrookUpdateGet64(record+8)!=boot.generation ||
            BrookUpdateGet32(record+16)!=boot.slot)continue;
@@ -163,7 +167,7 @@ static int write_file(unsigned index,const uint8_t* bytes,size_t length) {
     int result=0;mutated=1;
 #ifdef BROOK_UPDATE_TEST
     const char* failure=getenv("BROOK_UPDATE_TEST_FAILURE");
-    if(index>=4 && failure && !strcmp(failure,"selector-short")){
+    if(index>=SelectFile && failure && !strcmp(failure,"selector-short")){
         if(write(fd,bytes,32)==32)(void)fsync(fd);
         close(fd);return -1;
     }
@@ -176,11 +180,192 @@ static int write_file(unsigned index,const uint8_t* bytes,size_t length) {
     }
     if(!result&&fsync(fd))result=-1;
 #ifdef BROOK_UPDATE_TEST
-    if(index>=4 && failure && !strcmp(failure,"selector-fsync"))result=-1;
+    if(index>=SelectFile && failure && !strcmp(failure,"selector-fsync"))result=-1;
 #endif
     if(close(fd))result=-1;
     return result;
 }
+#if defined(BROOK_UPDATE_SYSTEM) || defined(BROOK_UPDATE_TEST)
+struct ThirdSlots {
+    uint8_t route[2][128];
+    unsigned order[3], count, preferred;
+    int newestRoute, active, pinned;
+    uint8_t confirmed[3];
+};
+
+static int read_named(unsigned index,uint8_t record[128]) {
+    int fd=open_existing(index);if(fd<0)return -1;
+    const int status=file_read(fd,record,128);
+    return close(fd)?-1:status;
+}
+static int read_route(uint8_t route[2][128]) {
+    return read_named(RouteFile,route[0]) || read_named(RouteFile+1,route[1]);
+}
+
+static int read_health(const char* name,uint8_t health[1024]) {
+#ifdef BROOK_UPDATE_TEST
+    int recovery=directory;
+#else
+    int recovery=openat(system_esp,"RECOVERY",O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);
+    if(recovery<0)return -1;
+    if(ioctl(recovery,BROOK_IOCTL_VERIFY_SYSTEM_ESP_MEMBER,0)) {close(recovery);return -1;}
+#endif
+    int fd=openat(recovery,name,O_RDONLY|O_CLOEXEC|O_NOFOLLOW);
+#ifndef BROOK_UPDATE_TEST
+    close(recovery);
+#endif
+    if(fd<0)return -1;
+    struct stat st;
+    const int status=fstat(fd,&st)||!S_ISREG(st.st_mode)||st.st_size!=1024||file_read(fd,health,1024);
+    return close(fd)||status?-1:0;
+}
+
+/* Decode only the parts used here. The kernel validates this exact A/B or
+ * C journal against the boot-admitted disk before control can write. */
+static const uint8_t* recent_health(const uint8_t raw[1024],const uint8_t* disk) {
+    const uint8_t* best=NULL;
+    for(unsigned i=0;i<2;++i) {
+        const uint8_t* p=raw+i*512;
+        if(memcmp(p,"BRKSLT01",8)||!BrookUpdateGet64(p+8)||
+           BrookUpdateGet32(p+508)!=BrookUpdateCrc(p,508))continue;
+        if(disk&&!BrookUpdateEqual(disk,p+16,32))return NULL;
+        if(best&&BrookUpdateGet64(p+8)==BrookUpdateGet64(best+8))return NULL;
+        if(!best||BrookUpdateGet64(p+8)>BrookUpdateGet64(best+8))best=p;
+    }
+    return best;
+}
+
+static int third_slots(const uint8_t records[3][128],struct ThirdSlots* slots) {
+    memset(slots,0,sizeof(*slots));
+    slots->pinned=-1;slots->active=-1;
+    const int count=BrookUpdateOrder(records,3,slots->order);
+    if(count<=0||read_route(slots->route))return -1;
+    slots->count=(unsigned)count;
+    slots->newestRoute=BrookDellRouteNewest(slots->route[0],slots->route[1]);
+    if(slots->newestRoute==-2)return -1;
+    const uint8_t* route=slots->newestRoute>=0?slots->route[slots->newestRoute]:NULL;
+    slots->preferred=(unsigned)BrookDellRoutePreference(records,slots->order,slots->count,route);
+    if(route && BrookDellHasDigest(route+56)) {
+        slots->pinned=BrookDellRouteIndex(records,slots->order,slots->count,route+56);
+        if(slots->pinned<0)return -1;
+    }
+    if(running_selector(records,&slots->active)!=0)return -1;
+    uint8_t h_ab[1024],h_c[1024];
+    if(read_health("BOOTSTAT.BIN",h_ab)||read_health("BOOTST3.BIN",h_c))return -1;
+    const uint8_t* a=recent_health(h_ab,NULL);
+    const uint8_t* c=recent_health(h_c,a?a+16:NULL);
+    if(!a)return -1;
+#ifndef BROOK_UPDATE_TEST
+    if(ioctl(system_esp,BROOK_IOCTL_CHECK_SYSTEM_ESP_GUARD_IDENTITY,a+16)!=BROOK_ESP_GUARD_PINNED_SLOT_HEALTH)
+        return -1;
+#endif
+    if(!c)for(unsigned i=0;i<sizeof(h_c);++i)if(h_c[i])return -1;
+    for(unsigned i=0;i<slots->count;++i) {
+        const uint8_t* record=records[slots->order[i]];
+        const unsigned slot=BrookUpdateGet32(record+16);
+        const uint8_t* p=slot==2?c:a;
+        if(!p)continue;
+        p+=48+(slot==2?0:slot)*48;
+        uint8_t digest[32];BrookUpdateHash(record,128,digest);
+        slots->confirmed[slot]=BrookUpdateGet64(p)==BrookUpdateGet64(record+8) &&
+            BrookUpdateEqual(p+8,digest,32) && !BrookUpdateGet32(p+40) && !BrookUpdateGet32(p+44);
+    }
+    return 0;
+}
+
+static int routes_unchanged(const struct ThirdSlots* slots) {
+    uint8_t route[2][128];
+    return !read_route(route) && BrookUpdateEqual((const uint8_t*)slots->route,(const uint8_t*)route,sizeof(route));
+}
+
+static int third_victim(const uint8_t records[3][128],const struct ThirdSlots* slots,
+                        unsigned* victim,unsigned* selector) {
+    const unsigned active=BrookUpdateGet32(records[slots->active]+16);
+    if(!slots->confirmed[active])return -1;
+    const unsigned pin=slots->pinned<0?3:BrookUpdateGet32(records[slots->order[slots->pinned]]+16);
+    unsigned alive=0,selected=3;
+    for(unsigned i=0;i<slots->count;++i)alive|=1u<<BrookUpdateGet32(records[slots->order[i]]+16);
+    for(unsigned i=0;i<3;++i)if(!(alive&(1u<<i))) {selected=i;break;}
+    if(selected==3) {
+        // Preserve the running and pinned pairs. Evict an unconfirmed
+        // candidate before considering the least-recent confirmed pair.
+        for(unsigned i=slots->count;i>0;--i) {
+            const unsigned slot=BrookUpdateGet32(records[slots->order[i-1]]+16);
+            if(slot==active||slot==pin)continue;
+            if(selected==3)selected=slot;
+            if(!slots->confirmed[slot]) {selected=slot;break;}
+        }
+    }
+    if(selected==3)return -1;
+    for(unsigned i=0;i<3;++i) {
+        int keep=0;
+        for(unsigned j=0;j<slots->count;++j)
+            if(slots->order[j]==i&&BrookUpdateGet32(records[i]+16)!=selected)keep=1;
+        if(!keep&&(int)i!=slots->active){*victim=selected;*selector=i;return 0;}
+    }
+    return -1;
+}
+
+static int third_control(const char* action,const char* name) {
+    uint8_t records[3][128];
+    struct ThirdSlots slots;
+    if(selector_count!=3||read_records(records)||third_slots(records,&slots))return 31;
+    if(!strcmp(action,"list")) {
+        struct statvfs space;
+        if(fstatvfs(directory,&space)||!space.f_frsize||space.f_bavail>UINT64_MAX/space.f_frsize)return 32;
+        printf("{\"free_bytes\":%" PRIu64 ",\"slots\":[",(uint64_t)space.f_bavail*space.f_frsize);
+        for(unsigned i=0;i<3;++i) {
+            int rank=-1;
+            for(unsigned j=0;j<slots.count;++j)
+                if(BrookUpdateGet32(records[slots.order[j]]+16)==i)rank=(int)j;
+            printf("%s{\"slot\":\"%c\",\"generation\":%" PRIu64 ",\"confirmed\":%s,\"running\":%s,"
+                   "\"preferred\":%s,\"pinned\":%s}",i?",":"",(int)('A'+i),
+                   rank<0?0:BrookUpdateGet64(records[slots.order[rank]]+8),
+                   slots.confirmed[i]?"true":"false",BrookUpdateGet32(records[slots.active]+16)==i?"true":"false",
+                   rank==(int)slots.preferred?"true":"false",rank>=0&&rank==slots.pinned?"true":"false");
+        }
+        puts("]}");return 0;
+    }
+
+    const int pin=!strcmp(action,"pin");
+    const int unpin=!strcmp(action,"unpin");
+    const int rollback=!strcmp(action,"rollback");
+    if(!pin&&!unpin&&!rollback&&strcmp(action,"promote"))return 2;
+    int rank=-1;
+    if(!unpin) {
+        if(!rollback&&(!name||name[0]<'A'||name[0]>'C'||name[1]))return 2;
+        for(unsigned i=0;i<slots.count;++i) {
+            const unsigned slot=BrookUpdateGet32(records[slots.order[i]]+16);
+            if(!slots.confirmed[slot]||(!rollback&&slot!=(unsigned)(name[0]-'A')))continue;
+            const int valid=pair_valid(records[slots.order[i]],1);
+            if(valid<0)return 33; // Ambiguous I/O failure, not a known bad pair.
+            if(valid) {rank=(int)i;break;}
+        }
+        if(rank<0)return 33;
+    }
+    uint8_t next[128]={0},digest[32]={0};
+    const uint8_t* current=slots.newestRoute<0?NULL:slots.route[slots.newestRoute];
+    if(current)memcpy(next,current,sizeof(next));
+    uint64_t sequence=current?BrookUpdateGet64(current+8):0;
+    if(sequence==UINT64_MAX)return 34;
+    if(rank>=0)BrookUpdateHash(records[slots.order[rank]],128,digest);
+    if(pin||unpin)memcpy(next+56,digest,32);
+    else {
+        BrookUpdatePut64(next+16,BrookUpdateGet64(records[slots.order[0]]+8));
+        memcpy(next+24,digest,32);
+    }
+    memcpy(next,"BRKDLR01",8);BrookUpdatePut64(next+8,sequence+1);
+    BrookUpdatePut32(next+124,BrookUpdateCrc(next,124));
+    const unsigned index=RouteFile+(slots.newestRoute==0);
+    uint8_t readback[128];
+    if(!selectors_unchanged(records)||!routes_unchanged(&slots)||
+       write_file(index,next,128)||read_named(index,readback)||!BrookUpdateEqual(next,readback,128))return 35;
+    const int reboot=!pin&&!unpin&&(int)slots.order[rank]!=slots.active;
+    printf("{\"state\":\"%s\",\"restart_required\":%s}\n",action,reboot?"true":"false");
+    return 0;
+}
+#endif
+
 static int network_bytes(int fd,uint8_t* p,size_t n) {
 #ifdef BROOK_BRIDGE_V3
     return fd == transport.fd ? BridgeV3PosixRead(&transport,p,n,data_deadline) : -1;
@@ -218,6 +403,10 @@ static int hex32(const char* p) {
     for(unsigned i=0;i<32;i++)if(!((p[i]>='0'&&p[i]<='9')||(p[i]>='a'&&p[i]<='f')))return 0;
     return 1;
 }
+#if defined(BROOK_UPDATE_SYSTEM) || defined(BROOK_UPDATE_TEST)
+#include "dell_boot_catalog.h"
+#endif
+
 static int serve(int client,const char* key,const char* boot,const char* transaction) {
     uint8_t header[104];
 #ifdef BROOK_BRIDGE_V3
@@ -234,9 +423,24 @@ static int serve(int client,const char* key,const char* boot,const char* transac
 #ifdef BROOK_BRIDGE_V3
     if(transport.operation!=(promote?2:1))return 10;
 #endif
-    uint8_t records[2][128];if(read_records(records))return 11;
-    int newest=BrookUpdateNewest(records[0],records[1]);if(newest<0)return 12;
+#if defined(BROOK_UPDATE_SYSTEM) || defined(BROOK_UPDATE_TEST)
+    if(dell_catalog_root>=0 && dell_catalog.index>=0)
+        return promote ? 31 : catalog_serve(client,transaction);
+#endif
+    uint8_t records[3][128]={{0}};if(read_records(records))return 11;
+    int newest=BrookUpdateNewest(records[0],records[1]);if(newest<0&&selector_count==2)return 12;
+    unsigned slot=0,selector=0;
+#if defined(BROOK_UPDATE_SYSTEM) || defined(BROOK_UPDATE_TEST)
+    struct ThirdSlots online;
+    if(selector_count==3) {
+        if(promote || third_slots(records,&online) || third_victim(records,&online,&slot,&selector))return 31;
+        newest=(int)online.order[0];
+    }
+#endif
     int active=-1;
+    if(selector_count==2)
+        for(unsigned i=0;i<2;++i)
+            if(BrookUpdateRecordValid(records[i])&&BrookUpdateGet32(records[i]+16)>1)return 12;
     const int running=running_selector(records,&active);
     if(running<0)return 29;
     if(running) {
@@ -267,7 +471,7 @@ static int serve(int client,const char* key,const char* boot,const char* transac
         if(reply(client,"{\"state\":\"staged\",\"storage_modified\":false}\n"))return 21;
         if(!authorize_activation(client))return 22;
         if(!selectors_unchanged(records))return 30;
-        if(write_file(4+(unsigned)newest,expected,sizeof(expected)))return 25;
+        if(write_file(SelectFile+(unsigned)newest,expected,sizeof(expected)))return 25;
         if(read_records(records)||!BrookUpdateEqual(records[newest],expected,sizeof(expected))||pair_valid(expected,0)!=1)return 26;
         printf("HWUPDATE_PROMOTED generation=%" PRIu64 " slot=%u transaction=%s reboot_required=1\n",
                generation,BrookUpdateGet32(expected+16),transaction);fflush(stdout);
@@ -275,7 +479,10 @@ static int serve(int client,const char* key,const char* boot,const char* transac
                  generation,BrookUpdateGet32(expected+16));
         (void)reply(client,plan);return 0;
     }
-    unsigned slot=1-BrookUpdateGet32(records[active]+16),selector=1-(unsigned)active;
+    if(selector_count==2) {
+        slot=1-BrookUpdateGet32(records[active]+16);
+        selector=1-(unsigned)active;
+    }
     char plan[160];snprintf(plan,sizeof(plan),"{\"state\":\"ready\",\"generation\":%" PRIu64 ",\"slot\":%u,\"selector\":%u}\n",generation,slot,selector);
     if(reply(client,plan))return 15;
     uint8_t incoming[128];
@@ -293,10 +500,13 @@ static int serve(int client,const char* key,const char* boot,const char* transac
     if(reply(client,"{\"state\":\"staged\",\"storage_modified\":false}\n")){result=21;goto done;}
     if(!authorize_activation(client)){result=22;goto done;}
     if(!selectors_unchanged(records)){result=30;goto done;}
+#if defined(BROOK_UPDATE_SYSTEM) || defined(BROOK_UPDATE_TEST)
+    if(selector_count==3&&!routes_unchanged(&online)){result=30;goto done;}
+#endif
     // Only the inactive pair is modified, and selection is published last.
     if(write_file(slot*2,kernel,kb)||write_file(slot*2+1,initrd,ib)){result=23;goto done;}
     if(pair_valid(incoming,0)!=1){result=24;goto done;}
-    if(write_file(4+selector,incoming,128)){result=25;goto done;}
+    if(write_file(SelectFile+selector,incoming,128)){result=25;goto done;}
     // Reopen O_RDWR obtains a new FIL and bypasses FAT's whole-file RO cache.
     // Firmware independently rehashes both files before the next kernel load.
     if(read_records(records)||!BrookUpdateEqual(records[selector],incoming,128)){result=26;goto done;}
@@ -310,16 +520,29 @@ done:
 int main(int argc,char** argv) {
 #if defined(BROOK_UPDATE_SYSTEM)
     if(argc==2 && !strcmp(argv[1],"--caps")) {
-        return puts("HWUPDATE_CAPS slot_aware=1") < 0 ? 3 : 0;
+        return puts("HWUPDATE_CAPS slot_aware=1 three_slots=1 boot_catalog=1") < 0 ? 3 : 0;
     }
+#endif
+    int control=0, require_third=0;
+#if defined(BROOK_UPDATE_SYSTEM) || defined(BROOK_UPDATE_TEST)
+    control=(argc==3||argc==4)&&!strcmp(argv[1],"--slots");
+    const int catalog_command=(argc>=3&&argc<=5)&&!strcmp(argv[1],"--catalog");
+    const int catalog_upload=argc==8&&!strcmp(argv[3],"--require-catalog");
+    control|=catalog_command;
+    if(catalog_upload &&
+       (!catalog_copy_text(dell_catalog_metadata.name,sizeof(dell_catalog_metadata.name),argv[4],0) ||
+        !catalog_copy_text(dell_catalog_metadata.tag,sizeof(dell_catalog_metadata.tag),argv[5],1) ||
+        !catalog_copy_text(dell_catalog_metadata.commit,sizeof(dell_catalog_metadata.commit),argv[6],1) ||
+        !catalog_decimal(argv[7],&dell_catalog_metadata.buildTime)))return 2;
 #endif
     int arguments=argc==3;
 #if defined(BROOK_UPDATE_SYSTEM) || defined(BROOK_UPDATE_TEST)
     // Host workflows pass this last argument for system updates. An older
     // receiver rejects it before listening, even on an older fallback pair.
-    arguments|=argc==4&&!strcmp(argv[3],"--require-slot-aware");
+    require_third=argc==4&&!strcmp(argv[3],"--require-three-slots");
+    arguments|=catalog_upload||require_third||(argc==4&&!strcmp(argv[3],"--require-slot-aware"));
 #endif
-    if(!arguments||!hex32(argv[1])||!hex32(argv[2])){
+    if(!control&&(!arguments||!hex32(argv[1])||!hex32(argv[2]))){
         fputs("usage: HWUPDATE.ELF BOOT_ID32 TRANSACTION_ID32 [--require-slot-aware]\n",stderr);return 2;
     }
 #if defined(BROOK_UPDATE_SYSTEM) && !defined(BROOK_UPDATE_TEST)
@@ -370,6 +593,54 @@ int main(int argc,char** argv) {
     directory=open(root,O_RDONLY|O_DIRECTORY|O_CLOEXEC|O_NOFOLLOW);
     if(directory<0)goto done;
 #endif
+#if defined(BROOK_UPDATE_SYSTEM) || defined(BROOK_UPDATE_TEST)
+    {
+#ifdef BROOK_UPDATE_TEST
+        const char* fixture_root=getenv("BROOK_UPDATE_TEST_CATALOG_ROOT");
+        dell_catalog_root=fixture_root?
+            open(fixture_root,O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC):directory;
+        if(dell_catalog_root<0)goto done;
+#else
+        dell_catalog_root=system_esp;
+#endif
+        const int catalog_state=BrookBootStoreOpen(dell_catalog_root,BROOK_BOOT_CATALOG_DELL,&dell_catalog);
+        if(catalog_state<0){result=45;goto done;}
+        if(!catalog_state && !catalog_upload && !catalog_command){result=45;goto done;}
+        if(catalog_state && catalog_upload){result=45;goto done;}
+        if(catalog_command && strcmp(argv[2],"migrate")) {
+            result=catalog_control(argc,argv);
+            goto done;
+        }
+        if(!catalog_state && catalog_upload)goto start_listener;
+        struct stat info;
+        if(!fstatat(directory,"SELECT2.BIN",&info,AT_SYMLINK_NOFOLLOW)) {
+            if(!S_ISREG(info.st_mode)||info.st_size!=128)goto done;
+#ifndef BROOK_UPDATE_TEST
+            for(unsigned i=0;i<3;++i) {
+                char leaf[2]={(char)('A'+i),0};
+                const int child=openat(directory,leaf,O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);
+                if(child<0)goto done;
+                const int verified=ioctl(child,BROOK_IOCTL_VERIFY_SYSTEM_ESP_MEMBER,0);
+                if(close(child)||verified)goto done;
+            }
+#endif
+            selector_count=3;
+        } else if(errno!=ENOENT)goto done;
+        if(require_third&&selector_count!=3){result=31;goto done;}
+        if(catalog_command) {
+            result=catalog_control(argc,argv);
+            goto done;
+        }
+        if(control) {
+            const int needsName=!strcmp(argv[2],"pin")||!strcmp(argv[2],"promote");
+            if(needsName!=(argc==4)){result=2;goto done;}
+            result=third_control(argv[2],argc==4?argv[3]:NULL);
+            goto done;
+        }
+    }
+start_listener:
+#endif
+    (void)require_third;
     listener=socket(AF_INET,SOCK_STREAM|SOCK_CLOEXEC,0);if(listener<0)goto done;
     int reuse=1;if(setsockopt(listener,SOL_SOCKET,SO_REUSEADDR,&reuse,sizeof(reuse)))goto done;
     struct sockaddr_in address={.sin_family=AF_INET,.sin_port=htons((uint16_t)port),.sin_addr={.s_addr=htonl(INADDR_ANY)}};
@@ -397,6 +668,12 @@ done:
 #endif
     if(client>=0)close(client);
     if(listener>=0)close(listener);
+#if defined(BROOK_UPDATE_SYSTEM) || defined(BROOK_UPDATE_TEST)
+    if(dell_catalog_root>=0)BrookBootStoreClose(&dell_catalog);
+#ifdef BROOK_UPDATE_TEST
+    if(dell_catalog_root>=0 && dell_catalog_root!=directory)close(dell_catalog_root);
+#endif
+#endif
     if(directory>=0)close(directory);
 #ifdef BROOK_UPDATE_SYSTEM
     if(system_esp>=0)close(system_esp);

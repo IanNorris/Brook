@@ -7,10 +7,10 @@ struct Device;
 bool GuardCheckerStart(Device* device);
 #if defined(BROOK_SSD_AUTO_RECOVERY)
 struct GuardRecoverySlotState {
-    uint64_t sequence, newestGeneration, generations[2];
-    uint32_t starts[2];
-    bool profileRejected[2];
-    uint8_t selectorDigests[2][32];
+    uint64_t sequence, newestGeneration, generations[3];
+    uint32_t starts[3];
+    bool profileRejected[3];
+    uint8_t selectorDigests[3][32];
 };
 // Read-only snapshot of the independently admitted recovery ESP.
 int GuardRecoverySlotStatus(GuardRecoverySlotState& out);
@@ -21,6 +21,7 @@ int GuardedDesktopCheckGuardIdentity(const uint8_t (&digest)[32]);
 #endif
 #if defined(BROOK_SSD_GUARDED_DESKTOP)
 bool GuardedDesktopBridgeEnabled();
+bool GuardedDesktopCatalogConfirmReady();
 void GuardPrepareCheckedSlotShutdown();
 void GuardRecordCheckedSlotShutdown();
 #if defined(BROOK_SSD_AUTO_RECOVERY)

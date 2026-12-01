@@ -47,12 +47,14 @@
 #include "vfs.h"
 #include "vfs_path.h"
 #include "../../shared/update/payload.h"
+#include "../../shared/update/boot_catalog.h"
 #include "../../shared/update/recovery_guard.h"
 
 namespace brook {
 #if defined(BROOK_SSD_GUARDED_DESKTOP)
 namespace {
 bool guardedDesktopBridge=false;
+bool catalogConfirmReady=false;
 uint8_t guardedDesktopIdentityDigest[32]{};
 FatPrivateMount* guardedDesktopMount=nullptr;
 KMutex slotTransition{};
@@ -65,6 +67,10 @@ DesktopSlotStart slotStart{};
 bool checkedSlotShutdown = false;
 }
 bool GuardedDesktopBridgeEnabled() {return __atomic_load_n(&guardedDesktopBridge,__ATOMIC_ACQUIRE);}
+bool GuardedDesktopCatalogConfirmReady() {
+    return __atomic_load_n(&catalogConfirmReady,__ATOMIC_ACQUIRE) &&
+           ShutdownLaunchAllowed() && !KernelPanicActive();
+}
 void GuardPrepareCheckedSlotShutdown()
 {
     KMutexLock(&slotTransition);
@@ -144,11 +150,18 @@ void PublishRecoverySlotStatus(FatPrivateMount* mount,const char* mode) {
 }
 #endif
 #if defined(BROOK_SSD_GUARDED_DESKTOP)
-bool RequestGuardedScriptRestart(const BootGuardSlot& slot, int error) {
+bool RequestGuardedScriptRestart(const BootGuardSlot& slot, int error,
+                                 const BootCatalogHandoff* catalog = nullptr,
+                                 const char* stage = "script") {
     const auto power=ShutdownGetPowerCapabilities();
     const bool restart=power.gracefulQuiescence && power.reset && ShutdownLaunchAllowed();
-    KPrintf("GUARD_SLOT_RESTART requested=%u generation=%lu slot=%u stage=script status=%d\n",
-            restart?1u:0u,slot.generation,slot.slot,error);
+    if (catalog) {
+        KPrintf("GUARD_CATALOG_TRIAL_REJECTED requested=%u id=%lu stage=%s status=%d\n",
+                restart?1u:0u,catalog->id,stage,error);
+    } else {
+        KPrintf("GUARD_SLOT_RESTART requested=%u generation=%lu slot=%u stage=script status=%d\n",
+                restart?1u:0u,slot.generation,slot.slot,error);
+    }
     if(restart)ShutdownDesktopRequest(true);
     return restart;
 }
@@ -353,11 +366,16 @@ void Worker(void* arg) {
         const bool haveShutdownRecord=!handoff && !FatFsPrivateRecoveryPinAcShutdown(mount,prior);
         bool trackSlot=false;
         const auto guardedBootSlot=BootTimingHandoffSlot();
+        BootCatalogHandoff catalog{};
+        const bool catalogBoot = BootTimingHandoffCatalog(&catalog) && catalog.platform == BROOK_BOOT_CATALOG_DELL;
+        const bool catalogTrial = catalogBoot && catalog.trial;
         const bool emergency=BootTimingHandoffFlags()&BootTimingGuardEmergency;
-        if (!GuardSlotKeyValid(guardedBootSlot) || emergency) {
+        if (catalogBoot) {
+            KPrintf("GUARD_CATALOG_BOOT id=%lu trial=%lu\n", catalog.id, catalog.trial);
+        } else if (!GuardSlotKeyValid(guardedBootSlot) || emergency) {
             KPrintf("GUARD_SLOT_UNTRACKED reason=%s\n",emergency?"emergency-loader":"no-loader-key");
         } else if (!handoff) {
-            const int health=FatFsPrivateRecoveryPinSlotHealth(mount,identity);
+            const int health=FatFsPrivateRecoveryPinSlotHealth(mount,identity,guardedBootSlot.slot==2);
             KPrintf("GUARD_SLOT_JOURNAL status=%d generation=%lu slot=%u\n",
                     health,guardedBootSlot.generation,guardedBootSlot.slot);
             trackSlot=health==0;
@@ -390,6 +408,8 @@ void Worker(void* arg) {
             }
             KPrintf("GUARD_DESKTOP_HANDOFF_FAILED status=%d shared_profile_rejected=%u\n",
                     handoff,sharedProfileRejected?1u:0u);
+            if (catalogTrial && sharedProfileRejected)
+                (void)RequestGuardedScriptRestart({}, handoff, &catalog, "profile");
             if(trackSlot)PublishRecoverySlotStatus(mount,"desktop-failure");
             return;
         }
@@ -424,6 +444,7 @@ void Worker(void* arg) {
         const int script=ShellExecGuardedDesktop();
         KPrintf("GUARD_DESKTOP_HANDOFF_SCRIPT status=%d\n",script);
         if(script) {
+            if (catalogTrial) (void)RequestGuardedScriptRestart({}, script, &catalog);
             if(slotStarted && !RequestGuardedScriptRestart(guardedBootSlot,script))
                 PublishRecoverySlotStatus(mount,"desktop-failure");
             return;
@@ -440,9 +461,14 @@ void Worker(void* arg) {
         guardedDesktopMount=mount;
         __atomic_store_n(&guardedDesktopBridge,true,__ATOMIC_RELEASE);
         if(trackSlot)PublishRecoverySlotStatus(mount,"desktop");
-        if(slotStarted) {
-            KPrintf("GUARD_SLOT_HEALTH_WAIT generation=%lu slot=%u window_ms=%lu\n",
-                    guardedBootSlot.generation,guardedBootSlot.slot,GuardDesktopHealthWindowMs);
+        if(slotStarted || catalogTrial) {
+            if (catalogTrial) {
+                KPrintf("GUARD_CATALOG_HEALTH_WAIT id=%lu window_ms=%lu\n",
+                        catalog.id,GuardDesktopHealthWindowMs);
+            } else {
+                KPrintf("GUARD_SLOT_HEALTH_WAIT generation=%lu slot=%u window_ms=%lu\n",
+                        guardedBootSlot.generation,guardedBootSlot.slot,GuardDesktopHealthWindowMs);
+            }
             // Keep this independent of the userspace service-launch receipt.
             // An early reboot or panic leaves the persisted start outstanding.
             while(ShutdownLaunchAllowed() && !KernelPanicActive()) {
@@ -451,11 +477,17 @@ void Worker(void* arg) {
                 if(GuardDesktopHealthReady(startedAt,now,firstPresent,presents)) {
                     KMutexLock(&slotTransition);
                     if (!checkedSlotShutdown && ShutdownLaunchAllowed() && !KernelPanicActive()) {
-                        const int confirmed=FatFsPrivateRecoveryFinishSlot(mount,GuardSlotCompletion::Confirmed);
-                        KPrintf("GUARD_SLOT_CONFIRMED status=%d generation=%lu slot=%u healthy_ms=%lu presents=%lu\n",
-                                confirmed,guardedBootSlot.generation,guardedBootSlot.slot,
-                                now-startedAt,presents-firstPresent);
-                        slotStart.mount = nullptr;
+                        if (catalogTrial) {
+                            __atomic_store_n(&catalogConfirmReady,true,__ATOMIC_RELEASE);
+                            KPrintf("GUARD_CATALOG_CONFIRM_READY id=%lu healthy_ms=%lu presents=%lu\n",
+                                    catalog.id,now-startedAt,presents-firstPresent);
+                        } else {
+                            const int confirmed=FatFsPrivateRecoveryFinishSlot(mount,GuardSlotCompletion::Confirmed);
+                            KPrintf("GUARD_SLOT_CONFIRMED status=%d generation=%lu slot=%u healthy_ms=%lu presents=%lu\n",
+                                    confirmed,guardedBootSlot.generation,guardedBootSlot.slot,
+                                    now-startedAt,presents-firstPresent);
+                            slotStart.mount = nullptr;
+                        }
                     }
                     KMutexUnlock(&slotTransition);
                     break;
@@ -664,7 +696,7 @@ void Worker(void* arg) {
     int slotStatus=FatFsPrivateRecoveryPinSlotHealth(mount,identity);
     if(!slotStatus)slotStatus=FatFsPrivateRecoverySlotStatus(mount,rejectedProfile);
     const bool bothRejected=!slotStatus &&
-        rejectedProfile.profileRejected[0] && rejectedProfile.profileRejected[1];
+        !rejectedProfile.generations[2] && rejectedProfile.profileRejected[0] && rejectedProfile.profileRejected[1];
     if(slotStatus<0)KPrintf("GUARD_SLOT_PROFILE_JOURNAL status=%d\n",slotStatus);
 #endif
     uint32_t failAt=0;

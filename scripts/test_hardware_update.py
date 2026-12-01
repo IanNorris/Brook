@@ -25,7 +25,7 @@ def hashes():
     for p in files:
         with p.open('rb') as stream:result[str(p.relative_to(out))]=hashlib.file_digest(stream,'sha256').hexdigest()
     return result
-def run_case(name,action,expected,unchanged=True,failure=None,boot_slot=None):
+def run_case(name,action,expected,unchanged=True,failure=None,boot_slot=None,extra=()):
     before=hashes()
     with socket.socket() as r:r.bind(('127.0.0.1',0));port=r.getsockname()[1]
     env={**os.environ,'BROOK_UPDATE_TEST_ROOT':str(out),'BROOK_UPDATE_TEST_KEY':str(out/'key'),
@@ -37,7 +37,7 @@ def run_case(name,action,expected,unchanged=True,failure=None,boot_slot=None):
     else:
         env.pop('BROOK_UPDATE_TEST_BOOT_SLOT',None)
     with (out/(name+'.log')).open('w') as log:
-        proc=subprocess.Popen([str(a.program.resolve()),boot,tx],env=env,stdout=log,stderr=subprocess.STDOUT)
+        proc=subprocess.Popen([str(a.program.resolve()),boot,tx,*extra],env=env,stdout=log,stderr=subprocess.STDOUT)
         try:
             deadline=time.monotonic()+5
             while 'HWUPDATE_LISTENING' not in (out/(name+'.log')).read_text():
@@ -247,6 +247,165 @@ after=hashes()
 assert all(after[name]==digest for name,digest in before.items() if name.startswith('A/'))
 assert (out/'SELECT0.BIN').read_bytes()==compressed_record
 assert (out/'SELECT1.BIN').read_bytes()==record(43,1,kernel,initrd)
+
+# Three-slot operator controls and upload use preallocated files. The booted
+# B and pinned A pairs stay byte-identical even when C is the newest trial.
+import zlib
+slot_records=[]
+for slot,letter in enumerate('ABC'):
+    path=out/letter
+    path.mkdir(exist_ok=True)
+    for name,size,data in [('KERNEL.ELF',KERNEL_MAX,kernel),('INITRD.IMG',INITRD_MAX,initrd)]:
+        with (path/name).open('wb') as stream:
+            stream.write(data)
+            stream.truncate(size)
+    raw=record(51+slot,slot,kernel,initrd)
+    slot_records.append(raw)
+    (out/f'SELECT{slot}.BIN').write_bytes(raw)
+    if slot==2:files.extend([path/'KERNEL.ELF',path/'INITRD.IMG',out/'SELECT2.BIN'])
+for index in range(2):
+    (out/f'ROUTE{index}.BIN').write_bytes(bytes(128))
+    files.append(out/f'ROUTE{index}.BIN')
+def bank(indices):
+    sector=bytearray(512)
+    struct.pack_into('<8sQ32s',sector,0,b'BRKSLT01',1,b'd'*32)
+    for entry,slot,starts in indices:
+        struct.pack_into('<Q32sII',sector,48+entry*48,51+slot,
+                         hashlib.sha256(slot_records[slot]).digest(),starts,0)
+    struct.pack_into('<I',sector,508,zlib.crc32(sector[:508]))
+    return sector+bytes(512)
+(out/'BOOTSTAT.BIN').write_bytes(bank([(0,0,0),(1,1,0)]))
+(out/'BOOTST3.BIN').write_bytes(bank([(0,2,2)]))
+(out/'boot-slot').write_bytes(boot_context(1,52,1,slot_records[1]))
+def command(*args,expected=0):
+    env={**os.environ,'BROOK_UPDATE_TEST_ROOT':str(out),'BROOK_UPDATE_TEST_KEY':str(out/'key'),
+        'BROOK_UPDATE_TEST_LOCK':str(out/'lock'),'BROOK_UPDATE_TEST_PORT':'1235',
+        'BROOK_UPDATE_TEST_BOOT_SLOT':str(out/'boot-slot')}
+    run=subprocess.run([str(a.program.resolve()),'--slots',*args],env=env,text=True,capture_output=True)
+    assert run.returncode==expected,(args,run.returncode,run.stdout,run.stderr)
+    return json.loads(run.stdout) if expected==0 else None
+before=hashes()
+assert command('promote','C',expected=33) is None
+assert hashes()==before
+assert command('pin','A')['restart_required'] is False
+assert command('promote','B')['restart_required'] is False
+assert command('promote','A')['restart_required'] is True
+assert command('list')['slots']==[
+    dict(slot='A',generation=51,confirmed=True,running=False,preferred=True,pinned=True),
+    dict(slot='B',generation=52,confirmed=True,running=True,preferred=False,pinned=False),
+    dict(slot='C',generation=53,confirmed=False,running=False,preferred=False,pinned=False)]
+assert command('rollback')['restart_required'] is False
+after=hashes()
+assert all(after[name]==digest for name,digest in before.items() if not name.startswith('ROUTE'))
+def upload_third(port):
+    with socket.create_connection(('127.0.0.1',port)) as connection:
+        plan=authenticate(connection,key,boot,tx)
+        assert (plan['slot'],plan['generation'],plan['selector'])==(2,54,2),plan
+        connection.sendall(record(54,2,kernel,initrd)+kernel+initrd)
+        assert line(connection)['state']=='staged'
+        connection.sendall(b'ACTIVATE')
+        assert line(connection)['state']=='activated'
+before=hashes()
+results.append(run_case('three-slot-upload-preserves-pin',upload_third,0,False,
+                        boot_slot=boot_context(1,52,1,slot_records[1])))
+after=hashes()
+assert all(after[name]==digest for name,digest in before.items() if not name.startswith('C/') and name!='SELECT2.BIN')
+assert (out/'SELECT2.BIN').read_bytes()==record(54,2,kernel,initrd)
+# Publishing generation 54 superseded the promotion preference and retained the pin.
+listed=command('list')['slots']
+assert listed[0]['pinned'] and listed[2]['preferred'] and not listed[2]['confirmed']
+
+# Catalog migration rechecks the installed loader, and copies confirmed and
+# unconfirmed legacy pairs without changing the original selectors or health.
+catalog_boot = out / 'boot-catalog'
+def catalog(*args, expected=0):
+    env = {**os.environ, 'BROOK_UPDATE_TEST_ROOT': str(out),
+           'BROOK_UPDATE_TEST_KEY': str(out/'key'), 'BROOK_UPDATE_TEST_LOCK': str(out/'lock'),
+           'BROOK_UPDATE_TEST_PORT': '1235', 'BROOK_UPDATE_TEST_BOOT_SLOT': str(out/'boot-slot'),
+           'BROOK_UPDATE_TEST_BOOT_CATALOG': str(catalog_boot)}
+    result = subprocess.run([str(a.program.resolve()), '--catalog', *args], env=env,
+                            text=True, capture_output=True)
+    assert result.returncode == expected, (args, result.returncode, result.stdout, result.stderr)
+    return json.loads(result.stdout.split(' ', 1)[1]) if not expected else None
+
+def catalog_attest(slot, token=0, healthy=False):
+    catalog_boot.write_bytes(struct.pack('<QQQQQ32s32s', int(slot['id'], 16), token,
+                        len(kernel), len(initrd), healthy, bytes.fromhex(slot['kernel_sha256']),
+                        bytes.fromhex(slot['initrd_sha256'])))
+
+legacy = {**hashes(), **{name: (out/name).read_bytes()
+    for name in ('BOOTSTAT.BIN', 'BOOTST3.BIN')}}
+catalog('migrate', expected=41)
+assert not (out/'BOOT0.TBL').exists()
+loader = out/'EFI/BOOT/BOOTX64.EFI'
+loader.parent.mkdir(parents=True)
+loader.write_bytes(bytes(128) + 'BROOK-BOOT-CATALOG-1'.encode('utf-16-le') + bytes(2))
+# A torn first migration table must not supersede the still-valid legacy boot.
+(out/'BOOT0.TBL').write_bytes(b'torn catalog')
+migrated = catalog('migrate')
+assert migrated['restart_required'] and (out/'BOOT0.TBL').read_bytes() == (out/'BOOT1.TBL').read_bytes()
+assert (out/'BOOTCAT.OK').read_bytes() == b''
+slots = catalog('list', '0', '0')
+assert slots['active'] == migrated['id'] and slots['running'] is None
+slot_a, slot_b, slot_c = slots['slots']
+assert slot_a['pinned'] and slot_a['verified_order'] > 0
+assert slot_b['id'] == migrated['id'] and slot_b['verified_order'] > slot_a['verified_order']
+assert slot_c['verified_order'] == 0
+assert all(slot['verified_date'] is None for slot in slots['slots'])
+assert legacy == {**hashes(), **{name: (out/name).read_bytes()
+    for name in ('BOOTSTAT.BIN', 'BOOTST3.BIN')}}
+catalog_attest(slot_b)
+catalog('remove', slot_a['id'], expected=45)
+assert catalog('activate', slot_b['id'])['restart_required'] is False
+assert catalog('activate', slot_c['name'])['restart_required'] is True
+slots = catalog('list', '0', '0')
+assert slots['active'] == slot_c['id'] and slots['running'] == slot_b['id']
+ticket_dir = out/'SETS'/slot_c['id']
+ticket, = ticket_dir.glob('TRY*.BIN')
+token = int(ticket.stem[3:], 16)
+ticket.rename(ticket.with_suffix('.RUN'))
+catalog_attest(slot_c, token)
+catalog('verify', expected=45)
+catalog_attest(slot_c, token + 1, True)
+catalog('verify', expected=45)
+catalog_attest(slot_c, token, True)
+assert catalog('verify')['id'] == slot_c['id']
+verified_c = catalog('list', '0', '0')['slots'][-1]
+assert verified_c['verified_order'] > slot_b['verified_order'] and verified_c['verified_date']
+
+# A new transfer on catalog media retains the legacy authenticated wire
+# and extends the catalog. Legacy commands must never mutate this media.
+os.environ['BROOK_UPDATE_TEST_BOOT_CATALOG'] = str(catalog_boot)
+upload_ids = []
+def send_catalog(port, activate):
+    with socket.create_connection(('127.0.0.1', port)) as connection:
+        ready = authenticate(connection,key,boot,tx)
+        generation = ready['generation']
+        assert ready == dict(state='ready',generation=generation,slot=0,selector=0), ready
+        assert generation > int(slot_c['id'], 16)
+        upload_ids.append(generation)
+        connection.sendall(record(generation,0,kernel,initrd) + kernel + initrd)
+        assert line(connection) == dict(state='staged',storage_modified=False)
+        if activate:
+            connection.sendall(b'ACTIVATE')
+            assert line(connection) == dict(state='activated',generation=generation,slot=0,reboot_required=True)
+
+upload_args = ('--require-catalog', 'Fresh candidate', '-', 'amd64-commit', '1234')
+prior = catalog('list', '0', '0')
+results.append(run_case('catalog-staged-only',lambda port:send_catalog(port,False),22,extra=upload_args))
+assert catalog('list', '0', '0') == prior
+results.append(run_case('catalog-authorized-activation',lambda port:send_catalog(port,True),0,extra=upload_args))
+new_slots = catalog('list', '0', '0')
+added = new_slots['slots'][-1]
+assert len(upload_ids) == 2 and upload_ids[0] == upload_ids[1]
+assert new_slots['active'] == added['id'] == f'{upload_ids[0]:016x}'
+assert (added['name'], added['tag'], added['commit'], added['build_time'], added['verified_date']) == (
+    'Fresh candidate', '', 'amd64-commit', 1234, None)
+assert new_slots['running'] == slot_c['id']
+assert legacy == {**hashes(), **{name: (out/name).read_bytes()
+    for name in ('BOOTSTAT.BIN', 'BOOTST3.BIN')}}
+results.append({'case': 'catalog-migration-controls-and-health-confirmation', 'exit': 0,
+                'legacy_unchanged': True})
 
 (out/'result.json').write_text(json.dumps({'passed':True,'cases':results},indent=2)+'\n')
 print('HARDWARE_UPDATE_HOST_PASS')

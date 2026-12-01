@@ -173,6 +173,7 @@ struct FatPrivateMount {
     bool slotHealthReady;
     FatImageLease* slotHealthLease;
     uint64_t slotHealthSectors[GuardSlotCount];
+    bool slotHealthThird;
     uint8_t slotHealthDisk[32];
 #endif
 #if defined(BROOK_SSD_GUARD_PENDING_TEST) || defined(BROOK_SSD_AUTO_RECOVERY)
@@ -2729,7 +2730,7 @@ struct GuardFatLock {
     ~GuardFatLock() { KMutexUnlock(&g_fatLock); }
 };
 
-using SlotSelectors = uint8_t[GuardSlotCount][BROOK_UPDATE_RECORD_BYTES];
+using SlotSelectors = uint8_t[BROOK_UPDATE_ONLINE_SLOTS][BROOK_UPDATE_RECORD_BYTES];
 
 int OpenSlotFileLocked(FatPrivateMount* session,const char* path,FIL& file)
 {
@@ -2750,8 +2751,8 @@ int OpenSlotFileLocked(FatPrivateMount* session,const char* path,FIL& file)
 
 int ReadSlotSelectorsLocked(FatPrivateMount* session,SlotSelectors& records)
 {
-    constexpr const char* paths[]={"/UPDATES/SELECT0.BIN","/UPDATES/SELECT1.BIN"};
-    for(unsigned i=0;i<GuardSlotCount;++i) {
+    constexpr const char* paths[]={"/UPDATES/SELECT0.BIN","/UPDATES/SELECT1.BIN","/UPDATES/SELECT2.BIN"};
+    for(unsigned i=0;i<BROOK_UPDATE_ONLINE_SLOTS;++i) {
         FIL file{};
         const int opened=OpenSlotFileLocked(session,paths[i],file);
         if(opened==-FVFS_ENOENT)continue; // Loader ignores an absent selector.
@@ -2774,33 +2775,59 @@ int ReadSlotStateLocked(FatPrivateMount* session,const SlotHealthSectorIo& io,
        session->mount->deferredCloseError)return -5;
     if(!GuardSlotRead(io,session->slotHealthDisk,journal))return -117;
     if(const int error=ReadSlotSelectorsLocked(session,records))return error;
-    const int newest=BrookUpdateNewest(records[0],records[1]);
-    if(newest<0)return newest==-2?-117:-FVFS_ENOENT;
+    unsigned order[BROOK_UPDATE_ONLINE_SLOTS];
+    const int count=BrookUpdateOrder(records,BROOK_UPDATE_ONLINE_SLOTS,order);
+    if(count<0)return -117;
+    if(!count)return -FVFS_ENOENT;
+    GuardSlotHealth health=journal.health;
+    bool hasThird=false;
+    for(int i=0;i<count;++i)hasThird|=BrookUpdateGet32(records[order[i]]+16)==2;
+    if(hasThird) {
+        FIL bank{};
+        const char* path=session->slotHealthThird?"/RECOVERY/BOOTSTAT.BIN":"/RECOVERY/BOOTST3.BIN";
+        if(const int error=OpenSlotFileLocked(session,path,bank))return error;
+        struct Reader {
+            FIL& bank;
+            bool read(unsigned index,uint8_t* output) const {
+                UINT bytes=0;
+                return f_lseek(&bank,GuardSlotSectorBytes*index)==FR_OK &&
+                       f_read(&bank,output,GuardSlotSectorBytes,&bytes)==FR_OK && bytes==GuardSlotSectorBytes;
+            }
+        } reader{bank};
+        GuardSlotJournal companion;
+        const bool valid=f_size(&bank)==GuardSlotCount*GuardSlotSectorBytes &&
+                         GuardSlotRead(reader,session->slotHealthDisk,companion);
+        if(f_close(&bank)!=FR_OK)return -5;
+        if(!valid)return -117;
+        if(session->slotHealthThird) {
+            health=companion.health;
+            health.slots[2]=journal.health.slots[0];
+        } else health.slots[2]=companion.health.slots[0];
+    }
     out.sequence=journal.health.sequence;
-    out.newestGeneration=BrookUpdateGet64(records[newest]+8);
-    for(unsigned i=0;i<GuardSlotCount;++i) {
-        const auto& record=records[i?1-newest:newest];
-        if(!BrookUpdateRecordValid(record))continue;
+    out.newestGeneration=BrookUpdateGet64(records[order[0]]+8);
+    for(int i=0;i<count;++i) {
+        const auto& record=records[order[i]];
         BootGuardSlot key{};
         key.slot=BrookUpdateGet32(record+16);
-        if(out.generations[key.slot])continue; // Newest owns this physical slot.
         key.generation=BrookUpdateGet64(record+8);
         BrookUpdateHash(record,sizeof(record),key.selectorDigest);
         out.generations[key.slot]=key.generation;
         memcpy(out.selectorDigests[key.slot],key.selectorDigest,sizeof(key.selectorDigest));
-        if(GuardSlotMatches(journal.health,key)) {
-            out.starts[key.slot]=journal.health.slots[key.slot].starts;
-            out.profileRejected[key.slot]=journal.health.slots[key.slot].profileRejected;
+        if(GuardSlotMatches(health,key)) {
+            out.starts[key.slot]=health.slots[key.slot].starts;
+            out.profileRejected[key.slot]=health.slots[key.slot].profileRejected;
         }
     }
     return 0;
 }
 }
-int FatFsPrivateRecoveryPinSlotHealth(FatPrivateMount* session, const char (&identity)[97])
+int FatFsPrivateRecoveryPinSlotHealth(FatPrivateMount* session, const char (&identity)[97], bool third)
 {
     if (!session || !session->inspectionSucceeded || session->slotHealthInspected) return -22;
     session->slotHealthInspected = true;
-    constexpr auto path = "/RECOVERY/BOOTSTAT.BIN";
+    session->slotHealthThird = third;
+    const auto path = third?"/RECOVERY/BOOTST3.BIN":"/RECOVERY/BOOTSTAT.BIN";
     char fatPath[256];
     if(!BuildFatPath(fatPath,sizeof(fatPath),session->mount->pdrv,path))return -36;
     FILINFO info{};
@@ -2810,10 +2837,10 @@ int FatFsPrivateRecoveryPinSlotHealth(FatPrivateMount* session, const char (&ide
     // The existing guard inspection already proved the parent directory.
     // f_stat distinguishes a missing file from an unreadable directory or
     // metadata. No mount has been published, so nobody can race our open.
-    if (stat == FR_NO_FILE) return 1;
+    if (stat == FR_NO_FILE) return third?-22:1;
     if (stat != FR_OK) return FrToErrno(stat);
     if (info.fattrib & AM_DIR) return -22;
-    if (!info.fsize) return 1; // An older interrupted provision may predate atomic publication.
+    if (!info.fsize) return third?-22:1; // Legacy interrupted A/B provisioning.
     if (info.fsize != GuardSlotCount * GuardSlotSectorBytes) return -22;
 
     auto* node = FatFsOpen(session->mount, session->mount->pdrv, path, VFS_O_WRITE | VFS_O_READWRITE);
@@ -2879,6 +2906,7 @@ int FatFsPrivateRecoveryRetryRepairedProfile(FatPrivateMount* session,const Guar
        current.newestGeneration!=observed.newestGeneration ||
        memcmp(current.generations,observed.generations,sizeof(current.generations)) ||
        memcmp(current.selectorDigests,observed.selectorDigests,sizeof(current.selectorDigests)))return -116;
+    if(current.generations[2])return -116; // Legacy cross-slot repair touches only the A/B health bank.
     const unsigned newest=current.generations[0]==current.newestGeneration?0:1;
     const unsigned previous=1-newest;
     BootGuardSlot a{current.generations[newest],newest,0,{}};
@@ -2910,7 +2938,7 @@ int FatFsPrivateRecoveryCheckPinnedSlotHealth(FatPrivateMount* session,const uin
     FF_OBJECT root{},directory{},journalFile{};
     auto looked=f_object_root(&mount->fs,&root);
     if(looked==FR_OK)looked=f_object_lookup(&root,"RECOVERY",&directory);
-    if(looked==FR_OK)looked=f_object_lookup(&directory,"BOOTSTAT.BIN",&journalFile);
+    if(looked==FR_OK)looked=f_object_lookup(&directory,session->slotHealthThird?"BOOTST3.BIN":"BOOTSTAT.BIN",&journalFile);
     if(looked!=FR_OK)return FrToErrno(looked);
     // The child itself cannot be renamed while pinned, but a parent rename
     // followed by recreation can put another file at the canonical spelling.
@@ -2937,7 +2965,7 @@ int FatFsPrivateRecoveryCheckPinnedSlotHealth(FatPrivateMount* session,const uin
 int FatFsPrivateRecoveryStartSlot(FatPrivateMount* session, const BootGuardSlot& slot, uint32_t& starts)
 {
     starts = 0;
-    if (!session || !GuardSlotKeyValid(slot)) return -22;
+    if (!session || !GuardSlotKeyValid(slot) || session->slotHealthThird!=(slot.slot==2)) return -22;
     auto* device = FatFsImageLeaseDevice(session->slotHealthLease);
     if (!device) return -5;
     GuardFatLock lock;
@@ -2948,13 +2976,14 @@ int FatFsPrivateRecoveryStartSlot(FatPrivateMount* session, const BootGuardSlot&
     if (!GuardSlotRead(io, session->slotHealthDisk, journal)) {
         session->slotHealthReady = false;return -117;
     }
-    if (!GuardSlotStart(journal.health, slot)) return -13;
+    const auto bankKey=GuardSlotBankKey(slot);
+    if (!GuardSlotStart(journal.health, bankKey)) return -13;
     if (!GuardSlotWrite(io, session->slotHealthDisk, journal.health)) {
         session->slotHealthReady = false;return -5;
     }
-    session->slotHealthKey = slot;
+    session->slotHealthKey = bankKey;
     session->slotStartSequence = journal.health.sequence + 1;
-    starts = journal.health.slots[slot.slot].starts;
+    starts = journal.health.slots[bankKey.slot].starts;
     return 0;
 }
 

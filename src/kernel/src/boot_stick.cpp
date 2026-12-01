@@ -31,6 +31,8 @@
 #include "../../shared/update/stick_set.h"
 #include "../../shared/update/feature_flag_boot.h"
 #include "../../shared/update/feature_flag_history.h"
+#include "../../shared/update/stick_slots.h"
+#include "../../shared/update/boot_catalog.h"
 #if defined(BROOK_BRIDGE_V3)
 #include "debug_bridge_v3.h"
 #endif
@@ -46,6 +48,7 @@ uint32_t g_runningLocation = 0; // where ARM last found the running pair
 Device* g_partition = nullptr;
 uint8_t g_pdrv = 0xff;
 BootStick g_stick{};
+BootCatalogHandoff g_catalog{};
 bool g_stickPresent = false;
 
 constexpr const char* MountPath = BROOK_BOOT_STICK_MOUNT;
@@ -124,7 +127,7 @@ bool HashFile(const char* path, uint64_t expectedBytes, uint8_t out[32])
 
 // The pair the loader booted must be on the volume, byte for byte, as the
 // root set or as PREV/ (after an update the running set lives in PREV/).
-[[maybe_unused]] bool SetMatches(bool prev)
+[[maybe_unused]] bool SetMatches(unsigned slot)
 {
     char path[64];
     auto join = [&](const char* tail) {
@@ -134,7 +137,11 @@ bool HashFile(const char* path, uint64_t expectedBytes, uint8_t out[32])
         path[n] = 0;
         return path;
     };
-    Vnode* record = VfsOpen(join(prev ? "/PREV/SET.BIN" : "/SET.BIN"));
+    static const char* const records[] = {"/SET.BIN", "/PREV/SET.BIN", "/PREV2/SET.BIN"};
+    static const char* const kernels[] = {"/KERNEL/BROOK.ELF", "/PREV/BROOK.ELF", "/PREV2/BROOK.ELF"};
+    static const char* const initrds[] = {"/INITRD.IMG", "/PREV/INITRD.IMG", "/PREV2/INITRD.IMG"};
+    const unsigned index = slot - 1;
+    Vnode* record = VfsOpen(join(records[index]));
     if (!record) return false;
     uint8_t set[BROOK_STICK_SET_BYTES + 1];
     uint64_t offset = 0;
@@ -144,25 +151,52 @@ bool HashFile(const char* path, uint64_t expectedBytes, uint8_t out[32])
         !BrookUpdateEqual(BrookStickSetKernelSha(set), g_stick.kernelSha256, 32) ||
         !BrookUpdateEqual(BrookStickSetInitrdSha(set), g_stick.initrdSha256, 32)) return false;
     uint8_t digest[32];
-    if (!HashFile(join(prev ? "/PREV/BROOK.ELF" : "/KERNEL/BROOK.ELF"), BrookStickSetKernelBytes(set), digest) ||
+    if (!HashFile(join(kernels[index]), BrookStickSetKernelBytes(set), digest) ||
         !BrookUpdateEqual(digest, g_stick.kernelSha256, 32)) return false;
-    if (!HashFile(join(prev ? "/PREV/INITRD.IMG" : "/INITRD.IMG"), BrookStickSetInitrdBytes(set), digest) ||
+    if (!HashFile(join(initrds[index]), BrookStickSetInitrdBytes(set), digest) ||
         !BrookUpdateEqual(digest, g_stick.initrdSha256, 32)) return false;
     return true;
 }
 
+[[maybe_unused]] bool CatalogPairMatches()
+{
+    if (!g_catalog.id || g_catalog.platform != BROOK_BOOT_CATALOG_RTX) return false;
+    char name[BROOK_BOOT_CATALOG_PATH_BYTES], path[128];
+    auto hash = [&](const char* leaf, uint64_t size, const uint8_t* expected) {
+        BrookBootCatalogPath(name, g_catalog.id, leaf);
+        unsigned i = 0;
+        for (; MountPath[i]; ++i) path[i] = MountPath[i];
+        path[i++] = '/';
+        for (unsigned j = 0; name[j]; ++j) path[i++] = name[j];
+        path[i] = 0;
+        uint8_t actual[32];
+        return HashFile(path, size, actual) && BrookUpdateEqual(expected, actual, 32);
+    };
+    return hash("KERNEL.ELF", g_catalog.kernelBytes, g_stick.kernelSha256) &&
+           hash("INITRD.IMG", g_catalog.initrdBytes, g_stick.initrdSha256);
+}
+
 bool RunningPayloadMatches()
 {
-    if (g_stick.set != BROOK_STICK_ROOT && g_stick.set != BROOK_STICK_PREV) return false;
+    if (!BrookStickSlotValid(g_stick.set) && g_stick.set != 4) return false;
 #if defined(BROOK_BRIDGE_V3)
     // Independent of the loader: the kernel hashed the initrd it was given.
     char initrdHex[65]; Hex(initrdHex, g_stick.initrdSha256, 32);
     const char* measured = DebugBridgeV3InitrdSha256();
     if (!measured) return false;
     for (unsigned i = 0; i < 65; ++i) if (measured[i] != initrdHex[i]) return false;
-    const bool prev = g_stick.set == BROOK_STICK_PREV;
-    if (SetMatches(prev)) { g_runningLocation = prev ? BROOK_STICK_PREV : BROOK_STICK_ROOT; return true; }
-    if (SetMatches(!prev)) { g_runningLocation = prev ? BROOK_STICK_ROOT : BROOK_STICK_PREV; return true; }
+    if (g_stick.set == 4) {
+        if (!CatalogPairMatches()) return false;
+        g_runningLocation = 4;
+        return true;
+    }
+    if (SetMatches(g_stick.set)) { g_runningLocation = g_stick.set; return true; }
+    for (unsigned slot = BROOK_STICK_ROOT; slot <= BROOK_STICK_PREV2; ++slot) {
+        if (slot != g_stick.set && SetMatches(slot)) {
+            g_runningLocation = slot;
+            return true;
+        }
+    }
     return false;
 #else
     return false;
@@ -208,6 +242,8 @@ int DisarmLocked()
     return result;
 }
 
+const char* SetName(uint32_t set);
+
 int ArmLocked(uint32_t mode)
 {
     if (!g_enabled) return Refuse(BROOK_BOOT_STICK_REFUSED_DISABLED, "no /etc/boot-stick-update");
@@ -247,7 +283,7 @@ int ArmLocked(uint32_t mode)
     }
     g_lastRefusal = 0;
     KPrintf("STICK: armed %s %s (set=%s)\n", mode == BROOK_BOOT_STICK_RW ? "read-write" : "read-only",
-            part->name, g_stick.set == BROOK_STICK_PREV ? "PREV" : "root");
+            part->name, SetName(g_stick.set));
     return 0;
 }
 
@@ -378,7 +414,8 @@ int StoreHashLocked(BrookStoreHash& h)
     return 0;
 }
 
-const char* SetName(uint32_t set) { return set == BROOK_STICK_ROOT ? "root" : set == BROOK_STICK_PREV ? "PREV" : "legacy"; }
+const char* SetName(uint32_t set) { return set == BROOK_STICK_ROOT ? "root" : set == BROOK_STICK_PREV ? "PREV" :
+    set == BROOK_STICK_PREV2 ? "PREV2" : set == 4 ? "catalog" : "legacy"; }
 const char* TrialName(uint32_t trial)
 {
     switch (trial) {
@@ -394,6 +431,10 @@ const char* TrialName(uint32_t trial)
 void BootStickConfigure()
 {
     g_stickPresent = BootTimingHandoffStick(&g_stick);
+    BootTimingHandoffCatalog(&g_catalog);
+    if (g_stickPresent && (g_stick.set & BROOK_STICK_MANAGED) &&
+        BrookStickSlotValid(g_stick.set & ~BROOK_STICK_MANAGED))
+        g_stick.set &= ~BROOK_STICK_MANAGED;
     if (Vnode* marker = VfsOpen("/etc/boot-stick-update")) { VfsClose(marker); g_enabled = true; }
     if (!g_enabled) return;
     if (!g_stickPresent || !g_stick.volumeValid) {
@@ -750,6 +791,10 @@ int BootStickIoctl(uint32_t cmd, uint64_t arg, bool (*copyOut)(uint64_t, const v
         result = StoreCloseLocked();
     } else if (cmd == BROOK_IOCTL_BOOT_STICK_FEATURE_STAGE) {
         result = StageRemoteFeature(arg, copyIn);
+    } else if (cmd == BROOK_IOCTL_BOOT_STICK_CATALOG) {
+        const BrookBootStickCatalog catalog{g_catalog.id, g_catalog.trial};
+        if (!g_enabled || g_catalog.platform != BROOK_BOOT_CATALOG_RTX || g_stick.set != 4) result = -19;
+        else result = copyOut(arg, &catalog, sizeof(catalog)) ? 0 : -14;
     } else if (cmd == BROOK_IOCTL_BOOT_STICK_STATUS) {
         BrookBootStickStatus status{};
         status.version = 1; status.armed = g_armed; status.set = g_stick.set; status.trial = g_stick.trial;

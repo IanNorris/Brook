@@ -10,7 +10,7 @@
  * limited to that partition; every other device stays read-only. DISARM
  * flushes, closes the window and unmounts. */
 enum { BROOK_IOCTL_BOOT_STICK_ARM = 0xb2f0, BROOK_IOCTL_BOOT_STICK_DISARM = 0xb2f1,
-       BROOK_IOCTL_BOOT_STICK_STATUS = 0xb2f2 };
+       BROOK_IOCTL_BOOT_STICK_STATUS = 0xb2f2, BROOK_IOCTL_BOOT_STICK_CATALOG = 0xb2f8 };
 enum { BROOK_BOOT_STICK_RO = 1, BROOK_BOOT_STICK_RW = 2 };
 /* Live-store slot writes (network store updates). STORE_OPEN validates the
  * running set like ARM, then opens a USB write window over one extent of the
@@ -33,13 +33,16 @@ typedef struct BrookFeatureStage { uint64_t data; uint32_t length, reserved; } B
 typedef struct BrookStoreHash { uint64_t bytes; uint8_t sha256[32]; } BrookStoreHash;
 #define BROOK_STORE_WRITE_MAX (4u << 20)
 #define BROOK_BOOT_STICK_MOUNT "/media/bootstick"
+typedef struct BrookBootStickCatalog {
+    uint64_t id, trial;
+} BrookBootStickCatalog;
 typedef struct BrookBootStickStatus {
     uint32_t version;        /* 1 */
     uint32_t armed;          /* 0, BROOK_BOOT_STICK_RO or _RW */
     uint32_t set;            /* loader: 0 legacy, 1 root, 2 PREV */
     uint32_t trial;          /* loader: BROOK_STICK_TRIAL_* */
     int32_t  last_refusal;   /* 0 or a BROOK_BOOT_STICK_REFUSED_* code */
-    uint32_t running_location; /* set of files == running pair at the last ARM: 1 root, 2 PREV */
+    uint32_t running_location; /* set of files == running pair at the last ARM: 1 root, 2 PREV, 3 PREV2 */
     uint8_t  partition_guid[16];
     uint8_t  kernel_sha256[32];
     uint8_t  initrd_sha256[32];

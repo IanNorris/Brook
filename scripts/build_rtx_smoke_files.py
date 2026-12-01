@@ -31,6 +31,7 @@ Writes only the new --output directory and --build-root. Run in nix-shell from
 a clean checkout. Never pass a private seed: --operators takes public keys.
 """
 import argparse
+import time
 import hashlib
 import json
 import os
@@ -806,6 +807,7 @@ def build(args):
         'format': FORMAT, 'commit': commit, 'dirty': dirty, 'payload_id': payload_id,
         'assembly': assembly,
         'release_notes': release_notes,
+        'build_time': int(time.time()), 'tag': args.payload_tag or '',
         'fat_label': FAT_LABEL, 'files': files,
         'kernel_options': KERNEL_FLAGS, 'loader_options': LOADER_FLAGS,
         'loader_config': config.decode(), 'init_rc': init_rc_bytes.decode(),
@@ -863,7 +865,9 @@ def build_image(files_dir, files, image):
     """GPT disk with one FAT32 ESP labelled BROOK_RTX, for QEMU (or dd by hand)."""
     mib = 1 << 20
     total = sum(row['bytes'] for row in files.values()) + (files_dir / 'manifest.json').stat().st_size
-    esp_bytes = max(64 * mib, ((total * 5 // 4 + 64 * mib + 32 * mib - 1) // (32 * mib)) * (32 * mib))
+    # Three retained sets, one incoming staging copy and space to archive
+    # the confirmed root before replacing it. Round up for FAT metadata.
+    esp_bytes = max(64 * mib, ((total * 5 + 64 * mib + 32 * mib - 1) // (32 * mib)) * (32 * mib))
     image.parent.mkdir(parents=True, exist_ok=True)
     esp = image.with_suffix('.esp.tmp')
     with esp.open('xb') as f:

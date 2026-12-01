@@ -4,6 +4,7 @@
 #include <stdint.h>
 typedef __SIZE_TYPE__ BrookUpdateSize;
 #define BROOK_UPDATE_RECORD_BYTES 128u
+#define BROOK_UPDATE_ONLINE_SLOTS 3u
 #define BROOK_UPDATE_KERNEL_MAX (8u * 1024u * 1024u)
 #define BROOK_UPDATE_INITRD_MAX (64u * 1024u * 1024u)
 static inline uint32_t BrookUpdateGet32(const uint8_t* p) {
@@ -81,7 +82,7 @@ static inline void BrookUpdateHash(const uint8_t* p,BrookUpdateSize n,uint8_t ou
  * SHA-256[2], reserved zero[20], CRC32[124]. generation zero is unselected. */
 static inline int BrookUpdateRecordValid(const uint8_t* r) {
     static const uint8_t magic[8]={'B','R','O','O','K','U','P','1'};
-    if(!BrookUpdateEqual(r,magic,8)||!BrookUpdateGet64(r+8)||BrookUpdateGet32(r+16)>1||BrookUpdateGet32(r+20))return 0;
+    if(!BrookUpdateEqual(r,magic,8)||!BrookUpdateGet64(r+8)||BrookUpdateGet32(r+16)>=BROOK_UPDATE_ONLINE_SLOTS||BrookUpdateGet32(r+20))return 0;
     uint64_t k=BrookUpdateGet64(r+24),i=BrookUpdateGet64(r+32);
     if(k<64||k>BROOK_UPDATE_KERNEL_MAX||i<512||i>BROOK_UPDATE_INITRD_MAX)return 0;
     for(unsigned j=104;j<124;j++)if(r[j])return 0;
@@ -95,4 +96,35 @@ static inline int BrookUpdateNewest(const uint8_t* a,const uint8_t* b) {
     uint64_t ag=BrookUpdateGet64(a+8),bg=BrookUpdateGet64(b+8);
     if(ag==bg)return BrookUpdateEqual(a,b,128)?0:-2;
     return ag>bg?0:1;
+}
+
+/* Descending generations, one record per physical pair. Identical mirrors
+ * are permitted, conflicting equal generations fail closed. */
+static inline int BrookUpdateOrder(const uint8_t records[][BROOK_UPDATE_RECORD_BYTES],
+                                  unsigned count,unsigned out[BROOK_UPDATE_ONLINE_SLOTS]) {
+    if(count>BROOK_UPDATE_ONLINE_SLOTS)return -1;
+    unsigned used=0;
+    for(unsigned i=0;i<count;++i) {
+        if(!BrookUpdateRecordValid(records[i]))continue;
+        uint64_t generation=BrookUpdateGet64(records[i]+8);
+        int duplicate=0;
+        for(unsigned j=0;j<i;++j) {
+            if(!BrookUpdateRecordValid(records[j]) || BrookUpdateGet64(records[j]+8)!=generation)continue;
+            if(!BrookUpdateEqual(records[j],records[i],BROOK_UPDATE_RECORD_BYTES))return -1;
+            duplicate=1;
+        }
+        if(duplicate)continue;
+        unsigned at=used++;
+        while(at && BrookUpdateGet64(records[out[at-1]]+8)<generation) {
+            out[at]=out[at-1];--at;
+        }
+        out[at]=i;
+    }
+    unsigned distinct=0,mask=0;
+    for(unsigned i=0;i<used;++i) {
+        unsigned bit=1u<<BrookUpdateGet32(records[out[i]]+16);
+        if(!(mask&bit))out[distinct++]=out[i];
+        mask|=bit;
+    }
+    return (int)distinct;
 }
