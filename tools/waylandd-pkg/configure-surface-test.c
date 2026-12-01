@@ -358,6 +358,7 @@ int main(void) {
 
     struct brook_surface surface = {0};
     surface_tree_init(&surface);
+    surface.role=1;
     surface.resource = wl_resource_create(client, &wl_surface_interface, 4, 0);
     surface.xdg_surface = wl_resource_create(client, &xdg_surface_interface, 1, 0);
     surface.xdg_toplevel = wl_resource_create(client, &xdg_toplevel_interface, 1, 0);
@@ -429,6 +430,24 @@ int main(void) {
     surface_commit(client, surface.resource);
     assert(vfb[0] == 0xff778899 && vfb[3] == 0xff778899);
     xdg_surface_ack_configure(client, surface.xdg_surface, resized);
+
+    const unsigned long long skipped=g_shm_damage_skipped,partial=g_shm_damage_partial;
+    const struct brook_view *view=surface.tree.current->value;
+    struct brook_image *old_image=view->image;
+    // XRGB's ignored high byte does not make a frame visually dirty.
+    pixels[0]=0x55778899;
+    surface_attach(client,surface.resource,server_buffer,0,0);
+    surface_damage(client,surface.resource,0,0,2,2);
+    surface_commit(client,surface.resource);
+    view=surface.tree.current->value;
+    assert(view->image==old_image && g_shm_damage_skipped==skipped+1);
+    pixels[0]=0x00010203;
+    surface_attach(client,surface.resource,server_buffer,0,0);
+    surface_damage(client,surface.resource,0,0,1,1);
+    surface_commit(client,surface.resource);
+    assert(vfb[0]==0xff010203 && vfb[3]==0xff778899 && g_shm_damage_partial==partial+1);
+    assert(brook_damage_empty(surface.pending_damage));
+    puts("SHM_DAMAGE_PASS logical damage, duplicate buffer, partial publication");
 
     /* Initial popup and reposition serials share the same allocator too. */
     struct brook_surface popup = {0};

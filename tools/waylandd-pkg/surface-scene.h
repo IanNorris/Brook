@@ -11,7 +11,7 @@ struct brook_image {
     uint32_t *pixels;
     /* Every pixel has alpha 255 (XRGB SHM snapshots force it), so CPU
      * composition may copy instead of blending. */
-    int opaque;
+    int opaque,shm_snapshot;
     struct brook_buffer *source;
     struct brook_scene_owner *owner;
     uint64_t version;
@@ -129,6 +129,45 @@ static struct brook_image *image_snapshot(const uint8_t *src,int w,int h,int str
     }
     return image;
 }
+/* Keep an identical SHM commit on the previous immutable snapshot. For a
+ * changed commit copy the old snapshot from the pool and patch its damage,
+ * so old views and outstanding GPU offers retain their own contents. */
+static struct brook_image *image_snapshot_damage(struct brook_image *old, const uint8_t *src,
+        int stride, struct brook_damage requested, struct brook_damage *changed) {
+    if (!src || stride<0 || (uint64_t)stride<(uint64_t)old->width*4) return NULL;
+    requested=brook_damage_clip(requested,old->width,old->height);
+    const uint32_t mask=old->opaque ? 0x00ffffffu : UINT32_MAX;
+    if (brook_damage_empty(requested)) { image_ref(old);return old; }
+    for (int64_t y=requested.y0; y<requested.y1; ++y) {
+        const uint32_t *row=(const uint32_t *)(src+(size_t)y*stride);
+        const uint32_t *before=old->pixels+(size_t)y*old->width;
+        if (mask==UINT32_MAX && !memcmp(row+requested.x0,before+requested.x0,
+                                      (requested.x1-requested.x0)*4)) continue;
+        int64_t x0=requested.x0,x1=requested.x1;
+        while (x0<x1 && !((row[x0]^before[x0])&mask)) ++x0;
+        while (x1>x0 && !((row[x1-1]^before[x1-1])&mask)) --x1;
+        brook_damage_add(changed,(struct brook_damage){x0,y,x1,y+1});
+    }
+    if (brook_damage_empty(*changed)) { image_ref(old);return old; }
+    if (!changed->x0 && !changed->y0 && changed->x1==old->width && changed->y1==old->height)
+        return image_snapshot(src,old->width,old->height,stride,
+                old->opaque?WL_SHM_FORMAT_XRGB8888:WL_SHM_FORMAT_ARGB8888);
+    const size_t bytes=(size_t)old->width*old->height*4;
+    struct brook_image *image=calloc(1,sizeof(*image));if (!image) return NULL;
+    image->pixels=pixel_alloc(bytes);
+    if (!image->pixels) { free(image);return NULL; }
+    image->refs=1;image->width=old->width;image->height=old->height;
+    image->format=old->format;image->opaque=old->opaque;image->shm_snapshot=1;
+    memcpy(image->pixels,old->pixels,bytes);
+    for (int64_t y=changed->y0; y<changed->y1; ++y) {
+        const uint32_t *row=(const uint32_t *)(src+(size_t)y*stride);
+        uint32_t *out=image->pixels+(size_t)y*image->width;
+        if (!image->opaque) memcpy(out+changed->x0,row+changed->x0,(changed->x1-changed->x0)*4);
+        else for (int64_t x=changed->x0; x<changed->x1; ++x) out[x]=row[x]|0xff000000u;
+    }
+    return image;
+}
+
 /* Each commit retains its own geometry while sharing immutable pixel storage.
  * Metadata-only commits therefore neither capture nor release a producer. */
 struct brook_view {
@@ -154,6 +193,21 @@ static int surface_opaque_covers(const struct brook_surface *s,uint32_t w,uint32
     if(y1>(int64_t)h)y1=h;
     return x0==0 && y0==0 && x1==(int64_t)w && y1==(int64_t)h;
 }
+static int shm_damage_eligible(const struct brook_surface *s, const struct brook_view *previous,
+        int width, int height, uint32_t format) {
+    if (s->role!=1 || s->tree.parent || s->tree.children || s->is_cursor ||
+        s->pending_offset_x || s->pending_offset_y || !previous) return 0;
+    const struct brook_image *image=previous->image;
+    if (!image->shm_snapshot || !image->pixels || width!=(int)image->width || height!=(int)image->height ||
+        format!=(image->opaque ? WL_SHM_FORMAT_XRGB8888 : WL_SHM_FORMAT_ARGB8888)) return 0;
+    struct brook_geometry next;
+    if (brook_geometry_resolve(&s->geometry,width,height,&next) ||
+        memcmp(&next,&previous->geometry,sizeof(next)) ||
+        previous->opaque!=surface_opaque_covers(s,next.w,next.h)) return 0;
+    return !next.transform && !next.sx && !next.sy &&
+        next.sw==(uint32_t)width*256 && next.sh==(uint32_t)height*256;
+}
+
 static void surface_tree_apply(struct bt_node *node,void *value) {
     struct brook_surface *s=node->user;struct brook_view *view=value;
     struct brook_image *image=view?view->image:NULL;
@@ -216,6 +270,7 @@ static void surface_unmap(struct brook_surface *s) {
     if (s->wm_id) wm_destroy_window(s->wm_id);   /* the kernel detaches its nv layer */
     nv_layer_forget(s);
     s->idle_inhibit_sent=0; /* the kernel drops the count with the window */
+    s->retained_cpu_frame=0;
     s->wm_id=0;s->native_focused=0;s->vfb=NULL;s->vfb_w=s->vfb_h=s->vfb_stride=0;s->deco_sent_mode=-1;
     s->strip_due=3;s->strip_trailing=0;s->strip_style=0;strip_retry_drop(s);
 }
@@ -426,7 +481,11 @@ static void surface_layer_trace(const struct brook_surface *root,const struct br
             i,kind,im->width,im->height,im->format,im->opaque,(long long)draws[i].x,(long long)draws[i].y,
             v->geometry.w,v->geometry.h,v->geometry.sx,v->geometry.sy,v->geometry.sw,v->geometry.sh,v->geometry.transform,im->offer_state);}
 }
-static int surface_render(struct brook_surface *root) {
+static unsigned long long g_shm_damage_skipped,g_shm_damage_partial;
+
+static int surface_render_damage(struct brook_surface *root,const struct brook_damage *damage) {
+    const int retained=root->retained_cpu_frame;
+    root->retained_cpu_frame=0;
     if ((root->xdg_toplevel || root->xdg_popup) && !root->xdg_acked) return 1;
     struct brook_view *base=root->tree.current?root->tree.current->value:NULL;
     if (root->role==4 && base && !xwayland_accept_view(root,base->geometry.w,base->geometry.h)) return 1;
@@ -457,6 +516,7 @@ static int surface_render(struct brook_surface *root) {
                memcmp(&base->geometry,&held->offer_geometry,sizeof(base->geometry))))intel_image_want_pixels(held);}
         return 1;
     }
+    const uint32_t previous_scale=root->rendered_scale;
     if (!surface_window(root,base)) return 0;
     if (!root->wm_id || !root->vfb) return 1;
     if (!scene_ensure(root)) return 0;
@@ -472,6 +532,23 @@ static int surface_render(struct brook_surface *root) {
     for(unsigned i=0;i<count;++i)
         if(draws[i].view->geometry.w>physical_to_logical(16384,scale) ||
            draws[i].view->geometry.h>physical_to_logical(16384,scale)) return 0;
+    const int single_shm=count==1 && draws[0].view==base && draws[0].x==0 && draws[0].y==0 &&
+        base && base->image->shm_snapshot;
+    int partial=damage && retained && single_shm && previous_scale==scale;
+    if (partial && brook_damage_empty(*damage)) {
+        // surface_tree_commit already advanced waiting frame callbacks.
+        root->retained_cpu_frame=1;
+        ++g_shm_damage_skipped;
+        return 1;
+    }
+    struct brook_damage clip={0};
+    if (partial) {
+        const uint32_t width=base->image->width,height=base->image->height;
+        const int halo=(scale % BROOK_WL_SCALE_ONE) && (width>root->vfb_w || height>root->vfb_h);
+        clip=brook_damage_scale(*damage,width,height,root->vfb_w,root->vfb_h,halo);
+        partial=clip.x0 || clip.y0 || clip.x1!=root->vfb_w || clip.y1!=root->vfb_h;
+    }
+    int gpuComposed=0;
     uint64_t writeIncarnation=0;
     int writeGuard=0;
     /* The native scene service does not yet expose a begin-write/commit tag
@@ -498,7 +575,7 @@ static int surface_render(struct brook_surface *root) {
     /* A single full-size retained image over transparent black needs no
      * intermediate scene or alpha blend. Preserve straight-alpha conversion
      * and the same source-write/commit protocol as the general path. */
-    if(count==1 && draws[0].x==0 && draws[0].y==0){
+    if(!partial && count==1 && draws[0].x==0 && draws[0].y==0){
         const struct brook_view *view=draws[0].view;
         const struct brook_geometry *g=&view->geometry;
         const struct brook_image *image=view->image;
@@ -518,14 +595,13 @@ static int surface_render(struct brook_surface *root) {
         uint32_t *next=realloc(root->composite,pixels*4);if (!next) return 0;
         root->composite=next;root->composite_pixels=pixels;
     }
-    int gpuComposed=0;
 #ifdef BROOK_WAYLAND_VULKAN_COMPOSITOR
     gpuComposed=surface_vulkan_compose(root,draws,count,scale);
 #endif
     if (!gpuComposed) {
     // The CPU fallback can also publish XRGB and aligned native crops
     // without a staging composite. Keep Vulkan admission ahead of it.
-    if (count==1 && draws[0].x==0 && draws[0].y==0) {
+    if (!partial && count==1 && draws[0].x==0 && draws[0].y==0) {
         const struct brook_view *view=draws[0].view;
         const struct brook_image *image=view->image;
         struct brook_geometry physical=view->geometry;
@@ -542,7 +618,7 @@ static int surface_render(struct brook_surface *root) {
             goto publish;
         }
     }
-    memset(root->composite,0,pixels*4);
+    if (!partial) memset(root->composite,0,pixels*4);
     for (unsigned i=0;i<count;++i) {
         struct brook_draw *d=&draws[i];struct brook_view *view=d->view;
             struct brook_image *image=view->image;const struct brook_geometry *g=&view->geometry;
@@ -556,13 +632,18 @@ static int surface_render(struct brook_surface *root) {
         unsigned flags=(image->opaque?BROOK_BLIT_OPAQUE:view->opaque?BROOK_BLIT_FORCE_ALPHA:0)|
             (i==0?BROOK_BLIT_DST_CLEAR:0)|
             (scale % BROOK_WL_SCALE_ONE ? BROOK_BLIT_FILTER_SHRINK : 0);
-        if (!brook_blit_draw(root->composite,root->vfb_w,root->vfb_h,&physical,image->pixels,
-                             image->width,image->height,dx,dy,flags)) return 0;
+        if (!brook_blit_draw_clipped(root->composite,root->vfb_w,root->vfb_h,&physical,image->pixels,
+                             image->width,image->height,dx,dy,flags,partial?&clip:NULL)) return 0;
     }
     }
     writeGuard=surface_begin_source_write(root,&writeIncarnation);if(!writeGuard)return 1;
     surface_layer_trace(root,draws,count,gpuComposed?LAYER_PATH_VULKAN:LAYER_PATH_GENERAL);
-    brook_straight_rows(root->vfb,root->vfb_stride,root->composite,root->vfb_w,root->vfb_w,root->vfb_h);
+    if (partial && !gpuComposed) {
+        brook_straight_rows(root->vfb+(size_t)clip.y0*root->vfb_stride+clip.x0,root->vfb_stride,
+            root->composite+(size_t)clip.y0*root->vfb_w+clip.x0,root->vfb_w,
+            clip.x1-clip.x0,clip.y1-clip.y0);
+        ++g_shm_damage_partial;
+    } else brook_straight_rows(root->vfb,root->vfb_stride,root->composite,root->vfb_w,root->vfb_w,root->vfb_h);
 publish:;
     nv_layer_detach(root);   /* the VFB now holds the window: stop showing the old layer */
     int tagged=0;
@@ -577,13 +658,18 @@ publish:;
                                     (long)(root->publish_commit+1),0L,0L,0L)){tagged=1;++root->publish_commit;}
     }
 #endif
-    if(!tagged)wm_signal_dirty(root->wm_id);
+    if (tagged || !wm_signal_dirty(root->wm_id))
+        root->retained_cpu_frame=single_shm && !gpuComposed;
     return 1;
+}
+static inline int surface_render(struct brook_surface *root) { return surface_render_damage(root,NULL); }
+static int surface_repaint_damage(struct brook_surface *s,const struct brook_damage *damage) {
+    int result=surface_render_damage(s,damage);
+    if (!result) wl_client_post_implementation_error(wl_resource_get_client(s->resource),"Brook retained scene failed or exceeded its bounded capacity");
+    return result;
 }
 static int surface_repaint(struct brook_surface *s) {
     while (s->tree.parent) s=s->tree.parent->user;
-    int result=surface_render(s);
-    if (!result) wl_client_post_implementation_error(wl_resource_get_client(s->resource),"Brook retained scene failed or exceeded its bounded capacity");
-    return result;
+    return surface_repaint_damage(s,NULL);
 }
 #endif
