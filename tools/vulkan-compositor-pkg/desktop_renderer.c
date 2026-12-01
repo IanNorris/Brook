@@ -50,7 +50,8 @@ struct nv_gem_info {uint32_t handle,domain;uint64_t size,offset,map_handle;uint3
 struct nv_gem_new {struct nv_gem_info info;uint32_t channel_hint,align;};
 enum { NV_GEM_VRAM=2, NV_GEM_GART=4, NV_GEM_MAPPABLE=8 };
 _Static_assert(sizeof(struct nv_gem_new)==48,"Nouveau GEM_NEW ABI");
-static int g_nvGlass;
+static int g_nvGlass,g_nvTimingVerbose;
+#define NV_GLASS_TIMING_INTERVAL_NS 5000000000ull
 #define DESKTOP_NV_UNTRACKED_BYTES (4u<<20)
 static struct {
     uint64_t client,backdrop,chrome,overlay,submit,wait,present;
@@ -379,9 +380,10 @@ static int scanout_pick(void){
  * with BROOK_DESKTOP_FOCUS_QUERY every frame, unless pinned with
  * BROOK_RENDER_APP_PRESENT=0|1 or BROOK_RENDER_DIRECT_SCANOUT=off|shadow|on.
  * The boot default is cadence on, direct scanout shadow (counters only). */
-static void nv_timing_report(uint32_t width,uint32_t height){
+static void nv_timing_report(uint32_t width,uint32_t height,uint64_t now){
     const unsigned n=g_nvTiming.frames,gpu=g_nvTiming.gpuFrames;
-    if(n<20)return;
+    if(n<20 || (!g_nvTimingVerbose &&
+        (now<g_nvTiming.firstNs || now-g_nvTiming.firstNs<NV_GLASS_TIMING_INTERVAL_NS)))return;
     const uint64_t d=(uint64_t)n*1000,gpuDiv=(uint64_t)(gpu?gpu:1)*1000;
     const unsigned long long id=(unsigned long long)(g_nvTiming.firstNs/1000000ull);
     fprintf(stderr,"DESKTOP_NV_GLASS_TIMING capture id=%llu size=%ux%u n=%u client_us=%llu backdrop_us=%llu chrome_us=%llu overlay_us=%llu backdrop_n=%u\n",
@@ -1801,7 +1803,8 @@ static int render_frame(int drm,struct RenderContext *ctx,uint32_t *visible,uint
         g_nvTiming.overlay+=timing[3]-chromeEndNs;
         g_nvTiming.submit+=waitStart-timing[3];
         g_nvTiming.wait+=timing[4]-waitStart;
-        g_nvTiming.present+=monotonic_ns()-timing[4];
+        const uint64_t presentEnd=monotonic_ns();
+        g_nvTiming.present+=presentEnd-timing[4];
         struct BrookVkQuadFrameTiming gpu;
         if(brook_vk_quad_pass_frame_timing(ctx->quad,&gpu)){
             ++g_nvTiming.gpuFrames;
@@ -1810,7 +1813,7 @@ static int render_frame(int drm,struct RenderContext *ctx,uint32_t *visible,uint
             g_nvTiming.gpu.drawNs+=gpu.drawNs;
             g_nvTiming.gpu.outputNs+=gpu.outputNs;
         }
-        nv_timing_report(width,height);
+        nv_timing_report(width,height,presentEnd);
         if(presentError){
             presentFailed=1;
             errno=presentError;
@@ -2732,6 +2735,8 @@ int main(int argc,char **argv){
     }
     else {fprintf(stderr,"usage: brook-desktop-renderer --watch | --frames N | --crash-after N\n");return 2;}
     g_nvGlass=getenv("BROOK_RENDER_NV_GLASS")!=NULL;
+    const char *nvTiming=getenv("BROOK_RENDER_NV_GLASS_TIMING");
+    g_nvTimingVerbose=nvTiming && !strcmp(nvTiming,"1");
     unsigned depth=getenv("BROOK_RENDER_DOUBLE_BUFFER")?BROOK_GPU_HANDOFF_DEFAULT_DEPTH:0;
     const char *bufferCount=getenv("BROOK_RENDER_BUFFER_COUNT");
     if(bufferCount){
