@@ -85,7 +85,8 @@ void VmmFreePages(VirtualAddress address,uint64_t){
 }
 int FatFsFlushDrive(uint8_t){++driveFlushes;return failSync||failDriveFlush||driveFlushes==failDriveFlushAt?-5:0;}
 void VfsRelease(Vnode* node){if(__atomic_fetch_sub(&node->refCount,1,__ATOMIC_ACQ_REL)==1)::closeNode(node);}
-bool FatFsAcquireDrive(uint8_t drive,bool* ro){if(drive || driveAcquired || exclusiveBound)return false;driveAcquired=true;*ro=intrinsicReadOnly;return true;}
+static bool bootUpdateMount = false;
+bool FatFsAcquireDrive(uint8_t drive,bool* ro,bool* bootUpdate){if(bootUpdate)*bootUpdate=bootUpdateMount;if(drive || driveAcquired || exclusiveBound)return false;driveAcquired=true;*ro=intrinsicReadOnly;return true;}
 bool FatFsBindExclusiveDrive(uint8_t drive,Device* device){if(drive!=(guardDrive?1:0) || !device || driveAcquired || exclusiveBound)return false;exclusiveBound=device;return true;}
 bool FatFsAcquireExclusiveDrive(uint8_t drive,Device* expected,bool* ro){if(drive!=(guardDrive?1:0) || !ro || driveAcquired || !exclusiveBound || expected!=exclusiveBound)return false;driveAcquired=true;*ro=intrinsicReadOnly;return true;}
 void FatFsReleaseDrive(uint8_t){assert(driveAcquired);if(!exclusiveBound)driveAcquired=false;}
@@ -899,6 +900,37 @@ int main(int argc,char** argv){
         Device featureEsp{};
         assert(FatFsCommitFeatureKeep(0, &featureEsp, expected, kept, Origin::LocalDesktop) == -16);
         assert(!FatFsUnmount(fixture));
+        // The updater mount protects the six reserved root names even
+        // when a slot does not yet exist. Ordinary updater files can move.
+        bootUpdateMount = true;
+        assert(FatFsMount(0, &fixture));
+        const auto beforeBlockedMutation = diskWrites;
+        assert(!FatFsOpen(fixture, 0, "/FeAtL0.cFg. ", VFS_O_WRITE | VFS_O_TRUNC));
+        assert(!FatFsOpen(fixture, 0, "//featR0.cfg", VFS_O_WRITE | VFS_O_CREATE));
+        assert(FatFsUnlink(fixture, 0, "/FEATL0.CFG") == -30);
+        assert(FatFsMkdir(fixture, 0, "/FEATL1.CFG", 0755) == -30);
+        VfsObject* featureRoot = nullptr;
+        VfsObject* recordObject = nullptr;
+        assert(!FatRootObject(fixture, 0, &featureRoot));
+        assert(!FatObjectChild(featureRoot, "FEATL0.CFG", &recordObject, false));
+        int featureError = 0;
+        assert(!FatObjectOpen(recordObject, VFS_O_WRITE, &featureError) && featureError == -30);
+        VfsObjectRelease(recordObject);
+        assert(FatObjectMkdir(featureRoot, "FEATR1.CFG", 0755) == -30);
+        assert(FatObjectRemove(featureRoot, "featj0.bin", false) == -30);
+        assert(!FatObjectCreate(featureRoot, "featj1.bin.", VFS_O_WRITE, 0600, &featureError) && featureError == -30);
+        assert(FatObjectRename(featureRoot, "FEATL0.CFG", featureRoot, "MOVED.CFG") == -16);
+        assert(diskWrites == beforeBlockedMutation);
+        auto* ordinary = FatObjectCreate(featureRoot, "TRIAL.NEW", VFS_O_WRITE, 0600, &featureError);
+        assert(ordinary && !featureError);
+        closeNode(ordinary);
+        assert(FatObjectRename(featureRoot, "TRIAL.NEW", featureRoot, "featj1.bin") == -30);
+        assert(FatFsRename(fixture, 0, "/TRIAL.NEW", "/FEATR1.CFG") == -30);
+        assert(!FatObjectRename(featureRoot, "TRIAL.NEW", featureRoot, "TRIAL.OK"));
+        assert(!FatObjectRemove(featureRoot, "TRIAL.OK", false));
+        VfsObjectRelease(featureRoot);
+        assert(!FatFsUnmount(fixture));
+        bootUpdateMount = false;
         const auto writesBefore = diskWrites;
         assert(FatFsCommitFeatureKeep(0, &featureEsp, expected, kept, Origin::SignedRemote) == -116);
         assert(diskWrites == writesBefore && !driveAcquired);

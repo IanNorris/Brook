@@ -39,7 +39,7 @@ int FatFsFlushDrive(uint8_t pdrv);
 const char* FatFsCurrentWritePath();
 // One actual FatFS instance per drive. Keeps the binding and its immutable
 // read-only capability stable until the last retained mount is destroyed.
-bool FatFsAcquireDrive(uint8_t pdrv, bool* readOnly);
+bool FatFsAcquireDrive(uint8_t pdrv, bool* readOnly, bool* bootUpdate = nullptr);
 void FatFsReleaseDrive(uint8_t pdrv);
 bool FatFsDriveReadOnly(uint8_t pdrv);
 // Borrowed boot-lifetime binding; caller retains the FAT mount/lease.

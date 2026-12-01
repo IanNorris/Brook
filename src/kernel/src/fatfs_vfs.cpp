@@ -130,6 +130,10 @@ struct FatMediaPublicFile {
     uint64_t identity;
     uint64_t ancestors[2];
 };
+static constexpr const char* FeatureRootNames[] = {
+    "FEATL0.CFG", "FEATL1.CFG", "FEATR0.CFG",
+    "FEATR1.CFG", "FEATJ0.BIN", "FEATJ1.BIN"
+};
 struct FatFsMountData {
     FATFS fs;
     uint8_t pdrv;
@@ -138,6 +142,8 @@ struct FatFsMountData {
     FatPathObject* objects;
     int deferredCloseError;
     bool intrinsicReadOnly;
+    bool bootUpdate;
+    uint64_t featureObjects[sizeof(FeatureRootNames) / sizeof(FeatureRootNames[0])];
     bool backgroundDirty;
     uint64_t bootKeyIdentity;
     uint64_t bootKeyDirectory;
@@ -719,6 +725,23 @@ static void FatRevokeMediaPublicWriteLocked(FatOpenFile* file)
     FatRevokeMediaPublicLocked(file->mount,FatFileIdentity(&file->fil,&stat)?stat.ino:0);
 }
 
+// The private FAT session does not publish a VFS mount and is the only
+// runtime writer of these files.
+static bool FatFeatureObject(const FatFsMountData* mount, uint64_t identity)
+{
+    if (!mount->bootUpdate || !identity) return false;
+    for (const auto reserved : mount->featureObjects)
+        if (reserved == identity) return true;
+    return false;
+}
+
+static int FatFeatureMutationName(FatFsMountData* mount, const char* path)
+{
+    if (!mount->bootUpdate) return 0;
+    const auto result = f_object_boot_feature_target(&mount->fs, path);
+    return result == FR_OK ? 0 : result == FR_DENIED ? -30 : FrToErrno(result);
+}
+
 static bool FatBootArtifactPinned(const FatFsMountData* mount,uint64_t identity)
 {
     return identity && (identity==mount->bootKeyIdentity || identity==mount->bootKeyDirectory);
@@ -736,14 +759,19 @@ static bool FatImageIdentityLeased(FatFsMountData* mount, uint64_t identity)
 // Legacy pathname opens must check before f_open's CREATE_ALWAYS can mutate.
 // The temporary read-only FIL is only an identity probe, never an alias exposed
 // outside this mutex. Unknown I/O errors fail closed.
-static int FatImagePathAllowedLocked(FatFsMountData* mount,const char* path,bool truncating)
+static int FatPathOpenAllowedLocked(FatFsMountData* mount,const char* path,bool writing,bool truncating)
 {
     // FatFs f_stat does not accept the volume root, which cannot be a
     // leased file. Permit the subsequent directory-open path to handle it.
     if(path && path[0]==char('0'+mount->pdrv) && path[1]==':' && path[2]=='/' && !path[3])return 0;
+    const bool protectedWrite = writing && mount->bootUpdate;
+    if (protectedWrite) {
+        const int guarded = FatFeatureMutationName(mount, path + 2);
+        if (guarded) return guarded;
+    }
     bool any=false;
     for(auto* file=mount->allFiles;file;file=file->allNext)if(file->imageLease){any=true;break;}
-    if(!any && (!truncating || !mount->restrictMediaFiles) &&
+    if(!protectedWrite && !any && (!truncating || !mount->restrictMediaFiles) &&
        ((!mount->bootKeyIdentity && !mount->restrictMediaFiles) || VfsCanAccessSystemFiles()))return 0;
     FILINFO stat{};FRESULT result=f_stat(path,&stat);
     if(result==FR_NO_FILE || result==FR_NO_PATH)return 0;
@@ -753,6 +781,7 @@ static int FatImagePathAllowedLocked(FatFsMountData* mount,const char* path,bool
     if(result!=FR_OK)return FrToErrno(result);
     VnodeStat identity{};int error=!FatFileIdentity(&fil,&identity)?-5:
         FatBootArtifactDenied(mount,identity.ino)?-FVFS_EACCES:
+        (protectedWrite && FatFeatureObject(mount,identity.ino))?-30:
         FatImageIdentityLeased(mount,identity.ino)?-16:0;
     const auto closed=f_close(&fil);
     if(!error && closed==FR_OK && truncating)FatRevokeMediaPublicLocked(mount,identity.ino);
@@ -1225,6 +1254,7 @@ int FatFsGuardInspectReadOnly(uint8_t pdrv,Device* device,const GuardFatProfile&
 #endif
 
 static void FatClassifyBootMediaLocked(FatFsMountData* data);
+static FRESULT FatIndexFeatureObjectsLocked(FatFsMountData* data);
 static bool FatFsMount(uint8_t pdrv, void** mountPriv)
 {
     EnsureLock();
@@ -1232,7 +1262,7 @@ static bool FatFsMount(uint8_t pdrv, void** mountPriv)
     if (!data) { SerialPuts("FATFS_VFS: kmalloc failed for FATFS\n"); return false; }
     __builtin_memset(data, 0, sizeof(FatFsMountData));
     data->pdrv = pdrv;
-    if (!FatFsAcquireDrive(pdrv, &data->intrinsicReadOnly)) { kfree(data); return false; }
+    if (!FatFsAcquireDrive(pdrv, &data->intrinsicReadOnly, &data->bootUpdate)) { kfree(data); return false; }
 
     char fatPath[8];
     fatPath[0] = static_cast<char>('0' + pdrv);
@@ -1240,6 +1270,7 @@ static bool FatFsMount(uint8_t pdrv, void** mountPriv)
 
     KMutexLock(&g_fatLock);
     FRESULT res = f_mount(&data->fs, fatPath, 1);
+    if(res==FR_OK && data->bootUpdate)res=FatIndexFeatureObjectsLocked(data);
     if(res==FR_OK && pdrv!=0)FatClassifyBootMediaLocked(data);
     if (res != FR_OK)
         f_mount(nullptr, fatPath, 0);
@@ -1403,7 +1434,7 @@ static Vnode* FatFsOpen(void* mountPriv, uint8_t pdrv,
     KMutexLock(&g_fatLock);
     // FatFS keeps size/first-cluster metadata in each FIL. Publish pending
     // writers before opening another FIL, then all mutations update aliases.
-    if(FatImagePathAllowedLocked(mount,fatPath,(mode&FA_CREATE_ALWAYS)!=0)) {
+    if(FatPathOpenAllowedLocked(mount,fatPath,(flags&mutation)!=0,(mode&FA_CREATE_ALWAYS)!=0)) {
         KMutexUnlock(&g_fatLock);kfree(file);return nullptr;
     }
     for (auto* writer = file->mount->writableFiles; writer; writer = writer->next) {
@@ -1647,7 +1678,7 @@ static bool FatPathOpenLocked(FatFsMountData* mount,const char* path,bool rename
         if(f_opendir(&directory,path)!=FR_OK)return true;
         VnodeStat identity{};
         bool busy=!FatDirectoryIdentity(&directory,&identity) ||
-            FatBootArtifactPinned(mount,identity.ino) ||
+            FatBootArtifactPinned(mount,identity.ino) || FatFeatureObject(mount,identity.ino) ||
             (!renameSource && FatObjectPinnedLocked(mount,identity.ino));
         if(!busy && mount->allFiles)for(;;) {
             FILINFO child{};
@@ -1665,6 +1696,7 @@ static bool FatPathOpenLocked(FatFsMountData* mount,const char* path,bool rename
     if(f_open(&lookup,path,FA_READ)!=FR_OK)return true;
     VnodeStat identity{};
     bool busy=!FatFileIdentity(&lookup,&identity) || FatBootArtifactPinned(mount,identity.ino) ||
+        FatFeatureObject(mount,identity.ino) ||
         FatObjectPinnedLocked(mount,identity.ino);
     for(auto* file=mount->allFiles;!busy && file;file=file->allNext)
         if(SameFatFile(&lookup,&file->fil))busy=true;
@@ -1681,6 +1713,8 @@ static int FatFsUnlink(void* mountPriv, uint8_t pdrv, const char* relPath)
     if(!BuildFatPath(fatPath,fatPath.capacity(),pdrv,relPath))return -36;
     KMutexLock(&g_fatLock);
     auto* mount=static_cast<FatFsMountData*>(mountPriv);
+    const int feature = FatFeatureMutationName(mount, fatPath + 2);
+    if (feature) { KMutexUnlock(&g_fatLock); return feature; }
     uint64_t identity=0;
     if(FatPathOpenLocked(mount,fatPath,false,&identity)) {
         KMutexUnlock(&g_fatLock);return -16;
@@ -1698,6 +1732,8 @@ static int FatFsMkdir(void* mountPriv, uint8_t pdrv, const char* relPath, uint16
     if(!fatPath.allocate())return -12;
     if(!BuildFatPath(fatPath,fatPath.capacity(),pdrv,relPath))return -36;
     KMutexLock(&g_fatLock);
+    const int feature = FatFeatureMutationName(static_cast<FatFsMountData*>(mountPriv), fatPath + 2);
+    if (feature) { KMutexUnlock(&g_fatLock); return feature; }
     FRESULT res = FatCallWithPath(fatPath + 2, [&] { return f_mkdir(fatPath); });
     KMutexUnlock(&g_fatLock);
     return res == FR_OK ? 0 : (res == FR_EXIST ? -17 : FrToErrno(res));
@@ -1713,6 +1749,9 @@ static int FatFsRename(void* mountPriv, uint8_t pdrv,
        !BuildFatPath(fatNew,fatNew.capacity(),pdrv,newRelPath))return -36;
     KMutexLock(&g_fatLock);
     auto* mount = static_cast<FatFsMountData*>(mountPriv);
+    int feature = FatFeatureMutationName(mount, fatOld + 2);
+    if (!feature) feature = FatFeatureMutationName(mount, fatNew + 2);
+    if (feature) { KMutexUnlock(&g_fatLock); return feature; }
     uint64_t oldIdentity=0,newIdentity=0;
     if(FatPathOpenLocked(mount,fatOld,true,&oldIdentity) ||
        FatPathOpenLocked(mount,fatNew,false,&newIdentity)) {
@@ -1744,6 +1783,21 @@ static uint64_t FatObjectIdentity(const FF_OBJECT& object)
     return (object.object.attr&AM_DIR)?FatDirectoryIdentityBit|(uint64_t{object.object.sclust}+1):
         uint64_t{object.entry_sector}*(FF_MAX_SS/32)+object.entry_offset/32+1;
 }
+static FRESULT FatIndexFeatureObjectsLocked(FatFsMountData* data)
+{
+    FF_OBJECT root{};
+    const auto rootStatus = f_object_root(&data->fs, &root);
+    if (rootStatus != FR_OK) return rootStatus;
+    for (unsigned i = 0; i < sizeof(FeatureRootNames) / sizeof(FeatureRootNames[0]); ++i) {
+        FF_OBJECT object{};
+        const auto result = f_object_lookup(&root, FeatureRootNames[i], &object);
+        if (result == FR_NO_FILE) continue;
+        if (result != FR_OK) return result;
+        data->featureObjects[i] = FatObjectIdentity(object);
+    }
+    return FR_OK;
+}
+
 static FRESULT FatLookupMediaPathLocked(const FF_OBJECT& root,const FatMediaPath& path,
                                       FF_OBJECT& result,uint64_t (&ancestors)[2])
 {
@@ -1942,6 +1996,7 @@ static Vnode* FatObjectOpen(VfsObject* object,int flags,int* error)
     if (flags & VFS_O_WRITE) FatDiagnosticPath(object, nullptr, writePath, sizeof(writePath));
     KMutexLock(&g_fatLock);
     *error=FatBootArtifactDenied(retained->mount,object->identity)?-FVFS_EACCES:
+        ((flags&VFS_O_WRITE) && FatFeatureObject(retained->mount,object->identity))?-30:
         FatImageIdentityLeased(retained->mount,object->identity)?-16:FatFlushWritersLocked(retained->mount);
     if(!*error && directory) {
         auto* dir=static_cast<DIR*>(kmalloc(sizeof(DIR)));
@@ -1992,7 +2047,8 @@ static Vnode* FatObjectCreate(VfsObject* parent,const char* name,int flags,uint1
     FatDiagnosticPath(parent, name, file->writePath, sizeof(file->writePath));
     BYTE mode=(flags&VFS_O_WRITE)?FA_WRITE:FA_READ;if(flags&VFS_O_READWRITE)mode|=FA_READ;
     KMutexLock(&g_fatLock);
-    *error=FatFlushWritersLocked(dir->mount);
+    *error=dir->location.object.sclust ? 0 : FatFeatureMutationName(dir->mount,name);
+    if(!*error)*error=FatFlushWritersLocked(dir->mount);
     if(!*error){
         FRESULT result=FatCallWithPath(file->writePath, [&] {
             return f_object_create(&dir->location, name, &file->fil, mode);
@@ -2028,7 +2084,8 @@ static int FatObjectMkdir(VfsObject* parent,const char* name,uint16_t)
     if(!dir->directory)return -20;
     if(dir->mount->intrinsicReadOnly)return -30;
     KMutexLock(&g_fatLock);
-    int error=FatFlushWritersLocked(dir->mount);
+    int error=dir->location.object.sclust ? 0 : FatFeatureMutationName(dir->mount,name);
+    if(!error)error=FatFlushWritersLocked(dir->mount);
     if(!error){FRESULT result=f_object_mkdir(&dir->location,name);
         if(result!=FR_OK){error=result==FR_EXIST?-17:FrToErrno(result);
             if(error==-FVFS_EIO)PoisonFatDriveLocked(dir->mount->pdrv,error);}}
@@ -2038,7 +2095,7 @@ static int FatObjectMkdir(VfsObject* parent,const char* name,uint16_t)
 // Any other retained reference or FIL must keep the FAT directory slot alive.
 static bool FatMutationBusyLocked(FatFsMountData* mount,uint64_t identity)
 {
-    if(FatBootArtifactPinned(mount,identity))return true;
+    if(FatBootArtifactPinned(mount,identity) || FatFeatureObject(mount,identity))return true;
     for(auto* object=mount->objects;object;object=object->next) {
         if(object->object.identity!=identity)continue;
         if(__atomic_load_n(&object->object.references,__ATOMIC_ACQUIRE)!=1)return true;
@@ -2055,7 +2112,8 @@ static int FatObjectRemove(VfsObject* parent,const char* name,bool directory)
     if(!dir->directory)return -20;
     if(dir->mount->intrinsicReadOnly)return -30;
     KMutexLock(&g_fatLock);
-    int error=FatFlushWritersLocked(dir->mount);
+    int error=dir->location.object.sclust ? 0 : FatFeatureMutationName(dir->mount,name);
+    if(!error)error=FatFlushWritersLocked(dir->mount);
     FF_OBJECT child{};
     if(!error) {
         FRESULT result=f_object_lookup(&dir->location,name,&child);
@@ -2079,7 +2137,8 @@ static int FatObjectRename(VfsObject* oldParent,const char* oldName,VfsObject* n
     if(from->mount!=to->mount)return -18;
     if(from->mount->intrinsicReadOnly)return -30;
     KMutexLock(&g_fatLock);
-    int error=FatFlushWritersLocked(from->mount);
+    int error=to->location.object.sclust ? 0 : FatFeatureMutationName(to->mount,newName);
+    if(!error)error=FatFlushWritersLocked(from->mount);
     FF_OBJECT source{},target{};
     if(!error) {
         FRESULT result=f_object_lookup(&from->location,oldName,&source);

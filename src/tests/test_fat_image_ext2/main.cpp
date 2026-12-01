@@ -137,7 +137,7 @@ VirtualAddress VmmAllocPages(uint64_t count,uint64_t,MemTag,uint16_t){
 }
 void VmmFreePages(VirtualAddress address,uint64_t){void* p=reinterpret_cast<void*>(address.raw());{std::lock_guard<std::mutex> lock(trackingLock);assert(frames.erase(p)==1);}std::free(p);}
 int FatFsFlushDrive(uint8_t drive){return drive>1||failLowerFlush?-5:0;}
-bool FatFsAcquireDrive(uint8_t drive,bool* ro){if(drive>1||driveAcquired[drive])return false;driveAcquired[drive]=true;*ro=drive==1 && mediaReadOnly;return true;}
+bool FatFsAcquireDrive(uint8_t drive,bool* ro,bool* bootUpdate){if(bootUpdate)*bootUpdate=false;if(drive>1||driveAcquired[drive])return false;driveAcquired[drive]=true;*ro=drive==1 && mediaReadOnly;return true;}
 void FatFsReleaseDrive(uint8_t drive){assert(drive<2 && driveAcquired[drive]);driveAcquired[drive]=false;}
 bool FatFsDriveReadOnly(uint8_t drive){return drive==1 && mediaReadOnly;}
 extern "C" int DeviceWrite(Device* device,uint64_t offset,const void* bytes,uint64_t size){return device->ops->write(device,offset,bytes,size);}

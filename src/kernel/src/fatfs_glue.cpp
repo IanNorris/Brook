@@ -31,6 +31,7 @@ static Device* g_fatfsDrives[FATFS_MAX_DRIVES] = {};
 static bool g_driveReadOnly[FATFS_MAX_DRIVES] = {};
 static bool g_driveMounted[FATFS_MAX_DRIVES] = {};
 static bool g_driveExclusive[FATFS_MAX_DRIVES] = {};
+static bool g_driveBootUpdate[FATFS_MAX_DRIVES] = {};
 static bool g_drivePrivateBootWriter[FATFS_MAX_DRIVES] = {};
 static IrqSpinLock g_driveLock;
 // FatFS ignores some secondary-FAT/FSInfo write results. Report any such
@@ -128,6 +129,7 @@ static bool BindDrive(uint8_t pdrv, Device* dev, bool exclusive, bool bootReadOn
     g_fatfsDrives[pdrv] = dev;
     g_driveReadOnly[pdrv] = readOnly;
     g_driveExclusive[pdrv] = exclusive;
+    g_driveBootUpdate[pdrv] = false;
     __atomic_store_n(&g_fatfsWriteErrors[pdrv], 0, __ATOMIC_RELAXED);
     IrqSpinLockRelease(&g_driveLock, flags);
     SerialPrintf("FatFS: drive %u → '%s'\n", pdrv, dev->name);
@@ -141,6 +143,7 @@ bool FatFsSetBootStickWritable(uint8_t pdrv, Device* dev, bool writable)
     const bool ok = g_fatfsDrives[pdrv] == dev && !g_driveMounted[pdrv] && !g_driveExclusive[pdrv];
     if (ok) {
         g_driveReadOnly[pdrv] = !writable;
+        g_driveBootUpdate[pdrv] = writable;
         __atomic_store_n(&g_fatfsWriteErrors[pdrv], 0, __ATOMIC_RELAXED);
     }
     IrqSpinLockRelease(&g_driveLock, flags);
@@ -177,12 +180,16 @@ void FatFsReleasePrivateBootWriter(uint8_t pdrv) {
 bool FatFsBindBootReadOnlyDrive(uint8_t pdrv, Device* dev) {return BindDrive(pdrv,dev,false,true);}
 bool FatFsBindExclusiveDrive(uint8_t pdrv, Device* dev) {return BindDrive(pdrv,dev,true);}
 
-bool FatFsAcquireDrive(uint8_t pdrv, bool* readOnly)
+bool FatFsAcquireDrive(uint8_t pdrv, bool* readOnly, bool* bootUpdate)
 {
     if (pdrv >= FATFS_MAX_DRIVES || !readOnly) return false;
     const auto flags = IrqSpinLockAcquire(&g_driveLock);
     const bool valid = g_fatfsDrives[pdrv] && !g_driveMounted[pdrv] && !g_driveExclusive[pdrv];
-    if (valid) { g_driveMounted[pdrv] = true; *readOnly = g_driveReadOnly[pdrv]; }
+    if (valid) {
+        g_driveMounted[pdrv] = true;
+        *readOnly = g_driveReadOnly[pdrv];
+        if (bootUpdate) *bootUpdate = g_driveBootUpdate[pdrv];
+    }
     IrqSpinLockRelease(&g_driveLock, flags);
     return valid;
 }
