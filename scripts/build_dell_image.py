@@ -39,6 +39,7 @@ KERNEL_OPTIONS = {
     'BROOK_BDW_RPS_TRIAL': 'ON', 'BROOK_GPU_SUBMISSION_TIMING': 'ON',
     # The Dell has one panel: leave the multi-output desktop paths out.
     'BROOK_MULTI_OUTPUT': 'OFF',
+    'BROOK_KERNEL_OPTIMIZE_SIZE': 'ON',
 }
 # Options accepted by --kernel-option, mapped to the verifier flag each needs (None = none needed).
 VERIFY_ALLOW = {

@@ -834,6 +834,13 @@ if(BROOK_KERNEL_GC_SECTIONS)
     target_link_options(kernel PRIVATE --gc-sections)
 endif()
 
+# Dell guarded pairs must fit the installed loader's 8 MiB ELF limit.
+# Keep the usual performance optimization level for other builds.
+option(BROOK_KERNEL_OPTIMIZE_SIZE "Optimize the Release kernel for file size" OFF)
+if(BROOK_KERNEL_OPTIMIZE_SIZE)
+    target_compile_options(kernel PRIVATE "$<$<AND:$<CONFIG:Release>,$<COMPILE_LANGUAGE:C,CXX>>:-Os>")
+endif()
+
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON CACHE BOOL "" FORCE)
 
 # ---------------------------------------------------------------------------
