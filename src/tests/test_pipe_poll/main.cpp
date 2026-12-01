@@ -47,7 +47,9 @@ int main() {
     }
     for(bool reverse : {false,true}) {
         PipeBuffer pipe;Process tasks[3], ordinary;
-        pipe.readers=pipe.writers=1;pipe.readerWaiter=&ordinary;
+        pipe.readers=pipe.writers=1;
+        PipeReadWaiter reader{&ordinary};
+        CHECK(pipe.prepareReadWait(reader,false)==PipeReadWait::Registered);
         PipePollGroup groups[3];
         for(unsigned j=0;j<3;++j) {unsigned i=reverse?2-j:j;CHECK(groups[i].add(&pipe,&tasks[i],1));}
         CHECK(pipe.pollHolds==3 && pipe.readers==1 && pipe.writers==1);
@@ -56,7 +58,24 @@ int main() {
         // Every transition notifies again: a wake may precede a later block.
         PipePollNotify(&pipe,1);
         for(auto& p:tasks)CHECK(p.wakes==2);
-        CHECK(pipe.readerWaiter==&ordinary);
+        CHECK(pipe.readWaiters==&reader && ordinary.wakes==0);
+        pipe.removeReadWait(reader);
+    }
+    {
+        PipeBuffer pipe;Process a,b,c;
+        pipe.writers=1;
+        PipeReadWaiter first{&a}, cancelled{&b}, last{&c};
+        CHECK(pipe.prepareReadWait(first,false)==PipeReadWait::Registered);
+        CHECK(pipe.prepareReadWait(cancelled,false)==PipeReadWait::Registered);
+        CHECK(pipe.prepareReadWait(last,false)==PipeReadWait::Registered);
+        pipe.removeReadWait(cancelled);
+        SpinLockAcquire(&pipe.lock);
+        pipe.wakeReadersLocked(WakeProcess);
+        SpinLockRelease(&pipe.lock);
+        CHECK(a.wakes==1 && b.wakes==0 && c.wakes==1 && !pipe.readWaiters);
+        pipe.removeReadWait(first);
+        pipe.removeReadWait(last);
+        CHECK(!pipe.readWaiters);
     }
     CHECK(allocations==0);
     {

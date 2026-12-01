@@ -394,12 +394,9 @@ static int64_t WriteToPinnedFdByType(Process* proc,FdEntry* fde,uint64_t fd,
             written += chunk;
             if (written > 0)
             {
-                Process* reader = pipe->readerWaiter;
-                if (reader)
-                {
-                    pipe->readerWaiter = nullptr;
-                    WakeProcess(reader);
-                }
+                SpinLockAcquire(&pipe->lock);
+                pipe->wakeReadersLocked(WakeProcess);
+                SpinLockRelease(&pipe->lock);
                 PipeWakeEpoll(pipe, 1);
                 break;
             }
@@ -411,8 +408,9 @@ static int64_t WriteToPinnedFdByType(Process* proc,FdEntry* fde,uint64_t fd,
             {
                 pipe->writerWaiter = nullptr;
                 written += chunk;
-                Process* reader = pipe->readerWaiter;
-                if (reader) { pipe->readerWaiter = nullptr; WakeProcess(reader); }
+                SpinLockAcquire(&pipe->lock);
+                pipe->wakeReadersLocked(WakeProcess);
+                SpinLockRelease(&pipe->lock);
                 PipeWakeEpoll(pipe, 1);
                 break;
             }
@@ -591,41 +589,41 @@ int64_t CopySockAddrToUser(uint64_t address, uint64_t addrLen, const void* value
     return 0;
 }
 
-static int64_t PipeReadSome(Process* proc,FdEntry* fde,char* dst,uint64_t count)
+static int64_t PipeReadBuffer(Process* proc,PipeBuffer* pipe,const FdEntry* endpoint,char* dst,uint64_t count)
 {
     KernelOperationGuard operation(proc);
     if(!count)return 0;
-    if(!FdPipeRead(fde))return -EBADF;
-    auto* pipe=FdPipe(fde);
-        for (;;)
-        {
-            uint32_t got = pipe->read(dst, static_cast<uint32_t>(count));
-            if (got > 0)
-            {
-                // Wake blocked writer
-                SpinLockAcquire(&pipe->lock);
-                Process* writer=pipe->writerWaiter;pipe->writerWaiter=nullptr;
-                if(writer)WakeProcess(writer);
-                SpinLockRelease(&pipe->lock);
-                return static_cast<int64_t>(got);
-            }
-
-            Process* self = ProcessCurrent();
-            switch (pipe->prepareReadWait(self, (FdStatus(fde) & 0x800) != 0)) {
-                case PipeReadWait::Retry: continue;
-                case PipeReadWait::Eof: return 0;
-                case PipeReadWait::WouldBlock: return -EAGAIN;
-                case PipeReadWait::Registered: break;
-            }
-            // Use timed wakeup to recheck writer count periodically
-            // (avoids permanent deadlock if close notification was missed)
-            self->wakeupTick = ApicTickCount() + 10; // recheck every ~10ms
-            SchedulerBlock(self);
-            pipe->removeReadWait(self);
-            if (HasReadInterruptSignal()) {
-                return -EINTR;
-            }
+    Process* self=ProcessCurrent();
+    for (;;) {
+        const uint32_t got=pipe->read(dst,static_cast<uint32_t>(count));
+        if (got) {
+            SpinLockAcquire(&pipe->lock);
+            auto* writer=pipe->writerWaiter;
+            pipe->writerWaiter=nullptr;
+            if(writer)WakeProcess(writer);
+            SpinLockRelease(&pipe->lock);
+            return got;
         }
+
+        PipeReadWaiter waiter{self};
+        switch (pipe->prepareReadWait(waiter,endpoint && (FdStatus(endpoint)&0x800))) {
+            case PipeReadWait::Retry: continue;
+            case PipeReadWait::Eof: return 0;
+            case PipeReadWait::WouldBlock: return -EAGAIN;
+            case PipeReadWait::Registered: break;
+        }
+        self->wakeupTick=0;
+        SchedulerBlockInterruptible(self);
+        pipe->removeReadWait(waiter);
+        if (ProcessFatalPending(self) || HasReadInterruptSignal()) return -EINTR;
+    }
+}
+
+static int64_t PipeReadSome(Process* proc,FdEntry* fde,char* dst,uint64_t count)
+{
+    if(!count)return 0;
+    if(!FdPipeRead(fde))return -EBADF;
+    return PipeReadBuffer(proc,FdPipe(fde),fde,dst,count);
 }
 
 // Bytes a device read produces are collected in kernel memory and flushed
@@ -1181,25 +1179,9 @@ int64_t sys_read(uint64_t fd, uint64_t bufAddr, uint64_t count,
         // The ring copy runs under pipe->lock; read into kernel memory first.
         char staged[4096];
 
-        for (;;)
-        {
-            uint32_t got = pipe->read(staged, static_cast<uint32_t>(
-                count > 4096 ? 4096 : count));
-            if (got > 0)
-                return CopyToUser(bufAddr, staged, got) ? static_cast<int64_t>(got) : -EFAULT;
-
-            uint32_t wr = __atomic_load_n(&pipe->writers, __ATOMIC_ACQUIRE);
-            if (wr == 0) return 0;
-
-            Process* self = ProcessCurrent();
-            pipe->readerWaiter = self;
-            self->wakeupTick = ApicTickCount() + 10;
-            SchedulerBlock(self);
-            if (HasReadInterruptSignal()) {
-                if (pipe->readerWaiter == self) pipe->readerWaiter = nullptr;
-                return -EINTR;
-            }
-        }
+        const int64_t got=PipeReadBuffer(proc,pipe,nullptr,staged,count>sizeof(staged)?sizeof(staged):count);
+        if(got<=0)return got;
+        return CopyToUser(bufAddr,staged,got)?got:-EFAULT;
     }
 
     // A plain read consumes (and closes) ancillary rights accompanying bytes.

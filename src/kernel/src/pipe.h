@@ -44,6 +44,11 @@ struct PipeChunk {
 
 enum class PipeReadWait { Retry, Eof, WouldBlock, Registered };
 
+struct PipeReadWaiter {
+    Process* process;
+    PipeReadWaiter* next = nullptr;
+};
+
 // Live/dead markers. A pipe or poll subscription reached through a stale
 // pointer traps at the first touch instead of corrupting a reused block, so
 // the panic RIP names the stale user (crash decoder) rather than a later victim.
@@ -79,7 +84,9 @@ struct PipeBuffer
     bool destroyPending = false;
 
     // Waiter processes (set before blocking, cleared on wake)
-    Process* volatile readerWaiter = nullptr;
+    // Stack registrations owned by the blocked reads. Insertion, notification
+    // and removal all take lock so a waker never references a returned stack.
+    PipeReadWaiter* readWaiters = nullptr;
     Process* volatile writerWaiter = nullptr;
     // Dedicated kernel terminal reader. Registration/removal and wake execute
     // under lock, with the terminal thread retaining itself until removal.
@@ -148,8 +155,7 @@ struct PipeBuffer
     // Buffered bytes take precedence over EOF and nonblocking EAGAIN. This
     // closes the arrival-before-registration race; the scheduler's pending
     // wake flag handles a notification after registration but before block.
-    // This retains the existing single-waiter model, not a general wait queue.
-    PipeReadWait prepareReadWait(Process* self, bool nonblocking)
+    PipeReadWait prepareReadWait(PipeReadWaiter& waiter, bool nonblocking)
     {
         SpinLockAcquire(&lock);
         PipeReadWait result;
@@ -157,16 +163,35 @@ struct PipeBuffer
         else if (__atomic_load_n(&writers, __ATOMIC_ACQUIRE) == 0)
             result = PipeReadWait::Eof;
         else if (nonblocking) result = PipeReadWait::WouldBlock;
-        else { readerWaiter = self; result = PipeReadWait::Registered; }
+        else { addReadWaitLocked(waiter); result = PipeReadWait::Registered; }
         SpinLockRelease(&lock);
         return result;
     }
 
-    void removeReadWait(Process* self)
+    void addReadWaitLocked(PipeReadWaiter& waiter)
+    {
+        waiter.next = readWaiters;
+        readWaiters = &waiter;
+    }
+
+    void removeReadWait(PipeReadWaiter& waiter)
     {
         SpinLockAcquire(&lock);
-        if (readerWaiter == self) readerWaiter = nullptr;
+        auto** link = &readWaiters;
+        while (*link && *link != &waiter) link = &(*link)->next;
+        if (*link) *link = waiter.next;
+        waiter.next = nullptr;
         SpinLockRelease(&lock);
+    }
+
+    void wakeReadersLocked(void (*wake)(Process*))
+    {
+        while (readWaiters) {
+            auto* waiter = readWaiters;
+            readWaiters = waiter->next;
+            waiter->next = nullptr;
+            wake(waiter->process);
+        }
     }
 
     // Allocate before taking the spinlock. Only packet-enabled pipes pay for

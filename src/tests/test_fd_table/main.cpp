@@ -610,12 +610,13 @@ static void TestPipeReadRegistration()
     PipeBuffer pipe{};
     pipe.data = storage; pipe.capacity = sizeof(storage); pipe.writers = 1;
     auto* self = reinterpret_cast<brook::Process*>(uintptr_t(0x1000));
+    brook::PipeReadWaiter wait{self};
     char byte = 0;
     CHECK(pipe.read(&byte, 1) == 0, "initial read observes empty pipe");
     CHECK(pipe.write("x", 1) == 1, "producer wins before wait preparation");
-    CHECK(pipe.prepareReadWait(self, false) == PipeReadWait::Retry,
+    CHECK(pipe.prepareReadWait(wait, false) == PipeReadWait::Retry,
           "arrival before registration retries instead of sleeping");
-    CHECK(pipe.readerWaiter == nullptr, "retry publishes no waiter");
+    CHECK(pipe.readWaiters == nullptr, "retry publishes no waiter");
     CHECK(pipe.read(&byte, 1) == 1 && byte == 'x', "retry drains arriving byte");
 
     CHECK(pipe.read(&byte, 1) == 0, "read before final write observes empty");
@@ -623,22 +624,22 @@ static void TestPipeReadRegistration()
     brook::SpinLockAcquire(&pipe.lock);
     __atomic_store_n(&pipe.writers, 0, __ATOMIC_RELEASE);
     brook::SpinLockRelease(&pipe.lock);
-    CHECK(pipe.prepareReadWait(self, false) == PipeReadWait::Retry,
+    CHECK(pipe.prepareReadWait(wait, false) == PipeReadWait::Retry,
           "final bytes win over EOF after writer closes");
-    CHECK(pipe.prepareReadWait(self, true) == PipeReadWait::Retry,
+    CHECK(pipe.prepareReadWait(wait, true) == PipeReadWait::Retry,
           "final bytes also win for nonblocking read");
     CHECK(pipe.read(&byte, 1) == 1 && byte == 'y', "final byte survives close race");
-    CHECK(pipe.prepareReadWait(self, false) == PipeReadWait::Eof,
+    CHECK(pipe.prepareReadWait(wait, false) == PipeReadWait::Eof,
           "EOF only after all buffered bytes drain");
     pipe.writers = 1;
-    CHECK(pipe.prepareReadWait(self, true) == PipeReadWait::WouldBlock,
+    CHECK(pipe.prepareReadWait(wait, true) == PipeReadWait::WouldBlock,
           "empty live nonblocking pipe returns EAGAIN");
-    CHECK(pipe.readerWaiter == nullptr, "nonblocking read publishes no waiter");
-    CHECK(pipe.prepareReadWait(self, false) == PipeReadWait::Registered,
+    CHECK(pipe.readWaiters == nullptr, "nonblocking read publishes no waiter");
+    CHECK(pipe.prepareReadWait(wait, false) == PipeReadWait::Registered,
           "empty live blocking pipe registers waiter");
-    CHECK(pipe.readerWaiter == self, "waiter is visible before blocking");
-    pipe.removeReadWait(self);
-    CHECK(pipe.readerWaiter == nullptr, "wake or interruption removes registration");
+    CHECK(pipe.readWaiters == &wait, "waiter is visible before blocking");
+    pipe.removeReadWait(wait);
+    CHECK(pipe.readWaiters == nullptr, "interruption removes registration");
 }
 
 // ---------------------------------------------------------------------------
