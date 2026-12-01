@@ -45,7 +45,8 @@ parser.add_argument('--client'); parser.add_argument('--display'); parser.add_ar
 args, _ = parser.parse_known_args()
 open({record!r} + '/helper.json', 'w').write(__import__('json').dumps(dict(
     argv=sys.argv, display=args.display, pulse=args.pulse_server,
-    software=os.environ.get('LIBGL_ALWAYS_SOFTWARE'), ui_scale=os.environ.get('STEAM_FORCE_DESKTOPUI_SCALING'))))
+    software=os.environ.get('LIBGL_ALWAYS_SOFTWARE'), ui_scale=os.environ.get('STEAM_FORCE_DESKTOPUI_SCALING'),
+    wow64=os.environ.get('PROTON_USE_WOW64'))))
 env = dict(os.environ, DISPLAY=args.display, PULSE_SERVER=args.pulse_server or '')
 steam = args.client + '/steamrt64/steam'
 sys.exit(subprocess.call([steam, {fake_steam!r}], executable=sys.executable, env=env))
@@ -70,6 +71,8 @@ send(18, 0, struct.pack('<IIIB3xI', wid, 67, 31, 8, len(cls)) + cls)
 send(8, 0, struct.pack('<I', wid)); sync()
 pactl = subprocess.run(['pactl', 'info'], capture_output=True, text=True)
 open(record + '/pactl.txt', 'w').write(pactl.stdout + pactl.stderr)
+open(record + '/proton-env.txt', 'w').write(subprocess.check_output(
+    [{python!r}, '-c', 'import os; print(os.environ.get("PROTON_USE_WOW64", ""))'], text=True))
 stubborn = subprocess.Popen([{python!r}, '-c',
     'import os,signal,time; os.setsid(); signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(600)'])
 open(record + '/stubborn.pid', 'w').write(str(stubborn.pid))
@@ -173,6 +176,8 @@ class LauncherTest(unittest.TestCase):
         self.assertIn('Server Name: pulseaudio', (self.record / 'pactl.txt').read_text())
         helper = json.loads((self.record / 'helper.json').read_text())
         self.assertEqual(helper['display'], self.display)
+        self.assertEqual(helper['wow64'], '1')
+        self.assertEqual((self.record / 'proton-env.txt').read_text().strip(), '1')
         self.assertTrue(helper['pulse'].startswith('unix:' + str(self.root / 'run')))
         self.assertIsNone(helper['software'])  # rootless GPU mode: no forced llvmpipe
         self.assertEqual(helper['ui_scale'], self.env.get('BROOK_STEAM_UI_SCALE'))

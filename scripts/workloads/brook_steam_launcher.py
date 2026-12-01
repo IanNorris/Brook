@@ -810,7 +810,9 @@ class Steam:
             raise RuntimeError(f'{report["display"]} has no GLX extension; use --xephyr (software) or --allow-no-glx')
 
     def environment(self):
-        env = dict(os.environ)
+        # Steam launches install-script evaluators before per-game launch
+        # options are applied. Let Steam and every Proton child inherit this.
+        env = dict(os.environ, PROTON_USE_WOW64='1')
         extra = {}
         if self.args.xephyr:
             env.update(DISPLAY=':0', LIBGL_ALWAYS_SOFTWARE='1')  # Xephyr itself is a :0 client
