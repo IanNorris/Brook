@@ -3960,10 +3960,13 @@ bool NvdChannelSubmit(uint32_t chan, const uint64_t* va, const uint32_t* dw,
     return ok;
 }
 bool g_completionMsiNotify = false;
+uint64_t g_completionFencePushes = 0;
 bool NvdChanSubmit(void*, uint32_t chan, const uint64_t* va, const uint32_t* dw,
                    const uint8_t* np, uint32_t n, uint32_t seq) {
-    return NvdChannelSubmit(chan, va, dw, np, n, seq,
-                            __atomic_load_n(&g_completionMsiNotify, __ATOMIC_ACQUIRE));
+    const bool notify = __atomic_load_n(&g_completionMsiNotify, __ATOMIC_ACQUIRE);
+    const bool submitted = NvdChannelSubmit(chan, va, dw, np, n, seq, notify);
+    if (submitted && notify) __atomic_fetch_add(&g_completionFencePushes, uint64_t(1), __ATOMIC_RELAXED);
+    return submitted;
 }
 uint32_t NvdChanCompleted(void*, uint32_t chan) {
     if (chan >= nvd::kMaxChans || !nvd::g_chan[chan].used) return 0;
@@ -4568,6 +4571,7 @@ void CompletionMsiVerb(int operation) {
     } else if (operation < 0) StopCompletionIrq();
     const auto flags = IrqSpinLockAcquire(&g_completionMsiLock);
     out.kb("armed", __atomic_load_n(&g_completionMsiNotify, __ATOMIC_ACQUIRE));
+    out.kd("fence_pushes", __atomic_load_n(&g_completionFencePushes, __ATOMIC_RELAXED));
     out.kd("handled", g_completionInterrupts);
     out.kd("unexpected", g_completionRejected);
     out.kd("watchdog_checks", NvDrmCompletionIrqWatchdogs());

@@ -65,7 +65,6 @@ bool g_pollerStarted = false;
 IrqSpinLock g_completionLock;
 BdwWaitSlots<Process, 1> g_completionWaiter;
 bool g_completionIrqActive = false;
-bool g_completionIrqSeen = false;
 uint64_t g_completionWatchdogs = 0;
 void SignalCompletionWorkerLocked() {
     g_completionWaiter.Signal([](Process* worker) {
@@ -74,7 +73,7 @@ void SignalCompletionWorkerLocked() {
     });
 }
 
-void WaitForCompletionWorker(uint64_t generation, uint64_t ms, bool queued, bool inflight) {
+void WaitForCompletionWorker(uint64_t generation, uint64_t ms, bool inflight) {
     if (!__atomic_load_n(&g_completionIrqActive, __ATOMIC_ACQUIRE)) {
         SchedulerSleepMs(ms);
         return;
@@ -83,7 +82,6 @@ void WaitForCompletionWorker(uint64_t generation, uint64_t ms, bool queued, bool
     unsigned slot = 0;
     const auto flags = IrqSpinLockAcquire(&g_completionLock);
     const auto arm = g_completionIrqActive ? g_completionWaiter.Arm(self, generation, slot) : BdwWaitArm::Full;
-    if (g_completionIrqSeen && inflight && !queued) ms = 8;
     IrqSpinLockRelease(&g_completionLock, flags);
     if (arm == BdwWaitArm::Stale) return;
     if (arm == BdwWaitArm::Full) { SchedulerSleepMs(ms); return; }
@@ -156,7 +154,7 @@ void Poller(void*) {
         }
         const uint64_t now = ApicTickCount();
         if (queued || inflight) last_busy = now;
-        WaitForCompletionWorker(generation, now - last_busy < kHotMs ? 1 : 20, queued, inflight);
+        WaitForCompletionWorker(generation, now - last_busy < kHotMs ? 1 : 20, inflight);
     }
 }
 bool Register(NvDrmFile* f, bool add) {
@@ -229,7 +227,6 @@ void NvDrmPublish(const nvdrm::DeviceInfo& info, const nvdrm::Backend* backend) 
 void NvDrmCompletionIrqSetActive(bool active) {
     const auto flags = IrqSpinLockAcquire(&g_completionLock);
     __atomic_store_n(&g_completionIrqActive, active, __ATOMIC_RELEASE);
-    g_completionIrqSeen = false;
     SignalCompletionWorkerLocked();
     IrqSpinLockRelease(&g_completionLock, flags);
 }
@@ -240,10 +237,7 @@ uint64_t NvDrmCompletionIrqWatchdogs() {
 
 void NvDrmCompletionIrqNotify() {
     const auto flags = IrqSpinLockAcquire(&g_completionLock);
-    if (g_completionIrqActive) {
-        g_completionIrqSeen = true;
-        SignalCompletionWorkerLocked();
-    }
+    if (g_completionIrqActive) SignalCompletionWorkerLocked();
     IrqSpinLockRelease(&g_completionLock, flags);
 }
 
