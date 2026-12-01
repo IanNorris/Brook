@@ -44,6 +44,9 @@ struct NvGlassDamageFrames {
     bool SameStream(const NvGlassDamageUpdate& u) const {
         return serial && owner==u.owner && display==u.display;
     }
+    bool Accepted(uint64_t renderer,uint64_t layout,uint64_t frame) const {
+        return frame && owner==renderer && display==layout && serial==frame;
+    }
     bool Continuous(const NvGlassDamageUpdate& u) const {
         return SameStream(u) && serial==u.base;
     }

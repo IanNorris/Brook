@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 #include "desktop_layers_abi.h"
 #include "gpu_output_abi.h"
+#include "brook_outputs.h"
 #include "desktop_buffer_age.h"
 #include "brook_debug_frame.h"
 #include "renderer.h"
@@ -460,9 +461,10 @@ static uint64_t idle_until(void){
 /* Shadow uses the same scene checks without accessing the client plane. */
 static int direct_scanout_evaluate(int dominant,const struct BrookDesktopLayers *layers,const struct DesktopTrackState *track,
                                    const struct DesktopGpuOffer *offer,int sampled,const struct DesktopOverlayFrameState *overlay,
-                                   int shellOpen,int ringActive,uint32_t width,uint32_t height,struct DesktopDirectBuffer *layout){
+                                   int shellOpen,int ringActive,int32_t originX,int32_t originY,
+                                   uint32_t width,uint32_t height,struct DesktopDirectBuffer *layout){
     if(g_app.direct==DIRECT_MODE_OFF && !g_nvFullscreenCopy)return 0;
-    struct DesktopDirectScene s={.dominant=dominant,.layers=layers->layers,.count=layers->count,.ringActive=ringActive,
+    struct DesktopDirectScene s={.dominant=dominant,.originX=originX,.originY=originY,.layers=layers->layers,.count=layers->count,.ringActive=ringActive,
         .kernelCapable=g_nvFullscreenCopy || g_app.direct==DIRECT_MODE_SHADOW || g_clientScanoutCap,.overlayBands=shellOpen!=0};
     if(dominant>=0 && (unsigned)dominant<layers->count){
         const struct BrookDesktopLayer *l=&layers->layers[dominant];
@@ -475,16 +477,19 @@ static int direct_scanout_evaluate(int dominant,const struct BrookDesktopLayers 
         }else if(offer){const struct BrookGpuWindowPacket *p=&offer->packet;
             s.buffer=(struct DesktopDirectBuffer){p->width,p->height,p->stride,p->offset,p->fourcc,0,p->words,
                 0,0,p->width,p->height,l->clientWidth,l->clientHeight};}
-        for(unsigned i=(unsigned)dominant+1;i<layers->count;++i)
-            if(track->windows[i].hasChrome)++s.overlayBands;
+        for(unsigned i=(unsigned)dominant+1;i<layers->count;++i){
+            const struct DesktopTrackWindow *w=&track->windows[i];
+            if(w->hasChrome && desktop_direct_overlaps(w->chromeX,w->chromeY,w->chromeWidth,w->chromeHeight,
+                                                       originX,originY,width,height))++s.overlayBands;
+        }
         if((l->flags&BROOK_DESKTOP_LAYER_HAS_OPACITY) &&
            (l->flags&BROOK_DESKTOP_LAYER_OPACITY_MASK)!=BROOK_DESKTOP_LAYER_OPACITY_MASK)s.buffer.fourcc=0;
     }
     for(uint32_t i=0;i<overlay->bands.count && i<BROOK_DESKTOP_OVERLAY_MAX_BANDS;++i){const struct BrookDesktopOverlayBand *b=&overlay->bands.bands[i];
-        if(b->width && b->height && b->x<(int64_t)width && b->y<(int64_t)height && (int64_t)b->x+b->width>0 && (int64_t)b->y+b->height>0)++s.overlayBands;}
+        if(desktop_direct_overlaps(b->x,b->y,b->width,b->height,originX,originY,width,height))++s.overlayBands;}
     {const struct DesktopOverlayCursorState *c=&overlay->cursor;
-     s.cursorVisible=c->visible && c->width && c->height && c->x<(int64_t)width && c->y<(int64_t)height &&
-         (int64_t)c->x+c->width>0 && (int64_t)c->y+c->height>0;}
+     s.cursorVisible=c->visible && desktop_direct_overlaps(c->x,c->y,c->width,c->height,
+                                                          originX,originY,width,height);}
     const enum DesktopDirectReason reason=desktop_direct_eligible(&s,width,height);
     ++g_direct.evaluated;++g_direct.reasons[reason];g_direct.last=(int)reason;
     const int eligible=reason==DESKTOP_DIRECT_OK;
@@ -1555,7 +1560,7 @@ static int render_frame(int drm,struct RenderContext *ctx,uint32_t *visible,uint
         const int ring=ctx->scanoutCount && (g_clientScanoutCap?direct_scanout_ring_active(&scanout):g_scanoutActive);
         const int ringBusy=scanout.armed!=UINT32_MAX || scanout.queued!=UINT32_MAX;
         if(direct_scanout_evaluate(dominant,&layers,track,offer,offer && desktop_gpu_offer_retained(offer),
-                                   &frameOverlay,focus.shell,ring,width,height,&layout) &&
+                                   &frameOverlay,focus.shell,ring,0,0,width,height,&layout) &&
            quiescent && !g_directMachine.fullDrawOwed && direct_scanout_frame(offer,&layout,frame,ringBusy)){
             result=2;stage="client_scanout";goto done;
         }
@@ -1701,22 +1706,41 @@ static int render_frame(int drm,struct RenderContext *ctx,uint32_t *visible,uint
         }
         ctx->scanoutImage=ringImage;ctx->output=g_ringFds[ringImage];
     }
-    if(g_nvFullscreenCopy && dominant>=0 && (focus.state&BROOK_WINDOW_STATE_FULLSCREEN)){
-        struct DesktopGpuOffer *offer=layerOffer[dominant];
-        struct DesktopDirectBuffer layout={0};
-        if(offer && desktop_gpu_offer_retained(offer) &&
-           direct_scanout_evaluate(dominant,&layers,track,offer,1,&frameOverlay,
-                                   focus.shell,1,width,height,&layout) &&
-           !desktop_gpu_offer_tiled(offer) && direct_scanout_fence_ready(offer->fence)){
+    if(g_nvFullscreenCopy && (focus.state&BROOK_WINDOW_STATE_FULLSCREEN)){
+        int focused=-1;
+        for(unsigned i=0;i<layers.count;++i)
+            if(layers.layers[i].window==focus.window && layers.layers[i].incarnation==focus.incarnation)
+                focused=(int)i;
+        struct brook_outputs_header header={0};
+        struct brook_output_desc outputs[BROOK_OUTPUTS_MAX];
+        const long reported=focused<0?0:brook_wm_get_outputs(&header,outputs,BROOK_OUTPUTS_MAX);
+        for(long i=0;i<reported && i<BROOK_OUTPUTS_MAX;++i){
+            const struct brook_output_desc *head=&outputs[i];
+            if(!(head->flags&BROOK_OUTPUT_ENABLED))continue;
+            const int wholeDesktop=!head->x && !head->y && head->width==width && head->height==height;
+            // On a mixed desktop, the other head must already show the
+            // previous scene, and the new scene must leave its pixels alone.
+            if(!wholeDesktop && (!g_nvRegionalDraw || !g_nvPresentedSequence || !tracked ||
+               !desktop_direct_damage_within(&damage,head->x,head->y,head->width,head->height)))continue;
+            struct DesktopGpuOffer *offer=layerOffer[focused];
+            struct DesktopDirectBuffer layout={0};
+            if(!offer || !desktop_gpu_offer_retained(offer) || desktop_gpu_offer_tiled(offer) ||
+               !direct_scanout_evaluate(focused,&layers,track,offer,1,&frameOverlay,
+                   focus.shell,1,head->x,head->y,head->width,head->height,&layout) ||
+               !direct_scanout_fence_ready(offer->fence))continue;
             const struct BrookGpuWindowIdentity *id=&offer->packet.identity;
-            const struct BrookGpuNvFullscreenCopy request={
+            const struct BrookGpuNvFullscreenHeadCopy request={.copy={
                 .display=identity.display,.incarnation=id->incarnation,.primeFd=offer->buffer,
                 .providerSocket=g_gpuChannel.peer,.window=id->window,
-                .width=width,.height=height,.stride=layout.stride*4u};
-            if(!syscall(BROOK_SYS_GPU_HANDOFF_CTL,BROOK_GPU_HANDOFF_NV_FULLSCREEN_COPY,&request,0,0,0,0)){
-                for(unsigned i=0;i<DESKTOP_GPU_OFFERS;++i)
-                    if(&g_gpuChannel.offers[i]!=offer)
-                        desktop_gpu_channel_unselect(&g_gpuChannel,&g_gpuChannel.offers[i],frame);
+                .width=head->width,.height=head->height,.stride=layout.stride*4u},
+                .output=head->id,.baseline=g_nvPresentedSequence};
+            const int fullscreenOp=wholeDesktop?BROOK_GPU_HANDOFF_NV_FULLSCREEN_COPY:
+                BROOK_GPU_HANDOFF_NV_FULLSCREEN_HEAD_COPY;
+            const void *wire=wholeDesktop?(const void *)&request.copy:(const void *)&request;
+            if(!syscall(BROOK_SYS_GPU_HANDOFF_CTL,fullscreenOp,wire,0,0,0,0)){
+                for(unsigned o=0;o<DESKTOP_GPU_OFFERS;++o)
+                    if(&g_gpuChannel.offers[o]!=offer)
+                        desktop_gpu_channel_unselect(&g_gpuChannel,&g_gpuChannel.offers[o],frame);
                 frameDirect=1;
                 ctx->nvOutputReady=0;
                 timing[4]=monotonic_ns();
@@ -2159,7 +2183,7 @@ static int render_frame(int drm,struct RenderContext *ctx,uint32_t *visible,uint
         if(pointerOnly){++g_app.pointerOnly;if(dominant>=0)++g_app.pointerOnlyDriven;}
         if(g_app.direct==DIRECT_MODE_SHADOW)
             (void)direct_scanout_evaluate(dominant,&layers,track,dominant>=0?layerOffer[dominant]:NULL,
-                dominant>=0 && frameSources[dominant].commit,&frameOverlay,focus.shell,ctx->scanoutCount && g_scanoutActive,width,height,NULL);
+                dominant>=0 && frameSources[dominant].commit,&frameOverlay,focus.shell,ctx->scanoutCount && g_scanoutActive,0,0,width,height,NULL);
         return 1;
     }
     if(status==BROOK_VK_UNCERTAIN){

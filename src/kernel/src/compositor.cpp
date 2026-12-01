@@ -6443,14 +6443,15 @@ bool CompositorRefreshClientScanoutLease(uint64_t owner)
 int64_t CompositorPresentNvGlass(uint64_t owner, uint64_t display, void* prime,
                                  uint32_t width, uint32_t height, uint32_t stride,
                                  uint32_t fullscreenWindow, uint64_t incarnation,
-                                 const NvGlassDamageUpdate* damage)
+                                 const NvGlassDamageUpdate* damage, uint32_t fullscreenOutput, uint64_t fullscreenBaseline)
 {
     CompositorMutexGuard frame(&g_linearDisplayFrameLock);
     CompositorMutexGuard geometry(&g_scanoutMappingLock);
     const uint64_t now=ApicTickCount();
     if (SessionLocked())return -11;
     if (!owner || !display || display!=g_displayGeneration ||
-        width!=g_deskWidth || height!=g_deskHeight) return -116;
+        ((!fullscreenWindow || fullscreenOutput==NvGlassAnyOutput) &&
+         (width!=g_deskWidth || height!=g_deskHeight))) return -116;
     if (!DesktopNvRendererOwnedBy(owner) || g_gopWriter || !g_presentLease.CanAcquire(owner,now))
         return -16;
     if (!WmIsActive() || !TtyDisplaySuppressed() || BootLogoActive() ||
@@ -6458,22 +6459,39 @@ int64_t CompositorPresentNvGlass(uint64_t owner, uint64_t display, void* prime,
 
     OutputLayout layout;
     CompositorGetOutputs(layout);
-    if (fullscreenWindow) {
-        // A different output must never receive a copy of this client.
-        unsigned enabled = 0;
-        for (uint32_t i = 0; i < layout.count; ++i) enabled += layout.enabled(i);
-        CapturePrivacy privacy{};
-        if (enabled != 1 || !WmTaskbarHidden() ||
-            !WmClientScanoutWindowMatches(fullscreenWindow, incarnation, width, height, privacy, true) ||
-            privacy.count) return -95;
-    }
+    uint32_t retained=0;
     g_nvGlassLeases.Reset(display);
+    if (fullscreenWindow) {
+        if(fullscreenOutput==NvGlassAnyOutput){
+            for(uint32_t i=0;i<layout.count;++i)if(layout.enabled(i)){
+                if(fullscreenOutput!=NvGlassAnyOutput)return -95;
+                fullscreenOutput=i;
+            }
+        }
+        if(fullscreenOutput>=layout.count || !layout.enabled(fullscreenOutput))return -95;
+        const OutputRect target=layout.rect(fullscreenOutput);
+        CapturePrivacy privacy{};
+        if(width!=target.w || height!=target.h || !WmTaskbarHiddenOn(fullscreenOutput) ||
+           !WmClientScanoutWindowMatches(fullscreenWindow,incarnation,width,height,privacy,true,target.x,target.y) ||
+           privacy.count)return -95;
+        const uint32_t active=g_nvGlassLeases.ActiveMask(display,now,owner);
+        for(uint32_t i=0;i<layout.count;++i)if(i!=fullscreenOutput && layout.enabled(i)){
+            const auto sibling=layout.rect(i);
+            if(sibling.x<target.right() && sibling.right()>target.x &&
+               sibling.y<target.bottom() && sibling.bottom()>target.y)return -95;
+            const uint32_t head=NvGlassOutputHead(layout.backends[i]);
+            if(head==NvGlassHeads || !(active&(1u<<head)) ||
+               !g_scanoutContainsLeasedFrame || g_scanoutNeedsRepair ||
+               !NvGlassRetainedCurrent(head,owner,display,fullscreenBaseline))return -95;
+            retained|=1u<<head;
+        }
+    }
     uint32_t expected=0, presented=0;
     int64_t failure=-95;
     bool repair=false, unsupportedOutput=false, keptOnRetry=false;
     const uint64_t epoch=__atomic_load_n(&g_compositorEpoch,__ATOMIC_ACQUIRE);
     for(uint32_t i=0;i<layout.count;++i) {
-        if(!layout.enabled(i))continue;
+        if(!layout.enabled(i) || (fullscreenWindow && i!=fullscreenOutput))continue;
         const uint32_t head=NvGlassOutputHead(layout.backends[i]);
         if(head==NvGlassHeads) {
             unsupportedOutput=true;
@@ -6507,6 +6525,10 @@ int64_t CompositorPresentNvGlass(uint64_t owner, uint64_t display, void* prime,
         }
     }
     const uint64_t tick=ApicTickCount();
+    expected|=retained;
+    if(presented)
+        for(uint32_t head=0;head<NvGlassHeads;++head)
+            if((retained&(1u<<head)) && !g_nvGlassLeases.Presented(head,owner,tick))return -75;
     const uint32_t active=g_nvGlassLeases.ActiveMask(display,tick,owner);
     if(presented && expected && !unsupportedOutput && (active&expected)==expected) {
         if(!g_presentLease.Acquire(owner,tick,COMPOSITOR_PRESENT_LEASE_MS))return -75;

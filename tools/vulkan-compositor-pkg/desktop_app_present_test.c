@@ -276,8 +276,32 @@ static void test_overlay_capture(void){
     for(uint64_t t=1*MS;t<1000*MS;t+=29*MS)if(desktop_app_overlay_capture_due(1,captures>0,last,t,n)){++captures;last=t;}
     assert(captures>=9 && captures<=10);
 }
+static void test_fullscreen_on_one_head(void){
+    struct BrookDesktopLayer layers[2]={layer(1,10,W,0,W,H),layer(2,20,0,0,W,H)};
+    struct DesktopDirectScene scene={
+        .dominant=0,.originX=W,.layers=layers,.count=2,
+        .gpuSource=1,.offerLayers=1,.buffer=xrgb(W*4,0),
+        .ringActive=1,.kernelCapable=1
+    };
+    assert(desktop_direct_eligible(&scene,W,H)==DESKTOP_DIRECT_OK);
+    layers[1].clientX=1;
+    assert(desktop_direct_eligible(&scene,W,H)==DESKTOP_DIRECT_ABOVE);
+    layers[1].clientX=0;
+    scene.originX=0;
+    assert(desktop_direct_eligible(&scene,W,H)==DESKTOP_DIRECT_NOT_COVERING);
+    assert(desktop_direct_overlaps(W-1,0,2,1,W,0,W,H));
+    assert(!desktop_direct_overlaps(W-1,0,1,1,W,0,W,H));
+
+    struct DesktopDamageSet damage={0};
+    desktop_damage_add(&damage,(struct DesktopDamageRect){W,0,2*W,H},2*W,H);
+    assert(desktop_direct_damage_within(&damage,W,0,W,H));
+    desktop_damage_add(&damage,(struct DesktopDamageRect){W-1,0,W,1},2*W,H);
+    assert(!desktop_direct_damage_within(&damage,W,0,W,H));
+}
+
 int main(void){
     test_dominance();test_changed();test_cadence();test_geometry();test_overlay_capture();test_buffer();test_scene();test_machine();
+    test_fullscreen_on_one_head();
     printf("desktop_app_present_test: ok\n");
     return 0;
 }

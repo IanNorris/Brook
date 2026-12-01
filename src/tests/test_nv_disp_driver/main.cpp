@@ -567,6 +567,9 @@ static void TestGlassDamageFrames(){
     assert(age.serial==3 && (age.slots[1].missing==leftChange));
     age.Commit(next,1,current);
     assert(age.serial==4 && age.SameStream(next));
+    assert(age.Accepted(10,80,4));
+    assert(!age.Accepted(10,80,3) && !age.Accepted(10,80,5));
+    assert(!age.Accepted(11,80,4) && !age.Accepted(10,81,4));
 
     const NvGlassDamageUpdate skipped{10,80,6,5,{10,20,11,21}};
     assert(age.Changed(skipped,left)==full);

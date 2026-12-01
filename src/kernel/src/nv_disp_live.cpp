@@ -1407,11 +1407,22 @@ bool NvGlassIsSecondary(const OutputBackendOps* backend){
     return backend==&g_head1Ops;
 }
 
+bool NvGlassRetainedCurrent(uint32_t head,uint64_t owner,uint64_t display,uint64_t serial){
+    if(!serial || head>=NvGlassHeads)return false;
+    SpinLock* lock=NvAuxSharedLock();
+    if(!SpinLockTryAcquire(lock))return false;
+    const auto& frames=g_presenter[head].glassDamage;
+    const bool valid=NvGlassReadyLocked(head) && frames.Accepted(owner,display,serial);
+    SpinLockRelease(lock);
+    return valid;
+}
+
 int64_t NvGlassPresent(uint32_t head,void* prime,uint32_t width,uint32_t height,
                        uint32_t stride,const OutputRect& rect,uint64_t epoch,bool fullscreenCopy,
                        const NvGlassDamageUpdate* damage){
     NvGlassCrop crop;
-    if(!epoch || head>=NvGlassHeads || !NvGlassFrameCrop(width,height,stride,rect,crop))return -22;
+    const OutputRect source=fullscreenCopy?OutputRect{0,0,rect.w,rect.h}:rect;
+    if(!epoch || head>=NvGlassHeads || !NvGlassFrameCrop(width,height,stride,source,crop))return -22;
     uint64_t video=0;
     const uint64_t extent=uint64_t(height-1)*stride+width*4;
     if(!NvPrimeLinearVram(prime,extent,&video) || !video ||
