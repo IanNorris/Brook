@@ -453,6 +453,13 @@ static void TestGrCompletionRoute() {
     table.subtreeMap[2][0] = table.subtreeMap[2][1] = 3;
     assert(FindGrCompletionRoute(table).notificationTree);
     assert(TuringVfnTopMask(255) == 8);
+    assert(kTuringMsiRearm == 0x088704u);
+    uint32_t topDisable = 0, topEnable = 0, leaf = 0, rearm = ~0u;
+    AckTuringCompletion(&topDisable, &leaf, &topEnable, &rearm, 1, 0x1000);
+    assert(topDisable == 1 && topEnable == 1 && leaf == 0x1000 && rearm == 0);
+    rearm = ~0u;
+    AckTuringCompletion(&topDisable, &leaf, &topEnable, nullptr, 1, 0x1000);
+    assert(rearm == ~0u);
     assert(CanOwnCompletionTree(255, 0, 0, 0, 0x80000000));
     assert(!CanOwnCompletionTree(255, 8, 0, 0, 0x80000000));
     assert(CanOwnCompletionTree(255, 0, 8, 0, 0x80000000));
@@ -526,10 +533,16 @@ int main(int argc, char** argv) {
         const Bar1Map bm = r.Bar1(p.si.bar1_pde);
         if (!bm.ok()) std::fprintf(stderr, "bar1: %s at %s\n", bm.status, bm.stage);
         assert(bm.ok() && bm.committed && bm.invalidated && r.gpu.invalidates == inv0 + 1 && !bm.rm_tree);
-        assert(bm.probes == 3 && bm.probes_equal == 3 && bm.page_shift == 16 && bm.ptes == 4096);
+        assert(bm.probes == 3 && bm.probes_equal == 3 && bm.page_shift == 16 && bm.ptes == 4110);
         assert(r.gpu.reg[0x1700] == 0x1fff0);                      // PRAMIN window restored
         for (uint64_t off = 0; off < (256ull << 20); off += 0x7654321) {
             uint32_t v; r.gpu.SetVram32(off & ~3ull, uint32_t(off)); assert(Rig::Bar1Cpu{&r}(off & ~3ull, &v) && v == uint32_t(off));
+        }
+        {
+            constexpr uint64_t end = 256ull << 20;
+            uint32_t v;
+            assert(Rig::Bar1Cpu{&r}(end - kBar1HostOverfetchGuard - 4, &v));
+            assert(!Rig::Bar1Cpu{&r}(end - kBar1HostOverfetchGuard, &v));
         }
         { Bar1Map again = r.Bar1(p.si.bar1_pde); assert(again.ok() && again.rm_tree && again.rm_tree_sys); }   // previous tree: sysmem
         assert(UnmapBar1Identity(r.gpu, kChipTu104, bm));
@@ -552,7 +565,7 @@ int main(int argc, char** argv) {
         {   // VRAM-resident identity tables: same view, every table page in VRAM, RM's PD3[0] restored after
             const Bar1Map vb = r.Bar1(p.si.bar1_pde, true);
             if (!vb.ok()) std::fprintf(stderr, "bar1 vram: %s at %s\n", vb.status, vb.stage);
-            assert(vb.ok() && vb.committed && vb.probes == 3 && vb.probes_equal == 3 && vb.ptes == 4096);
+            assert(vb.ok() && vb.committed && vb.probes == 3 && vb.probes_equal == 3 && vb.ptes == 4110);
             assert(((vb.pd3_new >> 1) & 3) == 1);                         // PD3[0] target: VRAM (GMMU v2 PDE aperture 2:1 = 1)
             for (uint64_t off = 0; off < (256ull << 20); off += 0x7654321) {
                 uint32_t v; r.gpu.SetVram32(off & ~3ull, uint32_t(off) ^ 0x5a5a5a5au);

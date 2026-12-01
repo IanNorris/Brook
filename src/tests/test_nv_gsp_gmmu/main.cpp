@@ -109,11 +109,12 @@ static void TestCachedRenderMemory() {
     assert(prologue == push + 5);
     auto* retire = EmitCachedRetire(prologue);
     auto* end = EmitRenderFence(retire, 0x123456780ull, 123, true);
-    uint32_t withIrq[8]{};
-    assert(EmitRenderFence(withIrq, 0x123456780ull, 123, true, true) == withIrq + 8);
+    uint32_t withIrq[kUncachedPushSlotBytes / 4]{};
+    assert(EmitRenderFence(withIrq, 0x123456780ull, 123, true, true) == withIrq + 13);
     for (unsigned i = 0; i < 6; ++i) assert(withIrq[i] == retire[i]);
-    assert(withIrq[6] == rm570::host::IncHeader(0, rm570::host::NON_STALL_INTERRUPT, 1));
-    assert(withIrq[7] == 0);
+    const uint32_t irqTail[] = {0x2004000a, 0, 0, 0, 0x28000000,
+        rm570::host::IncHeader(0, rm570::host::NON_STALL_INTERRUPT, 1), 0};
+    assert(!memcmp(withIrq + 6, irqTail, sizeof(irqTail)));
 
     const uint32_t expected[] = {
         0x2004000a, 0, 0, 0, 0x70000000, // clean sysmem invalidate

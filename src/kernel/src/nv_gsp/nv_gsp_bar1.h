@@ -189,6 +189,8 @@ inline bool Bar1Inspect(Bus& bus, const ChipOps& c, Pramin<Bus>& pr, Mem& mem, u
 // `bar1_rd32(off, &v)` reads the CPU's BAR1 mapping at aperture offset `off`
 // (false = not readable). `alloc_page.flush(cpu)` is called for every private
 // table page before the commit (write the CPU cache back for the GMMU walk).
+inline constexpr uint64_t kBar1HostOverfetchGuard = 0x1000;
+
 template <class Bus, class Alloc, class Bar1Read>
 inline Bar1Map MapBar1Identity(Bus& bus, const ChipOps& c, Alloc& alloc_page, uint64_t bar1_pde, uint64_t size,
                                const uint64_t* probe_vram, uint32_t nprobe, Bar1Read bar1_rd32, uint8_t page_shift = 16) {
@@ -198,16 +200,27 @@ inline Bar1Map MapBar1Identity(Bus& bus, const ChipOps& c, Alloc& alloc_page, ui
     if (!Bar1Inspect(bus, c, pr, mem, bar1_pde, size, &r)) { pr.Restore(); return r; }
     r.stage = "build";
     GmmuBuilder<Bar1PtMem<Bus, Alloc>> b{mem, *c.gmmu};
-    if ((page_shift != 16 && page_shift != 21) || !b.Init() || !b.Map(0, 0, size, page_shift, Aperture::Video, 0, false)) {
+    if (page_shift != 16 && page_shift != 21) {
+        r.status = "BAR1 identity page size"; pr.Restore(); return r;
+    }
+    const uint64_t tail = size - (1ull << page_shift);
+    const uint64_t usable = size - kBar1HostOverfetchGuard;
+    // Keep the last 4 KiB unmapped for PCI host overfetch. Only the final
+    // large-page extent needs small PTEs; the static pool stays on 64 KiB.
+    if (!b.Init() || !b.Map(0, 0, tail, page_shift, Aperture::Video) ||
+        !b.Map(tail, tail, usable - tail, 12, Aperture::Video)) {
         r.status = b.err ? b.err : "build"; pr.Restore(); return r;
     }
     r.tables = b.tables; r.ptes = b.ptes; r.page_shift = page_shift;
     r.pd3_new = mem.rd64(b.root_aper, b.root);
     // self-check on the private tree before it is published
-    const uint64_t checks[3] = {0, size / 2 + 0x1234, size - 4};
+    const uint64_t checks[3] = {0, size / 2 + 0x1234, usable - 4};
     for (uint64_t va : checks) {
         const Translation t = GmmuWalk(mem, *c.gmmu, b.root, b.root_aper, va);
         if (!t.ok || t.pa != va || t.aper != Aperture::Video) { r.status = "private tree self-check"; pr.Restore(); return r; }
+    }
+    if (GmmuWalk(mem, *c.gmmu, b.root, b.root_aper, usable).ok) {
+        r.status = "BAR1 overfetch guard mapped"; pr.Restore(); return r;
     }
     if (!mem.vram()) for (uint32_t i = 0; i < mem.n; ++i) alloc_page.flush(mem.cpu_[i]);
     r.stage = "commit";
@@ -219,7 +232,7 @@ inline Bar1Map MapBar1Identity(Bus& bus, const ChipOps& c, Alloc& alloc_page, ui
     r.stage = "probe";
     for (uint32_t i = 0; i < nprobe && i < 4; ++i) {
         const uint64_t a = probe_vram[i] & ~3ull;
-        if (a + 4 > size) continue;
+        if (a > usable - 4) continue;
         uint32_t v = 0;
         r.probe_va[i] = a;
         r.probe_pramin[i] = pr.rd32(a);
