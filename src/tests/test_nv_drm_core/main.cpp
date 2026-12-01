@@ -1430,6 +1430,35 @@ int main() {
         w.flags = DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL; assert(Io(f, NR_SYNCOBJ_WAIT, w) == kEINVAL);   // no fence, no WAIT_FOR_SUBMIT
         w.flags |= DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT; w.timeout_nsec = int64_t(g_now + 3000000);
         assert(Io(f, NR_SYNCOBJ_WAIT, w) == kETIME);
+        struct Arrival {
+            GpuSync* sync;
+            GpuFence* fence;
+            uint64_t deadline;
+            unsigned waits = 0;
+        } event{f.syncs.Get(h), GpuFenceCreate(true), uint64_t(w.timeout_nsec)};
+        assert(event.sync && event.fence);
+        event.deadline = g_now + 3000000;
+        w.timeout_nsec = int64_t(event.deadline);
+        UserAccess notified = U;
+        notified.ctx = &event;
+        notified.now_ns = [](void* ctx) {
+            auto& e = *static_cast<Arrival*>(ctx);
+            // The fence is published after the ioctl checked for it and
+            // before the thread registers to sleep.
+            assert(!e.waits && GpuSyncReplace(e.sync, e.fence));
+            return g_now;
+        };
+        notified.sleep_tick = [](void*) -> bool { assert(false); return false; };
+        notified.sleep_retire = [](void* ctx, uint64_t generation, uint64_t deadline) {
+            auto& e = *static_cast<Arrival*>(ctx);
+            BdwGpuWaiter waiter{};
+            assert(deadline == e.deadline && GpuRetireEventArm(generation, waiter) == BdwWaitArm::Stale);
+            ++e.waits;
+            return true;
+        };
+        assert(SyncobjWait(f, notified, uint64_t(&w)) == 0 && event.waits == 1);
+        GpuFenceUnref(event.fence);
+        GpuSyncUnref(event.sync);
         assert(Io(f, NR_SYNCOBJ_SIGNAL, r) == 0 && Io(f, NR_SYNCOBJ_WAIT, w) == 0);
         DrmSyncobjDestroy d{h, 0}; assert(Io(f, NR_SYNCOBJ_DESTROY, d) == 0 && Io(f, NR_SYNCOBJ_DESTROY, d) == kEINVAL);
     }

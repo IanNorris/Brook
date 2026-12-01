@@ -21,18 +21,29 @@ uint64_t BdwGpuEventGeneration(BdwGpuEvent event){
     auto* q=Queue(uint32_t(event));return q?q->slots.Generation():0;
 }
 
-BdwWaitArm BdwGpuEventArm(BdwGpuEvent event,uint64_t seen,BdwGpuWaiter& waiter){
+static BdwWaitArm ArmGpuEvent(BdwGpuEvent event,uint64_t seen,BdwGpuWaiter& waiter){
     waiter={};auto* q=Queue(uint32_t(event));auto* self=ProcessCurrent();
     if(!q || !self)return BdwWaitArm::Full;
-    // Kill switch: while prompt wakes are off every caller takes its plain
-    // timed sleep, exactly the pre-M4a polling behaviour.
-    if(!BdwPromptWakeEnabled()){BdwPromptWakeCount(BdwPromptWake().refused);return BdwWaitArm::Full;}
     SpinLockAcquire(&q->lock);
     unsigned slot=GpuWaitCapacity;const auto result=q->slots.Arm(self,seen,slot);
     SpinLockRelease(&q->lock);
-    if(result==BdwWaitArm::Armed){waiter.event=uint32_t(event);waiter.slot=slot;waiter.process=self;BdwPromptWakeCount(BdwPromptWake().armed);}
+    if(result==BdwWaitArm::Armed){waiter.event=uint32_t(event);waiter.slot=slot;waiter.process=self;}
+    return result;
+}
+
+BdwWaitArm BdwGpuEventArm(BdwGpuEvent event,uint64_t seen,BdwGpuWaiter& waiter){
+    // While Intel prompt wakes are off its callers use their timed sleep.
+    if(!BdwPromptWakeEnabled()){
+        waiter={};BdwPromptWakeCount(BdwPromptWake().refused);return BdwWaitArm::Full;
+    }
+    const auto result=ArmGpuEvent(event,seen,waiter);
+    if(result==BdwWaitArm::Armed)BdwPromptWakeCount(BdwPromptWake().armed);
     else if(result==BdwWaitArm::Stale)BdwPromptWakeCount(BdwPromptWake().stale);
     return result;
+}
+
+BdwWaitArm GpuRetireEventArm(uint64_t seen,BdwGpuWaiter& waiter){
+    return ArmGpuEvent(BdwGpuEvent::Retire,seen,waiter);
 }
 
 void BdwGpuEventDisarm(BdwGpuWaiter& waiter){

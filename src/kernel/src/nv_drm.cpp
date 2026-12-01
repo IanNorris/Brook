@@ -8,6 +8,7 @@
 #include "apic.h"
 #include "user_copy.h"
 #include "syscall_internal.h"
+#include "syscall_poll.h"
 #include "syscall_time.h"
 #include "kprintf.h"
 #include "memory/mapping_ranges.h"
@@ -40,6 +41,7 @@ const nvdrm::Backend* LockedBackend(const nvdrm::Backend* raw) {
 }
 volatile bool g_published = false;
 bool g_marker = false;   // /etc/nv-drm, read once at publish
+bool g_completionWaitWake = false;
 bool MarkerExists(const char* path) { auto* f = VfsOpen(path, VFS_O_STREAM); if (!f) return false; VfsRelease(f); return true; }
 char g_attrUevent[96], g_attrDevice[16], g_attrSubVendor[16], g_attrSubDevice[16], g_attrRevision[16];
 struct Attr { const char* path; const char* content; };
@@ -184,6 +186,7 @@ void NvDrmPublish(const nvdrm::DeviceInfo& info, const nvdrm::Backend* backend) 
     g_attrs[5] = {"/sys/dev/char/226:130/device/revision", g_attrRevision};
     g_attrs[6] = {nullptr, nullptr};
     g_marker = MarkerExists("/etc/nv-drm");
+    g_completionWaitWake = MarkerExists("/etc/nv-drm-completion-irq");
     __atomic_store_n(&g_published, true, __ATOMIC_RELEASE);
     KPrintf("nv-drm: renderD130 published (chipset %x, device %x, VRAM %lu MiB, %u GPC / %u TPC)%s\n", info.chipset,
             info.pci_device, (unsigned long)(info.vram_bytes >> 20), info.gpc_count, info.tpc_count,
@@ -327,17 +330,20 @@ int64_t NvDrmIoctl(NvDrmFile* f, uint64_t cmd, uint64_t arg) {
         NvDrmFile* file;
         uint32_t sleeps = 0;
         uint64_t maxSleep = 0, maxPollAge = 0;
-    } timing{f};
-    const nvdrm::UserAccess u{trace ? &timing : nullptr,
-        [](void*, void* dst, uint64_t src, uint64_t n) { return CopyFromUser(dst, src, n); },
-        [](void*, uint64_t dst, const void* src, uint64_t n) { return CopyToUser(dst, src, n); },
-        [](void*) { return ClockNowNs(1); },
-        [](void* ctx) {
+        static bool Sleep(void* ctx, uint64_t generation, uint64_t deadline, bool events) {
             Process* self = ProcessCurrent();
             if (!self || HasPendingSignals()) return false;
             const uint64_t begin = ApicTickCount();
-            self->wakeupTick = begin + 1;
+            BdwGpuWaiter waiter{};
+            const auto arm = events ? GpuRetireEventArm(generation, waiter) : BdwWaitArm::Full;
+            if (arm == BdwWaitArm::Stale) return !HasPendingSignals();
+            // Arm first, then block. SchedulerUnblock latches a wake if the
+            // retirement races ahead of the block. A bounded timeout covers
+            // missed notifications and retains the ioctl's absolute deadline.
+            self->wakeupTick = events ? WaitWakeupTick(deadline, arm == BdwWaitArm::Armed ? 20 : 1)
+                                       : begin + 1;
             SchedulerBlockInterruptible(self);
+            if (arm == BdwWaitArm::Armed) BdwGpuEventDisarm(waiter);
             if (auto* t = static_cast<WaitTiming*>(ctx)) {
                 const uint64_t now = ApicTickCount();
                 const uint64_t polled = __atomic_load_n(&t->file->lastPollMs, __ATOMIC_RELAXED);
@@ -347,11 +353,22 @@ int64_t NvDrmIoctl(NvDrmFile* f, uint64_t cmd, uint64_t arg) {
                 ++t->sleeps;
             }
             return !HasPendingSignals();
-        }, caller ? caller->exePath : nullptr};
+        }
+    } timing{f};
+    const nvdrm::UserAccess u{trace ? &timing : nullptr,
+        [](void*, void* dst, uint64_t src, uint64_t n) { return CopyFromUser(dst, src, n); },
+        [](void*, uint64_t dst, const void* src, uint64_t n) { return CopyToUser(dst, src, n); },
+        [](void*) { return ClockNowNs(1); },
+        [](void* ctx) { return WaitTiming::Sleep(ctx, 0, 0, false); },
+        caller ? caller->exePath : nullptr,
+        g_completionWaitWake ? +[](void* ctx, uint64_t generation, uint64_t deadline) {
+            return WaitTiming::Sleep(ctx, generation, deadline, true);
+        } : nullptr};
     // File-class ioctls that sleep (a synchronous VM_BIND behind queued async binds) release
     // the file lock while blocked, so the poller and other threads keep going (28 Nov).
     nvdrm::UserAccess locked = u;
     locked.ctx = f;
+    locked.sleep_retire = nullptr;
     locked.sleep_tick = [](void* ctx) {
         auto* file = static_cast<NvDrmFile*>(ctx);
         Process* self = ProcessCurrent(); if (!self || HasPendingSignals()) return false;

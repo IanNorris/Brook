@@ -125,6 +125,16 @@ struct UserAccess {
     // File state it checked before the sleep.
     bool (*sleep_tick)(void* ctx);
     const char* executable = nullptr;
+    // Optional event wait. The caller samples the generation before looking
+    // at the fence, so a notification racing with registration is visible.
+    bool (*sleep_retire)(void* ctx, uint64_t generation, uint64_t deadline) = nullptr;
+
+    uint64_t retire_generation() const {
+        return sleep_retire ? BdwGpuEventGeneration(BdwGpuEvent::Retire) : 0;
+    }
+    bool wait_retire(uint64_t generation, uint64_t deadline) const {
+        return sleep_retire ? sleep_retire(ctx, generation, deadline) : sleep_tick(ctx);
+    }
 };
 
 constexpr uint32_t kMaxChannels = 16, kMaxObjects = 8, kMaxSyncobjs = 256;
@@ -328,7 +338,9 @@ inline int64_t SyncobjWait(File& f, const UserAccess& u, uint64_t arg) {
     const bool all = w.flags & DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL, submit = w.flags & DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT;
     int64_t rc = 0;
     nvgpustats::WaitProbe probe; bool unsubmitted = false;
+    const uint64_t deadline = w.timeout_nsec < 0 ? 0 : uint64_t(w.timeout_nsec);
     for (;;) {
+        const uint64_t generation = u.retire_generation();
         uint32_t done = 0, first = ~0u; bool missing = false, failed = false;
         for (uint32_t i = 0; i < w.count_handles; ++i) {
             GpuFence* fe = GpuSyncAcquire(s[i]);
@@ -340,9 +352,9 @@ inline int64_t SyncobjWait(File& f, const UserAccess& u, uint64_t arg) {
         unsubmitted = missing;
         if (missing && !submit) { rc = kEINVAL; break; }
         if ((all && done == w.count_handles) || (!all && done)) { w.first_signaled = first; rc = failed ? -5 : 0; break; }
-        if (u.now_ns(u.ctx) >= uint64_t(w.timeout_nsec < 0 ? 0 : w.timeout_nsec)) { rc = kETIME; break; }
+        if (u.now_ns(u.ctx) >= deadline) { rc = kETIME; break; }
         probe.BeforeSleep();
-        const bool awake = u.sleep_tick(u.ctx);
+        const bool awake = u.wait_retire(generation, deadline);
         probe.AfterSleep();
         if (!awake) { rc = -4; break; }   // -EINTR
     }
@@ -406,7 +418,9 @@ inline int64_t TimelineWait(File& f, const UserAccess& u, uint64_t arg) {
                avail = w.flags & DRM_SYNCOBJ_WAIT_FLAGS_WAIT_AVAILABLE;
     int64_t rc = 0;
     nvgpustats::WaitProbe probe; bool unsubmitted = false;
+    const uint64_t deadline = w.timeout_nsec < 0 ? 0 : uint64_t(w.timeout_nsec);
     for (;;) {
+        const uint64_t generation = u.retire_generation();
         uint32_t done = 0, first = ~0u; bool missing = false, failed = false;
         for (uint32_t i = 0; i < w.count_handles; ++i) {
             GpuFence* fe = SyncPointFence(s[i], pt[i]);
@@ -418,9 +432,9 @@ inline int64_t TimelineWait(File& f, const UserAccess& u, uint64_t arg) {
         unsubmitted = missing;
         if (missing && !submit && !avail) { rc = kEINVAL; break; }
         if ((all && done == w.count_handles) || (!all && done)) { w.first_signaled = first; rc = failed ? -5 : 0; break; }
-        if (u.now_ns(u.ctx) >= uint64_t(w.timeout_nsec < 0 ? 0 : w.timeout_nsec)) { rc = kETIME; break; }
+        if (u.now_ns(u.ctx) >= deadline) { rc = kETIME; break; }
         probe.BeforeSleep();
-        const bool awake = u.sleep_tick(u.ctx);
+        const bool awake = u.wait_retire(generation, deadline);
         probe.AfterSleep();
         if (!awake) { rc = -4; break; }
     }
@@ -790,11 +804,12 @@ inline int64_t WaitCpuPrep(const UserAccess& u, const CpuPrep& c, const CpuPrepF
     if (!fences.exec && !fences.implicit) return 0;
     const uint64_t deadline = u.now_ns(u.ctx) + 15000000000ull;   // nouveau: 15 s, then -EBUSY
     for (;;) {
+        const uint64_t generation = u.retire_generation();
         const uint32_t exec = fences.exec ? GpuFenceState(fences.exec) : 1;
         const uint32_t implicit = fences.implicit ? GpuFenceState(fences.implicit) : 1;
         if (exec && implicit) return exec == 2 || implicit == 2 ? -5 : 0;
         if ((c.flags & CPU_PREP_NOWAIT) || u.now_ns(u.ctx) >= deadline) return kEBUSY;
-        if (!u.sleep_tick(u.ctx)) return -4;
+        if (!u.wait_retire(generation, deadline)) return -4;
     }
 }
 
