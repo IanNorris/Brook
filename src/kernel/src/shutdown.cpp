@@ -1,4 +1,5 @@
 #include "shutdown.h"
+#include "boot_stick.h"
 #include "system_notification.h"
 #include "hda_observe.h"
 #include "window.h"
@@ -45,7 +46,7 @@ void VfsSyncFailureLog(int stage, uint8_t pdrv, const void* callback, int error,
             unsigned(pdrv),callback,error,ignoredVolatile?" ignored at shutdown (volatile backing)":"");
 }
 namespace {
-enum class Phase { Empty,Prompting,Rejected,Closing,Services,Cleanup,Syncing,Ready,Committing,Failed,Cancelled };
+enum class Phase { Empty,CheckingTrial,Prompting,Rejected,Closing,Services,Cleanup,Syncing,Ready,Committing,Failed,Cancelled };
 struct Operation {
     char id[33];Phase phase;bool restart,automatic,cancel,commit,acLoss;
     bool forceRequested,forceDispatched,forceClosingRestart;
@@ -56,7 +57,8 @@ struct Operation {
     int error;
     RestartPrompt prompt;
     RestartReason reason;
-    bool forceRestart;
+    bool forceRestart,trialChoice,keepTrial;
+    char previousBuild[48];
 };
 Operation operations[64]{};int current=-1;SpinLock lock{};
 bool workerStarted=false,powerOff=false,powerRestart=false,irreversible=false;
@@ -91,9 +93,10 @@ WmDebugWindow workerWindows[WM_MAX_WINDOWS];
 // Status and blockers for the current request (under lock). The last status
 // byte is never written, so an unlocked reader always finds a terminator.
 ShutdownBlockerReport blockerReport{};
-void RequestDesktopPower(bool restart,bool acLoss);
+void RequestDesktopPower(bool restart,bool acLoss,bool powerMenu=false);
 const char* Name(Phase phase) {
     switch(phase) {
+    case Phase::CheckingTrial:return "checking_trial";
     case Phase::Prompting:return "prompting";case Phase::Rejected:return "rejected";
     case Phase::Empty:return "missing";case Phase::Closing:return "closing";
     case Phase::Services:return "services";case Phase::Cleanup:return "cleanup";
@@ -361,10 +364,34 @@ void Worker(void*) {
         }
         int selected;Operation op{};bool captured,ready,polling;uint32_t windows;
         SpinLockAcquire(&lock);selected=current;if(selected>=0)op=operations[selected];captured=closeCaptured;ready=admissionReady;polling=closePolling;windows=guiRemaining;SpinLockRelease(&lock);
+        if(selected>=0 && op.phase==Phase::CheckingTrial) {
+            char previous[48]{};
+            const bool trial = BootStickReadTrialPrevious(previous);
+            bool admit = false;
+            SpinLockAcquire(&lock);
+            if(current==selected && operations[selected].phase==Phase::CheckingTrial) {
+                auto& currentOp=operations[selected];
+                if(trial) {
+                    currentOp.trialChoice=true;
+                    memcpy(currentOp.previousBuild,previous,sizeof(previous));
+                    currentOp.prompt.Begin(ApicTickCount(),restartTimeout,true,false);
+                    currentOp.phase=Phase::Prompting;
+                } else {
+                    BeginClosing(currentOp);
+                    admit=true;
+                }
+            }
+            SpinLockRelease(&lock);
+            if(admit) {
+                WmSetLaunchInhibited(true);DebugJobsSetLaunchInhibited(true);
+                SpinLockAcquire(&lock);admissionReady=true;SpinLockRelease(&lock);
+            }
+            CompositorMarkDirty();CompositorWake();
+        }
         if(selected>=0 && op.phase==Phase::Prompting) {
             bool proceed=false;
             SpinLockAcquire(&lock);
-            if (current==selected && operations[selected].prompt.Tick(ApicTickCount())) {
+            if (current==selected && !operations[selected].trialChoice && operations[selected].prompt.Tick(ApicTickCount())) {
                 BeginClosing(operations[selected]);
                 operations[selected].automatic=true;
                 proceed=true;
@@ -472,7 +499,17 @@ void Worker(void*) {
             // All fallible sync/cleanup precedes this single selected write.
             // Keep the quiesced kernel available for diagnostics if it returns;
             // the panic-only SMP halt API cannot provide recoverable failure.
+            if(op.keepTrial) {
+                const int kept=BootStickSetTrialKeep(true);
+                if(kept) {
+                    KLog("shutdown: could not save one more trial boot (%d)",kept);
+                    SetPhase(selected,Phase::Failed,kept);
+                    continue;
+                }
+            }
             if(PlatformPowerIssue(op.restart))SchedulerSleepMs(1000);
+            if(op.keepTrial && BootStickSetTrialKeep(false))
+                KLog("shutdown: could not withdraw one more trial boot after reset returned");
             SetPhase(selected,Phase::Failed,-5);
         }
         SchedulerSleepMs(25);
@@ -554,11 +591,11 @@ void ShutdownStart() {
     if(worker){if(PlatformPowerGetPlan().efiEntry)worker->cpuAffinity=0;workerStarted=true;SchedulerAddProcess(worker);}
 }
 bool ShutdownLaunchAllowed() {
-    SpinLockAcquire(&lock);const bool result=!irreversible&&(current<0||!Active(operations[current].phase)||operations[current].phase==Phase::Prompting);SpinLockRelease(&lock);return result;
+    SpinLockAcquire(&lock);const bool result=!irreversible&&(current<0||!Active(operations[current].phase)||(operations[current].phase==Phase::Prompting || operations[current].phase==Phase::CheckingTrial));SpinLockRelease(&lock);return result;
 }
 namespace {
 void HandleShutdownCommand(const char* id,const char* verb,char state[24],int* error,
-                           bool automatic,bool acLoss,bool fromBridge=false) {
+                           bool automatic,bool acLoss,bool fromBridge=false,bool powerMenu=false) {
     *error=0;bool admitted=false;int found=-1,empty=-1;
     const bool forceRestart=!strcmp(verb,"restart_force");
     const bool bootUpdate=!strcmp(verb,"restart_boot");
@@ -568,6 +605,7 @@ void HandleShutdownCommand(const char* id,const char* verb,char state[24],int* e
     const bool start=!strcmp(verb,"shutdown") || restart;
     const RestartReason reason=bootUpdate ? RestartReason::BootUpdate :
         softwareUpdate ? RestartReason::SoftwareUpdate : fromBridge ? RestartReason::Agent : RestartReason::None;
+    const bool probeTrial=powerMenu && restart && BootStickBootedTrial();
     const bool promptEligible=fromBridge && (agentRestart || bootUpdate);
     const bool desktop=promptEligible && WmIsActive() && ShellServiceHasSession() && CompositorGetPhysFb(nullptr);
     SpinLockAcquire(&lock);
@@ -585,7 +623,8 @@ void HandleShutdownCommand(const char* id,const char* verb,char state[24],int* e
             op.reason=restart ? reason : RestartReason::None;
             op.forceRestart=forceRestart;
             op.prompt.Begin(ApicTickCount(),restartTimeout,desktop,forceRestart);
-            if(op.prompt.decision==RestartDecision::Prompting)op.phase=Phase::Prompting;
+            if(probeTrial)op.phase=Phase::CheckingTrial;
+            else if(op.prompt.decision==RestartDecision::Prompting)op.phase=Phase::Prompting;
             else BeginClosing(op);
             if (fromBridge && (bootUpdate || softwareUpdate) && restartPending!=RestartReason::BootUpdate)
                 restartPending=reason;
@@ -605,7 +644,7 @@ void HandleShutdownCommand(const char* id,const char* verb,char state[24],int* e
             else op.forceRequested=true;
         }
         if(!strcmp(verb,"cancel")) {
-            if(op.phase==Phase::Prompting) {
+            if(op.phase==Phase::CheckingTrial || op.phase==Phase::Prompting) {
                 op.prompt.Choose(RestartDecision::Rejected);
                 op.phase=Phase::Rejected;
             } else if(op.phase==Phase::Closing) op.cancel=true;
@@ -645,10 +684,10 @@ void HandleShutdownCommand(const char* id,const char* verb,char state[24],int* e
     }
     CompositorMarkDirty();CompositorWake();
 }
-void RequestDesktopPower(bool restart,bool acLoss) {
+void RequestDesktopPower(bool restart,bool acLoss,bool powerMenu) {
     char id[33];const auto n=__atomic_add_fetch(&desktopSequence,1ULL,__ATOMIC_RELAXED);
     for(unsigned i=0;i<32;++i)id[i]=i<16?'d':"0123456789abcdef"[(n>>((31-i)*4))&15];id[32]=0;
-    char state[24];int error;HandleShutdownCommand(id,restart?"restart":"shutdown",state,&error,true,acLoss);
+    char state[24];int error;HandleShutdownCommand(id,restart?"restart":"shutdown",state,&error,true,acLoss,false,powerMenu);
     if(error)__atomic_store_n(&desktopNotice,error==-95?"Requested power transition is unavailable on this machine":"Another shutdown operation is pending",__ATOMIC_RELEASE);
     else __atomic_store_n(&desktopNotice,static_cast<const char*>(nullptr),__ATOMIC_RELEASE);
 }
@@ -660,6 +699,7 @@ void ShutdownBridgeCommand(const char* id,const char* verb,char state[24],int* e
     HandleShutdownCommand(id,verb,state,error,false,false,true);
 }
 void ShutdownDesktopRequest(bool restart) {RequestDesktopPower(restart,false);}
+void ShutdownRestartFromPowerMenu() {RequestDesktopPower(true,false,true);}
 
 ShutdownRestartStatus ShutdownRestartPromptStatus(const char* requestId) {
     SpinLockAcquire(&lock);
@@ -670,7 +710,7 @@ ShutdownRestartStatus ShutdownRestartPromptStatus(const char* requestId) {
             if (operations[i].id[0] && !strcmp(operations[i].id,requestId)) {slot=i;break;}
     }
     ShutdownRestartStatus status{restartPending,RestartDecision::Bypassed,0,0,
-        restartPending!=RestartReason::None,false};
+        restartPending!=RestartReason::None,false,false,{}};
     if (slot>=0 && operations[slot].restart && (requestId || operations[slot].phase==Phase::Prompting)) {
         const auto& op=operations[slot];
         status.reason=op.reason;
@@ -678,6 +718,8 @@ ShutdownRestartStatus ShutdownRestartPromptStatus(const char* requestId) {
         status.remainingSeconds=op.prompt.Remaining(ApicTickCount());
         status.token=uint32_t(slot)+1;
         status.automatic=op.automatic;
+        status.trialChoice=op.trialChoice;
+        memcpy(status.previousBuild,op.previousBuild,sizeof(status.previousBuild));
     }
     SpinLockRelease(&lock);
     return status;
@@ -699,7 +741,7 @@ void ShutdownRestartPendingNow() {
     SpinLockAcquire(&lock);const auto reason=restartPending;SpinLockRelease(&lock);
     if (reason!=RestartReason::None) RequestDesktopPower(true,false);
 }
-void ShutdownRestartPromptChoose(uint32_t token,bool restart) {
+void ShutdownRestartPromptChoose(uint32_t token,bool restart,bool keepTrial) {
     bool proceed=false;
     SpinLockAcquire(&lock);
     if (current>=0 && uint32_t(current)+1==token) {
@@ -707,6 +749,7 @@ void ShutdownRestartPromptChoose(uint32_t token,bool restart) {
         if (op.phase==Phase::Prompting &&
             op.prompt.Choose(restart?RestartDecision::Accepted:RestartDecision::Rejected)) {
             if (restart) {
+                op.keepTrial=op.trialChoice && keepTrial;
                 BeginClosing(op);
                 op.automatic=true;
                 proceed=true;
@@ -790,6 +833,7 @@ static const char* DescribePhase(Phase phase,bool restart,bool live=false,bool c
     if(phase==Phase::Closing&&cancelling)return "Cancelling - reopening the desktop";
     if(live&&(phase==Phase::Closing||phase==Phase::Services||phase==Phase::Cleanup)&&blockerReport.status[0])return blockerReport.status;
     switch(phase) {
+    case Phase::CheckingTrial:return "Checking the trial build";
     case Phase::Prompting:return "Waiting for restart confirmation";
     case Phase::Rejected:return "Restart rejected";
     case Phase::Closing:return "Closing apps - resolve save dialogs, or Cancel";

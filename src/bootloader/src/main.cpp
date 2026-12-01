@@ -351,7 +351,7 @@ extern "C" EFI_STATUS EFIAPI EfiMain(EFI_HANDLE imageHandle, EFI_SYSTEM_TABLE* s
     if (g_bootConfig.stickSets) {
         // Volume identity is reported even for a legacy-file boot.
         (void)stickSet;
-        timing.flags |= brook::BootTimingBootStick;
+        timing.flags |= brook::BootTimingBootStick | brook::BootTimingTrialKeep;
         bootProtocol.bootStick = bootStick;
     }
     timing.kernelJumpTsc = ReadTsc();

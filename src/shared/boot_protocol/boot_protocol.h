@@ -104,6 +104,7 @@ constexpr uint32_t BootTimingBootStick = 1u << 6; // bootStick (volume identity 
 constexpr uint32_t BootTimingHeadless  = 1u << 7; // no GOP: framebuffer is a loader-reserved RAM surface nobody scans out
 
 constexpr uint32_t BootTimingFeatureFiles = 1u << 8;
+constexpr uint32_t BootTimingTrialKeep = 1u << 9;
 
 struct BootTiming
 {

@@ -543,7 +543,7 @@ int BootStickReadFeatureHistory(uint64_t slot, void* bytes, uint64_t& actual, ui
 
 // Caller holds g_lock. There is no user-writable mount during the window.
 template<typename Operation>
-static int WithPrivateFeatureEsp(Operation operation) {
+static int WithPrivateFeatureEsp(Operation operation, bool finalSync = false) {
     if (g_armed || g_storeDisk) return -16;
     if (g_stick.set != BROOK_STICK_ROOT) return -19;
     if (const int armed = ArmLocked(BROOK_BOOT_STICK_RO)) return armed;
@@ -555,7 +555,7 @@ static int WithPrivateFeatureEsp(Operation operation) {
     if (!parent || g_stick.firstLba > ~uint64_t{0} / 512 || g_stick.sectors > ~uint64_t{0} / 512)
         return -19;
     const DeviceWriteWindow range{g_stick.firstLba * 512, g_stick.sectors * 512};
-    if (!DeviceReservePrivateBootWrite(parent, range)) return -16;
+    if (!DeviceReservePrivateBootWrite(parent, range, finalSync)) return -16;
 
     const int opened = SetWindow(true);
     const int committed = opened ? opened : operation(g_pdrv, g_partition);
@@ -566,6 +566,52 @@ static int WithPrivateFeatureEsp(Operation operation) {
         return -5;
     }
     return committed;
+}
+
+bool BootStickBootedTrial() {
+    return (BootTimingHandoffFlags() & BootTimingTrialKeep) &&
+        g_enabled && g_stickPresent && g_stick.set == BROOK_STICK_ROOT &&
+        g_stick.trial == BROOK_STICK_TRIAL_STARTED;
+}
+
+bool BootStickReadTrialPrevious(char (&out)[48]) {
+    if (!BootStickBootedTrial()) return false;
+    KMutexLock(&g_lock);
+    const bool armed = !ArmLocked(BROOK_BOOT_STICK_RO);
+    const bool available = armed && [&] {
+        const auto read = [](const char* path, void* data, unsigned bytes) {
+            auto* file = VfsOpen(path, VFS_O_STREAM);
+            if (!file) return -2;
+            uint64_t offset = 0;
+            const int count = VfsRead(file, data, bytes, &offset);
+            VfsRelease(file);
+            return count;
+        };
+        uint8_t current[BROOK_STICK_SET_BYTES + 1]{}, previous[BROOK_STICK_SET_BYTES + 1]{};
+        if (g_runningLocation != BROOK_STICK_ROOT ||
+            read(BROOK_BOOT_STICK_MOUNT "/SET.BIN", current, sizeof(current)) != int(BROOK_STICK_SET_BYTES) ||
+            read(BROOK_BOOT_STICK_MOUNT "/PREV/SET.BIN", previous, sizeof(previous)) != int(BROOK_STICK_SET_BYTES) ||
+            !BrookStickSetValid(current) || !BrookStickSetValid(previous)) return false;
+        char payload[BROOK_STICK_PAYLOAD_ID_BYTES]{};
+        const int count = read(BROOK_BOOT_STICK_MOUNT "/TRIAL.RUN", payload, sizeof(payload));
+        if (count < 1 || count != int(strlen(BrookStickSetPayloadId(current))) ||
+            memcmp(payload, BrookStickSetPayloadId(current), count)) return false;
+        memcpy(out, BrookStickSetPayloadId(previous), BROOK_STICK_PAYLOAD_ID_BYTES);
+        return true;
+    }();
+    if (armed) DisarmLocked();
+    KMutexUnlock(&g_lock);
+    return available;
+}
+
+int BootStickSetTrialKeep(bool rearm) {
+    if (!BootStickBootedTrial() || !DeviceFinalSyncOwner()) return -19;
+    KMutexLock(&g_lock);
+    const int result = WithPrivateFeatureEsp([&](uint8_t drive, Device* partition) {
+        return FatFsSetBootStickTrialKeep(drive, partition, rearm);
+    }, true);
+    KMutexUnlock(&g_lock);
+    return result;
 }
 
 int BootStickCommitFeatureKeep(const features::Journal& expected, const features::TrialState& kept,

@@ -1,3 +1,4 @@
+#include "../../shared/update/stick_set.h"
 #include "path_buffer.h"
 #include "fatfs_vfs.h"
 #include "../../shared/update/feature_flag_boot.h"
@@ -1245,6 +1246,55 @@ static int WithPrivateFeatureFat(uint8_t pdrv, Device* device, Operation operati
     FatFsReleasePrivateBootWriter(pdrv);
     KMutexUnlock(&g_fatLock);
     return result;
+}
+
+int FatFsSetBootStickTrialKeep(uint8_t pdrv, Device* device, bool rearm) {
+    if (pdrv >= FF_VOLUMES || pdrv > 9) return -FVFS_EINVAL;
+    return WithPrivateFeatureFat(pdrv, device, [&](FeatureFatJournal& files) {
+        char keep[] = "0:/TRIAL.KPT";
+        keep[0] += pdrv;
+        const auto remove = [&] {
+            const auto removed = FatCallWithPath(keep, [&] { return f_unlink(keep); });
+            return (removed == FR_OK || removed == FR_NO_FILE) && FeatureFatJournal::Flush(&files);
+        };
+        if (!rearm) return remove() ? 0 : -FVFS_EIO;
+
+        const auto read = [&](char* path, void* bytes, UINT limit, UINT& count) {
+            path[0] = char('0' + pdrv);
+            FIL file{};
+            auto result = f_open(&file, path, FA_READ);
+            if (result != FR_OK) return result;
+            result = f_read(&file, bytes, limit, &count);
+            const auto closed = f_close(&file);
+            return result == FR_OK ? closed : result;
+        };
+        char set[] = "0:/SET.BIN", trial[] = "0:/TRIAL.RUN", pending[] = "0:/TRIAL.BIN";
+        uint8_t record[BROOK_STICK_SET_BYTES + 1]{};
+        char payload[BROOK_STICK_PAYLOAD_ID_BYTES]{};
+        UINT count = 0;
+        if (read(set, record, sizeof(record), count) != FR_OK ||
+            count != BROOK_STICK_SET_BYTES || !BrookStickSetValid(record)) return -FVFS_EIO;
+        if (read(trial, payload, sizeof(payload), count) != FR_OK ||
+            count != strlen(BrookStickSetPayloadId(record)) ||
+            memcmp(payload, BrookStickSetPayloadId(record), count)) return -116;
+        if (read(pending, payload, sizeof(payload), count) != FR_NO_FILE) return -116;
+
+        const auto written = FatCallWithPath(keep, [&] {
+            FIL file{};
+            auto result = f_open(&file, keep, FA_WRITE | FA_CREATE_ALWAYS);
+            if (result != FR_OK) return result;
+            result = f_write(&file, record, BROOK_STICK_SET_BYTES, &count);
+            if (result == FR_OK && count != BROOK_STICK_SET_BYTES) result = FR_DISK_ERR;
+            const auto closed = f_close(&file);
+            return result == FR_OK ? closed : result;
+        });
+        uint8_t verified[BROOK_STICK_SET_BYTES + 1]{};
+        if (written == FR_OK && FeatureFatJournal::Flush(&files) &&
+            read(keep, verified, sizeof(verified), count) == FR_OK && count == BROOK_STICK_SET_BYTES &&
+            !memcmp(record, verified, count)) return 0;
+        remove();
+        return -FVFS_EIO;
+    });
 }
 
 int FatFsCommitFeatureKeep(uint8_t pdrv, Device* device, const features::Journal& expected,

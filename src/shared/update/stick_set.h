@@ -62,3 +62,13 @@ enum { BROOK_STICK_TRIAL_NONE = 0, BROOK_STICK_TRIAL_STARTED = 1,
 static inline int BrookStickFirstSet(int trialPending, int trialRun) {
     return (!trialPending && trialRun) ? BROOK_STICK_PREV : BROOK_STICK_ROOT;
 }
+
+
+// The keep marker is an exact copy of SET.BIN. A Keep never promotes the
+// set or removes TRIAL.RUN. The loader only allows it after consumption.
+static inline int BrookStickKeepMatches(const uint8_t* keep, uint64_t keepBytes,
+                                        const uint8_t* root, uint64_t rootBytes) {
+    return keep && root && keepBytes == BROOK_STICK_SET_BYTES &&
+        rootBytes == BROOK_STICK_SET_BYTES && BrookStickSetValid(root) &&
+        BrookUpdateEqual(keep, root, BROOK_STICK_SET_BYTES);
+}

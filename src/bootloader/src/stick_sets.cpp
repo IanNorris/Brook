@@ -101,6 +101,34 @@ static bool RenameRootFile(EFI_HANDLE image, EFI_BOOT_SERVICES* bs, const char16
     return ok;
 }
 
+static bool DeleteKeepMarker(EFI_HANDLE image, EFI_BOOT_SERVICES* bs) {
+    auto* root = OpenRoot(image, bs);
+    if (!root) return false;
+    EFI_FILE_PROTOCOL* file = nullptr;
+    const auto path = reinterpret_cast<CHAR16*>(const_cast<char16_t*>(u"TRIAL.KPT"));
+    auto opened = root->Open(root, &file, path, EFI_FILE_MODE_READ | EFI_FILE_MODE_WRITE, 0);
+    bool gone = opened == EFI_NOT_FOUND;
+    if (opened == EFI_SUCCESS && file->Delete(file) == EFI_SUCCESS && root->Flush(root) == EFI_SUCCESS) {
+        file = nullptr;
+        opened = root->Open(root, &file, path, EFI_FILE_MODE_READ, 0);
+        gone = opened == EFI_NOT_FOUND;
+        if (opened == EFI_SUCCESS) file->Close(file);
+    }
+    root->Close(root);
+    return gone;
+}
+
+static bool KeptTrial(EFI_HANDLE image, EFI_BOOT_SERVICES* bs) {
+    UINTN keepBytes = 0, setBytes = 0;
+    auto* keep = ReadFile(image, bs, u"TRIAL.KPT", &keepBytes, BROOK_STICK_SET_BYTES);
+    if (!keep) return false;
+    auto* set = ReadFile(image, bs, u"SET.BIN", &setBytes, BROOK_STICK_SET_BYTES);
+    const bool match = BrookStickKeepMatches(keep, keepBytes, set, setBytes);
+    FreePages(bs, reinterpret_cast<EFI_PHYSICAL_ADDRESS>(keep), keepBytes);
+    if (set) FreePages(bs, reinterpret_cast<EFI_PHYSICAL_ADDRESS>(set), setBytes);
+    return DeleteKeepMarker(image, bs) && match;
+}
+
 static bool LoadSet(EFI_HANDLE image, EFI_BOOT_SERVICES* bs, bool prev, uint8_t*& kernel, UINTN& kb,
                     uint8_t*& initrd, UINTN& ib, BootStick& out) {
     kernel = initrd = nullptr; kb = ib = 0;
@@ -138,11 +166,18 @@ bool LoadStickSet(EFI_HANDLE image, EFI_BOOT_SERVICES* bs, uint8_t*& kernel, UIN
     FillVolume(image, bs, out);
     const bool pending = Exists(image, bs, u"TRIAL.BIN");
     const bool run = Exists(image, bs, u"TRIAL.RUN");
-    const int first = BrookStickFirstSet(pending, run);
-    if (pending) {
+    int first = BrookStickFirstSet(pending, run);
+    if (pending && !DeleteKeepMarker(image, bs)) {
+        // A new trial must never inherit an earlier one-shot marker.
+        first = BROOK_STICK_PREV;
+        out.trial = BROOK_STICK_TRIAL_MARK_FAILED;
+    } else if (pending) {
         // One attempt for the new set: consume the marker before booting it.
         if (RenameRootFile(image, bs, u"TRIAL.BIN", u"TRIAL.RUN")) out.trial = BROOK_STICK_TRIAL_STARTED;
         else out.trial = BROOK_STICK_TRIAL_MARK_FAILED;
+    } else if (run && KeptTrial(image, bs)) {
+        first = BROOK_STICK_ROOT;
+        out.trial = BROOK_STICK_TRIAL_STARTED;
     } else if (run) {
         out.trial = BROOK_STICK_TRIAL_UNCONFIRMED;
     }

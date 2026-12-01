@@ -101,7 +101,7 @@ static uint32_t g_deviceCount = 0;
 static uint32_t g_deviceCanaryPost = DEVICE_CANARY;
 static SpinLock g_deviceLock;
 
-bool DeviceReservePrivateBootWrite(Device* parent, DeviceWriteWindow range) {
+bool DeviceReservePrivateBootWrite(Device* parent, DeviceWriteWindow range, bool finalSync) {
     const auto identity = reinterpret_cast<uintptr_t>(parent);
     const auto caller = WriteCaller();
     if (!identity || !caller || !range.length || range.start > ~uint64_t{0} - range.length) return false;
@@ -109,7 +109,8 @@ bool DeviceReservePrivateBootWrite(Device* parent, DeviceWriteWindow range) {
     bool registered = false;
     for (uint32_t i = 0; i < g_deviceCount && !registered; ++i) registered = g_devices[i] == parent;
     SpinLockAcquire(&g_writeLock);
-    const bool admitted = registered && parent->type == DeviceType::Block && !g_privateBootWrite.parent && !g_writes.Closed() && !g_writes.Active() &&
+    const bool gate = finalSync ? g_writes.OwnedBy(caller) : !g_writes.Closed();
+    const bool admitted = registered && parent->type == DeviceType::Block && !g_privateBootWrite.parent && gate && !g_writes.Active() &&
         g_blockLeases.AllowOrdinary(identity, range.start, range.length);
     if (admitted) g_privateBootWrite = {identity, caller, range.start, range.length};
     SpinLockRelease(&g_writeLock);

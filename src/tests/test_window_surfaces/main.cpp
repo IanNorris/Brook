@@ -79,9 +79,10 @@ void ShutdownDesktopRetry() { CHECK(shutdownFailed);++retryCalls; }
 void ShutdownDesktopForcePowerOff() { CHECK(shutdownFailed);++forcePowerOffCalls; }
 void ShutdownDesktopForceRestart() { CHECK(shutdownFailed);++forceRestartCalls; }
 void ShutdownDesktopRequest(bool) { std::abort(); }
+void ShutdownRestartFromPowerMenu() { std::abort(); }
 void ShutdownDesktopCancel() { std::abort(); }
 ShutdownRestartStatus ShutdownRestartPromptStatus(const char*) { return {}; }
-void ShutdownRestartPromptChoose(uint32_t,bool) { std::abort(); }
+void ShutdownRestartPromptChoose(uint32_t,bool,bool) { std::abort(); }
 void ShutdownRestartPendingNow() { std::abort(); }
 Process* KernelThreadCreate(const char*, KernelThreadFn, void*, uint8_t) { std::abort(); }
 void SchedulerAddProcess(Process*) { std::abort(); }

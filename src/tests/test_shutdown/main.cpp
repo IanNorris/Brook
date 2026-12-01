@@ -50,6 +50,8 @@ bool terminalSleeps=false,lastRestart=false;
 brook::PlatformPowerPlan powerPlan;
 bool writebackStopped=false;
 int syncError=0;
+bool trialBoot=false;
+unsigned trialArms=0,trialWithdrawals=0;
 int finalError=0,directFinalError=0;unsigned finalCalls=0,directFinalCalls=0;
 #if defined(BROOK_AHCI_WRITE_TEST_HOOKS)
 unsigned largeFinalCalls=0;
@@ -83,6 +85,17 @@ int WmApplyDebugAction(uint32_t target,uint64_t incarnation,WmDebugAction,uint32
 ProcessCleanupStatus ProcessGetCleanupStatus(){return cleanup;}
 void FileObjectStopWriteback(){++writebackStops;writebackStopped=true;assert(!cleanup.liveUserAddressSpaces&&!cleanup.activeFinalizers);}
 void Ext2StopWriteback(){assert(writebackStopped);}
+bool BootStickBootedTrial(){return trialBoot;}
+bool BootStickReadTrialPrevious(char (&label)[48]){
+    assert(trialBoot);
+    strcpy(label,"verified-build");
+    return true;
+}
+int BootStickSetTrialKeep(bool rearm){
+    assert(writebackStopped && gate && operations[current].phase==Phase::Committing);
+    if(rearm)++trialArms;else ++trialWithdrawals;
+    return 0;
+}
 void PlatformPowerConfigure(){}
 const PlatformPowerPlan& PlatformPowerGetPlan(){return powerPlan;}
 bool PlatformPowerIssue(bool restart, bool forceWarm){
@@ -376,6 +389,34 @@ static void TestRestartPromptCoordinator() {
     assert(operations[current].prompt.decision==RestartDecision::Bypassed);
 }
 
+static void TestPowerMenuTrial() {
+    using namespace brook;
+    trialBoot=true;
+    const bool choices[]{false,true};
+    for (bool keep : choices) {
+        current=-1;irreversible=false;acRecovery={};
+        gate=false;writebackStopped=false;
+        visible=false;censusCount=0;cleanup={};
+        ShutdownRestartFromPowerMenu();
+        assert(operations[current].phase==Phase::CheckingTrial && ShutdownLaunchAllowed());
+        step();
+        const auto prompt=ShutdownRestartPromptStatus();
+        assert(prompt.trialChoice && !strcmp(prompt.previousBuild,"verified-build"));
+        assert(prompt.decision==RestartDecision::Prompting);
+        tick+=60000;step();
+        assert(ShutdownRestartPromptStatus().decision==RestartDecision::Prompting);
+        ShutdownRestartPromptChoose(prompt.token+1,true,true);
+        assert(ShutdownRestartPromptStatus().decision==RestartDecision::Prompting);
+        ShutdownRestartPromptChoose(prompt.token,true,keep);
+        ShutdownCompositorPoll();
+        for(unsigned i=0;i<10 && operations[current].phase!=Phase::Ready;++i)step();
+        assert(operations[current].phase==Phase::Ready && !trialArms && !trialWithdrawals);
+        terminalSleeps=true;step();terminalSleeps=false;
+        assert(lastRestart && trialArms==unsigned(keep) && trialWithdrawals==unsigned(keep));
+    }
+    trialBoot=false;
+}
+
 int main(){
     TestAcShutdownRecord();
     TestRestartPromptPolicy();
@@ -500,6 +541,7 @@ step();assert(!signals&&!syncs&&!gate);
     TestConfirmedForceApps();
     TestFailureRecovery();
     TestRestartPromptCoordinator();
+    TestPowerMenuTrial();
     // Never execute the host's actual power I/O from this native fixture.
     std::puts("SHUTDOWN_COORDINATOR PASS");
 }
