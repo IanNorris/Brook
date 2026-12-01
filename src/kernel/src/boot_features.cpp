@@ -204,11 +204,13 @@ void BootFeaturesPublishJournal(const features::Journal& journal, const features
     if (proposal) {
         SetProposalStatus(*proposal);
         if (journal.trial.attempt == features::kRuntimeCommit) {
+            g_status.runtimeOverlay = true;
             for (unsigned i = 0; i < features::kFlagCount; ++i) {
                 const auto value = proposal->saved[i];
                 auto& stored = g_status.savedRuntime[i];
-                if (features::kFlags[i].phase != features::Phase::Runtime ||
-                    !value.data || value.size >= sizeof(stored)) continue;
+                if (features::kFlags[i].phase != features::Phase::Runtime) continue;
+                stored[0] = 0;
+                if (!value.data || value.size >= sizeof(stored)) continue;
                 for (unsigned j = 0; j < value.size; ++j) stored[j] = value.data[j];
                 stored[value.size] = 0;
             }

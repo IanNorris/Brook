@@ -451,6 +451,27 @@ static void DurableHistory() {
     assert(!EncodeHistory(HistoryOutcome(booting, {}), bytes));
 }
 
+static void SignedFeatureRouting() {
+    Config saved{}, proposal{};
+    const auto stats = Index("nv-drm-gpu-stats");
+    const auto hold = Index("nv-gpu-perf-hold");
+    const auto bar = Index("nv-drm-bar1-programs");
+    saved.saved[stats] = {"off", 3};
+    saved.saved[bar] = {"", 0};
+    proposal = saved;
+    auto changes = CompareFeatures(saved, proposal);
+    assert(!changes.boot && !changes.runtime);
+
+    proposal.saved[stats] = {}; // reset to the image value
+    proposal.saved[hold] = {"busy", 4};
+    changes = CompareFeatures(saved, proposal);
+    assert(!changes.boot && changes.runtime == ((AdmissionMask{1} << stats) | (AdmissionMask{1} << hold)));
+
+    proposal.saved[bar] = {}; // removing an explicit empty list is a boot edit
+    changes = CompareFeatures(saved, proposal);
+    assert(changes.boot == (AdmissionMask{1} << bar) && changes.runtime);
+}
+
 static void DurableRuntimeCommit() {
     const auto firstRecord = Sign(1, "nv-drm-gpu-stats=on\n");
     const auto secondRecord = Sign(2, "nv-drm-gpu-stats=off\n");
@@ -520,4 +541,5 @@ int main() {
     BootHandoff();
     DurableHistory();
     DurableRuntimeCommit();
+    SignedFeatureRouting();
 }

@@ -150,9 +150,14 @@ def stage(bridge, session, action, edits, update_key, actor, output):
             raise RuntimeError(f'Guest refused feature staging. See {output / "receipt.json"}')
         run.save(state='staged_unverified', stage_job=job)
         observed = read_status(bridge, session)
-        if (observed['phase'], observed['proposal'], observed['proposal_sha256']) != ('pending', generation, digest):
-            raise RuntimeError('Guest did not confirm the exact staged generation')
-        run.save(state='staged', observed_revision=observed['revision'], reboot_required=True)
+        if (observed['proposal'], observed['proposal_sha256']) != (generation, digest):
+            raise RuntimeError('Guest did not confirm the exact requested generation')
+        if observed['phase'] == 'kept' and observed.get('runtime_commit') and observed['known_good'] == generation:
+            run.save(state='applied', observed_revision=observed['revision'], reboot_required=False)
+        elif observed['phase'] == 'pending':
+            run.save(state='staged', observed_revision=observed['revision'], reboot_required=True)
+        else:
+            raise RuntimeError('Guest returned an unexpected feature outcome')
     except Exception:
         if run.receipt['state'] != 'refused':
             run.save(state='needs_inspection')
@@ -169,7 +174,7 @@ def main():
     history.add_argument('--limit', type=int, default=20)
     history.add_argument('--before', type=int, help='Continue from the previous response’s next_before cursor')
     for action in ('set', 'reset'):
-        command = commands.add_parser(action, help=f'Stage a signed {action} for the next boot')
+        command = commands.add_parser(action, help=f'Submit a signed feature {action}')
         command.add_argument('edits', nargs='+' if action == 'set' else '*', metavar='NAME=VALUE' if action == 'set' else 'NAME')
         command.add_argument('--update-key', required=True, type=Path, help='Host-only RTX update key file')
         command.add_argument('--actor', required=True, help='Name recorded in the signed request')

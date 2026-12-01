@@ -15,6 +15,22 @@ Record View(const BootFeatureFile<Capacity>& file) {
 static_assert(kFlagCount <= 64);
 using AdmissionMask = uint64_t;
 
+struct FeatureChanges {
+    AdmissionMask boot = 0;
+    AdmissionMask runtime = 0;
+};
+
+inline FeatureChanges CompareFeatures(const Config& before, const Config& after) {
+    FeatureChanges changed;
+    for (BrookUpdateSize i = 0; i < kFlagCount; ++i) {
+        const auto old = before.saved[i], proposed = after.saved[i];
+        if (bool(old.data) == bool(proposed.data) && Matches(old, proposed)) continue;
+        auto& mask = kFlags[i].phase == Phase::Runtime ? changed.runtime : changed.boot;
+        mask |= AdmissionMask{1} << i;
+    }
+    return changed;
+}
+
 inline AdmissionMask RequestedAdmissions(const Config& config) {
     AdmissionMask mask = 0;
     for (BrookUpdateSize i = 0; i < kFlagCount; ++i)

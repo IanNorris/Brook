@@ -29,6 +29,7 @@
 #include "../../shared/brook_boot_stick.h"
 #include "../../shared/update/payload.h"
 #include "../../shared/update/stick_set.h"
+#include "../../shared/update/feature_flag_boot.h"
 #include "../../shared/update/feature_flag_history.h"
 #if defined(BROOK_BRIDGE_V3)
 #include "debug_bridge_v3.h"
@@ -578,6 +579,23 @@ int BootStickCommitFeatureKeep(const features::Journal& expected, const features
     return result;
 }
 
+static int PublishFeatureProposal(const features::Config& proposal, uint64_t expectedRevision,
+                                  const NvRuntimeFeatureEdit* edits, unsigned editCount) {
+    features::Journal published{};
+    auto commit = [&] {
+        return WithPrivateFeatureEsp([&](uint8_t drive, Device* partition) {
+            return FatFsStageVerifiedFeature(drive, partition, proposal, &published, &expectedRevision, editCount != 0);
+        });
+    };
+    const int result = editCount
+        ? NvGspRuntimeFeaturesApply(edits, editCount, [](void* context) {
+            return (*static_cast<decltype(commit)*>(context))();
+        }, &commit)
+        : commit();
+    if (!result) BootFeaturesPublishJournal(published, &proposal);
+    return result;
+}
+
 int BootStickStageLocalFeature(uint64_t expectedRevision, unsigned index, const char* value, uint32_t length,
                                const char* expectedRuntime) {
     using namespace features;
@@ -618,19 +636,9 @@ int BootStickStageLocalFeature(uint64_t expectedRevision, unsigned index, const 
         Config proposal{};
         if (!bytes || ParseLocalRecord({record, bytes}, g_stick.partitionGuid, proposal) != Error::None)
             return -22;
-        Journal published{};
-        auto commit = [&] {
-            return WithPrivateFeatureEsp([&](uint8_t drive, Device* partition) {
-                return FatFsStageVerifiedFeature(drive, partition, proposal, &published, &expectedRevision, runtime);
-            });
-        };
-        const int staged = runtime
-            ? NvGspRuntimeFeatureSet(index, expectedRuntime, value, [](void* context) {
-                return (*static_cast<decltype(commit)*>(context))();
-            }, &commit)
-            : commit();
+        const NvRuntimeFeatureEdit edit{index, value, length, expectedRuntime};
+        const int staged = PublishFeatureProposal(proposal, expectedRevision, &edit, runtime ? 1 : 0);
         if (!staged) {
-            BootFeaturesPublishJournal(published, &proposal);
             KPrintf("features: %s local generation=%lu setting=%s\n", runtime ? "kept" : "staged",
                     static_cast<unsigned long>(proposal.generation), kFlags[index].name);
         }
@@ -652,12 +660,22 @@ static int StageRemoteFeature(uint64_t arg, bool (*copyIn)(void*, uint64_t, uint
         features::Config proposal{};
         if (!g_stickPresent || !BootFeatureVerifyRemote({record, request.length}, g_stick.partitionGuid, proposal))
             return -13;
-        features::Journal published{};
-        const int staged = WithPrivateFeatureEsp([&](uint8_t drive, Device* partition) {
-            return FatFsStageVerifiedFeature(drive, partition, proposal, &published);
-        });
-        if (!staged) BootFeaturesPublishJournal(published, &proposal);
-        return staged;
+        using namespace features;
+        const auto status = BootFeaturesStatus();
+        if (status.safe) return -19;
+        Config saved = status.selected;
+        for (unsigned i = 0; i < kFlagCount; ++i) saved.saved[i] = BootFeatureSaved(status, i);
+        const auto changed = CompareFeatures(saved, proposal);
+        NvRuntimeFeatureEdit edits[kFlagCount]{};
+        unsigned count = 0;
+        if (status.localChanges && !changed.boot) {
+            for (unsigned i = 0; i < kFlagCount; ++i) {
+                if (!(changed.runtime & (AdmissionMask{1} << i))) continue;
+                const auto value = proposal.saved[i];
+                edits[count++] = {i, value.data, unsigned(value.size), nullptr};
+            }
+        }
+        return PublishFeatureProposal(proposal, status.journal.revision, edits, count);
     }();
     kfree(record);
     return result;

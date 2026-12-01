@@ -7,6 +7,7 @@ struct BootFeatureStatus {
     features::Config selected;
     // Small inline copies keep a returned status snapshot stable after the
     // next runtime commit. Boot Config pointers still refer to the handoff.
+    bool runtimeOverlay = false;
     char savedRuntime[features::kFlagCount][8]{};
     uint64_t applied = 0;
     uint64_t proposalRequestedAt = 0;
@@ -22,7 +23,9 @@ struct BootFeatureStatus {
 BootFeatureStatus BootFeaturesStatus();
 inline features::Text BootFeatureSaved(const BootFeatureStatus& status, unsigned index) {
     const auto& live = status.savedRuntime[index];
-    return live[0] ? features::Text{live, features::Length(live)} : status.selected.saved[index];
+    if (!status.runtimeOverlay || features::kFlags[index].phase != features::Phase::Runtime)
+        return status.selected.saved[index];
+    return live[0] ? features::Text{live, features::Length(live)} : features::Text{};
 }
 
 struct BootFeatureHistoryPage {

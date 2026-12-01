@@ -61,8 +61,11 @@ runtime-only generation directly as kept. The driver applies the change
 after readback. F2 recalls the previous live value during the session and
 confirming it saves a new generation. After restart the latest kept value
 is restored. The archive distinguishes a directly kept generation from a
-healthy provisional boot. The signed bridge writer still stages changes
-for the next boot. The history shows who
+healthy provisional boot. The signed bridge compares the complete request
+with the current saved values. It applies a runtime-only delta in one
+transaction. Resetting a runtime override restores the image policy, including
+any corresponding built-in marker. If any boot value changes, the entire
+request is staged for a provisional boot. The history shows who
 changed each value, when, and whether it is pending, kept or reverted.
 Record current and previous values along with admission refusals and pending
 restart state. Brook records Keep and Revert, along with the original
@@ -104,8 +107,8 @@ boot values, admission and the latest proposal. A set signs a complete
 settings snapshot, including existing overrides for keys it does not edit.
 Reset without names stages image defaults. Reset with names removes only
 those overrides. The host signs with the existing RTX update key. A
-successful stage reports the requested generation, the boot ESP identity,
-and the SHA-256 confirmed by the guest. It takes effect on reboot.
+successful request reports the requested generation, the boot ESP identity,
+the SHA-256 confirmed by the guest, and whether a reboot is required.
 
 ```sh
 python3 scripts/brook_features.py --session "$SESSION" list

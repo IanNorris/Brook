@@ -106,6 +106,23 @@ class FeaturesTest(unittest.TestCase):
             with self.subTest(fields=fields), self.assertRaises(ValueError):
                 build_record({**status, **fields}, {}, key, 'ian', 42)
 
+    def test_runtime_receipt_does_not_request_reboot(self):
+        with tempfile.TemporaryDirectory(prefix='brook-features-test-') as tmp:
+            root = Path(tmp)
+            key_file = root/'key'
+            key_file.write_bytes(b'fixture-test-key-data')
+
+            class RuntimeGuest(Guest):
+                def guest_run(self, *args, **kwargs):
+                    super().guest_run(*args, **kwargs)
+                    self.status.update(phase='kept', runtime_commit=True, known_good=self.status['proposal'])
+
+            bridge = RuntimeGuest(signing_key(key_file))
+            bridge.status['flags'].append(dict(name='nv-drm-gpu-stats', kind='switch', boot_override=None))
+            receipt = stage(bridge, 'id', 'set', ['nv-drm-gpu-stats=on'], key_file, 'ian', root/'out')
+            self.assertEqual(receipt['state'], 'applied')
+            self.assertFalse(receipt['reboot_required'])
+
     def test_staging_receipt_tracks_exact_generation_and_uncertainty(self):
         with tempfile.TemporaryDirectory(prefix='brook-features-test-') as tmp:
             root = Path(tmp)
