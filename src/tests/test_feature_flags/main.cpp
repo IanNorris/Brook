@@ -122,6 +122,22 @@ void BootConsumerValues() {
     assert(Matches(BootOverride(config, "nv-drm-pages", Platform::Nvidia), "64k"));
 }
 
+void TrialAdmission() {
+    const auto encoded = Sign(20, "ext2-writeback-mib=0\next2-stream-io=off\n");
+    Config config;
+    assert(ParseRecord(View(encoded), esp, Check, signer, config) == Error::None);
+    const auto writeback = AdmissionMask{1} << Index("ext2-writeback-mib");
+    const auto streaming = AdmissionMask{1} << Index("ext2-stream-io");
+    const auto both = RequestedAdmissions(config);
+    assert(both == (writeback | streaming));
+    assert(!TrialReadyToKeep(both, writeback, {120000, true, false}));
+    assert(!TrialReadyToKeep(both, both, {119999, true, false}));
+    assert(!TrialReadyToKeep(both, both, {120000, false, false}));
+    assert(!TrialReadyToKeep(both, both, {120000, true, true}));
+    assert(TrialReadyToKeep(both, both, {120000, true, false}));
+    assert(TrialReadyToKeep(0, 0, {120000, true, false})); // reset
+}
+
 void LocalAndRemoteLanes() {
     uint8_t local[kRecordMax]{};
     constexpr char changes[] = "nv-drm-pages=64k\n";
@@ -392,6 +408,7 @@ int main() {
     Defaults();
     Decode();
     BootConsumerValues();
+    TrialAdmission();
     LocalAndRemoteLanes();
     Recovery();
     ProvisionalBoot();

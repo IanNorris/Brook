@@ -12,6 +12,21 @@ Record View(const BootFeatureFile<Capacity>& file) {
     return file.size <= Capacity ? Record{file.bytes, file.size} : Record{};
 }
 
+static_assert(kFlagCount <= 64);
+using AdmissionMask = uint64_t;
+
+inline AdmissionMask RequestedAdmissions(const Config& config) {
+    AdmissionMask mask = 0;
+    for (BrookUpdateSize i = 0; i < kFlagCount; ++i)
+        if (config.saved[i].data) mask |= AdmissionMask{1} << i;
+    return mask;
+}
+
+inline bool TrialReadyToKeep(AdmissionMask requested, AdmissionMask applied, BootHealth health) {
+    return (applied & requested) == requested && health.uptimeMs >= kKeepAfterMs &&
+        health.desktopReady && !health.failed;
+}
+
 struct BootInspection {
     Journal journal;
     Config good;

@@ -469,6 +469,7 @@ bool Activate(uint8_t drive) {
     ready=true;
     boot.mounted=true;boot.dirty=true;boot.stage="ready";
     WritableDesktopMarkDirectReady(drive,systemWindow.length);
+    BootFeatureApplied("ext2-stream-io");
     SerialPrintf("USB_SYSTEM_READY disk=%d lba=%lu sectors=%lu groups=%u\n",
         boot.disk,record.first,record.sectors,admitted.groups);
     return true;

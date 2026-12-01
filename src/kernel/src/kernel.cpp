@@ -1231,6 +1231,7 @@ __attribute__((noreturn)) static void KernelMainBody(brook::BootProtocol* bootPr
 #endif
         // Module workers (xHCI hotplug) and the opt-in status/DHCP thread.
         brook::BootStatusStartThreads();
+        brook::BootFeaturesStartKeepWorker();
 
         // BRO-179: start the PMM quarantine drain thread (scheduler is up).
         // It returns freed frames to the allocator only after an all-CPU TLB

@@ -2,8 +2,14 @@
 
 #include "../../shared/boot_protocol/boot_protocol.h"
 #include "../../shared/update/feature_flag_boot.h"
+#include "apic.h"
+#include "boot_stick.h"
+#include "ext2_vfs.h"
 #include "kprintf.h"
 #include "monocypher-ed25519.h"
+#include "process.h"
+#include "scheduler.h"
+#include "shell_service.h"
 #include "vfs.h"
 
 namespace brook {
@@ -12,6 +18,48 @@ BootFeatureFiles g_files{};
 uint8_t g_esp[16]{};
 bool g_present = false;
 features::Config g_effective{};
+features::Journal g_attempt{};
+features::AdmissionMask g_applied{};
+
+void KeepHealthyBoot(void*) {
+    using namespace features;
+    const auto requested = RequestedAdmissions(g_effective);
+    const auto appliedRecord = Identify(g_effective);
+    for (;;) {
+        const auto now = ApicTickCount();
+        if (now < kKeepAfterMs) {
+            SchedulerSleepMs(static_cast<uint32_t>(kKeepAfterMs - now));
+            continue;
+        }
+        const BootHealth health{now, ShellServiceTaskbarReady(), false};
+        if (!health.desktopReady) {
+            SchedulerSleepMs(1000);
+            continue;
+        }
+        if (Ext2BootWritebackAdmitted()) BootFeatureApplied("ext2-writeback-mib");
+        const auto applied = __atomic_load_n(&g_applied, __ATOMIC_ACQUIRE);
+        if (!TrialReadyToKeep(requested, applied, health)) {
+            KPrintf("features: trial not kept; pending consumer admissions=0x%lx\n",
+                    static_cast<unsigned long>(requested & ~applied));
+            return;
+        }
+        auto kept = g_attempt.trial;
+        if (!Keep(kept, appliedRecord, g_attempt.trial.attempt, health)) return;
+        const int result = BootStickCommitFeatureKeep(g_attempt, kept, g_effective.origin);
+        if (result == -16) {
+            SchedulerSleepMs(1000);
+            continue;
+        }
+        if (result) {
+            KPrintf("features: trial Keep failed (%d)\n", result);
+        } else {
+            KPrintf("features: kept generation=%lu uptime_ms=%lu\n",
+                    static_cast<unsigned long>(kept.good.generation), static_cast<unsigned long>(now));
+        }
+        return;
+    }
+}
+
 
 int Hex(char c) {
     if (c >= '0' && c <= '9') return c - '0';
@@ -62,10 +110,28 @@ void BootFeaturesInspect() {
         static_cast<unsigned long>(inspected.good.generation),
         static_cast<unsigned long>(inspected.proposal.generation),
         static_cast<unsigned>(inspected.journal.trial.phase));
-    g_effective = inspected.Selected((g_files.flags & BootFeatureAttemptCommitted) != 0);
+    const bool committed = (g_files.flags & BootFeatureAttemptCommitted) != 0;
+    g_effective = inspected.Selected(committed);
+    if (committed && inspected.journal.trial.phase == features::TrialPhase::Booting &&
+        inspected.proposal.generation && g_effective.generation == inspected.proposal.generation)
+        g_attempt = inspected.journal;
     KPrintf("features: selected=%lu\n", static_cast<unsigned long>(g_effective.generation));
 }
 features::Text BootFeatureOverride(const char* name, features::Platform platform) {
     return features::BootOverride(g_effective, name, platform);
+}
+void BootFeatureApplied(const char* name) {
+    if (!g_attempt.revision) return;
+    const auto index = features::Lookup({name, features::Length(name)});
+    if (index != features::kFlagCount && g_effective.saved[index].data)
+        __atomic_fetch_or(&g_applied, features::AdmissionMask{1} << index, __ATOMIC_RELEASE);
+}
+
+void BootFeaturesStartKeepWorker() {
+    if (!g_attempt.revision) return;
+    if (auto* thread = KernelThreadCreate("feature_keep", KeepHealthyBoot, nullptr))
+        SchedulerAddProcess(thread);
+    else
+        KPuts("features: unable to start trial health worker\n");
 }
 } // namespace brook

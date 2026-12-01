@@ -5251,6 +5251,20 @@ static void Ext2WritebackWorker(void*) {
         KRwLockWriteUnlock(&g_ext2Lock);
     }
 }
+bool Ext2BootWritebackAdmitted() {
+    if (!g_ext2WritebackMiB) return true;
+    KRwLockReadLock(&g_ext2Lock);
+    bool admitted = g_ext2WritebackEnabled;
+    bool mounted = false;
+    for (const auto* mount : g_ext2Mounts) {
+        if (!mount) continue;
+        mounted = true;
+        if (mount->writeback.byteCapacity != g_ext2WritebackMiB * 1024 * 1024) admitted = false;
+    }
+    KRwLockReadUnlock(&g_ext2Lock);
+    return admitted && mounted;
+}
+
 void Ext2StartWriteback() {
     if(g_ext2WritebackStarted)return;
     auto* worker=KernelThreadCreate("ext2-writeback",Ext2WritebackWorker,nullptr,3);

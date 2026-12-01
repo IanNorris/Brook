@@ -331,6 +331,14 @@ bool ShellServiceHasSession()
     return __atomic_load_n(&g_registered,__ATOMIC_ACQUIRE);
 }
 
+bool ShellServiceTaskbarReady()
+{
+    if (!ShellServiceHasSession()) return false;
+    Lock lock;
+    return g_pid && g_shell->slots[unsigned(WmShellSurfaceKind::Taskbar)].active &&
+        OwnerAlive(g_pid, g_incarnation);
+}
+
 bool ShellServiceAllowsWindowCapture(const Process& proc)
 {
     if (proc.isThread || proc.euid || proc.userNamespace || !IsShellExecutable(proc)) return false;
