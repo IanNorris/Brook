@@ -7,15 +7,15 @@ typedef enum { SCREENSHOT, DETAIL_ICON, ROW_ICON, LOCAL_ROW_ICON } MediaKind;
 typedef enum { LIST_APPS, LIST_CATEGORIES, APP_DETAILS } View;
 
 typedef struct {
-    GtkWidget *box, *search, *category, *status, *heading;
+    GtkWidget *box, *search, *category, *status, *heading, *loading_row, *spinner;
     GtkWidget *title, *summary, *details, *icon, *screenshots;
     GtkWidget *apps;
-    GtkAdjustment *app_scroll;
+    GtkAdjustment *app_scroll, *detail_scroll;
     FlathubActions *actions;
     GCancellable *media, *row_media;
     guint64 selection;
     guint debounce;
-    gboolean destroyed;
+    gboolean destroyed, clearing_apps;
 } Page;
 
 typedef struct {
@@ -46,9 +46,24 @@ static void cancel_media(Page *page)
     g_clear_object(&page->media);
 }
 
+static void status(Page *page, const char *message, gboolean busy)
+{
+    gtk_label_set_text(GTK_LABEL(page->status), message);
+    if (busy) gtk_spinner_start(GTK_SPINNER(page->spinner));
+    else gtk_spinner_stop(GTK_SPINNER(page->spinner));
+    gtk_widget_set_visible(page->spinner, busy);
+    gtk_widget_set_visible(page->loading_row, busy || *message);
+}
+
+static void scroll_to_top(GtkAdjustment *scroll)
+{
+    gtk_adjustment_set_value(scroll, gtk_adjustment_get_lower(scroll));
+}
+
 static void reset_details(Page *page, const char *text)
 {
     cancel_media(page);
+    scroll_to_top(page->detail_scroll);
     gtk_widget_hide(page->heading);
     gtk_widget_hide(page->icon);
     gtk_image_clear(GTK_IMAGE(page->icon));
@@ -87,15 +102,19 @@ static void clear_apps(Page *page)
     g_cancellable_cancel(page->row_media);
     g_clear_object(&page->row_media);
     page->row_media = g_cancellable_new();
+    page->clearing_apps = TRUE;
     g_autoptr(GList) rows = gtk_container_get_children(GTK_CONTAINER(page->apps));
     for (GList *row = rows; row; row = row->next)
         gtk_widget_destroy(GTK_WIDGET(row->data));
+    page->clearing_apps = FALSE;
+    scroll_to_top(page->app_scroll);
 }
 
 static void append_app(Page *page, JsonObject *app)
 {
     GtkWidget *row = gtk_list_box_row_new();
     g_object_set_data_full(G_OBJECT(row), "app-id", g_strdup(member_text(app, "id")), g_free);
+    g_object_set_data_full(G_OBJECT(row), "app-name", g_strdup(member_text(app, "name")), g_free);
     GtkWidget *content = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 10);
     gtk_style_context_add_class(gtk_widget_get_style_context(content), "gallery-app-row");
     gtk_container_add(GTK_CONTAINER(row), content);
@@ -142,7 +161,7 @@ static void show_installed(JsonArray *apps, const char *error, guint64 selection
     Page *page = data;
     if (page->destroyed || selection != page->selection) return;
     if (error) {
-        gtk_label_set_text(GTK_LABEL(page->status), error);
+        status(page, error, FALSE);
         return;
     }
     clear_apps(page);
@@ -150,7 +169,7 @@ static void show_installed(JsonArray *apps, const char *error, guint64 selection
     gtk_label_set_text(GTK_LABEL(page->details), json_array_get_length(apps)
         ? "Choose an app to view its details."
         : g_strcmp0(view, "updates") == 0 ? "No app updates found." : "No Flathub apps installed.");
-    gtk_label_set_text(GTK_LABEL(page->status), "");
+    status(page, "", FALSE);
     for (guint i = 0; i < json_array_get_length(apps); ++i) {
         JsonObject *app = json_array_get_object_element(apps, i);
         if (app) append_app(page, app);
@@ -229,6 +248,7 @@ static void open_preview(GtkButton *button, gpointer unused)
     GtkWidget *parent = gtk_widget_get_toplevel(GTK_WIDGET(button));
     GtkWidget *dialog = gtk_dialog_new_with_buttons("App screenshot", GTK_WINDOW(parent),
         GTK_DIALOG_MODAL | GTK_DIALOG_DESTROY_WITH_PARENT, "_Close", GTK_RESPONSE_CLOSE, NULL);
+    gtk_window_set_position(GTK_WINDOW(dialog), GTK_WIN_POS_CENTER_ON_PARENT);
     GtkWidget *content = gtk_dialog_get_content_area(GTK_DIALOG(dialog));
     gtk_container_set_border_width(GTK_CONTAINER(content), 12);
     gtk_box_pack_start(GTK_BOX(content), gtk_image_new_from_pixbuf(image), TRUE, TRUE, 0);
@@ -385,12 +405,13 @@ static void fetched(GObject *source, GAsyncResult *result, gpointer unused)
     Query *query = g_task_get_task_data(task);
     if (page->destroyed ||
         (query->view != LIST_CATEGORIES && query->selection != page->selection)) return;
+    if (query->view != LIST_CATEGORIES) status(page, "", FALSE);
     GError *error = NULL;
     char *output = g_task_propagate_pointer(task, &error);
     JsonParser *parser = json_parser_new();
     if (!output || !json_parser_load_from_data(parser, output, -1, &error)) {
         if (query->view != LIST_CATEGORIES)
-            gtk_label_set_text(GTK_LABEL(page->status), "Could not read the Flathub catalogue.");
+            status(page, "Could not read the Flathub catalogue.", FALSE);
         goto out;
     }
     JsonNode *root = json_parser_get_root(parser);
@@ -398,7 +419,7 @@ static void fetched(GObject *source, GAsyncResult *result, gpointer unused)
     JsonObject *reply = json_node_get_object(root);
     const char *message = member_text(reply, "error");
     if (*message) {
-        if (query->view != LIST_CATEGORIES) gtk_label_set_text(GTK_LABEL(page->status), message);
+        if (query->view != LIST_CATEGORIES) status(page, message, FALSE);
         goto out;
     }
     JsonNode *data = json_object_get_member(reply, "data");
@@ -424,7 +445,7 @@ static void fetched(GObject *source, GAsyncResult *result, gpointer unused)
     }
     if (query->view != LIST_CATEGORIES) {
         gboolean cached = json_object_has_member(reply, "cached") && json_object_get_boolean_member(reply, "cached");
-        gtk_label_set_text(GTK_LABEL(page->status), cached ? "Showing cached Flathub information." : "");
+        status(page, cached ? "Showing cached Flathub information." : "", FALSE);
     }
 out:
     g_object_unref(parser);
@@ -440,7 +461,7 @@ static void request(Page *page, View view, const char *operation, const char *va
     query->operation = g_strdup(operation);
     query->value = g_strdup(value);
     if (view != LIST_CATEGORIES)
-        gtk_label_set_text(GTK_LABEL(page->status), "Reading Flathub…");
+        status(page, view == APP_DETAILS ? "Reading app details…" : "Reading Flathub…", TRUE);
     GTask *task = g_task_new(G_OBJECT(page->box), NULL, fetched, NULL);
     g_task_set_task_data(task, query, (GDestroyNotify)query_free);
     g_task_run_in_thread(task, fetch);
@@ -452,13 +473,14 @@ static gboolean browse(gpointer data)
     Page *page = data;
     page->debounce = 0;
     reset_details(page, "");
+    flathub_actions_select(page->actions, NULL, NULL, FALSE);
     const char *query = gtk_entry_get_text(GTK_ENTRY(page->search));
     const char *category = gtk_combo_box_get_active_id(GTK_COMBO_BOX(page->category));
+    clear_apps(page);
     if (is_local_view(category)) {
-        clear_apps(page);
         gtk_label_set_text(GTK_LABEL(page->details), "");
-        gtk_label_set_text(GTK_LABEL(page->status), g_str_equal(category, "updates")
-            ? "Checking for Flathub updates…" : "Reading installed apps…");
+        status(page, g_str_equal(category, "updates")
+            ? "Checking for Flathub updates…" : "Reading installed apps…", TRUE);
         flathub_actions_list(page->actions, category, ++page->selection);
     } else if (*query)
         request(page, LIST_APPS, "search", query);
@@ -482,13 +504,14 @@ static void browse_changed(GtkWidget *widget, Page *page)
     if (!gtk_widget_get_mapped(page->box)) return;
     ++page->selection;
     reset_details(page, "Choose an app to view its details.");
-    flathub_actions_select(page->actions, NULL, FALSE);
+    flathub_actions_select(page->actions, NULL, NULL, FALSE);
     if (page->debounce) g_source_remove(page->debounce);
     page->debounce = g_timeout_add(250, browse, page);
 }
 
 static void category_changed(GtkWidget *widget, Page *page)
 {
+    scroll_to_top(page->app_scroll);
     gtk_entry_set_text(GTK_ENTRY(page->search), "");
     gtk_widget_set_sensitive(page->search,
         !is_local_view(gtk_combo_box_get_active_id(GTK_COMBO_BOX(page->category))));
@@ -519,17 +542,18 @@ static void mapped(GtkWidget *widget, Page *page)
 static void app_selected(GtkListBox *list, GtkListBoxRow *row, Page *page)
 {
     (void)list;
-    if (page->destroyed) return;
+    if (page->destroyed || page->clearing_apps) return;
     if (!row) {
         ++page->selection;
-        flathub_actions_select(page->actions, NULL, FALSE);
+        flathub_actions_select(page->actions, NULL, NULL, FALSE);
         reset_details(page, "Choose an app to view its details.");
         return;
     }
     const char *id = g_object_get_data(G_OBJECT(row), "app-id");
+    const char *name = g_object_get_data(G_OBJECT(row), "app-name");
     const char *view = gtk_combo_box_get_active_id(GTK_COMBO_BOX(page->category));
-    reset_details(page, "Reading app details…");
-    flathub_actions_select(page->actions, id, g_strcmp0(view, "updates") == 0);
+    reset_details(page, "");
+    flathub_actions_select(page->actions, id, name, g_strcmp0(view, "updates") == 0);
     request(page, APP_DETAILS, "details", id);
 }
 
@@ -537,7 +561,7 @@ GtkWidget *flathub_page_new(void)
 {
     Page *page = g_new0(Page, 1);
     page->box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 12);
-    gtk_container_set_border_width(GTK_CONTAINER(page->box), 20);
+    gtk_container_set_border_width(GTK_CONTAINER(page->box), 18);
     g_object_set_data_full(G_OBJECT(page->box), "flathub-page", page, (GDestroyNotify)page_free);
     GtkWidget *bar = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 12);
     gtk_box_pack_start(GTK_BOX(page->box), bar, FALSE, FALSE, 0);
@@ -551,15 +575,31 @@ GtkWidget *flathub_page_new(void)
     gtk_combo_box_text_append(GTK_COMBO_BOX_TEXT(page->category), "updates", "Updates");
     gtk_combo_box_set_active(GTK_COMBO_BOX(page->category), 0);
     gtk_box_pack_start(GTK_BOX(bar), page->category, FALSE, FALSE, 0);
+    page->loading_row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+    gtk_widget_set_no_show_all(page->loading_row, TRUE);
+    page->spinner = gtk_spinner_new();
+    gtk_box_pack_start(GTK_BOX(page->loading_row), page->spinner, FALSE, FALSE, 0);
+    page->status = gtk_label_new("");
+    gtk_label_set_xalign(GTK_LABEL(page->status), 0);
+    gtk_label_set_line_wrap(GTK_LABEL(page->status), TRUE);
+    gtk_label_set_line_wrap_mode(GTK_LABEL(page->status), PANGO_WRAP_WORD_CHAR);
+    gtk_style_context_add_class(gtk_widget_get_style_context(page->status), "muted");
+    gtk_box_pack_start(GTK_BOX(page->loading_row), page->status, TRUE, TRUE, 0);
+    gtk_widget_show(page->status);
+    gtk_box_pack_start(GTK_BOX(page->box), page->loading_row, FALSE, FALSE, 0);
 
     GtkWidget *split = gtk_paned_new(GTK_ORIENTATION_HORIZONTAL);
-    gtk_paned_set_position(GTK_PANED(split), 296);
+    gtk_paned_set_position(GTK_PANED(split), 304);
+    gtk_paned_set_wide_handle(GTK_PANED(split), TRUE);
     gtk_box_pack_start(GTK_BOX(page->box), split, TRUE, TRUE, 0);
     page->apps = gtk_list_box_new();
     page->row_media = g_cancellable_new();
     gtk_style_context_add_class(gtk_widget_get_style_context(page->apps), "gallery-app-list");
     GtkWidget *scroll = gtk_scrolled_window_new(NULL, NULL);
-    gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(scroll), GTK_POLICY_NEVER, GTK_POLICY_AUTOMATIC);
+    gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(scroll), GTK_POLICY_AUTOMATIC, GTK_POLICY_AUTOMATIC);
+    gtk_scrolled_window_set_min_content_width(GTK_SCROLLED_WINDOW(scroll), 196);
+    gtk_scrolled_window_set_propagate_natural_width(GTK_SCROLLED_WINDOW(scroll), FALSE);
+    gtk_style_context_add_class(gtk_widget_get_style_context(scroll), "gallery-list-panel");
     gtk_container_add(GTK_CONTAINER(scroll), page->apps);
     page->app_scroll = gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(scroll));
     g_signal_connect(page->app_scroll, "changed", G_CALLBACK(load_visible_icons), page);
@@ -568,6 +608,7 @@ GtkWidget *flathub_page_new(void)
     gtk_paned_pack1(GTK_PANED(split), scroll, FALSE, TRUE);
     GtkWidget *detail_box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 12);
     gtk_container_set_border_width(GTK_CONTAINER(detail_box), 20);
+    gtk_style_context_add_class(gtk_widget_get_style_context(detail_box), "gallery-detail-card");
     page->heading = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 14);
     gtk_box_pack_start(GTK_BOX(detail_box), page->heading, FALSE, FALSE, 0);
     page->icon = gtk_image_new();
@@ -586,6 +627,7 @@ GtkWidget *flathub_page_new(void)
         GtkWidget *label = intro_labels[i];
         gtk_label_set_line_wrap(GTK_LABEL(label), TRUE);
         gtk_label_set_line_wrap_mode(GTK_LABEL(label), PANGO_WRAP_WORD_CHAR);
+        gtk_label_set_max_width_chars(GTK_LABEL(label), 46);
         gtk_label_set_xalign(GTK_LABEL(label), 0);
         gtk_box_pack_start(GTK_BOX(intro), label, FALSE, FALSE, 0);
     }
@@ -603,20 +645,24 @@ GtkWidget *flathub_page_new(void)
     gtk_label_set_line_wrap_mode(GTK_LABEL(page->details), PANGO_WRAP_WORD_CHAR);
     gtk_label_set_xalign(GTK_LABEL(page->details), 0);
     gtk_label_set_yalign(GTK_LABEL(page->details), 0);
+    gtk_label_set_max_width_chars(GTK_LABEL(page->details), 58);
     gtk_box_pack_start(GTK_BOX(detail_box), page->details, FALSE, FALSE, 0);
     gtk_widget_show_all(page->heading);
     gtk_widget_hide(page->heading);
     gtk_widget_set_no_show_all(page->heading, TRUE);
     scroll = gtk_scrolled_window_new(NULL, NULL);
-    gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(scroll), GTK_POLICY_NEVER, GTK_POLICY_AUTOMATIC);
+    gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(scroll), GTK_POLICY_AUTOMATIC, GTK_POLICY_AUTOMATIC);
+    gtk_scrolled_window_set_min_content_width(GTK_SCROLLED_WINDOW(scroll), 298);
+    gtk_scrolled_window_set_propagate_natural_width(GTK_SCROLLED_WINDOW(scroll), FALSE);
+    page->detail_scroll = gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(scroll));
     gtk_style_context_add_class(gtk_widget_get_style_context(scroll), "gallery-detail");
     gtk_container_add(GTK_CONTAINER(scroll), detail_box);
-    gtk_paned_pack2(GTK_PANED(split), scroll, TRUE, TRUE);
-    page->status = gtk_label_new("");
-    gtk_label_set_xalign(GTK_LABEL(page->status), 0);
-    gtk_box_pack_start(GTK_BOX(page->box), page->status, FALSE, FALSE, 0);
+    GtkWidget *detail_column = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
+    gtk_box_pack_start(GTK_BOX(detail_column), scroll, TRUE, TRUE, 0);
+    gtk_paned_pack2(GTK_PANED(split), detail_column, TRUE, TRUE);
     page->actions = flathub_actions_new(page->box, show_installed, operations_changed, page);
-    gtk_box_pack_start(GTK_BOX(page->box), flathub_actions_widget(page->actions), FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(bar), flathub_actions_queue_widget(page->actions), FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(detail_column), flathub_actions_widget(page->actions), FALSE, FALSE, 0);
     g_signal_connect(page->box, "map", G_CALLBACK(mapped), page);
     g_signal_connect(page->search, "search-changed", G_CALLBACK(browse_changed), page);
     g_signal_connect(page->category, "changed", G_CALLBACK(category_changed), page);

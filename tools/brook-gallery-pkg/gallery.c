@@ -303,8 +303,9 @@ static void operate(GtkButton *button,gpointer unused) {
     gboolean removing=GTK_WIDGET(button)==remove_button;
     g_autofree char *name=g_strdup(chosen->name);
     g_free(operated_name);operated_name=g_strdup(name);
-    GtkWidget *dialog=gtk_message_dialog_new(GTK_WINDOW(window),GTK_DIALOG_MODAL,GTK_MESSAGE_QUESTION,GTK_BUTTONS_OK_CANCEL,"%s %s?",removing?"Remove":"Install or repair",name);
+    GtkWidget *dialog=gtk_message_dialog_new(GTK_WINDOW(window),GTK_DIALOG_MODAL|GTK_DIALOG_DESTROY_WITH_PARENT,GTK_MESSAGE_QUESTION,GTK_BUTTONS_OK_CANCEL,"%s %s?",removing?"Remove":"Install or repair",name);
     gtk_window_set_title(GTK_WINDOW(dialog),"App Gallery");
+    gtk_window_set_position(GTK_WINDOW(dialog),GTK_WIN_POS_CENTER_ON_PARENT);
     gtk_message_dialog_format_secondary_text(GTK_MESSAGE_DIALOG(dialog),"%s",removing?"Remove this package from the shared desktop profile? Its downloaded files stay cached on disk.":"Install this package and its dependencies into the shared desktop profile?");
     int response=gtk_dialog_run(GTK_DIALOG(dialog));gtk_widget_destroy(dialog);if(response!=GTK_RESPONSE_OK)return;
     GError *error=NULL;
@@ -351,19 +352,24 @@ int main(int argc,char **argv) {
     GtkCssProvider *style=gtk_css_provider_new();
     const char *gallery_css =
         ".app-gallery { font-size: 15px; }"
-        ".app-gallery notebook, .app-gallery notebook > stack { background-color: @brook_bg; }"
-        ".app-gallery notebook > header { background-color: @brook_raised; }"
-        ".gallery-app-list { background-color: @brook_bg; }"
+        ".gallery-sources { padding: 10px 18px; border-bottom: 1px solid @brook_line;"
+        "  background-image: linear-gradient(to bottom, mix(@brook_raised, @brook_accent, 0.12), @brook_bg); }"
+        ".gallery-sources stackswitcher button { padding: 5px 16px; font-weight: bold; }"
+        ".gallery-sources stackswitcher button:checked { color: @brook_ink; border-color: @brook_accent; }"
+        ".gallery-list-panel, .gallery-detail { border: 1px solid @brook_line; border-radius: 14px; }"
+        ".gallery-list-panel, .gallery-app-list, .gallery-list-panel viewport { background-color: @brook_sunken; }"
+        ".gallery-app-list row { margin: 3px 5px; border-radius: 10px; }"
         ".gallery-app-list row:selected, .gallery-app-list row:hover { background-color: @brook_selection; }"
-        ".gallery-app-row { padding: 8px; }"
+        ".gallery-app-row { padding: 7px; }"
         ".gallery-app-name { font-weight: bold; }"
         ".gallery-app-summary { font-size: 13px; color: @brook_dim; }"
-        ".gallery-detail { background-color: @brook_raised; border: 1px solid @brook_line; border-radius: 16px; }"
-        ".gallery-detail viewport { background-color: @brook_raised; }"
+        ".gallery-detail, .gallery-detail viewport { background-color: @brook_raised; }"
+        ".gallery-detail-card { background-image: linear-gradient(to bottom,"
+        "  mix(@brook_raised, @brook_accent, 0.10), @brook_raised 210px); }"
         ".gallery-detail-title { font-size: 27px; font-weight: bold; }"
         ".gallery-detail-summary { font-size: 16px; color: @brook_dim; }"
         ".gallery-preview { border-radius: 10px; padding: 4px; }"
-        "tooltip.background { background-color: @brook_raised; border: 1px solid @brook_line;"
+        "tooltip.background { background-image: none; background-color: @brook_raised; border: 1px solid @brook_line;"
         "  border-radius: 8px; color: @brook_ink; }"
         "tooltip label { color: @brook_ink; }";
     gtk_css_provider_load_from_data(style,gallery_css,-1,NULL);
@@ -371,14 +377,31 @@ int main(int argc,char **argv) {
                                                GTK_STYLE_PROVIDER_PRIORITY_APPLICATION+2);
     g_object_unref(style);
     installed=g_hash_table_new_full(g_str_hash,g_str_equal,g_free,g_free);
-    window=gtk_window_new(GTK_WINDOW_TOPLEVEL);gtk_window_set_title(GTK_WINDOW(window),"App Gallery");gtk_window_set_default_size(GTK_WINDOW(window),1120,760);
+    window=gtk_window_new(GTK_WINDOW_TOPLEVEL);gtk_window_set_title(GTK_WINDOW(window),"App Gallery");
+    gtk_window_set_default_size(GTK_WINDOW(window),1080,710);
+    gtk_window_set_resizable(GTK_WINDOW(window),TRUE);
+    gtk_widget_set_size_request(window,640,440);
     gtk_style_context_add_class(gtk_widget_get_style_context(window),"app-gallery");
     gtk_window_set_icon_name(GTK_WINDOW(window),"brook-gallery");
     g_signal_connect(window,"delete-event",G_CALLBACK(close_requested),NULL);g_signal_connect(window,"destroy",G_CALLBACK(gtk_main_quit),NULL);
-    GtkWidget *tabs=gtk_notebook_new();gtk_container_add(GTK_CONTAINER(window),tabs);
+    GtkWidget *layout=gtk_box_new(GTK_ORIENTATION_VERTICAL,0);
+    gtk_container_add(GTK_CONTAINER(window),layout);
+    GtkWidget *stack=gtk_stack_new();
+    gtk_stack_set_hhomogeneous(GTK_STACK(stack),FALSE);
+    gtk_stack_set_vhomogeneous(GTK_STACK(stack),FALSE);
+    GtkWidget *sources=gtk_box_new(GTK_ORIENTATION_HORIZONTAL,0);
+    gtk_style_context_add_class(gtk_widget_get_style_context(sources),"gallery-sources");
+    GtkWidget *switcher=gtk_stack_switcher_new();
+    gtk_stack_switcher_set_stack(GTK_STACK_SWITCHER(switcher),GTK_STACK(stack));
+    gtk_box_pack_start(GTK_BOX(sources),switcher,FALSE,FALSE,0);
+    gtk_box_pack_start(GTK_BOX(layout),sources,FALSE,FALSE,0);
+    gtk_box_pack_start(GTK_BOX(layout),stack,TRUE,TRUE,0);
+    GtkWidget *flathub=flathub_page_new();
+    gtk_stack_add_titled(GTK_STACK(stack),flathub,"flathub","Flathub");
     GtkWidget *box=gtk_box_new(GTK_ORIENTATION_VERTICAL,12);gtk_container_set_border_width(GTK_CONTAINER(box),20);
-    gtk_notebook_append_page(GTK_NOTEBOOK(tabs),box,gtk_label_new("Nix"));
-    gtk_notebook_append_page(GTK_NOTEBOOK(tabs),flathub_page_new(),gtk_label_new("Flathub"));
+    gtk_stack_add_titled(GTK_STACK(stack),box,"nix","Nix");
+    gtk_widget_show(flathub);
+    gtk_stack_set_visible_child_name(GTK_STACK(stack),"flathub");
     GtkWidget *heading=gtk_label_new("Apps for Brook");gtk_widget_set_halign(heading,GTK_ALIGN_START);gtk_box_pack_start(GTK_BOX(box),heading,FALSE,FALSE,0);
     GtkWidget *row=gtk_box_new(GTK_ORIENTATION_HORIZONTAL,12);gtk_box_pack_start(GTK_BOX(box),row,FALSE,FALSE,0);
     search=gtk_search_entry_new();gtk_entry_set_placeholder_text(GTK_ENTRY(search),"Search packages, editors, games…");gtk_box_pack_start(GTK_BOX(row),search,TRUE,TRUE,0);

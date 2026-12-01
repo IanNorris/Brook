@@ -2,11 +2,18 @@
 
 typedef enum { INVENTORY, LIST, ACTION } JobKind;
 
+typedef struct {
+    char *id, *name, *result;
+} Install;
+
+
 struct FlathubActions {
-    GtkWidget *owner, *box, *buttons, *status, *progress;
-    GtkWidget *install, *update, *remove, *open;
+    GtkWidget *owner, *box, *status, *progress;
+    GtkWidget *install, *update, *remove, *open, *queue_button, *queue_rows;
+    GQueue pending, recent;
+    Install *active_install;
     GHashTable *installed;
-    char *selected;
+    char *selected, *selected_name;
     gboolean loaded, busy, destroyed, updates;
     guint64 inventory_generation;
     FlathubListCallback list;
@@ -22,7 +29,8 @@ typedef struct {
     JobKind kind;
     guint64 selection;
     gboolean received_result;
-    gboolean mutating;
+    gboolean mutating, installed;
+    char *message;
 } Job;
 
 static const char *text_member(JsonObject *object, const char *name)
@@ -37,15 +45,143 @@ static void status(FlathubActions *actions, const char *message)
     gtk_label_set_text(GTK_LABEL(actions->status), message);
 }
 
+static void install_free(gpointer data)
+{
+    Install *item = data;
+    g_free(item->id);
+    g_free(item->name);
+    g_free(item->result);
+    g_free(item);
+}
+
+static gint compare_install(gconstpointer data, gconstpointer id)
+{
+    return g_strcmp0(((const Install *)data)->id, id);
+}
+
+static gboolean install_queued(FlathubActions *actions, const char *id)
+{
+    return (actions->active_install && g_str_equal(actions->active_install->id, id)) ||
+        g_queue_find_custom(&actions->pending, id, compare_install);
+}
+
 static void update_controls(FlathubActions *actions)
 {
     gboolean selected = actions->loaded && actions->selected;
     gboolean installed = selected && g_hash_table_contains(actions->installed, actions->selected);
+    gboolean queued = selected && install_queued(actions, actions->selected);
     gtk_widget_set_visible(actions->install, selected && !installed);
+    gtk_button_set_label(GTK_BUTTON(actions->install), queued ? "In queue" : actions->busy ? "Queue install" : "Install");
+    gtk_widget_set_sensitive(actions->install, !queued);
     gtk_widget_set_visible(actions->update, installed && actions->updates);
     gtk_widget_set_visible(actions->remove, installed);
     gtk_widget_set_visible(actions->open, installed);
-    gtk_widget_set_sensitive(actions->buttons, !actions->busy);
+    gtk_widget_set_sensitive(actions->update, !actions->busy);
+    gtk_widget_set_sensitive(actions->remove, !actions->busy);
+    gtk_widget_set_sensitive(actions->open, !actions->busy);
+}
+
+static void show_queue(FlathubActions *actions);
+
+static void remove_queued(GtkButton *button, gpointer data)
+{
+    FlathubActions *actions = data;
+    const char *id = g_object_get_data(G_OBJECT(button), "queued-app");
+    GList *element = g_queue_find_custom(&actions->pending, id, compare_install);
+    if (!element) return;
+    install_free(element->data);
+    g_queue_delete_link(&actions->pending, element);
+    update_controls(actions);
+    show_queue(actions);
+}
+
+static void queue_row(FlathubActions *actions, Install *item, const char *message, gboolean removable)
+{
+    GtkWidget *row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 10);
+    GtkWidget *labels = gtk_box_new(GTK_ORIENTATION_VERTICAL, 2);
+    GtkWidget *name = gtk_label_new(item->name);
+    GtkWidget *detail = gtk_label_new(message);
+    gtk_label_set_ellipsize(GTK_LABEL(name), PANGO_ELLIPSIZE_END);
+    gtk_label_set_xalign(GTK_LABEL(name), 0);
+    gtk_label_set_xalign(GTK_LABEL(detail), 0);
+    gtk_label_set_line_wrap(GTK_LABEL(detail), TRUE);
+    gtk_label_set_line_wrap_mode(GTK_LABEL(detail), PANGO_WRAP_WORD_CHAR);
+    gtk_label_set_max_width_chars(GTK_LABEL(detail), 32);
+    gtk_style_context_add_class(gtk_widget_get_style_context(name), "gallery-app-name");
+    gtk_style_context_add_class(gtk_widget_get_style_context(detail), "gallery-app-summary");
+    gtk_box_pack_start(GTK_BOX(labels), name, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(labels), detail, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(row), labels, TRUE, TRUE, 0);
+    if (removable) {
+        GtkWidget *button = gtk_button_new_with_label("Cancel");
+        g_object_set_data_full(G_OBJECT(button), "queued-app", g_strdup(item->id), g_free);
+        g_signal_connect(button, "clicked", G_CALLBACK(remove_queued), actions);
+        gtk_widget_set_valign(button, GTK_ALIGN_CENTER);
+        gtk_box_pack_start(GTK_BOX(row), button, FALSE, FALSE, 0);
+    }
+    gtk_box_pack_start(GTK_BOX(actions->queue_rows), row, FALSE, FALSE, 0);
+}
+
+static void show_queue(FlathubActions *actions)
+{
+    g_autoptr(GList) old = gtk_container_get_children(GTK_CONTAINER(actions->queue_rows));
+    for (GList *row = old; row; row = row->next)
+        gtk_widget_destroy(GTK_WIDGET(row->data));
+    guint count = actions->pending.length + (actions->active_install != NULL);
+    g_autofree char *label = count ? g_strdup_printf("Installs · %u", count) : g_strdup("Installs");
+    gtk_button_set_label(GTK_BUTTON(actions->queue_button), label);
+    if (actions->active_install) queue_row(actions, actions->active_install, "In progress", FALSE);
+    for (GList *row = actions->pending.head; row; row = row->next)
+        queue_row(actions, row->data, "Waiting", TRUE);
+    for (GList *row = actions->recent.head; row; row = row->next) {
+        Install *item = row->data;
+        queue_row(actions, item, item->result, FALSE);
+    }
+    if (!count && g_queue_is_empty(&actions->recent)) {
+        GtkWidget *empty = gtk_label_new("No installs queued");
+        gtk_box_pack_start(GTK_BOX(actions->queue_rows), empty, FALSE, FALSE, 0);
+    }
+    gtk_widget_show_all(actions->queue_rows);
+}
+
+static void start_next_install(FlathubActions *actions);
+
+static void job_exited(GObject *source, GAsyncResult *result, gpointer data)
+{
+    Job *job = data;
+    FlathubActions *actions = job->actions;
+    gboolean exited = g_subprocess_wait_finish(G_SUBPROCESS(source), result, NULL);
+    if (!actions->destroyed) {
+        if (!job->received_result) {
+            const char *message = "The Flatpak operation returned no result.";
+            if (job->kind == LIST) actions->list(NULL, message, job->selection, actions->data);
+            else status(actions, message);
+        }
+        if (job->kind == ACTION) {
+            actions->busy = FALSE;
+            gtk_widget_hide(actions->progress);
+            if (actions->active_install) {
+                Install *item = g_steal_pointer(&actions->active_install);
+                if (job->installed && exited && g_subprocess_get_successful(job->child))
+                    g_hash_table_add(actions->installed, g_strdup(item->id));
+                item->result = g_strdup(job->installed && (!exited || !g_subprocess_get_successful(job->child))
+                    ? "The installer exited unexpectedly."
+                    : job->message ? job->message : "The installer returned no result.");
+                g_queue_push_head(&actions->recent, item);
+                while (actions->recent.length > 6) install_free(g_queue_pop_tail(&actions->recent));
+            }
+            if (job->mutating) {
+                flathub_actions_refresh(actions);
+                actions->changed(actions->data);
+            }
+            start_next_install(actions);
+        }
+    }
+    g_free(job->message);
+    g_object_unref(job->output);
+    g_object_unref(job->child);
+    g_object_unref(job->owner);
+    g_free(job);
 }
 
 static void review(Job *job, JsonObject *object)
@@ -62,6 +198,7 @@ static void review(Job *job, JsonObject *object)
     g_object_ref_sink(dialog);
     gtk_dialog_set_default_response(GTK_DIALOG(dialog), GTK_RESPONSE_CANCEL);
     gtk_window_set_default_size(GTK_WINDOW(dialog), 510, 345);
+    gtk_window_set_position(GTK_WINDOW(dialog), GTK_WIN_POS_CENTER_ON_PARENT);
     GtkWidget *content = gtk_dialog_get_content_area(GTK_DIALOG(dialog));
     GtkWidget *scroll = gtk_scrolled_window_new(NULL, NULL);
     gtk_container_set_border_width(GTK_CONTAINER(scroll), 12);
@@ -91,6 +228,7 @@ static void review(Job *job, JsonObject *object)
     g_string_free(body, TRUE);
     gtk_label_set_selectable(GTK_LABEL(label), TRUE);
     gtk_label_set_line_wrap(GTK_LABEL(label), TRUE);
+    gtk_label_set_line_wrap_mode(GTK_LABEL(label), PANGO_WRAP_WORD_CHAR);
     gtk_label_set_xalign(GTK_LABEL(label), 0);
     gtk_label_set_yalign(GTK_LABEL(label), 0);
     gtk_container_add(GTK_CONTAINER(scroll), label);
@@ -111,26 +249,7 @@ static void received_line(GObject *source, GAsyncResult *result, gpointer data)
     g_autoptr(GError) error = NULL;
     g_autofree char *line = g_data_input_stream_read_line_finish(G_DATA_INPUT_STREAM(source), result, NULL, &error);
     if (!line) {
-        if (!actions->destroyed) {
-            if (!job->received_result) {
-                const char *message = "The Flatpak operation returned no result.";
-                if (job->kind == LIST) actions->list(NULL, message, job->selection, actions->data);
-                else status(actions, message);
-            }
-            if (job->kind == ACTION) {
-                actions->busy = FALSE;
-                gtk_widget_hide(actions->progress);
-                update_controls(actions);
-                if (job->mutating) {
-                    flathub_actions_refresh(actions);
-                    actions->changed(actions->data);
-                }
-            }
-        }
-        g_object_unref(job->output);
-        g_object_unref(job->child);
-        g_object_unref(job->owner);
-        g_free(job);
+        g_subprocess_wait_async(job->child, NULL, job_exited, job);
         return;
     }
     g_autoptr(JsonParser) parser = json_parser_new();
@@ -166,6 +285,14 @@ static void received_line(GObject *source, GAsyncResult *result, gpointer data)
                 actions->list(NULL, text_member(object, "message"), job->selection, actions->data);
             else if (job->kind == ACTION || !actions->loaded)
                 status(actions, text_member(object, "message"));
+            if (job->kind == ACTION) {
+                g_free(job->message);
+                job->message = g_strdup(text_member(object, "message"));
+                JsonNode *changed = json_object_get_member(object, "changed");
+                job->installed = g_str_equal(event, "done") && changed &&
+                    JSON_NODE_HOLDS_VALUE(changed) && json_node_get_value_type(changed) == G_TYPE_BOOLEAN &&
+                    json_node_get_boolean(changed);
+            }
             job->received_result = TRUE;
         }
     }
@@ -215,25 +342,65 @@ void flathub_actions_list(FlathubActions *actions, const char *view, guint64 sel
     start_job(actions, LIST, view, NULL, selection);
 }
 
-void flathub_actions_select(FlathubActions *actions, const char *id, gboolean updates)
+void flathub_actions_select(FlathubActions *actions, const char *id, const char *name, gboolean updates)
 {
     g_free(actions->selected);
+    g_free(actions->selected_name);
     actions->selected = g_strdup(id);
+    actions->selected_name = g_strdup(name);
     actions->updates = updates;
     update_controls(actions);
+}
+
+static void mark_busy(FlathubActions *actions, const char *message)
+{
+    actions->busy = TRUE;
+    status(actions, message);
+    gtk_progress_bar_set_fraction(GTK_PROGRESS_BAR(actions->progress), 0);
+    gtk_widget_show(actions->progress);
+    update_controls(actions);
+}
+
+static void start_next_install(FlathubActions *actions)
+{
+    if (actions->destroyed || actions->busy) return;
+    while (!g_queue_is_empty(&actions->pending)) {
+        Install *item = g_queue_pop_head(&actions->pending);
+        if (start_job(actions, ACTION, "install", item->id, 0)) {
+            actions->active_install = item;
+            g_autofree char *message = g_strdup_printf("Preparing %s…", item->name);
+            mark_busy(actions, message);
+            break;
+        }
+        item->result = g_strdup(gtk_label_get_text(GTK_LABEL(actions->status)));
+        g_queue_push_head(&actions->recent, item);
+        while (actions->recent.length > 6) install_free(g_queue_pop_tail(&actions->recent));
+    }
+    update_controls(actions);
+    show_queue(actions);
 }
 
 static void clicked(GtkButton *button, gpointer data)
 {
     FlathubActions *actions = data;
+    if (!actions->selected) return;
     const char *operation = g_object_get_data(G_OBJECT(button), "flathub-action");
-    if (!actions->selected || actions->busy || !start_job(actions, ACTION, operation, actions->selected, 0))
-        return;
-    actions->busy = TRUE;
-    status(actions, g_str_equal(operation, "open") ? "Opening app…" : "Preparing Flathub operation…");
-    gtk_progress_bar_set_fraction(GTK_PROGRESS_BAR(actions->progress), 0);
-    gtk_widget_show(actions->progress);
-    update_controls(actions);
+    if (g_str_equal(operation, "install")) {
+        if (install_queued(actions, actions->selected)) return;
+        Install *item = g_new0(Install, 1);
+        item->id = g_strdup(actions->selected);
+        item->name = g_strdup(actions->selected_name && *actions->selected_name
+            ? actions->selected_name : actions->selected);
+        g_queue_push_tail(&actions->pending, item);
+        if (actions->busy) {
+            update_controls(actions);
+            show_queue(actions);
+        } else {
+            start_next_install(actions);
+        }
+    } else if (!actions->busy && start_job(actions, ACTION, operation, actions->selected, 0)) {
+        mark_busy(actions, g_str_equal(operation, "open") ? "Opening app…" : "Preparing Flatpak operation…");
+    }
 }
 
 static GtkWidget *action_button(FlathubActions *actions, GtkWidget *bar, const char *label, const char *operation)
@@ -257,7 +424,11 @@ static void actions_free(gpointer data)
 {
     FlathubActions *actions = data;
     g_hash_table_unref(actions->installed);
+    g_queue_clear_full(&actions->pending, install_free);
+    g_queue_clear_full(&actions->recent, install_free);
+    g_clear_pointer(&actions->active_install, install_free);
     g_free(actions->selected);
+    g_free(actions->selected_name);
     g_free(actions);
 }
 
@@ -274,9 +445,9 @@ FlathubActions *flathub_actions_new(GtkWidget *owner, FlathubListCallback list,
     g_signal_connect(owner, "destroy", G_CALLBACK(actions_destroyed), actions);
     actions->box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 6);
     GtkWidget *bar = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
-    actions->buttons = bar;
     gtk_box_pack_start(GTK_BOX(actions->box), bar, FALSE, FALSE, 0);
     actions->install = action_button(actions, bar, "Install", "install");
+    gtk_style_context_add_class(gtk_widget_get_style_context(actions->install), "primary");
     actions->open = action_button(actions, bar, "Open", "open");
     actions->update = action_button(actions, bar, "Update", "update");
     actions->remove = action_button(actions, bar, "Remove", "remove");
@@ -287,10 +458,30 @@ FlathubActions *flathub_actions_new(GtkWidget *owner, FlathubListCallback list,
     actions->progress = gtk_progress_bar_new();
     gtk_widget_set_no_show_all(actions->progress, TRUE);
     gtk_box_pack_start(GTK_BOX(actions->box), actions->progress, FALSE, FALSE, 0);
+
+    actions->queue_button = gtk_menu_button_new();
+    GtkWidget *popover = gtk_popover_new(actions->queue_button);
+    gtk_menu_button_set_popover(GTK_MENU_BUTTON(actions->queue_button), popover);
+    GtkWidget *scroll = gtk_scrolled_window_new(NULL, NULL);
+    gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(scroll), GTK_POLICY_NEVER, GTK_POLICY_AUTOMATIC);
+    gtk_scrolled_window_set_propagate_natural_height(GTK_SCROLLED_WINDOW(scroll), TRUE);
+    gtk_scrolled_window_set_max_content_height(GTK_SCROLLED_WINDOW(scroll), 300);
+    gtk_widget_set_size_request(scroll, 292, 120);
+    actions->queue_rows = gtk_box_new(GTK_ORIENTATION_VERTICAL, 10);
+    gtk_container_set_border_width(GTK_CONTAINER(actions->queue_rows), 12);
+    gtk_container_add(GTK_CONTAINER(scroll), actions->queue_rows);
+    gtk_container_add(GTK_CONTAINER(popover), scroll);
+    gtk_widget_show(scroll);
+    show_queue(actions);
     return actions;
 }
 
 GtkWidget *flathub_actions_widget(FlathubActions *actions)
 {
     return actions->box;
+}
+
+GtkWidget *flathub_actions_queue_widget(FlathubActions *actions)
+{
+    return actions->queue_button;
 }

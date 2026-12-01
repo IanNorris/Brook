@@ -260,14 +260,14 @@ def run_transaction(installation, origin, action, app_id, approve, indexer):
         if state["failure"]:
             raise OperationError(str(state["failure"])) from error
         if state["cancelled"]:
-            return "Operation cancelled."
+            return "Operation cancelled.", False
         if state["started"]:
             raise OperationError(str(error) + refresh_index(indexer)) from error
         raise
 
     suffix = refresh_index(indexer)
-    return {"install": "App installed.", "update": "App is up to date.",
-            "remove": "App removed."}[action] + suffix
+    return ({"install": "App installed.", "update": "App is up to date.",
+             "remove": "App removed."}[action] + suffix, True)
 
 
 def approve_interactively(plan):
@@ -329,8 +329,9 @@ def main(argv):
             emit("done", message="App started.")
         else:
             emit("progress", percent=-1, message="Resolving the signed Flathub transaction…")
-            emit("done", message=run_transaction(installation, origin, operation, args[0],
-                                                approve_interactively, indexer))
+            message, changed = run_transaction(installation, origin, operation, args[0],
+                                               approve_interactively, indexer)
+            emit("done", message=message, changed=changed)
         return 0
     except (GLib.Error, OSError, OperationError, ValueError, IndexError) as error:
         emit("error", message=str(error))
