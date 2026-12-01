@@ -61,6 +61,11 @@
   .mcard .act:focus-visible { outline: 2px solid var(--bar); outline-offset: 2px; }
   .mcard .k { font-size: 11.5px; }
   .mcard .disk-low { color: var(--warn); font-weight: 600; }
+  .feature-panel { border-top: 1px solid var(--line); margin-top: 4px; padding-top: 4px; font-size: 12px; min-width: 0; }
+  .feature-panel summary { cursor: pointer; font-weight: 600; }
+  .feature-panel ul { padding-left: 16px; margin: 3px 0; }
+  .feature-panel li { overflow-wrap: anywhere; }
+  .feature-entry { border-top: 1px solid var(--line); margin-top: 6px; padding-top: 4px; }
   .tlist { list-style: none; margin: 0; padding: 0; display: grid; gap: 6px; }
   .titem { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 6px 10px; display: grid; gap: 2px; min-width: 0; }
   .titem .t1 { display: flex; gap: 8px; align-items: baseline; justify-content: space-between; min-width: 0; }
@@ -497,6 +502,7 @@
   };
   const actCache = {};         // machine id -> newest-first list of recent bridge actions
   const openActs = new Set();  // machine ids whose recent-actions list is expanded
+  const openFeatures = new Set();
   const rows = (c) => state ? Object.entries(state[c] || {}).map(([id, r]) => Object.assign({}, r, { id })) : [];
   const visible = (c) => rows(c).filter((r) => !r.archived);
   const flash = (node, c, id) => { if (lastChanged && lastChanged[0] === c && lastChanged[1] === id) node.classList.add('flash'); };
@@ -594,6 +600,75 @@
     }
   }
 
+  function featureTime(value) {
+    if (!value) return '';
+    const date = new Date(value);
+    return isNaN(date.getTime()) ? '' : date.toLocaleString();
+  }
+
+  function featureHistory(machine) {
+    const report = machine.feature_history;
+    if (!report || typeof report.current !== 'object' || !report.current || !Array.isArray(report.entries)) return null;
+    const current = report.current;
+    const phase = {empty: 'Image defaults', pending: 'Pending restart', booting: 'Provisional boot', kept: 'Kept', reverted: 'Reverted'};
+    const outcome = value => phase[value] || 'Unknown outcome';
+    const value = item => item == null ? 'Image default' : item === '' ? '(empty)' : String(item);
+    const actorTime = (actor, origin, at) => [actor, origin === 'signed_remote' ? 'Signed request' : origin === 'local' ? 'Local request' : '',
+      featureTime(at ? Number(at) * 1000 : null)].filter(Boolean).join(' · ');
+    const panel = el('details', 'feature-panel');
+    panel.open = openFeatures.has(machine.id);
+    panel.addEventListener('toggle', () => {
+      if (panel.open) openFeatures.add(machine.id); else openFeatures.delete(machine.id);
+    });
+    panel.append(el('summary', '', 'Feature history · ' + outcome(current.phase)));
+    const sampled = featureTime(report.sampled_at);
+    if (sampled) panel.append(el('div', 'k', 'Sampled ' + sampled));
+    const active = current.safe_mode ? 'Safe mode · image defaults' : 'Active generation ' + (current.boot_selected ?? 0);
+    panel.append(el('div', '', active));
+    if (Number(current.proposal) > 0) {
+      panel.append(el('div', '', 'Current trial ' + current.proposal + ' · ' + outcome(current.phase)));
+      const meta = actorTime(current.proposal_actor, current.proposal_origin, current.proposal_requested_at);
+      if (meta) panel.append(el('div', 'k', meta));
+    }
+    if (Array.isArray(current.overrides) && current.overrides.length) {
+      const overrides = el('ul', '');
+      for (const flag of current.overrides) {
+        if (!flag || !flag.name) continue;
+        const text = flag.name + ' = ' + value(flag.boot_override) + (flag.admitted ? '' : ' · Admission not confirmed');
+        overrides.append(el('li', '', text));
+      }
+      panel.append(overrides);
+    }
+    const history = report.entries.filter(entry => entry && typeof entry === 'object');
+    if (!history.length) panel.append(el('div', 'k', 'No earlier trials in this snapshot.'));
+    for (const entry of history) {
+      const card = el('div', 'feature-entry');
+      if (entry.errno) {
+        card.append(el('div', 'k', 'Archive entry unavailable'));
+      } else {
+        card.append(el('strong', '', 'Generation ' + entry.generation + ' · ' + outcome(entry.phase)));
+        const meta = actorTime(entry.actor, entry.origin, entry.requested_at);
+        if (meta) card.append(el('div', 'k', meta));
+        if (!entry.before_available || !entry.proposed_available) {
+          card.append(el('div', 'k', 'Settings comparison unavailable.'));
+        } else if (Array.isArray(entry.changes) && entry.changes.length) {
+          const list = el('ul', '');
+          for (const change of entry.changes) {
+            if (!change || !change.name) continue;
+            list.append(el('li', '', change.name + ' · ' + value(change.before)
+              + (entry.phase === 'reverted' ? ' · Tried ' : ' → ') + value(change.proposed)));
+          }
+          card.append(list);
+        } else {
+          card.append(el('div', 'k', 'No override values changed.'));
+        }
+      }
+      panel.append(card);
+    }
+    if (report.next_before != null) panel.append(el('div', 'k', 'Earlier trials remain on the boot stick.'));
+    return panel;
+  }
+
   function drawMachines() {
     const ms = rows('machines').sort((a, b) => String(a.name || a.id).localeCompare(String(b.name || b.id)));
     if (!ms.length) { $('machines').replaceChildren(el('div', 'muted', 'No machines have reported yet.')); return; }
@@ -656,6 +731,8 @@
           c.append(ul);
         }
       }
+      const features = featureHistory(m);
+      if (features) c.append(features);
       flash(c, 'machines', m.id);
       return c;
     }));

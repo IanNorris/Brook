@@ -45,6 +45,16 @@ The Build host card shows live free space on `/data` in GiB. The server
 samples once a minute and marks readings below 50 GiB as low. Leave disk
 space out of the host's `build` field.
 
+Publish a read-only feature snapshot from an authenticated Brook session.
+
+    mc features rtx --session "$session" --brook-root "$feature_checkout"
+
+The machine card shows the sampled current trial and archived outcomes,
+including request details and settings changes when available. Run the
+command after staging or booting a trial to refresh the view. Use the
+reported `next_before` with `--before` to show an older page. Use
+`--python` if the bridge dependencies live in a separate interpreter.
+
 Row commands merge; `--replace` sends the whole row, `--unset f` drops a field,
 `--set k=v` sets any other field. Env: `MC_URL` (default
 `http://127.0.0.1:9150`), `MC_TOKEN_FILE` or `MC_TOKEN`. All of `mc` (reads, `get`, `wait-msg` and its WebSocket) sends

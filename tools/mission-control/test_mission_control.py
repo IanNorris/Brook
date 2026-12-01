@@ -1857,6 +1857,49 @@ for _n in dir(MissionControlTest):
         setattr(DropBrowserTest, _n, None)
 
 
+class FeaturesCliTest(unittest.TestCase):
+    def test_publish_feature_snapshot_and_reject_a_racing_generation(self):
+        import runpy
+        from unittest.mock import Mock
+
+        sync = runpy.run_path(str(HERE / "mc"))["sync_features"]
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            tool = root / "scripts/brook_features.py"
+            tool.parent.mkdir()
+            tool.touch()
+            args = SimpleNamespace(brook_root=root, python=sys.executable, session="fixture", machine="rtx",
+                                   limit=2, before=5)
+            status = dict(feature_api=1, revision=7, phase="pending", boot_selected=4, known_good=4,
+                          proposal=5, esp_guid_bytes="12" * 16, proposal_actor="ian", proposal_origin="local",
+                          proposal_requested_at=1796083200, safe_mode=False,
+                          flags=[dict(name="ext2-writeback-mib", boot_override="0", admitted=True),
+                                 dict(name="ext2-stream-io", boot_override=None, admitted=False)])
+            history = dict(entries=[dict(index=4, generation=9007199254740993, phase="kept",
+                                         before_generation=None, changes=[])], next_before=4)
+            for race in (False, True):
+                fresh = dict(status, revision=8) if race else status
+                runner = Mock(side_effect=[SimpleNamespace(stdout=json.dumps(row)) for row in (status, history, fresh)])
+                publish = Mock()
+                with patch.object(subprocess, "run", runner), patch.dict(sync.__globals__, call=publish):
+                    if race:
+                        with self.assertRaisesRegex(SystemExit, "generation changed"):
+                            sync(args)
+                        publish.assert_not_called()
+                    else:
+                        with patch("builtins.print"):
+                            sync(args)
+                        method, path, body = publish.call_args.args
+                        self.assertEqual((method, path), ("PATCH", "/api/machines/rtx"))
+                        report = body["feature_history"]
+                        self.assertEqual(report["current"]["proposal"], "5")
+                        self.assertEqual(report["current"]["overrides"], status["flags"][:1])
+                        self.assertEqual(report["entries"][0]["generation"], "9007199254740993")
+                        self.assertEqual(report["next_before"], "4")
+                self.assertEqual(runner.call_args_list[1].args[0][2:],
+                                 ["--session", "fixture", "history", "--limit", "2", "--before", "5"])
+
+
 class ProgressParseTest(unittest.TestCase):
     def setUp(self):
         import importlib.machinery

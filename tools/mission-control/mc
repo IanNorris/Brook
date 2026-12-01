@@ -6,6 +6,7 @@
   mc step <agent-id> "launching BG3" [--machine rtx] [--task "§7 games"] [--goal "..."]   latest concrete action (fire and forget)
   mc activity <agent> --machine rtx --op hw_launch --summary "launched BG3" [--ok|--fail] [--ms 420]   one bridge action
   mc machine rtx --state busy --build "<build id>" --activity "Running Glass A/B"
+  mc features <machine> --session <id> --brook-root <checkout>   publish a bridge snapshot and archived trials
   mc task <id> --title "..." --owner Codex --lane Compat --status ready --priority high --note "..."
   mc event --who "Desktop agent" "Glass A/B finished: 61 fps"
   mc shot <file> --task <task-id> [--agent <id>] --caption "..."   (or: ... | mc shot --from-stdin ...)
@@ -39,6 +40,7 @@ Env: MC_URL (default http://127.0.0.1:9150), MC_TOKEN_FILE (default
 
 import argparse
 import base64
+from datetime import datetime, timezone
 import json
 import os
 import re
@@ -788,6 +790,66 @@ def parse_value(v):
         return v
 
 
+def sync_features(args):
+    tool = args.brook_root.resolve() / "scripts/brook_features.py"
+    if not tool.is_file():
+        sys.exit("mc: --brook-root must contain scripts/brook_features.py")
+
+    def read(*action):
+        command = [args.python, str(tool), "--session", args.session, *action]
+        result = subprocess.run(command, text=True, stdout=subprocess.PIPE, check=True)
+        value = json.loads(result.stdout)
+        if not isinstance(value, dict):
+            raise ValueError("guest returned an invalid feature response")
+        return value
+
+    try:
+        current = read("list")
+        if current.get("feature_api") != 1:
+            raise ValueError("guest does not provide a feature snapshot")
+        history_args = ["history", "--limit", str(args.limit)]
+        if args.before is not None:
+            history_args += ["--before", str(args.before)]
+        history = read(*history_args)
+        fresh = read("list")
+        identity = ("esp_guid_bytes", "revision", "phase", "boot_selected", "known_good", "proposal")
+        if any(current.get(key) != fresh.get(key) for key in identity):
+            raise ValueError("feature generation changed during the read; run it again")
+        current_keys = ("revision", "phase", "boot_selected", "known_good", "proposal",
+                        "proposal_actor", "proposal_origin", "proposal_requested_at", "safe_mode")
+        snapshot = {key: fresh[key] for key in current_keys}
+        # The board's JavaScript number type cannot represent all uint64 IDs.
+        for key in ("revision", "boot_selected", "known_good", "proposal"):
+            snapshot[key] = str(snapshot[key])
+        snapshot["overrides"] = [
+            {key: row[key] for key in ("name", "boot_override", "admitted")}
+            for row in fresh["flags"] if row["boot_override"] is not None
+        ]
+        if not isinstance(history.get("entries"), list) or "next_before" not in history:
+            raise ValueError("guest returned an invalid feature archive page")
+        for entry in history["entries"]:
+            if not isinstance(entry, dict):
+                raise ValueError("guest returned an invalid feature archive entry")
+            for key in ("index", "revision", "generation", "before_generation"):
+                if entry.get(key) is not None:
+                    entry[key] = str(entry[key])
+        cursor = history["next_before"]
+        report = {
+            "sampled_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            "current": snapshot,
+            "entries": history["entries"],
+            "next_before": str(cursor) if cursor is not None else None,
+        }
+    except (OSError, ValueError, KeyError, subprocess.CalledProcessError) as error:
+        sys.exit(f"mc: could not read feature history ({error})")
+    body = {"feature_history": report}
+    if len(json.dumps(body).encode()) > 256 * 1024:
+        sys.exit("mc: feature history page is too large; use a smaller --limit")
+    path = "/api/machines/" + urllib.parse.quote(args.machine, safe="")
+    call("PATCH", path, body)
+    print(json.dumps(report, sort_keys=True))
+
+
 def row_command(kind, a):
     coll, fields = FIELDS[kind]
     body = {}
@@ -848,6 +910,14 @@ def main():
     add_row("agent", "update an agent row (status: running|testing|waiting|needs-ian|blocked|failed|done|idle)")
     add_row("machine", "update a machine row (state: up|busy|idle|down)")
     add_row("task", "update a task row (status: queued|held|in-progress|testing|ready|needs-ian|blocked|done)")
+
+    features = sub.add_parser("features", help="report read-only feature state and archive to a machine card")
+    features.add_argument("machine")
+    features.add_argument("--session", required=True, help="authenticated Brook bridge session on that machine")
+    features.add_argument("--brook-root", type=Path, required=True, help="checkout with scripts/brook_features.py")
+    features.add_argument("--python", default=sys.executable, help="Python interpreter with the bridge dependencies")
+    features.add_argument("--limit", type=int, default=20, metavar="1..100")
+    features.add_argument("--before", type=int, help="show an older page using the returned next_before cursor")
 
     ev = sub.add_parser("event", help="post a one-line progress note")
     ev.add_argument("--who", default=os.environ.get("MC_WHO", ""))
@@ -959,6 +1029,10 @@ def main():
     a = p.parse_args(argv)
     if a.cmd == "job":
         job_command(a, cmd)
+    elif a.cmd == "features":
+        if not 1 <= a.limit <= 100 or (a.before is not None and not 0 <= a.before < (1 << 64) - 1):
+            p.error("feature history requires a limit of 1–100 and a valid archive cursor")
+        sync_features(a)
     elif a.cmd == "step":
         body = {"agent": a.agent, "text": " ".join(a.text)}
         body.update({k: v for k, v in (("machine", a.machine), ("task", a.task), ("goal", a.goal)) if v})
