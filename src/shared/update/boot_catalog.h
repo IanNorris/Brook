@@ -119,6 +119,27 @@ static inline int BrookBootCatalogAt(const BrookBootCatalogView* view, uint64_t 
     BrookBootCatalogDecodeEntry(row, entry);
     return 1;
 }
+/* The desktop exposes a bounded list ordered by most recent install.
+ * Multiple records of the same pair appear once, under their newest ID. */
+static inline unsigned BrookBootCatalogRecentUnique(const BrookBootCatalogView* view,
+                                                     BrookBootCatalogEntry* entries,
+                                                     unsigned capacity) {
+    unsigned count = 0;
+    for (uint64_t at = view->count; at && count < capacity; --at) {
+        BrookBootCatalogEntry candidate;
+        if (!BrookBootCatalogAt(view, at - 1, &candidate)) break;
+        int duplicate = 0;
+        for (unsigned i = 0; i < count && !duplicate; ++i) {
+            duplicate = entries[i].kernelBytes == candidate.kernelBytes &&
+                entries[i].initrdBytes == candidate.initrdBytes &&
+                BrookUpdateEqual(entries[i].kernelSha, candidate.kernelSha, sizeof(candidate.kernelSha)) &&
+                BrookUpdateEqual(entries[i].initrdSha, candidate.initrdSha, sizeof(candidate.initrdSha));
+        }
+        if (!duplicate) entries[count++] = candidate;
+    }
+    return count;
+}
+
 static inline int BrookBootCatalogFind(const BrookBootCatalogView* view, uint64_t id,
                                        BrookBootCatalogEntry* entry) {
     if (!view->bytes || !id) return 0;

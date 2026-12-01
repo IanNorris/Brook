@@ -78,6 +78,35 @@ void TestCodec() {
     assert(BrookBootCatalogTicket(path, 42, 19, 1) && !strcmp(path, "SETS/000000000000002a/TRY0000000000000013.RUN"));
 }
 
+void TestRecentUnique() {
+    std::vector<BrookBootCatalogEntry> entries;
+    for (unsigned i = 1; i <= 25; ++i) {
+        auto entry = Entry(i, i);
+        entry.kernelSha[0] = uint8_t(i);
+        entries.push_back(entry);
+    }
+    auto reinstall = entries[11];
+    reinstall.id = 26;
+    entries.push_back(reinstall);
+    auto changedInitrd = reinstall;
+    changedInitrd.id = 27;
+    changedInitrd.initrdSha[0] ^= 1;
+    entries.push_back(changedInitrd);
+
+    const auto bytes = Encode(entries, 27, 1, 0);
+    BrookBootCatalogView view{};
+    assert(BrookBootCatalogParse(bytes.data(), bytes.size(), platform, &view));
+    BrookBootCatalogEntry recent[20]{};
+    assert(BrookBootCatalogRecentUnique(&view, recent, 20) == 20);
+    assert(recent[0].id == 27 && recent[1].id == 26 && recent[2].id == 25);
+    assert(recent[19].id == 7);
+    for (unsigned i = 0; i < 20; ++i) {
+        assert(recent[i].id != 12);
+        if (i) assert(recent[i].id < recent[i - 1].id);
+    }
+    assert(BrookBootCatalogRecentUnique(&view, nullptr, 0) == 0);
+}
+
 void Consume(int root, uint64_t id, uint64_t token) {
     char pending[BROOK_BOOT_CATALOG_PATH_BYTES], done[BROOK_BOOT_CATALOG_PATH_BYTES];
     assert(BrookBootCatalogTicket(pending, id, token, 0));
@@ -161,6 +190,7 @@ void TestStore() {
 
 int main() {
     TestCodec();
+    TestRecentUnique();
     TestStore();
     puts("BOOT_CATALOG_HOST_PASS");
 }
