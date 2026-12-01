@@ -81,6 +81,14 @@ def main():
                     except subprocess.TimeoutExpired:
                         process.kill()
                         process.wait()
+        if os.getenv('BROOK_XWM_TRACE') == '1':
+            output = (Path(tmp) / 'server.log').read_text(errors='replace')
+            expected = ('trace FocusIn', 'trace key down 38', 'trace key up 38',
+                        'trace button down 1', 'trace button up 1', 'trace _NET_ACTIVE_WINDOW request')
+            missing = [event for event in expected if event not in output]
+            if missing:
+                raise RuntimeError(f'Missing XWM input trace events {missing}\n{output}')
+            print('XWM_INPUT_TRACE_PASS focus, raw press/release and activation request')
     return 0
 
 

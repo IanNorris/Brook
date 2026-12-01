@@ -7,6 +7,7 @@
 #include <time.h>
 #include <xcb/xcb.h>
 #include <xcb/xfixes.h>
+#include <xcb/xtest.h>
 #include "xwm-wire.h"
 static struct bxwm_stream stream;
 static xcb_window_t never_present;
@@ -185,6 +186,24 @@ int main(int argc,char **argv) {
         struct bxwm_message unchanged=receive(control,BXWM_WINDOW,id,0,321,200);
         assert(!unchanged.serial && unchanged.identity==initial.identity);
         send_command(control,unchanged,BXWM_FOCUS);assert(wait_protocol(c,protocols,focus));
+        if (getenv("BROOK_XWM_TRACE")) {
+            const uint8_t types[]={XCB_KEY_PRESS,XCB_KEY_RELEASE,XCB_BUTTON_PRESS,XCB_BUTTON_RELEASE};
+            const uint8_t details[]={38,38,1,1};
+            for (unsigned i=0;i<sizeof(types);++i) {
+                xcb_void_cookie_t input=xcb_test_fake_input_checked(c,types[i],details[i],
+                    XCB_CURRENT_TIME,screen->root,0,0,0);
+                assert(!xcb_request_check(c,input));
+            }
+            xcb_client_message_event_t active={.response_type=XCB_CLIENT_MESSAGE,.format=32,
+                .window=id,.type=atom(c,"_NET_ACTIVE_WINDOW")};
+            active.data.data32[0]=1;
+            xcb_void_cookie_t request=xcb_send_event_checked(c,0,screen->root,
+                XCB_EVENT_MASK_SUBSTRUCTURE_REDIRECT|XCB_EVENT_MASK_SUBSTRUCTURE_NOTIFY,(const char *)&active);
+            assert(!xcb_request_check(c,request));
+            // Wait for the WM to process earlier raw events and the request.
+            unchanged.width=322;send_command(control,unchanged,BXWM_CONFIGURE);
+            receive(control,BXWM_WINDOW,id,0,322,200);
+        }
         xcb_disconnect(c);puts("XWM_SYNTHETIC_SERIAL_REJECT_PASS");return 0;
     }
     xcb_send_event(c,0,screen->root,XCB_EVENT_MASK_SUBSTRUCTURE_REDIRECT|XCB_EVENT_MASK_SUBSTRUCTURE_NOTIFY,(const char *)&association);
