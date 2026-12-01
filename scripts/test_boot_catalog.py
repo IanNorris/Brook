@@ -100,6 +100,17 @@ class Tests(unittest.TestCase):
         self.assertEqual(run.calls, [('original', 'list', ['0', '0']), ('original', 'list', ['8', '5'])])
         self.assertEqual(run.receipt, {})
 
+    def test_manual_stamp_requires_verification(self):
+        run = FakeRun()
+        run.records[0]['manual_approved_date'] = 10000
+        with self.assertRaisesRegex(ValueError, 'Invalid catalog slot record'):
+            Catalog(run, 'rtx').inventory('original')
+        run.records[0]['verified_order'] = 3
+        run.records[0]['verified_date'] = 9000
+        result = Catalog(run, 'rtx').inventory('original')
+        self.assertEqual(result['slots'][0]['manual_approved_date'], 10000)
+        self.assertEqual(result['slots'][0]['verified_date'], 9000)
+
     def test_paged_generation_cursor_and_duplicate_rejected(self):
         for fault, message in [('changed', 'changed during listing'), ('cursor', 'page cursor')]:
             with self.subTest(fault=fault), self.assertRaisesRegex(ValueError, message):

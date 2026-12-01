@@ -45,7 +45,7 @@ FRESULT f_object_boot_feature_target (FATFS* fs, const TCHAR* path)
     if (res == FR_OK && (candidate.fn[NSFLAG] & NS_LAST)) {
         static const char* const reserved[] = {
             "FEATL0  CFG", "FEATL1  CFG", "FEATR0  CFG",
-            "FEATR1  CFG", "FEATJ0  BIN", "FEATJ1  BIN", "FEATHISTBIN"
+            "FEATR1  CFG", "FEATJ0  BIN", "FEATJ1  BIN", "FEATHISTBIN", "BOOTAPRVBIN"
         };
         for (unsigned i = 0; i < sizeof reserved / sizeof reserved[0]; ++i) {
             if (!memcmp(candidate.fn, reserved[i], 11)) {

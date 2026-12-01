@@ -56,16 +56,17 @@ struct DesktopBuildCatalog {
     static constexpr unsigned Limit = 20;
     enum class Page : uint8_t { Summary, List, Confirm };
     enum class State : uint8_t { Loading, Unavailable, Trial, Confirmed, Previous, Saving };
-    struct Row { char name[48]; bool running, selected, verified; };
+    struct Row { char name[48]; bool running, selected, verified, approved; };
     Row rows[Limit];
-    char target[48], message[64];
+    char target[48], message[64], approvedDate[11];
     uint64_t revision;
     unsigned count;
     Page page;
     State state;
-    bool supported, accepting, canAccept, canSwitch;
+    bool supported, accepting, approving, canAccept, canApprove, canSwitch;
     unsigned SummaryRows() const {
-        return supported ? 1 + unsigned(canAccept || canSwitch) + unsigned(message[0] != 0) : 0;
+        return supported ? 1 + unsigned(canAccept || canApprove || canSwitch) +
+            unsigned(approvedDate[0] != 0) + unsigned(message[0] != 0) : 0;
     }
 };
 

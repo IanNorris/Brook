@@ -3,6 +3,7 @@
 #include <vector>
 #include "../../../tools/boot_catalog_posix.h"
 #include "../../shared/update/boot_catalog_desktop_policy.h"
+#include "../../shared/update/boot_catalog_approval.h"
 
 namespace {
 constexpr uint32_t platform = BROOK_BOOT_CATALOG_RTX;
@@ -134,6 +135,43 @@ void TestDesktopActions() {
     select.target = 3;
     assert(!PlanBootCatalogDesktop(view, select, 0, plan));
     assert(plan.changed && plan.restart && plan.revision == 10 && plan.active == 3 && plan.trial == 10);
+    const BootCatalogDesktopRequest approveTrial{BootCatalogDesktopAction::Approve, 9, 2, 2, 9};
+    assert(PlanBootCatalogDesktop(view, approveTrial, 500, plan) == -116);
+    const BootCatalogDesktopRequest approve{BootCatalogDesktopAction::Approve, 9, 1, 1, 0};
+    assert(!PlanBootCatalogDesktop(view, approve, 500, plan) && plan.changed && !plan.restart &&
+           plan.revision == 9 && plan.active == 2 && plan.trial == 9 && plan.acceptDate == 500);
+}
+
+void TestManualApproval() {
+    auto older = Entry(1, 1, 10);
+    auto newer = Entry(2, 2, 20);
+    const auto agentOnly = Entry(3, 7, 30);
+    const auto trial = Entry(4);
+    uint8_t log[5 * BROOK_BOOT_APPROVAL_BYTES + 1]{};
+    BrookBootApprovalEncode(log, &older, 40, platform);
+    BrookBootApprovalEncode(log + BROOK_BOOT_APPROVAL_BYTES, &newer, 39, platform);
+    newer.kernelSha[0] ^= 1;
+    BrookBootApprovalEncode(log + 2 * BROOK_BOOT_APPROVAL_BYTES, &newer, 50, platform);
+    newer.kernelSha[0] ^= 1;
+    BrookBootApprovalEncode(log + 3 * BROOK_BOOT_APPROVAL_BYTES, &trial, 60, platform);
+    BrookBootApprovalEncode(log + 4 * BROOK_BOOT_APPROVAL_BYTES, &agentOnly, 70, platform);
+    log[5 * BROOK_BOOT_APPROVAL_BYTES - 1] ^= 1; // torn completed-length record
+
+    auto catalog = Encode({older, newer, agentOnly, trial}, 9, 4, 9);
+    BrookBootCatalogView view{};
+    assert(BrookBootCatalogParse(catalog.data(), catalog.size(), platform, &view));
+    assert(BrookBootApprovedDate(log, sizeof(log), &older, platform) == 40);
+    assert(BrookBootApprovedDate(log, sizeof(log), &newer, platform) == 39);
+    assert(!BrookBootApprovedDate(log, sizeof(log), &agentOnly, platform));
+    assert(!BrookBootApprovedDate(log, sizeof(log), &trial, platform));
+    assert(!BrookBootApprovedDate(log, sizeof(log), &older, BROOK_BOOT_CATALOG_DELL));
+
+    BrookUpdateSize cursor = sizeof(log) / BROOK_BOOT_APPROVAL_BYTES;
+    BrookBootCatalogEntry preferred{};
+    assert(BrookBootApprovedFallback(&view, log, &cursor, &preferred) && preferred.id == 2);
+    assert(BrookBootApprovedFallback(&view, log, &cursor, &preferred) && preferred.id == 1);
+    assert(!BrookBootApprovedFallback(&view, log, &cursor, &preferred));
+    assert(BrookBootCatalogFallback(&view, 0, 0, &preferred) && preferred.id == 3);
 }
 
 void Consume(int root, uint64_t id, uint64_t token) {
@@ -221,6 +259,7 @@ int main() {
     TestCodec();
     TestRecentUnique();
     TestDesktopActions();
+    TestManualApproval();
     TestStore();
     puts("BOOT_CATALOG_HOST_PASS");
 }

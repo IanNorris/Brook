@@ -2126,9 +2126,11 @@ template<class Emit> static void BuildCatalogRows(const DesktopBuildCatalog& cat
     using Catalog = DesktopBuildCatalog;
     if (!catalog.supported) return;
     if (catalog.page == Catalog::Page::Confirm) {
-        emit(catalog.accepting ? "Accept this build?" : "Switch boot generation?", CF::Strong);
+        emit(catalog.approving ? "Approve this build?" :
+             catalog.accepting ? "Accept this build?" : "Switch boot generation?", CF::Strong);
         emit(catalog.target, CF::Mono);
-        emit(catalog.accepting ? "This build becomes eligible for fallback." :
+        emit(catalog.approving ? "Prefer this build during fallback." :
+             catalog.accepting ? "This build becomes eligible for fallback." :
                                 "Brook saves the selection and restarts.", CF::Small);
         emit("Enter on this device to confirm. Esc to cancel.", CF::Small);
         return;
@@ -2141,7 +2143,7 @@ template<class Emit> static void BuildCatalogRows(const DesktopBuildCatalog& cat
             const auto& row = catalog.rows[i];
             char label[BuildIdCapacity]{};
             const char* prefix = row.running ? "Running: " : row.selected ? "Next boot: " :
-                                 row.verified ? "Verified: " : "Trial: ";
+                                 row.approved ? "Approved: " : row.verified ? "Verified: " : "Trial: ";
             CopyText(label, prefix, sizeof(label));
             unsigned length = 0;
             while (label[length]) ++length;
@@ -2162,8 +2164,14 @@ template<class Emit> static void BuildCatalogRows(const DesktopBuildCatalog& cat
     case Catalog::State::Saving: state = "Saving boot selection..."; break;
     }
     emit(state, CF::Small);
-    if (catalog.canAccept || catalog.canSwitch)
-        emit(catalog.canAccept ? "[Accept this build]" : "[Boot generations]", CF::Small);
+    if (catalog.canAccept || catalog.canApprove || catalog.canSwitch)
+        emit(catalog.canAccept ? "[Accept this build]" :
+             catalog.canApprove ? "[Approve this build]" : "[Boot generations]", CF::Small);
+    if (catalog.approvedDate[0]) {
+        char label[32] = "Approved ";
+        CopyText(label + 9, catalog.approvedDate, sizeof(label) - 9);
+        emit(label, CF::Small);
+    }
     if (catalog.message[0]) emit(catalog.message, CF::Small);
 }
 

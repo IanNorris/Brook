@@ -2,7 +2,7 @@
 #include "boot_catalog.h"
 
 namespace brook {
-enum class BootCatalogDesktopAction { Accept, Switch };
+enum class BootCatalogDesktopAction { Accept, Switch, Approve };
 struct BootCatalogDesktopRequest {
     BootCatalogDesktopAction action;
     uint64_t revision, running, target, runningTrial;
@@ -25,6 +25,13 @@ inline int PlanBootCatalogDesktop(const BrookBootCatalogView& view,
     plan.revision = view.generation;
     plan.active = view.active;
     plan.trial = view.trial;
+    if (request.action == BootCatalogDesktopAction::Approve) {
+        if (request.target != request.running || !target.verifiedOrder) return -116;
+        if (!now) return -5;
+        plan.acceptDate = now;
+        plan.changed = true;
+        return 0;
+    }
     if (request.action == BootCatalogDesktopAction::Accept) {
         if (request.target != request.running || request.runningTrial != view.trial ||
             request.running != view.active || !view.trial || target.verifiedOrder) return -116;

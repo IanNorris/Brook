@@ -2,7 +2,7 @@
 #include "console.h"
 #include "fs.h"
 #include "memory.h"
-#include "../../shared/update/boot_catalog.h"
+#include "../../shared/update/boot_catalog_approval.h"
 #include "../../shared/update/executable.h"
 #include "../../shared/update/boot_compression_magic.h"
 #include "Guid/FileInfo.h"
@@ -206,10 +206,21 @@ BootCatalogResult LoadBootCatalog(EFI_HANDLE image, EFI_BOOT_SERVICES* bs, unsig
         return BootCatalogResult::Loaded;
     }
 
+    FirmwareFile approvals{bs};
+    // Dell enables this when its guarded update mount protects the log.
+    if (platform == BootCatalogRtx)
+        approvals.data = ReadFile(image, bs, u"BOOTAPRV.BIN", &approvals.bytes, BROOK_BOOT_APPROVAL_LIMIT);
+    BrookUpdateSize remaining = approvals.bytes / BROOK_BOOT_APPROVAL_BYTES;
+    while (BrookBootApprovedFallback(&view, approvals.data, &remaining, &pair)) {
+        if (pair.id != view.active && LoadPair(image, bs, platform, pair, 0, kernel, kb, initrd, ib, selected))
+            return BootCatalogResult::Loaded;
+    }
+
     uint64_t order = 0, id = 0;
     while (BrookBootCatalogFallback(&view, order, id, &pair)) {
         order = pair.verifiedOrder; id = pair.id;
-        if (id != view.active && LoadPair(image, bs, platform, pair, 0, kernel, kb, initrd, ib, selected))
+        if (id != view.active && !BrookBootApprovedDate(approvals.data, approvals.bytes, &pair, platform) &&
+            LoadPair(image, bs, platform, pair, 0, kernel, kb, initrd, ib, selected))
             return BootCatalogResult::Loaded;
     }
     return BootCatalogResult::Blocked;

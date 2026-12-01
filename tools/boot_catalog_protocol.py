@@ -72,6 +72,9 @@ def parse_page(text, platform, offset, generation):
                        for field in ('build_time', 'verified_date'))
                 or not is_uint(slot.get('verified_order'))
                 or (slot['verified_date'] is not None and not slot['verified_order'])
+                or (slot.get('manual_approved_date') is not None and
+                    (not is_uint(slot['manual_approved_date']) or
+                     not slot['manual_approved_date'] or not slot['verified_order']))
                 or type(slot.get('pinned')) is not bool
                 or any(not is_sha256(slot.get(field)) for field in ('kernel_sha256', 'initrd_sha256'))):
             raise ValueError('Invalid catalog slot record')

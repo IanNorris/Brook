@@ -1,5 +1,6 @@
 #pragma once
 #include <stdint.h>
+#include "../../shared/update/boot_catalog.h"
 
 // FatFS VFS driver — registers "fatfs" filesystem with the VFS layer.
 // Call FatFsVfsRegister() at boot before any VfsMount("...", "fatfs", ...).
@@ -19,6 +20,8 @@ int FatFsCommitFeatureKeep(uint8_t pdrv, Device* device, const features::Journal
                            const features::TrialState& kept, features::Origin origin);
 int FatFsAcceptLegacyBootTrial(uint8_t pdrv, Device* device, uint64_t revision);
 int FatFsSetBootStickTrialKeep(uint8_t pdrv, Device* device, bool rearm);
+int FatFsApproveBootCatalogEntry(uint8_t pdrv, Device* device, const BrookBootCatalogEntry& entry,
+                               uint64_t date, uint32_t platform);
 int FatFsSetBootCatalogTrialKeep(uint8_t pdrv, Device* device, uint64_t id, uint64_t token, bool rearm);
 struct BootCatalogDesktopRequest;
 struct BootCatalogDesktopPlan;

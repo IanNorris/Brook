@@ -1,5 +1,6 @@
 #include "../../shared/update/stick_set.h"
 #include "../../shared/update/boot_catalog_desktop_policy.h"
+#include "../../shared/update/boot_catalog_approval.h"
 #include "path_buffer.h"
 #include "fatfs_vfs.h"
 #include "../../shared/update/feature_flag_boot.h"
@@ -135,7 +136,7 @@ struct FatMediaPublicFile {
 };
 static constexpr const char* FeatureRootNames[] = {
     "FEATL0.CFG", "FEATL1.CFG", "FEATR0.CFG",
-    "FEATR1.CFG", "FEATJ0.BIN", "FEATJ1.BIN", "FEATHIST.BIN"
+    "FEATR1.CFG", "FEATJ0.BIN", "FEATJ1.BIN", "FEATHIST.BIN", BROOK_BOOT_APPROVAL_FILE
 };
 struct FatFsMountData {
     FATFS fs;
@@ -1332,6 +1333,47 @@ int FatFsSetBootStickTrialKeep(uint8_t pdrv, Device* device, bool rearm) {
             !memcmp(record, verified, count)) return 0;
         remove();
         return -FVFS_EIO;
+    });
+}
+
+int FatFsApproveBootCatalogEntry(uint8_t pdrv, Device* device, const BrookBootCatalogEntry& entry,
+                               uint64_t date, uint32_t platform) {
+    if (pdrv >= FF_VOLUMES || pdrv > 9 || !entry.verifiedOrder || !date) return -FVFS_EINVAL;
+    return WithPrivateFeatureFat(pdrv, device, [&](FeatureFatJournal& files) {
+        char path[] = "0:/" BROOK_BOOT_APPROVAL_FILE;
+        path[0] += pdrv;
+        FIL file{};
+        if (f_open(&file, path, FA_READ | FA_WRITE | FA_OPEN_ALWAYS) != FR_OK) return -FVFS_EIO;
+        if (f_size(&file) > BROOK_BOOT_APPROVAL_LIMIT) {
+            f_close(&file);
+            return -FVFS_EIO;
+        }
+        const auto aligned = f_size(&file) / BROOK_BOOT_APPROVAL_BYTES * BROOK_BOOT_APPROVAL_BYTES;
+        uint8_t record[BROOK_BOOT_APPROVAL_BYTES]{};
+        UINT count = 0;
+        for (FSIZE_t offset = 0; offset < aligned; offset += sizeof(record)) {
+            if (f_read(&file, record, sizeof(record), &count) != FR_OK || count != sizeof(record)) {
+                f_close(&file);
+                return -FVFS_EIO;
+            }
+            if (BrookBootApprovalDate(record, &entry, platform))
+                return f_close(&file) == FR_OK ? 0 : -FVFS_EIO;
+        }
+        if (aligned > BROOK_BOOT_APPROVAL_LIMIT - sizeof(record) ||
+            f_lseek(&file, aligned) != FR_OK) {
+            f_close(&file);
+            return -FVFS_EIO;
+        }
+        BrookBootApprovalEncode(record, &entry, date, platform);
+        const auto write = FatCallWithPath(path, [&] { return f_write(&file, record, sizeof(record), &count); });
+        const auto closed = f_close(&file);
+        if (write != FR_OK || count != sizeof(record) || closed != FR_OK ||
+            !FeatureFatJournal::Flush(&files) || f_open(&file, path, FA_READ) != FR_OK) return -FVFS_EIO;
+        const bool verified = f_size(&file) == aligned + sizeof(record) &&
+            f_lseek(&file, aligned) == FR_OK && f_read(&file, record, sizeof(record), &count) == FR_OK &&
+            count == sizeof(record) && BrookBootApprovalDate(record, &entry, platform) == date;
+        const auto readClosed = f_close(&file);
+        return verified && readClosed == FR_OK ? 0 : -FVFS_EIO;
     });
 }
 

@@ -60,6 +60,15 @@ eligible for verified fallback. Press Enter locally to confirm either
 action, or Esc to cancel. An older prompt is refused if the catalog has
 changed. Install the matching wire-22 Clearwater shell with this kernel.
 
+Once the current build is verified, **Approve this build** records a second
+stamp from the local input device. The catalog list reports both the
+verification date and the manual approval date. Approval is bound to the
+slot and the exact kernel and initrd digests. On RTX fallback, the loader
+tries manually approved, verified builds in approval order, newest first,
+then other verified builds in verification order. A torn approval record
+is ignored and does not erase the underlying verification. Remote
+`verify` sets only the verification stamp.
+
 On a legacy root/PREV stick, the Build popup can also accept a running
 root trial. The confirmation clears that pair's trial marker. The
 generation list becomes available after catalog migration.

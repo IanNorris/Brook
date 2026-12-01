@@ -339,6 +339,7 @@ int main() {
     {
         using Page = DesktopBuildCatalog::Page;
         g_catalogPopup.page = Page::Confirm;
+        g_catalogPopup.request.action = BootCatalogDesktopAction::Approve;
         g_catalogPopup.confirmVisible = true;
         g_catalogPopup.visibleAfter = 20;
         InputEvent key{};

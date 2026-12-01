@@ -5,7 +5,9 @@ namespace brook {
 constexpr unsigned BootCatalogDesktopRows = 20;
 struct BootCatalogDesktopSnapshot {
     uint64_t revision, running, active, trial;
+    uint64_t approvedDate, approvedRows[BootCatalogDesktopRows];
     unsigned count;
+    bool runningVerified;
     BrookBootCatalogEntry rows[BootCatalogDesktopRows];
 };
 

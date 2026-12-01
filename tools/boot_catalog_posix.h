@@ -2,7 +2,7 @@
 /* The caller holds its platform's exclusive ESP update lease. All paths in
  * this file are relative to that admitted directory FD.
  */
-#include "../src/shared/update/boot_catalog.h"
+#include "../src/shared/update/boot_catalog_approval.h"
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -524,6 +524,21 @@ static inline int BrookBootStoreList(int root, const BrookBootStore* store, uint
     }
     uint64_t freeBytes, cluster;
     if (BrookBootStoreFreeBytes(root, &freeBytes, &cluster)) return -1;
+    uint8_t* approvals = NULL;
+    size_t approvalBytes = 0;
+    if (view->platform == BROOK_BOOT_CATALOG_RTX) {
+        const int fd = openat(root, BROOK_BOOT_APPROVAL_FILE, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+        if (fd >= 0) {
+            struct stat st;
+            if (!fstat(fd, &st) && S_ISREG(st.st_mode) && st.st_size > 0 &&
+                (uint64_t)st.st_size <= BROOK_BOOT_APPROVAL_LIMIT) {
+                approvals = (uint8_t*)malloc((size_t)st.st_size);
+                if (approvals && !BrookBootStoreReadExact(fd, approvals, (size_t)st.st_size))
+                    approvalBytes = (size_t)st.st_size;
+            }
+            close(fd);
+        }
+    }
     const uint64_t remaining = view->count - offset;
     const uint64_t end = offset + (remaining < BROOK_BOOT_CATALOG_PAGE ? remaining : BROOK_BOOT_CATALOG_PAGE);
     printf("BOOT_CATALOG {\"platform\":\"%s\",\"generation\":%" PRIu64 ",\"active\":\"%016" PRIx64
@@ -537,12 +552,14 @@ static inline int BrookBootStoreList(int root, const BrookBootStore* store, uint
     fputs(",\"slots\":[", stdout);
     for (uint64_t i = offset; i < end; ++i) {
         BrookBootCatalogEntry entry;
-        if (!BrookBootCatalogAt(view, i, &entry)) { errno = EIO; return -1; }
+        if (!BrookBootCatalogAt(view, i, &entry)) { free(approvals); errno = EIO; return -1; }
         printf("%s{\"id\":\"%016" PRIx64 "\",\"name\":\"%s\",\"tag\":\"%s\",\"commit\":\"%s\",\"build_time\":",
                i == offset ? "" : ",", entry.id, entry.name, entry.tag, entry.commit);
         BrookBootStorePrintNumber(entry.buildTime);
         fputs(",\"verified_date\":", stdout);
         BrookBootStorePrintNumber(entry.verifiedDate);
+        fputs(",\"manual_approved_date\":", stdout);
+        BrookBootStorePrintNumber(BrookBootApprovedDate(approvals, approvalBytes, &entry, view->platform));
         printf(",\"verified_order\":%" PRIu64 ",\"pinned\":%s,\"kernel_sha256\":\"",
                entry.verifiedOrder, entry.flags & BROOK_BOOT_CATALOG_PINNED ? "true" : "false");
         BrookBootStorePrintDigest(entry.kernelSha);
@@ -550,6 +567,7 @@ static inline int BrookBootStoreList(int root, const BrookBootStore* store, uint
         BrookBootStorePrintDigest(entry.initrdSha);
         fputs("\"}", stdout);
     }
+    free(approvals);
     return puts("]}") < 0 ? -1 : 0;
 }
 

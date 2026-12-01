@@ -709,6 +709,7 @@ static void WmCatalogPopupWorker(void* change)
         if (result == -116) message = "Boot catalog changed. Choose again.";
         else if (result) message = "Could not save the boot selection.";
         else if (g_catalogWrite.action == BootCatalogDesktopAction::Accept) message = "Build accepted.";
+        else if (g_catalogWrite.action == BootCatalogDesktopAction::Approve) message = "Build approved.";
         else message = restart ? "Boot selection saved." : "This build is already running.";
     }
     SpinLockAcquire(&g_catalogPopupLock);
@@ -770,12 +771,15 @@ static void WmCaptureBuildCatalog(DesktopBuildCatalog& out)
     out.page = g_catalogPopup.page;
     out.canSwitch = BootStickCatalogCanSwitch();
     out.accepting = g_catalogPopup.request.action == BootCatalogDesktopAction::Accept;
+    out.approving = g_catalogPopup.request.action == BootCatalogDesktopAction::Approve;
     WmStrCopy(out.target, g_catalogPopup.target, sizeof(out.target));
     SpinLockAcquire(&g_catalogPopupLock);
     const auto& snap = g_catalogSnapshot;
     out.revision = g_catalogBusy ? 0 : snap.revision;
     out.count = g_catalogBusy ? 0 : snap.count;
     out.canAccept = !g_catalogBusy && snap.running && snap.running == snap.active && snap.trial;
+    out.canApprove = !g_catalogBusy && snap.runningVerified && !snap.approvedDate;
+    const auto approvedDate = snap.approvedDate;
     out.state = g_catalogSaving ? Catalog::State::Saving : g_catalogBusy ? Catalog::State::Loading :
                 !snap.running ? Catalog::State::Unavailable : snap.running != snap.active ? Catalog::State::Previous :
                 snap.trial ? Catalog::State::Trial : Catalog::State::Confirmed;
@@ -790,29 +794,35 @@ static void WmCaptureBuildCatalog(DesktopBuildCatalog& out)
         out.rows[i].running = row.id == snap.running;
         out.rows[i].selected = row.id == snap.active;
         out.rows[i].verified = row.verifiedOrder != 0;
+        out.rows[i].approved = snap.approvedRows[i] != 0;
     }
     SpinLockRelease(&g_catalogPopupLock);
+    if (approvedDate >= 86400 && approvedDate <= 253402214399ull) RtcFormatDate(out.approvedDate, approvedDate);
 }
 
-static void WmPrepareCatalogConfirmation(bool accept, unsigned row)
+static void WmPrepareCatalogConfirmation(BootCatalogDesktopAction action, unsigned row)
 {
     SpinLockAcquire(&g_catalogPopupLock);
     const auto& snap = g_catalogSnapshot;
+    const bool accept = action == BootCatalogDesktopAction::Accept;
+    const bool approve = action == BootCatalogDesktopAction::Approve;
+    const bool select = action == BootCatalogDesktopAction::Switch;
     if (g_catalogBusy || !snap.revision || snap.revision != g_catalogPopup.displayedRevision ||
-        (accept ? (snap.running != snap.active || !snap.trial) : row >= snap.count)) {
+        (accept && (snap.running != snap.active || !snap.trial)) ||
+        (approve && (!snap.runningVerified || snap.approvedDate)) ||
+        (select && row >= snap.count)) {
         SpinLockRelease(&g_catalogPopupLock);
         return;
     }
-    const uint64_t target = accept ? snap.running : snap.rows[row].id;
-    if (!accept && target == snap.running && target == snap.active) {
+    const uint64_t target = select ? snap.rows[row].id : snap.running;
+    if (select && target == snap.running && target == snap.active) {
         SpinLockRelease(&g_catalogPopupLock);
         return;
     }
-    g_catalogPopup.request = {accept ? BootCatalogDesktopAction::Accept : BootCatalogDesktopAction::Switch,
-                              snap.revision, snap.running, target,
+    g_catalogPopup.request = {action, snap.revision, snap.running, target,
                               snap.running == snap.active ? snap.trial : 0};
-    const char* targetName = accept ? g_buildPayloadId : snap.rows[row].name;
-    for (unsigned i = 0; accept && i < snap.count; ++i) {
+    const char* targetName = select ? snap.rows[row].name : g_buildPayloadId;
+    for (unsigned i = 0; !select && i < snap.count; ++i) {
         if (snap.rows[i].id == target) {
             targetName = snap.rows[i].name;
             break;
@@ -835,7 +845,7 @@ static bool WmCatalogPopupKey(const InputEvent& event)
         !g_catalogPopup.confirmVisible || event.sequence <= g_catalogPopup.visibleAfter) return true;
     if (event.scanCode != 0x1c && event.scanCode != 0x01) return true;
     const auto request = g_catalogPopup.request;
-    g_catalogPopup.page = request.action == BootCatalogDesktopAction::Accept ? Page::Summary : Page::List;
+    g_catalogPopup.page = request.action == BootCatalogDesktopAction::Switch ? Page::List : Page::Summary;
     if (event.scanCode == 0x1c) WmQueueCatalogPopup(&request);
     g_buildPopupFirst = 0;
     CompositorMarkDirty();
@@ -1190,14 +1200,15 @@ static void WmBuildPopupNavigate(int32_t x, int32_t y, uint32_t sw, uint32_t sh)
                 CompositorMarkDirty();
                 CompositorWake();
             } else if (row >= 2 && row - 2 < info.catalog.count) {
-                WmPrepareCatalogConfirmation(false, row - 2);
+                WmPrepareCatalogConfirmation(BootCatalogDesktopAction::Switch, row - 2);
             }
             return;
         }
         const unsigned catalogRows = info.catalog.SummaryRows();
         if (row < catalogRows) {
             if (row == 1) {
-                if (info.catalog.canAccept) WmPrepareCatalogConfirmation(true, 0);
+                if (info.catalog.canAccept) WmPrepareCatalogConfirmation(BootCatalogDesktopAction::Accept, 0);
+                else if (info.catalog.canApprove) WmPrepareCatalogConfirmation(BootCatalogDesktopAction::Approve, 0);
                 else if (info.catalog.canSwitch) WmOpenBootGenerations();
             }
             return;
