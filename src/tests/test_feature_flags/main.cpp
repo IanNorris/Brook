@@ -3,7 +3,7 @@
 #include <string_view>
 #include <vector>
 
-#include "../../shared/update/feature_flag_trial.h"
+#include "../../shared/update/feature_flag_boot.h"
 #include "monocypher-ed25519.h"
 
 using namespace brook::features;
@@ -237,6 +237,37 @@ void TornTrialJournal() {
     assert(!DecodeJournal({started, sizeof(started)}).revision);
 }
 
+void BootHandoff() {
+    brook::BootFeatureFiles files{};
+    auto& good = files.local[0];
+    good.size = EncodeLocalRecord(good.bytes, sizeof(good.bytes), esp, 1, 1796083200, {"ian", 3}, {});
+    assert(good.size);
+    Config parsed;
+    assert(ParseLocalRecord(brook::features::View(good), esp, parsed) == Error::None);
+    TrialState trial{};
+    trial.good = Identify(parsed);
+
+    const auto signedProposal = Sign(2, "nv-drm-pages=64k\n");
+    auto& remote = files.remote[0];
+    memcpy(remote.bytes, signedProposal.data(), signedProposal.size());
+    remote.size = signedProposal.size();
+    assert(ParseRecord(brook::features::View(remote), esp, Check, signer, parsed) == Error::None);
+    assert(Stage(trial, Identify(parsed)));
+    auto& primary = files.journal[0];
+    assert(EncodeJournal({1, trial}, primary.bytes));
+    primary.size = sizeof(primary.bytes);
+
+    auto result = InspectBootFiles(files, esp, Check, signer);
+    assert(result.journal.revision == 1 && result.good.generation == 1 && result.proposal.generation == 2);
+    result = InspectBootFiles(files, esp, nullptr, nullptr);
+    assert(result.good.generation == 1 && !result.proposal.generation);
+    files.remote[0].size = brook::BootFeatureRecordMax + 1;
+    assert(!InspectBootFiles(files, esp, Check, signer).proposal.generation);
+    files.safe = 1;
+    result = InspectBootFiles(files, esp, Check, signer);
+    assert(result.safe && !result.journal.revision && !result.good.generation);
+}
+
 }
 
 int main() {
@@ -249,4 +280,5 @@ int main() {
     Recovery();
     ProvisionalBoot();
     TornTrialJournal();
+    BootHandoff();
 }

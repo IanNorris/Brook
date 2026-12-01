@@ -118,6 +118,14 @@ int main() {
         assert(!BootHasTiming(&fresh));            // older loader: marker 0
         fresh.extensions=BootExtensionTimingMagic;
         assert(BootHasTiming(&fresh));             // new loader
+        assert(!BootHasFeatureFiles(&fresh));     // older extension consumer
+        fresh.timing.flags |= BootTimingBootStick | BootTimingFeatureFiles;
+        fresh.bootStick.volumeValid=1;
+        fresh.bootStick.set=1;
+        assert(BootHasFeatureFiles(&fresh));
+        fresh.bootStick.set=2;
+        assert(!BootHasFeatureFiles(&fresh));     // PREV
+
         fresh.version=4;assert(!BootHasTiming(&fresh));
         assert(!BootHasTiming(nullptr));
     }

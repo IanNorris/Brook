@@ -8,6 +8,7 @@
 #endif
 #include "boot_status.h"
 #include "boot_stick.h"
+#include "boot_features.h"
 #include "live_store.h"
 #include "core_autodump.h"
 #include "lastlog.h"
@@ -465,6 +466,7 @@ __attribute__((noreturn)) static void KernelMainBody(brook::BootProtocol* bootPr
                     static_cast<unsigned long>(brook::BootProtocolMagic));
     }
     brook::BootTimingCaptureHandoff(bootProtocol);
+    brook::BootFeaturesCapture(bootProtocol);
 
     GdtInit();
     CpuInitFpu();
@@ -771,6 +773,7 @@ __attribute__((noreturn)) static void KernelMainBody(brook::BootProtocol* bootPr
 #endif
     if(const int keyPolicy=brook::FatFsProtectBootKey())
         KernelPanic("initrd: hardware update key policy failed (%d)",keyPolicy);
+    brook::BootFeaturesInspect();
 
     // Child attachments require the root identity to exist first.
     brook::VfsMount("/proc", "procfs", 0);

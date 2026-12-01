@@ -360,6 +360,7 @@ add_executable(kernel
     src/hw_inventory.cpp
     src/boot_status.cpp
     src/boot_stick.cpp
+    src/boot_features.cpp
     src/usb_system.cpp
     src/usb_system_fsck.cpp
     src/live_store.cpp
@@ -512,13 +513,14 @@ if(BROOK_BRIDGE_V3)
     endforeach()
     string(REPLACE "\n" "\\n" operator_keys_literal "${operator_keys}")
     configure_file(src/debug_bridge_v3_keys.h.in debug_bridge_v3_keys.h @ONLY)
-    set(monocypher "${BROOK_ROOT}/src/third_party/monocypher")
-    target_sources(kernel PRIVATE src/debug_bridge_v3.cpp
-        "${BROOK_ROOT}/src/shared/update/bridge_v3.c"
-        "${monocypher}/monocypher.c" "${monocypher}/monocypher-ed25519.c")
-    target_include_directories(kernel PRIVATE "${CMAKE_CURRENT_BINARY_DIR}" "${monocypher}")
+    target_sources(kernel PRIVATE src/debug_bridge_v3.cpp "${BROOK_ROOT}/src/shared/update/bridge_v3.c")
+    target_include_directories(kernel PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
     target_compile_definitions(kernel PRIVATE BROOK_BRIDGE_V3=1)
 endif()
+# Used for signed feature records on both bridge and standalone kernels.
+set(monocypher "${BROOK_ROOT}/src/third_party/monocypher")
+target_sources(kernel PRIVATE "${monocypher}/monocypher.c" "${monocypher}/monocypher-ed25519.c")
+target_include_directories(kernel PRIVATE "${monocypher}")
 if(BROOK_QEMU_LEGACY_OUTBOUND_DEBUG)
     target_compile_definitions(kernel PRIVATE BROOK_QEMU_LEGACY_OUTBOUND_DEBUG=1)
 endif()

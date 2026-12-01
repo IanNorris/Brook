@@ -1,0 +1,45 @@
+#pragma once
+#include "../boot_protocol/boot_feature_files.h"
+#include "feature_flag_trial.h"
+
+namespace brook::features {
+static_assert(BootFeatureRecordMax == kRecordMax);
+static_assert(BootFeatureJournalBytes == kJournalBytes);
+static_assert(BootFeatureCopies == 2);
+
+template<unsigned Capacity>
+Record View(const BootFeatureFile<Capacity>& file) {
+    return file.size <= Capacity ? Record{file.bytes, file.size} : Record{};
+}
+
+struct BootInspection {
+    Journal journal;
+    Config good;
+    Config proposal;
+    bool safe = false;
+};
+
+inline BootInspection InspectBootFiles(const BootFeatureFiles& files, const uint8_t esp[16],
+                                        Verify verify, void* ctx) {
+    BootInspection result{};
+    if (files.safe || files.reserved) {
+        result.safe = true;
+        return result;
+    }
+    result.journal = NewestJournal(View(files.journal[0]), View(files.journal[1]));
+    if (!result.journal.revision) return result;
+
+    const auto& state = result.journal.trial;
+    const auto match = [&](const Config& config) {
+        const auto id = Identify(config);
+        if (Same(id, state.good)) result.good = config;
+        if (Same(id, state.proposal)) result.proposal = config;
+    };
+    for (unsigned i = 0; i < BootFeatureCopies; ++i) {
+        Config parsed{};
+        if (ParseLocalRecord(View(files.local[i]), esp, parsed) == Error::None) match(parsed);
+        if (ParseRecord(View(files.remote[i]), esp, verify, ctx, parsed) == Error::None) match(parsed);
+    }
+    return result;
+}
+} // namespace brook::features

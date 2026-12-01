@@ -1,4 +1,5 @@
 #pragma once
+#include "boot_feature_files.h"
 
 #include <stdint.h>
 
@@ -102,6 +103,8 @@ constexpr uint32_t BootTimingGuardEmergency = 1u << 5; // journal required recov
 constexpr uint32_t BootTimingBootStick = 1u << 6; // bootStick (volume identity + file set) follows guardSlot
 constexpr uint32_t BootTimingHeadless  = 1u << 7; // no GOP: framebuffer is a loader-reserved RAM surface nobody scans out
 
+constexpr uint32_t BootTimingFeatureFiles = 1u << 8;
+
 struct BootTiming
 {
     uint64_t loaderEntryTsc;     // first instruction of EfiMain
@@ -181,6 +184,8 @@ struct BootProtocol
     BootGuardSlot guardSlot;
     // Read only when timing.flags has BootTimingBootStick.
     BootStick bootStick;
+    // Present only when timing.flags has BootTimingFeatureFiles.
+    BootFeatureFiles featureFiles;
 };
 
 // Size of the handoff every version-5 loader provides; never read past it
@@ -200,6 +205,12 @@ inline bool BootIsHeadless(const BootProtocol* p)
 inline bool BootHasBootStick(const BootProtocol* p)
 {
     return BootHasTiming(p) && (p->timing.flags & BootTimingBootStick);
+}
+
+inline bool BootHasFeatureFiles(const BootProtocol* p)
+{
+    return BootHasBootStick(p) && (p->timing.flags & BootTimingFeatureFiles) &&
+           p->bootStick.volumeValid == 1 && p->bootStick.set == 1;
 }
 
 inline bool BootHasGuardSlot(const BootProtocol* p)

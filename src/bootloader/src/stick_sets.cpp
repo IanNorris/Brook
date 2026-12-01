@@ -165,4 +165,33 @@ bool LoadStickSet(EFI_HANDLE image, EFI_BOOT_SERVICES* bs, uint8_t*& kernel, UIN
     return false;
 }
 
+template<unsigned Capacity>
+static void ReadFeatureFile(EFI_HANDLE image, EFI_BOOT_SERVICES* bs,
+                            const char16_t* name, BootFeatureFile<Capacity>& out) {
+    UINTN size = 0;
+    const auto* source = ReadFile(image, bs, name, &size, Capacity);
+    if (!source) return;
+    for (UINTN j = 0; j < size; ++j) out.bytes[j] = source[j];
+    out.size = static_cast<uint32_t>(size);
+    FreePages(bs, reinterpret_cast<EFI_PHYSICAL_ADDRESS>(source), size);
+}
+
+bool ReadStickFeatures(EFI_HANDLE image, EFI_BOOT_SERVICES* bs, const BootStick& stick,
+                       bool safe, BootFeatureFiles& out) {
+    if (stick.volumeValid != 1 || stick.set != BROOK_STICK_ROOT) return false;
+    out.safe = safe ? 1u : 0u;
+    if (safe) return true;
+    const char16_t* journal[] = {u"FEATJ0.BIN", u"FEATJ1.BIN"};
+    const char16_t* local[] = {u"FEATL0.CFG", u"FEATL1.CFG"};
+    const char16_t* remote[] = {u"FEATR0.CFG", u"FEATR1.CFG"};
+    for (unsigned i = 0; i < BootFeatureCopies; ++i)
+        ReadFeatureFile(image, bs, journal[i], out.journal[i]);
+    if (!out.journal[0].size && !out.journal[1].size) return false;
+    for (unsigned i = 0; i < BootFeatureCopies; ++i) {
+        ReadFeatureFile(image, bs, local[i], out.local[i]);
+        ReadFeatureFile(image, bs, remote[i], out.remote[i]);
+    }
+    return true;
+}
+
 }} // namespace brook::bootloader

@@ -111,6 +111,7 @@ extern "C" EFI_STATUS EFIAPI EfiMain(EFI_HANDLE imageHandle, EFI_SYSTEM_TABLE* s
     uint8_t* initrdData = nullptr;
     UINTN initrdFileSize = 0;
     bool recoveryRequested = false;
+    bool featureSafe = false;
 #if defined(BROOK_RECOVERY_GUARD_REQUIRED)
     // This build variant always checks before considering any normal A/B or
     // legacy payload, regardless of BROOK.CFG. A failed check can only enter
@@ -126,7 +127,9 @@ extern "C" EFI_STATUS EFIAPI EfiMain(EFI_HANDLE imageHandle, EFI_SYSTEM_TABLE* s
         const uint32_t waitMs = g_bootConfig.recoveryMenuMs;
         timing.waitConfiguredMs = waitMs;
         ConsoleSetQuiet(false);
-        ConsolePrint(u"Press F5 for Brook recovery; normal boot continues in ");
+        ConsolePrint(g_bootConfig.stickSets
+            ? u"Press F5 for recovery or F8 for feature safe mode; boot continues in "
+            : u"Press F5 for Brook recovery; normal boot continues in ");
         PrintSeconds(waitMs);
         ConsolePrintLine(u" s.");
         ConsoleSetQuiet(!g_bootConfig.debugText);
@@ -141,6 +144,9 @@ extern "C" EFI_STATUS EFIAPI EfiMain(EFI_HANDLE imageHandle, EFI_SYSTEM_TABLE* s
             }
             if (!EFI_ERROR(status) && key.ScanCode==SCAN_F5) {
                 recoveryRequested=true;timing.flags|=brook::BootTimingWaitKey;break;
+            }
+            if (!EFI_ERROR(status) && g_bootConfig.stickSets && key.ScanCode==SCAN_F8) {
+                featureSafe=true;break;
             }
             systemTable->BootServices->Stall(10000);
         }
@@ -261,6 +267,18 @@ extern "C" EFI_STATUS EFIAPI EfiMain(EFI_HANDLE imageHandle, EFI_SYSTEM_TABLE* s
         ConsolePrintLine(u"No initrd found (optional)");
     }
 
+    // Kept in loader data so optional blobs do not enlarge the firmware stack.
+    static brook::BootProtocol bootProtocol{};
+    if (stickSet && !recoveryRequested) {
+        if (!(timing.flags & brook::BootTimingWaitRan) && systemTable->ConIn) {
+            EFI_INPUT_KEY key{};
+            const auto keyStatus=systemTable->ConIn->ReadKeyStroke(systemTable->ConIn,&key);
+            featureSafe=!EFI_ERROR(keyStatus) && key.ScanCode==SCAN_F8;
+        }
+        if (ReadStickFeatures(imageHandle,systemTable->BootServices,bootStick,featureSafe,bootProtocol.featureFiles))
+            timing.flags |= brook::BootTimingFeatureFiles;
+    }
+
     BreadcrumbKernel();   // last loader write; boot services end below
     // --- Allocate page table memory (must be before ExitBootServices) ---
     // Pass kernelPhysPages so AllocatePageTables can size the kernel PT pool.
@@ -305,9 +323,7 @@ extern "C" EFI_STATUS EFIAPI EfiMain(EFI_HANDLE imageHandle, EFI_SYSTEM_TABLE* s
     LoadCR3(pageTableAlloc);
 
     // --- Build boot protocol ---
-    // This struct is on the stack (in identity-mapped low memory), accessible
-    // from both the current low address and after the kernel takes over.
-    brook::BootProtocol bootProtocol{};
+    // Loader data is identity mapped across the kernel jump.
     bootProtocol.magic          = brook::BootProtocolMagic;
     bootProtocol.version        = brook::BootProtocolVersion;
     bootProtocol.framebuffer    = framebuffer;
