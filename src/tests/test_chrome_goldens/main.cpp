@@ -1010,6 +1010,31 @@ void Shell(const std::string& prefix, uint32_t theme, const DesktopMetrics& m) {
             RenderSnapshot(model, s, unknown);
             Check(prefix + "build-popup-unknown", unknown, s, model.rect.x, model.rect.y, model.rect.w, model.rect.h);
 
+            constexpr std::string_view proposal = "sample-app,other-app,third-app,more-tools,a-very-long-executable-name";
+            const auto index = features::Lookup({"nv-drm-bar1-programs", sizeof("nv-drm-bar1-programs") - 1});
+            if (index >= features::kFlagCount) std::abort();
+            info.features.shown = info.features.editing = true;
+            info.features.editingIndex = unsigned(index);
+            std::strcpy(info.features.state, "Image defaults");
+            std::strcpy(info.features.history, "Select a setting to edit.");
+            std::memcpy(info.features.proposed, proposal.data(), proposal.size());
+            model.buildLayout = ChromeBuildPopupLayoutFor(s, anchor, 256, 552, info);
+            model.rect = model.buildLayout.panel;
+            auto preview = ChromeListOn(storage);
+            RenderSnapshot(model, s, preview);
+            std::string paintedValue;
+            bool started = false, finished = false;
+            for (unsigned j = 0; j < preview.Count(); ++j) {
+                const auto& command = preview.At(j);
+                if (command.op != ChromeOp::Text) continue;
+                std::string_view text = preview.TextAt(command.arg);
+                if (text.substr(0, 14) == "Enter to stage") { finished = true; break; }
+                if (!started && text.substr(0, 10) == "sample-app") started = true;
+                if (started) paintedValue += text;
+            }
+            if (!finished || paintedValue != proposal) std::abort();
+            info = {};
+
             std::strcpy(info.id, "i29-release-notes");
             std::strcpy(info.kernelCommit, "409bdd20f1f496eee7b9272d77a84743409bdd20");
             std::strcpy(info.initrd.assembledUtc, "2026-11-30T05:57:00Z");
