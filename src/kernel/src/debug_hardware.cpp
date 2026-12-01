@@ -226,6 +226,12 @@ void FeatureStatusReply() {
             r.append('"');
         } else r.text("null");
         r.text(",\"admitted\":"); r.text(status.applied & (uint64_t{1} << i) ? "true" : "false");
+        if (flag.phase == Phase::Runtime) {
+            char current[NvRuntimeFeatureValueSize]{};
+            r.text(",\"live_value\":");
+            if (NvGspRuntimeFeatureRead(i, current)) r.text("null");
+            else r.quoted(current);
+        }
         r.append('}');
     }
     r.text("]}\n"); r.send();
