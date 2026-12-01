@@ -151,12 +151,21 @@ static void ManagedSlots() {
                c = SlotSet("slot-c", 3), d = SlotSet("slot-d", 4);
     const auto root = Root();
     RtxReceipt receipt{};
+    const auto unmanaged = Root();
+    Install(unmanaged, MakeSet("old-loader", 0));
+    const auto oldLoader = Get(unmanaged + "/" + RTX_NAMES[RTX_LOADER]);
+    assert(Apply(unmanaged, b, BROOK_STICK_ROOT, &receipt) == RTX_OK);
+    RtxSlots slots;
+    assert(!RtxReadSlots(unmanaged.c_str(), &slots) && slots.active < 0);
+    assert(Get(unmanaged + "/" + RTX_NAMES[RTX_LOADER]) == oldLoader);
+
     Install(root, a);
+    assert(!RtxReadSlots(root.c_str(), &slots) && slots.active < 0);
+    assert(!RtxCommitSlots(root.c_str(), &slots));
     assert(Apply(root, b, BROOK_STICK_ROOT, &receipt, "space") == RTX_E_SPACE);
     assert(!Exists(root + "/PREV") && Get(root + "/SET.BIN") == a.files[RTX_SET]);
     assert(Apply(root, b, BROOK_STICK_ROOT, &receipt) == RTX_OK);
     ConfirmRoot(root);
-    RtxSlots slots;
     assert(!RtxReadSlots(root.c_str(), &slots));
     assert(RtxConfirmed(&slots, BROOK_STICK_ROOT) && RtxConfirmed(&slots, BROOK_STICK_PREV));
     assert(!RtxConfirmed(&slots, BROOK_STICK_PREV2));
