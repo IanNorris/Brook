@@ -9,13 +9,6 @@ ROOT = "/org/freedesktop/portal/desktop"
 REQUEST = "org.freedesktop.portal.Request"
 INTERFACES = Gio.DBusNodeInfo.new_for_xml("""
 <node>
- <interface name='org.freedesktop.portal.FileChooser'>
-  <property name='version' type='u' access='read'/>
-  <method name='OpenFile'><arg type='s' direction='in'/><arg type='s' direction='in'/>
-   <arg type='a{sv}' direction='in'/><arg type='o' direction='out'/></method>
-  <method name='SaveFile'><arg type='s' direction='in'/><arg type='s' direction='in'/>
-   <arg type='a{sv}' direction='in'/><arg type='o' direction='out'/></method>
- </interface>
  <interface name='org.freedesktop.portal.OpenURI'>
   <property name='version' type='u' access='read'/>
   <method name='OpenURI'><arg type='s' direction='in'/><arg type='s' direction='in'/>
