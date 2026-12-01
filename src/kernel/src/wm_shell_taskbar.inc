@@ -707,6 +707,8 @@ static void WmCatalogPopupWorker(void* change)
     const char* message = nullptr;
     if (change) {
         if (result == -116) message = "Boot catalog changed. Choose again.";
+        else if (result == -11) message = "Wait for the desktop health check, then accept again.";
+        else if (result == -16) message = "An update is in progress. Try again when it finishes.";
         else if (result) message = "Could not save the boot selection.";
         else if (g_catalogWrite.action == BootCatalogDesktopAction::Accept) message = "Build accepted.";
         else if (g_catalogWrite.action == BootCatalogDesktopAction::Approve) message = "Build approved.";

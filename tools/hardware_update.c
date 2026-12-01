@@ -552,7 +552,7 @@ int main(int argc,char** argv) {
 #if !defined(BROOK_UPDATE_SYSTEM) || defined(BROOK_UPDATE_TEST)
     const char* root="/media/usb/UPDATES";
 #endif
-    const char* marker="/etc/hardware-maintenance";const char* lock="/tmp/hardware-update.lock";unsigned port=1235;
+    const char* marker="/etc/hardware-maintenance";const char* lock=BROOK_SYSTEM_UPDATE_LOCK;unsigned port=1235;
 #ifdef BROOK_UPDATE_TEST
     root=getenv("BROOK_UPDATE_TEST_ROOT");keypath=getenv("BROOK_UPDATE_TEST_KEY");marker=keypath;lock=getenv("BROOK_UPDATE_TEST_LOCK");port=(unsigned)atoi(getenv("BROOK_UPDATE_TEST_PORT"));
     if(!root||!keypath||!lock||!port)return 2;

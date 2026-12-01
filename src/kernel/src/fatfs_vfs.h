@@ -28,6 +28,11 @@ struct BootCatalogDesktopPlan;
 int FatFsPublishBootCatalogDesktop(uint8_t pdrv, Device* device, unsigned slot, const uint8_t* table,
                                    uint64_t length, const BootCatalogDesktopRequest& request,
                                    const BootCatalogDesktopPlan& plan);
+#if defined(BROOK_SSD_GUARDED_DESKTOP)
+int FatFsChangeGuardedBootCatalog(FatPrivateMount* session, unsigned slot, const uint8_t* table,
+                                 uint64_t length, const BootCatalogDesktopRequest& request,
+                                 const BootCatalogDesktopPlan& plan, const BrookBootCatalogEntry& approved);
+#endif
 // The caller verifies the record and authority for its origin before staging.
 int FatFsStageVerifiedFeature(uint8_t pdrv, Device* device, const features::Config& proposal,
                             features::Journal* published = nullptr, const uint64_t* expectedRevision = nullptr,

@@ -207,9 +207,7 @@ BootCatalogResult LoadBootCatalog(EFI_HANDLE image, EFI_BOOT_SERVICES* bs, unsig
     }
 
     FirmwareFile approvals{bs};
-    // Dell enables this when its guarded update mount protects the log.
-    if (platform == BootCatalogRtx)
-        approvals.data = ReadFile(image, bs, u"BOOTAPRV.BIN", &approvals.bytes, BROOK_BOOT_APPROVAL_LIMIT);
+    approvals.data = ReadFile(image, bs, u"BOOTAPRV.BIN", &approvals.bytes, BROOK_BOOT_APPROVAL_LIMIT);
     BrookUpdateSize remaining = approvals.bytes / BROOK_BOOT_APPROVAL_BYTES;
     while (BrookBootApprovedFallback(&view, approvals.data, &remaining, &pair)) {
         if (pair.id != view.active && LoadPair(image, bs, platform, pair, 0, kernel, kb, initrd, ib, selected))

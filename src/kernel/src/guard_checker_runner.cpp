@@ -71,6 +71,10 @@ bool GuardedDesktopCatalogConfirmReady() {
     return __atomic_load_n(&catalogConfirmReady,__ATOMIC_ACQUIRE) &&
            ShutdownLaunchAllowed() && !KernelPanicActive();
 }
+FatPrivateMount* GuardedDesktopCatalogMount() {
+    return GuardedDesktopBridgeEnabled() && ShutdownLaunchAllowed() && !KernelPanicActive()
+        ? guardedDesktopMount : nullptr;
+}
 void GuardPrepareCheckedSlotShutdown()
 {
     KMutexLock(&slotTransition);

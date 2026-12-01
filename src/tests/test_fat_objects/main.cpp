@@ -1062,6 +1062,43 @@ int main(int argc,char** argv){
         assert(FatIndexFeatureObjectsLocked(guardedMount, BootApprovalRootIndex) == FR_OK);
         assert(!FatObjectCreate(guardedRoot, "bootaprv.bin.", VFS_O_WRITE, 0600, &approvalError) &&
             approvalError == -30);
+        FatPrivateMount guardedSession{};
+        guardedSession.mount = guardedMount;
+        const BootCatalogDesktopRequest dellApprove{BootCatalogDesktopAction::Approve, 6, 2, 2, 0};
+        const BootCatalogDesktopPlan approvalPlan{6, 2, 0, 300, true, false};
+        assert(FatFsChangeGuardedBootCatalog(&guardedSession, 0, nullptr, 0, dellApprove, approvalPlan, entry) == -19);
+        guardedSession.journalPublished = true;
+        assert(!FatFsChangeGuardedBootCatalog(&guardedSession, 0, nullptr, 0, dellApprove, approvalPlan, entry));
+        assert(f_open(&ticket, "0:/" BROOK_BOOT_APPROVAL_FILE, FA_READ) == FR_OK);
+        assert(f_read(&ticket, stamp, sizeof(stamp), &read) == FR_OK && read == sizeof(stamp));
+        assert(BrookBootApprovalDate(stamp, &entry, BROOK_BOOT_CATALOG_DELL) == 300);
+        assert(f_close(&ticket) == FR_OK);
+        assert(!FatObjectChild(guardedRoot, "BOOTAPRV.BIN", &approvalObject, false));
+        assert(!FatObjectOpen(approvalObject, VFS_O_WRITE, &approvalError) && approvalError == -30);
+        VfsObjectRelease(approvalObject);
+
+        const BootCatalogDesktopRequest dellAccept{BootCatalogDesktopAction::Accept, 5, 2, 2, 5};
+        const BootCatalogDesktopPlan dellVerified{6, 2, 0, 301, true, false};
+        BrookBootCatalogEncodeHeader(catalogTable, 6, 1, 2, 0, BROOK_BOOT_CATALOG_DELL);
+        entry.verifiedDate = 301;
+        entry.verifiedOrder = 6;
+        BrookBootCatalogEncodeEntry(catalogTable + BROOK_BOOT_CATALOG_HEADER_BYTES, &entry);
+        BrookBootCatalogSeal(catalogTable, sizeof(catalogTable));
+        assert(FatFsChangeGuardedBootCatalog(&guardedSession, 1, catalogTable, sizeof(catalogTable),
+                                            dellAccept, dellVerified, {}) == -116);
+        assert(BrookBootCatalogTicket(catalogTicket + 3, 2, 5, 1));
+        BrookUpdatePut64(ticketBytes, 5);
+        put(catalogTicket, ticketBytes, sizeof(ticketBytes));
+        assert(!FatFsChangeGuardedBootCatalog(&guardedSession, 1, catalogTable, sizeof(catalogTable),
+                                             dellAccept, dellVerified, {}));
+        assert(f_open(&ticket, "0:/BOOT1.TBL", FA_READ) == FR_OK);
+        assert(f_read(&ticket, accepted, sizeof(accepted), &read) == FR_OK && read == sizeof(catalogTable));
+        assert(BrookBootCatalogParse(accepted, read, BROOK_BOOT_CATALOG_DELL, &acceptedView));
+        assert(acceptedView.generation == 6 && acceptedView.active == 2 && !acceptedView.trial);
+        assert(f_close(&ticket) == FR_OK);
+        assert(f_unlink(catalogTicket) == FR_OK);
+        assert(f_unlink("0:/BOOT1.TBL") == FR_OK);
+        assert(f_unlink("0:/" BROOK_BOOT_APPROVAL_FILE) == FR_OK);
         VfsObjectRelease(guardedRoot);
         assert(f_unlink("0:/SETS/0000000000000002") == FR_OK);
         assert(f_unlink("0:/SETS") == FR_OK);

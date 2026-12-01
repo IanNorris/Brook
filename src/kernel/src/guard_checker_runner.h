@@ -22,6 +22,8 @@ int GuardedDesktopCheckGuardIdentity(const uint8_t (&digest)[32]);
 #if defined(BROOK_SSD_GUARDED_DESKTOP)
 bool GuardedDesktopBridgeEnabled();
 bool GuardedDesktopCatalogConfirmReady();
+struct FatPrivateMount;
+FatPrivateMount* GuardedDesktopCatalogMount();
 void GuardPrepareCheckedSlotShutdown();
 void GuardRecordCheckedSlotShutdown();
 #if defined(BROOK_SSD_AUTO_RECOVERY)

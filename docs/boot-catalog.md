@@ -46,7 +46,7 @@ no fixed small slot rotation. Keep space for the next complete set and use the
 free-space warning, which appears below 128 MiB, to decide when to remove
 unused, unpinned slots.
 
-## Desktop controls on the RTX boot stick
+## Desktop controls on RTX and guarded Dell
 
 Open **Boot generations** beside the Restart button in the launcher. The
 list shows the 20 latest unique kernel and initrd pairs. It distinguishes
@@ -60,10 +60,16 @@ eligible for verified fallback. Press Enter locally to confirm either
 action, or Esc to cancel. An older prompt is refused if the catalog has
 changed. Install the matching wire-22 Clearwater shell with this kernel.
 
+On the Dell, these controls appear after the guarded desktop admits the
+boot ESP and verifies the catalog identity handed over by the loader.
+Accept also waits for the guarded desktop health check and requires a
+consumed trial ticket. If a host upload or catalog action holds the
+receiver lock, the popup asks you to try again after it finishes.
+
 Once the current build is verified, **Approve this build** records a second
 stamp from the local input device. The catalog list reports both the
 verification date and the manual approval date. Approval is bound to the
-slot and the exact kernel and initrd digests. On RTX fallback, the loader
+slot and the exact kernel and initrd digests. On catalog fallback, the loader
 tries manually approved, verified builds in approval order, newest first,
 then other verified builds in verification order. A torn approval record
 is ignored and does not erase the underlying verification. Remote

@@ -66,19 +66,26 @@ def catalog_boots(disk, media, firmware, output, kernel, initrd, blob, accelerat
     blob('BOOT1.TBL', trial)
     ticket = f'SETS/{12:016x}/TRY{4:016x}'
     blob(ticket + '.BIN', struct.pack('<QQ', 4, 12))
+    stamp = struct.pack('<8sQQQ32s32s', b'BRKAPR01', 10, 1700000100, 2,
+                        hashlib.sha256(k).digest(), hashlib.sha256(i).digest())
+    stamp += hashlib.sha256(stamp).digest()
 
     stages = []
     for phase, marker, snapshot in (
             ('uncommitted-migration', 'Brook update generation 43 verified', True),
             ('catalog-trial', 'Brook catalog boot slot 0x000000000000000C trial', False),
-            ('catalog-fallback', 'Brook catalog boot slot 0x000000000000000B verified', True),
+            ('catalog-approved-fallback', 'Brook catalog boot slot 0x000000000000000A verified', True),
+            ('catalog-torn-approval', 'Brook catalog boot slot 0x000000000000000B verified', True),
             ('catalog-torn-newest', 'Brook catalog boot slot 0x000000000000000A verified', True)):
         if phase == 'catalog-trial':
             blob('BOOTCAT.OK', b'')
-        if phase == 'catalog-fallback':
+        if phase == 'catalog-approved-fallback':
             consumed = subprocess.check_output(['mtype', '-i', media, '::/' + ticket + '.RUN'])
             if consumed != struct.pack('<QQ', 4, 12):
                 raise RuntimeError('UEFI did not durably consume the catalog trial ticket')
+            blob('BOOTAPRV.BIN', stamp)
+        if phase == 'catalog-torn-approval':
+            blob('BOOTAPRV.BIN', stamp[:-7])
         if phase == 'catalog-torn-newest':
             blob('BOOT1.TBL', trial[:-11])
         work = output / phase
