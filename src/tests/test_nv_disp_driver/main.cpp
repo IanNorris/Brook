@@ -585,6 +585,30 @@ static void TestGlassDamageFrames(){
     assert(!age.SameStream(skipped) && age.Changed(skipped,left)==full);
 }
 
+static void TestGlassRegionalAcknowledgement(){
+    using namespace brook;
+    const OutputRect left{0,0,3840,2160},right{3840,0,3840,2160};
+    const NvGlassDamageUpdate previous{10,80,1,0,{0,0,7680,2160}};
+    const NvGlassDamageUpdate update{10,80,2,1,{3830,0,3850,20}};
+    NvGlassDamageFrames first{},second{};
+    first.Commit(previous,1,first.Changed(previous,left));
+    second.Commit(previous,1,second.Changed(previous,right));
+
+    // Both leases are still live, but a busy second ring has only accepted
+    // the previous frame. Retrying this serial doesn't age the first ring.
+    first.Commit(update,2,first.Changed(update,left));
+    assert(first.Accepted(10,80,2) && !second.Accepted(10,80,2));
+    assert(!NvGlassRegionalFrameComplete(3,1,3));
+    assert(second.Continuous(update));
+    assert((second.Changed(update,right)==DamageRect{0,0,10,20}));
+    second.Commit(update,2,second.Changed(update,right));
+    assert(first.Accepted(10,80,2) && second.Accepted(10,80,2));
+    assert(NvGlassRegionalFrameComplete(3,3,3));
+    assert(!NvGlassRegionalFrameComplete(3,3,1));
+    assert(NvGlassRegionalFrameComplete(1,1,1));
+    assert(!NvGlassRegionalFrameComplete(0,0,0));
+}
+
 static void TestGlassLayoutAndLease(){
     using namespace brook;
     NvGlassCrop a,b;
@@ -660,6 +684,7 @@ static void TestCaptureTimeoutDoesNotInterruptPresent(){
 int main(){
     TestGlassLayoutAndLease();
     TestGlassDamageFrames();
+    TestGlassRegionalAcknowledgement();
     TestLateWindowUpdateKeepsFront();
     TestStaticBar1Fallback();
     TestStaticBar1Cadence(false);TestStaticBar1Cadence(true);
