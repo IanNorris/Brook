@@ -87,7 +87,7 @@ void Decode() {
         "nv-drm-pages=64K\n", "nv-drm-bar1-programs=,bg3\n",
         "nv-drm-bar1-programs=bg3,\n", "nv-drm-bar1-programs=../bg3\n",
         "nv-drm-bar1-max-bo-kib=01\n", "nv-drm-bar1-max-bo-kib=9999999999999999999999\n",
-        "storage-barriers=false\n"}) {
+        "ext2-writeback-mib=17\n", "storage-barriers=false\n"}) {
         const auto signedInvalid = Sign(8, invalid);
         assert(ParseRecord(View(signedInvalid), esp, Check, signer, config) == Error::Value);
         assert(!config.generation);
@@ -107,6 +107,19 @@ void Decode() {
     auto oversized = Sign(8, std::string_view{});
     oversized.resize(kRecordMax + 1);
     assert(ParseRecord(View(oversized), esp, Check, signer, config) == Error::Format);
+}
+
+void BootConsumerValues() {
+    const auto encoded = Sign(19, "ext2-writeback-mib=0\next2-stream-io=off\nnv-drm-pages=64k\nnv-drm-gpu-stats=on\n");
+    Config config;
+    assert(ParseRecord(View(encoded), esp, Check, signer, config) == Error::None);
+    assert(Matches(BootOverride(config, "ext2-writeback-mib", Platform::Any), "0"));
+    assert(Matches(BootOverride(config, "ext2-stream-io", Platform::Nvidia), "off"));
+    assert(!BootOverride(config, "page-cache", Platform::Any).data);
+    assert(!BootOverride(config, "unregistered", Platform::Any).data);
+    assert(!BootOverride(config, "nv-drm-pages", Platform::Intel).data);
+    assert(!BootOverride(config, "nv-drm-gpu-stats", Platform::Nvidia).data);
+    assert(Matches(BootOverride(config, "nv-drm-pages", Platform::Nvidia), "64k"));
 }
 
 void LocalAndRemoteLanes() {
@@ -378,6 +391,7 @@ int main() {
     crypto_ed25519_key_pair(secret, signer, seed);
     Defaults();
     Decode();
+    BootConsumerValues();
     LocalAndRemoteLanes();
     Recovery();
     ProvisionalBoot();

@@ -66,7 +66,7 @@ inline constexpr Flag kFlags[] = {
     {"ext2-stream-io", "Sequential read-ahead on ext2", Phase::Boot, Platform::Any,
      Kind::Switch, "off", "on", nullptr, 0},
     {"ext2-writeback-mib", "Ext2 write-behind memory budget in MiB", Phase::Boot, Platform::Any,
-     Kind::Unsigned, "0", "16", nullptr, 1024},
+     Kind::Unsigned, "0", "16", nullptr, 16},
     {"usb-uas", "USB Attached SCSI storage transport", Phase::Boot, Platform::Any,
      Kind::Switch, "off", "on", nullptr, 0},
     {"lock-watch", "Record long kernel lock holds", Phase::Boot, Platform::Any,
@@ -157,6 +157,15 @@ struct Config {
     const uint8_t* raw = nullptr;
     BrookUpdateSize bytes = 0;
 };
+// Consumers keep their existing image defaults when this lookup is absent.
+inline Text BootOverride(const Config& config, const char* name, Platform platform) {
+    const auto index = Lookup({name, Length(name)});
+    if (index == kFlagCount) return {};
+    const auto& flag = kFlags[index];
+    if (flag.phase != Phase::Boot || (flag.platform != Platform::Any && flag.platform != platform))
+        return {};
+    return config.saved[index];
+}
 enum class Error { None, Missing, Format, Target, Signature, Checksum, Key, Value, Duplicate };
 
 // "BRKFEAT2" is the signed domain and format version. Header fields are LE

@@ -11,6 +11,7 @@ namespace {
 BootFeatureFiles g_files{};
 uint8_t g_esp[16]{};
 bool g_present = false;
+features::Config g_effective{};
 
 int Hex(char c) {
     if (c >= '0' && c <= '9') return c - '0';
@@ -61,8 +62,10 @@ void BootFeaturesInspect() {
         static_cast<unsigned long>(inspected.good.generation),
         static_cast<unsigned long>(inspected.proposal.generation),
         static_cast<unsigned>(inspected.journal.trial.phase));
-    const auto effective = inspected.Selected((g_files.flags & BootFeatureAttemptCommitted) != 0);
-    KPrintf("features: selected=%lu\n", static_cast<unsigned long>(effective.generation));
-    // Consumers and the health-based Keep path are wired separately.
+    g_effective = inspected.Selected((g_files.flags & BootFeatureAttemptCommitted) != 0);
+    KPrintf("features: selected=%lu\n", static_cast<unsigned long>(g_effective.generation));
+}
+features::Text BootFeatureOverride(const char* name, features::Platform platform) {
+    return features::BootOverride(g_effective, name, platform);
 }
 } // namespace brook

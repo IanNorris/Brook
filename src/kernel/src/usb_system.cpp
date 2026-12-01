@@ -4,6 +4,7 @@
 #include "audio.h"
 
 #include "block_write_leases.h"
+#include "boot_features.h"
 #include "boot_stick.h"
 #include "../../shared/brook_boot_stick.h"
 #include "device.h"
@@ -256,9 +257,15 @@ void UsbSystemConfigure() {
     VfsClose(node);
     boot.parsed=length>0 && length<int(sizeof(data)) && UsbSystemParse(data,length,record);
     if(!boot.parsed)return;
-    VnodeStat tuning{};
-    ext2StreamIo=!VfsLstatPath("/etc/ext2-stream-io",&tuning) &&
-        !tuning.isDir && !tuning.isSymlink;
+    const auto override = BootFeatureOverride("ext2-stream-io");
+    if (override.data) {
+        ext2StreamIo = features::Matches(override, "on");
+        KPrintf("features: ext2-stream-io=%s\n", ext2StreamIo ? "on" : "off");
+    } else {
+        VnodeStat tuning{};
+        ext2StreamIo = !VfsLstatPath("/etc/ext2-stream-io", &tuning) &&
+            !tuning.isDir && !tuning.isSymlink;
+    }
     boot.firstLba=record.first;
     boot.sectors=record.sectors;
     ShowHex(boot.partitionGuid,record.guid);

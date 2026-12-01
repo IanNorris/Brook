@@ -34,6 +34,7 @@
 #include "rtc.h"
 #ifndef BROOK_HOST_TEST
 #include "apic.h"
+#include "boot_features.h"
 #include "fw_cfg.h"
 #include "scheduler.h"
 #endif
@@ -5183,8 +5184,14 @@ void Ext2ConfigureAutoSync() {
         }
         return 0;
     };
-    const auto size=option_from("opt/ext2-writeback-mib","/etc/ext2-writeback-mib");
-    g_ext2WritebackMiB=Ext2ParseBounded(option,size,0,16,0);
+    const auto override = BootFeatureOverride("ext2-writeback-mib");
+    if (override.data) {
+        g_ext2WritebackMiB = Ext2ParseBounded(override.data, override.size, 0, 16, 0);
+        SerialPrintf("features: ext2-writeback-mib=%u\n", g_ext2WritebackMiB);
+    } else {
+        const auto size = option_from("opt/ext2-writeback-mib", "/etc/ext2-writeback-mib");
+        g_ext2WritebackMiB = Ext2ParseBounded(option, size, 0, 16, 0);
+    }
     const auto stream=FwCfgReadFile("opt/ext2-sequential-reads",option,sizeof(option));
     g_ext2SequentialReads=Ext2ParseBounded(option,stream,0,2,2);
     const auto age=option_from("opt/ext2-writeback-ms","/etc/ext2-writeback-ms");
