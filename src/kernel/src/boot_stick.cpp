@@ -7,6 +7,7 @@
 #include "boot_stick.h"
 #include "boot_stick_inventory.h"
 #include "boot_features.h"
+#include "nv_gsp_live.h"
 #include "usb_system.h"
 #include "live_store_record.h"
 #include "memory/virtual_memory.h"
@@ -577,9 +578,12 @@ int BootStickCommitFeatureKeep(const features::Journal& expected, const features
     return result;
 }
 
-int BootStickStageLocalFeature(uint64_t expectedRevision, unsigned index, const char* value, uint32_t length) {
+int BootStickStageLocalFeature(uint64_t expectedRevision, unsigned index, const char* value, uint32_t length,
+                               const char* expectedRuntime) {
     using namespace features;
     if (index >= kFlagCount || !ValidateValue(kFlags[index], {value, length})) return -22;
+    const bool runtime = kFlags[index].phase == Phase::Runtime;
+    if (runtime && (!expectedRuntime || length >= NvRuntimeFeatureValueSize || value[length])) return -22;
     KMutexLock(&g_lock);
     const int result = [&] {
         const auto status = BootFeaturesStatus();
@@ -595,7 +599,7 @@ int BootStickStageLocalFeature(uint64_t expectedRevision, unsigned index, const 
         char payload[kPayloadMax];
         uint32_t used = 0;
         for (unsigned i = 0; i < kFlagCount; ++i) {
-            const Text option = i == index ? Text{value, length} : status.selected.saved[i];
+            const Text option = i == index ? Text{value, length} : BootFeatureSaved(status, i);
             if (!option.data) continue;
             const char* name = kFlags[i].name;
             const auto keyBytes = Length(name);
@@ -615,12 +619,19 @@ int BootStickStageLocalFeature(uint64_t expectedRevision, unsigned index, const 
         if (!bytes || ParseLocalRecord({record, bytes}, g_stick.partitionGuid, proposal) != Error::None)
             return -22;
         Journal published{};
-        const int staged = WithPrivateFeatureEsp([&](uint8_t drive, Device* partition) {
-            return FatFsStageVerifiedFeature(drive, partition, proposal, &published, &expectedRevision);
-        });
+        auto commit = [&] {
+            return WithPrivateFeatureEsp([&](uint8_t drive, Device* partition) {
+                return FatFsStageVerifiedFeature(drive, partition, proposal, &published, &expectedRevision, runtime);
+            });
+        };
+        const int staged = runtime
+            ? NvGspRuntimeFeatureSet(index, expectedRuntime, value, [](void* context) {
+                return (*static_cast<decltype(commit)*>(context))();
+            }, &commit)
+            : commit();
         if (!staged) {
             BootFeaturesPublishJournal(published, &proposal);
-            KPrintf("features: staged local generation=%lu setting=%s\n",
+            KPrintf("features: %s local generation=%lu setting=%s\n", runtime ? "kept" : "staged",
                     static_cast<unsigned long>(proposal.generation), kFlags[index].name);
         }
         return staged;

@@ -201,7 +201,19 @@ BootFeatureStatus BootFeaturesStatus() {
 void BootFeaturesPublishJournal(const features::Journal& journal, const features::Config* proposal) {
     SpinLockAcquire(&g_statusLock);
     g_status.journal = journal;
-    if (proposal) SetProposalStatus(*proposal);
+    if (proposal) {
+        SetProposalStatus(*proposal);
+        if (journal.trial.attempt == features::kRuntimeCommit) {
+            for (unsigned i = 0; i < features::kFlagCount; ++i) {
+                const auto value = proposal->saved[i];
+                auto& stored = g_status.savedRuntime[i];
+                if (features::kFlags[i].phase != features::Phase::Runtime ||
+                    !value.data || value.size >= sizeof(stored)) continue;
+                for (unsigned j = 0; j < value.size; ++j) stored[j] = value.data[j];
+                stored[value.size] = 0;
+            }
+        }
+    }
     SpinLockRelease(&g_statusLock);
 }
 } // namespace brook

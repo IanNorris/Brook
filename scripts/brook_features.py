@@ -73,7 +73,11 @@ def valid_value(flag, value):
 
 def prepare_values(status, action, edits):
     flags = {row['name']: row for row in status['flags']}
-    values = {name: flag['boot_override'] for name, flag in flags.items() if flag['boot_override'] is not None}
+    values = {}
+    for name, flag in flags.items():
+        value = flag.get('saved_override', flag['boot_override'])
+        if value is not None:
+            values[name] = value
     if action == 'reset' and not edits:
         return {}
     touched = set()

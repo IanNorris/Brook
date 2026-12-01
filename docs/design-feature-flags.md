@@ -53,7 +53,16 @@ only feature records and the lifecycle journal. The bridge's input
 injection and generic update paths cannot approve local changes.
 Bridge `features list|set|reset`, the popup and Mission Control share
 generation receipts. Runtime changes apply live through
-the subsystem hook and undo reapplies the prior value. The history shows who
+the subsystem hook and undo reapplies the prior value. For a confirmed
+local runtime edit, the driver checks the value shown in the preview and
+prepares the policy change before the private writer commits the record.
+The ESP writer preserves the prior journal copy and publishes the
+runtime-only generation directly as kept. The driver applies the change
+after readback. F2 recalls the previous live value during the session and
+confirming it saves a new generation. After restart the latest kept value
+is restored. The archive distinguishes a directly kept generation from a
+healthy provisional boot. The signed bridge writer still stages changes
+for the next boot. The history shows who
 changed each value, when, and whether it is pending, kept or reverted.
 Record current and previous values along with admission refusals and pending
 restart state. Brook records Keep and Revert, along with the original

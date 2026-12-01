@@ -2743,21 +2743,22 @@ void PerfHoldThread(void*) {
 }
 // Arm (Busy/Display) or stop (Off, which also cancels a bench). Callers hold g_busy, or run
 // before the thread exists.
-bool PerfHoldSet(nvperfhold::Mode m) {
-    Process* thread = nullptr;
-    if (m != nvperfhold::Mode::Off && !g_perfHoldRun.started) {
-        thread = KernelThreadCreate("nv_perf_hold", PerfHoldThread, nullptr, 3);
-        if (!thread) {
-            KPrintf("nv-gsp: perf hold thread failed\n");
-            return false;
-        }
+bool EnsurePerfHoldThread(nvperfhold::Mode mode) {
+    if (mode == nvperfhold::Mode::Off || g_perfHoldRun.started) return true;
+    auto* thread = KernelThreadCreate("nv_perf_hold", PerfHoldThread, nullptr, 3);
+    if (!thread) {
+        KPrintf("nv-gsp: perf hold thread failed\n");
+        return false;
     }
+    g_perfHoldRun.started = true;
+    SchedulerAddProcess(thread);
+    return true;
+}
+
+bool PerfHoldSet(nvperfhold::Mode m) {
+    if (!EnsurePerfHoldThread(m)) return false;
     g_perfHold.SetMode(m, NowUs() / 1000);
     g_perfFeed.SetOn(m != nvperfhold::Mode::Off);
-    if (thread) {
-        g_perfHoldRun.started = true;
-        SchedulerAddProcess(thread);
-    }
     return true;
 }
 void PerfHoldBoot() {   // on (display) unless /etc/nv-perf-hold-off; /etc/nv-perf-hold optional (nvperfhold::ParseBootConfig)
@@ -4557,7 +4558,8 @@ int NvGspRuntimeFeatureRead(unsigned index, char (&out)[NvRuntimeFeatureValueSiz
     return 0;
 }
 
-int NvGspRuntimeFeatureSet(unsigned index, const char* expected, const char* value) {
+int NvGspRuntimeFeatureSet(unsigned index, const char* expected, const char* value,
+                           NvRuntimeFeatureCommit commit, void* context) {
     using namespace features;
     const auto option = RuntimeOptionFor(index);
     if (option == RuntimeOption::Invalid || !NvDrmNodeEnabled()) return -19;
@@ -4569,14 +4571,19 @@ int NvGspRuntimeFeatureSet(unsigned index, const char* expected, const char* val
     char current[NvRuntimeFeatureValueSize]{};
     ReadRuntimeOption(option, current);
     if (strcmp(expected, current)) return -116;
-    if (!strcmp(current, value)) return 0;
+    const auto mode = Matches(requested, "busy") ? nvperfhold::Mode::Busy :
+                      Matches(requested, "display") ? nvperfhold::Mode::Display : nvperfhold::Mode::Off;
+    const bool change = strcmp(current, value) != 0;
+    if (change && option == RuntimeOption::Hold && !EnsurePerfHoldThread(mode)) return -12;
+
+    // Keep competing policy writers out between the preview check, durable
+    // publication and readback. After preflight these setters cannot fail.
+    if (const int result = commit(context)) return result;
+    if (!change) return 0;
     switch (option) {
-    case RuntimeOption::Hold: {
-        const auto mode = Matches(requested, "busy") ? nvperfhold::Mode::Busy :
-                          Matches(requested, "display") ? nvperfhold::Mode::Display : nvperfhold::Mode::Off;
-        if (!PerfHoldSet(mode)) return -12;
+    case RuntimeOption::Hold:
+        PerfHoldSet(mode);
         break;
-    }
     case RuntimeOption::Cap:
         g_perfHold.SetMaxHoldS(uint64_t(FeatureNumber(requested)) * 60);
         break;
@@ -4588,7 +4595,7 @@ int NvGspRuntimeFeatureSet(unsigned index, const char* expected, const char* val
     }
     ReadRuntimeOption(option, current);
     if (strcmp(current, value)) return -5;
-    KPrintf("features: local runtime %s %s -> %s (until restart)\n",
+    KPrintf("features: runtime %s %s -> %s\n",
             kFlags[index].name, expected, current);
     return 0;
 }

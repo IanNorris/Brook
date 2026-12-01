@@ -1007,6 +1007,47 @@ int main(int argc,char** argv){
         int localStatus = 0;
         assert(waitpid(localTrial, &localStatus, 0) == localTrial &&
                WIFEXITED(localStatus) && !WEXITSTATUS(localStatus));
+        const pid_t runtimeTrial = fork();
+        assert(runtimeTrial >= 0);
+        if (!runtimeTrial) {
+            constexpr uint8_t esp[16] = {1};
+            Journal runtime{};
+            uint8_t records[2][128]{};
+            Config options[2]{};
+            const char* edits[] = {"nv-drm-gpu-stats=on\n", "nv-drm-gpu-stats=off\n"};
+            for (unsigned i = 0; i < 2; ++i) {
+                const auto length = EncodeLocalRecord(records[i], sizeof(records[i]), esp, i + 2, 1796083200 + i,
+                                                      {"ian", 3}, {edits[i], strlen(edits[i])});
+                assert(length && ParseLocalRecord({records[i], length}, esp, options[i]) == Error::None);
+                const uint64_t revision = 24 + i;
+                assert(FatFsStageVerifiedFeature(0, &featureEsp, options[i], &runtime, &revision, true) == 0);
+                assert(runtime.revision == revision + 1 && runtime.trial.phase == TrialPhase::Kept);
+                assert(runtime.trial.attempt == kRuntimeCommit && Same(runtime.trial.good, Identify(options[i])));
+            }
+
+            assert(FatFsMount(0, &fixture));
+            assert(persisted.FindRecord(Identify(options[0]), Origin::LocalDesktop) == 1);
+            assert(persisted.FindRecord(Identify(options[1]), Origin::LocalDesktop) == 0);
+            assert(persisted.Read(&persisted, 1, committed, size) == JournalRead::Present);
+            const auto saved = DecodeJournal({committed, size});
+            assert(saved.revision == runtime.revision && Same(saved.trial.good, runtime.trial.good));
+            FIL history{};
+            HistoryBytes archived{};
+            UINT count = 0;
+            assert(f_open(&history, "0:/FEATHIST.BIN", FA_READ) == FR_OK);
+            assert(f_size(&history) == 2 * kHistoryBytes && f_lseek(&history, kHistoryBytes) == FR_OK);
+            assert(f_read(&history, archived, sizeof(archived), &count) == FR_OK && count == sizeof(archived));
+            assert(f_close(&history) == FR_OK);
+            const auto entry = DecodeHistory({archived, sizeof(archived)});
+            assert(entry.outcome.revision == 25 && entry.outcome.trial.attempt == kRuntimeCommit);
+            assert(entry.beforeKnown && Same(entry.before, proposal));
+            assert(entry.proposedRecord.size == options[0].bytes);
+            assert(!FatFsUnmount(fixture));
+            _exit(0);
+        }
+        int runtimeStatus = 0;
+        assert(waitpid(runtimeTrial, &runtimeStatus, 0) == runtimeTrial &&
+               WIFEXITED(runtimeStatus) && !WEXITSTATUS(runtimeStatus));
         constexpr uint8_t remoteBytes[] = "signed proposal for generation 2";
         Config remote{};
         remote.origin = Origin::SignedRemote;

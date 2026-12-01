@@ -63,6 +63,13 @@ class FeaturesTest(unittest.TestCase):
             with self.subTest(invalid=invalid), self.assertRaises(ValueError):
                 prepare_values(status, 'set', [invalid])
 
+    def test_boot_edit_preserves_a_saved_runtime_value(self):
+        status = snapshot()
+        status['flags'].append(dict(name='nv-drm-gpu-stats', kind='switch',
+                                    boot_override='off', saved_override='on', live_value='off'))
+        values = prepare_values(status, 'set', ['ext2-writeback-mib=0'])
+        self.assertEqual(values['nv-drm-gpu-stats'], 'on')
+
     def test_history_can_page_past_a_corrupt_slot(self):
         class HistoryGuest(Guest):
             def command(self, session, command):

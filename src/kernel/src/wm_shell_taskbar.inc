@@ -730,7 +730,8 @@ static void WmFeatureHistoryWorker(void* arg)
     } else {
         const auto& trial = page.entry.outcome.trial;
         text.Add("Gen "); text.Number(trial.proposal.generation);
-        text.Add(trial.phase == TrialPhase::Kept ? " kept" : " reverted");
+        text.Add(trial.attempt == kRuntimeCommit ? " saved live" :
+                 trial.phase == TrialPhase::Kept ? " kept" : " reverted");
         if (page.proposedAvailable) {
             text.Add(page.proposed.origin == Origin::SignedRemote ? " / signed request" : " / local request");
             text.Add("\nBy ");
@@ -805,22 +806,16 @@ static void WmBuildFeatureCancel()
 static void WmStageFeatureWorker(void*)
 {
     const auto& edit = g_featureWrite;
-    int result;
-    const auto& setting = features::kFlags[edit.index];
-    if (setting.phase == features::Phase::Runtime) {
-        const auto status = BootFeaturesStatus();
-        const auto phase = status.journal.trial.phase;
-        result = !status.localChanges || status.journal.revision != edit.revision ||
-                 phase == features::TrialPhase::Pending || phase == features::TrialPhase::Booting
-            ? -116 : NvGspRuntimeFeatureSet(edit.index, edit.effective, edit.value);
-        if (!result && strcmp(edit.effective, edit.value)) {
+    const bool runtime = features::kFlags[edit.index].phase == features::Phase::Runtime;
+    int result = BootStickStageLocalFeature(edit.revision, edit.index, edit.value, edit.length,
+                                           runtime ? edit.effective : nullptr);
+    if (runtime && !result) {
+        if (strcmp(edit.effective, edit.value)) {
             auto& undo = g_runtimeFeatureUndo[edit.index];
             WmStrCopy(undo.before, edit.effective, sizeof(undo.before));
             WmStrCopy(undo.after, edit.value, sizeof(undo.after));
         }
-        if (!result) result = 1;
-    } else {
-        result = BootStickStageLocalFeature(edit.revision, edit.index, edit.value, edit.length);
+        result = 1;
     }
     __atomic_store_n(&g_featureResult, result, __ATOMIC_RELAXED);
     __atomic_store_n(&g_featureWriting, false, __ATOMIC_RELEASE);
@@ -906,7 +901,7 @@ static void WmBuildFeatureInfo(DesktopBuildFeatures& view)
     const bool pending = phase == TrialPhase::Pending || phase == TrialPhase::Booting;
     const int result = __atomic_load_n(&g_featureResult, __ATOMIC_RELAXED);
     const char* state = view.busy ? "Applying feature change..." :
-                        result == 1 && !pending ? "Applied until restart" :
+                        result == 1 && !pending ? "Saved and applied" :
                         result == -22 ? "Enter a valid value." :
                         result == -116 ? "Setting changed. Reopen and try again." :
                         result == -16 ? "Busy. Reopen and try again." :
@@ -914,6 +909,7 @@ static void WmBuildFeatureInfo(DesktopBuildFeatures& view)
                         status.safe ? "Safe mode - image defaults" :
                         phase == TrialPhase::Pending ? "Pending restart" :
                         phase == TrialPhase::Booting ? "Provisional boot" :
+                        phase == TrialPhase::Kept && status.journal.trial.attempt == kRuntimeCommit ? "Saved live" :
                         phase == TrialPhase::Kept ? "Kept" :
                         phase == TrialPhase::Reverted ? "Reverted" : "Image defaults";
     WmStrCopy(view.state, state, sizeof(view.state));
@@ -955,7 +951,7 @@ static void WmBuildFeatureInfo(DesktopBuildFeatures& view)
             const auto& undo = g_runtimeFeatureUndo[g_featureEdit.index];
             const bool canUndo = undo.before[0] && !strcmp(g_featureEdit.effective, undo.after);
             WmStrCopy(view.history, canUndo ? "F2 restores previous value for review." :
-                       "Applies until restart.", sizeof(view.history));
+                       "Applies now and stays on restart.", sizeof(view.history));
         }
     }
 }

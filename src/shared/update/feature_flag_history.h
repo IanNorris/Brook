@@ -27,9 +27,13 @@ inline HistoryEntry HistoryOutcome(const Journal& outcome, const Journal& previo
         entry.before = outcome.trial.good;
         entry.beforeKnown = true;
     } else if (previous.revision == outcome.revision - 1 &&
-               previous.trial.phase == TrialPhase::Booting &&
-               previous.trial.attempt == outcome.trial.attempt &&
-               Same(previous.trial.proposal, outcome.trial.proposal)) {
+               (outcome.trial.attempt == kRuntimeCommit
+                ? previous.trial.phase != TrialPhase::Pending &&
+                  previous.trial.phase != TrialPhase::Booting &&
+                  previous.trial.good.generation < outcome.trial.good.generation
+                : previous.trial.phase == TrialPhase::Booting &&
+                  previous.trial.attempt == outcome.trial.attempt &&
+                  Same(previous.trial.proposal, outcome.trial.proposal))) {
         entry.before = previous.trial.good;
         entry.beforeKnown = true;
     }

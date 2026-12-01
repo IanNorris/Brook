@@ -171,6 +171,8 @@ void FeatureStatusReply() {
     Reply r;
     const auto& trial = status.journal.trial;
     r.text("{\"feature_api\":1,\"phase\":"); r.quoted(FeaturePhase(trial.phase));
+    r.text(",\"runtime_commit\":");
+    r.text(trial.attempt == kRuntimeCommit ? "true" : "false");
     r.text(",\"safe_mode\":"); r.text(status.safe ? "true" : "false");
     r.text(",\"signer_configured\":"); r.text(status.signedRequests ? "true" : "false");
     r.text(",\"root_stick\":"); r.text(status.rootStick ? "true" : "false");
@@ -227,6 +229,14 @@ void FeatureStatusReply() {
         } else r.text("null");
         r.text(",\"admitted\":"); r.text(status.applied & (uint64_t{1} << i) ? "true" : "false");
         if (flag.phase == Phase::Runtime) {
+            const auto saved = BootFeatureSaved(status, i);
+            r.text(",\"saved_override\":");
+            if (!saved.data) r.text("null");
+            else {
+                r.append('"');
+                for (BrookUpdateSize j = 0; j < saved.size; ++j) r.append(saved.data[j]);
+                r.append('"');
+            }
             char current[NvRuntimeFeatureValueSize]{};
             r.text(",\"live_value\":");
             if (NvGspRuntimeFeatureRead(i, current)) r.text("null");
@@ -263,6 +273,8 @@ void FeatureHistoryReply(uint64_t index) {
     r.text(","); r.field("revision", journal.revision);
     r.text(","); r.field("generation", journal.trial.proposal.generation);
     r.text(",\"phase\":"); r.quoted(FeaturePhase(journal.trial.phase));
+    r.text(",\"runtime_commit\":");
+    r.text(journal.trial.attempt == kRuntimeCommit ? "true" : "false");
     r.text(",\"before_generation\":");
     if (page.entry.beforeKnown) r.number(page.entry.before.generation);
     else r.text("null");

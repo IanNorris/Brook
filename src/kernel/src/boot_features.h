@@ -5,6 +5,9 @@ struct BootProtocol;
 struct BootFeatureStatus {
     features::Journal journal;
     features::Config selected;
+    // Small inline copies keep a returned status snapshot stable after the
+    // next runtime commit. Boot Config pointers still refer to the handoff.
+    char savedRuntime[features::kFlagCount][8]{};
     uint64_t applied = 0;
     uint64_t proposalRequestedAt = 0;
     char proposalActor[features::kActorBytes]{};
@@ -17,6 +20,10 @@ struct BootFeatureStatus {
     uint8_t esp[16]{};
 };
 BootFeatureStatus BootFeaturesStatus();
+inline features::Text BootFeatureSaved(const BootFeatureStatus& status, unsigned index) {
+    const auto& live = status.savedRuntime[index];
+    return live[0] ? features::Text{live, features::Length(live)} : status.selected.saved[index];
+}
 
 struct BootFeatureHistoryPage {
     uint64_t index = 0, count = 0;

@@ -22,6 +22,10 @@ inline bool Same(GenerationRef a, GenerationRef b) {
     return a.generation == b.generation && BrookUpdateEqual(a.digest, b.digest, sizeof(a.digest));
 }
 
+// An immediate runtime commit uses the existing Kept record on disk. The
+// sentinel distinguishes it from a healthy provisional boot in history.
+inline constexpr uint64_t kRuntimeCommit = ~uint64_t{0};
+
 enum class TrialPhase : uint32_t { Empty, Pending, Booting, Kept, Reverted };
 struct TrialState {
     GenerationRef good{};
@@ -36,6 +40,14 @@ inline bool Stage(TrialState& state, GenerationRef proposal) {
     state.proposal = proposal;
     state.attempt = 0;
     state.phase = TrialPhase::Pending;
+    return true;
+}
+
+inline bool KeepRuntime(TrialState& state, GenerationRef proposal) {
+    if (!Stage(state, proposal)) return false;
+    state.good = proposal;
+    state.attempt = kRuntimeCommit;
+    state.phase = TrialPhase::Kept;
     return true;
 }
 
@@ -58,7 +70,7 @@ inline BootPlan PlanBoot(const TrialState& state, GenerationRef admittedProposal
         plan.commit = true;
     } else if (state.phase == TrialPhase::Pending && mode == BootMode::Normal) {
         plan.commit = true;
-        if (bootIdentity && Same(state.proposal, admittedProposal)) {
+        if (bootIdentity && bootIdentity != kRuntimeCommit && Same(state.proposal, admittedProposal)) {
             plan.next.attempt = bootIdentity;
             plan.next.phase = TrialPhase::Booting;
             plan.provisional = true;
@@ -113,7 +125,7 @@ inline bool ValidTrial(const TrialState& t) {
     case TrialPhase::Pending:
         return t.proposal.generation > t.good.generation && !t.attempt;
     case TrialPhase::Booting:
-        return t.proposal.generation > t.good.generation && t.attempt;
+        return t.proposal.generation > t.good.generation && t.attempt && t.attempt != kRuntimeCommit;
     case TrialPhase::Kept:
         return t.good.generation && t.attempt && Same(t.good, t.proposal);
     case TrialPhase::Reverted:

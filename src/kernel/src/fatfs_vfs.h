@@ -19,7 +19,8 @@ int FatFsCommitFeatureKeep(uint8_t pdrv, Device* device, const features::Journal
                            const features::TrialState& kept, features::Origin origin);
 // The caller verifies the record and authority for its origin before staging.
 int FatFsStageVerifiedFeature(uint8_t pdrv, Device* device, const features::Config& proposal,
-                            features::Journal* published = nullptr, const uint64_t* expectedRevision = nullptr);
+                            features::Journal* published = nullptr, const uint64_t* expectedRevision = nullptr,
+                            bool runtime = false);
 #if defined(BROOK_SSD_GUARD_CHECK)
 struct GuardFatProfile;
 // Diagnostic only: reserves an exclusive read-only FAT slot for this boot,

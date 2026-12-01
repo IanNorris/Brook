@@ -451,6 +451,59 @@ static void DurableHistory() {
     assert(!EncodeHistory(HistoryOutcome(booting, {}), bytes));
 }
 
+static void DurableRuntimeCommit() {
+    const auto firstRecord = Sign(1, "nv-drm-gpu-stats=on\n");
+    const auto secondRecord = Sign(2, "nv-drm-gpu-stats=off\n");
+    Config first{}, second{};
+    assert(ParseRecord(View(firstRecord), esp, Check, signer, first) == Error::None);
+    assert(ParseRecord(View(secondRecord), esp, Check, signer, second) == Error::None);
+    const auto firstRef = Identify(first), secondRef = Identify(second);
+    TrialState state{};
+    assert(KeepRuntime(state, firstRef));
+    assert(state.phase == TrialPhase::Kept && state.attempt == kRuntimeCommit);
+    assert(!KeepRuntime(state, firstRef));
+    assert(HistoryOutcome({1, state}, {}).beforeKnown);
+
+    JournalStorage disk;
+    assert(PersistJournal(disk.Io(), {}, state) == JournalWrite::Committed);
+    const Journal prior{1, state};
+    assert(KeepRuntime(state, secondRef));
+    disk.failure = JournalStorage::Failure::Write;
+    assert(PersistJournal(disk.Io(), prior, state) == JournalWrite::WriteFailed);
+    assert(Same(NewestJournal(View(disk.files[0]), View(disk.files[1])).trial.good, firstRef));
+    disk.failure = JournalStorage::Failure::None;
+    assert(PersistJournal(disk.Io(), prior, state) == JournalWrite::Committed);
+
+    brook::BootFeatureFiles files{};
+    memcpy(files.remote[0].bytes, firstRecord.data(), firstRecord.size());
+    files.remote[0].size = firstRecord.size();
+    memcpy(files.remote[1].bytes, secondRecord.data(), secondRecord.size());
+    files.remote[1].size = secondRecord.size();
+    for (unsigned i = 0; i < 2; ++i) {
+        memcpy(files.journal[i].bytes, disk.files[i].data(), disk.files[i].size());
+        files.journal[i].size = disk.files[i].size();
+    }
+    const auto boot = InspectBootFiles(files, esp, Check, signer);
+    const auto plan = PlanBoot(boot.journal.trial, secondRef, 3, BootMode::Normal);
+    assert(!plan.commit && !plan.provisional && Same(plan.fallback, secondRef));
+    assert(Same(Identify(boot.Selected(false)), secondRef));
+    assert(!PlanBoot(boot.journal.trial, secondRef, 3, BootMode::Safe).fallback.generation);
+
+    auto history = HistoryOutcome(boot.journal, prior);
+    assert(history.beforeKnown && Same(history.before, firstRef));
+    history.beforeRecord = View(firstRecord);
+    history.proposedRecord = View(secondRecord);
+    HistoryBytes archived{};
+    assert(EncodeHistory(history, archived));
+    const auto entry = DecodeHistory({archived, sizeof(archived)});
+    assert(entry.outcome.trial.attempt == kRuntimeCommit && Same(entry.before, firstRef));
+
+    auto pending = prior.trial;
+    assert(Stage(pending, secondRef));
+    assert(!KeepRuntime(pending, TrialRef(3, "nv-drm-gpu-stats=on\n")));
+    assert(!PlanBoot(pending, secondRef, kRuntimeCommit, BootMode::Normal).provisional);
+}
+
 int main() {
     uint8_t seed[32]{};
     seed[0] = 7;
@@ -466,4 +519,5 @@ int main() {
     JournalCommit();
     BootHandoff();
     DurableHistory();
+    DurableRuntimeCommit();
 }

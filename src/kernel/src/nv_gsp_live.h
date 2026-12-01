@@ -23,11 +23,13 @@ void NvGspAutostartDispRm();
 struct MappingBacking;
 namespace nvtelem { struct Sample; }
 inline constexpr unsigned NvRuntimeFeatureValueSize = 8;
+using NvRuntimeFeatureCommit = int (*)(void*);
 #ifdef BROOK_NV_GSP
 // Read the current value without blocking a compositor thread. Changes are
 // conditional on the value shown in the confirmation preview.
 int NvGspRuntimeFeatureRead(unsigned index, char (&out)[NvRuntimeFeatureValueSize]);
-int NvGspRuntimeFeatureSet(unsigned index, const char* expected, const char* value);
+int NvGspRuntimeFeatureSet(unsigned index, const char* expected, const char* value,
+                           NvRuntimeFeatureCommit commit, void* context);
 // RTX telemetry (nv_gpu_telemetry.h): the 1 Hz sampler's newest sample (die temperature, PCIe
 // link of both ends, nv-drm VRAM/GART bytes; pstate and PMU utilisation when its RM part is on).
 // False before the first sample or when stale. Any thread; copies under a sequence counter.
@@ -63,7 +65,7 @@ bool NvGspDispInternalCommonLocked(bool& allocated, uint32_t& status);
 void NvGspSetSecondHook(void (*hook)());
 #else
 inline int NvGspRuntimeFeatureRead(unsigned, char (&)[NvRuntimeFeatureValueSize]) { return -19; }
-inline int NvGspRuntimeFeatureSet(unsigned, const char*, const char*) { return -19; }
+inline int NvGspRuntimeFeatureSet(unsigned, const char*, const char*, NvRuntimeFeatureCommit, void*) { return -19; }
 inline bool NvGpuTelemetryRead(nvtelem::Sample*) { return false; }
 inline bool NvGspMapVisibleVram(uint64_t, uint64_t, uint64_t, uint64_t*, MappingBacking**) { return false; }
 inline bool NvGspFlushVisibleVram() { return true; }

@@ -1182,7 +1182,7 @@ struct FeatureFatJournal {
         return verified ? 0 : -FVFS_EIO;
     }
 
-    int StageVerified(const features::Config& proposal, features::Journal* published, const uint64_t* expectedRevision) {
+    int StageVerified(const features::Config& proposal, features::Journal* published, const uint64_t* expectedRevision, bool runtime) {
         using namespace features;
         JournalBytes bytes[2]{};
         BrookUpdateSize lengths[2]{};
@@ -1195,8 +1195,8 @@ struct FeatureFatJournal {
             (expectedRevision && *expectedRevision != journal.revision)) return -116;
 
         const auto proposed = Identify(proposal);
-        auto pending = journal.trial;
-        if (!Stage(pending, proposed)) return -116;
+        auto next = journal.trial;
+        if (!(runtime ? KeepRuntime(next, proposed) : Stage(next, proposed))) return -116;
 
         unsigned target = 0;
         if (journal.trial.good.generation) {
@@ -1215,9 +1215,9 @@ struct FeatureFatJournal {
         if (!WriteRecord(target, proposal) || !Flush(this) ||
             FindRecord(proposed, proposal.origin) != static_cast<int>(target)) return -FVFS_EIO;
         const JournalIo io{this, Read, Write, Flush};
-        const auto result = PersistJournal(io, journal, pending);
+        const auto result = PersistJournal(io, journal, next);
         if (result == JournalWrite::Committed) {
-            if (published) *published = {journal.revision + 1, pending};
+            if (published) *published = {journal.revision + 1, next};
             return 0;
         }
         return result == JournalWrite::Stale ? -116 : -FVFS_EIO;
@@ -1264,12 +1264,12 @@ int FatFsCommitFeatureKeep(uint8_t pdrv, Device* device, const features::Journal
 }
 
 int FatFsStageVerifiedFeature(uint8_t pdrv, Device* device, const features::Config& proposal,
-                            features::Journal* published, const uint64_t* expectedRevision) {
+                            features::Journal* published, const uint64_t* expectedRevision, bool runtime) {
     if (pdrv >= FF_VOLUMES || pdrv > 9 || (proposal.origin != features::Origin::SignedRemote &&
          proposal.origin != features::Origin::LocalDesktop) ||
         !proposal.raw || !proposal.bytes || proposal.bytes > BootFeatureRecordMax || !proposal.generation)
         return -FVFS_EINVAL;
-    return WithPrivateFeatureFat(pdrv, device, [&](FeatureFatJournal& files) { return files.StageVerified(proposal, published, expectedRevision); });
+    return WithPrivateFeatureFat(pdrv, device, [&](FeatureFatJournal& files) { return files.StageVerified(proposal, published, expectedRevision, runtime); });
 }
 
 bool FatFsMountPrivateRecovery(uint8_t pdrv,Device* expected,FatPrivateMount** out)
