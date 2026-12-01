@@ -355,8 +355,14 @@ void BootHandoff() {
 
     auto result = InspectBootFiles(files, esp, Check, signer);
     assert(result.journal.revision == 1 && result.good.generation == 1 && result.proposal.generation == 2);
+    assert(result.Selected(false).generation == 1 && result.Selected(true).generation == 1);
+    const auto attempt = PlanBoot(result.journal.trial, Identify(result.proposal), 2, BootMode::Normal);
+    assert(EncodeJournal({2, attempt.next}, primary.bytes));
+    result = InspectBootFiles(files, esp, Check, signer);
+    assert(result.Selected(false).generation == 1 && result.Selected(true).generation == 2);
     result = InspectBootFiles(files, esp, nullptr, nullptr);
     assert(result.good.generation == 1 && !result.proposal.generation);
+    assert(result.Selected(true).generation == 1);
     files.remote[0].size = brook::BootFeatureRecordMax + 1;
     assert(!InspectBootFiles(files, esp, Check, signer).proposal.generation);
     files.safe = 1;

@@ -1,5 +1,4 @@
 #pragma once
-#include <stddef.h>
 #include <stdint.h>
 #include "payload.h"
 
@@ -74,19 +73,19 @@ inline constexpr Flag kFlags[] = {
      Kind::Switch, "off", nullptr, nullptr, 0},
 };
 
-constexpr size_t kFlagCount = sizeof(kFlags) / sizeof(kFlags[0]);
+constexpr BrookUpdateSize kFlagCount = sizeof(kFlags) / sizeof(kFlags[0]);
 struct Text {
     const char* data = nullptr;
-    size_t size = 0;
+    BrookUpdateSize size = 0;
 };
-inline size_t Length(const char* s) {
-    size_t n = 0;
+inline BrookUpdateSize Length(const char* s) {
+    BrookUpdateSize n = 0;
     while (s[n]) ++n;
     return n;
 }
 inline bool Matches(Text text, Text other) {
     if (text.size != other.size) return false;
-    for (size_t i = 0; i < text.size; ++i)
+    for (BrookUpdateSize i = 0; i < text.size; ++i)
         if (text.data[i] != other.data[i]) return false;
     return true;
 }
@@ -96,8 +95,8 @@ inline bool Matches(Text text, const char* literal) {
 inline const char* Default(const Flag& flag, bool rtxDaily) {
     return rtxDaily && flag.rtxDailyDefault ? flag.rtxDailyDefault : flag.currentDefault;
 }
-inline size_t Lookup(Text name) {
-    for (size_t i = 0; i < kFlagCount; ++i)
+inline BrookUpdateSize Lookup(Text name) {
+    for (BrookUpdateSize i = 0; i < kFlagCount; ++i)
         if (Matches(name, kFlags[i].name)) return i;
     return kFlagCount;
 }
@@ -113,14 +112,14 @@ inline bool ValidateValue(const Flag& flag, Text value) {
         for (const char* p = flag.choices; *p;) {
             const char* end = p;
             while (*end && *end != '|') ++end;
-            if (Matches(value, Text{p, size_t(end - p)})) return true;
+            if (Matches(value, Text{p, BrookUpdateSize(end - p)})) return true;
             p = *end ? end + 1 : end;
         }
         return false;
     case Kind::Unsigned: {
         if (!value.size || (value.size > 1 && value.data[0] == '0')) return false;
         uint64_t number = 0;
-        for (size_t i = 0; i < value.size; ++i) {
+        for (BrookUpdateSize i = 0; i < value.size; ++i) {
             const char c = value.data[i];
             if (c < '0' || c > '9') return false;
             number = number * 10 + (c - '0');
@@ -130,8 +129,8 @@ inline bool ValidateValue(const Flag& flag, Text value) {
     }
     case Kind::Programs: {
         if (value.size > flag.limit) return false;
-        size_t part = 0;
-        for (size_t i = 0; i < value.size; ++i) {
+        BrookUpdateSize part = 0;
+        for (BrookUpdateSize i = 0; i < value.size; ++i) {
             const char c = value.data[i];
             if (c == ',') {
                 if (!part) return false;
@@ -156,7 +155,7 @@ struct Config {
     Text actor;
     Text saved[kFlagCount]{};
     const uint8_t* raw = nullptr;
-    size_t bytes = 0;
+    BrookUpdateSize bytes = 0;
 };
 enum class Error { None, Missing, Format, Target, Signature, Checksum, Key, Value, Duplicate };
 
@@ -164,53 +163,53 @@ enum class Error { None, Missing, Format, Target, Signature, Checksum, Key, Valu
 // generation[8], ESP GUID[16], payload size[4], reserved zero[4], request
 // Unix time[8] and a NUL-padded actor ID[32]. The final 64 bytes are the
 // Ed25519 signature of the header plus exact payload.
-inline constexpr size_t kActorBytes = 32;
-inline constexpr size_t kHeaderBytes = 80, kSignatureBytes = 64, kPayloadMax = 4096;
-inline constexpr size_t kLocalChecksumBytes = 4;
-inline constexpr size_t kRecordMax = kHeaderBytes + kPayloadMax + kSignatureBytes;
-struct Record { const uint8_t* data; size_t size; };
-using Verify = bool (*)(void* context, const uint8_t* message, size_t size, const uint8_t* signature);
+inline constexpr BrookUpdateSize kActorBytes = 32;
+inline constexpr BrookUpdateSize kHeaderBytes = 80, kSignatureBytes = 64, kPayloadMax = 4096;
+inline constexpr BrookUpdateSize kLocalChecksumBytes = 4;
+inline constexpr BrookUpdateSize kRecordMax = kHeaderBytes + kPayloadMax + kSignatureBytes;
+struct Record { const uint8_t* data; BrookUpdateSize size; };
+using Verify = bool (*)(void* context, const uint8_t* message, BrookUpdateSize size, const uint8_t* signature);
 
 namespace detail {
 inline Error CheckEnvelope(Record record, const uint8_t esp[16], const char* magic,
-                           size_t trailer, size_t& message) {
+                           BrookUpdateSize trailer, BrookUpdateSize& message) {
     const auto* data = record.data;
     if (!data || !record.size) return Error::Missing;
     if (record.size < kHeaderBytes + trailer || record.size > kHeaderBytes + kPayloadMax + trailer ||
         !BrookUpdateEqual(data, reinterpret_cast<const uint8_t*>(magic), 8) ||
         !BrookUpdateGet64(data + 8) || BrookUpdateGet32(data + 36) ||
         !BrookUpdateGet64(data + 40)) return Error::Format;
-    const size_t payload = BrookUpdateGet32(data + 32);
+    const BrookUpdateSize payload = BrookUpdateGet32(data + 32);
     if (payload != record.size - kHeaderBytes - trailer) return Error::Format;
     if (!esp || !BrookUpdateEqual(data + 16, esp, 16)) return Error::Target;
     message = kHeaderBytes + payload;
     return Error::None;
 }
 
-inline Error DecodeValues(Record record, size_t message, Origin origin, Config& result) {
+inline Error DecodeValues(Record record, BrookUpdateSize message, Origin origin, Config& result) {
     const auto* data = record.data;
     Config parsed{};
     parsed.origin = origin;
     const auto* text = reinterpret_cast<const char*>(data);
     const char* actor = text + 48;
-    size_t actorLength = 0;
+    BrookUpdateSize actorLength = 0;
     while (actorLength < kActorBytes && actor[actorLength]) {
         if (!ProgramChar(actor[actorLength])) return Error::Format;
         ++actorLength;
     }
     if (!actorLength || actorLength == kActorBytes) return Error::Format;
-    for (size_t i = actorLength; i < kActorBytes; ++i)
+    for (BrookUpdateSize i = actorLength; i < kActorBytes; ++i)
         if (actor[i]) return Error::Format;
     parsed.actor = {actor, actorLength};
     parsed.requestedAt = BrookUpdateGet64(data + 40);
-    for (size_t start = kHeaderBytes; start < message;) {
-        size_t equal = start;
+    for (BrookUpdateSize start = kHeaderBytes; start < message;) {
+        BrookUpdateSize equal = start;
         while (equal < message && text[equal] != '=' && text[equal] != '\n') ++equal;
         if (equal == message || text[equal] != '=') return Error::Format;
-        const size_t index = Lookup({text + start, equal - start});
+        const BrookUpdateSize index = Lookup({text + start, equal - start});
         if (index == kFlagCount) return Error::Key;
         if (parsed.saved[index].data) return Error::Duplicate;
-        size_t end = equal + 1;
+        BrookUpdateSize end = equal + 1;
         while (end < message && text[end] != '\n') ++end;
         if (end == message) return Error::Format;
         const Text value{text + equal + 1, end - equal - 1};
@@ -229,7 +228,7 @@ inline Error DecodeValues(Record record, size_t message, Origin origin, Config& 
 
 inline Error ParseRecord(Record record, const uint8_t esp[16], Verify verify, void* ctx, Config& result) {
     result = {};
-    size_t message = 0;
+    BrookUpdateSize message = 0;
     const auto error = detail::CheckEnvelope(record, esp, "BRKFEAT2", kSignatureBytes, message);
     if (error != Error::None) return error;
     if (!verify || !verify(ctx, record.data, message, record.data + message)) return Error::Signature;
@@ -240,7 +239,7 @@ inline Error ParseRecord(Record record, const uint8_t esp[16], Verify verify, vo
 // interrupted writes and is never accepted as proof of remote authorization.
 inline Error ParseLocalRecord(Record record, const uint8_t esp[16], Config& result) {
     result = {};
-    size_t message = 0;
+    BrookUpdateSize message = 0;
     const auto error = detail::CheckEnvelope(record, esp, "BRKLOC01", kLocalChecksumBytes, message);
     if (error != Error::None) return error;
     if (BrookUpdateGet32(record.data + message) != BrookUpdateCrc(record.data, message))
@@ -251,7 +250,7 @@ inline Error ParseLocalRecord(Record record, const uint8_t esp[16], Config& resu
 // Inputs come from the trusted desktop writer after confirmation. In
 // particular, the desktop broker supplies the actor and clock, rather than
 // taking them from the dialog request.
-inline size_t EncodeLocalRecord(uint8_t* out, size_t capacity, const uint8_t esp[16],
+inline BrookUpdateSize EncodeLocalRecord(uint8_t* out, BrookUpdateSize capacity, const uint8_t esp[16],
                                 uint64_t generation, uint64_t timestamp, Text actor, Text payload) {
     if (!out || !esp || !generation || !timestamp || !actor.data || !actor.size ||
         actor.size >= kActorBytes || (!payload.data && payload.size) || payload.size > kPayloadMax) return 0;
@@ -259,14 +258,14 @@ inline size_t EncodeLocalRecord(uint8_t* out, size_t capacity, const uint8_t esp
     const auto total = message + kLocalChecksumBytes;
     if (capacity < total) return 0;
 
-    for (size_t i = 0; i < kHeaderBytes; ++i) out[i] = 0;
-    for (size_t i = 0; i < 8; ++i) out[i] = "BRKLOC01"[i];
+    for (BrookUpdateSize i = 0; i < kHeaderBytes; ++i) out[i] = 0;
+    for (BrookUpdateSize i = 0; i < 8; ++i) out[i] = "BRKLOC01"[i];
     BrookUpdatePut64(out + 8, generation);
-    for (size_t i = 0; i < 16; ++i) out[16 + i] = esp[i];
+    for (BrookUpdateSize i = 0; i < 16; ++i) out[16 + i] = esp[i];
     BrookUpdatePut32(out + 32, uint32_t(payload.size));
     BrookUpdatePut64(out + 40, timestamp);
-    for (size_t i = 0; i < actor.size; ++i) out[48 + i] = uint8_t(actor.data[i]);
-    for (size_t i = 0; i < payload.size; ++i) out[kHeaderBytes + i] = uint8_t(payload.data[i]);
+    for (BrookUpdateSize i = 0; i < actor.size; ++i) out[48 + i] = uint8_t(actor.data[i]);
+    for (BrookUpdateSize i = 0; i < payload.size; ++i) out[kHeaderBytes + i] = uint8_t(payload.data[i]);
     BrookUpdatePut32(out + message, BrookUpdateCrc(out, message));
 
     Config validated{};

@@ -13,7 +13,7 @@ using JournalBytes = uint8_t[kJournalBytes];
 // Present with an invalid Record, while media errors must be reported as Error.
 struct JournalIo {
     void* context;
-    JournalRead (*read)(void*, unsigned, JournalBytes&, size_t&);
+    JournalRead (*read)(void*, unsigned, JournalBytes&, BrookUpdateSize&);
     bool (*write)(void*, unsigned, const JournalBytes&);
     bool (*flush)(void*);
 };
@@ -23,7 +23,7 @@ struct JournalIo {
 inline JournalWrite PersistJournal(const JournalIo& io, const Journal& expected,
                                    const TrialState& next) {
     JournalBytes proposed{};
-    if (expected.revision == UINT64_MAX ||
+    if (expected.revision == ~uint64_t{0} ||
         !EncodeJournal({expected.revision + 1, next}, proposed))
         return JournalWrite::Invalid;
 
@@ -31,7 +31,7 @@ inline JournalWrite PersistJournal(const JournalIo& io, const Journal& expected,
     Record files[2]{};
     JournalRead status[2]{};
     for (unsigned i = 0; i < 2; ++i) {
-        size_t size = 0;
+        BrookUpdateSize size = 0;
         status[i] = io.read(io.context, i, bytes[i], size);
         if (status[i] == JournalRead::Error) return JournalWrite::ReadFailed;
         if (status[i] == JournalRead::Present && size <= kJournalBytes)
@@ -55,7 +55,7 @@ inline JournalWrite PersistJournal(const JournalIo& io, const Journal& expected,
     }
     if (!io.write(io.context, target, proposed)) return JournalWrite::WriteFailed;
     if (!io.flush(io.context)) return JournalWrite::FlushFailed;
-    size_t verifiedSize = 0;
+    BrookUpdateSize verifiedSize = 0;
     JournalBytes verified{};
     if (io.read(io.context, target, verified, verifiedSize) != JournalRead::Present ||
         verifiedSize != kJournalBytes || !BrookUpdateEqual(verified, proposed, kJournalBytes))

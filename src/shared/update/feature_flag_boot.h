@@ -17,12 +17,16 @@ struct BootInspection {
     Config good;
     Config proposal;
     bool safe = false;
+    Config Selected(bool attemptCommitted) const {
+        return attemptCommitted && journal.trial.phase == TrialPhase::Booting && proposal.generation
+            ? proposal : good;
+    }
 };
 
 inline BootInspection InspectBootFiles(const BootFeatureFiles& files, const uint8_t esp[16],
                                         Verify verify, void* ctx) {
     BootInspection result{};
-    if (files.safe || files.reserved) {
+    if (files.safe || (files.flags & ~BootFeatureAttemptCommitted)) {
         result.safe = true;
         return result;
     }

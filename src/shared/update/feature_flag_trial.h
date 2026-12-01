@@ -95,7 +95,7 @@ inline bool Keep(TrialState& state, GenerationRef applied, uint64_t bootIdentity
 // Each update writes the older of two journal copies, then flushes and
 // reads back. The checksum detects torn metadata; override authenticity is
 // still checked against the separately signed record for every generation.
-constexpr size_t kJournalBytes = 112;
+constexpr BrookUpdateSize kJournalBytes = 112;
 struct Journal {
     uint64_t revision = 0;
     TrialState trial{};
@@ -123,17 +123,17 @@ inline bool ValidTrial(const TrialState& t) {
 }
 inline void WriteRef(uint8_t* out, GenerationRef ref) {
     BrookUpdatePut64(out, ref.generation);
-    for (size_t i = 0; i < sizeof(ref.digest); ++i) out[8 + i] = ref.digest[i];
+    for (BrookUpdateSize i = 0; i < sizeof(ref.digest); ++i) out[8 + i] = ref.digest[i];
 }
 inline GenerationRef ReadRef(const uint8_t* in) {
     GenerationRef ref{};
     ref.generation = BrookUpdateGet64(in);
-    for (size_t i = 0; i < sizeof(ref.digest); ++i) ref.digest[i] = in[8 + i];
+    for (BrookUpdateSize i = 0; i < sizeof(ref.digest); ++i) ref.digest[i] = in[8 + i];
     return ref;
 }
 inline bool EncodeJournal(const Journal& journal, uint8_t (&bytes)[kJournalBytes]) {
     if (!journal.revision || !ValidTrial(journal.trial)) return false;
-    for (size_t i = 0; i < 8; ++i) bytes[i] = "BRKFLJR1"[i];
+    for (BrookUpdateSize i = 0; i < 8; ++i) bytes[i] = "BRKFLJR1"[i];
     BrookUpdatePut64(bytes + 8, journal.revision);
     WriteRef(bytes + 16, journal.trial.good);
     WriteRef(bytes + 56, journal.trial.proposal);

@@ -61,7 +61,8 @@ void BootFeaturesInspect() {
         static_cast<unsigned long>(inspected.good.generation),
         static_cast<unsigned long>(inspected.proposal.generation),
         static_cast<unsigned>(inspected.journal.trial.phase));
-    // Selection is observational until the protected writer can durably record
-    // a provisional attempt and consumers can report admission.
+    const auto effective = inspected.Selected((g_files.flags & BootFeatureAttemptCommitted) != 0);
+    KPrintf("features: selected=%lu\n", static_cast<unsigned long>(effective.generation));
+    // Consumers and the health-based Keep path are wired separately.
 }
 } // namespace brook
