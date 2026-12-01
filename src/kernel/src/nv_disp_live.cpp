@@ -968,10 +968,13 @@ void PresenterStats(bool reset){
             ce.raw(",\"ce_wait_us\":");ce.dec(p.ceWaitNs/1000);ce.raw(",\"ce_poll_flips\":");ce.dec(p.ceFlipsFromPoll);ce.raw(",\"shadow_contig\":");ce.dec(p.shadowContig?1:0);ce.raw(",\"ce_frames\":");ce.dec(p.ceFrames);ce.raw(",\"ce_bytes\":");ce.dec(p.ceBytes);
             ce.raw(",\"ce_cpu_frames\":");ce.dec(p.ceCpuFrames);ce.raw(",\"ce_verified\":");ce.dec(p.ceVerified);ce.raw(",\"ce_mismatch\":");ce.dec(p.ceMismatch);
             ce.raw(",\"glass_frames\":");ce.dec(p.glassFrames);ce.raw(",\"glass_bytes\":");ce.dec(p.glassBytes);
-            ce.raw(",\"glass_partial\":");ce.dec(p.glassPartial);
-            ce.raw(",\"glass_unchanged\":");ce.dec(p.glassUnchanged);
             ce.raw(",\"glass_quarantined\":");ce.dec(g_glassUncertainHead==o?1:0);
             ce.raw("}\n");DebugChannelSend(ce.t);
+            nvdisp::NvDisplayDriver<LiveBackend>::Line damage;
+            damage.raw("{\"nv_display\":\"stats_glass_damage\",\"output\":");damage.dec(o);
+            damage.raw(",\"glass_partial\":");damage.dec(p.glassPartial);
+            damage.raw(",\"glass_unchanged\":");damage.dec(p.glassUnchanged);
+            damage.raw("}\n");DebugChannelSend(damage.t);
             nvdisp::NvDisplayDriver<LiveBackend>::Line direct;
             direct.raw("{\"nv_display\":\"stats_fullscreen_copy\",\"output\":");direct.dec(o);
             direct.raw(",\"copies\":");direct.dec(p.glassFullscreenCopies);

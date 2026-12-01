@@ -27,8 +27,8 @@ The fullscreen path currently needs exactly one enabled head. Regional draw boun
 damage. Each head copies the current damage plus changes missed by the
 selected slot. A head with no changes keeps its current scanout. A missed
 frame, new renderer, layout change or software takeover forces a full
-repair. Compare `glass_bytes`, `glass_partial` and `glass_unchanged`
-in `stats_ce` for both heads. Check the opposite head remains correct when
+repair. Compare `glass_bytes` in `stats_ce` and `glass_partial` and
+`glass_unchanged` in `stats_glass_damage` for both heads. Check the opposite head remains correct when
 damage crosses the seam and when one head misses a frame.
 Xwayland DRI3 integration and a measured 60 Hz need separate validation.
 QEMU covers software fallback. Hardware acceptance needs the RTX.
