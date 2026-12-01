@@ -214,12 +214,17 @@ static void xwayland_native_sync(struct brook_surface *s,int initial) {
     }
     if (initial && !w->initial_placement) {
         w->initial_placement=1;
+        struct brook_xwindow *parent = xwayland_window(w->state.parent,w->state.parent_identity);
+        const int have_parent = w->state.parent_identity && parent && parent != w && parent->native_valid;
         // Let unspecified normal (0,0) placement use native cascading. Menus
-        // use X's absolute client coordinates, preserving pointer alignment.
-        if ((w->state.flags&BXWM_OVERRIDE) || w->state.x>0 || w->state.y>0) {
+        // use X's absolute client coordinates. An unpositioned managed
+        // transient belongs over its parent rather than in the cascade.
+        if (have_parent && !(w->state.flags & BXWM_OVERRIDE) && !w->state.x && !w->state.y &&
+            wm_center_relative(s->wm_id, parent->native.window, geometry.width, geometry.height)) {
+            if (!wm_read_geometry(s->wm_id, &geometry)) { XWM_DROP(w,"transient placement");return; }
+        } else if ((w->state.flags&BXWM_OVERRIDE) || w->state.x>0 || w->state.y>0) {
             int32_t x=w->state.x,y=w->state.y;
-            struct brook_xwindow *parent=xwayland_window(w->state.parent,w->state.parent_identity);
-            if (w->state.parent_identity && parent && parent!=w && parent->native_valid) {
+            if (have_parent) {
                 x=xw_clamp(parent->native.client_x+((int64_t)w->state.x-parent->state.x)*scale);
                 y=xw_clamp(parent->native.client_y+((int64_t)w->state.y-parent->state.y)*scale);
             }

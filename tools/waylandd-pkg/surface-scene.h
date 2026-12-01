@@ -207,6 +207,7 @@ static void surface_unmap(struct brook_surface *s) {
     if (s->role==4) xwayland_native_unmapped(s);
     if (s->wm_id && (s->xdg_toplevel || s->xdg_popup)) {
         s->xdg_initial_commit_done=0;s->xdg_acked=0;
+        if (s->xdg_toplevel) toplevel_forget_parent(s);
     }
     memset(&s->size_hints,0,sizeof(s->size_hints));memset(&s->pending_size_hints,0,sizeof(s->pending_size_hints));s->size_hints_pending=0;
     s->toplevel_maximized=s->toplevel_resizing=s->toplevel_fullscreen=0;s->configure_width=s->configure_height=0;s->configure_size_pending=s->configure_size_acked=0;s->configure_size_serial=0;
@@ -251,6 +252,7 @@ static int surface_window(struct brook_surface *s,struct brook_view *view) {
             s->wm_id=0;
             return 0;
         }
+        if (s->xdg_toplevel) toplevel_center_on_parent(s, width, height);
     } else if (s->vfb_w!=width || s->vfb_h!=height) {
         if (wm_resize_vfb(s->wm_id,width,height,&out) || !out.vfb_user) return 0;
     } else return 1;

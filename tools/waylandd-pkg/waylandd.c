@@ -261,6 +261,20 @@ static long wm_move_relative(uint32_t id, uint32_t parent_id, int32_t x, int32_t
     return syscall(BROOK_SYS_WM_MOVE_RELATIVE, (long)id, (long)parent_id,
                    (long)x, (long)y);
 }
+static int wm_read_geometry(uint32_t id, BrookWindowState *geometry) {
+    return !syscall(BROOK_SYS_WM_WINDOW_STATE, (long)id, 0L, (long)geometry,
+                    (long)sizeof(*geometry), 0L, 0L) &&
+        geometry->version == BROOK_WINDOW_STATE_VERSION && geometry->window == id;
+}
+static int wm_center_relative(uint32_t id, uint32_t parent_id, uint32_t width, uint32_t height) {
+    BrookWindowState parent = {0};
+    if (!wm_read_geometry(parent_id, &parent)) return 0;
+    // These dimensions are physical pixels. Keep the calculation signed for
+    // dialogs larger than their parent. The WM owns the final coordinates.
+    const int32_t x = (int32_t)(((int64_t)parent.width - width) / 2);
+    const int32_t y = (int32_t)(((int64_t)parent.height - height) / 2);
+    return !wm_move_relative(id, parent_id, x, y);
+}
 static long wm_set_maximized(uint32_t id, int enable) {
     return syscall(BROOK_SYS_WM_SET_MAXIMIZED, (long)id, (long)enable);
 }
@@ -480,6 +494,7 @@ struct brook_surface {
     /* xdg-shell role state. */
     struct wl_resource *xdg_surface;
     struct wl_resource *xdg_toplevel;
+    struct brook_surface *toplevel_parent;
     struct wl_resource *xdg_popup;        /* popup role (mutex with toplevel) */
     struct wl_resource *xwayland_surface;
     uint64_t xwayland_pending_serial, xwayland_serial, xwayland_generation;
@@ -746,6 +761,26 @@ static uint32_t output_scale120(unsigned index);
 static void output_select(struct brook_surface *s);
 static void output_surface_preferences(struct brook_surface *s);
 static void output_size(unsigned index, uint32_t *width, uint32_t *height);
+void waylandd_send_enter_for_surface(struct wl_resource *surface_resource);
+
+static void toplevel_forget_parent(struct brook_surface *s) {
+    // xdg-shell reparents the children of an unmapped toplevel to its
+    // surviving parent. The association is not restored on remap.
+    for (struct brook_surface *child = g_surfaces; child; child = child->next) {
+        if (child->toplevel_parent == s)
+            child->toplevel_parent = s->toplevel_parent;
+    }
+    s->toplevel_parent = NULL;
+}
+
+static void toplevel_center_on_parent(struct brook_surface *s, uint32_t width, uint32_t height) {
+    struct brook_surface *parent = s->toplevel_parent;
+    if (!s->wm_id || !parent || !parent->wm_id) return;
+    if (wm_center_relative(s->wm_id, parent->wm_id, width, height)) {
+        output_select(s);
+        waylandd_send_enter_for_surface(s->resource);
+    }
+}
 
 static const struct brook_surface *surface_output_root(const struct brook_surface *s) {
     for (unsigned depth = 0; depth < 64 && (s->tree.parent || s->popup_parent); ++depth)
@@ -1414,8 +1449,11 @@ static void surface_commit(struct wl_client *c,struct wl_resource *r) {
         toplevel_send_bounds(s, screen_w, screen_h);
         const int32_t cap_w=screen_w && screen_w<4096?(int32_t)screen_w:4096;
         const int32_t cap_h=screen_h && screen_h<2160?(int32_t)screen_h:2160;
-        const int32_t width=toplevel_initial_axis(800,s->size_hints.min_w,s->size_hints.max_w,cap_w);
-        const int32_t height=toplevel_initial_axis(600,s->size_hints.min_h,s->size_hints.max_h,cap_h);
+        // A dialog has its parent's output bounds. Let the toolkit choose
+        // a size suited to the dialog contents instead of defaulting to the
+        // size of an ordinary app window.
+        const int32_t width=s->toplevel_parent ? 0 : toplevel_initial_axis(800,s->size_hints.min_w,s->size_hints.max_w,cap_w);
+        const int32_t height=s->toplevel_parent ? 0 : toplevel_initial_axis(600,s->size_hints.min_h,s->size_hints.max_h,cap_h);
         xdg_toplevel_send_configure(s->xdg_toplevel,width,height,&states);
         wl_array_release(&states);
         uint32_t serial = s->next_configure_serial = next_serial();s->configure_ms=g_now_ms();
@@ -1624,6 +1662,7 @@ static void surface_destroy_userdata(struct wl_resource *r) {
     for (struct brook_surface *it = g_surfaces; it; it = it->next) {
         if (it->popup_parent == s) it->popup_parent = NULL;
     }
+    toplevel_forget_parent(s);
     struct brook_surface *repaint_parent=s->subsurface_parent;
     bt_unlink(&s->tree);
     /* Clean up subsurface relationships */
@@ -1734,9 +1773,20 @@ static const struct wl_interface brook_capture_manager_v1_interface = {
 
 static int capture_excluded(const struct brook_surface *surface)
 {
-    for (const struct brook_surface *s = surface; s; s = s->popup_parent)
+    for (const struct brook_surface *s = surface; s;
+         s = s->popup_parent ? s->popup_parent : s->toplevel_parent)
         if (s->capture_excluded) return 1;
     return 0;
+}
+
+static int capture_apply_exclusions(void)
+{
+    for (struct brook_surface *s = g_surfaces; s; s = s->next) {
+        if (s->wm_id && capture_excluded(s) &&
+            syscall(BROOK_SYS_WM_EXCLUDE_CAPTURE, (long)s->wm_id) < 0)
+            return 0;
+    }
+    return 1;
 }
 
 static void capture_manager_destroy(struct wl_client *client, struct wl_resource *resource)
@@ -1755,13 +1805,8 @@ static void capture_manager_exclude(struct wl_client *client, struct wl_resource
         return;
     }
     root->capture_excluded = 1;
-    for (struct brook_surface *s = g_surfaces; s; s = s->next) {
-        if (!s->wm_id || !capture_excluded(s)) continue;
-        if (syscall(BROOK_SYS_WM_EXCLUDE_CAPTURE, (long)s->wm_id) < 0) {
-            wl_resource_post_error(manager, 0, "WM could not exclude the surface from capture");
-            return;
-        }
-    }
+    if (!capture_apply_exclusions())
+        wl_resource_post_error(manager, 0, "WM could not exclude the surface from capture");
 }
 
 static const struct {
@@ -1796,7 +1841,30 @@ static void xdg_toplevel_destroy_req(struct wl_client *c, struct wl_resource *r)
 }
 static void xdg_toplevel_set_parent(struct wl_client *c, struct wl_resource *r,
                                      struct wl_resource *parent) {
-    (void)c; (void)r; (void)parent;
+    struct brook_surface *s = wl_resource_get_user_data(r);
+    struct brook_surface *target = parent ? wl_resource_get_user_data(parent) : NULL;
+    if (!s) return;
+    for (struct brook_surface *ancestor = target; ancestor; ancestor = ancestor->toplevel_parent) {
+        if (ancestor == s) {
+            wl_resource_post_error(r, XDG_TOPLEVEL_ERROR_INVALID_PARENT, "cyclic toplevel parent");
+            return;
+        }
+    }
+    if (target && (!target->wm_id || wl_resource_get_client(parent) != c)) target = NULL;
+    if (s->toplevel_parent == target) return;
+    s->toplevel_parent = target;
+    if (target && capture_excluded(target) && !capture_apply_exclusions()) {
+        wl_client_post_implementation_error(c, "WM could not exclude the transient from capture");
+        return;
+    }
+    if (target && !s->wm_id) {
+        output_select(target);
+        s->output_index = target->output_index;
+        s->output_mask = 1u << s->output_index;
+        waylandd_send_enter_for_surface(s->resource);
+    }
+    if (s->wm_id && !s->toplevel_maximized && !s->toplevel_fullscreen)
+        toplevel_center_on_parent(s, s->vfb_w, s->vfb_h);
 }
 static void xdg_toplevel_set_title(struct wl_client *c, struct wl_resource *r,
                                     const char *title) {
@@ -1941,7 +2009,6 @@ static void xdg_toplevel_resource_destroy(struct wl_resource *r) {
 static void xdg_surface_destroy_req(struct wl_client *c, struct wl_resource *r) {
     (void)c; wl_resource_destroy(r);
 }
-void waylandd_send_enter_for_surface(struct wl_resource *surface_resource);
 
 static void xdg_surface_get_toplevel(struct wl_client *c, struct wl_resource *r,
                                        uint32_t id) {
@@ -2665,8 +2732,7 @@ static uint64_t output_overlap(const BrookWindowState *window, const struct broo
 static void output_select(struct brook_surface *s) {
     if (!s->xdg_toplevel || !s->wm_id) return;
     BrookWindowState window={0};
-    if (syscall(BROOK_SYS_WM_WINDOW_STATE,(long)s->wm_id,0L,(long)&window,(long)sizeof(window),0L,0L) ||
-        window.version!=BROOK_WINDOW_STATE_VERSION || window.window!=s->wm_id) return;
+    if (!wm_read_geometry(s->wm_id, &window)) return;
     unsigned best=s->output_index;
     if (best && !g_xoutputs[best].global) best=0;
     uint64_t largest=0;
