@@ -45,6 +45,7 @@
 #include "sync/kmutex.h"
 #include "gpu_app.h"
 #include "desktop_gpu_environment.h"
+#include "boot_features.h"
 #include "gpu_presentation_policy.h"
 #include "intel_bdw_scanout.h"
 
@@ -239,6 +240,24 @@ static const char* ShellCursorSizeEnv()
 static constexpr auto g_directEnvironment=DesktopBuildGpuEnvironment(g_defaultEnvp,true,true);
 static constexpr auto g_stagedEnvironment=DesktopBuildGpuEnvironment(g_defaultEnvp,true,false);
 static constexpr auto g_nonVirtioEnvironment=DesktopBuildGpuEnvironment(g_defaultEnvp,false,false);
+static constexpr auto g_nvXwaylandEnvironment =
+    DesktopBuildGpuEnvironment(g_defaultEnvp, false, false, nullptr, nullptr, true);
+static bool NvXwaylandProfileAvailable()
+{
+    constexpr char flag[] = "nv-xwayland-dri3";
+    const auto override = BootFeatureOverride(flag, features::Platform::Nvidia);
+    if (!features::Matches(override, {"on", 2})) {
+        if (override.data) BootFeatureApplied(flag);
+        return false;
+    }
+    VnodeStat profile{};
+    if (VfsStatPath("/nix/profile/share/brook/xwayland-dri3", &profile) ||
+        !DesktopTrustedGpuPath(profile.uid, profile.mode, profile.isDir, profile.isSymlink, false))
+        return false;
+    BootFeatureApplied(flag);
+    return true;
+}
+
 // The Dell's staged Mesa closure differs from the QEMU image's closure. Only
 // select it after its actual loader components can be opened on this boot.
 static constexpr DesktopMesaPaths g_dellMesaPaths{
@@ -281,6 +300,7 @@ const char* const* ShellGetDefaultEnvp() {
         && !fontConfig.isDir;
     const auto* app=GpuAppGet();
     if(!app){
+        if(NvXwaylandProfileAvailable())return g_nvXwaylandEnvironment.forProfile(profileFonts);
         if(!DellMesaAvailable())return g_nonVirtioEnvironment.forProfile(profileFonts);
         return (BdwAutomaticRenderRequested() && DellVulkanAvailable()?
             g_dellVulkanEnvironment:g_dellMesaEnvironment).forProfile(profileFonts);

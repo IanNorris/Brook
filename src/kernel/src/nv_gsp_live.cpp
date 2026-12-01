@@ -2047,7 +2047,11 @@ void AutostartRun(bool display, bool dispRm) {
         }
         d.vm_max_page_shift = g_nvdPageShift;
         d.tu102_page_experiment = g_nvdPageExperiment;
-        d.tiled_bos = MarkerSet("/etc/nv-drm-tiled-bo");
+        const auto tiling = NvidiaFlag("nv-drm-tiled-bo");
+        d.tiled_bos = tiling.data ? features::Matches(tiling, {"on", 2}) :
+            (MarkerSet("/etc/nv-drm-tiled-bo") ||
+             features::Matches(NvidiaFlag("nv-xwayland-dri3"), {"on", 2}));
+        if (tiling.data) BootFeatureApplied("nv-drm-tiled-bo");
         if (d.tiled_bos) KPrintf("nv-drm: tiled BOs reported (HAS_VMA_TILEMODE): NVK exposes DRM format modifiers\n");
         g_nvGlassPriority = MarkerSet("/etc/nv-glass-priority");
         // NVK's ordinary VRAM heap excludes the separate BAR-backed type.

@@ -71,6 +71,8 @@ inline constexpr Flag kFlags[] = {
      Kind::Switch, "off", "on", nullptr, 0},
     {"lock-watch", "Record long kernel lock holds", Phase::Boot, Platform::Any,
      Kind::Switch, "off", nullptr, nullptr, 0},
+    {"nv-xwayland-dri3", "Direct Xwayland Vulkan presentation through NVIDIA Glass",
+     Phase::Boot, Platform::Nvidia, Kind::Switch, "off", nullptr, nullptr, 0},
 };
 
 constexpr BrookUpdateSize kFlagCount = sizeof(kFlags) / sizeof(kFlags[0]);

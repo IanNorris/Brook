@@ -1,5 +1,70 @@
 # Opt-in Xwayland glamor
 
+## Integrated NVIDIA feature trial
+
+Build the overlay against the active RTX profile and the same NVK ICD used by
+Glass and Steam. Use `--arg featureGated true` with the Nix command below. The
+result adds a DRI3 render-node probe and wraps the existing Steam and Vulkan
+entry points without adding desktop entries. Ship the rebuilt kernel,
+waylandd and Glass supervisor with the profile. An old supervisor does not
+open the source channel in response to the new flag.
+
+Enable the boot flag `nv-xwayland-dri3=on` in Build → Features or through
+`scripts/brook_features.py`. Leave the default off for the control. The
+feature-gated profile uses the base profile's Xwayland when the flag is off.
+When on, it enables the Glass source socket and offers NVIDIA modifiers only
+to the owned Xwayland client. A separate existing native Wayland modifier
+setting still applies independently.
+
+The Steam and Vulkan wrappers keep the staged WSI default until DRI3 1.2
+and Present are present and DRI3 Open returns the RTX render node. A failed
+probe retains software presentation. If the accelerated Xwayland child
+fails before readiness, waylandd retries in software GLX mode. The flag
+admits the installed profile at boot. Windows and GPU buffers are separate
+hardware acceptance checks.
+
+Run the first control from an otherwise identical build, signed profile,
+resolution and compositor configuration. Start a fresh Steam session for
+each arm so games inherit the selected WSI mode. Use `MESA_VK_WSI_DEBUG=sw`
+for an explicit software control within an accelerated session.
+
+1. Run `/nix/profile/bin/xdpyinfo -queryExtensions` with `DISPLAY=:0`.
+   Require DRI3 and Present. Run
+   `/nix/profile/bin/brook-xwayland-dri3-probe` and require exit 0.
+2. Run `/nix/profile/bin/brook-vulkan-run vkcube --wsi xcb --c 120`.
+   Require visible frames, working resize and close, advancing Presentation
+   and release counters, and no stuck buffer across reuse. Move a window
+   between heads and capture it once, separately from the timing interval.
+3. Compare waylandd's status `nv_xwayland.vram_imports`,
+   `nv_xwayland.gart_imports`, `readback_bytes` and Glass source counters
+   over matched windows. Require VRAM imports and Glass consumption with
+   no sustained readback or SHM upload. The DRI3 probe, or extension
+   advertisement alone, cannot establish that a frame followed this path.
+4. Run BG3, Portal 2 and L4D2 at the same settings and in repeatable scenes
+   with the existing BAR1 program list held fixed. Record presents per
+   second, p50/p95 frame times, Xwayland and WSI CPU time, and Glass upload
+   time. Use a separate SDL Wayland arm if comparing it.
+
+### BAR1 follow-up
+
+Test the BAR1 program list after the presentation comparison. Keep the same
+build, presentation flag, `nv-drm-bar1-mode=pool` and
+`nv-drm-bar1-max-bo-kib=16384`. Set `nv-drm-bar1-programs=bg3` for the
+control and `nv-drm-bar1-programs=` for the unrestricted arm. An explicitly
+empty value admits all programs. Resetting the key instead reverts to the
+image's BG3-only list. If using a signed bridge request, quote the assignment
+`'nv-drm-bar1-programs='`.
+
+Capture `nv-gsp vm heap` at login, after the normal desktop background apps
+settle, at the game menu and during the measured scene. Compare each
+owner's BAR allocations, overflows and oversize bypasses, its VRAM/GART
+bytes and free heap. Compare the same game scenes and note whether a
+background app fills the pool before the game starts. Restart between arms
+to remove boot-order effects from prior processes. Return to `bg3` if
+the unrestricted arm crowds out game allocations.
+
+## Legacy overlay and diagnostic controls
+
 Build the overlay in the integrated RTX desktop checkout. Use the deployed
 desktop profile as its base, including the existing game and audio packages.
 Pass the same NVK ICD as the matched control to keep the AQ large-page variant
