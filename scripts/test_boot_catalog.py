@@ -126,6 +126,18 @@ class Tests(unittest.TestCase):
         self.assertEqual(run.restarts, [('original', 'operator-key', 'a' * 32, 180, 'boot_update')])
         self.assertEqual(json.loads((self.receipt / 'receipt.json').read_text()), result)
 
+    def test_revert_uses_the_canonical_verified_id(self):
+        run = FakeRun(self.receipt)
+        with self.assertRaisesRegex(ValueError, 'verified slot'):
+            manage(run, 'rtx', 'original', 'activate', 'set-4', verified_only=True)
+        self.assertFalse(self.receipt.exists())
+        self.assertTrue(all(action == 'list' for _, action, _ in run.calls))
+        run.records[3]['verified_order'] = 3
+        run.records[3]['verified_date'] = 10000
+        result = manage(run, 'rtx', 'original', 'activate', 'set-4', verified_only=True)
+        self.assertEqual(result['state'], 'activated')
+        self.assertEqual(run.calls[-1], ('original', 'activate', [slot(4)['id']]))
+
     def test_activation_without_restart_or_already_running(self):
         run = FakeRun(self.receipt)
         result = manage(run, 'rtx', 'original', 'activate', 'set-4')

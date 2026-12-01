@@ -86,3 +86,31 @@ before deciding which step to run.
 
 For legacy media, retain the platform-specific workflows.
 [RTX boot slots](rtx-boot-slots.md) · [Dell three boot slots](dell-three-boot-slots.md)
+
+## Deploy a named build from the host
+
+Use a boot-pinned session for the target machine. The wrapper runs the
+same signed RTX update or guarded Dell deployment and preserves its
+receipt in the new output directory. Confirm only after testing the
+running build. A reboot yields a new session in the deployment receipt.
+
+```sh
+python3 scripts/brook_deploy.py rtx --session SESSION push files-06a39512-int30a \
+    --sets-dir /data/Programming/Brook/rtx-smoke --key KEY --output RECEIPT
+python3 scripts/brook_deploy.py rtx --session NEW_SESSION confirm
+
+python3 scripts/brook_deploy.py dell --catalog --session SESSION push PAIR \
+    --sets-dir DELL_BUILDS --output RECEIPT
+python3 scripts/brook_deploy.py dell --catalog --session NEW_SESSION list
+python3 scripts/brook_deploy.py dell --catalog --session NEW_SESSION confirm \
+    --output CONFIRM_RECEIPT
+python3 scripts/brook_deploy.py dell --catalog --session NEW_SESSION revert SLOT_ID \
+    --output REVERT_RECEIPT
+```
+
+Use `--catalog` on migrated RTX media to list, confirm and revert catalog
+slots. A catalog revert requires a verified slot, identified by its ID or
+unique name. On the fixed-slot RTX flow, `revert` defaults to PREV and
+requires a three-slot-aware loader. On an older two-slot trial the existing
+checked restart falls back to PREV. To revert a Dell without a catalog,
+deploy its previous checked pair through the guarded deployment flow.

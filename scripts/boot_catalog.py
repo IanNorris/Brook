@@ -23,13 +23,21 @@ def slot_selector(value):
 
 
 def manage(run, platform, session, action, selector=None, *, restart=False,
-           boot_timeout=180, operator_key=None):
+           boot_timeout=180, operator_key=None, verified_only=False):
     catalog = Catalog(run, platform)
     if action == 'list':
         return catalog.inventory(session)
 
     if restart and not 1 <= boot_timeout <= 900:
         raise ValueError('Boot observation timeout must be 1–900 seconds')
+    if verified_only:
+        slots = catalog.inventory(session)['slots']
+        matches = [row for row in slots if row['id'] == selector]
+        if not matches:
+            matches = [row for row in slots if row['name'] == selector]
+        if len(matches) != 1 or not matches[0]['verified_order']:
+            raise ValueError('Choose a unique verified slot from catalog list')
+        selector = matches[0]['id']
     data = run.start_slot_mutation(session, action, selector)
     result = catalog.action(session, data, action, selector)
     if action != 'activate':
@@ -73,6 +81,7 @@ def main(argv=None):
             sub.add_argument('slot', type=slot_selector)
         if action == 'activate':
             sub.add_argument('--restart', action='store_true')
+            sub.add_argument('--verified-only', action='store_true', help='require an already verified slot')
             sub.add_argument('--boot-timeout-s', type=int, default=180)
             sub.add_argument('--operator-key', type=Path, help='v3 operator key for the target boot')
     args = p.parse_args(argv)
@@ -85,7 +94,8 @@ def main(argv=None):
         result = manage(run, args.platform, args.session, args.action, getattr(args, 'slot', None),
                         restart=getattr(args, 'restart', False),
                         boot_timeout=getattr(args, 'boot_timeout_s', 180),
-                        operator_key=getattr(args, 'operator_key', None))
+                        operator_key=getattr(args, 'operator_key', None),
+                        verified_only=getattr(args, 'verified_only', False))
     except (OSError, RuntimeError, ValueError, KeyError) as error:
         if run.receipt:
             state = 'restart_rejected' if isinstance(error, RestartRejected) else 'needs_inspection'
