@@ -768,6 +768,7 @@ static void WmCaptureBuildCatalog(DesktopBuildCatalog& out)
     out.supported = BootStickCatalogDesktopAvailable();
     if (!out.supported) return;
     out.page = g_catalogPopup.page;
+    out.canSwitch = BootStickCatalogCanSwitch();
     out.accepting = g_catalogPopup.request.action == BootCatalogDesktopAction::Accept;
     WmStrCopy(out.target, g_catalogPopup.target, sizeof(out.target));
     SpinLockAcquire(&g_catalogPopupLock);
@@ -1193,11 +1194,11 @@ static void WmBuildPopupNavigate(int32_t x, int32_t y, uint32_t sw, uint32_t sh)
             }
             return;
         }
-        const unsigned catalogRows = info.catalog.supported ? 2 + !!info.catalog.message[0] : 0;
+        const unsigned catalogRows = info.catalog.SummaryRows();
         if (row < catalogRows) {
             if (row == 1) {
                 if (info.catalog.canAccept) WmPrepareCatalogConfirmation(true, 0);
-                else WmOpenBootGenerations();
+                else if (info.catalog.canSwitch) WmOpenBootGenerations();
             }
             return;
         }

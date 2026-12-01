@@ -43,6 +43,7 @@ namespace {
 
 KMutex g_lock{};
 bool g_enabled = false;
+bool g_managedStick = false;
 uint32_t g_armed = 0;
 int32_t g_lastRefusal = 0;
 uint32_t g_runningLocation = 0; // where ARM last found the running pair
@@ -436,8 +437,10 @@ void BootStickConfigure()
     g_stickPresent = BootTimingHandoffStick(&g_stick);
     BootTimingHandoffCatalog(&g_catalog);
     if (g_stickPresent && (g_stick.set & BROOK_STICK_MANAGED) &&
-        BrookStickSlotValid(g_stick.set & ~BROOK_STICK_MANAGED))
+        BrookStickSlotValid(g_stick.set & ~BROOK_STICK_MANAGED)) {
         g_stick.set &= ~BROOK_STICK_MANAGED;
+        g_managedStick = true;
+    }
     if (Vnode* marker = VfsOpen("/etc/boot-stick-update")) { VfsClose(marker); g_enabled = true; }
     if (!g_enabled) return;
     if (!g_stickPresent || !g_stick.volumeValid) {
@@ -620,8 +623,36 @@ static int WithBootCatalog(Visit visit) {
     return result;
 }
 
-bool BootStickCatalogDesktopAvailable() {
+bool BootStickCatalogCanSwitch() {
     return g_enabled && g_catalog.id && g_catalog.platform == BROOK_BOOT_CATALOG_RTX;
+}
+
+bool BootStickCatalogDesktopAvailable() {
+    return BootStickCatalogCanSwitch() || (g_enabled && g_stick.set == BROOK_STICK_ROOT && !g_managedStick);
+}
+
+static int ReadLegacyDesktopStatus(BootCatalogDesktopSnapshot& snapshot) {
+    if (g_runningLocation != BROOK_STICK_ROOT) return -116;
+    auto read = [](const char* path, void* bytes, unsigned size) {
+        auto* f = VfsOpen(path, VFS_O_STREAM);
+        if (!f) return -2;
+        uint64_t offset = 0;
+        const int count = VfsRead(f, bytes, size, &offset);
+        VfsRelease(f);
+        return count;
+    };
+    uint8_t record[BROOK_STICK_SET_BYTES + 1]{};
+    if (read(BROOK_BOOT_STICK_MOUNT "/SET.BIN", record, sizeof(record)) != int(BROOK_STICK_SET_BYTES) ||
+        !BrookStickSetValid(record)) return -5;
+    char id[BROOK_STICK_PAYLOAD_ID_BYTES]{};
+    const int count = read(BROOK_BOOT_STICK_MOUNT "/TRIAL.RUN", id, sizeof(id));
+    if (count != -2 && (count != int(strlen(BrookStickSetPayloadId(record))) ||
+                        memcmp(id, BrookStickSetPayloadId(record), count))) return -116;
+    snapshot.revision = BrookStickSetRevision(record);
+    snapshot.running = snapshot.active = BROOK_STICK_ROOT;
+    if (count >= 0 && g_stick.trial == BROOK_STICK_TRIAL_STARTED)
+        snapshot.trial = snapshot.revision;
+    return 0;
 }
 
 int BootStickReadCatalogDesktop(BootCatalogDesktopSnapshot& snapshot) {
@@ -630,7 +661,8 @@ int BootStickReadCatalogDesktop(BootCatalogDesktopSnapshot& snapshot) {
     KMutexLock(&g_lock);
     int result = ArmLocked(BROOK_BOOT_STICK_RO);
     if (!result) {
-        result = WithBootCatalog([&](const BrookBootCatalogView& view, unsigned) {
+        result = !BootStickCatalogCanSwitch() ? ReadLegacyDesktopStatus(snapshot) :
+            WithBootCatalog([&](const BrookBootCatalogView& view, unsigned) {
             snapshot.revision = view.generation;
             snapshot.running = g_catalog.id;
             snapshot.active = view.active;
@@ -685,6 +717,17 @@ static int WithPrivateFeatureEsp(Operation operation, bool finalSync = false) {
 
 int BootStickChangeCatalogDesktop(const BootCatalogDesktopRequest& request, bool& restart) {
     restart = false;
+    if (!BootStickCatalogCanSwitch() && BootStickCatalogDesktopAvailable() &&
+        request.action == BootCatalogDesktopAction::Accept &&
+        request.running == BROOK_STICK_ROOT && request.target == BROOK_STICK_ROOT &&
+        request.runningTrial == request.revision && g_stick.trial == BROOK_STICK_TRIAL_STARTED) {
+        KMutexLock(&g_lock);
+        const int result = WithPrivateFeatureEsp([&](uint8_t drive, Device* partition) {
+            return FatFsAcceptLegacyBootTrial(drive, partition, request.revision);
+        });
+        KMutexUnlock(&g_lock);
+        return result;
+    }
     if (g_catalog.platform != BROOK_BOOT_CATALOG_RTX || g_stick.set != 4 ||
         g_catalog.id != request.running ||
         (request.action == BootCatalogDesktopAction::Accept &&

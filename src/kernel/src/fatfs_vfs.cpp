@@ -1250,6 +1250,42 @@ static int WithPrivateFeatureFat(uint8_t pdrv, Device* device, Operation operati
     return result;
 }
 
+static FRESULT PrivateBootReadSmall(const char* path, void* bytes, UINT limit, UINT& count) {
+    FIL file{};
+    const auto opened = f_open(&file, path, FA_READ);
+    if (opened != FR_OK) return opened;
+    const auto read = f_read(&file, bytes, limit, &count);
+    const auto closed = f_close(&file);
+    return read == FR_OK ? closed : read;
+}
+
+int FatFsAcceptLegacyBootTrial(uint8_t pdrv, Device* device, uint64_t revision) {
+    if (pdrv >= FF_VOLUMES || pdrv > 9 || !revision) return -FVFS_EINVAL;
+    return WithPrivateFeatureFat(pdrv, device, [&](FeatureFatJournal& files) {
+        char set[] = "0:/SET.BIN", run[] = "0:/TRIAL.RUN", pending[] = "0:/TRIAL.BIN";
+        char keep[] = "0:/TRIAL.KPT", slot0[] = "0:/SLOT0.BIN", slot1[] = "0:/SLOT1.BIN";
+        set[0] += pdrv; run[0] += pdrv; pending[0] += pdrv;
+        keep[0] += pdrv; slot0[0] += pdrv; slot1[0] += pdrv;
+        FILINFO info{};
+        if (f_stat(pending, &info) != FR_NO_FILE || f_stat(slot0, &info) != FR_NO_FILE ||
+            f_stat(slot1, &info) != FR_NO_FILE) return -116;
+        uint8_t record[BROOK_STICK_SET_BYTES + 1]{};
+        char payload[BROOK_STICK_PAYLOAD_ID_BYTES]{};
+        UINT count = 0;
+        if (PrivateBootReadSmall(set, record, sizeof(record), count) != FR_OK ||
+            count != BROOK_STICK_SET_BYTES || !BrookStickSetValid(record) ||
+            BrookStickSetRevision(record) != revision ||
+            PrivateBootReadSmall(run, payload, sizeof(payload), count) != FR_OK ||
+            count != strlen(BrookStickSetPayloadId(record)) ||
+            memcmp(payload, BrookStickSetPayloadId(record), count)) return -116;
+        const auto removed = FatCallWithPath(keep, [&] { return f_unlink(keep); });
+        if (removed != FR_OK && removed != FR_NO_FILE) return -FVFS_EIO;
+        if (FatCallWithPath(run, [&] { return f_unlink(run); }) != FR_OK ||
+            !FeatureFatJournal::Flush(&files) || f_stat(run, &info) != FR_NO_FILE) return -FVFS_EIO;
+        return 0;
+    });
+}
+
 int FatFsSetBootStickTrialKeep(uint8_t pdrv, Device* device, bool rearm) {
     if (pdrv >= FF_VOLUMES || pdrv > 9) return -FVFS_EINVAL;
     return WithPrivateFeatureFat(pdrv, device, [&](FeatureFatJournal& files) {

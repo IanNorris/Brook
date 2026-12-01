@@ -63,7 +63,10 @@ struct DesktopBuildCatalog {
     unsigned count;
     Page page;
     State state;
-    bool supported, accepting, canAccept;
+    bool supported, accepting, canAccept, canSwitch;
+    unsigned SummaryRows() const {
+        return supported ? 1 + unsigned(canAccept || canSwitch) + unsigned(message[0] != 0) : 0;
+    }
 };
 
 struct DesktopBuildInfo {

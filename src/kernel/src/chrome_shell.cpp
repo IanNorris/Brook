@@ -2162,7 +2162,8 @@ template<class Emit> static void BuildCatalogRows(const DesktopBuildCatalog& cat
     case Catalog::State::Saving: state = "Saving boot selection..."; break;
     }
     emit(state, CF::Small);
-    emit(catalog.canAccept ? "[Accept this build]" : "[Boot generations]", CF::Small);
+    if (catalog.canAccept || catalog.canSwitch)
+        emit(catalog.canAccept ? "[Accept this build]" : "[Boot generations]", CF::Small);
     if (catalog.message[0]) emit(catalog.message, CF::Small);
 }
 

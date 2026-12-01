@@ -68,6 +68,7 @@ static bool layoutWritable=false, layoutRenamed=false;
 static bool shutdownPending=false,forceAppsOffered=false;
 static unsigned forceCloseCalls=0;
 bool BootStickCatalogDesktopAvailable() { return false; }
+bool BootStickCatalogCanSwitch() { return false; }
 int BootStickReadCatalogDesktop(BootCatalogDesktopSnapshot&) { std::abort(); }
 int BootStickChangeCatalogDesktop(const BootCatalogDesktopRequest&, bool&) { std::abort(); }
 bool ShutdownLaunchAllowed() { return !shutdownPending; }

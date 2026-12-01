@@ -932,7 +932,19 @@ int main(int argc,char** argv){
         assert(f_read(&ticket, saved, sizeof(saved), &read) == FR_OK);
         assert(read == sizeof(trialId) - 1 && !memcmp(saved, trialId, read));
         assert(f_close(&ticket) == FR_OK);
-        assert(f_unlink("0:/TRIAL.RUN") == FR_OK);
+        assert(!FatFsUnmount(fixture));
+        const auto legacyRevision = BrookStickSetRevision(trialRecord);
+        assert(FatFsAcceptLegacyBootTrial(0, &featureEsp, legacyRevision ^ 1) == -116);
+        assert(FatFsMount(0, &fixture));
+        put("0:/SLOT0.BIN", "journal", 7);
+        assert(!FatFsUnmount(fixture));
+        assert(FatFsAcceptLegacyBootTrial(0, &featureEsp, legacyRevision) == -116);
+        assert(FatFsMount(0, &fixture));
+        assert(f_unlink("0:/SLOT0.BIN") == FR_OK);
+        assert(!FatFsUnmount(fixture));
+        assert(!FatFsAcceptLegacyBootTrial(0, &featureEsp, legacyRevision));
+        assert(FatFsMount(0, &fixture));
+        assert(f_open(&ticket, "0:/TRIAL.RUN", FA_READ) == FR_NO_FILE);
         assert(f_unlink("0:/SET.BIN") == FR_OK);
         assert(!FatFsUnmount(fixture));
         // Continuation is bound to the consumed catalog ticket.

@@ -60,6 +60,10 @@ eligible for verified fallback. Press Enter locally to confirm either
 action, or Esc to cancel. An older prompt is refused if the catalog has
 changed. Install the matching wire-22 Clearwater shell with this kernel.
 
+On a legacy root/PREV stick, the Build popup can also accept a running
+root trial. The confirmation clears that pair's trial marker. The
+generation list becomes available after catalog migration.
+
 ## Migration and new sets
 
 Start on the existing confirmed, known-good boot with the catalog-aware loader

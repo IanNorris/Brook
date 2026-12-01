@@ -398,7 +398,7 @@ static ChromeLauncherChrome LauncherChrome(int32_t mouseX, int32_t mouseY)
             g_launcherPower.prompt(), g_launcherPower.pending() == LauncherPowerAction::Restart,
             g_launcherPower.confirmFocused(), shutdownActive, mouseX, mouseY, ShutdownCanForceApps(),
             failure.failed, failure.failed && failure.retry, failure.failed && failure.forcePowerOff,
-            failure.failed && failure.forceRestart, BootStickCatalogDesktopAvailable()};
+            failure.failed && failure.forceRestart, BootStickCatalogCanSwitch()};
 }
 
 // The frame for the current model, with the model's viewport in step.

@@ -17,6 +17,7 @@ namespace features { struct Journal; struct TrialState; struct Config; enum clas
 // owns the disk write reservation and the boot-stick transaction lock.
 int FatFsCommitFeatureKeep(uint8_t pdrv, Device* device, const features::Journal& expected,
                            const features::TrialState& kept, features::Origin origin);
+int FatFsAcceptLegacyBootTrial(uint8_t pdrv, Device* device, uint64_t revision);
 int FatFsSetBootStickTrialKeep(uint8_t pdrv, Device* device, bool rearm);
 int FatFsSetBootCatalogTrialKeep(uint8_t pdrv, Device* device, uint64_t id, uint64_t token, bool rearm);
 struct BootCatalogDesktopRequest;

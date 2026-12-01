@@ -72,3 +72,12 @@ static inline int BrookStickKeepMatches(const uint8_t* keep, uint64_t keepBytes,
         rootBytes == BROOK_STICK_SET_BYTES && BrookStickSetValid(root) &&
         BrookUpdateEqual(keep, root, BROOK_STICK_SET_BYTES);
 }
+
+
+// The desktop binds its confirmation to the exact verified legacy pair.
+static inline uint64_t BrookStickSetRevision(const uint8_t* record) {
+    uint8_t digest[32];
+    BrookUpdateHash(record, BROOK_STICK_SET_BYTES, digest);
+    const uint64_t revision = BrookUpdateGet64(digest);
+    return revision ? revision : 1;
+}
