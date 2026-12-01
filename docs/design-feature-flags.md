@@ -16,34 +16,40 @@ and max BO size. GPU page size is one enum. Group settings whose admission
 must be atomic. The confirmed RTX baseline is i29pb16, including its 186 MiB
 pool with `bg3` and a 16384 KiB cap, ordinary 4 KiB GPU mappings, completion
 MSI and GART L2 off, 16 MiB ext2 write-behind and the existing Glass/perf
-settings. Keep Dell defaults
-and storage barriers as shipped. Treat key files, root-device selection and
+settings. Keep Dell defaults and storage barriers as shipped. Treat key files, root-device selection and
 other trust or recovery configuration as separate from experiments. Audit
 the actual set manifests and marker values as each consumer migrates.
 
-**Persistence and trust.** The ESP holds two bounded, versioned
-`FEATURES.CFG` records with generation, target ESP GUID, typed overrides and
-an Ed25519 signature in a separate domain. Update the older record through the
-existing boot-stick gate and authenticated update flow, flush it and read it
-back. Keep the previous valid record after an interrupted write. Reset
-publishes an empty override record with a new generation. The loader reads
-both records from its own ESP and passes bounded bytes with the boot handoff.
-The kernel verifies with the boot payload's configured public key before any
-consumer applies them. Unknown or malformed newest records fall back to the
-last valid compatible record. Restoring a whole older ESP is outside the
-generation guarantee.
+**Persistence and trust.** Keep the known-good and proposed signed
+`FEATURES.CFG` generations on the ESP, with a separate two-copy lifecycle
+journal. Each signed record binds the ESP GUID, generation, actor ID, request
+time and typed values. Write through the existing boot-stick gate, flush and
+read back before publishing the journal update. The kernel uses the public
+key from the selected boot payload and verifies the exact record digest
+named by the journal. Invalid, torn or conflicting metadata never admits a
+proposal. Restoring an entire older ESP is outside the generation guarantee.
 
-**Control and recovery.** Bridge `features list` is an inspection verb.
-Authenticated `features set|reset` submits a target-bound signed change,
-using the existing operator signer on the host. The private key stays there.
-Mission Control and the Build popup use the same change request and receipt.
-The popup shows pending approval and changes that require a restart. The
-popup may request a signature from the operator's signing service. It cannot
-sign or write the ESP by itself. Safe mode is a one-boot loader choice that
-uses the selected image defaults. Automatic trial fallback to PREV also
-ignores saved overrides, so a bad flag follows neither Keep nor Revert into
-automatic recovery. A rejected setting logs its key and reason, reports its
-effective default, and leaves the on-disk request available for correction.
+**Provisional boots.** Before applying a proposed generation, durably record
+its one attempt and boot identity. An unconsumed proposal may boot once.
+A boot interrupted before the durable attempt may retry because it never
+applied the proposal. Keep the generation only when that same boot reaches
+120 seconds of monotonic uptime, the desktop has reported readiness and
+all requested boot flags passed admission. Until then, crash, hang or restart
+leaves the next normal boot on the prior known-good generation. Safe mode
+and automatic PREV fallback use the image defaults. A recovered boot records
+the abandoned proposal as reverted. Reset and undo create new generations
+and use the same admission and trial rules for boot changes.
+
+**Operator controls and history.** Ian can change values and undo a change
+in Features in the Build popup. The operator's signing service authenticates
+the request and signs the typed change without giving the shell a private
+key or ESP write access. Bridge `features list|set|reset`, the popup and
+Mission Control share generation receipts. Runtime changes apply live through
+the subsystem hook and undo reapplies the prior value. The history shows who
+changed each value, when, and whether it is pending, kept or reverted.
+Record current and previous values along with admission refusals and pending
+restart state. Keep and Revert lifecycle receipts are recorded by Brook,
+while the signed request supplies the original actor and timestamp.
 
 **Landing order.** Start from main with the shared registry and checked
 decoder. Then add boot handoff, signed storage and safe boot, and migrate the

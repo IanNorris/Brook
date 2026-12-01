@@ -3,7 +3,7 @@
 #include <string_view>
 #include <vector>
 
-#include "../../shared/update/feature_flags.h"
+#include "../../shared/update/feature_flag_trial.h"
 #include "monocypher-ed25519.h"
 
 using namespace brook::features;
@@ -16,12 +16,16 @@ bool Check(void* key, const uint8_t* message, size_t size, const uint8_t* signat
     return crypto_ed25519_check_strict(signature, static_cast<const uint8_t*>(key), message, size) == 0;
 }
 
-std::vector<uint8_t> Sign(uint64_t gen, std::string_view payload) {
+std::vector<uint8_t> Sign(uint64_t gen, std::string_view payload, std::string_view actor = "ian",
+                          uint64_t requestTime = 1796083200) {
     std::vector<uint8_t> bytes(kHeaderBytes + payload.size() + kSignatureBytes);
-    memcpy(bytes.data(), "BRKFEAT1", 8);
+    memcpy(bytes.data(), "BRKFEAT2", 8);
     BrookUpdatePut64(bytes.data() + 8, gen);
     memcpy(bytes.data() + 16, esp, sizeof(esp));
     BrookUpdatePut32(bytes.data() + 32, payload.size());
+    BrookUpdatePut64(bytes.data() + 40, requestTime);
+    assert(actor.size() <= kActorBytes);
+    if (!actor.empty()) memcpy(bytes.data() + 48, actor.data(), actor.size());
     if (!payload.empty()) memcpy(bytes.data() + kHeaderBytes, payload.data(), payload.size());
     const size_t message = bytes.size() - kSignatureBytes;
     crypto_ed25519_sign(bytes.data() + message, secret, bytes.data(), message);
@@ -58,6 +62,14 @@ void Decode() {
     Config config;
     assert(ParseRecord(View(good), esp, Check, signer, config) == Error::None);
     assert(config.generation == 7);
+    assert(config.requestedAt == 1796083200 && Matches(config.actor, "ian"));
+    for (const auto& actor : {"", "bad actor", "abcdefghijklmnopqrstuvwxyz123456"}) {
+        const auto invalid = Sign(7, "", actor);
+        assert(ParseRecord(View(invalid), esp, Check, signer, config) == Error::Format);
+    }
+    const auto noTime = Sign(7, "", "ian", 0);
+    assert(ParseRecord(View(noTime), esp, Check, signer, config) == Error::Format);
+    assert(ParseRecord(View(good), esp, Check, signer, config) == Error::None);
     assert(Matches(config.saved[Index("nv-drm-bar1-mode")], "pool"));
     const auto programs = config.saved[Index("nv-drm-bar1-programs")];
     assert(programs.data && programs.size == 0);
@@ -113,6 +125,80 @@ void Recovery() {
     const auto safe = Select(View(prior), View(reset), esp, Check, signer, true);
     assert(!safe.overrides.generation && safe.first == Error::Missing);
 }
+GenerationRef TrialRef(uint64_t generation, std::string_view value) {
+    const auto signedRecord = Sign(generation, value);
+    Config config;
+    assert(ParseRecord(View(signedRecord), esp, Check, signer, config) == Error::None);
+    return Identify(config);
+}
+
+void ProvisionalBoot() {
+    const auto baseline = TrialRef(1, "nv-drm-pages=4k\n");
+    const auto candidate = TrialRef(2, "nv-drm-pages=2m\n");
+    const auto other = TrialRef(2, "nv-drm-pages=64k\n");
+    TrialState state{};
+    state.good = baseline;
+    assert(Stage(state, candidate));
+    assert(!Stage(state, other));
+    const auto starting = PlanBoot(state, candidate, 17, BootMode::Normal);
+    assert(starting.provisional && starting.commit);
+    assert(starting.next.phase == TrialPhase::Booting);
+    assert(Same(Effective(starting, false), baseline));
+    assert(Same(Effective(starting, true), candidate));
+    const auto wrong = PlanBoot(state, other, 17, BootMode::Normal);
+    assert(!wrong.provisional && wrong.commit && wrong.next.phase == TrialPhase::Reverted);
+    assert(Same(Effective(wrong, true), baseline));
+    assert(!PlanBoot(state, candidate, 17, BootMode::Safe).commit);
+    assert(!Effective(PlanBoot(state, candidate, 17, BootMode::BuildFallback), true).generation);
+
+    auto booted = starting.next;
+    assert(!Keep(booted, candidate, 17, {119999, true, false}));
+    assert(!Keep(booted, candidate, 17, {120000, false, false}));
+    assert(!Keep(booted, candidate, 17, {120000, true, true}));
+    assert(!Keep(booted, candidate, 18, {120000, true, false}));
+    assert(!Keep(booted, other, 17, {120000, true, false}));
+    const auto crashed = PlanBoot(booted, candidate, 18, BootMode::Normal);
+    assert(crashed.commit && !crashed.provisional && crashed.next.phase == TrialPhase::Reverted);
+    assert(Same(Effective(crashed, true), baseline));
+    auto reverted = crashed.next;
+    assert(!Stage(reverted, candidate)); // a crash never silently retries the same generation
+    assert(Stage(reverted, TrialRef(3, ""))); // reset is itself provisional
+
+    assert(Keep(booted, candidate, 17, {120000, true, false}));
+    const auto confirmed = PlanBoot(booted, {}, 18, BootMode::Normal);
+    assert(!confirmed.commit && !confirmed.provisional);
+    assert(Same(Effective(confirmed, false), candidate));
+}
+
+void TornTrialJournal() {
+    const auto proposal = TrialRef(1, "nv-drm-pages=2m\n");
+    TrialState state{};
+    assert(Stage(state, proposal));
+    const auto start = PlanBoot(state, proposal, 20, BootMode::Normal);
+    uint8_t pending[kJournalBytes]{}, started[kJournalBytes]{};
+    assert(EncodeJournal({4, state}, pending));
+    assert(EncodeJournal({5, start.next}, started));
+    const auto durable = NewestJournal({pending, sizeof(pending)}, {started, sizeof(started)});
+    assert(durable.revision == 5 && durable.trial.phase == TrialPhase::Booting);
+    assert(!PlanBoot(durable.trial, proposal, 21, BootMode::Normal).provisional);
+
+    for (size_t offset = 0; offset < sizeof(started); ++offset) {
+        const auto prior = NewestJournal({pending, sizeof(pending)}, {started, offset});
+        assert(prior.revision == 4 && prior.trial.phase == TrialPhase::Pending);
+        // On the original boot, a partially written attempt must use the defaults.
+        assert(!Effective(start, false).generation);
+    }
+    auto kept = durable.trial;
+    assert(Keep(kept, proposal, 20, {120000, true, false}));
+    uint8_t accepted[kJournalBytes]{};
+    assert(EncodeJournal({6, kept}, accepted));
+    assert(NewestJournal({accepted, sizeof(accepted)}, {started, sizeof(started)}).revision == 6);
+    assert(EncodeJournal({5, kept}, accepted));
+    assert(!NewestJournal({accepted, sizeof(accepted)}, {started, sizeof(started)}).revision);
+    started[97] ^= 1;
+    assert(!DecodeJournal({started, sizeof(started)}).revision);
+}
+
 }
 
 int main() {
@@ -122,4 +208,6 @@ int main() {
     Defaults();
     Decode();
     Recovery();
+    ProvisionalBoot();
+    TornTrialJournal();
 }

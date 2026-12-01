@@ -150,16 +150,20 @@ inline bool ValidateValue(const Flag& flag, Text value) {
 // An empty present value is distinct from an absent key.
 struct Config {
     uint64_t generation = 0;
+    uint64_t requestedAt = 0;
+    Text actor;
     Text saved[kFlagCount]{};
     const uint8_t* raw = nullptr;
     size_t bytes = 0;
 };
 enum class Error { None, Missing, Format, Target, Signature, Key, Value, Duplicate };
 
-// "BRKFEAT1" is the signed domain and format version. Header fields are LE
-// generation[8], ESP GUID[16], payload size[4], reserved zero[4]. The final
-// 64 bytes are the Ed25519 signature of the header plus exact payload.
-inline constexpr size_t kHeaderBytes = 40, kSignatureBytes = 64, kPayloadMax = 4096;
+// "BRKFEAT2" is the signed domain and format version. Header fields are LE
+// generation[8], ESP GUID[16], payload size[4], reserved zero[4], request
+// Unix time[8] and a NUL-padded actor ID[32]. The final 64 bytes are the
+// Ed25519 signature of the header plus exact payload.
+inline constexpr size_t kActorBytes = 32;
+inline constexpr size_t kHeaderBytes = 80, kSignatureBytes = 64, kPayloadMax = 4096;
 inline constexpr size_t kRecordMax = kHeaderBytes + kPayloadMax + kSignatureBytes;
 struct Record { const uint8_t* data; size_t size; };
 using Verify = bool (*)(void* context, const uint8_t* message, size_t size, const uint8_t* signature);
@@ -169,8 +173,9 @@ inline Error ParseRecord(Record record, const uint8_t esp[16], Verify verify, vo
     const auto* data = record.data;
     if (!data || !record.size) return Error::Missing;
     if (record.size < kHeaderBytes + kSignatureBytes || record.size > kRecordMax ||
-        !BrookUpdateEqual(data, reinterpret_cast<const uint8_t*>("BRKFEAT1"), 8) ||
-        !BrookUpdateGet64(data + 8) || BrookUpdateGet32(data + 36)) return Error::Format;
+        !BrookUpdateEqual(data, reinterpret_cast<const uint8_t*>("BRKFEAT2"), 8) ||
+        !BrookUpdateGet64(data + 8) || BrookUpdateGet32(data + 36) ||
+        !BrookUpdateGet64(data + 40)) return Error::Format;
     const size_t payload = BrookUpdateGet32(data + 32);
     if (payload != record.size - kHeaderBytes - kSignatureBytes) return Error::Format;
     if (!BrookUpdateEqual(data + 16, esp, 16)) return Error::Target;
@@ -179,6 +184,17 @@ inline Error ParseRecord(Record record, const uint8_t esp[16], Verify verify, vo
 
     Config parsed{};
     const auto* text = reinterpret_cast<const char*>(data);
+    const char* actor = text + 48;
+    size_t actorLength = 0;
+    while (actorLength < kActorBytes && actor[actorLength]) {
+        if (!ProgramChar(actor[actorLength])) return Error::Format;
+        ++actorLength;
+    }
+    if (!actorLength || actorLength == kActorBytes) return Error::Format;
+    for (size_t i = actorLength; i < kActorBytes; ++i)
+        if (actor[i]) return Error::Format;
+    parsed.actor = {actor, actorLength};
+    parsed.requestedAt = BrookUpdateGet64(data + 40);
     for (size_t start = kHeaderBytes; start < message;) {
         size_t equal = start;
         while (equal < message && text[equal] != '=' && text[equal] != '\n') ++equal;
