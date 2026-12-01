@@ -326,6 +326,18 @@ static gboolean close_requested(GtkWidget *widget,GdkEvent *event,gpointer unuse
     if(busy){close_after_operation=TRUE;cancel_operation(NULL,NULL);return TRUE;}
     return FALSE;
 }
+
+static gboolean apply_initial_size(GtkWidget *widget,GdkEvent *event,gpointer unused) {
+    (void)event;(void)unused;
+    GtkWindow *gallery=GTK_WINDOW(widget);
+    int width,height;
+    g_signal_handlers_disconnect_by_func(widget,apply_initial_size,NULL);
+    gtk_window_get_default_size(gallery,&width,&height);
+    /* Brook's Wayland initial configure can override the GTK default. */
+    gtk_window_resize(gallery,width,height);
+    return FALSE;
+}
+
 int main(int argc,char **argv) {
     if(argc==4&&!strcmp(argv[1],"--check-catalog")) {
         index_path=argv[2];manifest_path=argv[3];
@@ -387,6 +399,7 @@ int main(int argc,char **argv) {
         gdk_monitor_get_workarea(monitor,&workarea);
     gtk_window_set_default_size(GTK_WINDOW(window),CLAMP(workarea.width-96,640,1080),
                                CLAMP(workarea.height-104,440,710));
+    g_signal_connect(window,"map-event",G_CALLBACK(apply_initial_size),NULL);
     gtk_window_set_resizable(GTK_WINDOW(window),TRUE);
     gtk_widget_set_size_request(window,640,440);
     gtk_style_context_add_class(gtk_widget_get_style_context(window),"app-gallery");
