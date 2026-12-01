@@ -104,8 +104,142 @@ static int KlogCheck(pid_t spin)
     return 0;
 }
 
+static unsigned long TaskTicks(pid_t tid)
+{
+    char buf[512];
+    TaskFile(tid,"stat",buf,sizeof(buf));
+    char* end=strrchr(buf,')');
+    if(!end)FAIL("missing stat fields");
+    char* state=NULL;
+    char* field=strtok_r(end+1," ",&state);
+    unsigned long ticks=0;
+    for(int number=3;number<=15 && field;++number,field=strtok_r(NULL," ",&state)) {
+        if(number==14 || number==15)ticks+=strtoul(field,NULL,10);
+        if(number==15)return ticks;
+    }
+    FAIL("short stat for tid %d",tid);
+}
+
+static unsigned long long NowMs(void)
+{
+    struct timespec t;
+    if(clock_gettime(CLOCK_MONOTONIC,&t))FAIL("monotonic clock");
+    return (unsigned long long)t.tv_sec*1000+t.tv_nsec/1000000;
+}
+
+static unsigned CpuTotals(unsigned long totals[64])
+{
+    char buf[8192],*lines=NULL;
+    unsigned count=0;
+    if(ReadFile("/proc/stat",buf,sizeof(buf))<0)FAIL("read /proc/stat");
+    for(char* line=strtok_r(buf,"\n",&lines);line;line=strtok_r(NULL,"\n",&lines)) {
+        if(strncmp(line,"cpu",3) || line[3]<'0' || line[3]>'9')continue;
+        char* field;
+        unsigned long index=strtoul(line+3,&field,10);
+        if(index!=count || count==64)FAIL("unexpected CPU index %lu",index);
+        unsigned long sum=0;
+        for(unsigned i=0;i<8;++i) {
+            char* next;
+            sum+=strtoul(field,&next,10);
+            if(next==field)FAIL("short CPU line");
+            field=next;
+        }
+        totals[count++]=sum;
+    }
+    return count;
+}
+
+static void* CpuWakeResponder(void* arg)
+{
+    const int* pipes=arg;
+    char byte;
+    while(read(pipes[0],&byte,1)==1)
+        if(write(pipes[3],&byte,1)!=1)FAIL("write reply");
+    return NULL;
+}
+
+static int CheckCpuTotals(void)
+{
+    int pipes[4];
+    pthread_t responder;
+    if(pipe(pipes) || pipe(pipes+2) || pthread_create(&responder,NULL,CpuWakeResponder,pipes))
+        FAIL("start wake load");
+    unsigned long before[64], after[64];
+    unsigned cpus=CpuTotals(before), rounds=0;
+    if(cpus<2)FAIL("need SMP for wake load");
+    const unsigned long long start=NowMs();
+    do {
+        char byte='x';
+        if(write(pipes[1],&byte,1)!=1 || read(pipes[2],&byte,1)!=1)FAIL("wake round trip");
+        ++rounds;
+    } while(NowMs()-start<1200);
+    const unsigned long long elapsed=NowMs()-start;
+    if(CpuTotals(after)!=cpus)FAIL("CPU count changed");
+    close(pipes[1]);
+    if(pthread_join(responder,NULL))FAIL("join responder");
+    close(pipes[0]);close(pipes[2]);close(pipes[3]);
+
+    unsigned long lo=~0ul, hi=0;
+    for(unsigned cpu=0;cpu<cpus;++cpu) {
+        unsigned long delta=after[cpu]-before[cpu];
+        if(delta<lo)lo=delta;
+        if(delta>hi)hi=delta;
+    }
+    printf("THREAD_DIAG_ACCOUNT_CPUS rounds=%u cpus=%u wall_ms=%llu min_ticks=%lu max_ticks=%lu\n",
+           rounds,cpus,elapsed,lo,hi);
+    fflush(stdout);
+    return rounds<150 || hi*10>elapsed*115/100+20 || lo*10<elapsed*75/100;
+}
+
+static void* NewTaskTicks(void* result)
+{
+    *(unsigned long*)result=TaskTicks(Tid());
+    return NULL;
+}
+
+static int Accounting(void)
+{
+    g_mode="accounting";
+    int badCpu=CheckCpuTotals();
+    // Give this parent enough time to make inherited ticks distinguishable
+    // from the small amount of work completed by each new task.
+    volatile unsigned burn=0;
+    const unsigned long long start=NowMs();
+    do { for(unsigned i=0;i<100000;++i)burn+=i; } while(NowMs()-start<500);
+    const unsigned long parent=TaskTicks(Tid());
+    if(parent<20)FAIL("parent CPU time too small to check inheritance: %lu",parent);
+
+    pthread_t thread;
+    unsigned long threadTicks;
+    if(pthread_create(&thread,NULL,NewTaskTicks,&threadTicks) || pthread_join(thread,NULL))
+        FAIL("new accounting thread");
+    int result[2];
+    if(pipe(result))FAIL("new accounting pipe");
+    pid_t child=fork();
+    if(child<0)FAIL("fork accounting child");
+    if(child==0) {
+        close(result[0]);
+        unsigned long ticks=TaskTicks(Tid());
+        _exit(write(result[1],&ticks,sizeof(ticks))!=sizeof(ticks));
+    }
+    close(result[1]);
+    unsigned long forkTicks;
+    if(read(result[0],&forkTicks,sizeof(forkTicks))!=sizeof(forkTicks))FAIL("read fork accounting");
+    close(result[0]);
+    int status;
+    if(waitpid(child,&status,0)!=child || !WIFEXITED(status) || WEXITSTATUS(status))
+        FAIL("wait for fork accounting");
+    printf("THREAD_DIAG_ACCOUNT_TASKS parent_ticks=%lu thread_ticks=%lu fork_ticks=%lu\n",
+           parent,threadTicks,forkTicks);
+    if(badCpu || threadTicks>=10 || forkTicks>=10)
+        FAIL("biased CPU sample or inherited CPU time");
+    puts("THREAD_DIAG_OK accounting");
+    return 0;
+}
+
 int main(int argc, char** argv)
 {
+    if(argc>1 && !strcmp(argv[1],"accounting"))return Accounting();
     if (argc > 1 && !strcmp(argv[1], "child")) {
         // After exec the inherited comm is replaced by the image name.
         char buf[64];
