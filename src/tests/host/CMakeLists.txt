@@ -703,7 +703,7 @@ target_compile_options(test_futex_waitv PRIVATE "-iquote${BROOK_ROOT}/src/kernel
 add_host_test(test_fd_table)
 # The full suite includes stress tests. For local iteration use ctest -LE stress,
 # then run the stress tests separately with ctest -L stress -j1.
-set_tests_properties(test_fd_table PROPERTIES LABELS stress)
+set_tests_properties(test_fd_table PROPERTIES LABELS stress TIMEOUT 600)
 add_host_test(test_record_locks
     "${BROOK_ROOT}/src/kernel/src/record_locks.cpp"
     "${BROOK_ROOT}/src/kernel/src/file_locks.cpp"

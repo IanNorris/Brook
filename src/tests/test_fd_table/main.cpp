@@ -122,7 +122,6 @@ static FdEntry           g_fds[MAX_FDS];
 static SpinLock          g_lock;
 static std::atomic<int>  g_freed[MAX_FDS];   // per-token free count
 static std::atomic<bool> g_doubleFree{false};
-static std::atomic<int>  g_remaining{0};
 static std::atomic<uint64_t> g_totalClaims{0};
 static pthread_barrier_t g_claimStart, g_claimEnd;
 static std::atomic<bool> g_claimStop{false};
@@ -132,27 +131,25 @@ static void CloserWorker()
     for (;;) {
         pthread_barrier_wait(&g_claimStart);
         if (g_claimStop.load()) break;
-        while (g_remaining.load(std::memory_order_relaxed) > 0) {
-            for (uint32_t fd = 0; fd < MAX_FDS; ++fd) {
-                FdClaimResult c;
-                if (!FdTableClaim(g_fds, &g_lock, static_cast<int>(fd), &c))
-                    continue;
+        // No thread allocates during the race. One complete sweep per
+        // closer is enough to test ownership of every descriptor. A lost
+        // claim is reported at the barrier instead of extending the sweep.
+        for (uint32_t fd = 0; fd < MAX_FDS; ++fd) {
+            FdClaimResult c;
+            if (!FdTableClaim(g_fds, &g_lock, static_cast<int>(fd), &c))
+                continue;
 
-                g_totalClaims.fetch_add(1, std::memory_order_relaxed);
-                g_remaining.fetch_sub(1, std::memory_order_relaxed);
-
-                uint32_t tok = HandleToken(c.handle);
-                if (tok == 0 || tok > MAX_FDS) {
-                    g_doubleFree.store(true);  // corrupt handle == claim torn
-                    continue;
-                }
-                // Simulate the single-owner unref: each token must transition
-                // 0 -> 1 exactly once. A second increment means a double free.
-                int prev = g_freed[tok - 1].fetch_add(1, std::memory_order_acq_rel);
-                if (prev != 0)
-                    g_doubleFree.store(true);
+            g_totalClaims.fetch_add(1, std::memory_order_relaxed);
+            uint32_t tok = HandleToken(c.handle);
+            if (tok == 0 || tok > MAX_FDS) {
+                g_doubleFree.store(true);  // corrupt handle == claim torn
+                continue;
             }
-            std::this_thread::yield();
+            // Simulate the single-owner unref: each token must transition
+            // 0 -> 1 exactly once. A second increment means a double free.
+            int prev = g_freed[tok - 1].fetch_add(1, std::memory_order_acq_rel);
+            if (prev != 0)
+                g_doubleFree.store(true);
         }
         pthread_barrier_wait(&g_claimEnd);
     }
@@ -180,9 +177,8 @@ static void TestConcurrent()
         }
         for (uint32_t i = 0; i < MAX_FDS; ++i) {
             int fd = FdTableAlloc(g_fds, &g_lock, FdType::Vnode, TokenHandle(i + 1));
-            (void)fd;
+            CHECK(fd == static_cast<int>(i), "close stress: slot allocated in order");
         }
-        g_remaining.store(static_cast<int>(MAX_FDS), std::memory_order_relaxed);
         totalExpected += MAX_FDS;
 
         pthread_barrier_wait(&g_claimStart);
@@ -281,7 +277,8 @@ static FdEntry            pin_fds[MAX_FDS];
 static SpinLock           pin_lock;
 static std::atomic<int>   pin_alive[PIN_SLOTS];     // 1 = handle valid, 0 = freed
 static std::atomic<int>   pin_finalized[PIN_SLOTS]; // times finalized (must end == 1)
-static std::atomic<int>   pin_remaining{0};         // slots not yet finalized
+static constexpr uint32_t PIN_CLOSERS = 4;
+static std::atomic<uint32_t> pin_closers_done{0};
 static std::atomic<bool>  pin_uaf{false};           // pinned user saw freed handle
 static std::atomic<bool>  pin_doubleFree{false};
 
@@ -294,7 +291,6 @@ static void PinFinalize(uint32_t tok)
     if (wasAlive != 1) pin_doubleFree.store(true);
     if (pin_finalized[s].fetch_add(1, std::memory_order_acq_rel) != 0)
         pin_doubleFree.store(true);
-    pin_remaining.fetch_sub(1, std::memory_order_acq_rel);
 }
 
 static pthread_barrier_t g_pinStart, g_pinEnd;
@@ -307,7 +303,7 @@ static void PinUserWorker(uint32_t index)
         if (g_pinStop.load()) break;
         uint32_t seed = static_cast<uint32_t>(round * 131 + index + 1);
         uint32_t x = seed * 2654435761u + 1;
-        while (pin_remaining.load(std::memory_order_relaxed) > 0) {
+        while (pin_closers_done.load(std::memory_order_acquire) < PIN_CLOSERS) {
             x ^= x << 13; x ^= x >> 17; x ^= x << 5;
             int fd = static_cast<int>(x % PIN_SLOTS);
             FdEntry* e = FdTablePin(pin_fds, &pin_lock, fd);
@@ -340,16 +336,18 @@ static void PinCloserWorker(uint32_t index)
         pthread_barrier_wait(&g_pinStart);
         if (g_pinStop.load()) break;
         uint32_t seed = static_cast<uint32_t>(round * 977 + index + 1);
-        uint32_t x = seed * 40503u + 7;
-        while (pin_remaining.load(std::memory_order_relaxed) > 0) {
-            x ^= x << 13; x ^= x >> 17; x ^= x << 5;
-            int fd = static_cast<int>(x % PIN_SLOTS);
+        const uint32_t start = (seed * 40503u + 7) % PIN_SLOTS;
+        for (uint32_t slot = 0; slot < PIN_SLOTS; ++slot) {
+            int fd = static_cast<int>((start + slot) % PIN_SLOTS);
             FdClaimResult c;
             if (FdTableClose(pin_fds, &pin_lock, fd, &c) == FdCloseResult::ClaimedNow)
                 PinFinalize(HandleToken(c.handle));
             // Deferred: the last unpin finalizes. NotFound: already gone.
             std::this_thread::yield();
         }
+        // Readers finish their current unpin and converge at the barrier
+        // even when a broken close fails to finalize a descriptor.
+        pin_closers_done.fetch_add(1, std::memory_order_release);
         pthread_barrier_wait(&g_pinEnd);
     }
 }
@@ -357,20 +355,19 @@ static void PinCloserWorker(uint32_t index)
 static void TestPinConcurrent()
 {
     constexpr int      USERS   = 12;
-    constexpr int      CLOSERS = 4;
     // Preserve all race rounds and seeds while reusing the same competitors.
     constexpr uint64_t ROUNDS  = 800;
     // All competitors must exist before work begins. Without a rendezvous,
     // early users busy-spin until closers are created; on one CPU this also
     // delays the parent creating those closers and barely exercises races.
-    pthread_barrier_init(&g_pinStart, nullptr, USERS + CLOSERS + 1);
-    pthread_barrier_init(&g_pinEnd, nullptr, USERS + CLOSERS + 1);
+    pthread_barrier_init(&g_pinStart, nullptr, USERS + PIN_CLOSERS + 1);
+    pthread_barrier_init(&g_pinEnd, nullptr, USERS + PIN_CLOSERS + 1);
     g_pinStop.store(false);
     std::vector<std::thread> workers;
-    workers.reserve(USERS + CLOSERS);
+    workers.reserve(USERS + PIN_CLOSERS);
     for (int t = 0; t < USERS; ++t)
         workers.emplace_back(PinUserWorker, static_cast<uint32_t>(t));
-    for (int t = 0; t < CLOSERS; ++t)
+    for (uint32_t t = 0; t < PIN_CLOSERS; ++t)
         workers.emplace_back(PinCloserWorker, static_cast<uint32_t>(t));
 
     for (uint32_t i = 0; i < MAX_FDS; ++i) pin_fds[i].type = FdType::None;
@@ -384,7 +381,7 @@ static void TestPinConcurrent()
                                   TokenHandle(static_cast<uint32_t>(s) + 1));
             CHECK(fd == s, "pin stress: slot allocated in order");
         }
-        pin_remaining.store(PIN_SLOTS, std::memory_order_release);
+        pin_closers_done.store(0, std::memory_order_relaxed);
 
         pthread_barrier_wait(&g_pinStart);
         pthread_barrier_wait(&g_pinEnd);
@@ -404,8 +401,8 @@ static void TestPinConcurrent()
     CHECK(!pin_uaf.load(), "no pinned user ever saw a freed handle (no UAF)");
     CHECK(!pin_doubleFree.load(), "every handle finalized exactly once");
 
-    std::printf("fd_table pin stress: %d users + %d closers over %llu rounds x %d slots\n",
-                USERS, CLOSERS,
+    std::printf("fd_table pin stress: %d users + %u closers over %llu rounds x %d slots\n",
+                USERS, PIN_CLOSERS,
                 static_cast<unsigned long long>(ROUNDS), PIN_SLOTS);
 }
 
