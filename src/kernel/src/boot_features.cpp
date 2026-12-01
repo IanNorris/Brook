@@ -151,6 +151,27 @@ bool BootFeatureVerifyRemote(features::Record record, const uint8_t esp[16], fea
     return g_hasSigner && features::ParseRecord(record, esp, VerifySigner, g_signer, config) == features::Error::None;
 }
 
+int BootFeaturesReadHistory(uint64_t index, BootFeatureHistoryPage& page) {
+    using namespace features;
+    page = {};
+    if (!BootFeaturesStatus().hasEsp) return -19;
+    const int result = BootStickReadFeatureHistory(index, page.bytes, page.index, page.count);
+    if (result) return result;
+    page.entry = DecodeHistory({page.bytes, sizeof(page.bytes)});
+    if (!page.entry.outcome.revision) return -74;
+    const auto parse = [](Record record, Config& config) {
+        return ParseLocalRecord(record, g_esp, config) == Error::None ||
+            (g_hasSigner && ParseRecord(record, g_esp, VerifySigner, g_signer, config) == Error::None);
+    };
+    if (page.entry.beforeKnown) {
+        page.beforeAvailable = !page.entry.before.generation ||
+            (parse(page.entry.beforeRecord, page.before) && Same(Identify(page.before), page.entry.before));
+    }
+    page.proposedAvailable = parse(page.entry.proposedRecord, page.proposed) &&
+        Same(Identify(page.proposed), page.entry.outcome.trial.proposal);
+    return 0;
+}
+
 void BootFeatureApplied(const char* name) {
     if (!g_effective.generation) return;
     const auto index = features::Lookup({name, features::Length(name)});

@@ -28,6 +28,7 @@
 #include "../../shared/brook_boot_stick.h"
 #include "../../shared/update/payload.h"
 #include "../../shared/update/stick_set.h"
+#include "../../shared/update/feature_flag_history.h"
 #if defined(BROOK_BRIDGE_V3)
 #include "debug_bridge_v3.h"
 #endif
@@ -498,6 +499,44 @@ int BootStickReadRootFile(const char* name, char* buf, uint32_t cap, uint32_t* l
     }
     KMutexUnlock(&g_lock);
     return r;
+}
+
+int BootStickReadFeatureHistory(uint64_t slot, void* bytes, uint64_t& actual, uint64_t& count)
+{
+    using features::kHistoryBytes;
+    actual = 0;
+    count = 0;
+    KMutexLock(&g_lock);
+    int result = g_armed ? -16 : ArmLocked(BROOK_BOOT_STICK_RO);
+    if (!result) {
+        result = [&] {
+            auto* file = VfsOpen(BROOK_BOOT_STICK_MOUNT "/FEATHIST.BIN", VFS_O_STREAM);
+            if (!file) return -2;
+            VnodeStat stat{};
+            int read = VfsStat(file, &stat);
+            if (!read && stat.isDir) read = -5;
+            if (!read) {
+                count = stat.size / kHistoryBytes;
+                actual = slot == ~uint64_t{0} && count ? count - 1 : slot;
+                if (actual >= count) read = -2;
+                else {
+                    uint64_t offset = actual * kHistoryBytes;
+                    auto* out = static_cast<uint8_t*>(bytes);
+                    uint64_t copied = 0;
+                    while (copied < kHistoryBytes) {
+                        const int got = VfsRead(file, out + copied, kHistoryBytes - copied, &offset);
+                        if (got <= 0) { read = got ? got : -5; break; }
+                        copied += unsigned(got);
+                    }
+                }
+            }
+            VfsRelease(file);
+            return read;
+        }();
+        if (const int disarmed = DisarmLocked()) result = disarmed;
+    }
+    KMutexUnlock(&g_lock);
+    return result;
 }
 
 // Caller holds g_lock. There is no user-writable mount during the window.

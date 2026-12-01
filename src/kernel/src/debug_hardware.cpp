@@ -230,6 +230,76 @@ void FeatureStatusReply() {
     }
     r.text("]}\n"); r.send();
 }
+void FeatureText(Reply& r, features::Text value) {
+    if (!value.data) { r.text("null"); return; }
+    // Archived values are only presented after the normal record decoder
+    // validates their ASCII alphabet.
+    r.append('"');
+    for (BrookUpdateSize i = 0; i < value.size; ++i) r.append(value.data[i]);
+    r.append('"');
+}
+
+void FeatureHistoryReply(uint64_t index) {
+    using namespace features;
+    BootFeatureHistoryPage page;
+    const int result = BootFeaturesReadHistory(index, page);
+    Reply r;
+    r.text("{\"feature_history_api\":1,"); r.field("slots", page.count);
+    if (result == -2 && !page.count) {
+        r.text(",\"empty\":true}\n"); r.send(); return;
+    }
+    r.text(","); r.field("index", page.index);
+    if (result) {
+        r.text(","); r.field("errno", -result);
+        r.text("}\n"); r.send(); return;
+    }
+    const auto& journal = page.entry.outcome;
+    r.text(","); r.field("revision", journal.revision);
+    r.text(","); r.field("generation", journal.trial.proposal.generation);
+    r.text(",\"phase\":"); r.quoted(FeaturePhase(journal.trial.phase));
+    r.text(",\"before_generation\":");
+    if (page.entry.beforeKnown) r.number(page.entry.before.generation);
+    else r.text("null");
+    r.text(",\"before_available\":"); r.text(page.beforeAvailable ? "true" : "false");
+    r.text(",\"proposed_available\":"); r.text(page.proposedAvailable ? "true" : "false");
+    r.text(",\"origin\":");
+    if (page.proposedAvailable) r.quoted(FeatureOrigin(page.proposed.origin));
+    else r.text("null");
+    r.text(",\"actor\":"); FeatureText(r, page.proposedAvailable ? page.proposed.actor : Text{});
+    r.text(",\"requested_at\":");
+    if (page.proposedAvailable) r.number(page.proposed.requestedAt);
+    else r.text("null");
+    r.text(",\"changes\":[");
+    if (page.beforeAvailable && page.proposedAvailable) {
+        bool first = true;
+        for (BrookUpdateSize i = 0; i < kFlagCount; ++i) {
+            const auto before = page.before.saved[i], proposed = page.proposed.saved[i];
+            if ((before.data != nullptr) == (proposed.data != nullptr) && Matches(before, proposed)) continue;
+            if (!first) r.append(',');
+            first = false;
+            r.text("{\"name\":"); r.quoted(kFlags[i].name);
+            r.text(",\"before\":"); FeatureText(r, before);
+            r.text(",\"proposed\":"); FeatureText(r, proposed);
+            r.append('}');
+        }
+    }
+    r.text("]}\n"); r.send();
+}
+
+bool ParseFeatureHistoryIndex(const char* text, uint64_t& index) {
+    constexpr uint64_t newest = ~uint64_t{0};
+    if (!*text) { index = newest; return true; }
+    if (*text++ != ' ' || !*text) return false;
+    index = 0;
+    for (; *text; ++text) {
+        if (*text < '0' || *text > '9') return false;
+        const auto digit = uint64_t(*text - '0');
+        if (index > (newest - 1 - digit) / 10) return false;
+        index = index * 10 + digit;
+    }
+    return true;
+}
+
 #endif
 
 #if defined(BROOK_SSD_AUTO_RECOVERY) && !defined(BROOK_HOST_TEST)
@@ -1089,6 +1159,17 @@ bool DebugHardwareHandleCommand(const char* command,uint32_t length){
         r.text("}\n");r.send();return true;}
 #endif
 #if defined(BROOK_BRIDGE_V3) && !defined(BROOK_HOST_TEST)
+    constexpr char historyCommand[] = "bridge features history";
+    constexpr auto historyLength = sizeof(historyCommand) - 1;
+    if (!strncmp(command, historyCommand, historyLength) &&
+        (command[historyLength] == 0 || command[historyLength] == ' ')) {
+        uint64_t index = 0;
+        if (!DebugChannelReplyAuthenticated()) DebugChannelSend("{\"feature_error\":\"Authentication required\"}\n");
+        else if (!ParseFeatureHistoryIndex(command + historyLength, index))
+            DebugChannelSend("{\"feature_error\":\"Invalid history index\"}\n");
+        else FeatureHistoryReply(index);
+        return true;
+    }
     if (!strcmp(command, "bridge features list")) {
         if (DebugChannelReplyAuthenticated()) FeatureStatusReply();
         else DebugChannelSend("{\"feature_error\":\"Authentication required\"}\n");

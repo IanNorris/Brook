@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+import errno
 import hashlib
 import json
 from pathlib import Path
@@ -8,7 +9,7 @@ import unittest
 
 from nacl.signing import SigningKey
 
-from brook_features import COMMAND, HELPER, build_record, prepare_values, stage
+from brook_features import COMMAND, HELPER, HISTORY_COMMAND, build_record, prepare_values, read_history, stage
 from rtx_smoke_update import signing_key
 
 
@@ -61,6 +62,28 @@ class FeaturesTest(unittest.TestCase):
                         'ext2-writeback-mib', 'nv-drm-bar1-programs=one,two,', 'missing=off'):
             with self.subTest(invalid=invalid), self.assertRaises(ValueError):
                 prepare_values(status, 'set', [invalid])
+
+    def test_history_can_page_past_a_corrupt_slot(self):
+        class HistoryGuest(Guest):
+            def command(self, session, command):
+                index = 2 if command == HISTORY_COMMAND else int(command.rsplit(' ', 1)[1])
+                page = dict(feature_history_api=1, slots=3, index=index)
+                if index == 1:
+                    page['errno'] = errno.EBADMSG
+                else:
+                    page.update(generation=index + 1, phase='kept', actor='ian', changes=[])
+                return page
+
+        bridge = HistoryGuest(None)
+        latest = read_history(bridge, 'id', limit=2)
+        self.assertEqual(latest, {'entries': [
+            {'index': 2, 'generation': 3, 'phase': 'kept', 'actor': 'ian', 'changes': []},
+            {'index': 1, 'errno': errno.EBADMSG}], 'next_before': 1})
+        older = read_history(bridge, 'id', before=latest['next_before'])
+        self.assertEqual(older, {'entries': [
+            {'index': 0, 'generation': 1, 'phase': 'kept', 'actor': 'ian', 'changes': []}], 'next_before': None})
+        with self.assertRaises(ValueError):
+            read_history(bridge, 'id', limit=101)
 
     def test_record_is_bound_to_the_esp_and_complete(self):
         key = SigningKey(bytes(32))

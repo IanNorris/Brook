@@ -68,6 +68,15 @@ The next staging attempt can repair a torn final entry while preserving the
 earlier entries. A revision already archived can be staged past without
 duplicating its history.
 
+Use `scripts/brook_features.py --session SESSION history --limit 20` to
+read archived generations newest first. `--before` takes the previous
+response's `next_before` cursor. The authenticated bridge reads one
+complete entry per request. A corrupt entry is reported at its index so
+the caller can continue to older entries. An unavailable before or
+proposed record is distinct from an image-default value. Signed records
+are revalidated before their actor, timestamp and changes are reported.
+The current trial remains available through `features list`.
+
 **Landing order.** Start from main with the shared registry and checked
 decoder. Then add boot handoff, signed storage and safe boot, and migrate the
 boot consumers before adding runtime setters. Finish with the authenticated

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Inspect and stage feature flags through an existing authenticated Brook session."""
 import argparse
+import errno
 import hashlib
 import json
 from pathlib import Path
@@ -13,6 +14,7 @@ from hardware import Hardware
 
 
 COMMAND = 'bridge features list'
+HISTORY_COMMAND = 'bridge features history'
 HELPER = '/boot/HWRTXUP.ELF'
 MAX_PAYLOAD = 4096
 NAME = re.compile(r'[a-z][a-z0-9-]*\Z')
@@ -27,6 +29,32 @@ def read_status(bridge, session):
     if status.get('feature_api') != 1:
         raise RuntimeError(status.get('feature_error', 'Guest does not provide feature status'))
     return status
+
+
+def read_history(bridge, session, limit=20, before=None):
+    if bridge.load_session(session).get('auth_mode') != 'v3':
+        raise ValueError('Features require an authenticated v3 session')
+    if not 1 <= limit <= 100 or (before is not None and not 0 <= before < (1 << 64) - 1):
+        raise ValueError('History limit must be 1–100 and the cursor must be a valid archive index')
+    entries = []
+    index = None if before is None else before - 1
+    while len(entries) < limit and (index is None or index >= 0):
+        command = HISTORY_COMMAND if index is None else f'{HISTORY_COMMAND} {index}'
+        page = bridge.command(session, command)
+        if page.get('feature_history_api') != 1:
+            raise RuntimeError(page.get('feature_error', 'Guest does not provide feature history'))
+        if page.get('empty') is True:
+            index = -1
+            break
+        error = page.get('errno')
+        if error is not None and error != errno.EBADMSG:
+            raise OSError(error, 'Could not read the feature archive')
+        actual = page.get('index')
+        if not isinstance(actual, int) or not 0 <= actual < page.get('slots', 0) or (index is not None and actual != index):
+            raise RuntimeError('Guest returned an invalid history cursor')
+        entries.append({name: value for name, value in page.items() if name not in ('feature_history_api', 'slots')})
+        index = actual - 1
+    return {'entries': entries, 'next_before': index + 1 if index is not None and index >= 0 else None}
 
 
 def valid_value(flag, value):
@@ -133,6 +161,9 @@ def main():
     parser.add_argument('--session', required=True, help='Existing v3 hardware bridge session ID')
     commands = parser.add_subparsers(dest='action', required=True)
     commands.add_parser('list', help='Read the currently selected settings and trial state')
+    history = commands.add_parser('history', help='Read archived feature trials, newest first')
+    history.add_argument('--limit', type=int, default=20)
+    history.add_argument('--before', type=int, help='Continue from the previous response’s next_before cursor')
     for action in ('set', 'reset'):
         command = commands.add_parser(action, help=f'Stage a signed {action} for the next boot')
         command.add_argument('edits', nargs='+' if action == 'set' else '*', metavar='NAME=VALUE' if action == 'set' else 'NAME')
@@ -142,8 +173,12 @@ def main():
     args = parser.parse_args()
     bridge = Hardware()
     try:
-        result = (read_status(bridge, args.session) if args.action == 'list' else
-                  stage(bridge, args.session, args.action, args.edits, args.update_key, args.actor, args.output))
+        if args.action == 'list':
+            result = read_status(bridge, args.session)
+        elif args.action == 'history':
+            result = read_history(bridge, args.session, args.limit, args.before)
+        else:
+            result = stage(bridge, args.session, args.action, args.edits, args.update_key, args.actor, args.output)
     except (RuntimeError, ValueError, OSError) as error:
         parser.exit(1, f'{error}\n')
     print(json.dumps(result, indent=2))
