@@ -67,6 +67,38 @@ static long scene_ctl(int fd,unsigned op,const void *arg,size_t size) {
 static void scene_owner_unref(struct brook_scene_owner *owner) {
     if (owner && !--owner->refs) { close(owner->fd);free(owner); }
 }
+/* Snapshot pixel storage. Every commit of a CPU buffer allocates a copy and the previous
+ * commit's copy is freed. For a 4K window that is 33 MB, above malloc's mmap threshold, so
+ * each commit mapped fresh pages (8,100 page faults and as many zeroed pages) and unmapped the
+ * old ones (a TLB shootdown on every CPU). Blocks of 1 MiB or more are kept here and handed
+ * back for a request of exactly the same size, so a steadily committing window reuses the
+ * same resident memory. At most four blocks are held; the oldest is released first. */
+#define PIXEL_POOL_MIN_BYTES ((size_t)1<<20)
+enum { PIXEL_POOL_SLOTS=4 };
+static struct { uint32_t *pixels;size_t bytes; } g_pixel_pool[PIXEL_POOL_SLOTS];
+static unsigned g_pixel_pool_next;
+static unsigned long long g_pixel_pool_hits,g_pixel_pool_misses;
+static uint32_t *pixel_alloc(size_t bytes) {
+    if (bytes>=PIXEL_POOL_MIN_BYTES) {
+        for (unsigned i=0;i<PIXEL_POOL_SLOTS;++i) if (g_pixel_pool[i].pixels && g_pixel_pool[i].bytes==bytes) {
+            uint32_t *pixels=g_pixel_pool[i].pixels;g_pixel_pool[i].pixels=NULL;g_pixel_pool[i].bytes=0;
+            ++g_pixel_pool_hits;return pixels;
+        }
+        ++g_pixel_pool_misses;
+    }
+    return malloc(bytes);
+}
+static void pixel_free(uint32_t *pixels,size_t bytes) {
+    if (!pixels) return;
+    if (bytes<PIXEL_POOL_MIN_BYTES) { free(pixels);return; }
+    unsigned slot=PIXEL_POOL_SLOTS;
+    for (unsigned i=0;i<PIXEL_POOL_SLOTS;++i) if (!g_pixel_pool[i].pixels) { slot=i;break; }
+    if (slot==PIXEL_POOL_SLOTS) {
+        slot=g_pixel_pool_next;g_pixel_pool_next=(g_pixel_pool_next+1)%PIXEL_POOL_SLOTS;
+        free(g_pixel_pool[slot].pixels);
+    }
+    g_pixel_pool[slot].pixels=pixels;g_pixel_pool[slot].bytes=bytes;
+}
 static void image_ref(void *value) { if (value) ++((struct brook_image *)value)->refs; }
 static void image_unref(void *value) {
     struct brook_image *image=value;
@@ -80,13 +112,13 @@ static void image_unref(void *value) {
         buffer_drop(image->source);
     }
     image_gem_free(image);
-    free(image->pixels);free(image);
+    pixel_free(image->pixels,(size_t)image->width*image->height*4);free(image);
 }
 static struct brook_image *image_snapshot(const uint8_t *src,int w,int h,int stride,uint32_t format) {
     if (!src || w<=0 || h<=0 || w>16384 || h>16384 || stride<0 ||
         (uint64_t)stride<(uint64_t)w*4 || (format!=WL_SHM_FORMAT_ARGB8888 && format!=WL_SHM_FORMAT_XRGB8888)) return NULL;
     struct brook_image *image=calloc(1,sizeof(*image));if (!image) return NULL;
-    image->pixels=malloc((size_t)w*h*4);
+    image->pixels=pixel_alloc((size_t)w*h*4);
     if (!image->pixels) { free(image);return NULL; }
     image->refs=1;image->width=w;image->height=h;image->format=format==WL_SHM_FORMAT_ARGB8888?1:2;image->opaque=image->format==2;
     for (int y=0;y<h;++y) {
@@ -175,9 +207,11 @@ static void surface_unmap(struct brook_surface *s) {
     if (s->role==4) xwayland_native_unmapped(s);
     if (s->wm_id && (s->xdg_toplevel || s->xdg_popup)) {
         s->xdg_initial_commit_done=0;s->xdg_acked=0;
+        if (s->xdg_toplevel) toplevel_forget_parent(s);
     }
     memset(&s->size_hints,0,sizeof(s->size_hints));memset(&s->pending_size_hints,0,sizeof(s->pending_size_hints));s->size_hints_pending=0;
     s->toplevel_maximized=s->toplevel_resizing=s->toplevel_fullscreen=0;s->configure_width=s->configure_height=0;s->configure_size_pending=s->configure_size_acked=0;s->configure_size_serial=0;
+    s->restore_width=s->restore_height=0;s->managed_physical_w=s->managed_physical_h=0;
     scene_owner_unref(s->scene);s->scene=NULL;s->scene_disabled=0;
     if (s->wm_id) wm_destroy_window(s->wm_id);   /* the kernel detaches its nv layer */
     nv_layer_forget(s);
@@ -194,6 +228,7 @@ static int surface_window(struct brook_surface *s,struct brook_view *view) {
     if (!(s->xdg_toplevel || s->xdg_popup || xwayland)) return 1;
     if (!xwayland && !s->xdg_acked) return 1;
     const uint32_t scale=surface_output_scale(s);
+    s->rendered_scale=scale;
     const uint32_t max_logical=physical_to_logical(16384,scale);
     if (view->geometry.w>max_logical || view->geometry.h>max_logical) return 0;
     const uint32_t width=logical_to_physical(view->geometry.w,scale);
@@ -217,6 +252,7 @@ static int surface_window(struct brook_surface *s,struct brook_view *view) {
             s->wm_id=0;
             return 0;
         }
+        if (s->xdg_toplevel) toplevel_center_on_parent(s, width, height);
     } else if (s->vfb_w!=width || s->vfb_h!=height) {
         if (wm_resize_vfb(s->wm_id,width,height,&out) || !out.vfb_user) return 0;
     } else return 1;
@@ -314,20 +350,34 @@ __attribute__((unused)) static uint32_t pixel_straight(uint32_t px) {
 }
 /* 2 means the OS invalidated an earlier tagged snapshot, 1 means this
  * provider is using an older kernel/no tagged channel, 0 means retry later. */
+/* A renderer capture may be copying this VFB. Give it up to this long to
+ * finish before rewriting the pixels; after that the write is forced and the
+ * kernel fails that capture instead of handing out a mixed frame. */
+#define BROOK_SOURCE_WRITE_WAIT_US 30000u
+#define BROOK_SOURCE_WRITE_POLL_US 250u
 static int surface_begin_source_write(struct brook_surface *root,uint64_t *incarnation){
     if(incarnation)*incarnation=0;
 #ifdef BROOK_WAYLAND_SOURCE_COMMIT_TAG
     const char *channel=getenv("BROOK_WAYLAND_GPU_SOCKET");
-    if(channel && *channel){
-        BrookWindowState state={0};
-        if(syscall(BROOK_SYS_WM_WINDOW_STATE,(long)root->wm_id,0L,(long)&state,(long)sizeof(state),0L,0L))return 0;
+    const int tagged=channel && *channel;
+    BrookWindowState state={0};
+    /* An untagged publication needs only the capture exclusion, not the identity proof. */
+    if(tagged && syscall(BROOK_SYS_WM_WINDOW_STATE,(long)root->wm_id,0L,(long)&state,(long)sizeof(state),0L,0L))return 0;
+    for(unsigned waited=0;;waited+=BROOK_SOURCE_WRITE_POLL_US){
+        const long force=waited>=BROOK_SOURCE_WRITE_WAIT_US?BROOK_WM_SOURCE_WRITE_FORCE:0;
         errno=0;
-        if(!syscall(BROOK_SYS_WM_BEGIN_SOURCE_WRITE,(long)root->wm_id,(long)state.incarnation,0L,0L,0L,0L)){
+        if(!syscall(BROOK_SYS_WM_BEGIN_SOURCE_WRITE,(long)root->wm_id,(long)state.incarnation,
+                    force|(tagged?0:BROOK_WM_SOURCE_WRITE_CURRENT),0L,0L,0L)){
+            if(waited)++g_source_write_waits;
+            if(force)++g_source_write_forced;
+            if(!tagged)return 1;
             if(incarnation)*incarnation=state.incarnation;
             return 2;
         }
-        if(errno!=ENOSYS)return 0;
+        if(errno!=EAGAIN || force)break;
+        usleep(BROOK_SOURCE_WRITE_POLL_US);
     }
+    if(tagged && errno!=ENOSYS)return 0;
 #else
     (void)root;
 #endif
@@ -501,10 +551,11 @@ static int surface_render(struct brook_surface *root) {
         struct brook_geometry physical=*g;
         physical.w=logical_to_physical(d->x+g->w,scale)-dx;
         physical.h=logical_to_physical(d->y+g->h,scale)-dy;
-        /* Bit-exact with pixel_over over brook_geometry_pixel samples; see
-         * surface-blit.h. The first layer lands on the cleared composite. */
+        /* Fractional outputs may get an integer-scale fallback buffer.
+         * Filter the shrink; exact-size buffers keep their native pixels. */
         unsigned flags=(image->opaque?BROOK_BLIT_OPAQUE:view->opaque?BROOK_BLIT_FORCE_ALPHA:0)|
-            (i==0?BROOK_BLIT_DST_CLEAR:0);
+            (i==0?BROOK_BLIT_DST_CLEAR:0)|
+            (scale % BROOK_WL_SCALE_ONE ? BROOK_BLIT_FILTER_SHRINK : 0);
         if (!brook_blit_draw(root->composite,root->vfb_w,root->vfb_h,&physical,image->pixels,
                              image->width,image->height,dx,dy,flags)) return 0;
     }

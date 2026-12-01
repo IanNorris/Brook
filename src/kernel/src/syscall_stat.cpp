@@ -210,7 +210,7 @@ static bool BusyboxStatFallback(const char* path, VnodeStat* vs)
 // (/dev/dri[/renderD128], /sys/dev/char/226:128/device/...). Returns true if
 // `path` is a DRM-shim entry (and fills *st), false otherwise. Gated on a 3D
 // driver being present so we never advertise an unusable node.
-static bool DrmStatFill(const char* path, LinuxStat* st)
+static bool DrmStatFill(const char* path, LinuxStat* st, bool follow = true)
 {
 #if defined(BROOK_AHCI_WRITE_TEST_HOOKS) || defined(BROOK_SSD_INSTALLER)
     uint32_t partition=0;
@@ -243,27 +243,16 @@ static bool DrmStatFill(const char* path, LinuxStat* st)
         st->st_blksize = 4096;
         return true;
     }
-    const bool virt=brook::GpuAppGet()!=nullptr,intel=brook::BdwIntelUserNodeEnabled(),nv=brook::NvDrmNodeEnabled();
-    if(!virt && !intel && !nv)return false;
-    if (nv && StrEq(path,"/dev/dri/renderD130"))
+    if (unsigned minor = DrmRenderMinor(path))
     {
         memset(st, 0, sizeof(*st));
         st->st_mode = 0020666; // S_IFCHR | rw-rw-rw-
-        st->st_rdev = DRM_RENDER_RDEV+2;
+        st->st_rdev = DRM_RENDER_RDEV + minor - 128;
         st->st_nlink = 1;
         st->st_blksize = 4096;
         return true;
     }
-    if ((virt && StrEq(path, "/dev/dri/renderD128")) || (intel && StrEq(path,"/dev/dri/renderD129")))
-    {
-        memset(st, 0, sizeof(*st));
-        st->st_mode = 0020666; // S_IFCHR | rw-rw-rw-
-        st->st_rdev = intel && StrEq(path,"/dev/dri/renderD129")?DRM_RENDER_RDEV+1:DRM_RENDER_RDEV;
-        st->st_nlink = 1;
-        st->st_blksize = 4096;
-        return true;
-    }
-    if (StrEq(path, "/dev/dri") || (virt && DrmSysIsDir(path)) || (intel && IntelDrmSysIsDir(path)) || brook::NvDrmSysIsDir(path))
+    if (StrEq(path, "/dev/dri") && DrmFirstRenderMinor())
     {
         memset(st, 0, sizeof(*st));
         st->st_mode = 0040755; // S_IFDIR | rwxr-xr-x
@@ -271,21 +260,22 @@ static bool DrmStatFill(const char* path, LinuxStat* st)
         st->st_blksize = 4096;
         return true;
     }
-    const char* drmAttr = virt?DrmSysAttrContent(path):nullptr;
-    if(!drmAttr && intel)drmAttr=IntelDrmSysAttrContent(path);
-    if(!drmAttr)drmAttr=brook::NvDrmSysAttrContent(path);
-    if (drmAttr)
-    {
-        uint64_t len = 0; while (drmAttr[len]) ++len;
-        memset(st, 0, sizeof(*st));
-        st->st_mode = 0100444; // S_IFREG | r--r--r--
-        st->st_nlink = 1;
-        st->st_size = static_cast<int64_t>(len);
-        st->st_blksize = 4096;
+    const auto entry = DrmDiscoveryLookup(path);
+    if (entry.kind == DrmSysKind::Missing) return false;
+    memset(st, 0, sizeof(*st));
+    st->st_nlink = 1;
+    st->st_blksize = 4096;
+    if (entry.kind == DrmSysKind::Attribute) {
+        st->st_mode = 0100444;
+        st->st_size = static_cast<int64_t>(strlen(entry.text));
         st->st_blocks = 1;
-        return true;
+    } else if (entry.kind == DrmSysKind::Link && !follow) {
+        st->st_mode = 0120777;
+        st->st_size = static_cast<int64_t>(strlen(entry.text));
+    } else {
+        st->st_mode = 0040755;
     }
-    return false;
+    return true;
 }
 static bool DrmAccessResult(const char* path,uint8_t mode,bool realIds,int64_t* result)
 {
@@ -363,9 +353,7 @@ static int64_t LstatPathFill(const char* path, LinuxStat* st, int dirfd)
     char resolved[512];bool hasSyntheticName=!at.SyntheticName(path,resolved,sizeof(resolved));
     const char* lookup=hasSyntheticName?resolved:"";
 
-    // GL shim (M0): the synthetic DRM entries are not symlinks, so lstat
-    // returns the same as stat (lets glibc realpath() resolve the device dir).
-    if (DrmStatFill(lookup, st))
+    if (DrmStatFill(lookup, st, false))
         return 0;
 
     VnodeStat vs{};
@@ -424,7 +412,7 @@ int64_t sys_lstat(uint64_t pathAddr, uint64_t statAddr, uint64_t,
     return do_lstat_internal(pathBuf, statAddr);
 }
 
-static int64_t FstatKernel(uint64_t fd,LinuxStat* st)
+static int64_t FstatKernel(uint64_t fd,LinuxStat* st,uint64_t* mountId=nullptr)
 {
 
     Process* proc = ProcessCurrent();
@@ -463,6 +451,7 @@ static int64_t FstatKernel(uint64_t fd,LinuxStat* st)
         VnodeStat vs{};
         if (VfsStat(vn, &vs) < 0) return -EBADF;
         FillStat(st, vs, vn);
+        if (mountId) *mountId = VfsVnodeMountId(vn);
         return 0;
     }
 
@@ -570,7 +559,8 @@ static int64_t FstatKernel(uint64_t fd,LinuxStat* st)
         return 0;
     }
 
-    if (fde->type == FdType::EventFd || fde->type==FdType::SyncFile || fde->type==FdType::SignalFd) {
+    if (fde->type == FdType::EventFd || fde->type==FdType::SyncFile || fde->type==FdType::SignalFd ||
+        fde->type==FdType::Inotify) {
         auto* raw = reinterpret_cast<uint8_t*>(st);
         memset(raw, 0, sizeof(LinuxStat));
         st->st_mode = 0100666; // S_IFREG | rw-rw-rw-
@@ -622,13 +612,14 @@ int64_t sys_fstat(uint64_t fd,uint64_t statAddr,uint64_t,uint64_t,uint64_t,uint6
     return CopyToUser(statAddr,&value,sizeof(value))?0:-EFAULT;
 }
 
-static int FillCurrentDirectoryStat(LinuxStat* result)
+static int FillCurrentDirectoryStat(LinuxStat* result,uint64_t* mountId=nullptr)
 {
     FsSnapshot fs{};
     int error = ProcessFsSnapshot(ProcessCurrent(), &fs);
     if (error) return error;
     VnodeStat metadata{};
     error = VfsPathStat(fs.cwd, &metadata);
+    if (mountId) *mountId = VfsPathMountId(fs.cwd);
     FsSnapshotRelease(&fs);
     if (error) return error;
     FillStat(result, metadata);
@@ -724,7 +715,14 @@ int64_t sys_statx(uint64_t dirfd, uint64_t pathAddr, uint64_t flags,
     // Filled in kernel memory; copyOut writes the user buffer once.
     linux_statx staged{};
     auto* stx = &staged;
-    auto copyOut = [&]() -> int64_t { return CopyToUser(bufAddr, &staged, sizeof(staged)) ? 0 : -EFAULT; };
+    uint64_t mountId = 0;
+    auto copyOut = [&]() -> int64_t {
+        if (mountId) {
+            stx->stx_mask |= 0x1000; // STATX_MNT_ID
+            stx->stx_mnt_id = mountId;
+        }
+        return CopyToUser(bufAddr, &staged, sizeof(staged)) ? 0 : -EFAULT;
+    };
 
     auto fillStatxFromLinuxStat = [&](const LinuxStat& st) {
         auto* raw = reinterpret_cast<uint8_t*>(stx);
@@ -755,8 +753,8 @@ int64_t sys_statx(uint64_t dirfd, uint64_t pathAddr, uint64_t flags,
         if (!(flags & AT_EMPTY_PATH)) return -ENOENT;
         LinuxStat st;
         int64_t ret = static_cast<int>(dirfd) == -100
-            ? FillCurrentDirectoryStat(&st)
-            : FstatKernel(dirfd,&st);
+            ? FillCurrentDirectoryStat(&st, &mountId)
+            : FstatKernel(dirfd, &st, &mountId);
         if (ret < 0) return ret;
         fillStatxFromLinuxStat(st);
         return copyOut();
@@ -768,9 +766,9 @@ int64_t sys_statx(uint64_t dirfd, uint64_t pathAddr, uint64_t flags,
     char resolved[512];
     if(!at.SyntheticName(path,resolved,sizeof(resolved))) {
         LinuxStat dst;
-        if(DrmStatFill(resolved,&dst)) {fillStatxFromLinuxStat(dst);return copyOut();}
+        if(DrmStatFill(resolved, &dst, !(flags & 0x100))) {fillStatxFromLinuxStat(dst);return copyOut();}
     }
-    int ret=VfsStatAt(at.fs.root,at.start(),path,&st,!(flags&0x100));
+    int ret=VfsStatAtWithMountId(at.fs.root, at.start(), path, &st, !(flags & 0x100), &mountId);
     if(ret)return ret==-1?-ENOENT:ret;
 
     // Use the same filesystem metadata as stat/fstatat. Inventing mode0644

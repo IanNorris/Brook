@@ -46,7 +46,7 @@ static void KickIdleCpu(){++kicks;}
 static uint64_t ApicTickCount(){return 1;}
 static struct {bool Watching(uint16_t,uint64_t){return false;}void Deadline(uint16_t,uint64_t,uint64_t,uint64_t){}} g_readyLatency;
 #include "../../kernel/src/scheduler_unblock.inc"
-struct SignalInfo{};
+struct SignalInfo{int32_t si_code=0;};
 struct KernelSigaction{uint64_t handler=0;};
 static KernelSigaction action;
 static KernelSigaction ReadSignalAction(uint16_t,int){return action;}
@@ -55,6 +55,9 @@ static void DbgPrintf(const char*,...){}
 static constexpr int SIGKILL=9,SIGSTOP=19;
 static unsigned fatalSignals = 0;
 static void SchedulerRequestFatalSignal(Process*,int){++fatalSignals;}
+static unsigned abortLogs=0;
+static int32_t abortCode=0;
+static void QueueDefaultAbortLog(Process*,int32_t code){++abortLogs;abortCode=code;}
 static bool ProcessPidIsNamespaceInit(const Process* proc) { return proc->pidNamespaceInit; }
 static const PidNamespace* ProcessPidView(const Process* proc) { return proc->view; }
 static bool PidNamespaceContains(const PidNamespace* ancestor, const PidNamespace* view) {
@@ -69,6 +72,19 @@ static void SchedulerStop(Process* p,int){p->state=ProcessState::Stopped;}
 static unsigned failures=0;
 #define CHECK(x) do{if(!(x)){std::fprintf(stderr,"signal wait line %d: %s\n",__LINE__,#x);++failures;}}while(0)
 int main(){using namespace brook;
+    {
+        Process p;
+        const SignalInfo abort{-6};
+        CHECK(ProcessSendSignal(&p,6,&abort)==0 && abortLogs==1 && abortCode==-6);
+        p.sigMask=1ULL<<5;
+        CHECK(ProcessSendSignal(&p,6,&abort)==0 && abortLogs==1 && (p.sigPending&p.sigMask));
+        p.sigMask=0;
+        action.handler=42;
+        CHECK(ProcessSendSignal(&p,6,&abort)==0 && abortLogs==1);
+        action={};
+        fatalSignals=0;
+        queued=0;
+    }
     for(uint64_t n:{7,35,230,23,270,271,232,281,34,128,130})CHECK(!SignalSyscallMayRestart(n,0,0));
     for(uint64_t n:{0,1,2,16,17,18,19,20,61})CHECK(SignalSyscallMayRestart(n,0,0));
     for(uint64_t op:{0,128,9,137,393}){CHECK(SignalSyscallMayRestart(202,op,0));CHECK(!SignalSyscallMayRestart(202,op,0x1234));}
@@ -99,6 +115,29 @@ int main(){using namespace brook;
     CHECK(run(1,0,false,true,ProcessState::Stopped)==1);
     CHECK(stateAtYield==ProcessState::Stopped && removes==0 && voluntary==0);
     timerPending=1;CHECK(run(0,0,false,true)==0);timerPending=0;
+    // Killable waits (socket receives, tty input, vfork, wait4): a pending
+    // ordinary signal does not refuse admission (the caller checks signals
+    // itself); group termination does, and the wait is registered so
+    // SchedulerMarkTerminated resumes it while blocked.
+    auto killable=[&](uint64_t pending,bool terminal){
+        Process p;p.sigPending=pending;p.terminalPending=terminal;g_perCpu[0].currentProcess=&p;
+        removes=voluntary=yields=0;irq=true;bool registered=false;
+        hook=[&](Process* q){registered=q->depth==1;};
+        SchedulerBlockKillable(&p);hook={};
+        CHECK(irq && !p.interruptibleWait && !p.depth && registered);return yields;
+    };
+    CHECK(killable(0,false)==1);
+    CHECK(killable(1,false)==1);
+    CHECK(killable(0,true)==0);
+    CHECK(killable(1,true)==0);
+    {
+        // Registration is visible to the terminator while blocked.
+        Process p;g_perCpu[0].currentProcess=&p;bool seen=false;irq=true;
+        afterReadyRelease=[&]{seen=p.interruptibleWait && p.state==ProcessState::Blocked;};
+        hook=[&](Process*){};
+        SchedulerBlockKillable(&p);hook={};afterReadyRelease={};
+        CHECK(seen && !p.interruptibleWait);
+    }
     // Deterministic actual-body interleaving: last unlocked signal check found
     // none, signal publishes before block admission, unrelated code clears wake.
     hook=[](Process* p){__atomic_fetch_or(&p->sigPending,uint64_t(1),__ATOMIC_RELEASE);p->pendingWakeup=0;};

@@ -1,3 +1,4 @@
+#include "../../kernel/src/nv_bar1_pool.h"
 // M5.1: the nouveau uAPI core (nv_drm_core.h) driven through the sequence Mesa NVK 26.0.6 runs
 // when it creates a physical device (winsys/nouveau_device.c, nouveau_context.c,
 // vulkan/runtime/vk_drm_syncobj.c), with user pointers as host addresses.
@@ -6,12 +7,18 @@
 #include <cstring>
 #include "nv_drm_core.h"
 #include "nv_vram_heap.h"
+#include "nv_gsp/nv_vm_pages.h"
 #include <vector>
 #include <new>
 #include <map>
 
 #include <cstdlib>
 #include <thread>
+#include <atomic>
+#include <mutex>
+#include <array>
+#include <chrono>
+#include <memory>
 
 // Host stubs for the kernel heap and mutex (as test_intel_bdw_buffer).
 extern "C" void* kmalloc(uint64_t n) { return std::malloc(n); }
@@ -82,41 +89,63 @@ static void TestVramHeap() {
 // ---- M5.2 against a fake backend that records PTEs --------------------------------------
 struct Pte { Aper aper; uint64_t pa; uint8_t kind; bool sparse; };
 struct Fake {
-    VramHeap vram;
+    VramHeap vram, visible;
     std::map<uint64_t, uint64_t> sys;   // cookie -> bytes
     uint64_t next_cookie = 0x1000;
     std::map<uint32_t, std::map<uint64_t, Pte>> vas;   // vas -> page va -> pte
     uint32_t next_vas = 1, flushes = 0, destroyed = 0;
+    uint64_t vram_at_flush = 0, vram_at_destroy = 0;
+    bool fail_flush = false, fail_map_prefix = false, fail_destroy = false;
     struct Chan { uint32_t vas, engine; std::vector<std::pair<uint32_t, std::vector<uint64_t>>> subs; uint32_t completed = 0; bool error = false; bool full = false; };
     std::map<uint32_t, Chan> chans; uint32_t next_chan = 100, chans_destroyed = 0;
-    uint64_t vram_used() const { return vram.Used(); }
+    uint64_t vram_used() const { return vram.Used() + visible.Used(); }
 };
 static Fake g_fake;
 static const Backend kFakeBe{&g_fake,
     [](void* c, uint64_t bytes, uint64_t align, uint64_t* pa) { return static_cast<Fake*>(c)->vram.Alloc(bytes, align, pa); },
-    [](void* c, uint64_t pa, uint64_t bytes) { assert(static_cast<Fake*>(c)->vram.Release(pa, bytes)); },
+    [](void* c, uint64_t pa, uint64_t bytes) {
+        auto* f = static_cast<Fake*>(c);
+        auto& heap = brook::nvbar1::Contains(pa) ? f->visible : f->vram;
+        assert(heap.Release(pa, bytes));
+    },
     [](void* c, uint64_t bytes, uint64_t* cookie) { auto* f = static_cast<Fake*>(c); *cookie = f->next_cookie; f->next_cookie += 0x1000; f->sys[*cookie] = bytes; return true; },
     [](void* c, uint64_t cookie) { assert(static_cast<Fake*>(c)->sys.erase(cookie) == 1); },
     [](void* c, uint64_t, uint64_t, uint32_t* v) { auto* f = static_cast<Fake*>(c); *v = f->next_vas++; f->vas[*v]; return true; },
-    [](void* c, uint32_t v) { auto* f = static_cast<Fake*>(c); f->vas.erase(v); ++f->destroyed; },
+    [](void* c, uint32_t v) {
+        auto* f = static_cast<Fake*>(c);
+        f->vram_at_destroy = f->vram_used();
+        if (f->fail_destroy) return false;
+        f->vas.erase(v); ++f->destroyed; return true;
+    },
     [](void* c, uint32_t v, uint64_t va, Aper a, uint64_t backing, uint64_t off, uint64_t bytes, uint8_t kind) {
-        auto& t = static_cast<Fake*>(c)->vas[v];
-        for (uint64_t o = 0; o < bytes; o += kPage) t[va + o] = Pte{a, a == Aper::Vram ? backing + off + o : (backing << 20) + off + o, kind, false};
+        auto* f = static_cast<Fake*>(c);
+        auto& t = f->vas[v];
+        for (uint64_t o = 0; o < bytes; o += kPage) {
+            t[va + o] = Pte{a, a == Aper::Vram ? backing + off + o : (backing << 20) + off + o, kind, false};
+            if (f->fail_map_prefix) return false;
+        }
         return true; },
     [](void* c, uint32_t v, uint64_t va, uint64_t bytes, bool sparse) {
         auto& t = static_cast<Fake*>(c)->vas[v];
         for (uint64_t o = 0; o < bytes; o += kPage) { if (sparse) t[va + o] = Pte{Aper::Vram, 0, 0, true}; else t.erase(va + o); }
         return true; },
-    [](void* c, uint32_t) { ++static_cast<Fake*>(c)->flushes; return true; },
+    [](void* c, uint32_t) {
+        auto* f = static_cast<Fake*>(c);
+        ++f->flushes;
+        f->vram_at_flush = f->vram_used();
+        return !f->fail_flush;
+    },
     [](void* c, uint32_t vas, uint32_t engine, uint32_t* ch) { auto* f = static_cast<Fake*>(c); *ch = f->next_chan++; f->chans[*ch] = {vas, engine, {}}; return true; },
-    [](void* c, uint32_t ch) { auto* f = static_cast<Fake*>(c); assert(f->chans.erase(ch) == 1); ++f->chans_destroyed; },
+    [](void* c, uint32_t ch) { auto* f = static_cast<Fake*>(c); assert(f->chans.erase(ch) == 1); ++f->chans_destroyed; return true; },
     [](void* c, uint32_t ch, const uint64_t* va, const uint32_t* dw, const uint8_t*, uint32_t n, uint32_t seq) {
         auto& x = static_cast<Fake*>(c)->chans.at(ch); if (x.full) return false;
         std::vector<uint64_t> v; for (uint32_t i = 0; i < n; ++i) { v.push_back(va[i]); v.push_back(dw[i]); }
         x.subs.push_back({seq, v}); return true; },
     [](void* c, uint32_t ch) { return static_cast<Fake*>(c)->chans.at(ch).completed; },
     [](void* c, uint32_t ch) { return static_cast<Fake*>(c)->chans.at(ch).error; },
-    true};
+    [](void* c, uint64_t bytes, uint64_t align, uint64_t* pa) {
+        return static_cast<Fake*>(c)->visible.Alloc(bytes, align, pa);
+    }};
 
 static uint32_t NewBo(File& f, uint64_t size, uint32_t domain, uint8_t kind = 0, GemNew* out = nullptr) {
     GemNew n{}; n.info.size = size; n.info.domain = domain; n.info.tile_flags = uint32_t(kind) << 8;
@@ -133,16 +162,557 @@ static BindOp Map(uint32_t h, uint64_t va, uint64_t range, uint64_t off = 0) { r
 static BindOp Unmap(uint64_t va, uint64_t range, bool sparse = false) { return BindOp{VM_BIND_OP_UNMAP, sparse ? VM_BIND_SPARSE : 0u, 0, 0, va, 0, range}; }
 static BindOp Sparse(uint64_t va, uint64_t range) { return BindOp{VM_BIND_OP_MAP, VM_BIND_SPARSE, 0, 0, va, 0, range}; }
 
+static void TestInvalidateRetirement(DeviceInfo dev) {
+    dev.tu102_page_experiment = true;
+    for (uint32_t test = 0; test != 4; ++test) {
+        static File f[4];
+        File& file = f[test];
+        g_fake.vram.Init(0x140010000ull, 0x141000000ull);
+        file.Init(&dev, &kFakeBe);
+        NvVmInit init{kKernelVaBase, kVasLimit - kKernelVaBase};
+        assert(NvIo(file, NV_VM_INIT, &init, sizeof(init)) == 0);
+        const uint32_t handle = NewBo(file, 2 << 20, GEM_DOMAIN_VRAM, 6);
+        assert(handle && (FindBo(file, handle)->backing & ((2 << 20) - 1)) == 0);
+        constexpr uint64_t va = 0x200000ull;
+        if (test == 2) {
+            g_fake.fail_map_prefix = true;
+            assert(Bind(file, {Map(handle, va, 2 * kPage)}) == kENOMEM);
+            assert(file.nmaps == 0 && g_fake.vas[file.vas].size() == 1);
+            g_fake.fail_map_prefix = false;
+        } else {
+            BindOp bad = Map(handle, va, kPage);
+            bad.flags = 8;
+            assert(Bind(file, {bad}) == kEINVAL && !file.vm_poisoned);
+            assert(Bind(file, {Map(handle, va, kPage)}) == 0);
+            assert(g_fake.vas[file.vas][va].kind == 0);  // explicit pitch; the BO kind is six
+        }
+        GemClose close{handle, 0};
+        assert(Io(file, NR_GEM_CLOSE, close) == 0);
+        if (test != 2 && test != 3) {
+            g_fake.fail_flush = test == 1;
+            assert(Bind(file, {Unmap(va, kPage)}) == (test ? -5 : 0));
+            assert(g_fake.vram_at_flush == (2 << 20)); // prior binding must still pin backing during invalidate
+            g_fake.fail_flush = false;
+        }
+        if (test == 1 || test == 2) {
+            assert(file.vm_poisoned && g_fake.vram.Used() == (2 << 20));
+            assert(Bind(file, {Unmap(va, kPage)}) == -5);
+            Exec exec{};
+            assert(NvIo(file, NV_EXEC, &exec, sizeof(exec)) == -5);
+        }
+        g_fake.fail_destroy = test == 3;
+        file.Close();
+        assert(g_fake.vram_at_destroy == (test ? 2 << 20 : 0));
+        assert(g_fake.vram.Used() == (test == 3 ? 2 << 20 : 0));
+        g_fake.fail_destroy = false;
+        g_fake.vas.erase(file.vas);
+    }
+    g_fake.vram.Init(0x140000000ull, 0x140800000ull);
+}
+
+// Real VmPages behind a shared host backend. Each File has its own writer,
+// tables and flush state, while BO allocation/free share one locked heap.
+// This exercises the core-to-page-table seam without modelling live MMIO.
+struct ConcurrentVmMem {
+    std::map<uint64_t, std::array<uint64_t, 512>> pages;
+    uint64_t next = 0;
+    bool alloc(uint64_t* pa, nvgsp::Aperture* aperture) {
+        *pa = next += kPage;
+        *aperture = nvgsp::Aperture::Video;
+        assert(pages.emplace(*pa, std::array<uint64_t, 512>{}).second);
+        return true;
+    }
+    uint64_t rd64(nvgsp::Aperture aperture, uint64_t address) {
+        assert(aperture == nvgsp::Aperture::Video && !(address & 7));
+        return pages.at(address & ~(kPage - 1))[(address & (kPage - 1)) / 8];
+    }
+    void wr64(nvgsp::Aperture aperture, uint64_t address, uint64_t value) {
+        assert(aperture == nvgsp::Aperture::Video && !(address & 7));
+        pages.at(address & ~(kPage - 1))[(address & (kPage - 1)) / 8] = value;
+    }
+};
+struct ConcurrentVmState {
+    ConcurrentVmMem memory;
+    nvgsp::GmmuBuilder<ConcurrentVmMem> tables{memory, nvgsp::kGmmuV2};
+    nvgsp::VmPages<ConcurrentVmMem> pages{tables};
+    nvgsp::VmPageWrites writes;
+    uint32_t flushes = 0;
+    bool alive = true, fail_next_flush = false;
+    explicit ConcurrentVmState(uint32_t id) {
+        memory.next = uint64_t(id) << 28;
+        assert(tables.Init());
+    }
+    nvgsp::Translation Walk(uint64_t va) {
+        return nvgsp::GmmuWalk(memory, nvgsp::kGmmuV2, tables.root, tables.root_aper, va);
+    }
+};
+template<class Predicate> static void ConcurrentVmWait(Predicate ready) {
+    const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (!ready()) {
+        assert(std::chrono::steady_clock::now() < end);
+        std::this_thread::yield();
+    }
+}
+struct ConcurrentVmBackend {
+    std::mutex heap_lock;
+    VramHeap heap;
+    std::map<uint64_t, uint64_t> allocations;
+    std::array<std::unique_ptr<ConcurrentVmState>, 4> spaces;
+    uint32_t next_vas = 1, destroys = 0;
+    std::atomic<uint32_t> first_flushes{0}, healthy_after_injection{0};
+    std::atomic<bool> injection_entered{false}, failure_observed{false};
+    uint64_t retained_backing = 0;
+    bool retained_until_destroy = false;
+    ConcurrentVmState& State(uint32_t id) {
+        assert(id < spaces.size() && spaces[id] && spaces[id]->alive);
+        return *spaces[id];
+    }
+};
+
+static void TestConcurrentVmIsolation(DeviceInfo dev) {
+    constexpr uint64_t Big = 65536, Huge = 2 << 20;
+    ConcurrentVmBackend backend;
+    backend.heap.Init(0x140000000ull, 0x144000000ull);
+    Backend be{};
+    be.ctx = &backend;
+    be.vram_alloc = [](void* context, uint64_t bytes, uint64_t align, uint64_t* pa) {
+        auto& b = *static_cast<ConcurrentVmBackend*>(context);
+        std::lock_guard<std::mutex> lock(b.heap_lock);
+        if (!b.heap.Alloc(bytes, align, pa)) return false;
+        assert(b.allocations.emplace(*pa, bytes).second);
+        return true;
+    };
+    be.vram_free = [](void* context, uint64_t pa, uint64_t bytes) {
+        auto& b = *static_cast<ConcurrentVmBackend*>(context);
+        std::lock_guard<std::mutex> lock(b.heap_lock);
+        if (pa == b.retained_backing) assert(b.retained_until_destroy);
+        assert(b.allocations.at(pa) == bytes && b.heap.Release(pa, bytes));
+        b.allocations.erase(pa);
+    };
+    be.vas_create = [](void* context, uint64_t, uint64_t, uint32_t* id) {
+        auto& b = *static_cast<ConcurrentVmBackend*>(context);
+        *id = b.next_vas++;
+        assert(*id < b.spaces.size());
+        b.spaces[*id] = std::make_unique<ConcurrentVmState>(*id);
+        return true;
+    };
+    be.vas_destroy = [](void* context, uint32_t id) {
+        auto& b = *static_cast<ConcurrentVmBackend*>(context);
+        auto& s = b.State(id);
+        if (id == 1) {
+            std::lock_guard<std::mutex> lock(b.heap_lock);
+            assert(b.allocations.count(b.retained_backing) == 1);
+            b.retained_until_destroy = true;
+        }
+        s.memory.pages.clear();
+        s.alive = false;
+        ++b.destroys;
+        return true;  // checked quiescence in this host backend
+    };
+    be.vas_map = [](void* context, uint32_t id, uint64_t va, Aper aperture,
+                    uint64_t backing, uint64_t offset, uint64_t bytes, uint8_t kind) {
+        assert(aperture == Aper::Vram);
+        auto& s = static_cast<ConcurrentVmBackend*>(context)->State(id);
+        return s.pages.Map(va, backing + offset, bytes, 21, nvgsp::Aperture::Video, kind, s.writes);
+    };
+    be.vas_unmap = [](void* context, uint32_t id, uint64_t va, uint64_t bytes, bool sparse) {
+        auto& s = static_cast<ConcurrentVmBackend*>(context)->State(id);
+        return s.pages.Unmap(va, bytes, sparse, s.writes);
+    };
+    be.vas_flush = [](void* context, uint32_t id) {
+        auto& b = *static_cast<ConcurrentVmBackend*>(context);
+        auto& s = b.State(id);
+        if (++s.flushes == 1 && id <= 2) {
+            ++b.first_flushes;
+            ConcurrentVmWait([&] { return b.first_flushes == 2; });
+        }
+        if (!s.fail_next_flush) return true;
+        assert(id == 1);
+        s.fail_next_flush = false;
+        b.injection_entered = true;
+        // A healthy VAS must complete map/unmap/remap while this invalidate
+        // is still pending. A device-wide core lock would time out here.
+        ConcurrentVmWait([&] { return b.healthy_after_injection != 0; });
+        std::lock_guard<std::mutex> lock(b.heap_lock);
+        assert(b.allocations.count(b.retained_backing) == 1);
+        return false;
+    };
+    dev.tu102_page_experiment = true;
+    dev.vm_max_page_shift = 21;
+    auto first = std::make_unique<File>();
+    auto second = std::make_unique<File>();
+    File* files[2]{first.get(), second.get()};
+    uint32_t handles[2]{};
+    uint64_t backing[2]{};
+    const auto open = [&](File& f) {
+        f.Init(&dev, &be);
+        NvVmInit init{kKernelVaBase, kVasLimit - kKernelVaBase};
+        assert(NvIo(f, NV_VM_INIT, &init, sizeof(init)) == 0);
+        const uint32_t handle = NewBo(f, 2 * Huge, GEM_DOMAIN_VRAM);
+        assert(handle && !(FindBo(f, handle)->backing & (Huge - 1)));
+        return handle;
+    };
+    for (unsigned i = 0; i != 2; ++i) {
+        handles[i] = open(*files[i]);
+        backing[i] = FindBo(*files[i], handles[i])->backing;
+    }
+    assert(first->vas != second->vas && backing[0] != backing[1]);
+    backend.retained_backing = backing[0];
+    const auto cycle = [&](File& f, uint32_t handle, uint64_t pa, uint32_t round) {
+        auto& s = backend.State(f.vas);
+        const uint64_t va = Huge + uint64_t(round) * 4 * Huge;
+        assert(Bind(f, {Map(handle, va, Huge), Map(handle, va + 2 * Huge, Big, Huge)}) == 0);
+        assert(s.Walk(va).page_shift == 21 && s.Walk(va + 2 * Huge).page_shift == 16);
+        assert(Bind(f, {Unmap(va + kPage, kPage), Unmap(va + 2 * Huge + kPage, kPage)}) == 0);
+        // Walk every page with an independent software decoder. Both VASs
+        // deliberately use the same virtual addresses and distinct backing.
+        for (uint64_t region : {uint64_t(0), 2 * Huge}) {
+            const uint64_t bytes = region ? Big : Huge, offset = region ? Huge : 0;
+            for (uint64_t o = 0; o < bytes; o += kPage) {
+                const auto t = s.Walk(va + region + o + 17);
+                if (o == kPage) assert(!t.ok);
+                else assert(t.ok && t.page_shift == 12 && t.pa == pa + offset + o + 17);
+            }
+        }
+        assert(Bind(f, {Map(handle, va + kPage, kPage, 3 * Huge / 2),
+                        Map(handle, va + 2 * Huge + kPage, kPage, 3 * Huge / 2 + kPage)}) == 0);
+        assert(s.Walk(va + kPage + 9).pa == pa + 3 * Huge / 2 + 9);
+        assert(s.Walk(va + 2 * Huge + kPage + 9).pa == pa + 3 * Huge / 2 + kPage + 9);
+        assert(Bind(f, {Unmap(va, Huge), Unmap(va + 2 * Huge, Big)}) == 0);
+        for (uint64_t o = 0; o < Huge; o += kPage) assert(!s.Walk(va + o).ok);
+        for (uint64_t o = 0; o < Big; o += kPage) assert(!s.Walk(va + 2 * Huge + o).ok);
+        assert(!f.vm_poisoned && f.nmaps == 0);
+    };
+    std::thread failing([&] {
+        for (uint32_t i = 0; i != 32; ++i) cycle(*first, handles[0], backing[0], i);
+        constexpr uint64_t va = 0x40000000;
+        assert(Bind(*first, {Map(handles[0], va, Huge)}) == 0);
+        GemClose close{handles[0], 0};
+        assert(Io(*first, NR_GEM_CLOSE, close) == 0);
+        backend.State(first->vas).fail_next_flush = true;
+        assert(Bind(*first, {Unmap(va, Huge)}) == -5);
+        assert(first->vm_poisoned);
+        const uint32_t flushes = backend.State(first->vas).flushes;
+        assert(Bind(*first, {Unmap(va, Huge)}) == -5);
+        Exec exec{};
+        assert(NvIo(*first, NV_EXEC, &exec, sizeof(exec)) == -5);
+        assert(backend.State(first->vas).flushes == flushes);
+        backend.failure_observed = true;
+    });
+    std::thread healthy([&] {
+        for (uint32_t i = 0; i != 64; ++i) cycle(*second, handles[1], backing[1], i);
+        ConcurrentVmWait([&] { return backend.injection_entered.load(); });
+        for (uint32_t i = 64; i != 96; ++i) {
+            cycle(*second, handles[1], backing[1], i);
+            ++backend.healthy_after_injection;
+        }
+        ConcurrentVmWait([&] { return backend.failure_observed.load(); });
+        cycle(*second, handles[1], backing[1], 96);
+    });
+    failing.join();
+    healthy.join();
+    assert(backend.spaces[1]->writes.split_big == 32 && backend.spaces[1]->writes.split_huge == 32);
+    assert(backend.spaces[2]->writes.split_big == 97 && backend.spaces[2]->writes.split_huge == 97);
+    assert(!second->vm_poisoned && backend.healthy_after_injection == 32);
+    first->Close();
+    assert(backend.retained_until_destroy && !backend.allocations.count(backing[0]));
+    assert(backend.allocations.count(backing[1]) == 1 && backend.spaces[2]->alive);
+    second->Close();
+    assert(backend.destroys == 2 && backend.heap.Used() == 0 && backend.allocations.empty());
+    // A newly opened File gets a fresh VAS and can bind again after the
+    // poisoned predecessor completed checked teardown and released backing.
+    auto reopened = std::make_unique<File>();
+    const uint32_t handle = open(*reopened);
+    assert(reopened->vas == 3 && !reopened->vm_poisoned);
+    cycle(*reopened, handle, FindBo(*reopened, handle)->backing, 0);
+    reopened->Close();
+    assert(backend.destroys == 3 && backend.allocations.empty() && backend.heap.Used() == 0);
+    uint64_t huge = 0, big = 0, split_huge = 0, split_big = 0;
+    for (uint32_t id = 1; id != 4; ++id) {
+        const auto& writes = backend.spaces[id]->writes;
+        huge += writes.huge;
+        big += writes.big;
+        split_huge += writes.split_huge;
+        split_big += writes.split_big;
+    }
+    assert(huge == 131 && big == 130 && split_huge == 130 && split_big == 130);
+    printf("NV_VM_CONCURRENT_ISOLATION_PASS huge=%llu big=%llu demotions=%llu/%llu failed_vas=1 healthy_since_injection=32 healthy_after_failure=1 reopen=checked\n",
+           (unsigned long long)huge, (unsigned long long)big,
+           (unsigned long long)split_huge, (unsigned long long)split_big);
+}
+
+static void TestFixedBarOverflow() {
+    using namespace brook::nvbar1;
+    DeviceInfo dev;
+    dev.valid = true;
+    dev.bar1_bytes = kBytes;
+    dev.fixed_bar_gart_overflow = true;
+    Backend backend = kFakeBe;
+    backend.memory_stats = [](void* ctx, MemoryStats* out) {
+        const auto& pool = static_cast<const Fake*>(ctx)->visible;
+        out->visible_bytes = pool.Total();
+        out->visible_free_bytes = pool.Free();
+        return true;
+    };
+    g_fake.visible.Init(kPoolBegin, kPoolEnd);
+    static File file;
+    file.Init(&dev, &backend);
+    file.memory_owner = MemoryOwnerCreate(43);
+    auto read_param = [&](uint64_t param) {
+        NvGetparam request{param, 0};
+        assert(NvIo(file, NV_GETPARAM, &request, sizeof(request)) == 0);
+        return request.value;
+    };
+    constexpr uint32_t strict = GEM_DOMAIN_VRAM | GEM_DOMAIN_MAPPABLE;
+    constexpr uint32_t eligible = strict | GEM_DOMAIN_GART;
+    assert(read_param(GP_VRAM_BAR_SIZE) == kBytes && read_param(GP_BROOK_VISIBLE_FREE) == kBytes);
+    GemNew full{};
+    assert(NewBo(file, kBytes, eligible, 0, &full) && full.info.domain == strict);
+    assert(read_param(GP_VRAM_BAR_SIZE) == kBytes && read_param(GP_BROOK_VISIBLE_FREE) == 0);
+    assert(!NewBo(file, kPage, strict));
+    GemNew overflow{};
+    assert(NewBo(file, kPage, eligible, 0, &overflow));
+    assert(overflow.info.domain == (GEM_DOMAIN_GART | GEM_DOMAIN_MAPPABLE));
+    const auto counters = ReadMemoryOwner(file.memory_owner);
+    assert(counters.vram_bytes == kBytes && counters.gart_bytes == kPage && counters.vram_fallbacks == 1 && counters.bar_overflows == 1);
+    assert(counters.bar_pool_bytes == kBytes && counters.bar_oversize == 0);
+    assert(counters.bar_sizes[0].overflow.count == 1 && counters.bar_sizes[0].overflow.bytes == kPage);
+    assert(counters.bar_sizes[kBarSizeClasses - 1].pool.count == 1);
+    assert(!read_param(GP_BROOK_VISIBLE_FREE));
+    GemClose close{full.info.handle, 0};
+    assert(Io(file, NR_GEM_CLOSE, close) == 0 && read_param(GP_BROOK_VISIBLE_FREE) == kBytes);
+    assert(NewBo(file, kPage, eligible, 0, &full) && full.info.domain == strict);
+    assert(read_param(GP_BROOK_VISIBLE_FREE) == kBytes - VramHeap::kGranule);
+    file.Close();
+    assert(g_fake.visible.Free() == kBytes && g_fake.sys.empty());
+    g_fake.visible.Init(0, 0);
+}
+static void TestBar1SizeCap() {
+    using namespace brook::nvbar1;
+    Bar1PoolPrograms parsed;
+    auto set = [&](const char* text) { return parsed.Set(text, strlen(text)); };
+    assert(set("max-bo-kib=2048\n") && parsed.Allows(nullptr));
+    assert(set("bg3\r\nmax-bo-kib=2048\r\n") && parsed.Allows("/games/bg3"));
+    assert(!parsed.Allows("/games/bg3-helper"));
+    for (const char* bad : {"max-bo-kib=", "max-bo-kib=63", "max-bo-kib=49153", "max-bo-kib=-64",
+                            "max-bo-kib=64foo", "max-bo-kib=64\nmax-bo-kib=65"}) {
+        assert(!set(bad));
+        assert(parsed.max_bo_kib == 2048 && parsed.Allows("bg3"));
+    }
+    assert(set("max-bo-kib=64") && parsed.max_bo_kib == 64);
+    assert(set("max-bo-kib=49152") && !parsed.Oversize(kBytes));
+    assert(set("bg3\n") && !parsed.Oversize(kBytes));
+    assert(set("bg3\nmax-bo-kib=2048\n"));
+    constexpr uint64_t limit = 2ull << 20;
+    assert(!parsed.Oversize(limit) && parsed.Oversize(limit + 1));
+
+    DeviceInfo dev;
+    dev.valid = true;
+    dev.bar1_bytes = kStaticBytes;
+    dev.fixed_bar_gart_overflow = true;
+    dev.bar1_pool_programs = parsed;
+    Backend backend = kFakeBe;
+    backend.vram_free = [](void* ctx, uint64_t pa, uint64_t bytes) {
+        assert(static_cast<Fake*>(ctx)->visible.Release(pa, bytes));
+    };
+    backend.memory_stats = [](void* ctx, MemoryStats* out) {
+        const auto& pool = static_cast<const Fake*>(ctx)->visible;
+        out->visible_bytes = pool.Total();
+        out->visible_free_bytes = pool.Free();
+        return true;
+    };
+    constexpr uint64_t base = 6ull << 30;
+    const uint64_t split = base + kStaticWindows[0].Size();
+    g_fake.visible.Init(base, split);
+    assert(g_fake.visible.AddRange(split, base + kStaticBytes));
+    static File file;
+    file.Init(&dev, &backend);
+    file.memory_owner = MemoryOwnerCreate(44);
+    assert(file.memory_owner);
+    UserAccess caller = U;
+    caller.executable = "/games/bg3";
+    auto ioctl = [&](uint32_t nr, auto& request) {
+        return Ioctl(file, caller, Cmd(kDrmCommandBase + nr, sizeof(request)), uint64_t(&request));
+    };
+    auto query = [&](uint64_t param) {
+        NvGetparam query{param, 0};
+        assert(ioctl(NV_GETPARAM, query) == 0);
+        return query.value;
+    };
+    constexpr uint32_t strict = GEM_DOMAIN_VRAM | GEM_DOMAIN_MAPPABLE, eligible = strict | GEM_DOMAIN_GART;
+    auto alloc = [&](GemNew& request, uint32_t domain, uint64_t size) {
+        request = {};
+        request.info.domain = domain;
+        request.info.size = size;
+        return ioctl(NV_GEM_NEW, request);
+    };
+    GemNew local{}, sys{};
+    assert(alloc(sys, strict, limit + 1) == kENOMEM);
+    assert(alloc(sys, eligible, limit + 1) == 0 && sys.info.domain == (GEM_DOMAIN_GART | GEM_DOMAIN_MAPPABLE));
+    assert(query(GP_VRAM_BAR_SIZE) == kStaticBytes && query(GP_BROOK_VISIBLE_FREE) == kStaticBytes);
+    assert(alloc(local, strict, limit) == 0 && local.info.domain == strict);
+    assert(query(GP_BROOK_VISIBLE_FREE) == kStaticBytes - limit);
+    Shared* shared = nullptr;
+    assert(PrimeExport(file, local.info.handle, &shared) == 0);
+    GemClose close{local.info.handle, 0};
+    assert(Io(file, NR_GEM_CLOSE, close) == 0);
+    assert(ReadMemoryOwner(file.memory_owner).bar_pool_bytes == limit);
+    SharedUnref(shared);
+    assert(query(GP_BROOK_VISIBLE_FREE) == kStaticBytes && ReadMemoryOwner(file.memory_owner).bar_pool_bytes == 0);
+
+    const uint64_t sizes[] = {64ull << 10, 512ull << 10, limit, 8ull << 20, (8ull << 20) + kPage};
+    for (uint64_t size : sizes)
+        assert(alloc(local, eligible, size) == 0);
+    const auto counts = ReadMemoryOwner(file.memory_owner);
+    assert(counts.bar_oversize == 4 && counts.bar_overflows == 0);
+    assert(counts.bar_pool_bytes == (64ull << 10) + (512ull << 10) + limit);
+    assert(counts.bar_sizes[0].pool.count == 1 && counts.bar_sizes[0].pool.bytes == 64ull << 10);
+    assert(counts.bar_sizes[1].pool.count == 1 && counts.bar_sizes[1].pool.bytes == 512ull << 10);
+    assert(counts.bar_sizes[2].pool.count == 2 && counts.bar_sizes[2].pool.bytes == 2 * limit);
+    assert(counts.bar_sizes[3].oversize.count == 3 && counts.bar_sizes[3].oversize.bytes == 2 * (limit + kPage) + (8ull << 20));
+    assert(counts.bar_sizes[4].oversize.count == 1 && counts.bar_sizes[4].oversize.bytes == (8ull << 20) + kPage);
+    for (unsigned i = 0; i < 38; ++i)
+        assert(alloc(local, eligible, limit) == 0 && local.info.domain == strict);
+    assert(query(GP_VRAM_BAR_SIZE) == kStaticBytes);
+    assert(ReadMemoryOwner(file.memory_owner).bar_pool_bytes > 76 * kMiB);
+    file.Close();
+    assert(g_fake.visible.Free() == kStaticBytes && g_fake.sys.empty());
+    g_fake.visible.Init(0, 0);
+}
+static void TestBar1ProgramFilter() {
+    using namespace brook::nvbar1;
+    constexpr char list[] = "bg3\r\nbg3_dx11.exe\n";
+    Bar1PoolPrograms parsed;
+    assert(parsed.Set("", 0) && parsed.Allows(nullptr));
+    assert(parsed.Set("1\n", 2) && parsed.Allows("/boot/VKRENDER.ELF"));
+    assert(!parsed.Set("dir/bg3", 7));
+    assert(!parsed.Set(list, Bar1PoolPrograms::Capacity + 1));
+    assert(parsed.Set(list, sizeof(list) - 1));
+    assert(parsed.Allows("/games/bin/bg3") && parsed.Allows("bg3_dx11.exe"));
+    assert(!parsed.Allows("/games/bin/bg3-helper") && !parsed.Allows(nullptr));
+
+    DeviceInfo dev;
+    dev.valid = true;
+    dev.bar1_bytes = kBytes;
+    dev.fixed_bar_gart_overflow = true;
+    dev.bar1_pool_programs = parsed;
+    Backend backend = kFakeBe;
+    backend.memory_stats = [](void* ctx, MemoryStats* out) {
+        const auto& pool = static_cast<const Fake*>(ctx)->visible;
+        out->visible_bytes = pool.Total();
+        out->visible_free_bytes = pool.Free();
+        return true;
+    };
+    g_fake.visible.Init(kPoolBegin, kPoolEnd);
+    static File file;
+    file.Init(&dev, &backend);
+    auto ioctl = [&](const char* path, uint32_t nr, auto& request) {
+        UserAccess caller = U;
+        caller.executable = path;
+        return Ioctl(file, caller, Cmd(kDrmCommandBase + nr, sizeof(request)), uint64_t(&request));
+    };
+    constexpr uint32_t requested = GEM_DOMAIN_VRAM | GEM_DOMAIN_MAPPABLE;
+    // The same render file may be shared. Only the current allocating task's
+    // executable controls admission and the BAR heap it sees.
+    for (const char* path : {"/boot/VKRENDER.ELF", "/nix/bin/chromium", "/games/bg3-helper"}) {
+        NvGetparam bar{GP_VRAM_BAR_SIZE, 0}, free{GP_BROOK_VISIBLE_FREE, 0};
+        assert(ioctl(path, NV_GETPARAM, bar) == 0 && bar.value == 0);
+        assert(ioctl(path, NV_GETPARAM, free) == 0 && free.value == 0);
+        GemNew bo{};
+        bo.info.domain = requested;
+        bo.info.size = kPage;
+        assert(ioctl(path, NV_GEM_NEW, bo) == 0);
+        assert(bo.info.domain == (GEM_DOMAIN_GART | GEM_DOMAIN_MAPPABLE));
+    }
+    assert(g_fake.visible.Free() == kBytes);
+    const char* game = "/games/bin/bg3";
+    NvGetparam bar{GP_VRAM_BAR_SIZE, 0}, free{GP_BROOK_VISIBLE_FREE, 0};
+    assert(ioctl(game, NV_GETPARAM, bar) == 0 && bar.value == kBytes);
+    GemNew bo{};
+    bo.info.domain = requested;
+    bo.info.size = kPage;
+    assert(ioctl(game, NV_GEM_NEW, bo) == 0 && bo.info.domain == requested);
+    assert(ioctl(game, NV_GETPARAM, free) == 0 && free.value == kBytes - VramHeap::kGranule);
+    file.Close();
+    assert(g_fake.visible.Free() == kBytes && g_fake.sys.empty());
+    g_fake.visible.Init(0, 0);
+}
+static void TestStaticBar1() {
+    using namespace brook::nvbar1;
+    constexpr uint64_t base = 6ull << 30, granule = VramHeap::kGranule;
+    static_assert(kStaticBytes == 186 * kMiB);
+    static_assert(StaticDisplayFits(16384, 2160, 0, 255 * kMiB, 256 * kMiB));
+    static_assert(!StaticDisplayFits(7680, 1080, 0, 255 * kMiB, 256 * kMiB));
+    const bool cpuSlot[] = {true, false, true, false, false, false};
+    static bool poolPage[kApertureBytes / granule];
+    for (uint64_t offset = 0; offset < kStaticBytes; offset += granule) {
+        const uint64_t bar = StaticBarOffset(offset);
+        assert(!poolPage[bar / granule] && !StaticDisplayAlias(bar, granule));
+        poolPage[bar / granule] = true;
+    }
+    // Model both heads' CPU slots, per-word debug writes and bulk fills,
+    // including fills spanning a boundary. The drain word/instmem stay out.
+    for (unsigned slot = 0; slot < 6; ++slot) {
+        const auto offset = slot * kScanoutSlot;
+        assert(StaticDisplayAlias(offset, 16384ull * 2160) == cpuSlot[slot]);
+        assert(StaticDisplayAlias(offset, 4) == cpuSlot[slot]);
+        assert(poolPage[offset / granule] != cpuSlot[slot]);
+    }
+    assert(!StaticDisplayAlias(kScanoutSlot - 4, 8));
+    assert(!StaticDisplayAlias(3 * kScanoutSlot - 4, 8));
+    assert(StaticDisplayAlias(kPoolEnd, kApertureBytes - kPoolEnd));
+
+    DeviceInfo dev;
+    dev.valid = true;
+    dev.bar1_bytes = kStaticBytes;
+    dev.fixed_bar_gart_overflow = true;
+    const auto split = base + kStaticWindows[0].Size();
+    g_fake.visible.Init(base, split);
+    assert(g_fake.visible.AddRange(split, base + kStaticBytes));
+    Backend be = kFakeBe;
+    be.vram_free = [](void* context, uint64_t pa, uint64_t bytes) {
+        assert(static_cast<Fake*>(context)->visible.Release(pa, bytes));
+    };
+    static File file;
+    file.Init(&dev, &be);
+    file.memory_owner = MemoryOwnerCreate(44);
+    auto* owner = file.memory_owner;
+    MemoryOwnerRef(owner);
+    constexpr uint32_t domain = GEM_DOMAIN_VRAM | GEM_DOMAIN_MAPPABLE;
+    GemNew impossible{};
+    impossible.info.size = kStaticWindows[1].Size() + granule;
+    impossible.info.domain = domain;
+    assert(NvIo(file, NV_GEM_NEW, &impossible, sizeof(impossible)) == kENOMEM);
+    GemNew request{};
+    assert(NewBo(file, kStaticWindows[1].Size(), domain, 0, &request));
+    auto* bo = FindBo(file, request.info.handle);
+    assert(bo && bo->backing == split && StaticBarOffset(bo->backing - base) == kStaticWindows[1].begin);
+    assert(NewBo(file, kStaticWindows[0].Size(), domain, 0));
+    assert(!g_fake.visible.Free());
+    assert(NewBo(file, granule, domain | GEM_DOMAIN_GART, 0, &request));
+    assert(request.info.domain == (GEM_DOMAIN_GART | GEM_DOMAIN_MAPPABLE));
+    auto counters = ReadMemoryOwner(owner);
+    assert(counters.bar_pool_bytes == kStaticBytes && counters.gart_bytes == granule && counters.bar_overflows == 1);
+    file.Close();
+    counters = ReadMemoryOwner(owner);
+    assert(counters.bar_pool_bytes == 0 && counters.gart_bytes == 0 && counters.bar_overflows == 1);
+    MemoryOwnerUnref(owner);
+    assert(g_fake.visible.Free() == kStaticBytes && g_fake.sys.empty());
+    g_fake.visible.Init(0, 0);
+}
+
 static void TestMemory(const DeviceInfo& dev) {
     g_fake.vram.Init(0x140000000ull, 0x140000000ull + (8ull << 20));   // 8 MiB of VRAM for the test
+    g_fake.visible.Init(brook::nvbar1::kPoolBegin, brook::nvbar1::kPoolEnd);
     static File f; f.Init(&dev, &kFakeBe);
     GemNew none{}; none.info.size = 4096; none.info.domain = GEM_DOMAIN_VRAM;
     assert(NvIo(f, NV_GEM_NEW, &none, sizeof(none)) == 0);   // GEM works before VM_INIT
     { GemClose c{none.info.handle, 0}; assert(Io(f, NR_GEM_CLOSE, c) == 0 && g_fake.vram_used() == 0); }
-    NvVmInit vm{0xff00000000ull, (1ull << 40) - 0xff00000000ull}; assert(NvIo(f, NV_VM_INIT, &vm, sizeof(vm)) == 0 && f.vas == 1);
+    NvVmInit vm{kKernelVaBase, kVasLimit - kKernelVaBase}; assert(NvIo(f, NV_VM_INIT, &vm, sizeof(vm)) == 0 && f.vas == 1);
     // GEM: VRAM with a kind; GART; VRAM|GART falls back to GART when VRAM is full
     GemNew a{}; const uint32_t ha = NewBo(f, (1 << 20) + 5, GEM_DOMAIN_VRAM | GEM_DOMAIN_MAPPABLE, 0x06, &a);
     assert(ha && a.info.domain == (GEM_DOMAIN_VRAM | GEM_DOMAIN_MAPPABLE) && a.info.size == (1 << 20) + 4096 && a.info.map_handle);
+    assert(FindBo(f, ha)->backing == brook::nvbar1::kPoolBegin && g_fake.vram.Used() == 0);
     GemInfo gi{}; gi.handle = ha; assert(NvIo(f, NV_GEM_INFO, &gi, sizeof(gi)) == 0 && gi.size == a.info.size && ((gi.tile_flags >> 8) & 0xff) == 0x06);
     assert(FindBoByToken(f, gi.map_handle) && FindBoByToken(f, gi.map_handle)->handle == ha && !FindBoByToken(f, gi.map_handle + 4096));
     const uint32_t hg = NewBo(f, 64 << 10, GEM_DOMAIN_GART | GEM_DOMAIN_COHERENT); assert(hg && g_fake.sys.size() == 1);
@@ -150,12 +720,32 @@ static void TestMemory(const DeviceInfo& dev) {
     assert(hbig && NvIo(f, NV_GEM_INFO, &bi, sizeof(bi)) == 0 && (bi.domain & GEM_DOMAIN_GART) && g_fake.sys.size() == 2);
     assert(!NewBo(f, 16 << 20, GEM_DOMAIN_VRAM));   // no fallback without GART
     assert(!NewBo(f, 4096, 0) && !NewBo(f, 4096, GEM_DOMAIN_VRAM | 0x100));
-    {   // a backend without CPU-visible VRAM places VRAM|MAPPABLE in GART (and plain VRAM stays VRAM)
-        static Backend nomap = kFakeBe; nomap.vram_cpu_map = false;
-        static File g; g.Init(&dev, &nomap);
-        GemNew m{}; const uint32_t hm = NewBo(g, 8192, GEM_DOMAIN_VRAM | GEM_DOMAIN_MAPPABLE, 0, &m);
-        GemNew v{}; const uint32_t hv = NewBo(g, 8192, GEM_DOMAIN_VRAM, 0, &v);
-        assert(hm && m.info.domain == (GEM_DOMAIN_GART | GEM_DOMAIN_MAPPABLE) && hv && v.info.domain == GEM_DOMAIN_VRAM);
+    {
+        static Backend nomap = kFakeBe;
+        nomap.vram_alloc_visible = nullptr;
+        static File g;
+        g.Init(&dev, &nomap);
+        GemNew unavailable{};
+        unavailable.info.size = 8192;
+        unavailable.info.domain = GEM_DOMAIN_VRAM | GEM_DOMAIN_GART | GEM_DOMAIN_MAPPABLE;
+        assert(NvIo(g, NV_GEM_NEW, &unavailable, sizeof(unavailable)) == kENOMEM);
+        assert(NewBo(g, 8192, GEM_DOMAIN_VRAM, 0));
+        assert(NewBo(g, 8192, GEM_DOMAIN_GART | GEM_DOMAIN_MAPPABLE, 0));
+        g.Close();
+    }
+    {
+        GemNew exhausted{};
+        exhausted.info.size = brook::nvbar1::kBytes;
+        exhausted.info.domain = GEM_DOMAIN_VRAM | GEM_DOMAIN_GART | GEM_DOMAIN_MAPPABLE;
+        assert(NvIo(f, NV_GEM_NEW, &exhausted, sizeof(exhausted)) == kENOMEM && g_fake.sys.size() == 2);
+
+        DeviceInfo legacy = dev;
+        legacy.legacy_mappable_gart = true;
+        static File g;
+        g.Init(&legacy, &kFakeBe);
+        GemNew m{};
+        assert(NewBo(g, 8192, GEM_DOMAIN_VRAM | GEM_DOMAIN_MAPPABLE, 0, &m));
+        assert(m.info.domain == (GEM_DOMAIN_GART | GEM_DOMAIN_MAPPABLE));
         g.Close();
     }
     auto& pt = g_fake.vas[f.vas];
@@ -172,7 +762,7 @@ static void TestMemory(const DeviceInfo& dev) {
         assert(Bind(f, {bad}) == kEINVAL);
     }
     assert(Bind(f, {Map(ha, 0x400000, 4096, (1 << 20) + 4096)}) == kEINVAL);     // past the BO
-    assert(Bind(f, {Map(ha, 0xff00000000ull - 4096, 8192)}) == kEINVAL);         // into the kernel-managed range
+    assert(Bind(f, {Map(ha, kKernelVaBase - 4096, 8192)}) == kEINVAL);         // into the kernel-managed range
     assert(Bind(f, {Map(ha, 0x400001, 4096)}) == kEINVAL);
     // GEM_CLOSE while mapped keeps the memory; unmapping frees it
     const uint64_t used = g_fake.vram_used();
@@ -225,10 +815,171 @@ static int64_t Exe(File& f, int32_t ch, std::vector<ExecPush> p, std::vector<Syn
     e.wait_count = uint32_t(waits.size()); e.wait_ptr = uint64_t(waits.data()); e.sig_count = uint32_t(sigs.size()); e.sig_ptr = uint64_t(sigs.data());
     return NvIo(f, NV_EXEC, &e, sizeof(e));
 }
+static void TestTopologyDrain(DeviceInfo dev, bool gart_cached) {
+    dev.vm_max_page_shift = gart_cached ? 12 : 21;
+    dev.tu102_page_experiment = !gart_cached;
+    dev.gart_l2_cache = gart_cached;
+    static File variants[2];
+    File& f = variants[gart_cached];
+    f.Init(&dev, &kFakeBe);
+    NvVmInit init{kKernelVaBase, kVasLimit - kKernelVaBase};
+    assert(NvIo(f, NV_VM_INIT, &init, sizeof(init)) == 0);
+    const uint32_t handle = NewBo(f, 3 * kPage, gart_cached ? GEM_DOMAIN_GART : GEM_DOMAIN_VRAM);
+    constexpr uint64_t start = 0x200000ull;
+    assert(handle && Bind(f, {Map(handle, start, 3 * kPage)}) == 0);
+    NvChannelAlloc ca{};
+    ca.tt_ctxdma_handle = 0x01;
+    assert(NvIo(f, NV_CHANNEL_ALLOC, &ca, sizeof(ca)) == 0);
+    auto& hw = g_fake.chans[FindChannel(f, ca.channel)->hw];
+    assert(Exe(f, ca.channel, {{start, 8, 0}}) == 0 && hw.subs.size() == 1);
+
+    struct Reentry { File* file; int32_t id; Fake::Chan* hw; uint32_t count; } reentry{&f, ca.channel, &hw, 0};
+    UserAccess sleeper = U;
+    sleeper.ctx = &reentry;
+    sleeper.sleep_tick = [](void* opaque) {
+        auto& r = *static_cast<Reentry*>(opaque);
+        assert(++r.count == 1 && r.file->vm_sync_drains == 1);
+        assert(g_fake.vas[r.file->vas].count(start + kPage));
+        // Another thread submits while the synchronous VM_BIND dropped the
+        // file lock. It must queue behind the topology edit.
+        assert(Exe(*r.file, r.id, {{start, 8, 0}}) == 0 && r.hw->subs.size() == 1);
+        r.hw->completed = r.hw->subs.back().first;
+        return true;
+    };
+    BindOp unmap = Unmap(start + kPage, kPage);
+    VmBind batch{};
+    batch.op_count = 1;
+    batch.op_ptr = uint64_t(&unmap);
+    assert(Ioctl(f, sleeper, Cmd(kDrmCommandBase + NV_VM_BIND, sizeof(batch)), uint64_t(&batch)) == 0);
+    assert(reentry.count == 1 && !f.vm_sync_drains && !g_fake.vas[f.vas].count(start + kPage));
+    PumpExec(f);
+    assert(hw.subs.size() == 2);
+
+    assert(Bind(f, {Unmap(start + 2 * kPage, kPage)}, VM_BIND_RUN_ASYNC) == 0);
+    assert(Exe(f, ca.channel, {{start, 8, 0}}) == 0 && hw.subs.size() == 2);
+    assert(f.job_count == 1 && g_fake.vas[f.vas].count(start + 2 * kPage));
+    hw.completed = hw.subs.back().first;
+    PumpExec(f);
+    assert(hw.subs.size() == 2); // after completion, still wait for async UNMAP
+    Pump(f);
+    assert(!f.job_count && !g_fake.vas[f.vas].count(start + 2 * kPage));
+    PumpExec(f);
+    assert(hw.subs.size() == 3);
+    hw.completed = hw.subs.back().first;
+    f.Close();
+    assert(g_fake.vram.Used() == 0);
+}
+
+static void TestExecDump(const DeviceInfo& dev) {
+    namespace dump = brook::nvexec;
+    g_fake.vram.Init(0x140000000ull, 0x140000000ull + (8ull << 20));
+    Backend backend = kFakeBe;
+    static uint32_t reads;
+    static bool descriptorProbe;
+    descriptorProbe = false;
+    static std::vector<std::vector<uint8_t>> no_prefetch;
+    reads = 0;
+    no_prefetch.clear();
+    backend.chan_submit = [](void* ctx, uint32_t slot, const uint64_t* va, const uint32_t* dw,
+                             const uint8_t* np, uint32_t n, uint32_t seq) {
+        no_prefetch.emplace_back(np, np + n);
+        return kFakeBe.chan_submit(ctx, slot, va, dw, np, n, seq);
+    };
+    backend.capture_read = [](void*, uint64_t cookie, uint64_t offset, uint64_t bytes, void* out) {
+        ++reads;
+        if (descriptorProbe) {
+            constexpr uint32_t bind = (5u << 29) | (3u << 16) | (0x3808u / 4);
+            const uint32_t command[] = {bind, 0x20, 0, 0x101000, bind, 0x20, 0, 0x102000};
+            const uint64_t descriptor = (uint64_t{4} << 45) | (0x102000 >> 4);
+            if (bytes == sizeof(command)) memcpy(out, command, bytes);
+            else if (bytes == sizeof(descriptor)) memcpy(out, &descriptor, bytes);
+            else return false;
+            return true;
+        }
+        for (uint64_t i = 0; i < bytes; ++i)
+            static_cast<uint8_t*>(out)[i] = uint8_t((cookie >> 12) + (offset + i) % 251);
+        return true;
+    };
+    static File file;
+    file.Init(&dev, &backend);
+    file.capture_pid = 42; file.capture_file = 1; file.capture_incarnation = 7;
+    NvVmInit vm{kKernelVaBase, kVasLimit - kKernelVaBase};
+    assert(NvIo(file, NV_VM_INIT, &vm, sizeof(vm)) == 0);
+    NvChannelAlloc ca{}; ca.fb_ctxdma_handle = 0xffffffff; ca.tt_ctxdma_handle = 0x01;
+    assert(NvIo(file, NV_CHANNEL_ALLOC, &ca, sizeof(ca)) == 0);
+    auto* channel = FindChannel(file, ca.channel);
+    auto& hardware = g_fake.chans.at(channel->hw);
+    const auto left = NewBo(file, 4096, GEM_DOMAIN_GART);
+    const auto right = NewBo(file, 4096, GEM_DOMAIN_GART);
+    const auto vram = NewBo(file, 4096, GEM_DOMAIN_VRAM);
+    assert(left && right && vram);
+    assert(Bind(file, {Map(left, 0x100000, 4096), Map(right, 0x101000, 4096),
+                       Map(vram, 0x102000, 4096)}) == 0);
+    const auto pushes = std::vector<ExecPush>{{0x100ffc, 8, 0}, {0x102000, 4, EXEC_PUSH_NO_PREFETCH}};
+    assert(Exe(file, ca.channel, pushes) == 0 && reads == 0);
+    hardware.completed = 1;
+    PumpExec(file);
+
+    dump::Job job[2]{};
+    dump::Push captured[4]{};
+    dump::Map start[3]{}, end[3]{};
+    dump::Object objects[2 * kMaxObjects]{};
+    uint8_t bytes[10]{};
+    auto& cap = g_execCapture;
+    cap = {};
+    cap.state = dump::State::Armed; cap.pid = 42; cap.incarnation = 7; cap.generation = 1;
+    cap.target = 2; cap.capacity = sizeof(bytes);
+    cap.jobs = job; cap.pushes = captured; cap.words = bytes;
+    cap.start = start; cap.end = end; cap.objects = objects;
+    g_execCaptureOps.now_us = [] { static uint64_t now = 10; return ++now; };
+    __atomic_store_n(&g_execCapturePid, 42, __ATOMIC_RELEASE);
+    assert(Exe(file, ca.channel, pushes) == 0 && reads == 2);
+    hardware.completed = 2;
+    PumpExec(file);
+    assert(hardware.subs[0].second == hardware.subs[1].second);
+    assert(no_prefetch[0] == no_prefetch[1] && no_prefetch[0] == (std::vector<uint8_t>{0, 1}));
+    assert(cap.bytes == 8 && cap.nstart == 3 && job[0].sequence == 2);
+    const uint64_t left_cookie = FindBo(file, left)->backing, right_cookie = FindBo(file, right)->backing;
+    for (unsigned i = 0; i < 4; ++i) {
+        assert(bytes[i] == uint8_t((left_cookie >> 12) + (4092 + i) % 251));
+        assert(bytes[4 + i] == uint8_t((right_cookie >> 12) + i));
+    }
+    assert(captured[0].reason == dump::Captured && captured[1].reason == dump::Vram);
+    assert(captured[1].flags == EXEC_PUSH_NO_PREFETCH);
+    assert(job[0].queued_us < job[0].submitted_us && job[0].submitted_us < job[0].completed_us);
+    assert(Exe(file, ca.channel, {{0x104000, 4, 0}, {0x101000, 4, 0}}) == 0 && reads == 2);
+    assert(captured[2].reason == dump::Unmapped && captured[3].reason == dump::Budget);
+    assert(cap.truncated && cap.nend == 3 && cap.state == dump::State::Draining && !g_execCapturePid);
+    hardware.completed = 3;
+    PumpExec(file);
+    assert(!cap.pending && job[1].completed_us > job[1].submitted_us);
+
+    struct { NvifIoctl io; NvifNew nw; } object{};
+    object.io.type = NVIF_NEW; object.io.route = 0xff; object.io.token = uint64_t(ca.channel);
+    object.nw.handle = 0x88; object.nw.object = 8; object.nw.oclass = 0xc597;
+    assert(NvIo(file, NV_NVIF, &object, sizeof(object)) == 0);
+    descriptorProbe = true;
+    cap.state = dump::State::Done;
+    assert(cap.Arm(42, 7, 1, 32));
+    dump::Descriptor descriptors[2]{};
+    uint8_t descriptorWords[32]{};
+    cap.jobs = job; cap.pushes = captured; cap.words = descriptorWords;
+    cap.start = start; cap.end = end; cap.objects = objects; cap.descriptors = descriptors;
+    __atomic_store_n(&g_execCapturePid, 42, __ATOMIC_RELEASE);
+    assert(Exe(file, ca.channel, {{0x100000, sizeof(descriptorWords), 0}}) == 0);
+    assert(cap.ndescriptors == 2 && reads == 4);
+    assert(descriptors[0].va == 0x101000 && descriptors[0].reason == dump::Captured &&
+           descriptors[0].value == ((uint64_t{4} << 45) | (0x102000 >> 4)));
+    assert(descriptors[1].va == 0x102000 && descriptors[1].reason == dump::Vram && !descriptors[1].value);
+    file.Close();
+    cap = {};
+    g_execCaptureOps = {};
+}
+
 static void TestExec(const DeviceInfo& dev) {
     g_fake.vram.Init(0x140000000ull, 0x140000000ull + (8ull << 20));
     static File f; f.Init(&dev, &kFakeBe);
-    NvVmInit vm{0xff00000000ull, (1ull << 40) - 0xff00000000ull}; assert(NvIo(f, NV_VM_INIT, &vm, sizeof(vm)) == 0);
+    NvVmInit vm{kKernelVaBase, kVasLimit - kKernelVaBase}; assert(NvIo(f, NV_VM_INIT, &vm, sizeof(vm)) == 0);
     NvChannelAlloc ca{}; ca.tt_ctxdma_handle = 0x01; assert(NvIo(f, NV_CHANNEL_ALLOC, &ca, sizeof(ca)) == 0);
     Channel* c = FindChannel(f, ca.channel); assert(c && g_fake.chans.count(c->hw) && g_fake.chans[c->hw].vas == f.vas && g_fake.chans[c->hw].engine == 1);
     auto& hw = g_fake.chans[c->hw];
@@ -358,11 +1109,65 @@ static void TestExec(const DeviceInfo& dev) {
     assert(g_fake.chans.empty() && g_fake.chans_destroyed == 3 && g_fake.vram_used() == 0 && g_fake.sys.empty());
 }
 
+// ---- GPU statistics (nv_gpu_stats.h) through EXEC: where the three stamps are taken ---------
+static uint64_t g_statsNow = 0;
+static void TestGpuStats(const DeviceInfo& dev) {
+    auto& stats = nvgpustats::g_stats;
+    static const nvgpustats::Hooks hooks{[] { return g_statsNow; }, nullptr, nullptr};
+    g_fake.vram.Init(0x140000000ull, 0x140000000ull + (8ull << 20));
+    static File f; f.Init(&dev, &kFakeBe);
+    NvVmInit vm{kKernelVaBase, kVasLimit - kKernelVaBase}; assert(NvIo(f, NV_VM_INIT, &vm, sizeof(vm)) == 0);
+    const uint32_t next = g_fake.next_chan; g_fake.next_chan = 5; assert(!g_fake.chans.count(5));   // a slot the statistics track
+    NvChannelAlloc ca{}; ca.tt_ctxdma_handle = 0x01; assert(NvIo(f, NV_CHANNEL_ALLOC, &ca, sizeof(ca)) == 0);
+    g_fake.next_chan = next;
+    Channel* c = FindChannel(f, ca.channel); assert(c && c->hw == 5);
+    auto& hw = g_fake.chans[c->hw];
+    NvGetparam g{GP_PCI_DEVICE, 0};
+    auto pump = [&] { assert(NvIo(f, NV_GETPARAM, &g, sizeof(g)) == 0); };
+    static nvgpustats::Snapshot s;
+    // off: a job carries no stamps and nothing is counted
+    stats.SetHooks(&hooks); g_statsNow = 500;
+    assert(!stats.Enabled() && Exe(f, ca.channel, {{0x100000, 8, 0}}) == 0 && c->in_count == 1);
+    assert(c->inflight[c->in_head].queued_us == 0 && c->inflight[c->in_head].submit_us == 0);
+    // turned on with that job in flight: its completion is ignored
+    g_statsNow = 1000; stats.SetEnabled(true);
+    hw.completed = 1; pump(); assert(c->in_count == 0);
+    stats.Sample(&s); assert(s.enabled && s.chan[5].jobs == 0 && s.chan[5].in_flight == 0);
+    // queued at EXEC behind a pending wait fence, submitted by a later pump, retired by another
+    DrmSyncobjCreate sy{0, 0}; assert(Io(f, NR_SYNCOBJ_CREATE, sy) == 0);
+    GpuFence* gate = GpuFenceCreate(false);
+    { GpuSync* x = f.syncs.Get(sy.handle); assert(GpuSyncReplace(x, gate)); GpuSyncUnref(x); }
+    assert(Exe(f, ca.channel, {{0x200000, 8, 0}}, {{SYNC_SYNCOBJ, sy.handle, 0}}) == 0 && c->job_count == 1 && c->jobs[c->job_head]->queued_us == 1000);
+    g_statsNow = 1400; assert(GpuFenceComplete(gate, true)); GpuFenceUnref(gate);
+    pump(); assert(c->job_count == 0 && c->in_count == 1 && c->inflight[c->in_head].submit_us == 1400);
+    g_statsNow = 2400; stats.Sample(&s);   // in flight at the sample
+    assert(s.chan[5].jobs == 0 && s.chan[5].in_flight == 1 && s.chan[5].active_us == 1000 && s.any_active_us == 1000);
+    g_statsNow = 3400; pump(); assert(c->in_count == 1);   // the GPU has not released the seqno: still in flight
+    g_statsNow = 3900; hw.completed = 2; pump(); assert(c->in_count == 0);
+    // two more in flight together (submitted directly by EXEC), retired by one pump
+    assert(Exe(f, ca.channel, {{0x300000, 8, 0}}) == 0);
+    g_statsNow = 4100; assert(Exe(f, ca.channel, {{0x400000, 8, 0}}) == 0 && c->in_count == 2);
+    g_statsNow = 4900; hw.completed = 4; pump(); assert(c->in_count == 0);
+    g_statsNow = 6000; stats.Sample(&s);
+    const auto& cs = s.chan[5];
+    assert(s.window_us == 5000 && cs.jobs == 3 && cs.in_flight == 0 && cs.peak == 2);
+    assert(cs.queue.sum == 400 && cs.queue.max == 400 && cs.gpu.sum == 2500 + 1000 + 800 && cs.gpu.max == 2500 && cs.total.max == 2900);
+    assert(cs.hist[nvgpustats::HistBucket(2500)] == 1 && cs.hist[nvgpustats::HistBucket(1000)] == 1 && cs.hist[nvgpustats::HistBucket(800)] == 1);
+    assert(cs.active_us == 2500 + 1000 && s.any_active_us == 3500 && s.contended_us == 0);
+    // teardown retires what is in flight, so the channel does not stay active
+    assert(Exe(f, ca.channel, {{0x500000, 8, 0}}) == 0 && c->in_count == 1);
+    g_statsNow = 6200; f.Close();
+    g_statsNow = 7000; stats.Sample(&s);
+    assert(s.chan[5].jobs == 4 && s.chan[5].in_flight == 0 && s.chan[5].active_us == 3700 && s.active_chans == 0);
+    stats.SetEnabled(false); stats.SetHooks(nullptr);
+    assert(g_fake.chans.empty() && g_fake.vram_used() == 0);
+}
+
 // ---- PRIME (nv_drm_prime.h): export/import between files, ownership, implicit fences --------
 static void TestPrime(const DeviceInfo& dev) {
     g_fake.vram.Init(0x140000000ull, 0x140000000ull + (8ull << 20));
     static File a, b; a.Init(&dev, &kFakeBe); b.Init(&dev, &kFakeBe);
-    NvVmInit vm{0xff00000000ull, (1ull << 40) - 0xff00000000ull};
+    NvVmInit vm{kKernelVaBase, kVasLimit - kKernelVaBase};
     assert(NvIo(a, NV_VM_INIT, &vm, sizeof(vm)) == 0 && NvIo(b, NV_VM_INIT, &vm, sizeof(vm)) == 0);
     {   DrmGetCap c{DRM_CAP_PRIME, 0}; assert(Io(a, NR_GET_CAP, c) == 0 && c.value == (DRM_PRIME_CAP_IMPORT | DRM_PRIME_CAP_EXPORT)); }
     // a block-linear VRAM render target (kind 0x06, tile_mode = GOB height log2 5) and a linear GART buffer
@@ -464,7 +1269,143 @@ static void TestPrime(const DeviceInfo& dev) {
     b.Close(); assert(g_fake.sys.empty());
 }
 
+// Past the old fixed tables (2048 BOs / 2048 mappings; Witcher 3 under vkd3d-proton hit them):
+// BOs span several lazily added chunks, the mapping array grows, unmaps in any order keep it
+// sorted, the BO cap fails cleanly with ENOSPC, and Close frees everything.
+static void TestScale(const DeviceInfo& dev) {
+    static File f; f.Init(&dev, &kFakeBe);
+    NvVmInit vm{kKernelVaBase, kVasLimit - kKernelVaBase}; assert(NvIo(f, NV_VM_INIT, &vm, sizeof(vm)) == 0);
+    const size_t sys0 = g_fake.sys.size();
+    constexpr uint32_t N = 5000;
+    std::vector<uint32_t> h(N);
+    for (uint32_t i = 0; i < N; ++i) { h[i] = NewBo(f, kPage, GEM_DOMAIN_GART); assert(h[i] == i + 1); }
+    assert(f.bos.capacity() == 5 * kBoChunk && FindBo(f, 4097) && FindBo(f, 4097)->handle == 4097);
+    for (uint32_t i = 0; i < N; ++i) assert(Bind(f, {Map(h[N - 1 - i], 0x100000000ull + uint64_t(N - 1 - i) * 0x10000, kPage)}) == 0);   // descending VA: inserts at the front
+    assert(f.nmaps == N && f.cap_maps >= N);
+    for (uint32_t i = 1; i < f.nmaps; ++i) assert(f.maps[i - 1].va < f.maps[i].va);
+    auto& pt = g_fake.vas[f.vas];
+    assert(pt.size() == N && pt[0x100000000ull + 4321 * 0x10000].pa == (FindBo(f, h[4321])->backing << 20));
+    for (uint32_t i = 0; i < N; i += 2) assert(Bind(f, {Unmap(0x100000000ull + uint64_t(i) * 0x10000, kPage)}) == 0);
+    assert(f.nmaps == N / 2);
+    for (uint32_t i = 1; i < f.nmaps; ++i) assert(f.maps[i - 1].va < f.maps[i].va);
+    for (uint32_t i = 0; i < N; ++i) { GemClose c{h[i], 0}; assert(Io(f, NR_GEM_CLOSE, c) == 0); }
+    assert(g_fake.sys.size() == sys0 + N / 2);   // the still-mapped half keeps its memory
+    // freed handles are reused before the table grows
+    const uint32_t r = NewBo(f, kPage, GEM_DOMAIN_GART); assert(r && r <= f.bos.capacity() && f.bos.capacity() == 5 * kBoChunk);
+    f.Close();
+    assert(f.maps == nullptr && f.bos.capacity() == 0 && g_fake.sys.size() == sys0);
+
+    static File g; g.Init(&dev, &kFakeBe);
+    for (uint32_t i = 0; i < kMaxBos; ++i) assert(NewBo(g, kPage, GEM_DOMAIN_GART) == i + 1);
+    GemNew n{}; n.info.size = kPage; n.info.domain = GEM_DOMAIN_GART;
+    assert(NvIo(g, NV_GEM_NEW, &n, sizeof(n)) == kENOSPC && g_fake.sys.size() == sys0 + kMaxBos);
+    g.Close();
+    assert(g_fake.sys.size() == sys0);
+    std::printf("scale: %u BOs / mappings, BO cap %u\n", N, kMaxBos);
+}
+
+// 28 Nov: ioctl lock classes for the live node, a synchronous VM_BIND revalidating after a sleep
+// that dropped the file lock, and syncobj ioctls racing locked GEM traffic without the lock.
+static File* g_relock_file; static uint32_t g_relock_bo; static GpuFence* g_relock_gate; static int g_relock_sleeps;
+static void TestIoctlLocks(const DeviceInfo& dev) {
+    assert(IoctlLockClass(Cmd(NR_SYNCOBJ_CREATE, sizeof(DrmSyncobjCreate))) == IoctlLock::None);
+    assert(IoctlLockClass(Cmd(NR_SYNCOBJ_RESET, sizeof(DrmSyncobjArray))) == IoctlLock::None);
+    assert(IoctlLockClass(Cmd(NR_SYNCOBJ_TIMELINE_SIGNAL, sizeof(DrmTimelineArray))) == IoctlLock::None);
+    assert(IoctlLockClass(Cmd(NR_GET_CAP, sizeof(DrmGetCap))) == IoctlLock::None);
+    assert(IoctlLockClass(Cmd(NR_SYNCOBJ_WAIT, sizeof(DrmSyncobjWait))) == IoctlLock::Wait);
+    assert(IoctlLockClass(Cmd(NR_SYNCOBJ_TIMELINE_WAIT, sizeof(DrmTimelineWait))) == IoctlLock::Wait);
+    assert(IoctlLockClass(Cmd(kDrmCommandBase + NV_VM_BIND, sizeof(VmBind))) == IoctlLock::File);
+    assert(IoctlLockClass(Cmd(kDrmCommandBase + NV_GEM_NEW, sizeof(GemNew))) == IoctlLock::File);
+    assert(IoctlLockClass(Cmd(kDrmCommandBase + NV_EXEC, sizeof(Exec))) == IoctlLock::File);
+    assert(IoctlLockClass(Cmd(NR_GEM_CLOSE, sizeof(GemClose))) == IoctlLock::File);
+    assert(IoctlLockClass(0x5401) == IoctlLock::File);   // not a DRM ioctl
+
+    static File f; f.Init(&dev, &kFakeBe);
+    NvVmInit vm{kKernelVaBase, kVasLimit - kKernelVaBase}; assert(NvIo(f, NV_VM_INIT, &vm, sizeof(vm)) == 0);
+    auto& pt = g_fake.vas[f.vas];
+    {   // sync VM_BIND behind a queued async bind: the BO closes while the bind sleeps unlocked
+        const uint32_t h = NewBo(f, 8192, GEM_DOMAIN_GART); assert(h);
+        DrmSyncobjCreate sa{0, 0}; assert(Io(f, NR_SYNCOBJ_CREATE, sa) == 0);
+        GpuFence* gate = GpuFenceCreate(false);
+        { GpuSync* s = f.syncs.Get(sa.handle); assert(GpuSyncReplace(s, gate)); GpuSyncUnref(s); }
+        assert(Bind(f, {Sparse(0x50000000, kPage)}, VM_BIND_RUN_ASYNC, {{SYNC_SYNCOBJ, sa.handle, 0}}) == 0 && f.job_count == 1);
+        g_relock_file = &f; g_relock_bo = h; g_relock_gate = gate; g_relock_sleeps = 0;
+        const UserAccess other{nullptr, U.read, U.write, U.now_ns, [](void*) {
+            if (g_relock_sleeps++ == 0) {   // another thread, while the file lock is released
+                GemClose c{g_relock_bo, 0}; assert(Ioctl(*g_relock_file, U, Cmd(NR_GEM_CLOSE, sizeof(c)), uint64_t(&c)) == 0);
+                assert(GpuFenceComplete(g_relock_gate, true));
+            }
+            g_now += 1000000; return true; }};
+        std::vector<BindOp> ops{Map(h, 0x60000000, kPage)};
+        VmBind v{}; v.op_count = 1; v.op_ptr = uint64_t(ops.data());
+        assert(Ioctl(f, other, Cmd(kDrmCommandBase + NV_VM_BIND, sizeof(v)), uint64_t(&v)) == kENOENT);
+        assert(g_relock_sleeps == 1 && f.job_count == 0 && !pt.count(0x60000000) && pt.count(0x50000000));
+        assert(Bind(f, {Unmap(0x50000000, kPage, true)}) == 0);
+        GpuFenceUnref(gate);
+        DrmSyncobjDestroy d{sa.handle, 0}; assert(Io(f, NR_SYNCOBJ_DESTROY, d) == 0);
+    }
+    {   // unlocked syncobj ioctls (pump=false) race locked GEM_NEW/GEM_CLOSE on the same file
+        std::atomic<bool> stop{false}; std::atomic<int> failures{0}, rounds{0};
+        std::vector<std::thread> ts;
+        for (int t = 0; t < 4; ++t) ts.emplace_back([&] {
+            while (!stop) {
+                auto io = [&](uint32_t nr, auto& x) { return Ioctl(f, U, Cmd(nr, sizeof(x)), uint64_t(&x), false); };
+                DrmSyncobjCreate c{0, 0}; if (io(NR_SYNCOBJ_CREATE, c) || !c.handle) { ++failures; continue; }
+                uint32_t h = c.handle; DrmSyncobjArray a{uint64_t(&h), 1, 0};
+                if (io(NR_SYNCOBJ_SIGNAL, a)) ++failures;
+                DrmSyncobjWait w{uint64_t(&h), 0, 1, DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL, 0, 0, 0};
+                if (io(NR_SYNCOBJ_WAIT, w)) ++failures;
+                uint64_t pt0 = 7; DrmTimelineArray q{uint64_t(&h), uint64_t(&pt0), 1, 0};
+                if (io(NR_SYNCOBJ_QUERY, q)) ++failures;
+                if (io(NR_SYNCOBJ_RESET, a)) ++failures;
+                DrmSyncobjDestroy d{h, 0}; if (io(NR_SYNCOBJ_DESTROY, d)) ++failures;
+                ++rounds;
+            }
+        });
+        std::mutex fileLock;
+        for (int i = 0; i < 3000; ++i) {
+            std::lock_guard<std::mutex> g(fileLock);
+            const uint32_t h = NewBo(f, 4096, GEM_DOMAIN_GART); assert(h);
+            GemClose c{h, 0}; assert(Io(f, NR_GEM_CLOSE, c) == 0);
+        }
+        while (rounds < 2000) std::this_thread::yield();
+        stop = true; for (auto& t : ts) t.join();
+        assert(failures == 0);
+        uint32_t live = 0; for (uint32_t id = 1; id < 1u << 20 && live == 0; id += 997) if (GpuSync* s = f.syncs.Get(id)) { GpuSyncUnref(s); ++live; }
+        DrmSyncobjCreate c{0, 0}; assert(Io(f, NR_SYNCOBJ_CREATE, c) == 0 && c.handle);   // table still has room (no leaked slots)
+    }
+    f.Close();
+    assert(g_fake.vram_used() == 0 && g_fake.sys.empty());
+}
+
+static void TestBar1Pool() {
+    using namespace brook::nvbar1;
+    static_assert(DisplayFits(16384, 2160, 0, 255 * kMiB, kApertureBytes));
+    static_assert(!DisplayFits(16384, 2304, 0, 255 * kMiB, kApertureBytes));
+    static_assert(!DisplayFits(16384, 2160, 4 * kMiB, 255 * kMiB, kApertureBytes));
+    static_assert(!DisplayFits(16384, 2160, 0, 254 * kMiB, kApertureBytes));
+    static_assert(!OverlapsWc(0, kPoolBegin));
+    static_assert(OverlapsWc(kPoolBegin - 4, 8));
+    static_assert(OverlapsWc(kPoolEnd, 4096));
+    static_assert(!OverlapsWc(kWcEnd, 4096));
+
+    VramHeap pool;
+    pool.Init(kPoolBegin, kPoolEnd);
+    uint64_t first = 0, rest = 0;
+    assert(pool.Alloc(4096, 2 * kMiB, &first) && first == kPoolBegin);
+    assert(pool.Alloc(kBytes - VramHeap::kGranule, 4096, &rest));
+    uint64_t other = 0;
+    assert(!pool.Alloc(4096, 4096, &other) && !pool.Release(kPoolEnd, 4096));
+    assert(pool.Release(first, 4096) && pool.Release(rest, kBytes - VramHeap::kGranule));
+    assert(pool.Alloc(kBytes, 4096, &other) && other == first);
+}
+
 int main() {
+    TestBar1Pool();
+    TestFixedBarOverflow();
+    TestBar1ProgramFilter();
+    TestBar1SizeCap();
+    TestStaticBar1();
     TestVramHeap();
     DeviceInfo dev;
     dev.valid = true; dev.chipset = 0x164; dev.revision = 0xa1; dev.pci_device = 0x1e87;
@@ -491,11 +1432,47 @@ int main() {
         w.flags = DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL; assert(Io(f, NR_SYNCOBJ_WAIT, w) == kEINVAL);   // no fence, no WAIT_FOR_SUBMIT
         w.flags |= DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT; w.timeout_nsec = int64_t(g_now + 3000000);
         assert(Io(f, NR_SYNCOBJ_WAIT, w) == kETIME);
+        struct Arrival {
+            GpuSync* sync;
+            GpuFence* fence;
+            uint64_t deadline;
+            unsigned waits = 0;
+        } event{f.syncs.Get(h), GpuFenceCreate(true), uint64_t(w.timeout_nsec)};
+        assert(event.sync && event.fence);
+        event.deadline = g_now + 3000000;
+        w.timeout_nsec = int64_t(event.deadline);
+        UserAccess notified = U;
+        notified.ctx = &event;
+        notified.now_ns = [](void* ctx) {
+            auto& e = *static_cast<Arrival*>(ctx);
+            // The fence is published after the ioctl checked for it and
+            // before the thread registers to sleep.
+            assert(!e.waits && GpuSyncReplace(e.sync, e.fence));
+            return g_now;
+        };
+        notified.sleep_tick = [](void*) -> bool { assert(false); return false; };
+        notified.sleep_retire = [](void* ctx, uint64_t generation, uint64_t deadline) {
+            auto& e = *static_cast<Arrival*>(ctx);
+            BdwGpuWaiter waiter{};
+            assert(deadline == e.deadline && GpuRetireEventArm(generation, waiter) == BdwWaitArm::Stale);
+            ++e.waits;
+            return true;
+        };
+        assert(SyncobjWait(f, notified, uint64_t(&w)) == 0 && event.waits == 1);
+        GpuFenceUnref(event.fence);
+        GpuSyncUnref(event.sync);
         assert(Io(f, NR_SYNCOBJ_SIGNAL, r) == 0 && Io(f, NR_SYNCOBJ_WAIT, w) == 0);
         DrmSyncobjDestroy d{h, 0}; assert(Io(f, NR_SYNCOBJ_DESTROY, d) == 0 && Io(f, NR_SYNCOBJ_DESTROY, d) == kEINVAL);
     }
     {   // nouveau_ws_device_new order: VM_INIT, NVIF device NEW, GETPARAMs, DEVICE_INFO
-        NvVmInit vm{0xff00000000ull, (1ull << 40) - 0xff00000000ull};
+        NvVmInit high{kKernelVaBase + 4096, kVasLimit - kKernelVaBase - 4096};
+        assert(NvIo(f, NV_VM_INIT, &high, sizeof(high)) == kEINVAL && !f.vm_init);
+        NvVmInit overflow{kKernelVaBase, uint64_t(0) - 4096};
+        assert(NvIo(f, NV_VM_INIT, &overflow, sizeof(overflow)) == kEINVAL && !f.vm_init);
+        assert(ClientVaRange(kKernelVaBase - 4096, 4096));
+        assert(!ClientVaRange(kKernelVaBase - 4096, 8192));
+        assert(!ClientVaRange(kKernelVaBase, 4096));
+        NvVmInit vm{kKernelVaBase, kVasLimit - kKernelVaBase};
         assert(NvIo(f, NV_VM_INIT, &vm, sizeof(vm)) == 0 && NvIo(f, NV_VM_INIT, &vm, sizeof(vm)) == kEBUSY);
         struct { NvifIoctl io; NvifNew nw; uint8_t dev[16]; } an{};
         an.io.type = NVIF_NEW; an.io.owner = 0xff; an.nw.oclass = NV_DEVICE; an.nw.object = 0x1234; an.nw.token = 0x1234;
@@ -505,6 +1482,10 @@ int main() {
         g = {GP_EXEC_PUSH_MAX, 0}; assert(NvIo(f, NV_GETPARAM, &g, sizeof(g)) == 0 && g.value == 512);
         g = {GP_VRAM_BAR_SIZE, 0}; assert(NvIo(f, NV_GETPARAM, &g, sizeof(g)) == 0 && g.value == (256ull << 20));
         g = {GP_HAS_VMA_TILEMODE, 7}; assert(NvIo(f, NV_GETPARAM, &g, sizeof(g)) == 0 && g.value == 0);
+        // opt-in: with tiled BOs reported NVK allocates images with their kind and exposes modifiers
+        const_cast<DeviceInfo*>(f.dev)->tiled_bos = true;
+        g = {GP_HAS_VMA_TILEMODE, 7}; assert(NvIo(f, NV_GETPARAM, &g, sizeof(g)) == 0 && g.value == 1);
+        const_cast<DeviceInfo*>(f.dev)->tiled_bos = false;
         g = {99, 0}; assert(NvIo(f, NV_GETPARAM, &g, sizeof(g)) == kEINVAL);
         struct { NvifIoctl io; NvifMthd m; NvDeviceInfo info; } mi{};
         mi.io.type = NVIF_MTHD; mi.io.owner = 0xff; mi.io.object = 0x1234; mi.m.method = NV_DEVICE_V0_INFO;
@@ -543,8 +1524,20 @@ int main() {
     }
     f.Close();
     TestMemory(dev);
+    TestIoctlLocks(dev);
+    TestScale(dev);
     TestExec(dev);
+    TestExecDump(dev);
     TestPrime(dev);
+    TestInvalidateRetirement(dev);
+    TestConcurrentVmIsolation(dev);
+    TestTopologyDrain(dev, false);
+    TestTopologyDrain(dev, true);
+    assert(ExecPushLimit(&dev) == 512);
+    dev.gart_l2_cache = true;
+    assert(ExecPushLimit(&dev) == 509);
+    dev.gart_l2_cache = false;
+    TestGpuStats(dev);
     std::printf("test_nv_drm_core: OK\n");
     return 0;
 }

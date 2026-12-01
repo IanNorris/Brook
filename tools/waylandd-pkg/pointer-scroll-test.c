@@ -132,6 +132,50 @@ static void check_scroll(uint32_t version) {
         }
     }
 
+    for (int step = -1; step <= 1; step += 2) {
+        const uint32_t axis = WL_POINTER_AXIS_HORIZONTAL_SCROLL;
+        for (unsigned fine = 0; fine <= 1; ++fine) {
+            event = (struct brook_wm_event){.type = EVT_MOUSE_SCROLL, .ascii = (uint8_t)step};
+            if (fine) {
+                event.mods = BROOK_WM_SCROLL_FINE;
+                event.y = step * 120;
+                event.reserved = 28u << 16 | 36u;
+            }
+            dispatch_window_event(&surface, &event, 103);
+            wire = read_wire(display, sockets[1]);
+            if (version >= 5) expect(&wire, WL_POINTER_AXIS_SOURCE, 1, (uint32_t)WL_POINTER_AXIS_SOURCE_WHEEL);
+            if (version >= 8) expect(&wire, WL_POINTER_AXIS_VALUE120, 2, axis, (uint32_t)(step * 120));
+            else if (version >= 5) expect(&wire, WL_POINTER_AXIS_DISCRETE, 2, axis, (uint32_t)step);
+            expect(&wire, WL_POINTER_AXIS, 3, 103u, axis, (uint32_t)(step * 10 * 256));
+            if (version >= 5) expect(&wire, WL_POINTER_FRAME, 0);
+            assert(wire.pos == wire.count);
+        }
+    }
+
+    for (uint32_t button = 3; button <= 4; ++button) {
+        event = (struct brook_wm_event){.type = EVT_MOUSE_BTN_DOWN, .scan = button, .x = 36 + button, .y = 28};
+        dispatch_window_event(&surface, &event, 103);
+        wire = read_wire(display, sockets[1]);
+        expect(&wire, WL_POINTER_MOTION, 3, 103u, (36u + button) * 256, 28u * 256);
+        if (version >= 5) expect(&wire, WL_POINTER_FRAME, 0);
+        expect(&wire, WL_POINTER_BUTTON, 4, g_serial - 1, 103u, 0x110u + button,
+               (uint32_t)WL_POINTER_BUTTON_STATE_PRESSED);
+        if (version >= 5) expect(&wire, WL_POINTER_FRAME, 0);
+        assert(wire.pos == wire.count && seat->buttons == (1u << button));
+
+        event.type = EVT_MOUSE_BTN_UP;
+        dispatch_window_event(&surface, &event, 103);
+        wire = read_wire(display, sockets[1]);
+        expect(&wire, WL_POINTER_BUTTON, 4, g_serial - 1, 103u, 0x110u + button,
+               (uint32_t)WL_POINTER_BUTTON_STATE_RELEASED);
+        if (version >= 5) expect(&wire, WL_POINTER_FRAME, 0);
+        assert(wire.pos == wire.count && seat->buttons == 0);
+    }
+    event.type = EVT_MOUSE_BTN_DOWN;
+    event.scan = 5;
+    dispatch_window_event(&surface, &event, 103);
+    assert(read_wire(display, sockets[1]).count == 0 && seat->buttons == 0);
+
     /* An exit ends only the axis that actually moved on this surface. */
     event = (struct brook_wm_event){
         .type = EVT_MOUSE_SCROLL, .mods = BROOK_WM_SCROLL_FINE | BROOK_WM_SCROLL_FINGER,

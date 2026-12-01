@@ -1,6 +1,7 @@
 #pragma once
 #include <stdint.h>
 #include "input.h"
+#include "media_keys.h"
 
 // Desktop-wide keyboard shortcuts, decided before any focused client, raw
 // grabber or pointer-capturing game sees a key. Pure state machine: the
@@ -34,6 +35,11 @@ enum class GlobalShortcutAction : uint8_t {
     DockFocusedWindow, // Super+Shift+S: dock the focused window, or return the page
     CloseDock,         // Escape while the dock is open and unpinned
     CloseWindowMenu,   // Escape while a window menu is open
+    VolumeUp,          // volume keys: the desktop owns the master volume;
+    VolumeDown,        // Up/Down auto-repeat, Mute toggles once per press
+    VolumeMute,
+    ToggleAgentChat,
+    AgentChatKey,
 };
 
 struct GlobalShortcutResult {
@@ -51,12 +57,14 @@ struct GlobalShortcutContext {
     bool launcherPrompt = false;  // launcher power confirmation showing
     bool dockDismissible = false; // side dock open and unpinned: Escape hides it
     bool windowMenuOpen = false;  // a title bar's window menu: Escape closes it
+    bool agentChatAvailable = false;
+    bool agentChatFocused = false;
 };
 
 class GlobalShortcuts {
 public:
     static constexpr uint8_t ScEscape = 0x01, ScTab = 0x0F, ScQ = 0x10, ScE = 0x12,
-        ScP = 0x19, ScEnter = 0x1C, ScS = 0x1F, ScG = 0x22, ScF4 = 0x3E;
+        ScP = 0x19, ScEnter = 0x1C, ScA = 0x1E, ScS = 0x1F, ScG = 0x22, ScF4 = 0x3E;
 
     static bool IsSuper(uint8_t scan) { return scan == SC_LSUPER || scan == SC_RSUPER; }
     // Shift, Ctrl, Alt and Caps Lock (set 1, both sides): state, not keys.
@@ -78,7 +86,7 @@ public:
             } else {
                 const bool held = (m_super & bit) != 0;
                 m_super &= static_cast<uint8_t>(~bit);
-                if (held && !m_super && !m_superChord)
+                if (held && !m_super && !m_superChord && !context.agentChatFocused)
                     r.action = GlobalShortcutAction::ToggleLauncher;
             }
             return r;
@@ -86,11 +94,37 @@ public:
         if (!press) {
             if (scan == ScEscape) m_escapeHeld = m_taskManagerChord = false;
             if (Swallowed(scan)) { SetSwallowed(scan, false); r.deliver = false; }
+            SetDelivered(scan, false);
             return r;
         }
         if (m_super) m_superChord = true;
+        if (IsVolumeKey(scan)) {
+            // Never reaches clients (or the launcher), whatever is focused.
+            const bool repeat = Swallowed(scan);
+            SetSwallowed(scan, true);
+            r.deliver = false;
+            if (scan == SC_MUTE) r.action = repeat ? GlobalShortcutAction::None : GlobalShortcutAction::VolumeMute;
+            else r.action = scan == SC_VOLUMEUP ? GlobalShortcutAction::VolumeUp : GlobalShortcutAction::VolumeDown;
+            return r;
+        }
         const bool super = m_super || (mods & INPUT_MOD_SUPER);
         const bool alt = (mods & INPUT_MOD_ALT) != 0;
+        if (context.agentChatAvailable && super && scan == ScA) {
+            if (!Swallowed(scan) && !Delivered(scan)) r.action = GlobalShortcutAction::ToggleAgentChat;
+            if (!Delivered(scan)) SetSwallowed(scan, true);
+            r.deliver = false;
+            return r;
+        }
+        if (context.agentChatFocused) {
+            // A held key that the app already saw must still release there.
+            if (!Delivered(scan)) {
+                SetSwallowed(scan, true);
+                r.action = GlobalShortcutAction::AgentChatKey;
+                r.key = scan;
+            }
+            r.deliver = false;
+            return r;
+        }
         if (scan == ScEscape) {
             if (!m_escapeHeld && !super && !alt && (mods & INPUT_MOD_CTRL) && (mods & INPUT_MOD_SHIFT)) {
                 m_taskManagerChord = true;
@@ -142,6 +176,7 @@ public:
             SetSwallowed(scan, true);
             r.deliver = false;
         }
+        if (r.deliver) SetDelivered(scan, true);
         return r;
     }
 
@@ -150,6 +185,13 @@ public:
     bool SuperHeld() const { return m_super != 0; }
 
 private:
+    bool Delivered(uint8_t scan) const { return (m_delivered[scan >> 5] >> (scan & 31)) & 1u; }
+    void SetDelivered(uint8_t scan, bool on) {
+        const uint32_t bit = 1u << (scan & 31);
+        if (on) m_delivered[scan >> 5] |= bit;
+        else m_delivered[scan >> 5] &= ~bit;
+    }
+    uint32_t m_delivered[8]{};
     bool Swallowed(uint8_t scan) const { return (m_swallowed[scan >> 5] >> (scan & 31)) & 1u; }
     void SetSwallowed(uint8_t scan, bool on) {
         const uint32_t bit = 1u << (scan & 31);

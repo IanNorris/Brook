@@ -87,7 +87,21 @@ TEST_MAIN("pmm", {
     // -----------------------------------------------------------------------
     // Ownership tracking tests — requires full heap stack
     // -----------------------------------------------------------------------
-    brook::VmmInit();
+    ASSERT_TRUE(brook::VmmInit(brook::test::g_protocol));
+    if(totalPages>(20ull<<30)/4096){
+        const auto hi=brook::PmmAllocPage(brook::MemTag::User,1);
+        ASSERT_TRUE(hi.raw()>=(16ull<<30));
+        const auto alias=brook::PhysToVirt(hi);
+        auto* cell=reinterpret_cast<volatile uint64_t*>(alias.raw()+4088);
+        *cell=0x4142434445464748ull;
+        ASSERT_EQ(*cell,0x4142434445464748ull);
+        ASSERT_EQ(brook::VmmVirtToPhys(brook::KernelPageTable,alias+4088).raw(),hi.raw()+4088);
+        const auto lo=brook::PmmAllocPagesBelow(8,4ull<<30,brook::MemTag::Device,0,brook::PmmOwner::XhciDma);
+        ASSERT_TRUE(lo && lo.raw()+8*4096<=(4ull<<30));
+        for(unsigned i=0;i<8;++i)brook::PmmFreePage(lo+i*4096);
+        brook::SerialPrintf("PMM_HIGH_PASS frame=%lx dma32=%lx\n",hi.raw(),lo.raw());
+        brook::PmmFreePage(hi);
+    }
     brook::HeapInit();
     brook::PmmEnableTracking();
 

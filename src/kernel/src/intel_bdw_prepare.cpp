@@ -58,8 +58,6 @@ struct PrivatePages {
     bool alloc(BdwOwnedPage& out) {
         auto p=PmmAllocPage(MemTag::KernelData,KernelPid);
         if(!p.raw())return false;
-        // The boot direct map used here covers only the first 16 GiB.
-        if(p.raw()>=(uint64_t{16}<<30)){PmmFreePage(p);return false;}
         out={p.raw(),reinterpret_cast<uint8_t*>(PhysToVirt(p).raw())};return true;
     }
     void free(BdwOwnedPage p){PmmFreePage(PhysicalAddress(p.dma));}

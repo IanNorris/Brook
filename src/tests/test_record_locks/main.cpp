@@ -151,7 +151,45 @@ static void fdLifecycle() {
     CHECK(query(object.recordLocks,b,0,99,1)); // Forced reclaim of already-closed slot is not another close.
     release(object.recordLocks,a);
 }
+// flock(2): whole-file locks owned by open file descriptions (identities, not
+// processes), in a table separate from fcntl record locks.
+static void flockDescriptions() {
+    RecordLockTable table{};
+    constexpr uint64_t d1=11,d2=12,d3=13;
+    CHECK(FlockApply(table,d1,3)==-22);CHECK(FlockApply(table,0,2)==-22);
+    CHECK(FlockApply(table,d1,1)==0);CHECK(FlockApply(table,d2,1)==0);    // shared + shared
+    CHECK(FlockApply(table,d3,2)==-11);                                  // exclusive vs shared
+    CHECK(FlockApply(table,d1,2)==-11);                                  // conversion blocked by d2...
+    CHECK(FlockApply(table,d3,2)==-11);                                  // ...and d1 kept its shared lock
+    CHECK(FlockApply(table,d2,8)==0);CHECK(FlockApply(table,d2,8)==0);    // unlock is idempotent
+    CHECK(FlockApply(table,d1,2)==0);                                    // upgrade once alone
+    CHECK(FlockApply(table,d2,1)==-11);CHECK(FlockApply(table,d3,2)==-11);
+    CHECK(FlockApply(table,d1,2)==0);                                    // relock same type
+    CHECK(FlockApply(table,d1,1)==0);CHECK(FlockApply(table,d2,1)==0);    // downgrade admits readers
+    FlockRelease(table,d1);FlockRelease(table,d2);                       // last close of each description
+    CHECK(FlockApply(table,d3,2)==0);
+    RecordLockTable records{};CHECK(set(records,a,0,99,1)==0);           // fcntl locks are independent
+    CHECK(FlockApply(table,d3,8)==0);CHECK(!table.head);release(records,a);
+    failAfter=0;CHECK(FlockApply(table,d1,2)==-37);failAfter=-1;CHECK(!table.head);
+}
+// Mesa's foz cache protocol: append under LOCK_EX from several descriptions;
+// mutual exclusion means no two critical sections overlap.
+static void flockExclusion() {
+    RecordLockTable table{};std::atomic<int> inside{0},entered{0};std::atomic<bool> overlap{false};
+    std::vector<std::thread> threads;
+    for(uint64_t t=0;t<6;++t)threads.emplace_back([&,t] {
+        for(int i=0;i<2000;++i) {
+            const int op=(i%5==0)?1:2;
+            while(FlockApply(table,100+t,op)==-11)std::this_thread::yield();
+            if(op==2) { if(inside.fetch_add(1)!=0)overlap=true; ++entered; inside.fetch_sub(1); }
+            CHECK(FlockApply(table,100+t,8)==0);
+        }
+    });
+    for(auto& thread:threads)thread.join();
+    CHECK(!overlap);CHECK(entered==6*1600);CHECK(!table.head);
+}
 int main() {
     normalization();intervals();oracle();allocationFailure();fdLifecycle();concurrentOwners();
-    CHECK(allocations==0);std::puts("record locks: intervals/oracle/allocation/identity/logical-close PASS");
+    flockDescriptions();flockExclusion();
+    CHECK(allocations==0);std::puts("record locks: intervals/oracle/allocation/identity/logical-close/flock PASS");
 }

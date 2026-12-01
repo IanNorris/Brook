@@ -1,4 +1,4 @@
-#define _POSIX_C_SOURCE 200809L
+#define _GNU_SOURCE
 #include <errno.h>
 #include <signal.h>
 #include <stdio.h>
@@ -9,6 +9,17 @@
 #include <time.h>
 #include <unistd.h>
 #include "desktop_supervisor_restart.h"
+#include "gpu_window_source_abi.h"
+#if __has_include("brook_notification.h")
+#include "brook_notification.h"
+#else
+#include "../../src/shared/brook_notification.h"
+#endif
+
+static void notice_glass_fallback(void) {
+    (void)syscall(BROOK_SYS_CLEARWATER_SHELL, (long)BROOK_SHELL_NOTICE_EVENT,
+                  (long)BROOK_NOTICE_GLASS_FALLBACK, 0L, 0L, 0L, 0L);
+}
 
 static volatile sig_atomic_t stopping=0;
 static void stop(int signalNumber){
@@ -26,7 +37,7 @@ static bool monotonic_ns(uint64_t *ns){
 }
 
 int main(int argc,char **argv){
-    int partial=0,asyncPartial=0,traceSource=0,pipeline=0;
+    int partial=0,asyncPartial=0,traceSource=0,pipeline=0,nvNoBlur=0;
     const char *socketPath=NULL,*renderer=NULL,*nvIcd=NULL;
     for(int i=1;i<argc;++i){
         if(!strcmp(argv[i],"--partial") && !partial && !asyncPartial)partial=1;
@@ -35,22 +46,29 @@ int main(int argc,char **argv){
         else if(!strcmp(argv[i],"--pipeline") && !pipeline)pipeline=1;
         else if(!strcmp(argv[i],"--gpu-source") && !socketPath && i+1<argc)socketPath=argv[++i];
         else if(!strcmp(argv[i],"--nv-glass") && !nvIcd && i+1<argc)nvIcd=argv[++i];
+        else if(!strcmp(argv[i],"--nv-glass-no-blur") && !nvNoBlur)nvNoBlur=1;
         else if(!renderer && argv[i][0]!='-')renderer=argv[i];
         else return 2;
     }
     if(!renderer || renderer[0]!='/' || (socketPath && socketPath[0]!='/') || (traceSource && !socketPath) ||
-       (pipeline && !asyncPartial) || (nvIcd && (nvIcd[0]!='/' || partial || asyncPartial || socketPath))){
-        fprintf(stderr,"usage: brook-desktop-supervisor [--partial | --async-partial [--pipeline]] [--gpu-source /socket] [--trace-gpu-source] [--nv-glass /nvk-icd.json] /absolute/path/to/brook-desktop-renderer\n");return 2;
+       (pipeline && !asyncPartial) || (nvNoBlur && !nvIcd) || (nvIcd && (nvIcd[0]!='/' || partial || asyncPartial || socketPath))){
+        fprintf(stderr,"usage: brook-desktop-supervisor [--partial | --async-partial [--pipeline]] [--gpu-source /socket] [--trace-gpu-source] [--nv-glass /nvk-icd.json [--nv-glass-no-blur]] /absolute/path/to/brook-desktop-renderer\n");return 2;
     }
     if(nvIcd){
         if(access(nvIcd,R_OK)!=0){
             fprintf(stderr,"DESKTOP_SUPERVISOR_NV_FALLBACK ICD unavailable: %s\n",nvIcd);
+            notice_glass_fallback();
             return 0;
         }
         if(setenv("VK_DRIVER_FILES",nvIcd,1) || setenv("BROOK_RENDER_NV_GLASS","1",1) ||
-           setenv("BROOK_RENDER_BLUR","1",0) || setenv("BROOK_RENDER_PIPELINE","1",1) ||
+           setenv("BROOK_RENDER_BLUR",nvNoBlur?"0":"1",nvNoBlur) || setenv("BROOK_RENDER_PIPELINE","1",1) ||
            unsetenv("BROOK_RENDER_PARTIAL") || unsetenv("BROOK_RENDER_ASYNC_PARTIAL") ||
            unsetenv("BROOK_DESKTOP_GPU_SOCKET"))return 1;
+        if(access("/etc/waylandd-nv-glass-source",F_OK)==0){
+            if(setenv("BROOK_DESKTOP_GPU_SOCKET",BROOK_GPU_WINDOW_NV_SOCKET,1) ||
+               setenv("BROOK_RENDER_SELECTIVE_CAPTURE","1",1) ||
+               setenv("BROOK_RENDER_GPU_SOURCE_TRACE","1",1))return 1;
+        }
     }
 #ifdef BROOK_SUPERVISOR_DIAGNOSTIC_REUSE_BACKDROP
     if(setenv("BROOK_RENDER_REUSE_TILE_BACKDROP","1",1))return 1;
@@ -127,15 +145,19 @@ int main(int argc,char **argv){
             if(done<0){fprintf(stderr,"DESKTOP_SUPERVISOR_WAIT_FAILED errno=%d\n",errno);return 1;}
         }
         if(stopping)break;
-        if(nvIcd && pid>0 && WIFEXITED(status) && WEXITSTATUS(status)==78){
+        if(nvIcd && pid>0 && WIFEXITED(status) && WEXITSTATUS(status)==DESKTOP_NV_UNSUPPORTED){
             // Renderer rejected a permanent configuration, including dual-head.
             fprintf(stderr,"DESKTOP_SUPERVISOR_NV_FALLBACK renderer declined this configuration\n");
+            notice_glass_fallback();
             return 0;
         }
         const bool finished_ok=monotonic_ns(&finished_ns);
         const uint64_t runtime_ns=pid>0 && started_ok && finished_ok && finished_ns>=started_ns?
             finished_ns-started_ns:0;
         const unsigned delay=desktop_restart_delay(&restart,status,finished_ok,finished_ns,runtime_ns);
+        if(nvIcd && pid>0 && WIFEXITED(status) &&
+           (WEXITSTATUS(status)==DESKTOP_NV_RETRY || WEXITSTATUS(status)==DESKTOP_NV_COOLDOWN))
+            fprintf(stderr,"DESKTOP_SUPERVISOR_NV_REARM retry_s=%u\n",delay);
         if(pid>0)fprintf(stderr,"DESKTOP_SUPERVISOR_EXIT status=%d retry_s=%u\n",status,delay);
         sleep_seconds(delay);
     }

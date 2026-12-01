@@ -1,3 +1,5 @@
+#include "session_lock.h"
+#include "rtc.h"
 #include "boot_timing_runtime.h"
 #include "chrome_material.h"
 #include "chrome_alpha.h"
@@ -26,7 +28,7 @@
 #include "kvmclock.h"
 #include "tsc_clock.h"
 #include "compositor_scene.h"
-#include "cursor_composition.h"
+#include "cursor_artwork.h"
 #include "spinlock.h"
 #include "memory/mapping_fault_test.h"
 #include "process.h"
@@ -42,6 +44,8 @@
 #include "window.h"
 #include "nv_layer.h"
 #include "desktop_shell_surfaces.h"
+#include "system_notification.h"
+#include "agent_status.h"
 #include "desktop_disk_popup.h"
 #include "desktop_stats_popup.h"
 #include "shell_service.h"
@@ -477,6 +481,7 @@ static uint32_t g_debugFrameWindowId;
 static uint64_t g_debugFrameWindowIncarnation;
 static uint64_t g_debugFrameProtectionEpoch;
 static uint64_t g_captureSceneRevision=1;
+static uint64_t g_debugFrameSessionEpoch;
 static bool g_debugFrameOverlay=false;
 static bool g_debugFrameOverlayCursor=true;
 static uint32_t g_debugFrameFlags; // BROOK_DEBUG_FRAME_FLAG_* of the pending root capture
@@ -508,7 +513,8 @@ static constexpr uint64_t DEBUG_FRAME_LEASE_MS=30000;
 
 static void ExpireDebugFrameLocked()
 {
-    if (g_debugFrame.token && ApicTickCount()>=g_debugFrameDeadline)
+    if (g_debugFrame.token && (ApicTickCount()>=g_debugFrameDeadline ||
+        g_debugFrameSessionEpoch!=SessionLockCaptureEpoch()))
         g_debugFrame={};
 }
 
@@ -528,6 +534,7 @@ DebugFrameSnapshot CompositorRequestDebugFrame(uint64_t owner,bool overlay,bool 
     g_debugFrameOwner=owner;
     g_debugFrameWindowId=windowId;
     g_debugFrameWindowIncarnation=windowIncarnation;
+    g_debugFrameSessionEpoch=SessionLockCaptureEpoch();
     g_debugFrameOverlay=overlay;g_debugFrameOverlayCursor=overlayCursor;g_debugFrameFlags=flags;
     g_debugFrame.state=DebugFrameState::Pending;
     g_debugFrameDeadline=ApicTickCount()+DEBUG_FRAME_LEASE_MS;
@@ -551,6 +558,7 @@ DebugFrameSnapshot CompositorRequestDebugFrameOptions(uint64_t owner,uint32_t fl
                                                       uint64_t windowIncarnation,int* error)
 {
     if(error)*error=0;
+    if(SessionLocked() && windowId){if(error)*error=-13;return {};}
     if (!(flags & BROOK_DEBUG_FRAME_FLAG_WINDOW_BUFFER)) {
         const int result = windowId ? WmCheckWindowCapture(windowId, windowIncarnation) : 0;
         if (result) {
@@ -581,6 +589,7 @@ DebugFrameSnapshot CompositorRequestDebugFrameOptions(uint64_t owner,uint32_t fl
         g_debugFrame={};g_debugOverlayBands={};g_debugOverlaySurfaces={};g_debugFrame.token=token=++g_debugFrameNextToken;
         g_debugFrameOwner=owner;
         g_debugFrameWindowId=windowId;g_debugFrameWindowIncarnation=windowIncarnation;
+        g_debugFrameSessionEpoch=SessionLockCaptureEpoch();
         g_debugFrameOverlay=false;g_debugFrameOverlayCursor=false;g_debugFrameFlags=flags;
         g_debugFrame.state=DebugFrameState::Pending;g_debugFrameWindowFill=true;
         g_debugFrameDeadline=ApicTickCount()+DEBUG_FRAME_LEASE_MS;
@@ -610,7 +619,8 @@ DebugFrameSnapshot CompositorDebugFrameStatus(uint32_t token,uint64_t owner)
 {
     CompositorMutexGuard guard(&g_debugFrameLock);
     ExpireDebugFrameLocked();
-    if (!token || token!=g_debugFrame.token || owner!=g_debugFrameOwner) {
+    if (!token || token!=g_debugFrame.token || owner!=g_debugFrameOwner ||
+        g_debugFrameSessionEpoch!=SessionLockCaptureEpoch()) {
         DebugFrameSnapshot expired{};expired.token=token;expired.state=DebugFrameState::Expired;return expired;
     }
     if (!g_debugFrameOverlay && g_debugFrame.state == DebugFrameState::Ready &&
@@ -681,6 +691,7 @@ int64_t CompositorReadDebugFrame(uint32_t token,uint64_t owner,uint64_t offset,v
     ExpireDebugFrameLocked();
     if(!token || token!=g_debugFrame.token || owner!=g_debugFrameOwner)return -116;
     if(g_debugFrame.state!=DebugFrameState::Ready)return -11;
+    if(g_debugFrameSessionEpoch!=SessionLockCaptureEpoch())return -13;
     if (!g_debugFrameOverlay && g_debugFrameProtectionEpoch != WmCaptureProtectionEpoch()) return -13;
     if (g_debugFrameWindowId) {
         const int result = WmCheckWindowCapture(g_debugFrameWindowId, g_debugFrameWindowIncarnation);
@@ -689,7 +700,8 @@ int64_t CompositorReadDebugFrame(uint32_t token,uint64_t owner,uint64_t offset,v
     const uint64_t length=uint64_t(g_debugFrame.width)*g_debugFrame.height*4;
     if(!destination || bytes>65536 || offset>length || bytes>length-offset)return -22;
     if(bytes)memcpy(destination,reinterpret_cast<const uint8_t*>(g_debugFrame.address)+offset,bytes);
-    if (!g_debugFrameOverlay && g_debugFrameProtectionEpoch != WmCaptureProtectionEpoch()) {
+    if (g_debugFrameSessionEpoch!=SessionLockCaptureEpoch() ||
+        (!g_debugFrameOverlay && g_debugFrameProtectionEpoch != WmCaptureProtectionEpoch())) {
         if (bytes) memset(destination, 0, bytes);
         return -13;
     }
@@ -713,7 +725,8 @@ static void CaptureCompletedDebugFrame(uint64_t epoch,const DebugFrameGeometry& 
 {
     CompositorMutexGuard guard(&g_debugFrameLock);
     ExpireDebugFrameLocked();
-    if (g_debugFrame.state!=DebugFrameState::Pending || g_debugFrameOverlay || g_debugFrameWindowFill) return;
+    if (SessionLocked() || g_debugFrame.state!=DebugFrameState::Pending ||
+        g_debugFrameOverlay || g_debugFrameWindowFill) return;
     if (g_debugFrameWindowId &&
         WmCheckWindowCapture(g_debugFrameWindowId, g_debugFrameWindowIncarnation)) {
         g_debugFrame.state = DebugFrameState::Failed;
@@ -1010,6 +1023,7 @@ static void CaptureUnref(CaptureRequest* request)
 int CompositorCaptureExternal(Process* caller,const WmCaptureToken& token,
                               MappingBacking* lease,int32_t producer,uint32_t source,uint32_t sourceFormat)
 {
+    if (SessionLocked()) return -13;
     if (!CompositorGpuActive() || !lease) return -95;
     if (!GpuCaptureFormatSupported(sourceFormat)) return -22;
     auto* request=static_cast<CaptureRequest*>(kmalloc(sizeof(CaptureRequest)));
@@ -1929,38 +1943,14 @@ static void BlitWallpaperRegion(const SceneRect& region)
 // Hardware cursor — software-rendered pointer
 // ---------------------------------------------------------------------------
 
-// Built-in 12×16 arrow: 1=white, 2=black outline, 0=transparent
-static const uint8_t g_cursorBitmapBuiltin[16][12] = {
-    {2,0,0,0,0,0,0,0,0,0,0,0},
-    {2,2,0,0,0,0,0,0,0,0,0,0},
-    {2,1,2,0,0,0,0,0,0,0,0,0},
-    {2,1,1,2,0,0,0,0,0,0,0,0},
-    {2,1,1,1,2,0,0,0,0,0,0,0},
-    {2,1,1,1,1,2,0,0,0,0,0,0},
-    {2,1,1,1,1,1,2,0,0,0,0,0},
-    {2,1,1,1,1,1,1,2,0,0,0,0},
-    {2,1,1,1,1,1,1,1,2,0,0,0},
-    {2,1,1,1,1,1,1,1,1,2,0,0},
-    {2,1,1,1,1,1,2,2,2,2,2,0},
-    {2,1,1,2,1,1,2,0,0,0,0,0},
-    {2,1,2,0,2,1,1,2,0,0,0,0},
-    {2,2,0,0,2,1,1,2,0,0,0,0},
-    {2,0,0,0,0,2,1,1,2,0,0,0},
-    {0,0,0,0,0,2,2,2,2,0,0,0},
-};
-
 static constexpr uint32_t CURSOR_MAX = CursorCapacity;
 // Client updates publish only the base image. The compositor takes one bounded
 // copy per frame; both CPU save/restore and GPU upload use that same image.
 static SpinLock g_cursorSourceLock;
-// g_cursorSource is read only once g_cursorSourceReady is set (filled by
-// CursorLoadBuiltinPixels or CompositorSetCursorImage), so it starts at zero
-// size to stay in .bss. g_cursorFrame keeps the default: it is read before the
-// first CursorPrepareFrame.
 static CursorImage g_cursorSource{0, 0};
+static CursorImage g_cursorScaledSource{0, 0};
+static uint32_t g_cursorScaledSide;
 static CursorImage g_cursorFrame;
-static bool g_cursorSourceReady = false;
-static bool g_cursorBuiltin = true;
 // A client cursor belongs to the window it was set for (its creation
 // identity; 0 means no window, and the image is never shown). Away from
 // that window's client area (desktop, taskbar, WM caption buttons, other
@@ -1969,45 +1959,18 @@ static bool g_cursorBuiltin = true;
 // have pointer focus, so without this the last client cursor (Chromium's
 // resize arrow at its edge) stays on screen everywhere.
 static CursorOwnership g_cursorOwnership;
-// Zero-size starts keep these in .bss: the builtin copy is filled before it is
-// chosen (g_cursorBuiltinReady), and the logical frame is written by
-// ComposeCursor before ScaleCursor reads it.
-static CursorImage g_cursorBuiltinSource{0, 0};
-static bool g_cursorBuiltinReady = false;
+static bool g_cursorSourceNative;
+static CursorImage g_cursorArtwork{0, 0};
+static CursorShape g_cursorShapeLoaded = CursorShape::Arrow;
 
 // Saved pixels under the cursor (for restore before re-blit)
 static uint32_t g_cursorSave[CURSOR_MAX * CURSOR_MAX];
 static int32_t  g_cursorSaveX = -1;
 static int32_t  g_cursorSaveY = -1;
 
-static void CursorFillBuiltin(CursorImage& image)
-{
-    image.width = 12;
-    image.height = 16;
-    image.hotX = image.hotY = 0;
-    for (uint32_t i = 0; i < CURSOR_MAX * CURSOR_MAX; ++i) image.pixels[i] = 0;
-    for (uint32_t row = 0; row < 16; ++row)
-        for (uint32_t col = 0; col < 12; ++col) {
-            uint8_t px = g_cursorBitmapBuiltin[row][col];
-            image.pixels[row * CURSOR_MAX + col] = px == 1 ? 0xffffffffu : px == 2 ? 0xff000000u : 0;
-        }
-}
-
-// Caller holds g_cursorSourceLock.
-static void CursorLoadBuiltinPixels()
-{
-    CursorFillBuiltin(g_cursorSource);
-    g_cursorSourceReady = true;
-    g_cursorBuiltin = true;
-}
-
 static CursorShape CompositorCursorShape();
-// Chosen only after CursorFillShape filled it (g_cursorShapeLoaded), so it
-// starts at zero size and stays in .bss.
-static CursorImage g_cursorShapeSource{0, 0};
-static CursorShape g_cursorShapeLoaded = CursorShape::Arrow;
 
-static void CursorPrepareFrame(bool busy, uint64_t now)
+static void CursorPrepareFrame(bool busy, uint64_t now, uint32_t locatorPhase=0)
 {
     // Ownership follows the hover except while a button is held, so a drag
     // (selection, WM resize) keeps the cursor it started with.
@@ -2017,23 +1980,26 @@ static void CursorPrepareFrame(bool busy, uint64_t now)
     // resize arrows over frame edges and the dock's grip.
     const CursorShape shape = CompositorCursorShape();
     SpinLockAcquire(&g_cursorSourceLock);
-    if (!g_cursorSourceReady) CursorLoadBuiltinPixels();
     const bool showClient = g_cursorOwnership.Update(hover, buttons);
-    const bool builtin = g_cursorBuiltin || !showClient;
-    if (builtin && !g_cursorBuiltin && !g_cursorBuiltinReady) {
-        CursorFillBuiltin(g_cursorBuiltinSource);
-        g_cursorBuiltinReady = true;
+    const bool builtin = !g_cursorSource.width || !showClient;
+    const uint32_t side=CursorArtworkPixels(WmCursorSize(), WmGetAppliedScale());
+    if (builtin && (g_cursorShapeLoaded!=shape || g_cursorArtwork.height!=side)) {
+        FillCursorArtwork(shape,side,g_cursorArtwork);
+        g_cursorShapeLoaded=shape;
     }
-    const CursorImage* chosen = g_cursorBuiltin || showClient ? &g_cursorSource : &g_cursorBuiltinSource;
-    if (builtin && shape != CursorShape::Arrow) {
-        if (g_cursorShapeLoaded != shape && CursorFillShape(shape, g_cursorShapeSource)) g_cursorShapeLoaded = shape;
-        if (g_cursorShapeLoaded == shape) chosen = &g_cursorShapeSource;
+    if (builtin) g_cursorFrame=g_cursorArtwork;
+    else if (g_cursorSourceNative) g_cursorFrame=g_cursorSource;
+    else {
+        if (g_cursorScaledSide != side) {
+            ResizeClientCursor(g_cursorSource,side,g_cursorScaledSource);
+            g_cursorScaledSide=side;
+        }
+        g_cursorFrame=g_cursorScaledSource;
     }
-    const CursorImage& source = *chosen;
-    const uint32_t cursorScale = CursorPreferencePercent(WmGetAppliedScale(), WmCursorSize());
-    if (builtin && cursorScale!=100) ScaleCursor(source,g_cursorFrame,cursorScale);
-    else g_cursorFrame=source;
-    if (busy) AddCursorBusy(g_cursorFrame,now,WmCurrentPalette().borderActive);
+    if (busy && (builtin || CursorPixelsHaveAlpha(g_cursorFrame.pixels,g_cursorFrame.width,g_cursorFrame.height)))
+        PaintCursorBusy(g_cursorFrame,side,now,WmCurrentPalette().borderActive);
+    if (locatorPhase && CursorPixelsHaveAlpha(g_cursorFrame.pixels,g_cursorFrame.width,g_cursorFrame.height))
+        AddCursorLocator(g_cursorFrame,locatorPhase,side);
     SpinLockRelease(&g_cursorSourceLock);
 }
 static int32_t  g_cursorSaveW = 0;
@@ -2126,13 +2092,15 @@ static void CursorDraw(int32_t mx, int32_t my)
 }
 
 bool CompositorSetCursorImage(const uint32_t* pixels, uint32_t w, uint32_t h,
-                              int32_t hotX, int32_t hotY, uint64_t owner)
+                              int32_t hotX, int32_t hotY, uint64_t owner, bool nativeSize)
 {
     if (w > CURSOR_MAX || h > CURSOR_MAX || (w && h && !pixels)) return false;
     Process* self = ProcessCurrent();
     if (self) SchedulerKernelRegionEnter(self);
     SpinLockAcquire(&g_cursorSourceLock);
-    if (w == 0 || h == 0) CursorLoadBuiltinPixels();
+    g_cursorScaledSide=0;
+    g_cursorSourceNative=nativeSize;
+    if (w == 0 || h == 0) g_cursorSource.width = 0;
     else {
         for (uint32_t row = 0; row < CURSOR_MAX; ++row)
             for (uint32_t col = 0; col < CURSOR_MAX; ++col)
@@ -2142,12 +2110,11 @@ bool CompositorSetCursorImage(const uint32_t* pixels, uint32_t w, uint32_t h,
         g_cursorSource.height = h;
         g_cursorSource.hotX = hotX;
         g_cursorSource.hotY = hotY;
-        g_cursorSourceReady = true;
-        g_cursorBuiltin = false;
     }
     g_cursorOwnership.Set(w && h ? owner : 0, WmPointerHoverIdentity(), MouseGetButtons() != 0);
     SpinLockRelease(&g_cursorSourceLock);
     if (self) SchedulerKernelRegionLeave(self);
+    CompositorWake();
     return true;
 }
 
@@ -2341,6 +2308,10 @@ static bool ShellTaskbarBand(int32_t mx, int32_t my)
 // One compositor-thread snapshot feeds the local layer and renderer capture.
 // surfaces[] are in their view's (output's) coordinates; slots and records
 // carry desktop coordinates.
+// The last prepared primary overlay supplies the prompt identity for hit testing.
+static AgentStatusView g_agentStatusPainted;
+static bool g_agentStatusButtonDown;
+
 struct ShellFrame {
     uint32_t width, height, count = 0, fallbackColor = 0;
     WmShellSurface surfaces[WM_SHELL_SURFACE_LIMIT];
@@ -2350,15 +2321,20 @@ struct ShellFrame {
     // 0: the shell service's list; n: kernel-built taskbar slot n-1.
     uint8_t detached[WM_SHELL_SURFACE_LIMIT];
     uint32_t fallbackMask = 0;
+    AgentStatusView agent;
+    int32_t agentMouseX{}, agentMouseY{};
 };
 
 static ShellFrame CaptureShellFrame(uint32_t width, uint32_t height, uint64_t now, int32_t mx, int32_t my)
 {
     static_assert(WM_SHELL_SURFACE_LIMIT <= DESKTOP_OVERLAY_SURFACE_LIMIT);
+    static_assert(!OutputMultiSupported || OutputMax <= ShellServiceDetachedLimit);
     ShellFrame frame{};
     frame.width = width;
     frame.height = height;
+    g_agentStatusPainted = {};
     ShellServiceBeginFrame(now);
+    WmNotificationVisible(false);
     if (!width || !height) {
         DesktopDiskSetVisible(false);
         DesktopStatsSetVisible(DesktopStatsPanel::None);
@@ -2378,15 +2354,31 @@ static ShellFrame CaptureShellFrame(uint32_t width, uint32_t height, uint64_t no
     const ShellView primary=multi ? ShellViewOf(outputs,0) : owner;
     WmShellSurface restart{WmShellSurfaceKind::RestartPrompt,0,0,0,0,true};
     const bool restartVisible=WmRestartPromptRect(primary.w,primary.h,&restart.x,&restart.y,&restart.w,&restart.h);
+    frame.agent = AgentStatusSnapshot();
+    WmShellSurface agent{WmShellSurfaceKind::AgentStatus,0,0,0,0,true};
+    const bool agentVisible = frame.agent.visible && !restartVisible &&
+        WmAgentStatusRect(frame.agent, primary.w, primary.h, &agent.x, &agent.y, &agent.w, &agent.h);
+    frame.agentMouseX = int32_t(int64_t(mx) - primary.x);
+    frame.agentMouseY = int32_t(int64_t(my) - primary.y);
     const uint32_t count = WmShellSurfaces(owner.w, owner.h, ownerMx, ownerMy, surfaces, tray.popup, tray.menu,
                                           tray.notice, tray.windowMenu, restartVisible && owner.output==0);
+    WmShellSurface notification{};
+    const bool notificationAvailable = !restartVisible && WmNotificationSurface(primary.w, primary.h, notification);
     uint32_t kindMask = 0;
     bool diskVisible = false;
     auto statsPanel = DesktopStatsPanel::None;
     auto append = [&](WmShellSurface surface, const ShellView& view, uint64_t key, uint8_t detached) {
+        const bool lastSurface = surface.kind == WmShellSurfaceKind::RestartPrompt ||
+                                 surface.kind == WmShellSurfaceKind::AgentStatus;
         if (frame.count >= WM_SHELL_SURFACE_LIMIT ||
-            (restartVisible && surface.kind!=WmShellSurfaceKind::RestartPrompt &&
-             frame.count+1==WM_SHELL_SURFACE_LIMIT)) return;
+            ((restartVisible || agentVisible) && !lastSurface && frame.count+1==WM_SHELL_SURFACE_LIMIT)) return;
+        if (agentVisible && !lastSurface && view.output == 0) {
+            const DesktopRect panel{agent.x, agent.y, int(agent.w), int(agent.h)};
+            const DesktopRect rect{surface.x, surface.y, int(surface.w), int(surface.h)};
+            // The renderer samples one shared atlas. Keep its rectangles disjoint.
+            if (panel.x < rect.x + rect.w && rect.x < panel.x + panel.w &&
+                panel.y < rect.y + rect.h && rect.y < panel.y + panel.h) return;
+        }
         const bool fallback = !key;
         if (fallback) {
             if (surface.kind != WmShellSurfaceKind::Taskbar) return;
@@ -2419,14 +2411,22 @@ static ShellFrame CaptureShellFrame(uint32_t width, uint32_t height, uint64_t no
     };
     for (uint32_t i = 0; i < count; ++i) {
         const auto& surface = surfaces[i];
+        if (notificationAvailable && surface.kind == WmShellSurfaceKind::BootSummary) continue;
         if (multi && owner.output != 0 && surface.kind == WmShellSurfaceKind::Dock) continue;
         kindMask |= 1u << uint32_t(surface.kind);
         diskVisible |= surface.kind == WmShellSurfaceKind::DiskFlyout;
         if (surface.kind == WmShellSurfaceKind::CpuMemoryFlyout)
             statsPanel = DesktopStatsPanel::CpuMemory;
-        append(surface, owner, ShellServiceCapture(surface, owner.w, owner.h, now, ownerMx, ownerMy), 0);
+        const auto key = ShellServiceCapture(surface, owner.w, owner.h, now, ownerMx, ownerMy);
+        if (multi && !key && surface.kind == WmShellSurfaceKind::Taskbar) {
+            const auto local = ShellServiceCaptureDetached(owner.output, surface, owner.w, owner.h,
+                                                           now, ownerMx, ownerMy);
+            append(surface, owner, local, uint8_t(owner.output + 1));
+        } else {
+            append(surface, owner, key, 0);
+        }
     }
-    for (uint32_t i = 0, slot = 0; multi && i < outputs.count; ++i) {
+    for (uint32_t i = 0; multi && i < outputs.count; ++i) {
         if (i == owner.output || !outputs.enabled(i)) continue;
         const ShellView view = ShellViewOf(outputs, i);
         const int32_t localMx = int32_t(int64_t(mx) - view.x), localMy = int32_t(int64_t(my) - view.y);
@@ -2438,16 +2438,42 @@ static ShellFrame CaptureShellFrame(uint32_t width, uint32_t height, uint64_t no
                 append(dock, view, ShellServiceCapture(dock, view.w, view.h, now, localMx, localMy), 0);
             }
         }
-        if (hidden || slot >= ShellServiceDetachedLimit) { ++slot; continue; }
+        if (hidden) continue;
         const uint32_t top = WmDesktopHeight(view.h);
         const WmShellSurface bar{WmShellSurfaceKind::Taskbar, 0, int32_t(top), view.w, view.h - top, true};
-        append(bar, view, ShellServiceCaptureDetached(slot, bar, view.w, view.h, now, localMx, localMy), uint8_t(slot + 1));
-        ++slot;
+        append(bar, view, ShellServiceCaptureDetached(i, bar, view.w, view.h, now, localMx, localMy), uint8_t(i + 1));
+    }
+    if (notificationAvailable) {
+        bool free = true;
+        for (uint32_t i = 0; i < frame.count; ++i) {
+            if (frame.views[i].output != primary.output) continue;
+            const auto& other = frame.surfaces[i];
+            if (int64_t(notification.x) < int64_t(other.x) + other.w &&
+                int64_t(other.x) < int64_t(notification.x) + notification.w &&
+                int64_t(notification.y) < int64_t(other.y) + other.h &&
+                int64_t(other.y) < int64_t(notification.y) + notification.h) free = false;
+        }
+        if (free) {
+            const int32_t x=int32_t(int64_t(mx)-primary.x),y=int32_t(int64_t(my)-primary.y);
+            const uint32_t prevCount = frame.count;
+            kindMask |= 1u << uint32_t(notification.kind);
+            append(notification,primary,ShellServiceCapture(notification,primary.w,primary.h,now,x,y),0);
+            WmNotificationVisible(frame.count != prevCount);
+        }
     }
     if (restartVisible) {
         const int32_t x=int32_t(int64_t(mx)-primary.x),y=int32_t(int64_t(my)-primary.y);
         kindMask |= 1u << uint32_t(restart.kind);
         append(restart,primary,ShellServiceCapture(restart,primary.w,primary.h,now,x,y),0);
+    }
+    if (agentVisible) {
+        const auto hover = WmAgentStatusButton(frame.agent, primary.w, primary.h,
+                                              frame.agentMouseX, frame.agentMouseY);
+        const uint64_t key = 1u + (frame.agent.revision << 32) + uint64_t(frame.agent.elapsed) * 16 +
+                             uint64_t(hover) + (uint64_t(WmDesktopMetrics().percent) << 24) +
+                             WmBackdropStyleVersion();
+        append(agent, primary, key, 0);
+        g_agentStatusPainted = frame.agent;
     }
     if ((kindMask & (1u << uint32_t(WmShellSurfaceKind::Taskbar))) &&
         !(kindMask & (1u << uint32_t(WmShellSurfaceKind::Launcher))) &&
@@ -2467,6 +2493,10 @@ static void DrawShellFrameSurface(const ShellFrame& frame, uint32_t i, uint32_t*
     if (view.x < 0 || view.y < 0 || uint64_t(view.x) + view.w > frame.width || uint64_t(view.y) + view.h > frame.height)
         return;
     uint32_t* base = pixels + uint64_t(view.y) * stride + uint32_t(view.x);
+    if (surface.kind == WmShellSurfaceKind::AgentStatus) {
+        WmDrawAgentStatus(frame.agent, base, stride, view.w, view.h, frame.agentMouseX, frame.agentMouseY);
+        return;
+    }
     if (!(frame.fallbackMask >> i & 1u)) {
         if (frame.detached[i]) ShellServiceDrawDetached(frame.detached[i] - 1u, surface, base, stride, view.w, view.h);
         else ShellServiceDraw(surface, base, stride, view.w, view.h);
@@ -2553,10 +2583,16 @@ static uint32_t RenderDesktopOverlay(uint32_t* pixels, const ShellFrame& frame,
     return frame.count;
 }
 
-uint64_t CompositorOverlayGeneration()
+static void NoteOverlayQuery()
 {
     const uint64_t now=ApicTickCount();
-    if(__atomic_exchange_n(&g_overlayQueryTick,now?now:1,__ATOMIC_ACQ_REL)==0)CompositorWake();
+    const uint64_t previous=__atomic_exchange_n(&g_overlayQueryTick,now?now:1,__ATOMIC_ACQ_REL);
+    if(!previous || now<previous || now-previous>OVERLAY_SUBSCRIPTION_MS)CompositorWake();
+}
+
+uint64_t CompositorOverlayGeneration()
+{
+    NoteOverlayQuery();
     return __atomic_load_n(&g_overlayGeneration,__ATOMIC_ACQUIRE);
 }
 
@@ -2601,6 +2637,7 @@ static void PublishOverlayCursor(uint64_t now,bool visible)
 template<class Recorder, uint32_t Side>
 static void ReadOverlayCursor(Recorder& out, uint64_t knownSerial)
 {
+    NoteOverlayQuery();
     int32_t mx=0,my=0;MouseGetPosition(&mx,&my);
     SpinLockAcquire(&g_overlayCursorLock);
     const CursorImage& image=g_overlayCursorImage;
@@ -2903,6 +2940,7 @@ static void CompositorLoopWM(bool& clientFrame, uint64_t& captureScene)
     // open menu left by an exited tray service.
     ShellServiceBeginFrame(ApicTickCount());
     CompositorInputWM();
+    if (SessionLocked()) return;
     DragProbeStep();
     // Consume a worker-built launcher only after clicks against the old frame
     // are handled. One snapshot then serves geometry, render and GPU compose.
@@ -3194,6 +3232,7 @@ static void CompositorLoopWM(bool& clientFrame, uint64_t& captureScene)
 
             anyBelowBlitted = true;
 
+            bool redrawTorn = false;
             // CPU path: blit window content into the backbuffer. GPU path skips
             // this — content is composited on the GPU from the window's texture
             // (vfbDirty is left set so the GPU present knows to upload it).
@@ -3213,13 +3252,26 @@ static void CompositorLoopWM(bool& clientFrame, uint64_t& captureScene)
                         MarkDirtyRect(g_direct.hole.left,g_direct.hole.top,g_direct.hole.right,g_direct.hole.bottom);
                     clientFrame |= freshClient;
                 } else if (blitW && blitH) {
+                    // The window's owner rewrites its VFB in place. Read it as the renderer's
+                    // capture does: wait briefly for a rewrite under way, then hold the owner
+                    // off while the rows are copied, so the frame on screen is never the top
+                    // of one client frame over the bottom of another.
+                    uint64_t gateSeen = 0;
+                    bool reading = false;
+                    if (!layered)
+                        for (unsigned wait = 0; !(reading = WmSourceReadEnter(w, &gateSeen)) && wait < 8; ++wait)
+                            SchedulerSleepMs(1);
                     const bool copied = BlitWindowVfb(localVfb, blitW, blitH, localStride,
                                                       w->clientX(), w->clientY(), cpuPartial ? &cpuDamage : nullptr,
                                                       backdropPending, layered);
                     backdropPending=false;
                     clientFrame |= freshClient && copied;
+                    // Copied across a rewrite (the owner forced its way in, or never finished):
+                    // draw this window again next frame.
+                    redrawTorn = !layered && (!reading || !WmSourceReadLeave(w, gateSeen));
                 }
-                w->vfbDirty = 0;  // single-writer (compositor thread), no race
+                w->vfbDirty = redrawTorn ? 1 : 0;  // single-writer (compositor thread), no race
+                if (redrawTorn) CompositorWake();
             }
         }
         if (layered) NvLayerPut(layer);
@@ -3441,6 +3493,12 @@ static void CompositorRunShortcut(const GlobalShortcutResult& r)
         if(target>=0)WmPointerActivate(target);
         break;
     }
+    case GlobalShortcutAction::ToggleAgentChat:
+        AgentStatusToggleChat();
+        break;
+    case GlobalShortcutAction::AgentChatKey:
+        AgentStatusChatKey(r.key, r.ascii, r.modifiers);
+        break;
     case GlobalShortcutAction::ToggleDock:
         WmDockToggle();
         SerialPrintf("WM: shortcut Super+S dock %s\n",WmDockOpen()?"shown":"hidden");
@@ -3448,6 +3506,9 @@ static void CompositorRunShortcut(const GlobalShortcutResult& r)
     case GlobalShortcutAction::DockFocusedWindow:WmDockFocusedWindow();break;
     case GlobalShortcutAction::CloseDock:WmDockDismiss();break;
     case GlobalShortcutAction::CloseWindowMenu:WmWindowMenuClose();break;
+    case GlobalShortcutAction::VolumeUp:WmVolumeKey(1);CompositorMarkDirty();break;
+    case GlobalShortcutAction::VolumeDown:WmVolumeKey(-1);CompositorMarkDirty();break;
+    case GlobalShortcutAction::VolumeMute:WmVolumeKey(0);CompositorMarkDirty();break;
     case GlobalShortcutAction::SpawnTerminal:WmSpawnTerminal();break;
     case GlobalShortcutAction::OpenFiles:WmOpenFiles();break;
     case GlobalShortcutAction::OpenTaskManager:WmOpenTaskManager();break;
@@ -3466,32 +3527,63 @@ static void CompositorInputWM()
     // Must happen before mouse click handling so poll drains the virtqueue
     // and events are latched for CompositorHandleMouseWM.
     InputEvent ev{};
-    while (InputPollEvent(&ev))
+    bool localSeat = false;
+    while (InputPollSeatEvent(&ev, &localSeat))
     {
+        if (localSeat && ev.type==InputEventType::KeyPress && ev.scanCode==0x26 &&
+            (ev.modifiers & INPUT_MOD_SUPER) && SessionLockBegin()) {
+            (void)WmPointerCaptureReleaseByUser();
+            CompositorReconcilePointerCapture();
+            g_globalShortcuts = {};
+            return;
+        }
+        if (ev.sequence && ev.sequence <= SessionLockInputCutoff()) continue;
 #ifndef BROOK_HOST_TEST
         if (ev.type >= InputEventType::MouseMove)
             BootTimingPointerMark(BootPointerEvent::Wm, static_cast<uint8_t>(ev.type));
 #endif
+        if (!localSeat && AgentStatusBlocksRemoteInput() &&
+            ev.type != InputEventType::KeyRelease && ev.type != InputEventType::MouseButtonUp) continue;
         const bool fineOnly = ev.type == InputEventType::MouseScroll && !InputHasScrollTicks(ev);
         const bool captured=WmRouteCapturedPointer(ev);
         CompositorReconcilePointerCapture();
         if(captured)continue;
         if(ev.type==InputEventType::KeyPress || ev.type==InputEventType::KeyRelease) {
             if(__atomic_load_n(&g_hardwareProbe,__ATOMIC_ACQUIRE))
-                KPrintf("HWKEY: %s sc=0x%x mods=0x%x\n",
-                        ev.type==InputEventType::KeyPress?"down":"up",ev.scanCode,ev.modifiers);
+                KPrintf("HWKEY: %s sc=0x%x mods=0x%x origin=%s\n",
+                        ev.type==InputEventType::KeyPress?"down":"up",ev.scanCode,ev.modifiers,
+                        ev.origin==InputOrigin::LocalDevice?"local":
+                        ev.origin==InputOrigin::Synthetic?"synthetic":"unknown");
+            if (WmBuildFeatureKey(ev)) continue;
             GlobalShortcutContext context{};
             context.launcherVisible=WmLauncherVisible();
             context.volumePopupVisible=WmTaskbarPopupDismissible();
             context.launcherPrompt=WmLauncherPowerPrompt();
             context.dockDismissible=WmDockDismissible();
             context.windowMenuOpen=WmWindowMenuOpen();
+            context.agentChatAvailable = localSeat && ev.scanCode == GlobalShortcuts::ScA && AgentStatusAvailable();
+            context.agentChatFocused = AgentStatusChatFocused();
             GlobalShortcutResult shortcut=g_globalShortcuts.Key(
                 ev.type==InputEventType::KeyPress,ev.scanCode,ev.modifiers,context);
             shortcut.ascii=ev.ascii;shortcut.modifiers=ev.modifiers;
-            CompositorRunShortcut(shortcut);
+            if (localSeat || shortcut.action != GlobalShortcutAction::AgentChatKey)
+                CompositorRunShortcut(shortcut);
             if(shortcut.releasePointer)CompositorReconcilePointerCapture();
             if(!shortcut.deliver)continue;
+            // Media keys go to an MPRIS player through the session services
+            // when one exists, else to the focused client (XF86Audio* keysyms).
+            // A routed press keeps its release away from clients too.
+            if(IsMediaPlayerKey(ev.scanCode)) {
+                static uint8_t routed=0;
+                const uint8_t bit=uint8_t(1u<<(ev.scanCode-SC_NEXTSONG));
+                if(ev.type==InputEventType::KeyPress) {
+                    if((routed&bit) || ShellServiceQueueMediaKey(ev.scanCode)) {
+                        if(!(routed&bit))KPrintf("WM: media key %u to MPRIS\n",ev.scanCode);
+                        routed|=bit;continue;
+                    }
+                    KPrintf("WM: media key %u to window %d\n",ev.scanCode,WmGetFocusedWindow());
+                } else if(routed&bit) { routed&=uint8_t(~bit);continue; }
+            }
         } else if(ev.type==InputEventType::MouseButtonDown) {
             g_globalShortcuts.PointerButton();
         }
@@ -3518,6 +3610,20 @@ static void CompositorInputWM()
             const ShellView dv=ShellPrimaryView();
             const int32_t sx=int32_t(int64_t(mx)-sv.x),sy=int32_t(int64_t(my)-sv.y);
             const int32_t dx=int32_t(int64_t(mx)-dv.x),dy=int32_t(int64_t(my)-dv.y);
+            if (ev.scanCode == 0 && (kind == DesktopPointerEvent::Down || kind == DesktopPointerEvent::Up)) {
+                if (g_agentStatusButtonDown) {
+                    if (kind == DesktopPointerEvent::Up) g_agentStatusButtonDown = false;
+                    continue;
+                }
+                if (kind == DesktopPointerEvent::Down) {
+                    const auto button = WmAgentStatusButton(g_agentStatusPainted, dv.w, dv.h, dx, dy);
+                    if (button != AgentButton::None &&
+                        (!localSeat || AgentStatusChoose(g_agentStatusPainted, button))) {
+                        g_agentStatusButtonDown = true;
+                        continue;
+                    }
+                }
+            }
             const bool launcher=WmLauncherVisible();
             const bool taskbarPanel = WmTaskbarPopupPointerOwned(sx, sy, sv.w, sv.h);
             overlay=launcher || taskbarPanel || ShellTaskbarBand(mx,my) ||
@@ -3527,9 +3633,15 @@ static void CompositorInputWM()
             if(overlay)WmPointerSetHover(-1);
             const bool statsContext = taskbarPanel && kind == DesktopPointerEvent::Down && ev.scanCode == 1 &&
                     WmTaskbarStatsContains(sx, sy, sv.w, sv.h);
-            const bool trayEvent = (!taskbarPanel || statsContext) && WmShellTrayPointer(sv.w, sv.h, sx, sy,
+            int32_t restartX, restartY;
+            uint32_t restartW, restartH;
+            const bool notificationEvent = SystemNotificationsEnabled() &&
+                    !WmRestartPromptRect(dv.w,dv.h,&restartX,&restartY,&restartW,&restartH) &&
+                    WmNotificationPointer(dx,dy,dv.w,dv.h,kind==DesktopPointerEvent::Down,ev.scanCode,
+                                          kind==DesktopPointerEvent::Scroll ? LauncherScroll120(ev) : 0);
+            const bool trayEvent = notificationEvent || ((!taskbarPanel || statsContext) && WmShellTrayPointer(sv.w, sv.h, sx, sy,
                     kind == DesktopPointerEvent::Down, ev.scanCode,
-                    kind == DesktopPointerEvent::Scroll ? LauncherScroll120(ev) : 0);
+                    kind == DesktopPointerEvent::Scroll ? LauncherScroll120(ev) : 0));
             overlay |= trayEvent;
             if(g_desktopPointerGate.consume(kind,ev.scanCode,overlay)) {
                 if (trayEvent) { WmPointerSetHover(-1); continue; }
@@ -3540,6 +3652,7 @@ static void CompositorInputWM()
                     WmLauncherScroll(LauncherScroll120(ev),sv.w,sv.h);
                 else if(kind==DesktopPointerEvent::Scroll &&
                         !WmDiskFlyoutScroll(sx,sy,LauncherScroll120(ev),sv.w,sv.h) &&
+                        !WmBuildFlyoutScroll(sx,sy,LauncherScroll120(ev),sv.w,sv.h) &&
                         !WmStatsFlyoutScroll(sx,sy,LauncherScroll120(ev),sv.w,sv.h) &&
                         (ev.scanCode || ev.ascii))
                     WmVolumeScroll(sx,sy,static_cast<int8_t>(ev.scanCode),sv.w,sv.h);
@@ -3864,7 +3977,7 @@ static void CompositorReconcilePointerCapture() {
 // client sets its own cursor over its client area anyway.
 static CursorShape CompositorCursorShape()
 {
-    if (WmDockDragActive()) return CursorShape::ResizeH;
+    if (WmDockDragActive()) return CursorShape::DockGrip;
     if (g_wmResizing)
         return CursorShapeForEdges(uint8_t((g_wmResizeLeft ? 1 : 0) | (g_wmResizeTop ? 2 : 0) |
                                            (g_wmResizeRight ? 4 : 0) | (g_wmResizeBottom ? 8 : 0)));
@@ -3874,7 +3987,7 @@ static CursorShape CompositorCursorShape()
     const ShellView sv = ShellPointerView(mx, my, false), dv = ShellPrimaryView();
     const int32_t sx = int32_t(int64_t(mx) - sv.x), sy = int32_t(int64_t(my) - sv.y);
     const int32_t dockX = int32_t(int64_t(mx) - dv.x), dockY = int32_t(int64_t(my) - dv.y);
-    if (WmDockGripAt(dockX, dockY, dv.w, dv.h)) return CursorShape::ResizeH;
+    if (WmDockGripAt(dockX, dockY, dv.w, dv.h)) return CursorShape::DockGrip;
     if (WmLauncherVisible() || WmTaskbarPopupPointerOwned(sx, sy, sv.w, sv.h) || WmWindowMenuOpen() ||
         ShellTaskbarBand(mx, my) ||
         WmDockPointerOwned(dockX, dockY, dv.w, dv.h))
@@ -3948,7 +4061,7 @@ static void CompositorHandleMouseWM()
     // pointer backends report transitions without a reliable polled hold
     // state, so keep an internal primary-button state from the latches.
     uint8_t polledButtons = MouseGetButtons()&~WmPointerSuppressedButtons();
-    bool polledDown = (polledButtons & 0x01) != 0;
+    bool polledDown = !g_agentStatusButtonDown && (polledButtons & 0x01) != 0;
     bool releaseLatched = g_wmBtnReleaseLatch;
     bool btnDown = g_wmPrimaryDown || polledDown;
 
@@ -4684,6 +4797,14 @@ static void CompositorPresentGPU(uint32_t dirtyMinY, uint32_t dirtyMaxY)
     //    texture, so window animation does NOT dirty this.
     EnsureDesktopTex(gpu);
     if (!g_desktopTex) return;
+    if (SessionLocked()) {
+        UploadLayerTexture(gpu,g_desktopTex,0,0,g_deskWidth,g_deskHeight,0);
+        gpu->BeginFrame(0);
+        GpuComposeLayer(gpu,g_desktopTex,0,0,g_deskWidth,g_deskHeight,
+                        0,0,g_deskWidth,g_deskHeight,false);
+        gpu->EndFrame();
+        return;
+    }
     if (g_desktopTexNeedsFull)
     {
         UploadLayerTexture(gpu,g_desktopTex,0,0,g_deskWidth,g_deskHeight,0);
@@ -5249,7 +5370,8 @@ OutputRect CompositorPrimaryOutputRect()
     return rect;
 }
 
-static bool CompositorFlipSoftware(bool clientFrame = false, bool hardwareCursor = false)
+static bool CompositorFlipSoftware(bool clientFrame = false, bool hardwareCursor = false,
+                                   bool* allOutputs = nullptr)
 {
     CompositorMutexGuard geometry(&g_scanoutMappingLock);
 #if defined(BROOK_SSD_AUTO_RECOVERY) && defined(BROOK_BDW_SCANOUT_FLIP)
@@ -5313,7 +5435,7 @@ static bool CompositorFlipSoftware(bool clientFrame = false, bool hardwareCursor
     } else {
     OutputLayout outputs;
     CompositorGetOutputs(outputs);
-    bool presentedAny=false;
+    bool presentedAny=false, everyOutput=true;
     for(uint32_t i=0;i<outputs.count;++i){
         const auto* backend=outputs.backends[i];
         if(!outputs.enabled(i) || !backend || !backend->Present)continue;
@@ -5324,9 +5446,11 @@ static bool CompositorFlipSoftware(bool clientFrame = false, bool hardwareCursor
         if(local.empty())continue;
         OutputBuffer buffer{};
         const uint32_t id=outputs.backendIds[i];
-        if(backend->AcquireBack && !backend->AcquireBack(id,&buffer))continue;
+        if(backend->AcquireBack && !backend->AcquireBack(id,&buffer)){everyOutput=false;continue;}
         presentedAny=true;
-        flushed|=backend->Present(id,buffer,local)>0;
+        const bool sent=backend->Present(id,buffer,local)>0;
+        everyOutput &= sent;
+        flushed |= sent;
     }
     // No registered output (the layout fell back to the framebuffer size):
     // the framebuffer itself is the one output.
@@ -5338,7 +5462,9 @@ static bool CompositorFlipSoftware(bool clientFrame = false, bool hardwareCursor
         OutputBuffer buffer{};
         if(GopOutputAcquire(0,&buffer))flushed=GopOutputPresent(0,buffer,damage)>0;
     }
+    if(allOutputs)*allOutputs=flushed && everyOutput;
     }
+    if constexpr (!OutputMultiSupported) if(allOutputs)*allOutputs=flushed;
     // Cursor, chrome and kernel-console redraws cannot establish app health.
     if (flushed && clientFrame) CompositorRecordDesktopPresent();
     if(g_scanoutContainsLeasedFrame){
@@ -5405,6 +5531,163 @@ CompositorIdleStats CompositorReadIdleStats(bool reset)
     CompositorMutexGuard geometry(&g_scanoutMappingLock);
     const auto s=g_idleStats;if(reset)g_idleStats={};return s;
 }
+// Only the compositor writes this image. Operator captures copy the same
+// private backbuffer, without reading a potentially stale hardware front.
+static void CaptureLockedFrame(uint64_t epoch)
+{
+    CompositorMutexGuard guard(&g_debugFrameLock);
+    ExpireDebugFrameLocked();
+    if (g_debugFrame.state!=DebugFrameState::Pending ||
+        g_debugFrameSessionEpoch!=SessionLockCaptureEpoch()) return;
+    if (g_debugFrameOverlay || g_debugFrameWindowId || g_debugFrameWindowFill) {
+        g_debugFrame.state=DebugFrameState::Failed;
+        return;
+    }
+    CompositorMutexGuard geometry(&g_scanoutMappingLock);
+    if (!g_backBuffer || g_physFbWidth>g_deskWidth || g_physFbHeight>g_deskHeight) return;
+    if (!EnsureDebugFrameBufferLocked(uint64_t(g_physFbWidth)*g_physFbHeight*4)) return;
+    auto* dst=reinterpret_cast<uint32_t*>(g_debugFrameBuffer.raw());
+    for (uint32_t y=0;y<g_physFbHeight;++y)
+        memcpy(dst+uint64_t(y)*g_physFbWidth,g_backBuffer+uint64_t(y)*g_backBufStride,g_physFbWidth*4);
+    g_debugFrameCleanAddress=0;
+    g_debugFrame.width=g_debugFrame.stride=g_physFbWidth;
+    g_debugFrame.height=g_physFbHeight;
+    g_debugFrame.address=g_debugFrameBuffer.raw();
+    g_debugFrame.source=BROOK_DEBUG_FRAME_SOURCE_FRONT;
+    g_debugFrame.epoch=epoch;
+    g_debugFrame.tick=ApicTickCount();
+    g_debugFrameDeadline=g_debugFrame.tick+DEBUG_FRAME_LEASE_MS;
+    g_debugFrameProtectionEpoch=WmCaptureProtectionEpoch();
+    g_debugFrame.state=DebugFrameState::Ready;
+}
+
+static void DrawLockScreen(const SessionLockView& view)
+{
+    BlitWallpaper();
+    for (uint32_t y=0;y<g_deskHeight;++y) {
+        auto* row=g_backBuffer+uint64_t(y)*g_backBufStride;
+        for (uint32_t x=0;x<g_deskWidth;++x) row[x]=((row[x]&0xfcfcfcu)>>2)|0xff000000u;
+    }
+    char clock[24]{}, masked[LockPasswordMax+1]{};
+    RtcFormatTaskbar(clock,RtcNowLocal(),false);
+    OutputLayout layout;
+    CompositorGetOutputs(layout);
+    for (uint32_t i=0;i<layout.count;++i) {
+        if (!layout.enabled(i)) continue;
+        const auto rect=layout.rect(i);
+        if(rect.x<0 || rect.y<0)continue;
+        auto text=[&](const char* line,int y,const FontAtlas& font,uint32_t colour){
+            const auto width=MeasureConsoleText(line,font);
+            if (width<=rect.w && y>=0 && y+font.lineHeight<=int(rect.h))
+                DrawConsoleText(g_backBuffer,g_backBufStride,g_deskWidth,g_deskHeight,line,
+                                rect.x+(rect.w-width)/2,rect.y+y,colour,font);
+        };
+        const int middle=int(rect.h/2);
+        const auto& title=DesktopFontForScale(200);
+        text(clock,middle-105,title,0xffffff);
+        text("Session locked",middle-49,title,0xffffff);
+        if (view.credential==LockCredential::Absent) {
+            text("Press Enter or click to unlock",middle+14,g_fontAtlas,0xdce9fa);
+        } else if (view.credential==LockCredential::Invalid) {
+            text("Local password unavailable",middle+14,g_fontAtlas,0xf1b7ae);
+        } else {
+            const uint32_t fieldWidth=rect.w>420?400:rect.w;
+            const int left=rect.x+int(rect.w-fieldWidth)/2;
+            if (middle+12+34<=int(rect.h) && rect.x+int(rect.w)<=int(g_deskWidth) &&
+                rect.y+int(rect.h)<=int(g_deskHeight)) {
+                for (int y=middle+12;y<middle+46;++y) {
+                    auto* row=g_backBuffer+uint64_t(rect.y+y)*g_backBufStride+left;
+                    for (uint32_t x=0;x<fieldWidth;++x)
+                        row[x]=(x<2 || x+2>=fieldWidth || y<middle+14 || y>=middle+44)
+                            ? 0xff526b89 : 0xff161f2b;
+                }
+            }
+            const uint32_t glyph=MeasureConsoleText("*",g_fontAtlas);
+            const uint32_t capacity=glyph && fieldWidth>20 ? (fieldWidth-20)/glyph : 0;
+            const uint32_t shown=view.entered<capacity?view.entered:capacity;
+            for (uint32_t j=0;j<shown;++j) masked[j]='*';
+            masked[shown]=0;
+            text(shown?masked:"Password",middle+18,g_fontAtlas,0xffffff);
+            const char* status="Type your password, then press Enter";
+            if (view.result==LockResult::Checking) status="Checking password";
+            if (view.result==LockResult::Incorrect) status="Incorrect password. Try again shortly.";
+            if (view.result==LockResult::Unavailable) status="Password check unavailable. Try again shortly.";
+            text(status,middle+60,g_fontAtlas,0xdce9fa);
+        }
+        if (AgentStatusAvailable()) text("Agent active",middle+93,g_fontAtlas,0xdce9fa);
+    }
+}
+
+static void CompositorLockedFrame()
+{
+    const uint64_t epoch=__atomic_add_fetch(&g_compositorEpoch,1,__ATOMIC_ACQ_REL);
+    DrainDeferredPageFrees(epoch);
+    ShellServiceBeginFrame(ApicTickCount());
+    static uint64_t paintedEpoch, paintedRevision, paintedDisplay, paintedMinute;
+    const auto lockEpoch=SessionLockCaptureEpoch();
+    const bool newLock=paintedEpoch!=lockEpoch;
+    if (newLock) {
+        WmDiscardLockedInput();
+        TtySuppressDisplay(true);
+        g_cursorVisible=false;
+        g_direct={};
+        if (g_primaryPresenter && g_primaryPresenter->setHole) g_primaryPresenter->setHole(nullptr);
+    }
+    {
+        CompositorMutexGuard geometry(&g_scanoutMappingLock);
+        g_presentLease.Clear();
+        if (g_gopWriter) {
+            g_gopWriterRevoked=true;
+            return;
+        }
+#if defined(BROOK_NV_DISPLAY) && !defined(BROOK_HOST_TEST)
+        g_nvGlassLeases={};
+        g_nvGlassPrimaryPresented=false;
+#endif
+    }
+    if (!g_backBuffer) return;
+    SessionLockTick();
+    if (!SessionLocked()) {
+        WmDiscardLockedInput();
+        CompositorMarkDirty();
+        return;
+    }
+    if (!newLock) {
+        InputEvent event{};
+        bool local=false;
+        while (InputPollSeatEvent(&event,&local)) SessionLockSeatEvent(event,local);
+    }
+    const auto view=SessionLockRead();
+    const auto minute=RtcNow()/60;
+    if (newLock || paintedRevision!=view.revision || paintedDisplay!=g_displayGeneration || paintedMinute!=minute) {
+        DisplayPrepareCursor(nullptr,0,0);
+        DisplayCommitCursor();
+#if defined(BROOK_SSD_AUTO_RECOVERY) && defined(BROOK_BDW_SCANOUT_FLIP)
+        BdwCursorUpdate(0,false,0,0,nullptr,0,0,0);
+#endif
+        {
+            CompositorMutexGuard geometry(&g_scanoutMappingLock);
+            if (!g_backBuffer) return;
+            DrawLockScreen(view);
+            g_backBufferOverlayOmitted=false;
+        }
+        bool all=false;
+        if (CompositorGpuActive()) {
+            CompositorPresentGPU(0,g_deskHeight);
+            all=true;
+        } else {
+            CompositorFlipSoftware(false,false,&all);
+        }
+        if (all) {
+            paintedEpoch=lockEpoch;
+            paintedRevision=view.revision;
+            paintedDisplay=g_displayGeneration;
+            paintedMinute=minute;
+        }
+    }
+    CaptureLockedFrame(epoch);
+}
+
 static void CompositorLoop()
 {
     CompositorMutexGuard displayFrame(&g_linearDisplayFrameLock);
@@ -5413,6 +5696,7 @@ static void CompositorLoop()
         return;
     const uint64_t frameStartNs=FrameNowNs();
     CompositorExpirePresentLease();
+    if (SessionLocked()) { CompositorLockedFrame(); return; }
     if (ShutdownReadyForManualPowerOff()) {
         static uint64_t presentedDisplay;
         const uint64_t epoch = __atomic_add_fetch(&g_compositorEpoch, 1, __ATOMIC_ACQ_REL);
@@ -5490,7 +5774,15 @@ static void CompositorLoop()
     // Restore used the old frame's saved bounds. Publish the complete next
     // cursor frame before either CPU drawing or GPU upload begins.
     if (WmIsActive()) WmLaunchFeedbackPoll();
-    CursorPrepareFrame(WmIsActive() && WmLaunchBusy(), loopStartTick);
+    {
+        static CursorLocator locator;
+        int32_t locatorX=0,locatorY=0;
+        MouseGetPosition(&locatorX,&locatorY);
+        const bool cursorShown=WmIsActive() && MouseIsAvailable() && !WmPointerCaptureActive() &&
+            __atomic_load_n(&g_defaultCursorVisible,__ATOMIC_ACQUIRE)!=0;
+        CursorPrepareFrame(WmIsActive() && WmLaunchBusy(), loopStartTick,
+            locator.Phase(cursorShown && WmCursorLocator(),locatorX,locatorY,loopStartTick));
+    }
 
     bool clientFrame = false;
     uint64_t captureScene = 0;
@@ -5498,6 +5790,7 @@ static void CompositorLoop()
     if (WmIsActive())
     {
         CompositorLoopWM(clientFrame, captureScene);
+        if (SessionLocked()) { CompositorLockedFrame(); return; }
     }
     else
     {
@@ -5787,6 +6080,21 @@ static void CompositorThreadFn(void* /*arg*/)
         // Shutdown must also drain window state when there is no window
         // manager scene or rendering has been halted.
         ShutdownCompositorPoll();
+        if (SystemNotificationsEnabled()) {
+            const auto now = ApicTickCount();
+            SystemNoticeTick(now);
+            if (WmIsActive()) DesktopDiskPollSpace(now);
+        }
+        {
+            static uint64_t revision;
+            static uint32_t elapsed;
+            const auto agent = AgentStatusSnapshot();
+            if (revision != agent.revision || elapsed != agent.elapsed) {
+                revision = agent.revision;
+                elapsed = agent.elapsed;
+                CompositorMarkDirty();
+            }
+        }
         {
             static uint32_t restartSeconds;
             const auto seconds=ShutdownRestartPromptStatus().remainingSeconds;
@@ -5882,7 +6190,7 @@ bool CompositorReadBackdropSpan(const CompositorBackdropInfo& expected,uint32_t 
     if(!g_physFb || !RefreshBackdropStyle() || !expected.display || !expected.generation || expected.display!=g_displayGeneration ||
        expected.generation!=g_backdropGeneration || expected.width!=g_deskWidth || expected.height!=g_deskHeight ||
        y>=g_deskHeight || left>=g_deskWidth || count>g_deskWidth-left)return false;
-    DesktopBackdropSpan(out,left,left+count,y,g_deskWidth,g_deskHeight,g_wallpaper,g_wallpaperWidth,g_wallpaperHeight);
+    DeskBackdropSpan(out,left,left+count,y);
     if(WmBackdropStyleVersion()!=g_backdropStyleVersion)return false;
     for(uint32_t x=0;x<count;++x)out[x]|=0xff000000u;
     return true;
@@ -5901,6 +6209,7 @@ int CompositorReserveGopWrite(CompositorGopWrite& write,const CompositorPresentR
 {
     if(!regions || !count || count>COMPOSITOR_MAX_REGIONS || !display || !backdrop || !owner)return -22;
     CompositorMutexGuard geometry(&g_scanoutMappingLock);
+    if(SessionLocked())return -11;
     if(g_gopWriter)return -16;
     if(!CompositorCanBlitGopLocked() || CompositorGpuActive())return -95;
     if(!RefreshBackdropStyle() || display!=g_displayGeneration || backdrop!=g_backdropGeneration)return -116;
@@ -5966,7 +6275,7 @@ int CompositorFinishGopWrite(const CompositorGopWrite& write,int result,bool tou
         if(!write.token || write.token!=g_gopWriter || write.owner!=g_gopWriterOwner)return -116;
         const uint64_t tick=ApicTickCount();
         if(!result){
-            if(g_gopWriterRevoked || !RefreshBackdropStyle() || write.display!=g_displayGeneration ||
+            if(SessionLocked() || g_gopWriterRevoked || !RefreshBackdropStyle() || write.display!=g_displayGeneration ||
                write.backdrop!=g_backdropGeneration || (write.partial &&
                (!g_presentLease.Active(tick) || g_presentLease.owner!=write.owner ||
                 (wroteGop && !g_leasedFramePrivacy.matches(privacy)))))result=-116;
@@ -5985,7 +6294,7 @@ int CompositorFinishGopWrite(const CompositorGopWrite& write,int result,bool tou
 #if defined(BROOK_SSD_AUTO_RECOVERY) && defined(BROOK_BDW_SCANOUT_FLIP) && defined(BROOK_BDW_ZERO_COPY_SCANOUT)
         // Only an admitted, completed renderer frame may renew on a clean
         // deferral. Do not resurrect an expired or revoked lease.
-        if(result==-11 && !touched && !g_gopWriterRevoked && !g_scanoutNeedsRepair &&
+        if(result==-11 && !SessionLocked() && !touched && !g_gopWriterRevoked && !g_scanoutNeedsRepair &&
            g_scanoutContainsLeasedFrame && g_presentLease.Active(tick) && g_presentLease.owner==write.owner &&
            RefreshBackdropStyle() && write.display==g_displayGeneration && write.backdrop==g_backdropGeneration &&
            BdwZeroCopyCanHoldFront(write.owner))
@@ -6009,6 +6318,7 @@ int CompositorPresentProbe(uint32_t x,uint32_t y,uint32_t width,uint32_t height,
     int result=0;bool touched=false;
     {
         CompositorMutexGuard geometry(&g_scanoutMappingLock);
+        if(SessionLocked())return -11;
         if(g_gopWriter)return -16;
         if(expectedDisplay && expectedDisplay!=g_displayGeneration)return -116;
         if(expectedBackdrop && (!RefreshBackdropStyle() || expectedBackdrop!=g_backdropGeneration))return -116;
@@ -6069,6 +6379,7 @@ int CompositorPresentRegions(const CompositorPresentRegion* regions,uint32_t cou
     int result=0;bool touched=false;uint32_t minY=~uint32_t{0},maxY=0;
     {
         CompositorMutexGuard geometry(&g_scanoutMappingLock);
+        if(SessionLocked())return -11;
         if(g_gopWriter)return -16;
         const uint64_t now=ApicTickCount();
         if(!RefreshBackdropStyle() || display!=g_displayGeneration || backdrop!=g_backdropGeneration ||
@@ -6135,6 +6446,7 @@ int64_t CompositorPresentNvGlass(uint64_t owner, uint64_t display, void* prime,
     CompositorMutexGuard frame(&g_linearDisplayFrameLock);
     CompositorMutexGuard geometry(&g_scanoutMappingLock);
     const uint64_t now=ApicTickCount();
+    if (SessionLocked())return -11;
     if (!owner || !display || display!=g_displayGeneration ||
         width!=g_deskWidth || height!=g_deskHeight) return -116;
     if (!DesktopNvRendererOwnedBy(owner) || g_gopWriter || !g_presentLease.CanAcquire(owner,now))
@@ -6147,7 +6459,7 @@ int64_t CompositorPresentNvGlass(uint64_t owner, uint64_t display, void* prime,
     g_nvGlassLeases.Reset(display);
     uint32_t expected=0, presented=0;
     int64_t failure=-95;
-    bool repair=false, unsupportedOutput=false;
+    bool repair=false, unsupportedOutput=false, keptOnRetry=false;
     const uint64_t epoch=__atomic_load_n(&g_compositorEpoch,__ATOMIC_ACQUIRE);
     for(uint32_t i=0;i<layout.count;++i) {
         if(!layout.enabled(i))continue;
@@ -6164,7 +6476,7 @@ int64_t CompositorPresentNvGlass(uint64_t owner, uint64_t display, void* prime,
         }
         const int64_t result=NvGlassPresent(head,prime,width,height,stride,layout.rect(i),epoch);
         if(!result) {
-            if(!lease.Acquire(owner,ApicTickCount(),COMPOSITOR_PRESENT_LEASE_MS))return -75;
+            if(!g_nvGlassLeases.Presented(head,owner,ApicTickCount()))return -75;
             presented|=1u<<head;
             if(head==0)g_nvGlassPrimaryPresented=true;
         } else if(result==-5) {
@@ -6176,6 +6488,8 @@ int64_t CompositorPresentNvGlass(uint64_t owner, uint64_t display, void* prime,
             break;
         } else if(result==-11 || result==-116) {
             failure=result;
+            if(result==-11 && !g_scanoutNeedsRepair)
+                keptOnRetry|=g_nvGlassLeases.KeepOnRetry(head,owner,ApicTickCount());
         } else {
             repair|=lease.Release(owner);
             if(failure==-95)failure=result;
@@ -6194,6 +6508,15 @@ int64_t CompositorPresentNvGlass(uint64_t owner, uint64_t display, void* prime,
         g_leasedFramePrivacy={};
     } else if(!expected || unsupportedOutput || (active&expected)!=expected) {
         repair|=g_presentLease.Release(owner);
+    } else if(keptOnRetry && g_scanoutContainsLeasedFrame && g_leasedFrameDisplay==display) {
+        // Extend the existing frame's hold only as far as every head's lease.
+        // Keep its original epoch, time and capture privacy metadata.
+        uint64_t holdUntil=~uint64_t{0};
+        for(uint32_t head=0;head<NvGlassHeads;++head)
+            if((expected&(1u<<head)) && g_nvGlassLeases.heads[head].deadline<holdUntil)
+                holdUntil=g_nvGlassLeases.heads[head].deadline;
+        if(holdUntil>tick && holdUntil>g_presentLease.deadline)
+            (void)g_presentLease.Renew(owner,tick,holdUntil-tick);
     }
     if(repair) {
         g_scanoutNeedsRepair=true;
@@ -6387,7 +6710,7 @@ void CompositorSetWallpaper(uint32_t* pixels, uint32_t w, uint32_t h)
 uint64_t CompositorScanoutMap(Process* proc,ScanoutMapResult* out)
 {
     CompositorMutexGuard snapshot(&g_scanoutMappingLock);
-    if (!proc || !out || !g_backBuffer || g_managedBackBufferPages) return 0;
+    if (SessionLockEnabled() || !proc || !out || !g_backBuffer || g_managedBackBufferPages) return 0;
     uint64_t bytes=static_cast<uint64_t>(g_backBufStride)*g_deskHeight*4;
     auto* backing=UserMappingBufferSnapshot(reinterpret_cast<uint64_t>(g_backBuffer),(bytes+4095)&~uint64_t{4095});
     if (!backing) return 0;
@@ -6401,6 +6724,7 @@ uint64_t CompositorScanoutMap(Process* proc,ScanoutMapResult* out)
 
 int CompositorScanoutFlip(uint32_t minY, uint32_t maxY)
 {
+    if (SessionLockEnabled()) return -95;
     CompositorMutexGuard geometry(&g_scanoutMappingLock);
     if(g_gopWriter)return -16;
     if (g_managedBackBufferPages) return -95;

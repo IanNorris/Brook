@@ -2,15 +2,27 @@
 // RTX 2080 display step 3, live path: `bridge hardware nv-disp ...` (see
 // nv_disp_runner.h for the verbs). Off by default; nothing runs at boot.
 #include "spinlock.h"
+#include "nv_disp_underflow.h"
 
 namespace brook {
 // Handles "bridge hardware nv-disp <verb>"; false if the command is not ours.
 bool NvDispHandle(const char* command);
+namespace nvdisp { struct DpTrainResult; }
+// Opt-in recovery for a qualified resident route. Caller holds nv-aux.
+// False leaves dispatch to the legacy auxiliary retrain.
+bool NvDispRetrainSinkLocked(uint32_t channel, uint32_t sor, uint32_t link,
+                             nvdisp::DpTrainResult& result);
 // The nv-aux lock (debug_hardware.cpp): serialises nv-disp with nv-aux and dp-idle.
 SpinLock* NvAuxSharedLock();
+// Called with the nv-aux lock held. Checks the layout for both display heads.
+bool NvDispBar1PoolFits(uint64_t bar1);
+bool NvDispStaticBar1Fits(uint64_t bar1);
 // D2: with /etc/nv-display = "1\n", bring head-0 flips up at desktop start and let the
 // compositor present into them (falls back to the GOP framebuffer on any failure).
 void NvDisplayDesktopStart();
+// True on an /etc/nv-disp-rm boot (RM-owned display, phase 0): the direct path stays off, the
+// desktop draws on the GOP framebuffer and there is no NV presenter for Glass.
+bool NvDispRmBoot();
 // The authenticated renderer must keep the PRIME producer idle through this
 // synchronous CE copy. A successful call may queue the flip for next vblank.
 // The caller serializes with compositor presentation/layout changes.
@@ -34,6 +46,23 @@ NvHead0Arm NvDispHead0Fence(bool on, const char* why);
 void NvDispSnapLocked(const char* why);
 void NvDispSnap(const char* why);
 void NvDispSetBar1Diag(uint32_t (*pramin)(uint64_t), uint64_t pd3Addr, uint64_t pd3Want);
+// Display underflow totals for telemetry (nv_disp_underflow.h). Caller holds NvAuxSharedLock; no RM control.
+#ifdef BROOK_NV_DISPLAY
+void NvDispUnderflowSnapshotLocked(nvdisp::UnderflowSnap& out);
+#else
+inline void NvDispUnderflowSnapshotLocked(nvdisp::UnderflowSnap&) {}
+#endif
 // Suspend/restore dp-idle (idle-off, link watch) around a head-1 session.
 void DpIdleSuspendForDisplay(bool suspend);
+// dp-idle (debug_hardware.cpp), lock-free: the AUX channel dp-idle has blanked (D3), or ~0u;
+// the AUX controller's sink-detect (HPD) bit for `ch`: 1/0, or -1 when unknown.
+uint32_t DpIdleBlankedAux();
+int NvAuxSinkDetect(uint32_t ch);
+// Display heads a viewer can see (bit per head), for nv-gsp perf hold. A head is awake when the
+// desktop presents on it (presenter active, driver output Live), its sink is attached (HPD),
+// and the link watch (when on) last saw its link trained or has not sampled it yet. No head
+// is awake once dp-idle has put its sink in D3 (the user is idle). Lock-free (atomic loads of state the display code already keeps,
+// one read-only AUX status register): never takes the nv-aux lock.
+uint32_t NvDispAwakeHeads();
+inline bool NvDispAnyHeadAwake() { return NvDispAwakeHeads() != 0; }
 }

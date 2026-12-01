@@ -26,6 +26,9 @@ struct Shared {
     uint64_t size, backing;     // VRAM pa or sysmem cookie (immutable)
     uint32_t domain, tile_mode, tile_flags;
     uint64_t identity;          // fstat st_ino
+    MemoryOwner* memory_owner;  // original allocation owner, never the importer
+    bool quarantined;
+    bool bar_pool;
     KMutex lock;                // the fence fields
     GpuFence* write;            // implicit writers (joined)
     GpuFence* read;             // implicit readers (joined)
@@ -44,8 +47,13 @@ inline void SharedRef(Shared* s) { if (s) __atomic_fetch_add(&s->refs, 1, __ATOM
 inline void SharedUnref(Shared* s) {
     if (!s || __atomic_fetch_sub(&s->refs, 1, __ATOMIC_ACQ_REL) != 1) return;
     if (s->be) { if (s->aper() == Aper::Vram) s->be->vram_free(s->be->ctx, s->backing, s->size); else s->be->sys_free(s->be->ctx, s->backing); }
+    MemoryOwnerRelease(s->memory_owner, s->aper() == Aper::Vram, s->size, s->bar_pool);
     GpuFenceUnref(s->write); GpuFenceUnref(s->read); GpuFenceUnref(s->bookkeep);
     kfree(s);
+}
+inline void SharedMarkQuarantined(Shared* s) {
+    if (s && !__atomic_exchange_n(&s->quarantined, true, __ATOMIC_ACQ_REL))
+        MemoryOwnerQuarantine(s->memory_owner, s->size);
 }
 
 // `slot` = slot join `add`: replace when the old fence completed successfully (bounded chains),
@@ -91,16 +99,9 @@ inline bool SharedNoteExec(Shared* s, GpuFence* fence) {
 // has no BO list). Called with the file lock held.
 inline void PrimeNoteExec(File& f, GpuFence* done) {
     if (!f.nshared) return;
-    for (auto& b : f.bos) if (b.handle && b.shared && b.refs > (b.handle_open ? 1u : 0u)) (void)SharedNoteExec(b.shared, done);
+    f.bos.each([&](Bo& b) { if (b.handle && b.shared && b.refs > (b.handle_open ? 1u : 0u)) (void)SharedNoteExec(b.shared, done); });
 }
 
-inline Bo* AllocBoSlot(File& f, uint32_t* h) {
-    for (uint32_t i = 0; i < kMaxBos; ++i) {
-        const uint32_t k = (f.next_handle - 1 + i) % kMaxBos;
-        if (!f.bos[k].handle) { *h = k + 1; return &f.bos[k]; }
-    }
-    return nullptr;
-}
 
 // PRIME_HANDLE_TO_FD (core half): the Shared object behind `handle`, created on the first
 // export. Returns a reference for the fd. NO_SHARE BOs are VM-private (nouveau: -EINVAL).
@@ -117,6 +118,8 @@ inline int64_t PrimeExport(File& f, uint32_t handle, Shared** out) {
         s->refs = 1; s->be = f.be; s->size = b->size; s->backing = b->backing;
         s->domain = b->domain; s->tile_mode = b->tile_mode; s->tile_flags = b->tile_flags;
         s->identity = __atomic_add_fetch(&g_shared_identity, 1, __ATOMIC_RELAXED);
+        s->memory_owner = b->memory_owner; b->memory_owner = nullptr;
+        s->bar_pool = b->bar_pool;
         KMutexInit(&s->lock);
         b->shared = s; ++f.nshared;   // the BO's reference: BoPut drops it instead of freeing the backing
     }
@@ -130,7 +133,9 @@ inline int64_t PrimeImport(File& f, Shared* s, uint32_t* handle) {
     *handle = 0;
     if (!f.be || !s) return kENOTTY;
     if (s->be != f.be) return kEINVAL;
-    for (auto& b : f.bos) if (b.handle && b.handle_open && b.shared == s) { *handle = b.handle; return 0; }
+    uint32_t found = 0;
+    f.bos.each([&](Bo& b) { if (!found && b.handle && b.handle_open && b.shared == s) found = b.handle; });
+    if (found) { *handle = found; return 0; }
     uint32_t h = 0;
     Bo* slot = AllocBoSlot(f, &h);
     if (!slot) return kENOSPC;
@@ -138,7 +143,7 @@ inline int64_t PrimeImport(File& f, Shared* s, uint32_t* handle) {
     b.domain = s->domain; b.tile_mode = s->tile_mode; b.tile_flags = s->tile_flags;
     b.map_token = kMapTokenBase + (uint64_t(h) << 32);
     b.shared = s; SharedRef(s); ++f.nshared;
-    *slot = b; f.next_handle = h % kMaxBos + 1;
+    *slot = b; f.next_handle = h % f.bos.capacity() + 1;
     *handle = h;
     return 0;
 }

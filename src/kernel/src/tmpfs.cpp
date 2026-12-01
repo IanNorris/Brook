@@ -1454,6 +1454,97 @@ int TmpfsSeedEntry(Tmpfs *fs, const char *name, uint16_t mode, uint64_t rdev, co
     Publish(parent, e);
     return 0;
 }
+Tmpfs* TmpfsCreateMetadataFs(int* error, bool sysfs)
+{
+    constexpr uint64_t SysfsMagic = 0x62656572;
+    const uint64_t quota = sysfs ? 1024 * 1024 : 128 * 1024;
+    auto* fs = TmpfsCreate(0, 0, nullptr, 6, error, 0555, quota);
+    if (fs) {
+        fs->flags = 15;
+        if (sysfs) fs->magic = SysfsMagic;
+    }
+    return fs;
+}
+
+namespace {
+
+Node* MetadataParent(Tmpfs* fs, const char* path, char (&leaf)[256])
+{
+    auto* parent = fs->root;
+    while (*path) {
+        unsigned length = 0;
+        while (*path && *path != '/' && length < sizeof(leaf) - 1)
+            leaf[length++] = *path++;
+        leaf[length] = 0;
+        if (Leaf(leaf)) return nullptr;
+        if (!*path) return parent;
+        if (*path++ != '/') return nullptr;
+        auto* entry = *Find(parent, leaf);
+        if (!entry || (entry->node->mode & TypeMask) != Directory) return nullptr;
+        parent = entry->node;
+    }
+    return nullptr;
+}
+
+} // namespace
+
+int TmpfsSeedMetadata(Tmpfs* fs, const char* path, uint16_t mode, const char* target,
+                      const void* bytes, uint32_t length)
+{
+    if (!fs || !(fs->flags & 1) || !path || length > 4096 || (length && !bytes)) return -22;
+    const auto type = mode & TypeMask;
+    if (type != Directory && type != Link && type != Regular) return -22;
+    if (type == Link && (!target || !*target || strlen(target) >= 4096)) return -22;
+    if (length && type != Regular) return -22;
+    Guard guard(fs);
+    char leaf[256];
+    auto* parent = MetadataParent(fs, path, leaf);
+    if (!parent) return -2;
+    if (*Find(parent, leaf)) return -17;
+    auto* node = NewNode(fs, mode, 0, 0);
+    if (!node) return -28;
+    if (type == Link) {
+        node->size = strlen(target);
+        node->target = static_cast<char*>(Allocate(fs, node->size + 1));
+        if (!node->target) { Drop(node); return -28; }
+        memcpy(node->target, target, node->size + 1);
+    } else if (length) {
+        int error = 0;
+        auto* page = NewPage(fs, 0, &error);
+        if (!page) { Drop(node); return error; }
+        memcpy(PageBytes(page), bytes, length);
+        InsertPage(node, page);
+        node->size = length;
+    }
+    auto* entry = PrepareEntry(parent, leaf, node);
+    if (!entry) { Drop(node); return -28; }
+    Publish(parent, entry);
+    return 0;
+}
+
+void TmpfsRemoveMetadata(Tmpfs* fs, const char* path)
+{
+    if (!fs || !(fs->flags & 1) || !path) return;
+    Guard guard(fs);
+    char leaf[256];
+    auto* parent = MetadataParent(fs, path, leaf);
+    if (!parent) return;
+    auto** slot = Find(parent, leaf);
+    if (!*slot) return;
+    auto* root = (*slot)->node;
+    auto* current = root;
+    while (current->entries) {
+        auto* child = current->entries->node;
+        if ((child->mode & TypeMask) == Directory && child->entries) {
+            current = child;
+            continue;
+        }
+        RemoveEntry(current, &current->entries);
+        while (current != root && !current->entries) current = current->parent;
+    }
+    RemoveEntry(parent, slot);
+}
+
 void TmpfsRemoveCharDevice(Tmpfs *fs, const char *name, uint64_t rdev)
 {
     if (!fs || !fs->devices || !name || Leaf(name)) return;

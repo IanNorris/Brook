@@ -23,7 +23,7 @@ void MappingBackingRef(MappingBacking* p){assert(!p);}
 void MappingBackingUnref(MappingBacking* p){assert(!p);}
 void PmmUnrefPage(PhysicalAddress){assert(false);}
 PhysicalAddress VmmLeafPhysical(uint64_t raw){return PhysicalAddress(raw&0x000ffffffffff000ULL);}
-void TlbShootdownFull(uint64_t,uint64_t){assert(false);}
+void TlbShootdownUser(uint64_t,uint64_t,uint64_t){assert(false);}
 void MappingRangePlan::Finish(){}
 MappingRangePlan::~MappingRangePlan(){}
 void FileMappingGateSet::Finish(){}

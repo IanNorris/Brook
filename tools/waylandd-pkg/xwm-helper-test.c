@@ -7,6 +7,7 @@
 #include <time.h>
 #include <xcb/xcb.h>
 #include <xcb/xfixes.h>
+#include <xcb/xtest.h>
 #include "xwm-wire.h"
 static struct bxwm_stream stream;
 static xcb_window_t never_present;
@@ -14,6 +15,50 @@ static uint64_t now(void) { struct timespec t;assert(!clock_gettime(CLOCK_MONOTO
 static xcb_atom_t atom(xcb_connection_t *c,const char *name) {
     xcb_intern_atom_reply_t *r=xcb_intern_atom_reply(c,xcb_intern_atom(c,0,strlen(name),name),NULL);
     assert(r);xcb_atom_t result=r->atom;free(r);return result;
+}
+static void check_live_cursor(xcb_connection_t *c,xcb_window_t root,xcb_window_t settings_window,
+                              xcb_atom_t data,int fd,uint32_t size,uint32_t serial) {
+    assert(pwrite(fd,&size,sizeof(size),0)==sizeof(size));
+    xcb_atom_t resource=atom(c,"RESOURCE_MANAGER");
+    char expected[32];
+    const int expected_bytes=snprintf(expected,sizeof(expected),"Xcursor.size:\t%u\n",size*2);
+    const uint64_t deadline=now()+2000;
+    do {
+        xcb_get_property_reply_t *r=xcb_get_property_reply(
+            c,xcb_get_property(c,0,settings_window,data,data,0,256),NULL);
+        assert(r && r->format==8 && xcb_get_property_value_length(r)>=12);
+        const uint8_t *bytes=xcb_get_property_value(r);
+        uint32_t current,count;
+        memcpy(&current,bytes+4,4);memcpy(&count,bytes+8,4);
+        if (current<serial) { free(r);usleep(10000);continue; }
+        assert(current==serial && count==4);
+        unsigned found=0;
+        for (size_t at=12,i=0;i<count;++i) {
+            uint16_t length;memcpy(&length,bytes+at+2,2);
+            const char *name=(const char *)bytes+at+4;
+            at+=4+((length+3u)&~3u);
+            if (length==sizeof("Gtk/CursorThemeSize")-1 && !memcmp(name,"Gtk/CursorThemeSize",length)) {
+                uint32_t changed,value;
+                memcpy(&changed,bytes+at,4);memcpy(&value,bytes+at+4,4);
+                assert(changed==serial && value==size*2);
+                ++found;
+            }
+            at+=8;
+            assert(at<=(size_t)xcb_get_property_value_length(r));
+        }
+        free(r);assert(found==1);
+        r=xcb_get_property_reply(c,xcb_get_property(c,0,root,resource,XCB_ATOM_STRING,0,4096),NULL);
+        assert(r && r->format==8);
+        const char *text=xcb_get_property_value(r);
+        const size_t length=xcb_get_property_value_length(r);
+        const char *match=memmem(text,length,expected,(size_t)expected_bytes);
+        assert(match && memmem(text,length,"Brook.fixture: retained\n",24));
+        assert(memmem(text,length,"Xcursor.size:",13)==match);
+        assert(!memmem(match+13,length-(size_t)(match+13-text),"Xcursor.size:",13));
+        free(r);
+        return;
+    } while (now()<deadline);
+    assert(0 && "X11 cursor size update did not arrive");
 }
 static struct bxwm_message receive(int fd,uint32_t type,xcb_window_t window,uint64_t serial,unsigned width,unsigned height) {
     uint64_t deadline=now()+5000;struct bxwm_message m;
@@ -119,8 +164,19 @@ int main(int argc,char **argv) {
     xcb_atom_t motif=atom(c,"_MOTIF_WM_HINTS");uint8_t malformed_hint[3]={2,0,0};
     xcb_change_property(c,XCB_PROP_MODE_REPLACE,id,motif,XCB_ATOM_STRING,8,3,malformed_hint);
     xcb_change_property(c,XCB_PROP_MODE_REPLACE,id,protocols,XCB_ATOM_ATOM,32,2,supported);
+    const char original_class[]="claude-desktop\0com.anthropic.Claude";
+    xcb_change_property(c,XCB_PROP_MODE_REPLACE,id,XCB_ATOM_WM_CLASS,XCB_ATOM_STRING,8,
+                        sizeof(original_class),original_class);
     xcb_map_window(c,id);xcb_flush(c);
     struct bxwm_message initial=receive(control,BXWM_WINDOW,id,0,320,200);
+    if (getenv("BROOK_XWM_APP_ID")) {
+        struct bxwm_message app=receive(control,BXWM_APP_ID,id,0,0,0);
+        assert(app.identity==initial.identity && !strcmp(app.title,"com.anthropic.Claude"));
+        xcb_delete_property(c,id,XCB_ATOM_WM_CLASS);xcb_flush(c);
+        app=receive(control,BXWM_APP_ID,id,0,0,0);
+        assert(app.identity==initial.identity && !app.title[0]);
+        puts("XWM_APP_ID_PASS");
+    }
     xcb_client_message_event_t association={.response_type=XCB_CLIENT_MESSAGE,.format=32,.window=id,.type=serial};
     association.data.data32[0]=123;
     if(getenv("BROOK_XWM_EXPECT_SYNTHETIC_REJECTION")) {
@@ -130,6 +186,24 @@ int main(int argc,char **argv) {
         struct bxwm_message unchanged=receive(control,BXWM_WINDOW,id,0,321,200);
         assert(!unchanged.serial && unchanged.identity==initial.identity);
         send_command(control,unchanged,BXWM_FOCUS);assert(wait_protocol(c,protocols,focus));
+        if (getenv("BROOK_XWM_TRACE")) {
+            const uint8_t types[]={XCB_KEY_PRESS,XCB_KEY_RELEASE,XCB_BUTTON_PRESS,XCB_BUTTON_RELEASE};
+            const uint8_t details[]={38,38,1,1};
+            for (unsigned i=0;i<sizeof(types);++i) {
+                xcb_void_cookie_t input=xcb_test_fake_input_checked(c,types[i],details[i],
+                    XCB_CURRENT_TIME,screen->root,0,0,0);
+                assert(!xcb_request_check(c,input));
+            }
+            xcb_client_message_event_t active={.response_type=XCB_CLIENT_MESSAGE,.format=32,
+                .window=id,.type=atom(c,"_NET_ACTIVE_WINDOW")};
+            active.data.data32[0]=1;
+            xcb_void_cookie_t request=xcb_send_event_checked(c,0,screen->root,
+                XCB_EVENT_MASK_SUBSTRUCTURE_REDIRECT|XCB_EVENT_MASK_SUBSTRUCTURE_NOTIFY,(const char *)&active);
+            assert(!xcb_request_check(c,request));
+            // Wait for the WM to process earlier raw events and the request.
+            unchanged.width=322;send_command(control,unchanged,BXWM_CONFIGURE);
+            receive(control,BXWM_WINDOW,id,0,322,200);
+        }
         xcb_disconnect(c);puts("XWM_SYNTHETIC_SERIAL_REJECT_PASS");return 0;
     }
     xcb_send_event(c,0,screen->root,XCB_EVENT_MASK_SUBSTRUCTURE_REDIRECT|XCB_EVENT_MASK_SUBSTRUCTURE_NOTIFY,(const char *)&association);
@@ -216,6 +290,60 @@ int main(int argc,char **argv) {
     request.data.data32[2]=0;
     xcb_send_event(c,0,screen->root,XCB_EVENT_MASK_SUBSTRUCTURE_REDIRECT|XCB_EVENT_MASK_SUBSTRUCTURE_NOTIFY,(const char *)&request);
     xcb_flush(c);action=receive(control,BXWM_BEGIN_RESIZE,id,0,0,0);assert(action.x==0 && action.identity==configured.identity);
+    // Chromium/Electron send button 0 ("unspecified") for mouse drags: both
+    // size and move directions start the native operation.
+    request.data.data32[3]=0;request.data.data32[2]=4;
+    xcb_send_event(c,0,screen->root,XCB_EVENT_MASK_SUBSTRUCTURE_REDIRECT|XCB_EVENT_MASK_SUBSTRUCTURE_NOTIFY,(const char *)&request);
+    xcb_flush(c);action=receive(control,BXWM_BEGIN_RESIZE,id,0,0,0);assert(action.x==4 && action.identity==configured.identity);
+    request.data.data32[2]=8;
+    xcb_send_event(c,0,screen->root,XCB_EVENT_MASK_SUBSTRUCTURE_REDIRECT|XCB_EVENT_MASK_SUBSTRUCTURE_NOTIFY,(const char *)&request);
+    xcb_flush(c);action=receive(control,BXWM_BEGIN_MOVE,id,0,0,0);assert(action.identity==configured.identity);
+    // Cancel (11), keyboard (9/10) and non-primary buttons have no native
+    // counterpart: the next resize seen is the following valid request.
+    const uint32_t ignored[][2]={{11,0},{9,0},{10,0},{3,3},{1,2}};
+    for (size_t i=0;i<sizeof(ignored)/sizeof(ignored[0]);++i) {
+        request.data.data32[2]=ignored[i][0];request.data.data32[3]=ignored[i][1];
+        xcb_send_event(c,0,screen->root,XCB_EVENT_MASK_SUBSTRUCTURE_REDIRECT|XCB_EVENT_MASK_SUBSTRUCTURE_NOTIFY,(const char *)&request);
+    }
+    request.data.data32[2]=7;request.data.data32[3]=0;
+    xcb_send_event(c,0,screen->root,XCB_EVENT_MASK_SUBSTRUCTURE_REDIRECT|XCB_EVENT_MASK_SUBSTRUCTURE_NOTIFY,(const char *)&request);
+    xcb_flush(c);action=receive(control,BXWM_BEGIN_RESIZE,id,0,0,0);assert(action.x==7);
+    {
+        // The window offers every native action.
+        xcb_atom_t allowed=atom(c,"_NET_WM_ALLOWED_ACTIONS"),resize_action=atom(c,"_NET_WM_ACTION_RESIZE");
+        xcb_get_property_reply_t *actions=xcb_get_property_reply(c,xcb_get_property(c,0,id,allowed,XCB_ATOM_ATOM,0,16),NULL);
+        int has_resize=0;
+        assert(actions && actions->format==32);
+        for (int i=0;i<xcb_get_property_value_length(actions)/4;++i)
+            if (((xcb_atom_t *)xcb_get_property_value(actions))[i]==resize_action) has_resize=1;
+        assert(has_resize);free(actions);
+    }
+    {
+        // WM_NORMAL_HINTS: a native size below the minimum (an interactive
+        // resize from the left edge) grows back with the right edge fixed;
+        // above the maximum it shrinks with the origin fixed.
+        uint32_t hints[18]={0};hints[0]=16|32;hints[5]=500;hints[6]=300;hints[7]=900;hints[8]=700;
+        xcb_change_property(c,XCB_PROP_MODE_REPLACE,id,XCB_ATOM_WM_NORMAL_HINTS,XCB_ATOM_WM_SIZE_HINTS,32,18,hints);
+        xcb_flush(c);
+        const int32_t right=configured.x+(int32_t)configured.width;
+        struct bxwm_message narrow=configured;narrow.width=300;narrow.height=200;narrow.x=right-300;
+        send_command(control,narrow,BXWM_CONFIGURE);
+        struct bxwm_message fitted=receive(control,BXWM_WINDOW,id,124,500,300);
+        assert(fitted.x==right-500 && fitted.y==configured.y);
+        xcb_get_geometry_reply_t *g=xcb_get_geometry_reply(c,xcb_get_geometry(c,id),NULL);
+        assert(g && g->width==500 && g->height==300 && g->x==right-500);free(g);
+        struct bxwm_message wide=configured;wide.width=1000;wide.height=800;
+        send_command(control,wide,BXWM_CONFIGURE);
+        fitted=receive(control,BXWM_WINDOW,id,124,900,700);
+        assert(fitted.x==configured.x && fitted.y==configured.y);
+        // A maximum below the minimum is malformed and does not pin the size.
+        hints[7]=100;hints[8]=100;
+        xcb_change_property(c,XCB_PROP_MODE_REPLACE,id,XCB_ATOM_WM_NORMAL_HINTS,XCB_ATOM_WM_SIZE_HINTS,32,18,hints);
+        xcb_flush(c);
+        send_command(control,wide,BXWM_CONFIGURE);receive(control,BXWM_WINDOW,id,124,1000,800);
+        xcb_delete_property(c,id,XCB_ATOM_WM_NORMAL_HINTS);xcb_flush(c);
+        send_command(control,configured,BXWM_CONFIGURE);receive(control,BXWM_WINDOW,id,124,640,360);
+    }
     request.type=atom(c,"WM_CHANGE_STATE");memset(&request.data,0,sizeof(request.data));request.data.data32[0]=3;
     xcb_send_event(c,0,screen->root,XCB_EVENT_MASK_SUBSTRUCTURE_REDIRECT|XCB_EVENT_MASK_SUBSTRUCTURE_NOTIFY,(const char *)&request);
     xcb_flush(c);action=receive(control,BXWM_MINIMIZE,id,0,0,0);assert(action.identity==configured.identity);
@@ -352,7 +480,8 @@ int main(int argc,char **argv) {
     assert(owner && owner->owner!=XCB_WINDOW_NONE);
     xcb_atom_t settings_atom=atom(c,"_XSETTINGS_SETTINGS");
     xcb_get_property_reply_t *settings=xcb_get_property_reply(c,xcb_get_property(c,0,owner->owner,
-        settings_atom,settings_atom,0,256),NULL);free(owner);
+        settings_atom,settings_atom,0,256),NULL);
+    const xcb_window_t settings_window=owner->owner;free(owner);
     assert(settings && settings->format==8);
     const uint8_t *bytes=xcb_get_property_value(settings);size_t length=(size_t)xcb_get_property_value_length(settings);
     uint32_t count;memcpy(&count,bytes+8,4);assert(!bytes[0] && count==4);
@@ -366,6 +495,17 @@ int main(int argc,char **argv) {
         if (name_length==15 && !memcmp(name,"Gdk/UnscaledDPI",15)) unscaled=value;
     }
     free(settings);assert(scaling==2 && font_dpi==192*1024 && unscaled==96*1024);
+    const char *cursor_fd=getenv("BROOK_XWM_CURSOR_FD");
+    if (cursor_fd) {
+        static const char resources[]="Xft.dpi:\t192\nXcursor.size:\t48\nBrook.fixture: retained\n";
+        xcb_generic_error_t *error=xcb_request_check(c,xcb_change_property_checked(
+            c,XCB_PROP_MODE_REPLACE,screen->root,atom(c,"RESOURCE_MANAGER"),XCB_ATOM_STRING,8,
+            sizeof(resources)-1,resources));
+        assert(!error);
+        check_live_cursor(c,screen->root,settings_window,settings_atom,atoi(cursor_fd),48,2);
+        check_live_cursor(c,screen->root,settings_window,settings_atom,atoi(cursor_fd),32,3);
+        puts("XWM_CURSOR_LIVE_PASS two preference changes and resource preservation");
+    }
     // Per-app "scaled by the system": a listed WM_CLASS marks its X client;
     // that client's later override-redirect popup follows and is anchored to
     // its active window. Another client stays native.

@@ -51,7 +51,85 @@ static inline uint32_t brook_pixel_over_fast(uint32_t src, uint32_t dst) {
  * copy the colour channels and write alpha 255, so a client that leaves
  * alpha < 255 in its framebuffer (a GL game's blend effects) never makes
  * the window see-through. */
-enum { BROOK_BLIT_OPAQUE = 1, BROOK_BLIT_DST_CLEAR = 2, BROOK_BLIT_FORCE_ALPHA = 4 };
+enum {
+    BROOK_BLIT_OPAQUE = 1, BROOK_BLIT_DST_CLEAR = 2, BROOK_BLIT_FORCE_ALPHA = 4,
+    BROOK_BLIT_FILTER_SHRINK = 8
+};
+
+struct brook_filter_tap { uint32_t first, second, weight; };
+
+static inline struct brook_filter_tap brook_filter_axis(uint32_t position, uint32_t output,
+        uint32_t start, uint32_t length, uint32_t extent, uint32_t stride, int reverse) {
+    const uint64_t denominator = 2u * output;
+    uint64_t numerator = denominator * start + (2ull * position + 1) * length;
+    if (reverse) {
+        numerator = denominator * extent * 256 - numerator;
+        start = extent * 256 - start - length;
+    }
+    const uint32_t point = (uint32_t)(numerator / denominator);
+    if (length <= output * 256) {
+        const uint32_t pixel = (point >> 8) < extent ? (point >> 8) : extent - 1;
+        return (struct brook_filter_tap){pixel * stride, pixel * stride, 0};
+    }
+    // Texel indices refer to their centers. Clamp both taps to the crop,
+    // rather than sampling adjacent graphics outside a viewport.
+    const uint32_t lo = start >> 8, hi = (start + length - 1) >> 8;
+    const int32_t center = (int32_t)point - 128;
+    const uint32_t index = center > 0 ? (uint32_t)center >> 8 : 0;
+    if (center <= (int32_t)(lo * 256)) return (struct brook_filter_tap){lo * stride, lo * stride, 0};
+    if (index >= hi) return (struct brook_filter_tap){hi * stride, hi * stride, 0};
+    return (struct brook_filter_tap){index * stride, (index + 1) * stride, (uint32_t)center & 255};
+}
+
+static inline uint32_t brook_pixel_lerp(uint32_t first, uint32_t second, uint32_t weight) {
+    const uint32_t mask = 0x00ff00ffu, inv = 256 - weight;
+    const uint32_t rb = (first & mask) * inv + (second & mask) * weight + 0x00800080u;
+    const uint32_t ag = ((first >> 8) & mask) * inv + ((second >> 8) & mask) * weight + 0x00800080u;
+    return ((rb >> 8) & mask) | (ag & 0xff00ff00u);
+}
+
+// Bilinear on shrinking axes. Other axes keep their nearest pixels, and
+// blending happens in premultiplied space before the usual VFB conversion.
+static int brook_blit_shrink(uint32_t *dst, uint32_t dw, const struct brook_geometry *g,
+        const uint32_t *pixels, uint32_t bw, uint32_t bh, int64_t dx, int64_t dy,
+        uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1, unsigned flags) {
+    const size_t cols = x1 - x0, rows = y1 - y0;
+    struct brook_filter_tap stackCols[1024], stackRows[1024];
+    struct brook_filter_tap *col = cols <= 1024 ? stackCols : malloc(cols * sizeof(*col));
+    struct brook_filter_tap *row = rows <= 1024 ? stackRows : malloc(rows * sizeof(*row));
+    const int ok = col && row;
+    if (ok) {
+        const unsigned rotation = g->transform & 3;
+        const int swap = rotation & 1;
+        const int reverseX = (rotation == 1 || rotation == 2) ^ !!(g->transform & 4);
+        const int reverseY = rotation >= 2;
+        for (size_t i = 0; i < cols; ++i)
+            col[i] = brook_filter_axis(x0 + (uint32_t)i, g->w, g->sx, g->sw,
+                                      swap ? bh : bw, swap ? bw : 1, reverseX);
+        for (size_t j = 0; j < rows; ++j)
+            row[j] = brook_filter_axis(y0 + (uint32_t)j, g->h, g->sy, g->sh,
+                                      swap ? bw : bh, swap ? 1 : bw, reverseY);
+        for (size_t j = 0; j < rows; ++j) {
+            uint32_t *out = dst + (size_t)(dy + y0 + (int64_t)j) * dw + (size_t)(dx + x0);
+            const uint32_t *first = pixels + row[j].first, *second = pixels + row[j].second;
+            for (size_t i = 0; i < cols; ++i) {
+                uint32_t src = brook_pixel_lerp(first[col[i].first], first[col[i].second], col[i].weight);
+                if (row[j].weight) {
+                    const uint32_t low = brook_pixel_lerp(second[col[i].first], second[col[i].second],
+                                                         col[i].weight);
+                    src = brook_pixel_lerp(src, low, row[j].weight);
+                }
+                if (flags & BROOK_BLIT_FORCE_ALPHA) out[i] = src | 0xff000000u;
+                else if (flags & BROOK_BLIT_OPAQUE) out[i] = src;
+                else if (flags & BROOK_BLIT_DST_CLEAR) out[i] = (src >> 24) ? src : 0;
+                else out[i] = brook_pixel_over_fast(src, out[i]);
+            }
+        }
+    }
+    if (col != stackCols) free(col);
+    if (row != stackRows) free(row);
+    return ok;
+}
 
 /* Composite one draw into `dst` (dst_w x dst_h, stride dst_w). `physical` is
  * the view geometry with w/h already multiplied by the output scale; (dx,dy)
@@ -65,6 +143,10 @@ static int brook_blit_draw(uint32_t *dst, uint32_t dst_w, uint32_t dst_h,
     if (dx + x1 > dst_w) x1 = (int64_t)dst_w - dx;
     if (dy + y1 > dst_h) y1 = (int64_t)dst_h - dy;
     if (x1 <= x0 || y1 <= y0) return 1;
+    if ((flags & BROOK_BLIT_FILTER_SHRINK) &&
+        (physical->sw > physical->w * 256 || physical->sh > physical->h * 256))
+        return brook_blit_shrink(dst, dst_w, physical, pixels, bw, bh, dx, dy,
+                                 (uint32_t)x0, (uint32_t)y0, (uint32_t)x1, (uint32_t)y1, flags);
     const size_t cols = (size_t)(x1 - x0), rows = (size_t)(y1 - y0);
     size_t stackCols[1024], stackRows[1024];
     size_t *colOff = cols <= 1024 ? stackCols : malloc(cols * sizeof(size_t));

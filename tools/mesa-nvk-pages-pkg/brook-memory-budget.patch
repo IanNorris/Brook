@@ -1,0 +1,137 @@
+--- a/src/nouveau/winsys/nouveau_device.c
++++ b/src/nouveau/winsys/nouveau_device.c
+@@ -564,6 +564,17 @@
+ }
+ 
+ uint64_t
++nouveau_ws_device_visible_available(struct nouveau_ws_device *device)
++{
++   /* Optional Brook query. Linux/older Brook return an ioctl error. */
++   const uint64_t brook_visible_free = 0x42524f4f4b000001ull;
++   uint64_t available = 0;
++   if (nouveau_ws_param(device->fd, brook_visible_free, &available))
++      return UINT64_MAX;
++   return available;
++}
++
++uint64_t
+ nouveau_ws_device_vram_used(struct nouveau_ws_device *device)
+ {
+    /* On Tegra, we don't have VRAM */
+@@ -572,12 +583,11 @@
+ 
+    uint64_t used = 0;
+    if (nouveau_ws_param(device->fd, NOUVEAU_GETPARAM_VRAM_USED, &used))
+-      return 0;
+-
+-   /* Zero memory used would be very strange given that it includes kernel
+-    * internal allocations.
++      return UINT64_MAX;
++
++   /* Brook may publish an empty allocatable heap. Zero is valid usage;
++    * keep query failure distinct so NVK can discover the capability.
+     */
+-   assert(used > 0);
+ 
+    return used;
+ }
+--- a/src/nouveau/winsys/nouveau_device.h
++++ b/src/nouveau/winsys/nouveau_device.h
+@@ -34,7 +34,9 @@
+ struct nouveau_ws_device *nouveau_ws_device_new(struct _drmDevice *drm_device);
+ void nouveau_ws_device_destroy(struct nouveau_ws_device *);
+ 
++/* UINT64_MAX means the query is unavailable, zero is a valid result. */
+ uint64_t nouveau_ws_device_vram_used(struct nouveau_ws_device *);
++uint64_t nouveau_ws_device_visible_available(struct nouveau_ws_device *);
+ uint64_t nouveau_ws_device_timestamp(struct nouveau_ws_device *device);
+ bool nouveau_ws_device_has_tiled_bo(struct nouveau_ws_device *device);
+ 
+--- a/src/nouveau/vulkan/nvkmd/nvkmd.h
++++ b/src/nouveau/vulkan/nvkmd/nvkmd.h
+@@ -117,6 +117,7 @@
+ struct nvkmd_info {
+    bool has_dma_buf;
+    bool has_get_vram_used;
++   bool has_get_visible_available;
+    bool has_alloc_tiled;
+    bool has_map_fixed;
+    bool has_overmap;
+@@ -127,6 +128,7 @@
+    void (*destroy)(struct nvkmd_pdev *pdev);
+ 
+    uint64_t (*get_vram_used)(struct nvkmd_pdev *pdev);
++   uint64_t (*get_visible_available)(struct nvkmd_pdev *pdev);
+ 
+    int (*get_drm_primary_fd)(struct nvkmd_pdev *pdev);
+ 
+--- a/src/nouveau/vulkan/nvkmd/nouveau/nvkmd_nouveau_pdev.c
++++ b/src/nouveau/vulkan/nvkmd/nouveau/nvkmd_nouveau_pdev.c
+@@ -97,7 +97,8 @@
+    pdev->base.dev_info = ws_dev->info;
+    pdev->base.kmd_info = (struct nvkmd_info) {
+       .has_dma_buf = true,
+-      .has_get_vram_used = nouveau_ws_device_vram_used(ws_dev) != 0,
++      .has_get_vram_used = nouveau_ws_device_vram_used(ws_dev) != UINT64_MAX,
++      .has_get_visible_available = nouveau_ws_device_visible_available(ws_dev) != UINT64_MAX,
+       .has_alloc_tiled = nouveau_ws_device_has_tiled_bo(ws_dev),
+       .has_map_fixed = true,
+       .has_overmap = true,
+@@ -149,6 +150,13 @@
+ }
+ 
+ static uint64_t
++nvkmd_nouveau_pdev_get_visible_available(struct nvkmd_pdev *_pdev)
++{
++   struct nvkmd_nouveau_pdev *pdev = nvkmd_nouveau_pdev(_pdev);
++   return nouveau_ws_device_visible_available(pdev->ws_dev);
++}
++
++static uint64_t
+ nvkmd_nouveau_pdev_get_vram_used(struct nvkmd_pdev *_pdev)
+ {
+    struct nvkmd_nouveau_pdev *pdev = nvkmd_nouveau_pdev(_pdev);
+@@ -185,6 +193,7 @@
+ const struct nvkmd_pdev_ops nvkmd_nouveau_pdev_ops = {
+    .destroy = nvkmd_nouveau_pdev_destroy,
+    .get_vram_used = nvkmd_nouveau_pdev_get_vram_used,
++   .get_visible_available = nvkmd_nouveau_pdev_get_visible_available,
+    .get_drm_primary_fd = nvkmd_nouveau_pdev_get_drm_primary_fd,
+    .create_dev = nvkmd_nouveau_create_dev,
+ };
+--- a/src/nouveau/vulkan/nvk_physical_device.c
++++ b/src/nouveau/vulkan/nvk_physical_device.c
+@@ -1384,6 +1384,16 @@
+ }
+ 
+ static uint64_t
++nvk_get_visible_heap_available(struct nvk_physical_device *pdev)
++{
++   const uint64_t available = pdev->nvkmd->ops->get_visible_available(pdev->nvkmd);
++   /* Once advertised, an unavailable snapshot is conservatively empty. */
++   if (available == UINT64_MAX)
++      return 0;
++   return MIN2(available, pdev->info.bar_size_B);
++}
++
++static uint64_t
+ nvk_get_vram_heap_available(struct nvk_physical_device *pdev)
+ {
+    const uint64_t used = nvkmd_pdev_get_vram_used(pdev->nvkmd);
+@@ -1505,12 +1515,15 @@
+       };
+ 
+       if (pdev->info.bar_size_B > 0 &&
+-          pdev->info.bar_size_B < pdev->info.vram_size_B &&
++          (nvkmd->kmd_info.has_get_visible_available ||
++           pdev->info.bar_size_B < pdev->info.vram_size_B) &&
+           pdev->info.cls_eng3d >= MAXWELL_A) {
+          bar_heap_idx = pdev->mem_heap_count++;
+          pdev->mem_heaps[bar_heap_idx] = (struct nvk_memory_heap) {
+             .size = pdev->info.bar_size_B,
+             .flags = VK_MEMORY_HEAP_DEVICE_LOCAL_BIT,
++            .available = nvkmd->kmd_info.has_get_visible_available ?
++                         nvk_get_visible_heap_available : NULL,
+          };
+       }
+ 

@@ -1,8 +1,10 @@
+#include "session_lock.h"
 #include "boot_timing.h"
 #include "boot_timing_runtime.h"
 #include "chrome_material.h"
 #include "fw_cfg.h"
 #include "audio.h"
+#include "audio_settings_runtime.h"
 // Brook window manager — z-ordered windows with chrome.
 //
 // Each process gets a Window that wraps its VFB with a title bar, border,
@@ -11,6 +13,8 @@
 
 #include "window.h"
 #include "nv_layer.h"
+#include "nv_gsp_live.h"
+#include "nv_gpu_telemetry.h"
 #include "keyboard.h"
 #include "../../shared/input_preferences.h"
 #include "idle_inhibit.h"
@@ -23,6 +27,7 @@
 #include "taskbar_volume.h"
 #include "volume_feedback.h"
 #include "debug_hardware.h"
+#include "agent_status.h"
 #include "device.h"
 #include "virtio_blk.h"
 #include "storage_io_stats.h"
@@ -32,13 +37,16 @@
 #include "build_info.h"
 #include "kvmclock.h"
 #include "shutdown.h"
+#include "boot_catalog_desktop.h"
 #include "launcher_command.h"
+#include "launcher_window_identity.h"
 #include "launcher_user_manifest.h"
 #include "web_app_title.h"
 #include "launch_feedback.h"
 #include "launcher_power.h"
 #include "shell.h"
 #include "shell_service.h"
+#include "system_notification.h"
 #include "process.h"
 #include "scheduler.h"
 #include "wayland_provider.h"
@@ -65,6 +73,10 @@
 #include "klog.h"
 #include "panic.h"
 #include "rtc.h"
+#include "boot_features.h"
+#include "boot_stick.h"
+#include "nv_drm.h"
+#include "intel_bdw_scanout.h"
 #include "terminal.h"
 #include "display.h"
 #include "vfs.h"
@@ -119,9 +131,20 @@ static uint64_t NextPublication(Window& window) {
 static const DesktopMetrics* g_desktopMetrics = &DesktopMetric100;
 static uint32_t g_requestedScale = 100;
 static uint32_t g_cursorSize = BROOK_CURSOR_SIZE_DEFAULT;
+static bool g_cursorLocator = true;
 
 uint32_t WmCursorSize() { return __atomic_load_n(&g_cursorSize, __ATOMIC_ACQUIRE); }
-void WmSetCursorSize(uint32_t size) { __atomic_store_n(&g_cursorSize, size, __ATOMIC_RELEASE); }
+void WmSetCursorSize(uint32_t size)
+{
+    if (__atomic_exchange_n(&g_cursorSize, size, __ATOMIC_ACQ_REL) != size)
+        CompositorWake();
+}
+bool WmCursorLocator() { return __atomic_load_n(&g_cursorLocator, __ATOMIC_ACQUIRE); }
+void WmSetCursorLocator(bool enabled)
+{
+    if (__atomic_exchange_n(&g_cursorLocator, enabled, __ATOMIC_ACQ_REL) != enabled)
+        CompositorWake();
+}
 
 const DesktopMetrics& WmDesktopMetrics() { return *__atomic_load_n(&g_desktopMetrics,__ATOMIC_ACQUIRE); }
 uint32_t WmMetric(uint32_t base) { return static_cast<uint32_t>(WmDesktopMetrics().pixels(static_cast<int>(base))); }
@@ -366,6 +389,7 @@ bool WmSetTheme(uint32_t legacyPalette)
 // (empty on QEMU and other images without /etc/hardware-payload-id).
 static char g_buildPayloadId[BuildIdCapacity];
 static DesktopBuildProvenance g_buildProvenance;
+static DesktopBuildNotes g_buildNotes;
 
 // Startup I/O runs in the shell's activation path, never during rendering.
 // Accept only a complete bounded file and an exact supported numeric ID.
@@ -377,6 +401,7 @@ static void WmRestoreTheme()
         SerialPrintf("WM: build label payload %s\n", g_buildPayloadId);
     else g_buildPayloadId[0] = 0;
     HardwareBuildProvenanceRead(g_buildProvenance);
+    HardwareBuildNotesRead(g_buildNotes);
     BrookThemeSettings themeSettings=brook_theme_settings_init();
     uint32_t selectedScale = 100;
     uint32_t appearance=WmGetAppearance();
@@ -385,9 +410,8 @@ static void WmRestoreTheme()
     uint32_t pointerSpeed=BROOK_POINTER_SPEED_DEFAULT;
     uint32_t keyboardLayout=KbdDefaultLayout();
     uint32_t cursorSize=BROOK_CURSOR_SIZE_DEFAULT;
+    bool cursorLocator=true;
     uint32_t touchpadTap=BROOK_TOUCHPAD_TAP_DEFAULT;
-    uint32_t audioControl=AudioOutputControl();
-    const bool forceMuted=(audioControl&BROOK_AUDIO_MUTED)!=0;
     VfsPath root{};Vnode* vn=nullptr;
     if(!VfsPathRoot(&root))vn=VfsOpenAt(root,root,"/data/home/.config/brook/settings.ini",0,0,0,nullptr);
     VfsPathRelease(root);
@@ -407,7 +431,6 @@ static void WmRestoreTheme()
         {
             buf[done] = 0;
             bool desktopSection = false;
-            bool audioSection = false;
             bool experienceSection = false;
             for (char* line = buf; *line;)
             {
@@ -417,8 +440,6 @@ static void WmRestoreTheme()
                 if (*p == '[')
                 {
                     experienceSection=brook_experience_ini_section(p);
-                    audioSection=strncmp(p,"[Audio]",7)==0;
-                    if(audioSection){const char* tail=p+7;while(*tail==' '||*tail=='\t'||*tail=='\r')++tail;audioSection=!*tail;}
                     desktopSection = strncmp(p, "[Desktop]", 9) == 0;
                     if (desktopSection) {
                         p += 9;
@@ -426,7 +447,6 @@ static void WmRestoreTheme()
                         desktopSection = !*p;
                     }
                 }
-                else if(audioSection) audioControl=brook_audio_control_setting(audioControl,p);
                 else if(experienceSection) proMode=brook_experience_pro_mode_setting(proMode,p);
                 else if (desktopSection && brook_theme_settings_line(&themeSettings, p) &&
                          strncmp(p,"dark=",5)!=0 && strncmp(p,"performance=",12)!=0) {}
@@ -449,6 +469,9 @@ static void WmRestoreTheme()
                         keyboardLayout=brook_keyboard_layout_parse(p+16,keyboardLayout);
                     if (!strncmp(p,"cursor_size=",12))
                         cursorSize=brook_cursor_size_parse(p+12,cursorSize);
+                    if (!strncmp(p,"cursor_locator=",15) &&
+                        (p[15]=='0' || p[15]=='1') && brook_input_tail(p+16))
+                        cursorLocator=p[15]=='1';
                     touchpadTap=brook_touchpad_tap_setting(touchpadTap,p);
                 }
                 if (!more) break;
@@ -477,10 +500,13 @@ static void WmRestoreTheme()
     WmSetProMode(proMode!=0);
     KbdSetLayout(keyboardLayout);
     WmSetCursorSize(cursorSize);
+    WmSetCursorLocator(cursorLocator);
     MouseTouchpadSetSpeed(pointerSpeed);
     MouseTouchpadSetTap(touchpadTap!=0);
     WmSetScale(selectedScale);
-    AudioSetOutputControl(audioControl|(forceMuted?BROOK_AUDIO_MUTED:0));
+    // Master volume and mute live in ~/.config/brook/audio.json (saved on
+    // change); the legacy settings.ini [Audio] output key is no longer read.
+    AudioSettingsRestore();
 }
 
 static Window   g_windows[WM_MAX_WINDOWS] = {};
@@ -547,13 +573,34 @@ static OutputRect GeometryOutputRect(int x, int y, int clientW, int clientH, boo
                            uint32_t(clientH + title + 2 * border > 0 ? clientH + title + 2 * border : 0)};
     return OutputRectOrPrimary(layout, OutputIndexForRect(layout, outer));
 }
-static WmRect WorkAreaForWindow(const Window& w)
+static WmRect WorkAreaForWindow(const Window& w, bool preferLargestOverlap = false)
 {
     if constexpr (!OutputMultiSupported) return WorkAreaForOutput(w.desktopMetrics(), CompositorPrimaryOutputRect(), true);
     OutputLayout layout;
     CompositorGetOutputs(layout);
-    const uint32_t index = WindowOutputIndex(layout, w);
+    const uint32_t index = preferLargestOverlap ? OutputIndexForLargestOverlap(layout, WindowOuterRect(w))
+                                               : WindowOutputIndex(layout, w);
     return WorkAreaForOutput(w.desktopMetrics(), OutputRectOrPrimary(layout, index), index == 0 || !layout.enabled(index));
+}
+
+static bool SavedCaptionReachable(const Window& w)
+{
+    if constexpr (!OutputMultiSupported) return false;
+    OutputLayout layout;
+    CompositorGetOutputs(layout);
+    if (!layout.multi()) return false;
+    const auto& metrics = w.desktopMetrics();
+    const uint32_t captionHeight = metrics.title();
+    const OutputRect caption{w.savedX, w.savedY, uint32_t(w.savedW + 2 * metrics.border()), captionHeight};
+    const uint64_t minArea = uint64_t(metrics.captionButton()) * captionHeight;
+    for (uint32_t i = 0; i < layout.count; ++i) {
+        if (!layout.enabled(i)) continue;
+        const WmRect area = WorkAreaForOutput(metrics, layout.rect(i), i == 0);
+        if (area.w > 0 && area.h > 0 &&
+            OutputOverlapArea(caption, {area.x, area.y, uint32_t(area.w), uint32_t(area.h)}) >= minArea)
+            return true;
+    }
+    return false;
 }
 // The side dock lives on the primary output.
 static void DockOutputDims(uint32_t* w, uint32_t* h)
@@ -1108,13 +1155,10 @@ static const uint32_t* WindowIcon(const Window& w, const LauncherSnapshot& launc
         if (matched) *matched = &item;
         return item.iconPixels;
     };
-    // Explicit desktop identity takes precedence over executable/name guesses.
-    for (uint32_t i = 0; i < launcher.count; ++i)
-    {
-        const LauncherItem& item = launcher.items[i];
-        if (item.valid && (matched || item.iconPixels) && w.appId[0] && item.appId[0] && WmEqualI(w.appId, item.appId))
-            return use(item);
-    }
+    // Resolve through the very same catalog entry and preloaded icon
+    // used by the launcher and by taskbar pins.
+    if (const auto* item = FindLauncherWindowItem(launcher.items, launcher.count, w.taskbarCatalogId, w.appId))
+        return item->iconPixels || matched ? use(*item) : launcher.applicationIcon;
     const char* executable = w.proc ? WmBaseName(w.proc->exePath) : "";
     for (uint32_t i = 0; i < launcher.count; ++i)
     {
@@ -1421,6 +1465,7 @@ WmHitResult WmHitTest(int32_t mx, int32_t my)
 
 static void FocusWindowLocked(int idx)
 {
+    if (SessionLocked()) return;
     g_taskbarPageTarget = -1;
     if (idx < 0 || idx >= static_cast<int>(WM_MAX_WINDOWS)) return;
     if (!g_windows[idx].proc) return;
@@ -1659,10 +1704,9 @@ static void SetMaximizedLocked(int idx, bool enable, bool acknowledge = false)
     const auto savedX=w.savedX,savedY=w.savedY;
     const auto savedW=w.savedW,savedH=w.savedH;
 
-    // The work area of the output holding the window.
-    const WmRect area = WorkAreaForWindow(w);
     if (w.state == WindowState::Normal)
     {
+        const WmRect area = WorkAreaForWindow(w, true);
         const int64_t width = static_cast<int64_t>(area.w) - (w.noChrome ? 0 : 2 * w.metric(WM_BORDER_WIDTH));
         const int64_t height = static_cast<int64_t>(area.h) -
             (w.noChrome ? 0 : w.metric(WM_TITLE_BAR_HEIGHT) + 2 * w.metric(WM_BORDER_WIDTH));
@@ -1684,18 +1728,18 @@ static void SetMaximizedLocked(int idx, bool enable, bool acknowledge = false)
     }
     else
     {
-        // Restore, kept reachable on the output the saved geometry is on.
+        // Keep a saved position across the seam when the caption is still
+        // reachable. Clamp an off-screen caption after an output change.
         const OutputRect out = GeometryOutputRect(w.savedX, w.savedY, w.savedW, w.savedH, w.noChrome, w.desktopMetrics());
         const auto restored = ReframeDesktopWindowOn(
             {w.savedX,w.savedY,w.savedW,w.savedH,w.noChrome},
             w.desktopMetrics(),w.desktopMetrics(),out.x,out.y,int(out.w),int(WmDesktopHeight(out.h)),
-            !w.noChrome && w.focusable);
+            !w.noChrome && w.focusable && !SavedCaptionReachable(w));
         w.x = static_cast<int16_t>(restored.x);
         w.y = static_cast<int16_t>(restored.y);
         newW = w.savedW;
         newH = w.savedH;
         w.state = WindowState::Normal;
-        DockKeepOutLocked(w);
     }
 
     // Route through WmResizeWindow so terminal VFBs / SIGWINCH paths fire.
@@ -1703,7 +1747,7 @@ static void SetMaximizedLocked(int idx, bool enable, bool acknowledge = false)
     if (!ResizeWindowLocked(idx,newW,newH)) {
         w.x=oldX;w.y=oldY;w.clientW=oldW;w.clientH=oldH;w.state=oldState;
         w.savedX=savedX;w.savedY=savedY;w.savedW=savedW;w.savedH=savedH;
-    }
+    } else if (!enable) DockKeepOutLocked(w);
     w.proc->fbDestX=w.clientX();w.proc->fbDestY=w.clientY();
 }
 
@@ -2152,6 +2196,7 @@ uint64_t WmCaptureProtectionEpoch()
 
 int WmCheckWindowCapture(uint32_t id, uint64_t incarnation)
 {
+    if (SessionLocked()) return -13;
     VfbGuard guard;
     if (!id || id > WM_MAX_WINDOWS) return -2;
     const auto& window = g_windows[id - 1];
@@ -2657,12 +2702,14 @@ static bool LauncherLoadDesktopEntries(LauncherSnapshot& launcher)
         *end = 0;
         if (end > line && end[-1] == '\r') end[-1] = 0;
         if (!*line) { if (!more) break; line = end + 1; continue; }
-        char* fields[6] = {line, nullptr, nullptr, nullptr, nullptr, nullptr};
+        char* fields[8] = {line};
         uint32_t count = 1;
-        for (char* p = line; *p && count < 6; ++p)
+        for (char* p = line; *p && count < 8; ++p)
             if (*p == '\t') { *p = 0; fields[count++] = p + 1; }
         if (count < 2 || !fields[0][0] || strlen(fields[1]) >= sizeof(LauncherItem{}.scriptPath) ||
-            (count >= 5 && strlen(fields[4]) >= sizeof(LauncherItem{}.appId))) { ok = false; break; }
+            (count >= 5 && strlen(fields[4]) >= sizeof(LauncherItem{}.appId)) ||
+            (count >= 7 && strlen(fields[6]) >= sizeof(LauncherItem{}.startupClass)) ||
+            (count >= 8 && strlen(fields[7]) >= sizeof(LauncherItem{}.iconName))) { ok = false; break; }
         char executable[64] = {};
         if (LauncherExecutable(fields[1], executable, sizeof(executable)))
         {
@@ -2682,7 +2729,9 @@ static bool LauncherLoadDesktopEntries(LauncherSnapshot& launcher)
             WmStrCopy(item->scriptPath, fields[1], sizeof(item->scriptPath));
             WmStrCopy(item->executable, executable, sizeof(item->executable));
             WmStrCopy(item->appId, count >= 5 ? fields[4] : "", sizeof(item->appId));
-            if (count == 6 && fields[5][0]) WmStrCopy(item->description, fields[5], sizeof(item->description));
+            WmStrCopy(item->startupClass, count >= 7 ? fields[6] : "", sizeof(item->startupClass));
+            WmStrCopy(item->iconName, count >= 8 ? fields[7] : "", sizeof(item->iconName));
+            if (count >= 6 && fields[5][0]) WmStrCopy(item->description, fields[5], sizeof(item->description));
             // A desktop file's Categories= replaces a same-title shortcut's
             // declared category only when it maps to one.
             if (count >= 4 && *LauncherModel::HintFromDesktopCategories(fields[3]))
@@ -2983,6 +3032,183 @@ DesktopRect RestartPopupRect(uint32_t sw,uint32_t sh,const ShutdownRestartStatus
 }
 }
 
+namespace {
+DesktopRect AgentPanelRect(const ChromeStyle& style, const AgentStatusView& view, uint32_t sw, uint32_t sh) {
+    const auto& metrics = *style.metrics;
+    const int margin = metrics.pixels(12);
+    const int width = int(sw) - 2 * margin < metrics.pixels(412) ? int(sw) - 2 * margin : metrics.pixels(412);
+    const int height = metrics.pixels(!view.active ? 38 : view.chat ? 286 : 172);
+    if (!view.visible || width < metrics.pixels(200) || int(sh) < height + 2 * margin) return {};
+    return {int(sw) - width - margin, margin, width, height};
+}
+
+constexpr AgentButton AgentButtons[] = {AgentButton::Done, AgentButton::Skip, AgentButton::Manual,
+    AgentButton::GiveBack, AgentButton::Pause, AgentButton::Resume, AgentButton::Chat};
+
+DesktopRect AgentButtonRect(const ChromeStyle& style, const AgentStatusView& view,
+                            DesktopRect panel, AgentButton button) {
+    if (!view.active || !panel.w) return {};
+    const auto& m = *style.metrics;
+    const int pad = m.pixels(12), width = m.pixels(80), height = m.pixels(25);
+    const int right = panel.x + panel.w - pad, baseline = panel.y + m.pixels(172) - pad - height;
+    const bool prompt = view.result == AgentResult::Waiting;
+    switch (button) {
+    case AgentButton::Pause:
+    case AgentButton::Resume:
+        if (view.paused != (button == AgentButton::Resume)) return {};
+        return {right - m.pixels(60), panel.y + m.pixels(6), m.pixels(60), height};
+    case AgentButton::Chat: return {right - m.pixels(126), panel.y + m.pixels(6), m.pixels(58), height};
+    case AgentButton::Done:
+        return !view.paused && (view.manual || prompt) ? DesktopRect{right - width, baseline, width, height} : DesktopRect{};
+    case AgentButton::Skip:
+        if (!view.paused && !view.manual && prompt && view.extra != AgentExtra::None && panel.w >= m.pixels(200))
+            return {right - 2 * width - m.pixels(8), baseline, width, height};
+        return {};
+    case AgentButton::Manual:
+        if (!view.paused && !view.manual && *view.current && (!prompt || panel.w >= m.pixels(295)))
+            return {panel.x + pad, baseline, width, height};
+        return {};
+    case AgentButton::GiveBack:
+        return !view.paused && view.manual ? DesktopRect{right - 2 * width - m.pixels(8), baseline, width, height} : DesktopRect{};
+    case AgentButton::None: return {};
+    }
+    return {};
+}
+
+const char* AgentButtonLabel(const AgentStatusView& view, AgentButton button) {
+    switch (button) {
+    case AgentButton::Done: return "Done";
+    case AgentButton::Skip: return view.extra == AgentExtra::Skip ? "Skip" : "Cancel";
+    case AgentButton::Manual: return "I'll do it";
+    case AgentButton::GiveBack: return "Give back";
+    case AgentButton::Pause: return "Pause";
+    case AgentButton::Resume: return "Resume";
+    case AgentButton::Chat: return view.chat ? "Close" : "Chat";
+    case AgentButton::None: return "";
+    }
+    return "";
+}
+}
+
+bool WmAgentStatusRect(const AgentStatusView& view, uint32_t sw, uint32_t sh,
+                       int32_t* x, int32_t* y, uint32_t* w, uint32_t* h) {
+    const auto rect = AgentPanelRect(WmChromeStyle(), view, sw, sh);
+    if (rect.w <= 0) return false;
+    *x = rect.x; *y = rect.y; *w = uint32_t(rect.w); *h = uint32_t(rect.h);
+    return true;
+}
+
+AgentButton WmAgentStatusButton(const AgentStatusView& view, uint32_t sw, uint32_t sh, int32_t x, int32_t y) {
+    if (!view.visible || !view.active) return AgentButton::None;
+    const auto style = WmChromeStyle();
+    const auto rect = AgentPanelRect(style, view, sw, sh);
+    if (rect.contains(x, y))
+        for (const auto button : AgentButtons)
+            if (AgentButtonRect(style, view, rect, button).contains(x, y)) return button;
+    return AgentButton::None;
+}
+
+void WmDrawAgentStatus(const AgentStatusView& view, uint32_t* pixels, uint32_t stride,
+                       uint32_t sw, uint32_t sh, int32_t mx, int32_t my) {
+    const auto style = WmChromeStyle();
+    const auto rect = AgentPanelRect(style, view, sw, sh);
+    if (rect.w <= 0) return;
+    const auto& palette = style.P();
+    const auto& metrics = *style.metrics;
+    const int pad = metrics.pixels(12), x = rect.x + pad, width = rect.w - 2 * pad;
+    int y = rect.y + metrics.pixels(9);
+    using Font = ChromeFont;
+    ChromeListStorage<64, 1024> storage;
+    auto list = ChromeListOn(storage);
+    list.Fill(rect.x, rect.y, rect.w, rect.h, style.MaterialColor(palette.launcher));
+    list.Fill(rect.x, rect.y, rect.w, 1, palette.launcherBorder);
+    list.Fill(rect.x, rect.y + rect.h - 1, rect.w, 1, palette.launcherBorder);
+    const auto line = [&](const char* label, const char* value, uint32_t ink, int rightReserve = 0) {
+        const int labelWidth = metrics.pixels(76);
+        ChromeElidedText(list, style, Font::Small, x, y, label, palette.mutedText, labelWidth);
+        ChromeElidedText(list, style, Font::Label, x + labelWidth, y, *value ? value : "-",
+                          ink, width - labelWidth - rightReserve);
+        y += metrics.pixels(18);
+    };
+    if (!view.active) {
+        line("Agent done", view.finish, palette.text);
+    } else {
+        const char* owner = view.paused ? (view.resumeRequested ? "Resume requested" :
+                                          view.acknowledged ? "Paused: waiting for you" : "Pause requested") :
+                            view.manual ? "You have input" : view.chat ? "You have keyboard" : "Agent active";
+        ChromeElidedText(list, style, Font::Strong, x, y, owner, palette.accent, width - metrics.pixels(134));
+        y += metrics.pixels(21);
+        line("Goal", view.goal, palette.text);
+        char previous[80]{};
+        if (*view.previous) {
+            const char* outcome = view.outcome == AgentOutcome::Done ? "OK" :
+                                  view.outcome == AgentOutcome::Failed ? "Failed" : "Skipped";
+            strcpy(previous, outcome);
+            strcat(previous, " ");
+            strcat(previous, view.previous);
+            strcat(previous, "  ");
+            DesktopNumber(previous + strlen(previous), view.previousSeconds);
+            strcat(previous, "s");
+        }
+        line("Previous", previous, palette.text);
+        char time[32]{};
+        if (*view.current) {
+            DesktopNumber(time, view.elapsed);
+            if (view.expected) {
+                strcat(time, " / ");
+                DesktopNumber(time + strlen(time), view.expected);
+            }
+            strcat(time, "s");
+        }
+        const int timeWidth = style.TextWidth(time, Font::Small) + metrics.pixels(6);
+        ChromeElidedText(list, style, Font::Small, x + width - timeWidth, y, time, palette.secondaryText, timeWidth);
+        line("Currently", view.current, palette.text, timeWidth);
+        if (*view.current) {
+            const int barHeight = metrics.pixels(3), barY = y - metrics.pixels(3);
+            list.Fill(x, barY, width, barHeight, palette.taskActive);
+            if (view.percent >= 0 || view.expected) {
+                const uint32_t percent = view.percent >= 0 ? uint32_t(view.percent) :
+                    view.elapsed >= view.expected ? 100 : 100 * view.elapsed / view.expected;
+                if (percent) list.Fill(x, barY, width * int(percent) / 100, barHeight, palette.accent);
+            } else {
+                const int segment = width / 8;
+                list.Fill(x + int(view.elapsed % 8) * segment, barY, segment, barHeight, palette.accent);
+            }
+        }
+        y += metrics.pixels(3);
+        line("Next", view.next, palette.text);
+        if (!view.paused && !view.manual && view.result == AgentResult::Waiting)
+            ChromeElidedText(list, style, Font::Label, x, y, view.prompt, palette.accent, width);
+        if (view.paused)
+            ChromeElidedText(list, style, Font::Label, x, y, "Type a reason or press Resume.", palette.accent, width);
+        else if (view.manual)
+            ChromeElidedText(list, style, Font::Label, x, y, "Finish the step or give input back.", palette.accent, width);
+        for (const auto action : AgentButtons) {
+            const auto button = AgentButtonRect(style, view, rect, action);
+            if (!button.w) continue;
+            const uint32_t ink = button.contains(mx, my) ? palette.taskHover : palette.taskActive;
+            list.MaterialRect(button, style.MaterialColor(ink), metrics.pixels(6));
+            list.Text(Font::Label, button.x + metrics.pixels(8), button.y + (button.h - style.Line(Font::Label)) / 2,
+                      AgentButtonLabel(view, action), palette.text, button.w - metrics.pixels(10));
+        }
+        if (view.chat) {
+            y = rect.y + metrics.pixels(176);
+            for (unsigned i = 0; i < view.scrollback.count; ++i) {
+                const auto& message = view.scrollback.messages[i];
+                const int label = metrics.pixels(44);
+                ChromeElidedText(list, style, Font::Small, x, y, message.local ? "You" : "Agent", palette.mutedText, label);
+                ChromeElidedText(list, style, Font::Label, x + label, y, message.text, palette.text, width - label);
+                y += metrics.pixels(17);
+            }
+            y = rect.y + metrics.pixels(249);
+            list.MaterialRect({x, y, width, metrics.pixels(25)}, style.MaterialColor(palette.taskActive), metrics.pixels(5));
+            ChromeElidedText(list, style, Font::Label, x + metrics.pixels(7), y + metrics.pixels(4),
+                             *view.draft ? view.draft : "Type a message, then Enter", palette.text, width - metrics.pixels(14));
+        }
+    }
+    ChromeExecute(list, {pixels, stride, sw, sh}, WmChromeFonts());
+}
+
 bool WmRestartPromptRect(uint32_t sw,uint32_t sh,int32_t* x,int32_t* y,uint32_t* w,uint32_t* h) {
     const auto rect=RestartPopupRect(sw,sh,ShutdownRestartPromptStatus());
     if (rect.w<=0 || rect.h<=0) return false;
@@ -3001,9 +3227,11 @@ bool WmRestartPromptPress(int32_t x,int32_t y,uint32_t sw,uint32_t sh) {
     if (status.decision==RestartDecision::Prompting) {
         if (ChromeNoticeActionRect(style,rect,2,0).contains(x,y)) {
             restartMenuOpen=false;
-            ShutdownRestartPromptChoose(status.token,true);
-        } else if (ChromeNoticeActionRect(style,rect,2,1).contains(x,y) ||
-                   ChromeNoticeCloseRect(style,rect).contains(x,y)) {
+            ShutdownRestartPromptChoose(status.token,true,status.trialChoice);
+        } else if (ChromeNoticeActionRect(style,rect,2,1).contains(x,y)) {
+            restartMenuOpen=false;
+            ShutdownRestartPromptChoose(status.token,status.trialChoice);
+        } else if (ChromeNoticeCloseRect(style,rect).contains(x,y)) {
             restartMenuOpen=false;
             ShutdownRestartPromptChoose(status.token,false);
         }
@@ -3035,7 +3263,14 @@ static void WmCaptureRestartPrompt(uint32_t sw,uint32_t sh,int32_t mx,int32_t my
     model.mouseX=mx;model.mouseY=my;
     auto& notice=model.tray.notice;
     strcpy(notice.app,"Brook");
-    if (prompt) {
+    if (prompt && status.trialChoice) {
+        strcpy(notice.title,"Restart from this trial build?");
+        strcpy(notice.body,"Previous build: ");
+        strcat(notice.body,status.previousBuild);
+        notice.actionCount=2;
+        strcpy(notice.actions[0],"Keep testing this build");
+        strcpy(notice.actions[1],"Go back");
+    } else if (prompt) {
         strcpy(notice.title,"Brook will restart to finish updating in ");
         strcpy(notice.body,RestartReasonText(status.reason));
         char* countdown=notice.title+strlen(notice.title);
@@ -3076,6 +3311,7 @@ bool WmCaptureShellModel(const WmShellSurface& placed, uint32_t screenW, uint32_
     case WmShellSurfaceKind::BuildFlyout:
         WmCaptureTrayFlyout(s, screenW, screenH, uptimeMs, mx, my, model);
         break;
+    case WmShellSurfaceKind::AgentStatus: // Drawn by the kernel on the shared overlay.
     case WmShellSurfaceKind::Count: break;
     case WmShellSurfaceKind::PerformanceHud: WmCapturePerformanceHud(screenW, screenH, mx, my, model); break;
     case WmShellSurfaceKind::RestartPrompt: WmCaptureRestartPrompt(screenW,screenH,mx,my,model); break;
@@ -3084,6 +3320,7 @@ bool WmCaptureShellModel(const WmShellSurface& placed, uint32_t screenW, uint32_
     case WmShellSurfaceKind::AppTrayMenu:
     case WmShellSurfaceKind::AppTrayTooltip:
     case WmShellSurfaceKind::Notification:
+    case WmShellSurfaceKind::NotificationHistory:
         WmCaptureAppTray(s, screenW, screenH, mx, my, model);
         break;
     }
@@ -3154,7 +3391,7 @@ static void LauncherPowerRun(LauncherPowerCommand command)
 {
     switch(command) {
     case LauncherPowerCommand::None:break;
-    case LauncherPowerCommand::Restart:SerialPuts("WM: launcher restart confirmed\n");ShutdownDesktopRequest(true);break;
+    case LauncherPowerCommand::Restart:SerialPuts("WM: launcher restart confirmed\n");ShutdownRestartFromPowerMenu();break;
     case LauncherPowerCommand::Shutdown:SerialPuts("WM: launcher shutdown confirmed\n");ShutdownDesktopRequest(false);break;
     case LauncherPowerCommand::CancelShutdown:ShutdownDesktopCancel();break;
     case LauncherPowerCommand::ForceApps:ShutdownDesktopForceApps();break;
@@ -3619,6 +3856,7 @@ static bool DesktopLayerLocked(const Window& w,WmDesktopLayer& out,bool retain) 
     return true;
 }
 bool WmAcquireDesktopLayers(WmDesktopLayers* out) {
+    if (SessionLocked()) return false;
     if(!out)return false;
     *out={};bool success=true;
     { VfbGuard guard;int sorted[WM_MAX_WINDOWS];const uint32_t count=WmGetZOrder(sorted,WM_MAX_WINDOWS);
@@ -3817,11 +4055,13 @@ BrookDesktopSurface WmShellSurfaceRecord(const WmShellSurface& surface,uint64_t 
         break;
     case WmShellSurfaceKind::Count: break;
     case WmShellSurfaceKind::PerformanceHud: kind=BROOK_DESKTOP_SURFACE_PERFORMANCE_HUD;break;
+    case WmShellSurfaceKind::AgentStatus:
     case WmShellSurfaceKind::RestartPrompt:
     case WmShellSurfaceKind::BootSummary: kind=BROOK_DESKTOP_SURFACE_BOOT_SUMMARY;break;
     case WmShellSurfaceKind::Dock: kind=BROOK_DESKTOP_SURFACE_DOCK;break;
     case WmShellSurfaceKind::AppTrayMenu: kind=BROOK_DESKTOP_SURFACE_TRAY_FLYOUT;break;
     case WmShellSurfaceKind::AppTrayTooltip: kind=BROOK_DESKTOP_SURFACE_TOOLTIP;break;
+    case WmShellSurfaceKind::NotificationHistory:
     case WmShellSurfaceKind::Notification: kind=BROOK_DESKTOP_SURFACE_BOOT_SUMMARY;break;
     }
     return ChromeShellSurfaceRecord(kind,{surface.x,surface.y,int(surface.w),int(surface.h)},surface.material,key,
@@ -3926,6 +4166,41 @@ bool WmCopyDesktopLayers(const WmDesktopLayers& layers,const WmDesktopLayerCopy*
     }
     return WmDesktopLayersCurrent(layers);
 }
+static Window* CaptureLayerWindowLocked(const WmDesktopLayer& layer) {
+    for(uint32_t i=0;i<WM_MAX_WINDOWS;++i){
+        Window& w=g_windows[i];
+        if(w.proc && w.wmId==layer.window && w.creationIdentity==layer.incarnation)return &w;
+    }
+    return nullptr;
+}
+bool WmSourceReadEnter(Window* window,uint64_t* seen) {
+    if(!window || !seen)return false;
+    VfbGuard guard;
+    return window->sourceGate.EnterRead(ApicTickCount(),seen);
+}
+bool WmSourceReadLeave(Window* window,uint64_t seen) {
+    if(!window)return true;
+    VfbGuard guard;
+    return window->sourceGate.LeaveRead(seen);
+}
+bool WmCaptureReadersEnter(const WmDesktopLayers& layers,WmCaptureReaders* readers) {
+    if(!readers || layers.count>WM_MAX_WINDOWS)return false;
+    VfbGuard guard;const uint64_t now=ApicTickCount();
+    for(uint32_t i=0;i<layers.count;++i)
+        if(Window* w=CaptureLayerWindowLocked(layers.layers[i]))if(w->sourceGate.Writing(now))return false;
+    readers->count=layers.count;
+    for(uint32_t i=0;i<layers.count;++i){
+        readers->seen[i]=0;
+        if(Window* w=CaptureLayerWindowLocked(layers.layers[i]))(void)w->sourceGate.EnterRead(now,&readers->seen[i]);
+    }
+    return true;
+}
+bool WmCaptureReadersLeave(const WmDesktopLayers& layers,const WmCaptureReaders& readers) {
+    VfbGuard guard;bool clean=true;
+    for(uint32_t i=0;i<layers.count && i<readers.count;++i)
+        if(Window* w=CaptureLayerWindowLocked(layers.layers[i]))clean&=w->sourceGate.LeaveRead(readers.seen[i]);
+    return clean;
+}
 void WmReleaseDesktopLayers(WmDesktopLayers* layers) {
     if(!layers)return;
     const uint32_t count=layers->count<=WM_MAX_WINDOWS?layers->count:0;
@@ -3961,7 +4236,7 @@ bool WmNvLayerPublish(Process* proc, uint32_t wmId, uint64_t identity)
     VfbGuard guard;
     Window* w = WmFindWindowById(proc, wmId);
     if (!w || w->creationIdentity != identity) return false;
-    w->sourceWriteActive=false;
+    w->sourceWriteActive=false;w->sourceGate.EndWrite();
     w->externalCaptured = false;
     w->publishedGeneration=NextPublication(*w);
     w->externalW = w->externalH = 0;
@@ -3975,7 +4250,7 @@ void WmSignalDirtyById(Process* proc, uint32_t wmId)
     VfbGuard guard;
     Window* w = WmFindWindowById(proc, wmId);
     if (!w) return;
-    w->sourceWriteActive=false;
+    w->sourceWriteActive=false;w->sourceGate.EndWrite();
     // This syscall publishes CPU-written VFB content, including a surface
     // switching from dmabuf to SHM. Stop sampling any previous GL buffer.
     w->externalCaptured = false;
@@ -3985,13 +4260,15 @@ void WmSignalDirtyById(Process* proc, uint32_t wmId)
     CompositorWake();
 }
 
-int64_t WmBeginSourceWrite(Process* proc,uint32_t wmId,uint64_t incarnation)
+int64_t WmBeginSourceWrite(Process* proc,uint32_t wmId,uint64_t incarnation,bool force,bool current)
 {
-    if(!proc || !wmId || !incarnation)return -22;
+    if(!proc || !wmId || (!incarnation && !current))return -22;
     VfbGuard guard;Window* w=WmFindWindowById(proc,wmId);
     if(!w)return -2;
-    if(w->creationIdentity!=incarnation)return -116;
+    if(!current && w->creationIdentity!=incarnation)return -116;
     if(w->sourceWriteActive && w->sourceWriteEpoch==w->publicationGeneration)return -16;
+    // A capture is copying this VFB: the owner waits its turn, or forces and fails that capture.
+    if(const int busy=w->sourceGate.BeginWrite(ApicTickCount(),force))return busy;
     w->sourceCommitGeneration=0;w->sourceCommit=0;
     w->sourceWriteEpoch=w->publicationGeneration;w->sourceWriteActive=true;return 0;
 }
@@ -4001,11 +4278,11 @@ int64_t WmPublishSourceCommit(Process* proc,uint32_t wmId,uint64_t incarnation,u
     VfbGuard guard;Window* w=WmFindWindowById(proc,wmId);
     if(!w)return -2;
     if(w->creationIdentity!=incarnation)return -116;
-    if(!w->sourceWriteActive || w->sourceWriteEpoch!=w->publicationGeneration){w->sourceWriteActive=false;return -116;}
+    if(!w->sourceWriteActive || w->sourceWriteEpoch!=w->publicationGeneration){w->sourceWriteActive=false;w->sourceGate.EndWrite();return -116;}
     if(!w->vfb || w->publicationGeneration>=~uint64_t{0}-1)return -75;
     w->externalCaptured=false;w->externalW=w->externalH=0;
     w->publishedGeneration=NextPublication(*w);
-    w->sourceCommitGeneration=w->publishedGeneration;w->sourceCommit=commit;w->sourceWriteActive=false;
+    w->sourceCommitGeneration=w->publishedGeneration;w->sourceCommit=commit;w->sourceWriteActive=false;w->sourceGate.EndWrite();
     w->vfbDirty=1;CompositorWake();return 0;
 }
 int64_t WmQuerySourceCommit(uint32_t wmId,uint64_t incarnation,uint64_t generation,uint64_t* commit)
@@ -4019,6 +4296,7 @@ int64_t WmQuerySourceCommit(uint32_t wmId,uint64_t incarnation,uint64_t generati
 
 bool WmReserveCapture(Process* proc,uint32_t wmId,uint32_t width,uint32_t height,WmCaptureToken* out)
 {
+    if (SessionLocked()) return false;
     VfbGuard guard;
     auto* win=WmFindWindowById(proc,wmId);
     if (!win || !width || !height || !out || win->publicationGeneration>=~uint64_t{0}-1) return false;
@@ -4049,6 +4327,7 @@ bool WmReserveBoundCapture(const WmCaptureToken& binding,uint32_t width,uint32_t
 }
 bool WmCaptureCurrent(const WmCaptureToken& token)
 {
+    if (SessionLocked()) return false;
     VfbGuard guard;return CaptureWindowLocked(token)!=nullptr;
 }
 bool WmCompleteCapture(const WmCaptureToken& token)
@@ -4185,9 +4464,16 @@ bool WmInputPush(Window* win, const InputEvent& ev, int16_t localX, int16_t loca
     return true;
 }
 
+void WmDiscardLockedInput()
+{
+    VfbGuard guard;
+    for (auto& window : g_windows)
+        __atomic_store_n(&window.inputTail, __atomic_load_n(&window.inputHead, __ATOMIC_ACQUIRE), __ATOMIC_RELEASE);
+}
+
 uint32_t WmInputPop(Window* win, Window::WmInputEvent* out, uint32_t max)
 {
-    if (!win || !out || !max) return 0;
+    if (SessionLocked() || !win || !out || !max) return 0;
     uint32_t produced = 0;
     while (produced < max)
     {

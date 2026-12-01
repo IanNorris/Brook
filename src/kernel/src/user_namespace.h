@@ -6,9 +6,10 @@ namespace brook {
 // All stored identities are canonical initial-namespace IDs. Null is initial.
 // Maps publish once; task/parent/mount/proc references independently pin storage.
 static constexpr uint32_t UserIdInvalid=~uint32_t{0}, UserIdOverflow=65534;
+static constexpr uint32_t UserNamespaceLimitDefault = 0x7fffffff;
 static constexpr uint64_t UserCapabilities=(uint64_t{1}<<41)-1;
 enum UserCapability : unsigned { CapChown=0,CapDacOverride=1,CapDacReadSearch=2,CapFowner=3,
-    CapFsetid=4,CapSetgid=6,CapSetuid=7,CapSetpcap=8,CapSysChroot=18,CapSysAdmin=21,CapSetfcap=31 };
+    CapFsetid=4,CapSetgid=6,CapSetuid=7,CapSetpcap=8,CapSysChroot=18,CapSysAdmin=21,CapSysNice=23,CapSetfcap=31 };
 struct UserIdMap {
     uint32_t inner=UserIdInvalid,canonical=UserIdInvalid;
     bool written=false;
@@ -21,7 +22,21 @@ struct UserNamespace {
     bool creatorSetfcap=false;
     UserIdMap users{},groups{};
     bool denyGroups=false;
+    uint32_t descendantLimit = UserNamespaceLimitDefault;
+    uint32_t descendants = 0; // decrement during final release, outside the credential lock
+    bool chargedToAncestors = false;
 };
+// Reserve under the credential lock, which serializes creation and limit
+// writes. Concurrent final releases can lower the counters atomically.
+inline bool UserNamespaceReserveDescendant(UserNamespace* parent)
+{
+    for (auto* ancestor = parent; ancestor; ancestor = ancestor->parent)
+        if (__atomic_load_n(&ancestor->descendants, __ATOMIC_ACQUIRE) >= ancestor->descendantLimit)
+            return false;
+    for (auto* ancestor = parent; ancestor; ancestor = ancestor->parent)
+        __atomic_fetch_add(&ancestor->descendants, 1, __ATOMIC_RELAXED);
+    return true;
+}
 inline void UserNamespaceRetain(UserNamespace* ns) {
     if(!ns)return;
     uint64_t value=__atomic_load_n(&ns->references,__ATOMIC_RELAXED);
@@ -38,7 +53,13 @@ inline void UserNamespaceRelease(UserNamespace* ns) {
             if(__atomic_compare_exchange_n(&ns->references,&value,value-1,false,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE))break;
         }
         if(value!=1)return;
-        auto* parent=ns->parent;kfree(ns);ns=parent;
+        auto* parent=ns->parent;
+        if (ns->chargedToAncestors) {
+            for (auto* ancestor = parent; ancestor; ancestor = ancestor->parent)
+                if (__atomic_fetch_sub(&ancestor->descendants, 1, __ATOMIC_RELEASE) == 0)
+                    __builtin_trap();
+        }
+        kfree(ns);ns=parent;
     }
 }
 // Map and capability policy below requires the credential publication lock.

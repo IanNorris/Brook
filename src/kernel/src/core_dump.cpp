@@ -185,8 +185,8 @@ int CoreDumpWriteSnapshot(CoreDumpSnapshot& snapshot,const char* path,bool full,
     uint64_t notes=CoreNoteSize(sizeof(info))+uint64_t(result.threads)*CoreNoteSize(sizeof(CoreThreadNote));
     uint64_t fileNoteBytes=0,secretNoteBytes=0;
     {
-        KMutexLock(&space->mutation);
-        struct Unlock { KMutex* lock;~Unlock(){KMutexUnlock(lock);} } unlock{&space->mutation};
+        KRwLockWriteLock(&space->mutation);
+        struct Unlock { KRwLock* lock;~Unlock(){KRwLockWriteUnlock(lock);} } unlock{&space->mutation};
         auxWords=space->savedAuxvWords;
         if(auxWords>AddressSpaceState::SavedAuxvWords){result.stage="auxv";return -5;}
         memcpy(aux,space->savedAuxv,uint64_t(auxWords)*sizeof(*aux));

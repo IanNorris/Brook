@@ -6,6 +6,7 @@
 #include "process_namespaces.h"
 #include "process_fs.h"
 #include "process_user_namespace.h"
+#include "procfs_vfs.h"
 
 #include "posix_timer.h"
 #include "sysv_sem.h"
@@ -46,10 +47,18 @@ int64_t sys_arch_prctl(uint64_t code, uint64_t addr, uint64_t,
         uint64_t flags;
         __asm__ volatile("pushfq; pop %0; cli" : "=r"(flags) :: "memory");
         if (code == ARCH_SET_GS) {
+#ifdef BROOK_IA32_ENTRY
+            Ia32ClearGs();
+            proc->ia32NativeBases.gs = addr;
+#endif
             proc->savedCtx.gsBase = addr;
             // Kernel GS is active here. Change only the parked user base.
             WriteMsr(MSR_KERNEL_GS_BASE, addr);
         } else {
+#ifdef BROOK_IA32_ENTRY
+            Ia32ClearFs();
+            proc->ia32NativeBases.fs = addr;
+#endif
             proc->fsBase = addr;
             proc->savedCtx.fsBase = addr;
             WriteMsr(0xC0000100U, addr);
@@ -258,6 +267,9 @@ int64_t sys_clone(uint64_t flags, uint64_t newStack, uint64_t parentTidAddr,
     {
         // Thread creation: share address space
         uint64_t tls = (flags & CLONE_SETTLS) ? tlsAddr : parent->fsBase;
+#ifdef BROOK_IA32_ENTRY
+        if (!(flags & CLONE_SETTLS)) tls = ReadMsr(0xC0000100U);
+#endif
         child = ProcessCreateThread(parent, userRip, userRsp, userRflags, tls,(flags & CLONE_FS)!=0);
         if (!child) return -ENOMEM;
 
@@ -268,6 +280,13 @@ int64_t sys_clone(uint64_t flags, uint64_t newStack, uint64_t parentTidAddr,
         child = ProcessFork(parent, userRip, userRsp, userRflags,(flags & CLONE_FS)!=0);
         if (!child) return -ENOMEM;
     }
+#ifdef BROOK_IA32_ENTRY
+    if (flags & CLONE_SETTLS) {
+        child->fsBase = child->savedCtx.fsBase = tlsAddr;
+        child->savedCtx.ia32Tls.selectors.fs = 0;
+        child->ia32NativeBases.fs = tlsAddr;
+    }
+#endif
     // CLONE_CHILD_CLEARTID: cleared and woken when the child exits, for
     // threads and forks alike (glibc's _Fork relies on both TID flags).
     if (flags & CLONE_CHILD_CLEARTID)
@@ -363,7 +382,7 @@ int64_t sys_clone(uint64_t flags, uint64_t newStack, uint64_t parentTidAddr,
     {
         while (__atomic_load_n(&parent->vforkWaiting, __ATOMIC_ACQUIRE) &&
                !__atomic_load_n(&parent->terminalPending, __ATOMIC_ACQUIRE))
-            SchedulerBlock(parent);
+            SchedulerBlockKillable(parent); // a kill of the parent resumes it
     }
 
     return visibleTid;
@@ -378,13 +397,40 @@ int64_t sys_vfork(uint64_t, uint64_t, uint64_t,
     return sys_clone(CLONE_VFORK, 0, 0, 0, 0, 0);
 }
 
-// ---------------------------------------------------------------------------
-// sys_clone3 (435)
-// ---------------------------------------------------------------------------
-// Extended clone with struct clone_args. We extract fields and delegate
-// to sys_clone so all thread/fork logic stays in one place.
-// glibc and musl try clone3 first and fall back to clone on ENOSYS;
-// implementing it avoids that fallback and silences the UNIMPL noise.
+int64_t sys_setns(uint64_t fd, uint64_t typeArg, uint64_t, uint64_t, uint64_t, uint64_t)
+{
+    constexpr int CloneNewUser = 0x10000000;
+    const int type = static_cast<int>(typeArg);
+    auto* task = ProcessCurrent();
+    if (!task) return -ESRCH;
+    FdRef entry(task, static_cast<int>(fd));
+    if (!entry) return -EBADF;
+    if (entry->type != FdType::Vnode) return -EINVAL;
+    UserNamespace* user = nullptr;
+    const PidNamespace* pid = nullptr;
+    const int actualType = ProcFsOpenedNamespaces(static_cast<Vnode*>(entry->handle), &user, &pid);
+    if (actualType < 0 || (type && type != actualType)) return -EINVAL;
+    if (actualType == CloneNewPid) {
+        if (!PidNamespaceContains(ProcessPidView(task), pid)) return -EINVAL;
+        auto* currentUser = ProcessUserNamespaceAcquire(task);
+        const bool allowed = ProcessCapable(task, currentUser, CapSysAdmin) &&
+                             ProcessCapable(task, PidNamespaceOwner(pid), CapSysAdmin);
+        UserNamespaceRelease(currentUser);
+        if (!allowed) return -EPERM;
+        return ProcessPidSetNamespaceForChildren(task, pid);
+    }
+    if (actualType != CloneNewUser) return -EINVAL;
+
+    auto* context = ProcessFsAcquire(task);
+    if (!context) return -EINVAL;
+    const bool exclusive = SchedulerCanChangeUserNamespace(task, context);
+    // Match the chroot authority boundary used by unshare(CLONE_NEWUSER).
+    const bool namespaceRoot = exclusive && FsContextHasNamespaceRoot(context);
+    FsContextRelease(context);
+    if (!exclusive) return -EINVAL;
+    if (!namespaceRoot) return -EPERM;
+    return ProcessUserNamespaceJoin(task, user);
+}
 
 int64_t sys_unshare(uint64_t flags,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t)
 {
@@ -433,6 +479,14 @@ struct CloneArgs {
     uint64_t set_tid_size;
     uint64_t cgroup;
 };
+
+// ---------------------------------------------------------------------------
+// sys_clone3 (435)
+// ---------------------------------------------------------------------------
+// Extended clone with struct clone_args. We extract fields and delegate
+// to sys_clone so all thread/fork logic stays in one place.
+// glibc and musl try clone3 first and fall back to clone on ENOSYS;
+// implementing it avoids that fallback and silences the UNIMPL noise.
 
 int64_t sys_clone3(uint64_t argsPtr, uint64_t size, uint64_t,
                     uint64_t, uint64_t, uint64_t)
@@ -535,7 +589,7 @@ static int WaitChildEvent(Process* caller, int selector, uint32_t id,
         // Exit publication sets pendingWakeup on every parent-group waiter;
         // SchedulerBlock consumes it even if notification preceded the block.
         caller->wakeupTick = ApicTickCount() + 1000;
-        SchedulerBlock(caller);
+        SchedulerBlockKillable(caller);
         if (ChildWaitInterrupted(caller)) return -EINTR;
     }
 }
@@ -675,6 +729,19 @@ int64_t sys_prctl(uint64_t option, uint64_t arg2, uint64_t arg3,
         if (arg2>1) return -EINVAL;
         __atomic_store_n(&proc->addressSpace->dumpable,arg2!=0,__ATOMIC_RELEASE);
         return 0;
+    }
+    if (option == 15 || option == 16) { // PR_SET_NAME / PR_GET_NAME: per-thread comm
+        auto* proc = ProcessCurrent();
+        if (!proc) return -ESRCH;
+        char comm[ThreadDiagCommLen] = {};
+        if (option == 15) {
+            const int copied = CopyUserCStringResult(arg2, comm, sizeof(comm));
+            if (copied && copied != -36) return -EFAULT; // -36: truncated to 15, as Linux
+            for (uint32_t i = 0; i < sizeof(comm); ++i) proc->comm[i] = comm[i];
+            return 0;
+        }
+        ThreadDiagComm(proc->comm, proc->name, comm);
+        return CopyToUser(arg2, comm, sizeof(comm)) ? 0 : -EFAULT;
     }
     if(option==36 || option==37) { // PR_SET/GET_CHILD_SUBREAPER
         const int result=SchedulerChildSubreaperControl(ProcessCurrent(),option==36,arg2!=0);

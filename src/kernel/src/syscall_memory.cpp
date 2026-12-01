@@ -3,6 +3,7 @@
 // Split from syscall.cpp.
 // Adapted from Enkel OS (IanNorris/Enkel, MIT license).
 
+#include "session_lock.h"
 #include "cpu.h"
 #include "user_access_scope.h"
 #include "drm_map_tokens.h"
@@ -32,7 +33,6 @@ extern "C" bool FileMapHandleUserFault(uint64_t cr2, uint64_t errCode);
 
 struct FileMappingBacking {
     Vnode* vnode;
-    uint64_t size;
     bool pinned;
 };
 // Historical fault entrypoints share one resolver: the mapping's backing kind
@@ -145,7 +145,7 @@ MappingFaultResult ResolveMappingFaultForSpace(Process* actor,AddressSpaceState*
     const uint32_t access=(error&2)?2u:((error&16)?4u:1u);
     for(uint32_t attempt=0;!retryBudget || attempt<retryBudget;++attempt) {
         MappingTransaction operation(actor,space);
-        if(!operation.LockFaultRange(page))return MappingFaultResult::Unhandled;MappingFaultSnapshot snapshot{};
+        if(!operation.LockFaultRange(page,true))return MappingFaultResult::Unhandled;MappingFaultSnapshot snapshot{};
         if (!operation.CaptureRange(page,access,snapshot)) return MappingFaultResult::Unhandled;
         if(snapshot.range.backing && snapshot.range.backing->file && snapshot.range.backing->file->mappingError)
             return MappingFaultResult::IoError;
@@ -161,6 +161,11 @@ MappingFaultResult ResolveMappingFaultForSpace(Process* actor,AddressSpaceState*
                 (!(access&2) || (leaf&VMM_WRITABLE) || cow))?MappingFaultResult::Resolved:MappingFaultResult::Unhandled;
         }
         const auto kind=snapshot.range.kind;
+        if (kind==MappingKind::Device && snapshot.range.backing && snapshot.range.backing->deviceFault) {
+            if (!(error&4)) return MappingFaultResult::Unhandled;
+            operation.Unlock();
+            return snapshot.range.backing->deviceFault(actor,space,snapshot,page,access);
+        }
         if(kind==MappingKind::Pageable) {
             operation.Unlock();
             return PageableMemoryFault(actor,space,page,access,
@@ -168,7 +173,9 @@ MappingFaultResult ResolveMappingFaultForSpace(Process* actor,AddressSpaceState*
         }
         if (kind!=MappingKind::File && kind!=MappingKind::MemFd && kind!=MappingKind::Anonymous &&
             kind!=MappingKind::Stack && kind!=MappingKind::Heap && kind!=MappingKind::Image) return MappingFaultResult::Unhandled;
-        const uint64_t batch=kind==MappingKind::File?FILE_OBJECT_PAGE_BATCH:1;
+        const uint64_t remaining=(snapshot.range.end-page)/4096;
+        const uint64_t batch=kind==MappingKind::File && remaining>1 ?
+            (remaining<FILE_OBJECT_PAGE_BATCH?remaining:FILE_OBJECT_PAGE_BATCH) : 1;
         operation.Unlock();
         if (!operation.Prepare(0,batch,1)) return MappingFaultResult::OutOfMemory;
         bool cachedPrivate=false;
@@ -185,8 +192,7 @@ MappingFaultResult ResolveMappingFaultForSpace(Process* actor,AddressSpaceState*
                     ~BatchPins() { for(auto physical:pages)if(physical)PmmUnrefPage(physical); }
                 } pins;
                 const uint64_t offset=snapshot.range.offset+page-snapshot.range.begin;
-                uint64_t remaining=(snapshot.range.end-page)/4096;
-                const uint32_t count=remaining<batch?static_cast<uint32_t>(remaining):batch;
+                const uint32_t count=static_cast<uint32_t>(batch);
                 bool loaded=false;
                 prepared=FileObjectFaultPages(object,file->vnode,offset/4096,count,pins.pages,&loaded,remaining);
                 for(uint32_t i=0;i<count;++i)if(pins.pages[i]) {
@@ -241,7 +247,7 @@ MappingFaultResult ResolveMappingFaultForSpace(Process* actor,AddressSpaceState*
             }
         } else if (!operation.PrepareZeroed(MemTag::User,operation.Space()->allocationPid)) return MappingFaultResult::Unhandled;
         if (!MappingFaultTestBarrier(operation.Space(),page,2)) return MappingFaultResult::Unhandled;
-        if(!operation.LockFaultRange(page))return MappingFaultResult::OutOfMemory;
+        if(!operation.LockFaultRange(page,true))return MappingFaultResult::OutOfMemory;
         if (!operation.ValidateRange(snapshot,page,access)) continue;
         // EOF/IO observations are only authoritative for this same VMA and file
         // generation. A remap, protection change or resize retries preparation.
@@ -272,7 +278,7 @@ extern "C" bool FileMapHandleUserFault(uint64_t address,uint64_t error) {
 // sys_brk (12)
 // ---------------------------------------------------------------------------
 
-int64_t sys_brk(uint64_t requested,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t) {
+static int64_t sys_brkImpl(uint64_t requested,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t) {
     Process* proc=ProcessCurrent();if (!proc) return -ENOMEM;
     return UserMappingBreak(proc,proc->addressSpace,requested);
 }
@@ -330,7 +336,7 @@ static void ReleaseDeviceMapping(void* object) {
     brook::BdwGpuBufferTrackUserRef(source->intelBuffer,brook::BdwBufferUserRef::Mapping,false);
     MappingBackingUnref(source->resourceLifetime);kfree(source);
 }
-int64_t sys_mmap(uint64_t addr, uint64_t length, uint64_t prot,
+static int64_t sys_mmapImpl(uint64_t addr, uint64_t length, uint64_t prot,
                   uint64_t flags, uint64_t fd, uint64_t offset)
 {
     __atomic_fetch_add(&g_profMmapCount,1,__ATOMIC_RELAXED);
@@ -424,20 +430,33 @@ int64_t sys_mmap(uint64_t addr, uint64_t length, uint64_t prot,
             source->intelBuffer=buffer;source->intelPageOffset=relative/4096;
             available=brook::BdwGpuBufferBytes(buffer)-relative;
             brook::BdwGpuBufferUnref(buffer);
-        } else if (entry->type == FdType::NvPrime) {
-            // dmabuf mmap: GART BOs only, as renderD130's own mmap (VRAM has no CPU window yet).
-            if(!(flags&MAP_SHARED))return -EINVAL;
-            uint64_t physical=0;MappingBacking* life=nullptr;
-            if(!brook::NvPrimeMapGart(entry->handle,offset,request.length,&physical,&life))return -EINVAL;
-            source->borrowedPhysical=true;source->physicalBase=physical;source->resourceLifetime=life;
-            available=(request.length+4095)&~uint64_t{4095};
-        } else if (entry->type == FdType::DevNvDri) {
-            // M5: GART BOs only (contiguous pinned pages; their lifetime outlives the BO while mapped).
-            if(!(flags&MAP_SHARED))return -EINVAL;
-            uint64_t physical=0;MappingBacking* life=nullptr;
-            if(!brook::NvDrmMapGart(static_cast<brook::NvDrmFile*>(entry->handle),offset,request.length,&physical,&life))return -EINVAL;
-            source->borrowedPhysical=true;source->physicalBase=physical;source->resourceLifetime=life;   // referenced by NvDrmMapGart
-            available=(request.length+4095)&~uint64_t{4095};
+        } else if (entry->type == FdType::NvPrime || entry->type == FdType::DevNvDri) {
+            if (!(flags & MAP_SHARED)) return -EINVAL;
+            uint64_t physical = 0;
+            MappingBacking* life = nullptr;
+            bool wc = false;
+            const bool mapped = entry->type == FdType::NvPrime
+                ? NvPrimeMapBo(entry->handle, offset, request.length, &physical, &life, &wc)
+                : NvDrmMapBo(static_cast<NvDrmFile*>(entry->handle), offset, request.length, &physical, &life, &wc);
+            if (!mapped) return -EINVAL;
+            source->borrowedPhysical = true;
+            source->physicalBase = physical;
+            source->resourceLifetime = life;
+            if (wc) {
+                if (prot & 4) return -13;
+                request.range.maximumProtection &= ~4u;
+                if (life->deviceFault) {
+                    request.range.kind = MappingKind::Device;
+                    request.range.sharing = MappingSharing::Shared;
+                    request.range.leafOwnership = MappingLeafOwnership::Borrowed;
+                    request.range.forkFlags = MappingForkSkip;
+                    request.range.offset = physical; // byte offset into the VRAM BO
+                    request.range.backing = life;
+                    return UserMappingCreate(proc,proc->addressSpace,request);
+                }
+                request.cacheFlags = VMM_LEAF_PAT;
+            }
+            available = (request.length + 4095) & ~uint64_t{4095};
         } else if (entry->type == FdType::DevDri) {
             auto* context=static_cast<DrmCtx*>(entry->handle);if (!context) return -ENODEV;
             DrmMappingGuard guard(context);
@@ -481,6 +500,7 @@ int64_t sys_mmap(uint64_t addr, uint64_t length, uint64_t prot,
                 return UserMappingCreate(proc,proc->addressSpace,request);
             }
             source->borrowedPhysical=!source->kernelBase;source->physicalBase=physical;
+            if(source->borrowedPhysical && SessionLockEnabled()) return -13;
             // Raw /dev/fb0 must agree with the kernel's physical cache type.
             // Managed per-process VFB RAM keeps its ordinary write-back mapping.
             if(source->borrowedPhysical && ((physical&4095) ||
@@ -515,11 +535,9 @@ int64_t sys_mmap(uint64_t addr, uint64_t length, uint64_t prot,
     auto* fileObject=vnode->ops->file_object?vnode->ops->file_object(vnode):nullptr;
     if((flags&MAP_SHARED) && (prot&2) && (!fileObject || !vnode->ops->write))return -95;
     int pin=VfsFileMapPin(vnode);if (pin && pin != -95) return fileFailure("mapping-pin",pin);
-    VnodeStat stat{};int error=VfsStat(vnode,&stat);
-    if (error) { if (!pin) VfsFileMapUnpin(vnode);return fileFailure("stat",error); }
     auto* file=static_cast<FileMappingBacking*>(kmalloc(sizeof(FileMappingBacking)));
     if (!file) { if (!pin) VfsFileMapUnpin(vnode);return fileFailure("file-backing-storage",-ENOMEM); }
-    VnodeRef(vnode);*file={vnode,stat.size,pin==0};
+    VnodeRef(vnode);*file={vnode,pin==0};
     backing.value=MappingBackingCreate(file,ReleaseFileMapping);
     if (!backing.value) { ReleaseFileMapping(file);return fileFailure("backing-descriptor-storage",-ENOMEM); }
     backing.value->file=fileObject;
@@ -529,11 +547,15 @@ int64_t sys_mmap(uint64_t addr, uint64_t length, uint64_t prot,
         ((fileObject && vnode->ops->write && (FdStatus(entry)&3)!=0)?2u:0u);
     if(noExec)request.range.maximumProtection&=~4u;
     if (pin == -95) { request.preparedPages=length/4096;request.prepare=PrepareFileMapping; }
-    else if (length<=16*1024*1024 && stat.size>offset)
-        PageCachePreload(vnode,offset/4096,stat.size,static_cast<uint32_t>(length/4096));
+    else if (prot && (flags & MAP_POPULATE) && length<=16*1024*1024) {
+        VnodeStat stat{};
+        if (int error=VfsStat(vnode,&stat)) return fileFailure("stat",error);
+        if (stat.size>offset) PageCachePreload(vnode,offset/4096,stat.size,
+                                               static_cast<uint32_t>(length/4096));
+    }
     return UserMappingCreate(proc,proc->addressSpace,request);
 }
-int64_t sys_mprotect(uint64_t addr,uint64_t length,uint64_t prot,uint64_t,uint64_t,uint64_t) {
+static int64_t sys_mprotectImpl(uint64_t addr,uint64_t length,uint64_t prot,uint64_t,uint64_t,uint64_t) {
     Process* proc=ProcessCurrent();if (!proc) return -ESRCH;
     if (prot & ~7ULL) return -EINVAL;
     return UserMappingProtect(proc,proc->addressSpace,addr,length,static_cast<uint32_t>(prot));
@@ -542,7 +564,7 @@ int64_t sys_msync(uint64_t addr,uint64_t length,uint64_t flags,uint64_t,uint64_t
     Process* proc=ProcessCurrent();if(!proc)return -ESRCH;
     return UserMappingSync(proc,proc->addressSpace,addr,length,flags);
 }
-int64_t sys_munmap(uint64_t addr,uint64_t length,uint64_t,uint64_t,uint64_t,uint64_t) {
+static int64_t sys_munmapImpl(uint64_t addr,uint64_t length,uint64_t,uint64_t,uint64_t,uint64_t) {
     Process* proc=ProcessCurrent();if (!proc) return -ESRCH;
     return UserMappingRemove(proc,proc->addressSpace,addr,length);
 }
@@ -575,7 +597,7 @@ static int PrepareUserRemap(const MappingRange& range,uint64_t length,void*) {
     if (range.kind==MappingKind::File && !static_cast<FileMappingBacking*>(range.backing->object)->pinned) return -95;
     return 0;
 }
-int64_t sys_mremap(uint64_t source,uint64_t oldLength,uint64_t newLength,uint64_t flags,uint64_t destination,uint64_t) {
+static int64_t sys_mremapImpl(uint64_t source,uint64_t oldLength,uint64_t newLength,uint64_t flags,uint64_t destination,uint64_t) {
     Process* proc=ProcessCurrent();if (!proc) return -ESRCH;
     return UserMappingResize(proc,proc->addressSpace,source,oldLength,newLength,flags,destination,PrepareUserRemap,nullptr);
 }
@@ -684,3 +706,22 @@ int64_t sys_mbind(uint64_t, uint64_t, uint64_t,
 }
 
 } // namespace brook
+
+namespace brook {
+// 28 Nov (BG3 / NVK pipelines failing with VK_ERROR_OUT_OF_HOST_MEMORY on a 64 GB machine): name
+// every memory-syscall ENOMEM (rate-limited) so a failing allocation can be attributed.
+static void LogMemoryNomem(const char* call,uint64_t a,uint64_t b,uint64_t c,uint64_t d) {
+    static uint32_t logged=0;
+    if (__atomic_fetch_add(&logged,1,__ATOMIC_RELAXED)>=200) return;
+    Process* proc=ProcessCurrent();
+    SerialPrintf("[nomem] %s pid=%u (%s) a=0x%lx b=0x%lx c=0x%lx d=0x%lx\n",call,proc?unsigned(proc->pid):0u,proc?proc->name:"?",
+                 (unsigned long)a,(unsigned long)b,(unsigned long)c,(unsigned long)d);
+}
+#define BROOK_NOMEM_WRAP(n) int64_t n(uint64_t a,uint64_t b,uint64_t c,uint64_t d,uint64_t e,uint64_t f) { \
+    const int64_t r=n##Impl(a,b,c,d,e,f); if (r==-ENOMEM) LogMemoryNomem(#n,a,b,c,d); return r; }
+BROOK_NOMEM_WRAP(sys_brk)
+BROOK_NOMEM_WRAP(sys_mmap)
+BROOK_NOMEM_WRAP(sys_mprotect)
+BROOK_NOMEM_WRAP(sys_munmap)
+BROOK_NOMEM_WRAP(sys_mremap)
+}  // namespace brook

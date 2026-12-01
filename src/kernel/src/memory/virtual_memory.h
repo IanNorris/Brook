@@ -78,17 +78,24 @@ struct VmmAllocation
 };
 
 // Initialise the VMM. Must be called after PmmInit().
-void VmmInit();
 struct BootProtocol;
+bool VmmInit(const BootProtocol* boot);
 // Call immediately after VmmInit, before heap/TTY/AP startup. Failures retain
 // original mappings. First implementation accepts Intel PAT/MTRR only.
 void VmmInitFramebufferMemory(const BootProtocol* boot);
+#if defined(BROOK_NV_GSP) && defined(BROOK_NV_DISPLAY)
+bool VmmNvBar1WriteCombining(uint64_t bar1);
+void VmmPrepareNvStaticBar1(const BootProtocol* boot);
+bool VmmNvStaticBar1Ready(uint64_t bar1);
+bool VmmNvStaticBar1Prepared(uint64_t bar1);
+bool VmmNvBar1DisplayAlias(uint64_t bar1, uint64_t offset, uint64_t bytes);
+#endif
 bool VmmFramebufferWriteCombining();
 bool VmmFramebufferCacheFlags(uint64_t physical,uint64_t bytes,uint64_t& flags);
 // Shared HHDM alias for framebuffers within the 16GiB direct map, otherwise 0.
 uint64_t VmmFramebufferMapping(uint64_t physical, uint64_t bytes);
 #ifdef BROOK_HOST_TEST
-void VmmHostSetKernelRoot(PageTable root);
+void VmmHostSetKernelRoot(PageTable root,uint64_t directMapEnd=0);
 bool VmmHostUsesKernelPtLock(PageTable root,VirtualAddress address);
 #ifndef BROOK_STANDALONE_TEST
 // A private test-only root: never attach to a process or switch CR3 to it.
@@ -210,7 +217,7 @@ using VmmPrivateLeafQuery = bool (*)(VirtualAddress, uint64_t leaf, void* contex
 // Preserve backing and ownership through PROT_NONE. Writable private shared
 // frames keep/get CoW; borrowed/shared-object leaves must return false in query.
 bool VmmProtectRange(PageTable pt, uint64_t begin, uint64_t end, uint32_t protection,
-                     VmmPrivateLeafQuery query, void* context);
+                     VmmPrivateLeafQuery query, void* context, uint64_t* touched=nullptr);
 // Prepare intermediate tables without changing leaves. Empty tables left by
 // failure remain AS-owned. Used before a destructive fixed replacement commit.
 bool VmmPrepareRange(PageTable pt, uint64_t begin, uint64_t end);

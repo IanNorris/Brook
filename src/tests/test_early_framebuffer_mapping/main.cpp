@@ -41,7 +41,7 @@ int main() {
     assert(bounds.begin==0x80001000 && bounds.end==0x801d6000);
     assert(!EarlyFramebufferBounds(0x80000000,800,600,3199,bounds));
     assert(!EarlyFramebufferBounds(~0ull-4095,800,600,3200,bounds));
-    assert(!EarlyFramebufferBounds((16ull<<30)-4096,800,600,3200,bounds));
+    assert(!EarlyFramebufferBounds(kPhysicalSpan-4096,800,600,3200,bounds));
     assert(!EarlyFramebufferBounds(0x80000000,0,600,3200,bounds));
     assert(!EarlyFramebufferBounds(0x80000000,~0u,~0u,~0u,bounds));
     uint64_t flags=42;

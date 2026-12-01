@@ -117,6 +117,8 @@ static constexpr uint16_t REL_WHEEL   = 0x08;
 static constexpr uint16_t BTN_LEFT   = 0x110;
 static constexpr uint16_t BTN_RIGHT  = 0x111;
 static constexpr uint16_t BTN_MIDDLE = 0x112;
+static constexpr uint16_t BTN_SIDE   = 0x113;
+static constexpr uint16_t BTN_EXTRA  = 0x114;
 
 // virtio-input config select values
 static constexpr uint8_t VIRTIO_INPUT_CFG_ID_NAME  = 0x01;
@@ -201,6 +203,7 @@ static int32_t  g_absYMin = 0, g_absYMax = 32767;
 static uint32_t g_screenW = 1920, g_screenH = 1080;
 static int32_t  g_pendingX = -1, g_pendingY = -1;
 static int32_t  g_lastAbsX = 0,  g_lastAbsY = 0;
+static uint8_t  g_buttons = 0;
 
 static InputDevice g_inputDev;
 static void VirtioInputPoll(InputDevice* dev);
@@ -322,6 +325,7 @@ static void ProcessEvent(const VirtioInputEvent& ev)
             ie.modifiers = MouseGetButtons();
             InputDevicePush(&g_inputDev, ie);
             InputWakeWaiters();
+            CompositorWake();
             return;
         }
 
@@ -330,20 +334,21 @@ static void ProcessEvent(const VirtioInputEvent& ev)
         if      (ev.code == BTN_LEFT)   { btn = MOUSE_BTN_LEFT;   bit = 0; }
         else if (ev.code == BTN_RIGHT)  { btn = MOUSE_BTN_RIGHT;  bit = 1; }
         else if (ev.code == BTN_MIDDLE) { btn = MOUSE_BTN_MIDDLE; bit = 2; }
+        else if (ev.code == BTN_SIDE)   { btn = MOUSE_BTN_SIDE;   bit = 3; }
+        else if (ev.code == BTN_EXTRA)  { btn = MOUSE_BTN_EXTRA;  bit = 4; }
 
         if (btn)
         {
-            uint8_t cur = MouseGetButtons();
-            if (ev.value) cur |= btn;
-            else          cur &= ~btn;
-            MouseSetButtons(cur);
+            if (ev.value) g_buttons |= btn;
+            else          g_buttons &= ~btn;
+            MouseSetButtons(g_buttons);
 
             InputEvent ie{};
             ie.type = ev.value ? InputEventType::MouseButtonDown
                                : InputEventType::MouseButtonUp;
-            ie.scanCode = bit; // bit index (0=L, 1=R, 2=M) — matches PS/2 path
+            ie.scanCode = bit;
             ie.ascii = 0;
-            ie.modifiers = cur;
+            ie.modifiers = MouseGetButtons();
             InputDevicePush(&g_inputDev, ie);
             InputWakeWaiters();
             // Like the PS/2 path: an idle compositor must see the click now,
@@ -375,6 +380,7 @@ static void ProcessEvent(const VirtioInputEvent& ev)
         ie.modifiers = MouseGetButtons();
         InputDevicePush(&g_inputDev, ie);
         InputWakeWaiters();
+        CompositorWake();
     }
     else if (ev.type == EV_SYN)
     {

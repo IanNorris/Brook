@@ -19,6 +19,7 @@ struct AddressSpaceState;
 bool ElfLoadExecutable(const ExecutableImage&, ElfBinary*, AddressSpaceState*, uint16_t);
 int ReadExecutableImage(Vnode*, ExecutableImage*);
 void FreeExecutableImage(ExecutableImage*);
+bool ElfIsIa32Executable(const uint8_t*, uint64_t);
 bool ElfValidateMainImage(const uint8_t*, uint64_t);
 bool ElfMainInterpreter(const uint8_t*, uint64_t, char*, uint32_t);
 bool ElfValidateInterpreterImage(const uint8_t*, uint64_t, uint64_t base);

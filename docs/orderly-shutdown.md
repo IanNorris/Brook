@@ -18,8 +18,8 @@ An agent or boot-update restart requested through `hw_power` shows a
 countdown on a running desktop before closing any apps. **Not now** rejects
 the request. A pending boot or software update remains visible in the taskbar
 until restart. **Restart now** in the taskbar starts the checked restart
-immediately. Launcher and shell commands, guard recovery, VMware and the VM
-lifecycle channel go directly to checked shutdown. A bridge request with the
+immediately. Shell commands, guard recovery, VMware and the VM lifecycle
+channel go directly to checked shutdown. A bridge request with the
 software-update reason also goes directly to checked shutdown. Choosing
 **Restart now** in the countdown or letting it expire starts checked shutdown. The initial timeout is 60 seconds. The boot initrd may
 provide `/etc/restart-prompt-seconds` as a decimal value from 1 to 600.
@@ -32,6 +32,20 @@ has `restart_automatic: true`, observe the reboot on the same request.
 Console and maintenance sessions follow the existing checked commit flow.
 An explicit `force: true` restart skips the prompt, writes a kernel log entry,
 and still requires normal checked sync and commit.
+
+### Restarting an unconfirmed boot-stick build
+
+With a loader that supports trial continuation, choosing **Restart** in the
+power menu during a trial offers **Keep testing this build** or **Go back to
+PREV**. The prompt names the previous build and waits for a choice. Closing
+it leaves the desktop running.
+
+**Keep testing** runs the checked restart, then writes a one-use ticket bound
+to the exact trial set after storage sync succeeds. The loader consumes the
+ticket at the next Brook boot. If firmware boots another OS first, the ticket
+remains on the stick for the next Brook boot. The trial remains unconfirmed.
+**Go back** runs the checked restart and boots PREV. A crash or reset before
+the ticket is committed uses the existing PREV fallback.
 
 ## Shared guest operation
 
@@ -111,12 +125,15 @@ admission, cancels queued app launches and awaits dispatches already started.
 It requests cooperative window closure on the compositor thread. Save dialogs
 remain interactive: each initial window and late new client group receives its
 normal close request, while later dialogs from a known group are preserved.
-Unknown window origins, lingering headless jobs and uncooperative applications
-block progress; timeouts never become an implicit kill. Use Cancel while the
-operation is closing applications. Cancellation reopens admission and leaves
-remaining documents/dialogs available; already-closed applications are not
-restarted. Same-client windows opened later can require manual closure because
-they cannot safely be distinguished from save dialogs with the current API.
+While applications are closing, **Force close** queues an explicit app drain.
+Once the ten-second close grace expires, the worker stops new user births and
+sends SIGKILL to remaining application groups, including windowless
+descendants. It can proceed when those groups and outstanding launches and
+jobs have drained, even if a window had no identifiable owner. A bridge
+`force_restart` during this phase also requests automatic restart after the
+checked sync. It skips final sync only when issued after an irreversible
+failure. Cancel before service teardown to reopen admission. Apps already
+closed stay closed.
 
 After applications finish, the worker closes user-birth admission, awaits
 unpublished births, and sends SIGTERM to explicitly tagged service groups. It

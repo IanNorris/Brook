@@ -8,6 +8,7 @@
 #include <stdint.h>
 #include "nv_gsp_m3.h"
 #include "nv_gsp_bar1.h"
+#include "nv_vram_layout.h"
 #include "../nv_ce_present_api.h"
 
 namespace brook::nvgsp {
@@ -21,6 +22,7 @@ constexpr uint32_t kCeVaBbSlots = 64;
 constexpr uint64_t kCeVaLayer = 0x0000008000000000ull, kCeLayerMaxPa = 64ull << 30;   // < 1 TiB: CE VAs are 40-bit
 constexpr uint32_t kCeLayerChunks = uint32_t(kCeLayerMaxPa >> 21);
 // A disjoint identity range in the private CE VA space for linear NVK BOs.
+// The Glass aperture maps GPU-local VRAM offsets, independent of system RAM.
 constexpr uint64_t kCeVaGlass = 0x0000009800000000ull, kCeGlassMaxPa = 16ull << 30;
 constexpr uint32_t kCeGlassChunks = uint32_t(kCeGlassMaxPa >> 21);
 constexpr uint32_t kCeHandle = 0xce5b0001;
@@ -162,11 +164,9 @@ template<class VramIo> struct GlassPtIo {
 
 template<class Bus, class VramIo>
 bool CeMapGlass(Bus& bus, const ChipOps& c, VramIo& vram, CePresent& cp, uint64_t pa, uint64_t extent) {
-    constexpr uint64_t page = 1ull << 21;
-    // NVK video memory is entirely outside the low scanout and channel arenas.
-    const uint64_t limit = cp.in.si.usable_hi & ~(page - 1);
-    if (pa < 0x140000000ull || pa >= limit || pa >= kCeGlassMaxPa || !extent ||
-        extent > limit - pa || extent > kCeGlassMaxPa - pa) return false;
+    // NvGlassPresent pins the exact linear BO. Validate the whole rounded
+    // CE mapping independently, including any padding outside the BO.
+    if (!GlassVramMappingIsClient(cp.in.si, pa, extent, kCeGlassMaxPa)) return false;
     const uint32_t first = uint32_t(pa >> 21), last = uint32_t((pa + extent - 1) >> 21);
     bool missing = false;
     for (uint32_t i = first; i <= last; ++i) missing |= !(cp.glass_mapped[i / 64] >> (i % 64) & 1);
@@ -203,7 +203,10 @@ inline int CePresentKick(Bus& bus, const ChipOps& c, VramIo& vram, CePresent& cp
     const bool layer = job.layer_phys != 0;
     const bool glass = job.video_src != 0;
     if (!job.width || !job.height) return 0;
-    if (glass) {
+    const bool readback = job.readback_phys != 0;
+    if (readback) {
+        if (job.src || job.n || layer || glass || job.width > 4096 || job.height > 2160) return 0;
+    } else if (glass) {
         if (job.src || job.n || layer || job.width > 8192 || job.height > 8192 || job.video_pitch < job.width * 4 ||
             (job.video_pitch & 3) || job.video_pitch > 8192 * 4) return 0;
     } else if (!job.src || job.src_stride_px < job.width || (!job.n && !layer) || job.n > 100) return 0;
@@ -215,13 +218,21 @@ inline int CePresentKick(Bus& bus, const ChipOps& c, VramIo& vram, CePresent& cp
     const uintptr_t end = s + (uint64_t(job.height - 1) * job.src_stride_px + job.width) * 4;
     const uintptr_t lo = s & ~uintptr_t(0xfff), hi = (end + 0xfff) & ~uintptr_t(0xfff);
     const bool inside = cp.bb_hi && lo >= cp.bb_lo && hi <= cp.bb_hi;
-    if (!glass && (!inside || v2p(cp.bb_lo) != cp.bb_pa_first || v2p(cp.bb_hi - 0x1000) != cp.bb_pa_last)) {
+    if (!glass && !readback && (!inside || v2p(cp.bb_lo) != cp.bb_pa_first || v2p(cp.bb_hi - 0x1000) != cp.bb_pa_last)) {
         if (!CeMapBackBuffer(bus, c, vram, cp, lo, hi, v2p)) { cp.broken = true; return -1; }
     }
     static uint32_t w[1024];   // one presenter, called under the nv-aux lock
     uint32_t n = 0;
     uint64_t bytes = 0;
-    if (glass) {
+    if (readback) {
+        const uint32_t row = job.width * 4;
+        bytes = uint64_t(row) * job.height;
+        if (!CeMapLayer(bus, c, vram, cp, job.readback_phys, bytes)) return 0;
+        const CeRect rect{kCeVaVram + job.dst_vram, kCeVaLayer + job.readback_phys,
+                          job.dst_pitch, row, row, job.height};
+        n += CeCopyWords(w + n, rect, false);
+        ++cp.st.rects;
+    } else if (glass) {
         const uint32_t row = job.width * 4;
         const uint64_t extent = uint64_t(job.video_pitch) * (job.height - 1) + row;
         if (!CeMapGlass(bus, c, vram, cp, job.video_src, extent)) {

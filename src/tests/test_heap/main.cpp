@@ -5,7 +5,7 @@
 
 TEST_MAIN("heap", {
     brook::PmmInit(brook::test::g_protocol);
-    brook::VmmInit();
+    brook::VmmInit(brook::test::g_protocol);
     brook::HeapInit();
 
     // Exercise actual allocator timing with IF disabled, as during early boot.

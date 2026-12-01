@@ -30,7 +30,8 @@ def read_index(path, *, strict=False):
     id_valid = APP_ID.fullmatch if strict else desktop_basename
     for line in raw.decode("utf-8").split("\n"):
         fields = line.split("\t")
-        if len(fields) in (5, 6) and fields[0] and fields[1] and id_valid(fields[4]):
+        if (5 <= len(fields) <= 8 and fields[0] and fields[1] and id_valid(fields[4])
+                and all(not value or APP_ID.fullmatch(value) for value in fields[6:])):
             rows.append(fields)
     return rows
 
@@ -77,8 +78,11 @@ def merge_selected_indexes(nix, profile, old, new, launcher_ids, overlay):
                     titles.add(row[0].casefold())
             if not row[2]:
                 row[2] = keep_icon(old, new, previous[2])
-        if previous and len(previous) == 6 and len(row) == 5:
-            row.append(previous[5])
+        if previous and len(previous) >= 6 and previous[5]:
+            if len(row) == 5:
+                row.append(previous[5])
+            elif not row[5]:
+                row[5] = previous[5]
         row[1] = current_command
         rows.append(row)
 

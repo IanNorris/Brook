@@ -49,6 +49,8 @@ bool UserMappingReadResidentPage(AddressSpaceState*,uint64_t address,uint64_t id
 // environment: the exec environment strings instead of the arguments (/proc/<pid>/environ).
 uint32_t UserMappingReadArguments(AddressSpaceState* space, uint64_t offset, void* buffer, uint32_t capacity, bool forCoreDump = false,
                                   bool environment = false);
+// Procfs cmdline. Returns -EAGAIN when a mutation owns the address space.
+int UserMappingTryReadArguments(AddressSpaceState* space, uint64_t offset, void* buffer, uint32_t capacity);
 // Source allocation must remain owned while the snapshot translates and pins
 // its pages. The returned descriptor owns those pins independently of the source.
 MappingBacking* UserMappingBufferSnapshot(uint64_t kernelAddress,uint64_t length);
@@ -56,6 +58,9 @@ MappingBacking* UserMappingBufferSnapshot(uint64_t kernelAddress,uint64_t length
 // virtual address, which may have been retired. The caller retains descriptor
 // and separately synchronizes concurrent writers; bounds are checked in full.
 bool UserMappingBufferRead(MappingBacking* buffer,uint64_t offset,void* destination,uint64_t length);
+// Kernel address of one 4 KiB page of the buffer (nullptr outside it), valid while the caller
+// holds a reference: lets a reader copy out without a bounce buffer.
+const void* UserMappingBufferPage(MappingBacking* buffer,uint64_t page);
 bool UserMappingConfigureBuffer(UserMappingRequest& request,MappingBacking* buffer);
 // Publishes a coherent process framebuffer source, retaining the new descriptor
 // and releasing the old one outside the process framebuffer source lock. Caller owns the source pixels.

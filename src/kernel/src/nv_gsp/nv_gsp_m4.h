@@ -74,12 +74,6 @@ inline void GrBuildBufs(const rm570::gr::GET_CONTEXT_BUFFERS_INFO_PARAMS& p, GrB
 // `gr mthdbuf sys` restores the nouveau-style sysmem buffer. Formerly: put the method buffer in VRAM instead of
 // sysmem (nouveau uses sysmem; this only tests whether a sysmem DMA is the faulting one).
 inline bool g_grMthdbufVram = true;
-// renderD130 GR channel privilege (27 Nov, NVK Xid 44 A/B): 0 = ADMIN channel, UNRESTRICTED_PRIV_ACCESS_MAP
-// left out of the non-golden PROMOTE_CTX (as before); 1 = ADMIN + the golden UNRESTRICTED map promoted
-// into the channel; 2 = USER channel (nouveau's user channels, nouveau_abi16 priv=false).
-// Default 1: an ADMIN channel without the unrestricted map MMU-faults (RC Xid 44) on FECS's
-// SET_FALCON04 priv-reg method, which NVK's init push uses (gsp17j A/B on hardware, 27 Nov).
-inline uint32_t g_grChanMode = 1;
 // A/B (26 Nov): skip the TU10x scrubber channel (BUG4208224 WAR) after golden, as CPU-RM does with
 // RmForceGrScrubberChannel=0. Live: /etc/nv-gsp-no-scrubber.
 inline bool g_grSkipScrubber = false;
@@ -88,16 +82,34 @@ inline bool g_grSkipScrubber = false;
 struct GrScope {
     uint32_t base = 0, chid = 0;
     bool external = false, priv = true;
+    bool userspace = false; // can execute a push supplied by renderD130
     uint32_t h_vas = 0, h_chan = 0, h_3d = 0;   // RM handles (scrubber uses RM's fixed ones)
+    uint32_t h_priority_group = 0;
+    bool priority_cleanup_failed = false;
     uint32_t live[8] = {}, parent[8] = {}, nlive = 0;
     bool unset_pd = false;
     uint64_t root = 0, inst = 0, userd = 0;
     uint64_t va_next = 0x0000004000000000ull;   // context-buffer VAs (clear of RM's window at 4 GiB)
     uint64_t lpt_page = 0; uint32_t lpt_off = 0x1000; Aperture lpt_aper = Aperture::Video;
+    uint32_t big_page_bytes = 0; // the RM default unless explicitly selected
     uint64_t buf_vram[16] = {}, buf_va[16] = {};
     uint32_t promoted = 0, pt_pages = 0;
     uint64_t gpfifo_va = 0;   // 0: the channel never submits (golden, scrubber)
     uint32_t token = 0;
+
+    bool Admin() const { return priv && !userspace; }
+};
+
+inline bool GrAllowsContextBuffer(const GrScope& s, uint16_t id) {
+    return id != rm570::gr::BUF_UNRESTRICTED_PRIV_ACCESS_MAP || s.Admin();
+}
+
+inline constexpr uint64_t kGlassTimesliceUs = 2000;
+struct GrPriorityReply {
+    const char* stage = nullptr;
+    uint32_t status = 0, rpc = 0;
+    QStatus q = QStatus::Ok;
+    bool Rejected() const { return (q == QStatus::Ok && status != 0) || (q == QStatus::RpcError && rpc != 0); }
 };
 
 struct GrResult {
@@ -138,8 +150,15 @@ struct GrCtx {
         return track(s, h, parent);
     }
     bool zero(uint64_t a, uint64_t bytes) { for (uint64_t o = 0; o < bytes; o += 4) vram.wr32(a + o, 0); return true; }
+    PtShadow* pt_shadow = nullptr;   // nv-drm: host copies of this arena's table pages
+    // RM was handed this table page and may have written entries into it: take the device contents.
+    void reload_shadow(uint64_t page) {
+        if (!pt_shadow) return;
+        M2PtMem<VramIo> device{vram, arena};
+        pt_shadow->Reload(page, [&](uint64_t at) { return device.device_rd64(at); });
+    }
     template <class F> bool builder(GrScope& s, F f) {
-        M2PtMem<VramIo> ptm{vram, arena};
+        M2PtMem<VramIo> ptm{vram, arena, 0, pt_shadow};
         GmmuBuilder<M2PtMem<VramIo>> b{ptm, *c.gmmu};
         if (s.root) { b.Adopt(s.root, Aperture::Video); b.lpt_page = s.lpt_page; b.lpt_off = s.lpt_off; b.lpt_aper = s.lpt_aper; }
         else if (!b.Init()) return fail("GMMU root");
@@ -180,8 +199,9 @@ struct GrCtx {
             rm::NV0080_CTRL_DMA_SET_PAGE_DIRECTORY_PARAMS pd = {};
             pd.physAddress = s.root; pd.numEntries = 1u << c.gmmu->lv[0].bits;
             pd.flags = rm::SET_PAGE_DIRECTORY_APERTURE_VIDMEM; pd.hVASpace = s.h_vas;
-            if (!api.Control(s.base, s.base + grh::kDevice, rm::NV0080_CTRL_CMD_DMA_SET_PAGE_DIRECTORY, &pd, sizeof(pd)))
-                return fail("SET_PAGE_DIRECTORY");
+            const bool set = api.Control(s.base, s.base + grh::kDevice, rm::NV0080_CTRL_CMD_DMA_SET_PAGE_DIRECTORY, &pd, sizeof(pd));
+            reload_shadow(s.root);
+            if (!set) return fail("SET_PAGE_DIRECTORY");
             s.unset_pd = true;
         } else {
             // RM's window [4 GiB, 4.5 GiB): hand RM the directory path down to its 512 MiB level.
@@ -201,8 +221,10 @@ struct GrCtx {
                 cp.levels[i].aperture = 1;   // video memory
                 cp.levels[i].pageShift = c.gmmu->lv[i].shift;
             }
-            if (!api.Control(s.base, s.h_vas, g::NV90F1_CTRL_CMD_VASPACE_COPY_SERVER_RESERVED_PDES, &cp, sizeof(cp)))
-                return fail("COPY_SERVER_RESERVED_PDES");
+            const bool copied = api.Control(s.base, s.h_vas, g::NV90F1_CTRL_CMD_VASPACE_COPY_SERVER_RESERVED_PDES, &cp, sizeof(cp));
+            // RM has written its PDEs into these directory pages (or may have, on a failure).
+            for (uint32_t i = 0; i < depth; ++i) reload_shadow(t[i]);
+            if (!copied) return fail("COPY_SERVER_RESERVED_PDES");
         }
         // channel memory: instance block + USERD (VRAM), method buffer (sysmem)
         if (!arena.alloc(0x1000, 0x1000, &s.inst) || !arena.alloc(0x1000, 0x1000, &s.userd)) return fail("VRAM arena");
@@ -210,7 +232,7 @@ struct GrCtx {
         static rm::NV_CHANNEL_ALLOC_PARAMS a;
         __builtin_memset(&a, 0, sizeof(a));
         a.gpFifoOffset = s.gpfifo_va; a.gpFifoEntries = 0x1000 / 8;    // golden/scrubber: 0, they never submit (nouveau)
-        a.flags = (s.priv ? rm::NVOS04_PRIVILEGED_CHANNEL_TRUE : 0) | ((s.chid % 8) << rm::NVOS04_USERD_INDEX_VALUE_SHIFT) |
+        a.flags = (s.Admin() ? rm::NVOS04_PRIVILEGED_CHANNEL_TRUE : 0) | ((s.chid % 8) << rm::NVOS04_USERD_INDEX_VALUE_SHIFT) |
                   ((s.chid / 8) << rm::NVOS04_USERD_INDEX_PAGE_VALUE_SHIFT) | rm::NVOS04_USERD_INDEX_PAGE_FIXED_TRUE;
         a.hVASpace = s.h_vas;
         a.engineType = rm::gr::RM_ENGINE_TYPE_GR0;
@@ -225,7 +247,7 @@ struct GrCtx {
         } else {
             a.mthdbufMem = {mthdbuf.bus, mthdbuf_size, rm::ADDR_SYSMEM, 0};
         }
-        a.internalFlags = (s.priv ? rm::KERNELCHANNEL_PRIVILEGE_ADMIN : 0) | (rm::KERNELCHANNEL_ERROR_NOTIFIER_NONE << 2) |
+        a.internalFlags = (s.Admin() ? rm::KERNELCHANNEL_PRIVILEGE_ADMIN : 0) | (rm::KERNELCHANNEL_ERROR_NOTIFIER_NONE << 2) |
                           (rm::KERNELCHANNEL_ERROR_NOTIFIER_NONE << 4);
         return alloc(s, s.base + grh::kDevice, s.h_chan, rm::TURING_CHANNEL_GPFIFO_A, &a, sizeof(a), "RM_ALLOC GR channel");
     }
@@ -248,25 +270,67 @@ struct GrCtx {
         if (!builder(s, [](auto&) { return true; })) return false;
         rm::NV_VASPACE_ALLOCATION_PARAMETERS v = {};
         v.index = rm::NV_VASPACE_ALLOCATION_INDEX_GPU_NEW; v.flags = rm::NV_VASPACE_ALLOCATION_FLAGS_IS_EXTERNALLY_OWNED;
+        v.bigPageSize = s.big_page_bytes;
         if (!alloc(s, s.base + grh::kDevice, s.h_vas, rm::FERMI_VASPACE_A, &v, sizeof(v), "RM_ALLOC vaspace")) return false;
         rm::NV0080_CTRL_DMA_SET_PAGE_DIRECTORY_PARAMS pd = {};
         pd.physAddress = s.root; pd.numEntries = 1u << c.gmmu->lv[0].bits;
         pd.flags = rm::SET_PAGE_DIRECTORY_APERTURE_VIDMEM; pd.hVASpace = s.h_vas;
-        if (!api.Control(s.base, s.base + grh::kDevice, rm::NV0080_CTRL_CMD_DMA_SET_PAGE_DIRECTORY, &pd, sizeof(pd)))
-            return fail("SET_PAGE_DIRECTORY");
+        // RM may have applied this update before an RPC timeout. A checked
+        // close must verify the unset before recycling the directory pages.
         s.unset_pd = true;
+        const bool set = api.Control(s.base, s.base + grh::kDevice, rm::NV0080_CTRL_CMD_DMA_SET_PAGE_DIRECTORY, &pd, sizeof(pd));
+        reload_shadow(s.root);
+        if (!set) return fail("SET_PAGE_DIRECTORY");
         return true;
     }
-    // A GR0 channel in an existing VAS (s.base/h_vas/root from the VAS scope; s.h_chan, s.chid,
-    // s.gpfifo_va set by the caller). Objects allocated here are freed by Close(s).
-    bool ChannelInVas(GrScope& s, const M2Sys& mthdbuf, uint32_t mthdbuf_size) {
+    // An explicit single-channel TSG leaves the ordinary NVK allocation
+    // route unchanged. Keep this group off the runlist until the first EXEC.
+    bool PriorityChannel(GrScope& s, rm570::NV_CHANNEL_ALLOC_PARAMS a, GrPriorityReply& reply) {
         namespace rm = rm570;
+        const uint32_t device = s.base + grh::kDevice, group = s.h_chan + 6;
+        auto reject = [&](const char* stage) {
+            reply = {stage, api.status, api.rpc_result, api.q};
+            return false;
+        };
+        auto allocate = [&](uint32_t parent, uint32_t handle, uint32_t cls, void* params,
+                            uint32_t bytes, const char* stage) {
+            if (api.Alloc(s.base, parent, handle, cls, params, bytes)) return track(s, handle, parent);
+            reject(stage);
+            // A transport failure does not prove RM left the handle unused.
+            // Track that attempted allocation for checked close/quarantine.
+            if (!reply.Rejected()) (void)track(s, handle, parent);
+            return false;
+        };
+        rm::NV_CHANNEL_GROUP_ALLOCATION_PARAMETERS g = {};
+        g.hVASpace = s.h_vas;
+        g.engineType = rm::gr::RM_ENGINE_TYPE_GR0;
+        if (!allocate(device, group, rm::KEPLER_CHANNEL_GROUP_A, &g, sizeof(g), "group allocation")) return false;
+        a.hVASpace = 0; // inherited from the TSG
+        if (!allocate(group, s.h_chan, rm::TURING_CHANNEL_GPFIFO_A, &a, sizeof(a), "group channel allocation")) return false;
+        rm::NVA06F_CTRL_BIND_PARAMS bind = {rm::gr::RM_ENGINE_TYPE_GR0};
+        if (!api.Control(s.base, s.h_chan, rm::NVA06F_CTRL_CMD_BIND, &bind, sizeof(bind)))
+            return reject("group channel bind");
+        rm::NVA06C_CTRL_INTERLEAVE_LEVEL_PARAMS high = {rm::NVA06C_CTRL_INTERLEAVE_LEVEL_HIGH};
+        if (!api.Control(s.base, group, rm::NVA06C_CTRL_CMD_SET_INTERLEAVE_LEVEL, &high, sizeof(high)))
+            return reject("set interleave");
+        rm::NVA06C_CTRL_TIMESLICE_PARAMS slice = {kGlassTimesliceUs};
+        if (!api.Control(s.base, group, rm::NVA06C_CTRL_CMD_SET_TIMESLICE, &slice, sizeof(slice)))
+            return reject("set timeslice");
+        s.h_priority_group = group;
+        return true;
+    }
+
+    // A render-node GR0 channel in an existing VAS. Both the grouped path
+    // and its stock-channel fallback must use the same USER allocation.
+    bool ChannelInVas(GrScope& s, const M2Sys& mthdbuf, uint32_t mthdbuf_size, GrPriorityReply* priority = nullptr) {
+        namespace rm = rm570;
+        s.userspace = true;
         if (!arena.alloc(0x1000, 0x1000, &s.inst) || !arena.alloc(0x1000, 0x1000, &s.userd)) return fail("VRAM arena");
         zero(s.inst, 0x1000); zero(s.userd, 0x1000);
         static rm::NV_CHANNEL_ALLOC_PARAMS a;
         __builtin_memset(&a, 0, sizeof(a));
         a.gpFifoOffset = s.gpfifo_va; a.gpFifoEntries = 0x1000 / 8;
-        a.flags = (s.priv ? rm::NVOS04_PRIVILEGED_CHANNEL_TRUE : 0) | ((s.chid % 8) << rm::NVOS04_USERD_INDEX_VALUE_SHIFT) |
+        a.flags = ((s.chid % 8) << rm::NVOS04_USERD_INDEX_VALUE_SHIFT) |
                   ((s.chid / 8) << rm::NVOS04_USERD_INDEX_PAGE_VALUE_SHIFT) | rm::NVOS04_USERD_INDEX_PAGE_FIXED_TRUE;
         a.hVASpace = s.h_vas;
         a.engineType = rm::gr::RM_ENGINE_TYPE_GR0;
@@ -281,18 +345,42 @@ struct GrCtx {
         } else {
             a.mthdbufMem = {mthdbuf.bus, mthdbuf_size, rm::ADDR_SYSMEM, 0};
         }
-        a.internalFlags = (s.priv ? rm::KERNELCHANNEL_PRIVILEGE_ADMIN : 0) | (rm::KERNELCHANNEL_ERROR_NOTIFIER_NONE << 2) |
+        a.internalFlags = (rm::KERNELCHANNEL_ERROR_NOTIFIER_NONE << 2) |
                           (rm::KERNELCHANNEL_ERROR_NOTIFIER_NONE << 4);
+        if (priority) {
+            if (PriorityChannel(s, a, *priority)) return true;
+            if (!priority->Rejected()) return fail(priority->stage ? priority->stage : "TSG setup");
+            if (!CloseChecked(s)) {
+                s.priority_cleanup_failed = true;
+                return false;
+            }
+            // The unscheduled grouped channel was freed. Restore clean
+            // channel storage before retrying with the device as parent.
+            zero(s.inst, 0x1000);
+            zero(s.userd, 0x1000);
+            if (g_grMthdbufVram) zero(a.mthdbufMem.base, (uint64_t(mthdbuf_size) + 0xfff) & ~0xfffull);
+            else if (mthdbuf.cpu) __builtin_memset(mthdbuf.cpu, 0, mthdbuf_size);
+        }
         return alloc(s, s.base + grh::kDevice, s.h_chan, rm::TURING_CHANNEL_GPFIFO_A, &a, sizeof(a), "RM_ALLOC GR channel");
     }
     // PROMOTE_CTX (nouveau r535_gr_promote_ctx). golden: allocate every buffer (globals kept in bufs).
     bool Promote(GrScope& s, GrBufs& bufs, bool golden, uint32_t* entries) {
         namespace g = rm570::gr;
+        if (s.userspace) {
+            bool restricted = false;
+            for (uint32_t i = 0; i < bufs.n; ++i) {
+                const auto& b = bufs.b[i];
+                if (b.id == g::BUF_PRIV_ACCESS_MAP)
+                    restricted = b.global && b.ro && b.size && b.vram;
+            }
+            if (golden || !restricted) return fail("restricted context map missing");
+        }
         static g::PROMOTE_CTX_PARAMS p;
         __builtin_memset(&p, 0, sizeof(p));
         p.engineType = 1; p.hChanClient = s.base; p.hObject = s.h_chan;
         for (uint32_t i = 0; i < bufs.n; ++i) {
             GrBuf& b = bufs.b[i];
+            if (!GrAllowsContextBuffer(s, b.id)) continue;
             const bool alloc_now = golden || !b.global;
             g::PROMOTE_CTX_BUFFER_ENTRY& e = p.promoteEntry[p.entryCount];
             e.bufferId = b.id; e.bInitialize = b.init && alloc_now;
@@ -304,7 +392,6 @@ struct GrCtx {
                 if (golden && b.global) b.vram = mem;
                 if (b.id == g::BUF_PRIV_ACCESS_MAP) e.bNonmapped = 1;
             } else {
-                if (b.id == g::BUF_UNRESTRICTED_PRIV_ACCESS_MAP && !(g_grChanMode == 1 && s.priv)) continue;
                 mem = b.vram;
             }
             s.buf_vram[i] = mem;
@@ -325,15 +412,18 @@ struct GrCtx {
         ++s.promoted;
         return true;
     }
-    uint32_t Close(GrScope& s) {
+    uint32_t Close(GrScope& s, bool* complete = nullptr) {
         namespace rm = rm570;
         uint32_t freed = 0;
+        const uint32_t expected = s.nlive;
+        bool unset = true;
         while (s.nlive) {
             --s.nlive;
             const uint32_t h = s.live[s.nlive];
             if (h == s.h_vas && s.unset_pd) {
                 rm::NV0080_CTRL_DMA_UNSET_PAGE_DIRECTORY_PARAMS u = {s.h_vas, 0};
-                (void)api.Control(s.base, s.base + grh::kDevice, rm::NV0080_CTRL_CMD_DMA_UNSET_PAGE_DIRECTORY, &u, sizeof(u));
+                unset = api.Control(s.base, s.base + grh::kDevice,
+                                    rm::NV0080_CTRL_CMD_DMA_UNSET_PAGE_DIRECTORY, &u, sizeof(u));
             }
             bool ok;
             if (h == s.base) ok = api.Free(s.base, 0, s.base);
@@ -342,7 +432,13 @@ struct GrCtx {
             if (trace) trace("free", h, 0, ok ? 0 : (api.status ? api.status : 0xffffffffu));
         }
         r.freed += freed;
+        if (complete) *complete = unset && freed == expected;
         return freed;
+    }
+    bool CloseChecked(GrScope& s) {
+        bool complete = false;
+        Close(s, &complete);
+        return complete || fail("RM teardown acknowledgement");
     }
     bool Threed(GrScope& s, uint32_t h) {
         if (!alloc(s, s.h_chan, h, rm570::gr::TURING_A, nullptr, 0, "RM_ALLOC TURING_A")) return false;

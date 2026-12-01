@@ -3,6 +3,7 @@
 #include <stdint.h>
 #include "memory/heap.h"
 #include "spinlock.h"
+#include "sync/kmutex.h"
 #if defined(__BROOK_KERNEL__)
 #include "string.h"
 #else
@@ -14,12 +15,32 @@ namespace brook {
 struct Process;  // forward declaration for waiter
 struct PipePollNode;
 struct PipeBuffer;
+// Wake poll subscriptions whose events intersect `events`; first advances
+// the pipe's edge generations for those directions (1 = in, 4 = out).
 void PipePollNotify(PipeBuffer* pipe, uint32_t events);
+// The same wake, advancing only the `edges` generations (a write wakes both
+// directions' subscribers but is only an "in" edge).
+void PipePollNotifyEdges(PipeBuffer* pipe, uint32_t events, uint32_t edges);
 
 // Kernel pipe buffer — ring buffer with reader/writer reference counts.
 // Blocking read/write via SchedulerBlock() when buffer is empty/full.
 static constexpr uint32_t PIPE_BUF_DEFAULT_SIZE = 65536;
+// Largest AF_UNIX SOCK_SEQPACKET record (EMSGSIZE at or above it).
 static constexpr uint32_t PIPE_BUF_UNIX_SIZE    = 65536;
+
+// AF_UNIX directions queue bytes in a list of heap chunks (as Linux queues
+// skbs) instead of a fixed ring: memory follows the queued bytes, so idle
+// sockets hold nothing and a busy one may queue up to its send limit.
+// Bytes are copied between user memory and a chunk outside the pipe lock;
+// writeGate/readGate serialise each side (see unix_stream_queue.h).
+struct PipeChunk {
+    PipeChunk* next;
+    uint32_t size;            // bytes of data[]
+    volatile uint32_t used;   // published bytes; grows under the pipe lock
+    uint32_t read;            // consumed bytes; reader-owned, under the lock
+    uint32_t pad;
+    char data[];
+};
 
 enum class PipeReadWait { Retry, Eof, WouldBlock, Registered };
 
@@ -69,19 +90,59 @@ struct PipeBuffer
     // Writers check this after appending data and SchedulerUnblock() it.
     Process* volatile epollWaiter = nullptr;
 
+    // Edge generations for EPOLLET (epoll_edge.h), bumped by PipePollNotify
+    // before it wakes anyone: in = data written or an end closed/shut down
+    // (readers' events), out = space freed or an end closed/shut down
+    // (writers' events). Monotonic; read with acquire by epoll scans.
+    volatile uint64_t inGeneration = 0;
+    volatile uint64_t outGeneration = 0;
+
+    // AF_UNIX chunk queue (chunked == true; data and capacity stay empty).
+    // Fields are protected by lock; streamQueued is also read racily for
+    // readiness and diagnostics.
+    bool chunked = false;
+    bool tailAppending = false;   // the writer is filling chunkTail unlocked
+    bool limitLocked = false;     // SO_SNDBUF was set: no autotuning
+    PipeChunk* chunkHead = nullptr;
+    PipeChunk* chunkTail = nullptr;
+    PipeChunk* chunkSpare = nullptr; // one reusable chunk while a transfer runs
+    volatile uint64_t streamQueued = 0;
+    volatile uint32_t streamLimit = 0; // writer's effective send limit
+    uint64_t streamExcess = 0;    // queued bytes charged to the global budget
+    KMutex writeGate = {};
+    KMutex readGate = {};
+
     uint32_t count() const
     {
+        if (chunked) {
+            const uint64_t queued = __atomic_load_n(&streamQueued, __ATOMIC_RELAXED);
+            return queued > 0xffffffffULL ? 0xffffffffu : static_cast<uint32_t>(queued);
+        }
         if (capacity == 0) return 0;
         return (head - tail + capacity) % capacity;
     }
 
     uint32_t space() const
     {
+        if (chunked) {
+            const uint64_t queued = __atomic_load_n(&streamQueued, __ATOMIC_RELAXED);
+            const uint32_t limit = __atomic_load_n(&streamLimit, __ATOMIC_RELAXED);
+            return queued < limit ? static_cast<uint32_t>(limit - queued) : 0;
+        }
         if (capacity == 0) return 0;
         return capacity - 1 - count();
     }
 
-    bool empty() const { return head == tail; }
+    // AF_UNIX POLLOUT: like Linux's unix_writable, report writable only once
+    // the queue has drained to half the limit, so a writer that filled it
+    // wakes once per half-limit instead of once per read.
+    bool unixWritable() const
+    {
+        const uint64_t queued = __atomic_load_n(&streamQueued, __ATOMIC_RELAXED);
+        return queued * 2 <= __atomic_load_n(&streamLimit, __ATOMIC_RELAXED);
+    }
+
+    bool empty() const { return chunked ? streamQueued == 0 : head == tail; }
 
     // Recheck after an empty read while excluding writes and endpoint close.
     // Buffered bytes take precedence over EOF and nonblocking EAGAIN. This
@@ -221,6 +282,18 @@ static inline PipeBuffer* PipeBufferCreate(uint32_t capacity)
     return pipe;
 }
 
+// AF_UNIX direction: no ring, an empty chunk queue with this send limit.
+static inline PipeBuffer* PipeBufferCreateUnix(uint32_t limit)
+{
+    auto* pipe = static_cast<PipeBuffer*>(kmalloc(sizeof(PipeBuffer)));
+    if (!pipe) return nullptr;
+    memset(pipe, 0, sizeof(PipeBuffer));
+    pipe->magic = PipeBufferLive;
+    pipe->chunked = true;
+    pipe->streamLimit = limit;
+    return pipe;
+}
+
 // Any use of a pipe after its storage was released is a lifetime bug.
 static inline void PipeBufferCheck(const PipeBuffer* pipe)
 {
@@ -235,6 +308,13 @@ static inline void PipeBufferFree(PipeBuffer* pipe)
     if (pipe->data)
         kfree(pipe->data);
     if (pipe->packets) kfree(pipe->packets);
+    // Endpoint release drains AF_UNIX queues; this catches any remainder.
+    for (PipeChunk* chunk = pipe->chunkHead; chunk;) {
+        PipeChunk* next = chunk->next;
+        kfree(chunk);
+        chunk = next;
+    }
+    if (pipe->chunkSpare) kfree(pipe->chunkSpare);
     kfree(pipe);
 }
 
@@ -273,5 +353,22 @@ static inline void PipeBufferDestroy(PipeBuffer* pipe)
 }
 
 void PipeReleaseEnd(PipeBuffer* pipe,bool writer);
+
+namespace pipe_poll_bits {
+constexpr uint32_t In = 0x001, Out = 0x004, Err = 0x008, Hup = 0x010;
+}
+
+// Anonymous pipe endpoints report peer closure regardless of requested events.
+// The last writer can disappear while unread bytes still remain.
+inline uint32_t PipeEndpointReady(const PipeBuffer& pipe, bool writer, uint32_t events)
+{
+    using namespace pipe_poll_bits;
+    if (writer) {
+        const bool noReaders = __atomic_load_n(&pipe.readers, __ATOMIC_ACQUIRE) == 0;
+        return (noReaders ? Err : 0u) | ((events & Out) && pipe.space() > 0 ? Out : 0u);
+    }
+    const bool noWriters = __atomic_load_n(&pipe.writers, __ATOMIC_ACQUIRE) == 0;
+    return (noWriters ? Hup : 0u) | ((events & In) && pipe.count() > 0 ? In : 0u);
+}
 
 } // namespace brook

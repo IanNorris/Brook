@@ -43,6 +43,10 @@ int ProcessUserNamespaceCreate(Process* child) {
        UserIdFromCanonical(parent,true,child->egid)==UserIdInvalid) {
         SpinLockRelease(&g_credentialsLock);kfree(ns);return -1;
     }
+    if (!UserNamespaceReserveDescendant(parent)) {
+        SpinLockRelease(&g_credentialsLock);kfree(ns);return -28; // ENOSPC
+    }
+    ns->chargedToAncestors = parent != nullptr;
     static uint64_t nextIdentity=1;
     if(nextIdentity==~uint64_t{0})__builtin_trap();
     ns->identity=nextIdentity++;ns->parent=parent;UserNamespaceRetain(parent);
@@ -51,6 +55,26 @@ int ProcessUserNamespaceCreate(Process* child) {
     ns->denyGroups=parent && parent->denyGroups;
     child->userNamespace=ns;child->capabilities={UserCapabilities,UserCapabilities,0,UserCapabilities};
     SpinLockRelease(&g_credentialsLock);UserNamespaceRelease(parent);return 0;
+}
+int ProcessUserNamespaceJoin(Process* task,UserNamespace* target)
+{
+    if(!task || !target)return -22; // do not join the initial user namespace
+    ProcessOperationGuard operation(ProcessCurrent());
+    SpinLockAcquire(&g_credentialsLock);
+    auto* previous=task->userNamespace;
+    int result=0;
+    if(previous==target)result=-22;
+    else if(!UserNamespaceCapable(UserAuthorityLocked(task),target,CapSysAdmin) ||
+            UserIdFromCanonical(target,false,task->euid)==UserIdInvalid ||
+            UserIdFromCanonical(target,true,task->egid)==UserIdInvalid)result=-1;
+    if(!result) {
+        UserNamespaceRetain(target);
+        task->userNamespace=target;
+        task->capabilities={UserCapabilities,UserCapabilities,0,UserCapabilities};
+    }
+    SpinLockRelease(&g_credentialsLock);
+    if(!result)UserNamespaceRelease(previous);
+    return result;
 }
 int ProcessReadCapabilities(Process* process,UserCapabilityState* out) {
     ProcessOperationGuard operation(ProcessCurrent());SpinLockAcquire(&g_credentialsLock);
@@ -79,6 +103,29 @@ bool ProcessSetgroupsAllowed(Process* process) {
         (!ns || (ns->groups.written && !ns->denyGroups));
     SpinLockRelease(&g_credentialsLock);return result;
 }
+static bool UserNamespaceLimitCanWriteLocked(const UserNamespace* scope, Process* actor)
+{
+    return scope && actor && actor->userNamespace == scope &&
+           UserNamespaceCapable(UserAuthorityLocked(actor), scope, CapSysAdmin);
+}
+bool ProcessUserNamespaceLimitCanWrite(const UserNamespace* scope)
+{
+    auto* actor = ProcessCurrent();
+    ProcessOperationGuard operation(actor);
+    SpinLockAcquire(&g_credentialsLock);
+    const bool allowed = UserNamespaceLimitCanWriteLocked(scope, actor);
+    SpinLockRelease(&g_credentialsLock);
+    return allowed;
+}
+uint32_t ProcessUserNamespaceLimitRead(const UserNamespace* scope)
+{
+    if (!scope) return UserNamespaceLimitDefault;
+    ProcessOperationGuard operation(ProcessCurrent());
+    SpinLockAcquire(&g_credentialsLock);
+    const auto limit = scope->descendantLimit;
+    SpinLockRelease(&g_credentialsLock);
+    return limit;
+}
 static bool UserMapNumber(const char*& cursor,const char* end,uint32_t* out) {
     while(cursor<end && (*cursor==' ' || *cursor=='\t' || *cursor=='\n'))++cursor;
     if(cursor==end || *cursor<'0' || *cursor>'9')return false;
@@ -87,6 +134,23 @@ static bool UserMapNumber(const char*& cursor,const char* end,uint32_t* out) {
     while(cursor<end && *cursor>='0' && *cursor<='9');
     if(cursor<end && *cursor!=' ' && *cursor!='\t' && *cursor!='\n')return false;
     *out=uint32_t(value);return true;
+}
+int ProcessUserNamespaceLimitWrite(UserNamespace* scope, const char* text, uint32_t length)
+{
+    const char* cursor = text;
+    const char* end = text + length;
+    uint32_t value;
+    if (!UserMapNumber(cursor, end, &value) || value > UserNamespaceLimitDefault) return -22;
+    while (cursor < end && (*cursor == ' ' || *cursor == '\t' || *cursor == '\n')) ++cursor;
+    if (cursor != end) return -22;
+
+    auto* actor = ProcessCurrent();
+    ProcessOperationGuard operation(actor);
+    SpinLockAcquire(&g_credentialsLock);
+    const bool allowed = UserNamespaceLimitCanWriteLocked(scope, actor);
+    if (allowed) scope->descendantLimit = value;
+    SpinLockRelease(&g_credentialsLock);
+    return allowed ? 0 : -1;
 }
 int ProcessUserMapWrite(UserNamespace* ns,const UserAuthority& opened,const char* text,uint64_t length,bool group,bool setgroups) {
     if(!ns || !length || length>255)return -22;
@@ -153,6 +217,20 @@ bool ProcessCanPtraceRead(Process* viewer,Process* target) {
     const bool result=sameOwner ||
         UserNamespaceCapable(UserAuthorityLocked(viewer),target->userNamespace,19); // CAP_SYS_PTRACE
     SpinLockRelease(&g_credentialsLock);return result;
+}
+bool ProcessCanInspectPeerRoot(Process* viewer,Process* target) {
+    if(!viewer || !target)return false;
+    ProcessOperationGuard operation(ProcessCurrent());
+    SpinLockAcquire(&g_credentialsLock);
+    const uint32_t uid = viewer->euid, gid = viewer->egid;
+    const bool sameOwner = !viewer->userNamespace && uid == viewer->uid && gid == viewer->gid &&
+        uid == target->uid && uid == target->euid && uid == target->suid &&
+        gid == target->gid && gid == target->egid && gid == target->sgid;
+    const bool capable = target->userNamespace
+        ? UserNamespaceCapable(UserAuthorityLocked(viewer), target->userNamespace, 19) // CAP_SYS_PTRACE
+        : !(target->capabilities.permitted & ~viewer->capabilities.effective);
+    SpinLockRelease(&g_credentialsLock);
+    return sameOwner && capable;
 }
 bool ProcessCanSignal(Process* sender,Process* target) {
     if(!sender || !target)return false;

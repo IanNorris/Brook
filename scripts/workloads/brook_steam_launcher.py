@@ -810,7 +810,9 @@ class Steam:
             raise RuntimeError(f'{report["display"]} has no GLX extension; use --xephyr (software) or --allow-no-glx')
 
     def environment(self):
-        env = dict(os.environ)
+        # Steam launches install-script evaluators before per-game launch
+        # options are applied. Let Steam and every Proton child inherit this.
+        env = dict(os.environ, PROTON_USE_WOW64='1')
         extra = {}
         if self.args.xephyr:
             env.update(DISPLAY=':0', LIBGL_ALWAYS_SOFTWARE='1')  # Xephyr itself is a :0 client
@@ -881,6 +883,21 @@ class Steam:
                              ('/nix/profile/bin/sh', '/bin/sh'),
                              ('/nix/profile/bin/bash', '/bin/bash')):
             command += ['--bind', str(path), target]
+        # A bind of localtime would dereference the link and hide its IANA
+        # name from ICU. Recreate it over the /usr bind above. Export the
+        # zone for nested runtimes that copy localtime as a regular file.
+        try:
+            localtime = os.readlink('/etc/localtime')
+        except OSError:
+            localtime = ''
+        prefix = '/usr/share/zoneinfo/'
+        if (localtime.startswith(prefix) and re.fullmatch(
+                r'[A-Za-z0-9_+-]+(?:/[A-Za-z0-9_+-]+)*', localtime[len(prefix):])
+                and Path(localtime).is_file()):
+            command += ['--symlink', localtime, '/etc/localtime',
+                        '--ro-bind-try', '/etc/timezone', '/etc/timezone',
+                        '--setenv', 'TZ', localtime[len(prefix):],
+                        '--setenv', 'TZDIR', prefix.rstrip('/')]
         python = sys.executable if self.seed else '/nix/profile/bin/python3'
         command += ['--', python, str(self.helper), '--client', str(self.client),
                     '--home', str(self.install / 'user'), '--log-dir', str(HOME / 'steamrt-evidence'),

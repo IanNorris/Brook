@@ -3,6 +3,7 @@
 // Split from syscall.cpp.
 // Adapted from Enkel OS (IanNorris/Enkel, MIT license).
 
+#include "kprintf.h"
 #include "futex_timeout.h"
 #include "futex_waitv.h"
 #include "panic.h"
@@ -14,6 +15,7 @@
 #include "string.h"
 #include "memory/file_object.h"
 #include "memory/user_mapping.h"
+#include "memory/mapping_fault_test.h"
 #include "tsc_clock.h"
 #include "user_copy.h"
 #include "syscall_internal.h"
@@ -343,6 +345,9 @@ static int FutexMappedKey(Process* process,uint64_t address,uint64_t operation,
 {
     owner=process?process->tgid:0;keyAddress=address;
     if(address&3)return -EINVAL;
+    // A revocable MMIO leaf cannot supply the stable physical address used
+    // by waiter diagnostics.
+    if(range && range->backing && range->backing->deviceFault)return -EFAULT;
     if((operation&FUTEX_PRIVATE_FLAG) || !range ||
        range->sharing!=MappingSharing::Shared || !range->backing)return 0;
     constexpr uint64_t SharedDomain=uint64_t{1}<<63;
@@ -408,7 +413,8 @@ static bool RobustRead(Process* actor,AddressSpaceState* space,uint64_t address,
 }
 #include "syscall_futex_pi.inc"
 
-static bool RobustWord(Process* actor,Process* target,AddressSpaceState* space,uint64_t address,bool pending)
+static bool RobustWord(Process* actor,Process* target,AddressSpaceState* space,
+                       uint64_t address,bool pending,bool pi)
 {
     constexpr uint32_t OwnerMask=0x3fffffff,Waiters=0x80000000,Died=0x40000000;
     const uint32_t targetTid = ProcessVisibleTid(target, ProcessPidView(target));
@@ -434,11 +440,11 @@ static bool RobustWord(Process* actor,Process* target,AddressSpaceState* space,u
             auto* word=reinterpret_cast<uint32_t*>(PhysToVirt(physical).raw());
             const uint64_t flags=IrqSpinLockAcquire(&g_futexLock);
             observed=__atomic_load_n(word,__ATOMIC_ACQUIRE);
-            if(pending && !(observed&OwnerMask)) {wake=true;done=true;}
+            if(pending && !(observed&OwnerMask)) {wake=!pi;done=true;}
             else if((observed&OwnerMask)!=targetTid)done=true;
             else if(access&2) {
                 const uint32_t replacement=(observed&Waiters)|Died;
-                wake=(observed&Waiters)!=0;
+                wake=!pi && (observed&Waiters)!=0;
                 done=__atomic_compare_exchange_n(word,&observed,replacement,false,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE);
             }
             IrqSpinLockRelease(&g_futexLock,flags);
@@ -462,6 +468,9 @@ void RobustFutexCleanup(Process* target)
         if(state>=2)return;
         if(__atomic_compare_exchange_n(&target->robustExitState,&state,2,false,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE))break;
     }
+    // Synchronize with an unlock or owner-death handoff that selected this
+    // waiter just before the exit state changed, before reading list_pending.
+    PiFutexCancelProcess(target);
     auto* space=target->addressSpace;
     AddressSpaceRef(space);
     const uint64_t head=__atomic_exchange_n(&target->robustListHead,0,__ATOMIC_ACQ_REL);
@@ -478,13 +487,13 @@ void RobustFutexCleanup(Process* target)
             const uint64_t node=entry&~uint64_t{1};uint64_t next=0,word=0;
             const bool gotNext=RobustRead(actor,space,node,&next,8);
             if(node!=(list.pending&~uint64_t{1}) &&
-               (!address(entry,word) || !RobustWord(actor,target,space,word,false)))break;
+               (!address(entry,word) || !RobustWord(actor,target,space,word,false,(entry&1)!=0)))break;
             if(!gotNext)break;
             entry=next;
         }
         uint64_t word=0;
         if(list.pending && address(list.pending,word))
-            (void)RobustWord(actor,target,space,word,true);
+            (void)RobustWord(actor,target,space,word,true,(list.pending&1)!=0);
     }
     // Read every dying-owner list link before waking a PI successor: glibc
     // immediately reuses the acquired mutex's embedded next pointer when it
@@ -576,12 +585,12 @@ extern "C" uint32_t FutexDescribeSharedMappings(uint16_t pid, uint64_t incarnati
     return static_cast<uint32_t>(out.p - buffer);
 }
 
-int64_t sys_futex(uint64_t uaddrVal, uint64_t opVal, uint64_t val,
-                   uint64_t arg4, uint64_t arg5, uint64_t arg6)
+static int64_t SysFutexImpl(uint64_t uaddrVal, uint64_t opVal, uint64_t val,
+                   uint64_t arg4, uint64_t arg5, uint64_t arg6, PiUnlockObservation& unlock)
 {
     int op = static_cast<int>(opVal) & ~(FUTEX_PRIVATE_FLAG | FUTEX_CLOCK_REALTIME);
     if (op == FUTEX_LOCK_PI || op == FUTEX_UNLOCK_PI || op == FUTEX_TRYLOCK_PI || op == FUTEX_LOCK_PI2)
-        return PiFutexOperation(uaddrVal,opVal,op,arg4);
+        return PiFutexOperation(uaddrVal,opVal,op,arg4,unlock);
     // PI condition-variable requeue needs its own atomic source/destination
     // admission protocol. It remains honestly unsupported in this first stage.
     if (op == FUTEX_WAIT_REQUEUE_PI || op == FUTEX_CMP_REQUEUE_PI)
@@ -886,7 +895,7 @@ static int FutexWaitvQueueOne(Process* proc, FutexWaiter* node, const FutexWaitv
     return -EAGAIN;
 }
 
-int64_t sys_futex_waitv(uint64_t waitersAddr, uint64_t count, uint64_t flags,
+static int64_t SysFutexWaitvImpl(uint64_t waitersAddr, uint64_t count, uint64_t flags,
                         uint64_t timeoutAddr, uint64_t clockid, uint64_t)
 {
     if (int error = FutexWaitvCheckCall(waitersAddr, count, flags, timeoutAddr, clockid)) return error;
@@ -961,4 +970,59 @@ int64_t sys_futex_waitv(uint64_t waitersAddr, uint64_t count, uint64_t flags,
     return -EINTR;
 }
 
+
+// 28 Nov (BG3 abort "The futex facility returned an unexpected error code"): glibc aborts when
+// a futex call returns anything but success, EAGAIN, EINTR or ETIMEDOUT. Log every other
+// error (rate-limited) with the call's arguments and the current futex word.
+static bool FutexErrorExpected(int64_t r) {
+    return r >= 0 || r == -EAGAIN || r == -EINTR || r == -ETIMEDOUT || (r <= -512 && r >= -516);
+}
+static void FutexLogError(const char* call, int64_t r, uint64_t uaddr, uint64_t op, uint64_t val,
+                          uint64_t a4, uint64_t a5, uint64_t a6, PiUnlockObservation unlock={}) {
+    static uint32_t logged = 0;
+    static uint32_t zeroUnlocks = 0;
+    Process* proc = ProcessCurrent();
+    const unsigned pid = proc ? proc->pid : 0;
+    const unsigned tid = proc ? ProcessVisibleTid(proc, ProcessPidView(proc)) : 0;
+    const unsigned long rip = proc ? proc->syscallUserRip : 0;
+    // Glibc probes PI support with a private unlock of its own zero word.
+    // Label that exact decision separately without hiding other unlock errors.
+    if (unlock.observed && !unlock.word && op==(FUTEX_UNLOCK_PI|FUTEX_PRIVATE_FLAG)) {
+        if (__atomic_fetch_add(&zeroUnlocks, 1, __ATOMIC_RELAXED) < 8)
+            KPrintf("[futexprobe] unlock_pi word=0 err=1 pid=%u tid=%u rip=0x%lx (%s)\n",
+                    pid,tid,rip,proc?proc->name:"?");
+        return;
+    }
+    const auto id = __atomic_fetch_add(&logged, 1, __ATOMIC_RELAXED);
+    if (id >= 200) return;
+    uint32_t word = unlock.word;
+    const bool readable = unlock.observed ||
+        (!(uaddr & 3) && uaddr && CopyFromUser(&word, uaddr, sizeof(word)));
+    KPrintf("[futexerr] id=%u %s err=%ld pid=%u tid=%u rip=0x%lx op=0x%lx %s_word=%s0x%x\n",
+            id,call,(long)-r,pid,tid,rip,(unsigned long)op,
+            unlock.observed?"checked":"after",readable?"":"?",word);
+    if (unlock.stage) KPrintf("[futexerr-pi] id=%u stage=%s\n",id,unlock.stage);
+    KPrintf("[futexerr-args] id=%u uaddr=0x%lx val=0x%lx a4=0x%lx a5=0x%lx a6=0x%lx tgid=%u (%s)\n",
+            id,(unsigned long)uaddr,(unsigned long)val,(unsigned long)a4,(unsigned long)a5,
+            (unsigned long)a6,proc?unsigned(proc->tgid):0u,proc?proc->name:"?");
+}
+int64_t sys_futex(uint64_t uaddrVal, uint64_t opVal, uint64_t val,
+                   uint64_t arg4, uint64_t arg5, uint64_t arg6)
+{
+    PiUnlockObservation unlock{};
+    const int64_t r = SysFutexImpl(uaddrVal, opVal, val, arg4, arg5, arg6, unlock);
+    if (!FutexErrorExpected(r)) FutexLogError("futex", r, uaddrVal, opVal, val, arg4, arg5, arg6, unlock);
+    return r;
+}
+int64_t sys_futex_waitv(uint64_t waitersAddr, uint64_t count, uint64_t flags,
+                        uint64_t timeoutAddr, uint64_t clockid, uint64_t arg6)
+{
+    const int64_t r = SysFutexWaitvImpl(waitersAddr, count, flags, timeoutAddr, clockid, arg6);
+    // Wine probes syscall availability with an empty vector. Linux returns
+    // EINVAL, and Wine treats that result as support. Quiet only this call.
+    if (r == -EINVAL && !waitersAddr && !count && !flags && !timeoutAddr && !clockid)
+        return r;
+    if (!FutexErrorExpected(r)) FutexLogError("futex_waitv", r, 0, flags, count, waitersAddr, timeoutAddr, clockid);
+    return r;
+}
 } // namespace brook

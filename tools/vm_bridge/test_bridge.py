@@ -325,6 +325,19 @@ class Contracts(unittest.TestCase):
             server.parse_guest_reply(json.dumps(header)+'\n'+json.dumps(records[0]))
         self.assertEqual(server.parse_guest_reply('ordinary reply\n'),{'reply':'ordinary reply'})
 
+    def test_display_stats_keep_both_outputs_and_companion_records(self):
+        first = {'nv_display':'stats','output':0,'presents':399}
+        records = [
+            {'nv_display':'stats','output':1,'presents':400},
+            {'nv_display':'stats_ce','output':0,'glass_frames':399},
+            {'nv_display':'stats_glass_retry','output':0,'aux_busy':1421},
+            {'nv_display':'stats_ce','output':1,'glass_frames':400},
+            {'nv_display':'stats_glass_retry','output':1,'aux_busy':1507},
+        ]
+        wire = 'banner\r\n' + '\r\n'.join(json.dumps(row) for row in [first, *records]) + '\r\n'
+        self.assertEqual(server.parse_guest_reply(wire), {**first, 'records':records})
+        self.assertEqual(server.parse_guest_reply(json.dumps(first)), first)
+
     def test_stats_census_is_opt_in(self):
         data={'guest_debug_port':1234}
         with patch.object(server,'session_lock',return_value=contextlib.nullcontext(data)), \
@@ -565,7 +578,12 @@ FlatView #7
             reply=call('initialize',{'protocolVersion':'2025-03-26','capabilities':{},'clientInfo':{'name':'test','version':'1'}})
             self.assertEqual(reply['result']['protocolVersion'],'2025-03-26')
             tools=call('tools/list',{})['result']['tools']
-            self.assertTrue({'vm_stats','vm_guest_run','vm_profile','vm_observe'}.issubset({t['name'] for t in tools}))
+            self.assertTrue({'vm_stats','vm_guest_run','vm_profile','vm_observe',
+                             'hw_agent_status_wait','hw_agent_status_id'}.issubset({t['name'] for t in tools}))
+            wait_tool = next(t for t in tools if t['name'] == 'hw_agent_status_wait')
+            self.assertEqual(wait_tool['inputSchema']['properties']['events']['items']['enum'],
+                             list(server.Hardware.AGENT_EVENTS))
+            self.assertTrue(wait_tool['annotations']['readOnlyHint'])
             result=call('tools/call',{'name':'vm_stats','arguments':{'session':'invalid'}})
             self.assertTrue(result['result']['isError'])
             process.stdin.write('[]\n');process.stdin.flush()

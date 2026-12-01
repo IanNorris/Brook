@@ -1,4 +1,6 @@
+#include "session_lock.h"
 #include "debug_hardware.h"
+#include "agent_status.h"
 #include "debug_epoch.h"
 #include "debug_bridge_v3.h"
 #include "debug_overlay.h"
@@ -9,6 +11,7 @@
 #include "../../drivers/xhci/usb_uac2.h"
 #include "scheduler.h"
 #include "boot_stick.h"
+#include "boot_features.h"
 #include "device.h"
 #include "smp.h"
 #include "shutdown.h"
@@ -48,9 +51,13 @@
 extern "C" void NvDisplayMarkWritten(); // debug_hardware.cpp: pre-reset GPU reset trigger
 #include "nv_disp_live.h"
 #include "nv_aux_reply.h"
+#if defined(BROOK_NV_DISPLAY)
+#include "nv_disp_head.h"
+#endif
 #include "input.h"
 #include "process.h"
 #include "memory/virtual_memory.h"
+#include "memory/heap.h"
 #include "cpu.h"
 #include "panic_snapshot.h"
 #include "intel_bdw_gtt_probe.h"
@@ -82,16 +89,16 @@ uint16_t PchWatchdogTestRead16(uint16_t port);
 uint32_t PchWatchdogTestRead32(uint16_t port);
 #endif
 // Read a small complete marker from the boot initrd without caching file data.
-static unsigned ReadBootMetadata(const char* path, char* bytes, unsigned capacity)
+static unsigned ReadBootMetadata(const char* path, char* bytes, unsigned capacity, bool line = true)
 {
     auto* file = VfsOpen(path, VFS_O_STREAM);
     if (!file) return 0;
     VnodeStat stat{};
     uint64_t offset = 0;
     const bool complete = !VfsStat(file, &stat) && !stat.isDir && !stat.isSymlink &&
-                          stat.size >= 2 && stat.size <= capacity &&
+                          stat.size >= (line ? 2u : 1u) && stat.size <= capacity &&
                           VfsRead(file, bytes, stat.size, &offset) == static_cast<int>(stat.size) &&
-                          bytes[stat.size - 1] == '\n';
+                          (!line || bytes[stat.size - 1] == '\n');
     VfsRelease(file);
     return complete ? unsigned(stat.size) : 0;
 }
@@ -125,8 +132,194 @@ bool HardwareBuildProvenanceRead(DesktopBuildProvenance& provenance)
     const unsigned length = ReadBootMetadata("/etc/build-provenance", bytes, sizeof(bytes));
     return ParseDesktopBuildProvenance(bytes, length, provenance);
 }
+
+void HardwareBuildNotesRead(DesktopBuildNotes& notes)
+{
+    notes = {};
+    const auto length = ReadBootMetadata("/etc/brook-release-notes", notes.text, BuildReleaseNotesLimit, false);
+    for (unsigned i = 0; i < length; ++i) {
+        if (!notes.text[i]) { notes.text[0] = 0; return; }
+    }
+    notes.text[length] = 0;
+}
 namespace {
 using Reply=BridgeReplyBuffer<DebugChannelSend>;
+#if defined(BROOK_BRIDGE_V3) && !defined(BROOK_HOST_TEST)
+const char* FeatureOrigin(features::Origin origin) {
+    switch (origin) {
+    case features::Origin::Image: return "image";
+    case features::Origin::LocalDesktop: return "local";
+    case features::Origin::SignedRemote: return "signed_remote";
+    }
+    return "unknown";
+}
+
+const char* FeaturePhase(features::TrialPhase phase) {
+    switch (phase) {
+    case features::TrialPhase::Empty: return "empty";
+    case features::TrialPhase::Pending: return "pending";
+    case features::TrialPhase::Booting: return "booting";
+    case features::TrialPhase::Kept: return "kept";
+    case features::TrialPhase::Reverted: return "reverted";
+    }
+    return "unknown";
+}
+
+void FeatureStatusReply() {
+    using namespace features;
+    const auto status = BootFeaturesStatus();
+    Reply r;
+    const auto& trial = status.journal.trial;
+    r.text("{\"feature_api\":1,\"phase\":"); r.quoted(FeaturePhase(trial.phase));
+    r.text(",\"runtime_commit\":");
+    r.text(trial.attempt == kRuntimeCommit ? "true" : "false");
+    r.text(",\"safe_mode\":"); r.text(status.safe ? "true" : "false");
+    r.text(",\"signer_configured\":"); r.text(status.signedRequests ? "true" : "false");
+    r.text(",\"root_stick\":"); r.text(status.rootStick ? "true" : "false");
+    r.text(",\"esp_guid_bytes\":");
+    if (status.hasEsp) {
+        constexpr char hex[] = "0123456789abcdef";
+        r.append('"');
+        for (const auto byte : status.esp) { r.append(hex[byte >> 4]); r.append(hex[byte & 15]); }
+        r.append('"');
+    } else r.text("null");
+    r.text(","); r.field("revision", status.journal.revision);
+    r.text(","); r.field("known_good", trial.good.generation);
+    r.text(","); r.field("proposal", trial.proposal.generation);
+    r.text(",\"proposal_sha256\":");
+    if (trial.proposal.generation) {
+        constexpr char hex[] = "0123456789abcdef";
+        r.append('"');
+        for (const auto byte : trial.proposal.digest) { r.append(hex[byte >> 4]); r.append(hex[byte & 15]); }
+        r.append('"');
+    } else r.text("null");
+    r.text(","); r.field("boot_selected", status.selected.generation);
+    r.text(",\"boot_origin\":"); r.quoted(FeatureOrigin(status.selected.origin));
+    r.text(",\"proposal_origin\":"); r.quoted(FeatureOrigin(status.proposalOrigin));
+    r.text(",\"proposal_actor\":"); r.quoted(status.proposalActor);
+    r.text(","); r.field("proposal_requested_at", status.proposalRequestedAt);
+    r.text(",\"flags\":[");
+    for (BrookUpdateSize i = 0; i < kFlagCount; ++i) {
+        const auto& flag = kFlags[i];
+        if (i) r.append(',');
+        r.text("{\"name\":"); r.quoted(flag.name);
+        r.text(",\"description\":"); r.quoted(flag.description);
+        r.text(",\"phase\":"); r.quoted(flag.phase == Phase::Boot ? "boot" : "runtime");
+        r.text(",\"platform\":");
+        r.quoted(flag.platform == Platform::Nvidia ? "nvidia" : flag.platform == Platform::Intel ? "intel" : "any");
+        r.text(",\"kind\":");
+        switch (flag.kind) {
+        case Kind::Switch: r.quoted("switch"); break;
+        case Kind::Choice: r.quoted("choice"); break;
+        case Kind::Unsigned: r.quoted("unsigned"); break;
+        case Kind::Programs: r.quoted("programs"); break;
+        }
+        r.text(","); r.field("limit", flag.limit);
+        r.text(",\"choices\":");
+        if (flag.choices) r.quoted(flag.choices); else r.text("null");
+        r.text(",\"registry_default\":"); r.quoted(Default(flag, false));
+        r.text(",\"rtx_registry_default\":"); r.quoted(Default(flag, true));
+        r.text(",\"boot_override\":");
+        const auto value = status.selected.saved[i];
+        if (value.data) {
+            // Typed values are validated ASCII and contain no JSON delimiters.
+            r.append('"');
+            for (BrookUpdateSize j = 0; j < value.size; ++j) r.append(value.data[j]);
+            r.append('"');
+        } else r.text("null");
+        r.text(",\"admitted\":"); r.text(status.applied & (uint64_t{1} << i) ? "true" : "false");
+        if (flag.phase == Phase::Runtime) {
+            const auto saved = BootFeatureSaved(status, i);
+            r.text(",\"saved_override\":");
+            if (!saved.data) r.text("null");
+            else {
+                r.append('"');
+                for (BrookUpdateSize j = 0; j < saved.size; ++j) r.append(saved.data[j]);
+                r.append('"');
+            }
+            char current[NvRuntimeFeatureValueSize]{};
+            r.text(",\"live_value\":");
+            if (NvGspRuntimeFeatureRead(i, current)) r.text("null");
+            else r.quoted(current);
+        }
+        r.append('}');
+    }
+    r.text("]}\n"); r.send();
+}
+void FeatureText(Reply& r, features::Text value) {
+    if (!value.data) { r.text("null"); return; }
+    // Archived values are only presented after the normal record decoder
+    // validates their ASCII alphabet.
+    r.append('"');
+    for (BrookUpdateSize i = 0; i < value.size; ++i) r.append(value.data[i]);
+    r.append('"');
+}
+
+void FeatureHistoryReply(uint64_t index) {
+    using namespace features;
+    BootFeatureHistoryPage page;
+    const int result = BootFeaturesReadHistory(index, page);
+    Reply r;
+    r.text("{\"feature_history_api\":1,"); r.field("slots", page.count);
+    if (result == -2 && !page.count) {
+        r.text(",\"empty\":true}\n"); r.send(); return;
+    }
+    r.text(","); r.field("index", page.index);
+    if (result) {
+        r.text(","); r.field("errno", -result);
+        r.text("}\n"); r.send(); return;
+    }
+    const auto& journal = page.entry.outcome;
+    r.text(","); r.field("revision", journal.revision);
+    r.text(","); r.field("generation", journal.trial.proposal.generation);
+    r.text(",\"phase\":"); r.quoted(FeaturePhase(journal.trial.phase));
+    r.text(",\"runtime_commit\":");
+    r.text(journal.trial.attempt == kRuntimeCommit ? "true" : "false");
+    r.text(",\"before_generation\":");
+    if (page.entry.beforeKnown) r.number(page.entry.before.generation);
+    else r.text("null");
+    r.text(",\"before_available\":"); r.text(page.beforeAvailable ? "true" : "false");
+    r.text(",\"proposed_available\":"); r.text(page.proposedAvailable ? "true" : "false");
+    r.text(",\"origin\":");
+    if (page.proposedAvailable) r.quoted(FeatureOrigin(page.proposed.origin));
+    else r.text("null");
+    r.text(",\"actor\":"); FeatureText(r, page.proposedAvailable ? page.proposed.actor : Text{});
+    r.text(",\"requested_at\":");
+    if (page.proposedAvailable) r.number(page.proposed.requestedAt);
+    else r.text("null");
+    r.text(",\"changes\":[");
+    if (page.beforeAvailable && page.proposedAvailable) {
+        bool first = true;
+        for (BrookUpdateSize i = 0; i < kFlagCount; ++i) {
+            const auto before = page.before.saved[i], proposed = page.proposed.saved[i];
+            if ((before.data != nullptr) == (proposed.data != nullptr) && Matches(before, proposed)) continue;
+            if (!first) r.append(',');
+            first = false;
+            r.text("{\"name\":"); r.quoted(kFlags[i].name);
+            r.text(",\"before\":"); FeatureText(r, before);
+            r.text(",\"proposed\":"); FeatureText(r, proposed);
+            r.append('}');
+        }
+    }
+    r.text("]}\n"); r.send();
+}
+
+bool ParseFeatureHistoryIndex(const char* text, uint64_t& index) {
+    constexpr uint64_t newest = ~uint64_t{0};
+    if (!*text) { index = newest; return true; }
+    if (*text++ != ' ' || !*text) return false;
+    index = 0;
+    for (; *text; ++text) {
+        if (*text < '0' || *text > '9') return false;
+        const auto digit = uint64_t(*text - '0');
+        if (index > (newest - 1 - digit) / 10) return false;
+        index = index * 10 + digit;
+    }
+    return true;
+}
+
+#endif
+
 #if defined(BROOK_SSD_AUTO_RECOVERY) && !defined(BROOK_HOST_TEST)
 void RecoverySlotsReply()
 {
@@ -157,7 +350,7 @@ void RecoverySlotsReply()
     }
     reply.text(",\"slots\":[");
     constexpr char hex[] = "0123456789abcdef";
-    for (unsigned slot = 0; slot < 2; ++slot) {
+    for (unsigned slot = 0; slot < (state.generations[2]?3u:2u); ++slot) {
         if (slot) reply.append(',');
         reply.append('{');
         reply.field("generation", state.generations[slot]);
@@ -433,6 +626,28 @@ bool NvAuxHandleLocked(const char* command){
         if(!found||(bar0&1)||!(PciConfigRead16(gpu.bus,gpu.dev,gpu.fn,4)&2)){NvAuxSend("{\"aux_error\":\"no GPU BAR0\"}\n");return true;}
         (void)bar0;
         if(!g_nvAuxWin){NvAuxSend("{\"aux_error\":\"map\"}\n");return true;}
+#if defined(BROOK_NV_DISPLAY)
+        if(rtMode){
+            nvdisp::DpTrainResult result{};
+            if(NvDispRetrainSinkLocked(ch,sor,link,result)){
+                AuxReply reply;
+                reply.text("{\"aux_api\":1,"); reply.field("ch",ch);
+                reply.text(","); reply.field("cr",result.cr);
+                reply.text(","); reply.field("eq",result.eq);
+                reply.text(","); reply.field("cr_tries",result.crTries);
+                reply.text(","); reply.field("eq_tries",result.eqTries);
+                reply.text(","); reply.field("lane01",result.stat[0]);
+                reply.text(","); reply.field("lane23",result.stat[1]);
+                reply.text(","); reply.field("align",result.stat[2]);
+                reply.text(","); reply.field("rc",result.err < 0 ? -result.err : result.err);
+                reply.text(",\"err\":"); reply.quoted(result.stage);
+                reply.text(",\"bytes\":0,\"hex\":\"\"}\n"); reply.send();
+                KPrintf("nv-aux: full retrain aux=%u sor=%u link=%u cr=%u eq=%u rc=%d %s\n",
+                        ch,sor,link,unsigned(result.cr),unsigned(result.eq),result.err,result.stage);
+                return true;
+            }
+        }
+#endif
         volatile uint32_t* reg=reinterpret_cast<volatile uint32_t*>(g_nvAuxWin.raw());
         const uint32_t base=ch*0x50;
         auto R=[&](uint32_t off)->uint32_t{return reg[(off-0xd000)/4];};
@@ -632,6 +847,13 @@ void DpIdleWorker(void*){
     // Marker autostart: wait for the root filesystem, read it once.
     for(int i=0;i<120&&!g_dpIdle.seconds;++i){
         if(auto* file=VfsOpen("/etc/dp-idle-seconds",VFS_O_STREAM)){
+            // /etc/nv-disp-rm ("1\n"): the RM display boot runs no register-AUX DPCD writes or retrains.
+            if(auto* rm=VfsOpen("/etc/nv-disp-rm",VFS_O_STREAM)){
+                VnodeStat rs{};uint64_t ro=0;char rt[2]{};
+                const bool on=!VfsStat(rm,&rs)&&!rs.isDir&&rs.size==2&&VfsRead(rm,rt,2,&ro)==2&&rt[0]=='1'&&rt[1]=='\n';
+                VfsRelease(rm);
+                if(on){KPrintf("dp-idle: /etc/nv-disp-rm boot; idle-off marker ignored\n");VfsRelease(file);break;}
+            }
             char data[40]{};uint64_t off=0;VnodeStat st{};
             if(!VfsStat(file,&st)&&!st.isDir&&st.size&&st.size<sizeof(data)&&VfsRead(file,data,st.size,&off)==int(st.size)){
                 const char* q=data;uint32_t secs=0,ch=3,sor=1,link=2;
@@ -771,6 +993,14 @@ void DpIdleSuspendForDisplay(bool suspend){
     else{__atomic_store_n(&g_dpIdle.lastActivityMs,ApicTickCount(),__ATOMIC_RELEASE);
         __atomic_store_n(&g_dpIdle.watch,savedWatch,__ATOMIC_RELEASE);__atomic_store_n(&g_dpIdle.seconds,savedSecs,__ATOMIC_RELEASE);}
 }
+// Perf hold's awake mask (NvDispAwakeHeads): lock-free, any thread. The AUX channel whose sink
+// dp-idle has put in D3 (blanked is set once D3 was acknowledged and cleared once a wake
+// retrained the link), or ~0u; and the AUX sink-detect (HPD) bit, -1 while unmapped.
+uint32_t DpIdleBlankedAux(){
+    return __atomic_load_n(&g_dpIdle.blanked,__ATOMIC_ACQUIRE)?__atomic_load_n(&g_dpIdle.ch,__ATOMIC_RELAXED):~0u;}
+int NvAuxSinkDetect(uint32_t ch){
+    if(!__atomic_load_n(&g_nvMapDone,__ATOMIC_ACQUIRE)||ch>7)return -1;
+    return DpIdleSinkPresent(ch)?1:0;}
 // Pre-reset GPU reset. A warm reset does not reset the display engine, and
 // after nv-disp / nv-aux display writes the next POST hung with no video.
 // If such a write happened this boot, the last quiesce step resets the GPU
@@ -912,6 +1142,30 @@ bool DebugHardwareHandleCommand(const char* command,uint32_t length){
     if(!strcmp(command,"bridge hardware gpu-reset status")){NvGpuResetStatus();return true;}
 #endif
 #if !defined(BROOK_HOST_TEST)
+    if (!strcmp(command, "bridge hardware boot-partitions")) {
+        auto* rows = static_cast<BootStickGptEntry*>(kmalloc(BootStickGptEntryLimit * sizeof(BootStickGptEntry)));
+        char disk[6]{};
+        const int count = rows ? BootStickGptEntries(rows, BootStickGptEntryLimit, disk) : -12;
+        Reply header;
+        header.text("{\"boot_partitions\":");
+        header.number(count < 0 ? 0 : uint64_t(count));
+        header.text(",\"errno\":"); header.number(count < 0 ? uint64_t(-count) : 0);
+        header.text("}\n"); header.send();
+        for (int i = 0; i < count; ++i) {
+            const auto& row = rows[i];
+            Reply out;
+            out.text("{\"disk\":"); out.quoted(disk);
+            out.text(","); out.field("entry", row.number);
+            out.text(",\"type_guid\":"); out.quoted(row.type);
+            out.text(","); out.field("first_lba", row.first);
+            out.text(","); out.field("last_lba", row.last);
+            out.text(row.loaderVolume ? ",\"loader\":true" : ",\"loader\":false");
+            out.text(",\"gpt_label\":"); out.quoted(row.name);
+            out.text("}\n"); out.send();
+        }
+        if (rows) kfree(rows);
+        return true;
+    }
     if(!strcmp(command,"bridge hardware loader-breadcrumb")){
         // LOADER.TXT / HALT.TXT from the loader volume (read-only arm). Text fields, JSON-quoted.
         static char buf[260];Reply r;r.text("{\"loader_breadcrumb\":1");
@@ -922,11 +1176,29 @@ bool DebugHardwareHandleCommand(const char* command,uint32_t length){
             r.text(",\"");r.text(keys[i]);r.text("\":");r.quoted(rc?"":buf);}
         r.text("}\n");r.send();return true;}
 #endif
+#if defined(BROOK_BRIDGE_V3) && !defined(BROOK_HOST_TEST)
+    constexpr char historyCommand[] = "bridge features history";
+    constexpr auto historyLength = sizeof(historyCommand) - 1;
+    if (!strncmp(command, historyCommand, historyLength) &&
+        (command[historyLength] == 0 || command[historyLength] == ' ')) {
+        uint64_t index = 0;
+        if (!DebugChannelReplyAuthenticated()) DebugChannelSend("{\"feature_error\":\"Authentication required\"}\n");
+        else if (!ParseFeatureHistoryIndex(command + historyLength, index))
+            DebugChannelSend("{\"feature_error\":\"Invalid history index\"}\n");
+        else FeatureHistoryReply(index);
+        return true;
+    }
+    if (!strcmp(command, "bridge features list")) {
+        if (DebugChannelReplyAuthenticated()) FeatureStatusReply();
+        else DebugChannelSend("{\"feature_error\":\"Authentication required\"}\n");
+        return true;
+    }
+#endif
     if(!strcmp(command,"bridge hardware caps")){
         char boot[33];DebugEpochCopy(boot);
         Reply r;r.text("{\"hardware_api\":1,\"boot_guard\":true,\"logs_api\":1,\"boot_id\":");r.quoted(boot);
 #if defined(BROOK_BRIDGE_V3)
-        r.text(",\"auth_version\":3,\"auth_suite\":1,\"auth_ready\":");
+        r.text(",\"auth_version\":3,\"auth_suite\":1,\"agent_status_api\":1,\"auth_ready\":");
         r.text(DebugBridgeV3Available()?"true":"false");
         r.text(",");r.field("operator_keys",DebugBridgeV3OperatorKeyCount());
         if(DebugChannelReplyAuthenticated()) {
@@ -938,6 +1210,7 @@ bool DebugHardwareHandleCommand(const char* command,uint32_t length){
             r.text(",\"kernel_sha256\":null,\"kernel_sha256_source\":\"unavailable_loader_elf_digest\"");
         }
 #endif
+        if (SessionLockEnabled()) r.text(",\"session_lock_api\":1");
         r.text(",\"backlight_api\":1,\"pci_inventory_api\":1,\"build_id\":");r.quoted(BuildGitHash());r.text(",\"build_date\":");r.quoted(BuildDate());
         HardwarePayloadId(r);
         r.text(",");r.field("logical_cpus",SmpGetCpuCount());
@@ -2168,6 +2441,24 @@ bool DebugHardwareHandleCommand(const char* command,uint32_t length){
         }
         r.text("]}\n");r.send();return true;
     }
+#if !defined(BROOK_HOST_TEST)
+    const bool lockStatus=!strcmp(command,"bridge hardware lock-status");
+    if (lockStatus || !strcmp(command,"bridge hardware unlock")) {
+        if (!DebugChannelReplyAuthenticated()) {
+            DebugChannelSend("{\"session_lock_error\":\"Authenticated operator required\"}\n");
+            return true;
+        }
+        const bool accepted=lockStatus || SessionLockOperatorUnlock();
+        Reply r;
+        r.text("{\"session_lock_api\":1,\"enabled\":");r.text(SessionLockEnabled()?"true":"false");
+        const auto view=SessionLockRead();
+        r.text(",\"locked\":");r.text(view.locked?"true":"false");
+        r.text(",\"password_check\":");r.number(uint32_t(view.result));
+        r.text(",");r.field("retry_ms",view.retryMs);
+        r.text(",\"accepted\":");r.text(accepted?"true":"false");
+        r.text("}\n");r.send();return true;
+    }
+#endif
     constexpr char backlightPrefix[]="bridge hardware backlight ";
     if(Prefix(command,backlightPrefix)){
         const char* p=command+sizeof(backlightPrefix)-1;bool ok=true;
@@ -2322,6 +2613,74 @@ bool DebugHardwareHandleCommand(const char* command,uint32_t length){
 #endif
         return true;
     }
+#ifndef BROOK_HOST_TEST
+    if (Prefix(command, AgentStatusPrefix)) {
+#if defined(BROOK_BRIDGE_V3)
+        if (!DebugChannelReplyAuthenticated()) {
+            DebugChannelSend("{\"agent_status_error\":\"Authenticated operator required\"}\n");
+            return true;
+        }
+        AgentStatusCommand request{};
+        AgentStatusView view{};
+        AgentMessages messages{};
+        if (!ParseAgentStatus(command + sizeof(AgentStatusPrefix) - 1, request)) {
+            DebugChannelSend("{\"agent_status_error\":\"Invalid operation or argument\"}\n");
+            return true;
+        }
+        uint32_t matched = 0;
+        const int error = request.op == AgentOp::Wait ? AgentStatusWait(request, &view, &matched) :
+                                                      AgentStatusApply(request, &view, &messages);
+        Reply reply;
+        reply.text("{\"agent_status_api\":1,\"id\":"); reply.quoted(request.id);
+        reply.text(",\"errno\":"); reply.number(uint64_t(-error));
+        if (!error) {
+            reply.text(",\"active\":"); reply.text(view.active ? "true" : "false");
+            reply.text(",\"visible\":"); reply.text(view.visible ? "true" : "false");
+            reply.text(",\"prompt_id\":"); reply.number(view.promptId);
+            reply.text(",\"result\":"); reply.quoted(AgentResultName(view.result));
+            reply.text(",\"desktop_locked\":"); reply.text(SessionLocked() ? "true" : "false");
+            reply.text(",\"input\":"); reply.quoted(SessionLocked() ? "locked" : view.paused ? "paused" :
+                                                       (view.manual || view.chat) ? "local" : view.active ? "agent" : "free");
+            reply.text(",\"pause_id\":"); reply.number(view.pauseId);
+            reply.text(",\"pause_acknowledged\":"); reply.text(view.acknowledged ? "true" : "false");
+            reply.text(",\"resume_requested\":"); reply.text(view.resumeRequested ? "true" : "false");
+            reply.text(",\"step_id\":"); reply.number(view.stepId);
+            reply.text(",\"latest_message\":"); reply.number(view.latestMessage);
+            reply.text(",\"event_cursor\":"); reply.number(view.eventCursor);
+            if (request.op == AgentOp::Wait) {
+                reply.text(",\"wait_result\":");
+                reply.quoted(matched ? "event" : view.active ? "timeout" : "inactive");
+                reply.text(",\"events\":[");
+                bool first = true;
+                for (unsigned i = 0; i < unsigned(AgentEvent::Count); ++i) if (matched & (1u << i)) {
+                    if (!first) reply.text(",");
+                    first = false;
+                    reply.quoted(AgentEventName(i));
+                }
+                reply.text("]");
+            }
+            if (request.op == AgentOp::Messages) {
+                reply.text(",\"oldest_message\":"); reply.number(messages.oldest);
+                reply.text(",\"messages\":[");
+                for (unsigned i = 0; i < messages.count; ++i) {
+                    const auto& message = messages.messages[i];
+                    if (i) reply.text(",");
+                    reply.text("{\"id\":"); reply.number(message.id);
+                    reply.text(",\"tick_ms\":"); reply.number(message.timeMs);
+                    reply.text(",\"from\":"); reply.quoted(message.local ? "local-seat" : "operator");
+                    reply.text(",\"text\":"); reply.quoted(message.text);
+                    reply.text("}");
+                }
+                reply.text("]");
+            }
+        }
+        reply.text("}\n"); reply.send();
+#else
+        DebugChannelSend("{\"agent_status_error\":\"Authenticated operator required\"}\n");
+#endif
+        return true;
+    }
+#endif
     constexpr char powerPrefix[]="bridge hardware power ";
     if(Prefix(command,powerPrefix)){
         const char* p=command+sizeof(powerPrefix)-1;char id[33]{},boot[33]{},verb[24]{};
@@ -2341,6 +2700,14 @@ bool DebugHardwareHandleCommand(const char* command,uint32_t length){
            strcmp(verb,"retry") && strcmp(verb,"force_power_off") && strcmp(verb,"force_restart")){
             DebugChannelSend("{\"power_error\":\"Unsupported power operation\"}\n");return true;
         }
+#if defined(BROOK_BRIDGE_V3) && !defined(BROOK_HOST_TEST)
+        if (DebugChannelReplyAuthenticated() && AgentStatusPaused() &&
+            (!strcmp(verb,"restart") || !strcmp(verb,"restart_boot") || !strcmp(verb,"restart_software") ||
+             !strcmp(verb,"restart_force") || !strcmp(verb,"force_restart") || !strcmp(verb,"commit"))) {
+            DebugChannelSend("{\"power_error\":\"Agent is paused by the local seat\"}\n");
+            return true;
+        }
+#endif
         char state[24]{};int error=0;
         if (pendingBoot || pendingSoftware) {
             ShutdownRestartPending(pendingBoot?RestartReason::BootUpdate:RestartReason::SoftwareUpdate);

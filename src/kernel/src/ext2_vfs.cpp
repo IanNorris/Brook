@@ -34,6 +34,7 @@
 #include "rtc.h"
 #ifndef BROOK_HOST_TEST
 #include "apic.h"
+#include "boot_features.h"
 #include "fw_cfg.h"
 #include "scheduler.h"
 #endif
@@ -3152,9 +3153,15 @@ static int Ext2VnodeChmod(Vnode* vn, uint16_t mode)
 static int Ext2SetInodeOwner(Ext2Mount* mnt, uint32_t ino, uint32_t uid, uint32_t gid)
 {
     Process* cur = ProcessCurrent();
-    if (cur && !ProcessCapable(cur,nullptr,CapChown)) return -1;
     Ext2Inode data;
     if (!Ext2ReadInode(mnt, ino, &data)) return -5;
+    if (cur && !ProcessCapable(cur, nullptr, CapChown)) {
+        const uint32_t owner = Ext2Uid(data);
+        const uint32_t group = Ext2Gid(data);
+        const auto access = ProcessFileAccess(cur, owner, gid, data.i_mode);
+        if (!access.owner || (uid != 0xffffffffu && uid != owner) ||
+            (gid != 0xffffffffu && gid != group && !access.group)) return -1;
+    }
     if (uid != 0xffffffffu) Ext2SetUid(data, uid);
     if (gid != 0xffffffffu) Ext2SetGid(data, gid);
     if ((data.i_mode & EXT2_S_IFMT) == EXT2_S_IFREG) {
@@ -5183,8 +5190,14 @@ void Ext2ConfigureAutoSync() {
         }
         return 0;
     };
-    const auto size=option_from("opt/ext2-writeback-mib","/etc/ext2-writeback-mib");
-    g_ext2WritebackMiB=Ext2ParseBounded(option,size,0,16,0);
+    const auto override = BootFeatureOverride("ext2-writeback-mib");
+    if (override.data) {
+        g_ext2WritebackMiB = Ext2ParseBounded(override.data, override.size, 0, 16, 0);
+        SerialPrintf("features: ext2-writeback-mib=%u\n", g_ext2WritebackMiB);
+    } else {
+        const auto size = option_from("opt/ext2-writeback-mib", "/etc/ext2-writeback-mib");
+        g_ext2WritebackMiB = Ext2ParseBounded(option, size, 0, 16, 0);
+    }
     const auto stream=FwCfgReadFile("opt/ext2-sequential-reads",option,sizeof(option));
     g_ext2SequentialReads=Ext2ParseBounded(option,stream,0,2,2);
     const auto age=option_from("opt/ext2-writeback-ms","/etc/ext2-writeback-ms");
@@ -5244,6 +5257,20 @@ static void Ext2WritebackWorker(void*) {
         KRwLockWriteUnlock(&g_ext2Lock);
     }
 }
+bool Ext2BootWritebackAdmitted() {
+    if (!g_ext2WritebackMiB) return true;
+    KRwLockReadLock(&g_ext2Lock);
+    bool admitted = g_ext2WritebackEnabled;
+    bool mounted = false;
+    for (const auto* mount : g_ext2Mounts) {
+        if (!mount) continue;
+        mounted = true;
+        if (mount->writeback.byteCapacity != g_ext2WritebackMiB * 1024 * 1024) admitted = false;
+    }
+    KRwLockReadUnlock(&g_ext2Lock);
+    return admitted && mounted;
+}
+
 void Ext2StartWriteback() {
     if(g_ext2WritebackStarted)return;
     auto* worker=KernelThreadCreate("ext2-writeback",Ext2WritebackWorker,nullptr,3);

@@ -8,6 +8,7 @@
 #include "process.h"
 #include "intel_bdw_file.h"
 #include "gpu_app.h"
+#include "drm_discovery.h"
 
 namespace brook {
 
@@ -18,10 +19,13 @@ extern const char g_drmDriDirTag[];
 // Linux dev_t for char 226:128 (gnu_dev: minor low 8 | major<<8).
 static constexpr uint64_t DRM_RENDER_RDEV = 0xE280;
 
-const char* DrmSysAttrContent(const char* path);
-bool DrmSysIsDir(const char* path);
-const char* IntelDrmSysAttrContent(const char* path);
-bool IntelDrmSysIsDir(const char* path);
+void DrmDiscoveryInitialize();
+bool DrmRenderEnabled(unsigned minor);
+const char* DrmRenderName(unsigned minor);
+unsigned DrmFirstRenderMinor();
+unsigned DrmRenderMinor(const char* path);
+const DrmDiscoveryNode* DrmDiscoveryActiveNode(unsigned minor);
+DrmSysEntry DrmDiscoveryLookup(const char* path);
 
 // Per-fd DRM render-node state (GL shim M1). Each open("/dev/dri/renderD128")
 // gets one. Holds the app's GpuApp (virgl) context id plus a per-fd GEM-handle

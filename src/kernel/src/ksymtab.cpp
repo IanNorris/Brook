@@ -87,6 +87,7 @@ EXPORT_SYMBOL(DebugUsbCommandSetHandler);
 EXPORT_SYMBOL(PmmAllocPage);
 EXPORT_SYMBOL(PmmAllocPages);
 EXPORT_SYMBOL(PmmAllocPagesAccounted);
+EXPORT_SYMBOL(PmmAllocPagesBelow);
 EXPORT_SYMBOL(PmmFreePage);
 
 // Virtual memory
@@ -255,6 +256,7 @@ EXPORT_SYMBOL(NetWakeMsiPollThread);
 // Audio
 EXPORT_SYMBOL(AudioRegister);
 EXPORT_SYMBOL(AudioOutputControlState);
+EXPORT_SYMBOL(AudioTrySetHardwareOutputControl);
 EXPORT_SYMBOL(AudioRegisterWithHdaStatus);
 EXPORT_SYMBOL(AudioMixerRequestDefaultStaging);
 EXPORT_SYMBOL(AudioClockNowNs);

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <stddef.h>
 #include <stdint.h>
 
 namespace brook {
@@ -26,6 +27,12 @@ uint64_t RtcNowLocal();
 // Broken-down local time from the same wall clock and timezone.
 struct CalendarClock;
 CalendarClock RtcReadTaskbarClock();
+
+// Configure the desktop zone before applications and the compositor start.
+void RtcConfigureBootTimezone();
+// Boot-time schedule of pairs of little-endian u64 UTC epoch and i32 offset.
+constexpr size_t RtcMaxTimezoneScheduleBytes = 1024 * 12;
+bool RtcInstallTimezoneSchedule(const uint8_t* data, size_t size);
 
 // Set timezone offset in seconds east of UTC (e.g. +3600 for UTC+1).
 void RtcSetTimezoneOffset(int32_t offsetSec);

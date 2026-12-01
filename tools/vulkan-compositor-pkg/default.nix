@@ -16,6 +16,7 @@ pkgs.stdenv.mkDerivation {
     cp ${../../scripts/workloads/intel_sdl_same_title_probe.c} intel_sdl_same_title_probe.c
     cp ${../../scripts/workloads/desktop_pair_pixel_probe.c} desktop_pair_pixel_probe.c
     cp ${../../src/shared/wm_window_state.h} wm_window_state.h
+    cp ${../../src/shared/brook_notification.h} brook_notification.h
     cp ${../../src/shared/brook_debug_frame.h} brook_debug_frame.h
     cp ${../../src/shared/brook_theme.h} brook_theme.h
     cp ${../../src/shared/brook_chrome_shadow.h} brook_chrome_shadow.h
@@ -72,6 +73,8 @@ pkgs.stdenv.mkDerivation {
     $CC -std=c11 -O2 -Wall -Wextra -Werror -c quad_pass.c -o quad_pass.o
     $CC -std=c11 -O2 -Wall -Wextra -Werror quad_plan_test.c -o brook-quad-plan-test
     ./brook-quad-plan-test
+    $CC -std=c11 -O2 -Wall -Wextra -Werror quad_upload_damage_test.c -o brook-quad-upload-damage-test
+    ./brook-quad-upload-damage-test
     $CC -std=c11 -O2 -Wall -Wextra -Werror desktop_track_test.c -o brook-desktop-track-test
     ./brook-desktop-track-test
     $CC -std=c11 -O2 -Wall -Wextra -Werror graphics_layers_test.c -o brook-graphics-layers-test

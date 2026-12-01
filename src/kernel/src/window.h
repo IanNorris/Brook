@@ -1,5 +1,6 @@
 #pragma once
 #include "wm_capture_protection.h"
+#include "source_write_gate.h"
 #include "../../shared/brook_caption_strip.h"
 #include "launcher_model.h"
 
@@ -31,6 +32,8 @@ uint32_t WmGetRequestedScale();
 uint32_t WmGetAppliedScale();
 uint32_t WmCursorSize();
 void WmSetCursorSize(uint32_t size);
+bool WmCursorLocator();
+void WmSetCursorLocator(bool enabled);
 bool WmSetScale(uint32_t percent);
 // Called by the compositor after old-frame input and before new-frame drawing.
 bool WmApplyScalePending();
@@ -74,6 +77,17 @@ bool WmAcquireDesktopLayers(WmDesktopLayers* out);
 // releases the independent clone with WmReleaseDesktopLayers.
 bool WmRetainDesktopLayers(const WmDesktopLayers& source,WmDesktopLayers* out);
 bool WmDesktopLayersCurrent(const WmDesktopLayers& layers);
+// Reader side of the VFB rewrite gate for a retained snapshot. Enter fails while any of its
+// windows is being rewritten (nothing is entered then). Leave returns false when a rewrite
+// began on any of them in between: the copied pixels must not be used.
+struct WmCaptureReaders { uint64_t seen[WM_MAX_WINDOWS]; uint32_t count; };
+// The same gate for one window, for the kernel compositor's own VFB blit. Enter fails while
+// the owner is rewriting the VFB; Leave returns false when a rewrite began in between.
+struct Window;
+bool WmSourceReadEnter(Window* window,uint64_t* seen);
+bool WmSourceReadLeave(Window* window,uint64_t seen);
+bool WmCaptureReadersEnter(const WmDesktopLayers& layers,WmCaptureReaders* readers);
+bool WmCaptureReadersLeave(const WmDesktopLayers& layers,const WmCaptureReaders& readers);
 bool WmGpuSourceProviderMatches(uint32_t window,uint64_t incarnation,uint32_t pid,uint64_t providerIncarnation);
 // Capture may tolerate changing decoration text/focus while retaining the
 // same backing publication and geometry.
@@ -152,6 +166,13 @@ uint32_t WmDesktopSurfaceRecords(BrookDesktopSurface* out,uint32_t max);
 using WmRect = DesktopRect;
 // Even nonzero values identify a stable badge style; odd means an update is in progress.
 uint64_t WmBackdropStyleVersion();
+struct AgentStatusView;
+enum class AgentButton;
+bool WmAgentStatusRect(const AgentStatusView&, uint32_t sw, uint32_t sh,
+                       int32_t* x, int32_t* y, uint32_t* w, uint32_t* h);
+AgentButton WmAgentStatusButton(const AgentStatusView&, uint32_t sw, uint32_t sh, int32_t x, int32_t y);
+void WmDrawAgentStatus(const AgentStatusView&, uint32_t* pixels, uint32_t stride,
+                       uint32_t sw, uint32_t sh, int32_t mx, int32_t my);
 bool WmRestartPromptRect(uint32_t sw,uint32_t sh,int32_t* x,int32_t* y,uint32_t* w,uint32_t* h);
 bool WmRestartPromptPress(int32_t x,int32_t y,uint32_t sw,uint32_t sh);
 bool WmRestartPendingPress(int32_t x,int32_t y,uint32_t sw,uint32_t sh);
@@ -247,6 +268,7 @@ struct Window
     uint64_t publicationGeneration,publishedGeneration;
     uint64_t sourceCommitGeneration,sourceCommit,sourceWriteEpoch;
     bool sourceWriteActive;
+    SourceWriteGate sourceGate;   // capture/rewrite exclusion on the shared VFB (source_write_gate.h)
 
     // Per-window input ring (Phase B).  When the WM routes an event
     // to this window (mouse over client area, or keyboard while focused),
@@ -563,7 +585,9 @@ DesktopStatsPanel WmDetailedStatsSelected();
 bool WmDiskFlyoutSelected();
 bool WmStatsFlyoutScroll(int32_t mx, int32_t my, int delta120, uint32_t width, uint32_t height);
 bool WmDiskFlyoutScroll(int32_t mx, int32_t my, int delta120, uint32_t width, uint32_t height);
+bool WmBuildFlyoutScroll(int32_t mx, int32_t my, int delta120, uint32_t width, uint32_t height);
 bool WmTrayFlyoutVisible();
+bool WmBuildFeatureKey(const InputEvent& event);
 bool WmTrayFlyoutPress(int32_t mx, int32_t my, uint32_t width, uint32_t height);
 void WmTrayFlyoutClose();
 bool WmTrayFlyoutRect(uint32_t width, uint32_t height, int32_t*, int32_t*, uint32_t*, uint32_t*);
@@ -579,6 +603,9 @@ bool WmVolumeDragActive();
 void WmVolumeDrag(int32_t mx, bool held, uint32_t screenW, uint32_t screenH);
 bool WmVolumeScroll(int32_t mx, int32_t my, int delta, uint32_t screenW, uint32_t screenH);
 bool WmVolumeToggleMuteAt(int32_t mx, int32_t my, uint32_t screenW, uint32_t screenH);
+// Volume keys: +1 up / -1 down one 5% step (up unmutes), 0 toggles mute;
+// briefly shows the volume popup as an OSD. Compositor thread only.
+void WmVolumeKey(int direction);
 void WmLauncherClose();
 // Floating volume/network tooltip above the taskbar for pointer (mx,my);
 // false when none is shown. Occupies the launcher/popup overlay slot.
@@ -684,7 +711,9 @@ void WmDestroyWindowById(Process* proc, uint32_t wmId);
 void WmSignalDirtyById(Process* proc, uint32_t wmId);
 int64_t WmPublishSourceCommit(Process* proc,uint32_t wmId,uint64_t incarnation,uint64_t commit);
 int64_t WmQuerySourceCommit(uint32_t wmId,uint64_t incarnation,uint64_t generation,uint64_t* commit);
-int64_t WmBeginSourceWrite(Process* proc,uint32_t wmId,uint64_t incarnation);
+// force: enter even while a capture is reading (that capture then fails and is retried).
+// current: the caller's window whatever its incarnation (incarnation must be 0).
+int64_t WmBeginSourceWrite(Process* proc,uint32_t wmId,uint64_t incarnation,bool force=false,bool current=false);
 // Reserve an incarnation/generation identity for publication after GPU completion.
 struct WmCaptureToken {
     uint32_t wmId,w,h;
@@ -781,6 +810,7 @@ bool WmInputPushRelative(Window* window,const InputEvent& event);
 
 // Drain up to `max` events from the window's queue into `out`.  Returns
 // number of events actually written.  Non-blocking.
+void WmDiscardLockedInput();
 uint32_t WmInputPop(Window* win, Window::WmInputEvent* out, uint32_t max);
 int WmInputPopOwned(Process* proc, uint32_t wmId, uint64_t incarnation,
                     Window::WmInputEvent* out, uint32_t max);
@@ -825,6 +855,7 @@ struct LauncherItem {
     char catalogId[33], specification[33];
     char title[48];
     char appId[128];       // desktop basename without .desktop (optional manifest field)
+    char startupClass[128], iconName[128]; // optional cosmetic window identities
     char executable[64];  // executable basename for native/older manifest matching
     char scriptPath[128];  // e.g. "/boot/SHORTCUTS/QUAKE.RC" or exec command
     char description[64];  // shortcut "# desc:" (launcher row subtitle); may be empty
@@ -884,7 +915,12 @@ void WmLauncherToggle();
 
 // Is the launcher popup currently visible?
 struct WmShellTrayGeometry;
+struct WmShellSurface;
 void WmGetShellTrayGeometry(uint32_t sw, uint32_t sh, int32_t x, int32_t y, WmShellTrayGeometry&);
+bool WmNotificationSurface(uint32_t sw, uint32_t sh, WmShellSurface& surface);
+void WmNotificationVisible(bool visible);
+uint64_t WmNotificationKey();
+bool WmNotificationPointer(int32_t x, int32_t y, uint32_t sw, uint32_t sh, bool pressed, int button, int scroll);
 bool WmShellTrayPointer(uint32_t sw, uint32_t sh, int32_t x, int32_t y,
                        bool pressed, int button, int scroll);
 // The window menu (title bar right-click, xdg show_window_menu). x/y: the

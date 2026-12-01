@@ -42,6 +42,7 @@ struct PidGroupIdentity {
 };
 PidGroupIdentity ProcessPidGroupIdentity(const Process* process);
 int ProcessPidUnshare(Process* process);
+int ProcessPidSetNamespaceForChildren(Process* task, const PidNamespace* target);
 bool ProcessPidIsNamespaceInit(const Process* process);
 bool PidNamespaceStopBirths(const PidNamespace* view);
 bool PidNamespaceDraining(const PidNamespace* view);

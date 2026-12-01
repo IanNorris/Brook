@@ -15,6 +15,8 @@
 #include <limits.h>
 #include <signal.h>
 #include <strings.h>
+#include <time.h>
+#include "input_preferences.h"
 #include "xwm-wire.h"
 
 struct window {
@@ -34,6 +36,7 @@ struct xwm {
     xcb_atom_t serial,protocols,delete_window,take_focus,hints,transient,motif;
     xcb_atom_t utf8,name,supporting,supported,active,wm_state;
     xcb_atom_t time_property,net_state,max_h,max_v,fullscreen,moveresize,change_state,net_pid;
+    xcb_atom_t allowed_actions,actions[8];unsigned action_count;
     xcb_timestamp_t timestamp;
     uint32_t time_counter;
     struct bxwm_message pending_focus;
@@ -42,12 +45,17 @@ struct xwm {
      * original wire use; 2 adds fullscreen requests and BXWM_SCALED windows,
      * which an older waylandd would reject as malformed. */
     int protocol;
+    int app_ids;
     int client_pids; /* BROOK_XWM_CLIENT_PID=1: waylandd accepts BXWM_CLIENT_PID */
     /* BROOK_XWM_TRACE=1 (waylandd sets it for /etc/xwayland-input-trace):
      * log where X routes each button and key press. xi_opcode is XInput's
      * major opcode once raw events are selected on the root. */
     int trace;uint8_t xi_opcode;
     uint32_t scale,client_mask;
+    uint32_t cursor_size,settings_serial;
+    uint64_t cursor_next_ms;
+    int cursor_live;
+    xcb_screen_t *screen;
     const char *scaled_apps;
     uint32_t scaled_clients[64];
     unsigned scaled_client_count;
@@ -87,6 +95,9 @@ static int emit(struct xwm *wm,const struct bxwm_message *message) {
 }
 static int publish(struct xwm *wm,struct window *w) {
     if (!memcmp(&w->state,&w->last,sizeof(w->state))) return 1;
+    // No geometry yet (track() before a successful refresh, e.g. an unmap first): the compositor
+    // has nothing to place, and a 0x0 window message is invalid on the wire.
+    if (w->state.type==BXWM_WINDOW && (!w->state.width || !w->state.height)) return 1;
     if (!emit(wm,&w->state)) return 0;
     w->last=w->state;return 1;
 }
@@ -143,6 +154,30 @@ static void decide_scale(struct xwm *wm,struct window *w) {
             (other->state.flags&(BXWM_MAPPED|BXWM_OVERRIDE|BXWM_SCALED))==(BXWM_MAPPED|BXWM_SCALED) &&
             (!best || other->activity>best->activity)) best=other;
     w->inferred_parent=best?best->state.window:XCB_WINDOW_NONE;
+}
+/* ICCCM WM_CLASS is two terminated strings, instance followed by class.
+ * Use the class when present and report removal as an empty identity. */
+static int publish_app_id(struct xwm *wm,struct window *w) {
+    if (!wm->app_ids || (w->state.flags&(BXWM_MAPPED|BXWM_OVERRIDE))!=BXWM_MAPPED) return 1;
+    struct bxwm_message message=w->state;
+    message.type=BXWM_APP_ID;
+    memset(message.title,0,sizeof(message.title));
+    xcb_get_property_reply_t *reply=property(wm,w->state.window,XCB_ATOM_WM_CLASS,64);
+    if (reply && reply->type==XCB_ATOM_STRING && reply->format==8 && !reply->bytes_after) {
+        const char *value=xcb_get_property_value(reply);
+        const size_t size=xcb_get_property_value_length(reply);
+        const char *instance_end=memchr(value,0,size);
+        if (instance_end && (size_t)(instance_end+1-value)<size) {
+            const char *klass=instance_end+1;
+            const char *end=memchr(klass,0,size-(size_t)(klass-value));
+            if (end) {
+                const size_t length=*klass ? (size_t)(end-klass) : (size_t)(instance_end-value);
+                if (length<sizeof(message.title)) memcpy(message.title,*klass?klass:value,length);
+            }
+        }
+    }
+    free(reply);
+    return emit(wm,&message);
 }
 /* The X client's process: X-Resource reports the server's own peer
  * credentials; _NET_WM_PID is the client's claim, used only as a fallback.
@@ -224,6 +259,7 @@ static int refresh(struct xwm *wm,struct window *w) {
     if (newly_mapped)
         fprintf(stderr,"[brook-xwm] map 0x%x %ux%u%+d%+d flags=0x%x parent=0x%x \"%.40s\"\n",w->state.window,
                 w->state.width,w->state.height,w->state.x,w->state.y,w->state.flags,w->state.parent,w->state.title);
+    if (newly_mapped && !publish_app_id(wm,w)) return 0;
     if (newly_mapped && wm->client_pids && !(w->state.flags&BXWM_OVERRIDE)) {
         uint32_t pid=client_pid(wm,w->state.window);
         if (pid) {
@@ -252,6 +288,7 @@ static struct window *track(struct xwm *wm,xcb_window_t id) {
         }
     }
     uint32_t mask=XCB_EVENT_MASK_PROPERTY_CHANGE|XCB_EVENT_MASK_STRUCTURE_NOTIFY;
+    if (wm->trace) mask|=XCB_EVENT_MASK_FOCUS_CHANGE;
     xcb_change_window_attributes(wm->xcb,id,XCB_CW_EVENT_MASK,&mask);
     return w;
 }
@@ -293,6 +330,49 @@ static int initial_fullscreen(struct xwm *wm,xcb_window_t window) {
     }
     free(reply);return found;
 }
+/* ICCCM 4.1.2.3 WM_NORMAL_HINTS: flags, x, y, width, height, min_width,
+ * min_height, max_width, max_height, ... PMinSize (16) gives the minimum,
+ * else PBaseSize (8) stands in for it; PMaxSize (32) the maximum. A max
+ * smaller than the min, or zero, is ignored rather than pinning the window. */
+struct size_limits { uint32_t min_w,min_h,max_w,max_h; };
+static struct size_limits size_limits(struct xwm *wm,xcb_window_t window) {
+    struct size_limits l={0,0,0,0};
+    xcb_get_property_reply_t *reply=property(wm,window,XCB_ATOM_WM_NORMAL_HINTS,18);
+    if (reply && reply->format==32 && xcb_get_property_value_length(reply)>=9*4) {
+        const uint32_t *v=xcb_get_property_value(reply);
+        const int32_t *s=(const int32_t *)v;
+        if ((v[0]&16) && s[5]>0 && s[6]>0) { l.min_w=(uint32_t)s[5];l.min_h=(uint32_t)s[6]; }
+        else if ((v[0]&8) && xcb_get_property_value_length(reply)>=17*4 && s[15]>0 && s[16]>0) {
+            l.min_w=(uint32_t)s[15];l.min_h=(uint32_t)s[16];
+        }
+        if ((v[0]&32) && s[7]>0 && s[8]>0) { l.max_w=(uint32_t)s[7];l.max_h=(uint32_t)s[8]; }
+        if (l.max_w && l.max_w<l.min_w) l.max_w=0;
+        if (l.max_h && l.max_h<l.min_h) l.max_h=0;
+    }
+    free(reply);return l;
+}
+/* Fit a native size (an interactive resize ends here) to the client's
+ * limits. The edge that did not move stays put: a resize from the left or
+ * top that ran below the minimum grows back towards the moved edge. The
+ * published geometry then carries this configure's serial, so waylandd
+ * resizes the native window to match. Maximized and fullscreen sizes are
+ * the output's, not a resize, and are left alone. */
+static void fit_size_limits(struct xwm *wm,const struct window *w,unsigned flags,uint32_t values[4]) {
+    if (flags&(BXWM_MAXIMIZED|BXWM_FULLSCREEN|BXWM_MINIMIZED)) return;
+    const struct size_limits l=size_limits(wm,w->state.window);
+    int32_t x=(int32_t)values[0],y=(int32_t)values[1];uint32_t width=values[2],height=values[3];
+    uint32_t fit_w=width,fit_h=height;
+    if (l.min_w && fit_w<l.min_w) fit_w=l.min_w;
+    if (l.max_w && fit_w>l.max_w) fit_w=l.max_w;
+    if (l.min_h && fit_h<l.min_h) fit_h=l.min_h;
+    if (l.max_h && fit_h>l.max_h) fit_h=l.max_h;
+    if (fit_w==width && fit_h==height) return;
+    const int64_t old_right=(int64_t)w->state.x+w->state.width,old_bottom=(int64_t)w->state.y+w->state.height;
+    if (x!=w->state.x && (int64_t)x+width==old_right) x=(int32_t)(old_right-(int64_t)fit_w);
+    if (y!=w->state.y && (int64_t)y+height==old_bottom) y=(int32_t)(old_bottom-(int64_t)fit_h);
+    if (x<-32768 || x>32767 || y<-32768 || y>32767) return;
+    values[0]=(uint32_t)x;values[1]=(uint32_t)y;values[2]=fit_w;values[3]=fit_h;
+}
 static int command(struct xwm *wm,const struct bxwm_message *message) {
     if (!bxwm_valid(message,wm->generation,0)) return 0;
     struct window *w=find(wm,message->window);
@@ -312,6 +392,7 @@ static int command(struct xwm *wm,const struct bxwm_message *message) {
             xcb_change_property(wm->xcb,XCB_PROP_MODE_REPLACE,message->window,wm->wm_state,wm->wm_state,32,2,state);
         }
         uint32_t values[]={(uint32_t)message->x,(uint32_t)message->y,message->width,message->height};
+        fit_size_limits(wm,w,message->flags,values);
         xcb_configure_window(wm->xcb,message->window,XCB_CONFIG_WINDOW_X|XCB_CONFIG_WINDOW_Y|
             XCB_CONFIG_WINDOW_WIDTH|XCB_CONFIG_WINDOW_HEIGHT,values);
         // ICCCM 4.1.5/4.2.3: tell the client its root-relative client-area
@@ -320,8 +401,8 @@ static int command(struct xwm *wm,const struct bxwm_message *message) {
         // windows are never reparented here, so this matches the real one.
         xcb_configure_notify_event_t notify={.response_type=XCB_CONFIGURE_NOTIFY,
             .event=message->window,.window=message->window,.above_sibling=XCB_WINDOW_NONE,
-            .x=(int16_t)message->x,.y=(int16_t)message->y,.width=(uint16_t)message->width,
-            .height=(uint16_t)message->height,.border_width=0,.override_redirect=0};
+            .x=(int16_t)values[0],.y=(int16_t)values[1],.width=(uint16_t)values[2],
+            .height=(uint16_t)values[3],.border_width=0,.override_redirect=0};
         xcb_send_event(wm->xcb,0,message->window,XCB_EVENT_MASK_STRUCTURE_NOTIFY,(const char *)&notify);
         break;
     }
@@ -363,7 +444,7 @@ static int command(struct xwm *wm,const struct bxwm_message *message) {
     }
     return xcb_flush(wm->xcb)>0;
 }
-/* Input tracing: XI2 raw button/key presses reach the root whatever window
+/* Input tracing: XI2 raw button/key edges reach the root whatever window
  * X delivers them to. For each, log X's pointer position, the top-level
  * under it (X's own pick) and the X input focus. */
 static void trace_select(struct xwm *wm) {
@@ -371,7 +452,8 @@ static void trace_select(struct xwm *wm) {
     if (!xi || !xi->present) { fprintf(stderr,"[brook-xwm] trace: no XInput\n");return; }
     free(xcb_input_xi_query_version_reply(wm->xcb,xcb_input_xi_query_version(wm->xcb,2,2),NULL));
     struct { xcb_input_event_mask_t head;uint32_t mask; } mask={{XCB_INPUT_DEVICE_ALL_MASTER,1},
-        XCB_INPUT_XI_EVENT_MASK_RAW_KEY_PRESS|XCB_INPUT_XI_EVENT_MASK_RAW_BUTTON_PRESS};
+        XCB_INPUT_XI_EVENT_MASK_RAW_KEY_PRESS|XCB_INPUT_XI_EVENT_MASK_RAW_KEY_RELEASE|
+        XCB_INPUT_XI_EVENT_MASK_RAW_BUTTON_PRESS|XCB_INPUT_XI_EVENT_MASK_RAW_BUTTON_RELEASE};
     xcb_input_xi_select_events(wm->xcb,wm->root,1,&mask.head);
     wm->xi_opcode=xi->major_opcode;
     xcb_get_geometry_reply_t *root=xcb_get_geometry_reply(wm->xcb,xcb_get_geometry(wm->xcb,wm->root),NULL);
@@ -380,14 +462,22 @@ static void trace_select(struct xwm *wm) {
 }
 static void trace_event(struct xwm *wm,xcb_generic_event_t *generic) {
     const xcb_ge_generic_event_t *ge=(const void *)generic;
-    if (ge->extension!=wm->xi_opcode ||
-        (ge->event_type!=XCB_INPUT_RAW_BUTTON_PRESS && ge->event_type!=XCB_INPUT_RAW_KEY_PRESS)) return;
+    if (ge->extension!=wm->xi_opcode) return;
+    const char *kind;
+    const char *edge;
+    switch (ge->event_type) {
+    case XCB_INPUT_RAW_BUTTON_PRESS: kind="button";edge="down";break;
+    case XCB_INPUT_RAW_BUTTON_RELEASE: kind="button";edge="up";break;
+    case XCB_INPUT_RAW_KEY_PRESS: kind="key";edge="down";break;
+    case XCB_INPUT_RAW_KEY_RELEASE: kind="key";edge="up";break;
+    default:return;
+    }
     const xcb_input_raw_button_press_event_t *raw=(const void *)generic;
     xcb_query_pointer_reply_t *pointer=xcb_query_pointer_reply(wm->xcb,xcb_query_pointer(wm->xcb,wm->root),NULL);
     xcb_get_input_focus_reply_t *focus=xcb_get_input_focus_reply(wm->xcb,xcb_get_input_focus(wm->xcb),NULL);
     struct window *under=pointer?find(wm,pointer->child):NULL;
-    fprintf(stderr,"[brook-xwm] trace %s %u root=%d,%d under=0x%x \"%.32s\" focus=0x%x\n",
-        ge->event_type==XCB_INPUT_RAW_BUTTON_PRESS?"button":"key",raw->detail,
+    fprintf(stderr,"[brook-xwm] trace %s %s %u time=%u device=%u source=%u root=%d,%d under=0x%x \"%.32s\" focus=0x%x\n",
+        kind,edge,raw->detail,raw->time,raw->deviceid,raw->sourceid,
         pointer?pointer->root_x:-1,pointer?pointer->root_y:-1,pointer?pointer->child:0,
         under?under->state.title:"",focus?focus->focus:0);
     free(pointer);free(focus);
@@ -397,6 +487,15 @@ static int event(struct xwm *wm,xcb_generic_event_t *generic) {
     if (type==XCB_GE_GENERIC) { if (wm->trace) trace_event(wm,generic);return 1; }
     struct window *w=NULL;
     switch (type) {
+    case XCB_FOCUS_IN:
+    case XCB_FOCUS_OUT: {
+        if (wm->trace) {
+            const xcb_focus_in_event_t *e=(const void *)generic;
+            fprintf(stderr,"[brook-xwm] trace Focus%s window=0x%x mode=%u detail=%u\n",
+                type==XCB_FOCUS_IN?"In":"Out",e->event,e->mode,e->detail);
+        }
+        return 1;
+    }
     case XCB_CREATE_NOTIFY: {
         xcb_create_notify_event_t *e=(void *)generic;
         if (e->parent==wm->root) w=track(wm,e->window);
@@ -407,6 +506,10 @@ static int event(struct xwm *wm,xcb_generic_event_t *generic) {
         if (w) {
             uint32_t state[]={1,XCB_WINDOW_NONE};
             xcb_change_property(wm->xcb,XCB_PROP_MODE_REPLACE,e->window,wm->wm_state,wm->wm_state,32,2,state);
+            // EWMH _NET_WM_ALLOWED_ACTIONS: every native window operation.
+            if (wm->allowed_actions && wm->action_count)
+                xcb_change_property(wm->xcb,XCB_PROP_MODE_REPLACE,e->window,wm->allowed_actions,XCB_ATOM_ATOM,32,
+                    wm->action_count,wm->actions);
         }
         // InputOnly windows do not get native presentation, but still need
         // their ordinary X11 map request honored (grabs/focus/event routing).
@@ -471,14 +574,17 @@ static int event(struct xwm *wm,xcb_generic_event_t *generic) {
             if (focus.identity && w && w->state.identity==focus.identity && (w->state.flags&BXWM_MAPPED)) {
                 if (w->state.flags&BXWM_INPUT)
                     xcb_set_input_focus(wm->xcb,XCB_INPUT_FOCUS_PARENT,focus.window,e->time);
-                if (has_protocol(wm,focus.window,wm->take_focus)) protocol_message(wm,focus.window,wm->take_focus,e->time);
-                if (wm->trace) fprintf(stderr,"[brook-xwm] trace focus 0x%x input=%d\n",focus.window,(w->state.flags&BXWM_INPUT)!=0);
+                const int take_focus=has_protocol(wm,focus.window,wm->take_focus);
+                if (take_focus) protocol_message(wm,focus.window,wm->take_focus,e->time);
+                if (wm->trace) fprintf(stderr,"[brook-xwm] trace focus 0x%x input=%d take_focus=%d time=%u\n",
+                    focus.window,(w->state.flags&BXWM_INPUT)!=0,take_focus,e->time);
                 xcb_change_property(wm->xcb,XCB_PROP_MODE_REPLACE,wm->root,wm->active,XCB_ATOM_WINDOW,32,1,&focus.window);
                 xcb_flush(wm->xcb);
             }
             return 1;
         }
         w=find(wm,e->window);
+        if (w && e->atom==XCB_ATOM_WM_CLASS && !publish_app_id(wm,w)) return 0;
         if (w && e->atom==wm->transient) w->state.parent_identity=0;
         break;
     }
@@ -494,6 +600,11 @@ static int event(struct xwm *wm,xcb_generic_event_t *generic) {
     case XCB_CLIENT_MESSAGE: {
         xcb_client_message_event_t *e=(void *)generic;
         if (e->format!=32) return 1;
+        if (e->type==wm->active) {
+            if (wm->trace)
+                fprintf(stderr,"[brook-xwm] trace _NET_ACTIVE_WINDOW request window=0x%x source=%u time=%u current=0x%x handled=0\n",
+                    e->window,e->data.data32[0],e->data.data32[1],e->data.data32[2]);
+        }
 #ifndef BROOK_XWM_TEST_SYNTHETIC_SERIAL
         // Xwayland delivers association events directly. XSendEvent sets the
         // high bit; ordinary X clients must not impersonate that association.
@@ -506,9 +617,21 @@ static int event(struct xwm *wm,xcb_generic_event_t *generic) {
             w->state.serial=serial;w->serial_high_water=serial;
         } else if (w && !(w->state.flags&BXWM_OVERRIDE) && (w->state.flags&BXWM_MAPPED)) {
             struct bxwm_message request=w->state;
-            if (e->type==wm->moveresize && e->data.data32[3]==1 && e->data.data32[2]<=8) {
-                request.type=e->data.data32[2]==8?BXWM_BEGIN_MOVE:BXWM_BEGIN_RESIZE;
-                request.x=(int32_t)e->data.data32[2];
+            if (e->type==wm->moveresize) {
+                // EWMH: data.l[3] is the button driving the drag, 0 when the
+                // client does not say. Chromium and Electron always send 0
+                // for mouse drags (1 only for touch), GTK and Steam send 1.
+                // The native drag follows the primary button until release;
+                // other buttons, the keyboard variants (9, 10) and cancel
+                // (11) have no native counterpart and are ignored: a drag
+                // the native side began still ends on button release.
+                const uint32_t direction=e->data.data32[2],button=e->data.data32[3];
+                if (wm->trace || direction>8 || button>1)
+                    fprintf(stderr,"[brook-xwm] moveresize 0x%x direction=%u button=%u%s\n",w->state.window,
+                            direction,button,direction>8 || button>1?" ignored":"");
+                if (direction>8 || button>1) return 1;
+                request.type=direction==8?BXWM_BEGIN_MOVE:BXWM_BEGIN_RESIZE;
+                request.x=(int32_t)direction;
             } else if (e->type==wm->change_state && e->data.data32[0]==3) request.type=BXWM_MINIMIZE;
             else if (wm->protocol>=2 && e->type==wm->net_state && e->data.data32[0]<=2 &&
                 (e->data.data32[1]==wm->fullscreen || e->data.data32[2]==wm->fullscreen)) {
@@ -540,42 +663,60 @@ static int event(struct xwm *wm,xcb_generic_event_t *generic) {
  * the toolkit, Chromium) and Xcursor.size live in RESOURCE_MANAGER; GTK reads
  * Gdk/WindowScalingFactor and the unscaled font DPI from XSETTINGS. An
  * existing Xft.dpi (an earlier xrdb -merge) is left alone. */
-static void xsettings_int(uint8_t *buffer,size_t *used,const char *name,int32_t value) {
+static void xsettings_int(uint8_t *buffer,size_t *used,const char *name,int32_t value,uint32_t serial) {
     const uint16_t length=(uint16_t)strlen(name);
     buffer[*used]=0;buffer[*used+1]=0;memcpy(buffer+*used+2,&length,2);*used+=4;
     memcpy(buffer+*used,name,length);*used+=(length+3u)&~3u;
-    const uint32_t serial=0;memcpy(buffer+*used,&serial,4);memcpy(buffer+*used+4,&value,4);*used+=8;
+    memcpy(buffer+*used,&serial,4);memcpy(buffer+*used+4,&value,4);*used+=8;
 }
 static int publish_scale_hints(struct xwm *wm) {
-    const uint32_t dpi=96*wm->scale,cursor=24*wm->scale;
+    const uint32_t dpi=96*wm->scale,cursor=wm->cursor_size*wm->scale;
     xcb_atom_t resources=atom(wm,"RESOURCE_MANAGER");
     if (!resources) return 0;
     xcb_get_property_reply_t *old=property(wm,wm->root,resources,16384);
-    const char *text=old && old->format==8?xcb_get_property_value(old):"";
-    size_t length=old && old->format==8?(size_t)xcb_get_property_value_length(old):0;
-    if (!memmem(text,length,"Xft.dpi:",8)) {
+    if (!old) return 0;
+    if (!old->bytes_after && (!old->format || old->format==8)) {
+        const char *text=xcb_get_property_value(old);
+        const size_t length=(size_t)xcb_get_property_value_length(old);
         char *merged=malloc(length+96);
         if (!merged) { free(old);return 0; }
-        memcpy(merged,text,length);
-        if (length && merged[length-1]!='\n') merged[length++]='\n';
-        length+=(size_t)snprintf(merged+length,96,"Xft.dpi:\t%u\nXcursor.size:\t%u\n",dpi,cursor);
-        xcb_change_property(wm->xcb,XCB_PROP_MODE_REPLACE,wm->root,resources,XCB_ATOM_STRING,8,(uint32_t)length,merged);
+        size_t used=0;
+        for (size_t at=0;at<length;) {
+            const char *line=text+at;
+            const char *end=memchr(line,'\n',length-at);
+            const size_t bytes=end?(size_t)(end+1-line):length-at;
+            if (bytes<13 || memcmp(line,"Xcursor.size:",13)) {
+                memcpy(merged+used,line,bytes);used+=bytes;
+            }
+            at+=bytes;
+        }
+        if (used && merged[used-1]!='\n') merged[used++]='\n';
+        if (wm->scale>1 && !memmem(merged,used,"Xft.dpi:",8))
+            used+=(size_t)snprintf(merged+used,96,"Xft.dpi:\t%u\n",dpi);
+        used+=(size_t)snprintf(merged+used,48,"Xcursor.size:\t%u\n",cursor);
+        xcb_change_property(wm->xcb,XCB_PROP_MODE_REPLACE,wm->root,resources,XCB_ATOM_STRING,8,(uint32_t)used,merged);
         free(merged);
     }
     free(old);
-    uint8_t settings[256]={0};size_t used=12;uint32_t count=4,serial=1;
-    memcpy(settings+4,&serial,4);memcpy(settings+8,&count,4); // byte 0: LSBFirst
-    xsettings_int(settings,&used,"Xft/DPI",(int32_t)(dpi*1024));
-    xsettings_int(settings,&used,"Gdk/WindowScalingFactor",(int32_t)wm->scale);
-    xsettings_int(settings,&used,"Gdk/UnscaledDPI",96*1024);
-    xsettings_int(settings,&used,"Gtk/CursorThemeSize",(int32_t)cursor);
+
     xcb_atom_t selection=atom(wm,"_XSETTINGS_S0"),data=atom(wm,"_XSETTINGS_SETTINGS"),manager=atom(wm,"MANAGER");
     if (!selection || !data || !manager) return 0;
     xcb_get_selection_owner_reply_t *owner=xcb_get_selection_owner_reply(wm->xcb,
         xcb_get_selection_owner(wm->xcb,selection),NULL);
-    const int taken=owner && owner->owner!=XCB_WINDOW_NONE;free(owner);
-    if (taken) return 1; // Another settings daemon already answers clients.
+    if (!owner) return 0;
+    const xcb_window_t current=owner->owner;
+    free(owner);
+    if (current!=XCB_WINDOW_NONE && current!=wm->support) return 1;
+
+    uint8_t settings[256]={0};size_t used=12;
+    const uint32_t count=4,serial=++wm->settings_serial;
+    memcpy(settings+4,&serial,4);memcpy(settings+8,&count,4); // byte 0: LSBFirst
+    xsettings_int(settings,&used,"Xft/DPI",(int32_t)(dpi*1024),1);
+    xsettings_int(settings,&used,"Gdk/WindowScalingFactor",(int32_t)wm->scale,1);
+    xsettings_int(settings,&used,"Gdk/UnscaledDPI",96*1024,1);
+    xsettings_int(settings,&used,"Gtk/CursorThemeSize",(int32_t)cursor,serial);
     xcb_change_property(wm->xcb,XCB_PROP_MODE_REPLACE,wm->support,data,data,8,(uint32_t)used,settings);
+    if (current!=XCB_WINDOW_NONE) return 1;
     xcb_set_selection_owner(wm->xcb,wm->support,selection,XCB_CURRENT_TIME);
     xcb_client_message_event_t announce={.response_type=XCB_CLIENT_MESSAGE,.format=32,
         .window=wm->root,.type=manager};
@@ -601,11 +742,37 @@ static void set_root_cursor(struct xwm *wm,xcb_screen_t *screen) {
     }
     xcb_cursor_context_free(context);
 }
+static uint32_t read_cursor_preference(void) {
+#ifdef BROOK_XWM_TEST_CURSOR_SOURCE
+    const char *source=getenv("BROOK_XWM_CURSOR_FD");
+    if (source) {
+        uint32_t value;
+        return pread(atoi(source),&value,sizeof(value),0)==sizeof(value)?value:0;
+    }
+#endif
+    const long size=syscall(BROOK_SYS_INPUT_PREFERENCES,(long)BROOK_INPUT_PREF_CURSOR,0L,0L,0L,0L,0L);
+    return size>=0 && size<=UINT32_MAX && brook_cursor_size_valid((uint32_t)size)?(uint32_t)size:0;
+}
+static int refresh_cursor_preference(struct xwm *wm) {
+    if (!wm->cursor_live) return 1;
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC,&ts)) return 1;
+    const uint64_t now=(uint64_t)ts.tv_sec*1000+ts.tv_nsec/1000000;
+    if (now<wm->cursor_next_ms) return 1;
+    wm->cursor_next_ms=now+100;
+    const uint32_t size=read_cursor_preference();
+    if (!brook_cursor_size_valid(size) || size==wm->cursor_size) return 1;
+    wm->cursor_size=size;
+    if (!publish_scale_hints(wm)) return 0;
+    set_root_cursor(wm,wm->screen);
+    return 1;
+}
 static int initialize(struct xwm *wm,int wm_fd) {
     wm->xcb=xcb_connect_to_fd(wm_fd,NULL);
     if (!wm->xcb || xcb_connection_has_error(wm->xcb)) return 0;
     xcb_screen_iterator_t screens=xcb_setup_roots_iterator(xcb_get_setup(wm->xcb));
     if (!screens.rem) return 0;
+    wm->screen=screens.data;
     wm->root=screens.data->root;wm->client_mask=xcb_get_setup(wm->xcb)->resource_id_mask;
     // Rootless Xwayland only creates Wayland surfaces for manually redirected
     // X windows. Synthetic serial events in an Xvfb control cannot prove this.
@@ -639,11 +806,27 @@ static int initialize(struct xwm *wm,int wm_fd) {
     xcb_change_property(wm->xcb,XCB_PROP_MODE_REPLACE,wm->root,wm->supporting,XCB_ATOM_WINDOW,32,1,&wm->support);
     xcb_change_property(wm->xcb,XCB_PROP_MODE_REPLACE,wm->support,wm->supporting,XCB_ATOM_WINDOW,32,1,&wm->support);
     xcb_change_property(wm->xcb,XCB_PROP_MODE_REPLACE,wm->support,wm->name,wm->utf8,8,9,"Brook XWM");
-    xcb_atom_t supported[]={wm->supporting,wm->name,wm->active,wm->net_state,wm->max_h,wm->max_v,
-        wm->moveresize,wm->fullscreen};
+    wm->allowed_actions=atom(wm,"_NET_WM_ALLOWED_ACTIONS");
+    static const char *const action_names[]={"_NET_WM_ACTION_MOVE","_NET_WM_ACTION_RESIZE",
+        "_NET_WM_ACTION_MINIMIZE","_NET_WM_ACTION_MAXIMIZE_HORZ","_NET_WM_ACTION_MAXIMIZE_VERT",
+        "_NET_WM_ACTION_CLOSE","_NET_WM_ACTION_FULLSCREEN"};
+    for (unsigned i=0;i<sizeof(action_names)/sizeof(action_names[0]);++i) {
+        if (i==6 && wm->protocol<2) break; // fullscreen requests are protocol 2
+        xcb_atom_t action=atom(wm,action_names[i]);
+        if (action) wm->actions[wm->action_count++]=action;
+    }
+    xcb_atom_t supported[16];uint32_t supported_count=0;
+    const xcb_atom_t always[]={wm->supporting,wm->name,wm->active,wm->net_state,wm->max_h,wm->max_v,
+        wm->moveresize,wm->allowed_actions};
+    for (unsigned i=0;i<sizeof(always)/sizeof(always[0]);++i) if (always[i]) supported[supported_count++]=always[i];
+    if (wm->protocol>=2) supported[supported_count++]=wm->fullscreen;
+    for (unsigned i=0;i<wm->action_count;++i) supported[supported_count++]=wm->actions[i];
     xcb_change_property(wm->xcb,XCB_PROP_MODE_REPLACE,wm->root,wm->supported,XCB_ATOM_ATOM,32,
-        sizeof(supported)/sizeof(supported[0])-(wm->protocol>=2?0:1),supported);
-    if (wm->scale>1 && !publish_scale_hints(wm)) return 0;
+        supported_count,supported);
+    wm->cursor_size=read_cursor_preference();
+    wm->cursor_live=brook_cursor_size_valid(wm->cursor_size);
+    if (!wm->cursor_live) wm->cursor_size=BROOK_CURSOR_SIZE_DEFAULT;
+    if ((wm->cursor_live || wm->scale>1) && !publish_scale_hints(wm)) return 0;
     set_root_cursor(wm,screens.data);
     if (wm->trace) trace_select(wm);
     xcb_flush(wm->xcb);
@@ -667,6 +850,8 @@ int main(int argc,char **argv) {
     if (protocol && !strcmp(protocol,"2")) wm.protocol=2;
     const char *client_pids=getenv("BROOK_XWM_CLIENT_PID");
     wm.client_pids=client_pids && !strcmp(client_pids,"1");
+    const char *app_ids=getenv("BROOK_XWM_APP_ID");
+    wm.app_ids=app_ids && !strcmp(app_ids,"1");
     const char *trace=getenv("BROOK_XWM_TRACE");
     wm.trace=trace && !strcmp(trace,"1");
     if (scale && scale[0]>='1' && scale[0]<='4' && !scale[1]) wm.scale=(uint32_t)(scale[0]-'0');
@@ -684,7 +869,7 @@ int main(int argc,char **argv) {
             if (!command(&wm,&message)) { success=0;break; }
         }
         if (result<0 || !success || bxwm_flush(wm.control,&wm.stream)<0) { success=0;break; }
-        if (xcb_flush(wm.xcb)<=0) { success=0;break; }
+        if (!refresh_cursor_preference(&wm) || xcb_flush(wm.xcb)<=0) { success=0;break; }
         // Synchronous replies above may have read other X events into XCB's
         // userspace queue. Service one before sleeping on the now-empty fd.
         if ((e=xcb_poll_for_queued_event(wm.xcb))) {
@@ -693,7 +878,7 @@ int main(int argc,char **argv) {
         if (work==64 || commands==64) continue;
         struct pollfd fds[]={{xcb_get_file_descriptor(wm.xcb),POLLIN,0},
             {wm.control,POLLIN|(wm.stream.count?POLLOUT:0),0}};
-        if (poll(fds,2,-1)<0 && errno!=EINTR) { success=0;break; }
+        if (poll(fds,2,wm.cursor_live?100:-1)<0 && errno!=EINTR) { success=0;break; }
         if ((fds[0].revents|fds[1].revents)&(POLLERR|POLLHUP|POLLNVAL)) { success=0;break; }
     }
     if (wm.failed || (wm.xcb && xcb_connection_has_error(wm.xcb))) success=0;

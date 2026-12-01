@@ -63,6 +63,10 @@ int main() {
     PmmKillPid(PMM_MAX_PIDS);PmmFreeByTag(PMM_MAX_PIDS,MemTag::User);
     CHECK(owned(PMM_MAX_PIDS)==0 && PmmGetFreePageCount()==freeBefore);
     const auto accountingBefore=PmmReadOwnerStats();
+    CHECK(!PmmAllocPagesBelow(2,2*4096,MemTag::Device,KernelPid,PmmOwner::XhciDma));
+    const auto bounded=PmmAllocPagesBelow(1,2*4096,MemTag::Device,KernelPid,PmmOwner::XhciDma);
+    CHECK(bounded.raw()==4096);
+    PmmFreePage(bounded);
     auto heap=PmmAllocPage(MemTag::Heap,KernelPid);
     auto dma=PmmAllocPagesAccounted(8,MemTag::Device,KernelPid,PmmOwner::XhciDma);
     auto cache=PmmAllocPageAccounted(MemTag::KernelData,KernelPid,PmmOwner::FileCache);

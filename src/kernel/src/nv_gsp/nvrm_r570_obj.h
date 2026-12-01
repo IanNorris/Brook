@@ -182,6 +182,16 @@ struct NV_CHANNEL_GROUP_ALLOCATION_PARAMETERS {
 };
 static_assert(sizeof(NV_CHANNEL_GROUP_ALLOCATION_PARAMETERS) == 20, "");
 
+// OpenRM 570.144 ctrla06c.h. Each policy applies only to its target TSG.
+constexpr NvU32 NVA06C_CTRL_CMD_GPFIFO_SCHEDULE = 0xa06c0101;
+constexpr NvU32 NVA06C_CTRL_CMD_SET_TIMESLICE = 0xa06c0103;
+constexpr NvU32 NVA06C_CTRL_CMD_SET_INTERLEAVE_LEVEL = 0xa06c0107;
+constexpr NvU32 NVA06C_CTRL_INTERLEAVE_LEVEL_HIGH = 2;
+struct NVA06C_CTRL_TIMESLICE_PARAMS { alignas(8) NvU64 timesliceUs; };
+struct NVA06C_CTRL_INTERLEAVE_LEVEL_PARAMS { NvU32 tsgInterleaveLevel; };
+static_assert(sizeof(NVA06C_CTRL_TIMESLICE_PARAMS) == 8 &&
+              sizeof(NVA06C_CTRL_INTERLEAVE_LEVEL_PARAMS) == 4, "");
+
 constexpr NvU32 NVA06F_CTRL_CMD_GPFIFO_SCHEDULE = 0xa06f0103;
 constexpr NvU32 NVA06F_CTRL_CMD_BIND            = 0xa06f0104;
 struct NVA06F_CTRL_BIND_PARAMS { NvU32 engineType; };
@@ -222,9 +232,12 @@ struct NV2080_CTRL_CE_GET_FAULT_METHOD_BUFFER_SIZE_PARAMS { NvU32 size; };
 // Host methods (TURING_CHANNEL_GPFIFO_A; nouveau nvhw/class/clc36f.h). NOP is
 // the 0x0008 host method (open-gpu clc46f.h 68-224).
 namespace host {
+// NVC36F 0x20 requests a PBDMA non-stall interrupt on the channel runlist.
+constexpr uint32_t NON_STALL_INTERRUPT = 0x0020;
 constexpr uint32_t NOP = 0x0008, SEM_ADDR_LO = 0x005c, SEM_ADDR_HI = 0x0060, SEM_PAYLOAD_LO = 0x0064,
                    SEM_PAYLOAD_HI = 0x0068, SEM_EXECUTE = 0x006c;
 constexpr uint32_t SEM_EXECUTE_RELEASE = 1, SEM_EXECUTE_RELEASE_WFI = 1u << 20;
+constexpr uint32_t SEM_EXECUTE_RELEASE_TIMESTAMP = 1u << 25;   // NVC36F: also write the 64-bit PTIMER ns at semaphore + 8
 constexpr uint32_t USERD_GP_GET = 0x88, USERD_GP_PUT = 0x8c;
 constexpr uint32_t kUsermodeBase = 0xbb0000, kDoorbell = 0x90;   // TU102 usermode (vfn 0xb80000 + 0x30000)
 inline uint32_t IncHeader(uint32_t subc, uint32_t mthd, uint32_t count) {

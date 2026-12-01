@@ -1,3 +1,4 @@
+#include "../../kernel/src/boot_features.h"
 #include "intel_bdw_scanout.h"
 #include "hda_dell_inventory.h"
 #include "boot_protocol/boot_protocol.h"
@@ -420,4 +421,9 @@ int main(){
         }
         int status=0;assert(waitpid(child,&status,0)==child && WIFEXITED(status) && WEXITSTATUS(status)==0);
     }
+}
+
+namespace brook {
+features::Text BootFeatureOverride(const char*, features::Platform) { return {}; }
+void BootFeatureApplied(const char*) {}
 }

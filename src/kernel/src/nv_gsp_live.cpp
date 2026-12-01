@@ -12,6 +12,21 @@
 //   bridge hardware nv-gsp static [off]        parsed GET_GSP_STATIC_INFO + 1536 raw bytes at off
 //   bridge hardware nv-gsp bar1 map [2m]|unmap|status   interim display handover (nv_gsp_bar1.h)
 //   bridge hardware nv-gsp p5        M2: RM client/device/channel, NOP + semaphore (nv_gsp_m2.h)
+//   bridge hardware nv-gsp gpu stats [on|hw|off|reset]   nv-drm per-channel EXEC timing and
+//                                    occupancy estimate (nv_gpu_stats.h; off by default)
+//   bridge hardware nv-gsp gpu waits            syncobj waits by process, same switch and window
+//   bridge hardware nv-gsp perf status          pstate, RM link, power/aux/TDP, plus a `telemetry`
+//                                    block: PMU perfmon util, die temperature, PCIe of the GPU and
+//                                    its upstream port, nv-drm VRAM/GART by process (read-only)
+//   bridge hardware nv-gsp perf sample [rm on|rm off|status]   the 1 Hz sampler behind
+//                                    /proc/brook_gpu (its RM part is off by default)
+//   bridge hardware nv-gsp perf levels <level> <domain-hex>   opt-in PERF_GET_LEVEL_INFO_V2 probe
+//   bridge hardware nv-gsp vram dump <offset> <bytes> <path>   read-only: VRAM bytes through
+//                                    PRAMIN (4-byte aligned, <= 64 MiB, inside VRAM) in ~1 ms
+//                                    nv-aux holds, raw to <path>; JSON: bytes, FNV-1a, timings
+//   bridge hardware nv-gsp perf hold [on|busy|off|max <min>|bench [min]]   renewable PERF_BOOST
+//                                    hold (nv_perf_hold.h; on in display mode unless
+//                                    /etc/nv-perf-hold-off), status JSON
 // With GSP-RM up, a pre-reset quiesce hook runs the RM fini (UNLOADING_GUEST_DRIVER,
 // FWSEC-SB, booter_unload) before nv-disp's quiesce and the FLR, so WPR2 is cleared.
 //
@@ -25,24 +40,45 @@
 // retried in the same boot. The direct nv-disp path and the GOP are not
 // touched: only GSP/SEC2 falcon registers are written.
 #include "nv_gsp_live.h"
+#include "nv_dp_rm.h"
+#include "nv_disp_underflow.h"
 #include "nv_gsp/nv_gsp_p3.h"
+#include "nv_gsp/nv_render_cache.h"
 #include "nv_gsp/nv_gsp_rm.h"
+#include "nv_gsp/nv_gsp_completion_irq.h"
+#include "boot_features.h"
 #include "nv_gsp/nv_gsp_bar1.h"
 #include "nv_gsp/nv_gsp_m2.h"
 #include "nv_gsp/nv_gsp_m3.h"
 #include "nv_gsp/nv_gsp_ce_present.h"
 #include "nv_gsp/nv_gsp_m4.h"
+#include "nv_gsp/nv_vm_pages.h"
+#include "nv_gsp/nv_mmu_invalidate.h"
+#include "nv_gsp/nv_vram_layout.h"
 #include "nv_gsp/nak_m4_kernel.h"
 #include "nv_disp_live.h"
+#include "compositor.h"
+#include "desktop_capture_access.h"
 #include "stall_watch.h"
 #include "nv_drm.h"
+#include "nv_drm_slots.h"
+#include "nv_gpu_stats.h"
+#include "nv_gpu_telemetry.h"
+#include "nv_perf_hold.h"
+#include "nv_vram_recycle.h"
 #include "nv_vram_heap.h"
+#include "nv_vram_dump.h"
 #include "memory/mapping_ranges.h"
+#include "memory/mapping_transaction.h"
+#include "memory/mapping_fault.h"
 #include "platform_power.h"
 #include "scheduler.h"
 #include "process.h"
 #include "serial.h"
 #include "pci.h"
+#include "ahci_completion.h" // shared PCI MSI capability layout
+#include "idt.h"
+#include "irq_wrapper.h"
 #include "acpi.h"
 #include "boot_resource_map.h"
 #include "memory/virtual_memory.h"
@@ -51,6 +87,8 @@
 #include "kprintf.h"
 #include "tsc_clock.h"
 #include "apic.h"
+#include "nv_bar1_pool.h"
+#include "nv_bar1_fault.h"
 #include "string.h"
 #include "vfs.h"
 #include "../../shared/update/payload.h"
@@ -81,13 +119,18 @@ struct Out {
 uint64_t NowUs() { return TscClockAvailable() ? TscClockReadNs() / 1000 : ApicTickCount() * 1000; }
 // Slow BAR0/PRAMIN reads through Bar0Bus (26 Nov GR idle fault: a host read that stalls ~1 s
 // while GR is power-gated). Every read over 1 ms is kept (offset, duration); the drainer logs them.
-struct SlowRead { uint32_t off; uint32_t us; uint64_t at_ms; };
+struct SlowRead { uint32_t off; uint32_t us; uint64_t at_ms; const char* operation; uint32_t ready; };
 constexpr uint32_t kSlowReads = 32;
 SlowRead g_slowRead[kSlowReads]; uint32_t g_slowReadN = 0, g_slowReadLogged = 0, g_slowReadMaxUs = 0, g_slowReadMaxOff = 0;
-inline void NoteSlowRead(uint32_t off, uint64_t us) {
+inline void NoteSlowRead(uint32_t off, uint64_t us, const char* operation) {
     if (us > g_slowReadMaxUs) { g_slowReadMaxUs = uint32_t(us); g_slowReadMaxOff = off; }
     const uint32_t i = __atomic_fetch_add(&g_slowReadN, 1u, __ATOMIC_RELAXED);
-    if (i < kSlowReads) g_slowRead[i] = SlowRead{off, uint32_t(us), NowUs() / 1000};
+    if (i < kSlowReads) {
+        auto& sample = g_slowRead[i];
+        sample.off = off; sample.us = uint32_t(us);
+        sample.at_ms = NowUs() / 1000; sample.operation = operation;
+        __atomic_store_n(&sample.ready, 1u, __ATOMIC_RELEASE);
+    }
 }
 
 // ------------------------------------------------------------- BAR0 bus
@@ -102,6 +145,7 @@ struct Bar0Bus {
     bool failed = false;
     const char* phase = "";
     const char* step = "";
+    const char* praminOperation = nullptr;  // set by the current nv-aux lock holder
     // access log for `nv-gsp trace`: consecutive identical reads collapse
     struct Rec { char op; uint32_t off, val, count; const char* phase; const char* step; };
     static constexpr uint32_t kLog = 1024;
@@ -159,7 +203,8 @@ struct Bar0Bus {
         volatile uint32_t* r = Map(off);
         const uint64_t t0 = NowUs();
         const uint32_t v = r ? *r : 0xffffffffu;
-        const uint64_t dt = NowUs() - t0; if (dt > 1000) NoteSlowRead(off, dt);
+        const uint64_t dt = NowUs() - t0;
+        if (dt > 1000) NoteSlowRead(off, dt, off >= 0x700000 && off < 0x800000 ? praminOperation : nullptr);
         Note('R', off, v); return v;
     }
     void wr32(uint32_t off, uint32_t v) { volatile uint32_t* r = Map(off); Note('W', off, v); if (r) *r = v; }
@@ -194,6 +239,7 @@ bool g_ceActiveFlag = false;   // mirrors g_cePresentState.active for Status (de
 struct AutostartState { const char* status = "not run"; uint64_t start_ms = 0, p4_us = 0, ce_us = 0; } g_autostart;
 bool PathExists(const char* path) { auto* f = VfsOpen(path, VFS_O_STREAM); if (!f) return false; VfsRelease(f); return true; }
 bool g_p3Done = false, g_finiDone = false, g_p4Done = false;   // latched at arm (the first write)
+void StopCompletionIrq();
 bool g_rmRunning = false;                    // GSP-RM reached INIT_DONE this boot
 uint64_t g_flushPage = 0; uint32_t g_flushRegBefore = 0, g_flushRegAfter = 0;   // SysmemFlushPageInit
 DmaBuf g_dma;                                 // 16 contiguous pages, kept for the boot
@@ -235,6 +281,67 @@ bool MarkerSet(const char* path) {
     VnodeStat st{}; uint64_t off = 0; char t[2]{};
     const bool ok = !VfsStat(f, &st) && !st.isDir && st.size == 2 && VfsRead(f, t, 2, &off) == 2 && t[0] == '1' && t[1] == '\n';
     VfsRelease(f); return ok;
+}
+
+features::Text NvidiaFlag(const char* name) {
+    return BootFeatureOverride(name, features::Platform::Nvidia);
+}
+
+bool CompletionIrqRequested() {
+    const auto option = NvidiaFlag("nv-drm-completion-irq");
+    return option.data ? features::Matches(option, "on") : MarkerSet("/etc/nv-drm-completion-irq");
+}
+
+bool ReadBar1PoolMarker(nvdrm::Bar1PoolPrograms& programs) {
+    auto* file = VfsOpen("/etc/nv-drm-bar1-pool", VFS_O_STREAM);
+    if (!file) return false;
+    VnodeStat st{};
+    char text[nvdrm::Bar1PoolPrograms::Capacity];
+    uint64_t offset = 0;
+    const bool ok = !VfsStat(file, &st) && !st.isDir && st.size <= sizeof(text) &&
+        (!st.size || VfsRead(file, text, st.size, &offset) == int(st.size)) &&
+        programs.Set(text, uint32_t(st.size));
+    VfsRelease(file);
+    if (!ok) KPrintf("nv-drm: invalid BAR1 pool configuration, marker ignored\n");
+    return ok;
+}
+
+struct Bar1BootConfig {
+    nvdrm::Bar1PoolPrograms programs;
+    bool pool = false;
+    bool strict = false;
+    bool aperture = false;
+};
+uint32_t FeatureNumber(features::Text text) {
+    uint32_t value = 0;
+    for (size_t i = 0; i < text.size; ++i) value = value * 10 + uint32_t(text.data[i] - '0');
+    return value;
+}
+Bar1BootConfig Bar1BootOptions() {
+    Bar1BootConfig config{};
+    const bool marker = ReadBar1PoolMarker(config.programs);
+    const auto mode = NvidiaFlag("nv-drm-bar1-mode");
+    config.pool = mode.data ? features::Matches(mode, "pool") : marker;
+    config.strict = mode.data ? features::Matches(mode, "strict") || features::Matches(mode, "aperture")
+                              : PathExists("/etc/nv-drm-bar1-vram");
+    config.aperture = mode.data ? features::Matches(mode, "aperture") : MarkerSet("/etc/nv-drm-bar1-aperture");
+    const auto programs = NvidiaFlag("nv-drm-bar1-programs");
+    const auto maxBo = NvidiaFlag("nv-drm-bar1-max-bo-kib");
+    if (programs.data) {
+        char lines[nvdrm::Bar1PoolPrograms::Capacity]{};
+        for (size_t i = 0; i < programs.size; ++i) lines[i] = programs.data[i] == ',' ? '\n' : programs.data[i];
+        const auto cap = config.programs.max_bo_kib;
+        if (!config.programs.Set(lines, uint32_t(programs.size))) config.pool = false;
+        config.programs.max_bo_kib = cap;
+    }
+    if (maxBo.data) {
+        const auto cap = FeatureNumber(maxBo);
+        if (cap && (cap < nvdrm::Bar1PoolPrograms::MinBoKiB || cap > nvdrm::Bar1PoolPrograms::MaxBoKiB))
+            config.pool = false;
+        else
+            config.programs.max_bo_kib = cap;
+    }
+    return config;
 }
 
 // ------------------------------------------------------------ firmware
@@ -425,10 +532,9 @@ Vtd ReadVtd() {
 // ---------------------------------------------------------------- DMA
 bool EnsureDma() {
     if (g_dma.cpu) return true;
-    const PhysicalAddress p = PmmAllocPages(kDmaPages, MemTag::Device, KernelPid);
+    const PhysicalAddress p = PmmAllocPagesBelow(kDmaPages,1ull<<39,MemTag::Device,KernelPid);
     if (!p) return false;
     // FBIF PHYS_SYS_NCOH: physical addresses; keep well inside the falcon's reach.
-    if (p.raw() + kDmaPages * 4096ull > (1ull << 39)) return false;   // leaked on purpose (never)
     g_dma.cpu = reinterpret_cast<uint8_t*>(PhysToVirt(p).raw());
     g_dma.bus = p.raw();
     g_dma.bytes = kDmaPages * 4096;
@@ -523,8 +629,8 @@ void FrontOut(Out& o, const Front& f) {
 void FlushRange(const uint8_t* p, uint32_t n);
 bool SysmemFlushPageInit() {
     if (!g_flushPage) {
-        const PhysicalAddress p = PmmAllocPages(1, MemTag::Device, KernelPid);   // never freed
-        if (!p || p.raw() + 4096 > (1ull << 32)) return false;
+        const PhysicalAddress p = PmmAllocPagesBelow(1,1ull<<32,MemTag::Device,KernelPid);
+        if (!p) return false;
         memset(reinterpret_cast<void*>(PhysToVirt(p).raw()), 0, 4096);
         FlushRange(reinterpret_cast<const uint8_t*>(PhysToVirt(p).raw()), 4096);
         g_flushPage = p.raw();
@@ -606,6 +712,195 @@ RmFiniResult RmUnload(uint64_t budget_us);   // P4 section below
 struct FiniCtx { Front f; uint8_t* unload = nullptr; uint8_t* img = nullptr; uint32_t ubytes = 0, pages = 0; bool ready = false; };
 FiniCtx g_fc;
 bool g_bar1Mapped = false;
+// Published once per boot after BAR1 and display admission. Manual BAR1
+// reprogramming and RM fini are disabled for that boot.
+uint64_t g_visibleBar1 = 0;
+uint64_t g_apertureTableEnd = 0;
+nvbar1::FaultCounters g_apertureStats{};
+bool g_dynamicBar1 = false;
+uint64_t g_staticBar1Vram = 0;
+uint64_t g_staticBar1Reservation = 0;
+constexpr uint64_t kApertureHeapBytes = 1ull << 30;
+uint64_t EnableVisibleBar1(bool staticPool, bool requestedAperture);
+bool NvdMemoryStats(void*, nvdrm::MemoryStats* out);
+uint8_t g_nvdPageShift = 12;
+bool g_nvdPageExperiment = false;
+bool g_nvdGartL2Cache = false;
+bool g_nvGlassPriority = false;
+// nv-drm GPU statistics (nv_gpu_stats.h): per-channel EXEC timing and occupancy, off unless
+// /etc/nv-drm-gpu-stats or `nv-gsp gpu stats on`. The lock is a leaf: taken by the core at
+// submit/retire (under a file lock) and here, held for a few stores, never around other locks.
+IrqSpinLock g_gpuStatsLock{};
+const nvgpustats::Hooks g_gpuStatsHooks{
+    [] { return NowUs(); },
+    [] { return uint64_t(IrqSpinLockAcquire(&g_gpuStatsLock)); },
+    [](uint64_t flags) { IrqSpinLockRelease(&g_gpuStatsLock, flags); }};
+// `nv-gsp gpu stats [on|off|reset]`: the switch, a new window, and one JSON object. Rows are
+// live channels, those with work in the window first, at most kGpuStatsRows.
+// Hardware fence times (nvgpustats::HwFence), guarded by g_gpuStatsLock. With the statistics
+// on, NvdChanSubmit asks for the timer on the job's semaphore release (SEM_EXECUTE
+// RELEASE_TIMESTAMP: the 64-bit PTIMER time in nanoseconds lands 8 bytes after the payload)
+// and reads PTIMER itself; NvdChanCompleted reads both when it first sees a new seqno. Not
+// yet run on hardware: `implausible` and the raw `last` triple show whether the clocks agree.
+nvgpustats::HwFence g_hwFence[nvgpustats::kMaxChans];
+bool g_hwFenceOn = false;   // `nv-gsp gpu stats hw`: separate, so the driver-view statistics do not depend on the release change
+uint64_t NvdPtimerNs() {
+    for (int tries = 0; tries < 3; ++tries) {
+        const uint32_t hi = g_bus.rd32(0x9410), lo = g_bus.rd32(0x9400);
+        if (g_bus.rd32(0x9410) == hi) return uint64_t(hi) << 32 | lo;
+    }
+    return 0;
+}
+// Engine status at fence signal (nvgpustats::FenceBusy), guarded by g_gpuStatsLock. The engine
+// list is RM's device info table (FIFO_TAG = the PFIFO engine status index, RM engine type),
+// captured with the first channel's GRCE lookup; until then nothing is read. With the statistics
+// on, NvdChanCompleted reads 0x2640 + 8 * tag for every listed engine when it first sees a new
+// seqno (layout assumed from nouveau gk104, see nv_gpu_stats.h). Channel contexts are matched by
+// chid; RM assigns the TSG ids (implicit TSGs too) and does not tell us, so TSG contexts are
+// counted as `tsg` and `solo` instead.
+nvgpustats::FenceBusy g_fenceBusy[nvgpustats::kMaxChans];
+uint32_t g_engTag[nvgpustats::kFenceEngines], g_engType[nvgpustats::kFenceEngines];
+uint32_t g_engN = 0;   // published (release) after g_engTag/g_engType and the page mapping
+constexpr uint32_t kEngStatus = 0x2640;
+void NvdFenceBusySample(uint32_t chan, uint32_t chid, uint32_t done) {
+    auto& fb = g_fenceBusy[chan];
+    if (!fb.Fresh(done)) return;
+    const uint32_t n = __atomic_load_n(&g_engN, __ATOMIC_ACQUIRE);
+    if (!n) return;
+    uint32_t raw[nvgpustats::kFenceEngines];
+    for (uint32_t i = 0; i < n; ++i) raw[i] = g_bus.rd32(kEngStatus + g_engTag[i] * 8);
+    const bool solo = nvgpustats::g_stats.Solo(chan);   // takes g_gpuStatsLock itself
+    const auto irq = IrqSpinLockAcquire(&g_gpuStatsLock);
+    fb.Sample(done, chid, nvgpustats::kNoTsg, raw, n, solo);
+    IrqSpinLockRelease(&g_gpuStatsLock, irq);
+}
+void NvdFenceBusyRebase() {
+    const auto irq = IrqSpinLockAcquire(&g_gpuStatsLock);
+    for (auto& f : g_fenceBusy) f.Rebase();
+    IrqSpinLockRelease(&g_gpuStatsLock, irq);
+}
+// Boot and diagnostic callers hold g_busy across policy changes.
+void NvdSetGpuStats(bool enabled, bool hardwareTimestamps = false) {
+    auto& stats = nvgpustats::g_stats;
+    __atomic_store_n(&g_hwFenceOn, hardwareTimestamps, __ATOMIC_RELEASE);
+    if (enabled && !stats.Enabled()) NvdFenceBusyRebase();
+    stats.SetEnabled(enabled);
+}
+
+constexpr uint32_t kGpuStatsRows = 6;    // ~720 bytes a row at worst (with "fence"); Out holds 6000
+void NvdGpuStatsVerb(const char* arg) {
+    auto& stats = nvgpustats::g_stats;
+    stats.SetHooks(&g_gpuStatsHooks);
+    if (!strcmp(arg, "on") || !strcmp(arg, "off") || !strcmp(arg, "hw")) {
+        NvdSetGpuStats(strcmp(arg, "off") != 0, !strcmp(arg, "hw"));
+    }
+    else if (!strcmp(arg, "reset")) {
+        stats.Reset();
+        const auto irq = IrqSpinLockAcquire(&g_gpuStatsLock);
+        for (auto& h : g_hwFence) h.Reset();
+        for (auto& f : g_fenceBusy) f.Reset();
+        IrqSpinLockRelease(&g_gpuStatsLock, irq);
+    }
+    else if (*arg) { DebugChannelSend("{\"nv_gsp\":\"error\",\"msg\":\"gpu stats expects on, hw, off or reset\"}\n"); return; }
+    static nvgpustats::Snapshot snap;   // verbs are serialised (g_busy); too large for the stack
+    stats.Sample(&snap);
+    Out o;
+    o.raw("{\"nv_gsp\":\"gpu_stats\"");
+    o.ks("scope", "driver estimate from EXEC submit and completion times, not a hardware counter; "
+                  "gpu_us includes waiting for a timeslice and ends when the 1 ms poller or an ioctl retires the job; hw splits it at the semaphore release using the GPU timer (newest release only)");
+    o.kb("enabled", snap.enabled);
+    o.kb("hw_stamps", __atomic_load_n(&g_hwFenceOn, __ATOMIC_ACQUIRE));
+    o.kd("window_ms", snap.window_us / 1000);
+    o.kd("any_active_us", snap.any_active_us); o.kd("any_active_permille", nvgpustats::Permille(snap.any_active_us, snap.window_us));
+    o.kd("contended_us", snap.contended_us); o.kd("contended_permille", nvgpustats::Permille(snap.contended_us, snap.window_us));
+    o.kd("active_channels", snap.active_chans);
+    o.k("hist_upper_us"); o.raw("[");
+    for (uint32_t b = 0; b + 1 < nvgpustats::kHistBuckets; ++b) { if (b) o.raw(","); o.dec(nvgpustats::HistUpperUs(b)); }
+    o.raw("]");
+    {   // engines read for "fence" (index = position here): [FIFO tag, RM engine type]
+        const uint32_t n = __atomic_load_n(&g_engN, __ATOMIC_ACQUIRE);
+        o.k("fence_engines"); o.raw("[");
+        for (uint32_t i = 0; i < n; ++i) { o.raw(i ? ",[" : "["); o.dec(g_engTag[i]); o.raw(","); o.dec(g_engType[i]); o.raw("]"); }
+        o.raw("]");
+        o.ks("fence_match", "chid");   // TSG ids are RM's and unknown here: TSG contexts count as tsg, not busy
+    }
+    o.k("channels"); o.raw("[");
+    uint32_t rows = 0, omitted = 0;
+    for (uint32_t pass = 0; pass < 2; ++pass) {
+        for (const auto& c : snap.chan) {
+            if (!c.live || (c.jobs || c.in_flight ? pass != 0 : pass != 1)) continue;
+            if (rows == kGpuStatsRows) { ++omitted; continue; }
+            o.raw(rows++ ? ",{" : "{");
+            o.kd("chid", c.chid); o.kd("pid", c.pid); o.kb("glass_priority", c.glass);
+            o.kd("jobs", c.jobs); o.kd("in_flight", c.in_flight); o.kd("peak", c.peak);
+            auto span = [&](const char* key, const nvgpustats::Interval& v) {
+                o.k(key); o.raw("{"); o.kd("avg", v.Avg(c.jobs)); o.kd("max", v.max); o.raw("}"); };
+            span("queue_us", c.queue); span("gpu_us", c.gpu); span("total_us", c.total);
+            o.k("hist"); o.raw("[");
+            for (uint32_t b = 0; b < nvgpustats::kHistBuckets; ++b) { if (b) o.raw(","); o.dec(c.hist[b]); }
+            o.raw("]");
+            o.kd("active_us", c.active_us); o.kd("occupancy_permille", nvgpustats::Permille(c.active_us, snap.window_us));
+            {   // hardware split of gpu_us: submit -> semaphore release (GPU timer) -> first read by the driver
+                const uint32_t slot = uint32_t(&c - snap.chan);
+                const auto irq = IrqSpinLockAcquire(&g_gpuStatsLock);
+                const uint64_t n = g_hwFence[slot].samples, bad = g_hwFence[slot].implausible;
+                const nvgpustats::Interval gpu = g_hwFence[slot].gpu, notice = g_hwFence[slot].notice;
+                const uint64_t raw[3] = {g_hwFence[slot].last_submit_ns, g_hwFence[slot].last_stamp_ns, g_hwFence[slot].last_notice_ns};
+                IrqSpinLockRelease(&g_gpuStatsLock, irq);
+                o.k("hw"); o.raw("{"); o.kd("samples", n); o.kd("implausible", bad);
+                o.k("gpu_us"); o.raw("{"); o.kd("avg", gpu.Avg(n)); o.kd("max", gpu.max); o.raw("}");
+                o.k("notice_us"); o.raw("{"); o.kd("avg", notice.Avg(n)); o.kd("max", notice.max); o.raw("}");
+                o.k("last_ns"); o.raw("["); o.dec(raw[0]); o.raw(","); o.dec(raw[1]); o.raw(","); o.dec(raw[2]); o.raw("]}");
+            }
+            {   // engine status when the driver first saw each new seqno (nvgpustats::FenceBusy)
+                const uint32_t slot = uint32_t(&c - snap.chan);
+                const auto irq = IrqSpinLockAcquire(&g_gpuStatsLock);
+                const nvgpustats::FenceBusy fb = g_fenceBusy[slot];
+                IrqSpinLockRelease(&g_gpuStatsLock, irq);
+                o.k("fence"); o.raw("{"); o.kd("n", fb.sampled); o.kd("busy", fb.busy); o.kd("any", fb.any_busy);
+                o.kd("tsg", fb.tsg_busy); o.kd("solo", fb.solo_busy); o.kd("bad", fb.bad);
+                o.k("eng"); o.raw("[");
+                for (uint32_t e = 0; e < nvgpustats::kFenceEngCounted; ++e) { if (e) o.raw(","); o.dec(fb.eng[e]); }
+                o.raw("]"); o.kh("raw", fb.last_raw); o.kd("raw_eng", fb.last_eng); o.raw("}");
+            }
+            o.raw("}");
+        }
+    }
+    o.raw("]");
+    o.kd("omitted", omitted);
+    o.send();
+}
+// `nv-gsp gpu waits`: syncobj waits by process for the same window (nvgpustats::WaitRow).
+void NvdGpuWaitsVerb() {
+    static nvgpustats::Snapshot snap;   // verbs are serialised (g_busy)
+    nvgpustats::g_stats.SetHooks(&g_gpuStatsHooks);
+    nvgpustats::g_stats.Sample(&snap);
+    Out o;
+    o.raw("{\"nv_gsp\":\"gpu_waits\"");
+    o.ks("scope", "syncobj wait ioctls by process; completion is polled (1 ms poller or an ioctl's pump) and the waiter "
+                  "rechecks after each 1 ms sleep, so last_sleep_us bounds completion seen by the driver -> waiter");
+    o.kb("enabled", snap.enabled); o.kd("window_ms", snap.window_us / 1000); o.kd("unlisted", snap.wait_unlisted);
+    o.k("hist_upper_us"); o.raw("[");
+    for (uint32_t b = 0; b + 1 < nvgpustats::kHistBuckets; ++b) { if (b) o.raw(","); o.dec(nvgpustats::HistUpperUs(b)); }
+    o.raw("]");
+    o.k("processes"); o.raw("[");
+    bool first = true;
+    for (const auto& r : snap.wait) {
+        if (!r.used) continue;
+        o.raw(first ? "{" : ",{"); first = false;
+        o.kd("pid", r.pid); o.kd("waits", r.waits); o.kd("ok", r.ok); o.kd("timeouts", r.timeouts); o.kd("errors", r.errors);
+        o.kd("immediate", r.immediate); o.kd("no_fence", r.missing); o.kd("timeline", r.timeline);
+        o.kd("slept", r.slept); o.kd("sleeps", r.sleeps);
+        o.k("wait_us"); o.raw("{"); o.kd("avg", r.dur.Avg(r.waits)); o.kd("max", r.dur.max); o.raw("}");
+        o.k("longest_sleep_us"); o.raw("{"); o.kd("avg", r.longest_sleep.Avg(r.slept)); o.kd("max", r.longest_sleep.max); o.raw("}");
+        o.k("last_sleep_us"); o.raw("{"); o.kd("avg", r.last_sleep.Avg(r.slept)); o.kd("max", r.last_sleep.max); o.raw("}");
+        o.k("hist"); o.raw("[");
+        for (uint32_t b = 0; b < nvgpustats::kHistBuckets; ++b) { if (b) o.raw(","); o.dec(r.hist[b]); }
+        o.raw("]}");
+    }
+    o.raw("]");
+    o.send();
+}
 bool FiniReady(Out* o) {
     if (g_fc.ready) return true;
     Front f; uint8_t* unload = nullptr;
@@ -625,6 +920,7 @@ FiniOutcome FiniCore(uint64_t rm_budget_us) {
     x.rm = g_rmRunning;
     if (x.rm) {   // GSP-RM is up (p4 this boot): UNLOADING_GUEST_DRIVER first, then the P3b sequence
         uint32_t ceFreed = 0;
+        StopCompletionIrq();
         NvDrmRetract();                                           // renderD130 refuses new opens before RM goes away
         (void)CePresentStop(rm_budget_us > 2000000, &ceFreed);   // no CE submissions once RM starts to unload
         (void)GrStopLive();                                       // GR scrubber WAR teardown + free (nouveau order)
@@ -640,6 +936,9 @@ FiniOutcome FiniCore(uint64_t rm_budget_us) {
 }
 void Fini() {
     Out o; o.raw("{\"nv_gsp\":\"fini\"");
+    if (__atomic_load_n(&g_visibleBar1, __ATOMIC_ACQUIRE) || g_staticBar1Reservation) {
+        o.ks("refused", "BAR1 is owned by renderD130 for this boot"); o.send(); return;
+    }
     if (g_finiDone) { o.ks("refused", "already ran this boot (no retry)"); o.send(); return; }
     if (!FiniReady(&o)) { o.send(); return; }
     const Front& f = g_fc.f;
@@ -706,9 +1005,8 @@ struct RmState {
 RmState* g_rm = nullptr;
 bool RmAlloc(uint32_t bytes, DmaRegion* r) {
     const uint32_t pages = (bytes + 4095) / 4096;
-    const PhysicalAddress p = PmmAllocPages(pages, MemTag::Device, KernelPid);
+    const PhysicalAddress p = PmmAllocPagesBelow(pages,1ull<<39,MemTag::Device,KernelPid);
     if (!p) return false;
-    if (p.raw() + uint64_t(pages) * 4096 > (1ull << 39)) return false;
     r->cpu = reinterpret_cast<uint8_t*>(PhysToVirt(p).raw());
     r->bus = p.raw();
     r->bytes = pages * 4096;
@@ -776,8 +1074,19 @@ uint64_t g_bar1Phys = 0;
 StaticInfo g_static;
 uint8_t g_staticRaw[kStaticInfoBytes];
 bool g_staticValid = false;
+nvdrm::VramHeap g_heap;
+IrqSpinLock g_heapLock{};
+VramLayout g_vramLayout;
+bool g_vramLayoutReady = false;
+uint64_t g_userVramBytes = 0;
+uint64_t g_nvdGartBytes = 0;
+struct GlassGartAudit {
+    uint64_t allocs = 0, frees = 0, allocated = 0, freed = 0, peak = 0;
+};
+GlassGartAudit g_glassGart;
+IrqSpinLock g_glassGartLock{};
 Bar1Map g_bar1;
-constexpr uint64_t kBar1Bytes = 256ull << 20;   // TU104 BAR1 without ReBAR (design §3.3); checked against the boot map
+constexpr uint64_t kBar1Bytes = nvbar1::kApertureBytes;   // TU104 BAR1 without ReBAR (design §3.3); checked against the boot map
 void StaticJson(Out& o, const StaticInfo& s) {
     o.k("static"); o.raw("{");
     char u[42]; FormatUuid(s.uuid, u);
@@ -828,10 +1137,10 @@ bool Bar1Read(uint64_t off, uint32_t* v) {
     *v = reinterpret_cast<volatile uint32_t*>(g_bar1ProbeVa.raw() + (off & 0xfff))[0];
     return true;
 }
-// BAR1 page-table pages (27 Nov fix): VRAM from a client FB arena [0x10ff00000, 0x110000000) that
+// BAR1 page-table pages (27 Nov fix): VRAM from a reserved client FB arena that
 // GSP-RM's static info marks client-usable (checked in Bar1MapLocked), below the GR arena; the
 // old sysmem tree stays selectable with /etc/nv-gsp-bar1-sysmem-tables for A/B.
-constexpr uint64_t kBar1PtLo = 0x10ff00000ull, kBar1PtHi = 0x110000000ull;
+constexpr uint64_t kBar1PtLo = kBar1Tables.lo, kBar1PtHi = kBar1Tables.hi;
 struct Bar1PageAlloc {
     bool vram = true;
     uint64_t next = kBar1PtLo;
@@ -859,9 +1168,15 @@ bool Bar1MapLocked(uint8_t shift) {
         g_bar1 = Bar1Map{}; g_bar1.status = "BAR1 table arena not in a client FB region"; return false;
     }
     KPrintf("nv-gsp: BAR1 identity tables in %s\n", pa.vram ? "VRAM (client FB arena 0x10ff00000)" : "sysmem (A/B)");
-    const uint64_t probes[3] = {0x0, 0x4343000, 0xff13000};   // GOP surface, a back buffer, the nv-disp instmem MiB
+    uint64_t back = 0x4343000;
+#if defined(BROOK_NV_DISPLAY)
+    if (VmmNvStaticBar1Prepared(g_bar1Phys)) back = 2 * nvbar1::kScanoutSlot;
+#endif
+    const uint64_t probes[3] = {0x0, back, 0xff13000};   // GOP, CPU-visible back slot, instmem
     g_bar1 = MapBar1Identity(g_bus, *ChipForBoot0(g_bus.rd32(0)), pa, g_static.bar1_pde, kBar1Bytes, probes, 3,
                              [](uint64_t off, uint32_t* v) { return Bar1Read(off, v); }, shift);
+    g_apertureTableEnd = pa.vram && shift == 16 && g_bar1.ok() && g_bar1.invalidated
+        ? pa.next : 0;
     g_bar1Mapped = g_bar1.committed;
     if (g_bar1Mapped) NvDispSetBar1Diag(DispPraminRd, g_bar1.pdb, g_bar1.pd3_new);   // nv_snap: PD3[0] + ring via PRAMIN
     KPrintf("nv-gsp: BAR1 identity map %s at %s (RM PD3[0] %lx -> %lx, %u ptes, probes %u/%u)\n", g_bar1.status, g_bar1.stage,
@@ -940,7 +1255,17 @@ void P4(bool keepDisplay) {
               prepare, arm, wait, g_rmSync);
     g_bus.rec = false;
     g_rmRunning = r.init_done;
-    if (r.static_ok) { g_static = r.si; memcpy(g_staticRaw, r.static_raw, kStaticInfoBytes); g_staticValid = true; }
+    if (r.static_ok) {
+        g_static = r.si;
+        memcpy(g_staticRaw, r.static_raw, kStaticInfoBytes);
+        g_staticValid = true;
+        g_vramLayoutReady = BuildVramLayout(g_static, g_heap, g_vramLayout);
+        KPrintf("nv-drm: RM VRAM layout %s, client %lu MiB, fixed exclusions %lu MiB, engine arenas %lu MiB\n",
+                g_vramLayoutReady ? "ready" : "refused",
+                (unsigned long)(g_vramLayout.rm_client_bytes >> 20),
+                (unsigned long)(g_vramLayout.fixed_client_bytes >> 20),
+                (unsigned long)((kGrArenaBytes + kCeArenaBytes) >> 20));
+    }
     bool mapped = false;
     // 27 Nov split: keep-display boot without patching RM's BAR1 page directory (/etc/nv-gsp-no-bar1-identity)
     if (lock && r.init_done && r.si.ok && PathExists("/etc/nv-gsp-no-bar1-identity"))
@@ -1003,18 +1328,35 @@ void Bar1Verb(int mode, uint8_t shift) {
         if (g_bar1Mapped) { o.ks("refused", "already mapped"); }
         else { SpinLockAcquire(lock); (void)Bar1MapLocked(shift); SpinLockRelease(lock); }
     } else if (mode == 2) {
-        if (!g_bar1Mapped) o.ks("refused", "not mapped");
+        if (__atomic_load_n(&g_visibleBar1, __ATOMIC_ACQUIRE) || g_staticBar1Reservation)
+            o.ks("refused", "BAR1 is owned by renderD130 for this boot");
+        else if (!g_bar1Mapped) o.ks("refused", "not mapped");
         else { SpinLockAcquire(lock); const bool ok = UnmapBar1Identity(g_bus, *c, g_bar1); SpinLockRelease(lock);
                g_bar1Mapped = false; o.kb("unmapped", ok); }
     }
     o.kb("mapped", g_bar1Mapped); o.kh("bar1_block", g_bus.rd32(c->reg_bar1_block)); o.kh("bar2_block", g_bus.rd32(c->reg_bar2_block));
     Bar1Json(o, g_bar1);
+    if (__atomic_load_n(&g_visibleBar1, __ATOMIC_ACQUIRE) && g_dynamicBar1) {
+        o.k("aperture"); o.raw("{");
+        o.kd("faults", __atomic_load_n(&g_apertureStats.faults, __ATOMIC_RELAXED));
+        o.kd("hits", __atomic_load_n(&g_apertureStats.hits, __ATOMIC_RELAXED));
+        o.kd("retargets", __atomic_load_n(&g_apertureStats.retargets, __ATOMIC_RELAXED));
+        o.kd("revocations", __atomic_load_n(&g_apertureStats.revocations, __ATOMIC_RELAXED));
+        o.kd("busy", __atomic_load_n(&g_apertureStats.busy, __ATOMIC_RELAXED));
+        o.kd("quarantined", __atomic_load_n(&g_apertureStats.quarantined, __ATOMIC_RELAXED));
+        o.raw("}");
+    }
     o.send();
 }
 
 // ------------------------------------------------------------------ P5 (M2)
 bool g_p5Done = false;
+uint64_t g_m3Scratch = 0;
+M3Buf g_m3Staging[2];
 CePresent g_cePresentState;   // `ce-present on`: the kept CE channel
+CePresent g_ceCaptureState;   // separate GP FIFO, semaphore and VAS for static-pool readback
+constexpr uint32_t kCeCaptureClient = m2h::kClient + 1, kCeCaptureChid = 5;
+constexpr uint64_t kCeCaptureArena = 2ull << 20;
 const char* Find(const char* h, const char* n) {
     for (; *h; ++h) { uint32_t i = 0; while (n[i] && h[i] == n[i]) ++i; if (!n[i]) return h; }
     return nullptr;
@@ -1027,7 +1369,7 @@ struct PraminIo {   // VramIo over the BAR0 window (nv_gsp_bar1.h Pramin)
 // M3 buffers: contiguous, 2 MiB aligned (one PTE per 2 MiB), never freed (once per boot).
 bool M3Sys(uint64_t bytes, M3Buf* b) {
     const uint64_t pages = (bytes + 0x1fffff) / 4096 + 512;
-    const PhysicalAddress p = PmmAllocPages(pages, MemTag::Device, KernelPid);
+    const PhysicalAddress p = PmmAllocPagesBelow(pages,1ull<<39,MemTag::Device,KernelPid);
     if (!p) return false;
     const uint64_t a = (p.raw() + 0x1fffff) & ~0x1fffffull;
     if (a + bytes > (1ull << 39)) return false;
@@ -1045,9 +1387,25 @@ void P5(uint32_t chid, bool dev, bool m3 = false) {
     if (!c || !g_rmRunning || !g_staticValid) { o.ks("refused", "GSP-RM is not running this boot"); o.send(); return; }
     if (g_p5Done) { o.ks("refused", "already ran this boot (done, or objects left behind)"); o.send(); return; }
     if (g_cePresentState.k.kept) { o.ks("refused", "ce-present holds the M2 handles (ce-present off first)"); o.send(); return; }
+    M3Plan pl; M3Result m3r;
+    if (m3) {
+        const uint64_t surf = uint64_t(pl.width) * pl.bpp * pl.height;
+        // Pin both surfaces for the boot because a timed-out CE can still
+        // have them mapped. Retry before submit reuses the same buffers.
+        const auto irq = IrqSpinLockAcquire(&g_heapLock);
+        const bool reserved = g_vramLayoutReady && surf <= kM3SurfaceBytes &&
+            (g_m3Scratch || g_heap.AllocHigh(2 * kM3SurfaceBytes, kArenaAlignment, &g_m3Scratch));
+        IrqSpinLockRelease(&g_heapLock, irq);
+        if (!reserved) { o.ks("refused", "no M3 VRAM"); o.send(); return; }
+        for (auto& buf : g_m3Staging) {
+            if (!buf.cpu && !M3Sys(surf, &buf)) { o.ks("refused", "no M3 sysmem"); o.send(); return; }
+        }
+        pl.s = g_m3Staging[0]; pl.r = g_m3Staging[1];
+        pl.v1 = g_m3Scratch; pl.v2 = pl.v1 + kM3SurfaceBytes;
+    }
     M2Inputs in;
     in.si = g_static;
-    in.vram_lo = 0x100000000ull; in.vram_hi = in.vram_lo + (1u << 20);   // 4 GiB: far from the display buffers (< 256 MiB)
+    in.vram_lo = kP5Arena.lo; in.vram_hi = kP5Arena.hi;
     in.chid = chid; in.parent_device = dev;
     auto sys = [](M2Sys* m) { DmaRegion d; if (!RmAlloc(0x1000, &d)) return false; m->cpu = d.cpu; m->bus = d.bus; m->bytes = d.bytes; return true; };
     if (!sys(&in.gpfifo) || !sys(&in.push) || !sys(&in.sem)) { o.ks("refused", "no sysmem"); o.send(); return; }
@@ -1063,15 +1421,6 @@ void P5(uint32_t chid, bool dev, bool m3 = false) {
     auto fence = [&] { FlushRange(in.sem.cpu, 64); g_bus.udelay(5); return NowUs() < fenceEnd; };
     struct SubmitSync { M2Inputs& in; void operator()() {
         FlushRange(in.gpfifo.cpu, 0x1000); FlushRange(in.push.cpu, 0x1000); FlushRange(in.sem.cpu, 0x1000); } } ss{in};
-    M3Plan pl; M3Result m3r;
-    if (m3) {
-        const uint64_t surf = uint64_t(pl.width) * pl.bpp * pl.height;
-        pl.v1 = 0x101000000ull; pl.v2 = 0x104000000ull;                   // 4 GiB + 16 / + 64 MiB, client FB
-        if (!M3Sys(surf, &pl.s) || !M3Sys(surf, &pl.r)) { SpinLockRelease(lock); o.ks("refused", "no M3 sysmem"); o.send(); return; }
-        if (!VramRangeIsClient(g_static, pl.v1, pl.v1 + 0x2000000) || !VramRangeIsClient(g_static, pl.v2, pl.v2 + 0x2000000)) {
-            SpinLockRelease(lock); o.ks("refused", "M3 VRAM not in a client FB region"); o.send(); return;
-        }
-    }
     auto flush = [](uint8_t* p, uint64_t n) { FlushRange(p, uint32_t(n)); };
     M3Extra<decltype(flush)> ex{pl, m3r, flush};
     KPrintf("nv-gsp: P5 (M2 objects, NOP + semaphore%s) starting\n", m3 ? ", M3 copy engine" : "");
@@ -1116,8 +1465,13 @@ void P5(uint32_t chid, bool dev, bool m3 = false) {
 // 4 GiB + 128 MiB), then nv-disp's head-0 presents kick copies through g_ceOps (CeKickHook/CeWaitHook). `off` and every
 // RM fini (verb or pre-reset) clear the hook under the nv-aux lock first, then free the objects.
 uint32_t g_ceOnUs = 0; const char* g_ceOnStatus = "never"; const ChipOps* g_ceChip = nullptr;
-struct CeHookSync { void operator()() {
-    FlushRange(g_cePresentState.in.gpfifo.cpu, 0x1000); FlushRange(g_cePresentState.in.push.cpu, 0x1000); } };
+struct CeHookSync {
+    CePresent& channel;
+    void operator()() {
+        FlushRange(channel.in.gpfifo.cpu, 0x1000);
+        FlushRange(channel.in.push.cpu, 0x1000);
+    }
+};
 // Kernel VA -> physical. The direct map (2 MiB pages, where nv-disp's contiguous shadow
 // lives) is linear; VMALLOC pages go through the page tables.
 uint64_t CeV2P(uintptr_t a) {
@@ -1125,16 +1479,21 @@ uint64_t CeV2P(uintptr_t a) {
     const PhysicalAddress p = VmmVirtToPhys(KernelPageTable, VirtualAddress(a));
     return p ? p.raw() : 0;
 }
-int CeKickHook(const NvCeJob& job, uint64_t* bytes, uint32_t* ticket) {   // nv-aux lock held
+int CeKickChannel(CePresent& channel, const NvCeJob& job, uint64_t* bytes, uint32_t* ticket) {
     const ChipOps* c = g_ceChip;
     if (!c || !g_rmRunning) return 0;
     Pramin<Bar0Bus> pr(g_bus, *c);
     PraminIo vio{pr};
-    CeHookSync sync;
+    CeHookSync sync{channel};
     const bool rec = g_bus.rec; g_bus.rec = false;
-    const int r = CePresentKick(g_bus, *c, vio, g_cePresentState, job, CeV2P, sync, bytes, ticket);
+    const int r = CePresentKick(g_bus, *c, vio, channel, job, CeV2P, sync, bytes, ticket);
     g_bus.rec = rec;
     pr.Restore();
+    return r;
+}
+int CeKickHook(const NvCeJob& job, uint64_t* bytes, uint32_t* ticket) {   // nv-aux lock held
+    if (job.readback_phys) return 0;
+    const int r = CeKickChannel(g_cePresentState, job, bytes, ticket);
     if (r < 0) { g_cePresentState.active = false; g_ceActiveFlag = false; KPrintf("nv-gsp: CE present kick failed (%s)\n", g_cePresentState.last_error); }
     return r;
 }
@@ -1153,25 +1512,79 @@ int CeWaitHook(uint32_t ticket, uint32_t budget_us) {   // nv-aux lock held
     return r;
 }
 const NvCeOps g_ceOps{CeKickHook, CeWaitHook};
+int CeCaptureKickHook(const NvCeJob& job, uint64_t* bytes, uint32_t* ticket) {
+    if (!job.readback_phys) return 0;
+    return CeKickChannel(g_ceCaptureState, job, bytes, ticket);
+}
+int CeCaptureWaitHook(uint32_t ticket, uint32_t budget_us) {
+    if (!g_rmRunning) return -1;
+    const int r = CePresentWait(g_bus, g_ceCaptureState, ticket, budget_us, [] { __asm__ volatile("pause"); });
+    if (r < 0) g_ceCaptureState.active = false;
+    return r;
+}
+const NvCeOps g_ceCaptureOps{CeCaptureKickHook, CeCaptureWaitHook};
+
+M2Result CeStartChannel(CePresent& cp, const ChipOps& chip, uint64_t lo, uint64_t hi,
+                        uint32_t client, uint32_t chid) {
+    cp.in = M2Inputs{};
+    cp.in.keep = &cp.k; cp.in.si = g_static; cp.in.client = client; cp.in.chid = chid;
+    cp.in.vram_lo = lo; cp.in.vram_hi = hi;
+    auto dma = [](uint32_t bytes, M2Sys* page) {
+        DmaRegion region;
+        if (!RmAlloc(bytes, &region)) return false;
+        *page = {region.cpu, region.bus, region.bytes};
+        return true;
+    };
+    if (!dma(0x1000, &cp.in.gpfifo) || !dma(0x1000, &cp.in.push) || !dma(0x1000, &cp.in.sem)) {
+        M2Result failure;
+        failure.status = "no sysmem";
+        return failure;
+    }
+    Pramin<Bar0Bus> pr(g_bus, chip);
+    PraminIo vio{pr};
+    RmWait wait;
+    g_rm->wait_deadline_us = NowUs() + 5000000;
+    GspDoorbell<Bar0Bus, RmSync> bell{g_bus, chip, g_rmSync};
+    const uint64_t fenceEnd = NowUs() + 2000000;
+    auto fence = [&] { FlushRange(cp.in.sem.cpu, 64); g_bus.udelay(5); return NowUs() < fenceEnd; };
+    CeHookSync sync{cp};
+    const M2Result result = RunM2(g_bus, chip, vio, cp.in, g_rm->ch, g_rm->rx, g_rm->rxcap,
+                                 wait, bell, dma, fence, sync, CeExtra{});
+    pr.Restore();
+    cp.active = result.ok() && cp.k.kept;
+    cp.broken = !cp.active;
+    return result;
+}
+
 // Clear the hook (nv-aux lock: no present is mid-submission afterwards), then free the objects
 // while RM runs. wait_lock=false (pre-reset): try the lock for 100 ms.
 bool CePresentStop(bool wait_lock, uint32_t* freed) {
     *freed = 0;
-    if (!g_cePresentState.k.kept && !g_cePresentState.active) return true;
+    if (!g_cePresentState.k.kept && !g_ceCaptureState.k.kept && !g_cePresentState.active) return true;
     SpinLock* lock = NvAuxSharedLock();
     bool held = false;
     if (wait_lock) { SpinLockAcquire(lock); held = true; }
     else { const uint64_t end = NowUs() + 100000; while (!(held = SpinLockTryAcquire(lock)) && NowUs() < end) __asm__ volatile("pause"); }
-    if (held) NvDispSetCePresent(nullptr);   // finishes a kicked copy, then nv-disp copies with the CPU
+    if (held) {
+#if defined(BROOK_NV_DISPLAY)
+        NvDispSetCeReadback(nullptr);
+#endif
+        NvDispSetCePresent(nullptr);
+    }
+    g_ceCaptureState.active = false;
+    if (g_ceCaptureState.inflight) g_ceCaptureState.broken = true;
     g_cePresentState.active = false; g_ceActiveFlag = false;         // (without the lock: kicks are refused from here on)
     if (held) SpinLockRelease(lock);
-    if (g_cePresentState.k.kept && g_rmRunning && g_rm) {
+    if ((g_cePresentState.k.kept || g_ceCaptureState.k.kept) && g_rmRunning && g_rm) {
         RmWait wait; g_rm->wait_deadline_us = NowUs() + 1000000;
         const ChipOps* c = ChipForBoot0(g_bus.rd32(0));
         GspDoorbell<Bar0Bus, RmSync> bell{g_bus, *c, g_rmSync};
         alignas(8) static uint8_t scratch[kRmApiBuf];
         RmApi<RmWait, GspDoorbell<Bar0Bus, RmSync>> api(g_rm->ch, g_rm->rx, g_rm->rxcap, wait, bell, scratch);
-        *freed = M2FreeKept(g_cePresentState.k, api);
+        const uint32_t captureObjects = g_ceCaptureState.k.nlive;
+        *freed = M2FreeKept(g_ceCaptureState.k, api);
+        if (*freed != captureObjects) g_ceCaptureState.broken = true;
+        *freed += M2FreeKept(g_cePresentState.k, api);
     }
     g_cePresentState.k.kept = false;
     return held;
@@ -1188,6 +1601,8 @@ void CeStatsJson(Out& o) {
       o.k("last_timeout"); o.raw("{"); o.kd("at_ms", t.at_us / 1000); o.kd("kick_age_us", t.kick_age_us); o.kd("poll_gap_us", t.poll_gap_us);
       o.kd("spin_us", t.spin_us); o.kh("sem", t.sem); o.kh("want", t.want); o.kd("polls", t.polls); o.kd("job_bytes", t.job_bytes); o.raw("}"); }
     o.kd("refused", st.refused); o.kd("timeouts", st.timeouts); o.kd("slot", cp.slot); o.kb("big_pages", cp.big);
+    o.kb("capture_active", g_ceCaptureState.active && !g_ceCaptureState.broken);
+    o.kd("capture_timeouts", g_ceCaptureState.st.timeouts);
     o.kd("wait_us_sum", st.wait_us_sum); o.kd("waits_blocked", st.waits_blocked); o.kd("inflight", cp.inflight);
     o.kh("bb_lo", cp.bb_lo); o.kh("bb_hi", cp.bb_hi); o.kd("pt_pages", cp.k.pt_pages); o.kd("ptes", cp.k.ptes);
     o.kh("arena_next", cp.k.arena.next);
@@ -1198,27 +1613,19 @@ void CePresentVerb(int mode) {   // 1 on, 2 off, 0 status
     if (mode == 1) {
         if (!c || !g_rmRunning || !g_staticValid) { o.ks("refused", "GSP-RM is not running this boot"); o.send(); return; }
         if (!g_bar1Mapped) { o.ks("refused", "BAR1 is not identity-mapped (p4 keep-display)"); o.send(); return; }
+        if (!g_vramLayoutReady) { o.ks("refused", "no validated CE VRAM arena"); o.send(); return; }
         if (g_cePresentState.k.kept || g_cePresentState.broken) { o.ks("refused", "already on, or failed this boot"); o.send(); return; }
         CePresent& cp = g_cePresentState;
-        cp.in = M2Inputs{};
-        cp.in.keep = &cp.k; cp.in.si = g_static; cp.in.chid = kM2Chid;
-        cp.in.vram_lo = 0x108000000ull; cp.in.vram_hi = cp.in.vram_lo + (8u << 20);
-        auto sys = [](M2Sys* m) { DmaRegion d; if (!RmAlloc(0x1000, &d)) return false; m->cpu = d.cpu; m->bus = d.bus; m->bytes = d.bytes; return true; };
-        if (!sys(&cp.in.gpfifo) || !sys(&cp.in.push) || !sys(&cp.in.sem)) { o.ks("refused", "no sysmem"); o.send(); return; }
         SpinLock* lock = NvAuxSharedLock();
         SpinLockAcquire(lock);
-        Pramin<Bar0Bus> pr(g_bus, *c);
-        PraminIo vio{pr};
-        RmWait wait; g_rm->wait_deadline_us = NowUs() + 5000000;
-        GspDoorbell<Bar0Bus, RmSync> bell{g_bus, *c, g_rmSync};
-        auto mthd = [](uint32_t bytes, M2Sys* m) { DmaRegion d; if (!RmAlloc(bytes, &d)) return false;
-            m->cpu = d.cpu; m->bus = d.bus; m->bytes = d.bytes; return true; };
-        const uint64_t fenceEnd = NowUs() + 2000000;
-        auto fence = [&] { FlushRange(cp.in.sem.cpu, 64); g_bus.udelay(5); return NowUs() < fenceEnd; };
-        CeHookSync ss;
         const uint64_t t0 = NowUs();
-        const M2Result m = RunM2(g_bus, *c, vio, cp.in, g_rm->ch, g_rm->rx, g_rm->rxcap, wait, bell, mthd, fence, ss, CeExtra{});
-        pr.Restore();
+#if defined(BROOK_NV_DISPLAY)
+        const bool separateCapture = VmmNvStaticBar1Prepared(g_bar1Phys);
+#else
+        const bool separateCapture = false;
+#endif
+        const uint64_t presentEnd = g_vramLayout.ce.hi - (separateCapture ? kCeCaptureArena : 0);
+        const M2Result m = CeStartChannel(cp, *c, g_vramLayout.ce.lo, presentEnd, m2h::kClient, kM2Chid);
         g_ceOnUs = uint32_t(NowUs() - t0);
         g_ceOnStatus = m.status;
         if (m.ok() && cp.k.kept) {
@@ -1227,7 +1634,16 @@ void CePresentVerb(int mode) {   // 1 on, 2 off, 0 status
             (void)g_bus.rd32(c->reg_mmu_inval_pdb_lo); (void)g_bus.rd32(c->usermode);
             g_ceChip = c; cp.active = true; g_ceActiveFlag = true; NvDispSetCePresent(&g_ceOps);
         }
-        else cp.broken = true;
+#if defined(BROOK_NV_DISPLAY)
+        if (cp.active && separateCapture && !g_ceCaptureState.broken) {
+            g_ceCaptureState = CePresent{};
+            const M2Result capture = CeStartChannel(g_ceCaptureState, *c, presentEnd, g_vramLayout.ce.hi,
+                                                    kCeCaptureClient, kCeCaptureChid);
+            if (g_ceCaptureState.active) NvDispSetCeReadback(&g_ceCaptureOps);
+            KPrintf("nv-gsp: isolated BAR1 capture CE %s at %s (chid %u)\n",
+                    capture.status, capture.stage, kCeCaptureChid);
+        }
+#endif
         SpinLockRelease(lock);
         o.ks("stage", m.stage); o.ks("status", m.status); o.kh("rm_status", m.rm_status); o.kh("ce_engine", m.ce_engine);
         o.kd("runlist", m.runlist); o.kh("token", m.token); o.kd("allocated", m.allocated); o.kd("freed", m.freed);
@@ -1276,12 +1692,21 @@ void Trace(uint32_t from) {
 }  // namespace
 
 namespace {
-void AutostartRun(bool display);
+void AutostartRun(bool display, bool dispRm = false);
 void AutostartHeadlessThread(void*) {
     SchedulerSleepMs(10000);   // root filesystem, USB system and network first
     AutostartRun(false);
 }
+void AutostartDispRmThread(void*) { AutostartRun(false, true); }
 }  // namespace
+#if defined(BROOK_NV_DISPLAY)
+void NvGspPrepareStaticBar1(const BootProtocol* boot) {
+    const auto config = Bar1BootOptions();
+    if (config.pool && !config.strict && !config.aperture &&
+        !MarkerSet("/etc/nv-disp-rm") && !PathExists("/etc/nv-gsp-no-ce-present"))
+        VmmPrepareNvStaticBar1(boot);
+}
+#endif
 void NvGspAutostart() { AutostartRun(true); }
 // Headless boot (no GOP, BootTimingHeadless): GSP-RM still boots, with a plain p4 (no heads to
 // keep) and no CE present; the GPU works without displays and RM's power management still
@@ -1290,19 +1715,38 @@ void NvGspAutostartHeadless() {
     Process* t = KernelThreadCreate("nv_gsp_auto", AutostartHeadlessThread, nullptr, 3);
     if (t) SchedulerAddProcess(t); else KPrintf("nv-gsp: headless autostart thread failed\n");
 }
+void NvGspAutostartDispRm() {
+    Process* t = KernelThreadCreate("nv_gsp_auto", AutostartDispRmThread, nullptr, 3);
+    if (t) SchedulerAddProcess(t); else KPrintf("nv-gsp: RM display autostart thread failed\n");
+}
 namespace {
 // ---- RM async events outside RPCs (26 Nov): every 500 ms, when no verb runs and the nv-aux
 // lock is free, drain the message queue and log each event with its tick. RC (exceptType =
 // Xid), MMU fault and OS error records are decoded; LIBOS prints are only counted. With
 // /etc/nv-gsp-pstate-poll, GET_CURRENT_PSTATE every 5 s on RM's internal subdevice, logged on
 // change (off by default until it is shown safe on its own).
+void TelemetryStart(bool forced);   // the 1 Hz telemetry sampler (below, with `perf status`)
 struct NoWait { bool operator()() { return false; } };
 // Events captured under the nv-aux lock (RPC waits and the drainer), logged by the drainer later.
 constexpr uint32_t kEvPend = 16, kEvPendBytes = 1536;   // NOCAT records are 1244 B
 alignas(8) uint8_t g_evPend[kEvPend][kEvPendBytes];
 uint32_t g_evPendLen[kEvPend], g_evPendN = 0;
+constexpr uint32_t kDpDisplayObject = 0x00730000;
+constexpr uint32_t kDpHpdObject = 0x007e0000, kDpIrqObject = 0x007e0001;
+bool g_dispObjectAllocated = false;   // NVC570 (NvGspDispControlLocked)
+bool g_dpDisplayAllocated = false, g_dpHpdSubscribed = false, g_dpIrqSubscribed = false;
+uint32_t g_dpEventMask = 0;
+// nv-disp's once-a-second work (`nv-disp underflow watch on`): called by the drainer below with
+// the nv-aux lock and g_busy held, so it may issue RM controls (NvGspDispControlLocked).
+void (*volatile g_secondHook)() = nullptr;
+
 void RuntimeEvent(const uint8_t* m, uint32_t len) {   // nv-aux lock held
     const uint32_t fn = Get32(m + offsetof(rm570::rpc_message_header_v, function));
+    if (fn == rm570::NV_VGPU_MSG_EVENT_POST_EVENT && len >= kRpcHdr) {
+        g_dpEventMask |= nvdisp::DpRmEventMask(m + kRpcHdr, len - kRpcHdr, g_static.h_internal_client,
+                                            g_dpHpdSubscribed ? kDpHpdObject : 0,
+                                            g_dpIrqSubscribed ? kDpIrqObject : 0);
+    }
     if (fn == rm570::NV_VGPU_MSG_EVENT_GSP_RUN_CPU_SEQUENCER && g_rm && len > kRpcHdr) {
         // GSP-RM asks the CPU to run a register sequence (nouveau r535_gsp_msg_run_cpu_sequencer)
         const ChipOps* c = ChipForBoot0(g_bus.rd32(0));
@@ -1418,14 +1862,19 @@ void EventThread(void*) {
                 } else ++g_liveEv.pstate_errors;
                 g_liveEv.total += api.ev.total; g_liveEv.rc += api.ev.rc; g_liveEv.mmu += api.ev.mmu_fault;
             }
+            if (ticks % 2 == 0 && g_staticValid)
+                if (void (*hook)() = __atomic_load_n(&g_secondHook, __ATOMIC_ACQUIRE)) hook();
         }
         SpinLockRelease(lock);
         __atomic_store_n(&g_busy, 0u, __ATOMIC_RELEASE);
         for (uint32_t i = 0; i < npend; ++i) LogEvent(pend[i], pend_len[i]);
         npend = 0;
-        for (const uint32_t n = g_slowReadN < kSlowReads ? g_slowReadN : kSlowReads; g_slowReadLogged < n; ++g_slowReadLogged) {
+        const uint32_t claimed = __atomic_load_n(&g_slowReadN, __ATOMIC_RELAXED);
+        for (const uint32_t n = claimed < kSlowReads ? claimed : kSlowReads; g_slowReadLogged < n; ++g_slowReadLogged) {
             const SlowRead& sr = g_slowRead[g_slowReadLogged];
-            KPrintf("nv-gsp: slow BAR0 read 0x%x took %u us at %lu ms\n", sr.off, sr.us, (unsigned long)sr.at_ms);
+            if (!__atomic_load_n(&sr.ready, __ATOMIC_ACQUIRE)) break;
+            KPrintf("nv-gsp: slow BAR0 read 0x%x took %u us at %lu ms (%s)\n", sr.off, sr.us,
+                    (unsigned long)sr.at_ms, sr.operation ? sr.operation : "unlabelled");
         }
     }
 }
@@ -1439,13 +1888,19 @@ void EventThreadStart() {
 }  // namespace
 
 namespace {
-void AutostartRun(bool display) {
+void PerfHoldBoot();
+bool g_imageGpuStats;
+// dispRm (/etc/nv-disp-rm boot): no direct heads (display stays false for the fence and CE
+// present), but P4 runs keep-display so BAR1 is identity-mapped and the GOP software path keeps
+// reaching VRAM. The compositor's scanout lock is held across P4 instead of the presenter's
+// nv-aux deferral: no CPU write reaches BAR1 while RM switches it to virtual mode.
+void AutostartRun(bool display, bool dispRm) {
     if (!MarkerSet("/etc/nv-gsp")) { g_autostart.status = "no /etc/nv-gsp"; return; }
     // 27 Nov display A/B split: nv-disp keeps driving the heads, but GSP-RM boots as if headless
     // (plain p4: no keep-display, no BAR1 identity map, no CE present, no head-0 fence).
     if (display && PathExists("/etc/nv-gsp-headless-p4")) { KPrintf("nv-gsp: autostart headless p4 with nv-disp running (/etc/nv-gsp-headless-p4)\n"); display = false; }
     if (PathExists("/etc/nv-gsp-no-autostart")) { g_autostart.status = "opted out"; KPrintf("nv-gsp: autostart off (/etc/nv-gsp-no-autostart)\n"); return; }
-    if (display) SchedulerSleepMs(3000);   // let the desktop settle after the head bring-up
+    if (display || dispRm) SchedulerSleepMs(3000);   // let the desktop settle after the head bring-up
     bool got = false;
     for (int i = 0; i < 100 && !(got = !__atomic_exchange_n(&g_busy, 1u, __ATOMIC_ACQUIRE)); ++i) SchedulerSleepMs(100);
     if (!got) { g_autostart.status = "busy (a verb held the GPU)"; return; }
@@ -1455,9 +1910,16 @@ void AutostartRun(bool display) {
     // Fence head-0 flips across the RM bring-up and CE present on (26 Nov: window 0 was re-armed
     // with a foreign ISO ctxdma 0xfb000000 while flips ran, and head 0 died with an exception).
     const NvHead0Arm before = display ? NvDispHead0Fence(true, "p4 start") : NvHead0Arm{};
-    P4(display);   // keep-display only when heads are lit
+    if (dispRm) CompositorLockScanoutForDisplayChange();
+    P4(display || dispRm);   // keep-display only when heads are lit (or the firmware's are kept)
+    if (dispRm) CompositorUnlockScanoutForDisplayChange();
     g_autostart.p4_us = NowUs() - t0;
-    if (!display) g_autostart.status = g_rmRunning ? "rm (headless)" : "p4 failed (no RM)";
+    if (dispRm) {
+        g_autostart.status = !g_rmRunning ? "p4 failed (no RM)" : g_bar1Mapped ? "rm (RM display boot, BAR1 identity)"
+                                                                               : "rm (RM display boot), BAR1 NOT mapped";
+        if (g_rmRunning && !g_bar1Mapped)
+            KPrintf("nv-gsp: RM display boot without the BAR1 identity map: GOP framebuffer writes no longer reach VRAM\n");
+    } else if (!display) g_autostart.status = g_rmRunning ? "rm (headless)" : "p4 failed (no RM)";
     else if (g_rmRunning && g_bar1Mapped && PathExists("/etc/nv-gsp-no-ce-present")) {
         g_autostart.status = "rm up, CE present off (/etc/nv-gsp-no-ce-present)";   // 27 Nov display A/B split
     } else if (g_rmRunning && g_bar1Mapped) {
@@ -1470,19 +1932,34 @@ void AutostartRun(bool display) {
             KPrintf("nv-gsp: head 0 window ARM changed across the RM bring-up: iso %x -> %x, offset %x -> %x, live %d -> %d\n",
                     before.iso, after.iso, before.offset, after.offset, before.live ? 1 : 0, after.live ? 1 : 0);
     }
+    if (g_rmRunning && g_vramLayoutReady) {
+        PerfHoldBoot();   // on (display mode) unless /etc/nv-perf-hold-off
+        constexpr char statsFlag[] = "nv-drm-gpu-stats";
+        const auto stats = BootFeatureRuntimeInitial(statsFlag, features::Platform::Nvidia);
+        g_imageGpuStats = MarkerSet("/etc/nv-drm-gpu-stats");
+        const bool enabled = stats.data ? features::Matches(stats, "on") : g_imageGpuStats;
+        nvgpustats::g_stats.SetHooks(&g_gpuStatsHooks);
+        if (stats.data || enabled) NvdSetGpuStats(enabled);
+        if (stats.data && nvgpustats::g_stats.Enabled() == enabled) BootFeatureApplied(statsFlag);
+        if (stats.data || enabled)
+            KPrintf("nv-drm: GPU statistics %s (%s); read with `nv-gsp gpu stats`\n",
+                    enabled ? "on" : "off", stats.data ? "features" : "/etc/nv-drm-gpu-stats");
+    }
     g_outQuiet = false;
     __atomic_store_n(&g_busy, 0u, __ATOMIC_RELEASE);
     if (g_rmRunning) {
         g_rmEventHook = RuntimeEvent;
         EventThreadStart();
+        TelemetryStart(false);   // opt out: /etc/nv-gsp-no-telemetry
+    }
+    if (g_rmRunning && g_vramLayoutReady) {
         // M5.1: publish the device for renderD130 (Mesa NVK). Classes: what nouveau lists for a
         // TU104 channel (3D, compute, copy, 2D, inline-to-memory). GPC/TPC: RTX 2080 (6 / 46);
         // TODO read them from RM (GR info) once a safe control is chosen.
         nvdrm::DeviceInfo d;
         const uint32_t boot0 = g_bus.rd32(0);
         d.chipset = uint16_t((boot0 >> 20) & 0x1ff); d.revision = uint8_t(boot0 & 0xff); d.pci_device = 0x1e87;
-        d.vram_bytes = g_static.fb_length; d.vram_user = g_static.usable_hi > g_static.usable_lo ? g_static.usable_hi - g_static.usable_lo : 0;
-        d.bar1_bytes = kBar1Bytes;
+        d.vram_bytes = g_static.fb_length;
         // GR geometry from RM, as nouveau r570 does (GPU_GET_FERMI_GPC_INFO / _TPC_INFO on the internal
         // subdevice): GRAPH_UNITS = gpcs | tpcs << 8. 27 Nov: we hard-coded 46 "TPCs"; the RTX 2080 has
         // 46 SMs = 23 TPCs, and NVK sizes SLM and per-TPC state from this.
@@ -1516,7 +1993,78 @@ void AutostartRun(bool display) {
         d.nclasses = 5;
         const char chip[] = "TU104", name[] = "NVIDIA GeForce RTX 2080";
         __builtin_memcpy(d.chip, chip, sizeof(chip)); __builtin_memcpy(d.name, name, sizeof(name));
-        d.bar1_bytes = 0;   // no CPU-visible VRAM window yet (BAR1 is the 256 MiB identity map): VRAM|MAPPABLE -> GART
+        const auto bar1 = Bar1BootOptions();
+        d.bar1_pool_programs = bar1.programs;
+        const bool staticPool = bar1.pool;
+        const bool legacyBar = bar1.strict;
+        const bool aperture = bar1.aperture;
+        const bool staticEligible = staticPool && display && !dispRm && !legacyBar && !aperture;
+        d.legacy_mappable_gart = !legacyBar;
+        if (staticEligible || legacyBar) {
+            // Exclude concurrent debug verbs while qualifying the live BAR.
+            bool locked = false;
+            for (int i = 0; i < 50 && !(locked = !__atomic_exchange_n(&g_busy, 1u, __ATOMIC_ACQUIRE)); ++i)
+                SchedulerSleepMs(10);
+            if (locked) {
+                d.bar1_bytes = EnableVisibleBar1(staticEligible, aperture);
+                __atomic_store_n(&g_busy, 0u, __ATOMIC_RELEASE);
+            }
+        }
+        d.fixed_bar_gart_overflow = staticEligible && d.bar1_bytes == nvbar1::kStaticBytes;
+        if (d.fixed_bar_gart_overflow) {
+            d.legacy_mappable_gart = false;
+            BootFeatureApplied("nv-drm-bar1-programs");
+            BootFeatureApplied("nv-drm-bar1-max-bo-kib");
+        }
+        const auto mode = NvidiaFlag("nv-drm-bar1-mode");
+        if ((features::Matches(mode, "legacy") && !d.bar1_bytes) ||
+            (features::Matches(mode, "strict") && d.bar1_bytes && !g_dynamicBar1) ||
+            (features::Matches(mode, "pool") && d.fixed_bar_gart_overflow) ||
+            (features::Matches(mode, "aperture") && g_dynamicBar1))
+            BootFeatureApplied("nv-drm-bar1-mode");
+        if (staticPool && !d.fixed_bar_gart_overflow) {
+            d.bar1_pool_programs = {};
+            KPrintf("nv-drm: /etc/nv-drm-bar1-pool not admitted (%s)\n",
+                    staticEligible ? "aperture qualification failed" : "conflicting display or BAR1 mode");
+        }
+        KPrintf("nv-drm: BAR1 host-visible %lu MiB, VRAM|MAPPABLE policy %s\n",
+                (unsigned long)(d.bar1_bytes >> 20),
+                d.legacy_mappable_gart ? "legacy GART compatibility" :
+                d.fixed_bar_gart_overflow ? "fixed VRAM, GART overflow if requested" : "strict VRAM");
+        if (d.fixed_bar_gart_overflow && d.bar1_pool_programs.max_bo_kib)
+            KPrintf("nv-drm: BAR1 pool maximum BO %u KiB\n", d.bar1_pool_programs.max_bo_kib);
+        // Turing uses a fixed 64 KiB LPT geometry even in the 2 MiB mode.
+        if (const auto* ops = ChipForBoot0(boot0);
+            ops && VmPages<M2PtMem<PraminIo>>::Supported(*ops->gmmu)) {
+            const auto pages = NvidiaFlag("nv-drm-pages");
+            if (pages.data) {
+                g_nvdPageShift = features::Matches(pages, "2m") ? 21 : features::Matches(pages, "64k") ? 16 : 12;
+                g_nvdPageExperiment = true;
+                BootFeatureApplied("nv-drm-pages");
+            } else if (MarkerSet("/etc/nv-drm-pages-2m")) { g_nvdPageShift = 21; g_nvdPageExperiment = true; }
+            else if (MarkerSet("/etc/nv-drm-pages-64k")) { g_nvdPageShift = 16; g_nvdPageExperiment = true; }
+            else g_nvdPageExperiment = MarkerSet("/etc/nv-drm-pages-4k");
+        }
+        d.vm_max_page_shift = g_nvdPageShift;
+        d.tu102_page_experiment = g_nvdPageExperiment;
+        d.tiled_bos = MarkerSet("/etc/nv-drm-tiled-bo");
+        if (d.tiled_bos) KPrintf("nv-drm: tiled BOs reported (HAS_VMA_TILEMODE): NVK exposes DRM format modifiers\n");
+        g_nvGlassPriority = MarkerSet("/etc/nv-glass-priority");
+        // NVK's ordinary VRAM heap excludes the separate BAR-backed type.
+        const auto irq = IrqSpinLockAcquire(&g_heapLock);
+        g_userVramBytes = g_heap.Total() - kCeArenaBytes - kGrArenaBytes -
+                          (g_dynamicBar1 ? kApertureHeapBytes : 0) - g_staticBar1Reservation;
+        d.vram_user = g_userVramBytes;
+        const auto largest = g_heap.LargestFree();
+        IrqSpinLockRelease(&g_heapLock, irq);
+        KPrintf("nv-drm: VRAM heap %lu MiB general / %lu MiB BAR, largest ordinary extent %lu MiB\n",
+                (unsigned long)(d.vram_user >> 20), (unsigned long)(d.bar1_bytes >> 20),
+                (unsigned long)(largest >> 20));
+        const auto gartL2 = NvidiaFlag("nv-drm-gart-l2cache");
+        const bool tu104 = d.chipset == 0x164;
+        g_nvdGartL2Cache = d.gart_l2_cache = tu104 && (!gartL2.data || features::Matches(gartL2, "on"));
+        if (tu104) BootFeatureApplied("nv-drm-gart-l2cache");
+        if (d.gart_l2_cache) KPrintf("nv-drm: GART L2 caching enabled with EXEC cache maintenance\n");
         NvDrmPublish(d, &g_nvdBackend);
     }
     KPrintf("nv-gsp: autostart %s (p4 %lu us, ce %lu us)\n", g_autostart.status, (unsigned long)g_autostart.p4_us,
@@ -1533,7 +2081,7 @@ void AutostartRun(bool display) {
 namespace {
 // ------------------------------------------------------------------ M4: GR
 // `gr golden` (once per boot, after p4): context-buffer info, the golden context (TURING_A on
-// an RM-managed-VAS channel), the TU10x scrubber. VRAM from [4 GiB + 256 MiB, +512 MiB).
+// an RM-managed-VAS channel), the TU10x scrubber. VRAM from the reserved GR arena.
 GrState g_gr; GrResult g_grLast; bool g_grTried = false;
 uint32_t GrStopLive() {
     if (!g_gr.up || !g_rmRunning || !g_rm) return 0;
@@ -1767,17 +2315,304 @@ void PerfWatchVerb(uint32_t ms, uint32_t secs) {
     if (t) SchedulerAddProcess(t); else { g_perfWatch.running = false; o.ks("refused", "thread start failed"); o.send(); return; }
     o.kd("period_ms", ms); o.kd("seconds", secs); o.ks("output", "kernel log: perf_watch lines on change, perf_watch_done at the end"); o.send();
 }
-void PerfVerb(int mode) {   // 0 status, 1 boost (internal 2X), 2 clear, 3 boost public (PERF_BOOST)
-    Out o; o.raw("{\"nv_gsp\":\"perf\"");
+// ---- 29 Nov read-only telemetry (nv_gpu_telemetry.h): pstate, PMU perfmon utilisation, RM link,
+// die temperature, PCIe link of both ends, nv-drm VRAM/GART placement. No clocks: this firmware
+// exports no CLK/PERF_LIMITS/PMGR/THERMAL control (perf-p8-research.md 4.1).
+// Upstream port of the GPU: the type-1 function on bus 0 whose secondary bus is the GPU's.
+struct PciFn { uint8_t bus = 0, dev = 0, fn = 0; bool ok = false; };
+uint8_t PcieCapOf(uint8_t b, uint8_t d, uint8_t f) {
+    if (!(PciConfigRead16(b, d, f, 6) & 0x10)) return 0;
+    uint8_t o = PciConfigRead8(b, d, f, 0x34) & 0xfc;
+    for (unsigned k = 0; o >= 0x40 && k < 48; ++k) { if (PciConfigRead8(b, d, f, o) == 0x10) return o; o = PciConfigRead8(b, d, f, uint8_t(o + 1)) & 0xfc; }
+    return 0;
+}
+nvtelem::PcieLink ReadPcieLink(const PciFn& p) {
+    if (!p.ok) return {};
+    const uint8_t c = PcieCapOf(p.bus, p.dev, p.fn);
+    if (!c) return {};
+    return nvtelem::DecodePcie(PciConfigRead32(p.bus, p.dev, p.fn, uint8_t(c + 0x0c)), PciConfigRead16(p.bus, p.dev, p.fn, uint8_t(c + 0x12)),
+                               PciConfigRead16(p.bus, p.dev, p.fn, uint8_t(c + 0x30)));
+}
+struct TelemetryPci { PciFn gpu, port; bool looked = false; };
+TelemetryPci g_telemPci;
+const TelemetryPci& TelemetryPciFns() {   // callers hold g_busy; the first one fills it
+    TelemetryPci& t = g_telemPci;
+    if (t.looked) return t;
+    TelemetryPci n;
+    for (uint32_t i = 0; i < PciBootInventoryCount() && !n.gpu.ok; ++i) {
+        PciBootEntry e{};
+        if (PciBootInventoryRead(i, &e) && e.device.vendorId == 0x10de && e.device.classCode == 0x03 && e.device.fn == 0) {
+            n.gpu.bus = e.device.bus; n.gpu.dev = e.device.dev; n.gpu.ok = true;
+        }
+    }
+    for (uint32_t d = 0; n.gpu.ok && d < 32 && !n.port.ok; ++d)
+        for (uint32_t f = 0; f < 8 && !n.port.ok; ++f) {
+            if ((PciConfigRead32(0, uint8_t(d), uint8_t(f), 0) & 0xffff) == 0xffff) continue;
+            if ((PciConfigRead8(0, uint8_t(d), uint8_t(f), 0x0e) & 0x7f) == 1 && PciConfigRead8(0, uint8_t(d), uint8_t(f), 0x19) == n.gpu.bus) {
+                n.port.dev = uint8_t(d); n.port.fn = uint8_t(f); n.port.ok = true;
+            }
+        }
+    n.looked = true;
+    t = n;
+    return t;
+}
+// nv-drm owners, largest first, with the process name; totals over all owners. Takes the
+// owner registry mutex: never call with the nv-aux lock held.
+constexpr uint32_t kTelemOwners = 16;
+uint32_t TelemetryOwners(nvtelem::OwnerBytes* rows, uint32_t cap, uint64_t& vram, uint64_t& gart) {
+    static nvdrm::MemoryOwnerSnapshot snap[kTelemOwners];   // callers hold g_busy
+    const uint32_t total = NvDrmMemoryOwners(snap, kTelemOwners, 0);
+    const uint32_t n = total < kTelemOwners ? total : kTelemOwners;
+    vram = gart = 0;
+    uint32_t w = 0;
+    for (uint32_t i = 0; i < n; ++i) {
+        const auto& c = snap[i].counters;
+        vram += c.vram_bytes; gart += c.gart_bytes;
+        if (c.closed || (!c.vram_bytes && !c.gart_bytes) || w >= cap) continue;
+        nvtelem::OwnerBytes& r = rows[w++];
+        r = nvtelem::OwnerBytes{}; r.pid = snap[i].pid; r.vram = c.vram_bytes; r.gart = c.gart_bytes; r.fallbacks = c.vram_fallbacks;
+        r.bar = c.bar_pool_bytes; r.bar_overflows = c.bar_overflows;
+        if (Process* p = ProcessFindByPid(uint16_t(snap[i].pid)))
+            for (uint32_t k = 0; k + 1 < sizeof(r.comm) && k < sizeof(p->comm) && p->comm[k]; ++k) r.comm[k] = p->comm[k];
+    }
+    nvtelem::SortOwners(rows, w);
+    return w;
+}
+// RM part of a sample, nv-aux lock held: pstate, RM link status, and (with util) the GPUMON
+// perfmon ring summarised after `after_ns`. The 55,888-byte request and reply need their own
+// scratch (both users hold the nv-aux lock).
+alignas(8) uint8_t g_telemScratch[sizeof(rm570::rpc_gsp_rm_control_v03_00) + nvtelem::kUtilParamsBytes + 64];
+alignas(8) uint8_t g_telemUtil[nvtelem::kUtilParamsBytes];
+struct TelemRm { bool pstate_ok = false, link_ok = false, util_ok = false; uint32_t util_status = 0; };
+TelemRm TelemetryRmRead(LiveRmApi& api, uint32_t hc, uint32_t hs, nvtelem::Sample& s, bool util, uint64_t after_ns) {
+    TelemRm r;
+    uint32_t ps = 0;
+    r.pstate_ok = api.Control(hc, hs, 0x20802068u, &ps, sizeof(ps));   // PERF_GET_CURRENT_PSTATE
+    PerfBusInfo bi; r.link_ok = PerfBusInfoRead(api, hc, hs, bi);
+    s.rm = r.pstate_ok; s.pstate_mask = r.pstate_ok ? ps : 0; s.rm_link = r.link_ok ? bi.v[0] : ~0u;
+    if (util) {
+        uint8_t* const buf = api.buf; const uint32_t cap = api.bufcap;
+        api.buf = g_telemScratch; api.bufcap = sizeof(g_telemScratch);
+        nvtelem::UtilRequest(g_telemUtil);
+        r.util_ok = api.Control(hc, hs, 0x20802096u, g_telemUtil, nvtelem::kUtilParamsBytes) &&   // PERF_GET_GPUMON_PERFMON_UTIL_SAMPLES_V2
+                    nvtelem::SummariseUtil(g_telemUtil, nvtelem::kUtilParamsBytes, after_ns, s.util);
+        r.util_status = api.status;
+        api.buf = buf; api.bufcap = cap;
+    }
+    return r;
+}
+// The 1 Hz sampler, started with the RM event drainer. Without RM sampling (the default) it
+// reads only the die temperature (one BAR0 read under the nv-aux lock), PCIe config space of
+// both ends and nv-drm's owner counters. With `perf sample rm on` (or /etc/nv-gsp-telemetry-rm
+// at start) it adds pstate and the RM link every second and the GPUMON ring every 4 s (the
+// ring holds 10 s); those RPCs run under the nv-aux lock and the time held is reported.
+struct TelemetryState { volatile bool started = false, rm = false; uint32_t samples = 0, skipped = 0, rm_errors = 0, util_errors = 0;
+                        uint32_t rm_us_last = 0, rm_us_max = 0, util_status = 0; uint64_t util_after_ns = 0; nvtelem::Util util; };
+TelemetryState g_telem;
+nvtelem::Published g_telemPub;
+void TelemetryThread(void*) {
+    TelemetryState& st = g_telem;
+    for (uint32_t tick = 0;; ++tick) {
+        SchedulerSleepMs(1000);
+        if (!g_rmRunning || !g_rm || g_finiDone) continue;
+        if (__atomic_exchange_n(&g_busy, 1u, __ATOMIC_ACQUIRE)) { ++st.skipped; continue; }   // a verb is talking to RM
+        nvtelem::Sample s;
+        TelemetryOwners(nullptr, 0, s.vram_bytes, s.gart_bytes);
+        const TelemetryPci& pci = TelemetryPciFns();
+        s.gpu = ReadPcieLink(pci.gpu); s.port = ReadPcieLink(pci.port);
+        SpinLock* lock = NvAuxSharedLock();
+        if (!SpinLockTryAcquire(lock)) { __atomic_store_n(&g_busy, 0u, __ATOMIC_RELEASE); ++st.skipped; continue; }
+        s.temp_mc = nvtelem::DecodeTempMilliC(g_bus.rd32(nvtelem::kTempReg));
+        NvDispUnderflowSnapshotLocked(s.uf);
+        const ChipOps* c = st.rm && g_staticValid ? ChipForBoot0(g_bus.rd32(0)) : nullptr;
+        if (c) {
+            const uint64_t t0 = NowUs();
+            RmWait wait; g_rm->wait_deadline_us = NowUs() + 1000000;
+            GspDoorbell<Bar0Bus, RmSync> bell{g_bus, *c, g_rmSync};
+            alignas(8) static uint8_t scratch[kRmApiBuf];
+            LiveRmApi api(g_rm->ch, g_rm->rx, g_rm->rxcap, wait, bell, scratch);
+            const bool util = tick % 4 == 0;
+            const TelemRm r = TelemetryRmRead(api, g_static.h_internal_client, g_static.h_internal_subdevice, s, util, st.util_after_ns);
+            g_liveEv.total += api.ev.total; g_liveEv.rc += api.ev.rc; g_liveEv.mmu += api.ev.mmu_fault;
+            if (!r.pstate_ok || !r.link_ok) ++st.rm_errors;
+            if (util) {
+                st.util_status = r.util_status;
+                if (!r.util_ok) ++st.util_errors;
+                else if (s.util.samples) { st.util = s.util; st.util_after_ns = s.util.newest_ns; }
+            }
+            st.rm_us_last = uint32_t(NowUs() - t0); if (st.rm_us_last > st.rm_us_max) st.rm_us_max = st.rm_us_last;
+        }
+        SpinLockRelease(lock);
+        __atomic_store_n(&g_busy, 0u, __ATOMIC_RELEASE);
+        if (s.rm) s.util = st.util;   // the newest GPUMON window (up to 4 s old)
+        s.at_ms = NowUs() / 1000; s.seq = ++st.samples;
+        g_telemPub.Publish(s);
+    }
+}
+void TelemetryStart(bool forced) {
+    if (!forced && PathExists("/etc/nv-gsp-no-telemetry")) { KPrintf("nv-gsp: telemetry sampler off (/etc/nv-gsp-no-telemetry)\n"); return; }
+    if (__atomic_exchange_n(&g_telem.started, true, __ATOMIC_ACQ_REL)) return;
+    if (PathExists("/etc/nv-gsp-telemetry-rm")) g_telem.rm = true;
+    Process* t = KernelThreadCreate("nv_gpu_telem", TelemetryThread, nullptr, 2);
+    if (t) SchedulerAddProcess(t); else { g_telem.started = false; KPrintf("nv-gsp: telemetry thread failed\n"); }
+}
+void OutLink(Out& o, const char* key, const nvtelem::PcieLink& l, const PciFn& f) {
+    o.k(key); o.raw("{");
+    o.kb("valid", l.valid);
+    if (l.valid) {
+        o.kd("gts_x10", nvtelem::GtsTenths(l.speed)); o.kd("width", l.width);
+        o.kd("cap_gts_x10", nvtelem::GtsTenths(l.cap_speed)); o.kd("cap_width", l.cap_width);
+        o.kd("target_gts_x10", nvtelem::GtsTenths(l.target_speed)); o.kb("training", l.training);
+    }
+    o.kd("bus", f.bus); o.kd("dev", f.dev); o.kd("fn", f.fn);
+    o.raw("}");
+}
+// `perf status`'s telemetry block; `s` carries the RM fields the caller read under the lock.
+void OutTelemetry(Out& o, const nvtelem::Sample& s, const TelemRm& r, const nvtelem::OwnerBytes* rows, uint32_t nrows) {
+    o.k("telemetry"); o.raw("{");
+    const int p = nvtelem::PstateIndex(s.pstate_mask);
+    if (p >= 0) o.kd("pstate", uint32_t(p)); else o.ks("pstate", "unknown");
+    if (s.temp_mc != nvtelem::kNoTemp) o.kd("temp_mc", uint32_t(s.temp_mc < 0 ? 0 : s.temp_mc)); else o.ks("temp_mc", "unknown");
+    o.k("util"); o.raw("{");
+    o.kb("ok", r.util_ok); o.kh("status", r.util_status); o.kd("samples", s.util.samples);
+    o.kd("window_ms", s.util.newest_ns > s.util.oldest_ns ? (s.util.newest_ns - s.util.oldest_ns) / 1000000 : 0);
+    o.kd("gr_x100", s.util.avg[nvtelem::kGr]); o.kd("gr_max_x100", s.util.max[nvtelem::kGr]);
+    o.kd("fb_x100", s.util.avg[nvtelem::kFb]); o.kd("fb_max_x100", s.util.max[nvtelem::kFb]);
+    o.kd("nvenc_x100", s.util.avg[nvtelem::kNvenc]); o.kd("nvdec_x100", s.util.avg[nvtelem::kNvdec]);
+    o.raw("}");
+    o.k("pcie"); o.raw("{");
+    const TelemetryPci& pci = TelemetryPciFns();
+    OutLink(o, "gpu", s.gpu, pci.gpu); OutLink(o, "port", s.port, pci.port);
+    if (s.rm_link != ~0u) { o.kd("rm_gts_x10", nvtelem::GtsTenths(nvtelem::RmLinkSpeed(s.rm_link))); o.kd("rm_width", nvtelem::RmLinkWidth(s.rm_link)); }
+    o.raw("}");
+    o.k("memory"); o.raw("{");
+    o.kd("vram_bytes", s.vram_bytes); o.kd("gart_bytes", s.gart_bytes);
+    o.kd("gart_permille", nvtelem::Permille(s.gart_bytes, s.vram_bytes + s.gart_bytes));
+    nvdrm::MemoryStats memory{};
+    if (NvdMemoryStats(nullptr, &memory)) {
+        o.kd("bar_bytes", memory.visible_bytes);
+        o.kd("bar_free_bytes", memory.visible_free_bytes);
+    }
+    o.k("owners"); o.raw("[");
+    for (uint32_t i = 0; i < nrows; ++i) {
+        const auto& w = rows[i];
+        if (i) o.raw(",");
+        o.raw("{"); o.kd("pid", w.pid); o.ks("comm", w.comm); o.kd("vram_mib", w.vram >> 20); o.kd("gart_mib", w.gart >> 20);
+        o.kd("gart_permille", nvtelem::Permille(w.gart, w.vram + w.gart)); o.kd("gart_fallbacks", w.fallbacks);
+        o.kd("bar_bytes", w.bar); o.kd("bar_overflows", w.bar_overflows); o.raw("}");
+    }
+    o.raw("]}");
+    o.k("sampler"); o.raw("{");
+    o.kb("running", g_telem.started); o.kb("rm", g_telem.rm); o.kd("samples", g_telem.samples); o.kd("skipped", g_telem.skipped);
+    o.kd("rm_errors", g_telem.rm_errors); o.kd("util_errors", g_telem.util_errors); o.kh("util_status", g_telem.util_status);
+    o.kd("rm_us_last", g_telem.rm_us_last); o.kd("rm_us_max", g_telem.rm_us_max);
+    o.raw("}");
+    {   // the totals the display poll keeps (nv_disp_underflow.h); no RM control
+        nvdisp::JsonBuf<768> u; nvdisp::UnderflowSnapJson(u, s.uf);
+        o.k("underflow"); o.raw(u.t);
+    }
+    o.ks("verdict", nvtelem::Verdict(s));
+    o.ks("clocks", "unavailable: GSP-RM 570.144 TU10x exports no CLK, PERF_LIMITS, PMGR or THERMAL controls; pstate is the clock proxy");
+    o.raw("}");
+}
+// `perf sample on|rm on|rm off|status`: the 1 Hz sampler (it runs from RM start unless
+// /etc/nv-gsp-no-telemetry; on starts it anyway) and its RM part (off by default). status prints
+// the newest published sample as the /proc/brook_gpu lines.
+void PerfSampleVerb(const char* arg) {
+    Out o; o.raw("{\"nv_gsp\":\"perf sample\"");
+    if (!g_rmRunning) { o.ks("refused", "GSP-RM is not running this boot"); o.send(); return; }
+    if (!strcmp(arg, "on")) TelemetryStart(true);
+    else if (!strcmp(arg, "rm on")) { g_telem.rm = true; TelemetryStart(true); }
+    else if (!strcmp(arg, "rm off")) g_telem.rm = false;
+    else if (strcmp(arg, "status")) { o.ks("refused", "expected on|rm on|rm off|status"); o.send(); return; }
+    o.kb("running", g_telem.started); o.kb("rm", g_telem.rm); o.kd("samples", g_telem.samples); o.kd("skipped", g_telem.skipped);
+    o.kd("rm_us_last", g_telem.rm_us_last); o.kd("rm_us_max", g_telem.rm_us_max);
+    nvtelem::Sample s;
+    if (g_telemPub.Read(s)) {
+        static char text[1536];
+        nvtelem::FormatProc(s, NowUs() / 1000, text, sizeof(text));
+        o.k("lines"); o.raw("[");
+        for (char* q = text; *q;) {
+            char* e = q; while (*e && *e != '\n') ++e;
+            const char saved = *e; *e = 0;
+            if (q != text) o.raw(",");
+            o.str(q); *e = saved; q = saved ? e + 1 : e;
+        }
+        o.raw("]");
+    }
+    o.send();
+}
+// `perf levels <level> <domain-hex>` (opt-in probe, perf-p8-research.md Phase 4): PERF_GET_LEVEL_
+// INFO_V2 0x2080200b, one domain bit per call (at most 8), flags 0, list size 1, with
+// GET_CURRENT_PSTATE as a health check after each; stops at the first failure. The
+// NV2080_CTRL_CLK_DOMAIN_* values are not in the 570 open headers, so the caller names the bit.
+// On 26 Nov an all-bits probe at level 8 (INVALID_ARGUMENT) was followed by RESET_REQUIRED for
+// the rest of the boot (probably the PMU death of that build). Not part of status or the sampler.
+void PerfLevelsVerb(uint32_t level, uint32_t mask) {
+    Out o; o.raw("{\"nv_gsp\":\"perf levels\""); o.kd("level", level); o.kh("mask", mask);
     const ChipOps* c = ChipForBoot0(g_bus.rd32(0));
-    if (!c || !g_rmRunning || !g_gr.up) { o.ks("refused", "needs GSP-RM and `gr golden` this boot"); o.send(); return; }
+    if (!c || !g_rmRunning || !g_staticValid) { o.ks("refused", "GSP-RM is not running this boot"); o.send(); return; }
+    if (!mask) { o.ks("refused", "expected perf levels <level> <domain-hex>"); o.send(); return; }
     SpinLock* lock = NvAuxSharedLock();
     SpinLockAcquire(lock);
     RmWait wait; g_rm->wait_deadline_us = NowUs() + 5000000;
     GspDoorbell<Bar0Bus, RmSync> bell{g_bus, *c, g_rmSync};
     alignas(8) static uint8_t scratch[kRmApiBuf];
     LiveRmApi api(g_rm->ch, g_rm->rx, g_rm->rxcap, wait, bell, scratch);
-    const uint32_t hc = g_gr.scrub.base, hs = g_gr.scrub.base + grh::kSubdevice;
+    const uint32_t hc = g_gr.up ? g_gr.scrub.base : g_static.h_internal_client;
+    const uint32_t hs = g_gr.up ? g_gr.scrub.base + grh::kSubdevice : g_static.h_internal_subdevice;
+    struct Clk { uint32_t flags, domain, cur, def, min, max; };
+    struct { uint32_t level, flags; Clk list[32]; uint32_t n; } p;
+    static_assert(sizeof(p) == 780, "PERF_GET_LEVEL_INFO_V2_PARAMS");
+    o.k("domains"); o.raw("[");
+    uint32_t done = 0;
+    for (uint32_t b = 0; b < 32 && done < 8; ++b) {
+        if (!(mask & (1u << b))) continue;
+        __builtin_memset(&p, 0, sizeof(p));
+        p.level = level; p.list[0].domain = 1u << b; p.n = 1;
+        const bool ok = api.Control(hc, hs, 0x2080200bu, &p, sizeof(p));
+        const uint32_t st = api.status;
+        uint32_t ps = 0;
+        const bool health = api.Control(hc, hs, 0x20802068u, &ps, sizeof(ps));
+        if (done++) o.raw(",");
+        o.raw("{"); o.kh("domain", 1u << b); o.kb("ok", ok); o.kh("status", st); o.kd("q", uint32_t(api.q));
+        if (ok) { o.kh("flags", p.list[0].flags); o.kd("current_khz", p.list[0].cur); o.kd("default_khz", p.list[0].def);
+                  o.kd("min_khz", p.list[0].min); o.kd("max_khz", p.list[0].max); }
+        o.kb("health_ok", health); o.kh("pstate_mask", ps); o.raw("}");
+        if (!ok || !health) break;
+    }
+    o.raw("]");
+    SpinLockRelease(lock);
+    KPrintf("nv-gsp: perf levels level %u mask 0x%x: %u calls, rm 0x%x\n", level, mask, done, api.status);
+    o.send();
+}
+void PerfVerb(int mode) {   // 0 status, 1 boost (internal 2X), 2 clear, 3 boost public (PERF_BOOST)
+    Out o; o.raw("{\"nv_gsp\":\"perf\"");
+    const ChipOps* c = ChipForBoot0(g_bus.rd32(0));
+    // status is read-only: without `gr golden` it uses RM's internal client (as `perf watch` does)
+    const bool internal = mode == 0 && !g_gr.up;
+    if (!c || !g_rmRunning || (!internal && !g_gr.up) || (internal && !g_staticValid)) {
+        o.ks("refused", "needs GSP-RM (and `gr golden` for boost/clear) this boot"); o.send(); return; }
+    // telemetry inputs that take sleeping locks or config space, before the nv-aux spinlock
+    constexpr uint32_t kRows = 6;
+    nvtelem::OwnerBytes rows[kRows];
+    nvtelem::Sample ts;
+    uint32_t nrows = 0;
+    if (mode == 0) {
+        nrows = TelemetryOwners(rows, kRows, ts.vram_bytes, ts.gart_bytes);
+        const TelemetryPci& pci = TelemetryPciFns();
+        ts.gpu = ReadPcieLink(pci.gpu); ts.port = ReadPcieLink(pci.port);
+    }
+    TelemRm tr;
+    SpinLock* lock = NvAuxSharedLock();
+    SpinLockAcquire(lock);
+    RmWait wait; g_rm->wait_deadline_us = NowUs() + 5000000;
+    GspDoorbell<Bar0Bus, RmSync> bell{g_bus, *c, g_rmSync};
+    alignas(8) static uint8_t scratch[kRmApiBuf];
+    LiveRmApi api(g_rm->ch, g_rm->rx, g_rm->rxcap, wait, bell, scratch);
+    const uint32_t hc = internal ? g_static.h_internal_client : g_gr.scrub.base;
+    const uint32_t hs = internal ? g_static.h_internal_subdevice : g_gr.scrub.base + grh::kSubdevice;
+    o.ks("client", internal ? "internal" : "scrub");
     if (mode == 3) {   // phase 3 (Ian approved 27 Nov): public NV2080_CTRL_CMD_PERF_BOOST, BOOST_TO_MAX for 60 s (the nvidia-smi/CUDA path)
         struct { uint32_t flags, duration; } b = {2u, 60u};
         const bool ok = api.Control(hc, hs, 0x2080200au, &b, sizeof(b));
@@ -1811,12 +2646,198 @@ void PerfVerb(int mode) {   // 0 status, 1 boost (internal 2X), 2 clear, 3 boost
             o.raw("["); o.dec(tok ? 1 : 0); o.raw(","); o.dec(t.input); o.raw(","); o.dec(t.vPstateType); o.raw("]");
         }
         o.raw("]");
+        // 29 Nov telemetry: die temperature (BAR0, under the lock like every Bar0Bus access) and the
+        // GPUMON perfmon ring (its whole 10 s window), plus pstate/link again into the sample.
+        ts.temp_mc = nvtelem::DecodeTempMilliC(g_bus.rd32(nvtelem::kTempReg));
+        NvDispUnderflowSnapshotLocked(ts.uf);
+        tr = TelemetryRmRead(api, hc, hs, ts, true, 0);
     }
-    // No GET_LEVEL_INFO_V2 here: on 26 Nov an all-domain-bits probe of it (rm 0x1f) was followed by
-    // every RM_ALLOC failing NV_ERR_RESET_REQUIRED (PDB_PROP_GPU_IN_FATAL_ERROR) for the rest of the
-    // boot. Clock domains are not in the open 570.144 headers; don't probe them.
+    // No GET_LEVEL_INFO_V2 here (opt-in `perf levels` only): on 26 Nov an all-domain-bits probe of it
+    // (rm 0x1f) was followed by every RM_ALLOC failing NV_ERR_RESET_REQUIRED (PDB_PROP_GPU_IN_FATAL_ERROR)
+    // for the rest of the boot. Clock domains are not in the open 570.144 headers.
     SpinLockRelease(lock);
     KPrintf("nv-gsp: perf %s: pstate mask 0x%x (rm 0x%x)\n", mode == 1 ? "boost" : mode == 2 ? "clear" : mode == 3 ? "boost public" : "status", pstate, api.status);
+    if (mode == 0) OutTelemetry(o, ts, tr, rows, nrows);
+    o.send();
+}
+// `perf hold [on|busy|off|max <minutes>|bench [minutes]]` (nv_perf_hold.h): an automatic,
+// renewable NV2080_CTRL_CMD_PERF_BOOST (BOOST_TO_MAX, kBoostS), the same public control as
+// `perf boost public`. On by default in display mode (held while NvDispAnyHeadAwake, released
+// 10 s after no head is awake, and while a non-Glass client submits); /etc/nv-perf-hold-off
+// disables it at boot. The optional /etc/nv-perf-hold configures it: first line `busy` = busy
+// mode (else display), optional second line the cap in minutes (0 = unlimited, the default).
+// The nv_perf_hold thread (low priority) ticks once a second and issues the control as the
+// other RM pollers do: it takes g_busy (so it never runs beside a verb) and try-locks nv-aux
+// (so it never waits behind nv-drm or the display), skipping the tick otherwise; the nv_drm
+// poller is not used because an RM round trip under nv-aux would stall its 1 ms pumping. The
+// awake mask is lock-free (nv_disp_live.h). Policy state is touched only with g_busy held
+// (this thread, the verb); the submit/completion feed is lock-free.
+nvperfhold::Policy g_perfHold;
+nvperfhold::Feed g_perfFeed;
+nvperfhold::StateLog g_perfHoldLog;
+struct { bool started, has_temp, off_marker; int temp_c; uint32_t awake; uint64_t ticks, skipped, last_status; } g_perfHoldRun{};   // temp, awake: the last tick's
+// The die temperature for the guard: the telemetry sampler's last 1 Hz reading, if it is
+// valid and no older than 10 s. Unknown otherwise (sampler off or skipping): the guard is
+// then inactive and the status says null.
+bool NvPerfHoldTemperatureC(int* out) {
+    nvtelem::Sample s;
+    if (!g_telemPub.Read(s) || !s.at_ms || s.temp_mc == nvtelem::kNoTemp) return false;
+    const uint64_t now = NowUs() / 1000;
+    if (now < s.at_ms || now - s.at_ms > 10000) return false;
+    *out = s.temp_mc / 1000;
+    return true;
+}
+// One kernel line per state change (nvperfhold::StateLog: at most one per 10 s unless forced by
+// a verb). g_busy held.
+void PerfHoldLogState(uint64_t now, bool force) {
+    nvperfhold::State from = nvperfhold::State::Off; uint32_t folded = 0;
+    const nvperfhold::State s = g_perfHold.state();
+    if (!g_perfHoldLog.Take(s, now, force, &from, &folded)) return;
+    KPrintf("nv-gsp: perf hold %s -> %s (reason %s, awake 0x%x, temp %d C%s, bench %lu s, held since arm %lu s, max %lu s%s; %u changes folded)\n",
+            nvperfhold::StateName(from), nvperfhold::StateName(s), nvperfhold::ReasonName(g_perfHold.reason()), g_perfHoldRun.awake,
+            g_perfHoldRun.temp_c, g_perfHoldRun.has_temp ? "" : " unknown", (unsigned long)(g_perfHold.BenchLeftMs(now) / 1000),
+            (unsigned long)(g_perfHold.HoldSinceArmMs() / 1000), (unsigned long)g_perfHold.MaxHoldS(), g_perfHold.MaxHoldS() ? "" : " = unlimited", folded);
+}
+void PerfHoldThread(void*) {
+    for (;;) {
+        SchedulerSleepMs(1000);
+        if (!g_perfFeed.On()) continue;
+        if (!g_rmRunning || !g_rm || g_finiDone || !g_gr.up) continue;   // the scrubber scope's subdevice, as PerfVerb
+        // A verb or another 1 Hz RM poller (the telemetry sampler wakes on the same second) is
+        // talking to RM: wait a little rather than lose the tick, or the two could stay in step
+        // and one of them never run.
+        bool mine = false;
+        for (int tries = 0; tries < 10 && !(mine = !__atomic_exchange_n(&g_busy, 1u, __ATOMIC_ACQUIRE)); ++tries) SchedulerSleepMs(20);
+        if (!mine) { ++g_perfHoldRun.skipped; continue; }
+        if (g_perfFeed.On()) {
+            const uint64_t now = NowUs() / 1000;
+            nvperfhold::Tick t = g_perfFeed.Take();
+            t.now_ms = now;
+            g_perfHoldRun.awake = NvDispAwakeHeads(); t.awake = g_perfHoldRun.awake != 0;   // lock-free
+            int temp = 0;
+            t.has_temp = NvPerfHoldTemperatureC(&temp); t.temp_c = temp;
+            g_perfHoldRun.has_temp = t.has_temp; g_perfHoldRun.temp_c = temp;
+            ++g_perfHoldRun.ticks;
+            const bool want = g_perfHold.Step(t);
+            (void)g_perfHold.TakeEnteredCap(); (void)g_perfHold.TakeEnteredHot();   // the state line reports both
+            PerfHoldLogState(now, false);
+            SpinLock* lock = NvAuxSharedLock();
+            if (want && SpinLockTryAcquire(lock)) {   // not acquired: no request this tick, the next one retries
+                const ChipOps* c = ChipForBoot0(g_bus.rd32(0));
+                bool ok = false;
+                if (c) {
+                    RmWait wait; g_rm->wait_deadline_us = NowUs() + 1000000;
+                    GspDoorbell<Bar0Bus, RmSync> bell{g_bus, *c, g_rmSync};
+                    alignas(8) static uint8_t scratch[kRmApiBuf];
+                    LiveRmApi api(g_rm->ch, g_rm->rx, g_rm->rxcap, wait, bell, scratch);
+                    struct { uint32_t flags, duration; } b = {2u, nvperfhold::kBoostS};   // NV2080_CTRL_PERF_BOOST_PARAMS: BOOST_TO_MAX
+                    ok = api.Control(g_gr.scrub.base, g_gr.scrub.base + grh::kSubdevice, 0x2080200au, &b, sizeof(b));
+                    g_perfHoldRun.last_status = api.status;
+                    g_liveEv.total += api.ev.total; g_liveEv.rc += api.ev.rc; g_liveEv.mmu += api.ev.mmu_fault;
+                }
+                SpinLockRelease(lock);
+                g_perfHold.Done(ok, now);
+                if (!ok) KPrintf("nv-gsp: perf hold: PERF_BOOST failed (rm 0x%lx)\n", (unsigned long)g_perfHoldRun.last_status);
+            } else if (want) ++g_perfHoldRun.skipped;
+        }
+        __atomic_store_n(&g_busy, 0u, __ATOMIC_RELEASE);
+    }
+}
+// Arm (Busy/Display) or stop (Off, which also cancels a bench). Callers hold g_busy, or run
+// before the thread exists.
+bool EnsurePerfHoldThread(nvperfhold::Mode mode) {
+    if (mode == nvperfhold::Mode::Off || g_perfHoldRun.started) return true;
+    auto* thread = KernelThreadCreate("nv_perf_hold", PerfHoldThread, nullptr, 3);
+    if (!thread) {
+        KPrintf("nv-gsp: perf hold thread failed\n");
+        return false;
+    }
+    g_perfHoldRun.started = true;
+    SchedulerAddProcess(thread);
+    return true;
+}
+
+bool PerfHoldSet(nvperfhold::Mode m) {
+    if (!EnsurePerfHoldThread(m)) return false;
+    g_perfHold.SetMode(m, NowUs() / 1000);
+    g_perfFeed.SetOn(m != nvperfhold::Mode::Off);
+    return true;
+}
+nvperfhold::BootConfig g_imagePerfHold;
+
+void PerfHoldBoot() {   // on (display) unless /etc/nv-perf-hold-off; /etc/nv-perf-hold optional (nvperfhold::ParseBootConfig)
+    bool off = false;
+    if (auto* m = VfsOpen("/etc/nv-perf-hold-off", VFS_O_STREAM)) { off = true; VfsRelease(m); }
+    char t[32]{}; bool have = false;
+    if (!off) if (auto* f = VfsOpen("/etc/nv-perf-hold", VFS_O_STREAM)) {
+        uint64_t pos = 0; const int n = VfsRead(f, t, sizeof(t) - 1, &pos); VfsRelease(f);
+        have = true; t[n > 0 ? n : 0] = 0;
+    }
+    g_imagePerfHold = nvperfhold::ParseBootConfig(off, have ? t : nullptr);
+    auto c = g_imagePerfHold;
+    constexpr char modeFlag[] = "nv-gpu-perf-hold", capFlag[] = "nv-gpu-perf-hold-min";
+    const auto mode = BootFeatureRuntimeInitial(modeFlag, features::Platform::Nvidia);
+    const auto cap = BootFeatureRuntimeInitial(capFlag, features::Platform::Nvidia);
+    if (mode.data) {
+        c.mode = features::Matches(mode, "off") ? nvperfhold::Mode::Off :
+                 features::Matches(mode, "busy") ? nvperfhold::Mode::Busy : nvperfhold::Mode::Display;
+    }
+    if (cap.data) {
+        c.cap_min = FeatureNumber(cap);
+        c.cap_set = true;
+    }
+    g_perfHoldRun.off_marker = off && !mode.data;
+    if (c.cap_set) g_perfHold.SetMaxHoldS(uint64_t(c.cap_min) * 60);
+    if (PerfHoldSet(c.mode) && g_perfHold.mode() == c.mode) BootFeatureApplied(modeFlag);
+    if (g_perfHold.MaxHoldS() == uint64_t(c.cap_min) * 60) BootFeatureApplied(capFlag);
+    KPrintf("nv-gsp: perf hold %s%s (max %lu s, 0 = unlimited); read with `nv-gsp perf hold`\n", nvperfhold::ModeName(g_perfHold.mode()),
+            (mode.data || cap.data) ? " from features" : have ? " from /etc/nv-perf-hold" : "", (unsigned long)g_perfHold.MaxHoldS());
+}
+// Decimal minutes, the whole rest of the argument; false when empty, not a number, or over 100000.
+bool PerfHoldMinutes(const char* p, uint32_t* out) {
+    uint32_t v = 0; const char* s = p;
+    for (; *p >= '0' && *p <= '9' && v < 100000; ++p) v = v * 10 + uint32_t(*p - '0');
+    if (p == s || *p) return false;
+    *out = v; return true;
+}
+void PerfHoldVerb(const char* arg) {
+    Out o; o.raw("{\"nv_gsp\":\"perf hold\"");
+    const uint64_t at = NowUs() / 1000;
+    if (!strcmp(arg, "on") || !strcmp(arg, "busy") || !strcmp(arg, "off")) {
+        const auto mode = !strcmp(arg, "on") ? nvperfhold::Mode::Display :
+                          !strcmp(arg, "busy") ? nvperfhold::Mode::Busy : nvperfhold::Mode::Off;
+        if (!PerfHoldSet(mode)) { o.ks("refused", "could not start performance hold worker"); o.send(); return; }
+    } else if (!strncmp(arg, "max ", 4)) {
+        uint32_t min = 0;
+        if (!PerfHoldMinutes(arg + 4, &min) || min > nvperfhold::kMaxHoldMaxMin) { o.ks("refused", "max expects 0 (unlimited) to 240 (minutes)"); o.send(); return; }
+        g_perfHold.SetMaxHoldS(uint64_t(min) * 60);
+    }
+    else if (!strcmp(arg, "bench") || !strncmp(arg, "bench ", 6)) {
+        uint32_t min = nvperfhold::kBenchDefaultMin;
+        if (arg[5] && (!PerfHoldMinutes(arg + 6, &min) || min < nvperfhold::kBenchMinMin || min > nvperfhold::kBenchMaxMin)) {
+            o.ks("refused", "bench expects 1 to 240 (minutes; default 30)"); o.send(); return; }
+        if (!g_perfHold.StartBench(min, at)) { o.ks("refused", "perf hold is off: `nv-gsp perf hold on` first"); o.send(); return; }
+    }
+    else if (*arg) { o.ks("refused", "expected perf hold [on|busy|off|max <minutes>|bench [minutes]]"); o.send(); return; }
+    if (!strcmp(arg, "off")) PerfHoldLogState(at, true);   // no tick runs while off; the others move at the next tick, which logs
+    const uint64_t now = NowUs() / 1000;
+    const bool has_temp = g_perfHoldRun.has_temp; const int temp = g_perfHoldRun.temp_c;   // as of the last tick
+    const uint32_t awake = NvDispAwakeHeads();   // now (lock-free); the policy saw the last tick's
+    o.kb("enabled", g_perfFeed.On()); o.ks("mode", nvperfhold::ModeName(g_perfHold.mode()));
+    o.kb("disabled_by_marker", g_perfHoldRun.off_marker && g_perfHold.mode() == nvperfhold::Mode::Off);
+    o.ks("state", nvperfhold::StateName(g_perfHold.state())); o.kb("active", g_perfHold.active());
+    o.ks("reason", nvperfhold::ReasonName(g_perfHold.reason()));
+    o.kb("awake", awake != 0); o.kd("awake_heads", awake); o.kd("tick_awake_heads", g_perfHoldRun.awake);
+    o.kd("bench_left_s", (g_perfHold.BenchLeftMs(now) + 999) / 1000);
+    o.kd("requests", g_perfHold.requests()); o.kd("failures", g_perfHold.failures()); o.kh("last_status", g_perfHoldRun.last_status);
+    o.kd("held_s", g_perfHold.HeldMs(now) / 1000);
+    o.kd("hold_since_arm_s", g_perfHold.HoldSinceArmMs() / 1000); o.kd("max_hold_s", g_perfHold.MaxHoldS());
+    o.k("temp_c"); if (has_temp) { if (temp < 0) { o.raw("-"); o.dec(uint64_t(-int64_t(temp))); } else o.dec(uint64_t(temp)); } else o.raw("null");
+    uint64_t age = 0;
+    o.k("last_request_age_ms"); if (g_perfHold.LastRequestAge(now, &age)) o.dec(age); else o.raw("null");
+    o.kd("boost_s", nvperfhold::kBoostS); o.kd("renew_s", nvperfhold::kRenewMs / 1000); o.kd("asleep_release_s", nvperfhold::kAsleepReleaseMs / 1000);
+    o.kb("thread", g_perfHoldRun.started); o.kd("ticks", g_perfHoldRun.ticks); o.kd("skipped", g_perfHoldRun.skipped);
+    o.kb("gr_up", g_gr.up);   // requests wait for the GR golden context (the scrubber scope's subdevice)
     o.send();
 }
 void GrVerb(int mode) {   // 1 golden, 2 off, 0 status
@@ -1825,6 +2846,7 @@ void GrVerb(int mode) {   // 1 golden, 2 off, 0 status
     if (mode == 1) {
         if (!c || !g_rmRunning || !g_staticValid) { o.ks("refused", "GSP-RM is not running this boot"); o.send(); return; }
         if (g_grTried) { o.ks("refused", "gr golden already ran this boot"); o.send(); return; }
+        if (!g_vramLayoutReady) { o.ks("refused", "no validated GR VRAM arena"); o.send(); return; }
         g_grTried = true;
         SpinLock* lock = NvAuxSharedLock();
         SpinLockAcquire(lock);
@@ -1836,7 +2858,7 @@ void GrVerb(int mode) {   // 1 golden, 2 off, 0 status
         auto sysalloc = [](uint32_t bytes, M2Sys* m) { return MthdbufAlloc(bytes, m); };   // golden/scrubber method buffers
         const uint64_t t0 = NowUs();
         KPrintf("nv-gsp: GR golden context + scrubber starting\n");
-        g_grLast = RunGrGolden(g_bus, *c, vio, api, g_static, 0x110000000ull, 0x130000000ull, sysalloc, g_gr);
+        g_grLast = RunGrGolden(g_bus, *c, vio, api, g_static, g_vramLayout.gr.lo, g_vramLayout.gr.hi, sysalloc, g_gr);
         const uint64_t us = NowUs() - t0;
         pr.Restore();
         SpinLockRelease(lock);
@@ -1936,28 +2958,242 @@ namespace {
 namespace nvd {
 constexpr uint32_t kMaxVas = 16, kMaxChans = 32, kChidFirst = 8, kChidCount = 56;
 constexpr uint32_t kClientBase = 0xc1d20000;            // + vas * 0x400
-constexpr uint64_t kCtxVa = 0x0000008000000000ull;      // kernel-managed (NVK keeps [1<<39, 1<<40) for us)
+constexpr uint64_t kCtxVa = nvdrm::kKernelVaBase;
 constexpr uint64_t kRingVa = 0x0000009000000000ull;     // per channel: gpfifo, kernel push, semaphore
-constexpr uint64_t kHeapLo = 0x140000000ull;            // above CE (0x108..) and GR (0x110..0x130) arenas
-struct Vas { bool used = false; GrScope s; };
+struct Vas {
+    bool used = false;
+    bool needs_membar = false;
+    bool gart_retire_uncertain = false;
+    uint32_t pid = 0;
+    GrScope s;
+    VmPageWrites pending, installed;
+    uint64_t sys_pending = 0, sys_installed = 0;
+};
+VmPageWrites g_pageWrites;
+uint64_t g_sysPageWrites = 0;
 struct Chan {
     bool used = false, scheduled = false; uint32_t vas = 0, chid = 0, gp = 0, token = 0;
     GrScope s; M2Sys gpfifo, kpush, sem, mthdbuf; uint64_t va = 0;
+    CachedSubmitFence cached_fence;
 };
 Vas g_vas[kMaxVas];
 Chan g_chan[kMaxChans];
+nvdrm::SlotTable<kMaxVas> g_vasSlots;    // slot ownership (create/destroy race, nv_drm_slots.h)
+nvdrm::SlotTable<kMaxChans> g_chanSlots;
+uint64_t g_vasSlotFailures = 0;
 volatile bool g_dead[kChidFirst + kChidCount];
 uint32_t g_grce = 0;                  // GR runlist copy engine (RM engine type), from the device info table
 volatile bool g_minObjects = false;   // `nv-gsp drm minobj on`: only TURING_A + COMPUTE_A on channels (Xid 62 A/B)
-nvdrm::VramHeap g_heap;
-bool g_heapInit = false;
+// GR arena reuse (nv_vram_recycle.h): owner ids 1..kMaxVas for a VAS (its GMMU tables),
+// kChanOwner + slot for a channel (instance block, USERD, context buffers). Set only inside an
+// NvdWithRm body (under the nv-aux lock) by Own; golden/scrubber allocations stay untracked.
+constexpr uint8_t kChanOwner = 32;
+nvdrm::PageOwners<uint32_t(kGrArenaBytes / 0x1000)> g_owners;
+uint8_t g_ownPt = 0, g_ownObj = 0;
+struct Own { Own(uint32_t pt, uint32_t obj) { g_ownPt = uint8_t(pt); g_ownObj = uint8_t(obj); } ~Own() { g_ownPt = g_ownObj = 0; } };
+// Host copies of the render VAS table pages (nv_pt_shadow.h): VM_BIND reads them instead of
+// PRAMIN. All use is under the nv-aux lock. /etc/nv-drm-no-pt-shadow or `nv-gsp vm shadow off`
+// turns it off; `nv-gsp vm shadow verify` compares every copy with the device.
+uint64_t* g_ptShadowSlots[kGrArenaBytes / 0x1000];
+const PtShadowHooks g_ptShadowHooks{nullptr,
+    [](void*) -> void* {
+        const PhysicalAddress p = PmmAllocPage(MemTag::Device, KernelPid);
+        return p ? reinterpret_cast<void*>(PhysToVirt(p).raw()) : nullptr; },
+    [](void*, void* page) { PmmFreePage(VirtToPhys(VirtualAddress(reinterpret_cast<uint64_t>(page)))); }};
+PtShadow g_ptShadow;
+// Releases an owner's arena pages for reuse; their table copies go with them.
+uint32_t ReleaseOwner(uint8_t owner) {
+    if (owner != g_owners.kUntracked && owner != g_owners.kFree)
+        for (uint32_t i = 0; i < uint32_t(kGrArenaBytes / 0x1000); ++i)
+            if (g_owners.own[i] == owner) g_ptShadow.Forget(g_owners.lo + uint64_t(i) * 0x1000);
+    return g_owners.Release(owner);
+}
+const VramArenaHooks g_arenaHooks{nullptr,
+    [](void*, uint64_t bytes, uint64_t align, uint64_t* out) { return (g_ownPt || g_ownObj) && g_owners.Take(bytes, align, out); },
+    // Every allocation from the arena passes here, so a reused page never keeps an old copy.
+    [](void*, bool pt, uint64_t a, uint64_t bytes) { g_ptShadow.Forget(a, bytes); g_owners.Note(pt ? g_ownPt : g_ownObj, a, bytes); }};
 }  // namespace nvd
+
+void NvdPageStats() {
+    Out o;
+    o.raw("{\"nv_gsp\":\"vm_pages\"");
+    o.kb("cumulative", true);   // leaf writes since boot; the live state is `vm census`
+    o.kb("experiment", g_nvdPageExperiment);
+    o.kd("max_page_bytes", 1ull << g_nvdPageShift);
+    o.kd("vram_4k_leaves", __atomic_load_n(&nvd::g_pageWrites.small, __ATOMIC_RELAXED));
+    o.kd("vram_64k_leaves", __atomic_load_n(&nvd::g_pageWrites.big, __ATOMIC_RELAXED));
+    o.kd("vram_2m_leaves", __atomic_load_n(&nvd::g_pageWrites.huge, __ATOMIC_RELAXED));
+    o.kd("gart_4k_leaves", __atomic_load_n(&nvd::g_sysPageWrites, __ATOMIC_RELAXED));
+    o.kd("split_64k", __atomic_load_n(&nvd::g_pageWrites.split_big, __ATOMIC_RELAXED));
+    o.kd("split_2m", __atomic_load_n(&nvd::g_pageWrites.split_huge, __ATOMIC_RELAXED));
+    o.send();
+}
+
+// `nv-gsp vm census [pid]`: live leaf sizes from nv-drm's mapping lists (nv_drm_page_census.h),
+// predicted for the ranges as mapped now (partial-unmap remnants, `split_bytes`, may really be
+// on 4 KiB). No pid: a row per process, largest first. With a pid: its VRAM mappings by size
+// class and the largest that still have 4 KiB bytes, with the cause.
+void CensusCauses(Out& o, const nvdrm::CensusTotals& t, bool big) {
+    o.k("c4k"); o.raw("{");
+    for (uint32_t i = 0; i < nvgsp::kC4Count; ++i) if (i != nvgsp::kC4Gart) o.kd(nvgsp::kPageCause4k[i], t.pages.c4k[i]);
+    o.raw("}");
+    if (!big) return;
+    o.k("c64k"); o.raw("{");
+    for (uint32_t i = 0; i < nvgsp::kC64Count; ++i) o.kd(nvgsp::kPageCause64k[i], t.pages.c64k[i]);
+    o.raw("}");
+}
+void CensusBytes(Out& o, const nvdrm::CensusTotals& t) {
+    o.kd("vram_4k", t.Vram4k()); o.kd("vram_64k", t.pages.b64k); o.kd("vram_2m", t.pages.b2m);
+    o.kd("gart", t.gart); o.kd("maps", t.maps); o.kd("sparse_bytes", t.sparse); o.kd("split_bytes", t.split);
+    if (t.approx) o.kd("approx", t.approx);
+}
+void CensusComm(Out& o, uint32_t pid) {
+    char comm[16] = {};
+    if (Process* p = pid ? ProcessFindByPid(uint16_t(pid)) : nullptr)
+        for (uint32_t k = 0; k + 1 < sizeof(comm) && k < sizeof(p->comm) && p->comm[k] && p->comm[k] != '"' && p->comm[k] != '\\'; ++k) comm[k] = p->comm[k];
+    o.ks("comm", comm);
+}
+struct CensusRow { uint32_t pid, files; nvdrm::CensusTotals t; };
+NvDrmCensusFile g_censusFiles[32];   // verbs are serialised (g_busy)
+nvdrm::CensusDetail g_censusDetail;
+CensusRow g_censusRows[32];
+void CensusBarOwner(Out& o, uint32_t pid) {
+    constexpr uint32_t cap = 8;
+    nvdrm::MemoryOwnerSnapshot owners[cap];
+    uint64_t bytes = 0, overflows = 0;
+    for (uint32_t offset = 0;; offset += cap) {
+        const uint32_t total = NvDrmMemoryOwners(owners, cap, offset, pid);
+        for (uint32_t i = 0; i < cap && offset + i < total; ++i) {
+            bytes += owners[i].counters.bar_pool_bytes;
+            overflows += owners[i].counters.bar_overflows;
+        }
+        if (total <= offset + cap) break;
+    }
+    o.kd("owner_bar_bytes", bytes);
+    o.kd("owner_bar_overflows", overflows);
+}
+void NvdPageCensusVerb(const char* arg) {
+    uint32_t pid = 0;
+    const char* p = arg;
+    while (*p >= '0' && *p <= '9' && pid < 1000000) pid = pid * 10 + uint32_t(*p++ - '0');
+    if (*p || (arg[0] && !pid)) { DebugChannelSend("{\"nv_gsp\":\"error\",\"msg\":\"vm census expects an optional decimal pid\"}\n"); return; }
+    NvDrmCensusFile* const files = g_censusFiles;
+    nvdrm::CensusDetail& detail = g_censusDetail;
+    detail = nvdrm::CensusDetail{};
+    const uint64_t t0 = NowUs();
+    const uint32_t n = NvDrmPageCensus(files, 32, pid, pid ? &detail : nullptr);
+    const uint64_t walk_us = NowUs() - t0;
+    CensusRow* const rows = g_censusRows;
+    uint32_t nrows = 0, busy = 0, nfiles = 0;
+    uint64_t hold_max = 0;
+    nvdrm::CensusTotals all;
+    for (uint32_t i = 0; i < n; ++i) {
+        if (files[i].busy) { ++busy; continue; }
+        ++nfiles; all.Add(files[i].t);
+        if (files[i].hold_us > hold_max) hold_max = files[i].hold_us;
+        uint32_t r = 0;
+        while (r < nrows && rows[r].pid != files[i].pid) ++r;
+        if (r == nrows) rows[nrows++] = CensusRow{files[i].pid, 0, {}};
+        rows[r].t.Add(files[i].t); ++rows[r].files;
+    }
+    auto total = [](const nvdrm::CensusTotals& t) { return t.pages.b4k + t.pages.b64k + t.pages.b2m; };
+    for (uint32_t i = 1; i < nrows; ++i)
+        for (uint32_t j = i; j && total(rows[j - 1].t) < total(rows[j].t); --j) { const CensusRow x = rows[j]; rows[j] = rows[j - 1]; rows[j - 1] = x; }
+    Out o;
+    o.raw("{\"nv_gsp\":\"vm_census\"");
+    o.kb("cumulative", false);
+    nvdrm::MemoryStats memory{};
+    if (NvdMemoryStats(nullptr, &memory)) {
+        o.kd("bar_bytes", memory.visible_bytes);
+        o.kd("bar_free_bytes", memory.visible_free_bytes);
+    }
+    o.kd("max_page_bytes", 1ull << g_nvdPageShift);
+    o.kd("files", nfiles); o.kd("busy", busy); o.kd("hold_us_max", hold_max); o.kd("walk_us", walk_us);
+    if (pid) {
+        o.kd("pid", pid); CensusComm(o, pid); CensusBarOwner(o, pid);
+        CensusBytes(o, all); CensusCauses(o, all, true);
+        o.k("classes"); o.raw("[");
+        for (uint32_t i = 0; i < nvdrm::kCensusClasses; ++i) {
+            const auto& c = detail.cls[i];
+            o.raw(i ? ",{" : "{"); o.ks("class", nvdrm::kCensusClassName[i]); o.kd("bytes", c.bytes); o.kd("count", c.count); o.kd("b4k", c.b4k); o.raw("}");
+        }
+        o.raw("]"); o.k("top4k"); o.raw("[");
+        for (uint32_t i = 0; i < detail.ntop; ++i) {
+            const auto& r = detail.top[i];
+            o.raw(i ? ",{" : "{"); o.kh("va", r.va); o.kd("bytes", r.bytes); o.kd("b4k", r.b4k); o.kd("bo_size", r.bo_size);
+            o.kh("bo_offset", r.bo_offset); o.kd("kind", r.kind); o.kb("in_sparse", r.in_sparse); o.kb("split", r.split);
+            o.ks("cause", nvgsp::kPageCause4k[r.cause]); o.raw("}");
+        }
+        o.raw("]");
+    } else {
+        o.k("total"); o.raw("{"); CensusBytes(o, all); CensusCauses(o, all, true); o.raw("}");
+        constexpr uint32_t kShown = 10;
+        o.k("procs"); o.raw("[");
+        for (uint32_t i = 0; i < nrows && i < kShown; ++i) {
+            o.raw(i ? ",{" : "{"); o.kd("pid", rows[i].pid); CensusComm(o, rows[i].pid); o.kd("files", rows[i].files);
+            CensusBytes(o, rows[i].t); CensusCauses(o, rows[i].t, false);
+            CensusBarOwner(o, rows[i].pid); o.raw("}");
+        }
+        o.raw("]"); o.kd("omitted", nrows > kShown ? nrows - kShown : 0);
+    }
+    o.send();
+}
+
+template <class F> bool NvdWithRm(const char* what, F f);
+// `nv-gsp vm shadow [on|off|verify]`: counters, the switch, and a device comparison of every copy
+// (64 pages per lock hold, so the display keeps its turns).
+void NvdPtShadowVerb(const char* arg) {
+    auto& sh = nvd::g_ptShadow;
+    SpinLock* lock = NvAuxSharedLock();
+    uint64_t bad = 0, pages = 0, bad_addr = 0, bad_shadow = 0, bad_device = 0;
+    bool verified = false, verify_ok = true;
+    if (!strcmp(arg, "on") || !strcmp(arg, "off")) {
+        SpinLockAcquire(lock);
+        sh.enabled = arg[1] == 'n';
+        if (!sh.enabled) sh.Clear();   // copies made before a later `on` start from fresh table pages only
+        SpinLockRelease(lock);
+    } else if (!strcmp(arg, "verify")) {
+        verified = true;
+        for (uint32_t cursor = 0; verify_ok && sh.ready() && cursor < uint32_t(kGrArenaBytes / 0x1000);) {
+            verify_ok = NvdWithRm("page-table shadow verify", [&](auto&, auto& vio, const ChipOps&) {
+                uint32_t checked = 0; uint64_t a = 0, s = 0, d = 0;
+                const uint32_t n = sh.Verify(
+                    [&](uint64_t at) { return vio.rd32(at) | (uint64_t(vio.rd32(at + 4)) << 32); },
+                    &cursor, 64, &checked, &a, &s, &d);
+                if (n && !bad) { bad_addr = a; bad_shadow = s; bad_device = d; }
+                bad += n; pages += checked;
+                return true;
+            });
+        }
+        if (bad) KPrintf("nv-drm: page-table shadow MISMATCH entries=%lu first=%lx shadow=%lx device=%lx\n",
+                         (unsigned long)bad, (unsigned long)bad_addr, (unsigned long)bad_shadow, (unsigned long)bad_device);
+    } else if (*arg) {
+        DebugChannelSend("{\"nv_gsp\":\"error\",\"msg\":\"vm shadow expects on, off or verify\"}\n");
+        return;
+    }
+    SpinLockAcquire(lock);
+    const PtShadowStats st = sh.stats;
+    const bool enabled = sh.enabled, ready = sh.ready();
+    SpinLockRelease(lock);
+    Out o;
+    o.raw("{\"nv_gsp\":\"vm_shadow\"");
+    o.kb("ready", ready); o.kb("enabled", enabled);
+    o.kd("pages", st.pages); o.kd("peak_pages", st.peak_pages);
+    o.kd("read_hits", st.hits); o.kd("read_misses", st.misses);
+    o.kd("writes", st.writes); o.kd("reloads", st.reloads); o.kd("alloc_failures", st.alloc_failures);
+    if (verified) {
+        o.kb("verify_complete", verify_ok); o.kd("verify_pages", pages); o.kd("verify_bad_entries", bad);
+        if (bad) { o.kh("bad_addr", bad_addr); o.kh("bad_shadow", bad_shadow); o.kh("bad_device", bad_device); }
+    }
+    o.send();
+}
 
 template <class F> bool NvdWithRm(const char* what, F f) {
     const ChipOps* c = ChipForBoot0(g_bus.rd32(0));
-    if (!c || !g_rmRunning || g_finiDone) return false;
+    if (!c || !g_rmRunning || g_finiDone || !g_vramLayoutReady) return false;
     SpinLock* lock = NvAuxSharedLock();
     SpinLockAcquire(lock);
+    g_bus.praminOperation = what;
     Pramin<Bar0Bus> pr(g_bus, *c); PraminIo vio{pr};
     RmWait wait; g_rm->wait_deadline_us = NowUs() + 5000000;
     GspDoorbell<Bar0Bus, RmSync> bell{g_bus, *c, g_rmSync};
@@ -1968,14 +3204,22 @@ template <class F> bool NvdWithRm(const char* what, F f) {
     if (!g_gr.up) {   // first use: golden context + scrubber (as `gr golden`), which also sets the GR arena
         auto sysalloc = [](uint32_t bytes, M2Sys* m) { return MthdbufAlloc(bytes, m); };   // golden/scrubber method buffers
         g_grTried = true;
-        g_grLast = RunGrGolden(g_bus, *c, vio, api, g_static, 0x110000000ull, 0x130000000ull, sysalloc, g_gr);
+        g_grLast = RunGrGolden(g_bus, *c, vio, api, g_static, g_vramLayout.gr.lo, g_vramLayout.gr.hi, sysalloc, g_gr);
         ok = g_gr.up;
         if (!ok) KPrintf("nv-drm: GR golden failed: %s at %s\n", g_grLast.status, g_grLast.stage);
     }
+    if (ok && g_gr.arena.hooks != &nvd::g_arenaHooks) {   // reuse released VAS/channel memory from here on
+        nvd::g_owners.Init(g_gr.arena.lo); g_gr.arena.hooks = &nvd::g_arenaHooks;
+        nvd::g_ptShadow.Init(g_gr.arena.lo, nvd::g_ptShadowSlots, uint32_t(kGrArenaBytes / 0x1000), &nvd::g_ptShadowHooks);
+        if (MarkerSet("/etc/nv-drm-no-pt-shadow")) nvd::g_ptShadow.enabled = false;
+        KPrintf("nv-drm: page-table shadow %s\n", nvd::g_ptShadow.enabled ? "on" : "off (marker)");
+    }
     if (ok) {
         GrCtx<Bar0Bus, LiveRmApi, PraminIo> x{g_bus, api, vio, *c, g_gr.arena, r};
+        if (nvd::g_ptShadow.ready()) x.pt_shadow = &nvd::g_ptShadow;
+        // Failures only (28 Nov): per-object successes filled the 512-line log during games.
         x.trace = [](const char* w, uint32_t h, uint32_t cls, uint32_t st) {
-            KPrintf("nv-drm: rm %s %x class %x -> %x at %lu ms\n", w, h, cls, st, (unsigned long)(NowUs() / 1000)); };
+            if (st) KPrintf("nv-drm: rm %s %x class %x -> %x at %lu ms\n", w, h, cls, st, (unsigned long)(NowUs() / 1000)); };
         ok = f(x, vio, *c);
         if (!ok) {   // rm 0 with a queue error = the RPC itself failed (timeout, RPC error), not RM refusing
             static const char* const qn[] = {"ok", "timeout", "too-big", "bad-element", "bad-checksum", "not-continuation", "overflow", "rpc-error"};
@@ -1985,49 +3229,403 @@ template <class F> bool NvdWithRm(const char* what, F f) {
         }
     }
     pr.Restore();
+    g_bus.praminOperation = nullptr;
     SpinLockRelease(lock);
     return ok;
 }
-// Full MMU invalidate (all VA, all PDB, hub + GPC TLBs) after renderD130 PTE writes; BAR1 keeps
-// the HUB_ONLY form (Bar1FlushInvalidate). NV_PFB_PRI_MMU_INVALIDATE: ALL_VA 0, ALL_PDB 1, HUBTLB_ONLY 2, TRIGGER 31.
-// /etc/nv-drm-vas-invalidate (27 Nov A/B, head-0 flip timeouts under NVK): invalidate only this
-// VAS's PDB (PAGE_ALL only, as nouveau tu102_vmm_flush for non-BAR VMMs) instead of ALL_PDB.
-int g_nvdVasScopedInval = -1;
-bool NvdMmuInvalidate(const ChipOps& c, uint64_t pdb) {
-    if (g_nvdVasScopedInval < 0) g_nvdVasScopedInval = MarkerSet("/etc/nv-drm-vas-invalidate") ? 1 : 0;
-    const uint32_t type = g_nvdVasScopedInval ? 0x1u : 0x3u;
-    g_bus.wr32(c.reg_fb_flush, 1);
-    for (uint32_t i = 0; i < 2000 && (g_bus.rd32(c.reg_fb_flush) & 2); ++i) g_bus.udelay(1);
-    g_bus.wr32(c.reg_mmu_inval_pdb_lo, uint32_t(pdb >> 8));
-    g_bus.wr32(c.reg_mmu_inval_pdb_hi, 0);
-    g_bus.wr32(c.reg_mmu_inval_trigger, 0x80000000u | type);
-    for (uint32_t i = 0; i < 200000; ++i) { if (!(g_bus.rd32(c.reg_mmu_inval_trigger) & 0x80000000u)) return true; g_bus.udelay(10); }
-    return false;
+const char* NvdMmuInvalidate(const ChipOps& c, uint32_t vas, bool teardown = false) {
+    auto& v = nvd::g_vas[vas];
+    const bool downgrade = teardown || v.needs_membar;
+    // Bound the time NV display shares this lock with a failed drain.
+    const auto r = RenderMmuInvalidate(g_bus, c, v.s.root, downgrade, 20000);
+    if (r.status == MmuStatus::Complete) {
+        v.needs_membar = false;
+        return nullptr;
+    }
+    const char* reason = "invalid PDB";
+    switch (r.status) {
+        case MmuStatus::PriorBusy: reason = "prior invalidate busy"; break;
+        case MmuStatus::PriorFramebuffer: reason = "prior framebuffer flush busy"; break;
+        case MmuStatus::Framebuffer: reason = "framebuffer flush timeout"; break;
+        case MmuStatus::Trigger: reason = "invalidate trigger timeout"; break;
+        case MmuStatus::RegisterUnavailable: reason = "MMIO unavailable"; break;
+        default: break;
+    }
+    KPrintf("nv-drm: MMU vas=%u pid=%u pdb=%lx membar=%u teardown=%u %s reg=%x us=%lu\n",
+            vas, v.pid, (unsigned long)v.s.root, unsigned(downgrade),
+            unsigned(teardown), reason, r.word, (unsigned long)r.elapsed_us);
+    return reason;
 }
 void NvdMarkDead(uint32_t chid) { if (chid >= nvd::kChidFirst && chid < nvd::kChidFirst + nvd::kChidCount) nvd::g_dead[chid] = true; }
 
-bool NvdVramAlloc(void*, uint64_t bytes, uint64_t align, uint64_t* pa) {
-    if (!nvd::g_heapInit) {
-        if (g_static.usable_hi <= nvd::kHeapLo) return false;
-        nvd::g_heap.Init(nvd::kHeapLo, g_static.usable_hi); nvd::g_heapInit = true;
-        KPrintf("nv-drm: VRAM heap %lx..%lx (%lu MiB)\n", (unsigned long)nvd::kHeapLo, (unsigned long)g_static.usable_hi,
-                (unsigned long)((g_static.usable_hi - nvd::kHeapLo) >> 20));
-    }
-    return nvd::g_heap.Alloc(bytes, align, pa);
+nvdrm::VramHeap g_visibleHeap;
+IrqSpinLock g_visibleLock{};
+struct VisibleBo {
+    uint64_t vram, bytes;
+    MappingBacking* life;
+};
+VisibleBo* g_visibleBos[nvbar1::kStaticBytes / nvdrm::VramHeap::kGranule]{};
+VisibleBo* g_apertureBos[kApertureHeapBytes / nvbar1::kSlotBytes]{};
+constexpr size_t kVisibleSlots = nvbar1::kBytes / nvbar1::kSlotBytes - 1;
+using VisibleSlots = nvbar1::ApertureSlots<kVisibleSlots>;
+nvbar1::FaultAperture<kVisibleSlots> g_aperture;
+bool g_apertureScratchPoisoned = false;
+
+bool VisibleSlot(uint64_t vram) {
+    return vram >= g_visibleHeap.Lo() && vram < g_visibleHeap.Hi() &&
+           !(vram & (nvdrm::VramHeap::kGranule - 1));
 }
-void NvdVramFree(void*, uint64_t pa, uint64_t bytes) { (void)nvd::g_heap.Release(pa, bytes); }
+VisibleBo*& VisibleAt(uint64_t vram) {
+    const size_t index = (vram - g_visibleHeap.Lo()) / nvdrm::VramHeap::kGranule;
+    return g_dynamicBar1 ? g_apertureBos[index] : g_visibleBos[index];
+}
+volatile uint32_t* VisibleAlias(uint64_t bar1, uint64_t offset) {
+    return reinterpret_cast<volatile uint32_t*>(PhysToVirt(PhysicalAddress(bar1 + offset)).raw());
+}
+void DrainBar1(uint64_t bar1) {
+    __asm__ volatile("sfence" ::: "memory");
+    // A non-posted read of this BAR follows the CPU's posted writes. The drain
+    // word has its own reserved space and never races with userspace.
+    (void)*VisibleAlias(bar1, nvbar1::kPoolEnd);
+}
+
+// Serialized by the aperture mutex. Only the qualified client range is
+// retargeted, through leaves in our separate VRAM page-table arena.
+bool RetargetBarSlot(uint64_t barOffset, uint64_t vram) {
+    if (barOffset < nvbar1::kPoolBegin || barOffset - nvbar1::kPoolBegin >= nvbar1::kBytes ||
+        !VisibleSlot(vram) || (barOffset & (nvbar1::kSlotBytes - 1))) return false;
+    SpinLock* lock = NvAuxSharedLock();
+    SpinLockAcquire(lock);
+    const auto* chip = ChipForBoot0(g_bus.rd32(0));
+    bool success = false;
+    if (chip && g_rmRunning) {
+        Pramin<Bar0Bus> pr(g_bus, *chip);
+        // Table walk only. GmmuWalk validates the leaf format, then the
+        // address check below prevents a write into an RM-owned table.
+        struct ReadPt {
+            Pramin<Bar0Bus>& pr;
+            bool bad = false;
+            uint64_t rd64(Aperture aperture, uint64_t address) {
+                if (aperture == Aperture::Video) return pr.rd64(address);
+                bad = true;
+                return 0;
+            }
+        } pt{pr};
+        const auto t = GmmuWalk(pt, *chip->gmmu, g_bar1.pdb, Aperture::Video, barOffset);
+        if (!pt.bad && t.ok && t.page_shift == 16 && t.aper == Aperture::Video &&
+            t.leaf_table == Aperture::Video && t.leaf_address >= kBar1PtLo &&
+            t.leaf_address < g_apertureTableEnd) {
+            const auto pte = gmmu::Pte(vram, Aperture::Video);
+            pr.wr32(t.leaf_address, 0);
+            pr.wr32(t.leaf_address + 4, uint32_t(pte >> 32));
+            pr.wr32(t.leaf_address, uint32_t(pte));
+            success = pr.rd64(t.leaf_address) == pte &&
+                      Bar1FlushInvalidate(g_bus, *chip, g_bar1.pdb, true);
+        }
+        pr.Restore();
+    }
+    SpinLockRelease(lock);
+    return success;
+}
+
+bool RevokeBarSlot(size_t slot, uint64_t bar1) {
+    return nvbar1::RevokeBarSlot(g_aperture, g_apertureStats, slot, bar1, [](uint64_t address) {
+        if (!ApicMemoryBarrierAllCpus()) return false;
+        DrainBar1(address);
+        return true;
+    });
+}
+
+MappingFaultResult VisibleBarFault(Process* actor, AddressSpaceState* space,
+                                  const MappingFaultSnapshot& snapshot, uint64_t page, uint32_t access) {
+    const auto bar1 = __atomic_load_n(&g_visibleBar1, __ATOMIC_ACQUIRE);
+    if (!bar1 || !g_dynamicBar1) return MappingFaultResult::IoError;
+    const auto* bo = static_cast<const VisibleBo*>(snapshot.range.backing->object);
+    return nvbar1::VisibleBarFault(g_aperture, g_apertureStats, actor, space, snapshot, page, access,
+                                  bar1, bo->vram, bo->bytes, RevokeBarSlot, RetargetBarSlot);
+}
+
+// Runs only under nv-aux before publishing renderD130. Resolve all leaves
+// first, while the aperture still has its identity map.
+bool ProgramStaticBar1(uint64_t base) {
+    const auto* chip = ChipForBoot0(g_bus.rd32(0));
+    if (!chip || !g_apertureTableEnd) return false;
+    Pramin<Bar0Bus> pr(g_bus, *chip);
+    struct ReadPt {
+        Pramin<Bar0Bus>& pr;
+        uint64_t rd64(Aperture aperture, uint64_t address) {
+            return aperture == Aperture::Video ? pr.rd64(address) : 0;
+        }
+    } pt{pr};
+    static uint64_t leaves[nvbar1::kStaticBytes / nvbar1::kSlotBytes];
+    const bool ok = [&] {
+        for (uint64_t i = 0; i < sizeof(leaves) / sizeof(*leaves); ++i) {
+            const auto offset = nvbar1::StaticBarOffset(i * nvbar1::kSlotBytes);
+            const auto t = GmmuWalk(pt, *chip->gmmu, g_bar1.pdb, Aperture::Video, offset);
+            if (!t.ok || t.page_shift != 16 || t.aper != Aperture::Video ||
+                t.leaf_table != Aperture::Video || t.leaf_address < kBar1PtLo ||
+                t.leaf_address >= g_apertureTableEnd ||
+                t.pte != gmmu::Pte(offset, Aperture::Video))
+                return false;
+            leaves[i] = t.leaf_address;
+        }
+        for (uint64_t i = 0; i < sizeof(leaves) / sizeof(*leaves); ++i) {
+            const auto pte = gmmu::Pte(base + i * nvbar1::kSlotBytes, Aperture::Video);
+            pr.wr32(leaves[i], 0);
+            pr.wr32(leaves[i] + 4, uint32_t(pte >> 32));
+            pr.wr32(leaves[i], uint32_t(pte));
+            if (pr.rd64(leaves[i]) != pte) return false;
+        }
+        if (!Bar1FlushInvalidate(g_bus, *chip, g_bar1.pdb, true)) return false;
+        uint64_t vram = base;
+        for (const auto& w : nvbar1::kStaticWindows) {
+            auto* cpu = VisibleAlias(g_bar1Phys, w.begin);
+            const uint32_t saved = pr.rd32(vram);
+            if (*cpu != saved) return false;
+            pr.wr32(vram, ~saved);
+            const bool matched = *cpu == ~saved;
+            pr.wr32(vram, saved);
+            if (!matched) return false;
+            vram += w.Size();
+        }
+        return true;
+    }();
+    pr.Restore();
+    return ok;
+}
+
+uint64_t EnableVisibleBar1(bool staticPool, bool requestedAperture) {
+#if defined(BROOK_NV_DISPLAY)
+    if (!VmmNvBar1WriteCombining(g_bar1Phys) ||
+        (staticPool && !VmmNvStaticBar1Ready(g_bar1Phys))) {
+        KPrintf("nv-drm: BAR1 unavailable: CPU WC aliases not qualified\n");
+        return 0;
+    }
+    SpinLock* lock = NvAuxSharedLock();
+    SpinLockAcquire(lock);
+    const bool layout = staticPool ? NvDispStaticBar1Fits(g_bar1Phys) :
+                                      NvDispBar1PoolFits(g_bar1Phys);
+    const bool identity = g_bar1Mapped && g_bar1.ok() && g_bar1.invalidated &&
+                          g_bar1.probes == 3 && g_bar1.probes_equal == 3;
+    const bool client = VramRangeIsClient(g_static, nvbar1::kPoolBegin, nvbar1::kWcEnd);
+    bool proven = false;
+    if (layout && identity && client) {
+        auto* word = VisibleAlias(g_bar1Phys, nvbar1::kPoolEnd);
+        const uint32_t old = DispPraminRd(nvbar1::kPoolEnd);
+        if (*word == old) {
+            *word = ~old;
+            DrainBar1(g_bar1Phys);
+            proven = DispPraminRd(nvbar1::kPoolEnd) == ~old;
+            *word = old;
+            DrainBar1(g_bar1Phys);
+            proven = proven && DispPraminRd(nvbar1::kPoolEnd) == old;
+        }
+        if (proven) {
+            uint64_t begin = 0;
+            if (staticPool) {
+                const auto irq = IrqSpinLockAcquire(&g_heapLock);
+                const bool reserved = g_heap.AllocHigh(nvbar1::kStaticBytes, kArenaAlignment, &begin);
+                IrqSpinLockRelease(&g_heapLock, irq);
+                if (reserved) g_staticBar1Reservation = nvbar1::kStaticBytes;
+                if (!reserved || !ProgramStaticBar1(begin)) {
+                    SpinLockRelease(lock);
+                    KPrintf("nv-drm: static BAR1 refused (%s)\n",
+                            reserved ? "PTE programming or invalidate; backing reserved" : "no contiguous VRAM");
+                    return 0;
+                }
+                g_staticBar1Vram = begin;
+                const uint64_t split = begin + nvbar1::kStaticWindows[0].Size();
+                g_visibleHeap.Init(begin, split);
+                g_visibleHeap.AddRange(split, begin + nvbar1::kStaticBytes);
+                __atomic_store_n(&g_visibleBar1, g_bar1Phys, __ATOMIC_RELEASE);
+                SpinLockRelease(lock);
+                KPrintf("nv-drm: static BAR1 %lu MiB, offsets %lu..%lu and %lu..%lu MiB, VRAM %lx\n",
+                        nvbar1::kStaticBytes / nvbar1::kMiB,
+                        nvbar1::kStaticWindows[0].begin / nvbar1::kMiB, nvbar1::kStaticWindows[0].end / nvbar1::kMiB,
+                        nvbar1::kStaticWindows[1].begin / nvbar1::kMiB, nvbar1::kStaticWindows[1].end / nvbar1::kMiB, begin);
+                return nvbar1::kStaticBytes;
+            }
+            if (requestedAperture && g_apertureTableEnd > kBar1PtLo &&
+                g_aperture.slots.Initialize(nvbar1::kBytes / nvbar1::kSlotBytes - 1)) {
+                const auto irq = IrqSpinLockAcquire(&g_heapLock);
+                g_dynamicBar1 = g_heap.AllocHigh(kApertureHeapBytes, kArenaAlignment, &begin);
+                IrqSpinLockRelease(&g_heapLock, irq);
+            }
+            if (g_dynamicBar1) KMutexInit(&g_aperture.lock);
+            g_visibleHeap.Init(g_dynamicBar1 ? begin : nvbar1::kPoolBegin,
+                               g_dynamicBar1 ? begin + kApertureHeapBytes : nvbar1::kPoolEnd);
+            __atomic_store_n(&g_visibleBar1, g_bar1Phys, __ATOMIC_RELEASE);
+        }
+    }
+    SpinLockRelease(lock);
+    KPrintf("nv-drm: BAR1 admission layout=%d identity=%d client=%d write_read=%d\n",
+            layout, identity, client, proven);
+    if (proven) {
+        if (g_dynamicBar1)
+            KPrintf("nv-drm: BAR1 fault aperture 1024 MiB heap, %lu KiB CPU slots\n",
+                    (unsigned long)((nvbar1::kBytes - nvbar1::kSlotBytes) >> 10));
+        else if (requestedAperture)
+            KPrintf("nv-drm: BAR1 fault aperture admission refused, using fixed window\n");
+        return g_dynamicBar1 ? kApertureHeapBytes : nvbar1::kBytes;
+    }
+#endif
+    return 0;
+}
+void ReleaseVisibleBo(void* object) {
+    auto* bo = static_cast<VisibleBo*>(object);
+    const auto flags = IrqSpinLockAcquire(&g_visibleLock);
+    VisibleAt(bo->vram) = nullptr;
+    (void)g_visibleHeap.Release(bo->vram, bo->bytes);
+    IrqSpinLockRelease(&g_visibleLock, flags);
+    kfree(bo);
+}
+bool NvdVramAllocVisible(void*, uint64_t bytes, uint64_t align, uint64_t* pa) {
+    const uint64_t bar1 = __atomic_load_n(&g_visibleBar1, __ATOMIC_ACQUIRE);
+    if (!bar1 || bytes > g_visibleHeap.Total() ||
+        align > nvbar1::kApertureBytes) return false;
+    auto* bo = static_cast<VisibleBo*>(kmalloc(sizeof(VisibleBo)));
+    if (!bo) return false;
+    auto allocate = [&] {
+        const auto flags = IrqSpinLockAcquire(&g_visibleLock);
+        const bool allocated = g_visibleHeap.Alloc(bytes, align, pa);
+        IrqSpinLockRelease(&g_visibleLock, flags);
+        return allocated;
+    };
+    bool allocated = allocate();
+    if (g_dynamicBar1 && !allocated) {
+        // Slots hold an allocation live after its final VMA disappears. On
+        // pressure, retire cached aliases so closed BOs can return their VRAM.
+        KMutexLock(&g_aperture.lock);
+        for (size_t slot = g_aperture.slots.Candidate(); slot != VisibleSlots::Invalid;) {
+            const size_t next = g_aperture.slots.Newer(slot);
+            auto* old = const_cast<MappingBacking*>(
+                static_cast<const MappingBacking*>(g_aperture.slots.Get(slot).backing));
+            if (old && RevokeBarSlot(slot, bar1)) {
+                g_aperture.slots.Vacate(slot);
+                MappingBackingUnref(old);
+                if ((allocated = allocate())) break;
+            }
+            slot = next;
+        }
+        KMutexUnlock(&g_aperture.lock);
+    }
+    if (!allocated) { kfree(bo); return false; }
+    *bo = {*pa, bytes, nullptr};
+    auto* life = MappingBackingCreate(bo, ReleaseVisibleBo);
+    if (!life) { ReleaseVisibleBo(bo); return false; }
+    bo->life = life;
+    if (g_dynamicBar1) {
+        life->deviceFault = VisibleBarFault;
+        // Last client slot is kernel-only scratch. Zero the backing before
+        // publishing it to another process, even if userspace never faults.
+        const uint64_t scratch = nvbar1::kPoolBegin + nvbar1::kBytes - nvbar1::kSlotBytes;
+        auto* target = VisibleAlias(bar1, scratch);
+        const uint64_t clear = (bytes + nvbar1::kSlotBytes - 1) & ~(nvbar1::kSlotBytes - 1);
+        for (uint64_t offset = 0; offset < clear; offset += nvbar1::kSlotBytes) {
+            KMutexLock(&g_aperture.lock);
+            if (g_apertureScratchPoisoned) {
+                KMutexUnlock(&g_aperture.lock);
+                MappingBackingUnref(life);
+                return false;
+            }
+            const bool retargeted = RetargetBarSlot(scratch, *pa + offset);
+            if (retargeted) {
+                constexpr size_t wordsPerPage = 4096 / sizeof(*target);
+                for (size_t i = 0; i < nvbar1::kSlotBytes / sizeof(*target); i += wordsPerPage) {
+                    uint64_t irq;
+                    __asm__ volatile("pushfq; popq %0; cli" : "=r"(irq) :: "memory");
+                    for (size_t j = 0; j < wordsPerPage; ++j) target[i + j] = 0;
+                    DrainBar1(bar1);
+                    if (irq & (1u << 9)) __asm__ volatile("sti" ::: "memory");
+                }
+            } else g_apertureScratchPoisoned = true;
+            KMutexUnlock(&g_aperture.lock);
+            if (!retargeted) {
+                // Keep the failed scratch target reserved. A failed flush
+                // may have left it translated even though allocation failed.
+                KPrintf("nv-drm: BAR1 scratch retarget failed; reserving VRAM\n");
+                return false;
+            }
+        }
+        const auto flags = IrqSpinLockAcquire(&g_visibleLock);
+        VisibleAt(*pa) = bo;
+        IrqSpinLockRelease(&g_visibleLock, flags);
+        return true;
+    }
+    // Clear the entire allocation before publishing it to a different client.
+    auto* cpu = VisibleAlias(bar1, g_staticBar1Vram ? nvbar1::StaticBarOffset(*pa - g_staticBar1Vram) : *pa);
+    const uint64_t clear = (bytes + nvdrm::VramHeap::kGranule - 1) & ~(nvdrm::VramHeap::kGranule - 1);
+    constexpr uint64_t wordsPerPage = 4096 / sizeof(*cpu);
+    // The old VMA's translations have been retired before the extent can
+    // return to the allocator. Complete any posted BAR traffic before zeroing.
+    DrainBar1(bar1);
+    for (uint64_t i = 0; i < clear / sizeof(*cpu); i += wordsPerPage) {
+        // Bound IRQ latency and drain each slice on the CPU that wrote it,
+        // before the allocator can be preempted and resume on another CPU.
+        uint64_t irq;
+        __asm__ volatile("pushfq; popq %0; cli" : "=r"(irq) :: "memory");
+        for (uint64_t j = 0; j < wordsPerPage; ++j) cpu[i + j] = 0;
+        DrainBar1(bar1);
+        if (irq & (1u << 9)) __asm__ volatile("sti" ::: "memory");
+    }
+    const auto publish = IrqSpinLockAcquire(&g_visibleLock);
+    VisibleAt(*pa) = bo;
+    IrqSpinLockRelease(&g_visibleLock, publish);
+    return true;
+}
+
+bool NvdVramAlloc(void*, uint64_t bytes, uint64_t align, uint64_t* pa) {
+    const auto irq = IrqSpinLockAcquire(&g_heapLock);
+    const bool allocated = g_vramLayoutReady && g_heap.Alloc(bytes, align, pa);
+    IrqSpinLockRelease(&g_heapLock, irq);
+    return allocated;
+}
+void NvdVramFree(void*, uint64_t pa, uint64_t bytes) {
+    if (!VisibleSlot(pa)) {
+        const auto irq = IrqSpinLockAcquire(&g_heapLock);
+        const bool released = g_heap.Release(pa, bytes);
+        IrqSpinLockRelease(&g_heapLock, irq);
+        if (!released) KPrintf("nv-drm: VRAM release refused pa=%lx bytes=%lu\n",
+                              (unsigned long)pa, (unsigned long)bytes);
+        return;
+    }
+    const auto flags = IrqSpinLockAcquire(&g_visibleLock);
+    auto* bo = VisibleAt(pa);
+    MappingBacking* life = bo && bo->bytes == bytes ? bo->life : nullptr;
+    IrqSpinLockRelease(&g_visibleLock, flags);
+    MappingBackingUnref(life);
+}
 void NvdSysRelease(void* object) {
     auto* p = static_cast<NvDrmSysPages*>(object);
     for (uint64_t o = 0; o < p->bytes; o += 4096) PmmFreePage(PhysicalAddress(p->phys + o));
+    __atomic_fetch_sub(&g_nvdGartBytes, p->bytes, __ATOMIC_RELAXED);
+    if (p->glass) {
+        const auto irq = IrqSpinLockAcquire(&g_glassGartLock);
+        ++g_glassGart.frees;
+        g_glassGart.freed += p->bytes;
+        IrqSpinLockRelease(&g_glassGartLock, irq);
+    }
     kfree(p);
 }
 bool NvdSysAlloc(void*, uint64_t bytes, uint64_t* cookie) {
     const uint64_t pages = (bytes + 4095) / 4096;
-    const PhysicalAddress pa = PmmAllocPages(pages, MemTag::Device, KernelPid);
+    const PhysicalAddress pa = PmmAllocPagesBelow(pages,1ull<<39,MemTag::Device,KernelPid);
     if (!pa) return false;
     auto* p = static_cast<NvDrmSysPages*>(kmalloc(sizeof(NvDrmSysPages)));
     if (!p) { for (uint64_t i = 0; i < pages; ++i) PmmFreePage(PhysicalAddress(pa.raw() + i * 4096)); return false; }
     p->phys = pa.raw(); p->bytes = pages * 4096;
+    const auto* process = ProcessCurrent();
+    p->glass = process && DesktopNvRendererOwnedBy(process->leaderIncarnation ?
+        process->leaderIncarnation : process->incarnation);
+    if (p->glass) {
+        const auto irq = IrqSpinLockAcquire(&g_glassGartLock);
+        ++g_glassGart.allocs;
+        g_glassGart.allocated += p->bytes;
+        const uint64_t resident = g_glassGart.allocated - g_glassGart.freed;
+        if (resident > g_glassGart.peak) g_glassGart.peak = resident;
+        IrqSpinLockRelease(&g_glassGartLock, irq);
+    }
+    __atomic_fetch_add(&g_nvdGartBytes, p->bytes, __ATOMIC_RELAXED);
     memset(reinterpret_cast<void*>(PhysToVirt(pa).raw()), 0, p->bytes);
     p->life = MappingBackingCreate(p, NvdSysRelease);
     if (!p->life || p->phys + p->bytes > (1ull << 39)) { if (p->life) MappingBackingUnref(p->life); else NvdSysRelease(p); return false; }
@@ -2036,76 +3634,299 @@ bool NvdSysAlloc(void*, uint64_t bytes, uint64_t* cookie) {
 }
 void NvdSysFree(void*, uint64_t cookie) { MappingBackingUnref(reinterpret_cast<NvDrmSysPages*>(cookie)->life); }
 
-bool NvdVasCreate(void*, uint64_t, uint64_t, uint32_t* out) {
-    uint32_t i = 0; while (i < nvd::kMaxVas && nvd::g_vas[i].used) ++i;
-    if (i == nvd::kMaxVas) return false;
-    nvd::Vas& v = nvd::g_vas[i];
-    v = nvd::Vas{}; v.s.base = nvd::kClientBase + i * 0x400; v.s.external = true; v.s.h_vas = v.s.base + grh::kVaspace;
-    if (!NvdWithRm("VM_INIT vaspace", [&](auto& x, auto&, const ChipOps&) {
-            if (x.OpenVas(v.s)) return true;
-            x.Close(v.s); return false; })) return false;
-    v.used = true; *out = i;
-    KPrintf("nv-drm: VAS %u created (client %x, root %lx)\n", i, v.s.base, (unsigned long)v.s.root);
+bool NvdMemoryStats(void*, nvdrm::MemoryStats* out) {
+    const auto irq = IrqSpinLockAcquire(&g_heapLock);
+    const uint64_t capacity = g_userVramBytes;
+    if (capacity) {
+        out->physical_bytes = g_static.fb_length;
+        out->user_bytes = out->allocatable_bytes = capacity;
+        out->free_bytes = g_heap.Free();
+        out->used_bytes = capacity - out->free_bytes;
+    }
+    IrqSpinLockRelease(&g_heapLock, irq);
+    if (!capacity) return false;
+    const auto visibleIrq = IrqSpinLockAcquire(&g_visibleLock);
+    out->visible_bytes = g_visibleHeap.Total();
+    out->visible_free_bytes = g_visibleHeap.Free();
+    IrqSpinLockRelease(&g_visibleLock, visibleIrq);
+    out->gart_bytes = __atomic_load_n(&g_nvdGartBytes, __ATOMIC_RELAXED);
     return true;
 }
-void NvdVasDestroy(void*, uint32_t vas) {
-    if (vas >= nvd::kMaxVas || !nvd::g_vas[vas].used) return;
-    KPrintf("nv-drm: VAS %u free: %u objects\n", vas, nvd::g_vas[vas].s.nlive);
-    (void)NvdWithRm("vaspace free", [&](auto& x, auto&, const ChipOps&) { const uint32_t n = x.Close(nvd::g_vas[vas].s);
-        KPrintf("nv-drm: VAS %u freed %u\n", vas, n); return true; });
-    nvd::g_vas[vas].used = false;   // page tables stay in the GR arena (bump allocator) until RM unload
+
+void NvdHeapStats(uint32_t offset) {
+    nvdrm::MemoryStats stats;
+    Out o;
+    o.raw("{\"nv_gsp\":\"vm_heap\"");
+    if (!NvdMemoryStats(nullptr, &stats)) {
+        o.ks("status", "render heap unavailable");
+        o.send();
+        return;
+    }
+    const auto irq = IrqSpinLockAcquire(&g_heapLock);
+    const uint64_t largest = g_heap.LargestFree(), largest2m = g_heap.LargestFree(kArenaAlignment);
+    const bool m3Reserved = g_m3Scratch != 0;
+    IrqSpinLockRelease(&g_heapLock, irq);
+    const auto visibleIrq = IrqSpinLockAcquire(&g_visibleLock);
+    const uint64_t largestBar = g_visibleHeap.LargestFree();
+    IrqSpinLockRelease(&g_visibleLock, visibleIrq);
+    o.kd("physical_bytes", stats.physical_bytes);
+    o.kd("total_bytes", stats.user_bytes + stats.visible_bytes);
+    o.kd("free_bytes", stats.free_bytes + stats.visible_free_bytes);
+    o.kd("used_bytes", stats.used_bytes + stats.visible_bytes - stats.visible_free_bytes);
+    o.kd("general_bytes", stats.user_bytes);
+    o.kd("general_free_bytes", stats.free_bytes);
+    o.kd("bar_bytes", stats.visible_bytes);
+    o.kd("bar_free_bytes", stats.visible_free_bytes);
+    o.kd("largest_free_bytes", largest > largestBar ? largest : largestBar);
+    o.kd("largest_general_bytes", largest);
+    o.kd("largest_bar_bytes", largestBar);
+    o.kd("largest_aligned_2m_bytes", largest2m);
+    o.kd("m3_scratch_bytes", m3Reserved ? 2 * kM3SurfaceBytes : 0);
+    o.kd("gart_bytes", stats.gart_bytes);
+    const auto auditIrq = IrqSpinLockAcquire(&g_glassGartLock);
+    const GlassGartAudit glass = g_glassGart;
+    IrqSpinLockRelease(&g_glassGartLock, auditIrq);
+    o.k("glass_gart"); o.raw("{");
+    o.kd("allocations", glass.allocs); o.kd("frees", glass.frees);
+    o.kd("allocated_bytes", glass.allocated); o.kd("freed_bytes", glass.freed);
+    o.kd("live_bytes", glass.allocated - glass.freed); o.kd("peak_bytes", glass.peak);
+    o.raw("}");
+    o.kd("rm_client_bytes", g_vramLayout.rm_client_bytes);
+    o.kd("rm_unavailable_bytes", stats.physical_bytes - g_vramLayout.rm_client_bytes);
+    o.kd("fixed_client_excluded_bytes", g_vramLayout.fixed_client_bytes);
+    o.kh("gr_lo", g_vramLayout.gr.lo); o.kh("gr_hi", g_vramLayout.gr.hi);
+    o.kh("ce_lo", g_vramLayout.ce.lo); o.kh("ce_hi", g_vramLayout.ce.hi);
+    o.kd("allocation_failures", NvDrmMemoryAllocationFailures());
+    o.kd("vas_slot_failures", __atomic_load_n(&nvd::g_vasSlotFailures, __ATOMIC_RELAXED));
+    // Keep a worst-case histogram page within Out's 6000-byte reply buffer.
+    constexpr uint32_t maxOwners = 12;
+    const uint32_t cap = stats.visible_bytes ? 4 : maxOwners;
+    nvdrm::MemoryOwnerSnapshot owners[maxOwners];
+    const uint32_t total = NvDrmMemoryOwners(owners, cap, offset);
+    o.kd("owner_count", total);
+    o.kd("owner_offset", offset);
+    if (offset < total && total - offset > cap) o.kd("owner_next_offset", offset + cap);
+    if (stats.visible_bytes) {
+        o.k("bar_size_limits_bytes"); o.raw("[");
+        for (uint64_t limit : nvdrm::kBarSizeLimits) {
+            if (limit != nvdrm::kBarSizeLimits[0]) o.raw(",");
+            o.dec(limit);
+        }
+        o.raw(",null]");
+        o.k("bar_size_fields");
+        o.raw("[\"pool_count\",\"pool_bytes\",\"overflow_count\",\"overflow_bytes\",\"oversize_count\",\"oversize_bytes\"]");
+    }
+    o.k("owners"); o.raw("[");
+    for (uint32_t i = 0; offset < total && i < cap && i < total - offset; ++i) {
+        const auto& row = owners[i];
+        if (i) o.raw(",");
+        o.raw("{");
+        o.kd("pid", row.pid); o.kd("owner", row.identity);
+        o.kb("closed", row.counters.closed);
+        o.kd("vram_bytes", row.counters.vram_bytes);
+        o.kd("gart_bytes", row.counters.gart_bytes);
+        o.kd("quarantined_bytes", row.counters.quarantined_bytes);
+        o.kd("failures", row.counters.allocation_failures);
+        o.kd("last_failed_bytes", row.counters.last_failed_size);
+        o.kd("gart_fallbacks", row.counters.vram_fallbacks);
+        o.kd("bar_overflows", row.counters.bar_overflows);
+        o.kd("bar_oversize", row.counters.bar_oversize);
+        o.kd("bar_pool_bytes", row.counters.bar_pool_bytes);
+        if (stats.visible_bytes) {
+            o.k("bar_sizes"); o.raw("[");
+            for (uint32_t j = 0; j < nvdrm::kBarSizeClasses; ++j) {
+                const auto& size = row.counters.bar_sizes[j];
+                if (j) o.raw(",");
+                o.raw("[");
+                o.dec(size.pool.count); o.raw(","); o.dec(size.pool.bytes); o.raw(",");
+                o.dec(size.overflow.count); o.raw(","); o.dec(size.overflow.bytes); o.raw(",");
+                o.dec(size.oversize.count); o.raw(","); o.dec(size.oversize.bytes);
+                o.raw("]");
+            }
+            o.raw("]");
+        }
+        o.raw("}");
+    }
+    o.raw("]");
+    o.send();
+}
+
+bool NvdVasCreate(void*, uint64_t, uint64_t, uint32_t* out) {
+    uint32_t i = 0;
+    if (!nvd::g_vasSlots.Reserve(&i)) {
+        const auto count = __atomic_add_fetch(&nvd::g_vasSlotFailures, 1, __ATOMIC_RELAXED);
+        if (!(count & (count - 1)))
+            KPrintf("nv-drm: VM_INIT ENOMEM: no free VAS slots, capacity=%u failures=%lu\n",
+                    nvd::kMaxVas, (unsigned long)count);
+        return false;
+    }   // exclusive until Publish/Release (nv_drm_slots.h)
+    nvd::Vas& v = nvd::g_vas[i];
+    v = nvd::Vas{}; v.s.base = nvd::kClientBase + i * 0x400; v.s.external = true; v.s.h_vas = v.s.base + grh::kVaspace;
+    if (auto* p = ProcessCurrent()) v.pid = p->pid;
+    if (g_nvdPageExperiment) v.s.big_page_bytes = 64 * 1024;
+    bool recovered = false, safe_to_reuse = true;
+    if (!NvdWithRm("VM_INIT vaspace", [&](auto& x, auto&, const ChipOps&) {
+            nvd::Own own(1 + i, 1 + i);
+            const bool opened = nvdrm::OpenRecoveringStaleClient(
+                [&] { return x.OpenVas(v.s); },
+                [&] { return v.s.nlive == 0 && x.r.rm_status == nvdrm::kRmErrInsertDuplicateName; },
+                [&] { if (!x.CloseChecked(v.s)) safe_to_reuse = false; },
+                [&] {   // a client with this handle outlived its slot: free it (and its object tree)
+                    const bool freed = x.api.Free(v.s.base, 0, v.s.base);
+                    KPrintf("nv-drm: VAS %u: stale RM client %x %s\n", i, v.s.base, freed ? "freed, retrying" : "could not be freed");
+                    const uint32_t base = v.s.base, h_vas = v.s.h_vas;
+                    const uint32_t big_page_bytes = v.s.big_page_bytes;
+                    v.s = GrScope{}; v.s.base = base; v.s.external = true; v.s.h_vas = h_vas;
+                    v.s.big_page_bytes = big_page_bytes;
+                    return freed; },
+                &recovered);
+            if (!opened && safe_to_reuse) nvd::ReleaseOwner(uint8_t(1 + i));
+            return opened;
+        })) {
+        if (safe_to_reuse) nvd::g_vasSlots.Release(i);
+        return false;
+    }
+    v.used = true; nvd::g_vasSlots.Publish(i); *out = i;
+    KPrintf("nv-drm: VAS %u created (client %x, root %lx)%s\n", i, v.s.base, (unsigned long)v.s.root,
+            recovered ? " after freeing a stale client" : "");
+    return true;
+}
+bool NvdVasDestroy(void*, uint32_t vas) {
+    if (vas >= nvd::kMaxVas || !nvd::g_vasSlots.Live(vas) || !nvd::g_vas[vas].used) return false;
+    auto& v = nvd::g_vas[vas];
+    // These totals count successful PTE writes over the life of the VAS.
+    // Rebinds add writes and unmapping does not subtract from them.
+    KPrintf("nv-drm: pages pid=%u vas=%u vram4k=%lu vram64k=%lu vram2m=%lu gart4k=%lu cumulative\n",
+            v.pid, vas, (unsigned long)v.installed.small, (unsigned long)v.installed.big,
+            (unsigned long)v.installed.huge, (unsigned long)v.sys_installed);
+    const bool closed = NvdWithRm("vaspace free", [&](auto& x, auto&, const ChipOps& c) {
+        if (!RetireRenderVas([&] { return x.CloseChecked(v.s); }, [&] {
+                if (const char* reason = NvdMmuInvalidate(c, vas, true)) return x.fail(reason);
+                return true;
+            })) return false;
+        const uint32_t pages = nvd::ReleaseOwner(uint8_t(1 + vas));
+        KPrintf("nv-drm: VAS %u freed, %u table pages reusable (%u free)\n", vas, pages, nvd::g_owners.free_pages);
+        return true;
+    });
+    const bool retire_uncertain = v.gart_retire_uncertain;
+    v.used = false;
+    if (closed) nvd::g_vasSlots.Release(vas);
+    if (retire_uncertain)
+        KPrintf("nv-drm: VAS %u GART writeback unproven, retaining BO backing\n", vas);
+    return closed && !retire_uncertain;
 }
 bool NvdVasMap(void*, uint32_t vas, uint64_t va, nvdrm::Aper aper, uint64_t backing, uint64_t off, uint64_t bytes, uint8_t kind) {
-    if (vas >= nvd::kMaxVas || !nvd::g_vas[vas].used) return false;
+    if (vas >= nvd::kMaxVas || !nvd::g_vas[vas].used || !nvdrm::ClientVaRange(va, bytes)) return false;
     const bool sys = aper == nvdrm::Aper::Sys;
     const uint64_t pa = sys ? reinterpret_cast<const NvDrmSysPages*>(backing)->phys + off : backing + off;
+    // The r570 TU102 kind table defines uncompressed kinds 0..6.
+    // Compressed kinds need comp-tags, which this nouveau ABI does not expose.
+    if (g_nvdPageExperiment && kind > 6) return false;
     return NvdWithRm("VM_BIND map", [&](auto& x, auto&, const ChipOps&) {
-        return x.builder(nvd::g_vas[vas].s, [&](auto& b) {
-            return b.Map(va, pa, bytes, 12, sys ? Aperture::SysCoh : Aperture::Video, kind, sys); }); });
+        nvd::Own own(1 + vas, 1 + vas);
+        auto& v = nvd::g_vas[vas];
+        return x.builder(v.s, [&](auto& b) {
+            VmPageWrites writes;
+            if (!VmPages(b).Map(va, pa, bytes, sys ? 12 : g_nvdPageShift,
+                                 sys ? Aperture::SysCoh : Aperture::Video, kind, writes,
+                                 g_nvdGartL2Cache)) return false;
+            if (sys) v.sys_pending += writes.small;
+            else {
+                v.pending.small += writes.small;
+                v.pending.big += writes.big;
+                v.pending.huge += writes.huge;
+            }
+            return true;
+        });
+    });
 }
 bool NvdVasUnmap(void*, uint32_t vas, uint64_t va, uint64_t bytes, bool sparse) {
-    if (vas >= nvd::kMaxVas || !nvd::g_vas[vas].used) return false;
+    if (vas >= nvd::kMaxVas || !nvd::g_vas[vas].used || !nvdrm::ClientVaRange(va, bytes)) return false;
     return NvdWithRm("VM_BIND unmap", [&](auto& x, auto&, const ChipOps&) {
-        return x.builder(nvd::g_vas[vas].s, [&](auto& b) {
-            for (uint64_t o = 0; o < bytes; o += 4096) if (!b.UnmapPage(va + o, sparse)) return false;
-            return true; }); });
+        nvd::Own own(1 + vas, 1 + vas);
+        auto& v = nvd::g_vas[vas];
+        v.needs_membar = true;
+        return x.builder(v.s, [&](auto& b) { return VmPages(b).Unmap(va, bytes, sparse, v.pending); });
+    });
 }
 bool NvdVasFlush(void*, uint32_t vas) {
     if (vas >= nvd::kMaxVas || !nvd::g_vas[vas].used) return false;
-    return NvdWithRm("MMU invalidate", [&](auto&, auto&, const ChipOps& c) { return NvdMmuInvalidate(c, nvd::g_vas[vas].s.root); });
+    return NvdWithRm("MMU invalidate", [&](auto& x, auto&, const ChipOps& c) {
+        auto& v = nvd::g_vas[vas];
+        if (const char* reason = NvdMmuInvalidate(c, vas)) return x.fail(reason);
+        v.installed.small += v.pending.small;
+        v.installed.big += v.pending.big;
+        v.installed.huge += v.pending.huge;
+        v.installed.split_big += v.pending.split_big;
+        v.installed.split_huge += v.pending.split_huge;
+        v.sys_installed += v.sys_pending;
+        __atomic_fetch_add(&nvd::g_pageWrites.small, v.pending.small, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&nvd::g_pageWrites.big, v.pending.big, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&nvd::g_pageWrites.huge, v.pending.huge, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&nvd::g_pageWrites.split_big, v.pending.split_big, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&nvd::g_pageWrites.split_huge, v.pending.split_huge, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&nvd::g_sysPageWrites, v.sys_pending, __ATOMIC_RELAXED);
+        v.pending = {};
+        v.sys_pending = 0;
+        return true;
+    });
 }
 
 bool NvdChanCreate(void*, uint32_t vas, uint32_t engine, uint32_t* out) {
     namespace rm = rm570;
     if (vas >= nvd::kMaxVas || !nvd::g_vas[vas].used || engine != 0x01) return false;   // GR only for now
-    uint32_t i = 0; while (i < nvd::kMaxChans && nvd::g_chan[i].used) ++i;
-    uint32_t chid = 0; for (uint32_t k = 0; k < nvd::kChidCount && !chid; ++k) {
-        bool taken = false; for (auto& c : nvd::g_chan) taken |= c.used && c.chid == nvd::kChidFirst + k;
-        if (!taken) chid = nvd::kChidFirst + k; }
-    if (i == nvd::kMaxChans || !chid) return false;
+    bool glass_priority = false, glass = false;   // glass: the desktop's NV renderer (perf hold's Glass counters)
+#if defined(BROOK_NV_DISPLAY)
+    {
+        auto* process = ProcessCurrent();
+        const uint64_t owner = process ? (process->leaderIncarnation ? process->leaderIncarnation : process->incarnation) : 0;
+        glass = DesktopNvRendererOwnedBy(owner);
+        if (g_nvGlassPriority) glass_priority = glass && DesktopBootRendererAuthorized(process);
+    }
+#endif
+    // One chid per channel slot (kMaxChans <= kChidCount): reserving the slot reserves the chid,
+    // so concurrent creates in different files can't pick the same slot or chid.
+    static_assert(nvd::kMaxChans <= nvd::kChidCount, "a chid per channel slot");
+    uint32_t i = 0;
+    if (!nvd::g_chanSlots.Reserve(&i)) return false;
+    const uint32_t chid = nvd::kChidFirst + i;
     nvd::Chan& ch = nvd::g_chan[i];
     ch = nvd::Chan{}; ch.vas = vas; ch.chid = chid; nvd::g_dead[chid] = false;
     auto sys = [](M2Sys* m, uint32_t bytes) { DmaRegion d; if (!RmAlloc(bytes, &d)) return false;
         m->cpu = d.cpu; m->bus = d.bus; m->bytes = d.bytes; return true; };
-    if (!sys(&ch.gpfifo, 0x1000) || !sys(&ch.kpush, 0x1000) || !sys(&ch.sem, 0x1000) || !MthdbufAlloc(g_gr.mthdbuf_size ? g_gr.mthdbuf_size : 0x1000, &ch.mthdbuf))
-        return false;
+    const uint32_t push_bytes = g_nvdGartL2Cache ? kCachedPushBytes : 0x1000;
+    if (!sys(&ch.gpfifo, 0x1000) || !sys(&ch.kpush, push_bytes) || !sys(&ch.sem, 0x1000) ||
+        !MthdbufAlloc(g_gr.mthdbuf_size ? g_gr.mthdbuf_size : 0x1000, &ch.mthdbuf))
+        { nvd::g_chanSlots.Release(i); return false; }   // already-made RM-lifetime regions stay until RM unload
     nvd::Vas& v = nvd::g_vas[vas];
     ch.va = nvd::kRingVa + uint64_t(i) * 0x10000;
     GrScope& s = ch.s;
-    s.base = v.s.base; s.chid = chid; s.external = true; s.priv = g_grChanMode != 2; s.h_vas = v.s.h_vas;   // unprivileged channels hung their first RM_FREE (gsp16d/e)
+    s.base = v.s.base; s.chid = chid; s.external = true; s.h_vas = v.s.h_vas;
     s.h_chan = v.s.base + 0x100 + i * 0x10; s.gpfifo_va = ch.va; s.va_next = nvd::kCtxVa + (uint64_t(i) << 32);
+    bool safe_to_reuse = true;
     const bool ok = NvdWithRm("CHANNEL_ALLOC", [&](auto& x, auto& vio, const ChipOps& c) {
         namespace h = rm::host;
+        nvd::Own own(1 + vas, nvd::kChanOwner + i);
         if (!x.builder(v.s, [&](auto& b) {
                 return b.Map(ch.va, ch.gpfifo.bus, 0x1000, 12, Aperture::SysCoh, 0, true) &&
-                       b.Map(ch.va + 0x1000, ch.kpush.bus, 0x1000, 12, Aperture::SysCoh, 0, true) &&
+                       b.Map(ch.va + (g_nvdGartL2Cache ? 0x3000 : 0x1000), ch.kpush.bus, push_bytes,
+                             12, Aperture::SysCoh, 0, true) &&
                        b.Map(ch.va + 0x2000, ch.sem.bus, 0x1000, 12, Aperture::SysCoh, 0, true); })) return false;
-        if (!NvdMmuInvalidate(c, v.s.root)) return x.fail("MMU invalidate (rings)");
+        if (const char* reason = NvdMmuInvalidate(c, vas)) return x.fail(reason);
         // the channel scope shares the VAS page tables (context buffers map into the same root)
         s.root = v.s.root; s.lpt_page = v.s.lpt_page; s.lpt_off = v.s.lpt_off; s.lpt_aper = v.s.lpt_aper;
         uint32_t entries = 0;
-        bool good = x.ChannelInVas(s, ch.mthdbuf, g_gr.mthdbuf_size) && x.Promote(s, g_gr.bufs, false, &entries);
-        KPrintf("nv-drm: chid %u %s, PROMOTE_CTX %u entries (chanmode %u)\n", chid, s.priv ? "admin" : "user", entries, g_grChanMode);
+        GrPriorityReply priority;
+        bool good = x.ChannelInVas(s, ch.mthdbuf, g_gr.mthdbuf_size, glass_priority ? &priority : nullptr);
+        if (s.h_priority_group)
+            KPrintf("nv-drm: Glass priority chid=%u group=%x interleave=high timeslice_us=%lu\n",
+                    chid, s.h_priority_group, (unsigned long)kGlassTimesliceUs);
+        else if (glass_priority && priority.stage)
+            KPrintf("nv-drm: Glass priority chid=%u %s rm=%x rpc=%x q=%u %s\n",
+                    chid, priority.stage, priority.status, priority.rpc, uint32_t(priority.q),
+                    good ? "stock channel" : "channel setup failed");
+        good = good && x.Promote(s, g_gr.bufs, false, &entries);
+        KPrintf("nv-drm: chid %u user, restricted PROMOTE_CTX %u entries\n", chid, entries);
         v.s.lpt_page = s.lpt_page; v.s.lpt_off = s.lpt_off; v.s.lpt_aper = s.lpt_aper;
         // NVK allocates TURING_DMA_COPY_A on its GR channel (nouveau_ws_3d_context_init, ENGINE_COPY)
         // and uses it for fills/copies: the GR runlist's copy engine (GRCE), as nouveau's
@@ -2126,6 +3947,18 @@ bool NvdChanCreate(void*, uint32_t vas, uint32_t engine, uint32_t* out) {
                         t.entries[k].engineData[rm::ENGINE_INFO_TYPE_RUNLIST] == gr_rl) nvd::g_grce = e;
                 }
                 KPrintf("nv-drm: GR runlist %u copy engine (GRCE) engine type 0x%x\n", gr_rl, nvd::g_grce);
+                if (!__atomic_load_n(&g_engN, __ATOMIC_RELAXED)) {   // engine list for the fence statistics (g_fenceBusy)
+                    uint32_t n = 0;
+                    for (uint32_t k = 0; k < t.numEntries && k < rm::kDevInfoMaxEntries && n < nvgpustats::kFenceEngines; ++k) {
+                        const uint32_t tag = t.entries[k].engineData[rm::ENGINE_INFO_TYPE_FIFO_TAG];
+                        bool dup = tag >= 64;   // 0x2640 + 8 * 63 stays in the 0x2000 page
+                        for (uint32_t j = 0; j < n && !dup; ++j) dup = g_engTag[j] == tag;
+                        if (dup) continue;
+                        g_engTag[n] = tag; g_engType[n] = t.entries[k].engineData[rm::ENGINE_INFO_TYPE_RM_ENGINE_TYPE]; ++n;
+                    }
+                    (void)g_bus.Map(kEngStatus);   // map the page now, under the nv-aux lock: Bar0Bus::Map is not locked
+                    __atomic_store_n(&g_engN, n, __ATOMIC_RELEASE);
+                }
             }
         }
         good = good && x.alloc(s, s.h_chan, s.h_chan + 1, rm::gr::TURING_A, nullptr, 0, "RM_ALLOC TURING_A") &&
@@ -2140,20 +3973,44 @@ bool NvdChanCreate(void*, uint32_t vas, uint32_t engine, uint32_t* out) {
         // BIND + GPFIFO_SCHEDULE + token wait for the first EXEC (NvdSchedule): a scheduled GR
         // channel left idle ~1 s preceded the RM asserts / Xid 62 seen on 26 Nov.
         (void)vio; (void)c; (void)h::kDoorbell;
-        if (!good) x.Close(s);
+        if (!good) {
+            safe_to_reuse = x.CloseChecked(s) && !s.priority_cleanup_failed;
+            if (safe_to_reuse) nvd::ReleaseOwner(uint8_t(nvd::kChanOwner + i));
+        }
         return good;
     });
-    if (!ok) return false;
-    ch.used = true; *out = i;
+    if (!ok) { if (safe_to_reuse) nvd::g_chanSlots.Release(i); return false; }
+    nvgpustats::g_stats.ChanOpen(i, chid, v.pid, s.h_priority_group != 0);
+    g_perfFeed.Open(i, glass);
+    { const auto irq = IrqSpinLockAcquire(&g_gpuStatsLock); g_hwFence[i] = {}; g_fenceBusy[i] = {}; IrqSpinLockRelease(&g_gpuStatsLock, irq); }
+    ch.used = true; nvd::g_chanSlots.Publish(i); *out = i;
     KPrintf("nv-drm: channel %u (chid %u) in VAS %u, not scheduled until its first EXEC\n", i, chid, vas);
     return true;
 }
-void NvdChanDestroy(void*, uint32_t chan) {
-    if (chan >= nvd::kMaxChans || !nvd::g_chan[chan].used) return;
-    KPrintf("nv-drm: channel %u free: %u objects\n", chan, nvd::g_chan[chan].s.nlive);
-    (void)NvdWithRm("CHANNEL_FREE", [&](auto& x, auto&, const ChipOps&) { const uint32_t n = x.Close(nvd::g_chan[chan].s);
-        KPrintf("nv-drm: channel %u freed %u\n", chan, n); return true; });
-    nvd::g_chan[chan].used = false;   // its sysmem pages are RM-lifetime regions (freed at RM unload)
+bool NvdChanDestroy(void*, uint32_t chan) {
+    if (chan >= nvd::kMaxChans || !nvd::g_chan[chan].used) return false;
+    auto& ch = nvd::g_chan[chan];
+    KPrintf("nv-drm: channel %u free: %u objects\n", chan, ch.s.nlive);
+    const bool closed = NvdWithRm("CHANNEL_FREE", [&](auto& x, auto&, const ChipOps&) {
+        if (!x.CloseChecked(ch.s)) return false;
+        const uint32_t pages = nvd::ReleaseOwner(uint8_t(nvd::kChanOwner + chan));
+        KPrintf("nv-drm: channel %u freed, %u arena pages reusable\n", chan, pages);
+        return true;
+    });
+    bool safe_to_release = closed;
+    if (g_nvdGartL2Cache) {
+        const auto* sem = reinterpret_cast<const uint32_t*>(ch.sem.cpu);
+        const uint32_t complete = __atomic_load_n(sem, __ATOMIC_ACQUIRE);
+        // RM can stop a faulted channel before its writeback push ran. Its
+        // VAS must then keep its BOs alive, even if RM frees the VAS itself.
+        safe_to_release = closed && ch.cached_fence.Retired(complete);
+        if (!safe_to_release) nvd::g_vas[ch.vas].gart_retire_uncertain = true;
+    }
+    ch.used = false;   // its sysmem pages are RM-lifetime regions (freed at RM unload)
+    nvgpustats::g_stats.ChanClose(chan);
+    g_perfFeed.Close(chan);
+    if (closed) nvd::g_chanSlots.Release(chan);
+    return safe_to_release;
 }
 bool NvdSchedule(nvd::Chan& ch) {
     namespace rm = rm570;
@@ -2162,8 +4019,13 @@ bool NvdSchedule(nvd::Chan& ch) {
         rm::NVA06F_CTRL_BIND_PARAMS bp = {rm::gr::RM_ENGINE_TYPE_GR0};
         rm::NVA06F_CTRL_GPFIFO_SCHEDULE_PARAMS sp = {1, 0};
         rm::NVC36F_CTRL_GPFIFO_GET_WORK_SUBMIT_TOKEN_PARAMS tk = {};
-        if (!x.api.Control(s.base, s.h_chan, rm::NVA06F_CTRL_CMD_BIND, &bp, sizeof(bp))) return x.fail("BIND");
-        if (!x.api.Control(s.base, s.h_chan, rm::NVA06F_CTRL_CMD_GPFIFO_SCHEDULE, &sp, sizeof(sp))) return x.fail("GPFIFO_SCHEDULE");
+        if (s.h_priority_group) {
+            if (!x.api.Control(s.base, s.h_priority_group, rm::NVA06C_CTRL_CMD_GPFIFO_SCHEDULE, &sp, sizeof(sp)))
+                return x.fail("TSG GPFIFO_SCHEDULE");
+        } else {
+            if (!x.api.Control(s.base, s.h_chan, rm::NVA06F_CTRL_CMD_BIND, &bp, sizeof(bp))) return x.fail("BIND");
+            if (!x.api.Control(s.base, s.h_chan, rm::NVA06F_CTRL_CMD_GPFIFO_SCHEDULE, &sp, sizeof(sp))) return x.fail("GPFIFO_SCHEDULE");
+        }
         if (!x.api.Control(s.base, s.h_chan, rm::NVC36F_CTRL_CMD_GPFIFO_GET_WORK_SUBMIT_TOKEN, &tk, sizeof(tk))) return x.fail("token");
         ch.token = tk.workSubmitToken;
         return true;
@@ -2171,7 +4033,8 @@ bool NvdSchedule(nvd::Chan& ch) {
     if (ok) { ch.scheduled = true; KPrintf("nv-drm: channel chid %u scheduled (token %x)\n", ch.chid, ch.token); }
     return ok;
 }
-bool NvdChanSubmit(void*, uint32_t chan, const uint64_t* va, const uint32_t* dw, const uint8_t* np, uint32_t n, uint32_t seq) {
+bool NvdChannelSubmit(uint32_t chan, const uint64_t* va, const uint32_t* dw,
+                      const uint8_t* np, uint32_t n, uint32_t seq, bool requestNonstall) {
     namespace h = rm570::host;
     if (chan >= nvd::kMaxChans || !nvd::g_chan[chan].used) return false;
     nvd::Chan& ch = nvd::g_chan[chan];
@@ -2181,25 +4044,48 @@ bool NvdChanSubmit(void*, uint32_t chan, const uint64_t* va, const uint32_t* dw,
     SpinLock* lock = NvAuxSharedLock();
     SpinLockAcquire(lock);
     Pramin<Bar0Bus> pr(g_bus, *c); PraminIo vio{pr};
-    const uint32_t get = vio.rd32(ch.s.userd + h::USERD_GP_GET) % 512;
-    const uint32_t used = (ch.gp + 512 - get) % 512;
-    bool ok = used + n + 1 < 512;
+    constexpr uint32_t entries = nvdrm::kRenderFifoEntries;
+    const uint32_t get = vio.rd32(ch.s.userd + h::USERD_GP_GET) % entries;
+    const uint32_t used = (ch.gp + entries - get) % entries;
+    const bool cached = g_nvdGartL2Cache;
+    const bool ok = used + n + (cached ? 2 : 1) < entries;
     if (ok) {
-        uint32_t* g = reinterpret_cast<uint32_t*>(ch.gpfifo.cpu);
-        for (uint32_t i = 0; i < n; ++i) {
-            g[ch.gp * 2] = uint32_t(va[i]); g[ch.gp * 2 + 1] = uint32_t(va[i] >> 32) | (dw[i] << 10) | (np[i] ? 0x80000000u : 0);
-            ch.gp = (ch.gp + 1) % 512;
+        auto* g = reinterpret_cast<uint32_t*>(ch.gpfifo.cpu);
+        auto push_entry = [&](uint64_t address, uint32_t count, bool no_prefetch) {
+            g[ch.gp * 2] = uint32_t(address);
+            g[ch.gp * 2 + 1] = uint32_t(address >> 32) | (count << 10) |
+                               (no_prefetch ? kGpuNoPrefetch : 0);
+            ch.gp = (ch.gp + 1) % entries;
+        };
+        const uint32_t slot_bytes = cached ? kCachedPushSlotBytes : 32;
+        const uint32_t offset = (seq % kGpuPushSlots) * slot_bytes;
+        auto* push = reinterpret_cast<uint32_t*>(ch.kpush.cpu + offset);
+        auto* p = push;
+        const uint64_t kva = ch.va + (cached ? 0x3000 : 0x1000) + offset;
+        if (cached) {
+            p = EmitHostMemOp(p, kSysmemL2Invalidate);
+            push_entry(kva, uint32_t(p - push), false);
         }
-        // kernel push: release the job's seqno after the GPU went idle on this channel (WFI)
-        const uint32_t slot = seq % 128;
-        uint32_t* p = reinterpret_cast<uint32_t*>(ch.kpush.cpu) + slot * 8;
-        const uint64_t sem_va = ch.va + 0x2000;
-        p[0] = h::IncHeader(0, h::SEM_ADDR_LO, 3); p[1] = uint32_t(sem_va); p[2] = uint32_t(sem_va >> 32); p[3] = seq;
-        p[4] = h::IncHeader(0, h::SEM_EXECUTE, 1); p[5] = h::SEM_EXECUTE_RELEASE | h::SEM_EXECUTE_RELEASE_WFI;
-        const uint64_t kva = ch.va + 0x1000 + slot * 32;
-        g[ch.gp * 2] = uint32_t(kva); g[ch.gp * 2 + 1] = uint32_t(kva >> 32) | (6u << 10);
-        ch.gp = (ch.gp + 1) % 512;
-        FlushRange(ch.gpfifo.cpu, 0x1000); FlushRange(ch.kpush.cpu, 0x1000);
+        for (uint32_t i = 0; i < n; ++i)
+            push_entry(va[i], dw[i], cached || np[i]);
+        auto* retire = p;
+        if (cached) p = EmitCachedRetire(p);
+        const bool timestamp = __atomic_load_n(&g_hwFenceOn, __ATOMIC_RELAXED);
+        p = EmitRenderFence(p, ch.va + 0x2000, seq, timestamp, requestNonstall);
+        if (timestamp) {   // debug only
+            const uint64_t now_ns = NvdPtimerNs();
+            const auto irq = IrqSpinLockAcquire(&g_gpuStatsLock);
+            g_hwFence[chan].Submitted(seq, now_ns);
+            IrqSpinLockRelease(&g_gpuStatsLock, irq);
+        }
+        if (g_perfFeed.On()) g_perfFeed.Submitted(chan, seq, NowUs());
+        push_entry(kva + uint64_t(retire - push) * 4, uint32_t(p - retire), false);
+        if (cached) ch.cached_fence.Submit(seq);
+        FlushRange(ch.gpfifo.cpu, 0x1000);
+        if (cached) FlushRange(ch.kpush.cpu + offset, slot_bytes);
+        else FlushRange(ch.kpush.cpu, 0x1000);
+        const uint64_t bar1 = __atomic_load_n(&g_visibleBar1, __ATOMIC_ACQUIRE);
+        if (bar1) DrainBar1(bar1);
         vio.wr32(ch.s.userd + h::USERD_GP_PUT, ch.gp);
         (void)vio.rd32(ch.s.userd + h::USERD_GP_PUT);   // read back before the doorbell (posted-write ordering, 27 Nov)
         g_bus.wr32(c->usermode + h::kDoorbell, ch.token);
@@ -2208,43 +4094,94 @@ bool NvdChanSubmit(void*, uint32_t chan, const uint64_t* va, const uint32_t* dw,
     SpinLockRelease(lock);
     return ok;
 }
+bool g_completionMsiNotify = false;
+uint64_t g_completionFencePushes = 0;
+bool NvdChanSubmit(void*, uint32_t chan, const uint64_t* va, const uint32_t* dw,
+                   const uint8_t* np, uint32_t n, uint32_t seq) {
+    const bool notify = __atomic_load_n(&g_completionMsiNotify, __ATOMIC_ACQUIRE);
+    const bool submitted = NvdChannelSubmit(chan, va, dw, np, n, seq, notify);
+    if (submitted && notify) __atomic_fetch_add(&g_completionFencePushes, uint64_t(1), __ATOMIC_RELAXED);
+    return submitted;
+}
 uint32_t NvdChanCompleted(void*, uint32_t chan) {
     if (chan >= nvd::kMaxChans || !nvd::g_chan[chan].used) return 0;
-    return __atomic_load_n(reinterpret_cast<const uint32_t*>(nvd::g_chan[chan].sem.cpu), __ATOMIC_ACQUIRE);
+    const uint32_t* sem = reinterpret_cast<const uint32_t*>(nvd::g_chan[chan].sem.cpu);
+    const uint32_t done = __atomic_load_n(sem, __ATOMIC_ACQUIRE);
+    if (__atomic_load_n(&g_hwFenceOn, __ATOMIC_RELAXED) && g_rmRunning) {
+        // The release writes the payload and its timestamp together; a second release
+        // between the two reads would pair them wrongly, so read the payload again.
+        const uint64_t stamp = __atomic_load_n(reinterpret_cast<const uint64_t*>(sem + 2), __ATOMIC_ACQUIRE);
+        auto& hw = g_hwFence[chan];
+        if (__atomic_load_n(sem, __ATOMIC_ACQUIRE) == done &&
+            !(__atomic_load_n(&hw.seen_valid, __ATOMIC_RELAXED) && __atomic_load_n(&hw.seen, __ATOMIC_RELAXED) == done)) {
+            const uint64_t now_ns = NvdPtimerNs();
+            const auto irq = IrqSpinLockAcquire(&g_gpuStatsLock);
+            hw.Noticed(done, stamp, now_ns);
+            IrqSpinLockRelease(&g_gpuStatsLock, irq);
+        }
+    }
+    if (g_perfFeed.On() && g_perfFeed.Fresh(chan, done)) g_perfFeed.Completed(chan, done, NowUs());   // Glass job time (perf hold)
+    if (nvgpustats::g_stats.Enabled() && g_rmRunning) NvdFenceBusySample(chan, nvd::g_chan[chan].chid, done);   // debug only
+    return done;
 }
 bool NvdChanError(void*, uint32_t chan) {
     return chan >= nvd::kMaxChans || !nvd::g_chan[chan].used || nvd::g_dead[nvd::g_chan[chan].chid] || !g_rmRunning;
 }
+bool NvdCaptureRead(void*, uint64_t cookie, uint64_t offset, uint64_t size, void* destination) {
+    // The file's live mapping pins this backing. The system allocator already
+    // zeroes the same PMM pages through the kernel direct map before publishing.
+    const auto* pages = reinterpret_cast<const NvDrmSysPages*>(cookie);
+    if (!pages || offset > pages->bytes || size > pages->bytes - offset) return false;
+    const auto address = PhysToVirt(PhysicalAddress(pages->phys + offset));
+    memcpy(destination, reinterpret_cast<const void*>(address.raw()), size);
+    return true;
+}
 const nvdrm::Backend g_nvdBackend{nullptr, NvdVramAlloc, NvdVramFree, NvdSysAlloc, NvdSysFree, NvdVasCreate, NvdVasDestroy,
                                   NvdVasMap, NvdVasUnmap, NvdVasFlush, NvdChanCreate, NvdChanDestroy, NvdChanSubmit,
-                                  NvdChanCompleted, NvdChanError, false};
+                                  NvdChanCompleted, NvdChanError, NvdVramAllocVisible, NvdMemoryStats, NvdCaptureRead};
 
 // `nv-gsp gr clear vas2 [1|2]` (27 Nov NVK Xid 44 A/B): NVK's kernel path without NVK. One VAS
 // from NvdVasCreate, N GR channels from NvdChanCreate (1 or 2, default 2; as nv-drm makes them
 // for NVK), a 256x256 pitch target and a push buffer mapped with NvdVasMap, the known-good clear
 // submitted through NvdChanSubmit on the last channel, then on the first. Pixels read via PRAMIN.
-void GrVas2(uint32_t nchan, bool priv = false) {
+uint32_t ReadCompletionLeaf(uint32_t vector) {
+    SpinLock* lock = NvAuxSharedLock();
+    SpinLockAcquire(lock);
+    auto* const leaf = g_bus.Map(TuringVfnLeafStatus(vector));
+    const uint32_t status = leaf ? *leaf : ~0u;
+    SpinLockRelease(lock);
+    return status;
+}
+
+uint32_t g_testedCompletionVector = ~0u;
+void GrVas2(uint32_t nchan, bool priv = false, const GrCompletionRoute* route = nullptr) {
     namespace h = rm570::host;
-    Out o; o.raw("{\"nv_gsp\":\"gr clear vas2\""); o.kd("channels", nchan); o.kb("priv_reg", priv); o.kd("chanmode", g_grChanMode);
+    Out o;
+    if (route) {
+        o.raw("{\"nv_gsp\":\"gpu completion probe\"");
+        o.kd("gr0_nonstall", route->vector);
+        o.kh("vfn_mask", TuringVfnLeafMask(route->vector));
+    } else {
+        o.raw("{\"nv_gsp\":\"gr clear vas2\"");
+    }
+    o.kd("channels", nchan); o.kb("priv_reg", priv); o.kd("chanmode", 2);
     const ChipOps* c = ChipForBoot0(g_bus.rd32(0));
     if (!c || !g_rmRunning || !g_gr.up) { o.ks("refused", "needs GSP-RM and gr golden this boot"); o.send(); return; }
     uint32_t vas = 0, ch[2] = {~0u, ~0u}, made = 0; uint64_t rt = 0, push = 0;
     const char* status = "ok";
     const uint32_t W = 256, H = 256, pitch = W * 4; const uint64_t rt_bytes = 0x200000, va_rt = 0x1000000000ull, va_push = 0x1000200000ull;
-    bool rt_mapped = false, push_mapped = false, vas_ok = false;
+    bool vas_ok = false;
     uint32_t done_ok = 0, sample = 0;
     if (!NvdVasCreate(nullptr, 0, 0, &vas)) { status = "VAS create"; goto out; }
     vas_ok = true;
     for (; made < nchan; ++made) if (!NvdChanCreate(nullptr, vas, 1, &ch[made])) { status = "channel create"; goto out; }
     if (!NvdVramAlloc(nullptr, rt_bytes, rt_bytes, &rt)) { status = "VRAM"; goto out; }
     if (!NvdVasMap(nullptr, vas, va_rt, nvdrm::Aper::Vram, rt, 0, rt_bytes, 0)) { status = "map target"; goto out; }
-    rt_mapped = true;
     if (!NvdSysAlloc(nullptr, 0x1000, &push)) { status = "push sysmem"; goto out; }
     if (!NvdVasMap(nullptr, vas, va_push, nvdrm::Aper::Sys, push, 0, 0x1000, 0)) { status = "map push"; goto out; }
-    push_mapped = true;
     if (!NvdVasFlush(nullptr, vas)) { status = "flush"; goto out; }
-    for (int pass = 0; pass < int(nchan); ++pass) {
-        const uint32_t k = nchan - 1 - uint32_t(pass);   // last channel first, as NVK's chid 9
+    for (uint32_t pass = 0; pass < (route ? 2u : nchan); ++pass) {
+        const uint32_t k = route ? 0 : nchan - 1 - pass;   // last channel first, as NVK's chid 9
         uint32_t* w = reinterpret_cast<uint32_t*>(PhysToVirt(PhysicalAddress(reinterpret_cast<NvDrmSysPages*>(push)->phys)).raw());
         uint32_t n = 0;
         auto m1 = [&](uint32_t mthd, uint32_t v) { w[n++] = h::IncHeader(0, mthd, 1); w[n++] = v; };
@@ -2270,8 +4207,17 @@ void GrVas2(uint32_t nchan, bool priv = false) {
         m1(gr3d::CLEAR_SURFACE, gr3d::CLEAR_RGBA);
         FlushRange(reinterpret_cast<const uint8_t*>(w), n * 4);
         const uint64_t va = va_push; const uint32_t dw = n; const uint8_t np = 0;
-        const uint32_t seq = 1;
-        if (!NvdChanSubmit(nullptr, ch[k], &va, &dw, &np, 1, seq)) { status = "submit"; goto out; }
+        const uint32_t seq = route ? pass + 1 : 1;
+        const bool notify = route && pass == 1;
+        if (route) {
+            const uint32_t before = ReadCompletionLeaf(route->vector);
+            o.kh(notify ? "notify_before" : "control_before", before);
+            if (before == ~0u || (before & TuringVfnLeafMask(route->vector))) {
+                status = "completion route unavailable or pending before submit";
+                goto out;
+            }
+        }
+        if (!NvdChannelSubmit(ch[k], &va, &dw, &np, 1, seq, notify)) { status = "submit"; goto out; }
         const uint64_t end = NowUs() + 2000000;
         while (NowUs() < end && int32_t(NvdChanCompleted(nullptr, ch[k]) - seq) < 0 && !NvdChanError(nullptr, ch[k])) {
             SchedulerSleepMs(1);
@@ -2287,19 +4233,143 @@ void GrVas2(uint32_t nchan, bool priv = false) {
         }
         if (sample != want) { status = pass ? "wrong pixels (second pass)" : "wrong pixels (first pass)"; goto out; }
         ++done_ok;
+        if (route) {
+            const uint32_t mask = TuringVfnLeafMask(route->vector);
+            uint32_t after = ReadCompletionLeaf(route->vector);
+            if (notify) {
+                const uint64_t until = NowUs() + 20000;
+                while (!(after & mask) && NowUs() < until) {
+                    SchedulerSleepMs(1);
+                    after = ReadCompletionLeaf(route->vector);
+                }
+            }
+            o.kh(notify ? "notify_after" : "control_after", after);
+            if (after == ~0u || bool(after & mask) != notify) {
+                status = notify ? "expected non-stall leaf did not assert" :
+                                  "non-stall leaf asserted without request";
+                goto out;
+            }
+        }
     }
 out:
+    if (route && done_ok == 2 && !strcmp(status, "ok")) g_testedCompletionVector = route->vector;
     o.ks("status", status); o.kd("passes_ok", done_ok); o.kh("sample", sample);
     for (uint32_t k = 0; k < made; ++k) { o.k(k ? "chid1" : "chid0"); o.dec(nvd::g_chan[ch[k]].chid); }
     for (uint32_t k = made; k-- > 0;) NvdChanDestroy(nullptr, ch[k]);
-    if (push_mapped) (void)NvdVasUnmap(nullptr, vas, va_push, 0x1000, false);
-    if (rt_mapped) (void)NvdVasUnmap(nullptr, vas, va_rt, rt_bytes, false);
-    if (push) NvdSysFree(nullptr, push);
-    if (rt) NvdVramFree(nullptr, rt, rt_bytes);
-    if (vas_ok) NvdVasDestroy(nullptr, vas);
+    if (!vas_ok || NvdVasDestroy(nullptr, vas)) {
+        if (push) NvdSysFree(nullptr, push);
+        if (rt) NvdVramFree(nullptr, rt, rt_bytes);
+    }
     KPrintf("nv-gsp: gr clear vas2 (%u channel(s)): %s, %u pass(es) ok\n", nchan, status, done_ok);
     o.send();
 }
+}  // namespace
+
+bool NvGpuTelemetryRead(nvtelem::Sample* out) {
+    return out && g_telemPub.Read(*out) && nvtelem::SampleFresh(*out, NowUs() / 1000);
+}
+uint32_t NvGpuTelemetryProcText(char* out, uint32_t cap) {
+    nvtelem::Sample s;
+    if (!g_telemPub.Read(s)) s = nvtelem::Sample{};
+    return nvtelem::FormatProc(s, NowUs() / 1000, out, cap);
+}
+bool NvGspMapVisibleVram(uint64_t vram, uint64_t size, uint64_t offset,
+                        uint64_t* physical, MappingBacking** life) {
+    const uint64_t bar1 = __atomic_load_n(&g_visibleBar1, __ATOMIC_ACQUIRE);
+    if (!bar1 || !VisibleSlot(vram) || (offset & 4095)) return false;
+    const auto flags = IrqSpinLockAcquire(&g_visibleLock);
+    const auto* bo = VisibleAt(vram);
+    const bool ok = bo && bo->bytes == size && offset < size;
+    if (ok) {
+        const uint64_t barOffset = g_staticBar1Vram ? nvbar1::StaticBarOffset(vram - g_staticBar1Vram) : vram;
+        *physical = g_dynamicBar1 ? offset : bar1 + barOffset + offset;
+        *life = bo->life;
+        MappingBackingRef(*life);
+    }
+    IrqSpinLockRelease(&g_visibleLock, flags);
+    return ok;
+}
+
+bool NvGspFlushVisibleVram() {
+    const uint64_t bar1 = __atomic_load_n(&g_visibleBar1, __ATOMIC_ACQUIRE);
+    if (!bar1) return true;
+    // An application may update coherent mapped memory on another CPU, then
+    // submit from here. Drain every CPU before this EXEC can reach the poller.
+    if (!ApicMemoryBarrierAllCpus()) return false;
+    DrainBar1(bar1);
+    return true;
+}
+
+namespace {
+// `vram dump <offset> <bytes> <path>`: read-only. PRAMIN reads (one UC BAR0 round trip per
+// word) under nv-aux in holds of about 1 ms, the window restored before each release, then
+// the chunk goes to the file unlocked. Only the window base register is written (save/restore).
+constexpr uint64_t kVramHoldUs = 1000;
+constexpr uint32_t kVramStageBytes = 256u << 10, kVramGapMs = 1;
+void VramDumpVerb(const char* args) {
+    auto refuse = [](const char* why) {
+        char b[320]; nvdump::Json j(b, sizeof(b), "nv_gsp", "vram dump"); j.kb("ok", false); j.ks("error", why); j.End(); DebugChannelSend(b);
+    };
+    nvdump::VramArgs a{};
+    if (const char* e = nvdump::ParseVramArgs(args, &a)) { refuse(e); return; }
+    if (!g_bus.bar0) { Gpu g{}; if (FindGpu(g)) g_bus.bar0 = g.bar0; }
+    const ChipOps* c = g_bus.bar0 ? ChipForBoot0(g_bus.rd32(0)) : nullptr;
+    if (!c) { refuse("no supported NVIDIA GPU"); return; }
+    const bool fromStatic = g_staticValid && g_static.fb_length;
+    const uint64_t vramBytes = fromStatic ? g_static.fb_length : FbSizeFromReg(g_bus.rd32(c->reg_fb_size));
+    if (const char* e = nvdump::CheckVramRange(a.offset, a.bytes, vramBytes)) { refuse(e); return; }
+    const VirtualAddress va = VmmAllocPages(kVramStageBytes / 4096, VMM_WRITABLE | VMM_NO_EXEC, MemTag::KernelData, KernelPid);
+    if (!va) { refuse("cannot allocate the staging buffer"); return; }
+    uint32_t* stage = reinterpret_cast<uint32_t*>(va.raw());
+    int error = 0;
+    Vnode* file = VfsOpenModeChecked(a.path, VFS_O_WRITE | VFS_O_CREATE | VFS_O_TRUNC, 0644, &error);
+    if (!file) { VmmFreePages(va, kVramStageBytes / 4096); refuse("cannot open the file"); return; }
+    const uint64_t t0 = NowUs();
+    uint64_t done = 0, fileOff = 0, holdMaxUs = 0, readUs = 0, writeUs = 0; uint32_t chunks = 0; int w = 0;
+    nvdump::Fnv1a64 hash;
+    SpinLock* lock = NvAuxSharedLock();
+    while (done < a.bytes && !w) {
+        if (chunks) SchedulerSleepMs(kVramGapMs);
+        const uint64_t want = a.bytes - done < kVramStageBytes ? a.bytes - done : kVramStageBytes;
+        uint32_t words = 0;
+        SpinLockAcquire(lock);
+        const uint64_t h0 = NowUs();
+        {
+            g_bus.praminOperation = "vram dump";
+            Pramin<Bar0Bus> pr(g_bus, *c);
+            while (uint64_t(words) * 4 < want) {
+                stage[words] = pr.rd32(a.offset + done + uint64_t(words) * 4); ++words;
+                if (!(words & 255) && NowUs() - h0 >= kVramHoldUs) break;
+            }
+            pr.Restore();
+            g_bus.praminOperation = nullptr;
+        }
+        const uint64_t hold = NowUs() - h0;
+        SpinLockRelease(lock);
+        readUs += hold; if (hold > holdMaxUs) holdMaxUs = hold; ++chunks;
+        const uint64_t got = uint64_t(words) * 4;
+        hash.Add(stage, got);
+        const uint64_t w0 = NowUs();
+        for (uint64_t put = 0; put < got && !w;) {
+            const int n = VfsWrite(file, reinterpret_cast<uint8_t*>(stage) + put, got - put, &fileOff);
+            if (n <= 0) w = n ? n : -5; else put += uint64_t(n);
+        }
+        writeUs += NowUs() - w0;
+        if (!w) done += got;
+    }
+    VfsClose(file);
+    VmmFreePages(va, kVramStageBytes / 4096);
+    char b[768]; nvdump::Json j(b, sizeof(b), "nv_gsp", "vram dump");
+    j.kb("ok", w == 0);
+    if (w) { j.ks("error", "cannot write the file"); j.ki("vfs_error", w); }
+    j.ks("path", a.path); j.kh("offset", a.offset); j.kd("requested", a.bytes); j.kd("bytes", done);
+    j.kh("vram_bytes", vramBytes); j.ks("vram_size_from", fromStatic ? "gsp static info" : "fb size register");
+    j.kh("fnv1a64", hash.h); j.kd("chunks", chunks); j.kd("hold_max_us", holdMaxUs); j.kd("read_us", readUs);
+    j.kd("write_us", writeUs); j.kd("total_us", NowUs() - t0); j.End();
+    DebugChannelSend(b);
+}
+void CompletionRouteVerb(bool submit = false);
+void CompletionMsiVerb(int operation);
 }  // namespace
 
 bool NvGspHandle(const char* command) {
@@ -2307,6 +4377,13 @@ bool NvGspHandle(const char* command) {
     if (strncmp(command, prefix, sizeof(prefix) - 1)) return false;
     const char* verb = command + sizeof(prefix) - 1;
     if (!MarkerSet("/etc/nv-gsp")) { DebugChannelSend("{\"nv_gsp\":\"error\",\"msg\":\"/etc/nv-gsp marker not set\"}\n"); return true; }
+    constexpr char execDump[] = "gpu exec dump";
+    if (!strncmp(verb, execDump, sizeof(execDump) - 1) &&
+        (!verb[sizeof(execDump) - 1] || verb[sizeof(execDump) - 1] == ' ')) {
+        if (DebugChannelReplyAuthenticated()) NvDrmExecDumpVerb(verb + sizeof(execDump) - 1);
+        else DebugChannelSend("{\"nv_gsp\":\"error\",\"msg\":\"authenticated operator required\"}\n");
+        return true;
+    }
     if (__atomic_exchange_n(&g_busy, 1u, __ATOMIC_ACQUIRE)) { DebugChannelSend("{\"nv_gsp\":\"error\",\"msg\":\"busy\"}\n"); return true; }
     if (!strcmp(verb, "status")) Status();
     else if (!strcmp(verb, "p3")) P3();
@@ -2321,6 +4398,37 @@ bool NvGspHandle(const char* command) {
     else if (!strcmp(verb, "bar1 map 2m")) Bar1Verb(1, 21);
     else if (!strcmp(verb, "bar1 unmap")) Bar1Verb(2, 0);
     else if (!strcmp(verb, "bar1 status")) Bar1Verb(0, 0);
+    else if (!strcmp(verb, "vm pages")) NvdPageStats();
+    else if (!strcmp(verb, "vm census")) NvdPageCensusVerb("");
+    else if (!strncmp(verb, "vm census ", 10)) NvdPageCensusVerb(verb + 10);
+    else if (!strcmp(verb, "vm shadow")) NvdPtShadowVerb("");
+    else if (!strncmp(verb, "vm shadow ", 10)) NvdPtShadowVerb(verb + 10);
+    else if (!strcmp(verb, "gpu stats")) NvdGpuStatsVerb("");
+    else if (!strcmp(verb, "gpu waits")) NvdGpuWaitsVerb();
+    else if (!strcmp(verb, "gpu completion route")) CompletionRouteVerb();
+    else if (!strcmp(verb, "gpu completion probe")) {
+        if (DebugChannelReplyAuthenticated() && CompletionIrqRequested())
+            CompletionRouteVerb(true);
+        else DebugChannelSend("{\"nv_gsp\":\"error\",\"msg\":\"authenticated operator and completion IRQ marker required\"}\n");
+    }
+    else if (!strcmp(verb, "gpu completion status")) CompletionMsiVerb(0);
+    else if (!strcmp(verb, "gpu completion arm") || !strcmp(verb, "gpu completion disarm")) {
+        if (DebugChannelReplyAuthenticated() && CompletionIrqRequested())
+            CompletionMsiVerb(!strcmp(verb, "gpu completion arm") ? 1 : -1);
+        else DebugChannelSend("{\"nv_gsp\":\"error\",\"msg\":\"authenticated operator and completion IRQ marker required\"}\n");
+    }
+    else if (!strncmp(verb, "gpu stats ", 10)) NvdGpuStatsVerb(verb + 10);
+    else if (!strncmp(verb, "vram dump", 9) && (!verb[9] || verb[9] == ' ')) VramDumpVerb(verb + 9);
+    else if (!strcmp(verb, "vm heap")) NvdHeapStats(0);
+    else if (!strncmp(verb, "vm heap ", 8)) {
+        uint32_t offset = 0;
+        const char* p = verb + 8;
+        while (*p >= '0' && *p <= '9' && offset < 1000000)
+            offset = 10 * offset + uint32_t(*p++ - '0');
+        if (*p || p == verb + 8)
+            DebugChannelSend("{\"nv_gsp\":\"error\",\"msg\":\"vm heap expects a decimal owner offset\"}\n");
+        else NvdHeapStats(offset);
+    }
     else if (!strncmp(verb, "p5", 2) && (!verb[2] || verb[2] == ' ')) {
         // p5 [chid N] [dev]
         uint32_t chid = kM2Chid; bool dev = false;
@@ -2353,9 +4461,9 @@ bool NvGspHandle(const char* command) {
     else if (!strcmp(verb, "gr clear vas2 1")) GrVas2(1);
     else if (!strcmp(verb, "gr clear vas2 priv")) GrVas2(1, true);
     else if (!strncmp(verb, "gr chanmode ", 12) && verb[12] >= '0' && verb[12] <= '2' && !verb[13]) {
-        g_grChanMode = uint32_t(verb[12] - '0');
-        Out o; o.raw("{\"nv_gsp\":\"gr chanmode\""); o.kd("mode", g_grChanMode);
-        o.ks("meaning", g_grChanMode == 0 ? "admin, no unrestricted map" : g_grChanMode == 1 ? "admin + unrestricted map" : "user"); o.send();
+        Out o; o.raw("{\"nv_gsp\":\"gr chanmode\""); o.kd("mode", 2);
+        if (verb[12] != '2') o.ks("refused", "render channels require USER privilege");
+        o.ks("meaning", "user with restricted map"); o.send();
     }
     else if (!strncmp(verb, "nocat ", 6)) { uint32_t k = 0; for (const char* q = verb + 6; *q >= '0' && *q <= '9'; ++q) k = k * 10 + uint32_t(*q - '0'); NocatVerb(k); }
     else if (!strcmp(verb, "perf status")) PerfVerb(0);
@@ -2364,9 +4472,23 @@ bool NvGspHandle(const char* command) {
         while (*p && k < 2) { while (*p == ' ') ++p; if (*p >= '0' && *p <= '9') { ++k; if (k < 2) { v[k] = 0; while (*p >= '0' && *p <= '9') v[k] = v[k] * 10 + uint32_t(*p++ - '0'); } } else break; }
         PerfWatchVerb(v[0], v[1]);
     }
+    else if (!strcmp(verb, "perf sample on")) PerfSampleVerb("on");
+    else if (!strcmp(verb, "perf sample rm on")) PerfSampleVerb("rm on");
+    else if (!strcmp(verb, "perf sample rm off")) PerfSampleVerb("rm off");
+    else if (!strcmp(verb, "perf sample") || !strcmp(verb, "perf sample status")) PerfSampleVerb("status");
+    else if (!strncmp(verb, "perf levels ", 12)) {
+        uint32_t level = 0, mask = 0; const char* p = verb + 12;
+        while (*p >= '0' && *p <= '9') level = level * 10 + uint32_t(*p++ - '0');
+        while (*p == ' ') ++p;
+        if (p[0] == '0' && p[1] == 'x') p += 2;
+        for (; (*p >= '0' && *p <= '9') || (*p >= 'a' && *p <= 'f'); ++p) mask = mask * 16 + uint32_t(*p <= '9' ? *p - '0' : *p - 'a' + 10);
+        PerfLevelsVerb(level, *p ? 0u : mask);
+    }
     else if (!strcmp(verb, "perf boost")) PerfVerb(1);
     else if (!strcmp(verb, "perf boost public")) PerfVerb(3);
     else if (!strcmp(verb, "perf clear")) PerfVerb(2);
+    else if (!strcmp(verb, "perf hold")) PerfHoldVerb("");
+    else if (!strncmp(verb, "perf hold ", 10)) PerfHoldVerb(verb + 10);
     else if (!strcmp(verb, "ce-present on")) CePresentVerb(1);
     else if (!strcmp(verb, "ce-present off")) CePresentVerb(2);
     else if (!strcmp(verb, "ce-present status")) CePresentVerb(0);
@@ -2383,6 +4505,508 @@ bool NvGspHandle(const char* command) {
     } else DebugChannelSend("{\"nv_gsp\":\"error\",\"msg\":\"Expected status|p3|p4 [keep-display]|fini|static [off]|bar1 map [2m]|unmap|status|p5|log|trace [from]\"}\n");
     __atomic_store_n(&g_busy, 0u, __ATOMIC_RELEASE);
     return true;
+}
+
+namespace {
+enum class RuntimeOption { Invalid, Hold, Cap, Stats };
+
+RuntimeOption RuntimeOptionFor(unsigned index) {
+    if (index >= features::kFlagCount) return RuntimeOption::Invalid;
+    const auto& flag = features::kFlags[index];
+    if (flag.phase != features::Phase::Runtime || flag.platform != features::Platform::Nvidia)
+        return RuntimeOption::Invalid;
+    if (!strcmp(flag.name, "nv-gpu-perf-hold")) return RuntimeOption::Hold;
+    if (!strcmp(flag.name, "nv-gpu-perf-hold-min")) return RuntimeOption::Cap;
+    if (!strcmp(flag.name, "nv-drm-gpu-stats")) return RuntimeOption::Stats;
+    return RuntimeOption::Invalid;
+}
+
+struct RuntimePolicyLock {
+    const bool acquired = !__atomic_exchange_n(&g_busy, 1u, __ATOMIC_ACQUIRE);
+    ~RuntimePolicyLock() {
+        if (acquired) __atomic_store_n(&g_busy, 0u, __ATOMIC_RELEASE);
+    }
+};
+
+unsigned ReadRuntimeOption(RuntimeOption option) {
+    switch (option) {
+    case RuntimeOption::Hold: return unsigned(g_perfHold.mode());
+    case RuntimeOption::Cap: return g_perfHold.MaxHoldS() / 60;
+    case RuntimeOption::Stats: return nvgpustats::g_stats.Enabled();
+    case RuntimeOption::Invalid: return 0;
+    }
+    return 0;
+}
+
+unsigned RuntimeValue(RuntimeOption option, features::Text value) {
+    using namespace features;
+    switch (option) {
+    case RuntimeOption::Hold:
+        if (!value.data) return unsigned(g_imagePerfHold.mode);
+        if (Matches(value, "busy")) return unsigned(nvperfhold::Mode::Busy);
+        return unsigned(Matches(value, "display") ? nvperfhold::Mode::Display : nvperfhold::Mode::Off);
+    case RuntimeOption::Cap: return value.data ? FeatureNumber(value) : g_imagePerfHold.cap_min;
+    case RuntimeOption::Stats: return value.data ? Matches(value, "on") : g_imageGpuStats;
+    case RuntimeOption::Invalid: return 0;
+    }
+    return 0;
+}
+
+void FormatRuntimeOption(RuntimeOption option, unsigned value, char (&out)[NvRuntimeFeatureValueSize]) {
+    if (option == RuntimeOption::Hold) strcpy(out, nvperfhold::ModeName(nvperfhold::Mode(value)));
+    else if (option == RuntimeOption::Stats) strcpy(out, value ? "on" : "off");
+    else if (option == RuntimeOption::Cap) {
+        unsigned digits = value >= 100 ? 3 : value >= 10 ? 2 : 1;
+        out[digits] = '\0';
+        while (digits) {
+            out[--digits] = char('0' + value % 10);
+            value /= 10;
+        }
+    }
+}
+
+}
+
+int NvGspRuntimeFeatureRead(unsigned index, char (&out)[NvRuntimeFeatureValueSize]) {
+    const auto option = RuntimeOptionFor(index);
+    if (option == RuntimeOption::Invalid || !NvDrmNodeEnabled()) return -19;
+    const RuntimePolicyLock lock;
+    if (!lock.acquired) return -16;
+    if (!g_rmRunning || g_finiDone) return -19;
+    FormatRuntimeOption(option, ReadRuntimeOption(option), out);
+    return 0;
+}
+
+int NvGspRuntimeFeaturesApply(const NvRuntimeFeatureEdit* edits, unsigned count,
+                              NvRuntimeFeatureCommit commit, void* context) {
+    using namespace features;
+    struct Change { RuntimeOption option; unsigned before, after; };
+    Change changes[3]{};
+    if (!count || count > sizeof(changes) / sizeof(changes[0])) return -22;
+    if (!NvDrmNodeEnabled()) return -19;
+    const RuntimePolicyLock lock;
+    if (!lock.acquired) return -16;
+    if (!g_rmRunning || g_finiDone) return -19;
+
+    unsigned seen = 0;
+    for (unsigned i = 0; i < count; ++i) {
+        const auto& edit = edits[i];
+        const auto option = RuntimeOptionFor(edit.index);
+        if (option == RuntimeOption::Invalid) return -22;
+        const unsigned bit = 1u << unsigned(option);
+        if (seen & bit) return -22;
+        seen |= bit;
+        const Text requested{edit.value, edit.length};
+        if (requested.data && !ValidateValue(kFlags[edit.index], requested)) return -22;
+        const auto current = ReadRuntimeOption(option);
+        if (edit.expected) {
+            char currentText[NvRuntimeFeatureValueSize]{};
+            FormatRuntimeOption(option, current, currentText);
+            if (strcmp(edit.expected, currentText)) return -116;
+        }
+        changes[i] = {option, current, RuntimeValue(option, requested)};
+    }
+    for (unsigned i = 0; i < count; ++i) {
+        const auto& change = changes[i];
+        if (change.option == RuntimeOption::Hold && change.before != change.after &&
+            !EnsurePerfHoldThread(nvperfhold::Mode(change.after))) return -12;
+    }
+
+    // The policy lock covers preflight, durable publication and readback.
+    // None of the preflighted setters can fail after the commit.
+    if (const int result = commit(context)) return result;
+    for (unsigned i = 0; i < count; ++i) {
+        const auto& change = changes[i];
+        if (change.before == change.after) continue;
+        switch (change.option) {
+        case RuntimeOption::Hold: PerfHoldSet(nvperfhold::Mode(change.after)); break;
+        case RuntimeOption::Cap: g_perfHold.SetMaxHoldS(uint64_t(change.after) * 60); break;
+        case RuntimeOption::Stats: NvdSetGpuStats(change.after != 0); break;
+        case RuntimeOption::Invalid: break;
+        }
+    }
+    for (unsigned i = 0; i < count; ++i) {
+        const auto& change = changes[i];
+        if (ReadRuntimeOption(change.option) != change.after) return -5;
+        if (change.before == change.after) continue;
+        char before[NvRuntimeFeatureValueSize]{}, after[NvRuntimeFeatureValueSize]{};
+        FormatRuntimeOption(change.option, change.before, before);
+        FormatRuntimeOption(change.option, change.after, after);
+        KPrintf("features: runtime %s %s -> %s\n", kFlags[edits[i].index].name, before, after);
+    }
+    return 0;
+}
+
+namespace {
+template <typename F> bool DpWithRmLocked(F cb)
+{
+    if (!g_rmRunning || !g_rm || !g_staticValid || g_finiDone) return false;
+    const ChipOps* c = ChipForBoot0(g_bus.rd32(0));
+    if (!c) return false;
+    // The display and CE share nv-aux. Bound the entire operation.
+    g_rm->wait_deadline_us = NowUs() + 75000;
+    RmWait wait;
+    GspDoorbell<Bar0Bus, RmSync> bell{g_bus, *c, g_rmSync};
+    alignas(8) static uint8_t scratch[kRmApiBuf];
+    LiveRmApi api(g_rm->ch, g_rm->rx, g_rm->rxcap, wait, bell, scratch);
+    return cb(api);
+}
+
+GrCompletionRoute ReadCompletionRoute(uint32_t& status, uint32_t& count, bool& read)
+{
+    GrCompletionRoute route{0, "RM interrupt table unavailable"};
+    SpinLock* lock = NvAuxSharedLock();
+    SpinLockAcquire(lock);
+    read = DpWithRmLocked([&](LiveRmApi& api) {
+        static RmInterruptTable table;
+        table = {};
+        const bool ok = api.Control(g_static.h_internal_client, g_static.h_internal_subdevice,
+                                    kRmGetInterruptTable, &table, sizeof(table));
+        status = api.status;
+        if (ok) {
+            count = table.count;
+            route = FindGrCompletionRoute(table);
+        }
+        return ok;
+    });
+    SpinLockRelease(lock);
+    return route;
+}
+
+constexpr uint8_t kNvCompletionMsi = 67;
+struct CompletionMsi {
+    Gpu gpu;
+    PciMsiLayout layout;
+    uint8_t cap;
+    uint16_t command, control, data;
+    uint32_t address, upper, mask;
+    volatile uint32_t *topEnable, *topDisable, *leaf, *leafEnable, *leafDisable;
+    uint32_t topBit, leafBit;
+    bool ownLeaf, installed;
+};
+CompletionMsi g_completionMsi{};
+IrqSpinLock g_completionMsiLock;
+uint64_t g_completionInterrupts = 0, g_completionRejected = 0;
+uint64_t g_completionIrqTick = 0;
+uint32_t g_completionIrqThisTick = 0;
+
+extern "C" void NvCompletionIsrInner() {
+    const auto flags = IrqSpinLockAcquire(&g_completionMsiLock);
+    const auto& irq = g_completionMsi;
+    if (irq.installed && __atomic_load_n(&g_completionMsiNotify, __ATOMIC_RELAXED)) {
+        const uint32_t pending = *irq.leaf;
+        const uint64_t tick = ApicTickCount();
+        if (tick != g_completionIrqTick) {
+            g_completionIrqTick = tick;
+            g_completionIrqThisTick = 0;
+        }
+        if (pending != ~0u && (pending & irq.leafBit) && ++g_completionIrqThisTick <= 128) {
+            *irq.topDisable = irq.topBit;
+            *irq.leaf = irq.leafBit;
+            *irq.topEnable = irq.topBit;
+            (void)*irq.topEnable;
+            ++g_completionInterrupts;
+            NvDrmCompletionIrqNotify();
+        } else {
+            // Poll if the source is unexpected or produces an interrupt storm.
+            *irq.topDisable = irq.topBit;
+            (void)*irq.topEnable;
+            PciConfigWrite16(irq.gpu.bus, irq.gpu.dev, irq.gpu.fn, irq.cap + 2, irq.control);
+            __atomic_store_n(&g_completionMsiNotify, false, __ATOMIC_RELEASE);
+            ++g_completionRejected;
+            NvDrmCompletionIrqSetActive(false);
+        }
+    }
+    IrqSpinLockRelease(&g_completionMsiLock, flags);
+    ApicSendEoi();
+}
+IRQ_NAKED_HANDLER(NvCompletionIsr, NvCompletionIsrInner)
+
+void StopCompletionIrq() {
+    const auto flags = IrqSpinLockAcquire(&g_completionMsiLock);
+    auto& irq = g_completionMsi;
+    if (irq.installed) {
+        __atomic_store_n(&g_completionMsiNotify, false, __ATOMIC_RELEASE);
+        *irq.topDisable = irq.topBit;
+        if (irq.ownLeaf) *irq.leafDisable = irq.leafBit;
+        (void)*irq.topEnable;
+        const auto b = irq.gpu.bus, d = irq.gpu.dev, f = irq.gpu.fn;
+        PciConfigWrite16(b, d, f, irq.cap + 2, irq.control);
+        PciConfigWrite32(b, d, f, irq.cap + 4, irq.address);
+        if (irq.layout.upper) PciConfigWrite32(b, d, f, irq.layout.upper, irq.upper);
+        PciConfigWrite16(b, d, f, irq.layout.data, irq.data);
+        if (irq.layout.mask) PciConfigWrite32(b, d, f, irq.layout.mask, irq.mask);
+        PciConfigWrite16(b, d, f, 4, irq.command);
+        irq.installed = false;
+        NvDrmCompletionIrqSetActive(false);
+    }
+    IrqSpinLockRelease(&g_completionMsiLock, flags);
+}
+
+const char* ArmCompletionIrq(const GrCompletionRoute& route) {
+    if (!NvDrmNodeEnabled()) return "renderD130 is unavailable";
+    if (!route.notificationTree || route.vector != g_testedCompletionVector)
+        return "route needs a successful completion probe on this boot";
+    if (g_completionMsi.installed) return "disarm the previous attempt first";
+    CompletionMsi irq{};
+    if (!FindGpu(irq.gpu) || irq.gpu.bar0 != g_bus.bar0) return "GPU PCI function mismatch";
+    const auto b = irq.gpu.bus, d = irq.gpu.dev, f = irq.gpu.fn;
+    irq.command = PciConfigRead16(b, d, f, 4);
+    if (!(PciConfigRead16(b, d, f, 6) & (1u << 4))) return "PCI has no capability list";
+    uint8_t cap = PciConfigRead8(b, d, f, 0x34);
+    for (unsigned hops = 0; cap >= 0x40 && cap <= 0xfc && !(cap & 3) && hops < 48; ++hops) {
+        const uint8_t id = PciConfigRead8(b, d, f, cap);
+        if (id == 0x11 && (PciConfigRead16(b, d, f, cap + 2) & 0x8000))
+            return "PCI MSI-X is already enabled";
+        if (id == 5) {
+            if (irq.cap) return "duplicate MSI capability";
+            irq.cap = cap;
+        }
+        cap = PciConfigRead8(b, d, f, cap + 1);
+    }
+    if (cap || !irq.cap) return "MSI capability list invalid or absent";
+    irq.control = PciConfigRead16(b, d, f, irq.cap + 2);
+    if ((irq.control & 1) || !PciMsiRegisters(irq.cap, irq.control, irq.layout))
+        return "MSI is already enabled or unavailable";
+
+    const uint32_t leafStatus = TuringVfnLeafStatus(route.vector);
+    const uint32_t pairedLeaves = TuringVfnLeafStatus(route.vector & ~63u);
+    irq.topBit = TuringVfnTopMask(route.vector);
+    irq.leafBit = TuringVfnLeafMask(route.vector);
+    SpinLock* lock = NvAuxSharedLock();
+    SpinLockAcquire(lock);
+    irq.topEnable = g_bus.Map(kVfnTopEnable);
+    irq.topDisable = g_bus.Map(kVfnTopDisable);
+    irq.leaf = g_bus.Map(leafStatus);
+    irq.leafEnable = g_bus.Map(leafStatus + 0x200);
+    irq.leafDisable = g_bus.Map(leafStatus + 0x400);
+    auto* topPending = g_bus.Map(kVfnTopStatus);
+    auto* lowEnable = g_bus.Map(pairedLeaves + 0x200);
+    auto* highEnable = g_bus.Map(pairedLeaves + 0x204);
+    // TU104 NV_PMC_INTR_EN, as well as the VFN gate, can feed host PCI delivery.
+    const uint32_t pmcEnabled = g_bus.rd32(0x140) | g_bus.rd32(0x144);
+    SpinLockRelease(lock);
+    if (pmcEnabled) return "legacy PMC interrupt delivery is already enabled";
+    if (!irq.topEnable || !irq.topDisable || !irq.leaf || !irq.leafEnable || !irq.leafDisable ||
+        !topPending || !lowEnable || !highEnable) return "VFN MMIO unavailable";
+    if (!CanOwnCompletionTree(route.vector, *irq.topEnable, *topPending, *lowEnable, *highEnable))
+        return "VFN CPU interrupt tree already in use";
+    irq.ownLeaf = !(*irq.leafEnable & irq.leafBit);
+    irq.address = PciConfigRead32(b, d, f, irq.cap + 4);
+    if (irq.layout.upper) irq.upper = PciConfigRead32(b, d, f, irq.layout.upper);
+    irq.data = PciConfigRead16(b, d, f, irq.layout.data);
+    if (irq.layout.mask) irq.mask = PciConfigRead32(b, d, f, irq.layout.mask);
+    irq.installed = true;
+    const auto flags = IrqSpinLockAcquire(&g_completionMsiLock);
+    g_completionMsi = irq;
+    g_completionIrqTick = ApicTickCount();
+    g_completionIrqThisTick = 0;
+    IdtInstallHandler(kNvCompletionMsi, reinterpret_cast<void*>(NvCompletionIsr));
+    PciConfigWrite32(b, d, f, irq.cap + 4, 0xfee00000u | (uint32_t(ApicGetId()) << 12));
+    if (irq.layout.upper) PciConfigWrite32(b, d, f, irq.layout.upper, 0);
+    PciConfigWrite16(b, d, f, irq.layout.data, kNvCompletionMsi);
+    if (irq.layout.mask) PciConfigWrite32(b, d, f, irq.layout.mask, irq.mask & ~1u);
+    PciConfigWrite16(b, d, f, 4, uint16_t(irq.command | (1u << 10)));
+    // Clear only the source asserted by the completed probe.
+    *irq.leaf = irq.leafBit;
+    *irq.leafEnable = irq.leafBit;
+    PciConfigWrite16(b, d, f, irq.cap + 2, irq.layout.enabled);
+    NvDrmCompletionIrqSetActive(true);
+    __atomic_store_n(&g_completionMsiNotify, true, __ATOMIC_RELEASE);
+    *irq.topEnable = irq.topBit;
+    const bool ok = *irq.topEnable == irq.topBit && (*irq.leafEnable & irq.leafBit) &&
+                    (PciConfigRead16(b, d, f, irq.cap + 2) & 1);
+    IrqSpinLockRelease(&g_completionMsiLock, flags);
+    if (!ok) {
+        StopCompletionIrq();
+        return "PCI or VFN IRQ read-back failed";
+    }
+    return nullptr;
+}
+
+void CompletionMsiVerb(int operation) {
+    Out out;
+    out.raw("{\"nv_gsp\":\"gpu completion msi\"");
+    if (operation > 0) {
+        uint32_t status = 0, count = 0;
+        bool read = false;
+        const auto route = ReadCompletionRoute(status, count, read);
+        const char* error = route.error ? route.error : ArmCompletionIrq(route);
+        if (error) out.ks("reason", error);
+    } else if (operation < 0) StopCompletionIrq();
+    const auto flags = IrqSpinLockAcquire(&g_completionMsiLock);
+    out.kb("armed", __atomic_load_n(&g_completionMsiNotify, __ATOMIC_ACQUIRE));
+    out.kd("fence_pushes", __atomic_load_n(&g_completionFencePushes, __ATOMIC_RELAXED));
+    out.kd("handled", g_completionInterrupts);
+    out.kd("unexpected", g_completionRejected);
+    out.kd("watchdog_checks", NvDrmCompletionIrqWatchdogs());
+    IrqSpinLockRelease(&g_completionMsiLock, flags);
+    out.send();
+}
+
+void CompletionRouteVerb(bool submit)
+{
+    Out out;
+    out.raw(submit ? "{\"nv_gsp\":\"gpu completion probe\"" : "{\"nv_gsp\":\"gpu completion route\"");
+    uint32_t status = 0, count = 0;
+    bool read = false;
+    const auto route = ReadCompletionRoute(status, count, read);
+    if (submit && !route.error) {
+        GrVas2(1, false, &route);
+        return;
+    }
+    out.kb("table_read", read);
+    out.kh("rm_status", status);
+    out.kd("entries", count);
+    if (route.error) out.ks("reason", route.error);
+    else {
+        out.kd("gr0_nonstall", route.vector);
+        out.kd("vfn_leaf", route.vector / 32);
+        out.kb("notification_tree", route.notificationTree);
+        out.kh("vfn_mask", TuringVfnLeafMask(route.vector));
+        out.kh("vfn_status", ReadCompletionLeaf(route.vector));
+    }
+    out.send();
+}
+}
+
+bool NvGspDpSubscribeLocked()
+{
+    return DpWithRmLocked([](LiveRmApi& api) {
+        const auto client = g_static.h_internal_client;
+        const auto subdevice = g_static.h_internal_subdevice;
+        auto subscribe = [&](uint32_t handle, uint32_t index) {
+            constexpr uint32_t callbackEx = 0x007e;
+            struct EventAlloc {
+                uint32_t client, source, cls, index;
+                uint64_t callback;
+            } params{client, 0, callbackEx, 0x04000000u | index, 0};
+            if (!api.Alloc(client, subdevice, handle, callbackEx, &params, sizeof(params))) return false;
+            struct Notification {
+                uint32_t event, action;
+                uint32_t state, info32, info16;
+            } notify{index, 2, 0, 0, 0};
+            if (api.Control(client, subdevice, 0x20800301, &notify, sizeof(notify))) return true;
+            api.Free(client, subdevice, handle);
+            return false;
+        };
+        g_dpHpdSubscribed = subscribe(kDpHpdObject, nvdisp::kRmHotplugNotify);
+        g_dpIrqSubscribed = subscribe(kDpIrqObject, nvdisp::kRmDpIrqNotify);
+        return g_dpHpdSubscribed && g_dpIrqSubscribed;
+    });
+}
+
+uint32_t NvGspDpTakeEventsLocked()
+{
+    const uint32_t mask = g_dpEventMask;
+    g_dpEventMask = 0;
+    return mask;
+}
+
+// One NV5070 control on GSP-RM's NVC570 display object (nv_disp_underflow.h), allocated on first
+// use on the internal device as nouveau's r535 disp oneinit does ((class << 16), no params) and
+// never freed. Only the underflow GET/SET and read-only IMP GET pass; anything else is refused.
+bool NvGspDispControlLocked(uint32_t cmd, void* params, uint32_t size, uint32_t& status)
+{
+    using namespace nvdisp;
+    status = kRmStatusNoRm;
+    const bool underflow = (cmd == kRmGetRgUnderflowProp || cmd == kRmSetRgUnderflowProp) && size == sizeof(RmUnderflowProp);
+    const bool imp = cmd == kRmImpSetGetParameter && size == sizeof(RmImpParam) &&
+                     static_cast<const RmImpParam*>(params)->operation == kImpGet;
+    if (!underflow && !imp) { status = kRmStatusRefused; return false; }
+    return DpWithRmLocked([&](LiveRmApi& api) {
+        const auto client = g_static.h_internal_client;
+        auto fail = [&](bool ok) { status = api.status ? api.status : ok ? 0 : kRmStatusTransport | uint32_t(api.q); return ok; };
+        if (!g_dispObjectAllocated) {
+            g_dispObjectAllocated = api.Alloc(client, g_static.h_internal_device, kRmDispObject, kRmDispClass, nullptr, 0);
+            if (!g_dispObjectAllocated) {
+                KPrintf("nv-gsp: NVC570 display object alloc failed (rm 0x%x)\n", api.status);
+                return fail(false);
+            }
+            KPrintf("nv-gsp: NVC570 display object 0x%x allocated (underflow/IMP diagnostics)\n", kRmDispObject);
+        }
+        return fail(api.Control(client, kRmDispObject, cmd, params, size));
+    });
+}
+
+// `nv-disp rm ...` spike verbs (nv_disp_rm.h): one RM_ALLOC / RM_CONTROL / RM_FREE on the
+// caller's handles, each with its own 500 ms reply deadline. No allow-list: the verbs are gated
+// by nv_disp_live.cpp (marker boot, prerequisites, direct driver down).
+bool NvGspDispRmCallLocked(uint32_t kind, uint32_t client, uint32_t parent, uint32_t handle, uint32_t code,
+                           void* params, uint32_t size, uint32_t& status)
+{
+    status = nvdisp::kRmStatusNoRm;
+    if (!g_rmRunning || !g_rm || !g_staticValid || g_finiDone) return false;
+    const ChipOps* c = ChipForBoot0(g_bus.rd32(0));
+    if (!c) return false;
+    g_rm->wait_deadline_us = NowUs() + 500000;
+    RmWait wait;
+    GspDoorbell<Bar0Bus, RmSync> bell{g_bus, *c, g_rmSync};
+    alignas(8) static uint8_t scratch[kRmApiBuf];
+    LiveRmApi api(g_rm->ch, g_rm->rx, g_rm->rxcap, wait, bell, scratch);
+    const bool ok = kind == 0 ? api.Alloc(client, parent, handle, code, params, size)
+                  : kind == 1 ? api.Control(client, handle, code, params, size)
+                  : api.Free(client, parent, handle);
+    status = api.status ? api.status : ok ? 0 : nvdisp::kRmStatusTransport | uint32_t(api.q);
+    return ok;
+}
+
+NvGspDispRmInfo NvGspDispRmInfoGet()
+{
+    NvGspDispRmInfo i{};
+    i.rmUp = g_rmRunning && g_rm && g_staticValid && !g_finiDone;
+    i.bar1Identity = g_bar1Mapped;
+    i.internalRoot = g_dispObjectAllocated; i.internalCommon = g_dpDisplayAllocated;
+    i.internalClient = g_static.h_internal_client; i.internalDevice = g_static.h_internal_device;
+    i.internalSubdevice = g_static.h_internal_subdevice;
+    return i;
+}
+
+// The internal client's NV04_DISPLAY_COMMON (the DP retrain's object, kept for the boot).
+bool NvGspDispInternalCommonLocked(bool& allocated, uint32_t& status)
+{
+    allocated = false; status = 0;
+    if (g_dpDisplayAllocated) return true;
+    allocated = true;
+    g_dpDisplayAllocated = NvGspDispRmCallLocked(0, g_static.h_internal_client, g_static.h_internal_device, kDpDisplayObject,
+                                                 nvdisp::kRmDisplayCommonClass, nullptr, 0, status);
+    return g_dpDisplayAllocated;
+}
+
+void NvGspSetSecondHook(void (*hook)()) { __atomic_store_n(&g_secondHook, hook, __ATOMIC_RELEASE); }
+
+bool NvGspDpRetrainLocked(unsigned head, unsigned sor, unsigned link,
+                          unsigned rate, unsigned lanes, uint8_t cap2, uint8_t cap3,
+                          uint32_t& retryMs, const char*& stage)
+{
+    retryMs = 0;
+    stage = "invalid link";
+    if (!nvdisp::DpLinkConfigValid(rate, lanes)) return false;
+    stage = "RM unavailable";
+    return DpWithRmLocked([&](LiveRmApi& api) {
+        using namespace nvdisp;
+        const auto client = g_static.h_internal_client;
+        if (!g_dpDisplayAllocated) {
+            stage = "display allocation";
+            g_dpDisplayAllocated = api.Alloc(client, g_static.h_internal_device, kDpDisplayObject,
+                                              kRmDisplayCommonClass, nullptr, 0);
+            if (!g_dpDisplayAllocated) return false;
+        }
+        stage = "active display";
+        DpRmActive active{0, head, 0, 0};
+        if (!api.Control(client, kDpDisplayObject, kRmGetActive, &active, sizeof(active)) ||
+            !active.displayId || (active.displayId & (active.displayId - 1))) return false;
+        DpRmOutput out{};
+        out.displayId = active.displayId;
+        stage = "SOR validation";
+        if (!api.Control(client, kDpDisplayObject, kRmGetOutput, &out, sizeof(out)) ||
+            !DpRmRouteMatches(active, out, sor, link)) return false;
+        auto train = DpRmTrainSink(active.displayId, rate, lanes, cap2, cap3);
+        stage = "link training";
+        const bool ok = api.Control(client, kDpDisplayObject, kRmDpCtrl, &train, sizeof(train));
+        if (!ok && (api.status == 0x03 || api.status == 0x17)) retryMs = train.retryMs;
+        return ok && !train.error;
+    });
 }
 
 }  // namespace brook

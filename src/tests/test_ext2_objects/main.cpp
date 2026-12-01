@@ -123,7 +123,7 @@ int FileObjectReadTagged(FileObject* object,Vnode* vn,void* out,uint64_t bytes,u
 int FileObjectWrite(FileObject*,Vnode* vn,const void* in,uint64_t bytes,uint64_t* offset){return vn->ops->write(vn,in,bytes,offset);}
 int FileObjectTruncateUnmapped(FileObject*,Vnode* vn,uint64_t size){return vn->ops->truncate(vn,size);}
 int FileObjectGrowMapped(FileObject*,Vnode*,uint64_t){assert(false);return -95;}
-void FileObjectDispose(FileObject* object){assert(!object->mappings && !object->mappingRegistrations);for(auto* p:object->pages)assert(!p);}
+void FileObjectDispose(FileObject* object){assert(!object->mappings && !object->mappingRegistrations);assert(!object->residentPages);}
 Process* ProcessCurrent(){return &process;}
 int ProcessFsMask(Process*){return legacyTestMask;}
 CredentialIds ProcessReadIds(Process* p,bool group){return group?CredentialIds{p->gid,p->egid,p->sgid}:CredentialIds{p->uid,p->euid,p->suid};}
@@ -1351,6 +1351,11 @@ int main(int argc,char** argv){
     VnodeTime changedTimes[2]={{1234,0},{5678,0}};assert(!createdObject->ops->set_times(createdObject,changedTimes));
     assert(!createdObject->ops->stat(createdObject,&createdStat)&&createdStat.mtime.sec==5678&&(createdStat.mode&0777)==0604);
     assert(createdObject->ops->chown(createdObject,2000,2000)==-1);
+    assert(createdStat.uid == 1000);
+    assert(!createdObject->ops->chown(createdObject, createdStat.uid, createdStat.gid));
+    assert(createdObject->ops->chown(createdObject, createdStat.uid, 2000) == -1);
+    process.euid = 2000;
+    assert(createdObject->ops->chown(createdObject, createdStat.uid, createdStat.gid) == -1);
     process.euid=0;assert(!createdObject->ops->chown(createdObject,1000,1000));process.euid=1000;
     char liveDirectory[128];assert(!held->ops->directory_path(held,liveDirectory,sizeof(liveDirectory))&&!std::strcmp(liveDirectory,"/moved"));
     assert(!held->ops->chmod(held,01777));m->skipPermChecks=false;process.uid=process.euid=2000;

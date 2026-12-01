@@ -1,6 +1,7 @@
 #include "fido_hidraw.h"
 
 #include "devtmpfs.h"
+#include "device_discovery.h"
 #include "fd_table.h"
 #include "module.h"
 #include "scheduler.h"
@@ -71,6 +72,9 @@ void Publish(HidrawDevice& device)
     if (error) SerialPrintf("USB_FIDO_NODE name=%s error=%d\n", name, error);
     else SerialPrintf("USB_FIDO_NODE name=%s identity=%u\n", name, device.identity);
     device.published = !error;
+    if (device.published)
+        DeviceDiscoveryAddHidraw(&device - devices, device.identity, device.vendor, device.product,
+                                 device.descriptor, device.descBytes);
 }
 } // namespace
 
@@ -153,6 +157,7 @@ void HidrawDetach(uint32_t identity)
             char name[8];
             NodeName(device - devices, name);
             TmpfsRemoveCharDevice(deviceFs, name, DevEncode(HidrawMajor, identity));
+            DeviceDiscoveryRemoveHidraw(device - devices, identity);
         }
         const auto reset = IrqSpinLockAcquire(&stateLock);
         *device = {};

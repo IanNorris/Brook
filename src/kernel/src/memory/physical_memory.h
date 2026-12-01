@@ -57,6 +57,8 @@ struct PidList
 // Initialise the PMM from the boot protocol memory map.
 // Must be called before any allocation, after the kernel has its own page tables.
 void PmmInit(const BootProtocol* proto);
+// Boot-only, after the wider direct map is installed and checked.
+bool PmmPublishDirectMap(const BootProtocol* proto,uint64_t end);
 
 // Enable per-page ownership tracking. Must be called AFTER HeapInit().
 // Dynamically allocates tag and PID arrays (sized to g_totalPages) and
@@ -75,6 +77,9 @@ PhysicalAddress PmmAllocPages(uint64_t count,
 
 PhysicalAddress PmmAllocPageAccounted(MemTag tag, uint16_t pid, PmmOwner owner);
 PhysicalAddress PmmAllocPagesAccounted(uint64_t count, MemTag tag, uint16_t pid, PmmOwner owner);
+// Allocate a contiguous run wholly below an exclusive physical address.
+PhysicalAddress PmmAllocPagesBelow(uint64_t count,uint64_t exclusiveLimit,MemTag tag,uint16_t pid,
+                                  PmmOwner owner=PmmOwner::Automatic);
 
 // Free a previously allocated page frame. No-op if null.
 void PmmRequireScrub(PhysicalAddress frame);

@@ -1,3 +1,8 @@
+#if defined(BROOK_NV_GSP) && defined(BROOK_NV_DISPLAY)
+#include "../nv_bar1_pool.h"
+#include "../pci.h"
+#endif
+#include "direct_map_limit.h"
 #include "virtual_memory.h"
 #include "physical_memory.h"
 #include "pte_owner_sidecars.h"
@@ -55,6 +60,7 @@ static bool HostOwnerExperiment(PageTable) {return false;}
 
 // The kernel's PML4 physical address, captured at init time.
 static PhysicalAddress g_kernelCR3{};
+static uint64_t g_directMapEnd;
 // User PML4s share their upper half with the kernel. An explicit kernel CR3
 // and a shared upper-half leaf must use the same lock as KernelPageTable.
 // Use the PML4 index rather than a canonical-address comparison: the walker
@@ -64,7 +70,10 @@ static IrqSpinLock& PageTableLock(PageTable pt,VirtualAddress address) {
         ? g_kernelPtLock : g_userPtLock;
 }
 #ifdef BROOK_HOST_TEST
-void VmmHostSetKernelRoot(PageTable root) { g_kernelCR3 = root.pml4; }
+void VmmHostSetKernelRoot(PageTable root,uint64_t directMapEnd) {
+    g_kernelCR3=root.pml4;
+    g_directMapEnd=directMapEnd;
+}
 bool VmmHostUsesKernelPtLock(PageTable root,VirtualAddress address) {return &PageTableLock(root,address)==&g_kernelPtLock;}
 #ifndef BROOK_STANDALONE_TEST
 bool VmmHostOwnerExperimentActive(PageTable root) {return HostOwnerExperiment(root);}
@@ -298,50 +307,64 @@ static uint64_t WithInlineOwner(uint64_t raw,uint16_t owner) {
 // Public API
 // ---------------------------------------------------------------------------
 
-void VmmInit()
+static bool CpuHas1GiBPages()
 {
-    g_kernelCR3 = PhysicalAddress(ReadCR3() & PHYS_MASK);
+    uint32_t a=0x80000000u,b,c,d;
+    __asm__ volatile("cpuid":"+a"(a),"=b"(b),"=c"(c),"=d"(d));
+    if(a<0x80000001u)return false;
+    a=0x80000001u;
+    __asm__ volatile("cpuid":"+a"(a),"=b"(b),"=c"(c),"=d"(d));
+    return (d & (1u<<26))!=0;
+}
 
-    uint64_t cr3 = ReadCR3() & PHYS_MASK;
-    uint64_t* pml4 = reinterpret_cast<uint64_t*>(cr3); // identity-mapped
+bool VmmInit(const BootProtocol* boot)
+{
+    const uint64_t cr3=ReadCR3() & PHYS_MASK;
+    g_kernelCR3=PhysicalAddress(cr3);
+    auto* pml4=reinterpret_cast<uint64_t*>(cr3);  // loader identity mapping
 
-    PhysicalAddress pdptPhys = PmmAllocPage(MemTag::PageTable, KernelPid);
-    if (!pdptPhys) { SerialPuts("VMM: FATAL cannot alloc dmap PDPT\n"); return; }
+    const auto& fb=boot->framebuffer;
+    EarlyFramebufferRange framebuffer{};
+    const bool haveFramebuffer=EarlyFramebufferBounds(fb.physicalBase,fb.width,fb.height,fb.stride,framebuffer);
+    uint64_t top=PmmGetTotalPageCount()*PAGE_SIZE;
+    if(haveFramebuffer && framebuffer.end>top)top=framebuffer.end;
+    const uint64_t end=DirectMapEnd(top);
+    const bool huge=CpuHas1GiBPages();
+    constexpr uint64_t flags=VMM_PRESENT|VMM_WRITABLE|0x80ull;
+
+    const auto pdptPhys=PmmAllocPagesBelow(1,kBootIdentityBytes,MemTag::PageTable,KernelPid);
+    if(!pdptPhys)return false;
     ZeroPageIdentity(pdptPhys.raw());
-
-    // We map up to 16GB of physical RAM (16 PDPT entries × 1GB each).
-    // Each PDPT entry points to a PD with 512 × 2MB page entries.
-    // NOTE: this MUST be >= the configured QEMU -m size, otherwise PMM can
-    // hand out page-table pages above the direct map and any subsequent
-    // WalkToPtr will fault writing to an unmapped kernel address.
-    // (GIMP triggered this with the previous 4GB cap on an 8GB VM.)
-    static constexpr uint64_t DMAP_GB = 16;
-    static constexpr uint64_t PAGE_2MB = 0x80ULL; // PS bit
-
-    uint64_t* pdptPtr = reinterpret_cast<uint64_t*>(pdptPhys.raw()); // identity-mapped
-    for (uint64_t g = 0; g < DMAP_GB; g++)
-    {
-        PhysicalAddress pdPhys = PmmAllocPage(MemTag::PageTable, KernelPid);
-        if (!pdPhys) { SerialPuts("VMM: FATAL cannot alloc dmap PD\n"); return; }
-        ZeroPageIdentity(pdPhys.raw());
-
-        uint64_t* pdPtr = reinterpret_cast<uint64_t*>(pdPhys.raw()); // identity-mapped
-        for (uint64_t j = 0; j < 512; j++)
-        {
-            uint64_t physAddr = (g << 30) | (j << 21);
-            pdPtr[j] = physAddr | VMM_PRESENT | VMM_WRITABLE | PAGE_2MB;
+    auto* pdpt=reinterpret_cast<uint64_t*>(pdptPhys.raw());
+    uint32_t hugePages=0,largePages=0;
+    for(uint64_t base=0;base<end;base+=kDirectMapHugeBytes){
+        const auto slot=base/kDirectMapHugeBytes;
+        if(DirectMapHugePage(base,end,huge,framebuffer.begin,framebuffer.end)){
+            pdpt[slot]=base|flags;
+            ++hugePages;
+            continue;
         }
-
-        pdptPtr[g] = pdPhys.raw() | VMM_PRESENT | VMM_WRITABLE;
+        const auto pdPhys=PmmAllocPagesBelow(1,kBootIdentityBytes,MemTag::PageTable,KernelPid);
+        if(!pdPhys)return false;
+        ZeroPageIdentity(pdPhys.raw());
+        auto* pd=reinterpret_cast<uint64_t*>(pdPhys.raw());
+        for(uint64_t j=0;j<512 && base+j*kDirectMapLargeBytes<end;++j){
+            pd[j]=(base+j*kDirectMapLargeBytes)|flags;
+            ++largePages;
+        }
+        pdpt[slot]=pdPhys.raw()|VMM_PRESENT|VMM_WRITABLE;
     }
-
-    pml4[256] = pdptPhys.raw() | VMM_PRESENT | VMM_WRITABLE;
-
-    // Flush TLB for the entire direct map range
+    pml4[256]=pdptPhys.raw()|VMM_PRESENT|VMM_WRITABLE;
     __asm__ volatile("mov %%cr3, %%rax; mov %%rax, %%cr3" ::: "rax", "memory");
 
-    SerialPuts("VMM: direct physical map active at 0xFFFF800000000000\n");
-    SerialPuts("VMM: initialized\n");
+    // Test the real walk through both leaf sizes before exposing high frames.
+    const uint64_t check[]={kBootIdentityBytes-PAGE_SIZE,end-PAGE_SIZE};
+    for(auto phys:check)
+        if(VmmVirtToPhys(KernelPageTable,VirtualAddress(DIRECT_MAP_BASE+phys)).raw()!=phys)return false;
+    g_directMapEnd=end;
+    if(!PmmPublishDirectMap(boot,end))return false;
+    SerialPrintf("VMM: direct physical map end=%lx pages_1g=%u pages_2m=%u\n",end,hugePages,largePages);
+    return true;
 }
 
 static bool g_framebufferWc=false;
@@ -351,33 +374,26 @@ bool VmmFramebufferCacheFlags(uint64_t physical,uint64_t bytes,uint64_t& flags) 
     return FramebufferAliasCacheFlags(g_framebufferWcRange,VmmFramebufferWriteCombining(),physical,bytes,flags);
 }
 uint64_t VmmFramebufferMapping(uint64_t physical,uint64_t bytes) {
-    constexpr uint64_t limit=16ull<<30;
-    return bytes && physical<limit && bytes<=limit-physical ? DIRECT_MAP_BASE+physical : 0;
+    return bytes && physical<g_directMapEnd && bytes<=g_directMapEnd-physical ? DIRECT_MAP_BASE+physical : 0;
 }
 
-void VmmInitFramebufferMemory(const BootProtocol* boot)
+static bool PrepareEarlyMmioWc(const BootProtocol* boot, EarlyFramebufferRange range, bool allowFramebuffer)
 {
-    if(!boot) return;
-    const auto& fb=boot->framebuffer;
-    EarlyFramebufferRange range;
-    if(!EarlyFramebufferBounds(fb.physicalBase,fb.width,fb.height,fb.stride,range)) {
-        SerialPuts("FBMEM: unchanged (unsupported framebuffer bounds)\n");return;
-    }
     // The GOP framebuffer is an MMIO aperture, never live allocator/kernel RAM.
     // A missing UEFI descriptor for a PCI hole is allowed; described RAM is not.
     for(uint32_t i=0;i<boot->memoryMapCount;++i) {
         const auto& d=boot->memoryMap[i];
         if(d.pageCount>(~uint64_t{0}-d.physicalStart)/4096) {
-            SerialPuts("FBMEM: unchanged (invalid memory map)\n");return;
+            SerialPuts("MMIO WC: unchanged (invalid memory map)\n");return false;
         }
         const uint64_t end=d.physicalStart+d.pageCount*4096;
         if(d.physicalStart>=range.end || end<=range.begin) continue;
-        if(d.type!=MemoryType::Mmio && d.type!=MemoryType::Reserved && d.type!=MemoryType::Framebuffer) {
-            SerialPuts("FBMEM: unchanged (framebuffer overlaps described RAM)\n");return;
+        if(d.type!=MemoryType::Mmio && d.type!=MemoryType::Reserved && (!allowFramebuffer || d.type!=MemoryType::Framebuffer)) {
+            SerialPuts("MMIO WC: unchanged (framebuffer overlaps described RAM)\n");return false;
         }
     }
-    if(!CpuWriteCombiningReady() || !CpuPrepareFramebufferWc(range.begin,range.end)) {
-        SerialPuts("FBMEM: unchanged (Intel PAT/MTRR WC unavailable)\n");return;
+    if(range.end>g_directMapEnd || !CpuWriteCombiningReady() || !CpuPrepareFramebufferWc(range.begin,range.end)) {
+        SerialPuts("MMIO WC: unchanged (Intel PAT/MTRR WC unavailable)\n");return false;
     }
     struct Memory {
         uint64_t flags=0,cr0=0,cr4=0;
@@ -406,12 +422,94 @@ void VmmInitFramebufferMemory(const BootProtocol* boot)
     static EarlyFramebufferPlan plan;
     auto* root=memory.table(g_kernelCR3.raw());
     if(!MapEarlyFramebufferWc(memory,root,range,plan)) {
-        SerialPrintf("FBMEM: unchanged (%s)\n",plan.failure);return;
+        SerialPrintf("MMIO WC: unchanged (%s)\n",plan.failure);return false;
     }
-    g_framebufferWcRange=range;
-    __atomic_store_n(&g_framebufferWc,true,__ATOMIC_RELEASE);
-    SerialPrintf("FBMEM: effective=WC phys=0x%lx..0x%lx split-tables=%u aliases=identity+HHDM\n",
-                 range.begin,range.end,plan.count);
+    SerialPrintf("%s: effective=WC phys=0x%lx..0x%lx split-tables=%u aliases=identity+HHDM\n",
+                 allowFramebuffer ? "FBMEM" : "NV BAR1", range.begin, range.end, plan.count);
+    return true;
+}
+
+#if defined(BROOK_NV_GSP) && defined(BROOK_NV_DISPLAY)
+static uint64_t g_nvBar1WcBase;
+static unsigned g_nvStaticBar1Wc;
+
+static void PrepareNvBar1Wc(const BootProtocol* boot, EarlyFramebufferRange fb)
+{
+    // Qualify the actual BARs without sizing writes. Leave other GPUs and
+    // headless boots alone. This runs before SMP or user page tables exist.
+    if (!nvbar1::DisplayFits(boot->framebuffer.stride, boot->framebuffer.height, 0,
+                             nvbar1::kWcEnd, nvbar1::kApertureBytes)) return;
+    PciDevice gpu{};
+    if (!PciFindDevice(0x10de, 0x1e87, gpu) || gpu.classCode != 3 ||
+        !(PciConfigRead16(gpu.bus, gpu.dev, gpu.fn, 4) & 2) ||
+        (gpu.bar[1] & 15) != 12 || (gpu.bar[3] & 7) != 4) return;
+    const uint64_t bar1 = uint64_t(gpu.bar[2]) << 32 | (gpu.bar[1] & ~15u);
+    const uint64_t bar3 = uint64_t(gpu.bar[4]) << 32 | (gpu.bar[3] & ~15u);
+    if (!bar1 || bar1 & (nvbar1::kApertureBytes - 1) || bar3 <= bar1 ||
+        bar3 - bar1 != nvbar1::kApertureBytes || fb.begin != bar1 ||
+        fb.end > bar1 + nvbar1::kPoolBegin) return;
+    if (PrepareEarlyMmioWc(boot, {bar1 + nvbar1::kPoolBegin, bar1 + nvbar1::kWcEnd}, false))
+        g_nvBar1WcBase = bar1;
+}
+
+bool VmmNvBar1WriteCombining(uint64_t bar1)
+{
+    return bar1 && bar1 == g_nvBar1WcBase && VmmFramebufferWriteCombining();
+}
+void VmmPrepareNvStaticBar1(const BootProtocol* boot)
+{
+    if (!VmmNvBar1WriteCombining(g_nvBar1WcBase) ||
+        !nvbar1::StaticDisplayFits(boot->framebuffer.stride, boot->framebuffer.height,
+                                   0, nvbar1::kWcEnd, nvbar1::kApertureBytes)) return;
+    // The BSP is still the only online CPU. Leave the existing WC range
+    // and the already live GOP framebuffer alone.
+    for (unsigned i = 0; i < 2; ++i) {
+        const auto w = nvbar1::kStaticWindows[i];
+        const auto end = w.end < nvbar1::kPoolBegin ? w.end : nvbar1::kPoolBegin;
+        if (PrepareEarlyMmioWc(boot, {g_nvBar1WcBase + w.begin, g_nvBar1WcBase + end}, false))
+            g_nvStaticBar1Wc |= 1u << i;
+    }
+}
+
+bool VmmNvStaticBar1Ready(uint64_t bar1)
+{
+    return VmmNvBar1WriteCombining(bar1) && g_nvStaticBar1Wc == 3;
+}
+
+bool VmmNvStaticBar1Prepared(uint64_t bar1)
+{
+    return VmmNvBar1WriteCombining(bar1) && g_nvStaticBar1Wc;
+}
+
+bool VmmNvBar1DisplayAlias(uint64_t bar1, uint64_t offset, uint64_t bytes)
+{
+    if (!VmmNvBar1WriteCombining(bar1)) return true;
+    if (nvbar1::OverlapsWc(offset, bytes)) return false;
+    if (VmmNvStaticBar1Ready(bar1)) return nvbar1::StaticDisplayAlias(offset, bytes);
+    for (unsigned i = 0; i < 2; ++i) {
+        if ((g_nvStaticBar1Wc & (1u << i)) && nvbar1::kStaticWindows[i].Overlaps(offset, bytes))
+            return false;
+    }
+    return true;
+}
+
+#endif
+
+void VmmInitFramebufferMemory(const BootProtocol* boot)
+{
+    if (!boot) return;
+    const auto& fb = boot->framebuffer;
+    EarlyFramebufferRange range;
+    if (!EarlyFramebufferBounds(fb.physicalBase,fb.width,fb.height,fb.stride,range)) {
+        SerialPuts("FBMEM: unchanged (unsupported framebuffer bounds)\n");
+        return;
+    }
+    if (!PrepareEarlyMmioWc(boot, range, true)) return;
+    g_framebufferWcRange = range;
+    __atomic_store_n(&g_framebufferWc, true, __ATOMIC_RELEASE);
+#if defined(BROOK_NV_GSP) && defined(BROOK_NV_DISPLAY)
+    PrepareNvBar1Wc(boot, range);
+#endif
 }
 
 bool VmmMapPage(PageTable pt, VirtualAddress virtAddr, PhysicalAddress physAddr,
@@ -534,14 +632,14 @@ struct AuditedAliasTables {
     bool readEntry(uint64_t page,uint16_t index,uint64_t& value) {
         BootResourceClassification c{};
         constexpr uint32_t allowed=(1u<<uint32_t(MemoryType::Free))|(1u<<uint32_t(MemoryType::BootData));
-        if(index>=512 || !AcpiClassifyBootRange(page,4096,c) || c.unreported || !c.types || (c.types&~allowed))return false;
+        if(index>=512 || page>=g_directMapEnd || !AcpiClassifyBootRange(page,4096,c) || c.unreported || !c.types || (c.types&~allowed))return false;
         const auto* entries=reinterpret_cast<const uint64_t*>(PhysToVirt(PhysicalAddress(page)).raw());
         value=__atomic_load_n(entries+index,__ATOMIC_ACQUIRE);return true;
     }
 };
 bool VmmInspectKernelAliases(uint64_t physical,KernelAliasMapping& identity,KernelAliasMapping& direct) {
     identity={};direct={};
-    if(!physical || (physical&4095) || physical>=(16ull<<30))return false;
+    if(!physical || (physical&4095) || physical>=g_directMapEnd)return false;
     AuditedAliasTables tables;
     const uint64_t irq=IrqSpinLockAcquire(&g_kernelPtLock);
     const bool ok=InspectKernelAlias(tables,g_kernelCR3.raw(),physical,identity) &&
@@ -885,7 +983,7 @@ bool VmmDetachRange(PageTable pt, uint64_t begin, uint64_t end, uint64_t capacit
     auto* table = reinterpret_cast<uint64_t*>(PhysToVirt(pt.pml4).raw());
     uint64_t required = 0;
     bool result = WalkLeafRange(table,4,0,begin,end,false,nullptr,nullptr,required,nullptr,HostOwnerExperiment(pt)) && required <= capacity;
-    if (result) {
+    if (result && required) {
         if (!WalkLeafRange(table,4,0,begin,end,true,retire,context,*count,nullptr,HostOwnerExperiment(pt))) {
             SerialPuts("VMM: range walk changed under page-table lock\n");
             __builtin_trap();
@@ -910,7 +1008,8 @@ static uint64_t ProtectLeaf(VirtualAddress address, VmmOwnedLeaf owned, void* op
     return result;
 }
 bool VmmProtectRange(PageTable pt, uint64_t begin, uint64_t end, uint32_t protection,
-                     VmmPrivateLeafQuery query, void* context) {
+                     VmmPrivateLeafQuery query, void* context, uint64_t* touched) {
+    if (touched) *touched=0;
     if ((protection & ~7u) || !ValidLeafRange(pt,begin,end)) return false;
     uint64_t irq = IrqSpinLockAcquire(&g_userPtLock);
     auto* table = reinterpret_cast<uint64_t*>(PhysToVirt(pt.pml4).raw());
@@ -920,6 +1019,7 @@ bool VmmProtectRange(PageTable pt, uint64_t begin, uint64_t end, uint32_t protec
     if (result) {
         count = 0;
         if (!WalkLeafRange(table,4,0,begin,end,false,nullptr,&update,count,ProtectLeaf,extended,true)) __builtin_trap();
+        if (touched) *touched=count;
     }
     IrqSpinLockRelease(&g_userPtLock,irq); return result;
 }

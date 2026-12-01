@@ -49,6 +49,8 @@ uint64_t BdwGpuEventGeneration(BdwGpuEvent event);
 // Armed: caller must block (bounded) and then Disarm. Stale: re-check now.
 // Full: no slot; caller falls back to its plain timed sleep.
 BdwWaitArm BdwGpuEventArm(BdwGpuEvent event,uint64_t seen,BdwGpuWaiter& waiter);
+// A non-Intel backend supplies its own opt-in for shared fence notifications.
+BdwWaitArm GpuRetireEventArm(uint64_t seen,BdwGpuWaiter& waiter);
 void BdwGpuEventDisarm(BdwGpuWaiter& waiter);
 void BdwGpuEventSignal(BdwGpuEvent event, uint64_t fenceId = 0);
 // Uninterruptible: block the current kernel-context thread for at most one
@@ -62,6 +64,9 @@ inline uint64_t& BdwHostGpuEventGeneration(BdwGpuEvent event){
 inline uint64_t BdwGpuEventGeneration(BdwGpuEvent event){return __atomic_load_n(&BdwHostGpuEventGeneration(event),__ATOMIC_ACQUIRE);}
 inline BdwWaitArm BdwGpuEventArm(BdwGpuEvent event,uint64_t seen,BdwGpuWaiter&){
     return BdwGpuEventGeneration(event)!=seen?BdwWaitArm::Stale:BdwWaitArm::Full;
+}
+inline BdwWaitArm GpuRetireEventArm(uint64_t seen,BdwGpuWaiter& waiter){
+    return BdwGpuEventArm(BdwGpuEvent::Retire,seen,waiter);
 }
 inline void BdwGpuEventDisarm(BdwGpuWaiter&){}
 inline void BdwGpuEventSignal(BdwGpuEvent event,uint64_t = 0){__atomic_fetch_add(&BdwHostGpuEventGeneration(event),uint64_t{1},__ATOMIC_ACQ_REL);}

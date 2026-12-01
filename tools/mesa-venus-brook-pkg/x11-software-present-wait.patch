@@ -1,103 +1,188 @@
 --- a/src/vulkan/wsi/wsi_common_x11.c
 +++ b/src/vulkan/wsi/wsi_common_x11.c
-@@ -1511,7 +1511,7 @@
+@@ -1153,10 +1153,9 @@
+ VK_DEFINE_NONDISP_HANDLE_CASTS(x11_swapchain, base.base, VkSwapchainKHR,
+                                VK_OBJECT_TYPE_SWAPCHAIN_KHR)
+ 
+-static void x11_present_complete(struct x11_swapchain *swapchain,
+-                                 struct x11_image *image, uint32_t index)
+-{
+-   uint64_t signal_present_id = image->pending_completions[index].signal_present_id;
++static void x11_signal_present_id(struct x11_swapchain *swapchain,
++                                  uint64_t signal_present_id)
++{
+    if (signal_present_id) {
+       mtx_lock(&swapchain->present_progress_mutex);
+       if (signal_present_id > swapchain->present_id) {
+@@ -1165,6 +1164,12 @@
+       }
+       mtx_unlock(&swapchain->present_progress_mutex);
+    }
++}
++
++static void x11_present_complete(struct x11_swapchain *swapchain,
++                                 struct x11_image *image, uint32_t index)
++{
++   x11_signal_present_id(swapchain, image->pending_completions[index].signal_present_id);
+ 
+    image->present_queued_count--;
+    if (image->present_queued_count) {
+@@ -1495,82 +1500,105 @@
+    assert(!chain->base.image_info.explicit_sync);
+    struct x11_image *image = &chain->images[image_index];
+ 
+-   /* Begin querying this before submitting the frame for improved async performance.
+-    * In this _sw() mode we're expecting network round-trip delay, not just UNIX socket delay. */
+-   xcb_get_geometry_cookie_t geom_cookie = xcb_get_geometry(chain->conn, chain->window);
+-
+-   xcb_void_cookie_t cookie;
+    void *myptr = image->base.cpu_map;
+    size_t hdr_len = sizeof(xcb_put_image_request_t);
+    int stride_b = image->base.row_pitches[0];
+    size_t size = (hdr_len + stride_b * chain->extent.height) >> 2;
+    uint64_t max_req_len = xcb_get_maximum_request_length(chain->conn);
+ 
++   unsigned num_lines = chain->extent.height;
++   unsigned request_capacity = 1;
++   if (image->rectangle_count > 0) {
++      request_capacity = 0;
++      for (int i = 0; i < image->rectangle_count; i++)
++         request_capacity += image->rects[i].height;
++   } else if (size >= max_req_len) {
++      if ((max_req_len << 2) < hdr_len + stride_b)
++         return VK_ERROR_SURFACE_LOST_KHR;
++      num_lines = ((max_req_len << 2) - hdr_len) / stride_b;
++      request_capacity = DIV_ROUND_UP(chain->extent.height, num_lines);
++   }
++
++   xcb_void_cookie_t single_cookie;
++   xcb_void_cookie_t *cookies = &single_cookie;
++   if (request_capacity > 1) {
++      cookies = malloc(request_capacity * sizeof(*cookies));
++      if (!cookies)
++         return VK_ERROR_OUT_OF_HOST_MEMORY;
++   }
++   unsigned request_count = 0;
++
+    if (image->rectangle_count > 0) {
+       for (int i = 0; i < image->rectangle_count; i++) {
           xcb_rectangle_t rect = chain->images[image_index].rects[i];
           const uint8_t *data = (const uint8_t*)myptr + (rect.y * stride_b) + (rect.x * 4);
           for (int j = 0; j < rect.height; j++) {
 -            cookie = xcb_put_image(chain->conn, XCB_IMAGE_FORMAT_Z_PIXMAP,
-+            cookie = xcb_put_image_checked(chain->conn, XCB_IMAGE_FORMAT_Z_PIXMAP,
-                                    chain->window, chain->gc,
-                                    rect.width,
-                                    1,
-@@ -1519,12 +1519,19 @@
-                                    0, chain->depth,
-                                    rect.width * 4,
-                                    data);
+-                                   chain->window, chain->gc,
+-                                   rect.width,
+-                                   1,
+-                                   rect.x, rect.y + j,
+-                                   0, chain->depth,
+-                                   rect.width * 4,
+-                                   data);
 -            xcb_discard_reply(chain->conn, cookie.sequence);
--            data += stride_b;
-+            /* A checked request establishes server processing after PutImage.
-+             * Do not report present completion from the earlier geometry reply. */
-+            xcb_generic_error_t *put_error = xcb_request_check(chain->conn, cookie);
-+            if (put_error) {
-+               free(put_error);
-+               xcb_discard_reply(chain->conn, geom_cookie.sequence);
-+               return VK_ERROR_SURFACE_LOST_KHR;
-+            }
-+            data += stride_b;
++            cookies[request_count++] =
++               xcb_put_image_checked(chain->conn, XCB_IMAGE_FORMAT_Z_PIXMAP,
++                                     chain->window, chain->gc,
++                                     rect.width,
++                                     1,
++                                     rect.x, rect.y + j,
++                                     0, chain->depth,
++                                     rect.width * 4,
++                                     data);
+             data += stride_b;
           }
        }
     } else if (size < max_req_len) {
 -      cookie = xcb_put_image(chain->conn, XCB_IMAGE_FORMAT_Z_PIXMAP,
-+      cookie = xcb_put_image_checked(chain->conn, XCB_IMAGE_FORMAT_Z_PIXMAP,
-                              chain->window,
-                              chain->gc,
-                              image->base.row_pitches[0] / 4,
-@@ -1532,14 +1539,21 @@
-                              0,0,0,chain->depth,
-                              image->base.row_pitches[0] * chain->extent.height,
-                              image->base.cpu_map);
+-                             chain->window,
+-                             chain->gc,
+-                             image->base.row_pitches[0] / 4,
+-                             chain->extent.height,
+-                             0,0,0,chain->depth,
+-                             image->base.row_pitches[0] * chain->extent.height,
+-                             image->base.cpu_map);
 -      xcb_discard_reply(chain->conn, cookie.sequence);
--   } else {
-+      /* A checked request establishes server processing after PutImage.
-+       * Do not report present completion from the earlier geometry reply. */
-+      xcb_generic_error_t *put_error = xcb_request_check(chain->conn, cookie);
-+      if (put_error) {
-+         free(put_error);
-+         xcb_discard_reply(chain->conn, geom_cookie.sequence);
-+         return VK_ERROR_SURFACE_LOST_KHR;
-+      }
-+   } else {
-       int num_lines = ((max_req_len << 2) - hdr_len) / stride_b;
++      cookies[request_count++] =
++         xcb_put_image_checked(chain->conn, XCB_IMAGE_FORMAT_Z_PIXMAP,
++                               chain->window,
++                               chain->gc,
++                               image->base.row_pitches[0] / 4,
++                               chain->extent.height,
++                               0,0,0,chain->depth,
++                               image->base.row_pitches[0] * chain->extent.height,
++                               image->base.cpu_map);
+    } else {
+-      int num_lines = ((max_req_len << 2) - hdr_len) / stride_b;
        int y_start = 0;
        int y_todo = chain->extent.height;
        while (y_todo) {
-          int this_lines = MIN2(num_lines, y_todo);
+-         int this_lines = MIN2(num_lines, y_todo);
 -         cookie = xcb_put_image(chain->conn, XCB_IMAGE_FORMAT_Z_PIXMAP,
-+         cookie = xcb_put_image_checked(chain->conn, XCB_IMAGE_FORMAT_Z_PIXMAP,
-                                 chain->window,
-                                 chain->gc,
-                                 image->base.row_pitches[0] / 4,
-@@ -1547,8 +1561,15 @@
-                                 0,y_start,0,chain->depth,
-                                 this_lines * stride_b,
-                                 (const uint8_t *)myptr + (y_start * stride_b));
+-                                chain->window,
+-                                chain->gc,
+-                                image->base.row_pitches[0] / 4,
+-                                this_lines,
+-                                0,y_start,0,chain->depth,
+-                                this_lines * stride_b,
+-                                (const uint8_t *)myptr + (y_start * stride_b));
 -         xcb_discard_reply(chain->conn, cookie.sequence);
--         y_start += this_lines;
-+         /* A checked request establishes server processing after PutImage.
-+          * Do not report present completion from the earlier geometry reply. */
-+         xcb_generic_error_t *put_error = xcb_request_check(chain->conn, cookie);
-+         if (put_error) {
-+            free(put_error);
-+            xcb_discard_reply(chain->conn, geom_cookie.sequence);
-+            return VK_ERROR_SURFACE_LOST_KHR;
-+         }
-+         y_start += this_lines;
++         int this_lines = MIN2(num_lines, (unsigned)y_todo);
++         cookies[request_count++] =
++            xcb_put_image_checked(chain->conn, XCB_IMAGE_FORMAT_Z_PIXMAP,
++                                  chain->window,
++                                  chain->gc,
++                                  image->base.row_pitches[0] / 4,
++                                  this_lines,
++                                  0,y_start,0,chain->depth,
++                                  this_lines * stride_b,
++                                  (const uint8_t *)myptr + (y_start * stride_b));
+          y_start += this_lines;
           y_todo -= this_lines;
        }
     }
-@@ -1571,6 +1592,21 @@
-    }
-    free(err);
+ 
+-   xcb_flush(chain->conn);
+-
+-   /* We don't have queued present here.
+-    * Immediately let application acquire again, but query geometry first so
+-    * we can report OUT_OF_DATE on resize. */
+-   xcb_generic_error_t *err;
+-
+-   xcb_get_geometry_reply_t *geom = xcb_get_geometry_reply(chain->conn, geom_cookie, &err);
++   /* PutImage does not generate Present events. The geometry reply establishes
++    * that the server has processed every draw, so the checked cookies can be
++    * consumed without a separate round trip for each row or chunk. */
++   xcb_get_geometry_cookie_t geom_cookie = xcb_get_geometry(chain->conn, chain->window);
++   xcb_generic_error_t *geom_error = NULL;
++   xcb_get_geometry_reply_t *geom = xcb_get_geometry_reply(chain->conn, geom_cookie, &geom_error);
++   bool draw_failed = false;
++   for (unsigned i = 0; i < request_count; i++) {
++      xcb_generic_error_t *error = xcb_request_check(chain->conn, cookies[i]);
++      draw_failed |= error != NULL;
++      free(error);
++   }
++   if (cookies != &single_cookie)
++      free(cookies);
++
+    VkResult result = VK_SUCCESS;
+-   if (geom) {
+-      if (chain->extent.width != geom->width ||
+-          chain->extent.height != geom->height)
+-         result = VK_ERROR_OUT_OF_DATE_KHR;
+-   } else {
++   if (!geom || draw_failed || xcb_connection_has_error(chain->conn))
+       result = VK_ERROR_SURFACE_LOST_KHR;
+-   }
+-   free(err);
++   else if (chain->extent.width != geom->width || chain->extent.height != geom->height)
++      result = VK_ERROR_OUT_OF_DATE_KHR;
++   free(geom_error);
     free(geom);
 +
-+   /* PutImage has no X Present completion event. Complete its ID only
-+    * after the checked draw requests have been processed, before image reuse
-+    * can overwrite image->present_id. This path holds thread_state_lock. */
-+   if (xcb_connection_has_error(chain->conn))
-+      result = VK_ERROR_SURFACE_LOST_KHR;
-+
-+   if (result == VK_SUCCESS && image->present_id) {
-+      mtx_lock(&chain->present_progress_mutex);
-+      if (image->present_id > chain->present_id) {
-+         chain->present_id = image->present_id;
-+         u_cnd_monotonic_broadcast(&chain->present_progress_cond);
-+      }
-+      mtx_unlock(&chain->present_progress_mutex);
-+   }
++   if (result == VK_SUCCESS)
++      x11_signal_present_id(chain, image->present_id);
  
     wsi_queue_push(&chain->acquire_queue, image_index);
     return result;
-@@ -2514,7 +2550,7 @@
+@@ -2514,7 +2542,7 @@
        int ret = u_cnd_monotonic_timedwait(&chain->present_progress_cond,
                                            &chain->present_progress_mutex,
                                            &abs_timespec);

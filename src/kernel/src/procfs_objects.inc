@@ -2,8 +2,11 @@
 // every per-task operation checks the captured incarnation. No Process strong
 // reference is kept (cwd=/proc/self must not create a Process ownership cycle).
 static constexpr uint32_t PROC_PID_EXE=5,PROC_PID_CWD=6,PROC_PID_ROOT=8;
-static_assert(NUM_PID_ENTRIES==16,"Update retained proc PID entry indices when changing the catalog");
-enum class ProcObjectKind : uint8_t { Root,Net,Pid,Task,Fds,GlobalFile,NetFile,PidFile,FdLink,Self,ThreadSelf,UserMap,Sys,SysKernel,OverflowId,NsDirectory,NsLink,FdInfoDir,FdInfoFile };
+static_assert(NUM_PID_ENTRIES==18,"Update retained proc PID entry indices when changing the catalog");
+// comm and brook_syscalls accept writes; their write ops check the target.
+static constexpr uint32_t PROC_PID_COMM=16,PROC_PID_SYSCALL_COUNTS=17;
+
+enum class ProcObjectKind : uint8_t { Root,Net,Pid,Task,Fds,GlobalFile,NetFile,PidFile,FdLink,Self,ThreadSelf,UserMap,Sys,SysKernel,OverflowId,NsDirectory,NsLink,FdInfoDir,FdInfoFile,SysFs,SysFsInotify,InotifyLimit,SysRandom,BootId,SysUser,UserNsLimit,FsLimit };
 struct ProcObject {
     VfsObject object;
     VfsObject* parent;
@@ -17,13 +20,16 @@ struct ProcObject {
     const PidNamespace* pidView;
     UserNamespace* userNamespace;
 };
+static bool ProcWritablePidFile(const ProcObject* value)
+{ return value->kind==ProcObjectKind::PidFile && (value->index==PROC_PID_COMM || value->index==PROC_PID_SYSCALL_COUNTS); }
 static SpinLock g_procObjectLock;
 static ProcObject* g_procObjects;
 static uint64_t g_procObjectIdentity=2;
 static const VfsObjectOps* ProcObjectOperations();
 static bool ProcObjectDirectory(ProcObjectKind kind)
 {
-    return kind<=ProcObjectKind::Fds || kind==ProcObjectKind::Sys || kind==ProcObjectKind::SysKernel ||
+    return kind<=ProcObjectKind::Fds || kind==ProcObjectKind::Sys || kind==ProcObjectKind::SysKernel || kind==ProcObjectKind::SysRandom || kind==ProcObjectKind::SysUser ||
+           kind==ProcObjectKind::SysFs || kind==ProcObjectKind::SysFsInotify ||
            kind==ProcObjectKind::NsDirectory || kind==ProcObjectKind::FdInfoDir;
 }
 static int ProcObjectSnapshot(const ProcObject* object,ProcessSnapshot* snapshot)
@@ -94,7 +100,7 @@ static void ProcObjectDestroy(VfsObject* object)
 static int ProcReportedInode(VfsObject* object,uint64_t* out)
 {
     static_assert(MAX_FDS<=ProcInodeIndexes,"Expand proc inode index domain with the descriptor limit");
-    static_assert(static_cast<uint32_t>(ProcObjectKind::FdInfoFile)<ProcInodeRoles);
+    static_assert(static_cast<uint32_t>(ProcObjectKind::FsLimit)<ProcInodeRoles);
     auto* value=static_cast<ProcObject*>(object->priv);
     return ProcInodeNumber(value->incarnation,static_cast<uint32_t>(value->kind),
                            value->taskMember,value->index,*out)?0:-75; // EOVERFLOW
@@ -125,7 +131,14 @@ static int ProcObjectStat(VfsObject* object,VnodeStat* out)
         // credentials. Syscall stat conversion maps these canonical IDs.
         out->uid=snapshot.euid;out->gid=snapshot.egid;
     }
+    if(ProcWritablePidFile(value))out->mode=0100644;
     if(value->kind==ProcObjectKind::UserMap) {out->mode=0100644;out->uid=value->userNamespace?value->userNamespace->owner:0;}
+    if (value->kind == ProcObjectKind::BootId) out->size = ProcBootIdBytes;
+    if (value->kind == ProcObjectKind::UserNsLimit) {
+        auto* scope = ProcessUserNamespaceAcquire(ProcessCurrent());
+        if (scope) { out->mode = 0100644; out->uid = scope->owner; }
+        UserNamespaceRelease(scope);
+    }
     if(int error=ProcReportedInode(object,&out->ino))return error;out->dev=0x70726f63;
     // Chromium uses the task-directory link count to detect a single thread.
     // Retained object lookup must match the live legacy proc directory stat.
@@ -159,7 +172,13 @@ static int ProcObjectAccess(VfsObject* object,uint8_t required,bool realIds)
     auto* value=static_cast<ProcObject*>(object->priv);
     if(value->kind==ProcObjectKind::UserMap)
         return ProcessCheckFileAccess(ProcessCurrent(),stat.uid,stat.gid,stat.mode,required,realIds);
-    if(required&2)return -13;
+    if (value->kind == ProcObjectKind::UserNsLimit && (required & 2)) {
+        auto* scope = ProcessUserNamespaceAcquire(ProcessCurrent());
+        const bool allowed = !(required & 1) && ProcessUserNamespaceLimitCanWrite(scope);
+        UserNamespaceRelease(scope);
+        return allowed ? 0 : -13;
+    }
+    if((required&2) && !ProcWritablePidFile(value))return -13;
     return (required&1) && !stat.isDir?-13:0;
 }
 static int ProcObjectLookup(VfsObject* object,const char* name,VfsObject** out,bool=false)
@@ -182,17 +201,35 @@ static int ProcObjectLookup(VfsObject* object,const char* name,VfsObject** out,b
         } else if (!FindProcess(pid, &snapshot)) return -2;
         return ProcObjectMake(ProcObjectKind::Pid,object,&snapshot,0,false,out);
     }
+    if(value->kind==ProcObjectKind::SysUser)
+        return StrEqProc(name,"max_user_namespaces")?ProcObjectMake(ProcObjectKind::UserNsLimit,object,nullptr,0,false,out):-2;
     if(value->kind==ProcObjectKind::Sys) {
+        if(StrEqProc(name,"user"))return ProcObjectMake(ProcObjectKind::SysUser,object,nullptr,0,false,out);
+        if(StrEqProc(name,"fs"))return ProcObjectMake(ProcObjectKind::SysFs,object,nullptr,0,false,out);
         return StrEqProc(name,"kernel")?ProcObjectMake(ProcObjectKind::SysKernel,object,nullptr,0,false,out):-2;
     }
+    if (value->kind == ProcObjectKind::SysFs) {
+        if (StrEqProc(name, "inotify"))
+            return ProcObjectMake(ProcObjectKind::SysFsInotify, object, nullptr, 0, false, out);
+        const int index = ProcFsLimitIndex(name);
+        if (index < 0) return -2;
+        return ProcObjectMake(ProcObjectKind::FsLimit, object, nullptr, index, false, out);
+    }
+    if(value->kind==ProcObjectKind::SysFsInotify) {
+        for(uint32_t i=0;i<3;++i)
+            if(StrEqProc(name,g_procInotifyNames[i]))return ProcObjectMake(ProcObjectKind::InotifyLimit,object,nullptr,i,false,out);
+        return -2;
+    }
+    if(value->kind==ProcObjectKind::SysRandom)
+        return StrEqProc(name,"boot_id")?ProcObjectMake(ProcObjectKind::BootId,object,nullptr,0,false,out):-2;
     if(value->kind==ProcObjectKind::SysKernel) {
+        if(StrEqProc(name,"random"))return ProcObjectMake(ProcObjectKind::SysRandom,object,nullptr,0,false,out);
         if(StrEqProc(name,"overflowuid") || StrEqProc(name,"overflowgid"))
             return ProcObjectMake(ProcObjectKind::OverflowId,object,nullptr,StrEqProc(name,"overflowgid"),false,out);
         return -2;
     }
     if(value->kind==ProcObjectKind::Net) {
-        static const char* names[]={"dev","tcp","udp","sockstat"};
-        for(uint32_t i=0;i<4;++i)if(StrEqProc(name,names[i]))return ProcObjectMake(ProcObjectKind::NetFile,object,nullptr,i,false,out);
+        for(uint32_t i=0;i<ProcNetFiles;++i)if(StrEqProc(name,g_procNetNames[i]))return ProcObjectMake(ProcObjectKind::NetFile,object,nullptr,i,false,out);
         return -2;
     }
     if(value->kind==ProcObjectKind::NsDirectory) {
@@ -336,7 +373,8 @@ static Vnode* ProcObjectOpen(VfsObject* object,int flags,int* error)
             *error=0;
         }
     }
-    if(flags&~(VFS_O_METADATA|VFS_O_EXEC|(value->kind==ProcObjectKind::UserMap?(VFS_O_WRITE|VFS_O_READWRITE):0))) { *error=-13;return nullptr; }
+    if(flags&~(VFS_O_METADATA|VFS_O_EXEC|((value->kind==ProcObjectKind::UserMap || value->kind==ProcObjectKind::UserNsLimit)?(VFS_O_WRITE|VFS_O_READWRITE):0)|
+               (ProcWritablePidFile(value)?(VFS_O_WRITE|VFS_O_READWRITE|VFS_O_TRUNC|VFS_O_CREATE):0))) { *error=-13;return nullptr; }
     if(flags&VFS_O_EXEC) { *error=-13;return nullptr; }
     if(value->kind==ProcObjectKind::UserMap && !(flags&VFS_O_METADATA)) {
         uint8_t requested=flags&VFS_O_READWRITE?6:flags&VFS_O_WRITE?2:4;
@@ -352,8 +390,20 @@ static Vnode* ProcObjectOpen(VfsObject* object,int flags,int* error)
     else if(value->kind==ProcObjectKind::NsDirectory)node=MakeProcNsDirectory(snapshot);
     else if(value->kind==ProcObjectKind::UserMap)node=MakeUserMapVnode(value->userNamespace,uint8_t(value->index));
     else if(value->kind==ProcObjectKind::Root)node=MakeProcVnode(nullptr,0,true,&g_procRootDirOps);
-    else if(value->kind==ProcObjectKind::Net) { *error=-95;return nullptr; }
-    else if(value->kind==ProcObjectKind::Sys || value->kind==ProcObjectKind::SysKernel)node=MakeProcSysDirectory(value->kind==ProcObjectKind::SysKernel);
+    else if(value->kind==ProcObjectKind::Net)node=MakeProcSysDirectory(ProcNetDirectory);
+    else if(value->kind==ProcObjectKind::Sys)node=MakeProcSysDirectory(ProcSysRoot);
+    else if(value->kind==ProcObjectKind::SysKernel)node=MakeProcSysDirectory(ProcSysKernel);
+    else if(value->kind==ProcObjectKind::SysRandom)node=MakeProcSysDirectory(ProcSysRandom);
+    else if(value->kind==ProcObjectKind::BootId)node=GenBootId();
+    else if(value->kind==ProcObjectKind::SysUser)node=MakeProcSysDirectory(ProcSysUser);
+    else if(value->kind==ProcObjectKind::UserNsLimit) {
+        node=OpenProcUserNsLimit(flags,error);
+        if(!node)return nullptr;
+    }
+    else if(value->kind==ProcObjectKind::SysFs)node=MakeProcSysDirectory(ProcSysFs);
+    else if(value->kind==ProcObjectKind::SysFsInotify)node=MakeProcSysDirectory(ProcSysFsInotify);
+    else if(value->kind==ProcObjectKind::InotifyLimit)node=GenProcLimit(InotifyLimitValue(value->index));
+    else if (value->kind == ProcObjectKind::FsLimit) node = GenProcLimit(g_procFsLimits[value->index].value);
     else if(value->kind==ProcObjectKind::OverflowId)node=GenOverflowId();
     else if(value->kind==ProcObjectKind::FdInfoFile) {
         FsSnapshot actor{};
@@ -371,7 +421,8 @@ static Vnode* ProcObjectOpen(VfsObject* object,int flags,int* error)
                                   value->kind==ProcObjectKind::FdInfoDir?&g_procFdInfoDirOps:&g_procPidDirOps);
     } else if(value->kind==ProcObjectKind::GlobalFile)node=g_globalEntries[value->index].gen();
     else if(value->kind==ProcObjectKind::NetFile) {
-        Vnode* (*const generators[])()={GenNetDev,GenNetTcp,GenNetUdp,GenNetSockstat};
+        Vnode* (*const generators[])()={GenNetDev,GenNetTcp,GenNetUdp,GenNetSockstat,GenNetRoute,GenNetIfInet6};
+        static_assert(sizeof(generators)/sizeof(*generators)==ProcNetFiles);
         node=generators[value->index]();
     } else if(value->kind==ProcObjectKind::PidFile)node=g_pidEntries[value->index].gen(snapshot);
     else { *error=-40;return nullptr; }
@@ -391,6 +442,10 @@ static int ProcObjectDirectoryPath(VfsObject* object,char* out,uint32_t capacity
     else if(value->kind==ProcObjectKind::Net)end=AppendStr(end,"net");
     else if(value->kind==ProcObjectKind::Sys)end=AppendStr(end,"sys");
     else if(value->kind==ProcObjectKind::SysKernel)end=AppendStr(end,"sys/kernel");
+    else if(value->kind==ProcObjectKind::SysRandom)end=AppendStr(end,"sys/kernel/random");
+    else if(value->kind==ProcObjectKind::SysUser)end=AppendStr(end,"sys/user");
+    else if(value->kind==ProcObjectKind::SysFs)end=AppendStr(end,"sys/fs");
+    else if(value->kind==ProcObjectKind::SysFsInotify)end=AppendStr(end,"sys/fs/inotify");
     else {
         if(!ProcObjectDirectory(value->kind))return -20;
         if(value->taskMember) {end=U64ToDec(end,snapshot.viewTid ? snapshot.viewTgid : value->tgid);end=AppendStr(end,"/task/");}
@@ -487,7 +542,7 @@ static int ProcObjectFollow(const VfsPath& source,VfsPath* out)
     if(value->kind==ProcObjectKind::NsLink) {
         VfsObject* target=nullptr;
         if(int error=ProcNamespaceObject(value->pid,value->incarnation,value->tgid,value->group,
-            static_cast<ProcNamespaceKind>(value->index),&target))return error;
+            static_cast<ProcNamespaceKind>(value->index),&target,value->parent))return error;
         *out={source.attachment,target};VfsPathRetain(*out);VfsObjectRelease(target);return 1;
     }
     if(value->kind==ProcObjectKind::FdLink) {
@@ -517,6 +572,8 @@ static int ProcObjectFollow(const VfsPath& source,VfsPath* out)
     if(value->kind!=ProcObjectKind::PidFile ||
        (value->index!=PROC_PID_CWD && value->index!=PROC_PID_ROOT))return 0;
     FsSnapshot fs{};int error=ProcAcquireFsTarget(value->pid,value->incarnation,value->tgid,value->group,&fs);
+    if(error==-13 && value->index==PROC_PID_ROOT)
+        error=ProcAcquirePeerRoot(value->pid,value->incarnation,&fs);
     if(!error) {
         VfsPath& selected=value->index==PROC_PID_ROOT?fs.root:fs.cwd;
         *out=selected;selected={};

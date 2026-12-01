@@ -320,27 +320,39 @@ inline int OutputIndexForPoint(const OutputLayout& layout, int64_t px, int64_t p
     return -1;
 }
 
-// The output a rectangle (a window) belongs to: the one containing its
-// centre, else the one it overlaps most, else the primary output.
-inline uint32_t OutputIndexForRect(const OutputLayout& layout, const OutputRect& r)
+inline uint64_t OutputOverlapArea(const OutputRect& a, const OutputRect& b)
 {
-    // One output: every rect belongs to it (centre, overlap or fallback).
+    const int64_t left = a.x > b.x ? a.x : b.x, top = a.y > b.y ? a.y : b.y;
+    const int64_t right = a.right() < b.right() ? a.right() : b.right();
+    const int64_t bottom = a.bottom() < b.bottom() ? a.bottom() : b.bottom();
+    return right > left && bottom > top ? uint64_t(right - left) * uint64_t(bottom - top) : 0;
+}
+
+// Maximize uses visible area. Prefer the output containing the centre on a
+// tie, so a window evenly across a seam has a deterministic destination.
+inline uint32_t OutputIndexForLargestOverlap(const OutputLayout& layout, const OutputRect& r)
+{
     if (!layout.multi()) return 0;
-    const int found = OutputIndexForPoint(layout, int64_t(r.x) + r.w / 2, int64_t(r.y) + r.h / 2);
-    if (found >= 0) return uint32_t(found);
+    const int centre = OutputIndexForPoint(layout, int64_t(r.x) + r.w / 2, int64_t(r.y) + r.h / 2);
     uint32_t best = 0;
     uint64_t bestArea = 0;
     for (uint32_t i = 0; i < layout.count; ++i) {
         if (!layout.enabled(i)) continue;
-        const OutputRect o = layout.rect(i);
-        const int64_t x0 = r.x > o.x ? r.x : o.x, y0 = r.y > o.y ? r.y : o.y;
-        const int64_t x1 = r.right() < o.right() ? r.right() : o.right();
-        const int64_t y1 = r.bottom() < o.bottom() ? r.bottom() : o.bottom();
-        if (x1 <= x0 || y1 <= y0) continue;
-        const uint64_t area = uint64_t(x1 - x0) * uint64_t(y1 - y0);
-        if (area > bestArea) { bestArea = area; best = i; }
+        const uint64_t area = OutputOverlapArea(r, layout.rect(i));
+        if (area > bestArea || (area && area == bestArea && int(i) == centre)) {
+            bestArea = area;
+            best = i;
+        }
     }
     return best;
+}
+
+// Ordinary windows use the output containing their centre, then overlap.
+inline uint32_t OutputIndexForRect(const OutputLayout& layout, const OutputRect& r)
+{
+    if (!layout.multi()) return 0;
+    const int centre = OutputIndexForPoint(layout, int64_t(r.x) + r.w / 2, int64_t(r.y) + r.h / 2);
+    return centre >= 0 ? uint32_t(centre) : OutputIndexForLargestOverlap(layout, r);
 }
 
 // The output's rectangle, or the primary's when `index` is not enabled.

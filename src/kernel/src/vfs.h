@@ -1,6 +1,7 @@
 #pragma once
 
 #include <stdint.h>
+#include "inotify_key.h"
 
 // Minimal VFS — a thin abstraction over mounted filesystems.
 //
@@ -99,6 +100,14 @@ struct Vnode {
     PipeBuffer*     streamPipe = nullptr;
     void*           streamOwner = nullptr;
     void (*streamRelease)(Vnode*) = nullptr;
+    // inotify identities recorded by VFS admission (VfsAttachMount resets
+    // them; backends never touch them). inotifyName is the entry name in
+    // inotifyParent for regular files; owned unless it points into
+    // directoryPath. Requires module ABI 67.
+    InotifyKey      inotifyObject{};
+    InotifyKey      inotifyParent{};
+    const char*     inotifyName = nullptr;
+    uint8_t         inotifyFlags = 0;
 };
 
 // Caller must already own a live vnode reference. The returned name is for
@@ -393,6 +402,8 @@ extern "C" void VfsClose(Vnode* vn);
 // Flush one vnode, or all mounted filesystems when vn is nullptr. Return the
 // first error while still attempting the other mounts.
 int VfsSync(Vnode* vn);
+// Flush dirty mapped files and storage for the filesystem pinned by vn.
+int VfsSyncFs(Vnode* vn);
 // Final shutdown sync ignores failures from explicitly RAM-only mount backings.
 int VfsSyncForShutdown();
 

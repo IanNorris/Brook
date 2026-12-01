@@ -17,8 +17,9 @@ std::atomic<unsigned> writes=0;
 int write(brook::Device*,uint64_t,const void*,uint64_t n) {
     ++writes;if(hold){entered=true;while(!release)std::this_thread::yield();}return int(n);
 }
-brook::DeviceOps ops{nullptr,write,nullptr,nullptr};
-brook::Device dev{&ops,"owned-fixture",brook::DeviceType::Block,nullptr};
+brook::BlockDeviceOps ops{nullptr,write,nullptr,nullptr,
+    [](brook::Device*)->uint64_t{return 8;},[](brook::Device*)->uint32_t{return 512;}};
+brook::Device dev{reinterpret_cast<brook::DeviceOps*>(&ops),"owned-fixture",brook::DeviceType::Block,nullptr};
 }
 int main() {
     using namespace brook;char data=0;
@@ -48,6 +49,31 @@ int main() {
     DeviceOps partitionOps{nullptr,[](Device*,uint64_t offset,const void* p,uint64_t n){return DeviceWrite(&dev,offset,p,n);},nullptr,nullptr};
     Device partition{&partitionOps,"partition-fixture",DeviceType::Block,nullptr};
     assert(DeviceWrite(&partition,0,&data,1)==1);assert(DeviceCloseWrites());assert(DeviceWrite(&partition,0,&data,1)==1);assert(DeviceReopenWrites());
+    // The private ESP interval fences other callers, including a partition
+    // alias, while unrelated writes on the same disk can proceed.
+    assert(!DeviceReservePrivateBootWrite(&dev, {512, 512}));
+    assert(DeviceRegister(&dev));
+    hold=true;entered=false;release=false;
+    std::thread preceding([&]{caller=2;assert(DeviceWrite(&partition,512,&data,1)==1);});
+    while (!entered) std::this_thread::yield();
+    assert(!DeviceReservePrivateBootWrite(&dev, {512, 512}));
+    release=true;preceding.join();hold=false;
+    assert(!DeviceReservePrivateBootWrite(&dev, {~uint64_t{0}-1, 2}));
+    assert(DeviceReservePrivateBootWrite(&dev, {512, 512}));
+    assert(!DeviceReservePrivateBootWrite(&dev, {512, 512}));
+    assert(!DeviceCloseWrites());
+    assert(DeviceWrite(&partition,512,&data,1)==1);
+    assert(DeviceWrite(&dev,1023,&data,2)==-30);
+    std::thread outside([&]{caller=2;
+        assert(DeviceWrite(&partition,512,&data,1)==-30);
+        assert(DeviceWrite(&dev,511,&data,2)==-30);
+        assert(DeviceWrite(&dev,1024,&data,1)==1);
+        assert(!DeviceReleasePrivateBootWrite(&dev, true));
+    });
+    outside.join();
+    assert(!DeviceReleasePrivateBootWrite(&partition, true));
+    assert(DeviceReleasePrivateBootWrite(&dev, true));
+    assert(DeviceWrite(&partition,512,&data,1)==1);
     Device parent{reinterpret_cast<DeviceOps*>(&registeredOps),"lease-parent",DeviceType::Block,nullptr};
     Device owner{reinterpret_cast<DeviceOps*>(&registeredOps),"lease-owner",DeviceType::Block,nullptr};
     assert(DeviceRegister(&parent));assert(DeviceRegister(&owner));
@@ -59,6 +85,7 @@ int main() {
     assert(!DeviceInstallBootWriteLeases(leases,2));
     release=true;pending.join();hold=false;
     assert(DeviceInstallBootWriteLeases(leases,2));
+    assert(!DeviceReservePrivateBootWrite(&parent, {50, 10}));
     unsigned trims=0;
     parent.priv=&trims;
     DeviceWriteWindow ranges[]={{100,20},{150,50}};
@@ -95,4 +122,25 @@ int main() {
     assert(DeviceCloseWrites());
     std::thread blocked([&]{caller=2;assert(DeviceWriteLeased(&parent,&owner,100,&data,1)==-30);});blocked.join();
     assert(DeviceWriteLeased(&parent,&owner,100,&data,1)==1);assert(DeviceReopenWrites());
+    assert(!DeviceReservePrivateBootWrite(&parent, {512, 512}, true));
+    assert(DeviceCloseWrites());
+    assert(!DeviceReservePrivateBootWrite(&parent, {512, 512}));
+    std::thread wrongOwner([&] {
+        caller=2;
+        assert(!DeviceReservePrivateBootWrite(&parent, {512, 512}, true));
+    });
+    wrongOwner.join();
+    assert(DeviceReservePrivateBootWrite(&parent, {512, 512}, true));
+    assert(DeviceWrite(&parent,512,&data,1)==1);
+    assert(DeviceReleasePrivateBootWrite(&parent, true));
+    assert(DeviceReopenWrites());
+    assert(DeviceReservePrivateBootWrite(&dev, {512, 512}));
+    assert(!DeviceUnregister(&dev));
+    assert(DeviceReleasePrivateBootWrite(&dev, false));
+    assert(DeviceWrite(&dev,512,&data,1)==-30);
+    assert(!DeviceReservePrivateBootWrite(&dev, {512, 512}));
+    assert(DeviceCloseWrites());
+    assert(DeviceWrite(&dev,512,&data,1)==-30);
+    assert(DeviceWrite(&dev,1024,&data,1)==1);
+    assert(DeviceReopenWrites());
 }

@@ -1,3 +1,4 @@
+#include "gdt.h"
 #include "ioapic_route_policy.h"
 #include "apic.h"
 #include "stall_watch.h"
@@ -276,14 +277,15 @@ void ValidateIretFrame(const uint64_t* frame)
     bool bad = false;
 
     // Validate CS is a known selector
-    if (cs != 0x08 && cs != 0x2B && cs != 0x28)
+    if (cs != GDT_KERNEL_CODE && cs != GDT_USER_CODE &&
+        cs != (GDT_USER_CODE & ~3u) && !GdtIsCompatCode(cs))
     {
         SerialPrintf("!!! IRET VALIDATE: bad CS=0x%lx\n", cs);
         bad = true;
     }
 
     // Validate SS matches expected value for the privilege level
-    uint64_t expectedSs = (cs & 3) ? 0x23 : 0x10;
+    uint64_t expectedSs = (cs & 3) ? GDT_USER_DATA : GDT_KERNEL_DATA;
     if (ss != expectedSs && ss != 0)
     {
         SerialPrintf("!!! IRET VALIDATE: bad SS=0x%lx (expected 0x%lx) CS=0x%lx\n",
@@ -468,6 +470,7 @@ extern "C" void LapicTimerHandlerInner(uint64_t interruptedRip, uint64_t interru
     const auto timerProbe=TimerWakeTimingBegin(interruptedRip,interruptedCs);
     LapicWrite(LapicReg::EOI, 0);
     brook::StallWatchTick(interruptedRip);
+    if (SmpCurrentCpuIndex() == 0) SerialDeferredDrain();
 
     // BRO-179: passive TLB-epoch flush. If the quarantine drainer has bumped the
     // epoch, this CPU does its full flush here (IF=1 safe point) and publishes,
@@ -1457,6 +1460,7 @@ static uint64_t TlbLockAcquireServicing(uint32_t myCpu)
         g_lockDiag[myCpu].line = __LINE__;
         __atomic_store_n(&g_lockDiag[myCpu].held, 1u, __ATOMIC_RELEASE);
     }
+    LockWatchAcquire(&g_tlbRequest.lock,LockWatchKind::IrqSpin);
     return flags;
 }
 
@@ -1528,97 +1532,61 @@ static void TlbShootdownWait(uint32_t myCpu, uint64_t targetMask,
     }
 }
 
+static void Shootdown(uint64_t targetCr3, uint64_t address, uint64_t cpuMask, bool user)
+{
+    // Stay on this CPU from local invalidation through target selection.
+    uint64_t localFlags;
+    __asm__ volatile("pushfq; pop %0; cli" : "=r"(localFlags) :: "memory");
+    uint64_t cr3;
+    __asm__ volatile("movq %%cr3, %0" : "=r"(cr3));
+    if (!user || cr3 == targetCr3) {
+        if (address) __asm__ volatile("invlpg (%0)" :: "r"(address) : "memory");
+        else __asm__ volatile("movq %0, %%cr3" :: "r"(cr3) : "memory");
+    }
+
+    const uint32_t myCpu = SmpCurrentCpuIndex();
+    const uint32_t cpuCount = SmpGetCpuCount();
+    uint64_t targetMask = 0;
+    for (uint32_t i = 0; i < cpuCount; ++i) {
+        if (i == myCpu || !(cpuMask & (1ULL << i))) continue;
+        const auto* info = SmpGetCpu(i);
+        if (!info || !info->online) continue;
+        // Scheduler publishes the next CR3 with interrupts off. If it is
+        // switching away, it cannot use old user entries before the reload.
+        // If it switches in after this check, that reload sees the updated PTE.
+        if (user && __atomic_load_n(&info->currentCr3, __ATOMIC_ACQUIRE) != targetCr3)
+            continue;
+        targetMask |= 1ULL << i;
+    }
+
+    if (targetMask) {
+        const uint64_t flags = TlbLockAcquireServicing(myCpu);
+        g_tlbRequest.targetCr3 = targetCr3;
+        g_tlbRequest.addr = address;
+        __atomic_store_n(&g_tlbRequest.unconditional, 0u, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_tlbRequest.targetMask, targetMask, __ATOMIC_RELAXED);
+        const uint64_t gen = __atomic_add_fetch(&g_tlbRequest.generation, 1, __ATOMIC_ACQ_REL);
+        for (uint32_t i = 0; i < cpuCount; ++i)
+            if (targetMask & (1ULL << i)) ApicSendTlbShootdownIpi(i);
+        TlbShootdownWait(myCpu, targetMask, targetCr3, address, gen);
+        IrqSpinLockRelease(&g_tlbRequest.lock, flags);
+    }
+    if (localFlags & (1ULL << 9)) __asm__ volatile("sti" ::: "memory");
+}
+
 void TlbShootdown(uint64_t targetCr3, uint64_t virtualAddr, uint64_t cpuMask)
 {
-    if (SmpGetCpuCount() <= 1)
-        return;
-
-    // Local invalidation first
-    __asm__ volatile("invlpg (%0)" :: "r"(virtualAddr) : "memory");
-
-    uint32_t myCpu = SmpCurrentCpuIndex();
-    uint32_t cpuCount = SmpGetCpuCount();
-
-    // Build target mask: intersect cpuMask with online CPUs, exclude self
-    uint64_t targetMask = 0;
-    for (uint32_t i = 0; i < cpuCount; i++)
-    {
-        if (i == myCpu) continue;
-        if (!(cpuMask & (1ULL << i))) continue;
-        const CpuInfo* info = SmpGetCpu(i);
-        if (info && info->online)
-            targetMask |= (1ULL << i);
-    }
-
-    if (targetMask == 0)
-        return;
-
-    uint64_t flags = TlbLockAcquireServicing(myCpu);
-
-    g_tlbRequest.targetCr3 = targetCr3;
-    g_tlbRequest.addr      = virtualAddr;
-    __atomic_store_n(&g_tlbRequest.unconditional, 0u, __ATOMIC_RELAXED);
-    __atomic_store_n(&g_tlbRequest.targetMask, targetMask, __ATOMIC_RELAXED);
-    // Publish a fresh generation LAST (ACQ_REL = full fence on x86): orders all the
-    // field stores above before any target can observe the new generation.
-    uint64_t gen = __atomic_add_fetch(&g_tlbRequest.generation, 1, __ATOMIC_ACQ_REL);
-
-    // Send IPI to each target
-    for (uint32_t i = 0; i < cpuCount; i++)
-    {
-        if (targetMask & (1ULL << i))
-            ApicSendTlbShootdownIpi(i);
-    }
-
-    TlbShootdownWait(myCpu, targetMask, targetCr3, virtualAddr, gen);
-
-    IrqSpinLockRelease(&g_tlbRequest.lock, flags);
+    Shootdown(targetCr3, virtualAddr, cpuMask, false);
 }
 
 void TlbShootdownFull(uint64_t targetCr3, uint64_t cpuMask)
 {
-    if (SmpGetCpuCount() <= 1)
-        return;
+    Shootdown(targetCr3, 0, cpuMask, false);
+}
 
-    // Local full flush
-    uint64_t cr3;
-    __asm__ volatile("movq %%cr3, %0" : "=r"(cr3));
-    __asm__ volatile("movq %0, %%cr3" :: "r"(cr3) : "memory");
-
-    uint32_t myCpu = SmpCurrentCpuIndex();
-    uint32_t cpuCount = SmpGetCpuCount();
-
-    // Intersect cpuMask with online CPUs, exclude self
-    uint64_t targetMask = 0;
-    for (uint32_t i = 0; i < cpuCount; i++)
-    {
-        if (i == myCpu) continue;
-        if (!(cpuMask & (1ULL << i))) continue;
-        const CpuInfo* info = SmpGetCpu(i);
-        if (info && info->online)
-            targetMask |= (1ULL << i);
-    }
-
-    if (targetMask == 0)
-        return;
-
-    uint64_t flags = TlbLockAcquireServicing(myCpu);
-
-    g_tlbRequest.targetCr3 = targetCr3;
-    g_tlbRequest.addr      = 0;  // 0 = full flush
-    __atomic_store_n(&g_tlbRequest.unconditional, 0u, __ATOMIC_RELAXED);
-    __atomic_store_n(&g_tlbRequest.targetMask, targetMask, __ATOMIC_RELAXED);
-    uint64_t gen = __atomic_add_fetch(&g_tlbRequest.generation, 1, __ATOMIC_ACQ_REL);
-
-    for (uint32_t i = 0; i < cpuCount; i++)
-    {
-        if (targetMask & (1ULL << i))
-            ApicSendTlbShootdownIpi(i);
-    }
-
-    TlbShootdownWait(myCpu, targetMask, targetCr3, 0, gen);
-
-    IrqSpinLockRelease(&g_tlbRequest.lock, flags);
+void TlbShootdownUser(uint64_t targetCr3, uint64_t address, uint64_t cpuMask)
+{
+    Shootdown(targetCr3, address, cpuMask, true);
 }
 
 // BRO-179 quarantine drain barrier — passive epoch implementation (see the
@@ -1641,8 +1609,8 @@ void TlbFlushAllCpusBarrier()
     {
         uint64_t cr4;
         __asm__ volatile("movq %%cr4, %0" : "=r"(cr4));
-        if (cr4 & (1ULL << 7))
-            KernelPanic("BRO-179: CR4.PGE is set — epoch barrier's CR3 reload no "
+        if (cr4 & ((1ULL << 7) | (1ULL << 17)))
+            KernelPanic("BRO-179: CR4.PGE or CR4.PCIDE is set — epoch barrier's CR3 reload no "
                         "longer flushes global kernel pages; switch to CR4.PGE "
                         "toggle or INVPCID-all (cr4=0x%lx)", cr4);
         s_pgeChecked = true;

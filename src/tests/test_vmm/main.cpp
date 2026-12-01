@@ -9,7 +9,7 @@ using brook::KernelPageTable;
 
 TEST_MAIN("vmm", {
     brook::PmmInit(brook::test::g_protocol);
-    brook::VmmInit();
+    brook::VmmInit(brook::test::g_protocol);
 
     // --- Null guard: mapping below 1GB must be rejected ---
     bool nullMapped = brook::VmmMapPage(KernelPageTable,

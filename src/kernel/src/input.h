@@ -33,6 +33,10 @@ enum class InputEventType : uint8_t {
     MouseRelativeMove = 6, // raw signed motion, independent of cursor clamping
 };
 
+// The kernel assigns the source when it dequeues the event. Drivers and
+// callers that construct events directly do not confer local authority.
+enum class InputOrigin : uint8_t { Unknown, LocalDevice, Synthetic };
+
 // A single input event.
 struct InputEvent {
     InputEventType type;
@@ -41,9 +45,14 @@ struct InputEvent {
     uint8_t  modifiers;  // Bitmask of active modifiers at event time
     int32_t  deltaX, deltaY; // screen convention: right/down positive
     uint8_t scrollFlags; // MouseScroll only: BROOK_WM_SCROLL_FINGER / BROOK_WM_SCROLL_END
+    InputOrigin origin; // formerly padding, preserves the input-module ABI
     uint16_t textCodepoint; // non-ASCII decoded key text for native consumers
     uint64_t sequence; // assigned when published to the device queue
 };
+
+static_assert(sizeof(InputEvent) == 24);
+static_assert(__builtin_offsetof(InputEvent, textCodepoint) == 14);
+static_assert(__builtin_offsetof(InputEvent, sequence) == 16);
 
 // Whole ticks remain available to legacy clients and captured games.
 inline bool InputHasScrollTicks(const InputEvent& event)
@@ -123,10 +132,13 @@ extern "C" void InputInit();
 
 // Register an input device.  Returns true on success.
 extern "C" bool InputRegister(InputDevice* dev);
+// For events constructed by the debug bridge. No module ABI export.
+bool InputRegisterSynthetic(InputDevice* dev);
 
 // Dequeue the next event from any registered device.
 // Returns true if an event was available, false if all queues are empty.
 extern "C" bool InputPollEvent(InputEvent* out);
+bool InputPollSeatEvent(InputEvent* out, bool* localSeat);
 
 // Blocking: spin until an event is available, then return it.
 extern "C" InputEvent InputWaitEvent();

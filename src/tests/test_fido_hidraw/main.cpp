@@ -3,6 +3,7 @@
 #include <cstring>
 
 #include "devtmpfs.h"
+#include "device_discovery.h"
 #include "fd_table.h"
 #include "fido_hidraw.h"
 #include "process.h"
@@ -13,6 +14,9 @@
 #include "vfs.h"
 
 namespace brook {
+
+void DeviceDiscoveryAddHidraw(unsigned, uint32_t, uint16_t, uint16_t, const void*, unsigned) {}
+void DeviceDiscoveryRemoveHidraw(unsigned, uint32_t) {}
 
 static FdEntry opened;
 static OpenFile description;

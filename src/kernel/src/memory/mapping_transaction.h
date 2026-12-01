@@ -28,9 +28,15 @@ public:
     bool StagePage(uint64_t index, PhysicalAddress physical, bool managed);
     PhysicalAddress PreparedPage(uint64_t index) const;
     bool Lock(); // OOM acquiring the file set leaves metadata unchanged
+    // Dedicated to a single disjoint insertion; cannot retire existing ranges.
+    void LockInsertion();
+    // Acquire the incoming gate and only the existing gates in this extent.
+    bool LockInterval(uint64_t begin,uint64_t end);
+    bool LockSingleRemoval(uint64_t begin,uint64_t end);
     // Leaf-only scope: current range gate + AS mutation, with generation retry.
-    // Cannot be used for range edits or publication outside that range.
-    bool LockFaultRange(uint64_t address);
+    // Shared mode permits publication into an absent leaf. Detach and COW
+    // require exclusive access. Neither mode allows edits to range metadata.
+    bool LockFaultRange(uint64_t address,bool shared=false);
     // Leaf-only private anonymous interval; revalidated after each unlock.
     // The same interval may be reacquired, never widened or used for metadata edits.
     int LockAnonymousInterval(uint64_t begin,uint64_t end);
@@ -119,7 +125,8 @@ private:
     MappingBacking* incoming_;
     MappingBacking* onlyBacking_;
     FileMappingGateSet fileGates_;
-    bool faultScoped_ = false, anonymousScoped_ = false;
+    bool faultScoped_ = false, anonymousScoped_ = false, sharedFault_ = false;
+    uint64_t shootdownAddress_ = 0;
     uint64_t faultBegin_ = 0, faultEnd_ = 0;
 };
 // Narrow truncate foundation: the caller retains the file/backing and owns its

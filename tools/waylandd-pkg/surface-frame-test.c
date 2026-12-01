@@ -5,6 +5,20 @@
 #undef main
 int main(void) {
     g_trace_frames = 1;
+    {   /* The frame clock holds an absolute 60 Hz phase: time spent before
+         * re-arming shortens the next delay, an overdue tick fires at once
+         * and restarts the phase, and missed ticks are not replayed. */
+        uint64_t d=0;
+        assert(frame_clock_delay_ms(&d,1000000)==1 && d==1000000);
+        assert(frame_clock_delay_ms(&d,1000000)==17 && d==1016667);
+        assert(frame_clock_delay_ms(&d,1016667+9000)==8 && d==1033334);
+        assert(frame_clock_delay_ms(&d,1033334+16667)==1 && d==1050001);
+        assert(frame_clock_delay_ms(&d,5000000)==1 && d==5000000);
+        d=9000000;assert(frame_clock_delay_ms(&d,1000)==1 && d==1000);
+        uint64_t total=0;d=0;
+        for(int i=0;i<60;++i){total+=(uint64_t)frame_clock_delay_ms(&d,2000000+total*1000);}
+        assert(total>=984 && total<=1002);
+    }
     int sockets[2];
     assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) == 0);
     struct wl_display *display=wl_display_create();

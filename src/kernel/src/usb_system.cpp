@@ -4,6 +4,7 @@
 #include "audio.h"
 
 #include "block_write_leases.h"
+#include "boot_features.h"
 #include "boot_stick.h"
 #include "../../shared/brook_boot_stick.h"
 #include "device.h"
@@ -123,6 +124,11 @@ int Control(Device*,uint32_t request,void* argument) {
         const int result=disk->ops->ioctl(disk,request,&absolute);
         relative.retain=absolute.retain;
         if(result==-95)return result;
+        if(result==int(relative.bytes) && relative.physical>=(16ull<<30)){
+            static bool reportedHighDma=false;
+            if(!__atomic_exchange_n(&reportedHighDma,true,__ATOMIC_RELAXED))
+                SerialPrintf("USB_SYSTEM_HIGH_DMA phys=%lx bytes=%u\n",relative.physical,relative.bytes);
+        }
         __atomic_add_fetch(&reads,1,__ATOMIC_RELAXED);
         RecordRead(relative.source,relative.bytes);
         return result==int(relative.bytes)?result:IoError(result);
@@ -256,9 +262,15 @@ void UsbSystemConfigure() {
     VfsClose(node);
     boot.parsed=length>0 && length<int(sizeof(data)) && UsbSystemParse(data,length,record);
     if(!boot.parsed)return;
-    VnodeStat tuning{};
-    ext2StreamIo=!VfsLstatPath("/etc/ext2-stream-io",&tuning) &&
-        !tuning.isDir && !tuning.isSymlink;
+    const auto override = BootFeatureOverride("ext2-stream-io");
+    if (override.data) {
+        ext2StreamIo = features::Matches(override, "on");
+        KPrintf("features: ext2-stream-io=%s\n", ext2StreamIo ? "on" : "off");
+    } else {
+        VnodeStat tuning{};
+        ext2StreamIo = !VfsLstatPath("/etc/ext2-stream-io", &tuning) &&
+            !tuning.isDir && !tuning.isSymlink;
+    }
     boot.firstLba=record.first;
     boot.sectors=record.sectors;
     ShowHex(boot.partitionGuid,record.guid);
@@ -462,6 +474,7 @@ bool Activate(uint8_t drive) {
     ready=true;
     boot.mounted=true;boot.dirty=true;boot.stage="ready";
     WritableDesktopMarkDirectReady(drive,systemWindow.length);
+    BootFeatureApplied("ext2-stream-io");
     SerialPrintf("USB_SYSTEM_READY disk=%d lba=%lu sectors=%lu groups=%u\n",
         boot.disk,record.first,record.sectors,admitted.groups);
     return true;

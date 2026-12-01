@@ -138,6 +138,41 @@ static void native_crop(void) {
     puts("SURFACE_BLIT_NATIVE_CROP_OK");
 }
 
+static void fractional_shrink(void) {
+    const uint32_t black = 0xff000000, white = 0xffffffff;
+    const uint32_t pixels[] = {black, white, black, white};
+    const uint32_t filtered[] = {0xff2a2a2a, 0xff808080, 0xffd4d4d4};
+    const unsigned flags = BROOK_BLIT_OPAQUE | BROOK_BLIT_FILTER_SHRINK;
+    uint32_t out[4] = {0};
+    struct brook_geometry geom = {0, 0, 4 * 256, 256, 3, 1, 0};
+    assert(brook_blit_draw(out, 3, 1, &geom, pixels, 4, 1, 0, 0, flags));
+    assert(!memcmp(out, filtered, sizeof(filtered)));
+
+    // Reflections and axis swaps apply to the taps, not the size or clipping.
+    geom.transform = 4;
+    assert(brook_blit_draw(out, 3, 1, &geom, pixels, 4, 1, 0, 0, flags));
+    assert(out[0] == filtered[2] && out[1] == filtered[1] && out[2] == filtered[0]);
+    geom.transform = 3;
+    assert(brook_blit_draw(out, 2, 1, &geom, pixels, 1, 4, -1, 0, flags));
+    assert(out[0] == filtered[1] && out[1] == filtered[2]);
+
+    // A viewport offset limits both taps, and a native-sized submission is exact.
+    geom = (struct brook_geometry){256, 0, 512, 256, 1, 1, 0};
+    assert(brook_blit_draw(out, 1, 1, &geom, pixels, 4, 1, 0, 0, flags));
+    assert(out[0] == 0xff808080);
+    geom = (struct brook_geometry){0, 0, 4 * 256, 256, 4, 1, 0};
+    assert(brook_blit_draw(out, 4, 1, &geom, pixels, 4, 1, 0, 0, flags));
+    assert(!memcmp(out, pixels, sizeof(pixels)));
+
+    // A half-covered premultiplied edge over white must not acquire a dark fringe.
+    const uint32_t translucent[] = {0, white};
+    geom = (struct brook_geometry){0, 0, 512, 256, 1, 1, 0};
+    out[0] = white;
+    assert(brook_blit_draw(out, 1, 1, &geom, translucent, 2, 1, 0, 0, BROOK_BLIT_FILTER_SHRINK));
+    assert(out[0] == white);
+    puts("SURFACE_BLIT_FRACTIONAL_SHRINK_OK");
+}
+
 /* 3200x1800 output: an ARGB page layer at 2x (1600x900 -> 3200x1800) and an
  * opaque 1280x720 video subsurface scaled to 2560x1440, like YouTube in a
  * maximised software-rendered browser. */
@@ -215,6 +250,7 @@ int main(int argc, char **argv) {
     exhaustive();
     random_scenes();
     native_crop();
+    fractional_shrink();
     if (argc > 1 && !strcmp(argv[1], "--bench")) bench();
     return 0;
 }

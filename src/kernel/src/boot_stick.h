@@ -6,6 +6,15 @@ namespace brook {
 void BootStickConfigure();
 // One status-block line (only when the marker is present).
 void BootStickStatusLine();
+bool BootStickBootedTrial();
+bool BootStickReadTrialPrevious(char (&out)[48]);
+int BootStickSetTrialKeep(bool rearm);
+namespace features { struct Journal; struct TrialState; enum class Origin; }
+int BootStickCommitFeatureKeep(const features::Journal& expected, const features::TrialState& kept,
+                               features::Origin origin);
+// Runs on the feature worker after the compositor accepts the displayed edit.
+int BootStickStageLocalFeature(uint64_t expectedRevision, unsigned index, const char* value, uint32_t length,
+                               const char* expectedRuntime = nullptr);
 // usbN index of the disk holding the loader's boot partition, or -1.
 struct Device;
 Device* BootStickPartition(int* refusal=nullptr);
@@ -19,8 +28,20 @@ inline unsigned BootStickUsbDiskName(unsigned index,char* name) {
     return end;
 }
 int BootStickDiskIndex();
+constexpr uint32_t BootStickGptEntryLimit = 128;
+struct BootStickGptEntry {
+    uint64_t first, last; // inclusive, in 512-byte LBAs
+    uint32_t number;
+    char type[37], name[37]; // canonical GUID and GPT label
+    bool loaderVolume;
+};
+// Inventory of the loader's actual USB disk. No partitions are mounted.
+int BootStickGptEntries(BootStickGptEntry* rows, uint32_t capacity, char disk[6]);
 // Read-only read of a small file in the loader volume root (arms RO, reads, disarms). 0 = read.
 int BootStickReadRootFile(const char* name, char* buf, uint32_t cap, uint32_t* len);
+// Read one whole fixed-size archive entry through the identified read-only ESP.
+// UINT64_MAX selects the newest complete slot. Partial trailing bytes are excluded.
+int BootStickReadFeatureHistory(uint64_t slot, void* bytes, uint64_t& actual, uint64_t& count);
 // BROOK_IOCTL_BOOT_STICK_*; caller has checked CAP_SYS_ADMIN.
 int BootStickIoctl(uint32_t cmd, uint64_t arg, bool (*copyOut)(uint64_t, const void*, uint64_t),
                    bool (*copyIn)(void*, uint64_t, uint64_t));

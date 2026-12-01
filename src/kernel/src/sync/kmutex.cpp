@@ -1,4 +1,5 @@
 #include "sync/kmutex.h"
+#include "lock_watch.h"
 #include "process.h"
 #include "scheduler.h"
 #include "serial.h"
@@ -72,6 +73,7 @@ void KMutexLock(KMutex* m)
         m->owner = self;
         m->ownerIncarnation = self->incarnation;
         GuardRelease(m, flags);
+        LockWatchAcquire(m,LockWatchKind::Mutex);
         return;
     }
 
@@ -128,6 +130,7 @@ void KMutexLock(KMutex* m)
         {
             // Granted — KMutexUnlock has already dequeued us and set m->locked.
             GuardRelease(m, flags);
+            LockWatchAcquire(m,LockWatchKind::Mutex);
             if (outerWake) __atomic_store_n(&self->pendingWakeup, 1, __ATOMIC_RELEASE);
             return;
         }
@@ -157,6 +160,7 @@ void KMutexUnlock(KMutex* m)
     Process* self = SchedulerCurrentProcess();
     if (m->owner != self || m->ownerIncarnation != self->incarnation)
         __builtin_trap();
+    LockWatchRelease(m);
     Process* waiter = m->waitHead;
     if (waiter)
     {
@@ -216,6 +220,7 @@ bool KMutexTryLock(KMutex* m)
         m->owner = self;
         m->ownerIncarnation = self->incarnation;
         GuardRelease(m, flags);
+        LockWatchAcquire(m,LockWatchKind::Mutex);
         return true;
     }
 

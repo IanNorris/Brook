@@ -60,6 +60,7 @@
 #include "compositor.h"
 #include "usb_boot_keyboard.h"
 #include "usb_fido.h"
+#include "usb_consumer.h"
 #include "fido_hidraw.h"
 #include "keyboard.h"
 #include "device.h"
@@ -87,13 +88,14 @@ MODULE_IMPORT_SYMBOL(KernelWorkerStart);
 MODULE_IMPORT_SYMBOL(AudioRegister);
 MODULE_IMPORT_SYMBOL(AudioClockNowNs);
 MODULE_IMPORT_SYMBOL(AudioOutputControlState);
+MODULE_IMPORT_SYMBOL(AudioTrySetHardwareOutputControl);
 MODULE_IMPORT_SYMBOL(SchedulerSleepMs);
 MODULE_IMPORT_SYMBOL(PlatformPowerAddQuiesce);
 MODULE_IMPORT_SYMBOL(PciQuiesceFunctionForReset);
 MODULE_IMPORT_SYMBOL(VmmAllocPages);
 MODULE_IMPORT_SYMBOL(VmmVirtToPhys);
 MODULE_IMPORT_SYMBOL(VmmMapPage);
-MODULE_IMPORT_SYMBOL(PmmAllocPagesAccounted);
+MODULE_IMPORT_SYMBOL(PmmAllocPagesBelow);
 MODULE_IMPORT_SYMBOL(IoApicRegisterHandler);
 MODULE_IMPORT_SYMBOL(IoApicUnregisterHandler);
 MODULE_IMPORT_SYMBOL(ApicGetId);
@@ -581,35 +583,20 @@ static void FreeDmaBuffer(uint64_t phys, uint32_t pages)
     }
     for(uint32_t i=0;i<pages;++i)PmmFreePage(PhysicalAddress(phys+uint64_t(i)*4096));
 }
-static void* AllocDmaBufferDirect(uint32_t pages, uint64_t& outPhys, PmmOwner owner);
+static void* AllocDmaBufferDirect(uint32_t pages,uint64_t& outPhys,PmmOwner owner,bool dma32=false);
 static void* AllocDmaBuffer(uint32_t pages, uint64_t& outPhys, PmmOwner owner = PmmOwner::XhciDma)
 {
     if(void* ptr=AllocDmaBufferDirect(pages,outPhys,owner))return ptr;
     if(!g_dmaReserve || !pages || pages>16384)return nullptr;
     return AllocDmaReserve(pages,outPhys);
 }
-static void* AllocDmaBufferDirect(uint32_t pages, uint64_t& outPhys, PmmOwner owner)
+static void* AllocDmaBufferDirect(uint32_t pages,uint64_t& outPhys,PmmOwner owner,bool dma32)
 {
     if(!pages || pages>16384) return nullptr;
-    // Multi-page requests scan from physical zero; a single page uses the
-    // next-fit hint and may land high, so ask for two and return the spare.
     const uint64_t bytes=uint64_t(pages)*4096;
-    const uint64_t limit=g_dma32?(4ull<<30):(16ull<<30);
-    // A single page uses the next-fit hint and can land above the DMA limit
-    // once a large RAM image (the live-stick store) has been allocated; a
-    // two-page request scans from physical zero, so retry low once.
-    PhysicalAddress phys{};
-    for(uint32_t attempt=0;attempt<2;++attempt) {
-        const uint32_t request=(g_dma32 || attempt) && pages==1?2:pages;
-        phys=PmmAllocPagesAccounted(request,MemTag::Device,KernelPid,owner);
-        if(!phys){KPrintf("xhci: DMA allocation of %u page(s) failed (attempt %u)\n",request,attempt);return nullptr;}
-        if(request!=pages)PmmFreePage(phys+uint64_t(pages)*4096);
-        if(phys.raw()<limit && bytes<=limit-phys.raw())break;
-        KPrintf("xhci: DMA page(s) at %lx above the %lu GiB limit (attempt %u)\n",
-                static_cast<unsigned long>(phys.raw()),static_cast<unsigned long>(limit>>30),attempt);
-        for(uint32_t i=0;i<pages;++i)PmmFreePage(phys+uint64_t(i)*4096);
-        if(pages!=1 || attempt)return nullptr;
-    }
+    const uint64_t limit=(g_dma32 || dma32)?(4ull<<30):~uint64_t{0};
+    const auto phys=PmmAllocPagesBelow(pages,limit,MemTag::Device,KernelPid,owner);
+    if(!phys)return nullptr;
     outPhys=phys.raw();
     auto* ptr=reinterpret_cast<uint8_t*>(PhysToVirt(phys).raw());
     memset(ptr,0,bytes);
@@ -1073,7 +1060,7 @@ struct XhciUas {
 };
 static bool g_storageUas=false;
 static bool g_storageUasFixture=false;
-// One boot-protocol HID function (keyboard or mouse) with its own ring.
+// One HID endpoint with its own ring and held input state.
 struct XhciHidFn {
     uint8_t iface, ep, interval;
     uint16_t packet;            // wMaxPacketSize
@@ -1085,11 +1072,24 @@ struct XhciHidFn {
     uint8_t* report;
     uint64_t reportPhys;
     uint32_t length;            // bytes requested per report
-    uint8_t  previous[8];       // per-interface keys or buttons
+    uint8_t  previous[8];       // per-interface keyboard state
+    uint8_t buttons;
+    bool keyboard, pointer;
+    UsbConsumerLayout* layout;
+    UsbConsumerState controlKeys;
     bool     active;
     uint8_t  errorCc;
     uint8_t  pointerStages;
     UsbPointerEndpoint pointerEndpoint;
+};
+struct XhciHidInterface {
+    XhciHidInterface* next;
+    XhciHidFn extra;
+    UsbConsumerInterface desc;
+    uint16_t received;
+    uint8_t pageCount, idCount;
+    uint16_t pages[16];
+    uint8_t ids[16];
 };
 struct XhciDevice {
     XhciController* ctrl;
@@ -1100,11 +1100,13 @@ struct XhciDevice {
     uint16_t bcdUsb;
     uint8_t lastCc;             // last failing completion code (255 = timeout)
     bool gone;
+    bool slotDisabled;         // xHC acknowledged Disable Slot after detach
     const char* note;           // function setup problem for the status block
     uint8_t* scratch;           // one DMA page for descriptors and hub requests
     uint64_t scratchPhys;
     XhciHidFn kbd, mouse;
     XhciHidFn fidoIn, fidoOut;
+    XhciHidInterface* hidInterfaces; // retained with rawConfig for post-boot inventory
     uint32_t fidoIdentity;
     uint64_t fidoTxStarted;
     bool fidoTxPending;
@@ -1887,23 +1889,23 @@ static bool XhciConfigureInterruptEndpoint(XhciController& ctrl, XhciDevice& dev
 }
 
 // ---------------------------------------------------------------------------
-// Phase 6: Set HID boot protocol
+// Phase 6: Select HID protocol
 // ---------------------------------------------------------------------------
 
-static bool XhciSetBootProtocol(XhciController& ctrl, XhciDevice& dev, uint8_t iface)
+static bool XhciSetHidProtocol(XhciController& ctrl, XhciDevice& dev, uint8_t iface, bool report)
 {
     UsbSetupPacket setup = {};
     setup.bmRequestType = 0x21; // Host-to-Device, Class, Interface
     setup.bRequest = USB_REQ_SET_PROTOCOL;
-    setup.wValue = 0; // 0 = Boot Protocol
+    setup.wValue = report ? 1 : 0;
     setup.wIndex = iface;
     setup.wLength = 0;
 
     if (!XhciControlTransfer(ctrl, dev, setup, nullptr, 0, 0, 0)) {
-        SerialPuts("xhci: SET_PROTOCOL (boot) failed\n");
+        SerialPrintf("xhci: SET_PROTOCOL %s failed (interface %u)\n", report ? "report" : "boot", iface);
         return false;
     }
-    SerialPrintf("xhci: HID boot protocol set (interface %u)\n", iface);
+    SerialPrintf("xhci: HID %s protocol set (interface %u)\n", report ? "report" : "boot", iface);
     return true;
 }
 
@@ -1952,16 +1954,11 @@ static InputDeviceOps g_usbKbdOps = { "usb_kbd", nullptr };
 
 // Track previous report for key up/down detection
 
-// Key presses seen (any USB keyboard) and the latest scancodes, reported
-// from the hotplug worker so typing is visible on the console.
-static volatile uint32_t g_keyPresses = 0;
-static volatile uint8_t g_keyRecent[16];
+// One readiness event when the first USB key arrives.
+static uint32_t g_keyPresses;
 static void XhciPushKey(uint8_t scancode, bool pressed, uint8_t modifiers)
 {
-    if (pressed) {
-        const uint32_t n = __atomic_fetch_add(&g_keyPresses, 1, __ATOMIC_RELAXED);
-        g_keyRecent[n % 16] = scancode;
-    }
+    if (pressed) __atomic_add_fetch(&g_keyPresses, 1, __ATOMIC_RELAXED);
     InputEvent ev{};
     ev.type = pressed ? InputEventType::KeyPress : InputEventType::KeyRelease;
     ev.scanCode = scancode;
@@ -1979,8 +1976,9 @@ static UsbBootKeyboard g_bootKeyboard;
 static uint32_t g_activeUsbMice;
 static volatile uint32_t g_mouseReports;
 
-static UsbPointerIgnore XhciProcessMouseReport(const uint8_t* report, XhciHidFn& fn);
-static void XhciEndHid(XhciHidFn& fn, bool keyboard);
+static UsbPointerIgnore XhciApplyMouseReport(uint8_t buttons, int16_t dx, int16_t dy, int16_t wheel, int16_t pan,
+                                            XhciHidFn& fn);
+static void XhciEndHid(XhciHidFn& fn);
 static int XhciMatchTransferEvent(const XhciController& ctrl, const Trb& evt);
 static bool XhciUacEventHit(const XhciController& ctrl, const Trb& event);
 static void XhciUacEvent(const Trb& event);
@@ -2029,6 +2027,57 @@ static void XhciMarkPointer(XhciHidFn& fn, UsbPointerStage stage, uint8_t cc = 0
     BootTimingUsbPointerTransfer(fn.pointerEndpoint, stage, cc, residue, reason);
 }
 
+// All HID endpoints are matched and updated under the shared event lock.
+static bool XhciInputCompletion(XhciDevice& dev, XhciHidFn& fn, const Trb& event)
+{
+    if (!XhciHidRingHit(fn, event, event.control >> 24, dev.slotId)) return false;
+    const uint32_t cc = event.status >> 24, residue = event.status & 0xffffff;
+    if (fn.pointer) XhciMarkPointer(fn, UsbPointerStage::Complete, cc, residue);
+    if (!fn.active || dev.gone) {
+        if (fn.pointer) XhciMarkPointer(fn, UsbPointerStage::Ignored, cc, residue, UsbPointerIgnore::Inactive);
+        return true;
+    }
+    if (cc != TRB_CC_SUCCESS && cc != TRB_CC_SHORT_PACKET) {
+        if (fn.pointer) XhciMarkPointer(fn, UsbPointerStage::Ignored, cc, residue, UsbPointerIgnore::TransferError);
+        fn.errorCc = uint8_t(cc);
+        XhciEndHid(fn);
+        return true;
+    }
+
+    const uint32_t bytes = residue <= fn.length ? fn.length - residue : 0;
+    UsbHidDecoded decoded{};
+    if (fn.layout) {
+        UsbHidDecode(*fn.layout, fn.report, bytes, decoded);
+        fn.controlKeys.Update(decoded.owned, decoded.pressed,
+                              [](uint8_t sc, bool down) { XhciPushKey(sc, down, 0); });
+    } else if (fn.keyboard && bytes >= 3) {
+        decoded.keyboard = true;
+        memcpy(decoded.keys, fn.report, bytes);
+    } else if (fn.pointer && bytes >= 3) {
+        decoded.pointer = true;
+        decoded.buttonMask = 7;
+        decoded.buttons = fn.report[0] & 7;
+        decoded.dx = int8_t(fn.report[1]);
+        decoded.dy = int8_t(fn.report[2]);
+        decoded.wheel = bytes >= 4 ? int8_t(fn.report[3]) : 0;
+    }
+    if (decoded.keyboard) g_bootKeyboard.Update(decoded.keys, fn.previous, XhciPushKey, KbdLayout());
+    if (decoded.pointer) {
+        const uint8_t buttons = (fn.buttons & ~decoded.buttonMask) | decoded.buttons;
+        if (decoded.dx || decoded.dy || decoded.wheel || decoded.pan || buttons || buttons != fn.buttons)
+            XhciMarkPointer(fn, UsbPointerStage::Report, cc, residue);
+        const auto reason = XhciApplyMouseReport(buttons, decoded.dx, decoded.dy, decoded.wheel, decoded.pan, fn);
+        if (reason != UsbPointerIgnore::None)
+            XhciMarkPointer(fn, UsbPointerStage::Ignored, cc, residue, reason);
+        __atomic_fetch_add(&g_mouseReports, 1, __ATOMIC_RELAXED);
+    } else if (fn.pointer && !fn.layout) {
+        XhciMarkPointer(fn, UsbPointerStage::Ignored, cc, residue, UsbPointerIgnore::Length);
+    }
+    XhciQueueHidTd(*dev.ctrl, dev, fn);
+    if (fn.pointer) XhciMarkPointer(fn, UsbPointerStage::Rearm);
+    return true;
+}
+
 static void XhciDrainController(XhciController& ctrl,bool& wakeNetwork)
 {
     const auto saved=IrqSpinLockAcquire(&g_eventRingLock);
@@ -2053,50 +2102,14 @@ static void XhciDrainController(XhciController& ctrl,bool& wakeNetwork)
             const int index=XhciMatchTransferEvent(ctrl,event);
             if(index>=0) {
                 auto& dev=g_devices[index];
-                const uint32_t slot=event.control>>24;
-                const uint32_t cc=event.status>>24;
                 if(dev.network && !dev.gone && XhciEcmCompletion(dev,event)){handled=true;wakeNetwork=true;}
                 if (!handled) handled = XhciFidoCompletion(dev, event);
-                for(int which=0;which<2 && !handled;++which) {
-                    auto& fn=which?dev.mouse:dev.kbd;
-                    if(!XhciHidRingHit(fn,event,slot,dev.slotId))continue;
-                    handled=true;
-                    const uint32_t residue = event.status & 0xffffff;
-                    if (which) XhciMarkPointer(fn, UsbPointerStage::Complete, cc, residue);
-                    if(!fn.active || dev.gone) {
-                        if (which) XhciMarkPointer(fn, UsbPointerStage::Ignored, cc, residue,
-                                                    UsbPointerIgnore::Inactive);
-                        break;
-                    }
-                    if(cc!=TRB_CC_SUCCESS && cc!=TRB_CC_SHORT_PACKET) {
-                        if (which) XhciMarkPointer(fn, UsbPointerStage::Ignored, cc, residue,
-                                                    UsbPointerIgnore::TransferError);
-                        fn.errorCc=static_cast<uint8_t>(cc);
-                        XhciEndHid(fn,!which);
-                        wakeInput=true;
-                        break;
-                    }
-                    const uint32_t bytes=residue<=fn.length?fn.length-residue:0;
-                    if(!which && bytes>=3) {
-                        for(uint32_t i=bytes;i<8;++i)fn.report[i]=0;
-                        g_bootKeyboard.Update(fn.report,fn.previous,XhciPushKey,KbdLayout());
-                        wakeInput=true;
-                    } else if(which && bytes>=3) {
-                        if(bytes<4)fn.report[3]=0;
-                        const uint8_t buttons = fn.report[0] & 7;
-                        const bool motion = fn.report[1] || fn.report[2] || fn.report[3];
-                        const bool changed = buttons != fn.previous[0];
-                        if (motion || buttons || changed)
-                            XhciMarkPointer(fn, UsbPointerStage::Report, cc, residue);
-                        const auto reason = XhciProcessMouseReport(fn.report,fn);
-                        if (reason != UsbPointerIgnore::None)
-                            XhciMarkPointer(fn, UsbPointerStage::Ignored, cc, residue, reason);
-                        __atomic_fetch_add(&g_mouseReports,1,__ATOMIC_RELAXED);
-                        wakeInput=true;
-                    } else if (which) XhciMarkPointer(fn, UsbPointerStage::Ignored, cc, residue,
-                                                      UsbPointerIgnore::Length);
-                    XhciQueueHidTd(ctrl,dev,fn);
-                    if (which) XhciMarkPointer(fn, UsbPointerStage::Rearm);
+                if (!handled) {
+                    handled = XhciInputCompletion(dev, dev.kbd, event) ||
+                              XhciInputCompletion(dev, dev.mouse, event);
+                    for (auto* h = dev.hidInterfaces; h && !handled; h = h->next)
+                        handled = XhciInputCompletion(dev, h->extra, event);
+                    wakeInput |= handled;
                 }
                 // Completions for a disconnected device have no waiter.
                 const auto discard=__atomic_load_n(&dev.mscDiscardDcis,__ATOMIC_ACQUIRE);
@@ -2156,27 +2169,24 @@ static InputDevice g_usbMouseDev;
 static InputDeviceOps g_usbMouseOps = { "usb_mouse", nullptr };
 
 static uint8_t g_usbButtons;
-static uint8_t g_usbButtonHolders[3];
+static uint8_t g_usbButtonHolders[MOUSE_BTN_COUNT];
 
-static UsbPointerIgnore XhciProcessMouseReport(const uint8_t* report, XhciHidFn& fn)
+static UsbPointerIgnore XhciApplyMouseReport(uint8_t buttons, int16_t dx, int16_t dy, int16_t wheel, int16_t pan,
+                                            XhciHidFn& fn)
 {
-    const uint8_t buttons = report[0] & 0x07;
     const uint8_t previous = g_usbButtons;
-    const bool changed = buttons != fn.previous[0];
-    for (unsigned bit = 0; bit < 3; ++bit) {
+    const bool changed = buttons != fn.buttons;
+    for (unsigned bit = 0; bit < MOUSE_BTN_COUNT; ++bit) {
         const uint8_t mask = 1u << bit;
-        if (!((buttons ^ fn.previous[0]) & mask)) continue;
+        if (!((buttons ^ fn.buttons) & mask)) continue;
         if (buttons & mask) ++g_usbButtonHolders[bit];
         else --g_usbButtonHolders[bit];
         if (g_usbButtonHolders[bit]) g_usbButtons |= mask;
         else g_usbButtons &= ~mask;
     }
-    fn.previous[0] = buttons;
+    fn.buttons = buttons;
     MouseSetUsbButtons(g_usbButtons);
 
-    const int8_t dx = static_cast<int8_t>(report[1]);
-    const int8_t dy = static_cast<int8_t>(report[2]);
-    const int8_t wheel = static_cast<int8_t>(report[3]);
     bool dropped = false;
     if (dx || dy) {
         MouseMoveRelative(dx, dy);
@@ -2187,15 +2197,17 @@ static UsbPointerIgnore XhciProcessMouseReport(const uint8_t* report, XhciHidFn&
         ev.deltaY = dy;
         dropped |= !InputDevicePush(&g_usbMouseDev, ev);
     }
-    if (wheel) {
+    if (wheel || pan) {
         InputEvent ev{};
         ev.type = InputEventType::MouseScroll;
         ev.scanCode = static_cast<uint8_t>(wheel);
+        ev.ascii = static_cast<int8_t>(pan);
         ev.modifiers = g_usbButtons;
+        ev.deltaX = int32_t(pan) * 120;
         ev.deltaY = int32_t(wheel) * 120;
         dropped |= !InputDevicePush(&g_usbMouseDev, ev);
     }
-    for (unsigned bit = 0; bit < 3; ++bit) {
+    for (unsigned bit = 0; bit < MOUSE_BTN_COUNT; ++bit) {
         const uint8_t mask = 1u << bit;
         if (!((previous ^ g_usbButtons) & mask)) continue;
         InputEvent ev{};
@@ -2205,18 +2217,19 @@ static UsbPointerIgnore XhciProcessMouseReport(const uint8_t* report, XhciHidFn&
         dropped |= !InputDevicePush(&g_usbMouseDev, ev);
     }
     if (dropped) return UsbPointerIgnore::RingFull;
-    if (dx || dy || wheel || previous != g_usbButtons) return UsbPointerIgnore::None;
+    if (dx || dy || wheel || pan || previous != g_usbButtons) return UsbPointerIgnore::None;
     return changed ? UsbPointerIgnore::SharedButton : UsbPointerIgnore::Idle;
 }
 
-static void XhciEndHid(XhciHidFn& fn, bool keyboard)
+static void XhciEndHid(XhciHidFn& fn)
 {
     if (!fn.active) return;
     fn.active = false;
     const uint8_t empty[8]{};
-    if (keyboard) g_bootKeyboard.Update(empty,fn.previous,XhciPushKey,KbdLayout());
-    else {
-        XhciProcessMouseReport(empty,fn);
+    fn.controlKeys.ReleaseAll([](uint8_t sc, bool down) { XhciPushKey(sc, down, 0); });
+    if (fn.keyboard) g_bootKeyboard.Update(empty, fn.previous, XhciPushKey, KbdLayout());
+    if (fn.pointer) {
+        XhciApplyMouseReport(0, 0, 0, 0, 0, fn);
         MouseSetUsbAvailable(--g_activeUsbMice != 0);
     }
 }
@@ -3498,7 +3511,7 @@ static int UsbMscReadDma(UsbMscState& state,XhciDevice& device,UsbDmaRead& reque
     MscIoGuard guard;
     UsbMscByteTransport io{&state};
     const uint32_t block=io.blockSize();
-    const uint64_t limit=g_dma32?(4ull<<30):(16ull<<30);
+    const uint64_t limit=device.ctrl->dma32?(4ull<<30):~uint64_t{0};
     if(!state.windows.CanReadDma(request,block,io.bounceBytes(),limit))return -95;
     if(!io.usable() || __atomic_load_n(&state.systemFailed,__ATOMIC_ACQUIRE))return -95;
     if(io.transfer(request.offset/block,request.bytes/block,true,request.physical))return request.bytes;
@@ -3871,16 +3884,17 @@ static void XhciReleaseDeviceDma(XhciDevice& dev)
 {
     const uint32_t ctxSize = CtxEntrySize(*dev.ctrl);
     const uint32_t inputPages = (ctxSize * 33 + 4095) / 4096, outputPages = (ctxSize * 32 + 4095) / 4096;
-    XhciHidFn* fns[] = {&dev.kbd, &dev.mouse, &dev.fidoIn, &dev.fidoOut};
-    constexpr unsigned endpointCount = sizeof(fns) / sizeof(fns[0]);
-    const auto saved = IrqSpinLockAcquire(&g_eventRingLock);
-    uint64_t hidRing[endpointCount] = {}, hidReport[endpointCount] = {};
-    for (unsigned i = 0; i < endpointCount; ++i) {
-        hidRing[i] = fns[i]->ringPhys; hidReport[i] = fns[i]->reportPhys;
-        fns[i]->ring = nullptr; fns[i]->ringPhys = 0; fns[i]->report = nullptr; fns[i]->reportPhys = 0;
-    }
-    IrqSpinLockRelease(&g_eventRingLock, saved);
-    for (unsigned i = 0; i < endpointCount; ++i) { FreeDmaBuffer(hidRing[i], 1); FreeDmaBuffer(hidReport[i], 1); }
+    auto releaseEndpoint = [](XhciHidFn& fn) {
+        const auto saved = IrqSpinLockAcquire(&g_eventRingLock);
+        const uint64_t ring = fn.ringPhys, report = fn.reportPhys;
+        fn.ring = nullptr; fn.ringPhys = 0; fn.report = nullptr; fn.reportPhys = 0;
+        IrqSpinLockRelease(&g_eventRingLock, saved);
+        FreeDmaBuffer(ring, 1);
+        FreeDmaBuffer(report, 1);
+    };
+    XhciHidFn* endpoints[] = {&dev.kbd, &dev.mouse, &dev.fidoIn, &dev.fidoOut};
+    for (auto* fn : endpoints) releaseEndpoint(*fn);
+    for (auto* h = dev.hidInterfaces; h; h = h->next) releaseEndpoint(h->extra);
     FreeDmaBuffer(dev.ep0RingPhys, 1); dev.ep0Ring = nullptr; dev.ep0RingPhys = 0;
     FreeDmaBuffer(dev.inputCtxPhys, inputPages); dev.inputCtx = nullptr; dev.inputCtxPhys = 0;
     FreeDmaBuffer(dev.outputCtxPhys, outputPages); dev.outputCtx = nullptr; dev.outputCtxPhys = 0;
@@ -3906,12 +3920,24 @@ static void XhciDeviceGone(uint32_t index)
     }
     const auto saved = IrqSpinLockAcquire(&g_eventRingLock);
     __atomic_store_n(&dev.gone,true,__ATOMIC_RELEASE);
-    const bool hadHid = dev.kbd.active || dev.mouse.active;
-    XhciEndHid(dev.kbd,true);
-    XhciEndHid(dev.mouse,false);
+    bool hadHid = dev.kbd.active || dev.mouse.active;
+    XhciEndHid(dev.kbd);
+    XhciEndHid(dev.mouse);
     dev.fidoIn.active = false;
+    for (auto* h = dev.hidInterfaces; h; h = h->next) {
+        hadHid |= h->extra.active;
+        XhciEndHid(h->extra);
+    }
     if (dev.network) dev.network->failed = true;
     IrqSpinLockRelease(&g_eventRingLock, saved);
+    auto releaseLayout = [](XhciHidFn& fn) {
+        // Inactive endpoints never read the layout after releasing the event lock.
+        if (fn.layout) kfree(fn.layout);
+        fn.layout = nullptr;
+    };
+    releaseLayout(dev.kbd);
+    releaseLayout(dev.mouse);
+    for (auto* h = dev.hidInterfaces; h; h = h->next) releaseLayout(h->extra);
     if (dev.fidoIdentity) HidrawDetach(dev.fidoIdentity);
     if (hadHid) {
         CompositorWake();
@@ -3920,7 +3946,10 @@ static void XhciDeviceGone(uint32_t index)
     char path[24]; XhciPathText(dev, path, sizeof(path));
     KPrintf("xhci: c%u p%s %s %04x:%04x disconnected (slot %u)\n", dev.ctrl->index, path,
             XhciDeviceKind(dev), dev.vendorId, dev.productId, dev.slotId);
-    if (XhciDisableSlot(*dev.ctrl, dev.slotId) && XhciDeviceDmaReleasable(index)) XhciReleaseDeviceDma(dev);
+    if (XhciDisableSlot(*dev.ctrl, dev.slotId)) {
+        __atomic_store_n(&dev.slotDisabled, true, __ATOMIC_RELEASE);
+        if (XhciDeviceDmaReleasable(index)) XhciReleaseDeviceDma(dev);
+    }
 }
 
 // ---- HID ------------------------------------------------------------------
@@ -3928,6 +3957,20 @@ static void XhciDeviceGone(uint32_t index)
 static void XhciKeyboardPoll(InputDevice* /*dev*/);
 static void XhciMousePoll(InputDevice* /*dev*/);
 static bool g_kbdRegistered = false, g_mouseRegistered = false;
+
+// The boot keyboards and Consumer Control interfaces share one input device.
+static bool XhciRegisterKeyboardInput()
+{
+    if (g_kbdRegistered) return true;
+    g_usbKbdOps.poll = XhciKeyboardPoll;
+    g_usbKbdDev.ops = &g_usbKbdOps;
+    g_usbKbdDev.head = 0;
+    g_usbKbdDev.tail = 0;
+    if (!InputRegister(&g_usbKbdDev)) return false;
+    g_kbdRegistered = true;
+    SerialPuts("xhci: USB keyboard registered as input device\n");
+    return true;
+}
 
 static void XhciQueueHidTd(XhciController& ctrl, XhciDevice& dev, XhciHidFn& fn)
 {
@@ -3947,16 +3990,50 @@ static void XhciQueueHidTd(XhciController& ctrl, XhciDevice& dev, XhciHidFn& fn)
     XhciRingDoorbell(ctrl, dev.slotId, fn.dci);
 }
 
-static bool XhciStartHid(XhciController& ctrl, XhciDevice& dev, XhciHidFn& fn, bool keyboard)
+static bool XhciStartHid(XhciController& ctrl, XhciDevice& dev, XhciHidFn& fn,
+                         bool boot, bool keyboard, bool pointer)
 {
-    const bool bootProtocol = XhciSetBootProtocol(ctrl, dev, fn.iface); // A stall is recovered.
-    if (!XhciConfigureInterrupt(ctrl, dev, fn.ep, fn.packet, fn.interval, fn.ring, fn.ringPhys,
-                            fn.enqueue, fn.cycle, fn.dci)) return false;
-    fn.report = static_cast<uint8_t*>(AllocDmaBuffer(1, fn.reportPhys));
-    if (!fn.report) return false;
+    fn.keyboard = keyboard;
+    fn.pointer = pointer;
+    if ((keyboard || (fn.layout && fn.layout->HasControl())) && !XhciRegisterKeyboardInput())
+        return false;
+    if (pointer && !g_mouseRegistered) {
+        g_usbMouseOps.poll = XhciMousePoll;
+        g_usbMouseDev.ops = &g_usbMouseOps;
+        g_usbMouseDev.head = g_usbMouseDev.tail = 0;
+        if (!InputRegister(&g_usbMouseDev)) return false;
+        g_mouseRegistered = true;
+        SerialPuts("xhci: USB mouse registered as input device\n");
+    }
+    bool bootProtocol = false;
+    if (boot) {
+        // A stalled SetProtocol is normal on some boot-only test devices.
+        const bool selected = XhciSetHidProtocol(ctrl, dev, fn.iface, fn.layout != nullptr);
+        bootProtocol = !fn.layout && selected;
+    }
+    const uint32_t limit = fn.layout ? UsbConsumerReportLimit : 8u;
     const uint32_t packet = fn.packet & 0x7ffu;
-    fn.length = keyboard ? 8u : (packet < 8 ? packet : 8u);
-    if (!keyboard) {
+    fn.length = packet < limit ? packet : limit;
+    if (!fn.length) return false;
+    uint64_t reportPhys = 0;
+    auto* report = static_cast<uint8_t*>(AllocDmaBuffer(1, reportPhys));
+    if (!report) return false;
+    Trb* ring = nullptr;
+    uint64_t ringPhys = 0;
+    uint32_t enqueue = 0, dci = 0;
+    bool cycle = true;
+    const bool configured = XhciConfigureInterrupt(ctrl, dev, fn.ep, fn.packet, fn.interval,
+                                                   ring, ringPhys, enqueue, cycle, dci);
+    if (!configured) {
+        // An ambiguous command can still own its ring, but no TD references
+        // the report page or rings the doorbell.
+        const auto saved = IrqSpinLockAcquire(&g_eventRingLock);
+        fn.ring = ring; fn.ringPhys = ringPhys; fn.dci = dci;
+        IrqSpinLockRelease(&g_eventRingLock, saved);
+        FreeDmaBuffer(reportPhys, 1);
+        return false;
+    }
+    if (pointer) {
         auto& ep = fn.pointerEndpoint;
         XhciPathText(dev, ep.port, sizeof(ep.port));
         ep.vendor = dev.vendorId;
@@ -3974,29 +4051,15 @@ static bool XhciStartHid(XhciController& ctrl, XhciDevice& dev, XhciHidFn& fn, b
         ep.requestedBytes = fn.length;
         ep.bootProtocol = bootProtocol;
     }
-    if (keyboard && !g_kbdRegistered) {
-        g_usbKbdOps.poll = XhciKeyboardPoll;
-        g_usbKbdDev.ops = &g_usbKbdOps;
-        g_usbKbdDev.head = 0;
-        g_usbKbdDev.tail = 0;
-        if (!InputRegister(&g_usbKbdDev)) return false;
-        g_kbdRegistered = true;
-        SerialPuts("xhci: USB keyboard registered as input device\n");
-    }
-    if (!keyboard && !g_mouseRegistered) {
-        g_usbMouseOps.poll = XhciMousePoll;
-        g_usbMouseDev.ops = &g_usbMouseOps;
-        g_usbMouseDev.head = 0;
-        g_usbMouseDev.tail = 0;
-        if (!InputRegister(&g_usbMouseDev)) return false;
-        g_mouseRegistered = true;
-        SerialPuts("xhci: USB mouse registered as input device\n");
-    }
     const auto saved = IrqSpinLockAcquire(&g_eventRingLock);
+    fn.ring = ring; fn.ringPhys = ringPhys; fn.dci = dci;
+    fn.report = report; fn.reportPhys = reportPhys;
+    fn.enqueue = enqueue; fn.cycle = cycle;
     fn.active = true;
-    if (!keyboard && ++g_activeUsbMice == 1) MouseSetUsbAvailable(true);
+    const bool firstPointer = pointer && ++g_activeUsbMice == 1;
+    if (firstPointer) MouseSetUsbAvailable(true);
     XhciQueueHidTd(ctrl, dev, fn);
-    if (!keyboard) XhciMarkPointer(fn, UsbPointerStage::Queued);
+    if (pointer) XhciMarkPointer(fn, UsbPointerStage::Queued);
     IrqSpinLockRelease(&g_eventRingLock, saved);
     return true;
 }
@@ -4087,6 +4150,76 @@ static void XhciProbeFido(XhciController& ctrl, XhciDevice& dev, const char* pat
     }
 }
 
+// Inspect all HID interfaces for report-mode pointers and consumer controls.
+static void XhciProbeInputHid(XhciController& ctrl, XhciDevice& dev, const char* path)
+{
+    UsbConsumerInterface iface{};
+    unsigned first = 0;
+    uint32_t boundEndpoints = 0;
+    for (unsigned n = 0; n < 32 && UsbConsumerFindInterface(dev.rawConfig, dev.rawConfigLen, first, iface); ++n) {
+        first = unsigned(iface.number) + 1;
+        auto* h = static_cast<XhciHidInterface*>(kmalloc(sizeof(XhciHidInterface)));
+        if (!h) return;
+        *h = {};
+        h->desc = iface;
+
+        UsbSetupPacket setup{};
+        setup.bmRequestType = 0x81;
+        setup.bRequest = USB_REQ_GET_DESCRIPTOR;
+        setup.wValue = 0x2200;
+        setup.wIndex = iface.number;
+        setup.wLength = iface.descriptorBytes;
+        uint32_t received = 0;
+        UsbConsumerLayout layout{};
+        bool parsed = false, fido = false;
+        if (XhciControlTransfer(ctrl, dev, setup, dev.scratch, iface.descriptorBytes,
+                                dev.scratchPhys, 3, &received) && received == iface.descriptorBytes) {
+            h->received = uint16_t(received);
+            parsed = UsbConsumerParse(dev.scratch, received, layout);
+            fido = UsbFidoReportDescriptor(dev.scratch, received);
+            h->pageCount = layout.usagePageCount;
+            h->idCount = layout.reportCount;
+            memcpy(h->pages, layout.usagePages, sizeof(h->pages));
+            for (unsigned i = 0; i < h->idCount; ++i) h->ids[i] = layout.reports[i].id;
+        }
+        const auto saved = IrqSpinLockAcquire(&g_eventRingLock);
+        h->next = dev.hidInterfaces;
+        __atomic_store_n(&dev.hidInterfaces, h, __ATOMIC_RELEASE);
+        IrqSpinLockRelease(&g_eventRingLock, saved);
+
+        const bool keyboard = dev.isKeyboard && iface.number == dev.kbd.iface && iface.in == dev.kbd.ep;
+        const bool pointer = dev.isMouse && iface.number == dev.mouse.iface && iface.in == dev.mouse.ep;
+        const bool boot = iface.subclass == 1 && (iface.protocol == 1 || iface.protocol == 2);
+        if (fido || !parsed ||
+            (keyboard || pointer ? !layout.ParsedReportProtocol() : !(layout.HasControl() || layout.pointer)))
+            continue;
+        if ((!keyboard && dev.isKeyboard && dev.kbd.ep == iface.in) ||
+            (!pointer && dev.isMouse && dev.mouse.ep == iface.in) ||
+            (dev.fidoIn.ringPhys && dev.fidoIn.ep == iface.in)) continue;
+
+        const uint32_t endpointBit = 1u << (iface.in & 0x0f);
+        if (boundEndpoints & endpointBit) continue;
+        auto& fn = keyboard ? dev.kbd : pointer ? dev.mouse : h->extra;
+        fn.layout = static_cast<UsbConsumerLayout*>(kmalloc(sizeof(layout)));
+        if (!fn.layout) continue;
+        *fn.layout = layout;
+        boundEndpoints |= endpointBit;
+        if (keyboard || pointer) continue; // the normal boot endpoint setup will use report protocol
+        fn.iface = iface.number;
+        fn.ep = iface.in;
+        fn.packet = iface.packet;
+        fn.interval = iface.interval;
+        if (!XhciStartHid(ctrl, dev, fn, boot, layout.keyboard, layout.pointer)) {
+            kfree(fn.layout);
+            fn.layout = nullptr;
+            dev.note = "HID report setup failed";
+            continue;
+        }
+        KPrintf("xhci: c%u p%s %04x:%04x HID reports iface %u ep %02x fields %u\n",
+                ctrl.index, path, dev.vendorId, dev.productId, iface.number, iface.in, layout.fieldCount);
+    }
+}
+
 static void XhciFidoCheckTimeouts()
 {
     const auto saved = IrqSpinLockAcquire(&g_eventRingLock);
@@ -4159,15 +4292,16 @@ static int XhciEnumerate(XhciController& ctrl, int parent, uint8_t port, uint32_
     KPrintf("xhci: c%u p%s %s %04x:%04x %s (slot %u)\n", ctrl.index, path, UsbSpeedName(speed),
             dev.vendorId, dev.productId, XhciDeviceKind(dev), dev.slotId);
 
-    if (dev.isKeyboard && !XhciStartHid(ctrl, dev, dev.kbd, true)) dev.note = "keyboard setup failed";
+    XhciProbeFido(ctrl, dev, path);
+    XhciProbeInputHid(ctrl, dev, path);
+    if (dev.isKeyboard && !XhciStartHid(ctrl, dev, dev.kbd, true, true, dev.kbd.layout && dev.kbd.layout->pointer)) dev.note = "keyboard setup failed";
     if (dev.isMouse) {
         BootTimingUsbPointer(false, ctrl.index, path, dev.vendorId, dev.productId);
-        if (XhciStartHid(ctrl, dev, dev.mouse, false))
+        if (XhciStartHid(ctrl, dev, dev.mouse, true, dev.mouse.layout && dev.mouse.layout->keyboard, true))
             BootTimingUsbPointer(true, ctrl.index, path, dev.vendorId, dev.productId);
         else
             dev.note = "mouse setup failed";
     }
-    XhciProbeFido(ctrl, dev, path);
     if (dev.ecm.value && !XhciInitEcm(ctrl, dev)) dev.note = "ECM setup failed";
     if(dev.isMassStorage && !XhciInitMassStorage(ctrl,dev,index))dev.note="storage setup failed";
     if (dev.isHub && XhciHubSetup(ctrl, index)) XhciHubScan(ctrl, index, true);
@@ -4649,20 +4783,10 @@ static void XhciHotplugThread(void*)
         XhciUacHotplugTick();
         XhciPollDrainEvents();
         XhciFidoCheckTimeouts();
-        // Echo the first keyboard input on the console (bounded).
-        static uint32_t reported = 0;
-        const uint32_t keys = __atomic_load_n(&g_keyPresses, __ATOMIC_RELAXED);
-        if (keys != reported && reported < 64) {
-            char text[80]; XhciText t{text, sizeof(text), 0};
-            uint32_t first = keys >= 8 ? keys - 8 : 0;
-            if (reported > first) first = reported;
-            for (uint32_t k = first; k < keys; ++k) {
-                t.s(" 0x"); t.x(g_keyRecent[k % 16], 2);
-            }
-            text[t.len] = 0;
-            KPrintf("xhci: USB keyboard input: %u key presses (scancodes%s)%s\n", keys, text,
-                    keys >= 64 ? "; further key logging suppressed" : "");
-            reported = keys;
+        static bool keyboardReported;
+        if (!keyboardReported && __atomic_load_n(&g_keyPresses, __ATOMIC_ACQUIRE)) {
+            keyboardReported = true;
+            KPrintf("xhci: USB keyboard input ready\n");
         }
         static uint32_t mouseReported = 0;
         const uint32_t moves = __atomic_load_n(&g_mouseReports, __ATOMIC_RELAXED);
@@ -4698,6 +4822,8 @@ static int XhciMatchTransferEvent(const XhciController& ctrl, const Trb& evt)
             in(dev.ep0RingPhys) || in(dev.kbd.ringPhys) || in(dev.mouse.ringPhys) ||
             in(dev.fidoIn.ringPhys) || in(dev.fidoOut.ringPhys))
             return static_cast<int>(i);
+        for (auto* h = dev.hidInterfaces; h; h = h->next)
+            if (in(h->extra.ringPhys)) return static_cast<int>(i);
     }
     return -1; // unknown device
 }
@@ -5088,6 +5214,63 @@ static uint32_t XhciUsbCommand(const char* args, char* out, uint32_t cap)
         t.nl();
         return t.len;
     }
+    if (XhciArgIs(p, "interfaces")) {
+        uint32_t first = 0;
+        if (!XhciArgHex(p, index) || index >= count) { t.s("bad device index"); return t.len; }
+        if (*p) (void)XhciArgHex(p, first);
+        const auto& dev = g_devices[index];
+        t.s("usb index="); t.x(index, 2); t.s(" vid:pid="); t.x(dev.vendorId, 4);
+        t.c(':'); t.x(dev.productId, 4); t.s(" gone="); t.u(dev.gone); t.nl();
+        uint32_t ordinal = 0;
+        bool show = false;
+        for (uint32_t offset = 0; dev.rawConfig && offset + 2 <= dev.rawConfigLen;) {
+            const uint8_t* d = dev.rawConfig + offset;
+            const uint32_t bytes = d[0];
+            if (bytes < 2 || bytes > dev.rawConfigLen - offset) break;
+            offset += bytes;
+            if (d[1] == 4 && bytes >= 9) {
+                const uint32_t row = ordinal++;
+                if (row >= first && row - first >= 8) {
+                    t.s("next="); t.x(row, 2); t.nl(); break;
+                }
+                show = row >= first;
+                if (!show) continue;
+                t.s("if="); t.u(d[2]); t.s(" alt="); t.u(d[3]); t.s(" class=");
+                t.x(d[5], 2); t.c('/'); t.x(d[6], 2); t.c('/'); t.x(d[7], 2);
+                t.s(" endpoints="); t.u(d[4]); t.nl();
+                if (d[5] != 3 || d[3]) continue;
+                for (auto* h = __atomic_load_n(&dev.hidInterfaces, __ATOMIC_ACQUIRE); h; h = h->next) {
+                    if (h->desc.number != d[2]) continue;
+                    t.s("  hid report_bytes="); t.u(h->desc.descriptorBytes);
+                    t.s(" received="); t.u(h->received); t.s(" usages=");
+                    for (unsigned i = 0; i < h->pageCount; ++i) {
+                        if (i) t.c(',');
+                        t.x(h->pages[i], 4);
+                    }
+                    t.s(" input_report_ids=");
+                    for (unsigned i = 0; i < h->idCount; ++i) {
+                        if (i) t.c(',');
+                        t.x(h->ids[i], 2);
+                    }
+                    t.nl();
+                    break;
+                }
+            } else if (show && d[1] == 0x21 && bytes >= 6) {
+                const unsigned entries = d[5];
+                if (entries > (bytes - 6) / 3) continue;
+                for (unsigned i = 0; i < entries; ++i) {
+                    const auto* entry = d + 6 + 3 * i;
+                    if (entry[0] != 0x22) continue;
+                    t.s("  hid declared_report_bytes="); t.u(entry[1] | uint16_t(entry[2]) << 8); t.nl();
+                }
+            } else if (show && d[1] == 5 && bytes >= 7) {
+                t.s("  ep="); t.x(d[2], 2); t.s(" attributes="); t.x(d[3], 2);
+                t.s(" wMaxPacket="); t.x(d[4] | uint16_t(d[5]) << 8, 4);
+                t.s(" interval="); t.u(d[6]); t.nl();
+            }
+        }
+        return t.len;
+    }
     if (XhciArgIs(p, "get")) {
         uint32_t f[5];
         if (!XhciArgHex(p, index) || index >= count) { t.s("bad device index"); return t.len; }
@@ -5097,7 +5280,9 @@ static uint32_t XhciUsbCommand(const char* args, char* out, uint32_t cap)
             t.s("refused: device-to-host requests of 1..512 bytes only"); return t.len;
         }
         if (dev.gone || !dev.ctrl || !dev.scratch || dev.isHub || dev.isKeyboard || dev.isMouse ||
-            dev.isMassStorage || dev.ecm.value) { t.s("refused: device gone or owned by a driver"); return t.len; }
+            dev.isMassStorage || dev.ecm.value || dev.hidInterfaces || XhciUacOwnsDevice(index) ||
+            (dev.vendorId == 0x2708 && dev.productId == 0x0006)) {
+            t.s("refused: device gone or owned by a driver"); return t.len; }
         UsbSetupPacket setup{};
         setup.bmRequestType = uint8_t(f[0]); setup.bRequest = uint8_t(f[1]);
         setup.wValue = uint16_t(f[2]); setup.wIndex = uint16_t(f[3]); setup.wLength = uint16_t(f[4]);
@@ -5111,7 +5296,7 @@ static uint32_t XhciUsbCommand(const char* args, char* out, uint32_t cap)
         t.nl();
         return t.len;
     }
-    t.s("usage: bridge hardware usb [list|desc <i> [off]|get <i> <bmRT> <bReq> <wValue> <wIndex> <wLength>]");
+    t.s("usage: bridge hardware usb [list|interfaces <i> [first]|desc <i> [off]|get <i> <bmRT> <bReq> <wValue> <wIndex> <wLength>]");
     return t.len;
 }
 
@@ -5126,6 +5311,15 @@ struct XhciUacStream {
     XhciController* ctrl = nullptr;
     uint32_t device = 0, slotId = 0, dataDci = 0, fbDci = 0, frameBytes = 0;
     Uac2Playback desc{};
+    XhciHidFn notice{};
+    uint32_t noticePending = 0, notices = 0, rejectedNotices = 0, noticeData = 0, noticeIndex = 0;
+    uint32_t volumeChannels = 0, muteChannels = 0;
+    Uac2VolumeReadback volumeReadback[3]{};
+    bool volumeUnsafe = false;
+    uint16_t volumeStep[3]{};
+    int16_t deviceVolumeMax = 0;
+    int16_t lastKnobQ8 = 0;
+    uint32_t knobChanges = 0;
     Trb* dataRing = nullptr; uint64_t dataRingPhys = 0; uint32_t dataEnq = 0; bool dataCycle = true;
     Trb* fbRing = nullptr; uint64_t fbRingPhys = 0; uint32_t fbEnq = 0; bool fbCycle = true;
     uint8_t* dataBuf = nullptr; uint64_t dataBufPhys = 0;
@@ -5145,11 +5339,12 @@ struct XhciUacStream {
     Uac2Tone tone{};
     int16_t volumeMin = 0, volumeMax = 0;
     bool volumeControl = false;
-    uint32_t volumeSkip = 0;            // channels whose SET_CUR stalls (best-effort)
+    bool endpointsUncertain = false;
+
     // Feature-unit level: owned by the stream thread once it runs.
     volatile bool fuOverride = false;   // explicit command level (tone, mixer-tone)
     volatile int16_t fuOverrideQ8 = 0;
-    volatile int16_t unmutedQ8 = -20 * 256; // mixer mode, after an explicit user unmute
+    volatile int16_t unmutedQ8 = Uac2MixerLimitQ8; // mixer mode, after an explicit user unmute
     volatile int16_t fuCurrentQ8 = 0;
     volatile bool fuKnown = false;
     // Mixer mode: the kernel mixer (44.1 kHz stereo S16) feeds channels 1-2.
@@ -5165,18 +5360,27 @@ struct XhciUacStream {
     uint32_t rate = 0, rateReadback = 0;
 };
 static XhciUacStream g_uac;
-static bool XhciUacOwnsDevice(uint32_t index) { return g_uac.device == index && (g_uac.active || g_uac.running); }
+static KMutex g_uacCommandLock;
+static uint32_t g_uacStarting; // device index plus one
+static bool XhciUacOwnsDevice(uint32_t index)
+{
+    return __atomic_load_n(&g_uacStarting, __ATOMIC_ACQUIRE) == index + 1 ||
+           (g_uac.device == index && (g_uac.active || g_uac.running));
+}
 static constexpr uint32_t UAC_MIX_FRAMES = 8192, UAC_MIX_PRIME = 441; // 186 ms ring, 10 ms prime
 static int16_t g_uacMix[UAC_MIX_FRAMES * 2];
 static bool g_uacAudioRegistered = false;
 static bool XhciUacSetVolume(XhciDevice& dev, int16_t q8);
+static bool XhciUacGetVolume(XhciDevice& dev, unsigned channel, int16_t& q8);
+static int XhciUacReadMute(XhciDevice& dev, uint32_t channels);
 static constexpr uint32_t UAC_DATA_SLOT = 128, UAC_DATA_LEAD = 224, UAC_FB_LEAD = 16, UAC_IOC_EVERY = 8;
 
 static bool XhciUacEventHit(const XhciController& ctrl, const Trb& event)
 {
     if (!__atomic_load_n(&g_uac.active, __ATOMIC_ACQUIRE) || &ctrl != g_uac.ctrl) return false;
     const uint32_t slot = event.control >> 24, dci = (event.control >> 16) & 31;
-    return slot == g_uac.slotId && (dci == g_uac.dataDci || dci == g_uac.fbDci);
+    return slot == g_uac.slotId && (dci == g_uac.dataDci || dci == g_uac.fbDci ||
+                                   XhciHidRingHit(g_uac.notice, event, slot, g_uac.slotId));
 }
 
 static uint64_t XhciUacSeqFor(const Trb* ring, uint64_t ringPhys, const uint64_t* seq, uint64_t param, bool& ok)
@@ -5191,6 +5395,28 @@ static void XhciUacEvent(const Trb& event)
 {
     auto& s = g_uac;
     const uint32_t cc = event.status >> 24, dci = (event.control >> 16) & 31;
+    if (dci == s.notice.dci) {
+        if (!s.notice.active || s.stopRequested || g_devices[s.device].gone) return;
+        const uint32_t remaining = event.status & 0xffffff;
+        if (cc != TRB_CC_SUCCESS && cc != TRB_CC_SHORT_PACKET) {
+            s.notice.errorCc = uint8_t(cc);
+            s.notice.active = false;
+            return;
+        }
+        const uint32_t bytes = remaining <= s.notice.length ? s.notice.length - remaining : 0;
+        const auto* data = s.notice.report;
+        ++s.notices;
+        if (bytes == Uac2InterruptBytes) {
+            s.noticeData = uint32_t(data[0]) | uint32_t(data[1]) << 8 |
+                           uint32_t(data[2]) << 16 | uint32_t(data[3]) << 24;
+            s.noticeIndex = uint32_t(data[4]) | uint32_t(data[5]) << 8;
+        }
+        const uint32_t channels = Uac2FeatureNotice(s.desc, data, bytes, s.volumeChannels, s.muteChannels);
+        if (channels) __atomic_fetch_or(&s.noticePending, channels, __ATOMIC_RELEASE);
+        else ++s.rejectedNotices;
+        XhciQueueHidTd(*s.ctrl, g_devices[s.device], s.notice);
+        return;
+    }
     bool ok = false;
     if (dci == s.dataDci) {
         __atomic_fetch_add(&s.dataEvents, 1, __ATOMIC_RELAXED);
@@ -5239,6 +5465,8 @@ static void XhciUacQueueData()
     Trb& trb = XhciUacSlot(s.dataRing, s.dataEnq, s.dataCycle, index);
     const uint32_t frames = s.pacer.Next();
     uint8_t* out = s.dataBuf + index * UAC_DATA_SLOT;
+    const bool unsafe = __atomic_load_n(&s.volumeUnsafe, __ATOMIC_ACQUIRE);
+    const bool mixerAuthorized = !s.volumeControl || (AudioOutputControlState() & AudioUserUnmuteBit);
     if (s.flushRequested) { s.mixRead = s.mixWrite; s.primed = false; s.flushRequested = false; }
     for (uint32_t f = 0; f < frames; ++f) {
         int32_t left = 0, right = 0;
@@ -5249,12 +5477,13 @@ static void XhciUacQueueData()
             if (!s.primed && level >= UAC_MIX_PRIME) s.primed = true;
             if (s.primed && level) {
                 const uint32_t at = (s.mixRead % UAC_MIX_FRAMES) * 2;
-                left = g_uacMix[at]; right = g_uacMix[at + 1];
+                if (mixerAuthorized) { left = g_uacMix[at]; right = g_uacMix[at + 1]; }
                 __atomic_store_n(&s.mixRead, s.mixRead + 1, __ATOMIC_RELEASE);
                 ++s.mixFramesOut;
             } else if (s.primed) { s.primed = false; ++s.mixUnderflows; }
         }
         if (s.tone.Active()) { const int16_t v = s.tone.NextSample(); left += v; right += v; }
+        if (unsafe) left = right = 0;
         if (left > 32767) left = 32767; else if (left < -32768) left = -32768;
         if (right > 32767) right = 32767; else if (right < -32768) right = -32768;
         for (uint32_t c = 0; c < s.desc.channels; ++c) {
@@ -5290,7 +5519,6 @@ static void XhciUacThread(void*)
 {
     auto& s = g_uac;
     uint32_t seenFb = 0;
-    s.running = true;
     while (!s.stopRequested && !g_devices[s.device].gone) {
         if (s.resync) {
             s.resync = false; ++s.resyncs;
@@ -5320,28 +5548,89 @@ static void XhciUacThread(void*)
     s.running = false;
 }
 
-// Feature-unit level, on its own worker so a slow or failing control
-// endpoint can never stall the isochronous refill: explicit override, else
-// (mixer mode) the user's explicit unmute of an unmuted mixer, else minimum.
+// Keep feature-unit I/O off the isochronous refill worker. A knob change
+// supersedes the local target until Brook changes the mixer again.
 // Failures back off from 200 ms to 5 s.
 static volatile bool g_uacControlRunning = false;
 static void XhciUacControlThread(void*)
 {
     auto& s = g_uac;
     uint64_t retryAt = 0; uint32_t backoff = 200;
+    uint32_t observedControl = AudioOutputControlState();
+    int16_t previousBaseline = 0;
+    Uac2VolumeWritePlan write;
+    bool first = true;
+    uint32_t overCapChannels = 0;
+    int lastMute = -1;
+    const auto baselineFor = [&](uint32_t control, bool override) -> int16_t {
+        if (override) return s.fuOverrideQ8;
+        const bool unmuted = (control & AudioUserUnmuteBit) && !(control & BROOK_AUDIO_MUTED);
+        return s.mixerMode && unmuted && brook_audio_volume(control) ? s.unmutedQ8 : s.volumeMin;
+    };
     while (s.active && !s.stopRequested && !g_devices[s.device].gone) {
+        auto& dev = g_devices[s.device];
+        const uint32_t controlBeforeRead = AudioOutputControlState();
+        bool external = false;
+        int16_t latest = s.volumeMin;
+        const uint32_t pending = __atomic_exchange_n(&s.noticePending, 0u, __ATOMIC_ACQ_REL);
+        const int mute = pending >> Uac2MuteNoticeShift ? XhciUacReadMute(dev, s.muteChannels) : -1;
+        const bool muteChanged = mute >= 0 && mute != lastMute;
+        if (mute >= 0) lastMute = mute;
+        if (s.volumeControl && pending) {
+            for (unsigned channel = 0; channel <= 2; ++channel) {
+                const uint8_t bit = 1u << channel;
+                if (!(pending & bit)) continue;
+                int16_t q8 = 0;
+                if (!XhciUacGetVolume(dev, channel, q8)) continue;
+                if (q8 > s.volumeMax) overCapChannels |= bit;
+                else overCapChannels &= ~uint32_t(bit);
+                if (!s.volumeReadback[channel].Changed(q8, s.volumeMax, s.volumeStep[channel], ApicTickCount())) continue;
+                external = true;
+                if (q8 > latest) latest = q8;
+            }
+        }
         const uint32_t control = AudioOutputControlState();
-        const bool userUnmuted = (control & AudioUserUnmuteBit) && !(control & BROOK_AUDIO_MUTED);
-        const int16_t want = s.fuOverride ? s.fuOverrideQ8 : (s.mixerMode && userUnmuted) ? s.unmutedQ8 : s.volumeMin;
+        const bool override = s.fuOverride;
+        const int16_t baseline = baselineFor(control, override);
+        const bool local = first || control != observedControl || baseline != previousBaseline;
+        first = false;
+        observedControl = control;
+        previousBaseline = baseline;
         const uint64_t now = ApicTickCount();
-        if (s.volumeControl && (!s.fuKnown || want != s.fuCurrentQ8) && now >= retryAt) {
-            auto& dev = g_devices[s.device];
-            const bool ok = XhciUacSetVolume(dev, want);
-            s.fuCurrentQ8 = want; s.fuKnown = ok;
-            KPrintf("uac: EVO4 volume %d/256 dB at tick %u (%s%s)\n", int(want), unsigned(now),
-                    s.fuOverride ? "command" : want != s.volumeMin ? "user unmute" : "minimum", ok ? "" : ", FAILED");
-            if (ok) backoff = 200;
-            else { retryAt = now + backoff; if (backoff < 5000) backoff *= 2; }
+        if (external) {
+            s.lastKnobQ8 = latest;
+            ++s.knobChanges;
+            s.fuCurrentQ8 = latest;
+            s.fuKnown = true;
+            __atomic_store_n(&s.volumeUnsafe, overCapChannels != 0, __ATOMIC_RELEASE);
+            if (overCapChannels || write.capCorrection) write.Knob(s.volumeMax, overCapChannels != 0);
+        }
+        if (external || muteChanged) {
+            if (!local && control == controlBeforeRead && s.mixerMode && !override) {
+                const uint32_t percent = external ? Uac2VolumePercent(latest, s.volumeMin, s.volumeMax)
+                                                  : brook_audio_volume(control);
+                const uint32_t muteBit = muteChanged ? (mute ? uint32_t(BROOK_AUDIO_MUTED) : 0u)
+                                                    : control & BROOK_AUDIO_MUTED;
+                if (AudioTrySetHardwareOutputControl(percent | muteBit, control)) {
+                    observedControl = (control & AudioUserUnmuteBit) | percent | muteBit;
+                    previousBaseline = baselineFor(observedControl, false);
+                    if (external) write.Knob(s.volumeMax, overCapChannels != 0);
+                }
+            }
+        }
+        if (local) write.Set(baseline, overCapChannels || !s.fuKnown || s.fuCurrentQ8 != baseline);
+        if (s.volumeControl && write.pending && now >= retryAt) {
+            const bool ok = XhciUacSetVolume(dev, write.target);
+            s.fuCurrentQ8 = write.target; s.fuKnown = ok;
+            KPrintf("uac: EVO4 volume %d/256 dB at tick %u (%s%s)\n", int(write.target), unsigned(now),
+                    override ? "command" : local ? "local mixer" : "volume correction", ok ? "" : ", FAILED");
+            if (ok) {
+                write.Set(write.target, false);
+                overCapChannels = 0;
+                retryAt = 0;
+                backoff = 200;
+                __atomic_store_n(&s.volumeUnsafe, false, __ATOMIC_RELEASE);
+            } else { retryAt = now + backoff; if (backoff < 5000) backoff *= 2; }
         }
         SchedulerSleepMs(20);
     }
@@ -5355,32 +5644,79 @@ static bool XhciUacControl(XhciDevice& dev, uint8_t type, uint8_t request, uint1
     setup.bmRequestType = type; setup.bRequest = request; setup.wValue = value; setup.wIndex = index;
     setup.wLength = uint16_t(length);
     if (length && out) memcpy(dev.scratch, out, length);
+    uint32_t received = 0;
     const bool ok = XhciControlTransfer(*dev.ctrl, dev, setup, length ? dev.scratch : nullptr, length,
-                                        length ? dev.scratchPhys : 0, length ? ((type & 0x80) ? 3 : 2) : 0);
-    if (ok && in && length) memcpy(in, dev.scratch, length);
-    return ok;
+                                        length ? dev.scratchPhys : 0, length ? ((type & 0x80) ? 3 : 2) : 0,
+                                        &received);
+    if (!ok || (in && received != length)) return false;
+    if (in && length) memcpy(in, dev.scratch, length);
+    return true;
 }
 
-// Returns a mask of channels whose SET_CUR failed. Channels 1 and 2 carry the
-// stream (the others stay silent) and must succeed; the rest are best-effort.
+static bool XhciUacGetVolume(XhciDevice& dev, unsigned channel, int16_t& q8)
+{
+    const auto& d = g_uac.desc;
+    uint8_t raw[2]{};
+    if (!XhciUacControl(dev, 0xa1, 1, uint16_t(0x0200 | channel),
+                        uint16_t(d.featureId << 8 | d.controlInterface), nullptr, sizeof(raw), raw))
+        return false;
+    q8 = Uac2VolumeFromLe(raw);
+    return true;
+}
+
+// An output is muted when the device's master is muted, or when both
+// playback channels are muted. Read both channels after a stereo notice.
+static int XhciUacReadMute(XhciDevice& dev, uint32_t channels)
+{
+    const auto& d = g_uac.desc;
+    bool muted = true;
+    for (unsigned channel = 0; channel <= 2; ++channel) {
+        if (!(channels & (1u << channel))) continue;
+        uint8_t value = 0;
+        if (!XhciUacControl(dev, 0xa1, 1, uint16_t(0x0100 | channel),
+                            uint16_t(d.featureId << 8 | d.controlInterface), nullptr, sizeof(value), &value) ||
+            value > 1) return -1;
+        muted = muted && value != 0;
+    }
+    return muted;
+}
+
 static volatile uint32_t g_uacVolumeFailMask = 0;
 static volatile uint8_t g_uacVolumeFailCc = 0;
 static bool XhciUacSetVolume(XhciDevice& dev, int16_t q8)
 {
     auto& s = g_uac;
+    if (!s.volumeChannels || q8 < s.volumeMin || q8 > s.volumeMax ||
+        q8 > Uac2MixerLimitQ8 || dev.gone) return false;
     uint32_t failed = 0;
-    for (uint32_t ch = 0; ch <= s.desc.featureChannels && ch < 32; ++ch) {
-        if (!(s.desc.featureVolumeMask & (1u << ch)) || (s.volumeSkip & (1u << ch))) continue;
-        if (!XhciUacControl(dev, 0x21, 1, uint16_t(0x0200 | ch), uint16_t(s.desc.featureId << 8 | s.desc.controlInterface),
-                            &q8, 2)) { failed |= 1u << ch; g_uacVolumeFailCc = dev.lastCc; }
+    for (unsigned ch = 0; ch <= 2; ++ch) {
+        const uint8_t bit = 1u << ch;
+        if (!(s.volumeChannels & bit)) continue;
+        if (!XhciUacControl(dev, 0x21, 1, uint16_t(0x0200 | ch),
+                            uint16_t(s.desc.featureId << 8 | s.desc.controlInterface), &q8, 2)) {
+            failed |= bit;
+            g_uacVolumeFailCc = dev.lastCc;
+            continue;
+        }
+        auto& readback = s.volumeReadback[ch];
+        readback.Wrote(q8, ApicTickCount());
+        int16_t applied = 0;
+        if (s.notice.dci) {
+            if (XhciUacGetVolume(dev, ch, applied)) {
+                if (applied > s.volumeMax) failed |= bit;
+                else readback.Confirm(applied, s.volumeStep[ch]);
+            } else if (__atomic_load_n(&s.volumeUnsafe, __ATOMIC_ACQUIRE)) {
+                failed |= bit;
+            }
+        }
     }
     g_uacVolumeFailMask = failed;
     if (failed) KPrintf("uac: volume %d/256 dB SET_CUR failed on channel mask %x (cc %u)\n", int(q8), failed,
                         unsigned(g_uacVolumeFailCc));
-    return !(failed & 0x6u);
+    return !failed;
 }
 
-// Configure Endpoint adding (or dropping) the data and feedback endpoints.
+// Configure the stream and optional AudioControl interrupt endpoint together.
 static uint32_t XhciUacConfigureEndpoints(XhciController& ctrl, XhciDevice& dev, bool add)
 {
     auto& s = g_uac;
@@ -5388,13 +5724,25 @@ static uint32_t XhciUacConfigureEndpoints(XhciController& ctrl, XhciDevice& dev,
     auto* input = static_cast<uint8_t*>(dev.inputCtx);
     memset(input, 0, ctxSize * 33);
     auto* icc = reinterpret_cast<uint32_t*>(input);
-    const uint32_t flags = (1u << s.dataDci) | (1u << s.fbDci);
+    uint32_t flags = (1u << s.dataDci) | (1u << s.fbDci);
+    if (s.notice.dci) flags |= 1u << s.notice.dci;
     if (add) icc[1] = 1u | flags; else { icc[0] = flags; icc[1] = 1u; }
     auto* slotCtx = reinterpret_cast<uint32_t*>(input + ctxSize);
     const auto* outSlot = reinterpret_cast<const uint32_t*>(dev.outputCtx);
     for (int i = 0; i < 4; ++i) slotCtx[i] = outSlot[i];
-    const uint32_t maxDci = s.dataDci > s.fbDci ? s.dataDci : s.fbDci;
-    if (add && maxDci > ((slotCtx[0] >> 27) & 31)) slotCtx[0] = (slotCtx[0] & ~(0x1Fu << 27)) | (maxDci << 27);
+    uint32_t maxDci = (slotCtx[0] >> 27) & 31;
+    if (add) {
+        for (uint32_t dci = maxDci + 1; dci <= 31; ++dci)
+            if (flags & (1u << dci)) maxDci = dci;
+    } else {
+        while (maxDci > 1) {
+            const uint32_t* ep = reinterpret_cast<const uint32_t*>(static_cast<uint8_t*>(dev.outputCtx) +
+                                                                   ctxSize * maxDci);
+            if (!(flags & (1u << maxDci)) && (ep[0] & 7u)) break;
+            --maxDci;
+        }
+    }
+    slotCtx[0] = (slotCtx[0] & ~(0x1fu << 27)) | (maxDci << 27);
     if (add) {
         struct { uint32_t dci; bool in; uint8_t interval; uint16_t packet; uint32_t average; uint64_t ring; } eps[2] = {
             {s.dataDci, false, s.desc.dataInterval, s.desc.dataMaxPacket, 6u * s.frameBytes, s.dataRingPhys},
@@ -5405,6 +5753,16 @@ static uint32_t XhciUacConfigureEndpoints(XhciController& ctrl, XhciDevice& dev,
             ep[0] = words.dw0; ep[1] = words.dw1;
             ep[2] = uint32_t(e.ring | 1); ep[3] = uint32_t(e.ring >> 32); ep[4] = words.dw4;
         }
+    }
+    if (add && s.notice.dci) {
+        auto* ep = reinterpret_cast<uint32_t*>(input + ctxSize * (s.notice.dci + 1));
+        uint32_t interval = 0;
+        if (!UsbXhciInterval(dev.portSpeed, s.desc.noticeInterval, interval)) return 0;
+        const uint32_t packet = s.desc.noticeMaxPacket & 0x7ffu;
+        ep[0] = interval << 16;
+        ep[1] = (3u << 1) | (7u << 3) | (packet << 16); // CErr=3, interrupt IN
+        ep[2] = uint32_t(s.notice.ringPhys | 1); ep[3] = uint32_t(s.notice.ringPhys >> 32);
+        ep[4] = Uac2InterruptBytes | (packet << 16);
     }
     __asm__ volatile("mfence" ::: "memory");
     return XhciSlotCommand(ctrl, dev.inputCtxPhys, TRB_TYPE_CONFIG_EP | (dev.slotId << 24), 2000);
@@ -5443,11 +5801,19 @@ static void XhciUacStatus(XhciText& t)
     t.s(" registered="); t.u(g_uacAudioRegistered); t.s(" native epoch="); t.u(s.nativeEpoch);
     t.s(" submitted="); t.u(s.nativeSubmitted); t.s(" discontinuity="); t.u(s.nativeDiscontinuity);
     t.s(" clock_ns="); t.u(AudioClockNowNs()); t.nl();
-    t.s("fu current="); t.u(uint16_t(s.fuCurrentQ8)); t.s(" known="); t.u(s.fuKnown); t.s(" override=");
-    t.u(s.fuOverride); t.s(" unmuted_level="); t.u(uint16_t(s.unmutedQ8)); t.s(" skip="); t.x(s.volumeSkip, 2);
+    auto signedDb = [&](int16_t q8) { if (q8 < 0) t.c('-'); t.u(q8 < 0 ? -int32_t(q8) : q8); };
+    t.s("fu current="); signedDb(s.fuCurrentQ8); t.s(" known="); t.u(s.fuKnown); t.s(" override=");
+    t.u(s.fuOverride); t.s(" unmuted_level="); signedDb(s.unmutedQ8);
+    t.s(" channels="); t.x(s.volumeChannels, 2);
     t.s(" mixer_control="); t.x(AudioOutputControlState(), 5); t.nl();
     t.s("volume fail_mask="); t.x(g_uacVolumeFailMask, 2); t.s(" fail_cc="); t.u(g_uacVolumeFailCc);
-    t.s(" min="); t.u(uint16_t(s.volumeMin)); t.s(" max="); t.u(uint16_t(s.volumeMax)); t.nl();
+    t.s(" min_q8="); signedDb(s.volumeMin); t.s(" cap_q8="); signedDb(s.volumeMax);
+    t.s(" device_max_q8="); signedDb(s.deviceVolumeMax); t.nl();
+    t.s("volume notice_ep="); t.x(s.desc.noticeEp, 2); t.s(" active="); t.u(s.notice.active);
+    t.s(" received="); t.u(s.notices); t.s(" ignored="); t.u(s.rejectedNotices);
+    t.s(" last_data="); t.x(s.noticeData, 8); t.s(" last_index="); t.x(s.noticeIndex, 4);
+    t.s(" cc="); t.u(s.notice.errorCc); t.s(" knob_changes="); t.u(s.knobChanges);
+    t.s(" last_knob_q8="); signedDb(s.lastKnobQ8); t.nl();
     t.s("tone start_tick="); t.u(s.toneStartTick); t.s(" end_tick="); t.u(s.toneEndTick);
     t.s(" now="); t.u(ApicTickCount()); t.nl();
 }
@@ -5466,10 +5832,24 @@ static bool XhciUacFindDevice(uint32_t& index)
 static void XhciUacStart(XhciText& t, uint32_t rate, bool mixer)
 {
     auto& s = g_uac;
-    if (s.active) { t.s("already active\n"); return; }
+    if (s.active || g_uacControlRunning) { t.s("already active or stopping\n"); return; }
+    if (s.endpointsUncertain) {
+        if (!__atomic_load_n(&g_devices[s.device].slotDisabled, __ATOMIC_ACQUIRE)) {
+            t.s("previous USB audio endpoints still owned by controller\n"); return;
+        }
+        s.endpointsUncertain = false;
+    }
     uint32_t index = 0;
     if (!XhciUacFindDevice(index)) { t.s("no EVO4 (2708:0006) present\n"); return; }
     auto& dev = g_devices[index];
+    const auto ownership = IrqSpinLockAcquire(&g_eventRingLock);
+    if (dev.gone) {
+        IrqSpinLockRelease(&g_eventRingLock, ownership);
+        t.s("USB audio device detached\n"); return;
+    }
+    __atomic_store_n(&g_uacStarting, index + 1, __ATOMIC_RELEASE);
+    IrqSpinLockRelease(&g_eventRingLock, ownership);
+    struct StartGuard { ~StartGuard() { __atomic_store_n(&g_uacStarting, 0u, __ATOMIC_RELEASE); } } guard;
     Uac2Playback desc{};
     if (!Uac2ParsePlayback(dev.rawConfig, dev.rawConfigLen, 16, desc)) { t.s("no 16-bit UAC2 playback alternate\n"); return; }
     if (!s.dataRing && !XhciAllocTransferRing(s.dataRing, s.dataRingPhys, s.dataEnq, s.dataCycle)) { t.s("ring alloc\n"); return; }
@@ -5497,18 +5877,44 @@ static void XhciUacStart(XhciText& t, uint32_t rate, bool mixer)
     // A stream restarted under an already registered mixer driver is a new
     // epoch (the mixer sees the discontinuity and calls restart()).
     s.nativeDiscontinuity = g_uacAudioRegistered;
-    s.fuOverride = false; s.fuKnown = false; s.volumeSkip = 0;
+    s.fuOverride = false; s.fuKnown = false;
+    __atomic_store_n(&s.volumeUnsafe, false, __ATOMIC_RELEASE);
+    for (auto& readback : s.volumeReadback) readback = {};
+    for (auto& step : s.volumeStep) step = 0;
+    s.lastKnobQ8 = 0; s.knobChanges = 0;
+    s.noticePending = s.notices = s.rejectedNotices = s.noticeData = s.noticeIndex = 0;
+    s.notice.active = false; s.notice.errorCc = 0; s.notice.dci = 0;
+    if (desc.noticeEp && desc.noticeEp != desc.feedbackEp && s.notice.ring && s.notice.report) {
+        s.notice.dci = (desc.noticeEp & 15) * 2 + 1;
+        s.notice.length = Uac2InterruptBytes;
+        memset(s.notice.ring, 0, XFER_RING_SIZE * sizeof(Trb));
+        XhciInitializeLink(s.notice.ring[XFER_RING_SIZE - 1], s.notice.ringPhys);
+        s.notice.enqueue = 0; s.notice.cycle = true;
+    }
 
     // Playback volume range (feature unit), then the clock rate.
-    uint8_t range[8]{};
+    s.volumeChannels = Uac2StereoVolumeChannels(desc.featureVolumeWriteMask);
+    s.muteChannels = desc.featureMuteMask & 1u ? 1u : Uac2StereoVolumeChannels(desc.featureMuteMask);
+    s.volumeMin = -32768; s.deviceVolumeMax = 32767;
     const uint16_t fuIndex = uint16_t(desc.featureId << 8 | desc.controlInterface);
-    if (!XhciUacControl(dev, 0xa1, 2, 0x0201, fuIndex, nullptr, 8, range)) { t.s("volume range read failed\n"); return; }
-    s.volumeMin = int16_t(range[2] | range[3] << 8); s.volumeMax = int16_t(range[4] | range[5] << 8);
-    // Silence is streamed either way; a failed minimum is reported and blocks tones.
+    for (unsigned channel = 0; channel <= 2; ++channel) {
+        if (!(s.volumeChannels & (1u << channel))) continue;
+        uint8_t range[8]{};
+        if (!XhciUacControl(dev, 0xa1, 2, uint16_t(0x0200 | channel), fuIndex, nullptr, sizeof(range), range) ||
+            !(range[0] || range[1])) { t.s("volume range read failed\n"); return; }
+        const int16_t min = Uac2VolumeFromLe(range + 2), max = Uac2VolumeFromLe(range + 4);
+        const int16_t step = Uac2VolumeFromLe(range + 6);
+        if (min > s.volumeMin) s.volumeMin = min;
+        if (max < s.deviceVolumeMax) s.deviceVolumeMax = max;
+        if (step > 0) s.volumeStep[channel] = uint16_t(step);
+    }
+    s.volumeMax = s.deviceVolumeMax < Uac2MixerLimitQ8 ? s.deviceVolumeMax : Uac2MixerLimitQ8;
+    if (!s.volumeChannels || s.volumeMin > s.volumeMax) { t.s("safe stereo volume unavailable\n"); return; }
+    if (s.unmutedQ8 > s.volumeMax) s.unmutedQ8 = s.volumeMax;
+    if (s.unmutedQ8 < s.volumeMin) s.unmutedQ8 = s.volumeMin;
     s.volumeControl = XhciUacSetVolume(dev, s.volumeMin);
-    s.volumeSkip = g_uacVolumeFailMask & ~0x6u; // stalled extra channels are not retried
     s.fuCurrentQ8 = s.volumeMin; s.fuKnown = s.volumeControl;
-    if (!s.volumeControl) t.s("warning: volume SET_CUR (minimum) failed on channel 1/2; tones disabled\n");
+    if (!s.volumeControl) { t.s("could not establish safe USB audio volume\n"); return; }
     const uint16_t clockIndex = uint16_t(desc.clockId << 8 | desc.controlInterface);
     uint32_t readback = 0;
     if (!XhciUacControl(dev, 0x21, 1, 0x0100, clockIndex, &rate, 4)) { t.s("SET_CUR sample rate failed\n"); return; }
@@ -5517,20 +5923,33 @@ static void XhciUacStart(XhciText& t, uint32_t rate, bool mixer)
     s.pacer.Start(s.rate, 8000, (desc.dataMaxPacket & 0x7ff) / s.frameBytes);
 
     const uint32_t cc = XhciUacConfigureEndpoints(*dev.ctrl, dev, true);
-    if (cc != TRB_CC_SUCCESS) { t.s("Configure Endpoint failed cc="); t.u(cc); t.nl(); return; }
+    if (cc != TRB_CC_SUCCESS) {
+        s.endpointsUncertain = !cc;
+        t.s("Configure Endpoint failed cc="); t.u(cc); t.nl(); return;
+    }
     if (!XhciUacControl(dev, 0x01, 11, desc.alternate, desc.streamInterface, nullptr, 0)) {
-        (void)XhciUacConfigureEndpoints(*dev.ctrl, dev, false); t.s("SET_INTERFACE failed\n"); return;
+        s.endpointsUncertain = XhciUacConfigureEndpoints(*dev.ctrl, dev, false) != TRB_CC_SUCCESS;
+        t.s("SET_INTERFACE failed\n"); return;
     }
     __atomic_store_n(&s.active, true, __ATOMIC_RELEASE);
-    if (!g_uacControlRunning) {
-        g_uacControlRunning = true;
-        if (!KernelWorkerStart("uac_control", XhciUacControlThread, nullptr)) g_uacControlRunning = false;
-    }
+    s.running = true; // also covers the interval before the queued worker executes
     if (!KernelWorkerStart("uac_stream", XhciUacThread, nullptr)) {
-        s.active = false;
+        s.running = false;
+        __atomic_store_n(&s.active, false, __ATOMIC_RELEASE);
         (void)XhciUacControl(dev, 0x01, 11, 0, desc.streamInterface, nullptr, 0);
-        (void)XhciUacConfigureEndpoints(*dev.ctrl, dev, false);
+        s.endpointsUncertain = XhciUacConfigureEndpoints(*dev.ctrl, dev, false) != TRB_CC_SUCCESS;
         t.s("worker queue full\n"); return;
+    }
+    g_uacControlRunning = true;
+    if (!KernelWorkerStart("uac_control", XhciUacControlThread, nullptr)) {
+        g_uacControlRunning = false;
+    } else if (s.notice.dci) {
+        const auto saved = IrqSpinLockAcquire(&g_eventRingLock);
+        if (!dev.gone) {
+            s.notice.active = true;
+            XhciQueueHidTd(*s.ctrl, dev, s.notice);
+        }
+        IrqSpinLockRelease(&g_eventRingLock, saved);
     }
     KPrintf("uac: EVO4 %s stream started if%u alt%u %u Hz (readback %u) volume min %d/256 dB\n", mixer ? "mixer" : "test",
             desc.streamInterface, desc.alternate, s.rate, readback, int(s.volumeMin));
@@ -5542,18 +5961,27 @@ static void XhciUacStop(XhciText& t)
     auto& s = g_uac;
     if (!s.active) { t.s("not active\n"); return; }
     s.stopRequested = true;
-    for (uint32_t i = 0; i < 200 && s.running; ++i) SchedulerSleepMs(1);
+    for (uint32_t i = 0; i < 4000 && (s.running || g_uacControlRunning); ++i) SchedulerSleepMs(1);
+    if (s.running || g_uacControlRunning) { t.s("USB audio workers still stopping\n"); return; }
     auto& dev = g_devices[s.device];
     if (!dev.gone) {
         (void)XhciUacSetVolume(dev, s.volumeMin);
         (void)XhciUacControl(dev, 0x01, 11, 0, s.desc.streamInterface, nullptr, 0);
-        const uint32_t dcis[2] = {s.dataDci, s.fbDci};
-        for (uint32_t dci : dcis)
+        const uint32_t dcis[] = {s.dataDci, s.fbDci, s.notice.dci};
+        for (uint32_t dci : dcis) {
+            if (!dci) continue;
             (void)XhciSlotCommand(*s.ctrl, 0, TRB_TYPE_STOP_EP | (s.slotId << 24) | (dci << 16));
+        }
         const uint32_t cc = XhciUacConfigureEndpoints(*s.ctrl, dev, false);
+        s.endpointsUncertain = cc != TRB_CC_SUCCESS;
         t.s("drop cc="); t.u(cc); t.nl();
+    } else {
+        s.endpointsUncertain = !__atomic_load_n(&dev.slotDisabled, __ATOMIC_ACQUIRE);
     }
+    const auto saved = IrqSpinLockAcquire(&g_eventRingLock);
+    s.notice.active = false;
     __atomic_store_n(&s.active, false, __ATOMIC_RELEASE);
+    IrqSpinLockRelease(&g_eventRingLock, saved);
     KPrintf("uac: EVO4 stream stopped (produced %u, underruns %u, missed %u)\n", unsigned(s.produced),
             unsigned(s.underruns), unsigned(s.missed));
     t.s("stopped\n");
@@ -5688,6 +6116,10 @@ static AudioDriver g_uacAudioDriver = {"usb_uac2", XhciUacPlay, XhciUacAudioStop
 
 static uint32_t XhciUacCommand(const char* p, XhciText& t)
 {
+    struct Guard {
+        Guard() { KMutexLock(&g_uacCommandLock); }
+        ~Guard() { KMutexUnlock(&g_uacCommandLock); }
+    } guard;
     auto& s = g_uac;
     while (*p == ' ') ++p;
     if (XhciArgIs(p, "usb")) while (*p == ' ') ++p;
@@ -5707,7 +6139,7 @@ static uint32_t XhciUacCommand(const char* p, XhciText& t)
     else if (XhciArgIs(p, "tone")) { XhciUacTone(t, p); XhciUacStatus(t); }
     else if (XhciArgIs(p, "level")) {
         int dB = 0;
-        if (XhciUacLevelArg(t, p, -90, 0, dB)) {
+        if (XhciUacLevelArg(t, p, -90, -20, dB)) {
             s.unmutedQ8 = Uac2VolumeQ8(dB, s.volumeMin, s.volumeMax);
             t.s("unmuted level set (applies after an explicit user unmute)\n");
         }
@@ -5743,6 +6175,9 @@ static bool XhciUacPrealloc()
     if (!s.fbRing && !XhciAllocTransferRing(s.fbRing, s.fbRingPhys, s.fbEnq, s.fbCycle)) return false;
     if (!s.dataBuf && !(s.dataBuf = static_cast<uint8_t*>(AllocDmaBuffer(8, s.dataBufPhys)))) return false;
     if (!s.fbBuf && !(s.fbBuf = static_cast<uint8_t*>(AllocDmaBuffer(1, s.fbBufPhys)))) return false;
+    if (!s.notice.ring && !XhciAllocTransferRing(s.notice.ring, s.notice.ringPhys,
+                                               s.notice.enqueue, s.notice.cycle)) return false;
+    if (!s.notice.report && !(s.notice.report = static_cast<uint8_t*>(AllocDmaBuffer(1, s.notice.reportPhys)))) return false;
     return true;
 }
 
@@ -5772,13 +6207,26 @@ static void XhciUacHotplugTick()
     static uint32_t fails = 0;
     auto& s = g_uac;
     if (s.active && g_devices[s.device].gone) {
+        if (!KMutexTryLock(&g_uacCommandLock)) return;
+        if (!s.active || !g_devices[s.device].gone) {
+            KMutexUnlock(&g_uacCommandLock);
+            return;
+        }
         s.stopRequested = true;
         for (uint32_t i = 0; i < 200 && s.running; ++i) SchedulerSleepMs(1);
-        if (s.running) return; // stream thread still unwinding; next tick
+        if (s.running || g_uacControlRunning) {
+            KMutexUnlock(&g_uacCommandLock);
+            return; // workers still unwinding; next tick
+        }
+        const auto saved = IrqSpinLockAcquire(&g_eventRingLock);
+        s.notice.active = false;
+        s.endpointsUncertain = !__atomic_load_n(&g_devices[s.device].slotDisabled, __ATOMIC_ACQUIRE);
         __atomic_store_n(&s.active, false, __ATOMIC_RELEASE);
+        IrqSpinLockRelease(&g_eventRingLock, saved);
         KPrintf("uac: EVO4 detached; stream cleared (produced %u, underruns %u)\n",
                 unsigned(s.produced), unsigned(s.underruns));
         nextTryMs = 0; fails = 0;
+        KMutexUnlock(&g_uacCommandLock);
     }
     if (!g_uacAutoMixer || s.active) return;
     uint32_t index = 0;
@@ -5885,7 +6333,7 @@ static int XhciModuleInit()
         static const uint32_t reserveSizes[] = {2048u, 512u};
         for (uint32_t pages : reserveSizes) {
             uint64_t phys = 0;
-            if (auto* r = static_cast<uint8_t*>(AllocDmaBufferDirect(pages, phys, PmmOwner::XhciDma))) {
+            if (auto* r = static_cast<uint8_t*>(AllocDmaBufferDirect(pages, phys, PmmOwner::XhciDma, true))) {
                 g_dmaReservePhys = phys; g_dmaReservePages = pages; g_dmaReserveMap.init(pages); g_dmaReserve = r;
                 KPrintf("xhci: DMA reserve %u pages at %lx for hot-plug enumeration\n", pages,
                         static_cast<unsigned long>(phys));

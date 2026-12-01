@@ -1,19 +1,35 @@
+#include "nv_bar1_pool.h"
 // RTX 2080 display step 3: the gated live path for nv_disp_runner.h.
 // `bridge hardware nv-disp plan|preflight|noop|flip|continue|abort|status`.
-// Off by default: nothing here runs at boot, and the only GPU accesses are
-// made from these explicit bridge commands (and the pre-reset quiesce hook,
-// which only acts while a run is live). BAR0 registers and the BAR1 VRAM
+// Boot-time presentation and link observation are gated by their image markers.
+// Bridge tests and the pre-reset quiesce hook also use this path.
+//   bridge hardware nv-disp dump <head> [front|slot <n>] [rows <y0> <y1>] <path>
+//       read-only: rows [y0,y1) (default all) of the head's front (default) or given slot,
+//       copied through BAR1 in ~1 ms nv-aux holds, to <path> as a header line + raw XRGB8888
+//       rows (nv_vram_dump.h); one JSON status (bytes, FNV-1a, timings, torn).
+//   bridge hardware nv-disp rm status|client|instmem|common|root|static|manual-dp|discover|
+//       core alloc|core free|core update|free
+//       RM-owned display phase-0 spikes (nv_disp_rm.h); all but status/discover need the
+//       /etc/nv-disp-rm boot.
+// BAR0 registers and the BAR1 VRAM
 // pages named by the plan are mapped uncached on demand; the run holds the
 // nv-aux lock (serialised with nv-aux and dp-idle) and busy-waits on the TSC.
 #include "nv_disp_live.h"
+#include "bridge_reply.h"
 #include "nv_disp_runner.h"
 #include "nv_disp_head_runner.h"
 #include "nv_disp_driver.h"
+#include "nv_dp_edid.h"
+#include "nv_dp_link_watch.h"
+#include "nv_dp_rm.h"
+#include "nv_disp_underflow.h"
+#include "nv_disp_rm.h"
 #include "nv_ce_present_api.h"
 #include "nv_disp_hole.h"
 #include "nv_glass_layout.h"
 #include "nv_drm.h"
 #include "nv_layer.h"
+#include "nv_vram_dump.h"
 #if defined(BROOK_NV_GSP)
 #include "nv_gsp_live.h"
 #endif
@@ -73,9 +89,22 @@ using PageCache=PageCacheT<24,true>;
 
 struct LiveBackend{
     uint64_t bar0=0,bar1=0,bar1Size=0;bool ok=false,toSerial=false;
+    uint64_t blockedBar1Fills=0;
+    bool StaticBar1() const {
+#ifdef BROOK_NV_GSP
+        return VmmNvStaticBar1Prepared(bar1);
+#else
+        return false;
+#endif
+    }
     PinnedRegs regs{};PinnedVram vramTop{};PageCache vram{};
     // The top 1 MiB of the aperture (instmem, pushbuffers, sync page) is pinned.
-    volatile uint32_t* VramMap(uint64_t a){return a+(1ull<<20)>=bar1Size?vramTop.Map(bar1+a):vram.Map(bar1+a);}
+    volatile uint32_t* VramMap(uint64_t a){
+#ifdef BROOK_NV_GSP
+        if (!VmmNvBar1DisplayAlias(bar1, a, 4)) return nullptr;
+#endif
+        return a+(1ull<<20)>=bar1Size?vramTop.Map(bar1+a):vram.Map(bar1+a);
+    }
     uint32_t rd(uint32_t a){volatile uint32_t* p=regs.Map(bar0+a);return p?*p:0xffffffffu;}
     // 27 Nov NVK head freeze: a BAR1 flush (0x070000) is preceded by a BAR1 read of the last
     // BAR1-written word, so every plan/flipper kick that flushes is ordered behind its ring writes
@@ -87,6 +116,13 @@ struct LiveBackend{
     void vwr(uint64_t a,uint32_t v){if(a+4>bar1Size)return;volatile uint32_t* p=VramMap(a);if(p){*p=v;lastVwr=a;}}
     void fill(uint64_t v,uint32_t bytes,uint32_t pitch,uint32_t colour,uint32_t marker,uint32_t lines){
         if(v+bytes>bar1Size||!pitch)return;
+#ifdef BROOK_NV_GSP
+        if (!VmmNvBar1DisplayAlias(bar1, v, bytes)) {
+            if (StaticBar1() && !__atomic_fetch_add(&blockedBar1Fills, 1, __ATOMIC_RELAXED))
+                KPrintf("nv-display: BAR1 pool test fill skipped for CE-only slot\n");
+            return;
+        }
+#endif
         const uint64_t markerEnd=uint64_t(lines)*pitch;
         for(uint64_t off=0;off<bytes;off+=4096){
             volatile uint32_t* p=vram.Map(bar1+v+off);if(!p)return;
@@ -124,6 +160,9 @@ alignas(DriverT) uint8_t g_driverStorage[sizeof(DriverT)];
 alignas(RunnerT) uint8_t g_runnerStorage[sizeof(RunnerT)];
 alignas(HeadT) uint8_t g_headStorage[sizeof(HeadT)];
 bool g_runnersBuilt=false;
+// /etc/nv-disp-rm boot (phase 0 of the RM-owned display, notes render/rm-display-design.md):
+// set once at desktop start, before any display register is touched; never cleared.
+bool g_dispRmBoot=false;
 void SnapOnFail(uint32_t o);
 void EnsureRunners(){
     if(g_runnersBuilt)return;
@@ -186,6 +225,11 @@ bool Configure(){
     // GOP window-0 state (ASSY) sizes the surfaces; the preflight then checks it all.
     const uint32_t wsize=g_backend.rd(0x690224),params=g_backend.rd(0x69022c),planar=g_backend.rd(0x690230);
     g_runner.base=nvdisp::GopFlipConfig(wsize&0xffff,wsize>>16,(planar&0x1fff)<<6,params&0xff,size);
+#ifdef BROOK_NV_GSP
+    if (VmmNvBar1WriteCombining(bar1) &&
+        !nvbar1::DisplayFits(g_runner.base.surf[0].pitch, g_runner.base.surf[0].height,
+                             g_runner.base.surf[0].vram, g_runner.base.instVram, size)) return false;
+#endif
     g_runner.b=&g_backend;g_configured=true;
     KPrintf("nv-disp: bar0 %lx bar1 %lx (%lu MiB) gop %ux%u pitch %u fmt %x\n",
         (unsigned long)bar0,(unsigned long)bar1,(unsigned long)(size>>20),wsize&0xffff,wsize>>16,(planar&0x1fff)<<6,params&0xff);
@@ -193,13 +237,20 @@ bool Configure(){
 }
 // Step 4: the VBIOS image (PROM window, read-only), head-1 mode copied from
 // head 0's ARM state (same monitor model on both DP outputs), table resolve.
-bool ConfigureHead(){
+bool ReadVbios(){
     if(!g_vbiosRead){
         if((g_backend.rd(0x300000)&0xffff)!=0xaa55){DebugChannelSend("{\"nv_head1\":\"error\",\"msg\":\"no VBIOS at PROM 0x300000\"}\n");return false;}
         for(uint32_t i=0;i<sizeof(g_vbios);i+=4){const uint32_t w=g_backend.rd(0x300000+i);memcpy(g_vbios+i,&w,4);}
         g_vbiosRead=true;
     }
+    return true;
+}
+bool MarkerSet(const char* path);
+bool ConfigureHead(){
+    if(!ReadVbios())return false;
     nvdisp::HeadConfig c{};c.base=g_runner.base;
+    // Usage-bounds trial (nv_disp_head.h TrialWindowUsage/MinFrameIdle), off unless the marker is set.
+    c.usageBoundsTrial=MarkerSet("/etc/nv-disp-usage-bounds");
     nvdisp::HeadMode& m=c.mode;
     m.outputResource=g_backend.rd(0x68a004);m.pclkHz=g_backend.rd(0x68a00c);m.outputScaler=g_backend.rd(0x68a014);
     m.dither=g_backend.rd(0x68a018);m.maxOutputScale=g_backend.rd(0x68a02c);m.usageBounds=g_backend.rd(0x68a030);
@@ -210,6 +261,9 @@ bool ConfigureHead(){
     // The hard-coded DP/IED scripts were disassembled from this exact image (90.04.0b.00.86).
     g_head.resolved=nvdisp::ResolveHeadConfig(g_head.vb,4,g_head.cfg,g_head.dpout,kVbiosHash);
     g_head.b=&g_backend;
+    if(c.usageBoundsTrial){uint32_t idle=0;const bool mfi=nvdisp::MinFrameIdle(m,g_backend.rd(nvdisp::RegArm(nvdisp::kChidCore,0x245c)),idle);
+        KPrintf("nv-disp: usage-bounds trial: window usage 0x%x, head-1 min frame idle %s0x%x (ARM now)\n",
+                nvdisp::TrialWindowUsage(c.windowUsage,m),mfi?"":"none ",idle);}
     return true;
 }
 
@@ -235,8 +289,10 @@ struct NvPresenterState{
     uint64_t vram[3]{};   // VRAM (== BAR1) offsets of px[]
     // CE present path (head 0, `nv-gsp ce-present on`): frames the copy engine wrote, frames
     // it gave back to the CPU, and the read-back check of sampled pixels.
-    uint64_t ceFrames=0,ceBytes=0,ceCpuFrames=0;uint32_t ceVerified=0,ceMismatch=0;
+    uint64_t ceFrames=0,ceBytes=0,ceCpuFrames=0,ceWriteOwned=0;uint32_t ceVerified=0,ceMismatch=0;
     uint64_t glassFrames=0,glassBytes=0;
+    uint64_t glassAuxBusy=0,glassCeBusy=0,glassSlotBusy=0;
+    uint64_t lastSlotTrace=0;uint32_t slotWriteFrame[3]{};
     // A kicked copy (shadow -> px[ceBb]) not yet flipped; its rectangles for a CPU fallback.
     bool ceInflight=false,shadowContig=false;int8_t ceBb=-1;uint32_t ceTicket=0,ceN=0;NvCeRect ceRects[100]{};
     uint64_t ceWaitNs=0,ceKicks=0,ceFlipsFromPoll=0;
@@ -244,16 +300,20 @@ struct NvPresenterState{
     // Zero-copy step 2 (head 0): the hole (output-local; empty = none) and whose layer fills it,
     // the layer frame (seq) the last flip copied, and, for the kicked copy, the layer it reads.
     DamageRect hole{};uint32_t holeSlot=0;uint64_t holeIdentity=0,holeSeqFlipped=0;bool holeFlipped=false;
-    bool ceLayer=false;DamageRect ceLayerRect{};uint64_t ceLayerPhys=0;uint32_t ceLayerStride=0;
+    bool ceLayer=false;NvLayer ceLayerRef{};DamageRect ceLayerRect{};uint64_t ceLayerPhys=0;uint32_t ceLayerStride=0;
     uint64_t directFrames=0,layerCeFrames=0,layerCpuFrames=0,holeRepairs=0,layerMissing=0,layerVerified=0;
 };
 static_assert(NvGlassHeads==nvdisp::kDriverOutputs);
 NvPresenterState g_presenter[nvdisp::kDriverOutputs]{};
+nvdisp::DpReconnect g_dpReconnect[nvdisp::kDriverOutputs]{};
 const NvCeOps* g_ceOps=nullptr;       // set/cleared under the nv-aux lock
+NvCeReadback g_ceReadback;
 // If the CE semaphore times out, the engine may still access both BOs.
 void* g_glassUncertainSource=nullptr; // keep a single quarantined PRIME until reboot
 int8_t g_glassUncertainDestination=-1;
 uint32_t g_glassUncertainHead=NvGlassHeads;
+int8_t g_softwareUncertainDestination=-1;
+NvLayer g_softwareUncertainLayer{}; // pinned after an unconfirmed DMA read
 bool g_ceVerifyOff=false;             // a read-back mismatch turned the CE path off this boot
 // The compositor loop hook (completion, queued arms, wake time).
 uint64_t g_pollNs=0;uint32_t g_polls=0,g_pollMaxUs=0,g_pollBusy=0;
@@ -265,11 +325,32 @@ uint32_t g_wakeHist[6]{},g_armLineHist[8]{},g_busyHist[5]{};uint64_t g_loopFirst
 // Output 1's desktop rectangle, published for lock-free Info/Count readers.
 uint64_t g_head1Rect=0;   // x | w<<16 | h<<32 | pitch<<48 (pitch in 64-byte units); 0 = not presented
 uint64_t PresentNowNs(){return TscClockAvailable()?TscClockReadNs():ApicTickCount()*1000000ull;}
+struct SlotRows {
+    uint32_t first=0,end=0;
+    void Add(uint32_t y0,uint32_t y1){
+        if(!end||y0<first)first=y0;
+        if(y1>end)end=y1;
+    }
+};
+void TraceSlotWrite(uint32_t head,uint32_t slot,const SlotRows& rows,const char* path){
+    auto& p=g_presenter[head];
+    const uint32_t frame=p.frames+1,previous=p.slotWriteFrame[slot];
+    p.slotWriteFrame[slot]=frame;
+    const uint64_t now=PresentNowNs();
+    if(previous && now-p.lastSlotTrace<10000000000ull)return;
+    p.lastSlotTrace=now;
+    KPrintf("nv-display: slot write head=%u slot=%u rows=%u..%u age=%u first=%u path=%s\n",
+            head,slot,rows.end?rows.first:0,rows.end,previous?frame-previous:0,previous?0:1,path);
+}
+
 // A kernel alias of `bytes` of BAR1 at `vram`, write-combining when PAT slot 4 is WC
 // (the GOP framebuffer setup), else uncached.
 uint32_t* MapBar1Surface(uint64_t vram,uint64_t bytes){
     const uint64_t pages=(bytes+4095)/4096,phys=g_backend.bar1+vram;
-    if(vram+bytes>g_backend.bar1Size)return nullptr;
+    if (vram > g_backend.bar1Size || bytes > g_backend.bar1Size - vram) return nullptr;
+#ifdef BROOK_NV_GSP
+    if (!VmmNvBar1DisplayAlias(g_backend.bar1, vram, bytes)) return nullptr;
+#endif
     const uint64_t cache=VmmFramebufferWriteCombining()?VMM_LEAF_PAT:(VMM_CACHE_DISABLE|VMM_WRITE_THRU);
     const VirtualAddress va=VmmAllocPages(pages,VMM_WRITABLE|VMM_NO_EXEC,MemTag::Device,KernelPid);
     if(!va)return nullptr;
@@ -291,9 +372,20 @@ void NoteFrame(NvPresenterState& p){
 void NoteCpu(NvPresenterState& p,uint64_t t0){
     const uint64_t d=PresentNowNs()-t0;p.cpuNs+=d;if(d/1000>p.cpuMaxUs)p.cpuMaxUs=uint32_t(d/1000);}
 // ---- CE present (head 0): finish the kicked copy. Waits up to budgetUs (0 = check),
-// spot-checks it through BAR1 against the shadow, CPU-copies its rectangles if the copy
-// failed, then flips. False = still running (only with a short budget).
+// spot-checks it through BAR1 against the shadow, then flips. An uncertain
+// completion quarantines its destination and sources. False = still running (only with a short budget).
 constexpr uint32_t kCeWaitUs=100000;
+bool SlotWritableLocked(uint32_t head,int8_t slot,bool ce){
+    auto& f=g_driver.f[head];
+    if(!f.ScanoutOwns(slot)&&!f.HardwareArmed(slot))return true;
+    if(ce){
+        auto& p=g_presenter[head];
+        if(++p.ceWriteOwned<=4)
+            KPrintf("nv-display: blocked CE write head=%u slot=%d front=%d armed=%d retired=%d\n",
+                    head,int(slot),int(f.front),int(f.armed),int(f.retired));
+    }
+    return false;
+}
 bool CeFinishLocked(uint32_t budgetUs){
     auto& p=g_presenter[0];
     if(!p.ceInflight)return true;
@@ -302,7 +394,39 @@ bool CeFinishLocked(uint32_t budgetUs){
     const int r=g_ceOps?g_ceOps->wait(p.ceTicket,budgetUs):-1;
     p.ceWaitNs+=PresentNowNs()-w0;
     if(r==0)return false;
+    if(r<0){
+        g_softwareUncertainDestination=p.ceBb;
+        g_softwareUncertainLayer=p.ceLayerRef;
+        p.ceLayerRef={};
+        p.ceInflight=false;p.ceLayer=false;
+        // The engine may still read the shadow. Its pages stay allocated,
+        // but fall back to the compositor image as the software source.
+        p.shadow=nullptr;p.shadowValid=false;p.shadowContig=false;
+        p.age.InvalidateAll();p.needFull=true;
+        p.pending=DamageRects::Full(p.width,p.height);
+        g_ceOps=nullptr;g_ceVerifyOff=true;
+        KPrintf("nv-display: software CE completion uncertain; quarantining slot %d and its sources\n",int(p.ceBb));
+        return true;
+    }
+    const NvLayer layerRef=p.ceLayerRef;
+    p.ceLayerRef={};
+    if(!f.Live()||!SlotWritableLocked(0,p.ceBb,true)){
+        p.ceInflight=false;p.ceLayer=false;
+        p.age.Stale(p.ceBb);
+        p.pending=DamageRects::Full(p.width,p.height);
+        NvLayerPut(layerRef);
+        return true;
+    }
     uint32_t* dst=p.px[p.ceBb];const uint32_t pitch=p.pitchPx,width=p.width,height=p.height;
+    if (!dst) {
+        p.ceInflight=false;
+        p.ceLayer=false;
+        p.age.Stale(p.ceBb);
+        p.pending=DamageRects::Full(width,height);
+        NvLayerPut(layerRef);
+        return true;
+    }
+    SlotRows rows;
     auto clip=[&](const NvCeRect& q,int32_t* x0,int32_t* y0,int32_t* x1,int32_t* y1){
         *x0=q.x0<0?0:q.x0;*y0=q.y0<0?0:q.y0;*x1=q.x1>int32_t(width)?int32_t(width):q.x1;*y1=q.y1>int32_t(height)?int32_t(height):q.y1;
         return *x1>*x0&&*y1>*y0;};
@@ -327,11 +451,16 @@ bool CeFinishLocked(uint32_t budgetUs){
                 cpuLayer();}
             else if(bo)++p.layerCeFrames;
         }else if(bo)++p.layerCeFrames;
-    }else{g_ceOps=nullptr;++p.ceCpuFrames;KPrintf("nv-display: CE present copy failed; CPU copies from now on\n");
-        for(uint32_t i=0;i<p.ceN;++i)cpu(p.ceRects[i]);
-        cpuLayer();}
+    }
+    NvLayerPut(layerRef);
+    for(uint32_t i=0;i<p.ceN;++i){
+        int32_t x0,y0,x1,y1;
+        if(clip(p.ceRects[i],&x0,&y0,&x1,&y1))rows.Add(y0,y1);
+    }
+    if(bo)rows.Add(p.ceLayerRect.y0,p.ceLayerRect.y1);
     p.ceInflight=false;p.ceLayer=false;
     __asm__ volatile("sfence":::"memory");
+    TraceSlotWrite(0,p.ceBb,rows,r==1&&!g_ceVerifyOff?"software-ce":"software-repair");
     if(f.Present(p.ceBb)<0){g_driver.Tick();return true;}
     ++p.frames;NoteFrame(p);
     return true;
@@ -347,35 +476,49 @@ bool CeFinishLocked(uint32_t budgetUs){
 volatile bool g_head0Fence=false;
 int FlipPendingLocked(uint32_t o,const uint32_t* src,uint32_t srcStride){
     auto& p=g_presenter[o];auto& f=g_driver.f[o];
-    const int8_t bb=f.Back(o==g_glassUncertainHead?g_glassUncertainDestination:-1);
-    if(bb<0){++p.noBuffer;return 0;}
+    if(o==0&&p.ceInflight){(void)CeFinishLocked(kCeWaitUs);return 1;}
+    const DamageRect hole=o==0?p.hole:DamageRect{};
+    struct LayerPin {
+        NvLayer layer{};
+        ~LayerPin(){NvLayerPut(layer);}
+    } layerPin;
+    auto& layer=layerPin.layer;
+    // The software frame omits this rectangle. Keep the last complete
+    // frame until the compositor removes the hole or a complete layer arrives.
+    if(!hole.empty()&&(!NvLayerGet(p.holeSlot,p.holeIdentity,&layer,true)||
+       !nvdisp::LayerFillsHole(hole,layer.w,layer.h,layer.stride))){
+        ++p.layerMissing;
+        p.holeFlipped=false;
+        return 0;
+    }
+    const int8_t excluded=o==g_glassUncertainHead?g_glassUncertainDestination:
+                          o==0?g_softwareUncertainDestination:-1;
+    const bool single=g_backend.StaticBar1();
+    if (single && f.retired==0) f.ReleaseRetired(g_backend.rd(nvdisp::RegLoadvCounter(f.head)));
+    const int8_t bb=single?0:f.Back(excluded);
+    if(bb<0||!p.px[bb]||bb==excluded){++p.noBuffer;return 0;}
+    const bool ce=!single&&o==0&&g_ceOps&&!g_ceVerifyOff&&p.shadow&&p.shadowValid;
+    // Static mode software writes only the retained slot. Once it is the
+    // sole scanning slot, copying there deliberately allows tearing.
+    const bool scanning=single&&f.front==bb&&f.armed<0&&f.queued<0;
+    if(!scanning&&!SlotWritableLocked(o,bb,ce)){++p.noBuffer;return 0;}
+    if(p.glassEpoch[bb])p.age.Stale(bb);
     p.glassEpoch[bb]=0;
     const uint32_t width=p.width,height=p.height;
     uint32_t* dst=p.px[bb];const uint32_t pitch=p.pitchPx;
+    SlotRows rows;
     uint64_t bytes=0;const uint64_t c0=PresentNowNs();
     auto copy=[&](const DamageRect& r){
         const int32_t x0=r.x0<0?0:r.x0,y0=r.y0<0?0:r.y0;
         const int32_t x1=r.x1>int32_t(width)?int32_t(width):r.x1,y1=r.y1>int32_t(height)?int32_t(height):r.y1;
         if(x1<=x0||y1<=y0)return;
         for(int32_t y=y0;y<y1;++y)__builtin_memcpy(dst+uint64_t(y)*pitch+x0,src+uint64_t(y)*srcStride+x0,uint64_t(x1-x0)*4);
+        rows.Add(y0,y1);
         bytes+=uint64_t(x1-x0)*4*uint32_t(y1-y0);
     };
-    const bool ce=o==0&&g_ceOps&&!g_ceVerifyOff&&p.shadow&&p.shadowValid;
-    if(ce&&p.ceInflight){(void)CeFinishLocked(kCeWaitUs);return 1;}   // that frame flips now; pending waits for the next idle poll
     bool kicked=false;
-    // Zero-copy step 2: the hole is left out of every copy and filled from the window's layer
-    // last (looked up under the nv-aux lock, which its retire takes, so it stays valid until
-    // the copy is finished). A vanished layer leaves the hole as the copies left it.
-    NvLayer layer{};DamageRect lrect{};
-    const DamageRect hole=o==0?p.hole:DamageRect{};
-    if(!hole.empty()){
-        if(NvLayerGet(p.holeSlot,p.holeIdentity,&layer,false)){
-            lrect=DamageRect{hole.x0,hole.y0,hole.x0+int32_t(layer.w),hole.y0+int32_t(layer.h)};
-            if(lrect.x1>hole.x1)lrect.x1=hole.x1;
-            if(lrect.y1>hole.y1)lrect.y1=hole.y1;
-            if(lrect.empty())layer=NvLayer{};
-        }else ++p.layerMissing;
-    }
+    // Retiring the layer takes the nv-aux lock before releasing its backing.
+    const DamageRect& lrect=hole;
     const uint32_t* bo=layer.phys?reinterpret_cast<const uint32_t*>(PhysToVirt(PhysicalAddress(layer.phys)).raw()):nullptr;
     auto copyOutside=[&](const DamageRect& r){nvdisp::ForEachOutside(r,hole,copy);};
     if(ce){
@@ -392,7 +535,8 @@ int FlipPendingLocked(uint32_t o,const uint32_t* src,uint32_t srcStride){
             if(bo){job.layer_phys=layer.phys;job.layer_stride=layer.stride;job.layer_dst=NvCeRect{lrect.x0,lrect.y0,lrect.x1,lrect.y1};}
             r=g_ceOps->kick(job,&ceBytes,&ticket);}
         if(r==1){kicked=true;bytes+=ceBytes;p.ceBytes+=ceBytes;++p.ceKicks;p.ceInflight=true;p.ceBb=bb;p.ceTicket=ticket;p.ceN=n;
-            p.ceLayer=bo!=nullptr;p.ceLayerRect=lrect;p.ceLayerPhys=layer.phys;p.ceLayerStride=layer.stride;}
+            p.ceLayer=bo!=nullptr;p.ceLayerRect=lrect;p.ceLayerPhys=layer.phys;p.ceLayerStride=layer.stride;
+            p.ceLayerRef=layer;layer.life=nullptr;}
         else{if(r<0){g_ceOps=nullptr;KPrintf("nv-display: CE present kick failed; CPU copies from now on\n");}
             if(n)++p.ceCpuFrames;for(uint32_t i=0;i<n;++i)copy(DamageRect{p.ceRects[i].x0,p.ceRects[i].y0,p.ceRects[i].x1,p.ceRects[i].y1});
             if(bo){nvdisp::CopyLayerRect(dst,pitch,lrect,bo,layer.stride/4);++p.layerCpuFrames;bytes+=uint64_t(lrect.x1-lrect.x0)*4*uint32_t(lrect.y1-lrect.y0);}}
@@ -405,7 +549,9 @@ int FlipPendingLocked(uint32_t o,const uint32_t* src,uint32_t srcStride){
     __asm__ volatile("sfence":::"memory");
     {const uint64_t c1=PresentNowNs();p.copyNs+=c1-c0;p.copiedBytes+=bytes;if((c1-c0)/1000>p.copyMaxUs)p.copyMaxUs=uint32_t((c1-c0)/1000);}
     if(kicked)return 1;   // CeFinishLocked flips it
-    if(f.Present(bb)<0){g_driver.Tick();return g_driver.Live(o)?0:-1;}
+    if(bo)rows.Add(lrect.y0,lrect.y1);
+    TraceSlotWrite(o,bb,rows,"software-cpu");
+    if(!scanning&&f.Present(bb)<0){g_driver.Tick();return g_driver.Live(o)?0:-1;}
     ++p.frames;NoteFrame(p);
     return 1;
 }
@@ -435,10 +581,14 @@ int PresentOutput(uint32_t o,const uint32_t* src,uint32_t srcStride,const Damage
     if(!SpinLockTryAcquire(lock)){++p.busy;return kPresenterBusy;}
     auto& f=g_driver.f[o];
     if(!p.active||!g_driver.Live(o)){SpinLockRelease(lock);return -1;}
+    if(g_dpReconnect[o].drain){SpinLockRelease(lock);return kPresenterBusy;}
     g_driver.Tick();
     if(!g_driver.Live(o)){SpinLockRelease(lock);return -1;}
     const uint32_t width=p.width,height=p.height;
-    if(o==0&&p.ceInflight)(void)CeFinishLocked(kCeWaitUs);   // the copy reads the shadow the diff is about to update
+    if(o==0&&p.ceInflight&&!CeFinishLocked(kCeWaitUs)){
+        SpinLockRelease(lock);
+        return kPresenterBusy; // defer the shadow update until CE stops reading it
+    }
     DamageRects input=damageIn;
     if(p.needFull){input=DamageRects::Full(width,height);p.needFull=false;}
     // Only what really changed against the shadow goes over the link (D3).
@@ -583,6 +733,7 @@ uint32_t NvPrimaryPoll(){
         // buffer equals the shadow here (between frames), so it is the copy source.
         for(uint32_t o=0;o<2;++o){
             auto& p=g_presenter[o];
+            if(g_dpReconnect[o].drain)continue;
             if(!p.active||!g_driver.Live(o)||(p.pending.empty()&&!p.pending.full&&!(o==0&&HoleNeedsFlip(p)))||g_driver.f[o].state!=nvdisp::FlipState::Idle||p.ceInflight)continue;
             if(o==0&&__atomic_load_n(&g_head0Fence,__ATOMIC_ACQUIRE))continue;
             uint32_t stride=0;const uint32_t* src=CompositorPresentSource(&stride);
@@ -600,7 +751,9 @@ uint32_t NvPrimaryPoll(){
     return ms;
 }
 // Zero-copy step 2 hooks (compositor thread).
-bool NvDirectAvailable(){const auto& p=g_presenter[0];
+bool NvDirectAvailable(){
+    if (g_backend.StaticBar1()) return false;
+    const auto& p=g_presenter[0];
     return !g_directOff&&p.active&&p.shadow&&g_ceOps&&!g_ceVerifyOff&&g_driver.Live(0);}
 void NvSetHole(const CompositorDirectHole* h){if(h){g_holeReq=*h;g_holeReqOn=true;}else g_holeReqOn=false;}
 // A captured frame: the hole as the front buffer shows it (through BAR1), alpha forced.
@@ -626,15 +779,18 @@ void NvPanicHook(){
     if(!g_runnersBuilt||!g_presenter[0].active||!g_driver.Live(0))return;
     auto& f=g_driver.f[0];
     if(f.front==0&&f.armed<0)return;
-    f.state=nvdisp::FlipState::Idle;f.queued=-1;f.armed=-1;f.paced=false;(void)f.Present(0);
+    f.state=nvdisp::FlipState::Idle;f.queued=-1;f.armed=-1;f.paced=false;
+    if (g_backend.StaticBar1()) f.Arm(0);
+    else (void)f.Present(0);
 }
 bool MapPresenter(NvPresenterState& p,nvdisp::NvWindowFlipper<LiveBackend>& f,const nvdisp::Surface& third){
     const nvdisp::Surface& a=f.surf[0];
     const uint64_t bytes=uint64_t(a.pitch)*a.height;
     if(!p.px[0]){p.px[0]=MapBar1Surface(a.vram,bytes);p.px[1]=MapBar1Surface(f.surf[1].vram,bytes);}
     if(third.vram&&!p.px[2])p.px[2]=MapBar1Surface(third.vram,bytes);
-    if(!p.px[0]||!p.px[1])return false;
-    if(third.vram&&p.px[2])f.SetThird(third);
+    const bool single=g_backend.StaticBar1();
+    if(!p.px[0]||(!single&&!p.px[1]))return false;
+    if(third.vram&&(p.px[2]||single))f.SetThird(third);
     p.vram[0]=a.vram;p.vram[1]=f.surf[1].vram;p.vram[2]=third.vram;
     p.nbuf=f.nbuf;p.pitchPx=a.pitch/4;p.width=a.width;p.height=a.height;
     p.age.Reset();p.lastUs=0;p.needFull=false;
@@ -651,16 +807,31 @@ bool MapPresenter(NvPresenterState& p,nvdisp::NvWindowFlipper<LiveBackend>& f,co
     p.pending=DamageRects{};
     return true;
 }
+// Preserve the primary GOP frame and clear every other mapped slot before
+// handing the ring to the presenter. The age tracker still repairs stale slots.
+void ClearPresenterSlots(uint32_t head,uint32_t first){
+    auto& p=g_presenter[head];
+    p.lastSlotTrace=0;
+    for(auto& frame:p.slotWriteFrame)frame=0;
+    const uint64_t count=uint64_t(p.pitchPx)*p.height;
+    for(uint32_t slot=first;slot<p.nbuf;++slot) {
+        if (!p.px[slot]) continue;
+        for(uint64_t i=0;i<count;++i)p.px[slot][i]=0xff000000u;
+    }
+    __asm__ volatile("sfence":::"memory");
+    KPrintf("nv-display: slot clear head=%u slots=%u..%u rows=0..%u\n",head,first,p.nbuf,p.height);
+}
 // Called with the nv-aux lock held.
 bool PresenterOnLocked(){
     auto& p=g_presenter[0];
     if(p.active)return true;
     // An abandoned Glass destination still belongs to the old CE work.
-    if(g_glassUncertainHead==0)return false;
+    if(g_glassUncertainHead==0||g_softwareUncertainDestination>=0)return false;
     if(!g_driver.Up0())return false;
     auto& f=g_driver.f[0];
     if(!MapPresenter(p,f,g_driver.HeadZeroThird())){KPrintf("nv-display: BAR1 surface mapping failed\n");(void)g_driver.Down0();return false;}
     // A holds the last GOP frame (AgeRepair::Reset); B and the third are stale.
+    ClearPresenterSlots(0,1);
     p.active=true;g_driver.out0External=true;
     DisplaySetPanicHook(NvPanicHook);
     KPrintf("nv-display: head 0 presents by flipping (%u buffers), WC=%d\n",p.nbuf,VmmFramebufferWriteCombining()?1:0);
@@ -683,9 +854,7 @@ bool Presenter1OnLocked(){
     // first head-1 present (after /nix mounts: seconds, or a long boot-time e2fsck) head 1 would
     // show them (27 Nov: "full-screen corruption on the second monitor during the disk repair").
     // Clear every head-1 buffer to black first. The age repair still treats them as stale.
-    {const uint64_t px=uint64_t(p.pitchPx)*p.height;
-     for(uint32_t b=0;b<3;++b)if(p.px[b])for(uint64_t i=0;i<px;++i)p.px[b][i]=0xff000000u;
-     __asm__ volatile("sfence":::"memory");}
+    ClearPresenterSlots(1,0);
     p.age.Stale(0);   // C held the bring-up test pattern, not a desktop frame
     p.active=true;g_driver.out1External=true;
     KPrintf("nv-display: head 1 presents by flipping (%u buffers) as output 2 at x=%u\n",p.nbuf,g_presenter[0].width);
@@ -715,7 +884,14 @@ void PresenterStatus(){
         l.raw("],\"cpu_ms\":");l.dec(p.cpuNs/1000000);l.raw(",\"cpu_max_us\":");l.dec(p.cpuMaxUs);l.raw("}\n");
         DebugChannelSend(l.t);
     }
+    if (g_backend.StaticBar1()) {
+        nvdisp::NvDisplayDriver<LiveBackend>::Line l;
+        l.raw("{\"nv_display\":\"bar1_pool\",\"blocked_test_fills\":");
+        l.dec(__atomic_load_n(&g_backend.blockedBar1Fills,__ATOMIC_RELAXED));l.raw("}\n");
+        DebugChannelSend(l.t);
+    }
 }
+nvdisp::UnderflowTotals g_underflow{};   // `nv-disp underflow` running totals (nv-aux lock)
 // `driver desktop stats [reset]`: per-head counters over a window (pacing, LOADV, CPU).
 struct StatsMark{uint64_t us=0,pollNs=0;uint32_t polls=0;
     uint32_t presents[2]{},completes[2]{},replaced[2]{},loadv[2]{},frames[2]{},hist[2][4]{};uint64_t vblanks[2]{},cpuNs[2]{};};
@@ -765,6 +941,16 @@ void PresenterStats(bool reset){
             ce.raw(",\"glass_quarantined\":");ce.dec(g_glassUncertainHead==o?1:0);
             ce.raw("}\n");DebugChannelSend(ce.t);
         }
+        {   // lifetime counters, including lock misses outside nv-aux
+            nvdisp::NvDisplayDriver<LiveBackend>::Line retry;
+            retry.raw("{\"nv_display\":\"stats_glass_retry\",\"output\":");retry.dec(o);
+            retry.raw(",\"aux_busy\":");retry.dec(__atomic_load_n(&p.glassAuxBusy,__ATOMIC_RELAXED));
+            retry.raw(",\"ce_busy\":");retry.dec(p.glassCeBusy);
+            retry.raw(",\"slot_busy\":");retry.dec(p.glassSlotBusy);
+            retry.raw(",\"ce_write_owned\":");retry.dec(p.ceWriteOwned);
+            retry.raw(",\"software_ce_quarantined\":");retry.dec(o==0&&g_softwareUncertainDestination>=0);
+            retry.raw("}\n");DebugChannelSend(retry.t);
+        }
         if(o==0){
             nvdisp::NvDisplayDriver<LiveBackend>::Line zc;const NvLayerStats ls=NvLayerStatsGet();
             zc.raw("{\"nv_display\":\"stats_direct\",\"direct_frames\":");zc.dec(p.directFrames);zc.raw(",\"layer_ce\":");zc.dec(p.layerCeFrames);
@@ -795,6 +981,7 @@ void PresenterStats(bool reset){
         for(uint32_t i=0;i<6;++i){if(i)t.raw(",");t.dec(g_wakeHist[i]);}t.raw("],\"arm_line\":[");
         for(uint32_t i=0;i<8;++i){if(i)t.raw(",");t.dec(g_armLineHist[i]);}t.raw("],\"busy\":[");
         for(uint32_t i=0;i<5;++i){if(i)t.raw(",");t.dec(g_busyHist[i]);}t.raw("]}\n");DebugChannelSend(t.t);}
+    {nvdisp::JsonBuf<512> u;nvdisp::UnderflowTotalsJson(u,g_underflow);DebugChannelSend(u.t);} // lifetime; no RM control here
     l.raw("{\"nv_display\":\"stats_poll\",\"us\":");l.dec(us);l.raw(",\"polls\":");l.dec(now.polls-a.polls);
     l.raw(",\"poll_busy\":");l.dec(g_pollBusy);l.raw(",\"poll_cpu_us\":");l.dec((now.pollNs-a.pollNs)/1000);l.raw(",\"poll_max_us\":");l.dec(g_pollMaxUs);l.raw("}\n");
     DebugChannelSend(l.t);
@@ -804,9 +991,282 @@ bool MarkerSet(const char* path){auto* f=VfsOpen(path,VFS_O_STREAM);if(!f)return
     VnodeStat st{};uint64_t offset=0;char t[2]{};bool ok=!VfsStat(f,&st)&&!st.isDir&&!st.isSymlink&&st.size==2&&
         VfsRead(f,t,2,&offset)==2&&t[0]=='1'&&t[1]=='\n';VfsRelease(f);return ok;}
 bool FileExists(const char* path){auto* f=VfsOpen(path,VFS_O_STREAM);if(!f)return false;VfsRelease(f);return true;}
+// Board routes from the same pinned VBIOS as the head-1 bring-up. Validate
+// each ARM DP protocol/attachment before touching its AUX channel.
+struct DpWatchRoute { uint8_t aux, sor, link, dcb; };
+constexpr DpWatchRoute kDpWatchRoutes[] = {{3, 1, 2, 0}, {4, 2, 1, 4}};
+nvdisp::DpLinkWatch g_dpWatch[2]{};
+uint64_t g_dpEdidRetry[2]{};
+nvdisp::DpEdidRead g_dpEdidRead[2]{};
+bool g_dpWatchEnabled = false;
+bool g_dpRecoverEnabled = false;
+uint32_t g_dpWatchBusy = 0;
+uint32_t g_dpWatchEvents = 0;
+
+const char* DpWatchStateName(nvdisp::DpLinkState state)
+{
+    switch (state) {
+    case nvdisp::DpLinkState::Idle: return "inactive";
+    case nvdisp::DpLinkState::RouteMismatch: return "route-mismatch";
+    case nvdisp::DpLinkState::Disconnected: return "disconnected";
+    case nvdisp::DpLinkState::Unreadable: return "unreadable";
+    case nvdisp::DpLinkState::Untrained: return "untrained";
+    case nvdisp::DpLinkState::Trained: return "trained";
+    }
+    return "unknown";
+}
+
+struct DpWatchIo {
+    uint32_t rd(uint32_t reg) { return g_backend.rd(reg); }
+    void wr(uint32_t reg, uint32_t value) { g_backend.wr(reg, value); }
+    void udelay(uint32_t us) {
+        const uint64_t end = g_backend.nowUs() + us;
+        while (g_backend.nowUs() < end) g_backend.relax();
+    }
+};
+
+bool DpRouteAttached(unsigned head)
+{
+    const auto route = kDpWatchRoutes[head];
+    const uint32_t arm = g_backend.rd(nvdisp::RegArm(nvdisp::kChidCore,
+                                           nvdisp::c57d::SorSetControl(route.sor)));
+    return (arm & 0xffu) == (1u << head) &&
+           ((arm >> 8) & 15u) == (route.link == 1 ? nvdisp::c57d::SOR_PROTOCOL_DP_A
+                                                : nvdisp::c57d::SOR_PROTOCOL_DP_B);
+}
+
+bool DpCanRetrain(unsigned head)
+{
+    return g_driver.f[head].state == nvdisp::FlipState::Idle && !g_presenter[head].ceInflight &&
+           !(g_glassUncertainSource && g_glassUncertainHead == head);
+}
+
+template<typename Io>
+bool ReadDpExact(NvAux<Io>& aux, uint32_t address, uint8_t* bytes, uint32_t size,
+                 uint32_t attempts = 1)
+{
+    uint32_t length = size;
+    return aux.Xfer(kAuxNativeRead, address, bytes, length, attempts) == 0 && length == size;
+}
+
+template<typename Io>
+bool DpFixedSst(NvAux<Io>& aux)
+{
+    uint8_t mst = 0, repeaters = 0;
+    return ReadDpExact(aux, 0x111, &mst, 1) && !(mst & 1u) &&
+           (!ReadDpExact(aux, 0xf0002, &repeaters, 1) || !repeaters);
+}
+
+bool PollDisplayLink(unsigned head, uint64_t now, bool hpdEvent)
+{
+    using nvdisp::DpLinkState;
+    auto& watch = g_dpWatch[head];
+    auto& reconnect = g_dpReconnect[head];
+    if (!hpdEvent && !reconnect.drain && now < watch.nextSample) return false;
+    const auto route = kDpWatchRoutes[head];
+    const bool attached = DpRouteAttached(head);
+    DpLinkState state = DpLinkState::Idle;
+    uint8_t status[6]{};
+    bool edidChanged = false, edidRead = false, edidTried = false;
+    unsigned lanes = 0;
+    uint8_t rate = 0, caps[4]{};
+    bool train = false;
+    const bool wasDraining = reconnect.drain;
+    reconnect.drain = false;
+    const bool active = g_presenter[head].active && g_driver.Live(head);
+    if (active && !attached) state = DpLinkState::RouteMismatch;
+    if (active && attached) {
+        DpWatchIo io;
+        NvAux<DpWatchIo> aux{io, route.aux};
+        if (!(aux.R(0xd958) & 0x10000000u)) state = DpLinkState::Disconnected;
+        else {
+            state = DpLinkState::Unreadable;
+            const int acquired = aux.Acquire();
+            if (acquired == 0) {
+                // SINK_COUNT through ADJUST_REQUEST. Keep per-transaction
+                // retries low: flips and RM share this lock.
+                uint8_t link[2]{};
+                const bool config = ReadDpExact(aux, 0x100, link, sizeof(link));
+                if (config) {
+                    lanes = link[1] & 0x1f;
+                    rate = link[0];
+                }
+                if (ReadDpExact(aux, 0x202, status, sizeof(status))) {
+                    state = !config ? DpLinkState::Unreadable :
+                        nvdisp::DpLinkTrained(status, lanes) ? DpLinkState::Trained : DpLinkState::Untrained;
+                    const bool entering = watch.state != state;
+                    const bool upd = (status[2] & 0xc0u) != 0;
+                    const bool newUpdate = upd && !watch.lastUpdate;
+                    const bool edidDue = entering || ((watch.needEdid || hpdEvent || newUpdate) &&
+                                                      now >= g_dpEdidRetry[head]);
+                    if (config && edidDue) {
+                        edidTried = true;
+                        g_dpEdidRetry[head] = now + 5000;
+                        g_dpEdidRead[head] = nvdisp::ReadDpEdid(aux, [] { return g_backend.nowUs(); });
+                        edidRead = g_dpEdidRead[head].Valid();
+                        if (edidRead) edidChanged = watch.Edid(g_dpEdidRead[head].hash);
+                    }
+                    if (g_dpRecoverEnabled && state == DpLinkState::Untrained &&
+                        reconnect.CanTrain(now, watch.edidValid, watch.edidHash) &&
+                        ReadDpExact(aux, 0, caps, sizeof(caps)) && caps[0] >= 0x11 &&
+                        caps[1] >= reconnect.rate && (caps[2] & 0x1f) >= reconnect.lanes &&
+                        DpFixedSst(aux)) {
+                        if (!DpCanRetrain(head)) {
+                            // One worker interval for a pending copy or UPDATE to drain.
+                            reconnect.drain = !wasDraining;
+                        } else {
+                            uint8_t d0 = 1;
+                            uint32_t length = 1;
+                            const int rc = aux.Xfer(kAuxNativeWrite, nvdisp::kDpcdPower, &d0, length, 3);
+                            if (!rc) {
+                                io.udelay(1000);
+                                train = true;
+                            } else {
+                                reconnect.Attempt(now, 0);
+                                KPrintf("nv-dp-watch: head=%u D0 failed=%d try=%u\n",
+                                        head, rc, reconnect.attempts);
+                            }
+                        }
+                    }
+                }
+                aux.Release();
+            } else if (acquired == -17) aux.Release(); // our grant timed out
+        }
+    }
+    const bool update = (status[2] & 0xc0u) != 0;
+    const auto previous = watch.state;
+    const bool changed = watch.Sample(now, state, update);
+    if (edidRead) watch.needEdid = false;
+    else if (hpdEvent || edidTried) watch.needEdid = true;
+    if (changed || edidChanged)
+        KPrintf("nv-dp-watch: head=%u aux=%u %s -> %s lanes=%u dpcd=%02x%02x%02x edid_changed=%u\n",
+                head, route.aux, DpWatchStateName(previous), DpWatchStateName(state), lanes,
+                status[0], status[1], status[2], unsigned(edidChanged));
+    if (!g_dpRecoverEnabled) return false;
+    if (changed && state == DpLinkState::Disconnected) reconnect.NewDisconnect();
+    if (changed && previous == DpLinkState::Trained) reconnect.needsRepaint = true;
+    const bool trained = state == DpLinkState::Trained &&
+        nvdisp::DpLinkConfigValid(rate, lanes);
+    if (trained) {
+        reconnect.Remember(rate, lanes);
+        // Capture a baseline only from a confirmed, live sink. Stale EDID
+        // from a previous attachment remains useful to reject a known mismatch.
+        if (edidRead) reconnect.RememberEdid(watch.edidHash);
+    }
+    if (reconnect.Observe(trained && rate == reconnect.rate && lanes == reconnect.lanes)) {
+        auto& presenter = g_presenter[head];
+        presenter.needFull = true;
+        presenter.shadowValid = false;
+        presenter.age.Reset();
+        return true;
+    }
+#if defined(BROOK_NV_GSP)
+    if (train) {
+        uint32_t retryMs = 0;
+        const char* stage = "";
+        const bool ok = NvGspDpRetrainLocked(head, route.sor, route.link,
+                                            reconnect.rate, reconnect.lanes, caps[2], caps[3],
+                                            retryMs, stage);
+        reconnect.Attempt(now, retryMs);
+        KPrintf("nv-dp-watch: head=%u RM retrain=%u stage=%s try=%u retry_ms=%u\n",
+                head, unsigned(ok), stage, reconnect.attempts, retryMs);
+    }
+#else
+    (void)train;
+#endif
+    return false;
+}
+
+void DpWatchThread(void*)
+{
+    for (;;) {
+        SchedulerSleepMs(g_dpRecoverEnabled ? 100 : 1000);
+        SpinLock* lock = NvAuxSharedLock();
+        if (!SpinLockTryAcquire(lock)) {
+            __atomic_add_fetch(&g_dpWatchBusy, 1u, __ATOMIC_RELAXED);
+            continue;
+        }
+        const uint64_t now = ApicTickCount();
+        bool hpdEvent = false, repaint = false;
+#if defined(BROOK_NV_GSP)
+        if (g_dpRecoverEnabled) {
+            hpdEvent = NvGspDpTakeEventsLocked() != 0;
+            if (hpdEvent) ++g_dpWatchEvents;
+        }
+#endif
+        for (unsigned head = 0; head < 2; ++head) repaint |= PollDisplayLink(head, now, hpdEvent);
+        SpinLockRelease(lock);
+        if (repaint) { CompositorMarkDirty(); CompositorWake(); }
+    }
+}
+
+void StartDpWatch()
+{
+    if (!MarkerSet("/etc/nv-dp-link-watch")) return;
+    SpinLock* lock = NvAuxSharedLock();
+    SpinLockAcquire(lock);
+    const bool match = ReadVbios() &&
+        nvdisp::VbiosHash(nvdisp::Vbios{g_vbios, sizeof(g_vbios)}) == kVbiosHash;
+    SpinLockRelease(lock);
+    if (!match) { KPrintf("nv-dp-watch: board routes not qualified\n"); return; }
+#if defined(BROOK_NV_GSP)
+    if (g_dpRecoverEnabled) {
+        SpinLockAcquire(lock);
+        const bool events = NvGspDpSubscribeLocked();
+        SpinLockRelease(lock);
+        KPrintf("nv-dp-watch: RM HPD and IRQ subscription %s\n", events ? "ready" : "incomplete");
+    }
+#endif
+    if (auto* thread = KernelThreadCreate("nv_dp_watch", DpWatchThread, nullptr, 3)) {
+        __atomic_store_n(&g_dpWatchEnabled, true, __ATOMIC_RELEASE);
+        SchedulerAddProcess(thread);
+    } else KPrintf("nv-dp-watch: thread start failed\n");
+}
+
+void DpWatchStatus()
+{
+    SpinLock* lock = NvAuxSharedLock();
+    SpinLockAcquire(lock);
+    const nvdisp::DpLinkWatch snapshot[] = {g_dpWatch[0], g_dpWatch[1]};
+    const nvdisp::DpReconnect recovery[] = {g_dpReconnect[0], g_dpReconnect[1]};
+    const nvdisp::DpEdidRead edid[] = {g_dpEdidRead[0], g_dpEdidRead[1]};
+    const uint32_t events = g_dpWatchEvents;
+    SpinLockRelease(lock);
+    for (unsigned head = 0; head < 2; ++head) {
+        const auto& watch = snapshot[head];
+        BridgeReplyBuffer<DebugChannelSend> line;
+        line.text("{\"nv_dp_watch\":1,");
+        line.field("enabled", __atomic_load_n(&g_dpWatchEnabled, __ATOMIC_ACQUIRE));
+        line.text(","); line.field("head", head);
+        line.text(","); line.field("aux", kDpWatchRoutes[head].aux);
+        line.text(",\"state\":"); line.quoted(DpWatchStateName(watch.state));
+        line.text(","); line.field("losses", watch.losses);
+        line.text(","); line.field("reconnects", watch.reconnects);
+        line.text(","); line.field("sink_updates", watch.sinkUpdates);
+        line.text(","); line.field("edid_changes", watch.edidChanges);
+        line.text(","); line.field("edid_valid", watch.edidValid);
+        line.text(","); line.field("hpd_irq_wakes", events);
+        line.text(","); line.field("train_tries", recovery[head].attempts);
+        line.text(","); line.field("confirm_samples", recovery[head].confirmed);
+        line.text(","); line.field("busy", __atomic_load_n(&g_dpWatchBusy, __ATOMIC_RELAXED));
+        line.text(",\"edid_result\":"); line.quoted(edid[head].stage ? edid[head].stage : "ok");
+        line.text(","); line.field("edid_block", edid[head].block);
+        line.text(","); line.field("edid_errno", edid[head].error < 0 ? -edid[head].error : edid[head].error);
+        line.text(","); line.field("saved_rate", recovery[head].rate);
+        line.text(","); line.field("saved_lanes", recovery[head].lanes);
+        line.text("}\n"); line.send();
+    }
+}
+
 void DesktopStartThread(void*){
+#if defined(BROOK_NV_GSP)
+    const bool recover = MarkerSet("/etc/nv-dp-reconnect");
+#endif
     SpinLock* lock=NvAuxSharedLock();
     SpinLockAcquire(lock);
+#if defined(BROOK_NV_GSP)
+    g_dpRecoverEnabled = recover;
+#endif
     EnsureRunners();
     bool ok=Configure();
     if(ok){g_driver.b=&g_backend;g_driver.r0=&g_runner;g_driver.r1=&g_head;ok=PresenterOnLocked();}
@@ -826,6 +1286,7 @@ void DesktopStartThread(void*){
 #if defined(BROOK_NV_GSP)
     NvGspAutostart();   // GSP-RM (p4 keep-display) + CE present, unless /etc/nv-gsp-no-autostart
 #endif
+    StartDpWatch();
 }
 
 } // namespace
@@ -862,6 +1323,29 @@ void NvDispSnapLocked(const char* why){
 void NvDispSnap(const char* why){SpinLock* lock=NvAuxSharedLock();SpinLockAcquire(lock);NvDispSnapLocked(why);SpinLockRelease(lock);}
 namespace { void SnapOnFail(uint32_t){NvDispSnapLocked("flip-failed");} }
 void NvDispSetCePresent(const NvCeOps* ops){if(!ops&&g_presenter[0].ceInflight)(void)CeFinishLocked(kCeWaitUs);g_ceOps=ops;}
+void NvDispSetCeReadback(const NvCeOps* ops) { g_ceReadback.SetOps(ops); }
+// nv_disp_live.h. Every input is written by its owner under the nv-aux lock (presenter, driver
+// output, link watch) or g_dpIdleLock (dp-idle) and read here with single atomic loads, so a
+// reader may see a state one transition old: the perf hold debounces "asleep" for 10 s.
+uint32_t NvDispAwakeHeads(){
+    const uint32_t blanked=DpIdleBlankedAux();
+    // dp-idle sleeps only the sink it manages, but it fires on user idleness: once it has, nobody
+    // is watching the other head either, so the desktop counts as asleep (no P0 hold overnight
+    // because a second monitor stayed lit). Activity wakes dp-idle's sink and with it the hold.
+    if(blanked!=~0u)return 0;
+    const bool watch=__atomic_load_n(&g_dpWatchEnabled,__ATOMIC_ACQUIRE);
+    uint32_t mask=0;
+    for(uint32_t h=0;h<nvdisp::kDriverOutputs;++h){
+        if(!__atomic_load_n(&g_presenter[h].active,__ATOMIC_ACQUIRE))continue;   // the desktop presents here
+        if(__atomic_load_n(reinterpret_cast<const uint8_t*>(&g_driver.out[h]),__ATOMIC_ACQUIRE)!=uint8_t(nvdisp::OutState::Live))continue;
+        const uint32_t aux=kDpWatchRoutes[h].aux;
+        if(NvAuxSinkDetect(aux)==0)continue;                      // HPD low: unplugged, KVM away, monitor off
+        if(watch){const auto s=nvdisp::DpLinkState(__atomic_load_n(reinterpret_cast<const uint8_t*>(&g_dpWatch[h].state),__ATOMIC_ACQUIRE));
+            if(s!=nvdisp::DpLinkState::Trained&&s!=nvdisp::DpLinkState::Idle)continue;}   // lost, untrained, unreadable, mismatch
+        mask|=1u<<h;
+    }
+    return mask;
+}
 
 static bool NvGlassReadyLocked(uint32_t head){
     return head<NvGlassHeads && g_ceOps && !g_ceVerifyOff && !g_glassUncertainSource &&
@@ -870,6 +1354,7 @@ static bool NvGlassReadyLocked(uint32_t head){
               !__atomic_load_n(&g_head0Fence,__ATOMIC_ACQUIRE));
 }
 
+bool NvDispRmBoot(){return g_dispRmBoot;}
 bool NvGlassAvailable(){
     SpinLock* lock=NvAuxSharedLock();
     if(!SpinLockTryAcquire(lock))return false;
@@ -892,21 +1377,27 @@ int64_t NvGlassPresent(uint32_t head,void* prime,uint32_t width,uint32_t height,
        video>~uint64_t{0}-crop.offset)return -22;
 
     SpinLock* lock=NvAuxSharedLock();
-    if(!SpinLockTryAcquire(lock))return -11;
+    if(!SpinLockTryAcquire(lock)){
+        __atomic_add_fetch(&g_presenter[head].glassAuxBusy,uint64_t{1},__ATOMIC_RELAXED);
+        return -11;
+    }
     const int64_t result=[&]() -> int64_t {
         auto& p=g_presenter[head];
         auto& f=g_driver.f[head];
         if(!NvGlassReadyLocked(head))return -95;
+        if(g_dpReconnect[head].drain)return -11;
         const uint64_t second=__atomic_load_n(&g_head1Rect,__ATOMIC_ACQUIRE);
         if(rect.w!=p.width || rect.h!=p.height || rect.y ||
            rect.x!=int32_t(head ? second&0xffff : 0))return -116;
         g_driver.Tick();
         if(!g_driver.Live(head))return -95;
         // The legacy head-0 presenter shares this CE channel.
-        if(g_presenter[0].ceInflight && !CeFinishLocked(kCeWaitUs))return -11;
+        if(g_presenter[0].ceInflight && !CeFinishLocked(kCeWaitUs)){++p.glassCeBusy;return -11;}
         if(!NvGlassReadyLocked(head))return -95;
-        const int8_t bb=f.Back();
-        if(bb<0)return -11;
+        // Leave the emergency CPU slot available even if a CE copy is
+        // abandoned and its destination is quarantined.
+        const int8_t bb=f.Back(g_backend.StaticBar1()?0:-1);
+        if(bb<0||!SlotWritableLocked(head,bb,true)){++p.glassSlotBusy;return -11;}
         NvCeJob job{};
         job.width=rect.w;job.height=rect.h;
         job.dst_vram=p.vram[bb];job.dst_pitch=p.pitchPx*4;
@@ -937,15 +1428,38 @@ int64_t NvGlassPresent(uint32_t head,void* prime,uint32_t width,uint32_t height,
 
         // Ages describe CPU buffers, so every buffer must be repaired on
         // demand when that producer takes the head back.
-        p.age.Reset();p.shadowValid=false;p.needFull=true;
+        p.age.InvalidateAll();p.shadowValid=false;p.needFull=true;
         p.pending=DamageRects{};p.hole=DamageRect{};p.holeFlipped=false;
         p.glassEpoch[bb]=epoch;
+        TraceSlotWrite(head,bb,{0,p.height},"glass-ce");
         if(f.Present(bb)<0)return -5;
         ++p.frames;++p.glassFrames;p.glassBytes+=bytes;NoteFrame(p);
         return 0;
     }();
     SpinLockRelease(lock);
     return result;
+}
+
+// One boot-lifetime staging buffer. The readback state prevents reuse
+// while a semaphore is outstanding and retains it if DMA is uncertain.
+bool ReadGlassSlotLocked(uint32_t* pixels, uint32_t width, uint32_t height,
+                         uint64_t vram, uint32_t pitch) {
+    static PhysicalAddress staging;
+    if (!g_ceReadback.Available()) return false;
+    if (!staging)
+        staging=PmmAllocPagesBelow(nvbar1::kScanoutSlot / 4096, 64ull << 30, MemTag::Device, KernelPid);
+    if (!staging) return false;
+    NvCeJob job{};
+    job.width=width;job.height=height;
+    job.dst_vram=vram;job.dst_pitch=pitch;
+    job.readback_phys=staging.raw();
+    uint64_t bytes=0;
+    constexpr uint32_t captureWaitUs = 20000;
+    const int copied = g_ceReadback.Copy(job, &bytes, captureWaitUs);
+    if (copied < 0) KPrintf("nv-display: BAR1 pool capture CE failed, staging quarantined\n");
+    if (copied != 1) return false;
+    memcpy(pixels,reinterpret_cast<const void*>(PhysToVirt(staging).raw()),bytes);
+    return true;
 }
 
 bool NvGlassReadFront(uint32_t* pixels,uint32_t width,uint32_t height,uint64_t* epoch){
@@ -959,10 +1473,12 @@ bool NvGlassReadFront(uint32_t* pixels,uint32_t width,uint32_t height,uint64_t* 
         if(width!=p.width || height!=p.height)return false;
         g_driver.Tick();
         const int8_t front=g_driver.f[0].front;
-        if(!g_driver.Live(0) || front<0 || front>=int8_t(p.nbuf) || !p.px[front])return false;
+        if(!g_driver.Live(0) || front<0 || front>=int8_t(p.nbuf))return false;
+        const uint32_t* src=p.px[front];
+        if (!src && !g_backend.StaticBar1()) return false;
         *epoch=p.glassEpoch[front];
         if(!*epoch || !pixels)return true;
-        const uint32_t* src=p.px[front];
+        if (!src) return ReadGlassSlotLocked(pixels,width,height,p.vram[front],p.pitchPx*4);
         for(uint32_t y=0;y<height;++y)
             __builtin_memcpy(pixels+uint64_t(y)*width,src+uint64_t(y)*p.pitchPx,uint64_t(width)*4);
         return true;
@@ -971,17 +1487,563 @@ bool NvGlassReadFront(uint32_t* pixels,uint32_t width,uint32_t height,uint64_t* 
     return copied;
 }
 
+// ---- `nv-disp underflow [red|repeat|watch on|off]` and `nv-disp imp` (nv_disp_underflow.h):
+// NV5070 RG-underflow and IMP controls on GSP-RM's display object for the live heads. They run
+// under the nv-aux lock, which every modeset, supervisor sequence, flip kick and display RM
+// control (DP retrain) of ours takes and runs to completion under, and are refused while a
+// bridge step-3 / head-1 run is paused outside the resident driver or a supervisor stage is
+// pending. The stats record only prints the totals; the opt-in 1 Hz watch polls from the RM
+// event drainer (NvGspSetSecondHook), the periodic context that already issues RM controls.
+#if defined(BROOK_NV_GSP)
+bool DispRm(uint32_t cmd,void* p,uint32_t n,uint32_t& st){return NvGspDispControlLocked(cmd,p,n,st);}
+void SetSecondHook(void(*h)()){NvGspSetSecondHook(h);}
+#else
+bool DispRm(uint32_t,void*,uint32_t,uint32_t& st){st=nvdisp::kRmStatusNoRm;return false;}
+void SetSecondHook(void(*)()){}
+#endif
+uint32_t LiveHeadsLocked(){uint32_t m=0;if(g_runnersBuilt)for(uint32_t o=0;o<2;++o)if(g_driver.Live(o))m|=1u<<o;return m;}
+bool DisplaySequenceOpenLocked(uint32_t live){
+    if(g_runnersBuilt&&(((g_runner.st.live||g_runner.st.paused)&&!g_driver.Live(0))||((g_head.st.live||g_head.st.paused)&&!g_driver.Live(1))))return true;
+    return live&&g_configured&&(g_backend.rd(nvdisp::kRegCtrlDisp)&0x7);   // supervisor 1-3 pending
+}
+bool UnderflowGetLocked(uint32_t head){
+    nvdisp::RmUnderflowProp p=nvdisp::UnderflowGet(head);uint32_t st=0;
+    const bool ok=DispRm(nvdisp::kRmGetRgUnderflowProp,&p,sizeof(p),st);
+    g_underflow.h[head].Fold(ok,st,p);return ok;
+}
+// RM event drainer (about 1 Hz), nv-aux lock held, RM up: the automatic RED mode and poll (default on;
+// /etc/nv-disp-underflow-off disables both, the verbs still work), and `watch on`'s faster poll.
+// SET retries every kAutoRetryMs until every live head has it (a head that returns after leaving is
+// SET again); each latch read is an RM round trip under the display lock, so the automatic poll is
+// every kAutoPollMs. Nothing here runs inside a modeset or supervisor sequence of ours.
+void UnderflowPollHook(){
+    auto& t=g_underflow;const uint32_t live=LiveHeadsLocked();const uint64_t now=ApicTickCount();
+    t.HeadsGone(live);
+    if(!live)return;   // no head up: nothing to set or read (not a skipped poll)
+    const bool open=DisplaySequenceOpenLocked(live);
+    if(!open&&nvdisp::UnderflowSetDue(t.AutoOn(),live,t.EnabledMask(),t.tried,now,t.lastTryMs)){
+        t.tried=true;t.lastTryMs=now;
+        for(uint32_t h=0;h<nvdisp::kUnderflowHeads;++h)if((live&(1u<<h))&&!t.h[h].enabled){
+            nvdisp::RmUnderflowProp p=nvdisp::UnderflowSet(h,nvdisp::kUnderflowModeRed);uint32_t st=0;
+            if(DispRm(nvdisp::kRmSetRgUnderflowProp,&p,sizeof(p),st)){t.h[h].NoteSet(nvdisp::kUnderflowModeRed);KPrintf("nv-disp: underflow mode red set on head %u\n",h);}
+            else if(++t.setFails==1||t.setFails%12==0)KPrintf("nv-disp: underflow mode set on head %u failed (rm 0x%x, %u so far), retrying\n",h,st,t.setFails);
+        }
+    }
+    if(!nvdisp::UnderflowPollDue(nvdisp::UnderflowPollPeriodMs(t.AutoOn(),t.watch),t.polled,now,t.lastPollMs))return;
+    if(open){++t.pollSkips;return;}
+    t.polled=true;t.lastPollMs=now;++t.polls;
+    for(uint32_t h=0;h<nvdisp::kUnderflowHeads;++h)if(live&(1u<<h)&&UnderflowGetLocked(h)){
+        auto& hd=t.h[h];const auto& u=hd.last;
+        if(!u.underflow&&!u.epfifoUnderflow)continue;
+        hd.NoteFound(now);
+        if(nvdisp::UnderflowLogDue(hd.log,now))KPrintf("nv-disp: underflow head=%u rg=%u epfifo=%u total=%lu epfifo_total=%lu at %lu s\n",h,u.underflow,u.epfifoUnderflow,(unsigned long)hd.detected,(unsigned long)hd.epfifo,(unsigned long)(now/1000));
+    }
+}
+void UnderflowVerb(const char* v){
+    while(*v==' ')++v;
+    int set=-1,watch=-1;
+    if(!*v){}else if(!strcmp(v,"red"))set=int(nvdisp::kUnderflowModeRed);else if(!strcmp(v,"repeat"))set=int(nvdisp::kUnderflowModeRepeat);
+    else if(!strcmp(v,"watch on"))watch=1;else if(!strcmp(v,"watch off"))watch=0;
+    else{DebugChannelSend("{\"nv_disp\":\"error\",\"msg\":\"Expected underflow [red|repeat|watch on|off]\"}\n");return;}
+    SpinLock* lock=NvAuxSharedLock();SpinLockAcquire(lock);
+    if(watch>=0){g_underflow.watch=watch==1;SetSecondHook(watch==1||g_underflow.AutoOn()?UnderflowPollHook:nullptr);}
+    const uint32_t live=LiveHeadsLocked();
+    nvdisp::JsonBuf<1024> j;j.raw("{\"nv_disp\":\"underflow\"");
+    if(DisplaySequenceOpenLocked(live))j.ks("refused","a display sequence of ours is open");
+    else{
+        if(set>=0){j.ks("set",nvdisp::UnderflowModeName(uint32_t(set)));j.raw(",\"set_result\":[");bool first=true;
+            for(uint32_t h=0;h<nvdisp::kUnderflowHeads;++h)if(live&(1u<<h)){
+                nvdisp::RmUnderflowProp p=nvdisp::UnderflowSet(h,uint32_t(set));uint32_t st=0;const bool ok=DispRm(nvdisp::kRmSetRgUnderflowProp,&p,sizeof(p),st);
+                if(ok)g_underflow.h[h].NoteSet(uint32_t(set));   // an operator's mode stands: the automatic SET skips this head
+                if(!first)j.raw(",");first=false;j.raw("{\"head\":");j.dec(h);j.kd("ok",ok?1:0);j.kh("status",st);j.raw("}");}
+            j.raw("]");}
+        for(uint32_t h=0;h<nvdisp::kUnderflowHeads;++h)if(live&(1u<<h))(void)UnderflowGetLocked(h);
+    }
+    j.kd("watch",g_underflow.watch?1:0);j.kd("auto",g_underflow.AutoOn()?1:0);j.kd("live_heads",live);j.raw(",\"heads\":[");
+    {bool first=true;for(uint32_t h=0;h<nvdisp::kUnderflowHeads;++h)if(live&(1u<<h)){if(!first)j.raw(",");first=false;nvdisp::UnderflowHeadJson(j,h,g_underflow.h[h]);}}
+    j.raw("]}\n");
+    SpinLockRelease(lock);DebugChannelSend(j.t);
+}
+void ImpVerb(){   // read-only: IMP_ENABLE, and MCLK_SWITCH_FEATURE_OUTPUTS per live head
+    SpinLock* lock=NvAuxSharedLock();SpinLockAcquire(lock);
+    const uint32_t live=LiveHeadsLocked();
+    nvdisp::JsonBuf<1024> j;j.raw("{\"nv_disp\":\"imp\"");
+    if(DisplaySequenceOpenLocked(live))j.ks("refused","a display sequence of ours is open");
+    else{
+        nvdisp::RmImpParam e=nvdisp::ImpGet(nvdisp::kImpIndexEnable,0);uint32_t st=0;const bool ok=DispRm(nvdisp::kRmImpSetGetParameter,&e,sizeof(e),st);
+        j.raw(",\"imp_enable\":{\"ok\":");j.dec(ok?1:0);j.kh("status",st);if(ok)j.kd("value",e.value);j.raw("}");
+        j.raw(",\"mclk_switch\":[");bool first=true;
+        for(uint32_t h=0;h<nvdisp::kUnderflowHeads;++h)if(live&(1u<<h)){
+            nvdisp::RmImpParam m=nvdisp::ImpGet(nvdisp::kImpIndexMclkSwitch,h);const bool mok=DispRm(nvdisp::kRmImpSetGetParameter,&m,sizeof(m),st);
+            if(!first)j.raw(",");first=false;nvdisp::ImpMclkJson(j,h,mok,st,m.value);}
+        j.raw("]");
+    }
+    j.kd("live_heads",live);j.raw("}\n");
+    SpinLockRelease(lock);DebugChannelSend(j.t);
+}
+
+bool NvDispRetrainSinkLocked(uint32_t channel, uint32_t sor, uint32_t link,
+                             nvdisp::DpTrainResult& result)
+{
+    using namespace nvdisp;
+    if (!g_dpRecoverEnabled || !g_backend.ok || !g_vbiosRead ||
+        VbiosHash(Vbios{g_vbios, sizeof(g_vbios)}) != kVbiosHash) return false;
+    result.err = -22;
+    result.stage = "inactive DP route";
+    for (unsigned head = 0; head < 2; ++head) {
+        const auto route = kDpWatchRoutes[head];
+        if (channel != route.aux || sor != route.sor || link != route.link) continue;
+        if (!g_presenter[head].active || !g_driver.Live(head) || !DpRouteAttached(head))
+            return true;
+        if (!DpCanRetrain(head)) {
+            result.err = -11;
+            result.stage = "scanout busy";
+            return true;
+        }
+
+        const Vbios vb{g_vbios, sizeof(g_vbios)};
+        DcbOutp dcb{};
+        DpOut table{};
+        result.stage = "VBIOS drive table";
+        if (!ParseDcb(vb, route.dcb, dcb) || dcb.type != 6 || dcb.orMask != (1u << sor) ||
+            dcb.link != link || !FindDpOut(vb, dcb.hasht, dcb.hashm, table)) return true;
+
+        DpLink source{};
+        source.sor = sor;
+        source.link = link;
+        const uint32_t control = g_backend.rd(0x61c10c + source.Loff());
+        source.nr = __builtin_popcount((control >> 16) & 0xf);
+        source.bw = (g_backend.rd(0x612300 + source.Soff()) >> 18) & 0x1f;
+        source.ef = (control & 0x4000) != 0;
+        result.stage = "source link settings";
+        if (!(control & 1) || !DpLinkConfigValid(source.bw, source.nr)) return true;
+
+        DpWatchIo io;
+        NvAux<DpWatchIo> aux{io, channel};
+        result.stage = "AUX acquire";
+        result.err = aux.Acquire();
+        if (result.err) {
+            if (result.err == -17) aux.Release();
+            return true;
+        }
+        const bool sink = ReadDpExact(aux, 0, source.dpcd, sizeof(source.dpcd), 3) &&
+            source.dpcd[0] >= 0x11 && source.dpcd[1] >= source.bw &&
+            (source.dpcd[2] & 0x1f) >= source.nr && DpFixedSst(aux);
+        if (sink) {
+            struct TrainingIo {
+                DpWatchIo& io;
+                NvAux<DpWatchIo>& channel;
+                const Vbios& vbios;
+                const DpOut& table;
+                uint32_t rd(uint32_t address) { return io.rd(address); }
+                void wr(uint32_t address, uint32_t value) { io.wr(address, value); }
+                void udelay(uint32_t us) { io.udelay(us); }
+                int aux(bool read, uint32_t address, uint8_t* data, uint32_t length)
+                {
+                    uint32_t count = length;
+                    const int rc = channel.Xfer(read ? kAuxNativeRead : kAuxNativeWrite,
+                                                address, data, count, 3);
+                    return rc ? rc : (length == count ? 0 : -5);
+                }
+                bool drive(uint32_t, uint8_t pc, uint8_t vs, uint8_t pe, DpCfg& out)
+                {
+                    return DpDrive(vbios, table, pc, vs, pe, out);
+                }
+            } training{io, aux, vb, table};
+            NvDisplayMarkWritten();
+            if (DpTrain<true>(training, source, result)) {
+                io.udelay(1000);
+                const bool active = ReadDpExact(aux, nvdisp::kDpcdLaneStatus, result.stat,
+                                                sizeof(result.stat), 3) &&
+                                    DpLinkTrained(result.stat, source.nr);
+                result.stage = active ? "" : "link did not stay trained";
+                result.eq = active;
+                result.err = active ? 0 : -5;
+            } else {
+                result.eq = false;
+                if (!result.err) result.err = -5;
+            }
+            if (result.eq) g_dpReconnect[head].needsRepaint = true;
+        } else {
+            result.stage = "fixed SST capabilities";
+            result.err = -5;
+        }
+        aux.Release();
+        return true;
+    }
+    return true;
+}
+
+bool NvDispBar1PoolFits(uint64_t bar1) {
+    const auto& config = g_runner.base;
+    return g_configured && g_backend.bar1 == bar1 &&
+           nvbar1::DisplayFits(config.surf[0].pitch, config.surf[0].height,
+                               config.surf[0].vram, config.instVram, g_backend.bar1Size);
+}
+
+bool NvDispStaticBar1Fits(uint64_t bar1) {
+    const auto& config = g_runner.base;
+    if (!NvDispBar1PoolFits(bar1) || !g_ceOps || !g_presenter[0].active ||
+        !nvbar1::StaticDisplayFits(config.surf[0].pitch, config.surf[0].height,
+                                  config.surf[0].vram, config.instVram, g_backend.bar1Size))
+        return false;
+    for (const auto& p : g_presenter) {
+        for (uint32_t slot = 0; slot < p.nbuf; ++slot) {
+            if (p.px[slot] && !nvbar1::StaticDisplayAlias(p.vram[slot], uint64_t(p.pitchPx) * p.height * 4))
+                return false;
+        }
+    }
+    return true;
+}
+
+namespace {
+// `nv-disp dump <head> [front|slot <n>] [rows <y0> <y1>] <path>`: read-only copy of a scanout
+// slot through its BAR1 alias or PRAMIN (nv_vram_dump.h has the file format). BAR1 reads are uncached
+// PCIe round trips (~1 ms per 3840-pixel row), so the copy runs in nv-aux holds of about
+// 1 ms with kDumpGapMs between them; a present that meets a hold returns busy and is redone
+// by the next loop, as with any nv-aux holder. Nothing is written to the GPU or the slot.
+constexpr uint64_t kDumpHoldNs=1000000;
+constexpr uint32_t kDumpGapMs=1;
+struct DumpSig{bool ok=false;const uint32_t* px=nullptr;uint64_t vram=0;uint32_t width=0,height=0,pitchPx=0;
+    uint32_t written=0;uint64_t glass=0;bool ceTarget=false;};
+// nv-aux lock held, runners built.
+DumpSig DumpSigLocked(uint32_t head,uint32_t slot){
+    const auto& p=g_presenter[head];DumpSig s{};
+    s.ok=p.active&&g_driver.Live(head)&&slot<p.nbuf&&slot<3&&
+         (p.px[slot]||(g_backend.StaticBar1()&&g_snapPramin));
+    if(!s.ok)return s;
+    s.px=p.px[slot];s.vram=p.vram[slot];s.width=p.width;s.height=p.height;s.pitchPx=p.pitchPx;
+    s.written=p.slotWriteFrame[slot];s.glass=p.glassEpoch[slot];
+    s.ceTarget=head==0&&p.ceInflight&&p.ceBb==int8_t(slot);
+    return s;
+}
+void DumpRefuse(const char* why){
+    char b[320];nvdump::Json j(b,sizeof(b),"nv_disp","dump");j.kb("ok",false);j.ks("error",why);j.End();DebugChannelSend(b);
+}
+// Writes `header` then `data` to a new or truncated file; 0 or a negative VFS error.
+int DumpWriteFile(const char* path,const void* header,uint64_t headerBytes,const void* data,uint64_t bytes){
+    int error=0;
+    Vnode* file=VfsOpenModeChecked(path,VFS_O_WRITE|VFS_O_CREATE|VFS_O_TRUNC,0644,&error);
+    if(!file)return error?error:-2;
+    uint64_t offset=0;
+    auto put=[&](const void* src,uint64_t n){
+        const auto* b=static_cast<const uint8_t*>(src);
+        while(n){const uint64_t piece=n<(1u<<20)?n:(1u<<20);
+            const int w=VfsWrite(file,b,piece,&offset);
+            if(w<=0)return w?w:-5;
+            b+=w;n-=uint64_t(w);}
+        return 0;
+    };
+    int r=put(header,headerBytes);
+    if(!r)r=put(data,bytes);
+    VfsClose(file);
+    return r;
+}
+void NvDispDump(const char* args){
+    nvdump::ScanoutArgs a{};
+    if(const char* e=nvdump::ParseScanoutArgs(args,&a)){DumpRefuse(e);return;}
+    const uint64_t t0=PresentNowNs();
+    SpinLock* lock=NvAuxSharedLock();
+    // First hold: resolve the slot and its geometry (the buffer is allocated unlocked).
+    SpinLockAcquire(lock);
+    if(!g_runnersBuilt||!g_presenter[a.head].active||!g_driver.Live(a.head)){SpinLockRelease(lock);DumpRefuse("presenter not live on this head");return;}
+    if(a.front){const int8_t front=g_driver.f[a.head].front;a.slot=front>=0?uint32_t(front):~0u;}
+    const DumpSig sig=DumpSigLocked(a.head,a.slot);
+    SpinLockRelease(lock);
+    if(!sig.ok){DumpRefuse(a.front?"no front slot":"slot out of range or not mapped");return;}
+    nvdump::ScanoutHeader h{};
+    if(const char* e=nvdump::ResolveRows(a,sig.height,&h.y0,&h.y1)){DumpRefuse(e);return;}
+    h.head=a.head;h.slot=a.slot;h.vram=sig.vram;h.width=sig.width;h.height=sig.height;h.pitch=sig.pitchPx*4;
+    const uint64_t bytes=h.DataBytes(),pages=(bytes+4095)/4096;
+    const VirtualAddress va=VmmAllocPages(pages,VMM_WRITABLE|VMM_NO_EXEC,MemTag::KernelData,KernelPid);
+    if(!va){DumpRefuse("cannot allocate the copy buffer");return;}
+    uint32_t* buf=reinterpret_cast<uint32_t*>(va.raw());
+    // Copy in bounded holds. The slot must keep its mapping and geometry; a write to it
+    // between or during holds (CPU, Glass or CE present) marks the copy torn.
+    uint32_t y=h.y0,chunks=0;uint64_t holdMaxNs=0,copyNs=0;bool frontMoved=false;const char* lost=nullptr;
+    while(y<h.y1){
+        if(chunks)SchedulerSleepMs(kDumpGapMs);
+        SpinLockAcquire(lock);
+        const uint64_t c0=PresentNowNs();
+        const DumpSig now=DumpSigLocked(a.head,a.slot);
+        if(!now.ok||now.px!=sig.px||now.vram!=sig.vram||now.width!=sig.width||now.height!=sig.height||now.pitchPx!=sig.pitchPx){
+            SpinLockRelease(lock);lost="the slot was unmapped or reconfigured during the copy";break;}
+        const auto& f=g_driver.f[a.head];
+        if(!chunks){h.ns=c0;h.front=f.front;h.armed=f.armed;h.retired=f.retired;}
+        if(f.front!=int8_t(a.slot))frontMoved=true;
+        if(now.written!=sig.written||now.glass!=sig.glass||now.ceTarget)h.torn=true;
+        do {
+            auto* row=buf+uint64_t(y-h.y0)*h.width;
+            if (sig.px) nvdump::PackRows(row,sig.px,sig.pitchPx,h.width,y,y+1);
+            else for (uint32_t x=0;x<h.width;++x)
+                row[x]=g_snapPramin(sig.vram+(uint64_t(y)*sig.pitchPx+x)*4);
+            ++y;
+        }
+        while(y<h.y1&&PresentNowNs()-c0<kDumpHoldNs);
+        if(DumpSigLocked(a.head,a.slot).ceTarget)h.torn=true;   // a CE copy kicked into it is still landing
+        const uint64_t d=PresentNowNs()-c0;
+        SpinLockRelease(lock);
+        copyNs+=d;if(d>holdMaxNs)holdMaxNs=d;++chunks;
+    }
+    if(lost){VmmFreePages(va,pages);DumpRefuse(lost);return;}
+    const uint64_t c1=PresentNowNs();
+    const uint64_t hash=nvdump::Fnv1a(buf,bytes);
+    char header[nvdump::kHeaderMax];
+    const uint32_t headerBytes=nvdump::FormatHeader(header,sizeof(header),h);
+    const int w=headerBytes?DumpWriteFile(a.path,header,headerBytes,buf,bytes):-75;
+    VmmFreePages(va,pages);
+    const uint64_t t1=PresentNowNs();
+    char b[1024];nvdump::Json j(b,sizeof(b),"nv_disp","dump");
+    j.kb("ok",w==0);
+    if(w){j.ks("error","cannot write the file");j.ki("vfs_error",w);}
+    j.ks("path",a.path);j.kd("head",h.head);j.kd("slot",h.slot);j.kh("vram",h.vram);
+    j.kd("width",h.width);j.kd("height",h.height);j.kd("pitch",h.pitch);j.kd("y0",h.y0);j.kd("y1",h.y1);
+    j.ks("format","XRGB8888");j.kd("ns",h.ns);j.ki("front",h.front);j.ki("armed",h.armed);j.ki("retired",h.retired);
+    j.kb("torn",h.torn);j.kb("front_moved",frontMoved);
+    j.kd("bytes",bytes);j.kd("header_bytes",headerBytes);j.kd("file_bytes",w?0:bytes+headerBytes);j.kh("fnv1a64",hash);
+    j.kd("chunks",chunks);j.kd("hold_max_us",holdMaxNs/1000);j.kd("copy_us",copyNs/1000);
+    j.kd("hash_write_us",(t1-c1)/1000);j.kd("total_us",(t1-t0)/1000);j.End();
+    DebugChannelSend(b);
+}
+} // namespace
+
+// ---- `nv-disp rm ...`: RM-owned display phase-0 spike verbs (nv_disp_rm.h). One reversible RM
+// step each, one JSON object: the RM status of every call and a register snapshot around it.
+// status is register reads only (any boot); discover is read-only (any boot, direct driver
+// down); the rest need the /etc/nv-disp-rm boot. Serialised: one verb at a time, every RM call
+// under the nv-aux lock as the other display RM controls; never beside a live direct driver.
+#if defined(BROOK_NV_GSP)
+namespace {
+namespace rmd=nvdisp::rmd;
+using RmJson=nvdisp::JsonBuf<8192>;
+rmd::State g_rmSpike{};
+volatile uint32_t g_rmSpikeBusy=0;
+alignas(8) uint8_t g_rmJsonStorage[sizeof(RmJson)];
+rmd::EdidV2 g_rmEdid;                        // 2 KiB EDID reply (verbs are serialised)
+bool RmDirectLive(){return g_runnersBuilt&&(g_driver.AnyLive()||g_runner.st.live||g_runner.st.paused||g_head.st.live||g_head.st.paused);}
+uint32_t RmRd(uint32_t r){return g_backend.rd(r);}
+// BAR1 writes reach VRAM before RM or the display reads them (nouveau nv50_dmac_kick).
+bool RmBar1Flush(){g_backend.wr(nvdisp::kRegBar1Flush,1);const uint64_t end=g_backend.nowUs()+2000;
+    while(g_backend.rd(nvdisp::kRegBar1Flush)&2){if(g_backend.nowUs()>end)return false;g_backend.relax();}return true;}
+// Zero [vram, vram+bytes) through the BAR1 identity map, flush, and check sample words through
+// PRAMIN (independent of BAR1). False when a write did not land.
+bool RmZeroVram(uint64_t vram,uint32_t bytes,uint32_t& checked){
+    checked=0;for(uint32_t o=0;o<bytes;o+=4)g_backend.vwr(vram+o,0);
+    if(!RmBar1Flush()||!g_snapPramin)return false;
+    const uint32_t probe[]={0,4,0x1ffc,0x2000,bytes/2,bytes-4};
+    for(uint32_t o:probe){if(o>=bytes)continue;if(g_snapPramin(vram+o)!=0)return false;++checked;}
+    return true;}
+struct RmCalls{
+    RmJson& j;bool first=true;uint32_t n=0,failed=0;
+    bool call(rmd::Kind k,const char* what,uint32_t client,uint32_t parent,uint32_t handle,uint32_t code,void* p,uint32_t size){
+        if(first)j.raw(",\"calls\":[");
+        uint32_t st=0;const bool ok=NvGspDispRmCallLocked(uint32_t(k),client,parent,handle,code,p,size,st);
+        rmd::CallJson(j,first,k,what,k==rmd::Kind::Free?0:code,handle,st);first=false;++n;if(!ok)++failed;return ok;}
+    void close(){if(first)j.raw(",\"calls\":[");j.raw("]");first=false;}
+};
+void RmDiscover(RmJson& j,RmCalls& c,const NvGspDispRmInfo& info){
+    uint32_t client=rmd::kClient,common=rmd::kCommon;const char* who="own";
+    if(!g_rmSpike.common){
+        client=info.internalClient;common=0x00730000;who="internal";
+        bool allocated=false;uint32_t st=0;const bool ok=NvGspDispInternalCommonLocked(allocated,st);
+        if(allocated){if(c.first)j.raw(",\"calls\":[");rmd::CallJson(j,c.first,rmd::Kind::Alloc,"NV04_DISPLAY_COMMON (internal)",rmd::kClassCommon,common,st);
+            c.first=false;++c.n;if(!ok)++c.failed;}
+        if(!ok){c.close();j.ks("client",who);return;}
+    }
+    // nouveau's per-output order (r535 outp_new / detect / inherit / edid_get): one display id at a time.
+    rmd::Supported sup{};const bool supOk=c.call(rmd::Kind::Control,"GET_SUPPORTED",client,0,common,rmd::kCmdGetSupported,&sup,sizeof(sup));
+    uint32_t active[4]{},ids=supOk?sup.displayMask:0;bool activeOk[4]{};
+    for(uint32_t h=0;h<4;++h){rmd::Active a{0,h,0,0};
+        activeOk[h]=c.call(rmd::Kind::Control,"GET_ACTIVE",client,0,common,rmd::kCmdGetActive,&a,sizeof(a));
+        if(activeOk[h]){active[h]=a.displayId;ids|=a.displayId;}}
+    struct Out{uint32_t id,edidBytes,edidFnv;rmd::OrInfo o;bool orOk,csOk,connected,edidOk;} outs[8]{};uint32_t nOut=0;
+    for(uint32_t b=0;b<32&&nOut<8;++b){const uint32_t id=1u<<b;if(!(ids&id))continue;Out& o=outs[nOut++];o.id=id;
+        o.o=rmd::OrInfo{};o.o.displayId=id;o.orOk=c.call(rmd::Kind::Control,"OR_GET_INFO",client,0,common,rmd::kCmdOrGetInfo,&o.o,sizeof(o.o));
+        rmd::ConnectState cs{};cs.displayMask=id;
+        o.csOk=c.call(rmd::Kind::Control,"GET_CONNECT_STATE",client,0,common,rmd::kCmdGetConnectState,&cs,sizeof(cs));
+        o.connected=o.csOk&&(cs.displayMask&id);
+        if(o.connected){
+            __builtin_memset(&g_rmEdid,0,sizeof(g_rmEdid));g_rmEdid.displayId=id;
+            o.edidOk=c.call(rmd::Kind::Control,"GET_EDID_V2",client,0,common,rmd::kCmdGetEdidV2,&g_rmEdid,sizeof(g_rmEdid));
+            if(o.edidOk&&g_rmEdid.bufferSize<=rmd::kEdidMax){o.edidBytes=g_rmEdid.bufferSize;o.edidFnv=rmd::Fnv1a(g_rmEdid.edidBuffer,g_rmEdid.bufferSize);}
+            else o.edidOk=false;
+        }
+    }
+    c.close();
+    j.ks("client",who);j.kh("supported",sup.displayMask);j.kh("supported_ddc",sup.displayMaskDDC);
+    j.raw(",\"heads\":[");for(uint32_t h=0;h<4;++h){if(h)j.raw(",");j.raw("{\"head\":");j.dec(h);j.kd("ok",activeOk[h]);j.kh("display",active[h]);j.raw("}");}j.raw("]");
+    j.raw(",\"outputs\":[");
+    for(uint32_t i=0;i<nOut;++i){const Out& o=outs[i];if(i)j.raw(",");j.raw("{\"id\":");j.hex(o.id);j.kd("or_ok",o.orOk);
+        if(o.orOk){j.kd("type",o.o.type);j.kd("sor",o.o.index);j.kd("protocol",o.o.protocol);j.kd("location",o.o.location);
+            j.kd("dcb",o.o.dcbIndex);j.kd("lit_by_vbios",o.o.bIsLitByVbios);j.kd("dynamic",o.o.bIsDispDynamic);}
+        j.kd("connect_ok",o.csOk);j.kd("connected",o.connected);j.kd("edid_ok",o.edidOk);
+        if(o.edidOk){j.kd("edid_bytes",o.edidBytes);j.kh("edid_fnv",o.edidFnv);}j.raw("}");}
+    j.raw("]");
+}
+void RmVerb(const char* args){
+    const rmd::Verb v=rmd::ParseVerb(args);
+    if(v==rmd::Verb::Unknown){
+        DebugChannelSend("{\"nv_disp_rm\":\"?\",\"error\":\"verbs: status client instmem common root static manual-dp discover core alloc|free|update free\"}\n");return;}
+    if(__atomic_exchange_n(&g_rmSpikeBusy,1u,__ATOMIC_ACQUIRE)){DebugChannelSend("{\"nv_disp_rm\":\"busy\"}\n");return;}
+    RmJson& j=*new(g_rmJsonStorage) RmJson{};   // one buffer, owned while g_rmSpikeBusy is held
+    j.raw("{\"nv_disp_rm\":\"");j.raw(rmd::VerbName(v));j.raw("\"");
+    SpinLock* lock=NvAuxSharedLock();
+    SpinLockAcquire(lock);
+    EnsureRunners();
+    if(!g_configured&&!Configure()){SpinLockRelease(lock);
+        DebugChannelSend("{\"nv_disp_rm\":\"error\",\"error\":\"display BARs not configured\"}\n");
+        __atomic_store_n(&g_rmSpikeBusy,0u,__ATOMIC_RELEASE);return;}
+    const NvGspDispRmInfo info=NvGspDispRmInfoGet();
+    rmd::Gate g;g.markerBoot=g_dispRmBoot;g.rmUp=info.rmUp;g.directLive=RmDirectLive();g.bar1Identity=info.bar1Identity&&g_snapPramin;
+    j.ks("boot",g_dispRmBoot?"rm":"direct");
+    rmd::State& s=g_rmSpike;
+    const rmd::Check chk=rmd::Prereq(v,s,g);
+    if(!chk.ok()){if(chk.error)j.ks("error",chk.error);if(chk.need)j.ks("need",chk.need);
+        rmd::StateJson(j,s);SpinLockRelease(lock);j.raw("}\n");DebugChannelSend(j.t);__atomic_store_n(&g_rmSpikeBusy,0u,__ATOMIC_RELEASE);return;}
+    const rmd::Layout L=rmd::LayoutFor(g_backend.bar1Size);
+    const rmd::Snap before=rmd::TakeSnap(RmRd);
+    RmCalls c{j};
+    const uint32_t ic=info.internalClient,isub=info.internalSubdevice;
+    rmd::UpdateWatch watch;bool watched=false;
+    switch(v){
+    case rmd::Verb::Status:{
+        j.kd("rm_up",info.rmUp);j.kd("bar1_identity",g.bar1Identity);j.kd("direct_live",g.directLive);
+        j.raw(",\"objects\":{\"client\":");if(s.client&rmd::kHaveClient)j.hex(rmd::kClient);else j.raw("null");
+        j.raw(",\"device\":");if(s.client&rmd::kHaveDevice)j.hex(rmd::kDevice);else j.raw("null");
+        j.raw(",\"subdevice\":");if(s.client&rmd::kHaveSubdevice)j.hex(rmd::kSubdevice);else j.raw("null");
+        j.raw(",\"common\":");if(s.common)j.hex(rmd::kCommon);else j.raw("null");
+        j.raw(",\"root\":");if(s.root)j.hex(rmd::kRoot);else j.raw("null");
+        j.raw(",\"core\":");if(s.core)j.hex(rmd::kCore);else j.raw("null");
+        j.raw(",\"instmem\":");if(s.instmem)j.hex(s.inst);else j.raw("null");
+        j.raw(",\"core_push\":");if(s.corePush)j.hex(s.corePushVram);else j.raw("null");
+        j.raw(",\"internal\":{\"client\":");j.hex(info.internalClient);j.kd("nvc570",info.internalRoot);j.kd("common",info.internalCommon);j.raw("}}");
+        const rmd::InstRegs ir=rmd::DecodeInst(before.v[0],before.v[1]);
+        j.raw(",\"inst\":{\"valid\":");j.dec(ir.valid);j.kd("target",ir.target);j.kh("addr",ir.addr);j.raw("}");
+        j.kh("layout_inst",L.inst);j.kh("layout_core_push",L.corePush);
+        j.ks("core_state",rmd::CoreStateName(before.v[3]));
+        rmd::SnapJson1(j,before);
+        j.raw(",\"heads\":[");rmd::HeadJson(j,0,RmRd);j.raw(",");rmd::HeadJson(j,1,RmRd);j.raw("]");
+        rmd::StateJson(j,s);SpinLockRelease(lock);j.raw("}\n");DebugChannelSend(j.t);
+        __atomic_store_n(&g_rmSpikeBusy,0u,__ATOMIC_RELEASE);return;}
+    case rmd::Verb::Client:{
+        if(!(s.client&rmd::kHaveClient)){rmd::ClientAlloc a{};a.hClient=rmd::kClient;a.processID=~0u;
+            const char nm[]="brook-disp";__builtin_memcpy(a.processName,nm,sizeof(nm));
+            if(c.call(rmd::Kind::Alloc,"NV01_ROOT",rmd::kClient,0,rmd::kClient,rmd::kClassRoot,&a,sizeof(a)))s.client|=rmd::kHaveClient;}
+        if((s.client&rmd::kHaveClient)&&!(s.client&rmd::kHaveDevice)){rmd::DeviceAlloc d{};d.hClientShare=rmd::kClient;
+            if(c.call(rmd::Kind::Alloc,"NV01_DEVICE_0",rmd::kClient,rmd::kClient,rmd::kDevice,rmd::kClassDevice,&d,sizeof(d)))s.client|=rmd::kHaveDevice;}
+        if((s.client&rmd::kHaveDevice)&&!(s.client&rmd::kHaveSubdevice)){rmd::SubdeviceAlloc sd{0};
+            if(c.call(rmd::Kind::Alloc,"NV20_SUBDEVICE_0",rmd::kClient,rmd::kDevice,rmd::kSubdevice,rmd::kClassSubdevice,&sd,sizeof(sd)))s.client|=rmd::kHaveSubdevice;}
+        c.close();j.ks("client","own");break;}
+    case rmd::Verb::Instmem:{
+        const rmd::InstRegs fw=rmd::DecodeInst(before.v[0],before.v[1]);
+        if(fw.valid&&fw.addr<L.inst+nvdisp::kInstBytes&&L.inst<fw.addr+nvdisp::kInstBytes){c.close();j.ks("error","the firmware's instance memory is in this block");break;}
+        uint32_t checked=0;
+        if(!RmZeroVram(L.inst,nvdisp::kInstBytes,checked)){c.close();j.ks("error","zeroing the block through BAR1 did not reach VRAM");j.kd("checked",checked);break;}
+        rmd::WriteInstMem p=rmd::InstMemParams(L.inst);
+        if(c.call(rmd::Kind::Control,"WRITE_INST_MEM",ic,0,isub,rmd::kCmdWriteInstMem,&p,sizeof(p))){s.instmem=true;s.inst=L.inst;}
+        c.close();j.kh("inst",L.inst);j.kd("bytes",nvdisp::kInstBytes);j.kd("ramht_bytes",nvdisp::kHashBytes);j.kd("zero_checked",checked);break;}
+    case rmd::Verb::Common:
+        if(c.call(rmd::Kind::Alloc,"NV04_DISPLAY_COMMON",rmd::kClient,rmd::kDevice,rmd::kCommon,rmd::kClassCommon,nullptr,0))s.common=true;
+        c.close();j.ks("client","own");break;
+    case rmd::Verb::Root:
+        if(c.call(rmd::Kind::Alloc,"NVC570_DISPLAY",rmd::kClient,rmd::kDevice,rmd::kRoot,rmd::kClassDisp,nullptr,0))s.root=true;
+        c.close();j.ks("client","own");break;
+    case rmd::Verb::Static:{
+        rmd::StaticInfo si{};rmd::NumHeads nh{};rmd::AllHeadMask hm{};rmd::Supported sp{};
+        const bool a=c.call(rmd::Kind::Control,"GET_STATIC_INFO",ic,0,isub,rmd::kCmdGetStaticInfo,&si,sizeof(si));
+        const bool b=c.call(rmd::Kind::Control,"GET_NUM_HEADS",rmd::kClient,0,rmd::kCommon,rmd::kCmdGetNumHeads,&nh,sizeof(nh));
+        const bool d=c.call(rmd::Kind::Control,"GET_ALL_HEAD_MASK",rmd::kClient,0,rmd::kCommon,rmd::kCmdGetAllHeadMask,&hm,sizeof(hm));
+        const bool e=c.call(rmd::Kind::Control,"GET_SUPPORTED",rmd::kClient,0,rmd::kCommon,rmd::kCmdGetSupported,&sp,sizeof(sp));
+        c.close();
+        if(a){j.raw(",\"static\":{\"fe_hw_sys_cap\":");j.hex(si.feHwSysCap);j.kh("window_present_mask",si.windowPresentMask);
+            j.kd("fb_remapper",si.bFbRemapperEnabled);j.kd("num_heads",si.numHeads);j.kd("i2c_port",si.i2cPort);
+            j.kh("internal_active_mask",si.internalDispActiveMask);j.kh("edp_mask",si.embeddedDisplayPortMask);
+            j.kd("ext_mux",si.bExternalMuxSupported);j.kd("int_mux",si.bInternalMuxSupported);j.kd("num_disp_channels",si.numDispChannels);j.raw("}");}
+        if(b)j.kd("num_heads",nh.numHeads);if(d)j.kh("head_mask",hm.headMask);
+        if(e){j.kh("supported",sp.displayMask);j.kh("supported_ddc",sp.displayMaskDDC);}
+        break;}
+    case rmd::Verb::ManualDp:{
+        rmd::ManualDp m{0};
+        if(c.call(rmd::Kind::Control,"DP_SET_MANUAL_DISPLAYPORT",rmd::kClient,0,rmd::kCommon,rmd::kCmdSetManualDp,&m,sizeof(m)))s.manualDp=true;
+        c.close();break;}
+    case rmd::Verb::Discover: RmDiscover(j,c,info);break;
+    case rmd::Verb::CoreAlloc:{
+        uint32_t checked=0;
+        if(!RmZeroVram(L.corePush,nvdisp::kPushBytes,checked)){c.close();j.ks("error","zeroing the pushbuffer page through BAR1 did not reach VRAM");break;}
+        rmd::ChannelPushbuffer pb=rmd::CorePushbufferParams(L.corePush);
+        if(c.call(rmd::Kind::Control,"CHANNEL_PUSHBUFFER",ic,0,isub,rmd::kCmdChannelPushbuffer,&pb,sizeof(pb))){
+            s.corePush=true;s.corePushVram=L.corePush;
+            rmd::ChannelDmaAlloc a=rmd::CoreAllocParams(s.corePut);
+            if(c.call(rmd::Kind::Alloc,"NVC57D_CORE_CHANNEL_DMA",rmd::kClient,rmd::kRoot,rmd::kCore,rmd::kClassCore,&a,sizeof(a)))s.core=true;
+        }
+        c.close();j.kh("push",L.corePush);j.kh("put_start",s.corePut);j.ks("core_state",rmd::CoreStateName(RmRd(nvdisp::RegChnStatus(nvdisp::kChidCore))));break;}
+    case rmd::Verb::CoreFree:{
+        const uint32_t put=RmRd(nvdisp::RegPut(nvdisp::kChidCore));   // nouveau r535_core_fini keeps PUT for the next alloc
+        if(c.call(rmd::Kind::Free,"NVC57D_CORE_CHANNEL_DMA",rmd::kClient,rmd::kRoot,rmd::kCore,0,nullptr,0)){s.core=false;s.corePut=put&0xffc;}
+        c.close();j.kh("suspend_put",put);break;}
+    case rmd::Verb::CoreUpdate:{
+        c.close();
+        rmd::CorePush p;
+        if(!rmd::PackCoreUpdate(s.corePut,p)){j.ks("error","the 4 KiB ring would wrap (core free, core alloc)");break;}
+        for(uint32_t i=0;i<p.n;++i)g_backend.vwr(s.corePushVram+p.start+i*4,p.w[i]);
+        bool landed=RmBar1Flush()&&g_snapPramin;
+        for(uint32_t i=0;landed&&i<p.n;++i)landed=g_snapPramin(s.corePushVram+p.start+i*4)==p.w[i];
+        if(!landed){j.ks("error","the pushbuffer words did not reach VRAM; PUT not written");break;}
+        g_backend.wr(nvdisp::RegPut(nvdisp::kChidCore),p.put);s.corePut=p.put;++s.updates;
+        j.kh("start",p.start);j.kd("words",p.n);
+        watch.put=p.put;watched=true;
+        // up to 500 ms, one sample a millisecond, each under the lock (BAR0 page cache)
+        const uint64_t t0=g_backend.nowUs();
+        for(uint64_t now=t0;now-t0<500000;now=g_backend.nowUs()){
+            watch.Feed(uint32_t(now-t0),RmRd(nvdisp::RegGet(nvdisp::kChidCore)),RmRd(nvdisp::RegChnStatus(nvdisp::kChidCore)),
+                       RmRd(nvdisp::kRegCtrlDisp),RmRd(nvdisp::kRegExcOther),RmRd(nvdisp::RegExcept(nvdisp::kChidCore)),
+                       RmRd(rmd::kRegSuperStat),RmRd(nvdisp::kRegIntrDispatch));
+            SpinLockRelease(lock);SchedulerSleepMs(1);SpinLockAcquire(lock);
+        }
+        break;}
+    case rmd::Verb::Free:{
+        rmd::FreeStep steps[6];const uint32_t n=rmd::FreePlan(s,steps);
+        if(s.core)s.corePut=RmRd(nvdisp::RegPut(nvdisp::kChidCore))&0xffc;
+        for(uint32_t i=0;i<n;++i)if(c.call(rmd::Kind::Free,steps[i].what,rmd::kClient,steps[i].parent,steps[i].handle,0,nullptr,0))rmd::FreeApply(s,steps[i]);
+        c.close();j.raw(",\"kept\":[");bool f=true;
+        if(s.instmem){j.raw("\"instmem\"");f=false;}if(s.manualDp){if(!f)j.raw(",");j.raw("\"manual_dp\"");}j.raw("]");
+        break;}
+    default: c.close();break;
+    }
+    const rmd::Snap after=rmd::TakeSnap(RmRd);
+    SpinLockRelease(lock);
+    if(watched)watch.Json(j);
+    j.kd("failed",c.failed);
+    rmd::SnapJson(j,before,after);rmd::StateJson(j,s);
+    j.raw("}\n");DebugChannelSend(j.t);
+    __atomic_store_n(&g_rmSpikeBusy,0u,__ATOMIC_RELEASE);
+}
+} // namespace
+#else
+namespace { void RmVerb(const char*){DebugChannelSend("{\"nv_disp_rm\":\"error\",\"error\":\"built without BROOK_NV_GSP\"}\n");} }
+#endif
+
 bool NvDispHandle(const char* command){
     static const char prefix[]="bridge hardware nv-disp";
     const uint32_t n=sizeof(prefix)-1;
     if(strncmp(command,prefix,n)!=0||(command[n]&&command[n]!=' '))return false;
+    const char* rest=command+n;while(*rest==' ')++rest;
+    if(strcmp(rest,"link-watch")==0){DpWatchStatus();return true;}
+    // Read-only and self-locking: before the lazy Configure below.
+    if(strncmp(rest,"dump",4)==0&&(rest[4]==0||rest[4]==' ')){NvDispDump(rest+4);return true;}
+    if(strncmp(rest,"underflow",9)==0&&(rest[9]==0||rest[9]==' ')){UnderflowVerb(rest+9);return true;}
+    if(strcmp(rest,"imp")==0){ImpVerb();return true;}
+    if(strncmp(rest,"rm",2)==0&&(rest[2]==0||rest[2]==' ')){RmVerb(rest+2);return true;}   // self-locking
+    // RM display boot: the direct path never touches the display; read-only verbs only.
+    if(g_dispRmBoot&&!(strncmp(rest,"status",6)==0||strcmp(rest,"snap")==0||strncmp(rest,"plan",4)==0||strcmp(rest,"head1 status")==0)){
+        DebugChannelSend("{\"nv_disp\":\"refused\",\"msg\":\"/etc/nv-disp-rm boot: the display belongs to GSP-RM (nv-disp rm ...)\"}\n");
+        return true;}
     SpinLock* lock=NvAuxSharedLock();
     SpinLockAcquire(lock);
     EnsureRunners();
     // Configure lazily (PCI config reads + a few window-state reads) unless a run is live.
     const bool headLive=g_head.st.live||g_head.st.paused;
     if(!g_configured||(!g_runner.st.live&&!g_runner.st.paused&&!headLive)){if(!Configure()){SpinLockRelease(lock);return true;}}
-    const char* rest=command+n;while(*rest==' ')++rest;
     if(strncmp(rest,"driver",6)==0&&(rest[6]==0||rest[6]==' ')){
         g_driver.b=&g_backend;g_driver.r0=&g_runner;g_driver.r1=&g_head;
         const char* v=rest+6;while(*v==' ')++v;
@@ -1007,7 +2069,7 @@ bool NvDispHandle(const char* command){
             PresenterStatus();SpinLockRelease(lock);return true;}
         // The diagnostics can reinitialize or flip fixed scanout slots.
         // Leave them unavailable while a Glass copy still owns one.
-        if(g_glassUncertainSource && strncmp(v,"status",6)!=0) {
+        if((g_glassUncertainSource||g_softwareUncertainDestination>=0) && strncmp(v,"status",6)!=0) {
             DebugChannelSend("{\"nv_disp\":\"refused\",\"msg\":\"Glass destination quarantined\"}\n");
             SpinLockRelease(lock);return true;
         }
@@ -1022,9 +2084,14 @@ bool NvDispHandle(const char* command){
         DebugChannelSend(g_directOff?"{\"nv_disp\":\"direct\",\"enabled\":false}\n":"{\"nv_disp\":\"direct\",\"enabled\":true}\n");
         return true;}
     if(strncmp(rest,"snap",4)==0){NvDispSnapLocked("bridge");SpinLockRelease(lock);DebugChannelSend("{\"nv_disp\":\"snap\",\"msg\":\"see the kernel log (nv_snap lines)\"}\n");return true;}
-    if((g_driver.AnyLive()||g_glassUncertainSource)&&
+    if((g_driver.AnyLive()||g_glassUncertainSource||g_softwareUncertainDestination>=0)&&
        strncmp(rest,"status",6)!=0&&strncmp(rest,"head1 status",12)!=0){
         DebugChannelSend("{\"nv_disp\":\"refused\",\"msg\":\"the resident driver owns the display (nv-disp driver down)\"}\n");
+        SpinLockRelease(lock);return true;
+    }
+    if(g_backend.StaticBar1() && strcmp(rest,"head1 status") &&
+       strncmp(rest,"status",6) && strncmp(rest,"plan",4)){
+        DebugChannelSend("{\"nv_disp\":\"refused\",\"msg\":\"standalone display runs unavailable with static BAR1 pool\"}\n");
         SpinLockRelease(lock);return true;
     }
     if(strncmp(rest,"head1",5)==0&&(rest[5]==0||rest[5]==' ')){
@@ -1079,7 +2146,25 @@ void NvDisplayDesktopStart(){
 #endif
         return;
     }
+    // /etc/nv-disp-rm: no direct bring-up (no channel connect, modeset, presenter, supervisor or
+    // DP trainer). The firmware picture stays as found and the desktop stays on the GOP software
+    // path; GSP-RM boots keep-display (BAR1 identity map) without waiting for lit heads.
+    if(MarkerSet("/etc/nv-disp-rm")){
+        g_dispRmBoot=true;
+        KPrintf("nv-display: /etc/nv-disp-rm: direct bring-up skipped, firmware picture kept, desktop on the GOP framebuffer\n");
+#if defined(BROOK_NV_GSP)
+        NvGspAutostartDispRm();
+#else
+        KPrintf("nv-display: built without BROOK_NV_GSP; GSP-RM does not boot\n");
+#endif
+        return;
+    }
+    g_underflow.markerOff=MarkerSet("/etc/nv-disp-underflow-off");
+    if(g_underflow.AutoOn())SetSecondHook(UnderflowPollHook);   // inert until GSP-RM runs and a head is live
+    else KPrintf("nv-disp: automatic underflow mode/poll off (/etc/nv-disp-underflow-off)\n");
     Process* t=KernelThreadCreate("nv_display",DesktopStartThread,nullptr,3);
     if(t)SchedulerAddProcess(t);else KPrintf("nv-display: thread start failed\n");
 }
+// Telemetry (nv_gpu_telemetry.h): the totals the poll keeps, no RM control. Caller holds the nv-aux lock.
+void NvDispUnderflowSnapshotLocked(nvdisp::UnderflowSnap& out){out=nvdisp::UnderflowTake(g_underflow,ApicTickCount());}
 } // namespace brook

@@ -85,7 +85,7 @@ static void IdentityAndCapacity() {
     Graph graph{};
     assert(graph.Enqueue(A, Task(32), 1, Task(1), 3) == PiGraphResult::Invalid);
     assert(graph.Enqueue(A, Task(2, 0), 1, Task(1), 3) == PiGraphResult::Invalid);
-    assert(graph.Enqueue(A, Task(2), 4, Task(1), 3) == PiGraphResult::Invalid);
+    assert(graph.Enqueue(A, Task(2), 255, Task(1), 3) == PiGraphResult::Invalid);
     for (unsigned pid = 1; pid < 32; ++pid)
         assert(graph.Enqueue(A, Task(pid), 2, Task(0), 3) == PiGraphResult::Ok);
     assert(graph.TaskAt(0).references == 31);
@@ -99,6 +99,26 @@ static void IdentityAndCapacity() {
     assert(!graph.Consume(Task(2)));
     assert(!graph.Get(Task(2)));
     assert(graph.Cancel(Task(2, 2), -4) && graph.Consume(Task(2, 2)));
+    CheckEmpty(graph);
+}
+
+static void RetireDuringOwnerExit() {
+    Graph graph{};
+    assert(graph.Enqueue(A, Task(2), 0, Task(1), 3) == PiGraphResult::Ok);
+    assert(graph.Enqueue(A, Task(3), 1, Task(1), 3) == PiGraphResult::Ok);
+    assert(graph.Enqueue(A, Task(4), 2, Task(1), 3) == PiGraphResult::Ok);
+    assert(!graph.Retire(Task(2, 9)));
+    assert(graph.Retire(Task(2)));
+    assert(graph.Next(A, Task(1))->waiter == Task(3));
+    assert(graph.Donation(Task(1)) == 1);
+    assert(graph.Handoff(A, Task(1), Task(3)) == PiGraphResult::Ok);
+    // Exit can follow the word CAS but precede return from FUTEX_LOCK_PI.
+    // Retiring the completion must preserve the new owner's dependent.
+    assert(graph.Retire(Task(3)));
+    assert(!graph.Get(Task(3)));
+    assert(graph.FirstOwnedBy(Task(3))->waiter == Task(4));
+    assert(graph.Handoff(A, Task(3), Task(4)) == PiGraphResult::Ok);
+    assert(graph.Consume(Task(4)));
     CheckEmpty(graph);
 }
 
@@ -161,11 +181,23 @@ static void RandomizedOracle() {
     CheckEmpty(graph);
 }
 
+static void LinuxPriorityRanks()
+{
+    PiWaitGraph<32> graph;
+    assert(graph.Enqueue(A, Task(1), 2, Task(2), 120) == PiGraphResult::Ok);
+    assert(graph.Enqueue(A, Task(3), 130, Task(2), 120) == PiGraphResult::Ok);
+    assert(graph.Donation(Task(2)) == 2 && graph.Next(A, Task(2))->waiter == Task(1));
+    assert(graph.SetBase(Task(1), 139));
+    assert(graph.Donation(Task(2)) == 255 && graph.Next(A, Task(2))->waiter == Task(3));
+}
+
 int main() {
     OwnershipAndRaces();
     ChainsAndMergedDonors();
     FifoAndDeathTransfer();
     IdentityAndCapacity();
+    LinuxPriorityRanks();
+    RetireDuringOwnerExit();
     RandomizedOracle();
     std::puts("test_pi_wait_graph: ALL PASS (including 20000-step oracle)");
 }

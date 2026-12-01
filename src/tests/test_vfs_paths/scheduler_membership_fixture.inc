@@ -22,6 +22,7 @@ Policy policy;Policy* g_schedOps=&policy;void* g_schedState=nullptr;
 struct Runtime {template<class... Args> void Register(Args...) {assert(g_readyLock.held);}} g_runtime;
 struct Ids {void Publish(uint16_t) {assert(g_pidLock.held);}} g_processIds;
 bool queued=false;
+void UserPublishTaskLocked(Process*) {assert(g_readyLock.held);}
 void ReadyQueueInsertLocked(Process*) {assert(g_readyLock.held);queued=true;}
 void ReadyQueueRemoveLocked(Process*) {assert(g_readyLock.held);queued=false;}
 void SchedulerRecordAsLive(Process*,uint16_t,uint16_t,uint32_t,uint32_t,int32_t,int) {assert(g_allProcLock.held);}

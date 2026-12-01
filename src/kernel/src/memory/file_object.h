@@ -18,6 +18,7 @@ struct FileMappingRegistration;
 // shrink remains rejected until resize coordination is enabled.
 struct FileObject {
     RecordLockTable recordLocks;
+    RecordLockTable flockLocks;   // flock(2), owned by open file descriptions
     KMutex gate;
     // Offset reservation/copyout serialization, ordered before gate. Fault page
     // preparation uses backend ops directly and never acquires this mutex.
@@ -32,7 +33,10 @@ struct FileObject {
     uint64_t mappingRegistrations;
     Vnode* writebackVnode;
     FileObject* writebackNext;
-    FileObjectPage* pages[64];
+    static constexpr uint64_t InlinePageBuckets = 64;
+    FileObjectPage* inlinePages[InlinePageBuckets];
+    FileObjectPage** pages;
+    uint64_t pageBucketCount, residentPages;
     // Optional backend quota for canonical frames and their metadata. Installed
     // before inode publication. Release must be non-sleeping (IRQ final-close).
     void* pageBudgetContext;
@@ -113,7 +117,8 @@ int FileObjectWriteback(FileObject* object,Vnode* vnode,uint64_t begin,uint64_t 
 // retry; other objects are still attempted. Quarantined objects report their
 // error but retire stale cache/queue ownership once every mapping is gone.
 // Quarantine requires a successful pre-attempt flush. No backend-device flush.
-int FileObjectWritebackAll(bool (*include)(const Vnode*) = nullptr);
+int FileObjectWritebackAll(bool (*include)(const Vnode*, const void*) = nullptr,
+                           const void* context = nullptr);
 // Kernel boot/shutdown integration. Stop waits for the active pass before
 // device write admission closes; explicit shutdown sync then performs the final
 // flush. Neither call is used by the standalone/hosted fixtures.

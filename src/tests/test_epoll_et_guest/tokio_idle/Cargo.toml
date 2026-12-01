@@ -1,0 +1,20 @@
+[package]
+name = "tokio_idle"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# Static probe for Brook's EPOLLET support (see ../main.c and
+# scripts/test_epoll_et_qemu.py). Build offline from the local registry with
+# a static glibc (nix: glibc.static); on NixOS rustup's bundled lld wrapper is
+# broken, so link with the system cc/bfd:
+#   RUSTFLAGS="-C target-feature=+crt-static -C link-self-contained=-linker \
+#     -Clinker-features=-lld -L native=<glibc-static>/lib" \
+#     cargo build --release --offline
+# tokio/mio are pinned to the versions in the local registry cache.
+[dependencies]
+tokio = { version = "=1.50.0", features = ["rt-multi-thread", "net", "io-util", "time"] }
+libc = "0.2"
+
+[profile.release]
+opt-level = 2

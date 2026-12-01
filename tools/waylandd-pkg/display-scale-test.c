@@ -9,15 +9,16 @@ static long test_syscall(long,...);
 #undef main
 #undef syscall
 static unsigned long long cursor_owner;
-static uint32_t framebuffer[48],cursor_pixels[4096],cursor_width,cursor_height;
+static uint32_t framebuffer[48],cursor_pixels[BROOK_CURSOR_PHYSICAL_MAX*BROOK_CURSOR_PHYSICAL_MAX],cursor_width,cursor_height;
 static int32_t hotspot_x,hotspot_y;
 static uint32_t native_width,native_height,presents;
 static uint32_t expected_width=8,expected_height=6;
-static long applied_percent=100;
+static long applied_percent=100, preferred_cursor_size=24;
 
 static long test_syscall(long number,...) {
     if(number==0xB06){errno=EOPNOTSUPP;return -1;}
     va_list ap;va_start(ap,number);
+    if(number==BROOK_SYS_INPUT_PREFERENCES){va_end(ap);return preferred_cursor_size;}
     if(number==0xB04){long op=va_arg(ap,long);va_end(ap);return op==0?200:applied_percent;}
     if (number==BROOK_SYS_WM_CREATE_WINDOW || number==BROOK_SYS_WM_RESIZE_VFB) {
         if (number==BROOK_SYS_WM_RESIZE_VFB) (void)va_arg(ap,long);
@@ -30,7 +31,7 @@ static long test_syscall(long number,...) {
         const uint32_t *px=(void *)va_arg(ap,long);
         cursor_width=va_arg(ap,long);cursor_height=va_arg(ap,long);
         hotspot_x=va_arg(ap,long);hotspot_y=va_arg(ap,long);cursor_owner=(unsigned long long)va_arg(ap,long);
-        assert(cursor_width*cursor_height<=4096);
+        assert(cursor_width*cursor_height<=BROOK_CURSOR_PHYSICAL_MAX*BROOK_CURSOR_PHYSICAL_MAX);
         if(px)memcpy(cursor_pixels,px,cursor_width*cursor_height*4);
     } else if (number==0xB07) {
         (void)va_arg(ap,long);long op=va_arg(ap,long);const void *arg=(void *)va_arg(ap,long);
@@ -87,9 +88,9 @@ static void test_fractional_protocol(void) {
     assert(surface_pointer_fixed(surface,6)==5*256);
     assert(logical_to_physical(-3,144)==-4);
     applied_percent=135;
-    output_refresh(1);
-    assert(g_output_scale120==162 && g_output_scale==1);
     expected_width=8;expected_height=4;
+    output_refresh(1);
+    assert(g_output_scale120==162 && output_client_scale(client,0)==2);
     commit_pixels(surface,pixels,8,4);
     assert(surface_render(surface));
     assert(native_width==8 && native_height==4 && framebuffer[31]==pixels[31]);
@@ -117,7 +118,54 @@ static void test_fractional_protocol(void) {
     wl_display_destroy(display);
 }
 
+static void test_named_cursor_live()
+{
+    int pair[2];
+    assert(!socketpair(AF_UNIX,SOCK_STREAM,0,pair));
+    struct wl_display *display=wl_display_create();
+    assert(display);
+    struct wl_client *client=wl_client_create(display,pair[0]);
+    assert(client);
+    struct brook_surface *owner=make_surface(client);
+    owner->wm_id=41;
+    struct wl_resource *pointer=wl_resource_create(client,&wl_pointer_interface,1,0);
+    struct wl_resource *shape=wl_resource_create(client,&wp_cursor_shape_device_v1_interface,1,0);
+    assert(pointer && shape);
+    struct brook_seat_client seat={.client=client,.pointer=pointer,.entered_surface=owner,.cursor_enter_serial=99};
+    const struct cursor_shape_device device={.seat=&seat,.pointer=pointer};
+    wl_resource_set_user_data(pointer,&seat);
+    wl_resource_set_user_data(shape,(void *)&device);
+    applied_percent=100;
+    output_scale_sample(0);
+    preferred_cursor_size=24;
+    cursor_owner=0;
+    cursor_shape_set(client,shape,98,WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_DEFAULT);
+    assert(!cursor_owner);
+    cursor_shape_set(client,shape,99,WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_DEFAULT);
+    assert(cursor_owner==(BROOK_CURSOR_NATIVE_TAG|41u) && cursor_width && cursor_height);
+    const uint32_t first=cursor_width;
+    preferred_cursor_size=64;
+    g_seat_clients=&seat;
+    cursor_shape_refresh(500);
+    assert(cursor_width>first && seat.cursor_shape_side==64);
+    preferred_cursor_size=32;
+    cursor_shape_refresh(800);
+    assert(seat.cursor_shape_side==32);
+    assert(cursor_shape_image(WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_DEFAULT,64)->size>=64);
+    pointer_set_cursor(client,pointer,99,NULL,0,0);
+    assert(!seat.cursor_shape && cursor_width==1 && cursor_pixels[0]==0);
+    cursor_shape_refresh(1100);
+    assert(cursor_width==1); // named refresh must never replace the hidden cursor
+    g_seat_clients=NULL;
+    wl_client_destroy(client);
+    close(pair[1]);
+    wl_display_destroy(display);
+    preferred_cursor_size=24;
+    puts("CURSOR_SHAPE_PASS native artwork, two live changes, stale serial, hidden cursor");
+}
+
 int main(void) {
+    test_named_cursor_live();
     int pair[2];assert(!socketpair(AF_UNIX,SOCK_STREAM,0,pair));
     struct wl_display *d=wl_display_create();assert(d);
     struct wl_client *client=wl_client_create(d,pair[0]);assert(client);

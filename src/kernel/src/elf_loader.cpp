@@ -181,6 +181,19 @@ static bool PrepareMainImage(const uint8_t* data, uint64_t size, ElfLayout* imag
     return RelocatedElfFits(*image, *slide, USER_MMAP_END - PROGRAM_BREAK_SIZE - BRK_MMAP_GUARD);
 }
 
+bool ElfIsIa32Executable(const uint8_t* data, uint64_t size)
+{
+    // ELF32 headers are 52 bytes. Inspect only the common identification
+    // fields so an unaligned file buffer never becomes a structure access.
+    constexpr uint8_t ElfClass32 = 1;
+    constexpr uint8_t ElfMachine386 = 3;
+    if (!data || size < 52) return false;
+    return data[0] == ELFMAG0 && data[1] == ELFMAG1 && data[2] == ELFMAG2 &&
+           data[3] == ELFMAG3 && data[4] == ElfClass32 && data[5] == ELFDATA2LSB &&
+           data[6] == 1 && (data[16] == ET_EXEC || data[16] == ET_DYN) &&
+           data[17] == 0 && data[18] == ElfMachine386 && data[19] == 0;
+}
+
 // execve can reject malformed input before killing siblings or destroying the
 // old address space. The actual loader uses this identical preflight.
 bool ElfValidateMainImage(const uint8_t* data, uint64_t size)

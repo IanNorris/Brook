@@ -4,14 +4,26 @@
 // every other image it stays off and all of these refuse.
 #include <stdint.h>
 #include "nv_drm_core.h"
+#include "nv_drm_page_census.h"
 
 namespace brook {
 struct MappingBacking;
 // GART BO pages (live backend sys_alloc cookie): contiguous, freed when `life` drops to zero
 // (the BO and every CPU mapping of it hold a reference).
-struct NvDrmSysPages { uint64_t phys, bytes; MappingBacking* life; };
+struct NvDrmSysPages { uint64_t phys, bytes; MappingBacking* life; bool glass; };
+void NvDrmExecDumpVerb(const char* args);
 void NvDrmPublish(const nvdrm::DeviceInfo& info, const nvdrm::Backend* backend);   // nv_gsp_live, once RM is up
+void NvDrmCompletionIrqNotify();
+uint64_t NvDrmCompletionIrqWatchdogs();
+void NvDrmCompletionIrqSetActive(bool active);
 void NvDrmRetract();                                 // before RM unload
+// Kernel diagnostic only. Original allocation-owner rows include detached
+// PRIME/quarantine charges after the owning render file has closed.
+// Returns total matching rows. Writes min(cap, total-offset) rows, newest
+// owner first. pid=0 selects all. Counts persist while BO references survive.
+uint32_t NvDrmMemoryOwners(nvdrm::MemoryOwnerSnapshot* out, uint32_t cap,
+                          uint32_t offset = 0, uint32_t pid = 0);
+uint64_t NvDrmMemoryAllocationFailures(); // cumulative, including pruned/exited owners
 bool NvDrmNodeEnabled();
 const char* NvDrmSysAttrContent(const char* path);   // /sys/dev/char/226:130/device/*
 bool NvDrmSysIsDir(const char* path);
@@ -20,10 +32,15 @@ NvDrmFile* NvDrmFileCreate();
 void NvDrmFileRef(NvDrmFile* f);
 void NvDrmFileUnref(NvDrmFile* f);
 int64_t NvDrmIoctl(NvDrmFile* f, uint64_t cmd, uint64_t arg);
-// mmap(fd, offset): the GART BO behind a GEM map token. Returns the physical base for
-// [offset, offset+length) and a referenced lifetime (the caller's mapping drops it), or false
-// (unknown token, past the BO, or a VRAM BO: no CPU-visible VRAM yet).
-bool NvDrmMapGart(NvDrmFile* f, uint64_t offset, uint64_t length, uint64_t* phys, MappingBacking** life);
+// Translate a pinned BO range for a user VMA. On success life owns a reference.
+bool NvDrmMapBacking(uint32_t domain, uint64_t backing, uint64_t size, uint64_t offset,
+                     uint64_t length, uint64_t* phys, MappingBacking** life, bool* wc);
+bool NvDrmMapBo(NvDrmFile* f, uint64_t offset, uint64_t length, uint64_t* phys, MappingBacking** life, bool* wc);
+// `nv-gsp vm census` (nv_drm_page_census.h): one row per open file, each counted under its own
+// lock and released before the next. pid != 0 keeps that process's files (and files too busy to
+// read, pid unknown) and accumulates their VRAM mappings into detail.
+struct NvDrmCensusFile { uint32_t pid; bool open, busy; uint64_t hold_us; nvdrm::CensusTotals t; };
+uint32_t NvDrmPageCensus(NvDrmCensusFile* out, uint32_t cap, uint32_t pid, nvdrm::CensusDetail* detail);
 // The file's core under its lock (nullptr if the file has no backend); always unlock.
 nvdrm::File* NvDrmFileLock(NvDrmFile* f);
 void NvDrmFileUnlock(NvDrmFile* f);
@@ -39,5 +56,5 @@ int64_t NvPrimeFdIoctl(void* shared, uint64_t cmd, uint64_t arg);   // DMA_BUF_I
 // Check an opaque, pitch-linear VRAM PRIME source up to length bytes. The
 // caller must hold a reference and keep its producer idle through the copy.
 bool NvPrimeLinearVram(void* shared, uint64_t length, uint64_t* phys);
-bool NvPrimeMapGart(void* shared, uint64_t offset, uint64_t length, uint64_t* phys, MappingBacking** life);
+bool NvPrimeMapBo(void* shared, uint64_t offset, uint64_t length, uint64_t* phys, MappingBacking** life, bool* wc);
 }

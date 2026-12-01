@@ -56,9 +56,28 @@ static inline int BrookStickSetMatches(const uint8_t* r, const uint8_t* kernel, 
 /* Loader decision. trialPending: TRIAL.BIN exists (root set never booted).
  * trialRun: TRIAL.RUN exists (root set booted once and the host has not
  * confirmed it). Returns the order to try: 1 = root first, 2 = PREV first. */
-enum { BROOK_STICK_ROOT = 1, BROOK_STICK_PREV = 2 };
+enum { BROOK_STICK_ROOT = 1, BROOK_STICK_PREV = 2, BROOK_STICK_PREV2 = 3 };
 enum { BROOK_STICK_TRIAL_NONE = 0, BROOK_STICK_TRIAL_STARTED = 1,
        BROOK_STICK_TRIAL_UNCONFIRMED = 2, BROOK_STICK_TRIAL_MARK_FAILED = 3 };
 static inline int BrookStickFirstSet(int trialPending, int trialRun) {
     return (!trialPending && trialRun) ? BROOK_STICK_PREV : BROOK_STICK_ROOT;
+}
+
+
+// The keep marker is an exact copy of SET.BIN. A Keep never promotes the
+// set or removes TRIAL.RUN. The loader only allows it after consumption.
+static inline int BrookStickKeepMatches(const uint8_t* keep, uint64_t keepBytes,
+                                        const uint8_t* root, uint64_t rootBytes) {
+    return keep && root && keepBytes == BROOK_STICK_SET_BYTES &&
+        rootBytes == BROOK_STICK_SET_BYTES && BrookStickSetValid(root) &&
+        BrookUpdateEqual(keep, root, BROOK_STICK_SET_BYTES);
+}
+
+
+// The desktop binds its confirmation to the exact verified legacy pair.
+static inline uint64_t BrookStickSetRevision(const uint8_t* record) {
+    uint8_t digest[32];
+    BrookUpdateHash(record, BROOK_STICK_SET_BYTES, digest);
+    const uint64_t revision = BrookUpdateGet64(digest);
+    return revision ? revision : 1;
 }

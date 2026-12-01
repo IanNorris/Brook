@@ -1,15 +1,35 @@
-# Sourced by brook-run after PATH is set. The argument is Brook's /tmp.
-export XDG_RUNTIME_DIR="$1/brook-$EUID"
-if ! mkdir -p -m 700 -- "$XDG_RUNTIME_DIR" ||
-   ! [[ -d "$XDG_RUNTIME_DIR" && ! -L "$XDG_RUNTIME_DIR" && -O "$XDG_RUNTIME_DIR" ]] ||
+# Sourced by brook-run after PATH is set. The boot-provisioned directory
+# contains the session socket. Keep older kernels usable until they update.
+export XDG_RUNTIME_DIR="${2:-/run/user}/$EUID" WAYLAND_DISPLAY=wayland-0
+if [[ ! -e "$XDG_RUNTIME_DIR" && ! -L "$XDG_RUNTIME_DIR" ]]; then
+    export XDG_RUNTIME_DIR="$1/brook-$EUID" WAYLAND_DISPLAY="$1/wayland-0"
+    mkdir -p -m 700 -- "$XDG_RUNTIME_DIR" || return 1
+fi
+if ! [[ -d "$XDG_RUNTIME_DIR" && ! -L "$XDG_RUNTIME_DIR" && -O "$XDG_RUNTIME_DIR" ]] ||
    ! chmod 00700 -- "$XDG_RUNTIME_DIR"; then
     printf 'brook-run: cannot prepare private runtime directory %s\n' "$XDG_RUNTIME_DIR" >&2
     return 1
 fi
 
-# The compositor still listens on a shared socket. libwayland accepts the
-# absolute path even when clients have separate runtime directories.
-export XDG_SESSION_TYPE=wayland WAYLAND_DISPLAY="$1/wayland-0"
+export XDG_SESSION_TYPE=wayland
+
+export XDG_DATA_DIRS="${XDG_DATA_DIRS:-/usr/share}"
+case ":$XDG_DATA_DIRS:" in
+    *":/nix/profile/share:"*) ;;
+    *) XDG_DATA_DIRS="/nix/profile/share:$XDG_DATA_DIRS" ;;
+esac
+brook_exports=(/var/lib/flatpak/exports/share)
+if (( EUID != 0 )); then
+    brook_flatpak_data="${FLATPAK_USER_DIR:-${XDG_DATA_HOME:-${HOME:-/data/home}/.local/share}/flatpak}"
+    brook_exports+=("$brook_flatpak_data/exports/share")
+fi
+for brook_export in "${brook_exports[@]}"; do
+    case ":$XDG_DATA_DIRS:" in
+        *":$brook_export:"*) ;;
+        *) XDG_DATA_DIRS="$XDG_DATA_DIRS:$brook_export" ;;
+    esac
+done
+unset brook_export brook_exports brook_flatpak_data
 
 export XDG_CONFIG_DIRS="${XDG_CONFIG_DIRS:-/nix/profile/etc/xdg:/etc/xdg}"
 export GSETTINGS_SCHEMA_DIR="${GSETTINGS_SCHEMA_DIR:-/nix/profile/share/brook/gsettings}"

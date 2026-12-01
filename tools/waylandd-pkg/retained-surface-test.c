@@ -36,6 +36,28 @@ static void associate(struct wl_client *c,struct wl_resource *sc,struct brook_su
     subcomp_get_subsurface(c,sc,0,child->resource,parent->resource);assert(child->tree.parent==&parent->tree);
 }
 int main(void) {
+    /* Large snapshot storage is reused for the next snapshot of the same size. */
+    {
+        enum { PW=1024, PH=512 };
+        uint32_t *big=malloc((size_t)PW*PH*4);assert(big);
+        for(unsigned i=0;i<PW*PH;++i)big[i]=0xff000000u|i;
+        struct brook_image *first=image_snapshot((uint8_t *)big,PW,PH,PW*4,WL_SHM_FORMAT_ARGB8888);assert(first);
+        const uint32_t *storage=first->pixels;
+        image_unref(first);
+        assert(g_pixel_pool_hits==0);
+        big[5]=0xff123456u;
+        struct brook_image *second=image_snapshot((uint8_t *)big,PW,PH,PW*4,WL_SHM_FORMAT_XRGB8888);assert(second);
+        assert(second->pixels==storage && g_pixel_pool_hits==1 && second->pixels[5]==0xff123456u && second->pixels[PW*PH-1]==(0xff000000u|(PW*PH-1)));
+        struct brook_image *other=image_snapshot((uint8_t *)big,PW,PH/2,PW*4,WL_SHM_FORMAT_ARGB8888);assert(other && other->pixels!=storage);
+        image_unref(second);image_unref(other);
+        /* more blocks than slots: the oldest are released, nothing is lost or reused at the wrong size */
+        struct brook_image *many[6];
+        for(unsigned i=0;i<6;++i){many[i]=image_snapshot((uint8_t *)big,PW,PH-(int)i*8,PW*4,WL_SHM_FORMAT_ARGB8888);assert(many[i]);}
+        for(unsigned i=0;i<6;++i)image_unref(many[i]);
+        struct brook_image *again=image_snapshot((uint8_t *)big,PW,PH-40,PW*4,WL_SHM_FORMAT_ARGB8888);
+        assert(again && again->pixels[7]==big[7]);image_unref(again);
+        free(big);
+    }
     int sockets[2];assert(!socketpair(AF_UNIX,SOCK_STREAM,0,sockets));
     struct wl_display *display=wl_display_create();struct wl_client *client=wl_client_create(display,sockets[0]);assert(client);
     struct wl_resource *sc=wl_resource_create(client,&wl_subcompositor_interface,1,0);assert(sc);

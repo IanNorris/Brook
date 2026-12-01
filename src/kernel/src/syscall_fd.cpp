@@ -24,8 +24,10 @@
 #include "syscall_epoll.h"
 #include "syscall_fd.h"
 #include "syscall_netlink.h"
+#include "inotify.h"
 #include "syscall_handlers.h"
 #include "nv_drm.h"
+#include "apic.h"
 
 namespace brook {
 
@@ -63,12 +65,14 @@ void* DevTtyDeepCopy(void* handle)
 // close() path (CloseProcessFd) and from FdPut when it drains the last pin on a
 // slot whose close() was deferred (BRO-156). The snapshot makes this path
 // independent of the slot, which by now is already cleared (or about to be).
+static void ReleaseOpenFile(const FdClaimResult& c);
 void FinalizeClosedFd(const FdClaimResult& c)
 {
     KernelOperationGuard operation(ProcessCurrent());
     // The slot's reference to its open file description (H-20). The handle
-    // reference below is per slot, so the two are independent.
-    OpenFileRelease(c.file);
+    // reference below is per slot, so the two are independent. The vnode is
+    // still retained here, so a last-close flock release can reach its inode.
+    ReleaseOpenFile(c);
 #if defined(BROOK_AHCI_WRITE_TEST_HOOKS) || defined(BROOK_SSD_INSTALLER)
     if(c.type==FdType::BlockDevice && c.handle) {
         auto* block=static_cast<MaintenanceBlockFd*>(c.handle);
@@ -96,6 +100,7 @@ void FinalizeClosedFd(const FdClaimResult& c)
     }
 
     if(c.type==FdType::NetlinkSocket && c.handle)NetlinkUnref(static_cast<NetlinkSocket*>(c.handle));
+    if(c.type==FdType::Inotify && c.handle)InotifyUnref(static_cast<InotifyHandle*>(c.handle));
     if (c.type == FdType::SignalFd && c.handle) SignalFdUnref(static_cast<SignalFd*>(c.handle));
     if (c.type == FdType::DevHidraw) HidrawUnref(static_cast<HidrawFile*>(c.handle));
     if (c.type == FdType::SyncFile && c.handle) SyncFileUnref(static_cast<SyncFileData*>(c.handle));
@@ -303,6 +308,8 @@ void FdBumpRefcount(const FdEntry* fde)
     }
     case FdType::NetlinkSocket:
         NetlinkRef(static_cast<NetlinkSocket*>(fde->handle));break;
+    case FdType::Inotify:
+        InotifyRef(static_cast<InotifyHandle*>(fde->handle));break;
     case FdType::MemFd:
         MemFdRef(static_cast<MemFdData*>(fde->handle));
         break;
@@ -473,7 +480,8 @@ int64_t sys_lseek(uint64_t fd, uint64_t offset, uint64_t whence,
 #endif
     // Linux noop_llseek: the position of these objects is always 0.
     if(fde->type==FdType::SignalFd || fde->type==FdType::EventFd ||
-       fde->type==FdType::TimerFd || fde->type==FdType::EpollFd)return whence<=4?0:-EINVAL;
+       fde->type==FdType::TimerFd || fde->type==FdType::EpollFd ||
+       fde->type==FdType::Inotify)return whence<=4?0:-EINVAL;
     // Streams and terminals: no_llseek (L-63).
     if(fde->type==FdType::SyncFile || fde->type==FdType::Socket ||
        fde->type==FdType::UnixSocket || fde->type==FdType::NetlinkSocket ||
@@ -595,6 +603,60 @@ static int64_t FileRecordLock(Process* proc,FdEntry* entry,uint64_t cmd,uint64_t
         if(!CopyToUser(address,&input,sizeof(input)))return -EFAULT;
     }
     return 0;
+}
+
+// ---------------------------------------------------------------------------
+// sys_flock (73) -- BSD whole-file locks owned by the open file description.
+// 28 Nov: this was a stub that always succeeded. Mesa's single-file shader
+// cache appends entries under flock(LOCK_EX) from several processes (BG3's
+// shader workers, Steam's fossilize replayers); without exclusion two writers
+// appended at the same offset and the index named another entry's payload,
+// which Mesa then deserialized as NIR (VK_ERROR_OUT_OF_HOST_MEMORY).
+// Contended blocking requests poll once per scheduler tick until the lock is
+// granted, a signal arrives (-EINTR) or the descriptor is closed. Inodes
+// without a file object (directories, synthetic files) and non-vnode
+// descriptors keep the old always-granted behaviour.
+// ---------------------------------------------------------------------------
+int64_t sys_flock(uint64_t fd, uint64_t operation, uint64_t,
+                  uint64_t, uint64_t, uint64_t)
+{
+    fd=static_cast<uint32_t>(fd);
+    const int op=static_cast<int>(operation)&~4,nonblocking=static_cast<int>(operation)&4;
+    if(op!=1 && op!=2 && op!=8)return -EINVAL;
+    Process* proc=ProcessCurrent();
+    if(!proc || fd>=MAX_FDS)return -EBADF;
+    KernelOperationGuard guard(proc);
+    FdRef ref(proc,static_cast<int>(fd));FdEntry* entry=ref.get();
+    if(!entry || entry->type==FdType::None || entry->type==FdType::Path)return -EBADF;
+    if(entry->type!=FdType::Vnode || !entry->handle || !entry->file)return 0;
+    auto* vnode=static_cast<Vnode*>(entry->handle);
+    auto* object=vnode->ops->file_object?vnode->ops->file_object(vnode):nullptr;
+    if(!object)return 0;
+    const uint64_t description=OpenFileIdentity(entry->file);
+    for(;;) {
+        SpinLockAcquire(ProcessFdLock(proc));
+        const int result=entry->closing?-EBADF:FlockApply(object->flockLocks,description,op);
+        SpinLockRelease(ProcessFdLock(proc));
+        if(result!=-11 || nonblocking)return result;
+        if(HasPendingSignals())return -EINTR;
+        proc->wakeupTick=ApicTickCount()+1;
+        SchedulerBlockInterruptible(proc);
+    }
+}
+
+// Final release of a descriptor's open file description: a flock(2) lock it
+// still holds goes with it (Linux: the last close of the description).
+static void ReleaseOpenFile(const FdClaimResult& c)
+{
+    if(!c.file)return;
+    if(__atomic_fetch_sub(&c.file->refs,1,__ATOMIC_ACQ_REL)!=1)return;
+    if(c.type==FdType::Vnode && c.handle) {
+        auto* vnode=static_cast<Vnode*>(c.handle);
+        if(auto* object=vnode->ops->file_object?vnode->ops->file_object(vnode):nullptr)
+            if(__atomic_load_n(&object->flockLocks.head,__ATOMIC_ACQUIRE))
+                FlockRelease(object->flockLocks,OpenFileIdentity(c.file));
+    }
+    kfree(c.file);
 }
 
 int64_t sys_fcntl(uint64_t fd, uint64_t cmd, uint64_t arg,

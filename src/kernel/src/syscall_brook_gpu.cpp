@@ -181,6 +181,9 @@ static int64_t NvRendererHandoff(uint64_t op, uint64_t arg)
         auto* marker = VfsOpen("/etc/nv-glass");
         if (!marker) return -ENODEV;
         VfsClose(marker);
+        // RM display boot: no NV presenter this boot. ENODEV is the renderer's permanent
+        // "unsupported" answer (desktop_renderer.c NV attach), so its supervisor falls back once.
+        if (NvDispRmBoot()) return -ENODEV;
         if (!NvGlassAvailable()) return -EAGAIN;
         uint64_t empty = 0;
         if (!__atomic_compare_exchange_n(&g_nvRendererOwner, &empty, owner, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)
@@ -381,6 +384,24 @@ int64_t sys_brook_gpu_window_validate(uint64_t fdValue,uint64_t window,uint64_t 
 int64_t sys_brook_gpu_window_peer_recovery(uint64_t fdValue,uint64_t op,uint64_t bufferFd,
                                             uint64_t a,uint64_t b,uint64_t c)
 {
+#if defined(BROOK_NV_DISPLAY) && !defined(BROOK_HOST_TEST)
+    if(op==BROOK_GPU_WINDOW_PEER_AUTH){
+        auto* caller=ProcessCurrent();
+        if(!caller || !caller->fds)return -ESRCH;
+        KernelOperationGuard operation(caller);
+        if(fdValue>=MAX_FDS || bufferFd || a || b || c)return -EINVAL;
+        FdRef descriptor(caller,static_cast<int>(fdValue));
+        if(!descriptor || descriptor->type!=FdType::UnixSocket || !descriptor->handle)return -EBADF;
+        auto* socket=static_cast<UnixSocketData*>(descriptor->handle);
+        SpinLockAcquire(&g_unixRegistryLock);
+        const bool authenticated=socket->state==UnixSocketData::State::Connected &&
+            !socket->acceptedEndpoint && socket->socketType==5 && socket->peerCredentials.raw.pid>0 &&
+            DesktopNvRendererOwnedBy(socket->peerIncarnation);
+        if(authenticated)socket->gpuPeerAuthorized=true;
+        SpinLockRelease(&g_unixRegistryLock);
+        if(authenticated)return 0;
+    }
+#endif
 #if defined(BROOK_SSD_AUTO_RECOVERY) && !defined(BROOK_HOST_TEST)
     auto* proc=ProcessCurrent();if(!proc || !proc->fds)return -ESRCH;
     KernelOperationGuard operation(proc);

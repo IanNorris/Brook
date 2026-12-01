@@ -46,6 +46,12 @@ int64_t sys_tkill(uint64_t tid, uint64_t sig, uint64_t,
 int64_t sys_kill(uint64_t pid, uint64_t sig, uint64_t,
                   uint64_t, uint64_t, uint64_t);
 
+// inotify.cpp
+int64_t sys_inotify_init(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
+int64_t sys_inotify_init1(uint64_t flagsVal, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
+int64_t sys_inotify_add_watch(uint64_t fdVal, uint64_t pathAddr, uint64_t maskVal, uint64_t, uint64_t, uint64_t);
+int64_t sys_inotify_rm_watch(uint64_t fdVal, uint64_t wdVal, uint64_t, uint64_t, uint64_t, uint64_t);
+
 // syscall_eventfd.cpp
 int64_t sys_eventfd2(uint64_t initval, uint64_t flagsVal, uint64_t,
                        uint64_t, uint64_t, uint64_t);
@@ -251,6 +257,7 @@ int64_t sys_link(uint64_t oldAddr, uint64_t newAddr, uint64_t,
 // syscall_file_ops.cpp
 int64_t sys_sync(uint64_t, uint64_t, uint64_t,
                  uint64_t, uint64_t, uint64_t);
+int64_t sys_syncfs(uint64_t fd, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
 int64_t sys_fsync(uint64_t fd, uint64_t, uint64_t,
                   uint64_t, uint64_t, uint64_t);
 int64_t sys_ftruncate(uint64_t fd, uint64_t length, uint64_t,
@@ -386,6 +393,9 @@ int64_t sys_sched_getparam(uint64_t, uint64_t paramAddr, uint64_t,
                             uint64_t, uint64_t, uint64_t);
 int64_t sys_sched_setscheduler(uint64_t, uint64_t, uint64_t,
                                 uint64_t, uint64_t, uint64_t);
+int64_t sys_sched_rr_get_interval(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
+int64_t sys_sched_setattr(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
+int64_t sys_sched_getattr(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
 int64_t sys_sched_getscheduler(uint64_t, uint64_t, uint64_t,
                                 uint64_t, uint64_t, uint64_t);
 int64_t sys_sched_get_priority_max(uint64_t policy, uint64_t, uint64_t,
@@ -432,6 +442,7 @@ int64_t sys_getresuid(uint64_t real, uint64_t effective, uint64_t saved, uint64_
 int64_t sys_getresgid(uint64_t real, uint64_t effective, uint64_t saved, uint64_t, uint64_t, uint64_t);
 
 // syscall_sysinfo.cpp
+int64_t sys_setns(uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t);
 int64_t sys_unshare(uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t);
 int64_t sys_sethostname(uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t);
 int64_t sys_setdomainname(uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t);

@@ -37,6 +37,7 @@
 #include "memory/physical_memory.h"
 #include "apic.h"
 #include "klog.h"
+#include "system_notification.h"
 #include "profiler.h"
 #include "module.h"
 #include "audio.h"
@@ -115,6 +116,16 @@ static char g_shellCwd[256] = "";
 // True while executing a boot script (before scheduler starts)
 static bool g_scriptMode = false;
 
+#define BROOK_SYSTEM_DATA_DIRS "XDG_DATA_DIRS=/nix/profile/share:/nix/store/jmp6v1wk4cwrm0m9ba8ri9ah8y4745g7-brook-fonts-0.1/share:/usr/share:/var/lib/flatpak/exports/share"
+static constexpr char kSystemDataDirs[] = BROOK_SYSTEM_DATA_DIRS;
+static constexpr char kDesktopDataDirs[] = BROOK_SYSTEM_DATA_DIRS
+    ":/data/home/.local/share/flatpak/exports/share";
+#undef BROOK_SYSTEM_DATA_DIRS
+
+const char* ShellLaunchEnvironmentEntry(const char* entry, uint32_t uid) {
+    return entry == kSystemDataDirs && uid == DesktopUid ? kDesktopDataDirs : entry;
+}
+
 // Default environment for spawned processes
 //
 // Exposed via ShellGetDefaultEnvp() so other in-kernel spawners (e.g.
@@ -138,11 +149,10 @@ static constexpr const char* g_defaultEnvp[] = {
     "SSL_CERT_FILE=/nix/etc/ssl/certs/ca-bundle.crt",
     "CURL_CA_BUNDLE=/nix/etc/ssl/certs/ca-bundle.crt",
     "ALSA_CONFIG_PATH=/nix/etc/asound.conf",
-    "TZ=UTC0",
     "NETSURFRES=/nix/store/gmnvrjdanknxjyp3ccjch8jybi126ayy-netsurf-brook-3.11-brook/share/netsurf/",
     "WAYLAND_DISPLAY=wayland-0",
     "DISPLAY=:0",
-    "XDG_RUNTIME_DIR=/tmp",
+    "XDG_RUNTIME_DIR=/run/user/1000",
     "TMPDIR=/tmp",
     "XCURSOR_PATH=/nix/store/aaipci08wnfa7d64lmd5vyn9l2bkihg5-brook-cursor-theme-0.1/share/icons",
     "XCURSOR_THEME=default",
@@ -166,8 +176,6 @@ static constexpr const char* g_defaultEnvp[] = {
     // e.g. bsnes-hd failed with "cannot open display: :0". With this list
     // the prefixed value still ends in a valid ",x11" entry.
     "GDK_BACKEND=wayland,x11",
-    "GDK_SCALE=1",
-    "GDK_DPI_SCALE=1",
     "GSETTINGS_BACKEND=memory",
     "GIO_USE_VFS=local",
     "NO_AT_BRIDGE=1",
@@ -207,7 +215,7 @@ static constexpr const char* g_defaultEnvp[] = {
     "XDG_CONFIG_DIRS=/nix/profile/etc/xdg:/etc/xdg",
     "GSETTINGS_SCHEMA_DIR=/nix/profile/share/brook/gsettings",
     "XDG_DATA_HOME=/data/home/.local/share",
-    "XDG_DATA_DIRS=/nix/store/jmp6v1wk4cwrm0m9ba8ri9ah8y4745g7-brook-fonts-0.1/share:/usr/share",
+    kSystemDataDirs,
     // Python: avoid write attempts to read-only nix store, skip user site
     "PYTHONDONTWRITEBYTECODE=1",
     "PYTHONNOUSERSITE=1",
@@ -501,6 +509,9 @@ static bool PeekShebang(const char* path, char* outInterp, uint32_t interpSize,
 // Spawn a process from a binary path with arguments
 // ---------------------------------------------------------------------------
 
+// `run --strace-klog`: consumed by the next SpawnProcess (thread_diag.h).
+static bool g_spawnStraceKlog = false;
+
 static int SpawnProcess(const char* path, int argc, const char* const* argv,
                              uint32_t uidOverride = CredentialUnchanged,
                              uint32_t gidOverride = CredentialUnchanged,
@@ -526,6 +537,13 @@ static int SpawnProcess(const char* path, int argc, const char* const* argv,
         return -1;
     }
 
+    if (ElfIsIa32Executable(image.data, image.size))
+    {
+        KPrintf("ia32 binary not supported: %s\n", static_cast<const char*>(executablePath));
+        FreeExecutableImage(&image);
+        return -1;
+    }
+
     DbgPrintf("SHELL: loaded '%s' (%lu bytes)\n", path, image.size);
 
     // Disable interrupts during process creation to avoid timer ISR interference
@@ -544,7 +562,7 @@ static int SpawnProcess(const char* path, int argc, const char* const* argv,
     LaunchIdentityEnvironment(userEnv, false, uid);
     LaunchIdentityEnvironment(loginEnv, true, uid);
     for (int i = 0; i <= envc; ++i) {
-        launchEnv[i] = defaults[i];
+        launchEnv[i] = ShellLaunchEnvironmentEntry(defaults[i], uid);
         if (defaults[i] && StrEq(defaults[i], "USER=root")) launchEnv[i] = userEnv;
         if (defaults[i] && StrEq(defaults[i], "LOGNAME=root")) launchEnv[i] = loginEnv;
         if (defaults[i] && StrEq(defaults[i], "XCURSOR_SIZE=24")) launchEnv[i] = cursorSize;
@@ -594,6 +612,8 @@ static int SpawnProcess(const char* path, int argc, const char* const* argv,
     }
     proc->straceEnabled = strace || straceErrors;
     proc->straceErrorsOnly = straceErrors;
+    proc->straceToKlog = g_spawnStraceKlog && proc->straceEnabled;
+    g_spawnStraceKlog = false;
     if(consoleOutput) {
         for(unsigned fd=1;fd<=2;++fd) {
             proc->fds[fd].type=FdType::DebugConsole;
@@ -1136,6 +1156,7 @@ static int ExecCommand(int argc, const char* const* argv, bool guardedDesktopBoo
         uint32_t gidOverride = CredentialUnchanged;
         bool strace = false;
         bool straceErrors = false;
+        bool straceKlog = false;
         bool runOnce = false;
         bool quiet = false;
         bool service = false;
@@ -1157,6 +1178,10 @@ static int ExecCommand(int argc, const char* const* argv, bool guardedDesktopBoo
                 pathIdx += 2;
             } else if (StrEq(argv[pathIdx], "--strace")) {
                 strace = true;
+                pathIdx++;
+            } else if (StrEq(argv[pathIdx], "--strace-klog")) {
+                strace = true;
+                straceKlog = true;
                 pathIdx++;
             } else if (StrEq(argv[pathIdx], "--strace-errors")) {
                 straceErrors = true;
@@ -1184,7 +1209,7 @@ static int ExecCommand(int argc, const char* const* argv, bool guardedDesktopBoo
 
         if (pathIdx >= argc)
         {
-            KPrintf("usage: run [--as <name>] [--uid <uid>] [--gid <gid>] [--strace] [--quiet|--console] [--once] [--service] <path> [args...]\n");
+            KPrintf("usage: run [--as <name>] [--uid <uid>] [--gid <gid>] [--strace|--strace-klog] [--quiet|--console] [--once] [--service] <path> [args...]\n");
             return -1;
         }
 
@@ -1203,7 +1228,7 @@ static int ExecCommand(int argc, const char* const* argv, bool guardedDesktopBoo
                 if (*q == '/') base = q + 1;
             // The boot GPU provider is the same waylandd built with the Vulkan
             // compositor but runs as INTLWL.ELF; a second server would steal
-            // /tmp/wayland-0 and route every later app to CPU composition.
+            // the session socket and route every later app to CPU composition.
             const bool providerRunning = StrEq(base, "waylandd") &&
                 SchedulerFindProcessByBaseName("INTLWL.ELF");
             if (providerRunning || SchedulerFindProcessByBaseName(base))
@@ -1268,6 +1293,7 @@ static int ExecCommand(int argc, const char* const* argv, bool guardedDesktopBoo
             StrCopy(shebangPath, interpStore[depth], sizeof(shebangPath));
         }
 
+        g_spawnStraceKlog = straceKlog;
         if (argv0Override)
         {
             const char* newArgv[32];
@@ -1389,6 +1415,8 @@ static int ExecCommand(int argc, const char* const* argv, bool guardedDesktopBoo
         }
         return 0;
     }
+
+    if (StrEq(cmd, "notifications")) { SystemNoticePrintHistory(); return 0; }
 
     // Built-in: log — dump kernel log
     if (StrEq(cmd, "log"))
@@ -1648,17 +1676,19 @@ static int ExecCommand(int argc, const char* const* argv, bool guardedDesktopBoo
         return 0;
     }
 
-    // Built-in: strace <pid|name|all> [off] — enable/disable syscall tracing
+    // Built-in: strace <pid|name|all> [off|klog] — enable/disable syscall tracing
     if (StrEq(cmd, "strace"))
     {
         if (argc < 2) {
-            KPrintf("Usage: strace <pid|name|all> [off]\n");
+            KPrintf("Usage: strace <pid|name|all> [off|klog]\n");
             return 0;
         }
         bool enable = !(argc >= 3 && StrEq(argv[2], "off"));
+        // klog: records go to the kernel log ring (rate limited), not serial.
+        const uint32_t straceFilter = argc >= 3 && StrEq(argv[2], "klog") ? 1u << 7 : 0;
 
         if (StrEq(argv[1], "all")) {
-            StraceEnableAll(enable);
+            StraceEnableAll(enable, straceFilter);
             KPrintf("strace %s for all processes\n", enable ? "ON" : "OFF");
         } else {
             // Try as pid first
@@ -1667,12 +1697,12 @@ static int ExecCommand(int argc, const char* const* argv, bool guardedDesktopBoo
             while (*s >= '0' && *s <= '9')
                 pid = pid * 10 + (*s++ - '0');
             if (*s == '\0' && pid > 0) {
-                if (StraceEnablePid(pid, enable))
+                if (StraceEnablePid(pid, enable, straceFilter))
                     KPrintf("strace %s for pid %u\n", enable ? "ON" : "OFF", pid);
                 else
                     KPrintf("pid %u not found\n", pid);
             } else {
-                int count = StraceEnableName(argv[1], enable);
+                int count = StraceEnableName(argv[1], enable, straceFilter);
                 KPrintf("strace %s for %d process(es) matching '%s'\n",
                         enable ? "ON" : "OFF", count, argv[1]);
             }
@@ -1716,13 +1746,14 @@ static void CmdHelp()
     KPrintf("  reboot             Reboot\n");
     KPrintf("  panic [msg]        Trigger test panic\n");
     KPrintf("  log                Dump kernel log\n");
+    KPrintf("  notifications      Show system notification history\n");
     KPrintf("  modload <path>     Load a kernel module\n");
     KPrintf("  modunload <name>   Unload a kernel module\n");
     KPrintf("  modlist            List loaded modules\n");
     KPrintf("  volume [level|mute|unmute]  Master sound level, 0..100\n");
     KPrintf("  sched [policy]     Show/switch scheduler policy\n");
     KPrintf("  display [WxH]      Show/change display mode\n");
-    KPrintf("  strace <pid|name|all> [off]  Syscall tracing\n");
+    KPrintf("  strace <pid|name|all> [off|klog]  Syscall tracing (klog: to the log ring)\n");
     KPrintf("  help               Show this help\n");
 }
 
@@ -1897,7 +1928,7 @@ Process* ShellCreateDebugJob(int argc, const char* const* argv, const char* cwd,
     const auto* defaults=ShellGetDefaultEnvp();
     for (int i=0;defaults[i];++i) {
         if (n>=127) return nullptr;
-        const char* value=defaults[i];
+        const char* value=ShellLaunchEnvironmentEntry(defaults[i], uid);
         if (StrEq(value,"USER=root")) value=user;
         if (StrEq(value,"LOGNAME=root")) value=login;
         if (StrEq(value,"XCURSOR_SIZE=24")) value=ShellCursorSizeEnv();

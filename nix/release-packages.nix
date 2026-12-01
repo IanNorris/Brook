@@ -21,12 +21,11 @@ let
     export PATH=/nix/bin:/nix/profile/bin:/boot/BIN:/data/bin
     export HOME=/data/home
     export DISPLAY=:0
+    export XDG_CONFIG_HOME=$HOME/.config XDG_CACHE_HOME=$HOME/.cache XDG_DATA_HOME=$HOME/.local/share
     source ${../data/nix-wrappers/brook-session-env.sh} /tmp || exit 1
     export GDK_BACKEND=wayland,x11 SDL_VIDEODRIVER=wayland
     export FONTCONFIG_FILE=${fonts}/etc/fonts/fonts.conf FONTCONFIG_PATH=${fonts}/etc/fonts
     export XCURSOR_PATH=${cursors}/share/icons XCURSOR_THEME=default
-    export XDG_DATA_DIRS=/nix/profile/share
-    export XDG_CONFIG_HOME=$HOME/.config XDG_CACHE_HOME=$HOME/.cache XDG_DATA_HOME=$HOME/.local/share
     export LIBGL_ALWAYS_SOFTWARE=''${LIBGL_ALWAYS_SOFTWARE:-1}
     export LIBGL_DRIVERS_PATH=/nix/profile/lib/dri
     export GBM_BACKENDS_PATH=/nix/profile/lib/gbm

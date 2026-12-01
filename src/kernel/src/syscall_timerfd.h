@@ -28,6 +28,8 @@ struct TimerFdGuard {
 };
 
 bool TimerFdReady(TimerFdData* timer);
+// Readable now, and the expiry generation observed with it (EPOLLET).
+bool TimerFdReadyGeneration(TimerFdData* timer, uint64_t* fired);
 uint64_t TimerFdDeadline(TimerFdData* timer, uint64_t* generation = nullptr);
 
 static inline void TimerFdRef(TimerFdData* tfd)

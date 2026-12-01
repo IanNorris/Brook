@@ -93,6 +93,17 @@ int main()
     assert(ProcessVisibleTid(&remote, view) == 4 && ProcessPidPublish(&remote));
     ProcessPidRelease(&remote);
 
+    Process entering{};
+    entering.pid = entering.tgid = 907;
+    assert(ProcessPidSetNamespaceForChildren(&sibling, view) == -22);
+    assert(ProcessPidSetNamespaceForChildren(&outer, nested) == 0);
+    assert(ProcessPidView(&outer) == nullptr && ProcessVisibleTid(&outer, nested) == 0);
+    assert(ProcessPidPrepareChild(&entering, &outer, false) == 0);
+    assert(ProcessPidView(&entering) == nested && ProcessPidPublish(&entering));
+    assert(ProcessVisibleTid(&entering, nested) == 2 && ProcessVisibleTid(&entering, nullptr) == 907);
+    assert(ProcessPidSetNamespaceForChildren(&outer, nullptr) == 0);
+    ProcessPidRelease(&entering);
+
 
     assert(ProcessPidPrepareChild(&child, &sibling, false) == 0);
     assert(PidNamespaceStopBirths(view));

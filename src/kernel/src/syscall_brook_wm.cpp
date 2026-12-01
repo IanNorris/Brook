@@ -147,8 +147,10 @@ int64_t sys_brook_wm_begin_source_write(uint64_t wmId,uint64_t incarnation,uint6
                                          uint64_t b,uint64_t c,uint64_t d)
 {
     Process* proc=ProcessCurrent();if(!proc)return -ESRCH;
-    if(!wmId || wmId>0xffffffffULL || a || b || c || d)return -EINVAL;
-    return brook::WmBeginSourceWrite(proc,static_cast<uint32_t>(wmId),incarnation);
+    constexpr uint64_t flags=BROOK_WM_SOURCE_WRITE_FORCE|BROOK_WM_SOURCE_WRITE_CURRENT;
+    const bool current=a&BROOK_WM_SOURCE_WRITE_CURRENT;
+    if(!wmId || wmId>0xffffffffULL || (a&~flags) || b || c || d || (current && incarnation))return -EINVAL;
+    return brook::WmBeginSourceWrite(proc,static_cast<uint32_t>(wmId),incarnation,a&BROOK_WM_SOURCE_WRITE_FORCE,current);
 }
 int64_t sys_brook_wm_query_source_commit(uint64_t wmId,uint64_t incarnation,uint64_t generation,
                                           uint64_t output,uint64_t a,uint64_t b)
@@ -545,13 +547,31 @@ int64_t sys_brook_wm_begin_move(uint64_t wmId, uint64_t,
 int64_t sys_brook_input_preferences(uint64_t selector, uint64_t a, uint64_t b,
                                    uint64_t c, uint64_t d, uint64_t e)
 {
-    if (a || b || c || d || e) return -EINVAL;
+    if (b || c || d || e) return -EINVAL;
 #ifdef BROOK_HOST_TEST
     (void)selector;
+    (void)a;
     return -ENOSYS;
 #else
-    if (selector == BROOK_INPUT_PREF_KEYBOARD) return KbdLayout();
-    if (selector == BROOK_INPUT_PREF_CURSOR) return WmCursorSize();
+    if (!a) {
+        if (selector == BROOK_INPUT_PREF_KEYBOARD) return KbdLayout();
+        if (selector == BROOK_INPUT_PREF_CURSOR) return WmCursorSize();
+        if (selector == BROOK_INPUT_PREF_LOCATOR) return WmCursorLocator();
+    }
+    if (selector == BROOK_INPUT_PREF_SET_CURSOR || selector == BROOK_INPUT_PREF_SET_LOCATOR) {
+        Process* proc = ProcessCurrent();
+        if (!proc) return -ESRCH;
+        const auto uid = ProcessReadIds(proc, false).effective;
+        if (proc->userNamespace || (uid != 0 && uid != 1000)) return -EPERM;
+        if (selector == BROOK_INPUT_PREF_SET_CURSOR) {
+            if (a > 64 || !brook_cursor_size_valid(static_cast<uint32_t>(a))) return -EINVAL;
+            WmSetCursorSize(static_cast<uint32_t>(a));
+        } else {
+            if (a > 1) return -EINVAL;
+            WmSetCursorLocator(a != 0);
+        }
+        return 0;
+    }
     return -EINVAL;
 #endif
 }
@@ -629,7 +649,9 @@ int64_t sys_brook_wm_set_nv_layer(uint64_t wmId, uint64_t fd, uint64_t offset,
         FdRef ref(proc, static_cast<int>(fd));
         if (!ref || ref->type != FdType::DevNvDri || !ref->handle) return -EBADF;
         const uint64_t length = stride * (h - 1) + uint64_t(w) * 4;
-        if (!brook::NvDrmMapGart(static_cast<brook::NvDrmFile*>(ref->handle), offset, length, &phys, &life)) return -EINVAL;
+        bool wc = false;
+        if (!brook::NvDrmMapBo(static_cast<brook::NvDrmFile*>(ref->handle), offset, length, &phys, &life, &wc)) return -EINVAL;
+        if (wc) { brook::MappingBackingUnref(life); return -EINVAL; }
     }
     brook::NvLayer next{};
     next.phys = phys; next.stride = uint32_t(stride); next.w = w; next.h = h; next.life = life;
@@ -777,13 +799,12 @@ int64_t sys_brook_wm_set_cursor_visible(uint64_t visible, uint64_t,
 }
 
 // 519: WM_SET_CURSOR_IMAGE(pixels_ptr, w, h, hotX, hotY, owner)
-// Upload a custom ARGB8888 cursor image (max 64×64). Pass w=0 to reset.
+// Upload a custom ARGB8888 cursor image (max BROOK_CURSOR_PHYSICAL_MAX per side). Pass w=0 to reset.
 // `owner` is BROOK_CURSOR_OWNER_TAG | wmId of the caller's window the cursor
 // was set for; the image is then shown only over that window's client area.
 // Without the tag (older providers pass whatever is in the register) the
 // image is owned by the window hovered now, if that window is the caller's;
 // otherwise it has no owner and is never shown.
-static constexpr uint64_t kCursorOwnerTag = 0xC5C50000ull << 32;
 int64_t sys_brook_wm_set_cursor_image(uint64_t pixelsAddr, uint64_t w,
                                        uint64_t h, uint64_t hotX,
                                        uint64_t hotY, uint64_t ownerArg)
@@ -811,7 +832,7 @@ int64_t sys_brook_wm_set_cursor_image(uint64_t pixelsAddr, uint64_t w,
         MappingTransaction lifetime(proc, proc->addressSpace);
         // Read-only resident copy: mutation serializes leaf retirement,
         // protection changes and file invalidation. No backing escapes this lock.
-        KMutexLock(&proc->addressSpace->mutation);
+        KRwLockWriteLock(&proc->addressSpace->mutation);
         uint64_t offset = 0;
         while (!result && offset < byteSize) {
             const uint64_t address = pixelsAddr + offset;
@@ -825,10 +846,13 @@ int64_t sys_brook_wm_set_cursor_image(uint64_t pixelsAddr, uint64_t w,
             memcpy(staged + offset, reinterpret_cast<const void*>(address), chunk);
             offset += chunk;
         }
-        KMutexUnlock(&proc->addressSpace->mutation);
+        KRwLockWriteUnlock(&proc->addressSpace->mutation);
     }
     uint64_t owner = brook::WmPointerHoverIdentityOf(proc);
-    if ((ownerArg & ~0xFFFFull) == kCursorOwnerTag) {
+    const auto tag = ownerArg & ~0xFFFFFFull;
+    const bool nativeSize = tag == BROOK_CURSOR_NATIVE_TAG;
+    if (tag == BROOK_CURSOR_OWNER_TAG || nativeSize) {
+        // Accept older providers that populated the optional size byte.
         // A tagged wmId that is not the caller's (closed meanwhile) keeps the
         // image unowned rather than attaching it to an unrelated window.
         owner = brook::WmWindowCreationIdentity(proc, static_cast<uint32_t>(ownerArg & 0xFFFFu));
@@ -836,7 +860,7 @@ int64_t sys_brook_wm_set_cursor_image(uint64_t pixelsAddr, uint64_t w,
     // Cursor publication reads kernel memory only, after releasing the AS lock.
     if (!result && !brook::CompositorSetCursorImage(reinterpret_cast<const uint32_t*>(staged),
             static_cast<uint32_t>(w), static_cast<uint32_t>(h),
-            static_cast<int32_t>(hotX), static_cast<int32_t>(hotY), owner)) result = -EINVAL;
+            static_cast<int32_t>(hotX), static_cast<int32_t>(hotY), owner, nativeSize)) result = -EINVAL;
     kfree(staged);
     return result;
 }

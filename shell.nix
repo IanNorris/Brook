@@ -85,6 +85,7 @@ pkgs.mkShellNoCC {
     export OVMF_VARS="${pkgs.OVMF.fd}/FV/OVMF_VARS.fd"
     export BROOK_DESKTOP_FONT_TTF="${pkgs.dejavu_fonts}/share/fonts/truetype/DejaVuSans.ttf"
     export HACK_FONT_TTF="${pkgs.hack-font}/share/fonts/truetype/Hack-Regular.ttf"
+    export BROOK_ZONEINFO="${pkgs.tzdata}/share/zoneinfo"
     export BROOK_CA_BUNDLE="${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt"
     # Python ctypes does not discover Nix store libraries through ldconfig.
     export BROOK_IMAGE_LZ4_LIBRARY="${pkgs.lib.getLib pkgs.lz4}/lib/liblz4.so.1"

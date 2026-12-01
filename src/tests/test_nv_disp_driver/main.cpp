@@ -4,8 +4,10 @@
 // failure fallbacks and the head-0 invariant check, against the shared fake engine.
 #include "../test_nv_disp_head/head_fake.h"
 #include "nv_disp_driver.h"
+#include "nv_bar1_pool.h"
 #include "nv_disp_hole.h"
 #include "nv_glass_layout.h"
+#include "nv_ce_present_api.h"
 static Rom g_rom;
 
 struct DRig{
@@ -25,7 +27,10 @@ struct DRig{
         assert(Arm(1,c57e::SET_CONTEXT_DMA_ISO0)==kHandleGop&&Arm(1,c57e::SET_OFFSET0)==0);
         assert((c.R(RegChnCtl(1))&0x13)==0x01&&c.R(RegPbLo(1))==1);
         assert(c.R(RegArm(kChidCore,c57d::HeadRasterSize(0)))==r0->base.gop.headRaster);}
-    void Flip(uint32_t o,uint32_t n){for(uint32_t i=0;i<n;++i){const int8_t bb=d->Back(o);assert(bb>=0&&d->Present(o,bb)>=0);
+    void Flip(uint32_t o,uint32_t n){for(uint32_t i=0;i<n;++i){
+        int8_t bb=d->Back(o);
+        for(int k=0;k<5000&&bb<0;++k){d->Tick();bb=d->Back(o);}
+        assert(bb>=0&&d->Present(o,bb)>=0);
         for(int k=0;k<5000&&(d->f[o].state==FlipState::Armed||d->f[o].queued>=0);++k)d->Tick();
         assert(d->f[o].state==FlipState::Idle&&d->f[o].front==bb);}}
 };
@@ -45,12 +50,6 @@ static void TestOutput0(){
     g.Flip(0,1);assert(g.Arm(1,c57e::SET_OFFSET0)==uint32_t(g.r0->cfg.surf[1].vram>>8));
     g.Flip(0,200);                                                      // ring wraps (16 words per flip)
     assert(g.d->f[0].st.completes==201&&g.d->f[0].st.wraps>=3&&g.d->f[0].fail==FlipFail::None);
-    // mailbox: a second present while armed replaces the queued one
-    g.c.wstall.insert(1);g.d->f[0].paced=false;
-    assert(g.d->Present(0,g.d->Back(0))==0&&g.d->Present(0,0)==1&&g.d->Present(0,1)==1&&g.d->f[0].st.replaced==1);
-    g.c.wstall.erase(1);g.c.ExecuteW(1,g.d->f[0].put);                // the engine catches up
-    for(int k=0;k<10;++k)g.d->Tick();
-    assert(g.d->f[0].state==FlipState::Idle&&g.d->f[0].front==1&&g.d->f[0].queued==-1);g.d->f[0].paced=true;
     assert(g.d->Down0()&&!g.d->Live(0));
     g.Gop0();assert(g.c.R(kRegInstTarget)==1&&g.c.R(kRegInstAddr)==0&&!g.r0->st.live);
     assert(g.Arm(1,c57e::SET_CONTEXT_DMA_NOTIFIER)==0);
@@ -93,15 +92,21 @@ static void TestBothOutputs(){
 static void TestFailures(){
     // A wedged window 0: the flip times out, the restore cannot land, the abort runs and
     // instmem stays valid under the live reference (guard).
-    {DRig g;assert(g.d->Up0());g.Flip(0,1);g.d->f[0].paced=false;g.c.wstall.insert(1);
-     assert(g.d->Present(0,g.d->Back(0))==0);
+    {DRig g;assert(g.d->Up0());g.Flip(0,1);g.d->f[0].paced=false;
+     int8_t back=-1;
+     for(int i=0;i<32&&back<0;++i)back=g.d->Back(0);
+     g.c.wstall.insert(1);
+     assert(back>=0&&g.d->Present(0,back)==0);
      for(int k=0;k<200000&&g.d->Live(0);++k)g.d->Tick();
      assert(!g.d->Live(0)&&g.d->out[0]==OutState::Failed&&g.d->f[0].fail==FlipFail::Timeout&&g.d->failures[0]==1);
      assert(g.b.Count("\"nv_driver\":\"flip-failed\"")==1&&!g.r0->st.live&&g.c.R(kRegInstTarget)==9);
      assert(g.d->Down0()&&g.d->out[0]==OutState::Off);}             // a failed output can be cleared
     // A transient wedge: the flip fails but the restore lands: head 0 back on the GOP surface.
-    {DRig g;assert(g.d->Up0());g.Flip(0,1);g.d->f[0].paced=false;g.c.wstall.insert(1);
-     assert(g.d->Present(0,g.d->Back(0))==0);
+    {DRig g;assert(g.d->Up0());g.Flip(0,1);g.d->f[0].paced=false;
+     int8_t back=-1;
+     for(int i=0;i<32&&back<0;++i)back=g.d->Back(0);
+     g.c.wstall.insert(1);
+     assert(back>=0&&g.d->Present(0,back)==0);
      for(int k=0;k<200000&&g.d->f[0].state==FlipState::Armed;++k){g.d->f[0].TickVblank();(void)g.d->f[0].Poll();}
      g.c.wstall.erase(1);g.c.ExecuteW(1,g.d->f[0].put);g.d->Tick();
      assert(g.d->out[0]==OutState::Failed);g.Gop0();assert(g.c.R(kRegInstTarget)==1);}
@@ -135,13 +140,80 @@ static void TestPacing(){
 }
 // D2 age repair: B is stale at bring-up (full copy); afterwards each buffer gets this
 // frame's damage plus the previous frame's.
-// Completion waits for the LOADV counter (the armed state reaching the scanout); a
-// counter that never moves falls back to armed-state completion and is flagged.
+// A frozen counter cannot establish retirement, even if GET and ARM match.
 static void TestLoadv(){
     {DRig g;assert(g.d->Up0());g.Flip(0,10);assert(g.d->f[0].loadvLive&&g.d->f[0].st.completes==10);assert(g.d->Down0());}
-    {DRig g;g.c.loadvFrozen=true;assert(g.d->Up0());g.d->f[0].paced=false;g.Flip(0,1);
-     for(int k=0;k<200000&&g.d->f[0].state==FlipState::Armed;++k)g.d->Tick();
-     g.Flip(0,3);assert(!g.d->f[0].loadvLive&&g.d->f[0].loadvStuck==1&&g.d->f[0].fail==FlipFail::None);assert(g.d->Down0());}
+    {DRig g;g.c.loadvFrozen=true;assert(g.d->Up0());auto& f=g.d->f[0];
+     assert(f.Present(f.Back())==0);g.b.t+=f.kWatchdogUs+1;
+     assert(f.Poll()==FlipState::Armed&&f.latchGraces==1&&f.front==0);
+     g.b.t+=2*f.frameUs+1;
+     assert(f.Poll()==FlipState::Failed&&f.front==0&&f.st.completes==0);
+     assert(!f.loadvLive&&f.loadvStuck==1&&f.fail==FlipFail::Timeout&&f.latchGraces==1);
+     g.c.loadvFrozen=false;assert(g.d->Down0());}
+}
+static void TestStaticBar1Fallback() {
+    using namespace brook::nvbar1;
+    DRig g;
+    assert(g.d->Up0() && g.d->Up1());
+    g.d->f[0].SetThird(g.d->HeadZeroThird());
+    g.d->f[1].SetThird(g.d->HeadOneThird(g.d->f[1].surf[0]));
+    for (uint32_t head = 0; head < 2; ++head) {
+        auto& f = g.d->f[head];
+        assert(StaticDisplayAlias(f.surf[0].vram, SurfBytes(f.surf[0])));
+        assert(!StaticDisplayAlias(f.surf[1].vram, SurfBytes(f.surf[1])));
+        assert(!StaticDisplayAlias(f.surf[2].vram, SurfBytes(f.surf[2])));
+        const int8_t glass = f.Back(0);
+        assert(glass == 1 && f.Present(glass) >= 0);
+        for (unsigned i = 0; i < 5000 && f.front != glass; ++i) g.d->Tick();
+        assert(f.front == glass);
+        assert(f.Back(0) == 2);
+        // Glass loses its spare destination. Its software slot stays
+        // reachable once the old front retires.
+        for (unsigned i = 0; i < 5000 && f.ScanoutOwns(0); ++i) {
+            g.d->Tick();
+            f.ReleaseRetired(g.b.rd(RegLoadvCounter(f.head)));
+        }
+        assert(!f.ScanoutOwns(0) && f.Present(0) >= 0);
+        for (unsigned i = 0; i < 5000 && f.front != 0; ++i) g.d->Tick();
+        assert(f.front == 0);
+    }
+    g.d->Quiesce();
+}
+static void TestLateWindowUpdateKeepsFront(){
+    DRig g;
+    assert(g.d->Up0()&&g.d->Up1());
+    g.d->f[0].SetThird(g.d->HeadZeroThird());
+    g.d->f[1].SetThird(g.d->HeadOneThird(g.d->f[1].surf[0]));
+    g.c.manualLoadv=true;
+    for(uint32_t head=0;head<2;++head){
+        auto& flipper=g.d->f[head];
+        auto& loadv=g.c.loadvManual[head];
+        loadv=head?~uint32_t{0}-3:7;
+        g.c.wstall.insert(flipper.chid);
+        const int8_t oldFront=flipper.front;
+        const int8_t target=flipper.Back();
+        assert(flipper.Present(target)==0);
+        // Windows can consume the kick after multiple LOADVs. A change in
+        // the head counter alone does not mean this window update latched.
+        loadv+=3;
+        assert(flipper.Poll()==FlipState::Armed&&flipper.front==oldFront);
+        g.c.wstall.erase(flipper.chid);
+        g.c.ExecuteW(flipper.chid,flipper.put);
+        // A delayed compositor first observes matching ARM after the main
+        // watchdog expired. The old code tears the head down in this poll.
+        g.b.t+=flipper.kWatchdogUs+1;
+        assert(flipper.Poll()==FlipState::Armed&&flipper.front==oldFront&&flipper.latchGraces==1);
+        const int8_t next=flipper.Back();
+        assert(next>=0&&next!=oldFront&&next!=target);
+        assert(flipper.Poll()==FlipState::Armed&&flipper.front==oldFront);
+        ++loadv;
+        assert(flipper.Poll()==FlipState::Idle&&flipper.front==target);
+        assert(flipper.retired==oldFront && flipper.Back()!=oldFront);
+        ++loadv;
+        assert(flipper.Back()==oldFront);
+    }
+    g.c.manualLoadv=false;
+    g.d->Quiesce();
 }
 static void TestAgeRepair(){
     AgeRepair a;a.Reset();std::vector<brook::DamageRect> got;
@@ -164,20 +236,75 @@ static void TestAgeRepair(){
     assert(a.Apply(0,rows,3840,2160,cp)==1&&got.size()==1&&got[0]==rows.rects[0]);got.clear();
     assert(a.Apply(9,d[1],3840,2160,cp)==0);
 }
-// Mailbox with three buffers: never blocks; a reclaimed queued buffer is reused.
+// Each fake head gets multiple software presents per LOADV. Snapshot the
+// scanning and pending bytes so replacing software-queued work cannot modify them.
 static void TestTripleMailbox(){
-    DRig g;assert(g.d->Up0());auto& f=g.d->f[0];
-    Surface t=g.d->HeadZeroThird();assert(t.vram==0x8800000);f.SetThird(t);
-    g.c.wstall.insert(1);
-    int8_t b1=f.Back();assert(f.Present(b1)==0);                       // armed (engine stalled: stays armed)
-    int8_t b2=f.Back();assert(b2>=0&&b2!=b1&&b2!=f.front&&f.Present(b2)==1);
-    int8_t b3=f.Back();assert(b3==b2&&f.st.replaced==1);               // all three taken: the queued one is reclaimed
-    assert(f.Present(b3)==1&&f.queued==b3);
-    g.c.wstall.erase(1);g.c.ExecuteW(1,f.put);
-    for(int k=0;k<5000&&(f.state==FlipState::Armed||f.queued>=0);++k)g.d->Tick();
-    assert(f.state==FlipState::Idle&&f.front==b3);
-    assert(g.d->Down0());
+    DRig g;
+    assert(g.d->Up0()&&g.d->Up1());
+    g.d->f[0].SetThird(g.d->HeadZeroThird());
+    g.d->f[1].SetThird(g.d->HeadOneThird(g.d->f[1].surf[0]));
+    g.c.manualLoadv=true;
+    for(uint32_t head=0;head<2;++head){
+        auto& f=g.d->f[head];
+        auto& loadv=g.c.loadvManual[head];
+        loadv=100;
+        int image[3]={10,11,12};
+        const auto old=f.front;
+        const auto first=f.Back();
+        assert(first>=0&&f.Present(first)==0&&f.HardwareArmed(first));
+        const auto spare=f.Back();
+        assert(spare>=0&&spare!=first&&spare!=old);
+        assert(f.Present(spare)==1);
+        for(int n=0;n<25;++n){
+            const auto slot=f.Back();
+            assert(slot==spare && !f.ScanoutOwns(slot) && !f.HardwareArmed(slot));
+            image[slot]=20+n;
+            assert(f.Present(slot)==1&&f.queued==spare);
+            assert(image[old]==10 && image[first]==11);
+            assert(f.Present(old)<0 && f.Present(first)<0);
+        }
+        assert(f.st.replaced==25);
+        // A hardware-owned offset can be detected even when the software
+        // slots have not been updated. Restore the fake register afterwards.
+        auto& offset=g.c.R(RegArm(f.chid,c57e::SET_OFFSET0));
+        const uint32_t saved=offset;
+        offset=uint32_t(f.surf[spare].vram>>8);
+        assert(f.HardwareArmed(spare));
+        offset=saved;
+        ++loadv;
+        assert(f.Poll()==FlipState::Armed&&f.front==first&&f.armed==spare);
+        assert(f.retired==old&&f.Back()==-1);
+        assert(f.Present(old)<0&&f.Present(spare)<0&&image[old]==10);
+        ++loadv;
+        assert(f.Poll()==FlipState::Idle&&f.front==spare&&f.retired==first);
+        assert(f.Back()==old && image[spare]==44);
+        ++loadv;
+        assert(f.Back()!=spare && !f.ScanoutOwns(first));
+    }
+    g.c.manualLoadv=false;
+    g.d->Quiesce();
 }
+
+static void TestGlassToSoftwareRepairsEverySlot(){
+    constexpr int width=32,height=24;
+    AgeRepair age;
+    age.Reset();
+    age.InvalidateAll();
+    int pixels[3][width*height]{};
+    int expected[width*height]{};
+    for(int i=0;i<width*height;++i)expected[i]=i;
+    for(int8_t slot : {int8_t(1),int8_t(0),int8_t(2)}){
+        const int row=slot*4;
+        for(int x=0;x<width;++x)expected[row*width+x]=999;
+        const auto damage=brook::DamageRects::Rows(row,row+1,width);
+        assert(age.Apply(slot,damage,width,height,[&](const brook::DamageRect& r){
+            assert((r==brook::DamageRect{0,0,width,height}));
+            memcpy(pixels[slot],expected,sizeof(expected));
+        })==1);
+        assert(!memcmp(pixels[slot],expected,sizeof(expected)));
+    }
+}
+
 static void TestVblankCounter(){
     DRig g;assert(g.d->Up0());
     g.c.R(0x611800)=0x4;g.d->Tick();assert(g.d->f[0].st.vblanks==1&&g.c.R(0x611800)==0);
@@ -287,7 +414,7 @@ struct HoleSim{
     void Fill(const brook::DamageRect& r){for(int32_t y=r.y0;y<r.y1;++y)for(int32_t x=r.x0;x<r.x1;++x)src[y*W+x]=Rnd();}
     void NewLayer(){bo.resize(W*H);for(auto& v:bo)v=Rnd()&0x00ffffffu;}       // XRGB: undefined X byte
     // One compositor frame: damage (output-local) and the requested hole.
-    void Present(const brook::DamageRects& damage,const brook::DamageRect& want){
+    bool Present(const brook::DamageRects& damage,const brook::DamageRect& want,bool layerAvailable=true,uint32_t layerHeight=H){
         brook::DamageRects changed;
         if(!shadowValid){shadow=src;changed=brook::DamageRects::Full(W,H);shadowValid=true;hole=want;}
         else{
@@ -295,12 +422,14 @@ struct HoleSim{
             for(uint32_t i=0;i<damage.count;++i)compared+=HoleDiff(src.data(),W,shadow.data(),W,W,H,damage.rects[i],hole,changed);
         }
         pending.AddAll(changed);
+        if(!hole.empty()&&(!layerAvailable||!LayerFillsHole(hole,W,layerHeight,W*4)))return false;
         const int8_t bb=int8_t((front+1)%3);
         auto& d=buf[bb];
         (void)age.Apply(bb,pending,W,H,[&](const brook::DamageRect& r){ForEachOutside(r,hole,[&](const brook::DamageRect& q){
             for(int32_t y=q.y0;y<q.y1;++y)for(int32_t x=q.x0;x<q.x1;++x)d[y*W+x]=shadow[y*W+x];});});
         if(!hole.empty()){CopyLayerRect(d.data(),W,hole,bo.data()+hole.y0*W+hole.x0,W);++layerCopies;}
         pending=brook::DamageRects{};front=bb;
+        return true;
     }
     // What the head must show: the composed frame with the hole from the layer.
     bool Shows(const std::vector<uint32_t>& b) const{
@@ -335,6 +464,19 @@ static void TestHolePresent(){
     // No stale pixels in any buffer once each has been flipped again (no new damage at all).
     for(int i=0;i<3;++i){s.Present(brook::DamageRects{},none);assert(s.Shows(s.buf[s.front]));}
     for(auto& b:s.buf)assert(s.Shows(b));
+    // A client disappears or shrinks between selection and copy. Keep the
+    // last front and age history until composition restores the old hole.
+    s.NewLayer();s.Fill(h1);assert(s.Present(dmg({h1}),h1));
+    const int8_t front=s.front;const auto frame=s.buf[front];
+    s.Fill(bar);
+    assert(!s.Present(dmg({bar}),h1,false)&&s.front==front&&s.buf[front]==frame);
+    assert(!s.Present(brook::DamageRects{},h1,true,16)&&s.front==front&&s.buf[front]==frame);
+    s.Fill(h1);
+    for(int i=0;i<3;++i){
+        assert(s.Present(brook::DamageRects{},none));
+        assert(s.Shows(s.buf[s.front]));
+    }
+    for(const auto& b:s.buf)assert(s.Shows(b));
     // Without the repair the foreign case is wrong: replay with RepairHole skipped.
     {HoleSim t;t.NewLayer();for(auto& v:t.src)v=t.Rnd();t.Present(brook::DamageRects::Full(64,48),none);
      t.Fill(h1);t.Present(dmg({h1}),h1);
@@ -369,10 +511,60 @@ static void TestGlassLayoutAndLease(){
     assert(leases.ActiveMask(11,650)==0 && leases.Reset(11));
     assert(leases.heads[0].Acquire(1,700,500));
     assert(leases.Release(1) && leases.ActiveMask(11,700)==0);
+
+    assert(!leases.KeepOnRetry(0,1,1000));  // retry alone cannot grant a lease
+    assert(leases.Presented(0,1,1000)&&leases.Presented(1,1,1000));
+    assert(!leases.KeepOnRetry(0,2,1300));
+    for(uint64_t now=1300;now<=2500;now+=300) {
+        assert(leases.KeepOnRetry(0,1,now));
+        assert(leases.ActiveMask(11,now,1)==(now<1500?3u:1u));
+    }
+    assert(leases.heads[0].deadline==3000&&!leases.KeepOnRetry(0,1,2800));
+    assert(!leases.KeepOnRetry(0,1,3000)&&leases.Expire(3000));
+    assert(leases.Presented(1,1,3050)&&leases.Reset(12));
+    assert(!leases.KeepOnRetry(1,1,3060));
+}
+static void TestCaptureTimeoutDoesNotInterruptPresent(){
+    using namespace brook;
+    static unsigned captureKicks;
+    static int captureWait;
+    static unsigned presentKicks;
+    const NvCeOps presentation{
+        [](const NvCeJob&, uint64_t*, uint32_t* ticket) { *ticket = ++presentKicks; return 1; },
+        [](uint32_t, uint32_t) { return 1; }
+    };
+    const NvCeOps capture{
+        [](const NvCeJob&, uint64_t*, uint32_t* ticket) { *ticket = ++captureKicks; return 1; },
+        [](uint32_t ticket, uint32_t) { assert(ticket == captureKicks); return captureWait; }
+    };
+    NvCeReadback readback;
+    readback.SetOps(&capture);
+    NvCeJob job{};
+    uint64_t bytes = 0;
+    uint32_t ticket = 0;
+    assert(readback.Copy(job, &bytes, 20000) == 0 && captureKicks == 1 && readback.pending == 1);
+    assert(readback.Copy(job, &bytes, 20000) == 0 && captureKicks == 1);
+    assert(presentation.kick(job, &bytes, &ticket) == 1 && presentation.wait(ticket, 0) == 1);
+    captureWait = 1;
+    assert(readback.Copy(job, &bytes, 20000) == 1 && captureKicks == 2 && !readback.pending);
+    captureWait = -1;
+    assert(readback.Copy(job, &bytes, 20000) == -1 && captureKicks == 3 && !readback.Available());
+    assert(presentation.kick(job, &bytes, &ticket) == 1 && presentation.wait(ticket, 0) == 1);
+    assert(readback.Copy(job, &bytes, 20000) == 0 && captureKicks == 3 && presentKicks == 2);
+    NvCeReadback detached;
+    detached.SetOps(&capture);
+    captureWait = 0;
+    assert(detached.Copy(job, &bytes, 20000) == 0 && detached.pending);
+    detached.SetOps(nullptr);
+    detached.SetOps(&capture);
+    assert(!detached.Available() && captureKicks == 4);
 }
 int main(){
     TestGlassLayoutAndLease();
-    TestSubtractRect();TestHolePresent();
+    TestLateWindowUpdateKeepsFront();
+    TestStaticBar1Fallback();
+    TestCaptureTimeoutDoesNotInterruptPresent();
+    TestSubtractRect();TestHolePresent();TestGlassToSoftwareRepairsEverySlot();
     TestShadowDiff();TestUsToWrap();TestHeadOneThird();TestDown1WithQueuedFrame();
     TestOutput0();TestBothOutputs();TestFailures();TestPacing();TestLoadv();TestAgeRepair();TestTripleMailbox();TestVblankCounter();
     TestMsToVblank();

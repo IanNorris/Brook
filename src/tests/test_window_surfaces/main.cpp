@@ -67,6 +67,10 @@ static unsigned layoutAttempts=0, layoutSyncs=0;
 static bool layoutWritable=false, layoutRenamed=false;
 static bool shutdownPending=false,forceAppsOffered=false;
 static unsigned forceCloseCalls=0;
+bool BootStickCatalogDesktopAvailable() { return false; }
+bool BootStickCatalogCanSwitch() { return false; }
+int BootStickReadCatalogDesktop(BootCatalogDesktopSnapshot&) { std::abort(); }
+int BootStickChangeCatalogDesktop(const BootCatalogDesktopRequest&, bool&) { std::abort(); }
 bool ShutdownLaunchAllowed() { return !shutdownPending; }
 bool ShutdownCanForceApps(const char*) { return forceAppsOffered; }
 void ShutdownDesktopForceApps() { CHECK(forceAppsOffered);++forceCloseCalls; }
@@ -79,9 +83,10 @@ void ShutdownDesktopRetry() { CHECK(shutdownFailed);++retryCalls; }
 void ShutdownDesktopForcePowerOff() { CHECK(shutdownFailed);++forcePowerOffCalls; }
 void ShutdownDesktopForceRestart() { CHECK(shutdownFailed);++forceRestartCalls; }
 void ShutdownDesktopRequest(bool) { std::abort(); }
+void ShutdownRestartFromPowerMenu() { std::abort(); }
 void ShutdownDesktopCancel() { std::abort(); }
 ShutdownRestartStatus ShutdownRestartPromptStatus(const char*) { return {}; }
-void ShutdownRestartPromptChoose(uint32_t,bool) { std::abort(); }
+void ShutdownRestartPromptChoose(uint32_t,bool,bool) { std::abort(); }
 void ShutdownRestartPendingNow() { std::abort(); }
 Process* KernelThreadCreate(const char*, KernelThreadFn, void*, uint8_t) { std::abort(); }
 void SchedulerAddProcess(Process*) { std::abort(); }
@@ -160,9 +165,12 @@ CalendarClock RtcReadTaskbarClock() { return fixtureClock; }
 static ChromeTrayState fixtureTray{};
 static TrayInput fixtureLastTrayInput{};
 static unsigned fixtureTrayEvents{};
+static bool fixtureNotificationsEnabled;
 const ChromeTrayState& ShellServiceTrayState() { return fixtureTray; }
+bool SystemNoticeHasHistory() { return false; }
+bool SystemNotificationsEnabled() { return fixtureNotificationsEnabled; }
 void ShellServiceQueueTrayInput(const TrayInput& event) {
-    CHECK(fixtureTray.itemCount);
+    CHECK(fixtureTray.itemCount || fixtureTray.notice.id);
     ++fixtureTrayEvents;
     fixtureLastTrayInput = event;
 }
@@ -185,13 +193,20 @@ uint32_t DesktopDiskReadPage(uint32_t first, uint32_t capacity, DesktopDiskPage&
 }
 uint32_t AudioOutputControl() { return BROOK_AUDIO_DEFAULT; }
 bool AudioSetUserOutputControl(uint32_t, bool) { std::abort(); }
+uint32_t AudioHardwareOutputControlSerial() { return 0; }
 uint32_t testScreenW=1024,testScreenH=768;
+OutputRect testSecondary{};
 extern "C" void CompositorGetPhysDims(uint32_t* w,uint32_t* h) { if(w)*w=testScreenW;if(h)*h=testScreenH; }
-// Multi-output D0: the framebuffer is the one output.
 void CompositorGetOutputs(OutputLayout& out) {
     out=OutputLayout{};uint32_t w=0,h=0;CompositorGetPhysDims(&w,&h);
     if(!w||!h)return;
     out.count=1;out.outputs[0].connected=out.outputs[0].enabled=true;out.outputs[0].w=w;out.outputs[0].h=h;
+    if (!testSecondary.empty()) {
+        auto& second=out.outputs[out.count++];
+        second.connected=second.enabled=true;
+        second.x=testSecondary.x;second.y=testSecondary.y;
+        second.w=testSecondary.w;second.h=testSecondary.h;
+    }
 }
 bool CompositorGetOutputRect(uint32_t index,OutputRect* rect) {
     OutputLayout l;CompositorGetOutputs(l);if(!l.enabled(index))return false;if(rect)*rect=l.rect(index);return true;
@@ -321,6 +336,26 @@ int main() {
     using namespace brook;
     TestDesktopLayerBudget();
     TestDesktopLayerOcclusion();
+    {
+        using Page = DesktopBuildCatalog::Page;
+        g_catalogPopup.page = Page::Confirm;
+        g_catalogPopup.request.action = BootCatalogDesktopAction::Approve;
+        g_catalogPopup.confirmVisible = true;
+        g_catalogPopup.visibleAfter = 20;
+        InputEvent key{};
+        key.type = InputEventType::KeyPress;
+        key.scanCode = 0x1c;
+        key.origin = InputOrigin::Synthetic;
+        key.sequence = 21;
+        CHECK(WmBuildFeatureKey(key) && g_catalogPopup.page == Page::Confirm && !g_catalogBusy);
+        key.origin = InputOrigin::LocalDevice;
+        key.sequence = 20;
+        CHECK(WmBuildFeatureKey(key) && g_catalogPopup.page == Page::Confirm && !g_catalogBusy);
+        key.scanCode = 0x01;
+        key.sequence = 22;
+        CHECK(WmBuildFeatureKey(key) && g_catalogPopup.page == Page::Summary && !g_catalogBusy);
+        g_catalogPopup = {};
+    }
     for(auto& glyph:badgeGlyphs)glyph={0,0,2,2,0,2,3};
     const uint64_t initialStyle=WmBackdropStyleVersion();
     SetWmActiveLocked(true);CHECK(WmBackdropStyleVersion()==initialStyle+2);
@@ -1165,6 +1200,21 @@ int main() {
         CHECK(!geometry.menu && !WmTaskbarPopupPinned());
         CHECK(!WmShellTrayPointer(sw, sh, 10, 10, true, 0, 0) && fixtureTrayEvents == 1);
         fixtureTray = {};
+        fixtureTray.notice.id = 4;
+        fixtureTray.notice.actionCount = 1;
+        fixtureTray.noticeRevision = 7;
+        fixtureTray.historyCount = 1;
+        WmGetShellTrayGeometry(sw, sh, 10, 10, geometry);
+        CHECK(geometry.notice.w && !GetTaskbarLayout(sw, sh).notifications.w);
+        const auto action = ChromeNoticeActionRect(WmChromeStyle(), geometry.notice, 1, 0);
+        CHECK(WmShellTrayPointer(sw, sh, action.x, action.y, true, 0, 0));
+        CHECK(fixtureLastTrayInput.kind == TrayInputKind::NoticeAction &&
+              fixtureLastTrayInput.owner == 4 && fixtureLastTrayInput.x == 7);
+        fixtureNotificationsEnabled = true;
+        WmGetShellTrayGeometry(sw, sh, 10, 10, geometry);
+        CHECK(!geometry.notice.w && GetTaskbarLayout(sw, sh).notifications.w);
+        fixtureNotificationsEnabled = false;
+        fixtureTray = {};
     }
     // In stage 3 the shell renders from this kernel model, and pointer presses
     // still enter through the WM hit targets. A pin should immediately appear
@@ -1410,6 +1460,32 @@ int main() {
         g_launcherActive = &g_emptyLauncher;
         g_launcherModel.Init();
         g_taskbarPageTarget = -1;
+    }
+
+    // Maximize a seam-spanning window whose centre is on the shorter
+    // secondary head while most of its pixels are on the primary.
+    if constexpr (OutputMultiSupported) {
+        testScreenW=3840;testScreenH=2160;testSecondary={3840,0,3840,900};
+        auto* client=static_cast<Process*>(std::calloc(1,sizeof(Process)));CHECK(client);
+        client->pid=client->tgid=9;client->incarnation=99;
+        const int idx=WmCreateWindow(client,3450,650,900,480,"Across the seam",1,true);
+        CHECK(idx>=0);
+        auto& w=g_windows[idx];
+        w.vfb=reinterpret_cast<uint32_t*>(0x1000);
+        WmMoveWindow(idx,3450,650);
+        const auto work=WorkAreaForOutput(w.desktopMetrics(),{0,0,3840,2160},true);
+        WmSetMaximized(idx,true);
+        CHECK(w.state==WindowState::Maximized && w.x==work.x && w.y==work.y);
+        CHECK(w.outerWidth()==uint32_t(work.w) && w.outerHeight()==uint32_t(work.h));
+        WmSetMaximized(idx,false);
+        CHECK(w.state==WindowState::Normal && w.x==3450 && w.y==650 && w.clientW==900 && w.clientH==480);
+        WmMoveWindow(idx,3700,200);
+        const auto secondWork=WorkAreaForOutput(w.desktopMetrics(),testSecondary,false);
+        WmSetMaximized(idx,true);
+        CHECK(w.x==secondWork.x && w.y==secondWork.y && w.outerHeight()==uint32_t(secondWork.h));
+        WmSetMaximized(idx,false);
+        CHECK(w.x==3700 && w.y==200 && w.clientW==900 && w.clientH==480);
+        w.vfb=nullptr;WmDestroyWindow(idx);std::free(client);testSecondary={};
     }
 
     // Fullscreen: the client covers the whole output without chrome, and while
@@ -2118,4 +2194,13 @@ int main() {
         CHECK(WmSetTaskbarMetrics(saved));
     }
     std::puts("WINDOW_SURFACES PASS: stale slot, GL/SHM transition, destruction, reuse, owned geometry, chrome and fullscreen");
+}
+
+namespace brook {
+BootFeatureStatus BootFeaturesStatus() { return {}; }
+int BootFeaturesReadHistory(uint64_t, BootFeatureHistoryPage&) { return -2; }
+char* RtcFormatDate(char* buf, uint64_t) { buf[0] = 0; return buf; }
+char* RtcFormatTime(char* buf, uint64_t, bool) { buf[0] = 0; return buf; }
+bool NvDrmNodeEnabled() { return false; }
+const BdwGopObservation& BdwGopObserveRead() { static const BdwGopObservation state{}; return state; }
 }

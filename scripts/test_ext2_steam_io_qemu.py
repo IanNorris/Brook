@@ -28,9 +28,14 @@ def main():
     parser.add_argument("--accel", choices=("kvm", "tcg"), default="tcg")
     parser.add_argument("--option", action="append", default=[], help="QEMU fw_cfg name=value")
     parser.add_argument("--keep-disks", action="store_true")
+    parser.add_argument("--memory-mib", type=int, default=2048)
+    parser.add_argument("--require-high-dma", action="store_true",
+                        help="verify a sparse user mmap and a USB DMA read above 16 GiB")
     parser.add_argument("--usb-stream-io", action="store_true", help="enable the BROOK_SYSTEM readahead and cache marker")
     parser.add_argument("--trace-uas", action="store_true", help="record QEMU command tags and completions")
     args = parser.parse_args()
+    if args.require_high_dma and (args.transport == "virtio" or args.memory_mib < 24576 or not args.usb_stream_io):
+        parser.error("--require-high-dma needs USB, --usb-stream-io and at least 24576 MiB")
     if args.trace_uas and args.transport != "uas":
         parser.error("--trace-uas requires --transport uas")
     if args.accel == "kvm" and subprocess.run(["pgrep", "-x", "vmware-vmx"]).returncode == 0:
@@ -50,8 +55,9 @@ def main():
     fat_write(initrd, "BOOT/STEAMQA.ELF", binary.read_bytes())
     fat_write(initrd, "ETC/volatile-desktop", b"1\n")
     mount = "/bigext2" if args.transport == "virtio" else "/data/home"
+    high = " high" if args.require_high_dma else ""
     fat_write(initrd, "BOOT/INIT.RC",
-              f"set wm\nset vfb none\nkconsole\nrun --console --uid 0 /boot/STEAMQA.ELF {mount}\n".encode())
+              f"set wm\nset vfb none\nkconsole\nrun --console --uid 0 /boot/STEAMQA.ELF {mount}{high}\n".encode())
 
     disk = out / "ext2.raw"
     disposable = [probe / "probe.raw", disk]
@@ -109,8 +115,19 @@ def main():
     if firmware:
         loader_args = ["-drive", f"if=none,id=boot,format=raw,readonly=on,file={firmware}",
                        "-device", "virtio-blk-pci,drive=boot,bootindex=1"]
-    command = ["qemu-system-x86_64", "-machine", "q35", "-accel", args.accel,
-               "-cpu", "host" if args.accel == "kvm" else "max", "-smp", "4", "-m", "2048",
+    machine = "q35"
+    memory_args = []
+    if args.require_high_dma:
+        # A shared sparse file avoids reserving 64 GiB of host anonymous
+        # commit. The guest touches only the pages needed by the workloads.
+        ram = out / "guest-ram.raw"
+        ram.touch(exist_ok=False)
+        disposable.append(ram)
+        machine += ",memory-backend=ram"
+        memory_args = ["-object", f"memory-backend-file,id=ram,mem-path={ram},"
+                                  f"size={args.memory_mib}M,share=on,prealloc=off,discard-data=on"]
+    command = ["qemu-system-x86_64", "-machine", machine, "-accel", args.accel, *memory_args,
+               "-cpu", "host" if args.accel == "kvm" else "max", "-smp", "4", "-m", str(args.memory_mib),
                "-nodefaults", "-display", "none", "-nic", "none", "-no-reboot",
                "-drive", f'if=pflash,format=raw,readonly=on,file={os.environ["OVMF_CODE"]}',
                "-drive", f"if=pflash,format=raw,file={variables}", "-device", "VGA",
@@ -141,6 +158,9 @@ def main():
                 if vm.poll() is None:
                     vm.kill()
                 vm.wait()
+        if args.require_high_dma:
+            assert "HIGH_MEMORY_GUEST_PASS " in lines, "guest memory verification did not run"
+            assert "USB_SYSTEM_HIGH_DMA " in lines, "no USB read used high physical memory"
         if protected is not None:
             assert (usb.digest_outside_system(system), usb.sha(fallback)) == protected
             assert "USB_SYSTEM_READY" in lines
@@ -178,7 +198,7 @@ def main():
                     }
         verdict = {"transport": args.transport, "phases": report, "diskstats": snapshots,
                    "pending_at_cut_bytes": queued_bytes, "e2fsck": "clean",
-                   "o_sync_readback": True, "kernel_sha256": usb.sha(files / "KERNEL/BROOK.ELF")}
+                   "o_sync_readback": True, "high_dma": args.require_high_dma, "kernel_sha256": usb.sha(files / "KERNEL/BROOK.ELF")}
         (out / "verdict.json").write_text(json.dumps(verdict, indent=2) + "\n")
         print((out / "verdict.json").read_text())
     finally:

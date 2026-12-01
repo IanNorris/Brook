@@ -37,6 +37,12 @@ void SchedulerBlock(Process* proc);
 // its wait records and unwind resources after return, then reach the ordinary
 // kernel-operation boundary. Never use for mutex/ownership-grant waits.
 void SchedulerBlockInterruptible(Process* proc);
+// Like SchedulerBlockInterruptible, but a pending ordinary signal does not
+// refuse the wait (senders still wake it). Only group termination (SIGKILL,
+// a fatal default signal, exit_group) cancels admission and resumes it. For
+// waits that check signals themselves or must not return EINTR; callers must
+// recheck ProcessFatalPending() (process.h) after every return.
+void SchedulerBlockKillable(Process* proc);
 
 // Unblock a process — move it from Blocked back to Ready queue.
 void SchedulerUnblock(Process* proc);
@@ -54,6 +60,13 @@ uint64_t SchedulerContextSwitchGeneration(unsigned cpu);
 
 // Yield the current timeslice voluntarily.
 extern "C" void SchedulerYield();
+void SchedulerUserYield();
+struct UserSchedConfig;
+uint8_t SchedulerUserPiRank(const Process* task);
+enum class UserSchedChange : uint8_t { Nice, Param, Policy, Attributes };
+int SchedulerSetUserPolicy(Process* caller, Process* target, UserSchedConfig requested,
+                           UserSchedChange change, bool keepPolicy = false, bool keepParams = false);
+int SchedulerUserPriority(Process* caller, uint32_t which, uint32_t who, bool set, int8_t nice);
 
 // Most recent context switch on `cpu`: the process switched away from and
 // how long (TSC ticks) it had held the CPU since the previous switch. Read
@@ -208,6 +221,8 @@ struct ProcessSnapshot {
     uint64_t stackTop;
     uint64_t programBreak;
     int32_t runningOnCpu;
+    int8_t nice;
+    uint8_t schedulingPolicy, realtimePriority;
     uint64_t userTicks;
     uint64_t sysTicks;
     char exePath[256];
@@ -220,11 +235,15 @@ struct ProcessSnapshot {
     uint64_t syscallNr;
     uint64_t syscallArgs[6];
     uint64_t syscallSp, syscallPc;
+    uint64_t syscallEntryMs;   // thread_diag.h stamp; 0 when not inside a syscall
+    char comm[16];             // per-thread comm, empty when unset
     uint64_t blockedSinceMs;
     uint64_t wakeupTick;
     uint64_t blockSites[ProcWaitSiteDepth];
     // Filled for a retained PID namespace view. Internal identity stays above.
     uint32_t viewTid, viewTgid, viewParent, viewGroup, viewSession;
+    uint32_t namespaceTids[PidNamespaceIds::MaxDepth + 1];
+    unsigned namespaceTidCount;
 };
 
 // Retained proc mounts enumerate and look up only this PID view. Numeric
@@ -236,6 +255,9 @@ bool SchedulerSnapshotProcView(const PidNamespace* view, uint32_t tid, uint32_t 
 // Take a snapshot of all processes.  Fills `out` with up to `maxCount` entries.
 // Returns the number of entries written.
 uint32_t SchedulerSnapshotProcesses(ProcessSnapshot* out, uint32_t maxCount);
+// The visitor runs under the process-list lock. It must not block or
+// attempt process-list operations. Returns the number of visits accepted.
+uint32_t SchedulerVisitProcesses(bool (*visit)(Process*, void*), void* context);
 
 // Compact diagnostic snapshot: one registry lock, no pointers, AS locks or
 // per-task group scans. Task state/CPU counters may change concurrently.
@@ -264,9 +286,6 @@ uint32_t SchedulerCountTasks(uint16_t tgid, uint64_t groupIncarnation);
 AddressSpaceState* SchedulerCoreDumpThreads(uint16_t pid,CoreThreadNote*,uint32_t capacity,
                                              CoreProcessNote&,CoreDumpResult&);
 
-// Return the PID of the Nth active process (0-indexed). Returns false if out of range.
-bool SchedulerGetPidByIndex(uint32_t index, uint16_t* outPid);
-
 // Cumulative scheduler stats for /proc/stat
 uint64_t SchedulerGetTotalForks();
 void SchedulerGetReapedTicks(uint64_t& userTicks, uint64_t& sysTicks);
@@ -283,6 +302,9 @@ struct FdSnapshot {
     uint32_t flags;     // statusFlags (O_* flags)
     uint64_t seekPos;
     char     path[64];  // dirPath or type name
+    // AF_UNIX sockets: bytes queued for this end to read, and written by it but not yet read
+    // by the peer. ~0u when not applicable. A racy diagnostic read, not a readiness test.
+    uint32_t rxQueued, txQueued;
 };
 
 // Get the Nth open fd for a process. Returns the fd number in outFd, info in outSnap.
@@ -302,6 +324,8 @@ Process* SchedulerGetCpuProcess(uint32_t cpuIndex);
 // Running-interval total; remote siblings are committed at their own timer/
 // dispatch boundary. Includes kernel/IRQ work, excludes reported host steal.
 bool SchedulerCpuTime(Process* proc, bool group, uint64_t* result);
+struct FsContext;
+bool SchedulerCanChangeUserNamespace(const Process* task, const FsContext* context);
 void SchedulerCommitExecThreadIdentity(Process* proc);
 struct RuntimeStatus {
     RuntimeDiagnostics diagnostics{};

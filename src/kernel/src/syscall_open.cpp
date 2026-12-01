@@ -349,7 +349,7 @@ static int64_t OpenAtInternal(int dirfd,uint64_t pathAddr,uint64_t flags,uint64_
     // /dev/dri directory — enumerable so libdrm's drmGetDevices2 can list the
     // render node. Allocate a synthetic-directory fd (recognised by the marker
     // handle in getdents64/fstat). Only when a 3D driver is present.
-    if (StrEq(syntheticPath, "/dev/dri") && (brook::GpuAppGet() || brook::BdwIntelUserNodeEnabled() || brook::NvDrmNodeEnabled()))
+    if (StrEq(syntheticPath, "/dev/dri") && DrmFirstRenderMinor())
     {
         if (flags & 3) return -21; // EISDIR
         int fd = FdAlloc(proc, FdType::SyntheticMem,
@@ -357,18 +357,11 @@ static int64_t OpenAtInternal(int dirfd,uint64_t pathAddr,uint64_t flags,uint64_
         return fd;
     }
 
-    // DRM sysfs attribute files (/sys/dev/char/226:128/device/{uevent,vendor,…}).
-    // Served as read-only synthetic memory files for libdrm PCI device parsing.
-    if (brook::GpuAppGet())
-    {
-        const char* drmAttr = DrmSysAttrContent(syntheticPath);
-        if (drmAttr) return OpenSyntheticFile(proc, drmAttr, flags);
-    }
-    if(brook::BdwIntelUserNodeEnabled()){
-        const char* attr=IntelDrmSysAttrContent(syntheticPath);
-        if(attr)return OpenSyntheticFile(proc,attr,flags);
-    }
-    if(const char* attr=brook::NvDrmSysAttrContent(syntheticPath))return OpenSyntheticFile(proc,attr,flags);
+    const auto drmEntry = DrmDiscoveryLookup(syntheticPath);
+    if (drmEntry.kind == DrmSysKind::Attribute)
+        return OpenSyntheticFile(proc, drmEntry.text, flags);
+    if (drmEntry.kind == DrmSysKind::Link && (flags & 0x20000))
+        return -ELOOP;
 
     // /dev/null — discard writes, EOF on read
     if (StrEq(syntheticPath, "/dev/null"))

@@ -1,5 +1,7 @@
 cmake_minimum_required(VERSION 3.25)
 project(brook-bootloader C CXX)
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 if(NOT DEFINED BROOK_ROOT)
     set(BROOK_ROOT "${CMAKE_SOURCE_DIR}/../..")
@@ -32,6 +34,7 @@ add_executable(bootloader
     src/acpi.cpp
     src/update_slots.cpp
     src/stick_sets.cpp
+    src/boot_catalog_load.cpp
     src/loader_breadcrumb.cpp
     src/recovery_firmware_reader.cpp
     src/recovery_firmware_discovery.cpp

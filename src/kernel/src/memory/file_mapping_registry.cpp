@@ -126,19 +126,29 @@ void FileMappingGateSet::SortPins() {
     for(uint64_t root=count_/2;root>0;--root)sift(root-1,count_);
     for(uint64_t end=count_;end>1;--end) { swap(0,end-1);sift(0,end-1); }
 }
-bool FileMappingGateSet::Lock(AddressSpaceState* space,MappingBacking* incoming,MappingBacking* onlyBacking) {
+bool FileMappingGateSet::HoldsFile(const FileObject* file) const {
+    uint64_t first=0,last=count_;
+    while(first<last) {
+        const uint64_t middle=first+(last-first)/2;
+        if(pins_[middle].file->orderId<file->orderId) first=middle+1;
+        else last=middle;
+    }
+    return first<count_ && pins_[first].file==file;
+}
+bool FileMappingGateSet::Lock(AddressSpaceState* space,MappingBacking* incoming,MappingBacking* onlyBacking,
+                              uint64_t begin,uint64_t end) {
     if(space_ || count_)KernelPanic("file mapping: recursive gate set");
     for(;;) {
         if(index_)memset(index_,0,indexCapacity_*sizeof(uint64_t));
-        KMutexLock(&space->mutation);
+        KRwLockWriteLock(&space->mutation);
         uint64_t generation=space->generation,needed=1;bool fits=Add(incoming);
-        for(auto* node=space->ranges.head;node;node=node->next) {
+        for(auto* node=MappingRangeFirstEndingAfter(space->ranges,begin);node && node->range.begin<end;node=node->next) {
             if(onlyBacking && node->range.backing!=onlyBacking)continue;
             if(node->range.backing && node->range.backing->file)++needed;
             if(fits)fits=Add(node->range.backing);
         }
         if(fits && !count_) { space_=space;return true; }
-        KMutexUnlock(&space->mutation);
+        KRwLockWriteUnlock(&space->mutation);
         if(!fits) {
             ReleasePins();
             if(needed>~uint64_t{0}/sizeof(Pin) || needed>~uint64_t{0}/2)return false;
@@ -157,32 +167,61 @@ bool FileMappingGateSet::Lock(AddressSpaceState* space,MappingBacking* incoming,
         }
         SortPins();
         for(uint64_t i=0;i<count_;++i)KMutexLock(&pins_[i].file->gate);
-        KMutexLock(&space->mutation);
-        if(space->generation==generation) { space_=space;return true; }
-        KMutexUnlock(&space->mutation);
+        KRwLockWriteLock(&space->mutation);
+        bool covered=space->generation==generation;
+        if(!covered && end!=~uint64_t{0}) {
+            // Disjoint changes do not invalidate this lock set. The caller
+            // reads current ranges under mutation; extra pinned files remain
+            // harmless, but any newly participating inode requires a retry.
+            covered=true;
+            for(auto* node=MappingRangeFirstEndingAfter(space->ranges,begin);
+                node && node->range.begin<end;node=node->next) {
+                auto* backing=node->range.backing;
+                if(backing && backing->file && (!onlyBacking || backing==onlyBacking) &&
+                   !HoldsFile(backing->file)) { covered=false;break; }
+            }
+        }
+        if(covered) { space_=space;return true; }
+        KRwLockWriteUnlock(&space->mutation);
         for(uint64_t i=count_;i>0;--i)KMutexUnlock(&pins_[i-1].file->gate);
         ReleasePins();
     }
 }
-bool FileMappingGateSet::LockAddress(AddressSpaceState* space,uint64_t address) {
+void FileMappingGateSet::LockInsertion(AddressSpaceState* space,MappingBacking* incoming) {
+    if(space_ || count_)KernelPanic("file mapping: recursive insertion gate");
+    if(incoming && incoming->file) {
+        MappingBackingRef(incoming);
+        pins_[count_++]={incoming,incoming->file};
+        KMutexLock(&incoming->file->gate);
+    }
+    KRwLockWriteLock(&space->mutation);
+    space_=space;
+}
+bool FileMappingGateSet::LockAddress(AddressSpaceState* space,uint64_t address,bool shared) {
     if(space_ || count_)KernelPanic("file mapping: recursive address gate");
+    auto lock=[&] {
+        if(shared)KRwLockReadLock(&space->mutation);
+        else KRwLockWriteLock(&space->mutation);
+    };
+    auto unlock=[&] {
+        if(shared)KRwLockReadUnlock(&space->mutation);
+        else KRwLockWriteUnlock(&space->mutation);
+    };
     for(;;) {
-        // A gate set may be reused after a full-space snapshot. Its hashed
-        // slots contain indices into the previous pin array until cleared.
+        // A reusable gate set can carry stale indices from a full-space snapshot.
         if(index_)memset(index_,0,indexCapacity_*sizeof(uint64_t));
-        KMutexLock(&space->mutation);
-        const uint64_t generation=space->generation;
+        lock();
         const auto* range=MappingRangeFind(space->ranges,address);
         if(range && !Add(range->backing))
             KernelPanic("file mapping: single address exceeds inline gate capacity");
-        // Anonymous or absent ranges need only AS serialization. No backing
-        // pointer escapes this lock without a retained descriptor pin.
-        if(!count_) { space_=space;return true; }
-        KMutexUnlock(&space->mutation);
+        if(!count_) { space_=space;shared_=shared;return true; }
+        const uint64_t identity=range->identity;
+        unlock();
         KMutexLock(&pins_[0].file->gate);
-        KMutexLock(&space->mutation);
-        if(space->generation==generation) { space_=space;return true; }
-        KMutexUnlock(&space->mutation);
+        lock();
+        const auto* current=MappingRangeFind(space->ranges,address);
+        if(current && current->identity==identity) { space_=space;shared_=shared;return true; }
+        unlock();
         KMutexUnlock(&pins_[0].file->gate);
         ReleasePins();
     }
@@ -190,16 +229,16 @@ bool FileMappingGateSet::LockAddress(AddressSpaceState* space,uint64_t address) 
 int FileMappingGateSet::LockAnonymousInterval(AddressSpaceState* space,uint64_t begin,uint64_t end) {
     if(space_ || count_)KernelPanic("file mapping: recursive anonymous interval gate");
     if(begin>=end || (begin&4095) || (end&4095) || end>0x0000800000000000ULL)return -22;
-    KMutexLock(&space->mutation);
+    KRwLockWriteLock(&space->mutation);
     for(uint64_t at=begin;at<end;) {
         const auto* range=MappingRangeFind(space->ranges,at);
-        if(!range){KMutexUnlock(&space->mutation);return -12;}
+        if(!range){KRwLockWriteUnlock(&space->mutation);return -12;}
         const bool pageable=range->kind==MappingKind::Pageable;
         if((range->kind!=MappingKind::Anonymous && range->kind!=MappingKind::Heap &&
             range->kind!=MappingKind::Stack && !pageable) ||
            range->sharing!=MappingSharing::Private || range->leafOwnership!=MappingLeafOwnership::Managed ||
            (range->backing && (!pageable || range->backing->file))) {
-            KMutexUnlock(&space->mutation);return -95;
+            KRwLockWriteUnlock(&space->mutation);return -95;
         }
         at=range->end<end?range->end:end;
     }
@@ -207,7 +246,9 @@ int FileMappingGateSet::LockAnonymousInterval(AddressSpaceState* space,uint64_t 
 }
 void FileMappingGateSet::Unlock() {
     if(!space_)return;
-    KMutexUnlock(&space_->mutation);space_=nullptr;
+    if(shared_)KRwLockReadUnlock(&space_->mutation);
+    else KRwLockWriteUnlock(&space_->mutation);
+    space_=nullptr;shared_=false;
     for(uint64_t i=count_;i>0;--i)KMutexUnlock(&pins_[i-1].file->gate);
     ReleasePins();
 }

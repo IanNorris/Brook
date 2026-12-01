@@ -1117,7 +1117,7 @@ int TerminalCreate(uint32_t clientW, uint32_t clientH)
     LaunchIdentityEnvironment(loginEnv, true, DesktopUid);
     // Copy base env, but skip entries we override (PATH, TERMINFO).
     for (uint32_t i = 0; i < baseN; ++i) {
-        const char* e = baseEnv[i];
+        const char* e = ShellLaunchEnvironmentEntry(baseEnv[i], DesktopUid);
         // Skip PATH= so we can put /boot/BIN first.
         if (e[0]=='P'&&e[1]=='A'&&e[2]=='T'&&e[3]=='H'&&e[4]=='=') continue;
         if (e[0]=='T'&&e[1]=='E'&&e[2]=='R'&&e[3]=='M'&&e[4]=='I'&&e[5]=='N'&&e[6]=='F'&&e[7]=='O'&&(e[8]=='='||e[8]=='_')) continue;

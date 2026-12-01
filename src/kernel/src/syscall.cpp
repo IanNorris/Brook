@@ -58,8 +58,18 @@ extern "C" int64_t SyscallDispatchC(uint64_t a0, uint64_t a1, uint64_t a2,
     uint64_t num;
     asm volatile("movq %%gs:120, %0" : "=r"(num));
 
-    return brook::SyscallDispatchInternal(num, a0, a1, a2, a3, a4, a5);
+    const int64_t result = brook::SyscallDispatchInternal(num, a0, a1, a2, a3, a4, a5);
+    // Thread diagnostics: back in user mode once this returns (thread_diag.h).
+    uint64_t procPtr;
+    asm volatile("movq %%gs:184, %0" : "=r"(procPtr));
+    if (procPtr) reinterpret_cast<brook::Process*>(procPtr)->syscallEntryMs = 0;
+    return result;
 }
+
+namespace brook { extern volatile uint64_t g_lapicTickCount; }
+// Fork/clone must start with a clear stamp and histogram (zeroed tail).
+static_assert(__builtin_offsetof(brook::Process, syscallEntryMs) > __builtin_offsetof(brook::Process, capabilities),
+              "thread diagnostics must not be copied by CopyParentProcess");
 
 extern "C" void SyscallSnapshotCurrentC()
 {
@@ -107,6 +117,11 @@ extern "C" void SyscallSnapshotCurrentC()
     proc->syscallUserR9 = userR9;
     proc->syscallUserR10 = userR10;
     proc->currentSyscallNum = syscallNum;
+    // Thread diagnostics: the published ms floor (one load, no clock read)
+    // marks the task as inside this syscall; count it in the histogram.
+    proc->syscallEntryMs = brook::g_lapicTickCount | brook::ThreadDiagInSyscall;
+    const uint32_t slot = brook::ThreadDiagSlot(syscallNum);
+    if (slot < brook::ThreadDiagSyscallSlots) ++proc->syscallCounts[slot];
     brook::CoreDumpPublishRegisters(proc,{
         userR15,userR14,userR13,userR12,userRbp,userRbx,userRflags,userR10,userR9,userR8,
         syscallNum,userRip,userRdx,userRsi,userRdi,syscallNum,userRip,GDT_USER_CODE,userRflags,
@@ -336,6 +351,8 @@ void SyscallTableInit()
     g_syscallTable[SYS_WRITEV]          = sys_writev;
     g_syscallTable[SYS_ACCESS]          = sys_access;
     g_syscallTable[SYS_SCHED_YIELD]     = sys_sched_yield;
+    g_syscallTable[314]                = sys_sched_setattr;
+    g_syscallTable[315]                = sys_sched_getattr;
     g_syscallTable[324]                = sys_membarrier;
     g_syscallTable[SYS_NANOSLEEP]       = sys_nanosleep;
     g_syscallTable[SYS_GETPID]          = sys_getpid;
@@ -354,10 +371,12 @@ void SyscallTableInit()
     g_syscallTable[170]                 = sys_sethostname;
     g_syscallTable[171]                 = sys_setdomainname;
     g_syscallTable[272]                 = sys_unshare;
+    g_syscallTable[308]                 = sys_setns;
     g_syscallTable[SYS_FCNTL]           = sys_fcntl;
     g_syscallTable[SYS_FSYNC]           = sys_fsync;
     g_syscallTable[SYS_FDATASYNC]       = sys_fsync;
     g_syscallTable[SYS_SYNC]            = sys_sync;
+    g_syscallTable[SYS_SYNCFS]          = sys_syncfs;
     g_syscallTable[SYS_PIVOT_ROOT]      = sys_pivot_root;
     g_syscallTable[SYS_MOUNT]           = sys_mount;
     g_syscallTable[SYS_UMOUNT2]         = sys_umount2;
@@ -374,13 +393,12 @@ void SyscallTableInit()
     g_syscallTable[119] = sys_setresgid;
     g_syscallTable[SYS_CAPGET]          = sys_capget;
     g_syscallTable[SYS_CAPSET]          = sys_capset;
-    // inotify: deliberately unimplemented. Glibc/GLib fall back to
-    // polling/manual checks when inotify_init fails. Returning ENOSYS
-    // quietly avoids UNIMPL serial spam from GIMP / file pickers.
-    g_syscallTable[253]                  = sys_enosys_quiet; // inotify_init
-    g_syscallTable[254]                  = sys_enosys_quiet; // inotify_add_watch
-    g_syscallTable[255]                  = sys_enosys_quiet; // inotify_rm_watch
-    g_syscallTable[294]                  = sys_enosys_quiet; // inotify_init1
+    // inotify (inotify.cpp): Chromium's DnsConfigService and FilePathWatcher,
+    // GLib file monitors and pressure-vessel watch through it.
+    g_syscallTable[253]                  = sys_inotify_init;
+    g_syscallTable[254]                  = sys_inotify_add_watch;
+    g_syscallTable[255]                  = sys_inotify_rm_watch;
+    g_syscallTable[294]                  = sys_inotify_init1;
     g_syscallTable[SYS_GETEUID]         = sys_geteuid;
     g_syscallTable[SYS_GETEGID]         = sys_getegid;
     g_syscallTable[SYS_GETPPID]         = sys_getppid;
@@ -503,6 +521,7 @@ void SyscallTableInit()
     g_syscallTable[SYS_SCHED_GETSCHEDULER] = sys_sched_getscheduler;
     g_syscallTable[SYS_SCHED_GET_PRIORITY_MAX] = sys_sched_get_priority_max;
     g_syscallTable[SYS_SCHED_GET_PRIORITY_MIN] = sys_sched_get_priority_min;
+    g_syscallTable[148] = sys_sched_rr_get_interval;
     g_syscallTable[SYS_MKDIRAT]         = sys_mkdirat;
     g_syscallTable[SYS_FCHOWNAT]        = sys_fchownat;
     g_syscallTable[SYS_UNLINKAT]        = sys_unlinkat;
@@ -788,10 +807,10 @@ __attribute__((naked)) void SwitchToUserMode(uint64_t, uint64_t)
         "mov %%rbp, %%gs:24\n\t"
         "mov %%rsp, %%gs:32\n\t"
         "cld\n\t"
-        "pushq $0x23\n\t"
+        "pushq $" BROOK_SEL_LITERAL(BROOK_SEL_USER_DATA) "\n\t"
         "push %%rdi\n\t"
         "pushq $0x202\n\t"
-        "pushq $0x2B\n\t"
+        "pushq $" BROOK_SEL_LITERAL(BROOK_SEL_USER_CODE) "\n\t"
         "push %%rsi\n\t"
         "xor %%rax, %%rax\n\t"
         "xor %%rbx, %%rbx\n\t"

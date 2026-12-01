@@ -6,6 +6,8 @@ static void FillFdSnapshot(FdSnapshot* out, const FdEntry& fde)
     out->flags = FdStatus(&fde);
     out->seekPos = OpenFileOffset(fde.file);
     FdDiagnosticPath(fde,out->path,sizeof(out->path));
+    // Bytes waiting in each direction of an AF_UNIX socket (fdinfo); ~0 for other descriptors.
+    FdQueuedBytes(fde,&out->rxQueued,&out->txQueued);
 }
 
 static bool SchedulerReadFdSnapshot(uint16_t pid, uint32_t index, int fd,

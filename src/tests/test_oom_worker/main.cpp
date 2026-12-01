@@ -40,8 +40,8 @@ extern "C" void SchedulerSleepMs(uint32_t ms) {
 }
 void SerialPuts(const char*){}
 void SerialPrintf(const char*,...){}
-bool KMutexTryLock(KMutex* mutex){assert(!scoringLocked);if(mutex==&appSpace.mutation && busyScorePasses){--busyScorePasses;return false;}scoringLocked=true;return true;}
-void KMutexUnlock(KMutex*){assert(scoringLocked);scoringLocked=false;}
+bool KRwLockTryWriteLock(KRwLock* mutex){assert(!scoringLocked);if(mutex==&appSpace.mutation && busyScorePasses){--busyScorePasses;return false;}scoringLocked=true;return true;}
+void KRwLockWriteUnlock(KRwLock*){assert(scoringLocked);scoringLocked=false;}
 FilePageCache::ReclaimResult FilePageCacheReclaim(uint32_t count) {
     assert(count==256);if(reclaimWorks)freeFrames=OomPolicy::HighPages;
     return {};

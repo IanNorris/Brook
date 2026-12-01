@@ -29,7 +29,8 @@ int VfsCanonicalDeviceAllowed(const VfsPath& root,const VfsPath& start,const cha
 // must first restrict the request to the fixed DRM devfs/sysfs path allowlist.
 // A real entry or overmount at the synthetic subtree masks the broker.
 int VfsCanonicalDrmAnchorInitialize();
-int VfsCanonicalDrmBrokerAllowed(const VfsPath& root,bool sysfs,bool* allowed,bool intel=false);
+int VfsCanonicalDrmAliasAllowed(const VfsPath& root,const char* absolute,bool* allowed);
+int VfsCanonicalDrmBrokerAllowed(const VfsPath& root,bool sysfs,bool* allowed,unsigned minor=128);
 // Device activation only: metadata/O_PATH, directories, /dev/shm and existing
 // device descriptors are unaffected. Called for a recognized broker device.
 int VfsPathDeviceActivation(const VfsPath& root,const char* absolute);
@@ -42,6 +43,8 @@ int VfsPathResolve(const VfsPath& root,const VfsPath& start,const char* text,
 // Reporting only, including current backend directory names after rename.
 // Backend callbacks already run inside a VFS namespace transaction. Only
 // those callbacks may use this non-locking reporting variant.
+// Only in a VFS namespace callback. Compare retained root identity.
+bool VfsPathIsInitialRootFromCallback(const VfsPath& path);
 int VfsPathDirectoryPathFromCallback(const VfsPath& path,char* out,uint32_t capacity);
 int VfsPathDirectoryPath(const VfsPath& path,char* out,uint32_t capacity);
 int VfsPathDirectoryPathInRoot(const VfsPath& root,const VfsPath& path,char* out,uint32_t capacity);
@@ -60,6 +63,13 @@ Vnode* VfsOpenAt(const VfsPath& root,const VfsPath& start,const char* text,int f
 // resolved name is reporting only, derived from that walk's final parent/leaf.
 int VfsOpenExecutableAt(const VfsPath& root,const VfsPath& start,const char* text,
                         Vnode** out,char* resolved,uint32_t capacity);
+uint64_t VfsPathMountId(const VfsPath& path);
+// inotify watch identity: mount backing, object type and identity. Bind
+// attachments of one filesystem instance share it. Empty for an empty path.
+InotifyKey VfsPathInotifyKey(const VfsPath& path);
+uint64_t VfsVnodeMountId(const Vnode* node);
+int VfsStatAtWithMountId(const VfsPath& root,const VfsPath& start,const char* text,
+                         VnodeStat* out,bool followFinal,uint64_t* mountId);
 int VfsStatAt(const VfsPath& root,const VfsPath& start,const char* text,VnodeStat* out,bool followFinal=true);
 int VfsAccessAt(const VfsPath& root,const VfsPath& start,const char* text,uint8_t required,bool realIds=false,bool followFinal=true);
 int VfsReadlinkAt(const VfsPath& root,const VfsPath& start,const char* text,char* out,uint32_t capacity);

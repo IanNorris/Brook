@@ -1,3 +1,4 @@
+#include "session_lock.h"
 #include "kprintf.h"
 // Persistent scanout targets for the Dell Broadwell BCS present path:
 //  - BROOK_BDW_PERSISTENT_SCANOUT_MAP: map the firmware GOP into the private
@@ -1577,6 +1578,9 @@ bool BdwClientScanoutApPublication(){
 
 int64_t BdwClientScanoutPresent(uint64_t owner,BdwGpuBuffer* buffer,const BdwClientScanoutLayout& layout,uint64_t offer,
                                  const CapturePrivacy& privacy){
+    // Existing client-owned scanout mappings cannot be synchronously revoked
+    // by a secure seat transition.
+    if (SessionLockEnabled()) return -95;
     if(!owner || !buffer || !offer || !layout.Valid() || !BdwGpuBufferAllowsUserMapping(buffer) ||
        BdwGpuBufferBytes(buffer)<uint64_t(layout.stride)*1800)return -22;
     if(!ClientOn())return -95;

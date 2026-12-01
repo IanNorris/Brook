@@ -12,11 +12,17 @@
 #include <stdint.h>
 #include "gpu_sync.h"
 #include "memory/heap.h"
+#include "nv_memory_accounting.h"
+#include "nv_bar1_pool_programs.h"
+#include "nv_gpu_stats.h"
+#include "nv_exec_dump.h"
 
 namespace brook::nvdrm {
 
 constexpr int64_t kEINVAL = -22, kENOENT = -2, kENOMEM = -12, kEFAULT = -14, kENOTTY = -25, kETIME = -62,
                   kEBUSY = -16, kENOSPC = -28, kEEXIST = -17;
+constexpr uint64_t kVasLimit = 1ull << 40;
+constexpr uint64_t kKernelVaBase = 1ull << 39;
 
 // DRM ioctl number layout: dir 31:30, size 29:16, type 15:8 ('d'), nr 7:0.
 constexpr uint32_t IocNr(uint64_t cmd) { return uint32_t(cmd & 0xff); }
@@ -47,6 +53,8 @@ constexpr uint64_t kPage = 4096;
 constexpr uint64_t GP_PCI_VENDOR = 3, GP_PCI_DEVICE = 4, GP_BUS_TYPE = 5, GP_FB_SIZE = 8, GP_CHIPSET_ID = 11,
                    GP_GRAPH_UNITS = 13, GP_PTIMER_TIME = 14, GP_HAS_BO_USAGE = 15, GP_HAS_PAGEFLIP = 16,
                    GP_EXEC_PUSH_MAX = 17, GP_VRAM_BAR_SIZE = 18, GP_VRAM_USED = 19, GP_HAS_VMA_TILEMODE = 20;
+// Optional Brook trial-ICD query. Stock nouveau clients never request it.
+constexpr uint64_t GP_BROOK_VISIBLE_FREE = 0x42524f4f4b000001ull;
 constexpr uint8_t NVIF_SCLASS = 0x01, NVIF_NEW = 0x02, NVIF_DEL = 0x03, NVIF_MTHD = 0x04;
 constexpr int32_t NV_DEVICE = 0x80;
 constexpr uint8_t NV_DEVICE_V0_INFO = 0x00, NV_DEVICE_V0_TIME = 0x01, NV_DEVICE_INFO_V0_PCIE = 0x03;
@@ -89,11 +97,22 @@ struct NvDeviceTime { uint8_t version, pad01[7]; uint64_t time; };
 // What the kernel publishes once GSP-RM is up (nv_gsp_live -> NvDrmPublish).
 struct DeviceInfo {
     bool valid = false;
+    bool legacy_mappable_gart = false;
+    bool fixed_bar_gart_overflow = false;
     uint16_t chipset = 0, pci_device = 0; uint8_t revision = 0;
     uint64_t vram_bytes = 0, vram_user = 0, bar1_bytes = 0;
     uint32_t gpc_count = 0, tpc_count = 0;
     uint32_t classes[8] = {}; uint32_t nclasses = 0;
     char chip[16] = {}, name[64] = {};
+    uint8_t vm_max_page_shift = 12;
+    bool tu102_page_experiment = false;
+    bool gart_l2_cache = false;
+    // Report NOUVEAU_GETPARAM_HAS_VMA_TILEMODE. NVK then allocates image memory with its PTE
+    // kind and tile mode at GEM_NEW (kept in the BO and returned by GEM_INFO, as this driver
+    // already does) and exposes VK_EXT_image_drm_format_modifier, which is what lets a
+    // swapchain image be shared as a block-linear dma-buf. Off unless /etc/nv-drm-tiled-bo.
+    bool tiled_bos = false;
+    Bar1PoolPrograms bar1_pool_programs{};
 };
 
 // User memory and the clock, injected (live: CopyFromUser/CopyToUser; host test: memcpy).
@@ -102,11 +121,31 @@ struct UserAccess {
     bool (*read)(void* ctx, void* dst, uint64_t src, uint64_t n);
     bool (*write)(void* ctx, uint64_t dst, const void* src, uint64_t n);
     uint64_t (*now_ns)(void* ctx);
-    bool (*sleep_tick)(void* ctx);   // block ~1 ms; false if a signal is pending
+    // Block ~1 ms; false if a signal is pending. On the live node a File-class ioctl's sleep
+    // releases the file lock while it blocks (28 Nov): code that sleeps must revalidate any
+    // File state it checked before the sleep.
+    bool (*sleep_tick)(void* ctx);
+    const char* executable = nullptr;
+    // Optional event wait. The caller samples the generation before looking
+    // at the fence, so a notification racing with registration is visible.
+    bool (*sleep_retire)(void* ctx, uint64_t generation, uint64_t deadline) = nullptr;
+
+    uint64_t retire_generation() const {
+        return sleep_retire ? BdwGpuEventGeneration(BdwGpuEvent::Retire) : 0;
+    }
+    bool wait_retire(uint64_t generation, uint64_t deadline) const {
+        return sleep_retire ? sleep_retire(ctx, generation, deadline) : sleep_tick(ctx);
+    }
 };
 
 constexpr uint32_t kMaxChannels = 16, kMaxObjects = 8, kMaxSyncobjs = 256;
 constexpr uint32_t kMaxExecJobs = 16, kMaxInflight = 64, kMaxPushes = 512;
+constexpr uint32_t kRenderFifoEntries = 512;
+
+inline uint32_t ExecPushLimit(const DeviceInfo* dev) {
+    // A cached submit consumes two kernel entries and the ring leaves one empty.
+    return dev && dev->gart_l2_cache ? kRenderFifoEntries - 3 : kMaxPushes;
+}
 struct ExecPush { uint64_t va; uint32_t va_len, flags; };
 static_assert(sizeof(ExecPush) == 16);
 struct ExecJob {
@@ -114,6 +153,8 @@ struct ExecJob {
     ExecPush push[kMaxPushes];
     GpuFence* waits[16] = {};
     GpuFence* done = nullptr;
+    uint64_t dump_cookie = 0;
+    uint64_t queued_us = 0;   // nv_gpu_stats.h stamp; 0 while the statistics are off
 };
 struct Channel { bool used = false; int32_t id = 0; uint32_t engine = 0; uint32_t nobj = 0;
                  struct { uint64_t token; uint32_t handle; int32_t oclass; } obj[kMaxObjects] = {};
@@ -121,11 +162,17 @@ struct Channel { bool used = false; int32_t id = 0; uint32_t engine = 0; uint32_
                  bool dead = false;         // RC / fault: every later EXEC fails
                  uint32_t next_seqno = 1;
                  ExecJob* jobs[kMaxExecJobs] = {}; uint32_t job_head = 0, job_count = 0;   // waiting for fences / ring room
-                 struct { uint32_t seqno; GpuFence* fence; } inflight[kMaxInflight] = {}; uint32_t in_head = 0, in_count = 0; };
+                 struct { uint32_t seqno; GpuFence* fence; uint64_t queued_us, submit_us, dump_cookie; } inflight[kMaxInflight] = {};   // stamps: nv_gpu_stats.h, 0 = not counted
+                 uint32_t in_head = 0, in_count = 0; };
 
 // ---- M5.2 memory: the hardware side is a backend (live: VRAM heap + PMM pages + GMMU writes
 // over PRAMIN + MMU invalidate; host test: a fake that records PTEs).
 enum class Aper : uint8_t { Vram, Sys };
+struct MemoryStats {
+    uint64_t physical_bytes = 0, user_bytes = 0, allocatable_bytes = 0;
+    uint64_t free_bytes = 0, used_bytes = 0;
+    uint64_t visible_bytes = 0, visible_free_bytes = 0, gart_bytes = 0;
+};
 struct Backend {
     void* ctx;
     bool (*vram_alloc)(void* ctx, uint64_t bytes, uint64_t align, uint64_t* pa);
@@ -133,7 +180,8 @@ struct Backend {
     bool (*sys_alloc)(void* ctx, uint64_t bytes, uint64_t* cookie);   // pinned pages; cookie names them
     void (*sys_free)(void* ctx, uint64_t cookie);
     bool (*vas_create)(void* ctx, uint64_t kernel_addr, uint64_t kernel_size, uint32_t* vas);
-    void (*vas_destroy)(void* ctx, uint32_t vas);
+    // True only after the GPU can no longer access this VAS's allocations.
+    bool (*vas_destroy)(void* ctx, uint32_t vas);
     // Map [va, va+bytes) onto the BO backing at `offset` (VRAM: pa+offset; Sys: the cookie's pages).
     bool (*vas_map)(void* ctx, uint32_t vas, uint64_t va, Aper aper, uint64_t backing, uint64_t offset,
                     uint64_t bytes, uint8_t kind);
@@ -143,35 +191,66 @@ struct Backend {
     // M5.3 channels: a GPFIFO channel in `vas` on the GR (0x01) or CE (0x30) runlist, with the
     // engine objects allocated (NVK binds classes with SET_OBJECT in its pushes).
     bool (*chan_create)(void* ctx, uint32_t vas, uint32_t engine, uint32_t* chan);
-    void (*chan_destroy)(void* ctx, uint32_t chan);
+    bool (*chan_destroy)(void* ctx, uint32_t chan);
     // Queue pushes [(va, dwords, no_prefetch)] then a kernel semaphore release of `seqno`, and
     // ring the doorbell. False when the ring has no room (the job stays queued).
     bool (*chan_submit)(void* ctx, uint32_t chan, const uint64_t* va, const uint32_t* dwords, const uint8_t* no_prefetch,
                         uint32_t n, uint32_t seqno);
     uint32_t (*chan_completed)(void* ctx, uint32_t chan);   // last released seqno
     bool (*chan_error)(void* ctx, uint32_t chan);           // RC / MMU fault on the channel
-    bool vram_cpu_map;   // false: no CPU-visible VRAM yet, so VRAM|MAPPABLE BOs are placed in GART
+    bool (*vram_alloc_visible)(void* ctx, uint64_t bytes, uint64_t align, uint64_t* pa) = nullptr;
+    // Snapshot owns its allocator locks. General pool and BAR pool are disjoint.
+    bool (*memory_stats)(void* ctx, MemoryStats* out) = nullptr;
+    bool (*capture_read)(void* ctx, uint64_t cookie, uint64_t offset, uint64_t bytes, void* out) = nullptr;
 };
 
 struct Shared;                    // a PRIME-shared backing (nv_drm_prime.h)
 inline void SharedUnref(Shared* s);
 inline bool SharedFence(Shared* s, uint32_t flags, GpuFence** out);
-constexpr uint32_t kMaxBos = 2048, kMaxMappings = 2048, kMaxBindJobs = 16, kMaxBindOps = 64, kMaxJobSyncs = 16;
+inline void SharedMarkQuarantined(Shared* s);
+// Per-file limits. BOs live in lazily allocated chunks (stable Bo pointers); mappings in one
+// sorted array that grows on demand. 27 Nov: Witcher 3 (vkd3d-proton, DX12 placed resources) ran
+// past the old fixed 2048 mappings: VM_BIND -ENOSPC, "Failed to bind image memory", then a crash.
+constexpr uint32_t kBoChunk = 1024, kMaxBos = 64 * kBoChunk, kMaxMappings = 131072, kMapsInitial = 1024;
+constexpr uint32_t kMaxBindJobs = 16, kMaxBindOps = 64, kMaxJobSyncs = 16;
 constexpr uint32_t GEM_DOMAIN_CPU = 1, GEM_DOMAIN_VRAM = 2, GEM_DOMAIN_GART = 4, GEM_DOMAIN_MAPPABLE = 8,
                    GEM_DOMAIN_COHERENT = 16, GEM_DOMAIN_NO_SHARE = 32;
 struct Bo {
     uint32_t handle = 0;    // 0 = free slot
     uint32_t refs = 0;      // the handle (1) + each mapping
     bool handle_open = false;
+    bool bar_pool = false;
     uint32_t domain = 0;    // VRAM or GART (+MAPPABLE/COHERENT/NO_SHARE as requested)
     uint64_t size = 0, backing = 0;   // VRAM pa or sysmem cookie
     uint32_t tile_mode = 0, tile_flags = 0;
     uint64_t map_token = 0;
     Shared* shared = nullptr;   // exported or imported: the backing belongs to it
+    MemoryOwner* memory_owner = nullptr; // charge moves into Shared on first export
+    Bo* invalidate_next = nullptr;
+    bool retained_for_invalidate = false;
     Aper aper() const { return (domain & GEM_DOMAIN_VRAM) ? Aper::Vram : Aper::Sys; }
     uint8_t kind() const { return uint8_t((tile_flags >> 8) & 0xff); }
 };
-struct Mapping { uint64_t va, range, bo_offset; uint32_t bo; bool sparse; };   // bo = handle, 0 for a sparse region
+// bo = handle, 0 for a sparse region. kind and split are diagnostics only (`nv-gsp vm census`):
+// the PTE kind the MAP wrote, and a remnant of a partial unmap (its large leaves may be demoted).
+struct Mapping { uint64_t va, range, bo_offset; uint32_t bo; bool sparse; uint8_t kind = 0; bool split = false; };
+static_assert(sizeof(Mapping) == 32);
+struct BoTable {
+    Bo* chunk[kMaxBos / kBoChunk] = {};
+    uint32_t nchunks = 0;
+    uint32_t capacity() const { return nchunks * kBoChunk; }
+    Bo* at(uint32_t i) const { return i < capacity() ? &chunk[i / kBoChunk][i % kBoChunk] : nullptr; }
+    bool grow() {
+        if (nchunks == kMaxBos / kBoChunk) return false;
+        auto* c = static_cast<Bo*>(kmalloc(sizeof(Bo) * kBoChunk));
+        if (!c) return false;
+        __builtin_memset(static_cast<void*>(c), 0, sizeof(Bo) * kBoChunk);
+        for (uint32_t i = 0; i < kBoChunk; ++i) c[i] = Bo{};
+        chunk[nchunks++] = c; return true;
+    }
+    void release() { for (uint32_t i = 0; i < nchunks; ++i) kfree(chunk[i]); nchunks = 0; }
+    template <class F> void each(F f) { for (uint32_t c = 0; c < nchunks; ++c) for (uint32_t i = 0; i < kBoChunk; ++i) f(chunk[c][i]); }
+};
 struct BindOp { uint32_t op, flags, handle, pad; uint64_t addr, bo_offset, range; };
 static_assert(sizeof(BindOp) == 40);
 struct SyncDesc { uint32_t flags, handle; uint64_t timeline_value; };
@@ -185,17 +264,23 @@ struct BindJob {
 };
 
 struct File {
+    uint32_t capture_pid = 0;
+    uint64_t capture_incarnation = 0, capture_file = 0;
     const DeviceInfo* dev = nullptr;
     const Backend* be = nullptr;
+    MemoryOwner* memory_owner = nullptr; // one reference until Close, optional in host tests
     bool device_obj = false; uint64_t device_token = 0;
     bool vm_init = false; uint64_t vm_kernel_addr = 0, vm_kernel_size = 0; uint32_t vas = 0;
+    bool vm_poisoned = false;
+    uint32_t vm_sync_drains = 0;
+    Bo* invalidate_bos = nullptr;
     Channel channels[kMaxChannels];
     int32_t next_channel = 1;
     GpuSyncTable<kMaxSyncobjs> syncs;
-    Bo bos[kMaxBos];
+    BoTable bos;
     uint32_t next_handle = 1;
-    Mapping maps[kMaxMappings];   // sorted by va, non-overlapping
-    uint32_t nmaps = 0;
+    Mapping* maps = nullptr;      // sorted by va (memory maps may sit inside sparse regions); grows to kMaxMappings
+    uint32_t nmaps = 0, cap_maps = 0;
     BindJob jobs[kMaxBindJobs];   // async VM_BIND, run in submission order
     uint32_t job_head = 0, job_count = 0;
     GpuFence* last_exec = nullptr;   // CPU_PREP waits for it (M5.3 sets it)
@@ -259,7 +344,10 @@ inline int64_t SyncobjWait(File& f, const UserAccess& u, uint64_t arg) {
         if (!(s[i] = f.syncs.Get(h[i]))) { for (uint32_t j = 0; j < i; ++j) GpuSyncUnref(s[j]); return kEINVAL; }
     const bool all = w.flags & DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL, submit = w.flags & DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT;
     int64_t rc = 0;
+    nvgpustats::WaitProbe probe; bool unsubmitted = false;
+    const uint64_t deadline = w.timeout_nsec < 0 ? 0 : uint64_t(w.timeout_nsec);
     for (;;) {
+        const uint64_t generation = u.retire_generation();
         uint32_t done = 0, first = ~0u; bool missing = false, failed = false;
         for (uint32_t i = 0; i < w.count_handles; ++i) {
             GpuFence* fe = GpuSyncAcquire(s[i]);
@@ -268,11 +356,16 @@ inline int64_t SyncobjWait(File& f, const UserAccess& u, uint64_t arg) {
             GpuFenceUnref(fe);
             if (st) { ++done; if (first == ~0u) first = i; if (st == 2) failed = true; }
         }
+        unsubmitted = missing;
         if (missing && !submit) { rc = kEINVAL; break; }
         if ((all && done == w.count_handles) || (!all && done)) { w.first_signaled = first; rc = failed ? -5 : 0; break; }
-        if (u.now_ns(u.ctx) >= uint64_t(w.timeout_nsec < 0 ? 0 : w.timeout_nsec)) { rc = kETIME; break; }
-        if (!u.sleep_tick(u.ctx)) { rc = -4; break; }   // -EINTR
+        if (u.now_ns(u.ctx) >= deadline) { rc = kETIME; break; }
+        probe.BeforeSleep();
+        const bool awake = u.wait_retire(generation, deadline);
+        probe.AfterSleep();
+        if (!awake) { rc = -4; break; }   // -EINTR
     }
+    probe.Done(f.memory_owner ? f.memory_owner->pid : 0, false, rc, unsubmitted);
     for (uint32_t i = 0; i < w.count_handles; ++i) GpuSyncUnref(s[i]);
     if (rc == 0 && !u.write(u.ctx, arg, &w, sizeof(w))) return kEFAULT;
     return rc;
@@ -331,7 +424,10 @@ inline int64_t TimelineWait(File& f, const UserAccess& u, uint64_t arg) {
     const bool all = w.flags & DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL, submit = w.flags & DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT,
                avail = w.flags & DRM_SYNCOBJ_WAIT_FLAGS_WAIT_AVAILABLE;
     int64_t rc = 0;
+    nvgpustats::WaitProbe probe; bool unsubmitted = false;
+    const uint64_t deadline = w.timeout_nsec < 0 ? 0 : uint64_t(w.timeout_nsec);
     for (;;) {
+        const uint64_t generation = u.retire_generation();
         uint32_t done = 0, first = ~0u; bool missing = false, failed = false;
         for (uint32_t i = 0; i < w.count_handles; ++i) {
             GpuFence* fe = SyncPointFence(s[i], pt[i]);
@@ -340,11 +436,16 @@ inline int64_t TimelineWait(File& f, const UserAccess& u, uint64_t arg) {
             GpuFenceUnref(fe);
             if (st) { ++done; if (first == ~0u) first = i; if (st == 2) failed = true; }
         }
+        unsubmitted = missing;
         if (missing && !submit && !avail) { rc = kEINVAL; break; }
         if ((all && done == w.count_handles) || (!all && done)) { w.first_signaled = first; rc = failed ? -5 : 0; break; }
-        if (u.now_ns(u.ctx) >= uint64_t(w.timeout_nsec < 0 ? 0 : w.timeout_nsec)) { rc = kETIME; break; }
-        if (!u.sleep_tick(u.ctx)) { rc = -4; break; }
+        if (u.now_ns(u.ctx) >= deadline) { rc = kETIME; break; }
+        probe.BeforeSleep();
+        const bool awake = u.wait_retire(generation, deadline);
+        probe.AfterSleep();
+        if (!awake) { rc = -4; break; }
     }
+    probe.Done(f.memory_owner ? f.memory_owner->pid : 0, true, rc, unsubmitted);
     for (uint32_t i = 0; i < w.count_handles; ++i) GpuSyncUnref(s[i]);
     if (rc == 0 && !u.write(u.ctx, arg, &w, sizeof(w))) return kEFAULT;
     return rc;
@@ -409,10 +510,23 @@ inline int64_t Getparam(File& f, const UserAccess& u, uint64_t arg) {
         case GP_GRAPH_UNITS: g.value = (d.gpc_count & 0xff) | (uint64_t(d.tpc_count & 0xffff) << 8); break;
         case GP_PTIMER_TIME: g.value = u.now_ns(u.ctx); break;
         case GP_HAS_BO_USAGE: case GP_HAS_PAGEFLIP: g.value = 1; break;
-        case GP_EXEC_PUSH_MAX: g.value = 512; break;   // NOUVEAU_GEM_MAX_PUSH
-        case GP_VRAM_BAR_SIZE: g.value = d.bar1_bytes; break;
-        case GP_VRAM_USED: g.value = 0; break;
-        case GP_HAS_VMA_TILEMODE: g.value = 0; break;
+        case GP_EXEC_PUSH_MAX: g.value = ExecPushLimit(f.dev); break;   // NOUVEAU_GEM_MAX_PUSH
+        case GP_VRAM_BAR_SIZE:
+            g.value = d.bar1_pool_programs.Allows(u.executable) ? d.bar1_bytes : 0;
+            break;
+        case GP_VRAM_USED:
+        case GP_BROOK_VISIBLE_FREE: {
+            if (g.param == GP_BROOK_VISIBLE_FREE && !d.bar1_pool_programs.Allows(u.executable)) {
+                g.value = 0;
+                break;
+            }
+            MemoryStats stats;
+            if (!f.be || !f.be->memory_stats || !f.be->memory_stats(f.be->ctx, &stats)) return kENOTTY;
+            if (g.param == GP_BROOK_VISIBLE_FREE && stats.visible_free_bytes > stats.visible_bytes) return kENOTTY;
+            g.value = g.param == GP_VRAM_USED ? stats.used_bytes : stats.visible_free_bytes;
+            break;
+        }
+        case GP_HAS_VMA_TILEMODE: g.value = f.dev && f.dev->tiled_bos ? 1 : 0; break;
         default: return kEINVAL;
     }
     return u.write(u.ctx, arg, &g, sizeof(g)) ? 0 : kEFAULT;
@@ -422,7 +536,8 @@ inline int64_t VmInit(File& f, const UserAccess& u, uint64_t arg) {
     NvVmInit v{};
     if (!u.read(u.ctx, &v, arg, sizeof(v))) return kEFAULT;
     if (f.vm_init) return kEBUSY;
-    if (!v.kernel_managed_size || (v.kernel_managed_addr & (kPage - 1)) || v.kernel_managed_addr + v.kernel_managed_size > (1ull << 40))
+    if (!v.kernel_managed_size || ((v.kernel_managed_addr | v.kernel_managed_size) & (kPage - 1)) ||
+        v.kernel_managed_addr > kKernelVaBase || v.kernel_managed_size > kVasLimit - v.kernel_managed_addr)
         return kEINVAL;
     if (f.be && !f.be->vas_create(f.be->ctx, v.kernel_managed_addr, v.kernel_managed_size, &f.vas)) return kENOMEM;
     f.vm_init = true; f.vm_kernel_addr = v.kernel_managed_addr; f.vm_kernel_size = v.kernel_managed_size;
@@ -437,6 +552,7 @@ inline int64_t ChannelAlloc(File& f, const UserAccess& u, uint64_t arg) {
     NvChannelAlloc a{};
     if (!u.read(u.ctx, &a, arg, sizeof(a))) return kEFAULT;
     if (!f.vm_init) return kEINVAL;   // the new uAPI: channels live in the VM_INIT address space
+    if (f.vm_poisoned) return -5;
     const uint32_t engine = a.tt_ctxdma_handle;
     if (engine != 0x01 && engine != 0x30) return kEINVAL;   // GR, CE
     Channel* c = nullptr;
@@ -447,7 +563,11 @@ inline int64_t ChannelAlloc(File& f, const UserAccess& u, uint64_t arg) {
     a.channel = c->id; a.pushbuf_domains = 0x6;   // VRAM | GART
     a.notifier_handle = 0; a.nr_subchan = 0;
     for (auto& s : a.subchan) s = {0, 0};
-    if (!u.write(u.ctx, arg, &a, sizeof(a))) { if (f.be) f.be->chan_destroy(f.be->ctx, c->hw); c->used = false; return kEFAULT; }
+    if (!u.write(u.ctx, arg, &a, sizeof(a))) {
+        if (f.be && !f.be->chan_destroy(f.be->ctx, c->hw)) f.vm_poisoned = true;
+        c->used = false;
+        return kEFAULT;
+    }
     return 0;
 }
 inline void ChannelTeardown(File& f, Channel& c);   // after the EXEC code
@@ -553,9 +673,20 @@ static_assert(sizeof(VmBind) == 40);
 constexpr uint64_t kMapTokenBase = 1ull << 40;   // mmap offsets: kMapTokenBase + handle << 32 (page aligned, unique)
 
 inline Bo* FindBo(File& f, uint32_t handle) {
-    if (!handle || handle > kMaxBos) return nullptr;
-    Bo& b = f.bos[handle - 1];
-    return b.handle == handle ? &b : nullptr;
+    Bo* b = handle ? f.bos.at(handle - 1) : nullptr;
+    return b && b->handle == handle ? b : nullptr;
+}
+// A free BO slot (handle = index + 1), round-robin from next_handle; adds a chunk when all
+// allocated slots are in use. nullptr at kMaxBos or when the chunk can't be allocated.
+inline Bo* AllocBoSlot(File& f, uint32_t* h) {
+    const uint32_t cap = f.bos.capacity();
+    for (uint32_t i = 0; i < cap; ++i) {
+        const uint32_t k = (f.next_handle - 1 + i) % cap;
+        Bo* b = f.bos.at(k);
+        if (!b->handle) { *h = k + 1; return b; }
+    }
+    if (!f.bos.grow()) { f.why = "BO table full"; return nullptr; }
+    *h = cap + 1; return f.bos.at(cap);
 }
 inline const Bo* FindBoByToken(File& f, uint64_t token) {
     if (token < kMapTokenBase || (token & 0xffffffffull)) return nullptr;
@@ -566,32 +697,71 @@ inline void BoPut(File& f, Bo& b) {
     if (--b.refs) return;
     if (b.shared) { SharedUnref(b.shared); --f.nshared; b = Bo{}; return; }   // PRIME: the Shared object frees the backing
     if (f.be) { if (b.aper() == Aper::Vram) f.be->vram_free(f.be->ctx, b.backing, b.size); else f.be->sys_free(f.be->ctx, b.backing); }
+    MemoryOwnerRelease(b.memory_owner, b.aper() == Aper::Vram, b.size, b.bar_pool);
     b = Bo{};
+}
+inline void RetainUntilInvalidate(File& f, Bo& b) {
+    if (b.retained_for_invalidate) return;
+    ++b.refs;
+    b.retained_for_invalidate = true;
+    b.invalidate_next = f.invalidate_bos;
+    f.invalidate_bos = &b;
+}
+inline void RetireInvalidatedBos(File& f) {
+    while (Bo* b = f.invalidate_bos) {
+        f.invalidate_bos = b->invalidate_next;
+        b->invalidate_next = nullptr;
+        b->retained_for_invalidate = false;
+        BoPut(f, *b);
+    }
 }
 inline int64_t GemNewIoctl(File& f, const UserAccess& u, uint64_t arg) {
     GemNew n{};
     if (!u.read(u.ctx, &n, arg, sizeof(n))) return kEFAULT;
     if (!f.be) return kENOTTY;
     uint32_t d = n.info.domain;
-    if ((d & GEM_DOMAIN_VRAM) && (d & GEM_DOMAIN_MAPPABLE) && !f.be->vram_cpu_map) d = (d & ~GEM_DOMAIN_VRAM) | GEM_DOMAIN_GART;
+    if ((d & GEM_DOMAIN_VRAM) && (d & GEM_DOMAIN_MAPPABLE) && f.dev &&
+        (f.dev->legacy_mappable_gart || !f.dev->bar1_pool_programs.Allows(u.executable)))
+        d = (d & ~GEM_DOMAIN_VRAM) | GEM_DOMAIN_GART;
     const bool vram = d & GEM_DOMAIN_VRAM, gart = d & GEM_DOMAIN_GART;
     if (!n.info.size || n.info.size > (8ull << 30) || (!vram && !gart)) return kEINVAL;
     if (n.info.domain & ~(GEM_DOMAIN_VRAM | GEM_DOMAIN_GART | GEM_DOMAIN_MAPPABLE | GEM_DOMAIN_COHERENT | GEM_DOMAIN_NO_SHARE)) return kEINVAL;
     if (n.align & (n.align - 1)) return kEINVAL;
     // VRAM|GART: VRAM first, GART when VRAM is full (as TTM placement order)
-    Bo* slot = nullptr; uint32_t h = 0;
-    for (uint32_t i = 0; i < kMaxBos; ++i) { const uint32_t k = (f.next_handle - 1 + i) % kMaxBos; if (!f.bos[k].handle) { slot = &f.bos[k]; h = k + 1; break; } }
+    uint32_t h = 0;
+    Bo* slot = AllocBoSlot(f, &h);
     if (!slot) return kENOSPC;
     const uint64_t size = (n.info.size + kPage - 1) & ~(kPage - 1);
     Bo b; b.handle = h; b.refs = 1; b.handle_open = true; b.size = size;
     b.tile_mode = n.info.tile_mode; b.tile_flags = n.info.tile_flags & 0x0000ff00u;
     const uint32_t extra = d & (GEM_DOMAIN_MAPPABLE | GEM_DOMAIN_COHERENT | GEM_DOMAIN_NO_SHARE);
     bool ok = false;
-    if (vram) { ok = f.be->vram_alloc(f.be->ctx, size, n.align > 0x10000 ? n.align : 0x10000, &b.backing); if (ok) b.domain = GEM_DOMAIN_VRAM | extra; }
-    if (!ok && gart) { ok = f.be->sys_alloc(f.be->ctx, size, &b.backing); if (ok) b.domain = GEM_DOMAIN_GART | extra; }
-    if (!ok) return kENOMEM;
+    const bool visible = vram && (d & GEM_DOMAIN_MAPPABLE);
+    const bool pool = visible && f.dev && f.dev->fixed_bar_gart_overflow;
+    const bool oversize = pool && f.dev->bar1_pool_programs.Oversize(n.info.size);
+    if (vram && !oversize) {
+        const auto alloc = visible ? f.be->vram_alloc_visible : f.be->vram_alloc;
+        const uint64_t align = n.align > 0x10000 ? n.align : 0x10000;
+        constexpr uint64_t huge = 2ull << 20;
+        // Keep identical placement preferences in the 4/64/2048 KiB
+        // controls. Fall back to the caller's alignment under fragmentation.
+        ok = f.dev && f.dev->tu102_page_experiment && alloc && size >= huge && align < huge &&
+             alloc(f.be->ctx, size, huge, &b.backing);
+        if (!ok) ok = alloc && alloc(f.be->ctx, size, align, &b.backing);
+        if (ok) { b.domain = GEM_DOMAIN_VRAM | extra; b.bar_pool = pool; }
+    }
+    if (!ok && gart && (!visible || pool)) {
+        ok = f.be->sys_alloc(f.be->ctx, size, &b.backing);
+        if (ok) {
+            b.domain = GEM_DOMAIN_GART | extra;
+            if (vram) MemoryOwnerFallback(f.memory_owner, size, pool, oversize);
+        }
+    }
+    if (!ok) { MemoryOwnerFailure(f.memory_owner, size, d, oversize); f.why = "GEM backing allocation failed"; return kENOMEM; }
+    b.memory_owner = f.memory_owner;
+    MemoryOwnerCharge(b.memory_owner, b.aper() == Aper::Vram, b.size, b.bar_pool);
     b.map_token = kMapTokenBase + (uint64_t(h) << 32);
-    *slot = b; f.next_handle = h % kMaxBos + 1;
+    *slot = b; f.next_handle = h % f.bos.capacity() + 1;
     n.info.handle = h; n.info.domain = b.domain; n.info.size = size; n.info.offset = 0; n.info.map_handle = b.map_token;
     n.info.tile_flags = b.tile_flags;
     if (!u.write(u.ctx, arg, &n, sizeof(n))) { slot->handle_open = false; BoPut(f, *slot); return kEFAULT; }
@@ -641,11 +811,12 @@ inline int64_t WaitCpuPrep(const UserAccess& u, const CpuPrep& c, const CpuPrepF
     if (!fences.exec && !fences.implicit) return 0;
     const uint64_t deadline = u.now_ns(u.ctx) + 15000000000ull;   // nouveau: 15 s, then -EBUSY
     for (;;) {
+        const uint64_t generation = u.retire_generation();
         const uint32_t exec = fences.exec ? GpuFenceState(fences.exec) : 1;
         const uint32_t implicit = fences.implicit ? GpuFenceState(fences.implicit) : 1;
         if (exec && implicit) return exec == 2 || implicit == 2 ? -5 : 0;
         if ((c.flags & CPU_PREP_NOWAIT) || u.now_ns(u.ctx) >= deadline) return kEBUSY;
-        if (!u.sleep_tick(u.ctx)) return -4;
+        if (!u.wait_retire(generation, deadline)) return -4;
     }
 }
 
@@ -661,18 +832,37 @@ inline int64_t CpuPrepIoctl(File& f, const UserAccess& u, uint64_t arg) {
 // User range [0, kernel_managed_addr); mappings are 4 KiB aligned. MAP needs free VA or a
 // sparse region; UNMAP splits mappings it partly covers. A memory-backed unmap inside a sparse
 // region leaves the hole sparse; UNMAP|SPARSE removes a sparse region.
+inline bool ClientVaRange(uint64_t va, uint64_t range) {
+    return range && !((va | range) & (kPage - 1)) && va < kKernelVaBase && range <= kKernelVaBase - va;
+}
 inline bool VaValid(const File& f, uint64_t va, uint64_t range) {
-    return range && !((va | range) & (kPage - 1)) && va + range > va && va + range <= f.vm_kernel_addr;
+    return ClientVaRange(va, range) && va + range <= f.vm_kernel_addr;
 }
 // The list is sorted by va; memory-backed mappings may lie inside sparse regions (overlap).
 inline bool Overlaps(const Mapping& m, uint64_t va, uint64_t end) { return m.va < end && m.va + m.range > va; }
-inline bool InsertMapping(File& f, const Mapping& m) {
-    if (f.nmaps >= kMaxMappings) return false;
-    uint32_t i = 0; while (i < f.nmaps && f.maps[i].va < m.va) ++i;
-    for (uint32_t j = f.nmaps; j > i; --j) f.maps[j] = f.maps[j - 1];
-    f.maps[i] = m; ++f.nmaps; return true;
+inline bool GrowMappings(File& f) {
+    if (f.cap_maps >= kMaxMappings) { f.why = "mapping table full"; return false; }
+    const uint32_t cap = f.cap_maps ? (f.cap_maps * 2 < kMaxMappings ? f.cap_maps * 2 : kMaxMappings) : kMapsInitial;
+    auto* m = static_cast<Mapping*>(kmalloc(sizeof(Mapping) * uint64_t(cap)));
+    if (!m) { f.why = "mapping table allocation"; return false; }
+    if (f.nmaps) __builtin_memcpy(m, f.maps, sizeof(Mapping) * uint64_t(f.nmaps));
+    kfree(f.maps); f.maps = m; f.cap_maps = cap;
+    return true;
 }
-inline void EraseMapping(File& f, uint32_t i) { for (uint32_t j = i; j + 1 < f.nmaps; ++j) f.maps[j] = f.maps[j + 1]; --f.nmaps; }
+inline bool InsertMapping(File& f, const Mapping& m) {
+    if (f.nmaps == f.cap_maps && !GrowMappings(f)) return false;
+    uint32_t lo = 0, hi = f.nmaps;   // first index with va >= m.va
+    while (lo < hi) { const uint32_t mid = (lo + hi) / 2; if (f.maps[mid].va < m.va) lo = mid + 1; else hi = mid; }
+    if (f.nmaps > lo) __builtin_memmove(&f.maps[lo + 1], &f.maps[lo], sizeof(Mapping) * uint64_t(f.nmaps - lo));
+    f.maps[lo] = m; ++f.nmaps; return true;
+}
+inline void EraseMapping(File& f, uint32_t i) { if (i + 1 < f.nmaps) __builtin_memmove(&f.maps[i], &f.maps[i + 1], sizeof(Mapping) * uint64_t(f.nmaps - i - 1)); --f.nmaps; }
+inline uint8_t BindKind(const File& f, const BindOp& op, const Bo& bo) {
+    const uint8_t kind = uint8_t(op.flags & VM_BIND_KIND_MASK);
+    // Nouveau's VM_BIND flags specify the exact PTE kind, including pitch
+    // (zero). Test and older providers can still inherit the BO kind.
+    return kind || (f.dev && f.dev->tu102_page_experiment) ? kind : bo.kind();
+}
 // Structural checks for a whole batch at submit (flags, alignment, handles, BO bounds).
 // VA-state checks run per op at apply time (a batch may unmap and remap the same range).
 inline int64_t BindCheck(File& f, const BindOp& o) {
@@ -684,6 +874,7 @@ inline int64_t BindCheck(File& f, const BindOp& o) {
             Bo* b = FindBo(f, o.handle);
             if (!b || !b->handle_open) return kENOENT;
             if ((o.bo_offset & (kPage - 1)) || o.bo_offset + o.range > b->size || o.bo_offset + o.range < o.bo_offset) return kEINVAL;
+            if (f.dev && f.dev->tu102_page_experiment && BindKind(f, o, *b) > 6) return kEINVAL;
         } else if (o.handle || o.bo_offset) return kEINVAL;
         return 0;
     }
@@ -705,16 +896,23 @@ inline int64_t BindApply(File& f, const BindOp& o) {
     if (int64_t e = BindState(f, o)) return e;
     const uint64_t va = o.addr, end = o.addr + o.range;
     if (o.op == VM_BIND_OP_MAP) {
+        if (f.nmaps == f.cap_maps && !GrowMappings(f)) return kENOSPC;
         if (o.flags & VM_BIND_SPARSE) {
-            if (!f.be->vas_unmap(f.be->ctx, f.vas, va, o.range, true)) return kENOMEM;   // sparse PTEs
+            if (!f.be->vas_unmap(f.be->ctx, f.vas, va, o.range, true)) { f.vm_poisoned = true; return kENOMEM; }
             return InsertMapping(f, {va, o.range, 0, 0, true}) ? 0 : kENOSPC;
         }
         Bo* b = FindBo(f, o.handle);
         if (!b) return kENOENT;
-        const uint8_t kind = uint8_t(o.flags & VM_BIND_KIND_MASK) ? uint8_t(o.flags & VM_BIND_KIND_MASK) : b->kind();   // op kind (nouveau), else the BO's tile_flags
-        if (!f.be->vas_map(f.be->ctx, f.vas, va, b->aper(), b->backing, o.bo_offset, o.range, kind)) return kENOMEM;
+        const uint8_t kind = BindKind(f, o, *b);
+        if (!f.be->vas_map(f.be->ctx, f.vas, va, b->aper(), b->backing, o.bo_offset, o.range, kind)) {
+            // A failed backend operation might have published a prefix even
+            // with no software mapping. Never recycle that BO in this VAS.
+            RetainUntilInvalidate(f, *b);
+            f.vm_poisoned = true;
+            return kENOMEM;
+        }
         ++b->refs;
-        return InsertMapping(f, {va, o.range, o.bo_offset, b->handle, false}) ? 0 : kENOSPC;
+        return InsertMapping(f, {va, o.range, o.bo_offset, b->handle, false, kind}) ? 0 : kENOSPC;
     }
     // UNMAP: one overlapped mapping of the requested kind at a time (memory-backed, or sparse
     // regions with UNMAP|SPARSE), splitting partial overlaps; restart after each change.
@@ -725,20 +923,39 @@ inline int64_t BindApply(File& f, const BindOp& o) {
         if (i == f.nmaps) return 0;
         const Mapping m = f.maps[i];
         const uint64_t a = m.va > va ? m.va : va, z = m.va + m.range < end ? m.va + m.range : end;
-        // a memory hole inside a sparse region goes back to sparse; anything else becomes invalid
-        bool inside_sparse = false;
-        if (!m.sparse)
-            for (uint32_t k = 0; k < f.nmaps; ++k)
-                if (f.maps[k].sparse && f.maps[k].va <= a && f.maps[k].va + f.maps[k].range >= z) inside_sparse = true;
-        if (!f.be->vas_unmap(f.be->ctx, f.vas, a, z - a, inside_sparse)) return kENOMEM;
+        if (m.va < a && z < m.va + m.range && f.nmaps == f.cap_maps && !GrowMappings(f)) return kENOSPC;
+        // Split the hardware update at sparse reservations to restore the
+        // right hole type even for a BO mapping which straddles an edge.
+        for (uint64_t at = a; at < z;) {
+            bool sparse_hole = false;
+            uint64_t next = z;
+            if (!m.sparse) for (uint32_t k = 0; k < f.nmaps; ++k) {
+                const auto& r = f.maps[k];
+                if (!r.sparse || r.va + r.range <= at) continue;
+                if (r.va <= at) {
+                    sparse_hole = true;
+                    if (r.va + r.range < next) next = r.va + r.range;
+                } else if (r.va < next) next = r.va;
+                break;
+            }
+            if (!f.be->vas_unmap(f.be->ctx, f.vas, at, next - at, sparse_hole)) {
+                f.vm_poisoned = true;
+                return kENOMEM;
+            }
+            at = next;
+        }
         EraseMapping(f, i);
         uint32_t pieces = 0;
-        if (m.va < a) { Mapping l = m; l.range = a - m.va; if (!InsertMapping(f, l)) return kENOSPC; ++pieces; }
+        if (m.va < a) { Mapping l = m; l.range = a - m.va; l.split = !m.sparse; if (!InsertMapping(f, l)) return kENOSPC; ++pieces; }
         if (m.va + m.range > z) {
-            Mapping r = m; r.va = z; r.range = m.va + m.range - z; if (!m.sparse) r.bo_offset = m.bo_offset + (z - m.va);
+            Mapping r = m; r.va = z; r.range = m.va + m.range - z; r.split = !m.sparse; if (!m.sparse) r.bo_offset = m.bo_offset + (z - m.va);
             if (!InsertMapping(f, r)) return kENOSPC; ++pieces;
         }
-        if (!m.sparse) if (Bo* b = FindBo(f, m.bo)) { b->refs += pieces; BoPut(f, *b); }   // each surviving piece holds a reference
+        if (!m.sparse) if (Bo* b = FindBo(f, m.bo)) {
+            RetainUntilInvalidate(f, *b);
+            b->refs += pieces;
+            BoPut(f, *b);
+        }
     }
 }
 // An async job holds a reference on each BO it maps (taken at submit, dropped after it ran).
@@ -747,21 +964,61 @@ inline void JobBoRefs(File& f, const BindJob& j, bool take) {
         if (j.ops[i].op == VM_BIND_OP_MAP && !(j.ops[i].flags & VM_BIND_SPARSE))
             if (Bo* b = FindBo(f, j.ops[i].handle)) { if (take) ++b->refs; else BoPut(f, *b); }
 }
+inline bool NeedsTopologyDrain(const File& f, const BindOp* ops, uint32_t n) {
+    if (!f.dev || (f.dev->vm_max_page_shift <= 12 && !f.dev->gart_l2_cache)) return false;
+    for (uint32_t i = 0; i < n; ++i) if (ops[i].op == VM_BIND_OP_UNMAP) return true;
+    return false;
+}
+// Drain before replacing a split PDE or retiring CPU pages that could have
+// dirty GPU L2 lines. In cached mode the completion fence proves writeback.
+inline bool TopologyDrained(File& f) {
+    for (auto& c : f.channels) {
+        if (!c.used) continue;
+        if (c.dead || f.be->chan_error(f.be->ctx, c.hw)) {
+            f.vm_poisoned = true;
+            return false;
+        }
+        if (!c.in_count) continue;
+        const auto& last = c.inflight[(c.in_head + c.in_count - 1) % kMaxInflight];
+        if (int32_t(f.be->chan_completed(f.be->ctx, c.hw) - last.seqno) < 0) return false;
+    }
+    return true;
+}
+inline bool HoldExecForTopology(const File& f) {
+    if (f.vm_sync_drains) return true;
+    if (!f.job_count) return false;
+    const auto& j = f.jobs[f.job_head];
+    if (!NeedsTopologyDrain(f, j.ops, j.nops)) return false;
+    for (uint32_t i = 0; i < j.nwaits; ++i)
+        if (GpuFenceState(j.waits[i]) != 1) return false;
+    return true;
+}
 inline int64_t RunOps(File& f, const BindOp* ops, uint32_t n) {
+    if (f.vm_poisoned) return -5;
     int64_t rc = 0;
     for (uint32_t i = 0; i < n && !rc; ++i) rc = BindApply(f, ops[i]);
-    if (!f.be->vas_flush(f.be->ctx, f.vas) && !rc) rc = -5;
+    if (!f.be->vas_flush(f.be->ctx, f.vas)) {
+        f.vm_poisoned = true;
+        if (!rc) rc = -5;
+    }
+    if (!f.vm_poisoned) RetireInvalidatedBos(f);
+    else for (auto& channel : f.channels) if (channel.used) channel.dead = true;
     return rc;
 }
 // Runs queued async binds whose waits have completed, in order. Called on every ioctl and by
 // the live glue's poller.
 inline void PumpExec(File& f);
 inline void Pump(File& f) {
+    if (f.vm_sync_drains) return;
     while (f.job_count) {
         BindJob& j = f.jobs[f.job_head];
-        bool ready = true, failed = false;
+        bool ready = true, failed = f.vm_poisoned;
         for (uint32_t i = 0; i < j.nwaits; ++i) { const uint32_t st = GpuFenceState(j.waits[i]); ready &= st != 0; failed |= st == 2; }
-        if (!ready) return;
+        if (!ready && !failed) return;
+        if (!failed && NeedsTopologyDrain(f, j.ops, j.nops) && !TopologyDrained(f)) {
+            if (!f.vm_poisoned) return;
+            failed = true;
+        }
         const int64_t rc = failed ? -5 : RunOps(f, j.ops, j.nops);
         JobBoRefs(f, j, false);
         GpuFenceComplete(j.done, rc == 0);
@@ -787,6 +1044,7 @@ inline int64_t VmBindIoctl(File& f, const UserAccess& u, uint64_t arg) {
     VmBind v{};
     if (!u.read(u.ctx, &v, arg, sizeof(v))) return kEFAULT;
     if (!f.vm_init || !f.be) return kEINVAL;
+    if (f.vm_poisoned) return -5;
     if ((v.flags & ~VM_BIND_RUN_ASYNC) || !v.op_count || v.op_count > kMaxBindOps) return kEINVAL;
     const bool async = v.flags & VM_BIND_RUN_ASYNC;
     if (!async && (v.wait_count || v.sig_count)) return kEINVAL;   // sync binds take no syncs
@@ -795,13 +1053,29 @@ inline int64_t VmBindIoctl(File& f, const UserAccess& u, uint64_t arg) {
     for (uint32_t i = 0; i < v.op_count; ++i) if (int64_t e = BindCheck(f, ops[i])) return e;
     if (!async) {   // in order: earlier async binds run first
         const uint64_t deadline = u.now_ns(u.ctx) + 15000000000ull;
+        bool slept = false;
         while (f.job_count) {
             PumpExec(f);
             Pump(f);
             if (!f.job_count) break;
             if (u.now_ns(u.ctx) >= deadline) return kEBUSY;
             if (!u.sleep_tick(u.ctx)) return -4;
+            slept = true;
         }
+        if (NeedsTopologyDrain(f, ops, v.op_count) && !f.vm_poisoned) {
+            ++f.vm_sync_drains;
+            int64_t drain_result = 0;
+            while (!TopologyDrained(f)) {
+                if (f.vm_poisoned) { drain_result = -5; break; }
+                if (u.now_ns(u.ctx) >= deadline) { drain_result = kEBUSY; break; }
+                if (!u.sleep_tick(u.ctx)) { drain_result = -4; break; }
+                slept = true;
+            }
+            --f.vm_sync_drains;
+            if (drain_result) return drain_result;
+        }
+        // The sleep dropped the file lock: a BO may have closed or the VAS changed meanwhile.
+        if (slept) for (uint32_t i = 0; i < v.op_count; ++i) if (int64_t e = BindCheck(f, ops[i])) return e;
         return RunOps(f, ops, v.op_count);
     }
     SyncDesc waits[kMaxJobSyncs], sigs[kMaxJobSyncs];
@@ -831,6 +1105,8 @@ struct Exec { uint32_t channel, push_count, wait_count, sig_count; uint64_t wait
 static_assert(sizeof(Exec) == 40);
 constexpr uint32_t EXEC_PUSH_NO_PREFETCH = 1;
 
+#include "nv_drm_exec_dump.inc"
+
 inline void FreeJob(ExecJob* j, bool ok) {
     for (uint32_t i = 0; i < j->nwaits; ++i) GpuFenceUnref(j->waits[i]);
     if (j->done) { GpuFenceComplete(j->done, ok); GpuFenceUnref(j->done); }
@@ -838,12 +1114,18 @@ inline void FreeJob(ExecJob* j, bool ok) {
 }
 // Retire what the GPU finished; then submit queued jobs whose waits completed, in order.
 inline void PumpChannel(File& f, Channel& c) {
+    if (f.vm_poisoned) c.dead = true;
     if (!c.dead && f.be->chan_error(f.be->ctx, c.hw)) c.dead = true;
     const uint32_t done = f.be->chan_completed(f.be->ctx, c.hw);
     while (c.in_count) {
         auto& x = c.inflight[c.in_head];
         if (!c.dead && int32_t(done - x.seqno) < 0) break;
-        GpuFenceComplete(x.fence, !c.dead || int32_t(done - x.seqno) >= 0);
+        const bool completed = int32_t(done - x.seqno) >= 0;
+        GpuFenceComplete(x.fence, !c.dead || completed);
+        if (x.submit_us | x.dump_cookie) {
+            if (x.submit_us) nvgpustats::g_stats.Complete(c.hw, x.queued_us, x.submit_us);
+            if (x.dump_cookie) CaptureFinish(x.dump_cookie, completed);
+        }
         GpuFenceUnref(x.fence); x = {};
         c.in_head = (c.in_head + 1) % kMaxInflight; --c.in_count;
     }
@@ -853,6 +1135,7 @@ inline void PumpChannel(File& f, Channel& c) {
         for (uint32_t i = 0; i < j->nwaits; ++i) { const uint32_t st = GpuFenceState(j->waits[i]); ready &= st != 0; failed |= st == 2; }
         if (!ready && !failed) return;
         if (!failed) {
+            if (HoldExecForTopology(f)) return;
             if (c.in_count == kMaxInflight) return;
             uint64_t va[kMaxPushes]; uint32_t dw[kMaxPushes]; uint8_t np[kMaxPushes];
             for (uint32_t i = 0; i < j->npush; ++i) { va[i] = j->push[i].va; dw[i] = j->push[i].va_len / 4; np[i] = (j->push[i].flags & EXEC_PUSH_NO_PREFETCH) ? 1 : 0; }
@@ -864,6 +1147,12 @@ inline void PumpChannel(File& f, Channel& c) {
             ++c.next_seqno;
             auto& x = c.inflight[(c.in_head + c.in_count) % kMaxInflight];
             x.seqno = seq; x.fence = j->done; j->done = nullptr; ++c.in_count;
+            if (j->queued_us | j->dump_cookie) {
+                if (j->queued_us) { x.queued_us = j->queued_us; x.submit_us = nvgpustats::g_stats.Submit(c.hw, j->queued_us); }
+                if (j->dump_cookie) { x.dump_cookie = j->dump_cookie; CaptureSubmit(j->dump_cookie, seq); }
+            }
+        } else if (j->dump_cookie) {
+            CaptureFinish(j->dump_cookie, false);
         }
         FreeJob(j, false);   // a failed wait or dead channel fails its fence
         c.jobs[c.job_head] = nullptr; c.job_head = (c.job_head + 1) % kMaxExecJobs; --c.job_count;
@@ -871,8 +1160,17 @@ inline void PumpChannel(File& f, Channel& c) {
 }
 inline void PumpExec(File& f) { for (auto& c : f.channels) if (c.used && (c.job_count || c.in_count)) PumpChannel(f, c); }
 inline void ChannelTeardown(File& f, Channel& c) {
-    while (c.job_count) { FreeJob(c.jobs[c.job_head], false); c.jobs[c.job_head] = nullptr; c.job_head = (c.job_head + 1) % kMaxExecJobs; --c.job_count; }
-    if (f.be) { c.dead = true; PumpChannel(f, c); f.be->chan_destroy(f.be->ctx, c.hw); }   // in-flight work is abandoned with the channel
+    while (c.job_count) {
+        auto*& job = c.jobs[c.job_head];
+        if (job->dump_cookie) CaptureFinish(job->dump_cookie, false);
+        FreeJob(job, false); job = nullptr;
+        c.job_head = (c.job_head + 1) % kMaxExecJobs; --c.job_count;
+    }
+    if (f.be) {
+        c.dead = true;
+        PumpChannel(f, c);
+        if (!f.be->chan_destroy(f.be->ctx, c.hw)) f.vm_poisoned = true;
+    }
     c.used = false;
 }
 inline void PrimeNoteExec(File& f, GpuFence* done);   // nv_drm_prime.h
@@ -880,10 +1178,11 @@ inline int64_t ExecIoctl(File& f, const UserAccess& u, uint64_t arg) {
     Exec e{};
     if (!u.read(u.ctx, &e, arg, sizeof(e))) return kEFAULT;
     if (!f.be) return kENOTTY;
+    if (f.vm_poisoned) return -5;
     Channel* c = FindChannel(f, e.channel);
     if (!c) return kENOENT;
     if (c->dead) return -19;   // -ENODEV as nouveau after a channel kill
-    if (e.push_count > kMaxPushes || e.wait_count > 16 || e.sig_count > 16) { f.why = "exec counts"; return kEINVAL; }
+    if (e.push_count > ExecPushLimit(f.dev) || e.wait_count > 16 || e.sig_count > 16) { f.why = "exec counts"; return kEINVAL; }
     SyncDesc waits[16], sigs[16];
     if (int64_t r = ReadSyncs(f, u, e.wait_ptr, e.wait_count, waits)) return r;
     if (int64_t r = ReadSyncs(f, u, e.sig_ptr, e.sig_count, sigs)) return r;
@@ -908,6 +1207,9 @@ inline int64_t ExecIoctl(File& f, const UserAccess& u, uint64_t arg) {
     for (uint32_t i = 0; i < e.sig_count; ++i) { GpuSync* s = f.syncs.Get(sigs[i].handle); SyncPointSignal(s, sigs[i].timeline_value, j->done); GpuSyncUnref(s); }
     GpuFenceRef(j->done); GpuFenceUnref(f.last_exec); f.last_exec = j->done;
     PrimeNoteExec(f, j->done);   // implicit-sync fallback for shared BOs (nv_drm_prime.h)
+    if (nvgpustats::g_stats.Enabled() && c->engine == 0x01) j->queued_us = nvgpustats::g_stats.Queued();   // off: this branch only
+    if (const uint32_t pid = __atomic_load_n(&g_execCapturePid, __ATOMIC_ACQUIRE); pid && pid == f.capture_pid)
+        j->dump_cookie = CaptureExec(f, *c, *j, e.sig_count);
     c->jobs[(c->job_head + c->job_count) % kMaxExecJobs] = j; ++c->job_count;
     PumpChannel(f, *c);
     return 0;
@@ -921,14 +1223,48 @@ inline void File::Close() {
         j = BindJob{}; job_head = (job_head + 1) % kMaxBindJobs; --job_count;
     }
     for (auto& c : channels) if (c.used) ChannelTeardown(*this, c);
-    if (be) {
+    // Destroy the hardware address space before releasing BOs, including
+    // any whose last binding could not be invalidated. A failed close
+    // intentionally pins uncertain backing for the rest of this boot.
+    if (be && (!vm_init || be->vas_destroy(be->ctx, vas))) {
+        RetireInvalidatedBos(*this);
         for (uint32_t i = 0; i < nmaps; ++i) if (!maps[i].sparse) { Bo* b = FindBo(*this, maps[i].bo); if (b) BoPut(*this, *b); }
         nmaps = 0;
-        for (auto& b : bos) if (b.handle && b.handle_open) { b.handle_open = false; BoPut(*this, b); }
-        if (vm_init) be->vas_destroy(be->ctx, vas);
+        bos.each([&](Bo& b) { if (b.handle && b.handle_open) { b.handle_open = false; BoPut(*this, b); } });
+    } else {
+        // Failed checked teardown deliberately retains each backing reference.
+        // Keep its original owner alive after the File and BO table disappear.
+        bos.each([&](Bo& b) {
+            if (!b.handle) return;
+            if (b.shared) SharedMarkQuarantined(b.shared);
+            else MemoryOwnerQuarantine(b.memory_owner, b.size);
+        });
     }
+    MemoryOwnerClose(memory_owner); memory_owner = nullptr;
+    kfree(maps); maps = nullptr; nmaps = cap_maps = 0;
+    bos.release();
     GpuFenceUnref(last_exec); last_exec = nullptr;
     syncs.CloseAll();
+}
+
+// Which lock an ioctl needs on the live node (nv_drm.cpp), 28 Nov: BG3's upload threads
+// serialised on the per-file mutex. Syncobj handles live in the self-locked GpuSyncTable and
+// their fences are refcounted, so syncobj ioctls (and VERSION/GET_CAP) run without the file
+// lock and never pump. Waits sleep unlocked and only opportunistically pump first. Everything
+// that touches BOs, the VAS, channels or job queues keeps the file lock.
+enum class IoctlLock : uint8_t { None, Wait, File };
+inline IoctlLock IoctlLockClass(uint64_t cmd) {
+    if (IocType(cmd) != 'd') return IoctlLock::File;
+    switch (IocNr(cmd)) {
+        case NR_VERSION: case NR_GET_CAP:
+        case NR_SYNCOBJ_CREATE: case NR_SYNCOBJ_DESTROY: case NR_SYNCOBJ_RESET: case NR_SYNCOBJ_SIGNAL:
+        case NR_SYNCOBJ_QUERY: case NR_SYNCOBJ_TIMELINE_SIGNAL: case NR_SYNCOBJ_TRANSFER:
+            return IoctlLock::None;
+        case NR_SYNCOBJ_WAIT: case NR_SYNCOBJ_TIMELINE_WAIT:
+            return IoctlLock::Wait;
+        default:
+            return IoctlLock::File;
+    }
 }
 
 // pump=false: the caller does not hold the file lock (syncobj waits sleep unlocked), so the

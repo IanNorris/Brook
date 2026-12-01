@@ -146,6 +146,13 @@ template<typename B> struct NvDisplayDriver{
             if(!Live(o))continue;
             f[o].TickVblank();
             if(f[o].Poll()==FlipState::Failed)OnFailure(o);
+            if(f[o].latchGraces!=loggedLatchGraces[o]&&loggedLatchGraces[o]<4){
+                loggedLatchGraces[o]=f[o].latchGraces;
+                Line l;l.raw("{\"nv_driver\":\"flip-latch-grace\",\"output\":");l.dec(o);
+                l.raw(",\"n\":");l.dec(f[o].latchGraces);
+                l.raw(",\"poll_gap_us\":");l.dec(f[o].latchGracePollGapUs);
+                l.raw("}\n");b->emit(l.t);
+            }
             if(f[o].rekicks!=loggedRekicks[o]&&loggedRekicks[o]<64){loggedRekicks[o]=f[o].rekicks;
                 Line l;l.raw("{\"nv_driver\":\"flip-rekick\",\"output\":");l.dec(o);l.raw(",\"n\":");l.dec(f[o].rekicks);
                 l.raw(",\"ok\":");l.dec(f[o].rekickOk);l.raw(",\"kick\":\"");l.hex(f[o].lastKickOff);l.raw("\",\"want\":\"");l.hex(f[o].armedTarget);
@@ -166,6 +173,7 @@ template<typename B> struct NvDisplayDriver{
         l.raw(",\"kickmode\":");l.dec(f[o].kickMode);l.raw(",\"rekicks\":");l.dec(f[o].rekicks);l.raw(",\"ok\":");l.dec(f[o].rekickOk);
         l.raw(",\"comp\":");l.dec(f[o].st.completes);l.raw("}\n");b->emit(l.t);}}
     uint32_t loggedRekicks[kDriverOutputs]{};
+    uint32_t loggedLatchGraces[kDriverOutputs]{};
     void OnFailure(uint32_t o){
         ++failures[o];
         const uint32_t ch=ChidWndw(kDriverWindow[o]);
@@ -206,7 +214,11 @@ template<typename B> struct NvDisplayDriver{
             l.raw(",\"max_lat_us\":");l.dec(f[o].st.maxLatUs);l.raw(",\"vblanks\":");l.dec(f[o].st.vblanks);l.raw(",\"frames\":");l.dec(f[o].st.frames);
             l.raw(",\"latch_blank\":");l.dec(f[o].st.latchBlank);l.raw(",\"latch_active\":");l.dec(f[o].st.latchActive);
             l.raw(",\"paced\":");l.dec(f[o].st.paced);l.raw(",\"interval\":");l.dec(f[o].interval);l.raw(",\"loadv\":");l.dec(f[o].loadvLive?1:0);l.raw(",\"fail\":");l.dec(uint32_t(f[o].fail));
-            l.raw(",\"ups\":");l.dec(ups[o]);l.raw(",\"downs\":");l.dec(downs[o]);l.raw(",\"failures\":");l.dec(failures[o]);l.raw("}\n");b->emit(l.t);}
+            l.raw(",\"ups\":");l.dec(ups[o]);l.raw(",\"downs\":");l.dec(downs[o]);l.raw(",\"failures\":");l.dec(failures[o]);l.raw("}\n");b->emit(l.t);
+            Line v;v.raw("{\"nv_driver_latch\":");v.dec(o);
+            v.raw(",\"arm_pending_at_kick\":");v.dec(f[o].armLoadvUnsure);
+            v.raw(",\"loadv_stalls\":");v.dec(f[o].loadvStuck);v.raw("}\n");b->emit(v.t);
+        }
     }
     // n flips alternating the back buffer, each waited for (paced: one per frame unless
     // `pace <o> 0`); reports latency, frames and where completions landed (tear test).
@@ -214,7 +226,10 @@ template<typename B> struct NvDisplayDriver{
         if(!Live(o)){Msg("refused","output not live");return;}
         uint32_t done=0;const uint64_t tb=b->nowUs();
         for(uint32_t i=0;i<n&&Live(o);++i){
-            const int8_t bb=f[o].Back();if(bb<0||Present(o,bb)<0)break;
+            const uint64_t ready=b->nowUs();
+            int8_t bb=f[o].Back();
+            while(bb<0&&Live(o)&&b->nowUs()-ready<500000){Tick();b->relax();bb=f[o].Back();}
+            if(bb<0||Present(o,bb)<0)break;
             const uint64_t t0=b->nowUs();
             while(Live(o)&&(f[o].state==FlipState::Armed||f[o].queued>=0)&&b->nowUs()-t0<500000){Tick();b->relax();}
             if(Live(o)&&f[o].state==FlipState::Idle)++done;else break;

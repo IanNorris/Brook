@@ -1,5 +1,6 @@
 #pragma once
 #include <stdint.h>
+#include "direct_map_limit.h"
 
 namespace brook {
 
@@ -11,7 +12,7 @@ struct EarlyFramebufferRange {
 inline bool EarlyFramebufferBounds(uint64_t physical, uint32_t width,
                                    uint32_t height, uint32_t stride,
                                    EarlyFramebufferRange& range) {
-    constexpr uint64_t limit=16ull<<30, maxBytes=256ull<<20;
+    constexpr uint64_t limit=kPhysicalSpan, maxBytes=256ull<<20;
     const uint64_t bytes=uint64_t(stride)*height;
     if(physical<(1ull<<20) || !width || !height || uint64_t(width)*4>stride ||
        (physical&3) || (stride&3) || !bytes || bytes>maxBytes ||
@@ -58,7 +59,7 @@ template<class Io> bool MapEarlyFramebufferWc(Io& io, uint64_t* root,
         return false;
     };
     if(!root || range.begin>=range.end || (range.begin&4095) || (range.end&4095) ||
-       range.begin<(1ull<<20) || range.end>(16ull<<30) ||
+       range.begin<(1ull<<20) || range.end>(kPhysicalSpan) ||
        range.end-range.begin>(256ull<<20)+4096) return fail("bounds");
     for(unsigned aliasIndex=0;aliasIndex<2;++aliasIndex) {
         const unsigned alias=aliasIndex?256:0;

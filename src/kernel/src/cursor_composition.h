@@ -2,7 +2,6 @@
 #include <stdint.h>
 #include "../../shared/brook_theme.h"
 #include "../../shared/input_preferences.h"
-#include "cursor_shapes.h"
 
 namespace brook {
 constexpr uint32_t CursorCapacity = BROOK_CURSOR_PHYSICAL_MAX;
@@ -16,6 +15,122 @@ struct CursorImageStorage {
 using CursorImage = CursorImageStorage<CursorCapacity>;
 using HardwareCursorImage = CursorImageStorage<HardwareCursorCapacity>;
 
+// Cursor surfaces reach the compositor in output pixels, after Wayland
+// buffer scale and viewport processing. Use the current preferred canvas
+// size for every surface while preserving its aspect ratio and hotspot.
+inline void ResizeClientCursor(const CursorImage& source, uint32_t side, CursorImage& result)
+{
+    const uint32_t largest = source.width > source.height ? source.width : source.height;
+    if (!source.width || !source.height || !side || largest == side ||
+        (largest == 1 && !(source.pixels[0] >> 24))) {
+        result = source;
+        return;
+    }
+    __builtin_memset(result.pixels, 0, sizeof(result.pixels));
+    const auto extent = [&](uint32_t size) {
+        const uint32_t scaled = (size * side + largest / 2) / largest;
+        return scaled ? scaled : 1u;
+    };
+    result.width = extent(source.width);
+    result.height = extent(source.height);
+    result.hotX = int64_t(source.hotX) * result.width / source.width;
+    result.hotY = int64_t(source.hotY) * result.height / source.height;
+    uint8_t columns[CursorCapacity];
+    for (uint32_t x = 0; x < result.width; ++x)
+        columns[x] = ((2 * x + 1) * source.width) / (2 * result.width);
+    for (uint32_t y = 0; y < result.height; ++y) {
+        const uint32_t sy = ((2 * y + 1) * source.height) / (2 * result.height);
+        for (uint32_t x = 0; x < result.width; ++x)
+            result.pixels[y * CursorCapacity + x] = source.pixels[sy * CursorCapacity + columns[x]];
+    }
+}
+
+inline bool PackHardwareCursor(const CursorImage& image, HardwareCursorImage& packed)
+{
+    if (image.width > HardwareCursorCapacity || image.height > HardwareCursorCapacity)
+        return false;
+    packed.width=image.width;
+    packed.height=image.height;
+    packed.hotX=image.hotX;
+    packed.hotY=image.hotY;
+    for (uint32_t row=0; row<packed.height; ++row)
+        __builtin_memcpy(packed.pixels + row*HardwareCursorCapacity,
+                         image.pixels + row*CursorCapacity, packed.width*sizeof(uint32_t));
+    return true;
+}
+
+struct CursorLocator {
+    static constexpr uint64_t IdleMs = 10000;
+    static constexpr uint32_t PulseMs = 350;
+    static constexpr uint32_t DurationMs = 2 * PulseMs;
+    uint64_t lastMotion=0, start=0;
+    int32_t x=0, y=0;
+    bool tracking=false;
+
+    uint32_t Phase(bool enabled, int32_t mx, int32_t my, uint64_t now)
+    {
+        if (!enabled || !tracking) {
+            tracking=enabled;
+            x=mx; y=my; lastMotion=now; start=0;
+            return 0;
+        }
+        if (x!=mx || y!=my) {
+            if (now-lastMotion>=IdleMs) start=now;
+            lastMotion=now; x=mx; y=my;
+        }
+        if (!start || now-start>=DurationMs) return 0;
+        return static_cast<uint32_t>(now-start)+1;
+    }
+};
+
+// Compose an expanding ring below the current image without moving its tip.
+inline void AddCursorLocator(CursorImage& frame, uint32_t phase, uint32_t side)
+{
+    if (!phase || phase>CursorLocator::DurationMs || frame.hotX<0 || frame.hotY<0 ||
+        static_cast<uint32_t>(frame.hotX)>=frame.width || static_cast<uint32_t>(frame.hotY)>=frame.height)
+        return;
+    const uint32_t elapsed = (phase - 1) % CursorLocator::PulseMs;
+    const int32_t halfWidth = side >= 48 ? 5 : 4;
+    const int32_t limit = (CursorCapacity - 1) / 2 - halfWidth;
+    const int32_t desiredStart = 25 + static_cast<int32_t>(side / 4);
+    const int32_t start = desiredStart < limit - 12 ? desiredStart : limit - 12;
+    const int32_t radius = start + (limit - start) * static_cast<int32_t>(elapsed) / CursorLocator::PulseMs;
+    const int32_t pad = radius + halfWidth;
+    const int32_t outer = pad * pad;
+    const int32_t inner = (radius - halfWidth) * (radius - halfWidth);
+    const int32_t whiteInner = (radius - halfWidth + 2) * (radius - halfWidth + 2);
+    const int32_t whiteOuter = (radius + halfWidth - 2) * (radius + halfWidth - 2);
+    const uint32_t priorWidth=frame.width,priorHeight=frame.height;
+    const auto shift=[&](int32_t hotspot,uint32_t extent) {
+        const int32_t room=static_cast<int32_t>(CursorCapacity-extent);
+        const int32_t desired=hotspot<pad?pad-hotspot:0;
+        return desired<room?desired:room;
+    };
+    const int32_t shiftX=shift(frame.hotX,priorWidth),shiftY=shift(frame.hotY,priorHeight);
+    const int32_t hotX=frame.hotX+shiftX,hotY=frame.hotY+shiftY;
+    const auto extent=[&](int32_t hotspot,uint32_t shifted) {
+        const uint32_t desired=static_cast<uint32_t>(hotspot+pad+1);
+        const uint32_t unionWidth=desired>shifted?desired:shifted;
+        return unionWidth<CursorCapacity?unionWidth:CursorCapacity;
+    };
+    const uint32_t width=extent(hotX,priorWidth+shiftX),height=extent(hotY,priorHeight+shiftY);
+    const uint32_t alpha = 255u - (elapsed > 210 ? 255u * (elapsed - 210) / 140u : 0u);
+    for (int32_t y=static_cast<int32_t>(height)-1; y>=0; --y)
+        for (int32_t x=static_cast<int32_t>(width)-1; x>=0; --x) {
+            const int32_t sx=x-shiftX,sy=y-shiftY;
+            uint32_t pixel=0;
+            if (sx>=0 && sy>=0 && static_cast<uint32_t>(sx)<priorWidth && static_cast<uint32_t>(sy)<priorHeight)
+                pixel=frame.pixels[sy*CursorCapacity+sx];
+            if (!(pixel>>24)) {
+                const int32_t dx=x-hotX,dy=y-hotY,distance=dx*dx+dy*dy;
+                if (distance >= inner && distance <= outer)
+                    pixel = (alpha << 24) | (distance >= whiteInner && distance <= whiteOuter ? 0xffffffu : 0u);
+            }
+            frame.pixels[y*CursorCapacity+x]=pixel;
+        }
+    frame.width=width; frame.height=height; frame.hotX=hotX; frame.hotY=hotY;
+}
+
 inline bool CursorPixelsHaveAlpha(const uint32_t* pixels, uint32_t width, uint32_t height)
 {
     for (uint32_t row = 0; row < height; ++row)
@@ -27,7 +142,7 @@ inline bool CursorPixelsHaveAlpha(const uint32_t* pixels, uint32_t width, uint32
 
 // Built-in shapes the compositor shows away from client areas: the arrow,
 // and the resize arrows over WM frame edges and the side dock's grip.
-enum class CursorShape : uint8_t { Arrow, ResizeH, ResizeV, ResizeNwse, ResizeNesw };
+enum class CursorShape : uint8_t { Arrow, ResizeH, ResizeV, ResizeNwse, ResizeNesw, DockGrip };
 
 // The shape for resize edges (chrome_layout.h ChromeEdge* bits: 1 left,
 // 2 top, 4 right, 8 bottom).
@@ -38,23 +153,6 @@ inline constexpr CursorShape CursorShapeForEdges(uint8_t edges)
     if (l || r) return CursorShape::ResizeH;
     if (t || b) return CursorShape::ResizeV;
     return CursorShape::Arrow;
-}
-
-// Fill a resize shape (not the arrow, which has its own bitmap). False for Arrow.
-inline bool CursorFillShape(CursorShape shape, CursorImage& image)
-{
-    const char* const* rows = shape == CursorShape::ResizeH ? CursorBitmapResizeH :
-                              shape == CursorShape::ResizeV ? CursorBitmapResizeV :
-                              shape == CursorShape::ResizeNwse ? CursorBitmapResizeNwse :
-                              shape == CursorShape::ResizeNesw ? CursorBitmapResizeNesw : nullptr;
-    if (!rows) return false;
-    image.width = image.height = CursorShapeSize;
-    image.hotX = image.hotY = static_cast<int32_t>(CursorShapeSize / 2);
-    for (uint32_t i = 0; i < CursorCapacity * CursorCapacity; ++i) image.pixels[i] = 0;
-    for (uint32_t y = 0; y < CursorShapeSize; ++y)
-        for (uint32_t x = 0; x < CursorShapeSize; ++x)
-            image.pixels[y * CursorCapacity + x] = rows[y][x] == 'o' ? 0xffffffffu : rows[y][x] == '#' ? 0xff000000u : 0;
-    return true;
 }
 
 // Whether a client cursor image is shown. It belongs to the window it was
@@ -84,58 +182,4 @@ struct CursorOwnership {
     }
 };
 
-inline constexpr uint32_t CursorPreferencePercent(uint32_t desktopScale, uint32_t size)
-{
-    return (desktopScale * size + BROOK_CURSOR_SIZE_DEFAULT / 2) / BROOK_CURSOR_SIZE_DEFAULT;
-}
-
-// Scale only compositor-owned logical cursors. Client images are already in
-// physical pixels and must not pass through this a second time.
-inline void ScaleCursor(const CursorImage& source,CursorImage& frame,uint32_t percent)
-{
-    if (!percent) percent=100;
-    const uint32_t side = source.width > source.height ? source.width : source.height;
-    if (side && uint64_t(side) * percent > CursorCapacity * 100)
-        percent = CursorCapacity * 100 / side;
-    frame={};
-    frame.width=(source.width*percent+99)/100;
-    frame.height=(source.height*percent+99)/100;
-    if(frame.width>CursorCapacity)frame.width=CursorCapacity;
-    if(frame.height>CursorCapacity)frame.height=CursorCapacity;
-    frame.hotX=static_cast<int32_t>(static_cast<int64_t>(source.hotX)*percent/100);
-    frame.hotY=static_cast<int32_t>(static_cast<int64_t>(source.hotY)*percent/100);
-    for(uint32_t y=0;y<frame.height;++y)
-        for(uint32_t x=0;x<frame.width;++x)
-            frame.pixels[y*CursorCapacity+x]=source.pixels[(y*100/percent)*CursorCapacity+x*100/percent];
-}
-
-// Compose into a separate frame: client cursor pixels/hotspot survive busy
-// animation and are restored verbatim when the last pending launch resolves.
-inline void AddCursorBusy(CursorImage& frame,uint64_t nowMs,uint32_t accent)
-{
-    constexpr int dx[8] = {0, 3, 4, 3, 0, -3, -4, -3};
-    constexpr int dy[8] = {-4, -3, 0, 3, 4, 3, 0, -3};
-    // Keep the busy dots beside the image. An image already consuming the
-    // whole width cannot carry the indicator without covering its shape.
-    if (frame.width > CursorCapacity - 10) return;
-    const uint32_t cx = frame.width + 4;
-    const uint32_t cy = frame.height / 2 + 4 < CursorCapacity - 6 ? frame.height / 2 + 4 : CursorCapacity - 6;
-    if (frame.width < cx + 6) frame.width = cx + 6;
-    if (frame.height < cy + 6) frame.height = cy + 6;
-    const unsigned phase = (nowMs / 100) % 8;
-    for (unsigned dot = 0; dot < 8; ++dot) {
-        const uint32_t x = static_cast<uint32_t>(static_cast<int>(cx) + dx[dot]);
-        const uint32_t y = static_cast<uint32_t>(static_cast<int>(cy) + dy[dot]);
-        const uint32_t color = dot == phase ? (accent | 0xff000000u) : (BROOK_CURSOR_BUSY_IDLE | 0xff000000u);
-        for (uint32_t yy = 0; yy < 2; ++yy)
-            for (uint32_t xx = 0; xx < 2; ++xx)
-                frame.pixels[(y + yy) * CursorCapacity + x + xx] = color;
-    }
-}
-inline void ComposeCursor(const CursorImage& source,CursorImage& frame,
-                          bool busy,uint64_t nowMs,uint32_t accent)
-{
-    frame = source;
-    if (busy) AddCursorBusy(frame, nowMs, accent);
-}
 }

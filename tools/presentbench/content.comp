@@ -1,0 +1,49 @@
+#version 450
+// BG3-sized proxy frame: every pixel changes every frame, plus frame-number
+// markers at five rows (left and right blocks). Layout matches marker.c.
+layout(local_size_x = 16, local_size_y = 16) in;
+layout(std430, set = 0, binding = 0) writeonly buffer Dst { uint px[]; };
+layout(push_constant) uniform P {
+    uint width, height, stride, frame;
+    uint dx0, dy0, dx1, dy1;
+    uint cell, work, pad0, pad1;
+} p;
+
+uint marker_word(uint f) {
+    f &= 0xffffffu;
+    uint check = (((f & 0xffu) + ((f >> 8) & 0xffu) + ((f >> 16) & 0xffu)) ^ 0xa5u) & 0xffu;
+    return (f << 8) | check;
+}
+
+uint row_y(uint k) {
+    uint y = k == 4u ? p.height - p.cell : (p.height * k) / 4u;
+    return (y / p.cell) * p.cell;
+}
+
+void main() {
+    uint x = gl_GlobalInvocationID.x, y = gl_GlobalInvocationID.y;
+    if (x >= p.width || y >= p.height) return;
+    uint c = p.cell;
+    // Marker cells.
+    uint lx = c, rx = p.width >= 68u * c ? p.width - 33u * c : 0u;
+    for (uint k = 0u; k < 5u; ++k) {
+        uint ry = row_y(k);
+        if (y >= ry && y < ry + c) {
+            uint bx = 0xffffffffu;
+            if (x >= lx && x < lx + 32u * c) bx = lx;
+            else if (rx != 0u && x >= rx && x < rx + 32u * c) bx = rx;
+            if (bx != 0xffffffffu) {
+                uint bit = (marker_word(p.frame) >> (31u - (x - bx) / c)) & 1u;
+                px[y * p.stride + x] = bit != 0u ? 0xffffffffu : 0xff000000u;
+                return;
+            }
+        }
+    }
+    if (x < p.dx0 || x >= p.dx1 || y < p.dy0 || y >= p.dy1) return;
+    uint f = p.frame;
+    uint r = (x + f * 4u) & 0xffu, g = (y + f * 2u) & 0xffu, b = (x ^ y ^ f) & 0xffu;
+    for (uint i = 0u; i < p.work; ++i) { // optional extra ALU load, result kept in b
+        b = (b * 1664525u + 1013904223u + i) & 0xffu;
+    }
+    px[y * p.stride + x] = 0xff000000u | (r << 16) | (g << 8) | b;
+}

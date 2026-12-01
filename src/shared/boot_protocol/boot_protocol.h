@@ -1,4 +1,5 @@
 #pragma once
+#include "boot_feature_files.h"
 
 #include <stdint.h>
 
@@ -102,6 +103,10 @@ constexpr uint32_t BootTimingGuardEmergency = 1u << 5; // journal required recov
 constexpr uint32_t BootTimingBootStick = 1u << 6; // bootStick (volume identity + file set) follows guardSlot
 constexpr uint32_t BootTimingHeadless  = 1u << 7; // no GOP: framebuffer is a loader-reserved RAM surface nobody scans out
 
+constexpr uint32_t BootTimingFeatureFiles = 1u << 8;
+constexpr uint32_t BootTimingTrialKeep = 1u << 9;
+constexpr uint32_t BootTimingCatalog = 1u << 10; // bootCatalog follows featureFiles
+
 struct BootTiming
 {
     uint64_t loaderEntryTsc;     // first instruction of EfiMain
@@ -130,10 +135,18 @@ struct BootStick
     uint32_t partitionNumber;    // GPT entry number (1-based)
     uint64_t firstLba, sectors;  // partition extent in 512-byte LBAs
     uint8_t  partitionGuid[16];  // GPT unique partition GUID (on-disk byte order)
-    uint32_t set;                // 0 legacy files, 1 root SET.BIN, 2 PREV/SET.BIN
+    uint32_t set;                // BROOK_STICK_* location with optional managed update bit
     uint32_t trial;              // BROOK_STICK_TRIAL_* (stick_set.h)
     uint8_t  kernelSha256[32];   // digest of the kernel file the loader verified
     uint8_t  initrdSha256[32];
+};
+
+struct BootCatalogHandoff
+{
+    uint64_t id, trial;
+    uint64_t kernelBytes, initrdBytes;
+    uint32_t platform, reserved;
+    uint8_t kernelSha256[32], initrdSha256[32];
 };
 
 struct BootProtocol
@@ -181,6 +194,10 @@ struct BootProtocol
     BootGuardSlot guardSlot;
     // Read only when timing.flags has BootTimingBootStick.
     BootStick bootStick;
+    // Present only when timing.flags has BootTimingFeatureFiles.
+    BootFeatureFiles featureFiles;
+    // Read only with BootTimingCatalog. Older fields keep their exact offsets.
+    BootCatalogHandoff bootCatalog;
 };
 
 // Size of the handoff every version-5 loader provides; never read past it
@@ -202,10 +219,18 @@ inline bool BootHasBootStick(const BootProtocol* p)
     return BootHasTiming(p) && (p->timing.flags & BootTimingBootStick);
 }
 
+inline bool BootHasFeatureFiles(const BootProtocol* p)
+{
+    return BootHasBootStick(p) && (p->timing.flags & BootTimingFeatureFiles) &&
+           p->bootStick.volumeValid == 1 &&
+           (p->bootStick.set == 1 ||
+            (p->bootStick.set == 4 && (p->timing.flags & BootTimingCatalog)));
+}
+
 inline bool BootHasGuardSlot(const BootProtocol* p)
 {
     return BootHasTiming(p) && (p->timing.flags & BootTimingGuardSlot) &&
-           p->guardSlot.generation && p->guardSlot.slot < 2 && !p->guardSlot.reserved;
+           p->guardSlot.generation && p->guardSlot.slot < 3 && !p->guardSlot.reserved;
 }
 
 constexpr bool BootEfiRuntimeCodeContains(const MemoryDescriptor* map, uint32_t count, uint64_t address)

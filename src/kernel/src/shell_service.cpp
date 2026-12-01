@@ -1,4 +1,5 @@
 #include "shell_service.h"
+#include "system_notification.h"
 
 #include "chrome_shell_model.h"
 #include "chrome_shell_wire.h"
@@ -73,6 +74,7 @@ TrayInput g_trayInput[32]{};
 uint32_t g_trayHead = 0, g_trayCount = 0;
 bool g_trayPending = false;
 uint16_t g_trayPid = 0;
+uint32_t g_trayMediaPlayers = 0;  // under g_lock; MPRIS players the tray child reported
 uint64_t g_trayIncarnation = 0;
 
 
@@ -258,6 +260,7 @@ void ClearTray()
     g_trayHead = g_trayCount = 0;
     g_trayPid = 0;
     g_trayIncarnation = 0;
+    g_trayMediaPlayers = 0;
 }
 
 template<size_t N> bool TrayString(const char (&text)[N])
@@ -268,7 +271,21 @@ template<size_t N> bool TrayString(const char (&text)[N])
 bool ValidTray(const ChromeTrayState& tray)
 {
     if (tray.itemCount > TrayItemLimit || tray.menuCount > TrayMenuLimit ||
-        tray.notice.actionCount > NoticeActionLimit) return false;
+        tray.notice.actionCount > NoticeActionLimit || SystemNoticeId(tray.notice.id) ||
+        (tray.notice.id && !tray.noticeRevision) ||
+        tray.noticeCount > NoticeStackLimit || tray.historyCount > NoticeHistoryLimit) return false;
+    for (uint32_t i = 0; i < tray.noticeCount; ++i) {
+        const auto& card = tray.notices[i];
+        const auto& notice = card.content;
+        if (!notice.id || SystemNoticeId(notice.id) || !card.revision ||
+            card.severity > SystemNoticeSeverity::Critical || notice.actionCount > NoticeActionLimit ||
+            !TrayString(notice.app) || !TrayString(notice.title) || !TrayString(notice.body)) return false;
+        for (uint32_t j = 0; j < notice.actionCount; ++j) if (!TrayString(notice.actions[j])) return false;
+    }
+    for (uint32_t i = 0; i < tray.historyCount; ++i) {
+        const auto& item = tray.history[i];
+        if (item.state > NoticeHistoryState::Acted || !TrayString(item.app) || !TrayString(item.title)) return false;
+    }
     bool owner = tray.menuCount == 0 && tray.menuOwner == 0;
     for (uint32_t i = 0; i < tray.itemCount; ++i) {
         const auto& item = tray.items[i];
@@ -331,6 +348,14 @@ bool ShellServiceHasSession()
     return __atomic_load_n(&g_registered,__ATOMIC_ACQUIRE);
 }
 
+bool ShellServiceTaskbarReady()
+{
+    if (!ShellServiceHasSession()) return false;
+    Lock lock;
+    return g_pid && g_shell->slots[unsigned(WmShellSurfaceKind::Taskbar)].active &&
+        OwnerAlive(g_pid, g_incarnation);
+}
+
 bool ShellServiceAllowsWindowCapture(const Process& proc)
 {
     if (proc.isThread || proc.euid || proc.userNamespace || !IsShellExecutable(proc)) return false;
@@ -339,6 +364,15 @@ bool ShellServiceAllowsWindowCapture(const Process& proc)
 }
 
 const ChromeTrayState& ShellServiceTrayState() { return g_tray; }
+
+bool ShellServiceQueueMediaKey(uint8_t code)
+{
+    Lock lock;
+    if (!g_trayPid || !g_trayMediaPlayers || g_trayCount == 32) return false;
+    g_trayInput[(g_trayHead + g_trayCount) % 32] = {TrayInputKind::MediaKey, 0, int32_t(code), 0, 0};
+    ++g_trayCount;
+    return true;
+}
 
 void ShellServiceQueueTrayInput(const TrayInput& input)
 {
@@ -404,6 +438,9 @@ static uint64_t CaptureModel(const WmShellSurface& surface, uint32_t width, uint
     // change. Reject lists built with a different palette.
     const auto* palette = reinterpret_cast<const unsigned char*>(&config.palette);
     for (size_t i = 0; i < sizeof(config.palette); ++i) style = (style ^ palette[i]) * 0x100000001b3ull;
+    // Never pair new hit targets with a previously submitted toast.
+    if (surface.kind == WmShellSurfaceKind::Notification || surface.kind == WmShellSurfaceKind::NotificationHistory)
+        style = (style ^ WmNotificationKey()) * 0x100000001b3ull;
     const Geometry geometry{surface, width, height, style};
     const bool changedGeometry = !slot.requested || !SameGeometry(slot.requestedGeometry, geometry);
     const auto input = InputLatestSequence();
@@ -451,7 +488,7 @@ struct DetachedShell {
         list(storage.cmds, sizeof(storage.cmds) / sizeof(*storage.cmds), storage.text, sizeof(storage.text)),
         geometry{}, key(0), styleKey(0), built(false) {}
 };
-// Allocated when an extra output first shows a taskbar.
+// Allocated when an output first needs a kernel-built taskbar.
 DetachedShell* g_detached[ShellServiceDetachedLimit] = {};
 
 uint64_t ShellStyleKey(const ChromeShellConfig& config)
@@ -468,8 +505,13 @@ uint64_t ShellStyleKey(const ChromeShellConfig& config)
 uint64_t ShellServiceCaptureDetached(uint32_t slot, const WmShellSurface& surface, uint32_t width, uint32_t height,
                                      uint64_t now, int32_t mx, int32_t my)
 {
-    // The model scratch belongs to the registered service's storage.
-    if (slot >= ShellServiceDetachedLimit || !__atomic_load_n(&g_registered, __ATOMIC_ACQUIRE) || !g_shell) return 0;
+    if (slot >= ShellServiceDetachedLimit) return 0;
+    // The compositor can build a taskbar before the shell has registered.
+    // Share its compositor-thread scratch once the storage has been constructed.
+    {
+        Lock lock;
+        if (!g_shell) g_shell = new (g_storage) ShellStorage{};
+    }
     DetachedShell*& d = g_detached[slot];
     if (!d) {
         void* storage = kmalloc(sizeof(DetachedShell));
@@ -582,8 +624,60 @@ int64_t ShellServiceSyscallInvoke(uint64_t op, uint64_t exchange, uint64_t paylo
 {
     auto* proc = ProcessCurrent();
     if (!proc || proc->isThread) return -1;
+    if (op == BROOK_SHELL_NOTICE_EVENT) {
+        if (!SystemNotificationsEnabled()) return -95;
+        if (payload || bytes || reserved1 || reserved2) return -22;
+        if (proc->userNamespace) return -1;
+        if (exchange == BROOK_NOTICE_GLASS_FALLBACK) {
+            const bool bootSupervisor = proc->lifecycleRole == ProcessLifecycleRole::Service &&
+                (!strcmp(proc->exePath, "/boot/VKSUP.ELF") || !strcmp(proc->exePath, "/BOOT/VKSUP.ELF"));
+            if (!bootSupervisor) return -1;
+            SystemNoticePublish({0x474c5353u,SystemNoticeSeverity::Warning,
+                {0,0,"Brook","Software composition active","Glass could not start on this configuration",{}},
+                nullptr,9000});
+            return 0;
+        }
+        if (exchange != BROOK_NOTICE_PROFILE_APPLIED && exchange != BROOK_NOTICE_PROFILE_ROLLED_BACK)
+            return -22;
+        if (proc->euid) return -1;
+        SystemNotice notice{0x50524f46u,SystemNoticeSeverity::Info,
+            {0,0,"Brook","Software profile updated","The desktop is using the new profile",{}},nullptr,7000};
+        if (exchange == BROOK_NOTICE_PROFILE_ROLLED_BACK) {
+            strcpy(notice.content.title,"Software profile rolled back");
+            strcpy(notice.content.body,"The previous profile is active");
+        }
+        SystemNoticePublish(notice);
+        return 0;
+    }
+    if (op == uint64_t(ShellServiceOp::SystemNoticePost) ||
+        op == uint64_t(ShellServiceOp::SystemNoticeQuery)) {
+        if (proc->euid || proc->userNamespace) return -1;
+        if (!SystemNotificationsEnabled()) return -95;
+        if (!payload || reserved1 || reserved2) return -22;
+        KernelOperationGuard guard(proc);
+        if (op == uint64_t(ShellServiceOp::SystemNoticeQuery)) {
+            if (!exchange || (exchange >> 32) || bytes != sizeof(ShellSystemNoticeResult)) return -22;
+            ShellSystemNoticeResult state{};
+            if (!SystemNoticeResult(uint32_t(exchange), state.result)) return -2;
+            return CopyToUser(payload, &state, sizeof(state)) ? 0 : -14;
+        }
+        if (exchange || bytes != sizeof(ShellSystemNotice)) return -22;
+        ShellSystemNotice request{};
+        if (!CopyFromUser(&request, payload, sizeof(request))) return -14;
+        const auto& view = request.notice;
+        if (!request.key || SystemNoticeId(request.key) || view.id ||
+            request.severity > unsigned(SystemNoticeSeverity::Critical) ||
+            view.actionCount > NoticeActionLimit || !view.title[0] ||
+            !TrayString(view.app) || !TrayString(view.title) || !TrayString(view.body)) return -22;
+        for (uint32_t i = 0; i < view.actionCount; ++i)
+            if (!view.actions[i][0] || !TrayString(view.actions[i])) return -22;
+        const auto id = SystemNoticePublish({request.key | 0x80000000u,
+                                             SystemNoticeSeverity(request.severity), view, nullptr});
+        return id ? int64_t(id) : -28;
+    }
     const bool tray = op == uint64_t(ShellServiceOp::TrayPublish) ||
-                      op == uint64_t(ShellServiceOp::TrayNextInput);
+                      op == uint64_t(ShellServiceOp::TrayNextInput) ||
+                      op == uint64_t(ShellServiceOp::TrayMediaPlayers);
     if (tray ? proc->euid != DesktopUid : proc->euid != 0) return -1;
     if (!IsShellExecutable(*proc)) {
         if (op == uint64_t(ShellServiceOp::Register))
@@ -591,6 +685,14 @@ int64_t ShellServiceSyscallInvoke(uint64_t op, uint64_t exchange, uint64_t paylo
         return -1;
     }
     if (reserved1 || reserved2) return -22;
+    if (op == uint64_t(ShellServiceOp::TrayMediaPlayers)) {
+        if (exchange || payload || bytes > 64) return -22;
+        Lock lock;
+        if (!TrayChild(*proc)) return -1;
+        ClaimTray(*proc);
+        g_trayMediaPlayers = uint32_t(bytes);
+        return 0;
+    }
     if (tray) {
         if (exchange || !payload) return -22;
         {
@@ -617,6 +719,10 @@ int64_t ShellServiceSyscallInvoke(uint64_t op, uint64_t exchange, uint64_t paylo
         return Present(*proc, exchange, payload);
     case ShellServiceOp::TrayPublish:
     case ShellServiceOp::TrayNextInput:
+    case ShellServiceOp::TrayMediaPlayers:
+    case ShellServiceOp::SystemNoticePost:
+    case ShellServiceOp::NoticeEvent:
+    case ShellServiceOp::SystemNoticeQuery:
         return -22;
     }
     return -22;

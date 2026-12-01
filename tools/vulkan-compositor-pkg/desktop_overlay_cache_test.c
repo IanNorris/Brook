@@ -49,6 +49,15 @@ int main(void){
     CHECK(covers(&d,11,11) && covers(&d,45,25) && !covers(&d,50,75) && !covers(&d,30,5));
     /* An image change in place (busy animation, hover cursor) damages it. */
     p1=p0;p1.cursor.serial=2;d=(struct DesktopDamageSet){0};desktop_overlay_damage(&p0,&p1,&d);CHECK(covers(&d,11,11) && d.count==1);
+    /* Two preference changes with a stationary pointer draw the new sprite
+     * and erase the previous bounds, including the large sprite's old fringe. */
+    p1.cursor=(struct DesktopOverlayCursorState){1,48,48,6,6,3,128};
+    d=(struct DesktopDamageSet){0};desktop_overlay_damage(&p0,&p1,&d);
+    CHECK(covers(&d,52,52) && !covers(&d,54,54));
+    struct DesktopOverlayFrameState smaller=p1;
+    smaller.cursor=(struct DesktopOverlayCursorState){1,24,24,9,9,4,128};
+    d=(struct DesktopDamageSet){0};desktop_overlay_damage(&p1,&smaller,&d);
+    CHECK(covers(&d,52,52) && covers(&d,10,10) && !covers(&d,54,54));
     /* Hiding the pointer damages where it was; two hidden states are equal. */
     p1=p0;p1.cursor.visible=0;d=(struct DesktopDamageSet){0};desktop_overlay_damage(&p0,&p1,&d);CHECK(covers(&d,11,11));
     struct DesktopOverlayFrameState h0=a,h1=a;h0.cursor.visible=h1.cursor.visible=0;h1.cursor.x=99;

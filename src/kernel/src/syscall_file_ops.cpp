@@ -23,6 +23,18 @@ int64_t sys_sync(uint64_t, uint64_t, uint64_t,
     return VfsSync(nullptr);
 }
 
+int64_t sys_syncfs(uint64_t fd, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t)
+{
+    auto* proc = ProcessCurrent();
+    if (!proc) return -EBADF;
+    FdRef ref(proc, static_cast<int>(fd));
+    const auto* entry = ref.get();
+    if (!entry || entry->type == FdType::None || entry->type == FdType::Path) return -EBADF;
+    if (entry->type == FdType::Vnode)
+        return VfsSyncFs(static_cast<Vnode*>(entry->handle));
+    return 0; // Anonymous descriptors have no persistent filesystem to flush.
+}
+
 int64_t sys_fsync(uint64_t fd, uint64_t, uint64_t,
                   uint64_t, uint64_t, uint64_t)
 {
@@ -111,18 +123,6 @@ int64_t sys_truncate(uint64_t pathAddr, uint64_t length, uint64_t,
     result = VfsTruncate(vn, length);
     VfsClose(vn);
     return result;
-}
-
-// ---------------------------------------------------------------------------
-// sys_flock (73) — advisory file locking (stub: always succeeds)
-// ---------------------------------------------------------------------------
-
-int64_t sys_flock(uint64_t fd, uint64_t operation, uint64_t,
-                   uint64_t, uint64_t, uint64_t)
-{
-    (void)fd; (void)operation;
-    // Advisory locking — with a single-user OS, always succeed
-    return 0;
 }
 
 // ---------------------------------------------------------------------------

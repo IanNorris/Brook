@@ -13,6 +13,7 @@
 #include "fs.h"
 #include "update_slots.h"
 #include "stick_sets.h"
+#include "boot_catalog_load.h"
 #include "paging.h"
 #include "boot_protocol/boot_protocol.h"
 #if defined(BROOK_EFI_BOOT_INVENTORY)
@@ -111,6 +112,7 @@ extern "C" EFI_STATUS EFIAPI EfiMain(EFI_HANDLE imageHandle, EFI_SYSTEM_TABLE* s
     uint8_t* initrdData = nullptr;
     UINTN initrdFileSize = 0;
     bool recoveryRequested = false;
+    bool featureSafe = false;
 #if defined(BROOK_RECOVERY_GUARD_REQUIRED)
     // This build variant always checks before considering any normal A/B or
     // legacy payload, regardless of BROOK.CFG. A failed check can only enter
@@ -126,7 +128,9 @@ extern "C" EFI_STATUS EFIAPI EfiMain(EFI_HANDLE imageHandle, EFI_SYSTEM_TABLE* s
         const uint32_t waitMs = g_bootConfig.recoveryMenuMs;
         timing.waitConfiguredMs = waitMs;
         ConsoleSetQuiet(false);
-        ConsolePrint(u"Press F5 for Brook recovery; normal boot continues in ");
+        ConsolePrint(g_bootConfig.stickSets
+            ? u"Press F5 for recovery or F8 for feature safe mode; boot continues in "
+            : u"Press F5 for Brook recovery; normal boot continues in ");
         PrintSeconds(waitMs);
         ConsolePrintLine(u" s.");
         ConsoleSetQuiet(!g_bootConfig.debugText);
@@ -142,6 +146,9 @@ extern "C" EFI_STATUS EFIAPI EfiMain(EFI_HANDLE imageHandle, EFI_SYSTEM_TABLE* s
             if (!EFI_ERROR(status) && key.ScanCode==SCAN_F5) {
                 recoveryRequested=true;timing.flags|=brook::BootTimingWaitKey;break;
             }
+            if (!EFI_ERROR(status) && g_bootConfig.stickSets && key.ScanCode==SCAN_F8) {
+                featureSafe=true;break;
+            }
             systemTable->BootServices->Stall(10000);
         }
         timing.waitEndTsc = ReadTsc();
@@ -150,7 +157,14 @@ extern "C" EFI_STATUS EFIAPI EfiMain(EFI_HANDLE imageHandle, EFI_SYSTEM_TABLE* s
     bool updatePair = false;
     bool slotHealthRecovery = false;
     brook::BootGuardSlot selectedSlot{};
+    brook::BootCatalogHandoff selectedCatalog{};
     if (!recoveryRequested && g_bootConfig.updateSlots) {
+        const auto result = LoadBootCatalog(imageHandle, systemTable->BootServices, BootCatalogDell,
+            kernelData, kernelFileSize, initrdData, initrdFileSize, selectedCatalog);
+        updatePair = result == BootCatalogResult::Loaded;
+        recoveryRequested = result == BootCatalogResult::Blocked;
+    }
+    if (!recoveryRequested && !updatePair && g_bootConfig.updateSlots) {
         const char* identity = nullptr;
 #if defined(BROOK_RECOVERY_GUARD_REQUIRED)
         identity = BROOK_GUARD_IDENTITY;
@@ -174,10 +188,29 @@ extern "C" EFI_STATUS EFIAPI EfiMain(EFI_HANDLE imageHandle, EFI_SYSTEM_TABLE* s
         }
     }
     brook::BootStick bootStick{};
-    bool stickSet = false;
+    bool stickSet = false, catalogActive = false;
     if (!recoveryRequested && !updatePair && g_bootConfig.stickSets) {
-        stickSet = updatePair = LoadStickSet(imageHandle, systemTable->BootServices,
-            kernelData, kernelFileSize, initrdData, initrdFileSize, bootStick);
+        const auto result = LoadBootCatalog(imageHandle, systemTable->BootServices, BootCatalogRtx,
+            kernelData, kernelFileSize, initrdData, initrdFileSize, selectedCatalog, &catalogActive);
+        if (result == BootCatalogResult::Loaded) {
+            FillStickVolume(imageHandle, systemTable->BootServices, bootStick);
+            // Old kernels can mount the system volume but cannot write legacy slots.
+            bootStick.set = 4;
+            bootStick.trial = selectedCatalog.trial ? 1 : 0;
+            for (unsigned i = 0; i < 32; ++i) {
+                bootStick.kernelSha256[i] = selectedCatalog.kernelSha256[i];
+                bootStick.initrdSha256[i] = selectedCatalog.initrdSha256[i];
+            }
+            stickSet = updatePair = true;
+        } else if (result == BootCatalogResult::Absent) {
+            bool managedStick = false;
+            stickSet = updatePair = LoadStickSet(imageHandle, systemTable->BootServices,
+                kernelData, kernelFileSize, initrdData, initrdFileSize, bootStick, managedStick);
+            if (!stickSet && managedStick)
+                Halt(EFI_SECURITY_VIOLATION, u"No verified set in the boot stick slot journal");
+        } else {
+            Halt(EFI_SECURITY_VIOLATION, u"No verified pair in the boot catalog");
+        }
         ConsoleSetQuiet(!g_bootConfig.debugText);
     }
     if (recoveryRequested) {
@@ -261,6 +294,18 @@ extern "C" EFI_STATUS EFIAPI EfiMain(EFI_HANDLE imageHandle, EFI_SYSTEM_TABLE* s
         ConsolePrintLine(u"No initrd found (optional)");
     }
 
+    // Kept in loader data so optional blobs do not enlarge the firmware stack.
+    static brook::BootProtocol bootProtocol{};
+    if (stickSet && !recoveryRequested) {
+        if (!(timing.flags & brook::BootTimingWaitRan) && systemTable->ConIn) {
+            EFI_INPUT_KEY key{};
+            const auto keyStatus=systemTable->ConIn->ReadKeyStroke(systemTable->ConIn,&key);
+            featureSafe=!EFI_ERROR(keyStatus) && key.ScanCode==SCAN_F8;
+        }
+        if (ReadStickFeatures(imageHandle,systemTable->BootServices,bootStick,featureSafe,bootProtocol.featureFiles,catalogActive))
+            timing.flags |= brook::BootTimingFeatureFiles;
+    }
+
     BreadcrumbKernel();   // last loader write; boot services end below
     // --- Allocate page table memory (must be before ExitBootServices) ---
     // Pass kernelPhysPages so AllocatePageTables can size the kernel PT pool.
@@ -305,9 +350,7 @@ extern "C" EFI_STATUS EFIAPI EfiMain(EFI_HANDLE imageHandle, EFI_SYSTEM_TABLE* s
     LoadCR3(pageTableAlloc);
 
     // --- Build boot protocol ---
-    // This struct is on the stack (in identity-mapped low memory), accessible
-    // from both the current low address and after the kernel takes over.
-    brook::BootProtocol bootProtocol{};
+    // Loader data is identity mapped across the kernel jump.
     bootProtocol.magic          = brook::BootProtocolMagic;
     bootProtocol.version        = brook::BootProtocolVersion;
     bootProtocol.framebuffer    = framebuffer;
@@ -335,8 +378,12 @@ extern "C" EFI_STATUS EFIAPI EfiMain(EFI_HANDLE imageHandle, EFI_SYSTEM_TABLE* s
     if (g_bootConfig.stickSets) {
         // Volume identity is reported even for a legacy-file boot.
         (void)stickSet;
-        timing.flags |= brook::BootTimingBootStick;
+        timing.flags |= brook::BootTimingBootStick | brook::BootTimingTrialKeep;
         bootProtocol.bootStick = bootStick;
+    }
+    if (selectedCatalog.id) {
+        timing.flags |= brook::BootTimingCatalog;
+        bootProtocol.bootCatalog = selectedCatalog;
     }
     timing.kernelJumpTsc = ReadTsc();
     bootProtocol.timing = timing;

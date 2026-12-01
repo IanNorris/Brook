@@ -32,6 +32,25 @@ static bool progress(AudioDeviceProgress* p){++progressCalls;return bridge.progr
 int main(){
     AudioMixerInit();const AudioDriver driver{"dell_hda_test",play,stop,playing,pending,service,submit,progress,restart};assert(AudioRegister(&driver));
     assert(AudioSetOutputControl(BROOK_AUDIO_MUTED|20) && !AudioUserUnmuteRequested());
+    const auto userSerial = AudioUserOutputControlSerial();
+    const auto hardwareSerial = AudioHardwareOutputControlSerial();
+    const auto initialControl = AudioOutputControlState();
+    assert(AudioTrySetHardwareOutputControl(BROOK_AUDIO_MUTED | 80,initialControl));
+    assert(AudioOutputControl() == (BROOK_AUDIO_MUTED | 80) && !AudioUserUnmuteRequested());
+    assert(AudioUserOutputControlSerial() == userSerial + 1);
+    assert(AudioHardwareOutputControlSerial() == hardwareSerial + 1);
+    assert(!AudioTrySetHardwareOutputControl(BROOK_AUDIO_MUTED | 30,initialControl)); // stale USB read
+    assert(AudioOutputControl() == (BROOK_AUDIO_MUTED | 80));
+    assert(AudioTrySetHardwareOutputControl(BROOK_AUDIO_MUTED | 80,AudioOutputControlState()));
+    assert(!AudioTrySetHardwareOutputControl(101,AudioOutputControlState()));
+    assert(AudioHardwareOutputControlSerial() == hardwareSerial + 1);
+    assert(AudioTrySetHardwareOutputControl(80,AudioOutputControlState()));
+    assert(AudioOutputControl() == 80 && !AudioUserUnmuteRequested());
+    assert(AudioSetUserOutputControl(80,true) && AudioUserUnmuteRequested());
+    assert(AudioTrySetHardwareOutputControl(BROOK_AUDIO_MUTED | 80,AudioOutputControlState()));
+    assert(AudioOutputControl() == (BROOK_AUDIO_MUTED | 80) && AudioUserUnmuteRequested());
+    assert(AudioTrySetHardwareOutputControl(80,AudioOutputControlState()));
+    assert(AudioOutputControl() == 80 && AudioUserUnmuteRequested());
     assert(AudioSetOutputControl(20) && !AudioUserUnmuteRequested()); // boot/settings do not authorize output
     assert(AudioSetUserOutputControl(BROOK_AUDIO_MUTED|20) && !AudioUserUnmuteRequested());
     assert(!AudioSetUserOutputControl(101) && !AudioUserUnmuteRequested());

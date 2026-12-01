@@ -1,3 +1,5 @@
+#include "session_lock.h"
+#include "syscall_drm.h"
 #include "hw_inventory.h"
 #include "debug_hardware.h"
 #if defined(BROOK_NV_DISPLAY)
@@ -7,9 +9,12 @@
 #endif
 #endif
 #include "boot_status.h"
+#include "system_notification.h"
 #include "boot_stick.h"
+#include "boot_features.h"
 #include "live_store.h"
 #include "core_autodump.h"
+#include "fault_signal_log.h"
 #include "lastlog.h"
 #include "desktop_identity.h"
 namespace brook { void LifecycleChannelConfigure(); void LifecycleChannelStart(); }
@@ -81,6 +86,7 @@ namespace brook { void LifecycleChannelConfigure(); void LifecycleChannelStart()
 #include "ext4_vfs.h"
 #include "procfs_vfs.h"
 #include "devtmpfs.h"
+#include "device_discovery.h"
 #include "net.h"
 #include "compositor.h"
 #include "serial_writer.h"
@@ -134,10 +140,19 @@ static void ConfigureResolverFile()
         if(shift)text[length++]='.';
     }
     append("\noptions single-request no-aaaa\n");
+    // glibc caches the parsed file and reloads only when its inode, size,
+    // mtime or ctime differ (resolv_conf.c file_change_detection). The FAT
+    // initrd reports no timestamps, so a rewrite with the same length (for
+    // example 10.0.2.3 -> 10.0.3.3) would leave every resolver, Chromium's
+    // DnsConfigService included, on the stale server despite the inotify
+    // event. Change the size on every rewrite with one extra newline.
+    static uint32_t lastLength=0;
+    if(length==lastLength)text[length++]='\n';
     auto* file=brook::VfsOpen("/etc/resolv.conf",brook::VFS_O_WRITE|brook::VFS_O_TRUNC);
     uint64_t offset=0;
     const int written=file?brook::VfsWrite(file,text,length,&offset):-2;
     if(file)brook::VfsClose(file);
+    if(written==static_cast<int>(length))lastLength=length;
     if(written!=static_cast<int>(length))
         brook::SerialPrintf("net: resolver file update failed (%d); rebuild initrd if missing\n",written);
     else brook::SerialPrintf("net: retained resolver configuration ready (%u bytes)\n",length);
@@ -465,6 +480,7 @@ __attribute__((noreturn)) static void KernelMainBody(brook::BootProtocol* bootPr
                     static_cast<unsigned long>(brook::BootProtocolMagic));
     }
     brook::BootTimingCaptureHandoff(bootProtocol);
+    brook::BootFeaturesCapture(bootProtocol);
 
     GdtInit();
     CpuInitFpu();
@@ -479,11 +495,11 @@ __attribute__((noreturn)) static void KernelMainBody(brook::BootProtocol* bootPr
         KernelPanic("CPU execute-disable support is required before creating kernel page mappings");
 
     brook::PmmInit(bootProtocol);
+    if (!brook::VmmInit(bootProtocol)) KernelPanic("Cannot construct or validate the kernel direct map");
     brook::KPrintf("PMM ready: %u free pages (%u MB)\n",
                    static_cast<uint32_t>(brook::PmmGetFreePageCount()),
                    static_cast<uint32_t>((brook::PmmGetFreePageCount() * 4096) / (1024*1024)));
 
-    brook::VmmInit();
     brook::VmmInitFramebufferMemory(bootProtocol);
     const auto efiRuntime=brook::InspectEfiRuntime(bootProtocol);
     brook::SerialPrintf("efi-runtime: handoff=%s ranges=%u pages=%lu (not yet enabled)\n",
@@ -657,17 +673,6 @@ __attribute__((noreturn)) static void KernelMainBody(brook::BootProtocol* bootPr
     brook::KPuts("\nKernel running.\n");
     brook::BootLogoProgress(20, "ACPI");
 
-    // ---- SMP: boot Application Processors ----
-    if (acpiOk)
-    {
-        uint32_t cpuCount = brook::SmpInit();
-        brook::KPrintf("SMP          %u CPU(s) online\n", cpuCount);
-        // APs now wait in their bootstrap loop and can answer the TSC
-        // rendezvous. Decide the elapsed clock before any user process.
-        brook::TscClockSelect();
-    }
-    brook::BootLogoProgress(30, "SMP");
-
     // ---- Device / VFS layer ----
     brook::BootLogoProgress(35, "Filesystem");
     brook::VfsInit();
@@ -771,6 +776,22 @@ __attribute__((noreturn)) static void KernelMainBody(brook::BootProtocol* bootPr
 #endif
     if(const int keyPolicy=brook::FatFsProtectBootKey())
         KernelPanic("initrd: hardware update key policy failed (%d)",keyPolicy);
+    brook::BootFeaturesInspect();
+
+#if defined(BROOK_NV_GSP) && defined(BROOK_NV_DISPLAY)
+    brook::NvGspPrepareStaticBar1(bootProtocol);
+#endif
+
+    // ---- SMP: boot Application Processors ----
+    if (acpiOk)
+    {
+        uint32_t cpuCount = brook::SmpInit();
+        brook::KPrintf("SMP          %u CPU(s) online\n", cpuCount);
+        // APs now wait in their bootstrap loop and can answer the TSC
+        // rendezvous. Decide the elapsed clock before any user process.
+        brook::TscClockSelect();
+    }
+    brook::BootLogoProgress(40, "SMP");
 
     // Child attachments require the root identity to exist first.
     brook::VfsMount("/proc", "procfs", 0);
@@ -802,6 +823,7 @@ __attribute__((noreturn)) static void KernelMainBody(brook::BootProtocol* bootPr
     brook::SerialPrintf("VFS: /dev device tmpfs result=%d\n",devMount);
     const int nullAnchor=brook::VfsCanonicalDeviceAnchorInitialize();
     brook::SerialPrintf("VFS: canonical device parent anchor result=%d\n",nullAnchor);
+    brook::DeviceDiscoveryMountBoot();
     const int drmAnchor=brook::VfsCanonicalDrmAnchorInitialize();
     if(drmAnchor)KernelPanic("canonical DRM sysfs anchor failed (rebuild initrd): %d",drmAnchor);
     const uint64_t desktopShmBytes=unboundedTmpfs ? tmpfsBudget : brook::TmpfsDesktopBudget(tmpfsBudget,widerShm);
@@ -838,28 +860,47 @@ __attribute__((noreturn)) static void KernelMainBody(brook::BootProtocol* bootPr
     // xkbcomp. Symlinks resolve lazily, so /nix may mount later. Non-fatal:
     // the exec-path busybox aliases still cover a missing entry.
     brook::CompatPathsProvisionBoot();
+    brook::RtcConfigureBootTimezone();
 
-    // Optional read-only-media desktop: keep runtime sockets and user settings
-    // on bounded tmpfs instances. No persistent disk is replaced by default.
-    brook::VnodeStat volatileDesktop{};
-    if (brook::VfsStatPath("/etc/volatile-desktop", &volatileDesktop) == 0) {
-        const char* paths[] = {"/tmp", "/data"};
+    // Provision the desktop session and its legacy socket alias before any
+    // services start. The root-owned parents prevent other users replacing
+    // the runtime directory or alias.
+    {
+        constexpr char sessionPath[] = "/run/user";
+        constexpr char tmpPath[] = "/tmp";
+        constexpr char dataPath[] = "/data";
+        static_assert(brook::DesktopUid == 1000);
+        const char* paths[] = {sessionPath, tmpPath, dataPath};
         for (const char* path : paths) {
-            const uint16_t mode = path == paths[0] ? 01777 : 0755;
+            brook::VnodeStat st{};
+            if (path == dataPath && brook::VfsStatPath("/etc/volatile-desktop", &st) != 0) continue;
+            const uint16_t mode = path == tmpPath ? 01777 : 0755;
             brook::VfsPath root{}, target{};
             int error = brook::VfsPathRoot(&root);
             brook::VnodeStat stat{};
-            if (!error) {
-                error = brook::VfsStatAt(root, root, path, &stat);
-                if (error == -2) error = brook::VfsMkdirAt(root, root, path, mode, 0);
-                if (!error) error = brook::VfsPathResolve(root, root, path, &target);
+            if (!error && path == sessionPath) {
+                error = brook::VfsStatAt(root, root, "/run", &stat, false);
+                if (error == -2) error = brook::VfsMkdirAt(root, root, "/run", 0755, 0);
             }
             if (!error) {
-                const uint64_t quota = desktopShmBytes / 2 & ~uint64_t{4095};
+                error = brook::VfsStatAt(root, root, path, &stat, false);
+                if (error == -2) error = brook::VfsMkdirAt(root, root, path, mode, 0);
+                if (!error) error = brook::VfsPathResolve(root, root, path, &target, false);
+            }
+            if (!error) {
+                const uint64_t quota = path == sessionPath ? brook::TmpfsDefaultBytes :
+                    desktopShmBytes / 2 & ~uint64_t{4095};
                 auto* instance = brook::TmpfsCreate(0, 0, nullptr, 6, &error, mode, quota);
                 if (instance) {
-                    error = brook::VfsMountNamespaceMountFresh(brook::VfsMountNamespaceInitial(), target,
-                        "tmpfs", brook::TmpfsOperations(), instance, 0, 6);
+                    if (path == sessionPath)
+                        error = brook::TmpfsSeedEntry(instance, "1000", 0040700, 0, nullptr,
+                                                     brook::DesktopUid, brook::DesktopGid);
+                    if (path == tmpPath)
+                        error = brook::TmpfsSeedEntry(instance, "wayland-0", 0120777, 0,
+                                                     "/run/user/1000/wayland-0");
+                    if (!error)
+                        error = brook::VfsMountNamespaceMountFresh(brook::VfsMountNamespaceInitial(), target,
+                            "tmpfs", brook::TmpfsOperations(), instance, 0, 6);
                     if (error) brook::TmpfsDestroy(instance);
                 }
             }
@@ -887,6 +928,7 @@ __attribute__((noreturn)) static void KernelMainBody(brook::BootProtocol* bootPr
     // If found, the drive is mounted at that path automatically.
     // Drives without BROOK.MNT are registered but not auto-mounted.
     brook::PciScanPrint();
+    brook::DrmDiscoveryInitialize();
     // Opt-in read-only inventory before observers or modules touch devices.
     brook::HwInventoryCapture(bootProtocol);
     brook::DellGpuVtdObserveConfigure();
@@ -1005,6 +1047,7 @@ __attribute__((noreturn)) static void KernelMainBody(brook::BootProtocol* bootPr
     brook::KsymDump();
     brook::NetConfigureBoot();
     brook::BootStatusConfigure();
+    brook::SystemNotificationsConfigure();
     brook::BootStickConfigure();
     brook::UsbSystemConfigure();
     const bool usbSystemRequested=brook::UsbSystemRequested();
@@ -1147,6 +1190,7 @@ __attribute__((noreturn)) static void KernelMainBody(brook::BootProtocol* bootPr
     // Provision with boot-time kernel authority after every storage mount is
     // available, before scheduler kernel threads acquire ordinary credentials.
     PrepareDesktopHome();
+    brook::SessionLockConfigure();
 
     // ---- IO Benchmark (uncomment to run before compositor starts) ----
     // RunIOBenchmarkSuite();
@@ -1192,6 +1236,7 @@ __attribute__((noreturn)) static void KernelMainBody(brook::BootProtocol* bootPr
     ConfigureResolverFile();
     if(!KernelWorkerStart("resolver",ResolverRefreshWorker,nullptr))
         brook::SerialPuts("net: resolver refresh worker unavailable\n");
+    brook::NetlinkRouteMonitorStart();
 
     // ---- Syscall table ----
     brook::BootLogoProgress(80, "Syscalls");
@@ -1212,6 +1257,7 @@ __attribute__((noreturn)) static void KernelMainBody(brook::BootProtocol* bootPr
         brook::BootLogoProgress(90, "Scheduler");
         uint64_t stepStart = brook::ApicTickCount();
         brook::SchedulerInit();
+        brook::DeviceDiscoveryStart();
         BootStepTime("SchedulerInit", stepStart);
         brook::CompositorInit();
         BootStepTime("CompositorInit", stepStart);
@@ -1228,12 +1274,14 @@ __attribute__((noreturn)) static void KernelMainBody(brook::BootProtocol* bootPr
 #endif
         // Module workers (xHCI hotplug) and the opt-in status/DHCP thread.
         brook::BootStatusStartThreads();
+        brook::BootFeaturesStartKeepWorker();
 
         // BRO-179: start the PMM quarantine drain thread (scheduler is up).
         // It returns freed frames to the allocator only after an all-CPU TLB
         // barrier, closing the freed-while-mapped cross-domain reuse window.
         brook::PmmStartDrainThread();
         brook::ProcessStartCleanupWorker();
+        brook::StartFaultSignalLog();
 #if !defined(BROOK_SSD_GUARD_CHECK) || defined(BROOK_SSD_GUARDED_DESKTOP)
         brook::CoreAutoStart();
 #endif

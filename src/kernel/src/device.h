@@ -146,6 +146,12 @@ struct BlockWriteLease;
 bool DeviceInstallBootWriteLeases(const BlockWriteLease* leases,uint32_t count);
 int DeviceWriteLeased(Device* parent,Device* owner,uint64_t offset,const void* data,uint64_t len);
 int DeviceUsbUnmapLeased(Device* parent,Device* owner,UsbUnmapBatch& batch);
+// Kernel-only temporary reservation. The caller pins the disk, validates an
+// exact partition span, and keeps the driver write window closed before
+// acquiring and after releasing. If close fails, seal the range until reboot.
+// Other partitions remain writable.
+bool DeviceReservePrivateBootWrite(Device* parent, DeviceWriteWindow range, bool finalSync = false);
+bool DeviceReleasePrivateBootWrite(Device* parent, bool driverWindowClosed);
 // Final-sync worker only; failed closure has no side effects. No sleeping I/O
 // or driver callback is executed under the admission lock.
 bool DeviceCloseWrites();

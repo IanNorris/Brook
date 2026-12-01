@@ -130,6 +130,7 @@ static volatile uint32_t g_maxY     = 1080;
 // Zero-initialised (.bss). Guarded by g_pointerPositionLock.
 static brook::OutputRect g_pointerOutputs[brook::OutputMax];
 static uint32_t g_pointerOutputCount;
+static bool g_pointerPlaced;
 static void ClampPointerToOutputsLocked()
 {
     if (!brook::OutputMultiSupported) return; // one rect: the extent clamp is the clamp
@@ -224,7 +225,7 @@ static void EmitPointer(int32_t dx, int32_t dyDown, int8_t wheelY, int8_t wheelX
         InputDevicePush(&g_mouseInputDev, ev);
     }
     uint8_t changed = g_buttons ^ g_prevButtons;
-    for (uint8_t bit = 0; bit < 5; bit++)
+    for (uint8_t bit = 0; bit < MOUSE_BTN_COUNT; bit++)
     {
         if (changed & (1 << bit))
         {
@@ -458,17 +459,19 @@ extern "C" void MouseIrqHandlerInner(void)
         }
         else if (g_mouseId == 4)
         {
-            // IntelliMouse Explorer: low nibble is signed 4-bit Z (vertical),
-            // bits 6/7 carry buttons 4/5.  Some firmwares repurpose bits 4/5
-            // for horizontal scroll; handle it when present.
-            int8_t zlo = static_cast<int8_t>(z & 0x0F);
-            if (zlo & 0x08) zlo |= static_cast<int8_t>(0xF0); // sign-extend
-            // Flip: PS/2 convention is +ve = down, we want up positive.
-            wheelY = static_cast<int8_t>(-zlo);
-            extraButtons = (z >> 6) & 0x03;
-            // Horizontal scroll: some mice set bit 5 for right, bit 4 for left.
-            if (z & 0x20) wheelX = 1;
-            if (z & 0x10) wheelX = -1;
+            const uint8_t axis = z & 0xc0;
+            if (axis == 0x40 || axis == 0x80) {
+                // Explorer 4.0 scroll-only packets have a signed six-bit
+                // delta and do not carry the two extra button states.
+                const int8_t ticks = (z & 0x3f) - (z & 0x20 ? 64 : 0);
+                if (axis == 0x40) wheelX = -ticks;
+                else wheelY = -ticks;
+                extraButtons = (g_buttons >> 3) & 0x03;
+            } else {
+                const int8_t ticks = (z & 0x0f) - (z & 0x08 ? 16 : 0);
+                wheelY = -ticks;
+                extraButtons = (z >> 4) & 0x03;
+            }
         }
     }
 
@@ -520,7 +523,7 @@ extern "C" void MouseIrqHandlerInner(void)
                          changed, g_packetLen, g_mouseId);
         }
     }
-    for (uint8_t bit = 0; bit < 5; bit++)
+    for (uint8_t bit = 0; bit < MOUSE_BTN_COUNT; bit++)
     {
         if (changed & (1 << bit))
         {
@@ -793,9 +796,13 @@ void MouseSetBounds(uint32_t maxX, uint32_t maxY)
 {
     const auto flags=IrqSpinLockAcquire(&g_pointerPositionLock);
     g_maxX=maxX?maxX:1;g_maxY=maxY?maxY:1;
-    g_pointerOutputs[0]={0,0,g_maxX,g_maxY};g_pointerOutputCount=1;
-    if(g_mouseX>=static_cast<int32_t>(g_maxX))g_mouseX=static_cast<int32_t>(g_maxX)-1;
-    if(g_mouseY>=static_cast<int32_t>(g_maxY))g_mouseY=static_cast<int32_t>(g_maxY)-1;
+    const bool active=maxX && maxY;
+    g_pointerOutputs[0]={0,0,g_maxX,g_maxY};
+    g_pointerOutputCount=active?1:0;
+    int32_t x=g_mouseX,y=g_mouseY;
+    if(active)PlaceDesktopPointer(g_pointerOutputs,1,g_pointerPlaced,x,y);
+    else {x=0;y=0;g_pointerPlaced=false;}
+    g_mouseX=x;g_mouseY=y;
     g_fractionX=g_fractionY=0;
     IrqSpinLockRelease(&g_pointerPositionLock,flags);
 }
@@ -820,10 +827,9 @@ void MouseSetOutputBounds(const brook::OutputRect* rects, uint32_t count)
     g_maxX=uint32_t(right);g_maxY=uint32_t(bottom);
     for(uint32_t i=0;i<n;++i)g_pointerOutputs[i]=kept[i];
     g_pointerOutputCount=n;
-    if(g_mouseX>=static_cast<int32_t>(g_maxX))g_mouseX=static_cast<int32_t>(g_maxX)-1;
-    if(g_mouseY>=static_cast<int32_t>(g_maxY))g_mouseY=static_cast<int32_t>(g_maxY)-1;
-    g_fractionX=g_fractionY=0;
-    ClampPointerToOutputsLocked();
+    int32_t x=g_mouseX,y=g_mouseY;
+    PlaceDesktopPointer(kept,n,g_pointerPlaced,x,y);
+    g_mouseX=x;g_mouseY=y;
     g_fractionX=g_fractionY=0;
     IrqSpinLockRelease(&g_pointerPositionLock,flags);
 }

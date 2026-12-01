@@ -137,7 +137,7 @@ TEST_MAIN("vfs", {
 
     // Initialise memory subsystem (VFS needs kmalloc for Vnode allocation)
     brook::PmmInit(bp);
-    brook::VmmInit();
+    brook::VmmInit(bp);
     brook::HeapInit();
     brook::PmmEnableTracking();
 

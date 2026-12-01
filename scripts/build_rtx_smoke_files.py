@@ -31,6 +31,7 @@ Writes only the new --output directory and --build-root. Run in nix-shell from
 a clean checkout. Never pass a private seed: --operators takes public keys.
 """
 import argparse
+import time
 import hashlib
 import json
 import os
@@ -46,6 +47,7 @@ import zlib
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'scripts'))
 from bridge_keyless_image import require_keyless_disk, require_keyless_image  # noqa: E402
+from build_dell_image import build_provenance  # noqa: E402
 from bridge_operator_policy import validate_operator_policy  # noqa: E402
 
 FORMAT = 'brook-rtx-smoke-v3'
@@ -74,23 +76,43 @@ I219_STAGES = {'probe': (), 'attach': ('i219-attach',), 'reset': ('i219-reset',)
 MARKERS = ('usb-read-only', 'audio-muted', 'hw-inventory', 'boot-status', 'boot-stick-update')
 # Exact /etc contents allowed in the initrd (lower-case FAT names).
 ETC_ALLOWED = {*MARKERS, 'i219-attach', 'i219-reset', 'i219-poll', 'hardware-payload-id', 'resolv.conf', 'machine-id', 'ssl',
-               'keyboard-layout',
-               'bridge-v3-operators', 'rtx-update-signer', 'restart-prompt-seconds',
+               'keyboard-layout', 'timezone', 'brook-tz-offsets', 'localtime',
+               'bridge-v3-operators', 'rtx-update-signer', 'restart-prompt-seconds', 'session-lock', 'session-lock.argon2',
                # --session desktop only
-               'live-store', 'usb-system', 'usb-system-no-fsck', 'usb-system-force-fsck', 'ext2-writeback-mib', 'ext2-stream-io', 'usb-profile-plan.pub', 'usb-system-trim', 'usb-bot-legacy', 'usb-bot-pipeline', 'usb-uas', 'usb-uas-fixture', 'volatile-desktop', 'hardware-bulk', 'usb-audio-mixer', 'dp-idle-seconds', 'nv-display', 'chromium-alsa-device', 'steam-vk-icd',
+               'live-store', 'usb-system', 'usb-system-no-fsck', 'usb-system-force-fsck', 'ext2-writeback-mib', 'ext2-stream-io', 'usb-profile-plan.pub', 'usb-system-trim', 'usb-bot-legacy', 'usb-bot-pipeline', 'usb-uas', 'usb-uas-fixture', 'volatile-desktop', 'hardware-bulk', 'usb-audio-mixer', 'brook-notifications', 'dp-idle-seconds', 'nv-display', 'nv-dp-link-watch', 'nv-dp-reconnect', 'chromium-alsa-device', 'steam-vk-icd',
                # --nv-gsp (GSP-RM M1 bridge verbs) and its firmware record
-               'nv-gsp', 'nv-gsp-firmware', 'nv-gsp-no-autostart', 'nv-drm', 'nv-gsp-registry', 'nv-gsp-no-scrubber', 'usb-system-no-mount', 'nv-gsp-swgen0-ack', 'nv-gsp-primary', 'nv-gsp-no-ce-present', 'nv-gsp-headless-p4', 'nv-gsp-no-bar1-identity', 'nv-drm-vas-invalidate',
+               'nv-gsp', 'nv-gsp-firmware', 'nv-gsp-no-autostart', 'nv-drm', 'nv-drm-bar1-vram', 'nv-gsp-registry', 'nv-gsp-no-scrubber', 'usb-system-no-mount', 'nv-gsp-swgen0-ack', 'nv-gsp-primary', 'nv-gsp-no-ce-present', 'nv-gsp-headless-p4', 'nv-gsp-no-bar1-identity', 'nv-drm-vas-invalidate',
                # waylandd renderD130 dmabuf import (work/nv-dmabuf)
                'waylandd-nv-dmabuf',
+               'nv-drm-bar1-aperture', 'nv-drm-bar1-pool', 'nv-drm-gart-l2cache',
+               'nv-drm-pages-4k', 'nv-drm-pages-64k', 'nv-drm-pages-2m',
                # opt-in Xwayland input tracing (waylandd key delivery, brook-xwm X routing)
                'xwayland-input-trace',
-               'waylandd-nv-no-layer', 'nv-glass'}
+               'waylandd-nv-no-layer', 'waylandd-nv-glass-source', 'waylandd-nv-vram-source', 'waylandd-nv-modifiers', 'nv-drm-tiled-bo', 'nv-glass', 'nv-glass-priority', 'lock-watch',
+               # opt-in nv-drm per-channel EXEC timing and occupancy (`nv-gsp gpu stats`)
+               'nv-drm-gpu-stats', 'nv-drm-completion-irq',
+               # automatic PERF_BOOST hold (`nv-gsp perf hold`, on by default in display mode): optional
+               # configuration (first line display|busy, optional cap minutes, 0 = unlimited), and the opt-out
+               'nv-perf-hold', 'nv-perf-hold-off',
+               # opt-in display usage-bounds trial (head-1 window MAX_PIXELS_FETCHED_PER_LINE, MIN_FRAME_IDLE)
+               'nv-disp-usage-bounds',
+               # phase-0 RM-owned display boot: no direct bring-up, firmware picture kept, `nv-disp rm` verbs
+               'nv-disp-rm',
+               # opt-out of the automatic display underflow mode RED and latch poll (`nv-disp underflow`)
+               'nv-disp-underflow-off',
+               # the retained /etc/hosts seed container runtimes bind (make_initrd.sh)
+               'hosts',
+               # trial: Glass waits this many ms after its render fence before presenting
+               'nv-glass-settle-ms'}
 # --tcp-markers: the experimental windowed TCP sender (docs/tcp-sender-pipeline-plan.md), the
 # set scripts/test_guard_repair_handoff_qemu.py exercises. The default sender is stop-and-wait
 # (one MSS per RTT: ~1.2 Mbit/s upload at a 10 ms RTT, 27 Nov desktop speed test).
 TCP_MARKERS = ('arp-async-probe', 'tcp-async-neighbor', 'tcp-try-transmit', 'tcp-async-send',
                'tcp-producer-wake', 'tcp-async-retry-1ms', 'tcp-worker-waiter', 'tcp-adaptive-flight16')
 ETC_ALLOWED |= set(TCP_MARKERS)
+RELEASE_NOTES_LIMIT = 4096
+RELEASE_NOTES_PATH = 'ETC/brook-release-notes'
+ETC_ALLOWED.update(('brook-release-notes', 'build-provenance'))
 # Desktop live stick (--session desktop): the VMware RC session over the RAM
 # store, plus the RTX status helper. If the store does not mount, the services
 # fail to start and the kernel console, bridge and remote update stay usable.
@@ -275,6 +297,7 @@ def embed_usb_profile_runtime(args, initrd, profile):
     payload = args.build_root / 'usb-stage.pyz'
     with zipfile.ZipFile(payload, 'x', compression=zipfile.ZIP_STORED) as archive:
         archive.write(ROOT / 'tools/nix-install/stage_usb_profile.py', '__main__.py')
+        archive.write(ROOT / 'tools/nix-install/stage_usb_nar.py', 'stage_usb_nar.py')
     fat_write(initrd, 'BOOT/USBSTAGE.PYZ', payload.read_bytes())
     launcher = (f'export BROOK_STAGE_OPENSSL={shlex.quote(openssl)}\n'
                 f'exec {shlex.quote(python)} -B -E -s /boot/USBSTAGE.PYZ '
@@ -343,7 +366,8 @@ def nv_glass_icd(path):
 def embed_nv_glass(args, initrd, rc):
     icd, mesa, library = nv_glass_icd(args.nv_glass_icd)
     start = (b'run --service --once --console --uid 1000 /boot/VKSUP.ELF --nv-glass '
-             + str(icd).encode('ascii') + b' /boot/VKRENDER.ELF')
+             + str(icd).encode('ascii') + (b' --nv-glass-no-blur' if args.nv_glass_no_blur else b'')
+             + b' /boot/VKRENDER.ELF')
     if len(start) >= 256:  # Kernel Console MAX_LINE includes the terminator.
         raise ValueError('NVK ICD path is too long for the boot service command')
 
@@ -361,13 +385,29 @@ def embed_nv_glass(args, initrd, rc):
     dependencies = run(['nix-store', '--query', '--requisites', package, mesa],
                        stdout=subprocess.PIPE, text=True).stdout.splitlines()
     fat_write(initrd, 'ETC/nv-glass', b'1\n')
-    # The first Glass path uses ordinary window snapshots, so keep the
-    # imported NVIDIA clients visible through the VFB capture path.
+    if args.nv_glass_priority:
+        fat_write(initrd, 'ETC/nv-glass-priority', b'1\n')
+    if getattr(args, 'nv_glass_settle_ms', 0):
+        fat_write(initrd, 'ETC/nv-glass-settle-ms', f'{args.nv_glass_settle_ms}\n'.encode())
+    if args.nv_glass_source:
+        fat_write(initrd, 'ETC/waylandd-nv-glass-source', b'1\n')
+    if args.nv_glass_vram_source:
+        fat_write(initrd, 'ETC/waylandd-nv-vram-source', b'1\n')
+    if args.nv_glass_modifiers:
+        fat_write(initrd, 'ETC/waylandd-nv-modifiers', b'1\n')
+        # NVK only has DRM format modifiers when the kernel reports tiled BOs.
+        fat_write(initrd, 'ETC/nv-drm-tiled-bo', b'1\n')
+    # Glass owns composition in both source modes. Keep the legacy layer off.
     fat_write(initrd, 'ETC/waylandd-nv-no-layer', b'1\n')
     return rc + start + b'\n', {
         'package': str(package),
         'services': services,
         'icd': str(icd),
+        'blur': not args.nv_glass_no_blur,
+        **({'priority': True} if args.nv_glass_priority else {}),
+        'direct_source': args.nv_glass_source,
+        **({'vram_source': True} if args.nv_glass_vram_source else {}),
+        **({'modifiers': True} if args.nv_glass_modifiers else {}),
         'icd_sha256': sha(icd),
         'driver': str(library),
         'driver_sha256': sha(library),
@@ -405,19 +445,53 @@ def desktop_payload(args, initrd):
     shell = Path(subprocess.check_output(['nix-build', '-o', str(roots / 'clearwater-shell'),
         str(ROOT / 'tools/clearwater-shell-pkg/default.nix')], text=True).strip())
     embed_clearwater_executables(initrd, supervisor / 'bin/CWSUP.ELF', shell / 'bin/CWSHELL.ELF')
+    if getattr(args, 'brook_notifications', False):
+        fat_write(initrd, 'ETC/brook-notifications', b'1\n')
     embed_terminal_shortcut(initrd)
+    if getattr(args, 'session_lock', False):
+        fat_write(initrd, 'ETC/session-lock', b'1\n')
+        if args.session_lock_record is not None:
+            record = args.session_lock_record.read_bytes()
+            if (len(record) != 56 or record[:8] != b'BRKLCK\x01\x00'
+                    or not any(record[8:24]) or not any(record[24:])):
+                raise SystemExit('Invalid session lock verifier')
+            fat_write(initrd, 'ETC/session-lock.argon2', record)
     fat_write(initrd, 'ETC/volatile-desktop', b'1\n')
     fat_write(initrd, 'ETC/keyboard-layout', (args.keyboard_layout + '\n').encode())
     fat_write(initrd, 'ETC/hardware-bulk', b'1\n')
     fat_write(initrd, 'ETC/usb-audio-mixer', b'1\n')
     # RTX DP sink idle-off: 5 min, AUX ch 3 / SOR1 link B (the GOP's lit head on this desktop).
-    fat_write(initrd, 'ETC/dp-idle-seconds', b'300 3 1 2\n')
+    if getattr(args, 'nv_dp_link_watch', False):
+        fat_write(initrd, 'ETC/nv-dp-link-watch', b'1\n')
+    elif not getattr(args, 'nv_disp_rm', False):  # the RM display boot runs no DP trainer
+        fat_write(initrd, 'ETC/dp-idle-seconds', b'300 3 1 2\n')
+    if getattr(args, 'nv_dp_reconnect', False):
+        fat_write(initrd, 'ETC/nv-dp-reconnect', b'1\n')
     if args.nv_gsp:  # GSP-RM: bridge verbs, and at desktop start p4 keep-display + CE present
         fat_write(initrd, 'ETC/nv-gsp', b'1\n')
         if args.nv_gsp_no_autostart:  # opt out of the boot-time GSP-RM + CE present
             fat_write(initrd, 'ETC/nv-gsp-no-autostart', b'1\n')
         if args.nv_drm:  # M5: /dev/dri/renderD130 (nouveau uAPI for Mesa NVK) once GSP-RM is up
             fat_write(initrd, 'ETC/nv-drm', b'1\n')
+            if getattr(args, 'nv_drm_completion_irq', False):
+                fat_write(initrd, 'ETC/nv-drm-completion-irq', b'1\n')
+            if args.nv_drm_gpu_stats:  # debug: per-channel EXEC timing and occupancy counters
+                fat_write(initrd, 'ETC/nv-drm-gpu-stats', b'1\n')
+            # PERF_BOOST hold: on by default (display mode: while a monitor is awake or a client submits)
+            if getattr(args, 'no_nv_perf_hold', False):
+                fat_write(initrd, 'ETC/nv-perf-hold-off', b'1\n')
+            elif args.nv_perf_hold:  # optional configuration: mode, cap minutes
+                cap = f'{args.nv_perf_hold_max_min}\n' if args.nv_perf_hold_max_min is not None else ''
+                fat_write(initrd, 'ETC/nv-perf-hold', f'{args.nv_perf_hold}\n{cap}'.encode())
+        if getattr(args, 'nv_drm_gart_l2cache', False):
+            fat_write(initrd, 'ETC/nv-drm-gart-l2cache', b'1\n')
+        if getattr(args, 'nv_drm_bar1_vram', False):
+            fat_write(initrd, 'ETC/nv-drm-bar1-vram', b'1\n')
+        if getattr(args, 'nv_drm_bar1_pool', False):
+            fat_write(initrd, 'ETC/nv-drm-bar1-pool', nv_bar1_pool_marker(
+                getattr(args, 'nv_drm_bar1_program', []), getattr(args, 'nv_drm_bar1_max_bo_kib', None)))
+        if getattr(args, 'nv_drm_bar1_aperture', False):
+            fat_write(initrd, 'ETC/nv-drm-bar1-aperture', b'1\n')
         if args.nv_gsp_no_bar1_identity:  # A/B: keep-display P4 without the BAR1 identity map
             fat_write(initrd, 'ETC/nv-gsp-no-bar1-identity', b'1\n')
         if getattr(args, 'waylandd_nv_dmabuf', False):  # waylandd imports NVK dmabufs on renderD130
@@ -430,6 +504,8 @@ def desktop_payload(args, initrd):
             fat_write(initrd, 'ETC/xwayland-input-trace', b'1\n')
         if args.nv_drm_vas_invalidate:  # A/B: renderD130 VM_BIND invalidates its own PDB only
             fat_write(initrd, 'ETC/nv-drm-vas-invalidate', b'1\n')
+        if getattr(args, 'nv_drm_pages', None):
+            fat_write(initrd, 'ETC/nv-drm-pages-' + args.nv_drm_pages, b'1\n')
         if args.nv_gsp_headless_p4:  # A/B: nv-disp drives the heads, GSP-RM boots headless
             fat_write(initrd, 'ETC/nv-gsp-headless-p4', b'1\n')
         if args.nv_gsp_no_ce_present:  # A/B: keep nv-disp, but no CE present at autostart
@@ -451,6 +527,12 @@ def desktop_payload(args, initrd):
             fat_write(initrd, 'ETC/nv-gsp-registry', ('\n'.join(lines) + '\n').encode())
     if args.nv_display:  # desktop presents by flipping head 0 (D2); GOP copy otherwise
         fat_write(initrd, 'ETC/nv-display', b'1\n')
+        if getattr(args, 'nv_disp_usage_bounds', False):  # trial: realistic window usage bounds at the head-1 modeset
+            fat_write(initrd, 'ETC/nv-disp-usage-bounds', b'1\n')
+        if getattr(args, 'nv_disp_rm', False):  # phase 0: firmware picture kept, GSP-RM up, `nv-disp rm` spike verbs
+            fat_write(initrd, 'ETC/nv-disp-rm', b'1\n')
+        if getattr(args, 'no_nv_disp_underflow', False):  # opt-out: no automatic underflow RED mode / poll
+            fat_write(initrd, 'ETC/nv-disp-underflow-off', b'1\n')
     if args.tcp_markers:  # experimental windowed TCP sender (upload throughput)
         for name in TCP_MARKERS:
             fat_write(initrd, f'ETC/{name}', b'1\n')
@@ -519,10 +601,12 @@ def desktop_payload(args, initrd):
         if line not in rc:
             raise SystemExit('--xwm: no /boot/bin/WAYLANDD service line in INIT.RC')
         rc = rc.replace(line, line[:-1] + b' --xwayland /nix/profile/bin/Xwayland --xwm /boot/bin/BROOKXWM\n')
+    # Give the shell service a head start on the first overlay capture.
+    rc = add_clearwater_start(rc)
     glass = None
     if args.nv_glass:
         rc, glass = embed_nv_glass(args, initrd, rc)
-    return add_clearwater_start(rc), storage, glass
+    return rc, storage, glass
 
 
 
@@ -531,7 +615,26 @@ def etc_listing(image):
     return sorted(line.rstrip('/').rsplit('/', 1)[-1].lower() for line in out.splitlines() if line.startswith('::/'))
 
 
+def read_release_notes(path):
+    if path is None:
+        return None
+    try:
+        with path.open('rb') as source:
+            data = source.read(RELEASE_NOTES_LIMIT + 1)
+        if len(data) > RELEASE_NOTES_LIMIT:
+            raise ValueError('must be at most 4096 bytes')
+        notes = data.decode('utf-8').replace('\r\n', '\n').replace('\t', ' ')
+        if any((ord(c) < 32 and c != '\n') or ord(c) == 127 for c in notes):
+            raise ValueError('unsupported control character')
+        if not notes.strip():
+            raise ValueError('must contain a title or text')
+        return notes
+    except (OSError, ValueError) as exc:
+        raise SystemExit(f'--release-notes: {path}: {exc}') from exc
+
+
 def build(args):
+    release_notes = read_release_notes(args.release_notes)
     for tool in ('mcopy', 'mmd', 'mtype', 'mdir', 'mkfs.fat', 'sfdisk', 'cmake', 'ninja'):
         if not shutil.which(tool):
             raise SystemExit(f'Missing {tool}; run inside nix-shell')
@@ -574,6 +677,8 @@ def build(args):
 
     if args.nv_gsp:
         KERNEL_FLAGS['BROOK_NV_GSP'] = 'ON'
+    if args.ia32_wow64:
+        KERNEL_FLAGS['BROOK_IA32_ENTRY'] = 'ON'
     args.build_root.mkdir(mode=0o700, parents=True)
     operators = args.build_root / 'operators.pub'
     operators.write_bytes(policy)
@@ -604,16 +709,22 @@ def build(args):
     short = commit[:8] + ('-dirty' if dirty else '')
     payload_id = f'brook-rtx-smoke-{short}' + (f'-{args.payload_tag}' if args.payload_tag else '')
     markers = (*MARKERS, *I219_STAGES[args.i219_stage])
+    if getattr(args, "lock_watch", False):
+        markers += ("lock-watch",)
     if args.i219_poll:
         markers += ('i219-poll',)
     env = dict(os.environ, BROOK_BUILD_DIR=str(stage), BROOK_INITRD_MARKERS=','.join(markers),
-               BROOK_HARDWARE_PAYLOAD_ID=payload_id)
+               BROOK_HARDWARE_PAYLOAD_ID=payload_id, BROOK_TIMEZONE=args.timezone)
     if args.session == 'desktop':
         # +32 MiB for the 28.7 MB GSP firmware set when it rides in the initrd
         env['BROOK_INITRD_KIB'] = '57344' if args.nv_gsp_firmware else '24576'
     env.pop('BROOK_PROVIDER_PAYLOAD', None)
     run(['bash', ROOT / 'scripts/make_initrd.sh', '--release'], env=env)
     initrd = stage / 'esp/INITRD.IMG'
+    provenance, assembly = build_provenance(commit, dirty, None)
+    fat_write(initrd, 'ETC/build-provenance', provenance)
+    if release_notes is not None:
+        fat_write(initrd, RELEASE_NOTES_PATH, release_notes.encode('utf-8'))
     run(['mmd', '-i', initrd, '::BOOT'])
     init_rc = args.build_root / 'INIT.RC'
     init_rc_bytes = INIT_RC
@@ -641,6 +752,29 @@ def build(args):
     unexpected = sorted(set(etc) - ETC_ALLOWED)
     if unexpected or not set(MARKERS) <= set(etc):
         raise SystemExit(f'Unexpected initrd /etc contents: {etc}')
+    if release_notes is not None and subprocess.check_output(
+            ['mtype', '-i', initrd, '::/' + RELEASE_NOTES_PATH]) != release_notes.encode('utf-8'):
+        raise SystemExit('Initrd release notes differ from the manifest text')
+    if ("lock-watch" in etc) != getattr(args, "lock_watch", False):
+        raise SystemExit("Initrd lock-watch marker differs from the requested setting")
+    if ('brook-notifications' in etc) != getattr(args, 'brook_notifications', False):
+        raise SystemExit('Initrd notifications marker differs from the requested trial setting')
+    if ('nv-glass-priority' in etc) != args.nv_glass_priority:
+        raise SystemExit('Initrd Glass priority marker differs from the requested trial setting')
+    link_watch = getattr(args, 'nv_dp_link_watch', False)
+    if ('nv-dp-link-watch' in etc) != link_watch or (link_watch and 'dp-idle-seconds' in etc):
+        raise SystemExit('Initrd DP link watch must match the trial setting and run without dp-idle')
+    if ('nv-dp-reconnect' in etc) != getattr(args, 'nv_dp_reconnect', False):
+        raise SystemExit('Initrd DP reconnect marker differs from the requested trial setting')
+    disp_rm = getattr(args, 'nv_disp_rm', False)
+    if ('nv-drm-completion-irq' in etc) != getattr(args, 'nv_drm_completion_irq', False):
+        raise SystemExit('Initrd completion IRQ marker differs from the requested trial setting')
+    if ('nv-drm-gart-l2cache' in etc) != getattr(args, 'nv_drm_gart_l2cache', False):
+        raise SystemExit('Initrd GART L2 marker differs from requested setting')
+    if ('nv-drm-bar1-pool' in etc) != getattr(args, 'nv_drm_bar1_pool', False):
+        raise SystemExit('Initrd fixed BAR1 overflow marker differs from requested setting')
+    if ('nv-disp-rm' in etc) != disp_rm or (disp_rm and 'dp-idle-seconds' in etc):
+        raise SystemExit('Initrd RM display marker must match the setting and run without dp-idle')
     drivers = subprocess.check_output(['mdir', '-b', '-i', str(initrd), '::/DRIVERS'], text=True).split()
     if sorted(d.rsplit('/', 1)[-1].lower() for d in drivers) != sorted(f'{d}.mod' for d in DRIVERS):
         raise SystemExit(f'Unexpected initrd drivers: {drivers}')
@@ -671,6 +805,9 @@ def build(args):
     files = {name: {'bytes': (staged / name).stat().st_size, 'sha256': sha(staged / name)} for name in NAMES}
     manifest = {
         'format': FORMAT, 'commit': commit, 'dirty': dirty, 'payload_id': payload_id,
+        'assembly': assembly,
+        'release_notes': release_notes,
+        'build_time': int(time.time()), 'tag': args.payload_tag or '',
         'fat_label': FAT_LABEL, 'files': files,
         'kernel_options': KERNEL_FLAGS, 'loader_options': LOADER_FLAGS,
         'loader_config': config.decode(), 'init_rc': init_rc_bytes.decode(),
@@ -680,6 +817,7 @@ def build(args):
         'i219_stage': args.i219_stage,
         'i219_poll': args.i219_poll,
         'keyboard_layout': args.keyboard_layout,
+        'timezone': args.timezone,
         'nv_gsp': {'verbs': bool(args.nv_gsp), 'firmware': nv_gsp_fw},
         **({'nv_glass': glass} if glass else {}),
         'helpers': helpers,
@@ -727,7 +865,9 @@ def build_image(files_dir, files, image):
     """GPT disk with one FAT32 ESP labelled BROOK_RTX, for QEMU (or dd by hand)."""
     mib = 1 << 20
     total = sum(row['bytes'] for row in files.values()) + (files_dir / 'manifest.json').stat().st_size
-    esp_bytes = max(64 * mib, ((total * 5 // 4 + 64 * mib + 32 * mib - 1) // (32 * mib)) * (32 * mib))
+    # Three retained sets, one incoming staging copy and space to archive
+    # the confirmed root before replacing it. Round up for FAT metadata.
+    esp_bytes = max(64 * mib, ((total * 5 + 64 * mib + 32 * mib - 1) // (32 * mib)) * (32 * mib))
     image.parent.mkdir(parents=True, exist_ok=True)
     esp = image.with_suffix('.esp.tmp')
     with esp.open('xb') as f:
@@ -752,7 +892,21 @@ def build_image(files_dir, files, image):
     (image.parent / (image.name + '.sha256')).write_text(f'{sha(image)}  {image.name}\n')
 
 
-def main():
+def nv_bar1_pool_marker(programs, max_bo_kib=None):
+    if any(not name or name == '1' or name.startswith('max-bo-kib=') or any(
+            not 32 <= ord(char) <= 126 or char in '/\\' for char in name) for name in programs):
+        raise ValueError('BAR1 program names must be executable basenames in printable ASCII')
+    marker = ''.join(name + '\n' for name in programs).encode('ascii')
+    if max_bo_kib is not None:
+        if not 64 <= max_bo_kib <= 49152:
+            raise ValueError('--nv-drm-bar1-max-bo-kib must be 64 through 49152')
+        marker += f'max-bo-kib={max_bo_kib}\n'.encode('ascii')
+    if len(marker) > 512:
+        raise ValueError('BAR1 pool marker exceeds 512 bytes')
+    return marker
+
+
+def parse_args(argv=None):
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument('--output', type=Path, required=True, help='new file-set directory')
     p.add_argument('--build-root', type=Path, required=True, help='new private build directory')
@@ -760,6 +914,8 @@ def main():
     p.add_argument('--update-signer', type=Path, required=True,
                    help='file with the boot-stick update Ed25519 public key (hex); see scripts/rtx_smoke_update.py signer-public')
     p.add_argument('--payload-tag', help='suffix for the payload ID (a trivially different set for update tests)')
+    p.add_argument('--release-notes', type=Path, metavar='FILE',
+                   help='UTF-8 title and bullet lines for the build popup, up to 4096 bytes')
     p.add_argument('--image', type=Path, help='also write a raw GPT/FAT32 disk image here')
     p.add_argument('--i219-stage', choices=sorted(I219_STAGES), default='probe',
                    help='I219-V bring-up stage at boot (default probe: read-only)')
@@ -768,6 +924,12 @@ def main():
     p.add_argument('--display-max', default='1920x1080', metavar='WxH',
                    help='GOP mode cap in BROOK.CFG (kernel supports up to 4096x2160); outside PREV/ fallback')
     p.add_argument('--allow-dirty', action='store_true')
+    p.add_argument('--ia32-wow64', action='store_true',
+                   help='enable the mixed-mode IA-32 entry path used by Wine WoW64')
+    p.add_argument('--desktop-profile', choices=('ian-rtx',),
+                   help="deployment preset for Ian's RTX desktop")
+    p.add_argument('--timezone', metavar='IANA_ZONE',
+                   help='desktop time zone (defaults to BROOK_TIMEZONE, then the deployment preset or Etc/UTC)')
     p.add_argument('--keyboard-layout', choices=('gb', 'us'), default='gb')
     p.add_argument('--boot-compression-seed', type=Path,
                    help='sign and enable LZ4 boot payloads with a private 32-byte Ed25519 seed')
@@ -775,11 +937,43 @@ def main():
     p.add_argument('--tcp-markers', action='store_true',
                    help='/etc markers for the experimental windowed TCP sender (async send + adaptive 16-slot flight)')
     p.add_argument('--nv-glass', action='store_true',
-                   help='opt into the single-output RTX Glass renderer; CPU composition is the default')
+                   help='opt into the RTX Glass renderer; CPU composition is the default')
+    p.add_argument('--nv-glass-source', action='store_true',
+                   help='opt into fenced LINEAR GART client sources for Glass')
+    p.add_argument('--nv-glass-modifiers', action='store_true',
+                   help='with --nv-glass-source: offer NVIDIA block-linear modifiers and the real GPU device to '
+                        'Wayland clients, so their swapchain images are sampled in place by Glass')
+    p.add_argument('--nv-glass-vram-source', action='store_true',
+                   help='with --nv-glass-source: also admit LINEAR VRAM client buffers (no CPU fallback yet)')
+    p.add_argument('--nv-glass-no-blur', action='store_true',
+                   help='disable backdrop blur for a matched RTX Glass timing control')
+    p.add_argument("--lock-watch", action="store_true",
+                   help="record long kernel lock holds and acquisition stacks during a diagnostic trial")
+    p.add_argument('--nv-glass-priority', action='store_true',
+                   help='try high interleave and a short slice for authenticated RTX Glass rendering')
     p.add_argument('--nv-glass-icd', type=Path, metavar='NVK_ICD_JSON',
                    help='exact Mesa NVK ICD in the /nix store on BROOK_SYSTEM, required by --nv-glass')
+    p.add_argument('--brook-notifications', action='store_true',
+                   help='trial stacked Clearwater notifications and the history tray')
+    p.add_argument('--nv-dp-link-watch', action='store_true',
+                   help='observe both DP links and EDID on the qualified RTX board; disable experimental dp-idle')
+    p.add_argument('--nv-dp-reconnect', action='store_true',
+                   help='trial RM-assisted recovery of both previously trained RTX DP links')
+    p.add_argument('--session-lock', action='store_true',
+                   help='enable the opt-in kernel session lock and its display fences')
+    p.add_argument('--session-lock-record', type=Path, metavar='VERIFIER',
+                   help='password verifier for --session-lock (see make_session_lock_record.py)')
     p.add_argument('--nv-display', action='store_true',
                    help='desktop image: /etc/nv-display = 1 (RTX head-0 flip presentation at desktop start)')
+    p.add_argument('--nv-disp-usage-bounds', action='store_true',
+                   help='with --nv-display: /etc/nv-disp-usage-bounds (trial: head-1 window usage bounds at the '
+                        'active width and HEAD_SET_MIN_FRAME_IDLE, as NVIDIA modeset programs them)')
+    p.add_argument('--nv-disp-rm', action='store_true',
+                   help='with --nv-display --nv-gsp: /etc/nv-disp-rm (phase 0 of the RM-owned display: no direct '
+                        'bring-up, the firmware picture stays, GSP-RM boots keep-display, `nv-disp rm` spike verbs)')
+    p.add_argument('--no-nv-disp-underflow', action='store_true',
+                   help='with --nv-display: /etc/nv-disp-underflow-off (no automatic underflow mode RED or 5 s latch '
+                        'poll; the `nv-disp underflow` verbs still work)')
     p.add_argument('--panic-ingest-url-file', type=Path,
                    default=Path('/data/Programming/Brook/shared/dell/panic-ingest-url'),
                    help='file holding the panic scanner URL for the panic QR (same as the Dell build); '
@@ -823,7 +1017,10 @@ def main():
     p.add_argument('--xwayland-input-trace', action='store_true',
                    help='/etc/xwayland-input-trace: waylandd logs key delivery, brook-xwm logs where X routes presses')
     p.add_argument('--waylandd-nv-dmabuf', action='store_true', help='with --nv-drm: /etc/waylandd-nv-dmabuf (renderD130 dmabuf import)')
-    p.add_argument('--nv-drm-vas-invalidate', action='store_true', help='with --nv-drm: VAS-scoped MMU invalidate on VM_BIND (A/B)')
+    p.add_argument('--nv-drm-vas-invalidate', action='store_true',
+                   help='keep the historical VAS-invalidate marker for older kernels')
+    p.add_argument('--nv-drm-pages', choices=('4k', '64k', '2m'),
+                   help='matched NVIDIA VRAM VM_BIND trial (choose 4k for the experiment control)')
     p.add_argument('--nv-gsp-headless-p4', action='store_true', help='with --nv-display: GSP-RM boots headless (A/B)')
     p.add_argument('--nv-gsp-no-ce-present', action='store_true', help='with --nv-gsp: autostart without CE present (A/B)')
     p.add_argument('--nv-gsp-primary', action='store_true', help='with --nv-gsp: SET_SYSTEM_INFO bIsPrimary=1 (A/B)')
@@ -834,6 +1031,34 @@ def main():
     p.add_argument('--nv-drm', action='store_true',
                    help='with --nv-gsp: /etc/nv-drm (M5: /dev/dri/renderD130, the nouveau uAPI subset for Mesa NVK, '
                         'published once GSP-RM is up)')
+    p.add_argument('--nv-glass-settle-ms', type=int, default=0, metavar='MS',
+                   help='with --nv-glass: /etc/nv-glass-settle-ms (trial: Glass waits MS ms, 1 to 200, after its '
+                        'render fence before presenting; also settable at run time in /tmp/brook-nv-glass-settle-ms)')
+    p.add_argument('--nv-drm-completion-irq', action='store_true',
+                   help='with --nv-gsp --nv-drm: wake verified NVIDIA fence waits and allow the completion route probe')
+    p.add_argument('--nv-drm-gpu-stats', action='store_true',
+                   help='with --nv-drm: /etc/nv-drm-gpu-stats (debug: per-channel EXEC timing and occupancy, '
+                        'read with the `nv-gsp gpu stats` verb)')
+    p.add_argument('--nv-perf-hold', choices=('display', 'busy'),
+                   help='with --nv-gsp --nv-drm: write the optional /etc/nv-perf-hold configuration (the hold renews a 60 s '
+                        'PERF_BOOST every 20 s and is on by default in display mode = while a monitor is awake or a client '
+                        'submits; busy = while clients or Glass are busy; read with `nv-gsp perf hold`)')
+    p.add_argument('--nv-perf-hold-max-min', type=int, metavar='N',
+                   help='with --nv-perf-hold: stop holding after N minutes of continuous hold (0 = unlimited, the default; 1-240)')
+    p.add_argument('--no-nv-perf-hold', action='store_true',
+                   help='with --nv-gsp --nv-drm: /etc/nv-perf-hold-off (no automatic PERF_BOOST hold; `nv-gsp perf hold on` still enables it)')
+    p.add_argument('--nv-drm-gart-l2cache', action='store_true',
+                   help='trial TU104 cached system-memory BOs with EXEC cache maintenance')
+    p.add_argument('--nv-drm-bar1-vram', action='store_true',
+                   help='opt in to strict CPU-visible local VRAM through the TU104 BAR1 identity map')
+    p.add_argument('--nv-drm-bar1-pool', action='store_true',
+                   help='use the static 186 MiB BAR1 pool with GART overflow when requested')
+    p.add_argument('--nv-drm-bar1-program', action='append', default=[], metavar='BASENAME',
+                   help='reserve the fixed pool for this executable basename, repeatable')
+    p.add_argument('--nv-drm-bar1-max-bo-kib', type=int, metavar='N',
+                   help='skip the fixed BAR1 pool for BOs larger than N KiB (64–49152)')
+    p.add_argument('--nv-drm-bar1-aperture', action='store_true',
+                   help='trial a 1 GiB CPU-visible VRAM heap with fault-driven BAR1 slots')
     p.add_argument('--nv-gsp-no-autostart', action='store_true',
                    help='with --nv-gsp: /etc/nv-gsp-no-autostart (no GSP-RM / CE present at boot; verbs only)')
     p.add_argument('--nv-gsp-firmware', type=Path, metavar='NIX_OUT',
@@ -841,7 +1066,80 @@ def main():
     p.add_argument('--nv-gsp-firmware-store', type=Path, metavar='STORE_MANIFEST',
                    help='store-manifest.json of a store built with --nv-gsp-firmware: /etc/nv-gsp-firmware names '
                         'the store copy (the store itself must be the one this set boots)')
-    args = p.parse_args()
+    args = p.parse_args(argv)
+    if args.brook_notifications and args.session != 'desktop':
+        p.error('--brook-notifications requires --session desktop')
+    if args.nv_dp_reconnect:
+        if not args.nv_gsp or args.nv_gsp_no_autostart:
+            p.error('--nv-dp-reconnect requires GSP-RM autostart')
+        args.nv_dp_link_watch = True
+    if args.nv_dp_link_watch and (not args.nv_display or args.session != 'desktop'):
+        p.error('--nv-dp-link-watch requires --nv-display --session desktop')
+    if args.session_lock_record is not None and not args.session_lock:
+        p.error('--session-lock-record requires --session-lock')
+    if args.session_lock and args.session != 'desktop':
+        p.error('--session-lock requires --session desktop')
+    if args.desktop_profile and args.session != 'desktop':
+        p.error('--desktop-profile requires --session desktop')
+    profile_timezone = 'Europe/London' if args.desktop_profile == 'ian-rtx' else 'Etc/UTC'
+    if args.timezone is None:
+        args.timezone = os.environ.get('BROOK_TIMEZONE') or profile_timezone
+    if args.nv_drm_pages and not (args.nv_drm and args.nv_gsp and args.session == 'desktop'):
+        p.error('--nv-drm-pages requires --session desktop --nv-gsp --nv-drm')
+    if args.nv_glass_settle_ms and not (args.nv_glass and 1 <= args.nv_glass_settle_ms <= 200):
+        p.error('--nv-glass-settle-ms requires --nv-glass and a value from 1 to 200')
+    if args.nv_drm_completion_irq and not (args.nv_drm and args.nv_gsp):
+        p.error('--nv-drm-completion-irq requires --nv-gsp --nv-drm')
+    if args.nv_drm_gpu_stats and not (args.nv_drm and args.nv_gsp):
+        p.error('--nv-drm-gpu-stats requires --nv-gsp --nv-drm')
+    if (args.nv_perf_hold or args.no_nv_perf_hold) and not (args.nv_drm and args.nv_gsp):
+        p.error('--nv-perf-hold and --no-nv-perf-hold require --nv-gsp --nv-drm')
+    if args.nv_perf_hold and args.no_nv_perf_hold:
+        p.error('--nv-perf-hold and --no-nv-perf-hold are mutually exclusive')
+    if args.nv_perf_hold_max_min is not None and (not args.nv_perf_hold or not 0 <= args.nv_perf_hold_max_min <= 240):
+        p.error('--nv-perf-hold-max-min requires --nv-perf-hold and 0 (unlimited) to 240 minutes')
+    if args.nv_disp_usage_bounds and not args.nv_display:
+        p.error('--nv-disp-usage-bounds requires --nv-display')
+    if args.nv_disp_rm:
+        if not (args.nv_display and args.nv_gsp and args.session == 'desktop'):
+            p.error('--nv-disp-rm requires --nv-display --nv-gsp --session desktop')
+        if (args.nv_gsp_no_autostart or args.nv_gsp_headless_p4 or args.nv_gsp_no_bar1_identity
+                or args.nv_dp_link_watch or args.nv_disp_usage_bounds):
+            p.error('--nv-disp-rm needs GSP autostart with the BAR1 identity map and no direct-path trials '
+                    '(link watch, DP reconnect, usage bounds)')
+    if args.no_nv_disp_underflow and not args.nv_display:
+        p.error('--no-nv-disp-underflow requires --nv-display')
+    if args.nv_glass_modifiers and not args.nv_glass_source:
+        p.error('--nv-glass-modifiers requires --nv-glass-source')
+    if args.nv_glass_vram_source and not args.nv_glass_source:
+        p.error('--nv-glass-vram-source requires --nv-glass-source')
+    if args.nv_glass_source and not args.nv_glass:
+        p.error('--nv-glass-source requires --nv-glass')
+    if args.nv_glass_no_blur and not args.nv_glass:
+        p.error('--nv-glass-no-blur requires --nv-glass')
+    if args.nv_glass_priority and not args.nv_glass:
+        p.error('--nv-glass-priority requires --nv-glass')
+    if args.nv_drm_gart_l2cache and not args.nv_drm:
+        p.error('--nv-drm-gart-l2cache requires --nv-drm')
+    if args.nv_drm_bar1_max_bo_kib is not None and not args.nv_drm_bar1_pool:
+        p.error('--nv-drm-bar1-max-bo-kib requires --nv-drm-bar1-pool')
+    if args.nv_drm_bar1_program and not args.nv_drm_bar1_pool:
+        p.error('--nv-drm-bar1-program requires --nv-drm-bar1-pool')
+    if args.nv_drm_bar1_pool:
+        try:
+            nv_bar1_pool_marker(args.nv_drm_bar1_program, args.nv_drm_bar1_max_bo_kib)
+        except ValueError as error:
+            p.error(str(error))
+    if args.nv_drm_bar1_pool and (args.nv_drm_bar1_vram or args.nv_drm_bar1_aperture or args.nv_disp_rm):
+        p.error('--nv-drm-bar1-pool conflicts with the strict or fault-driven BAR1 options and RM display')
+    if args.nv_drm_bar1_aperture and not args.nv_drm_bar1_vram:
+        p.error('--nv-drm-bar1-aperture requires --nv-drm-bar1-vram')
+    if (args.nv_drm_bar1_vram or args.nv_drm_bar1_pool) and (
+            not (args.session == 'desktop' and args.nv_display and args.nv_gsp and args.nv_drm)
+            or args.nv_gsp_no_autostart or args.nv_gsp_no_bar1_identity or args.nv_gsp_headless_p4
+            or (args.nv_drm_bar1_pool and args.nv_gsp_no_ce_present)):
+        flag = '--nv-drm-bar1-pool' if args.nv_drm_bar1_pool else '--nv-drm-bar1-vram'
+        p.error(f'{flag} requires desktop NV display, GSP autostart, renderD130 and BAR1 identity')
     if args.nv_glass != bool(args.nv_glass_icd):
         p.error('--nv-glass and --nv-glass-icd must be used together')
     if args.nv_glass:
@@ -897,7 +1195,11 @@ def main():
         fields = args.usb_system_trim.split()
         if len(fields) != 3 or not 0 < int(fields[1]) <= int(fields[2]) <= 524288:
             p.error("--usb-system-trim run requires positive MIN_MIB and MAX_MIB")
-    build(args)
+    return args
+
+
+def main():
+    build(parse_args())
 
 
 if __name__ == '__main__':

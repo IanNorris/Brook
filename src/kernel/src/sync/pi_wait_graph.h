@@ -45,11 +45,11 @@ public:
         uint8_t base = 0, effective = 0;
     };
 
-    // A task's base rank is Brook's internal 0..3 scheduler hint, not a Linux
-    // realtime priority. The scheduler adapter must enforce donated ranks.
+    // A lower base rank has higher priority. The scheduler adapter defines
+    // ranks for kernel hints, Linux real-time priorities and fair tasks.
     PiGraphResult Enqueue(PiKey key, PiIdentity waiter, uint8_t waiterRank,
                           PiIdentity owner, uint8_t ownerRank) {
-        if (!Valid(waiter) || !Valid(owner) || waiterRank > 3 || ownerRank > 3)
+        if (!Valid(waiter) || !Valid(owner) || waiterRank == NoDonation || ownerRank == NoDonation)
             return PiGraphResult::Invalid;
         if (waiter == owner) return PiGraphResult::Deadlock;
         if (!Compatible(waiter) || !Compatible(owner)) return PiGraphResult::Stale;
@@ -90,7 +90,7 @@ public:
         return rank != NoDonation && rank < tasks_[task.pid].base ? rank : NoDonation;
     }
     bool SetBase(PiIdentity task, uint8_t rank) {
-        if (!Valid(task) || rank > 3 || !tasks_[task.pid].references ||
+        if (!Valid(task) || rank == NoDonation || !tasks_[task.pid].references ||
             tasks_[task.pid].identity != task) return false;
         tasks_[task.pid].base = rank;
         Recompute();
@@ -160,6 +160,19 @@ public:
         const auto* found = Get(waiter);
         if (!found || found->state == PiWaitState::Waiting) return false;
         if (result) *result = found->result;
+        DropReference(waiter);
+        nodes_[waiter.pid] = {};
+        Recompute();
+        return true;
+    }
+
+    // A terminating task will never consume a completion. Retire only its
+    // outgoing edge, leaving any ownership already transferred to it for
+    // the normal owner-exit pass.
+    bool Retire(PiIdentity waiter) {
+        const auto* node = Get(waiter);
+        if (!node) return false;
+        if (node->state == PiWaitState::Waiting) DropReference(node->owner);
         DropReference(waiter);
         nodes_[waiter.pid] = {};
         Recompute();

@@ -37,12 +37,18 @@ struct KRwLock {
     // Internal guard spinlock
     volatile uint32_t guardNext;
     volatile uint32_t guardServing;
+    // AS guards may nest inside filesystem locks. Kernel-region ownership
+    // protects their lifetime without replacing the outer lock's diagnostic slot.
+    bool trackOwnership;
 };
 
 void KRwLockInit(KRwLock* rw);
 
 // Acquire for reading. Blocks if a writer is active or writers are waiting.
 void KRwLockReadLock(KRwLock* rw);
+
+// Acquire a reader without entering the wait queue or bypassing queued writers.
+bool KRwLockTryReadLock(KRwLock* rw);
 
 // Release a read lock. If this was the last reader and writers are waiting,
 // wakes the next writer.
@@ -53,6 +59,7 @@ void KRwLockWriteLock(KRwLock* rw);
 
 // Release the write lock. Grants a bounded reader cohort, or the next writer.
 void KRwLockWriteUnlock(KRwLock* rw);
+bool KRwLockTryWriteLock(KRwLock* rw);
 
 // Cleanup on thread exit: release held write lock and/or remove from wait queues.
 void KRwLockCleanupOnExit(Process* p);

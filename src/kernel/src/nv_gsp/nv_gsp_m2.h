@@ -31,6 +31,7 @@
 #include "nv_gsp_rmapi.h"
 #include "nv_gsp_static.h"
 #include "nv_gmmu.h"
+#include "nv_pt_shadow.h"
 
 namespace brook::nvgsp {
 
@@ -50,12 +51,25 @@ constexpr uint32_t kClient = 0xc1d0b500, kDevice = 0xde1d0000, kSubdevice = 0x5d
 struct M2Sys { uint8_t* cpu = nullptr; uint64_t bus = 0; uint32_t bytes = 0; };
 
 // Simple bump allocator over one VRAM range the caller reserved for M2.
+// Optional reuse (nv-drm, nv_vram_recycle.h): take() offers memory released by a destroyed VAS
+// or channel before the bump pointer moves; note() records who owns each allocation. `pt` marks
+// GMMU table pages (owned by the VAS) as opposed to objects (owned by the channel).
+struct VramArenaHooks {
+    void* ctx;
+    bool (*take)(void* ctx, uint64_t bytes, uint64_t align, uint64_t* out);
+    void (*note)(void* ctx, bool pt, uint64_t addr, uint64_t bytes);
+};
 struct VramArena {
     uint64_t lo = 0, hi = 0, next = 0;
-    bool alloc(uint64_t bytes, uint64_t align, uint64_t* out) {
-        uint64_t a = (next + align - 1) & ~(align - 1);
-        if (a < lo || a + bytes > hi) return false;
-        *out = a; next = a + bytes; return true;
+    const VramArenaHooks* hooks = nullptr;
+    bool alloc(uint64_t bytes, uint64_t align, uint64_t* out, bool pt = false) {
+        if (!(hooks && hooks->take && hooks->take(hooks->ctx, bytes, align, out))) {
+            uint64_t a = (next + align - 1) & ~(align - 1);
+            if (a < lo || a + bytes > hi) return false;
+            *out = a; next = a + bytes;
+        }
+        if (hooks && hooks->note) hooks->note(hooks->ctx, pt, *out, bytes);
+        return true;
     }
 };
 
@@ -65,20 +79,31 @@ struct M2PtMem {
     VramIo& v;
     VramArena& arena;
     uint32_t pages = 0;
+    PtShadow* shadow = nullptr;   // host copies of the table pages (nv_pt_shadow.h); reads skip the device
     bool alloc(uint64_t* addr, Aperture* aper) {
-        if (!arena.alloc(0x1000, 0x1000, addr)) return false;
+        if (!arena.alloc(0x1000, 0x1000, addr, true)) return false;
         for (uint32_t i = 0; i < 0x1000; i += 4) v.wr32(*addr + i, 0);
+        if (shadow) shadow->Zeroed(*addr);
         *aper = Aperture::Video; ++pages;
         return true;
     }
-    uint64_t rd64(Aperture, uint64_t a) { return v.rd32(a) | (uint64_t(v.rd32(a + 4)) << 32); }
-    void wr64(Aperture, uint64_t a, uint64_t x) { v.wr32(a + 4, uint32_t(x >> 32)); v.wr32(a, uint32_t(x)); }
+    uint64_t device_rd64(uint64_t a) { return v.rd32(a) | (uint64_t(v.rd32(a + 4)) << 32); }
+    uint64_t rd64(Aperture, uint64_t a) {
+        uint64_t x;
+        if (shadow && shadow->Read(a, &x)) return x;
+        return device_rd64(a);
+    }
+    void wr64(Aperture, uint64_t a, uint64_t x) {
+        v.wr32(a + 4, uint32_t(x >> 32)); v.wr32(a, uint32_t(x));
+        if (shadow) shadow->Write(a, x);
+    }
 };
 
 // A channel RunM2 leaves alive (the CE presenter): what later submissions,
 // mappings and the eventual teardown need.
 struct M2Keep {
     bool kept = false;
+    uint32_t client = m2h::kClient;
     uint32_t live[12] = {}, parent[12] = {}, nlive = 0; bool unset_pd = false;
     uint32_t gp = 0, payload = 0, token = 0, ce_engine = 0;
     uint64_t userd = 0, root = 0;
@@ -92,7 +117,7 @@ struct M2Inputs {
     StaticInfo si;
     uint64_t vram_lo = 0, vram_hi = 0;        // VRAM reserved for M2 (inside a client-usable region)
     M2Sys gpfifo, push, sem, mthdbuf;         // sysmem pages; mthdbuf sized from RM's answer (allocated by caller later)
-    uint32_t chid = kM2Chid;
+    uint32_t chid = kM2Chid, client = m2h::kClient;
     bool parent_device = false;               // nouveau style: channel under the device with hVASpace, no explicit TSG
 };
 
@@ -144,7 +169,7 @@ inline M2Result RunM2(Bus& bus, const ChipOps& c, VramIo& vram, const M2Inputs& 
     uint32_t live[12]; uint32_t parent[12]; uint32_t nlive = 0;
     auto alloc = [&](uint32_t hParent, uint32_t h, uint32_t cls, void* p, uint32_t n) {
         if (nlive >= 12) return fail("too many objects");
-        if (!api.Alloc(m2h::kClient, hParent, h, cls, p, n)) return fail("RM_ALLOC failed");
+        if (!api.Alloc(in.client, hParent, h, cls, p, n)) return fail("RM_ALLOC failed");
         live[nlive] = h; parent[nlive] = hParent; ++nlive; ++r.allocated; return true;
     };
     bool unset_pd = false;
@@ -153,10 +178,10 @@ inline M2Result RunM2(Bus& bus, const ChipOps& c, VramIo& vram, const M2Inputs& 
             --nlive;
             if (live[nlive] == m2h::kVaspace && unset_pd) {
                 rm::NV0080_CTRL_DMA_UNSET_PAGE_DIRECTORY_PARAMS u = {m2h::kVaspace, 0};
-                (void)api.Control(m2h::kClient, m2h::kDevice, rm::NV0080_CTRL_CMD_DMA_UNSET_PAGE_DIRECTORY, &u, sizeof(u));
+                (void)api.Control(in.client, m2h::kDevice, rm::NV0080_CTRL_CMD_DMA_UNSET_PAGE_DIRECTORY, &u, sizeof(u));
             }
-            if (live[nlive] == m2h::kClient) { if (api.Free(m2h::kClient, 0, m2h::kClient)) ++r.freed; }
-            else if (api.Free(m2h::kClient, parent[nlive], live[nlive])) ++r.freed;
+            if (live[nlive] == in.client) { if (api.Free(in.client, 0, in.client)) ++r.freed; }
+            else if (api.Free(in.client, parent[nlive], live[nlive])) ++r.freed;
         }
     };
     auto finish = [&]() -> M2Result& { const char* keep = r.status; teardown(); r.status = keep; r.ev = api.ev; return r; };
@@ -165,14 +190,14 @@ inline M2Result RunM2(Bus& bus, const ChipOps& c, VramIo& vram, const M2Inputs& 
     r.stage = "client";
     {
         rm::NV0000_ALLOC_PARAMETERS a = {};
-        a.hClient = m2h::kClient; a.processID = ~0u;
+        a.hClient = in.client; a.processID = ~0u;
         const char* n = "brook-m2"; for (uint32_t i = 0; n[i]; ++i) a.processName[i] = n[i];
-        if (!api.Alloc(m2h::kClient, 0, m2h::kClient, rm::NV01_ROOT, &a, sizeof(a))) { fail("RM_ALLOC client"); return finish(); }
-        live[nlive] = m2h::kClient; parent[nlive] = 0; ++nlive; ++r.allocated;
+        if (!api.Alloc(in.client, 0, in.client, rm::NV01_ROOT, &a, sizeof(a))) { fail("RM_ALLOC client"); return finish(); }
+        live[nlive] = in.client; parent[nlive] = 0; ++nlive; ++r.allocated;
     }
     r.stage = "device";
-    { rm::NV0080_ALLOC_PARAMETERS d = {}; d.hClientShare = m2h::kClient;
-      if (!alloc(m2h::kClient, m2h::kDevice, rm::NV01_DEVICE_0, &d, sizeof(d))) return finish(); }
+    { rm::NV0080_ALLOC_PARAMETERS d = {}; d.hClientShare = in.client;
+      if (!alloc(in.client, m2h::kDevice, rm::NV01_DEVICE_0, &d, sizeof(d))) return finish(); }
     r.stage = "subdevice";
     { rm::NV2080_ALLOC_PARAMETERS s = {};
       if (!alloc(m2h::kDevice, m2h::kSubdevice, rm::NV20_SUBDEVICE_0, &s, sizeof(s))) return finish(); }
@@ -240,7 +265,7 @@ inline M2Result RunM2(Bus& bus, const ChipOps& c, VramIo& vram, const M2Inputs& 
         pd.numEntries = 1u << c.gmmu->lv[0].bits;
         pd.flags = rm::SET_PAGE_DIRECTORY_APERTURE_VIDMEM;
         pd.hVASpace = m2h::kVaspace;
-        if (!api.Control(m2h::kClient, m2h::kDevice, rm::NV0080_CTRL_CMD_DMA_SET_PAGE_DIRECTORY, &pd, sizeof(pd))) {
+        if (!api.Control(in.client, m2h::kDevice, rm::NV0080_CTRL_CMD_DMA_SET_PAGE_DIRECTORY, &pd, sizeof(pd))) {
             fail("SET_PAGE_DIRECTORY"); return finish();
         }
         unset_pd = true;
@@ -275,12 +300,12 @@ inline M2Result RunM2(Bus& bus, const ChipOps& c, VramIo& vram, const M2Inputs& 
     r.stage = "bind";
     {
         rm::NVA06F_CTRL_BIND_PARAMS bp = {r.ce_engine};
-        if (!api.Control(m2h::kClient, m2h::kChannel, rm::NVA06F_CTRL_CMD_BIND, &bp, sizeof(bp))) { fail("BIND"); return finish(); }
+        if (!api.Control(in.client, m2h::kChannel, rm::NVA06F_CTRL_CMD_BIND, &bp, sizeof(bp))) { fail("BIND"); return finish(); }
         rm::NVA06F_CTRL_GPFIFO_SCHEDULE_PARAMS sp = {1, 0};
-        if (!api.Control(m2h::kClient, m2h::kChannel, rm::NVA06F_CTRL_CMD_GPFIFO_SCHEDULE, &sp, sizeof(sp))) {
+        if (!api.Control(in.client, m2h::kChannel, rm::NVA06F_CTRL_CMD_GPFIFO_SCHEDULE, &sp, sizeof(sp))) {
             // a TSG channel may need the group scheduled instead (NVA06C GPFIFO_SCHEDULE 0xa06c0101)
             rm::NVA06F_CTRL_GPFIFO_SCHEDULE_PARAMS tp = {1, 0};
-            if (in.parent_device || !api.Control(m2h::kClient, m2h::kTsg, 0xa06c0101, &tp, sizeof(tp))) {
+            if (in.parent_device || !api.Control(in.client, m2h::kTsg, 0xa06c0101, &tp, sizeof(tp))) {
                 fail("GPFIFO_SCHEDULE"); return finish();
             }
             r.schedule_on_tsg = true;
@@ -289,7 +314,7 @@ inline M2Result RunM2(Bus& bus, const ChipOps& c, VramIo& vram, const M2Inputs& 
     r.token = (r.runlist << 16) | in.chid;
     {
         rm::NVC36F_CTRL_GPFIFO_GET_WORK_SUBMIT_TOKEN_PARAMS tk = {};
-        r.token_ctrl_ok = api.Control(m2h::kClient, m2h::kChannel, rm::NVC36F_CTRL_CMD_GPFIFO_GET_WORK_SUBMIT_TOKEN, &tk, sizeof(tk));
+        r.token_ctrl_ok = api.Control(in.client, m2h::kChannel, rm::NVC36F_CTRL_CMD_GPFIFO_GET_WORK_SUBMIT_TOKEN, &tk, sizeof(tk));
         r.token_rm = tk.workSubmitToken;
         if (r.token_ctrl_ok) r.token = tk.workSubmitToken;
     }
@@ -366,7 +391,7 @@ inline M2Result RunM2(Bus& bus, const ChipOps& c, VramIo& vram, const M2Inputs& 
         if (in.keep && r.ok()) {
             M2Keep& k = *in.keep;
             for (uint32_t i = 0; i < nlive; ++i) { k.live[i] = live[i]; k.parent[i] = parent[i]; }
-            k.nlive = nlive; k.unset_pd = unset_pd; k.gp = ctx.gp; k.payload = ctx.payload; k.token = r.token;
+            k.client = in.client; k.nlive = nlive; k.unset_pd = unset_pd; k.gp = ctx.gp; k.payload = ctx.payload; k.token = r.token;
             k.ce_engine = r.ce_engine; k.userd = r.userd; k.root = b.root; k.arena = arena;
             k.pt_pages = ptm.pages; k.ptes = b.ptes; k.lpt_page = b.lpt_page; k.lpt_off = b.lpt_off; k.lpt_aper = b.lpt_aper;
             k.kept = true;
@@ -387,10 +412,10 @@ inline uint32_t M2FreeKept(M2Keep& k, Api& api) {
         --k.nlive;
         if (k.live[k.nlive] == m2h::kVaspace && k.unset_pd) {
             rm::NV0080_CTRL_DMA_UNSET_PAGE_DIRECTORY_PARAMS u = {m2h::kVaspace, 0};
-            (void)api.Control(m2h::kClient, m2h::kDevice, rm::NV0080_CTRL_CMD_DMA_UNSET_PAGE_DIRECTORY, &u, sizeof(u));
+            (void)api.Control(k.client, m2h::kDevice, rm::NV0080_CTRL_CMD_DMA_UNSET_PAGE_DIRECTORY, &u, sizeof(u));
         }
-        if (k.live[k.nlive] == m2h::kClient) { if (api.Free(m2h::kClient, 0, m2h::kClient)) ++freed; }
-        else if (api.Free(m2h::kClient, k.parent[k.nlive], k.live[k.nlive])) ++freed;
+        if (k.live[k.nlive] == k.client) { if (api.Free(k.client, 0, k.client)) ++freed; }
+        else if (api.Free(k.client, k.parent[k.nlive], k.live[k.nlive])) ++freed;
     }
     k.kept = false;
     return freed;

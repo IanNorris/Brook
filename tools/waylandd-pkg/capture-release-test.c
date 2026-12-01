@@ -53,6 +53,14 @@ static int test_ioctl(int fd,unsigned long request,...)
 {
     (void)fd;
     if((request&255u)==intel_fail_request){errno=EIO;return -1;}
+    if(request==0xc0086202u){
+        va_list args;va_start(args,request);
+        struct {uint32_t flags;int32_t fd;} *fence=va_arg(args,void *);
+        va_end(args);
+        assert(fd>=0 && fence->flags==1);
+        fence->fd=dup(mock_fence_fd>=0?mock_fence_fd:g_nv_fd);
+        return fence->fd<0?-1:0;
+    }
     if(request==0xc0383e04u){
         va_list args;va_start(args,request);unsigned char *info=va_arg(args,void *);va_end(args);
         memcpy(info+32,&snapshot_status,sizeof(snapshot_status));return 0;
@@ -104,6 +112,8 @@ static long test_syscall(long number, ...)
     if(number==BROOK_SYS_GPU_BUFFER_TRY_CPU_READ){va_end(args);if(try_error){errno=try_error;return -1;}return 0;}
     if(number==BROOK_SYS_WM_SIGNAL_DIRTY || number==BROOK_SYS_WM_DESTROY_WINDOW){va_end(args);return 0;}
     if (number==0xB06) { va_end(args);return open("/dev/null",O_RDWR); }
+    /* Untagged builds bracket VFB rewrites too; this kernel model predates the call. */
+    if(number==BROOK_SYS_WM_BEGIN_SOURCE_WRITE){va_end(args);errno=ENOSYS;return -1;}
     assert(number==0xB07);(void)va_arg(args,long);long op=va_arg(args,long);va_end(args);
     if (op!=SCENE_CTL_CAPTURE_DMABUF) return 0;
     ++calls;errno=result_errno;return result;
@@ -274,7 +284,7 @@ enum offer_fixture {
     OFFER_SAFE, OFFER_DRAIN_FAILED, OFFER_DRAIN_RETRY, OFFER_LIVE_RETIRE,
     OFFER_PEER_TIMEOUT, OFFER_LOCAL_REJECTION,
 };
-static void check_gpu_window_offer(enum offer_fixture mode)
+static void check_gpu_window_offer(enum offer_fixture mode,int nv)
 {
     int clientSockets[2],channel[2];assert(!socketpair(AF_UNIX,SOCK_STREAM,0,clientSockets));
     assert(!socketpair(AF_UNIX,SOCK_SEQPACKET,0,channel));
@@ -292,7 +302,15 @@ static void check_gpu_window_offer(enum offer_fixture mode)
     uint32_t vfb=0;surface.wm_id=1;surface.vfb=&vfb;surface.vfb_w=surface.vfb_h=surface.vfb_stride=1;
     surface.scene_disabled=1;g_surfaces=&surface;
     char path[]="/tmp/brook-offer-test-XXXXXX";g_drm_fd=mkstemp(path);assert(g_drm_fd>=0);unlink(path);assert(!ftruncate(g_drm_fd,4096));
-    g_drm_intel=1;g_gpu_window_channel=channel[0];window_stale=0;
+    g_drm_intel=!nv;
+    int pendingFence[2]={-1,-1};
+    if(nv){
+        g_nv_glass_source=1;g_nv_fd=g_drm_fd;db->nv_bo=123;db->bo_handle=0;
+        g_nv_imports=calloc(1,sizeof(*g_nv_imports));assert(g_nv_imports);
+        g_nv_imports->bo=123;g_nv_imports->refs=1;g_nv_imports->size=4096;
+        if(mode==OFFER_SAFE){assert(!pipe(pendingFence));mock_fence_fd=pendingFence[0];}
+    }
+    g_gpu_window_channel=channel[0];window_stale=0;
     assert(!setenv("BROOK_WAYLAND_INTEL_ASYNC","1",1));assert(!setenv("BROOK_WAYLAND_SNAPSHOT_FENCE","1",1));
     assert(!setenv("BROOK_WAYLAND_GPU_SOCKET","/tmp/fake-consumer",1));
     surface_attach(client,surface.resource,resource,0,0);surface_commit(client,surface.resource);
@@ -352,6 +370,11 @@ static void check_gpu_window_offer(enum offer_fixture mode)
             peer_error=0;
         }
     }
+    if(nv && mode==OFFER_SAFE){
+        intel_pending_poll();assert(g_intel_pending_count==1 && buffer->uses==1 && !buffer->uncertain);
+        wl_display_flush_clients(display);assert(recv(clientSockets[1],wire,sizeof(wire),MSG_DONTWAIT)<0 && errno==EAGAIN);
+        assert(write(pendingFence[1],"x",1)==1);
+    }
     intel_pending_poll();assert(!g_intel_pending_count);
     if(mode==OFFER_DRAIN_FAILED)assert(buffer->uncertain && buffer->uses==1 && view->image->pending_cpu==2);
     else assert(!buffer->uncertain && !buffer->uses && !view->image->pending_cpu);
@@ -398,6 +421,9 @@ static void check_gpu_window_offer(enum offer_fixture mode)
     peer_error=0;
     unsetenv("BROOK_WAYLAND_INTEL_ASYNC");unsetenv("BROOK_WAYLAND_SNAPSHOT_FENCE");unsetenv("BROOK_WAYLAND_GPU_SOCKET");
     wl_client_destroy(client);close(clientSockets[1]);wl_display_destroy(display);
+    if(nv){assert(!g_nv_imports);g_nv_glass_source=0;g_nv_fd=-1;mock_fence_fd=-1;
+        if(pendingFence[0]>=0){close(pendingFence[0]);close(pendingFence[1]);}
+        puts(mode==OFFER_SAFE?"NV_GLASS_SAFE_WAITS_PRODUCER_PASS":"NV_GLASS_LOST_PEER_WITHHOLDS_RELEASE_PASS");}
 }
 /* Version 2: frame callbacks follow PRESENTED, a superseded source is
  * released without a CPU copy, and pixels are taken only on demand. */
@@ -418,7 +444,7 @@ static struct wl_resource *retained_test_buffer(struct wl_client *client,uint32_
     wl_resource_set_implementation(resource,&dmabuf_buffer_impl,db,dmabuf_buffer_destroy);
     return resource;
 }
-static void check_gpu_window_retained(void)
+static void check_gpu_window_retained(int nv)
 {
     int clientSockets[2],channel[2];assert(!socketpair(AF_UNIX,SOCK_STREAM,0,clientSockets));
     assert(!socketpair(AF_UNIX,SOCK_SEQPACKET,0,channel));
@@ -438,13 +464,20 @@ static void check_gpu_window_retained(void)
     uint32_t vfb=sentinel;surface.wm_id=1;surface.vfb=&vfb;surface.vfb_w=surface.vfb_h=surface.vfb_stride=1;
     surface.scene_disabled=1;g_surfaces=&surface;
     char path[]="/tmp/brook-retain-test-XXXXXX";g_drm_fd=mkstemp(path);assert(g_drm_fd>=0);unlink(path);assert(!ftruncate(g_drm_fd,4096));
-    g_drm_intel=1;g_gpu_window_channel=channel[0];window_stale=0;
+    g_drm_intel=!nv;g_gpu_window_channel=channel[0];window_stale=0;
+    if(nv){
+        g_nv_glass_source=1;g_nv_fd=g_drm_fd;
+        g_nv_imports=calloc(1,sizeof(*g_nv_imports));assert(g_nv_imports);
+        g_nv_imports->bo=123;g_nv_imports->refs=2;g_nv_imports->size=4096;
+    }
+    const uint64_t nvSnapshotsBefore=g_nv_snapshots;
     assert(!setenv("BROOK_WAYLAND_INTEL_ASYNC","1",1));assert(!setenv("BROOK_WAYLAND_SNAPSHOT_FENCE","1",1));
     assert(!setenv("BROOK_WAYLAND_GPU_SOCKET","/tmp/fake-consumer",1));
     /* Separate wl_buffer resources can name the same producer allocation. */
     for(unsigned i=0;i<2;++i){
         struct brook_dmabuf_buffer *db=wl_resource_get_user_data(resources[i]);
         db->trace_device=1;db->trace_inode=20;
+        if(nv){db->nv_bo=123;db->bo_handle=0;}
     }
     buffer_trace_start(getpid());
     struct brook_image *images[2];struct BrookGpuWindowPacket offers[2];
@@ -504,6 +537,7 @@ static void check_gpu_window_retained(void)
         assert(offer->attachment==attach->attachment && offer->cycle==release->cycle);
     }
     assert(!trace_event(BUFFER_CPU_COPY,1) && trace_event(BUFFER_CPU_COPY,2));
+    if(nv){assert(g_nv_snapshots==nvSnapshotsBefore+1);puts("NV_GLASS_IMPLICIT_FENCE_AND_SAFE_PASS");}
     buffer_trace_stop();
     FILE *capture=tmpfile();assert(capture && buffer_trace_dump(capture,getpid()));rewind(capture);
     char summary[640];size_t nread=fread(summary,1,sizeof(summary)-1,capture);summary[nread]=0;
@@ -515,6 +549,7 @@ static void check_gpu_window_retained(void)
     close(channel[1]);gpu_window_channel_lost("fixture-close");gpu_window_reap_dead();
     unsetenv("BROOK_WAYLAND_INTEL_ASYNC");unsetenv("BROOK_WAYLAND_SNAPSHOT_FENCE");unsetenv("BROOK_WAYLAND_GPU_SOCKET");
     wl_client_destroy(client);close(clientSockets[1]);wl_display_destroy(display);
+    if(nv){assert(!g_nv_imports);g_nv_glass_source=0;g_nv_fd=-1;}
 }
 /* Version 3: a root DMA-BUF plus a DMA-BUF subsurface is offered as one
  * layered commit (no CPU readback), with a publish number newer than the
@@ -852,7 +887,7 @@ static void check_gpu_window_scaled(void)
  * window's GPU source instead of a CPU readback into the VFB. An unpaired
  * surface and a buffer still waiting for a native resize stay on the CPU
  * path. */
-static void check_gpu_window_xwayland(void)
+static void check_gpu_window_xwayland(int nv)
 {
     int clientSockets[2],channel[2];assert(!socketpair(AF_UNIX,SOCK_STREAM,0,clientSockets));
     assert(!socketpair(AF_UNIX,SOCK_SEQPACKET,0,channel));
@@ -868,7 +903,15 @@ static void check_gpu_window_xwayland(void)
     uint32_t vfb=0;root.wm_id=1;root.vfb=&vfb;root.vfb_w=root.vfb_h=root.vfb_stride=1;
     root.scene_disabled=1;g_surfaces=&root;
     char path[]="/tmp/brook-xwl-test-XXXXXX";g_drm_fd=mkstemp(path);assert(g_drm_fd>=0);unlink(path);assert(!ftruncate(g_drm_fd,4096));
-    g_drm_intel=1;g_gpu_window_channel=channel[0];window_stale=0;
+    g_drm_intel=!nv;
+    if(nv){
+        g_nv_glass_source=1;g_nv_fd=g_drm_fd;
+        g_nv_imports=calloc(1,sizeof(*g_nv_imports));assert(g_nv_imports);
+        g_nv_imports->bo=123;g_nv_imports->refs=3;g_nv_imports->size=4096;
+        struct brook_dmabuf_buffer *db=wl_resource_get_user_data(first);db->nv_bo=123;db->bo_handle=0;
+    }
+    const uint64_t copies=g_nv_snapshots;
+    g_gpu_window_channel=channel[0];window_stale=0;
     assert(!setenv("BROOK_WAYLAND_INTEL_ASYNC","1",1));assert(!setenv("BROOK_WAYLAND_SNAPSHOT_FENCE","1",1));
     assert(!setenv("BROOK_WAYLAND_GPU_SOCKET","/tmp/fake-consumer",1));
     /* Paired and mapped: one GPU offer, no CPU copy, released after SAFE. */
@@ -881,6 +924,7 @@ static void check_gpu_window_xwayland(void)
     struct BrookGpuWindowPacket offer={0};int fds[2];assert(brook_gpu_window_receive(channel[1],&offer,fds)==1);
     assert(offer.type==BROOK_GPU_WINDOW_OFFER && offer.identity.window==1 && offer.width==1 && offer.fourcc==0x34325258);
     close(fds[0]);close(fds[1]);
+    assert(!nv || g_nv_snapshots==copies);
     /* Xwayland pacing: the frame callback is released with the offer, before
      * the renderer reports PRESENTED (BROOK_WAYLAND_XWAYLAND_FRAME). */
     wl_display_flush_clients(display);
@@ -893,6 +937,7 @@ static void check_gpu_window_xwayland(void)
     /* A native resize to 2x2 is pending: the 1x1 buffer is not offered. */
     const uint64_t waits=g_gpu_xwayland_resize_wait;xw.target_width=xw.target_height=2;
     struct wl_resource *second=retained_test_buffer(client,5);
+    if(nv){struct brook_dmabuf_buffer *db=wl_resource_get_user_data(second);db->nv_bo=123;db->bo_handle=0;}
     surface_attach(client,root.resource,second,0,0);surface_commit(client,root.resource);
     view=root.tree.current->value;held=view->image->source;++held->refs;
     intel_pending_poll();
@@ -904,6 +949,7 @@ static void check_gpu_window_xwayland(void)
     /* Unpaired (serial mismatch): not a window root, so no offer. */
     xw.state.serial=10;
     struct wl_resource *third=retained_test_buffer(client,6);
+    if(nv){struct brook_dmabuf_buffer *db=wl_resource_get_user_data(third);db->nv_bo=123;db->bo_handle=0;}
     surface_attach(client,root.resource,third,0,0);surface_commit(client,root.resource);
     view=root.tree.current->value;held=view->image->source;++held->refs;
     intel_pending_poll();
@@ -916,6 +962,8 @@ static void check_gpu_window_xwayland(void)
     close(channel[1]);gpu_window_channel_lost("fixture-close");gpu_window_reap_dead();
     unsetenv("BROOK_WAYLAND_INTEL_ASYNC");unsetenv("BROOK_WAYLAND_SNAPSHOT_FENCE");unsetenv("BROOK_WAYLAND_GPU_SOCKET");
     wl_client_destroy(client);close(clientSockets[1]);wl_display_destroy(display);
+    if(nv){assert(!g_nv_imports);g_nv_glass_source=0;g_nv_fd=-1;
+        assert(g_nv_snapshots==copies+3);puts("NV_GLASS_XWAYLAND_ROLE4_AND_FALLBACK_PASS");}
 }
 /* A Y-tiled Xwayland buffer is offered as a one-layer version 3 commit
  * flagged TILED_Y (never as a version 2 linear offer). */
@@ -1139,18 +1187,19 @@ int main(void)
     check_buffer_trace_capacity();
     check_intel_deferred_surface();
 #ifdef BROOK_DIRECT_TEST
-    source_begins=source_tags=0;check_gpu_window_offer(OFFER_SAFE);
+    source_begins=source_tags=0;check_gpu_window_offer(OFFER_SAFE,0);
     assert(source_begins>0 && source_tags>0);
-    check_gpu_window_offer(OFFER_DRAIN_FAILED);check_gpu_window_offer(OFFER_DRAIN_RETRY);
-    check_gpu_window_offer(OFFER_LIVE_RETIRE);check_gpu_window_offer(OFFER_PEER_TIMEOUT);
-    check_gpu_window_offer(OFFER_LOCAL_REJECTION);
-    check_gpu_window_retained();
+    check_gpu_window_offer(OFFER_DRAIN_FAILED,0);check_gpu_window_offer(OFFER_DRAIN_RETRY,0);
+    check_gpu_window_offer(OFFER_LIVE_RETIRE,0);check_gpu_window_offer(OFFER_PEER_TIMEOUT,0);
+    check_gpu_window_offer(OFFER_LOCAL_REJECTION,0);
+    check_gpu_window_offer(OFFER_SAFE,1);check_gpu_window_offer(OFFER_DRAIN_FAILED,1);
+    check_gpu_window_retained(0);check_gpu_window_retained(1);
     check_gpu_window_layers(SINGLE_SAFE_FIRST);check_gpu_window_layers(GROUP_SAFE_FIRST);
     check_gpu_window_layers(LAYER_SEND_UNCERTAIN);
     check_gpu_window_layers_shm();
     check_gpu_window_opaque();
     check_gpu_window_scaled();
-    check_gpu_window_xwayland();
+    check_gpu_window_xwayland(0);check_gpu_window_xwayland(1);
     check_gpu_window_tiled();
     check_decoration_policy();
     check_intel_direct(0);check_intel_direct(2);check_intel_direct(3);check_intel_direct(1);

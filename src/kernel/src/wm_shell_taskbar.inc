@@ -69,23 +69,12 @@ static int TaskbarPinIndex(int target, int base = TaskbarPinBase)
 
 static int TaskbarPrimaryWindow(const LauncherSnapshot& catalog, const LauncherItem& item)
 {
-    bool uniqueAppId = item.appId[0];
-    if (uniqueAppId) {
-        for (unsigned i = 0; i < catalog.count; ++i) {
-            const auto& other = catalog.items[i];
-            if (other.valid && &other != &item && !strcmp(other.appId, item.appId)) {
-                uniqueAppId = false;
-                break;
-            }
-        }
-    }
     int result = -1;
     for (unsigned i = 0; i < WM_MAX_WINDOWS; ++i) {
         const auto& w = g_windows[i];
         if (!w.proc || !w.visible || !w.focusable) continue;
-        const bool matches = w.taskbarCatalogId[0] ? !strcmp(w.taskbarCatalogId, item.catalogId)
-                                                  : uniqueAppId && !strcmp(w.appId, item.appId);
-        if (!matches) continue;
+        if (!w.taskbarCatalogId[0] && !LauncherWindowIdentityRank(item, w.appId)) continue;
+        if (FindLauncherWindowItem(catalog.items, catalog.count, w.taskbarCatalogId, w.appId) != &item) continue;
         if (w.focused) return int(i);
         if (result < 0 || w.zOrder > g_windows[result].zOrder) result = int(i);
     }
@@ -191,7 +180,9 @@ static TaskbarLayout GetTaskbarLayout(uint32_t screenW, uint32_t screenH)
     return ChromeTaskbarLayoutFor(WmChromeStyle(), screenW, screenH, clock,
                                   __atomic_load_n(&g_agentIndicatorState, __ATOMIC_ACQUIRE) != 0,
                                   WmGetTaskbarMetrics(), ids, total, focused, buildText, g_hudMode == WmHudMode::Compact,
-                                  labels, ShellServiceTrayState().itemCount, ShutdownRestartPromptStatus().pending);
+                                  labels, ShellServiceTrayState().itemCount, ShutdownRestartPromptStatus().pending,
+                                  SystemNotificationsEnabled() &&
+                                      (SystemNoticeHasHistory() || ShellServiceTrayState().historyCount));
 }
 
 // Network indicator. The compositor thread refreshes this cache at most once
@@ -324,12 +315,17 @@ static void WmVolumePopPlay(uint64_t nowMs)
     g_volumePopStartMs = nowMs;
 }
 
+static void WmVolumeKeyPopupTick(uint64_t nowMs);
+static void WmVolumeShowBriefPopup(uint64_t nowMs);
 void WmVolumeFeedbackTick(uint64_t nowMs)
 {
+    static uint32_t hardwareSerial = 0;
+    const uint32_t nextHardwareSerial = AudioHardwareOutputControlSerial();
     const uint32_t serial = AudioUserOutputControlSerial();
     const uint32_t control = AudioOutputControl();
     if (!g_volumeFeedbackPrimed) {
         g_volumeFeedbackPrimed = true; g_volumeFeedbackSerial = serial; g_volumeFeedbackControl = control;
+        hardwareSerial = nextHardwareSerial;
         return;
     }
     if (serial != g_volumeFeedbackSerial) {
@@ -337,7 +333,14 @@ void WmVolumeFeedbackTick(uint64_t nowMs)
         g_volumeFeedbackSerial = serial;
     }
     g_volumeFeedbackControl = control;
+    if (hardwareSerial != nextHardwareSerial) {
+        hardwareSerial = nextHardwareSerial;
+        g_volumeControl = control;
+        WmVolumeShowBriefPopup(nowMs);
+        CompositorMarkDirty();
+    }
     if (g_volumeFeedback.Tick(nowMs)) WmVolumePopPlay(nowMs);
+    WmVolumeKeyPopupTick(nowMs);
     // Release the slot once the 80 ms clip has certainly drained.
     if (g_volumePopStream && nowMs - g_volumePopStartMs > 1000) { AudioMixerClose(g_volumePopStream); g_volumePopStream = 0; }
 }
@@ -364,11 +367,49 @@ static bool WmVolumeIconContains(int32_t mx, int32_t my, uint32_t screenW, uint3
 
 bool WmVolumePopupVisible() { return g_volumePopupOpen; }
 
+// Volume keys show the popup as an OSD for a moment. Only an OSD opened by a
+// key closes itself; touching it with the pointer makes it an ordinary popup.
+static bool g_volumeKeyPopup = false;
+static uint64_t g_volumeKeyPopupUntilMs = 0;
+static constexpr uint64_t VolumeKeyPopupMs = 1500;
+
 void WmVolumePopupClose()
 {
     if (g_taskbarPopupPin.Is(TaskbarPopup::Volume)) return;
     g_volumePopupOpen = false;
     g_volumeDragging = false;
+    g_volumeKeyPopup = false;
+}
+
+static void WmVolumeShowBriefPopup(uint64_t now)
+{
+    if (g_volumePopupOpen) {
+        if (g_volumeKeyPopup) g_volumeKeyPopupUntilMs = now + VolumeKeyPopupMs;
+        return;
+    }
+    // Not over a fullscreen or pointer-captured game, nor the launcher.
+    if (WmTaskbarHidden() || WmPointerCaptureActive() || WmLauncherVisible()) return;
+    WmTrayFlyoutClose();
+    g_volumePopupOpen = true;
+    g_volumeKeyPopup = true;
+    g_volumeKeyPopupUntilMs = now + VolumeKeyPopupMs;
+}
+
+void WmVolumeKey(int direction)
+{
+    const uint32_t current = AudioOutputControl();
+    g_volumeControl = current;  // step from the live value, not a stale cache
+    WmVolumeApply(direction ? TaskbarVolumeWheel(current, direction) : TaskbarVolumeToggleMute(current));
+    WmVolumeShowBriefPopup(ApicTickCount());
+}
+
+static void WmVolumeKeyPopupTick(uint64_t nowMs)
+{
+    if (!g_volumeKeyPopup) return;
+    if (!g_volumePopupOpen) { g_volumeKeyPopup = false; return; }
+    if (g_volumeDragging || g_taskbarPopupPin.Is(TaskbarPopup::Volume) || nowMs < g_volumeKeyPopupUntilMs) return;
+    WmVolumePopupClose();
+    CompositorMarkDirty();
 }
 
 void WmVolumePopupGetRect(uint32_t screenW, uint32_t screenH,
@@ -381,6 +422,7 @@ void WmVolumePopupGetRect(uint32_t screenW, uint32_t screenH,
 bool WmVolumeLeftPress(int32_t mx, int32_t my, uint32_t screenW, uint32_t screenH)
 {
     if (WmTaskbarHidden() || (WmLauncherVisible() && WmTaskbarPopupPinned())) return false;
+    g_volumeKeyPopup = false;  // the pointer took over a key-opened OSD
     if (!g_volumePopupOpen) {
         if (!WmVolumeIconContains(mx, my, screenW, screenH)) return false;
         WmLauncherClose();
@@ -529,8 +571,10 @@ bool WmTrayFlyoutVisible()
     return false;
 }
 
+static void WmBuildFeatureCancel();
 void WmTrayFlyoutClose()
 {
+    WmBuildFeatureCancel();
     if (!g_taskbarPopupPin.Is(g_trayFlyout)) g_trayFlyout = WmTrayFlyout::None;
 }
 
@@ -636,6 +680,484 @@ static void WmCalendarNavigate(int32_t x, int32_t y, uint32_t sw, uint32_t sh)
 }
 
 static uint32_t g_buildPopupFirst;
+static int32_t g_buildScrollRemainder;
+
+struct BuildCatalogPopup {
+    DesktopBuildCatalog::Page page;
+    BootCatalogDesktopRequest request;
+    uint64_t visibleAfter, displayedRevision;
+    char target[48];
+    bool confirmVisible;
+};
+
+static BuildCatalogPopup g_catalogPopup{};
+static SpinLock g_catalogPopupLock;
+static BootCatalogDesktopSnapshot g_catalogSnapshot{};
+static BootCatalogDesktopRequest g_catalogWrite{};
+static bool g_catalogBusy, g_catalogSaving;
+static const char* g_catalogMessage;
+
+static void WmCatalogPopupWorker(void* change)
+{
+    bool restart = false;
+    const int result = change ? BootStickChangeCatalogDesktop(g_catalogWrite, restart) : 0;
+    BootCatalogDesktopSnapshot snapshot{};
+    BootStickReadCatalogDesktop(snapshot);
+
+    const char* message = nullptr;
+    if (change) {
+        if (result == -116) message = "Boot catalog changed. Choose again.";
+        else if (result == -11) message = "Wait for the desktop health check, then accept again.";
+        else if (result == -16) message = "An update is in progress. Try again when it finishes.";
+        else if (result) message = "Could not save the boot selection.";
+        else if (g_catalogWrite.action == BootCatalogDesktopAction::Accept) message = "Build accepted.";
+        else if (g_catalogWrite.action == BootCatalogDesktopAction::Approve) message = "Build approved.";
+        else message = restart ? "Boot selection saved." : "This build is already running.";
+    }
+    SpinLockAcquire(&g_catalogPopupLock);
+    g_catalogSnapshot = snapshot;
+    g_catalogMessage = message;
+    g_catalogBusy = g_catalogSaving = false;
+    SpinLockRelease(&g_catalogPopupLock);
+
+    if (!result && restart) ShutdownDesktopRequest(true);
+    CompositorMarkDirty();
+    CompositorWake();
+}
+
+static void WmQueueCatalogPopup(const BootCatalogDesktopRequest* request = nullptr)
+{
+    if (!BootStickCatalogDesktopAvailable()) return;
+    SpinLockAcquire(&g_catalogPopupLock);
+    if (g_catalogBusy) {
+        SpinLockRelease(&g_catalogPopupLock);
+        return;
+    }
+    if (request) g_catalogWrite = *request;
+    g_catalogBusy = true;
+    g_catalogSaving = request != nullptr;
+    g_catalogMessage = nullptr;
+    SpinLockRelease(&g_catalogPopupLock);
+
+    if (auto* worker = KernelThreadCreate("boot_catalog", WmCatalogPopupWorker,
+                                         request ? &g_catalogWrite : nullptr, 3)) {
+        SchedulerAddProcess(worker);
+    } else {
+        SpinLockAcquire(&g_catalogPopupLock);
+        g_catalogBusy = g_catalogSaving = false;
+        g_catalogMessage = "Could not start the boot catalog worker.";
+        SpinLockRelease(&g_catalogPopupLock);
+    }
+}
+
+static void WmOpenBootGenerations()
+{
+    WmLauncherClose();
+    WmTrayFlyoutClose();
+    WmVolumePopupClose();
+    WmPreferPopup(TaskbarPopup::Build);
+    g_trayFlyout = WmTrayFlyout::Build;
+    g_catalogPopup = {};
+    g_catalogPopup.page = DesktopBuildCatalog::Page::List;
+    g_buildPopupFirst = g_buildScrollRemainder = 0;
+    WmQueueCatalogPopup();
+    CompositorMarkDirty();
+    CompositorWake();
+}
+
+static void WmCaptureBuildCatalog(DesktopBuildCatalog& out)
+{
+    using Catalog = DesktopBuildCatalog;
+    out.supported = BootStickCatalogDesktopAvailable();
+    if (!out.supported) return;
+    out.page = g_catalogPopup.page;
+    out.canSwitch = BootStickCatalogCanSwitch();
+    out.accepting = g_catalogPopup.request.action == BootCatalogDesktopAction::Accept;
+    out.approving = g_catalogPopup.request.action == BootCatalogDesktopAction::Approve;
+    WmStrCopy(out.target, g_catalogPopup.target, sizeof(out.target));
+    SpinLockAcquire(&g_catalogPopupLock);
+    const auto& snap = g_catalogSnapshot;
+    out.revision = g_catalogBusy ? 0 : snap.revision;
+    out.count = g_catalogBusy ? 0 : snap.count;
+    out.canAccept = !g_catalogBusy && snap.running && snap.running == snap.active && snap.trial;
+    out.canApprove = !g_catalogBusy && snap.runningVerified && !snap.approvedDate;
+    const auto approvedDate = snap.approvedDate;
+    out.state = g_catalogSaving ? Catalog::State::Saving : g_catalogBusy ? Catalog::State::Loading :
+                !snap.running ? Catalog::State::Unavailable : snap.running != snap.active ? Catalog::State::Previous :
+                snap.trial ? Catalog::State::Trial : Catalog::State::Confirmed;
+    const char* message = g_catalogMessage;
+    if (!message && out.page == Catalog::Page::List && !out.count)
+        message = g_catalogSaving ? "Saving boot selection..." :
+                  g_catalogBusy ? "Reading boot catalog..." : "Boot catalog unavailable";
+    if (message) WmStrCopy(out.message, message, sizeof(out.message));
+    for (unsigned i = 0; i < out.count; ++i) {
+        const auto& row = snap.rows[i];
+        WmStrCopy(out.rows[i].name, row.name, sizeof(out.rows[i].name));
+        out.rows[i].running = row.id == snap.running;
+        out.rows[i].selected = row.id == snap.active;
+        out.rows[i].verified = row.verifiedOrder != 0;
+        out.rows[i].approved = snap.approvedRows[i] != 0;
+    }
+    SpinLockRelease(&g_catalogPopupLock);
+    if (approvedDate >= 86400 && approvedDate <= 253402214399ull) RtcFormatDate(out.approvedDate, approvedDate);
+}
+
+static void WmPrepareCatalogConfirmation(BootCatalogDesktopAction action, unsigned row)
+{
+    SpinLockAcquire(&g_catalogPopupLock);
+    const auto& snap = g_catalogSnapshot;
+    const bool accept = action == BootCatalogDesktopAction::Accept;
+    const bool approve = action == BootCatalogDesktopAction::Approve;
+    const bool select = action == BootCatalogDesktopAction::Switch;
+    if (g_catalogBusy || !snap.revision || snap.revision != g_catalogPopup.displayedRevision ||
+        (accept && (snap.running != snap.active || !snap.trial)) ||
+        (approve && (!snap.runningVerified || snap.approvedDate)) ||
+        (select && row >= snap.count)) {
+        SpinLockRelease(&g_catalogPopupLock);
+        return;
+    }
+    const uint64_t target = select ? snap.rows[row].id : snap.running;
+    if (select && target == snap.running && target == snap.active) {
+        SpinLockRelease(&g_catalogPopupLock);
+        return;
+    }
+    g_catalogPopup.request = {action, snap.revision, snap.running, target,
+                              snap.running == snap.active ? snap.trial : 0};
+    const char* targetName = select ? snap.rows[row].name : g_buildPayloadId;
+    for (unsigned i = 0; !select && i < snap.count; ++i) {
+        if (snap.rows[i].id == target) {
+            targetName = snap.rows[i].name;
+            break;
+        }
+    }
+    WmStrCopy(g_catalogPopup.target, targetName[0] ? targetName : "Running build", sizeof(g_catalogPopup.target));
+    SpinLockRelease(&g_catalogPopupLock);
+    g_catalogPopup.page = DesktopBuildCatalog::Page::Confirm;
+    g_catalogPopup.confirmVisible = false;
+    g_buildPopupFirst = 0;
+    CompositorMarkDirty();
+    CompositorWake();
+}
+
+static bool WmCatalogPopupKey(const InputEvent& event)
+{
+    using Page = DesktopBuildCatalog::Page;
+    if (g_catalogPopup.page != Page::Confirm) return false;
+    if (event.origin != InputOrigin::LocalDevice || event.type != InputEventType::KeyPress ||
+        !g_catalogPopup.confirmVisible || event.sequence <= g_catalogPopup.visibleAfter) return true;
+    if (event.scanCode != 0x1c && event.scanCode != 0x01) return true;
+    const auto request = g_catalogPopup.request;
+    g_catalogPopup.page = request.action == BootCatalogDesktopAction::Switch ? Page::List : Page::Summary;
+    if (event.scanCode == 0x1c) WmQueueCatalogPopup(&request);
+    g_buildPopupFirst = 0;
+    CompositorMarkDirty();
+    CompositorWake();
+    return true;
+}
+
+struct WmFeatureEdit {
+    uint64_t revision;
+    uint64_t visibleAfter;
+    unsigned index;
+    unsigned length;
+    char value[DesktopBuildFeatures::ValueSize];
+    char effective[NvRuntimeFeatureValueSize];
+    bool active, visible, replace;
+};
+static WmFeatureEdit g_featureEdit{}, g_featureWrite{};
+static bool g_featureWriting;
+static int g_featureResult;
+struct WmRuntimeFeatureUndo {
+    char before[NvRuntimeFeatureValueSize];
+    char after[NvRuntimeFeatureValueSize];
+};
+static WmRuntimeFeatureUndo g_runtimeFeatureUndo[features::kFlagCount]{};
+static bool g_featureHistoryOpen;
+static SpinLock g_featureHistoryLock;
+static DesktopBuildFeatureArchive g_featureHistory{};
+
+static void WmHistoryValue(BootText& text, features::Text value)
+{
+    if (!value.data) { text.Add("Image default"); return; }
+    if (!value.size) { text.Add("(empty)"); return; }
+    char item[DesktopBuildFeatures::ValueSize]{};
+    const auto size = value.size < sizeof(item) ? value.size : sizeof(item) - 1;
+    memcpy(item, value.data, size);
+    text.Add(item);
+}
+
+static void WmFeatureHistoryWorker(void* arg)
+{
+    using namespace features;
+    BootFeatureHistoryPage page;
+    const int result = BootFeaturesReadHistory(reinterpret_cast<uintptr_t>(arg), page);
+    DesktopBuildFeatureArchive view{};
+    view.index = page.index;
+    view.slots = page.count;
+    BootText text(view.text, sizeof(view.text));
+    if (result) {
+        text.Add(result == -2 && !page.count ? "No earlier trials have been archived." :
+                 result == -74 ? "This archive entry is corrupt." :
+                 result == -16 ? "Boot stick busy. Reopen history to retry." :
+                                 "Could not read feature history.");
+    } else {
+        const auto& trial = page.entry.outcome.trial;
+        text.Add("Gen "); text.Number(trial.proposal.generation);
+        text.Add(trial.attempt == kRuntimeCommit ? " saved live" :
+                 trial.phase == TrialPhase::Kept ? " kept" : " reverted");
+        if (page.proposedAvailable) {
+            text.Add(page.proposed.origin == Origin::SignedRemote ? " / signed request" : " / local request");
+            text.Add("\nBy ");
+            WmHistoryValue(text, page.proposed.actor);
+            const auto requested = page.proposed.requestedAt;
+            text.Add(" / ");
+            if (requested >= 86400 && requested <= 253402214399ull) {
+                char date[11]{}, time[9]{};
+                RtcFormatDate(date, requested);
+                RtcFormatTime(time, requested, true);
+                text.Add(date); text.Add(" "); text.Add(time);
+            } else {
+                text.Add("Unix time "); text.Number(requested);
+            }
+        } else text.Add("\nRequest details unavailable.");
+        if (!page.beforeAvailable || !page.proposedAvailable) {
+            text.Add("\nSettings comparison unavailable.");
+        } else {
+            bool changed = false;
+            for (unsigned index = 0; index < kFlagCount; ++index) {
+                const auto before = page.before.saved[index], proposed = page.proposed.saved[index];
+                if ((before.data != nullptr) == (proposed.data != nullptr) && Matches(before, proposed)) continue;
+                changed = true;
+                text.Add("\n"); text.Add(kFlags[index].name);
+                text.Add("\nFrom "); WmHistoryValue(text, before);
+                text.Add("\n"); text.Add(trial.phase == TrialPhase::Kept ? "To " : "Tried ");
+                WmHistoryValue(text, proposed);
+            }
+            if (!changed) text.Add("\nNo override values changed.");
+        }
+    }
+    SpinLockAcquire(&g_featureHistoryLock);
+    g_featureHistory = view;
+    SpinLockRelease(&g_featureHistoryLock);
+    CompositorMarkDirty();
+    CompositorWake();
+}
+
+static void WmOpenFeatureHistory(uint64_t index)
+{
+    g_featureHistoryOpen = true;
+    g_buildPopupFirst = 0;
+    SpinLockAcquire(&g_featureHistoryLock);
+    if (g_featureHistory.busy) {
+        SpinLockRelease(&g_featureHistoryLock);
+        return;
+    }
+    g_featureHistory = {};
+    g_featureHistory.busy = true;
+    WmStrCopy(g_featureHistory.text, "Reading feature history...", sizeof(g_featureHistory.text));
+    SpinLockRelease(&g_featureHistoryLock);
+    if (auto* thread = KernelThreadCreate("feature_history", WmFeatureHistoryWorker,
+                                           reinterpret_cast<void*>(index), 3)) {
+        SchedulerAddProcess(thread);
+    } else {
+        SpinLockAcquire(&g_featureHistoryLock);
+        g_featureHistory.busy = false;
+        WmStrCopy(g_featureHistory.text, "Could not read feature history.", sizeof(g_featureHistory.text));
+        SpinLockRelease(&g_featureHistoryLock);
+    }
+    CompositorMarkDirty();
+    CompositorWake();
+}
+
+
+static void WmBuildFeatureCancel()
+{
+    g_featureEdit = {};
+    g_featureHistoryOpen = false;
+    g_catalogPopup = {};
+}
+
+static void WmStageFeatureWorker(void*)
+{
+    const auto& edit = g_featureWrite;
+    const bool runtime = features::kFlags[edit.index].phase == features::Phase::Runtime;
+    int result = BootStickStageLocalFeature(edit.revision, edit.index, edit.value, edit.length,
+                                           runtime ? edit.effective : nullptr);
+    if (runtime && !result) {
+        if (strcmp(edit.effective, edit.value)) {
+            auto& undo = g_runtimeFeatureUndo[edit.index];
+            WmStrCopy(undo.before, edit.effective, sizeof(undo.before));
+            WmStrCopy(undo.after, edit.value, sizeof(undo.after));
+        }
+        result = 1;
+    }
+    __atomic_store_n(&g_featureResult, result, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_featureWriting, false, __ATOMIC_RELEASE);
+    CompositorMarkDirty();
+    CompositorWake();
+}
+
+bool WmBuildFeatureKey(const InputEvent& event)
+{
+    if (WmCatalogPopupKey(event)) return true;
+    auto& edit = g_featureEdit;
+    if (!edit.active) return false;
+    if (event.origin != InputOrigin::LocalDevice || event.type != InputEventType::KeyPress ||
+        event.sequence <= edit.visibleAfter) return true;
+
+    if (event.scanCode == 0x01) WmBuildFeatureCancel();
+    else if (event.scanCode == 0x1c) {
+        if (!edit.visible) return true;
+        if (!features::ValidateValue(features::kFlags[edit.index], {edit.value, edit.length})) {
+            __atomic_store_n(&g_featureResult, -22, __ATOMIC_RELAXED);
+        } else {
+            g_featureWrite = edit;
+            __atomic_store_n(&g_featureWriting, true, __ATOMIC_RELEASE);
+            if (auto* thread = KernelThreadCreate("feature_stage", WmStageFeatureWorker, nullptr, 3)) {
+                WmBuildFeatureCancel();
+                SchedulerAddProcess(thread);
+            } else {
+                __atomic_store_n(&g_featureResult, -12, __ATOMIC_RELAXED);
+                __atomic_store_n(&g_featureWriting, false, __ATOMIC_RELEASE);
+            }
+        }
+    } else if (event.scanCode == 0x3c && edit.effective[0]) { // F2
+        const auto& undo = g_runtimeFeatureUndo[edit.index];
+        if (undo.before[0] && !strcmp(edit.effective, undo.after)) {
+            WmStrCopy(edit.value, undo.before, sizeof(edit.value));
+            edit.length = strlen(edit.value);
+            edit.visible = false;
+            edit.replace = true;
+        }
+    } else if (event.scanCode == 0x0e || (event.ascii >= 32 && event.ascii <= 126)) {
+        if (edit.replace) { edit.length = 0; edit.replace = false; }
+        if (event.scanCode == 0x0e) {
+            if (edit.length) --edit.length;
+        } else if (edit.length + 1 < sizeof(edit.value)) {
+            edit.value[edit.length++] = event.ascii;
+        }
+        edit.value[edit.length] = 0;
+        edit.visible = false;
+        __atomic_store_n(&g_featureResult, 0, __ATOMIC_RELAXED);
+    }
+    CompositorMarkDirty();
+    CompositorWake();
+    return true;
+}
+
+static bool WmFeatureEditable(const features::Flag& flag, bool nvidia, bool intel)
+{
+    const char* name = flag.name;
+    if (flag.platform == features::Platform::Intel) return intel && !strcmp(name, "dell-gpu-prompt-wake");
+    if (flag.platform == features::Platform::Nvidia) return nvidia &&
+        (!strncmp(name, "nv-drm-bar1-", 12) || !strcmp(name, "nv-drm-pages") ||
+         !strcmp(name, "nv-drm-gart-l2cache") || !strcmp(name, "nv-drm-completion-irq") ||
+         flag.phase == features::Phase::Runtime);
+    return !strcmp(name, "ext2-writeback-mib") || !strcmp(name, "ext2-stream-io");
+}
+
+static void WmBuildFeatureInfo(DesktopBuildFeatures& view)
+{
+    using namespace features;
+    const auto status = BootFeaturesStatus();
+    if (!status.hasEsp) return;
+    view.shown = true;
+    if (g_featureHistoryOpen) {
+        SpinLockAcquire(&g_featureHistoryLock);
+        view.archive = g_featureHistory;
+        SpinLockRelease(&g_featureHistoryLock);
+        view.archive.open = true;
+        return;
+    }
+    view.busy = __atomic_load_n(&g_featureWriting, __ATOMIC_ACQUIRE);
+    view.revision = status.journal.revision;
+    view.proposal = status.journal.trial.proposal.generation;
+    const auto phase = status.journal.trial.phase;
+    const bool pending = phase == TrialPhase::Pending || phase == TrialPhase::Booting;
+    const int result = __atomic_load_n(&g_featureResult, __ATOMIC_RELAXED);
+    const char* state = view.busy ? "Applying feature change..." :
+                        result == 1 && !pending ? "Saved and applied" :
+                        result == -22 ? "Enter a valid value." :
+                        result == -116 ? "Setting changed. Reopen and try again." :
+                        result == -16 ? "Busy. Reopen and try again." :
+                        result < 0 ? "Could not apply change. Try again." :
+                        status.safe ? "Safe mode - image defaults" :
+                        phase == TrialPhase::Pending ? "Pending restart" :
+                        phase == TrialPhase::Booting ? "Provisional boot" :
+                        phase == TrialPhase::Kept && status.journal.trial.attempt == kRuntimeCommit ? "Saved live" :
+                        phase == TrialPhase::Kept ? "Kept" :
+                        phase == TrialPhase::Reverted ? "Reverted" : "Image defaults";
+    WmStrCopy(view.state, state, sizeof(view.state));
+    BootText history(view.history, sizeof(view.history));
+    if (view.proposal) {
+        history.Add("Gen "); history.Number(view.proposal);
+        if (phase == TrialPhase::Pending) history.Add(" pending");
+        if (phase == TrialPhase::Booting) history.Add(" booting");
+        if (phase == TrialPhase::Kept) history.Add(" kept");
+        if (phase == TrialPhase::Reverted) history.Add(" reverted");
+        if (status.proposalActor[0]) { history.Add(" / "); history.Add(status.proposalActor); }
+        if (status.proposalRequestedAt) {
+            char date[11]{};
+            RtcFormatDate(date, status.proposalRequestedAt);
+            history.Add(" / "); history.Add(date);
+        }
+    } else history.Add(status.localChanges ? "Select a setting to edit." : "Feature changes unavailable on this boot.");
+    const bool nvidia = NvDrmNodeEnabled(), intel = BdwGopObserveRead().inventory;
+    for (unsigned i = 0; i < kFlagCount; ++i) {
+        auto& display = view.values[i];
+        if (!WmFeatureEditable(kFlags[i], nvidia, intel)) continue;
+        view.available |= AdmissionMask{1} << i;
+        char effective[NvRuntimeFeatureValueSize]{};
+        const bool runtime = kFlags[i].phase == Phase::Runtime;
+        const bool live = runtime && !NvGspRuntimeFeatureRead(i, effective);
+        const auto saved = runtime ? (live ? Text{effective, Length(effective)} : Text{}) : status.selected.saved[i];
+        display.present = saved.data != nullptr;
+        display.truncated = saved.size >= sizeof(display.text);
+        const auto count = display.truncated ? sizeof(display.text) - 1 : saved.size;
+        if (count) memcpy(display.text, saved.data, count);
+        if (status.localChanges && !view.busy && !pending && (!runtime || live))
+            view.editable |= AdmissionMask{1} << i;
+    }
+    view.editing = g_featureEdit.active;
+    if (view.editing) {
+        view.editingIndex = g_featureEdit.index;
+        WmStrCopy(view.proposed, g_featureEdit.value, sizeof(view.proposed));
+        if (g_featureEdit.effective[0]) {
+            const auto& undo = g_runtimeFeatureUndo[g_featureEdit.index];
+            const bool canUndo = undo.before[0] && !strcmp(g_featureEdit.effective, undo.after);
+            WmStrCopy(view.history, canUndo ? "F2 restores previous value for review." :
+                       "Applies now and stays on restart.", sizeof(view.history));
+        }
+    }
+}
+
+static void WmBuildBeginFeatureEdit(const DesktopBuildFeatures& view, unsigned index)
+{
+    using namespace features;
+    const auto status = BootFeaturesStatus();
+    if (status.journal.revision != view.revision) return;
+    const auto& flag = kFlags[index];
+    WmFeatureEdit edit{};
+    auto value = status.selected.saved[index];
+    if (flag.phase == Phase::Runtime) {
+        if (NvGspRuntimeFeatureRead(index, edit.effective)) return;
+        value = {edit.effective, Length(edit.effective)};
+    }
+    edit.active = true;
+    edit.replace = true;
+    edit.index = index;
+    edit.revision = view.revision;
+    edit.visibleAfter = InputLatestSequence();
+    if (!value.data) value = {flag.currentDefault, Length(flag.currentDefault)};
+    // Offer the opposite of the current switch. The preview can also be
+    // edited directly, including the numeric and program-list inputs.
+    if (flag.kind == Kind::Switch) value = Matches(value, "on") ? Text{"off", 3} : Text{"on", 2};
+    edit.length = unsigned(value.size);
+    for (unsigned i = 0; i < edit.length; ++i) edit.value[i] = value.data[i];
+    g_featureEdit = edit;
+    g_buildPopupFirst = 0;
+    __atomic_store_n(&g_featureResult, 0, __ATOMIC_RELAXED);
+}
 
 static DesktopBuildInfo WmBuildInformation(uint64_t uptimeMs)
 {
@@ -650,6 +1172,8 @@ static DesktopBuildInfo WmBuildInformation(uint64_t uptimeMs)
     if (g_buildPayloadId[0]) WmStrCopy(info.id, g_buildPayloadId, sizeof(info.id));
     else if (kernelKnown) WmStrCopy(info.id, id, sizeof(info.id));
     for (; *id; ++id) if (*id == '+') info.kernelDirty = true;
+    WmBuildFeatureInfo(info.features);
+    WmCaptureBuildCatalog(info.catalog);
     return info;
 }
 
@@ -659,16 +1183,83 @@ static ChromeBuildPopupLayout WmBuildPopupLayout(uint32_t sw, uint32_t sh, const
     auto anchor = bar.build;
     const bool pinned = g_taskbarPopupPin.Is(TaskbarPopup::Build);
     if (!anchor.w && pinned) anchor = {int(sw) - int(WmMetric(16)), bar.y, int(WmMetric(16)), 1};
-    return ChromeBuildPopupLayoutFor(WmChromeStyle(), anchor, int(sw), bar.y, info, pinned);
+    return ChromeBuildPopupLayoutFor(WmChromeStyle(), anchor, int(sw), bar.y, info, pinned, g_buildNotes.text);
 }
 
 static void WmBuildPopupNavigate(int32_t x, int32_t y, uint32_t sw, uint32_t sh)
 {
-    const auto layout = WmBuildPopupLayout(sw, sh, WmBuildInformation(ApicTickCount()));
+    const auto info = WmBuildInformation(ApicTickCount());
+    const auto layout = WmBuildPopupLayout(sw, sh, info);
+    using Page = DesktopBuildCatalog::Page;
+    if (info.features.editing || info.catalog.page == Page::Confirm) return;
+    if (layout.body.contains(x, y)) {
+        auto row = DesktopDiskPageFirst(g_buildPopupFirst, layout.totalRows, layout.pageRows) +
+                   unsigned((y - layout.body.y) / layout.rowHeight);
+        if (info.catalog.page == Page::List) {
+            if (row == 1) {
+                g_catalogPopup.page = Page::Summary;
+                g_buildPopupFirst = 0;
+                CompositorMarkDirty();
+                CompositorWake();
+            } else if (row >= 2 && row - 2 < info.catalog.count) {
+                WmPrepareCatalogConfirmation(BootCatalogDesktopAction::Switch, row - 2);
+            }
+            return;
+        }
+        const unsigned catalogRows = info.catalog.SummaryRows();
+        if (row < catalogRows) {
+            if (row == 1) {
+                if (info.catalog.canAccept) WmPrepareCatalogConfirmation(BootCatalogDesktopAction::Accept, 0);
+                else if (info.catalog.canApprove) WmPrepareCatalogConfirmation(BootCatalogDesktopAction::Approve, 0);
+                else if (info.catalog.canSwitch) WmOpenBootGenerations();
+            }
+            return;
+        }
+        if (!info.features.shown) return;
+        row -= catalogRows;
+        if (info.features.archive.open) {
+            if (row == DesktopBuildFeatures::ArchiveBackRow) {
+                g_featureHistoryOpen = false;
+                g_buildPopupFirst = 0;
+                CompositorMarkDirty();
+                CompositorWake();
+            } else if (row == DesktopBuildFeatures::ArchiveOlderRow && info.features.archive.Older()) {
+                WmOpenFeatureHistory(info.features.archive.index - 1);
+            } else if (row == DesktopBuildFeatures::ArchiveNewerRow && info.features.archive.Newer()) {
+                WmOpenFeatureHistory(info.features.archive.index + 1);
+            }
+            return;
+        }
+        if (row == DesktopBuildFeatures::ArchiveButtonRow) {
+            WmOpenFeatureHistory(~uint64_t{0});
+            return;
+        }
+        if (row >= DesktopBuildFeatures::FirstSettingRow) {
+            unsigned slot = (row - DesktopBuildFeatures::FirstSettingRow) / 2;
+            for (unsigned index = 0; index < features::kFlagCount; ++index) {
+                const auto bit = features::AdmissionMask{1} << index;
+                if (!(info.features.available & bit)) continue;
+                if (slot) { --slot; continue; }
+                if (info.features.editable & bit) WmBuildBeginFeatureEdit(info.features, index);
+                return;
+            }
+        }
+    }
     const int64_t step = layout.previous.contains(x, y) ? -int64_t(layout.pageRows) :
                          layout.next.contains(x, y) ? int64_t(layout.pageRows) : 0;
     if (step)
         g_buildPopupFirst = DesktopDiskPageStep(g_buildPopupFirst, layout.totalRows, layout.pageRows, step);
+}
+
+bool WmBuildFlyoutScroll(int32_t x, int32_t y, int delta120, uint32_t sw, uint32_t sh)
+{
+    if (WmTaskbarPopupAt(x, y, sw, sh) != TaskbarPopup::Build) return false;
+    if (g_featureEdit.active || g_catalogPopup.page == DesktopBuildCatalog::Page::Confirm) return true;
+    const auto layout = WmBuildPopupLayout(sw, sh, WmBuildInformation(ApicTickCount()));
+    const int64_t movement = g_buildScrollRemainder + int64_t(delta120);
+    g_buildScrollRemainder = int32_t(movement % 120);
+    g_buildPopupFirst = DesktopDiskPageStep(g_buildPopupFirst, layout.totalRows, layout.pageRows, -(movement / 120));
+    return true;
 }
 
 static DesktopRect WmTrayFlyoutLayout(uint32_t sw, uint32_t sh, TaskbarPopup popup);
@@ -734,10 +1325,15 @@ bool WmTrayFlyoutPress(int32_t mx, int32_t my, uint32_t sw, uint32_t sh)
     }
     if ((g_trayFlyout == WmTrayFlyout::None || g_taskbarPopupPin.Is(g_trayFlyout)) &&
         next == WmTrayFlyout::None) return false;
+    WmBuildFeatureCancel();
     g_trayFlyout = next == g_trayFlyout ? WmTrayFlyout::None : next;
     if (g_trayFlyout != WmTrayFlyout::None) {
         if (g_trayFlyout == WmTrayFlyout::Calendar) g_calendarMonth = {};
-        if (g_trayFlyout == WmTrayFlyout::Build) g_buildPopupFirst = 0;
+        if (g_trayFlyout == WmTrayFlyout::Build) {
+            g_buildPopupFirst = 0;
+            g_buildScrollRemainder = 0;
+            WmQueueCatalogPopup();
+        }
         if (WmDiskFlyoutSelected()) g_diskPopupFirst = g_diskScrollRemainder = 0;
         if (WmDetailedStatsSelected() == DesktopStatsPanel::CpuMemory) {
             g_cpuFirstRow = g_cpuScrollRemainder = g_statsContentOffset = 0;
@@ -783,8 +1379,10 @@ static DesktopRect WmTrayFlyoutLayout(uint32_t sw, uint32_t sh, TaskbarPopup pop
     if (!anchor.w && g_taskbarPopupPin.Is(popup))
         anchor = {int(sw) - int(WmMetric(16)), l.y, int(WmMetric(16)), 1};
     const int gap = WmMetric(ChromeShellMetrics::PanelMargin);
+    nvtelem::Sample gpu;
+    const bool gpuRows = popup == TaskbarPopup::Temperature && NvGpuTelemetryRead(&gpu);
     const int h = ChromeTrayFlyoutHeight(WmChromeStyle(), popup == TaskbarPopup::Network, WmTrayFlyoutLive(popup),
-                                         WmTrayFlyoutPowerRows(popup));
+                                         WmTrayFlyoutPowerRows(popup), gpuRows);
     if (!anchor.w || l.y < h + 2 * gap || sw < WmMetric(180)) return {};
     // 304 wide, centred on its tray target and kept 8 px from the screen
     // edge and the taskbar (as the prototype's fly()).
@@ -1003,6 +1601,18 @@ static void WmCaptureTrayFlyout(const WmShellSurface& surface, uint32_t sw, uint
         snapshot.buildPopup = true;
         snapshot.buildLayout = layout;
         snapshot.buildInfo = info;
+        g_catalogPopup.displayedRevision = info.catalog.revision;
+        if (info.catalog.page == DesktopBuildCatalog::Page::Confirm &&
+            !g_catalogPopup.confirmVisible && layout.pageRows >= 4) {
+            g_catalogPopup.visibleAfter = InputLatestSequence();
+            g_catalogPopup.confirmVisible = true;
+        }
+        if (g_featureEdit.active && !g_featureEdit.visible &&
+            layout.pageRows >= DesktopBuildFeatures::PreviewRows(g_featureEdit.length, layout.columns)) {
+            g_featureEdit.visibleAfter = InputLatestSequence();
+            g_featureEdit.visible = true;
+        }
+        snapshot.buildNotes = g_buildNotes;
         if (layout.pageRows)
             g_buildPopupFirst = DesktopDiskPageFirst(g_buildPopupFirst, layout.totalRows, layout.pageRows);
         snapshot.buildFirstRow = g_buildPopupFirst;
@@ -1117,9 +1727,23 @@ static void WmCaptureTrayFlyout(const WmShellSurface& surface, uint32_t sw, uint
         // Rows the rect was not sized for (PL1 first published after the
         // layout ran) wait for the next frame rather than overflow the panel.
         const auto power = WmPowerModel();
-        if (snapshot.telemetry.thermal &&
-            ChromeTrayFlyoutHeight(WmChromeStyle(), false, true, ChromePowerRows(power)) == rect.h)
+        const bool cpu = snapshot.telemetry.thermal;
+        nvtelem::Sample gpu;
+        const bool gpuRows = NvGpuTelemetryRead(&gpu);
+        const unsigned powerRows = cpu ? ChromePowerRows(power) : 0;
+        const int height = ChromeTrayFlyoutHeight(WmChromeStyle(), false, cpu, powerRows, gpuRows);
+        if (height != rect.h) { snapshot.kind = ChromeShellKind::None; return; }
+        if (cpu)
             snapshot.telemetry.power = power;
+        if (gpuRows) {
+            BootText sensor(snapshot.detail, sizeof(snapshot.detail));
+            if (gpu.temp_mc == nvtelem::kNoTemp) sensor.Add("Unavailable");
+            else {
+                sensor.Number(uint32_t(gpu.temp_mc + 500) / 1000);
+                sensor.Add(" " BROOK_CHROME_DEGREE "C");
+            }
+            nvtelem::FormatPopupActivity(gpu, snapshot.text, sizeof(snapshot.text));
+        }
     }
     else if (snapshot.networkConnected) {
         snapshot.telemetry.stats.downBytesPerSecond = WmShellRate(source.stats.downBytesPerSecond);
@@ -1431,18 +2055,7 @@ int WmTaskbarHitTest(int32_t mx, int32_t my, uint32_t screenW, uint32_t screenH)
 
 static const LauncherItem* TaskbarWindowItem(const Window& window, const LauncherSnapshot& catalog)
 {
-    const LauncherItem* byAppId = nullptr;
-    bool ambiguous = false;
-    for (unsigned i = 0; i < catalog.count; ++i) {
-        const auto& item = catalog.items[i];
-        if (!item.valid) continue;
-        if (window.taskbarCatalogId[0] && !strcmp(window.taskbarCatalogId, item.catalogId)) return &item;
-        if (window.appId[0] && item.appId[0] && !strcmp(window.appId, item.appId)) {
-            ambiguous |= byAppId != nullptr;
-            byAppId = &item;
-        }
-    }
-    return ambiguous ? nullptr : byAppId;
+    return FindLauncherWindowItem(catalog.items, catalog.count, window.taskbarCatalogId, window.appId);
 }
 
 bool WmTaskbarStatsContains(int32_t x, int32_t y, uint32_t sw, uint32_t sh)
@@ -1545,7 +2158,7 @@ void WmGetShellTrayGeometry(uint32_t sw, uint32_t sh, int32_t x, int32_t y, WmSh
     g_taskbarPopupPin.RetainAppMenu(owner);
     const auto style = WmChromeStyle();
     const auto hud = WmInteractiveHudLayout(sw, sh);
-    if (tray.notice.id) {
+    if (!SystemNotificationsEnabled() && tray.notice.id) {
         const auto notice = ChromeNoticeRect(style, sw, WmDesktopHeight(sh), tray.notice.actionCount);
         if (hud.w <= 0 || notice.x >= hud.x + hud.w || hud.x >= notice.x + notice.w ||
             notice.y >= hud.y + hud.h || hud.y >= notice.y + notice.h)
@@ -1602,7 +2215,7 @@ bool WmShellTrayPointer(uint32_t sw, uint32_t sh, int32_t x, int32_t y,
     if (WindowMenuPointer(sw, sh, x, y, pressed, button) ||
         TaskbarContextMenuPointer(sw, sh, x, y, pressed, button)) return true;
     const auto& tray = ShellServiceTrayState();
-    if (!tray.itemCount && !tray.notice.id) return false;
+    if (!tray.itemCount && (SystemNotificationsEnabled() || !tray.notice.id)) return false;
     WmShellTrayGeometry geometry{};
     WmGetShellTrayGeometry(sw, sh, x, y, geometry);
     const auto style = WmChromeStyle();
@@ -1629,13 +2242,13 @@ bool WmShellTrayPointer(uint32_t sw, uint32_t sh, int32_t x, int32_t y,
         }
         return true;
     }
-    if (geometry.notice.contains(x, y) && !WmLauncherVisible() && !WmVolumePopupVisible() && !WmTrayFlyoutVisible()) {
+    if (!SystemNotificationsEnabled() && geometry.notice.contains(x, y) &&
+        !WmLauncherVisible() && !WmVolumePopupVisible() && !WmTrayFlyoutVisible()) {
         if (pressed && !button) {
-            if (ChromeNoticeCloseRect(style, geometry.notice).contains(x, y))
-                send(TrayInputKind::CloseNotice, tray.notice.id, 0);
-            for (uint32_t i = 0; i < tray.notice.actionCount; ++i)
-                if (ChromeNoticeActionRect(style, geometry.notice, tray.notice.actionCount, i).contains(x, y))
-                    send(TrayInputKind::NoticeAction, tray.notice.id, i);
+            const auto action = ChromeNoticeHit(style, geometry.notice, tray.notice.actionCount, x, y);
+            if (action >= -1)
+                ShellServiceQueueTrayInput({action < 0 ? TrayInputKind::CloseNotice :
+                    TrayInputKind::NoticeAction, tray.notice.id, action, int32_t(tray.noticeRevision), 0});
         }
         return true;
     }
@@ -1654,6 +2267,139 @@ bool WmShellTrayPointer(uint32_t sw, uint32_t sh, int32_t x, int32_t y,
     return true;
 }
 
+// The compositor owns this snapshot. Buttons use the same IDs and geometry
+// as the accepted display list, including replacements at identical positions.
+static struct {
+    ChromeNoticeCard cards[NoticeStackLimit];
+    DesktopRect rects[NoticeStackLimit];
+    ChromeNoticeHistoryItem history[NoticeHistoryLimit];
+    DesktopRect bounds;
+    uint32_t count, historyCount;
+    uint64_t key;
+    bool visible, centre;
+} g_notificationFrame;
+static bool g_notificationHistoryOpen;
+static uint32_t g_notificationHistoryOffset;
+
+bool WmNotificationSurface(uint32_t sw, uint32_t sh, WmShellSurface& surface)
+{
+    auto& frame = g_notificationFrame;
+    frame = {};
+    if (!SystemNotificationsEnabled() || !g_wmActive || WmLauncherVisible() ||
+        WmVolumePopupVisible() || WmTrayFlyoutVisible()) return false;
+    const auto& app = ShellServiceTrayState();
+    const auto style = WmChromeStyle();
+    const uint32_t height = WmDesktopHeight(sh);
+    frame.key = 0xcbf29ce484222325ull;
+    const auto mix = [&](uint64_t value){frame.key = (frame.key ^ value) * 0x100000001b3ull;};
+    if (g_notificationHistoryOpen) {
+        frame.centre = true;
+        ChromeNoticeHistoryItem system[NoticeHistoryLimit]{};
+        const auto systemCount = SystemNoticeHistory(system, NoticeHistoryLimit);
+        const uint32_t count = systemCount + app.historyCount;
+        auto& offset = g_notificationHistoryOffset;
+        if (offset >= count) offset = count ? count - 1 : 0;
+        frame.bounds = ChromeNoticeHistoryRect(style, sw, height, count - offset);
+        if (!frame.bounds.w) return false;
+        uint32_t si = 0, ai = 0, skip = offset;
+        while ((si < systemCount || ai < app.historyCount) && frame.historyCount < NoticeHistoryLimit) {
+            const bool useSystem = ai == app.historyCount ||
+                (si < systemCount && system[si].tick >= app.history[ai].tick);
+            const auto& row = useSystem ? system[si++] : app.history[ai++];
+            if (skip) { --skip; continue; }
+            frame.history[frame.historyCount++] = row;
+            mix(row.tick); mix(uint64_t(row.state));
+            for (const auto ch : row.title) mix(uint8_t(ch));
+            for (const auto ch : row.app) mix(uint8_t(ch));
+        }
+    } else {
+        ChromeNoticeCard system[NoticeStackLimit]{};
+        const auto systemCount = SystemNoticeStack(system, NoticeStackLimit);
+        uint32_t si = 0, ai = 0;
+        int bottom = 0;
+        while ((si < systemCount || ai < app.noticeCount) && frame.count < NoticeStackLimit) {
+            const bool useSystem = ai == app.noticeCount ||
+                (si < systemCount && system[si].severity >= app.notices[ai].severity);
+            const auto& card = useSystem ? system[si++] : app.notices[ai++];
+            const auto rect = ChromeNoticeStackRect(style, sw, height, card.content.actionCount, bottom);
+            if (!rect.w) break;
+            if (!frame.count) frame.bounds = rect;
+            bottom = rect.y + rect.h;
+            frame.bounds.h = bottom - frame.bounds.y;
+            frame.cards[frame.count] = card;
+            frame.rects[frame.count++] = rect;
+            mix(card.content.id); mix(card.revision);
+        }
+    }
+    const auto& bounds = frame.bounds;
+    if (!bounds.w) return false;
+    surface = {frame.centre ? WmShellSurfaceKind::NotificationHistory : WmShellSurfaceKind::Notification,
+               bounds.x, bounds.y, uint32_t(bounds.w), uint32_t(bounds.h), true};
+    return true;
+}
+
+uint64_t WmNotificationKey()
+{
+    if (SystemNotificationsEnabled()) return g_notificationFrame.key;
+    const auto& tray = ShellServiceTrayState();
+    return (uint64_t(tray.notice.id) << 32) | tray.noticeRevision;
+}
+void WmNotificationVisible(bool visible) { g_notificationFrame.visible = visible; }
+
+bool WmNotificationPointer(int32_t x, int32_t y, uint32_t sw, uint32_t sh, bool pressed, int button, int scroll)
+{
+    const auto& frame = g_notificationFrame;
+    if (y >= int32_t(WmDesktopHeight(sh)) && !WmTaskbarHiddenOn(0) &&
+        GetTaskbarLayout(sw, sh).notifications.contains(x, y)) {
+        if (pressed && !button) {
+            g_notificationHistoryOpen = !g_notificationHistoryOpen;
+            g_notificationHistoryOffset = 0;
+            WmLauncherClose();
+            CompositorMarkDirty();
+            CompositorWake();
+        }
+        return true;
+    }
+    if (!frame.visible || !frame.bounds.contains(x, y)) {
+        if (pressed && g_notificationHistoryOpen) {
+            g_notificationHistoryOpen = false;
+            CompositorMarkDirty();
+        }
+        return false;
+    }
+    const auto style = WmChromeStyle();
+    if (frame.centre) {
+        if (pressed && !button && ChromeNoticeCloseRect(style, frame.bounds).contains(x, y)) {
+            g_notificationHistoryOpen = false;
+            CompositorMarkDirty();
+        }
+        if (scroll < 0 && frame.historyCount > 1) {
+            ++g_notificationHistoryOffset;
+            CompositorMarkDirty();
+        } else if (scroll > 0 && g_notificationHistoryOffset) {
+            --g_notificationHistoryOffset;
+            CompositorMarkDirty();
+        }
+        return true;
+    }
+    for (uint32_t i = 0; i < frame.count; ++i) {
+        const auto& rect = frame.rects[i];
+        if (!rect.contains(x, y)) continue;
+        if (pressed && !button) {
+            const auto& card = frame.cards[i];
+            const auto id = card.content.id;
+            const auto action = ChromeNoticeHit(style, rect, card.content.actionCount, x, y);
+            if (action >= -1 && id) {
+                if (SystemNoticeId(id)) SystemNoticeDispatch(id, action);
+                else ShellServiceQueueTrayInput({action < 0 ? TrayInputKind::CloseNotice :
+                     TrayInputKind::NoticeAction, id, action, int32_t(card.revision), 0});
+            }
+        }
+        return true;
+    }
+    return true;
+}
+
 static void WmCaptureAppTray(const WmShellSurface& surface, uint32_t sw, uint32_t sh,
                             int32_t x, int32_t y, ChromeShellModel& model)
 {
@@ -1663,7 +2409,20 @@ static void WmCaptureAppTray(const WmShellSurface& surface, uint32_t sw, uint32_
     model.mouseY = y;
     if (surface.kind == WmShellSurfaceKind::Notification) {
         model.kind = ChromeShellKind::Notification;
-        model.tray.notice = tray.notice;
+        if (!SystemNotificationsEnabled()) {
+            model.tray.notice = tray.notice;
+            return;
+        }
+        model.tray.noticeCount = g_notificationFrame.count;
+        for (uint32_t i = 0; i < model.tray.noticeCount; ++i) {
+            model.tray.notices[i] = g_notificationFrame.cards[i];
+            model.noticeRects[i] = g_notificationFrame.rects[i];
+        }
+    } else if (surface.kind == WmShellSurfaceKind::NotificationHistory) {
+        model.kind = ChromeShellKind::NotificationHistory;
+        model.tray.historyCount = g_notificationFrame.historyCount;
+        for (uint32_t i = 0; i < model.tray.historyCount; ++i)
+            model.tray.history[i] = g_notificationFrame.history[i];
     } else if (surface.kind == WmShellSurfaceKind::AppTrayMenu) {
         model.kind = ChromeShellKind::AppTrayMenu;
         if (g_windowMenu.open) {

@@ -11,8 +11,9 @@ SpinLock g_layerLock;
 NvLayer g_layers[WM_MAX_WINDOWS];
 void (*volatile g_retireLocked)() = nullptr;
 NvLayerStats g_stats{};
-// No nv-disp copy may read the old layer after this returns: a kick made under the nv-aux
-// lock before the swap is finished here; any later one looks the new layer up.
+// A kick made before the swap is drained under the nv-aux lock. If it
+// cannot be drained, the presenter retains its own backing reference and
+// quarantines the destination. A later kick looks the new layer up.
 void Retire(MappingBacking* old) {
     if (!old) return;
 #if defined(BROOK_NV_DISPLAY) && !defined(BROOK_HOST_TEST)

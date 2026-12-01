@@ -13,6 +13,10 @@ static long test_syscall(long,...);
 static unsigned created_windows;
 static uint32_t screen_width, screen_height;
 static uint32_t remap_vfb[4];
+static BrookWindowState managed_window;
+static BrookWindowState dialog_parent;
+static long relative_child, relative_parent, relative_x, relative_y;
+static unsigned window_flags;
 static long test_syscall(long number,...) {
     if (number==0xB06) { errno=EOPNOTSUPP;return -1; }
     if (number==BROOK_SYS_WM_GET_SCREEN_INFO) {
@@ -21,8 +25,20 @@ static long test_syscall(long number,...) {
     }
     if (number==BROOK_SYS_WM_CREATE_WINDOW) {
         va_list ap;va_start(ap,number);long w=va_arg(ap,long),h=va_arg(ap,long);
-        (void)va_arg(ap,long);struct brook_wm_create_out *out=(void *)va_arg(ap,long);va_end(ap);
+        (void)va_arg(ap,long);struct brook_wm_create_out *out=(void *)va_arg(ap,long);
+        window_flags=(unsigned)va_arg(ap,long);va_end(ap);
         assert(w==2 && h==2);++created_windows;*out=(struct brook_wm_create_out){2,2,(uintptr_t)remap_vfb};
+    }
+    if (number==BROOK_SYS_WM_WINDOW_STATE) {
+        va_list ap; va_start(ap,number);
+        const long id=va_arg(ap,long); (void)va_arg(ap,long);
+        BrookWindowState *out=(void *)va_arg(ap,long); va_end(ap);
+        *out=id==dialog_parent.window ? dialog_parent : managed_window;
+    }
+    if (number==BROOK_SYS_WM_MOVE_RELATIVE) {
+        va_list ap; va_start(ap,number);
+        relative_child=va_arg(ap,long); relative_parent=va_arg(ap,long);
+        relative_x=va_arg(ap,long); relative_y=va_arg(ap,long); va_end(ap);
     }
     return 0;
 }
@@ -94,8 +110,8 @@ static uint32_t configure_serial(struct wl_display *display, int fd, uint32_t ob
 }
 static void check_managed_resize(struct wl_display *display, struct wl_client *client, int fd)
 {
-    const unsigned previous_scale = g_output_scale;
-    g_output_scale = 2;
+    const unsigned previous_scale = g_output_scale120;
+    g_output_scale120 = 2 * BROOK_WL_SCALE_ONE;
     screen_width = 3200;
     screen_height = 1800;
     struct brook_surface surface = {0};
@@ -119,29 +135,41 @@ static void check_managed_resize(struct wl_display *display, struct wl_client *c
     surface.deco_sent_mode = 1;
     surface.vfb_w = 1700; surface.vfb_h = 1054;
     surface.window_geometry_w = 800; surface.window_geometry_h = 477;
+    // The old buffer is at 200%, but the WM picked the secondary output
+    // at 125%. Configure must use the destination before the periodic poll.
+    g_xoutputs[0].desc.width = screen_width;
+    g_xoutputs[0].desc.height = screen_height;
+    g_xoutputs[1].global = (void *)&g_xoutputs[1];
+    g_xoutputs[1].desc = (struct brook_output_desc){
+        .x=3200, .width=3200, .height=1800, .scale_percent=125};
+    managed_window = (BrookWindowState){.version=BROOK_WINDOW_STATE_VERSION,
+        .window=1,.client_x=3200,.width=3200,.height=1704};
     xdg_toplevel_set_maximized(client, surface.xdg_toplevel);
     struct brook_wm_event event = {.type = WM_EVT_RESIZED, .x = 3200, .y = 1704,
                                    .reserved = WM_RESIZE_MAXIMIZED};
     dispatch_window_event(&surface, &event, 0);
     const uint32_t now_maximized = configure_serial(display, fd, object);
-    assert(observed_width == 1600 && observed_height == 852);
+    assert(surface.output_index == 1 && observed_width == 2560 && observed_height == 1363);
     assert(observed_states == (1u << XDG_TOPLEVEL_STATE_MAXIMIZED));
     xdg_surface_ack_configure(client, surface.xdg_surface, now_maximized);
 
     // Restore using GTK's own control. Include the old kernel's resizing bit
     // to exercise the compatibility path if the provider is updated first.
     surface.vfb_w = 3200; surface.vfb_h = 1704;
-    surface.window_geometry_w = 1600; surface.window_geometry_h = 852;
+    surface.window_geometry_w = 2560; surface.window_geometry_h = 1363;
+    managed_window.client_x=100;
+    managed_window.width=1700; managed_window.height=1054;
     xdg_toplevel_unset_maximized(client, surface.xdg_toplevel);
     event.x = 1700; event.y = 1054; event.reserved = WM_RESIZE_RESIZING;
     dispatch_window_event(&surface, &event, 0);
     const uint32_t restored = configure_serial(display, fd, object);
-    assert(now_maximized != restored && !observed_width && !observed_height && !observed_states);
+    assert(now_maximized != restored && observed_width == 800 && observed_height == 477 && !observed_states);
+    assert(surface.output_index == 0);
 
-    // A focus configure arriving before a new buffer retains the 0x0 restore.
+    // A focus configure arriving before a new buffer retains the restore size.
     toplevel_set_activated(&surface, 1);
     const uint32_t activated = configure_serial(display, fd, object);
-    assert(activated != restored && !observed_width && !observed_height);
+    assert(activated != restored && observed_width == 800 && observed_height == 477);
     assert(observed_states == (1u << XDG_TOPLEVEL_STATE_ACTIVATED));
     xdg_surface_ack_configure(client, surface.xdg_surface, activated);
 
@@ -163,17 +191,106 @@ static void check_managed_resize(struct wl_display *display, struct wl_client *c
     assert(observed_width == 900 && observed_height == 527);
     assert(observed_states == (1u << XDG_TOPLEVEL_STATE_ACTIVATED));
 
+    // Side-edge resize changes the logical width without changing height.
+    event.x = 1600; event.y = 1054;
+    dispatch_window_event(&surface, &event, 0);
+    configure_serial(display, fd, object);
+    assert(observed_width == 750 && observed_height == 477);
+
+    // A client without set_window_geometry uses its logical buffer view.
+    // 501 logical pixels at 125% round to 626 physical pixels, and dividing
+    // that number back would incorrectly offer 500 on restore.
+    surface.window_geometry_w=surface.window_geometry_h=0;
+    surface.configure_size_pending=0;
+    surface.vfb_w=626; surface.vfb_h=416; surface.rendered_scale=150;
+    struct brook_image *view_image=calloc(1,sizeof(*view_image));
+    assert(view_image);
+    view_image->refs=1; view_image->width=501; view_image->height=333;
+    assert(surface_tree_commit(&surface,view_image)); image_unref(view_image);
+    event=(struct brook_wm_event){.type=WM_EVT_RESIZED,.x=3200,.y=1704,.reserved=WM_RESIZE_MAXIMIZED};
+    dispatch_window_event(&surface,&event,0);
+    configure_serial(display,fd,object);
+    event=(struct brook_wm_event){.type=WM_EVT_RESIZED,.x=626,.y=416};
+    dispatch_window_event(&surface,&event,0);
+    configure_serial(display,fd,object);
+    assert(observed_width==501 && observed_height==333);
+
     surface.wm_id = 0;
     wl_resource_destroy(surface.xdg_toplevel);
     wl_resource_destroy(surface.xdg_surface);
     wl_resource_destroy(surface.resource);
-    g_output_scale = previous_scale;
+    g_xoutputs[0] = (struct brook_xoutput){0};
+    g_xoutputs[1] = (struct brook_xoutput){0};
+    managed_window = (BrookWindowState){0};
+    g_output_scale120 = previous_scale;
+}
+
+static void init_test_toplevel(struct wl_client *client, struct brook_surface *surface) {
+    surface_tree_init(surface);
+    surface->resource=wl_resource_create(client,&wl_surface_interface,4,0);
+    surface->xdg_surface=wl_resource_create(client,&xdg_surface_interface,1,0);
+    assert(surface->resource && surface->xdg_surface);
+    wl_resource_set_user_data(surface->resource,surface);
+    wl_resource_set_user_data(surface->xdg_surface,surface);
+    xdg_surface_get_toplevel(client,surface->xdg_surface,0);
+    assert(surface->xdg_toplevel);
+    surface->next=g_surfaces;
+    g_surfaces=surface;
+}
+
+static void check_transient_placement(struct wl_display *display, struct wl_client *client, int fd) {
+    struct brook_surface owner={0}, parent={0}, dialog={0};
+    init_test_toplevel(client,&owner);
+    init_test_toplevel(client,&parent);
+    init_test_toplevel(client,&dialog);
+    owner.wm_id=99;
+    owner.capture_excluded=1;
+    // A hidden parent is equivalent to NULL, even when its role exists.
+    xdg_toplevel_set_parent(client,dialog.xdg_toplevel,parent.xdg_toplevel);
+    assert(!dialog.toplevel_parent);
+    parent.wm_id=98;
+    dialog_parent=(BrookWindowState){.version=BROOK_WINDOW_STATE_VERSION,.window=parent.wm_id,
+        .width=502,.height=308};
+    xdg_toplevel_set_parent(client,parent.xdg_toplevel,owner.xdg_toplevel);
+    xdg_toplevel_set_parent(client,dialog.xdg_toplevel,parent.xdg_toplevel);
+    assert(dialog.toplevel_parent==&parent && capture_excluded(&dialog));
+
+    // A parented dialog chooses its own initial size; its first native
+    // backing is placed before any pixels publish.
+    observed_toplevel=wl_resource_get_id(dialog.xdg_toplevel);
+    surface_commit(client,dialog.resource);
+    uint32_t serial=configure_serial(display,fd,wl_resource_get_id(dialog.xdg_surface));
+    assert(!observed_width && !observed_height);
+    xdg_surface_ack_configure(client,dialog.xdg_surface,serial);
+    struct brook_view view={.geometry={.w=2,.h=2}};
+    assert(surface_window(&dialog,&view));
+    assert(window_flags & BROOK_WM_CREATE_FLAG_CAPTURE_EXCLUDED);
+    assert(relative_child==dialog.wm_id && relative_parent==parent.wm_id);
+    assert(relative_x==250 && relative_y==153);
+
+    surface_unmap(&parent);
+    assert(!parent.toplevel_parent && dialog.toplevel_parent==&owner && capture_excluded(&dialog));
+    surface_unmap(&owner);
+    assert(!dialog.toplevel_parent);
+    surface_unmap(&dialog);
+    g_surfaces=NULL;
+    struct brook_surface *surfaces[]={&dialog,&parent,&owner};
+    for (size_t i=0; i<sizeof(surfaces)/sizeof(*surfaces); ++i) {
+        wl_resource_destroy(surfaces[i]->xdg_toplevel);
+        wl_resource_destroy(surfaces[i]->xdg_surface);
+        wl_resource_destroy(surfaces[i]->resource);
+    }
+    dialog_parent=(BrookWindowState){0};
+    created_windows=0;
+    wl_display_flush_clients(display);
+    uint32_t deleted[32];
+    while (recv(fd,deleted,sizeof(deleted),MSG_DONTWAIT)>0) {}
 }
 
 static void check_toplevel_versions(struct wl_display *display, struct wl_client *client, int fd)
 {
-    const unsigned previous_scale = g_output_scale;
-    g_output_scale = 2;
+    const unsigned previous_scale = g_output_scale120;
+    g_output_scale120 = 2 * BROOK_WL_SCALE_ONE;
     for (int version = 3; version <= BROOK_XDG_WM_BASE_VERSION; ++version) {
         screen_width = 3200; screen_height = 1800;
         struct brook_surface surface = {0};
@@ -211,7 +328,7 @@ static void check_toplevel_versions(struct wl_display *display, struct wl_client
         while (recv(fd, deleted, sizeof(deleted), MSG_DONTWAIT) > 0) {}
     }
     screen_width = screen_height = 0;
-    g_output_scale = previous_scale;
+    g_output_scale120 = previous_scale;
 }
 int main(void) {
     int sockets[2]; assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) == 0);
@@ -220,6 +337,7 @@ int main(void) {
     struct wl_event_loop *loop = wl_display_get_event_loop(display);
     struct wl_client *client = wl_client_create(display, sockets[0]); assert(client);
     check_managed_resize(display, client, sockets[1]);
+    check_transient_placement(display, client, sockets[1]);
     check_toplevel_versions(display, client, sockets[1]);
     struct wl_display *connection = wl_display_connect_to_fd(sockets[1]); assert(connection);
     struct wl_registry *registry = wl_display_get_registry(connection); assert(registry);

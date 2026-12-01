@@ -108,7 +108,7 @@ static int ClockMaxAdvance(const ChromeStyle& s, const char* set, CF font)
 ChromeTaskbarLayout ChromeTaskbarLayoutFor(const ChromeStyle& s, uint32_t screenW, uint32_t screenH,
                                            const CalendarClock& clock, bool agent, uint32_t enabledMetrics,
                                            const int* ids, int total, int focused, const char* buildText,
-                                           bool compactHud, const char* const* labels, uint32_t trayAppCount, bool restartPending)
+                                           bool compactHud, const char* const* labels, uint32_t trayAppCount, bool restartPending, bool notifications)
 {
     ChromeTaskbarLayout l = {};
     l.nextIndex = -1;
@@ -167,6 +167,7 @@ ChromeTaskbarLayout ChromeTaskbarLayoutFor(const ChromeStyle& s, uint32_t screen
         const int width = 2 * pad + Px(s, 16) + Px(s, 4) + s.TextWidth("100" BROOK_CHROME_DEGREE, CF::Label);
         reserve(l.metrics[6], width > trayTarget ? width : trayTarget);
     }
+    if (notifications) reserve(l.notifications, Px(s, 36));
     reserve(l.volume, trayTarget);
     reserve(l.network, trayTarget);
     if (enabledMetrics & (1u << 2)) reserve(l.metrics[2], trayTarget);
@@ -523,6 +524,17 @@ void ChromeBuildTaskbar(const ChromeTaskbarModel& m, const ChromeStyle& s, Chrom
     }
     target(apps, m.launcherOpen);
     centeredIcon(apps, m.appsIcon, mark);
+    if (l.notifications.w) {
+        const auto& n = l.notifications;
+        target(n, false);
+        // Three lines use the same glyph at every desktop scale.
+        const int x = n.x + (n.w - Px(s, 14)) / 2;
+        const int y = n.y + (n.h - Px(s, 12)) / 2;
+        for (int i = 0; i < 3; ++i) {
+            dl.Fill(x, y + Px(s, 4) * i, Px(s, 2), Px(s, 2), p.taskText);
+            dl.Fill(x + Px(s, 4), y + Px(s, 4) * i, Px(s, 10), Px(s, 2), p.taskText);
+        }
+    }
     if (m.tray) for (uint32_t i = 0; i < l.trayAppCount; ++i) {
         const auto& item = m.tray->items[i];
         const auto& r = l.trayApps[i];
@@ -1028,9 +1040,12 @@ void ChromeBuildAppTrayMenu(const ChromeTrayState& state, DesktopRect rect, int3
 }
 
 void ChromeBuildNotice(const ChromeNotice& notice, DesktopRect rect, int32_t mx, int32_t my,
-                       const ChromeStyle& s, ChromeDisplayList& dl)
+                       const ChromeStyle& s, ChromeDisplayList& dl, SystemNoticeSeverity severity)
 {
     PanelFrame(dl, s, rect);
+    if (severity != SystemNoticeSeverity::Info)
+        dl.Fill(rect.x + Px(s, 5), rect.y + Px(s, 12), Px(s, 3), rect.h - Px(s, 24),
+                severity == SystemNoticeSeverity::Critical ? 0xffe5484du : 0xffd99a24u);
     const int x = rect.x + Px(s, 16), y = rect.y + Px(s, 12);
     const auto close = ChromeNoticeCloseRect(s, rect);
     const auto& p = s.P();
@@ -1142,13 +1157,13 @@ DesktopRect ChromeTrayFlyoutPinRect(const ChromeStyle& s, DesktopRect panel)
     return TaskbarPopupPinRect(*s.metrics, panel, Px(s, FlyoutPad), PanelHeaderHeight(s));
 }
 
-int ChromeTrayFlyoutHeight(const ChromeStyle& s, bool network, bool live, unsigned powerRows)
+int ChromeTrayFlyoutHeight(const ChromeStyle& s, bool network, bool live, unsigned powerRows, bool gpu)
 {
     const int row = s.Line(CF::Label), rowGap = Px(s, 5);
-    int h = 2 * Px(s, FlyoutPad) + PanelHeaderHeight(s) + Px(s, FlyoutGap);
-    if (!live) return h + row;
-    if (network) return h + 3 * row + 2 * rowGap;
-    const int rows = 2 + static_cast<int>(powerRows);
+    const int h = 2 * Px(s, FlyoutPad) + PanelHeaderHeight(s) + Px(s, FlyoutGap);
+    if (network) return h + (live ? 3 * row + 2 * rowGap : row);
+    if (!live) return h + (gpu ? 2 * row + rowGap : row);
+    const int rows = 2 + static_cast<int>(powerRows) + (gpu ? 2 : 0);
     return h + s.Line(CF::Hero) + Px(s, FlyoutGap) + Px(s, FlyoutGraph) + Px(s, FlyoutGap) + rows * row + (rows - 1) * rowGap;
 }
 
@@ -1269,29 +1284,37 @@ void ChromeBuildTrayFlyout(const ChromeTrayFlyoutModel& m, const ChromeStyle& s,
         return;
     }
     const bool live = t.thermal && t.latest.pkgC >= 0;
+    const bool gpu = m.gpuTemperature && *m.gpuTemperature;
     const ThermalSample& now = t.pointCount && t.points ? t.points[t.pointCount - 1] : t.latest;
     PanelHeader(dl, s, x, y, headerW, ChromeGlyph::Temperature, "Temperature",
-                live ? ThermalWord(now.pkgC, t.tjmax) : "Unavailable",
+                live ? ThermalWord(now.pkgC, t.tjmax) : gpu ? "RTX 2080" : "Unavailable",
                 live ? ThermalInk(s, now.pkgC, t.tjmax, pal.ok) : pal.mutedText);
     y += PanelHeaderHeight(s) + Px(s, FlyoutGap);
-    if (!live) { dl.Text(CF::Label, x, y, "No temperature sensor reported.", pal.secondaryText, w); return; }
-    char value[24];
-    ThermalText(value, now.pkgC, true);
-    dl.Text(CF::Hero, x, y, value, pal.text, w);
-    if (t.rapl) {
-        char power[24];
-        PowerText(power, now.pkgMw);
-        dl.Text(CF::Body, x + s.TextWidth(value, CF::Hero) + Px(s, 8), y + s.Font(CF::Hero).ascent - s.Font(CF::Body).ascent,
-                power, pal.secondaryText);
+    if (live) {
+        char value[24];
+        ThermalText(value, now.pkgC, true);
+        dl.Text(CF::Hero, x, y, value, pal.text, w);
+        if (t.rapl) {
+            char power[24];
+            PowerText(power, now.pkgMw);
+            dl.Text(CF::Body, x + s.TextWidth(value, CF::Hero) + Px(s, 8), y + s.Font(CF::Hero).ascent - s.Font(CF::Body).ascent,
+                    power, pal.secondaryText);
+        }
+        y += s.Line(CF::Hero) + Px(s, FlyoutGap);
+        ThermalBars(dl, s, GraphBox(dl, s, {x, y, w, Px(s, FlyoutGraph)}), t);
+        y += Px(s, FlyoutGraph) + Px(s, FlyoutGap);
+        y = PanelRow(dl, s, x, y, w, "Sensor", "CPU package");
+        char limit[24];
+        ThermalText(limit, static_cast<int32_t>(t.tjmax ? t.tjmax : 100), true);
+        y = PanelRow(dl, s, x, y, w, "Throttles at", limit);
+        y = PowerRows(dl, s, x, y, w, t.power);
+    } else if (!gpu) {
+        dl.Text(CF::Label, x, y, "No temperature sensor reported.", pal.secondaryText, w);
     }
-    y += s.Line(CF::Hero) + Px(s, FlyoutGap);
-    ThermalBars(dl, s, GraphBox(dl, s, {x, y, w, Px(s, FlyoutGraph)}), t);
-    y += Px(s, FlyoutGraph) + Px(s, FlyoutGap);
-    y = PanelRow(dl, s, x, y, w, "Sensor", "CPU package");
-    char limit[24];
-    ThermalText(limit, static_cast<int32_t>(t.tjmax ? t.tjmax : 100), true);
-    y = PanelRow(dl, s, x, y, w, "Throttles at", limit);
-    PowerRows(dl, s, x, y, w, t.power);
+    if (gpu) {
+        y = PanelRow(dl, s, x, y, w, "GPU temperature", m.gpuTemperature);
+        PanelRow(dl, s, x, y, w, "GPU activity", m.gpuActivity && *m.gpuActivity ? m.gpuActivity : "Unavailable");
+    }
 }
 
 ChromeDiskPopupLayout ChromeDiskPopupLayoutFor(const ChromeStyle& s, DesktopRect anchor, int screenW,
@@ -2098,8 +2121,168 @@ template<class Field> static void BuildInfoFields(const DesktopBuildInfo& info, 
     emit("Uptime", uptime);
 }
 
+template<class Emit> static void BuildCatalogRows(const DesktopBuildCatalog& catalog, Emit emit)
+{
+    using Catalog = DesktopBuildCatalog;
+    if (!catalog.supported) return;
+    if (catalog.page == Catalog::Page::Confirm) {
+        emit(catalog.approving ? "Approve this build?" :
+             catalog.accepting ? "Accept this build?" : "Switch boot generation?", CF::Strong);
+        emit(catalog.target, CF::Mono);
+        emit(catalog.approving ? "Prefer this build during fallback." :
+             catalog.accepting ? "This build becomes eligible for fallback." :
+                                "Brook saves the selection and restarts.", CF::Small);
+        emit("Enter on this device to confirm. Esc to cancel.", CF::Small);
+        return;
+    }
+
+    if (catalog.page == Catalog::Page::List) {
+        emit("Boot generations", CF::Strong);
+        emit("[Back to build]", CF::Small);
+        for (unsigned i = 0; i < catalog.count && i < Catalog::Limit; ++i) {
+            const auto& row = catalog.rows[i];
+            char label[BuildIdCapacity]{};
+            const char* prefix = row.running ? "Running: " : row.selected ? "Next boot: " :
+                                 row.approved ? "Approved: " : row.verified ? "Verified: " : "Trial: ";
+            CopyText(label, prefix, sizeof(label));
+            unsigned length = 0;
+            while (label[length]) ++length;
+            CopyText(label + length, row.name, sizeof(label) - length);
+            emit(label, CF::Mono);
+        }
+        if (catalog.message[0]) emit(catalog.message, CF::Small);
+        return;
+    }
+
+    const char* state = "";
+    switch (catalog.state) {
+    case Catalog::State::Loading: state = "Reading boot catalog..."; break;
+    case Catalog::State::Unavailable: state = "Boot catalog unavailable"; break;
+    case Catalog::State::Trial: state = "Build status: trial"; break;
+    case Catalog::State::Confirmed: state = "Build status: confirmed"; break;
+    case Catalog::State::Previous: state = "Running a previous build"; break;
+    case Catalog::State::Saving: state = "Saving boot selection..."; break;
+    }
+    emit(state, CF::Small);
+    if (catalog.canAccept || catalog.canApprove || catalog.canSwitch)
+        emit(catalog.canAccept ? "[Accept this build]" :
+             catalog.canApprove ? "[Approve this build]" : "[Boot generations]", CF::Small);
+    if (catalog.approvedDate[0]) {
+        char label[32] = "Approved ";
+        CopyText(label + 9, catalog.approvedDate, sizeof(label) - 9);
+        emit(label, CF::Small);
+    }
+    if (catalog.message[0]) emit(catalog.message, CF::Small);
+}
+
+template<class Emit> static void BuildFeatureRows(const DesktopBuildFeatures& view, unsigned columns, Emit emit)
+{
+    if (!view.shown) return;
+    if (view.archive.open) {
+        emit("Feature history", CF::Strong);
+        emit("[Back to features]", CF::Small);
+        emit(view.archive.Older() ? "[Older trial]" : "Older trial unavailable", CF::Small);
+        emit(view.archive.Newer() ? "[Newer trial]" : "Newer trial unavailable", CF::Small);
+        for (const char* part = view.archive.text; *part && columns;) {
+            char row[BuildIdCapacity]{};
+            unsigned used = 0;
+            while (*part && *part != '\n' && used < columns && used + 1 < sizeof(row))
+                row[used++] = *part++;
+            if (*part == '\n') ++part;
+            emit(row, CF::Mono);
+        }
+        return;
+    }
+    emit("Features", CF::Strong);
+    emit(view.state, CF::Small);
+    emit(view.history, CF::Small);
+    if (view.editing) {
+        emit(features::kFlags[view.editingIndex].name, CF::Small);
+        const char* value = view.proposed;
+        if (!*value) emit("(empty)", CF::Mono);
+        while (*value && columns) {
+            char row[BuildIdCapacity]{};
+            unsigned n = 0;
+            while (n < columns && n+1 < sizeof(row) && *value) row[n++] = *value++;
+            emit(row, CF::Mono);
+        }
+        emit(features::kFlags[view.editingIndex].phase == features::Phase::Runtime
+             ? "Enter to apply now. Esc to cancel."
+             : "Enter to stage for restart. Esc to cancel.", CF::Small);
+        return;
+    }
+    emit("[Feature history]", CF::Small);
+    for (unsigned i = 0; i < features::kFlagCount; ++i) {
+        if (!(view.available & (features::AdmissionMask{1} << i))) continue;
+        const auto& flag = features::kFlags[i];
+        const auto& value = view.values[i];
+        emit(flag.name, CF::Small);
+        char row[BuildIdCapacity];
+        const char* display = value.present ? value.text :
+            flag.phase == features::Phase::Runtime ? "Live value unavailable" : "Image default";
+        unsigned len = 0;
+        while (*display && len < sizeof(row) - 24) row[len++] = *display++;
+        if (!len) row[len++] = '-';
+        if (value.truncated || *display) { row[len++] = '.'; row[len++] = '.'; row[len++] = '.'; }
+        CopyText(row + len, view.editable & (features::AdmissionMask{1} << i) ? "  [Edit]" : "",
+                 sizeof(row) - len);
+        emit(row, CF::Mono);
+    }
+}
+
+template<class Emit> static void BuildNotesRows(const char* notes, unsigned columns, Emit emit)
+{
+    if (!notes || columns < 3) return;
+    bool title = true;
+    while (*notes) {
+        const char* end = notes;
+        while (*end && *end != '\n') ++end;
+        const char* part = notes;
+        notes = *end ? end + 1 : end;
+        while (part < end && *part == ' ') ++part;
+        while (end > part && end[-1] == ' ') --end;
+        if (part == end) continue;
+        if (title) {
+            // Treat a Markdown heading as the title, with plain text accepted.
+            const char* heading = part;
+            while (heading < end && *heading == '#') ++heading;
+            if (heading > part && heading < end && *heading == ' ') part = heading + 1;
+            emit("What's in this build", CF::Small);
+        } else if (end - part >= 2 && part[1] == ' ' &&
+                   (*part == '-' || *part == '+' || *part == '*')) {
+            part += 2;
+        }
+        bool first = true;
+        while (part < end) {
+            while (part < end && *part == ' ') ++part;
+            if (part == end) break;
+            char row[BuildIdCapacity];
+            unsigned used = 0, word = 0;
+            const char* afterWord = nullptr;
+            const unsigned limit = columns < sizeof(row) ? columns : sizeof(row) - 1;
+            if (!title) { row[used++] = first ? '-' : ' '; row[used++] = ' '; }
+            while (part < end && used < limit) {
+                const auto ch = static_cast<unsigned char>(*part++);
+                if (ch == ' ') { word = used; afterWord = part; }
+                row[used++] = ch >= 32 && ch <= 126 ? char(ch) : '?';
+                // The chrome font has a small fixed glyph set. Replace one
+                // unsupported UTF-8 code point with one glyph.
+                if (ch >= 0xc0)
+                    while (part < end && (static_cast<unsigned char>(*part) & 0xc0) == 0x80) ++part;
+            }
+            if (part < end && *part != ' ' && afterWord) { used = word; part = afterWord; }
+            while (used && row[used - 1] == ' ') --used;
+            row[used] = 0;
+            emit(row, CF::Mono);
+            first = false;
+        }
+        title = false;
+    }
+}
+
 ChromeBuildPopupLayout ChromeBuildPopupLayoutFor(const ChromeStyle& s, DesktopRect anchor, int screenW,
-                                                 int taskbarY, const DesktopBuildInfo& info, bool keepPinReachable)
+                                                 int taskbarY, const DesktopBuildInfo& info, bool keepPinReachable,
+                                                 const char* notes)
 {
     ChromeBuildPopupLayout out{};
     const int pad = Px(s, FlyoutPad), margin = Px(s, 8), footer = Px(s, 28);
@@ -2113,12 +2296,25 @@ ChromeBuildPopupLayout ChromeBuildPopupLayoutFor(const ChromeStyle& s, DesktopRe
     if (!out.columns) return {};
     const int caption = s.Line(CF::Small), valueLine = s.Line(CF::Mono);
     out.rowHeight = (caption > valueLine ? caption : valueLine) + Px(s, 4);
-    BuildInfoFields(info, [&](const char*, const char* value) {
-        unsigned count = 0;
-        while (value[count]) ++count;
-        out.totalRows += 1 + (count + out.columns - 1) / out.columns;
-    });
-    const bool paged = available < int(out.totalRows) * out.rowHeight;
+    BuildCatalogRows(info.catalog, [&](const char*, CF) { ++out.totalRows; });
+    const bool catalogPage = info.catalog.page != DesktopBuildCatalog::Page::Summary;
+    bool hasNotes = info.catalog.supported || info.features.shown;
+    if (!catalogPage) {
+        BuildInfoFields(info, [&](const char*, const char* value) {
+            unsigned count = 0;
+            while (value[count]) ++count;
+            out.totalRows += 1 + (count + out.columns - 1) / out.columns;
+        });
+        BuildFeatureRows(info.features, out.columns, [&](const char*, CF) { ++out.totalRows; });
+        BuildNotesRows(notes, out.columns, [&](const char*, CF) {
+            ++out.totalRows;
+            hasNotes = true;
+        });
+    }
+    // Keep a note page below the shell's fixed text budget on tall outputs.
+    constexpr unsigned kMaxNotesPageRows = 24;
+    const bool paged = available < int(out.totalRows) * out.rowHeight ||
+                       (hasNotes && out.totalRows > kMaxNotesPageRows);
     const int fit = (available - (paged ? footer : 0)) / out.rowHeight;
     if (fit < 1) {
         if (keepPinReachable && available >= 0) {
@@ -2128,6 +2324,7 @@ ChromeBuildPopupLayout ChromeBuildPopupLayoutFor(const ChromeStyle& s, DesktopRe
         return out;
     }
     out.pageRows = unsigned(fit) < out.totalRows ? unsigned(fit) : out.totalRows;
+    if (hasNotes && out.pageRows > kMaxNotesPageRows) out.pageRows = kMaxNotesPageRows;
     const int h = header + int(out.pageRows) * out.rowHeight + (paged ? footer : 0);
     out.panel = TaskbarTooltipBox(anchor, w, h, taskbarY, margin, screenW, margin);
     const auto& p = out.panel;
@@ -2142,13 +2339,15 @@ ChromeBuildPopupLayout ChromeBuildPopupLayoutFor(const ChromeStyle& s, DesktopRe
 }
 
 void ChromeBuildBuildPopup(const ChromeBuildPopupLayout& l, const DesktopBuildInfo& info, uint32_t first,
-                           bool pinned, int32_t mx, int32_t my, const ChromeStyle& s, ChromeDisplayList& dl)
+                           bool pinned, int32_t mx, int32_t my, const ChromeStyle& s, ChromeDisplayList& dl,
+                           const char* notes)
 {
     if (l.panel.w <= 0) return;
     const int pad = Px(s, FlyoutPad), x = l.panel.x + pad;
     const auto& p = s.P();
     PanelFrame(dl, s, l.panel);
-    PanelHeader(dl, s, x, l.panel.y + pad, l.pin.x - x - Px(s, 8), ChromeGlyph::Doc, "Build", nullptr, 0);
+    PanelHeader(dl, s, x, l.panel.y + pad, l.pin.x - x - Px(s, 8), ChromeGlyph::Doc,
+                info.catalog.page == DesktopBuildCatalog::Page::List ? "Boot generations" : "Build", nullptr, 0);
     PopupPin(dl, s, l.pin, pinned, mx, my);
     if (!l.pageRows) return;
     first = DesktopDiskPageFirst(first, l.totalRows, l.pageRows);
@@ -2159,17 +2358,28 @@ void ChromeBuildBuildPopup(const ChromeBuildPopupLayout& l, const DesktopBuildIn
         const int y = l.body.y + int(at - first) * l.rowHeight;
         ChromeElidedText(dl, s, font, x, y, text, color, l.body.w);
     };
-    BuildInfoFields(info, [&](const char* label, const char* value) {
-        line(label, CF::Small, p.mutedText);
-        while (*value) {
-            char text[BuildIdCapacity];
-            unsigned n = 0;
-            while (n < l.columns && value[n] && n + 1 < sizeof(text)) { text[n] = value[n]; ++n; }
-            text[n] = 0;
-            line(text, CF::Mono, p.text);
-            value += n;
-        }
+    BuildCatalogRows(info.catalog, [&](const char* text, CF font) {
+        line(text, font, font == CF::Small ? p.mutedText : p.text);
     });
+    if (info.catalog.page == DesktopBuildCatalog::Page::Summary) {
+        BuildFeatureRows(info.features, l.columns, [&](const char* text, CF font) {
+            line(text, font, font == CF::Small ? p.mutedText : p.text);
+        });
+        BuildNotesRows(notes, l.columns, [&](const char* text, CF font) {
+            line(text, font, font == CF::Small ? p.mutedText : p.text);
+        });
+        BuildInfoFields(info, [&](const char* label, const char* value) {
+            line(label, CF::Small, p.mutedText);
+            while (*value) {
+                char text[BuildIdCapacity];
+                unsigned n = 0;
+                while (n < l.columns && value[n] && n + 1 < sizeof(text)) { text[n] = value[n]; ++n; }
+                text[n] = 0;
+                line(text, CF::Mono, p.text);
+                value += n;
+            }
+        });
+    }
     if (l.next.w) {
         const auto button = [&](DesktopRect r, ChromeGlyph glyph, bool enabled) {
             if (enabled && r.contains(mx, my)) ChromeMaterialRect(dl, s, r, p.taskHover);
@@ -2178,6 +2388,39 @@ void ChromeBuildBuildPopup(const ChromeBuildPopupLayout& l, const DesktopBuildIn
         };
         button(l.previous, ChromeGlyph::ChevronUp, first != 0);
         button(l.next, ChromeGlyph::ChevronDown, first + l.pageRows < l.totalRows);
+    }
+}
+
+void ChromeBuildNoticeStack(const ChromeTrayState& tray, const DesktopRect* rects, DesktopRect bounds,
+                            int32_t mx, int32_t my, const ChromeStyle& s, ChromeDisplayList& list)
+{
+    if (tray.noticeCount > 1) PanelFrame(list, s, bounds);
+    for (uint32_t i = 0; i < tray.noticeCount && i < NoticeStackLimit; ++i) {
+        const auto& card = tray.notices[i];
+        ChromeBuildNotice(card.content, rects[i], mx, my, s, list, card.severity);
+    }
+}
+
+void ChromeBuildNoticeHistory(const ChromeTrayState& tray, DesktopRect rect, int32_t mx, int32_t my,
+                              const ChromeStyle& s, ChromeDisplayList& list)
+{
+    const auto& palette = s.P();
+    PanelFrame(list, s, rect);
+    const auto close = ChromeNoticeCloseRect(s, rect);
+    if (close.contains(mx, my)) list.MaterialRect(close, s.MaterialColor(palette.taskHover), s.M(6));
+    list.Glyph(ChromeGlyph::Close, close.x+(close.w-s.M(16))/2, close.y+(close.h-s.M(16))/2, palette.taskText);
+    const int x=rect.x+s.M(16), textWidth=rect.w-s.M(32);
+    ChromeElidedText(list, s, CF::Strong, x, rect.y+s.M(14), "Notifications", palette.text, textWidth);
+    if (!tray.historyCount) {
+        ChromeElidedText(list, s, CF::Label, x, rect.y+s.M(50), "No recent notifications", palette.mutedText, textWidth);
+        return;
+    }
+    for (uint32_t i=0; i<tray.historyCount && i<NoticeHistoryLimit; ++i) {
+        const int y=rect.y+s.M(44)+int(i)*s.M(40);
+        if (y+int(s.M(40))>rect.y+rect.h) break;
+        const auto& item=tray.history[i];
+        ChromeElidedText(list, s, CF::Strong, x, y, item.title, palette.text, textWidth);
+        ChromeElidedText(list, s, CF::Small, x, y+s.M(19), item.app, palette.mutedText, textWidth);
     }
 }
 

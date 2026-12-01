@@ -9,6 +9,8 @@ namespace brook {
 inline constexpr uint32_t TrayItemLimit = 8;
 inline constexpr uint32_t TrayMenuLimit = 12;
 inline constexpr uint32_t NoticeActionLimit = 3;
+inline constexpr uint32_t NoticeStackLimit = 3;
+inline constexpr uint32_t NoticeHistoryLimit = 12;
 inline constexpr uint32_t TrayIconWords = 24 * 24;
 
 struct ChromeTrayItem {
@@ -24,10 +26,26 @@ struct ChromeTrayMenuRow {
     uint8_t enabled, separator, submenu;
 };
 
+enum class SystemNoticeSeverity : uint8_t { Info, Warning, Critical };
+
 struct ChromeNotice {
     uint32_t id, actionCount;
     char app[64], title[128], body[224];
     char actions[NoticeActionLimit][48];
+};
+
+struct ChromeNoticeCard {
+    ChromeNotice content;
+    SystemNoticeSeverity severity;
+    uint32_t revision;
+};
+
+enum class NoticeHistoryState : uint8_t { Pending, Dismissed, Expired, Closed, Acted };
+
+struct ChromeNoticeHistoryItem {
+    char app[48], title[96];
+    uint64_t tick;
+    NoticeHistoryState state;
 };
 
 struct ChromeTrayState {
@@ -35,9 +53,14 @@ struct ChromeTrayState {
     ChromeTrayItem items[TrayItemLimit];
     ChromeTrayMenuRow menu[TrayMenuLimit];
     ChromeNotice notice;
+    uint32_t noticeRevision;
+    uint32_t noticeCount, historyCount;
+    ChromeNoticeCard notices[NoticeStackLimit];
+    ChromeNoticeHistoryItem history[NoticeHistoryLimit];
 };
 
-enum class TrayInputKind : uint32_t { Activate, Context, Scroll, MenuSelect, DismissMenu, NoticeAction, CloseNotice, MenuSelectPinned, ActivateWithoutMenu };
+// MediaKey: argument is the evdev code (163-166), routed to an MPRIS player.
+enum class TrayInputKind : uint32_t { Activate, Context, Scroll, MenuSelect, DismissMenu, NoticeAction, CloseNotice, MenuSelectPinned, ActivateWithoutMenu, MediaKey };
 struct TrayInput {
     TrayInputKind kind;
     uint32_t owner;
@@ -80,6 +103,28 @@ inline DesktopRect ChromeNoticeRect(const ChromeStyle& s, int sw, int desktopH, 
     return w > 0 && desktopH >= h + 2 * margin ? DesktopRect{sw - margin - w, margin, w, h} : DesktopRect{};
 }
 
+// Calculate the identical rectangle for rendering and pointer routing.
+inline DesktopRect ChromeNoticeStackRect(const ChromeStyle& style, int width, int height,
+                                         uint32_t actions, int bottom)
+{
+    auto rect = ChromeNoticeRect(style, width, height, actions);
+    if (bottom) rect.y = bottom + style.M(8);
+    if (rect.y + rect.h > height - int(style.M(16))) return {};
+    return rect;
+}
+
+inline DesktopRect ChromeNoticeHistoryRect(const ChromeStyle& s, int width, int height, uint32_t count)
+{
+    auto rect = ChromeNoticeRect(s, width, height, 0);
+    if (!rect.w) return {};
+    const int header = s.M(48), row = s.M(40);
+    const int available = height - 2 * rect.y - header;
+    if (available < row) return {};
+    const int rows = int(count ? count : 1);
+    rect.h = header + row * (rows < available / row ? rows : available / row);
+    return rect;
+}
+
 inline DesktopRect ChromeTrayMenuPinRect(const ChromeStyle& s, DesktopRect panel)
 {
     return TaskbarPopupPinRect(*s.metrics, panel, s.M(6), s.M(24));
@@ -106,9 +151,25 @@ inline DesktopRect ChromeNoticeActionRect(const ChromeStyle& s, const DesktopRec
     return {rect.x + pad + int(index) * (width + gap), rect.y + rect.h - pad - h, width, h};
 }
 
+// Shared by the shell renderer and its pointer dispatcher.
+inline int32_t ChromeNoticeHit(const ChromeStyle& style, DesktopRect rect,
+                               uint32_t actions, int32_t x, int32_t y)
+{
+    if (!rect.contains(x, y)) return -2;
+    if (ChromeNoticeCloseRect(style, rect).contains(x, y)) return -1;
+    for (uint32_t i = 0; i < actions; ++i)
+        if (ChromeNoticeActionRect(style, rect, actions, i).contains(x, y)) return int32_t(i);
+    return -2;
+}
+
 void ChromeBuildAppTrayMenu(const ChromeTrayState&, DesktopRect, int32_t mx, int32_t my,
                             const ChromeStyle&, ChromeDisplayList&, bool pinnable = false, bool pinned = false);
 void ChromeBuildNotice(const ChromeNotice&, DesktopRect, int32_t mx, int32_t my,
-                       const ChromeStyle&, ChromeDisplayList&);
+                       const ChromeStyle&, ChromeDisplayList&, SystemNoticeSeverity = SystemNoticeSeverity::Info);
+
+void ChromeBuildNoticeStack(const ChromeTrayState&, const DesktopRect*, DesktopRect, int32_t, int32_t,
+                            const ChromeStyle&, ChromeDisplayList&);
+void ChromeBuildNoticeHistory(const ChromeTrayState&, DesktopRect, int32_t mx, int32_t my,
+                              const ChromeStyle&, ChromeDisplayList&);
 
 } // namespace brook

@@ -1,3 +1,4 @@
+#include "session_lock.h"
 #include "intel_bdw_scanout_target.h"
 // syscall_brook_desktop.cpp -- Brook desktop syscalls: layer capture, scene graph, debug frame, overlay.
 //
@@ -216,6 +217,7 @@ static int64_t CaptureDesktopBackdrop(uint64_t owner,uint64_t op,uint64_t addres
 #endif
 int64_t sys_brook_desktop_layers(uint64_t op,uint64_t address,uint64_t size,uint64_t a,uint64_t b,uint64_t c)
 {
+    if (brook::SessionLocked()) return -13;
 #if (defined(BROOK_SSD_AUTO_RECOVERY) || defined(BROOK_NV_DISPLAY)) && !defined(BROOK_HOST_TEST)
     auto* proc=ProcessCurrent();if(!proc)return -ESRCH;
     KernelOperationGuard operation(proc);
@@ -289,11 +291,36 @@ int64_t sys_brook_desktop_layers(uint64_t op,uint64_t address,uint64_t size,uint
     }
     int64_t result=-EFAULT;
     if(CopyFromUser(wire,address,sizeof(*wire)) && UserBufferWritable(address,sizeof(*wire))){
-        if(!brook::WmAcquireDesktopLayers(layers))result=-95;
+        // A window's owner rewrites its VFB in place. Enter as a reader so the owner waits, and
+        // wait here (bounded) for a rewrite already under way: a copy taken across one is torn.
+        brook::WmCaptureReaders readers{};
+        bool acquired=false,reading=false,writerBusy=false;
+        for(unsigned attempt=0;;++attempt){
+            acquired=brook::WmAcquireDesktopLayers(layers);
+            if(!acquired || !capture)break;
+            reading=brook::WmCaptureReadersEnter(*layers,&readers);
+            if(reading)break;
+            brook::WmReleaseDesktopLayers(layers);acquired=false;
+            if(attempt==brook::DesktopCaptureWriterWaitMs){writerBusy=true;break;}
+            SchedulerSleepMs(1);
+        }
+        if(writerBusy){
+            __atomic_add_fetch(&brook::g_desktopCaptureStats.writerBusy,1,__ATOMIC_RELAXED);result=-EAGAIN;
+        }else if(!acquired)result=-95;
         else {
             auto sink=[&](const brook::WmDesktopLayer& layer,uint64_t offset,uint64_t destination,uint64_t bytes){
                 // Never let pixel output overwrite the request/metadata.
                 if(destination<address+size && address<destination+bytes)return false;
+                // Straight from the VFB pages to the caller unless the caret has to be drawn in.
+                if(!layer.caretWidth || !layer.caretHeight){
+                    for(uint64_t done=0;done<bytes;){
+                        const uint64_t at=offset+done,inPage=at&4095,n=4096-inPage<bytes-done?4096-inPage:bytes-done;
+                        const auto* page=static_cast<const uint8_t*>(brook::UserMappingBufferPage(layer.backing,at/4096));
+                        if(!page || !CopyToUser(destination+done,page+inPage,n))return false;
+                        done+=n;
+                    }
+                    return true;
+                }
                 if(!brook::UserMappingBufferRead(layer.backing,offset,scratch,bytes))return false;
                 brook::DesktopInvertCaret(layer,offset,scratch,bytes);
                 return CopyToUser(destination,scratch,bytes);
@@ -313,6 +340,10 @@ int64_t sys_brook_desktop_layers(uint64_t op,uint64_t address,uint64_t size,uint
                 __atomic_add_fetch(&g.keepMisses,tally.keepMisses,__ATOMIC_RELAXED);__atomic_add_fetch(&g.captures,tally.captures,__ATOMIC_RELAXED);
                 __atomic_add_fetch(&g.bytesCopied,tally.bytesCopied,__ATOMIC_RELAXED);__atomic_add_fetch(&g.bytesKept,tally.bytesKept,__ATOMIC_RELAXED);
                 __atomic_add_fetch(&g.occluded,tally.occluded,__ATOMIC_RELAXED);__atomic_add_fetch(&g.bytesOccluded,tally.bytesOccluded,__ATOMIC_RELAXED);}
+            // A rewrite began while the pixels were being copied: they may mix two frames.
+            if(reading && !brook::WmCaptureReadersLeave(*layers,readers) && !result){
+                __atomic_add_fetch(&brook::g_desktopCaptureStats.writerRaced,1,__ATOMIC_RELAXED);result=-EAGAIN;
+            }
             bool adopted=false;
 #if defined(BROOK_SSD_AUTO_RECOVERY)
             if(!nv && !result && tracked){
@@ -468,7 +499,7 @@ int64_t sys_brook_scene_ctl(uint64_t fd,uint64_t op,uint64_t arg,uint64_t size,
 int64_t sys_brook_debug_frame(uint64_t op,uint64_t token,uint64_t destination,uint64_t length,uint64_t offset,uint64_t reserved)
 {
     auto* proc=ProcessCurrent();if(!proc)return -ESRCH;
-    if(proc->euid!=0)return -EPERM;
+    if(proc->euid!=0 || proc->userNamespace)return -EPERM;
     KernelOperationGuard operation(proc);
     if(reserved || token>0xffffffffULL)return -EINVAL;
     const uint64_t owner=proc->incarnation;
@@ -547,6 +578,7 @@ int64_t sys_brook_debug_frame(uint64_t op,uint64_t token,uint64_t destination,ui
 // lease; it shares the single capture slot with root debug screenshots.
 int64_t sys_brook_desktop_overlay(uint64_t op,uint64_t token,uint64_t destination,uint64_t length,uint64_t offset,uint64_t reserved)
 {
+    if (brook::SessionLocked()) return -13;
 #if (defined(BROOK_SSD_AUTO_RECOVERY) || defined(BROOK_NV_DISPLAY)) && !defined(BROOK_HOST_TEST)
     auto* proc=ProcessCurrent();if(!proc)return -ESRCH;
     KernelOperationGuard operation(proc);

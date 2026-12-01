@@ -1,3 +1,4 @@
+#include "inotify.h"
 #include "fido_hidraw.h"
 #include "core_autodump.h"
 #include "resource_limits.h"
@@ -70,7 +71,8 @@ int VfsPathBrokerAllowed(const VfsPath&,const char*,bool* allowed) {
     *allowed=true;return 0;
 }
 int VfsCanonicalDeviceAllowed(const VfsPath&,const VfsPath&,const char*,bool*,bool,const char*) { return -ENOENT; }
-int VfsCanonicalDrmBrokerAllowed(const VfsPath&,bool,bool*,bool) { return -ENOENT; }
+int VfsCanonicalDrmAliasAllowed(const VfsPath&,const char*,bool*) { return -ENOENT; }
+int VfsCanonicalDrmBrokerAllowed(const VfsPath&,bool,bool*,unsigned) { return -ENOENT; }
 int VfsPathDeviceActivation(const VfsPath&,const char*) { return harness::g_syntheticPathsOnly?0:-ENOENT; }
 int VfsPathFromVnode(Vnode*,VfsPath*) { return -ENOENT; }
 int VfsPathResolve(const VfsPath&,const VfsPath&,const char*,VfsPath*,bool,bool) { return -ENOENT; }
@@ -157,6 +159,14 @@ int64_t SignalFdRead(Process*,SignalFd*,uint64_t,uint64_t,bool) { return -EBADF;
 uint64_t TimerFdDeadline(TimerFdData*,uint64_t*) { return 0; }
 uint64_t SockNetworkScope(int) { return 0; }
 uint32_t NetInterfaceViews(InterfaceView*,uint32_t,uint64_t) { return 0; }
+// inotify descriptors are never created here.
+uint32_t InotifyReady(InotifyHandle*, uint32_t) { return 0; }
+uint32_t InotifyPending(InotifyHandle*) { return 0; }
+int64_t InotifyReadUser(InotifyHandle*, uint64_t, uint64_t, bool) { return -EBADF; }
+void InotifyRef(InotifyHandle*) {}
+void InotifyUnref(InotifyHandle*) {}
+bool InotifyWaitGroup::add(InotifyHandle*, Process*) { return true; }
+InotifyWaitGroup::~InotifyWaitGroup() {}
 FileActorSnapshot ProcessFileActorAcquire(Process*,UserNamespace*,bool) { return {}; }
 void ProcessGroupsRelease(SupplementaryGroups*) {}
 CredentialIds ProcessReadIds(Process*,bool) { return {}; }
@@ -258,14 +268,22 @@ uint32_t SmpGetCpuCount() { return 4; }
 int SockListen(int,int,SocketBindActor) { return -1; }
 int SockSetReuse(int,SocketReuse,bool) { return 0; }
 int SockGetReuse(int,SocketReuse) { return 0; }
-int SockRecvFrom(int,void* buffer,uint32_t length,SockAddrIn* source) {
+int SockRecvFrom(int,void* buffer,uint32_t length,SockAddrIn* source,bool peek,uint32_t* fullLength) {
     if(!g_net.datagramReady)return -EAGAIN;
-    ++g_net.receives;g_net.datagramReady=false;
+    ++g_net.receives;if(!peek)g_net.datagramReady=false;
+    if(fullLength)*fullLength=g_net.datagramLength;
     const uint32_t n=g_net.datagramLength<length?g_net.datagramLength:length;
     __builtin_memcpy(buffer,g_net.datagram,n);if(source)*source=g_net.source;
     return static_cast<int>(n);
 }
 int SockRecv(int,void*,uint32_t,bool) { return -EAGAIN; }
+int SockRecvFlags(int,void*,uint32_t,uint32_t,uint32_t) { return -EAGAIN; }
+int SockRecvFromWait(int socket,void* buffer,uint32_t length,SockAddrIn* source,uint32_t flags,uint32_t* fullLength) {
+    return SockRecvFrom(socket,buffer,length,source,(flags&SOCK_RECV_PEEK)!=0,fullLength);
+}
+int SockSetReceiveTimeout(int,uint32_t) { return 0; }
+int SockGetReceiveTimeout(int,uint32_t* milliseconds) { *milliseconds=0; return 0; }
+int SockShutdown(int,int) { return 0; }
 void SockGetLocal(int,uint32_t* ip,uint16_t* port) { *ip=g_net.localIp;*port=g_net.localPort; }
 void SockGetRemote(int,uint32_t* ip,uint16_t* port) { *ip=g_net.remoteIp;*port=g_net.remotePort; }
 int SockAccept(int,SockAddrIn* address,bool*) {

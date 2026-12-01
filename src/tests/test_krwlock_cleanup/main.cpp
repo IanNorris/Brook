@@ -253,11 +253,43 @@ static void testOuterLatch(bool rw, bool whileBlocked) {
     boundary(owner); t.join();
     KRwLockCleanupOnExit(&owner); KRwLockCleanupOnExit(&waiter);
 }
+static void testTryReaderAdmission() {
+    KRwLock rw{};
+    KRwLockInit(&rw);
+    Process owner{11, 101}, writer{12, 102}, reader{13, 103};
+    current = &owner;
+    KRwLockWriteLock(&rw);
+    current = &reader;
+    assert(!KRwLockTryReadLock(&rw));
+    assert(!reader.depth && !reader.refCount && !reader.blockedOnRwLock);
+    current = &owner;
+    KRwLockWriteUnlock(&rw);
+    KRwLockReadLock(&rw);
+    current = &reader;
+    assert(KRwLockTryReadLock(&rw));
+    assert(rw.readerCount == 2 && reader.depth == 1 && reader.heldReadLock == &rw);
+    KRwLockReadUnlock(&rw);
+
+    std::thread queuedWriter([&] {
+        current = &writer;
+        KRwLockWriteLock(&rw);
+        KRwLockWriteUnlock(&rw);
+        boundary(writer);
+    });
+    waitFor([&] { return writer.blocked; });
+    assert(!KRwLockTryReadLock(&rw));
+    assert(!reader.depth && !reader.refCount && !reader.blockedOnRwLock);
+    current = &owner;
+    KRwLockReadUnlock(&rw);
+    queuedWriter.join();
+    assert(!rw.readerCount && !rw.writerActive && !rw.writersWaiting);
+}
 int main() {
     alarm(30);
     for (int i = 0; i < 4; ++i) testOuterLatch(i & 1, i & 2);
     std::puts("OUTER LATCH PASS a contended KMutex/KRwLock keeps the caller's wake latch");
     testTryDispatchCancellation();
+    testTryReaderAdmission();
     testDeferredReaderAdmission();
     testLargeReaderQueue(128,false,false);
     testLargeReaderQueue(129,false,false);

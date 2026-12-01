@@ -17,7 +17,8 @@ import tempfile
 support, helper, helper_hash = sys.argv[1:4]
 sys.path.append(support)
 import stage_profile as stage
-from stage_nar import PackedCache, check_legacy_links, ensure_path, rename_no_replace, verify_installed
+from stage_nar import check_legacy_links, rename_no_replace, verify_installed
+from stage_usb_nar import StreamingCache, ensure_usb_path
 from stage_selected_space import check_capacity, selected_capacity, selected_transaction, writable_tree
 import shutil
 
@@ -174,7 +175,7 @@ def repair_path(store, name, entry, plan, tools, cache):
     # Keep the original in the same filesystem until replacement is durable.
     with tempfile.TemporaryDirectory(prefix=".brook-nar-", dir=store) as temporary:
         scratch = Path(temporary)
-        ensure_path(scratch, name, entry, plan["cache"], tools, packed_cache=cache)
+        ensure_usb_path(scratch, name, entry, plan["cache"], tools, packed_cache=cache)
         stage.durable_text(scratch / "repair-name", name)
         old, target = scratch / "old", store / name
         rename_no_replace(target, old)
@@ -198,7 +199,7 @@ def apply(plan, fingerprint, transaction, bundles, repairs):
     record = STATE / (transaction + ".json")
     store = NIX / "store"
     tools = {name: str(NIX / "bin" / name) for name in ("curl", "xz", "zstd", "nar-unpack")}
-    with locked(), selected_transaction(record) as published, PackedCache(bundles) as cache:
+    with locked(), selected_transaction(record) as published, StreamingCache(bundles) as cache:
         previous = stage.active_generation(NIX)
         check_sequence(plan, fingerprint, transaction, active=previous)
         if previous == target and record.is_file():
@@ -222,16 +223,22 @@ def apply(plan, fingerprint, transaction, bundles, repairs):
                         raise ValueError(f"Repair requires the signed archive for {name}") from None
                     repair_path(store, name, entry, plan, tools, cache)
                     counts["repaired"] = counts.get("repaired", 0) + 1
-                    continue
+                else:
+                    counts["present"] = counts.get("present", 0) + 1
+                continue
             try:
-                result = ensure_path(store, name, entry, plan["cache"], tools,
-                                     legacy_paths=legacy, packed_cache=cache)
+                result = ensure_usb_path(store, name, entry, plan["cache"], tools,
+                                         legacy_paths=legacy, packed_cache=cache)
             except ValueError:
                 if name in present:
                     print("USB_DAMAGED_STORE_PATH " + name, file=sys.stderr, flush=True)
                 raise
             counts[result] = counts.get(result, 0) + 1
         check_legacy_links(store, plan["closure"], legacy)
+        # On BROOK_SYSTEM this checked fsync drains the whole ext2 mount.
+        # Batch it before activation instead of flushing the device per file.
+        if any(result != "present" for result in counts):
+            stage.flush_directory(store)
         print(json.dumps({"closure": counts}), flush=True)
         temp = Path(tempfile.mkdtemp(prefix=".brook-profile-building-", dir=HOME))
         try:

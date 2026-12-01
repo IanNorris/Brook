@@ -24,8 +24,12 @@ constexpr char ItemInterface[] = "org.kde.StatusNotifierItem";
 constexpr char MenuInterface[] = "com.canonical.dbusmenu";
 constexpr char Notifications[] = "org.freedesktop.Notifications";
 constexpr char NotificationsPath[] = "/org/freedesktop/Notifications";
+constexpr char MprisPrefix[] = "org.mpris.MediaPlayer2.";
+constexpr char MprisPath[] = "/org/mpris/MediaPlayer2";
+constexpr char MprisPlayer[] = "org.mpris.MediaPlayer2.Player";
+constexpr unsigned MprisPlayerLimit = 16;
 constexpr int32_t MenuBack = INT32_MIN;
-constexpr unsigned ItemStorage = 32, ItemsPerSender = 4, NoticeStorage = 3;
+constexpr unsigned ItemStorage = 32, ItemsPerSender = 4, NoticeStorage = 12;
 constexpr auto LayoutTimeout = std::chrono::milliseconds(1500);
 constexpr auto ItemTimeout = std::chrono::seconds(2);
 constexpr unsigned ItemRefreshRetries = 2;
@@ -184,6 +188,8 @@ struct Item {
 };
 struct Notice {
     ChromeNotice view{};
+    SystemNoticeSeverity severity{};
+    uint32_t revision{};
     std::array<std::string, NoticeActionLimit> keys;
     std::string owner;
     Clock::time_point deadline;
@@ -195,6 +201,8 @@ struct Session {
     DBusConnection* bus;
     std::vector<Item> items;
     std::vector<Notice> notices;
+    struct HistoryRow { uint32_t id; ChromeNoticeHistoryItem item; };
+    std::vector<HistoryRow> history;
     uint32_t nextId = 1;
     uint32_t menuOwner = 0;
     int32_t menuNode = 0;
@@ -205,8 +213,10 @@ struct Session {
     bool layoutDirty = false;
     TrayInput contextFallback{};
     ChromeTrayState last{};
+    std::vector<std::string> players;  // MPRIS bus names, most recent last
+    unsigned publishedPlayers = ~0u;
 
-    uint32_t Id() { if (!nextId) ++nextId; return nextId++; }
+    uint32_t Id() { if (nextId == 0x80000000u) nextId = 1; return nextId++; }
 
     void Send(Message message)
     {
@@ -660,19 +670,39 @@ struct Session {
         if (!pinned) CloseMenu();
     }
 
-    void Closed(const Notice& notice, uint32_t reason)
+    void Remember(const Notice& notice)
     {
+        const auto old = std::find_if(history.begin(), history.end(), [&](const auto& n) {
+            return n.id == notice.view.id;
+        });
+        if (old != history.end()) history.erase(old);
+        if (history.size() == NoticeHistoryLimit) history.pop_back();
+        HistoryRow row{};
+        row.id = notice.view.id;
+        CopyText(row.item.app, notice.view.app);
+        CopyText(row.item.title, notice.view.title);
+        row.item.tick = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now().time_since_epoch()).count();
+        history.insert(history.begin(), row);
+    }
+
+    void Closed(const Notice& notice, uint32_t reason, bool acted = false)
+    {
+        for (auto& row : history) if (row.id == notice.view.id) {
+            row.item.state = acted ? NoticeHistoryState::Acted : reason == 1 ? NoticeHistoryState::Expired :
+                reason == 2 ? NoticeHistoryState::Dismissed : NoticeHistoryState::Closed;
+            break;
+        }
         auto msg = Hold(dbus_message_new_signal(NotificationsPath, Notifications, "NotificationClosed"));
         if (msg && dbus_message_set_destination(msg.get(), notice.owner.c_str()) &&
             dbus_message_append_args(msg.get(), DBUS_TYPE_UINT32, &notice.view.id, DBUS_TYPE_UINT32, &reason, DBUS_TYPE_INVALID))
             Send(std::move(msg));
     }
 
-    void CloseNotice(uint32_t id, uint32_t reason, const char* owner = nullptr)
+    void CloseNotice(uint32_t id, uint32_t reason, const char* owner = nullptr, bool acted = false)
     {
         for (auto it = notices.begin(); it != notices.end(); ++it) {
             if (it->view.id != id || (owner && it->owner != owner)) continue;
-            Closed(*it, reason);
+            Closed(*it, reason, acted);
             notices.erase(it);
             return;
         }
@@ -709,15 +739,29 @@ struct Session {
             }
             dbus_message_iter_next(&a);
         }
-        dbus_message_iter_next(&fields); // hints
+        dbus_message_iter_next(&fields);
+        for (auto hint = Into(fields); dbus_message_iter_get_arg_type(&hint) == DBUS_TYPE_DICT_ENTRY;
+             dbus_message_iter_next(&hint)) {
+            auto pair = Into(hint);
+            if (!Same("urgency", Text(pair)) || !dbus_message_iter_next(&pair)) continue;
+            auto value = Into(pair);
+            if (dbus_message_iter_get_arg_type(&value) != DBUS_TYPE_BYTE) continue;
+            uint8_t urgency{};
+            dbus_message_iter_get_basic(&value, &urgency);
+            if (urgency == 2) notice.severity = SystemNoticeSeverity::Critical;
+        }
         dbus_message_iter_next(&fields);
         const auto timeout = Number(fields);
-        notice.deadline = timeout == 0 ? Clock::time_point::max() :
-            Clock::now() + std::chrono::milliseconds(timeout < 0 ? 6000 : timeout);
+        notice.deadline = timeout == 0 || (timeout < 0 && notice.severity == SystemNoticeSeverity::Critical)
+            ? Clock::time_point::max() : Clock::now() + std::chrono::milliseconds(timeout < 0 ? 6000 : timeout);
+        if (!notice.view.app[0]) CopyText(notice.view.app, "Application");
+        if (!notice.view.title[0]) CopyText(notice.view.title, "Notification");
         auto it = std::find_if(notices.begin(), notices.end(), [&](const auto& n) {
             return n.view.id == replace && n.owner == sender;
         });
         const uint32_t id = notice.view.id = it == notices.end() ? Id() : replace;
+        notice.revision = Id();
+        Remember(notice);
         if (it == notices.end()) {
             if (notices.size() == NoticeStorage) {
                 Closed(notices.front(), 4);
@@ -734,6 +778,25 @@ struct Session {
     bool NotifyMethod(DBusMessage* m)
     {
         if (dbus_message_is_method_call(m, Notifications, "Notify")) return Notify(m);
+        if (dbus_message_is_method_call(m, DBUS_INTERFACE_INTROSPECTABLE, "Introspect")) {
+            static constexpr const char* xml =
+                "<node><interface name='org.freedesktop.Notifications'>"
+                "<method name='Notify'><arg type='s' direction='in'/><arg type='u' direction='in'/>"
+                "<arg type='s' direction='in'/><arg type='s' direction='in'/><arg type='s' direction='in'/>"
+                "<arg type='as' direction='in'/><arg type='a{sv}' direction='in'/><arg type='i' direction='in'/>"
+                "<arg type='u' direction='out'/></method>"
+                "<method name='CloseNotification'><arg type='u' direction='in'/></method>"
+                "<method name='GetCapabilities'><arg type='as' direction='out'/></method>"
+                "<method name='GetServerInformation'><arg type='s' direction='out'/><arg type='s' direction='out'/>"
+                "<arg type='s' direction='out'/><arg type='s' direction='out'/></method>"
+                "<signal name='NotificationClosed'><arg type='u'/><arg type='u'/></signal>"
+                "<signal name='ActionInvoked'><arg type='u'/><arg type='s'/></signal>"
+                "</interface></node>";
+            auto reply = Hold(dbus_message_new_method_return(m));
+            if (reply && dbus_message_append_args(reply.get(), DBUS_TYPE_STRING, &xml, DBUS_TYPE_INVALID))
+                Send(std::move(reply));
+            return true;
+        }
         if (dbus_message_is_method_call(m, Notifications, "CloseNotification")) {
             uint32_t id;
             if (!dbus_message_get_args(m, nullptr, DBUS_TYPE_UINT32, &id, DBUS_TYPE_INVALID)) Error(m, "Expected notification id");
@@ -764,13 +827,90 @@ struct Session {
         return false;
     }
 
+    static bool IsPlayer(const char* name)
+    {
+        return name && std::strncmp(name, MprisPrefix, sizeof(MprisPrefix) - 1) == 0 && name[sizeof(MprisPrefix) - 1];
+    }
+    void PlayerAppeared(const char* name)
+    {
+        const auto it = std::find(players.begin(), players.end(), name);
+        if (it != players.end()) players.erase(it);
+        if (players.size() == MprisPlayerLimit) players.erase(players.begin());
+        players.emplace_back(name);
+    }
+    void PlayerGone(const char* name)
+    {
+        const auto it = std::find(players.begin(), players.end(), name);
+        if (it != players.end()) players.erase(it);
+    }
+    void ListPlayers()
+    {
+        auto reply = Request(Hold(dbus_message_new_method_call(DBUS_SERVICE_DBUS, DBUS_PATH_DBUS,
+                                                               DBUS_INTERFACE_DBUS, "ListNames")));
+        DBusMessageIter iter, names;
+        if (!reply || !dbus_message_iter_init(reply.get(), &iter) ||
+            dbus_message_iter_get_arg_type(&iter) != DBUS_TYPE_ARRAY) return;
+        dbus_message_iter_recurse(&iter, &names);
+        for (; dbus_message_iter_get_arg_type(&names) == DBUS_TYPE_STRING; dbus_message_iter_next(&names)) {
+            const char* name = nullptr;
+            dbus_message_iter_get_basic(&names, &name);
+            if (IsPlayer(name)) PlayerAppeared(name);
+        }
+    }
+    std::string PlaybackStatus(const std::string& player)
+    {
+        auto request = Hold(dbus_message_new_method_call(player.c_str(), MprisPath, DBUS_INTERFACE_PROPERTIES, "Get"));
+        const char* interface = MprisPlayer, *property = "PlaybackStatus";
+        if (!request || !dbus_message_append_args(request.get(), DBUS_TYPE_STRING, &interface,
+                                                  DBUS_TYPE_STRING, &property, DBUS_TYPE_INVALID)) return {};
+        auto reply = Request(std::move(request));
+        DBusMessageIter iter;
+        if (!reply || dbus_message_get_type(reply.get()) != DBUS_MESSAGE_TYPE_METHOD_RETURN ||
+            !dbus_message_iter_init(reply.get(), &iter) ||
+            dbus_message_iter_get_arg_type(&iter) != DBUS_TYPE_VARIANT) return {};
+        const char* value = Text(Into(iter));
+        return value ? value : "";
+    }
+    // Media keys: the playing player, else a paused one, else the most
+    // recently started (as GNOME and KDE do).
+    void MediaKey(int32_t code)
+    {
+        const char* method = code == 164 ? "PlayPause" : code == 163 ? "Next" : code == 165 ? "Previous" :
+                             code == 166 ? "Stop" : nullptr;
+        if (!method || players.empty()) return;
+        const std::string* target = nullptr;
+        const std::string* paused = nullptr;
+        for (auto it = players.rbegin(); it != players.rend() && !target; ++it) {
+            const auto state = PlaybackStatus(*it);
+            if (state == "Playing") target = &*it;
+            else if (state == "Paused" && !paused) paused = &*it;
+        }
+        if (!target) target = paused ? paused : &players.back();
+        auto call = Hold(dbus_message_new_method_call(target->c_str(), MprisPath, MprisPlayer, method));
+        if (!call) return;
+        dbus_message_set_no_reply(call.get(), true);
+        std::fprintf(stderr, "CLEARWATER_MPRIS %s -> %s\n", method, target->c_str());
+        Send(std::move(call));
+    }
+    void PublishPlayers(MediaPlayersPublish publish)
+    {
+        const unsigned count = static_cast<unsigned>(players.size());
+        if (!publish || count == publishedPlayers) return;
+        publish(count);
+        publishedPlayers = count;
+    }
+
     void Input(const TrayInput& e)
     {
+        if (e.kind == TrayInputKind::MediaKey) { MediaKey(e.argument); return; }
         if (!menuOwner && layoutOwner && e.owner != layoutOwner) CloseMenu();
         if (e.kind == TrayInputKind::NoticeAction || e.kind == TrayInputKind::CloseNotice) {
-            if (notices.empty() || notices.front().view.id != e.owner) return;
+            const auto shown = std::find_if(notices.begin(), notices.end(), [&](const Notice& n) {
+                return n.view.id == e.owner && uint32_t(e.x) == n.revision;
+            });
+            if (shown == notices.end()) return;
             if (e.kind == TrayInputKind::NoticeAction) {
-                const auto& n = notices.front();
+                const auto& n = *shown;
                 if (e.argument < 0 || static_cast<uint32_t>(e.argument) >= n.view.actionCount) return;
                 const char* key = n.keys[e.argument].c_str();
                 auto msg = Hold(dbus_message_new_signal(NotificationsPath, Notifications, "ActionInvoked"));
@@ -778,7 +918,7 @@ struct Session {
                     dbus_message_append_args(msg.get(), DBUS_TYPE_UINT32, &e.owner, DBUS_TYPE_STRING, &key, DBUS_TYPE_INVALID))
                     Send(std::move(msg));
             }
-            CloseNotice(e.owner, 2);
+            CloseNotice(e.owner, 2, nullptr, e.kind == TrayInputKind::NoticeAction);
             return;
         }
         const auto item = std::find_if(items.begin(), items.end(), [&](const auto& i) { return i.view.id == e.owner && i.visible; });
@@ -815,7 +955,17 @@ struct Session {
             state.menuCount = menu.size();
             std::copy(menu.begin(), menu.end(), state.menu);
         }
-        if (!notices.empty()) state.notice = notices.front().view;
+        for (const auto severity : {SystemNoticeSeverity::Critical, SystemNoticeSeverity::Info})
+            for (const auto& notice : notices) {
+                if (notice.severity != severity || state.noticeCount == NoticeStackLimit) continue;
+                state.notices[state.noticeCount++] = {notice.view, notice.severity, notice.revision};
+            }
+        if (!notices.empty()) {
+            state.notice = notices.front().view;
+            state.noticeRevision = notices.front().revision;
+        }
+        state.historyCount = history.size();
+        for (size_t i = 0; i < history.size(); ++i) state.history[i] = history[i].item;
         if (!std::memcmp(&last, &state, sizeof(state))) return true;
         if (!publish(state)) return false;
         last = state;
@@ -828,8 +978,10 @@ struct Session {
             Same(dbus_message_get_sender(m), DBUS_SERVICE_DBUS)) {
             const char *name, *old, *current;
             if (dbus_message_get_args(m, nullptr, DBUS_TYPE_STRING, &name, DBUS_TYPE_STRING, &old,
-                                      DBUS_TYPE_STRING, &current, DBUS_TYPE_INVALID) &&
-                *name == ':' && *old && !*current) Remove(old);
+                                      DBUS_TYPE_STRING, &current, DBUS_TYPE_INVALID)) {
+                if (*name == ':' && *old && !*current) Remove(old);
+                if (IsPlayer(name)) { if (*current) PlayerAppeared(name); else PlayerGone(name); }
+            }
             return true;
         }
         if (dbus_message_get_type(m) == DBUS_MESSAGE_TYPE_SIGNAL) {
@@ -863,7 +1015,7 @@ DBusHandlerResult Dispatch(DBusConnection*, DBusMessage* message, void* raw)
 
 } // namespace
 
-int RunSessionServices(TrayPublish publish, TrayReadInput readInput, int parent)
+int RunSessionServices(TrayPublish publish, TrayReadInput readInput, int parent, MediaPlayersPublish players)
 {
     while (parent == 0 || getppid() == parent) {
         DBusConnection* connection = dbus_bus_get_private(DBUS_BUS_SESSION, nullptr);
@@ -884,6 +1036,7 @@ int RunSessionServices(TrayPublish publish, TrayReadInput readInput, int parent)
                                   "type='signal',interface='org.freedesktop.DBus.Properties',member='PropertiesChanged'",
                                   "type='signal',interface='com.canonical.dbusmenu',member='LayoutUpdated'"})
             dbus_bus_add_match(connection, rule, nullptr);
+        service.ListPlayers();
         bool stopping = false;
         while (dbus_connection_read_write_dispatch(connection, 50)) {
             if (parent && getppid() != parent) { stopping = true; break; }
@@ -903,10 +1056,12 @@ int RunSessionServices(TrayPublish publish, TrayReadInput readInput, int parent)
                 it = service.notices.erase(it);
             }
             if (stopping || !service.Publish(publish)) { stopping = true; break; }
+            service.PublishPlayers(players);
         }
         dbus_connection_remove_filter(connection, Dispatch, &service);
         dbus_connection_close(connection);
         dbus_connection_unref(connection);
+        if (players) players(0);
         if (stopping || !publish({})) return 0;
         usleep(250000);
     }

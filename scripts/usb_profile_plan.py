@@ -36,7 +36,17 @@ def checked_plan(directory, public_key):
         subprocess.run(['openssl', 'pkeyutl', '-verify', '-pubin', '-rawin', '-inkey',
                         pub, '-in', data, '-sigfile', sig],
                        check=True, stdout=subprocess.DEVNULL)
-    plan = json.loads(document)
+    plan, digest = checked_document(document)
+    return plan, digest, key_bytes
+
+
+def checked_document(document):
+    if len(document) > MAX_PLAN:
+        raise ValueError("Profile plan exceeds its size limit")
+    return validate_usb_plan(json.loads(document)), hashlib.sha256(document).hexdigest()
+
+
+def validate_usb_plan(plan):
     if plan['format'] != 3 or plan['cache']['brook'] is not None:
         raise ValueError('USB system requires a signed selected plan with bridge-cache delivery')
     sequence = plan.get('sequence')
@@ -51,4 +61,4 @@ def checked_plan(directory, public_key):
         binary = profile / 'bin' / name
         if not binary.is_file() or not binary.stat().st_mode & 0o111:
             raise ValueError(f'Selected profile must provide {name} for USB desktop boot')
-    return plan, hashlib.sha256(document).hexdigest(), key_bytes
+    return plan

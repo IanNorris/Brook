@@ -189,10 +189,28 @@ with tempfile.TemporaryDirectory(prefix="brook-supervisor-nv-glass-") as tmp:
     fallback = subprocess.run(argv, env=env, capture_output=True, timeout=5, check=True)
     assert b"DESKTOP_SUPERVISOR_NV_FALLBACK renderer declined" in fallback.stderr
     assert seen.read_text().splitlines() == [str(icd), "1", "1", "1", "", "", ""]
+    seen.unlink()
+    subprocess.run(argv + ["--nv-glass-no-blur"], env=dict(env, BROOK_RENDER_BLUR="1"),
+                   capture_output=True, timeout=5, check=True)
+    assert seen.read_text().splitlines() == [str(icd), "1", "0", "1", "", "", ""]
+    seen.unlink()
+    child.write_text(
+        "#!/bin/sh\n"
+        'printf "attempt\\n" >> "$BROOK_TEST_SEEN"\n'
+        'case $(wc -l < "$BROOK_TEST_SEEN") in 1|2) exit 75;; *) exit 78;; esac\n'
+    )
+    recovery = subprocess.run(argv, env=env, capture_output=True, timeout=8, check=True)
+    assert seen.read_text().splitlines() == ["attempt"] * 3
+    assert [line for line in recovery.stderr.splitlines() if b"NV_REARM" in line] == [
+        b"DESKTOP_SUPERVISOR_NV_REARM retry_s=1",
+        b"DESKTOP_SUPERVISOR_NV_REARM retry_s=2",
+    ]
+    assert b"DESKTOP_SUPERVISOR_NV_FALLBACK renderer declined" in recovery.stderr
+    seen.unlink()
     icd.unlink()
     unavailable = subprocess.run(argv, env=env, capture_output=True, timeout=5, check=True)
     assert b"DESKTOP_SUPERVISOR_NV_FALLBACK ICD unavailable" in unavailable.stderr
-    assert seen.read_text().splitlines() == [str(icd), "1", "1", "1", "", "", ""]
+    assert not seen.exists()
     for incompatible in (["--partial"], ["--async-partial"], ["--gpu-source", "/tmp/source"]):
         bad = subprocess.run(argv + incompatible, env=env, capture_output=True, timeout=5, check=False)
         assert bad.returncode == 2

@@ -63,7 +63,7 @@ ownership tracking for process resource accounting and COW.
 | Constant | Value | Description |
 |----------|-------|-------------|
 | `PAGE_SIZE` | 4096 | x86-64 page size |
-| `MAX_PHYS_GB` | 128 | Max supported physical RAM |
+| `kPhysicalSpan` | 128 GiB | Physical address ceiling, including holes |
 | `MAX_PHYS_PAGES` | 33,554,432 | 128GB / 4KB |
 | `BITMAP_WORDS` | 524,288 | 4MB bitmap in BSS |
 | `PMM_NULL_PAGE` | 0xFFFFFFFF | Linked list sentinel |
@@ -277,7 +277,7 @@ Bits [51:12] = physical address. Bits [11:0] = hardware flags. Custom fields:
 
 | Function | Signature | Contract |
 |----------|-----------|----------|
-| `VmmInit` | `()` | Called after PmmInit(). Captures kernel CR3. Builds 16GB direct physical map via 2MB pages at PML4[256]. |
+| `VmmInit` | `(boot)` | Builds and verifies the direct map at PML4[256], then publishes high RAM to the PMM. |
 | `VmmMapPage` | `(PageTable, VirtualAddress, PhysicalAddress, flags, MemTag, pid) → bool` | Map single 4KB page. Rejects < VIRTUAL_NULL_GUARD (unless VMM_FORCE_MAP). Creates intermediate page tables as needed. Returns false on failure. |
 | `VmmUnmapPage` | `(PageTable, VirtualAddress)` | Clear PTE, issue INVLPG. No-op if not present. |
 | `VmmVirtToPhys` | `(PageTable, VirtualAddress) → PhysicalAddress` | Walk page table, return physical address (including page offset). Null if unmapped. |
@@ -292,6 +292,23 @@ Bits [51:12] = physical address. Bits [11:0] = hardware flags. Custom fields:
 | `VmmDestroyUserPageTable` | `(PageTable)` | Recursively free all page table pages in user half. Uses PmmUnrefPage for leaf data pages (handles COW). |
 | `VmmKernelMarkReadOnly` | `(VirtualAddress, size) → bool` | Clear VMM_WRITABLE on a range of kernel pages. Used to harden dispatch tables after init. |
 | `VmmSwitchPageTable` | `(PageTable)` | Write CR3, flush TLB. |
+
+The loader guarantees an identity mapping through 4 GiB for bootstrap
+allocations. The kernel builds the direct map through the highest
+tracked address or early framebuffer, rounded to 2 MiB. It uses 1 GiB
+leaves where the CPU supports them and keeps the low 4 GiB and the
+framebuffer's cache-transition block split into 2 MiB leaves. It checks
+the installed map before admitting high free pages. The 128 GiB
+physical span and PMM bitmap cap remain aligned with the loader.
+
+Unconstrained RAM allocators prefer high memory. The bounded PMM path
+guarantees the complete run ends within the device's address range.
+xHCI without AC64, the ASMedia quirk, the shared xHCI reserve, AHCI
+without S64A, and HDA use a 4 GiB limit. The NVIDIA GSP system-memory
+allocations retain their 39-bit bounds and the flush page stays below
+4 GiB. The Glass CE's 16 GiB aperture is GPU-local VRAM. It does not
+limit the system-memory direct map.
+
 
 ### Locking
 - `g_kernelPtLock`: Protects kernel page table walks with `create=true`.

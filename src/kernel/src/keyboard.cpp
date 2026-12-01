@@ -1,8 +1,10 @@
 // keyboard.cpp — compiled with -mgeneral-regs-only (ISR file).
+#include "session_lock.h"
 #include "keyboard.h"
 #include "keyboard_layout.h"
 #include "vfs.h"
 #include "input.h"
+#include "media_keys.h"
 #include "idt.h"
 #include "apic.h"
 #include "serial.h"
@@ -136,7 +138,7 @@ extern "C" void KbdIrqHandlerInner(void)
     // SerialPrintf here — this is a temporary diagnostic). Remove once F12's code
     // is known and the direct binding is corrected.
     if (g_ctrlHeld)
-        SerialPrintf("KBD: ctrl+scancode=0x%x e0=%d\n", (unsigned)sc, (int)g_e0Prefix);
+        if (!SessionLocked()) SerialPrintf("KBD: ctrl+scancode=0x%x e0=%d\n", (unsigned)sc, (int)g_e0Prefix);
 
     // Ctrl+Shift+ScrollLock → NON-DESTRUCTIVE hang dump (BRO-176). Reuses the
     // ScrollLock scancode (0x46) which is proven to reach this handler, with
@@ -212,10 +214,22 @@ extern "C" void KbdIrqHandlerInner(void)
             key = key == 0x5B ? SC_LSUPER : SC_RSUPER;
             break;
         default:
-            // Unknown E0 key — ignore
+            // Volume and media keys publish their evdev codes; any other
+            // E0 key (including the fake-shift E0 2A/AA pairs) is ignored.
+            key = Ps2E0MediaKey(key);
+            if (key) break;
             ApicSendEoi();
             return;
         }
+    }
+
+    // Plain set-1 codes 0x71-0x73 would alias the evdev volume codes above:
+    // 0x73 is the JIS Ro key (evdev KEY_RO); 0x71/0x72 (Korean Hanja/Hangul)
+    // send no break code and are dropped.
+    if (!isExtended && IsVolumeKey(key))
+    {
+        if (key != 0x73) { ApicSendEoi(); return; }
+        key = 89;
     }
 
     // Track modifier state (non-extended keys only).
@@ -354,6 +368,7 @@ extern "C" void KbdPushCodepoint(uint16_t cp)
 
 void KbdPushChar(char c)
 {
+    if (SessionLocked()) return;
     BufPush(c);
 }
 

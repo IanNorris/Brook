@@ -14,6 +14,8 @@
 #include <unistd.h>
 #include "../src/shared/update/payload.h"
 #include "../src/shared/update/executable.h"
+#include "../src/shared/brook_system_esp.h"
+#include <sys/ioctl.h>
 static unsigned mutated;
 
 static int checkpoint(const char *stage) {
@@ -150,6 +152,91 @@ done:
     if(updates>=0)close(updates);
     free(kernel);free(initrd);free(config);free(efi);return result;
 }
+/* Install only additional capacity. Nothing changes existing slots or the
+ * recovery pair. Publish SELECT2 last, after all supporting files are durable. */
+static int extend_third(int root,const uint8_t expectedEfi[32]) {
+    struct statvfs space;
+    if(fstatvfs(root,&space)||!space.f_frsize||space.f_bavail>UINT64_MAX/space.f_frsize ||
+       (uint64_t)space.f_bavail*space.f_frsize<
+           (uint64_t)BROOK_UPDATE_KERNEL_MAX+BROOK_UPDATE_INITRD_MAX+1048576) {
+        fputs("SSD_SLOT_NO_SPACE need=76546048 bytes\n",stderr);
+        return 1;
+    }
+    uint8_t *efi=NULL,hash[32];
+    size_t bytes=0;
+    if(load_file(root,"EFI/BOOT/BOOTX64.EFI",64,8*1024*1024,&efi,&bytes))return 1;
+    BrookUpdateHash(efi,bytes,hash);free(efi);
+    if(!BrookUpdateEqual(hash,expectedEfi,32))return 1;
+    int updates=openat(root,"UPDATES",O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);
+    int recovery=openat(root,"RECOVERY",O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);
+    int c=-1,result=1;
+    uint8_t journal[1024],blank[1024]={0},selectors[2][128];
+    if(updates<0||recovery<0)goto done;
+#ifndef BROOK_SSD_SLOT_TEST
+    if(ioctl(updates,BROOK_IOCTL_VERIFY_SYSTEM_ESP_MEMBER,0) ||
+       ioctl(recovery,BROOK_IOCTL_VERIFY_SYSTEM_ESP_MEMBER,0))goto done;
+#endif
+    if(verify_file(updates,"SELECT0.BIN",blank,0,128)||
+       verify_file(updates,"SELECT1.BIN",blank,0,128)||
+       verify_file(recovery,"BOOTSTAT.BIN",blank,0,1024))goto done;
+    for(unsigned i=0;i<2;++i) {
+        uint8_t *entry=NULL;size_t len=0;
+        if(load_file(updates,i?"SELECT1.BIN":"SELECT0.BIN",128,128,&entry,&len))goto done;
+        memcpy(selectors[i],entry,len);free(entry);
+    }
+    if(BrookUpdateNewest(selectors[0],selectors[1])<0)goto done;
+    {
+        int fd=openat(recovery,"BOOTSTAT.BIN",O_RDONLY|O_CLOEXEC|O_NOFOLLOW);
+        if(fd<0)goto done;
+        const int io_error=read_exact(fd,journal,sizeof(journal));
+        if(close(fd)||io_error)goto done;
+        const uint8_t* newest=NULL;
+        for(unsigned i=0;i<2;++i) {
+            const uint8_t* p=journal+512*i;
+            if(!memcmp(p,"BRKSLT01",8)&&BrookUpdateGet64(p+8)&&
+               BrookUpdateGet32(p+508)==BrookUpdateCrc(p,508)&&
+               (!newest||BrookUpdateGet64(p+8)>BrookUpdateGet64(newest+8)))newest=p;
+        }
+        if(!newest)goto done;
+        int confirmed=0;
+        for(unsigned i=0;i<2;++i) {
+            if(!BrookUpdateRecordValid(selectors[i]))continue;
+            const unsigned slot=BrookUpdateGet32(selectors[i]+16);
+            if(slot>1)goto done;
+            uint8_t digest[32];BrookUpdateHash(selectors[i],128,digest);
+            const uint8_t* entry=newest+48+slot*48;
+            confirmed|=BrookUpdateGet64(entry)==BrookUpdateGet64(selectors[i]+8) &&
+                BrookUpdateEqual(entry+8,digest,32) && !BrookUpdateGet32(entry+40) &&
+                !BrookUpdateGet32(entry+44);
+        }
+        if(!confirmed)goto done;
+#ifndef BROOK_SSD_SLOT_TEST
+        if(ioctl(root,BROOK_IOCTL_CHECK_SYSTEM_ESP_GUARD_IDENTITY,newest+16)!=BROOK_ESP_GUARD_PINNED_SLOT_HEALTH)goto done;
+#endif
+    }
+    struct stat st;
+    const char* const newFiles[]={"C","SELECT2.BIN","SEL2.NEW","ROUTE0.BIN","ROUTE1.BIN"};
+    for(unsigned i=0;i<sizeof(newFiles)/sizeof(newFiles[0]);++i)
+        if(!fstatat(updates,newFiles[i],&st,AT_SYMLINK_NOFOLLOW)||errno!=ENOENT)goto done;
+    if(!fstatat(recovery,"BOOTST3.BIN",&st,AT_SYMLINK_NOFOLLOW)||errno!=ENOENT)goto done;
+    mutated=1;
+    if(mkdirat(updates,"C",0755))goto done;
+    c=openat(updates,"C",O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);
+    if(c<0||create_file(c,"KERNEL.ELF",NULL,0,BROOK_UPDATE_KERNEL_MAX)||
+       create_file(c,"INITRD.IMG",NULL,0,BROOK_UPDATE_INITRD_MAX)||fsync(c))goto done;
+    if(create_file(recovery,"BOOTST3.BIN",blank,1024,1024)||fsync(recovery)||
+       create_file(updates,"ROUTE0.BIN",blank,128,128)||
+       create_file(updates,"ROUTE1.BIN",blank,128,128)||
+       create_file(updates,"SEL2.NEW",blank,128,128)||fsync(updates)||fsync(root))goto done;
+    if(renameat(updates,"SEL2.NEW",updates,"SELECT2.BIN")||fsync(updates)||fsync(root)||
+       verify_file(updates,"SELECT2.BIN",blank,128,128))goto done;
+    result=0;
+done:
+    if(c>=0)close(c);
+    if(updates>=0)close(updates);
+    if(recovery>=0)close(recovery);
+    return result;
+}
 static int hash_arg(const char *text,uint8_t hash[32]) {
     if(strlen(text)!=64)return -1;
     for(unsigned i=0;i<32;++i){unsigned v=0;for(unsigned j=0;j<2;++j){char c=text[i*2+j];unsigned n;
@@ -158,7 +245,8 @@ static int hash_arg(const char *text,uint8_t hash[32]) {
     return 0;
 }
 int main(int argc,char **argv) {
-    uint8_t expectedEfi[32];if(argc!=2||geteuid()!=0||hash_arg(argv[1],expectedEfi))return 2;
+    const int third=argc==3&&!strcmp(argv[1],"--extend-third");
+    uint8_t expectedEfi[32];if((argc!=2&&!third)||geteuid()!=0||hash_arg(argv[third?2:1],expectedEfi))return 2;
     int root=open("/media/system",O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);struct stat st,parent;struct statfs fs;
     if(root<0||fstat(root,&st)||stat("/media",&parent)||fstatfs(root,&fs)||
        (uint64_t)fs.f_type!=0x4d44 || st.st_dev==parent.st_dev){if(root>=0)close(root);return 3;}
@@ -169,11 +257,11 @@ int main(int argc,char **argv) {
     }
     int lock=open("/tmp/hardware-update.lock",O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW|O_CLOEXEC,0600);
     if(lock<0){close(root);return 5;}
-    int result=setup(root,expectedEfi);close(root);close(lock);
+    int result=third?extend_third(root,expectedEfi):setup(root,expectedEfi);close(root);close(lock);
     // As with the updater, uncertain partial mutations retain the lock until
     // reboot and require explicit inspection rather than an automatic retry.
     if((!result || !mutated) && unlink("/tmp/hardware-update.lock"))result=1;
     if(result)fprintf(stderr,"SSD_SLOT_SETUP_FAILED; inspect existing files before retry\n");
-    else puts("SSD_SLOT_SETUP_OK generation=2");
+    else puts(third?"SSD_SLOT_EXTEND_OK slots=3":"SSD_SLOT_SETUP_OK generation=2");
     return result;
 }

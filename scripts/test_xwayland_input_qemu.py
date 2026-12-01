@@ -78,8 +78,10 @@ def prepare_files(args, extra=()):
     if args.xwm:
         mput(initrd, args.xwm.read_bytes(), 'BOOT/BIN/BROOKXWM', scratch)
         line = 'run --service --once --console /boot/bin/WAYLANDD'
-        assert line + '\n' in rc, rc
-        rc = rc.replace(line + '\n', line + ' --xwayland /nix/profile/bin/Xwayland --xwm /boot/bin/BROOKXWM\n')
+        wired = line + ' --xwayland /nix/profile/bin/Xwayland --xwm /boot/bin/BROOKXWM\n'
+        if wired not in rc:  # int29 and later sets already start waylandd with --xwm
+            assert line + '\n' in rc, rc
+            rc = rc.replace(line + '\n', wired)
     mput(initrd, args.probe.read_bytes(), 'BOOT/BIN/XPROBE', scratch)
     for name, data in extra:  # small helper files for a test's guest jobs
         mput(initrd, data, name, scratch)

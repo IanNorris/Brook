@@ -31,6 +31,8 @@ int main(void)
     assert(desktop_restart_delay(&policy, 76 << 8, true, 106 * NS, 0) == 1);
     assert(desktop_restart_delay(&policy, -1, true, 107 * NS, 0) == 1);
     assert(desktop_restart_delay(&policy, kernel, true, 108 * NS, 0) == 2);
+    assert(desktop_restart_delay(&policy, DESKTOP_NV_COOLDOWN << 8, true, 120 * NS, 0) == 30);
+    assert(desktop_restart_delay(&policy, DESKTOP_NV_COOLDOWN << 8, true, 150 * NS, 31 * NS) == 30);
     puts("DESKTOP_SUPERVISOR_RESTART_WINDOW_PASS");
     return 0;
 }

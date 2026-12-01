@@ -31,7 +31,7 @@ static Process *ProcessCurrent() { return &current; }
 [[maybe_unused]] static SpinLock *ProcessFdLock(Process *p) { return &p->fdLock; }
 static void ProcessSendSignal(Process *, int signal) { if (signal==13) ++signals; }
 static void WakeProcess(Process *) { ++wakes; }
-static void PipeWakeEpoll(PipeBuffer *) { ++notifications; }
+static void PipeWakeEpoll(PipeBuffer *, uint32_t edges = 1 | 4) { (void)edges; ++notifications; }
 static uint64_t ApicTickCount() { return 100; }
 static bool HasPendingSignals() { return pending; }
 struct UnexpectedBlock {};

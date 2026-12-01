@@ -1,0 +1,81 @@
+--- a/common/flatpak-run-dbus.c
++++ b/common/flatpak-run-dbus.c
+@@ -23,6 +23,7 @@
+ 
+ #include <glib/gi18n-lib.h>
+ 
++#include <linux/magic.h>
+ #include <sys/vfs.h>
+ 
+ #include "flatpak-utils-private.h"
+@@ -38,6 +39,7 @@
+   glnx_autofd int app_info_fd = -1;
+   g_auto(GLnxDirFdIterator) dir_iter = { 0 };
+   struct dirent *dent;
++  struct statfs root_statfs;
+   g_autofree char *user_runtime_dir = flatpak_get_real_xdg_runtime_dir ();
+   g_autofree char *proxy_socket_dir = g_build_filename (user_runtime_dir, ".dbus-proxy/", NULL);
+ 
+@@ -48,6 +50,9 @@
+   if (!glnx_dirfd_iterator_init_at (AT_FDCWD, "/", FALSE, &dir_iter, error))
+     return FALSE;
+ 
++  gboolean fat_root = (fstatfs (dir_iter.fd, &root_statfs) == 0 &&
++                       root_statfs.f_type == MSDOS_SUPER_MAGIC);
++
+   flatpak_bwrap_add_arg (bwrap, flatpak_get_bwrap ());
+ 
+   while (TRUE)
+@@ -61,36 +66,43 @@
+       if (dent == NULL)
+         break;
+ 
+-      if (strcmp (dent->d_name, ".flatpak-info") == 0)
++      /* A FAT boot root can enumerate the Nix mount as NIX. Use the
++       * canonical mount path both to open it and to bind it into the
++       * case-sensitive bwrap root, where DBUSPROXY lives under /nix/store. */
++      const char *name = dent->d_name;
++      if (fat_root && dent->d_type == DT_DIR && g_ascii_strcasecmp (name, "nix") == 0)
++        name = "nix";
++
++      if (strcmp (name, ".flatpak-info") == 0)
+         continue;
+ 
+       /* O_PATH + fstatfs is the magic that we need to statfs without automounting the target */
+-      o_path_fd = openat (dir_iter.fd, dent->d_name, O_PATH | O_NOFOLLOW | O_CLOEXEC);
++      o_path_fd = openat (dir_iter.fd, name, O_PATH | O_NOFOLLOW | O_CLOEXEC);
+       if (o_path_fd == -1 || fstatfs (o_path_fd, &stfs) != 0 || stfs.f_type == AUTOFS_SUPER_MAGIC)
+         continue; /* AUTOFS mounts are risky and can cause us to block (see issue #1633), so ignore it. Its unlikely the proxy needs such a directory. */
+ 
+       if (dent->d_type == DT_DIR)
+         {
+-          if (strcmp (dent->d_name, "tmp") == 0 ||
+-              strcmp (dent->d_name, "var") == 0 ||
+-              strcmp (dent->d_name, "run") == 0)
++          if (strcmp (name, "tmp") == 0 ||
++              strcmp (name, "var") == 0 ||
++              strcmp (name, "run") == 0)
+             flatpak_bwrap_add_arg (bwrap, "--bind");
+           else
+             flatpak_bwrap_add_arg (bwrap, "--ro-bind");
+ 
+-          flatpak_bwrap_add_arg_printf (bwrap, "/%s", dent->d_name);
+-          flatpak_bwrap_add_arg_printf (bwrap, "/%s", dent->d_name);
++          flatpak_bwrap_add_arg_printf (bwrap, "/%s", name);
++          flatpak_bwrap_add_arg_printf (bwrap, "/%s", name);
+         }
+       else if (dent->d_type == DT_LNK)
+         {
+           g_autofree gchar *target = NULL;
+ 
+-          target = glnx_readlinkat_malloc (dir_iter.fd, dent->d_name,
++          target = glnx_readlinkat_malloc (dir_iter.fd, name,
+                                            NULL, error);
+           if (target == NULL)
+             return FALSE;
+           flatpak_bwrap_add_args (bwrap, "--symlink", target, NULL);
+-          flatpak_bwrap_add_arg_printf (bwrap, "/%s", dent->d_name);
++          flatpak_bwrap_add_arg_printf (bwrap, "/%s", name);
+         }
+     }
+ 

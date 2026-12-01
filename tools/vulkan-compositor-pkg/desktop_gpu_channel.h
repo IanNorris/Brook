@@ -223,7 +223,7 @@ static inline uint64_t desktop_gpu_offer_modifier(const struct DesktopGpuOffer *
     return o && o->layers && i<o->layers?brook_gpu_window_layer_modifier(o->layer[i].flags):0;
 }
 static inline int desktop_gpu_offer_tiled(const struct DesktopGpuOffer *o){
-    for(unsigned i=0;o && i<o->layers;++i)if(o->layer[i].flags&BROOK_GPU_WINDOW_LAYER_TILING)return 1;
+    for(unsigned i=0;o && i<o->layers;++i)if(o->layer[i].flags&BROOK_GPU_WINDOW_LAYER_MODIFIED)return 1;
     return 0;
 }
 /* Layer i of a version 3 offer as a scene layer: window VFB coordinates are

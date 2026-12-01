@@ -96,6 +96,7 @@ int ProcessSendSignal(Process* proc, int signum, const SignalInfo* info, const P
         const bool masked = (proc->sigMask & (1ULL << (signum - 1))) != 0;
         if (sa.handler == 0 && DefaultSignalAction(signum) == SignalDefault::Terminate && !masked)
         {
+            if (signum == 6) QueueDefaultAbortLog(proc, info ? info->si_code : 0);
             SchedulerRequestFatalSignal(proc, signum);
             return 0;
         }

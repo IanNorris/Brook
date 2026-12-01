@@ -44,6 +44,22 @@ void CheckOverlayAt(uint64_t now, int32_t mx, int32_t my) {
 }
 }
 namespace brook {
+AgentStatusView agentStatus;
+AgentStatusView AgentStatusSnapshot() { return agentStatus; }
+bool WmAgentStatusRect(const AgentStatusView& view, uint32_t, uint32_t,
+                       int32_t* x, int32_t* y, uint32_t* w, uint32_t* h) {
+    if (!view.visible) return false;
+    *x = 6; *y = 1; *w = 2; *h = 2;
+    return true;
+}
+AgentButton WmAgentStatusButton(const AgentStatusView&, uint32_t, uint32_t, int32_t, int32_t) { return AgentButton::None; }
+void WmDrawAgentStatus(const AgentStatusView&, uint32_t* pixels, uint32_t stride,
+                       uint32_t, uint32_t, int32_t, int32_t) {
+    for (unsigned y = 1; y <= 2; ++y)
+        for (unsigned x = 6; x <= 7; ++x)
+            pixels[y * stride + x] = 0x00ab1234;
+}
+const DesktopMetrics& WmDesktopMetrics() { static const DesktopMetrics metrics{}; return metrics; }
 const FontAtlas g_fontAtlas{lettering, 1, 1, letters, 1, 'I', 1, 0, 1};
 const FontAtlas& DesktopFontForScale(uint32_t) {
     static const FontAtlas font{lettering, 1, 1, letters, 1, 'I', 1, 0, 1};
@@ -103,13 +119,30 @@ bool taskbarHidden=false;
 bool WmTaskbarHidden() { return taskbarHidden; }
 // One output: no backend registered, so the compositor's layout falls back
 // to the framebuffer as the single output (multi-output D0).
-void OutputEnumerate(OutputLayout& out) { out = OutputLayout{}; }
+bool twoOutputs=false;
+void OutputEnumerate(OutputLayout& out) {
+    out = OutputLayout{};
+    if(!twoOutputs)return;
+    out.count=2;
+    for(uint32_t i=0;i<out.count;++i){
+        out.outputs[i].connected=out.outputs[i].enabled=true;
+        out.outputs[i].x=int32_t(i*4);out.outputs[i].w=4;out.outputs[i].h=6;
+    }
+}
 bool OutputRegisterBackend(const OutputBackendOps*) { return true; }
 void OutputNotifyChanged() {}
 uint32_t WmShellOutput() { return 0; }
 bool WmTaskbarHiddenOn(uint32_t) { return taskbarHidden; }
-uint64_t ShellServiceCaptureDetached(uint32_t, const WmShellSurface&, uint32_t, uint32_t, uint64_t, int32_t, int32_t) { std::abort(); }
-void ShellServiceDrawDetached(uint32_t, const WmShellSurface&, uint32_t*, uint32_t, uint32_t, uint32_t) { std::abort(); }
+uint64_t ShellServiceCaptureDetached(uint32_t slot, const WmShellSurface& s,
+                                    uint32_t w, uint32_t h, uint64_t, int32_t, int32_t) {
+    CHECK(twoOutputs && slot<2 && s.kind==WmShellSurfaceKind::Taskbar && w==4 && h==6);
+    return 0x500+slot;
+}
+void ShellServiceDrawDetached(uint32_t slot, const WmShellSurface& s, uint32_t* pixels,
+                              uint32_t stride, uint32_t w, uint32_t h) {
+    CHECK(twoOutputs && slot<2 && s.kind==WmShellSurfaceKind::Taskbar && w==4 && h==6);
+    for(uint32_t x=0;x<s.w;++x)pixels[uint64_t(s.y)*stride+s.x+x]=0x00224400+slot;
+}
 WmPalette WmCurrentPalette() {
     static const WmPalette palette = [] { WmPalette value{}; value.taskbar = 0x00abc123; return value; }();
     return palette;
@@ -131,6 +164,8 @@ bool WmVolumePopupVisible(){return volumeVisible;}
 void WmVolumePopupGetRect(uint32_t,uint32_t,int32_t* x,int32_t* y,uint32_t* w,uint32_t* h){*x=4;*y=1;*w=2;*h=2;}
 bool WmPointerCaptureActive(){return false;}
 bool WmIsActive(){return false;}
+bool WmNotificationSurface(uint32_t, uint32_t, WmShellSurface&) { return false; }
+void WmNotificationVisible(bool) {}
 bool WmRestartPromptRect(uint32_t,uint32_t,int32_t*,int32_t*,uint32_t*,uint32_t*){return false;}
 bool WmRestartPromptPress(int32_t,int32_t,uint32_t,uint32_t){return false;}
 bool WmRestartPendingPress(int32_t,int32_t,uint32_t,uint32_t){return false;}
@@ -366,6 +401,16 @@ int main() {
     CompositorBackdropInfo backdropInfo{};CHECK(CompositorGetBackdropInfo(&backdropInfo));
     CHECK(CompositorReadBackdropSpan(backdropInfo,2,1,4,backdrop));
     CHECK(backdrop[0]==0xff001a3a && backdrop[1]==0xff00000a && backdrop[2]==0xff00000b && backdrop[3]==0xff00000c);
+    // The renderer's backdrop capture uses the same output-local wallpaper
+    // placement as software composition, including spans across the seam.
+    g_deskWidth=6;g_deskHeight=2;g_deskOutputCount=2;
+    g_deskOutputs[0]={0,0,3,2};g_deskOutputs[1]={3,0,3,2};
+    CompositorBackdropInfo multiBackdrop{};
+    CHECK(CompositorGetBackdropInfo(&multiBackdrop));
+    CHECK(CompositorReadBackdropSpan(multiBackdrop,0,1,5,backdrop));
+    CHECK(backdrop[0]==0xff00000b && backdrop[1]==0xff00000c && backdrop[2]==0xff00000a &&
+          backdrop[3]==0xff00000b && backdrop[4]==0xff00000c);
+    g_deskWidth=8;g_deskHeight=6;g_deskOutputCount=0;
     uint32_t replacement[]={21,22,23,24,25,26};
     CompositorSetWallpaper(replacement,3,2);
     CHECK(!CompositorReadBackdropSpan(backdropInfo,2,2,4,backdrop));
@@ -885,9 +930,29 @@ int main() {
         shellRunning = false;
         count = RenderDesktopOverlay(pixels,CaptureShellFrame(8,6,603,0,0),rects,keys,records,opaque);
         CHECK(count == 1 && opaque == 1 && pixels[9] == 0 && pixels[47] == 0xffabc123);
+        // Both taskbars use their output-local model even before the shell
+        // service has a list. Their rendered pixels land on opposite sides.
+        twoOutputs = true;
+        count = RenderDesktopOverlay(pixels,CaptureShellFrame(8,6,604,0,0),rects,keys,records,opaque);
+        CHECK(count == 2 && opaque == 3 && pixels[40] == 0xff224400 && pixels[47] == 0xff224401);
+        twoOutputs = false;
         taskbarHidden = true;
         count = RenderDesktopOverlay(pixels,CaptureShellFrame(8,6,604,0,0),rects,keys,records,opaque);
         CHECK(count == 0 && opaque == 0 && !pixels[47]);
+        // The kernel's status toast survives a hidden taskbar and a dead
+        // shell service. The regular renderer receives it as an overlay.
+        agentStatus.visible = agentStatus.active = true;
+        ++agentStatus.revision;
+        count = RenderDesktopOverlay(pixels,CaptureShellFrame(8,6,605,0,0),rects,keys,records,opaque);
+        CHECK(count == 1 && opaque == 1 && pixels[14] == 0xffab1234 && !pixels[47]);
+        CHECK(records.count == 1 && records.surfaces[0].x == 6 && records.surfaces[0].width == 2);
+        g_materialFrame = BROOK_APPEARANCE_DEFAULT;
+        count = RenderDesktopOverlay(pixels,CaptureShellFrame(8,6,606,0,0),rects,keys,records,opaque);
+        CHECK(count == 1 && !opaque && pixels[14] == (CompositorMaterialOpacity()<<24 | 0xab1234u));
+        agentStatus.visible = false;
+        count = RenderDesktopOverlay(pixels,CaptureShellFrame(8,6,607,0,0),rects,keys,records,opaque);
+        CHECK(!count && !pixels[14]);
+
     }
     std::puts("CAPTURE_QUEUE_PASS bounded staging, SHM/reuse races, running cancellation, queued timeout, uncertain lease retention");
 }

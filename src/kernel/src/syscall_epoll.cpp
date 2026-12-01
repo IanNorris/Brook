@@ -21,6 +21,7 @@
 #include "syscall_poll.h"
 #include "syscall_epoll.h"
 #include "syscall_netlink.h"
+#include "inotify.h"
 #include "syscall_handlers.h"
 
 namespace brook {
@@ -54,8 +55,11 @@ static constexpr uint32_t EPOLLOUT     = 0x004;
 [[maybe_unused]] static constexpr uint32_t EPOLLPRI     = 0x002;
 static constexpr uint32_t EPOLLERR     = 0x008;
 static constexpr uint32_t EPOLLHUP     = 0x010;
-static constexpr uint32_t EPOLLET      = (1u << 31); // eventfd notifications; other sources remain LT
-[[maybe_unused]] static constexpr uint32_t EPOLLONESHOT = (1u << 30);
+// Edge-triggered and one-shot semantics: see epoll_edge.h. Every source with
+// generation counters (EpollLeafSnapshot) is edge-capable; the rest (nested
+// epoll fds, signalfd, hidraw) remain level-triggered under EPOLLET.
+static constexpr uint32_t EPOLLET      = epoll_bits::Edge;
+static constexpr uint32_t EPOLLONESHOT = epoll_bits::OneShot;
 
 [[maybe_unused]] static constexpr int EPOLL_CTL_ADD = 1;
 static constexpr int EPOLL_CTL_DEL = 2;
@@ -131,7 +135,10 @@ static uint32_t EpollLeafReady(FdEntry* fde, uint32_t events)
     if (!fde) return 0;
 
     if(fde->type==FdType::NetlinkSocket)return NetlinkReady(static_cast<NetlinkSocket*>(fde->handle),events);
+    if(fde->type==FdType::Inotify)return fde->handle?InotifyReady(static_cast<InotifyHandle*>(fde->handle),events):0;
     if(FdNamedFifo(fde))return NamedFifoReady(fde,events);
+    if (fde->type == FdType::Pipe && fde->handle)
+        return PipeEndpointReady(*static_cast<PipeBuffer*>(fde->handle), fde->flags & 1, events);
     if (fde->type == FdType::DevHidraw) return HidrawReady(static_cast<HidrawFile*>(fde->handle), events);
     if(fde->type==FdType::SyncFile && fde->handle)return SyncFileReady(*static_cast<SyncFileData*>(fde->handle),events);
     if(fde->type==FdType::SignalFd && fde->handle)
@@ -161,10 +168,7 @@ static uint32_t EpollLeafReady(FdEntry* fde, uint32_t events)
 
     if (events & EPOLLIN) {
         bool readable = false;
-        if (fde->type == FdType::Pipe && fde->handle) {
-            auto* pb = static_cast<PipeBuffer*>(fde->handle);
-            readable = (pb->count() > 0 || pb->writers == 0);
-        } else if (fde->type == FdType::Socket && fde->handle) {
+        if (fde->type == FdType::Socket && fde->handle) {
             int si = static_cast<int>(reinterpret_cast<uintptr_t>(fde->handle)) - 1;
             readable = brook::SockPollReady(si, true, false);
         } else if (fde->type == FdType::TimerFd && fde->handle) {
@@ -181,13 +185,7 @@ static uint32_t EpollLeafReady(FdEntry* fde, uint32_t events)
 
     if (events & EPOLLOUT) {
         bool writable = false;
-        if (fde->type == FdType::Pipe && fde->handle) {
-            // writable if write end and there's space
-            if (fde->flags & 1) { // write end
-                auto* pb = static_cast<PipeBuffer*>(fde->handle);
-                writable = (pb->space() > 0);
-            }
-        } else if (fde->type == FdType::Socket && fde->handle) {
+        if (fde->type == FdType::Socket && fde->handle) {
             int si = static_cast<int>(reinterpret_cast<uintptr_t>(fde->handle)) - 1;
             writable = brook::SockPollReady(si, false, true);
         } else if (fde->type == FdType::Vnode || fde->type == FdType::DebugConsole) {
@@ -203,6 +201,128 @@ static uint32_t EpollLeafReady(FdEntry* fde, uint32_t events)
     return ready;
 }
 
+static uint64_t EpollGen(const volatile uint64_t& generation)
+{
+    return __atomic_load_n(&generation, __ATOMIC_ACQUIRE);
+}
+
+// Readiness plus the source's edge generations (epoll_edge.h). Generations
+// are loaded before the readiness state is evaluated: a snapshot never claims
+// a transition whose resulting state it did not observe, so committing it can
+// cause at most a spurious later report, never a lost edge.
+static EpollSourceSnapshot EpollLeafSnapshot(FdEntry* fde, uint32_t events)
+{
+    EpollSourceSnapshot s{};
+    if (!fde || !fde->handle) {
+        s.ready = EpollLeafReady(fde, events);
+        return s;
+    }
+    if (FdNamedFifo(fde)) {
+        if (PipeBuffer* pipe = FdPipe(fde)) {
+            s.identity = reinterpret_cast<uintptr_t>(pipe);
+            s.inGeneration = EpollGen(pipe->inGeneration);
+            s.outGeneration = EpollGen(pipe->outGeneration);
+            s.edge = true;
+        }
+        s.ready = EpollLeafReady(fde, events);
+        return s;
+    }
+    switch (fde->type) {
+    case FdType::EventFd: {
+        const auto e = EventFdReady(static_cast<EventFdData*>(fde->handle), events);
+        return {e.identity, e.inGeneration, e.outGeneration, e.ready, true};
+    }
+    case FdType::SyncFile: {
+        // A fence signals once: its identity is the only edge.
+        auto* fence = static_cast<SyncFileData*>(fde->handle);
+        return {fence->identity, 1, 0, SyncFileReady(*fence, events), true};
+    }
+    case FdType::TimerFd: {
+        auto* timer = static_cast<TimerFdData*>(fde->handle);
+        uint64_t fired = 0;
+        const bool readable = TimerFdReadyGeneration(timer, &fired);
+        return {reinterpret_cast<uintptr_t>(timer), fired, 0,
+                (events & EPOLLIN) && readable ? EPOLLIN : 0u, true};
+    }
+    case FdType::DevDsp: {
+        auto* dsp = static_cast<DspState*>(fde->handle);
+        AudioStreamProgress progress{};
+        if (!AudioMixerGetProgress(dsp->mixerStreamId, &progress))
+            return {reinterpret_cast<uintptr_t>(dsp), 0, 0, EPOLLERR, true};
+        // Space appears as frames complete; a new epoch or discontinuity is a change too.
+        const uint64_t out = progress.completedFrames + progress.epoch + (progress.discontinuity ? 1 : 0);
+        const bool writable = progress.discontinuity || AudioStreamWritable(progress);
+        return {reinterpret_cast<uintptr_t>(dsp), 0, out, (events & EPOLLOUT) && writable ? EPOLLOUT : 0u, true};
+    }
+    case FdType::Pipe: {
+        auto* pipe = static_cast<PipeBuffer*>(fde->handle);
+        s.identity = reinterpret_cast<uintptr_t>(pipe);
+        s.inGeneration = EpollGen(pipe->inGeneration);
+        s.outGeneration = EpollGen(pipe->outGeneration);
+        s.edge = true;
+        break;
+    }
+    case FdType::DevTty: {
+        // Input is the read pipe; output is always writable (one report).
+        auto* pair = static_cast<TtyDevicePair*>(fde->handle);
+        auto* input = static_cast<PipeBuffer*>(pair->readPipe);
+        s.identity = reinterpret_cast<uintptr_t>(pair);
+        s.inGeneration = input ? EpollGen(input->inGeneration) : 0;
+        s.edge = true;
+        break;
+    }
+    case FdType::DebugConsole:
+        s.identity = reinterpret_cast<uintptr_t>(fde->handle);
+        s.edge = true;
+        break;
+    case FdType::UnixSocket: {
+        auto* usd = static_cast<UnixSocketData*>(fde->handle);
+        const auto state = static_cast<UnixSocketData::State>(
+            __atomic_load_n(reinterpret_cast<const volatile uint8_t*>(&usd->state), __ATOMIC_ACQUIRE));
+        PipeBuffer* rx = usd->rxPipe;
+        PipeBuffer* tx = usd->txPipe;
+        if (state == UnixSocketData::State::Listening) {
+            s.identity = reinterpret_cast<uintptr_t>(usd) | 1;
+            s.inGeneration = EpollGen(usd->listenGeneration);
+        } else if (state == UnixSocketData::State::Connected && rx && tx) {
+            // A new identity on connect reports the fresh connection once.
+            s.identity = reinterpret_cast<uintptr_t>(rx);
+            s.inGeneration = EpollGen(rx->inGeneration);
+            s.outGeneration = EpollGen(tx->outGeneration);
+        } else {
+            s.identity = reinterpret_cast<uintptr_t>(usd) | 2;
+        }
+        s.edge = true;
+        break;
+    }
+    case FdType::Socket: {
+        const int si = static_cast<int>(reinterpret_cast<uintptr_t>(fde->handle)) - 1;
+        s.identity = static_cast<uint64_t>(si) + 1;
+        brook::SockPollGenerations(si, &s.inGeneration, &s.outGeneration);
+        s.edge = true;
+        break;
+    }
+    case FdType::Inotify: {
+        auto* inotify = static_cast<InotifyHandle*>(fde->handle);
+        s.identity = reinterpret_cast<uintptr_t>(inotify);
+        s.inGeneration = InotifyGeneration(inotify);
+        s.edge = true;
+        break;
+    }
+    case FdType::NetlinkSocket: {
+        auto* netlink = static_cast<NetlinkSocket*>(fde->handle);
+        s.identity = reinterpret_cast<uintptr_t>(netlink);
+        s.inGeneration = EpollGen(netlink->inGeneration);
+        s.edge = true; // always writable: one report
+        break;
+    }
+    default:
+        break; // level-triggered (signalfd, hidraw, ...)
+    }
+    s.ready = EpollLeafReady(fde, events);
+    return s;
+}
+
 // Heap-backed walk state: recursive kernel stacks must not contain MAX_FDS
 // arrays. Pins survive registration/sleep/cleanup, even if ctl DEL or close
 // changes the graph. Entries still use Brook's existing numeric-fd identity.
@@ -211,10 +331,16 @@ struct EpollWalk {
     FdEntry* pins[MAX_FDS];
     bool attempted[MAX_FDS];
     uint32_t masks[MAX_FDS];
-    // Only selected events have delivery snapshots. Retained until copyout
-    // succeeds, then committed under the instance lock; peeking never
-    // changes a watch.
-    struct Delivery { int index; EventFdSnapshot eventFd; } deliveries[MAX_FDS];
+    // Selected events with the registration and mark they were evaluated
+    // against. Edge/one-shot reports are claimed under the instance lock
+    // before copyout (EpollScanReady); peeking never changes a watch.
+    struct Delivery {
+        int index, fd;
+        uint32_t events;
+        uint64_t armSeq;
+        EpollEdgeMark previous; // the entry's mark when evaluated
+        EpollEdgeMark next;     // the mark this report records
+    } deliveries[MAX_FDS];
     struct Node {
         EpollInstance* ep;
         uint8_t ready[EPOLL_MAX_DEPTH]; // 0 unknown, 1 false, 2 true
@@ -288,23 +414,20 @@ struct EpollWalk {
             return (events & EPOLLIN) && any(static_cast<EpollInstance*>(fde->handle), depth + 1) ? EPOLLIN : 0;
         return EpollLeafReady(fde, events);
     }
-    uint32_t watchReady(const EpollEntry& entry, int depth, EventFdSnapshot* captured = nullptr) {
+    // Events this entry reports now: level, edge (generation moved since
+    // the entry's mark) or nothing once a one-shot entry fired.
+    uint32_t watchReady(const EpollEntry& entry, int depth, EpollSourceSnapshot* captured = nullptr) {
+        if (entry.disabled) return 0;
         auto* fde = pin(entry.fd);
-        if(fde && fde->type==FdType::SyncFile && fde->handle && (entry.events&(EPOLLET|EPOLLONESHOT))) {
-            auto* fence=static_cast<SyncFileData*>(fde->handle);
-            EventFdSnapshot snapshot{fence->identity,1,0,SyncFileReady(*fence,entry.events)};
-            if(captured)*captured=snapshot;
-            return entry.eventFdIdentity!=fence->identity ? snapshot.ready : 0;
-        }
-        if (!(entry.events & EPOLLET) || !fde ||
-            fde->type != FdType::EventFd || !fde->handle)
-            return ready(entry.fd, entry.events, depth);
-        auto snapshot = EventFdReady(static_cast<EventFdData*>(fde->handle), entry.events);
+        EpollSourceSnapshot snapshot{};
+        if (fde && fde->type == FdType::EpollFd && fde->handle)
+            snapshot.ready = ready(entry.fd, entry.events, depth); // nested: level only
+        else if (!EpollEdgeNeedsCommit(entry.events))
+            snapshot.ready = EpollLeafReady(fde, entry.events);    // plain LT: no generations
+        else
+            snapshot = EpollLeafSnapshot(fde, entry.events);
         if (captured) *captured = snapshot;
-        const bool notified = entry.eventFdIdentity != snapshot.identity ||
-            ((entry.events & EPOLLIN) && entry.inGeneration != snapshot.inGeneration) ||
-            ((entry.events & EPOLLOUT) && entry.outGeneration != snapshot.outGeneration);
-        return notified ? snapshot.ready : 0;
+        return EpollEdgeReport(entry.events, entry.disabled, entry.mark, snapshot);
     }
     void collect(EpollInstance* ep, int depth = 0) {
         if (depth >= EPOLL_MAX_DEPTH) return;
@@ -416,14 +539,15 @@ static int EpollScanReady(EpollWalk* walk, EpollInstance* ep,
                           EpollEvent* events, int maxevents, EpollDiagSnapshot* diag,
                           uint64_t eventsAddr) {
     int n = 0;
-    uint64_t ctlGeneration = 0;
+    bool claims = false;
     walk->clearMemo();
     // No epoll lock is held while readiness is evaluated (see Locking).
     walk->forEach(ep, 0, [&](const EpollEntry& e, int i) {
-        EventFdSnapshot captured{};
+        EpollSourceSnapshot captured{};
         uint32_t ready = walk->watchReady(e, 0, &captured);
         if (ready) {
-            walk->deliveries[n] = {i, captured};
+            walk->deliveries[n] = {i, e.fd, e.events, e.armSeq, e.mark, EpollEdgeMarkFor(captured)};
+            claims |= EpollEdgeNeedsCommit(e.events);
             events[n].events = ready; events[n++].data.u64 = e.data;
             if (diag) {
                 if (ready & EPOLLIN) EpollDiagAdd(diag, EpScanRead);
@@ -439,28 +563,54 @@ static int EpollScanReady(EpollWalk* walk, EpollInstance* ep,
             }
         }
         return n >= maxevents;
-    }, &ctlGeneration);
+    });
+    // Claim edge and one-shot reports before copyout, under the instance
+    // lock, so concurrent waiters on one instance deliver each edge once:
+    // a report evaluated against a mark another waiter has since replaced
+    // (or a one-shot latch it has since set) is dropped. A registration
+    // replaced by epoll_ctl meanwhile keeps its report but is not marked
+    // (the new registration reports for itself; at worst a spurious event).
+    if (claims) {
+        EpollInstanceGuard guard(ep);
+        int kept = 0;
+        for (int i = 0; i < n; ++i) {
+            const auto& d = walk->deliveries[i];
+            bool keep = true;
+            if (EpollEdgeNeedsCommit(d.events)) {
+                auto& entry = ep->entries[d.index];
+                if (entry.fd == d.fd && entry.armSeq == d.armSeq) {
+                    if (entry.disabled || entry.mark != d.previous) keep = false;
+                    else {
+                        entry.mark = d.next;
+                        if (d.events & EPOLLONESHOT) entry.disabled = true;
+                    }
+                }
+            }
+            if (!keep) continue;
+            if (kept != i) { events[kept] = events[i]; walk->deliveries[kept] = d; }
+            ++kept;
+        }
+        n = kept;
+    }
     // Copy out with no epoll lock. CopyToUser takes the caller's
     // address-space mutation lock per page and may fault (Dell gen 427:
     // holding the old global graph lock across it convoyed waylandd).
     // The walk keeps the watched fds pinned.
-    if (n && !CopyToUser(eventsAddr, events, sizeof(EpollEvent) * n)) return -EFAULT;
-    bool commit = false;
-    for (int i = 0; i < n && !commit; ++i) commit = walk->deliveries[i].eventFd.identity != 0;
-    if (!commit) return n;
-    EpollInstanceGuard guard(ep);
-    // An epoll_ctl in between may have replaced an entry. Skipping the commit
-    // can only re-report an edge (a spurious wakeup), never lose one.
-    if (ep->ctlGeneration != ctlGeneration) return n;
-    for (int i = 0; i < n; ++i) {
-        const auto& delivery = walk->deliveries[i];
-        if (!delivery.eventFd.identity) continue;
-        auto& entry = ep->entries[delivery.index];
-        // Commit exactly the snapshot returned to userspace, not newer source
-        // generations that may have arrived during copyout.
-        entry.eventFdIdentity = delivery.eventFd.identity;
-        entry.inGeneration = delivery.eventFd.inGeneration;
-        entry.outGeneration = delivery.eventFd.outGeneration;
+    if (n && !CopyToUser(eventsAddr, events, sizeof(EpollEvent) * n)) {
+        // Undelivered: give the claimed edges back (unless re-marked since).
+        if (claims) {
+            EpollInstanceGuard guard(ep);
+            for (int i = 0; i < n; ++i) {
+                const auto& d = walk->deliveries[i];
+                if (!EpollEdgeNeedsCommit(d.events)) continue;
+                auto& entry = ep->entries[d.index];
+                if (entry.fd != d.fd || entry.armSeq != d.armSeq ||
+                    entry.mark != d.next) continue;
+                entry.mark = d.previous;
+                entry.disabled = false;
+            }
+        }
+        return -EFAULT;
     }
     return n;
 }
@@ -586,6 +736,9 @@ int64_t sys_epoll_ctl(uint64_t epfd, uint64_t op, uint64_t watchfd,
         return 0;
     }
     if (op == EPOLL_CTL_MOD && existing < 0) return -ENOENT;
+    if (int error = EpollCtlFlagsError(static_cast<int>(op), ev.events,
+                                       existing >= 0 ? ep->entries[existing].events : 0))
+        return error;
     if (op == EPOLL_CTL_ADD && existing >= 0) {
         auto* diag=EpollDiagFor(proc);
         EpollDiagAdd(diag,EpCtlAddExists);
@@ -601,6 +754,7 @@ int64_t sys_epoll_ctl(uint64_t epfd, uint64_t op, uint64_t watchfd,
     if (slot < 0) return -ENOMEM;
     ep->entries[slot] = {static_cast<int>(watchfd), ev.events, ev.data.u64};
     ep->entries[slot].file = fileId;
+    ep->entries[slot].armSeq = ep->ctlGeneration; // a fresh mark: ET/one-shot re-armed
 #if defined(BROOK_EPOLL_TARGET_DIAGNOSTICS)
     if(EpollDiagEnabled()) {
         ep->entries[slot].diagHandle=watchref->handle;
@@ -631,6 +785,7 @@ static int64_t epoll_wait_impl(Process* proc, EpollInstance* ep,
         walk->clearMemo();
         walk->collect(ep);
         NetlinkWaitGroup netlinkWaiters;
+        InotifyWaitGroup inotifyWaiters;
         TimerWaitGroup timerWaiters;
         PipePollGroup namedWaiters;bool namedWaitFailed=false;
         // Pipes, AF_UNIX streams and eventfds use per-object waiter lists, so
@@ -648,6 +803,8 @@ static int64_t epoll_wait_impl(Process* proc, EpollInstance* ep,
                 if (!fde || !fde->handle) continue;
                 if(fde->type==FdType::NetlinkSocket) {
                     if(!netlinkWaiters.add(static_cast<NetlinkSocket*>(fde->handle),proc))namedWaitFailed=true;
+                } else if(fde->type==FdType::Inotify) {
+                    if(!inotifyWaiters.add(static_cast<InotifyHandle*>(fde->handle),proc))namedWaitFailed=true;
                 } else if(FdNamedFifo(fde)) {
                     if(!namedWaiters.add(FdPipe(fde),proc,walk->masks[wfd]|16|8))namedWaitFailed=true;
                 } else if (fde->type == FdType::Pipe) {

@@ -23,6 +23,12 @@ bool TimerFdReady(TimerFdData* timer) {
     timer->state.refresh(ClockNowNs(timer->clockId));
     return timer->state.pending != 0;
 }
+bool TimerFdReadyGeneration(TimerFdData* timer, uint64_t* fired) {
+    TimerFdGuard guard(timer);
+    timer->state.refresh(ClockNowNs(timer->clockId));
+    *fired = timer->state.fired;
+    return timer->state.pending != 0;
+}
 // A selected-clock deadline is never a LAPIC tick or a monotonic timestamp.
 uint64_t TimerFdDeadline(TimerFdData* timer, uint64_t* generation) {
     TimerFdGuard guard(timer);

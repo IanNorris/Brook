@@ -21,6 +21,8 @@ def collect_selected(store, output, profile, launcher_ids, *, hardware=False):
         (view/'bin').symlink_to(profile/'bin')
         apps = view/'share/applications'
         apps.mkdir(parents=True)
+        for assets in ('icons', 'pixmaps'):
+            (view/'share'/assets).symlink_to(profile/'share'/assets, target_is_directory=True)
         for launcher in sorted(expected):
             entry = profile/'share/applications'/f'{launcher}.desktop'
             if not entry.is_file():

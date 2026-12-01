@@ -9,7 +9,10 @@
 { pkgs ? import ./nixpkgs.nix { config.allowUnfree = false; }, base, name, swaps }:
 let
   baseProfile = builtins.storePath base;
-  pairs = map (p: { old = builtins.elemAt p 0; new = builtins.storePath (builtins.elemAt p 1); }) swaps;
+  pairs = map (p: let replacement = builtins.elemAt p 1; in {
+    old = builtins.elemAt p 0;
+    new = if builtins.isString replacement then builtins.storePath replacement else replacement;
+  }) swaps;
   rewrite = pkgs.lib.concatMapStringsSep "\n" (p: ''
     find "$out" -type l -lname '${p.old}*' | while IFS= read -r link; do
       target=$(readlink "$link"); repl="${p.new}''${target#${p.old}}"

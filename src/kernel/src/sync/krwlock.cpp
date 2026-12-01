@@ -90,7 +90,7 @@ static uint32_t GrantReadBatch(KRwLock* rw, Process** readers) {
     while (rw->readWaitHead && count < ReadWakeBatch) {
         Process* reader = Dequeue(rw->readWaitHead,rw->readWaitTail);
         ProcessRef(reader);
-        reader->heldReadLock = rw;
+        if (rw->trackOwnership) reader->heldReadLock = rw;
         reader->blockedOnRwLock = nullptr;
         __atomic_store_n(&reader->pendingWakeup,1,__ATOMIC_RELEASE);
         readers[count++] = reader;
@@ -120,6 +120,23 @@ void KRwLockInit(KRwLock* rw)
     rw->writeWaitTail  = nullptr;
     rw->guardNext      = 0;
     rw->guardServing   = 0;
+    rw->trackOwnership = true;
+}
+
+bool KRwLockTryReadLock(KRwLock* rw)
+{
+    Process* self = SchedulerCurrentProcess();
+    if (!self) return false;
+    SchedulerKernelRegionEnter(self);
+    const uint64_t flags = RwGuardAcquire(rw);
+    const bool acquired = !rw->writerActive && !rw->writersWaiting && !rw->readWaitHead;
+    if (acquired) {
+        ++rw->readerCount;
+        if (rw->trackOwnership) self->heldReadLock = rw;
+    }
+    RwGuardRelease(rw, flags);
+    if (!acquired) SchedulerKernelRegionLeave(self);
+    return acquired;
 }
 
 void KRwLockReadLock(KRwLock* rw)
@@ -133,7 +150,7 @@ void KRwLockReadLock(KRwLock* rw)
     {
         rw->readerCount++;
         // Track ownership for the terminal-state invariant check.
-        if (self) self->heldReadLock = rw;
+        if (self && rw->trackOwnership) self->heldReadLock = rw;
         RwGuardRelease(rw, flags);
         return;
     }
@@ -200,7 +217,7 @@ void KRwLockReadUnlock(KRwLock* rw)
         // Record the grant before unblock; the queued acquisition remains
         // protected and referenced until its eventual unlock.
         ProcessRef(writer);
-        writer->heldWriteLock = rw;
+        if (rw->trackOwnership) writer->heldWriteLock = rw;
         writer->blockedOnRwLock = nullptr;
         __atomic_store_n(&writer->pendingWakeup, 1, __ATOMIC_RELEASE);
         RwGuardRelease(rw, flags);
@@ -237,7 +254,7 @@ void KRwLockWriteLock(KRwLock* rw)
         rw->writerActive = 1;
         RwGuardRelease(rw, flags);
         // Track ownership.
-        if (self) self->heldWriteLock = rw;
+        if (self && rw->trackOwnership) self->heldWriteLock = rw;
         return;
     }
 
@@ -279,7 +296,23 @@ void KRwLockWriteLock(KRwLock* rw)
     }
     RwGuardRelease(rw, flags);
     if (outerWake) __atomic_store_n(&self->pendingWakeup, 1, __ATOMIC_RELEASE);
-    self->heldWriteLock = rw;   // already set by the waker; reasserted for clarity
+}
+
+bool KRwLockTryWriteLock(KRwLock* rw)
+{
+    Process* self = SchedulerCurrentProcess();
+    if (!self) return false;
+    SchedulerKernelRegionEnter(self);
+    uint64_t flags = RwGuardAcquire(rw);
+    const bool acquired = !rw->readerCount && !rw->writerActive &&
+                          !rw->writeWaitHead && !rw->readWaitHead;
+    if (acquired) {
+        rw->writerActive = 1;
+        if (rw->trackOwnership) self->heldWriteLock = rw;
+    }
+    RwGuardRelease(rw, flags);
+    if (!acquired) SchedulerKernelRegionLeave(self);
+    return acquired;
 }
 
 void KRwLockWriteUnlock(KRwLock* rw)
@@ -312,7 +345,7 @@ void KRwLockWriteUnlock(KRwLock* rw)
         rw->writersWaiting--;
         // BRO-162: record ownership on the woken writer before unblock.
         ProcessRef(writer);
-        writer->heldWriteLock = rw;
+        if (rw->trackOwnership) writer->heldWriteLock = rw;
         writer->blockedOnRwLock = nullptr;
         __atomic_store_n(&writer->pendingWakeup, 1, __ATOMIC_RELEASE);
         RwGuardRelease(rw, flags);

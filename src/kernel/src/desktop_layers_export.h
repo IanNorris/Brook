@@ -23,7 +23,11 @@ inline void DesktopInvertCaret(const WmDesktopLayer& layer,uint64_t offset,void*
         for(uint64_t i=begin;i<stop;++i)words[i-first]^=0x00ffffffu;
     }
 }
-struct DesktopCaptureCounters { uint64_t calls,keeps,keepMisses,captures,bytesCopied,bytesKept,occluded,bytesOccluded; };
+struct DesktopCaptureCounters { uint64_t calls,keeps,keepMisses,captures,bytesCopied,bytesKept,occluded,bytesOccluded;
+    // Captures refused because a window owner was rewriting its VFB: still writing after the
+    // wait below, or started while the copy was running.
+    uint64_t writerBusy,writerRaced; };
+constexpr unsigned DesktopCaptureWriterWaitMs=20;
 // Client-layer capture totals for `desktop capture status` (syscall.cpp).
 extern DesktopCaptureCounters g_desktopCaptureStats;
 // The caller holds a copy of exactly this publication: same window identity,

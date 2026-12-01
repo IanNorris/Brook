@@ -1,3 +1,5 @@
+#include "session_lock.h"
+#include "agent_status.h"
 #include "../../shared/brook_debug_frame.h"
 #include "core_dump.h"
 #include "core_autodump.h"
@@ -127,7 +129,6 @@ extern "C" uint8_t MouseGetButtons();
 extern "C" bool MouseIsAvailable();
 extern "C" void MouseSetPosition(int32_t x, int32_t y);
 extern "C" void MouseSetButtons(uint8_t buttons);
-extern "C" bool InputRegister(brook::InputDevice* dev);
 extern "C" void InputWakeWaiters();
 
 // Strace functions (defined in syscall.cpp)
@@ -334,8 +335,15 @@ static void SetSocketWaiterLocked(Socket& socket, Process* waiter)
     ProcessUnref(old);
 }
 
+// A readiness wake point: advance the EPOLLET generation first (the caller
+// holds socket.lock), then hand over the registered waiter, if any.
+static void SocketEdgeLocked(Socket& socket)
+{
+    __atomic_fetch_add(&socket.pollGeneration, 1, __ATOMIC_ACQ_REL);
+}
 static Process* TakeSocketWaiterLocked(Socket& socket)
 {
+    SocketEdgeLocked(socket);
     Process* waiter = socket.pollWaiter;
     socket.pollWaiter = nullptr;
     return waiter; // transfer the stored liveness ref to the caller
@@ -1672,23 +1680,39 @@ static int NetSendIpv4AsyncNeighbor(uint32_t source,uint32_t destination,uint8_t
 SocketIdentity NetAllocateSocketIdentity(uint32_t uid,uint32_t gid)
 {return {g_socketInodes.allocate(),uid,gid};}
 
+static bool NetDhcpBound(uint32_t index);
 uint32_t NetInterfaceViews(InterfaceView* out,uint32_t capacity,uint64_t scope)
 {
     if(!capacity)return 0;
     uint32_t count=1;
-    out[0]={1,0x49,65536,Ipv4Addr(127,0,0,1),Ipv4Addr(255,0,0,0),772,{},"lo"};
+    // lo: UP|LOOPBACK|RUNNING|LOWER_UP, operstate UNKNOWN as on Linux.
+    out[0]={1,0x10049,65536,Ipv4Addr(127,0,0,1),Ipv4Addr(255,0,0,0),772,{},"lo"};
     if(scope)return count;
+    NetIf* interfaces[NET_MAX_IFS]{};
     const uint64_t flags=IrqSpinLockAcquire(&g_interfaceViewLock);
     for(uint32_t i=0;i<g_netIfCount && count<capacity;++i) {
-        auto* nif=g_netIfs[i];
+        auto* nif=g_netIfs[i];interfaces[count-1]=nif;
         InterfaceView v{};v.index=i+2;v.hardwareType=1;v.mtu=ETH_MTU;
-        // Registration enables the stack's interface; no carrier indication
-        // exists yet, so do not assert IFF_RUNNING or IFF_LOWER_UP for NICs.
-        v.flags=3;v.address=nif->ipAddr;v.netmask=nif->netmask;
+        v.flags=0x1003;v.address=nif->ipAddr;v.netmask=nif->netmask; // UP|BROADCAST|MULTICAST
+        v.gateway=nif==g_netIf?nif->gateway:0; // NetIfForDst's default route
         memcpy(v.mac,nif->mac.b,6);v.name[0]='e';v.name[1]='t';v.name[2]='h';v.name[3]=static_cast<char>('0'+i);
         out[count++]=v;
     }
-    IrqSpinLockRelease(&g_interfaceViewLock,flags);return count;
+    IrqSpinLockRelease(&g_interfaceViewLock,flags);
+    // Carrier from the driver's link state (e1000/i219 STATUS.LU, RTL8153
+    // interrupt notifications). Drivers without one (virtio-net) report a
+    // working link, like Linux without VIRTIO_NET_F_STATUS. Interfaces never
+    // unregister, so the driver snapshot runs outside the view lock.
+    for(uint32_t i=1;i<count;++i) {
+        auto* nif=interfaces[i-1];
+        NetDriverSnapshot snapshot{};
+        const bool known=nif->snapshot && nif->snapshot(nif,&snapshot) && snapshot.linkKnown;
+        const bool carrier=!known || snapshot.linkUp;
+        if(carrier)out[i].flags|=0x10040; // RUNNING|LOWER_UP
+        out[i].operState=carrier?6:2;     // IF_OPER_UP / IF_OPER_DOWN
+        out[i].dynamic=NetDhcpBound(out[i].index-2);
+    }
+    return count;
 }
 
 uint32_t NetMaxSockets() { return MAX_SOCKETS; }
@@ -1899,6 +1923,7 @@ struct DhcpClient {
     uint64_t nextTick;        // background service: next retry deadline
 };
 static DhcpClient g_dhcp[NET_MAX_IFS];
+static bool NetDhcpBound(uint32_t index){return index<NET_MAX_IFS && __atomic_load_n(&g_dhcp[index].done,__ATOMIC_ACQUIRE);}
 
 static int NetIfIndexOf(const NetIf* nif)
 {
@@ -2781,6 +2806,7 @@ int SockSendTo(int sockIdx, const void* buf, uint32_t len,
     uint16_t dstPort;
 
     SpinLockAcquire(&s.lock);
+    if (s.txShutdown) { SpinLockRelease(&s.lock); return -32; } // EPIPE after SHUT_WR
     if (dest) {
         dstIp   = dest->sin_addr;
         dstPort = ntohs(dest->sin_port);
@@ -2869,7 +2895,7 @@ int SockGetReceiveBuffer(int sockIdx)
 }
 
 int SockRecvFrom(int sockIdx, void* buf, uint32_t len,
-                 SockAddrIn* src)
+                 SockAddrIn* src, bool peek, uint32_t* fullLength)
 {
     if (sockIdx < 0 || sockIdx >= static_cast<int>(MAX_SOCKETS)) return -1;
     if (!g_sockUsed[sockIdx]) return -1;
@@ -2919,9 +2945,12 @@ int SockRecvFrom(int sockIdx, void* buf, uint32_t len,
     const uint32_t dataTail = (s.rxTail + sizeof(header)) & (s.rxCapacity - 1);
     const uint32_t copyLen = dgLen < len ? dgLen : len;
     SockRingRead(s, dataTail, buf, copyLen);
-    s.rxTail = (dataTail + dgLen) & (s.rxCapacity - 1); // skips any truncated remainder
-    s.rxCount = count - (sizeof(header) + dgLen);
+    if (!peek) { // MSG_PEEK leaves the whole datagram at the head of the queue
+        s.rxTail = (dataTail + dgLen) & (s.rxCapacity - 1); // skips any truncated remainder
+        s.rxCount = count - (sizeof(header) + dgLen);
+    }
     SpinLockRelease(&s.lock);
+    if (fullLength) *fullLength = dgLen;
 
     if (src) {
         src->sin_family = AF_INET;
@@ -3687,10 +3716,14 @@ void HandleTcp(const Ipv4Header* ip, const void* payload, uint32_t len,uint64_t 
                            || s.tcpFinRecv || act.justConnected || windowChanged;
         Process* waiter = nullptr;
         Process* workerWaiter = nullptr;
-        if (s.pollWaiter && shouldWake)
+        // Edge even without a registered waiter (EPOLLET users scan later).
+        if (shouldWake)
         {
             waiter = TakeSocketWaiterLocked(s);
         }
+        // A handshake completing on a queued child makes its listener
+        // acceptable: that listener's edge and wake.
+        const int acceptListener = act.justConnected ? s.listenSockIdx : -1;
         if(shouldWake && g_tcpWorkerWaiter[i]) workerWaiter=TakeTcpWorkerWaiterLocked(i);
 
         bool sendAck = false;
@@ -3742,6 +3775,20 @@ void HandleTcp(const Ipv4Header* ip, const void* payload, uint32_t len,uint64_t 
             __atomic_store_n(&workerWaiter->pendingWakeup,1,__ATOMIC_RELEASE);
             SchedulerUnblock(workerWaiter);
             ProcessUnref(workerWaiter);
+        }
+        if (acceptListener >= 0 && acceptListener < static_cast<int>(MAX_SOCKETS)) {
+            SocketBorrow listenerBorrow(static_cast<uint32_t>(acceptListener));
+            if (listenerBorrow) {
+                Socket& listener = g_sockets[acceptListener];
+                SpinLockAcquire(&listener.lock);
+                Process* listenWaiter = listener.listening ? TakeSocketWaiterLocked(listener) : nullptr;
+                SpinLockRelease(&listener.lock);
+                if (listenWaiter) {
+                    __atomic_store_n(&listenWaiter->pendingWakeup, 1, __ATOMIC_RELEASE);
+                    SchedulerUnblock(listenWaiter);
+                    ProcessUnref(listenWaiter);
+                }
+            }
         }
 
         return; // handled
@@ -3855,6 +3902,8 @@ void HandleTcp(const Ipv4Header* ip, const void* payload, uint32_t len,uint64_t 
                                || child.tcpState == TcpState::CloseWait);
             if (publish) {
                 s.acceptQueue[s.acceptQueueCount++] = childIdx;
+                // An already-established child is acceptable now (listener edge).
+                __atomic_fetch_add(&s.pollGeneration, 1, __ATOMIC_ACQ_REL);
             } else {
                 // Rejected children must not enter graceful FIN wait in RX,
                 // even if a concurrent ACK completed the handshake already.
@@ -4018,12 +4067,15 @@ int SockConnect(int sockIdx, const SockAddrIn* addr)
 
         uint64_t deadline = ApicTickCount() + 5000;
         while (s.tcpState == TcpState::SynSent && ApicTickCount() < deadline) {
+            // A killed connector leaves at once; close tears the socket down.
+            if (ProcessFatalPending(self)) return -4;
             SpinLockAcquire(&s.lock);
             SetSocketWaiterLocked(s, self);
             self->wakeupTick = ApicTickCount() + 5000;
             SpinLockRelease(&s.lock);
-            SchedulerBlock(self);
+            SchedulerBlockKillable(self);
         }
+        if (ProcessFatalPending(self)) return -4;
 
         if (s.tcpState == TcpState::Established) {
             SerialPrintf("[PROFILE] tcp_established t=%lums%s\n",
@@ -4637,7 +4689,111 @@ static uint32_t TcpReceiveGrowthLocked(Socket& s, uint32_t read, uint64_t now)
     return s.rxLimit * 2 < Socket::RX_MAX ? s.rxLimit * 2 : Socket::RX_MAX;
 }
 
+// SO_RCVTIMEO: absolute receive deadline in ApicTickCount ms, 0 = none.
+static uint64_t SocketReceiveDeadline(const Socket& s)
+{
+    const uint32_t timeout = __atomic_load_n(&s.rcvTimeoutMs, __ATOMIC_RELAXED);
+    return timeout ? ApicTickCount() + timeout : 0;
+}
+
+// Blocked receivers recheck every 100 ms (a competing poller may own the
+// single waiter slot) and no later than their deadline.
+static uint64_t SocketReceiveWakeTick(uint64_t deadline)
+{
+    const uint64_t recheck = ApicTickCount() + 100;
+    return deadline && deadline < recheck ? deadline : recheck;
+}
+
+// A blocked receiver returns EINTR for a deliverable signal, and always when
+// its group is being terminated (SIGKILL, fatal signal, exit_group). Those
+// waits are killable: SchedulerMarkTerminated resumes them at once.
+static bool SocketReceiveInterrupted(Process* self)
+{
+    if (ProcessFatalPending(self)) return true;
+    const uint64_t pending = __atomic_load_n(&self->sigPending, __ATOMIC_ACQUIRE) |
+                             PosixTimerPending(self);
+    return (pending & ~__atomic_load_n(&self->sigMask, __ATOMIC_ACQUIRE)) != 0;
+}
+
+int SockSetReceiveTimeout(int sockIdx, uint32_t milliseconds)
+{
+    if (sockIdx < 0 || sockIdx >= static_cast<int>(MAX_SOCKETS) || !g_sockUsed[sockIdx]) return -9;
+    __atomic_store_n(&g_sockets[sockIdx].rcvTimeoutMs, milliseconds, __ATOMIC_RELAXED);
+    return 0;
+}
+
+int SockGetReceiveTimeout(int sockIdx, uint32_t* milliseconds)
+{
+    if (sockIdx < 0 || sockIdx >= static_cast<int>(MAX_SOCKETS) || !g_sockUsed[sockIdx]) return -9;
+    *milliseconds = __atomic_load_n(&g_sockets[sockIdx].rcvTimeoutMs, __ATOMIC_RELAXED);
+    return 0;
+}
+
+int SockShutdown(int sockIdx, int how)
+{
+    if (sockIdx < 0 || sockIdx >= static_cast<int>(MAX_SOCKETS) || !g_sockUsed[sockIdx]) return -9;
+    Socket& s = g_sockets[sockIdx];
+    SpinLockAcquire(&s.lock);
+    if (how == 0 || how == 2) s.rxShutdown = true;
+    if (how == 1 || how == 2) s.txShutdown = true;
+    const bool connected = s.type == SOCK_STREAM
+        ? s.tcpState != TcpState::Closed && s.tcpState != TcpState::Listen
+        : s.connected;
+    // Wake a blocked receiver or poller: the socket now reads EOF.
+    Process* waiter = TakeSocketWaiterLocked(s);
+    SpinLockRelease(&s.lock);
+    if (waiter) {
+        __atomic_store_n(&waiter->pendingWakeup, 1, __ATOMIC_RELEASE);
+        SchedulerUnblock(waiter);
+        ProcessUnref(waiter);
+    }
+    // Linux sets the flags and wakes waiters even when it reports ENOTCONN
+    // (the idiom for waking a thread blocked on an unconnected UDP socket).
+    return connected ? 0 : -107;
+}
+
+int SockRecvFromWait(int sockIdx, void* buf, uint32_t len, SockAddrIn* src,
+                     uint32_t flags, uint32_t* fullLength)
+{
+    if (sockIdx < 0 || sockIdx >= static_cast<int>(MAX_SOCKETS) || !g_sockUsed[sockIdx]) return -1;
+    Socket& s = g_sockets[sockIdx];
+    if (s.type != SOCK_DGRAM) return -95;
+    const bool dontwait = (flags & SOCK_RECV_DONTWAIT) != 0;
+    const bool peek = (flags & SOCK_RECV_PEEK) != 0;
+    Process* self = SchedulerCurrentProcess();
+    const uint64_t deadline = SocketReceiveDeadline(s);
+    for (;;) {
+        const int result = SockRecvFrom(sockIdx, buf, len, src, peek, fullLength);
+        if (result != -11) return result;
+        const bool interrupted = self && SocketReceiveInterrupted(self); // takes the timer lock
+        SpinLockAcquire(&s.lock);
+        if (s.rxCount) { SpinLockRelease(&s.lock); continue; } // raced with delivery
+        // Queued datagrams come first; after SHUT_RD an empty queue is EOF.
+        const int error = s.rxShutdown ? 0 :
+            (dontwait || !self || (deadline && ApicTickCount() >= deadline)) ? -11 : 1;
+        if (error != 1) {
+            SpinLockRelease(&s.lock);
+            if (!error && fullLength) *fullLength = 0;
+            return error;
+        }
+        if (interrupted) { SpinLockRelease(&s.lock); return -4; }
+        SetSocketWaiterLocked(s, self);
+        self->wakeupTick = SocketReceiveWakeTick(deadline);
+        SpinLockRelease(&s.lock);
+        SchedulerBlockKillable(self);
+        SpinLockAcquire(&s.lock);
+        if (s.pollWaiter == self) SetSocketWaiterLocked(s, nullptr);
+        SpinLockRelease(&s.lock);
+        if (SocketReceiveInterrupted(self)) return -4;
+    }
+}
+
 int SockRecv(int sockIdx, void* buf, uint32_t len, bool dontwait)
+{
+    return SockRecvFlags(sockIdx, buf, len, dontwait ? SOCK_RECV_DONTWAIT : 0);
+}
+
+int SockRecvFlags(int sockIdx, void* buf, uint32_t len, uint32_t flags, uint32_t offset)
 {
     if (sockIdx < 0 || sockIdx >= static_cast<int>(MAX_SOCKETS)) return -1;
     if (!g_sockUsed[sockIdx]) return -1;
@@ -4646,35 +4802,67 @@ int SockRecv(int sockIdx, void* buf, uint32_t len, bool dontwait)
     if (s.type != SOCK_STREAM) return -95;
     if (!len) return 0;
 
+    const bool dontwait = (flags & SOCK_RECV_DONTWAIT) != 0;
+    const bool peek = (flags & SOCK_RECV_PEEK) != 0;
+    const bool peekAll = peek && (flags & SOCK_RECV_WAITALL) && !dontwait;
+    if (!peek) offset = 0;
+
     // Test readiness, install the waiter and consume under the same lock.
     // Competing readers can drain a prior readiness indication; keep waiting
     // against the original deadline instead of manufacturing an early timeout.
+    // A blocking receive waits indefinitely (an idle connection is normal)
+    // unless SO_RCVTIMEO is set, which ends the wait with EAGAIN as on Linux.
     Process* self=SchedulerCurrentProcess();
-    const uint64_t hardDeadline=ApicTickCount()+30000;
+    const uint64_t deadline=SocketReceiveDeadline(s);
+    bool settle = false; // MSG_PEEK|MSG_WAITALL: stop waiting, peek what is queued
     for (;;) {
         SpinLockAcquire(&s.lock);
-        if (s.rxCount) break; // retain the lock through the ring copy below
-        const int error=s.tcpRstRecv?-104:
-            (s.tcpFinRecv || s.tcpState==TcpState::Closed)?0:
-            (dontwait || !self)?-11:ApicTickCount()>=hardDeadline?-110:1;
-        if(error!=1) {
-            SpinLockRelease(&s.lock);
-            return error;
+        const uint32_t queued = s.rxCount > offset ? s.rxCount - offset : 0;
+        const bool final = s.tcpRstRecv || s.tcpFinRecv || s.rxShutdown || s.tcpState == TcpState::Closed;
+        const bool expired = deadline && ApicTickCount() >= deadline;
+        // retain the lock through the ring copy below
+        if (queued && (!peekAll || settle || queued >= len || final || !self ||
+                       TcpReceiveFree(s) == 0 || expired)) break;
+        if (!queued) {
+            // Queued bytes come first; then RST, then EOF (FIN or SHUT_RD).
+            const int error=s.tcpRstRecv?-104:
+                (s.tcpFinRecv || s.rxShutdown || s.tcpState==TcpState::Closed)?0:
+                (dontwait || !self || expired)?-11:1;
+            if(error!=1) {
+                SpinLockRelease(&s.lock);
+                return error;
+            }
         }
+        if (ProcessFatalPending(self)) { SpinLockRelease(&s.lock); return -4; }
         SetSocketWaiterLocked(s, self);
-        self->wakeupTick=ApicTickCount()+100;
+        self->wakeupTick=SocketReceiveWakeTick(deadline);
         SpinLockRelease(&s.lock);
-        SchedulerBlock(self);
+        SchedulerBlockKillable(self);
         SpinLockAcquire(&s.lock);
         if(s.pollWaiter==self)SetSocketWaiterLocked(s, nullptr);
+        const bool partial = peekAll && s.rxCount > offset;
         SpinLockRelease(&s.lock);
-        if(self->sigPending & ~self->sigMask)return -4;
+        if (ProcessFatalPending(self)) return -4;
+        if(SocketReceiveInterrupted(self)) {
+            // Linux returns the bytes a waiting MSG_WAITALL peek already has.
+            if (!partial) return -4;
+            settle = true;
+        }
+    }
+
+    // A peek copies from the ring and changes nothing else: no consumption,
+    // no window growth accounting and no window-update ACK.
+    if (peek) {
+        const uint32_t copyLen = TcpPeekReceived(s, buf, len, offset);
+        SpinLockRelease(&s.lock);
+        return static_cast<int>(copyLen);
     }
 
     // Stream read — no framing, just read bytes from the resident kernel ring.
     // Capture free space BEFORE consuming, to decide whether window was constrained.
+    // SOCK_RECV_DISCARD passes a null destination: the ring skips the bytes.
     uint32_t freeBefore = TcpReceiveFree(s);
-    const uint32_t copyLen = TcpConsumeReceived(s, buf, len);
+    const uint32_t copyLen = TcpConsumeReceived(s, (flags & SOCK_RECV_DISCARD) ? nullptr : buf, len);
     uint32_t freeAfter = TcpReceiveFree(s);
     const uint32_t growth = TcpReceiveGrowthLocked(s, copyLen, ApicTickCount());
     TcpState stateSnap = s.tcpState;
@@ -4771,6 +4959,7 @@ bool SockPollReady(int sockIdx, bool checkRead, bool checkWrite)
         }
         if (s.rxCount > 0) return true;
         if (s.tcpFinRecv) return true; // EOF is readable
+        if (s.rxShutdown) return true; // SHUT_RD: reads return EOF
         if (s.tcpRstRecv) return true; // RST is readable (returns ECONNRESET)
         if (s.type == SOCK_STREAM &&
             s.tcpState != TcpState::Established &&
@@ -4791,6 +4980,16 @@ bool SockPollReady(int sockIdx, bool checkRead, bool checkWrite)
             return true;
     }
     return false;
+}
+
+void SockPollGenerations(int sockIdx, uint64_t* in, uint64_t* out)
+{
+    *in = *out = 0;
+    if (sockIdx < 0 || sockIdx >= static_cast<int>(MAX_SOCKETS)) return;
+    const uint64_t generation = __atomic_load_n(&g_sockets[sockIdx].pollGeneration, __ATOMIC_ACQUIRE);
+    *in = generation;
+    // Asynchronous-send admission also depends on the shared worker pool.
+    *out = generation + TcpAsyncPoolGeneration();
 }
 
 bool SockPollHangup(int sockIdx)
@@ -4962,10 +5161,10 @@ static int IntToStr(char* buf, int32_t val)
     return pos;
 }
 
-static int UintToStr(char* buf, uint32_t val)
+static int UintToStr(char* buf, uint64_t val)
 {
     if (val == 0) { buf[0] = '0'; return 1; }
-    char tmp[12];
+    char tmp[20];
     int len = 0;
     while (val > 0) { tmp[len++] = '0' + (val % 10); val /= 10; }
     int pos = 0;
@@ -5174,7 +5373,7 @@ void DebugChannelPoll()
     if (!SockPollReady(g_debugSockIdx, true, false)) return;
 
     char buf[256];
-    int n = SockRecv(g_debugSockIdx, buf, sizeof(buf) - 1);
+    int n = SockRecv(g_debugSockIdx, buf, sizeof(buf) - 1, true); // poll path: never block
     if (n <= 0) {
         if (n == 0) {
             SerialPrintf("debug: channel closed by host\n");
@@ -5782,7 +5981,7 @@ static void DebugMemoryCensus()
         constexpr unsigned kinds=static_cast<unsigned>(MappingKind::Heap)+1;
         struct Category { uint64_t virtualPages=0,ramPages=0,ranges=0;VmmRangeStats pages; } categories[kinds]{};
         uint64_t generation=0;bool valid=true;
-        KMutexLock(&space->mutation);
+        KRwLockWriteLock(&space->mutation);
         generation=space->generation;
         for(auto* node=space->ranges.head;node;node=node->next) {
             const auto& range=node->range;const unsigned index=static_cast<unsigned>(range.kind);
@@ -5801,7 +6000,7 @@ static void DebugMemoryCensus()
             total.proportionalUnits+=pages.proportionalUnits;
             total.tableEntriesVisited+=pages.tableEntriesVisited;total.lockBatches+=pages.lockBatches;
         }
-        KMutexUnlock(&space->mutation);
+        KRwLockWriteUnlock(&space->mutation);
         pin.release(); // backpressured output must not pin a large exiting AS
         // Never format or send while holding AS/PT/registry locks.
         if(!valid) {
@@ -6180,6 +6379,10 @@ void DebugHandleCommand(const char* cmd, uint32_t len)
     }
     if (NetStrEq(cmd,"bridge frame") || NetStrEq(cmd,"bridge frame request") ||
         StrStartsWith(cmd,"bridge frame status ") || StrStartsWith(cmd,"bridge frame window ")) {
+        if (SessionLocked() && !DebugChannelReplyAuthenticated()) {
+            DebugChannelSend("{\"frame_error\":\"Authenticated operator required\"}\n");
+            return;
+        }
         DebugFrameSnapshot frame{};
         if (StrStartsWith(cmd,"bridge frame status ")) {
             uint32_t token=0;const char* argument=cmd+20;
@@ -6223,7 +6426,7 @@ void DebugHandleCommand(const char* cmd, uint32_t len)
         // Raw panic capture can be offered only before any exclusion has
         // been armed, because the surviving pixels have no scene metadata.
         uint32_t panicStride=0;
-        const auto* panicFrame=WmCaptureProtectionEpoch()?nullptr:CompositorGetPhysFb(&panicStride);
+        const auto* panicFrame=(SessionLocked() || WmCaptureProtectionEpoch())?nullptr:CompositorGetPhysFb(&panicStride);
         r.text(",\"panic_address\":\"0x");r.number(reinterpret_cast<uint64_t>(panicFrame),true);
         r.text("\",");r.field("panic_stride",panicStride);r.text("}\n");r.send();return;
     }
@@ -6338,7 +6541,8 @@ void DebugHandleCommand(const char* cmd, uint32_t len)
             "Profiler:\n"
             "  proc dump PID /path [--full] - write a live ELF core\n"
             "  proc autodump on|off|status - control managed crash dumps\n"
-            "  prof start [ms]  - start profiler (ms=0 or omitted: indefinite)\n"
+            "  prof start [ms] [/dir] - start profiler (ms=0 or omitted: indefinite)\n"
+            "  prof sample TID [INC] - arm/poll a running thread's RIP and kernel frames\n"
 #ifdef BROOK_GPU_SUBMISSION_TIMING
             "  prof frame PID MS [/dir] - targeted frame and wait trace (1–4000 ms)\n"
 #endif
@@ -6365,7 +6569,7 @@ void DebugHandleCommand(const char* cmd, uint32_t len)
             "  wm focus IDX          - focus window by index\n"
             "\n"
             "Syscall tracing:\n"
-            "  strace <pid|name|all> [filter]  - enable strace\n"
+            "  strace <pid|name|all> [filter] [klog]  - enable strace (klog: KPrintf ring, 200 lines/s per tgid)\n"
             "  strace off <pid|name|all>       - disable strace\n"
             "  Filters: net file mem proc sig io (combine with spaces)\n"
             "  Example: strace all net         - trace only network syscalls\n"
@@ -6511,6 +6715,9 @@ void DebugHandleCommand(const char* cmd, uint32_t len)
             for (int j = 0; snaps[i].name[j] && j < 31; j++)
                 buf[p++] = snaps[i].name[j];
             buf[p++] = '\'';
+            const char* ih = " incarnation=";
+            for (int j = 0; ih[j]; j++) buf[p++] = ih[j];
+            p += UintToStr(buf + p, snaps[i].incarnation);
             buf[p++] = '\n';
             DebugReplySend( buf, static_cast<uint32_t>(p));
         }
@@ -8184,9 +8391,11 @@ void DebugHandleCommand(const char* cmd, uint32_t len)
         auto take=[&](uint64_t& v){return NetStrEq(cmd,"desktop capture reset")?__atomic_exchange_n(&v,0,__ATOMIC_RELAXED):__atomic_load_n(&v,__ATOMIC_RELAXED);};
         const uint64_t calls=take(g.calls),keeps=take(g.keeps),misses=take(g.keepMisses),captures=take(g.captures),copied=take(g.bytesCopied),kept=take(g.bytesKept);
         const uint64_t occluded=take(g.occluded),occludedBytes=take(g.bytesOccluded);
+        const uint64_t writerBusy=take(g.writerBusy),writerRaced=take(g.writerRaced);
         BridgeReply r;r.text("{");r.field("calls",calls);r.text(",");r.field("keeps",keeps);r.text(",");r.field("keep_misses",misses);
         r.text(",");r.field("captures",captures);r.text(",");r.field("bytes_copied",copied);r.text(",");r.field("bytes_kept",kept);
         r.text(",");r.field("occluded",occluded);r.text(",");r.field("bytes_occluded",occludedBytes);
+        r.text(",");r.field("writer_busy",writerBusy);r.text(",");r.field("writer_raced",writerRaced);
         r.text(",\"scope\":\"renderer client-layer captures since boot or reset; occluded = layers not copied because an opaque legacy window above covers them; keeps = CPU window layers whose published content generation was unchanged, so nothing was copied; keep_misses = keeps requested but recopied because the window published; captures = layers copied (GPU-source windows are not counted)\"}\n");r.send();
     }
     else if(NetStrEq(cmd,"gpu uploads")) {
@@ -8852,24 +9061,78 @@ void DebugHandleCommand(const char* cmd, uint32_t len)
     }
 #endif
 
+    else if (StrStartsWith(cmd, "prof sample ")) {
+        const char* p = cmd + sizeof("prof sample ") - 1;
+        auto decimal = [&](uint64_t& value) {
+            if (*p < '0' || *p > '9') return false;
+            while (*p >= '0' && *p <= '9') {
+                const uint64_t digit = *p++ - '0';
+                if (value > (~uint64_t(0) - digit) / 10) return false;
+                value = value * 10 + digit;
+            }
+            return true;
+        };
+        uint64_t tid = 0, incarnation = 0;
+        const bool validTid = decimal(tid) && tid && tid < 0xffff;
+        const bool validInc = !*p || (*p++ == ' ' && decimal(incarnation) && incarnation && !*p);
+        if (!validTid || !validInc) {
+            DebugChannelSend("{\"error\":\"usage: prof sample TID [INC]\"}\n");
+            return;
+        }
+        auto* snapshot = static_cast<ProcessSnapshot*>(kmalloc(sizeof(ProcessSnapshot)));
+        if (!snapshot) {
+            DebugChannelSend("{\"errno\":12}\n");
+            return;
+        }
+        const bool valid = SchedulerSnapshotProcess(static_cast<uint16_t>(tid), snapshot) &&
+            (!incarnation || snapshot->incarnation == incarnation) &&
+            snapshot->state != ProcessState::Terminated;
+        if (valid) incarnation = snapshot->incarnation;
+        kfree(snapshot);
+        ProfilerThreadSample sample{};
+        const int err = valid ? ProfilerPollThreadSample(static_cast<uint16_t>(tid), incarnation, sample) : -3;
+        BridgeReply reply;
+        reply.text("{"); reply.field("errno", -err);
+        if (valid) {
+            reply.text(","); reply.field("tid", tid);
+            reply.text(","); reply.field("incarnation", incarnation);
+        }
+        if (!err) {
+            reply.text(","); reply.field("tick_ms", sample.tick);
+            reply.text(","); reply.field("cpu", sample.cpu);
+            reply.text(sample.userMode ? ",\"mode\":\"user\"" : ",\"mode\":\"kernel\"");
+            reply.text(",\"frames\":[");
+            for (uint8_t i = 0; i < sample.depth; ++i) {
+                if (i) reply.text(",");
+                reply.text("\"0x"); reply.number(sample.frames[i], true); reply.text("\"");
+            }
+            reply.text("]");
+        }
+        reply.text("}\n"); reply.send();
+    }
+
     // -----------------------------------------------------------------------
     // prof start [ms] — start profiler
     // -----------------------------------------------------------------------
     else if (StrStartsWith(cmd, "prof start")) {
         const char* rest = cmd + 10;
-        uint32_t durationMs = 0;
-        if (*rest == ' ') {
-            ParseUint(rest + 1, &durationMs);
-            // Optional output directory: prof start MS /abs/dir
-            const char* dir = rest + 1;
-            while (*dir >= '0' && *dir <= '9') ++dir;
-            while (*dir == ' ') ++dir;
-            if (*dir && !ProfilerSetOutputDir(dir)) {
-                DebugChannelSend("ERR: prof start [ms] [/absolute/dir]\n");
-                return;
-            }
+        if (*rest && *rest != ' ') {
+            DebugChannelSend("ERR: prof start [ms] [/absolute/dir]\n");
+            return;
         }
-        ProfilerStart(durationMs);
+        while (*rest == ' ') ++rest;
+        uint32_t durationMs = 0;
+        const char* dir = rest + ParseUint(rest, &durationMs);
+        while (*dir == ' ') ++dir;
+        const int error = ProfilerStart(durationMs, *dir ? dir : nullptr);
+        if (error) {
+            BridgeReply reply;
+            reply.text("ERR: profiler start failed, ");
+            reply.field("errno", -error);
+            reply.text("\n");
+            reply.send();
+            return;
+        }
         if (durationMs > 0) {
             char buf[64];
             int p = 0;
@@ -8898,8 +9161,12 @@ void DebugHandleCommand(const char* cmd, uint32_t len)
     else if (NetStrEq(cmd, "prof status")) {
         if (ProfilerIsRunning()) {
             DebugChannelSend("Profiler: RUNNING\n");
-        } else if(ProfilerLastError()) {
-            DebugChannelSend("Profiler: IDLE (last capture output failed)\n");
+        } else if (const int error = ProfilerLastError()) {
+            BridgeReply reply;
+            reply.text("Profiler: IDLE (last capture output failed) ");
+            reply.field("errno", -error);
+            reply.text("\n");
+            reply.send();
         } else {
             DebugChannelSend("Profiler: IDLE\n");
         }
@@ -8910,6 +9177,20 @@ void DebugHandleCommand(const char* cmd, uint32_t len)
     // -----------------------------------------------------------------------
     else if (StrStartsWith(cmd, "inject ")) {
         const char* sub = cmd + 7;
+#ifndef BROOK_HOST_TEST
+        if (SessionLocked()) {
+            DebugChannelSend("inject: desktop is locked\n");
+            return;
+        }
+        if (AgentStatusBlocksRemoteInput() && !StrStartsWith(sub, "keyup ")) {
+            uint8_t button = 0; bool down = false;
+            const bool release = StrStartsWith(sub, "button ") && InjectParseButton(sub + 7, &button, &down) && !down;
+            if (!release) {
+                DebugChannelSend("inject: local seat owns input or agent is paused\n");
+                return;
+            }
+        }
+#endif
 
         // Lazy-init a virtual input device for injected events
         static InputDevice s_debugInput = {};
@@ -8919,10 +9200,11 @@ void DebugHandleCommand(const char* cmd, uint32_t len)
         static uint8_t s_injectButtons = 0; // held injected mouse buttons (bit 0 left, 1 right, 2 middle)
         if (!s_debugRegistered) {
             s_debugInput.ops = &s_debugOps;
-            s_debugInput.head = 0;
-            s_debugInput.tail = 0;
-            InputRegister(&s_debugInput);
-            s_debugRegistered = true;
+            s_debugRegistered = InputRegisterSynthetic(&s_debugInput);
+            if (!s_debugRegistered) {
+                DebugChannelSend("inject: input device unavailable\n");
+                return;
+            }
         }
 
         // inject click X Y — move mouse and click at absolute coordinates
@@ -9103,6 +9385,12 @@ void DebugHandleCommand(const char* cmd, uint32_t len)
                 needsShift[static_cast<uint8_t>(*s)] = true;
 
             for (int i = 0; text[i]; i++) {
+#ifndef BROOK_HOST_TEST
+                if (SessionLocked() || AgentStatusBlocksRemoteInput()) {
+                    DebugChannelSend("inject: local seat owns input or agent is paused\n");
+                    return;
+                }
+#endif
                 uint8_t ch = static_cast<uint8_t>(text[i]);
                 if (ch >= 128) continue;
                 uint8_t sc = asciiToScan[ch];
@@ -9394,6 +9682,7 @@ void DebugHandleCommand(const char* cmd, uint32_t len)
             else if (StrStartsWith(ap, "sig"))  { filter |= 16; ap += 3; }
             else if (StrStartsWith(ap, "io"))   { filter |= 32; ap += 2; }
             else if (StrStartsWith(ap, "other")) { filter |= 64; ap += 5; }
+            else if (StrStartsWith(ap, "klog")) { filter |= 128; ap += 4; } // to the kernel log ring, 200 lines/s
             else break;
             while (*ap == ' ' || *ap == ',') ap++;
         }

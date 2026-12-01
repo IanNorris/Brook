@@ -3,6 +3,7 @@
 struct brook_xwindow {
     struct brook_xwindow *next;
     struct bxwm_message state;
+    char app_id[64];
     struct brook_surface *surface;
     BrookWindowState native;
     int native_valid,initial_placement;
@@ -213,12 +214,17 @@ static void xwayland_native_sync(struct brook_surface *s,int initial) {
     }
     if (initial && !w->initial_placement) {
         w->initial_placement=1;
+        struct brook_xwindow *parent = xwayland_window(w->state.parent,w->state.parent_identity);
+        const int have_parent = w->state.parent_identity && parent && parent != w && parent->native_valid;
         // Let unspecified normal (0,0) placement use native cascading. Menus
-        // use X's absolute client coordinates, preserving pointer alignment.
-        if ((w->state.flags&BXWM_OVERRIDE) || w->state.x>0 || w->state.y>0) {
+        // use X's absolute client coordinates. An unpositioned managed
+        // transient belongs over its parent rather than in the cascade.
+        if (have_parent && !(w->state.flags & BXWM_OVERRIDE) && !w->state.x && !w->state.y &&
+            wm_center_relative(s->wm_id, parent->native.window, geometry.width, geometry.height)) {
+            if (!wm_read_geometry(s->wm_id, &geometry)) { XWM_DROP(w,"transient placement");return; }
+        } else if ((w->state.flags&BXWM_OVERRIDE) || w->state.x>0 || w->state.y>0) {
             int32_t x=w->state.x,y=w->state.y;
-            struct brook_xwindow *parent=xwayland_window(w->state.parent,w->state.parent_identity);
-            if (w->state.parent_identity && parent && parent!=w && parent->native_valid) {
+            if (have_parent) {
                 x=xw_clamp(parent->native.client_x+((int64_t)w->state.x-parent->state.x)*scale);
                 y=xw_clamp(parent->native.client_y+((int64_t)w->state.y-parent->state.y)*scale);
             }
@@ -346,6 +352,7 @@ static void xwayland_pair_surfaces(void) {
         if (s->xwindow && s->xwindow!=w) { XWM_DROP(w,"surface already paired");continue; }
         if (!w->surface) {
             w->surface=s;s->xwindow=w;w->native_valid=0;w->initial_placement=0;
+            snprintf(s->app_id,sizeof(s->app_id),"%s",w->app_id);
             snprintf(s->title,sizeof(s->title),"%s",w->state.title[0]?w->state.title:"X11 application");
             if (!surface_repaint(s)) XWM_DROP(w,"native window");
         }
@@ -360,6 +367,15 @@ static int xwayland_accept_message(const struct bxwm_message *message) {
     struct brook_xwindow *w=*link;
     if (message->type==BXWM_DESTROY) {
         if (w && w->state.identity==message->identity) { *link=w->next;xwayland_unpair(w);free(w); }
+        return 1;
+    }
+    if (message->type==BXWM_APP_ID) {
+        if (!w || w->state.identity!=message->identity || (w->state.flags&BXWM_OVERRIDE)) return 1;
+        snprintf(w->app_id,sizeof(w->app_id),"%s",message->title);
+        if (w->surface) {
+            snprintf(w->surface->app_id,sizeof(w->surface->app_id),"%s",w->app_id);
+            if (w->surface->wm_id) wm_set_app_id(w->surface->wm_id,w->app_id);
+        }
         return 1;
     }
     if (message->type==BXWM_CLIENT_PID) {
@@ -428,6 +444,12 @@ static int xwayland_control_ready(int fd,uint32_t mask,void *data) {
         struct bxwm_message message;int result=0;unsigned work=0;
         while (work++<64 && (result=bxwm_receive(fd,&g_xwm_stream,&message))>0)
             if (!xwayland_accept_message(&message)) {
+                if (!g_xwm_failed && !bxwm_valid(&message,g_xwayland_generation,1) &&
+                    bxwm_per_window_droppable(&message,g_xwayland_generation)) {
+                    fprintf(stderr,"[waylandd] XWM window message dropped type=%u window=0x%x %ux%u%+d%+d flags=0x%x\n",
+                            message.type,message.window,message.width,message.height,message.x,message.y,message.flags);
+                    continue;
+                }
                 fprintf(stderr,"[waylandd] XWM message rejected type=%u window=0x%x %ux%u%+d%+d flags=0x%x\n",
                         message.type,message.window,message.width,message.height,message.x,message.y,message.flags);
                 XWM_FAIL("helper message");break;
@@ -587,6 +609,11 @@ static int xwayland_start(const char *server,const char *helper,const char *disp
         args[n++]=(char *)server;args[n++]=(char *)display;args[n++]="-rootless";
         args[n++]="-wm";args[n++]=wm_fd;args[n++]="-displayfd";args[n++]=display_fd;
         args[n++]="-nolisten";args[n++]="tcp";args[n++]="-noreset";args[n++]="-ac";
+        /* Mesa's software X11 WSI sends a frame as PutImage requests cut at the server's
+         * maximum request length (16 MB by default), and Xwayland may commit the window
+         * between two pieces: a fixed tear line in a 4K game. With a larger limit a frame up
+         * to 64 MB is one request, which the server applies atomically. */
+        args[n++]="-maxbigreqsize";args[n++]="64";
         if (software) { args[n++]="-shm";args[n++]="+extension";args[n++]="GLX";args[n++]="+iglx"; }
         else { args[n++]="-glamor";args[n++]="gl"; }
         if (dumb) args[n++]="-dumbSched";
@@ -614,7 +641,7 @@ static int xwayland_start(const char *server,const char *helper,const char *disp
         // BROOK_XWM_CLIENT_PID: this waylandd accepts BXWM_CLIENT_PID (a
         // separate opt-in, so an older helper keeps protocol 2).
         if (setenv("BROOK_XWM_PROTOCOL","2",1) || setenv("BROOK_XWM_SCALE",scale,1) ||
-            setenv("BROOK_XWM_CLIENT_PID","1",1)) _exit(126);
+            setenv("BROOK_XWM_CLIENT_PID","1",1) || setenv("BROOK_XWM_APP_ID","1",1)) _exit(126);
         if (g_input_trace && setenv("BROOK_XWM_TRACE","1",1)) _exit(126);
         execl(helper,helper,wm_fd,control_fd,generation,(char *)NULL);_exit(127);
     }

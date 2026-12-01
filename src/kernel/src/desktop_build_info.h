@@ -1,5 +1,6 @@
 #pragma once
 #include "desktop_calendar.h"
+#include "../../shared/update/feature_flag_boot.h"
 #include <stdint.h>
 
 namespace brook {
@@ -7,6 +8,11 @@ namespace brook {
 inline constexpr unsigned BuildIdCapacity = 96;
 inline constexpr unsigned BuildCommitCapacity = 65;
 inline constexpr unsigned BuildProvenanceLimit = 128;
+inline constexpr unsigned BuildReleaseNotesLimit = 4096;
+
+struct DesktopBuildNotes {
+    char text[BuildReleaseNotesLimit + 1];
+};
 
 enum class BuildTimestampSource : uint8_t { Unknown, Clock, SourceDateEpoch };
 
@@ -17,12 +23,61 @@ struct DesktopBuildProvenance {
     bool dirty;
 };
 
+struct DesktopBuildFeatureArchive {
+    char text[4096];
+    uint64_t index, slots;
+    bool open, busy;
+    bool Older() const { return !busy && slots && index < slots && index != 0; }
+    bool Newer() const { return !busy && slots && index < slots - 1; }
+};
+
+struct DesktopBuildFeatures {
+    static constexpr unsigned HeaderRows = 3;
+    static constexpr unsigned ArchiveButtonRow = HeaderRows;
+    static constexpr unsigned FirstSettingRow = ArchiveButtonRow + 1;
+    static constexpr unsigned ArchiveBackRow = 1;
+    static constexpr unsigned ArchiveOlderRow = 2;
+    static constexpr unsigned ArchiveNewerRow = 3;
+    static constexpr unsigned ValueSize = 257;
+    struct Value { char text[61]; bool present, truncated; };
+    Value values[features::kFlagCount];
+    features::AdmissionMask available, editable;
+    uint64_t revision, proposal;
+    unsigned editingIndex;
+    char state[48], history[96], proposed[ValueSize];
+    bool shown, editing, busy;
+    DesktopBuildFeatureArchive archive;
+    static unsigned PreviewRows(unsigned bytes, unsigned columns) {
+        return HeaderRows + 2 + (bytes && columns ? (bytes + columns - 1) / columns : 1);
+    }
+};
+
+struct DesktopBuildCatalog {
+    static constexpr unsigned Limit = 20;
+    enum class Page : uint8_t { Summary, List, Confirm };
+    enum class State : uint8_t { Loading, Unavailable, Trial, Confirmed, Previous, Saving };
+    struct Row { char name[48]; bool running, selected, verified, approved; };
+    Row rows[Limit];
+    char target[48], message[64], approvedDate[11];
+    uint64_t revision;
+    unsigned count;
+    Page page;
+    State state;
+    bool supported, accepting, approving, canAccept, canApprove, canSwitch;
+    unsigned SummaryRows() const {
+        return supported ? 1 + unsigned(canAccept || canApprove || canSwitch) +
+            unsigned(approvedDate[0] != 0) + unsigned(message[0] != 0) : 0;
+    }
+};
+
 struct DesktopBuildInfo {
     char id[BuildIdCapacity];
     char kernelCommit[BuildCommitCapacity];
     DesktopBuildProvenance initrd;
     uint64_t generation, uptimeSeconds;
     bool kernelDirty;
+    DesktopBuildFeatures features;
+    DesktopBuildCatalog catalog;
 };
 
 inline bool DesktopBuildCommitValid(const char* text, unsigned length) {

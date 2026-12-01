@@ -45,7 +45,7 @@
                 Process* reader=pipe->readerWaiter;pipe->readerWaiter=nullptr;
                 if(reader)WakeProcess(reader);
                 SpinLockRelease(&pipe->lock);
-                PipeWakeEpoll(pipe);
+                PipeWakeEpoll(pipe, 1);
                 if(packet && written<count)continue;
                 break;  // Stream pipes retain their existing partial-write policy.
             }
@@ -70,7 +70,7 @@
                 Process* reader=pipe->readerWaiter;pipe->readerWaiter=nullptr;
                 if(reader)WakeProcess(reader);
                 SpinLockRelease(&pipe->lock);
-                PipeWakeEpoll(pipe);
+                PipeWakeEpoll(pipe, 1);
                 if(packet && written<count)continue;
                 break;
             }

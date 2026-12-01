@@ -230,6 +230,8 @@ NetIf* NetIfAt(uint32_t idx);
 // Coherent, bounded read-only interface view, including the working loopback.
 // Names/indices remain stable for the lifetime of the registered interface.
 uint32_t NetInterfaceViews(InterfaceView* out,uint32_t capacity,uint64_t scope=0);
+// Start the rtnetlink notification worker (syscall_socket.cpp).
+void NetlinkRouteMonitorStart();
 SocketIdentity NetAllocateSocketIdentity(uint32_t uid,uint32_t gid);
 // Caller protects the handle with an FD reference/lock; identity is immutable.
 bool NetlinkGetIdentity(void* handle,SocketIdentity* out);
@@ -345,6 +347,9 @@ struct Socket {
     bool      bound;
     bool      connected;
     bool      nonblock;    // SOCK_NONBLOCK — connect returns EINPROGRESS, recv returns EAGAIN
+    volatile bool rxShutdown; // shutdown(SHUT_RD): an empty receive queue reads EOF
+    bool      txShutdown;  // shutdown(SHUT_WR) on UDP: sends fail with EPIPE
+    uint32_t  rcvTimeoutMs; // SO_RCVTIMEO in ms; 0 = block indefinitely
     // Power-of-two backing storage, with an independently configurable limit.
     static constexpr uint32_t RX_DEFAULT = 128 * 1024;
     static constexpr uint32_t RX_MIN = 2304;
@@ -423,6 +428,9 @@ struct Socket {
 
     // Poll waiter — owns a Process liveness reference until cleared or woken.
     Process* pollWaiter;
+    // EPOLLET generation: advanced (atomically) at every readiness wake
+    // point, whether or not a waiter is registered. Reset with the payload.
+    volatile uint64_t pollGeneration;
 
     // Spinlock protecting rxBuf/rxHead/rxTail/rxCount and TCP state fields.
     // Acquired by RX (HandleTcp) and userspace syscall paths. Permanent slot
@@ -448,8 +456,10 @@ int SockBind(int sockIdx, const SockAddrIn* addr, SocketBindActor actor = {});
 int  SockConnect(int sockIdx, const SockAddrIn* addr);
 int  SockSendTo(int sockIdx, const void* buf, uint32_t len,
                 const SockAddrIn* dest);
+// One datagram, or -11 when none is queued. peek leaves it queued (MSG_PEEK);
+// fullLength receives its real size, which may exceed len (MSG_TRUNC).
 int  SockRecvFrom(int sockIdx, void* buf, uint32_t len,
-                  SockAddrIn* src);
+                  SockAddrIn* src, bool peek = false, uint32_t* fullLength = nullptr);
 // Sleepable process context only; must not be called from an IRQ handler.
 // SockSend accepts a trusted kernel buffer; SockSendUser stages user memory.
 int  SockSend(int sockIdx, const void* buf, uint32_t len);
@@ -466,6 +476,30 @@ int  SockSendUserVector(int sockIdx, const TcpSendVector* vectors, unsigned coun
 // spinlock; syscall callers stage bytes here and fault-aware copy to userspace
 // only after return.
 int  SockRecv(int sockIdx, void* buf, uint32_t len, bool dontwait = false);
+// Flag-aware stream receive (one Linux tcp_recvmsg step).
+//   SOCK_RECV_PEEK: copy from offset bytes past the read pointer and leave the
+//     queue, the advertised window and ACK state untouched.
+//   SOCK_RECV_WAITALL (with PEEK): wait until offset+len bytes are queued, or
+//     EOF, reset, a signal, the receive deadline or a full window (no more
+//     bytes can arrive), then peek what is queued.
+//   SOCK_RECV_DISCARD: consume without copying (TCP MSG_TRUNC); buf may be null.
+// buf may also be null with PEEK (MSG_PEEK|MSG_TRUNC only counts).
+enum : uint32_t {
+    SOCK_RECV_DONTWAIT = 1, SOCK_RECV_PEEK = 2, SOCK_RECV_DISCARD = 4, SOCK_RECV_WAITALL = 8,
+};
+int  SockRecvFlags(int sockIdx, void* buf, uint32_t len, uint32_t flags, uint32_t offset = 0);
+// Blocking UDP receive: waits for a datagram unless SOCK_RECV_DONTWAIT, up
+// to SO_RCVTIMEO (-11 after it); -4 on a signal, 0 after SHUT_RD. Takes
+// SOCK_RECV_DONTWAIT and SOCK_RECV_PEEK.
+int  SockRecvFromWait(int sockIdx, void* buf, uint32_t len, SockAddrIn* src,
+                      uint32_t flags, uint32_t* fullLength = nullptr);
+// SO_RCVTIMEO in milliseconds (0 = none).
+int  SockSetReceiveTimeout(int sockIdx, uint32_t milliseconds);
+int  SockGetReceiveTimeout(int sockIdx, uint32_t* milliseconds);
+// Sets SHUT_RD/SHUT_WR flags and wakes a blocked receiver. Returns 0, or
+// -107 (ENOTCONN, flags still set, as on Linux) for an unconnected socket.
+// TCP SHUT_WR (FIN without close) is not implemented; callers refuse it.
+int  SockShutdown(int sockIdx, int how);
 bool SockIsStream(int sockIdx);  // returns true for SOCK_STREAM (TCP)
 int  SockSetReceiveBuffer(int sockIdx, int32_t requested);
 int  SockGetReceiveBuffer(int sockIdx);
@@ -481,6 +515,8 @@ bool SockPollReady(int sockIdx, bool checkRead, bool checkWrite);
 uint64_t NetTcpPoolWaitRegister(Process* waiter);
 void NetTcpPoolWaitUnregister(uint64_t token);
 bool SockPollHangup(int sockIdx);
+// EPOLLET generations (epoll_edge.h); read before SockPollReady.
+void SockPollGenerations(int sockIdx, uint64_t* in, uint64_t* out);
 uint32_t SockRxCount(int sockIdx);
 void SockSetPollWaiter(int sockIdx, Process* waiter);
 // Remove only this registration, even after its numeric FD starts closing.
@@ -536,6 +572,9 @@ using DebugReplyWriter = int (*)(void*, const char*, uint32_t);
 bool DebugChannelSetReplyWriter(DebugReplyWriter writer, void* context, bool authenticated);
 void DebugChannelClearReplyWriter();
 bool DebugChannelReplyAuthenticated();
+#else
+// Without bridge v3 no debug reply comes from an authenticated operator.
+inline bool DebugChannelReplyAuthenticated() { return false; }
 #endif
 
 // Dispatch a debug command string (used by both outbound and listener channels).

@@ -24,6 +24,7 @@
 #endif
 #ifndef BROOK_HOST_TEST
 #include "vfs.h"
+#include "compositor.h"
 #endif
 
 namespace brook {
@@ -120,6 +121,29 @@ bool AudioSetOutputControl(uint32_t control) {
     return true;
 }
 static uint32_t g_userControlSerial=0;
+static uint32_t g_hardwareControlSerial=0;
+uint32_t AudioHardwareOutputControlSerial()
+{
+    return __atomic_load_n(&g_hardwareControlSerial, __ATOMIC_ACQUIRE);
+}
+
+extern "C" bool AudioTrySetHardwareOutputControl(uint32_t control, uint32_t expected)
+{
+    if (!brook_audio_control_valid(control)) return false;
+    // Hardware can report mute, but cannot grant output authorization. If
+    // the user changed the mixer during USB I/O, their newer choice wins.
+    const uint32_t desired = (expected & AudioUserUnmuteBit) | control;
+    uint32_t previous = expected;
+    if (!__atomic_compare_exchange_n(&g_outputControl, &previous, desired, false,
+                                      __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return false;
+    if (desired == expected) return true;
+    __atomic_add_fetch(&g_userControlSerial, 1u, __ATOMIC_RELEASE);
+    __atomic_add_fetch(&g_hardwareControlSerial, 1u, __ATOMIC_RELEASE);
+#ifndef BROOK_HOST_TEST
+    CompositorWake();
+#endif
+    return true;
+}
 uint32_t AudioUserOutputControlSerial(){return __atomic_load_n(&g_userControlSerial,__ATOMIC_ACQUIRE);}
 bool AudioSetUserOutputControl(uint32_t control,bool explicitUnmute) {
     if(!brook_audio_control_valid(control))return false;
@@ -132,6 +156,13 @@ bool AudioSetUserOutputControl(uint32_t control,bool explicitUnmute) {
         desired=control|(authorized?AudioUserUnmuteBit:0u);
     } while(!__atomic_compare_exchange_n(&g_outputControl,&previous,desired,false,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE));
     if((previous&~AudioUserUnmuteBit)!=control)__atomic_add_fetch(&g_userControlSerial,1u,__ATOMIC_RELEASE);
+    return true;
+}
+bool AudioRestoreUserOutputControl(uint32_t control) {
+    if(!brook_audio_control_valid(control))return false;
+    // The user's own saved choice: authorized when unmuted, and not a fresh
+    // change (no serial bump, so no feedback cue at session start).
+    __atomic_store_n(&g_outputControl,control|((control&BROOK_AUDIO_MUTED)?0u:AudioUserUnmuteBit),__ATOMIC_RELEASE);
     return true;
 }
 bool AudioUserUnmuteRequested(){return (AudioOutputControlSnapshot()&AudioUserUnmuteBit)!=0;}

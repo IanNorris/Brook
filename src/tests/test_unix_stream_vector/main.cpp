@@ -11,14 +11,14 @@ struct iovec { uint64_t iov_base,iov_len; };
 struct UnixSocketData {};
 struct FdEntry { void* handle;uint32_t statusFlags; };
 static uint32_t FdStatus(const FdEntry* entry) { return entry->statusFlags; }
-static constexpr uint64_t PIPE_BUF_UNIX_SIZE=65536;
+struct UnixIoSegment { uint64_t base,length; };
 static std::map<uint64_t,uint64_t> allocations,readable;
 static uint64_t copiedBytes,copyCalls,allocationCalls,failAllocation;
 static int transportCalls;
 static bool transportNonblock;
 static int64_t transportError;
-static uint64_t transportLimit;
-static std::vector<char> delivered;
+static uint64_t transportLength;
+static std::vector<UnixIoSegment> transportVectors;
 static iovec* mutateAfterSnapshot;
 static void* kmalloc(uint64_t size) {
     if(++allocationCalls==failAllocation)return nullptr;
@@ -39,18 +39,19 @@ static bool CopyFromUser(void* target,uint64_t address,uint64_t length) {
     }
     return true;
 }
-static int64_t UnixSocketWriteSome(UnixSocketData*,bool nonblock,const char* bytes,uint64_t length) {
-    ++transportCalls;transportNonblock=nonblock;
-    assert(contains(allocations,reinterpret_cast<uint64_t>(bytes),length));
+// The transport copies from the user segments itself; it sees the snapshot.
+static int64_t UnixSocketWriteVector(UnixSocketData*,bool nonblock,const UnixIoSegment* vectors,uint64_t count,uint64_t length) {
+    ++transportCalls;transportNonblock=nonblock;transportLength=length;
+    assert(contains(allocations,reinterpret_cast<uint64_t>(vectors),count*sizeof(UnixIoSegment)));
+    transportVectors.assign(vectors,vectors+count);
     if(transportError)return transportError;
-    if(transportLimit && length>transportLimit)length=transportLimit;
-    delivered.assign(bytes,bytes+length);return length;
+    return length;
 }
 #include "../../kernel/src/unix_stream_vector.inc"
 
 static void reset() {
-    assert(allocations.empty());readable.clear();delivered.clear();copiedBytes=copyCalls=allocationCalls=failAllocation=0;
-    transportCalls=0;transportNonblock=false;transportError=0;transportLimit=0;mutateAfterSnapshot=nullptr;
+    assert(allocations.empty());readable.clear();transportVectors.clear();copiedBytes=copyCalls=allocationCalls=failAllocation=0;
+    transportCalls=0;transportNonblock=false;transportError=0;transportLength=0;mutateAfterSnapshot=nullptr;
 }
 static void allow(void* p,uint64_t bytes) { readable[reinterpret_cast<uint64_t>(p)]=bytes; }
 static int64_t run(FdEntry& fd,std::vector<iovec>& vectors) {
@@ -60,32 +61,29 @@ static int64_t run(FdEntry& fd,std::vector<iovec>& vectors) {
 }
 int main() {
     UnixSocketData socket;FdEntry fd{&socket,0x800};std::vector<char> a(16,'H'),b(65536,'B');
-    reset();allow(a.data(),a.size());allow(b.data(),b.size());
-    std::vector<iovec> v{{reinterpret_cast<uint64_t>(a.data()),a.size()},{reinterpret_cast<uint64_t>(b.data()),8*1024*1024}};
-    assert(run(fd,v)==65535 && transportCalls==1 && transportNonblock);
-    assert(delivered.size()==65535 && std::all_of(delivered.begin(),delivered.begin()+16,[](char c){return c=='H';}));
-    assert(std::all_of(delivered.begin()+16,delivered.end(),[](char c){return c=='B';}));
-    assert(copiedBytes==sizeof(iovec)*2+65535); // Unreadable remaining tail was never touched.
-    reset();allow(a.data(),a.size());allow(b.data(),b.size());transportLimit=17;
-    assert(run(fd,v)==17 && delivered.size()==17 && delivered[16]=='B' && transportCalls==1);
-    reset();allow(b.data(),b.size());v={{reinterpret_cast<uint64_t>(b.data()),0x100000000ULL}};
-    assert(run(fd,v)==65535); // Large stream lengths do not imply large staging allocations.
-    reset();allow(a.data(),a.size());v={{reinterpret_cast<uint64_t>(a.data()),a.size()}};mutateAfterSnapshot=v.data();
-    assert(run(fd,v)==16 && delivered==a); // User mutation cannot change the snapshotted vector.
-    reset();v={{1,16}};assert(run(fd,v)==-EFAULT && !transportCalls);
-    reset();allow(a.data(),a.size());v={{reinterpret_cast<uint64_t>(a.data()),16},{1,16}};
-    assert(run(fd,v)==-EFAULT && !transportCalls); // Failed staging never publishes partial kernel garbage.
+    // A header + 33 MB body (X11 PutImage) is one transport call over both
+    // segments; the payload is not staged (only the vector is copied).
+    reset();
+    std::vector<iovec> v{{reinterpret_cast<uint64_t>(a.data()),a.size()},{reinterpret_cast<uint64_t>(b.data()),33177600}};
+    assert(run(fd,v)==16+33177600 && transportCalls==1 && transportNonblock && transportLength==16+33177600);
+    assert(transportVectors.size()==2 && transportVectors[1].length==33177600);
+    assert(copiedBytes==sizeof(iovec)*2 && allocationCalls==1);
+    // Totals beyond Linux MAX_RW_COUNT are truncated, never staged.
+    reset();v={{reinterpret_cast<uint64_t>(b.data()),0x100000000ULL}};
+    assert(run(fd,v)==0x7ffff000 && transportLength==0x7ffff000);
+    // User mutation after the snapshot cannot change the vector the transport sees.
+    reset();v={{reinterpret_cast<uint64_t>(a.data()),a.size()}};mutateAfterSnapshot=v.data();
+    assert(run(fd,v)==16 && transportVectors[0].base==reinterpret_cast<uint64_t>(a.data()) && transportVectors[0].length==16);
+    // Empty vectors never reach the transport.
     reset();v={{1,0},{2,0}};assert(run(fd,v)==0 && !transportCalls && allocationCalls==1);
     reset();assert(UnixStreamWriteVector(&fd,1,0)==0 && !allocationCalls);
     assert(UnixStreamWriteVector(&fd,1,1025)==-EINVAL && !allocationCalls);
     assert(UnixStreamWriteVector(&fd,1,1)==-EFAULT && allocations.empty());
     reset();v={{1,0x7fffffffffffffffULL},{1,1}};assert(run(fd,v)==-EINVAL && !transportCalls);
-    for(uint64_t fail:{1,2}) {
-        reset();allow(a.data(),a.size());v={{reinterpret_cast<uint64_t>(a.data()),a.size()}};failAllocation=fail;
-        assert(run(fd,v)==-ENOMEM && !transportCalls);
-    }
-    reset();allow(a.data(),a.size());v={{reinterpret_cast<uint64_t>(a.data()),a.size()}};transportError=-EAGAIN;
+    reset();v={{reinterpret_cast<uint64_t>(a.data()),a.size()}};failAllocation=1;
+    assert(run(fd,v)==-ENOMEM && !transportCalls);
+    reset();v={{reinterpret_cast<uint64_t>(a.data()),a.size()}};transportError=-EAGAIN;
     assert(run(fd,v)==-EAGAIN && transportCalls==1 && transportNonblock);
-    reset();fd.statusFlags=0;allow(a.data(),a.size());v={{reinterpret_cast<uint64_t>(a.data()),a.size()}};
+    reset();fd.statusFlags=0;v={{reinterpret_cast<uint64_t>(a.data()),a.size()}};
     assert(run(fd,v)==16 && !transportNonblock);
 }

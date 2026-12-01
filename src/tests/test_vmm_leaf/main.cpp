@@ -8,11 +8,14 @@
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
+#include <shared_mutex>
 #include <thread>
 #include <memory>
 #include <unordered_map>
 #include <vector>
 #include <sys/mman.h>
+#include <unistd.h>
+#include "nv_bar1_fault.h"
 #include "memory/mapping_transaction.h"
 #include "memory/user_mapping.h"
 #include "memory/mapping_access_timing.h"
@@ -29,6 +32,7 @@
 #include "robust_futex.h"
 #include "vfs.h"
 #include "panic.h"
+#include <sys/wait.h>
 
 #define CHECK(c) do { if (!(c)) { std::fprintf(stderr,"FAIL line %d: %s\n",__LINE__,#c); std::abort(); } } while (0)
 using namespace brook;
@@ -56,6 +60,12 @@ std::mutex& hostMutex(KMutex* mutex) {
     CHECK(mutexRegistry.count(mutex));return *mutexRegistry.at(mutex);
 }
 
+std::unordered_map<KRwLock*,std::unique_ptr<std::shared_mutex>> rwRegistry;
+std::shared_mutex& hostMutex(KRwLock* mutex) {
+    std::lock_guard<std::mutex> guard(mutexRegistryGuard);
+    CHECK(rwRegistry.count(mutex));return *rwRegistry.at(mutex);
+}
+
 size_t indexOf(PhysicalAddress p) {
     auto base=reinterpret_cast<uint64_t>(frames);
     CHECK(p.raw()>=base && p.raw()<base+sizeof(frames));
@@ -81,7 +91,7 @@ struct Gate {
 };
 // Test-only pause before the CoW slow path acquires a file gate. The reader
 // thread opts in; mutation performed by the main thread is never intercepted.
-KMutex* pageAccessPauseMutex=nullptr;
+const void* pageAccessPauseMutex=nullptr;
 Gate* pageAccessPause=nullptr;
 thread_local bool pageAccessPauseOnce=false;
 thread_local unsigned pageAccessPauseSkip=0;
@@ -123,8 +133,10 @@ Process* expectedDestroy = nullptr;
 ProcessCleanupCompletion* expectedCompletion = nullptr;
 AddressSpaceState* lateRetirement = nullptr;
 unsigned cleanupWakeups = 0;
+const char* expectedPanic = nullptr;
 }
 extern "C" void KernelPanic(const char* format,...) {
+    if (expectedPanic) _exit(std::strcmp(format, expectedPanic) ? 4 : 91);
     va_list args;va_start(args,format);std::vfprintf(stderr,format,args);va_end(args);std::abort();
 }
 namespace brook {
@@ -150,6 +162,22 @@ void KMutexLock(KMutex* mutex) {
     hostMutex(mutex).lock();
 }
 void KMutexUnlock(KMutex* mutex) { hostMutex(mutex).unlock(); }
+void KRwLockInit(KRwLock* lock) {
+    *lock={};
+    std::lock_guard<std::mutex> guard(mutexRegistryGuard);
+    rwRegistry[lock]=std::make_unique<std::shared_mutex>();
+}
+void KRwLockReadLock(KRwLock* lock) { hostMutex(lock).lock_shared(); }
+bool KRwLockTryReadLock(KRwLock* lock) { return hostMutex(lock).try_lock_shared(); }
+void KRwLockReadUnlock(KRwLock* lock) { hostMutex(lock).unlock_shared(); }
+void KRwLockWriteLock(KRwLock* lock) {
+    if(pageAccessPauseOnce && lock==pageAccessPauseMutex) {
+        if(pageAccessPauseSkip)--pageAccessPauseSkip;
+        else {pageAccessPauseOnce=false;pageAccessPause->park();}
+    }
+    hostMutex(lock).lock();
+}
+void KRwLockWriteUnlock(KRwLock* lock) { hostMutex(lock).unlock(); }
 bool KvmClockReadStableNs(uint64_t* result) {
     *result=std::chrono::duration_cast<std::chrono::nanoseconds>(
         std::chrono::steady_clock::now().time_since_epoch()).count();return true;
@@ -185,6 +213,11 @@ void CompositorReleaseAddressSpaceBuffers(AddressSpaceState* space) {
 void TlbShootdownFull(uint64_t,uint64_t) {
     if(pendingAcknowledgement)pendingAcknowledgement->park();
     if(auto* windows=copyWindows.load())windows->acknowledge();
+}
+static std::atomic<uint64_t> userShootdownAddress{0};
+void TlbShootdownUser(uint64_t cr3,uint64_t address,uint64_t mask) {
+    userShootdownAddress=address;
+    TlbShootdownFull(cr3,mask);
 }
 void MemFdHandleUnref(void* handle) { ++droppedMemfds;PmmFreePage(static_cast<BorrowedBacking*>(handle)->page); }
 void VfsFileMapUnpin(Vnode*) { ++unpinnedVnodes; }
@@ -1061,6 +1094,185 @@ static void borrowedDeviceCachePolicies() {
     }
     std::puts("DEVICE CACHE PASS WB/UC/WC leaves, fork, hidden restoration, move and borrowed lifetime");
 }
+namespace {
+struct Bar1FaultFixture {
+    static constexpr size_t Slots = 2;
+    nvbar1::FaultAperture<Slots> aperture;
+    nvbar1::FaultCounters stats{};
+    AddressSpaceState* space;
+    uint64_t bar, boVram = 0x180000000;
+    unsigned drains = 0;
+    uint64_t expectDetached = 0;
+
+    bool Revoke(size_t slot) {
+        return nvbar1::RevokeBarSlot(aperture, stats, slot, bar, [&](uint64_t address) {
+            CHECK(address == bar);
+            if (expectDetached) {
+                CHECK(!VmmReadLeaf(space->pageTable, VirtualAddress(expectDetached)));
+                expectDetached = 0;
+            }
+            ++drains;
+            return true;
+        });
+    }
+    static MappingFaultResult Fault(Process* actor, AddressSpaceState* space,
+                                    const MappingFaultSnapshot& snapshot, uint64_t page, uint32_t access) {
+        auto& f = *static_cast<Bar1FaultFixture*>(snapshot.range.backing->object);
+        return nvbar1::VisibleBarFault(f.aperture, f.stats, actor, space, snapshot, page, access,
+            f.bar, f.boVram, 3 * nvbar1::kSlotBytes,
+            [&](size_t slot, uint64_t bar) { CHECK(bar == f.bar); return f.Revoke(slot); },
+            [&](uint64_t barOffset, uint64_t vram) {
+                CHECK(!f.expectDetached);
+                CHECK(barOffset == nvbar1::SlotBarOffset(0) || barOffset == nvbar1::SlotBarOffset(1));
+                CHECK(vram >= f.boVram && vram < f.boVram + 3 * nvbar1::kSlotBytes);
+                return true;
+            });
+    }
+};
+}
+
+static void bar1DeviceFaults() {
+    const auto root = table();
+    VmmHostSetKernelRoot(root);
+    auto* space = AddressSpaceCreate(34);
+    CHECK(space);
+    AddressSpacePublish(space);
+    Process actor{};
+    actor.addressSpace = space;
+    PhysicalAddress busPages[Bar1FaultFixture::Slots * nvbar1::kSlotBytes / pageSize];
+    for (size_t i = 0; i < sizeof(busPages) / sizeof(busPages[0]); ++i) {
+        busPages[i] = PmmAllocPage();
+        CHECK(busPages[i] && busPages[i].raw() == busPages[0].raw() + i * pageSize);
+    }
+    Bar1FaultFixture fixture{{}, {}, space, busPages[0].raw() - nvbar1::kPoolBegin};
+    CHECK(fixture.aperture.slots.Initialize(Bar1FaultFixture::Slots));
+    KMutexInit(&fixture.aperture.lock);
+    auto* backing = MappingBackingCreate(&fixture, [](void*) {});
+    CHECK(backing);
+    backing->deviceFault = Bar1FaultFixture::Fault;
+
+    const uint64_t base = va.raw(), nextPage = base + pageSize;
+    const uint64_t secondSlot = base + 2 * pageSize, thirdSlot = base + 3 * pageSize;
+    const uint64_t changed = base + 4 * pageSize;
+    auto add = [&](uint64_t page, uint64_t offset) {
+        UserMappingRequest request{};
+        request.range = rangeRecord(0, pageSize, backing, 3, 3);
+        request.range.kind = MappingKind::Device;
+        request.range.sharing = MappingSharing::Shared;
+        request.range.leafOwnership = MappingLeafOwnership::Borrowed;
+        request.range.offset = offset;
+        request.hint = page;
+        request.length = pageSize;
+        request.fixed = true;
+        CHECK(UserMappingCreate(&actor, space, request) == static_cast<int64_t>(page));
+    };
+    add(base, 0);
+    add(nextPage, pageSize);
+    add(secondSlot, nvbar1::kSlotBytes);
+    add(thirdSlot, 2 * nvbar1::kSlotBytes);
+    add(changed, 2 * nvbar1::kSlotBytes + pageSize);
+
+    auto snapshot = [&](uint64_t page) {
+        MappingFaultSnapshot result{};
+        MappingTransaction txn(&actor, space);
+        CHECK(txn.LockFaultRange(page, true) && txn.CaptureRange(page, 2, result));
+        return result;
+    };
+    auto fault = [&](uint64_t page) {
+        const auto range = snapshot(page);
+        return backing->deviceFault(&actor, space, range, page, 2);
+    };
+    auto checkLeaf = [&](uint64_t page, size_t frame) {
+        const VirtualAddress virtualAddress(page);
+        const uint64_t found = VmmReadLeaf(space->pageTable, virtualAddress);
+        CHECK((found & VMM_LEAF_CACHE_MASK) == VMM_LEAF_PAT);
+        CHECK((found & (VMM_PRESENT | VMM_USER | VMM_WRITABLE | VMM_NO_EXEC)) ==
+              (VMM_PRESENT | VMM_USER | VMM_WRITABLE | VMM_NO_EXEC));
+        CHECK(VmmLeafPhysical(found) == busPages[frame] && VmmGetPageTag(space->pageTable, virtualAddress) == MemTag::Device);
+        CHECK(PmmGetRefCount(busPages[frame]) == 1);
+    };
+
+    // run the exact old sequence in a child. The panic hook checks the reason
+    // and exits without unwinding through a deliberately locked transaction.
+    const auto snapshotForOldOrder = snapshot(base);
+    const pid_t child = fork();
+    CHECK(child >= 0);
+    if (!child) {
+        expectedPanic = "mapping: staging a page under lock";
+        MappingTransaction txn(&actor, space);
+        if (!txn.Prepare(0, 1) || !txn.LockFaultRange(base, true) ||
+            !txn.ValidateRange(snapshotForOldOrder, base, 2)) _exit(2);
+        txn.StagePage(0, busPages[0], false);
+        _exit(3);
+    }
+    int status = 0;
+    CHECK(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 91);
+
+    CHECK(fault(base) == MappingFaultResult::Resolved);
+    checkLeaf(base, 0);
+    CHECK(fixture.stats.retargets == 1 && fixture.aperture.aliasCount[0] == 1);
+    CHECK(fault(nextPage) == MappingFaultResult::Resolved);
+    checkLeaf(nextPage, 1);
+    CHECK(fault(base) == MappingFaultResult::Resolved); // already mapped
+    CHECK(fixture.stats.retargets == 1 && fixture.stats.hits == 2 && fixture.aperture.aliasCount[0] == 2);
+    CHECK(fault(secondSlot) == MappingFaultResult::Resolved);
+    checkLeaf(secondSlot, nvbar1::kSlotBytes / pageSize);
+
+    // Both live slots have active forward user copies. Reuse must be refused.
+    UserAccessLease pin{};
+    space->userAccess.Add(pin);
+    CHECK(pin.ranges.Add(base, 3 * pageSize));
+    const auto beforeBusy = heapAllocations.load();
+    CHECK(fault(thirdSlot) == MappingFaultResult::IoError);
+    CHECK(!VmmReadLeaf(space->pageTable, VirtualAddress(thirdSlot)));
+    CHECK(fixture.stats.busy == 2 && fixture.stats.retargets == 2 && !fixture.drains);
+    CHECK(heapAllocations == beforeBusy);
+    CHECK(space->userAccess.Remove(pin));
+
+    fixture.expectDetached = base;
+    CHECK(fault(thirdSlot) == MappingFaultResult::Resolved);
+    CHECK(!fixture.expectDetached && fixture.drains == 1 && fixture.stats.revocations == 1);
+    CHECK(!VmmReadLeaf(space->pageTable, VirtualAddress(base)));
+    CHECK(!VmmReadLeaf(space->pageTable, VirtualAddress(nextPage)));
+    checkLeaf(thirdSlot, 0);
+    checkLeaf(secondSlot, nvbar1::kSlotBytes / pageSize);
+
+    const auto stale = snapshot(changed);
+    CHECK(UserMappingProtect(&actor, space, changed, pageSize, 1) == 0);
+    const auto beforeStale = heapAllocations.load();
+    CHECK(backing->deviceFault(&actor, space, stale, changed, 2) == MappingFaultResult::Resolved);
+    CHECK(heapAllocations == beforeStale && !VmmReadLeaf(space->pageTable, VirtualAddress(changed)));
+    CHECK(PmmGetRefCount(busPages[1]) == 1 && !maps(busPages[1]) && fixture.aperture.aliasCount[0] == 1);
+
+    const auto oom = snapshot(base);
+    const auto beforeOOM = heapAllocations.load();
+    failHeapAfter = 0;
+    CHECK(backing->deviceFault(&actor, space, oom, base, 2) == MappingFaultResult::OutOfMemory);
+    CHECK(heapAllocations == beforeOOM && fixture.stats.retargets == 3 && fixture.drains == 1);
+    CHECK(!VmmReadLeaf(space->pageTable, VirtualAddress(base)));
+
+    KMutexLock(&fixture.aperture.lock);
+    for (size_t slot = 0; slot < Bar1FaultFixture::Slots; ++slot) {
+        CHECK(fixture.Revoke(slot));
+        auto* retained = static_cast<const MappingBacking*>(fixture.aperture.slots.Get(slot).backing);
+        fixture.aperture.slots.Vacate(slot);
+        MappingBackingUnref(const_cast<MappingBacking*>(retained));
+    }
+    KMutexUnlock(&fixture.aperture.lock);
+    MappingBackingUnref(backing);
+    AddressSpaceUnref(space);
+    CHECK(ProcessCleanupStep());
+    for (auto page : busPages) {
+        CHECK(PmmGetRefCount(page) == 1 && !maps(page));
+        PmmFreePage(page);
+    }
+    PmmFreePage(root.pml4);
+    VmmHostSetKernelRoot({});
+    empty();
+    CHECK(heapAllocations == 0);
+    std::puts("BAR1 FAULT PASS old-order panic/WC publication/hit/eviction/busy/stale/OOM");
+}
+
 static void failedCloneAcknowledgement() {
     auto root=table();VmmHostSetKernelRoot(root);
     auto* source=AddressSpaceCreate(36);auto* child=AddressSpaceCreate(37);CHECK(source&&child);
@@ -1334,6 +1546,19 @@ static void liveMappingClone() {
     CHECK(UserMappingReadArguments(source,0,argumentBytes,sizeof(argumentBytes))==0);
     CHECK(UserMappingProtect(&actor,source,va.raw()+pageSize,pageSize,1)==0);
     CHECK(UserMappingReadArguments(source,0,argumentBytes,sizeof(argumentBytes))==7);
+    CHECK(!std::memcmp(argumentBytes,"A\0B\0C\0\0",7));
+    // The procfs read reports retry without waiting for the target AS writer.
+    Gate heldWriter;
+    std::thread writer([&] {
+        KRwLockWriteLock(&source->mutation);
+        heldWriter.park();
+        KRwLockWriteUnlock(&source->mutation);
+    });
+    heldWriter.wait(1);
+    CHECK(UserMappingTryReadArguments(source,0,argumentBytes,sizeof(argumentBytes))==-11);
+    heldWriter.release();
+    writer.join();
+    CHECK(UserMappingTryReadArguments(source,0,argumentBytes,sizeof(argumentBytes))==7);
     CHECK(!std::memcmp(argumentBytes,"A\0B\0C\0\0",7));
     CHECK(UserMappingReadArguments(source,2,argumentBytes,3)==3);
     CHECK(!std::memcmp(argumentBytes,"B\0C",3));
@@ -1645,6 +1870,36 @@ static void addressFileGateScope() {
     const bool noHeapAttempt=failHeapAfter==0;failHeapAfter=-1;
     CHECK(completedWhileHeld && noHeapAttempt && space->generation==generation);
     CHECK(backing->references==targetRefs && other->references==otherRefs);
+    done=false;
+    KMutexLock(&unrelated.gate);
+    std::thread editor([&] {
+        UserMappingRequest request{};
+        request.range=rangeRecord(0,pageSize,backing,1,5);
+        request.length=pageSize;
+        const auto mapped=UserMappingCreate(&actor,space,request);
+        CHECK(mapped>0);
+        CHECK(UserMappingProtect(&actor,space,mapped,pageSize,0)==0);
+        UserMappingRequest anonymous{};
+        anonymous.range=rangeRecord(0,pageSize,nullptr);
+        anonymous.length=pageSize;
+        anonymous.preparedPages=1;
+        anonymous.prepare=prepareMappingPages;
+        const auto anonymousAddress=UserMappingCreate(&actor,space,anonymous);
+        CHECK(anonymousAddress>0);
+        CHECK(UserMappingProtect(&actor,space,anonymousAddress,pageSize,1)==0);
+        CHECK(UserMappingRemove(&actor,space,anonymousAddress,pageSize)==0);
+        failHeapAfter=0;
+        CHECK(UserMappingRemove(&actor,space,mapped,pageSize)==0);
+        CHECK(failHeapAfter==0);
+        failHeapAfter=-1;
+        std::lock_guard<std::mutex> lock(completionMutex);done=true;completion.notify_all();
+    });
+    {
+        std::unique_lock<std::mutex> lock(completionMutex);
+        completedWhileHeld=completion.wait_for(lock,std::chrono::seconds(2),[&]{return done;});
+    }
+    KMutexUnlock(&unrelated.gate);editor.join();
+    CHECK(completedWhileHeld && backing->references==targetRefs && other->references==otherRefs);
     // Pause after retaining the old target and dropping AS mutation, before
     // acquiring its file gate. A concurrent replacement must force retry and
     // acquire/pin the new range instead of returning with the old gate.
@@ -1688,6 +1943,10 @@ static void addressFileGateScope() {
         MappingTransaction operation(&actor,space);MappingFaultSnapshot snapshot{};
         CHECK(operation.LockFaultRange(va.raw()));CHECK(operation.CaptureRange(va.raw(),1,snapshot));
         operation.Unlock();
+        CHECK(UserMappingRemove(&actor,space,va.raw()+2*pageSize,pageSize)==0);
+        CHECK(operation.LockFaultRange(va.raw()));
+        CHECK(operation.ValidateRange(snapshot,va.raw(),1));
+        operation.Unlock();
         KMutexLock(&unrelated.gate);++unrelated.generation;KMutexUnlock(&unrelated.gate);
         CHECK(operation.LockFaultRange(va.raw()));CHECK(!operation.ValidateRange(snapshot,va.raw(),1));
     }
@@ -1702,6 +1961,51 @@ static void addressFileGateScope() {
     FileObjectDispose(&target);FileObjectDispose(&unrelated);
     VmmDestroyUserPageTable(root);VmmHostSetKernelRoot({});empty();CHECK(heapAllocations==0);
     std::puts("ADDRESS FILE GATE PASS target/anonymous/hole/no-allocation/unrelated-held/replacement-retry/pins");
+}
+static void sharedFaultPublicationAndUnmap() {
+    auto root=table();VmmHostSetKernelRoot(root);
+    auto* space=AddressSpaceCreate(49);CHECK(space);
+    Process actor{},peer{};actor.addressSpace=peer.addressSpace=space;
+    unsigned released=0;
+    auto* backing=MappingBackingCreate(&released,rangeBackingReleased);CHECK(backing);
+    {
+        MappingTransaction operation(&actor,space,backing);
+        CHECK(operation.PrepareRanges(1)&&operation.Lock());
+        CHECK(operation.InsertRange(rangeRecord(va.raw(),va.raw()+3*pageSize,backing)));
+    }
+    MappingBackingUnref(backing);
+    userShootdownAddress=~uint64_t{0};
+    {
+        MappingTransaction first(&actor,space);
+        CHECK(first.Prepare(0,1)&&first.PrepareZeroed(MemTag::User,49));
+        CHECK(first.LockFaultRange(va.raw(),true));
+        Gate secondPublished;
+        std::thread reader([&] {
+            MappingTransaction second(&peer,space);
+            CHECK(second.Prepare(0,1)&&second.PrepareZeroed(MemTag::User,49));
+            CHECK(second.LockFaultRange(va.raw()+pageSize,true));
+            MappingFaultSnapshot snapshot{};
+            CHECK(second.CaptureRange(va.raw()+pageSize,1,snapshot));
+            CHECK(second.PublishFault(snapshot,0,va+pageSize,1,true)==MappingFaultCommit::Mapped);
+            secondPublished.park();
+        });
+        secondPublished.wait(1);
+        std::thread writer([&] { CHECK(!hostMutex(&space->mutation).try_lock()); });
+        writer.join();
+        MappingFaultSnapshot snapshot{};
+        CHECK(first.CaptureRange(va.raw(),1,snapshot));
+        CHECK(first.PublishFault(snapshot,0,va,1,true)==MappingFaultCommit::Mapped);
+        secondPublished.release();reader.join();
+    }
+    CHECK(UserMappingRemove(&actor,space,va.raw()+2*pageSize,pageSize)==0);
+    CHECK(userShootdownAddress==~uint64_t{0});
+    CHECK(UserMappingRemove(&actor,space,va.raw(),pageSize)==0);
+    CHECK(userShootdownAddress==va.raw());
+    CHECK(UserMappingRemove(&actor,space,va.raw()+pageSize,pageSize)==0);
+    CHECK(userShootdownAddress==va.raw()+pageSize && released==1);
+    AddressSpaceUnref(space);CHECK(ProcessCleanupStep());
+    VmmDestroyUserPageTable(root);VmmHostSetKernelRoot({});empty();CHECK(heapAllocations==0);
+    std::puts("SHARED FAULT AND UNMAP PASS concurrent publication/writer exclusion/no-leaf/single-leaf");
 }
 static void targetFileInvalidation() {
     auto root=table();VmmHostSetKernelRoot(root);AddressSpaceKernelInit();
@@ -2141,7 +2445,7 @@ static void pageAccessWithoutUnrelatedGate() {
     // Force a genuine private CoW candidate, then change its permissions in
     // the gap before target-scope acquisition. The slow path must recheck and
     // deny the write, without allocating/copying a replacement physical page.
-    KMutexLock(&space->mutation);cow(space->pageTable);KMutexUnlock(&space->mutation);
+    KRwLockWriteLock(&space->mutation);cow(space->pageTable);KRwLockWriteUnlock(&space->mutation);
     PmmRefPage(physical); // external pin forces copy if stale CoW were attempted
     Gate beforeFullGate;pageAccessPauseMutex=&space->mutation;pageAccessPause=&beforeFullGate;
     UserPageAccess result=UserPageAccess::Ready;
@@ -2201,7 +2505,7 @@ static void pageAccessFastPath() {
         CHECK(VmmReadLeaf(space->pageTable,VirtualAddress(base+pageSize))&VMM_WRITABLE);
     }
     // Hold the mutation lock as a long munmap/fault would.
-    KMutexLock(&space->mutation);
+    KRwLockWriteLock(&space->mutation);
     std::atomic<unsigned> fastDone{0};std::atomic<bool> slowDone{false};
     UserPageAccess fast[3]{},slow[4]{};
     std::thread fastReader([&]{
@@ -2225,13 +2529,13 @@ static void pageAccessFastPath() {
     const bool fastWhileHeld=fastDone.load();
     std::this_thread::sleep_for(std::chrono::milliseconds(50));
     const bool slowWhileHeld=slowDone.load();
-    KMutexUnlock(&space->mutation);fastReader.join();slowReader.join();
+    KRwLockWriteUnlock(&space->mutation);fastReader.join();slowReader.join();
     CHECK(fastWhileHeld&&!slowWhileHeld);
     CHECK(fast[0]==UserPageAccess::Ready&&fast[1]==UserPageAccess::Ready&&fast[2]==UserPageAccess::Ready);
     CHECK(slow[0]==UserPageAccess::Denied&&slow[1]==UserPageAccess::Denied); // unmapped, read-only write
     CHECK(slow[2]==UserPageAccess::Denied&&slow[3]==UserPageAccess::Denied);
     // CoW write cannot use the fast path: it waits, then resolves under lock.
-    KMutexLock(&space->mutation);
+    KRwLockWriteLock(&space->mutation);
     std::atomic<bool> cowDone{false};UserPageAccess cowResult=UserPageAccess::Denied;
     std::thread cowWriter([&]{
         Process writer{};writer.addressSpace=space;
@@ -2239,7 +2543,7 @@ static void pageAccessFastPath() {
     });
     std::this_thread::sleep_for(std::chrono::milliseconds(50));
     const bool cowWhileHeld=cowDone.load();
-    KMutexUnlock(&space->mutation);cowWriter.join();
+    KRwLockWriteUnlock(&space->mutation);cowWriter.join();
     CHECK(!cowWhileHeld&&cowResult==UserPageAccess::Ready);
     CHECK(VmmReadLeaf(space->pageTable,VirtualAddress(base+5*pageSize))&VMM_WRITABLE);
     AddressSpaceUnref(child);CHECK(ProcessCleanupStep());
@@ -2536,9 +2840,10 @@ int sharedFileWrite(Vnode* vnode,const void* input,uint64_t length,uint64_t* off
 int sharedFileSync(Vnode* vnode) {
     auto* b=static_cast<SharedFileBackend*>(vnode->priv);++b->syncs;
     // Backend I/O must run after both AS and file gates have been released.
-    for(auto* mutex:{&b->file.gate,&b->actor->addressSpace->mutation}) {
-        CHECK(hostMutex(mutex).try_lock());hostMutex(mutex).unlock();
-    }
+    auto& inodeLock=hostMutex(&b->file.gate);
+    auto& spaceLock=hostMutex(&b->actor->addressSpace->mutation);
+    CHECK(inodeLock.try_lock());inodeLock.unlock();
+    CHECK(spaceLock.try_lock());spaceLock.unlock();
     if(b->unmapOnSync) {
         b->unmapOnSync=false;
         CHECK(UserMappingRemove(b->actor,b->actor->addressSpace,va.raw(),4*pageSize)==0);
@@ -3052,9 +3357,13 @@ static void kernelAliasInspection() {
     constexpr uint64_t target=0x12345000;
     root[0]=(aliasTestBase+pageSize)|3;pdpt[0]=(aliasTestBase+2*pageSize)|3;
     pd[(target>>21)&511]=(aliasTestBase+3*pageSize)|3;pt[(target>>12)&511]=target|3;
-    VmmHostSetKernelRoot(PageTable(PhysicalAddress(aliasTestBase)));KernelAliasMapping identity{},direct{};
+    const auto rootTable=PageTable(PhysicalAddress(aliasTestBase));
+    VmmHostSetKernelRoot(rootTable,4ull<<30);KernelAliasMapping identity{},direct{};
     CHECK(VmmInspectKernelAliases(target,identity,direct) && identity.present && direct.present &&
           identity.physical==target && direct.physical==target && identity.pageShift==12 && identity.patIndex==0);
+    VmmHostSetKernelRoot(rootTable,aliasTestBase+pageSize);
+    CHECK(!VmmInspectKernelAliases(target,identity,direct)); // PDPT frame at the exclusive bound
+    VmmHostSetKernelRoot(rootTable,4ull<<30);
     aliasTestDeny=true;CHECK(!VmmInspectKernelAliases(target,identity,direct) && !identity.present && !direct.present);
     aliasTestDeny=false;VmmHostSetKernelRoot({});aliasTestBase=0;CHECK(!munmap(region,4*pageSize));
 }
@@ -3178,12 +3487,13 @@ static void pageableOwnerRoundTrip() {
 
 int main(int argc,char** argv) {
     if(argc==2 && !std::strcmp(argv[1],"--benchmark-mapping-lookup")) { rangeLookupBenchmark();return 0; }
+    if (argc == 2 && !std::strcmp(argv[1], "--bar1-fault")) { bar1DeviceFaults(); return 0; }
     kernelAliasInspection();robustExitQueue();low32Mappings();pageableTableSkeleton();
     accessedLeafAging();competingInstallAndDetach();rejectUnrepresentableOwner();ownedRangeRetirement();ownedSingleRetirement();detachReinstall();largeLeafAndBorrowedFrame();occupiedAncestors();failureAndInPlace();
     cowRetirement(false);for(unsigned i=0;i<32;++i)cowRetirement(true);
     addressSpaceLifetime();consumingWaitCleanup();mappingTransactions();rangeTableEdits();rangeLookupCache();rangeSnapshotRetirement();rangeLeafOwnership();
     liveMappingClone();forkAdvice();secretMappingLifecycle();sharedMappingClone();borrowedDeviceCachePolicies();failedCloneAcknowledgement();sparseLiveRemap();preparedThreadStack();graphicsBufferMappings();
-    fileMappingRegistrations();fileMappingGateOom();addressFileGateScope();targetFileInvalidation();targetPrivateRestore();privateRestoreObservedEof();
+    fileMappingRegistrations();fileMappingGateOom();addressFileGateScope();sharedFaultPublicationAndUnmap();targetFileInvalidation();targetPrivateRestore();privateRestoreObservedEof();
     targetQuarantineRecovery();pageAccessWithoutUnrelatedGate();pageAccessFastPath();
     anonymousIntervalIsolation();anonymousDiscard();memoryCensus();sharedFilePublicationAndSync();exactAddressNoReplace();
     const auto cleanup=ProcessGetCleanupStatus();

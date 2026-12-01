@@ -103,9 +103,9 @@ int FileObjectReadTagged(FileObject* object,Vnode* vn,void* out,uint64_t bytes,u
 int FileObjectWrite(FileObject*,Vnode* vn,const void* in,uint64_t bytes,uint64_t* offset){return vn->ops->write(vn,in,bytes,offset);}
 int FileObjectTruncateUnmapped(FileObject*,Vnode*,uint64_t){assert(false);return -95;}
 int FileObjectGrowMapped(FileObject*,Vnode*,uint64_t){assert(false);return -95;}
-int FileObjectWriteback(FileObject* object,Vnode*,uint64_t,uint64_t){for(auto* page:object->pages)assert(!page);return 0;}
-int FileObjectWritebackAll(bool (*)(const Vnode*)){return 0;}
-void FileObjectDispose(FileObject* object){assert(!object->mappings && !object->mappingRegistrations);for(auto* p:object->pages)assert(!p);}
+int FileObjectWriteback(FileObject* object,Vnode*,uint64_t,uint64_t){assert(!object->residentPages);return 0;}
+int FileObjectWritebackAll(bool (*)(const Vnode*,const void*),const void*){return 0;}
+void FileObjectDispose(FileObject* object){assert(!object->mappings && !object->mappingRegistrations);assert(!object->residentPages);}
 Process* ProcessCurrent(){return &process;}
 int ProcessFsMask(Process*){return legacyTestMask;}
 CredentialIds ProcessReadIds(Process* p,bool group){return group?CredentialIds{p->gid,p->egid,p->sgid}:CredentialIds{p->uid,p->euid,p->suid};}
@@ -137,7 +137,7 @@ VirtualAddress VmmAllocPages(uint64_t count,uint64_t,MemTag,uint16_t){
 }
 void VmmFreePages(VirtualAddress address,uint64_t){void* p=reinterpret_cast<void*>(address.raw());{std::lock_guard<std::mutex> lock(trackingLock);assert(frames.erase(p)==1);}std::free(p);}
 int FatFsFlushDrive(uint8_t drive){return drive>1||failLowerFlush?-5:0;}
-bool FatFsAcquireDrive(uint8_t drive,bool* ro){if(drive>1||driveAcquired[drive])return false;driveAcquired[drive]=true;*ro=drive==1 && mediaReadOnly;return true;}
+bool FatFsAcquireDrive(uint8_t drive,bool* ro,bool* bootUpdate){if(bootUpdate)*bootUpdate=false;if(drive>1||driveAcquired[drive])return false;driveAcquired[drive]=true;*ro=drive==1 && mediaReadOnly;return true;}
 void FatFsReleaseDrive(uint8_t drive){assert(drive<2 && driveAcquired[drive]);driveAcquired[drive]=false;}
 bool FatFsDriveReadOnly(uint8_t drive){return drive==1 && mediaReadOnly;}
 extern "C" int DeviceWrite(Device* device,uint64_t offset,const void* bytes,uint64_t size){return device->ops->write(device,offset,bytes,size);}

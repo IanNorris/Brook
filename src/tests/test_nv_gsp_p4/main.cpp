@@ -19,6 +19,7 @@
 #include <string>
 #include <vector>
 #include "nv_gsp/nv_gsp_rm.h"
+#include "nv_gsp/nv_gsp_completion_irq.h"
 #include "nv_gsp/nak_m4_kernel.h"
 #include "nv_gsp/nv_gsp_bar1.h"
 #include "nv_gsp/nv_gsp_m2.h"
@@ -32,6 +33,110 @@ using brook::NvCeJob; using brook::NvCeRect;
 
 using namespace brook::nvgsp;
 using synth_fw::Bytes;
+
+static void TestGlassPriorityGroup()
+{
+    namespace rm = rm570;
+    constexpr uint32_t client = 0x10000, device = client + grh::kDevice;
+    constexpr uint32_t channel = client + 0x100, group = channel + 6, vas = client + grh::kVaspace;
+    struct Bus {} bus;
+    struct Vram { void wr32(uint64_t, uint32_t value) { assert(value == 0); } } vram;
+    struct Api {
+        struct Call { uint32_t target, op, value, bytes; };
+        std::vector<Call> calls;
+        uint32_t reject = 0, status = 0, rpc_result = 0;
+        QStatus q = QStatus::Ok;
+        bool timeout = false, fail_free = false, header_reject = false;
+        bool Alloc(uint32_t base, uint32_t parent, uint32_t handle, uint32_t cls, void* p, uint32_t size) {
+            assert(base == client);
+            if (cls == rm::KEPLER_CHANNEL_GROUP_A) {
+                const auto* args = static_cast<rm::NV_CHANNEL_GROUP_ALLOCATION_PARAMETERS*>(p);
+                assert(parent == device && handle == group && size == sizeof(*args));
+                assert(args->hVASpace == vas && args->engineType == rm::gr::RM_ENGINE_TYPE_GR0);
+            } else {
+                const auto* args = static_cast<rm::NV_CHANNEL_ALLOC_PARAMS*>(p);
+                assert(cls == rm::TURING_CHANNEL_GPFIFO_A && handle == channel && size == sizeof(*args));
+                assert(args->hVASpace == (parent == group ? 0 : vas) && args->gpFifoOffset == 0x2000);
+                assert(!(args->flags & rm::NVOS04_PRIVILEGED_CHANNEL_TRUE) && !(args->internalFlags & 3u));
+            }
+            calls.push_back({parent, cls, handle, size});
+            return true;
+        }
+        bool Control(uint32_t base, uint32_t target, uint32_t cmd, void* p, uint32_t size) {
+            assert(base == client);
+            uint64_t value = 0;
+            assert(size == 4 || size == 8);
+            std::memcpy(&value, p, size);
+            calls.push_back({target, cmd, uint32_t(value), size});
+            if (cmd != reject) return true;
+            q = timeout ? QStatus::Timeout : header_reject ? QStatus::RpcError : QStatus::Ok;
+            status = (timeout || header_reject) ? 0 : 0x56; // NV_ERR_NOT_SUPPORTED
+            rpc_result = header_reject ? 0x56 : 0;
+            return false;
+        }
+        bool Free(uint32_t base, uint32_t parent, uint32_t object) {
+            assert(base == client);
+            calls.push_back({parent, 0, object, 0});
+            q = QStatus::Ok;
+            return !fail_free;
+        }
+    };
+    ChipOps chip{};
+    auto run = [&](Api& api, GrScope& s, GrPriorityReply* reply) {
+        GrResult result;
+        VramArena arena{0x1000, 0x10000, 0x1000};
+        GrCtx<Bus, Api, Vram> ctx{bus, api, vram, chip, arena, result};
+        s.base = client;
+        s.h_chan = channel;
+        s.h_vas = vas;
+        s.gpfifo_va = 0x2000;
+        return ctx.ChannelInVas(s, {}, 0x1000, reply);
+    };
+    {
+        Api api; GrScope s;
+        assert(run(api, s, nullptr) && s.nlive == 1 && api.calls.size() == 1);
+        assert(api.calls[0].target == device && s.h_priority_group == 0);
+        assert(s.userspace && !s.Admin());
+        assert(GrAllowsContextBuffer(s, rm::gr::BUF_PRIV_ACCESS_MAP));
+        assert(!GrAllowsContextBuffer(s, rm::gr::BUF_UNRESTRICTED_PRIV_ACCESS_MAP));
+        assert(GrAllowsContextBuffer(GrScope{}, rm::gr::BUF_UNRESTRICTED_PRIV_ACCESS_MAP));
+    }
+    {
+        Api api; GrScope s; GrPriorityReply reply;
+        assert(run(api, s, &reply) && s.nlive == 2 && s.h_priority_group == group && !reply.stage);
+        assert(s.parent[0] == device && s.parent[1] == group && api.calls.size() == 5);
+        const auto& bind = api.calls[2];
+        assert(bind.target == channel && bind.op == rm::NVA06F_CTRL_CMD_BIND && bind.value == rm::gr::RM_ENGINE_TYPE_GR0);
+        const auto& high = api.calls[3];
+        assert(high.target == group && high.op == rm::NVA06C_CTRL_CMD_SET_INTERLEAVE_LEVEL && high.value == 2 && high.bytes == 4);
+        const auto& slice = api.calls[4];
+        assert(slice.target == group && slice.op == rm::NVA06C_CTRL_CMD_SET_TIMESLICE &&
+               slice.value == kGlassTimesliceUs && slice.bytes == 8);
+    }
+    for (bool header : {false, true}) {
+        Api api; GrScope s; GrPriorityReply reply;
+        api.reject = rm::NVA06C_CTRL_CMD_SET_TIMESLICE;
+        api.header_reject = header;
+        assert(run(api, s, &reply) && reply.Rejected() && s.nlive == 1 && !s.h_priority_group);
+        assert(std::strcmp(reply.stage, "set timeslice") == 0 && api.calls.size() == 8);
+        assert(!api.calls[5].op && api.calls[5].target == group && api.calls[5].value == channel);
+        assert(!api.calls[6].op && api.calls[6].target == device && api.calls[6].value == group);
+        assert(api.calls[7].target == device && api.calls[7].op == rm::TURING_CHANNEL_GPFIFO_A);
+    }
+    {
+        Api api; GrScope s; GrPriorityReply reply;
+        api.reject = rm::NVA06C_CTRL_CMD_SET_INTERLEAVE_LEVEL;
+        api.timeout = true;
+        assert(!run(api, s, &reply) && !reply.Rejected() && reply.q == QStatus::Timeout);
+        assert(api.calls.size() == 4 && s.nlive == 2); // live caller must close or quarantine
+    }
+    {
+        Api api; GrScope s; GrPriorityReply reply;
+        api.reject = rm::NVA06C_CTRL_CMD_SET_INTERLEAVE_LEVEL;
+        api.fail_free = true;
+        assert(!run(api, s, &reply) && s.priority_cleanup_failed && api.calls.size() == 6);
+    }
+}
 
 static Span S(const Bytes& b) { return Span{b.data(), b.size()}; }
 static bool Load(const std::string& path, Bytes* out) {
@@ -177,12 +282,14 @@ struct Rig {
         return m;
     }
     // CE presenter: a kept channel with the copy object bound (`nv-gsp ce-present on`).
-    M2Result CeOn(CePresent& cp) {
+    M2Result CeOn(CePresent& cp, uint32_t client = m2h::kClient, uint32_t chid = kM2Chid) {
         struct W { Rig* r; bool operator()() { return r->Wait(); } } wait{this};
         GspDoorbell<fake_gpu::FakeGpu, NoSync> bell{gpu, kChipTu104, sync};
         Pramin<fake_gpu::FakeGpu> vram(gpu, kChipTu104);
         cp.in = M2Inputs{};
         cp.in.keep = &cp.k;
+        cp.in.client = client;
+        cp.in.chid = chid;
         cp.in.si = last.si;
         cp.in.vram_lo = 0x108000000ull; cp.in.vram_hi = 0x108800000ull;
         auto sys = [&](M2Sys* s) { DmaRegion d; assert(arena(0x1000, &d)); s->cpu = d.cpu; s->bus = d.bus; s->bytes = d.bytes; };
@@ -227,6 +334,39 @@ struct Rig {
         GrResult g = RunGrGolden(gpu, kChipTu104, vram, api, last.si, 0x110000000ull, 0x120000000ull, sysalloc, st);
         vram.Restore();
         return g;
+    }
+    void GrRestrictedChannel(GrState& st) {
+        GrApiW wait{this};
+        GspDoorbell<fake_gpu::FakeGpu, NoSync> bell{gpu, kChipTu104, sync};
+        static uint8_t scratch[kRmApiBuf];
+        GrApi api(ch.get(), rx.data(), uint32_t(rx.size()), wait, bell, scratch);
+        Pramin<fake_gpu::FakeGpu> vram(gpu, kChipTu104);
+        GrResult result{};
+        GrCtx<fake_gpu::FakeGpu, GrApi, decltype(vram)> ctx{gpu, api, vram, kChipTu104, st.arena, result};
+        GrScope scope{};
+        scope.base = grh::kUser;
+        scope.chid = kGrUserChid;
+        scope.external = true;
+        scope.h_chan = scope.base + grh::kChannel;
+        scope.h_vas = scope.base + grh::kVaspace;
+        scope.gpfifo_va = kGrVaGp;
+        assert(ctx.OpenVas(scope));
+        DmaRegion fifo;
+        assert(arena(0x1000, &fifo));
+        assert(ctx.builder(scope, [&](auto& tables) {
+            return tables.Map(scope.gpfifo_va, fifo.bus, 0x1000, 12, Aperture::SysCoh, 0, true);
+        }));
+        assert(ctx.ChannelInVas(scope, {}, st.mthdbuf_size) && scope.userspace && !scope.Admin());
+        unsigned before = rm.promotes;
+        uint32_t entries = 0;
+        auto missing = st.bufs;
+        for (uint32_t i = 0; i < missing.n; ++i)
+            if (missing.b[i].id == rm570::gr::BUF_PRIV_ACCESS_MAP) missing.b[i].vram = 0;
+        assert(!ctx.Promote(scope, missing, false, &entries) && rm.promotes == before);
+        assert(!ctx.Promote(scope, st.bufs, true, &entries) && rm.promotes == before);
+        assert(ctx.Promote(scope, st.bufs, false, &entries) && entries == 8 && rm.promotes == before + 1);
+        assert(ctx.CloseChecked(scope));
+        vram.Restore();
     }
     GrResult GrClear(GrState& st, GrClearPlan& pl, GrClearResult& cr) {
         GrApiW wait{this};
@@ -296,7 +436,41 @@ static void CheckPayloads(const fake_gpu::FakeRm& rm) {
     assert(rm.registry == reg && reg.size() == 0x75);
 }
 
+static void TestGrCompletionRoute() {
+    using namespace brook::nvgsp;
+    static_assert(TuringVfnLeafStatus(0) == 0xb81000u);
+    static_assert(TuringVfnLeafStatus(255) == 0xb8101cu);
+    static_assert(TuringVfnLeafMask(32) == 1u && TuringVfnLeafMask(255) == 0x80000000u);
+    RmInterruptTable table{};
+    assert(FindGrCompletionRoute(table).error);
+    table.count = 129;
+    assert(FindGrCompletionRoute(table).error);
+    table.count = 2;
+    table.entries[0] = {82, 0, 0, 34, 67}; // OFA1 in RM 570, GR0 in RM 535
+    table.entries[1] = {84, 0, 0, 43, 255};
+    const auto route = FindGrCompletionRoute(table);
+    assert(!route.error && route.vector == 255 && !route.notificationTree);
+    table.subtreeMap[2][0] = table.subtreeMap[2][1] = 3;
+    assert(FindGrCompletionRoute(table).notificationTree);
+    assert(TuringVfnTopMask(255) == 8);
+    assert(CanOwnCompletionTree(255, 0, 0, 0, 0x80000000));
+    assert(!CanOwnCompletionTree(255, 8, 0, 0, 0x80000000));
+    assert(CanOwnCompletionTree(255, 0, 8, 0, 0x80000000));
+    assert(!CanOwnCompletionTree(255, 0, 1, 0, 0x80000000));
+    assert(!CanOwnCompletionTree(255, 0, 0, 1, 0x80000000));
+    assert(!CanOwnCompletionTree(256, 0, 0, 0, 0));
+    table.entries[1].nonstall = ~uint32_t(0);
+    assert(FindGrCompletionRoute(table).error);
+    table.entries[1].nonstall = 34;
+    assert(FindGrCompletionRoute(table).error);
+    table.entries[1].nonstall = 67;
+    table.entries[0].engineIdx = kRm570McGr0;
+    assert(FindGrCompletionRoute(table).error);
+}
+
 int main(int argc, char** argv) {
+    TestGrCompletionRoute();
+    TestGlassPriorityGroup();
     const char* record = nullptr;
     uint32_t record_vga = 0x1;
     for (int i = 1; i < argc; ++i) {
@@ -594,14 +768,27 @@ int main(int argc, char** argv) {
         assert(cp.st.map_pages == 1);                                       // one 2 MiB PTE
         assert(r.CeFree(cp) == 7 && r.rm.objs.empty());
     }
+    // Capture uses a distinct RM client and chid. The fake RM models one
+    // channel at a time, so check independent kept-channel teardown here.
+    {
+        Rig r(I, 0x1); r.last = r.Run(); assert(r.last.init_done);
+        CePresent capture;
+        constexpr uint32_t client = m2h::kClient + 1;
+        assert(r.CeOn(capture, client, 5).ok() && capture.k.client == client);
+        assert(r.rm.objs.count(client) == 1 && r.rm.objs.count(m2h::kClient) == 0);
+        assert(r.CeFree(capture) == 7 && r.rm.objs.empty());
+    }
     // ---- Glass: pitch-linear video source outside low scanout VRAM
     {
         Rig r(I, 0x1); r.last = r.Run(); assert(r.last.init_done);
         CePresent cp;
         assert(r.CeOn(cp).ok());
-        const uint64_t video = 0x141ff0000ull;   // 64 KiB below a 2 MiB boundary
+        const uint64_t video = 0x11ff0000ull;   // 64 KiB below a 2 MiB boundary, in reclaimed VRAM
         const uint32_t width = 8, height = 18, pitch = 4096, destPitch = 64;
-        cp.in.si.usable_hi = 0x150000000ull;
+        cp.in.si.usable_hi = 0x15000000ull;
+        cp.in.si.fb_regions = 2;
+        cp.in.si.fb[0] = {0x10000000ull, cp.in.si.usable_hi - 1};
+        cp.in.si.fb[1] = {cp.in.si.usable_hi, cp.in.si.usable_hi + 0x1fffff, 0x200000};
         for (uint32_t y = 0; y < height; ++y)
             for (uint32_t x = 0; x < 2 * width; ++x)
                 r.gpu.SetVram32(video + uint64_t(y) * pitch + x * 4, 0x00ab0000u + y * (2 * width) + x);
@@ -625,6 +812,56 @@ int main(int argc, char** argv) {
                        0xffab0000u + y * (2 * width) + width + x);
         const uint32_t ptes = cp.k.ptes;
         assert(r.CePresentOnce(cp, job, {}, &bytes) == 1 && cp.k.ptes == ptes);
+        // Three slots begin with different stale pixels. Ordinary frames
+        // bring partial damage, and a client layer appears and disappears.
+        // The full composed crop must reach each recycled slot.
+        const uint64_t ring[] = {0x4400000, 0x6600000, 0xaa00000};
+        uint32_t source[18][8]{};
+        for (uint32_t y = 0; y < height; ++y)
+            for (uint32_t x = 0; x < width; ++x) {
+                source[y][x] = 0xffab0000u + y * (2 * width) + width + x;
+                for (uint32_t slot = 0; slot < 3; ++slot)
+                    r.gpu.SetVram32(ring[slot] + uint64_t(y) * destPitch + x * 4, 0x01020304u + slot);
+            }
+        auto checkSlot = [&](uint64_t slot) {
+            for (uint32_t y = 0; y < height; ++y)
+                for (uint32_t x = 0; x < width; ++x)
+                    assert(r.gpu.Vram32(slot + uint64_t(y) * destPitch + x * 4) == source[y][x]);
+        };
+        auto paint = [&](uint32_t x,uint32_t y,uint32_t pixel) {
+            source[y][x]=pixel;
+            r.gpu.SetVram32(job.video_src + uint64_t(y)*pitch + x*4,pixel);
+        };
+        for (uint32_t flip = 0; flip < 12; ++flip) {
+            if (flip < 9) paint(0,flip,source[flip][0]^0x0033cc55u);
+            if (flip == 2 || flip == 6) {
+                for (uint32_t y=5;y<height-1;++y)
+                    for (uint32_t x=2;x<width-1;++x) {
+                        const uint32_t background=0xffab0000u+y*(2*width)+width+x;
+                        paint(x,y,flip==2?background^0x00660099u:background);
+                    }
+            }
+            job.dst_vram = ring[flip % 3];
+            assert(r.CePresentOnce(cp, job, {}, &bytes) == 1 && bytes == uint64_t(width) * height * 4);
+            checkSlot(job.dst_vram);
+        }
+        for (const auto slot : ring)checkSlot(slot);
+        assert(cp.k.ptes == ptes);
+
+        DmaRegion captured{};
+        assert(r.arena(width * height * 4, &captured));
+        NvCeJob readback{};
+        readback.width = width; readback.height = height;
+        readback.dst_vram = ring[0]; readback.dst_pitch = destPitch;
+        readback.readback_phys = captured.bus;
+        assert(r.CePresentOnce(cp, readback, {}, &bytes) == 1 && bytes == uint64_t(width) * height * 4);
+        const auto* pixels = reinterpret_cast<const uint32_t*>(captured.cpu);
+        for (uint32_t y = 0; y < height; ++y)
+            for (uint32_t x = 0; x < width; ++x)
+                assert(pixels[y * width + x] == source[y][x]);
+        readback.video_src = video;
+        assert(r.CePresentOnce(cp, readback, {}, &bytes) == 0 && !cp.broken);
+
         job.video_src = cp.in.si.usable_hi - 4;
         assert(r.CePresentOnce(cp, job, {}, &bytes) == 0 && !cp.broken);
         assert(r.CeFree(cp) == 7 && r.rm.objs.empty());
@@ -650,6 +887,7 @@ int main(int argc, char** argv) {
         if (!g.ok()) std::fprintf(stderr, "GR: %s at %s (rm %x) fake: %s / %s\n", g.status, g.stage, g.rm_status, r.rm.gr_error.c_str(), r.rm.error.c_str());
         assert(g.ok() && g.golden_ok && g.scrubber_ok && st.up);
         assert(g.golden_entries == 9 && g.scrubber_entries == 8 && r.rm.golden_built && r.rm.scrub_war && r.rm.threed_allocs == 2);
+        r.GrRestrictedChannel(st);
         assert(r.rm.objs.size() == 6);                                 // the scrubber scope stays; the golden one is gone
         assert(st.bufs.b[1].id == rm570::gr::BUF_PAGEPOOL && st.bufs.b[1].vram && !st.bufs.b[2].vram && g.vram_used > 0x700000);   // globals kept
         // ---- step 3: a user GR channel clears a pitch-linear target (small: the fake writes pixel by pixel)

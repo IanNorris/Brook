@@ -1,5 +1,6 @@
 #include "../../kernel/src/keyboard_layout.h"
 #include "../../kernel/src/cursor_composition.h"
+#include "../../kernel/src/desktop_pointer_motion.h"
 
 #include <cassert>
 #include <initializer_list>
@@ -29,20 +30,45 @@ int main()
     assert(brook_keyboard_layout_parse("gbx", BROOK_KEYBOARD_US) == BROOK_KEYBOARD_US);
     assert(brook_cursor_size_parse("48\r", 24) == 48);
     assert(brook_cursor_size_parse("37", 32) == 32);
-    CursorImage source, scaled;
-    ScaleCursor(source, scaled, CursorPreferencePercent(200, 48));
-    assert(scaled.width == 48 && scaled.height == 64);
-    ScaleCursor(source, scaled, CursorPreferencePercent(200, 64));
-    assert(scaled.width == 64 && scaled.height == 86);
     assert(KeyboardCodepoint(BROOK_KEYBOARD_GB, 0x29, INPUT_MOD_ALTGR) == '|');
     assert(KeyboardCodepoint(BROOK_KEYBOARD_GB, 0x29, INPUT_MOD_ALTGR|INPUT_MOD_LSHIFT) == '|');
     assert(KeyboardCodepoint(BROOK_KEYBOARD_GB, 0x05, INPUT_MOD_ALTGR|INPUT_MOD_LSHIFT) == 0x00bc);
-    source.pixels[1*CursorCapacity+1]=0xffffffff;
-    ScaleCursor(source, scaled, CursorPreferencePercent(200, 64));
-    CursorImage busy=scaled;
-    AddCursorBusy(busy,0,0xffffffff);
-    assert(busy.width > scaled.width && busy.height == scaled.height);
-    for (unsigned y=0; y<scaled.height; ++y)
-        for (unsigned x=0; x<scaled.width; ++x)
-            assert(busy.pixels[y*CursorCapacity+x] == scaled.pixels[y*CursorCapacity+x]);
+    bool placed=false;
+    int32_t x=0, y=0;
+    const OutputRect outputs[]={{0,0,3840,2160},{3840,0,3840,2160}};
+    PlaceDesktopPointer(outputs,2,placed,x,y);
+    assert(placed && x==1920 && y==1080);
+    x=5000; y=1200;
+    PlaceDesktopPointer(outputs,2,placed,x,y);
+    assert(x==5000 && y==1200);
+    PlaceDesktopPointer(outputs,1,placed,x,y);
+    assert(x==1920 && y==1080);
+    placed=false; x=0; y=0;
+    const OutputRect single={0,0,800,600};
+    PlaceDesktopPointer(&single,1,placed,x,y);
+    assert(placed && x==400 && y==300);
+
+    CursorLocator locator;
+    assert(locator.Phase(true,0,0,10)==0);
+    assert(locator.Phase(true,1,0,10009)==0);
+    assert(locator.Phase(true,1,0,20008)==0);
+    assert(locator.Phase(true,2,0,20009)==1);
+    assert(locator.Phase(true,2,0,20019)==11);
+    assert(locator.Phase(true,2,0,20359)==CursorLocator::PulseMs+1);
+    assert(locator.Phase(true,2,0,20709)==0);
+    assert(locator.Phase(false,2,0,40000)==0);
+    assert(locator.Phase(true,3,0,40001)==0);
+    CursorImage located;
+    located.pixels[0]=0xffffffff;
+    AddCursorLocator(located,1,24);
+    assert(located.hotX==35 && located.hotY==35);
+    assert(located.pixels[located.hotY*CursorCapacity+located.hotX]==0xffffffff);
+    assert(located.pixels[located.hotY*CursorCapacity+located.hotX-31]==0xffffffff);
+    assert(located.pixels[located.hotY*CursorCapacity+located.hotX-35]==0xff000000);
+    CursorImage hidpi;
+    hidpi.pixels[0]=0xff123456;
+    AddCursorLocator(hidpi,CursorLocator::PulseMs+1,48);
+    assert(hidpi.hotX==42 && hidpi.hotY==42);
+    assert(hidpi.pixels[hidpi.hotY*CursorCapacity+hidpi.hotX]==0xff123456);
+    assert(hidpi.pixels[hidpi.hotY*CursorCapacity+hidpi.hotX-37]==0xffffffff);
 }

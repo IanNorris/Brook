@@ -7,6 +7,7 @@
 #include <memory>
 #include <string>
 #include "launcher_model.h"
+#include "launcher_window_identity.h"
 using namespace brook;
 #define CHECK(x) do { if (!(x)) { std::fprintf(stderr, "FAIL %d: %s\n", __LINE__, #x); std::abort(); } } while (0)
 
@@ -513,9 +514,32 @@ void Persistence() {
     CHECK(dup->CategoryAppCount(1) == 1 && dup->UnsortedCount() == CatalogCount - 2);
 }
 
+void WindowIdentity() {
+    struct Item { const char *catalogId, *appId, *startupClass, *iconName, *title; bool valid; };
+    Item apps[] = {
+        {"launcher-claude", "brook-hardware-claude-desktop", "com.anthropic.Claude", "claude-desktop", "Claude", true},
+        {"launcher-other", "other.desktop.name", "COM.ANTHROPIC.CLAUDE", "other", "Other", false},
+    };
+    for (const char* id : {"com.anthropic.Claude", "COM.ANTHROPIC.CLAUDE.desktop",
+                           "claude-desktop", "brook-hardware-claude-desktop", "Claude"}) {
+        CHECK(FindLauncherWindowItem(apps, 2, "", id) == &apps[0]);
+    }
+    CHECK(!FindLauncherWindowItem(apps, 2, "", "com.anthropic.Claude.desk"));
+    CHECK(FindLauncherWindowItem(apps, 2, "stale-catalog-id", "com.anthropic.Claude") == &apps[0]);
+    CHECK(!FindLauncherWindowItem(apps, 2, "", "other-claude-desktop"));
+    apps[1].valid = true;
+    CHECK(!FindLauncherWindowItem(apps, 2, "", "com.anthropic.Claude"));
+    CHECK(FindLauncherWindowItem(apps, 2, "launcher-claude", "com.anthropic.Claude") == &apps[0]);
+    apps[1].appId = "claude-desktop";
+    CHECK(FindLauncherWindowItem(apps, 2, "", "claude-desktop") == &apps[1]);
+    const Item legacy[] = {{"old", "Example", "", "", "Example", true}};
+    CHECK(FindLauncherWindowItem(legacy, 1, "", "example") == &legacy[0]);
+}
+
 } // namespace
 
 int main() {
+    WindowIdentity();
     TaskbarLayout();
     Defaults();
     Search();

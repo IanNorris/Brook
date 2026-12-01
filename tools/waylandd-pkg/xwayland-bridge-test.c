@@ -41,6 +41,10 @@ static long bridge_syscall(long number,...) {
         long id=va_arg(ap,long);uint64_t identity=va_arg(ap,long);
         long x=va_arg(ap,long),y=va_arg(ap,long);assert(native[id].incarnation==identity);
         native[id].client_x=x;native[id].client_y=y;++placed;
+    } else if (number==BROOK_SYS_WM_MOVE_RELATIVE) {
+        long id=va_arg(ap,long),parent=va_arg(ap,long);assert(native[id].version && native[parent].version);
+        const long x=va_arg(ap,long),y=va_arg(ap,long);
+        native[id].client_x=native[parent].client_x+x;native[id].client_y=native[parent].client_y+y;
     } else if (number==BROOK_SYS_WM_RESIZE_VFB) {
         long id=va_arg(ap,long),width=va_arg(ap,long),height=va_arg(ap,long);
         struct brook_wm_create_out *out=(void *)va_arg(ap,long);
@@ -350,10 +354,22 @@ int main(int argc,char **argv) {
     assert(native[kid].client_x==before_full.client_x && !(native[kid].flags&BROOK_WINDOW_STATE_FULLSCREEN));
     assert(!kfull->xwindow->kernel_fullscreen);
     kernel_fullscreen=0;
+    // A normal WM_TRANSIENT_FOR child whose client left placement at (0,0)
+    // centers over the managed parent. Override popup coordinates above are
+    // still honored directly for X menus.
+    struct bxwm_message dialog=editor;
+    dialog.window=131;dialog.identity=10;dialog.serial=61;dialog.configure_serial=0;
+    dialog.parent=editor.window;dialog.parent_identity=editor.identity;
+    dialog.x=dialog.y=0;dialog.width=4;dialog.height=2;
+    assert(xwayland_accept_message(&dialog));
+    struct brook_surface *transient=new_surface(client,61);image(transient,4,2);
+    configure=command_from_peer(peer,&rx,BXWM_CONFIGURE);
+    assert(configure.window==dialog.window && configure.x==before_full.client_x+2 &&
+        configure.y==before_full.client_y+2);
     // Server disconnect takes the other teardown route through the exact
     // wl_client destroy listener. It must have the same isolation guarantee.
     wl_client_destroy(client);close(wayland_peer);close(peer);
-    assert(!g_xwayland_client && !g_xwindows && g_xwm_fd<0 && destroyed==8);
+    assert(!g_xwayland_client && !g_xwindows && g_xwm_fd<0 && destroyed==9);
     assert(g_surfaces==unrelated && unrelated->wm_id==native_id);
     assert(native[native_id].incarnation==native_incarnation && surface_repaint(unrelated));
     // Exercise real fork/exec retirement and replacement while the unrelated
@@ -396,7 +412,7 @@ int main(int argc,char **argv) {
     xwayland_pump();assert(g_xwayland_generation==last_generation);
     close(report[0]);close(report[1]);unsetenv("BROOK_TEST_XWAYLAND_REPORT_FD");
     unsetenv("BROOK_XWAYLAND_SOFTWARE_GLX");unsetenv("BROOK_XWAYLAND_DUMB_SCHED");
-    wl_client_destroy(other);close(other_peer);assert(!g_surfaces && destroyed==9);
+    wl_client_destroy(other);close(other_peer);assert(!g_surfaces && destroyed==10);
     wl_display_destroy(g_display);
     puts("XWAYLAND_BRIDGE_PASS association orders, independent windows, geometry ACK ordering, stale frames, focus/close, EOF/server-loss isolation, mapped native survival, generation reuse, EWMH fullscreen (kernel and fallback) and scaled windows");
     return 0;

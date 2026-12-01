@@ -132,7 +132,7 @@ bool UserMappingClone(Process* actor, AddressSpaceState* source, AddressSpaceSta
 }
 bool UserMappingReadResidentPage(AddressSpaceState* space,uint64_t address,uint64_t identity,void* out) {
     if(!space || space->kernel || !out || (address&4095))return false;
-    KMutexLock(&space->mutation);
+    KRwLockWriteLock(&space->mutation);
     const auto* range=MappingRangeFind(space->ranges,address);
     const uint64_t leaf=VmmReadLeaf(space->pageTable,VirtualAddress(address));
     const bool valid=range && range->identity==identity && (range->protection&1) &&
@@ -140,12 +140,13 @@ bool UserMappingReadResidentPage(AddressSpaceState* space,uint64_t address,uint6
     // The mapping lock stabilizes the leaf and its RAM lifetime throughout
     // the copy, including against COW replacement. No fault-in or foreign CR3.
     if(valid)memcpy(out,reinterpret_cast<const void*>(PhysToVirt(VmmLeafPhysical(leaf)).raw()),4096);
-    KMutexUnlock(&space->mutation);
+    KRwLockWriteUnlock(&space->mutation);
     return valid;
 }
-uint32_t UserMappingReadArguments(AddressSpaceState* space,uint64_t offset,void* buffer,uint32_t capacity,bool forCoreDump,bool environment) {
-    if (!space || space->kernel || !buffer || !capacity) return 0;
-    KMutexLock(&space->mutation);
+// The caller holds AS.mutation. A shared owner can publish an absent leaf,
+// but clearing or replacing an existing leaf requires the exclusive lock.
+static uint32_t ReadArgumentsLocked(AddressSpaceState* space, uint64_t offset, void* buffer,
+                                    uint32_t capacity, bool forCoreDump, bool environment) {
     uint32_t copied=0;
     const uint64_t begin=environment?space->argumentEnd:space->argumentStart,end=environment?space->environmentEnd:space->argumentEnd;
     if (begin>=VIRTUAL_NULL_GUARD && end>=begin && end<0x0000800000000000ULL &&
@@ -155,7 +156,7 @@ uint32_t UserMappingReadArguments(AddressSpaceState* space,uint64_t offset,void*
         const auto* tail=MappingRangeFind(space->ranges,end-1);
         const uint64_t last=VmmReadLeaf(space->pageTable,VirtualAddress(end-1));
         if (!tail || tail->kind==MappingKind::Device || !(tail->protection&1) || !(last&VMM_PRESENT) || !(last&VMM_USER)) {
-            KMutexUnlock(&space->mutation);return 0;
+            return 0;
         }
         uint64_t address=begin+offset,remaining=end-address;
         if (remaining>capacity) remaining=capacity;
@@ -171,9 +172,28 @@ uint32_t UserMappingReadArguments(AddressSpaceState* space,uint64_t offset,void*
             copied+=chunk;address+=chunk;remaining-=chunk;
         }
     }
-    KMutexUnlock(&space->mutation);
     return copied;
 }
+
+uint32_t UserMappingReadArguments(AddressSpaceState* space, uint64_t offset, void* buffer,
+                                  uint32_t capacity, bool forCoreDump, bool environment)
+{
+    if (!space || space->kernel || !buffer || !capacity) return 0;
+    KRwLockWriteLock(&space->mutation);
+    const auto copied = ReadArgumentsLocked(space, offset, buffer, capacity, forCoreDump, environment);
+    KRwLockWriteUnlock(&space->mutation);
+    return copied;
+}
+
+int UserMappingTryReadArguments(AddressSpaceState* space, uint64_t offset, void* buffer, uint32_t capacity)
+{
+    if (!space || space->kernel || !buffer || !capacity) return 0;
+    if (!KRwLockTryReadLock(&space->mutation)) return -11;
+    const auto copied = ReadArgumentsLocked(space, offset, buffer, capacity, false, false);
+    KRwLockReadUnlock(&space->mutation);
+    return static_cast<int>(copied);
+}
+
 struct BufferFrame { PhysicalAddress physical; uint64_t retired; };
 struct BufferMapping { KMutex retirementLock;uint64_t pages;BufferFrame frames[1]; };
 static void ReleaseBufferMapping(void* object) {
@@ -211,6 +231,12 @@ bool UserMappingBufferRead(MappingBacking* descriptor,uint64_t offset,void* dest
         memcpy(out,source+inPage,chunk);out+=chunk;offset+=chunk;length-=chunk;
     }
     return true;
+}
+const void* UserMappingBufferPage(MappingBacking* descriptor,uint64_t page) {
+    if(!descriptor || descriptor->release!=ReleaseBufferMapping)return nullptr;
+    const auto* buffer=static_cast<const BufferMapping*>(descriptor->object);
+    if(!buffer || page>=buffer->pages)return nullptr;
+    return reinterpret_cast<const void*>(PhysToVirt(buffer->frames[page].physical).raw());
 }
 static int PrepareBufferAlias(MappingTransaction& operation,const UserMappingRequest& request,void*) {
     auto* buffer=static_cast<BufferMapping*>(request.range.backing->object);
@@ -417,44 +443,80 @@ int64_t UserMappingCreate(Process* actor, AddressSpaceState* space, const UserMa
         (request.cacheFlags && (request.range.kind != MappingKind::Device ||
          request.range.leafOwnership != MappingLeafOwnership::Borrowed ||
          request.preparedPages != request.length / 4096))) return failure.Fail("cache-policy",-22);
+    const bool lazyDevice = request.range.kind == MappingKind::Device &&
+        request.range.backing && request.range.backing->deviceFault;
+    if (!request.fixed && !request.preparedPages && !request.prepare &&
+        (request.range.kind == MappingKind::File || lazyDevice)) {
+        MappingTransaction operation(actor,space,request.range.backing);
+        PmmThrottleForDrain();
+        if (!operation.PrepareRanges(1)) return failure.Fail("range-node-storage",-12);
+        operation.LockInsertion();
+        auto* file=request.range.backing->file;
+        if(file && file->mappingError)return failure.Fail("file-quarantine",file->mappingError);
+        const uint64_t address=PickMappingAddress(space,request);
+        if (!address)return failure.Fail("address-gap",-12);
+        auto range=request.range;
+        range.begin=address;range.end=address+request.length;range.identity=0;
+        if (!operation.InsertRange(range))return failure.Fail("range-insert",-12);
+        if (!request.low32 && range.end>space->mmapNext)space->mmapNext=range.end;
+        return static_cast<int64_t>(address);
+    }
+    const bool replaces=request.fixed && !request.noReplace;
     for (;;) {
         ++failure.attempts;
         PageableMemoryRetirement paging(actor);
         MappingTransaction operation(actor,space,request.range.backing);
         PmmThrottleForDrain();
-        if(!operation.Lock())return failure.Fail("gate-set-snapshot",-12);
-        if(request.range.backing && request.range.backing->file && request.range.backing->file->mappingError)
-            return failure.Fail("file-quarantine",request.range.backing->file->mappingError);
-        const uint64_t address = PickMappingAddress(space,request);
-        if (!address) return failure.Fail("address-gap",-12);
-        const uint64_t end = address+request.length;
-        if (request.noReplace &&
-            MappingRangeFindGap(space->ranges,address,request.length,address,end) != address)
-            return failure.Fail("exact-address-occupied",-17); // EEXIST, without retiring anything
-        uint64_t retired = 0;
-        if (request.fixed && !request.noReplace && !operation.RangeLeafCount(address,end,retired)) return failure.Fail("retirement-count",-22);
-        failure.retired=retired;
-        const uint64_t pagingPages=request.fixed && !request.noReplace ?
+        // Choosing an address and counting the retirement budget only need
+        // the topology. Take the participating file gates at commit.
+        KRwLockReadLock(&space->mutation);
+        uint64_t address=PickMappingAddress(space,request);
+        uint64_t end=address+request.length;
+        const uint64_t generation=space->generation;
+        uint64_t retired=0;
+        const bool valid=address && (!replaces || VmmCountRangeLeaves(space->pageTable,address,end,&retired));
+        const uint64_t pagingPages=valid && replaces ?
             PageableMemoryRetirement::Count(space->ranges,address,end):0;
-        const uint64_t generation = space->generation;
-        operation.Unlock();
+        const bool occupied=request.noReplace &&
+            MappingRangeFindGap(space->ranges,address,request.length,address,end)!=address;
+        KRwLockReadUnlock(&space->mutation);
+        if(!address)return failure.Fail("address-gap",-12);
+        if(!valid)return failure.Fail("retirement-count",-22);
+        if(occupied)return failure.Fail("exact-address-occupied",-17);
+        failure.retired=retired;
         if(!paging.Prepare(pagingPages))return failure.Fail("pageable-retirement-storage",-12);
         if (!operation.Prepare(retired,request.preparedPages)) return failure.Fail("page-record-storage",-12);
-        if (!operation.PrepareRanges(3)) return failure.Fail("range-node-storage",-12);
+        if (!operation.PrepareRanges(replaces?3:1)) return failure.Fail("range-node-storage",-12);
         if (request.prepare) {
             int result = request.prepare(operation,request,request.context);
             if (result) return failure.Fail("backing-prepare",result);
         }
         for (uint64_t i=0;i<request.preparedPages;++i)
             if (!operation.PreparedPage(i)) return failure.Fail("prepared-page-missing",-12);
-        if ((request.preparedPages || request.range.kind==MappingKind::Pageable) && !VmmPrepareRange(space->pageTable,address,end)) return failure.Fail("page-table-prepare",-12);
-        if(!operation.Lock())return failure.Fail("gate-set-commit",-12);
+        for (;;) {
+            if ((request.preparedPages || request.range.kind==MappingKind::Pageable) &&
+                !VmmPrepareRange(space->pageTable,address,end))
+                return failure.Fail("page-table-prepare",-12);
+            if (replaces) {
+                if(!operation.LockInterval(address,end))return failure.Fail("gate-set-commit",-12);
+                break;
+            }
+            operation.LockInsertion();
+            if(MappingRangeFindGap(space->ranges,address,request.length,address,end)==address) break;
+            if(request.noReplace)return failure.Fail("exact-address-occupied",-17);
+            // Another mapper claimed the gap during preparation. Keep the
+            // prepared pages and choose a fresh address under mutation.
+            address=PickMappingAddress(space,request);
+            if(!address)return failure.Fail("address-gap",-12);
+            end=address+request.length;
+            operation.Unlock();
+        }
         if(request.range.backing && request.range.backing->file && request.range.backing->file->mappingError)
             return failure.Fail("file-quarantine",request.range.backing->file->mappingError);
-        if (space->generation != generation) continue;
+        if (replaces && space->generation != generation) continue;
         MappingRange range = request.range;
         range.begin = address; range.end = end; range.identity = 0;
-        if (request.fixed && !request.noReplace) {
+        if (replaces) {
             if (!operation.CanReplaceRange(address,end,&range,true)) return failure.Fail("range-replace-preflight",-12);
             if(!paging.Capture(space,address,end))return failure.Fail("pageable-retirement-capture",-16);
             // A fault may have populated another leaf without changing topology
@@ -478,19 +540,30 @@ int64_t UserMappingCreate(Process* actor, AddressSpaceState* space, const UserMa
 int64_t UserMappingRemove(Process* actor, AddressSpaceState* space, uint64_t address, uint64_t length) {
     uint64_t end;
     if (!actor || !space || !UserInterval(address,length,end)) return -22;
+    // An exact small unmap can preallocate its maximum retirement storage,
+    // avoid the global VMA generation retry, and take only the target inode.
+    const uint64_t pages=(end-address)/4096;
+    if(pages<=32) {
+        MappingTransaction operation(actor,space);
+        PmmThrottleForDrain();
+        if(operation.Prepare(pages,0) && operation.PrepareRanges(0) &&
+           operation.LockSingleRemoval(address,end) &&
+           operation.ReplaceMapping(address,end))return 0;
+    }
     for (;;) {
         PageableMemoryRetirement paging(actor);
         MappingTransaction operation(actor,space);
-        PmmThrottleForDrain(); if(!operation.Lock())return -12;
-        uint64_t count = 0;
-        if (!operation.RangeLeafCount(address,end,count)) return -22;
-        const uint64_t pagingPages=PageableMemoryRetirement::Count(space->ranges,address,end);
-        uint64_t generation = space->generation;
-        operation.Unlock();
+        PmmThrottleForDrain();
+        KRwLockReadLock(&space->mutation);
+        uint64_t count=0;
+        const bool valid=VmmCountRangeLeaves(space->pageTable,address,end,&count);
+        const uint64_t pagingPages=valid ? PageableMemoryRetirement::Count(space->ranges,address,end):0;
+        KRwLockReadUnlock(&space->mutation);
+        if(!valid)return -22;
         if(!paging.Prepare(pagingPages))return -12;
         if (!operation.Prepare(count,0) || !operation.PrepareRanges(2)) return -12;
-        if(!operation.Lock())return -12;
-        if (space->generation != generation) continue;
+        if(!operation.LockInterval(address,end))return -12;
+        if(PageableMemoryRetirement::Count(space->ranges,address,end)>pagingPages)continue;
         if (!operation.CanReplaceRange(address,end,nullptr,true)) return -12;
         if(!paging.Capture(space,address,end))return -16;
         if (!operation.ReplaceMapping(address,end,nullptr,true)) continue;
@@ -504,8 +577,7 @@ int64_t UserMappingProtect(Process* actor, AddressSpaceState* space, uint64_t ad
     if (!length) return 0;
     if (!UserInterval(address,length,end)) return -22;
     MappingTransaction operation(actor,space);
-    if (!operation.PrepareRanges(2)) return -12;
-    if(!operation.Lock())return -12;
+    if (!operation.PrepareRanges(2) || !operation.LockInterval(address,end)) return -12;
     for (uint64_t at=address;at<end;) {
         const auto* range = MappingRangeFind(space->ranges,at);
         if (!range) return -12;
@@ -524,13 +596,13 @@ int64_t UserMappingSync(Process* actor,AddressSpaceState* space,uint64_t address
     int firstError=0;
     for(uint64_t at=address;at<end;) {
         MappingTransaction operation(actor,space);
-        if(!operation.Lock())return firstError?firstError:-12;
+        if(!operation.LockFaultRange(at,true))return firstError?firstError:-12;
         const auto* range=MappingRangeFind(space->ranges,at);
         if(!range) {
             if(!firstError)firstError=-12;
             uint64_t next=end;
-            for(auto* node=space->ranges.head;node;node=node->next)
-                if(node->range.begin>at){if(node->range.begin<next)next=node->range.begin;break;}
+            const auto* node=MappingRangeFirstEndingAfter(space->ranges,at);
+            if(node && node->range.begin<next)next=node->range.begin;
             at=next;continue;
         }
         const uint64_t right=range->end<end?range->end:end;
@@ -574,7 +646,7 @@ int64_t UserMappingAdviseDump(Process* actor,AddressSpaceState* space,uint64_t a
     if (!UserInterval(address,length,end)) return -22;
     PageableDumpAdviceGuard advice(exclude);
     MappingTransaction operation(actor,space);
-    if (!operation.PrepareRanges(2) || !operation.Lock()) return -12;
+    if (!operation.PrepareRanges(2) || !operation.LockInterval(address,end)) return -12;
     for (uint64_t at=address;at<end;) {
         const auto* range=MappingRangeFind(space->ranges,at);
         if (!range) return -12;
@@ -612,13 +684,13 @@ int64_t UserMappingAdviseFork(Process* actor, AddressSpaceState* space, uint64_t
     default: return -22;
     }
     MappingTransaction operation(actor, space);
-    if (!operation.PrepareRanges(2)) return -12;
-    if (!operation.Lock()) return -12;
+    if (!operation.PrepareRanges(2) || !operation.LockInterval(address,end)) return -12;
     for (uint64_t at = address; at < end;) {
         const auto* range = MappingRangeFind(space->ranges, at);
         if (!range) return -12;
         // Brook pager regions carry fork-time backing state; keep them inherited.
         if (range->kind == MappingKind::Pageable) return -22;
+        if (advice == 11 && range->backing && range->backing->deviceFault) return -22;
         if (advice == 11 && (range->kind == MappingKind::Device || (range->dumpFlags & MappingSecretFd))) return -22; // VM_IO
         if (advice == 18 && (range->backing || range->sharing != MappingSharing::Private ||
             range->leafOwnership != MappingLeafOwnership::Managed ||
@@ -759,11 +831,11 @@ UserPageAccess UserMappingPageAccess(Process* actor, AddressSpaceState* space, u
     MappingTransaction operation(actor,space);
     const uint64_t timingToken=MappingAccessTimingToken();
     const uint64_t timingBefore=(timingToken&1)?MappingAccessTimingClock():0;
-    KMutexLock(&space->mutation);
+    KRwLockWriteLock(&space->mutation);
     const uint64_t timingAcquired=(timingToken&1)?MappingAccessTimingClock():0;
     bool cow=false;auto status=CheckPage(space,address,access,cow);
     const uint64_t timingEnded=(timingToken&1)?MappingAccessTimingClock():0;
-    KMutexUnlock(&space->mutation);
+    KRwLockWriteUnlock(&space->mutation);
     if(timingToken&1)MappingAccessTimingRecord(timingToken,(access&2)!=0,timingBefore,
         timingAcquired,timingEnded,actor->pid,actor->incarnation);
     if (!resolveCow || !cow) return status;
@@ -782,7 +854,7 @@ UserPageAccess UserMappingPageAccess(Process* actor, AddressSpaceState* space, u
     return UserPageAccess::Ready;
 }
 static int64_t SnapshotProgramBreak(AddressSpaceState* space) {
-    KMutexLock(&space->mutation);auto value=space->programBreak;KMutexUnlock(&space->mutation);
+    KRwLockWriteLock(&space->mutation);auto value=space->programBreak;KRwLockWriteUnlock(&space->mutation);
     return static_cast<int64_t>(value);
 }
 int64_t UserMappingBreak(Process* actor,AddressSpaceState* space,uint64_t requested) {
@@ -847,6 +919,8 @@ int64_t UserMappingResize(Process* actor,AddressSpaceState* space,uint64_t sourc
         const bool growing=pageable && newLength>oldLength;
         if (snapshot.range.kind==MappingKind::Device && newLength>oldLength) return -22;
         if (newLength==oldLength && !(flags&fixed)) return static_cast<int64_t>(source);
+        // Demand-mapped device leaves keep reverse records at their fault VA.
+        if (snapshot.range.backing && snapshot.range.backing->deviceFault && (flags&fixed)) return -22;
         bool shrink=newLength<oldLength && !(flags&fixed),inPlace=false;
         uint64_t target=source,count=0;
         if (shrink) {

@@ -93,6 +93,12 @@ Vnode* VfsOpenAt(const VfsPath& root,const VfsPath& start,const char* text,int f
         }
         auto* node=VfsPathOpenLocked(result.object,flags&~(VFS_O_CREATE|VFS_O_EXCL),error);
         VfsRememberFileName(node,result.parent,result.leaf);
+        if(node) {
+            VfsInotifyRecordOpen(node,result.object.attachment,result.object.object,
+                                 result.parent.attachment,result.parent.object,result.leaf);
+            if(flags&VFS_O_TRUNC)VfsInotifyVnodeEvent(node,InotifyModify);
+            VfsInotifyVnodeEvent(node,InotifyOpen);
+        }
         return node;
     }
     if(!result.missing) { *error=-2;return nullptr; }
@@ -122,6 +128,10 @@ Vnode* VfsOpenAt(const VfsPath& root,const VfsPath& start,const char* text,int f
         node->backendObject=object;
     }
     VfsRememberFileName(node,result.parent,result.leaf);
+    VfsInotifyEntry(result.parent.attachment,result.parent.object,result.leaf,InotifyCreate);
+    VfsInotifyRecordOpen(node,result.parent.attachment,node->backendObject,
+                         result.parent.attachment,result.parent.object,result.leaf);
+    VfsInotifyVnodeEvent(node,InotifyOpen);
     return node;
 }
 int VfsOpenExecutableAt(const VfsPath& root,const VfsPath& start,const char* text,
@@ -144,14 +154,31 @@ int VfsOpenExecutableAt(const VfsPath& root,const VfsPath& start,const char* tex
     int error=0;Vnode* node=VfsPathOpenLocked(walk.value.object,VFS_O_EXEC,&error);
     if(!node)return error?error:-5;
     VfsRememberFileName(node,walk.value.parent,walk.value.leaf);
+    VfsInotifyRecordOpen(node,walk.value.object.attachment,walk.value.object.object,
+                         walk.value.parent.attachment,walk.value.parent.object,walk.value.leaf);
+    VfsInotifyVnodeEvent(node,InotifyOpen);
     *out=node;return 0;
 }
-int VfsStatAt(const VfsPath& root,const VfsPath& start,const char* text,VnodeStat* out,bool followFinal)
+uint64_t VfsPathMountId(const VfsPath& path)
+{
+    return path.attachment ? static_cast<const MountEntry*>(path.attachment)->publication : 0;
+}
+uint64_t VfsVnodeMountId(const Vnode* node)
+{
+    return node && node->mountOwner ? static_cast<const MountEntry*>(node->mountOwner)->publication : 0;
+}
+int VfsStatAtWithMountId(const VfsPath& root,const VfsPath& start,const char* text,
+                        VnodeStat* out,bool followFinal,uint64_t* mountId)
 {
     if(!out)return -22;
     *out={};FileMutationGuard lookup(false);VfsOwnedWalk walk;
     if(int error=VfsWalkAtLocked(root,start,text,walk,{followFinal}))return error;
+    if(mountId)*mountId=VfsPathMountId(walk.value.object);
     return VfsObjectStatLocked(walk.value.object.object,out);
+}
+int VfsStatAt(const VfsPath& root,const VfsPath& start,const char* text,VnodeStat* out,bool followFinal)
+{
+    return VfsStatAtWithMountId(root,start,text,out,followFinal,nullptr);
 }
 int VfsAccessAt(const VfsPath& root,const VfsPath& start,const char* text,uint8_t required,bool realIds,bool followFinal)
 {
@@ -194,7 +221,9 @@ int VfsMkdirAt(const VfsPath& root,const VfsPath& start,const char* text,uint16_
     VfsOwnedObject target;if(int error=VfsMutationTargetLocked(parent,leaf,target,false))return error==-16?-17:error;
     if(target.value)return -17;
     if(VfsReadOnly(static_cast<MountEntry*>(parent.attachment)))return -30;
-    return parent.object->ops->mkdir?parent.object->ops->mkdir(parent.object,leaf,mode&01777&~(mask&0777)):-95;
+    const int error=parent.object->ops->mkdir?parent.object->ops->mkdir(parent.object,leaf,mode&01777&~(mask&0777)):-95;
+    if(!error)VfsInotifyEntry(parent.attachment,parent.object,leaf,InotifyCreate|InotifyIsDir);
+    return error;
 }
 int VfsRemoveAt(const VfsPath& root,const VfsPath& start,const char* text,bool directory)
 {
@@ -217,6 +246,11 @@ int VfsRemoveAt(const VfsPath& root,const VfsPath& start,const char* text,bool d
     }
     int error=parent.object->ops->remove?parent.object->ops->remove(parent.object,leaf,directory):-95;
     if(!error && !stat.isDir)VfsMarkFileRootsUnlinkedLocked(backing,stat.ino,removed);
+    if(!error) {
+        if(!stat.isDir)VfsInotifyLinkDropped(parent.attachment,target.value,stat);
+        VfsInotifyEntry(parent.attachment,parent.object,leaf,InotifyDelete|(stat.isDir?InotifyIsDir:0));
+        if(stat.isDir)VfsInotifyLinkDropped(parent.attachment,target.value,stat);
+    }
     return error;
 }
 int VfsSymlinkAt(const VfsPath& root,const VfsPath& start,const char* targetText,const char* text)
@@ -228,7 +262,9 @@ int VfsSymlinkAt(const VfsPath& root,const VfsPath& start,const char* targetText
     VfsOwnedObject target;if(int error=VfsMutationTargetLocked(parent,leaf,target))return error;
     if(target.value)return -17;
     if(walk.value.trailing)return -2;
-    return parent.object->ops->symlink?parent.object->ops->symlink(parent.object,targetText,leaf):-95;
+    const int error=parent.object->ops->symlink?parent.object->ops->symlink(parent.object,targetText,leaf):-95;
+    if(!error)VfsInotifyEntry(parent.attachment,parent.object,leaf,InotifyCreate);
+    return error;
 }
 Vnode* VfsCreateFifoAt(const VfsPath& root,const VfsPath& start,const char* text,uint16_t mode,uint16_t mask,int* error)
 {
@@ -242,7 +278,8 @@ Vnode* VfsCreateFifoAt(const VfsPath& root,const VfsPath& start,const char* text
     if(!parent.object->ops->create_fifo) { *error=-95;return nullptr; }
     Vnode* node=parent.object->ops->create_fifo(parent.object,leaf,mode&07777&~(mask&0777),error);
     if(!node) { if(!*error)*error=-5;return nullptr; }
-    VfsAttachMount(node,static_cast<MountEntry*>(parent.attachment),0);return node;
+    VfsAttachMount(node,static_cast<MountEntry*>(parent.attachment),0);
+    VfsInotifyEntry(parent.attachment,parent.object,leaf,InotifyCreate);return node;
 }
 Vnode* VfsCreateSocketAt(const VfsPath& root,const VfsPath& start,const char* text,uint16_t mode,uint16_t mask,int* error)
 {
@@ -256,7 +293,8 @@ Vnode* VfsCreateSocketAt(const VfsPath& root,const VfsPath& start,const char* te
     if(!parent.object->ops->create_socket) { *error=-95;return nullptr; }
     Vnode* node=parent.object->ops->create_socket(parent.object,leaf,mode&0777&~(mask&0777),error);
     if(!node) { if(!*error)*error=-5;return nullptr; }
-    VfsAttachMount(node,static_cast<MountEntry*>(parent.attachment),0);return node;
+    VfsAttachMount(node,static_cast<MountEntry*>(parent.attachment),VFS_O_METADATA);
+    VfsInotifyEntry(parent.attachment,parent.object,leaf,InotifyCreate);return node;
 }
 static bool VfsComponentPrefix(const char* prefix,const char* text)
 {
@@ -416,7 +454,12 @@ static int VfsLinkObjectLocked(const VfsPath& root,const VfsPath& source,
     if(destination.value.trailing)return -2;
     auto* ops=parent.object->ops;
     if(ops!=source.object->ops || !ops->link)return -95;
-    return ops->link(parent.object,source.object,name);
+    const int error=ops->link(parent.object,source.object,name);
+    if(!error) {
+        VfsInotifyEvent(VfsInotifyKey(source.attachment,source.object),{},nullptr,InotifyAttrib);
+        VfsInotifyEntry(parent.attachment,parent.object,name,InotifyCreate);
+    }
+    return error;
 }
 int VfsLinkAt(const VfsPath& root,const VfsPath& oldStart,const char* oldText,
               const VfsPath& newStart,const char* newText,bool followSource)
@@ -470,6 +513,14 @@ static int VfsRenameAtPolicy(const VfsPath& root,const VfsPath& oldStart,const c
         labels.Apply();
         if(!same && target.value && !newStat.isDir)
             VfsMarkFileRootsUnlinkedLocked(static_cast<MountEntry*>(newParent.attachment)->backing,newStat.ino,replaced);
+        if(!same && VfsInotifyActive()) {
+            const uint32_t cookie=InotifyNextCookie?InotifyNextCookie():1;
+            const uint32_t directory=oldStat.isDir?InotifyIsDir:0;
+            VfsInotifyEntry(oldParent.attachment,oldParent.object,oldName,InotifyMovedFrom|directory,cookie);
+            VfsInotifyEntry(newParent.attachment,newParent.object,newName,InotifyMovedTo|directory,cookie);
+            VfsInotifyEvent(VfsInotifyKey(oldParent.attachment,source.value),{},nullptr,InotifyMoveSelf);
+            if(target.value)VfsInotifyLinkDropped(newParent.attachment,target.value,newStat);
+        }
     }
     return error;
 }
@@ -477,19 +528,30 @@ int VfsRenameAt(const VfsPath& root,const VfsPath& oldStart,const char* oldText,
 {return VfsRenameAtPolicy(root,oldStart,oldText,newStart,newText,false);}
 int VfsRenameNoReplaceAt(const VfsPath& root,const VfsPath& oldStart,const char* oldText,const VfsPath& newStart,const char* newText)
 {return VfsRenameAtPolicy(root,oldStart,oldText,newStart,newText,true);}
+// IN_ATTRIB for a completed metadata change, on the object and its entry.
+static int VfsInotifyAttribLocked(const VfsOwnedWalk& walk,int error)
+{
+    if(error)return error;
+    const InotifyKey object=VfsInotifyKey(walk.value.object.attachment,walk.value.object.object);
+    const InotifyKey parent=VfsInotifyKey(walk.value.parent.attachment,walk.value.parent.object);
+    if(!VfsInotifyMay(object) && !VfsInotifyMay(parent))return 0;
+    VnodeStat stat{};VfsObjectStatLocked(walk.value.object.object,&stat);
+    VfsInotifyEvent(object,parent,walk.value.parent.object?walk.value.leaf:nullptr,InotifyAttrib|(stat.isDir?InotifyIsDir:0));
+    return 0;
+}
 int VfsChmodAt(const VfsPath& root,const VfsPath& start,const char* text,uint16_t mode)
 {
     FileMutationGuard mutation;VfsOwnedWalk walk;
     if(int error=VfsWalkAtLocked(root,start,text,walk))return error;
     if(VfsReadOnly(static_cast<MountEntry*>(walk.value.object.attachment)))return -30;
-    auto* object=walk.value.object.object;return object->ops->chmod?object->ops->chmod(object,mode):-95;
+    auto* object=walk.value.object.object;return VfsInotifyAttribLocked(walk,object->ops->chmod?object->ops->chmod(object,mode):-95);
 }
 int VfsChownAt(const VfsPath& root,const VfsPath& start,const char* text,uint32_t uid,uint32_t gid,bool followFinal)
 {
     FileMutationGuard mutation;VfsOwnedWalk walk;
     if(int error=VfsWalkAtLocked(root,start,text,walk,{followFinal}))return error;
     if(VfsReadOnly(static_cast<MountEntry*>(walk.value.object.attachment)))return -30;
-    auto* object=walk.value.object.object;return object->ops->chown?object->ops->chown(object,uid,gid):-95;
+    auto* object=walk.value.object.object;return VfsInotifyAttribLocked(walk,object->ops->chown?object->ops->chown(object,uid,gid):-95);
 }
 int VfsSetTimesAt(const VfsPath& root,const VfsPath& start,const char* text,const VnodeTime* times,bool followFinal)
 {
@@ -497,5 +559,5 @@ int VfsSetTimesAt(const VfsPath& root,const VfsPath& start,const char* text,cons
     FileMutationGuard mutation;VfsOwnedWalk walk;
     if(int error=VfsWalkAtLocked(root,start,text,walk,{followFinal}))return error;
     if(VfsReadOnly(static_cast<MountEntry*>(walk.value.object.attachment)))return -30;
-    auto* object=walk.value.object.object;return object->ops->set_times?object->ops->set_times(object,times):-95;
+    auto* object=walk.value.object.object;return VfsInotifyAttribLocked(walk,object->ops->set_times?object->ops->set_times(object,times):-95);
 }

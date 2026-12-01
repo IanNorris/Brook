@@ -1,6 +1,6 @@
 // Included before retained proc objects. A namespace link resolves against the
-// captured task incarnation. A followed mount namespace owns a topology lease;
-// the other descriptors expose immutable namespace identity and type.
+// captured task incarnation. Followed mount, user and PID namespaces own leases.
+// Other descriptors expose immutable namespace identity and type.
 enum class ProcNamespaceKind : uint8_t { Mount, User, Pid, Net };
 static constexpr const char* ProcNamespaceNames[]{"mnt", "user", "pid", "net"};
 static constexpr uint32_t ProcNamespaceTypes[]{0x00020000, 0x10000000, CloneNewPid, CloneNewNet};
@@ -30,10 +30,13 @@ static int ProcAcquireNamespaceTask(uint16_t pid,uint64_t incarnation,uint16_t t
 struct ProcNamespaceDescriptor {
     VfsObject object;
     MountNamespace* mount;
+    UserNamespace* user;
+    const PidNamespace* pid;
+    VfsObject* bindParent;
     ProcNamespaceKind kind;
 };
 static int ProcReadNamespaceIdentity(Process* task, ProcNamespaceKind kind, uint64_t& identity,
-                                     MountNamespace*& mount)
+                                     MountNamespace*& mount, UserNamespace*& user, const PidNamespace*& pid)
 {
     switch(kind) {
         case ProcNamespaceKind::Mount: {
@@ -44,13 +47,14 @@ static int ProcReadNamespaceIdentity(Process* task, ProcNamespaceKind kind, uint
             FsSnapshotRelease(&fs);return error;
         }
         case ProcNamespaceKind::User: {
-            auto* scope=ProcessUserNamespaceAcquire(task);
-            identity=scope?scope->identity:0;
-            UserNamespaceRelease(scope);
+            user=ProcessUserNamespaceAcquire(task);
+            identity=user?user->identity:0;
             break;
         }
         case ProcNamespaceKind::Pid:
-            identity=PidNamespaceTag(ProcessPidView(task));
+            pid=ProcessPidView(task);
+            PidNamespaceRetain(pid);
+            identity=PidNamespaceTag(pid);
             break;
         case ProcNamespaceKind::Net:
             identity=ProcessNetworkScope(task);
@@ -65,7 +69,11 @@ static int ProcReadNamespaceIdentity(Process* task, ProcNamespaceKind kind, uint
 static void ProcNamespaceDestroy(VfsObject* object)
 {
     auto* value=static_cast<ProcNamespaceDescriptor*>(object->priv);
-    auto* mount=value->mount;kfree(value);VfsMountNamespaceHandleRelease(mount);
+    VfsObjectRelease(value->bindParent);
+    UserNamespaceRelease(value->user);
+    PidNamespaceRelease(value->pid);
+    VfsMountNamespaceHandleRelease(value->mount);
+    kfree(value);
 }
 static int ProcNamespaceStat(VfsObject* object,VnodeStat* out)
 {
@@ -84,9 +92,22 @@ static Vnode* ProcNamespaceOpen(VfsObject* object,int flags,int* error)
     if(!node) { *error=-12;return nullptr; }
     node->type=VnodeType::Namespace;node->backendObject=object;VfsObjectRetain(object);return node;
 }
+static int ProcNamespaceEntryParent(VfsObject* object, VfsObject** parent, char* name, uint32_t capacity)
+{
+    auto* value = static_cast<ProcNamespaceDescriptor*>(object->priv);
+    *parent = nullptr;
+    if (!value->bindParent) return -95;
+    constexpr char leaf[] = "user";
+    if (capacity < sizeof(leaf)) return -36;
+    memcpy(name, leaf, sizeof(leaf));
+    VfsObjectRetain(value->bindParent);
+    *parent = value->bindParent;
+    return 0;
+}
 static const VfsObjectOps g_procNamespaceOps={
     .destroy=ProcNamespaceDestroy,.stat=ProcNamespaceStat,.access=ProcNamespaceAccess,
     .lookup=nullptr,.parent=nullptr,.readlink=nullptr,.open=ProcNamespaceOpen,
+    .entry_parent=ProcNamespaceEntryParent,
 };
 int ProcFsOpenedNamespaceType(const Vnode* node)
 {
@@ -95,17 +116,41 @@ int ProcFsOpenedNamespaceType(const Vnode* node)
     return ProcNamespaceTypes[static_cast<unsigned>(value->kind)];
 }
 
+int ProcFsOpenedNamespaces(const Vnode* node, UserNamespace** user, const PidNamespace** pid)
+{
+    *user = nullptr;
+    *pid = nullptr;
+    if (!node || !node->backendObject || node->backendObject->ops != &g_procNamespaceOps)
+        return -22;
+    const auto* token = static_cast<const ProcNamespaceDescriptor*>(node->backendObject->priv);
+    if (token->kind == ProcNamespaceKind::User) *user = token->user;
+    else if (token->kind == ProcNamespaceKind::Pid) *pid = token->pid;
+    return ProcNamespaceTypes[static_cast<unsigned>(token->kind)];
+}
+
 static int ProcNamespaceObject(uint16_t pid,uint64_t incarnation,uint16_t tgid,uint64_t group,
-                               ProcNamespaceKind kind,VfsObject** out)
+                               ProcNamespaceKind kind,VfsObject** out,VfsObject* linkParent=nullptr)
 {
     *out=nullptr;Process* task=nullptr;
     if(int error=ProcAcquireNamespaceTask(pid,incarnation,tgid,group,&task))return error;
-    MountNamespace* mount=nullptr;uint64_t identity=0;
-    const int error=ProcReadNamespaceIdentity(task,kind,identity,mount);
-    ProcessUnref(task);if(error)return error;
-    auto* value=static_cast<ProcNamespaceDescriptor*>(kmalloc(sizeof(ProcNamespaceDescriptor)));
-    if(!value) {VfsMountNamespaceHandleRelease(mount);return -12;}
-    *value={{&g_procNamespaceOps,value,identity,1},mount,kind};
+    MountNamespace* mount=nullptr;
+    UserNamespace* user=nullptr;
+    const PidNamespace* view=nullptr;
+    uint64_t identity=0;
+    const int error=ProcReadNamespaceIdentity(task,kind,identity,mount,user,view);
+    ProcessUnref(task);
+    auto* value=error?nullptr:static_cast<ProcNamespaceDescriptor*>(kmalloc(sizeof(ProcNamespaceDescriptor)));
+    if(!value) {
+        UserNamespaceRelease(user);
+        PidNamespaceRelease(view);
+        VfsMountNamespaceHandleRelease(mount);
+        return error?error:-12;
+    }
+    // Only user namespace tokens have a bindable entry. Retain the original
+    // proc directory for mount reporting without re-resolving any pathname.
+    auto* bindParent=kind==ProcNamespaceKind::User?linkParent:nullptr;
+    VfsObjectRetain(bindParent);
+    *value={{&g_procNamespaceOps,value,identity,1},mount,user,view,bindParent,kind};
     *out=&value->object;return 0;
 }
 static int ProcNamespaceReadlink(uint16_t pid,uint64_t incarnation,uint16_t tgid,uint64_t group,

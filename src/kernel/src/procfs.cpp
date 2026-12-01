@@ -12,6 +12,7 @@
 // Linux /proc layout that busybox ps/top expect.
 
 #include "procfs.h"
+#include "boot_stick.h"
 #include "futex_waitv.h"
 extern "C" uint32_t FutexSnapshotTask(uint32_t pid, brook::FutexTaskSnapshot* out, uint32_t capacity);
 extern "C" uint32_t FutexDescribeSharedMappings(uint16_t pid, uint64_t incarnation, char* buffer, uint32_t capacity);
@@ -39,12 +40,49 @@ extern "C" uint32_t FutexDescribeSharedMappings(uint16_t pid, uint64_t incarnati
 #include "string.h"
 #include "ksym_addrs.h"
 #include "fd_table.h"
+#include "resource_limits.h"
 #include "proc_wait_info.h"
+#include "thread_diag.h"
+#include "syscall_strace.h"
+#include "inotify.h"
+#include "strong_random.h"
+#include "nv_gsp_live.h"
+
+uint64_t SoftRandU64();
 
 namespace brook {
 
 
 // ---- Helpers ----
+
+static constexpr char ProcBootIdPath[] = "sys/kernel/random/boot_id";
+static constexpr char ProcUserNsLimitPath[] = "sys/user/max_user_namespaces";
+static constexpr uint32_t ProcBootIdBytes = 37;
+static char g_procBootId[ProcBootIdBytes + 1];
+
+static void InitBootId()
+{
+    uint8_t bytes[16];
+    if (!StrongRandomBytes(bytes, sizeof(bytes))) {
+        // A boot ID is a public boot discriminator, not an authentication secret.
+        for (unsigned offset = 0; offset < sizeof(bytes); offset += 8) {
+            const auto word = SoftRandU64();
+            for (unsigned i = 0; i < 8; ++i) bytes[offset + i] = uint8_t(word >> (8 * i));
+        }
+    }
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    const char* hex = "0123456789abcdef";
+    auto* out = g_procBootId;
+    for (unsigned i = 0; i < sizeof(bytes); ++i) {
+        if (i == 4 || i == 6 || i == 8 || i == 10) *out++ = '-';
+        *out++ = hex[bytes[i] >> 4];
+        *out++ = hex[bytes[i] & 15];
+    }
+    *out = '\n';
+}
+
+
 
 static uint32_t ProcStrLen(const char* s)
 {
@@ -183,7 +221,7 @@ struct ProcPriv {
     UserNamespace* userNamespace;
     UserAuthority openedAuthority;
     uint8_t mapKind; // 1 UID, 2 GID, 3 setgroups; independent namespace lease
-    bool sysKernelDirectory;
+    uint8_t sysDirectory; // ProcSysDirectory: fixed /proc/sys and /proc/net listings
     bool commandLine;
     bool environment;     // /proc/<pid>/environ (commandLine set too): the environment strings
     uint32_t ownerUid;    // environ: readable by root or this uid only
@@ -256,9 +294,13 @@ static int ProcFileRead(Vnode* vn, void* buf, uint64_t len, uint64_t* offset)
         const uint32_t capacity=len>EXEC_ARG_BYTES?EXEC_ARG_BYTES:static_cast<uint32_t>(len);
         auto* staged=static_cast<uint8_t*>(kmalloc(capacity));
         if (!staged) { AddressSpaceUnref(space);return -12; }
-        const uint32_t copied=UserMappingReadArguments(space,*offset,staged,capacity,false,pp->environment);
+        const int result = pp->environment
+            ? static_cast<int>(UserMappingReadArguments(space, *offset, staged, capacity, false, true))
+            : UserMappingTryReadArguments(space, *offset, staged, capacity);
         AddressSpaceUnref(space);
+        if (result <= 0) { kfree(staged); return result; }
         // Destination can fault; no foreign AS gate or frame reference is held.
+        const auto copied = static_cast<uint32_t>(result);
         uint32_t delivered=copied;
         if (reinterpret_cast<uint64_t>(buf)<0x0000800000000000ULL)
             delivered=CopyToUserBytes(reinterpret_cast<uint64_t>(buf),staged,copied);
@@ -415,20 +457,141 @@ static Vnode* GenOverflowId()
     char* end=U64ToDec(text,UserIdOverflow);*end++='\n';*end=0;
     return MakeProcVnode(text,uint32_t(end-text));
 }
+static int ProcUserNsLimitRead(Vnode* node, void* buffer, uint64_t length, uint64_t* offset)
+{
+    const auto* opened = static_cast<ProcPriv*>(node->priv);
+    char text[16];
+    char* end = U64ToDec(text, ProcessUserNamespaceLimitRead(opened->userNamespace));
+    *end++ = '\n';
+    const uint64_t bytes = end - text;
+    if (*offset >= bytes) return 0;
+    if (length > bytes - *offset) length = bytes - *offset;
+    memcpy(buffer, text + *offset, length);
+    *offset += length;
+    return static_cast<int>(length);
+}
+static int ProcUserNsLimitWrite(Vnode* node, const void* data, uint64_t length, uint64_t* offset)
+{
+    if (*offset || !length || length > 16) return -22;
+    auto* opened = static_cast<ProcPriv*>(node->priv);
+    if (int error = ProcessUserNamespaceLimitWrite(opened->userNamespace, static_cast<const char*>(data), length))
+        return error;
+    *offset += length;
+    return static_cast<int>(length);
+}
+static int ProcUserNsLimitStat(Vnode* node, VnodeStat* stat)
+{
+    const int result = ProcFileStat(node, stat);
+    const auto* opened = static_cast<ProcPriv*>(node->priv);
+    stat->mode = opened->userNamespace ? 0100644 : 0100444;
+    stat->uid = opened->userNamespace ? opened->userNamespace->owner : 0;
+    return result;
+}
+static VnodeOps g_procUserNsLimitOps = {ProcFileOpen, ProcUserNsLimitRead, ProcUserNsLimitWrite,
+                                        nullptr, ProcFileClose, ProcUserNsLimitStat, nullptr};
+
+static Vnode* OpenProcUserNsLimit(int flags, int* error)
+{
+    auto* scope = ProcessUserNamespaceAcquire(ProcessCurrent());
+    if ((flags & (VFS_O_WRITE | VFS_O_READWRITE)) && !ProcessUserNamespaceLimitCanWrite(scope)) {
+        UserNamespaceRelease(scope);
+        *error = -13;
+        return nullptr;
+    }
+    auto* node = MakeProcVnode(nullptr, 0, false, &g_procUserNsLimitOps);
+    if (!node) {
+        UserNamespaceRelease(scope);
+        *error = -12;
+        return nullptr;
+    }
+    static_cast<ProcPriv*>(node->priv)->userNamespace = scope;
+    return node;
+}
+
+// Read-only reporting of Brook's fixed unmapped-ID policy. These values are
+// shared with credential conversion, not mutable sysctl compatibility stubs.
+static Vnode* GenBootId()
+{
+    auto* text = static_cast<char*>(kmalloc(sizeof(g_procBootId)));
+    if (!text) return nullptr;
+    memcpy(text, g_procBootId, sizeof(g_procBootId));
+    return MakeProcVnode(text, ProcBootIdBytes);
+}
+
+// Fixed listings: /proc/sys, sys/kernel, sys/fs, sys/fs/inotify and /proc/net.
+enum ProcSysDirectory : uint8_t { ProcSysRoot, ProcSysKernel, ProcSysFs, ProcSysFsInotify, ProcNetDirectory, ProcSysRandom, ProcSysUser };
+static const char* const g_procNetNames[]={"dev","tcp","udp","sockstat","route","if_inet6"};
+static constexpr uint32_t ProcNetFiles=sizeof(g_procNetNames)/sizeof(*g_procNetNames);
+// Order matches InotifyLimitValue's index.
+static const char* const g_procInotifyNames[]={"max_queued_events","max_user_instances","max_user_watches"};
+// file-max describes the aggregate capacity of the fixed per-task fd tables.
+// nr_open is the maximum accepted hard RLIMIT_NOFILE, a separate limit.
+static constexpr struct {
+    const char* name;
+    uint64_t value;
+} g_procFsLimits[] = {
+    {"file-max", uint64_t(MAX_PROCESSES) * MAX_FDS},
+    {"nr_open", RlimitNrOpen},
+};
+static constexpr uint32_t ProcFsLimitCount = sizeof(g_procFsLimits) / sizeof(*g_procFsLimits);
+
+static int ProcFsLimitIndex(const char* name)
+{
+    for (uint32_t i = 0; i < ProcFsLimitCount; ++i)
+        if (!strcmp(name, g_procFsLimits[i].name)) return static_cast<int>(i);
+    return -1;
+}
+
+static int ProcFsLimitPathIndex(const char* path)
+{
+    static constexpr char prefix[] = "sys/fs/";
+    if (strncmp(path, prefix, sizeof(prefix) - 1)) return -1;
+    return ProcFsLimitIndex(path + sizeof(prefix) - 1);
+}
+
 static int ProcSysReaddir(Vnode* node,DirEntry* out,uint32_t* cookie)
 {
-    const bool kernel=static_cast<ProcPriv*>(node->priv)->sysKernelDirectory;
-    const char* names[]={"overflowuid","overflowgid"};
-    if(*cookie>=(kernel?2u:1u))return 0;
-    *out={};ProcStrCopy(out->name,kernel?names[*cookie]:"kernel",sizeof(out->name));
-    out->isDir=!kernel;++*cookie;return 1;
+    static const char* const root[]={"kernel","fs","user"};
+    static const char* const kernel[]={"overflowuid","overflowgid","random"};
+    static const char* const fs[]={"inotify"};
+    struct Listing { const char* const* names; uint32_t count; bool directories; };
+    static const char* const random[]={"boot_id"};
+    static const char* const user[]={"max_user_namespaces"};
+    const Listing listings[]={{root,3,true},{kernel,3,false},{fs,1,true},{g_procInotifyNames,3,false},{g_procNetNames,ProcNetFiles,false},{random,1,false},{user,1,false}};
+    const uint8_t which=static_cast<ProcPriv*>(node->priv)->sysDirectory;
+    if(which>=sizeof(listings)/sizeof(*listings))return 0;
+    const auto& listing=listings[which];
+    if (which == ProcSysFs && *cookie > 0) {
+        const uint32_t index = *cookie - 1;
+        if (index >= ProcFsLimitCount) return 0;
+        *out = {};
+        ProcStrCopy(out->name, g_procFsLimits[index].name, sizeof(out->name));
+        ++*cookie;
+        return 1;
+    }
+    if(*cookie>=listing.count)return 0;
+    *out={};ProcStrCopy(out->name,listing.names[*cookie],sizeof(out->name));
+    out->isDir=listing.directories || (which==ProcSysKernel && *cookie==2);++*cookie;return 1;
 }
 static VnodeOps g_procSysDirOps={ProcFileOpen,ProcDirRead,ProcFileWrite,ProcSysReaddir,ProcDirClose,ProcDirStat,nullptr};
-static Vnode* MakeProcSysDirectory(bool kernel)
+static Vnode* MakeProcSysDirectory(uint8_t which)
 {
     auto* node=MakeProcVnode(nullptr,0,true,&g_procSysDirOps);
-    if(node)static_cast<ProcPriv*>(node->priv)->sysKernelDirectory=kernel;
+    if(node)static_cast<ProcPriv*>(node->priv)->sysDirectory=which;
     return node;
+}
+static Vnode* GenProcLimit(uint64_t value)
+{
+    char* text=static_cast<char*>(kmalloc(22));if(!text)return nullptr;
+    char* end=U64ToDec(text,value);*end++='\n';*end=0;
+    return MakeProcVnode(text,uint32_t(end-text));
+}
+static int ProcInotifyLimitIndex(const char* path)
+{
+    static constexpr char prefix[]="sys/fs/inotify/";
+    if(strncmp(path,prefix,sizeof(prefix)-1))return -1;
+    for(uint32_t i=0;i<3;++i)if(!strcmp(path+sizeof(prefix)-1,g_procInotifyNames[i]))return static_cast<int>(i);
+    return -1;
 }
 static bool ProcOverflowPath(const char* path)
 {
@@ -561,6 +724,18 @@ static Vnode* GenAppSnapshot()
         uint32_t(state.error),state.source[0]?state.source:"-",hash);
     return MakeProcVnode(buf,n);
 }
+
+#ifdef BROOK_NV_GSP
+// /proc/brook_gpu — the RTX telemetry sampler's newest sample (nv_gpu_telemetry.h): "key value"
+// lines; "valid 0" before the first sample or without GSP-RM.
+static Vnode* GenBrookGpu()
+{
+    constexpr uint32_t cap = 2048;
+    auto* buf = static_cast<char*>(kmalloc(cap));
+    if (!buf) return nullptr;
+    return MakeProcVnode(buf, NvGpuTelemetryProcText(buf, cap));
+}
+#endif
 
 // /proc/uptime — seconds idle_seconds
 static Vnode* GenUptime()
@@ -768,15 +943,16 @@ static Vnode* GenPidStat(const ProcessSnapshot& proc)
     uint32_t n = ProcFmt(buf, 512,
         "%u (%s) %c %u %u %u 0 -1 0 "
         "0 0 0 0 %lu %lu 0 0 "
-        "20 0 %u 0 0 %lu %lu "
-        "0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 "
-        "0 0 0 0 0 0 0 0 0 0\n",
+        "%d %d %u 0 0 %lu %lu "
+        "0 0 0 0 0 0 0 0 0 0 0 0 0 0 %d %u %u "
+        "0 0 0 0 0 0 0 0 0 0 0\n",
         proc.viewTid ? proc.viewTid : proc.pid, proc.name, StateChar(proc.state),
         proc.viewTid ? proc.viewParent : proc.parentPid,
         proc.viewTid ? proc.viewGroup : proc.pgid,
         proc.viewTid ? proc.viewSession : proc.sid,
-        utime, stime, proc.threadCount,
-        vsize, rss);
+        utime, stime, proc.realtimePriority ? -1 - int(proc.realtimePriority) : 20 + int(proc.nice),
+        int(proc.nice), proc.threadCount, vsize, rss, proc.runningOnCpu < 0 ? 0 : proc.runningOnCpu,
+        unsigned(proc.realtimePriority), unsigned(proc.schedulingPolicy));
 
     return MakeProcVnode(buf, n);
 }
@@ -792,6 +968,7 @@ static Vnode* GenPidStatus(const ProcessSnapshot& proc)
         "State:\t%s (%s)\n"
         "Tgid:\t%u\n"
         "Pid:\t%u\n"
+        "BrookIncarnation:\t%lu\n"
         "PPid:\t%u\n"
         "Pgid:\t%u\n"
         "Sid:\t%u\n"
@@ -804,6 +981,7 @@ static Vnode* GenPidStatus(const ProcessSnapshot& proc)
         StateStr(proc.state), proc.name,
         proc.viewTid ? proc.viewTgid : proc.tgid,
         proc.viewTid ? proc.viewTid : proc.pid,
+        proc.incarnation,
         proc.viewTid ? proc.viewParent : proc.parentPid,
         proc.viewTid ? proc.viewGroup : proc.pgid,
         proc.viewTid ? proc.viewSession : proc.sid,
@@ -812,6 +990,12 @@ static Vnode* GenPidStatus(const ProcessSnapshot& proc)
         ProcessReportId(ProcessCurrent(),true,proc.gid),ProcessReportId(ProcessCurrent(),true,proc.egid),
         ProcessReportId(ProcessCurrent(),true,proc.sgid),ProcessReportId(ProcessCurrent(),true,proc.egid),
         proc.threadCount, unsigned(proc.noNewPrivs), proc.seccompFiltered ? 2u : 0u);
+
+    // Linux starts this list at the PID namespace of the proc mount.
+    n += ProcFmt(buf + n, ProcStatusCapacity - n, "NSpid:");
+    for (unsigned i = 0; i < proc.namespaceTidCount; ++i)
+        n += ProcFmt(buf + n, ProcStatusCapacity - n, "\t%u", proc.namespaceTids[i]);
+    n += ProcFmt(buf + n, ProcStatusCapacity - n, "\n");
 
     auto* node = MakeProcVnode(buf, n);
     if (node) {
@@ -836,8 +1020,6 @@ static_assert(ProcFd::Pipe==int(FdType::Pipe) && ProcFd::Socket==int(FdType::Soc
               ProcFd::BlockDevice==int(FdType::BlockDevice) && ProcFd::NetlinkSocket==int(FdType::NetlinkSocket),
               "proc_wait_info.h FdType mirror");
 
-static bool SnapshotInWait(const ProcessSnapshot& s)
-{ return s.state == ProcessState::Blocked || s.state == ProcessState::Stopped; }
 
 void ProcDescribeWait(const ProcessSnapshot& snap, ProcWaitDescription* out)
 {
@@ -877,7 +1059,9 @@ static Vnode* GenPidSyscall(const ProcessSnapshot& proc)
 {
     auto* buf = static_cast<char*>(kmalloc(256));
     if (!buf) return nullptr;
-    const bool running = !SnapshotInWait(proc) || proc.kernelThread;
+    // Inside a syscall, running or blocked, per the entry stamp; otherwise
+    // the task is in user mode and its live user registers are unknown here.
+    const bool running = proc.kernelThread || !ThreadDiagIsInSyscall(proc.syscallEntryMs);
     uint32_t n = ProcFormatSyscall(buf, 256, running, proc.syscallNr, proc.syscallArgs,
                                    proc.syscallSp, proc.syscallPc);
     return MakeProcVnode(buf, n);
@@ -899,6 +1083,145 @@ static Vnode* GenPidWchan(const ProcessSnapshot& proc)
     else
         n = ProcFmt(buf, 128, "%s", wait.kind);
     return MakeProcVnode(buf, n);
+}
+
+// ---- Per-thread names and syscall histogram (thread_diag.h) ----
+
+// Linux reports the per-thread comm in stat field 2 and status Name:.
+static void ProcApplyComm(ProcessSnapshot& view)
+{
+    if (!view.comm[0]) return;
+    char comm[ThreadDiagCommLen];
+    ThreadDiagComm(view.comm, view.name, comm);
+    for (uint32_t i = 0; i < sizeof(view.name); ++i) view.name[i] = i < sizeof(comm) ? comm[i] : 0;
+}
+static Vnode* GenPidStatComm(const ProcessSnapshot& proc)
+{ ProcessSnapshot view = proc; ProcApplyComm(view); return GenPidStat(view); }
+static Vnode* GenPidStatusComm(const ProcessSnapshot& proc)
+{ ProcessSnapshot view = proc; ProcApplyComm(view); return GenPidStatus(view); }
+
+// Copy at most `capacity` bytes of a procfs write from a user or kernel buffer.
+static uint32_t ProcCopyWrite(void* out, const void* data, uint64_t length, uint32_t capacity)
+{
+    const uint32_t n = length < capacity ? static_cast<uint32_t>(length) : capacity;
+    const uint64_t address = reinterpret_cast<uint64_t>(data);
+    if (address < 0x0000800000000000ULL) return static_cast<uint32_t>(CopyFromUserBytes(out, address, n));
+    memcpy(out, data, n);
+    return n;
+}
+
+// Live task named by an open procfs file, or null when it is gone.
+static Process* ProcTaskReference(const ProcPriv* pp)
+{
+    Process* target = pp ? SchedulerFindProcessReference(pp->pid) : nullptr;
+    if (target && (target->incarnation != pp->incarnation || target->state == ProcessState::Terminated)) {
+        ProcessUnref(target); return nullptr;
+    }
+    return target;
+}
+
+static int ProcWritableStat(Vnode* vn, VnodeStat* st)
+{
+    const int result = ProcFileStat(vn, st);
+    st->mode = 0100644;
+    return result;
+}
+
+// comm write: as Linux comm_write, only a task of the caller's thread group.
+static int ProcCommWrite(Vnode* vn, const void* data, uint64_t length, uint64_t* offset)
+{
+    char raw[ThreadDiagCommLen] = {};
+    const uint32_t copied = ProcCopyWrite(raw, data, length, ThreadDiagCommLen - 1);
+    if (length && !copied) return -14;
+    Process* caller = ProcessCurrent();
+    Process* target = ProcTaskReference(static_cast<ProcPriv*>(vn->priv));
+    if (!target) return -3;
+    int result = static_cast<int>(length);
+    if (!caller || caller->tgid != target->tgid) result = -22;
+    else {
+        char comm[ThreadDiagCommLen];
+        ThreadDiagCommFromWrite(raw, copied, comm);
+        for (uint32_t i = 0; i < ThreadDiagCommLen; ++i) target->comm[i] = comm[i];
+    }
+    ProcessUnref(target);
+    if (result > 0) *offset += static_cast<uint64_t>(result);
+    return result;
+}
+
+// brook_syscalls write: any write resets the task's histogram (owner or root).
+static int ProcSyscallCountsWrite(Vnode* vn, const void*, uint64_t length, uint64_t* offset)
+{
+    Process* caller = ProcessCurrent();
+    Process* target = ProcTaskReference(static_cast<ProcPriv*>(vn->priv));
+    if (!target) return -3;
+    int result = static_cast<int>(length ? length : 1);
+    if (!caller || (caller->euid && caller->euid != target->euid)) result = -13;
+    else {
+        for (uint32_t i = 0; i < ThreadDiagSyscallSlots; ++i)
+            __atomic_store_n(&target->syscallCounts[i], 0u, __ATOMIC_RELAXED);
+        __atomic_store_n(&target->syscallCountsResetMs, ApicTickCount(), __ATOMIC_RELAXED);
+    }
+    ProcessUnref(target);
+    if (result > 0) *offset += length;
+    return result;
+}
+
+// O_TRUNC (shell redirection) is accepted and ignored, as on Linux.
+static int ProcIgnoreTruncate(Vnode*, uint64_t) { return 0; }
+static VnodeOps g_procCommOps = {
+    ProcFileOpen, ProcFileRead, ProcCommWrite, nullptr, ProcFileClose, ProcWritableStat, nullptr,
+    nullptr, nullptr, ProcIgnoreTruncate
+};
+static VnodeOps g_procSyscallCountsOps = {
+    ProcFileOpen, ProcFileRead, ProcSyscallCountsWrite, nullptr, ProcFileClose, ProcWritableStat, nullptr,
+    nullptr, nullptr, ProcIgnoreTruncate
+};
+
+static Vnode* ProcTaskFile(char* buf, uint32_t n, VnodeOps* ops, const ProcessSnapshot& proc)
+{
+    Vnode* node = MakeProcVnode(buf, n, false, ops);
+    if (node) {
+        auto* pp = static_cast<ProcPriv*>(node->priv);
+        pp->pid = proc.pid; pp->tgid = proc.tgid;
+        pp->incarnation = proc.incarnation; pp->groupIncarnation = proc.groupIncarnation;
+    }
+    return node;
+}
+
+// /proc/[pid]/comm and /proc/[pid]/task/[tid]/comm: the 15-character comm.
+static Vnode* GenPidComm(const ProcessSnapshot& proc)
+{
+    auto* buf = static_cast<char*>(kmalloc(32));
+    if (!buf) return nullptr;
+    char comm[ThreadDiagCommLen];
+    ThreadDiagComm(proc.comm, proc.name, comm);
+    const uint32_t n = ProcFmt(buf, 32, "%s\n", comm);
+    return ProcTaskFile(buf, n, &g_procCommOps, proc);
+}
+
+// /proc/[pid]/task/[tid]/brook_syscalls (Brook): "nr count name" by count.
+static Vnode* GenPidSyscallCounts(const ProcessSnapshot& proc)
+{
+    constexpr uint32_t Capacity = 16 * 1024;
+    auto* counts = static_cast<uint32_t*>(kmalloc(sizeof(uint32_t) * ThreadDiagSyscallSlots));
+    auto* buf = static_cast<char*>(kmalloc(Capacity));
+    if (!counts || !buf) { kfree(counts); kfree(buf); return nullptr; }
+    uint64_t resetMs = 0;
+    if (Process* target = SchedulerFindProcessReference(proc.pid)) {
+        if (target->incarnation == proc.incarnation) {
+            for (uint32_t i = 0; i < ThreadDiagSyscallSlots; ++i)
+                counts[i] = __atomic_load_n(&target->syscallCounts[i], __ATOMIC_RELAXED);
+            resetMs = __atomic_load_n(&target->syscallCountsResetMs, __ATOMIC_RELAXED);
+        } else memset(counts, 0, sizeof(uint32_t) * ThreadDiagSyscallSlots);
+        ProcessUnref(target);
+    } else memset(counts, 0, sizeof(uint32_t) * ThreadDiagSyscallSlots);
+    const uint64_t now = ApicTickCount();
+    const bool inside = ThreadDiagIsInSyscall(proc.syscallEntryMs);
+    const uint32_t n = ThreadDiagFormatHistogram(counts, now > resetMs ? now - resetMs : 0,
+        inside ? proc.syscallNr : ~uint64_t{0}, ThreadDiagElapsedMs(proc.syscallEntryMs, now),
+        [](uint64_t nr) { return SyscallNameOrNull(nr); }, buf, Capacity);
+    kfree(counts);
+    return ProcTaskFile(buf, n, &g_procSyscallCountsOps, proc);
 }
 
 // /proc/[pid]/futex (Brook) — queued futex/futex_waitv nodes of the task or
@@ -1066,6 +1389,46 @@ static int ProcAcquireFsTarget(uint16_t pid,uint64_t incarnation,uint16_t tgid,u
               (live->isThread?live->leaderIncarnation:live->incarnation)==group?ProcessFsSnapshot(live,out):-2;
     ProcessUnref(live);return error;
 }
+// A session broker can open a dumpable same-credential peer's root to
+// identify that peer. Only callers with the initial filesystem root and
+// PID view may do this, including when they can see another /proc mount.
+// Keep the other magic links scoped to the original thread-group policy.
+static int ProcAcquirePeerRoot(uint16_t pid,uint64_t incarnation,FsSnapshot* out)
+{
+    auto* self = ProcessCurrent();
+    if (!self || ProcessPidView(self)) return -13;
+    FsSnapshot caller{};
+    int error = ProcessFsSnapshot(self,&caller);
+    const bool hostRoot = !error && VfsPathIsInitialRootFromCallback(caller.root);
+    FsSnapshotRelease(&caller);
+    if (!hostRoot) return -13;
+    auto* target = SchedulerFindProcessReference(pid);
+    if (!target) return -2;
+    bool exists = false;
+    auto* space = SchedulerReferenceProcessAddressSpace(pid,incarnation,&exists);
+    error = -2;
+    if (target->incarnation == incarnation && space) {
+        error = -13;
+        if (ProcessCanInspectPeerRoot(self,target) &&
+            __atomic_load_n(&space->dumpable,__ATOMIC_ACQUIRE)) {
+            error = ProcessFsSnapshot(target,out);
+            if (!error) {
+                auto* current = SchedulerReferenceProcessAddressSpace(pid,incarnation,&exists);
+                const bool valid = current == space &&
+                    __atomic_load_n(&space->dumpable,__ATOMIC_ACQUIRE) &&
+                    ProcessCanInspectPeerRoot(self,target);
+                AddressSpaceUnref(current);
+                if (!valid) {
+                    FsSnapshotRelease(out);
+                    error = -13;
+                }
+            }
+        }
+    }
+    AddressSpaceUnref(space);
+    ProcessUnref(target);
+    return error;
+}
 // Legacy proc content generation is reporting only; normal following uses the
 // retained magic-link target below. Called within a VFS namespace transaction.
 static Vnode* GenPidRoot(const ProcessSnapshot& proc)
@@ -1189,10 +1552,10 @@ static Vnode* GenNetDev()
     if (!buf) return nullptr;
 
     char* p = buf;
-    p = AppendStr(p, "Inter-|   Receive                            "
+    p = AppendStr(p, "Inter-|   Receive                                                "
                      "|  Transmit\n");
-    p = AppendStr(p, " face |bytes    packets errs drop fifo frame "
-                     "|bytes    packets errs drop fifo colls carrier\n");
+    p = AppendStr(p, " face |bytes    packets errs drop fifo frame compressed multicast"
+                     "|bytes    packets errs drop fifo colls carrier compressed\n");
 
     p = AppendStr(p, "    lo: 0 0 0 0 0 0 0 0  0 0 0 0 0 0 0 0\n");
     uint32_t count = ProcessNetworkScope(ProcessCurrent()) ? 0 : NetIfCount();
@@ -1207,11 +1570,11 @@ static Vnode* GenNetDev()
         p = U64ToDec(p, nif->rxBytes);
         *p++ = ' ';
         p = U64ToDec(p, nif->rxPackets);
-        p = AppendStr(p, " 0 0 0 0  ");
+        p = AppendStr(p, " 0 0 0 0 0 0 ");
         p = U64ToDec(p, nif->txBytes);
         *p++ = ' ';
         p = U64ToDec(p, nif->txPackets);
-        p = AppendStr(p, " 0 0 0 0 0\n");
+        p = AppendStr(p, " 0 0 0 0 0 0\n"); // 8 receive and 8 transmit columns
     }
 
     *p = '\0';
@@ -1367,6 +1730,60 @@ static Vnode* GenNetUdp()
 
     *p = '\0';
     return MakeProcVnode(buf, static_cast<uint32_t>(p - buf));
+}
+
+// ---- /proc/net/route — IPv4 main table (Linux fib_route_seq_show format) ----
+
+static char* AppendHex32(char* p, uint32_t value, unsigned digits)
+{
+    static const char hex[]="0123456789ABCDEF";
+    for (int shift = int(digits) * 4 - 4; shift >= 0; shift -= 4) *p++ = hex[(value >> shift) & 15];
+    return p;
+}
+static char* AppendRouteLine(char* p, const char* name, uint32_t destination, uint32_t gateway,
+                             uint32_t flags, uint32_t mask)
+{
+    char* start = p;
+    p = AppendStr(p, name); *p++ = '\t';
+    p = AppendHex32(p, destination, 8); *p++ = '\t';
+    p = AppendHex32(p, gateway, 8); *p++ = '\t';
+    p = AppendHex32(p, flags, 4);
+    p = AppendStr(p, "\t0\t0\t0\t");
+    p = AppendHex32(p, mask, 8);
+    p = AppendStr(p, "\t0\t0\t0");
+    while (p - start < 127) *p++ = ' ';
+    *p++ = '\n';
+    return p;
+}
+static Vnode* GenNetRoute()
+{
+    InterfaceView views[5]{};
+    const uint32_t count = NetInterfaceViews(views, 5, ProcessNetworkScope(ProcessCurrent()));
+    auto* buf = static_cast<char*>(kmalloc(128 * (1 + 2 * 5)));
+    if (!buf) return nullptr;
+    char* p = buf;
+    const char* header = "Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT";
+    char* start = p;
+    p = AppendStr(p, header);
+    while (p - start < 127) *p++ = ' ';
+    *p++ = '\n';
+    // Values print the in-memory (network-order) word, as Linux does.
+    for (uint32_t i = 0; i < count; ++i) {
+        const auto& v = views[i];
+        if (!v.address || v.hardwareType == 772) continue;
+        if (v.gateway) p = AppendRouteLine(p, v.name, 0, v.gateway, 0x0003, 0); // RTF_UP|RTF_GATEWAY
+        p = AppendRouteLine(p, v.name, v.address & v.netmask, 0, 0x0001, v.netmask);
+    }
+    *p = '\0';
+    return MakeProcVnode(buf, static_cast<uint32_t>(p - buf));
+}
+// ---- /proc/net/if_inet6 — Brook has no IPv6 addresses ----
+static Vnode* GenNetIfInet6()
+{
+    auto* buf = static_cast<char*>(kmalloc(1));
+    if (!buf) return nullptr;
+    buf[0] = 0;
+    return MakeProcVnode(buf, 0);
 }
 
 // ---- /proc/net/sockstat — socket count summary ----
@@ -1657,10 +2074,47 @@ struct ProcGlobalEntry {
     Vnode* (*gen)();
 };
 
+static Vnode* GenBrookBootPartitions()
+{
+    auto* rows = static_cast<BootStickGptEntry*>(kmalloc(BootStickGptEntryLimit * sizeof(BootStickGptEntry)));
+    if (!rows) return nullptr;
+    char disk[6]{};
+    const int count = BootStickGptEntries(rows, BootStickGptEntryLimit, disk);
+    // Each row fits in 128 bytes, including a 36-character label and GUID,
+    // three decimal fields and delimiters.
+    auto* buf = static_cast<char*>(kmalloc(128 * (BootStickGptEntryLimit + 1)));
+    if (!buf) { kfree(rows); return nullptr; }
+    char* p = buf;
+    if (count < 0) {
+        p = AppendStr(p, "error\t");
+        p = AppendU64(p, uint64_t(-count));
+        *p++ = '\n';
+    } else {
+        p = AppendStr(p, "disk\tentry\ttype_guid\tfirst_lba\tlast_lba\tloader\tgpt_label\n");
+        for (int i = 0; i < count; ++i) {
+            const auto& row = rows[i];
+            p = AppendStr(p, disk); *p++ = '\t';
+            p = AppendU64(p, row.number); *p++ = '\t';
+            p = AppendStr(p, row.type); *p++ = '\t';
+            p = AppendU64(p, row.first); *p++ = '\t';
+            p = AppendU64(p, row.last); *p++ = '\t';
+            *p++ = row.loaderVolume ? '1' : '0'; *p++ = '\t';
+            p = AppendStr(p, row.name); *p++ = '\n';
+        }
+    }
+    *p = 0;
+    kfree(rows);
+    return MakeProcVnode(buf, static_cast<uint32_t>(p - buf));
+}
+
 static ProcGlobalEntry g_globalEntries[] = {
     { "stat",    GenStat },
     { "meminfo", GenMeminfo },
     { "brook_app_snapshot", GenAppSnapshot },
+    { "brook_boot_partitions", GenBrookBootPartitions },
+#ifdef BROOK_NV_GSP
+    { "brook_gpu", GenBrookGpu },
+#endif
     { "uptime",  GenUptime },
     { "version", GenVersion },
     { "loadavg", GenLoadavg },
@@ -1682,9 +2136,9 @@ struct ProcPidEntry {
 };
 
 static ProcPidEntry g_pidEntries[] = {
-    { "stat",    GenPidStat },
+    { "stat",    GenPidStatComm },
     { "statm",   GenPidStatm },
-    { "status",  GenPidStatus },
+    { "status",  GenPidStatusComm },
     { "cmdline", GenPidCmdline },
     { "maps",    GenPidMaps },
     { "exe",     GenPidExe },
@@ -1698,6 +2152,8 @@ static ProcPidEntry g_pidEntries[] = {
     { "environ", GenPidEnviron },   // appended: retained entry indices stay valid
     { "futex",   GenPidFutex },
     { "shmframes", GenPidShmFrames },
+    { "comm",    GenPidComm },          // writable (thread_diag.h)
+    { "brook_syscalls", GenPidSyscallCounts }, // writable: any write resets
 };
 static constexpr uint32_t NUM_PID_ENTRIES = sizeof(g_pidEntries) / sizeof(g_pidEntries[0]);
 
@@ -1777,7 +2233,7 @@ static Vnode* MakePidDirectory(const ProcLookup& path, VnodeOps* ops)
 
 static Vnode* MakeProcNsDirectory(const ProcessSnapshot&);
 
-void ProcFsInit() { SerialPuts("procfs: initialised\n"); }
+void ProcFsInit() { InitBootId(); SerialPuts("procfs: initialised\n"); }
 
 static uint8_t ProcMapKind(const char* name) {
     return StrEqProc(name,"uid_map")?1:StrEqProc(name,"gid_map")?2:StrEqProc(name,"setgroups")?3:0;
@@ -1797,15 +2253,24 @@ static Vnode* GenPidUserMap(const ProcessSnapshot& snap,uint8_t kind) {
     auto* vn=MakeUserMapVnode(ns,kind);UserNamespaceRelease(ns);return vn;
 }
 
-Vnode* ProcFsOpen(const char* relPath, int /*flags*/)
+Vnode* ProcFsOpen(const char* relPath, int flags)
 {
     PathBuffer resolved;
     if(!resolved.allocate() || !ResolveProcPath(relPath,resolved,resolved.capacity()))return nullptr;
     if (!resolved[0]) return ProcFsOpenDir(resolved);
     for (uint32_t i = 0; i < NUM_GLOBAL; ++i)
         if (StrEqProc(resolved, g_globalEntries[i].name)) return g_globalEntries[i].gen();
+    if(StrEqProc(resolved,ProcBootIdPath))return GenBootId();
+    if(StrEqProc(resolved,ProcUserNsLimitPath)) { int error; return OpenProcUserNsLimit(flags,&error); }
     if(ProcOverflowPath(resolved))return GenOverflowId();
-    if(StrEqProc(resolved,"sys") || StrEqProc(resolved,"sys/kernel"))return ProcFsOpenDir(resolved);
+    if(StrEqProc(resolved,"sys") || StrEqProc(resolved,"sys/kernel") || StrEqProc(resolved,"sys/fs") ||
+       StrEqProc(resolved,"sys/fs/inotify") || StrEqProc(resolved,"sys/user") ||
+       StrEqProc(resolved,"sys/kernel/random") || StrEqProc(resolved,"net"))return ProcFsOpenDir(resolved);
+    if(int limit=ProcInotifyLimitIndex(resolved);limit>=0)return GenProcLimit(InotifyLimitValue(uint32_t(limit)));
+    if (int limit = ProcFsLimitPathIndex(resolved); limit >= 0)
+        return GenProcLimit(g_procFsLimits[limit].value);
+    if (StrEqProc(resolved, "net/route")) return GenNetRoute();
+    if (StrEqProc(resolved, "net/if_inet6")) return GenNetIfInet6();
     if (StrEqProc(resolved, "net/dev")) return GenNetDev();
     if (StrEqProc(resolved, "net/tcp")) return GenNetTcp();
     if (StrEqProc(resolved, "net/udp")) return GenNetUdp();
@@ -1826,14 +2291,33 @@ int ProcFsStatPath(const char* relPath, VnodeStat* st)
     PathBuffer resolved;
     if(!resolved.allocate())return -12;
     if(!ResolveProcPath(relPath,resolved,resolved.capacity()))return -1;
+    if (StrEqProc(resolved, ProcBootIdPath)) {
+        *st = {};
+        st->mode = 0100444; st->size = ProcBootIdBytes; st->nlink = 1;
+        return 0;
+    }
+    if (StrEqProc(resolved, ProcUserNsLimitPath)) {
+        *st = {};
+        auto* scope = ProcessUserNamespaceAcquire(ProcessCurrent());
+        st->mode = scope ? 0100644 : 0100444;
+        st->uid = scope ? scope->owner : 0;
+        st->nlink = 1;
+        UserNamespaceRelease(scope);
+        return 0;
+    }
+    if (ProcFsLimitPathIndex(resolved) >= 0) { st->size = 0; st->mode = 0100444; st->isDir = false; return 0; }
     if(ProcOverflowPath(resolved)) {st->size=6;st->mode=0100444;st->isDir=false;return 0;}
-    if (!resolved[0] || StrEqProc(resolved, "net") || StrEqProc(resolved,"sys") || StrEqProc(resolved,"sys/kernel"))
+    if (!resolved[0] || StrEqProc(resolved, "net") || StrEqProc(resolved,"sys") || StrEqProc(resolved,"sys/kernel") ||
+        StrEqProc(resolved,"sys/fs") || StrEqProc(resolved,"sys/fs/inotify") ||
+        StrEqProc(resolved,"sys/kernel/random") || StrEqProc(resolved,"sys/user"))
     { st->size = 0; st->isDir = true; st->nlink = 2; return 0; }
     for (uint32_t i = 0; i < NUM_GLOBAL; ++i)
         if (StrEqProc(resolved, g_globalEntries[i].name))
         { st->size = 0; st->isDir = false; return 0; }
     if (StrEqProc(resolved, "net/dev") || StrEqProc(resolved, "net/tcp") ||
-        StrEqProc(resolved, "net/udp") || StrEqProc(resolved, "net/sockstat"))
+        StrEqProc(resolved, "net/udp") || StrEqProc(resolved, "net/sockstat") ||
+        StrEqProc(resolved, "net/route") || StrEqProc(resolved, "net/if_inet6") ||
+        ProcInotifyLimitIndex(resolved) >= 0)
     { st->size = 0; st->isDir = false; return 0; }
     ProcLookup path;
     if (!LookupProcPid(resolved, &path)) return -1;
@@ -1860,8 +2344,13 @@ Vnode* ProcFsOpenDir(const char* relPath)
     PathBuffer resolved;
     if(!resolved.allocate() || !ResolveProcPath(relPath,resolved,resolved.capacity()))return nullptr;
     if (!resolved[0]) return MakeProcVnode(nullptr, 0, true, &g_procRootDirOps);
-    if(StrEqProc(resolved,"sys"))return MakeProcSysDirectory(false);
-    if(StrEqProc(resolved,"sys/kernel"))return MakeProcSysDirectory(true);
+    if(StrEqProc(resolved,"sys"))return MakeProcSysDirectory(ProcSysRoot);
+    if(StrEqProc(resolved,"sys/kernel"))return MakeProcSysDirectory(ProcSysKernel);
+    if(StrEqProc(resolved,"sys/kernel/random"))return MakeProcSysDirectory(ProcSysRandom);
+    if(StrEqProc(resolved,"sys/user"))return MakeProcSysDirectory(ProcSysUser);
+    if(StrEqProc(resolved,"sys/fs"))return MakeProcSysDirectory(ProcSysFs);
+    if(StrEqProc(resolved,"sys/fs/inotify"))return MakeProcSysDirectory(ProcSysFsInotify);
+    if(StrEqProc(resolved,"net"))return MakeProcSysDirectory(ProcNetDirectory);
     ProcLookup path;
     if (!LookupProcPid(resolved, &path)) return nullptr;
     if (path.taskRoot) return MakePidDirectory(path, &g_procTaskDirOps);
@@ -1891,28 +2380,17 @@ static int ProcRootReaddir(Vnode* vn, DirEntry* out, uint32_t* cookie)
     if(idx==NUM_GLOBAL) {
         *out={};ProcStrCopy(out->name,"sys",sizeof(out->name));out->isDir=true;*cookie=idx+1;return 1;
     }
-    // Then: PID directories — use indexed lookup to avoid large heap allocation
-    uint32_t pidIdx = idx - NUM_GLOBAL - 1;
-    uint32_t pid;
-    uint32_t next = idx + 1;
-    if (const auto* view = ProcOpenedPidView(vn)) {
-        ProcessSnapshot snapshot{};
-        if (!SchedulerSnapshotProcView(view, 0, pidIdx + 1, 0, 0, true, &snapshot)) return 0;
-        pid = snapshot.viewTid;
-        next = pid + NUM_GLOBAL + 1;
-    } else {
-        uint16_t globalPid = 0;
-        if (!SchedulerGetPidByIndex(pidIdx, &globalPid)) return 0;
-        pid = globalPid;
-    }
-
-    char pidStr[16];
-    char* p = U64ToDec(pidStr, pid);
-    *p = '\0';
-    ProcStrCopy(out->name, pidStr, sizeof(out->name));
+    // Enumerate thread-group leaders. Individual TIDs remain directly
+    // addressable, but listing them here makes a process walker visit the
+    // same task directory once for every member of its thread group.
+    ProcessSnapshot snapshot{};
+    const uint32_t minPid = idx - NUM_GLOBAL;
+    if (!SchedulerSnapshotProcView(ProcOpenedPidView(vn), 0, minPid,
+                                   0, 0, true, &snapshot)) return 0;
+    *U64ToDec(out->name, snapshot.viewTid) = 0;
     out->size = 0;
     out->isDir = true;
-    *cookie = next;
+    *cookie = snapshot.viewTid + NUM_GLOBAL + 1;
     return 1;
 }
 
@@ -1985,13 +2463,18 @@ static int ProcFdInfoReaddir(Vnode* node,DirEntry* out,uint32_t* cookie)
 
 static Vnode* GenPidFdInfo(const FdSnapshot& fd)
 {
-    auto* text=static_cast<char*>(kmalloc(64));
+    auto* text=static_cast<char*>(kmalloc(128));
     if(!text)return nullptr;
     // Linux reports status flags in octal. Keep this read-only view scoped to
     // offset and flags until Brook has provider-independent mount IDs.
     char octal[12];char* first=octal+sizeof(octal)-1;
     *first=0;uint32_t flags=fd.flags;
     do { *--first=char('0'+(flags&7));flags>>=3; } while(flags);
+    // Brook extension for AF_UNIX sockets: bytes waiting to be read on this end and bytes this
+    // end wrote that the peer has not read. Tells "event sent but reader asleep" from "never sent".
+    if(fd.rxQueued!=~0u || fd.txQueued!=~0u)
+        return MakeProcVnode(text,ProcFmt(text,128,"pos:\t%lu\nflags:\t0%s\nrx_queued:\t%u\ntx_queued:\t%u\n",
+                                          fd.seekPos,first,fd.rxQueued==~0u?0:fd.rxQueued,fd.txQueued==~0u?0:fd.txQueued));
     return MakeProcVnode(text,ProcFmt(text,64,"pos:\t%lu\nflags:\t0%s\n",fd.seekPos,first));
 }
 

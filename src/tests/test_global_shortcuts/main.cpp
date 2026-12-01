@@ -209,8 +209,41 @@ static void taskManager()
     CHECK(down(shortcuts, GlobalShortcuts::ScEscape, 0, overlays).action == Action::LauncherPromptKey);
 }
 
+static void agentChat()
+{
+    GlobalShortcuts shortcuts;
+    GlobalShortcutContext open{};
+    open.agentChatAvailable = true;
+    CHECK(down(shortcuts, GlobalShortcuts::ScG, 0).deliver);
+    CHECK(down(shortcuts, SC_LSUPER, INPUT_MOD_SUPER, open).releasePointer);
+    CHECK(down(shortcuts, GlobalShortcuts::ScA, INPUT_MOD_SUPER, open).action == Action::ToggleAgentChat);
+    open.agentChatFocused = true;
+    CHECK(!up(shortcuts, GlobalShortcuts::ScA, INPUT_MOD_SUPER, open).deliver);
+    CHECK(up(shortcuts, SC_LSUPER, 0, open).action == Action::None);
+    const auto held = down(shortcuts, GlobalShortcuts::ScG, 0, open);
+    CHECK(!held.deliver && held.action == Action::None);
+    CHECK(up(shortcuts, GlobalShortcuts::ScG, 0, open).deliver);
+    const auto typed = down(shortcuts, GlobalShortcuts::ScG, 0, open);
+    CHECK(!typed.deliver && typed.action == Action::AgentChatKey);
+    const auto escape = down(shortcuts, GlobalShortcuts::ScEscape, 0, open);
+    CHECK(!escape.deliver && escape.action == Action::AgentChatKey);
+    CHECK(!up(shortcuts, GlobalShortcuts::ScEscape).deliver);
+    CHECK(!up(shortcuts, GlobalShortcuts::ScG).deliver);
+    CHECK(down(shortcuts, GlobalShortcuts::ScG, 0).deliver);
+    // AQ's desktop volume controls retain ownership while agent chat is open.
+    for (const auto scan : {SC_VOLUMEUP, SC_VOLUMEDOWN, SC_MUTE}) {
+        const auto first = down(shortcuts, scan, 0, open);
+        const auto action = scan == SC_VOLUMEUP ? Action::VolumeUp :
+                            scan == SC_VOLUMEDOWN ? Action::VolumeDown : Action::VolumeMute;
+        CHECK(!first.deliver && first.action == action);
+        const auto repeat = down(shortcuts, scan, 0, open);
+        CHECK(!repeat.deliver && repeat.action == (scan == SC_MUTE ? Action::None : action));
+        CHECK(!up(shortcuts, scan, 0, open).deliver);
+    }
+}
+
 int main() {
-    superTap();superChord();altF4();escape();launcherPrompt();launcherTyping();dockKeys();taskManager();
+    superTap();superChord();altF4();escape();launcherPrompt();launcherTyping();dockKeys();taskManager();agentChat();
     std::puts("global shortcuts: ok");
     return 0;
 }

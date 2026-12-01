@@ -240,7 +240,7 @@ void ApEntryFunction()
     // ---- Per-CPU init ----
 
     // Load per-CPU GDT/TSS.
-    GdtLoadOnAp(g_apTssSelector[myCpuIndex]);
+    GdtLoadOnAp(myCpuIndex, g_apTssSelector[myCpuIndex]);
 
     // Set up KernelCpuEnv and GS base for SWAPGS.
     KernelCpuEnv* env = g_apEnv[myCpuIndex];

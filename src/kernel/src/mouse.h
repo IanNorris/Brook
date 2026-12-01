@@ -17,10 +17,13 @@ namespace brook {
 // IRQ vector for mouse (ISA IRQ 12).
 static constexpr uint8_t MOUSE_IRQ_VECTOR = 44;
 
-// Mouse button bits (in status byte and in InputEvent.scanCode for button events).
+// Mouse button bits. Button events carry the bit index in InputEvent.scanCode.
 static constexpr uint8_t MOUSE_BTN_LEFT   = (1 << 0);
 static constexpr uint8_t MOUSE_BTN_RIGHT  = (1 << 1);
 static constexpr uint8_t MOUSE_BTN_MIDDLE = (1 << 2);
+static constexpr uint8_t MOUSE_BTN_SIDE   = (1 << 3);
+static constexpr uint8_t MOUSE_BTN_EXTRA  = (1 << 4);
+static constexpr uint8_t MOUSE_BTN_COUNT  = 5;
 
 // Initialise the PS/2 mouse: enable auxiliary device, install IRQ12 handler.
 extern "C" void MouseInit();

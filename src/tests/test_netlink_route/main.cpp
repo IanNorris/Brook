@@ -8,6 +8,8 @@
 #include <linux/rtnetlink.h>
 #include <linux/if_link.h>
 #include <linux/if_addr.h>
+#include <linux/if.h>
+#include <cerrno>
 #include "../../kernel/src/netlink_route.h"
 using brook::InterfaceView;
 struct Buffer {uint64_t before=0xabcdeffedcba1234;alignas(8) uint8_t bytes[8192]{};uint64_t after=0xabcdeffedcba1234;};
@@ -35,7 +37,86 @@ int main(){
   auto* a=static_cast<ifaddrmsg*>(NLMSG_DATA(h));assert(a->ifa_index==++addresses && a->ifa_family==AF_INET);
   assert(a->ifa_prefixlen==(addresses==1?8:24));assert(a->ifa_scope==(addresses==1?254:0));
  }assert(addresses==2 && !remaining);
- for(unsigned type: {RTM_NEWADDR,RTM_GETROUTE}){req.h.nlmsg_type=type;length=run();auto* h=reinterpret_cast<nlmsghdr*>(buffer.bytes);assert(length==36 && h->nlmsg_type==NLMSG_ERROR);assert(static_cast<nlmsgerr*>(NLMSG_DATA(h))->error==-95);}
+ for(unsigned type: {RTM_NEWADDR,RTM_NEWROUTE}){req.h.nlmsg_type=type;length=run();auto* h=reinterpret_cast<nlmsghdr*>(buffer.bytes);assert(length==36 && h->nlmsg_type==NLMSG_ERROR);assert(static_cast<nlmsgerr*>(NLMSG_DATA(h))->error==-95);}
+ // Route dump: main table (default via gateway, connected subnet), then the
+ // local table (127/8, 127.0.0.1, the NIC address). Every route names its
+ // table, output interface and preferred source.
+ views[1].gateway=0x0202000a;views[1].dynamic=true;
+ req.h.nlmsg_type=RTM_GETROUTE;length=run();remaining=length;
+ struct Seen {unsigned table,type,scope,protocol,dstLen,dst,gateway,oif,src;} seen[8]{};unsigned routes=0;done=0;
+ for(auto* h=reinterpret_cast<nlmsghdr*>(buffer.bytes);NLMSG_OK(h,remaining);h=NLMSG_NEXT(h,remaining)){
+  assert(h->nlmsg_seq==900 && h->nlmsg_pid==123 && (h->nlmsg_flags&NLM_F_MULTI));
+  if(h->nlmsg_type==NLMSG_DONE){++done;continue;}
+  assert(h->nlmsg_type==RTM_NEWROUTE && routes<8);
+  auto* r=static_cast<rtmsg*>(NLMSG_DATA(h));auto& s=seen[routes++];
+  s={r->rtm_table,r->rtm_type,r->rtm_scope,r->rtm_protocol,r->rtm_dst_len,0,0,0,0};
+  int n=RTM_PAYLOAD(h);unsigned table=0;
+  for(auto* a=RTM_RTA(r);RTA_OK(a,n);a=RTA_NEXT(a,n)){
+   const uint32_t value=*static_cast<uint32_t*>(RTA_DATA(a));
+   if(a->rta_type==RTA_TABLE)table=value;
+   if(a->rta_type==RTA_DST)s.dst=value;
+   if(a->rta_type==RTA_GATEWAY)s.gateway=value;
+   if(a->rta_type==RTA_OIF)s.oif=value;
+   if(a->rta_type==RTA_PREFSRC)s.src=value;
+  }assert(!n && table==s.table && s.oif && s.src);
+ }assert(!remaining && done==1 && routes==5);
+ assert(seen[0].table==RT_TABLE_MAIN && !seen[0].dstLen && seen[0].gateway==0x0202000a && seen[0].oif==2 && seen[0].protocol==RTPROT_DHCP && seen[0].scope==RT_SCOPE_UNIVERSE);
+ assert(seen[1].table==RT_TABLE_MAIN && seen[1].dstLen==24 && seen[1].dst==0x0002000a && seen[1].scope==RT_SCOPE_LINK && seen[1].protocol==RTPROT_KERNEL && seen[1].src==0x0f02000a);
+ assert(seen[2].table==RT_TABLE_LOCAL && seen[2].type==RTN_LOCAL && seen[2].dstLen==8 && seen[2].dst==0x0000007f && seen[2].oif==1);
+ assert(seen[3].table==RT_TABLE_LOCAL && seen[3].dstLen==32 && seen[3].dst==0x0100007f && seen[3].scope==RT_SCOPE_HOST);
+ assert(seen[4].table==RT_TABLE_LOCAL && seen[4].dstLen==32 && seen[4].dst==0x0f02000a && seen[4].oif==2);
+ // IPv6 dumps are empty but well formed; unknown families are refused.
+ for(unsigned type: {RTM_GETADDR,RTM_GETROUTE}){
+  req.h.nlmsg_type=type;req.g.rtgen_family=AF_INET6;length=run();auto* h=reinterpret_cast<nlmsghdr*>(buffer.bytes);
+  assert(length==20 && h->nlmsg_type==NLMSG_DONE);
+  req.g.rtgen_family=99;length=run();assert(length==36 && h->nlmsg_type==NLMSG_ERROR && static_cast<nlmsgerr*>(NLMSG_DATA(h))->error==-EAFNOSUPPORT);
+  req.g.rtgen_family=AF_UNSPEC;
+ }
+ // Single RTM_GETLINK by index and by IFLA_IFNAME (iproute2 "dev NAME").
+ {struct Get {nlmsghdr h;ifinfomsg i;rtattr a;char name[8];} get{};
+  get.h={sizeof(get),RTM_GETLINK,NLM_F_REQUEST,7,0};get.i.ifi_index=2;
+  get.h.nlmsg_len=NLMSG_LENGTH(sizeof(ifinfomsg));
+  brook::RouteReply reply(buffer.bytes,8192);assert(reply.build(&get,get.h.nlmsg_len,123,views,2)==0);
+  auto* h=reinterpret_cast<nlmsghdr*>(buffer.bytes);assert(h->nlmsg_type==RTM_NEWLINK && !(h->nlmsg_flags&NLM_F_MULTI) && reply.size()==h->nlmsg_len);
+  assert(static_cast<ifinfomsg*>(NLMSG_DATA(h))->ifi_index==2);
+  get.i.ifi_index=0;get.a.rta_type=IFLA_IFNAME;get.a.rta_len=RTA_LENGTH(3);memcpy(get.name,"lo",3);get.h.nlmsg_len=sizeof(get);
+  brook::RouteReply byName(buffer.bytes,8192);assert(byName.build(&get,get.h.nlmsg_len,123,views,2)==0);
+  assert(h->nlmsg_type==RTM_NEWLINK && static_cast<ifinfomsg*>(NLMSG_DATA(h))->ifi_index==1);
+  get.i.ifi_index=9;brook::RouteReply missing(buffer.bytes,8192);assert(missing.build(&get,get.h.nlmsg_len,123,views,2)==0);
+  assert(h->nlmsg_type==NLMSG_ERROR && static_cast<nlmsgerr*>(NLMSG_DATA(h))->error==-ENODEV);
+ }
+ // Link attributes Chromium's AddressTrackerLinux and ip(8) read.
+ views[1].flags=IFF_UP|IFF_BROADCAST|IFF_MULTICAST|IFF_RUNNING|IFF_LOWER_UP;views[1].operState=IF_OPER_UP;
+ req.h.nlmsg_type=RTM_GETLINK;length=run();remaining=length;
+ {auto* h=reinterpret_cast<nlmsghdr*>(buffer.bytes);h=NLMSG_NEXT(h,remaining);
+  auto* link=static_cast<ifinfomsg*>(NLMSG_DATA(h));assert(link->ifi_index==2 && (link->ifi_flags&IFF_LOWER_UP) && (link->ifi_flags&IFF_RUNNING));
+  int n=IFLA_PAYLOAD(h);unsigned operstate=0,carrier=9;
+  for(auto* a=IFLA_RTA(link);RTA_OK(a,n);a=RTA_NEXT(a,n)){
+   if(a->rta_type==IFLA_OPERSTATE)operstate=*static_cast<uint8_t*>(RTA_DATA(a));
+   if(a->rta_type==IFLA_CARRIER)carrier=*static_cast<uint8_t*>(RTA_DATA(a));
+  }assert(operstate==IF_OPER_UP && carrier==1);
+ }
+ // Large dumps split into whole-message datagrams no larger than the limit.
+ {brook::RouteReply reply(buffer.bytes,8192,256);assert(reply.build(&req,req.h.nlmsg_len,123,views,2)==0);
+  assert(reply.datagramCount()>=2);unsigned messages=0,doneSeen=0;
+  for(uint32_t i=0;i<reply.datagramCount();++i){
+   const uint32_t start=reply.datagramOffset(i),end=reply.datagramOffset(i+1);assert(end>start && end<=reply.size());
+   uint32_t left=end-start;
+   for(auto* h=reinterpret_cast<nlmsghdr*>(buffer.bytes+start);NLMSG_OK(h,left);h=NLMSG_NEXT(h,left)){++messages;if(h->nlmsg_type==NLMSG_DONE)++doneSeen;}
+   assert(!left);
+  }assert(messages==3 && doneSeen==1 && reply.datagramOffset(reply.datagramCount())==reply.size());
+ }
+ // Notification encoding used by the kernel monitor (pid 0, seq 0).
+ {brook::RouteReply reply(buffer.bytes,8192);reply.address(RTM_NEWADDR,0,0,0,views[1]);
+  auto* h=reinterpret_cast<nlmsghdr*>(buffer.bytes);assert(reply.size()==h->nlmsg_len && h->nlmsg_type==RTM_NEWADDR && !h->nlmsg_pid && !h->nlmsg_seq);
+  auto* a=static_cast<ifaddrmsg*>(NLMSG_DATA(h));assert(a->ifa_index==2 && a->ifa_prefixlen==24 && !(a->ifa_flags&IFA_F_PERMANENT));
+  int n=IFA_PAYLOAD(h);bool local=false,label=false;
+  for(auto* r=IFA_RTA(a);RTA_OK(r,n);r=RTA_NEXT(r,n)){
+   if(r->rta_type==IFA_LOCAL)local=*static_cast<uint32_t*>(RTA_DATA(r))==0x0f02000a;
+   if(r->rta_type==IFA_LABEL)label=!strcmp(static_cast<char*>(RTA_DATA(r)),"eth0");
+  }assert(local && label);
+ }
+ req.g.rtgen_family=AF_UNSPEC;
  req.h.nlmsg_type=RTM_GETLINK;req.h.nlmsg_len=15;{brook::RouteReply reply(buffer.bytes,8192);assert(reply.build(&req,17,123,views,2)==-22);}
  req.h.nlmsg_len=17;{brook::RouteReply reply(buffer.bytes,16);assert(reply.build(&req,17,123,views,2)==-105 && !reply.size());}
  // Bounded random framing and unaligned input exercise validation without

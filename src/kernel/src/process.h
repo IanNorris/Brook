@@ -1,9 +1,12 @@
+#include "session_lock.h"
 #include "path_limits.h"
 #pragma once
 #include "proc_wait_info.h"
 
 #include "core_dump.h"
+#include "thread_diag.h"
 #include "core_autodump_policy.h"
+#include "user_sched_policy.h"
 #include <stdint.h>
 #include "memory/address.h"
 #include "memory/address_space.h"
@@ -15,6 +18,9 @@
 #include "pid_namespace_ids.h"
 #include "signal_return.h"
 #include "task_capacity.h"
+#ifdef BROOK_IA32_ENTRY
+#include "ia32_signal.h"
+#endif
 
 namespace brook {
 
@@ -210,6 +216,9 @@ struct SavedContext
     uint64_t cr3;       // Page table physical address
     uint64_t fsBase;    // FS segment base (TLS)
     uint64_t gsBase;    // User GS base; inactive MSR_KERNEL_GS_BASE in kernel
+#ifdef BROOK_IA32_ENTRY
+    Ia32TlsState ia32Tls;
+#endif
 };
 
 static_assert(__builtin_offsetof(SavedContext, gsBase) == 88, "context_switch.S GS offset");
@@ -468,6 +477,10 @@ struct Process
 
     // Process name (for debug output)
     char name[32];
+    // Linux per-thread comm set by prctl(PR_SET_NAME) or a /proc comm write
+    // (thread_diag.h). Empty means "use name"; inherited by fork/clone,
+    // cleared by exec. Kernel-internal name matching keeps using name.
+    char comm[16];
 
     // Absolute path of the current executable for /proc/self/exe.
     char exePath[PathMax];
@@ -483,6 +496,7 @@ struct Process
     bool ttyEcho;
     bool straceEnabled;  // Per-process syscall tracing
     bool straceErrorsOnly; // Only log syscalls that return errors
+    bool straceToKlog;     // Strace lines go to the kernel log ring (KPrintf), rate limited
     uint32_t straceFilter; // 0=all, bitmask of StraceCategory for selective tracing
 
     // Signal state
@@ -504,6 +518,10 @@ struct Process
     bool     inSignalHandler;   // Legacy diagnostic hint, not delivery authority
     bool     inSignalHandlerOnAltStack; // Legacy hint; use actual user RSP instead
     bool     sigReturnPending;  // Set by sys_rt_sigreturn, handled by SyscallCheckSignals
+#ifdef BROOK_IA32_ENTRY
+    Ia32NativeBases ia32NativeBases;
+    Ia32FaultSignal ia32FaultSignal;
+#endif
     CoreRegisterSample coreRegisters;
     CoreResourceLimits coreLimits; // group leader, protected by the task registry lock
     uint64_t currentSyscallNum;  // Syscall number (RAX) saved per-process for SA_RESTART
@@ -574,6 +592,14 @@ struct Process
     // state==Blocked; read racily by procfs and the debug bridge.
     uint64_t blockedSinceMs;
     uint64_t blockSites[ProcWaitSiteDepth];
+    // Thread diagnostics (thread_diag.h), after `capabilities` so fork and
+    // clone start zeroed. syscallEntryMs: entry ms | ThreadDiagInSyscall
+    // while inside a syscall, 0 after it returns. syscallCounts: per-number
+    // counts since birth or the last brook_syscalls write. Written by the
+    // task itself; read racily by procfs.
+    uint64_t syscallEntryMs;
+    uint64_t syscallCountsResetMs;
+    uint32_t syscallCounts[ThreadDiagSyscallSlots];
 
     // Independent live-task membership and owned namespace storage reference.
     // Exchange only through process_fs.h; logical exit retires before reaping.
@@ -591,6 +617,11 @@ struct Process
     // RLIMIT_NOFILE soft/hard. Authoritative on the group leader under the
     // task registry lock, like coreLimits; set explicitly at birth/fork/exec.
     CoreResourceLimits nofileLimits;
+    CoreResourceLimits niceLimits, rtPriorityLimits;
+    // Policy can be queried outside the ready lock. The ledger below is
+    // protected by that lock and is never copied when creating a task.
+    uint32_t userSchedWord;
+    uint64_t userSchedService, userSchedVruntime, userSchedOrder;
 };
 
 // A completed producer update invalidates any copied desktop-layer snapshot.
@@ -636,12 +667,18 @@ inline void ProcessInputPush(Process* proc, const InputEvent& ev)
 // Pop an input event from a process's per-process queue (non-blocking).
 inline bool ProcessInputPop(Process* proc, InputEvent* out)
 {
-    uint32_t tail = __atomic_load_n(&proc->inputTail, __ATOMIC_ACQUIRE);
-    if (tail == __atomic_load_n(&proc->inputHead, __ATOMIC_ACQUIRE))
-        return false;
-    *out = proc->inputQueue[tail];
-    __atomic_store_n(&proc->inputTail, (tail + 1) % Process::INPUT_QUEUE_SIZE, __ATOMIC_RELEASE);
-    return true;
+    while (!brook::SessionLocked()) {
+        uint32_t tail = __atomic_load_n(&proc->inputTail, __ATOMIC_ACQUIRE);
+        if (tail == __atomic_load_n(&proc->inputHead, __ATOMIC_ACQUIRE)) return false;
+        const InputEvent event = proc->inputQueue[tail];
+        __atomic_store_n(&proc->inputTail, (tail + 1) % Process::INPUT_QUEUE_SIZE, __ATOMIC_RELEASE);
+        const uint64_t cutoff = SessionLockInputCutoff();
+        if (!SessionLocked() && (!cutoff || event.sequence > cutoff)) {
+            *out = event;
+            return true;
+        }
+    }
+    return false;
 }
 
 // Kernel thread entry point signature.
@@ -654,6 +691,11 @@ inline SpinLock* ProcessFdLock(Process* proc)
     if (proc->isThread && proc->threadLeader && proc->fds == proc->threadLeader->fds)
         return &proc->threadLeader->fdLock;
     return &proc->fdLock;
+}
+
+inline UserSchedConfig SchedulerGetUserPolicy(const Process* task)
+{
+    return UserSchedUnpack(__atomic_load_n(&task->userSchedWord, __ATOMIC_ACQUIRE));
 }
 
 // ---------------------------------------------------------------------------
@@ -753,6 +795,15 @@ static inline void ProcessRef(Process* p)
 static inline void ProcessUnref(Process* p)
 {
     if (p) __atomic_sub_fetch(&p->refCount, 1, __ATOMIC_ACQ_REL);
+}
+// True once this task's group is being terminated (SIGKILL, a fatal default
+// signal, exit_group) while the task still runs kernel code: termination is
+// deferred to its kernel-operation boundary. Every blocking wait loop must
+// return (any error; the task exits at the boundary, so it is never seen).
+// SchedulerMarkTerminated resumes killable/interruptible waits when it sets it.
+static inline bool ProcessFatalPending(const Process* p)
+{
+    return p && __atomic_load_n(&p->terminalPending, __ATOMIC_ACQUIRE);
 }
 
 // Fork the current process, creating a child with a copy of its address space.

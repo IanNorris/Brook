@@ -30,7 +30,7 @@ class DesktopEntriesTest(unittest.TestCase):
             self.assertEqual(collect.find_icon(str(store),'/nix/store/example/share/icons/hicolor/scalable/apps/example.svg'),str(svg))
             with patch('sys.argv',['collect',str(store),str(output)]),contextlib.redirect_stdout(io.StringIO()):collect.main()
             manifest=(output/'applications.idx').read_text().splitlines()
-            self.assertEqual(manifest,['Example\texample\texample.rgba\t\torg.example.App\tOpen and print files'])
+            self.assertEqual(manifest,['Example\texample\texample.rgba\t\torg.example.App\tOpen and print files\t\texample'])
             pixels=(output/'icons/example.rgba').read_bytes()
             self.assertEqual(len(pixels),24*24*4)
             self.assertEqual(struct.unpack_from('<I',pixels,0)[0],0)
@@ -44,6 +44,56 @@ class DesktopEntriesTest(unittest.TestCase):
                 self.assertEqual(mark[corner] >> 24, 0)
             self.assertTrue(any(pixel >> 24 > 128 for pixel in mark[:24]))
             self.assertTrue(any(pixel >> 24 > 128 for pixel in mark[-24:]))
+
+    def test_selected_profile_prefers_its_hicolor_and_preserves_builtin(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            store = root / 'store'
+            profile = root / 'profile'
+            (profile / 'share/applications').mkdir(parents=True)
+            (store / 'selected/bin').mkdir(parents=True)
+            (store / 'selected/bin/example').touch()
+            (profile / 'share/applications/example.desktop').write_text(
+                '[Desktop Entry]\nName=Example\nExec=example\nIcon=application\n')
+            for directory, color in [(store / 'old', 'red'), (profile, 'blue')]:
+                icon = directory / 'share/icons/hicolor/24x24/apps/application.svg'
+                icon.parent.mkdir(parents=True)
+                icon.write_text(
+                    '<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24">'
+                    f'<rect width="24" height="24" fill="{color}"/></svg>')
+            output = root / 'applications'
+            with contextlib.redirect_stdout(io.StringIO()):
+                collect.collect(store, output, profile_only=True)
+            self.assertEqual((output / 'applications.idx').read_text().split('\t')[2],
+                             'pkg-application.rgba')
+            raw = (output / 'icons/pkg-application.rgba').read_bytes()
+            self.assertEqual(struct.unpack_from('<I', raw, (12 * 24 + 12) * 4)[0], 0xff0000ff)
+            self.assertNotEqual((output / 'icons/application.rgba').read_bytes(), raw)
+
+    def test_claude_exports_icon_and_window_identities(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            profile = root / "profile"
+            store = root / "store"
+            store.mkdir()
+            (profile / "bin").mkdir(parents=True)
+            (profile / "bin/brook-claude-desktop").touch()
+            entries = profile / "share/applications"
+            entries.mkdir(parents=True)
+            (entries / "brook-hardware-claude-desktop.desktop").write_text(
+                "[Desktop Entry]\nName=Claude\nExec=/nix/profile/bin/brook-claude-desktop %U\n"
+                "Icon=claude-desktop\nStartupWMClass=com.anthropic.Claude\n")
+            art = profile / "share/icons/hicolor/scalable/apps/claude-desktop.svg"
+            art.parent.mkdir(parents=True)
+            art.write_text('<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24">'
+                           '<rect width="24" height="24" fill="orange"/></svg>')
+            output = root / "applications"
+            with contextlib.redirect_stdout(io.StringIO()):
+                collect.collect(store, output, profile=profile, profile_only=True)
+            row = (output / "applications.idx").read_text().rstrip("\n").split("\t")
+            self.assertEqual(row[4:], ["brook-hardware-claude-desktop", "", "com.anthropic.Claude", "claude-desktop"])
+            self.assertEqual(row[2], "claude-desktop.rgba")
+            self.assertEqual((output / "icons" / row[2]).stat().st_size, 2304)
 
     def test_browser_wrapper_requires_installed_binary_and_deployed_wrapper(self):
         with tempfile.TemporaryDirectory() as temp:

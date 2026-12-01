@@ -1,19 +1,27 @@
 # Input preferences
 
-Settings saves the keyboard layout and cursor size with the other desktop
-preferences. Restart Brook to apply them across the kernel, Wayland, Xwayland
-and new application processes. The settings can also be set under `[Desktop]`
-in `/data/home/.config/brook/settings.ini`.
+Settings saves these preferences under `[Desktop]` in
+`/data/home/.config/brook/settings.ini`. The cursor settings take effect
+when applied. The keyboard layout takes effect after a restart.
 
 - `keyboard_layout=gb` selects UK English. `keyboard_layout=us` selects US
   English. The Dell and RTX image builders expose `--keyboard-layout gb|us`
   and default to GB. Images without a layout marker default to US.
-- `cursor_size=24`, `32`, `48` or `64` selects the cursor theme size and
-  scales the built-in arrow and resize cursors relative to size 24. The
-  desktop scale is applied to compositor-owned shapes. Client cursor
-  surfaces already carry their own scale. The compositor accepts images up
-  to 128 pixels per side. When an image is larger than the hardware cursor
-  plane, Brook draws it in the compositor or renderer.
+- `cursor_size=24`, `32`, `48` or `64` sets the nominal cursor size.
+  Brook bakes the built-in arrow, resize arrows, dock grip and busy indicator
+  from vector outlines at build time. The compositor picks the smallest
+  variant at least as large as the requested physical size, then filters down
+  for fractional scales. The hardware cursor accepts images up to 64 pixels
+  per side. Larger images use software or Glass composition.
+- New applications receive the current `XCURSOR_SIZE`. Existing applications
+  can keep their cursor until their toolkit submits a new one. Wayland
+  passes through buffers that already match the output geometry and samples
+  buffers that need a scale, viewport or transform. The bundled Adwaita
+  cursor files have 48 and 72 px entries for the common shapes.
+- `cursor_locator=1` shows an expanding ring on the first motion after
+  ten seconds of inactivity. Set it to `0` to disable it. The pointer
+  starts in the centre of the primary display and returns there if a
+  layout change leaves it outside all enabled displays.
 
 ## Trace pointer startup
 

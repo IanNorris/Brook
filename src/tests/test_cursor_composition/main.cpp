@@ -2,49 +2,59 @@
 #include <cstdlib>
 #include <cstring>
 #include <initializer_list>
-#include "cursor_composition.h"
+#include "cursor_artwork.h"
 using namespace brook;
 #define CHECK(x) do { if (!(x)) { std::fprintf(stderr,"FAIL %d: %s\n",__LINE__,#x); std::abort(); } } while (0)
 int main()
 {
-    CursorImage source, first, next, restored;
+    static CursorImage source, first, next;
     source.pixels[0]=0x00abcdef;
     source.pixels[1]=0x01000000;
     CHECK(!CursorPixelsHaveAlpha(source.pixels,1,1));
     CHECK(CursorPixelsHaveAlpha(source.pixels,2,1));
-    source={};
-    source.width=24;source.height=32;source.hotX=7;source.hotY=9;
-    source.pixels[0]=0x80776655;source.pixels[8*CursorCapacity+7]=0xff112233;
-    CursorImage original=source;
-    ComposeCursor(source,first,true,0,0xff00ddaa);
-    ComposeCursor(source,next,true,100,0xff00ddaa);
-    CHECK(first.width>source.width && first.height>=source.height);
-    CHECK(first.hotX==7 && first.hotY==9);
-    CHECK(first.pixels[0]==source.pixels[0]);
-    CHECK(first.pixels[8*CursorCapacity+7]==source.pixels[8*CursorCapacity+7]);
+    FillCursorArtwork(CursorShape::Arrow,64,source);
+    first=next=source;
+    PaintCursorBusy(first,64,0,0xff00ddaa);
+    PaintCursorBusy(next,64,100,0xff00ddaa);
+    CHECK(first.width==source.width && first.height==source.height);
+    CHECK(first.hotX==source.hotX && first.hotY==source.hotY);
     CHECK(std::memcmp(first.pixels,next.pixels,sizeof(first.pixels))!=0);
-    CHECK(std::memcmp(&source,&original,sizeof(source))==0);
-    ComposeCursor(source,restored,false,300,0);
-    CHECK(std::memcmp(&source,&restored,sizeof(source))==0);
-    struct Guarded {uint64_t before=0x12345678;CursorImage cursor;uint64_t after=0x87654321;} bounds;
-    source.width=source.height=CursorCapacity;
-    ComposeCursor(source,bounds.cursor,true,700,0xff00ddaa);
-    CHECK(bounds.cursor.width==CursorCapacity && bounds.cursor.height==CursorCapacity);
+    for (uint32_t i=0; i<CursorCapacity*CursorCapacity; ++i)
+        if (source.pixels[i]>>24) CHECK(first.pixels[i]==source.pixels[i]);
+    static HardwareCursorImage packed;
+    CHECK(PackHardwareCursor(first,packed) && packed.width==64 && packed.height==64);
+    CHECK(packed.hotX==first.hotX && packed.hotY==first.hotY);
+    const uint32_t mark=20*CursorCapacity+15;
+    CHECK(first.pixels[mark] && packed.pixels[20*HardwareCursorCapacity+15]==first.pixels[mark]);
+    // The same attached client cursor updates twice without a new buffer,
+    // preserving the hotspot, alpha, aspect and the hardware-plane limit.
+    static CursorImage client, scaled;
+    client.width=24; client.height=12; client.hotX=6; client.hotY=3; client.pixels[0]=0xffffffff;
+    ResizeClientCursor(client,48,scaled);
+    CHECK(scaled.width==48 && scaled.height==24 && scaled.hotX==12 && scaled.hotY==6);
+    CHECK(scaled.pixels[0]==0xffffffff && PackHardwareCursor(scaled,packed));
+    ResizeClientCursor(client,96,scaled);
+    CHECK(scaled.width==96 && scaled.height==48 && scaled.hotX==24 && scaled.hotY==12);
+    CHECK(scaled.pixels[0]==0xffffffff && !PackHardwareCursor(scaled,packed));
+    ResizeClientCursor(client,32,scaled);
+    CHECK(scaled.width==32 && scaled.height==16 && scaled.hotX==8 && scaled.hotY==4);
+    CHECK(scaled.pixels[0]==0xffffffff && PackHardwareCursor(scaled,packed));
+    client.pixels[0]=0;
+    ResizeClientCursor(client,96,scaled);
+    CHECK(!CursorPixelsHaveAlpha(scaled.pixels,scaled.width,scaled.height));
+    client.width=1;client.height=1;client.hotX=0;client.hotY=0;
+    ResizeClientCursor(client,128,scaled);
+    CHECK(scaled.width==1 && scaled.height==1 && !scaled.pixels[0]);
+    static struct Guarded {uint64_t before=0x12345678;CursorImage cursor;uint64_t after=0x87654321;} bounds;
+    FillCursorArtwork(CursorShape::Arrow,128,bounds.cursor);
+    PaintCursorBusy(bounds.cursor,128,700,0xff00ddaa);
+    CHECK(!PackHardwareCursor(bounds.cursor,packed));
+    AddCursorLocator(bounds.cursor,1,128);
+    CHECK(bounds.cursor.width==128 && bounds.cursor.height==128);
+    CHECK(bounds.cursor.pixels[bounds.cursor.hotY*CursorCapacity+bounds.cursor.hotX+46]==0xffffffff);
+    CHECK(bounds.cursor.pixels[bounds.cursor.hotY*CursorCapacity+bounds.cursor.hotX+51]==0xff000000);
     CHECK(bounds.before==0x12345678 && bounds.after==0x87654321);
-    CHECK(bounds.cursor.hotX==source.hotX && bounds.cursor.hotY==source.hotY);
-    source={};source.width=12;source.height=16;source.hotX=3;source.hotY=5;
-    source.pixels[2*CursorCapacity+1]=0x80776655;
-    ScaleCursor(source,restored,200);
-    CHECK(restored.width==24 && restored.height==32 && restored.hotX==6 && restored.hotY==10);
-    CHECK(restored.pixels[4*CursorCapacity+2]==0x80776655);
-    CHECK(restored.pixels[5*CursorCapacity+3]==0x80776655);
-    ScaleCursor(source,restored,150);
-    CHECK(restored.width==18 && restored.height==24 && restored.hotX==4 && restored.hotY==7);
-    ScaleCursor(source,restored,100);CHECK(std::memcmp(&source,&restored,sizeof(source))==0);
-    source.width=source.height=CursorCapacity;
-    ScaleCursor(source,bounds.cursor,200);
-    CHECK(bounds.cursor.width==CursorCapacity && bounds.cursor.height==CursorCapacity);
-    CHECK(bounds.before==0x12345678 && bounds.after==0x87654321);
+
     // Ownership: a window's cursor shows only over that window, the arrow
     // elsewhere (desktop/chrome = 0, another window), back on return; a held
     // button keeps the current choice; unowned images never show.
@@ -70,24 +80,42 @@ int main()
     CHECK(CursorShapeForEdges(2)==CursorShape::ResizeV && CursorShapeForEdges(8)==CursorShape::ResizeV);
     CHECK(CursorShapeForEdges(3)==CursorShape::ResizeNwse && CursorShapeForEdges(12)==CursorShape::ResizeNwse);
     CHECK(CursorShapeForEdges(6)==CursorShape::ResizeNesw && CursorShapeForEdges(9)==CursorShape::ResizeNesw);
-    {
-        static CursorImage shape, scaled;
-        CHECK(!CursorFillShape(CursorShape::Arrow,shape));
-        for (CursorShape k : {CursorShape::ResizeH,CursorShape::ResizeV,CursorShape::ResizeNwse,CursorShape::ResizeNesw}) {
-            CHECK(CursorFillShape(k,shape) && shape.width==CursorShapeSize && shape.height==CursorShapeSize);
-            CHECK(shape.hotX==11 && shape.hotY==11 && shape.pixels[11*CursorCapacity+11]==0xffffffffu);
-            CHECK(!shape.pixels[0] && CursorPixelsHaveAlpha(shape.pixels,shape.width,shape.height));
-            for (uint32_t y=0;y<CursorShapeSize;++y)
-                for (uint32_t x=0;x<CursorShapeSize;++x) // point symmetric about the hotspot
-                    CHECK(shape.pixels[y*CursorCapacity+x]==shape.pixels[(22-y)*CursorCapacity+(22-x)]);
-            ScaleCursor(shape,scaled,200);
-            CHECK(scaled.width==46 && scaled.hotX==22 && scaled.pixels[22*CursorCapacity+22]==0xffffffffu);
-        }
-        // Horizontal reaches the left and right of the cell; vertical the top and bottom.
-        CursorFillShape(CursorShape::ResizeH,shape);
-        CHECK(shape.pixels[11*CursorCapacity+1] && shape.pixels[11*CursorCapacity+21] && !shape.pixels[1*CursorCapacity+11]);
-        CursorFillShape(CursorShape::ResizeV,shape);
-        CHECK(shape.pixels[1*CursorCapacity+11] && shape.pixels[21*CursorCapacity+11] && !shape.pixels[11*CursorCapacity+1]);
+    const uint32_t preferences[]={24,32,48,64};
+    const uint32_t hiDpi[]={48,64,96,128};
+    for (unsigned i=0; i<4; ++i) {
+        CHECK(CursorArtworkPixels(preferences[i],100)==preferences[i]);
+        CHECK(CursorArtworkVariant(preferences[i])==preferences[i]);
+        CHECK(CursorArtworkPixels(preferences[i],200)==hiDpi[i]);
+        CHECK(CursorArtworkVariant(hiDpi[i])==hiDpi[i]);
     }
-    std::puts("cursor composition: source preservation, animation, hotspot, bounds, ownership and resize shapes PASS");
+    CHECK(CursorArtworkVariant(CursorArtworkPixels(24,120))==32);
+    CHECK(CursorArtworkVariant(CursorArtworkPixels(32,135))==48);
+    CHECK(CursorArtworkVariant(CursorArtworkPixels(48,150))==96);
+    CHECK(CursorArtworkVariant(CursorArtworkPixels(64,175))==128);
+    CHECK(CursorArtworkPixels(64,400)==128);
+    for (const auto kind : {CursorShape::Arrow,CursorShape::ResizeH,CursorShape::ResizeV,
+                            CursorShape::ResizeNwse,CursorShape::ResizeNesw,CursorShape::DockGrip}) {
+        for (uint32_t size : {24u,32u,48u,64u,74u,96u,128u}) {
+            FillCursorArtwork(kind,size,source);
+            CHECK(source.width==size && source.height==size);
+            if (kind!=CursorShape::Arrow) {
+                CHECK(source.hotX==int(size/2) && source.hotY==int(size/2));
+                const uint32_t center=source.pixels[source.hotY*CursorCapacity+source.hotX];
+                CHECK((center>>24)==255 && (center&255)>=128);
+            }
+            CHECK(!source.pixels[0] && CursorPixelsHaveAlpha(source.pixels,size,size));
+            bool antialiased=false;
+            for (uint32_t y=0; y<size; ++y)
+                for (uint32_t x=0; x<size; ++x) {
+                    const uint32_t alpha=source.pixels[y*CursorCapacity+x]>>24;
+                    antialiased|=alpha>0 && alpha<255;
+                }
+            CHECK(antialiased);
+        }
+    }
+    FillCursorArtwork(CursorShape::ResizeH,24,source);
+    FillCursorArtwork(CursorShape::ResizeV,24,first);
+    CHECK(source.pixels[12*CursorCapacity+2] && !source.pixels[2*CursorCapacity+12]);
+    CHECK(first.pixels[2*CursorCapacity+12] && !first.pixels[12*CursorCapacity+2]);
+    std::puts("cursor composition: native sizes, artwork, animation, hotspot, bounds and ownership PASS");
 }

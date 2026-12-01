@@ -42,7 +42,11 @@ static pid_t StartSessionServices()
         if (!Exchange(ShellServiceOp::TrayNextInput, nullptr, &event, sizeof(event))) return 1;
         return errno == EAGAIN || errno == EINTR ? 0 : -1;
     };
-    _exit(RunSessionServices(publish, input, parent));
+    const auto players = [](unsigned count) {
+        // An older kernel refuses the op; media keys then stay with the focused client.
+        (void)Exchange(ShellServiceOp::TrayMediaPlayers, nullptr, nullptr, count);
+    };
+    _exit(RunSessionServices(publish, input, parent, players));
 }
 
 // Interrupt a blocked Receive. The timer also covers exits between waitpid

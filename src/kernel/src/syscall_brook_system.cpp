@@ -56,7 +56,7 @@ int64_t sys_brook_profile(uint64_t op, uint64_t a1, uint64_t, uint64_t,
                             uint64_t, uint64_t)
 {
     switch (op) {
-    case 0: brook::ProfilerStart(static_cast<uint32_t>(a1)); return 0;
+    case 0: return brook::ProfilerStart(static_cast<uint32_t>(a1));
     case 1: brook::ProfilerStop(); return 0;
     case 2: return brook::ProfilerIsRunning() ? 1 : 0;
 #if defined(BROOK_GPU_SUBMISSION_TIMING) && !defined(BROOK_HOST_TEST)

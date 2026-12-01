@@ -1,0 +1,545 @@
+#include <cassert>
+#include <cstring>
+#include <string_view>
+#include <vector>
+#include <utility>
+
+#include "../../shared/update/feature_flag_boot.h"
+#include "../../shared/update/feature_flag_journal_io.h"
+#include "../../shared/update/feature_flag_history.h"
+#include "monocypher-ed25519.h"
+
+using namespace brook::features;
+
+namespace {
+uint8_t secret[64], signer[32];
+const uint8_t esp[16] = {42};
+
+bool Check(void* key, const uint8_t* message, size_t size, const uint8_t* signature) {
+    return crypto_ed25519_check_strict(signature, static_cast<const uint8_t*>(key), message, size) == 0;
+}
+
+std::vector<uint8_t> Sign(uint64_t gen, std::string_view payload, std::string_view actor = "ian",
+                          uint64_t requestTime = 1796083200) {
+    std::vector<uint8_t> bytes(kHeaderBytes + payload.size() + kSignatureBytes);
+    memcpy(bytes.data(), "BRKFEAT2", 8);
+    BrookUpdatePut64(bytes.data() + 8, gen);
+    memcpy(bytes.data() + 16, esp, sizeof(esp));
+    BrookUpdatePut32(bytes.data() + 32, payload.size());
+    BrookUpdatePut64(bytes.data() + 40, requestTime);
+    assert(actor.size() <= kActorBytes);
+    if (!actor.empty()) memcpy(bytes.data() + 48, actor.data(), actor.size());
+    if (!payload.empty()) memcpy(bytes.data() + kHeaderBytes, payload.data(), payload.size());
+    const size_t message = bytes.size() - kSignatureBytes;
+    crypto_ed25519_sign(bytes.data() + message, secret, bytes.data(), message);
+    return bytes;
+}
+
+Record View(const std::vector<uint8_t>& bytes) { return {bytes.data(), bytes.size()}; }
+size_t Index(const char* label) {
+    const size_t index = Lookup({label, strlen(label)});
+    assert(index != kFlagCount);
+    return index;
+}
+
+void Defaults() {
+    for (size_t i = 0; i < kFlagCount; ++i) {
+        const auto& flag = kFlags[i];
+        assert(Index(flag.name) == i);
+        assert(flag.description[0]);
+        for (bool rtxDaily : {false, true}) {
+            const auto* value = Default(flag, rtxDaily);
+            assert(ValidateValue(flag, {value, strlen(value)}));
+        }
+    }
+    assert(!strcmp(Default(kFlags[Index("nv-drm-bar1-mode")], true), "pool"));
+    assert(!strcmp(Default(kFlags[Index("nv-drm-bar1-programs")], true), "bg3"));
+    assert(!strcmp(Default(kFlags[Index("nv-drm-bar1-max-bo-kib")], true), "16384"));
+    assert(!strcmp(Default(kFlags[Index("ext2-writeback-mib")], true), "16"));
+    assert(!strcmp(Default(kFlags[Index("nv-drm-completion-irq")], true), "off"));
+    assert(kFlags[Index("nv-gpu-perf-hold")].phase == Phase::Runtime);
+}
+
+void Decode() {
+    auto good = Sign(7, "nv-drm-bar1-mode=pool\nnv-drm-bar1-programs=\n");
+    Config config;
+    assert(ParseRecord(View(good), esp, Check, signer, config) == Error::None);
+    assert(config.generation == 7);
+    assert(config.requestedAt == 1796083200 && Matches(config.actor, "ian"));
+    for (const auto& actor : {"", "bad actor", "abcdefghijklmnopqrstuvwxyz123456"}) {
+        const auto invalid = Sign(7, "", actor);
+        assert(ParseRecord(View(invalid), esp, Check, signer, config) == Error::Format);
+    }
+    const auto noTime = Sign(7, "", "ian", 0);
+    assert(ParseRecord(View(noTime), esp, Check, signer, config) == Error::Format);
+    assert(ParseRecord(View(good), esp, Check, signer, config) == Error::None);
+    assert(Matches(config.saved[Index("nv-drm-bar1-mode")], "pool"));
+    const auto programs = config.saved[Index("nv-drm-bar1-programs")];
+    assert(programs.data && programs.size == 0);
+    assert(!config.saved[Index("nv-drm-pages")].data);
+
+    const uint8_t otherEsp[16] = {43};
+    assert(ParseRecord(View(good), otherEsp, Check, signer, config) == Error::Target);
+    assert(config.generation == 0);
+    good[kHeaderBytes] ^= 1;
+    assert(ParseRecord(View(good), esp, Check, signer, config) == Error::Signature);
+
+    for (const auto& invalid : {
+        "nv-drm-pages=64K\n", "nv-drm-bar1-programs=,bg3\n",
+        "nv-drm-bar1-programs=bg3,\n", "nv-drm-bar1-programs=../bg3\n",
+        "nv-drm-bar1-max-bo-kib=01\n", "nv-drm-bar1-max-bo-kib=9999999999999999999999\n",
+        "ext2-writeback-mib=17\n", "storage-barriers=false\n"}) {
+        const auto signedInvalid = Sign(8, invalid);
+        assert(ParseRecord(View(signedInvalid), esp, Check, signer, config) == Error::Value);
+        assert(!config.generation);
+    }
+    const auto unknown = Sign(8, "enable-raw-boot-writes=on\n");
+    assert(ParseRecord(View(unknown), esp, Check, signer, config) == Error::Key);
+    const auto duplicate = Sign(8, "nv-drm-pages=2m\nnv-drm-pages=64k\n");
+    assert(ParseRecord(View(duplicate), esp, Check, signer, config) == Error::Duplicate);
+    const auto unfinished = Sign(8, "nv-drm-pages=2m");
+    assert(ParseRecord(View(unfinished), esp, Check, signer, config) == Error::Format);
+    const auto complete = Sign(91, "nv-drm-pages=2m\n");
+    for (size_t cut = 1; cut < complete.size(); ++cut)
+        assert(ParseRecord({complete.data(), cut}, esp, Check, signer, config) == Error::Format);
+    auto badKey = Sign(8, "nv-drm-completion-irq=on\n");
+    uint8_t wrongSigner[32]{};
+    assert(ParseRecord(View(badKey), esp, Check, wrongSigner, config) == Error::Signature);
+    auto oversized = Sign(8, std::string_view{});
+    oversized.resize(kRecordMax + 1);
+    assert(ParseRecord(View(oversized), esp, Check, signer, config) == Error::Format);
+}
+
+void BootConsumerValues() {
+    const auto encoded = Sign(19, "ext2-writeback-mib=0\next2-stream-io=off\nnv-drm-pages=64k\nnv-drm-gpu-stats=on\n");
+    Config config;
+    assert(ParseRecord(View(encoded), esp, Check, signer, config) == Error::None);
+    assert(Matches(BootOverride(config, "ext2-writeback-mib", Platform::Any), "0"));
+    assert(Matches(BootOverride(config, "ext2-stream-io", Platform::Nvidia), "off"));
+    assert(!BootOverride(config, "page-cache", Platform::Any).data);
+    assert(!BootOverride(config, "unregistered", Platform::Any).data);
+    assert(!BootOverride(config, "nv-drm-pages", Platform::Intel).data);
+    assert(!BootOverride(config, "nv-drm-gpu-stats", Platform::Nvidia).data);
+    assert(Matches(BootOverride(config, "nv-drm-pages", Platform::Nvidia), "64k"));
+}
+
+void TrialAdmission() {
+    const auto encoded = Sign(20, "ext2-writeback-mib=0\next2-stream-io=off\n");
+    Config config;
+    assert(ParseRecord(View(encoded), esp, Check, signer, config) == Error::None);
+    const auto writeback = AdmissionMask{1} << Index("ext2-writeback-mib");
+    const auto streaming = AdmissionMask{1} << Index("ext2-stream-io");
+    const auto both = RequestedAdmissions(config);
+    assert(both == (writeback | streaming));
+    assert(!TrialReadyToKeep(both, writeback, {120000, true, false}));
+    assert(!TrialReadyToKeep(both, both, {119999, true, false}));
+    assert(!TrialReadyToKeep(both, both, {120000, false, false}));
+    assert(!TrialReadyToKeep(both, both, {120000, true, true}));
+    assert(TrialReadyToKeep(both, both, {120000, true, false}));
+    assert(TrialReadyToKeep(0, 0, {120000, true, false})); // reset
+}
+
+void LocalAndRemoteLanes() {
+    uint8_t local[kRecordMax]{};
+    constexpr char changes[] = "nv-drm-pages=64k\n";
+    const auto bytes = EncodeLocalRecord(local, sizeof(local), esp, 12, 1796083200,
+                                         {"ian", 3}, {changes, sizeof(changes) - 1});
+    assert(bytes);
+    Config config;
+    assert(ParseLocalRecord({local, bytes}, esp, config) == Error::None);
+    assert(config.origin == Origin::LocalDesktop && config.generation == 12);
+    assert(Matches(config.actor, "ian") && Matches(config.saved[Index("nv-drm-pages")], "64k"));
+    const auto localRef = Identify(config);
+    TrialState localTrial{};
+    assert(Stage(localTrial, localRef));
+    const auto localAttempt = PlanBoot(localTrial, localRef, 5, BootMode::Normal);
+    assert(localAttempt.provisional && Same(Effective(localAttempt, true), localRef));
+    auto localBoot = localAttempt.next;
+    assert(!Keep(localBoot, localRef, 5, {119999, true, false}));
+    assert(Keep(localBoot, localRef, 5, {120000, true, false}));
+
+    assert(ParseRecord({local, bytes}, esp, Check, signer, config) == Error::Format);
+    assert(Select({local, bytes}, {}, esp, Check, signer, false).first == Error::Format);
+    const auto signedRemote = Sign(12, changes);
+    assert(ParseLocalRecord(View(signedRemote), esp, config) == Error::Format);
+    assert(ParseRecord(View(signedRemote), esp, Check, signer, config) == Error::None);
+    assert(config.origin == Origin::SignedRemote && !Same(Identify(config), localRef));
+
+    const uint8_t otherEsp[16] = {99};
+    assert(ParseLocalRecord({local, bytes}, otherEsp, config) == Error::Target);
+    assert(ParseLocalRecord({local, bytes - 1}, esp, config) == Error::Format);
+    local[kHeaderBytes] ^= 1;
+    assert(ParseLocalRecord({local, bytes}, esp, config) == Error::Checksum);
+    constexpr char invalid[] = "nv-drm-pages=32m\n";
+    assert(!EncodeLocalRecord(local, sizeof(local), esp, 13, 1796083201,
+                              {"ian", 3}, {invalid, sizeof(invalid) - 1}));
+    assert(!EncodeLocalRecord(local, 1, esp, 13, 1796083201, {"ian", 3}, {}));
+    assert(!EncodeLocalRecord(local, sizeof(local), esp, 13, 1796083201, {nullptr, 3}, {}));
+}
+
+void Recovery() {
+    const auto prior = Sign(9, "nv-drm-pages=64k\n");
+    auto latest = Sign(10, "nv-drm-pages=2m\n");
+    assert(Select(View(prior), View(latest), esp, Check, signer, false).overrides.generation == 10);
+    const auto reset = Sign(11, "");
+    const auto selected = Select(View(latest), View(reset), esp, Check, signer, false);
+    assert(selected.overrides.generation == 11 && !selected.overrides.saved[Index("nv-drm-pages")].data);
+    latest.resize(latest.size() - 20);
+    const auto torn = Select(View(prior), View(latest), esp, Check, signer, false);
+    assert(torn.second == Error::Format && torn.overrides.generation == 9);
+    const auto equal = Sign(9, "nv-drm-pages=4k\n");
+    const auto conflict = Select(View(equal), View(prior), esp, Check, signer, false);
+    assert(conflict.conflict && !conflict.overrides.generation);
+    const auto mirror = Select(View(prior), View(prior), esp, Check, signer, false);
+    assert(!mirror.conflict && mirror.overrides.generation == 9);
+    const auto safe = Select(View(prior), View(reset), esp, Check, signer, true);
+    assert(!safe.overrides.generation && safe.first == Error::Missing);
+}
+GenerationRef TrialRef(uint64_t generation, std::string_view value) {
+    const auto signedRecord = Sign(generation, value);
+    Config config;
+    assert(ParseRecord(View(signedRecord), esp, Check, signer, config) == Error::None);
+    return Identify(config);
+}
+
+void ProvisionalBoot() {
+    const auto baseline = TrialRef(1, "nv-drm-pages=4k\n");
+    const auto candidate = TrialRef(2, "nv-drm-pages=2m\n");
+    const auto other = TrialRef(2, "nv-drm-pages=64k\n");
+    TrialState state{};
+    state.good = baseline;
+    assert(Stage(state, candidate));
+    assert(!Stage(state, other));
+    const auto starting = PlanBoot(state, candidate, 17, BootMode::Normal);
+    assert(starting.provisional && starting.commit);
+    assert(starting.next.phase == TrialPhase::Booting);
+    assert(Same(Effective(starting, false), baseline));
+    assert(Same(Effective(starting, true), candidate));
+    const auto wrong = PlanBoot(state, other, 17, BootMode::Normal);
+    assert(!wrong.provisional && wrong.commit && wrong.next.phase == TrialPhase::Reverted);
+    assert(Same(Effective(wrong, true), baseline));
+    assert(!PlanBoot(state, candidate, 17, BootMode::Safe).commit);
+    assert(!Effective(PlanBoot(state, candidate, 17, BootMode::BuildFallback), true).generation);
+
+    auto booted = starting.next;
+    assert(!Keep(booted, candidate, 17, {119999, true, false}));
+    assert(!Keep(booted, candidate, 17, {120000, false, false}));
+    assert(!Keep(booted, candidate, 17, {120000, true, true}));
+    assert(!Keep(booted, candidate, 18, {120000, true, false}));
+    assert(!Keep(booted, other, 17, {120000, true, false}));
+    const auto crashed = PlanBoot(booted, candidate, 18, BootMode::Normal);
+    assert(crashed.commit && !crashed.provisional && crashed.next.phase == TrialPhase::Reverted);
+    assert(Same(Effective(crashed, true), baseline));
+    auto reverted = crashed.next;
+    assert(!Stage(reverted, candidate)); // a crash never silently retries the same generation
+    assert(Stage(reverted, TrialRef(3, ""))); // reset is itself provisional
+
+    assert(Keep(booted, candidate, 17, {120000, true, false}));
+    const auto confirmed = PlanBoot(booted, {}, 18, BootMode::Normal);
+    assert(!confirmed.commit && !confirmed.provisional);
+    assert(Same(Effective(confirmed, false), candidate));
+}
+
+void TornTrialJournal() {
+    const auto proposal = TrialRef(1, "nv-drm-pages=2m\n");
+    TrialState state{};
+    assert(Stage(state, proposal));
+    const auto start = PlanBoot(state, proposal, 20, BootMode::Normal);
+    uint8_t pending[kJournalBytes]{}, started[kJournalBytes]{};
+    assert(EncodeJournal({4, state}, pending));
+    assert(EncodeJournal({5, start.next}, started));
+    const auto durable = NewestJournal({pending, sizeof(pending)}, {started, sizeof(started)});
+    assert(durable.revision == 5 && durable.trial.phase == TrialPhase::Booting);
+    assert(!PlanBoot(durable.trial, proposal, 21, BootMode::Normal).provisional);
+
+    for (size_t offset = 0; offset < sizeof(started); ++offset) {
+        const auto prior = NewestJournal({pending, sizeof(pending)}, {started, offset});
+        assert(prior.revision == 4 && prior.trial.phase == TrialPhase::Pending);
+        // On the original boot, a partially written attempt must use the defaults.
+        assert(!Effective(start, false).generation);
+    }
+    auto kept = durable.trial;
+    assert(Keep(kept, proposal, 20, {120000, true, false}));
+    uint8_t accepted[kJournalBytes]{};
+    assert(EncodeJournal({6, kept}, accepted));
+    assert(NewestJournal({accepted, sizeof(accepted)}, {started, sizeof(started)}).revision == 6);
+    assert(EncodeJournal({5, kept}, accepted));
+    assert(!NewestJournal({accepted, sizeof(accepted)}, {started, sizeof(started)}).revision);
+    started[97] ^= 1;
+    assert(!DecodeJournal({started, sizeof(started)}).revision);
+}
+
+struct JournalStorage {
+    enum class Failure { None, Read, Write, Flush, Verify, CorruptReadback };
+    std::vector<uint8_t> files[2];
+    Failure failure = Failure::None;
+    unsigned writes = 0;
+
+    JournalIo Io() {
+        return {this,
+            [](void* context, unsigned slot, JournalBytes& out, size_t& size) {
+                const auto& self = *static_cast<JournalStorage*>(context);
+                if (self.failure == Failure::Read ||
+                    (self.failure == Failure::Verify && self.writes))
+                    return JournalRead::Error;
+                const auto& bytes = self.files[slot];
+                size = bytes.size();
+                if (!size) return JournalRead::Missing;
+                if (size <= sizeof(out)) {
+                    memcpy(out, bytes.data(), size);
+                    if (self.failure == Failure::CorruptReadback && self.writes) out[0] ^= 1;
+                }
+                return JournalRead::Present;
+            },
+            [](void* context, unsigned slot, const JournalBytes& bytes) {
+                auto& self = *static_cast<JournalStorage*>(context);
+                ++self.writes;
+                const size_t length = self.failure == Failure::Write ? sizeof(bytes) / 2 : sizeof(bytes);
+                self.files[slot].assign(bytes, bytes + length);
+                return self.failure != Failure::Write;
+            },
+            [](void* context) {
+                return static_cast<JournalStorage*>(context)->failure != Failure::Flush;
+            }};
+    }
+};
+
+void JournalCommit() {
+    const auto candidate = TrialRef(1, "nv-drm-pages=64k\n");
+    TrialState pending{};
+    assert(Stage(pending, candidate));
+    JournalStorage initial;
+    assert(PersistJournal(initial.Io(), {}, pending) == JournalWrite::Committed);
+    assert(DecodeJournal(View(initial.files[0])).revision == 1 && initial.files[1].empty());
+    initial.writes = 0;
+
+    const Journal expected{1, pending};
+    const auto plan = PlanBoot(pending, candidate, 123, BootMode::Normal);
+    const auto committed = PersistJournal(initial.Io(), expected, plan.next);
+    assert(committed == JournalWrite::Committed);
+    assert(DecodeJournal(View(initial.files[1])).trial.phase == TrialPhase::Booting);
+    assert(Same(Effective(plan, committed == JournalWrite::Committed), candidate));
+    const auto original = initial.files[0];
+    assert(PersistJournal(initial.Io(), expected, plan.next) == JournalWrite::Stale);
+    assert(initial.files[0] == original && initial.writes == 1);
+
+    auto kept = plan.next;
+    assert(Keep(kept, candidate, 123, {120000, true, false}));
+    auto conflict = initial;
+    JournalBytes alternate{};
+    assert(EncodeJournal({2, kept}, alternate));
+    conflict.files[0].assign(alternate, alternate + sizeof(alternate));
+    assert(PersistJournal(conflict.Io(), {2, plan.next}, kept) == JournalWrite::Stale);
+    assert(conflict.writes == 1);
+    assert(PersistJournal(initial.Io(), {2, plan.next}, kept) == JournalWrite::Committed);
+    assert(DecodeJournal(View(initial.files[0])).trial.phase == TrialPhase::Kept);
+    assert(DecodeJournal(View(initial.files[1])).revision == 2);
+
+    for (const auto& failure : {
+        std::pair{JournalStorage::Failure::Read, JournalWrite::ReadFailed},
+        std::pair{JournalStorage::Failure::Write, JournalWrite::WriteFailed},
+        std::pair{JournalStorage::Failure::Flush, JournalWrite::FlushFailed},
+        std::pair{JournalStorage::Failure::Verify, JournalWrite::VerifyFailed},
+        std::pair{JournalStorage::Failure::CorruptReadback, JournalWrite::VerifyFailed}}) {
+        JournalStorage broken;
+        broken.files[0] = original;
+        broken.failure = failure.first;
+        const auto written = PersistJournal(broken.Io(), expected, plan.next);
+        assert(written == failure.second);
+        assert(!Effective(plan, written == JournalWrite::Committed).generation);
+        assert(broken.files[0] == original);
+        if (failure.first == JournalStorage::Failure::Write) {
+            assert(!DecodeJournal(View(broken.files[1])).revision);
+            broken.failure = JournalStorage::Failure::None;
+            assert(PersistJournal(broken.Io(), expected, plan.next) == JournalWrite::Committed);
+            assert(DecodeJournal(View(broken.files[1])).revision == 2);
+        }
+    }
+
+    JournalStorage invalid;
+    invalid.files[0] = {1};
+    assert(PersistJournal(invalid.Io(), {}, pending) == JournalWrite::Invalid);
+    assert(PersistJournal(invalid.Io(), {UINT64_MAX, pending}, pending) == JournalWrite::Invalid);
+    assert(!invalid.writes);
+}
+
+void BootHandoff() {
+    brook::BootFeatureFiles files{};
+    auto& good = files.local[0];
+    good.size = EncodeLocalRecord(good.bytes, sizeof(good.bytes), esp, 1, 1796083200, {"ian", 3}, {});
+    assert(good.size);
+    Config parsed;
+    assert(ParseLocalRecord(brook::features::View(good), esp, parsed) == Error::None);
+    TrialState trial{};
+    trial.good = Identify(parsed);
+
+    const auto signedProposal = Sign(2, "nv-drm-pages=64k\n");
+    auto& remote = files.remote[0];
+    memcpy(remote.bytes, signedProposal.data(), signedProposal.size());
+    remote.size = signedProposal.size();
+    assert(ParseRecord(brook::features::View(remote), esp, Check, signer, parsed) == Error::None);
+    assert(Stage(trial, Identify(parsed)));
+    auto& primary = files.journal[0];
+    assert(EncodeJournal({1, trial}, primary.bytes));
+    primary.size = sizeof(primary.bytes);
+
+    auto result = InspectBootFiles(files, esp, Check, signer);
+    assert(result.journal.revision == 1 && result.good.generation == 1 && result.proposal.generation == 2);
+    assert(result.Selected(false).generation == 1 && result.Selected(true).generation == 1);
+    const auto attempt = PlanBoot(result.journal.trial, Identify(result.proposal), 2, BootMode::Normal);
+    assert(EncodeJournal({2, attempt.next}, primary.bytes));
+    result = InspectBootFiles(files, esp, Check, signer);
+    assert(result.Selected(false).generation == 1 && result.Selected(true).generation == 2);
+    result = InspectBootFiles(files, esp, nullptr, nullptr);
+    assert(result.good.generation == 1 && !result.proposal.generation);
+    assert(result.Selected(true).generation == 1);
+    files.remote[0].size = brook::BootFeatureRecordMax + 1;
+    assert(!InspectBootFiles(files, esp, Check, signer).proposal.generation);
+    files.safe = 1;
+    result = InspectBootFiles(files, esp, Check, signer);
+    assert(result.safe && !result.journal.revision && !result.good.generation);
+}
+
+}
+
+static void DurableHistory() {
+    const auto oldBytes = Sign(1, "ext2-writeback-mib=16\n", "first", 1796083200);
+    const auto newBytes = Sign(2, "ext2-writeback-mib=0\n", "second", 1796083320);
+    Config oldConfig{}, newConfig{};
+    const Record oldRecord{oldBytes.data(), oldBytes.size()};
+    const Record newRecord{newBytes.data(), newBytes.size()};
+    assert(ParseRecord(oldRecord, esp, Check, signer, oldConfig) == Error::None);
+    assert(ParseRecord(newRecord, esp, Check, signer, newConfig) == Error::None);
+    const auto oldRef = Identify(oldConfig);
+    const auto newRef = Identify(newConfig);
+    const Journal booting{9, {oldRef, newRef, 57, TrialPhase::Booting}};
+    const Journal kept{10, {newRef, newRef, 57, TrialPhase::Kept}};
+    auto entry = HistoryOutcome(kept, booting);
+    assert(entry.beforeKnown && Same(entry.before, oldRef));
+    entry.beforeRecord = oldRecord;
+    entry.proposedRecord = newRecord;
+    HistoryBytes bytes{};
+    assert(EncodeHistory(entry, bytes));
+
+    const auto decoded = DecodeHistory({bytes, sizeof(bytes)});
+    assert(decoded.outcome.revision == 10 && decoded.outcome.trial.phase == TrialPhase::Kept);
+    assert(decoded.beforeKnown && Same(decoded.before, oldRef));
+    Config savedBefore{}, savedAfter{};
+    assert(ParseRecord(decoded.beforeRecord, esp, Check, signer, savedBefore) == Error::None);
+    assert(ParseRecord(decoded.proposedRecord, esp, Check, signer, savedAfter) == Error::None);
+    const auto index = Lookup({"ext2-writeback-mib", sizeof("ext2-writeback-mib") - 1});
+    assert(Matches(savedBefore.saved[index], "16") && Matches(savedAfter.saved[index], "0"));
+    assert(Matches(savedAfter.actor, "second") && savedAfter.requestedAt == 1796083320);
+
+    for (BrookUpdateSize len = 0; len < sizeof(bytes); ++len)
+        assert(!DecodeHistory({bytes, len}).outcome.revision);
+    bytes[kHistoryHeader + kRecordMax + 3] ^= 1;
+    assert(!DecodeHistory({bytes, sizeof(bytes)}).outcome.revision);
+    BrookUpdatePut32(bytes + sizeof(bytes) - 4, BrookUpdateCrc(bytes, sizeof(bytes) - 4));
+    assert(!DecodeHistory({bytes, sizeof(bytes)}).outcome.revision); // reference still pins the signed bytes
+    entry.beforeRecord = newRecord;
+    assert(!EncodeHistory(entry, bytes));
+
+    const Journal reverted{10, {oldRef, newRef, 57, TrialPhase::Reverted}};
+    auto abandoned = HistoryOutcome(reverted, {});
+    assert(abandoned.beforeKnown && Same(abandoned.before, oldRef));
+    assert(EncodeHistory(abandoned, bytes));
+    assert(DecodeHistory({bytes, sizeof(bytes)}).outcome.trial.phase == TrialPhase::Reverted);
+    const auto unknown = HistoryOutcome(kept, {});
+    assert(!unknown.beforeKnown && EncodeHistory(unknown, bytes));
+    assert(!DecodeHistory({bytes, sizeof(bytes)}).beforeKnown);
+    assert(!EncodeHistory(HistoryOutcome(booting, {}), bytes));
+}
+
+static void SignedFeatureRouting() {
+    Config saved{}, proposal{};
+    const auto stats = Index("nv-drm-gpu-stats");
+    const auto hold = Index("nv-gpu-perf-hold");
+    const auto bar = Index("nv-drm-bar1-programs");
+    saved.saved[stats] = {"off", 3};
+    saved.saved[bar] = {"", 0};
+    proposal = saved;
+    auto changes = CompareFeatures(saved, proposal);
+    assert(!changes.boot && !changes.runtime);
+
+    proposal.saved[stats] = {}; // reset to the image value
+    proposal.saved[hold] = {"busy", 4};
+    changes = CompareFeatures(saved, proposal);
+    assert(!changes.boot && changes.runtime == ((AdmissionMask{1} << stats) | (AdmissionMask{1} << hold)));
+
+    proposal.saved[bar] = {}; // removing an explicit empty list is a boot edit
+    changes = CompareFeatures(saved, proposal);
+    assert(changes.boot == (AdmissionMask{1} << bar) && changes.runtime);
+}
+
+static void DurableRuntimeCommit() {
+    const auto firstRecord = Sign(1, "nv-drm-gpu-stats=on\n");
+    const auto secondRecord = Sign(2, "nv-drm-gpu-stats=off\n");
+    Config first{}, second{};
+    assert(ParseRecord(View(firstRecord), esp, Check, signer, first) == Error::None);
+    assert(ParseRecord(View(secondRecord), esp, Check, signer, second) == Error::None);
+    const auto firstRef = Identify(first), secondRef = Identify(second);
+    TrialState state{};
+    assert(KeepRuntime(state, firstRef));
+    assert(state.phase == TrialPhase::Kept && state.attempt == kRuntimeCommit);
+    assert(!KeepRuntime(state, firstRef));
+    assert(HistoryOutcome({1, state}, {}).beforeKnown);
+
+    JournalStorage disk;
+    assert(PersistJournal(disk.Io(), {}, state) == JournalWrite::Committed);
+    const Journal prior{1, state};
+    assert(KeepRuntime(state, secondRef));
+    disk.failure = JournalStorage::Failure::Write;
+    assert(PersistJournal(disk.Io(), prior, state) == JournalWrite::WriteFailed);
+    assert(Same(NewestJournal(View(disk.files[0]), View(disk.files[1])).trial.good, firstRef));
+    disk.failure = JournalStorage::Failure::None;
+    assert(PersistJournal(disk.Io(), prior, state) == JournalWrite::Committed);
+
+    brook::BootFeatureFiles files{};
+    memcpy(files.remote[0].bytes, firstRecord.data(), firstRecord.size());
+    files.remote[0].size = firstRecord.size();
+    memcpy(files.remote[1].bytes, secondRecord.data(), secondRecord.size());
+    files.remote[1].size = secondRecord.size();
+    for (unsigned i = 0; i < 2; ++i) {
+        memcpy(files.journal[i].bytes, disk.files[i].data(), disk.files[i].size());
+        files.journal[i].size = disk.files[i].size();
+    }
+    const auto boot = InspectBootFiles(files, esp, Check, signer);
+    const auto plan = PlanBoot(boot.journal.trial, secondRef, 3, BootMode::Normal);
+    assert(!plan.commit && !plan.provisional && Same(plan.fallback, secondRef));
+    assert(Same(Identify(boot.Selected(false)), secondRef));
+    assert(!PlanBoot(boot.journal.trial, secondRef, 3, BootMode::Safe).fallback.generation);
+
+    auto history = HistoryOutcome(boot.journal, prior);
+    assert(history.beforeKnown && Same(history.before, firstRef));
+    history.beforeRecord = View(firstRecord);
+    history.proposedRecord = View(secondRecord);
+    HistoryBytes archived{};
+    assert(EncodeHistory(history, archived));
+    const auto entry = DecodeHistory({archived, sizeof(archived)});
+    assert(entry.outcome.trial.attempt == kRuntimeCommit && Same(entry.before, firstRef));
+
+    auto pending = prior.trial;
+    assert(Stage(pending, secondRef));
+    assert(!KeepRuntime(pending, TrialRef(3, "nv-drm-gpu-stats=on\n")));
+    assert(!PlanBoot(pending, secondRef, kRuntimeCommit, BootMode::Normal).provisional);
+}
+
+int main() {
+    uint8_t seed[32]{};
+    seed[0] = 7;
+    crypto_ed25519_key_pair(secret, signer, seed);
+    Defaults();
+    Decode();
+    BootConsumerValues();
+    TrialAdmission();
+    LocalAndRemoteLanes();
+    Recovery();
+    ProvisionalBoot();
+    TornTrialJournal();
+    JournalCommit();
+    BootHandoff();
+    DurableHistory();
+    DurableRuntimeCommit();
+    SignedFeatureRouting();
+}

@@ -8,6 +8,7 @@ if(BROOK_BRIDGE_V3 AND BROOK_QEMU_LEGACY_OUTBOUND_DEBUG)
 endif()
 option(BROOK_MAPPING_TEST_HOOKS "Enable guest-controlled mapping fault barriers (test kernels only)" OFF)
 option(BROOK_EPOLL_TARGET_DIAGNOSTICS "Record epoll target representations for opt-in investigation" OFF)
+option(BROOK_IA32_ENTRY "Enable the mixed-mode IA-32 entry checkpoint" OFF)
 option(BROOK_REGISTER_TEST_HOOKS "Enable controlled kernel register probes (test kernels only)" OFF)
 option(BROOK_GPU_CAPTURE_FAULT_TEST "Enable exact-signature GPU capture panic test (test kernels only)" OFF)
 option(BROOK_BDW_COHERENT_RENDER "Qualify coherent Broadwell LLC render data" OFF)
@@ -117,6 +118,8 @@ set(FAT_IMAGE_CPP  "${CMAKE_CURRENT_BINARY_DIR}/fat_test_image.cpp")
 # Resolve against this build environment on every configure. An older cached
 # Python environment can lack Pillow after branding becomes a build input.
 find_program(BROOK_PYTHON3 python3 REQUIRED NO_CACHE)
+include("${BROOK_ROOT}/cmake/CursorArtwork.cmake")
+brook_cursor_artwork("${BROOK_PYTHON3}")
 
 # Compile the Linux userspace ABI separately from the kernel target flags.
 find_program(BROOK_VDSO_CLANG clang REQUIRED NO_CACHE)
@@ -230,6 +233,8 @@ endif()
 # ---------------------------------------------------------------------------
 
 add_executable(kernel
+    "${CMAKE_CURRENT_BINARY_DIR}/cursor_artwork_data.inc"
+    src/cursor_artwork.cpp
     src/kernel_capabilities.cpp
     src/volume_pop.cpp
     "${BOOT_LOGO_HEADER}"
@@ -240,6 +245,7 @@ add_executable(kernel
     src/fw_cfg.cpp
     src/gdt.cpp
     src/idt.cpp
+    src/ia32_tls.cpp
     src/input.cpp
     src/keyboard.cpp
     src/kprintf.cpp
@@ -258,6 +264,7 @@ add_executable(kernel
     src/syscall_common.cpp
     src/syscall_signal.cpp
     src/syscall_eventfd.cpp
+    src/inotify.cpp
     src/syscall_timerfd.cpp
     src/syscall_memfd.cpp
     src/syscall_dsp.cpp
@@ -294,6 +301,7 @@ add_executable(kernel
     src/syscall_sysinfo.cpp
     src/compat_census.cpp
     src/devtmpfs.cpp
+    src/device_discovery.cpp
     src/fido_hidraw.cpp
     src/lastlog.cpp
     src/syscall_sysv_ipc.cpp
@@ -336,6 +344,9 @@ add_executable(kernel
     src/compositor.cpp
     src/compositor_scene.cpp
     src/window.cpp
+    src/agent_status.cpp
+    src/session_lock.cpp
+    src/session_lock_crypto.cpp
     src/desktop_disk_popup.cpp
     src/desktop_stats_popup.cpp
     src/desktop_task_manager.cpp
@@ -346,8 +357,10 @@ add_executable(kernel
     src/chrome_launcher.cpp
     src/launcher_model.cpp
     src/shell_service.cpp
+    src/system_notification.cpp
     src/terminal.cpp
     src/rtc.cpp
+    src/boot_timezone.cpp
     src/kvmclock.cpp
     src/vmware_clock.cpp
     src/vmware_tools.cpp
@@ -360,6 +373,7 @@ add_executable(kernel
     src/hw_inventory.cpp
     src/boot_status.cpp
     src/boot_stick.cpp
+    src/boot_features.cpp
     src/usb_system.cpp
     src/usb_system_fsck.cpp
     src/live_store.cpp
@@ -388,6 +402,7 @@ add_executable(kernel
     src/mouse.cpp
     src/shell.cpp
     src/audio.cpp
+    src/audio_settings.cpp
     src/thermal_sampler.cpp
     src/cpu_idle.cpp
     src/syscall_timing.cpp
@@ -416,6 +431,7 @@ add_executable(kernel
     src/procfs_vfs.cpp
     src/net.cpp
     src/core_dump.cpp
+    src/fault_signal_log.cpp
     src/core_autodump.cpp
     src/shutdown.cpp
     src/platform_power.cpp
@@ -433,6 +449,7 @@ add_executable(kernel
     src/boot_timing.cpp
     src/apic.cpp
     src/stall_watch.cpp
+    src/lock_watch.cpp
     src/tlb_test.cpp
     src/tty.cpp
     src/sync/kmutex.cpp
@@ -480,6 +497,10 @@ target_include_directories(kernel PRIVATE
     "${BROOK_ROOT}/src/third_party/lz4"          # lz4.h
 )
 
+set(monocypher "${BROOK_ROOT}/src/third_party/monocypher")
+target_sources(kernel PRIVATE "${monocypher}/monocypher.c" "${monocypher}/monocypher-ed25519.c")
+target_include_directories(kernel PRIVATE "${monocypher}")
+
 if(BROOK_BRIDGE_V3)
     set(operator_keys "")
     set(policy_bytes 0)
@@ -512,11 +533,8 @@ if(BROOK_BRIDGE_V3)
     endforeach()
     string(REPLACE "\n" "\\n" operator_keys_literal "${operator_keys}")
     configure_file(src/debug_bridge_v3_keys.h.in debug_bridge_v3_keys.h @ONLY)
-    set(monocypher "${BROOK_ROOT}/src/third_party/monocypher")
-    target_sources(kernel PRIVATE src/debug_bridge_v3.cpp
-        "${BROOK_ROOT}/src/shared/update/bridge_v3.c"
-        "${monocypher}/monocypher.c" "${monocypher}/monocypher-ed25519.c")
-    target_include_directories(kernel PRIVATE "${CMAKE_CURRENT_BINARY_DIR}" "${monocypher}")
+    target_sources(kernel PRIVATE src/debug_bridge_v3.cpp "${BROOK_ROOT}/src/shared/update/bridge_v3.c")
+    target_include_directories(kernel PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
     target_compile_definitions(kernel PRIVATE BROOK_BRIDGE_V3=1)
 endif()
 if(BROOK_QEMU_LEGACY_OUTBOUND_DEBUG)
@@ -713,6 +731,9 @@ if(BROOK_MAPPING_TEST_HOOKS)
     target_sources(kernel PRIVATE src/memory/mapping_fault_test.cpp)
     target_compile_definitions(kernel PRIVATE BROOK_MAPPING_TEST_HOOKS=1)
 endif()
+if(BROOK_IA32_ENTRY)
+    target_compile_definitions(kernel PRIVATE BROOK_IA32_ENTRY=1)
+endif()
 if(BROOK_REGISTER_TEST_HOOKS)
     target_sources(kernel PRIVATE src/register_test.cpp src/register_test.S)
     target_compile_definitions(kernel PRIVATE BROOK_REGISTER_TEST_HOOKS=1)
@@ -731,12 +752,15 @@ target_compile_definitions(kernel PRIVATE BROOK_SMP_BOOT_TEST_STAGE=${BROOK_SMP_
 # panic.cpp is included because KernelPanic may be called from interrupt context.
 set_source_files_properties(
     src/idt.cpp
+    src/ia32_tls.cpp
     src/gpu_completion.cpp
     src/kvmclock.cpp
     src/vmware_clock.cpp
     src/tsc_clock.cpp
     src/apic.cpp
     src/stall_watch.cpp
+    src/lock_watch.cpp
+    "${BROOK_ROOT}/src/shared/src_km/serial.cpp"
     src/tlb_test.cpp
     src/scheduler.cpp
     "${BROOK_ROOT}/src/modules/sched_rr.cpp"

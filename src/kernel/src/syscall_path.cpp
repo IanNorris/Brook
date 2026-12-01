@@ -41,19 +41,13 @@ static int64_t DoReadlink(const char* original,uint64_t bufAddr,uint64_t bufsiz,
     const char* path=!at.SyntheticName(original,synthetic,sizeof(synthetic))?synthetic:"";
     if (bufsiz == 0) return -EINVAL;
 
-    // GL shim (M0): the DRM device's 'subsystem' symlink. libdrm's
-    // get_subsystem_type() readlinks this and matches the basename to classify
-    // the bus; returning ".../pci" yields DRM_BUS_PCI for the virtio-gpu node.
-    if ((StrEq(path, "/sys/dev/char/226:128/device/subsystem") && brook::GpuAppGet()) ||
-        (StrEq(path, "/sys/dev/char/226:129/device/subsystem") && brook::BdwIntelUserNodeEnabled()) ||
-        (StrEq(path, "/sys/dev/char/226:130/device/subsystem") && brook::NvDrmNodeEnabled()))
-    {
-        const char* tgt = "/sys/bus/pci";
-        uint64_t slen = 0; while (tgt[slen]) ++slen;
-        if (slen > bufsiz) slen = bufsiz;
-        if (!CopyToUser(bufAddr, tgt, slen)) return -EFAULT;
-        return static_cast<int64_t>(slen);
+    const auto drmEntry = DrmDiscoveryLookup(path);
+    if (drmEntry.kind == DrmSysKind::Link) {
+        size_t length = strlen(drmEntry.text);
+        if (length > bufsiz) length = bufsiz;
+        return CopyToUser(bufAddr, drmEntry.text, length) ? static_cast<int64_t>(length) : -EFAULT;
     }
+    if (drmEntry.kind != DrmSysKind::Missing) return -EINVAL;
 
     // Proc symlinks resolve through the attached procfs instance. A global
     // numeric lookup here would bypass the mount's PID view.

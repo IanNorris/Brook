@@ -82,9 +82,12 @@ void NetTcpPoolWaitUnregister(uint64_t token) {
     for(auto& entry:g_tcpPoolWaiters)if(entry.token==token){process=entry.process;entry={};break;}
     IrqSpinLockRelease(&g_tcpPoolWaitLock,flags);if(process)ProcessUnref(process);
 }
+static uint64_t g_tcpAsyncPoolGeneration=0; // EPOLLET: a worker permit became free
+static uint64_t TcpAsyncPoolGeneration(){return __atomic_load_n(&g_tcpAsyncPoolGeneration,__ATOMIC_ACQUIRE);}
 static void TcpAsyncReleaseWorker() {
     const uint32_t before=__atomic_fetch_sub(&g_tcpAsyncWorkers,1u,__ATOMIC_ACQ_REL);
     if(before!=TCP_ASYNC_WORKER_LIMIT)return;
+    __atomic_fetch_add(&g_tcpAsyncPoolGeneration,1,__ATOMIC_ACQ_REL);
     Process* wake[TCP_ASYNC_POOL_WAITERS];unsigned count=0;
     const auto flags=IrqSpinLockAcquire(&g_tcpPoolWaitLock);
     for(auto& entry:g_tcpPoolWaiters)if(entry.process){wake[count++]=entry.process;entry={};}

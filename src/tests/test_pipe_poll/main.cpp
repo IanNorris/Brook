@@ -27,6 +27,24 @@ using namespace brook;
 static unsigned failures;
 #define CHECK(x) do {if(!(x)){std::fprintf(stderr,"line%d %s\n",__LINE__,#x);++failures;}}while(0)
 int main() {
+    {
+        using namespace pipe_poll_bits;
+        PipeBuffer pipe;
+        pipe.capacity = 16;
+        pipe.readers = pipe.writers = 1;
+        CHECK(PipeEndpointReady(pipe, true, 0) == 0);
+        CHECK(PipeEndpointReady(pipe, false, 0) == 0);
+        CHECK(PipeEndpointReady(pipe, true, Out) == Out);
+        pipe.readers = 0;
+        CHECK(PipeEndpointReady(pipe, true, 0) == Err);
+        CHECK(PipeEndpointReady(pipe, true, Out) == (Err | Out));
+        pipe.writers = 0;
+        pipe.tail = 1;
+        CHECK(PipeEndpointReady(pipe, false, 0) == Hup);
+        CHECK(PipeEndpointReady(pipe, false, In) == (Hup | In));
+        pipe.head = pipe.tail;
+        CHECK(PipeEndpointReady(pipe, false, In) == Hup);
+    }
     for(bool reverse : {false,true}) {
         PipeBuffer pipe;Process tasks[3], ordinary;
         pipe.readers=pipe.writers=1;pipe.readerWaiter=&ordinary;

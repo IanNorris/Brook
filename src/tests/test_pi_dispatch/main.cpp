@@ -23,6 +23,7 @@ void SchedLockRelease(Lock& lock, uint64_t flags) { assert(lock.held && !flags);
 bool ProcessCanRunOnCpu(Process* process, unsigned cpu) {
     return process->cpuAffinity == -1 || process->cpuAffinity == static_cast<int>(cpu);
 }
+uint8_t SchedulerUserPiRank(const Process* process) { return process->schedPriority; }
 #include "scheduler_pi.inc"
 }
 

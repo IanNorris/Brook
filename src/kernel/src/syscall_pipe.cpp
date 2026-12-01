@@ -22,10 +22,8 @@ void PipeReleaseEnd(PipeBuffer* pipe, bool writer)
     // Finish every access before surrendering this endpoint. An opposite-end
     // closer cannot destroy the object while we still hold its lock/reference.
     SpinLockAcquire(&pipe->lock);
-    if (writer)
-        __atomic_fetch_sub(&pipe->writers, 1, __ATOMIC_RELEASE);
-    else
-        __atomic_fetch_sub(&pipe->readers, 1, __ATOMIC_RELEASE);
+    const bool lastEnd = __atomic_fetch_sub(writer ? &pipe->writers : &pipe->readers,
+                                            1, __ATOMIC_RELEASE) == 1;
     Process* waiter = writer ? pipe->readerWaiter : pipe->writerWaiter;
     if (writer) pipe->readerWaiter = nullptr;
     else pipe->writerWaiter = nullptr;
@@ -34,7 +32,9 @@ void PipeReleaseEnd(PipeBuffer* pipe, bool writer)
     bool destroy = __atomic_load_n(&pipe->readers, __ATOMIC_ACQUIRE) == 0 &&
                    __atomic_load_n(&pipe->writers, __ATOMIC_ACQUIRE) == 0;
     SpinLockRelease(&pipe->lock);
-    PipePollNotify(pipe, 1 | 4);
+    using namespace pipe_poll_bits;
+    const uint32_t terminal = lastEnd ? (writer ? Hup : Err) : 0u;
+    PipePollNotifyEdges(pipe, In | Out | terminal, In | Out);
     PipeBufferDrop(pipe, destroy);
 }
 

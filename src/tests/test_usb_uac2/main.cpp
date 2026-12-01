@@ -45,7 +45,121 @@ int main()
     assert(Uac2ParsePlayback(kEvo4, sizeof(kEvo4), 16, p));
     assert(p.controlInterface == 0 && p.streamInterface == 1 && p.alternate == 2);
     assert(p.clockId == 41 && p.terminalId == 2 && p.featureId == 10 && p.featureChannels == 4);
-    assert(p.featureVolumeMask == 0x1e);
+    assert(p.featureVolumeMask == 0x1e && p.featureVolumeWriteMask == 0x1e && p.featureMuteMask == 0);
+    assert(Uac2StereoVolumeChannels(p.featureVolumeWriteMask) == 6);
+    assert(Uac2StereoVolumeChannels(0x19) == 1 && Uac2StereoVolumeChannels(0x18) == 0);
+    assert(p.noticeEp == 0x83 && p.noticeMaxPacket == 6 && p.noticeInterval == 8);
+    uint8_t notice[] = {0, 1, 2, 2, 0, 10};
+    assert(Uac2FeatureNotice(p, notice, sizeof(notice), 6, 0) == 4);
+    assert(Uac2FeatureNotice(p, notice, 5, 6, 0) == 0);
+    notice[3] = 1;
+    assert(Uac2FeatureNotice(p, notice, sizeof(notice), 6, 0) == 0);
+    assert(Uac2FeatureNotice(p, notice, sizeof(notice), 6, 6) == (4u << Uac2MuteNoticeShift));
+    notice[3] = 2;
+    notice[2] = 4; // loopback
+    assert(Uac2FeatureNotice(p, notice, sizeof(notice), 6, 0) == 0);
+    notice[1] = 3; notice[2] = 0; notice[3] = 0; // unit memory change
+    assert(Uac2FeatureNotice(p, notice, sizeof(notice), 6, 0) == 6);
+    notice[5] = 11; // capture feature unit
+    assert(Uac2FeatureNotice(p, notice, sizeof(notice), 6, 0) == 0);
+    constexpr uint8_t evoMinWire[] = {0x00, 0x81};
+    constexpr uint8_t evoCapWire[] = {0x00, 0xec};
+    constexpr uint8_t evoMaxWire[] = {0x00, 0x00};
+    constexpr auto min = Uac2VolumeFromLe(evoMinWire);
+    constexpr auto cap = Uac2VolumeFromLe(evoCapWire);
+    constexpr auto deviceMax = Uac2VolumeFromLe(evoMaxWire);
+    static_assert(min == -127 * 256 && cap == Uac2MixerLimitQ8 && deviceMax == 0);
+    assert(Uac2VolumePercent(min, min, cap) == 0);
+    assert(Uac2VolumePercent(cap, min, cap) == 100);
+    assert(Uac2VolumePercent(deviceMax, min, cap) == 100);
+    assert(Uac2VolumeQ8(0, min, cap) == cap); // maximum SET_CUR stays capped
+    assert(Uac2VolumePercent(-21 * 256, min, cap) == 89);
+    assert(Uac2VolumePercent(-26 * 256, min, cap) == 50);
+    assert(Uac2VolumePercent(-40 * 256, min, cap) == 10);
+    assert(Uac2VolumePercent(-60 * 256, min, cap) == 1);
+    assert(Uac2VolumePercent(-70 * 256, min, cap) == 0);
+    uint32_t prior = 0;
+    for (int32_t q8 = min; q8 <= deviceMax; ++q8) {
+        const uint32_t percent = Uac2VolumePercent(int16_t(q8), min, cap);
+        assert(percent >= prior && percent <= 100);
+        prior = percent;
+    }
+    Uac2VolumeReadback left{}, right{};
+    left.Wrote(cap, 1000);
+    right.Wrote(cap, 1000);
+    assert(!left.Changed(cap, cap, 256, 1001));
+    // Apply may be rounded. Neither the rounded readback nor the delayed
+    // exact echo is interpreted as a user change.
+    right.Confirm(cap - 64, 256);
+    assert(!right.Changed(cap - 64, cap, 256, 1001));
+    assert(!right.Changed(cap, cap, 256, 1080));
+    // A real change on either channel can arrive in the same interval.
+    assert(left.Changed(-21 * 256, cap, 256, 1002));
+    assert(!left.Changed(-21 * 256, cap, 256, 1003));
+    right.Wrote(cap, 1200);
+    right.Confirm(-40 * 256, 256); // unrelated immediate readback
+    assert(right.Changed(-40 * 256, cap, 256, 1201));
+    left.Wrote(cap, 1300);
+    assert(left.Changed(cap + 1, cap, 256, 1301)); // never suppress an over-cap reading
+    assert(left.Changed(deviceMax, cap, 256, 1302));
+    right.Wrote(cap, 1400);
+    assert(right.Changed(cap - 64, cap, 256, 1501)); // rounding window expired
+    // int29b trace: a saved 25% became 75% (measured -5760) then 56%.
+    // Replay those levels in the driver write policy. The 56% read is
+    // reconstructed from its logged percent. Neither turn issues SET_CUR,
+    // so no subsequent write can cause the observed snap back to 89%.
+    Uac2VolumeReadback evo{};
+    Uac2VolumeWritePlan writes;
+    uint32_t saved = 25;
+    unsigned transfers = 0;
+    const auto noticeVolume = [&](int16_t q8, uint64_t at) {
+        if (!evo.Changed(q8, cap, 256, at)) return;
+        saved = Uac2VolumePercent(q8, min, cap);
+        writes.Knob(cap, q8 > cap);
+        if (writes.pending) {
+            assert(writes.target == cap);
+            ++transfers;
+            evo.Wrote(writes.target, at);
+            evo.Confirm(cap, 256);
+            writes.Set(writes.target, false);
+        }
+    };
+    noticeVolume(-5760, 1900);
+    assert(saved == 75 && transfers == 0);
+    noticeVolume(cap - 1280, 1920);
+    assert(saved == 56 && transfers == 0);
+    noticeVolume(deviceMax, 2000);
+    assert(saved == 100 && transfers == 1);
+    noticeVolume(cap, 2001);
+    assert(saved == 100 && transfers == 1);
+    noticeVolume(cap - 1280, 2020);
+    noticeVolume(cap, 2040); // delayed correction echo after new movement
+    assert(saved == 56 && transfers == 1);
+    evo = {};
+    assert(evo.Changed(deviceMax, cap, 256, 2000));
+    evo.Wrote(cap, 2001);
+    evo.Confirm(cap, 256);
+    assert(!evo.Changed(cap, cap, 256, 2002));
+    const int16_t down[] = {-5760, -6399, -7424};
+    uint32_t previous = 100;
+    for (auto q8 : down) {
+        assert(evo.Changed(q8, cap, 256, 2020));
+        const auto next = Uac2VolumePercent(q8, min, cap);
+        assert(next < previous && q8 < cap);
+        previous = next;
+    }
+    uint8_t readOnly[sizeof(kEvo4)];
+    for (unsigned i = 0; i < sizeof(kEvo4); ++i) readOnly[i] = kEvo4[i];
+    for (unsigned i = 0; i < sizeof(kEvo4); i += readOnly[i]) {
+        if (readOnly[i] == 26 && readOnly[i + 1] == 0x24 && readOnly[i + 3] == 10) {
+            readOnly[i + 9] = 4; // channel 1 is readable, not writeable
+            break;
+        }
+    }
+    Uac2Playback ro{};
+    assert(Uac2ParsePlayback(readOnly, sizeof(readOnly), 16, ro));
+    assert(ro.featureVolumeMask == 0x1e && ro.featureVolumeWriteMask == 0x1c);
+    assert(Uac2StereoVolumeChannels(ro.featureVolumeWriteMask) == 0);
     assert(p.channels == 4 && p.subslot == 2 && p.bits == 16);
     assert(p.dataEp == 0x01 && p.dataMaxPacket == 104 && p.dataInterval == 1);
     assert(p.feedbackEp == 0x81 && p.feedbackMaxPacket == 4 && p.feedbackInterval == 4);

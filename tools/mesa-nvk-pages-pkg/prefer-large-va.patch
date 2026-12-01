@@ -1,0 +1,38 @@
+--- a/src/nouveau/vulkan/nvkmd/nouveau/nvkmd_nouveau_va.c
++++ b/src/nouveau/vulkan/nvkmd/nouveau/nvkmd_nouveau_va.c
+@@ -7,11 +7,14 @@
+ 
+ #include "nouveau_bo.h"
+ #include "util/bitscan.h"
++#include "util/u_debug.h"
+ #include "vk_log.h"
+ 
+ #include <inttypes.h>
+ #include <stdio.h>
+ #include <xf86drm.h>
++
++DEBUG_GET_ONCE_BOOL_OPTION(brook_large_va, "NVK_BROOK_LARGE_VA", false)
+ 
+ static VkResult MUST_CHECK
+ alloc_heap_addr_locked(struct nvkmd_nouveau_dev *dev,
+@@ -48,6 +51,20 @@
+          return vk_errorf(log_obj, VK_ERROR_OUT_OF_DEVICE_MEMORY,
+                           "Failed to allocate virtual address range");
+    } else {
++      /* A Brook large VRAM leaf needs matching VA and physical alignment.
++       * Prefer that VA alignment without changing the logical range or BO.
++       * Sparse and replay allocations retain their original placement.
++       */
++      if (!(flags & (NVKMD_VA_GART | NVKMD_VA_SPARSE)) &&
++          size_B >= 64 * 1024 && debug_get_option_brook_large_va()) {
++         const uint64_t preferred = size_B >= 2 * 1024 * 1024 ?
++                                    2 * 1024 * 1024 : 64 * 1024;
++         if (preferred > align_B) {
++            *addr_out = util_vma_heap_alloc(&dev->heap, size_B, preferred);
++            if (*addr_out)
++               return VK_SUCCESS;
++         }
++      }
+       *addr_out = util_vma_heap_alloc(&dev->heap, size_B, align_B);
+       if (*addr_out == 0)
+          return vk_errorf(log_obj, VK_ERROR_OUT_OF_DEVICE_MEMORY,

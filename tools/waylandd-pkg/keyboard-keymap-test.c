@@ -9,6 +9,7 @@
 #include <X11/Xlib.h>
 #include <X11/XKBlib.h>
 #include <X11/keysym.h>
+#include <X11/XF86keysym.h>
 #include <X11/extensions/XKBfile.h>
 #include <X11/extensions/XKM.h>
 #include "keyboard-keymap.h"
@@ -55,6 +56,14 @@ static void check_map(const char *xkbcomp, const char *keymap, int gb)
                  (XkbIM_NoAutomatic | XkbIM_LEDDrivesKB)));
     }
     /* Indicator metadata must preserve the ordinary US typing/chord map. */
+    /* Volume and media keys: evdev 113-115 and 163-166, keycode = evdev + 8. */
+    assert(XkbKeySymEntry(map, 121, 0, 0) == XF86XK_AudioMute);
+    assert(XkbKeySymEntry(map, 122, 0, 0) == XF86XK_AudioLowerVolume);
+    assert(XkbKeySymEntry(map, 123, 0, 0) == XF86XK_AudioRaiseVolume);
+    assert(XkbKeySymEntry(map, 171, 0, 0) == XF86XK_AudioNext);
+    assert(XkbKeySymEntry(map, 172, 0, 0) == XF86XK_AudioPlay);
+    assert(XkbKeySymEntry(map, 173, 0, 0) == XF86XK_AudioPrev);
+    assert(XkbKeySymEntry(map, 174, 0, 0) == XF86XK_AudioStop);
     assert(XkbKeySymEntry(map, 38, 0, 0) == XK_a);
     assert(XkbKeySymEntry(map, 38, 1, 0) == XK_A);
     assert(XkbKeySymEntry(map, 37, 0, 0) == XK_Control_L);

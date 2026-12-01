@@ -23,6 +23,10 @@ bool FatFsBindBootReadOnlyDrive(uint8_t pdrv, Device* dev);
 // Boot-stick update gate only: flip an existing, unmounted, non-exclusive
 // binding of `dev` between read-only and writable.
 bool FatFsSetBootStickWritable(uint8_t pdrv, Device* dev, bool writable);
+// The boot owner already holds a private block reservation. Atomically
+// acquire the unmounted read-only binding without publishing it to VFS.
+bool FatFsAcquirePrivateBootWriter(uint8_t pdrv, Device* dev);
+void FatFsReleasePrivateBootWriter(uint8_t pdrv);
 // Boot-only reservation for a pinned device. The slot cannot be rebound and
 // the same Device cannot be bound elsewhere for the remainder of this boot.
 // Ordinary FatFsAcquireDrive cannot acquire this slot. Exclusive acquisition
@@ -35,7 +39,7 @@ int FatFsFlushDrive(uint8_t pdrv);
 const char* FatFsCurrentWritePath();
 // One actual FatFS instance per drive. Keeps the binding and its immutable
 // read-only capability stable until the last retained mount is destroyed.
-bool FatFsAcquireDrive(uint8_t pdrv, bool* readOnly);
+bool FatFsAcquireDrive(uint8_t pdrv, bool* readOnly, bool* bootUpdate = nullptr);
 void FatFsReleaseDrive(uint8_t pdrv);
 bool FatFsDriveReadOnly(uint8_t pdrv);
 // Borrowed boot-lifetime binding; caller retains the FAT mount/lease.
