@@ -98,18 +98,21 @@ void InputWakeWaiters()
 // Input device registry
 // ---------------------------------------------------------------------------
 
-static InputDevice* g_inputDevices[INPUT_MAX_DEVICES];
-static uint32_t     g_inputDeviceCount = 0;
-static bool         g_inputReady = false;
+struct RegisteredInput {
+    InputDevice* device;
+    InputOrigin origin;
+};
+static RegisteredInput g_inputDevices[INPUT_MAX_DEVICES];
+static uint32_t g_inputDeviceCount;
+static IrqSpinLock g_inputRegistryLock;
 
 void InputInit()
 {
-    g_inputDeviceCount = 0;
-    g_inputReady = true;
+    __atomic_store_n(&g_inputDeviceCount, 0, __ATOMIC_RELEASE);
     SerialPuts("INPUT: subsystem initialised\n");
 }
 
-bool InputRegister(InputDevice* dev)
+static bool RegisterInput(InputDevice* dev, InputOrigin origin)
 {
     if (!dev || !dev->ops)
     {
@@ -117,31 +120,40 @@ bool InputRegister(InputDevice* dev)
         return false;
     }
 
-    if (g_inputDeviceCount >= INPUT_MAX_DEVICES)
+    const auto flags = IrqSpinLockAcquire(&g_inputRegistryLock);
+    const auto count = __atomic_load_n(&g_inputDeviceCount, __ATOMIC_RELAXED);
+    for (uint32_t i = 0; i < count; ++i)
     {
+        if (g_inputDevices[i].device != dev) continue;
+        const bool same = g_inputDevices[i].origin == origin;
+        IrqSpinLockRelease(&g_inputRegistryLock, flags);
+        return same;
+    }
+    if (count == INPUT_MAX_DEVICES)
+    {
+        IrqSpinLockRelease(&g_inputRegistryLock, flags);
         SerialPuts("INPUT: device table full\n");
         return false;
     }
 
-    // Initialise ring buffer.
     dev->head = 0;
     dev->tail = 0;
-
-    g_inputDevices[g_inputDeviceCount++] = dev;
+    g_inputDevices[count] = {dev, origin};
+    __atomic_store_n(&g_inputDeviceCount, count + 1, __ATOMIC_RELEASE);
+    IrqSpinLockRelease(&g_inputRegistryLock, flags);
     SerialPrintf("INPUT: registered '%s' (%u total)\n",
-                 dev->ops->name ? dev->ops->name : "?",
-                 g_inputDeviceCount);
+                 dev->ops->name ? dev->ops->name : "?", count + 1);
     return true;
 }
 
-// The bridge's injector is a kernel virtual device. Keep its seat provenance
-// out of the per-event ABI the existing hardware modules use.
-static InputDevice* g_remoteInput;
-
-bool InputRegisterRemote(InputDevice* dev)
+bool InputRegister(InputDevice* dev)
 {
-    __atomic_store_n(&g_remoteInput, dev, __ATOMIC_RELEASE);
-    return InputRegister(dev);
+    return RegisterInput(dev, InputOrigin::LocalDevice);
+}
+
+bool InputRegisterSynthetic(InputDevice* dev)
+{
+    return RegisterInput(dev, InputOrigin::Synthetic);
 }
 
 bool InputPollEvent(InputEvent* out)
@@ -152,20 +164,21 @@ bool InputPollEvent(InputEvent* out)
 bool InputPollSeatEvent(InputEvent* out, bool* localSeat)
 {
     if (!localSeat && SessionLocked()) return false;
-    // Round-robin across devices so no single device starves others.
-    for (uint32_t i = 0; i < g_inputDeviceCount; ++i)
+    const auto count = __atomic_load_n(&g_inputDeviceCount, __ATOMIC_ACQUIRE);
+    for (uint32_t i = 0; i < count; ++i)
     {
-        InputDevice* dev = g_inputDevices[i];
-
-        // If the driver has a poll callback, call it first.
-        if (dev->ops->poll)
-            dev->ops->poll(dev);
-
-        if (InputDevicePop(dev, out)) {
-            if (localSeat) *localSeat = dev != __atomic_load_n(&g_remoteInput, __ATOMIC_ACQUIRE);
+        const auto& source = g_inputDevices[i];
+        if (source.device->ops->poll)
+            source.device->ops->poll(source.device);
+        if (InputDevicePop(source.device, out))
+        {
+            out->origin = source.origin;
+            if (localSeat) *localSeat = source.origin == InputOrigin::LocalDevice;
             return true;
         }
     }
+    out->origin = InputOrigin::Unknown;
+    if (localSeat) *localSeat = false;
     return false;
 }
 
@@ -179,10 +192,12 @@ InputEvent InputWaitEvent()
 
 bool InputHasEvents()
 {
-    for (uint32_t i = 0; i < g_inputDeviceCount; ++i)
+    const auto count = __atomic_load_n(&g_inputDeviceCount, __ATOMIC_ACQUIRE);
+    for (uint32_t i = 0; i < count; ++i)
     {
-        if (__atomic_load_n(&g_inputDevices[i]->head, __ATOMIC_ACQUIRE) !=
-            __atomic_load_n(&g_inputDevices[i]->tail, __ATOMIC_ACQUIRE))
+        const auto* dev = g_inputDevices[i].device;
+        if (__atomic_load_n(&dev->head, __ATOMIC_ACQUIRE) !=
+            __atomic_load_n(&dev->tail, __ATOMIC_ACQUIRE))
             return true;
     }
     return false;

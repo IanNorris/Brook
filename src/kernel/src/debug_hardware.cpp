@@ -11,6 +11,7 @@
 #include "../../drivers/xhci/usb_uac2.h"
 #include "scheduler.h"
 #include "boot_stick.h"
+#include "boot_features.h"
 #include "device.h"
 #include "smp.h"
 #include "shutdown.h"
@@ -143,6 +144,94 @@ void HardwareBuildNotesRead(DesktopBuildNotes& notes)
 }
 namespace {
 using Reply=BridgeReplyBuffer<DebugChannelSend>;
+#if defined(BROOK_BRIDGE_V3) && !defined(BROOK_HOST_TEST)
+const char* FeatureOrigin(features::Origin origin) {
+    switch (origin) {
+    case features::Origin::Image: return "image";
+    case features::Origin::LocalDesktop: return "local";
+    case features::Origin::SignedRemote: return "signed_remote";
+    }
+    return "unknown";
+}
+
+const char* FeaturePhase(features::TrialPhase phase) {
+    switch (phase) {
+    case features::TrialPhase::Empty: return "empty";
+    case features::TrialPhase::Pending: return "pending";
+    case features::TrialPhase::Booting: return "booting";
+    case features::TrialPhase::Kept: return "kept";
+    case features::TrialPhase::Reverted: return "reverted";
+    }
+    return "unknown";
+}
+
+void FeatureStatusReply() {
+    using namespace features;
+    const auto status = BootFeaturesStatus();
+    Reply r;
+    const auto& trial = status.journal.trial;
+    r.text("{\"feature_api\":1,\"phase\":"); r.quoted(FeaturePhase(trial.phase));
+    r.text(",\"safe_mode\":"); r.text(status.safe ? "true" : "false");
+    r.text(",\"signer_configured\":"); r.text(status.signedRequests ? "true" : "false");
+    r.text(",\"root_stick\":"); r.text(status.rootStick ? "true" : "false");
+    r.text(",\"esp_guid_bytes\":");
+    if (status.hasEsp) {
+        constexpr char hex[] = "0123456789abcdef";
+        r.append('"');
+        for (const auto byte : status.esp) { r.append(hex[byte >> 4]); r.append(hex[byte & 15]); }
+        r.append('"');
+    } else r.text("null");
+    r.text(","); r.field("revision", status.journal.revision);
+    r.text(","); r.field("known_good", trial.good.generation);
+    r.text(","); r.field("proposal", trial.proposal.generation);
+    r.text(",\"proposal_sha256\":");
+    if (trial.proposal.generation) {
+        constexpr char hex[] = "0123456789abcdef";
+        r.append('"');
+        for (const auto byte : trial.proposal.digest) { r.append(hex[byte >> 4]); r.append(hex[byte & 15]); }
+        r.append('"');
+    } else r.text("null");
+    r.text(","); r.field("boot_selected", status.selected.generation);
+    r.text(",\"boot_origin\":"); r.quoted(FeatureOrigin(status.selected.origin));
+    r.text(",\"proposal_origin\":"); r.quoted(FeatureOrigin(status.proposalOrigin));
+    r.text(",\"proposal_actor\":"); r.quoted(status.proposalActor);
+    r.text(","); r.field("proposal_requested_at", status.proposalRequestedAt);
+    r.text(",\"flags\":[");
+    for (BrookUpdateSize i = 0; i < kFlagCount; ++i) {
+        const auto& flag = kFlags[i];
+        if (i) r.append(',');
+        r.text("{\"name\":"); r.quoted(flag.name);
+        r.text(",\"description\":"); r.quoted(flag.description);
+        r.text(",\"phase\":"); r.quoted(flag.phase == Phase::Boot ? "boot" : "runtime");
+        r.text(",\"platform\":");
+        r.quoted(flag.platform == Platform::Nvidia ? "nvidia" : flag.platform == Platform::Intel ? "intel" : "any");
+        r.text(",\"kind\":");
+        switch (flag.kind) {
+        case Kind::Switch: r.quoted("switch"); break;
+        case Kind::Choice: r.quoted("choice"); break;
+        case Kind::Unsigned: r.quoted("unsigned"); break;
+        case Kind::Programs: r.quoted("programs"); break;
+        }
+        r.text(","); r.field("limit", flag.limit);
+        r.text(",\"choices\":");
+        if (flag.choices) r.quoted(flag.choices); else r.text("null");
+        r.text(",\"registry_default\":"); r.quoted(Default(flag, false));
+        r.text(",\"rtx_registry_default\":"); r.quoted(Default(flag, true));
+        r.text(",\"boot_override\":");
+        const auto value = status.selected.saved[i];
+        if (value.data) {
+            // Typed values are validated ASCII and contain no JSON delimiters.
+            r.append('"');
+            for (BrookUpdateSize j = 0; j < value.size; ++j) r.append(value.data[j]);
+            r.append('"');
+        } else r.text("null");
+        r.text(",\"admitted\":"); r.text(status.applied & (uint64_t{1} << i) ? "true" : "false");
+        r.append('}');
+    }
+    r.text("]}\n"); r.send();
+}
+#endif
+
 #if defined(BROOK_SSD_AUTO_RECOVERY) && !defined(BROOK_HOST_TEST)
 void RecoverySlotsReply()
 {
@@ -998,6 +1087,13 @@ bool DebugHardwareHandleCommand(const char* command,uint32_t length){
             r.text(",\"");r.text(keys[i]);r.text("_rc\":");r.number(uint64_t(int64_t(rc)<0?-rc:rc));
             r.text(",\"");r.text(keys[i]);r.text("\":");r.quoted(rc?"":buf);}
         r.text("}\n");r.send();return true;}
+#endif
+#if defined(BROOK_BRIDGE_V3) && !defined(BROOK_HOST_TEST)
+    if (!strcmp(command, "bridge features list")) {
+        if (DebugChannelReplyAuthenticated()) FeatureStatusReply();
+        else DebugChannelSend("{\"feature_error\":\"Authentication required\"}\n");
+        return true;
+    }
 #endif
     if(!strcmp(command,"bridge hardware caps")){
         char boot[33];DebugEpochCopy(boot);

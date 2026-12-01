@@ -27,6 +27,7 @@ struct Ext2WritebackProbe {
 };
 bool Ext2GetWritebackProbe(uint8_t pdrv,Ext2WritebackProbe& out);
 void Ext2StartWriteback();
+bool Ext2BootWritebackAdmitted();
 void Ext2StopWriteback();
 
 // Register "ext2" filesystem driver with the VFS.

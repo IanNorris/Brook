@@ -6,6 +6,7 @@
 // this boot from, and only between ARM(RW) and DISARM.
 #include "boot_stick.h"
 #include "boot_stick_inventory.h"
+#include "boot_features.h"
 #include "usb_system.h"
 #include "live_store_record.h"
 #include "memory/virtual_memory.h"
@@ -14,6 +15,7 @@
 #include "boot_protocol/boot_protocol.h"
 #include "device.h"
 #include "fatfs_glue.h"
+#include "fatfs_vfs.h"
 #include "gpt.h"
 #include "mount_namespace.h"
 #include "serial.h"
@@ -497,6 +499,67 @@ int BootStickReadRootFile(const char* name, char* buf, uint32_t cap, uint32_t* l
     return r;
 }
 
+// Caller holds g_lock. There is no user-writable mount during the window.
+template<typename Operation>
+static int WithPrivateFeatureEsp(Operation operation) {
+    if (g_armed || g_storeDisk) return -16;
+    if (g_stick.set != BROOK_STICK_ROOT) return -19;
+    if (const int armed = ArmLocked(BROOK_BOOT_STICK_RO)) return armed;
+    const bool root = g_runningLocation == BROOK_STICK_ROOT;
+    if (const int disarmed = DisarmLocked()) return disarmed;
+    if (!root) return -116;
+
+    auto* parent = PartitionParentDevice(g_partition);
+    if (!parent || g_stick.firstLba > ~uint64_t{0} / 512 || g_stick.sectors > ~uint64_t{0} / 512)
+        return -19;
+    const DeviceWriteWindow range{g_stick.firstLba * 512, g_stick.sectors * 512};
+    if (!DeviceReservePrivateBootWrite(parent, range)) return -16;
+
+    const int opened = SetWindow(true);
+    const int committed = opened ? opened : operation(g_pdrv, g_partition);
+    const bool closed = SetWindow(false) == 0;
+    DeviceReleasePrivateBootWrite(parent, closed);
+    if (!closed) {
+        KPuts("features: ESP driver write window could not close; writes fenced until reboot\n");
+        return -5;
+    }
+    return committed;
+}
+
+int BootStickCommitFeatureKeep(const features::Journal& expected, const features::TrialState& kept,
+                               features::Origin origin) {
+    KMutexLock(&g_lock);
+    const int result = WithPrivateFeatureEsp([&](uint8_t drive, Device* partition) {
+        return FatFsCommitFeatureKeep(drive, partition, expected, kept, origin);
+    });
+    if (!result) BootFeaturesPublishJournal({expected.revision + 1, kept});
+    KMutexUnlock(&g_lock);
+    return result;
+}
+
+static int StageRemoteFeature(uint64_t arg, bool (*copyIn)(void*, uint64_t, uint64_t)) {
+    static_assert(features::kRecordMax == BROOK_FEATURE_STAGE_MAX);
+    BrookFeatureStage request{};
+    if (!copyIn(&request, arg, sizeof(request))) return -14;
+    if (!request.length || request.length > BROOK_FEATURE_STAGE_MAX || request.reserved) return -22;
+    auto* record = static_cast<uint8_t*>(kmalloc(request.length));
+    if (!record) return -12;
+    const int result = [&] {
+        if (!copyIn(record, request.data, request.length)) return -14;
+        features::Config proposal{};
+        if (!g_stickPresent || !BootFeatureVerifyRemote({record, request.length}, g_stick.partitionGuid, proposal))
+            return -13;
+        features::Journal published{};
+        const int staged = WithPrivateFeatureEsp([&](uint8_t drive, Device* partition) {
+            return FatFsStageVerifiedFeature(drive, partition, proposal, &published);
+        });
+        if (!staged) BootFeaturesPublishJournal(published, &proposal);
+        return staged;
+    }();
+    kfree(record);
+    return result;
+}
+
 int BootStickIoctl(uint32_t cmd, uint64_t arg, bool (*copyOut)(uint64_t, const void*, uint64_t),
                    bool (*copyIn)(void*, uint64_t, uint64_t))
 {
@@ -518,6 +581,8 @@ int BootStickIoctl(uint32_t cmd, uint64_t arg, bool (*copyOut)(uint64_t, const v
         else { result = StoreHashLocked(h); if (!result && !copyOut(arg, &h, sizeof(h))) result = -14; }
     } else if (cmd == BROOK_IOCTL_BOOT_STICK_STORE_CLOSE) {
         result = StoreCloseLocked();
+    } else if (cmd == BROOK_IOCTL_BOOT_STICK_FEATURE_STAGE) {
+        result = StageRemoteFeature(arg, copyIn);
     } else if (cmd == BROOK_IOCTL_BOOT_STICK_STATUS) {
         BrookBootStickStatus status{};
         status.version = 1; status.armed = g_armed; status.set = g_stick.set; status.trial = g_stick.trial;

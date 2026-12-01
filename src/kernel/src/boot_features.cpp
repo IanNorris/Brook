@@ -1,0 +1,182 @@
+#include "boot_features.h"
+
+#include "../../shared/boot_protocol/boot_protocol.h"
+#include "../../shared/update/stick_set.h"
+#include "../../shared/update/feature_flag_boot.h"
+#include "apic.h"
+#include "boot_stick.h"
+#include "ext2_vfs.h"
+#include "kprintf.h"
+#include "monocypher-ed25519.h"
+#include "process.h"
+#include "scheduler.h"
+#include "shell_service.h"
+#include "spinlock.h"
+#include "vfs.h"
+
+namespace brook {
+namespace {
+BootFeatureFiles g_files{};
+uint8_t g_esp[16]{};
+bool g_present = false;
+uint8_t g_signer[32]{};
+bool g_hasSigner = false;
+features::Config g_effective{};
+features::Journal g_attempt{};
+features::AdmissionMask g_applied{};
+SpinLock g_statusLock{};
+BootFeatureStatus g_status{};
+
+void SetProposalStatus(const features::Config& proposal) {
+    g_status.proposalRequestedAt = proposal.requestedAt;
+    g_status.proposalOrigin = proposal.origin;
+    for (unsigned i = 0; i < sizeof(g_status.proposalActor); ++i)
+        g_status.proposalActor[i] = i < proposal.actor.size ? proposal.actor.data[i] : '\0';
+}
+
+
+void KeepHealthyBoot(void*) {
+    using namespace features;
+    const auto requested = RequestedAdmissions(g_effective);
+    const auto appliedRecord = Identify(g_effective);
+    for (;;) {
+        const auto now = ApicTickCount();
+        if (now < kKeepAfterMs) {
+            SchedulerSleepMs(static_cast<uint32_t>(kKeepAfterMs - now));
+            continue;
+        }
+        const BootHealth health{now, ShellServiceTaskbarReady(), false};
+        if (!health.desktopReady) {
+            SchedulerSleepMs(1000);
+            continue;
+        }
+        const auto applied = BootFeaturesStatus().applied;
+        if (!TrialReadyToKeep(requested, applied, health)) {
+            KPrintf("features: trial not kept; pending consumer admissions=0x%lx\n",
+                    static_cast<unsigned long>(requested & ~applied));
+            return;
+        }
+        auto kept = g_attempt.trial;
+        if (!Keep(kept, appliedRecord, g_attempt.trial.attempt, health)) return;
+        const int result = BootStickCommitFeatureKeep(g_attempt, kept, g_effective.origin);
+        if (result == -16) {
+            SchedulerSleepMs(1000);
+            continue;
+        }
+        if (result) {
+            KPrintf("features: trial Keep failed (%d)\n", result);
+        } else {
+            KPrintf("features: kept generation=%lu uptime_ms=%lu\n",
+                    static_cast<unsigned long>(kept.good.generation), static_cast<unsigned long>(now));
+        }
+        return;
+    }
+}
+
+
+int Hex(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    return -1;
+}
+
+bool ReadSigner(uint8_t (&key)[32]) {
+    auto* file = VfsOpen("/etc/rtx-update-signer", VFS_O_STREAM);
+    if (!file) return false;
+    char text[66]{};
+    uint64_t offset = 0;
+    const auto bytes = VfsRead(file, text, sizeof(text), &offset);
+    VfsRelease(file);
+    if (bytes != 64 && !(bytes == 65 && text[64] == '\n')) return false;
+    for (unsigned i = 0; i < sizeof(key); ++i) {
+        const int hi = Hex(text[2 * i]), lo = Hex(text[2 * i + 1]);
+        if (hi < 0 || lo < 0) return false;
+        key[i] = uint8_t(16 * hi + lo);
+    }
+    return true;
+}
+
+bool VerifySigner(void* key, const uint8_t* bytes, size_t length, const uint8_t* signature) {
+    return crypto_ed25519_check_strict(signature, static_cast<uint8_t*>(key), bytes, length) == 0;
+}
+} // namespace
+
+void BootFeaturesCapture(const BootProtocol* protocol) {
+    if (!BootHasBootStick(protocol) || protocol->bootStick.volumeValid != 1) return;
+    for (unsigned i = 0; i < sizeof(g_esp); ++i) {
+        g_esp[i] = protocol->bootStick.partitionGuid[i];
+        g_status.esp[i] = g_esp[i];
+    }
+    g_status.hasEsp = true;
+    g_status.rootStick = protocol->bootStick.set == BROOK_STICK_ROOT;
+    if (!BootHasFeatureFiles(protocol)) return;
+    g_files = protocol->featureFiles;
+    g_present = true;
+}
+
+void BootFeaturesInspect() {
+    g_hasSigner = ReadSigner(g_signer);
+    g_status.signedRequests = g_hasSigner;
+    if (!g_present) return;
+    g_status.safe = g_files.safe != 0;
+    if (g_files.safe) {
+        KPrintf("features: safe boot requested; using image defaults\n");
+        return;
+    }
+    const auto inspected = features::InspectBootFiles(g_files, g_esp,
+        g_hasSigner ? VerifySigner : nullptr, g_signer);
+    KPrintf("features: journal=%lu known_good=%lu proposal=%lu phase=%u\n",
+        static_cast<unsigned long>(inspected.journal.revision),
+        static_cast<unsigned long>(inspected.good.generation),
+        static_cast<unsigned long>(inspected.proposal.generation),
+        static_cast<unsigned>(inspected.journal.trial.phase));
+    const bool committed = (g_files.flags & BootFeatureAttemptCommitted) != 0;
+    g_effective = inspected.Selected(committed);
+    g_status.journal = inspected.journal;
+    g_status.selected = g_effective;
+    if (inspected.proposal.generation) SetProposalStatus(inspected.proposal);
+    if (committed && inspected.journal.trial.phase == features::TrialPhase::Booting &&
+        inspected.proposal.generation && g_effective.generation == inspected.proposal.generation)
+        g_attempt = inspected.journal;
+    KPrintf("features: selected=%lu\n", static_cast<unsigned long>(g_effective.generation));
+}
+features::Text BootFeatureOverride(const char* name, features::Platform platform) {
+    return features::BootOverride(g_effective, name, platform);
+}
+bool BootFeatureVerifyRemote(features::Record record, const uint8_t esp[16], features::Config& config) {
+    return g_hasSigner && features::ParseRecord(record, esp, VerifySigner, g_signer, config) == features::Error::None;
+}
+
+void BootFeatureApplied(const char* name) {
+    if (!g_effective.generation) return;
+    const auto index = features::Lookup({name, features::Length(name)});
+    if (index != features::kFlagCount && g_effective.saved[index].data)
+        __atomic_fetch_or(&g_applied, features::AdmissionMask{1} << index, __ATOMIC_RELEASE);
+}
+
+void BootFeaturesStartKeepWorker() {
+    if (!g_attempt.revision) return;
+    if (auto* thread = KernelThreadCreate("feature_keep", KeepHealthyBoot, nullptr))
+        SchedulerAddProcess(thread);
+    else
+        KPuts("features: unable to start trial health worker\n");
+}
+BootFeatureStatus BootFeaturesStatus() {
+    SpinLockAcquire(&g_statusLock);
+    auto status = g_status;
+    SpinLockRelease(&g_statusLock);
+    status.applied = __atomic_load_n(&g_applied, __ATOMIC_ACQUIRE);
+    if (BootFeatureOverride("ext2-writeback-mib").data && Ext2BootWritebackAdmitted()) {
+        const auto i = features::Lookup({"ext2-writeback-mib", sizeof("ext2-writeback-mib") - 1});
+        status.applied |= features::AdmissionMask{1} << i;
+    }
+    return status;
+}
+
+void BootFeaturesPublishJournal(const features::Journal& journal, const features::Config* proposal) {
+    SpinLockAcquire(&g_statusLock);
+    g_status.journal = journal;
+    if (proposal) SetProposalStatus(*proposal);
+    SpinLockRelease(&g_statusLock);
+}
+} // namespace brook

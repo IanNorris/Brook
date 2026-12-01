@@ -31,6 +31,33 @@ FRESULT f_object_root (FATFS* fs, FF_OBJECT* out)
     return FR_OK;
 }
 
+FRESULT f_object_boot_feature_target (FATFS* fs, const TCHAR* path)
+{
+    DIR candidate;
+    FRESULT res;
+    DEF_NAMEBUFF
+    while (IsSeparator(*path)) ++path;
+    if (IsTerminator(*path)) return FR_OK;
+    memset(&candidate, 0, sizeof candidate);
+    candidate.obj.fs = fs;
+    INIT_NAMEBUFF(fs);
+    res = create_name(&candidate, &path);
+    if (res == FR_OK && (candidate.fn[NSFLAG] & NS_LAST)) {
+        static const char* const reserved[] = {
+            "FEATL0  CFG", "FEATL1  CFG", "FEATR0  CFG",
+            "FEATR1  CFG", "FEATJ0  BIN", "FEATJ1  BIN"
+        };
+        for (unsigned i = 0; i < sizeof reserved / sizeof reserved[0]; ++i) {
+            if (!memcmp(candidate.fn, reserved[i], 11)) {
+                res = FR_DENIED;
+                break;
+            }
+        }
+    }
+    FREE_NAMEBUFF();
+    return res;
+}
+
 FRESULT f_object_lookup (const FF_OBJECT* parent, const TCHAR* name, FF_OBJECT* out)
 {
     FATFS* fs;

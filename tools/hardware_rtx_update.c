@@ -306,6 +306,52 @@ static int receive_store(const char* boot, const char* tx) {
     return 0;
 }
 
+static int stage_feature_bytes(const uint8_t* bytes, size_t count) {
+    BrookFeatureStage request = {(uint64_t)(uintptr_t)bytes, (uint32_t)count, 0};
+    if (ioctl(gate, BROOK_IOCTL_BOOT_STICK_FEATURE_STAGE, &request)) {
+        perror("HWRTXUP_FEATURE_STAGE_REFUSED");
+        return 29;
+    }
+    puts("HWRTXUP_FEATURE_STAGED reboot_required=1");
+    return 0;
+}
+
+static int stage_feature(const char* path) {
+    FILE* input = fopen(path, "rb");
+    if (!input) { perror("feature record"); return 28; }
+    uint8_t bytes[BROOK_FEATURE_STAGE_MAX + 1];
+    const size_t count = fread(bytes, 1, sizeof(bytes), input);
+    const int failed = ferror(input);
+    fclose(input);
+    if (failed || !count || count > BROOK_FEATURE_STAGE_MAX) {
+        fputs("HWRTXUP_FEATURE_INVALID_RECORD\n", stderr);
+        return 28;
+    }
+    return stage_feature_bytes(bytes, count);
+}
+
+static int feature_hex_digit(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    return -1;
+}
+
+static int stage_feature_hex(int count, char** chunks) {
+    uint8_t bytes[BROOK_FEATURE_STAGE_MAX];
+    size_t offset = 0;
+    for (int i = 0; i < count; ++i) {
+        const size_t length = strlen(chunks[i]);
+        if (!length || length % 2 || length / 2 > sizeof(bytes) - offset) return 28;
+        for (size_t at = 0; at < length; at += 2) {
+            const int hi = feature_hex_digit(chunks[i][at]);
+            const int lo = feature_hex_digit(chunks[i][at + 1]);
+            if (hi < 0 || lo < 0) return 28;
+            bytes[offset++] = (uint8_t)(16 * hi + lo);
+        }
+    }
+    return offset ? stage_feature_bytes(bytes, offset) : 28;
+}
+
 static int hex32(const char* p) {
     if (strlen(p) != 32) return 0;
     for (unsigned i = 0; i < 32; i++) if (!((p[i] >= '0' && p[i] <= '9') || (p[i] >= 'a' && p[i] <= 'f'))) return 0;
@@ -317,12 +363,14 @@ int main(int argc, char** argv) {
     if (gate < 0) return 3;
     if (argc == 2 && !strcmp(argv[1], "--status")) return status_main();
     if (geteuid() != 0) return 3;
+    if (argc == 3 && !strcmp(argv[1], "--feature-stage")) return stage_feature(argv[2]);
+    if (argc >= 3 && !strcmp(argv[1], "--feature-stage-hex")) return stage_feature_hex(argc - 2, argv + 2);
     if (argc == 2 && !strcmp(argv[1], "--confirm")) return confirm_main();
     if (argc == 3 && (!strcmp(argv[1], "--list") || !strcmp(argv[1], "--read")))
         return browse_main(argv[2], !strcmp(argv[1], "--list"));
     const int store = argc == 4 && !strcmp(argv[3], "--store");
     if ((argc != 3 && !store) || !hex32(argv[1]) || !hex32(argv[2])) {
-        fputs("usage: HWRTXUP.ELF --status | --list PATH | --read PATH | --confirm | BOOT_ID32 TRANSACTION_ID32 [--store]\n", stderr);
+        fputs("usage: HWRTXUP.ELF --status | --list PATH | --read PATH | --confirm | --feature-stage RECORD | BOOT_ID32 TRANSACTION_ID32 [--store]\n", stderr);
         return 2;
     }
     const int lock = open("/tmp/hardware-update.lock", O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);

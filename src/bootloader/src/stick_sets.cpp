@@ -8,6 +8,8 @@
 #include "recovery_device_path.h"
 #include "../../shared/update/stick_set.h"
 #include "../../shared/update/executable.h"
+#include "../../shared/update/feature_flag_boot.h"
+#include "../../shared/update/feature_flag_journal_io.h"
 
 #include "Protocol/LoadedImage.h"
 #include "Protocol/SimpleFileSystem.h"
@@ -73,7 +75,7 @@ static bool Exists(EFI_HANDLE image, EFI_BOOT_SERVICES* bs, const char16_t* path
 }
 
 // Rename root file `from` to `to` (same directory) through SetInfo. This is
-// the only write the loader makes, and only when a trial marker exists.
+// how the loader consumes the legacy boot-set trial marker.
 static bool RenameRootFile(EFI_HANDLE image, EFI_BOOT_SERVICES* bs, const char16_t* from, const char16_t* to) {
     EFI_FILE_PROTOCOL* root = OpenRoot(image, bs);
     if (!root) return false;
@@ -163,6 +165,139 @@ bool LoadStickSet(EFI_HANDLE image, EFI_BOOT_SERVICES* bs, uint8_t*& kernel, UIN
     ConsoleSetQuiet(false);
     ConsolePrintLine(u"Brook stick: no verified set; using the configured kernel");
     return false;
+}
+
+template<unsigned Capacity>
+static void ReadFeatureFile(EFI_HANDLE image, EFI_BOOT_SERVICES* bs,
+                            const char16_t* name, BootFeatureFile<Capacity>& out) {
+    UINTN size = 0;
+    const auto* source = ReadFile(image, bs, name, &size, Capacity);
+    if (!source) return;
+    for (UINTN j = 0; j < size; ++j) out.bytes[j] = source[j];
+    out.size = static_cast<uint32_t>(size);
+    FreePages(bs, reinterpret_cast<EFI_PHYSICAL_ADDRESS>(source), size);
+}
+
+namespace {
+constexpr const char16_t* JournalNames[] = {u"FEATJ0.BIN", u"FEATJ1.BIN"};
+
+struct FeatureJournalFiles {
+    EFI_FILE_PROTOCOL* root;
+    EFI_FILE_PROTOCOL* output = nullptr;
+
+    static features::JournalRead Read(void* context, unsigned slot, features::JournalBytes& bytes,
+                                      size_t& length) {
+        auto& self = *static_cast<FeatureJournalFiles*>(context);
+        EFI_FILE_PROTOCOL* file = nullptr;
+        const auto opened = self.root->Open(self.root, &file, (CHAR16*)JournalNames[slot], EFI_FILE_MODE_READ, 0);
+        if (opened == EFI_NOT_FOUND) return features::JournalRead::Missing;
+        if (EFI_ERROR(opened)) return features::JournalRead::Error;
+        EFI_GUID infoGuid = EFI_FILE_INFO_ID;
+        alignas(EFI_FILE_INFO) uint8_t storage[256];
+        UINTN infoSize = sizeof(storage);
+        const auto status = file->GetInfo(file, &infoGuid, &infoSize, storage);
+        const auto* info = reinterpret_cast<const EFI_FILE_INFO*>(storage);
+        if (EFI_ERROR(status) || infoSize < SIZE_OF_EFI_FILE_INFO || (info->Attribute & EFI_FILE_DIRECTORY)) {
+            file->Close(file);
+            return features::JournalRead::Error;
+        }
+        length = info->FileSize;
+        UINTN count = length;
+        const auto read = length <= sizeof(bytes) ? file->Read(file, &count, bytes) : EFI_SUCCESS;
+        const auto closed = file->Close(file);
+        if (EFI_ERROR(read) || count != length || EFI_ERROR(closed)) return features::JournalRead::Error;
+        return features::JournalRead::Present;
+    }
+
+    static bool Write(void* context, unsigned slot, const features::JournalBytes& bytes) {
+        auto& self = *static_cast<FeatureJournalFiles*>(context);
+        UINTN count = 0;
+        features::JournalBytes old{};
+        // Refuse oversized files and directories rather than changing metadata
+        // or truncating unexpected contents. Empty/short torn slots can heal.
+        const auto prior = Read(context, slot, old, count);
+        if (prior == features::JournalRead::Error || count > sizeof(bytes)) return false;
+        constexpr uint64_t mode = EFI_FILE_MODE_READ | EFI_FILE_MODE_WRITE;
+        auto status = self.root->Open(self.root, &self.output, (CHAR16*)JournalNames[slot],
+            mode | (prior == features::JournalRead::Missing ? EFI_FILE_MODE_CREATE : 0), 0);
+        if (EFI_ERROR(status)) { self.output = nullptr; return false; }
+        count = sizeof(bytes);
+        status = self.output->Write(self.output, &count, const_cast<uint8_t*>(bytes));
+        return !EFI_ERROR(status) && count == sizeof(bytes);
+    }
+
+    static bool Flush(void* context) {
+        auto& self = *static_cast<FeatureJournalFiles*>(context);
+        const auto status = self.output->Flush(self.output);
+        const auto closed = self.output->Close(self.output);
+        self.output = nullptr;
+        return !EFI_ERROR(status) && !EFI_ERROR(closed);
+    }
+
+    ~FeatureJournalFiles() { if (output) output->Close(output); }
+};
+
+// The loader may reserve a specific record, but this is not authentication.
+// The kernel verifies the ESP-bound record and remote signature before use.
+features::GenerationRef FindProposedBytes(const BootFeatureFiles& files,
+                                          const features::GenerationRef& proposal) {
+    const BootFeatureFile<BootFeatureRecordMax>* lanes[] = {files.local, files.remote};
+    for (const auto* lane : lanes) {
+        for (unsigned slot = 0; slot < BootFeatureCopies; ++slot) {
+            const auto record = features::View(lane[slot]);
+            if (!record.size) continue;
+            uint8_t digest[32];
+            BrookUpdateHash(record.data, record.size, digest);
+            if (BrookUpdateEqual(digest, proposal.digest, sizeof(digest))) return proposal;
+        }
+    }
+    return {};
+}
+
+void RecordFeatureBoot(EFI_HANDLE image, EFI_BOOT_SERVICES* bs, BootFeatureFiles& files) {
+    using namespace features;
+    const auto journal = NewestJournal(View(files.journal[0]), View(files.journal[1]));
+    if (!journal.revision || journal.revision == ~uint64_t{0}) return;
+    // Revisions advance on every write, so none can admit the same attempt twice.
+    const auto proposed = journal.trial.phase == TrialPhase::Pending
+        ? FindProposedBytes(files, journal.trial.proposal) : GenerationRef{};
+    const auto plan = PlanBoot(journal.trial, proposed, journal.revision + 1, BootMode::Normal);
+    if (!plan.commit) return;
+    auto* root = OpenRoot(image, bs);
+    if (!root) return;
+    {
+        FeatureJournalFiles writer{root};
+        const JournalIo io{&writer, FeatureJournalFiles::Read, FeatureJournalFiles::Write,
+                           FeatureJournalFiles::Flush};
+        if (PersistJournal(io, journal, plan.next) == JournalWrite::Committed) {
+            const unsigned active = DecodeJournal(View(files.journal[0])).revision == journal.revision ? 0 : 1;
+            auto& copy = files.journal[1 - active];
+            if (EncodeJournal({journal.revision + 1, plan.next}, copy.bytes)) {
+                copy.size = sizeof(copy.bytes);
+                if (plan.provisional) files.flags |= BootFeatureAttemptCommitted;
+            }
+        }
+    }
+    root->Close(root);
+}
+} // namespace
+
+bool ReadStickFeatures(EFI_HANDLE image, EFI_BOOT_SERVICES* bs, const BootStick& stick,
+                       bool safe, BootFeatureFiles& out) {
+    if (stick.volumeValid != 1 || stick.set != BROOK_STICK_ROOT) return false;
+    out.safe = safe ? 1u : 0u;
+    if (safe) return true;
+    const char16_t* local[] = {u"FEATL0.CFG", u"FEATL1.CFG"};
+    const char16_t* remote[] = {u"FEATR0.CFG", u"FEATR1.CFG"};
+    for (unsigned i = 0; i < BootFeatureCopies; ++i)
+        ReadFeatureFile(image, bs, JournalNames[i], out.journal[i]);
+    if (!out.journal[0].size && !out.journal[1].size) return false;
+    for (unsigned i = 0; i < BootFeatureCopies; ++i) {
+        ReadFeatureFile(image, bs, local[i], out.local[i]);
+        ReadFeatureFile(image, bs, remote[i], out.remote[i]);
+    }
+    RecordFeatureBoot(image, bs, out);
+    return true;
 }
 
 }} // namespace brook::bootloader

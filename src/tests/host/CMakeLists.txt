@@ -91,6 +91,7 @@ target_compile_options(test_guard_checker_session PRIVATE "-iquote${BROOK_ROOT}/
 add_host_test(test_guard_fat_profile "${BROOK_ROOT}/src/kernel/src/guard_fat_profile.cpp")
 add_test(NAME test_analyze_gpu_wait_profile COMMAND python3 "${BROOK_ROOT}/scripts/test_analyze_gpu_wait_profile.py")
 add_test(NAME test_kernel_capabilities COMMAND python3 "${BROOK_ROOT}/scripts/test_kernel_capabilities.py")
+add_test(NAME test_brook_features COMMAND python3 "${BROOK_ROOT}/scripts/test_brook_features.py")
 add_test(NAME test_selected_qemu COMMAND python3 "${BROOK_ROOT}/scripts/test_selected_qemu.py")
 add_test(NAME test_vmware_network COMMAND python3 "${BROOK_ROOT}/scripts/test_vmware_network.py")
 add_test(NAME test_rtx_release_notes COMMAND python3 "${BROOK_ROOT}/scripts/test_rtx_release_notes.py")
@@ -913,6 +914,9 @@ add_host_test(test_launch_feedback)
 target_compile_options(test_launch_feedback PRIVATE "-iquote${BROOK_ROOT}/src/kernel/src")
 
 add_host_test(test_input_preferences)
+add_host_test(test_input_origin "${BROOK_ROOT}/src/kernel/src/input.cpp")
+target_compile_options(test_input_origin PRIVATE -DBROOK_HOST_TEST
+    "-iquote${BROOK_ROOT}/src/kernel/src" "-iquote${BROOK_ROOT}/src/shared/inc_km")
 find_program(CURSOR_PYTHON3 python3 REQUIRED NO_CACHE)
 include("${BROOK_ROOT}/cmake/CursorArtwork.cmake")
 brook_cursor_artwork("${CURSOR_PYTHON3}")
@@ -1390,6 +1394,11 @@ add_host_test(test_rtx_stick_update
 target_include_directories(test_rtx_stick_update PRIVATE "${BROOK_ROOT}/src/third_party/monocypher")
 add_host_test(test_rtx_stick_browse)
 target_compile_options(test_rtx_stick_browse PRIVATE "-iquote${BROOK_ROOT}/src/kernel/src")
+
+add_host_test(test_feature_flags
+    "${BROOK_ROOT}/src/third_party/monocypher/monocypher.c"
+    "${BROOK_ROOT}/src/third_party/monocypher/monocypher-ed25519.c")
+target_include_directories(test_feature_flags PRIVATE "${BROOK_ROOT}/src/third_party/monocypher")
 
 # Debug-channel inject verbs: button / relative-motion argument parsing (net.cpp).
 add_host_test(test_inject_parse)

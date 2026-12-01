@@ -12,6 +12,14 @@ int FatFsInstallBootLocaltime(const char* target);
 struct FatImageLease;
 struct FatPrivateMount;
 struct Device;
+namespace features { struct Journal; struct TrialState; struct Config; enum class Origin; }
+// Fixed feature-journal commit on an unpublished boot ESP binding. Caller
+// owns the disk write reservation and the boot-stick transaction lock.
+int FatFsCommitFeatureKeep(uint8_t pdrv, Device* device, const features::Journal& expected,
+                           const features::TrialState& kept, features::Origin origin);
+// The caller verifies the record and authority for its origin before staging.
+int FatFsStageVerifiedFeature(uint8_t pdrv, Device* device, const features::Config& proposal,
+                            features::Journal* published = nullptr);
 #if defined(BROOK_SSD_GUARD_CHECK)
 struct GuardFatProfile;
 // Diagnostic only: reserves an exclusive read-only FAT slot for this boot,

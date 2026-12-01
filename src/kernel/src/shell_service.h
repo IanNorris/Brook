@@ -12,6 +12,7 @@ void ShellServiceQueueTrayInput(const TrayInput&);
 // focused client instead) without a tray session that reported a player.
 bool ShellServiceQueueMediaKey(uint8_t code);
 bool ShellServiceHasSession();
+bool ShellServiceTaskbarReady();
 bool ShellServiceAllowsWindowCapture(const Process&);
 
 void ShellServiceBeginFrame(uint64_t now);

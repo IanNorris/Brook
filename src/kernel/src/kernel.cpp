@@ -11,6 +11,7 @@
 #include "boot_status.h"
 #include "system_notification.h"
 #include "boot_stick.h"
+#include "boot_features.h"
 #include "live_store.h"
 #include "core_autodump.h"
 #include "fault_signal_log.h"
@@ -479,6 +480,7 @@ __attribute__((noreturn)) static void KernelMainBody(brook::BootProtocol* bootPr
                     static_cast<unsigned long>(brook::BootProtocolMagic));
     }
     brook::BootTimingCaptureHandoff(bootProtocol);
+    brook::BootFeaturesCapture(bootProtocol);
 
     GdtInit();
     CpuInitFpu();
@@ -774,6 +776,7 @@ __attribute__((noreturn)) static void KernelMainBody(brook::BootProtocol* bootPr
 #endif
     if(const int keyPolicy=brook::FatFsProtectBootKey())
         KernelPanic("initrd: hardware update key policy failed (%d)",keyPolicy);
+    brook::BootFeaturesInspect();
 
 #if defined(BROOK_NV_GSP) && defined(BROOK_NV_DISPLAY)
     brook::NvGspPrepareStaticBar1(bootProtocol);
@@ -1271,6 +1274,7 @@ __attribute__((noreturn)) static void KernelMainBody(brook::BootProtocol* bootPr
 #endif
         // Module workers (xHCI hotplug) and the opt-in status/DHCP thread.
         brook::BootStatusStartThreads();
+        brook::BootFeaturesStartKeepWorker();
 
         // BRO-179: start the PMM quarantine drain thread (scheduler is up).
         // It returns freed frames to the allocator only after an all-CPU TLB

@@ -83,6 +83,18 @@ int main(){
     assert(FatFsBindBootReadOnlyDrive(5,&diagnostic) && FatFsAcquireDrive(5,&ro) && ro);
     assert(disk_write(5,reinterpret_cast<BYTE*>(data),0,1)==RES_WRPRT && writes==1);
     FatFsReleaseDrive(5);FatFsReleaseDrive(4);
+    assert(!FatFsAcquirePrivateBootWriter(4,&diagnostic)); // read-only aliases still exist
+    Device journal{reinterpret_cast<DeviceOps*>(&ops),"feature-esp",DeviceType::Block,&ops};
+    assert(FatFsBindBootReadOnlyDrive(9,&journal));
+    assert(FatFsAcquirePrivateBootWriter(9,&journal));
+    assert(!FatFsAcquireDrive(9,&ro) && !FatFsBindDrive(3,&journal));
+    FatFsReleaseDrive(9);
+    assert(!FatFsAcquireDrive(9,&ro));
+    assert(!FatFsDriveReadOnly(9));
+    FatFsReleasePrivateBootWriter(9);
+    assert(FatFsAcquireDrive(9,&ro) && ro);
+    FatFsReleaseDrive(9);
+
     // Aliases stay disqualifying even after a normal mount is released.
     assert(!FatFsBindExclusiveDrive(2,&a));assert(!FatFsBindExclusiveDrive(0,&c));
     roError=true;assert(!FatFsBindExclusiveDrive(2,&c));roError=false;

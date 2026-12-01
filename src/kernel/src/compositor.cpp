@@ -3550,8 +3550,10 @@ static void CompositorInputWM()
         if(captured)continue;
         if(ev.type==InputEventType::KeyPress || ev.type==InputEventType::KeyRelease) {
             if(__atomic_load_n(&g_hardwareProbe,__ATOMIC_ACQUIRE))
-                KPrintf("HWKEY: %s sc=0x%x mods=0x%x\n",
-                        ev.type==InputEventType::KeyPress?"down":"up",ev.scanCode,ev.modifiers);
+                KPrintf("HWKEY: %s sc=0x%x mods=0x%x origin=%s\n",
+                        ev.type==InputEventType::KeyPress?"down":"up",ev.scanCode,ev.modifiers,
+                        ev.origin==InputOrigin::LocalDevice?"local":
+                        ev.origin==InputOrigin::Synthetic?"synthetic":"unknown");
             GlobalShortcutContext context{};
             context.launcherVisible=WmLauncherVisible();
             context.volumePopupVisible=WmTaskbarPopupDismissible();
