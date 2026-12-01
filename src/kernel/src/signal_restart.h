@@ -34,6 +34,9 @@ inline bool SignalSyscallMayRestart(uint64_t number, uint64_t argument1,
     case 20:  // writev
     case 61:  // wait4
         return true;
+    case 72: // fcntl
+        return static_cast<uint32_t>(argument1) == 7 ||
+               static_cast<uint32_t>(argument1) == 38;
     case 202: {
         // FUTEX_PRIVATE_FLAG and FUTEX_CLOCK_REALTIME do not change the
         // operation. Only an untimed WAIT/WAIT_BITSET may restart after a

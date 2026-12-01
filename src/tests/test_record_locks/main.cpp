@@ -151,6 +151,46 @@ static void fdLifecycle() {
     CHECK(query(object.recordLocks,b,0,99,1)); // Forced reclaim of already-closed slot is not another close.
     release(object.recordLocks,a);
 }
+static void recordWaiters()
+{
+    RecordLockTable first{}, second{};
+    const auto description = FileDescriptionLockOwner(a.incarnation);
+    CHECK(!(a == description));
+    CHECK(!set(first, description, 0, 99, 1));
+    CHECK(query(first, a, 0, 99, 0));
+    CHECK(!query(first, description, 0, 99, 1));
+
+    unsigned wakes = 0;
+    RecordLockWaiter waiter{[](void* count) { ++*static_cast<unsigned*>(count); }, &wakes, &first};
+    RecordLockPlan plan;
+    CHECK(plan.Prepare(2));
+    CHECK(plan.Set(first, a, {0, 19}, 0, &waiter) == -11 && waiter.queued);
+    CHECK(!set(first, b, 100, 199, 1) && wakes == 0);
+    CHECK(!set(first, description, 0, 19, 0) && wakes == 1 && !waiter.queued);
+    RecordLockCancelWait(first, waiter); // Grant-side dequeue won the race.
+    CHECK(!plan.Set(first, a, {0, 19}, 0, &waiter));
+    release(first, a);
+    release(first, b);
+    CHECK(query(first, a, 20, 99, 0));
+    FileDescriptionLockRelease(first, description.incarnation);
+    CHECK(!first.head && !first.waiters);
+
+    CHECK(!set(first, a, 0, 99, 1));
+    CHECK(!set(second, b, 0, 99, 1));
+    CHECK(plan.Prepare(1));
+    CHECK(plan.Set(second, a, {0, 99}, 1, &waiter) == -11 && waiter.queued);
+    RecordLockWaiter reverse{waiter.wake, &wakes, &second};
+    CHECK(plan.Set(first, b, {0, 99}, 1, &reverse) == -35 && !reverse.queued);
+    RecordLockCancelWait(second, waiter);
+    CHECK(!waiter.queued && wakes == 1);
+    CHECK(plan.Set(first, b, {0, 99}, 1, &reverse) == -11 && reverse.queued);
+
+    RecordLockNode* retired = nullptr;
+    RecordLockReleaseOwner(first, b, retired, &second);
+    CHECK(!reverse.queued && wakes == 2 && !retired);
+    release(first, a);
+    release(second, b);
+}
 // flock(2): whole-file locks owned by open file descriptions (identities, not
 // processes), in a table separate from fcntl record locks.
 static void flockDescriptions() {
@@ -166,7 +206,7 @@ static void flockDescriptions() {
     CHECK(FlockApply(table,d2,1)==-11);CHECK(FlockApply(table,d3,2)==-11);
     CHECK(FlockApply(table,d1,2)==0);                                    // relock same type
     CHECK(FlockApply(table,d1,1)==0);CHECK(FlockApply(table,d2,1)==0);    // downgrade admits readers
-    FlockRelease(table,d1);FlockRelease(table,d2);                       // last close of each description
+    FileDescriptionLockRelease(table,d1);FileDescriptionLockRelease(table,d2);                       // last close of each description
     CHECK(FlockApply(table,d3,2)==0);
     RecordLockTable records{};CHECK(set(records,a,0,99,1)==0);           // fcntl locks are independent
     CHECK(FlockApply(table,d3,8)==0);CHECK(!table.head);release(records,a);
@@ -190,6 +230,6 @@ static void flockExclusion() {
 }
 int main() {
     normalization();intervals();oracle();allocationFailure();fdLifecycle();concurrentOwners();
-    flockDescriptions();flockExclusion();
-    CHECK(allocations==0);std::puts("record locks: intervals/oracle/allocation/identity/logical-close/flock PASS");
+    recordWaiters();flockDescriptions();flockExclusion();
+    CHECK(allocations==0);std::puts("record locks: intervals/oracle/allocation/identity/logical-close/OFD/waits/flock PASS");
 }
