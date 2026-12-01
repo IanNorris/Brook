@@ -3,6 +3,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include "../../kernel/src/media_keys.h"
+#include "../../kernel/src/mouse.h"
 
 // USB HID report-protocol input. A keyboard or wireless receiver can place
 // pointer, keyboard and Consumer and System Control collections on one
@@ -69,13 +70,14 @@ struct UsbConsumerLayout {
     uint8_t fieldCount = 0;
     bool reportIds = false;
     bool pointer = false;
+    bool extendedPointer = false;
     bool keyboard = false;
     uint8_t collections = 0;
     uint8_t reportCount = 0;
     uint8_t usagePageCount = 0;
     uint16_t usagePages[16]{};
     UsbHidInputReport reports[16]{};
-    bool ParsedReportProtocol() const { return reportIds || collections > 1 || Owned(0); }
+    bool ParsedReportProtocol() const { return reportIds || collections > 1 || Owned(0) || extendedPointer; }
     bool HasControl() const {
         for (unsigned i = 0; i < fieldCount; ++i) if (fields[i].owned) return true;
         return false;
@@ -252,6 +254,16 @@ inline bool UsbConsumerParse(const uint8_t* data, size_t bytes, UsbConsumerLayou
                             f.owned |= UsbConsumerKeyBit(UsbHidControlKey(page, f.UsageAt(u)));
                     }
                     if (f.owned || pointer || keyboard) {
+                        if (pointer) {
+                            for (unsigned e = 0; e < f.count; ++e) {
+                                const uint16_t usage = f.UsageAt(e);
+                                if ((page == 9 && usage >= 4 && usage <= MOUSE_BTN_COUNT) ||
+                                    (page == 0x0c && usage == 0x238)) {
+                                    out.extendedPointer = true;
+                                    break;
+                                }
+                            }
+                        }
                         if (out.fieldCount == UsbConsumerMaxFields) return false;
                         out.fields[out.fieldCount++] = f;
                         out.pointer |= pointer;
@@ -323,7 +335,7 @@ inline bool UsbHidDecode(const UsbConsumerLayout& layout, const uint8_t* report,
                 if (usage >= 0xe0 && usage <= 0xe7) out.keys[0] |= 1u << (usage - 0xe0);
                 else if (usage <= 3 || keyCount == 6) rollover = true;
                 else if (usage <= 255) out.keys[2 + keyCount++] = uint8_t(usage);
-            } else if (f.page == 9 && usage >= 1 && usage <= 3) {
+            } else if (f.page == 9 && usage >= 1 && usage <= MOUSE_BTN_COUNT) {
                 out.pointer = true;
                 out.buttonMask |= 1u << (usage - 1);
                 if (raw) out.buttons |= 1u << (usage - 1);
