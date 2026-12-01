@@ -28,13 +28,13 @@ inline constexpr Flag kFlags[] = {
     {"nv-drm-bar1-programs", "Programs allowed to use the BAR1 pool", Phase::Boot, Platform::Nvidia,
      Kind::Programs, "", "bg3", nullptr, 256},
     {"nv-drm-bar1-max-bo-kib", "Maximum single BAR1 pool allocation in KiB", Phase::Boot, Platform::Nvidia,
-     Kind::Unsigned, "0", "16384", nullptr, 1048576},
+     Kind::Unsigned, "0", "16384", nullptr, 49152},
     {"nv-drm-pages", "Maximum NVIDIA VRAM GPU page size", Phase::Boot, Platform::Nvidia,
      Kind::Choice, "4k", nullptr, "4k|64k|2m", 0},
     {"nv-drm-completion-irq", "NVIDIA fence completion interrupt", Phase::Boot, Platform::Nvidia,
      Kind::Switch, "off", nullptr, nullptr, 0},
-    {"nv-drm-gart-l2cache", "GPU caching for NVIDIA system-memory buffers", Phase::Boot, Platform::Nvidia,
-     Kind::Switch, "off", nullptr, nullptr, 0},
+    {"nv-drm-gart-l2cache", "GPU caching for TU104 system-memory buffers", Phase::Boot, Platform::Nvidia,
+     Kind::Switch, "on", nullptr, nullptr, 0},
     {"nv-drm-tiled-bo", "Advertise tiled NVIDIA buffer allocations", Phase::Boot, Platform::Nvidia,
      Kind::Switch, "off", nullptr, nullptr, 0},
     {"nv-glass", "NVIDIA hardware desktop compositor", Phase::Boot, Platform::Nvidia,
@@ -158,11 +158,11 @@ struct Config {
     BrookUpdateSize bytes = 0;
 };
 // Consumers keep their existing image defaults when this lookup is absent.
-inline Text BootOverride(const Config& config, const char* name, Platform platform) {
+inline Text BootOverride(const Config& config, const char* name, Platform platform, Phase phase = Phase::Boot) {
     const auto index = Lookup({name, Length(name)});
     if (index == kFlagCount) return {};
     const auto& flag = kFlags[index];
-    if (flag.phase != Phase::Boot || (flag.platform != Platform::Any && flag.platform != platform))
+    if (flag.phase != phase || (flag.platform != Platform::Any && flag.platform != platform))
         return {};
     return config.saved[index];
 }

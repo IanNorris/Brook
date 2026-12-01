@@ -9,6 +9,7 @@
 #include "intel_bdw_poll_pacer.h"
 #include "hda_dell_inventory.h"
 #include "boot_protocol/boot_protocol.h"
+#include "boot_features.h"
 #include "intel_bdw_gtt_probe.h"
 #include "intel_bdw_display_probe.h"
 #include "intel_bdw_scanout_target.h"
@@ -1925,7 +1926,10 @@ void BdwGopObserveConfigure(const BootProtocol* boot) {
         // polls woken by GPU retire they give ~19% more Quake swaps and a ~10%
         // shorter demo. /etc/dell-gpu-no-prompt-wake keeps the 1 ms polling;
         // `gpu wakeups on|off` still switches at runtime.
-        BdwPromptWakeSet(!OptedIn("/etc/dell-gpu-no-prompt-wake"));
+        constexpr char wakeFlag[] = "dell-gpu-prompt-wake";
+        const auto wake = BootFeatureOverride(wakeFlag, features::Platform::Intel);
+        BdwPromptWakeSet(wake.data ? features::Matches(wake, "on") : !OptedIn("/etc/dell-gpu-no-prompt-wake"));
+        BootFeatureApplied(wakeFlag);
         // Zero-copy scanout (wt) auto-arms when the renderer registers its
         // ring. On by default since gen 422 (16 Nov): with scaled games offered
         // as direct opaque layers it removed the BCS present copy, taking live

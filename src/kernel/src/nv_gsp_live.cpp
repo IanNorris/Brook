@@ -46,6 +46,7 @@
 #include "nv_gsp/nv_render_cache.h"
 #include "nv_gsp/nv_gsp_rm.h"
 #include "nv_gsp/nv_gsp_completion_irq.h"
+#include "boot_features.h"
 #include "nv_gsp/nv_gsp_bar1.h"
 #include "nv_gsp/nv_gsp_m2.h"
 #include "nv_gsp/nv_gsp_m3.h"
@@ -282,7 +283,16 @@ bool MarkerSet(const char* path) {
     VfsRelease(f); return ok;
 }
 
-bool ReadBar1PoolPrograms(nvdrm::Bar1PoolPrograms& programs) {
+features::Text NvidiaFlag(const char* name) {
+    return BootFeatureOverride(name, features::Platform::Nvidia);
+}
+
+bool CompletionIrqRequested() {
+    const auto option = NvidiaFlag("nv-drm-completion-irq");
+    return option.data ? features::Matches(option, "on") : MarkerSet("/etc/nv-drm-completion-irq");
+}
+
+bool ReadBar1PoolMarker(nvdrm::Bar1PoolPrograms& programs) {
     auto* file = VfsOpen("/etc/nv-drm-bar1-pool", VFS_O_STREAM);
     if (!file) return false;
     VnodeStat st{};
@@ -294,6 +304,44 @@ bool ReadBar1PoolPrograms(nvdrm::Bar1PoolPrograms& programs) {
     VfsRelease(file);
     if (!ok) KPrintf("nv-drm: invalid BAR1 pool configuration, marker ignored\n");
     return ok;
+}
+
+struct Bar1BootConfig {
+    nvdrm::Bar1PoolPrograms programs;
+    bool pool = false;
+    bool strict = false;
+    bool aperture = false;
+};
+uint32_t FeatureNumber(features::Text text) {
+    uint32_t value = 0;
+    for (size_t i = 0; i < text.size; ++i) value = value * 10 + uint32_t(text.data[i] - '0');
+    return value;
+}
+Bar1BootConfig Bar1BootOptions() {
+    Bar1BootConfig config{};
+    const bool marker = ReadBar1PoolMarker(config.programs);
+    const auto mode = NvidiaFlag("nv-drm-bar1-mode");
+    config.pool = mode.data ? features::Matches(mode, "pool") : marker;
+    config.strict = mode.data ? features::Matches(mode, "strict") || features::Matches(mode, "aperture")
+                              : PathExists("/etc/nv-drm-bar1-vram");
+    config.aperture = mode.data ? features::Matches(mode, "aperture") : MarkerSet("/etc/nv-drm-bar1-aperture");
+    const auto programs = NvidiaFlag("nv-drm-bar1-programs");
+    const auto maxBo = NvidiaFlag("nv-drm-bar1-max-bo-kib");
+    if (programs.data) {
+        char lines[nvdrm::Bar1PoolPrograms::Capacity]{};
+        for (size_t i = 0; i < programs.size; ++i) lines[i] = programs.data[i] == ',' ? '\n' : programs.data[i];
+        const auto cap = config.programs.max_bo_kib;
+        if (!config.programs.Set(lines, uint32_t(programs.size))) config.pool = false;
+        config.programs.max_bo_kib = cap;
+    }
+    if (maxBo.data) {
+        const auto cap = FeatureNumber(maxBo);
+        if (cap && (cap < nvdrm::Bar1PoolPrograms::MinBoKiB || cap > nvdrm::Bar1PoolPrograms::MaxBoKiB))
+            config.pool = false;
+        else
+            config.programs.max_bo_kib = cap;
+    }
+    return config;
 }
 
 // ------------------------------------------------------------ firmware
@@ -673,7 +721,7 @@ bool g_dynamicBar1 = false;
 uint64_t g_staticBar1Vram = 0;
 uint64_t g_staticBar1Reservation = 0;
 constexpr uint64_t kApertureHeapBytes = 1ull << 30;
-uint64_t EnableVisibleBar1(bool staticPool);
+uint64_t EnableVisibleBar1(bool staticPool, bool requestedAperture);
 bool NvdMemoryStats(void*, nvdrm::MemoryStats* out);
 uint8_t g_nvdPageShift = 12;
 bool g_nvdPageExperiment = false;
@@ -1647,9 +1695,8 @@ void AutostartDispRmThread(void*) { AutostartRun(false, true); }
 }  // namespace
 #if defined(BROOK_NV_DISPLAY)
 void NvGspPrepareStaticBar1(const BootProtocol* boot) {
-    nvdrm::Bar1PoolPrograms config;
-    if (ReadBar1PoolPrograms(config) &&
-        !PathExists("/etc/nv-drm-bar1-vram") && !MarkerSet("/etc/nv-drm-bar1-aperture") &&
+    const auto config = Bar1BootOptions();
+    if (config.pool && !config.strict && !config.aperture &&
         !MarkerSet("/etc/nv-disp-rm") && !PathExists("/etc/nv-gsp-no-ce-present"))
         VmmPrepareNvStaticBar1(boot);
 }
@@ -1926,9 +1973,11 @@ void AutostartRun(bool display, bool dispRm) {
         d.nclasses = 5;
         const char chip[] = "TU104", name[] = "NVIDIA GeForce RTX 2080";
         __builtin_memcpy(d.chip, chip, sizeof(chip)); __builtin_memcpy(d.name, name, sizeof(name));
-        const bool staticPool = ReadBar1PoolPrograms(d.bar1_pool_programs);
-        const bool legacyBar = PathExists("/etc/nv-drm-bar1-vram");
-        const bool aperture = MarkerSet("/etc/nv-drm-bar1-aperture");
+        const auto bar1 = Bar1BootOptions();
+        d.bar1_pool_programs = bar1.programs;
+        const bool staticPool = bar1.pool;
+        const bool legacyBar = bar1.strict;
+        const bool aperture = bar1.aperture;
         const bool staticEligible = staticPool && display && !dispRm && !legacyBar && !aperture;
         d.legacy_mappable_gart = !legacyBar;
         if (staticEligible || legacyBar) {
@@ -1937,12 +1986,22 @@ void AutostartRun(bool display, bool dispRm) {
             for (int i = 0; i < 50 && !(locked = !__atomic_exchange_n(&g_busy, 1u, __ATOMIC_ACQUIRE)); ++i)
                 SchedulerSleepMs(10);
             if (locked) {
-                d.bar1_bytes = EnableVisibleBar1(staticEligible);
+                d.bar1_bytes = EnableVisibleBar1(staticEligible, aperture);
                 __atomic_store_n(&g_busy, 0u, __ATOMIC_RELEASE);
             }
         }
         d.fixed_bar_gart_overflow = staticEligible && d.bar1_bytes == nvbar1::kStaticBytes;
-        if (d.fixed_bar_gart_overflow) d.legacy_mappable_gart = false;
+        if (d.fixed_bar_gart_overflow) {
+            d.legacy_mappable_gart = false;
+            BootFeatureApplied("nv-drm-bar1-programs");
+            BootFeatureApplied("nv-drm-bar1-max-bo-kib");
+        }
+        const auto mode = NvidiaFlag("nv-drm-bar1-mode");
+        if ((features::Matches(mode, "legacy") && !d.bar1_bytes) ||
+            (features::Matches(mode, "strict") && d.bar1_bytes && !g_dynamicBar1) ||
+            (features::Matches(mode, "pool") && d.fixed_bar_gart_overflow) ||
+            (features::Matches(mode, "aperture") && g_dynamicBar1))
+            BootFeatureApplied("nv-drm-bar1-mode");
         if (staticPool && !d.fixed_bar_gart_overflow) {
             d.bar1_pool_programs = {};
             KPrintf("nv-drm: /etc/nv-drm-bar1-pool not admitted (%s)\n",
@@ -1957,7 +2016,12 @@ void AutostartRun(bool display, bool dispRm) {
         // Turing uses a fixed 64 KiB LPT geometry even in the 2 MiB mode.
         if (const auto* ops = ChipForBoot0(boot0);
             ops && VmPages<M2PtMem<PraminIo>>::Supported(*ops->gmmu)) {
-            if (MarkerSet("/etc/nv-drm-pages-2m")) { g_nvdPageShift = 21; g_nvdPageExperiment = true; }
+            const auto pages = NvidiaFlag("nv-drm-pages");
+            if (pages.data) {
+                g_nvdPageShift = features::Matches(pages, "2m") ? 21 : features::Matches(pages, "64k") ? 16 : 12;
+                g_nvdPageExperiment = true;
+                BootFeatureApplied("nv-drm-pages");
+            } else if (MarkerSet("/etc/nv-drm-pages-2m")) { g_nvdPageShift = 21; g_nvdPageExperiment = true; }
             else if (MarkerSet("/etc/nv-drm-pages-64k")) { g_nvdPageShift = 16; g_nvdPageExperiment = true; }
             else g_nvdPageExperiment = MarkerSet("/etc/nv-drm-pages-4k");
         }
@@ -1982,7 +2046,10 @@ void AutostartRun(bool display, bool dispRm) {
         KPrintf("nv-drm: VRAM heap %lu MiB general / %lu MiB BAR, largest ordinary extent %lu MiB\n",
                 (unsigned long)(d.vram_user >> 20), (unsigned long)(d.bar1_bytes >> 20),
                 (unsigned long)(largest >> 20));
-        g_nvdGartL2Cache = d.gart_l2_cache = MarkerSet("/etc/nv-drm-gart-l2cache");
+        const auto gartL2 = NvidiaFlag("nv-drm-gart-l2cache");
+        const bool tu104 = d.chipset == 0x164;
+        g_nvdGartL2Cache = d.gart_l2_cache = tu104 && (!gartL2.data || features::Matches(gartL2, "on"));
+        if (tu104) BootFeatureApplied("nv-drm-gart-l2cache");
         if (d.gart_l2_cache) KPrintf("nv-drm: GART L2 caching enabled with EXEC cache maintenance\n");
         NvDrmPublish(d, &g_nvdBackend);
     }
@@ -2680,13 +2747,25 @@ void PerfHoldBoot() {   // on (display) unless /etc/nv-perf-hold-off; /etc/nv-pe
         uint64_t pos = 0; const int n = VfsRead(f, t, sizeof(t) - 1, &pos); VfsRelease(f);
         have = true; t[n > 0 ? n : 0] = 0;
     }
-    const nvperfhold::BootConfig c = nvperfhold::ParseBootConfig(off, have ? t : nullptr);
-    g_perfHoldRun.off_marker = off;
-    if (c.mode == nvperfhold::Mode::Off) { KPrintf("nv-gsp: perf hold off (/etc/nv-perf-hold-off); `nv-gsp perf hold on` enables it\n"); return; }
+    auto c = nvperfhold::ParseBootConfig(off, have ? t : nullptr);
+    constexpr char modeFlag[] = "nv-gpu-perf-hold", capFlag[] = "nv-gpu-perf-hold-min";
+    const auto mode = BootFeatureRuntimeInitial(modeFlag, features::Platform::Nvidia);
+    const auto cap = BootFeatureRuntimeInitial(capFlag, features::Platform::Nvidia);
+    if (mode.data) {
+        c.mode = features::Matches(mode, "off") ? nvperfhold::Mode::Off :
+                 features::Matches(mode, "busy") ? nvperfhold::Mode::Busy : nvperfhold::Mode::Display;
+    }
+    if (cap.data) {
+        c.cap_min = FeatureNumber(cap);
+        c.cap_set = true;
+    }
+    g_perfHoldRun.off_marker = off && !mode.data;
     if (c.cap_set) g_perfHold.SetMaxHoldS(uint64_t(c.cap_min) * 60);
     PerfHoldSet(c.mode);
+    if (g_perfHold.mode() == c.mode) BootFeatureApplied(modeFlag);
+    if (g_perfHold.MaxHoldS() == uint64_t(c.cap_min) * 60) BootFeatureApplied(capFlag);
     KPrintf("nv-gsp: perf hold %s%s (max %lu s, 0 = unlimited); read with `nv-gsp perf hold`\n", nvperfhold::ModeName(g_perfHold.mode()),
-            have ? " from /etc/nv-perf-hold" : " (default)", (unsigned long)g_perfHold.MaxHoldS());
+            (mode.data || cap.data) ? " from features" : have ? " from /etc/nv-perf-hold" : "", (unsigned long)g_perfHold.MaxHoldS());
 }
 // Decimal minutes, the whole rest of the argument; false when empty, not a number, or over 100000.
 bool PerfHoldMinutes(const char* p, uint32_t* out) {
@@ -3288,9 +3367,8 @@ bool ProgramStaticBar1(uint64_t base) {
     return ok;
 }
 
-uint64_t EnableVisibleBar1(bool staticPool) {
+uint64_t EnableVisibleBar1(bool staticPool, bool requestedAperture) {
 #if defined(BROOK_NV_DISPLAY)
-    const bool requestedAperture = MarkerSet("/etc/nv-drm-bar1-aperture");
     if (!VmmNvBar1WriteCombining(g_bar1Phys) ||
         (staticPool && !VmmNvStaticBar1Ready(g_bar1Phys))) {
         KPrintf("nv-drm: BAR1 unavailable: CPU WC aliases not qualified\n");
@@ -4302,13 +4380,13 @@ bool NvGspHandle(const char* command) {
     else if (!strcmp(verb, "gpu waits")) NvdGpuWaitsVerb();
     else if (!strcmp(verb, "gpu completion route")) CompletionRouteVerb();
     else if (!strcmp(verb, "gpu completion probe")) {
-        if (DebugChannelReplyAuthenticated() && MarkerSet("/etc/nv-drm-completion-irq"))
+        if (DebugChannelReplyAuthenticated() && CompletionIrqRequested())
             CompletionRouteVerb(true);
         else DebugChannelSend("{\"nv_gsp\":\"error\",\"msg\":\"authenticated operator and completion IRQ marker required\"}\n");
     }
     else if (!strcmp(verb, "gpu completion status")) CompletionMsiVerb(0);
     else if (!strcmp(verb, "gpu completion arm") || !strcmp(verb, "gpu completion disarm")) {
-        if (DebugChannelReplyAuthenticated() && MarkerSet("/etc/nv-drm-completion-irq"))
+        if (DebugChannelReplyAuthenticated() && CompletionIrqRequested())
             CompletionMsiVerb(!strcmp(verb, "gpu completion arm") ? 1 : -1);
         else DebugChannelSend("{\"nv_gsp\":\"error\",\"msg\":\"authenticated operator and completion IRQ marker required\"}\n");
     }

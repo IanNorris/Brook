@@ -1,4 +1,5 @@
 #include "nv_drm.h"
+#include "boot_features.h"
 #include "memory/heap.h"
 #include "sync/kmutex.h"
 #include "string.h"
@@ -218,7 +219,11 @@ void NvDrmPublish(const nvdrm::DeviceInfo& info, const nvdrm::Backend* backend) 
     g_attrs[5] = {"/sys/dev/char/226:130/device/revision", g_attrRevision};
     g_attrs[6] = {nullptr, nullptr};
     g_marker = MarkerExists("/etc/nv-drm");
-    g_completionWaitWake = MarkerExists("/etc/nv-drm-completion-irq");
+    constexpr char completion[] = "nv-drm-completion-irq";
+    const auto enabled = BootFeatureOverride(completion, features::Platform::Nvidia);
+    g_completionWaitWake = enabled.data ? features::Matches(enabled, "on") :
+                                             MarkerExists("/etc/nv-drm-completion-irq");
+    if (g_marker) BootFeatureApplied(completion);
     __atomic_store_n(&g_published, true, __ATOMIC_RELEASE);
     KPrintf("nv-drm: renderD130 published (chipset %x, device %x, VRAM %lu MiB, %u GPC / %u TPC)%s\n", info.chipset,
             info.pci_device, (unsigned long)(info.vram_bytes >> 20), info.gpc_count, info.tpc_count,

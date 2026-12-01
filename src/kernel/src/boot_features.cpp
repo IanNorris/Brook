@@ -143,6 +143,9 @@ void BootFeaturesInspect() {
 features::Text BootFeatureOverride(const char* name, features::Platform platform) {
     return features::BootOverride(g_effective, name, platform);
 }
+features::Text BootFeatureRuntimeInitial(const char* name, features::Platform platform) {
+    return features::BootOverride(g_effective, name, platform, features::Phase::Runtime);
+}
 bool BootFeatureVerifyRemote(features::Record record, const uint8_t esp[16], features::Config& config) {
     return g_hasSigner && features::ParseRecord(record, esp, VerifySigner, g_signer, config) == features::Error::None;
 }
