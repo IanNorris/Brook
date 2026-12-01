@@ -64,7 +64,9 @@ int main(int argc,char **argv){
            setenv("BROOK_RENDER_BLUR",nvNoBlur?"0":"1",nvNoBlur) || setenv("BROOK_RENDER_PIPELINE","1",1) ||
            unsetenv("BROOK_RENDER_PARTIAL") || unsetenv("BROOK_RENDER_ASYNC_PARTIAL") ||
            unsetenv("BROOK_DESKTOP_GPU_SOCKET"))return 1;
-        if(access("/etc/waylandd-nv-glass-source",F_OK)==0){
+        const char *fullscreenCopy=getenv("BROOK_NV_FULLSCREEN_COPY");
+        if(access("/etc/waylandd-nv-glass-source",F_OK)==0 ||
+           (fullscreenCopy && !strcmp(fullscreenCopy,"1"))){
             if(setenv("BROOK_DESKTOP_GPU_SOCKET",BROOK_GPU_WINDOW_NV_SOCKET,1) ||
                setenv("BROOK_RENDER_SELECTIVE_CAPTURE","1",1) ||
                setenv("BROOK_RENDER_GPU_SOURCE_TRACE","1",1))return 1;

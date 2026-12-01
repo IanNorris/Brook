@@ -48,7 +48,7 @@ constexpr uint32_t kRegL2FlushDirty=0x070010;
 // is how nouveau flushes BAR writes under GSP-RM (r535_bar_flush reads its BAR2 flush page).
 // Backend: rd, wr, vrd, vwr, fence, nowUs, relax (as the runners' backends).
 template<typename B> struct NvWindowFlipper{
-    static constexpr uint32_t kMaxBuffers=3;    // triple buffering for the desktop (D2); bench uses 2
+    static constexpr uint32_t kMaxBuffers=4;    // CPU fallback plus three Glass slots in static BAR1 mode
     uint32_t nbuf=2;
     static constexpr uint32_t kWatchdogUs=250000;   // >> 3 frames at 60 Hz
     static constexpr uint32_t kRingBytes=kPushBytes;
@@ -75,9 +75,10 @@ template<typename B> struct NvWindowFlipper{
     static constexpr uint32_t kProbeMax=32;Sample probe[kProbeMax]{};uint32_t probeCount=0,probeWant=0;
 
     void SetThird(const Surface& c){surf[2]=c;nbuf=3;}
+    void SetFourth(const Surface& d){surf[3]=d;nbuf=4;}
     void Init(B* backend,uint32_t window_,uint32_t head_,uint64_t ringVram,uint32_t putBytes,const Surface& a,const Surface& bb,int8_t frontBuf){
         b=backend;window=window_;chid=ChidWndw(window_);head=head_;ring=ringVram;put=putBytes;
-        surf[0]=a;surf[1]=bb;surf[2]=Surface{};nbuf=2;front=frontBuf;armed=queued=retired=-1;state=FlipState::Idle;fail=FlipFail::None;st=FlipStats{};
+        surf[0]=a;surf[1]=bb;surf[2]=surf[3]=Surface{};nbuf=2;front=frontBuf;armed=queued=retired=-1;state=FlipState::Idle;fail=FlipFail::None;st=FlipStats{};
         kickLoadv=armLoadv=0;armLoadvSure=false;loadvLive=true;
         lastVline=0;latchFrame=~0ull;probeCount=probeWant=0;
         vtotal=b->rd(RegArm(kChidCore,0x2064+head_*0x400))>>16;
@@ -301,9 +302,9 @@ template<typename B> struct NvWindowFlipper{
 // when a flip was still armed at present time, was nearly always older than that and
 // got a full 4K copy (22 ms over the gen1 x8 link: 2-3 missed frames, live de398730).
 struct AgeRepair{
-    static constexpr uint32_t kBufs=3;
+    static constexpr uint32_t kBufs=4;
     brook::DamageRects missing[kBufs]{};
-    void Reset(){for(auto& m:missing)m=brook::DamageRects{};missing[1].full=missing[2].full=true;} // buffer 0 (A) holds the last GOP frame
+    void Reset(){InvalidateAll();missing[0]={};} // buffer 0 (A) holds the last GOP frame
     void InvalidateAll(){for(auto& m:missing){m={};m.full=true;}}
     void Stale(int8_t bb){if(bb>=0&&bb<int8_t(kBufs)){missing[bb]=brook::DamageRects{};missing[bb].full=true;}}
     template<typename F> uint32_t Apply(int8_t bb,const brook::DamageRects& d,uint32_t w,uint32_t h,F copy){

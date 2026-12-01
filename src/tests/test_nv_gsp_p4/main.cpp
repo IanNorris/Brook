@@ -25,6 +25,7 @@
 #include "nv_gsp/nv_gsp_m2.h"
 #include "nv_gsp/nv_gsp_m3.h"
 #include "nv_gsp/nv_gsp_ce_present.h"
+#include "nv_glass_layout.h"
 #include "nv_gsp/nv_gsp_m4.h"
 using brook::NvCeJob; using brook::NvCeRect;
 #include "../nv_gsp_fake/fake_gpu.h"
@@ -825,9 +826,9 @@ int main(int argc, char** argv) {
                        0xffab0000u + y * (2 * width) + width + x);
         const uint32_t ptes = cp.k.ptes;
         assert(r.CePresentOnce(cp, job, {}, &bytes) == 1 && cp.k.ptes == ptes);
-        // Three slots begin with different stale pixels. Ordinary frames
-        // bring partial damage, and a client layer appears and disappears.
-        // The full composed crop must reach each recycled slot.
+        // Three slots begin with different stale pixels. Repair each
+        // recycled slot with current and missed damage, at the right head's
+        // wide-row source offset, and check every pixel after each repair.
         const uint64_t ring[] = {0x4400000, 0x6600000, 0xaa00000};
         uint32_t source[18][8]{};
         for (uint32_t y = 0; y < height; ++y)
@@ -841,11 +842,18 @@ int main(int argc, char** argv) {
                 for (uint32_t x = 0; x < width; ++x)
                     assert(r.gpu.Vram32(slot + uint64_t(y) * destPitch + x * 4) == source[y][x]);
         };
+        brook::NvGlassDamageFrames age{};
+        const brook::OutputRect head{int32_t(width),0,width,height};
+        brook::DamageRect delta{};
         auto paint = [&](uint32_t x,uint32_t y,uint32_t pixel) {
+            const int32_t globalX=width+x,globalY=y;
+            delta=age.Bounds(delta,{globalX,globalY,globalX+1,globalY+1});
             source[y][x]=pixel;
             r.gpu.SetVram32(job.video_src + uint64_t(y)*pitch + x*4,pixel);
         };
+        uint32_t partial=0;
         for (uint32_t flip = 0; flip < 12; ++flip) {
+            delta={};
             if (flip < 9) paint(0,flip,source[flip][0]^0x0033cc55u);
             if (flip == 2 || flip == 6) {
                 for (uint32_t y=5;y<height-1;++y)
@@ -854,12 +862,24 @@ int main(int argc, char** argv) {
                         paint(x,y,flip==2?background^0x00660099u:background);
                     }
             }
-            job.dst_vram = ring[flip % 3];
-            assert(r.CePresentOnce(cp, job, {}, &bytes) == 1 && bytes == uint64_t(width) * height * 4);
-            checkSlot(job.dst_vram);
+            const uint32_t slot=flip%3;
+            const brook::NvGlassDamageUpdate update{1,1,flip+1,flip,delta};
+            const auto change=age.Changed(update,head);
+            const auto copy=age.Repair(update,head,slot,change);
+            if(!copy.empty()){
+                NvCeJob region=job;
+                region.width=copy.x1-copy.x0;region.height=copy.y1-copy.y0;
+                region.video_src+=uint64_t(copy.y0)*pitch+uint32_t(copy.x0)*4;
+                region.dst_vram=ring[slot]+uint64_t(copy.y0)*destPitch+uint32_t(copy.x0)*4;
+                assert(r.CePresentOnce(cp,region,{},&bytes)==1 &&
+                       bytes==uint64_t(region.width)*region.height*4);
+                partial+=bytes<uint64_t(width)*height*4;
+            }
+            age.Commit(update,slot,change);
+            checkSlot(ring[slot]);
         }
         for (const auto slot : ring)checkSlot(slot);
-        assert(cp.k.ptes == ptes);
+        assert(partial>=3 && cp.k.ptes == ptes);
 
         DmaRegion captured{};
         assert(r.arena(width * height * 4, &captured));

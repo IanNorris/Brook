@@ -64,7 +64,7 @@ struct BrookVkQuadPass {
     PFN_vkGetMemoryFdPropertiesKHR getFdProperties;PFN_vkImportSemaphoreFdKHR importSemaphore;int modifiers;
     uint64_t sourceModifiers[BROOK_VK_MAX_LAYERS];
     struct QuadImage cache[QUAD_CACHE_SLOTS],frame[QUAD_FRAME_SLOTS];unsigned frameCount;
-    int optimalOutput;
+    int optimalOutput, regionalOutput;
     /* Fenced client buffers: copied into Glass's own image instead of sampled in place. */
     int copyFenced;uint64_t copyChecked;
     struct QuadImage optimalTarget;
@@ -446,6 +446,9 @@ static int output_buffer(BrookVkQuadPass *p,const struct BrookVkQuadSource *outp
  * width, or, if the driver's natural row pitch differs, at the stride width
  * (the shader never samples outside the used crop). The data offset becomes
  * the memory binding offset. */
+void brook_vk_quad_pass_enable_regional_output(BrookVkQuadPass *p){
+    if(p && p->optimalOutput && !p->pending)p->regionalOutput=1;
+}
 void brook_vk_quad_pass_set_modifiers(BrookVkQuadPass *p,int enabled){if(p)p->modifiers=enabled!=0;}
 int brook_vk_quad_pass_set_source_modifiers(BrookVkQuadPass *p,const uint64_t *modifiers,size_t count){
     if(!p || count>BROOK_VK_MAX_LAYERS)return 0;
@@ -933,8 +936,10 @@ static BrookVkResult quad_pass_submit(BrookVkQuadPass *p,const uint32_t *scene,s
        output->buffer.width!=scene[0] || output->buffer.height!=scene[1] || (!plan->drawCount && !plan->clearCount) ||
        plan->drawCount>QUAD_PLAN_MAX_DRAWS || plan->clearCount>QUAD_PLAN_MAX_CLEARS ||
        !rect_inside(plan->bounds,scene[0],scene[1]))return BROOK_VK_REJECTED;
-    if(p->optimalOutput && (plan->regionCount!=1 || plan->bounds.x0 || plan->bounds.y0 ||
-        (uint32_t)plan->bounds.x1!=scene[0] || (uint32_t)plan->bounds.y1!=scene[1]))return BROOK_VK_REJECTED;
+    if(p->optimalOutput && (plan->regionCount!=1 ||
+        (!p->regionalOutput && (plan->bounds.x0 || plan->bounds.y0 ||
+         (uint32_t)plan->bounds.x1!=scene[0] || (uint32_t)plan->bounds.y1!=scene[1]))))
+        return BROOK_VK_REJECTED;
     const uint64_t outputLast=((uint64_t)(output->buffer.height-1u)*output->buffer.strideWords+output->buffer.width)*4u;
     if(outputLast>output->buffer.allocationBytes)return BROOK_VK_REJECTED;
     size_t sizes[BROOK_VK_MAX_LAYERS];
@@ -1194,8 +1199,12 @@ static BrookVkResult quad_pass_submit(BrookVkQuadPass *p,const uint32_t *scene,s
             .srcQueueFamilyIndex=VK_QUEUE_FAMILY_EXTERNAL,.dstQueueFamilyIndex=p->family,.buffer=p->frameOutput,.size=VK_WHOLE_SIZE};
         vkCmdPipelineBarrier(p->command,VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,VK_PIPELINE_STAGE_TRANSFER_BIT,
             0,0,NULL,1,&transfer,1,&color);
-        const VkBufferImageCopy copy={.bufferRowLength=output->buffer.strideWords,
-            .imageSubresource={.aspectMask=VK_IMAGE_ASPECT_COLOR_BIT,.layerCount=1},.imageExtent={scene[0],scene[1],1}};
+        const VkBufferImageCopy copy={
+            .bufferOffset=((uint64_t)bounds.y0*output->buffer.strideWords+(uint32_t)bounds.x0)*4,
+            .bufferRowLength=output->buffer.strideWords,
+            .imageSubresource={.aspectMask=VK_IMAGE_ASPECT_COLOR_BIT,.layerCount=1},
+            .imageOffset={bounds.x0,bounds.y0,0},
+            .imageExtent={render.renderArea.extent.width,render.renderArea.extent.height,1}};
         vkCmdCopyImageToBuffer(p->command,target->image,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,p->frameOutput,1,&copy);
         transfer.srcAccessMask=VK_ACCESS_TRANSFER_WRITE_BIT;
         transfer.dstAccessMask=0;

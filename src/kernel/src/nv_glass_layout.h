@@ -27,6 +27,55 @@ inline bool NvGlassFrameCrop(uint32_t width,uint32_t height,uint32_t pitch,
     return crop.end<=extent;
 }
 
+struct NvGlassDamageUpdate {
+    uint64_t owner, display, serial, base;
+    DamageRect desktop;
+};
+
+// The caller serializes this with slot selection and CE completion. Repair
+// only a writable slot, and publish its age only after scheduling its flip.
+struct NvGlassDamageFrames {
+    static constexpr uint32_t Slots=4;
+    uint64_t owner=0, display=0, serial=0;
+    struct Slot { bool valid=false; DamageRect missing{}; };
+    Slot slots[Slots]{};
+
+    void Reset() { *this={}; }
+    bool SameStream(const NvGlassDamageUpdate& u) const {
+        return serial && owner==u.owner && display==u.display;
+    }
+    bool Continuous(const NvGlassDamageUpdate& u) const {
+        return SameStream(u) && serial==u.base;
+    }
+    static DamageRect Full(const OutputRect& head) { return {0,0,int32_t(head.w),int32_t(head.h)}; }
+    DamageRect Changed(const NvGlassDamageUpdate& u,const OutputRect& head) const {
+        if(!Continuous(u))return Full(head);
+        const auto& d=u.desktop;
+        const int32_t x0=d.x0>head.x?d.x0:head.x,y0=d.y0>head.y?d.y0:head.y;
+        const int32_t x1=d.x1<head.right()?d.x1:int32_t(head.right());
+        const int32_t y1=d.y1<head.bottom()?d.y1:int32_t(head.bottom());
+        if(x1<=x0 || y1<=y0)return {};
+        return {x0-head.x,y0-head.y,x1-head.x,y1-head.y};
+    }
+    static DamageRect Bounds(DamageRect a,DamageRect b) {
+        if(a.empty())return b;
+        if(b.empty())return a;
+        return {a.x0<b.x0?a.x0:b.x0,a.y0<b.y0?a.y0:b.y0,
+                a.x1>b.x1?a.x1:b.x1,a.y1>b.y1?a.y1:b.y1};
+    }
+    DamageRect Repair(const NvGlassDamageUpdate& u,const OutputRect& head,
+                      uint32_t slot,DamageRect change) const {
+        if(!Continuous(u) || slot>=Slots || !slots[slot].valid)return Full(head);
+        return Bounds(slots[slot].missing,change);
+    }
+    void Commit(const NvGlassDamageUpdate& u,int32_t slot,DamageRect change) {
+        if(!Continuous(u))Reset();
+        owner=u.owner;display=u.display;serial=u.serial;
+        for(auto& entry:slots)if(entry.valid)entry.missing=Bounds(entry.missing,change);
+        if(slot>=0 && uint32_t(slot)<Slots)slots[slot]={true,{}};
+    }
+};
+
 // Protected by the scanout mapping lock. A transiently busy output retains
 // its own lease until it presents again or expires. Other heads can progress.
 struct NvGlassLeases {

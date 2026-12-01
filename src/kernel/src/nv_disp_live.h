@@ -17,6 +17,8 @@ SpinLock* NvAuxSharedLock();
 // Called with the nv-aux lock held. Checks the layout for both display heads.
 bool NvDispBar1PoolFits(uint64_t bar1);
 bool NvDispStaticBar1Fits(uint64_t bar1);
+// Under nv-aux, adopt boot-lifetime VRAM reserved by the ordinary heap.
+bool NvDispAdoptGlassExtraSlots(uint64_t vram, uint64_t bytes);
 // D2: with /etc/nv-display = "1\n", bring head-0 flips up at desktop start and let the
 // compositor present into them (falls back to the GOP framebuffer on any failure).
 void NvDisplayDesktopStart();
@@ -27,11 +29,13 @@ bool NvDispRmBoot();
 // synchronous CE copy. A successful call may queue the flip for next vblank.
 // The caller serializes with compositor presentation/layout changes.
 struct OutputRect;
+struct NvGlassDamageUpdate;
 struct OutputBackendOps;
 bool NvGlassAvailable();
 bool NvGlassIsSecondary(const OutputBackendOps* backend);
 int64_t NvGlassPresent(uint32_t head, void* prime, uint32_t width, uint32_t height,
-                       uint32_t stride, const OutputRect& rect, uint64_t epoch);
+                       uint32_t stride, const OutputRect& rect, uint64_t epoch, bool fullscreenCopy,
+                       const NvGlassDamageUpdate* damage);
 // Sample the completed head-0 front, which may predate a queued flip. Set
 // the epoch when it really came from Glass. A null destination only probes it.
 bool NvGlassReadFront(uint32_t* pixels, uint32_t width, uint32_t height, uint64_t* epoch);

@@ -733,8 +733,27 @@ static void optimal_output(void)
             CHECK(out.map[y*PITCH+x]==(x<W?src.map[SOURCE_OFFSET+y*SOURCE_PITCH+x]:0xdeadc0deu));
         if(!frame){gem_cpu(&src,1);src.map[SOURCE_OFFSET]^=0x00345678u;}
     }
+    const struct DesktopDamageSet region={1,{{7,11,16,14}}};
+    brook_vk_quad_pass_enable_regional_output(quad);
+    CHECK(quad_plan_build_auto(scene,sizeof(scene)/4,NULL,&region,1,&plan));
+    gem_cpu(&src,1);
+    for(unsigned y=0;y<H;++y)
+        for(unsigned x=0;x<W;++x)
+            src.map[SOURCE_OFFSET+y*SOURCE_PITCH+x]^=0x00654321u;
+    snapshots[0].version++;
+    CHECK(brook_vk_quad_pass_submit_snapshots(quad,scene,sizeof(scene)/4,&input,1,&target,&plan,NULL,NULL,snapshots)==BROOK_VK_PENDING);
+    CHECK(brook_vk_quad_pass_wait(quad,5000000000ull)==BROOK_VK_COMPLETE);
+    gem_cpu(&out,0);
+    for(unsigned y=0;y<H;++y)for(unsigned x=0;x<PITCH;++x){
+        uint32_t expected=0xdeadc0deu;
+        if(x<W){
+            expected=src.map[SOURCE_OFFSET+y*SOURCE_PITCH+x];
+            if(x<7 || x>=16 || y<11 || y>=14)expected^=0x00654321u;
+        }
+        CHECK(out.map[y*PITCH+x]==expected);
+    }
     gem_free(&out);gem_free(&src);
-    printf("QUAD_HOST_OPTIMAL_OUTPUT_PASS\n");
+    printf("QUAD_HOST_OPTIMAL_OUTPUT_PASS full and regional output with padded stride\n");
 }
 int main(int argc,char **argv){
     if(argc>1 && !strcmp(argv[1],"--blur-layout")){blur_test_layout();blur_shimmer_reference();return 0;}

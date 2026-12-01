@@ -269,3 +269,36 @@ arm confirmation deferred at kick and LOADV stalls per head.
 reports the first write and periodic writes with head, slot, row bounds
 (end exclusive), frame age and copy path. Check both heads for steadily
 advancing completion counts and any watchdog event.
+
+## Static BAR1 scanout cadence
+
+Static BAR1 gives each head a CPU-writable fallback slot and two slots for
+Glass. After a flip latches, the driver holds its old front for one more
+LOADV before that slot can be written again. With only two Glass slots, this
+blocks every other refresh after warm-up.
+
+The boot flag `nv-glass-extra-scanout=on` adds a third Glass slot per head when
+the static BAR1 pool qualifies and the VRAM allocator can reserve 68 MiB of
+RM-admitted VRAM between 256 and 512 MiB. The CPU fallback still uses its own
+slot. The existing 186 MiB BAR1 pool size and CPU mappings stay the same.
+The flag defaults to off.
+
+1. Use the same build and two 4K60 displays in both arms. Keep BAR1 settings,
+   client workload, and Xwayland DRI3 fixed. Start with the flag off, then
+   stage the flag on and reboot with the same build.
+2. In the second arm check for `nv-display: Glass extra scanout slots VRAM`
+   in the boot log, four buffers per enabled head in
+   `bridge hardware nv-disp driver desktop status`, and
+   `glass_scanout_reserved_bytes` equal to 71,303,168 in
+   `bridge hardware nv-gsp vm heap`.
+3. For each arm, run a continuously changing native client at the same size,
+   then repeat with Quake. Use `bridge hardware nv-disp driver desktop stats reset`
+   before each 30-second interval and `bridge hardware nv-disp driver desktop stats`
+   after it. Save every JSON line for both heads, and capture
+   `DESKTOP_NV_GLASS_TIMING` for the same interval.
+4. Compare `completes` with `loadv` per head. The target under continuous
+   damage is one completion per refresh in steady state, or at least 95%
+   over the interval, with no head loss, banding, or writes to owned slots.
+   Compare `slot_busy` deltas with `ce_busy`, `aux_busy`, and stage timings.
+   The new slot can remove the ownership wait while GPU copies or CPU
+   capture can still push a frame past its refresh.

@@ -150,6 +150,15 @@ struct BrookGpuPresentFrame {
 #define BROOK_GPU_HANDOFF_NV_ATTACH 40
 #define BROOK_GPU_HANDOFF_NV_PRESENT 41
 #define BROOK_GPU_HANDOFF_NV_DETACH 42
+#define BROOK_GPU_HANDOFF_NV_FULLSCREEN_CAP 43
+#define BROOK_GPU_HANDOFF_NV_FULLSCREEN_COPY 44
+#define BROOK_GPU_HANDOFF_NV_REGIONAL_DRAW_CAP 45
+#define BROOK_GPU_HANDOFF_NV_PRESENT_REGIONAL 46
+struct BrookGpuNvFullscreenCopy {
+    uint64_t display, incarnation;
+    int32_t primeFd, providerSocket;
+    uint32_t window, width, height, stride;
+};
 #define BROOK_GPU_NV_GLASS_MAX_WIDTH 8192u
 #define BROOK_GPU_NV_GLASS_MAX_HEIGHT 4320u
 static inline int BrookGpuNvGlassFrameFits(uint32_t width,uint32_t height)
@@ -162,4 +171,10 @@ struct BrookGpuNvPresent {
     uint64_t display;
     int32_t fd;
     uint32_t width, height, stride; // stride in bytes; packed BGRA8
+};
+
+struct BrookGpuNvRegionalPresent {
+    struct BrookGpuNvPresent frame;
+    uint64_t serial, base; // base is the last frame acknowledged to this renderer
+    uint32_t x, y, width, height; // changed rectangle in desktop pixels
 };

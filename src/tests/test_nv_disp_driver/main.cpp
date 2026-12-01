@@ -179,6 +179,58 @@ static void TestStaticBar1Fallback() {
     }
     g.d->Quiesce();
 }
+// Model a completed composition submitted just after every 60 Hz LOADV.
+static void TestStaticBar1Cadence(bool extra)
+{
+    using namespace brook::nvbar1;
+    assert(!GlassExtraFits(kApertureBytes-2*kMiB,kGlassExtraBytes));
+    assert(!GlassExtraFits(kApertureBytes,kGlassExtraBytes-1));
+    assert(!GlassExtraFits(kGlassExtraLimit-kGlassExtraBytes+2*kMiB,kGlassExtraBytes));
+    assert(GlassExtraFits(kApertureBytes,kGlassExtraBytes));
+
+    DRig g;
+    if(extra) {
+        g.r0->base.isoLimit=kGlassExtraLimit-1;
+        g.r1->cfg.base.isoLimit=kGlassExtraLimit-1;
+    }
+    assert(g.d->Up0()&&g.d->Up1());
+    g.d->f[0].SetThird(g.d->HeadZeroThird());
+    g.d->f[1].SetThird(g.d->HeadOneThird(g.d->f[1].surf[0]));
+    g.c.manualLoadv=true;
+    for(uint32_t head=0;head<2;++head){
+        auto& f=g.d->f[head];
+        auto& loadv=g.c.loadvManual[head];
+        loadv=head ? ~uint32_t{0}-3 : 100;
+        if(extra){
+            auto fourth=f.surf[0];
+            fourth.vram=kApertureBytes+head*kScanoutSlot;
+            assert(!StaticDisplayAlias(fourth.vram,SurfBytes(fourth)));
+            f.SetFourth(fourth);
+        }
+        unsigned blocked=0;
+        for(unsigned n=0;n<120;++n){
+            ++loadv;
+            assert(f.Poll()==FlipState::Idle);
+            const auto slot=f.Back(0);
+            if(slot<0){++blocked;continue;}
+            assert(slot!=0&&!f.ScanoutOwns(slot)&&!f.HardwareArmed(slot));
+            assert(f.Present(slot)==0);
+        }
+        assert(blocked==(extra?0:59));
+        assert(f.st.presents==120-blocked);
+        ++loadv;
+        assert(f.Poll()==FlipState::Idle);
+        assert(f.st.completes==f.st.presents);
+        // The CPU fallback remains accessible even if the next CE target
+        // becomes uncertain. Presenting it never modifies the quarantined slot.
+        const auto ceTarget=f.Back(0);
+        assert(!f.ScanoutOwns(0)&&StaticDisplayAlias(f.surf[0].vram,SurfBytes(f.surf[0])));
+        assert(ceTarget!=0&&f.Present(0)==0);
+    }
+    g.c.manualLoadv=false;
+    g.d->Quiesce();
+}
+
 static void TestLateWindowUpdateKeepsFront(){
     DRig g;
     assert(g.d->Up0()&&g.d->Up1());
@@ -487,6 +539,49 @@ static void TestHolePresent(){
      bool allOk=true;for(auto& b:t.buf)allOk&=t.Shows(b);assert(!allOk);}   // the BO's frame lingers
     (void)before;
 }
+static void TestGlassDamageFrames(){
+    using namespace brook;
+    const OutputRect left{0,0,3840,2160},right{3840,0,3840,2160};
+    const DamageRect full=NvGlassDamageFrames::Full(left);
+    NvGlassDamageFrames age{};
+    const NvGlassDamageUpdate first{10,80,1,0,{0,0,7680,2160}};
+    assert(age.Changed(first,left)==full);
+    assert(age.Repair(first,left,1,full)==full);
+    age.Commit(first,1,full);
+
+    const NvGlassDamageUpdate otherHead{10,80,2,1,{3840,10,3880,30}};
+    assert(age.Continuous(otherHead));
+    assert(age.Changed(otherHead,left).empty());
+    assert((age.Changed(otherHead,right)==DamageRect{0,10,40,30}));
+    age.Commit(otherHead,-1,{});
+    const NvGlassDamageUpdate both{10,80,3,2,{3800,12,3856,20}};
+    const DamageRect leftChange{3800,12,3840,20};
+    assert(age.Changed(both,left)==leftChange);
+    assert(age.Repair(both,left,2,leftChange)==full); // a slot's first use
+    age.Commit(both,2,leftChange);
+
+    const NvGlassDamageUpdate next{10,80,4,3,{100,100,122,121}};
+    const DamageRect current{100,100,122,121};
+    assert((age.Repair(next,left,1,current)==DamageRect{100,12,3840,121}));
+    // Moving through copy/flip planning alone leaves previous ages intact.
+    assert(age.serial==3 && (age.slots[1].missing==leftChange));
+    age.Commit(next,1,current);
+    assert(age.serial==4 && age.SameStream(next));
+
+    const NvGlassDamageUpdate skipped{10,80,6,5,{10,20,11,21}};
+    assert(age.Changed(skipped,left)==full);
+    assert(age.Repair(skipped,left,1,current)==full);
+    age.Commit(skipped,2,full);
+    assert(!age.slots[1].valid && age.slots[2].valid);
+    const NvGlassDamageUpdate restarted{11,80,1,0,{0,0,7680,2160}};
+    assert(!age.SameStream(restarted) && age.Changed(restarted,left)==full);
+    auto changedLayout=skipped;
+    ++changedLayout.display;
+    assert(!age.SameStream(changedLayout));
+    age.Reset();
+    assert(!age.SameStream(skipped) && age.Changed(skipped,left)==full);
+}
+
 static void TestGlassLayoutAndLease(){
     using namespace brook;
     NvGlassCrop a,b;
@@ -561,8 +656,10 @@ static void TestCaptureTimeoutDoesNotInterruptPresent(){
 }
 int main(){
     TestGlassLayoutAndLease();
+    TestGlassDamageFrames();
     TestLateWindowUpdateKeepsFront();
     TestStaticBar1Fallback();
+    TestStaticBar1Cadence(false);TestStaticBar1Cadence(true);
     TestCaptureTimeoutDoesNotInterruptPresent();
     TestSubtractRect();TestHolePresent();TestGlassToSoftwareRepairsEverySlot();
     TestShadowDiff();TestUsToWrap();TestHeadOneThird();TestDown1WithQueuedFrame();

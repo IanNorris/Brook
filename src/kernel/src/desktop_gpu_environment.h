@@ -4,8 +4,8 @@ namespace brook {
 // Kernel-owned immutable launch environments. Mesa's virtio-specific driver
 // and ICD overrides must not constrain machines without a virtio GPU backend.
 template<uint32_t N> struct DesktopGpuEnvironment {
-    const char* entries[N+4]{};
-    const char* profileFontEntries[N+4]{};
+    const char* entries[N+5]{};
+    const char* profileFontEntries[N+5]{};
     constexpr const char* const* forProfile(bool profileFonts) const {
         return profileFonts ? profileFontEntries : entries;
     }
@@ -19,7 +19,8 @@ constexpr bool DesktopEnvPrefix(const char* value,const char* prefix) {
     return true;
 }
 template<uint32_t N> constexpr DesktopGpuEnvironment<N> DesktopBuildGpuEnvironment(
-    const char* const (&source)[N],bool virtio,bool direct,const DesktopMesaPaths* mesa=nullptr,const char* intelIcd=nullptr) {
+    const char* const (&source)[N],bool virtio,bool direct,const DesktopMesaPaths* mesa=nullptr,const char* intelIcd=nullptr,
+    bool nvFullscreenCopy=false) {
     DesktopGpuEnvironment<N> out{};uint32_t count=0;
     for(uint32_t i=0;i<N && source[i];++i) {
         if(!virtio && (DesktopEnvPrefix(source[i],"MESA_LOADER_DRIVER_OVERRIDE=") ||
@@ -34,6 +35,7 @@ template<uint32_t N> constexpr DesktopGpuEnvironment<N> DesktopBuildGpuEnvironme
     if(!virtio && intelIcd){out.entries[count++]=intelIcd;out.entries[count++]="BROOK_I915_PARTIAL_CAPTURE=1";}
     out.entries[count++]=direct?"MESA_VK_WSI_DEBUG=":"MESA_VK_WSI_DEBUG=sw,noshm";
     out.entries[count++]=direct?"BROOK_VULKAN_PRESENTATION=direct":"BROOK_VULKAN_PRESENTATION=staged";
+    if(nvFullscreenCopy)out.entries[count++]="BROOK_NV_FULLSCREEN_COPY=1";
     for(uint32_t i=0;i<count;++i) {
         const char* entry=out.entries[i];
         if(DesktopEnvPrefix(entry,"FONTCONFIG_FILE="))

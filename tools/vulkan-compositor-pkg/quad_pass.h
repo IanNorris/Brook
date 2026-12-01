@@ -54,6 +54,9 @@ BrookVkQuadPass *brook_vk_quad_pass_create_optimal_output(VkPhysicalDevice,VkDev
 /* The device enabled VK_EXT_image_drm_format_modifier: sources with a
  * nonzero buffer.modifier (Intel X/Y tiled) may be imported. Default off. */
 void brook_vk_quad_pass_set_modifiers(BrookVkQuadPass *,int enabled);
+/* A partial optimal-output plan copies only its bounds. The caller must
+ * retain valid pixels outside those bounds in the external output. */
+void brook_vk_quad_pass_enable_regional_output(BrookVkQuadPass *);
 /* DRM format modifiers of the next submit's sources (0 = linear), by
  * source index. Cleared by each submit. 0 if modifiers are not enabled. */
 int brook_vk_quad_pass_set_source_modifiers(BrookVkQuadPass *,const uint64_t *modifiers,size_t count);
