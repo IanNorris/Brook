@@ -301,6 +301,8 @@ struct NvPresenterState{
     // it gave back to the CPU, and the read-back check of sampled pixels.
     uint64_t ceFrames=0,ceBytes=0,ceCpuFrames=0,ceWriteOwned=0;uint32_t ceVerified=0,ceMismatch=0;
     uint64_t glassFrames=0,glassBytes=0,glassFullscreenCopies=0;
+    uint64_t glassPartial=0,glassUnchanged=0;
+    NvGlassDamageFrames glassDamage{};
     uint64_t glassAuxBusy=0,glassCeBusy=0,glassSlotBusy=0;
     uint64_t lastSlotTrace=0;uint32_t slotWriteFrame[LiveFlipper::kMaxBuffers]{};
     // A kicked copy (shadow -> px[ceBb]) not yet flipped; its rectangles for a CPU fallback.
@@ -314,6 +316,7 @@ struct NvPresenterState{
     uint64_t directFrames=0,layerCeFrames=0,layerCpuFrames=0,holeRepairs=0,layerMissing=0,layerVerified=0;
 };
 static_assert(NvGlassHeads==nvdisp::kDriverOutputs);
+static_assert(NvGlassDamageFrames::Slots==LiveFlipper::kMaxBuffers);
 NvPresenterState g_presenter[nvdisp::kDriverOutputs]{};
 nvdisp::DpReconnect g_dpReconnect[nvdisp::kDriverOutputs]{};
 const NvCeOps* g_ceOps=nullptr;       // set/cleared under the nv-aux lock
@@ -514,6 +517,7 @@ int FlipPendingLocked(uint32_t o,const uint32_t* src,uint32_t srcStride){
     if(!scanning&&!SlotWritableLocked(o,bb,ce)){++p.noBuffer;return 0;}
     if(p.glassEpoch[bb])p.age.Stale(bb);
     p.glassEpoch[bb]=0;
+    p.glassDamage.Reset();
     const uint32_t width=p.width,height=p.height;
     uint32_t* dst=p.px[bb];const uint32_t pitch=p.pitchPx;
     SlotRows rows;
@@ -819,6 +823,7 @@ bool MapPresenter(NvPresenterState& p,LiveFlipper& f,const nvdisp::Surface& thir
     AddExtraGlassSlot(p,f);
     p.age.Reset();p.lastUs=0;p.needFull=false;
     for(auto& epoch:p.glassEpoch)epoch=0;
+    p.glassDamage.Reset();
     if(!p.shadow){
         // Physically contiguous and 2 MiB aligned when the PMM has the run (the CE present
         // path maps it with 2 MiB PTEs); scattered pages otherwise.
@@ -932,6 +937,7 @@ void PresenterStats(bool reset){
     const StatsMark now=TakeMark();
     const bool zero=reset||!g_mark.us;
     if(zero){g_mark=now;g_pollMaxUs=0;for(auto& p:g_presenter){p.cpuMaxUs=0;p.compared=p.copiedBytes=p.diffNs=p.copyNs=0;p.unchanged=p.fullDiffs=p.copyMaxUs=p.deferred=0;
+            p.glassPartial=p.glassUnchanged=0;
             p.ceFrames=p.ceBytes=p.ceCpuFrames=p.glassFrames=p.glassBytes=0;p.ceVerified=p.ceMismatch=0;p.ceWaitNs=p.ceKicks=p.ceFlipsFromPoll=0;}
         for(auto& v:g_wakeHist)v=0;for(auto& v:g_armLineHist)v=0;for(auto& v:g_busyHist)v=0;}
     const StatsMark& a=g_mark;
@@ -962,6 +968,8 @@ void PresenterStats(bool reset){
             ce.raw(",\"ce_wait_us\":");ce.dec(p.ceWaitNs/1000);ce.raw(",\"ce_poll_flips\":");ce.dec(p.ceFlipsFromPoll);ce.raw(",\"shadow_contig\":");ce.dec(p.shadowContig?1:0);ce.raw(",\"ce_frames\":");ce.dec(p.ceFrames);ce.raw(",\"ce_bytes\":");ce.dec(p.ceBytes);
             ce.raw(",\"ce_cpu_frames\":");ce.dec(p.ceCpuFrames);ce.raw(",\"ce_verified\":");ce.dec(p.ceVerified);ce.raw(",\"ce_mismatch\":");ce.dec(p.ceMismatch);
             ce.raw(",\"glass_frames\":");ce.dec(p.glassFrames);ce.raw(",\"glass_bytes\":");ce.dec(p.glassBytes);
+            ce.raw(",\"glass_partial\":");ce.dec(p.glassPartial);
+            ce.raw(",\"glass_unchanged\":");ce.dec(p.glassUnchanged);
             ce.raw(",\"glass_quarantined\":");ce.dec(g_glassUncertainHead==o?1:0);
             ce.raw("}\n");DebugChannelSend(ce.t);
             nvdisp::NvDisplayDriver<LiveBackend>::Line direct;
@@ -1186,6 +1194,7 @@ bool PollDisplayLink(unsigned head, uint64_t now, bool hpdEvent)
         presenter.needFull = true;
         presenter.shadowValid = false;
         presenter.age.Reset();
+        presenter.glassDamage.Reset();
         return true;
     }
 #if defined(BROOK_NV_GSP)
@@ -1396,13 +1405,14 @@ bool NvGlassIsSecondary(const OutputBackendOps* backend){
 }
 
 int64_t NvGlassPresent(uint32_t head,void* prime,uint32_t width,uint32_t height,
-                       uint32_t stride,const OutputRect& rect,uint64_t epoch,bool fullscreenCopy){
+                       uint32_t stride,const OutputRect& rect,uint64_t epoch,bool fullscreenCopy,
+                       const NvGlassDamageUpdate* damage){
     NvGlassCrop crop;
     if(!epoch || head>=NvGlassHeads || !NvGlassFrameCrop(width,height,stride,rect,crop))return -22;
     uint64_t video=0;
     const uint64_t extent=uint64_t(height-1)*stride+width*4;
     if(!NvPrimeLinearVram(prime,extent,&video) || !video ||
-       video>~uint64_t{0}-crop.offset)return -22;
+       video>~uint64_t{0}-crop.end)return -22;
 
     SpinLock* lock=NvAuxSharedLock();
     if(!SpinLockTryAcquire(lock)){
@@ -1422,17 +1432,34 @@ int64_t NvGlassPresent(uint32_t head,void* prime,uint32_t width,uint32_t height,
         // The legacy head-0 presenter shares this CE channel.
         if(g_presenter[0].ceInflight && !CeFinishLocked(kCeWaitUs)){++p.glassCeBusy;return -11;}
         if(!NvGlassReadyLocked(head))return -95;
+        auto& frames=p.glassDamage;
+        if(damage && frames.SameStream(*damage)){
+            if(damage->serial<frames.serial)return -116;
+            if(damage->serial==frames.serial)return 0;
+        }
+        const DamageRect change=damage?frames.Changed(*damage,rect):NvGlassDamageFrames::Full(rect);
+        if(damage && change.empty()){
+            frames.Commit(*damage,-1,change);
+            ++p.glassUnchanged;
+            return 0;
+        }
         // Leave the emergency CPU slot available even if a CE copy is
         // abandoned and its destination is quarantined.
         const int8_t bb=f.Back(g_backend.StaticBar1()?0:-1);
-        if(bb<0||!SlotWritableLocked(head,bb,true)){++p.glassSlotBusy;return -11;}
+        if(bb<0||!SlotWritableLocked(head,bb,true)){
+            if(bb>=0)frames.Reset(); // Back may have reclaimed the queued frame.
+            ++p.glassSlotBusy;return -11;
+        }
+        const DamageRect copy=damage?frames.Repair(*damage,rect,bb,change):change;
         NvCeJob job{};
-        job.width=rect.w;job.height=rect.h;
-        job.dst_vram=p.vram[bb];job.dst_pitch=p.pitchPx*4;
-        job.video_src=video+crop.offset;job.video_pitch=stride;
+        job.width=copy.x1-copy.x0;job.height=copy.y1-copy.y0;
+        job.dst_pitch=p.pitchPx*4;job.video_pitch=stride;
+        job.dst_vram=p.vram[bb]+uint64_t(copy.y0)*job.dst_pitch+uint32_t(copy.x0)*4;
+        job.video_src=video+crop.offset+uint64_t(copy.y0)*stride+uint32_t(copy.x0)*4;
         uint64_t bytes=0;uint32_t ticket=0;
         const int kicked=g_ceOps->kick(job,&bytes,&ticket);
         if(kicked<=0){
+            frames.Reset();
             if(kicked<0)g_ceOps=nullptr;
             return kicked<0?-5:-95;
         }
@@ -1442,6 +1469,7 @@ int64_t NvGlassPresent(uint32_t head,void* prime,uint32_t width,uint32_t height,
         ++p.ceKicks;
         const uint64_t w0=PresentNowNs();
         if(g_ceOps->wait(ticket,kCeWaitUs)!=1){
+            frames.Reset();
             NvPrimeRef(prime);
             g_glassUncertainSource=prime;
             g_glassUncertainHead=head;
@@ -1459,8 +1487,11 @@ int64_t NvGlassPresent(uint32_t head,void* prime,uint32_t width,uint32_t height,
         p.age.InvalidateAll();p.shadowValid=false;p.needFull=true;
         p.pending=DamageRects{};p.hole=DamageRect{};p.holeFlipped=false;
         p.glassEpoch[bb]=epoch;
-        TraceSlotWrite(head,bb,{0,p.height},"glass-ce");
-        if(f.Present(bb)<0)return -5;
+        TraceSlotWrite(head,bb,{uint32_t(copy.y0),uint32_t(copy.y1)},"glass-ce");
+        if(f.Present(bb)<0){frames.Reset();return -5;}
+        if(damage)frames.Commit(*damage,bb,change);
+        else frames.Reset();
+        if(job.width!=p.width || job.height!=p.height)++p.glassPartial;
         ++p.frames;++p.glassFrames;p.glassBytes+=bytes;
         if(fullscreenCopy)++p.glassFullscreenCopies;
         NoteFrame(p);

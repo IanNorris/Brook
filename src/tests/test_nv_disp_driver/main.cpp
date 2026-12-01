@@ -539,6 +539,49 @@ static void TestHolePresent(){
      bool allOk=true;for(auto& b:t.buf)allOk&=t.Shows(b);assert(!allOk);}   // the BO's frame lingers
     (void)before;
 }
+static void TestGlassDamageFrames(){
+    using namespace brook;
+    const OutputRect left{0,0,3840,2160},right{3840,0,3840,2160};
+    const DamageRect full=NvGlassDamageFrames::Full(left);
+    NvGlassDamageFrames age{};
+    const NvGlassDamageUpdate first{10,80,1,0,{0,0,7680,2160}};
+    assert(age.Changed(first,left)==full);
+    assert(age.Repair(first,left,1,full)==full);
+    age.Commit(first,1,full);
+
+    const NvGlassDamageUpdate otherHead{10,80,2,1,{3840,10,3880,30}};
+    assert(age.Continuous(otherHead));
+    assert(age.Changed(otherHead,left).empty());
+    assert((age.Changed(otherHead,right)==DamageRect{0,10,40,30}));
+    age.Commit(otherHead,-1,{});
+    const NvGlassDamageUpdate both{10,80,3,2,{3800,12,3856,20}};
+    const DamageRect leftChange{3800,12,3840,20};
+    assert(age.Changed(both,left)==leftChange);
+    assert(age.Repair(both,left,2,leftChange)==full); // a slot's first use
+    age.Commit(both,2,leftChange);
+
+    const NvGlassDamageUpdate next{10,80,4,3,{100,100,122,121}};
+    const DamageRect current{100,100,122,121};
+    assert((age.Repair(next,left,1,current)==DamageRect{100,12,3840,121}));
+    // Moving through copy/flip planning alone leaves previous ages intact.
+    assert(age.serial==3 && (age.slots[1].missing==leftChange));
+    age.Commit(next,1,current);
+    assert(age.serial==4 && age.SameStream(next));
+
+    const NvGlassDamageUpdate skipped{10,80,6,5,{10,20,11,21}};
+    assert(age.Changed(skipped,left)==full);
+    assert(age.Repair(skipped,left,1,current)==full);
+    age.Commit(skipped,2,full);
+    assert(!age.slots[1].valid && age.slots[2].valid);
+    const NvGlassDamageUpdate restarted{11,80,1,0,{0,0,7680,2160}};
+    assert(!age.SameStream(restarted) && age.Changed(restarted,left)==full);
+    auto changedLayout=skipped;
+    ++changedLayout.display;
+    assert(!age.SameStream(changedLayout));
+    age.Reset();
+    assert(!age.SameStream(skipped) && age.Changed(skipped,left)==full);
+}
+
 static void TestGlassLayoutAndLease(){
     using namespace brook;
     NvGlassCrop a,b;
@@ -613,6 +656,7 @@ static void TestCaptureTimeoutDoesNotInterruptPresent(){
 }
 int main(){
     TestGlassLayoutAndLease();
+    TestGlassDamageFrames();
     TestLateWindowUpdateKeepsFront();
     TestStaticBar1Fallback();
     TestStaticBar1Cadence(false);TestStaticBar1Cadence(true);

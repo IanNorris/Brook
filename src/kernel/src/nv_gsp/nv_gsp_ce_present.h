@@ -211,7 +211,9 @@ inline int CePresentKick(Bus& bus, const ChipOps& c, VramIo& vram, CePresent& cp
             (job.video_pitch & 3) || job.video_pitch > 8192 * 4) return 0;
     } else if (!job.src || job.src_stride_px < job.width || (!job.n && !layer) || job.n > 100) return 0;
     if (layer && job.n > 99) { ++cp.st.layer_refused; return 0; }   // the push page: 99 * 10 + 15 + 8 words
-    if (job.dst_vram + uint64_t(job.dst_pitch) * job.height > kCeVramBytes || job.dst_pitch < job.width * 4) {
+    const uint64_t dstBytes=uint64_t(job.dst_pitch)*(job.height-1)+uint64_t(job.width)*4;
+    if (job.dst_vram > kCeVramBytes || dstBytes > kCeVramBytes-job.dst_vram ||
+        uint64_t(job.dst_pitch) < uint64_t(job.width)*4) {
         ++cp.st.refused; return 0;
     }
     const uintptr_t s = reinterpret_cast<uintptr_t>(job.src);

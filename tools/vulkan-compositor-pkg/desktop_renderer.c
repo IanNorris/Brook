@@ -51,6 +51,7 @@ struct nv_gem_new {struct nv_gem_info info;uint32_t channel_hint,align;};
 enum { NV_GEM_VRAM=2, NV_GEM_GART=4, NV_GEM_MAPPABLE=8 };
 _Static_assert(sizeof(struct nv_gem_new)==48,"Nouveau GEM_NEW ABI");
 static int g_nvGlass, g_nvFullscreenCopy, g_nvRegionalDraw;
+static uint64_t g_nvPresentSequence,g_nvPresentedSequence;
 #define DESKTOP_NV_UNTRACKED_BYTES (4u<<20)
 static struct {
     uint64_t client,backdrop,chrome,overlay,submit,wait,present;
@@ -1743,6 +1744,7 @@ static int render_frame(int drm,struct RenderContext *ctx,uint32_t *visible,uint
         }
         const struct DesktopDamageRect area=draw.rects[0];
         const uint64_t drawPixels=(uint64_t)(area.right-area.left)*(area.bottom-area.top);
+        const uint64_t base=ctx->nvOutputReady?g_nvPresentedSequence:0;
         /* The retained BO is only a valid baseline after its frame presents.
          * A failed submission or handoff can leave the desktop and BO unequal. */
         ctx->nvOutputReady=0;
@@ -1815,10 +1817,15 @@ static int render_frame(int drm,struct RenderContext *ctx,uint32_t *visible,uint
         stage=kNvPresentStage;
         presentStartNs=timing[4];
         const struct BrookGpuNvPresent request={identity.display,ctx->output,width,height,width*4u};
+        const struct BrookGpuNvRegionalPresent regional={
+            .frame=request,.serial=g_nvRegionalDraw?++g_nvPresentSequence:0,.base=base,
+            .x=area.left,.y=area.top,.width=area.right-area.left,.height=area.bottom-area.top};
+        const int presentOp=g_nvRegionalDraw?BROOK_GPU_HANDOFF_NV_PRESENT_REGIONAL:BROOK_GPU_HANDOFF_NV_PRESENT;
+        const void *presentRequest=g_nvRegionalDraw?(const void *)&regional:(const void *)&request;
         unsigned presentDelayUs=1000;
         int presentError=0;
         for(;;){
-            if(!syscall(BROOK_SYS_GPU_HANDOFF_CTL,BROOK_GPU_HANDOFF_NV_PRESENT,&request,0,0,0,0)){
+            if(!syscall(BROOK_SYS_GPU_HANDOFF_CTL,presentOp,presentRequest,0,0,0,0)){
                 presentError=0;break;
             }
             presentError=errno;
@@ -1866,6 +1873,7 @@ static int render_frame(int drm,struct RenderContext *ctx,uint32_t *visible,uint
         ++g_quadSubmitted;
         for(unsigned i=0;i<layers.count;++i)frameDirect+=layerOffer[i]!=NULL;
         ctx->nvOutputReady=1;
+        if(g_nvRegionalDraw)g_nvPresentedSequence=regional.serial;
         attemptPartial=drawPixels<(uint64_t)width*height;
         statsShaded=g_nvRegionalDraw?ctx->plan->pixelsShaded:drawPixels;
         statsDamage=drawPixels;

@@ -19,6 +19,7 @@
 #include "vfs.h"
 #include "nv_disp_live.h"
 #include "boot_features.h"
+#include "nv_glass_layout.h"
 #include "intel_bdw_buffer.h"
 #include "intel_bdw_scanout.h"
 #include "intel_bdw_scanout_target.h"
@@ -226,11 +227,27 @@ static int64_t NvRendererHandoff(uint64_t op, uint64_t arg)
                                         copy.stride, copy.window, copy.incarnation);
     }
     BrookGpuNvPresent wire{};
-    if (!CopyFromUser(&wire, arg, sizeof(wire))) return -EFAULT;
+    NvGlassDamageUpdate damage{};
+    const bool regional=op==BROOK_GPU_HANDOFF_NV_PRESENT_REGIONAL;
+    if (regional) {
+        if (!features::Matches(BootFeatureOverride("nv-glass-regional-draw", features::Platform::Nvidia), "on"))
+            return -ENODEV;
+        BrookGpuNvRegionalPresent update{};
+        if (!CopyFromUser(&update, arg, sizeof(update))) return -EFAULT;
+        wire=update.frame;
+        if (!BrookGpuNvGlassFrameFits(wire.width,wire.height) ||
+            !update.serial || update.base>=update.serial ||
+            !update.width || !update.height ||
+            uint64_t(update.x)+update.width>wire.width || uint64_t(update.y)+update.height>wire.height)
+            return -EINVAL;
+        damage={owner,wire.display,update.serial,update.base,
+                {int32_t(update.x),int32_t(update.y),int32_t(update.x+update.width),int32_t(update.y+update.height)}};
+    } else if (!CopyFromUser(&wire, arg, sizeof(wire))) return -EFAULT;
     if (wire.fd < 0 || uint32_t(wire.fd) >= MAX_FDS) return -EBADF;
     FdRef source(proc, wire.fd);
     if (!source || source->type != FdType::NvPrime || !source->handle) return -EBADF;
-    return CompositorPresentNvGlass(owner, wire.display, source->handle, wire.width, wire.height, wire.stride);
+    return CompositorPresentNvGlass(owner, wire.display, source->handle, wire.width, wire.height,
+                                    wire.stride, 0, 0, regional?&damage:nullptr);
 }
 #endif
 
@@ -239,7 +256,7 @@ int64_t sys_brook_gpu_handoff_ctl(uint64_t op,uint64_t arg,uint64_t a,uint64_t b
 #if defined(BROOK_NV_DISPLAY) && !defined(BROOK_HOST_TEST)
     if (op == BROOK_GPU_HANDOFF_NV_ATTACH || op == BROOK_GPU_HANDOFF_NV_PRESENT || op == BROOK_GPU_HANDOFF_NV_DETACH ||
         op == BROOK_GPU_HANDOFF_NV_FULLSCREEN_CAP || op == BROOK_GPU_HANDOFF_NV_FULLSCREEN_COPY ||
-        op == BROOK_GPU_HANDOFF_NV_REGIONAL_DRAW_CAP)
+        op == BROOK_GPU_HANDOFF_NV_REGIONAL_DRAW_CAP || op == BROOK_GPU_HANDOFF_NV_PRESENT_REGIONAL)
         return a || b || c || d ? -EINVAL : NvRendererHandoff(op, arg);
 #endif
 #if defined(BROOK_SSD_AUTO_RECOVERY) && !defined(BROOK_HOST_TEST)

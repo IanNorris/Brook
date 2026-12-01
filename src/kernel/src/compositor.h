@@ -287,9 +287,11 @@ int CompositorPresentRegions(const CompositorPresentRegion* regions,uint32_t cou
                              uint64_t display,uint64_t backdrop,uint64_t owner,const CapturePrivacy& privacy={});
 void CompositorReleasePresentLease(uint64_t owner);
 #if defined(BROOK_NV_DISPLAY)
+struct NvGlassDamageUpdate;
 int64_t CompositorPresentNvGlass(uint64_t owner, uint64_t display, void* prime,
                                  uint32_t width, uint32_t height, uint32_t stride,
-                                 uint32_t fullscreenWindow = 0, uint64_t incarnation = 0);
+                                 uint32_t fullscreenWindow = 0, uint64_t incarnation = 0,
+                                 const NvGlassDamageUpdate* damage = nullptr);
 #endif
 bool CompositorRefreshClientScanoutLease(uint64_t owner);
 
