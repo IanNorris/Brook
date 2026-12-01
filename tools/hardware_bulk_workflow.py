@@ -1,5 +1,6 @@
 """One boot-pinned transfer, bounded polling, no implicit mutation replay."""
 import hashlib,json,re,stat,uuid
+import contextlib
 from pathlib import Path
 from hardware_update_workflow import UpdateRun
 from binary_bridge import receiver_key
@@ -151,7 +152,21 @@ class BulkRun(UpdateRun):
         else:
             self.save(guest_cleanup={'state': 'completed', 'job_id': cleanup})
 
-    def execute(self,session,key_file,action,source=None,artifact_id=None,port=1236,request_id=None,keep_raw=False,disk_identity=None,max_bytes=None,pace_bytes_per_second=None,frame_options=None,crop=None,guest_file=None):
+    def execute(self,session,key_file,action,source=None,artifact_id=None,port=1236,request_id=None,keep_raw=False,disk_identity=None,max_bytes=None,pace_bytes_per_second=None,frame_options=None,crop=None,guest_file=None,report_activity=True):
+        reporter = getattr(self.bridge, "activity", None)
+        tracking = contextlib.nullcontext()
+        if report_activity and callable(reporter):
+            from mc_activity import TRANSFER_NAMES
+            label = TRANSFER_NAMES.get(action, "Bulk transfer") if isinstance(action, str) else "Bulk transfer"
+            tracking = reporter(session, "hw_transfer", label)
+        with tracking as operation:
+            result = self.transfer(session,key_file,action,source,artifact_id,port,request_id,keep_raw,disk_identity,
+                                   max_bytes,pace_bytes_per_second,frame_options,crop,guest_file)
+            if operation is not None:
+                operation.observe(result)
+            return result
+
+    def transfer(self,session,key_file,action,source,artifact_id,port,request_id,keep_raw,disk_identity,max_bytes,pace_bytes_per_second,frame_options,crop,guest_file):
         if action not in ('put','get','frame','disk','getz','framez'):raise ValueError('Expected put/get/frame/disk/getz/framez')
         if action=='disk' and (disk_identity is None or max_bytes is None):raise ValueError('Disk export requires a pinned identity and explicit maximum size')
         if action!='disk' and (disk_identity is not None or max_bytes is not None):raise ValueError('Disk options require disk action')

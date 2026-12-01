@@ -65,6 +65,9 @@ DROP_DEFAULT_TTL = 600  # seconds
 DROP_MAX_TTL = 24 * 3600
 DROP_MAX = 100
 ACTIVITY_RING = 200  # recent bridge/step actions kept per machine
+BRIDGE_MAX_ACTIVE = 512
+BRIDGE_COMMAND_TTL = 3600
+BRIDGE_SESSION_TTL = 12 * 3600
 ACTIVITY_OPS = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,47}$")
 JOB_RATE_WINDOW = 10.0  # seconds of progress samples used for the rate
 PAIR_TTL = 600  # seconds a pairing code stays valid
@@ -460,10 +463,12 @@ class App:
         self.activity_path = self.data_dir / "activity.json"
         self.activity = self.load_activity()  # machine id -> [rows], oldest first
         self.activity_dirty = False
+        self.bridge_commands = {}
+        self.bridge_sessions = {}
         self.drops = {}  # id -> drop; MEMORY ONLY, never saved, never in state/events/archive/logs; restart wipes them
 
     def snapshot(self):
-        return {**self.store.snapshot(), "host_disk": self.host_disk}
+        return {**self.store.snapshot(), "host_disk": self.host_disk, "bridge_status": self.bridge_status()}
 
     async def refresh_host_disk(self):
         try:
@@ -1130,6 +1135,32 @@ class App:
         await self.commit_throttled(changes)
         return {"id": agent, "row": row}
 
+    def bridge_status(self, machine=None):
+        status = {}
+        for field, source in (("commands", self.bridge_commands), ("sessions", self.bridge_sessions)):
+            for rid, row in reversed(source.items()):
+                mid = row["machine"]
+                if machine is not None and mid != machine:
+                    continue
+                target = status.setdefault(mid, {"commands": [], "sessions": []})
+                target[field].append({k: v for k, v in dict(row, id=rid).items() if k != "_expires"})
+        return status
+
+    async def push_bridge_status(self, mid):
+        await self.broadcast({"type": "bridge_status", "machine": mid,
+                              "status": self.bridge_status(mid).get(mid)})
+
+    async def sweep_bridge_status(self):
+        dirty = set()
+        now = self.clock()
+        for source in (self.bridge_commands, self.bridge_sessions):
+            for rid, row in list(source.items()):
+                if row["_expires"] <= now:
+                    dirty.add(row["machine"])
+                    del source[rid]
+        for mid in sorted(dirty):
+            await self.push_bridge_status(mid)
+
     async def post_activity(self, body):
         """POST /api/activity {agent, machine, op, summary, ok, ms}: one debug-bridge action."""
         agent = self.check_agent_id(body.get("agent"))
@@ -1148,7 +1179,52 @@ class App:
             raise HttpError(400, "'ms' must be a non-negative number")
         now = self.clock()
         mid = self.find_machine(machine) or machine
+        phase, rid = body.get("phase"), body.get("command_id")
+        if phase is not None and (phase not in ("begin", "end") or
+                                  not isinstance(rid, str) or not re.fullmatch(r"[a-f0-9]{32}", rid)):
+            raise HttpError(400, "command updates need begin/end and a 32-digit command id")
+        session, label, boot = body.get("session"), body.get("session_name"), body.get("guest_boot_id")
+        if label is not None and (not isinstance(label, str) or not label.strip() or len(label) > 100):
+            raise HttpError(400, "session needs a descriptive name")
+        if session is not None and (not isinstance(session, str) or not re.fullmatch(r"[a-f0-9]{32}", session) or not label):
+            raise HttpError(400, "session needs an id and descriptive name")
+        if boot is not None and (not isinstance(boot, str) or not re.fullmatch(r"[a-f0-9]{32}", boot)):
+            raise HttpError(400, "invalid guest boot id")
         entry = {"at": iso_at(now), "agent": agent, "machine": mid, "op": op, "summary": summary.strip()[:300], "ok": ok}
+        if session is not None:
+            entry["session"] = session
+        if label is not None:
+            entry["session_name"] = label.strip()
+        if phase is not None:
+            started = self.bridge_commands.get(rid)
+            if started and any(started[k] != entry[k] for k in ("agent", "machine", "op")):
+                raise HttpError(409, "command belongs to another operation")
+            if phase == "begin":
+                if not started and len(self.bridge_commands) >= BRIDGE_MAX_ACTIVE:
+                    raise HttpError(429, "bridge command tracking is full")
+                self.bridge_commands[rid] = dict(entry, _expires=now + BRIDGE_COMMAND_TTL)
+                await self.push_bridge_status(mid)
+                return {"machine": mid, "command_id": rid}
+            if started:
+                del self.bridge_commands[rid]
+                entry["started_at"] = started["at"]
+            entry["command_id"] = rid
+            if session is not None:
+                if op == "hw_detach" and ok:
+                    self.bridge_sessions.pop(session, None)
+                elif ok:
+                    if op == "hw_attach" and boot is not None:
+                        self.bridge_sessions = {k: v for k, v in self.bridge_sessions.items()
+                                                if v["machine"] != mid or v.get("guest_boot_id") == boot}
+                    if len(self.bridge_sessions) >= BRIDGE_MAX_ACTIVE and session not in self.bridge_sessions:
+                        self.bridge_sessions.pop(next(iter(self.bridge_sessions)))
+                    # Refresh the most-recent ordering when a known session is used.
+                    self.bridge_sessions.pop(session, None)
+                    self.bridge_sessions[session] = {
+                        "machine": mid, "agent": agent, "session_name": label.strip(), "guest_boot_id": boot,
+                        "at": iso_at(now), "_expires": now + BRIDGE_SESSION_TTL,
+                    }
+            await self.push_bridge_status(mid)
         if ms is not None:
             entry["ms"] = int(ms)
         ring = self.activity.setdefault(mid, [])
@@ -1343,6 +1419,7 @@ class App:
                 if self.activity_dirty:
                     self.save_activity()
                 await self.sweep_jobs()
+                await self.sweep_bridge_status()
                 await self.sweep_drops()
             except Exception as e:  # keep sweeping whatever went wrong once
                 print(f"mission-control: job sweep failed: {e!r}", flush=True)
@@ -1759,6 +1836,8 @@ class App:
                 return 200, self.message_filter(query)
             if path == "/api/activity":
                 return 200, self.activity_page(query)
+            if path == "/api/bridge-status":
+                return 200, self.bridge_status(query.get("machine", [None])[0])
             if path == "/api/jobs-history":
                 return 200, {"jobs": list(reversed(self.history_rows()))}
             if path == "/api/device":

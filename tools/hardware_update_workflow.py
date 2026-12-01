@@ -252,6 +252,7 @@ class UpdateRun:
                     self.save(commit_reply_missing=True)
             self.save(state='awaiting_new_boot')
             end=self.clock()+boot_timeout_s;fresh=None
+            named = dict(name=data['session_name'], machine=data.get('machine'), agent=data.get('agent')) if data.get('session_name') else {}
             while self.clock()<end:
                 if next_v3 is not None:
                     try:
@@ -264,7 +265,7 @@ class UpdateRun:
                         evidence=verify_v3_boot(caps,next_v3,self.receipt['kernel']['sha256'],
                                                 self.receipt['initrd']['sha256'])
                         fresh=self.bridge.attach(data['host'],data['port'],auth_mode='v3',
-                                                 operator_key_file=next_v3['operator_key_file'])
+                                                 operator_key_file=next_v3['operator_key_file'], **named)
                         if fresh['guest_boot_id']!=caps['boot_id']:
                             raise RuntimeError('Boot changed between v3 verification and attachment')
                         self.save(v3_boot_evidence=evidence)
@@ -272,7 +273,7 @@ class UpdateRun:
                 else:
                     observed=self.bridge.doctor(session)
                     if observed.get('reachable') and observed.get('identity_matches') is False:
-                        fresh=self.bridge.attach(data['host'],data['port'],auth_mode='legacy')
+                        fresh=self.bridge.attach(data['host'],data['port'],auth_mode='legacy', **named)
                         if fresh['guest_boot_id']==boot:raise RuntimeError('Attach did not establish a different boot')
                         break
                 self.sleep(1)

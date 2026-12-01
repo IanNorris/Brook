@@ -88,6 +88,25 @@ class HardwareTests(unittest.TestCase):
     def setUp(self):self.tmp=tempfile.TemporaryDirectory();self.endpoint=Endpoint();self.hardware=Hardware(self.tmp.name)
     def tearDown(self):self.endpoint.close();self.tmp.cleanup()
     def attach(self):return self.hardware.attach('127.0.0.1',self.endpoint.port,auth_mode='legacy')['session']
+    def test_named_session_reports_operation_lifecycle_without_guest_data(self):
+        with patch('mc_activity.post_activity') as post:
+            attached = self.hardware.attach('127.0.0.1', self.endpoint.port, auth_mode='legacy',
+                                            name='BG3 profile', machine='rtx', agent='codex')
+            session = attached['session']
+            self.assertEqual(self.hardware.sessions()['sessions'][0]['session_name'], 'BG3 profile')
+            with patch.object(self.hardware, 'guest', return_value={"errno": 5}):
+                self.assertEqual(self.hardware.command(session, 'prof start 1000 /private/path'), {'errno': 5})
+            self.hardware.detach(session)
+        calls = [call.args[0] for call in post.call_args_list]
+        self.assertEqual([r['phase'] for r in calls], ['begin', 'end'] * 3)
+        self.assertEqual([r['op'] for r in calls[1::2]], ['hw_attach', 'hw_command', 'hw_detach'])
+        self.assertTrue(all(r['session_name'] == 'BG3 profile' and r['machine'] == 'rtx' for r in calls))
+        self.assertTrue(all(r['session'] == session for r in calls[1:]))
+        self.assertEqual(calls[3]['summary'], 'Start kernel profile')
+        self.assertFalse(calls[3]['ok'])
+        self.assertGreaterEqual(calls[3]['ms'], 0)
+        self.assertNotIn('/private/path', json.dumps(calls))
+
     def test_missing_session_auth_mode_requires_reattach_before_network(self):
         session = self.attach()
         path = Path(self.tmp.name) / session / 'session.json'

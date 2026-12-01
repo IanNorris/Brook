@@ -17,6 +17,7 @@ from common import ROOT,write_json
 from guest_transport import exchange,exchange_v3
 from jobs import Jobs,GuestJobError,validate_id
 from ui import Ui
+from mc_activity import report, tracked
 if str(Path(__file__).resolve().parents[1]) not in sys.path:
     sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
 
@@ -30,6 +31,13 @@ class Hardware:
         self.registry=Path(registry or os.environ.get('BROOK_HARDWARE_REGISTRY',ROOT/'build/hardware-bridge')).absolute()
         self.jobs=Jobs(self.registry,self.load_session,self.session_lock,self.guest,write_json,self.guest_batch)
         self.ui=Ui(self.registry,self.load_session,self.session_lock,self.guest,write_json,self.guest_batch)
+
+    def activity(self, session, op, label):
+        try:
+            data = self.load_session(session, live=False)
+        except (OSError, ValueError, KeyError):
+            data = {}
+        return report(data, op, label)
 
     def load_session(self,session,live=True):
         validate_id(session);directory=self.registry/session;path=directory/'session.json'
@@ -103,8 +111,24 @@ class Hardware:
             raise RuntimeError('Guest does not advertise bridge v3 phase 1')
         return path,caps
 
-    def attach(self,host,port=1234,auth_mode='v3',operator_key_file=None,**_):
+    def attach(self,host,port=1234,auth_mode='v3',operator_key_file=None,name=None,machine=None,agent=None,**_):
         host,port=self.endpoint(host,port)
+        info = {}
+        if name is not None:
+            agent = agent or os.environ.get("MC_AGENT") or "bridge"
+            machine = machine or os.environ.get("MC_MACHINE") or host
+            if (not isinstance(name, str) or not name.strip() or len(name) > 100 or
+                not isinstance(machine, str) or not machine.strip() or len(machine) > 96 or
+                not isinstance(agent, str) or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,95}", agent)):
+                raise ValueError("Named attachment needs a descriptive name, machine and valid agent id")
+            info = dict(agent=agent, machine=machine.strip(), session_name=name.strip())
+        with report(info, "hw_attach", "Attach to Brook") as operation:
+            result = self.attach_endpoint(host, port, auth_mode, operator_key_file, info)
+            if operation is not None:
+                operation.body.update(session=result["session"], guest_boot_id=result["guest_boot_id"])
+            return result
+
+    def attach_endpoint(self, host, port, auth_mode, operator_key_file, info):
         if auth_mode=='v3':
             operator_key_file,caps=self.probe_v3(host,port,operator_key_file)
             boot=caps.get('boot_id')
@@ -120,12 +144,13 @@ class Hardware:
         self.registry.mkdir(parents=True,exist_ok=True,mode=0o700)
         session=uuid.uuid4().hex;directory=self.registry/session;directory.mkdir(mode=0o700)
         data=dict(session=session,owner_uid=os.getuid(),transport='guest_tcp',host=host,port=port,state='running',
-            generation=uuid.uuid4().hex,guest_boot_id=boot,created_unix=time.time(),guest_capabilities=caps,auth_mode=auth_mode)
+            generation=uuid.uuid4().hex,guest_boot_id=boot,created_unix=time.time(),guest_capabilities=caps,auth_mode=auth_mode,**info)
         if auth_mode=='v3':data['operator_key_file']=operator_key_file
         write_json(directory/'session.json',data)
         return {'session':session,'generation':data['generation'],'guest_boot_id':boot,'endpoint':f'{host}:{port}',
-            'guest':caps,'auth_mode':auth_mode,'note':'Pinned to this guest boot. Attach explicitly again after reboot; old operation IDs remain historical.'}
+            'guest':caps,'auth_mode':auth_mode,**info,'note':'Pinned to this guest boot. Attach explicitly again after reboot; old operation IDs remain historical.'}
 
+    @tracked("Detach from Brook")
     def detach(self,session,**_):
         """Explicitly end this attachment: clear the guest agent indicator and
         mark the descriptor detached. Idempotent; attach again to resume."""
@@ -145,10 +170,12 @@ class Hardware:
         for path in sorted(self.registry.glob('*/session.json')):
             try:
                 data=self.load_session(path.parent.name,live=False)
-                rows.append({k:data[k] for k in ('session','host','port','state','guest_boot_id','generation')})
+                keys = ('session','host','port','state','guest_boot_id','generation','session_name','machine','agent')
+                rows.append({k:data[k] for k in keys if k in data})
             except (OSError,ValueError,KeyError):continue
         return {'sessions':rows,'reachability':'Not probed; call hw_doctor for the selected session'}
 
+    @tracked("Check bridge health")
     def doctor(self,session,**_):
         data=self.load_session(session)
         caps={'qmp':False,'host_desktop':False,'pause':False,'force_stop':False,'registers':False,
@@ -209,6 +236,7 @@ class Hardware:
             if isinstance(error,OSError) and error.errno is not None:result['errno']=error.errno
         return result
 
+    @tracked("Kernel debug command")
     def command(self,session,command,**_):
         with self.session_lock(session) as data:return self.guest(data,command)
 
@@ -217,6 +245,7 @@ class Hardware:
     # action is one boot-guarded command; stops at the first refusal.
     INPUT_TYPES={'move','click','key','keydown','keyup','type','combo','sleep','button','rel'}
     BUTTONS={'left':0,'right':1,'middle':2}
+    @tracked("Send input")
     def input(self,session,actions,**_):
         if not isinstance(actions,list) or not 1<=len(actions)<=64:raise ValueError('actions: 1..64 entries')
         cmds=[]
@@ -260,6 +289,7 @@ class Hardware:
                 if not ok:break
         return {'session':session,'completed':sum(1 for x in results if x['ok']),'requested':len(cmds),'results':results}
 
+    @tracked("Transfer guest data")
     def transfer(self,session,request_id,action,key_file,output,source=None,artifact_id=None,port=1236,keep_raw=False,
                  window=None,window_area='frame',cursor=False,**_):
         # Payloads never pass through the MCP serializer. One job identity,
@@ -288,7 +318,7 @@ class Hardware:
                 rect = window_rect(row,window_area)
         if cursor and options is None:options={'flags':FRAME_CURSOR}
         result=BulkRun(self,output).execute(session,key_file,action,source,artifact_id,port,request_id,keep_raw,
-                                            frame_options=options,crop=rect)
+                                            frame_options=options,crop=rect,report_activity=False)
         reply={'session':session,'state':result['state'],'transaction_id':result['transaction_id'],
                'receipt_path':str(Path(output).absolute()/'receipt.json'),
                'artifact_path':result.get('artifact_path'),'binary_phase_s':result['binary_phase_s'],'transfer':result['transfer']}
@@ -300,6 +330,7 @@ class Hardware:
                                  'consistency':'window snapshot taken before the capture; not atomic with the frame'}
         return reply
 
+    @tracked("Retrieve panic report")
     def panic_report(self,session,request_id,key_file=None,output=None,port=1236,**_):
         from hardware_panic_workflow import PanicRun
         if output is None:raise ValueError('A panic report output directory is required')
@@ -309,6 +340,7 @@ class Hardware:
                 'crc32':result['packet_crc32'],'sha256':result['artifact_sha256'],
                 'artifact_path':result['artifact_path'],'receipt_path':str(Path(output).absolute()/'receipt.json')}
 
+    @tracked("Read recovery panic")
     def recovery_panic(self,session,output,previous=False,**_):
         """Read the immutable boot-pinned recovery snapshot; never touch guest storage."""
         if type(previous) is not bool:raise ValueError('previous must be a boolean')
@@ -344,6 +376,7 @@ class Hardware:
             return {'session':session,'guest_boot_id':data['guest_boot_id'],'sequence':sequence,'bytes':size,
                     'crc32':f'{crc:08x}','sha256':hashlib.sha256(packet).hexdigest(),'artifact_path':str(path)}
 
+    @tracked("Power request")
     def power(self,session,request_id,operation,force=False,reason=None,**_):
         validate_id(request_id)
         verbs={'shutdown':'shutdown','restart':'restart','status':'power_status','cancel':'cancel','commit':'commit','force_apps':'force_apps',
@@ -373,6 +406,7 @@ class Hardware:
             raise GuestJobError('Missing or mismatched power response; inspect this request ID before considering another mutation')
         return {'session':session,'guest_boot_id':data['guest_boot_id'],**result}
 
+    @tracked("Sample system statistics")
     def stats(self,session,audio_details=False,**_):
         commands=['bridge stats']+(['audio stats'] if audio_details else [])
         with self.session_lock(session) as data:replies=self.guest_batch(data,commands)
@@ -380,6 +414,7 @@ class Hardware:
         if audio_details:result['audio']=replies[1]
         return result
 
+    @tracked("Sample temperatures")
     def thermal(self,session,history=False,graph=False,power=False,**_):
         # Read-only CPU/GPU temperature, power and frequency from the kernel
         # thermal sampler; history = last 60 s of 250 ms samples, graph = last
@@ -392,25 +427,33 @@ class Hardware:
         if power:result['power']=replies[1]
         return result
 
+    @tracked("Read kernel log")
     def logs(self,session,cursor=0,limit=64,**_):
         if any(isinstance(n,bool) or not isinstance(n,int) for n in (cursor,limit)) or not 0<=cursor<=0xffffffff or not 1<=limit<=64:raise ValueError('Use uint32 line cursor and limit 1..64')
         with self.session_lock(session) as data:reply=self.guest(data,f'bridge hardware logs {cursor} {limit}')
         if 'logs_error' in reply:raise RuntimeError(reply['logs_error'])
         return {'session':session,'guest_boot_id':data['guest_boot_id'],**reply}
 
+    @tracked("Run guest program")
     def guest_run(self,session,request_id,argv,cwd='/data/home',env=None,uid=1000,wait_s=0,_cancel=None,task_limit=None,**_):
         return self.jobs.submit(session,request_id,argv,cwd,env,uid,wait_s,_cancel,task_limit)
 
+    @tracked("Inspect guest job")
     def job(self,session,operation_id,stdout_offset=0,stderr_offset=0,output_limit=4096,wait_s=0,_cancel=None,**_):
         return self.jobs.status(session,operation_id,stdout_offset,stderr_offset,output_limit,wait_s,_cancel)
 
+    @tracked("List guest windows")
     def windows(self,session,**_):return self.ui.windows(session)
+    @tracked("List installed apps")
     def apps(self,session,**_):return self.ui.apps(session)
+    @tracked("Launch guest app")
     def launch(self,session,app,request_id,wait_for='window',wait_s=2,_cancel=None,**_):
         return self.ui.launch(session,app,request_id,wait_for,wait_s,_cancel)
 
+    @tracked("Apply window action")
     def window(self,session,window,action,request_id,restore_target=None,wait_for='applied',wait_s=2,_cancel=None,**_):
         return self.ui.submit(session,window,action,request_id,restore_target,wait_for,wait_s,_cancel)
 
+    @tracked("Inspect window action")
     def ui_status(self,session,operation_id,wait_s=0,wait_for='applied',_cancel=None,**_):
         return self.ui.status(session,operation_id,wait_s,wait_for,_cancel)

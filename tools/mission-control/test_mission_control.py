@@ -1359,6 +1359,37 @@ class ActivityAppTest(AppBase):
         await self.app.post_activity({"agent": "bridge", "machine": "rtx", "op": "hw_screenshot", "summary": "screenshot head 0"})
         self.assertNotIn("bridge", self.app.store.data["agents"])
 
+    async def test_command_and_named_session_lifecycle(self):
+        body = dict(agent="codex", machine="rtx", session="a" * 32, session_name="BG3 profile")
+        attach = dict(body, op="hw_attach", summary="Attach", command_id="b" * 32)
+        await self.app.post_activity(dict(attach, phase="begin"))
+        status = self.app.bridge_status("rtx")["rtx"]
+        self.assertEqual(status["commands"][0]["summary"], "Attach")
+        self.assertEqual(status["sessions"], [])
+        await self.app.post_activity(dict(attach, phase="end", ok=True, ms=20))
+        status = self.app.bridge_status("rtx")["rtx"]
+        self.assertEqual(status["commands"], [])
+        self.assertEqual(status["sessions"][0]["session_name"], "BG3 profile")
+
+        first = dict(body, op="hw_command", summary="Sample GPU", command_id="c" * 32)
+        second = dict(body, op="hw_transfer", summary="Screenshot", command_id="d" * 32)
+        await self.app.post_activity(dict(first, phase="begin"))
+        await self.app.post_activity(dict(second, phase="begin"))
+        with self.assertRaises(self.server.HttpError):
+            await self.app.post_activity(dict(second, phase="end", agent="another"))
+        await self.app.post_activity(dict(second, phase="end", ok=False, ms=17))
+        self.assertEqual(self.app.bridge_status("rtx")["rtx"]["commands"][0]["id"], first["command_id"])
+        row = self.app.activity["rtx"][-1]
+        self.assertFalse(row["ok"])
+        self.assertEqual(row["ms"], 17)
+        self.assertEqual(row["session_name"], "BG3 profile")
+
+        await self.app.post_activity(dict(body, op="hw_detach", summary="Detach", command_id="e" * 32, phase="end"))
+        self.assertFalse(self.app.bridge_status("rtx")["rtx"]["sessions"])
+        self.t += 5000
+        await self.app.sweep_bridge_status()
+        self.assertFalse(self.app.bridge_status("rtx"))
+
     async def test_activity_ring_keeps_200_per_machine_and_persists(self):
         for i in range(230):
             self.t += 1
@@ -1858,6 +1889,21 @@ for _n in dir(MissionControlTest):
 
 
 class FeaturesCliTest(unittest.TestCase):
+    def test_named_attach_cli_calls_the_selected_bridge(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            server = root / "tools/vm_bridge/server.py"
+            server.parent.mkdir(parents=True)
+            server.write_text(
+                "import json, sys\n"
+                "assert sys.argv[1:4] == ['--call', 'hw_attach', '--arguments']\n"
+                "print(json.dumps({'content': [{'text': sys.argv[4]}]}))\n")
+            result = subprocess.run([sys.executable, str(HERE / "mc"), "hw-attach",
+                                     "rtx", "127.0.0.1", "BG3 profile", "--agent", "codex",
+                                     "--brook-root", str(root)], capture_output=True, text=True, check=True)
+            self.assertEqual(json.loads(result.stdout),
+                             dict(host="127.0.0.1", port=1234, machine="rtx", name="BG3 profile", agent="codex"))
+
     def test_publish_feature_snapshot_and_reject_a_racing_generation(self):
         import runpy
         from unittest.mock import Mock

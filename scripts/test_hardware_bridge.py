@@ -85,7 +85,7 @@ try:
    assert b'BRIDGE_BEGIN 315\n' in reply and b'BRIDGE_END 315\n' in reply,reply
   assert 'DEBUG_TCP: incomplete framed command timed out' in (base/'serial.log').read_text(errors='replace')
  tools=rpc.request('tools/list')['tools'];assert {'hw_attach','hw_doctor','hw_guest_run','hw_logs'}<={t['name'] for t in tools}
- attached=rpc.tool('hw_attach',{'host':'127.0.0.1','port':port});session=attached['session']
+ attached=rpc.tool('hw_attach',{'name':'QEMU validation','host':'127.0.0.1','port':port});session=attached['session']
  doctor=rpc.tool('hw_doctor',{'session':session});assert doctor['reachable'] and doctor['identity_matches'] and not doctor['capabilities']['qmp']
  stats=rpc.tool('hw_stats',{'session':session});assert stats['process_count']>0
  negative=uuid.uuid4().hex
@@ -137,7 +137,7 @@ try:
  stale_job=dict(arguments,request_id=uuid.uuid4().hex)
  assert 'Stale guest boot' in rpc.tool('hw_guest_run',stale_job,error=True)
  stale=rpc.tool('hw_doctor',{'session':session});assert stale['reachable'] and not stale['identity_matches']
- fresh=rpc.tool('hw_attach',{'host':'127.0.0.1','port':port});assert fresh['guest_boot_id']!=attached['guest_boot_id']
+ fresh=rpc.tool('hw_attach',{'name':'QEMU validation','host':'127.0.0.1','port':port});assert fresh['guest_boot_id']!=attached['guest_boot_id']
  assert rpc.tool('hw_stats',{'session':fresh['session']})['process_count']>0
  assert not (base/'absent-vm-registry').exists(),'Hardware path accessed the VM registry'
  result=dict(passed=True,mcp_tools_discovered=True,qmp_unavailable_to_bridge=True,stats=True,logs_with_cursors=True,

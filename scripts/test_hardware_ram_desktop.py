@@ -186,7 +186,7 @@ try:
     assert 'immutable RAM application snapshot ready' in serial and 'source_closed=1' in serial,serial[-3000:]
     assert 'physical storage probe is read-only' not in serial
     q=Qmp(out/'qmp.sock');rpc=Rpc(out);rpc.request('initialize',{'protocolVersion':'2025-06-18'})
-    attached=rpc.tool('hw_attach',{'host':'127.0.0.1','port':port});session=attached['session']
+    attached=rpc.tool('hw_attach',{'name':'QEMU validation','host':'127.0.0.1','port':port});session=attached['session']
     stats=rpc.tool('hw_stats',{'session':session});(out/'stats.json').write_text(json.dumps(stats,indent=2)+'\n')
     # The harness holds its control monitor. Give reviewers an independent
     # endpoint so their greeting/capture cannot queue behind that connection.

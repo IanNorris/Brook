@@ -232,7 +232,8 @@ class Run:
                 time.sleep(1)
                 continue
             if caps.get('boot_id') and caps['boot_id'] != boot:
-                fresh = self.bridge.attach(data['host'], data['port'], auth_mode='v3', operator_key_file=operator_file)
+                named = dict(name=data['session_name'], machine=data.get('machine'), agent=data.get('agent')) if data.get('session_name') else {}
+                fresh = self.bridge.attach(data['host'], data['port'], auth_mode='v3', operator_key_file=operator_file, **named)
                 self.save(state='new_boot_attached', new_session=fresh['session'], new_guest_boot_id=fresh['guest_boot_id'],
                           new_build_id=fresh['guest'].get('build_id'), new_initrd_sha256=fresh['guest'].get('initrd_sha256'))
                 return fresh
@@ -509,7 +510,10 @@ def main():
     if a.confirm and not a.restart:
         p.error('--confirm needs --restart (confirm a set only after it booted)')
     try:
-        receipt = run.push(a.session, a.files, a.key, a.upload_port, a.restart, a.confirm, a.boot_timeout_s, a.tamper)
+        with run.bridge.activity(a.session, 'hw_deploy', 'Push boot set') as operation:
+            receipt = run.push(a.session, a.files, a.key, a.upload_port, a.restart, a.confirm, a.boot_timeout_s, a.tamper)
+            if operation is not None:
+                operation.ok = receipt['state'] in ('updated', 'new_boot_verified', 'confirmed')
     except Exception as error:
         run.save(state='needs_inspection', error=str(error))
         print(json.dumps({'state': 'needs_inspection', 'error': str(error),

@@ -47,7 +47,7 @@ for phase in (['upload'] if a.workflow else ['upload','verify']+(['promoted'] if
         assert 'HARDWARE_PAYLOAD_ID ' in text and expected in text,text[-2500:]
         assert 'application file ready' not in text and 'physical storage probe is read-only' not in text
         q=Qmp(base/'qmp.sock');rpc=Rpc(base);rpc.request('initialize',{'protocolVersion':'2025-06-18'})
-        attached=rpc.tool('hw_attach',{'host':'127.0.0.1','port':port});session=attached['session'];boot=attached['guest_boot_id']
+        attached=rpc.tool('hw_attach',{'name':'QEMU validation','host':'127.0.0.1','port':port});session=attached['session'];boot=attached['guest_boot_id']
         if phase=='upload':
             if a.workflow:
                 sys.path.insert(0,str(ROOT/'tools/vm_bridge'))

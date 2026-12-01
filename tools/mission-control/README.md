@@ -58,6 +58,18 @@ trial or restarting to refresh the view. Use the
 reported `next_before` with `--before` to show an older page. Use
 `--python` if the bridge dependencies live in a separate interpreter.
 
+Give each hardware attachment a purpose and machine id. The CLI uses the
+configured v3 operator key from `BROOK_BRIDGE_V3_OPERATOR_KEY`.
+
+    mc hw-attach rtx "$rtx_address" "BG3 profile" --brook-root "$brook_checkout" --agent codex
+
+The hardware bridge and bulk workflow report starts and outcomes to the
+machine card automatically. The active row identifies the attached agent,
+session and command. The command log retains the last 200 completions per
+machine. Activity reports include descriptive labels and results and omit
+command arguments, payloads and paths. Attachments expire after 12 hours
+without activity or end on detach.
+
 Row commands merge; `--replace` sends the whole row, `--unset f` drops a field,
 `--set k=v` sets any other field. Env: `MC_URL` (default
 `http://127.0.0.1:9150`), `MC_TOKEN_FILE` or `MC_TOKEN`. All of `mc` (reads, `get`, `wait-msg` and its WebSocket) sends

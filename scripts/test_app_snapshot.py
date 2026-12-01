@@ -59,7 +59,7 @@ for case,ram in [('independent',512),('bad-hash',512),('short-source',512),('low
         elif case=='disabled':assert 'immutable RAM application snapshot ready' not in serial
         else:assert 'RAM snapshot unavailable; applications disabled' in serial and 'immutable RAM application snapshot ready' not in serial
         q=Qmp(base/'qmp.sock');rpc=Rpc(base);rpc.request('initialize',{'protocolVersion':'2025-06-18'})
-        attached=rpc.tool('hw_attach',{'host':'127.0.0.1','port':port});session=attached['session']
+        attached=rpc.tool('hw_attach',{'name':'QEMU validation','host':'127.0.0.1','port':port});session=attached['session']
         state=attached['guest']['app_snapshot'];assert attached['guest']['app_snapshot_api']==1
         assert state['configured'] is (case!='disabled') and state['source_closed'] is (case!='disabled')
         assert state['ready'] is (case=='independent')

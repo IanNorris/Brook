@@ -188,7 +188,7 @@
   .mcard .act2 .k { white-space: nowrap; flex: none; }
   @keyframes pulse { 0%, 100% { box-shadow: 0 0 0 0 color-mix(in srgb, var(--ok) 50%, transparent); } 50% { box-shadow: 0 0 0 4px transparent; } }
   .mcard .linkbtn { justify-self: start; }
-  .acts { list-style: none; margin: 2px 0 0; padding: 0; display: grid; gap: 2px; font-size: 12px; }
+  .acts { list-style: none; margin: 2px 0 0; padding: 0; display: grid; gap: 2px; font-size: 12px; max-height: 20rem; overflow-y: auto; }
   .acts li { display: flex; flex-wrap: wrap; gap: 0 8px; align-items: baseline; border-top: 1px solid var(--line); padding-top: 2px; overflow-wrap: anywhere; }
   .acts li.bad b, .acts li.bad span:not(.k) { color: var(--bad); }
   @media (prefers-reduced-motion: reduce) { .mcard .act2.hot .dot { animation: none; } }
@@ -726,20 +726,33 @@
       const upd = el('div', 'k'); const iso = newest ? new Date(newest).toISOString() : (m.updated || '');
       upd.dataset.ago = iso; upd.dataset.prefix = 'Updated '; upd.textContent = 'Updated ' + ago(iso);
       c.append(upd);
+      const tracked = state.bridge_status?.[m.id];
+      const busy = tracked?.commands?.[0];
+      const attached = tracked?.sessions || [];
+      const agentName = id => state.agents[id]?.name || id;
+      if (busy) {
+        const subject = [agentName(busy.agent), busy.session_name].filter(Boolean).join(' / ');
+        const more = tracked.commands.length - 1;
+        c.append(el('div', 'act2 hot', 'Running · ' + subject + ' · ' + busy.summary + (more ? ' · +' + more : '')));
+      }
+      if (attached.length) {
+        c.append(el('div', 'k', 'Attached · ' + attached.map(row => agentName(row.agent) + ' / ' + row.session_name).join(' · ')));
+      }
       const recent = actCache[m.id] || [];
       if (recent.length) {
         const open = openActs.has(m.id);
-        const tg = el('button', 'linkbtn k', (open ? 'Hide' : 'Recent actions') + (open ? '' : ' (' + recent.length + ')')); tg.type = 'button';
+        const tg = el('button', 'linkbtn k', (open ? 'Hide command log' : 'Command log') + (open ? '' : ' (' + recent.length + ')')); tg.type = 'button';
         tg.setAttribute('aria-expanded', String(open));
         tg.addEventListener('click', () => { if (open) openActs.delete(m.id); else openActs.add(m.id); drawMachines(); });
         c.append(tg);
         if (open) {
           const ul = el('ul', 'acts');
-          recent.slice(0, 10).forEach((r) => {
+          recent.forEach((r) => {
             const li = el('li', r.ok === false ? 'bad' : '');
             const tm = el('time', 'k', hhmm(r.at)); tm.title = r.at || '';
             li.append(tm, el('b', null, r.op || ''), el('span', null, r.summary || ''));
-            if (r.agent) li.append(el('span', 'k', r.agent));
+            if (r.agent) li.append(el('span', 'k', [r.agent, r.session_name].filter(Boolean).join(' / ')));
+            if (r.ok !== undefined) li.append(el('span', 'k', r.ok ? 'OK' : 'Failed'));
             if (r.ms !== undefined && r.ms !== null) li.append(el('span', 'k num', r.ms + ' ms'));
             ul.append(li);
           });
@@ -1703,7 +1716,7 @@
     try { ws = new WebSocket(url); } catch (e) { return retry(); }
     ws.onopen = () => {
       delay = 1000; setLive(true, 'live'); loadDrops(); if (hasCrypto) loadDropDevices();
-      fetch('/api/activity?limit=10', { cache: 'no-store' }).then((r) => r.ok ? r.json() : {}).then((j) => {
+      fetch('/api/activity?limit=200', { cache: 'no-store' }).then((r) => r.ok ? r.json() : {}).then((j) => {
         Object.keys(actCache).forEach((k) => delete actCache[k]); Object.assign(actCache, j); if (state) drawMachines();
       }).catch(() => { /* offline */ });
     };
@@ -1712,15 +1725,20 @@
       if (m.type === 'state') {
         state = {}; COLLS.forEach((c) => { state[c] = (m.state && m.state[c]) || {}; });
         state.host_disk = m.state?.host_disk;
+        state.bridge_status = m.state?.bridge_status || {};
         if (baseMsgId === null) baseMsgId = Object.keys(state.messages).reduce((a, k) => (k > a ? k : a), '');  // first snapshot only: a reconnect keeps it
         draw();
       } else if (state && m.type === 'host_disk') {
         state.host_disk = m.disk;
         const disk = $('host-disk-usage');
         if (disk) showHostDisk(disk);
+      } else if (state && m.type === 'bridge_status' && m.machine) {
+        if (m.status) state.bridge_status[m.machine] = m.status;
+        else delete state.bridge_status[m.machine];
+        drawMachines();
       } else if (m.type === 'drop' || m.type === 'drop-delete') { onDropMsg(m);
       } else if (m.type === 'activity' && m.machine && m.row) {
-        actCache[m.machine] = [m.row, ...(actCache[m.machine] || [])].slice(0, 10); drawMachines();
+        actCache[m.machine] = [m.row, ...(actCache[m.machine] || [])].slice(0, 200); drawMachines();
       } else if (state && COLLS.includes(m.collection) && typeof m.id === 'string') {
         if (m.type === 'put' && m.row && typeof m.row === 'object') { state[m.collection][m.id] = m.row; lastChanged = [m.collection, m.id]; }
         else if (m.type === 'delete') delete state[m.collection][m.id];

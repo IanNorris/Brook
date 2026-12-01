@@ -927,6 +927,15 @@ def main():
     features.add_argument("--limit", type=int, default=20, metavar="1..100")
     features.add_argument("--before", type=int, help="show an older page using the returned next_before cursor")
 
+    attach = sub.add_parser("hw-attach", help="attach a named hardware session and report it on the machine card")
+    attach.add_argument("machine")
+    attach.add_argument("host")
+    attach.add_argument("name", help="purpose of this session")
+    attach.add_argument("--brook-root", type=Path, required=True)
+    attach.add_argument("--python", default=sys.executable, help="Python interpreter with the bridge dependencies")
+    attach.add_argument("--port", type=int, default=1234)
+    attach.add_argument("--agent", default=os.environ.get("MC_AGENT") or "bridge")
+
     ev = sub.add_parser("event", help="post a one-line progress note")
     ev.add_argument("--who", default=os.environ.get("MC_WHO", ""))
     ev.add_argument("text", nargs="+")
@@ -1041,6 +1050,17 @@ def main():
         if not 1 <= a.limit <= 100 or (a.before is not None and not 0 <= a.before < (1 << 64) - 1):
             p.error("feature history requires a limit of 1–100 and a valid archive cursor")
         sync_features(a)
+    elif a.cmd == "hw-attach":
+        bridge = a.brook_root.resolve() / "tools/vm_bridge/server.py"
+        if not bridge.is_file():
+            p.error("--brook-root must contain tools/vm_bridge/server.py")
+        request = {key: getattr(a, key) for key in ("host", "port", "name", "machine", "agent")}
+        result = subprocess.run([a.python, str(bridge), "--call", "hw_attach", "--arguments", json.dumps(request)],
+                                text=True, stdout=subprocess.PIPE)
+        if result.returncode:
+            print(result.stdout, end="", file=sys.stderr)
+            sys.exit(result.returncode)
+        print(json.loads(result.stdout)["content"][-1]["text"])
     elif a.cmd == "step":
         body = {"agent": a.agent, "text": " ".join(a.text)}
         body.update({k: v for k, v in (("machine", a.machine), ("task", a.task), ("goal", a.goal)) if v})

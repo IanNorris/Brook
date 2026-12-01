@@ -39,7 +39,7 @@ for operation in ['write','verify']:
         else:raise TimeoutError(text[-2000:])
         assert 'application file ready' not in text and 'physical storage probe is read-only' not in text
         q=Qmp(base/'qmp.sock');rpc=Rpc(base);rpc.request('initialize',{'protocolVersion':'2025-06-18'})
-        attached=rpc.tool('hw_attach',{'host':'127.0.0.1','port':port});session=attached['session']
+        attached=rpc.tool('hw_attach',{'name':'QEMU validation','host':'127.0.0.1','port':port});session=attached['session']
         ident=uuid.uuid4().hex
         result=rpc.tool('hw_guest_run',{'session':session,'request_id':ident,'argv':['/boot/HWIO.ELF',operation,meta['scratch_path'],meta['scratch_nonce']],'cwd':'/tmp','uid':0,'wait_s':2})
         end=time.monotonic()+90
