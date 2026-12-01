@@ -46,6 +46,9 @@ MAX_MESSAGES = 2000  # newest kept in state; older rows are appended to messages
 MAX_TEXT = 4000
 MAX_MARKS = 1000
 MARK_MACHINES = ("rtx", "dell", "host")
+HOST_DISK_PATH = "/data"
+HOST_DISK_INTERVAL = 60
+HOST_DISK_LOW_BYTES = 50 * 1024**3
 MAX_MARK_NOTE = 300
 JOB_KINDS = ("copy", "deploy", "build", "test", "download", "other")
 JOB_STATES = ("running", "done", "failed", "cancelled")
@@ -449,6 +452,7 @@ class App:
         self.page = page
         self.clients = set()
         self.clock = time.time  # tests substitute a fake clock
+        self.host_disk = None
         self.job_meta = {}  # id -> {"accepted": [ts], "samples": [(ts, done)], "pushed": ts, "timer": handle}
         self.jobs_history_path = self.data_dir / "jobs-history.json"
         self.state_dirty = False
@@ -457,6 +461,27 @@ class App:
         self.activity = self.load_activity()  # machine id -> [rows], oldest first
         self.activity_dirty = False
         self.drops = {}  # id -> drop; MEMORY ONLY, never saved, never in state/events/archive/logs; restart wipes them
+
+    def snapshot(self):
+        return {**self.store.snapshot(), "host_disk": self.host_disk}
+
+    async def refresh_host_disk(self):
+        try:
+            info = await asyncio.to_thread(os.statvfs, HOST_DISK_PATH)
+            free_bytes = info.f_bavail * (info.f_frsize or info.f_bsize)
+        except OSError:
+            free_bytes = None
+        self.host_disk = {
+            "at": iso_at(self.clock()),
+            "free_bytes": free_bytes,
+            "low": free_bytes is not None and free_bytes < HOST_DISK_LOW_BYTES,
+        }
+        await self.broadcast({"type": "host_disk", "disk": self.host_disk})
+
+    async def host_disk_loop(self):
+        while True:
+            await asyncio.sleep(HOST_DISK_INTERVAL)
+            await self.refresh_host_disk()
 
     # ---- broadcasting
     async def broadcast(self, msg):
@@ -1606,7 +1631,7 @@ class App:
         self.store.trim_events()
         self.store.seq += 1
         self.store.save()
-        await self.broadcast({"type": "state", "state": self.store.snapshot()})
+        await self.broadcast({"type": "state", "state": self.snapshot()})
         return {"imported": count}
 
     # ---- HTTP
@@ -1729,7 +1754,7 @@ class App:
             if path == "/healthz":
                 return 200, {"ok": True, "seq": self.store.seq, "clients": len(self.clients)}  # authenticated: full detail
             if path == "/api/state":
-                return 200, self.store.snapshot()
+                return 200, self.snapshot()
             if path == "/api/messages":
                 return 200, self.message_filter(query)
             if path == "/api/activity":
@@ -1855,7 +1880,7 @@ class App:
         await writer.drain()
         client = WsClient(reader, writer)
         client.device = who[1]
-        await client.send_json({"type": "state", "state": self.store.snapshot()})
+        await client.send_json({"type": "state", "state": self.snapshot()})
         self.clients.add(client)
         pinger = asyncio.create_task(self.ping_loop(client))
         try:
@@ -1999,6 +2024,7 @@ async def main_async(args):
         if store.migrated:
             print(f"mission-control: moved {store.migrated} 'ian'-thread messages into their senders' threads", flush=True)
     app = App(store, load_token(Path(args.token)), Path(args.page), Path(args.media), state_path.parent)
+    await app.refresh_host_disk()
     hosts = [h.strip() for h in args.bind.split(",") if h.strip()]
     tls_dir = Path(args.tls_dir) if args.tls_dir else state_path.parent / "tls"
     crt, key, ca = tls_dir / "server.crt", tls_dir / "server.key", tls_dir / "ca.crt"
@@ -2016,9 +2042,13 @@ async def main_async(args):
         plain = await asyncio.start_server(lambda r, w: serve_plain(r, w, ca, args.port), hosts, args.http_port, reuse_address=True)
         print("mission-control: CA download and https redirect on port " + str(args.http_port), flush=True)
     sweeper = asyncio.create_task(app.job_loop())
-    async with server:
-        await server.serve_forever()
-    sweeper.cancel()
+    disk_sampler = asyncio.create_task(app.host_disk_loop())
+    try:
+        async with server:
+            await server.serve_forever()
+    finally:
+        sweeper.cancel()
+        disk_sampler.cancel()
 
 
 def main():

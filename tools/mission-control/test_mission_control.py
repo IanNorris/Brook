@@ -16,6 +16,8 @@ import unittest
 import urllib.error
 import urllib.request
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
 HERE = Path(__file__).resolve().parent
 
@@ -1051,6 +1053,29 @@ class AppBase(unittest.IsolatedAsyncioTestCase):
         return [m for m in self.sent if m.get("collection") == "jobs" and m["type"] == "put"]
 
 
+class HostDiskTest(AppBase):
+    async def test_disk_samples_are_live_ephemeral_and_use_available_blocks(self):
+        gib = 1024**3
+        available = [50 * gib // 4096, 49 * gib // 4096]
+        samples = [SimpleNamespace(f_bavail=blocks, f_bfree=2 * blocks, f_frsize=4096, f_bsize=8192)
+                   for blocks in available]
+        with patch.object(self.server.os, "statvfs", side_effect=[*samples, OSError("unavailable")]) as statvfs:
+            await self.app.refresh_host_disk()
+            first = self.app.snapshot()["host_disk"]
+            self.assertEqual(first, {"free_bytes": 50 * gib, "low": False, "at": self.server.iso_at(self.t)})
+            self.assertNotIn("host_disk", self.app.store.snapshot())
+            self.t += 60
+            await self.app.refresh_host_disk()
+            second = self.app.snapshot()["host_disk"]
+            self.assertEqual(second, {"free_bytes": 49 * gib, "low": True, "at": self.server.iso_at(self.t)})
+            self.assertEqual(self.sent[-1], {"type": "host_disk", "disk": second})
+            self.t += 60
+            await self.app.refresh_host_disk()
+            self.assertEqual(self.app.snapshot()["host_disk"],
+                             {"free_bytes": None, "low": False, "at": self.server.iso_at(self.t)})
+        self.assertEqual([call.args for call in statvfs.call_args_list], [("/data",)] * 3)
+
+
 class ReadMigrationTest(unittest.TestCase):
     def test_old_messages_to_ian_marked_read_once(self):
         import datetime
@@ -1702,6 +1727,8 @@ class CloseBrowserTest(MissionControlTest):
         self.req("PUT", "/api/tasks/t2", {"title": "<b>Old</b> task", "status": "done"})
         self.req("PUT", "/api/agents/fin", {"name": "Finished", "status": "done"})
         self.req("PUT", "/api/agents/run", {"name": "Runner", "status": "running"})
+        self.req("PUT", "/api/machines/host", {"name": "Build host", "build": "/data 120+ GB free"})
+        host_disk = self.req("GET", "/api/state")["host_disk"]
         tok = self.pair("Ian phone")
         shots = os.environ.get("MC_TEST_SHOTS")
         with sync_playwright() as p:
@@ -1715,6 +1742,14 @@ class CloseBrowserTest(MissionControlTest):
                     page.on("pageerror", lambda e: errs.append(str(e)))
                     page.goto(f"http://127.0.0.1:{self.port}/")
                     page.wait_for_selector("[data-row='agents:run']", timeout=8000)
+                    disk = page.locator("#host-disk-usage")
+                    disk.wait_for()
+                    label = disk.inner_text()
+                    self.assertNotIn("120+ GB free", disk.locator("..").inner_text())
+                    self.assertEqual(disk.locator("time").get_attribute("datetime"), host_disk["at"])
+                    if host_disk["free_bytes"] is not None:
+                        self.assertIn("GiB free", label)
+                        self.assertEqual("Low space" in label, host_disk["low"])
                     if scheme == "light":
                         page.wait_for_selector("[data-row='tasks:t1']")
                         self.assertEqual(page.locator("[data-row='agents:run'] button:has-text('Archive')").count(), 0)  # running and fresh

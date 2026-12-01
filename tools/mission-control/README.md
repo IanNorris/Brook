@@ -41,6 +41,10 @@ checkout moves. Overrides (`MC_PORT`, `MC_BIND`, `MC_DATA_DIR`) go in
     mc event --who "Desktop agent" "message"
     mc get [collection [id]];  mc delete <collection> <id>;  mc import <file.json|seed-dir>
 
+The Build host card shows live free space on `/data` in GiB. The server
+samples once a minute and marks readings below 50 GiB as low. Leave disk
+space out of the host's `build` field.
+
 Row commands merge; `--replace` sends the whole row, `--unset f` drops a field,
 `--set k=v` sets any other field. Env: `MC_URL` (default
 `http://127.0.0.1:9150`), `MC_TOKEN_FILE` or `MC_TOKEN`. All of `mc` (reads, `get`, `wait-msg` and its WebSocket) sends

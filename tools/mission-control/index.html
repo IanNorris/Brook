@@ -60,6 +60,7 @@
   .mcard .act.open { white-space: normal; overflow-wrap: anywhere; }
   .mcard .act:focus-visible { outline: 2px solid var(--bar); outline-offset: 2px; }
   .mcard .k { font-size: 11.5px; }
+  .mcard .disk-low { color: var(--warn); font-weight: 600; }
   .tlist { list-style: none; margin: 0; padding: 0; display: grid; gap: 6px; }
   .titem { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 6px 10px; display: grid; gap: 2px; min-width: 0; }
   .titem .t1 { display: flex; gap: 8px; align-items: baseline; justify-content: space-between; min-width: 0; }
@@ -580,14 +581,34 @@
             ...visible('tasks').filter((r) => r.status === 'needs-ian').map((r) => ['tasks:' + r.id, r.title || r.id, r.note || ''])];
   }
 
+  function showHostDisk(row) {
+    const disk = state.host_disk;
+    row.classList.toggle('disk-low', !!disk?.low);
+    row.textContent = !disk || disk.free_bytes == null ? '/data free space unavailable'
+      : '/data ' + (disk.free_bytes / 2 ** 30).toFixed(1) + ' GiB free' + (disk.low ? ' · Low space' : '');
+    if (disk?.at) {
+      const time = el('time', '', new Date(disk.at).toLocaleTimeString());
+      time.dateTime = disk.at;
+      time.title = disk.at;
+      row.append(' · ', time);
+    }
+  }
+
   function drawMachines() {
     const ms = rows('machines').sort((a, b) => String(a.name || a.id).localeCompare(String(b.name || b.id)));
     if (!ms.length) { $('machines').replaceChildren(el('div', 'muted', 'No machines have reported yet.')); return; }
     $('machines').replaceChildren(...ms.map((m) => {
       const c = el('div', 'mcard');
-      const l1 = el('div', 'l1'); l1.append(el('span', 'nm', m.name || m.id), el('span', 'bld', str(m.build)), pill(m.state));
-      if (m.build) l1.children[1].title = String(m.build);
+      const build = m.id === 'host' && /^\s*\/data\b.*\bfree\b/i.test(str(m.build)) ? '' : str(m.build);
+      const l1 = el('div', 'l1'); l1.append(el('span', 'nm', m.name || m.id), el('span', 'bld', build), pill(m.state));
+      if (build) l1.children[1].title = build;
       c.append(l1);
+      if (m.id === 'host') {
+        const disk = el('div', 'k');
+        disk.id = 'host-disk-usage';
+        showHostDisk(disk);
+        c.append(disk);
+      }
       const nj = jobCount(m);
       if (nj) c.append(el('span', 'jobs-badge', nj + (nj === 1 ? ' job' : ' jobs')));
       if (m.activity) {
@@ -1598,8 +1619,13 @@
       let m; try { m = JSON.parse(ev.data); } catch (e) { return; }
       if (m.type === 'state') {
         state = {}; COLLS.forEach((c) => { state[c] = (m.state && m.state[c]) || {}; });
+        state.host_disk = m.state?.host_disk;
         if (baseMsgId === null) baseMsgId = Object.keys(state.messages).reduce((a, k) => (k > a ? k : a), '');  // first snapshot only: a reconnect keeps it
         draw();
+      } else if (state && m.type === 'host_disk') {
+        state.host_disk = m.disk;
+        const disk = $('host-disk-usage');
+        if (disk) showHostDisk(disk);
       } else if (m.type === 'drop' || m.type === 'drop-delete') { onDropMsg(m);
       } else if (m.type === 'activity' && m.machine && m.row) {
         actCache[m.machine] = [m.row, ...(actCache[m.machine] || [])].slice(0, 10); drawMachines();
