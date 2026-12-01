@@ -491,6 +491,7 @@ int BootStickCommitFeatureKeep(const features::Journal& expected, const features
     const int result = WithPrivateFeatureEsp([&](uint8_t drive, Device* partition) {
         return FatFsCommitFeatureKeep(drive, partition, expected, kept, origin);
     });
+    if (!result) BootFeaturesPublishJournal({expected.revision + 1, kept});
     KMutexUnlock(&g_lock);
     return result;
 }
@@ -507,9 +508,12 @@ static int StageRemoteFeature(uint64_t arg, bool (*copyIn)(void*, uint64_t, uint
         features::Config proposal{};
         if (!g_stickPresent || !BootFeatureVerifyRemote({record, request.length}, g_stick.partitionGuid, proposal))
             return -13;
-        return WithPrivateFeatureEsp([&](uint8_t drive, Device* partition) {
-            return FatFsStageRemoteFeature(drive, partition, proposal);
+        features::Journal published{};
+        const int staged = WithPrivateFeatureEsp([&](uint8_t drive, Device* partition) {
+            return FatFsStageRemoteFeature(drive, partition, proposal, &published);
         });
+        if (!staged) BootFeaturesPublishJournal(published, &proposal);
+        return staged;
     }();
     kfree(record);
     return result;

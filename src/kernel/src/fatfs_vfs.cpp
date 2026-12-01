@@ -1055,7 +1055,7 @@ struct FeatureFatJournal {
         }) == FR_OK;
     }
 
-    int StageRemote(const features::Config& proposal) {
+    int StageRemote(const features::Config& proposal, features::Journal* published) {
         using namespace features;
         JournalBytes bytes[2]{};
         BrookUpdateSize lengths[2]{};
@@ -1081,7 +1081,10 @@ struct FeatureFatJournal {
             FindRecord(proposed, Origin::SignedRemote) != static_cast<int>(target)) return -FVFS_EIO;
         const JournalIo io{this, Read, Write, Flush};
         const auto result = PersistJournal(io, journal, pending);
-        if (result == JournalWrite::Committed) return 0;
+        if (result == JournalWrite::Committed) {
+            if (published) *published = {journal.revision + 1, pending};
+            return 0;
+        }
         return result == JournalWrite::Stale ? -116 : -FVFS_EIO;
     }
 };
@@ -1125,11 +1128,12 @@ int FatFsCommitFeatureKeep(uint8_t pdrv, Device* device, const features::Journal
     });
 }
 
-int FatFsStageRemoteFeature(uint8_t pdrv, Device* device, const features::Config& proposal) {
+int FatFsStageRemoteFeature(uint8_t pdrv, Device* device, const features::Config& proposal,
+                            features::Journal* published) {
     if (pdrv >= FF_VOLUMES || pdrv > 9 || proposal.origin != features::Origin::SignedRemote ||
         !proposal.raw || !proposal.bytes || proposal.bytes > BootFeatureRecordMax || !proposal.generation)
         return -FVFS_EINVAL;
-    return WithPrivateFeatureFat(pdrv, device, [&](FeatureFatJournal& files) { return files.StageRemote(proposal); });
+    return WithPrivateFeatureFat(pdrv, device, [&](FeatureFatJournal& files) { return files.StageRemote(proposal, published); });
 }
 
 bool FatFsMountPrivateRecovery(uint8_t pdrv,Device* expected,FatPrivateMount** out)

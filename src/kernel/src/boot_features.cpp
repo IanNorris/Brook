@@ -10,6 +10,7 @@
 #include "process.h"
 #include "scheduler.h"
 #include "shell_service.h"
+#include "spinlock.h"
 #include "vfs.h"
 
 namespace brook {
@@ -22,6 +23,16 @@ bool g_hasSigner = false;
 features::Config g_effective{};
 features::Journal g_attempt{};
 features::AdmissionMask g_applied{};
+SpinLock g_statusLock{};
+BootFeatureStatus g_status{};
+
+void SetProposalStatus(const features::Config& proposal) {
+    g_status.proposalRequestedAt = proposal.requestedAt;
+    g_status.proposalOrigin = proposal.origin;
+    for (unsigned i = 0; i < sizeof(g_status.proposalActor); ++i)
+        g_status.proposalActor[i] = i < proposal.actor.size ? proposal.actor.data[i] : '\0';
+}
+
 
 void KeepHealthyBoot(void*) {
     using namespace features;
@@ -38,8 +49,7 @@ void KeepHealthyBoot(void*) {
             SchedulerSleepMs(1000);
             continue;
         }
-        if (Ext2BootWritebackAdmitted()) BootFeatureApplied("ext2-writeback-mib");
-        const auto applied = __atomic_load_n(&g_applied, __ATOMIC_ACQUIRE);
+        const auto applied = BootFeaturesStatus().applied;
         if (!TrialReadyToKeep(requested, applied, health)) {
             KPrintf("features: trial not kept; pending consumer admissions=0x%lx\n",
                     static_cast<unsigned long>(requested & ~applied));
@@ -91,16 +101,22 @@ bool VerifySigner(void* key, const uint8_t* bytes, size_t length, const uint8_t*
 } // namespace
 
 void BootFeaturesCapture(const BootProtocol* protocol) {
+    if (!BootHasBootStick(protocol) || protocol->bootStick.volumeValid != 1) return;
+    for (unsigned i = 0; i < sizeof(g_esp); ++i) {
+        g_esp[i] = protocol->bootStick.partitionGuid[i];
+        g_status.esp[i] = g_esp[i];
+    }
+    g_status.hasEsp = true;
     if (!BootHasFeatureFiles(protocol)) return;
     g_files = protocol->featureFiles;
-    for (unsigned i = 0; i < sizeof(g_esp); ++i)
-        g_esp[i] = protocol->bootStick.partitionGuid[i];
     g_present = true;
 }
 
 void BootFeaturesInspect() {
     g_hasSigner = ReadSigner(g_signer);
+    g_status.signedRequests = g_hasSigner;
     if (!g_present) return;
+    g_status.safe = g_files.safe != 0;
     if (g_files.safe) {
         KPrintf("features: safe boot requested; using image defaults\n");
         return;
@@ -114,6 +130,9 @@ void BootFeaturesInspect() {
         static_cast<unsigned>(inspected.journal.trial.phase));
     const bool committed = (g_files.flags & BootFeatureAttemptCommitted) != 0;
     g_effective = inspected.Selected(committed);
+    g_status.journal = inspected.journal;
+    g_status.selected = g_effective;
+    if (inspected.proposal.generation) SetProposalStatus(inspected.proposal);
     if (committed && inspected.journal.trial.phase == features::TrialPhase::Booting &&
         inspected.proposal.generation && g_effective.generation == inspected.proposal.generation)
         g_attempt = inspected.journal;
@@ -127,7 +146,7 @@ bool BootFeatureVerifyRemote(features::Record record, const uint8_t esp[16], fea
 }
 
 void BootFeatureApplied(const char* name) {
-    if (!g_attempt.revision) return;
+    if (!g_effective.generation) return;
     const auto index = features::Lookup({name, features::Length(name)});
     if (index != features::kFlagCount && g_effective.saved[index].data)
         __atomic_fetch_or(&g_applied, features::AdmissionMask{1} << index, __ATOMIC_RELEASE);
@@ -139,5 +158,23 @@ void BootFeaturesStartKeepWorker() {
         SchedulerAddProcess(thread);
     else
         KPuts("features: unable to start trial health worker\n");
+}
+BootFeatureStatus BootFeaturesStatus() {
+    SpinLockAcquire(&g_statusLock);
+    auto status = g_status;
+    SpinLockRelease(&g_statusLock);
+    status.applied = __atomic_load_n(&g_applied, __ATOMIC_ACQUIRE);
+    if (BootFeatureOverride("ext2-writeback-mib").data && Ext2BootWritebackAdmitted()) {
+        const auto i = features::Lookup({"ext2-writeback-mib", sizeof("ext2-writeback-mib") - 1});
+        status.applied |= features::AdmissionMask{1} << i;
+    }
+    return status;
+}
+
+void BootFeaturesPublishJournal(const features::Journal& journal, const features::Config* proposal) {
+    SpinLockAcquire(&g_statusLock);
+    g_status.journal = journal;
+    if (proposal) SetProposalStatus(*proposal);
+    SpinLockRelease(&g_statusLock);
 }
 } // namespace brook
