@@ -92,7 +92,14 @@ static void contenders(int immediate, int blocking, enum outcome outcome)
         if (release_fd == owner) owner = -1;
     }
     struct pollfd awaited = {.fd = report[0], .events = POLLIN};
-    assert(poll(&awaited, 1, 5000) == 1);
+    int ready = poll(&awaited, 1, 5000);
+    if (ready != 1) {
+        int error = errno, child_status = 0;
+        pid_t exited = waitpid(child, &child_status, WNOHANG);
+        fprintf(stderr, "lock contention command=%d outcome=%d poll=%d errno=%d child=%d reaped=%d status=%d\n",
+                blocking, outcome, ready, error, (int)child, (int)exited, child_status);
+    }
+    assert(ready == 1);
     assert(read(report[0], &message, 1) == 1 && message == 'C');
     int status;
     assert(waitpid(child, &status, 0) == child && status == 0);

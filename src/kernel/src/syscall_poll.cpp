@@ -459,7 +459,7 @@ retry_poll:
             if (timerWaiters.allocationFailed) safetyMs = 5;
             safetyMs = syncWait.SafetyMs(safetyMs);
             self->wakeupTick = WaitWakeupTick(timerDeadline, safetyMs);
-            if (!HasPendingSignals() && (infinite || ClockNowNs(1) < deadline)) {
+            if (!HasReadInterruptSignal() && (infinite || ClockNowNs(1) < deadline)) {
 #if defined(BROOK_GPU_SUBMISSION_TIMING) && !defined(BROOK_HOST_TEST)
                 if (syncWait.wanted) ProfilerTraceClientWait(self, FrameWaitBegin, FrameWaitSyncFilePoll,
                                                            static_cast<uint64_t>(syncWait.arm));
@@ -498,7 +498,7 @@ retry_poll:
 
         // Both ordinary signal interruption and terminal cancellation use the
         // complete common unregister path (including DevTty) before unwinding.
-        if (HasPendingSignals()) return -EINTR;
+        if (HasReadInterruptSignal()) return -EINTR;
 
         // Always use the same readiness scan before/after sleeping, including
         // timerfds, sockets and eventfds. Expiry is checked after that scan.
