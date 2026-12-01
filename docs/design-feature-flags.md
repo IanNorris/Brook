@@ -75,7 +75,10 @@ complete entry per request. A corrupt entry is reported at its index so
 the caller can continue to older entries. An unavailable before or
 proposed record is distinct from an image-default value. Signed records
 are revalidated before their actor, timestamp and changes are reported.
-The current trial remains available through `features list`.
+The current trial remains available through `features list`. In the Build
+popup, Feature history opens the latest archived trial. Older and Newer
+move through the archive, and reads run outside the compositor. Pair the
+kernel with a Clearwater shell built for the same wire protocol.
 
 **Landing order.** Start from main with the shared registry and checked
 decoder. Then add boot handoff, signed storage and safe boot, and migrate the

@@ -1035,6 +1035,24 @@ void Shell(const std::string& prefix, uint32_t theme, const DesktopMetrics& m) {
             if (!finished || paintedValue != proposal) std::abort();
             info = {};
 
+            info.features.shown = info.features.archive.open = true;
+            info.features.archive.index = 1;
+            info.features.archive.slots = 2;
+            std::strcpy(info.features.archive.text,
+                        "Gen 3 kept\nBy ian\next2-writeback-mib\nFrom 16\nTo 0");
+            model.buildLayout = ChromeBuildPopupLayoutFor(s, layout.build, screenW, screenH - m.taskbar(), info);
+            model.rect = model.buildLayout.panel;
+            auto archived = ChromeListOn(storage);
+            RenderSnapshot(model, s, archived);
+            std::string archiveText;
+            for (unsigned j = 0; j < archived.Count(); ++j)
+                if (archived.At(j).op == ChromeOp::Text)
+                    archiveText += std::string(archived.TextAt(archived.At(j).arg)) + '\n';
+            for (const char* line : {"[Back to features]", "[Older trial]", "Gen 3 kept", "By ian", "From 16", "To 0"})
+                if (archiveText.find(line) == std::string::npos) std::abort();
+            if (archiveText.find("[Newer trial]") != std::string::npos) std::abort();
+            info = {};
+
             std::strcpy(info.id, "i29-release-notes");
             std::strcpy(info.kernelCommit, "409bdd20f1f496eee7b9272d77a84743409bdd20");
             std::strcpy(info.initrd.assembledUtc, "2026-11-30T05:57:00Z");

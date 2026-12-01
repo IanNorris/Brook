@@ -23,8 +23,21 @@ struct DesktopBuildProvenance {
     bool dirty;
 };
 
+struct DesktopBuildFeatureArchive {
+    char text[4096];
+    uint64_t index, slots;
+    bool open, busy;
+    bool Older() const { return !busy && slots && index < slots && index != 0; }
+    bool Newer() const { return !busy && slots && index < slots - 1; }
+};
+
 struct DesktopBuildFeatures {
     static constexpr unsigned HeaderRows = 3;
+    static constexpr unsigned ArchiveButtonRow = HeaderRows;
+    static constexpr unsigned FirstSettingRow = ArchiveButtonRow + 1;
+    static constexpr unsigned ArchiveBackRow = 1;
+    static constexpr unsigned ArchiveOlderRow = 2;
+    static constexpr unsigned ArchiveNewerRow = 3;
     static constexpr unsigned ValueSize = 257;
     struct Value { char text[61]; bool present, truncated; };
     Value values[features::kFlagCount];
@@ -33,6 +46,7 @@ struct DesktopBuildFeatures {
     unsigned editingIndex;
     char state[48], history[96], proposed[ValueSize];
     bool shown, editing, busy;
+    DesktopBuildFeatureArchive archive;
     static unsigned PreviewRows(unsigned bytes, unsigned columns) {
         return HeaderRows + 2 + (bytes && columns ? (bytes + columns - 1) / columns : 1);
     }

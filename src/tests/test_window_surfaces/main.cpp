@@ -2173,7 +2173,9 @@ int main() {
 
 namespace brook {
 BootFeatureStatus BootFeaturesStatus() { return {}; }
+int BootFeaturesReadHistory(uint64_t, BootFeatureHistoryPage&) { return -2; }
 char* RtcFormatDate(char* buf, uint64_t) { buf[0] = 0; return buf; }
+char* RtcFormatTime(char* buf, uint64_t, bool) { buf[0] = 0; return buf; }
 bool NvDrmNodeEnabled() { return false; }
 const BdwGopObservation& BdwGopObserveRead() { static const BdwGopObservation state{}; return state; }
 }

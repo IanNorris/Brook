@@ -693,10 +693,107 @@ struct WmFeatureEdit {
 static WmFeatureEdit g_featureEdit{}, g_featureWrite{};
 static bool g_featureWriting;
 static int g_featureResult;
+static bool g_featureHistoryOpen;
+static SpinLock g_featureHistoryLock;
+static DesktopBuildFeatureArchive g_featureHistory{};
+
+static void WmHistoryValue(BootText& text, features::Text value)
+{
+    if (!value.data) { text.Add("Image default"); return; }
+    if (!value.size) { text.Add("(empty)"); return; }
+    char item[DesktopBuildFeatures::ValueSize]{};
+    const auto size = value.size < sizeof(item) ? value.size : sizeof(item) - 1;
+    memcpy(item, value.data, size);
+    text.Add(item);
+}
+
+static void WmFeatureHistoryWorker(void* arg)
+{
+    using namespace features;
+    BootFeatureHistoryPage page;
+    const int result = BootFeaturesReadHistory(reinterpret_cast<uintptr_t>(arg), page);
+    DesktopBuildFeatureArchive view{};
+    view.index = page.index;
+    view.slots = page.count;
+    BootText text(view.text, sizeof(view.text));
+    if (result) {
+        text.Add(result == -2 && !page.count ? "No earlier trials have been archived." :
+                 result == -74 ? "This archive entry is corrupt." :
+                 result == -16 ? "Boot stick busy. Reopen history to retry." :
+                                 "Could not read feature history.");
+    } else {
+        const auto& trial = page.entry.outcome.trial;
+        text.Add("Gen "); text.Number(trial.proposal.generation);
+        text.Add(trial.phase == TrialPhase::Kept ? " kept" : " reverted");
+        if (page.proposedAvailable) {
+            text.Add(page.proposed.origin == Origin::SignedRemote ? " / signed request" : " / local request");
+            text.Add("\nBy ");
+            WmHistoryValue(text, page.proposed.actor);
+            const auto requested = page.proposed.requestedAt;
+            text.Add(" / ");
+            if (requested >= 86400 && requested <= 253402214399ull) {
+                char date[11]{}, time[9]{};
+                RtcFormatDate(date, requested);
+                RtcFormatTime(time, requested, true);
+                text.Add(date); text.Add(" "); text.Add(time);
+            } else {
+                text.Add("Unix time "); text.Number(requested);
+            }
+        } else text.Add("\nRequest details unavailable.");
+        if (!page.beforeAvailable || !page.proposedAvailable) {
+            text.Add("\nSettings comparison unavailable.");
+        } else {
+            bool changed = false;
+            for (unsigned index = 0; index < kFlagCount; ++index) {
+                const auto before = page.before.saved[index], proposed = page.proposed.saved[index];
+                if ((before.data != nullptr) == (proposed.data != nullptr) && Matches(before, proposed)) continue;
+                changed = true;
+                text.Add("\n"); text.Add(kFlags[index].name);
+                text.Add("\nFrom "); WmHistoryValue(text, before);
+                text.Add("\n"); text.Add(trial.phase == TrialPhase::Kept ? "To " : "Tried ");
+                WmHistoryValue(text, proposed);
+            }
+            if (!changed) text.Add("\nNo override values changed.");
+        }
+    }
+    SpinLockAcquire(&g_featureHistoryLock);
+    g_featureHistory = view;
+    SpinLockRelease(&g_featureHistoryLock);
+    CompositorMarkDirty();
+    CompositorWake();
+}
+
+static void WmOpenFeatureHistory(uint64_t index)
+{
+    g_featureHistoryOpen = true;
+    g_buildPopupFirst = 0;
+    SpinLockAcquire(&g_featureHistoryLock);
+    if (g_featureHistory.busy) {
+        SpinLockRelease(&g_featureHistoryLock);
+        return;
+    }
+    g_featureHistory = {};
+    g_featureHistory.busy = true;
+    WmStrCopy(g_featureHistory.text, "Reading feature history...", sizeof(g_featureHistory.text));
+    SpinLockRelease(&g_featureHistoryLock);
+    if (auto* thread = KernelThreadCreate("feature_history", WmFeatureHistoryWorker,
+                                           reinterpret_cast<void*>(index), 3)) {
+        SchedulerAddProcess(thread);
+    } else {
+        SpinLockAcquire(&g_featureHistoryLock);
+        g_featureHistory.busy = false;
+        WmStrCopy(g_featureHistory.text, "Could not read feature history.", sizeof(g_featureHistory.text));
+        SpinLockRelease(&g_featureHistoryLock);
+    }
+    CompositorMarkDirty();
+    CompositorWake();
+}
+
 
 static void WmBuildFeatureCancel()
 {
     g_featureEdit = {};
+    g_featureHistoryOpen = false;
 }
 
 static void WmStageFeatureWorker(void*)
@@ -765,6 +862,13 @@ static void WmBuildFeatureInfo(DesktopBuildFeatures& view)
     const auto status = BootFeaturesStatus();
     if (!status.hasEsp) return;
     view.shown = true;
+    if (g_featureHistoryOpen) {
+        SpinLockAcquire(&g_featureHistoryLock);
+        view.archive = g_featureHistory;
+        SpinLockRelease(&g_featureHistoryLock);
+        view.archive.open = true;
+        return;
+    }
     view.busy = __atomic_load_n(&g_featureWriting, __ATOMIC_ACQUIRE);
     view.revision = status.journal.revision;
     view.proposal = status.journal.trial.proposal.generation;
@@ -871,8 +975,25 @@ static void WmBuildPopupNavigate(int32_t x, int32_t y, uint32_t sw, uint32_t sh)
     if (info.features.shown && layout.body.contains(x, y)) {
         const auto row = DesktopDiskPageFirst(g_buildPopupFirst, layout.totalRows, layout.pageRows) +
                          unsigned((y - layout.body.y) / layout.rowHeight);
-        if (row >= DesktopBuildFeatures::HeaderRows) {
-            unsigned slot = (row - DesktopBuildFeatures::HeaderRows) / 2;
+        if (info.features.archive.open) {
+            if (row == DesktopBuildFeatures::ArchiveBackRow) {
+                g_featureHistoryOpen = false;
+                g_buildPopupFirst = 0;
+                CompositorMarkDirty();
+                CompositorWake();
+            } else if (row == DesktopBuildFeatures::ArchiveOlderRow && info.features.archive.Older()) {
+                WmOpenFeatureHistory(info.features.archive.index - 1);
+            } else if (row == DesktopBuildFeatures::ArchiveNewerRow && info.features.archive.Newer()) {
+                WmOpenFeatureHistory(info.features.archive.index + 1);
+            }
+            return;
+        }
+        if (row == DesktopBuildFeatures::ArchiveButtonRow) {
+            WmOpenFeatureHistory(~uint64_t{0});
+            return;
+        }
+        if (row >= DesktopBuildFeatures::FirstSettingRow) {
+            unsigned slot = (row - DesktopBuildFeatures::FirstSettingRow) / 2;
             for (unsigned index = 0; index < features::kFlagCount; ++index) {
                 const auto bit = features::AdmissionMask{1} << index;
                 if (!(info.features.available & bit)) continue;

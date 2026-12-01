@@ -2124,6 +2124,21 @@ template<class Field> static void BuildInfoFields(const DesktopBuildInfo& info, 
 template<class Emit> static void BuildFeatureRows(const DesktopBuildFeatures& view, unsigned columns, Emit emit)
 {
     if (!view.shown) return;
+    if (view.archive.open) {
+        emit("Feature history", CF::Strong);
+        emit("[Back to features]", CF::Small);
+        emit(view.archive.Older() ? "[Older trial]" : "Older trial unavailable", CF::Small);
+        emit(view.archive.Newer() ? "[Newer trial]" : "Newer trial unavailable", CF::Small);
+        for (const char* part = view.archive.text; *part && columns;) {
+            char row[BuildIdCapacity]{};
+            unsigned used = 0;
+            while (*part && *part != '\n' && used < columns && used + 1 < sizeof(row))
+                row[used++] = *part++;
+            if (*part == '\n') ++part;
+            emit(row, CF::Mono);
+        }
+        return;
+    }
     emit("Features", CF::Strong);
     emit(view.state, CF::Small);
     emit(view.history, CF::Small);
@@ -2140,6 +2155,7 @@ template<class Emit> static void BuildFeatureRows(const DesktopBuildFeatures& vi
         emit("Enter to stage for restart. Esc to cancel.", CF::Small);
         return;
     }
+    emit("[Feature history]", CF::Small);
     for (unsigned i = 0; i < features::kFlagCount; ++i) {
         if (!(view.available & (features::AdmissionMask{1} << i))) continue;
         const auto& flag = features::kFlags[i];
