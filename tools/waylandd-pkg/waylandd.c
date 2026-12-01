@@ -455,6 +455,15 @@ struct configure_event {
     unsigned acked : 1;
 };
 
+#include "surface-blit.h"
+
+static int g_shm_damage_enabled;
+
+static int shm_damage_requested(void) {
+    const char *value = getenv("BROOK_WAYLAND_SHM_DAMAGE");
+    return value && *value ? !strcmp(value, "1") : access("/etc/waylandd-shm-damage", F_OK) == 0;
+}
+
 struct brook_scene_owner;
 struct brook_xwindow;
 struct brook_surface {
@@ -476,6 +485,8 @@ struct brook_surface {
     struct brook_buffer *pending_buffer;
     uint64_t trace_pending_attachment, trace_pending_epoch;
     int pending_attach;
+    struct brook_damage pending_damage, pending_buffer_damage;
+    int retained_cpu_frame;
     int32_t pending_offset_x, pending_offset_y;
     /* Own committed SHM pixels after releasing the client's buffer. Never use
      * the shared kernel VFB as the backing store for a surface tree. */
@@ -994,11 +1005,11 @@ static void surface_attach(struct wl_client *c, struct wl_resource *r,
         }
     }
 }
-/* Retained uploads repaint the full view: logical and buffer damage are
- * both already covered, regardless of transform, viewport or scale. */
 static void surface_damage(struct wl_client *c, struct wl_resource *r,
                            int32_t x, int32_t y, int32_t w, int32_t h) {
-    (void)c; (void)r; (void)x; (void)y; (void)w; (void)h;
+    (void)c;
+    struct brook_surface *s=wl_resource_get_user_data(r);
+    brook_damage_add(&s->pending_damage,(struct brook_damage){x,y,(int64_t)x+w,(int64_t)y+h});
 }
 static void frame_callback_destroy(struct wl_resource *resource) {
     struct brook_frame_callback *callback = wl_resource_get_user_data(resource);
@@ -1399,6 +1410,8 @@ static int toplevel_send_state(struct brook_surface *s,int32_t width,int32_t hei
 }
 static void surface_commit(struct wl_client *c,struct wl_resource *r) {
     struct brook_surface *s=wl_resource_get_user_data(r);
+    const struct brook_damage logical_damage=s->pending_damage, buffer_damage=s->pending_buffer_damage;
+    s->pending_damage=s->pending_buffer_damage=(struct brook_damage){0};
     latency_commit(s, c);
     client_count(c, CLIENT_COMMIT);
     if(s->opaque_pending){
@@ -1478,6 +1491,8 @@ static void surface_commit(struct wl_client *c,struct wl_resource *r) {
     struct brook_view *previous=s->tree.latest?s->tree.latest->value:NULL;
     struct brook_image *image=previous?previous->image:NULL;
     struct brook_image *strip_older=image;image_ref(strip_older);
+    struct brook_damage changed={0};
+    int damage_valid=0;
     image_ref(image);
     if (s->pending_attach) {
         image_unref(image);image=NULL;
@@ -1536,7 +1551,22 @@ static void surface_commit(struct wl_client *c,struct wl_resource *r) {
             struct wl_shm_buffer *shm=buffer->shm;
             buffer_begin_use(buffer);
             wl_shm_buffer_begin_access(shm);
-            image=image_snapshot(wl_shm_buffer_get_data(shm),wl_shm_buffer_get_width(shm),wl_shm_buffer_get_height(shm),wl_shm_buffer_get_stride(shm),wl_shm_buffer_get_format(shm));
+            const uint8_t *data=wl_shm_buffer_get_data(shm);
+            const int width=wl_shm_buffer_get_width(shm), height=wl_shm_buffer_get_height(shm);
+            const int stride=wl_shm_buffer_get_stride(shm);
+            const uint32_t format=wl_shm_buffer_get_format(shm);
+            if (g_shm_damage_enabled && !trace_attachment &&
+                shm_damage_eligible(s,previous,width,height,format)) {
+                struct brook_damage requested=buffer_damage;
+                brook_damage_add(&requested,brook_damage_scale(
+                    brook_damage_clip(logical_damage,previous->geometry.w,previous->geometry.h),
+                    previous->geometry.w,previous->geometry.h,width,height,0));
+                // A newly attached buffer with no usable damage is compared conservatively.
+                if (brook_damage_empty(requested)) requested=(struct brook_damage){0,0,width,height};
+                image=image_snapshot_damage(previous->image,data,stride,requested,&changed);
+                damage_valid=image!=NULL;
+            } else image=image_snapshot(data,width,height,stride,format);
+            if (image) image->shm_snapshot=1;
             wl_shm_buffer_end_access(shm);
             if (trace_attachment && image)
                 buffer_trace_record(BUFFER_CPU_COPY, buffer->trace_serial, trace_attachment,
@@ -1554,7 +1584,10 @@ static void surface_commit(struct wl_client *c,struct wl_resource *r) {
             const uint64_t now_us=g_now_us();const int x11=s->role==4;
             pace_add(x11,PACE_INTERVAL,s->pace_commit_us,now_us);
             if(s->pace_callback_us>s->pace_commit_us)pace_add(x11,PACE_TURNAROUND,s->pace_callback_us,now_us);
-            s->pace_commit_us=now_us;image->pace_commit_us=now_us;image->pace_x11=x11;
+            s->pace_commit_us=now_us;
+            if (!damage_valid || image!=strip_older) {
+                image->pace_commit_us=now_us;image->pace_x11=x11;
+            }
         }
         if (buffer && !image) {
             if(buffer->uncertain)wl_client_post_implementation_error(c,"GPU buffer completion could not be verified");
@@ -1572,7 +1605,10 @@ static void surface_commit(struct wl_client *c,struct wl_resource *r) {
     s->pending_offset_x=s->pending_offset_y=0;
     if (!committed) wl_client_post_no_memory(c);
     else if (committed>0 && s->is_cursor) surface_cursor_commit(s);
-    else if (committed>0 && !bt_effective_sync(&s->tree)) published=surface_repaint(s);
+    else if (committed>0 && !bt_effective_sync(&s->tree)) {
+        if (damage_valid) published=surface_repaint_damage(s,&changed);
+        else published=surface_repaint(s);
+    }
     /* Window geometry (the CSD shadow margin) places overlaid captions, and
      * the client's strip colours them. */
     if (committed>0 && s->xdg_toplevel && s->deco_sent_mode==2) {
@@ -1610,7 +1646,9 @@ static void surface_set_buffer_scale(struct wl_client *c, struct wl_resource *r,
 }
 static void surface_damage_buffer(struct wl_client *c, struct wl_resource *r,
                                   int32_t x, int32_t y, int32_t w, int32_t h) {
-    (void)c; (void)r; (void)x; (void)y; (void)w; (void)h;
+    (void)c;
+    struct brook_surface *s=wl_resource_get_user_data(r);
+    brook_damage_add(&s->pending_buffer_damage,(struct brook_damage){x,y,(int64_t)x+w,(int64_t)y+h});
 }
 static void surface_offset(struct wl_client *c, struct wl_resource *r, int32_t x, int32_t y) {
     (void)c;
@@ -6047,6 +6085,8 @@ static void waylandd_status_write(const char *display){
     }
     fprintf(f, "]},\"source_write\":{\"waited\":%llu,\"forced\":%llu,\"snapshot_pool_hits\":%llu,\"snapshot_pool_misses\":%llu",
             g_source_write_waits, g_source_write_forced, g_pixel_pool_hits, g_pixel_pool_misses);
+    fprintf(f, "},\"shm_damage\":{\"enabled\":%s,\"skipped\":%llu,\"partial\":%llu",
+            g_shm_damage_enabled ? "true" : "false",g_shm_damage_skipped,g_shm_damage_partial);
     fprintf(f, "},\"nv_layer\":{\"sets\":%llu,\"materialized\":%llu,\"detaches\":%llu,\"failed\":%llu,\"snapshots\":%llu,\"imported\":%llu,\"refused\":%llu,\"producer_wait_max_us\":%llu,\"vram_imported\":%llu,\"vram_unreadable\":%llu,\"covering_offers\":%llu,\"block_linear_imported\":%llu},",
             (unsigned long long)g_nv_layer_sets,(unsigned long long)g_nv_layer_materialized,(unsigned long long)g_nv_layer_detaches,
             (unsigned long long)g_nv_layer_failed,(unsigned long long)g_nv_snapshots,(unsigned long long)g_nv_imported,
@@ -6115,6 +6155,7 @@ int main(int argc, char **argv)
             && i + 1 < argc)
             run_seconds = atoi(argv[++i]);
     }
+    g_shm_damage_enabled=shm_damage_requested();
     g_nv_glass_source=access("/etc/waylandd-nv-glass-source",F_OK)==0;
     g_nv_vram_source=g_nv_glass_source && access("/etc/waylandd-nv-vram-source",F_OK)==0;
     if(g_nv_glass_source && !gpu_socket)gpu_socket=BROOK_GPU_WINDOW_NV_SOCKET;

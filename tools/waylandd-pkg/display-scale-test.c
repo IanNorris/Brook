@@ -11,11 +11,12 @@ static long test_syscall(long,...);
 static unsigned long long cursor_owner;
 static uint32_t framebuffer[48],cursor_pixels[BROOK_CURSOR_PHYSICAL_MAX*BROOK_CURSOR_PHYSICAL_MAX],cursor_width,cursor_height;
 static int32_t hotspot_x,hotspot_y;
-static uint32_t native_width,native_height,presents;
+static uint32_t native_width,native_height,presents,dirty_calls;
 static uint32_t expected_width=8,expected_height=6;
 static long applied_percent=100, preferred_cursor_size=24;
 
 static long test_syscall(long number,...) {
+    if(number==BROOK_SYS_WM_SIGNAL_DIRTY) { ++dirty_calls;return 0; }
     if(number==0xB06){errno=EOPNOTSUPP;return -1;}
     va_list ap;va_start(ap,number);
     if(number==BROOK_SYS_INPUT_PREFERENCES){va_end(ap);return preferred_cursor_size;}
@@ -56,6 +57,52 @@ static void commit_pixels(struct brook_surface *s,uint32_t *pixels,int w,int h) 
     struct brook_image *image=image_snapshot((void *)pixels,w,h,w*4,WL_SHM_FORMAT_ARGB8888);assert(image);
     assert(surface_tree_commit(s,image)==1);image_unref(image);
 }
+static void test_fractional_shm_damage(void) {
+    int pair[2];
+    assert(!socketpair(AF_UNIX,SOCK_STREAM,0,pair));
+    struct wl_display *display=wl_display_create();
+    struct wl_client *client=wl_client_create(display,pair[0]);
+    struct brook_surface *s=make_surface(client);
+    s->role=1;s->xdg_acked=1;s->scene_disabled=1;
+    s->xdg_toplevel=wl_resource_create(client,&xdg_toplevel_interface,1,0);
+    s->geometry.scale=2;
+    applied_percent=150;output_scale_sample(0);
+    expected_width=6;expected_height=6;
+    uint32_t input[64];
+    for (unsigned i=0;i<64;++i) input[i]=0xc0302000+i;
+    struct brook_image *before=image_snapshot((const void *)input,8,8,32,WL_SHM_FORMAT_ARGB8888);
+    assert(before);before->shm_snapshot=1;
+    assert(surface_tree_commit(s,before)==1 && surface_render(s) && s->retained_cpu_frame);
+    const unsigned writes=dirty_calls;
+    struct brook_damage changed={0};
+    const struct brook_damage all={0,0,8,8};
+    struct brook_image *same=image_snapshot_damage(before,(const void *)input,32,all,&changed);
+    assert(same==before && brook_damage_empty(changed));
+    surface_frame(client,s->resource,0);
+    assert(surface_tree_commit(s,same)==1 && surface_repaint_damage(s,&changed));
+    assert(dirty_calls==writes && wl_list_length(&s->committed_frames)==1);
+    image_unref(same);
+
+    // The filtered output of a clipped write must equal a full redraw,
+    // including the pixels whose bilinear taps cross a damage boundary.
+    input[19]=0x60201000;
+    surface_damage_buffer(client,s->resource,3,2,1,1);
+    struct brook_view *previous=s->tree.current->value;
+    assert(shm_damage_eligible(s,previous,8,8,WL_SHM_FORMAT_ARGB8888));
+    struct brook_image *next=image_snapshot_damage(before,(const void *)input,32,s->pending_buffer_damage,&changed);
+    assert(next && next!=before && next->pixels[19]==input[19] && before->pixels[19]!=input[19]);
+    assert(changed.x0==3 && changed.x1==4 && changed.y0==2 && changed.y1==3);
+    assert(surface_tree_commit(s,next)==1 && surface_repaint_damage(s,&changed));
+    assert(dirty_calls==writes+1 && g_shm_damage_partial);
+    uint32_t partial[36];memcpy(partial,framebuffer,sizeof(partial));
+    assert(surface_render(s) && !memcmp(partial,framebuffer,sizeof(partial)));
+    s->geometry.transform=WL_OUTPUT_TRANSFORM_90;
+    assert(!shm_damage_eligible(s,s->tree.current->value,8,8,WL_SHM_FORMAT_ARGB8888));
+    image_unref(next);image_unref(before);
+    wl_client_destroy(client);close(pair[1]);wl_display_destroy(display);
+    assert(!g_surfaces);
+}
+
 static void test_fractional_protocol(void) {
     int pair[2];
     assert(!socketpair(AF_UNIX,SOCK_STREAM,0,pair));
@@ -304,6 +351,7 @@ int main(void) {
     oversized->geometry.w=saved_width;
     wl_client_destroy(client);assert(!g_surfaces);close(pair[1]);wl_display_destroy(d);
     test_fractional_protocol();
+    test_fractional_shm_damage();
     puts("DISPLAY_SCALE_PASS 120% and 135% preferences and exact viewport pixels; 2x native buffers, exact HiDPI pixels, subsurfaces, scene rectangles, resize, fractional absolute input, negative region edges, cursors and X11 pixel contract");
     return 0;
 }

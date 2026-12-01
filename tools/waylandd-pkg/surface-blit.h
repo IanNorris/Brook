@@ -21,6 +21,42 @@
 #include <string.h>
 #include "surface-geometry.h"
 
+struct brook_damage {
+    int64_t x0, y0, x1, y1;
+};
+
+static inline int brook_damage_empty(struct brook_damage r) {
+    return r.x0 >= r.x1 || r.y0 >= r.y1;
+}
+
+static inline void brook_damage_add(struct brook_damage *r, struct brook_damage add) {
+    if (brook_damage_empty(add)) return;
+    if (brook_damage_empty(*r)) { *r = add; return; }
+    if (add.x0 < r->x0) r->x0 = add.x0;
+    if (add.y0 < r->y0) r->y0 = add.y0;
+    if (add.x1 > r->x1) r->x1 = add.x1;
+    if (add.y1 > r->y1) r->y1 = add.y1;
+}
+
+static inline struct brook_damage brook_damage_clip(struct brook_damage r, uint32_t w, uint32_t h) {
+    if (r.x0 < 0) r.x0 = 0;
+    if (r.y0 < 0) r.y0 = 0;
+    if (r.x1 > w) r.x1 = w;
+    if (r.y1 > h) r.y1 = h;
+    return r;
+}
+
+/* Project damage for an untransformed full-buffer view, rounding outwards.
+ * The optional halo covers both taps of the shrink filter. */
+static inline struct brook_damage brook_damage_scale(struct brook_damage r,
+        uint32_t sw, uint32_t sh, uint32_t dw, uint32_t dh, int halo) {
+    if (brook_damage_empty(r)) return (struct brook_damage){0};
+    r = brook_damage_clip((struct brook_damage){r.x0-halo,r.y0-halo,r.x1+halo,r.y1+halo}, sw, sh);
+    if (brook_damage_empty(r)) return (struct brook_damage){0};
+    return (struct brook_damage){r.x0*dw/sw, r.y0*dh/sh,
+        (r.x1*dw+sw-1)/sw, (r.y1*dh+sh-1)/sh};
+}
+
 /* floor((t+127)/255) for 0 <= t <= 255*255. */
 static inline uint32_t brook_div255_round(uint32_t t) {
     t += 128;
@@ -136,12 +172,19 @@ static int brook_blit_shrink(uint32_t *dst, uint32_t dw, const struct brook_geom
  * the scaled destination origin. Flags: OPAQUE when every source pixel has
  * alpha 255, DST_CLEAR when the covered destination is still all zero.
  * Returns 0 only on allocation failure (nothing written in that case). */
-static int brook_blit_draw(uint32_t *dst, uint32_t dst_w, uint32_t dst_h,
+static int brook_blit_draw_clipped(uint32_t *dst, uint32_t dst_w, uint32_t dst_h,
                            const struct brook_geometry *physical, const uint32_t *pixels,
-                           uint32_t bw, uint32_t bh, int64_t dx, int64_t dy, unsigned flags) {
+                           uint32_t bw, uint32_t bh, int64_t dx, int64_t dy, unsigned flags,
+                           const struct brook_damage *clip) {
     int64_t x0 = dx < 0 ? -dx : 0, y0 = dy < 0 ? -dy : 0, x1 = physical->w, y1 = physical->h;
     if (dx + x1 > dst_w) x1 = (int64_t)dst_w - dx;
     if (dy + y1 > dst_h) y1 = (int64_t)dst_h - dy;
+    if (clip) {
+        if (x0 < clip->x0-dx) x0 = clip->x0-dx;
+        if (y0 < clip->y0-dy) y0 = clip->y0-dy;
+        if (x1 > clip->x1-dx) x1 = clip->x1-dx;
+        if (y1 > clip->y1-dy) y1 = clip->y1-dy;
+    }
     if (x1 <= x0 || y1 <= y0) return 1;
     if ((flags & BROOK_BLIT_FILTER_SHRINK) &&
         (physical->sw > physical->w * 256 || physical->sh > physical->h * 256))
@@ -193,6 +236,12 @@ static int brook_blit_draw(uint32_t *dst, uint32_t dst_w, uint32_t dst_h,
     if (colOff != stackCols) free(colOff);
     if (rowOff != stackRows) free(rowOff);
     return 1;
+}
+
+static inline int brook_blit_draw(uint32_t *dst, uint32_t dst_w, uint32_t dst_h,
+        const struct brook_geometry *g, const uint32_t *pixels, uint32_t bw, uint32_t bh,
+        int64_t dx, int64_t dy, unsigned flags) {
+    return brook_blit_draw_clipped(dst, dst_w, dst_h, g, pixels, bw, bh, dx, dy, flags, NULL);
 }
 
 /* Straight-alpha conversion of a premultiplied composite row (the original

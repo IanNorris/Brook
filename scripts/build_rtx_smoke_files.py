@@ -83,7 +83,7 @@ ETC_ALLOWED = {*MARKERS, 'i219-attach', 'i219-reset', 'i219-poll', 'hardware-pay
                # --nv-gsp (GSP-RM M1 bridge verbs) and its firmware record
                'nv-gsp', 'nv-gsp-firmware', 'nv-gsp-no-autostart', 'nv-drm', 'nv-drm-bar1-vram', 'nv-gsp-registry', 'nv-gsp-no-scrubber', 'usb-system-no-mount', 'nv-gsp-swgen0-ack', 'nv-gsp-primary', 'nv-gsp-no-ce-present', 'nv-gsp-headless-p4', 'nv-gsp-no-bar1-identity', 'nv-drm-vas-invalidate',
                # waylandd renderD130 dmabuf import (work/nv-dmabuf)
-               'waylandd-nv-dmabuf',
+               'waylandd-nv-dmabuf', 'waylandd-shm-damage',
                'nv-drm-bar1-aperture', 'nv-drm-bar1-pool', 'nv-drm-gart-l2cache',
                'nv-drm-pages-4k', 'nv-drm-pages-64k', 'nv-drm-pages-2m',
                # opt-in Xwayland input tracing (waylandd key delivery, brook-xwm X routing)
@@ -586,6 +586,8 @@ def desktop_payload(args, initrd):
                    ('bytes', 'sha256', 'partition_guid', 'partition_name', 'profile', 'record', 'slot')
                    if k in store}
     rc = DESKTOP_RC
+    if getattr(args, 'waylandd_shm_damage', False):
+        fat_write(initrd, 'ETC/waylandd-shm-damage', b'1\n')
     if getattr(args, 'waylandd', None):   # hardware try: a waylandd build whose runtime closure is on the SSD
         w = Path(args.waylandd)
         if not w.is_file():
@@ -1014,6 +1016,8 @@ def parse_args(argv=None):
     p.add_argument('--nv-gsp-no-bar1-identity', action='store_true', help='with --nv-display: keep-display P4, no BAR1 identity map (A/B)')
     p.add_argument('--waylandd', type=Path, metavar='BIN', help='run this waylandd from /boot/bin (its closure must be on the SSD)')
     p.add_argument('--xwm', type=Path, metavar='BIN', help='with --waylandd: run this brook-xwm from /boot/bin (its closure must be on the SSD)')
+    p.add_argument('--waylandd-shm-damage', action='store_true',
+                   help='try damage-only Wayland SHM redraws via /etc/waylandd-shm-damage')
     p.add_argument('--xwayland-input-trace', action='store_true',
                    help='/etc/xwayland-input-trace: waylandd logs key delivery, brook-xwm logs where X routes presses')
     p.add_argument('--waylandd-nv-dmabuf', action='store_true', help='with --nv-drm: /etc/waylandd-nv-dmabuf (renderD130 dmabuf import)')
