@@ -611,7 +611,8 @@
     if (!report || typeof report.current !== 'object' || !report.current || !Array.isArray(report.entries)) return null;
     const current = report.current;
     const phase = {empty: 'Image defaults', pending: 'Pending restart', booting: 'Provisional boot', kept: 'Kept', reverted: 'Reverted'};
-    const outcome = value => phase[value] || 'Unknown outcome';
+    const outcome = state => state.phase === 'kept' && state.runtime_commit
+      ? 'Saved live' : phase[state.phase] || 'Unknown outcome';
     const value = item => item == null ? 'Image default' : item === '' ? '(empty)' : String(item);
     const actorTime = (actor, origin, at) => [actor, origin === 'signed_remote' ? 'Signed request' : origin === 'local' ? 'Local request' : '',
       featureTime(at ? Number(at) * 1000 : null)].filter(Boolean).join(' · ');
@@ -620,13 +621,17 @@
     panel.addEventListener('toggle', () => {
       if (panel.open) openFeatures.add(machine.id); else openFeatures.delete(machine.id);
     });
-    panel.append(el('summary', '', 'Feature history · ' + outcome(current.phase)));
+    panel.append(el('summary', '', 'Feature history · ' + outcome(current)));
     const sampled = featureTime(report.sampled_at);
     if (sampled) panel.append(el('div', 'k', 'Sampled ' + sampled));
-    const active = current.safe_mode ? 'Safe mode · image defaults' : 'Active generation ' + (current.boot_selected ?? 0);
+    const active = current.safe_mode ? 'Safe mode · image defaults' : 'Boot generation ' + (current.boot_selected ?? 0);
     panel.append(el('div', '', active));
+    if (!current.safe_mode && current.known_good != null && current.known_good !== current.boot_selected) {
+      panel.append(el('div', '', 'Saved generation ' + current.known_good));
+    }
     if (Number(current.proposal) > 0) {
-      panel.append(el('div', '', 'Current trial ' + current.proposal + ' · ' + outcome(current.phase)));
+      const subject = current.runtime_commit ? 'Runtime generation ' : 'Current trial ';
+      panel.append(el('div', '', subject + current.proposal + ' · ' + outcome(current)));
       const meta = actorTime(current.proposal_actor, current.proposal_origin, current.proposal_requested_at);
       if (meta) panel.append(el('div', 'k', meta));
     }
@@ -639,6 +644,16 @@
       }
       panel.append(overrides);
     }
+    if (Array.isArray(current.runtime) && current.runtime.length) {
+      panel.append(el('div', 'k', 'Runtime settings'));
+      const settings = el('ul', '');
+      for (const flag of current.runtime) {
+        if (!flag || !flag.name) continue;
+        settings.append(el('li', '', flag.name + ' · Live ' + (flag.live_value == null ? 'unavailable' : value(flag.live_value))
+          + ' · Saved ' + value(flag.saved_override) + ' · Boot ' + value(flag.boot_override)));
+      }
+      panel.append(settings);
+    }
     const history = report.entries.filter(entry => entry && typeof entry === 'object');
     if (!history.length) panel.append(el('div', 'k', 'No earlier trials in this snapshot.'));
     for (const entry of history) {
@@ -646,7 +661,7 @@
       if (entry.errno) {
         card.append(el('div', 'k', 'Archive entry unavailable'));
       } else {
-        card.append(el('strong', '', 'Generation ' + entry.generation + ' · ' + outcome(entry.phase)));
+        card.append(el('strong', '', 'Generation ' + entry.generation + ' · ' + outcome(entry)));
         const meta = actorTime(entry.actor, entry.origin, entry.requested_at);
         if (meta) card.append(el('div', 'k', meta));
         if (!entry.before_available || !entry.proposed_available) {

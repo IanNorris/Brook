@@ -1874,11 +1874,18 @@ class FeaturesCliTest(unittest.TestCase):
                           proposal=5, esp_guid_bytes="12" * 16, proposal_actor="ian", proposal_origin="local",
                           proposal_requested_at=1796083200, safe_mode=False,
                           flags=[dict(name="ext2-writeback-mib", boot_override="0", admitted=True),
-                                 dict(name="ext2-stream-io", boot_override=None, admitted=False)])
-            history = dict(entries=[dict(index=4, generation=9007199254740993, phase="kept",
+                                 dict(name="ext2-stream-io", boot_override=None, admitted=False),
+                                 dict(name="nv-drm-gpu-stats", phase="runtime", boot_override="off",
+                                      saved_override="on", live_value="off", admitted=True),
+                                 dict(name="nv-gpu-perf-hold-min", phase="runtime", boot_override="120",
+                                      saved_override=None, live_value="0", admitted=True),
+                                 dict(name="nv-gpu-perf-hold", phase="runtime", boot_override=None,
+                                      saved_override=None, live_value=None, admitted=False)])
+            history = dict(entries=[dict(index=4, generation=9007199254740993, phase="kept", runtime_commit=True,
                                          before_generation=None, changes=[])], next_before=4)
             for race in (False, True):
-                fresh = dict(status, revision=8) if race else status
+                fresh = dict(status, revision=8) if race else dict(status, flags=[
+                    dict(row, live_value="on") if row["name"] == "nv-drm-gpu-stats" else row for row in status["flags"]])
                 runner = Mock(side_effect=[SimpleNamespace(stdout=json.dumps(row)) for row in (status, history, fresh)])
                 publish = Mock()
                 with patch.object(subprocess, "run", runner), patch.dict(sync.__globals__, call=publish):
@@ -1894,6 +1901,10 @@ class FeaturesCliTest(unittest.TestCase):
                         report = body["feature_history"]
                         self.assertEqual(report["current"]["proposal"], "5")
                         self.assertEqual(report["current"]["overrides"], status["flags"][:1])
+                        self.assertEqual(report["current"]["runtime"], [
+                            dict(name="nv-drm-gpu-stats", boot_override="off", saved_override="on", live_value="on"),
+                            dict(name="nv-gpu-perf-hold-min", boot_override="120", saved_override=None, live_value="0")])
+                        self.assertTrue(report["entries"][0]["runtime_commit"])
                         self.assertEqual(report["entries"][0]["generation"], "9007199254740993")
                         self.assertEqual(report["next_before"], "4")
                 self.assertEqual(runner.call_args_list[1].args[0][2:],

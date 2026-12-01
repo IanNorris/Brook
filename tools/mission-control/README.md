@@ -50,8 +50,11 @@ Publish a read-only feature snapshot from an authenticated Brook session.
     mc features rtx --session "$session" --brook-root "$feature_checkout"
 
 The machine card shows the sampled current trial and archived outcomes,
-including request details and settings changes when available. Run the
-command after staging or booting a trial to refresh the view. Use the
+including request details and settings changes when available. Runtime
+settings show the sampled driver value, saved override and boot override.
+A live commit can advance the saved generation while the boot generation
+stays the same. Run the command after applying a live change, staging a
+trial or restarting to refresh the view. Use the
 reported `next_before` with `--before` to show an older page. Use
 `--python` if the bridge dependencies live in a separate interpreter.
 

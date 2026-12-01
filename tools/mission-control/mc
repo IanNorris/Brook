@@ -812,18 +812,26 @@ def sync_features(args):
             history_args += ["--before", str(args.before)]
         history = read(*history_args)
         fresh = read("list")
-        identity = ("esp_guid_bytes", "revision", "phase", "boot_selected", "known_good", "proposal")
+        identity = ("esp_guid_bytes", "revision", "phase", "boot_selected", "known_good", "proposal", "runtime_commit")
         if any(current.get(key) != fresh.get(key) for key in identity):
             raise ValueError("feature generation changed during the read; run it again")
         current_keys = ("revision", "phase", "boot_selected", "known_good", "proposal",
                         "proposal_actor", "proposal_origin", "proposal_requested_at", "safe_mode")
         snapshot = {key: fresh[key] for key in current_keys}
+        snapshot["runtime_commit"] = fresh.get("runtime_commit") is True
         # The board's JavaScript number type cannot represent all uint64 IDs.
         for key in ("revision", "boot_selected", "known_good", "proposal"):
             snapshot[key] = str(snapshot[key])
         snapshot["overrides"] = [
             {key: row[key] for key in ("name", "boot_override", "admitted")}
-            for row in fresh["flags"] if row["boot_override"] is not None
+            for row in fresh["flags"] if row.get("phase") != "runtime" and row["boot_override"] is not None
+        ]
+        snapshot["runtime"] = [
+            {"name": row["name"], "boot_override": row["boot_override"],
+             "saved_override": row.get("saved_override", row["boot_override"]),
+             "live_value": row.get("live_value")}
+            for row in fresh["flags"] if row.get("phase") == "runtime" and
+            any(row.get(key) is not None for key in ("boot_override", "saved_override", "live_value"))
         ]
         if not isinstance(history.get("entries"), list) or "next_before" not in history:
             raise ValueError("guest returned an invalid feature archive page")
