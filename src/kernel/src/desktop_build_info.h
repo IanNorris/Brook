@@ -27,7 +27,7 @@ struct DesktopBuildFeatures {
     static constexpr unsigned HeaderRows = 3;
     static constexpr unsigned ValueSize = 257;
     features::Text values[features::kFlagCount];
-    features::AdmissionMask editable;
+    features::AdmissionMask available, editable;
     uint64_t revision, proposal;
     unsigned editingIndex;
     char state[48], history[96], proposed[ValueSize];

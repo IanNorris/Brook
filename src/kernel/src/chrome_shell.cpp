@@ -2141,6 +2141,7 @@ template<class Emit> static void BuildFeatureRows(const DesktopBuildFeatures& vi
         return;
     }
     for (unsigned i = 0; i < features::kFlagCount; ++i) {
+        if (!(view.available & (features::AdmissionMask{1} << i))) continue;
         const auto& flag = features::kFlags[i];
         const auto value = view.values[i];
         emit(flag.name, CF::Small);

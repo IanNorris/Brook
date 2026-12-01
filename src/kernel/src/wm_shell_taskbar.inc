@@ -797,8 +797,9 @@ static void WmBuildFeatureInfo(DesktopBuildFeatures& view)
     const bool nvidia = NvDrmNodeEnabled(), intel = BdwGopObserveRead().inventory;
     for (unsigned i = 0; i < kFlagCount; ++i) {
         view.values[i] = status.selected.saved[i];
-        if (status.localChanges && !view.busy && !pending && WmFeatureEditable(kFlags[i], nvidia, intel))
-            view.editable |= AdmissionMask{1} << i;
+        if (!WmFeatureEditable(kFlags[i], nvidia, intel)) continue;
+        view.available |= AdmissionMask{1} << i;
+        if (status.localChanges && !view.busy && !pending) view.editable |= AdmissionMask{1} << i;
     }
     view.editing = g_featureEdit.active;
     if (view.editing) {
@@ -864,9 +865,12 @@ static void WmBuildPopupNavigate(int32_t x, int32_t y, uint32_t sw, uint32_t sh)
         const auto row = DesktopDiskPageFirst(g_buildPopupFirst, layout.totalRows, layout.pageRows) +
                          unsigned((y - layout.body.y) / layout.rowHeight);
         if (row >= DesktopBuildFeatures::HeaderRows) {
-            const auto index = (row - DesktopBuildFeatures::HeaderRows) / 2;
-            if (index < features::kFlagCount && (info.features.editable & (features::AdmissionMask{1} << index))) {
-                WmBuildBeginFeatureEdit(info.features, index);
+            unsigned slot = (row - DesktopBuildFeatures::HeaderRows) / 2;
+            for (unsigned index = 0; index < features::kFlagCount; ++index) {
+                const auto bit = features::AdmissionMask{1} << index;
+                if (!(info.features.available & bit)) continue;
+                if (slot) { --slot; continue; }
+                if (info.features.editable & bit) WmBuildBeginFeatureEdit(info.features, index);
                 return;
             }
         }
