@@ -15,7 +15,8 @@ namespace features { struct Journal; struct TrialState; struct Config; enum clas
 // owns the disk write reservation and the boot-stick transaction lock.
 int FatFsCommitFeatureKeep(uint8_t pdrv, Device* device, const features::Journal& expected,
                            const features::TrialState& kept, features::Origin origin);
-int FatFsStageRemoteFeature(uint8_t pdrv, Device* device, const features::Config& proposal,
+// The caller verifies the record and authority for its origin before staging.
+int FatFsStageVerifiedFeature(uint8_t pdrv, Device* device, const features::Config& proposal,
                             features::Journal* published = nullptr);
 #if defined(BROOK_SSD_GUARD_CHECK)
 struct GuardFatProfile;

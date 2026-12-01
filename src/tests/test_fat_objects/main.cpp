@@ -938,15 +938,47 @@ int main(int argc,char** argv){
         const auto final = DecodeJournal({committed, size});
         assert(final.revision == 24 && final.trial.phase == TrialPhase::Kept && Same(final.trial.good, proposal));
         assert(!FatFsUnmount(fixture));
+        // Local confirmation uses the local lane and preserves the current
+        // known-good bytes. Run on a copy so the signed control sees the same disk.
+        const pid_t localTrial = fork();
+        assert(localTrial >= 0);
+        if (!localTrial) {
+            constexpr uint8_t esp[16] = {1};
+            constexpr char payload[] = "ext2-writeback-mib=0\n";
+            uint8_t encoded[128]{};
+            const auto length = EncodeLocalRecord(encoded, sizeof(encoded), esp, 2, 1796083200,
+                                                  {"ian", 3}, {payload, sizeof(payload) - 1});
+            Config local{};
+            assert(length && ParseLocalRecord({encoded, length}, esp, local) == Error::None);
+            Journal published{};
+            assert(FatFsStageVerifiedFeature(0, &featureEsp, local, &published) == 0);
+            const auto afterLocal = diskWrites;
+            assert(FatFsStageVerifiedFeature(0, &featureEsp, local) == -116);
+            assert(diskWrites == afterLocal && !driveAcquired);
+            assert(FatFsMount(0, &fixture));
+            assert(persisted.FindRecord(proposal, Origin::LocalDesktop) == 0);
+            assert(persisted.FindRecord(Identify(local), Origin::LocalDesktop) == 1);
+            assert(persisted.FindRecord(Identify(local), Origin::SignedRemote) == -2);
+            assert(persisted.Read(&persisted, 0, committed, size) == JournalRead::Present);
+            const auto journal = DecodeJournal({committed, size});
+            assert(journal.revision == 25 && journal.revision == published.revision);
+            assert(journal.trial.phase == TrialPhase::Pending);
+            assert(Same(journal.trial.good, proposal) && Same(journal.trial.proposal, Identify(local)));
+            assert(!FatFsUnmount(fixture));
+            _exit(0);
+        }
+        int localStatus = 0;
+        assert(waitpid(localTrial, &localStatus, 0) == localTrial &&
+               WIFEXITED(localStatus) && !WEXITSTATUS(localStatus));
         constexpr uint8_t remoteBytes[] = "signed proposal for generation 2";
         Config remote{};
         remote.origin = Origin::SignedRemote;
         remote.generation = 2;
         remote.raw = remoteBytes;
         remote.bytes = sizeof(remoteBytes);
-        assert(FatFsStageRemoteFeature(0, &featureEsp, remote) == 0);
+        assert(FatFsStageVerifiedFeature(0, &featureEsp, remote) == 0);
         const auto afterStaging = diskWrites;
-        assert(FatFsStageRemoteFeature(0, &featureEsp, remote) == -116);
+        assert(FatFsStageVerifiedFeature(0, &featureEsp, remote) == -116);
         assert(diskWrites == afterStaging && !driveAcquired);
         assert(FatFsMount(0, &fixture));
         assert(persisted.Read(&persisted, 0, committed, size) == JournalRead::Present);
@@ -968,7 +1000,7 @@ int main(int argc,char** argv){
         next.generation = 3;
         next.raw = newerBytes;
         next.bytes = sizeof(newerBytes);
-        assert(FatFsStageRemoteFeature(0, &featureEsp, next) == 0);
+        assert(FatFsStageVerifiedFeature(0, &featureEsp, next) == 0);
         assert(FatFsMount(0, &fixture));
         assert(persisted.FindRecord(Identify(remote), Origin::SignedRemote) == 0);
         assert(persisted.FindRecord(Identify(next), Origin::SignedRemote) == 1);

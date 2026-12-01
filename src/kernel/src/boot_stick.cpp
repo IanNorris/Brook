@@ -510,7 +510,7 @@ static int StageRemoteFeature(uint64_t arg, bool (*copyIn)(void*, uint64_t, uint
             return -13;
         features::Journal published{};
         const int staged = WithPrivateFeatureEsp([&](uint8_t drive, Device* partition) {
-            return FatFsStageRemoteFeature(drive, partition, proposal, &published);
+            return FatFsStageVerifiedFeature(drive, partition, proposal, &published);
         });
         if (!staged) BootFeaturesPublishJournal(published, &proposal);
         return staged;

@@ -1006,10 +1006,14 @@ struct FeatureFatJournal {
         return FatFsFlushDrive(static_cast<FeatureFatJournal*>(context)->drive) == 0;
     }
 
-    int FindRecord(const features::GenerationRef& ref, features::Origin origin) const {
-        char path[] = "0:/FEATL0.CFG";
+    void RecordPath(char (&path)[14], features::Origin origin) const {
         path[0] += drive;
         path[7] = origin == features::Origin::LocalDesktop ? 'L' : 'R';
+    }
+
+    int FindRecord(const features::GenerationRef& ref, features::Origin origin) const {
+        char path[] = "0:/FEATL0.CFG";
+        RecordPath(path, origin);
         for (unsigned slot = 0; slot < BootFeatureCopies; ++slot) {
             path[8] = char('0' + slot);
             FIL file{};
@@ -1037,9 +1041,9 @@ struct FeatureFatJournal {
         return -2;
     }
 
-    bool WriteRemote(unsigned slot, features::Record record) const {
-        char path[] = "0:/FEATR0.CFG";
-        path[0] += drive;
+    bool WriteRecord(unsigned slot, const features::Config& record) const {
+        char path[] = "0:/FEATL0.CFG";
+        RecordPath(path, record.origin);
         path[8] += slot;
         FIL file{};
         return FatCallWithPath(path, [&] {
@@ -1047,15 +1051,15 @@ struct FeatureFatJournal {
             if (opened != FR_OK) return opened;
             UINT count = 0;
             auto result = f_size(&file) <= BootFeatureRecordMax
-                ? f_write(&file, record.data, record.size, &count) : FR_INVALID_OBJECT;
-            if (result == FR_OK && count == record.size) result = f_truncate(&file);
+                ? f_write(&file, record.raw, record.bytes, &count) : FR_INVALID_OBJECT;
+            if (result == FR_OK && count == record.bytes) result = f_truncate(&file);
             else result = FR_DISK_ERR;
             const auto closed = f_close(&file);
             return result == FR_OK ? closed : result;
         }) == FR_OK;
     }
 
-    int StageRemote(const features::Config& proposal, features::Journal* published) {
+    int StageVerified(const features::Config& proposal, features::Journal* published) {
         using namespace features;
         JournalBytes bytes[2]{};
         BrookUpdateSize lengths[2]{};
@@ -1072,13 +1076,17 @@ struct FeatureFatJournal {
 
         unsigned target = 0;
         if (journal.trial.good.generation) {
-            const auto remote = FindRecord(journal.trial.good, Origin::SignedRemote);
-            if (remote == -FVFS_EIO) return remote;
-            if (remote >= 0) target = 1 - remote;
-            else if (FindRecord(journal.trial.good, Origin::LocalDesktop) < 0) return -116;
+            const auto found = FindRecord(journal.trial.good, proposal.origin);
+            if (found == -FVFS_EIO) return found;
+            if (found >= 0) target = 1 - found;
+            else {
+                const auto other = proposal.origin == Origin::LocalDesktop ? Origin::SignedRemote : Origin::LocalDesktop;
+                const auto otherSlot = FindRecord(journal.trial.good, other);
+                if (otherSlot < 0) return otherSlot == -FVFS_EIO ? otherSlot : -116;
+            }
         }
-        if (!WriteRemote(target, {proposal.raw, proposal.bytes}) || !Flush(this) ||
-            FindRecord(proposed, Origin::SignedRemote) != static_cast<int>(target)) return -FVFS_EIO;
+        if (!WriteRecord(target, proposal) || !Flush(this) ||
+            FindRecord(proposed, proposal.origin) != static_cast<int>(target)) return -FVFS_EIO;
         const JournalIo io{this, Read, Write, Flush};
         const auto result = PersistJournal(io, journal, pending);
         if (result == JournalWrite::Committed) {
@@ -1128,12 +1136,13 @@ int FatFsCommitFeatureKeep(uint8_t pdrv, Device* device, const features::Journal
     });
 }
 
-int FatFsStageRemoteFeature(uint8_t pdrv, Device* device, const features::Config& proposal,
+int FatFsStageVerifiedFeature(uint8_t pdrv, Device* device, const features::Config& proposal,
                             features::Journal* published) {
-    if (pdrv >= FF_VOLUMES || pdrv > 9 || proposal.origin != features::Origin::SignedRemote ||
+    if (pdrv >= FF_VOLUMES || pdrv > 9 || (proposal.origin != features::Origin::SignedRemote &&
+         proposal.origin != features::Origin::LocalDesktop) ||
         !proposal.raw || !proposal.bytes || proposal.bytes > BootFeatureRecordMax || !proposal.generation)
         return -FVFS_EINVAL;
-    return WithPrivateFeatureFat(pdrv, device, [&](FeatureFatJournal& files) { return files.StageRemote(proposal, published); });
+    return WithPrivateFeatureFat(pdrv, device, [&](FeatureFatJournal& files) { return files.StageVerified(proposal, published); });
 }
 
 bool FatFsMountPrivateRecovery(uint8_t pdrv,Device* expected,FatPrivateMount** out)
