@@ -59,6 +59,15 @@ Record current and previous values along with admission refusals and pending
 restart state. Brook records Keep and Revert, along with the original
 request origin, actor, time, changed keys and before/after values.
 
+The current trial remains in the two-copy boot journal. Before staging a new
+proposal, the private writer archives the terminal Keep or Revert in
+`FEATHIST.BIN`. Each entry holds the decision and the exact digest-bound
+before and proposed records when available. The archive is outside boot
+selection. A failed archive write leaves the current trial journal intact.
+The next staging attempt can repair a torn final entry while preserving the
+earlier entries. A revision already archived can be staged past without
+duplicating its history.
+
 **Landing order.** Start from main with the shared registry and checked
 decoder. Then add boot handoff, signed storage and safe boot, and migrate the
 boot consumers before adding runtime setters. Finish with the authenticated

@@ -6,6 +6,7 @@
 
 #include "../../shared/update/feature_flag_boot.h"
 #include "../../shared/update/feature_flag_journal_io.h"
+#include "../../shared/update/feature_flag_history.h"
 #include "monocypher-ed25519.h"
 
 using namespace brook::features;
@@ -401,6 +402,55 @@ void BootHandoff() {
 
 }
 
+static void DurableHistory() {
+    const auto oldBytes = Sign(1, "ext2-writeback-mib=16\n", "first", 1796083200);
+    const auto newBytes = Sign(2, "ext2-writeback-mib=0\n", "second", 1796083320);
+    Config oldConfig{}, newConfig{};
+    const Record oldRecord{oldBytes.data(), oldBytes.size()};
+    const Record newRecord{newBytes.data(), newBytes.size()};
+    assert(ParseRecord(oldRecord, esp, Check, signer, oldConfig) == Error::None);
+    assert(ParseRecord(newRecord, esp, Check, signer, newConfig) == Error::None);
+    const auto oldRef = Identify(oldConfig);
+    const auto newRef = Identify(newConfig);
+    const Journal booting{9, {oldRef, newRef, 57, TrialPhase::Booting}};
+    const Journal kept{10, {newRef, newRef, 57, TrialPhase::Kept}};
+    auto entry = HistoryOutcome(kept, booting);
+    assert(entry.beforeKnown && Same(entry.before, oldRef));
+    entry.beforeRecord = oldRecord;
+    entry.proposedRecord = newRecord;
+    HistoryBytes bytes{};
+    assert(EncodeHistory(entry, bytes));
+
+    const auto decoded = DecodeHistory({bytes, sizeof(bytes)});
+    assert(decoded.outcome.revision == 10 && decoded.outcome.trial.phase == TrialPhase::Kept);
+    assert(decoded.beforeKnown && Same(decoded.before, oldRef));
+    Config savedBefore{}, savedAfter{};
+    assert(ParseRecord(decoded.beforeRecord, esp, Check, signer, savedBefore) == Error::None);
+    assert(ParseRecord(decoded.proposedRecord, esp, Check, signer, savedAfter) == Error::None);
+    const auto index = Lookup({"ext2-writeback-mib", sizeof("ext2-writeback-mib") - 1});
+    assert(Matches(savedBefore.saved[index], "16") && Matches(savedAfter.saved[index], "0"));
+    assert(Matches(savedAfter.actor, "second") && savedAfter.requestedAt == 1796083320);
+
+    for (BrookUpdateSize len = 0; len < sizeof(bytes); ++len)
+        assert(!DecodeHistory({bytes, len}).outcome.revision);
+    bytes[kHistoryHeader + kRecordMax + 3] ^= 1;
+    assert(!DecodeHistory({bytes, sizeof(bytes)}).outcome.revision);
+    BrookUpdatePut32(bytes + sizeof(bytes) - 4, BrookUpdateCrc(bytes, sizeof(bytes) - 4));
+    assert(!DecodeHistory({bytes, sizeof(bytes)}).outcome.revision); // reference still pins the signed bytes
+    entry.beforeRecord = newRecord;
+    assert(!EncodeHistory(entry, bytes));
+
+    const Journal reverted{10, {oldRef, newRef, 57, TrialPhase::Reverted}};
+    auto abandoned = HistoryOutcome(reverted, {});
+    assert(abandoned.beforeKnown && Same(abandoned.before, oldRef));
+    assert(EncodeHistory(abandoned, bytes));
+    assert(DecodeHistory({bytes, sizeof(bytes)}).outcome.trial.phase == TrialPhase::Reverted);
+    const auto unknown = HistoryOutcome(kept, {});
+    assert(!unknown.beforeKnown && EncodeHistory(unknown, bytes));
+    assert(!DecodeHistory({bytes, sizeof(bytes)}).beforeKnown);
+    assert(!EncodeHistory(HistoryOutcome(booting, {}), bytes));
+}
+
 int main() {
     uint8_t seed[32]{};
     seed[0] = 7;
@@ -415,4 +465,5 @@ int main() {
     TornTrialJournal();
     JournalCommit();
     BootHandoff();
+    DurableHistory();
 }

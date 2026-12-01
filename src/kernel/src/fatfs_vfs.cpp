@@ -2,6 +2,7 @@
 #include "fatfs_vfs.h"
 #include "../../shared/update/feature_flag_boot.h"
 #include "../../shared/update/feature_flag_journal_io.h"
+#include "../../shared/update/feature_flag_history.h"
 #include "panic_journal.h"
 #if defined(BROOK_SSD_GUARD_CHECK)
 #include "guard_fat_profile.h"
@@ -132,7 +133,7 @@ struct FatMediaPublicFile {
 };
 static constexpr const char* FeatureRootNames[] = {
     "FEATL0.CFG", "FEATL1.CFG", "FEATR0.CFG",
-    "FEATR1.CFG", "FEATJ0.BIN", "FEATJ1.BIN"
+    "FEATR1.CFG", "FEATJ0.BIN", "FEATJ1.BIN", "FEATHIST.BIN"
 };
 struct FatFsMountData {
     FATFS fs;
@@ -1040,7 +1041,8 @@ struct FeatureFatJournal {
         path[7] = origin == features::Origin::LocalDesktop ? 'L' : 'R';
     }
 
-    int FindRecord(const features::GenerationRef& ref, features::Origin origin) const {
+    int FindRecord(const features::GenerationRef& ref, features::Origin origin, uint8_t* out = nullptr,
+                   BrookUpdateSize* bytes = nullptr) const {
         char path[] = "0:/FEATL0.CFG";
         RecordPath(path, origin);
         for (unsigned slot = 0; slot < BootFeatureCopies; ++slot) {
@@ -1049,7 +1051,8 @@ struct FeatureFatJournal {
             const auto opened = f_open(&file, path, FA_READ);
             if (opened == FR_NO_FILE) continue;
             if (opened != FR_OK) return -5;
-            auto remaining = f_size(&file);
+            const auto length = f_size(&file);
+            auto remaining = length;
             bool valid = remaining && remaining <= BootFeatureRecordMax;
             BrookSha256 hash{};
             BrookShaInit(&hash);
@@ -1060,12 +1063,16 @@ struct FeatureFatJournal {
                 valid = f_read(&file, chunk, request, &count) == FR_OK && count == request;
                 if (!valid) break;
                 BrookShaAdd(&hash, chunk, count);
+                if (out) memcpy(out + length - remaining, chunk, count);
                 remaining -= count;
             }
             if (f_close(&file) != FR_OK) return -5;
             uint8_t digest[32];
             BrookShaFinish(&hash, digest);
-            if (valid && BrookUpdateEqual(ref.digest, digest, sizeof(digest))) return static_cast<int>(slot);
+            if (valid && BrookUpdateEqual(ref.digest, digest, sizeof(digest))) {
+                if (bytes) *bytes = length;
+                return static_cast<int>(slot);
+            }
         }
         return -2;
     }
@@ -1086,6 +1093,93 @@ struct FeatureFatJournal {
             const auto closed = f_close(&file);
             return result == FR_OK ? closed : result;
         }) == FR_OK;
+    }
+
+    int HistoryRecord(const features::GenerationRef& ref, uint8_t* out, features::Record& record) const {
+        using namespace features;
+        if (!ref.generation) return 0;
+        const Origin lanes[] = {Origin::LocalDesktop, Origin::SignedRemote};
+        for (const auto origin : lanes) {
+            BrookUpdateSize size = 0;
+            const int slot = FindRecord(ref, origin, out, &size);
+            if (slot == -FVFS_EIO) return slot;
+            if (slot >= 0) {
+                record = {out, size};
+                break;
+            }
+        }
+        return 0;
+    }
+
+    int ArchiveOutcome(const features::Journal& journal, const features::Journal& previous) {
+        using namespace features;
+        if (!Terminal(journal)) return 0;
+        struct Workspace {
+            HistoryBytes bytes;
+            uint8_t before[kRecordMax], after[kRecordMax];
+        };
+        auto* storage = static_cast<Workspace*>(kmalloc(sizeof(Workspace)));
+        if (!storage) return -12;
+        char path[] = "0:/FEATHIST.BIN";
+        path[0] += drive;
+        FSIZE_t position = 0;
+        bool appended = false;
+        uint8_t expected[32]{};
+        const auto result = FatCallWithPath(path, [&] {
+            FIL file{};
+            const auto opened = f_open(&file, path, FA_READ | FA_WRITE | FA_OPEN_ALWAYS);
+            if (opened != FR_OK) return opened;
+            const auto publish = [&]() -> FRESULT {
+                // Fixed entries make it possible to recover a partial final
+                // write without scanning or truncating the verified prefix.
+                position = (f_size(&file) / kHistoryBytes) * kHistoryBytes;
+                if (position) {
+                    UINT count = 0;
+                    if (f_lseek(&file, position - kHistoryBytes) != FR_OK ||
+                        f_read(&file, storage->bytes, kHistoryBytes, &count) != FR_OK ||
+                        count != kHistoryBytes) return FR_DISK_ERR;
+                    const auto last = DecodeHistory({storage->bytes, kHistoryBytes});
+                    if (!last.outcome.revision) position -= kHistoryBytes;
+                    else if (last.outcome.revision > journal.revision) return FR_INVALID_OBJECT;
+                    else if (last.outcome.revision == journal.revision) {
+                        JournalBytes expectedJournal{};
+                        JournalBytes lastJournal{};
+                        return EncodeJournal(journal, expectedJournal) && EncodeJournal(last.outcome, lastJournal) &&
+                            BrookUpdateEqual(expectedJournal, lastJournal, kJournalBytes) ? FR_OK : FR_INVALID_OBJECT;
+                    }
+                }
+                auto entry = HistoryOutcome(journal, previous);
+                if (HistoryRecord(entry.before, storage->before, entry.beforeRecord) ||
+                    HistoryRecord(journal.trial.proposal, storage->after, entry.proposedRecord) ||
+                    !EncodeHistory(entry, storage->bytes)) return FR_DISK_ERR;
+                BrookUpdateHash(storage->bytes, kHistoryBytes, expected);
+                UINT count = 0;
+                if (f_lseek(&file, position) != FR_OK ||
+                    f_write(&file, storage->bytes, kHistoryBytes, &count) != FR_OK ||
+                    count != kHistoryBytes || f_truncate(&file) != FR_OK) return FR_DISK_ERR;
+                appended = true;
+                return FR_OK;
+            }();
+            const auto closed = f_close(&file);
+            return publish == FR_OK ? closed : publish;
+        });
+        bool verified = result == FR_OK && Flush(this);
+        if (verified && appended) {
+            FIL file{};
+            if (f_open(&file, path, FA_READ) == FR_OK) {
+                UINT count = 0;
+                verified = f_lseek(&file, position) == FR_OK &&
+                    f_read(&file, storage->bytes, kHistoryBytes, &count) == FR_OK && count == kHistoryBytes;
+                if (f_close(&file) != FR_OK) verified = false;
+                if (verified) {
+                    uint8_t found[32];
+                    BrookUpdateHash(storage->bytes, kHistoryBytes, found);
+                    verified = BrookUpdateEqual(expected, found, sizeof(found));
+                }
+            } else verified = false;
+        }
+        kfree(storage);
+        return verified ? 0 : -FVFS_EIO;
     }
 
     int StageVerified(const features::Config& proposal, features::Journal* published, const uint64_t* expectedRevision) {
@@ -1115,6 +1209,9 @@ struct FeatureFatJournal {
                 if (otherSlot < 0) return otherSlot == -FVFS_EIO ? otherSlot : -116;
             }
         }
+        const auto first = DecodeJournal({bytes[0], lengths[0]});
+        const auto previous = first.revision == journal.revision ? DecodeJournal({bytes[1], lengths[1]}) : first;
+        if (const int history = ArchiveOutcome(journal, previous)) return history;
         if (!WriteRecord(target, proposal) || !Flush(this) ||
             FindRecord(proposed, proposal.origin) != static_cast<int>(target)) return -FVFS_EIO;
         const JournalIo io{this, Read, Write, Flush};
