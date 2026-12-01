@@ -14,6 +14,18 @@ static SpinLock g_writeLock;
 static WriteAdmission g_writes;
 static BlockWriteLeases g_blockLeases;
 static uintptr_t WriteCaller() {return ProcessCurrent?reinterpret_cast<uintptr_t>(ProcessCurrent()):0;}
+// Temporary, thread-bound reservation for a private boot ESP operation. The
+// driver window must be closed before relinquishing this reservation.
+static BlockWriteLease g_privateBootWrite;
+
+static bool PrivateBootWriteAllows(uintptr_t parent, uintptr_t caller, uint64_t start, uint64_t length) {
+    const auto& reservation = g_privateBootWrite;
+    if (!reservation.parent || parent != reservation.parent || !length) return true;
+    if (start > ~uint64_t{0} - length) return false;
+    if (start >= reservation.start + reservation.length || start + length <= reservation.start) return true;
+    return caller && caller == reservation.owner && start >= reservation.start && start + length <= reservation.start + reservation.length;
+}
+
 DeviceWriteResult DeviceWriteWithAdmission(Device* dev, uint64_t offset, const void* data, uint64_t len)
 {
     using Admission = DeviceWriteAdmission;
@@ -21,7 +33,9 @@ DeviceWriteResult DeviceWriteWithAdmission(Device* dev, uint64_t offset, const v
         return {-19, Admission::NoDevice};
     const auto caller = WriteCaller();
     SpinLockAcquire(&g_writeLock);
-    const bool rangeAllowed = g_blockLeases.AllowOrdinary(reinterpret_cast<uintptr_t>(dev), offset, len);
+    const auto identity = reinterpret_cast<uintptr_t>(dev);
+    const bool rangeAllowed = g_blockLeases.AllowOrdinary(identity, offset, len) &&
+        PrivateBootWriteAllows(identity, caller, offset, len);
     const bool admitted = rangeAllowed && g_writes.Enter(caller);
     SpinLockRelease(&g_writeLock);
     if (!admitted)
@@ -67,7 +81,7 @@ int DeviceUsbUnmapLeased(Device* parent,Device* owner,UsbUnmapBatch& batch) {
 }
 bool DeviceCloseWrites() {
     const auto caller=WriteCaller();SpinLockAcquire(&g_writeLock);
-    const bool result=g_writes.Close(caller);SpinLockRelease(&g_writeLock);return result;
+    const bool result=!g_privateBootWrite.owner && g_writes.Close(caller);SpinLockRelease(&g_writeLock);return result;
 }
 bool DeviceReopenWrites() {
     const auto caller=WriteCaller();SpinLockAcquire(&g_writeLock);
@@ -87,6 +101,36 @@ static uint32_t g_deviceCount = 0;
 static uint32_t g_deviceCanaryPost = DEVICE_CANARY;
 static SpinLock g_deviceLock;
 
+bool DeviceReservePrivateBootWrite(Device* parent, DeviceWriteWindow range) {
+    const auto identity = reinterpret_cast<uintptr_t>(parent);
+    const auto caller = WriteCaller();
+    if (!identity || !caller || !range.length || range.start > ~uint64_t{0} - range.length) return false;
+    SpinLockAcquire(&g_deviceLock);
+    bool registered = false;
+    for (uint32_t i = 0; i < g_deviceCount && !registered; ++i) registered = g_devices[i] == parent;
+    SpinLockAcquire(&g_writeLock);
+    const bool admitted = registered && parent->type == DeviceType::Block && !g_privateBootWrite.parent && !g_writes.Closed() && !g_writes.Active() &&
+        g_blockLeases.AllowOrdinary(identity, range.start, range.length);
+    if (admitted) g_privateBootWrite = {identity, caller, range.start, range.length};
+    SpinLockRelease(&g_writeLock);
+    SpinLockRelease(&g_deviceLock);
+    return admitted;
+}
+
+bool DeviceReleasePrivateBootWrite(Device* parent, bool driverWindowClosed) {
+    const auto identity = reinterpret_cast<uintptr_t>(parent);
+    const auto caller = WriteCaller();
+    SpinLockAcquire(&g_writeLock);
+    const bool owned = identity && caller && g_privateBootWrite.parent == identity && g_privateBootWrite.owner == caller;
+    if (owned) {
+        if (driverWindowClosed) g_privateBootWrite = {};
+        else g_privateBootWrite.owner = 0; // seal until reboot
+    }
+    SpinLockRelease(&g_writeLock);
+    return owned;
+}
+
+
 // Boot-only: caller must have ensured no filesystem or cache can hold pending
 // writes to these devices. Leases remain in force until reboot.
 bool DeviceInstallBootWriteLeases(const BlockWriteLease* leases,uint32_t count) {
@@ -103,7 +147,7 @@ bool DeviceInstallBootWriteLeases(const BlockWriteLease* leases,uint32_t count) 
         registered=parent && owner;
     }
     SpinLockAcquire(&g_writeLock);
-    const bool result=registered && !g_writes.Closed() && !g_writes.Active() && g_blockLeases.Install(leases,count,true);
+    const bool result=registered && !g_privateBootWrite.parent && !g_writes.Closed() && !g_writes.Active() && g_blockLeases.Install(leases,count,true);
     SpinLockRelease(&g_writeLock);
     SpinLockRelease(&g_deviceLock);
     return result;
@@ -232,7 +276,8 @@ bool DeviceUnregister(Device* dev)
     SpinLockAcquire(&g_deviceLock);
 
     SpinLockAcquire(&g_writeLock);
-    const bool leased=g_blockLeases.References(reinterpret_cast<uintptr_t>(dev));
+    const auto identity = reinterpret_cast<uintptr_t>(dev);
+    const bool leased = g_privateBootWrite.parent == identity || g_blockLeases.References(identity);
     SpinLockRelease(&g_writeLock);
     if(leased) { SpinLockRelease(&g_deviceLock);return false; }
 
