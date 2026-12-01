@@ -288,6 +288,7 @@ static struct window *track(struct xwm *wm,xcb_window_t id) {
         }
     }
     uint32_t mask=XCB_EVENT_MASK_PROPERTY_CHANGE|XCB_EVENT_MASK_STRUCTURE_NOTIFY;
+    if (wm->trace) mask|=XCB_EVENT_MASK_FOCUS_CHANGE;
     xcb_change_window_attributes(wm->xcb,id,XCB_CW_EVENT_MASK,&mask);
     return w;
 }
@@ -443,7 +444,7 @@ static int command(struct xwm *wm,const struct bxwm_message *message) {
     }
     return xcb_flush(wm->xcb)>0;
 }
-/* Input tracing: XI2 raw button/key presses reach the root whatever window
+/* Input tracing: XI2 raw button/key edges reach the root whatever window
  * X delivers them to. For each, log X's pointer position, the top-level
  * under it (X's own pick) and the X input focus. */
 static void trace_select(struct xwm *wm) {
@@ -451,7 +452,8 @@ static void trace_select(struct xwm *wm) {
     if (!xi || !xi->present) { fprintf(stderr,"[brook-xwm] trace: no XInput\n");return; }
     free(xcb_input_xi_query_version_reply(wm->xcb,xcb_input_xi_query_version(wm->xcb,2,2),NULL));
     struct { xcb_input_event_mask_t head;uint32_t mask; } mask={{XCB_INPUT_DEVICE_ALL_MASTER,1},
-        XCB_INPUT_XI_EVENT_MASK_RAW_KEY_PRESS|XCB_INPUT_XI_EVENT_MASK_RAW_BUTTON_PRESS};
+        XCB_INPUT_XI_EVENT_MASK_RAW_KEY_PRESS|XCB_INPUT_XI_EVENT_MASK_RAW_KEY_RELEASE|
+        XCB_INPUT_XI_EVENT_MASK_RAW_BUTTON_PRESS|XCB_INPUT_XI_EVENT_MASK_RAW_BUTTON_RELEASE};
     xcb_input_xi_select_events(wm->xcb,wm->root,1,&mask.head);
     wm->xi_opcode=xi->major_opcode;
     xcb_get_geometry_reply_t *root=xcb_get_geometry_reply(wm->xcb,xcb_get_geometry(wm->xcb,wm->root),NULL);
@@ -460,14 +462,22 @@ static void trace_select(struct xwm *wm) {
 }
 static void trace_event(struct xwm *wm,xcb_generic_event_t *generic) {
     const xcb_ge_generic_event_t *ge=(const void *)generic;
-    if (ge->extension!=wm->xi_opcode ||
-        (ge->event_type!=XCB_INPUT_RAW_BUTTON_PRESS && ge->event_type!=XCB_INPUT_RAW_KEY_PRESS)) return;
+    if (ge->extension!=wm->xi_opcode) return;
+    const char *kind;
+    const char *edge;
+    switch (ge->event_type) {
+    case XCB_INPUT_RAW_BUTTON_PRESS: kind="button";edge="down";break;
+    case XCB_INPUT_RAW_BUTTON_RELEASE: kind="button";edge="up";break;
+    case XCB_INPUT_RAW_KEY_PRESS: kind="key";edge="down";break;
+    case XCB_INPUT_RAW_KEY_RELEASE: kind="key";edge="up";break;
+    default:return;
+    }
     const xcb_input_raw_button_press_event_t *raw=(const void *)generic;
     xcb_query_pointer_reply_t *pointer=xcb_query_pointer_reply(wm->xcb,xcb_query_pointer(wm->xcb,wm->root),NULL);
     xcb_get_input_focus_reply_t *focus=xcb_get_input_focus_reply(wm->xcb,xcb_get_input_focus(wm->xcb),NULL);
     struct window *under=pointer?find(wm,pointer->child):NULL;
-    fprintf(stderr,"[brook-xwm] trace %s %u root=%d,%d under=0x%x \"%.32s\" focus=0x%x\n",
-        ge->event_type==XCB_INPUT_RAW_BUTTON_PRESS?"button":"key",raw->detail,
+    fprintf(stderr,"[brook-xwm] trace %s %s %u time=%u device=%u source=%u root=%d,%d under=0x%x \"%.32s\" focus=0x%x\n",
+        kind,edge,raw->detail,raw->time,raw->deviceid,raw->sourceid,
         pointer?pointer->root_x:-1,pointer?pointer->root_y:-1,pointer?pointer->child:0,
         under?under->state.title:"",focus?focus->focus:0);
     free(pointer);free(focus);
@@ -477,6 +487,15 @@ static int event(struct xwm *wm,xcb_generic_event_t *generic) {
     if (type==XCB_GE_GENERIC) { if (wm->trace) trace_event(wm,generic);return 1; }
     struct window *w=NULL;
     switch (type) {
+    case XCB_FOCUS_IN:
+    case XCB_FOCUS_OUT: {
+        if (wm->trace) {
+            const xcb_focus_in_event_t *e=(const void *)generic;
+            fprintf(stderr,"[brook-xwm] trace Focus%s window=0x%x mode=%u detail=%u\n",
+                type==XCB_FOCUS_IN?"In":"Out",e->event,e->mode,e->detail);
+        }
+        return 1;
+    }
     case XCB_CREATE_NOTIFY: {
         xcb_create_notify_event_t *e=(void *)generic;
         if (e->parent==wm->root) w=track(wm,e->window);
@@ -555,8 +574,10 @@ static int event(struct xwm *wm,xcb_generic_event_t *generic) {
             if (focus.identity && w && w->state.identity==focus.identity && (w->state.flags&BXWM_MAPPED)) {
                 if (w->state.flags&BXWM_INPUT)
                     xcb_set_input_focus(wm->xcb,XCB_INPUT_FOCUS_PARENT,focus.window,e->time);
-                if (has_protocol(wm,focus.window,wm->take_focus)) protocol_message(wm,focus.window,wm->take_focus,e->time);
-                if (wm->trace) fprintf(stderr,"[brook-xwm] trace focus 0x%x input=%d\n",focus.window,(w->state.flags&BXWM_INPUT)!=0);
+                const int take_focus=has_protocol(wm,focus.window,wm->take_focus);
+                if (take_focus) protocol_message(wm,focus.window,wm->take_focus,e->time);
+                if (wm->trace) fprintf(stderr,"[brook-xwm] trace focus 0x%x input=%d take_focus=%d time=%u\n",
+                    focus.window,(w->state.flags&BXWM_INPUT)!=0,take_focus,e->time);
                 xcb_change_property(wm->xcb,XCB_PROP_MODE_REPLACE,wm->root,wm->active,XCB_ATOM_WINDOW,32,1,&focus.window);
                 xcb_flush(wm->xcb);
             }
@@ -579,6 +600,11 @@ static int event(struct xwm *wm,xcb_generic_event_t *generic) {
     case XCB_CLIENT_MESSAGE: {
         xcb_client_message_event_t *e=(void *)generic;
         if (e->format!=32) return 1;
+        if (e->type==wm->active) {
+            if (wm->trace)
+                fprintf(stderr,"[brook-xwm] trace _NET_ACTIVE_WINDOW request window=0x%x source=%u time=%u current=0x%x handled=0\n",
+                    e->window,e->data.data32[0],e->data.data32[1],e->data.data32[2]);
+        }
 #ifndef BROOK_XWM_TEST_SYNTHETIC_SERIAL
         // Xwayland delivers association events directly. XSendEvent sets the
         // high bit; ordinary X clients must not impersonate that association.

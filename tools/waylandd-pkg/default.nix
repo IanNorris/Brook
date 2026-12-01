@@ -67,8 +67,8 @@ in stdenv.mkDerivation {
     $CC -O2 -UNDEBUG -Wall -Wextra xwm-wire-test.c -o xwm-wire-test
     ./xwm-wire-test
     $CC -O2 -UNDEBUG -Wall -Wextra -I${libxcb.dev}/include xwm-helper-test.c \
-        -L${libxcb}/lib -lxcb -lxcb-xfixes -o xwm-helper-test
-    BROOK_XWM_EXPECT_SYNTHETIC_REJECTION=1 python3 xwm-helper-check.py --xvfb ${xorgserver}/bin/Xvfb \
+        -L${libxcb}/lib -lxcb -lxcb-xfixes -lxcb-xtest -o xwm-helper-test
+    BROOK_XWM_TRACE=1 BROOK_XWM_EXPECT_SYNTHETIC_REJECTION=1 python3 xwm-helper-check.py --xvfb ${xorgserver}/bin/Xvfb \
         --helper "$PWD/brook-xwm" --fixture "$PWD/xwm-helper-test"
     # Xvfb cannot generate Xwayland's direct serial event. The fixture-only
     # helper accepts SendEvent to exercise the remaining association lifecycle.
