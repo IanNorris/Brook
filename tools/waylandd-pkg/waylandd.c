@@ -3088,6 +3088,8 @@ static void dispatch_surface_event(struct brook_surface *s,
     }
     case EVT_MOUSE_BTN_DOWN:
     case EVT_MOUSE_BTN_UP: {
+        /* Brook indexes left/right/middle/side/extra in evdev order. */
+        if (e->scan > 4) break;
         if (!sc || !sc->pointer) {
             fprintf(stderr, "[waylandd] btn wm=%u DROPPED (no seat/pointer)\n",
                     s->wm_id);
@@ -3101,10 +3103,9 @@ static void dispatch_surface_event(struct brook_surface *s,
             pointer_enter_if_needed(sc, target, lx, ly);
             if (!pointer_surface_locked(s)) pointer_sync_position(sc, now, lx, ly);
         }
-        /* scan: 0=left, 1=right, 2=middle  →  BTN_LEFT 0x110, etc. */
-        uint32_t btn = 0x110 + (e->scan & 0x3);
-        if (e->type == EVT_MOUSE_BTN_DOWN) sc->buttons |= 1u << (e->scan & 0x3);
-        else sc->buttons &= ~(1u << (e->scan & 0x3));
+        uint32_t btn = 0x110 + e->scan;
+        if (e->type == EVT_MOUSE_BTN_DOWN) sc->buttons |= 1u << e->scan;
+        else sc->buttons &= ~(1u << e->scan);
         uint32_t st  = (e->type == EVT_MOUSE_BTN_DOWN)
                          ? WL_POINTER_BUTTON_STATE_PRESSED
                          : WL_POINTER_BUTTON_STATE_RELEASED;

@@ -2169,14 +2169,14 @@ static InputDevice g_usbMouseDev;
 static InputDeviceOps g_usbMouseOps = { "usb_mouse", nullptr };
 
 static uint8_t g_usbButtons;
-static uint8_t g_usbButtonHolders[3];
+static uint8_t g_usbButtonHolders[MOUSE_BTN_COUNT];
 
 static UsbPointerIgnore XhciApplyMouseReport(uint8_t buttons, int16_t dx, int16_t dy, int16_t wheel, int16_t pan,
                                             XhciHidFn& fn)
 {
     const uint8_t previous = g_usbButtons;
     const bool changed = buttons != fn.buttons;
-    for (unsigned bit = 0; bit < 3; ++bit) {
+    for (unsigned bit = 0; bit < MOUSE_BTN_COUNT; ++bit) {
         const uint8_t mask = 1u << bit;
         if (!((buttons ^ fn.buttons) & mask)) continue;
         if (buttons & mask) ++g_usbButtonHolders[bit];
@@ -2207,7 +2207,7 @@ static UsbPointerIgnore XhciApplyMouseReport(uint8_t buttons, int16_t dx, int16_
         ev.deltaY = int32_t(wheel) * 120;
         dropped |= !InputDevicePush(&g_usbMouseDev, ev);
     }
-    for (unsigned bit = 0; bit < 3; ++bit) {
+    for (unsigned bit = 0; bit < MOUSE_BTN_COUNT; ++bit) {
         const uint8_t mask = 1u << bit;
         if (!((previous ^ g_usbButtons) & mask)) continue;
         InputEvent ev{};
@@ -4150,8 +4150,7 @@ static void XhciProbeFido(XhciController& ctrl, XhciDevice& dev, const char* pat
     }
 }
 
-// First non-boot HID interface whose report descriptor has Consumer Control
-// volume or media usages. Its interrupt IN endpoint feeds the keyboard device.
+// Inspect all HID interfaces for report-mode pointers and consumer controls.
 static void XhciProbeInputHid(XhciController& ctrl, XhciDevice& dev, const char* path)
 {
     UsbConsumerInterface iface{};
@@ -4191,7 +4190,8 @@ static void XhciProbeInputHid(XhciController& ctrl, XhciDevice& dev, const char*
         const bool keyboard = dev.isKeyboard && iface.number == dev.kbd.iface && iface.in == dev.kbd.ep;
         const bool pointer = dev.isMouse && iface.number == dev.mouse.iface && iface.in == dev.mouse.ep;
         const bool boot = iface.subclass == 1 && (iface.protocol == 1 || iface.protocol == 2);
-        if (fido || !parsed || (keyboard || pointer ? !layout.ParsedReportProtocol() : !layout.HasControl()))
+        if (fido || !parsed ||
+            (keyboard || pointer ? !layout.ParsedReportProtocol() : !(layout.HasControl() || layout.pointer)))
             continue;
         if ((!keyboard && dev.isKeyboard && dev.kbd.ep == iface.in) ||
             (!pointer && dev.isMouse && dev.mouse.ep == iface.in) ||

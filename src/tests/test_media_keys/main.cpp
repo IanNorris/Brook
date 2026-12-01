@@ -185,10 +185,10 @@ static void mixedReceiver()
     CHECK(UsbConsumerParse(LogitechReceiver, sizeof(LogitechReceiver), l));
     CHECK(l.pointer && l.HasControl() && l.ParsedReportProtocol() && l.reportCount == 4);
     UsbHidDecoded d{};
-    const uint8_t pointer[] = {2, 3, 0x80, 0xD4, 0xEF, 0x12, 0xFE, 3};
+    const uint8_t pointer[] = {2, 0x1b, 0x80, 0xD4, 0xEF, 0x12, 0xFE, 3};
     CHECK(UsbHidDecode(l, pointer, sizeof(pointer), d));
     CHECK(d.pointer && !d.owned && d.dx == -44 && d.dy == 302 && d.wheel == -2 && d.pan == 3);
-    CHECK(d.buttons == 3 && d.buttonMask == 7);
+    CHECK(d.buttons == 0x1b && d.buttonMask == 0x1f);
     CHECK(!UsbHidDecode(l, pointer, sizeof(pointer) - 1, d));
     const uint8_t volume[] = {3, 0xE9, 0, 0xEA, 0};
     CHECK(UsbHidDecode(l, volume, sizeof(volume), d));
@@ -197,6 +197,32 @@ static void mixedReceiver()
     CHECK(UsbHidDecode(l, sleep, sizeof(sleep), d) && d.pressed == UsbConsumerKeyBit(142));
     CHECK(UsbHidDecode(l, systemRelease, sizeof(systemRelease), d) && !d.pressed);
     CHECK(!UsbHidDecode(l, vendor, sizeof(vendor), d));
+}
+
+static void navigationMouse()
+{
+    // One application collection, no report IDs. The boot-format axes are
+    // followed by Consumer AC Pan, which needs the report protocol.
+    const uint8_t descriptor[] = {
+        0x05, 0x01, 0x09, 0x02, 0xa1, 0x01,
+        0x05, 0x09, 0x19, 0x01, 0x29, 0x05, 0x15, 0x00, 0x25, 0x01,
+        0x75, 0x01, 0x95, 0x05, 0x81, 0x02, 0x75, 0x03, 0x95, 0x01, 0x81, 0x03,
+        0x05, 0x01, 0x09, 0x30, 0x09, 0x31, 0x15, 0x81, 0x25, 0x7f,
+        0x75, 0x08, 0x95, 0x02, 0x81, 0x06,
+        0x05, 0x0c, 0x0a, 0x38, 0x02, 0x95, 0x01, 0x81, 0x06, 0xc0,
+    };
+    UsbConsumerLayout layout{};
+    CHECK(UsbConsumerParse(descriptor, sizeof(descriptor), layout));
+    CHECK(layout.pointer && layout.collections == 1 && !layout.reportIds && !layout.HasControl());
+    CHECK(layout.ParsedReportProtocol());
+    UsbHidDecoded decoded{};
+    const uint8_t press[] = {MOUSE_BTN_SIDE | MOUSE_BTN_EXTRA, 3, 0, 0xfe};
+    CHECK(UsbHidDecode(layout, press, sizeof(press), decoded));
+    CHECK(decoded.buttons == (MOUSE_BTN_SIDE | MOUSE_BTN_EXTRA) && decoded.buttonMask == 0x1f);
+    CHECK(decoded.dx == 3 && decoded.dy == 0 && decoded.pan == -2);
+    const uint8_t release[] = {0, 0, 0, 1};
+    CHECK(UsbHidDecode(layout, release, sizeof(release), decoded));
+    CHECK(decoded.buttons == 0 && decoded.buttonMask == 0x1f && decoded.pan == 1);
 }
 
 static void shortcuts()
@@ -231,7 +257,7 @@ static void shortcuts()
 int main()
 {
     linuxCodes(); ps2(); hidUsages(); bootKeyboardVolume(); consumerArray(); consumerBitmap(); rejects();
-    findInterface(); mixedReceiver(); shortcuts();
+    findInterface(); mixedReceiver(); navigationMouse(); shortcuts();
     std::puts("test_media_keys OK");
     return 0;
 }

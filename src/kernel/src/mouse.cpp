@@ -225,7 +225,7 @@ static void EmitPointer(int32_t dx, int32_t dyDown, int8_t wheelY, int8_t wheelX
         InputDevicePush(&g_mouseInputDev, ev);
     }
     uint8_t changed = g_buttons ^ g_prevButtons;
-    for (uint8_t bit = 0; bit < 5; bit++)
+    for (uint8_t bit = 0; bit < MOUSE_BTN_COUNT; bit++)
     {
         if (changed & (1 << bit))
         {
@@ -459,17 +459,19 @@ extern "C" void MouseIrqHandlerInner(void)
         }
         else if (g_mouseId == 4)
         {
-            // IntelliMouse Explorer: low nibble is signed 4-bit Z (vertical),
-            // bits 6/7 carry buttons 4/5.  Some firmwares repurpose bits 4/5
-            // for horizontal scroll; handle it when present.
-            int8_t zlo = static_cast<int8_t>(z & 0x0F);
-            if (zlo & 0x08) zlo |= static_cast<int8_t>(0xF0); // sign-extend
-            // Flip: PS/2 convention is +ve = down, we want up positive.
-            wheelY = static_cast<int8_t>(-zlo);
-            extraButtons = (z >> 6) & 0x03;
-            // Horizontal scroll: some mice set bit 5 for right, bit 4 for left.
-            if (z & 0x20) wheelX = 1;
-            if (z & 0x10) wheelX = -1;
+            const uint8_t axis = z & 0xc0;
+            if (axis == 0x40 || axis == 0x80) {
+                // Explorer 4.0 scroll-only packets have a signed six-bit
+                // delta and do not carry the two extra button states.
+                const int8_t ticks = (z & 0x3f) - (z & 0x20 ? 64 : 0);
+                if (axis == 0x40) wheelX = -ticks;
+                else wheelY = -ticks;
+                extraButtons = (g_buttons >> 3) & 0x03;
+            } else {
+                const int8_t ticks = (z & 0x0f) - (z & 0x08 ? 16 : 0);
+                wheelY = -ticks;
+                extraButtons = (z >> 4) & 0x03;
+            }
         }
     }
 
@@ -521,7 +523,7 @@ extern "C" void MouseIrqHandlerInner(void)
                          changed, g_packetLen, g_mouseId);
         }
     }
-    for (uint8_t bit = 0; bit < 5; bit++)
+    for (uint8_t bit = 0; bit < MOUSE_BTN_COUNT; bit++)
     {
         if (changed & (1 << bit))
         {
