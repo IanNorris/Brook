@@ -354,4 +354,21 @@ static inline void PipeBufferDestroy(PipeBuffer* pipe)
 
 void PipeReleaseEnd(PipeBuffer* pipe,bool writer);
 
+namespace pipe_poll_bits {
+constexpr uint32_t In = 0x001, Out = 0x004, Err = 0x008, Hup = 0x010;
+}
+
+// Anonymous pipe endpoints report peer closure regardless of requested events.
+// The last writer can disappear while unread bytes still remain.
+inline uint32_t PipeEndpointReady(const PipeBuffer& pipe, bool writer, uint32_t events)
+{
+    using namespace pipe_poll_bits;
+    if (writer) {
+        const bool noReaders = __atomic_load_n(&pipe.readers, __ATOMIC_ACQUIRE) == 0;
+        return (noReaders ? Err : 0u) | ((events & Out) && pipe.space() > 0 ? Out : 0u);
+    }
+    const bool noWriters = __atomic_load_n(&pipe.writers, __ATOMIC_ACQUIRE) == 0;
+    return (noWriters ? Hup : 0u) | ((events & In) && pipe.count() > 0 ? In : 0u);
+}
+
 } // namespace brook

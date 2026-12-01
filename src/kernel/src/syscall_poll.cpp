@@ -34,6 +34,15 @@ static constexpr short POLLERR = 0x0008;
 static constexpr short POLLHUP = 0x0010;
 static constexpr short POLLNVAL = 0x0020;
 
+static short SelectPollAllowed(short events)
+{
+    short allowed = POLLNVAL;
+    if (events & POLLIN) allowed |= POLLIN | POLLHUP | POLLERR;
+    if (events & POLLOUT) allowed |= POLLOUT | POLLERR;
+    if (events & POLLPRI) allowed |= POLLPRI;
+    return allowed;
+}
+
 // LAPIC ticks schedule wakeups, but can drift relative to CLOCK_MONOTONIC.
 // As with nanosleep, only the monotonic deadline can expire a user timeout.
 uint64_t WaitDeadlineNs(uint64_t timeoutMs)
@@ -119,23 +128,8 @@ retry_poll:
         if (fde->type == FdType::Pipe && fde->handle)
         {
             auto* pb = static_cast<PipeBuffer*>(fde->handle);
-            bool isWrite = (fde->flags & 1);
-            if (!isWrite && (fds[i].events & POLLIN))
-            {
-                if (pb->count() > 0 || pb->writers == 0)
-                {
-                    fds[i].revents |= (pb->count() > 0) ? POLLIN : POLLHUP;
-                    ready++;
-                }
-            }
-            if (isWrite && (fds[i].events & POLLOUT))
-            {
-                if (pb->space() > 0 || pb->readers == 0)
-                {
-                    fds[i].revents |= (pb->readers > 0) ? POLLOUT : POLLERR;
-                    ready++;
-                }
-            }
+            fds[i].revents = static_cast<short>(PipeEndpointReady(*pb, fde->flags & 1, fds[i].events));
+            if (fds[i].revents) ++ready;
             continue;
         }
 
@@ -293,11 +287,7 @@ retry_poll:
     if (selectMode) {
         ready = 0;
         for (uint64_t i = 0; i < nfds; ++i) {
-            short allowed = POLLNVAL;
-            if (fds[i].events & POLLIN) allowed |= POLLIN | POLLHUP | POLLERR;
-            if (fds[i].events & POLLOUT) allowed |= POLLOUT | POLLERR;
-            if (fds[i].events & POLLPRI) allowed |= POLLPRI;
-            fds[i].revents &= allowed;
+            fds[i].revents &= SelectPollAllowed(fds[i].events);
             if (fds[i].revents) ++ready;
         }
     }
@@ -332,16 +322,14 @@ retry_poll:
             if(FdNamedFifo(fde)) {
                 if(!pipeWaiters.add(FdPipe(fde),self,fds[i].events|POLLHUP|POLLERR))return -ENOMEM;
             }
-            if (fde->type == FdType::Pipe && fde->handle && (fds[i].events & POLLIN))
+            if (fde->type == FdType::Pipe && fde->handle)
             {
                 auto* pb = static_cast<PipeBuffer*>(fde->handle);
-                if (!(fde->flags & 1)) // read end
-                    if (!pipeWaiters.add(pb, self, POLLIN)) return -ENOMEM;
-            }
-            // Write end: a reader draining (or closing) notifies POLLOUT.
-            if (fde->type == FdType::Pipe && fde->handle && (fds[i].events & POLLOUT) && fde->flags == 1)
-            {
-                if (!pipeWaiters.add(static_cast<PipeBuffer*>(fde->handle), self, POLLOUT)) return -ENOMEM;
+                const bool writer = fde->flags & 1;
+                uint32_t mask = writer ? (fds[i].events & POLLOUT) | POLLERR
+                                       : (fds[i].events & POLLIN) | POLLHUP;
+                if (selectMode) mask &= SelectPollAllowed(fds[i].events);
+                if (mask && !pipeWaiters.add(pb, self, mask)) return -ENOMEM;
             }
             if (fde->type == FdType::DevTty && fde->handle && (fds[i].events & POLLIN))
             {
@@ -418,16 +406,12 @@ retry_poll:
             if(fde->type==FdType::NetlinkSocket && NetlinkReady(static_cast<NetlinkSocket*>(fde->handle),fds[i].events)){++ready;break;}
             if(fde->type==FdType::Inotify && fde->handle && InotifyReady(static_cast<InotifyHandle*>(fde->handle),fds[i].events)){++ready;break;}
             if(FdNamedFifo(fde) && NamedFifoReady(fde,fds[i].events)) {ready++;break;}
-            if (fde->type == FdType::Pipe && fde->handle && (fds[i].events & POLLIN))
+            if (fde->type == FdType::Pipe && fde->handle)
             {
                 auto* pb = static_cast<PipeBuffer*>(fde->handle);
-                if (!(fde->flags & 1) && (pb->count() > 0 || pb->writers == 0))
-                { ready++; break; }
-            }
-            if (fde->type == FdType::Pipe && fde->handle && (fds[i].events & POLLOUT) && fde->flags == 1)
-            {
-                auto* pb = static_cast<PipeBuffer*>(fde->handle);
-                if (pb->space() > 0 || __atomic_load_n(&pb->readers, __ATOMIC_ACQUIRE) == 0)
+                uint32_t events = PipeEndpointReady(*pb, fde->flags & 1, fds[i].events);
+                if (selectMode) events &= SelectPollAllowed(fds[i].events);
+                if (events)
                 { ready++; break; }
             }
             if (fde->type == FdType::SyncFile && fde->handle && (fds[i].events & POLLIN) &&

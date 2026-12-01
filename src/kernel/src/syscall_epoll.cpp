@@ -137,6 +137,8 @@ static uint32_t EpollLeafReady(FdEntry* fde, uint32_t events)
     if(fde->type==FdType::NetlinkSocket)return NetlinkReady(static_cast<NetlinkSocket*>(fde->handle),events);
     if(fde->type==FdType::Inotify)return fde->handle?InotifyReady(static_cast<InotifyHandle*>(fde->handle),events):0;
     if(FdNamedFifo(fde))return NamedFifoReady(fde,events);
+    if (fde->type == FdType::Pipe && fde->handle)
+        return PipeEndpointReady(*static_cast<PipeBuffer*>(fde->handle), fde->flags & 1, events);
     if (fde->type == FdType::DevHidraw) return HidrawReady(static_cast<HidrawFile*>(fde->handle), events);
     if(fde->type==FdType::SyncFile && fde->handle)return SyncFileReady(*static_cast<SyncFileData*>(fde->handle),events);
     if(fde->type==FdType::SignalFd && fde->handle)
@@ -166,10 +168,7 @@ static uint32_t EpollLeafReady(FdEntry* fde, uint32_t events)
 
     if (events & EPOLLIN) {
         bool readable = false;
-        if (fde->type == FdType::Pipe && fde->handle) {
-            auto* pb = static_cast<PipeBuffer*>(fde->handle);
-            readable = (pb->count() > 0 || pb->writers == 0);
-        } else if (fde->type == FdType::Socket && fde->handle) {
+        if (fde->type == FdType::Socket && fde->handle) {
             int si = static_cast<int>(reinterpret_cast<uintptr_t>(fde->handle)) - 1;
             readable = brook::SockPollReady(si, true, false);
         } else if (fde->type == FdType::TimerFd && fde->handle) {
@@ -186,13 +185,7 @@ static uint32_t EpollLeafReady(FdEntry* fde, uint32_t events)
 
     if (events & EPOLLOUT) {
         bool writable = false;
-        if (fde->type == FdType::Pipe && fde->handle) {
-            // writable if write end and there's space
-            if (fde->flags & 1) { // write end
-                auto* pb = static_cast<PipeBuffer*>(fde->handle);
-                writable = (pb->space() > 0);
-            }
-        } else if (fde->type == FdType::Socket && fde->handle) {
+        if (fde->type == FdType::Socket && fde->handle) {
             int si = static_cast<int>(reinterpret_cast<uintptr_t>(fde->handle)) - 1;
             writable = brook::SockPollReady(si, false, true);
         } else if (fde->type == FdType::Vnode || fde->type == FdType::DebugConsole) {
