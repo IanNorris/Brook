@@ -255,6 +255,9 @@ bool SchedulerSnapshotProcView(const PidNamespace* view, uint32_t tid, uint32_t 
 // Take a snapshot of all processes.  Fills `out` with up to `maxCount` entries.
 // Returns the number of entries written.
 uint32_t SchedulerSnapshotProcesses(ProcessSnapshot* out, uint32_t maxCount);
+// The visitor runs under the process-list lock. It must not block or
+// attempt process-list operations. Returns the number of visits accepted.
+uint32_t SchedulerVisitProcesses(bool (*visit)(Process*, void*), void* context);
 
 // Compact diagnostic snapshot: one registry lock, no pointers, AS locks or
 // per-task group scans. Task state/CPU counters may change concurrently.

@@ -12,6 +12,7 @@
 #include "cpu.h"
 #include "exec_limits.h"
 #include "exec_image.h"
+#include "kprintf.h"
 #include "memory/virtual_memory.h"
 #include "user_copy.h"
 #include "syscall_internal.h"
@@ -381,6 +382,12 @@ resolve_path:
         memcpy(kPath, interpPath, interpLen + 1);
 
         goto resolve_path;
+    }
+
+    if (ElfIsIa32Executable(elfBuf, elfSize)) {
+        KPrintf("ia32 binary not supported: %s\n", lookupPath);
+        FreeExecutableImage(&image);
+        return -ENOEXEC;
     }
 
     if (elfSize < 64) // Too small to be a valid ELF

@@ -1090,6 +1090,7 @@ static Process* ProcessCreateImpl(const uint8_t* elfData, uint64_t elfSize,
     proc->ttyEcho = true;
     proc->straceEnabled = false;
     proc->straceErrorsOnly = false;
+    proc->straceToKlog = false;
 
     // Set actual initial entry point (interpreter entry if dynamically linked).
     proc->initialEntry = interpEntry ? interpEntry : proc->elf.entryPoint;
@@ -1447,6 +1448,7 @@ Process* ProcessFork(Process* parent, uint64_t userRip,
     child->ttyEcho = parent->ttyEcho;
     child->straceEnabled = parent->straceEnabled;
     child->straceErrorsOnly = parent->straceErrorsOnly;
+    child->straceToKlog = parent->straceToKlog;
     child->straceFilter = parent->straceFilter;
 
     // Inherit parent's signal handlers (POSIX fork semantics).

@@ -537,6 +537,13 @@ static int SpawnProcess(const char* path, int argc, const char* const* argv,
         return -1;
     }
 
+    if (ElfIsIa32Executable(image.data, image.size))
+    {
+        KPrintf("ia32 binary not supported: %s\n", static_cast<const char*>(executablePath));
+        FreeExecutableImage(&image);
+        return -1;
+    }
+
     DbgPrintf("SHELL: loaded '%s' (%lu bytes)\n", path, image.size);
 
     // Disable interrupts during process creation to avoid timer ISR interference

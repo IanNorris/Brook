@@ -233,6 +233,15 @@ void ownedTests() {
 }
 
 int main() {
+    uint8_t ia32[52]{0x7f, 'E', 'L', 'F', 1, 1, 1};
+    ia32[16]=ET_EXEC; ia32[18]=3;
+    CHECK(ElfIsIa32Executable(ia32,sizeof(ia32)));
+    CHECK(!ElfValidateMainImage(ia32,sizeof(ia32)));
+    CHECK(!ElfIsIa32Executable(ia32,sizeof(ia32)-1));
+    ia32[16]=ET_DYN;CHECK(ElfIsIa32Executable(ia32,sizeof(ia32)));
+    ia32[18]=40;CHECK(!ElfIsIa32Executable(ia32,sizeof(ia32)));
+    ia32[18]=3;ia32[4]=2;CHECK(!ElfIsIa32Executable(ia32,sizeof(ia32)));
+
     {
         auto bytes=fixture();char path[128];
         CHECK(ElfMainInterpreter(bytes.data(),bytes.size(),path,sizeof(path)) && !path[0]);

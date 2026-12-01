@@ -29,7 +29,7 @@ namespace brook {
 
 // --- Ring buffer -----------------------------------------------------------
 
-static constexpr uint32_t RING_LINES  = 512;   // total lines kept
+static constexpr uint32_t RING_LINES  = 4096;   // total lines kept
 static constexpr uint32_t RING_COLS   = 160;   // max chars per line
 
 static char     g_ring[RING_LINES][RING_COLS + 1];
