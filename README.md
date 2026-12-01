@@ -19,16 +19,22 @@ bootloader, SMP kernel, memory manager, file systems, TCP/IP stack, drivers,
 window manager and compositor. It isn't based on Linux or BSD, but it speaks
 the Linux system-call interface well enough to run unmodified Linux programs,
 including Firefox, Chromium, Steam, Wine and games. Software comes from the
-Nix package collection, so packages install straight from the NixOS binary cache.
+Nix package collection, so packages install straight from the NixOS binary
+cache, and Flatpak apps install from Flathub.
 
-It runs in QEMU and on real hardware: a 2015 Dell XPS 13, with Brook's own
-Intel graphics driver.
+It runs in QEMU and on real hardware: a 2015 Dell XPS 13 with Brook's own
+Intel graphics driver, and a desktop PC with an NVIDIA GeForce RTX 2080
+driving two 4K monitors.
 
 ## Highlights
 
 - **Real hardware.** Brook is installed on a Dell XPS 13 9343's SSD and drives
   its 3200×1800 display with its own Intel graphics driver. The keyboard,
   touchpad, Intel HD Audio and USB Ethernet all work.
+- **An NVIDIA desktop.** On an RTX 2080, Brook's own kernel driver runs
+  NVIDIA's GSP firmware and serves Mesa's NVK Vulkan driver. It drives two 4K
+  monitors through the Clearwater compositor, and runs Baldur's Gate 3 (about
+  22 fps at 1080p High so far), Portal 2 and Left 4 Dead 2.
 - **Games on a 2015 laptop GPU.** Quake II runs at about 56 fps full-screen,
   and Stardew Valley is playable through Steam.
 - **Clearwater, Brook's own desktop.** A GPU compositor with background
@@ -41,19 +47,19 @@ Intel graphics driver.
   GNOME Files all run.
 - **Steam and Windows games.** The native Linux Steam client runs inside its
   Steam Runtime container. Windows programs run through Wine, with DXVK for
-  Direct3D 11, VKD3D-Proton for Direct3D 12, and Proton (tested in QEMU so
-  far).
+  Direct3D 11, VKD3D-Proton for Direct3D 12, and Proton. 32-bit Windows games
+  run through Wine's WoW64 mode.
 - **Modern graphics.** OpenGL through Mesa, and Vulkan, both hardware
   accelerated on the laptop and through the host GPU in QEMU.
 - **A package manager.** The App Gallery installs packages from the NixOS
-  binary cache, and `brook-webapp` turns a website (WhatsApp Web, say) into an
-  app with its own icon and window.
+  binary cache and Flatpak apps from Flathub, and `brook-webapp` turns a
+  website (WhatsApp Web, say) into an app with its own icon and window.
 - **It can rebuild itself.** A fresh Brook system can install its SDK, clone
   this repository, build a new kernel and boot it.
 - **Failures you can debug.** A kernel panic shows a QR code carrying the
-  stack trace, bad kernels roll back automatically, and a debug bridge lets
-  people and AI agents inspect and drive a running system, in QEMU or on the
-  laptop.
+  stack trace, new builds boot as trials that fall back automatically if they
+  fail, and a debug bridge lets people and AI agents inspect and drive a
+  running system, in QEMU or on real hardware.
 
 ## What runs
 
@@ -61,19 +67,20 @@ Intel graphics driver.
 |---|---|---|
 | **Web** | Firefox, Chromium, web apps | YouTube with audio, decoded in software. Browsers currently run without their sandbox (work in progress). |
 | **Desktop** | GNOME Files, Settings, App Gallery, Terminal, VSCodium, Mousepad, Qalculate!, LibreOffice Writer, GIMP, VLC | GTK4 apps currently draw in software, so they're slower than they should be. |
-| **Games** | Quake II, Quake III, DOOM, Stardew Valley, OpenTTD, SuperTuxKart, Factorio, Warzone 2100, Torchlight II | Steam games need Steam running. |
+| **Games** | Baldur's Gate 3, Quake II, Quake III, DOOM, Stardew Valley, OpenTTD, SuperTuxKart, Factorio, Warzone 2100, Torchlight II | Steam games need Steam running. Baldur's Gate 3 runs on the RTX 2080, well below its Windows frame rate so far. |
 | **Steam** | Sign-in, library, downloads, launching games | Quits when its window closes (no system tray yet). |
-| **Windows** | Wine (Notepad), DXVK and Proton (Unity games such as Helltaker), VKD3D-Proton (Veloren) | Tested in QEMU, not yet on the laptop. |
+| **Windows** | Wine (Notepad), DXVK and Proton (Unity games such as Helltaker; Portal 2 and Left 4 Dead 2 on the RTX 2080), VKD3D-Proton (Veloren) | 32-bit games run through Wine's WoW64 mode. |
+| **Flatpak** | Apps from Flathub through the App Gallery, such as OpenTTD | Some apps, Discord among them, don't open a window yet. |
 | **Tools** | bash, coreutils, busybox, Vim, git, curl, Python, TCC, Go programs | |
 
-Not working yet: Blender, Flatpak apps and 32-bit programs.
+Not working yet: Blender and 32-bit Linux programs.
 
 ## Known gaps
 
 Brook is a hobby OS, and plenty is missing or rough:
 
-- **No sandboxing.** Brook lacks PID, IPC and network namespaces and seccomp,
-  so Flatpak can't run yet and browsers run unsandboxed. This is being worked on.
+- **Incomplete sandboxing.** Flatpak apps run in their sandbox, but browsers
+  still run without their own. This is being worked on.
 - **GTK4 apps draw in software by default.** The GPU path works, but GPU
   buffers still take about two frames too long to reach the screen.
 - **No system tray** yet, so tray apps such as Steam quit when closed.
@@ -83,7 +90,11 @@ Brook is a hobby OS, and plenty is missing or rough:
   don't run.
 - **No Wi-Fi.** The laptop's Broadcom card has no open driver, so Brook uses
   USB Ethernet.
-- **No 32-bit programs**, which rules out some older Steam games.
+- **No 32-bit Linux programs.** 32-bit Windows games work through Wine's
+  WoW64 mode, but native 32-bit Linux games (such as Left 4 Dead 2's Linux
+  build) don't run; use Proton for those.
+- **Games on the RTX 2080 are still slow** compared with Windows, and the
+  compositor shares the GPU with full-screen games. Both are being worked on.
 - **Rough edges on the laptop:** touchpad scrolling still needs tuning, audio
   stops after a stream error until a reboot, a rare GPU hang isn't yet
   explained, and there is no suspend.
@@ -91,8 +102,20 @@ Brook is a hobby OS, and plenty is missing or rough:
 
 ## Gallery
 
-Click an image for full resolution. Apart from the image at the top, these
-were captured in QEMU before the current desktop design.
+Click an image for full resolution.
+
+<p align="center">
+  <a href="docs/images/brook_rtx_bg3.jpg"><img src="docs/images/brook_rtx_bg3.jpg" alt="Baldur's Gate 3 at 1080p High on Brook with an RTX 2080" width="480"></a>
+  <a href="docs/images/brook_rtx_portal2_1080.jpg"><img src="docs/images/brook_rtx_portal2.jpg" alt="Portal 2's main menu running through Proton on Brook" width="480"></a>
+</p>
+<p align="center"><em>On the RTX 2080 desktop: Baldur's Gate 3 at 1080p High, and Portal 2 through Proton.</em></p>
+
+<p align="center">
+  <a href="docs/images/brook_rtx_desktop.jpg"><img src="docs/images/brook_rtx_desktop.jpg" alt="Brook's Clearwater desktop on the RTX 2080 desktop PC" width="960"></a>
+</p>
+<p align="center"><em>The Clearwater desktop on the RTX 2080 PC (one of its two 4K monitors).</em></p>
+
+The rest of these were captured in QEMU before the current desktop design.
 
 <p align="center">
   <a href="docs/images/brook_stardew_valley_1080.png"><img src="docs/images/brook_stardew_valley_1080.png" alt="Stardew Valley running through Steam on Brook" width="480"></a>
