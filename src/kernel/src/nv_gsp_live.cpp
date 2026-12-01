@@ -43,6 +43,7 @@
 #include "nv_dp_rm.h"
 #include "nv_disp_underflow.h"
 #include "nv_gsp/nv_gsp_p3.h"
+#include "nv_gsp/nv_render_cache.h"
 #include "nv_gsp/nv_gsp_rm.h"
 #include "nv_gsp/nv_gsp_completion_irq.h"
 #include "nv_gsp/nv_gsp_bar1.h"
@@ -676,6 +677,7 @@ uint64_t EnableVisibleBar1(bool staticPool);
 bool NvdMemoryStats(void*, nvdrm::MemoryStats* out);
 uint8_t g_nvdPageShift = 12;
 bool g_nvdPageExperiment = false;
+bool g_nvdGartL2Cache = false;
 bool g_nvGlassPriority = false;
 // nv-drm GPU statistics (nv_gpu_stats.h): per-channel EXEC timing and occupancy, off unless
 // /etc/nv-drm-gpu-stats or `nv-gsp gpu stats on`. The lock is a leaf: taken by the core at
@@ -1980,6 +1982,8 @@ void AutostartRun(bool display, bool dispRm) {
         KPrintf("nv-drm: VRAM heap %lu MiB general / %lu MiB BAR, largest ordinary extent %lu MiB\n",
                 (unsigned long)(d.vram_user >> 20), (unsigned long)(d.bar1_bytes >> 20),
                 (unsigned long)(largest >> 20));
+        g_nvdGartL2Cache = d.gart_l2_cache = MarkerSet("/etc/nv-drm-gart-l2cache");
+        if (d.gart_l2_cache) KPrintf("nv-drm: GART L2 caching enabled with EXEC cache maintenance\n");
         NvDrmPublish(d, &g_nvdBackend);
     }
     KPrintf("nv-gsp: autostart %s (p4 %lu us, ce %lu us)\n", g_autostart.status, (unsigned long)g_autostart.p4_us,
@@ -2853,6 +2857,7 @@ constexpr uint64_t kRingVa = 0x0000009000000000ull;     // per channel: gpfifo, 
 struct Vas {
     bool used = false;
     bool needs_membar = false;
+    bool gart_retire_uncertain = false;
     uint32_t pid = 0;
     GrScope s;
     VmPageWrites pending, installed;
@@ -2863,6 +2868,7 @@ uint64_t g_sysPageWrites = 0;
 struct Chan {
     bool used = false, scheduled = false; uint32_t vas = 0, chid = 0, gp = 0, token = 0;
     GrScope s; M2Sys gpfifo, kpush, sem, mthdbuf; uint64_t va = 0;
+    CachedSubmitFence cached_fence;
 };
 Vas g_vas[kMaxVas];
 Chan g_chan[kMaxChans];
@@ -3697,9 +3703,12 @@ bool NvdVasDestroy(void*, uint32_t vas) {
         KPrintf("nv-drm: VAS %u freed, %u table pages reusable (%u free)\n", vas, pages, nvd::g_owners.free_pages);
         return true;
     });
+    const bool retire_uncertain = v.gart_retire_uncertain;
     v.used = false;
     if (closed) nvd::g_vasSlots.Release(vas);
-    return closed;
+    if (retire_uncertain)
+        KPrintf("nv-drm: VAS %u GART writeback unproven, retaining BO backing\n", vas);
+    return closed && !retire_uncertain;
 }
 bool NvdVasMap(void*, uint32_t vas, uint64_t va, nvdrm::Aper aper, uint64_t backing, uint64_t off, uint64_t bytes, uint8_t kind) {
     if (vas >= nvd::kMaxVas || !nvd::g_vas[vas].used || !nvdrm::ClientVaRange(va, bytes)) return false;
@@ -3714,7 +3723,8 @@ bool NvdVasMap(void*, uint32_t vas, uint64_t va, nvdrm::Aper aper, uint64_t back
         return x.builder(v.s, [&](auto& b) {
             VmPageWrites writes;
             if (!VmPages(b).Map(va, pa, bytes, sys ? 12 : g_nvdPageShift,
-                                 sys ? Aperture::SysCoh : Aperture::Video, kind, writes)) return false;
+                                 sys ? Aperture::SysCoh : Aperture::Video, kind, writes,
+                                 g_nvdGartL2Cache)) return false;
             if (sys) v.sys_pending += writes.small;
             else {
                 v.pending.small += writes.small;
@@ -3779,7 +3789,9 @@ bool NvdChanCreate(void*, uint32_t vas, uint32_t engine, uint32_t* out) {
     ch = nvd::Chan{}; ch.vas = vas; ch.chid = chid; nvd::g_dead[chid] = false;
     auto sys = [](M2Sys* m, uint32_t bytes) { DmaRegion d; if (!RmAlloc(bytes, &d)) return false;
         m->cpu = d.cpu; m->bus = d.bus; m->bytes = d.bytes; return true; };
-    if (!sys(&ch.gpfifo, 0x1000) || !sys(&ch.kpush, 0x1000) || !sys(&ch.sem, 0x1000) || !MthdbufAlloc(g_gr.mthdbuf_size ? g_gr.mthdbuf_size : 0x1000, &ch.mthdbuf))
+    const uint32_t push_bytes = g_nvdGartL2Cache ? kCachedPushBytes : 0x1000;
+    if (!sys(&ch.gpfifo, 0x1000) || !sys(&ch.kpush, push_bytes) || !sys(&ch.sem, 0x1000) ||
+        !MthdbufAlloc(g_gr.mthdbuf_size ? g_gr.mthdbuf_size : 0x1000, &ch.mthdbuf))
         { nvd::g_chanSlots.Release(i); return false; }   // already-made RM-lifetime regions stay until RM unload
     nvd::Vas& v = nvd::g_vas[vas];
     ch.va = nvd::kRingVa + uint64_t(i) * 0x10000;
@@ -3792,7 +3804,8 @@ bool NvdChanCreate(void*, uint32_t vas, uint32_t engine, uint32_t* out) {
         nvd::Own own(1 + vas, nvd::kChanOwner + i);
         if (!x.builder(v.s, [&](auto& b) {
                 return b.Map(ch.va, ch.gpfifo.bus, 0x1000, 12, Aperture::SysCoh, 0, true) &&
-                       b.Map(ch.va + 0x1000, ch.kpush.bus, 0x1000, 12, Aperture::SysCoh, 0, true) &&
+                       b.Map(ch.va + (g_nvdGartL2Cache ? 0x3000 : 0x1000), ch.kpush.bus, push_bytes,
+                             12, Aperture::SysCoh, 0, true) &&
                        b.Map(ch.va + 0x2000, ch.sem.bus, 0x1000, 12, Aperture::SysCoh, 0, true); })) return false;
         if (const char* reason = NvdMmuInvalidate(c, vas)) return x.fail(reason);
         // the channel scope shares the VAS page tables (context buffers map into the same root)
@@ -3871,18 +3884,28 @@ bool NvdChanCreate(void*, uint32_t vas, uint32_t engine, uint32_t* out) {
 }
 bool NvdChanDestroy(void*, uint32_t chan) {
     if (chan >= nvd::kMaxChans || !nvd::g_chan[chan].used) return false;
-    KPrintf("nv-drm: channel %u free: %u objects\n", chan, nvd::g_chan[chan].s.nlive);
+    auto& ch = nvd::g_chan[chan];
+    KPrintf("nv-drm: channel %u free: %u objects\n", chan, ch.s.nlive);
     const bool closed = NvdWithRm("CHANNEL_FREE", [&](auto& x, auto&, const ChipOps&) {
-        if (!x.CloseChecked(nvd::g_chan[chan].s)) return false;
+        if (!x.CloseChecked(ch.s)) return false;
         const uint32_t pages = nvd::ReleaseOwner(uint8_t(nvd::kChanOwner + chan));
         KPrintf("nv-drm: channel %u freed, %u arena pages reusable\n", chan, pages);
         return true;
     });
-    nvd::g_chan[chan].used = false;   // its sysmem pages are RM-lifetime regions (freed at RM unload)
+    bool safe_to_release = closed;
+    if (g_nvdGartL2Cache) {
+        const auto* sem = reinterpret_cast<const uint32_t*>(ch.sem.cpu);
+        const uint32_t complete = __atomic_load_n(sem, __ATOMIC_ACQUIRE);
+        // RM can stop a faulted channel before its writeback push ran. Its
+        // VAS must then keep its BOs alive, even if RM frees the VAS itself.
+        safe_to_release = closed && ch.cached_fence.Retired(complete);
+        if (!safe_to_release) nvd::g_vas[ch.vas].gart_retire_uncertain = true;
+    }
+    ch.used = false;   // its sysmem pages are RM-lifetime regions (freed at RM unload)
     nvgpustats::g_stats.ChanClose(chan);
     g_perfFeed.Close(chan);
     if (closed) nvd::g_chanSlots.Release(chan);
-    return closed;
+    return safe_to_release;
 }
 bool NvdSchedule(nvd::Chan& ch) {
     namespace rm = rm570;
@@ -3916,39 +3939,46 @@ bool NvdChannelSubmit(uint32_t chan, const uint64_t* va, const uint32_t* dw,
     SpinLock* lock = NvAuxSharedLock();
     SpinLockAcquire(lock);
     Pramin<Bar0Bus> pr(g_bus, *c); PraminIo vio{pr};
-    const uint32_t get = vio.rd32(ch.s.userd + h::USERD_GP_GET) % 512;
-    const uint32_t used = (ch.gp + 512 - get) % 512;
-    bool ok = used + n + 1 < 512;
+    constexpr uint32_t entries = nvdrm::kRenderFifoEntries;
+    const uint32_t get = vio.rd32(ch.s.userd + h::USERD_GP_GET) % entries;
+    const uint32_t used = (ch.gp + entries - get) % entries;
+    const bool cached = g_nvdGartL2Cache;
+    const bool ok = used + n + (cached ? 2 : 1) < entries;
     if (ok) {
-        uint32_t* g = reinterpret_cast<uint32_t*>(ch.gpfifo.cpu);
-        for (uint32_t i = 0; i < n; ++i) {
-            g[ch.gp * 2] = uint32_t(va[i]); g[ch.gp * 2 + 1] = uint32_t(va[i] >> 32) | (dw[i] << 10) | (np[i] ? 0x80000000u : 0);
-            ch.gp = (ch.gp + 1) % 512;
+        auto* g = reinterpret_cast<uint32_t*>(ch.gpfifo.cpu);
+        auto push_entry = [&](uint64_t address, uint32_t count, bool no_prefetch) {
+            g[ch.gp * 2] = uint32_t(address);
+            g[ch.gp * 2 + 1] = uint32_t(address >> 32) | (count << 10) |
+                               (no_prefetch ? kGpuNoPrefetch : 0);
+            ch.gp = (ch.gp + 1) % entries;
+        };
+        const uint32_t slot_bytes = cached ? kCachedPushSlotBytes : 32;
+        const uint32_t offset = (seq % kGpuPushSlots) * slot_bytes;
+        auto* push = reinterpret_cast<uint32_t*>(ch.kpush.cpu + offset);
+        auto* p = push;
+        const uint64_t kva = ch.va + (cached ? 0x3000 : 0x1000) + offset;
+        if (cached) {
+            p = EmitHostMemOp(p, kSysmemL2Invalidate);
+            push_entry(kva, uint32_t(p - push), false);
         }
-        // kernel push: release the job's seqno after the GPU went idle on this channel (WFI)
-        const uint32_t slot = seq % 128;
-        uint32_t* p = reinterpret_cast<uint32_t*>(ch.kpush.cpu) + slot * 8;
-        const uint64_t sem_va = ch.va + 0x2000;
-        p[0] = h::IncHeader(0, h::SEM_ADDR_LO, 3); p[1] = uint32_t(sem_va); p[2] = uint32_t(sem_va >> 32); p[3] = seq;
-        p[4] = h::IncHeader(0, h::SEM_EXECUTE, 1); p[5] = h::SEM_EXECUTE_RELEASE | h::SEM_EXECUTE_RELEASE_WFI;
-        if (__atomic_load_n(&g_hwFenceOn, __ATOMIC_RELAXED)) {   // debug only: also write the GPU's timer (g_hwFence)
-            p[5] |= h::SEM_EXECUTE_RELEASE_TIMESTAMP;
+        for (uint32_t i = 0; i < n; ++i)
+            push_entry(va[i], dw[i], cached || np[i]);
+        auto* retire = p;
+        if (cached) p = EmitCachedRetire(p);
+        const bool timestamp = __atomic_load_n(&g_hwFenceOn, __ATOMIC_RELAXED);
+        p = EmitRenderFence(p, ch.va + 0x2000, seq, timestamp, requestNonstall);
+        if (timestamp) {   // debug only
             const uint64_t now_ns = NvdPtimerNs();
             const auto irq = IrqSpinLockAcquire(&g_gpuStatsLock);
             g_hwFence[chan].Submitted(seq, now_ns);
             IrqSpinLockRelease(&g_gpuStatsLock, irq);
         }
-        uint32_t pushWords = 6;
-        if (requestNonstall) {
-            p[6] = h::IncHeader(0, h::NON_STALL_INTERRUPT, 1);
-            p[7] = 0;
-            pushWords = 8;
-        }
-        if (g_perfFeed.On()) g_perfFeed.Submitted(chan, seq, NowUs());   // perf hold (nv_perf_hold.h): off = this branch only
-        const uint64_t kva = ch.va + 0x1000 + slot * 32;
-        g[ch.gp * 2] = uint32_t(kva); g[ch.gp * 2 + 1] = uint32_t(kva >> 32) | (pushWords << 10);
-        ch.gp = (ch.gp + 1) % 512;
-        FlushRange(ch.gpfifo.cpu, 0x1000); FlushRange(ch.kpush.cpu, 0x1000);
+        if (g_perfFeed.On()) g_perfFeed.Submitted(chan, seq, NowUs());
+        push_entry(kva + uint64_t(retire - push) * 4, uint32_t(p - retire), false);
+        if (cached) ch.cached_fence.Submit(seq);
+        FlushRange(ch.gpfifo.cpu, 0x1000);
+        if (cached) FlushRange(ch.kpush.cpu + offset, slot_bytes);
+        else FlushRange(ch.kpush.cpu, 0x1000);
         const uint64_t bar1 = __atomic_load_n(&g_visibleBar1, __ATOMIC_ACQUIRE);
         if (bar1) DrainBar1(bar1);
         vio.wr32(ch.s.userd + h::USERD_GP_PUT, ch.gp);

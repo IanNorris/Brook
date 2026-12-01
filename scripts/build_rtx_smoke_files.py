@@ -83,7 +83,7 @@ ETC_ALLOWED = {*MARKERS, 'i219-attach', 'i219-reset', 'i219-poll', 'hardware-pay
                'nv-gsp', 'nv-gsp-firmware', 'nv-gsp-no-autostart', 'nv-drm', 'nv-drm-bar1-vram', 'nv-gsp-registry', 'nv-gsp-no-scrubber', 'usb-system-no-mount', 'nv-gsp-swgen0-ack', 'nv-gsp-primary', 'nv-gsp-no-ce-present', 'nv-gsp-headless-p4', 'nv-gsp-no-bar1-identity', 'nv-drm-vas-invalidate',
                # waylandd renderD130 dmabuf import (work/nv-dmabuf)
                'waylandd-nv-dmabuf',
-               'nv-drm-bar1-aperture', 'nv-drm-bar1-pool',
+               'nv-drm-bar1-aperture', 'nv-drm-bar1-pool', 'nv-drm-gart-l2cache',
                'nv-drm-pages-4k', 'nv-drm-pages-64k', 'nv-drm-pages-2m',
                # opt-in Xwayland input tracing (waylandd key delivery, brook-xwm X routing)
                'xwayland-input-trace',
@@ -482,6 +482,8 @@ def desktop_payload(args, initrd):
             elif args.nv_perf_hold:  # optional configuration: mode, cap minutes
                 cap = f'{args.nv_perf_hold_max_min}\n' if args.nv_perf_hold_max_min is not None else ''
                 fat_write(initrd, 'ETC/nv-perf-hold', f'{args.nv_perf_hold}\n{cap}'.encode())
+        if getattr(args, 'nv_drm_gart_l2cache', False):
+            fat_write(initrd, 'ETC/nv-drm-gart-l2cache', b'1\n')
         if getattr(args, 'nv_drm_bar1_vram', False):
             fat_write(initrd, 'ETC/nv-drm-bar1-vram', b'1\n')
         if getattr(args, 'nv_drm_bar1_pool', False):
@@ -766,6 +768,8 @@ def build(args):
     disp_rm = getattr(args, 'nv_disp_rm', False)
     if ('nv-drm-completion-irq' in etc) != getattr(args, 'nv_drm_completion_irq', False):
         raise SystemExit('Initrd completion IRQ marker differs from the requested trial setting')
+    if ('nv-drm-gart-l2cache' in etc) != getattr(args, 'nv_drm_gart_l2cache', False):
+        raise SystemExit('Initrd GART L2 marker differs from requested setting')
     if ('nv-drm-bar1-pool' in etc) != getattr(args, 'nv_drm_bar1_pool', False):
         raise SystemExit('Initrd fixed BAR1 overflow marker differs from requested setting')
     if ('nv-disp-rm' in etc) != disp_rm or (disp_rm and 'dp-idle-seconds' in etc):
@@ -1039,6 +1043,8 @@ def parse_args(argv=None):
                    help='with --nv-perf-hold: stop holding after N minutes of continuous hold (0 = unlimited, the default; 1-240)')
     p.add_argument('--no-nv-perf-hold', action='store_true',
                    help='with --nv-gsp --nv-drm: /etc/nv-perf-hold-off (no automatic PERF_BOOST hold; `nv-gsp perf hold on` still enables it)')
+    p.add_argument('--nv-drm-gart-l2cache', action='store_true',
+                   help='trial TU104 cached system-memory BOs with EXEC cache maintenance')
     p.add_argument('--nv-drm-bar1-vram', action='store_true',
                    help='opt in to strict CPU-visible local VRAM through the TU104 BAR1 identity map')
     p.add_argument('--nv-drm-bar1-pool', action='store_true',
@@ -1109,6 +1115,8 @@ def parse_args(argv=None):
         p.error('--nv-glass-no-blur requires --nv-glass')
     if args.nv_glass_priority and not args.nv_glass:
         p.error('--nv-glass-priority requires --nv-glass')
+    if args.nv_drm_gart_l2cache and not args.nv_drm:
+        p.error('--nv-drm-gart-l2cache requires --nv-drm')
     if args.nv_drm_bar1_max_bo_kib is not None and not args.nv_drm_bar1_pool:
         p.error('--nv-drm-bar1-max-bo-kib requires --nv-drm-bar1-pool')
     if args.nv_drm_bar1_program and not args.nv_drm_bar1_pool:

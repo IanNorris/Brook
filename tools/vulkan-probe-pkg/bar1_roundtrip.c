@@ -69,7 +69,7 @@ static struct buffer make_buffer(VkDevice device, VkPhysicalDeviceMemoryProperti
 
 static void copy_and_check(VkDevice device, VkQueue queue, VkCommandBuffer cmd,
                            struct buffer *from, struct buffer *to, uint32_t salt,
-                           struct buffer *churn, size_t length)
+                           struct buffer *churn, size_t length, int host_read_barrier)
 {
     for (uint32_t i = 0; i < bytes / sizeof(uint32_t); ++i)
         from->data[i] = (i * 2654435761u) ^ salt;
@@ -77,6 +77,19 @@ static void copy_and_check(VkDevice device, VkQueue queue, VkCommandBuffer cmd,
     CHECK(vkBeginCommandBuffer(cmd, &begin));
     const VkBufferCopy region = {.size = bytes};
     vkCmdCopyBuffer(cmd, from->handle, to->handle, 1, &region);
+    if (host_read_barrier) {
+        const VkBufferMemoryBarrier barrier = {
+            .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
+            .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+            .dstAccessMask = VK_ACCESS_HOST_READ_BIT,
+            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .buffer = to->handle,
+            .size = bytes,
+        };
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
+                             0, 0, NULL, 1, &barrier, 0, NULL);
+    }
     CHECK(vkEndCommandBuffer(cmd));
     const VkSubmitInfo submit = {
         .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
@@ -144,8 +157,8 @@ static void check_oversubscription(VkDevice device, VkQueue queue, VkCommandBuff
         }
     }
     for (size_t i = 0; i < count; ++i) {
-        copy_and_check(device, queue, cmd, &local[i], host, (uint32_t)i ^ 0x29ba3d10u, &local[i], length);
-        copy_and_check(device, queue, cmd, host, &local[i], (uint32_t)i ^ 0x50b0ce32u, &local[i], length);
+        copy_and_check(device, queue, cmd, &local[i], host, (uint32_t)i ^ 0x29ba3d10u, &local[i], length, 0);
+        copy_and_check(device, queue, cmd, host, &local[i], (uint32_t)i ^ 0x50b0ce32u, &local[i], length, 0);
         destroy_buffer(device, &local[i]);
     }
     printf("Persistent-map test PASS, %zu MiB mapped, %zu slots, GPU copies both ways\n",
@@ -154,14 +167,19 @@ static void check_oversubscription(VkDevice device, VkQueue queue, VkCommandBuff
 
 int main(int argc, char **argv)
 {
-    int control = 0, oversubscribe = 0;
+    int control = 0, oversubscribe = 0, gart = 0;
     for (int i = 1; i < argc; ++i) {
         if (!strcmp(argv[i], "--allow-shared-heap")) control = 1;
         else if (!strcmp(argv[i], "--oversubscribe")) oversubscribe = 1;
+        else if (!strcmp(argv[i], "--gart-coherence")) gart = 1;
         else {
-            fprintf(stderr, "Usage: %s [--allow-shared-heap] [--oversubscribe]\n", argv[0]);
+            fprintf(stderr, "Usage: %s [--allow-shared-heap] [--oversubscribe|--gart-coherence]\n", argv[0]);
             return 2;
         }
+    }
+    if (gart && oversubscribe) {
+        fprintf(stderr, "--gart-coherence conflicts with --oversubscribe\n");
+        return 2;
     }
     if (oversubscribe) bar_size = 1ull << 30;
     const VkInstanceCreateInfo init = {.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
@@ -209,7 +227,7 @@ int main(int argc, char **argv)
 
     VkPhysicalDeviceMemoryProperties props;
     vkGetPhysicalDeviceMemoryProperties(physical, &props);
-    struct buffer local = make_buffer(device, &props, 1, control, bytes);
+    struct buffer local = make_buffer(device, &props, !gart, control, bytes);
     struct buffer host = make_buffer(device, &props, 0, control, bytes);
     const VkCommandPoolCreateInfo pool_info = {
         .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
@@ -223,12 +241,25 @@ int main(int argc, char **argv)
     };
     VkCommandBuffer cmd;
     CHECK(vkAllocateCommandBuffers(device, &cmd_info, &cmd));
-    copy_and_check(device, queue, cmd, &local, &host, 0x1298345d, NULL, 0);
-    copy_and_check(device, queue, cmd, &host, &local, 0xba93a155, NULL, 0);
-    printf("%s: %s, local type %u heap %u (%" PRIu64 " bytes), host type %u, %u bytes each way\n",
-           control ? "Vulkan control PASS" : "BAR1 round-trip PASS", gpu.deviceName,
-           local.type, local.heap, (uint64_t)props.memoryHeaps[local.heap].size, host.type, bytes);
-    if (oversubscribe) check_oversubscription(device, queue, cmd, &props, &host, control);
+    if (gart) {
+        enum { rounds = 128 };
+        // The same two host mappings survive every submit. Alternating the
+        // direction and changing the pattern forces repeated CPU overwrites
+        // of lines the GPU just read or dirtied.
+        for (uint32_t i = 0; i < rounds; ++i) {
+            copy_and_check(device, queue, cmd, &local, &host, 2 * i + 1, NULL, 0, 1);
+            copy_and_check(device, queue, cmd, &host, &local, 2 * i + 2, NULL, 0, 1);
+        }
+        printf("%s: %s, memory types %u/%u, %u submits, %u bytes each\n",
+               control ? "Vulkan coherence control PASS" : "GART coherence PASS", gpu.deviceName, local.type, host.type, 2 * rounds, bytes);
+    } else {
+        copy_and_check(device, queue, cmd, &local, &host, 0x1298345d, NULL, 0, 0);
+        copy_and_check(device, queue, cmd, &host, &local, 0xba93a155, NULL, 0, 0);
+        printf("%s: %s, local type %u heap %u (%" PRIu64 " bytes), host type %u, %u bytes each way\n",
+               control ? "Vulkan control PASS" : "BAR1 round-trip PASS", gpu.deviceName,
+               local.type, local.heap, (uint64_t)props.memoryHeaps[local.heap].size, host.type, bytes);
+        if (oversubscribe) check_oversubscription(device, queue, cmd, &props, &host, control);
+    }
     vkDestroyCommandPool(device, pool, NULL);
     destroy_buffer(device, &local);
     destroy_buffer(device, &host);
