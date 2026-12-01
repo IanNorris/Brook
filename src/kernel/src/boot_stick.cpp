@@ -7,6 +7,7 @@
 #include "boot_stick.h"
 #include "boot_stick_inventory.h"
 #include "boot_features.h"
+#include "nv_gsp_live.h"
 #include "usb_system.h"
 #include "live_store_record.h"
 #include "memory/virtual_memory.h"
@@ -19,6 +20,7 @@
 #include "gpt.h"
 #include "mount_namespace.h"
 #include "serial.h"
+#include "rtc.h"
 #include "sync/kmutex.h"
 #include "kprintf.h"
 #include "fatfs_glue.h"
@@ -27,6 +29,8 @@
 #include "../../shared/brook_boot_stick.h"
 #include "../../shared/update/payload.h"
 #include "../../shared/update/stick_set.h"
+#include "../../shared/update/feature_flag_boot.h"
+#include "../../shared/update/feature_flag_history.h"
 #if defined(BROOK_BRIDGE_V3)
 #include "debug_bridge_v3.h"
 #endif
@@ -499,6 +503,44 @@ int BootStickReadRootFile(const char* name, char* buf, uint32_t cap, uint32_t* l
     return r;
 }
 
+int BootStickReadFeatureHistory(uint64_t slot, void* bytes, uint64_t& actual, uint64_t& count)
+{
+    using features::kHistoryBytes;
+    actual = 0;
+    count = 0;
+    KMutexLock(&g_lock);
+    int result = g_armed ? -16 : ArmLocked(BROOK_BOOT_STICK_RO);
+    if (!result) {
+        result = [&] {
+            auto* file = VfsOpen(BROOK_BOOT_STICK_MOUNT "/FEATHIST.BIN", VFS_O_STREAM);
+            if (!file) return -2;
+            VnodeStat stat{};
+            int read = VfsStat(file, &stat);
+            if (!read && stat.isDir) read = -5;
+            if (!read) {
+                count = stat.size / kHistoryBytes;
+                actual = slot == ~uint64_t{0} && count ? count - 1 : slot;
+                if (actual >= count) read = -2;
+                else {
+                    uint64_t offset = actual * kHistoryBytes;
+                    auto* out = static_cast<uint8_t*>(bytes);
+                    uint64_t copied = 0;
+                    while (copied < kHistoryBytes) {
+                        const int got = VfsRead(file, out + copied, kHistoryBytes - copied, &offset);
+                        if (got <= 0) { read = got ? got : -5; break; }
+                        copied += unsigned(got);
+                    }
+                }
+            }
+            VfsRelease(file);
+            return read;
+        }();
+        if (const int disarmed = DisarmLocked()) result = disarmed;
+    }
+    KMutexUnlock(&g_lock);
+    return result;
+}
+
 // Caller holds g_lock. There is no user-writable mount during the window.
 template<typename Operation>
 static int WithPrivateFeatureEsp(Operation operation) {
@@ -537,6 +579,75 @@ int BootStickCommitFeatureKeep(const features::Journal& expected, const features
     return result;
 }
 
+static int PublishFeatureProposal(const features::Config& proposal, uint64_t expectedRevision,
+                                  const NvRuntimeFeatureEdit* edits, unsigned editCount) {
+    features::Journal published{};
+    auto commit = [&] {
+        return WithPrivateFeatureEsp([&](uint8_t drive, Device* partition) {
+            return FatFsStageVerifiedFeature(drive, partition, proposal, &published, &expectedRevision, editCount != 0);
+        });
+    };
+    const int result = editCount
+        ? NvGspRuntimeFeaturesApply(edits, editCount, [](void* context) {
+            return (*static_cast<decltype(commit)*>(context))();
+        }, &commit)
+        : commit();
+    if (!result) BootFeaturesPublishJournal(published, &proposal);
+    return result;
+}
+
+int BootStickStageLocalFeature(uint64_t expectedRevision, unsigned index, const char* value, uint32_t length,
+                               const char* expectedRuntime) {
+    using namespace features;
+    if (index >= kFlagCount || !ValidateValue(kFlags[index], {value, length})) return -22;
+    const bool runtime = kFlags[index].phase == Phase::Runtime;
+    if (runtime && (!expectedRuntime || length >= NvRuntimeFeatureValueSize || value[length])) return -22;
+    KMutexLock(&g_lock);
+    const int result = [&] {
+        const auto status = BootFeaturesStatus();
+        if (!status.localChanges || !g_enabled || !g_stickPresent) return -19;
+        if (status.journal.revision != expectedRevision ||
+            status.journal.trial.phase == TrialPhase::Pending ||
+            status.journal.trial.phase == TrialPhase::Booting) return -116;
+        uint64_t generation = status.journal.trial.proposal.generation;
+        if (status.journal.trial.good.generation > generation) generation = status.journal.trial.good.generation;
+        if (status.selected.generation > generation) generation = status.selected.generation;
+        if (generation == ~uint64_t{0}) return -116;
+
+        char payload[kPayloadMax];
+        uint32_t used = 0;
+        for (unsigned i = 0; i < kFlagCount; ++i) {
+            const Text option = i == index ? Text{value, length} : BootFeatureSaved(status, i);
+            if (!option.data) continue;
+            const char* name = kFlags[i].name;
+            const auto keyBytes = Length(name);
+            if (keyBytes + option.size + 2 > sizeof(payload) - used) return -7;
+            memcpy(payload + used, name, keyBytes);
+            used += keyBytes;
+            payload[used++] = '=';
+            memcpy(payload + used, option.data, option.size);
+            used += option.size;
+            payload[used++] = '\n';
+        }
+
+        uint8_t record[kRecordMax];
+        const auto bytes = EncodeLocalRecord(record, sizeof(record), g_stick.partitionGuid,
+                                             generation + 1, RtcNow(), {"local-desktop", 13}, {payload, used});
+        Config proposal{};
+        if (!bytes || ParseLocalRecord({record, bytes}, g_stick.partitionGuid, proposal) != Error::None)
+            return -22;
+        const NvRuntimeFeatureEdit edit{index, value, length, expectedRuntime};
+        const int staged = PublishFeatureProposal(proposal, expectedRevision, &edit, runtime ? 1 : 0);
+        if (!staged) {
+            KPrintf("features: %s local generation=%lu setting=%s\n", runtime ? "kept" : "staged",
+                    static_cast<unsigned long>(proposal.generation), kFlags[index].name);
+        }
+        return staged;
+    }();
+    KMutexUnlock(&g_lock);
+    return result;
+}
+
 static int StageRemoteFeature(uint64_t arg, bool (*copyIn)(void*, uint64_t, uint64_t)) {
     static_assert(features::kRecordMax == BROOK_FEATURE_STAGE_MAX);
     BrookFeatureStage request{};
@@ -549,12 +660,22 @@ static int StageRemoteFeature(uint64_t arg, bool (*copyIn)(void*, uint64_t, uint
         features::Config proposal{};
         if (!g_stickPresent || !BootFeatureVerifyRemote({record, request.length}, g_stick.partitionGuid, proposal))
             return -13;
-        features::Journal published{};
-        const int staged = WithPrivateFeatureEsp([&](uint8_t drive, Device* partition) {
-            return FatFsStageVerifiedFeature(drive, partition, proposal, &published);
-        });
-        if (!staged) BootFeaturesPublishJournal(published, &proposal);
-        return staged;
+        using namespace features;
+        const auto status = BootFeaturesStatus();
+        if (status.safe) return -19;
+        Config saved = status.selected;
+        for (unsigned i = 0; i < kFlagCount; ++i) saved.saved[i] = BootFeatureSaved(status, i);
+        const auto changed = CompareFeatures(saved, proposal);
+        NvRuntimeFeatureEdit edits[kFlagCount]{};
+        unsigned count = 0;
+        if (status.localChanges && !changed.boot) {
+            for (unsigned i = 0; i < kFlagCount; ++i) {
+                if (!(changed.runtime & (AdmissionMask{1} << i))) continue;
+                const auto value = proposal.saved[i];
+                edits[count++] = {i, value.data, unsigned(value.size), nullptr};
+            }
+        }
+        return PublishFeatureProposal(proposal, status.journal.revision, edits, count);
     }();
     kfree(record);
     return result;

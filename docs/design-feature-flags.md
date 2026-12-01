@@ -53,11 +53,44 @@ only feature records and the lifecycle journal. The bridge's input
 injection and generic update paths cannot approve local changes.
 Bridge `features list|set|reset`, the popup and Mission Control share
 generation receipts. Runtime changes apply live through
-the subsystem hook and undo reapplies the prior value. The history shows who
+the subsystem hook and undo reapplies the prior value. For a confirmed
+local runtime edit, the driver checks the value shown in the preview and
+prepares the policy change before the private writer commits the record.
+The ESP writer preserves the prior journal copy and publishes the
+runtime-only generation directly as kept. The driver applies the change
+after readback. F2 recalls the previous live value during the session and
+confirming it saves a new generation. After restart the latest kept value
+is restored. The archive distinguishes a directly kept generation from a
+healthy provisional boot. The signed bridge compares the complete request
+with the current saved values. It applies a runtime-only delta in one
+transaction. Resetting a runtime override restores the image policy, including
+any corresponding built-in marker. If any boot value changes, the entire
+request is staged for a provisional boot. The history shows who
 changed each value, when, and whether it is pending, kept or reverted.
 Record current and previous values along with admission refusals and pending
 restart state. Brook records Keep and Revert, along with the original
 request origin, actor, time, changed keys and before/after values.
+
+The current trial remains in the two-copy boot journal. Before staging a new
+proposal, the private writer archives the terminal Keep or Revert in
+`FEATHIST.BIN`. Each entry holds the decision and the exact digest-bound
+before and proposed records when available. The archive is outside boot
+selection. A failed archive write leaves the current trial journal intact.
+The next staging attempt can repair a torn final entry while preserving the
+earlier entries. A revision already archived can be staged past without
+duplicating its history.
+
+Use `scripts/brook_features.py --session SESSION history --limit 20` to
+read archived generations newest first. `--before` takes the previous
+response's `next_before` cursor. The authenticated bridge reads one
+complete entry per request. A corrupt entry is reported at its index so
+the caller can continue to older entries. An unavailable before or
+proposed record is distinct from an image-default value. Signed records
+are revalidated before their actor, timestamp and changes are reported.
+The current trial remains available through `features list`. In the Build
+popup, Feature history opens the latest archived trial. Older and Newer
+move through the archive, and reads run outside the compositor. Pair the
+kernel with a Clearwater shell built for the same wire protocol.
 
 **Landing order.** Start from main with the shared registry and checked
 decoder. Then add boot handoff, signed storage and safe boot, and migrate the
@@ -74,8 +107,8 @@ boot values, admission and the latest proposal. A set signs a complete
 settings snapshot, including existing overrides for keys it does not edit.
 Reset without names stages image defaults. Reset with names removes only
 those overrides. The host signs with the existing RTX update key. A
-successful stage reports the requested generation, the boot ESP identity,
-and the SHA-256 confirmed by the guest. It takes effect on reboot.
+successful request reports the requested generation, the boot ESP identity,
+the SHA-256 confirmed by the guest, and whether a reboot is required.
 
 ```sh
 python3 scripts/brook_features.py --session "$SESSION" list

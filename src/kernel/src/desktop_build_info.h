@@ -1,5 +1,6 @@
 #pragma once
 #include "desktop_calendar.h"
+#include "../../shared/update/feature_flag_boot.h"
 #include <stdint.h>
 
 namespace brook {
@@ -22,12 +23,42 @@ struct DesktopBuildProvenance {
     bool dirty;
 };
 
+struct DesktopBuildFeatureArchive {
+    char text[4096];
+    uint64_t index, slots;
+    bool open, busy;
+    bool Older() const { return !busy && slots && index < slots && index != 0; }
+    bool Newer() const { return !busy && slots && index < slots - 1; }
+};
+
+struct DesktopBuildFeatures {
+    static constexpr unsigned HeaderRows = 3;
+    static constexpr unsigned ArchiveButtonRow = HeaderRows;
+    static constexpr unsigned FirstSettingRow = ArchiveButtonRow + 1;
+    static constexpr unsigned ArchiveBackRow = 1;
+    static constexpr unsigned ArchiveOlderRow = 2;
+    static constexpr unsigned ArchiveNewerRow = 3;
+    static constexpr unsigned ValueSize = 257;
+    struct Value { char text[61]; bool present, truncated; };
+    Value values[features::kFlagCount];
+    features::AdmissionMask available, editable;
+    uint64_t revision, proposal;
+    unsigned editingIndex;
+    char state[48], history[96], proposed[ValueSize];
+    bool shown, editing, busy;
+    DesktopBuildFeatureArchive archive;
+    static unsigned PreviewRows(unsigned bytes, unsigned columns) {
+        return HeaderRows + 2 + (bytes && columns ? (bytes + columns - 1) / columns : 1);
+    }
+};
+
 struct DesktopBuildInfo {
     char id[BuildIdCapacity];
     char kernelCommit[BuildCommitCapacity];
     DesktopBuildProvenance initrd;
     uint64_t generation, uptimeSeconds;
     bool kernelDirty;
+    DesktopBuildFeatures features;
 };
 
 inline bool DesktopBuildCommitValid(const char* text, unsigned length) {

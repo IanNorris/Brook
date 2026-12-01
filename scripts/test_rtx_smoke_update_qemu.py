@@ -212,7 +212,7 @@ def scenario(args, base, name):
         result['stick_unchanged'] = True
     else:
         for n, digest in want_b.items():
-            assert files[n] == digest, (n, files[n])
+            assert files[n] == (want_a[n] if n == tool.NAMES[0] else digest), (n, files[n])
         for n, digest in want_a.items():
             assert files['PREV/' + n.rsplit('/', 1)[-1]] == digest, ('PREV', n)
         assert files['TRIAL.BIN'] is None

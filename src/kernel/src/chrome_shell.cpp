@@ -2121,6 +2121,61 @@ template<class Field> static void BuildInfoFields(const DesktopBuildInfo& info, 
     emit("Uptime", uptime);
 }
 
+template<class Emit> static void BuildFeatureRows(const DesktopBuildFeatures& view, unsigned columns, Emit emit)
+{
+    if (!view.shown) return;
+    if (view.archive.open) {
+        emit("Feature history", CF::Strong);
+        emit("[Back to features]", CF::Small);
+        emit(view.archive.Older() ? "[Older trial]" : "Older trial unavailable", CF::Small);
+        emit(view.archive.Newer() ? "[Newer trial]" : "Newer trial unavailable", CF::Small);
+        for (const char* part = view.archive.text; *part && columns;) {
+            char row[BuildIdCapacity]{};
+            unsigned used = 0;
+            while (*part && *part != '\n' && used < columns && used + 1 < sizeof(row))
+                row[used++] = *part++;
+            if (*part == '\n') ++part;
+            emit(row, CF::Mono);
+        }
+        return;
+    }
+    emit("Features", CF::Strong);
+    emit(view.state, CF::Small);
+    emit(view.history, CF::Small);
+    if (view.editing) {
+        emit(features::kFlags[view.editingIndex].name, CF::Small);
+        const char* value = view.proposed;
+        if (!*value) emit("(empty)", CF::Mono);
+        while (*value && columns) {
+            char row[BuildIdCapacity]{};
+            unsigned n = 0;
+            while (n < columns && n+1 < sizeof(row) && *value) row[n++] = *value++;
+            emit(row, CF::Mono);
+        }
+        emit(features::kFlags[view.editingIndex].phase == features::Phase::Runtime
+             ? "Enter to apply now. Esc to cancel."
+             : "Enter to stage for restart. Esc to cancel.", CF::Small);
+        return;
+    }
+    emit("[Feature history]", CF::Small);
+    for (unsigned i = 0; i < features::kFlagCount; ++i) {
+        if (!(view.available & (features::AdmissionMask{1} << i))) continue;
+        const auto& flag = features::kFlags[i];
+        const auto& value = view.values[i];
+        emit(flag.name, CF::Small);
+        char row[BuildIdCapacity];
+        const char* display = value.present ? value.text :
+            flag.phase == features::Phase::Runtime ? "Live value unavailable" : "Image default";
+        unsigned len = 0;
+        while (*display && len < sizeof(row) - 24) row[len++] = *display++;
+        if (!len) row[len++] = '-';
+        if (value.truncated || *display) { row[len++] = '.'; row[len++] = '.'; row[len++] = '.'; }
+        CopyText(row + len, view.editable & (features::AdmissionMask{1} << i) ? "  [Edit]" : "",
+                 sizeof(row) - len);
+        emit(row, CF::Mono);
+    }
+}
+
 template<class Emit> static void BuildNotesRows(const char* notes, unsigned columns, Emit emit)
 {
     if (!notes || columns < 3) return;
@@ -2192,9 +2247,10 @@ ChromeBuildPopupLayout ChromeBuildPopupLayoutFor(const ChromeStyle& s, DesktopRe
         while (value[count]) ++count;
         out.totalRows += 1 + (count + out.columns - 1) / out.columns;
     });
+    BuildFeatureRows(info.features, out.columns, [&](const char*, CF) { ++out.totalRows; });
     const auto metadataRows = out.totalRows;
     BuildNotesRows(notes, out.columns, [&](const char*, CF) { ++out.totalRows; });
-    const bool hasNotes = out.totalRows != metadataRows;
+    const bool hasNotes = info.features.shown || out.totalRows != metadataRows;
     // Keep a note page below the shell's fixed text budget on tall outputs.
     constexpr unsigned kMaxNotesPageRows = 24;
     const bool paged = available < int(out.totalRows) * out.rowHeight ||
@@ -2241,6 +2297,9 @@ void ChromeBuildBuildPopup(const ChromeBuildPopupLayout& l, const DesktopBuildIn
         const int y = l.body.y + int(at - first) * l.rowHeight;
         ChromeElidedText(dl, s, font, x, y, text, color, l.body.w);
     };
+    BuildFeatureRows(info.features, l.columns, [&](const char* text, CF font) {
+        line(text, font, font == CF::Small ? p.mutedText : p.text);
+    });
     BuildNotesRows(notes, l.columns, [&](const char* text, CF font) {
         line(text, font, font == CF::Small ? p.mutedText : p.text);
     });

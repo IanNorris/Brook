@@ -291,7 +291,9 @@ bool ReadStickFeatures(EFI_HANDLE image, EFI_BOOT_SERVICES* bs, const BootStick&
     const char16_t* remote[] = {u"FEATR0.CFG", u"FEATR1.CFG"};
     for (unsigned i = 0; i < BootFeatureCopies; ++i)
         ReadFeatureFile(image, bs, JournalNames[i], out.journal[i]);
-    if (!out.journal[0].size && !out.journal[1].size) return false;
+    // A supported, empty journal still needs to be handed over so the
+    // desktop can create the first local proposal on this root stick.
+    if (!out.journal[0].size && !out.journal[1].size) return true;
     for (unsigned i = 0; i < BootFeatureCopies; ++i) {
         ReadFeatureFile(image, bs, local[i], out.local[i]);
         ReadFeatureFile(image, bs, remote[i], out.remote[i]);

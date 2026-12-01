@@ -779,14 +779,20 @@ void NvdFenceBusyRebase() {
     for (auto& f : g_fenceBusy) f.Rebase();
     IrqSpinLockRelease(&g_gpuStatsLock, irq);
 }
+// Boot and diagnostic callers hold g_busy across policy changes.
+void NvdSetGpuStats(bool enabled, bool hardwareTimestamps = false) {
+    auto& stats = nvgpustats::g_stats;
+    __atomic_store_n(&g_hwFenceOn, hardwareTimestamps, __ATOMIC_RELEASE);
+    if (enabled && !stats.Enabled()) NvdFenceBusyRebase();
+    stats.SetEnabled(enabled);
+}
+
 constexpr uint32_t kGpuStatsRows = 6;    // ~720 bytes a row at worst (with "fence"); Out holds 6000
 void NvdGpuStatsVerb(const char* arg) {
     auto& stats = nvgpustats::g_stats;
     stats.SetHooks(&g_gpuStatsHooks);
     if (!strcmp(arg, "on") || !strcmp(arg, "off") || !strcmp(arg, "hw")) {
-        __atomic_store_n(&g_hwFenceOn, arg[0] == 'h', __ATOMIC_RELEASE);
-        if (arg[1] != 'f' && !stats.Enabled()) NvdFenceBusyRebase();   // seqnos seen while off are not completions
-        stats.SetEnabled(arg[1] != 'f');
+        NvdSetGpuStats(strcmp(arg, "off") != 0, !strcmp(arg, "hw"));
     }
     else if (!strcmp(arg, "reset")) {
         stats.Reset();
@@ -1882,7 +1888,8 @@ void EventThreadStart() {
 }  // namespace
 
 namespace {
-void PerfHoldBoot();   // perf hold section below
+void PerfHoldBoot();
+bool g_imageGpuStats;
 // dispRm (/etc/nv-disp-rm boot): no direct heads (display stays false for the fence and CE
 // present), but P4 runs keep-display so BAR1 is identity-mapped and the GOP software path keeps
 // reaching VRAM. The compositor's scanout lock is held across P4 instead of the presenter's
@@ -1924,6 +1931,19 @@ void AutostartRun(bool display, bool dispRm) {
         if (before.live && (after.iso != before.iso || after.offset != before.offset || !after.live))
             KPrintf("nv-gsp: head 0 window ARM changed across the RM bring-up: iso %x -> %x, offset %x -> %x, live %d -> %d\n",
                     before.iso, after.iso, before.offset, after.offset, before.live ? 1 : 0, after.live ? 1 : 0);
+    }
+    if (g_rmRunning && g_vramLayoutReady) {
+        PerfHoldBoot();   // on (display mode) unless /etc/nv-perf-hold-off
+        constexpr char statsFlag[] = "nv-drm-gpu-stats";
+        const auto stats = BootFeatureRuntimeInitial(statsFlag, features::Platform::Nvidia);
+        g_imageGpuStats = MarkerSet("/etc/nv-drm-gpu-stats");
+        const bool enabled = stats.data ? features::Matches(stats, "on") : g_imageGpuStats;
+        nvgpustats::g_stats.SetHooks(&g_gpuStatsHooks);
+        if (stats.data || enabled) NvdSetGpuStats(enabled);
+        if (stats.data && nvgpustats::g_stats.Enabled() == enabled) BootFeatureApplied(statsFlag);
+        if (stats.data || enabled)
+            KPrintf("nv-drm: GPU statistics %s (%s); read with `nv-gsp gpu stats`\n",
+                    enabled ? "on" : "off", stats.data ? "features" : "/etc/nv-drm-gpu-stats");
     }
     g_outQuiet = false;
     __atomic_store_n(&g_busy, 0u, __ATOMIC_RELEASE);
@@ -2030,12 +2050,6 @@ void AutostartRun(bool display, bool dispRm) {
         d.tiled_bos = MarkerSet("/etc/nv-drm-tiled-bo");
         if (d.tiled_bos) KPrintf("nv-drm: tiled BOs reported (HAS_VMA_TILEMODE): NVK exposes DRM format modifiers\n");
         g_nvGlassPriority = MarkerSet("/etc/nv-glass-priority");
-        PerfHoldBoot();   // on (display mode) unless /etc/nv-perf-hold-off
-        nvgpustats::g_stats.SetHooks(&g_gpuStatsHooks);
-        if (MarkerSet("/etc/nv-drm-gpu-stats")) {
-            nvgpustats::g_stats.SetEnabled(true);
-            KPrintf("nv-drm: GPU statistics on (/etc/nv-drm-gpu-stats); read with `nv-gsp gpu stats`\n");
-        }
         // NVK's ordinary VRAM heap excludes the separate BAR-backed type.
         const auto irq = IrqSpinLockAcquire(&g_heapLock);
         g_userVramBytes = g_heap.Total() - kCeArenaBytes - kGrArenaBytes -
@@ -2731,14 +2745,26 @@ void PerfHoldThread(void*) {
 }
 // Arm (Busy/Display) or stop (Off, which also cancels a bench). Callers hold g_busy, or run
 // before the thread exists.
-void PerfHoldSet(nvperfhold::Mode m) {
+bool EnsurePerfHoldThread(nvperfhold::Mode mode) {
+    if (mode == nvperfhold::Mode::Off || g_perfHoldRun.started) return true;
+    auto* thread = KernelThreadCreate("nv_perf_hold", PerfHoldThread, nullptr, 3);
+    if (!thread) {
+        KPrintf("nv-gsp: perf hold thread failed\n");
+        return false;
+    }
+    g_perfHoldRun.started = true;
+    SchedulerAddProcess(thread);
+    return true;
+}
+
+bool PerfHoldSet(nvperfhold::Mode m) {
+    if (!EnsurePerfHoldThread(m)) return false;
     g_perfHold.SetMode(m, NowUs() / 1000);
     g_perfFeed.SetOn(m != nvperfhold::Mode::Off);
-    if (m == nvperfhold::Mode::Off || g_perfHoldRun.started) return;
-    Process* t = KernelThreadCreate("nv_perf_hold", PerfHoldThread, nullptr, 3);
-    if (t) { g_perfHoldRun.started = true; SchedulerAddProcess(t); }
-    else KPrintf("nv-gsp: perf hold thread failed\n");
+    return true;
 }
+nvperfhold::BootConfig g_imagePerfHold;
+
 void PerfHoldBoot() {   // on (display) unless /etc/nv-perf-hold-off; /etc/nv-perf-hold optional (nvperfhold::ParseBootConfig)
     bool off = false;
     if (auto* m = VfsOpen("/etc/nv-perf-hold-off", VFS_O_STREAM)) { off = true; VfsRelease(m); }
@@ -2747,7 +2773,8 @@ void PerfHoldBoot() {   // on (display) unless /etc/nv-perf-hold-off; /etc/nv-pe
         uint64_t pos = 0; const int n = VfsRead(f, t, sizeof(t) - 1, &pos); VfsRelease(f);
         have = true; t[n > 0 ? n : 0] = 0;
     }
-    auto c = nvperfhold::ParseBootConfig(off, have ? t : nullptr);
+    g_imagePerfHold = nvperfhold::ParseBootConfig(off, have ? t : nullptr);
+    auto c = g_imagePerfHold;
     constexpr char modeFlag[] = "nv-gpu-perf-hold", capFlag[] = "nv-gpu-perf-hold-min";
     const auto mode = BootFeatureRuntimeInitial(modeFlag, features::Platform::Nvidia);
     const auto cap = BootFeatureRuntimeInitial(capFlag, features::Platform::Nvidia);
@@ -2761,8 +2788,7 @@ void PerfHoldBoot() {   // on (display) unless /etc/nv-perf-hold-off; /etc/nv-pe
     }
     g_perfHoldRun.off_marker = off && !mode.data;
     if (c.cap_set) g_perfHold.SetMaxHoldS(uint64_t(c.cap_min) * 60);
-    PerfHoldSet(c.mode);
-    if (g_perfHold.mode() == c.mode) BootFeatureApplied(modeFlag);
+    if (PerfHoldSet(c.mode) && g_perfHold.mode() == c.mode) BootFeatureApplied(modeFlag);
     if (g_perfHold.MaxHoldS() == uint64_t(c.cap_min) * 60) BootFeatureApplied(capFlag);
     KPrintf("nv-gsp: perf hold %s%s (max %lu s, 0 = unlimited); read with `nv-gsp perf hold`\n", nvperfhold::ModeName(g_perfHold.mode()),
             (mode.data || cap.data) ? " from features" : have ? " from /etc/nv-perf-hold" : "", (unsigned long)g_perfHold.MaxHoldS());
@@ -2777,10 +2803,11 @@ bool PerfHoldMinutes(const char* p, uint32_t* out) {
 void PerfHoldVerb(const char* arg) {
     Out o; o.raw("{\"nv_gsp\":\"perf hold\"");
     const uint64_t at = NowUs() / 1000;
-    if (!strcmp(arg, "on")) PerfHoldSet(nvperfhold::Mode::Display);
-    else if (!strcmp(arg, "busy")) PerfHoldSet(nvperfhold::Mode::Busy);
-    else if (!strcmp(arg, "off")) PerfHoldSet(nvperfhold::Mode::Off);
-    else if (!strncmp(arg, "max ", 4)) {
+    if (!strcmp(arg, "on") || !strcmp(arg, "busy") || !strcmp(arg, "off")) {
+        const auto mode = !strcmp(arg, "on") ? nvperfhold::Mode::Display :
+                          !strcmp(arg, "busy") ? nvperfhold::Mode::Busy : nvperfhold::Mode::Off;
+        if (!PerfHoldSet(mode)) { o.ks("refused", "could not start performance hold worker"); o.send(); return; }
+    } else if (!strncmp(arg, "max ", 4)) {
         uint32_t min = 0;
         if (!PerfHoldMinutes(arg + 4, &min) || min > nvperfhold::kMaxHoldMaxMin) { o.ks("refused", "max expects 0 (unlimited) to 240 (minutes)"); o.send(); return; }
         g_perfHold.SetMaxHoldS(uint64_t(min) * 60);
@@ -4478,6 +4505,136 @@ bool NvGspHandle(const char* command) {
     } else DebugChannelSend("{\"nv_gsp\":\"error\",\"msg\":\"Expected status|p3|p4 [keep-display]|fini|static [off]|bar1 map [2m]|unmap|status|p5|log|trace [from]\"}\n");
     __atomic_store_n(&g_busy, 0u, __ATOMIC_RELEASE);
     return true;
+}
+
+namespace {
+enum class RuntimeOption { Invalid, Hold, Cap, Stats };
+
+RuntimeOption RuntimeOptionFor(unsigned index) {
+    if (index >= features::kFlagCount) return RuntimeOption::Invalid;
+    const auto& flag = features::kFlags[index];
+    if (flag.phase != features::Phase::Runtime || flag.platform != features::Platform::Nvidia)
+        return RuntimeOption::Invalid;
+    if (!strcmp(flag.name, "nv-gpu-perf-hold")) return RuntimeOption::Hold;
+    if (!strcmp(flag.name, "nv-gpu-perf-hold-min")) return RuntimeOption::Cap;
+    if (!strcmp(flag.name, "nv-drm-gpu-stats")) return RuntimeOption::Stats;
+    return RuntimeOption::Invalid;
+}
+
+struct RuntimePolicyLock {
+    const bool acquired = !__atomic_exchange_n(&g_busy, 1u, __ATOMIC_ACQUIRE);
+    ~RuntimePolicyLock() {
+        if (acquired) __atomic_store_n(&g_busy, 0u, __ATOMIC_RELEASE);
+    }
+};
+
+unsigned ReadRuntimeOption(RuntimeOption option) {
+    switch (option) {
+    case RuntimeOption::Hold: return unsigned(g_perfHold.mode());
+    case RuntimeOption::Cap: return g_perfHold.MaxHoldS() / 60;
+    case RuntimeOption::Stats: return nvgpustats::g_stats.Enabled();
+    case RuntimeOption::Invalid: return 0;
+    }
+    return 0;
+}
+
+unsigned RuntimeValue(RuntimeOption option, features::Text value) {
+    using namespace features;
+    switch (option) {
+    case RuntimeOption::Hold:
+        if (!value.data) return unsigned(g_imagePerfHold.mode);
+        if (Matches(value, "busy")) return unsigned(nvperfhold::Mode::Busy);
+        return unsigned(Matches(value, "display") ? nvperfhold::Mode::Display : nvperfhold::Mode::Off);
+    case RuntimeOption::Cap: return value.data ? FeatureNumber(value) : g_imagePerfHold.cap_min;
+    case RuntimeOption::Stats: return value.data ? Matches(value, "on") : g_imageGpuStats;
+    case RuntimeOption::Invalid: return 0;
+    }
+    return 0;
+}
+
+void FormatRuntimeOption(RuntimeOption option, unsigned value, char (&out)[NvRuntimeFeatureValueSize]) {
+    if (option == RuntimeOption::Hold) strcpy(out, nvperfhold::ModeName(nvperfhold::Mode(value)));
+    else if (option == RuntimeOption::Stats) strcpy(out, value ? "on" : "off");
+    else if (option == RuntimeOption::Cap) {
+        unsigned digits = value >= 100 ? 3 : value >= 10 ? 2 : 1;
+        out[digits] = '\0';
+        while (digits) {
+            out[--digits] = char('0' + value % 10);
+            value /= 10;
+        }
+    }
+}
+
+}
+
+int NvGspRuntimeFeatureRead(unsigned index, char (&out)[NvRuntimeFeatureValueSize]) {
+    const auto option = RuntimeOptionFor(index);
+    if (option == RuntimeOption::Invalid || !NvDrmNodeEnabled()) return -19;
+    const RuntimePolicyLock lock;
+    if (!lock.acquired) return -16;
+    if (!g_rmRunning || g_finiDone) return -19;
+    FormatRuntimeOption(option, ReadRuntimeOption(option), out);
+    return 0;
+}
+
+int NvGspRuntimeFeaturesApply(const NvRuntimeFeatureEdit* edits, unsigned count,
+                              NvRuntimeFeatureCommit commit, void* context) {
+    using namespace features;
+    struct Change { RuntimeOption option; unsigned before, after; };
+    Change changes[3]{};
+    if (!count || count > sizeof(changes) / sizeof(changes[0])) return -22;
+    if (!NvDrmNodeEnabled()) return -19;
+    const RuntimePolicyLock lock;
+    if (!lock.acquired) return -16;
+    if (!g_rmRunning || g_finiDone) return -19;
+
+    unsigned seen = 0;
+    for (unsigned i = 0; i < count; ++i) {
+        const auto& edit = edits[i];
+        const auto option = RuntimeOptionFor(edit.index);
+        if (option == RuntimeOption::Invalid) return -22;
+        const unsigned bit = 1u << unsigned(option);
+        if (seen & bit) return -22;
+        seen |= bit;
+        const Text requested{edit.value, edit.length};
+        if (requested.data && !ValidateValue(kFlags[edit.index], requested)) return -22;
+        const auto current = ReadRuntimeOption(option);
+        if (edit.expected) {
+            char currentText[NvRuntimeFeatureValueSize]{};
+            FormatRuntimeOption(option, current, currentText);
+            if (strcmp(edit.expected, currentText)) return -116;
+        }
+        changes[i] = {option, current, RuntimeValue(option, requested)};
+    }
+    for (unsigned i = 0; i < count; ++i) {
+        const auto& change = changes[i];
+        if (change.option == RuntimeOption::Hold && change.before != change.after &&
+            !EnsurePerfHoldThread(nvperfhold::Mode(change.after))) return -12;
+    }
+
+    // The policy lock covers preflight, durable publication and readback.
+    // None of the preflighted setters can fail after the commit.
+    if (const int result = commit(context)) return result;
+    for (unsigned i = 0; i < count; ++i) {
+        const auto& change = changes[i];
+        if (change.before == change.after) continue;
+        switch (change.option) {
+        case RuntimeOption::Hold: PerfHoldSet(nvperfhold::Mode(change.after)); break;
+        case RuntimeOption::Cap: g_perfHold.SetMaxHoldS(uint64_t(change.after) * 60); break;
+        case RuntimeOption::Stats: NvdSetGpuStats(change.after != 0); break;
+        case RuntimeOption::Invalid: break;
+        }
+    }
+    for (unsigned i = 0; i < count; ++i) {
+        const auto& change = changes[i];
+        if (ReadRuntimeOption(change.option) != change.after) return -5;
+        if (change.before == change.after) continue;
+        char before[NvRuntimeFeatureValueSize]{}, after[NvRuntimeFeatureValueSize]{};
+        FormatRuntimeOption(change.option, change.before, before);
+        FormatRuntimeOption(change.option, change.after, after);
+        KPrintf("features: runtime %s %s -> %s\n", kFlags[edits[i].index].name, before, after);
+    }
+    return 0;
 }
 
 namespace {

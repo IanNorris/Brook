@@ -174,6 +174,39 @@ int main() {
         assert(!crypto_ed25519_check(sig, pub, msg.data(), msg.size()));
         msg[40] ^= 1; assert(crypto_ed25519_check(sig, pub, msg.data(), msg.size()));
     }
+    // The independently signed loader is an immutable sibling of the firmware
+    // default, with no root/PREV or trial side effects.
+    {
+        const std::string root = Root();
+        Install(root, a);
+        FileSet candidate = MakeSet("brook-rtx-smoke-candidate", 0x33, 2);
+        const Bytes raw = Manifest(candidate);
+        RtxManifest m;
+        assert(RtxManifestParse(raw.data(), raw.size(), &m) == RTX_OK);
+        char name[RTX_LOADER_PATH_BYTES];
+        RtxLoaderCandidate(&m, name);
+        const std::string path = root + "/" + name;
+        assert(path != root + "/" + RTX_NAMES[RTX_LOADER]);
+        Bytes corrupted = candidate.files[RTX_LOADER];
+        corrupted.back() ^= 1;
+        assert(RtxStageLoader(root.c_str(), &m, corrupted.data()) == RTX_E_HASH);
+        for (const char* step : {"loader-stage", "loader-publish"}) {
+            setenv("RTX_TEST_FAIL_AT", step, 1);
+            assert(RtxStageLoader(root.c_str(), &m, candidate.files[RTX_LOADER].data()) == RTX_E_STAGE);
+            assert(!Exists(path) && !Exists(path + ".TMP"));
+        }
+        unsetenv("RTX_TEST_FAIL_AT");
+        assert(RtxStageLoader(root.c_str(), &m, candidate.files[RTX_LOADER].data()) == RTX_OK);
+        assert(RtxVerifyLoader(root.c_str(), &m) == RTX_OK);
+        assert(RtxStageLoader(root.c_str(), &m, candidate.files[RTX_LOADER].data()) == RTX_OK);
+        Put(path, corrupted);
+        assert(RtxVerifyLoader(root.c_str(), &m) == RTX_E_VERIFY);
+        assert(RtxStageLoader(root.c_str(), &m, candidate.files[RTX_LOADER].data()) == RTX_E_STAGE);
+        assert(Get(path) == corrupted);
+        assert(!Exists(root + "/TRIAL.BIN") && !Exists(root + "/PREV"));
+        for (unsigned i = 0; i < RTX_FILE_COUNT; ++i)
+            assert(Get(root + "/" + RTX_NAMES[i]) == a.files[i]);
+    }
     // Loader decision table.
     assert(BrookStickFirstSet(0, 0) == BROOK_STICK_ROOT && BrookStickFirstSet(1, 0) == BROOK_STICK_ROOT &&
            BrookStickFirstSet(0, 1) == BROOK_STICK_PREV && BrookStickFirstSet(1, 1) == BROOK_STICK_ROOT);
@@ -184,7 +217,7 @@ int main() {
         assert(LoaderChoice(root) == "root:brook-rtx-smoke-aaaa");
         RtxReceipt r;
         assert(Apply(root, b, BROOK_STICK_ROOT, &r) == RTX_OK);
-        assert(r.prev_rebuilt && !r.loader_updated && r.unchanged == 3 /* loader, cfg, readme */ &&
+        assert(r.prev_rebuilt && !r.loader_updated && r.unchanged == 2 /* cfg, readme */ &&
                r.prev_payload_id == std::string("brook-rtx-smoke-aaaa"));
         assert(Get(root + "/PREV/BROOK.ELF") == a.files[RTX_KERNEL] && Get(root + "/PREV/BOOTX64.EFI") == a.files[RTX_LOADER]);
         assert(Exists(root + "/TRIAL.BIN") && !Exists(root + "/KERNEL/BROOK.ELF.new"));
@@ -196,10 +229,10 @@ int main() {
         assert(LoaderChoice(root) == "PREV:brook-rtx-smoke-aaaa");
         // From that PREV boot a further update keeps PREV (the good set).
         const FileSet c = MakeSet("brook-rtx-smoke-cccc", 0x33, 2);
-        assert(Apply(root, c, BROOK_STICK_PREV, &r) == RTX_OK && !r.prev_rebuilt && r.loader_updated);
+        assert(Apply(root, c, BROOK_STICK_PREV, &r) == RTX_OK && !r.prev_rebuilt && !r.loader_updated);
         assert(Get(root + "/PREV/BROOK.ELF") == a.files[RTX_KERNEL] && !Exists(root + "/TRIAL.RUN"));
         assert(LoaderChoice(root) == "root:brook-rtx-smoke-cccc");
-        assert(Get(root + "/EFI/BOOT/BOOTX64.EFI") == c.files[RTX_LOADER]);
+        assert(Get(root + "/EFI/BOOT/BOOTX64.EFI") == a.files[RTX_LOADER]);
     }
     // A raw replacement loader cannot be assumed to retain a compressed
     // fallback. Reject either running location before staging anything.

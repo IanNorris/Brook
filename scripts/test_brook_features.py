@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+import errno
 import hashlib
 import json
 from pathlib import Path
@@ -8,7 +9,7 @@ import unittest
 
 from nacl.signing import SigningKey
 
-from brook_features import COMMAND, HELPER, build_record, prepare_values, stage
+from brook_features import COMMAND, HELPER, HISTORY_COMMAND, build_record, prepare_values, read_history, stage
 from rtx_smoke_update import signing_key
 
 
@@ -62,6 +63,35 @@ class FeaturesTest(unittest.TestCase):
             with self.subTest(invalid=invalid), self.assertRaises(ValueError):
                 prepare_values(status, 'set', [invalid])
 
+    def test_boot_edit_preserves_a_saved_runtime_value(self):
+        status = snapshot()
+        status['flags'].append(dict(name='nv-drm-gpu-stats', kind='switch',
+                                    boot_override='off', saved_override='on', live_value='off'))
+        values = prepare_values(status, 'set', ['ext2-writeback-mib=0'])
+        self.assertEqual(values['nv-drm-gpu-stats'], 'on')
+
+    def test_history_can_page_past_a_corrupt_slot(self):
+        class HistoryGuest(Guest):
+            def command(self, session, command):
+                index = 2 if command == HISTORY_COMMAND else int(command.rsplit(' ', 1)[1])
+                page = dict(feature_history_api=1, slots=3, index=index)
+                if index == 1:
+                    page['errno'] = errno.EBADMSG
+                else:
+                    page.update(generation=index + 1, phase='kept', actor='ian', changes=[])
+                return page
+
+        bridge = HistoryGuest(None)
+        latest = read_history(bridge, 'id', limit=2)
+        self.assertEqual(latest, {'entries': [
+            {'index': 2, 'generation': 3, 'phase': 'kept', 'actor': 'ian', 'changes': []},
+            {'index': 1, 'errno': errno.EBADMSG}], 'next_before': 1})
+        older = read_history(bridge, 'id', before=latest['next_before'])
+        self.assertEqual(older, {'entries': [
+            {'index': 0, 'generation': 1, 'phase': 'kept', 'actor': 'ian', 'changes': []}], 'next_before': None})
+        with self.assertRaises(ValueError):
+            read_history(bridge, 'id', limit=101)
+
     def test_record_is_bound_to_the_esp_and_complete(self):
         key = SigningKey(bytes(32))
         status = snapshot()
@@ -75,6 +105,23 @@ class FeaturesTest(unittest.TestCase):
                        {'signer_configured': False}, {'esp_guid_bytes': None}):
             with self.subTest(fields=fields), self.assertRaises(ValueError):
                 build_record({**status, **fields}, {}, key, 'ian', 42)
+
+    def test_runtime_receipt_does_not_request_reboot(self):
+        with tempfile.TemporaryDirectory(prefix='brook-features-test-') as tmp:
+            root = Path(tmp)
+            key_file = root/'key'
+            key_file.write_bytes(b'fixture-test-key-data')
+
+            class RuntimeGuest(Guest):
+                def guest_run(self, *args, **kwargs):
+                    super().guest_run(*args, **kwargs)
+                    self.status.update(phase='kept', runtime_commit=True, known_good=self.status['proposal'])
+
+            bridge = RuntimeGuest(signing_key(key_file))
+            bridge.status['flags'].append(dict(name='nv-drm-gpu-stats', kind='switch', boot_override=None))
+            receipt = stage(bridge, 'id', 'set', ['nv-drm-gpu-stats=on'], key_file, 'ian', root/'out')
+            self.assertEqual(receipt['state'], 'applied')
+            self.assertFalse(receipt['reboot_required'])
 
     def test_staging_receipt_tracks_exact_generation_and_uncertainty(self):
         with tempfile.TemporaryDirectory(prefix='brook-features-test-') as tmp:

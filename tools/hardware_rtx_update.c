@@ -5,6 +5,7 @@
  *   HWRTXUP.ELF --read PATH         stream a regular file from that volume
  *   HWRTXUP.ELF --confirm           the running root set booted: drop TRIAL.RUN
  *   HWRTXUP.ELF BOOT_ID TRANSACTION receive one signed file set on TCP 1235
+ *   HWRTXUP.ELF BOOT_ID TRANSACTION --loader  stage a signed alternate EFI image
  *
  * The upload is a v3 operator-authenticated stream (protocol UPDATE,
  * operation STICK) bound to this boot and transaction. The manifest must carry
@@ -144,9 +145,9 @@ static int confirm_main(void) {
     return result;
 }
 
-static int receive(const char* boot, const char* tx) {
+static int receive(const char* boot, const char* tx, int loader) {
     uint8_t header[72];
-    if (BridgeV3PosixRead(&transport, header, sizeof(header), deadline) || memcmp(header, "BRRTXUP1", 8) ||
+    if (BridgeV3PosixRead(&transport, header, sizeof(header), deadline) || memcmp(header, loader ? "BRRTXLD1" : "BRRTXUP1", 8) ||
         memcmp(header + 8, boot, 32) || memcmp(header + 40, tx, 32)) return 10;
     BrookBootStickStatus status;
     if (gate_status(&status)) return 11;
@@ -162,30 +163,32 @@ static int receive(const char* boot, const char* tx) {
         BridgeV3PosixRead(&transport, signature, 64, deadline)) return 14;
     uint8_t signer[32];
     if (read_signer(signer)) return 15;
-    uint8_t* message = malloc(RTX_SIGN_DOMAIN_BYTES + sizeof(manifest));
-    if (!message) return 17;
-    memcpy(message, RTX_SIGN_DOMAIN, RTX_SIGN_DOMAIN_BYTES);
-    memcpy(message + RTX_SIGN_DOMAIN_BYTES, manifest, sizeof(manifest));
-    const int bad = crypto_ed25519_check(signature, signer, message, RTX_SIGN_DOMAIN_BYTES + sizeof(manifest));
-    free(message);
+    const char* domain = loader ? RTX_LOADER_SIGN_DOMAIN : RTX_SIGN_DOMAIN;
+    const size_t domain_bytes = strlen(domain) + 1;
+    uint8_t message[sizeof(RTX_LOADER_SIGN_DOMAIN) + RTX_MANIFEST_BYTES];
+    memcpy(message, domain, domain_bytes);
+    memcpy(message + domain_bytes, manifest, sizeof(manifest));
+    const int bad = crypto_ed25519_check_strict(signature, signer, message, domain_bytes + sizeof(manifest));
     if (bad) { fputs("HWRTXUP_SIGNATURE_REFUSED\n", stderr); return RTX_E_SIGNATURE; }
     RtxManifest m;
     int result = RtxManifestParse(manifest, sizeof(manifest), &m);
     if (result) { fprintf(stderr, "HWRTXUP_MANIFEST_REFUSED code=%d\n", result); return result; }
+    if (loader && m.bytes[RTX_LOADER] > RTX_LOADER_MAX) return RTX_E_CONTENT;
     snprintf(line, sizeof(line), "{\"state\":\"manifest_ok\",\"payload_id\":\"%s\"}\n", m.payload_id);
     if (send_line(line)) return 13;
 
     uint8_t* files[RTX_FILE_COUNT] = {0};
-    for (unsigned i = 0; i < RTX_FILE_COUNT; ++i) {
+    const unsigned count = loader ? 1u : RTX_FILE_COUNT;
+    for (unsigned i = 0; i < count; ++i) {
         files[i] = malloc((size_t)m.bytes[i]);
         if (!files[i]) { result = 17; goto done; }
         if (BridgeV3PosixRead(&transport, files[i], (size_t)m.bytes[i], deadline)) { result = 18; goto done; }
     }
-    result = RtxContentValid(&m, files);
+    result = loader ? RtxLoaderContentValid(&m, files[RTX_LOADER]) : RtxContentValid(&m, files);
     if (result) { fprintf(stderr, "HWRTXUP_CONTENT_REFUSED code=%d\n", result); goto done; }
     if (send_line("{\"state\":\"staged\",\"storage_modified\":false}\n")) { result = 13; goto done; }
     uint8_t command[8];
-    if (BridgeV3PosixRead(&transport, command, 8, deadline) || memcmp(command, "ACTIVATE", 8) ||
+    if (BridgeV3PosixRead(&transport, command, 8, deadline) || memcmp(command, loader ? "STAGEEFI" : "ACTIVATE", 8) ||
         BridgeV3PosixRequireEnd(&transport, deadline)) { result = 22; goto done; }
 
     if (arm(BROOK_BOOT_STICK_RW)) {
@@ -203,13 +206,19 @@ static int receive(const char* boot, const char* tx) {
     }
     /* The running pair is the known-good one: PREV is rebuilt from it only
      * when it is the root set; when it already is PREV/ it is kept. */
-    result = RtxApply(BROOK_BOOT_STICK_MOUNT, &m, files, (int)status.running_location, &receipt);
+    if (loader) {
+        result = RtxStageLoader(BROOK_BOOT_STICK_MOUNT, &m, files[RTX_LOADER]);
+        if (result) snprintf(receipt.failed_step, sizeof(receipt.failed_step), "stage loader candidate");
+    } else {
+        result = RtxApply(BROOK_BOOT_STICK_MOUNT, &m, files, (int)status.running_location, &receipt);
+    }
     const int disarmed = disarm();
     int verified = 0;
     if (!result && !disarmed && !arm(BROOK_BOOT_STICK_RO)) {
         /* Fresh read-only mount: every byte comes back from the stick. */
-        verified = RtxVerifyInstalled(BROOK_BOOT_STICK_MOUNT, &m) == RTX_OK;
-        disarm();
+        verified = (loader ? RtxVerifyLoader(BROOK_BOOT_STICK_MOUNT, &m)
+                           : RtxVerifyInstalled(BROOK_BOOT_STICK_MOUNT, &m)) == RTX_OK;
+        if (disarm()) verified = 0;
     }
     if (result || disarmed || !verified) {
         fprintf(stderr, "HWRTXUP_INSTALL_FAILED code=%d step=%s disarm=%d verified=%d\n", result,
@@ -218,6 +227,16 @@ static int receive(const char* boot, const char* tx) {
                  "\"storage_modified\":true}\n", result ? result : 24, receipt.failed_step, verified ? "true" : "false");
         (void)send_line(line);
         if (!result) result = 24;
+        goto done;
+    }
+    if (loader) {
+        char path[RTX_LOADER_PATH_BYTES];
+        RtxLoaderCandidate(&m, path);
+        printf("HWRTXUP_LOADER_STAGED path=%s transaction=%s\n", path, tx);
+        fflush(stdout);
+        snprintf(line, sizeof(line), "{\"state\":\"updated\",\"loader_path\":\"%s\","
+                 "\"verified\":true,\"boot_selection_changed\":false}\n", path);
+        (void)send_line(line);
         goto done;
     }
     printf("HWRTXUP_UPDATED payload=%s prev=%s written=%u unchanged=%u loader_updated=%d prev_rebuilt=%d "
@@ -369,8 +388,9 @@ int main(int argc, char** argv) {
     if (argc == 3 && (!strcmp(argv[1], "--list") || !strcmp(argv[1], "--read")))
         return browse_main(argv[2], !strcmp(argv[1], "--list"));
     const int store = argc == 4 && !strcmp(argv[3], "--store");
-    if ((argc != 3 && !store) || !hex32(argv[1]) || !hex32(argv[2])) {
-        fputs("usage: HWRTXUP.ELF --status | --list PATH | --read PATH | --confirm | --feature-stage RECORD | BOOT_ID32 TRANSACTION_ID32 [--store]\n", stderr);
+    const int loader = argc == 4 && !strcmp(argv[3], "--loader");
+    if ((argc != 3 && !store && !loader) || !hex32(argv[1]) || !hex32(argv[2])) {
+        fputs("usage: HWRTXUP.ELF --status | --list PATH | --read PATH | --confirm | --feature-stage RECORD | BOOT_ID32 TRANSACTION_ID32 [--store|--loader]\n", stderr);
         return 2;
     }
     const int lock = open("/tmp/hardware-update.lock", O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
@@ -392,7 +412,7 @@ int main(int argc, char** argv) {
         result = 10; goto out;
     }
     deadline = BridgeV3PosixDeadline(store ? 3600000 : 1800000); /* host bounds its wait by size */
-    result = store ? receive_store(argv[1], argv[2]) : receive(argv[1], argv[2]);
+    result = store ? receive_store(argv[1], argv[2]) : receive(argv[1], argv[2], loader);
     if (result && !replied) {
         char error[96];
         snprintf(error, sizeof(error), "{\"state\":\"failed\",\"code\":%d,\"storage_modified\":false}\n", result);

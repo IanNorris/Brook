@@ -3554,6 +3554,7 @@ static void CompositorInputWM()
                         ev.type==InputEventType::KeyPress?"down":"up",ev.scanCode,ev.modifiers,
                         ev.origin==InputOrigin::LocalDevice?"local":
                         ev.origin==InputOrigin::Synthetic?"synthetic":"unknown");
+            if (WmBuildFeatureKey(ev)) continue;
             GlobalShortcutContext context{};
             context.launcherVisible=WmLauncherVisible();
             context.volumePopupVisible=WmTaskbarPopupDismissible();

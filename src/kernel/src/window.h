@@ -587,6 +587,7 @@ bool WmStatsFlyoutScroll(int32_t mx, int32_t my, int delta120, uint32_t width, u
 bool WmDiskFlyoutScroll(int32_t mx, int32_t my, int delta120, uint32_t width, uint32_t height);
 bool WmBuildFlyoutScroll(int32_t mx, int32_t my, int delta120, uint32_t width, uint32_t height);
 bool WmTrayFlyoutVisible();
+bool WmBuildFeatureKey(const InputEvent& event);
 bool WmTrayFlyoutPress(int32_t mx, int32_t my, uint32_t width, uint32_t height);
 void WmTrayFlyoutClose();
 bool WmTrayFlyoutRect(uint32_t width, uint32_t height, int32_t*, int32_t*, uint32_t*, uint32_t*);
