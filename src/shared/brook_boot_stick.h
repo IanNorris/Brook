@@ -26,6 +26,10 @@ enum { BROOK_IOCTL_BOOT_STICK_STORE_OPEN = 0xb2f3, BROOK_IOCTL_BOOT_STICK_STORE_
        BROOK_IOCTL_BOOT_STICK_STORE_HASH = 0xb2f5, BROOK_IOCTL_BOOT_STICK_STORE_CLOSE = 0xb2f6 };
 typedef struct BrookStoreExtent { uint64_t first_lba, sectors; } BrookStoreExtent;
 typedef struct BrookStoreWrite { uint64_t offset, data; uint32_t length, reserved; } BrookStoreWrite;
+/* Kernel verifies a bounded ESP-bound Ed25519 feature record before staging. */
+enum { BROOK_IOCTL_BOOT_STICK_FEATURE_STAGE = 0xb2f7 };
+typedef struct BrookFeatureStage { uint64_t data; uint32_t length, reserved; } BrookFeatureStage;
+#define BROOK_FEATURE_STAGE_MAX 4240u
 typedef struct BrookStoreHash { uint64_t bytes; uint8_t sha256[32]; } BrookStoreHash;
 #define BROOK_STORE_WRITE_MAX (4u << 20)
 #define BROOK_BOOT_STICK_MOUNT "/media/bootstick"

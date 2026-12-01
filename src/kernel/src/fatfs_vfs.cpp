@@ -1006,7 +1006,7 @@ struct FeatureFatJournal {
         return FatFsFlushDrive(static_cast<FeatureFatJournal*>(context)->drive) == 0;
     }
 
-    bool HasRecord(const features::GenerationRef& ref, features::Origin origin) const {
+    int FindRecord(const features::GenerationRef& ref, features::Origin origin) const {
         char path[] = "0:/FEATL0.CFG";
         path[0] += drive;
         path[7] = origin == features::Origin::LocalDesktop ? 'L' : 'R';
@@ -1015,7 +1015,7 @@ struct FeatureFatJournal {
             FIL file{};
             const auto opened = f_open(&file, path, FA_READ);
             if (opened == FR_NO_FILE) continue;
-            if (opened != FR_OK) return false;
+            if (opened != FR_OK) return -5;
             auto remaining = f_size(&file);
             bool valid = remaining && remaining <= BootFeatureRecordMax;
             BrookSha256 hash{};
@@ -1029,23 +1029,66 @@ struct FeatureFatJournal {
                 BrookShaAdd(&hash, chunk, count);
                 remaining -= count;
             }
-            if (f_close(&file) != FR_OK) return false;
+            if (f_close(&file) != FR_OK) return -5;
             uint8_t digest[32];
             BrookShaFinish(&hash, digest);
-            if (valid && BrookUpdateEqual(ref.digest, digest, sizeof(digest))) return true;
+            if (valid && BrookUpdateEqual(ref.digest, digest, sizeof(digest))) return static_cast<int>(slot);
         }
-        return false;
+        return -2;
+    }
+
+    bool WriteRemote(unsigned slot, features::Record record) const {
+        char path[] = "0:/FEATR0.CFG";
+        path[0] += drive;
+        path[8] += slot;
+        FIL file{};
+        return FatCallWithPath(path, [&] {
+            const auto opened = f_open(&file, path, FA_WRITE | FA_OPEN_ALWAYS);
+            if (opened != FR_OK) return opened;
+            UINT count = 0;
+            auto result = f_size(&file) <= BootFeatureRecordMax
+                ? f_write(&file, record.data, record.size, &count) : FR_INVALID_OBJECT;
+            if (result == FR_OK && count == record.size) result = f_truncate(&file);
+            else result = FR_DISK_ERR;
+            const auto closed = f_close(&file);
+            return result == FR_OK ? closed : result;
+        }) == FR_OK;
+    }
+
+    int StageRemote(const features::Config& proposal) {
+        using namespace features;
+        JournalBytes bytes[2]{};
+        BrookUpdateSize lengths[2]{};
+        const auto a = Read(this, 0, bytes[0], lengths[0]);
+        const auto b = Read(this, 1, bytes[1], lengths[1]);
+        if (a == JournalRead::Error || b == JournalRead::Error) return -FVFS_EIO;
+        const auto journal = NewestJournal({bytes[0], lengths[0]}, {bytes[1], lengths[1]});
+        if ((!journal.revision && (a != JournalRead::Missing || b != JournalRead::Missing)) ||
+            journal.revision == ~uint64_t{0}) return -116;
+
+        const auto proposed = Identify(proposal);
+        auto pending = journal.trial;
+        if (!Stage(pending, proposed)) return -116;
+
+        unsigned target = 0;
+        if (journal.trial.good.generation) {
+            const auto remote = FindRecord(journal.trial.good, Origin::SignedRemote);
+            if (remote == -FVFS_EIO) return remote;
+            if (remote >= 0) target = 1 - remote;
+            else if (FindRecord(journal.trial.good, Origin::LocalDesktop) < 0) return -116;
+        }
+        if (!WriteRemote(target, {proposal.raw, proposal.bytes}) || !Flush(this) ||
+            FindRecord(proposed, Origin::SignedRemote) != static_cast<int>(target)) return -FVFS_EIO;
+        const JournalIo io{this, Read, Write, Flush};
+        const auto result = PersistJournal(io, journal, pending);
+        if (result == JournalWrite::Committed) return 0;
+        return result == JournalWrite::Stale ? -116 : -FVFS_EIO;
     }
 };
 } // namespace
 
-int FatFsCommitFeatureKeep(uint8_t pdrv, Device* device, const features::Journal& expected,
-                           const features::TrialState& kept, features::Origin origin) {
-    using namespace features;
-    if (pdrv >= FF_VOLUMES || pdrv > 9 || origin == Origin::Image || !expected.revision ||
-        expected.trial.phase != TrialPhase::Booting || !ValidTrial(kept) || kept.phase != TrialPhase::Kept ||
-        kept.attempt != expected.trial.attempt || !Same(kept.good, expected.trial.proposal)) return -FVFS_EINVAL;
-
+template<typename Operation>
+static int WithPrivateFeatureFat(uint8_t pdrv, Device* device, Operation operation) {
     EnsureLock();
     KMutexLock(&g_fatLock);
     if (!FatFsAcquirePrivateBootWriter(pdrv, device)) {
@@ -1058,19 +1101,35 @@ int FatFsCommitFeatureKeep(uint8_t pdrv, Device* device, const features::Journal
     int result = -FVFS_EIO;
     if (f_mount(&fs, drive, 1) == FR_OK) {
         FeatureFatJournal files{pdrv};
-        const JournalIo io{&files, FeatureFatJournal::Read, FeatureFatJournal::Write, FeatureFatJournal::Flush};
-        if (!files.HasRecord(kept.good, origin)) {
-            result = -116; // ESTALE
-        } else {
-            const auto committed = PersistJournal(io, expected, kept);
-            if (committed == JournalWrite::Committed) result = 0;
-            else if (committed == JournalWrite::Stale) result = -116;
-        }
+        result = operation(files);
     }
     if (f_mount(nullptr, drive, 0) != FR_OK) result = -FVFS_EIO;
     FatFsReleasePrivateBootWriter(pdrv);
     KMutexUnlock(&g_fatLock);
     return result;
+}
+
+int FatFsCommitFeatureKeep(uint8_t pdrv, Device* device, const features::Journal& expected,
+                           const features::TrialState& kept, features::Origin origin) {
+    using namespace features;
+    if (pdrv >= FF_VOLUMES || pdrv > 9 || origin == Origin::Image || !expected.revision ||
+        expected.trial.phase != TrialPhase::Booting || !ValidTrial(kept) || kept.phase != TrialPhase::Kept ||
+        kept.attempt != expected.trial.attempt || !Same(kept.good, expected.trial.proposal)) return -FVFS_EINVAL;
+
+    return WithPrivateFeatureFat(pdrv, device, [&](FeatureFatJournal& files) {
+        const JournalIo io{&files, FeatureFatJournal::Read, FeatureFatJournal::Write, FeatureFatJournal::Flush};
+        if (files.FindRecord(kept.good, origin) < 0) return -116;
+        const auto committed = PersistJournal(io, expected, kept);
+        if (committed == JournalWrite::Committed) return 0;
+        return committed == JournalWrite::Stale ? -116 : -FVFS_EIO;
+    });
+}
+
+int FatFsStageRemoteFeature(uint8_t pdrv, Device* device, const features::Config& proposal) {
+    if (pdrv >= FF_VOLUMES || pdrv > 9 || proposal.origin != features::Origin::SignedRemote ||
+        !proposal.raw || !proposal.bytes || proposal.bytes > BootFeatureRecordMax || !proposal.generation)
+        return -FVFS_EINVAL;
+    return WithPrivateFeatureFat(pdrv, device, [&](FeatureFatJournal& files) { return files.StageRemote(proposal); });
 }
 
 bool FatFsMountPrivateRecovery(uint8_t pdrv,Device* expected,FatPrivateMount** out)

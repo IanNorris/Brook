@@ -17,6 +17,8 @@ namespace {
 BootFeatureFiles g_files{};
 uint8_t g_esp[16]{};
 bool g_present = false;
+uint8_t g_signer[32]{};
+bool g_hasSigner = false;
 features::Config g_effective{};
 features::Journal g_attempt{};
 features::AdmissionMask g_applied{};
@@ -97,14 +99,14 @@ void BootFeaturesCapture(const BootProtocol* protocol) {
 }
 
 void BootFeaturesInspect() {
+    g_hasSigner = ReadSigner(g_signer);
     if (!g_present) return;
     if (g_files.safe) {
         KPrintf("features: safe boot requested; using image defaults\n");
         return;
     }
-    uint8_t key[32]{};
     const auto inspected = features::InspectBootFiles(g_files, g_esp,
-        ReadSigner(key) ? VerifySigner : nullptr, key);
+        g_hasSigner ? VerifySigner : nullptr, g_signer);
     KPrintf("features: journal=%lu known_good=%lu proposal=%lu phase=%u\n",
         static_cast<unsigned long>(inspected.journal.revision),
         static_cast<unsigned long>(inspected.good.generation),
@@ -120,6 +122,10 @@ void BootFeaturesInspect() {
 features::Text BootFeatureOverride(const char* name, features::Platform platform) {
     return features::BootOverride(g_effective, name, platform);
 }
+bool BootFeatureVerifyRemote(features::Record record, const uint8_t esp[16], features::Config& config) {
+    return g_hasSigner && features::ParseRecord(record, esp, VerifySigner, g_signer, config) == features::Error::None;
+}
+
 void BootFeatureApplied(const char* name) {
     if (!g_attempt.revision) return;
     const auto index = features::Lookup({name, features::Length(name)});
