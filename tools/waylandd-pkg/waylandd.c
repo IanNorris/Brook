@@ -461,7 +461,7 @@ static int g_shm_damage_enabled;
 
 static int shm_damage_requested(void) {
     const char *value = getenv("BROOK_WAYLAND_SHM_DAMAGE");
-    return value ? !strcmp(value, "1") : access("/etc/waylandd-shm-damage", F_OK) == 0;
+    return value && *value ? !strcmp(value, "1") : access("/etc/waylandd-shm-damage", F_OK) == 0;
 }
 
 struct brook_scene_owner;

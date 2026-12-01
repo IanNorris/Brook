@@ -45,6 +45,7 @@
 #include "sync/kmutex.h"
 #include "gpu_app.h"
 #include "desktop_gpu_environment.h"
+#include "boot_features.h"
 #include "gpu_presentation_policy.h"
 #include "intel_bdw_scanout.h"
 
@@ -122,7 +123,18 @@ static constexpr char kDesktopDataDirs[] = BROOK_SYSTEM_DATA_DIRS
     ":/data/home/.local/share/flatpak/exports/share";
 #undef BROOK_SYSTEM_DATA_DIRS
 
+static constexpr char kWaylandShmDamageDefault[] = "BROOK_WAYLAND_SHM_DAMAGE=";
+
 const char* ShellLaunchEnvironmentEntry(const char* entry, uint32_t uid) {
+    if (entry == kWaylandShmDamageDefault) {
+        constexpr char flag[] = "wayland-shm-damage";
+        const auto value = BootFeatureOverride(flag);
+        if (value.data) {
+            BootFeatureApplied(flag);
+            return features::Matches(value, "on") ? "BROOK_WAYLAND_SHM_DAMAGE=1" :
+                                                     "BROOK_WAYLAND_SHM_DAMAGE=0";
+        }
+    }
     return entry == kSystemDataDirs && uid == DesktopUid ? kDesktopDataDirs : entry;
 }
 
@@ -151,6 +163,7 @@ static constexpr const char* g_defaultEnvp[] = {
     "ALSA_CONFIG_PATH=/nix/etc/asound.conf",
     "NETSURFRES=/nix/store/gmnvrjdanknxjyp3ccjch8jybi126ayy-netsurf-brook-3.11-brook/share/netsurf/",
     "WAYLAND_DISPLAY=wayland-0",
+    kWaylandShmDamageDefault,
     "DISPLAY=:0",
     "XDG_RUNTIME_DIR=/run/user/1000",
     "TMPDIR=/tmp",
