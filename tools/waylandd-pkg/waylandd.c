@@ -457,6 +457,13 @@ struct configure_event {
 
 #include "surface-blit.h"
 
+static int g_shm_damage_enabled;
+
+static int shm_damage_requested(void) {
+    const char *value = getenv("BROOK_WAYLAND_SHM_DAMAGE");
+    return value ? !strcmp(value, "1") : access("/etc/waylandd-shm-damage", F_OK) == 0;
+}
+
 struct brook_scene_owner;
 struct brook_xwindow;
 struct brook_surface {
@@ -1548,7 +1555,8 @@ static void surface_commit(struct wl_client *c,struct wl_resource *r) {
             const int width=wl_shm_buffer_get_width(shm), height=wl_shm_buffer_get_height(shm);
             const int stride=wl_shm_buffer_get_stride(shm);
             const uint32_t format=wl_shm_buffer_get_format(shm);
-            if (!trace_attachment && shm_damage_eligible(s,previous,width,height,format)) {
+            if (g_shm_damage_enabled && !trace_attachment &&
+                shm_damage_eligible(s,previous,width,height,format)) {
                 struct brook_damage requested=buffer_damage;
                 brook_damage_add(&requested,brook_damage_scale(
                     brook_damage_clip(logical_damage,previous->geometry.w,previous->geometry.h),
@@ -6077,8 +6085,8 @@ static void waylandd_status_write(const char *display){
     }
     fprintf(f, "]},\"source_write\":{\"waited\":%llu,\"forced\":%llu,\"snapshot_pool_hits\":%llu,\"snapshot_pool_misses\":%llu",
             g_source_write_waits, g_source_write_forced, g_pixel_pool_hits, g_pixel_pool_misses);
-    fprintf(f, "},\"shm_damage\":{\"skipped\":%llu,\"partial\":%llu",
-            g_shm_damage_skipped,g_shm_damage_partial);
+    fprintf(f, "},\"shm_damage\":{\"enabled\":%s,\"skipped\":%llu,\"partial\":%llu",
+            g_shm_damage_enabled ? "true" : "false",g_shm_damage_skipped,g_shm_damage_partial);
     fprintf(f, "},\"nv_layer\":{\"sets\":%llu,\"materialized\":%llu,\"detaches\":%llu,\"failed\":%llu,\"snapshots\":%llu,\"imported\":%llu,\"refused\":%llu,\"producer_wait_max_us\":%llu,\"vram_imported\":%llu,\"vram_unreadable\":%llu,\"covering_offers\":%llu,\"block_linear_imported\":%llu},",
             (unsigned long long)g_nv_layer_sets,(unsigned long long)g_nv_layer_materialized,(unsigned long long)g_nv_layer_detaches,
             (unsigned long long)g_nv_layer_failed,(unsigned long long)g_nv_snapshots,(unsigned long long)g_nv_imported,
@@ -6147,6 +6155,7 @@ int main(int argc, char **argv)
             && i + 1 < argc)
             run_seconds = atoi(argv[++i]);
     }
+    g_shm_damage_enabled=shm_damage_requested();
     g_nv_glass_source=access("/etc/waylandd-nv-glass-source",F_OK)==0;
     g_nv_vram_source=g_nv_glass_source && access("/etc/waylandd-nv-vram-source",F_OK)==0;
     if(g_nv_glass_source && !gpu_socket)gpu_socket=BROOK_GPU_WINDOW_NV_SOCKET;

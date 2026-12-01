@@ -432,6 +432,15 @@ int main(void) {
     xdg_surface_ack_configure(client, surface.xdg_surface, resized);
 
     const unsigned long long skipped=g_shm_damage_skipped,partial=g_shm_damage_partial;
+    assert(!setenv("BROOK_WAYLAND_SHM_DAMAGE","0",1));
+    assert(!shm_damage_requested() && !g_shm_damage_enabled);
+    surface_attach(client,surface.resource,server_buffer,0,0);
+    surface_damage(client,surface.resource,0,0,2,2);
+    surface_commit(client,surface.resource);
+    assert(g_shm_damage_skipped==skipped && g_shm_damage_partial==partial);
+    assert(!setenv("BROOK_WAYLAND_SHM_DAMAGE","1",1));
+    g_shm_damage_enabled=shm_damage_requested();
+    assert(g_shm_damage_enabled);
     const struct brook_view *view=surface.tree.current->value;
     struct brook_image *old_image=view->image;
     // XRGB's ignored high byte does not make a frame visually dirty.
