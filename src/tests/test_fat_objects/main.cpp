@@ -983,7 +983,12 @@ int main(int argc,char** argv){
             Config local{};
             assert(length && ParseLocalRecord({encoded, length}, esp, local) == Error::None);
             Journal published{};
-            assert(FatFsStageVerifiedFeature(0, &featureEsp, local, &published) == 0);
+            uint64_t revision = 23;
+            const auto beforeStale = diskWrites;
+            assert(FatFsStageVerifiedFeature(0, &featureEsp, local, &published, &revision) == -116);
+            assert(diskWrites == beforeStale && !published.revision);
+            revision = 24;
+            assert(FatFsStageVerifiedFeature(0, &featureEsp, local, &published, &revision) == 0);
             const auto afterLocal = diskWrites;
             assert(FatFsStageVerifiedFeature(0, &featureEsp, local) == -116);
             assert(diskWrites == afterLocal && !driveAcquired);

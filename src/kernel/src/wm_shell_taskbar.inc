@@ -571,8 +571,10 @@ bool WmTrayFlyoutVisible()
     return false;
 }
 
+static void WmBuildFeatureCancel();
 void WmTrayFlyoutClose()
 {
+    WmBuildFeatureCancel();
     if (!g_taskbarPopupPin.Is(g_trayFlyout)) g_trayFlyout = WmTrayFlyout::None;
 }
 
@@ -680,6 +682,153 @@ static void WmCalendarNavigate(int32_t x, int32_t y, uint32_t sw, uint32_t sh)
 static uint32_t g_buildPopupFirst;
 static int32_t g_buildScrollRemainder;
 
+struct WmFeatureEdit {
+    uint64_t revision;
+    uint64_t visibleAfter;
+    unsigned index;
+    unsigned length;
+    char value[DesktopBuildFeatures::ValueSize];
+    bool active, visible, replace;
+};
+static WmFeatureEdit g_featureEdit{}, g_featureWrite{};
+static bool g_featureWriting;
+static int g_featureResult;
+
+static void WmBuildFeatureCancel()
+{
+    g_featureEdit = {};
+}
+
+static void WmStageFeatureWorker(void*)
+{
+    const auto& edit = g_featureWrite;
+    const int result = BootStickStageLocalFeature(edit.revision, edit.index, edit.value, edit.length);
+    __atomic_store_n(&g_featureResult, result, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_featureWriting, false, __ATOMIC_RELEASE);
+    CompositorMarkDirty();
+    CompositorWake();
+}
+
+bool WmBuildFeatureKey(const InputEvent& event)
+{
+    auto& edit = g_featureEdit;
+    if (!edit.active) return false;
+    if (event.origin != InputOrigin::LocalDevice || event.type != InputEventType::KeyPress ||
+        event.sequence <= edit.visibleAfter) return true;
+
+    if (event.scanCode == 0x01) WmBuildFeatureCancel();
+    else if (event.scanCode == 0x1c) {
+        if (!edit.visible) return true;
+        if (!features::ValidateValue(features::kFlags[edit.index], {edit.value, edit.length})) {
+            __atomic_store_n(&g_featureResult, -22, __ATOMIC_RELAXED);
+        } else {
+            g_featureWrite = edit;
+            __atomic_store_n(&g_featureWriting, true, __ATOMIC_RELEASE);
+            if (auto* thread = KernelThreadCreate("feature_stage", WmStageFeatureWorker, nullptr, 3)) {
+                WmBuildFeatureCancel();
+                SchedulerAddProcess(thread);
+            } else {
+                __atomic_store_n(&g_featureResult, -12, __ATOMIC_RELAXED);
+                __atomic_store_n(&g_featureWriting, false, __ATOMIC_RELEASE);
+            }
+        }
+    } else if (event.scanCode == 0x0e || (event.ascii >= 32 && event.ascii <= 126)) {
+        if (edit.replace) { edit.length = 0; edit.replace = false; }
+        if (event.scanCode == 0x0e) {
+            if (edit.length) --edit.length;
+        } else if (edit.length + 1 < sizeof(edit.value)) {
+            edit.value[edit.length++] = event.ascii;
+        }
+        edit.value[edit.length] = 0;
+        edit.visible = false;
+        __atomic_store_n(&g_featureResult, 0, __ATOMIC_RELAXED);
+    }
+    CompositorMarkDirty();
+    CompositorWake();
+    return true;
+}
+
+static bool WmFeatureEditable(const features::Flag& flag, bool nvidia, bool intel)
+{
+    const char* name = flag.name;
+    if (flag.platform == features::Platform::Intel) return intel && !strcmp(name, "dell-gpu-prompt-wake");
+    if (flag.platform == features::Platform::Nvidia) return nvidia &&
+        (!strncmp(name, "nv-drm-bar1-", 12) || !strcmp(name, "nv-drm-pages") ||
+         !strcmp(name, "nv-drm-gart-l2cache") || !strcmp(name, "nv-drm-completion-irq") ||
+         !strncmp(name, "nv-gpu-perf-hold", 16));
+    return !strcmp(name, "ext2-writeback-mib") || !strcmp(name, "ext2-stream-io");
+}
+
+static void WmBuildFeatureInfo(DesktopBuildFeatures& view)
+{
+    using namespace features;
+    const auto status = BootFeaturesStatus();
+    if (!status.hasEsp) return;
+    view.shown = true;
+    view.busy = __atomic_load_n(&g_featureWriting, __ATOMIC_ACQUIRE);
+    view.revision = status.journal.revision;
+    view.proposal = status.journal.trial.proposal.generation;
+    const auto phase = status.journal.trial.phase;
+    const bool pending = phase == TrialPhase::Pending || phase == TrialPhase::Booting;
+    const int result = __atomic_load_n(&g_featureResult, __ATOMIC_RELAXED);
+    const char* state = view.busy ? "Saving feature change..." :
+                        result == -22 ? "Enter a valid value." :
+                        result ? "Could not save. Reopen and try again." :
+                        status.safe ? "Safe mode - image defaults" :
+                        phase == TrialPhase::Pending ? "Pending restart" :
+                        phase == TrialPhase::Booting ? "Provisional boot" :
+                        phase == TrialPhase::Kept ? "Kept" :
+                        phase == TrialPhase::Reverted ? "Reverted" : "Image defaults";
+    WmStrCopy(view.state, state, sizeof(view.state));
+    BootText history(view.history, sizeof(view.history));
+    if (view.proposal) {
+        history.Add("Gen "); history.Number(view.proposal);
+        if (phase == TrialPhase::Pending) history.Add(" pending");
+        if (phase == TrialPhase::Booting) history.Add(" booting");
+        if (phase == TrialPhase::Kept) history.Add(" kept");
+        if (phase == TrialPhase::Reverted) history.Add(" reverted");
+        if (status.proposalActor[0]) { history.Add(" / "); history.Add(status.proposalActor); }
+        if (status.proposalRequestedAt) {
+            char date[11]{};
+            RtcFormatDate(date, status.proposalRequestedAt);
+            history.Add(" / "); history.Add(date);
+        }
+    } else history.Add(status.localChanges ? "Select a setting to edit." : "Feature changes unavailable on this boot.");
+    const bool nvidia = NvDrmNodeEnabled(), intel = BdwGopObserveRead().inventory;
+    for (unsigned i = 0; i < kFlagCount; ++i) {
+        view.values[i] = status.selected.saved[i];
+        if (status.localChanges && !view.busy && !pending && WmFeatureEditable(kFlags[i], nvidia, intel))
+            view.editable |= AdmissionMask{1} << i;
+    }
+    view.editing = g_featureEdit.active;
+    if (view.editing) {
+        view.editingIndex = g_featureEdit.index;
+        WmStrCopy(view.proposed, g_featureEdit.value, sizeof(view.proposed));
+    }
+}
+
+static void WmBuildBeginFeatureEdit(const DesktopBuildFeatures& view, unsigned index)
+{
+    using namespace features;
+    auto& edit = g_featureEdit;
+    edit = {};
+    edit.active = true;
+    edit.replace = true;
+    edit.index = index;
+    edit.revision = view.revision;
+    edit.visibleAfter = InputLatestSequence();
+    const auto& flag = kFlags[index];
+    auto value = view.values[index];
+    if (!value.data) value = {flag.currentDefault, Length(flag.currentDefault)};
+    // Offer the opposite of the current switch. The preview can also be
+    // edited directly, including the numeric and program-list inputs.
+    if (flag.kind == Kind::Switch) value = Matches(value, "on") ? Text{"off", 3} : Text{"on", 2};
+    edit.length = unsigned(value.size);
+    for (unsigned i = 0; i < edit.length; ++i) edit.value[i] = value.data[i];
+    g_buildPopupFirst = 0;
+    __atomic_store_n(&g_featureResult, 0, __ATOMIC_RELAXED);
+}
+
 static DesktopBuildInfo WmBuildInformation(uint64_t uptimeMs)
 {
     DesktopBuildInfo info{};
@@ -693,6 +842,7 @@ static DesktopBuildInfo WmBuildInformation(uint64_t uptimeMs)
     if (g_buildPayloadId[0]) WmStrCopy(info.id, g_buildPayloadId, sizeof(info.id));
     else if (kernelKnown) WmStrCopy(info.id, id, sizeof(info.id));
     for (; *id; ++id) if (*id == '+') info.kernelDirty = true;
+    WmBuildFeatureInfo(info.features);
     return info;
 }
 
@@ -707,7 +857,20 @@ static ChromeBuildPopupLayout WmBuildPopupLayout(uint32_t sw, uint32_t sh, const
 
 static void WmBuildPopupNavigate(int32_t x, int32_t y, uint32_t sw, uint32_t sh)
 {
-    const auto layout = WmBuildPopupLayout(sw, sh, WmBuildInformation(ApicTickCount()));
+    const auto info = WmBuildInformation(ApicTickCount());
+    const auto layout = WmBuildPopupLayout(sw, sh, info);
+    if (info.features.editing) return;
+    if (info.features.shown && layout.body.contains(x, y)) {
+        const auto row = DesktopDiskPageFirst(g_buildPopupFirst, layout.totalRows, layout.pageRows) +
+                         unsigned((y - layout.body.y) / layout.rowHeight);
+        if (row >= DesktopBuildFeatures::HeaderRows) {
+            const auto index = (row - DesktopBuildFeatures::HeaderRows) / 2;
+            if (index < features::kFlagCount && (info.features.editable & (features::AdmissionMask{1} << index))) {
+                WmBuildBeginFeatureEdit(info.features, index);
+                return;
+            }
+        }
+    }
     const int64_t step = layout.previous.contains(x, y) ? -int64_t(layout.pageRows) :
                          layout.next.contains(x, y) ? int64_t(layout.pageRows) : 0;
     if (step)
@@ -717,6 +880,7 @@ static void WmBuildPopupNavigate(int32_t x, int32_t y, uint32_t sw, uint32_t sh)
 bool WmBuildFlyoutScroll(int32_t x, int32_t y, int delta120, uint32_t sw, uint32_t sh)
 {
     if (WmTaskbarPopupAt(x, y, sw, sh) != TaskbarPopup::Build) return false;
+    if (g_featureEdit.active) return true;
     const auto layout = WmBuildPopupLayout(sw, sh, WmBuildInformation(ApicTickCount()));
     const int64_t movement = g_buildScrollRemainder + int64_t(delta120);
     g_buildScrollRemainder = int32_t(movement % 120);
@@ -787,6 +951,7 @@ bool WmTrayFlyoutPress(int32_t mx, int32_t my, uint32_t sw, uint32_t sh)
     }
     if ((g_trayFlyout == WmTrayFlyout::None || g_taskbarPopupPin.Is(g_trayFlyout)) &&
         next == WmTrayFlyout::None) return false;
+    WmBuildFeatureCancel();
     g_trayFlyout = next == g_trayFlyout ? WmTrayFlyout::None : next;
     if (g_trayFlyout != WmTrayFlyout::None) {
         if (g_trayFlyout == WmTrayFlyout::Calendar) g_calendarMonth = {};
@@ -1061,6 +1226,11 @@ static void WmCaptureTrayFlyout(const WmShellSurface& surface, uint32_t sw, uint
         snapshot.buildPopup = true;
         snapshot.buildLayout = layout;
         snapshot.buildInfo = info;
+        if (g_featureEdit.active && !g_featureEdit.visible &&
+            layout.pageRows >= DesktopBuildFeatures::PreviewRows(g_featureEdit.length, layout.columns)) {
+            g_featureEdit.visibleAfter = InputLatestSequence();
+            g_featureEdit.visible = true;
+        }
         snapshot.buildNotes = g_buildNotes;
         if (layout.pageRows)
             g_buildPopupFirst = DesktopDiskPageFirst(g_buildPopupFirst, layout.totalRows, layout.pageRows);

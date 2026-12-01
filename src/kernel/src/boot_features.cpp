@@ -119,6 +119,7 @@ void BootFeaturesInspect() {
     g_status.signedRequests = g_hasSigner;
     if (!g_present) return;
     g_status.safe = g_files.safe != 0;
+    g_status.localChanges = g_status.rootStick && !g_status.safe;
     if (g_files.safe) {
         KPrintf("features: safe boot requested; using image defaults\n");
         return;

@@ -19,6 +19,7 @@
 #include "gpt.h"
 #include "mount_namespace.h"
 #include "serial.h"
+#include "rtc.h"
 #include "sync/kmutex.h"
 #include "kprintf.h"
 #include "fatfs_glue.h"
@@ -533,6 +534,58 @@ int BootStickCommitFeatureKeep(const features::Journal& expected, const features
         return FatFsCommitFeatureKeep(drive, partition, expected, kept, origin);
     });
     if (!result) BootFeaturesPublishJournal({expected.revision + 1, kept});
+    KMutexUnlock(&g_lock);
+    return result;
+}
+
+int BootStickStageLocalFeature(uint64_t expectedRevision, unsigned index, const char* value, uint32_t length) {
+    using namespace features;
+    if (index >= kFlagCount || !ValidateValue(kFlags[index], {value, length})) return -22;
+    KMutexLock(&g_lock);
+    const int result = [&] {
+        const auto status = BootFeaturesStatus();
+        if (!status.localChanges || !g_enabled || !g_stickPresent) return -19;
+        if (status.journal.revision != expectedRevision ||
+            status.journal.trial.phase == TrialPhase::Pending ||
+            status.journal.trial.phase == TrialPhase::Booting) return -116;
+        uint64_t generation = status.journal.trial.proposal.generation;
+        if (status.journal.trial.good.generation > generation) generation = status.journal.trial.good.generation;
+        if (status.selected.generation > generation) generation = status.selected.generation;
+        if (generation == ~uint64_t{0}) return -116;
+
+        char payload[kPayloadMax];
+        uint32_t used = 0;
+        for (unsigned i = 0; i < kFlagCount; ++i) {
+            const Text option = i == index ? Text{value, length} : status.selected.saved[i];
+            if (!option.data) continue;
+            const char* name = kFlags[i].name;
+            const auto keyBytes = Length(name);
+            if (keyBytes + option.size + 2 > sizeof(payload) - used) return -7;
+            memcpy(payload + used, name, keyBytes);
+            used += keyBytes;
+            payload[used++] = '=';
+            memcpy(payload + used, option.data, option.size);
+            used += option.size;
+            payload[used++] = '\n';
+        }
+
+        uint8_t record[kRecordMax];
+        const auto bytes = EncodeLocalRecord(record, sizeof(record), g_stick.partitionGuid,
+                                             generation + 1, RtcNow(), {"local-desktop", 13}, {payload, used});
+        Config proposal{};
+        if (!bytes || ParseLocalRecord({record, bytes}, g_stick.partitionGuid, proposal) != Error::None)
+            return -22;
+        Journal published{};
+        const int staged = WithPrivateFeatureEsp([&](uint8_t drive, Device* partition) {
+            return FatFsStageVerifiedFeature(drive, partition, proposal, &published, &expectedRevision);
+        });
+        if (!staged) {
+            BootFeaturesPublishJournal(published, &proposal);
+            KPrintf("features: staged local generation=%lu setting=%s\n",
+                    static_cast<unsigned long>(proposal.generation), kFlags[index].name);
+        }
+        return staged;
+    }();
     KMutexUnlock(&g_lock);
     return result;
 }

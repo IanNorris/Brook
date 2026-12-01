@@ -1,5 +1,6 @@
 #pragma once
 #include "desktop_calendar.h"
+#include "../../shared/update/feature_flag_boot.h"
 #include <stdint.h>
 
 namespace brook {
@@ -22,12 +23,27 @@ struct DesktopBuildProvenance {
     bool dirty;
 };
 
+struct DesktopBuildFeatures {
+    static constexpr unsigned HeaderRows = 3;
+    static constexpr unsigned ValueSize = 257;
+    features::Text values[features::kFlagCount];
+    features::AdmissionMask editable;
+    uint64_t revision, proposal;
+    unsigned editingIndex;
+    char state[48], history[96], proposed[ValueSize];
+    bool shown, editing, busy;
+    static unsigned PreviewRows(unsigned bytes, unsigned columns) {
+        return HeaderRows + 2 + (bytes && columns ? (bytes + columns - 1) / columns : 1);
+    }
+};
+
 struct DesktopBuildInfo {
     char id[BuildIdCapacity];
     char kernelCommit[BuildCommitCapacity];
     DesktopBuildProvenance initrd;
     uint64_t generation, uptimeSeconds;
     bool kernelDirty;
+    DesktopBuildFeatures features;
 };
 
 inline bool DesktopBuildCommitValid(const char* text, unsigned length) {

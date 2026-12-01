@@ -9,6 +9,8 @@ void BootStickStatusLine();
 namespace features { struct Journal; struct TrialState; enum class Origin; }
 int BootStickCommitFeatureKeep(const features::Journal& expected, const features::TrialState& kept,
                                features::Origin origin);
+// Runs on the feature worker after the compositor accepts the displayed edit.
+int BootStickStageLocalFeature(uint64_t expectedRevision, unsigned index, const char* value, uint32_t length);
 // usbN index of the disk holding the loader's boot partition, or -1.
 struct Device;
 Device* BootStickPartition(int* refusal=nullptr);

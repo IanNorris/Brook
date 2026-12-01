@@ -1088,7 +1088,7 @@ struct FeatureFatJournal {
         }) == FR_OK;
     }
 
-    int StageVerified(const features::Config& proposal, features::Journal* published) {
+    int StageVerified(const features::Config& proposal, features::Journal* published, const uint64_t* expectedRevision) {
         using namespace features;
         JournalBytes bytes[2]{};
         BrookUpdateSize lengths[2]{};
@@ -1097,7 +1097,8 @@ struct FeatureFatJournal {
         if (a == JournalRead::Error || b == JournalRead::Error) return -FVFS_EIO;
         const auto journal = NewestJournal({bytes[0], lengths[0]}, {bytes[1], lengths[1]});
         if ((!journal.revision && (a != JournalRead::Missing || b != JournalRead::Missing)) ||
-            journal.revision == ~uint64_t{0}) return -116;
+            journal.revision == ~uint64_t{0} ||
+            (expectedRevision && *expectedRevision != journal.revision)) return -116;
 
         const auto proposed = Identify(proposal);
         auto pending = journal.trial;
@@ -1166,12 +1167,12 @@ int FatFsCommitFeatureKeep(uint8_t pdrv, Device* device, const features::Journal
 }
 
 int FatFsStageVerifiedFeature(uint8_t pdrv, Device* device, const features::Config& proposal,
-                            features::Journal* published) {
+                            features::Journal* published, const uint64_t* expectedRevision) {
     if (pdrv >= FF_VOLUMES || pdrv > 9 || (proposal.origin != features::Origin::SignedRemote &&
          proposal.origin != features::Origin::LocalDesktop) ||
         !proposal.raw || !proposal.bytes || proposal.bytes > BootFeatureRecordMax || !proposal.generation)
         return -FVFS_EINVAL;
-    return WithPrivateFeatureFat(pdrv, device, [&](FeatureFatJournal& files) { return files.StageVerified(proposal, published); });
+    return WithPrivateFeatureFat(pdrv, device, [&](FeatureFatJournal& files) { return files.StageVerified(proposal, published, expectedRevision); });
 }
 
 bool FatFsMountPrivateRecovery(uint8_t pdrv,Device* expected,FatPrivateMount** out)

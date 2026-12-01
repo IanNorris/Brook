@@ -11,6 +11,7 @@ struct BootFeatureStatus {
     features::Origin proposalOrigin = features::Origin::Image;
     bool safe = false;
     bool signedRequests = false;
+    bool localChanges = false;
     bool hasEsp = false;
     bool rootStick = false;
     uint8_t esp[16]{};
