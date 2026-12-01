@@ -127,7 +127,6 @@ extern "C" uint8_t MouseGetButtons();
 extern "C" bool MouseIsAvailable();
 extern "C" void MouseSetPosition(int32_t x, int32_t y);
 extern "C" void MouseSetButtons(uint8_t buttons);
-extern "C" bool InputRegister(brook::InputDevice* dev);
 extern "C" void InputWakeWaiters();
 
 // Strace functions (defined in syscall.cpp)
@@ -8919,10 +8918,11 @@ void DebugHandleCommand(const char* cmd, uint32_t len)
         static uint8_t s_injectButtons = 0; // held injected mouse buttons (bit 0 left, 1 right, 2 middle)
         if (!s_debugRegistered) {
             s_debugInput.ops = &s_debugOps;
-            s_debugInput.head = 0;
-            s_debugInput.tail = 0;
-            InputRegister(&s_debugInput);
-            s_debugRegistered = true;
+            s_debugRegistered = InputRegisterSynthetic(&s_debugInput);
+            if (!s_debugRegistered) {
+                DebugChannelSend("ERR: synthetic input device unavailable\n");
+                return;
+            }
         }
 
         // inject click X Y — move mouse and click at absolute coordinates

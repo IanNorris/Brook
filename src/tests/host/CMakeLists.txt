@@ -859,6 +859,9 @@ add_host_test(test_launch_feedback)
 target_compile_options(test_launch_feedback PRIVATE "-iquote${BROOK_ROOT}/src/kernel/src")
 
 add_host_test(test_input_preferences)
+add_host_test(test_input_origin "${BROOK_ROOT}/src/kernel/src/input.cpp")
+target_compile_options(test_input_origin PRIVATE -DBROOK_HOST_TEST
+    "-iquote${BROOK_ROOT}/src/kernel/src" "-iquote${BROOK_ROOT}/src/shared/inc_km")
 add_host_test(test_cursor_composition)
 target_compile_options(test_cursor_composition PRIVATE "-iquote${BROOK_ROOT}/src/kernel/src")
 
