@@ -6,6 +6,7 @@
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <sys/epoll.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -41,6 +42,38 @@ static void require_blocked(int report)
 {
     struct pollfd awaited = {.fd = report, .events = POLLIN};
     assert(poll(&awaited, 1, 80) == 0);
+}
+
+// A default SIGCHLD must leave a descriptor wait in progress, while a
+// caught SIGCHLD interrupts epoll even when its handler uses SA_RESTART.
+static void child_exit_while_polling(int epoll, int caught)
+{
+    struct sigaction action = {.sa_handler = caught ? got_signal : SIG_DFL,
+                               .sa_flags = caught ? SA_RESTART : 0};
+    assert(sigemptyset(&action.sa_mask) == 0);
+    assert(sigaction(SIGCHLD, &action, NULL) == 0);
+    handled = 0;
+    int gate[2];
+    assert(pipe(gate) == 0);
+    pid_t child = fork();
+    assert(child >= 0);
+    if (child == 0) {
+        char start;
+        assert(close(gate[1]) == 0 && read(gate[0], &start, 1) == 1);
+        usleep(20000);
+        _exit(0);
+    }
+    assert(close(gate[0]) == 0 && write(gate[1], "R", 1) == 1);
+    struct epoll_event ready;
+    int result = epoll_wait(epoll, &ready, 1, 120);
+    int error = errno;
+    if (caught)
+        assert(result == -1 && error == EINTR && handled);
+    else
+        assert(result == 0 && !handled);
+    int status;
+    assert(waitpid(child, &status, 0) == child && status == 0);
+    assert(close(gate[1]) == 0);
 }
 
 enum outcome { RELEASE, INTERRUPT, RESTART };
@@ -144,6 +177,15 @@ int main(int argc, char **argv)
     path = argv[1];
     int fd = open(path, O_CREAT | O_EXCL | O_RDWR, 0600);
     assert(fd >= 0 && close(fd) == 0);
+    int epoll = epoll_create1(EPOLL_CLOEXEC);
+    assert(epoll >= 0);
+    child_exit_while_polling(epoll, 0);
+    child_exit_while_polling(epoll, 1);
+    assert(close(epoll) == 0);
+    struct sigaction def = {.sa_handler = SIG_DFL};
+    assert(sigemptyset(&def.sa_mask) == 0 && sigaction(SIGCHLD, &def, NULL) == 0);
+    handled = 0;
+    puts("RECORD_LOCKS epoll default and caught SIGCHLD passed");
     ofd_aliases();
     puts("RECORD_LOCKS shared-description and mixed-owner queries passed");
     for (enum outcome outcome = RELEASE; outcome <= RESTART; ++outcome) {
