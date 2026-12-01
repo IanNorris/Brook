@@ -117,7 +117,7 @@ static const Backend kFakeBe{&g_fake,
         if (f->fail_destroy) return false;
         f->vas.erase(v); ++f->destroyed; return true;
     },
-    [](void* c, uint32_t v, uint64_t va, Aper a, uint64_t backing, uint64_t off, uint64_t bytes, uint8_t kind) {
+    [](void* c, uint32_t v, uint64_t va, Aper a, uint64_t backing, uint64_t off, uint64_t bytes, uint8_t kind, bool) {
         auto* f = static_cast<Fake*>(c);
         auto& t = f->vas[v];
         for (uint64_t o = 0; o < bytes; o += kPage) {
@@ -310,7 +310,7 @@ static void TestConcurrentVmIsolation(DeviceInfo dev) {
         return true;  // checked quiescence in this host backend
     };
     be.vas_map = [](void* context, uint32_t id, uint64_t va, Aper aperture,
-                    uint64_t backing, uint64_t offset, uint64_t bytes, uint8_t kind) {
+                    uint64_t backing, uint64_t offset, uint64_t bytes, uint8_t kind, bool) {
         assert(aperture == Aper::Vram);
         auto& s = static_cast<ConcurrentVmBackend*>(context)->State(id);
         return s.pages.Map(va, backing + offset, bytes, 21, nvgsp::Aperture::Video, kind, s.writes);
@@ -1401,6 +1401,18 @@ static void TestBar1Pool() {
 }
 
 int main() {
+    {
+        Bo bo{};
+        bo.domain = GEM_DOMAIN_GART | GEM_DOMAIN_NO_SHARE | GEM_DOMAIN_MAPPABLE;
+        bo.size = 64ull << 10;
+        assert(!CacheGartBo(bo));
+        bo.size *= 2;
+        assert(CacheGartBo(bo));
+        bo.domain |= GEM_DOMAIN_COHERENT;
+        assert(!CacheGartBo(bo));
+        bo.domain = GEM_DOMAIN_GART | GEM_DOMAIN_MAPPABLE;
+        assert(!CacheGartBo(bo));
+    }
     TestBar1Pool();
     TestFixedBarOverflow();
     TestBar1ProgramFilter();

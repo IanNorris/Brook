@@ -184,7 +184,7 @@ struct Backend {
     bool (*vas_destroy)(void* ctx, uint32_t vas);
     // Map [va, va+bytes) onto the BO backing at `offset` (VRAM: pa+offset; Sys: the cookie's pages).
     bool (*vas_map)(void* ctx, uint32_t vas, uint64_t va, Aper aper, uint64_t backing, uint64_t offset,
-                    uint64_t bytes, uint8_t kind);
+                    uint64_t bytes, uint8_t kind, bool cache_sysmem);
     // Unmap; sparse=true leaves the range sparse (reads 0, writes dropped) instead of invalid.
     bool (*vas_unmap)(void* ctx, uint32_t vas, uint64_t va, uint64_t bytes, bool sparse);
     bool (*vas_flush)(void* ctx, uint32_t vas);   // MMU invalidate after a batch of PTE writes
@@ -231,6 +231,14 @@ struct Bo {
     Aper aper() const { return (domain & GEM_DOMAIN_VRAM) ? Aper::Vram : Aper::Sys; }
     uint8_t kind() const { return uint8_t((tile_flags >> 8) & 0xff); }
 };
+// Keep shareable/imported GART (including display inputs), explicit CPU
+// coherence allocations and small control BOs volatile. The nouveau ABI has
+// no dedicated usage field for private CPU-polled allocations.
+inline bool CacheGartBo(const Bo& bo) {
+    constexpr uint64_t controlBytes = 64ull << 10;
+    return bo.aper() == Aper::Sys && (bo.domain & GEM_DOMAIN_NO_SHARE) &&
+           !(bo.domain & GEM_DOMAIN_COHERENT) && !bo.shared && bo.size > controlBytes;
+}
 // bo = handle, 0 for a sparse region. kind and split are diagnostics only (`nv-gsp vm census`):
 // the PTE kind the MAP wrote, and a remnant of a partial unmap (its large leaves may be demoted).
 struct Mapping { uint64_t va, range, bo_offset; uint32_t bo; bool sparse; uint8_t kind = 0; bool split = false; };
@@ -904,7 +912,8 @@ inline int64_t BindApply(File& f, const BindOp& o) {
         Bo* b = FindBo(f, o.handle);
         if (!b) return kENOENT;
         const uint8_t kind = BindKind(f, o, *b);
-        if (!f.be->vas_map(f.be->ctx, f.vas, va, b->aper(), b->backing, o.bo_offset, o.range, kind)) {
+        if (!f.be->vas_map(f.be->ctx, f.vas, va, b->aper(), b->backing, o.bo_offset, o.range, kind,
+                           CacheGartBo(*b))) {
             // A failed backend operation might have published a prefix even
             // with no software mapping. Never recycle that BO in this VAS.
             RetainUntilInvalidate(f, *b);

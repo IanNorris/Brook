@@ -191,7 +191,7 @@ static nvdrm::Backend RigBackend() {
     be.sys_free = [](void*, uint64_t) {};
     be.vas_create = [](void*, uint64_t, uint64_t, uint32_t* v) { *v = 1; return true; };
     be.vas_destroy = [](void*, uint32_t) { return true; };
-    be.vas_map = [](void*, uint32_t, uint64_t va, nvdrm::Aper a, uint64_t backing, uint64_t off, uint64_t bytes, uint8_t kind) {
+    be.vas_map = [](void*, uint32_t, uint64_t va, nvdrm::Aper a, uint64_t backing, uint64_t off, uint64_t bytes, uint8_t kind, bool) {
         VmPageWrites w; const bool sys = a == nvdrm::Aper::Sys;
         return VmPages(g_rig->tables.b).Map(va, sys ? (backing << 20) + off : backing + off, bytes, sys ? 12 : 21,
                                             sys ? Aperture::SysCoh : Aperture::Video, kind, w); };

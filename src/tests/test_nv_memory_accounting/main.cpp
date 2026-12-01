@@ -73,7 +73,7 @@ int main() {
     };
     be.vas_create = [](void* ctx, uint64_t, uint64_t, uint32_t* vas) { *vas = ++static_cast<Fake*>(ctx)->vas; return true; };
     be.vas_destroy = [](void* ctx, uint32_t) { return !static_cast<Fake*>(ctx)->fail_destroy; };
-    be.vas_map = [](void*, uint32_t, uint64_t, Aper, uint64_t, uint64_t, uint64_t, uint8_t) { return true; };
+    be.vas_map = [](void*, uint32_t, uint64_t, Aper, uint64_t, uint64_t, uint64_t, uint8_t, bool) { return true; };
     be.vas_unmap = [](void*, uint32_t, uint64_t, uint64_t, bool) { return true; };
     be.vas_flush = [](void*, uint32_t) { return true; };
     be.memory_stats = [](void* ctx, MemoryStats* out) {

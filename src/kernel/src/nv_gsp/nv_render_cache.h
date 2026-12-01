@@ -12,6 +12,7 @@ inline constexpr uint32_t kSysMembar = 0x05u << 27;
 inline constexpr uint32_t kSysmemL2Invalidate = 0x0eu << 27;
 inline constexpr uint32_t kL2FlushDirty = 0x10u << 27;
 inline constexpr uint32_t kGpuPushSlots = 128;
+inline constexpr uint32_t kUncachedPushSlotBytes = 64;
 inline constexpr uint32_t kCachedPushSlotBytes = 128;
 inline constexpr uint32_t kCachedPushBytes = kGpuPushSlots * kCachedPushSlotBytes;
 inline constexpr uint32_t kGpuNoPrefetch = 1u << 31;
@@ -43,12 +44,15 @@ inline uint32_t* EmitRenderFence(uint32_t* push, uint64_t address, uint32_t seq,
     *push++ = h::SEM_EXECUTE_RELEASE | h::SEM_EXECUTE_RELEASE_WFI |
               (timestamp ? h::SEM_EXECUTE_RELEASE_TIMESTAMP : 0);
     if (notify) {
+        // Order the volatile semaphore store before the IRQ wakes its CPU poller.
+        push = EmitHostMemOp(push, kSysMembar);
         *push++ = h::IncHeader(0, h::NON_STALL_INTERRUPT, 1);
         *push++ = 0;
     }
     return push;
 }
-static_assert((5 + 2 + 5 + 5 + 8) * sizeof(uint32_t) <= kCachedPushSlotBytes);
+static_assert(13 * sizeof(uint32_t) <= kUncachedPushSlotBytes);
+static_assert((5 + 2 + 5 + 5 + 13) * sizeof(uint32_t) <= kCachedPushSlotBytes);
 
 struct CachedSubmitFence {
     uint32_t last = 0;

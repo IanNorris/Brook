@@ -29,6 +29,20 @@ constexpr uint32_t TuringVfnLeafMask(uint32_t vector) {
     return uint32_t(1) << (vector % 32);
 }
 
+// NV_PCFG (0x088000) + NV_XVE_CYA_2 (0x704). Plain PCI MSI
+// consumes the write as an EOI; MSI-X uses the VFN retrigger path.
+constexpr uint32_t kTuringMsiRearm = 0x088704u;
+
+inline void AckTuringCompletion(volatile uint32_t* topDisable, volatile uint32_t* leaf,
+                                volatile uint32_t* topEnable, volatile uint32_t* rearm,
+                                uint32_t topBit, uint32_t leafBit) {
+    *topDisable = topBit;
+    if (rearm) *rearm = 0;
+    *leaf = leafBit;
+    *topEnable = topBit;
+    (void)*topEnable;
+}
+
 constexpr uint32_t kVfnTopStatus = 0xb81600u;
 constexpr uint32_t kVfnTopEnable = 0xb81608u;
 constexpr uint32_t kVfnTopDisable = 0xb81610u;
