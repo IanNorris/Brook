@@ -20,14 +20,20 @@ settings. Keep Dell defaults and storage barriers as shipped. Treat key files, r
 other trust or recovery configuration as separate from experiments. Audit
 the actual set manifests and marker values as each consumer migrates.
 
-**Persistence and trust.** Keep the known-good and proposed signed
-`FEATURES.CFG` generations on the ESP, with a separate two-copy lifecycle
-journal. Each signed record binds the ESP GUID, generation, actor ID, request
-time and typed values. Write through the existing boot-stick gate, flush and
-read back before publishing the journal update. The kernel uses the public
-key from the selected boot payload and verifies the exact record digest
-named by the journal. Invalid, torn or conflicting metadata never admits a
-proposal. Restoring an entire older ESP is outside the generation guarantee.
+**Persistence and trust.** Keep known-good and proposed values on the ESP,
+with a separate two-copy lifecycle journal. The local desktop broker can
+commit a typed request after a physical confirmation in the Build popup.
+The broker supplies the local actor, timestamp and ESP identity. It needs
+no host connection. Local and remote record formats and write lanes are
+distinct. Remote bridge requests require an authenticated operator and an
+ESP-bound Ed25519 signature. Match the exact selected record digest in the
+lifecycle journal and verify remote signatures against the boot payload's
+configured public key. Flush and read back before publishing a change.
+The writer must enforce the local-only lane, including when another boot
+update is armed. The existing generic RTX write window is device-scoped,
+so it cannot provide this separation by itself. Image defaults and the
+boot-set update and PREV trust chain keep their existing trust policy.
+Safe mode bypasses the local and remote overrides.
 
 **Provisional boots.** Before applying a proposed generation, durably record
 its one attempt and boot identity. An unconsumed proposal may boot once.
@@ -41,15 +47,17 @@ the abandoned proposal as reverted. Reset and undo create new generations
 and use the same admission and trial rules for boot changes.
 
 **Operator controls and history.** Ian can change values and undo a change
-in Features in the Build popup. The operator's signing service authenticates
-the request and signs the typed change without giving the shell a private
-key or ESP write access. Bridge `features list|set|reset`, the popup and
-Mission Control share generation receipts. Runtime changes apply live through
+in Features in the Build popup. A kernel-mediated confirmation is tied to
+the exact settings preview and accepts physical input. The broker writes
+only feature records and the lifecycle journal. The bridge's input
+injection and generic update paths cannot approve local changes.
+Bridge `features list|set|reset`, the popup and Mission Control share
+generation receipts. Runtime changes apply live through
 the subsystem hook and undo reapplies the prior value. The history shows who
 changed each value, when, and whether it is pending, kept or reverted.
 Record current and previous values along with admission refusals and pending
-restart state. Keep and Revert lifecycle receipts are recorded by Brook,
-while the signed request supplies the original actor and timestamp.
+restart state. Brook records Keep and Revert, along with the original
+request origin, actor, time, changed keys and before/after values.
 
 **Landing order.** Start from main with the shared registry and checked
 decoder. Then add boot handoff, signed storage and safe boot, and migrate the

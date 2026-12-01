@@ -107,6 +107,44 @@ void Decode() {
     assert(ParseRecord(View(oversized), esp, Check, signer, config) == Error::Format);
 }
 
+void LocalAndRemoteLanes() {
+    uint8_t local[kRecordMax]{};
+    constexpr char changes[] = "nv-drm-pages=64k\n";
+    const auto bytes = EncodeLocalRecord(local, sizeof(local), esp, 12, 1796083200,
+                                         {"ian", 3}, {changes, sizeof(changes) - 1});
+    assert(bytes);
+    Config config;
+    assert(ParseLocalRecord({local, bytes}, esp, config) == Error::None);
+    assert(config.origin == Origin::LocalDesktop && config.generation == 12);
+    assert(Matches(config.actor, "ian") && Matches(config.saved[Index("nv-drm-pages")], "64k"));
+    const auto localRef = Identify(config);
+    TrialState localTrial{};
+    assert(Stage(localTrial, localRef));
+    const auto localAttempt = PlanBoot(localTrial, localRef, 5, BootMode::Normal);
+    assert(localAttempt.provisional && Same(Effective(localAttempt, true), localRef));
+    auto localBoot = localAttempt.next;
+    assert(!Keep(localBoot, localRef, 5, {119999, true, false}));
+    assert(Keep(localBoot, localRef, 5, {120000, true, false}));
+
+    assert(ParseRecord({local, bytes}, esp, Check, signer, config) == Error::Format);
+    assert(Select({local, bytes}, {}, esp, Check, signer, false).first == Error::Format);
+    const auto signedRemote = Sign(12, changes);
+    assert(ParseLocalRecord(View(signedRemote), esp, config) == Error::Format);
+    assert(ParseRecord(View(signedRemote), esp, Check, signer, config) == Error::None);
+    assert(config.origin == Origin::SignedRemote && !Same(Identify(config), localRef));
+
+    const uint8_t otherEsp[16] = {99};
+    assert(ParseLocalRecord({local, bytes}, otherEsp, config) == Error::Target);
+    assert(ParseLocalRecord({local, bytes - 1}, esp, config) == Error::Format);
+    local[kHeaderBytes] ^= 1;
+    assert(ParseLocalRecord({local, bytes}, esp, config) == Error::Checksum);
+    constexpr char invalid[] = "nv-drm-pages=32m\n";
+    assert(!EncodeLocalRecord(local, sizeof(local), esp, 13, 1796083201,
+                              {"ian", 3}, {invalid, sizeof(invalid) - 1}));
+    assert(!EncodeLocalRecord(local, 1, esp, 13, 1796083201, {"ian", 3}, {}));
+    assert(!EncodeLocalRecord(local, sizeof(local), esp, 13, 1796083201, {nullptr, 3}, {}));
+}
+
 void Recovery() {
     const auto prior = Sign(9, "nv-drm-pages=64k\n");
     auto latest = Sign(10, "nv-drm-pages=2m\n");
@@ -207,6 +245,7 @@ int main() {
     crypto_ed25519_key_pair(secret, signer, seed);
     Defaults();
     Decode();
+    LocalAndRemoteLanes();
     Recovery();
     ProvisionalBoot();
     TornTrialJournal();

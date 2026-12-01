@@ -148,7 +148,9 @@ inline bool ValidateValue(const Flag& flag, Text value) {
 
 // A configuration points into its validated immutable backing record.
 // An empty present value is distinct from an absent key.
+enum class Origin { Image, LocalDesktop, SignedRemote };
 struct Config {
+    Origin origin = Origin::Image;
     uint64_t generation = 0;
     uint64_t requestedAt = 0;
     Text actor;
@@ -156,7 +158,7 @@ struct Config {
     const uint8_t* raw = nullptr;
     size_t bytes = 0;
 };
-enum class Error { None, Missing, Format, Target, Signature, Key, Value, Duplicate };
+enum class Error { None, Missing, Format, Target, Signature, Checksum, Key, Value, Duplicate };
 
 // "BRKFEAT2" is the signed domain and format version. Header fields are LE
 // generation[8], ESP GUID[16], payload size[4], reserved zero[4], request
@@ -164,25 +166,31 @@ enum class Error { None, Missing, Format, Target, Signature, Key, Value, Duplica
 // Ed25519 signature of the header plus exact payload.
 inline constexpr size_t kActorBytes = 32;
 inline constexpr size_t kHeaderBytes = 80, kSignatureBytes = 64, kPayloadMax = 4096;
+inline constexpr size_t kLocalChecksumBytes = 4;
 inline constexpr size_t kRecordMax = kHeaderBytes + kPayloadMax + kSignatureBytes;
 struct Record { const uint8_t* data; size_t size; };
 using Verify = bool (*)(void* context, const uint8_t* message, size_t size, const uint8_t* signature);
 
-inline Error ParseRecord(Record record, const uint8_t esp[16], Verify verify, void* ctx, Config& result) {
-    result = {};
+namespace detail {
+inline Error CheckEnvelope(Record record, const uint8_t esp[16], const char* magic,
+                           size_t trailer, size_t& message) {
     const auto* data = record.data;
     if (!data || !record.size) return Error::Missing;
-    if (record.size < kHeaderBytes + kSignatureBytes || record.size > kRecordMax ||
-        !BrookUpdateEqual(data, reinterpret_cast<const uint8_t*>("BRKFEAT2"), 8) ||
+    if (record.size < kHeaderBytes + trailer || record.size > kHeaderBytes + kPayloadMax + trailer ||
+        !BrookUpdateEqual(data, reinterpret_cast<const uint8_t*>(magic), 8) ||
         !BrookUpdateGet64(data + 8) || BrookUpdateGet32(data + 36) ||
         !BrookUpdateGet64(data + 40)) return Error::Format;
     const size_t payload = BrookUpdateGet32(data + 32);
-    if (payload != record.size - kHeaderBytes - kSignatureBytes) return Error::Format;
-    if (!BrookUpdateEqual(data + 16, esp, 16)) return Error::Target;
-    const size_t message = kHeaderBytes + payload;
-    if (!verify || !verify(ctx, data, message, data + message)) return Error::Signature;
+    if (payload != record.size - kHeaderBytes - trailer) return Error::Format;
+    if (!esp || !BrookUpdateEqual(data + 16, esp, 16)) return Error::Target;
+    message = kHeaderBytes + payload;
+    return Error::None;
+}
 
+inline Error DecodeValues(Record record, size_t message, Origin origin, Config& result) {
+    const auto* data = record.data;
     Config parsed{};
+    parsed.origin = origin;
     const auto* text = reinterpret_cast<const char*>(data);
     const char* actor = text + 48;
     size_t actorLength = 0;
@@ -215,6 +223,54 @@ inline Error ParseRecord(Record record, const uint8_t esp[16], Verify verify, vo
     parsed.bytes = record.size;
     result = parsed;
     return Error::None;
+}
+
+} // namespace detail
+
+inline Error ParseRecord(Record record, const uint8_t esp[16], Verify verify, void* ctx, Config& result) {
+    result = {};
+    size_t message = 0;
+    const auto error = detail::CheckEnvelope(record, esp, "BRKFEAT2", kSignatureBytes, message);
+    if (error != Error::None) return error;
+    if (!verify || !verify(ctx, record.data, message, record.data + message)) return Error::Signature;
+    return detail::DecodeValues(record, message, Origin::SignedRemote, result);
+}
+
+// Only read this format from the local-only journal. The checksum detects
+// interrupted writes and is never accepted as proof of remote authorization.
+inline Error ParseLocalRecord(Record record, const uint8_t esp[16], Config& result) {
+    result = {};
+    size_t message = 0;
+    const auto error = detail::CheckEnvelope(record, esp, "BRKLOC01", kLocalChecksumBytes, message);
+    if (error != Error::None) return error;
+    if (BrookUpdateGet32(record.data + message) != BrookUpdateCrc(record.data, message))
+        return Error::Checksum;
+    return detail::DecodeValues(record, message, Origin::LocalDesktop, result);
+}
+
+// Inputs come from the trusted desktop writer after confirmation. In
+// particular, the desktop broker supplies the actor and clock, rather than
+// taking them from the dialog request.
+inline size_t EncodeLocalRecord(uint8_t* out, size_t capacity, const uint8_t esp[16],
+                                uint64_t generation, uint64_t timestamp, Text actor, Text payload) {
+    if (!out || !esp || !generation || !timestamp || !actor.data || !actor.size ||
+        actor.size >= kActorBytes || (!payload.data && payload.size) || payload.size > kPayloadMax) return 0;
+    const auto message = kHeaderBytes + payload.size;
+    const auto total = message + kLocalChecksumBytes;
+    if (capacity < total) return 0;
+
+    for (size_t i = 0; i < kHeaderBytes; ++i) out[i] = 0;
+    for (size_t i = 0; i < 8; ++i) out[i] = "BRKLOC01"[i];
+    BrookUpdatePut64(out + 8, generation);
+    for (size_t i = 0; i < 16; ++i) out[16 + i] = esp[i];
+    BrookUpdatePut32(out + 32, uint32_t(payload.size));
+    BrookUpdatePut64(out + 40, timestamp);
+    for (size_t i = 0; i < actor.size; ++i) out[48 + i] = uint8_t(actor.data[i]);
+    for (size_t i = 0; i < payload.size; ++i) out[kHeaderBytes + i] = uint8_t(payload.data[i]);
+    BrookUpdatePut32(out + message, BrookUpdateCrc(out, message));
+
+    Config validated{};
+    return ParseLocalRecord({out, total}, esp, validated) == Error::None ? total : 0;
 }
 
 struct Selection {
