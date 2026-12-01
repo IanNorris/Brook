@@ -15,6 +15,7 @@ bool g_capsetSawUserPointer;
 brook::Vnode* g_espRoot;
 brook::BootGuardSlot g_bootSlot{};
 uint32_t g_bootFlags;
+brook::BootCatalogHandoff g_bootCatalog{};
 bool g_guardIdentityReady;
 int g_guardIdentityResult;
 unsigned g_guardDigestCalls;
@@ -41,6 +42,10 @@ namespace brook {
 bool AhciSystemVolumeOwnsRoot(Vnode* node) { return node==g_espRoot; }
 BootGuardSlot BootTimingHandoffSlot() { return g_bootSlot; }
 uint32_t BootTimingHandoffFlags() { return g_bootFlags; }
+bool BootTimingHandoffCatalog(BootCatalogHandoff* out) {
+    *out = g_bootCatalog;
+    return g_bootCatalog.id != 0;
+}
 // The boot-stick gate is inert here (no /etc/boot-stick-update): no such device.
 int BootStickIoctl(uint32_t, uint64_t, bool (*)(uint64_t, const void*, uint64_t), bool (*)(void*, uint64_t, uint64_t)) { return -19; }
 int GuardedDesktopCheckGuardIdentity(const uint8_t (&digest)[32]) {
@@ -79,6 +84,24 @@ static void SystemEspBootSlot() {
     CHECK(query(output)==0 && slot.mode==BROOK_ESP_BOOT_SLOT_RECOVERY && !slot.generation);
     g_bootFlags=0;
     CHECK(query(output)==0 && slot.mode==BROOK_ESP_BOOT_SLOT_UNTRACKED && !slot.slot);
+    const auto catalogOutput=Patterned(128,sizeof(BrookSystemEspBootCatalog));
+    const auto queryCatalog=[](uint64_t address) {
+        return brook::sys_ioctl(3,BROOK_IOCTL_GET_SYSTEM_ESP_BOOT_CATALOG,address,0,0,0);
+    };
+    CHECK(queryCatalog(catalogOutput)==-brook::ENODEV);
+    g_bootCatalog.id=7;
+    g_bootCatalog.platform=BROOK_BOOT_CATALOG_RTX;
+    CHECK(queryCatalog(catalogOutput)==-brook::ENODEV);
+    g_bootCatalog.platform=BROOK_BOOT_CATALOG_DELL;
+    g_bootCatalog.trial=3;
+    g_bootCatalog.kernelBytes=4096;
+    g_bootCatalog.initrdSha256[0]=0x4a;
+    CHECK(query(output)==0 && slot.mode==BROOK_ESP_BOOT_SLOT_CATALOG);
+    CHECK(queryCatalog(g_kernel.Address())==-brook::EFAULT && g_kernel.Intact());
+    CHECK(queryCatalog(catalogOutput)==0);
+    const auto& catalog=*reinterpret_cast<const BrookSystemEspBootCatalog*>(catalogOutput);
+    CHECK(catalog.id==7 && catalog.trial==3 && catalog.kernel_bytes==4096 && catalog.initrd_sha256[0]==0x4a);
+    g_bootCatalog={};
     g_espRoot=nullptr;
     SetNamespaceAdmin(false);
 }

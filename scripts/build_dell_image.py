@@ -192,6 +192,7 @@ def module_abi():
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument('--payload-id', required=True)
+    p.add_argument('--tag', default='', help='Optional human-readable boot catalog tag')
     p.add_argument('--output', type=Path, required=True, help='new pair directory (must not exist)')
     p.add_argument('--app-selection-config', type=Path,
                    help='host-side app selection JSON from brook_image.py')
@@ -219,6 +220,8 @@ def main():
     p.add_argument('--qemu-check', action='store_true',
                    help='then run scripts/check_dell_image_qemu.py on the pair (results in <output>/qemu-check)')
     a = p.parse_args()
+    if a.tag and not re.fullmatch(r"[A-Za-z0-9._-]{1,31}", a.tag):
+        p.error("--tag must use 1–31 letters, digits, dots, underscores or hyphens")
     a.output, a.shared = a.output.resolve(), a.shared.resolve()
 
     if 'HOST_CC' not in os.environ:
@@ -377,6 +380,7 @@ def main():
     # 5. Manifest
     manifest = {
         'payload_id': a.payload_id, 'commit': commit, 'dirty': dirty, 'module_abi': abi,
+        'tag': a.tag, 'build_time': int(datetime.fromisoformat(assembly['assembled_utc'].replace('Z', '+00:00')).timestamp()),
         'kernel_options': options, 'kernel_console_hidden': not a.show_kernel_console, 'kernel_sha256': sha(a.output / 'kernel.elf'),
         'initrd_sha256': sha(a.output / 'INITRD.IMG'), 'source_initrd_sha256': SOURCE_INITRD_SHA,
         'initrd_assembly': assembly, 'packages': packages,

@@ -7,7 +7,7 @@ KERNEL_MAX=8*1024*1024
 INITRD_MAX=64*1024*1024
 
 def record(generation,slot,kernel,initrd):
-    if not (0<generation<2**64 and slot in (0,1) and 64<=len(kernel)<=KERNEL_MAX and 512<=len(initrd)<=INITRD_MAX):
+    if not (0<generation<2**64 and slot in (0,1,2) and 64<=len(kernel)<=KERNEL_MAX and 512<=len(initrd)<=INITRD_MAX):
         raise ValueError('Invalid generation, slot or payload length')
     raw=struct.pack('<8sQIIQQ',b'BROOKUP1',generation,slot,0,len(kernel),len(initrd))
     raw+=hashlib.sha256(kernel).digest()+hashlib.sha256(initrd).digest()+bytes(20)

@@ -31,7 +31,7 @@
 #include "../src/shared/update/payload.h"
 #include "../src/shared/update/executable.h"
 #include "../src/shared/update/boot_compression_magic.h"
-#include "../src/shared/update/stick_set.h"
+#include "../src/shared/update/stick_slots.h"
 
 #define RTX_MANIFEST_HEADER 128u
 #define RTX_MANIFEST_ENTRY 80u
@@ -63,7 +63,7 @@ typedef struct {
 
 typedef enum {
     RTX_OK = 0, RTX_E_MANIFEST = 40, RTX_E_SIGNATURE, RTX_E_LABEL, RTX_E_HASH, RTX_E_CONTENT,
-    RTX_E_STAGE, RTX_E_PREV, RTX_E_TRIAL, RTX_E_SWAP, RTX_E_VERIFY, RTX_E_RUNNING
+    RTX_E_STAGE, RTX_E_PREV, RTX_E_TRIAL, RTX_E_SWAP, RTX_E_VERIFY, RTX_E_RUNNING, RTX_E_JOURNAL, RTX_E_SPACE
 } RtxError;
 
 typedef struct {
@@ -71,6 +71,8 @@ typedef struct {
     unsigned unchanged;          /* files already identical */
     int loader_updated;
     int prev_rebuilt;            /* 0: PREV kept (running set was PREV) */
+    int modified;
+    uint64_t catalog_id;
     char failed_step[48];
     char prev_payload_id[49];
 } RtxReceipt;
@@ -241,25 +243,44 @@ static inline int RtxRawPayload(const char* path) {
     return !BrookBootCompressed(prefix, length);
 }
 
-/* runningSet: BROOK_STICK_ROOT or BROOK_STICK_PREV (the set the loader booted;
- * the caller's kernel gate has proven it is on this volume). */
+#include "rtx_stick_slots.h"
+
+/* The caller's kernel gate has verified the running pair on this volume. */
 static inline int RtxApply(const char* root, const RtxManifest* m, uint8_t* const files[RTX_FILE_COUNT],
                            int runningSet, RtxReceipt* receipt) {
     memset(receipt, 0, sizeof(*receipt));
     char path[256], dest[256];
     int changed[RTX_FILE_COUNT] = {0};
     int result = RTX_OK, swapping = 0;
-    if (runningSet != BROOK_STICK_ROOT && runningSet != BROOK_STICK_PREV) return RTX_E_RUNNING;
+    if (!BrookStickSlotValid((unsigned)runningSet)) return RTX_E_RUNNING;
+    RtxSlots slots;
+    unsigned archive = 0;
+    if (RtxReadSlots(root, &slots) ||
+        (slots.active >= 0 && !RtxSupportsSlots(files[RTX_LOADER], m->bytes[RTX_LOADER]))) {
+        snprintf(receipt->failed_step, sizeof(receipt->failed_step), "slot journal or loader capability");
+        return RTX_E_JOURNAL;
+    }
+    const int managed = slots.active >= 0;
+    if (!managed && runningSet == BROOK_STICK_PREV2) return RTX_E_RUNNING;
     /* This receiver installs raw sets and cannot attest the incoming loader's
      * pinned key. Refuse before staging if its preserved fallback needs one. */
     for (unsigned i = RTX_KERNEL; i <= RTX_INITRD; ++i) {
-        RtxPath(path, sizeof(path), root, runningSet == BROOK_STICK_ROOT ? RTX_NAMES[i] : RTX_PREV_NAMES[i], NULL);
+        RtxPath(path, sizeof(path), root, RtxSlotFiles((unsigned)runningSet)[i], NULL);
         const int raw = RtxRawPayload(path);
         if (raw != 1) {
             snprintf(receipt->failed_step, sizeof(receipt->failed_step), "%s",
                      raw == 0 ? "compressed running set (offline update only)" : "read running payload prefix");
             return RTX_E_PREV;
         }
+    }
+    if (managed &&
+        (RtxPlanTrial(root, &slots, (unsigned)runningSet, &archive, m->sha[RTX_SET]))) {
+        snprintf(receipt->failed_step, sizeof(receipt->failed_step), "retain running, newest and pin");
+        return RTX_E_PREV;
+    }
+    if (managed && !RtxRoomForTrial(root, m, archive)) {
+        snprintf(receipt->failed_step, sizeof(receipt->failed_step), "insufficient FAT staging space");
+        return RTX_E_SPACE;
     }
     /* 1. stage the set payload, leaving the default EFI entry intact */
     for (unsigned i = RTX_KERNEL; i < RTX_FILE_COUNT; ++i) {
@@ -269,12 +290,22 @@ static inline int RtxApply(const char* root, const RtxManifest* m, uint8_t* cons
         changed[i] = !same;
         if (same) { ++receipt->unchanged; continue; }
         RtxPath(path, sizeof(path), root, RTX_NAMES[i], ".new");
+        receipt->modified = 1;
         if (RtxWriteFile(path, files[i], m->bytes[i]) || RtxFailAt("stage"))
             RTX_FAIL(RTX_E_STAGE, "write staged file");
         if (RtxFileMatches(path, m->bytes[i], m->sha[i]) != 1) RTX_FAIL(RTX_E_STAGE, "staged readback");
     }
-    /* 2. PREV <- running root set (a copy; the root set stays bootable) */
-    if (runningSet == BROOK_STICK_ROOT) {
+    /* 2. Finish and publish retained sets before touching the root. */
+    receipt->modified = 1;
+    if (managed) {
+        if (archive && (RtxArchiveRoot(root, archive) || !RtxVerifySlot(root, archive, slots.sets[0])))
+            RTX_FAIL(RTX_E_PREV, "archive verified root pair");
+        const unsigned newest = slots.journal[16];
+        const uint8_t* previous = slots.sets[newest == archive ? 0 : newest - 1];
+        snprintf(receipt->prev_payload_id, sizeof(receipt->prev_payload_id), "%s", BrookStickSetPayloadId(previous));
+        receipt->prev_rebuilt = archive != 0;
+        if (RtxCommitSlots(root, &slots)) RTX_FAIL(RTX_E_JOURNAL, "publish slot journal");
+    } else if (runningSet == BROOK_STICK_ROOT) {
         uint64_t setBytes = 0;
         RtxPath(path, sizeof(path), root, "SET.BIN", NULL);
         uint8_t* set = RtxReadFile(path, BROOK_STICK_SET_BYTES, &setBytes);
@@ -348,7 +379,12 @@ static inline int RtxVerifyInstalled(const char* root, const RtxManifest* m) {
         if (RtxFileMatches(path, m->bytes[i], m->sha[i]) != 1) return RTX_E_VERIFY;
     }
     RtxPath(path, sizeof(path), root, "TRIAL.BIN", NULL);
-    return access(path, F_OK) ? RTX_E_TRIAL : RTX_OK;
+    if (access(path, F_OK)) return RTX_E_TRIAL;
+    RtxSlots slots;
+    if (RtxReadSlots(root, &slots) ||
+        (slots.active >= 0 && !BrookUpdateEqual(slots.journal + 120, m->sha[RTX_SET], 32)))
+        return RTX_E_JOURNAL;
+    return RTX_OK;
 }
 
 /* Immutable candidate name. Once accepted, a firmware entry stays pinned to

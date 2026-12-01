@@ -1,3 +1,6 @@
+#include "../../shared/update/stick_set.h"
+#include "../../shared/update/boot_catalog_desktop_policy.h"
+#include "../../shared/update/boot_catalog_approval.h"
 #include "path_buffer.h"
 #include "fatfs_vfs.h"
 #include "../../shared/update/feature_flag_boot.h"
@@ -133,8 +136,9 @@ struct FatMediaPublicFile {
 };
 static constexpr const char* FeatureRootNames[] = {
     "FEATL0.CFG", "FEATL1.CFG", "FEATR0.CFG",
-    "FEATR1.CFG", "FEATJ0.BIN", "FEATJ1.BIN", "FEATHIST.BIN"
+    "FEATR1.CFG", "FEATJ0.BIN", "FEATJ1.BIN", "FEATHIST.BIN", BROOK_BOOT_APPROVAL_FILE
 };
+static constexpr unsigned BootApprovalRootIndex = sizeof(FeatureRootNames) / sizeof(FeatureRootNames[0]) - 1;
 struct FatFsMountData {
     FATFS fs;
     uint8_t pdrv;
@@ -144,6 +148,7 @@ struct FatFsMountData {
     int deferredCloseError;
     bool intrinsicReadOnly;
     bool bootUpdate;
+    bool guardedApproval;
     uint64_t featureObjects[sizeof(FeatureRootNames) / sizeof(FeatureRootNames[0])];
     bool backgroundDirty;
     uint64_t bootKeyIdentity;
@@ -172,6 +177,7 @@ struct FatPrivateMount {
     bool slotHealthReady;
     FatImageLease* slotHealthLease;
     uint64_t slotHealthSectors[GuardSlotCount];
+    bool slotHealthThird;
     uint8_t slotHealthDisk[32];
 #endif
 #if defined(BROOK_SSD_GUARD_PENDING_TEST) || defined(BROOK_SSD_AUTO_RECOVERY)
@@ -730,7 +736,9 @@ static void FatRevokeMediaPublicWriteLocked(FatOpenFile* file)
 // runtime writer of these files.
 static bool FatFeatureObject(const FatFsMountData* mount, uint64_t identity)
 {
-    if (!mount->bootUpdate || !identity) return false;
+    if (!identity) return false;
+    if (mount->guardedApproval && identity == mount->featureObjects[BootApprovalRootIndex]) return true;
+    if (!mount->bootUpdate) return false;
     for (const auto reserved : mount->featureObjects)
         if (reserved == identity) return true;
     return false;
@@ -738,8 +746,8 @@ static bool FatFeatureObject(const FatFsMountData* mount, uint64_t identity)
 
 static int FatFeatureMutationName(FatFsMountData* mount, const char* path)
 {
-    if (!mount->bootUpdate) return 0;
-    const auto result = f_object_boot_feature_target(&mount->fs, path);
+    if (!mount->bootUpdate && !mount->guardedApproval) return 0;
+    const auto result = f_object_boot_feature_target(&mount->fs, path, !mount->bootUpdate);
     return result == FR_OK ? 0 : result == FR_DENIED ? -30 : FrToErrno(result);
 }
 
@@ -765,7 +773,7 @@ static int FatPathOpenAllowedLocked(FatFsMountData* mount,const char* path,bool 
     // FatFs f_stat does not accept the volume root, which cannot be a
     // leased file. Permit the subsequent directory-open path to handle it.
     if(path && path[0]==char('0'+mount->pdrv) && path[1]==':' && path[2]=='/' && !path[3])return 0;
-    const bool protectedWrite = writing && mount->bootUpdate;
+    const bool protectedWrite = writing && (mount->bootUpdate || mount->guardedApproval);
     if (protectedWrite) {
         const int guarded = FatFeatureMutationName(mount, path + 2);
         if (guarded) return guarded;
@@ -1247,6 +1255,243 @@ static int WithPrivateFeatureFat(uint8_t pdrv, Device* device, Operation operati
     return result;
 }
 
+static FRESULT PrivateBootReadSmall(const char* path, void* bytes, UINT limit, UINT& count) {
+    FIL file{};
+    const auto opened = f_open(&file, path, FA_READ);
+    if (opened != FR_OK) return opened;
+    const auto read = f_read(&file, bytes, limit, &count);
+    const auto closed = f_close(&file);
+    return read == FR_OK ? closed : read;
+}
+
+int FatFsAcceptLegacyBootTrial(uint8_t pdrv, Device* device, uint64_t revision) {
+    if (pdrv >= FF_VOLUMES || pdrv > 9 || !revision) return -FVFS_EINVAL;
+    return WithPrivateFeatureFat(pdrv, device, [&](FeatureFatJournal& files) {
+        char set[] = "0:/SET.BIN", run[] = "0:/TRIAL.RUN", pending[] = "0:/TRIAL.BIN";
+        char keep[] = "0:/TRIAL.KPT", slot0[] = "0:/SLOT0.BIN", slot1[] = "0:/SLOT1.BIN";
+        set[0] += pdrv; run[0] += pdrv; pending[0] += pdrv;
+        keep[0] += pdrv; slot0[0] += pdrv; slot1[0] += pdrv;
+        FILINFO info{};
+        if (f_stat(pending, &info) != FR_NO_FILE || f_stat(slot0, &info) != FR_NO_FILE ||
+            f_stat(slot1, &info) != FR_NO_FILE) return -116;
+        uint8_t record[BROOK_STICK_SET_BYTES + 1]{};
+        char payload[BROOK_STICK_PAYLOAD_ID_BYTES]{};
+        UINT count = 0;
+        if (PrivateBootReadSmall(set, record, sizeof(record), count) != FR_OK ||
+            count != BROOK_STICK_SET_BYTES || !BrookStickSetValid(record) ||
+            BrookStickSetRevision(record) != revision ||
+            PrivateBootReadSmall(run, payload, sizeof(payload), count) != FR_OK ||
+            count != strlen(BrookStickSetPayloadId(record)) ||
+            memcmp(payload, BrookStickSetPayloadId(record), count)) return -116;
+        const auto removed = FatCallWithPath(keep, [&] { return f_unlink(keep); });
+        if (removed != FR_OK && removed != FR_NO_FILE) return -FVFS_EIO;
+        if (FatCallWithPath(run, [&] { return f_unlink(run); }) != FR_OK ||
+            !FeatureFatJournal::Flush(&files) || f_stat(run, &info) != FR_NO_FILE) return -FVFS_EIO;
+        return 0;
+    });
+}
+
+int FatFsSetBootStickTrialKeep(uint8_t pdrv, Device* device, bool rearm) {
+    if (pdrv >= FF_VOLUMES || pdrv > 9) return -FVFS_EINVAL;
+    return WithPrivateFeatureFat(pdrv, device, [&](FeatureFatJournal& files) {
+        char keep[] = "0:/TRIAL.KPT";
+        keep[0] += pdrv;
+        const auto remove = [&] {
+            const auto removed = FatCallWithPath(keep, [&] { return f_unlink(keep); });
+            return (removed == FR_OK || removed == FR_NO_FILE) && FeatureFatJournal::Flush(&files);
+        };
+        if (!rearm) return remove() ? 0 : -FVFS_EIO;
+
+        const auto read = [&](char* path, void* bytes, UINT limit, UINT& count) {
+            path[0] = char('0' + pdrv);
+            FIL file{};
+            auto result = f_open(&file, path, FA_READ);
+            if (result != FR_OK) return result;
+            result = f_read(&file, bytes, limit, &count);
+            const auto closed = f_close(&file);
+            return result == FR_OK ? closed : result;
+        };
+        char set[] = "0:/SET.BIN", trial[] = "0:/TRIAL.RUN", pending[] = "0:/TRIAL.BIN";
+        uint8_t record[BROOK_STICK_SET_BYTES + 1]{};
+        char payload[BROOK_STICK_PAYLOAD_ID_BYTES]{};
+        UINT count = 0;
+        if (read(set, record, sizeof(record), count) != FR_OK ||
+            count != BROOK_STICK_SET_BYTES || !BrookStickSetValid(record)) return -FVFS_EIO;
+        if (read(trial, payload, sizeof(payload), count) != FR_OK ||
+            count != strlen(BrookStickSetPayloadId(record)) ||
+            memcmp(payload, BrookStickSetPayloadId(record), count)) return -116;
+        if (read(pending, payload, sizeof(payload), count) != FR_NO_FILE) return -116;
+
+        const auto written = FatCallWithPath(keep, [&] {
+            FIL file{};
+            auto result = f_open(&file, keep, FA_WRITE | FA_CREATE_ALWAYS);
+            if (result != FR_OK) return result;
+            result = f_write(&file, record, BROOK_STICK_SET_BYTES, &count);
+            if (result == FR_OK && count != BROOK_STICK_SET_BYTES) result = FR_DISK_ERR;
+            const auto closed = f_close(&file);
+            return result == FR_OK ? closed : result;
+        });
+        uint8_t verified[BROOK_STICK_SET_BYTES + 1]{};
+        if (written == FR_OK && FeatureFatJournal::Flush(&files) &&
+            read(keep, verified, sizeof(verified), count) == FR_OK && count == BROOK_STICK_SET_BYTES &&
+            !memcmp(record, verified, count)) return 0;
+        remove();
+        return -FVFS_EIO;
+    });
+}
+
+static int AppendBootCatalogApprovalLocked(FeatureFatJournal& files, const BrookBootCatalogEntry& entry,
+                                           uint64_t date, uint32_t platform) {
+    if (!entry.verifiedOrder || !date) return -FVFS_EINVAL;
+    char path[] = "0:/" BROOK_BOOT_APPROVAL_FILE;
+    path[0] += files.drive;
+    FIL file{};
+    if (f_open(&file, path, FA_READ | FA_WRITE | FA_OPEN_ALWAYS) != FR_OK) return -FVFS_EIO;
+    if (f_size(&file) > BROOK_BOOT_APPROVAL_LIMIT) {
+        f_close(&file);
+        return -FVFS_EIO;
+    }
+    const auto aligned = f_size(&file) / BROOK_BOOT_APPROVAL_BYTES * BROOK_BOOT_APPROVAL_BYTES;
+    uint8_t record[BROOK_BOOT_APPROVAL_BYTES]{};
+    UINT count = 0;
+    for (FSIZE_t offset = 0; offset < aligned; offset += sizeof(record)) {
+        if (f_read(&file, record, sizeof(record), &count) != FR_OK || count != sizeof(record)) {
+            f_close(&file);
+            return -FVFS_EIO;
+        }
+        if (BrookBootApprovalDate(record, &entry, platform))
+            return f_close(&file) == FR_OK ? 0 : -FVFS_EIO;
+    }
+    if (aligned > BROOK_BOOT_APPROVAL_LIMIT - sizeof(record) ||
+        f_lseek(&file, aligned) != FR_OK) {
+        f_close(&file);
+        return -FVFS_EIO;
+    }
+    BrookBootApprovalEncode(record, &entry, date, platform);
+    const auto write = FatCallWithPath(path, [&] { return f_write(&file, record, sizeof(record), &count); });
+    const auto closed = f_close(&file);
+    if (write != FR_OK || count != sizeof(record) || closed != FR_OK ||
+        !FeatureFatJournal::Flush(&files) || f_open(&file, path, FA_READ) != FR_OK) return -FVFS_EIO;
+    const bool verified = f_size(&file) == aligned + sizeof(record) &&
+        f_lseek(&file, aligned) == FR_OK && f_read(&file, record, sizeof(record), &count) == FR_OK &&
+        count == sizeof(record) && BrookBootApprovalDate(record, &entry, platform) == date;
+    const auto readClosed = f_close(&file);
+    return verified && readClosed == FR_OK ? 0 : -FVFS_EIO;
+}
+
+int FatFsApproveBootCatalogEntry(uint8_t pdrv, Device* device, const BrookBootCatalogEntry& entry,
+                               uint64_t date, uint32_t platform) {
+    if (pdrv >= FF_VOLUMES || pdrv > 9) return -FVFS_EINVAL;
+    return WithPrivateFeatureFat(pdrv, device, [&](FeatureFatJournal& files) {
+        return AppendBootCatalogApprovalLocked(files, entry, date, platform);
+    });
+}
+
+static bool PrivateCatalogTicketMatches(const char* path, uint64_t id, uint64_t token) {
+    FIL file{};
+    if (f_open(&file, path, FA_READ) != FR_OK) return false;
+    uint8_t bytes[BROOK_BOOT_CATALOG_TICKET_BYTES + 1]{};
+    UINT read = 0;
+    const auto result = f_read(&file, bytes, sizeof(bytes), &read);
+    const auto closed = f_close(&file);
+    return result == FR_OK && closed == FR_OK && BrookBootCatalogTicketMatches(bytes, read, id, token);
+}
+
+static bool PrivateCatalogWrite(const char* path, const uint8_t* bytes, UINT length) {
+    return FatCallWithPath(path, [&] {
+        FIL file{};
+        auto result = f_open(&file, path, FA_WRITE | FA_CREATE_ALWAYS);
+        if (result != FR_OK) return result;
+        UINT count = 0;
+        result = f_write(&file, bytes, length, &count);
+        const auto closed = f_close(&file);
+        return result == FR_OK && count == length ? closed : FR_DISK_ERR;
+    }) == FR_OK;
+}
+
+static int PublishBootCatalogDesktopLocked(FeatureFatJournal& files, uint32_t platform,
+                                           unsigned slot, const uint8_t* table,
+                                   uint64_t length, const BootCatalogDesktopRequest& request,
+                                   const BootCatalogDesktopPlan& plan) {
+    constexpr uint64_t maximum = 16 * 1024 * 1024;
+    if (slot > 1 || length > maximum) return -FVFS_EINVAL;
+    BrookBootCatalogView view{};
+    if (!BrookBootCatalogParse(table, length, platform, &view) ||
+        view.generation != plan.revision || view.active != plan.active || view.trial != plan.trial)
+        return -FVFS_EINVAL;
+
+    char ticket[3 + BROOK_BOOT_CATALOG_PATH_BYTES] = "0:/";
+    ticket[0] += files.drive;
+    if (request.action == BootCatalogDesktopAction::Accept) {
+        if (!BrookBootCatalogTicket(ticket + 3, request.running, request.runningTrial, 1) ||
+            !PrivateCatalogTicketMatches(ticket, request.running, request.runningTrial)) return -116;
+    } else if (plan.trial) {
+        if (!BrookBootCatalogTicket(ticket + 3, plan.active, plan.trial, 1)) return -FVFS_EINVAL;
+        FILINFO info{};
+        if (f_stat(ticket, &info) != FR_NO_FILE) return -116;
+        BrookBootCatalogTicket(ticket + 3, plan.active, plan.trial, 0);
+        uint8_t bytes[BROOK_BOOT_CATALOG_TICKET_BYTES];
+        BrookUpdatePut64(bytes, plan.trial);
+        BrookUpdatePut64(bytes + 8, plan.active);
+        if (!PrivateCatalogWrite(ticket, bytes, sizeof(bytes)) || !FeatureFatJournal::Flush(&files) ||
+            !PrivateCatalogTicketMatches(ticket, plan.active, plan.trial)) return -FVFS_EIO;
+    }
+
+    // The selected old table remains valid throughout. A torn write can
+    // invalidate only the replacement, and firmware then keeps the old table.
+    char path[] = "0:/BOOT0.TBL";
+    path[0] += files.drive;
+    path[7] += slot;
+    if (!PrivateCatalogWrite(path, table, UINT(length)) || !FeatureFatJournal::Flush(&files)) return -FVFS_EIO;
+    FIL file{};
+    if (f_open(&file, path, FA_READ) != FR_OK) return -FVFS_EIO;
+    bool valid = f_size(&file) == length;
+    uint8_t buffer[1024];
+    for (uint64_t offset = 0; valid && offset < length;) {
+        const UINT span = length - offset > sizeof(buffer) ? sizeof(buffer) : UINT(length - offset);
+        UINT count = 0;
+        valid = f_read(&file, buffer, span, &count) == FR_OK && count == span &&
+            !memcmp(table + offset, buffer, span);
+        offset += span;
+    }
+    const auto closed = f_close(&file);
+    return valid && closed == FR_OK ? 0 : -FVFS_EIO;
+}
+
+int FatFsPublishBootCatalogDesktop(uint8_t pdrv, Device* device, unsigned slot, const uint8_t* table,
+                                   uint64_t length, const BootCatalogDesktopRequest& request,
+                                   const BootCatalogDesktopPlan& plan) {
+    if (pdrv >= FF_VOLUMES || pdrv > 9) return -FVFS_EINVAL;
+    return WithPrivateFeatureFat(pdrv, device, [&](FeatureFatJournal& files) {
+        return PublishBootCatalogDesktopLocked(files, BROOK_BOOT_CATALOG_RTX, slot, table, length, request, plan);
+    });
+}
+
+int FatFsSetBootCatalogTrialKeep(uint8_t pdrv, Device* device, uint64_t id, uint64_t token, bool rearm) {
+    if (pdrv >= FF_VOLUMES || pdrv > 9 || !id || !token) return -FVFS_EINVAL;
+    return WithPrivateFeatureFat(pdrv, device, [&](FeatureFatJournal& files) {
+        char keep[] = "0:/" BROOK_BOOT_CATALOG_KEEP_FILE;
+        keep[0] += pdrv;
+        const auto remove = [&] {
+            const auto removed = FatCallWithPath(keep, [&] { return f_unlink(keep); });
+            return (removed == FR_OK || removed == FR_NO_FILE) && FeatureFatJournal::Flush(&files);
+        };
+        if (!rearm) return remove() ? 0 : -FVFS_EIO;
+
+        char consumed[3 + BROOK_BOOT_CATALOG_PATH_BYTES] = "0:/";
+        consumed[0] += pdrv;
+        if (!BrookBootCatalogTicket(consumed + 3, id, token, 1) || !PrivateCatalogTicketMatches(consumed, id, token)) return -116;
+
+        uint8_t bytes[BROOK_BOOT_CATALOG_TICKET_BYTES];
+        BrookUpdatePut64(bytes, token);
+        BrookUpdatePut64(bytes + 8, id);
+        if (PrivateCatalogWrite(keep, bytes, sizeof(bytes)) && FeatureFatJournal::Flush(&files) &&
+            PrivateCatalogTicketMatches(keep, id, token)) return 0;
+        remove();
+        return -FVFS_EIO;
+    });
+}
+
 int FatFsCommitFeatureKeep(uint8_t pdrv, Device* device, const features::Journal& expected,
                            const features::TrialState& kept, features::Origin origin) {
     using namespace features;
@@ -1352,7 +1597,7 @@ int FatFsGuardInspectReadOnly(uint8_t pdrv,Device* device,const GuardFatProfile&
 #endif
 
 static void FatClassifyBootMediaLocked(FatFsMountData* data);
-static FRESULT FatIndexFeatureObjectsLocked(FatFsMountData* data);
+static FRESULT FatIndexFeatureObjectsLocked(FatFsMountData* data, unsigned first = 0);
 static bool FatFsMount(uint8_t pdrv, void** mountPriv)
 {
     EnsureLock();
@@ -1912,15 +2157,18 @@ static uint64_t FatObjectIdentity(const FF_OBJECT& object)
     return (object.object.attr&AM_DIR)?FatDirectoryIdentityBit|(uint64_t{object.object.sclust}+1):
         uint64_t{object.entry_sector}*(FF_MAX_SS/32)+object.entry_offset/32+1;
 }
-static FRESULT FatIndexFeatureObjectsLocked(FatFsMountData* data)
+static FRESULT FatIndexFeatureObjectsLocked(FatFsMountData* data, unsigned first)
 {
     FF_OBJECT root{};
     const auto rootStatus = f_object_root(&data->fs, &root);
     if (rootStatus != FR_OK) return rootStatus;
-    for (unsigned i = 0; i < sizeof(FeatureRootNames) / sizeof(FeatureRootNames[0]); ++i) {
+    for (unsigned i = first; i <= BootApprovalRootIndex; ++i) {
         FF_OBJECT object{};
         const auto result = f_object_lookup(&root, FeatureRootNames[i], &object);
-        if (result == FR_NO_FILE) continue;
+        if (result == FR_NO_FILE) {
+            data->featureObjects[i] = 0;
+            continue;
+        }
         if (result != FR_OK) return result;
         data->featureObjects[i] = FatObjectIdentity(object);
     }
@@ -2679,7 +2927,7 @@ struct GuardFatLock {
     ~GuardFatLock() { KMutexUnlock(&g_fatLock); }
 };
 
-using SlotSelectors = uint8_t[GuardSlotCount][BROOK_UPDATE_RECORD_BYTES];
+using SlotSelectors = uint8_t[BROOK_UPDATE_ONLINE_SLOTS][BROOK_UPDATE_RECORD_BYTES];
 
 int OpenSlotFileLocked(FatPrivateMount* session,const char* path,FIL& file)
 {
@@ -2700,8 +2948,8 @@ int OpenSlotFileLocked(FatPrivateMount* session,const char* path,FIL& file)
 
 int ReadSlotSelectorsLocked(FatPrivateMount* session,SlotSelectors& records)
 {
-    constexpr const char* paths[]={"/UPDATES/SELECT0.BIN","/UPDATES/SELECT1.BIN"};
-    for(unsigned i=0;i<GuardSlotCount;++i) {
+    constexpr const char* paths[]={"/UPDATES/SELECT0.BIN","/UPDATES/SELECT1.BIN","/UPDATES/SELECT2.BIN"};
+    for(unsigned i=0;i<BROOK_UPDATE_ONLINE_SLOTS;++i) {
         FIL file{};
         const int opened=OpenSlotFileLocked(session,paths[i],file);
         if(opened==-FVFS_ENOENT)continue; // Loader ignores an absent selector.
@@ -2724,33 +2972,59 @@ int ReadSlotStateLocked(FatPrivateMount* session,const SlotHealthSectorIo& io,
        session->mount->deferredCloseError)return -5;
     if(!GuardSlotRead(io,session->slotHealthDisk,journal))return -117;
     if(const int error=ReadSlotSelectorsLocked(session,records))return error;
-    const int newest=BrookUpdateNewest(records[0],records[1]);
-    if(newest<0)return newest==-2?-117:-FVFS_ENOENT;
+    unsigned order[BROOK_UPDATE_ONLINE_SLOTS];
+    const int count=BrookUpdateOrder(records,BROOK_UPDATE_ONLINE_SLOTS,order);
+    if(count<0)return -117;
+    if(!count)return -FVFS_ENOENT;
+    GuardSlotHealth health=journal.health;
+    bool hasThird=false;
+    for(int i=0;i<count;++i)hasThird|=BrookUpdateGet32(records[order[i]]+16)==2;
+    if(hasThird) {
+        FIL bank{};
+        const char* path=session->slotHealthThird?"/RECOVERY/BOOTSTAT.BIN":"/RECOVERY/BOOTST3.BIN";
+        if(const int error=OpenSlotFileLocked(session,path,bank))return error;
+        struct Reader {
+            FIL& bank;
+            bool read(unsigned index,uint8_t* output) const {
+                UINT bytes=0;
+                return f_lseek(&bank,GuardSlotSectorBytes*index)==FR_OK &&
+                       f_read(&bank,output,GuardSlotSectorBytes,&bytes)==FR_OK && bytes==GuardSlotSectorBytes;
+            }
+        } reader{bank};
+        GuardSlotJournal companion;
+        const bool valid=f_size(&bank)==GuardSlotCount*GuardSlotSectorBytes &&
+                         GuardSlotRead(reader,session->slotHealthDisk,companion);
+        if(f_close(&bank)!=FR_OK)return -5;
+        if(!valid)return -117;
+        if(session->slotHealthThird) {
+            health=companion.health;
+            health.slots[2]=journal.health.slots[0];
+        } else health.slots[2]=companion.health.slots[0];
+    }
     out.sequence=journal.health.sequence;
-    out.newestGeneration=BrookUpdateGet64(records[newest]+8);
-    for(unsigned i=0;i<GuardSlotCount;++i) {
-        const auto& record=records[i?1-newest:newest];
-        if(!BrookUpdateRecordValid(record))continue;
+    out.newestGeneration=BrookUpdateGet64(records[order[0]]+8);
+    for(int i=0;i<count;++i) {
+        const auto& record=records[order[i]];
         BootGuardSlot key{};
         key.slot=BrookUpdateGet32(record+16);
-        if(out.generations[key.slot])continue; // Newest owns this physical slot.
         key.generation=BrookUpdateGet64(record+8);
         BrookUpdateHash(record,sizeof(record),key.selectorDigest);
         out.generations[key.slot]=key.generation;
         memcpy(out.selectorDigests[key.slot],key.selectorDigest,sizeof(key.selectorDigest));
-        if(GuardSlotMatches(journal.health,key)) {
-            out.starts[key.slot]=journal.health.slots[key.slot].starts;
-            out.profileRejected[key.slot]=journal.health.slots[key.slot].profileRejected;
+        if(GuardSlotMatches(health,key)) {
+            out.starts[key.slot]=health.slots[key.slot].starts;
+            out.profileRejected[key.slot]=health.slots[key.slot].profileRejected;
         }
     }
     return 0;
 }
 }
-int FatFsPrivateRecoveryPinSlotHealth(FatPrivateMount* session, const char (&identity)[97])
+int FatFsPrivateRecoveryPinSlotHealth(FatPrivateMount* session, const char (&identity)[97], bool third)
 {
     if (!session || !session->inspectionSucceeded || session->slotHealthInspected) return -22;
     session->slotHealthInspected = true;
-    constexpr auto path = "/RECOVERY/BOOTSTAT.BIN";
+    session->slotHealthThird = third;
+    const auto path = third?"/RECOVERY/BOOTST3.BIN":"/RECOVERY/BOOTSTAT.BIN";
     char fatPath[256];
     if(!BuildFatPath(fatPath,sizeof(fatPath),session->mount->pdrv,path))return -36;
     FILINFO info{};
@@ -2760,10 +3034,10 @@ int FatFsPrivateRecoveryPinSlotHealth(FatPrivateMount* session, const char (&ide
     // The existing guard inspection already proved the parent directory.
     // f_stat distinguishes a missing file from an unreadable directory or
     // metadata. No mount has been published, so nobody can race our open.
-    if (stat == FR_NO_FILE) return 1;
+    if (stat == FR_NO_FILE) return third?-22:1;
     if (stat != FR_OK) return FrToErrno(stat);
     if (info.fattrib & AM_DIR) return -22;
-    if (!info.fsize) return 1; // An older interrupted provision may predate atomic publication.
+    if (!info.fsize) return third?-22:1; // Legacy interrupted A/B provisioning.
     if (info.fsize != GuardSlotCount * GuardSlotSectorBytes) return -22;
 
     auto* node = FatFsOpen(session->mount, session->mount->pdrv, path, VFS_O_WRITE | VFS_O_READWRITE);
@@ -2829,6 +3103,7 @@ int FatFsPrivateRecoveryRetryRepairedProfile(FatPrivateMount* session,const Guar
        current.newestGeneration!=observed.newestGeneration ||
        memcmp(current.generations,observed.generations,sizeof(current.generations)) ||
        memcmp(current.selectorDigests,observed.selectorDigests,sizeof(current.selectorDigests)))return -116;
+    if(current.generations[2])return -116; // Legacy cross-slot repair touches only the A/B health bank.
     const unsigned newest=current.generations[0]==current.newestGeneration?0:1;
     const unsigned previous=1-newest;
     BootGuardSlot a{current.generations[newest],newest,0,{}};
@@ -2860,7 +3135,7 @@ int FatFsPrivateRecoveryCheckPinnedSlotHealth(FatPrivateMount* session,const uin
     FF_OBJECT root{},directory{},journalFile{};
     auto looked=f_object_root(&mount->fs,&root);
     if(looked==FR_OK)looked=f_object_lookup(&root,"RECOVERY",&directory);
-    if(looked==FR_OK)looked=f_object_lookup(&directory,"BOOTSTAT.BIN",&journalFile);
+    if(looked==FR_OK)looked=f_object_lookup(&directory,session->slotHealthThird?"BOOTST3.BIN":"BOOTSTAT.BIN",&journalFile);
     if(looked!=FR_OK)return FrToErrno(looked);
     // The child itself cannot be renamed while pinned, but a parent rename
     // followed by recreation can put another file at the canonical spelling.
@@ -2887,7 +3162,7 @@ int FatFsPrivateRecoveryCheckPinnedSlotHealth(FatPrivateMount* session,const uin
 int FatFsPrivateRecoveryStartSlot(FatPrivateMount* session, const BootGuardSlot& slot, uint32_t& starts)
 {
     starts = 0;
-    if (!session || !GuardSlotKeyValid(slot)) return -22;
+    if (!session || !GuardSlotKeyValid(slot) || session->slotHealthThird!=(slot.slot==2)) return -22;
     auto* device = FatFsImageLeaseDevice(session->slotHealthLease);
     if (!device) return -5;
     GuardFatLock lock;
@@ -2898,13 +3173,14 @@ int FatFsPrivateRecoveryStartSlot(FatPrivateMount* session, const BootGuardSlot&
     if (!GuardSlotRead(io, session->slotHealthDisk, journal)) {
         session->slotHealthReady = false;return -117;
     }
-    if (!GuardSlotStart(journal.health, slot)) return -13;
+    const auto bankKey=GuardSlotBankKey(slot);
+    if (!GuardSlotStart(journal.health, bankKey)) return -13;
     if (!GuardSlotWrite(io, session->slotHealthDisk, journal.health)) {
         session->slotHealthReady = false;return -5;
     }
-    session->slotHealthKey = slot;
+    session->slotHealthKey = bankKey;
     session->slotStartSequence = journal.health.sequence + 1;
-    starts = journal.health.slots[slot.slot].starts;
+    starts = journal.health.slots[bankKey.slot].starts;
     return 0;
 }
 
@@ -3117,6 +3393,32 @@ static const VfsFsOps g_fatFsOps = {
 };
 
 #if defined(BROOK_SSD_GUARD_PENDING_TEST) || defined(BROOK_SSD_GUARDED_DESKTOP)
+#if defined(BROOK_SSD_GUARDED_DESKTOP)
+int FatFsChangeGuardedBootCatalog(FatPrivateMount* session, unsigned slot, const uint8_t* table,
+                                 uint64_t length, const BootCatalogDesktopRequest& request,
+                                 const BootCatalogDesktopPlan& plan, const BrookBootCatalogEntry& approved)
+{
+    if (!session || !__atomic_load_n(&session->journalPublished, __ATOMIC_ACQUIRE)) return -19;
+    KMutexLock(&g_fatLock);
+    auto* mount = session->mount;
+    int result = -19;
+    if (mount->guardedApproval && mount->pdrv < FF_VOLUMES && mount->pdrv <= 9 && g_fatBackgroundMounts[mount->pdrv] == mount) {
+        FeatureFatJournal files{mount->pdrv};
+        if (request.action == BootCatalogDesktopAction::Approve) {
+            // Refresh the object identity even if a failed write created the file.
+            result = AppendBootCatalogApprovalLocked(files, approved, plan.acceptDate, BROOK_BOOT_CATALOG_DELL);
+            const auto protectedObject = FatIndexFeatureObjectsLocked(mount, BootApprovalRootIndex);
+            if (!result && protectedObject != FR_OK) result = FrToErrno(protectedObject);
+        } else {
+            result = PublishBootCatalogDesktopLocked(files, BROOK_BOOT_CATALOG_DELL, slot, table,
+                                                     length, request, plan);
+        }
+    }
+    KMutexUnlock(&g_fatLock);
+    return result;
+}
+#endif
+
 int FatFsPrivateRecoveryPublishJournalTest(FatPrivateMount* session,bool missingTarget,uint64_t* publication)
 {
     if(publication)*publication=0;
@@ -3125,8 +3427,11 @@ int FatFsPrivateRecoveryPublishJournalTest(FatPrivateMount* session,bool missing
     auto* data=session->mount;
     KMutexLock(&g_fatLock);
     const bool available=data->pdrv<FF_VOLUMES && !g_fatBackgroundMounts[data->pdrv];
+    const auto approval = available ? FatIndexFeatureObjectsLocked(data, BootApprovalRootIndex) : FR_OK;
+    if (available && approval == FR_OK) data->guardedApproval = true;
     KMutexUnlock(&g_fatLock);
     if(!available)return -16;
+    if(approval != FR_OK)return FrToErrno(approval);
     VfsPath root{},target{};
     int error=VfsPathRoot(&root);
     if(!error)error=VfsPathResolve(root,root,missingTarget?"/media/brook-missing-test-target":"/media/system",&target);

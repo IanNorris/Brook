@@ -13,6 +13,7 @@
 #include "fs.h"
 #include "update_slots.h"
 #include "stick_sets.h"
+#include "boot_catalog_load.h"
 #include "paging.h"
 #include "boot_protocol/boot_protocol.h"
 #if defined(BROOK_EFI_BOOT_INVENTORY)
@@ -156,7 +157,14 @@ extern "C" EFI_STATUS EFIAPI EfiMain(EFI_HANDLE imageHandle, EFI_SYSTEM_TABLE* s
     bool updatePair = false;
     bool slotHealthRecovery = false;
     brook::BootGuardSlot selectedSlot{};
+    brook::BootCatalogHandoff selectedCatalog{};
     if (!recoveryRequested && g_bootConfig.updateSlots) {
+        const auto result = LoadBootCatalog(imageHandle, systemTable->BootServices, BootCatalogDell,
+            kernelData, kernelFileSize, initrdData, initrdFileSize, selectedCatalog);
+        updatePair = result == BootCatalogResult::Loaded;
+        recoveryRequested = result == BootCatalogResult::Blocked;
+    }
+    if (!recoveryRequested && !updatePair && g_bootConfig.updateSlots) {
         const char* identity = nullptr;
 #if defined(BROOK_RECOVERY_GUARD_REQUIRED)
         identity = BROOK_GUARD_IDENTITY;
@@ -180,10 +188,29 @@ extern "C" EFI_STATUS EFIAPI EfiMain(EFI_HANDLE imageHandle, EFI_SYSTEM_TABLE* s
         }
     }
     brook::BootStick bootStick{};
-    bool stickSet = false;
+    bool stickSet = false, catalogActive = false;
     if (!recoveryRequested && !updatePair && g_bootConfig.stickSets) {
-        stickSet = updatePair = LoadStickSet(imageHandle, systemTable->BootServices,
-            kernelData, kernelFileSize, initrdData, initrdFileSize, bootStick);
+        const auto result = LoadBootCatalog(imageHandle, systemTable->BootServices, BootCatalogRtx,
+            kernelData, kernelFileSize, initrdData, initrdFileSize, selectedCatalog, &catalogActive);
+        if (result == BootCatalogResult::Loaded) {
+            FillStickVolume(imageHandle, systemTable->BootServices, bootStick);
+            // Old kernels can mount the system volume but cannot write legacy slots.
+            bootStick.set = 4;
+            bootStick.trial = selectedCatalog.trial ? 1 : 0;
+            for (unsigned i = 0; i < 32; ++i) {
+                bootStick.kernelSha256[i] = selectedCatalog.kernelSha256[i];
+                bootStick.initrdSha256[i] = selectedCatalog.initrdSha256[i];
+            }
+            stickSet = updatePair = true;
+        } else if (result == BootCatalogResult::Absent) {
+            bool managedStick = false;
+            stickSet = updatePair = LoadStickSet(imageHandle, systemTable->BootServices,
+                kernelData, kernelFileSize, initrdData, initrdFileSize, bootStick, managedStick);
+            if (!stickSet && managedStick)
+                Halt(EFI_SECURITY_VIOLATION, u"No verified set in the boot stick slot journal");
+        } else {
+            Halt(EFI_SECURITY_VIOLATION, u"No verified pair in the boot catalog");
+        }
         ConsoleSetQuiet(!g_bootConfig.debugText);
     }
     if (recoveryRequested) {
@@ -275,7 +302,7 @@ extern "C" EFI_STATUS EFIAPI EfiMain(EFI_HANDLE imageHandle, EFI_SYSTEM_TABLE* s
             const auto keyStatus=systemTable->ConIn->ReadKeyStroke(systemTable->ConIn,&key);
             featureSafe=!EFI_ERROR(keyStatus) && key.ScanCode==SCAN_F8;
         }
-        if (ReadStickFeatures(imageHandle,systemTable->BootServices,bootStick,featureSafe,bootProtocol.featureFiles))
+        if (ReadStickFeatures(imageHandle,systemTable->BootServices,bootStick,featureSafe,bootProtocol.featureFiles,catalogActive))
             timing.flags |= brook::BootTimingFeatureFiles;
     }
 
@@ -351,8 +378,12 @@ extern "C" EFI_STATUS EFIAPI EfiMain(EFI_HANDLE imageHandle, EFI_SYSTEM_TABLE* s
     if (g_bootConfig.stickSets) {
         // Volume identity is reported even for a legacy-file boot.
         (void)stickSet;
-        timing.flags |= brook::BootTimingBootStick;
+        timing.flags |= brook::BootTimingBootStick | brook::BootTimingTrialKeep;
         bootProtocol.bootStick = bootStick;
+    }
+    if (selectedCatalog.id) {
+        timing.flags |= brook::BootTimingCatalog;
+        bootProtocol.bootCatalog = selectedCatalog;
     }
     timing.kernelJumpTsc = ReadTsc();
     bootProtocol.timing = timing;

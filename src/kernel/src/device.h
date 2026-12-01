@@ -150,7 +150,7 @@ int DeviceUsbUnmapLeased(Device* parent,Device* owner,UsbUnmapBatch& batch);
 // exact partition span, and keeps the driver write window closed before
 // acquiring and after releasing. If close fails, seal the range until reboot.
 // Other partitions remain writable.
-bool DeviceReservePrivateBootWrite(Device* parent, DeviceWriteWindow range);
+bool DeviceReservePrivateBootWrite(Device* parent, DeviceWriteWindow range, bool finalSync = false);
 bool DeviceReleasePrivateBootWrite(Device* parent, bool driverWindowClosed);
 // Final-sync worker only; failed closure has no side effects. No sleeping I/O
 // or driver callback is executed under the admission lock.

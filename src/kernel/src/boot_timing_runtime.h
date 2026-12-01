@@ -12,6 +12,8 @@ void BootTimingCaptureHandoff(const BootProtocol* protocol);
 uint32_t BootTimingHandoffFlags();
 BootGuardSlot BootTimingHandoffSlot();
 struct BootStick;
+struct BootCatalogHandoff;
+bool BootTimingHandoffCatalog(BootCatalogHandoff* out);
 // Boot volume + file set from a STICK_SETS loader; false when absent.
 bool BootTimingHandoffStick(BootStick* out);
 // Read the ACPI FPDT boot record. Call after AcpiInit().

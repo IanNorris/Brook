@@ -1,5 +1,6 @@
 #pragma once
 #include <stdint.h>
+#include "../../shared/update/boot_catalog.h"
 
 // FatFS VFS driver — registers "fatfs" filesystem with the VFS layer.
 // Call FatFsVfsRegister() at boot before any VfsMount("...", "fatfs", ...).
@@ -17,6 +18,21 @@ namespace features { struct Journal; struct TrialState; struct Config; enum clas
 // owns the disk write reservation and the boot-stick transaction lock.
 int FatFsCommitFeatureKeep(uint8_t pdrv, Device* device, const features::Journal& expected,
                            const features::TrialState& kept, features::Origin origin);
+int FatFsAcceptLegacyBootTrial(uint8_t pdrv, Device* device, uint64_t revision);
+int FatFsSetBootStickTrialKeep(uint8_t pdrv, Device* device, bool rearm);
+int FatFsApproveBootCatalogEntry(uint8_t pdrv, Device* device, const BrookBootCatalogEntry& entry,
+                               uint64_t date, uint32_t platform);
+int FatFsSetBootCatalogTrialKeep(uint8_t pdrv, Device* device, uint64_t id, uint64_t token, bool rearm);
+struct BootCatalogDesktopRequest;
+struct BootCatalogDesktopPlan;
+int FatFsPublishBootCatalogDesktop(uint8_t pdrv, Device* device, unsigned slot, const uint8_t* table,
+                                   uint64_t length, const BootCatalogDesktopRequest& request,
+                                   const BootCatalogDesktopPlan& plan);
+#if defined(BROOK_SSD_GUARDED_DESKTOP)
+int FatFsChangeGuardedBootCatalog(FatPrivateMount* session, unsigned slot, const uint8_t* table,
+                                 uint64_t length, const BootCatalogDesktopRequest& request,
+                                 const BootCatalogDesktopPlan& plan, const BrookBootCatalogEntry& approved);
+#endif
 // The caller verifies the record and authority for its origin before staging.
 int FatFsStageVerifiedFeature(uint8_t pdrv, Device* device, const features::Config& proposal,
                             features::Journal* published = nullptr, const uint64_t* expectedRevision = nullptr,
@@ -73,7 +89,7 @@ int FatFsPrivateRecoveryReadPanic(FatPrivateMount* mount,uint8_t* out,uint32_t c
 struct GuardRecoverySlotState;
 // 0 pinned and validated, 1 genuinely absent on a legacy ESP, negative on
 // malformed contents or discovery failure.
-int FatFsPrivateRecoveryPinSlotHealth(FatPrivateMount* mount, const char (&identity)[97]);
+int FatFsPrivateRecoveryPinSlotHealth(FatPrivateMount* mount, const char (&identity)[97], bool third=false);
 int FatFsPrivateRecoverySlotStatus(FatPrivateMount* mount, GuardRecoverySlotState& out);
 // Restore one attempt for the previous slot following checked repair and
 // profile admission. Refuse if the retained journal or selectors changed.

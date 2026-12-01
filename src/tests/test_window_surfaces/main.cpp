@@ -67,6 +67,10 @@ static unsigned layoutAttempts=0, layoutSyncs=0;
 static bool layoutWritable=false, layoutRenamed=false;
 static bool shutdownPending=false,forceAppsOffered=false;
 static unsigned forceCloseCalls=0;
+bool BootStickCatalogDesktopAvailable() { return false; }
+bool BootStickCatalogCanSwitch() { return false; }
+int BootStickReadCatalogDesktop(BootCatalogDesktopSnapshot&) { std::abort(); }
+int BootStickChangeCatalogDesktop(const BootCatalogDesktopRequest&, bool&) { std::abort(); }
 bool ShutdownLaunchAllowed() { return !shutdownPending; }
 bool ShutdownCanForceApps(const char*) { return forceAppsOffered; }
 void ShutdownDesktopForceApps() { CHECK(forceAppsOffered);++forceCloseCalls; }
@@ -79,9 +83,10 @@ void ShutdownDesktopRetry() { CHECK(shutdownFailed);++retryCalls; }
 void ShutdownDesktopForcePowerOff() { CHECK(shutdownFailed);++forcePowerOffCalls; }
 void ShutdownDesktopForceRestart() { CHECK(shutdownFailed);++forceRestartCalls; }
 void ShutdownDesktopRequest(bool) { std::abort(); }
+void ShutdownRestartFromPowerMenu() { std::abort(); }
 void ShutdownDesktopCancel() { std::abort(); }
 ShutdownRestartStatus ShutdownRestartPromptStatus(const char*) { return {}; }
-void ShutdownRestartPromptChoose(uint32_t,bool) { std::abort(); }
+void ShutdownRestartPromptChoose(uint32_t,bool,bool) { std::abort(); }
 void ShutdownRestartPendingNow() { std::abort(); }
 Process* KernelThreadCreate(const char*, KernelThreadFn, void*, uint8_t) { std::abort(); }
 void SchedulerAddProcess(Process*) { std::abort(); }
@@ -331,6 +336,26 @@ int main() {
     using namespace brook;
     TestDesktopLayerBudget();
     TestDesktopLayerOcclusion();
+    {
+        using Page = DesktopBuildCatalog::Page;
+        g_catalogPopup.page = Page::Confirm;
+        g_catalogPopup.request.action = BootCatalogDesktopAction::Approve;
+        g_catalogPopup.confirmVisible = true;
+        g_catalogPopup.visibleAfter = 20;
+        InputEvent key{};
+        key.type = InputEventType::KeyPress;
+        key.scanCode = 0x1c;
+        key.origin = InputOrigin::Synthetic;
+        key.sequence = 21;
+        CHECK(WmBuildFeatureKey(key) && g_catalogPopup.page == Page::Confirm && !g_catalogBusy);
+        key.origin = InputOrigin::LocalDevice;
+        key.sequence = 20;
+        CHECK(WmBuildFeatureKey(key) && g_catalogPopup.page == Page::Confirm && !g_catalogBusy);
+        key.scanCode = 0x01;
+        key.sequence = 22;
+        CHECK(WmBuildFeatureKey(key) && g_catalogPopup.page == Page::Summary && !g_catalogBusy);
+        g_catalogPopup = {};
+    }
     for(auto& glyph:badgeGlyphs)glyph={0,0,2,2,0,2,3};
     const uint64_t initialStyle=WmBackdropStyleVersion();
     SetWmActiveLocked(true);CHECK(WmBackdropStyleVersion()==initialStyle+2);

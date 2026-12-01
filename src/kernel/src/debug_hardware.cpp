@@ -350,7 +350,7 @@ void RecoverySlotsReply()
     }
     reply.text(",\"slots\":[");
     constexpr char hex[] = "0123456789abcdef";
-    for (unsigned slot = 0; slot < 2; ++slot) {
+    for (unsigned slot = 0; slot < (state.generations[2]?3u:2u); ++slot) {
         if (slot) reply.append(',');
         reply.append('{');
         reply.field("generation", state.generations[slot]);

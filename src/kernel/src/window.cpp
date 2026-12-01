@@ -37,6 +37,7 @@
 #include "build_info.h"
 #include "kvmclock.h"
 #include "shutdown.h"
+#include "boot_catalog_desktop.h"
 #include "launcher_command.h"
 #include "launcher_window_identity.h"
 #include "launcher_user_manifest.h"
@@ -3226,9 +3227,11 @@ bool WmRestartPromptPress(int32_t x,int32_t y,uint32_t sw,uint32_t sh) {
     if (status.decision==RestartDecision::Prompting) {
         if (ChromeNoticeActionRect(style,rect,2,0).contains(x,y)) {
             restartMenuOpen=false;
-            ShutdownRestartPromptChoose(status.token,true);
-        } else if (ChromeNoticeActionRect(style,rect,2,1).contains(x,y) ||
-                   ChromeNoticeCloseRect(style,rect).contains(x,y)) {
+            ShutdownRestartPromptChoose(status.token,true,status.trialChoice);
+        } else if (ChromeNoticeActionRect(style,rect,2,1).contains(x,y)) {
+            restartMenuOpen=false;
+            ShutdownRestartPromptChoose(status.token,status.trialChoice);
+        } else if (ChromeNoticeCloseRect(style,rect).contains(x,y)) {
             restartMenuOpen=false;
             ShutdownRestartPromptChoose(status.token,false);
         }
@@ -3260,7 +3263,14 @@ static void WmCaptureRestartPrompt(uint32_t sw,uint32_t sh,int32_t mx,int32_t my
     model.mouseX=mx;model.mouseY=my;
     auto& notice=model.tray.notice;
     strcpy(notice.app,"Brook");
-    if (prompt) {
+    if (prompt && status.trialChoice) {
+        strcpy(notice.title,"Restart from this trial build?");
+        strcpy(notice.body,"Previous build: ");
+        strcat(notice.body,status.previousBuild);
+        notice.actionCount=2;
+        strcpy(notice.actions[0],"Keep testing this build");
+        strcpy(notice.actions[1],"Go back");
+    } else if (prompt) {
         strcpy(notice.title,"Brook will restart to finish updating in ");
         strcpy(notice.body,RestartReasonText(status.reason));
         char* countdown=notice.title+strlen(notice.title);
@@ -3381,7 +3391,7 @@ static void LauncherPowerRun(LauncherPowerCommand command)
 {
     switch(command) {
     case LauncherPowerCommand::None:break;
-    case LauncherPowerCommand::Restart:SerialPuts("WM: launcher restart confirmed\n");ShutdownDesktopRequest(true);break;
+    case LauncherPowerCommand::Restart:SerialPuts("WM: launcher restart confirmed\n");ShutdownRestartFromPowerMenu();break;
     case LauncherPowerCommand::Shutdown:SerialPuts("WM: launcher shutdown confirmed\n");ShutdownDesktopRequest(false);break;
     case LauncherPowerCommand::CancelShutdown:ShutdownDesktopCancel();break;
     case LauncherPowerCommand::ForceApps:ShutdownDesktopForceApps();break;

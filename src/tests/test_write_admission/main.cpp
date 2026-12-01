@@ -122,6 +122,18 @@ int main() {
     assert(DeviceCloseWrites());
     std::thread blocked([&]{caller=2;assert(DeviceWriteLeased(&parent,&owner,100,&data,1)==-30);});blocked.join();
     assert(DeviceWriteLeased(&parent,&owner,100,&data,1)==1);assert(DeviceReopenWrites());
+    assert(!DeviceReservePrivateBootWrite(&parent, {512, 512}, true));
+    assert(DeviceCloseWrites());
+    assert(!DeviceReservePrivateBootWrite(&parent, {512, 512}));
+    std::thread wrongOwner([&] {
+        caller=2;
+        assert(!DeviceReservePrivateBootWrite(&parent, {512, 512}, true));
+    });
+    wrongOwner.join();
+    assert(DeviceReservePrivateBootWrite(&parent, {512, 512}, true));
+    assert(DeviceWrite(&parent,512,&data,1)==1);
+    assert(DeviceReleasePrivateBootWrite(&parent, true));
+    assert(DeviceReopenWrites());
     assert(DeviceReservePrivateBootWrite(&dev, {512, 512}));
     assert(!DeviceUnregister(&dev));
     assert(DeviceReleasePrivateBootWrite(&dev, false));

@@ -27,6 +27,9 @@ def main():
     p.add_argument('--first-slot-aware-install',metavar='BOOT_ID',
         help='Verify RECOVERY/BOOTSTAT.BIN is absent or empty on this boot. Install the first '
              'slot-aware pair on the old loader, then install the new loader and verify both slots before provisioning slot health.')
+    p.add_argument('--three-slots',action='store_true',help='Require a boot and disk admitted to the three-slot workflow')
+    p.add_argument('--catalog-metadata', nargs=4, metavar=('NAME', 'TAG', 'COMMIT', 'BUILD_EPOCH'),
+                   help='Require the Dell catalog receiver and specify the checked pair metadata')
     p.add_argument('--pace-bytes-per-second',type=int,help='Optional Linux TCP pacing cap for the upload')
     p.add_argument('--next-operator-key-file',type=Path)
     p.add_argument('--next-operator-policy',help='Expected SHA-256 of the next canonical v3 public key list')
@@ -46,7 +49,7 @@ def main():
         with inhibit_recovery(target['host'], target['port']):
             result=run.execute(a.session,a.key_file,a.kernel,a.initrd,
                 a.activate,a.restart,a.expected_payload_id,a.port,a.boot_timeout_s,a.helper,a.pace_bytes_per_second,
-                first_slot_aware_install=a.first_slot_aware_install,next_v3=next_v3)
+                first_slot_aware_install=a.first_slot_aware_install,next_v3=next_v3,three_slots=a.three_slots,catalog_metadata=a.catalog_metadata)
     except Exception as error:
         receipt=run.receipt
         summary={'state':receipt.get('state','not_started'),'last_stage':receipt.get('last_stage'),'error':str(error),

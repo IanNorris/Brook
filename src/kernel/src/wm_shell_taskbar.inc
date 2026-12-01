@@ -682,6 +682,179 @@ static void WmCalendarNavigate(int32_t x, int32_t y, uint32_t sw, uint32_t sh)
 static uint32_t g_buildPopupFirst;
 static int32_t g_buildScrollRemainder;
 
+struct BuildCatalogPopup {
+    DesktopBuildCatalog::Page page;
+    BootCatalogDesktopRequest request;
+    uint64_t visibleAfter, displayedRevision;
+    char target[48];
+    bool confirmVisible;
+};
+
+static BuildCatalogPopup g_catalogPopup{};
+static SpinLock g_catalogPopupLock;
+static BootCatalogDesktopSnapshot g_catalogSnapshot{};
+static BootCatalogDesktopRequest g_catalogWrite{};
+static bool g_catalogBusy, g_catalogSaving;
+static const char* g_catalogMessage;
+
+static void WmCatalogPopupWorker(void* change)
+{
+    bool restart = false;
+    const int result = change ? BootStickChangeCatalogDesktop(g_catalogWrite, restart) : 0;
+    BootCatalogDesktopSnapshot snapshot{};
+    BootStickReadCatalogDesktop(snapshot);
+
+    const char* message = nullptr;
+    if (change) {
+        if (result == -116) message = "Boot catalog changed. Choose again.";
+        else if (result == -11) message = "Wait for the desktop health check, then accept again.";
+        else if (result == -16) message = "An update is in progress. Try again when it finishes.";
+        else if (result) message = "Could not save the boot selection.";
+        else if (g_catalogWrite.action == BootCatalogDesktopAction::Accept) message = "Build accepted.";
+        else if (g_catalogWrite.action == BootCatalogDesktopAction::Approve) message = "Build approved.";
+        else message = restart ? "Boot selection saved." : "This build is already running.";
+    }
+    SpinLockAcquire(&g_catalogPopupLock);
+    g_catalogSnapshot = snapshot;
+    g_catalogMessage = message;
+    g_catalogBusy = g_catalogSaving = false;
+    SpinLockRelease(&g_catalogPopupLock);
+
+    if (!result && restart) ShutdownDesktopRequest(true);
+    CompositorMarkDirty();
+    CompositorWake();
+}
+
+static void WmQueueCatalogPopup(const BootCatalogDesktopRequest* request = nullptr)
+{
+    if (!BootStickCatalogDesktopAvailable()) return;
+    SpinLockAcquire(&g_catalogPopupLock);
+    if (g_catalogBusy) {
+        SpinLockRelease(&g_catalogPopupLock);
+        return;
+    }
+    if (request) g_catalogWrite = *request;
+    g_catalogBusy = true;
+    g_catalogSaving = request != nullptr;
+    g_catalogMessage = nullptr;
+    SpinLockRelease(&g_catalogPopupLock);
+
+    if (auto* worker = KernelThreadCreate("boot_catalog", WmCatalogPopupWorker,
+                                         request ? &g_catalogWrite : nullptr, 3)) {
+        SchedulerAddProcess(worker);
+    } else {
+        SpinLockAcquire(&g_catalogPopupLock);
+        g_catalogBusy = g_catalogSaving = false;
+        g_catalogMessage = "Could not start the boot catalog worker.";
+        SpinLockRelease(&g_catalogPopupLock);
+    }
+}
+
+static void WmOpenBootGenerations()
+{
+    WmLauncherClose();
+    WmTrayFlyoutClose();
+    WmVolumePopupClose();
+    WmPreferPopup(TaskbarPopup::Build);
+    g_trayFlyout = WmTrayFlyout::Build;
+    g_catalogPopup = {};
+    g_catalogPopup.page = DesktopBuildCatalog::Page::List;
+    g_buildPopupFirst = g_buildScrollRemainder = 0;
+    WmQueueCatalogPopup();
+    CompositorMarkDirty();
+    CompositorWake();
+}
+
+static void WmCaptureBuildCatalog(DesktopBuildCatalog& out)
+{
+    using Catalog = DesktopBuildCatalog;
+    out.supported = BootStickCatalogDesktopAvailable();
+    if (!out.supported) return;
+    out.page = g_catalogPopup.page;
+    out.canSwitch = BootStickCatalogCanSwitch();
+    out.accepting = g_catalogPopup.request.action == BootCatalogDesktopAction::Accept;
+    out.approving = g_catalogPopup.request.action == BootCatalogDesktopAction::Approve;
+    WmStrCopy(out.target, g_catalogPopup.target, sizeof(out.target));
+    SpinLockAcquire(&g_catalogPopupLock);
+    const auto& snap = g_catalogSnapshot;
+    out.revision = g_catalogBusy ? 0 : snap.revision;
+    out.count = g_catalogBusy ? 0 : snap.count;
+    out.canAccept = !g_catalogBusy && snap.running && snap.running == snap.active && snap.trial;
+    out.canApprove = !g_catalogBusy && snap.runningVerified && !snap.approvedDate;
+    const auto approvedDate = snap.approvedDate;
+    out.state = g_catalogSaving ? Catalog::State::Saving : g_catalogBusy ? Catalog::State::Loading :
+                !snap.running ? Catalog::State::Unavailable : snap.running != snap.active ? Catalog::State::Previous :
+                snap.trial ? Catalog::State::Trial : Catalog::State::Confirmed;
+    const char* message = g_catalogMessage;
+    if (!message && out.page == Catalog::Page::List && !out.count)
+        message = g_catalogSaving ? "Saving boot selection..." :
+                  g_catalogBusy ? "Reading boot catalog..." : "Boot catalog unavailable";
+    if (message) WmStrCopy(out.message, message, sizeof(out.message));
+    for (unsigned i = 0; i < out.count; ++i) {
+        const auto& row = snap.rows[i];
+        WmStrCopy(out.rows[i].name, row.name, sizeof(out.rows[i].name));
+        out.rows[i].running = row.id == snap.running;
+        out.rows[i].selected = row.id == snap.active;
+        out.rows[i].verified = row.verifiedOrder != 0;
+        out.rows[i].approved = snap.approvedRows[i] != 0;
+    }
+    SpinLockRelease(&g_catalogPopupLock);
+    if (approvedDate >= 86400 && approvedDate <= 253402214399ull) RtcFormatDate(out.approvedDate, approvedDate);
+}
+
+static void WmPrepareCatalogConfirmation(BootCatalogDesktopAction action, unsigned row)
+{
+    SpinLockAcquire(&g_catalogPopupLock);
+    const auto& snap = g_catalogSnapshot;
+    const bool accept = action == BootCatalogDesktopAction::Accept;
+    const bool approve = action == BootCatalogDesktopAction::Approve;
+    const bool select = action == BootCatalogDesktopAction::Switch;
+    if (g_catalogBusy || !snap.revision || snap.revision != g_catalogPopup.displayedRevision ||
+        (accept && (snap.running != snap.active || !snap.trial)) ||
+        (approve && (!snap.runningVerified || snap.approvedDate)) ||
+        (select && row >= snap.count)) {
+        SpinLockRelease(&g_catalogPopupLock);
+        return;
+    }
+    const uint64_t target = select ? snap.rows[row].id : snap.running;
+    if (select && target == snap.running && target == snap.active) {
+        SpinLockRelease(&g_catalogPopupLock);
+        return;
+    }
+    g_catalogPopup.request = {action, snap.revision, snap.running, target,
+                              snap.running == snap.active ? snap.trial : 0};
+    const char* targetName = select ? snap.rows[row].name : g_buildPayloadId;
+    for (unsigned i = 0; !select && i < snap.count; ++i) {
+        if (snap.rows[i].id == target) {
+            targetName = snap.rows[i].name;
+            break;
+        }
+    }
+    WmStrCopy(g_catalogPopup.target, targetName[0] ? targetName : "Running build", sizeof(g_catalogPopup.target));
+    SpinLockRelease(&g_catalogPopupLock);
+    g_catalogPopup.page = DesktopBuildCatalog::Page::Confirm;
+    g_catalogPopup.confirmVisible = false;
+    g_buildPopupFirst = 0;
+    CompositorMarkDirty();
+    CompositorWake();
+}
+
+static bool WmCatalogPopupKey(const InputEvent& event)
+{
+    using Page = DesktopBuildCatalog::Page;
+    if (g_catalogPopup.page != Page::Confirm) return false;
+    if (event.origin != InputOrigin::LocalDevice || event.type != InputEventType::KeyPress ||
+        !g_catalogPopup.confirmVisible || event.sequence <= g_catalogPopup.visibleAfter) return true;
+    if (event.scanCode != 0x1c && event.scanCode != 0x01) return true;
+    const auto request = g_catalogPopup.request;
+    g_catalogPopup.page = request.action == BootCatalogDesktopAction::Switch ? Page::List : Page::Summary;
+    if (event.scanCode == 0x1c) WmQueueCatalogPopup(&request);
+    g_buildPopupFirst = 0;
+    CompositorMarkDirty();
+    CompositorWake();
+    return true;
+}
+
 struct WmFeatureEdit {
     uint64_t revision;
     uint64_t visibleAfter;
@@ -801,6 +974,7 @@ static void WmBuildFeatureCancel()
 {
     g_featureEdit = {};
     g_featureHistoryOpen = false;
+    g_catalogPopup = {};
 }
 
 static void WmStageFeatureWorker(void*)
@@ -825,6 +999,7 @@ static void WmStageFeatureWorker(void*)
 
 bool WmBuildFeatureKey(const InputEvent& event)
 {
+    if (WmCatalogPopupKey(event)) return true;
     auto& edit = g_featureEdit;
     if (!edit.active) return false;
     if (event.origin != InputOrigin::LocalDevice || event.type != InputEventType::KeyPress ||
@@ -998,6 +1173,7 @@ static DesktopBuildInfo WmBuildInformation(uint64_t uptimeMs)
     else if (kernelKnown) WmStrCopy(info.id, id, sizeof(info.id));
     for (; *id; ++id) if (*id == '+') info.kernelDirty = true;
     WmBuildFeatureInfo(info.features);
+    WmCaptureBuildCatalog(info.catalog);
     return info;
 }
 
@@ -1014,10 +1190,33 @@ static void WmBuildPopupNavigate(int32_t x, int32_t y, uint32_t sw, uint32_t sh)
 {
     const auto info = WmBuildInformation(ApicTickCount());
     const auto layout = WmBuildPopupLayout(sw, sh, info);
-    if (info.features.editing) return;
-    if (info.features.shown && layout.body.contains(x, y)) {
-        const auto row = DesktopDiskPageFirst(g_buildPopupFirst, layout.totalRows, layout.pageRows) +
-                         unsigned((y - layout.body.y) / layout.rowHeight);
+    using Page = DesktopBuildCatalog::Page;
+    if (info.features.editing || info.catalog.page == Page::Confirm) return;
+    if (layout.body.contains(x, y)) {
+        auto row = DesktopDiskPageFirst(g_buildPopupFirst, layout.totalRows, layout.pageRows) +
+                   unsigned((y - layout.body.y) / layout.rowHeight);
+        if (info.catalog.page == Page::List) {
+            if (row == 1) {
+                g_catalogPopup.page = Page::Summary;
+                g_buildPopupFirst = 0;
+                CompositorMarkDirty();
+                CompositorWake();
+            } else if (row >= 2 && row - 2 < info.catalog.count) {
+                WmPrepareCatalogConfirmation(BootCatalogDesktopAction::Switch, row - 2);
+            }
+            return;
+        }
+        const unsigned catalogRows = info.catalog.SummaryRows();
+        if (row < catalogRows) {
+            if (row == 1) {
+                if (info.catalog.canAccept) WmPrepareCatalogConfirmation(BootCatalogDesktopAction::Accept, 0);
+                else if (info.catalog.canApprove) WmPrepareCatalogConfirmation(BootCatalogDesktopAction::Approve, 0);
+                else if (info.catalog.canSwitch) WmOpenBootGenerations();
+            }
+            return;
+        }
+        if (!info.features.shown) return;
+        row -= catalogRows;
         if (info.features.archive.open) {
             if (row == DesktopBuildFeatures::ArchiveBackRow) {
                 g_featureHistoryOpen = false;
@@ -1055,7 +1254,7 @@ static void WmBuildPopupNavigate(int32_t x, int32_t y, uint32_t sw, uint32_t sh)
 bool WmBuildFlyoutScroll(int32_t x, int32_t y, int delta120, uint32_t sw, uint32_t sh)
 {
     if (WmTaskbarPopupAt(x, y, sw, sh) != TaskbarPopup::Build) return false;
-    if (g_featureEdit.active) return true;
+    if (g_featureEdit.active || g_catalogPopup.page == DesktopBuildCatalog::Page::Confirm) return true;
     const auto layout = WmBuildPopupLayout(sw, sh, WmBuildInformation(ApicTickCount()));
     const int64_t movement = g_buildScrollRemainder + int64_t(delta120);
     g_buildScrollRemainder = int32_t(movement % 120);
@@ -1133,6 +1332,7 @@ bool WmTrayFlyoutPress(int32_t mx, int32_t my, uint32_t sw, uint32_t sh)
         if (g_trayFlyout == WmTrayFlyout::Build) {
             g_buildPopupFirst = 0;
             g_buildScrollRemainder = 0;
+            WmQueueCatalogPopup();
         }
         if (WmDiskFlyoutSelected()) g_diskPopupFirst = g_diskScrollRemainder = 0;
         if (WmDetailedStatsSelected() == DesktopStatsPanel::CpuMemory) {
@@ -1401,6 +1601,12 @@ static void WmCaptureTrayFlyout(const WmShellSurface& surface, uint32_t sw, uint
         snapshot.buildPopup = true;
         snapshot.buildLayout = layout;
         snapshot.buildInfo = info;
+        g_catalogPopup.displayedRevision = info.catalog.revision;
+        if (info.catalog.page == DesktopBuildCatalog::Page::Confirm &&
+            !g_catalogPopup.confirmVisible && layout.pageRows >= 4) {
+            g_catalogPopup.visibleAfter = InputLatestSequence();
+            g_catalogPopup.confirmVisible = true;
+        }
         if (g_featureEdit.active && !g_featureEdit.visible &&
             layout.pageRows >= DesktopBuildFeatures::PreviewRows(g_featureEdit.length, layout.columns)) {
             g_featureEdit.visibleAfter = InputLatestSequence();

@@ -16,7 +16,7 @@ typedef struct {
 } FF_OBJECT;
 FRESULT f_object_root(FATFS*,FF_OBJECT*);
 /* Classify a root-relative target using FatFS's own filename normalization. */
-FRESULT f_object_boot_feature_target(FATFS*, const TCHAR* path);
+FRESULT f_object_boot_feature_target(FATFS*, const TCHAR* path, int approval_only);
 FRESULT f_object_lookup(const FF_OBJECT* directory,const TCHAR* name,FF_OBJECT*);
 FRESULT f_object_parent(const FF_OBJECT* directory,FF_OBJECT*);
 FRESULT f_object_from_directory(const DIR*,FF_OBJECT*);
