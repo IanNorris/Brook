@@ -34,6 +34,12 @@ A trial uses a one-shot ticket. If it restarts before verification, the loader
 tries confirmed slots from newest verification to oldest. It also skips
 confirmed pairs whose files fail length, executable or hash checks. A confirmed
 kernel that passes those checks and then hangs has no catalog-specific watchdog.
+
+On an RTX catalog trial, **Restart** in the power menu offers **Keep testing
+this build** and **Go back**. Keep writes a separate ticket after a successful
+checked sync. The loader consumes it for one more boot of the active trial.
+The selected catalog entry continues to use the boot stick's feature settings.
+A fallback runs with that image's defaults, like a legacy PREV boot.
 Pin any long-lived known-good set you intend to retain. Removal is refused for
 a pinned, active or running set or for the last verified set. The catalog has
 no fixed small slot rotation. Keep space for the next complete set and use the

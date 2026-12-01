@@ -663,14 +663,15 @@ static int WithPrivateBootWriteWindow(Operation operation, bool finalSync) {
 template<typename Operation>
 static int WithPrivateFeatureEsp(Operation operation, bool finalSync = false) {
     if (g_armed || g_storeDisk) return -16;
-    const bool catalogTrial = finalSync && g_catalog.trial && g_catalog.platform == BROOK_BOOT_CATALOG_RTX;
-    const unsigned location = catalogTrial ? 4 : BROOK_STICK_ROOT;
+    const bool catalog = g_stick.set == 4 && g_catalog.platform == BROOK_BOOT_CATALOG_RTX;
+    const unsigned location = catalog ? 4 : BROOK_STICK_ROOT;
     if (g_stick.set != location) return -19;
     if (const int armed = ArmLocked(BROOK_BOOT_STICK_RO)) return armed;
     int observed = g_runningLocation == location ? 0 : -116;
-    if (!observed && catalogTrial)
+    if (!observed && catalog)
         observed = WithBootCatalog([&](const BrookBootCatalogView& view, unsigned) {
-            return view.active == g_catalog.id && view.trial == g_catalog.trial ? 0 : -116;
+            if (view.active != g_catalog.id || (finalSync && view.trial != g_catalog.trial)) return -116;
+            return 0;
         });
     if (const int disarmed = DisarmLocked()) return disarmed;
     if (observed) return observed;

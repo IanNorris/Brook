@@ -125,6 +125,12 @@ int main() {
         assert(BootHasFeatureFiles(&fresh));
         fresh.bootStick.set=2;
         assert(!BootHasFeatureFiles(&fresh));     // PREV
+        fresh.bootStick.set = 4;
+        assert(!BootHasFeatureFiles(&fresh));     // no catalog handoff
+        fresh.timing.flags |= BootTimingCatalog;
+        assert(BootHasFeatureFiles(&fresh));      // active catalog entry
+        fresh.timing.flags &= ~BootTimingFeatureFiles;
+        assert(!BootHasFeatureFiles(&fresh));     // catalog fallback
 
         fresh.version=4;assert(!BootHasTiming(&fresh));
         assert(!BootHasTiming(nullptr));

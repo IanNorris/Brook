@@ -176,8 +176,9 @@ bool LoadPair(EFI_HANDLE image, EFI_BOOT_SERVICES* bs, unsigned platform,
 } // namespace
 
 BootCatalogResult LoadBootCatalog(EFI_HANDLE image, EFI_BOOT_SERVICES* bs, unsigned platform,
-    uint8_t*& kernel, UINTN& kb, uint8_t*& initrd, UINTN& ib, BootCatalogHandoff& selected)
+    uint8_t*& kernel, UINTN& kb, uint8_t*& initrd, UINTN& ib, BootCatalogHandoff& selected, bool* selectedActive)
 {
+    if (selectedActive) *selectedActive = false;
     // First migration publishes both tables before enabling the catalog.
     // Failure during provisioning leaves the legacy boot path available.
     FileReadState enabled{};
@@ -200,8 +201,10 @@ BootCatalogResult LoadBootCatalog(EFI_HANDLE image, EFI_BOOT_SERVICES* bs, unsig
     if (BrookBootCatalogFind(&view, view.active, &pair) &&
         (!view.trial || ConsumeTicket(image, bs, pair.id, view.trial) ||
          ConsumeKeep(image, bs, pair.id, view.trial)) &&
-        LoadPair(image, bs, platform, pair, view.trial, kernel, kb, initrd, ib, selected))
+        LoadPair(image, bs, platform, pair, view.trial, kernel, kb, initrd, ib, selected)) {
+        if (selectedActive) *selectedActive = true;
         return BootCatalogResult::Loaded;
+    }
 
     uint64_t order = 0, id = 0;
     while (BrookBootCatalogFallback(&view, order, id, &pair)) {

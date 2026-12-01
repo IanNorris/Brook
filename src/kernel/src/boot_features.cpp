@@ -108,7 +108,10 @@ void BootFeaturesCapture(const BootProtocol* protocol) {
         g_status.esp[i] = g_esp[i];
     }
     g_status.hasEsp = true;
-    g_status.rootStick = protocol->bootStick.set == BROOK_STICK_ROOT;
+    // The loader only hands over feature files when it selected the catalog's
+    // active entry. Fallback catalog boots keep their own image defaults.
+    g_status.rootStick = protocol->bootStick.set == BROOK_STICK_ROOT ||
+        (protocol->bootStick.set == 4 && BootHasFeatureFiles(protocol));
     if (!BootHasFeatureFiles(protocol)) return;
     g_files = protocol->featureFiles;
     g_present = true;

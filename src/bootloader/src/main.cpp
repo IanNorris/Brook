@@ -188,10 +188,10 @@ extern "C" EFI_STATUS EFIAPI EfiMain(EFI_HANDLE imageHandle, EFI_SYSTEM_TABLE* s
         }
     }
     brook::BootStick bootStick{};
-    bool stickSet = false;
+    bool stickSet = false, catalogActive = false;
     if (!recoveryRequested && !updatePair && g_bootConfig.stickSets) {
         const auto result = LoadBootCatalog(imageHandle, systemTable->BootServices, BootCatalogRtx,
-            kernelData, kernelFileSize, initrdData, initrdFileSize, selectedCatalog);
+            kernelData, kernelFileSize, initrdData, initrdFileSize, selectedCatalog, &catalogActive);
         if (result == BootCatalogResult::Loaded) {
             FillStickVolume(imageHandle, systemTable->BootServices, bootStick);
             // Old kernels can mount the system volume but cannot write legacy slots.
@@ -302,7 +302,7 @@ extern "C" EFI_STATUS EFIAPI EfiMain(EFI_HANDLE imageHandle, EFI_SYSTEM_TABLE* s
             const auto keyStatus=systemTable->ConIn->ReadKeyStroke(systemTable->ConIn,&key);
             featureSafe=!EFI_ERROR(keyStatus) && key.ScanCode==SCAN_F8;
         }
-        if (ReadStickFeatures(imageHandle,systemTable->BootServices,bootStick,featureSafe,bootProtocol.featureFiles))
+        if (ReadStickFeatures(imageHandle,systemTable->BootServices,bootStick,featureSafe,bootProtocol.featureFiles,catalogActive))
             timing.flags |= brook::BootTimingFeatureFiles;
     }
 

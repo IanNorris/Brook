@@ -222,7 +222,9 @@ inline bool BootHasBootStick(const BootProtocol* p)
 inline bool BootHasFeatureFiles(const BootProtocol* p)
 {
     return BootHasBootStick(p) && (p->timing.flags & BootTimingFeatureFiles) &&
-           p->bootStick.volumeValid == 1 && p->bootStick.set == 1;
+           p->bootStick.volumeValid == 1 &&
+           (p->bootStick.set == 1 ||
+            (p->bootStick.set == 4 && (p->timing.flags & BootTimingCatalog)));
 }
 
 inline bool BootHasGuardSlot(const BootProtocol* p)

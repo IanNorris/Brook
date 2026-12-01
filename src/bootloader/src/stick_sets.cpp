@@ -383,8 +383,8 @@ void RecordFeatureBoot(EFI_HANDLE image, EFI_BOOT_SERVICES* bs, BootFeatureFiles
 } // namespace
 
 bool ReadStickFeatures(EFI_HANDLE image, EFI_BOOT_SERVICES* bs, const BootStick& stick,
-                       bool safe, BootFeatureFiles& out) {
-    if (stick.volumeValid != 1 || stick.set != BROOK_STICK_ROOT) return false;
+                       bool safe, BootFeatureFiles& out, bool catalogActive) {
+    if (stick.volumeValid != 1 || (stick.set != BROOK_STICK_ROOT && !catalogActive)) return false;
     out.safe = safe ? 1u : 0u;
     if (safe) return true;
     const char16_t* local[] = {u"FEATL0.CFG", u"FEATL1.CFG"};
