@@ -197,6 +197,13 @@ static int64_t NvRendererHandoff(uint64_t op, uint64_t arg)
         DesktopNvRendererRevoke(owner);
         return 0;
     }
+    if (op == BROOK_GPU_HANDOFF_NV_REGIONAL_DRAW_CAP) {
+        if (arg) return -EINVAL;
+        constexpr char flag[] = "nv-glass-regional-draw";
+        const auto request = BootFeatureOverride(flag, features::Platform::Nvidia);
+        if (request.data) BootFeatureApplied(flag);
+        return features::Matches(request, "on") ? 1 : 0;
+    }
     if (op == BROOK_GPU_HANDOFF_NV_FULLSCREEN_CAP || op == BROOK_GPU_HANDOFF_NV_FULLSCREEN_COPY) {
         constexpr char flag[] = "nv-glass-fullscreen-copy";
         const auto request = BootFeatureOverride(flag, features::Platform::Nvidia);
@@ -231,7 +238,8 @@ int64_t sys_brook_gpu_handoff_ctl(uint64_t op,uint64_t arg,uint64_t a,uint64_t b
 {
 #if defined(BROOK_NV_DISPLAY) && !defined(BROOK_HOST_TEST)
     if (op == BROOK_GPU_HANDOFF_NV_ATTACH || op == BROOK_GPU_HANDOFF_NV_PRESENT || op == BROOK_GPU_HANDOFF_NV_DETACH ||
-        op == BROOK_GPU_HANDOFF_NV_FULLSCREEN_CAP || op == BROOK_GPU_HANDOFF_NV_FULLSCREEN_COPY)
+        op == BROOK_GPU_HANDOFF_NV_FULLSCREEN_CAP || op == BROOK_GPU_HANDOFF_NV_FULLSCREEN_COPY ||
+        op == BROOK_GPU_HANDOFF_NV_REGIONAL_DRAW_CAP)
         return a || b || c || d ? -EINVAL : NvRendererHandoff(op, arg);
 #endif
 #if defined(BROOK_SSD_AUTO_RECOVERY) && !defined(BROOK_HOST_TEST)

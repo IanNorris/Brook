@@ -50,7 +50,7 @@ struct nv_gem_info {uint32_t handle,domain;uint64_t size,offset,map_handle;uint3
 struct nv_gem_new {struct nv_gem_info info;uint32_t channel_hint,align;};
 enum { NV_GEM_VRAM=2, NV_GEM_GART=4, NV_GEM_MAPPABLE=8 };
 _Static_assert(sizeof(struct nv_gem_new)==48,"Nouveau GEM_NEW ABI");
-static int g_nvGlass, g_nvFullscreenCopy;
+static int g_nvGlass, g_nvFullscreenCopy, g_nvRegionalDraw;
 #define DESKTOP_NV_UNTRACKED_BYTES (4u<<20)
 static struct {
     uint64_t client,backdrop,chrome,overlay,submit,wait,present;
@@ -73,6 +73,7 @@ struct RenderContext {
     BrookVkRenderer *batchRenderer;int batchOutput;uint64_t batchOutputBytes;unsigned batchOutputSmallUses;
     uint32_t *batchScenes;struct Source batchBackdrop;int lastPartial,expiryInjected;
     uint64_t lastPresentNs;
+    int nvOutputReady;
     struct Source client[BROOK_DESKTOP_LAYER_LIMIT],chrome[BROOK_DESKTOP_LAYER_LIMIT];
     /* Span-only chrome capture leaves the client interior of chrome[i]
      * untouched: the interior zeroed last (per buffer allocation), so a
@@ -693,6 +694,7 @@ static int context_prepare(int drm,struct RenderContext *ctx,uint32_t width,uint
             ctx->quad=g_nvGlass?brook_vk_quad_pass_create_optimal_output(physical,device,queue,family):
                 brook_vk_quad_pass_create(physical,device,queue,family);
         if(g_nvGlass && !ctx->quad){context_close(drm,ctx);errno=ENOTSUP;return -1;}
+        if(g_nvRegionalDraw)brook_vk_quad_pass_enable_regional_output(ctx->quad);
         if(!ctx->quad)fprintf(stderr,"DESKTOP_QUAD_UNAVAILABLE compute fallback\n");
         else brook_vk_quad_pass_set_modifiers(ctx->quad,brook_vk_renderer_modifiers(ctx->renderer));
     }
@@ -1715,6 +1717,7 @@ static int render_frame(int drm,struct RenderContext *ctx,uint32_t *visible,uint
                     if(&g_gpuChannel.offers[i]!=offer)
                         desktop_gpu_channel_unselect(&g_gpuChannel,&g_gpuChannel.offers[i],frame);
                 frameDirect=1;
+                ctx->nvOutputReady=0;
                 timing[4]=monotonic_ns();
                 goto presented_frame;
             }
@@ -1726,7 +1729,23 @@ static int render_frame(int drm,struct RenderContext *ctx,uint32_t *visible,uint
         }
     }
     if(g_nvGlass){
-        const struct DesktopDamageSet full={1,{{0,0,width,height}}};
+        struct DesktopDamageSet draw={1,{{0,0,width,height}}};
+        if(g_nvRegionalDraw && ctx->nvOutputReady && tracked && damage.count && damagePixels<(uint64_t)width*height){
+            struct DesktopDamageRect bounds=damage.rects[0];
+            for(uint32_t i=1;i<damage.count;++i){
+                const struct DesktopDamageRect *r=&damage.rects[i];
+                if(r->left<bounds.left)bounds.left=r->left;
+                if(r->top<bounds.top)bounds.top=r->top;
+                if(r->right>bounds.right)bounds.right=r->right;
+                if(r->bottom>bounds.bottom)bounds.bottom=r->bottom;
+            }
+            draw.rects[0]=bounds;
+        }
+        const struct DesktopDamageRect area=draw.rects[0];
+        const uint64_t drawPixels=(uint64_t)(area.right-area.left)*(area.bottom-area.top);
+        /* The retained BO is only a valid baseline after its frame presents.
+         * A failed submission or handoff can leave the desktop and BO unequal. */
+        ctx->nvOutputReady=0;
         struct BrookVkQuadSource inputs[BROOK_VK_MAX_LAYERS];
         for(unsigned i=0;i<count;++i){
             const uint32_t *l=scene+BROOK_VK_SCENE_HEADER+i*BROOK_VK_LAYER_WORDS;
@@ -1736,7 +1755,7 @@ static int render_frame(int drm,struct RenderContext *ctx,uint32_t *visible,uint
         // The context owns one stable output BO. CE consumes it synchronously.
         const struct BrookVkQuadSource output={{ctx->output,-1,width,height,0,width,ctx->outputBytes},1};
         stage="nv_quad_plan";
-        if(!quad_plan_build_auto(scene,words,holes,&full,g_quadOcclusion,ctx->plan)){errno=ENOTSUP;goto done;}
+        if(!quad_plan_build_auto(scene,words,holes,&draw,g_quadOcclusion,ctx->plan)){errno=ENOTSUP;goto done;}
         stage="nv_quad_submit";
         statsSubmitStart=monotonic_ns();
         struct BrookVkQuadSnapshot snapshots[BROOK_VK_MAX_LAYERS]={0};
@@ -1846,7 +1865,10 @@ static int render_frame(int drm,struct RenderContext *ctx,uint32_t *visible,uint
         graphicsUsed=1;
         ++g_quadSubmitted;
         for(unsigned i=0;i<layers.count;++i)frameDirect+=layerOffer[i]!=NULL;
-        statsShaded=statsDamage=(uint64_t)width*height;
+        ctx->nvOutputReady=1;
+        attemptPartial=drawPixels<(uint64_t)width*height;
+        statsShaded=g_nvRegionalDraw?ctx->plan->pixelsShaded:drawPixels;
+        statsDamage=drawPixels;
         goto presented_frame;
     }
     /* Default path: per-layer quads limited to the (16-pixel aligned)
@@ -2788,7 +2810,9 @@ int main(int argc,char **argv){
             usleep(100000);
         }
         g_nvFullscreenCopy=syscall(BROOK_SYS_GPU_HANDOFF_CTL,BROOK_GPU_HANDOFF_NV_FULLSCREEN_CAP,0,0,0,0,0)==1;
-        fprintf(stderr,"DESKTOP_NV_GLASS_ATTACHED renderD130 fullscreen_copy=%d\n",g_nvFullscreenCopy);
+        g_nvRegionalDraw=syscall(BROOK_SYS_GPU_HANDOFF_CTL,BROOK_GPU_HANDOFF_NV_REGIONAL_DRAW_CAP,0,0,0,0,0)==1;
+        fprintf(stderr,"DESKTOP_NV_GLASS_ATTACHED renderD130 fullscreen_copy=%d regional_draw=%d\n",
+                g_nvFullscreenCopy,g_nvRegionalDraw);
     }else{
         drm=open("/dev/dri/renderD129",O_RDWR|O_CLOEXEC);
         if(drm<0){perror("desktop render node");return 1;}

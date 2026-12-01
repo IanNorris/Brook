@@ -75,6 +75,8 @@ inline constexpr Flag kFlags[] = {
      Phase::Boot, Platform::Nvidia, Kind::Switch, "off", nullptr, nullptr, 0},
     {"lock-watch", "Record long kernel lock holds", Phase::Boot, Platform::Any,
      Kind::Switch, "off", nullptr, nullptr, 0},
+    {"nv-glass-regional-draw", "Limit NVIDIA Glass drawing to changed pixels", Phase::Boot, Platform::Nvidia,
+     Kind::Switch, "off", nullptr, nullptr, 0},
 };
 
 constexpr BrookUpdateSize kFlagCount = sizeof(kFlags) / sizeof(kFlags[0]);

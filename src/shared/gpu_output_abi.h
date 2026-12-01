@@ -152,6 +152,7 @@ struct BrookGpuPresentFrame {
 #define BROOK_GPU_HANDOFF_NV_DETACH 42
 #define BROOK_GPU_HANDOFF_NV_FULLSCREEN_CAP 43
 #define BROOK_GPU_HANDOFF_NV_FULLSCREEN_COPY 44
+#define BROOK_GPU_HANDOFF_NV_REGIONAL_DRAW_CAP 45
 struct BrookGpuNvFullscreenCopy {
     uint64_t display, incarnation;
     int32_t primeFd, providerSocket;
