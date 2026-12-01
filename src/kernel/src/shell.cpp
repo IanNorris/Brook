@@ -252,10 +252,30 @@ static const char* ShellCursorSizeEnv()
 static constexpr auto g_directEnvironment=DesktopBuildGpuEnvironment(g_defaultEnvp,true,true);
 static constexpr auto g_stagedEnvironment=DesktopBuildGpuEnvironment(g_defaultEnvp,true,false);
 static constexpr auto g_nonVirtioEnvironment=DesktopBuildGpuEnvironment(g_defaultEnvp,false,false);
+static constexpr auto g_nvXwaylandEnvironment =
+    DesktopBuildGpuEnvironment(g_defaultEnvp, false, false, nullptr, nullptr, false, true);
 #ifdef BROOK_NV_GSP
 static constexpr auto g_nvFullscreenEnvironment =
     DesktopBuildGpuEnvironment(g_defaultEnvp, false, false, nullptr, nullptr, true);
+static constexpr auto g_nvFullscreenXwaylandEnvironment =
+    DesktopBuildGpuEnvironment(g_defaultEnvp, false, false, nullptr, nullptr, true, true);
 #endif
+static bool NvXwaylandProfileAvailable()
+{
+    constexpr char flag[] = "nv-xwayland-dri3";
+    const auto override = BootFeatureOverride(flag, features::Platform::Nvidia);
+    if (!features::Matches(override, {"on", 2})) {
+        if (override.data) BootFeatureApplied(flag);
+        return false;
+    }
+    VnodeStat profile{};
+    if (VfsStatPath("/nix/profile/share/brook/xwayland-dri3", &profile) ||
+        !DesktopTrustedGpuPath(profile.uid, profile.mode, profile.isDir, profile.isSymlink, false))
+        return false;
+    BootFeatureApplied(flag);
+    return true;
+}
+
 // The Dell's staged Mesa closure differs from the QEMU image's closure. Only
 // select it after its actual loader components can be opened on this boot.
 static constexpr DesktopMesaPaths g_dellMesaPaths{
@@ -298,10 +318,12 @@ const char* const* ShellGetDefaultEnvp() {
         && !fontConfig.isDir;
     const auto* app=GpuAppGet();
     if(!app){
+        const bool xwaylandDri3=NvXwaylandProfileAvailable();
 #ifdef BROOK_NV_GSP
         if (features::Matches(BootFeatureOverride("nv-glass-fullscreen-copy", features::Platform::Nvidia), "on"))
-            return g_nvFullscreenEnvironment.forProfile(profileFonts);
+            return (xwaylandDri3?g_nvFullscreenXwaylandEnvironment:g_nvFullscreenEnvironment).forProfile(profileFonts);
 #endif
+        if(xwaylandDri3)return g_nvXwaylandEnvironment.forProfile(profileFonts);
         if(!DellMesaAvailable())return g_nonVirtioEnvironment.forProfile(profileFonts);
         return (BdwAutomaticRenderRequested() && DellVulkanAvailable()?
             g_dellVulkanEnvironment:g_dellMesaEnvironment).forProfile(profileFonts);

@@ -4,6 +4,7 @@
 , base
 , driver ? "nvk"
 , nvkIcd ? null
+, featureGated ? false
 , waylandd ? pkgs.callPackage ../tools/waylandd-pkg {}
 }:
 let
@@ -18,7 +19,40 @@ let
   }.${driver};
   icd = pkgs.lib.escapeShellArg gpu.icd;
   server = "${pkgs.xwayland}/bin/Xwayland";
+  xdpyinfo = "${pkgs.xdpyinfo}/bin/xdpyinfo";
+  dri3Probe = pkgs.stdenv.mkDerivation {
+    pname = "brook-xwayland-dri3-probe";
+    version = "1";
+    src = ../tools/xwayland-dri3-probe;
+    buildInputs = [ pkgs.libxcb ];
+    buildPhase = ''
+      runHook preBuild
+      $CC -O2 -Wall -Wextra -Werror main.c -lxcb-dri3 -lxcb-present -lxcb -o brook-xwayland-dri3-probe
+      runHook postBuild
+    '';
+    installPhase = ''
+      runHook preInstall
+      install -Dm755 brook-xwayland-dri3-probe "$out/bin/brook-xwayland-dri3-probe"
+      runHook postInstall
+    '';
+  };
+  # Preserve the forced software WSI until the local server can open the
+  # matching render node using DRI3. Explicit alternate modes remain usable.
+  x11Presentation = pkgs.writeShellScript "brook-xwayland-vulkan-presentation" ''
+    if [ "''${BROOK_XWAYLAND_DRI3:-0}" = 1 ] &&
+       [ "''${MESA_VK_WSI_DEBUG:-}" = sw,noshm ] &&
+       [ "''${DISPLAY:-}" = :0 ] &&
+       ${pkgs.coreutils}/bin/timeout 2 ${dri3Probe}/bin/brook-xwayland-dri3-probe; then
+      unset MESA_VK_WSI_DEBUG
+    fi
+    exec "$@"
+  '';
   xwayland = pkgs.writeShellScript "brook-xwayland-zink" ''
+    ${pkgs.lib.optionalString featureGated ''
+      if [ "''${BROOK_XWAYLAND_DRI3:-0}" != 1 ]; then
+        exec ${base}/bin/Xwayland "$@"
+      fi
+    ''}
     use_software() {
       local args=()
       while [ "$#" -gt 0 ]; do
@@ -37,7 +71,7 @@ let
     export __EGL_VENDOR_LIBRARY_FILENAMES=${mesa}/share/glvnd/egl_vendor.d/50_mesa.json
     export LD_LIBRARY_PATH=${mesa}/lib:${nvk.loader}/lib:${pkgs.libglvnd}/lib''${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}
     if [ "''${BROOK_XWAYLAND_SOFTWARE_GLX:-0}" = 1 ]; then
-      exec ${server} "$@"
+      use_software "$@"
     fi
 
     # The RTX render node becomes available when GSP-RM finishes starting.
@@ -58,6 +92,7 @@ let
     exec ${server} "$@"
   '';
 in
+assert !featureGated || driver == "nvk";
 pkgs.runCommand "brook-rtx-desktop-xwayland-${driver}" {} ''
   mkdir -p "$out"
   cp -a ${nvk}/. "$out/"
@@ -65,8 +100,27 @@ pkgs.runCommand "brook-rtx-desktop-xwayland-${driver}" {} ''
   rm "$out/bin/Xwayland" "$out/bin/waylandd"
   ln -s ${waylandd}/bin/waylandd "$out/bin/waylandd"
   ln -s ${xwayland} "$out/bin/Xwayland"
-  ln -sfn ${pkgs.xdpyinfo}/bin/xdpyinfo "$out/bin/xdpyinfo"
-  ${pkgs.lib.optionalString (driver == "nvk") ''
+  ln -sfn ${xdpyinfo} "$out/bin/xdpyinfo"
+  ${pkgs.lib.optionalString featureGated ''
+    # The tested opt-in applies to Steam's whole process tree and to the
+    # standalone Vulkan wrapper. A profile with no Steam is also supported.
+    for bin in brook-vulkan-run brook-steam brook-steam-soft; do
+      if [ ! -e "$out/bin/$bin" ]; then continue; fi
+      original="$(readlink -f "$out/bin/$bin")"
+      if [[ "$original" = "$out/"* ]]; then
+        mv "$out/bin/$bin" "$out/bin/$bin.brook-base"
+        original="$out/bin/$bin.brook-base"
+      else
+        rm "$out/bin/$bin"
+      fi
+      printf '#!%s\nexec %s "%s" "$@"\n' \
+        ${pkgs.runtimeShell} ${x11Presentation} "$original" > "$out/bin/$bin"
+      chmod +x "$out/bin/$bin"
+    done
+    ln -s ${dri3Probe}/bin/brook-xwayland-dri3-probe "$out/bin/brook-xwayland-dri3-probe"
+    printf '1\n' > "$out/share/brook/xwayland-dri3"
+  ''}
+  ${pkgs.lib.optionalString (driver == "nvk" && !featureGated) ''
     ln -sfn ${pkgs.writeText "brook-xwayland-nvk" "1
 "} "$out/share/brook/xwayland-nvk"
   ''}

@@ -16,6 +16,9 @@ int main() {
     constexpr auto virtio=DesktopBuildGpuEnvironment(base,true,true);
     constexpr auto staged=DesktopBuildGpuEnvironment(base,true,false);
     constexpr auto other=DesktopBuildGpuEnvironment(base,false,false);
+    constexpr auto nvidia=DesktopBuildGpuEnvironment(base,false,false,nullptr,nullptr,false,true);
+    constexpr auto nvFullscreen=DesktopBuildGpuEnvironment(base,false,false,nullptr,nullptr,true);
+    constexpr auto nvBoth=DesktopBuildGpuEnvironment(base,false,false,nullptr,nullptr,true,true);
     constexpr auto dell=DesktopBuildGpuEnvironment(base,false,false,&alternate);
     constexpr auto intelVulkan=DesktopBuildGpuEnvironment(base,false,false,&alternate,"VK_DRIVER_FILES=/system/intel.json");
     constexpr auto virtioWithIntel=DesktopBuildGpuEnvironment(base,true,true,&alternate,"VK_DRIVER_FILES=/system/intel.json");
@@ -31,6 +34,16 @@ int main() {
     assert(has(other.entries,"LIBGL_DRIVERS_PATH=/mesa/dri"));
     assert(has(other.entries,"HOME=/home/test"));
     assert(has(other.entries,"BROOK_VULKAN_PRESENTATION=staged"));
+    assert(has(nvidia.forProfile(true),"BROOK_XWAYLAND_DRI3=1"));
+    assert(has(nvidia.entries,"MESA_VK_WSI_DEBUG=sw,noshm"));
+    assert(!has(other.entries,"BROOK_XWAYLAND_DRI3=1"));
+    assert(!has(virtio.entries,"BROOK_XWAYLAND_DRI3=1"));
+    assert(!has(nvidia.entries,"BROOK_NV_FULLSCREEN_COPY=1"));
+    assert(has(nvFullscreen.entries,"BROOK_NV_FULLSCREEN_COPY=1"));
+    assert(!has(nvFullscreen.entries,"BROOK_XWAYLAND_DRI3=1"));
+    assert(has(nvBoth.forProfile(true),"BROOK_NV_FULLSCREEN_COPY=1"));
+    assert(has(nvBoth.forProfile(true),"BROOK_XWAYLAND_DRI3=1"));
+    assert(has(nvBoth.entries,"MESA_VK_WSI_DEBUG=sw,noshm"));
     assert(has(dell.entries,"LIBGL_DRIVERS_PATH=/other/dri"));
     assert(has(dell.entries,"GBM_BACKENDS_PATH=/other/gbm"));
     assert(has(dell.entries,"__EGL_VENDOR_LIBRARY_DIRS=/other/egl"));

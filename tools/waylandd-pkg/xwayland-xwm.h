@@ -551,6 +551,10 @@ static void xwayland_pump(void) {
         fprintf(stderr,"[waylandd] owned Xwayland generation retired: %s (line %d, errno %d)\n",
                 g_xwm_fail_reason?g_xwm_fail_reason:"unknown",g_xwm_fail_line,g_xwm_fail_errno);
         g_xwm_fail_reason=NULL;
+        if (g_nv_xwayland_dri3 && !g_nv_xwayland_dri3_software && !g_xdisplay_ready) {
+            g_nv_xwayland_dri3_software=1;
+            fprintf(stderr,"[waylandd] Xwayland GPU startup failed; retrying with software GLX\n");
+        }
         xwayland_generation_lost();g_xwm_failed=0;return;
     }
     uint32_t now=g_now_ms();
@@ -602,7 +606,8 @@ static int xwayland_start(const char *server,const char *helper,const char *disp
         const char *dumb_sched=getenv("BROOK_XWAYLAND_DUMB_SCHED");
         int dumb=dumb_sched && !strcmp(dumb_sched,"1");
         const char *software_glx=getenv("BROOK_XWAYLAND_SOFTWARE_GLX");
-        int software=software_glx && !strcmp(software_glx,"1");
+        int software=g_nv_xwayland_dri3_software || (software_glx && !strcmp(software_glx,"1"));
+        if (g_nv_xwayland_dri3_software && setenv("BROOK_XWAYLAND_SOFTWARE_GLX","1",1)) _exit(126);
         if (software && (setenv("LIBGL_DRIVERS_PATH","/nix/profile/lib/dri",1) ||
                          setenv("LIBGL_ALWAYS_SOFTWARE","1",1))) _exit(126);
         char *args[24];unsigned n=0;

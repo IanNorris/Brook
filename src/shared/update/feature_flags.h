@@ -79,6 +79,8 @@ inline constexpr Flag kFlags[] = {
      Kind::Switch, "off", nullptr, nullptr, 0},
     {"nv-glass-regional-draw", "Limit NVIDIA Glass drawing to changed pixels", Phase::Boot, Platform::Nvidia,
      Kind::Switch, "off", nullptr, nullptr, 0},
+    {"nv-xwayland-dri3", "Direct Xwayland Vulkan presentation through NVIDIA Glass",
+     Phase::Boot, Platform::Nvidia, Kind::Switch, "off", nullptr, nullptr, 0},
 };
 
 constexpr BrookUpdateSize kFlagCount = sizeof(kFlags) / sizeof(kFlags[0]);

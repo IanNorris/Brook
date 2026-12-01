@@ -101,6 +101,11 @@ static void test_modifiers(void)
     assert(brook_nv_block_linear_bytes(64, 1, 0) == 512);
 }
 
+static int nv_dmabuf_import(int fd, struct brook_dmabuf_buffer *db)
+{
+    return nv_dmabuf_import_for(fd, db, NULL);
+}
+
 int main(void)
 {
     test_modifiers();
