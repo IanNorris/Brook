@@ -26,7 +26,8 @@ struct DesktopBuildProvenance {
 struct DesktopBuildFeatures {
     static constexpr unsigned HeaderRows = 3;
     static constexpr unsigned ValueSize = 257;
-    features::Text values[features::kFlagCount];
+    struct Value { char text[61]; bool present, truncated; };
+    Value values[features::kFlagCount];
     features::AdmissionMask available, editable;
     uint64_t revision, proposal;
     unsigned editingIndex;

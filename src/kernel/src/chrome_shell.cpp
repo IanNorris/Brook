@@ -2143,14 +2143,14 @@ template<class Emit> static void BuildFeatureRows(const DesktopBuildFeatures& vi
     for (unsigned i = 0; i < features::kFlagCount; ++i) {
         if (!(view.available & (features::AdmissionMask{1} << i))) continue;
         const auto& flag = features::kFlags[i];
-        const auto value = view.values[i];
+        const auto& value = view.values[i];
         emit(flag.name, CF::Small);
         char row[BuildIdCapacity];
-        const auto display = value.data ? value : features::Text{"Image default", 13};
-        unsigned len = display.size < sizeof(row) - 24 ? unsigned(display.size) : sizeof(row) - 24;
-        for (unsigned n = 0; n < len; ++n) row[n] = display.data[n];
+        const char* display = value.present ? value.text : "Image default";
+        unsigned len = 0;
+        while (*display && len < sizeof(row) - 24) row[len++] = *display++;
         if (!len) row[len++] = '-';
-        if (len < display.size) { row[len++] = '.'; row[len++] = '.'; row[len++] = '.'; }
+        if (value.truncated || *display) { row[len++] = '.'; row[len++] = '.'; row[len++] = '.'; }
         CopyText(row + len, view.editable & (features::AdmissionMask{1} << i) ? "  [Edit]" : "",
                  sizeof(row) - len);
         emit(row, CF::Mono);

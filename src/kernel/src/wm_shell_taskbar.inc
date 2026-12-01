@@ -796,7 +796,12 @@ static void WmBuildFeatureInfo(DesktopBuildFeatures& view)
     } else history.Add(status.localChanges ? "Select a setting to edit." : "Feature changes unavailable on this boot.");
     const bool nvidia = NvDrmNodeEnabled(), intel = BdwGopObserveRead().inventory;
     for (unsigned i = 0; i < kFlagCount; ++i) {
-        view.values[i] = status.selected.saved[i];
+        auto& display = view.values[i];
+        const auto saved = status.selected.saved[i];
+        display.present = saved.data != nullptr;
+        display.truncated = saved.size >= sizeof(display.text);
+        const auto count = display.truncated ? sizeof(display.text) - 1 : saved.size;
+        if (count) memcpy(display.text, saved.data, count);
         if (!WmFeatureEditable(kFlags[i], nvidia, intel)) continue;
         view.available |= AdmissionMask{1} << i;
         if (status.localChanges && !view.busy && !pending) view.editable |= AdmissionMask{1} << i;
@@ -811,6 +816,8 @@ static void WmBuildFeatureInfo(DesktopBuildFeatures& view)
 static void WmBuildBeginFeatureEdit(const DesktopBuildFeatures& view, unsigned index)
 {
     using namespace features;
+    const auto status = BootFeaturesStatus();
+    if (status.journal.revision != view.revision) return;
     auto& edit = g_featureEdit;
     edit = {};
     edit.active = true;
@@ -819,7 +826,7 @@ static void WmBuildBeginFeatureEdit(const DesktopBuildFeatures& view, unsigned i
     edit.revision = view.revision;
     edit.visibleAfter = InputLatestSequence();
     const auto& flag = kFlags[index];
-    auto value = view.values[index];
+    auto value = status.selected.saved[index];
     if (!value.data) value = {flag.currentDefault, Length(flag.currentDefault)};
     // Offer the opposite of the current switch. The preview can also be
     // edited directly, including the numeric and program-list inputs.
