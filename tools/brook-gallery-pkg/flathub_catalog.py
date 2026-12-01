@@ -17,6 +17,7 @@ import urllib.request
 API = "https://flathub.org/api/v2"
 JSON_LIMIT = 2 << 20
 IMAGE_LIMIT = 4 << 20
+SCREENSHOT_SIZE = (720, 480)
 CACHE_LIMIT = 48 << 20
 FRESH_FOR = 6 * 3600
 APP_ID = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_-]*(?:\.[A-Za-z0-9_][A-Za-z0-9_-]*){2,}")
@@ -95,6 +96,23 @@ def search_rows(result):
     return rows
 
 
+def screenshot_url(sizes):
+    choices = [item for item in sizes if isinstance(item, dict) and allowed_url(item.get("src"))]
+    fallback = choices[0]["src"] if choices else ""
+    sized = []
+    for choice in choices:
+        width = str(choice.get("width", ""))
+        height = str(choice.get("height", ""))
+        if re.fullmatch(r"[0-9]{1,6}", width) and re.fullmatch(r"[0-9]{1,6}", height):
+            sized.append((int(width), int(height), choice["src"]))
+    adequate = [size for size in sized if size[0] >= SCREENSHOT_SIZE[0] or size[1] >= SCREENSHOT_SIZE[1]]
+    if adequate:
+        return min(adequate, key=lambda size: size[0] * size[1])[2]
+    if sized:
+        return max(sized, key=lambda size: size[0] * size[1])[2]
+    return fallback
+
+
 def app_details(app_id, description, summary):
     if not isinstance(description, dict) or not isinstance(summary, dict):
         raise CatalogError("Flathub returned incomplete app information")
@@ -109,9 +127,9 @@ def app_details(app_id, description, summary):
         sizes = screenshot.get("sizes") if isinstance(screenshot, dict) else None
         if not isinstance(sizes, list):
             continue
-        urls = [item["src"] for item in sizes if isinstance(item, dict) and allowed_url(item.get("src"))]
-        if urls:
-            images.append({"url": urls[0], "caption": text_field(screenshot.get("caption"), 256)})
+        url = screenshot_url(sizes)
+        if url:
+            images.append({"url": url, "caption": text_field(screenshot.get("caption"), 256)})
     download = summary.get("download_size")
     metadata = summary.get("metadata")
     permissions = metadata.get("permissions") if isinstance(metadata, dict) else None
@@ -256,7 +274,7 @@ def main(argv=None):
         elif args.operation == "categories":
             data = catalogue.json("/collection/category")
         elif args.operation in ("icon", "media"):
-            size = (96, 96) if args.operation == "icon" else (360, 300)
+            size = (96, 96) if args.operation == "icon" else SCREENSHOT_SIZE
             sys.stdout.buffer.write(preview_png(catalogue.request(args.value, image=True), size))
             return 0
         else:

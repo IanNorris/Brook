@@ -91,6 +91,28 @@ def installed_apps(installation):
             and app.get_branch() == BRANCH]
 
 
+def exported_icon(app):
+    deploy = app.get_deploy_dir()
+    if not deploy:
+        return ""
+    deploy = Path(deploy)
+    icons = deploy / "export/share/icons/hicolor"
+    name = app.get_name()
+    paths = [*icons.glob(f"*/apps/{name}.png"),
+             *(deploy / "files/share/app-info/icons/flatpak").glob(f"*/{name}.png")]
+    png = []
+    for path in paths:
+        size_dir = path.parent.parent if path.parent.name == "apps" else path.parent
+        match = re.fullmatch(r"([0-9]{1,4})x\1(?:@([1-9])x?)?", size_dir.name)
+        if match and path.is_file():
+            size = int(match[1]) * int(match[2] or 1)
+            png.append((size < 40, abs(size - 40), path))
+    if png:
+        return str(min(png)[2])
+    svg = icons / "scalable/apps" / f"{name}.svg"
+    return str(svg) if svg.is_file() else ""
+
+
 def list_apps(installation, origin, updates):
     apps = installed_apps(installation)
     if apps:
@@ -103,7 +125,7 @@ def list_apps(installation, origin, updates):
             if remote.get_commit() == app.get_commit():
                 continue
         selected.append({"id": app.get_name(), "name": app.get_appdata_name() or app.get_name(),
-                         "summary": app.get_appdata_summary() or ""})
+                         "summary": app.get_appdata_summary() or "", "local_icon": exported_icon(app)})
     return sorted(selected, key=lambda app: (app["name"].casefold(), app["id"]))
 
 
@@ -295,6 +317,12 @@ def main(argv):
         origin = Origin(ORIGIN_URL, SIGNING_KEYS, KEY_FILE)
         installation = Flatpak.Installation.new_user(None)
         if operation in {"installed", "updates"}:
+            if operation == "installed":
+                # Also pick up existing exports when a refreshed Gallery is
+                # first opened after a live profile update.
+                error = refresh_index(indexer)
+                if error:
+                    print(error.strip(), file=sys.stderr)
             emit("list", apps=list_apps(installation, origin, operation == "updates"))
         elif operation == "open":
             launch_app(installation, origin, args[0])

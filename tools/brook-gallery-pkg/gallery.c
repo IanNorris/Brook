@@ -347,17 +347,32 @@ int main(int argc,char **argv) {
     }
 
     g_set_prgname("brook-gallery");g_set_application_name("App Gallery");gtk_init(&argc,&argv);
-    g_object_set(gtk_settings_get_default(),"gtk-application-prefer-dark-theme",TRUE,NULL);
-    GtkCssProvider *brook_css=gtk_css_provider_new();
-    gtk_css_provider_load_from_data(brook_css,"window, dialog { background-color: #172335; color: #e5edf8; } headerbar, toolbar { background: #243c5d; color: #e5edf8; } button, combobox, entry { background: #243a56; color: #e5edf8; border-color: #3c5270; } button:hover { background: #355987; } treeview, textview, viewport { background-color: #1c314c; color: #e5edf8; }",-1,NULL);
-    gtk_style_context_add_provider_for_screen(gdk_screen_get_default(),GTK_STYLE_PROVIDER(brook_css),GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
-    g_object_unref(brook_css);
     BrookGtkAppearance *appearance=brook_gtk_appearance_new(1);
     GtkCssProvider *style=gtk_css_provider_new();
-    gtk_css_provider_load_from_data(style,"* { font-family: Sans; font-size: 16px; } window { background: #f4f7fb; } label, entry, treeview, textview, button { color: #25384e; } button:disabled, button:disabled label { color: #8793a3; } treeview:selected { color: #ffffff; }",-1,NULL);
-    gtk_style_context_add_provider_for_screen(gdk_screen_get_default(),GTK_STYLE_PROVIDER(style),GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);g_object_unref(style);
+    const char *gallery_css =
+        ".app-gallery { font-size: 15px; }"
+        ".app-gallery notebook, .app-gallery notebook > stack { background-color: @brook_bg; }"
+        ".app-gallery notebook > header { background-color: @brook_raised; }"
+        ".gallery-app-list { background-color: @brook_bg; }"
+        ".gallery-app-list row:selected, .gallery-app-list row:hover { background-color: @brook_selection; }"
+        ".gallery-app-row { padding: 8px; }"
+        ".gallery-app-name { font-weight: bold; }"
+        ".gallery-app-summary { font-size: 13px; color: @brook_dim; }"
+        ".gallery-detail { background-color: @brook_raised; border: 1px solid @brook_line; border-radius: 16px; }"
+        ".gallery-detail viewport { background-color: @brook_raised; }"
+        ".gallery-detail-title { font-size: 27px; font-weight: bold; }"
+        ".gallery-detail-summary { font-size: 16px; color: @brook_dim; }"
+        ".gallery-preview { border-radius: 10px; padding: 4px; }"
+        "tooltip.background { background-color: @brook_raised; border: 1px solid @brook_line;"
+        "  border-radius: 8px; color: @brook_ink; }"
+        "tooltip label { color: @brook_ink; }";
+    gtk_css_provider_load_from_data(style,gallery_css,-1,NULL);
+    gtk_style_context_add_provider_for_screen(gdk_screen_get_default(),GTK_STYLE_PROVIDER(style),
+                                               GTK_STYLE_PROVIDER_PRIORITY_APPLICATION+2);
+    g_object_unref(style);
     installed=g_hash_table_new_full(g_str_hash,g_str_equal,g_free,g_free);
-    window=gtk_window_new(GTK_WINDOW_TOPLEVEL);gtk_window_set_title(GTK_WINDOW(window),"App Gallery");gtk_window_set_default_size(GTK_WINDOW(window),920,700);
+    window=gtk_window_new(GTK_WINDOW_TOPLEVEL);gtk_window_set_title(GTK_WINDOW(window),"App Gallery");gtk_window_set_default_size(GTK_WINDOW(window),1120,760);
+    gtk_style_context_add_class(gtk_widget_get_style_context(window),"app-gallery");
     gtk_window_set_icon_name(GTK_WINDOW(window),"brook-gallery");
     g_signal_connect(window,"delete-event",G_CALLBACK(close_requested),NULL);g_signal_connect(window,"destroy",G_CALLBACK(gtk_main_quit),NULL);
     GtkWidget *tabs=gtk_notebook_new();gtk_container_add(GTK_CONTAINER(window),tabs);

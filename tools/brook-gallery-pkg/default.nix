@@ -74,6 +74,10 @@ pkgs.stdenv.mkDerivation {
       --add-flags "$out/libexec/portal_stub.py" \
       --prefix GI_TYPELIB_PATH : "${typelibPath}"
     mkdir -p $out/share/dbus-1/services
+    # Electron's Zypak integration uses Flatpak's own Spawn portal. This
+    # service is separate from Brook's desktop FileChooser/OpenURI stub.
+    ln -s ${flatpak}/share/dbus-1/services/org.freedesktop.portal.Flatpak.service \
+      $out/share/dbus-1/services/
     cat > $out/share/dbus-1/services/org.freedesktop.portal.Desktop.service <<SERVICE
     [D-BUS Service]
     Name=org.freedesktop.portal.Desktop

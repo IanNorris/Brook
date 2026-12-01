@@ -27,7 +27,7 @@ def fingerprint():
 def rebuild(verbose=False):
     lines, icons, skipped = brook_apps.build_index()
     changed = brook_apps.write_index(lines, icons)
-    if changed:
+    if changed or verbose:
         brook_apps.notify()
     if verbose or changed:
         print(f'brook-apps-index: {len(lines)} apps, {len(skipped)} skipped' + (' (updated)' if changed else ''))

@@ -29,7 +29,7 @@ class Env(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.root = Path(self.tmp.name)
-        self.bin = self.root / 'profile-bin'
+        self.bin = self.root / 'p'
         self.bin.mkdir()
         for p in ('brook-chromium', 'gimp', 'flatpak'):
             (self.bin / p).write_text('#!/bin/sh\n')
@@ -123,6 +123,49 @@ class Index(Env):
         self.assertEqual(lines[0].split('\t')[1],
                          f'{self.root}/flatpak run --user --branch=stable --arch=x86_64 '
                          '--command=floodit io.github.tfuxu.floodit')
+
+    def test_flatpak_generated_export_with_icon_is_published(self):
+        app = 'io.missioncenter.MissionCenter'
+        directory = 'flatpak/exports/share/applications'
+        original = (f'/usr/bin/flatpak run --branch=stable --arch=x86_64 '
+                    f'--command=missioncenter --file-forwarding {app} @@u %U @@')
+        self.assertIsNone(brook_apps.translate_exec(original, self.bin, user_flatpak=True))
+        installed = self.desktop(f'{app}.desktop', f'Name=Mission Center\nExec={original}\n'
+                                 f'Icon={app}\nX-Flatpak={app}\n', 'deployment')
+        exports = self.root / 'share' / directory
+        exports.mkdir(parents=True)
+        (exports / f'{app}.desktop').symlink_to(installed / f'{app}.desktop')
+        icon = self.root / 'deployed-icon.png'
+        self.png(icon)
+        exported_icon = exports.parent / f'icons/hicolor/48x48/apps/{app}.png'
+        exported_icon.parent.mkdir(parents=True)
+        exported_icon.symlink_to(icon)
+        lines, icons, skipped = brook_apps.build_index(profile_bin=self.bin)
+        self.assertEqual(skipped, [])
+        title, command, icon_name, _, app_id = lines[0].split('\t')
+        self.assertEqual((title, app_id), ('Mission Center', app))
+        self.assertEqual(command, f'{self.bin}/flatpak run --user --command=missioncenter '
+                                  f'{app}/x86_64/stable')
+        self.assertEqual(len(icons[icon_name]), 24 * 24 * 4)
+        self.assertTrue(brook_apps.write_index(lines, icons))
+        self.assertTrue(brook_apps.write_index(lines, {icon_name: b'changed-pixels'}))
+        (exports / f'{app}.desktop').unlink()
+        lines, icons, _ = brook_apps.build_index(profile_bin=self.bin)
+        self.assertTrue(brook_apps.write_index(lines, icons))
+        self.assertEqual((brook_apps.index_dir() / 'user-apps.idx').read_bytes(), b'')
+        self.assertFalse((brook_apps.index_dir() / 'icons' / icon_name).exists())
+
+    def test_generated_system_export_and_rejections(self):
+        entry = {'flatpak_id': 'org.example.Suite',
+                 'exec': 'flatpak run --branch=beta --arch=x86_64 org.example.Suite --tool=editor'}
+        self.assertEqual(brook_apps.flatpak_export_command(entry, self.bin, '--system'),
+                         f'{self.bin}/flatpak run --system org.example.Suite/x86_64/beta --tool=editor')
+        for suffix in (' --uid=0', ' @@u /data/home/private @@', ' #comment'):
+            self.assertIsNone(brook_apps.flatpak_export_command(
+                dict(entry, exec=entry['exec'] + suffix), self.bin, '--system'))
+        for option in ('--filesystem=host', '--arch=x86_64/other', '--arch=x86_64 --user'):
+            self.assertIsNone(brook_apps.flatpak_export_command(
+                dict(entry, exec=f'flatpak run {option} org.example.Suite'), self.bin, '--system'))
 
 
 class WebApp(unittest.TestCase):
