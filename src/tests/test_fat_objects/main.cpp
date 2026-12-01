@@ -90,6 +90,13 @@ bool FatFsBindExclusiveDrive(uint8_t drive,Device* device){if(drive!=(guardDrive
 bool FatFsAcquireExclusiveDrive(uint8_t drive,Device* expected,bool* ro){if(drive!=(guardDrive?1:0) || !ro || driveAcquired || !exclusiveBound || expected!=exclusiveBound)return false;driveAcquired=true;*ro=intrinsicReadOnly;return true;}
 void FatFsReleaseDrive(uint8_t){assert(driveAcquired);if(!exclusiveBound)driveAcquired=false;}
 bool FatFsDriveReadOnly(uint8_t){return intrinsicReadOnly;}
+bool FatFsAcquirePrivateBootWriter(uint8_t drive, Device* device) {
+    if (drive || !device || driveAcquired || exclusiveBound) return false;
+    driveAcquired = true;
+    return true;
+}
+void FatFsReleasePrivateBootWriter(uint8_t drive) { assert(!drive && driveAcquired); driveAcquired = false; }
+
 Device* FatFsBoundDevice(uint8_t drive){return drive==0?slotHealthDevice:nullptr;}
 extern "C" void SerialPrintf(const char*,...){}
 extern "C" void SerialPuts(const char*){}
@@ -863,6 +870,75 @@ int main(int argc,char** argv){
         assert(!FatFsUnlink(mount,0,path));
     }
     assert(!FatFsUnmount(mount));assert(allocations.empty() && pages.empty() && !driveAcquired);
+    // Commit the healthy trial on the actual FatFS backend, after rechecking
+    // its exact on-disk proposal, with no published mount held by the writer.
+    {
+        using namespace features;
+        constexpr uint8_t record[] = "validated-record";
+        GenerationRef proposal{1, {}};
+        BrookUpdateHash(record, sizeof(record), proposal.digest);
+        TrialState pending{};
+        assert(Stage(pending, proposal));
+        const auto boot = PlanBoot(pending, proposal, 23, BootMode::Normal);
+        Journal expected{23, boot.next};
+        auto kept = expected.trial;
+        assert(Keep(kept, proposal, 23, {120000, true, false}));
+        JournalBytes initial{};
+        assert(EncodeJournal(expected, initial));
+        void* fixture = nullptr;
+        assert(FatFsMount(0, &fixture));
+        const auto put = [&](const char* path, const void* bytes, UINT length) {
+            FIL file{};
+            UINT written = 0;
+            assert(f_open(&file, path, FA_CREATE_ALWAYS | FA_WRITE) == FR_OK);
+            assert(f_write(&file, bytes, length, &written) == FR_OK && written == length);
+            assert(f_close(&file) == FR_OK);
+        };
+        put("0:/FEATL0.CFG", record, sizeof(record));
+        put("0:/FEATJ0.BIN", initial, sizeof(initial));
+        Device featureEsp{};
+        assert(FatFsCommitFeatureKeep(0, &featureEsp, expected, kept, Origin::LocalDesktop) == -16);
+        assert(!FatFsUnmount(fixture));
+        const auto writesBefore = diskWrites;
+        assert(FatFsCommitFeatureKeep(0, &featureEsp, expected, kept, Origin::SignedRemote) == -116);
+        assert(diskWrites == writesBefore && !driveAcquired);
+        assert(FatFsMount(0, &fixture));
+        const uint8_t oversized[sizeof(initial) + 1]{};
+        put("0:/FEATJ1.BIN", oversized, sizeof(oversized));
+        assert(!FatFsUnmount(fixture));
+        const auto writesWithOversized = diskWrites;
+        assert(FatFsCommitFeatureKeep(0, &featureEsp, expected, kept, Origin::LocalDesktop) == -5);
+        assert(diskWrites == writesWithOversized && !driveAcquired);
+        assert(FatFsMount(0, &fixture));
+        assert(f_unlink("0:/FEATJ1.BIN") == FR_OK);
+        assert(!FatFsUnmount(fixture));
+        const pid_t interrupted = fork();
+        assert(interrupted >= 0);
+        if (!interrupted) {
+            failDriveFlush = true;
+            assert(FatFsCommitFeatureKeep(0, &featureEsp, expected, kept, Origin::LocalDesktop) == -5);
+            assert(!driveAcquired);
+            _exit(0);
+        }
+        int interruptStatus = 0;
+        assert(waitpid(interrupted, &interruptStatus, 0) == interrupted &&
+               WIFEXITED(interruptStatus) && !WEXITSTATUS(interruptStatus));
+        assert(FatFsCommitFeatureKeep(0, &featureEsp, expected, kept, Origin::LocalDesktop) == 0);
+        assert(!driveAcquired);
+        const auto writesAfter = diskWrites;
+        assert(FatFsCommitFeatureKeep(0, &featureEsp, expected, kept, Origin::LocalDesktop) == -116);
+        assert(diskWrites == writesAfter && !driveAcquired);
+        assert(FatFsMount(0, &fixture));
+        FeatureFatJournal persisted{0};
+        JournalBytes original{}, committed{};
+        BrookUpdateSize size = 0;
+        assert(persisted.Read(&persisted, 0, original, size) == JournalRead::Present);
+        assert(size == sizeof(original) && !std::memcmp(initial, original, size));
+        assert(persisted.Read(&persisted, 1, committed, size) == JournalRead::Present);
+        const auto final = DecodeJournal({committed, size});
+        assert(final.revision == 24 && final.trial.phase == TrialPhase::Kept && Same(final.trial.good, proposal));
+        assert(!FatFsUnmount(fixture));
+    }
     if(profile.total)for(unsigned mode=0;mode<5;++mode) {
         const pid_t child=fork();assert(child>=0);
         if(!child) {

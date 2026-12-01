@@ -12,6 +12,7 @@
 #include "boot_protocol/boot_protocol.h"
 #include "device.h"
 #include "fatfs_glue.h"
+#include "fatfs_vfs.h"
 #include "gpt.h"
 #include "mount_namespace.h"
 #include "serial.h"
@@ -453,6 +454,37 @@ int BootStickReadRootFile(const char* name, char* buf, uint32_t cap, uint32_t* l
     }
     KMutexUnlock(&g_lock);
     return r;
+}
+
+int BootStickCommitFeatureKeep(const features::Journal& expected, const features::TrialState& kept,
+                               features::Origin origin) {
+    KMutexLock(&g_lock);
+    const int result = [&] {
+        if (g_armed || g_storeDisk) return -16;
+        if (g_stick.set != BROOK_STICK_ROOT) return -19;
+        if (const int armed = ArmLocked(BROOK_BOOT_STICK_RO)) return armed;
+        const bool root = g_runningLocation == BROOK_STICK_ROOT;
+        if (const int disarmed = DisarmLocked()) return disarmed;
+        if (!root) return -116;
+
+        auto* parent = PartitionParentDevice(g_partition);
+        if (!parent || g_stick.firstLba > ~uint64_t{0} / 512 || g_stick.sectors > ~uint64_t{0} / 512)
+            return -19;
+        const DeviceWriteWindow range{g_stick.firstLba * 512, g_stick.sectors * 512};
+        if (!DeviceReservePrivateBootWrite(parent, range)) return -16;
+
+        const int opened = SetWindow(true);
+        const int committed = opened ? opened : FatFsCommitFeatureKeep(g_pdrv, g_partition, expected, kept, origin);
+        const bool closed = SetWindow(false) == 0;
+        DeviceReleasePrivateBootWrite(parent, closed);
+        if (!closed) {
+            KPuts("features: ESP driver write window could not close; writes fenced until reboot\n");
+            return -5;
+        }
+        return committed;
+    }();
+    KMutexUnlock(&g_lock);
+    return result;
 }
 
 int BootStickIoctl(uint32_t cmd, uint64_t arg, bool (*copyOut)(uint64_t, const void*, uint64_t),

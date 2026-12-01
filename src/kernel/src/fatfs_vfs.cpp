@@ -1,5 +1,7 @@
 #include "path_buffer.h"
 #include "fatfs_vfs.h"
+#include "../../shared/update/feature_flag_boot.h"
+#include "../../shared/update/feature_flag_journal_io.h"
 #include "panic_journal.h"
 #if defined(BROOK_SSD_GUARD_CHECK)
 #include "guard_fat_profile.h"
@@ -958,6 +960,118 @@ bool FatFsFileSourceReadOnly(Vnode* node)
 }
 
 // ---- VfsFsOps callbacks ----
+
+namespace {
+struct FeatureFatJournal {
+    uint8_t drive;
+
+    static features::JournalRead Read(void* context, unsigned slot, features::JournalBytes& bytes,
+                                      BrookUpdateSize& length) {
+        const auto& self = *static_cast<FeatureFatJournal*>(context);
+        char path[] = "0:/FEATJ0.BIN";
+        path[0] += self.drive;
+        path[8] += slot;
+        FIL file{};
+        const auto opened = f_open(&file, path, FA_READ);
+        if (opened == FR_NO_FILE) return features::JournalRead::Missing;
+        if (opened != FR_OK) return features::JournalRead::Error;
+        length = f_size(&file);
+        UINT count = 0;
+        const auto read = length <= sizeof(bytes) ? f_read(&file, bytes, length, &count) : FR_OK;
+        const auto closed = f_close(&file);
+        if (read != FR_OK || closed != FR_OK || (length <= sizeof(bytes) && count != length))
+            return features::JournalRead::Error;
+        return features::JournalRead::Present;
+    }
+
+    static bool Write(void* context, unsigned slot, const features::JournalBytes& bytes) {
+        const auto& self = *static_cast<FeatureFatJournal*>(context);
+        char path[] = "0:/FEATJ0.BIN";
+        path[0] += self.drive;
+        path[8] += slot;
+        FIL file{};
+        return FatCallWithPath(path, [&] {
+            const auto opened = f_open(&file, path, FA_WRITE | FA_OPEN_ALWAYS);
+            if (opened != FR_OK) return opened;
+            UINT count = 0;
+            const auto write = f_size(&file) <= sizeof(bytes) ? f_write(&file, bytes, sizeof(bytes), &count)
+                                                             : FR_INVALID_OBJECT;
+            const auto closed = f_close(&file);
+            if (write != FR_OK || count != sizeof(bytes)) return FR_DISK_ERR;
+            return closed;
+        }) == FR_OK;
+    }
+
+    static bool Flush(void* context) {
+        return FatFsFlushDrive(static_cast<FeatureFatJournal*>(context)->drive) == 0;
+    }
+
+    bool HasRecord(const features::GenerationRef& ref, features::Origin origin) const {
+        char path[] = "0:/FEATL0.CFG";
+        path[0] += drive;
+        path[7] = origin == features::Origin::LocalDesktop ? 'L' : 'R';
+        for (unsigned slot = 0; slot < BootFeatureCopies; ++slot) {
+            path[8] = char('0' + slot);
+            FIL file{};
+            const auto opened = f_open(&file, path, FA_READ);
+            if (opened == FR_NO_FILE) continue;
+            if (opened != FR_OK) return false;
+            auto remaining = f_size(&file);
+            bool valid = remaining && remaining <= BootFeatureRecordMax;
+            BrookSha256 hash{};
+            BrookShaInit(&hash);
+            while (valid && remaining) {
+                uint8_t chunk[512];
+                const UINT request = remaining < sizeof(chunk) ? remaining : sizeof(chunk);
+                UINT count = 0;
+                valid = f_read(&file, chunk, request, &count) == FR_OK && count == request;
+                if (!valid) break;
+                BrookShaAdd(&hash, chunk, count);
+                remaining -= count;
+            }
+            if (f_close(&file) != FR_OK) return false;
+            uint8_t digest[32];
+            BrookShaFinish(&hash, digest);
+            if (valid && BrookUpdateEqual(ref.digest, digest, sizeof(digest))) return true;
+        }
+        return false;
+    }
+};
+} // namespace
+
+int FatFsCommitFeatureKeep(uint8_t pdrv, Device* device, const features::Journal& expected,
+                           const features::TrialState& kept, features::Origin origin) {
+    using namespace features;
+    if (pdrv >= FF_VOLUMES || pdrv > 9 || origin == Origin::Image || !expected.revision ||
+        expected.trial.phase != TrialPhase::Booting || !ValidTrial(kept) || kept.phase != TrialPhase::Kept ||
+        kept.attempt != expected.trial.attempt || !Same(kept.good, expected.trial.proposal)) return -FVFS_EINVAL;
+
+    EnsureLock();
+    KMutexLock(&g_fatLock);
+    if (!FatFsAcquirePrivateBootWriter(pdrv, device)) {
+        KMutexUnlock(&g_fatLock);
+        return -16;
+    }
+    char drive[] = "0:";
+    drive[0] += pdrv;
+    FATFS fs{};
+    int result = -FVFS_EIO;
+    if (f_mount(&fs, drive, 1) == FR_OK) {
+        FeatureFatJournal files{pdrv};
+        const JournalIo io{&files, FeatureFatJournal::Read, FeatureFatJournal::Write, FeatureFatJournal::Flush};
+        if (!files.HasRecord(kept.good, origin)) {
+            result = -116; // ESTALE
+        } else {
+            const auto committed = PersistJournal(io, expected, kept);
+            if (committed == JournalWrite::Committed) result = 0;
+            else if (committed == JournalWrite::Stale) result = -116;
+        }
+    }
+    if (f_mount(nullptr, drive, 0) != FR_OK) result = -FVFS_EIO;
+    FatFsReleasePrivateBootWriter(pdrv);
+    KMutexUnlock(&g_fatLock);
+    return result;
+}
 
 bool FatFsMountPrivateRecovery(uint8_t pdrv,Device* expected,FatPrivateMount** out)
 {

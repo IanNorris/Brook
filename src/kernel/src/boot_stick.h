@@ -6,6 +6,9 @@ namespace brook {
 void BootStickConfigure();
 // One status-block line (only when the marker is present).
 void BootStickStatusLine();
+namespace features { struct Journal; struct TrialState; enum class Origin; }
+int BootStickCommitFeatureKeep(const features::Journal& expected, const features::TrialState& kept,
+                               features::Origin origin);
 // usbN index of the disk holding the loader's boot partition, or -1.
 struct Device;
 Device* BootStickPartition(int* refusal=nullptr);

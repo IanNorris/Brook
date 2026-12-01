@@ -23,6 +23,10 @@ bool FatFsBindBootReadOnlyDrive(uint8_t pdrv, Device* dev);
 // Boot-stick update gate only: flip an existing, unmounted, non-exclusive
 // binding of `dev` between read-only and writable.
 bool FatFsSetBootStickWritable(uint8_t pdrv, Device* dev, bool writable);
+// The boot owner already holds a private block reservation. Atomically
+// acquire the unmounted read-only binding without publishing it to VFS.
+bool FatFsAcquirePrivateBootWriter(uint8_t pdrv, Device* dev);
+void FatFsReleasePrivateBootWriter(uint8_t pdrv);
 // Boot-only reservation for a pinned device. The slot cannot be rebound and
 // the same Device cannot be bound elsewhere for the remainder of this boot.
 // Ordinary FatFsAcquireDrive cannot acquire this slot. Exclusive acquisition

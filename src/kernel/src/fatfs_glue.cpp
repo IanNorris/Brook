@@ -31,6 +31,7 @@ static Device* g_fatfsDrives[FATFS_MAX_DRIVES] = {};
 static bool g_driveReadOnly[FATFS_MAX_DRIVES] = {};
 static bool g_driveMounted[FATFS_MAX_DRIVES] = {};
 static bool g_driveExclusive[FATFS_MAX_DRIVES] = {};
+static bool g_drivePrivateBootWriter[FATFS_MAX_DRIVES] = {};
 static IrqSpinLock g_driveLock;
 // FatFS ignores some secondary-FAT/FSInfo write results. Report any such
 // failure at every checked sync until drive rebind: successful later I/O
@@ -119,7 +120,8 @@ static bool BindDrive(uint8_t pdrv, Device* dev, bool exclusive, bool bootReadOn
         return false;
     }
     for(uint8_t i=0;i<FATFS_MAX_DRIVES;++i) {
-        if(g_fatfsDrives[i]==dev && (exclusive || g_driveExclusive[i] || g_driveReadOnly[i]!=readOnly)) {
+        if(g_fatfsDrives[i]==dev && (exclusive || g_driveExclusive[i] || g_drivePrivateBootWriter[i] ||
+                                   g_driveReadOnly[i]!=readOnly)) {
             IrqSpinLockRelease(&g_driveLock,flags);return false;
         }
     }
@@ -144,6 +146,34 @@ bool FatFsSetBootStickWritable(uint8_t pdrv, Device* dev, bool writable)
     IrqSpinLockRelease(&g_driveLock, flags);
     return ok;
 }
+bool FatFsAcquirePrivateBootWriter(uint8_t pdrv, Device* dev) {
+    if (pdrv >= FATFS_MAX_DRIVES || !dev) return false;
+    const auto flags = IrqSpinLockAcquire(&g_driveLock);
+    bool valid = g_fatfsDrives[pdrv] == dev && g_driveReadOnly[pdrv] &&
+        !g_driveMounted[pdrv] && !g_driveExclusive[pdrv];
+    for (uint8_t i = 0; i < FATFS_MAX_DRIVES && valid; ++i)
+        if (i != pdrv && g_fatfsDrives[i] == dev) valid = false;
+    if (valid) {
+        g_driveMounted[pdrv] = true;
+        g_driveReadOnly[pdrv] = false;
+        g_drivePrivateBootWriter[pdrv] = true;
+        __atomic_store_n(&g_fatfsWriteErrors[pdrv], 0, __ATOMIC_RELAXED);
+    }
+    IrqSpinLockRelease(&g_driveLock, flags);
+    return valid;
+}
+
+void FatFsReleasePrivateBootWriter(uint8_t pdrv) {
+    if (pdrv >= FATFS_MAX_DRIVES) return;
+    const auto flags = IrqSpinLockAcquire(&g_driveLock);
+    if (g_drivePrivateBootWriter[pdrv]) {
+        g_driveReadOnly[pdrv] = true;
+        g_driveMounted[pdrv] = false;
+        g_drivePrivateBootWriter[pdrv] = false;
+    }
+    IrqSpinLockRelease(&g_driveLock, flags);
+}
+
 bool FatFsBindBootReadOnlyDrive(uint8_t pdrv, Device* dev) {return BindDrive(pdrv,dev,false,true);}
 bool FatFsBindExclusiveDrive(uint8_t pdrv, Device* dev) {return BindDrive(pdrv,dev,true);}
 
@@ -168,7 +198,7 @@ void FatFsReleaseDrive(uint8_t pdrv)
 {
     if (pdrv >= FATFS_MAX_DRIVES) return;
     const auto flags = IrqSpinLockAcquire(&g_driveLock);
-    if(!g_driveExclusive[pdrv])g_driveMounted[pdrv] = false;
+    if(!g_driveExclusive[pdrv] && !g_drivePrivateBootWriter[pdrv])g_driveMounted[pdrv] = false;
     IrqSpinLockRelease(&g_driveLock, flags);
 }
 bool FatFsDriveReadOnly(uint8_t pdrv)
