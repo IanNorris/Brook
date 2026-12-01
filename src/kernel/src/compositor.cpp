@@ -6530,7 +6530,12 @@ int64_t CompositorPresentNvGlass(uint64_t owner, uint64_t display, void* prime,
         for(uint32_t head=0;head<NvGlassHeads;++head)
             if((retained&(1u<<head)) && !g_nvGlassLeases.Presented(head,owner,tick))return -75;
     const uint32_t active=g_nvGlassLeases.ActiveMask(display,tick,owner);
-    if(presented && expected && !unsupportedOutput && (active&expected)==expected) {
+    // A head can accept a regional update before another finds its ring
+    // busy. Leave that serial in the first head's history for an idempotent
+    // retry, but don't publish a desktop-wide epoch or let Glass advance
+    // the baseline prematurely.
+    const bool regionalComplete=!damage || NvGlassRegionalFrameComplete(expected,presented,active);
+    if(presented && expected && !unsupportedOutput && (active&expected)==expected && regionalComplete) {
         if(!g_presentLease.Acquire(owner,tick,COMPOSITOR_PRESENT_LEASE_MS))return -75;
         g_scanoutContainsLeasedFrame=true;
         g_scanoutNeedsRepair=false;
@@ -6557,6 +6562,8 @@ int64_t CompositorPresentNvGlass(uint64_t owner, uint64_t display, void* prime,
         CompositorWake();
     }
     if(!presented)return failure;
+    if(damage && unsupportedOutput)return -95;
+    if(!regionalComplete)return presented==expected ? -11 : failure;
     CompositorRecordDesktopPresent();
     return 0;
 }

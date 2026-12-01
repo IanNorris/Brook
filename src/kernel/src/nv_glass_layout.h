@@ -79,6 +79,12 @@ struct NvGlassDamageFrames {
     }
 };
 
+// A regional frame is the renderer's baseline only after every required
+// head accepted that serial and still holds its display lease.
+inline bool NvGlassRegionalFrameComplete(uint32_t expected,uint32_t accepted,uint32_t active){
+    return expected && ((accepted & active) & expected)==expected;
+}
+
 // Protected by the scanout mapping lock. A transiently busy output retains
 // its own lease until it presents again or expires. Other heads can progress.
 struct NvGlassLeases {
