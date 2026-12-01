@@ -157,6 +157,7 @@ void FeatureStatusReply() {
     r.text("{\"feature_api\":1,\"phase\":"); r.quoted(FeaturePhase(trial.phase));
     r.text(",\"safe_mode\":"); r.text(status.safe ? "true" : "false");
     r.text(",\"signer_configured\":"); r.text(status.signedRequests ? "true" : "false");
+    r.text(",\"root_stick\":"); r.text(status.rootStick ? "true" : "false");
     r.text(",\"esp_guid_bytes\":");
     if (status.hasEsp) {
         constexpr char hex[] = "0123456789abcdef";
@@ -167,6 +168,13 @@ void FeatureStatusReply() {
     r.text(","); r.field("revision", status.journal.revision);
     r.text(","); r.field("known_good", trial.good.generation);
     r.text(","); r.field("proposal", trial.proposal.generation);
+    r.text(",\"proposal_sha256\":");
+    if (trial.proposal.generation) {
+        constexpr char hex[] = "0123456789abcdef";
+        r.append('"');
+        for (const auto byte : trial.proposal.digest) { r.append(hex[byte >> 4]); r.append(hex[byte & 15]); }
+        r.append('"');
+    } else r.text("null");
     r.text(","); r.field("boot_selected", status.selected.generation);
     r.text(",\"boot_origin\":"); r.quoted(FeatureOrigin(status.selected.origin));
     r.text(",\"proposal_origin\":"); r.quoted(FeatureOrigin(status.proposalOrigin));
@@ -181,6 +189,16 @@ void FeatureStatusReply() {
         r.text(",\"phase\":"); r.quoted(flag.phase == Phase::Boot ? "boot" : "runtime");
         r.text(",\"platform\":");
         r.quoted(flag.platform == Platform::Nvidia ? "nvidia" : flag.platform == Platform::Intel ? "intel" : "any");
+        r.text(",\"kind\":");
+        switch (flag.kind) {
+        case Kind::Switch: r.quoted("switch"); break;
+        case Kind::Choice: r.quoted("choice"); break;
+        case Kind::Unsigned: r.quoted("unsigned"); break;
+        case Kind::Programs: r.quoted("programs"); break;
+        }
+        r.text(","); r.field("limit", flag.limit);
+        r.text(",\"choices\":");
+        if (flag.choices) r.quoted(flag.choices); else r.text("null");
         r.text(",\"registry_default\":"); r.quoted(Default(flag, false));
         r.text(",\"rtx_registry_default\":"); r.quoted(Default(flag, true));
         r.text(",\"boot_override\":");

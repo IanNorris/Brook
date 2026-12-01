@@ -66,3 +66,25 @@ write flow, local Build popup and Mission Control views. Integrate ready
 branches periodically and test exact i29pb16 defaults, a changed flag across
 reboot, live apply and rollback, wrong token/ESP, invalid and torn records,
 safe mode and trial fallback in QEMU before physical acceptance.
+
+## Operator commands
+
+Use a connected, boot-pinned v3 bridge session. List reads the selected
+boot values, admission and the latest proposal. A set signs a complete
+settings snapshot, including existing overrides for keys it does not edit.
+Reset without names stages image defaults. Reset with names removes only
+those overrides. The host signs with the existing RTX update key. A
+successful stage reports the requested generation, the boot ESP identity,
+and the SHA-256 confirmed by the guest. It takes effect on reboot.
+
+```sh
+python3 scripts/brook_features.py --session "$SESSION" list
+python3 scripts/brook_features.py --session "$SESSION" set ext2-writeback-mib=0 \
+  --update-key "$UPDATE_KEY" --actor ian --output build/feature-stage-1
+python3 scripts/brook_features.py --session "$SESSION" reset ext2-writeback-mib \
+  --update-key "$UPDATE_KEY" --actor ian --output build/feature-stage-2
+```
+
+The receipt preserves the original guest job identity. If delivery is
+uncertain, use that ID to inspect the job and read feature status before
+submitting another change. A pending or running trial blocks another edit.

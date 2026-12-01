@@ -12,6 +12,7 @@ struct BootFeatureStatus {
     bool safe = false;
     bool signedRequests = false;
     bool hasEsp = false;
+    bool rootStick = false;
     uint8_t esp[16]{};
 };
 BootFeatureStatus BootFeaturesStatus();

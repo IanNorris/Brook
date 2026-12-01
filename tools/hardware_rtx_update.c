@@ -273,6 +273,16 @@ static int receive_store(const char* boot, const char* tx) {
     return 0;
 }
 
+static int stage_feature_bytes(const uint8_t* bytes, size_t count) {
+    BrookFeatureStage request = {(uint64_t)(uintptr_t)bytes, (uint32_t)count, 0};
+    if (ioctl(gate, BROOK_IOCTL_BOOT_STICK_FEATURE_STAGE, &request)) {
+        perror("HWRTXUP_FEATURE_STAGE_REFUSED");
+        return 29;
+    }
+    puts("HWRTXUP_FEATURE_STAGED reboot_required=1");
+    return 0;
+}
+
 static int stage_feature(const char* path) {
     FILE* input = fopen(path, "rb");
     if (!input) { perror("feature record"); return 28; }
@@ -284,13 +294,29 @@ static int stage_feature(const char* path) {
         fputs("HWRTXUP_FEATURE_INVALID_RECORD\n", stderr);
         return 28;
     }
-    BrookFeatureStage request = {(uint64_t)(uintptr_t)bytes, (uint32_t)count, 0};
-    if (ioctl(gate, BROOK_IOCTL_BOOT_STICK_FEATURE_STAGE, &request)) {
-        perror("HWRTXUP_FEATURE_STAGE_REFUSED");
-        return 29;
+    return stage_feature_bytes(bytes, count);
+}
+
+static int feature_hex_digit(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    return -1;
+}
+
+static int stage_feature_hex(int count, char** chunks) {
+    uint8_t bytes[BROOK_FEATURE_STAGE_MAX];
+    size_t offset = 0;
+    for (int i = 0; i < count; ++i) {
+        const size_t length = strlen(chunks[i]);
+        if (!length || length % 2 || length / 2 > sizeof(bytes) - offset) return 28;
+        for (size_t at = 0; at < length; at += 2) {
+            const int hi = feature_hex_digit(chunks[i][at]);
+            const int lo = feature_hex_digit(chunks[i][at + 1]);
+            if (hi < 0 || lo < 0) return 28;
+            bytes[offset++] = (uint8_t)(16 * hi + lo);
+        }
     }
-    puts("HWRTXUP_FEATURE_STAGED reboot_required=1");
-    return 0;
+    return offset ? stage_feature_bytes(bytes, offset) : 28;
 }
 
 static int hex32(const char* p) {
@@ -305,6 +331,7 @@ int main(int argc, char** argv) {
     if (argc == 2 && !strcmp(argv[1], "--status")) return status_main();
     if (geteuid() != 0) return 3;
     if (argc == 3 && !strcmp(argv[1], "--feature-stage")) return stage_feature(argv[2]);
+    if (argc >= 3 && !strcmp(argv[1], "--feature-stage-hex")) return stage_feature_hex(argc - 2, argv + 2);
     if (argc == 2 && !strcmp(argv[1], "--confirm")) return confirm_main();
     const int store = argc == 4 && !strcmp(argv[3], "--store");
     if ((argc != 3 && !store) || !hex32(argv[1]) || !hex32(argv[2])) {

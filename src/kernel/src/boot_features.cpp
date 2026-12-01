@@ -1,6 +1,7 @@
 #include "boot_features.h"
 
 #include "../../shared/boot_protocol/boot_protocol.h"
+#include "../../shared/update/stick_set.h"
 #include "../../shared/update/feature_flag_boot.h"
 #include "apic.h"
 #include "boot_stick.h"
@@ -107,6 +108,7 @@ void BootFeaturesCapture(const BootProtocol* protocol) {
         g_status.esp[i] = g_esp[i];
     }
     g_status.hasEsp = true;
+    g_status.rootStick = protocol->bootStick.set == BROOK_STICK_ROOT;
     if (!BootHasFeatureFiles(protocol)) return;
     g_files = protocol->featureFiles;
     g_present = true;
