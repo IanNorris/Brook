@@ -779,14 +779,20 @@ void NvdFenceBusyRebase() {
     for (auto& f : g_fenceBusy) f.Rebase();
     IrqSpinLockRelease(&g_gpuStatsLock, irq);
 }
+// Boot and diagnostic callers hold g_busy across policy changes.
+void NvdSetGpuStats(bool enabled, bool hardwareTimestamps = false) {
+    auto& stats = nvgpustats::g_stats;
+    __atomic_store_n(&g_hwFenceOn, hardwareTimestamps, __ATOMIC_RELEASE);
+    if (enabled && !stats.Enabled()) NvdFenceBusyRebase();
+    stats.SetEnabled(enabled);
+}
+
 constexpr uint32_t kGpuStatsRows = 6;    // ~720 bytes a row at worst (with "fence"); Out holds 6000
 void NvdGpuStatsVerb(const char* arg) {
     auto& stats = nvgpustats::g_stats;
     stats.SetHooks(&g_gpuStatsHooks);
     if (!strcmp(arg, "on") || !strcmp(arg, "off") || !strcmp(arg, "hw")) {
-        __atomic_store_n(&g_hwFenceOn, arg[0] == 'h', __ATOMIC_RELEASE);
-        if (arg[1] != 'f' && !stats.Enabled()) NvdFenceBusyRebase();   // seqnos seen while off are not completions
-        stats.SetEnabled(arg[1] != 'f');
+        NvdSetGpuStats(strcmp(arg, "off") != 0, !strcmp(arg, "hw"));
     }
     else if (!strcmp(arg, "reset")) {
         stats.Reset();
@@ -1925,6 +1931,18 @@ void AutostartRun(bool display, bool dispRm) {
             KPrintf("nv-gsp: head 0 window ARM changed across the RM bring-up: iso %x -> %x, offset %x -> %x, live %d -> %d\n",
                     before.iso, after.iso, before.offset, after.offset, before.live ? 1 : 0, after.live ? 1 : 0);
     }
+    if (g_rmRunning && g_vramLayoutReady) {
+        PerfHoldBoot();   // on (display mode) unless /etc/nv-perf-hold-off
+        constexpr char statsFlag[] = "nv-drm-gpu-stats";
+        const auto stats = BootFeatureRuntimeInitial(statsFlag, features::Platform::Nvidia);
+        const bool enabled = stats.data ? features::Matches(stats, "on") : MarkerSet("/etc/nv-drm-gpu-stats");
+        nvgpustats::g_stats.SetHooks(&g_gpuStatsHooks);
+        if (stats.data || enabled) NvdSetGpuStats(enabled);
+        if (stats.data && nvgpustats::g_stats.Enabled() == enabled) BootFeatureApplied(statsFlag);
+        if (stats.data || enabled)
+            KPrintf("nv-drm: GPU statistics %s (%s); read with `nv-gsp gpu stats`\n",
+                    enabled ? "on" : "off", stats.data ? "features" : "/etc/nv-drm-gpu-stats");
+    }
     g_outQuiet = false;
     __atomic_store_n(&g_busy, 0u, __ATOMIC_RELEASE);
     if (g_rmRunning) {
@@ -2030,12 +2048,6 @@ void AutostartRun(bool display, bool dispRm) {
         d.tiled_bos = MarkerSet("/etc/nv-drm-tiled-bo");
         if (d.tiled_bos) KPrintf("nv-drm: tiled BOs reported (HAS_VMA_TILEMODE): NVK exposes DRM format modifiers\n");
         g_nvGlassPriority = MarkerSet("/etc/nv-glass-priority");
-        PerfHoldBoot();   // on (display mode) unless /etc/nv-perf-hold-off
-        nvgpustats::g_stats.SetHooks(&g_gpuStatsHooks);
-        if (MarkerSet("/etc/nv-drm-gpu-stats")) {
-            nvgpustats::g_stats.SetEnabled(true);
-            KPrintf("nv-drm: GPU statistics on (/etc/nv-drm-gpu-stats); read with `nv-gsp gpu stats`\n");
-        }
         // NVK's ordinary VRAM heap excludes the separate BAR-backed type.
         const auto irq = IrqSpinLockAcquire(&g_heapLock);
         g_userVramBytes = g_heap.Total() - kCeArenaBytes - kGrArenaBytes -
@@ -2731,13 +2743,22 @@ void PerfHoldThread(void*) {
 }
 // Arm (Busy/Display) or stop (Off, which also cancels a bench). Callers hold g_busy, or run
 // before the thread exists.
-void PerfHoldSet(nvperfhold::Mode m) {
+bool PerfHoldSet(nvperfhold::Mode m) {
+    Process* thread = nullptr;
+    if (m != nvperfhold::Mode::Off && !g_perfHoldRun.started) {
+        thread = KernelThreadCreate("nv_perf_hold", PerfHoldThread, nullptr, 3);
+        if (!thread) {
+            KPrintf("nv-gsp: perf hold thread failed\n");
+            return false;
+        }
+    }
     g_perfHold.SetMode(m, NowUs() / 1000);
     g_perfFeed.SetOn(m != nvperfhold::Mode::Off);
-    if (m == nvperfhold::Mode::Off || g_perfHoldRun.started) return;
-    Process* t = KernelThreadCreate("nv_perf_hold", PerfHoldThread, nullptr, 3);
-    if (t) { g_perfHoldRun.started = true; SchedulerAddProcess(t); }
-    else KPrintf("nv-gsp: perf hold thread failed\n");
+    if (thread) {
+        g_perfHoldRun.started = true;
+        SchedulerAddProcess(thread);
+    }
+    return true;
 }
 void PerfHoldBoot() {   // on (display) unless /etc/nv-perf-hold-off; /etc/nv-perf-hold optional (nvperfhold::ParseBootConfig)
     bool off = false;
@@ -2761,8 +2782,7 @@ void PerfHoldBoot() {   // on (display) unless /etc/nv-perf-hold-off; /etc/nv-pe
     }
     g_perfHoldRun.off_marker = off && !mode.data;
     if (c.cap_set) g_perfHold.SetMaxHoldS(uint64_t(c.cap_min) * 60);
-    PerfHoldSet(c.mode);
-    if (g_perfHold.mode() == c.mode) BootFeatureApplied(modeFlag);
+    if (PerfHoldSet(c.mode) && g_perfHold.mode() == c.mode) BootFeatureApplied(modeFlag);
     if (g_perfHold.MaxHoldS() == uint64_t(c.cap_min) * 60) BootFeatureApplied(capFlag);
     KPrintf("nv-gsp: perf hold %s%s (max %lu s, 0 = unlimited); read with `nv-gsp perf hold`\n", nvperfhold::ModeName(g_perfHold.mode()),
             (mode.data || cap.data) ? " from features" : have ? " from /etc/nv-perf-hold" : "", (unsigned long)g_perfHold.MaxHoldS());
@@ -2777,10 +2797,11 @@ bool PerfHoldMinutes(const char* p, uint32_t* out) {
 void PerfHoldVerb(const char* arg) {
     Out o; o.raw("{\"nv_gsp\":\"perf hold\"");
     const uint64_t at = NowUs() / 1000;
-    if (!strcmp(arg, "on")) PerfHoldSet(nvperfhold::Mode::Display);
-    else if (!strcmp(arg, "busy")) PerfHoldSet(nvperfhold::Mode::Busy);
-    else if (!strcmp(arg, "off")) PerfHoldSet(nvperfhold::Mode::Off);
-    else if (!strncmp(arg, "max ", 4)) {
+    if (!strcmp(arg, "on") || !strcmp(arg, "busy") || !strcmp(arg, "off")) {
+        const auto mode = !strcmp(arg, "on") ? nvperfhold::Mode::Display :
+                          !strcmp(arg, "busy") ? nvperfhold::Mode::Busy : nvperfhold::Mode::Off;
+        if (!PerfHoldSet(mode)) { o.ks("refused", "could not start performance hold worker"); o.send(); return; }
+    } else if (!strncmp(arg, "max ", 4)) {
         uint32_t min = 0;
         if (!PerfHoldMinutes(arg + 4, &min) || min > nvperfhold::kMaxHoldMaxMin) { o.ks("refused", "max expects 0 (unlimited) to 240 (minutes)"); o.send(); return; }
         g_perfHold.SetMaxHoldS(uint64_t(min) * 60);
