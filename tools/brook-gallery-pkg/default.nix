@@ -56,6 +56,16 @@ pkgs.stdenv.mkDerivation {
     GI_TYPELIB_PATH="${typelibPath}" LD_LIBRARY_PATH="${libraryPath}" \
       ${operationsPython}/bin/python3 -m unittest -v test_flathub_ops
     ${cataloguePython}/bin/python3 -m unittest -v test_flathub_catalog
+    portalTestData="$TMPDIR/brook-portal-test"
+    mkdir -p "$portalTestData/dbus-1/services"
+    cat > "$portalTestData/dbus-1/services/org.freedesktop.portal.Desktop.service" <<SERVICE
+    [D-BUS Service]
+    Name=org.freedesktop.portal.Desktop
+    Exec=${operationsPython}/bin/python3 $PWD/portal_stub.py
+    SERVICE
+    XDG_DATA_DIRS="$portalTestData" GI_TYPELIB_PATH="${typelibPath}" \
+      ${pkgs.dbus}/bin/dbus-run-session --config-file=${pkgs.dbus}/share/dbus-1/session.conf \
+      -- ${operationsPython}/bin/python3 -m unittest -v test_portal_stub
   '';
   installPhase = ''
     mkdir -p $out/bin $out/share/applications $out/share/icons/hicolor/scalable/apps
@@ -75,7 +85,7 @@ pkgs.stdenv.mkDerivation {
       --prefix GI_TYPELIB_PATH : "${typelibPath}"
     mkdir -p $out/share/dbus-1/services
     # Electron's Zypak integration uses Flatpak's own Spawn portal. This
-    # service is separate from Brook's desktop FileChooser/OpenURI stub.
+    # service is separate from Brook's desktop Settings/OpenURI stub.
     ln -s ${flatpak}/share/dbus-1/services/org.freedesktop.portal.Flatpak.service \
       $out/share/dbus-1/services/
     cat > $out/share/dbus-1/services/org.freedesktop.portal.Desktop.service <<SERVICE
