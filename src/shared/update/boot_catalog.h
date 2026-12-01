@@ -17,6 +17,7 @@
 #define BROOK_BOOT_CATALOG_FIRST_FILE "BOOT0.TBL"
 #define BROOK_BOOT_CATALOG_SECOND_FILE "BOOT1.TBL"
 #define BROOK_BOOT_CATALOG_ENABLED_FILE "BOOTCAT.OK"
+#define BROOK_BOOT_CATALOG_KEEP_FILE "BOOTKEEP.BIN"
 
 typedef struct {
     const uint8_t* bytes;
@@ -277,4 +278,10 @@ static inline int BrookBootCatalogTicket(char path[BROOK_BOOT_CATALOG_PATH_BYTES
     BrookBootCatalogHex16(leaf + 3, token);
     if (consumed) { leaf[20] = 'R'; leaf[21] = 'U'; leaf[22] = 'N'; }
     return BrookBootCatalogPath(path, id, leaf);
+}
+
+static inline int BrookBootCatalogTicketMatches(const uint8_t* bytes, BrookUpdateSize size,
+                                                uint64_t id, uint64_t token) {
+    return id && token && size == BROOK_BOOT_CATALOG_TICKET_BYTES &&
+        BrookUpdateGet64(bytes) == token && BrookUpdateGet64(bytes + 8) == id;
 }

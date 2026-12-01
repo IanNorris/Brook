@@ -935,6 +935,83 @@ int main(int argc,char** argv){
         assert(f_unlink("0:/TRIAL.RUN") == FR_OK);
         assert(f_unlink("0:/SET.BIN") == FR_OK);
         assert(!FatFsUnmount(fixture));
+        // Continuation is bound to the consumed catalog ticket.
+        assert(FatFsSetBootCatalogTrialKeep(0, &featureEsp, 2, 3, true) == -116);
+        assert(FatFsMount(0, &fixture));
+        assert(f_mkdir("0:/SETS") == FR_OK);
+        assert(f_mkdir("0:/SETS/0000000000000002") == FR_OK);
+        char catalogTicket[3 + BROOK_BOOT_CATALOG_PATH_BYTES] = "0:/";
+        assert(BrookBootCatalogTicket(catalogTicket + 3, 2, 3, 1));
+        uint8_t ticketBytes[BROOK_BOOT_CATALOG_TICKET_BYTES]{};
+        BrookUpdatePut64(ticketBytes, 3);
+        BrookUpdatePut64(ticketBytes + 8, 2);
+        put(catalogTicket, ticketBytes, sizeof(ticketBytes));
+        assert(!FatFsUnmount(fixture));
+        assert(FatFsSetBootCatalogTrialKeep(0, &featureEsp, 2, 4, true) == -116);
+        assert(!FatFsSetBootCatalogTrialKeep(0, &featureEsp, 2, 3, true));
+        assert(FatFsMount(0, &fixture));
+        assert(f_open(&ticket, "0:/" BROOK_BOOT_CATALOG_KEEP_FILE, FA_READ) == FR_OK);
+        assert(f_read(&ticket, saved, sizeof(saved), &read) == FR_OK);
+        assert(BrookBootCatalogTicketMatches(saved, read, 2, 3));
+        assert(f_close(&ticket) == FR_OK);
+        assert(!FatFsUnmount(fixture));
+        assert(!FatFsSetBootCatalogTrialKeep(0, &featureEsp, 2, 3, false));
+        assert(FatFsMount(0, &fixture));
+        assert(f_open(&ticket, "0:/" BROOK_BOOT_CATALOG_KEEP_FILE, FA_READ) == FR_NO_FILE);
+
+        constexpr UINT catalogBytes = BROOK_BOOT_CATALOG_HEADER_BYTES +
+            BROOK_BOOT_CATALOG_ENTRY_BYTES + BROOK_BOOT_CATALOG_DIGEST_BYTES;
+        uint8_t catalogTable[catalogBytes]{};
+        BrookBootCatalogEntry entry{};
+        entry.id = 2;
+        entry.verifiedDate = 100;
+        entry.verifiedOrder = 4;
+        entry.kernelBytes = 64;
+        entry.initrdBytes = 512;
+        entry.kernelSha[0] = 1;
+        entry.initrdSha[0] = 2;
+        strcpy(entry.name, "catalog-test");
+        BrookBootCatalogEncodeHeader(catalogTable, 4, 1, 2, 0, BROOK_BOOT_CATALOG_RTX);
+        BrookBootCatalogEncodeEntry(catalogTable + BROOK_BOOT_CATALOG_HEADER_BYTES, &entry);
+        BrookBootCatalogSeal(catalogTable, sizeof(catalogTable));
+        const BootCatalogDesktopRequest accept{BootCatalogDesktopAction::Accept, 3, 2, 2, 3};
+        const BootCatalogDesktopPlan verified{4, 2, 0, 100, true, false};
+        assert(!FatFsUnmount(fixture));
+        assert(!FatFsPublishBootCatalogDesktop(0, &featureEsp, 1, catalogTable, sizeof(catalogTable),
+                                              accept, verified));
+        assert(FatFsMount(0, &fixture));
+        assert(f_open(&ticket, "0:/BOOT1.TBL", FA_READ) == FR_OK);
+        uint8_t accepted[catalogBytes]{};
+        assert(f_read(&ticket, accepted, sizeof(accepted), &read) == FR_OK && read == sizeof(accepted));
+        BrookBootCatalogView acceptedView{};
+        assert(BrookBootCatalogParse(accepted, sizeof(accepted), BROOK_BOOT_CATALOG_RTX, &acceptedView));
+        assert(acceptedView.active == 2 && !acceptedView.trial && acceptedView.generation == 4);
+        assert(f_close(&ticket) == FR_OK);
+        assert(f_unlink("0:/BOOT1.TBL") == FR_OK);
+        assert(f_unlink(catalogTicket) == FR_OK);
+        assert(!FatFsUnmount(fixture));
+        assert(FatFsPublishBootCatalogDesktop(0, &featureEsp, 1, catalogTable, sizeof(catalogTable),
+                                              accept, verified) == -116);
+        entry.verifiedDate = 0;
+        entry.verifiedOrder = 0;
+        BrookBootCatalogEncodeHeader(catalogTable, 5, 1, 2, 5, BROOK_BOOT_CATALOG_RTX);
+        BrookBootCatalogEncodeEntry(catalogTable + BROOK_BOOT_CATALOG_HEADER_BYTES, &entry);
+        BrookBootCatalogSeal(catalogTable, sizeof(catalogTable));
+        const BootCatalogDesktopRequest select{BootCatalogDesktopAction::Switch, 4, 1, 2, 0};
+        const BootCatalogDesktopPlan selected{5, 2, 5, 0, true, true};
+        assert(!FatFsPublishBootCatalogDesktop(0, &featureEsp, 0, catalogTable, sizeof(catalogTable),
+                                              select, selected));
+        assert(FatFsMount(0, &fixture));
+        assert(BrookBootCatalogTicket(catalogTicket + 3, 2, 5, 0));
+        assert(f_open(&ticket, catalogTicket, FA_READ) == FR_OK);
+        assert(f_read(&ticket, saved, sizeof(saved), &read) == FR_OK);
+        assert(BrookBootCatalogTicketMatches(saved, read, 2, 5));
+        assert(f_close(&ticket) == FR_OK);
+        assert(f_unlink(catalogTicket) == FR_OK);
+        assert(f_unlink("0:/BOOT0.TBL") == FR_OK);
+        assert(f_unlink("0:/SETS/0000000000000002") == FR_OK);
+        assert(f_unlink("0:/SETS") == FR_OK);
+        assert(!FatFsUnmount(fixture));
         // The updater mount protects the six reserved root names even
         // when a slot does not yet exist. Ordinary updater files can move.
         bootUpdateMount = true;

@@ -1,4 +1,5 @@
 #include "../../shared/update/stick_set.h"
+#include "../../shared/update/boot_catalog_desktop_policy.h"
 #include "path_buffer.h"
 #include "fatfs_vfs.h"
 #include "../../shared/update/feature_flag_boot.h"
@@ -1293,6 +1294,103 @@ int FatFsSetBootStickTrialKeep(uint8_t pdrv, Device* device, bool rearm) {
         if (written == FR_OK && FeatureFatJournal::Flush(&files) &&
             read(keep, verified, sizeof(verified), count) == FR_OK && count == BROOK_STICK_SET_BYTES &&
             !memcmp(record, verified, count)) return 0;
+        remove();
+        return -FVFS_EIO;
+    });
+}
+
+static bool PrivateCatalogTicketMatches(const char* path, uint64_t id, uint64_t token) {
+    FIL file{};
+    if (f_open(&file, path, FA_READ) != FR_OK) return false;
+    uint8_t bytes[BROOK_BOOT_CATALOG_TICKET_BYTES + 1]{};
+    UINT read = 0;
+    const auto result = f_read(&file, bytes, sizeof(bytes), &read);
+    const auto closed = f_close(&file);
+    return result == FR_OK && closed == FR_OK && BrookBootCatalogTicketMatches(bytes, read, id, token);
+}
+
+static bool PrivateCatalogWrite(const char* path, const uint8_t* bytes, UINT length) {
+    return FatCallWithPath(path, [&] {
+        FIL file{};
+        auto result = f_open(&file, path, FA_WRITE | FA_CREATE_ALWAYS);
+        if (result != FR_OK) return result;
+        UINT count = 0;
+        result = f_write(&file, bytes, length, &count);
+        const auto closed = f_close(&file);
+        return result == FR_OK && count == length ? closed : FR_DISK_ERR;
+    }) == FR_OK;
+}
+
+int FatFsPublishBootCatalogDesktop(uint8_t pdrv, Device* device, unsigned slot, const uint8_t* table,
+                                   uint64_t length, const BootCatalogDesktopRequest& request,
+                                   const BootCatalogDesktopPlan& plan) {
+    constexpr uint64_t maximum = 16 * 1024 * 1024;
+    if (pdrv >= FF_VOLUMES || pdrv > 9 || slot > 1 || length > maximum) return -FVFS_EINVAL;
+    BrookBootCatalogView view{};
+    if (!BrookBootCatalogParse(table, length, BROOK_BOOT_CATALOG_RTX, &view) ||
+        view.generation != plan.revision || view.active != plan.active || view.trial != plan.trial)
+        return -FVFS_EINVAL;
+
+    return WithPrivateFeatureFat(pdrv, device, [&](FeatureFatJournal& files) {
+        char ticket[3 + BROOK_BOOT_CATALOG_PATH_BYTES] = "0:/";
+        ticket[0] += pdrv;
+        if (request.action == BootCatalogDesktopAction::Accept) {
+            if (!BrookBootCatalogTicket(ticket + 3, request.running, request.runningTrial, 1) ||
+                !PrivateCatalogTicketMatches(ticket, request.running, request.runningTrial)) return -116;
+        } else if (plan.trial) {
+            if (!BrookBootCatalogTicket(ticket + 3, plan.active, plan.trial, 1)) return -FVFS_EINVAL;
+            FILINFO info{};
+            if (f_stat(ticket, &info) != FR_NO_FILE) return -116;
+            BrookBootCatalogTicket(ticket + 3, plan.active, plan.trial, 0);
+            uint8_t bytes[BROOK_BOOT_CATALOG_TICKET_BYTES];
+            BrookUpdatePut64(bytes, plan.trial);
+            BrookUpdatePut64(bytes + 8, plan.active);
+            if (!PrivateCatalogWrite(ticket, bytes, sizeof(bytes)) || !FeatureFatJournal::Flush(&files) ||
+                !PrivateCatalogTicketMatches(ticket, plan.active, plan.trial)) return -FVFS_EIO;
+        }
+
+        // The selected old table remains valid throughout. A torn write can
+        // invalidate only the replacement, and firmware then keeps the old table.
+        char path[] = "0:/BOOT0.TBL";
+        path[0] += pdrv;
+        path[7] += slot;
+        if (!PrivateCatalogWrite(path, table, UINT(length)) || !FeatureFatJournal::Flush(&files)) return -FVFS_EIO;
+        FIL file{};
+        if (f_open(&file, path, FA_READ) != FR_OK) return -FVFS_EIO;
+        bool valid = f_size(&file) == length;
+        uint8_t buffer[1024];
+        for (uint64_t offset = 0; valid && offset < length;) {
+            const UINT span = length - offset > sizeof(buffer) ? sizeof(buffer) : UINT(length - offset);
+            UINT count = 0;
+            valid = f_read(&file, buffer, span, &count) == FR_OK && count == span &&
+                !memcmp(table + offset, buffer, span);
+            offset += span;
+        }
+        const auto closed = f_close(&file);
+        return valid && closed == FR_OK ? 0 : -FVFS_EIO;
+    });
+}
+
+int FatFsSetBootCatalogTrialKeep(uint8_t pdrv, Device* device, uint64_t id, uint64_t token, bool rearm) {
+    if (pdrv >= FF_VOLUMES || pdrv > 9 || !id || !token) return -FVFS_EINVAL;
+    return WithPrivateFeatureFat(pdrv, device, [&](FeatureFatJournal& files) {
+        char keep[] = "0:/" BROOK_BOOT_CATALOG_KEEP_FILE;
+        keep[0] += pdrv;
+        const auto remove = [&] {
+            const auto removed = FatCallWithPath(keep, [&] { return f_unlink(keep); });
+            return (removed == FR_OK || removed == FR_NO_FILE) && FeatureFatJournal::Flush(&files);
+        };
+        if (!rearm) return remove() ? 0 : -FVFS_EIO;
+
+        char consumed[3 + BROOK_BOOT_CATALOG_PATH_BYTES] = "0:/";
+        consumed[0] += pdrv;
+        if (!BrookBootCatalogTicket(consumed + 3, id, token, 1) || !PrivateCatalogTicketMatches(consumed, id, token)) return -116;
+
+        uint8_t bytes[BROOK_BOOT_CATALOG_TICKET_BYTES];
+        BrookUpdatePut64(bytes, token);
+        BrookUpdatePut64(bytes + 8, id);
+        if (PrivateCatalogWrite(keep, bytes, sizeof(bytes)) && FeatureFatJournal::Flush(&files) &&
+            PrivateCatalogTicketMatches(keep, id, token)) return 0;
         remove();
         return -FVFS_EIO;
     });

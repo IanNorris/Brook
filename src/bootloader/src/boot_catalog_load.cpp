@@ -34,6 +34,67 @@ struct FirmwareFile {
     }
 };
 
+EFI_FILE_PROTOCOL* OpenCatalogRoot(EFI_HANDLE image, EFI_BOOT_SERVICES* bs)
+{
+    EFI_GUID loadedGuid = EFI_LOADED_IMAGE_PROTOCOL_GUID;
+    EFI_GUID fsGuid = EFI_SIMPLE_FILE_SYSTEM_PROTOCOL_GUID;
+    EFI_LOADED_IMAGE_PROTOCOL* loaded = nullptr;
+    EFI_SIMPLE_FILE_SYSTEM_PROTOCOL* fs = nullptr;
+    EFI_FILE_PROTOCOL* root = nullptr;
+    if (EFI_ERROR(bs->HandleProtocol(image, &loadedGuid, reinterpret_cast<void**>(&loaded))) ||
+        !loaded || EFI_ERROR(bs->OpenProtocol(loaded->DeviceHandle, &fsGuid,
+            reinterpret_cast<void**>(&fs), image, nullptr, EFI_OPEN_PROTOCOL_GET_PROTOCOL)) ||
+        !fs || EFI_ERROR(fs->OpenVolume(fs, &root))) return nullptr;
+    return root;
+}
+
+bool MatchTicket(EFI_FILE_PROTOCOL* file, uint64_t id, uint64_t token)
+{
+    uint8_t ticket[BROOK_BOOT_CATALOG_TICKET_BYTES + 1]{};
+    UINTN count = sizeof(ticket);
+    return !EFI_ERROR(file->Read(file, &count, ticket)) &&
+        BrookBootCatalogTicketMatches(ticket, count, id, token);
+}
+
+bool ConsumeKeep(EFI_HANDLE image, EFI_BOOT_SERVICES* bs, uint64_t id, uint64_t token)
+{
+    char ascii[BROOK_BOOT_CATALOG_PATH_BYTES];
+    char16_t consumed[BROOK_BOOT_CATALOG_PATH_BYTES];
+    if (!BrookBootCatalogTicket(ascii, id, token, 1)) return false;
+    ToFirmwarePath(ascii, consumed);
+
+    auto* root = OpenCatalogRoot(image, bs);
+    if (!root) return false;
+    EFI_FILE_PROTOCOL* marker = nullptr;
+    bool allowed = root->Open(root, &marker, reinterpret_cast<CHAR16*>(consumed),
+                              EFI_FILE_MODE_READ, 0) == EFI_SUCCESS;
+    if (allowed) {
+        allowed = MatchTicket(marker, id, token);
+        marker->Close(marker);
+    }
+
+    char16_t keep[] = u"BOOTKEEP.BIN";
+    const auto path = reinterpret_cast<CHAR16*>(keep);
+    marker = nullptr;
+    if (allowed && root->Open(root, &marker, path, EFI_FILE_MODE_READ | EFI_FILE_MODE_WRITE, 0)
+                       == EFI_SUCCESS) {
+        if (MatchTicket(marker, id, token)) {
+            allowed = marker->Delete(marker) == EFI_SUCCESS && root->Flush(root) == EFI_SUCCESS;
+            marker = nullptr;
+            if (allowed) {
+                const auto result = root->Open(root, &marker, path, EFI_FILE_MODE_READ, 0);
+                allowed = result == EFI_NOT_FOUND;
+                if (result == EFI_SUCCESS) marker->Close(marker);
+            }
+        } else {
+            marker->Close(marker);
+            allowed = false;
+        }
+    } else allowed = false;
+    root->Close(root);
+    return allowed;
+}
+
 bool ConsumeTicket(EFI_HANDLE image, EFI_BOOT_SERVICES* bs, uint64_t id, uint64_t token)
 {
     if (!token) return false;
@@ -43,25 +104,14 @@ bool ConsumeTicket(EFI_HANDLE image, EFI_BOOT_SERVICES* bs, uint64_t id, uint64_
     ToFirmwarePath(ascii, pending);
     BrookBootCatalogTicket(ascii, id, token, 1);
     ToFirmwarePath(ascii, consumed);
-    EFI_GUID loadedGuid = EFI_LOADED_IMAGE_PROTOCOL_GUID;
-    EFI_GUID fsGuid = EFI_SIMPLE_FILE_SYSTEM_PROTOCOL_GUID;
-    EFI_LOADED_IMAGE_PROTOCOL* loaded = nullptr;
-    EFI_SIMPLE_FILE_SYSTEM_PROTOCOL* fs = nullptr;
-    EFI_FILE_PROTOCOL *root = nullptr, *file = nullptr, *already = nullptr;
-    if (EFI_ERROR(bs->HandleProtocol(image, &loadedGuid, reinterpret_cast<void**>(&loaded))) ||
-        !loaded || EFI_ERROR(bs->OpenProtocol(loaded->DeviceHandle, &fsGuid,
-            reinterpret_cast<void**>(&fs), image, nullptr, EFI_OPEN_PROTOCOL_GET_PROTOCOL)) ||
-        !fs || EFI_ERROR(fs->OpenVolume(fs, &root))) return false;
+    auto* root = OpenCatalogRoot(image, bs);
+    if (!root) return false;
+    EFI_FILE_PROTOCOL *file = nullptr, *already = nullptr;
     bool ok = root->Open(root, &already, reinterpret_cast<CHAR16*>(consumed), EFI_FILE_MODE_READ, 0) == EFI_NOT_FOUND;
     if (already) already->Close(already);
     if (ok) ok = !EFI_ERROR(root->Open(root, &file, reinterpret_cast<CHAR16*>(pending),
                                       EFI_FILE_MODE_READ | EFI_FILE_MODE_WRITE, 0));
-    if (ok) {
-        uint8_t ticket[17]{};
-        UINTN count = sizeof(ticket);
-        ok = !EFI_ERROR(file->Read(file, &count, ticket)) && count == 16 &&
-             BrookUpdateGet64(ticket) == token && BrookUpdateGet64(ticket + 8) == id;
-    }
+    if (ok) ok = MatchTicket(file, id, token);
     if (ok) {
         EFI_GUID infoGuid = EFI_FILE_INFO_ID;
         alignas(8) uint8_t storage[512];
@@ -148,7 +198,8 @@ BootCatalogResult LoadBootCatalog(EFI_HANDLE image, EFI_BOOT_SERVICES* bs, unsig
     ConsolePrintLine(u"BROOK-BOOT-CATALOG-1");
     BrookBootCatalogEntry pair{};
     if (BrookBootCatalogFind(&view, view.active, &pair) &&
-        (!view.trial || ConsumeTicket(image, bs, pair.id, view.trial)) &&
+        (!view.trial || ConsumeTicket(image, bs, pair.id, view.trial) ||
+         ConsumeKeep(image, bs, pair.id, view.trial)) &&
         LoadPair(image, bs, platform, pair, view.trial, kernel, kb, initrd, ib, selected))
         return BootCatalogResult::Loaded;
 

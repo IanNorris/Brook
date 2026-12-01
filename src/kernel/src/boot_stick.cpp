@@ -5,6 +5,7 @@
 // grants is a USB write window over the one partition the firmware loaded
 // this boot from, and only between ARM(RW) and DISARM.
 #include "boot_stick.h"
+#include "boot_catalog_desktop.h"
 #include "boot_stick_inventory.h"
 #include "boot_features.h"
 #include "nv_gsp_live.h"
@@ -158,22 +159,24 @@ bool HashFile(const char* path, uint64_t expectedBytes, uint8_t out[32])
     return true;
 }
 
+bool CatalogFileMatches(uint64_t id, const char* leaf, uint64_t size, const uint8_t* expected)
+{
+    char name[BROOK_BOOT_CATALOG_PATH_BYTES], path[128];
+    if (!BrookBootCatalogPath(name, id, leaf)) return false;
+    unsigned i = 0;
+    for (; MountPath[i]; ++i) path[i] = MountPath[i];
+    path[i++] = '/';
+    for (unsigned j = 0; name[j]; ++j) path[i++] = name[j];
+    path[i] = 0;
+    uint8_t actual[32];
+    return HashFile(path, size, actual) && BrookUpdateEqual(expected, actual, 32);
+}
+
 [[maybe_unused]] bool CatalogPairMatches()
 {
     if (!g_catalog.id || g_catalog.platform != BROOK_BOOT_CATALOG_RTX) return false;
-    char name[BROOK_BOOT_CATALOG_PATH_BYTES], path[128];
-    auto hash = [&](const char* leaf, uint64_t size, const uint8_t* expected) {
-        BrookBootCatalogPath(name, g_catalog.id, leaf);
-        unsigned i = 0;
-        for (; MountPath[i]; ++i) path[i] = MountPath[i];
-        path[i++] = '/';
-        for (unsigned j = 0; name[j]; ++j) path[i++] = name[j];
-        path[i] = 0;
-        uint8_t actual[32];
-        return HashFile(path, size, actual) && BrookUpdateEqual(expected, actual, 32);
-    };
-    return hash("KERNEL.ELF", g_catalog.kernelBytes, g_stick.kernelSha256) &&
-           hash("INITRD.IMG", g_catalog.initrdBytes, g_stick.initrdSha256);
+    return CatalogFileMatches(g_catalog.id, "KERNEL.ELF", g_catalog.kernelBytes, g_stick.kernelSha256) &&
+           CatalogFileMatches(g_catalog.id, "INITRD.IMG", g_catalog.initrdBytes, g_stick.initrdSha256);
 }
 
 bool RunningPayloadMatches()
@@ -582,16 +585,64 @@ int BootStickReadFeatureHistory(uint64_t slot, void* bytes, uint64_t& actual, ui
     return result;
 }
 
-// Caller holds g_lock. There is no user-writable mount during the window.
-template<typename Operation>
-static int WithPrivateFeatureEsp(Operation operation, bool finalSync = false) {
-    if (g_armed || g_storeDisk) return -16;
-    if (g_stick.set != BROOK_STICK_ROOT) return -19;
-    if (const int armed = ArmLocked(BROOK_BOOT_STICK_RO)) return armed;
-    const bool root = g_runningLocation == BROOK_STICK_ROOT;
-    if (const int disarmed = DisarmLocked()) return disarmed;
-    if (!root) return -116;
+// The caller holds the boot-stick transaction lock and has armed the mount RO.
+template<typename Visit>
+static int WithBootCatalog(Visit visit) {
+    auto load = [](const char* path, BrookBootCatalogView& view) -> uint8_t* {
+        auto* file = VfsOpen(path, VFS_O_STREAM);
+        if (!file) return nullptr;
+        VnodeStat stat{};
+        constexpr uint64_t maximum = 16 * 1024 * 1024;
+        uint8_t* data = nullptr;
+        if (!VfsStat(file, &stat) && !stat.isDir && stat.size >= BrookBootCatalogByteSize(1) &&
+            stat.size <= maximum)
+            data = static_cast<uint8_t*>(kmalloc(stat.size));
+        if (data) {
+            uint64_t offset = 0;
+            while (offset < stat.size) {
+                if (VfsRead(file, data + offset, stat.size - offset, &offset) <= 0) break;
+            }
+            if (offset != stat.size || !BrookBootCatalogParse(data, stat.size, BROOK_BOOT_CATALOG_RTX, &view)) {
+                kfree(data);
+                data = nullptr;
+            }
+        }
+        VfsRelease(file);
+        return data;
+    };
+    BrookBootCatalogView views[2]{};
+    auto* first = load(BROOK_BOOT_STICK_MOUNT "/" BROOK_BOOT_CATALOG_FIRST_FILE, views[0]);
+    auto* second = load(BROOK_BOOT_STICK_MOUNT "/" BROOK_BOOT_CATALOG_SECOND_FILE, views[1]);
+    const int chosen = BrookBootCatalogChoose(&views[0], &views[1]);
+    const int result = chosen >= 0 ? visit(views[chosen], unsigned(chosen)) : -5;
+    kfree(second);
+    kfree(first);
+    return result;
+}
 
+int BootStickReadCatalogDesktop(BootCatalogDesktopSnapshot& snapshot) {
+    snapshot = {};
+    if (!g_enabled || !g_catalog.id || g_catalog.platform != BROOK_BOOT_CATALOG_RTX) return -19;
+    KMutexLock(&g_lock);
+    int result = ArmLocked(BROOK_BOOT_STICK_RO);
+    if (!result) {
+        result = WithBootCatalog([&](const BrookBootCatalogView& view, unsigned) {
+            snapshot.revision = view.generation;
+            snapshot.running = g_catalog.id;
+            snapshot.active = view.active;
+            snapshot.trial = view.trial;
+            snapshot.count = BrookBootCatalogRecentUnique(&view, snapshot.rows, BootCatalogDesktopRows);
+            return 0;
+        });
+        DisarmLocked();
+    }
+    KMutexUnlock(&g_lock);
+    return result;
+}
+
+// Caller holds g_lock and has already attested and disarmed the RO mount.
+template<typename Operation>
+static int WithPrivateBootWriteWindow(Operation operation, bool finalSync) {
     auto* parent = PartitionParentDevice(g_partition);
     if (!parent || g_stick.firstLba > ~uint64_t{0} / 512 || g_stick.sectors > ~uint64_t{0} / 512)
         return -19;
@@ -608,11 +659,88 @@ static int WithPrivateFeatureEsp(Operation operation, bool finalSync = false) {
     }
     return committed;
 }
+// Caller holds g_lock. There is no user-writable mount during the window.
+template<typename Operation>
+static int WithPrivateFeatureEsp(Operation operation, bool finalSync = false) {
+    if (g_armed || g_storeDisk) return -16;
+    const bool catalogTrial = finalSync && g_catalog.trial && g_catalog.platform == BROOK_BOOT_CATALOG_RTX;
+    const unsigned location = catalogTrial ? 4 : BROOK_STICK_ROOT;
+    if (g_stick.set != location) return -19;
+    if (const int armed = ArmLocked(BROOK_BOOT_STICK_RO)) return armed;
+    int observed = g_runningLocation == location ? 0 : -116;
+    if (!observed && catalogTrial)
+        observed = WithBootCatalog([&](const BrookBootCatalogView& view, unsigned) {
+            return view.active == g_catalog.id && view.trial == g_catalog.trial ? 0 : -116;
+        });
+    if (const int disarmed = DisarmLocked()) return disarmed;
+    if (observed) return observed;
+
+    return WithPrivateBootWriteWindow(operation, finalSync);
+}
+
+int BootStickChangeCatalogDesktop(const BootCatalogDesktopRequest& request, bool& restart) {
+    restart = false;
+    if (g_catalog.platform != BROOK_BOOT_CATALOG_RTX || g_stick.set != 4 ||
+        g_catalog.id != request.running || g_catalog.trial != request.runningTrial) return -19;
+
+    KMutexLock(&g_lock);
+    uint8_t* record = nullptr;
+    uint64_t length = 0;
+    unsigned publishSlot = 0;
+    BootCatalogDesktopPlan plan{};
+    int result = g_storeDisk ? -16 : ArmLocked(BROOK_BOOT_STICK_RO);
+    if (!result) {
+        result = WithBootCatalog([&](const BrookBootCatalogView& view, unsigned selected) {
+            const int planned = PlanBootCatalogDesktop(view, request, RtcNow(), plan);
+            if (planned || !plan.changed) return planned;
+            BrookBootCatalogEntry target{};
+            if (!BrookBootCatalogFind(&view, request.target, &target)) return -116;
+            if (target.id != request.running &&
+                (!CatalogFileMatches(target.id, "KERNEL.ELF", target.kernelBytes, target.kernelSha) ||
+                 !CatalogFileMatches(target.id, "INITRD.IMG", target.initrdBytes, target.initrdSha))) return -5;
+            if (target.id == request.running &&
+                (!BrookUpdateEqual(target.kernelSha, g_stick.kernelSha256, sizeof(target.kernelSha)) ||
+                 !BrookUpdateEqual(target.initrdSha, g_stick.initrdSha256, sizeof(target.initrdSha)))) return -116;
+
+            length = view.size;
+            record = static_cast<uint8_t*>(kmalloc(length));
+            if (!record) return -12;
+            memcpy(record, view.bytes, length);
+            BrookBootCatalogEncodeHeader(record, plan.revision, view.count, plan.active, plan.trial, view.platform);
+            if (plan.acceptDate) {
+                target.verifiedDate = plan.acceptDate;
+                target.verifiedOrder = plan.revision;
+                for (uint64_t i = 0; i < view.count; ++i) {
+                    const auto* row = BrookBootCatalogRow(&view, i);
+                    if (BrookUpdateGet64(row) != target.id) continue;
+                    BrookBootCatalogEncodeEntry(record + (row - view.bytes), &target);
+                    break;
+                }
+            }
+            BrookBootCatalogSeal(record, length);
+            publishSlot = 1 - selected;
+            return 0;
+        });
+        const int closed = DisarmLocked();
+        if (!result) result = closed;
+    }
+    if (!result && plan.changed) {
+        result = WithPrivateBootWriteWindow([&](uint8_t drive, Device* partition) {
+            return FatFsPublishBootCatalogDesktop(drive, partition, publishSlot, record, length,
+                                                  request, plan);
+        }, false);
+        if (!result) restart = plan.restart;
+    }
+    kfree(record);
+    KMutexUnlock(&g_lock);
+    return result;
+}
 
 bool BootStickBootedTrial() {
     return (BootTimingHandoffFlags() & BootTimingTrialKeep) &&
-        g_enabled && g_stickPresent && g_stick.set == BROOK_STICK_ROOT &&
-        g_stick.trial == BROOK_STICK_TRIAL_STARTED;
+        g_enabled && g_stickPresent && g_stick.trial == BROOK_STICK_TRIAL_STARTED &&
+        (g_stick.set == BROOK_STICK_ROOT ||
+         (g_stick.set == 4 && g_catalog.platform == BROOK_BOOT_CATALOG_RTX && g_catalog.trial));
 }
 
 bool BootStickReadTrialPrevious(char (&out)[48]) {
@@ -620,6 +748,13 @@ bool BootStickReadTrialPrevious(char (&out)[48]) {
     KMutexLock(&g_lock);
     const bool armed = !ArmLocked(BROOK_BOOT_STICK_RO);
     const bool available = armed && [&] {
+        if (g_stick.set == 4) return WithBootCatalog([&](const BrookBootCatalogView& view, unsigned) {
+            BrookBootCatalogEntry fallback{};
+            if (view.active != g_catalog.id || view.trial != g_catalog.trial ||
+                !BrookBootCatalogFallback(&view, 0, 0, &fallback)) return -116;
+            memcpy(out, fallback.name, sizeof(out));
+            return 0;
+        }) == 0;
         const auto read = [](const char* path, void* data, unsigned bytes) {
             auto* file = VfsOpen(path, VFS_O_STREAM);
             if (!file) return -2;
@@ -649,6 +784,8 @@ int BootStickSetTrialKeep(bool rearm) {
     if (!BootStickBootedTrial() || !DeviceFinalSyncOwner()) return -19;
     KMutexLock(&g_lock);
     const int result = WithPrivateFeatureEsp([&](uint8_t drive, Device* partition) {
+        if (g_stick.set == 4)
+            return FatFsSetBootCatalogTrialKeep(drive, partition, g_catalog.id, g_catalog.trial, rearm);
         return FatFsSetBootStickTrialKeep(drive, partition, rearm);
     }, true);
     KMutexUnlock(&g_lock);

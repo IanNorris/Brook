@@ -3264,10 +3264,11 @@ static void WmCaptureRestartPrompt(uint32_t sw,uint32_t sh,int32_t mx,int32_t my
     strcpy(notice.app,"Brook");
     if (prompt && status.trialChoice) {
         strcpy(notice.title,"Restart from this trial build?");
-        strcpy(notice.body,status.previousBuild);
+        strcpy(notice.body,"Previous build: ");
+        strcat(notice.body,status.previousBuild);
         notice.actionCount=2;
         strcpy(notice.actions[0],"Keep testing this build");
-        strcpy(notice.actions[1],"Go back to PREV");
+        strcpy(notice.actions[1],"Go back");
     } else if (prompt) {
         strcpy(notice.title,"Brook will restart to finish updating in ");
         strcpy(notice.body,RestartReasonText(status.reason));

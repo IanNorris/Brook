@@ -2,6 +2,7 @@
 #include <filesystem>
 #include <vector>
 #include "../../../tools/boot_catalog_posix.h"
+#include "../../shared/update/boot_catalog_desktop_policy.h"
 
 namespace {
 constexpr uint32_t platform = BROOK_BOOT_CATALOG_RTX;
@@ -107,6 +108,34 @@ void TestRecentUnique() {
     assert(BrookBootCatalogRecentUnique(&view, nullptr, 0) == 0);
 }
 
+void TestDesktopActions() {
+    using namespace brook;
+    const auto bytes = Encode({Entry(1, 1, 100), Entry(2), Entry(3)}, 9, 2, 9);
+    BrookBootCatalogView view{};
+    assert(BrookBootCatalogParse(bytes.data(), bytes.size(), platform, &view));
+    BootCatalogDesktopPlan plan{};
+    auto accept = BootCatalogDesktopRequest{BootCatalogDesktopAction::Accept, 9, 2, 2, 9};
+    assert(!PlanBootCatalogDesktop(view, accept, 200, plan));
+    assert(plan.changed && !plan.restart && plan.revision == 10 && plan.active == 2 &&
+           plan.trial == 0 && plan.acceptDate == 200);
+    accept.revision = 8;
+    assert(PlanBootCatalogDesktop(view, accept, 200, plan) == -116);
+    accept.revision = 9;
+    accept.target = 3;
+    assert(PlanBootCatalogDesktop(view, accept, 200, plan) == -116);
+    accept.target = 2;
+    accept.runningTrial = 8;
+    assert(PlanBootCatalogDesktop(view, accept, 200, plan) == -116);
+    const BootCatalogDesktopRequest keepRunning{BootCatalogDesktopAction::Switch, 9, 2, 2, 9};
+    assert(!PlanBootCatalogDesktop(view, keepRunning, 0, plan) && !plan.changed);
+    auto select = BootCatalogDesktopRequest{BootCatalogDesktopAction::Switch, 9, 2, 1, 9};
+    assert(!PlanBootCatalogDesktop(view, select, 0, plan));
+    assert(plan.changed && plan.restart && plan.revision == 10 && plan.active == 1 && !plan.trial);
+    select.target = 3;
+    assert(!PlanBootCatalogDesktop(view, select, 0, plan));
+    assert(plan.changed && plan.restart && plan.revision == 10 && plan.active == 3 && plan.trial == 10);
+}
+
 void Consume(int root, uint64_t id, uint64_t token) {
     char pending[BROOK_BOOT_CATALOG_PATH_BYTES], done[BROOK_BOOT_CATALOG_PATH_BYTES];
     assert(BrookBootCatalogTicket(pending, id, token, 0));
@@ -191,6 +220,7 @@ void TestStore() {
 int main() {
     TestCodec();
     TestRecentUnique();
+    TestDesktopActions();
     TestStore();
     puts("BOOT_CATALOG_HOST_PASS");
 }

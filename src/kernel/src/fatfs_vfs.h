@@ -18,6 +18,12 @@ namespace features { struct Journal; struct TrialState; struct Config; enum clas
 int FatFsCommitFeatureKeep(uint8_t pdrv, Device* device, const features::Journal& expected,
                            const features::TrialState& kept, features::Origin origin);
 int FatFsSetBootStickTrialKeep(uint8_t pdrv, Device* device, bool rearm);
+int FatFsSetBootCatalogTrialKeep(uint8_t pdrv, Device* device, uint64_t id, uint64_t token, bool rearm);
+struct BootCatalogDesktopRequest;
+struct BootCatalogDesktopPlan;
+int FatFsPublishBootCatalogDesktop(uint8_t pdrv, Device* device, unsigned slot, const uint8_t* table,
+                                   uint64_t length, const BootCatalogDesktopRequest& request,
+                                   const BootCatalogDesktopPlan& plan);
 // The caller verifies the record and authority for its origin before staging.
 int FatFsStageVerifiedFeature(uint8_t pdrv, Device* device, const features::Config& proposal,
                             features::Journal* published = nullptr, const uint64_t* expectedRevision = nullptr,
