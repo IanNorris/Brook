@@ -793,7 +793,31 @@ static int client_scanout_qa(void){
     puts("HOST_CLIENT_SCANOUT_PASS");
     return 0;
 }
+static int nv_timing_rate_qa(void)
+{
+    // At 60 Hz a five-second report retains all 300 samples.
+    g_nvTiming.firstNs=1000000000ull;
+    g_nvTiming.frames=20;
+    nv_timing_report(7680,2160,1400000000ull);
+    assert(g_nvTiming.frames==20);
+    g_nvTiming.frames=300;
+    g_nvTiming.client=300*2000ull;
+    nv_timing_report(7680,2160,6000000000ull-1);
+    assert(g_nvTiming.frames==300);
+    nv_timing_report(7680,2160,6000000000ull);
+    assert(!g_nvTiming.frames && !g_nvTiming.client);
+    g_nvTimingVerbose=1;
+    g_nvTiming.firstNs=6100000000ull;
+    g_nvTiming.frames=19;
+    nv_timing_report(7680,2160,6420000000ull);
+    assert(g_nvTiming.frames==19);
+    ++g_nvTiming.frames;
+    nv_timing_report(7680,2160,6440000000ull);
+    assert(!g_nvTiming.frames);
+    return 0;
+}
 int main(int argc,char **argv){
+    if(argc==2 && !strcmp(argv[1],"--nv-timing-rate-qa"))return nv_timing_rate_qa();
     if(argc==2 && !strcmp(argv[1],"--scanout-backpressure-qa"))return scanout_backpressure_qa();
     if(argc==2 && !strcmp(argv[1],"--client-scanout-qa"))return client_scanout_qa();
     const char *frames=argc>1?argv[1]:"60";

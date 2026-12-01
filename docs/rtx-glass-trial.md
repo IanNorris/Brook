@@ -100,7 +100,9 @@ On each candidate, run the same native vkcube and software vkcube for
   `ce_wait_us` and `ce_kicks`. Head 0's CE counters can include CPU
   fallback. Head 1's `glass3` counters give 3.21 ms per copy.
 - Capture `DESKTOP_NV_GLASS_TIMING` lines from the boot log. Each group
-  averages 20 post-render handoff attempts. It includes CPU capture for
+  averages at least five seconds and 20 post-render handoff attempts.
+  Set `BROOK_RENDER_NV_GLASS_TIMING=1` in the renderer or supervisor
+  environment for detailed 20-attempt windows. Each report includes CPU capture for
   client, backdrop, chrome and overlay, CPU planning and submit, the fence
   wait, and the kernel present call including short EAGAIN retries. The
   separate GPU fields show input upload, atlas blur, quad drawing
@@ -144,7 +146,7 @@ completion. The clock-state run reported P8 and PCIe Gen1 ×8 under load.
 
 Repeat `gnb4` with the same pinned NVK, `--nv-glass-no-blur`, two heads,
 and cube sizes. The new `DESKTOP_NV_GLASS_TIMING` lines share a boot-ms
-`id` for each 20-frame window. Save all four lines per ID.
+`id` for each timing window. Save all four lines per ID.
 
 - `capture`: scene, backdrop, chrome and overlay CPU time.
 - `submit`: full prepare/submit CPU time, time in `vkQueueSubmit`, output
