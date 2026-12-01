@@ -3900,7 +3900,8 @@ bool NvdSchedule(nvd::Chan& ch) {
     if (ok) { ch.scheduled = true; KPrintf("nv-drm: channel chid %u scheduled (token %x)\n", ch.chid, ch.token); }
     return ok;
 }
-bool NvdChanSubmit(void*, uint32_t chan, const uint64_t* va, const uint32_t* dw, const uint8_t* np, uint32_t n, uint32_t seq) {
+bool NvdChannelSubmit(uint32_t chan, const uint64_t* va, const uint32_t* dw,
+                      const uint8_t* np, uint32_t n, uint32_t seq, bool requestNonstall) {
     namespace h = rm570::host;
     if (chan >= nvd::kMaxChans || !nvd::g_chan[chan].used) return false;
     nvd::Chan& ch = nvd::g_chan[chan];
@@ -3932,9 +3933,15 @@ bool NvdChanSubmit(void*, uint32_t chan, const uint64_t* va, const uint32_t* dw,
             g_hwFence[chan].Submitted(seq, now_ns);
             IrqSpinLockRelease(&g_gpuStatsLock, irq);
         }
+        uint32_t pushWords = 6;
+        if (requestNonstall) {
+            p[6] = h::IncHeader(0, h::NON_STALL_INTERRUPT, 1);
+            p[7] = 0;
+            pushWords = 8;
+        }
         if (g_perfFeed.On()) g_perfFeed.Submitted(chan, seq, NowUs());   // perf hold (nv_perf_hold.h): off = this branch only
         const uint64_t kva = ch.va + 0x1000 + slot * 32;
-        g[ch.gp * 2] = uint32_t(kva); g[ch.gp * 2 + 1] = uint32_t(kva >> 32) | (6u << 10);
+        g[ch.gp * 2] = uint32_t(kva); g[ch.gp * 2 + 1] = uint32_t(kva >> 32) | (pushWords << 10);
         ch.gp = (ch.gp + 1) % 512;
         FlushRange(ch.gpfifo.cpu, 0x1000); FlushRange(ch.kpush.cpu, 0x1000);
         const uint64_t bar1 = __atomic_load_n(&g_visibleBar1, __ATOMIC_ACQUIRE);
@@ -3946,6 +3953,10 @@ bool NvdChanSubmit(void*, uint32_t chan, const uint64_t* va, const uint32_t* dw,
     pr.Restore();
     SpinLockRelease(lock);
     return ok;
+}
+bool NvdChanSubmit(void*, uint32_t chan, const uint64_t* va, const uint32_t* dw,
+                   const uint8_t* np, uint32_t n, uint32_t seq) {
+    return NvdChannelSubmit(chan, va, dw, np, n, seq, false);
 }
 uint32_t NvdChanCompleted(void*, uint32_t chan) {
     if (chan >= nvd::kMaxChans || !nvd::g_chan[chan].used) return 0;
@@ -3988,9 +3999,26 @@ const nvdrm::Backend g_nvdBackend{nullptr, NvdVramAlloc, NvdVramFree, NvdSysAllo
 // from NvdVasCreate, N GR channels from NvdChanCreate (1 or 2, default 2; as nv-drm makes them
 // for NVK), a 256x256 pitch target and a push buffer mapped with NvdVasMap, the known-good clear
 // submitted through NvdChanSubmit on the last channel, then on the first. Pixels read via PRAMIN.
-void GrVas2(uint32_t nchan, bool priv = false) {
+uint32_t ReadCompletionLeaf(uint32_t vector) {
+    SpinLock* lock = NvAuxSharedLock();
+    SpinLockAcquire(lock);
+    auto* const leaf = g_bus.Map(TuringVfnLeafStatus(vector));
+    const uint32_t status = leaf ? *leaf : ~0u;
+    SpinLockRelease(lock);
+    return status;
+}
+
+void GrVas2(uint32_t nchan, bool priv = false, const GrCompletionRoute* route = nullptr) {
     namespace h = rm570::host;
-    Out o; o.raw("{\"nv_gsp\":\"gr clear vas2\""); o.kd("channels", nchan); o.kb("priv_reg", priv); o.kd("chanmode", 2);
+    Out o;
+    if (route) {
+        o.raw("{\"nv_gsp\":\"gpu completion probe\"");
+        o.kd("gr0_nonstall", route->vector);
+        o.kh("vfn_mask", TuringVfnLeafMask(route->vector));
+    } else {
+        o.raw("{\"nv_gsp\":\"gr clear vas2\"");
+    }
+    o.kd("channels", nchan); o.kb("priv_reg", priv); o.kd("chanmode", 2);
     const ChipOps* c = ChipForBoot0(g_bus.rd32(0));
     if (!c || !g_rmRunning || !g_gr.up) { o.ks("refused", "needs GSP-RM and gr golden this boot"); o.send(); return; }
     uint32_t vas = 0, ch[2] = {~0u, ~0u}, made = 0; uint64_t rt = 0, push = 0;
@@ -4006,8 +4034,8 @@ void GrVas2(uint32_t nchan, bool priv = false) {
     if (!NvdSysAlloc(nullptr, 0x1000, &push)) { status = "push sysmem"; goto out; }
     if (!NvdVasMap(nullptr, vas, va_push, nvdrm::Aper::Sys, push, 0, 0x1000, 0)) { status = "map push"; goto out; }
     if (!NvdVasFlush(nullptr, vas)) { status = "flush"; goto out; }
-    for (int pass = 0; pass < int(nchan); ++pass) {
-        const uint32_t k = nchan - 1 - uint32_t(pass);   // last channel first, as NVK's chid 9
+    for (uint32_t pass = 0; pass < (route ? 2u : nchan); ++pass) {
+        const uint32_t k = route ? 0 : nchan - 1 - pass;   // last channel first, as NVK's chid 9
         uint32_t* w = reinterpret_cast<uint32_t*>(PhysToVirt(PhysicalAddress(reinterpret_cast<NvDrmSysPages*>(push)->phys)).raw());
         uint32_t n = 0;
         auto m1 = [&](uint32_t mthd, uint32_t v) { w[n++] = h::IncHeader(0, mthd, 1); w[n++] = v; };
@@ -4033,8 +4061,17 @@ void GrVas2(uint32_t nchan, bool priv = false) {
         m1(gr3d::CLEAR_SURFACE, gr3d::CLEAR_RGBA);
         FlushRange(reinterpret_cast<const uint8_t*>(w), n * 4);
         const uint64_t va = va_push; const uint32_t dw = n; const uint8_t np = 0;
-        const uint32_t seq = 1;
-        if (!NvdChanSubmit(nullptr, ch[k], &va, &dw, &np, 1, seq)) { status = "submit"; goto out; }
+        const uint32_t seq = route ? pass + 1 : 1;
+        const bool notify = route && pass == 1;
+        if (route) {
+            const uint32_t before = ReadCompletionLeaf(route->vector);
+            o.kh(notify ? "notify_before" : "control_before", before);
+            if (before == ~0u || (before & TuringVfnLeafMask(route->vector))) {
+                status = "completion route unavailable or pending before submit";
+                goto out;
+            }
+        }
+        if (!NvdChannelSubmit(ch[k], &va, &dw, &np, 1, seq, notify)) { status = "submit"; goto out; }
         const uint64_t end = NowUs() + 2000000;
         while (NowUs() < end && int32_t(NvdChanCompleted(nullptr, ch[k]) - seq) < 0 && !NvdChanError(nullptr, ch[k])) {
             SchedulerSleepMs(1);
@@ -4050,6 +4087,23 @@ void GrVas2(uint32_t nchan, bool priv = false) {
         }
         if (sample != want) { status = pass ? "wrong pixels (second pass)" : "wrong pixels (first pass)"; goto out; }
         ++done_ok;
+        if (route) {
+            const uint32_t mask = TuringVfnLeafMask(route->vector);
+            uint32_t after = ReadCompletionLeaf(route->vector);
+            if (notify) {
+                const uint64_t until = NowUs() + 20000;
+                while (!(after & mask) && NowUs() < until) {
+                    SchedulerSleepMs(1);
+                    after = ReadCompletionLeaf(route->vector);
+                }
+            }
+            o.kh(notify ? "notify_after" : "control_after", after);
+            if (after == ~0u || bool(after & mask) != notify) {
+                status = notify ? "expected non-stall leaf did not assert" :
+                                  "non-stall leaf asserted without request";
+                goto out;
+            }
+        }
     }
 out:
     o.ks("status", status); o.kd("passes_ok", done_ok); o.kh("sample", sample);
@@ -4167,7 +4221,7 @@ void VramDumpVerb(const char* args) {
     j.kd("write_us", writeUs); j.kd("total_us", NowUs() - t0); j.End();
     DebugChannelSend(b);
 }
-void CompletionRouteVerb();
+void CompletionRouteVerb(bool submit = false);
 }  // namespace
 
 bool NvGspHandle(const char* command) {
@@ -4204,6 +4258,11 @@ bool NvGspHandle(const char* command) {
     else if (!strcmp(verb, "gpu stats")) NvdGpuStatsVerb("");
     else if (!strcmp(verb, "gpu waits")) NvdGpuWaitsVerb();
     else if (!strcmp(verb, "gpu completion route")) CompletionRouteVerb();
+    else if (!strcmp(verb, "gpu completion probe")) {
+        if (DebugChannelReplyAuthenticated() && MarkerSet("/etc/nv-drm-completion-irq"))
+            CompletionRouteVerb(true);
+        else DebugChannelSend("{\"nv_gsp\":\"error\",\"msg\":\"authenticated operator and completion IRQ marker required\"}\n");
+    }
     else if (!strncmp(verb, "gpu stats ", 10)) NvdGpuStatsVerb(verb + 10);
     else if (!strncmp(verb, "vram dump", 9) && (!verb[9] || verb[9] == ' ')) VramDumpVerb(verb + 9);
     else if (!strcmp(verb, "vm heap")) NvdHeapStats(0);
@@ -4309,15 +4368,12 @@ template <typename F> bool DpWithRmLocked(F cb)
     return cb(api);
 }
 
-void CompletionRouteVerb()
+GrCompletionRoute ReadCompletionRoute(uint32_t& status, uint32_t& count, bool& read)
 {
-    Out out;
-    out.raw("{\"nv_gsp\":\"gpu completion route\"");
     GrCompletionRoute route{0, "RM interrupt table unavailable"};
-    uint32_t status = 0, count = 0;
     SpinLock* lock = NvAuxSharedLock();
     SpinLockAcquire(lock);
-    const bool read = DpWithRmLocked([&](LiveRmApi& api) {
+    read = DpWithRmLocked([&](LiveRmApi& api) {
         static RmInterruptTable table;
         table = {};
         const bool ok = api.Control(g_static.h_internal_client, g_static.h_internal_subdevice,
@@ -4330,6 +4386,20 @@ void CompletionRouteVerb()
         return ok;
     });
     SpinLockRelease(lock);
+    return route;
+}
+
+void CompletionRouteVerb(bool submit)
+{
+    Out out;
+    out.raw(submit ? "{\"nv_gsp\":\"gpu completion probe\"" : "{\"nv_gsp\":\"gpu completion route\"");
+    uint32_t status = 0, count = 0;
+    bool read = false;
+    const auto route = ReadCompletionRoute(status, count, read);
+    if (submit && !route.error) {
+        GrVas2(1, false, &route);
+        return;
+    }
     out.kb("table_read", read);
     out.kh("rm_status", status);
     out.kd("entries", count);
@@ -4337,7 +4407,8 @@ void CompletionRouteVerb()
     else {
         out.kd("gr0_nonstall", route.vector);
         out.kd("vfn_leaf", route.vector / 32);
-        out.kh("vfn_mask", uint32_t(1) << (route.vector % 32));
+        out.kh("vfn_mask", TuringVfnLeafMask(route.vector));
+        out.kh("vfn_status", ReadCompletionLeaf(route.vector));
     }
     out.send();
 }

@@ -232,6 +232,8 @@ struct NV2080_CTRL_CE_GET_FAULT_METHOD_BUFFER_SIZE_PARAMS { NvU32 size; };
 // Host methods (TURING_CHANNEL_GPFIFO_A; nouveau nvhw/class/clc36f.h). NOP is
 // the 0x0008 host method (open-gpu clc46f.h 68-224).
 namespace host {
+// NVC36F 0x20 requests a PBDMA non-stall interrupt on the channel runlist.
+constexpr uint32_t NON_STALL_INTERRUPT = 0x0020;
 constexpr uint32_t NOP = 0x0008, SEM_ADDR_LO = 0x005c, SEM_ADDR_HI = 0x0060, SEM_PAYLOAD_LO = 0x0064,
                    SEM_PAYLOAD_HI = 0x0068, SEM_EXECUTE = 0x006c;
 constexpr uint32_t SEM_EXECUTE_RELEASE = 1, SEM_EXECUTE_RELEASE_WFI = 1u << 20;

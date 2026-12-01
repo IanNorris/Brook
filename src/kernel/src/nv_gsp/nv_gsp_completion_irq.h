@@ -22,6 +22,13 @@ struct RmInterruptTable {
 static_assert(sizeof(RmInterruptEntry) == 16 && offsetof(RmInterruptEntry, nonstall) == 12);
 static_assert(offsetof(RmInterruptTable, subtreeMap) == 2052 && sizeof(RmInterruptTable) == 2068);
 
+constexpr uint32_t TuringVfnLeafStatus(uint32_t vector) {
+    return 0xb81000u + (vector / 32) * sizeof(uint32_t);
+}
+constexpr uint32_t TuringVfnLeafMask(uint32_t vector) {
+    return uint32_t(1) << (vector % 32);
+}
+
 struct GrCompletionRoute {
     uint32_t vector = 0;
     const char* error = nullptr;

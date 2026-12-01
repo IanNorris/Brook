@@ -89,7 +89,7 @@ ETC_ALLOWED = {*MARKERS, 'i219-attach', 'i219-reset', 'i219-poll', 'hardware-pay
                'xwayland-input-trace',
                'waylandd-nv-no-layer', 'waylandd-nv-glass-source', 'waylandd-nv-vram-source', 'waylandd-nv-modifiers', 'nv-drm-tiled-bo', 'nv-glass', 'nv-glass-priority', 'lock-watch',
                # opt-in nv-drm per-channel EXEC timing and occupancy (`nv-gsp gpu stats`)
-               'nv-drm-gpu-stats',
+               'nv-drm-gpu-stats', 'nv-drm-completion-irq',
                # automatic PERF_BOOST hold (`nv-gsp perf hold`, on by default in display mode): optional
                # configuration (first line display|busy, optional cap minutes, 0 = unlimited), and the opt-out
                'nv-perf-hold', 'nv-perf-hold-off',
@@ -472,6 +472,8 @@ def desktop_payload(args, initrd):
             fat_write(initrd, 'ETC/nv-gsp-no-autostart', b'1\n')
         if args.nv_drm:  # M5: /dev/dri/renderD130 (nouveau uAPI for Mesa NVK) once GSP-RM is up
             fat_write(initrd, 'ETC/nv-drm', b'1\n')
+            if getattr(args, 'nv_drm_completion_irq', False):
+                fat_write(initrd, 'ETC/nv-drm-completion-irq', b'1\n')
             if args.nv_drm_gpu_stats:  # debug: per-channel EXEC timing and occupancy counters
                 fat_write(initrd, 'ETC/nv-drm-gpu-stats', b'1\n')
             # PERF_BOOST hold: on by default (display mode: while a monitor is awake or a client submits)
@@ -762,6 +764,8 @@ def build(args):
     if ('nv-dp-reconnect' in etc) != getattr(args, 'nv_dp_reconnect', False):
         raise SystemExit('Initrd DP reconnect marker differs from the requested trial setting')
     disp_rm = getattr(args, 'nv_disp_rm', False)
+    if ('nv-drm-completion-irq' in etc) != getattr(args, 'nv_drm_completion_irq', False):
+        raise SystemExit('Initrd completion IRQ marker differs from the requested trial setting')
     if ('nv-drm-bar1-pool' in etc) != getattr(args, 'nv_drm_bar1_pool', False):
         raise SystemExit('Initrd fixed BAR1 overflow marker differs from requested setting')
     if ('nv-disp-rm' in etc) != disp_rm or (disp_rm and 'dp-idle-seconds' in etc):
@@ -1022,6 +1026,8 @@ def parse_args(argv=None):
     p.add_argument('--nv-glass-settle-ms', type=int, default=0, metavar='MS',
                    help='with --nv-glass: /etc/nv-glass-settle-ms (trial: Glass waits MS ms, 1 to 200, after its '
                         'render fence before presenting; also settable at run time in /tmp/brook-nv-glass-settle-ms)')
+    p.add_argument('--nv-drm-completion-irq', action='store_true',
+                   help='with --nv-gsp --nv-drm: wake verified NVIDIA fence waits and allow the completion route probe')
     p.add_argument('--nv-drm-gpu-stats', action='store_true',
                    help='with --nv-drm: /etc/nv-drm-gpu-stats (debug: per-channel EXEC timing and occupancy, '
                         'read with the `nv-gsp gpu stats` verb)')
@@ -1072,6 +1078,8 @@ def parse_args(argv=None):
         p.error('--nv-drm-pages requires --session desktop --nv-gsp --nv-drm')
     if args.nv_glass_settle_ms and not (args.nv_glass and 1 <= args.nv_glass_settle_ms <= 200):
         p.error('--nv-glass-settle-ms requires --nv-glass and a value from 1 to 200')
+    if args.nv_drm_completion_irq and not (args.nv_drm and args.nv_gsp):
+        p.error('--nv-drm-completion-irq requires --nv-gsp --nv-drm')
     if args.nv_drm_gpu_stats and not (args.nv_drm and args.nv_gsp):
         p.error('--nv-drm-gpu-stats requires --nv-gsp --nv-drm')
     if (args.nv_perf_hold or args.no_nv_perf_hold) and not (args.nv_drm and args.nv_gsp):

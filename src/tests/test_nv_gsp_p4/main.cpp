@@ -438,6 +438,9 @@ static void CheckPayloads(const fake_gpu::FakeRm& rm) {
 
 static void TestGrCompletionRoute() {
     using namespace brook::nvgsp;
+    static_assert(TuringVfnLeafStatus(0) == 0xb81000u);
+    static_assert(TuringVfnLeafStatus(255) == 0xb8101cu);
+    static_assert(TuringVfnLeafMask(32) == 1u && TuringVfnLeafMask(255) == 0x80000000u);
     RmInterruptTable table{};
     assert(FindGrCompletionRoute(table).error);
     table.count = 129;
