@@ -50,7 +50,7 @@ struct nv_gem_info {uint32_t handle,domain;uint64_t size,offset,map_handle;uint3
 struct nv_gem_new {struct nv_gem_info info;uint32_t channel_hint,align;};
 enum { NV_GEM_VRAM=2, NV_GEM_GART=4, NV_GEM_MAPPABLE=8 };
 _Static_assert(sizeof(struct nv_gem_new)==48,"Nouveau GEM_NEW ABI");
-static int g_nvGlass;
+static int g_nvGlass, g_nvFullscreenCopy;
 #define DESKTOP_NV_UNTRACKED_BYTES (4u<<20)
 static struct {
     uint64_t client,backdrop,chrome,overlay,submit,wait,present;
@@ -459,9 +459,9 @@ static uint64_t idle_until(void){
 static int direct_scanout_evaluate(int dominant,const struct BrookDesktopLayers *layers,const struct DesktopTrackState *track,
                                    const struct DesktopGpuOffer *offer,int sampled,const struct DesktopOverlayFrameState *overlay,
                                    int shellOpen,int ringActive,uint32_t width,uint32_t height,struct DesktopDirectBuffer *layout){
-    if(g_app.direct==DIRECT_MODE_OFF)return 0;
+    if(g_app.direct==DIRECT_MODE_OFF && !g_nvFullscreenCopy)return 0;
     struct DesktopDirectScene s={.dominant=dominant,.layers=layers->layers,.count=layers->count,.ringActive=ringActive,
-        .kernelCapable=g_app.direct==DIRECT_MODE_SHADOW || g_clientScanoutCap,.overlayBands=shellOpen!=0};
+        .kernelCapable=g_nvFullscreenCopy || g_app.direct==DIRECT_MODE_SHADOW || g_clientScanoutCap,.overlayBands=shellOpen!=0};
     if(dominant>=0 && (unsigned)dominant<layers->count){
         const struct BrookDesktopLayer *l=&layers->layers[dominant];
         s.chromeVisible=track->windows[dominant].hasChrome!=0;s.gpuSource=offer && sampled;
@@ -1698,6 +1698,33 @@ static int render_frame(int drm,struct RenderContext *ctx,uint32_t *visible,uint
         }
         ctx->scanoutImage=ringImage;ctx->output=g_ringFds[ringImage];
     }
+    if(g_nvFullscreenCopy && dominant>=0 && (focus.state&BROOK_WINDOW_STATE_FULLSCREEN)){
+        struct DesktopGpuOffer *offer=layerOffer[dominant];
+        struct DesktopDirectBuffer layout={0};
+        if(offer && desktop_gpu_offer_retained(offer) &&
+           direct_scanout_evaluate(dominant,&layers,track,offer,1,&frameOverlay,
+                                   focus.shell,1,width,height,&layout) &&
+           !desktop_gpu_offer_tiled(offer) && direct_scanout_fence_ready(offer->fence)){
+            const struct BrookGpuWindowIdentity *id=&offer->packet.identity;
+            const struct BrookGpuNvFullscreenCopy request={
+                .display=identity.display,.incarnation=id->incarnation,.primeFd=offer->buffer,
+                .providerSocket=g_gpuChannel.peer,.window=id->window,
+                .width=width,.height=height,.stride=layout.stride*4u};
+            if(!syscall(BROOK_SYS_GPU_HANDOFF_CTL,BROOK_GPU_HANDOFF_NV_FULLSCREEN_COPY,&request,0,0,0,0)){
+                for(unsigned i=0;i<DESKTOP_GPU_OFFERS;++i)
+                    if(&g_gpuChannel.offers[i]!=offer)
+                        desktop_gpu_channel_unselect(&g_gpuChannel,&g_gpuChannel.offers[i],frame);
+                frameDirect=1;
+                timing[4]=monotonic_ns();
+                goto presented_frame;
+            }
+            if(errno==EAGAIN) {
+                g_appWakeNs=monotonic_ns()+1000000ull;
+                result=2;stage="nv_fullscreen_wait";goto done;
+            }
+            if(errno==EIO){presentFailed=1;stage=kNvPresentStage;goto done;}
+        }
+    }
     if(g_nvGlass){
         const struct DesktopDamageSet full={1,{{0,0,width,height}}};
         struct BrookVkQuadSource inputs[BROOK_VK_MAX_LAYERS];
@@ -2760,7 +2787,8 @@ int main(int argc,char **argv){
             }
             usleep(100000);
         }
-        fprintf(stderr,"DESKTOP_NV_GLASS_ATTACHED renderD130\n");
+        g_nvFullscreenCopy=syscall(BROOK_SYS_GPU_HANDOFF_CTL,BROOK_GPU_HANDOFF_NV_FULLSCREEN_CAP,0,0,0,0,0)==1;
+        fprintf(stderr,"DESKTOP_NV_GLASS_ATTACHED renderD130 fullscreen_copy=%d\n",g_nvFullscreenCopy);
     }else{
         drm=open("/dev/dri/renderD129",O_RDWR|O_CLOEXEC);
         if(drm<0){perror("desktop render node");return 1;}

@@ -6115,8 +6115,11 @@ int main(int argc, char **argv)
             && i + 1 < argc)
             run_seconds = atoi(argv[++i]);
     }
-    g_nv_glass_source=access("/etc/waylandd-nv-glass-source",F_OK)==0;
-    g_nv_vram_source=g_nv_glass_source && access("/etc/waylandd-nv-vram-source",F_OK)==0;
+    const char *fullscreen_option=getenv("BROOK_NV_FULLSCREEN_COPY");
+    const int fullscreen_copy=fullscreen_option && !strcmp(fullscreen_option,"1");
+    g_nv_glass_source=fullscreen_copy || access("/etc/waylandd-nv-glass-source",F_OK)==0;
+    g_nv_vram_source=g_nv_glass_source &&
+        (fullscreen_copy || access("/etc/waylandd-nv-vram-source",F_OK)==0);
     if(g_nv_glass_source && !gpu_socket)gpu_socket=BROOK_GPU_WINDOW_NV_SOCKET;
     if(gpu_socket && (setenv("BROOK_WAYLAND_GPU_SOCKET",gpu_socket,1) ||
        setenv("BROOK_WAYLAND_INTEL_ASYNC","1",1) || setenv("BROOK_WAYLAND_SNAPSHOT_FENCE","1",1)))return 1;

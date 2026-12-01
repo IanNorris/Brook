@@ -18,6 +18,7 @@
 #include "process_fs.h"
 #include "vfs.h"
 #include "nv_disp_live.h"
+#include "boot_features.h"
 #include "intel_bdw_buffer.h"
 #include "intel_bdw_scanout.h"
 #include "intel_bdw_scanout_target.h"
@@ -196,6 +197,27 @@ static int64_t NvRendererHandoff(uint64_t op, uint64_t arg)
         DesktopNvRendererRevoke(owner);
         return 0;
     }
+    if (op == BROOK_GPU_HANDOFF_NV_FULLSCREEN_CAP || op == BROOK_GPU_HANDOFF_NV_FULLSCREEN_COPY) {
+        constexpr char flag[] = "nv-glass-fullscreen-copy";
+        const auto request = BootFeatureOverride(flag, features::Platform::Nvidia);
+        const bool enabled = features::Matches(request, "on");
+        if (op == BROOK_GPU_HANDOFF_NV_FULLSCREEN_CAP) {
+            if (arg) return -EINVAL;
+            if (request.data) BootFeatureApplied(flag);
+            return enabled ? 1 : 0;
+        }
+        if (!enabled) return -ENODEV;
+        BrookGpuNvFullscreenCopy copy{};
+        if (!CopyFromUser(&copy, arg, sizeof(copy))) return -EFAULT;
+        if (!copy.window || !copy.incarnation || copy.primeFd < 0 || copy.providerSocket < 0 ||
+            uint32_t(copy.primeFd) >= MAX_FDS || uint32_t(copy.providerSocket) >= MAX_FDS) return -EINVAL;
+        const int64_t provider = ValidateGpuWindowProvider(proc, copy.providerSocket, copy.window, copy.incarnation);
+        if (provider) return provider;
+        FdRef source(proc, copy.primeFd);
+        if (!source || source->type != FdType::NvPrime || !source->handle) return -EBADF;
+        return CompositorPresentNvGlass(owner, copy.display, source->handle, copy.width, copy.height,
+                                        copy.stride, copy.window, copy.incarnation);
+    }
     BrookGpuNvPresent wire{};
     if (!CopyFromUser(&wire, arg, sizeof(wire))) return -EFAULT;
     if (wire.fd < 0 || uint32_t(wire.fd) >= MAX_FDS) return -EBADF;
@@ -208,7 +230,8 @@ static int64_t NvRendererHandoff(uint64_t op, uint64_t arg)
 int64_t sys_brook_gpu_handoff_ctl(uint64_t op,uint64_t arg,uint64_t a,uint64_t b,uint64_t c,uint64_t d)
 {
 #if defined(BROOK_NV_DISPLAY) && !defined(BROOK_HOST_TEST)
-    if (op == BROOK_GPU_HANDOFF_NV_ATTACH || op == BROOK_GPU_HANDOFF_NV_PRESENT || op == BROOK_GPU_HANDOFF_NV_DETACH)
+    if (op == BROOK_GPU_HANDOFF_NV_ATTACH || op == BROOK_GPU_HANDOFF_NV_PRESENT || op == BROOK_GPU_HANDOFF_NV_DETACH ||
+        op == BROOK_GPU_HANDOFF_NV_FULLSCREEN_CAP || op == BROOK_GPU_HANDOFF_NV_FULLSCREEN_COPY)
         return a || b || c || d ? -EINVAL : NvRendererHandoff(op, arg);
 #endif
 #if defined(BROOK_SSD_AUTO_RECOVERY) && !defined(BROOK_HOST_TEST)

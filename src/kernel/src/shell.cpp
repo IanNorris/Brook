@@ -45,6 +45,7 @@
 #include "sync/kmutex.h"
 #include "gpu_app.h"
 #include "desktop_gpu_environment.h"
+#include "boot_features.h"
 #include "gpu_presentation_policy.h"
 #include "intel_bdw_scanout.h"
 
@@ -239,6 +240,10 @@ static const char* ShellCursorSizeEnv()
 static constexpr auto g_directEnvironment=DesktopBuildGpuEnvironment(g_defaultEnvp,true,true);
 static constexpr auto g_stagedEnvironment=DesktopBuildGpuEnvironment(g_defaultEnvp,true,false);
 static constexpr auto g_nonVirtioEnvironment=DesktopBuildGpuEnvironment(g_defaultEnvp,false,false);
+#ifdef BROOK_NV_GSP
+static constexpr auto g_nvFullscreenEnvironment =
+    DesktopBuildGpuEnvironment(g_defaultEnvp, false, false, nullptr, nullptr, true);
+#endif
 // The Dell's staged Mesa closure differs from the QEMU image's closure. Only
 // select it after its actual loader components can be opened on this boot.
 static constexpr DesktopMesaPaths g_dellMesaPaths{
@@ -281,6 +286,10 @@ const char* const* ShellGetDefaultEnvp() {
         && !fontConfig.isDir;
     const auto* app=GpuAppGet();
     if(!app){
+#ifdef BROOK_NV_GSP
+        if (features::Matches(BootFeatureOverride("nv-glass-fullscreen-copy", features::Platform::Nvidia), "on"))
+            return g_nvFullscreenEnvironment.forProfile(profileFonts);
+#endif
         if(!DellMesaAvailable())return g_nonVirtioEnvironment.forProfile(profileFonts);
         return (BdwAutomaticRenderRequested() && DellVulkanAvailable()?
             g_dellVulkanEnvironment:g_dellMesaEnvironment).forProfile(profileFonts);

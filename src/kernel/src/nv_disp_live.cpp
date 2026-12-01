@@ -300,7 +300,7 @@ struct NvPresenterState{
     // CE present path (head 0, `nv-gsp ce-present on`): frames the copy engine wrote, frames
     // it gave back to the CPU, and the read-back check of sampled pixels.
     uint64_t ceFrames=0,ceBytes=0,ceCpuFrames=0,ceWriteOwned=0;uint32_t ceVerified=0,ceMismatch=0;
-    uint64_t glassFrames=0,glassBytes=0;
+    uint64_t glassFrames=0,glassBytes=0,glassFullscreenCopies=0;
     uint64_t glassAuxBusy=0,glassCeBusy=0,glassSlotBusy=0;
     uint64_t lastSlotTrace=0;uint32_t slotWriteFrame[LiveFlipper::kMaxBuffers]{};
     // A kicked copy (shadow -> px[ceBb]) not yet flipped; its rectangles for a CPU fallback.
@@ -964,6 +964,10 @@ void PresenterStats(bool reset){
             ce.raw(",\"glass_frames\":");ce.dec(p.glassFrames);ce.raw(",\"glass_bytes\":");ce.dec(p.glassBytes);
             ce.raw(",\"glass_quarantined\":");ce.dec(g_glassUncertainHead==o?1:0);
             ce.raw("}\n");DebugChannelSend(ce.t);
+            nvdisp::NvDisplayDriver<LiveBackend>::Line direct;
+            direct.raw("{\"nv_display\":\"stats_fullscreen_copy\",\"output\":");direct.dec(o);
+            direct.raw(",\"copies\":");direct.dec(p.glassFullscreenCopies);
+            direct.raw("}\n");DebugChannelSend(direct.t);
         }
         {   // lifetime counters, including lock misses outside nv-aux
             nvdisp::NvDisplayDriver<LiveBackend>::Line retry;
@@ -1392,7 +1396,7 @@ bool NvGlassIsSecondary(const OutputBackendOps* backend){
 }
 
 int64_t NvGlassPresent(uint32_t head,void* prime,uint32_t width,uint32_t height,
-                       uint32_t stride,const OutputRect& rect,uint64_t epoch){
+                       uint32_t stride,const OutputRect& rect,uint64_t epoch,bool fullscreenCopy){
     NvGlassCrop crop;
     if(!epoch || head>=NvGlassHeads || !NvGlassFrameCrop(width,height,stride,rect,crop))return -22;
     uint64_t video=0;
@@ -1457,7 +1461,9 @@ int64_t NvGlassPresent(uint32_t head,void* prime,uint32_t width,uint32_t height,
         p.glassEpoch[bb]=epoch;
         TraceSlotWrite(head,bb,{0,p.height},"glass-ce");
         if(f.Present(bb)<0)return -5;
-        ++p.frames;++p.glassFrames;p.glassBytes+=bytes;NoteFrame(p);
+        ++p.frames;++p.glassFrames;p.glassBytes+=bytes;
+        if(fullscreenCopy)++p.glassFullscreenCopies;
+        NoteFrame(p);
         return 0;
     }();
     SpinLockRelease(lock);
