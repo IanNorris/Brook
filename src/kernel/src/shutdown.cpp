@@ -48,7 +48,8 @@ namespace {
 enum class Phase { Empty,Prompting,Rejected,Closing,Services,Cleanup,Syncing,Ready,Committing,Failed,Cancelled };
 struct Operation {
     char id[33];Phase phase;bool restart,automatic,cancel,commit,acLoss;
-    bool forceRequested,forceDispatched;
+    bool forceRequested,forceDispatched,forceClosingRestart;
+    uint64_t nextForceSignal;
     // syncFailed: Failed came from the final sync (an explicit retry may
     // repeat it). retry/forced: the explicit desktop actions after Failed.
     bool syncFailed,retry,forced,forcedReset;
@@ -74,10 +75,9 @@ struct AcRecovery {
 const char* desktopNotice=nullptr;
 uint64_t desktopSequence=0;bool closeCaptured=false,admissionReady=false,closePolling=false;
 struct CloseTarget {uint32_t id;uint64_t incarnation;bool sent;};
-struct ClientIdentity {uint32_t pid;uint64_t incarnation;uint64_t seenAt;};
+struct ClientIdentity {uint32_t pid;uint64_t incarnation;};
 constexpr uint64_t ForceAppsGraceMs=10000;
-ClientIdentity forceCandidates[WM_MAX_WINDOWS]{},approvedApps[WM_MAX_WINDOWS]{};
-uint32_t forceCandidateCount=0,approvedAppCount=0;
+constexpr uint64_t ForceAppsRetryMs=250;
 ClientIdentity closeClients[MAX_PROCESSES]{};uint32_t closeClientCount=0;
 CloseTarget closeTargets[WM_MAX_WINDOWS]{};uint32_t closeCount=0,guiRemaining=0;
 DebugTaskSnapshot tasks[MAX_PROCESSES];uint32_t taskCount=0;
@@ -104,27 +104,22 @@ const char* Name(Phase phase) {
 }
 ClientIdentity WindowClient(const WmDebugWindow& window) {
     if(window.clientPid && window.clientIncarnation)
-        return {window.clientPid,window.clientIncarnation,0};
+        return {window.clientPid,window.clientIncarnation};
     // Native VFB apps own their windows. Do not fall back to a Wayland
     // provider for a missing client identity.
     if(window.apiWindow && window.clientOrigin==WmClientOrigin::Unknown)
-        return {window.providerPid,window.providerIncarnation,0};
+        return {window.providerPid,window.providerIncarnation};
     return {};
 }
 bool SameClient(const ClientIdentity& a,const ClientIdentity& b) {
     return a.pid==b.pid && a.incarnation==b.incarnation;
 }
-Process* ReferenceForceApp(const ClientIdentity& identity) {
-    auto* process=SchedulerFindProcessReference(uint16_t(identity.pid));
-    if(!process)return nullptr;
-    if(process->incarnation==identity.incarnation && !process->isKernelThread &&
-       process->lifecycleRole!=ProcessLifecycleRole::Service &&
-       process->state!=ProcessState::Terminated)return process;
-    ProcessUnref(process);
-    return nullptr;
-}
 bool CanForceAppsLocked(const Operation& op) {
-    return op.phase==Phase::Closing && !op.cancel && !op.forceRequested && forceCandidateCount;
+    return op.phase==Phase::Closing && !op.cancel && !op.forceRequested;
+}
+void BeginClosing(Operation& op) {
+    op.phase=Phase::Closing;
+    op.nextForceSignal=ApicTickCount()+ForceAppsGraceMs;
 }
 bool Active(Phase phase) {return phase!=Phase::Empty&&phase!=Phase::Failed&&phase!=Phase::Cancelled&&phase!=Phase::Rejected;}
 void SetPhase(int index,Phase phase,int error=0) {
@@ -255,33 +250,22 @@ uint32_t SignalGroups(bool services,int signal,const uint32_t* owners,uint32_t o
     }
     return sent;
 }
-void ForceApprovedApps(int selected) {
+void ForceCloseApps(int selected,uint64_t now) {
     SpinLockAcquire(&lock);
     auto& op=operations[selected];
     const bool dispatch=current==selected && op.phase==Phase::Closing &&
-        op.forceRequested && !op.forceDispatched && !op.cancel;
-    if(dispatch)op.forceDispatched=true;
+        op.forceRequested && !op.cancel && now>=op.nextForceSignal;
+    const bool first=dispatch && !op.forceDispatched;
+    if(dispatch){op.forceDispatched=true;op.nextForceSignal=now+ForceAppsRetryMs;}
     SpinLockRelease(&lock);
     if(!dispatch)return;
 
-    uint64_t tick=0;
-    const uint32_t count=WmSnapshotDebugWindows(workerWindows,WM_MAX_WINDOWS,&tick);
-    for(uint32_t i=0;i<approvedAppCount;++i) {
-        const auto& approved=approvedApps[i];
-        bool stillOpen=false;
-        for(uint32_t j=0;j<count;++j) {
-            const auto& window=workerWindows[j];
-            if(!window.providerKernel && window.focusable && SameClient(WindowClient(window),approved)) {
-                stillOpen=true;break;
-            }
-        }
-        if(!stillOpen)continue;
-        if(auto* process=ReferenceForceApp(approved)) {
-            KLog("shutdown: confirmed force close of app pid %u",approved.pid);
-            ProcessSendSignal(process,9);
-            ProcessUnref(process);
-        }
-    }
+    // Close the birth gate before walking the live app groups. This includes
+    // descendants that have no windows, using the same incarnation checks as
+    // the ordinary shutdown census. Service shutdown and checked sync follow.
+    SchedulerSetUserBirthClosed(true);
+    if(first)KLog("shutdown: force close requested; terminating remaining app groups");
+    SignalGroups(false,9,nullptr,0,false);
 }
 void StopServices(int signal=15) {SignalGroups(true,signal,nullptr,0,true);}
 // Closing phase: bounded escalation for processes that have no window to
@@ -290,7 +274,13 @@ void UpdateClosing(int selected,bool captured,uint32_t windows,uint32_t apps,uin
     uint32_t owners[WM_MAX_WINDOWS*2];uint32_t ownerCount=0;
     SpinLockAcquire(&lock);ownerCount=windowOwnerCount;memcpy(owners,windowOwners,ownerCount*sizeof(owners[0]));SpinLockRelease(&lock);
     const bool dispatching=WmLauncherDispatching();
-    const bool eligible=captured&&!windows&&apps&&!dispatching;
+    SpinLockAcquire(&lock);
+    const auto& op=operations[selected];
+    const bool forceRequested=op.forceRequested,forceDispatched=op.forceDispatched;
+    const bool forceAvailable=CanForceAppsLocked(op);
+    const uint64_t signalAt=op.nextForceSignal;
+    SpinLockRelease(&lock);
+    const bool eligible=!forceRequested&&captured&&!windows&&apps&&!dispatching;
     const auto action=windowless.Poll(now,eligible);
     if(action!=WindowlessStopPolicy::Action::None) {
         // Recheck from this thread: a window opened since the compositor's
@@ -315,17 +305,20 @@ void UpdateClosing(int selected,bool captured,uint32_t windows,uint32_t apps,uin
     ShutdownBlockerReport r{};CollectBlockers(false,owners,ownerCount,r);
     Text t{r.status,sizeof(r.status)};const char* stage="waiting";
     t.put("Closing apps - ");
-    if(windows) {
+    if(forceRequested) {
+        stage="force_apps";
+        if(forceDispatched)t.put("waiting for forced app exit");
+        else {
+            r.nextSignalMs=signalAt>now ? signalAt-now : 0;
+            t.put("force close in ");t.num((r.nextSignalMs+999)/1000);t.put(" s");
+        }
+        if(r.listed){t.put("; ");PutBlockers(t,r,3);}
+    }else if(windows) {
         stage="windows";
-        SpinLockAcquire(&lock);
-        const auto& op=operations[selected];
-        const bool forceAvailable=CanForceAppsLocked(op),forceRequested=op.forceRequested;
-        SpinLockRelease(&lock);
         if(forceAvailable)t.put("force close loses unsaved work; ");
         t.num(windows);t.put(windows==1?" window open":" windows open");
         if(r.listed){t.put("; waiting for ");PutBlockers(t,r,3);}
-        if(forceRequested)t.put("; waiting for force close");
-        else if(!forceAvailable)t.put("; resolve save dialogs, or Cancel");
+        if(!forceAvailable)t.put("; resolve save dialogs, or Cancel");
     }else if(r.count) {
         t.put("no window: ");PutBlockers(t,r,3);t.put("; ");
         r.nextSignalMs=windowless.MsUntilNext(now);stage=windowless.StageName();
@@ -372,7 +365,7 @@ void Worker(void*) {
             bool proceed=false;
             SpinLockAcquire(&lock);
             if (current==selected && operations[selected].prompt.Tick(ApicTickCount())) {
-                operations[selected].phase=Phase::Closing;
+                BeginClosing(operations[selected]);
                 operations[selected].automatic=true;
                 proceed=true;
             }
@@ -391,14 +384,15 @@ void Worker(void*) {
                 SchedulerSetUserBirthClosed(false);WmSetLaunchInhibited(false);DebugJobsSetLaunchInhibited(false);
                 SetPhase(selected,Phase::Cancelled);continue;
             }
-            ForceApprovedApps(selected);
+            ForceCloseApps(selected,ApicTickCount());
             uint32_t apps=0;Census(&apps);
             if(!op.cancel){UpdateClosing(selected,captured,windows,apps,ApicTickCount());Census(&apps);}
-            if(!op.cancel&&captured&&!windows&&!apps&&!WmLauncherDispatching()&&!DebugJobsActive()) {
+            const bool windowsDrained=op.forceDispatched || (captured&&!windows);
+            if(!op.cancel&&windowsDrained&&!apps&&!WmLauncherDispatching()&&!DebugJobsActive()) {
                 SchedulerSetUserBirthClosed(true);
                 bool closed=false;uint32_t births=0;SchedulerUserBirthStatus(&closed,&births);
                 Census(&apps);
-                if(apps)SchedulerSetUserBirthClosed(false);
+                if(apps&&!op.forceDispatched)SchedulerSetUserBirthClosed(false);
                 if(closed&&!births&&!apps) {
                     // Cancellation and irreversible service stop share this lock.
                     SpinLockAcquire(&lock);
@@ -591,14 +585,14 @@ void HandleShutdownCommand(const char* id,const char* verb,char state[24],int* e
             op.reason=restart ? reason : RestartReason::None;
             op.forceRestart=forceRestart;
             op.prompt.Begin(ApicTickCount(),restartTimeout,desktop,forceRestart);
-            op.phase=op.prompt.decision==RestartDecision::Prompting ? Phase::Prompting : Phase::Closing;
+            if(op.prompt.decision==RestartDecision::Prompting)op.phase=Phase::Prompting;
+            else BeginClosing(op);
             if (fromBridge && (bootUpdate || softwareUpdate) && restartPending!=RestartReason::BootUpdate)
                 restartPending=reason;
             op.automatic=automatic;op.acLoss=acLoss;
             // Admission closes under the launch/job locks before the worker can
             // observe this operation. Already dispatched work is awaited.
             current=found;closeCaptured=false;guiRemaining=0;windowOwnerCount=0;admissionReady=false;admitted=op.phase==Phase::Closing;
-            forceCandidateCount=approvedAppCount=0;
             windowless.Reset();memset(&blockerReport,0,sizeof(blockerReport));
         }
     }else if(!start&&!forceApps&&strcmp(verb,"power_status")&&strcmp(verb,"cancel")&&strcmp(verb,"commit")&&
@@ -608,11 +602,7 @@ void HandleShutdownCommand(const char* id,const char* verb,char state[24],int* e
         auto& op=operations[found];
         if(forceApps && !op.forceRequested) {
             if(current!=found || !CanForceAppsLocked(op)){result="not_ready";*error=-16;}
-            else {
-                approvedAppCount=forceCandidateCount;
-                memcpy(approvedApps,forceCandidates,approvedAppCount*sizeof(approvedApps[0]));
-                op.forceRequested=true;
-            }
+            else op.forceRequested=true;
         }
         if(!strcmp(verb,"cancel")) {
             if(op.phase==Phase::Prompting) {
@@ -629,10 +619,17 @@ void HandleShutdownCommand(const char* id,const char* verb,char state[24],int* e
         }
         const bool forceReset=!strcmp(verb,"force_restart");
         if(forceReset || !strcmp(verb,"force_power_off")) {
-            if(current==found&&op.phase==Phase::Failed&&irreversible&&(forceReset?(powerRestart || PlatformPowerGetPlan().CanForceEfiRestart()):powerOff)) {
+            if(forceReset&&current==found&&op.phase==Phase::Closing&&op.restart&&!op.cancel&&powerRestart) {
+                // While still closing, escalate the app drain. The request
+                // continues through the checked restart, including final sync.
+                op.forceRequested=true;op.forceClosingRestart=true;op.automatic=true;
+            } else if(current==found&&op.phase==Phase::Failed&&irreversible&&(forceReset?(powerRestart || PlatformPowerGetPlan().CanForceEfiRestart()):powerOff)) {
                 op.phase=Phase::Committing;op.forced=true;op.forcedReset=forceReset;op.error=0;
             }
-            else {result="not_ready";*error=-16;}
+            else if(!forceReset || !op.forceClosingRestart || op.cancel ||
+                    op.phase==Phase::Cancelled || op.phase==Phase::Failed) {
+                result="not_ready";*error=-16;
+            }
         }
         if(!strcmp(verb,"commit")) {if(op.phase==Phase::Ready||op.phase==Phase::Committing) {
                 if(op.restart?powerRestart:powerOff)op.commit=true;
@@ -710,7 +707,7 @@ void ShutdownRestartPromptChoose(uint32_t token,bool restart) {
         if (op.phase==Phase::Prompting &&
             op.prompt.Choose(restart?RestartDecision::Accepted:RestartDecision::Rejected)) {
             if (restart) {
-                op.phase=Phase::Closing;
+                BeginClosing(op);
                 op.automatic=true;
                 proceed=true;
             } else {
@@ -768,8 +765,10 @@ bool ShutdownCanForceApps(const char* id) {
 }
 bool ShutdownCanForceRestart(const char* id) {
     SpinLockAcquire(&lock);
-    const bool result=current>=0 && irreversible && (powerRestart || PlatformPowerGetPlan().CanForceEfiRestart()) &&
-        operations[current].phase==Phase::Failed && !strcmp(operations[current].id,id);
+    const auto* op=current>=0 ? &operations[current] : nullptr;
+    const bool result=op && !strcmp(op->id,id) &&
+        ((op->phase==Phase::Closing && op->restart && !op->cancel && powerRestart) ||
+         (op->phase==Phase::Failed && irreversible && (powerRestart || PlatformPowerGetPlan().CanForceEfiRestart())));
     SpinLockRelease(&lock);
     return result;
 }
@@ -860,7 +859,7 @@ void ShutdownCompositorPoll() {
         if(closeCount==WM_MAX_WINDOWS||closeClientCount==MAX_PROCESSES)continue; // fail closed on finite tracking capacity
         closeTargets[closeCount++]={w.id,w.incarnation,false};
         bool added=false;for(uint32_t j=seenBefore;j<closeClientCount;++j)if(SameClient(closeClients[j],identity))added=true;
-        if(!added){identity.seenAt=ApicTickCount();closeClients[closeClientCount++]=identity;}
+        if(!added)closeClients[closeClientCount++]=identity;
     }
     for(uint32_t i=0;i<closeCount;++i)if(!closeTargets[i].sent) {
         WmDebugWindow result{};uint32_t method=0;auto& target=closeTargets[i];
@@ -868,28 +867,12 @@ void ShutdownCompositorPoll() {
         if(error!=-11)target.sent=true;
     }
     uint32_t remaining=0,owners[WM_MAX_WINDOWS*2];uint32_t ownerCount=0;
-    ClientIdentity candidates[WM_MAX_WINDOWS];uint32_t candidateCount=0;
-    const uint64_t now=ApicTickCount();
     for(uint32_t i=0;i<count;++i)if(!windows[i].providerKernel&&windows[i].focusable) {
         ++remaining;
-        const auto identity=WindowClient(windows[i]);
-        if(identity.pid && identity.pid<MAX_PROCESSES && identity.incarnation) {
-            bool mature=false;
-            for(uint32_t j=0;j<closeClientCount;++j)
-                if(SameClient(closeClients[j],identity) && now-closeClients[j].seenAt>=ForceAppsGraceMs)
-                    mature=true;
-            bool duplicate=false;
-            for(uint32_t j=0;j<candidateCount;++j)if(SameClient(candidates[j],identity))duplicate=true;
-            if(mature && !duplicate)if(auto* process=ReferenceForceApp(identity)) {
-                candidates[candidateCount++]=identity;
-                ProcessUnref(process);
-            }
-        }
         const uint32_t ids[2]={windows[i].clientPid,windows[i].providerPid};
         for(const uint32_t pid:ids){if(!pid)continue;bool seen=false;for(uint32_t j=0;j<ownerCount;++j)if(owners[j]==pid)seen=true;if(!seen&&ownerCount<WM_MAX_WINDOWS*2)owners[ownerCount++]=pid;}
     }
     SpinLockAcquire(&lock);closePolling=false;if(current==selected&&operations[selected].phase==Phase::Closing){closeCaptured=true;guiRemaining=remaining;
-        memcpy(windowOwners,owners,ownerCount*sizeof(owners[0]));windowOwnerCount=ownerCount;
-        memcpy(forceCandidates,candidates,candidateCount*sizeof(candidates[0]));forceCandidateCount=candidateCount;}SpinLockRelease(&lock);
+        memcpy(windowOwners,owners,ownerCount*sizeof(owners[0]));windowOwnerCount=ownerCount;}SpinLockRelease(&lock);
 }
 }

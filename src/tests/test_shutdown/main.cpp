@@ -248,30 +248,39 @@ void TestWindowlessEscalation() {
 void TestConfirmedForceApps() {
     const char* request="abababababababababababababababab";
     current=-1;irreversible=false;visible=true;tick=2000000;signalCount=signals=0;
-    censusCount=2;App(0,40,"editor");App(1,50,"daemon");
+    censusCount=2;App(0,40,"editor");App(1,50,"bwrap");
     window={};window.id=9;window.incarnation=90;window.focusable=true;
-    window.clientPid=40;window.clientIncarnation=1040;
+    // The compositor cannot resolve this window to a process.
     command(request,"restart","closing");ShutdownCompositorPoll();
-    command(request,"force_apps","not_ready",-16);step();
-    assert(!ShutdownCanForceApps(request) && !signals);
-    tick+=ForceAppsGraceMs;
-    ShutdownCompositorPoll();step();
-    assert(ShutdownCanForceApps(request) && !signals);
-    command(request,"force_apps","closing");
-    step();assert(signalCount==1 && signalLog[0]==9 && signalPids[0]==40);
+    assert(ShutdownCanForceApps(request) && ShutdownCanForceRestart(request));
     command(request,"force_apps","closing");step();
-    assert(signalCount==1 && !ShutdownCanForceApps(request));
-    assert(!gate && operations[current].phase==Phase::Closing);
+    assert(!ShutdownCanForceApps(request) && !signals && !gate);
+    Show(request,"force_apps","force close in 10 s");
+    tick+=ForceAppsGraceMs;
+    step();assert(signalCount==2 && signalLog[0]==9 && signalLog[1]==9);
+    assert(signalPids[0]==40 && signalPids[1]==50 && gate);
+    // No second signal before the retry deadline.
+    command(request,"force_apps","closing");step();assert(signalCount==2);
+    tick+=ForceAppsRetryMs;step();assert(signalCount==4);
     command(request,"cancel","closing");step();
+    assert(!gate);
 
     const char* later="cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd";
-    command(later,"restart","closing");ShutdownCompositorPoll();
-    tick+=ForceAppsGraceMs;ShutdownCompositorPoll();
-    command(later,"force_apps","closing");
-    ++appTasks[0].incarnation; // same pid was reused before execution
-    step();assert(signalCount==1);
-    command(later,"cancel","closing");step();
-    censusCount=0;current=-1;irreversible=false;visible=false;
+    signalCount=0;
+    command(later,"restart","closing");
+    command(later,"force_restart","closing");step();
+    assert(!signalCount);
+    ++appTasks[0].incarnation; // stale census entry must not signal a reused pid
+    tick+=ForceAppsGraceMs;step();
+    assert(signalCount==1 && signalPids[0]==50);
+    // Even without another compositor close snapshot, the app gates close and
+    // the checked sync completes once the apps have exited.
+    censusCount=0;
+    for(unsigned i=0;i<10&&operations[current].phase!=Phase::Ready;++i)step();
+    command(later,"power_status","ready");
+    command(later,"force_restart","ready");
+    assert(operations[current].automatic && !operations[current].forced);
+    current=-1;irreversible=false;visible=false;gate=false;
 }
 }
 static void TestRestartPromptPolicy() {
