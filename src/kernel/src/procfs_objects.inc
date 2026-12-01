@@ -572,6 +572,8 @@ static int ProcObjectFollow(const VfsPath& source,VfsPath* out)
     if(value->kind!=ProcObjectKind::PidFile ||
        (value->index!=PROC_PID_CWD && value->index!=PROC_PID_ROOT))return 0;
     FsSnapshot fs{};int error=ProcAcquireFsTarget(value->pid,value->incarnation,value->tgid,value->group,&fs);
+    if(error==-13 && value->index==PROC_PID_ROOT)
+        error=ProcAcquirePeerRoot(value->pid,value->incarnation,&fs);
     if(!error) {
         VfsPath& selected=value->index==PROC_PID_ROOT?fs.root:fs.cwd;
         *out=selected;selected={};

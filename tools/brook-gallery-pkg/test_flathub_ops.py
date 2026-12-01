@@ -1,11 +1,32 @@
+from pathlib import Path
+from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import Mock, patch
 
-from flathub_ops import (Flatpak, GLib, OperationError, app_ref,
+from flathub_ops import (Flatpak, GLib, OperationError, app_ref, exported_icon,
                          metadata_permissions, review_plan)
 
 
 class ResolvedReview(unittest.TestCase):
+    def test_installed_icon_prefers_the_smallest_suitable_export(self):
+        app = Mock()
+        app.get_name.return_value = "org.gnome.Calculator"
+        with TemporaryDirectory() as deploy:
+            app.get_deploy_dir.return_value = deploy
+            theme = Path(deploy) / "export/share/icons/hicolor"
+            for name in ("32x32", "24x24@2x", "128x128"):
+                path = theme / name / "apps" / "org.gnome.Calculator.png"
+                path.parent.mkdir(parents=True)
+                path.touch()
+            self.assertEqual(exported_icon(app), str(theme / "24x24@2x/apps/org.gnome.Calculator.png"))
+            for path in theme.glob("*/apps/*.png"):
+                path.unlink()
+            self.assertEqual(exported_icon(app), "")
+            cached = Path(deploy) / "files/share/app-info/icons/flatpak/24x24@2/org.gnome.Calculator.png"
+            cached.parent.mkdir(parents=True)
+            cached.touch()
+            self.assertEqual(exported_icon(app), str(cached))
+
     def test_ref_scope(self):
         self.assertTrue(app_ref("org.gnome.Calculator").endswith("/stable"))
         for app_id in ("--help", "app/org.gnome.Calculator", "org.gnome.", "org.gnome.Calculator/gtk"):

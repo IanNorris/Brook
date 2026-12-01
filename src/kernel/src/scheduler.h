@@ -242,6 +242,8 @@ struct ProcessSnapshot {
     uint64_t blockSites[ProcWaitSiteDepth];
     // Filled for a retained PID namespace view. Internal identity stays above.
     uint32_t viewTid, viewTgid, viewParent, viewGroup, viewSession;
+    uint32_t namespaceTids[PidNamespaceIds::MaxDepth + 1];
+    unsigned namespaceTidCount;
 };
 
 // Retained proc mounts enumerate and look up only this PID view. Numeric
@@ -319,6 +321,8 @@ Process* SchedulerGetCpuProcess(uint32_t cpuIndex);
 // Running-interval total; remote siblings are committed at their own timer/
 // dispatch boundary. Includes kernel/IRQ work, excludes reported host steal.
 bool SchedulerCpuTime(Process* proc, bool group, uint64_t* result);
+struct FsContext;
+bool SchedulerCanChangeUserNamespace(const Process* task, const FsContext* context);
 void SchedulerCommitExecThreadIdentity(Process* proc);
 struct RuntimeStatus {
     RuntimeDiagnostics diagnostics{};

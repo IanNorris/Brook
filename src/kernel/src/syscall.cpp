@@ -371,6 +371,7 @@ void SyscallTableInit()
     g_syscallTable[170]                 = sys_sethostname;
     g_syscallTable[171]                 = sys_setdomainname;
     g_syscallTable[272]                 = sys_unshare;
+    g_syscallTable[308]                 = sys_setns;
     g_syscallTable[SYS_FCNTL]           = sys_fcntl;
     g_syscallTable[SYS_FSYNC]           = sys_fsync;
     g_syscallTable[SYS_FDATASYNC]       = sys_fsync;

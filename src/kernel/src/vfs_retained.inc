@@ -384,6 +384,12 @@ int VfsPathObjectPathFromCallback(const VfsPath& path,char* out,uint32_t capacit
 {
     return VfsGlobalDirectoryLocked(path,out,capacity,true);
 }
+bool VfsPathIsInitialRootFromCallback(const VfsPath& path)
+{
+    const auto* root = g_initialNamespace.root;
+    return root && path.attachment == root && path.object &&
+           path.object->identity == root->rootIdentity && path.object->ops == root->rootObjectOps;
+}
 int VfsPathDirectoryPathFromCallback(const VfsPath& path,char* out,uint32_t capacity)
 {
     return VfsGlobalDirectoryLocked(path,out,capacity);

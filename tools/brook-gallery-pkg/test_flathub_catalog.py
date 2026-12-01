@@ -9,7 +9,7 @@ from pathlib import Path
 from PIL import Image
 
 from flathub_catalog import (Catalogue, CatalogError, FlathubRedirect, allowed_url,
-                             app_details, preview_png)
+                             app_details, preview_png, screenshot_url)
 
 
 class Response(io.BytesIO):
@@ -94,6 +94,17 @@ class FlathubCatalogueTest(unittest.TestCase):
         self.assertIsNone(app_details(app_id, appstream, {})["permissions"])
         with self.assertRaises(CatalogError):
             app_details("org.example.Other", appstream, summary)
+
+    def test_screenshot_uses_a_bounded_rendition(self):
+        host = "https://dl.flathub.org/media/"
+        sizes = [
+            {"width": "1994", "height": "1434", "src": host + "original.png"},
+            {"width": "752", "height": "540", "src": host + "preview.png"},
+            {"width": "224", "height": "161", "src": host + "small.png"},
+        ]
+        self.assertEqual(screenshot_url(sizes), host + "preview.png")
+        self.assertEqual(screenshot_url(sizes[2:]), host + "small.png")
+        self.assertFalse(screenshot_url([{"src": "https://example.invalid/screenshot.png"}]))
 
     def test_preview_has_bounded_dimensions_and_rejects_other_formats(self):
         def encode(size, format):

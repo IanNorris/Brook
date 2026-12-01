@@ -263,6 +263,19 @@ int ProcessPidUnshare(Process* process)
     return 0;
 }
 
+int ProcessPidSetNamespaceForChildren(Process* task, const PidNamespace* target)
+{
+    const auto* active = ProcessPidView(task);
+    if (!PidNamespaceContains(active, target)) return -22;
+    const auto flags = IrqSpinLockAcquire(&pidViewLock);
+    const auto* previous = task->pidNamespaceForChildren;
+    PidNamespaceRetain(target);
+    task->pidNamespaceForChildren = target;
+    IrqSpinLockRelease(&pidViewLock, flags);
+    PidNamespaceRelease(previous);
+    return 0;
+}
+
 bool ProcessPidIsNamespaceInit(const Process* process)
 {
     const auto* active = ProcessPidView(process);

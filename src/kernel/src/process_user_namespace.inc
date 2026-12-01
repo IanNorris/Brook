@@ -56,6 +56,26 @@ int ProcessUserNamespaceCreate(Process* child) {
     child->userNamespace=ns;child->capabilities={UserCapabilities,UserCapabilities,0,UserCapabilities};
     SpinLockRelease(&g_credentialsLock);UserNamespaceRelease(parent);return 0;
 }
+int ProcessUserNamespaceJoin(Process* task,UserNamespace* target)
+{
+    if(!task || !target)return -22; // do not join the initial user namespace
+    ProcessOperationGuard operation(ProcessCurrent());
+    SpinLockAcquire(&g_credentialsLock);
+    auto* previous=task->userNamespace;
+    int result=0;
+    if(previous==target)result=-22;
+    else if(!UserNamespaceCapable(UserAuthorityLocked(task),target,CapSysAdmin) ||
+            UserIdFromCanonical(target,false,task->euid)==UserIdInvalid ||
+            UserIdFromCanonical(target,true,task->egid)==UserIdInvalid)result=-1;
+    if(!result) {
+        UserNamespaceRetain(target);
+        task->userNamespace=target;
+        task->capabilities={UserCapabilities,UserCapabilities,0,UserCapabilities};
+    }
+    SpinLockRelease(&g_credentialsLock);
+    if(!result)UserNamespaceRelease(previous);
+    return result;
+}
 int ProcessReadCapabilities(Process* process,UserCapabilityState* out) {
     ProcessOperationGuard operation(ProcessCurrent());SpinLockAcquire(&g_credentialsLock);
     if(!process->userNamespace) {SpinLockRelease(&g_credentialsLock);return -38;}
@@ -197,6 +217,20 @@ bool ProcessCanPtraceRead(Process* viewer,Process* target) {
     const bool result=sameOwner ||
         UserNamespaceCapable(UserAuthorityLocked(viewer),target->userNamespace,19); // CAP_SYS_PTRACE
     SpinLockRelease(&g_credentialsLock);return result;
+}
+bool ProcessCanInspectPeerRoot(Process* viewer,Process* target) {
+    if(!viewer || !target)return false;
+    ProcessOperationGuard operation(ProcessCurrent());
+    SpinLockAcquire(&g_credentialsLock);
+    const uint32_t uid = viewer->euid, gid = viewer->egid;
+    const bool sameOwner = !viewer->userNamespace && uid == viewer->uid && gid == viewer->gid &&
+        uid == target->uid && uid == target->euid && uid == target->suid &&
+        gid == target->gid && gid == target->egid && gid == target->sgid;
+    const bool capable = target->userNamespace
+        ? UserNamespaceCapable(UserAuthorityLocked(viewer), target->userNamespace, 19) // CAP_SYS_PTRACE
+        : !(target->capabilities.permitted & ~viewer->capabilities.effective);
+    SpinLockRelease(&g_credentialsLock);
+    return sameOwner && capable;
 }
 bool ProcessCanSignal(Process* sender,Process* target) {
     if(!sender || !target)return false;

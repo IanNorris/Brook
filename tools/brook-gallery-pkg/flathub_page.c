@@ -2,14 +2,17 @@
 #include "flathub_actions.h"
 #include <json-glib/json-glib.h>
 
-enum { APP_ID, APP_NAME, APP_SUMMARY, APP_COLUMNS };
+enum { ROW_ICON_SIZE = 40 };
+typedef enum { SCREENSHOT, DETAIL_ICON, ROW_ICON, LOCAL_ROW_ICON } MediaKind;
 typedef enum { LIST_APPS, LIST_CATEGORIES, APP_DETAILS } View;
 
 typedef struct {
-    GtkWidget *box, *search, *category, *status, *details, *icon, *screenshots;
-    GtkListStore *apps;
+    GtkWidget *box, *search, *category, *status, *heading;
+    GtkWidget *title, *summary, *details, *icon, *screenshots;
+    GtkWidget *apps;
+    GtkAdjustment *app_scroll;
     FlathubActions *actions;
-    GCancellable *media;
+    GCancellable *media, *row_media;
     guint64 selection;
     guint debounce;
     gboolean destroyed;
@@ -24,14 +27,14 @@ typedef struct {
 
 typedef struct {
     guint64 selection;
-    GtkWidget *image;
+    GtkWidget *widget;
     char *url;
-    gboolean icon;
+    MediaKind kind;
 } Media;
 
 static void media_free(Media *media)
 {
-    g_object_unref(media->image);
+    g_object_unref(media->widget);
     g_free(media->url);
     g_free(media);
 }
@@ -46,8 +49,11 @@ static void cancel_media(Page *page)
 static void reset_details(Page *page, const char *text)
 {
     cancel_media(page);
+    gtk_widget_hide(page->heading);
     gtk_widget_hide(page->icon);
     gtk_image_clear(GTK_IMAGE(page->icon));
+    gtk_label_set_text(GTK_LABEL(page->title), "");
+    gtk_label_set_text(GTK_LABEL(page->summary), "");
     g_autoptr(GList) children = gtk_container_get_children(GTK_CONTAINER(page->screenshots));
     for (GList *child = children; child; child = child->next)
         gtk_widget_destroy(GTK_WIDGET(child->data));
@@ -65,7 +71,7 @@ static void page_free(Page *page)
 {
     if (page->debounce) g_source_remove(page->debounce);
     cancel_media(page);
-    g_object_unref(page->apps);
+    g_clear_object(&page->row_media);
     g_free(page);
 }
 
@@ -76,12 +82,54 @@ static const char *member_text(JsonObject *object, const char *name)
         ? json_node_get_string(node) : "";
 }
 
+static void clear_apps(Page *page)
+{
+    g_cancellable_cancel(page->row_media);
+    g_clear_object(&page->row_media);
+    page->row_media = g_cancellable_new();
+    g_autoptr(GList) rows = gtk_container_get_children(GTK_CONTAINER(page->apps));
+    for (GList *row = rows; row; row = row->next)
+        gtk_widget_destroy(GTK_WIDGET(row->data));
+}
+
 static void append_app(Page *page, JsonObject *app)
 {
-    GtkTreeIter item;
-    gtk_list_store_append(page->apps, &item);
-    gtk_list_store_set(page->apps, &item, APP_ID, member_text(app, "id"),
-                       APP_NAME, member_text(app, "name"), APP_SUMMARY, member_text(app, "summary"), -1);
+    GtkWidget *row = gtk_list_box_row_new();
+    g_object_set_data_full(G_OBJECT(row), "app-id", g_strdup(member_text(app, "id")), g_free);
+    GtkWidget *content = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 10);
+    gtk_style_context_add_class(gtk_widget_get_style_context(content), "gallery-app-row");
+    gtk_container_add(GTK_CONTAINER(row), content);
+
+    GtkWidget *icon = gtk_image_new_from_icon_name("application-x-executable", GTK_ICON_SIZE_DND);
+    gtk_image_set_pixel_size(GTK_IMAGE(icon), ROW_ICON_SIZE);
+    gtk_widget_set_size_request(icon, ROW_ICON_SIZE, ROW_ICON_SIZE);
+    gtk_box_pack_start(GTK_BOX(content), icon, FALSE, FALSE, 0);
+    g_object_set_data(G_OBJECT(row), "app-icon", icon);
+    const char *path = member_text(app, "local_icon");
+    const char *url = member_text(app, "icon");
+    if (*path || *url) {
+        g_object_set_data_full(G_OBJECT(row), "app-icon-source", g_strdup(*path ? path : url), g_free);
+        g_object_set_data(G_OBJECT(row), "app-icon-local", GINT_TO_POINTER(*path != 0));
+    }
+
+    GtkWidget *labels = gtk_box_new(GTK_ORIENTATION_VERTICAL, 2);
+    gtk_widget_set_valign(labels, GTK_ALIGN_CENTER);
+    gtk_box_pack_start(GTK_BOX(content), labels, TRUE, TRUE, 0);
+    GtkWidget *name = gtk_label_new(member_text(app, "name"));
+    GtkWidget *summary = gtk_label_new(member_text(app, "summary"));
+    gtk_style_context_add_class(gtk_widget_get_style_context(name), "gallery-app-name");
+    gtk_style_context_add_class(gtk_widget_get_style_context(summary), "gallery-app-summary");
+    GtkWidget *text[] = {name, summary};
+    for (guint i = 0; i < G_N_ELEMENTS(text); ++i) {
+        gtk_label_set_xalign(GTK_LABEL(text[i]), 0);
+        gtk_label_set_single_line_mode(GTK_LABEL(text[i]), TRUE);
+        gtk_label_set_ellipsize(GTK_LABEL(text[i]), PANGO_ELLIPSIZE_END);
+        gtk_box_pack_start(GTK_BOX(labels), text[i], FALSE, FALSE, 0);
+    }
+    const char *blurb = member_text(app, "summary");
+    if (*blurb) gtk_widget_set_tooltip_text(row, blurb);
+    gtk_container_add(GTK_CONTAINER(page->apps), row);
+    gtk_widget_show_all(row);
 }
 
 static gboolean is_local_view(const char *view)
@@ -97,7 +145,7 @@ static void show_installed(JsonArray *apps, const char *error, guint64 selection
         gtk_label_set_text(GTK_LABEL(page->status), error);
         return;
     }
-    gtk_list_store_clear(page->apps);
+    clear_apps(page);
     const char *view = gtk_combo_box_get_active_id(GTK_COMBO_BOX(page->category));
     gtk_label_set_text(GTK_LABEL(page->details), json_array_get_length(apps)
         ? "Choose an app to view its details."
@@ -141,11 +189,17 @@ static void load_media(GTask *task, gpointer source, gpointer data, GCancellable
     Media *media = data;
     const char *helper = g_getenv("BROOK_FLATHUB_CATALOG");
     if (g_task_return_error_if_cancelled(task)) return;
+    if (media->kind == LOCAL_ROW_ICON) {
+        GdkPixbuf *image = gdk_pixbuf_new_from_file_at_scale(media->url, ROW_ICON_SIZE,
+                                                           ROW_ICON_SIZE, TRUE, NULL);
+        g_task_return_pointer(task, image, image ? g_object_unref : NULL);
+        return;
+    }
     if (!helper) {
         g_task_return_pointer(task, NULL, NULL);
         return;
     }
-    const char *argv[] = {helper, "--", media->icon ? "icon" : "media", media->url, NULL};
+    const char *argv[] = {helper, "--", media->kind == SCREENSHOT ? "media" : "icon", media->url, NULL};
     g_autoptr(GError) error = NULL;
     g_autoptr(GSubprocess) child = g_subprocess_newv(argv,
         G_SUBPROCESS_FLAGS_STDOUT_PIPE | G_SUBPROCESS_FLAGS_STDERR_SILENCE, &error);
@@ -167,6 +221,30 @@ static void load_media(GTask *task, gpointer source, gpointer data, GCancellable
         g_task_return_error(task, g_steal_pointer(&error));
 }
 
+static void open_preview(GtkButton *button, gpointer unused)
+{
+    (void)unused;
+    GdkPixbuf *image = g_object_get_data(G_OBJECT(button), "gallery-screenshot");
+    if (!image) return;
+    GtkWidget *parent = gtk_widget_get_toplevel(GTK_WIDGET(button));
+    GtkWidget *dialog = gtk_dialog_new_with_buttons("App screenshot", GTK_WINDOW(parent),
+        GTK_DIALOG_MODAL | GTK_DIALOG_DESTROY_WITH_PARENT, "_Close", GTK_RESPONSE_CLOSE, NULL);
+    GtkWidget *content = gtk_dialog_get_content_area(GTK_DIALOG(dialog));
+    gtk_container_set_border_width(GTK_CONTAINER(content), 12);
+    gtk_box_pack_start(GTK_BOX(content), gtk_image_new_from_pixbuf(image), TRUE, TRUE, 0);
+    gtk_widget_show_all(content);
+    g_signal_connect(dialog, "response", G_CALLBACK(gtk_widget_destroy), NULL);
+    gtk_widget_show(dialog);
+}
+
+static GdkPixbuf *thumbnail(GdkPixbuf *image, int max_width, int max_height)
+{
+    int width = gdk_pixbuf_get_width(image), height = gdk_pixbuf_get_height(image);
+    double scale = MIN(1.0, MIN((double)max_width / width, (double)max_height / height));
+    return gdk_pixbuf_scale_simple(image, MAX(1, (int)(width * scale)),
+                                   MAX(1, (int)(height * scale)), GDK_INTERP_BILINEAR);
+}
+
 static void media_loaded(GObject *source, GAsyncResult *result, gpointer unused)
 {
     (void)unused;
@@ -174,33 +252,76 @@ static void media_loaded(GObject *source, GAsyncResult *result, gpointer unused)
     GTask *task = G_TASK(result);
     Media *media = g_task_get_task_data(task);
     g_autoptr(GdkPixbuf) image = g_task_propagate_pointer(task, NULL);
-    if (!image || page->destroyed || page->selection != media->selection) return;
-    gtk_image_set_from_pixbuf(GTK_IMAGE(media->image), image);
-    if (media->icon)
-        gtk_widget_show(media->image);
-    else
-        gtk_widget_show_all(gtk_widget_get_parent(media->image));
+    if (!image || page->destroyed) return;
+    if (media->kind == ROW_ICON || media->kind == LOCAL_ROW_ICON) {
+        g_autoptr(GdkPixbuf) scaled = thumbnail(image, ROW_ICON_SIZE, ROW_ICON_SIZE);
+        if (scaled) gtk_image_set_from_pixbuf(GTK_IMAGE(media->widget), scaled);
+        return;
+    }
+    if (page->selection != media->selection) return;
+    if (media->kind == DETAIL_ICON) {
+        gtk_image_set_from_pixbuf(GTK_IMAGE(media->widget), image);
+        gtk_widget_show(media->widget);
+        return;
+    }
+    g_autoptr(GdkPixbuf) preview = thumbnail(image, 158, 96);
+    if (!preview) return;
+    g_object_set_data_full(G_OBJECT(media->widget), "gallery-screenshot",
+                           g_object_ref(image), g_object_unref);
+    gtk_container_add(GTK_CONTAINER(media->widget), gtk_image_new_from_pixbuf(preview));
+    gtk_widget_show_all(gtk_widget_get_parent(media->widget));
 }
 
-static void request_media(Page *page, GtkWidget *image, const char *url, gboolean icon)
+static void request_media(Page *page, GtkWidget *widget, const char *url, MediaKind kind)
 {
     Media *media = g_new0(Media, 1);
     media->selection = page->selection;
-    media->image = g_object_ref(image);
+    media->widget = g_object_ref(widget);
     media->url = g_strdup(url);
-    media->icon = icon;
-    GTask *task = g_task_new(G_OBJECT(page->box), page->media, media_loaded, NULL);
+    media->kind = kind;
+    GCancellable *cancel = kind == ROW_ICON || kind == LOCAL_ROW_ICON ? page->row_media : page->media;
+    GTask *task = g_task_new(G_OBJECT(page->box), cancel, media_loaded, NULL);
     g_task_set_task_data(task, media, (GDestroyNotify)media_free);
     g_task_run_in_thread(task, load_media);
     g_object_unref(task);
 }
 
+static void load_visible_icons(GtkAdjustment *scroll, Page *page)
+{
+    if (page->destroyed || !gtk_widget_get_mapped(page->apps)) return;
+    double offset = gtk_adjustment_get_value(scroll);
+    double end = offset + gtk_adjustment_get_page_size(scroll);
+    GtkListBox *list = GTK_LIST_BOX(page->apps);
+    GtkListBoxRow *row = gtk_list_box_get_row_at_y(list, (int)offset);
+    for (int i = row ? gtk_list_box_row_get_index(row) : 0;
+         (row = gtk_list_box_get_row_at_index(list, i)); ++i) {
+        GtkAllocation bounds;
+        gtk_widget_get_allocation(GTK_WIDGET(row), &bounds);
+        if (bounds.y >= end) break;
+        const char *source = g_object_get_data(G_OBJECT(row), "app-icon-source");
+        if (!source || g_object_get_data(G_OBJECT(row), "app-icon-requested")) continue;
+        g_object_set_data(G_OBJECT(row), "app-icon-requested", GINT_TO_POINTER(1));
+        gboolean local = g_object_get_data(G_OBJECT(row), "app-icon-local") != NULL;
+        request_media(page, g_object_get_data(G_OBJECT(row), "app-icon"), source,
+                      local ? LOCAL_ROW_ICON : ROW_ICON);
+    }
+}
+
+static void apps_allocated(GtkWidget *widget, GtkAllocation *bounds, Page *page)
+{
+    (void)widget;
+    (void)bounds;
+    load_visible_icons(page->app_scroll, page);
+}
+
 static void show_app(Page *page, JsonObject *app)
 {
-    GString *text = g_string_new(member_text(app, "name"));
+    gtk_label_set_text(GTK_LABEL(page->title), member_text(app, "name"));
+    gtk_label_set_text(GTK_LABEL(page->summary), member_text(app, "summary"));
+    gtk_widget_show(page->heading);
+    GString *text = g_string_new(member_text(app, "description"));
     if (json_object_has_member(app, "verified") && json_object_get_boolean_member(app, "verified"))
-        g_string_append(text, " · Verified on Flathub");
-    g_string_append_printf(text, "\n%s\n\n%s", member_text(app, "summary"), member_text(app, "description"));
+        g_string_append(text, "\n\nVerified on Flathub");
     const char *developer = member_text(app, "developer");
     const char *license = member_text(app, "license");
     if (*developer) g_string_append_printf(text, "\n\nDeveloper: %s", developer);
@@ -236,24 +357,23 @@ static void show_app(Page *page, JsonObject *app)
     g_string_free(text, TRUE);
     page->media = g_cancellable_new();
     const char *icon = member_text(app, "icon");
-    if (*icon) request_media(page, page->icon, icon, TRUE);
+    if (*icon) request_media(page, page->icon, icon, DETAIL_ICON);
     JsonNode *screenshots = json_object_get_member(app, "screenshots");
     if (!screenshots || !JSON_NODE_HOLDS_ARRAY(screenshots)) return;
     JsonArray *items = json_node_get_array(screenshots);
     for (guint i = 0; i < MIN(json_array_get_length(items), 3); ++i) {
         JsonObject *item = json_array_get_object_element(items, i);
         if (!item || !*member_text(item, "url")) continue;
-        GtkWidget *preview = gtk_box_new(GTK_ORIENTATION_VERTICAL, 4);
-        gtk_box_pack_start(GTK_BOX(page->screenshots), preview, FALSE, FALSE, 0);
-        GtkWidget *image = gtk_image_new();
-        gtk_box_pack_start(GTK_BOX(preview), image, FALSE, FALSE, 0);
+        GtkWidget *preview = gtk_button_new();
+        gtk_style_context_add_class(gtk_widget_get_style_context(preview), "gallery-preview");
+        gtk_widget_set_halign(preview, GTK_ALIGN_START);
         const char *caption = member_text(item, "caption");
-        if (*caption) {
-            GtkWidget *label = gtk_label_new(caption);
-            gtk_label_set_line_wrap(GTK_LABEL(label), TRUE);
-            gtk_box_pack_start(GTK_BOX(preview), label, FALSE, FALSE, 0);
-        }
-        request_media(page, image, member_text(item, "url"), FALSE);
+        const char *label = *caption ? caption : "Open screenshot";
+        gtk_widget_set_tooltip_text(preview, label);
+        atk_object_set_name(gtk_widget_get_accessible(preview), label);
+        g_signal_connect(preview, "clicked", G_CALLBACK(open_preview), NULL);
+        gtk_flow_box_insert(GTK_FLOW_BOX(page->screenshots), preview, -1);
+        request_media(page, preview, member_text(item, "url"), SCREENSHOT);
     }
 }
 
@@ -288,7 +408,7 @@ static void fetched(GObject *source, GAsyncResult *result, gpointer unused)
     } else if (JSON_NODE_HOLDS_ARRAY(data)) {
         JsonArray *rows = json_node_get_array(data);
         if (query->view == LIST_APPS) {
-            gtk_list_store_clear(page->apps);
+            clear_apps(page);
             gtk_label_set_text(GTK_LABEL(page->details), "Choose an app to view its details.");
         }
         for (guint i = 0; i < json_array_get_length(rows); ++i) {
@@ -335,7 +455,7 @@ static gboolean browse(gpointer data)
     const char *query = gtk_entry_get_text(GTK_ENTRY(page->search));
     const char *category = gtk_combo_box_get_active_id(GTK_COMBO_BOX(page->category));
     if (is_local_view(category)) {
-        gtk_list_store_clear(page->apps);
+        clear_apps(page);
         gtk_label_set_text(GTK_LABEL(page->details), "");
         gtk_label_set_text(GTK_LABEL(page->status), g_str_equal(category, "updates")
             ? "Checking for Flathub updates…" : "Reading installed apps…");
@@ -379,6 +499,7 @@ static void destroyed(GtkWidget *widget, Page *page)
 {
     (void)widget;
     page->destroyed = TRUE;
+    g_cancellable_cancel(page->row_media);
     cancel_media(page);
     if (page->debounce) {
         g_source_remove(page->debounce);
@@ -395,26 +516,21 @@ static void mapped(GtkWidget *widget, Page *page)
     flathub_actions_refresh(page->actions);
 }
 
-static void app_selected(GtkTreeSelection *selection, Page *page)
+static void app_selected(GtkListBox *list, GtkListBoxRow *row, Page *page)
 {
+    (void)list;
     if (page->destroyed) return;
-    GtkTreeModel *model;
-    GtkTreeIter item;
-    if (!gtk_tree_selection_get_selected(selection, &model, &item)) {
+    if (!row) {
         ++page->selection;
         flathub_actions_select(page->actions, NULL, FALSE);
         reset_details(page, "Choose an app to view its details.");
         return;
     }
-    char *id = NULL;
-    gtk_tree_model_get(model, &item, APP_ID, &id, -1);
-    if (id) {
-        const char *view = gtk_combo_box_get_active_id(GTK_COMBO_BOX(page->category));
-        reset_details(page, "Reading app details…");
-        flathub_actions_select(page->actions, id, g_strcmp0(view, "updates") == 0);
-        request(page, APP_DETAILS, "details", id);
-    }
-    g_free(id);
+    const char *id = g_object_get_data(G_OBJECT(row), "app-id");
+    const char *view = gtk_combo_box_get_active_id(GTK_COMBO_BOX(page->category));
+    reset_details(page, "Reading app details…");
+    flathub_actions_select(page->actions, id, g_strcmp0(view, "updates") == 0);
+    request(page, APP_DETAILS, "details", id);
 }
 
 GtkWidget *flathub_page_new(void)
@@ -437,32 +553,65 @@ GtkWidget *flathub_page_new(void)
     gtk_box_pack_start(GTK_BOX(bar), page->category, FALSE, FALSE, 0);
 
     GtkWidget *split = gtk_paned_new(GTK_ORIENTATION_HORIZONTAL);
-    gtk_paned_set_position(GTK_PANED(split), 460);
+    gtk_paned_set_position(GTK_PANED(split), 296);
     gtk_box_pack_start(GTK_BOX(page->box), split, TRUE, TRUE, 0);
-    page->apps = gtk_list_store_new(APP_COLUMNS, G_TYPE_STRING, G_TYPE_STRING, G_TYPE_STRING);
-    GtkWidget *list = gtk_tree_view_new_with_model(GTK_TREE_MODEL(page->apps));
-    gtk_tree_view_set_tooltip_column(GTK_TREE_VIEW(list), APP_SUMMARY);
-    gtk_tree_view_insert_column_with_attributes(GTK_TREE_VIEW(list), -1, "App",
-                                                gtk_cell_renderer_text_new(), "text", APP_NAME, NULL);
+    page->apps = gtk_list_box_new();
+    page->row_media = g_cancellable_new();
+    gtk_style_context_add_class(gtk_widget_get_style_context(page->apps), "gallery-app-list");
     GtkWidget *scroll = gtk_scrolled_window_new(NULL, NULL);
-    gtk_container_add(GTK_CONTAINER(scroll), list);
-    gtk_paned_pack1(GTK_PANED(split), scroll, TRUE, FALSE);
+    gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(scroll), GTK_POLICY_NEVER, GTK_POLICY_AUTOMATIC);
+    gtk_container_add(GTK_CONTAINER(scroll), page->apps);
+    page->app_scroll = gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(scroll));
+    g_signal_connect(page->app_scroll, "changed", G_CALLBACK(load_visible_icons), page);
+    g_signal_connect(page->app_scroll, "value-changed", G_CALLBACK(load_visible_icons), page);
+    g_signal_connect_after(page->apps, "size-allocate", G_CALLBACK(apps_allocated), page);
+    gtk_paned_pack1(GTK_PANED(split), scroll, FALSE, TRUE);
     GtkWidget *detail_box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 12);
-    gtk_container_set_border_width(GTK_CONTAINER(detail_box), 12);
+    gtk_container_set_border_width(GTK_CONTAINER(detail_box), 20);
+    page->heading = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 14);
+    gtk_box_pack_start(GTK_BOX(detail_box), page->heading, FALSE, FALSE, 0);
     page->icon = gtk_image_new();
-    gtk_widget_set_halign(page->icon, GTK_ALIGN_START);
+    gtk_widget_set_valign(page->icon, GTK_ALIGN_START);
     gtk_widget_set_no_show_all(page->icon, TRUE);
-    gtk_box_pack_start(GTK_BOX(detail_box), page->icon, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(page->heading), page->icon, FALSE, FALSE, 0);
+
+    GtkWidget *intro = gtk_box_new(GTK_ORIENTATION_VERTICAL, 4);
+    gtk_box_pack_start(GTK_BOX(page->heading), intro, TRUE, TRUE, 0);
+    page->title = gtk_label_new(NULL);
+    gtk_style_context_add_class(gtk_widget_get_style_context(page->title), "gallery-detail-title");
+    page->summary = gtk_label_new(NULL);
+    gtk_style_context_add_class(gtk_widget_get_style_context(page->summary), "gallery-detail-summary");
+    GtkWidget *intro_labels[] = {page->title, page->summary};
+    for (guint i = 0; i < G_N_ELEMENTS(intro_labels); ++i) {
+        GtkWidget *label = intro_labels[i];
+        gtk_label_set_line_wrap(GTK_LABEL(label), TRUE);
+        gtk_label_set_line_wrap_mode(GTK_LABEL(label), PANGO_WRAP_WORD_CHAR);
+        gtk_label_set_xalign(GTK_LABEL(label), 0);
+        gtk_box_pack_start(GTK_BOX(intro), label, FALSE, FALSE, 0);
+    }
+
+    page->screenshots = gtk_flow_box_new();
+    gtk_flow_box_set_selection_mode(GTK_FLOW_BOX(page->screenshots), GTK_SELECTION_NONE);
+    gtk_flow_box_set_column_spacing(GTK_FLOW_BOX(page->screenshots), 8);
+    gtk_flow_box_set_row_spacing(GTK_FLOW_BOX(page->screenshots), 8);
+    gtk_flow_box_set_max_children_per_line(GTK_FLOW_BOX(page->screenshots), 3);
+    gtk_flow_box_set_min_children_per_line(GTK_FLOW_BOX(page->screenshots), 1);
+    gtk_box_pack_start(GTK_BOX(detail_box), page->screenshots, FALSE, FALSE, 0);
+
     page->details = gtk_label_new("Choose an app to view its details.");
     gtk_label_set_line_wrap(GTK_LABEL(page->details), TRUE);
+    gtk_label_set_line_wrap_mode(GTK_LABEL(page->details), PANGO_WRAP_WORD_CHAR);
     gtk_label_set_xalign(GTK_LABEL(page->details), 0);
     gtk_label_set_yalign(GTK_LABEL(page->details), 0);
     gtk_box_pack_start(GTK_BOX(detail_box), page->details, FALSE, FALSE, 0);
-    page->screenshots = gtk_box_new(GTK_ORIENTATION_VERTICAL, 12);
-    gtk_box_pack_start(GTK_BOX(detail_box), page->screenshots, FALSE, FALSE, 0);
+    gtk_widget_show_all(page->heading);
+    gtk_widget_hide(page->heading);
+    gtk_widget_set_no_show_all(page->heading, TRUE);
     scroll = gtk_scrolled_window_new(NULL, NULL);
+    gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(scroll), GTK_POLICY_NEVER, GTK_POLICY_AUTOMATIC);
+    gtk_style_context_add_class(gtk_widget_get_style_context(scroll), "gallery-detail");
     gtk_container_add(GTK_CONTAINER(scroll), detail_box);
-    gtk_paned_pack2(GTK_PANED(split), scroll, TRUE, FALSE);
+    gtk_paned_pack2(GTK_PANED(split), scroll, TRUE, TRUE);
     page->status = gtk_label_new("");
     gtk_label_set_xalign(GTK_LABEL(page->status), 0);
     gtk_box_pack_start(GTK_BOX(page->box), page->status, FALSE, FALSE, 0);
@@ -472,6 +621,6 @@ GtkWidget *flathub_page_new(void)
     g_signal_connect(page->search, "search-changed", G_CALLBACK(browse_changed), page);
     g_signal_connect(page->category, "changed", G_CALLBACK(category_changed), page);
     g_signal_connect(page->box, "destroy", G_CALLBACK(destroyed), page);
-    g_signal_connect(gtk_tree_view_get_selection(GTK_TREE_VIEW(list)), "changed", G_CALLBACK(app_selected), page);
+    g_signal_connect(page->apps, "row-selected", G_CALLBACK(app_selected), page);
     return page->box;
 }
