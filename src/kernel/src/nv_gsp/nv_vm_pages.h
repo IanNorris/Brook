@@ -23,7 +23,7 @@ public:
     }
 
     bool Map(uint64_t va, uint64_t pa, uint64_t bytes, uint8_t limit,
-             Aperture aperture, uint8_t kind, VmPageWrites& writes) {
+             Aperture aperture, uint8_t kind, VmPageWrites& writes, bool cache_sysmem = false) {
         const uint64_t physical_limit = aperture == Aperture::Video ? (1ull << 37) : (1ull << 47);
         if (!Range(va, bytes) || ((pa | bytes) & (Small - 1)) ||
             pa >= physical_limit || bytes > physical_limit - pa) return Fail("binding bounds");
@@ -36,7 +36,7 @@ public:
                 Entry pd;
                 if (!Directory(addr, true, pd)) return false;
                 const uint8_t shift = Choose(pd, addr, phys, bytes - offset, limit);
-                if (!shift || !MapLeaf(pd, addr, phys, shift, aperture, kind, publish))
+                if (!shift || !MapLeaf(pd, addr, phys, shift, aperture, kind, publish, cache_sysmem))
                     return Fail("binding overlaps a live page or table allocation failed");
                 if (publish) {
                     if (shift == 21) ++writes.huge;
@@ -130,8 +130,8 @@ private:
         return 16;
     }
     bool MapLeaf(Entry pd, uint64_t va, uint64_t pa, uint8_t shift,
-                 Aperture aperture, uint8_t kind, bool publish) {
-        const uint64_t pte = gmmu::Pte(pa, aperture, kind, aperture == Aperture::SysCoh);
+                 Aperture aperture, uint8_t kind, bool publish, bool cache_sysmem) {
+        const uint64_t pte = gmmu::Pte(pa, aperture, kind, aperture == Aperture::SysCoh && !cache_sysmem);
         if (shift == 21) {
             if (publish) Write(pd, 0, pte);
             return true;

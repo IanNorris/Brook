@@ -815,14 +815,16 @@ static int64_t Exe(File& f, int32_t ch, std::vector<ExecPush> p, std::vector<Syn
     e.wait_count = uint32_t(waits.size()); e.wait_ptr = uint64_t(waits.data()); e.sig_count = uint32_t(sigs.size()); e.sig_ptr = uint64_t(sigs.data());
     return NvIo(f, NV_EXEC, &e, sizeof(e));
 }
-static void TestTopologyDrain(DeviceInfo dev) {
-    dev.vm_max_page_shift = 21;
-    dev.tu102_page_experiment = true;
-    static File f;
+static void TestTopologyDrain(DeviceInfo dev, bool gart_cached) {
+    dev.vm_max_page_shift = gart_cached ? 12 : 21;
+    dev.tu102_page_experiment = !gart_cached;
+    dev.gart_l2_cache = gart_cached;
+    static File variants[2];
+    File& f = variants[gart_cached];
     f.Init(&dev, &kFakeBe);
     NvVmInit init{kKernelVaBase, kVasLimit - kKernelVaBase};
     assert(NvIo(f, NV_VM_INIT, &init, sizeof(init)) == 0);
-    const uint32_t handle = NewBo(f, 3 * kPage, GEM_DOMAIN_VRAM);
+    const uint32_t handle = NewBo(f, 3 * kPage, gart_cached ? GEM_DOMAIN_GART : GEM_DOMAIN_VRAM);
     constexpr uint64_t start = 0x200000ull;
     assert(handle && Bind(f, {Map(handle, start, 3 * kPage)}) == 0);
     NvChannelAlloc ca{};
@@ -1500,7 +1502,12 @@ int main() {
     TestPrime(dev);
     TestInvalidateRetirement(dev);
     TestConcurrentVmIsolation(dev);
-    TestTopologyDrain(dev);
+    TestTopologyDrain(dev, false);
+    TestTopologyDrain(dev, true);
+    assert(ExecPushLimit(&dev) == 512);
+    dev.gart_l2_cache = true;
+    assert(ExecPushLimit(&dev) == 509);
+    dev.gart_l2_cache = false;
     TestGpuStats(dev);
     std::printf("test_nv_drm_core: OK\n");
     return 0;

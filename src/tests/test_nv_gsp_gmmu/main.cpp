@@ -12,6 +12,7 @@
 #include "nv_bar1_aperture.h"
 #include "nv_gsp/nv_vm_pages.h"
 #include "nv_gsp/nv_gsp_m2.h"
+#include "nv_gsp/nv_render_cache.h"
 #include "nv_vram_recycle.h"
 
 using namespace brook::nvgsp;
@@ -85,6 +86,46 @@ static void TestApertureEviction() {
     assert(!pool.Install(victim, &backing[0], 0));
     assert(pool.Get(victim).backing == previous.backing);
     assert(pool.Get(victim).vram == previous.vram);
+}
+
+static void TestCachedRenderMemory() {
+    Mem m;
+    GmmuBuilder<Mem> b{m, kGmmuV2};
+    assert(b.Init());
+    VmPages pages(b);
+    VmPageWrites writes;
+    constexpr uint64_t va = 0x100000, pa = 0x80000000;
+    assert(pages.Map(va, pa, 4096, 12, Aperture::SysCoh, 3, writes));
+    assert(pages.Map(va + 4096, pa, 4096, 12, Aperture::SysCoh, 3, writes, true));
+    const auto legacy = GmmuWalk(m, kGmmuV2, b.root, b.root_aper, va);
+    const auto cached = GmmuWalk(m, kGmmuV2, b.root, b.root_aper, va + 4096);
+    assert(legacy.ok && cached.ok && legacy.pa == pa && cached.pa == pa);
+    assert(legacy.pte == ((3ull << 56) | (pa >> 4) | 0xd));
+    assert(cached.pte == ((3ull << 56) | (pa >> 4) | 0x5));
+    assert(writes.small == 2);
+
+    uint32_t push[kCachedPushSlotBytes / 4]{};
+    auto* prologue = EmitHostMemOp(push, kSysmemL2Invalidate);
+    assert(prologue == push + 5);
+    auto* retire = EmitCachedRetire(prologue);
+    auto* end = EmitRenderFence(retire, 0x123456780ull, 123, true);
+    const uint32_t expected[] = {
+        0x2004000a, 0, 0, 0, 0x70000000, // clean sysmem invalidate
+        0x2001001e, 1,                    // wait for work before writeback
+        0x2004000a, 0, 0, 0, 0x80000000, // dirty writeback
+        0x2004000a, 0, 0, 0, 0x28000000, // system membar
+        0x20030017, 0x23456780, 1, 123, 0x2001001b, 0x02100001,
+    };
+    assert(end - push == int(sizeof(expected) / sizeof(*expected)));
+    assert(!memcmp(push, expected, sizeof(expected)));
+
+    CachedSubmitFence fence;
+    assert(fence.Retired(0));
+    fence.Submit(1);
+    assert(!fence.Retired(0));
+    assert(fence.Retired(1));
+    fence.Submit(0);
+    assert(!fence.Retired(UINT32_MAX) && fence.Retired(0));
 }
 
 static void TestRuntimeLeaves() {
@@ -347,6 +388,7 @@ int main() {
     TestPtShadow();
     TestNvkWholeBoBind();
     TestApertureEviction();
+    TestCachedRenderMemory();
     TestRuntimeLeaves();
     // ---- encodings against nouveau's formulas (gp100_vmm_pde / gp100_vmm_valid)
     assert(gmmu::Pde(0x1f76c3000ull, Aperture::Video) == ((1ull << 1) | (0x1f76c3000ull >> 4)));

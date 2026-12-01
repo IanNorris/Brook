@@ -106,6 +106,7 @@ struct DeviceInfo {
     char chip[16] = {}, name[64] = {};
     uint8_t vm_max_page_shift = 12;
     bool tu102_page_experiment = false;
+    bool gart_l2_cache = false;
     // Report NOUVEAU_GETPARAM_HAS_VMA_TILEMODE. NVK then allocates image memory with its PTE
     // kind and tile mode at GEM_NEW (kept in the BO and returned by GEM_INFO, as this driver
     // already does) and exposes VK_EXT_image_drm_format_modifier, which is what lets a
@@ -129,6 +130,12 @@ struct UserAccess {
 
 constexpr uint32_t kMaxChannels = 16, kMaxObjects = 8, kMaxSyncobjs = 256;
 constexpr uint32_t kMaxExecJobs = 16, kMaxInflight = 64, kMaxPushes = 512;
+constexpr uint32_t kRenderFifoEntries = 512;
+
+inline uint32_t ExecPushLimit(const DeviceInfo* dev) {
+    // A cached submit consumes two kernel entries and the ring leaves one empty.
+    return dev && dev->gart_l2_cache ? kRenderFifoEntries - 3 : kMaxPushes;
+}
 struct ExecPush { uint64_t va; uint32_t va_len, flags; };
 static_assert(sizeof(ExecPush) == 16);
 struct ExecJob {
@@ -489,7 +496,7 @@ inline int64_t Getparam(File& f, const UserAccess& u, uint64_t arg) {
         case GP_GRAPH_UNITS: g.value = (d.gpc_count & 0xff) | (uint64_t(d.tpc_count & 0xffff) << 8); break;
         case GP_PTIMER_TIME: g.value = u.now_ns(u.ctx); break;
         case GP_HAS_BO_USAGE: case GP_HAS_PAGEFLIP: g.value = 1; break;
-        case GP_EXEC_PUSH_MAX: g.value = 512; break;   // NOUVEAU_GEM_MAX_PUSH
+        case GP_EXEC_PUSH_MAX: g.value = ExecPushLimit(f.dev); break;   // NOUVEAU_GEM_MAX_PUSH
         case GP_VRAM_BAR_SIZE:
             g.value = d.bar1_pool_programs.Allows(u.executable) ? d.bar1_bytes : 0;
             break;
@@ -943,12 +950,12 @@ inline void JobBoRefs(File& f, const BindJob& j, bool take) {
             if (Bo* b = FindBo(f, j.ops[i].handle)) { if (take) ++b->refs; else BoPut(f, *b); }
 }
 inline bool NeedsTopologyDrain(const File& f, const BindOp* ops, uint32_t n) {
-    if (!f.dev || f.dev->vm_max_page_shift <= 12) return false;
+    if (!f.dev || (f.dev->vm_max_page_shift <= 12 && !f.dev->gart_l2_cache)) return false;
     for (uint32_t i = 0; i < n; ++i) if (ops[i].op == VM_BIND_OP_UNMAP) return true;
     return false;
 }
-// Demotion writes the 128-bit PD0 in two operations. Drain submitted work
-// before an experimental unmap so no adjacent read walks between writes.
+// Drain before replacing a split PDE or retiring CPU pages that could have
+// dirty GPU L2 lines. In cached mode the completion fence proves writeback.
 inline bool TopologyDrained(File& f) {
     for (auto& c : f.channels) {
         if (!c.used) continue;
@@ -1160,7 +1167,7 @@ inline int64_t ExecIoctl(File& f, const UserAccess& u, uint64_t arg) {
     Channel* c = FindChannel(f, e.channel);
     if (!c) return kENOENT;
     if (c->dead) return -19;   // -ENODEV as nouveau after a channel kill
-    if (e.push_count > kMaxPushes || e.wait_count > 16 || e.sig_count > 16) { f.why = "exec counts"; return kEINVAL; }
+    if (e.push_count > ExecPushLimit(f.dev) || e.wait_count > 16 || e.sig_count > 16) { f.why = "exec counts"; return kEINVAL; }
     SyncDesc waits[16], sigs[16];
     if (int64_t r = ReadSyncs(f, u, e.wait_ptr, e.wait_count, waits)) return r;
     if (int64_t r = ReadSyncs(f, u, e.sig_ptr, e.sig_count, sigs)) return r;
