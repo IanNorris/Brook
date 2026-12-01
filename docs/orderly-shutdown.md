@@ -111,12 +111,15 @@ admission, cancels queued app launches and awaits dispatches already started.
 It requests cooperative window closure on the compositor thread. Save dialogs
 remain interactive: each initial window and late new client group receives its
 normal close request, while later dialogs from a known group are preserved.
-Unknown window origins, lingering headless jobs and uncooperative applications
-block progress; timeouts never become an implicit kill. Use Cancel while the
-operation is closing applications. Cancellation reopens admission and leaves
-remaining documents/dialogs available; already-closed applications are not
-restarted. Same-client windows opened later can require manual closure because
-they cannot safely be distinguished from save dialogs with the current API.
+While applications are closing, **Force close** queues an explicit app drain.
+Once the ten-second close grace expires, the worker stops new user births and
+sends SIGKILL to remaining application groups, including windowless
+descendants. It can proceed when those groups and outstanding launches and
+jobs have drained, even if a window had no identifiable owner. A bridge
+`force_restart` during this phase also requests automatic restart after the
+checked sync. It skips final sync only when issued after an irreversible
+failure. Cancel before service teardown to reopen admission. Apps already
+closed stay closed.
 
 After applications finish, the worker closes user-birth admission, awaits
 unpublished births, and sends SIGTERM to explicitly tagged service groups. It
