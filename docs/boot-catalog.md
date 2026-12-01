@@ -46,6 +46,20 @@ no fixed small slot rotation. Keep space for the next complete set and use the
 free-space warning, which appears below 128 MiB, to decide when to remove
 unused, unpinned slots.
 
+## Desktop controls on the RTX boot stick
+
+Open **Boot generations** beside the Restart button in the launcher. The
+list shows the 20 latest unique kernel and initrd pairs. It distinguishes
+the running build, the selected next boot, verified builds and trials.
+Selecting an entry opens a short confirmation and uses the checked restart
+after saving the choice. An unverified build receives a one-use trial.
+
+The taskbar **Build** popup shows the current boot state. During a trial,
+**Accept this build** opens a confirmation that makes the running build
+eligible for verified fallback. Press Enter locally to confirm either
+action, or Esc to cancel. An older prompt is refused if the catalog has
+changed. Install the matching wire-22 Clearwater shell with this kernel.
+
 ## Migration and new sets
 
 Start on the existing confirmed, known-good boot with the catalog-aware loader

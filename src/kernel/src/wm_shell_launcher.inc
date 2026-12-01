@@ -397,7 +397,8 @@ static ChromeLauncherChrome LauncherChrome(int32_t mouseX, int32_t mouseY)
     return {g_launcherModelIcon, g_launcherModel.AppCount(), "brook", build, status,
             g_launcherPower.prompt(), g_launcherPower.pending() == LauncherPowerAction::Restart,
             g_launcherPower.confirmFocused(), shutdownActive, mouseX, mouseY, ShutdownCanForceApps(),
-            failure.failed, failure.failed && failure.retry, failure.failed && failure.forcePowerOff, failure.failed && failure.forceRestart};
+            failure.failed, failure.failed && failure.retry, failure.failed && failure.forcePowerOff,
+            failure.failed && failure.forceRestart, BootStickCatalogDesktopAvailable()};
 }
 
 // The frame for the current model, with the model's viewport in step.
@@ -571,6 +572,10 @@ bool WmLauncherPress(int32_t mx, int32_t my, uint32_t screenW, uint32_t screenH,
         return true;
     }
     if (target.kind == LauncherTargetKind::None) return false;
+    if (target.kind == LauncherTargetKind::BootGenerations) {
+        if (!secondary) WmOpenBootGenerations();
+        return true;
+    }
     LauncherPowerTarget power = LauncherPowerTarget::None;
     switch (target.kind) {
     case LauncherTargetKind::Restart: power = LauncherPowerTarget::Restart; break;

@@ -418,7 +418,7 @@ struct Builder {
             const auto& h = f.targets[i];
             if (((h.target.kind >= TK::Settings && h.target.kind <= TK::CancelShutdown) || h.target.kind == TK::Organise || h.target.kind == TK::ForceApps ||
                  h.target.kind == TK::RetryShutdown || h.target.kind == TK::ForcePowerOff || h.target.kind == TK::ForceRestart ||
-                 h.target.kind == TK::ResetOrganisation) && h.rect.x < right) right = h.rect.x;
+                 h.target.kind == TK::ResetOrganisation || h.target.kind == TK::BootGenerations) && h.rect.x < right) right = h.rect.x;
         }
         const char* status = c.prompt && !c.shutdownActive ?
             (c.promptRestart ? "Restart? Open apps will be asked to close" : "Shut down? Open apps will be asked to close") :
@@ -453,6 +453,10 @@ struct Builder {
                 break;
             case TK::Settings: IconButton(h.rect, ChromeGlyph::Sliders); break;
             case TK::Restart: IconButton(h.rect, ChromeGlyph::Restart); break;
+            case TK::BootGenerations:
+                if (h.target.index) IconButton(h.rect, ChromeGlyph::Doc);
+                else TextButton(h.rect, "Boot generations", false, false);
+                break;
             case TK::Shutdown: IconButton(h.rect, ChromeGlyph::Power); break;
             case TK::Confirm: TextButton(h.rect, c.promptRestart ? "Restart now" : "Shut down now", true, c.confirmFocused); break;
             case TK::Dismiss: TextButton(h.rect, "Cancel", false, !c.confirmFocused); break;
@@ -921,6 +925,15 @@ void ChromeLauncherFrameFor(const LauncherModel& m, const ChromeLauncherChrome& 
         for (TK kind : kinds) {
             right -= button;
             add({right, by, button, button}, kind, 0);
+        }
+        if (c.bootGenerations && !m.Organising()) {
+            const int needed = s.TextWidth("Boot generations", CF::Label) + LPx(s, 36);
+            if (right - needed > f.footer.x + LPx(s, 95))
+                textButton(TK::BootGenerations, "Boot generations");
+            else {
+                right -= button;
+                add({right, by, button, button}, TK::BootGenerations, 1);
+            }
         }
         textButton(TK::Organise, m.Organising() ? "Done" : "Organise");
         if (m.Organising() && right > p.x + LPx(s, 165)) textButton(TK::ResetOrganisation, "Reset");

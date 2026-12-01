@@ -620,9 +620,13 @@ static int WithBootCatalog(Visit visit) {
     return result;
 }
 
+bool BootStickCatalogDesktopAvailable() {
+    return g_enabled && g_catalog.id && g_catalog.platform == BROOK_BOOT_CATALOG_RTX;
+}
+
 int BootStickReadCatalogDesktop(BootCatalogDesktopSnapshot& snapshot) {
     snapshot = {};
-    if (!g_enabled || !g_catalog.id || g_catalog.platform != BROOK_BOOT_CATALOG_RTX) return -19;
+    if (!BootStickCatalogDesktopAvailable()) return -19;
     KMutexLock(&g_lock);
     int result = ArmLocked(BROOK_BOOT_STICK_RO);
     if (!result) {
@@ -682,7 +686,9 @@ static int WithPrivateFeatureEsp(Operation operation, bool finalSync = false) {
 int BootStickChangeCatalogDesktop(const BootCatalogDesktopRequest& request, bool& restart) {
     restart = false;
     if (g_catalog.platform != BROOK_BOOT_CATALOG_RTX || g_stick.set != 4 ||
-        g_catalog.id != request.running || g_catalog.trial != request.runningTrial) return -19;
+        g_catalog.id != request.running ||
+        (request.action == BootCatalogDesktopAction::Accept &&
+         g_catalog.trial != request.runningTrial)) return -19;
 
     KMutexLock(&g_lock);
     uint8_t* record = nullptr;

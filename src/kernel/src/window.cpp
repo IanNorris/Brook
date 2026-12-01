@@ -37,6 +37,7 @@
 #include "build_info.h"
 #include "kvmclock.h"
 #include "shutdown.h"
+#include "boot_catalog_desktop.h"
 #include "launcher_command.h"
 #include "launcher_window_identity.h"
 #include "launcher_user_manifest.h"
