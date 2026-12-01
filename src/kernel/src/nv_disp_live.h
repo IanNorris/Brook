@@ -17,6 +17,8 @@ SpinLock* NvAuxSharedLock();
 // Called with the nv-aux lock held. Checks the layout for both display heads.
 bool NvDispBar1PoolFits(uint64_t bar1);
 bool NvDispStaticBar1Fits(uint64_t bar1);
+// Under nv-aux, adopt boot-lifetime VRAM reserved by the ordinary heap.
+bool NvDispAdoptGlassExtraSlots(uint64_t vram, uint64_t bytes);
 // D2: with /etc/nv-display = "1\n", bring head-0 flips up at desktop start and let the
 // compositor present into them (falls back to the GOP framebuffer on any failure).
 void NvDisplayDesktopStart();

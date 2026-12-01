@@ -720,6 +720,7 @@ nvbar1::FaultCounters g_apertureStats{};
 bool g_dynamicBar1 = false;
 uint64_t g_staticBar1Vram = 0;
 uint64_t g_staticBar1Reservation = 0;
+uint64_t g_glassExtraReservation = 0;
 constexpr uint64_t kApertureHeapBytes = 1ull << 30;
 uint64_t EnableVisibleBar1(bool staticPool, bool requestedAperture);
 bool NvdMemoryStats(void*, nvdrm::MemoryStats* out);
@@ -2053,7 +2054,7 @@ void AutostartRun(bool display, bool dispRm) {
         // NVK's ordinary VRAM heap excludes the separate BAR-backed type.
         const auto irq = IrqSpinLockAcquire(&g_heapLock);
         g_userVramBytes = g_heap.Total() - kCeArenaBytes - kGrArenaBytes -
-                          (g_dynamicBar1 ? kApertureHeapBytes : 0) - g_staticBar1Reservation;
+                          (g_dynamicBar1 ? kApertureHeapBytes : 0) - g_staticBar1Reservation - g_glassExtraReservation;
         d.vram_user = g_userVramBytes;
         const auto largest = g_heap.LargestFree();
         IrqSpinLockRelease(&g_heapLock, irq);
@@ -3433,6 +3434,28 @@ uint64_t EnableVisibleBar1(bool staticPool, bool requestedAperture) {
                             reserved ? "PTE programming or invalidate; backing reserved" : "no contiguous VRAM");
                     return 0;
                 }
+                constexpr char extraFlag[] = "nv-glass-extra-scanout";
+                const auto extra = NvidiaFlag(extraFlag);
+                if (features::Matches(extra, "on")) {
+                    uint64_t scanout = 0;
+                    const auto heapFlags = IrqSpinLockAcquire(&g_heapLock);
+                    const bool allocated = g_heap.AllocInRange(nvbar1::kGlassExtraBytes,
+                        kArenaAlignment, nvbar1::kApertureBytes, nvbar1::kGlassExtraLimit, &scanout);
+                    IrqSpinLockRelease(&g_heapLock, heapFlags);
+                    if (allocated && NvDispAdoptGlassExtraSlots(scanout, nvbar1::kGlassExtraBytes)) {
+                        g_glassExtraReservation = nvbar1::kGlassExtraBytes;
+                        BootFeatureApplied(extraFlag);
+                    } else {
+                        if (allocated) {
+                            const auto releaseFlags = IrqSpinLockAcquire(&g_heapLock);
+                            (void)g_heap.Release(scanout, nvbar1::kGlassExtraBytes);
+                            IrqSpinLockRelease(&g_heapLock, releaseFlags);
+                        }
+                        KPrintf("nv-display: Glass extra scanout slots declined; using existing ring\n");
+                    }
+                } else if (extra.data) {
+                    BootFeatureApplied(extraFlag);
+                }
                 g_staticBar1Vram = begin;
                 const uint64_t split = begin + nvbar1::kStaticWindows[0].Size();
                 g_visibleHeap.Init(begin, split);
@@ -3681,6 +3704,7 @@ void NvdHeapStats(uint32_t offset) {
     o.kd("largest_general_bytes", largest);
     o.kd("largest_bar_bytes", largestBar);
     o.kd("largest_aligned_2m_bytes", largest2m);
+    o.kd("glass_scanout_reserved_bytes", g_glassExtraReservation);
     o.kd("m3_scratch_bytes", m3Reserved ? 2 * kM3SurfaceBytes : 0);
     o.kd("gart_bytes", stats.gart_bytes);
     const auto auditIrq = IrqSpinLockAcquire(&g_glassGartLock);

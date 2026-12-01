@@ -30,6 +30,15 @@ constexpr bool OverlapsWc(uint64_t offset, uint64_t size) {
 }
 // Fixed 4K ring: A/B on head 0, C/D on head 1, then the two third slots.
 constexpr uint64_t kScanoutSlot = 34 * kMiB;
+// The trial's extra slots have no CPU alias. Keep them above BAR1 and
+// below this display-only ISO DMA limit, in RM-admitted ordinary VRAM.
+constexpr uint64_t kGlassExtraLimit = 512 * kMiB;
+constexpr uint64_t kGlassExtraBytes = 2 * kScanoutSlot;
+constexpr bool GlassExtraFits(uint64_t base, uint64_t bytes) {
+    return bytes == kGlassExtraBytes && base >= kApertureBytes &&
+        base <= kGlassExtraLimit - bytes && !(base & (2 * kMiB - 1));
+}
+
 struct Window {
     uint64_t begin, end;
     constexpr uint64_t Size() const { return end - begin; }

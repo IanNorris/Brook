@@ -179,6 +179,58 @@ static void TestStaticBar1Fallback() {
     }
     g.d->Quiesce();
 }
+// Model a completed composition submitted just after every 60 Hz LOADV.
+static void TestStaticBar1Cadence(bool extra)
+{
+    using namespace brook::nvbar1;
+    assert(!GlassExtraFits(kApertureBytes-2*kMiB,kGlassExtraBytes));
+    assert(!GlassExtraFits(kApertureBytes,kGlassExtraBytes-1));
+    assert(!GlassExtraFits(kGlassExtraLimit-kGlassExtraBytes+2*kMiB,kGlassExtraBytes));
+    assert(GlassExtraFits(kApertureBytes,kGlassExtraBytes));
+
+    DRig g;
+    if(extra) {
+        g.r0->base.isoLimit=kGlassExtraLimit-1;
+        g.r1->cfg.base.isoLimit=kGlassExtraLimit-1;
+    }
+    assert(g.d->Up0()&&g.d->Up1());
+    g.d->f[0].SetThird(g.d->HeadZeroThird());
+    g.d->f[1].SetThird(g.d->HeadOneThird(g.d->f[1].surf[0]));
+    g.c.manualLoadv=true;
+    for(uint32_t head=0;head<2;++head){
+        auto& f=g.d->f[head];
+        auto& loadv=g.c.loadvManual[head];
+        loadv=head ? ~uint32_t{0}-3 : 100;
+        if(extra){
+            auto fourth=f.surf[0];
+            fourth.vram=kApertureBytes+head*kScanoutSlot;
+            assert(!StaticDisplayAlias(fourth.vram,SurfBytes(fourth)));
+            f.SetFourth(fourth);
+        }
+        unsigned blocked=0;
+        for(unsigned n=0;n<120;++n){
+            ++loadv;
+            assert(f.Poll()==FlipState::Idle);
+            const auto slot=f.Back(0);
+            if(slot<0){++blocked;continue;}
+            assert(slot!=0&&!f.ScanoutOwns(slot)&&!f.HardwareArmed(slot));
+            assert(f.Present(slot)==0);
+        }
+        assert(blocked==(extra?0:59));
+        assert(f.st.presents==120-blocked);
+        ++loadv;
+        assert(f.Poll()==FlipState::Idle);
+        assert(f.st.completes==f.st.presents);
+        // The CPU fallback remains accessible even if the next CE target
+        // becomes uncertain. Presenting it never modifies the quarantined slot.
+        const auto ceTarget=f.Back(0);
+        assert(!f.ScanoutOwns(0)&&StaticDisplayAlias(f.surf[0].vram,SurfBytes(f.surf[0])));
+        assert(ceTarget!=0&&f.Present(0)==0);
+    }
+    g.c.manualLoadv=false;
+    g.d->Quiesce();
+}
+
 static void TestLateWindowUpdateKeepsFront(){
     DRig g;
     assert(g.d->Up0()&&g.d->Up1());
@@ -563,6 +615,7 @@ int main(){
     TestGlassLayoutAndLease();
     TestLateWindowUpdateKeepsFront();
     TestStaticBar1Fallback();
+    TestStaticBar1Cadence(false);TestStaticBar1Cadence(true);
     TestCaptureTimeoutDoesNotInterruptPresent();
     TestSubtractRect();TestHolePresent();TestGlassToSoftwareRepairsEverySlot();
     TestShadowDiff();TestUsToWrap();TestHeadOneThird();TestDown1WithQueuedFrame();

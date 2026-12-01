@@ -36,6 +36,7 @@
 #include "pci.h"
 #include "acpi.h"
 #include "boot_resource_map.h"
+#include "boot_features.h"
 #include "memory/virtual_memory.h"
 #include "memory/physical_memory.h"
 #include "net.h"
@@ -225,6 +226,12 @@ bool Configure(){
     // GOP window-0 state (ASSY) sizes the surfaces; the preflight then checks it all.
     const uint32_t wsize=g_backend.rd(0x690224),params=g_backend.rd(0x69022c),planar=g_backend.rd(0x690230);
     g_runner.base=nvdisp::GopFlipConfig(wsize&0xffff,wsize>>16,(planar&0x1fff)<<6,params&0xff,size);
+    const auto extra = BootFeatureOverride("nv-glass-extra-scanout", features::Platform::Nvidia);
+    if (g_backend.StaticBar1() && features::Matches(extra, "on") &&
+        nvbar1::StaticDisplayFits(g_runner.base.surf[0].pitch, g_runner.base.surf[0].height,
+                                 g_runner.base.surf[0].vram, g_runner.base.instVram, size))
+        g_runner.base.isoLimit = nvbar1::kGlassExtraLimit - 1;
+
 #ifdef BROOK_NV_GSP
     if (VmmNvBar1WriteCombining(bar1) &&
         !nvbar1::DisplayFits(g_runner.base.surf[0].pitch, g_runner.base.surf[0].height,
@@ -275,8 +282,11 @@ bool ConfigureHead(){
 // compositor's back buffer through a WC alias, then flips (mailbox, never blocks).
 // Any failure: the driver has already put A/"DAVE" back on screen (head 0) or taken head 1
 // down, so returning <0 lets the GOP copy take over / removes output 1.
+using LiveFlipper=nvdisp::NvWindowFlipper<LiveBackend>;
+uint64_t g_glassExtraVram=0;  // boot-lifetime, under nv-aux; never CPU mapped
+
 struct NvPresenterState{
-    bool active=false;uint32_t* px[3]{};uint32_t nbuf=2,pitchPx=0,width=0,height=0;
+    bool active=false;uint32_t* px[LiveFlipper::kMaxBuffers]{};uint32_t nbuf=2,pitchPx=0,width=0,height=0;
     nvdisp::AgeRepair age{};uint32_t frames=0,busy=0,noBuffer=0;bool needFull=false;
     // frame time = interval between successive presents (compositor cadence): bins
     // <18 ms (60 Hz), <35, <51, >=51; plus average and max.
@@ -286,17 +296,17 @@ struct NvPresenterState{
     uint32_t* shadow=nullptr;bool shadowValid=false;
     DamageRects pending{};uint32_t deferred=0;   // changed (shadow updated) but not yet in VRAM
     uint64_t compared=0,copiedBytes=0,diffNs=0,copyNs=0;uint32_t unchanged=0,fullDiffs=0,copyMaxUs=0;
-    uint64_t vram[3]{};   // VRAM (== BAR1) offsets of px[]
+    uint64_t vram[LiveFlipper::kMaxBuffers]{};   // VRAM addresses; px[] is optional
     // CE present path (head 0, `nv-gsp ce-present on`): frames the copy engine wrote, frames
     // it gave back to the CPU, and the read-back check of sampled pixels.
     uint64_t ceFrames=0,ceBytes=0,ceCpuFrames=0,ceWriteOwned=0;uint32_t ceVerified=0,ceMismatch=0;
     uint64_t glassFrames=0,glassBytes=0;
     uint64_t glassAuxBusy=0,glassCeBusy=0,glassSlotBusy=0;
-    uint64_t lastSlotTrace=0;uint32_t slotWriteFrame[3]{};
+    uint64_t lastSlotTrace=0;uint32_t slotWriteFrame[LiveFlipper::kMaxBuffers]{};
     // A kicked copy (shadow -> px[ceBb]) not yet flipped; its rectangles for a CPU fallback.
     bool ceInflight=false,shadowContig=false;int8_t ceBb=-1;uint32_t ceTicket=0,ceN=0;NvCeRect ceRects[100]{};
     uint64_t ceWaitNs=0,ceKicks=0,ceFlipsFromPoll=0;
-    uint64_t glassEpoch[3]{};
+    uint64_t glassEpoch[LiveFlipper::kMaxBuffers]{};
     // Zero-copy step 2 (head 0): the hole (output-local; empty = none) and whose layer fills it,
     // the layer frame (seq) the last flip copied, and, for the kicked copy, the layer it reads.
     DamageRect hole{};uint32_t holeSlot=0;uint64_t holeIdentity=0,holeSeqFlipped=0;bool holeFlipped=false;
@@ -761,7 +771,7 @@ void NvCaptureHole(uint32_t* dst,uint32_t dstStride,uint32_t width,uint32_t heig
     SpinLock* lock=NvAuxSharedLock();
     SpinLockAcquire(lock);
     const auto& p=g_presenter[0];const auto& f=g_driver.f[0];
-    if(p.active&&g_driver.Live(0)&&!p.hole.empty()&&f.front>=0&&f.front<3&&p.px[f.front]){
+    if(p.active&&g_driver.Live(0)&&!p.hole.empty()&&f.front>=0&&f.front<int8_t(p.nbuf)&&p.px[f.front]){
         const DamageRect c=nvdisp::ClipRect(p.hole,width<p.width?width:p.width,height<p.height?height:p.height);
         const uint32_t* s2=p.px[f.front];
         for(int32_t y=c.y0;y<c.y1;++y)for(int32_t x=c.x0;x<c.x1;++x)
@@ -783,7 +793,20 @@ void NvPanicHook(){
     if (g_backend.StaticBar1()) f.Arm(0);
     else (void)f.Present(0);
 }
-bool MapPresenter(NvPresenterState& p,nvdisp::NvWindowFlipper<LiveBackend>& f,const nvdisp::Surface& third){
+bool FitsExtraGlassSlot(const LiveFlipper& f)
+{
+    return f.nbuf==3 && nvdisp::SurfBytes(f.surf[0]) <= nvbar1::kScanoutSlot;
+}
+void AddExtraGlassSlot(NvPresenterState& p, LiveFlipper& f)
+{
+    if (!g_glassExtraVram || !g_backend.StaticBar1() || !FitsExtraGlassSlot(f)) return;
+    auto extra=f.surf[0];
+    extra.vram=g_glassExtraVram+f.head*nvbar1::kScanoutSlot;
+    f.SetFourth(extra);
+    p.vram[3]=extra.vram;
+    p.nbuf=f.nbuf;
+}
+bool MapPresenter(NvPresenterState& p,LiveFlipper& f,const nvdisp::Surface& third){
     const nvdisp::Surface& a=f.surf[0];
     const uint64_t bytes=uint64_t(a.pitch)*a.height;
     if(!p.px[0]){p.px[0]=MapBar1Surface(a.vram,bytes);p.px[1]=MapBar1Surface(f.surf[1].vram,bytes);}
@@ -793,6 +816,7 @@ bool MapPresenter(NvPresenterState& p,nvdisp::NvWindowFlipper<LiveBackend>& f,co
     if(third.vram&&(p.px[2]||single))f.SetThird(third);
     p.vram[0]=a.vram;p.vram[1]=f.surf[1].vram;p.vram[2]=third.vram;
     p.nbuf=f.nbuf;p.pitchPx=a.pitch/4;p.width=a.width;p.height=a.height;
+    AddExtraGlassSlot(p,f);
     p.age.Reset();p.lastUs=0;p.needFull=false;
     for(auto& epoch:p.glassEpoch)epoch=0;
     if(!p.shadow){
@@ -1696,6 +1720,22 @@ bool NvDispStaticBar1Fits(uint64_t bar1) {
     return true;
 }
 
+bool NvDispAdoptGlassExtraSlots(uint64_t vram, uint64_t bytes)
+{
+    if (g_glassExtraVram || !g_backend.StaticBar1() || !g_ceOps ||
+        g_runner.base.isoLimit != nvbar1::kGlassExtraLimit - 1 ||
+        !nvbar1::GlassExtraFits(vram, bytes) ||
+        !g_presenter[0].active || !FitsExtraGlassSlot(g_driver.f[0]) ||
+        (g_presenter[1].active && !FitsExtraGlassSlot(g_driver.f[1]))) return false;
+    g_glassExtraVram=vram;
+    for (uint32_t head=0; head<NvGlassHeads; ++head)
+        if (g_presenter[head].active)
+            AddExtraGlassSlot(g_presenter[head],g_driver.f[head]);
+    KPrintf("nv-display: Glass extra scanout slots VRAM %lx..%lx\n",
+            (unsigned long)vram,(unsigned long)(vram+bytes));
+    return true;
+}
+
 namespace {
 // `nv-disp dump <head> [front|slot <n>] [rows <y0> <y1>] <path>`: read-only copy of a scanout
 // slot through its BAR1 alias or PRAMIN (nv_vram_dump.h has the file format). BAR1 reads are uncached
@@ -1709,7 +1749,7 @@ struct DumpSig{bool ok=false;const uint32_t* px=nullptr;uint64_t vram=0;uint32_t
 // nv-aux lock held, runners built.
 DumpSig DumpSigLocked(uint32_t head,uint32_t slot){
     const auto& p=g_presenter[head];DumpSig s{};
-    s.ok=p.active&&g_driver.Live(head)&&slot<p.nbuf&&slot<3&&
+    s.ok=p.active&&g_driver.Live(head)&&slot<p.nbuf&&slot<LiveFlipper::kMaxBuffers&&
          (p.px[slot]||(g_backend.StaticBar1()&&g_snapPramin));
     if(!s.ok)return s;
     s.px=p.px[slot];s.vram=p.vram[slot];s.width=p.width;s.height=p.height;s.pitchPx=p.pitchPx;

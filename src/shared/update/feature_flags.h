@@ -69,6 +69,8 @@ inline constexpr Flag kFlags[] = {
      Kind::Unsigned, "0", "16", nullptr, 16},
     {"usb-uas", "USB Attached SCSI storage transport", Phase::Boot, Platform::Any,
      Kind::Switch, "off", "on", nullptr, 0},
+    {"nv-glass-extra-scanout", "Give NVIDIA Glass three scanout slots per display",
+     Phase::Boot, Platform::Nvidia, Kind::Switch, "off", nullptr, nullptr, 0},
     {"lock-watch", "Record long kernel lock holds", Phase::Boot, Platform::Any,
      Kind::Switch, "off", nullptr, nullptr, 0},
 };
