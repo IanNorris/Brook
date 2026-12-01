@@ -33,6 +33,7 @@ struct NvGlassDamageUpdate;
 struct OutputBackendOps;
 bool NvGlassAvailable();
 bool NvGlassIsSecondary(const OutputBackendOps* backend);
+bool NvGlassRetainedCurrent(uint32_t head,uint64_t owner,uint64_t display,uint64_t serial);
 int64_t NvGlassPresent(uint32_t head, void* prime, uint32_t width, uint32_t height,
                        uint32_t stride, const OutputRect& rect, uint64_t epoch, bool fullscreenCopy,
                        const NvGlassDamageUpdate* damage);

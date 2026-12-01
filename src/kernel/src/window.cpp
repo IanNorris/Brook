@@ -3570,7 +3570,7 @@ bool WmGpuSourceProviderMatches(uint32_t window,uint64_t incarnation,uint32_t pi
 }
 
 bool WmClientScanoutWindowMatches(uint32_t window,uint64_t incarnation,uint32_t width,uint32_t height,
-                                  CapturePrivacy& privacy, bool requireFullscreen)
+                                  CapturePrivacy& privacy, bool requireFullscreen, int32_t x, int32_t y)
 {
     if(!window || window>WM_MAX_WINDOWS || !incarnation)return false;
     VfbGuard guard;
@@ -3578,7 +3578,7 @@ bool WmClientScanoutWindowMatches(uint32_t window,uint64_t incarnation,uint32_t 
     if(idx!=static_cast<int>(window)-1)return false;
     const Window& w=g_windows[idx];
     if (!w.proc || w.wmId != window || w.creationIdentity != incarnation || !w.visible ||
-        w.minimized || !w.noChrome || w.clientX() || w.clientY() ||
+        w.minimized || !w.noChrome || w.clientX()!=x || w.clientY()!=y ||
         w.clientW != width || w.clientH != height ||
         (requireFullscreen && (!w.fullscreen || w.opacity != 255 || w.captionOverlay))) return false;
     privacy = {};

@@ -250,8 +250,25 @@ static inline enum DesktopDirectReason desktop_direct_buffer_ok(const struct Des
     return DESKTOP_DIRECT_OK;
 }
 /* What the frame shows above and around the dominant window. */
+static inline int desktop_direct_overlaps(int32_t x,int32_t y,uint32_t width,uint32_t height,
+                                           int32_t left,int32_t top,uint32_t w,uint32_t h){
+    return width && height && w && h && x<(int64_t)left+w && (int64_t)x+width>left &&
+        y<(int64_t)top+h && (int64_t)y+height>top;
+}
+
+static inline int desktop_direct_damage_within(const struct DesktopDamageSet *damage,
+                                                int32_t x,int32_t y,uint32_t width,uint32_t height){
+    if(!damage || !damage->count)return 0;
+    for(uint32_t i=0;i<damage->count;++i){
+        const struct DesktopDamageRect *r=&damage->rects[i];
+        if(r->left<x || r->top<y || r->right>(int64_t)x+width || r->bottom>(int64_t)y+height)return 0;
+    }
+    return 1;
+}
+
 struct DesktopDirectScene {
     int dominant;                   /* layer index, -1 none */
+    int32_t originX,originY;
     const struct BrookDesktopLayer *layers;unsigned count;
     int chromeVisible;              /* the window's chrome has pixels on screen */
     int gpuSource;                  /* drawn from a GPU offer this frame */
@@ -266,7 +283,7 @@ struct DesktopDirectScene {
 static inline enum DesktopDirectReason desktop_direct_eligible(const struct DesktopDirectScene *s,uint32_t width,uint32_t height){
     if(!s || s->dominant<0 || (unsigned)s->dominant>=s->count)return DESKTOP_DIRECT_NO_DOMINANT;
     const struct BrookDesktopLayer *l=&s->layers[s->dominant];
-    if(l->clientX || l->clientY || l->clientWidth!=width || l->clientHeight!=height ||
+    if(l->clientX!=s->originX || l->clientY!=s->originY || l->clientWidth!=width || l->clientHeight!=height ||
        ((l->flags&BROOK_DESKTOP_LAYER_LEGACY_OPAQUE) && l->upscale!=1) || l->width!=width || l->height!=height)
         return DESKTOP_DIRECT_NOT_COVERING;
     if(s->chromeVisible)return DESKTOP_DIRECT_CHROME;
@@ -276,7 +293,12 @@ static inline enum DesktopDirectReason desktop_direct_eligible(const struct Desk
     if(buffer!=DESKTOP_DIRECT_OK)return buffer;
     /* Layers are bottom to top: anything after the dominant one that shows
      * on the output covers it. */
-    for(unsigned i=(unsigned)s->dominant+1;i<s->count;++i)if(desktop_app_client_area(&s->layers[i],width,height,NULL))return DESKTOP_DIRECT_ABOVE;
+    for(unsigned i=(unsigned)s->dominant+1;i<s->count;++i){
+        const struct BrookDesktopLayer *above=&s->layers[i];
+        struct DesktopDamageRect visible;
+        if(desktop_app_client_area(above,(uint32_t)s->originX+width,(uint32_t)s->originY+height,&visible) &&
+           visible.right>s->originX && visible.bottom>s->originY)return DESKTOP_DIRECT_ABOVE;
+    }
     if(s->overlayBands)return DESKTOP_DIRECT_OVERLAY;
     if(s->cursorVisible)return DESKTOP_DIRECT_CURSOR;
     if(!s->ringActive)return DESKTOP_DIRECT_NO_RING;

@@ -154,10 +154,16 @@ struct BrookGpuPresentFrame {
 #define BROOK_GPU_HANDOFF_NV_FULLSCREEN_COPY 44
 #define BROOK_GPU_HANDOFF_NV_REGIONAL_DRAW_CAP 45
 #define BROOK_GPU_HANDOFF_NV_PRESENT_REGIONAL 46
+#define BROOK_GPU_HANDOFF_NV_FULLSCREEN_HEAD_COPY 47
 struct BrookGpuNvFullscreenCopy {
     uint64_t display, incarnation;
     int32_t primeFd, providerSocket;
     uint32_t window, width, height, stride;
+};
+struct BrookGpuNvFullscreenHeadCopy {
+    struct BrookGpuNvFullscreenCopy copy;
+    uint32_t output, reserved;
+    uint64_t baseline; // the sibling heads must have accepted this regional frame
 };
 #define BROOK_GPU_NV_GLASS_MAX_WIDTH 8192u
 #define BROOK_GPU_NV_GLASS_MAX_HEIGHT 4320u
