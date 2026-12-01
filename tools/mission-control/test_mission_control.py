@@ -1888,6 +1888,77 @@ for _n in dir(MissionControlTest):
         setattr(DropBrowserTest, _n, None)
 
 
+class DecisionBoardTest(MissionControlTest):
+    def test_operator_answer_wakes_waiter_and_survives_restart(self):
+        env = dict(os.environ, MC_URL=f"http://127.0.0.1:{self.port}", MC_TOKEN=self.token, MC_AGENT="codex")
+        cmd = [sys.executable, str(HERE / "mc"), "decision"]
+        ask = subprocess.run(cmd + ["ask", "Which build?", "--context", "RTX test",
+                                      "--option", "Keep testing", "--option", "Revert",
+                                      "--recommended", "1", "--blocked", "render", "--blocked", "codex"],
+                             env=env, capture_output=True, text=True, check=True)
+        rid = ask.stdout.strip()
+        path = "/api/decisions/" + rid
+        question = self.req("GET", path)
+        self.assertEqual((question["options"], question["recommended"], question["blocked"]),
+                         (["Keep testing", "Revert"], 0, ["render", "codex"]))
+        self.assertEqual(self.status_of("POST", path + "/answer", {"option": 1}), 403)
+        self.assertEqual(self.status_of("PATCH", path, {"answer": {"option": 1}}), 403)
+        self.assertEqual(self.status_of("DELETE", path), 403)
+        self.assertEqual(self.status_of("POST", "/api/import", {"decisions": {rid: question}}), 403)
+        self.assertEqual(self.status_of("GET", path + "/wait?timeout=NaN"), 400)
+
+        code = self.req("POST", "/api/pair/code", {})["code"]
+        base = env["MC_URL"]
+        req = urllib.request.Request(base + "/api/pair", json.dumps({"code": code, "name": "Ian test browser"}).encode())
+        with urllib.request.urlopen(req, timeout=3) as response:
+            cookie = response.headers["Set-Cookie"].split(";", 1)[0]
+
+        def answer(option, csrf=True):
+            headers = {"Cookie": cookie, "Content-Type": "application/json"}
+            if csrf:
+                headers["X-MC-CSRF"] = "1"
+            req = urllib.request.Request(base + path + "/answer", json.dumps({"option": option}).encode(), headers)
+            with urllib.request.urlopen(req, timeout=3) as response:
+                return json.loads(response.read())
+
+        for option, csrf, status in ((1, False, 403), (True, True, 400), (2, True, 400)):
+            with self.assertRaises(urllib.error.HTTPError) as err:
+                answer(option, csrf)
+            self.assertEqual(err.exception.code, status)
+        pending = subprocess.run(cmd + ["wait", rid, "--timeout", ".05"], env=env, capture_output=True, text=True)
+        self.assertNotEqual(pending.returncode, 0)
+        self.assertIn("no answer", pending.stderr)
+
+        with subprocess.Popen(cmd + ["wait", rid, "--timeout", "5"], env=env, text=True,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE) as waiter:
+            time.sleep(.2)
+            self.assertIsNone(waiter.poll())
+            saved = answer(1)["row"]["answer"]
+            stdout, stderr = waiter.communicate(timeout=3)
+        self.assertEqual(waiter.returncode, 0, stderr)
+        self.assertEqual(json.loads(stdout), dict(id=rid, choice="Revert", **saved))
+        self.assertEqual(answer(1)["row"]["answer"], saved)  # retry keeps the original stamp
+        with self.assertRaises(urllib.error.HTTPError) as err:
+            answer(0)
+        self.assertEqual(err.exception.code, 409)
+        self.stop()
+        self.start()
+        self.assertEqual(self.req("GET", path)["answer"], saved)
+
+    def test_decision_rejects_duplicate_choices_and_forged_answer(self):
+        question = dict(agent="codex", question="Which route?", options=["Fast", "Safe"], recommended=0)
+        self.assertEqual(self.status_of("POST", "/api/decisions", dict(question, options=["Fast", "fast"])), 400)
+        self.assertEqual(self.status_of("POST", "/api/decisions", dict(question, recommended=True)), 400)
+        self.assertEqual(self.status_of("POST", "/api/decisions", dict(question, blocked=["bad id"])), 400)
+        row = self.req("POST", "/api/decisions", dict(question, answer={"option": 1}))["row"]
+        self.assertNotIn("answer", row)
+
+
+for _n in dir(MissionControlTest):
+    if _n.startswith("test_"):
+        setattr(DecisionBoardTest, _n, None)
+
+
 class FeaturesCliTest(unittest.TestCase):
     def test_named_attach_cli_calls_the_selected_bridge(self):
         with tempfile.TemporaryDirectory() as directory:

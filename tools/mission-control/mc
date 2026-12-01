@@ -75,7 +75,7 @@ def ssl_context():
             sys.exit(f"mc: cannot load the CA file {CA_FILE} ({e}); set MC_CAFILE")
     return _ctx
 FAIL_LIMIT = float(os.environ.get("MC_FAIL_LIMIT", "60"))  # seconds of consecutive failures before a wait gives up
-COLLECTIONS = ("agents", "machines", "tasks", "events", "shots", "acks", "summons", "messages", "jobs", "marks")
+COLLECTIONS = ("agents", "machines", "tasks", "events", "shots", "acks", "summons", "messages", "jobs", "marks", "decisions")
 
 FIELDS = {
     "agent": ("agents", ["name", "machine", "goal", "task", "step", "status", "progress", "detail"]),
@@ -783,6 +783,52 @@ def add_job_parser(sub):
     pp.set_defaults(kind=None)
 
 
+def decision_command(args):
+    if args.action == "ask":
+        body = {"agent": args.agent, "question": args.question, "context": args.context,
+                "options": args.option, "recommended": args.recommended - 1}
+        if args.blocked is not None:
+            body["blocked"] = args.blocked
+        result = call("POST", "/api/decisions", body)
+        print(result["id"])
+        return
+    if args.action == "list":
+        print(json.dumps(call("GET", "/api/decisions"), indent=2))
+        return
+    path = "/api/decisions/" + urllib.parse.quote(args.id, safe="")
+    if args.action == "get":
+        print(json.dumps(call("GET", path), indent=2))
+        return
+
+    if not 0 <= args.timeout < float("inf"):
+        sys.exit("mc: decision wait timeout must be a non-negative number")
+    end = time.monotonic() + args.timeout if args.timeout else None
+    failing_since = None
+    while True:
+        left = 8.0 if end is None else max(0, end - time.monotonic())
+        timeout = min(left, 8.0)
+        try:
+            result = call("GET", path + f"/wait?timeout={timeout:.3f}")
+        except SystemExit as error:
+            if not str(error).startswith("mc: cannot reach"):
+                raise
+            now = time.monotonic()
+            if failing_since is None:
+                failing_since = now
+            if now - failing_since >= FAIL_LIMIT or (end is not None and now >= end):
+                raise
+            time.sleep(1 if end is None else min(1, end - now))
+            continue
+        failing_since = None
+        row = result["row"]
+        if "answer" in row:
+            answer = row["answer"]
+            print(json.dumps({"id": result["id"], **answer, "choice": row["options"][answer["option"]]}))
+            return
+        if end is not None and time.monotonic() >= end:
+            sys.exit(f"mc: no answer for {args.id} within {args.timeout:g}s")
+
+
 def parse_value(v):
     try:
         return json.loads(v)
@@ -936,6 +982,21 @@ def main():
     attach.add_argument("--port", type=int, default=1234)
     attach.add_argument("--agent", default=os.environ.get("MC_AGENT") or "bridge")
 
+    decision = sub.add_parser("decision", help="ask the operator a multiple-choice question and wait for the answer")
+    ds = decision.add_subparsers(dest="action", required=True)
+    ask = ds.add_parser("ask")
+    ask.add_argument("question")
+    ask.add_argument("--context", default="")
+    ask.add_argument("--option", action="append", required=True, help="repeat for each answer option")
+    ask.add_argument("--recommended", type=int, required=True, help="recommended option number, starting at 1")
+    ask.add_argument("--agent", default=os.environ.get("MC_AGENT") or "agent")
+    ask.add_argument("--blocked", action="append", help="blocked agent id, repeat as needed; defaults to the requester")
+    ds.add_parser("list")
+    ds.add_parser("get").add_argument("id")
+    dw = ds.add_parser("wait")
+    dw.add_argument("id")
+    dw.add_argument("--timeout", type=float, default=0, help="seconds to wait; 0 waits indefinitely")
+
     ev = sub.add_parser("event", help="post a one-line progress note")
     ev.add_argument("--who", default=os.environ.get("MC_WHO", ""))
     ev.add_argument("text", nargs="+")
@@ -1050,6 +1111,8 @@ def main():
         if not 1 <= a.limit <= 100 or (a.before is not None and not 0 <= a.before < (1 << 64) - 1):
             p.error("feature history requires a limit of 1–100 and a valid archive cursor")
         sync_features(a)
+    elif a.cmd == "decision":
+        decision_command(a)
     elif a.cmd == "hw-attach":
         bridge = a.brook_root.resolve() / "tools/vm_bridge/server.py"
         if not bridge.is_file():

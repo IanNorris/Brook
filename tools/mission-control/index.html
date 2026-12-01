@@ -188,6 +188,10 @@
   .mcard .act2 .k { white-space: nowrap; flex: none; }
   @keyframes pulse { 0%, 100% { box-shadow: 0 0 0 0 color-mix(in srgb, var(--ok) 50%, transparent); } 50% { box-shadow: 0 0 0 4px transparent; } }
   .mcard .linkbtn { justify-self: start; }
+  .decision-card { padding: 10px 0; border-bottom: 1px solid var(--line); }
+  .decision-card p { margin: 6px 0; white-space: pre-wrap; }
+  .decision-options { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+  .decision-options button { max-width: 100%; white-space: normal; overflow-wrap: anywhere; text-align: left; }
   .acts { list-style: none; margin: 2px 0 0; padding: 0; display: grid; gap: 2px; font-size: 12px; max-height: 20rem; overflow-y: auto; }
   .acts li { display: flex; flex-wrap: wrap; gap: 0 8px; align-items: baseline; border-top: 1px solid var(--line); padding-top: 2px; overflow-wrap: anywhere; }
   .acts li.bad b, .acts li.bad span:not(.k) { color: var(--bad); }
@@ -375,6 +379,16 @@
     </section>
   </div>
 
+  <section id="decision-board" aria-label="Decisions" hidden>
+    <h2>Decisions</h2>
+    <div id="open-decisions"></div>
+    <details id="answered-decisions" hidden>
+      <summary>Answered decisions</summary>
+      <div id="decision-history"></div>
+    </details>
+    <p id="decision-error" class="k" role="status"></p>
+  </section>
+
   <section class="jobs-sec" id="jobs-sec" aria-label="Active operations" hidden>
     <div class="jobs-head">
       <h2>Active operations</h2>
@@ -459,7 +473,7 @@
 <script>
 (() => {
   'use strict';
-  const COLLS = ['agents', 'machines', 'tasks', 'events', 'shots', 'acks', 'summons', 'messages', 'jobs', 'marks'];
+  const COLLS = ['agents', 'machines', 'tasks', 'events', 'shots', 'acks', 'summons', 'messages', 'jobs', 'marks', 'decisions'];
   let state = null;            // {agents: {id: row}, ...}
   let filter = 'active';
   let lastChanged = null;      // [collection, id] for a brief highlight
@@ -1051,7 +1065,58 @@
     drawJobs();
   });
 
-  const DRAW = { agents: [drawAgents, drawChatThreads, drawMachines], machines: [drawMachines], tasks: [drawTasks], events: [drawEvents], shots: [drawTasks, drawGallery, drawEvents], acks: [], summons: [], messages: [drawChat], jobs: [drawJobs, drawMachines], marks: [drawEvents, drawChat] };
+  async function answerDecision(id, option, buttons) {
+    const feedback = $('decision-error');
+    feedback.textContent = '';
+    buttons.forEach(button => button.disabled = true);
+    try {
+      const reply = await fetch('/api/decisions/' + encodeURIComponent(id) + '/answer', {
+        method: 'POST', headers: csrf({'Content-Type': 'application/json'}), body: JSON.stringify({option}),
+      });
+      const result = await reply.json();
+      if (!reply.ok) throw new Error(result.error || 'Could not save answer');
+      state.decisions[id] = result.row;
+      drawDecisions();
+    } catch (error) {
+      feedback.textContent = error.message;
+      buttons.forEach(button => button.disabled = false);
+    }
+  }
+
+  function drawDecisions() {
+    const decisions = rows('decisions').sort((a, b) => (b.at || '').localeCompare(a.at || ''));
+    $('decision-board').hidden = !decisions.length;
+    const pending = [], answered = [];
+    for (const row of decisions) {
+      const card = el('article', 'decision-card');
+      card.append(el('strong', '', row.question));
+      if (row.context) card.append(el('p', '', row.context));
+      const blocked = (row.blocked || []).map(id => state.agents[id]?.name || id);
+      const requester = state.agents[row.agent]?.name || row.agent;
+      card.append(el('div', 'k', requester + (blocked.length ? ' · Waiting: ' + blocked.join(', ') : '')));
+      if (row.answer) {
+        card.append(el('p', '', row.options[row.answer.option]));
+        card.append(el('div', 'k', 'Answered on ' + row.answer.device + ' · ' + featureTime(row.answer.at)));
+        answered.push(card);
+      } else {
+        const options = el('div', 'decision-options');
+        const buttons = row.options.map((label, index) => {
+          const button = el('button', 'small', label + (index === row.recommended ? ' (recommended)' : ''));
+          button.type = 'button';
+          button.addEventListener('click', () => answerDecision(row.id, index, buttons));
+          return button;
+        });
+        options.append(...buttons);
+        card.append(options);
+        pending.push(card);
+      }
+    }
+    $('open-decisions').replaceChildren(...pending);
+    $('answered-decisions').hidden = !answered.length;
+    $('decision-history').replaceChildren(...answered);
+  }
+
+  const DRAW = { agents: [drawAgents, drawChatThreads, drawMachines], machines: [drawMachines], tasks: [drawTasks], events: [drawEvents], shots: [drawTasks, drawGallery, drawEvents], acks: [], summons: [], messages: [drawChat], jobs: [drawJobs, drawMachines], marks: [drawEvents, drawChat], decisions: [drawDecisions] };
   function draw(c) {
     if (!state) return;
     (c ? DRAW[c] : Object.values(DRAW).flat()).forEach((f) => f());

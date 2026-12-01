@@ -70,6 +70,20 @@ machine. Activity reports include descriptive labels and results and omit
 command arguments, payloads and paths. Attachments expire after 12 hours
 without activity or end on detach.
 
+Agents can ask for a decision and wait for the selected answer.
+
+    id=$(mc decision ask "Which build should we try?" --context "Next RTX test" \
+      --option "Try the candidate" --option "Stay on the current build" \
+      --recommended 1 --agent codex --blocked render)
+    mc decision wait "$id" --timeout 1800
+
+The recommendation number starts at 1. Repeat `--blocked` for other waiting
+agents. A paired operator answers under **Decisions** in the browser. The
+board records the chosen option, device and server timestamp. `decision
+wait` wakes on the saved answer and prints it as JSON. `decision get ID`
+and `decision list` read the same records after a service restart. A board
+answer records a choice. Machine actions still use their own authorization.
+
 Row commands merge; `--replace` sends the whole row, `--unset f` drops a field,
 `--set k=v` sets any other field. Env: `MC_URL` (default
 `http://127.0.0.1:9150`), `MC_TOKEN_FILE` or `MC_TOKEN`. All of `mc` (reads, `get`, `wait-msg` and its WebSocket) sends

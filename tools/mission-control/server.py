@@ -35,7 +35,7 @@ import time
 import urllib.parse
 from pathlib import Path
 
-COLLECTIONS = ("agents", "machines", "tasks", "events", "shots", "acks", "summons", "messages", "jobs", "marks")
+COLLECTIONS = ("agents", "machines", "tasks", "events", "shots", "acks", "summons", "messages", "jobs", "marks", "decisions")
 STAMPED = ("agents", "machines")  # server sets `updated` on every write
 MAX_EVENTS = 500
 MAX_BODY = 256 * 1024
@@ -465,6 +465,7 @@ class App:
         self.activity_dirty = False
         self.bridge_commands = {}
         self.bridge_sessions = {}
+        self.decision_changed = asyncio.Condition()
         self.drops = {}  # id -> drop; MEMORY ONLY, never saved, never in state/events/archive/logs; restart wipes them
 
     def snapshot(self):
@@ -1449,6 +1450,84 @@ class App:
             del rows[k]
         return drop
 
+    async def post_decision(self, body):
+        agent = self.check_agent_id(body.get("agent"))
+        question, context = body.get("question"), body.get("context", "")
+        options, recommended = body.get("options"), body.get("recommended")
+        blocked = body.get("blocked", [agent])
+        if not isinstance(question, str) or not question.strip() or len(question) > 400:
+            raise HttpError(400, "question must be 1–400 characters")
+        if not isinstance(context, str) or len(context) > 3000:
+            raise HttpError(400, "context must be at most 3000 characters")
+        if not isinstance(options, list) or not 2 <= len(options) <= 8 or any(
+                not isinstance(text, str) or not text.strip() or len(text) > 200 for text in options):
+            raise HttpError(400, "provide 2–8 non-empty options of at most 200 characters each")
+        options = [text.strip() for text in options]
+        if len({text.casefold() for text in options}) != len(options):
+            raise HttpError(400, "options must be distinct")
+        if type(recommended) is not int or not 0 <= recommended < len(options):
+            raise HttpError(400, "recommended must be an option index")
+        if not isinstance(blocked, list) or len(blocked) > 16:
+            raise HttpError(400, "blocked must contain up to 16 agent ids")
+        blocked = list(dict.fromkeys(self.check_agent_id(value, "blocked agent") for value in blocked))
+        rid = "d" + secrets.token_hex(12)
+        self.room_for("decisions", rid)
+        row = {"agent": agent, "question": question.strip(), "context": context.strip(),
+               "options": options, "recommended": recommended, "blocked": blocked,
+               "at": iso_at(self.clock())}
+        rows = self.store.data["decisions"]
+        rows[rid] = row
+        try:
+            await self.commit([("put", "decisions", rid, row)])
+        except OSError:
+            del rows[rid]
+            raise
+        return {"id": rid, "row": row}
+
+    def decision_row(self, rid):
+        check_id(rid)
+        row = self.store.data["decisions"].get(rid)
+        if row is None:
+            raise HttpError(404, "no such decision")
+        return row
+
+    async def answer_decision(self, rid, device, body):
+        row = self.decision_row(rid)
+        option = body.get("option")
+        if type(option) is not int or not 0 <= option < len(row["options"]):
+            raise HttpError(400, "answer must be an option index")
+        if "answer" in row:
+            if row["answer"]["option"] == option:
+                return {"id": rid, "row": row}
+            raise HttpError(409, "this decision already has an answer")
+        answered = dict(row, answer={"option": option, "device": device, "at": iso_at(self.clock())})
+        self.store.data["decisions"][rid] = answered
+        try:
+            await self.commit([("put", "decisions", rid, answered)])
+        except OSError:
+            self.store.data["decisions"][rid] = row
+            raise
+        async with self.decision_changed:
+            self.decision_changed.notify_all()
+        return {"id": rid, "row": answered}
+
+    async def wait_decision(self, rid, query):
+        self.decision_row(rid)
+        try:
+            timeout = float(query.get("timeout", ["8"])[0])
+        except ValueError:
+            raise HttpError(400, "invalid wait timeout")
+        if not 0 <= timeout <= 8:
+            raise HttpError(400, "wait timeout must be 0–8 seconds")
+        async with self.decision_changed:
+            if timeout and "answer" not in self.decision_row(rid):
+                try:
+                    await asyncio.wait_for(self.decision_changed.wait_for(
+                        lambda: "answer" in self.decision_row(rid)), timeout)
+                except asyncio.TimeoutError:
+                    pass
+        return {"id": rid, "row": self.decision_row(rid)}
+
     async def post_ack(self, body):
         """Ian acknowledges a needs-ian row or a summons: paired devices only."""
         coll, rid, detail = body.get("collection"), body.get("id"), body.get("detail", "")
@@ -1694,6 +1773,8 @@ class App:
         count = 0
         for coll, rows in body.items():
             check_collection(coll)
+            if coll == "decisions":
+                raise HttpError(403, "decisions use the question and answer endpoints")
             if not isinstance(rows, dict):
                 raise HttpError(400, f"{coll} must be an object of id -> row")
             for rid, row in rows.items():
@@ -1820,6 +1901,8 @@ class App:
         if parts[:2] == ["api", "drops"]:
             return await self.drops_route(method, who, parts, body)
         if reading:
+            if method == "GET" and len(parts) == 4 and parts[:2] == ["api", "decisions"] and parts[3] == "wait":
+                return 200, await self.wait_decision(parts[2], query)
             if path in ("/", "/index.html"):
                 return 200, self.page.read_bytes()
             if path == "/archive":
@@ -1893,7 +1976,13 @@ class App:
             return 201, await self.post_mark(headers, body)
         if method == "POST" and path == "/api/messages/read":
             return 200, await self.read_messages(headers, body)
+        if method == "POST" and len(parts) == 4 and parts[:2] == ["api", "decisions"] and parts[3] == "answer":
+            if who[0] != "device":
+                raise HttpError(403, "only a paired operator can answer a decision")
+            return 200, await self.answer_decision(parts[2], who[1], body)
         self.authorize(headers)
+        if method == "POST" and path == "/api/decisions":
+            return 201, await self.post_decision(body)
         if method == "POST" and path == "/api/pair/code":
             return 201, self.new_pair_code()
         if method == "DELETE" and len(parts) == 3 and parts[:2] == ["api", "devices"]:
@@ -1912,6 +2001,8 @@ class App:
             coll, rid = parts[1], parts[2]
             check_collection(coll)
             check_id(rid)
+            if coll == "decisions":
+                raise HttpError(403, "decisions use the question and answer endpoints")
             if method == "DELETE":
                 return 200, await self.delete(coll, rid, purge=query.get("purge") == ["1"])
             return 200, await self.put(coll, rid, body, replace=method == "PUT")
@@ -1934,7 +2025,7 @@ class App:
             payload = (json.dumps(payload, indent=None) + "\n").encode()
         reason = {200: "OK", 201: "Created", 400: "Bad Request", 401: "Unauthorized", 404: "Not Found",
                   405: "Method Not Allowed", 413: "Payload Too Large", 415: "Unsupported Media Type", 431: "Headers Too Large",
-                  403: "Forbidden", 429: "Too Many Requests", 507: "Insufficient Storage"}.get(status, "OK")
+                  403: "Forbidden", 409: "Conflict", 429: "Too Many Requests", 507: "Insufficient Storage"}.get(status, "OK")
         hdr = (f"HTTP/1.1 {status} {reason}\r\nContent-Type: {ctype}\r\nContent-Length: {len(payload)}\r\n"
                "{cache}X-Content-Type-Options: nosniff\r\n"
                "Content-Security-Policy: default-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; "
