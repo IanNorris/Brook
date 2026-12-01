@@ -28,6 +28,7 @@
 #include "kprintf.h"
 #include "fatfs_glue.h"
 #include "vfs.h"
+#include "vfs_path.h"
 #include "string.h"
 #include "../../shared/brook_boot_stick.h"
 #include "../../shared/brook_system_esp.h"
@@ -808,16 +809,23 @@ int BootStickChangeCatalogDesktop(const BootCatalogDesktopRequest& request, bool
     int result = 0;
 #if defined(BROOK_SSD_GUARDED_DESKTOP)
     bool ownsReceiverLock = false;
+    VfsPath receiverRoot{};
     if (dell) {
-        // Share the receiver's serialization across validation, hashing and
-        // durable publication. A pending upload or control operation wins.
-        auto* lock = VfsOpenModeChecked(BROOK_SYSTEM_UPDATE_LOCK,
-            VFS_O_WRITE | VFS_O_CREATE | VFS_O_EXCL, 0600, &result);
-        if (lock) {
-            VfsClose(lock);
-            ownsReceiverLock = true;
-        } else if (!result || result == -17) {
-            result = -16;
+        // Use the same retained open path as the receiver's open(O_EXCL).
+        // A pending upload or control operation holds this lock for its entire
+        // validation and durable publication.
+        result = VfsPathRoot(&receiverRoot);
+        if (!result) {
+            auto* lock = VfsOpenAt(receiverRoot, receiverRoot, BROOK_SYSTEM_UPDATE_LOCK,
+                VFS_O_WRITE | VFS_O_CREATE | VFS_O_EXCL, 0600, 0, &result, false);
+            if (lock) {
+                VfsClose(lock);
+                ownsReceiverLock = true;
+            } else if (result == -17) {
+                result = -16;
+            } else if (!result) {
+                result = -5;
+            }
         }
     }
 #endif
@@ -891,7 +899,15 @@ int BootStickChangeCatalogDesktop(const BootCatalogDesktopRequest& request, bool
     }
     kfree(record);
 #if defined(BROOK_SSD_GUARDED_DESKTOP)
-    if (ownsReceiverLock) VfsUnlink(BROOK_SYSTEM_UPDATE_LOCK);
+    if (dell) {
+        if (ownsReceiverLock) {
+            const int removed = VfsRemoveAt(receiverRoot, receiverRoot, BROOK_SYSTEM_UPDATE_LOCK, false);
+            if (!result) result = removed;
+        }
+        VfsPathRelease(receiverRoot);
+        KPrintf("GUARD_CATALOG_DESKTOP action=%u id=%lu status=%d\n",
+                unsigned(request.action), request.target, result);
+    }
 #endif
     KMutexUnlock(&g_lock);
     return result;
