@@ -2152,7 +2152,9 @@ template<class Emit> static void BuildFeatureRows(const DesktopBuildFeatures& vi
             while (n < columns && n+1 < sizeof(row) && *value) row[n++] = *value++;
             emit(row, CF::Mono);
         }
-        emit("Enter to stage for restart. Esc to cancel.", CF::Small);
+        emit(features::kFlags[view.editingIndex].phase == features::Phase::Runtime
+             ? "Enter to apply now. Esc to cancel."
+             : "Enter to stage for restart. Esc to cancel.", CF::Small);
         return;
     }
     emit("[Feature history]", CF::Small);
@@ -2162,7 +2164,8 @@ template<class Emit> static void BuildFeatureRows(const DesktopBuildFeatures& vi
         const auto& value = view.values[i];
         emit(flag.name, CF::Small);
         char row[BuildIdCapacity];
-        const char* display = value.present ? value.text : "Image default";
+        const char* display = value.present ? value.text :
+            flag.phase == features::Phase::Runtime ? "Live value unavailable" : "Image default";
         unsigned len = 0;
         while (*display && len < sizeof(row) - 24) row[len++] = *display++;
         if (!len) row[len++] = '-';

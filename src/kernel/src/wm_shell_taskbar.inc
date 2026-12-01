@@ -688,11 +688,17 @@ struct WmFeatureEdit {
     unsigned index;
     unsigned length;
     char value[DesktopBuildFeatures::ValueSize];
+    char effective[NvRuntimeFeatureValueSize];
     bool active, visible, replace;
 };
 static WmFeatureEdit g_featureEdit{}, g_featureWrite{};
 static bool g_featureWriting;
 static int g_featureResult;
+struct WmRuntimeFeatureUndo {
+    char before[NvRuntimeFeatureValueSize];
+    char after[NvRuntimeFeatureValueSize];
+};
+static WmRuntimeFeatureUndo g_runtimeFeatureUndo[features::kFlagCount]{};
 static bool g_featureHistoryOpen;
 static SpinLock g_featureHistoryLock;
 static DesktopBuildFeatureArchive g_featureHistory{};
@@ -799,7 +805,23 @@ static void WmBuildFeatureCancel()
 static void WmStageFeatureWorker(void*)
 {
     const auto& edit = g_featureWrite;
-    const int result = BootStickStageLocalFeature(edit.revision, edit.index, edit.value, edit.length);
+    int result;
+    const auto& setting = features::kFlags[edit.index];
+    if (setting.phase == features::Phase::Runtime) {
+        const auto status = BootFeaturesStatus();
+        const auto phase = status.journal.trial.phase;
+        result = !status.localChanges || status.journal.revision != edit.revision ||
+                 phase == features::TrialPhase::Pending || phase == features::TrialPhase::Booting
+            ? -116 : NvGspRuntimeFeatureSet(edit.index, edit.effective, edit.value);
+        if (!result && strcmp(edit.effective, edit.value)) {
+            auto& undo = g_runtimeFeatureUndo[edit.index];
+            WmStrCopy(undo.before, edit.effective, sizeof(undo.before));
+            WmStrCopy(undo.after, edit.value, sizeof(undo.after));
+        }
+        if (!result) result = 1;
+    } else {
+        result = BootStickStageLocalFeature(edit.revision, edit.index, edit.value, edit.length);
+    }
     __atomic_store_n(&g_featureResult, result, __ATOMIC_RELAXED);
     __atomic_store_n(&g_featureWriting, false, __ATOMIC_RELEASE);
     CompositorMarkDirty();
@@ -829,6 +851,14 @@ bool WmBuildFeatureKey(const InputEvent& event)
                 __atomic_store_n(&g_featureWriting, false, __ATOMIC_RELEASE);
             }
         }
+    } else if (event.scanCode == 0x3c && edit.effective[0]) { // F2
+        const auto& undo = g_runtimeFeatureUndo[edit.index];
+        if (undo.before[0] && !strcmp(edit.effective, undo.after)) {
+            WmStrCopy(edit.value, undo.before, sizeof(edit.value));
+            edit.length = strlen(edit.value);
+            edit.visible = false;
+            edit.replace = true;
+        }
     } else if (event.scanCode == 0x0e || (event.ascii >= 32 && event.ascii <= 126)) {
         if (edit.replace) { edit.length = 0; edit.replace = false; }
         if (event.scanCode == 0x0e) {
@@ -852,7 +882,7 @@ static bool WmFeatureEditable(const features::Flag& flag, bool nvidia, bool inte
     if (flag.platform == features::Platform::Nvidia) return nvidia &&
         (!strncmp(name, "nv-drm-bar1-", 12) || !strcmp(name, "nv-drm-pages") ||
          !strcmp(name, "nv-drm-gart-l2cache") || !strcmp(name, "nv-drm-completion-irq") ||
-         !strncmp(name, "nv-gpu-perf-hold", 16));
+         flag.phase == features::Phase::Runtime);
     return !strcmp(name, "ext2-writeback-mib") || !strcmp(name, "ext2-stream-io");
 }
 
@@ -875,9 +905,12 @@ static void WmBuildFeatureInfo(DesktopBuildFeatures& view)
     const auto phase = status.journal.trial.phase;
     const bool pending = phase == TrialPhase::Pending || phase == TrialPhase::Booting;
     const int result = __atomic_load_n(&g_featureResult, __ATOMIC_RELAXED);
-    const char* state = view.busy ? "Saving feature change..." :
+    const char* state = view.busy ? "Applying feature change..." :
+                        result == 1 && !pending ? "Applied until restart" :
                         result == -22 ? "Enter a valid value." :
-                        result ? "Could not save. Reopen and try again." :
+                        result == -116 ? "Setting changed. Reopen and try again." :
+                        result == -16 ? "Busy. Reopen and try again." :
+                        result < 0 ? "Could not apply change. Try again." :
                         status.safe ? "Safe mode - image defaults" :
                         phase == TrialPhase::Pending ? "Pending restart" :
                         phase == TrialPhase::Booting ? "Provisional boot" :
@@ -901,19 +934,29 @@ static void WmBuildFeatureInfo(DesktopBuildFeatures& view)
     const bool nvidia = NvDrmNodeEnabled(), intel = BdwGopObserveRead().inventory;
     for (unsigned i = 0; i < kFlagCount; ++i) {
         auto& display = view.values[i];
-        const auto saved = status.selected.saved[i];
+        if (!WmFeatureEditable(kFlags[i], nvidia, intel)) continue;
+        view.available |= AdmissionMask{1} << i;
+        char effective[NvRuntimeFeatureValueSize]{};
+        const bool runtime = kFlags[i].phase == Phase::Runtime;
+        const bool live = runtime && !NvGspRuntimeFeatureRead(i, effective);
+        const auto saved = runtime ? (live ? Text{effective, Length(effective)} : Text{}) : status.selected.saved[i];
         display.present = saved.data != nullptr;
         display.truncated = saved.size >= sizeof(display.text);
         const auto count = display.truncated ? sizeof(display.text) - 1 : saved.size;
         if (count) memcpy(display.text, saved.data, count);
-        if (!WmFeatureEditable(kFlags[i], nvidia, intel)) continue;
-        view.available |= AdmissionMask{1} << i;
-        if (status.localChanges && !view.busy && !pending) view.editable |= AdmissionMask{1} << i;
+        if (status.localChanges && !view.busy && !pending && (!runtime || live))
+            view.editable |= AdmissionMask{1} << i;
     }
     view.editing = g_featureEdit.active;
     if (view.editing) {
         view.editingIndex = g_featureEdit.index;
         WmStrCopy(view.proposed, g_featureEdit.value, sizeof(view.proposed));
+        if (g_featureEdit.effective[0]) {
+            const auto& undo = g_runtimeFeatureUndo[g_featureEdit.index];
+            const bool canUndo = undo.before[0] && !strcmp(g_featureEdit.effective, undo.after);
+            WmStrCopy(view.history, canUndo ? "F2 restores previous value for review." :
+                       "Applies until restart.", sizeof(view.history));
+        }
     }
 }
 
@@ -922,21 +965,25 @@ static void WmBuildBeginFeatureEdit(const DesktopBuildFeatures& view, unsigned i
     using namespace features;
     const auto status = BootFeaturesStatus();
     if (status.journal.revision != view.revision) return;
-    auto& edit = g_featureEdit;
-    edit = {};
+    const auto& flag = kFlags[index];
+    WmFeatureEdit edit{};
+    auto value = status.selected.saved[index];
+    if (flag.phase == Phase::Runtime) {
+        if (NvGspRuntimeFeatureRead(index, edit.effective)) return;
+        value = {edit.effective, Length(edit.effective)};
+    }
     edit.active = true;
     edit.replace = true;
     edit.index = index;
     edit.revision = view.revision;
     edit.visibleAfter = InputLatestSequence();
-    const auto& flag = kFlags[index];
-    auto value = status.selected.saved[index];
     if (!value.data) value = {flag.currentDefault, Length(flag.currentDefault)};
     // Offer the opposite of the current switch. The preview can also be
     // edited directly, including the numeric and program-list inputs.
     if (flag.kind == Kind::Switch) value = Matches(value, "on") ? Text{"off", 3} : Text{"on", 2};
     edit.length = unsigned(value.size);
     for (unsigned i = 0; i < edit.length; ++i) edit.value[i] = value.data[i];
+    g_featureEdit = edit;
     g_buildPopupFirst = 0;
     __atomic_store_n(&g_featureResult, 0, __ATOMIC_RELAXED);
 }

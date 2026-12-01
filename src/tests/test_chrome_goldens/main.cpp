@@ -1033,6 +1033,27 @@ void Shell(const std::string& prefix, uint32_t theme, const DesktopMetrics& m) {
                 if (started) paintedValue += text;
             }
             if (!finished || paintedValue != proposal) std::abort();
+
+            constexpr std::string_view liveFlag = "nv-drm-gpu-stats";
+            const auto runtimeIndex = features::Lookup({liveFlag.data(), liveFlag.size()});
+            if (runtimeIndex >= features::kFlagCount) std::abort();
+            info.features.editingIndex = unsigned(runtimeIndex);
+            std::strcpy(info.features.history, "F2 restores previous value for review.");
+            std::strcpy(info.features.proposed, "off");
+            model.buildLayout = ChromeBuildPopupLayoutFor(s, layout.build, screenW, screenH - m.taskbar(), info);
+            model.rect = model.buildLayout.panel;
+            auto livePreview = ChromeListOn(storage);
+            RenderSnapshot(model, s, livePreview);
+            bool applyNow = false, undo = false;
+            for (unsigned j = 0; j < livePreview.Count(); ++j) {
+                const auto& command = livePreview.At(j);
+                if (command.op != ChromeOp::Text) continue;
+                const std::string_view text = livePreview.TextAt(command.arg);
+                if (text.substr(0, 14) == "Enter to stage") std::abort();
+                applyNow |= text.substr(0, 19) == "Enter to apply now.";
+                undo |= text.substr(0, 26) == "F2 restores previous value";
+            }
+            if (!applyNow || !undo) std::abort();
             info = {};
 
             info.features.shown = info.features.archive.open = true;

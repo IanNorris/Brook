@@ -4502,6 +4502,98 @@ bool NvGspHandle(const char* command) {
 }
 
 namespace {
+enum class RuntimeOption { Invalid, Hold, Cap, Stats };
+
+RuntimeOption RuntimeOptionFor(unsigned index) {
+    if (index >= features::kFlagCount) return RuntimeOption::Invalid;
+    const auto& flag = features::kFlags[index];
+    if (flag.phase != features::Phase::Runtime || flag.platform != features::Platform::Nvidia)
+        return RuntimeOption::Invalid;
+    if (!strcmp(flag.name, "nv-gpu-perf-hold")) return RuntimeOption::Hold;
+    if (!strcmp(flag.name, "nv-gpu-perf-hold-min")) return RuntimeOption::Cap;
+    if (!strcmp(flag.name, "nv-drm-gpu-stats")) return RuntimeOption::Stats;
+    return RuntimeOption::Invalid;
+}
+
+struct RuntimePolicyLock {
+    const bool acquired = !__atomic_exchange_n(&g_busy, 1u, __ATOMIC_ACQUIRE);
+    ~RuntimePolicyLock() {
+        if (acquired) __atomic_store_n(&g_busy, 0u, __ATOMIC_RELEASE);
+    }
+};
+
+void ReadRuntimeOption(RuntimeOption option, char (&out)[NvRuntimeFeatureValueSize]) {
+    switch (option) {
+    case RuntimeOption::Hold:
+        strcpy(out, nvperfhold::ModeName(g_perfHold.mode()));
+        break;
+    case RuntimeOption::Cap: {
+        const unsigned minutes = g_perfHold.MaxHoldS() / 60;
+        unsigned digits = minutes >= 100 ? 3 : minutes >= 10 ? 2 : 1;
+        unsigned rest = minutes;
+        out[digits] = '\0';
+        while (digits) {
+            out[--digits] = char('0' + rest % 10);
+            rest /= 10;
+        }
+        break;
+    }
+    case RuntimeOption::Stats:
+        strcpy(out, nvgpustats::g_stats.Enabled() ? "on" : "off");
+        break;
+    case RuntimeOption::Invalid:
+        break;
+    }
+}
+}
+
+int NvGspRuntimeFeatureRead(unsigned index, char (&out)[NvRuntimeFeatureValueSize]) {
+    const auto option = RuntimeOptionFor(index);
+    if (option == RuntimeOption::Invalid || !NvDrmNodeEnabled()) return -19;
+    const RuntimePolicyLock lock;
+    if (!lock.acquired) return -16;
+    if (!g_rmRunning || g_finiDone) return -19;
+    ReadRuntimeOption(option, out);
+    return 0;
+}
+
+int NvGspRuntimeFeatureSet(unsigned index, const char* expected, const char* value) {
+    using namespace features;
+    const auto option = RuntimeOptionFor(index);
+    if (option == RuntimeOption::Invalid || !NvDrmNodeEnabled()) return -19;
+    const Text requested{value, Length(value)};
+    if (!ValidateValue(kFlags[index], requested)) return -22;
+    const RuntimePolicyLock lock;
+    if (!lock.acquired) return -16;
+    if (!g_rmRunning || g_finiDone) return -19;
+    char current[NvRuntimeFeatureValueSize]{};
+    ReadRuntimeOption(option, current);
+    if (strcmp(expected, current)) return -116;
+    if (!strcmp(current, value)) return 0;
+    switch (option) {
+    case RuntimeOption::Hold: {
+        const auto mode = Matches(requested, "busy") ? nvperfhold::Mode::Busy :
+                          Matches(requested, "display") ? nvperfhold::Mode::Display : nvperfhold::Mode::Off;
+        if (!PerfHoldSet(mode)) return -12;
+        break;
+    }
+    case RuntimeOption::Cap:
+        g_perfHold.SetMaxHoldS(uint64_t(FeatureNumber(requested)) * 60);
+        break;
+    case RuntimeOption::Stats:
+        NvdSetGpuStats(Matches(requested, "on"));
+        break;
+    case RuntimeOption::Invalid:
+        return -19;
+    }
+    ReadRuntimeOption(option, current);
+    if (strcmp(current, value)) return -5;
+    KPrintf("features: local runtime %s %s -> %s (until restart)\n",
+            kFlags[index].name, expected, current);
+    return 0;
+}
+
+namespace {
 template <typename F> bool DpWithRmLocked(F cb)
 {
     if (!g_rmRunning || !g_rm || !g_staticValid || g_finiDone) return false;
