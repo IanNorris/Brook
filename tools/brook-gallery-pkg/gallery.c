@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 #include "flathub_page.h"
 #include <gtk/gtk.h>
+#include <gdk/gdkwayland.h>
 #include <errno.h>
 #include <stdio.h>
 #include <string.h>
@@ -327,14 +328,10 @@ static gboolean close_requested(GtkWidget *widget,GdkEvent *event,gpointer unuse
     return FALSE;
 }
 
-static gboolean apply_initial_size(GtkWidget *widget,GdkEvent *event,gpointer unused) {
+static gboolean release_startup_size(GtkWidget *widget,GdkEvent *event,gpointer unused) {
     (void)event;(void)unused;
-    GtkWindow *gallery=GTK_WINDOW(widget);
-    int width,height;
-    g_signal_handlers_disconnect_by_func(widget,apply_initial_size,NULL);
-    gtk_window_get_default_size(gallery,&width,&height);
-    /* Brook's Wayland initial configure can override the GTK default. */
-    gtk_window_resize(gallery,width,height);
+    g_signal_handlers_disconnect_by_func(widget,release_startup_size,NULL);
+    gtk_window_set_geometry_hints(GTK_WINDOW(widget),NULL,NULL,0);
     return FALSE;
 }
 
@@ -397,9 +394,18 @@ int main(int argc,char **argv) {
     GdkRectangle workarea={0,0,1160,820};
     if (monitor)
         gdk_monitor_get_workarea(monitor,&workarea);
-    gtk_window_set_default_size(GTK_WINDOW(window),CLAMP(workarea.width-96,640,1080),
-                               CLAMP(workarea.height-104,440,710));
-    g_signal_connect(window,"map-event",G_CALLBACK(apply_initial_size),NULL);
+    const int width=CLAMP(workarea.width-96,640,1080);
+    const int height=CLAMP(workarea.height-136,440,710);
+    gtk_window_set_default_size(GTK_WINDOW(window),width,height);
+    if (GDK_IS_WAYLAND_DISPLAY(display)) {
+        /* Send the startup size with the first xdg_toplevel commit. Restore
+         * flexible sizing as soon as the compositor has mapped the window. */
+        GdkGeometry startup={.min_width=width,.min_height=height,
+                             .max_width=width,.max_height=height};
+        gtk_window_set_geometry_hints(GTK_WINDOW(window),NULL,&startup,
+                                      GDK_HINT_MIN_SIZE|GDK_HINT_MAX_SIZE);
+        g_signal_connect(window,"map-event",G_CALLBACK(release_startup_size),NULL);
+    }
     gtk_window_set_resizable(GTK_WINDOW(window),TRUE);
     gtk_widget_set_size_request(window,640,440);
     gtk_style_context_add_class(gtk_widget_get_style_context(window),"app-gallery");
