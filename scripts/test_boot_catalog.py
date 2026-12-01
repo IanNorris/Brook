@@ -8,8 +8,9 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 from boot_catalog import manage
+from boot_catalog_sequence import execute_sequence
 import rtx_smoke_update as rtx
-from rtx_smoke_update import Run
+from rtx_smoke_update import JobWaitExpired, Run
 from boot_catalog_protocol import Catalog, HELPERS, validate_dell_metadata
 
 
@@ -245,6 +246,182 @@ class Tests(unittest.TestCase):
                         (fields[0], 'space here', *fields[2:]), (*fields[:3], str(1 << 64))):
             with self.subTest(invalid=invalid), self.assertRaises(ValueError):
                 validate_dell_metadata(invalid)
+
+
+class SequenceMachine:
+    def __init__(self, platform):
+        self.platform = platform
+        self.slots = {row['id']: row for row in (slot(i) for i in range(1, 4))}
+        self.active = self.running = slot(1)['id']
+        self.slots[self.running].update(verified_order=1, verified_date=10)
+        self.slots[slot(3)['id']].update(verified_order=2, verified_date=20)
+        self.session = 'boot-0'
+        self.boots = 0
+        self.generation = 5
+        self.events = []
+        self.fallback = {}
+        self.fail_hooks = {}
+        self.new_initrd = None
+
+
+class SequenceRun(Run):
+    def __init__(self, machine, output):
+        super().__init__(machine, output)
+        self.machine = machine
+
+    def slot_session(self, session, mutate=False):
+        m = self.machine
+        assert session == m.session, (session, m.session)
+        return {'guest_boot_id': f'{m.boots + 1:032x}', 'operator_key_file': 'operator-key',
+                'guest_capabilities': {'initrd_sha256': m.new_initrd or 'b' * 64}}
+
+    def job(self, session, argv, *, name=None, timeout=120, uid=0):
+        m = self.machine
+        boot = self.slot_session(session)['guest_boot_id']
+        response = {'state': 'completed', 'exit': {'code': 0}, 'session': session,
+                    'guest_boot_id': boot, 'operation_id': 'job-id', 'stdout': {'eof': True}}
+        if name == 'hook':
+            self.save(hook_id='job-id')
+            m.events.append(('hook', m.running, argv, timeout, uid))
+            outcome = m.fail_hooks.get(argv[0])
+            if outcome == 'timeout':
+                raise JobWaitExpired('job-id', {**response, 'state': 'running'})
+            if outcome == 'unobserved':
+                raise JobWaitExpired('job-id', {**response, 'state': 'running', 'observation_error': 'lost reply'})
+            if outcome == 'lost':
+                response.update(state='lost', guest_boot_id='c' * 32)
+            elif outcome == 'failed':
+                response['exit']['code'] = 1
+            return 'job-id', response
+        helper, flag, action, *args = argv
+        assert (helper, flag) == (HELPERS[m.platform], '--catalog')
+        if action == 'list':
+            assert args == ['0', '0']
+            payload = {'platform': m.platform, 'generation': m.generation, 'active': m.active,
+                       'running': m.running, 'free_bytes': 700000000, 'space_warning': False,
+                       'next': None, 'slots': list(m.slots.values())}
+            prefix = 'BOOT_CATALOG'
+        else:
+            assert action == 'activate'
+            m.active = args[0]
+            m.generation += 1
+            m.events.append(('activate', m.active))
+            payload = {**m.slots[m.active], 'action': action, 'restart_required': m.active != m.running}
+            prefix = 'BOOT_CATALOG_ACTION'
+        response['stdout']['text'] = prefix + ' ' + json.dumps(payload) + '\n'
+        return 'job-id', response
+
+    def restart(self, session, data, operator_file, boot, timeout, reason):
+        m = self.machine
+        assert self.slot_session(session)['guest_boot_id'] == boot
+        assert reason == 'boot_update'
+        m.running = m.fallback.get(m.active, m.active)
+        m.boots += 1
+        m.session = f'boot-{m.boots}'
+        m.events.append(('boot', m.running))
+        current = self.slot_session(m.session)
+        return {'session': m.session, 'guest_boot_id': current['guest_boot_id'],
+                'guest': current['guest_capabilities']}
+
+    def payload_id(self, session):
+        return self.machine.slots[self.machine.running]['name']
+
+
+class SequenceTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.directory = Path(temp.name)
+
+    def run_sequence(self, machine, steps, restore='set-1', output='matrix'):
+        plan = self.directory / 'plan.json'
+        plan.write_text(json.dumps({'return': restore, 'steps': steps}))
+        run = SequenceRun(machine, self.directory / output)
+        return execute_sequence(run, machine.platform, machine.session, plan, manage,
+                                new_run=SequenceRun, sleep=lambda delay: machine.events.append(('dwell', delay)))
+
+    def test_ordered_matrix_and_return_on_rtx_and_dell(self):
+        for platform in ('rtx', 'dell'):
+            with self.subTest(platform=platform):
+                machine = SequenceMachine(platform)
+                result = self.run_sequence(machine,
+                    [{'slot': 'set-1'}, {'slot': 'set-2', 'hook': ['/boot/CHECK', '--quick']},
+                     {'slot': 'set-3', 'timeout_s': 2}], output=platform)
+                one, two, three = (slot(i)['id'] for i in range(1, 4))
+                self.assertEqual(machine.events,
+                    [('activate', one), ('boot', one), ('activate', two), ('boot', two),
+                     ('hook', two, ['/boot/CHECK', '--quick'], 60, 1000),
+                     ('activate', three), ('boot', three), ('dwell', 2), ('activate', one), ('boot', one)])
+                self.assertEqual(result['state'], 'sequence_complete')
+                self.assertEqual(result['return_step']['session'], 'boot-4')
+                self.assertEqual([step['state'] for step in result['steps']], ['booted', 'passed', 'elapsed'])
+                receipt = self.directory / platform
+                self.assertEqual(json.loads((receipt/'receipt.json').read_text()), result)
+                self.assertEqual(json.loads((receipt/'002/receipt.json').read_text())['hook_id'], 'job-id')
+
+    def test_failed_and_timed_out_hooks_continue_and_restore(self):
+        machine = SequenceMachine('rtx')
+        machine.fail_hooks.update({'/fail': 'failed', '/slow': 'timeout'})
+        result = self.run_sequence(machine, [{'slot': 'set-2', 'hook': ['/fail']},
+                                             {'slot': 'set-1', 'hook': ['/slow'], 'timeout_s': 3}])
+        self.assertEqual(result['state'], 'sequence_failed')
+        self.assertEqual([step['state'] for step in result['steps']], ['failed', 'timeout'])
+        self.assertEqual(result['steps'][1]['hook_result']['operation_id'], 'job-id')
+        self.assertEqual(result['return_step']['session'], 'boot-3')
+        self.assertEqual(machine.running, slot(1)['id'])
+
+    def test_authenticated_fallback_skips_failed_step_hook(self):
+        machine = SequenceMachine('dell')
+        machine.fallback[slot(2)['id']] = slot(1)['id']
+        result = self.run_sequence(machine, [{'slot': 'set-2', 'hook': ['/wrong']},
+                                             {'slot': 'set-3', 'hook': ['/right']}])
+        self.assertEqual(result['state'], 'sequence_failed')
+        self.assertEqual(result['steps'][0]['reason'], 'firmware_fallback')
+        self.assertEqual(result['steps'][0]['fallback_slot'], slot(1)['id'])
+        self.assertEqual([event[2] for event in machine.events if event[0] == 'hook'], [['/right']])
+        self.assertEqual(machine.running, slot(1)['id'])
+
+    def test_refuses_unverified_return_and_ambiguous_or_repeated_trial(self):
+        machine = SequenceMachine('rtx')
+        for steps, restore in (([{'slot': 'set-3'}], 'set-2'),
+                               ([{'slot': 'missing'}], 'set-1'),
+                               ([{'slot': 'set-2'}, {'slot': 'set-2'}], 'set-1'),
+                               ([{'slot': 'set-2', 'timeout_s': True}], 'set-1'),
+                               ([{'slot': 'set-2', 'hook': ['relative']}], 'set-1')):
+            with self.subTest(steps=steps, restore=restore), self.assertRaises(ValueError):
+                self.run_sequence(machine, steps, restore)
+        self.assertEqual(machine.events, [])
+
+    def test_unattested_boot_and_lost_hook_do_not_advance(self):
+        machine = SequenceMachine('dell')
+        machine.new_initrd = 'a' * 64
+        with self.assertRaisesRegex(RuntimeError, 'Unexpected sequence boot'):
+            self.run_sequence(machine, [{'slot': 'set-2', 'hook': ['/skip']}, {'slot': 'set-3'}])
+        self.assertEqual(len(machine.events), 2)
+        machine = SequenceMachine('rtx')
+        machine.fail_hooks['/lost'] = 'lost'
+        with self.assertRaisesRegex(RuntimeError, 'lost evidence'):
+            self.run_sequence(machine, [{'slot': 'set-2', 'hook': ['/lost']}, {'slot': 'set-3'}],
+                              output='lost')
+        self.assertEqual([event[0] for event in machine.events], ['activate', 'boot', 'hook'])
+
+
+    def test_activation_rechecks_payload_and_rejects_reused_id(self):
+        machine = SequenceMachine('rtx')
+        target = {**machine.slots[slot(2)['id']]}
+        machine.slots[target['id']]['kernel_sha256'] = 'c' * 64
+        run = SequenceRun(machine, self.directory / 'stale')
+        with self.assertRaisesRegex(RuntimeError, 'identity changed before activation'):
+            manage(run, 'rtx', machine.session, 'activate', target['id'], expected=target, restart=True)
+        self.assertEqual(machine.events, [])
+        self.assertFalse(run.output.exists())
+
+    def test_transport_timeout_is_not_a_confirmed_hook_timeout(self):
+        machine = SequenceMachine('rtx')
+        machine.fail_hooks['/uncertain'] = 'unobserved'
+        with self.assertRaisesRegex(RuntimeError, 'lost evidence'):
+            self.run_sequence(machine, [{'slot': 'set-2', 'hook': ['/uncertain']}, {'slot': 'set-3'}])
+        self.assertEqual([event[0] for event in machine.events], ['activate', 'boot', 'hook'])
 
 
 if __name__ == '__main__':

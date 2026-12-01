@@ -221,6 +221,12 @@ def stream_set(host, port, operator, boot, tx, manifest, signature, blobs, *, ta
     return replies
 
 
+class JobWaitExpired(TimeoutError):
+    def __init__(self, operation, observation):
+        super().__init__(f'inspect guest job {operation}')
+        self.observation = observation
+
+
 class Run:
     def __init__(self, bridge, output):
         self.bridge, self.output, self.receipt = bridge, Path(output) if output else None, {}
@@ -244,16 +250,19 @@ class Run:
         ident = uuid.uuid4().hex
         if name:
             self.save(**{name + '_id': ident})
-        self.bridge.guest_run(session, ident, argv, cwd='/tmp', uid=uid, wait_s=2)
         end = time.monotonic() + timeout
-        while time.monotonic() < end:
-            result = self.bridge.job(session, ident, wait_s=2)
+        result = self.bridge.guest_run(session, ident, argv, cwd='/tmp', uid=uid, wait_s=0)
+        while True:
+            remaining = end - time.monotonic()
+            if remaining <= 0:
+                break
+            result = self.bridge.job(session, ident, wait_s=min(2, remaining))
             if predicate(result):
                 return ident, result
             if result.get('state') in ('completed', 'failed', 'rejected', 'lost'):
                 return ident, result
-            time.sleep(0.1)
-        raise TimeoutError(f'inspect guest job {ident}')
+            time.sleep(min(0.1, max(0, end - time.monotonic())))
+        raise JobWaitExpired(ident, result)
 
     def status(self, session):
         _, result = self.job(session, ['/boot/HWRTXUP.ELF', '--status'], name='status_job')

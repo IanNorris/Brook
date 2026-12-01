@@ -31,8 +31,8 @@ request IDs in the receipt for inspection.
 Verify the running set after its checks pass to mark it eligible for fallback.
 On the Dell, the guarded-desktop health gate must also pass before verification.
 A trial uses a one-shot ticket. If it restarts before verification, the loader
-tries confirmed slots from newest verification to oldest. It also skips
-confirmed pairs whose files fail length, executable or hash checks. A confirmed
+tries the remaining confirmed slots in the fallback order described below.
+It skips pairs whose files fail length, executable or hash checks. A confirmed
 kernel that passes those checks and then hangs has no catalog-specific watchdog.
 
 On an RTX catalog trial, **Restart** in the power menu offers **Keep testing
@@ -78,6 +78,50 @@ is ignored and does not erase the underlying verification. Remote
 On a legacy root/PREV stick, the Build popup can also accept a running
 root trial. The confirmation clears that pair's trial marker. The
 generation list becomes available after catalog migration.
+
+## Ordered boot tests
+
+Run a matrix from one authenticated host session. The runner selects the
+existing catalog slots, uses a checked restart for each step, and checks
+the new boot and payload before starting the test. A matrix finishes on
+the designated verified return slot. The same flow runs on RTX or Dell.
+Each restart uses that image's normal prompt and timeout. A local rejection
+stops the sequence.
+
+```json
+{
+  "return": "known-good",
+  "steps": [
+    {"slot": "candidate-a", "hook": ["/nix/profile/bin/test-app", "--smoke"], "timeout_s": 90},
+    {"slot": "candidate-b", "timeout_s": 30},
+    {"slot": "candidate-c"}
+  ]
+}
+```
+
+```sh
+catalog --output "$RUN/matrix" sequence matrix.json --boot-timeout-s 180
+```
+
+Hooks are argument arrays for an absolute executable in the guest. They
+run as the desktop user from `/tmp`. The default hook timeout is 60
+seconds. A timeout without a hook sets the dwell time after a verified
+boot. A step with neither advances as soon as the boot is verified.
+
+A failed or timed-out hook is recorded and the runner continues with a
+checked restart. An authenticated firmware fallback to a known verified
+pair is recorded as a failed step and never runs that step's hook. The
+runner still returns to the designated slot, with a nonzero result for
+any failed step. A rejected restart, lost observation or unverifiable
+boot stops the run. Keep the host command running during the matrix.
+After interruption, inspect the top-level receipt and the individual
+activation and hook receipts before making another mutation.
+
+Use the same operator admission across the planned builds, or supply
+`--operator-key` for the new boots. A running unverified slot must be
+left before it can receive a new trial ticket. Plan a different first
+slot if already testing that trial, and place another slot between
+repeated boots of an unverified trial.
 
 ## Migration and new sets
 
