@@ -127,31 +127,40 @@ static std::atomic<uint64_t> g_totalClaims{0};
 static pthread_barrier_t g_claimStart, g_claimEnd;
 static std::atomic<bool> g_claimStop{false};
 
-static void CloserWorker()
+static constexpr uint32_t CLOSE_WORKERS = 16;
+
+static void ClaimForStress(uint32_t fd)
 {
-    for (;;) {
+    FdClaimResult claim;
+    if (!FdTableClaim(g_fds, &g_lock, static_cast<int>(fd), &claim))
+        return;
+
+    g_totalClaims.fetch_add(1, std::memory_order_relaxed);
+    g_remaining.fetch_sub(1, std::memory_order_relaxed);
+    const uint32_t token = HandleToken(claim.handle);
+    if (token == 0 || token > MAX_FDS) {
+        g_doubleFree.store(true);
+        return;
+    }
+    if (g_freed[token - 1].fetch_add(1, std::memory_order_acq_rel) != 0)
+        g_doubleFree.store(true);
+}
+
+static void CloserWorker(uint32_t worker)
+{
+    for (uint32_t round = 0;; ++round) {
         pthread_barrier_wait(&g_claimStart);
         if (g_claimStop.load()) break;
-        // No thread allocates during the race. Sweep at most once and stop
-        // early when other workers drain the table. A missing claim still
-        // reaches the round's assertions.
-        for (uint32_t fd = 0; fd < MAX_FDS && g_remaining.load(std::memory_order_relaxed); ++fd) {
-            FdClaimResult c;
-            if (!FdTableClaim(g_fds, &g_lock, static_cast<int>(fd), &c))
-                continue;
 
-            g_totalClaims.fetch_add(1, std::memory_order_relaxed);
-            g_remaining.fetch_sub(1, std::memory_order_relaxed);
-            uint32_t tok = HandleToken(c.handle);
-            if (tok == 0 || tok > MAX_FDS) {
-                g_doubleFree.store(true);  // corrupt handle == claim torn
-                continue;
-            }
-            // Simulate the single-owner unref: each token must transition
-            // 0 -> 1 exactly once. A second increment means a double free.
-            int prev = g_freed[tok - 1].fetch_add(1, std::memory_order_acq_rel);
-            if (prev != 0)
-                g_doubleFree.store(true);
+        // Keep the same-descriptor race among all workers every round.
+        // Then distribute the sweep's starting points so already-drained
+        // prefixes don't dominate ticket-lock traffic.
+        const uint32_t contested = round * 31 % MAX_FDS;
+        ClaimForStress(contested);
+        const uint32_t start = contested + worker * MAX_FDS / CLOSE_WORKERS;
+        for (uint32_t offset = 0; offset < MAX_FDS && g_remaining.load(std::memory_order_relaxed); ++offset) {
+            const uint32_t fd = (start + offset) % MAX_FDS;
+            if (fd != contested) ClaimForStress(fd);
         }
         pthread_barrier_wait(&g_claimEnd);
     }
@@ -159,16 +168,15 @@ static void CloserWorker()
 
 static void TestConcurrent()
 {
-    constexpr int      THREADS = 16;
     // Keep all 500 rounds and 16 racing closers, but reuse worker threads.
     // Start/end rendezvous isolate resets without paying 8,000 create/joins.
     constexpr uint64_t ROUNDS = 500;
-    pthread_barrier_init(&g_claimStart, nullptr, THREADS + 1);
-    pthread_barrier_init(&g_claimEnd, nullptr, THREADS + 1);
+    pthread_barrier_init(&g_claimStart, nullptr, CLOSE_WORKERS + 1);
+    pthread_barrier_init(&g_claimEnd, nullptr, CLOSE_WORKERS + 1);
     g_claimStop.store(false);
     std::vector<std::thread> workers;
-    workers.reserve(THREADS);
-    for (int t = 0; t < THREADS; ++t) workers.emplace_back(CloserWorker);
+    workers.reserve(CLOSE_WORKERS);
+    for (uint32_t worker = 0; worker < CLOSE_WORKERS; ++worker) workers.emplace_back(CloserWorker, worker);
 
     uint64_t totalExpected = 0;
     for (uint64_t r = 0; r < ROUNDS; ++r) {
