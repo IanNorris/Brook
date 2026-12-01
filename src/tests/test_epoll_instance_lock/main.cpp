@@ -165,7 +165,7 @@ bool UserBufferReadable(uint64_t, uint64_t) { return true; }
 bool UserBufferWritable(uint64_t, uint64_t) { return true; }
 
 static thread_local bool t_signal = false;
-bool HasPendingSignals() { return t_signal; }
+bool HasReadInterruptSignal() { return t_signal; }
 int InstallWaitSignalMask(uint64_t, uint64_t) { return 0; }
 static uint64_t NowNs() {
     ::timespec ts; ::clock_gettime(CLOCK_MONOTONIC, &ts);

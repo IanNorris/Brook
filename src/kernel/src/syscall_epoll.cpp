@@ -861,7 +861,7 @@ static int64_t epoll_wait_impl(Process* proc, EpollInstance* ep,
         // The instance mutex can sleep. Arm the timeout only after this scan:
         // SchedulerUnblock clears wakeupTick when granting a contended mutex.
         n = EpollScanReady(walk, ep, kEvents, maxevents, diag, eventsAddr);
-        if (!n && !fenceRetired && !HasPendingSignals() && (timeout_ms < 0 || ClockNowNs(1) < deadline)) {
+        if (!n && !fenceRetired && !HasReadInterruptSignal() && (timeout_ms < 0 || ClockNowNs(1) < deadline)) {
             uint64_t safetyMs = (timerWaiters.allocationFailed || fallbackTick) ? 5 : 100;
             for (int fd = 0; fd < EPOLL_MAX_FDS; fd++) {
                 auto* fde = walk->pins[fd];
@@ -889,7 +889,7 @@ static int64_t epoll_wait_impl(Process* proc, EpollInstance* ep,
         unregisterWaiters();
         if (n < 0) return n;
         if (n > 0) { EpollDiagAdd(diag, EpLaterReady); return n; }
-        if (HasPendingSignals()) { EpollDiagAdd(diag, EpInterrupts); return -EINTR; }
+        if (HasReadInterruptSignal()) { EpollDiagAdd(diag, EpInterrupts); return -EINTR; }
         n = EpollScanReady(walk, ep, kEvents, maxevents, diag, eventsAddr);
         if (n < 0) return n;
         if (n > 0) { EpollDiagAdd(diag, EpLaterReady); return n; }

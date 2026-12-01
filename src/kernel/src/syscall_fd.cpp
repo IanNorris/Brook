@@ -28,6 +28,7 @@
 #include "syscall_handlers.h"
 #include "nv_drm.h"
 #include "apic.h"
+#include "pid_namespace.h"
 
 namespace brook {
 
@@ -554,55 +555,94 @@ struct LinuxFlock {
     uint32_t tailPadding;
 };
 static_assert(sizeof(LinuxFlock)==32 && __builtin_offsetof(LinuxFlock,start)==8);
-// Caller pins the descriptor and owns a kernel-operation guard throughout.
-static int64_t FileRecordLock(Process* proc,FdEntry* entry,uint64_t cmd,uint64_t address) {
-    if(entry->type!=FdType::Vnode || !entry->handle)return -EBADF;
-    auto* vnode=static_cast<Vnode*>(entry->handle);
-    if(vnode->type!=VnodeType::File || !vnode->ops->file_object)return -95;
-    auto* object=vnode->ops->file_object(vnode);
-    if(!object)return -95;
-    if(!UserBufferReadable(address,sizeof(LinuxFlock)) ||
-       (cmd==5 && !UserBufferWritable(address,sizeof(LinuxFlock))))return -EFAULT;
-    LinuxFlock input;if(!CopyFromUser(&input,address,sizeof(input)))return -EFAULT;
-    if(input.type<0 || input.type>2 || (cmd==5 && input.type==2))return -EINVAL;
-    uint64_t size=0;
-    if(input.whence==2) {
-        VnodeStat stat{};int result=VfsStat(vnode,&stat);if(result)return result;size=stat.size;
+static constexpr uint32_t F_GETLK = 5;
+static constexpr uint32_t F_SETLK = 6;
+static constexpr uint32_t F_SETLKW = 7;
+static constexpr uint32_t F_OFD_GETLK = 36;
+static constexpr uint32_t F_OFD_SETLK = 37;
+static constexpr uint32_t F_OFD_SETLKW = 38;
+
+// The descriptor pin retains the vnode and its open file description across
+// the wait. POSIX acquisition also checks logical close under the FD lock.
+static int64_t FileRecordLock(Process* proc, FdEntry* entry, uint32_t cmd, uint64_t address)
+{
+    if (entry->type != FdType::Vnode || !entry->handle || !entry->file) return -EBADF;
+    auto* vnode = static_cast<Vnode*>(entry->handle);
+    if (vnode->type != VnodeType::File || !vnode->ops->file_object) return -95; // EOPNOTSUPP
+    auto* object = vnode->ops->file_object(vnode);
+    if (!object) return -95; // EOPNOTSUPP
+
+    const bool query = cmd == F_GETLK || cmd == F_OFD_GETLK;
+    const bool ofd = cmd >= F_OFD_GETLK;
+    const bool wait = cmd == F_SETLKW || cmd == F_OFD_SETLKW;
+    if (!UserBufferReadable(address, sizeof(LinuxFlock)) ||
+        (query && !UserBufferWritable(address, sizeof(LinuxFlock)))) return -EFAULT;
+    LinuxFlock input;
+    if (!CopyFromUser(&input, address, sizeof(input))) return -EFAULT;
+    if (input.type < 0 || input.type > 2 || (query && input.type == 2) ||
+        (ofd && input.pid != 0)) return -EINVAL;
+
+    uint64_t size = 0;
+    if (input.whence == SEEK_END) {
+        VnodeStat stat{};
+        if (int error = VfsStat(vnode, &stat)) return error;
+        size = stat.size;
     }
-    RecordLockPlan plan;
-    if(cmd!=5 && !plan.Prepare(input.type==2?1:2))return -37; // ENOLCK
-    const auto owner=FileLockOwner(proc);
-    RecordLockRange range{};RecordLockNode conflict{};
-    // Lock acquisition is ordered against every logical close and dup2
-    // replacement, including close of a different FD for this inode.
-    SpinLockAcquire(ProcessFdLock(proc));
-    int result=entry->closing?-EBADF:RecordLockNormalize(input.whence,input.start,input.length,
-                                                       OpenFileOffset(entry->file),size,&range);
-    if(!result && cmd!=5 && input.type!=2) {
-        const auto mode=FdStatus(entry)&3;
-        if((input.type==0 && mode!=0 && mode!=2) || (input.type==1 && mode!=1 && mode!=2))result=-EBADF;
+    RecordLockRange range{};
+    if (int error = RecordLockNormalize(input.whence, input.start, input.length,
+                                        OpenFileOffset(entry->file), size, &range)) return error;
+    if (!query && input.type != 2) {
+        const auto mode = FdStatus(entry) & 3;
+        if ((input.type == 0 && mode != 0 && mode != 2) ||
+            (input.type == 1 && mode != 1 && mode != 2)) return -EBADF;
     }
-    bool found=false;
-    if(!result) {
-        if(cmd==5)found=RecordLockQuery(object->recordLocks,owner,range,input.type,&conflict);
-        else {
-            result=plan.Set(object->recordLocks,owner,range,input.type);
-            // Explicit interim limit: do not pretend contended SETLKW waited.
-            if(result==-11 && cmd==7)result=-95;
+    const auto owner = ofd ? FileDescriptionLockOwner(OpenFileIdentity(entry->file)) : FileLockOwner(proc);
+    auto& table = object->recordLocks;
+    if (query) {
+        RecordLockNode conflict{};
+        if (RecordLockQuery(table, owner, range, input.type, &conflict)) {
+            input.type = conflict.type;
+            input.whence = SEEK_SET;
+            input.start = conflict.range.begin;
+            input.length = conflict.range.end == 0x7fffffffffffffffULL ? 0 :
+                           conflict.range.end - conflict.range.begin + 1;
+            input.pid = -1;
+            if (!conflict.owner.IsDescription()) {
+                input.pid = 0;
+                if (auto* holder = SchedulerFindProcessReference(conflict.owner.pid)) {
+                    if (holder->incarnation == conflict.owner.incarnation)
+                        input.pid = ProcessVisibleTid(holder, ProcessPidView(proc));
+                    ProcessUnref(holder);
+                }
+            }
+        } else {
+            input.type = 2;
         }
+        return CopyToUser(address, &input, sizeof(input)) ? 0 : -EFAULT;
     }
-    SpinLockRelease(ProcessFdLock(proc));
-    if(result)return result;
-    if(cmd==5) {
-        if(found) {
-            input.type=conflict.type;input.whence=0;input.start=conflict.range.begin;
-            input.length=conflict.range.end==0x7fffffffffffffffULL?0:
-                         conflict.range.end-conflict.range.begin+1;
-            input.pid=conflict.owner.pid;
-        } else input.type=2;
-        if(!CopyToUser(address,&input,sizeof(input)))return -EFAULT;
+
+    RecordLockPlan plan;
+    if (!plan.Prepare(input.type == 2 ? 1 : 2)) return -37; // ENOLCK
+    RecordLockWaiter waiter{
+        [](void* context) { SchedulerUnblock(static_cast<Process*>(context)); },
+        proc, ofd ? nullptr : entry
+    };
+    for (;;) {
+        SpinLockAcquire(ProcessFdLock(proc));
+        const int result = !ofd && entry->closing ? -EBADF :
+            plan.Set(table, owner, range, input.type, wait ? &waiter : nullptr);
+        SpinLockRelease(ProcessFdLock(proc));
+        if (!result && ofd && input.type != 2)
+            __atomic_store_n(&entry->file->usedDescriptionLocks, true, __ATOMIC_RELAXED);
+        if (result != -EAGAIN || !wait) return result;
+
+        // Queueing and conflict detection were atomic. SchedulerUnblock sets
+        // the pending wake latch if release wins before block admission.
+        proc->wakeupTick = 0;
+        if (!HasReadInterruptSignal()) SchedulerBlockInterruptible(proc);
+        RecordLockCancelWait(table, waiter);
+        if (HasReadInterruptSignal()) return -EINTR;
     }
-    return 0;
 }
 
 // ---------------------------------------------------------------------------
@@ -637,6 +677,8 @@ int64_t sys_flock(uint64_t fd, uint64_t operation, uint64_t,
         SpinLockAcquire(ProcessFdLock(proc));
         const int result=entry->closing?-EBADF:FlockApply(object->flockLocks,description,op);
         SpinLockRelease(ProcessFdLock(proc));
+        if (!result && op != 8)
+            __atomic_store_n(&entry->file->usedDescriptionLocks, true, __ATOMIC_RELAXED);
         if(result!=-11 || nonblocking)return result;
         if(HasPendingSignals())return -EINTR;
         proc->wakeupTick=ApicTickCount()+1;
@@ -644,17 +686,20 @@ int64_t sys_flock(uint64_t fd, uint64_t operation, uint64_t,
     }
 }
 
-// Final release of a descriptor's open file description: a flock(2) lock it
-// still holds goes with it (Linux: the last close of the description).
+// Final release of an open file description drops both its flock(2) and OFD
+// record locks. In-flight SCM_RIGHTS records use this same finalizer.
 static void ReleaseOpenFile(const FdClaimResult& c)
 {
     if(!c.file)return;
     if(__atomic_fetch_sub(&c.file->refs,1,__ATOMIC_ACQ_REL)!=1)return;
-    if(c.type==FdType::Vnode && c.handle) {
+    if(__atomic_load_n(&c.file->usedDescriptionLocks, __ATOMIC_RELAXED) &&
+       c.type==FdType::Vnode && c.handle) {
         auto* vnode=static_cast<Vnode*>(c.handle);
-        if(auto* object=vnode->ops->file_object?vnode->ops->file_object(vnode):nullptr)
-            if(__atomic_load_n(&object->flockLocks.head,__ATOMIC_ACQUIRE))
-                FlockRelease(object->flockLocks,OpenFileIdentity(c.file));
+        if (auto* object = vnode->ops->file_object ? vnode->ops->file_object(vnode) : nullptr) {
+            const auto identity = OpenFileIdentity(c.file);
+            FileDescriptionLockRelease(object->recordLocks, identity);
+            FileDescriptionLockRelease(object->flockLocks, identity);
+        }
     }
     kfree(c.file);
 }
@@ -677,14 +722,13 @@ int64_t sys_fcntl(uint64_t fd, uint64_t cmd, uint64_t arg,
     if(fde->type==FdType::Path && cmd!=F_DUPFD && cmd!=F_DUPFD_CLOEXEC && cmd!=F_GETFD && cmd!=F_SETFD && cmd!=F_GETFL)return -EBADF;
     switch (static_cast<int>(cmd))
     {
-    case 5: // F_GETLK
-    case 6: // F_SETLK
-    case 7: // F_SETLKW: immediate acquisition only until cancellable waits exist.
-        return FileRecordLock(proc,fde,cmd,arg);
-    case 36: // F_OFD_GETLK: requires shared open-file-description ownership.
-    case 37: // F_OFD_SETLK
-    case 38: // F_OFD_SETLKW
-        return -EINVAL;
+    case F_GETLK:
+    case F_SETLK:
+    case F_SETLKW:
+    case F_OFD_GETLK:
+    case F_OFD_SETLK:
+    case F_OFD_SETLKW:
+        return FileRecordLock(proc, fde, cmd, arg);
     case 1033: // F_ADD_SEALS
     case 1034: { // F_GET_SEALS
         if(fde->type!=FdType::MemFd || !fde->handle)return -EINVAL;
