@@ -138,6 +138,7 @@ static constexpr const char* FeatureRootNames[] = {
     "FEATL0.CFG", "FEATL1.CFG", "FEATR0.CFG",
     "FEATR1.CFG", "FEATJ0.BIN", "FEATJ1.BIN", "FEATHIST.BIN", BROOK_BOOT_APPROVAL_FILE
 };
+static constexpr unsigned BootApprovalRootIndex = sizeof(FeatureRootNames) / sizeof(FeatureRootNames[0]) - 1;
 struct FatFsMountData {
     FATFS fs;
     uint8_t pdrv;
@@ -147,6 +148,7 @@ struct FatFsMountData {
     int deferredCloseError;
     bool intrinsicReadOnly;
     bool bootUpdate;
+    bool guardedApproval;
     uint64_t featureObjects[sizeof(FeatureRootNames) / sizeof(FeatureRootNames[0])];
     bool backgroundDirty;
     uint64_t bootKeyIdentity;
@@ -734,7 +736,9 @@ static void FatRevokeMediaPublicWriteLocked(FatOpenFile* file)
 // runtime writer of these files.
 static bool FatFeatureObject(const FatFsMountData* mount, uint64_t identity)
 {
-    if (!mount->bootUpdate || !identity) return false;
+    if (!identity) return false;
+    if (mount->guardedApproval && identity == mount->featureObjects[BootApprovalRootIndex]) return true;
+    if (!mount->bootUpdate) return false;
     for (const auto reserved : mount->featureObjects)
         if (reserved == identity) return true;
     return false;
@@ -742,8 +746,8 @@ static bool FatFeatureObject(const FatFsMountData* mount, uint64_t identity)
 
 static int FatFeatureMutationName(FatFsMountData* mount, const char* path)
 {
-    if (!mount->bootUpdate) return 0;
-    const auto result = f_object_boot_feature_target(&mount->fs, path);
+    if (!mount->bootUpdate && !mount->guardedApproval) return 0;
+    const auto result = f_object_boot_feature_target(&mount->fs, path, !mount->bootUpdate);
     return result == FR_OK ? 0 : result == FR_DENIED ? -30 : FrToErrno(result);
 }
 
@@ -769,7 +773,7 @@ static int FatPathOpenAllowedLocked(FatFsMountData* mount,const char* path,bool 
     // FatFs f_stat does not accept the volume root, which cannot be a
     // leased file. Permit the subsequent directory-open path to handle it.
     if(path && path[0]==char('0'+mount->pdrv) && path[1]==':' && path[2]=='/' && !path[3])return 0;
-    const bool protectedWrite = writing && mount->bootUpdate;
+    const bool protectedWrite = writing && (mount->bootUpdate || mount->guardedApproval);
     if (protectedWrite) {
         const int guarded = FatFeatureMutationName(mount, path + 2);
         if (guarded) return guarded;
@@ -1579,7 +1583,7 @@ int FatFsGuardInspectReadOnly(uint8_t pdrv,Device* device,const GuardFatProfile&
 #endif
 
 static void FatClassifyBootMediaLocked(FatFsMountData* data);
-static FRESULT FatIndexFeatureObjectsLocked(FatFsMountData* data);
+static FRESULT FatIndexFeatureObjectsLocked(FatFsMountData* data, unsigned first = 0);
 static bool FatFsMount(uint8_t pdrv, void** mountPriv)
 {
     EnsureLock();
@@ -2139,15 +2143,18 @@ static uint64_t FatObjectIdentity(const FF_OBJECT& object)
     return (object.object.attr&AM_DIR)?FatDirectoryIdentityBit|(uint64_t{object.object.sclust}+1):
         uint64_t{object.entry_sector}*(FF_MAX_SS/32)+object.entry_offset/32+1;
 }
-static FRESULT FatIndexFeatureObjectsLocked(FatFsMountData* data)
+static FRESULT FatIndexFeatureObjectsLocked(FatFsMountData* data, unsigned first)
 {
     FF_OBJECT root{};
     const auto rootStatus = f_object_root(&data->fs, &root);
     if (rootStatus != FR_OK) return rootStatus;
-    for (unsigned i = 0; i < sizeof(FeatureRootNames) / sizeof(FeatureRootNames[0]); ++i) {
+    for (unsigned i = first; i <= BootApprovalRootIndex; ++i) {
         FF_OBJECT object{};
         const auto result = f_object_lookup(&root, FeatureRootNames[i], &object);
-        if (result == FR_NO_FILE) continue;
+        if (result == FR_NO_FILE) {
+            data->featureObjects[i] = 0;
+            continue;
+        }
         if (result != FR_OK) return result;
         data->featureObjects[i] = FatObjectIdentity(object);
     }
@@ -3380,8 +3387,11 @@ int FatFsPrivateRecoveryPublishJournalTest(FatPrivateMount* session,bool missing
     auto* data=session->mount;
     KMutexLock(&g_fatLock);
     const bool available=data->pdrv<FF_VOLUMES && !g_fatBackgroundMounts[data->pdrv];
+    const auto approval = available ? FatIndexFeatureObjectsLocked(data, BootApprovalRootIndex) : FR_OK;
+    if (available && approval == FR_OK) data->guardedApproval = true;
     KMutexUnlock(&g_fatLock);
     if(!available)return -16;
+    if(approval != FR_OK)return FrToErrno(approval);
     VfsPath root{},target{};
     int error=VfsPathRoot(&root);
     if(!error)error=VfsPathResolve(root,root,missingTarget?"/media/brook-missing-test-target":"/media/system",&target);

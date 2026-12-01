@@ -1043,7 +1043,26 @@ int main(int argc,char** argv){
         assert(!FatFsUnmount(fixture));
         bootUpdateMount = false;
         assert(FatFsMount(0, &fixture));
+        auto* guardedMount = static_cast<FatFsMountData*>(fixture);
+        assert(FatIndexFeatureObjectsLocked(guardedMount, BootApprovalRootIndex) == FR_OK);
+        guardedMount->guardedApproval = true;
+        VfsObject* guardedRoot = nullptr;
+        VfsObject* approvalObject = nullptr;
+        assert(!FatRootObject(fixture, 0, &guardedRoot));
+        assert(!FatObjectChild(guardedRoot, "BOOTAPRV.BIN", &approvalObject, false));
+        int approvalError = 0;
+        assert(!FatObjectOpen(approvalObject, VFS_O_WRITE, &approvalError) && approvalError == -30);
+        VfsObjectRelease(approvalObject);
+        assert(!FatFsOpen(fixture, 0, "/bootaprv.bin. ", VFS_O_WRITE | VFS_O_TRUNC));
+        assert(FatFsUnlink(fixture, 0, "/BOOTAPRV.BIN") == -30);
+        assert(FatObjectRename(guardedRoot, "BOOTAPRV.BIN", guardedRoot, "MOVED.BIN") == -16);
+        assert(!FatFeatureMutationName(guardedMount, "FEATL0.CFG"));
+        assert(!FatFeatureMutationName(guardedMount, "BOOT0.TBL"));
         assert(f_unlink("0:/" BROOK_BOOT_APPROVAL_FILE) == FR_OK);
+        assert(FatIndexFeatureObjectsLocked(guardedMount, BootApprovalRootIndex) == FR_OK);
+        assert(!FatObjectCreate(guardedRoot, "bootaprv.bin.", VFS_O_WRITE, 0600, &approvalError) &&
+            approvalError == -30);
+        VfsObjectRelease(guardedRoot);
         assert(f_unlink("0:/SETS/0000000000000002") == FR_OK);
         assert(f_unlink("0:/SETS") == FR_OK);
         assert(!FatFsUnmount(fixture));
