@@ -5,6 +5,7 @@
                                           build_rtx_smoke_files.py --update-signer
   status  --session S                     loader set/trial, gate state, PREV payload
   push    --session S --files DIR --key KEY --output NEW_DIR [--restart [--confirm]]
+  stage-loader --session S --files DIR --key KEY --output NEW_DIR
   confirm --session S                     mark the running root set good (drop TRIAL.RUN)
   profile-bootstrap --session S --output DIR
   profile --session S --profile-plan DIR --public-key FILE --output DIR
@@ -23,6 +24,7 @@ own partition only. --restart sends hw_power restart (ACPI reset), waits for a
 new boot id on the same endpoint, attaches a new session and checks the new
 payload ID and the loader's trial state. --confirm then removes TRIAL.RUN so
 the new set stays selected; without it, the next reset falls back to PREV/.
+See docs/rtx-loader-update.md for staging and choosing a separate EFI image.
 Mutations are never retried: inspect receipt.json and the guest job IDs first.
 """
 import argparse, hashlib, json, os, re, socket, struct, sys, time, uuid
@@ -32,6 +34,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT / 'tools'), str(ROOT / 'tools/vm_bridge')]
 
 DOMAIN = b'BROOK-RTX-STICK-MANIFEST-V1\0'
+LOADER_DOMAIN = b'BROOK-RTX-LOADER-MANIFEST-V1\0'
 SEED_LABEL = b'brook-rtx-stick-update-signing-v1\0'
 NAMES = ('EFI/BOOT/BOOTX64.EFI', 'KERNEL/BROOK.ELF', 'INITRD.IMG', 'BROOK.CFG', 'README.TXT', 'manifest.json', 'SET.BIN')
 UPDATE, STICK = 2, 3
@@ -117,7 +120,7 @@ def install_timeout(blobs):
 
 
 def stream_set(host, port, operator, boot, tx, manifest, signature, blobs, *, tamper=None, replies=None,
-               final_timeout=300):
+               final_timeout=300, loader=False):
     """One upload; tamper is for negative tests only ('signature' or 'file').
 
     replies is filled in place so a caller keeps the lines received before a
@@ -127,7 +130,7 @@ def stream_set(host, port, operator, boot, tx, manifest, signature, blobs, *, ta
     with socket.create_connection((host, port), timeout=30) as connection:
         connection.settimeout(180)
         stream, _ = binary_stream(connection, operator, UPDATE, STICK, boot, tx)
-        stream.sendall(b'BRRTXUP1' + boot.encode() + tx.encode())
+        stream.sendall((b'BRRTXLD1' if loader else b'BRRTXUP1') + boot.encode() + tx.encode())
         replies.append(line(stream))
         if replies[-1].get('state') != 'ready':
             return replies
@@ -138,13 +141,13 @@ def stream_set(host, port, operator, boot, tx, manifest, signature, blobs, *, ta
         if replies[-1].get('state') != 'manifest_ok':
             return replies
         for index, data in enumerate(blobs):
-            if tamper == 'file' and index == 1:
+            if tamper == 'file' and index == (0 if loader else 1):
                 data = data[:-1] + bytes([data[-1] ^ 0xff])
             stream.sendall(data)
         replies.append(line(stream))
         if replies[-1].get('state') != 'staged':
             return replies
-        stream.sendall(b'ACTIVATE')
+        stream.sendall(b'STAGEEFI' if loader else b'ACTIVATE')
         finish_request(stream)
         stream.settimeout(final_timeout)
         replies.append(line(stream))
@@ -342,12 +345,12 @@ class Run:
                   slot_manifest=str(out) if out else None)
         return self.receipt
 
-    def push(self, session, files, key_file, upload_port, restart, confirm, boot_timeout, tamper=None):
+    def push(self, session, files, key_file, upload_port, restart, confirm, boot_timeout, tamper=None, *, loader=False):
         blobs, manifest = load_set(files)
         payload_id = manifest['payload_id']
         key = signing_key(key_file)
         binary = binary_manifest(blobs, payload_id, manifest.get('commit', ''))
-        signature = sign(key, binary)
+        signature = key.sign(LOADER_DOMAIN + binary).signature if loader else sign(key, binary)
         data = self.bridge.load_session(session)
         if data.get('auth_mode') != 'v3':
             raise RuntimeError('stick updates require a v3 session')
@@ -363,10 +366,13 @@ class Run:
         self.save(state='prepared', session=session, guest_boot_id=boot, transaction_id=tx, files=str(Path(files).resolve()),
                   payload_id=payload_id, manifest_sha256=hashlib.sha256(binary).hexdigest(),
                   file_sha256={n: hashlib.sha256(b).hexdigest() for n, b in zip(NAMES, blobs)},
-                  signer_public=key.verify_key.encode().hex(), tamper=tamper)
+                  signer_public=key.verify_key.encode().hex(), tamper=tamper, mode='loader' if loader else 'set')
         self.save(before=self.status(session))
         ident = tx
-        self.bridge.guest_run(session, ident, ['/boot/HWRTXUP.ELF', boot, tx], cwd='/tmp', uid=0, wait_s=2)
+        argv = ['/boot/HWRTXUP.ELF', boot, tx]
+        if loader:
+            argv.append('--loader')
+        self.bridge.guest_run(session, ident, argv, cwd='/tmp', uid=0, wait_s=2)
         end = time.monotonic() + 60
         while True:
             job = self.bridge.job(session, ident, wait_s=2)
@@ -377,11 +383,12 @@ class Run:
             time.sleep(0.1)
         self.save(state='receiver_listening')
         replies = []
-        final_timeout = install_timeout(blobs)
+        upload_blobs = blobs[:1] if loader else blobs
+        final_timeout = install_timeout(upload_blobs)
         started = time.monotonic()
         try:
-            stream_set(data['host'], upload_port, operator, boot, tx, binary, signature, blobs, tamper=tamper,
-                       replies=replies, final_timeout=final_timeout)
+            stream_set(data['host'], upload_port, operator, boot, tx, binary, signature, upload_blobs, tamper=tamper,
+                       replies=replies, final_timeout=final_timeout, loader=loader)
         except (OSError, ConnectionError, ValueError, RuntimeError) as error:
             self.save(upload_error=str(error))
         self.save(state='upload_finished', replies=replies, upload_seconds=round(time.monotonic() - started, 1),
@@ -399,6 +406,14 @@ class Run:
         final = replies[-1] if replies else {}
         after = self.status(session)
         self.save(after=after)
+        if loader:
+            expected = 'EFI/BOOT/B' + hashlib.sha256(blobs[0]).hexdigest().upper() + '.EFI'
+            reported = f'HWRTXUP_LOADER_STAGED path={expected} transaction={tx}' in stdout.splitlines()
+            ok = (job.get('state') == 'completed' and job.get('exit', {}).get('code') == 0 and reported and
+                  final.get('state') == 'updated' and final.get('loader_path') == expected and
+                  final.get('verified') is True and final.get('boot_selection_changed') is False)
+            self.save(state='loader_staged' if ok else 'needs_inspection', update=final)
+            return self.receipt
         job_updated = job.get('state') == 'completed' and job.get('exit', {}).get('code') == 0 and \
             f'HWRTXUP_UPDATED payload={payload_id} ' in stdout
         if job_updated and final.get('state') != 'updated':
@@ -477,6 +492,12 @@ def main():
     s.add_argument('--restart', action='store_true'); s.add_argument('--confirm', action='store_true')
     s.add_argument('--boot-timeout-s', type=int, default=180)
     s.add_argument('--tamper', choices=['signature', 'file'], help=argparse.SUPPRESS)
+    s = sub.add_parser('stage-loader', help='stage a signed EFI candidate without changing firmware boot selection')
+    s.add_argument('--session', required=True); s.add_argument('--files', type=Path, required=True)
+    s.add_argument('--key', type=Path, required=True); s.add_argument('--output', type=Path, required=True)
+    s.add_argument('--upload-port', type=int, default=1235)
+    s.add_argument('--tamper', choices=['signature', 'file'], help=argparse.SUPPRESS)
+    s.set_defaults(restart=False, confirm=False, boot_timeout_s=180)
     a = p.parse_args()
     if a.command == 'signer-public':
         print(signing_key(a.key).verify_key.encode().hex())
@@ -509,7 +530,8 @@ def main():
     if a.confirm and not a.restart:
         p.error('--confirm needs --restart (confirm a set only after it booted)')
     try:
-        receipt = run.push(a.session, a.files, a.key, a.upload_port, a.restart, a.confirm, a.boot_timeout_s, a.tamper)
+        receipt = run.push(a.session, a.files, a.key, a.upload_port, a.restart, a.confirm, a.boot_timeout_s, a.tamper,
+                           loader=a.command == 'stage-loader')
     except Exception as error:
         run.save(state='needs_inspection', error=str(error))
         print(json.dumps({'state': 'needs_inspection', 'error': str(error),
@@ -517,7 +539,7 @@ def main():
         sys.exit(1)
     print(json.dumps({k: receipt.get(k) for k in ('state', 'payload_id', 'update', 'new_session', 'new_payload_id',
                                                   'new_status', 'confirm')}, indent=2))
-    sys.exit(0 if receipt['state'] in ('updated', 'new_boot_verified', 'confirmed') else 1)
+    sys.exit(0 if receipt['state'] in ('updated', 'new_boot_verified', 'confirmed', 'loader_staged') else 1)
 
 
 if __name__ == '__main__':
