@@ -1,0 +1,228 @@
+#pragma once
+#include <stddef.h>
+#include <stdint.h>
+#include "payload.h"
+
+namespace brook::features {
+
+enum class Phase { Boot, Runtime };
+enum class Platform { Any, Nvidia, Intel };
+enum class Kind { Switch, Choice, Unsigned, Programs };
+
+struct Flag {
+    const char* name;
+    const char* description;
+    Phase phase;
+    Platform platform;
+    Kind kind;
+    const char* currentDefault;
+    const char* rtxDailyDefault; // null inherits currentDefault
+    const char* choices;        // choices are separated by '|'
+    uint32_t limit;
+};
+
+// Defaults for the authoritative integrated RTX profile are from i29pb16.
+// Generic images retain the policies of their respective existing consumers.
+inline constexpr Flag kFlags[] = {
+    {"nv-drm-bar1-mode", "CPU mapping of NVIDIA VRAM", Phase::Boot, Platform::Nvidia,
+     Kind::Choice, "legacy", "pool", "legacy|strict|pool|aperture", 0},
+    {"nv-drm-bar1-programs", "Programs allowed to use the BAR1 pool", Phase::Boot, Platform::Nvidia,
+     Kind::Programs, "", "bg3", nullptr, 256},
+    {"nv-drm-bar1-max-bo-kib", "Maximum single BAR1 pool allocation in KiB", Phase::Boot, Platform::Nvidia,
+     Kind::Unsigned, "0", "16384", nullptr, 1048576},
+    {"nv-drm-pages", "Maximum NVIDIA VRAM GPU page size", Phase::Boot, Platform::Nvidia,
+     Kind::Choice, "4k", nullptr, "4k|64k|2m", 0},
+    {"nv-drm-completion-irq", "NVIDIA fence completion interrupt", Phase::Boot, Platform::Nvidia,
+     Kind::Switch, "off", nullptr, nullptr, 0},
+    {"nv-drm-gart-l2cache", "GPU caching for NVIDIA system-memory buffers", Phase::Boot, Platform::Nvidia,
+     Kind::Switch, "off", nullptr, nullptr, 0},
+    {"nv-drm-tiled-bo", "Advertise tiled NVIDIA buffer allocations", Phase::Boot, Platform::Nvidia,
+     Kind::Switch, "off", nullptr, nullptr, 0},
+    {"nv-glass", "NVIDIA hardware desktop compositor", Phase::Boot, Platform::Nvidia,
+     Kind::Switch, "off", "on", nullptr, 0},
+    {"nv-glass-priority", "Prioritize desktop compositor GPU submissions", Phase::Boot, Platform::Nvidia,
+     Kind::Switch, "off", "on", nullptr, 0},
+    {"nv-gpu-perf-hold", "NVIDIA performance-level hold policy", Phase::Runtime, Platform::Nvidia,
+     Kind::Choice, "display", nullptr, "off|display|busy", 0},
+    {"nv-gpu-perf-hold-min", "Maximum continuous performance hold in minutes", Phase::Runtime, Platform::Nvidia,
+     Kind::Unsigned, "0", nullptr, nullptr, 240},
+    {"nv-disp-underflow", "NVIDIA display underflow policy", Phase::Boot, Platform::Nvidia,
+     Kind::Choice, "red", nullptr, "off|red", 0},
+    {"nv-disp-usage-bounds", "Experimental NVIDIA scanout budgets", Phase::Boot, Platform::Nvidia,
+     Kind::Switch, "off", nullptr, nullptr, 0},
+    {"nv-disp-rm", "Experimental RM-owned NVIDIA modeset", Phase::Boot, Platform::Nvidia,
+     Kind::Switch, "off", nullptr, nullptr, 0},
+    {"nv-dp-reconnect", "Recover a lost DisplayPort link without rebooting", Phase::Boot, Platform::Nvidia,
+     Kind::Switch, "off", nullptr, nullptr, 0},
+    {"nv-drm-gpu-stats", "NVIDIA job timing and occupancy counters", Phase::Runtime, Platform::Nvidia,
+     Kind::Switch, "off", nullptr, nullptr, 0},
+    {"dell-gpu-prompt-wake", "Prompt Intel GPU completion wakeups", Phase::Boot, Platform::Intel,
+     Kind::Switch, "on", nullptr, nullptr, 0},
+    {"page-cache", "Unified file content cache", Phase::Boot, Platform::Any,
+     Kind::Switch, "off", nullptr, nullptr, 0},
+    {"page-cache-writes", "Unified page cache writeback", Phase::Boot, Platform::Any,
+     Kind::Switch, "off", nullptr, nullptr, 0},
+    {"storage-barriers", "Flush between durable storage checkpoint phases", Phase::Boot, Platform::Any,
+     Kind::Switch, "on", nullptr, nullptr, 0},
+    {"ext2-stream-io", "Sequential read-ahead on ext2", Phase::Boot, Platform::Any,
+     Kind::Switch, "off", "on", nullptr, 0},
+    {"ext2-writeback-mib", "Ext2 write-behind memory budget in MiB", Phase::Boot, Platform::Any,
+     Kind::Unsigned, "0", "16", nullptr, 1024},
+    {"usb-uas", "USB Attached SCSI storage transport", Phase::Boot, Platform::Any,
+     Kind::Switch, "off", "on", nullptr, 0},
+    {"lock-watch", "Record long kernel lock holds", Phase::Boot, Platform::Any,
+     Kind::Switch, "off", nullptr, nullptr, 0},
+};
+
+constexpr size_t kFlagCount = sizeof(kFlags) / sizeof(kFlags[0]);
+struct Text {
+    const char* data = nullptr;
+    size_t size = 0;
+};
+inline size_t Length(const char* s) {
+    size_t n = 0;
+    while (s[n]) ++n;
+    return n;
+}
+inline bool Matches(Text text, Text other) {
+    if (text.size != other.size) return false;
+    for (size_t i = 0; i < text.size; ++i)
+        if (text.data[i] != other.data[i]) return false;
+    return true;
+}
+inline bool Matches(Text text, const char* literal) {
+    return Matches(text, Text{literal, Length(literal)});
+}
+inline const char* Default(const Flag& flag, bool rtxDaily) {
+    return rtxDaily && flag.rtxDailyDefault ? flag.rtxDailyDefault : flag.currentDefault;
+}
+inline size_t Lookup(Text name) {
+    for (size_t i = 0; i < kFlagCount; ++i)
+        if (Matches(name, kFlags[i].name)) return i;
+    return kFlagCount;
+}
+inline bool ProgramChar(char c) {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+           (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '.';
+}
+inline bool ValidateValue(const Flag& flag, Text value) {
+    switch (flag.kind) {
+    case Kind::Switch:
+        return Matches(value, "on") || Matches(value, "off");
+    case Kind::Choice:
+        for (const char* p = flag.choices; *p;) {
+            const char* end = p;
+            while (*end && *end != '|') ++end;
+            if (Matches(value, Text{p, size_t(end - p)})) return true;
+            p = *end ? end + 1 : end;
+        }
+        return false;
+    case Kind::Unsigned: {
+        if (!value.size || (value.size > 1 && value.data[0] == '0')) return false;
+        uint64_t number = 0;
+        for (size_t i = 0; i < value.size; ++i) {
+            const char c = value.data[i];
+            if (c < '0' || c > '9') return false;
+            number = number * 10 + (c - '0');
+            if (number > flag.limit) return false;
+        }
+        return true;
+    }
+    case Kind::Programs: {
+        if (value.size > flag.limit) return false;
+        size_t part = 0;
+        for (size_t i = 0; i < value.size; ++i) {
+            const char c = value.data[i];
+            if (c == ',') {
+                if (!part) return false;
+                part = 0;
+            } else if (!ProgramChar(c) || ++part > 64) {
+                return false;
+            }
+        }
+        return !value.size || part != 0;
+    }
+    }
+    return false;
+}
+
+// A configuration points into its validated immutable backing record.
+// An empty present value is distinct from an absent key.
+struct Config {
+    uint64_t generation = 0;
+    Text saved[kFlagCount]{};
+    const uint8_t* raw = nullptr;
+    size_t bytes = 0;
+};
+enum class Error { None, Missing, Format, Target, Signature, Key, Value, Duplicate };
+
+// "BRKFEAT1" is the signed domain and format version. Header fields are LE
+// generation[8], ESP GUID[16], payload size[4], reserved zero[4]. The final
+// 64 bytes are the Ed25519 signature of the header plus exact payload.
+inline constexpr size_t kHeaderBytes = 40, kSignatureBytes = 64, kPayloadMax = 4096;
+inline constexpr size_t kRecordMax = kHeaderBytes + kPayloadMax + kSignatureBytes;
+struct Record { const uint8_t* data; size_t size; };
+using Verify = bool (*)(void* context, const uint8_t* message, size_t size, const uint8_t* signature);
+
+inline Error ParseRecord(Record record, const uint8_t esp[16], Verify verify, void* ctx, Config& result) {
+    result = {};
+    const auto* data = record.data;
+    if (!data || !record.size) return Error::Missing;
+    if (record.size < kHeaderBytes + kSignatureBytes || record.size > kRecordMax ||
+        !BrookUpdateEqual(data, reinterpret_cast<const uint8_t*>("BRKFEAT1"), 8) ||
+        !BrookUpdateGet64(data + 8) || BrookUpdateGet32(data + 36)) return Error::Format;
+    const size_t payload = BrookUpdateGet32(data + 32);
+    if (payload != record.size - kHeaderBytes - kSignatureBytes) return Error::Format;
+    if (!BrookUpdateEqual(data + 16, esp, 16)) return Error::Target;
+    const size_t message = kHeaderBytes + payload;
+    if (!verify || !verify(ctx, data, message, data + message)) return Error::Signature;
+
+    Config parsed{};
+    const auto* text = reinterpret_cast<const char*>(data);
+    for (size_t start = kHeaderBytes; start < message;) {
+        size_t equal = start;
+        while (equal < message && text[equal] != '=' && text[equal] != '\n') ++equal;
+        if (equal == message || text[equal] != '=') return Error::Format;
+        const size_t index = Lookup({text + start, equal - start});
+        if (index == kFlagCount) return Error::Key;
+        if (parsed.saved[index].data) return Error::Duplicate;
+        size_t end = equal + 1;
+        while (end < message && text[end] != '\n') ++end;
+        if (end == message) return Error::Format;
+        const Text value{text + equal + 1, end - equal - 1};
+        if (!ValidateValue(kFlags[index], value)) return Error::Value;
+        parsed.saved[index] = value;
+        start = end + 1;
+    }
+    parsed.generation = BrookUpdateGet64(data + 8);
+    parsed.raw = data;
+    parsed.bytes = record.size;
+    result = parsed;
+    return Error::None;
+}
+
+struct Selection {
+    Config overrides;
+    Error first = Error::Missing;
+    Error second = Error::Missing;
+    bool conflict = false;
+};
+inline Selection Select(Record a, Record b, const uint8_t esp[16], Verify verify, void* ctx, bool safeBoot) {
+    Selection selected{};
+    if (safeBoot) return selected;
+    Config second{};
+    selected.first = ParseRecord(a, esp, verify, ctx, selected.overrides);
+    selected.second = ParseRecord(b, esp, verify, ctx, second);
+    if (selected.overrides.generation == second.generation && second.generation) {
+        if (selected.overrides.bytes != second.bytes ||
+            !BrookUpdateEqual(selected.overrides.raw, second.raw, second.bytes)) {
+            selected.overrides = {};
+            selected.conflict = true;
+        }
+    } else if (second.generation > selected.overrides.generation) {
+        selected.overrides = second;
+    }
+    return selected;
+}
+
+} // namespace brook::features
