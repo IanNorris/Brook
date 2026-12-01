@@ -2,8 +2,10 @@
 #include <cstring>
 #include <string_view>
 #include <vector>
+#include <utility>
 
 #include "../../shared/update/feature_flag_boot.h"
+#include "../../shared/update/feature_flag_journal_io.h"
 #include "monocypher-ed25519.h"
 
 using namespace brook::features;
@@ -237,6 +239,100 @@ void TornTrialJournal() {
     assert(!DecodeJournal({started, sizeof(started)}).revision);
 }
 
+struct JournalStorage {
+    enum class Failure { None, Read, Write, Flush, Verify, CorruptReadback };
+    std::vector<uint8_t> files[2];
+    Failure failure = Failure::None;
+    unsigned writes = 0;
+
+    JournalIo Io() {
+        return {this,
+            [](void* context, unsigned slot, JournalBytes& out, size_t& size) {
+                const auto& self = *static_cast<JournalStorage*>(context);
+                if (self.failure == Failure::Read ||
+                    (self.failure == Failure::Verify && self.writes))
+                    return JournalRead::Error;
+                const auto& bytes = self.files[slot];
+                size = bytes.size();
+                if (!size) return JournalRead::Missing;
+                if (size <= sizeof(out)) {
+                    memcpy(out, bytes.data(), size);
+                    if (self.failure == Failure::CorruptReadback && self.writes) out[0] ^= 1;
+                }
+                return JournalRead::Present;
+            },
+            [](void* context, unsigned slot, const JournalBytes& bytes) {
+                auto& self = *static_cast<JournalStorage*>(context);
+                ++self.writes;
+                const size_t length = self.failure == Failure::Write ? sizeof(bytes) / 2 : sizeof(bytes);
+                self.files[slot].assign(bytes, bytes + length);
+                return self.failure != Failure::Write;
+            },
+            [](void* context) {
+                return static_cast<JournalStorage*>(context)->failure != Failure::Flush;
+            }};
+    }
+};
+
+void JournalCommit() {
+    const auto candidate = TrialRef(1, "nv-drm-pages=64k\n");
+    TrialState pending{};
+    assert(Stage(pending, candidate));
+    JournalStorage initial;
+    assert(PersistJournal(initial.Io(), {}, pending) == JournalWrite::Committed);
+    assert(DecodeJournal(View(initial.files[0])).revision == 1 && initial.files[1].empty());
+    initial.writes = 0;
+
+    const Journal expected{1, pending};
+    const auto plan = PlanBoot(pending, candidate, 123, BootMode::Normal);
+    const auto committed = PersistJournal(initial.Io(), expected, plan.next);
+    assert(committed == JournalWrite::Committed);
+    assert(DecodeJournal(View(initial.files[1])).trial.phase == TrialPhase::Booting);
+    assert(Same(Effective(plan, committed == JournalWrite::Committed), candidate));
+    const auto original = initial.files[0];
+    assert(PersistJournal(initial.Io(), expected, plan.next) == JournalWrite::Stale);
+    assert(initial.files[0] == original && initial.writes == 1);
+
+    auto kept = plan.next;
+    assert(Keep(kept, candidate, 123, {120000, true, false}));
+    auto conflict = initial;
+    JournalBytes alternate{};
+    assert(EncodeJournal({2, kept}, alternate));
+    conflict.files[0].assign(alternate, alternate + sizeof(alternate));
+    assert(PersistJournal(conflict.Io(), {2, plan.next}, kept) == JournalWrite::Stale);
+    assert(conflict.writes == 1);
+    assert(PersistJournal(initial.Io(), {2, plan.next}, kept) == JournalWrite::Committed);
+    assert(DecodeJournal(View(initial.files[0])).trial.phase == TrialPhase::Kept);
+    assert(DecodeJournal(View(initial.files[1])).revision == 2);
+
+    for (const auto& failure : {
+        std::pair{JournalStorage::Failure::Read, JournalWrite::ReadFailed},
+        std::pair{JournalStorage::Failure::Write, JournalWrite::WriteFailed},
+        std::pair{JournalStorage::Failure::Flush, JournalWrite::FlushFailed},
+        std::pair{JournalStorage::Failure::Verify, JournalWrite::VerifyFailed},
+        std::pair{JournalStorage::Failure::CorruptReadback, JournalWrite::VerifyFailed}}) {
+        JournalStorage broken;
+        broken.files[0] = original;
+        broken.failure = failure.first;
+        const auto written = PersistJournal(broken.Io(), expected, plan.next);
+        assert(written == failure.second);
+        assert(!Effective(plan, written == JournalWrite::Committed).generation);
+        assert(broken.files[0] == original);
+        if (failure.first == JournalStorage::Failure::Write) {
+            assert(!DecodeJournal(View(broken.files[1])).revision);
+            broken.failure = JournalStorage::Failure::None;
+            assert(PersistJournal(broken.Io(), expected, plan.next) == JournalWrite::Committed);
+            assert(DecodeJournal(View(broken.files[1])).revision == 2);
+        }
+    }
+
+    JournalStorage invalid;
+    invalid.files[0] = {1};
+    assert(PersistJournal(invalid.Io(), {}, pending) == JournalWrite::Invalid);
+    assert(PersistJournal(invalid.Io(), {UINT64_MAX, pending}, pending) == JournalWrite::Invalid);
+    assert(!invalid.writes);
+}
+
 void BootHandoff() {
     brook::BootFeatureFiles files{};
     auto& good = files.local[0];
@@ -280,5 +376,6 @@ int main() {
     Recovery();
     ProvisionalBoot();
     TornTrialJournal();
+    JournalCommit();
     BootHandoff();
 }
