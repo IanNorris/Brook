@@ -74,6 +74,9 @@
 #include "process.h"
 #include "serial.h"
 #include "pci.h"
+#include "ahci_completion.h" // shared PCI MSI capability layout
+#include "idt.h"
+#include "irq_wrapper.h"
 #include "acpi.h"
 #include "boot_resource_map.h"
 #include "memory/virtual_memory.h"
@@ -234,6 +237,7 @@ bool g_ceActiveFlag = false;   // mirrors g_cePresentState.active for Status (de
 struct AutostartState { const char* status = "not run"; uint64_t start_ms = 0, p4_us = 0, ce_us = 0; } g_autostart;
 bool PathExists(const char* path) { auto* f = VfsOpen(path, VFS_O_STREAM); if (!f) return false; VfsRelease(f); return true; }
 bool g_p3Done = false, g_finiDone = false, g_p4Done = false;   // latched at arm (the first write)
+void StopCompletionIrq();
 bool g_rmRunning = false;                    // GSP-RM reached INIT_DONE this boot
 uint64_t g_flushPage = 0; uint32_t g_flushRegBefore = 0, g_flushRegAfter = 0;   // SysmemFlushPageInit
 DmaBuf g_dma;                                 // 16 contiguous pages, kept for the boot
@@ -860,6 +864,7 @@ FiniOutcome FiniCore(uint64_t rm_budget_us) {
     x.rm = g_rmRunning;
     if (x.rm) {   // GSP-RM is up (p4 this boot): UNLOADING_GUEST_DRIVER first, then the P3b sequence
         uint32_t ceFreed = 0;
+        StopCompletionIrq();
         NvDrmRetract();                                           // renderD130 refuses new opens before RM goes away
         (void)CePresentStop(rm_budget_us > 2000000, &ceFreed);   // no CE submissions once RM starts to unload
         (void)GrStopLive();                                       // GR scrubber WAR teardown + free (nouveau order)
@@ -3954,9 +3959,11 @@ bool NvdChannelSubmit(uint32_t chan, const uint64_t* va, const uint32_t* dw,
     SpinLockRelease(lock);
     return ok;
 }
+bool g_completionMsiNotify = false;
 bool NvdChanSubmit(void*, uint32_t chan, const uint64_t* va, const uint32_t* dw,
                    const uint8_t* np, uint32_t n, uint32_t seq) {
-    return NvdChannelSubmit(chan, va, dw, np, n, seq, false);
+    return NvdChannelSubmit(chan, va, dw, np, n, seq,
+                            __atomic_load_n(&g_completionMsiNotify, __ATOMIC_ACQUIRE));
 }
 uint32_t NvdChanCompleted(void*, uint32_t chan) {
     if (chan >= nvd::kMaxChans || !nvd::g_chan[chan].used) return 0;
@@ -4008,6 +4015,7 @@ uint32_t ReadCompletionLeaf(uint32_t vector) {
     return status;
 }
 
+uint32_t g_testedCompletionVector = ~0u;
 void GrVas2(uint32_t nchan, bool priv = false, const GrCompletionRoute* route = nullptr) {
     namespace h = rm570::host;
     Out o;
@@ -4106,6 +4114,7 @@ void GrVas2(uint32_t nchan, bool priv = false, const GrCompletionRoute* route = 
         }
     }
 out:
+    if (route && done_ok == 2 && !strcmp(status, "ok")) g_testedCompletionVector = route->vector;
     o.ks("status", status); o.kd("passes_ok", done_ok); o.kh("sample", sample);
     for (uint32_t k = 0; k < made; ++k) { o.k(k ? "chid1" : "chid0"); o.dec(nvd::g_chan[ch[k]].chid); }
     for (uint32_t k = made; k-- > 0;) NvdChanDestroy(nullptr, ch[k]);
@@ -4222,6 +4231,7 @@ void VramDumpVerb(const char* args) {
     DebugChannelSend(b);
 }
 void CompletionRouteVerb(bool submit = false);
+void CompletionMsiVerb(int operation);
 }  // namespace
 
 bool NvGspHandle(const char* command) {
@@ -4261,6 +4271,12 @@ bool NvGspHandle(const char* command) {
     else if (!strcmp(verb, "gpu completion probe")) {
         if (DebugChannelReplyAuthenticated() && MarkerSet("/etc/nv-drm-completion-irq"))
             CompletionRouteVerb(true);
+        else DebugChannelSend("{\"nv_gsp\":\"error\",\"msg\":\"authenticated operator and completion IRQ marker required\"}\n");
+    }
+    else if (!strcmp(verb, "gpu completion status")) CompletionMsiVerb(0);
+    else if (!strcmp(verb, "gpu completion arm") || !strcmp(verb, "gpu completion disarm")) {
+        if (DebugChannelReplyAuthenticated() && MarkerSet("/etc/nv-drm-completion-irq"))
+            CompletionMsiVerb(!strcmp(verb, "gpu completion arm") ? 1 : -1);
         else DebugChannelSend("{\"nv_gsp\":\"error\",\"msg\":\"authenticated operator and completion IRQ marker required\"}\n");
     }
     else if (!strncmp(verb, "gpu stats ", 10)) NvdGpuStatsVerb(verb + 10);
@@ -4389,6 +4405,176 @@ GrCompletionRoute ReadCompletionRoute(uint32_t& status, uint32_t& count, bool& r
     return route;
 }
 
+constexpr uint8_t kNvCompletionMsi = 67;
+struct CompletionMsi {
+    Gpu gpu;
+    PciMsiLayout layout;
+    uint8_t cap;
+    uint16_t command, control, data;
+    uint32_t address, upper, mask;
+    volatile uint32_t *topEnable, *topDisable, *leaf, *leafEnable, *leafDisable;
+    uint32_t topBit, leafBit;
+    bool ownLeaf, installed;
+};
+CompletionMsi g_completionMsi{};
+IrqSpinLock g_completionMsiLock;
+uint64_t g_completionInterrupts = 0, g_completionRejected = 0;
+uint64_t g_completionIrqTick = 0;
+uint32_t g_completionIrqThisTick = 0;
+
+extern "C" void NvCompletionIsrInner() {
+    const auto flags = IrqSpinLockAcquire(&g_completionMsiLock);
+    const auto& irq = g_completionMsi;
+    if (irq.installed && __atomic_load_n(&g_completionMsiNotify, __ATOMIC_RELAXED)) {
+        const uint32_t pending = *irq.leaf;
+        const uint64_t tick = ApicTickCount();
+        if (tick != g_completionIrqTick) {
+            g_completionIrqTick = tick;
+            g_completionIrqThisTick = 0;
+        }
+        if (pending != ~0u && (pending & irq.leafBit) && ++g_completionIrqThisTick <= 128) {
+            *irq.topDisable = irq.topBit;
+            *irq.leaf = irq.leafBit;
+            *irq.topEnable = irq.topBit;
+            (void)*irq.topEnable;
+            ++g_completionInterrupts;
+            NvDrmCompletionIrqNotify();
+        } else {
+            // Poll if the source is unexpected or produces an interrupt storm.
+            *irq.topDisable = irq.topBit;
+            (void)*irq.topEnable;
+            PciConfigWrite16(irq.gpu.bus, irq.gpu.dev, irq.gpu.fn, irq.cap + 2, irq.control);
+            __atomic_store_n(&g_completionMsiNotify, false, __ATOMIC_RELEASE);
+            ++g_completionRejected;
+            NvDrmCompletionIrqSetActive(false);
+        }
+    }
+    IrqSpinLockRelease(&g_completionMsiLock, flags);
+    ApicSendEoi();
+}
+IRQ_NAKED_HANDLER(NvCompletionIsr, NvCompletionIsrInner)
+
+void StopCompletionIrq() {
+    const auto flags = IrqSpinLockAcquire(&g_completionMsiLock);
+    auto& irq = g_completionMsi;
+    if (irq.installed) {
+        __atomic_store_n(&g_completionMsiNotify, false, __ATOMIC_RELEASE);
+        *irq.topDisable = irq.topBit;
+        if (irq.ownLeaf) *irq.leafDisable = irq.leafBit;
+        (void)*irq.topEnable;
+        const auto b = irq.gpu.bus, d = irq.gpu.dev, f = irq.gpu.fn;
+        PciConfigWrite16(b, d, f, irq.cap + 2, irq.control);
+        PciConfigWrite32(b, d, f, irq.cap + 4, irq.address);
+        if (irq.layout.upper) PciConfigWrite32(b, d, f, irq.layout.upper, irq.upper);
+        PciConfigWrite16(b, d, f, irq.layout.data, irq.data);
+        if (irq.layout.mask) PciConfigWrite32(b, d, f, irq.layout.mask, irq.mask);
+        PciConfigWrite16(b, d, f, 4, irq.command);
+        irq.installed = false;
+        NvDrmCompletionIrqSetActive(false);
+    }
+    IrqSpinLockRelease(&g_completionMsiLock, flags);
+}
+
+const char* ArmCompletionIrq(const GrCompletionRoute& route) {
+    if (!NvDrmNodeEnabled()) return "renderD130 is unavailable";
+    if (!route.notificationTree || route.vector != g_testedCompletionVector)
+        return "route needs a successful completion probe on this boot";
+    if (g_completionMsi.installed) return "disarm the previous attempt first";
+    CompletionMsi irq{};
+    if (!FindGpu(irq.gpu) || irq.gpu.bar0 != g_bus.bar0) return "GPU PCI function mismatch";
+    const auto b = irq.gpu.bus, d = irq.gpu.dev, f = irq.gpu.fn;
+    irq.command = PciConfigRead16(b, d, f, 4);
+    if (!(PciConfigRead16(b, d, f, 6) & (1u << 4))) return "PCI has no capability list";
+    uint8_t cap = PciConfigRead8(b, d, f, 0x34);
+    for (unsigned hops = 0; cap >= 0x40 && cap <= 0xfc && !(cap & 3) && hops < 48; ++hops) {
+        const uint8_t id = PciConfigRead8(b, d, f, cap);
+        if (id == 0x11 && (PciConfigRead16(b, d, f, cap + 2) & 0x8000))
+            return "PCI MSI-X is already enabled";
+        if (id == 5) {
+            if (irq.cap) return "duplicate MSI capability";
+            irq.cap = cap;
+        }
+        cap = PciConfigRead8(b, d, f, cap + 1);
+    }
+    if (cap || !irq.cap) return "MSI capability list invalid or absent";
+    irq.control = PciConfigRead16(b, d, f, irq.cap + 2);
+    if ((irq.control & 1) || !PciMsiRegisters(irq.cap, irq.control, irq.layout))
+        return "MSI is already enabled or unavailable";
+
+    const uint32_t leafStatus = TuringVfnLeafStatus(route.vector);
+    const uint32_t pairedLeaves = TuringVfnLeafStatus(route.vector & ~63u);
+    irq.topBit = TuringVfnTopMask(route.vector);
+    irq.leafBit = TuringVfnLeafMask(route.vector);
+    SpinLock* lock = NvAuxSharedLock();
+    SpinLockAcquire(lock);
+    irq.topEnable = g_bus.Map(kVfnTopEnable);
+    irq.topDisable = g_bus.Map(kVfnTopDisable);
+    irq.leaf = g_bus.Map(leafStatus);
+    irq.leafEnable = g_bus.Map(leafStatus + 0x200);
+    irq.leafDisable = g_bus.Map(leafStatus + 0x400);
+    auto* topPending = g_bus.Map(kVfnTopStatus);
+    auto* lowEnable = g_bus.Map(pairedLeaves + 0x200);
+    auto* highEnable = g_bus.Map(pairedLeaves + 0x204);
+    // TU104 NV_PMC_INTR_EN, as well as the VFN gate, can feed host PCI delivery.
+    const uint32_t pmcEnabled = g_bus.rd32(0x140) | g_bus.rd32(0x144);
+    SpinLockRelease(lock);
+    if (pmcEnabled) return "legacy PMC interrupt delivery is already enabled";
+    if (!irq.topEnable || !irq.topDisable || !irq.leaf || !irq.leafEnable || !irq.leafDisable ||
+        !topPending || !lowEnable || !highEnable) return "VFN MMIO unavailable";
+    if (!CanOwnCompletionTree(route.vector, *irq.topEnable, *topPending, *lowEnable, *highEnable))
+        return "VFN CPU interrupt tree already in use";
+    irq.ownLeaf = !(*irq.leafEnable & irq.leafBit);
+    irq.address = PciConfigRead32(b, d, f, irq.cap + 4);
+    if (irq.layout.upper) irq.upper = PciConfigRead32(b, d, f, irq.layout.upper);
+    irq.data = PciConfigRead16(b, d, f, irq.layout.data);
+    if (irq.layout.mask) irq.mask = PciConfigRead32(b, d, f, irq.layout.mask);
+    irq.installed = true;
+    const auto flags = IrqSpinLockAcquire(&g_completionMsiLock);
+    g_completionMsi = irq;
+    g_completionIrqTick = ApicTickCount();
+    g_completionIrqThisTick = 0;
+    IdtInstallHandler(kNvCompletionMsi, reinterpret_cast<void*>(NvCompletionIsr));
+    PciConfigWrite32(b, d, f, irq.cap + 4, 0xfee00000u | (uint32_t(ApicGetId()) << 12));
+    if (irq.layout.upper) PciConfigWrite32(b, d, f, irq.layout.upper, 0);
+    PciConfigWrite16(b, d, f, irq.layout.data, kNvCompletionMsi);
+    if (irq.layout.mask) PciConfigWrite32(b, d, f, irq.layout.mask, irq.mask & ~1u);
+    PciConfigWrite16(b, d, f, 4, uint16_t(irq.command | (1u << 10)));
+    // Clear only the source asserted by the completed probe.
+    *irq.leaf = irq.leafBit;
+    *irq.leafEnable = irq.leafBit;
+    PciConfigWrite16(b, d, f, irq.cap + 2, irq.layout.enabled);
+    NvDrmCompletionIrqSetActive(true);
+    __atomic_store_n(&g_completionMsiNotify, true, __ATOMIC_RELEASE);
+    *irq.topEnable = irq.topBit;
+    const bool ok = *irq.topEnable == irq.topBit && (*irq.leafEnable & irq.leafBit) &&
+                    (PciConfigRead16(b, d, f, irq.cap + 2) & 1);
+    IrqSpinLockRelease(&g_completionMsiLock, flags);
+    if (!ok) {
+        StopCompletionIrq();
+        return "PCI or VFN IRQ read-back failed";
+    }
+    return nullptr;
+}
+
+void CompletionMsiVerb(int operation) {
+    Out out;
+    out.raw("{\"nv_gsp\":\"gpu completion msi\"");
+    if (operation > 0) {
+        uint32_t status = 0, count = 0;
+        bool read = false;
+        const auto route = ReadCompletionRoute(status, count, read);
+        const char* error = route.error ? route.error : ArmCompletionIrq(route);
+        if (error) out.ks("reason", error);
+    } else if (operation < 0) StopCompletionIrq();
+    const auto flags = IrqSpinLockAcquire(&g_completionMsiLock);
+    out.kb("armed", __atomic_load_n(&g_completionMsiNotify, __ATOMIC_ACQUIRE));
+    out.kd("handled", g_completionInterrupts);
+    out.kd("unexpected", g_completionRejected);
+    out.kd("watchdog_checks", NvDrmCompletionIrqWatchdogs());
+    IrqSpinLockRelease(&g_completionMsiLock, flags);
+    out.send();
+}
+
 void CompletionRouteVerb(bool submit)
 {
     Out out;
@@ -4407,6 +4593,7 @@ void CompletionRouteVerb(bool submit)
     else {
         out.kd("gr0_nonstall", route.vector);
         out.kd("vfn_leaf", route.vector / 32);
+        out.kb("notification_tree", route.notificationTree);
         out.kh("vfn_mask", TuringVfnLeafMask(route.vector));
         out.kh("vfn_status", ReadCompletionLeaf(route.vector));
     }

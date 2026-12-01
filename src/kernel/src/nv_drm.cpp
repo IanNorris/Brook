@@ -62,6 +62,39 @@ constexpr uint32_t kMaxFiles = 32;
 NvDrmFile* g_files[kMaxFiles];
 KMutex g_filesLock{};
 bool g_pollerStarted = false;
+IrqSpinLock g_completionLock;
+BdwWaitSlots<Process, 1> g_completionWaiter;
+bool g_completionIrqActive = false;
+bool g_completionIrqSeen = false;
+uint64_t g_completionWatchdogs = 0;
+void SignalCompletionWorkerLocked() {
+    g_completionWaiter.Signal([](Process* worker) {
+        SchedulerUnblock(worker);
+        ApicSendRescheduleIpi(ApicGetId());
+    });
+}
+
+void WaitForCompletionWorker(uint64_t generation, uint64_t ms, bool queued, bool inflight) {
+    if (!__atomic_load_n(&g_completionIrqActive, __ATOMIC_ACQUIRE)) {
+        SchedulerSleepMs(ms);
+        return;
+    }
+    auto* self = ProcessCurrent();
+    unsigned slot = 0;
+    const auto flags = IrqSpinLockAcquire(&g_completionLock);
+    const auto arm = g_completionIrqActive ? g_completionWaiter.Arm(self, generation, slot) : BdwWaitArm::Full;
+    if (g_completionIrqSeen && inflight && !queued) ms = 8;
+    IrqSpinLockRelease(&g_completionLock, flags);
+    if (arm == BdwWaitArm::Stale) return;
+    if (arm == BdwWaitArm::Full) { SchedulerSleepMs(ms); return; }
+    self->wakeupTick = ApicTickCount() + ms;
+    SchedulerBlock(self);
+    const auto disarmFlags = IrqSpinLockAcquire(&g_completionLock);
+    if (g_completionWaiter.Disarm(self, slot) && inflight)
+        __atomic_fetch_add(&g_completionWatchdogs, uint64_t(1), __ATOMIC_RELAXED);
+    IrqSpinLockRelease(&g_completionLock, disarmFlags);
+    __atomic_store_n(&self->pendingWakeup, 0, __ATOMIC_RELEASE);
+}
 KMutex g_memoryOwnersLock{};
 nvdrm::MemoryOwner* g_memoryOwners = nullptr;
 void PruneMemoryOwners() { // registry lock held
@@ -81,11 +114,6 @@ void RegisterMemoryOwner(nvdrm::MemoryOwner* owner) {
     g_memoryOwners = owner;
     KMutexUnlock(&g_memoryOwnersLock);
 }
-bool Busy(const nvdrm::File& f) {
-    if (f.job_count) return true;
-    for (const auto& c : f.channels) if (c.used && (c.job_count || c.in_count)) return true;
-    return false;
-}
 // 1 ms cadence while busy and for kHotMs after (a synchronous submit/wait loop goes idle between
 // frames; a 20 ms idle sleep then capped NVK at ~50 fps, offscreen vkcube 27 Nov), 20 ms when cold.
 constexpr uint64_t kHotMs = 500;
@@ -99,11 +127,12 @@ bool TryRef(NvDrmFile* f) {
 void Poller(void*) {
     uint64_t last_busy = 0;
     for (;;) {
+        const uint64_t generation = g_completionWaiter.Generation();
         NvDrmFile* list[kMaxFiles]; uint32_t n = 0;
         KMutexLock(&g_filesLock);
         for (auto* f : g_files) if (f && TryRef(f)) list[n++] = f;
         KMutexUnlock(&g_filesLock);
-        bool busy = false;
+        bool queued = false, inflight = false;
         for (uint32_t i = 0; i < n; ++i) {
             // One ioctl may be waiting for work on another file. Keep visiting
             // the other files even when this file is locked.
@@ -111,18 +140,23 @@ void Poller(void*) {
                 if (list[i]->core.be) {
                     nvdrm::Pump(list[i]->core);
                     nvdrm::PumpExec(list[i]->core);
-                    busy |= Busy(list[i]->core);
+                    queued |= list[i]->core.job_count != 0;
+                    for (const auto& channel : list[i]->core.channels) {
+                        if (!channel.used) continue;
+                        queued |= channel.job_count != 0;
+                        inflight |= channel.in_count != 0;
+                    }
                     __atomic_store_n(&list[i]->lastPollMs, ApicTickCount(), __ATOMIC_RELAXED);
                 }
                 KMutexUnlock(&list[i]->lock);
             } else {
-                busy = true;
+                queued = true;
             }
             NvDrmFileUnref(list[i]);
         }
         const uint64_t now = ApicTickCount();
-        if (busy) last_busy = now;
-        SchedulerSleepMs(busy || now - last_busy < kHotMs ? 1 : 20);
+        if (queued || inflight) last_busy = now;
+        WaitForCompletionWorker(generation, now - last_busy < kHotMs ? 1 : 20, queued, inflight);
     }
 }
 bool Register(NvDrmFile* f, bool add) {
@@ -192,6 +226,27 @@ void NvDrmPublish(const nvdrm::DeviceInfo& info, const nvdrm::Backend* backend) 
             info.pci_device, (unsigned long)(info.vram_bytes >> 20), info.gpc_count, info.tpc_count,
             g_marker ? "" : " - node off (no /etc/nv-drm)");
 }
+void NvDrmCompletionIrqSetActive(bool active) {
+    const auto flags = IrqSpinLockAcquire(&g_completionLock);
+    __atomic_store_n(&g_completionIrqActive, active, __ATOMIC_RELEASE);
+    g_completionIrqSeen = false;
+    SignalCompletionWorkerLocked();
+    IrqSpinLockRelease(&g_completionLock, flags);
+}
+
+uint64_t NvDrmCompletionIrqWatchdogs() {
+    return __atomic_load_n(&g_completionWatchdogs, __ATOMIC_RELAXED);
+}
+
+void NvDrmCompletionIrqNotify() {
+    const auto flags = IrqSpinLockAcquire(&g_completionLock);
+    if (g_completionIrqActive) {
+        g_completionIrqSeen = true;
+        SignalCompletionWorkerLocked();
+    }
+    IrqSpinLockRelease(&g_completionLock, flags);
+}
+
 void NvDrmRetract() { __atomic_store_n(&g_published, false, __ATOMIC_RELEASE); }
 bool NvDrmNodeEnabled() { return __atomic_load_n(&g_published, __ATOMIC_ACQUIRE) && g_marker; }
 const char* NvDrmSysAttrContent(const char* path) {

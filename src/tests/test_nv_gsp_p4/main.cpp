@@ -449,7 +449,16 @@ static void TestGrCompletionRoute() {
     table.entries[0] = {82, 0, 0, 34, 67}; // OFA1 in RM 570, GR0 in RM 535
     table.entries[1] = {84, 0, 0, 43, 255};
     const auto route = FindGrCompletionRoute(table);
-    assert(!route.error && route.vector == 255);
+    assert(!route.error && route.vector == 255 && !route.notificationTree);
+    table.subtreeMap[2][0] = table.subtreeMap[2][1] = 3;
+    assert(FindGrCompletionRoute(table).notificationTree);
+    assert(TuringVfnTopMask(255) == 8);
+    assert(CanOwnCompletionTree(255, 0, 0, 0, 0x80000000));
+    assert(!CanOwnCompletionTree(255, 8, 0, 0, 0x80000000));
+    assert(CanOwnCompletionTree(255, 0, 8, 0, 0x80000000));
+    assert(!CanOwnCompletionTree(255, 0, 1, 0, 0x80000000));
+    assert(!CanOwnCompletionTree(255, 0, 0, 1, 0x80000000));
+    assert(!CanOwnCompletionTree(256, 0, 0, 0, 0));
     table.entries[1].nonstall = ~uint32_t(0);
     assert(FindGrCompletionRoute(table).error);
     table.entries[1].nonstall = 34;

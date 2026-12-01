@@ -13,6 +13,9 @@ struct MappingBacking;
 struct NvDrmSysPages { uint64_t phys, bytes; MappingBacking* life; bool glass; };
 void NvDrmExecDumpVerb(const char* args);
 void NvDrmPublish(const nvdrm::DeviceInfo& info, const nvdrm::Backend* backend);   // nv_gsp_live, once RM is up
+void NvDrmCompletionIrqNotify();
+uint64_t NvDrmCompletionIrqWatchdogs();
+void NvDrmCompletionIrqSetActive(bool active);
 void NvDrmRetract();                                 // before RM unload
 // Kernel diagnostic only. Original allocation-owner rows include detached
 // PRIME/quarantine charges after the owning render file has closed.

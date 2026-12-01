@@ -29,9 +29,26 @@ constexpr uint32_t TuringVfnLeafMask(uint32_t vector) {
     return uint32_t(1) << (vector % 32);
 }
 
+constexpr uint32_t kVfnTopStatus = 0xb81600u;
+constexpr uint32_t kVfnTopEnable = 0xb81608u;
+constexpr uint32_t kVfnTopDisable = 0xb81610u;
+constexpr uint32_t TuringVfnTopMask(uint32_t vector) {
+    return uint32_t(1) << (vector / 64);
+}
+
+inline bool CanOwnCompletionTree(uint32_t vector, uint32_t topEnabled, uint32_t topPending,
+                                uint32_t lowLeafEnabled, uint32_t highLeafEnabled) {
+    if (vector >= kTuringVfnVectors || topEnabled) return false;
+    // The successful software probe may leave the selected subtree pending.
+    if (topPending & ~TuringVfnTopMask(vector)) return false;
+    const uint64_t enabled = uint64_t(lowLeafEnabled) | (uint64_t(highLeafEnabled) << 32);
+    return !(enabled & ~(uint64_t(1) << (vector % 64)));
+}
+
 struct GrCompletionRoute {
     uint32_t vector = 0;
     const char* error = nullptr;
+    bool notificationTree = false;
 };
 
 inline GrCompletionRoute FindGrCompletionRoute(const RmInterruptTable& table) {
@@ -49,7 +66,11 @@ inline GrCompletionRoute FindGrCompletionRoute(const RmInterruptTable& table) {
         if (table.entries[i].stall == gr->nonstall)
             return {0, "non-stall vector aliases a stall vector"};
     }
-    return {gr->nonstall, nullptr};
+    constexpr uint32_t engineNotification = 2;
+    const auto* range = table.subtreeMap[engineNotification];
+    const uint32_t subtree = gr->nonstall / 64;
+    return {gr->nonstall, nullptr, range[0] <= subtree && subtree <= range[1] &&
+            range[1] < kTuringVfnVectors / 64};
 }
 
 } // namespace brook::nvgsp
