@@ -36,9 +36,7 @@
 #include "dell_audio_probe.h"
 #include "dell_i2c_probe.h"
 #include "intel_vtd_observe.h"
-#if defined(BROOK_NV_GSP)
 #include "nv_gsp_live.h"
-#endif
 #include "intel_bdw_scanout.h"
 #include "intel_bdw_bootstrap_gate.h"
 #include "hda_observe.h"
