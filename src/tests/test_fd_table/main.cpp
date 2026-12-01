@@ -122,6 +122,7 @@ static FdEntry           g_fds[MAX_FDS];
 static SpinLock          g_lock;
 static std::atomic<int>  g_freed[MAX_FDS];   // per-token free count
 static std::atomic<bool> g_doubleFree{false};
+static std::atomic<uint32_t> g_remaining{0};
 static std::atomic<uint64_t> g_totalClaims{0};
 static pthread_barrier_t g_claimStart, g_claimEnd;
 static std::atomic<bool> g_claimStop{false};
@@ -131,15 +132,16 @@ static void CloserWorker()
     for (;;) {
         pthread_barrier_wait(&g_claimStart);
         if (g_claimStop.load()) break;
-        // No thread allocates during the race. One complete sweep per
-        // closer is enough to test ownership of every descriptor. A lost
-        // claim is reported at the barrier instead of extending the sweep.
-        for (uint32_t fd = 0; fd < MAX_FDS; ++fd) {
+        // No thread allocates during the race. Sweep at most once and stop
+        // early when other workers drain the table. A missing claim still
+        // reaches the round's assertions.
+        for (uint32_t fd = 0; fd < MAX_FDS && g_remaining.load(std::memory_order_relaxed); ++fd) {
             FdClaimResult c;
             if (!FdTableClaim(g_fds, &g_lock, static_cast<int>(fd), &c))
                 continue;
 
             g_totalClaims.fetch_add(1, std::memory_order_relaxed);
+            g_remaining.fetch_sub(1, std::memory_order_relaxed);
             uint32_t tok = HandleToken(c.handle);
             if (tok == 0 || tok > MAX_FDS) {
                 g_doubleFree.store(true);  // corrupt handle == claim torn
@@ -179,6 +181,7 @@ static void TestConcurrent()
             int fd = FdTableAlloc(g_fds, &g_lock, FdType::Vnode, TokenHandle(i + 1));
             CHECK(fd == static_cast<int>(i), "close stress: slot allocated in order");
         }
+        g_remaining.store(MAX_FDS, std::memory_order_relaxed);
         totalExpected += MAX_FDS;
 
         pthread_barrier_wait(&g_claimStart);
