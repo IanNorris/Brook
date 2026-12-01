@@ -5,6 +5,7 @@
 
 #include "serial.h"
 #include "process.h"
+#include "scheduler.h"
 #include "syscall_strace.h"
 #include "syscall_dispatch.h"
 #include "kprintf.h"
@@ -396,43 +397,48 @@ static void StraceApply(brook::Process* p, bool enable, uint32_t filter)
     p->straceEnabled = enable;
 }
 
+namespace {
+struct TraceRequest {
+    uint32_t pid;
+    const char* name;
+    bool enable;
+    uint32_t filter;
+};
+bool TraceMatchingProcess(brook::Process* p, void* context)
+{
+    const auto& request = *static_cast<const TraceRequest*>(context);
+    if (!p->pid || (request.pid && p->pid != request.pid)) return false;
+    if (request.name) {
+        bool matches = false;
+        for (const char* start = p->name; *start; ++start) {
+            const char* a = start;
+            const char* b = request.name;
+            while (*a && *a == *b) { ++a; ++b; }
+            if (!*b) { matches = true; break; }
+        }
+        if (!matches) return false;
+    }
+    StraceApply(p, request.enable, request.filter);
+    return true;
+}
+}
+
 bool StraceEnablePid(uint32_t pid, bool enable, uint32_t filter)
 {
-    using namespace brook;
-    Process* p = ProcessFindByPid(static_cast<uint16_t>(pid));
-    if (!p) return false;
-    StraceApply(p, enable, filter);
-    return true;
+    if (!pid || pid >= brook::MAX_PROCESSES) return false;
+    TraceRequest request{pid, nullptr, enable, filter};
+    return brook::SchedulerVisitProcesses(TraceMatchingProcess, &request) != 0;
 }
 
 int StraceEnableName(const char* name, bool enable, uint32_t filter)
 {
-    using namespace brook;
-    int count = 0;
-    for (uint16_t pid = 1; pid < 256; pid++) {
-        Process* p = ProcessFindByPid(pid);
-        if (p && p->name[0]) {
-            bool match = false;
-            for (const char* s = p->name; *s; s++) {
-                const char* a = s;
-                const char* b = name;
-                while (*a && *b && *a == *b) { a++; b++; }
-                if (!*b) { match = true; break; }
-            }
-            if (match) {
-                StraceApply(p, enable, filter);
-                count++;
-            }
-        }
-    }
-    return count;
+    if (!name || !*name) return 0;
+    TraceRequest request{0, name, enable, filter};
+    return brook::SchedulerVisitProcesses(TraceMatchingProcess, &request);
 }
 
 void StraceEnableAll(bool enable, uint32_t filter)
 {
-    using namespace brook;
-    for (uint16_t pid = 1; pid < 256; pid++) {
-        Process* p = ProcessFindByPid(pid);
-        if (p) StraceApply(p, enable, filter);
-    }
+    TraceRequest request{0, nullptr, enable, filter};
+    brook::SchedulerVisitProcesses(TraceMatchingProcess, &request);
 }

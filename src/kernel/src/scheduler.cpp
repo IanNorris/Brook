@@ -3388,6 +3388,16 @@ void SchedulerReplaceProcessAddressSpace(Process* process, AddressSpaceState* re
     SchedLockRelease(g_allProcLock, flags);
 }
 
+uint32_t SchedulerVisitProcesses(bool (*visit)(Process*, void*), void* context)
+{
+    const auto flags = SchedLockAcquire(g_allProcLock);
+    uint32_t accepted = 0;
+    for (uint32_t i = 0; i < g_processCount; ++i)
+        if (g_allProcesses[i] && visit(g_allProcesses[i], context)) ++accepted;
+    SchedLockRelease(g_allProcLock, flags);
+    return accepted;
+}
+
 Process* ProcessFindByPid(uint16_t pid)
 {
     uint64_t alf = SchedLockAcquire(g_allProcLock);
