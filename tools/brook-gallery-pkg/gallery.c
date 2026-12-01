@@ -378,7 +378,15 @@ int main(int argc,char **argv) {
     g_object_unref(style);
     installed=g_hash_table_new_full(g_str_hash,g_str_equal,g_free,g_free);
     window=gtk_window_new(GTK_WINDOW_TOPLEVEL);gtk_window_set_title(GTK_WINDOW(window),"App Gallery");
-    gtk_window_set_default_size(GTK_WINDOW(window),1080,710);
+    GdkDisplay *display=gtk_widget_get_display(window);
+    GdkMonitor *monitor=gdk_display_get_primary_monitor(display);
+    if (!monitor)
+        monitor=gdk_display_get_monitor(display,0);
+    GdkRectangle workarea={0,0,1160,820};
+    if (monitor)
+        gdk_monitor_get_workarea(monitor,&workarea);
+    gtk_window_set_default_size(GTK_WINDOW(window),CLAMP(workarea.width-96,640,1080),
+                               CLAMP(workarea.height-104,440,710));
     gtk_window_set_resizable(GTK_WINDOW(window),TRUE);
     gtk_widget_set_size_request(window,640,440);
     gtk_style_context_add_class(gtk_widget_get_style_context(window),"app-gallery");
