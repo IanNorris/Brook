@@ -1,5 +1,6 @@
 #ifndef BROOK_XWAYLAND_XWM_H
 #define BROOK_XWAYLAND_XWM_H
+#include "xwayland-gpu-wait.h"
 struct brook_xwindow {
     struct brook_xwindow *next;
     struct bxwm_message state;
@@ -60,6 +61,37 @@ static int g_xdisplay_fd=-1,g_xdisplay_number,g_xdisplay_ready;
 static char g_xdisplay_reply[16];
 static size_t g_xdisplay_received;
 static int xwayland_start(const char *server,const char *helper,const char *display);
+/* xwayland-gpu-wait.h: with DRI3 admitted, hold the first start until GSP-RM
+ * publishes renderD130 (bounded), so the wrapper does not settle on software GLX. */
+static struct XwaylandGpuWait g_xwayland_gpu_wait;
+static uint32_t g_xwayland_gpu_wait_started;
+static int xwayland_gpu_hold(void) {
+    if (g_xwayland_gpu_wait.done) return 0;
+    uint32_t limit=XWAYLAND_GPU_WAIT_MS;
+    const char *v=getenv("BROOK_XWAYLAND_GPU_WAIT_MS");
+    if (v && *v) limit=(uint32_t)strtoul(v,NULL,10);
+    const int expected=access("/etc/nv-drm",F_OK)==0 && access("/etc/nv-gsp-no-autostart",F_OK)!=0;
+    const int present=access("/dev/dri/renderD130",F_OK)==0;
+    const uint32_t now=g_now_ms();
+    const int armed=g_xwayland_gpu_wait.armed;
+    const int step=xwayland_gpu_wait_step(&g_xwayland_gpu_wait,g_nv_xwayland_dri3,g_nv_xwayland_dri3_software,
+                                          expected,present,now,limit);
+    if (step==XWAYLAND_GPU_WAIT) {
+        if (!armed) {
+            g_xwayland_gpu_wait_started=now;
+            fprintf(stderr,"[waylandd] Xwayland DRI3: waiting up to %u ms for renderD130 before starting Xwayland\n",limit);
+        }
+        return 1;
+    }
+    if (step==XWAYLAND_GPU_SOFTWARE) {
+        g_nv_xwayland_dri3_software=1;
+        fprintf(stderr,"[waylandd] Xwayland DRI3: renderD130 not published after %u ms; starting Xwayland with software GLX\n",limit);
+    } else if (armed) {
+        fprintf(stderr,"[waylandd] Xwayland DRI3: renderD130 published after %u ms; starting Xwayland with glamor\n",
+                now-g_xwayland_gpu_wait_started);
+    }
+    return 0;
+}
 static void xwayland_restart_configure(const char *server,const char *helper,const char *display) {
     g_xrestart_server=server;g_xrestart_helper=helper;g_xrestart_display=display;
 }
@@ -561,7 +593,7 @@ static void xwayland_pump(void) {
     // Never start a new owner until both old children have been reaped. Keep
     // native Wayland alive while retrying; do not remove stale X socket files.
     if(!g_shutdown && g_xrestart_pending && !g_xwayland_pid && !g_xwm_pid && !g_xwayland_client && g_xwm_fd<0 &&
-       (int32_t)(now-g_xrestart_at)>=0) {
+       (int32_t)(now-g_xrestart_at)>=0 && !xwayland_gpu_hold()) {
         g_xrestart_pending=0;
         if(!xwayland_start(g_xrestart_server,g_xrestart_helper,g_xrestart_display))
             xwayland_schedule_restart();

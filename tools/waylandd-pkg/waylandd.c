@@ -6315,7 +6315,9 @@ int main(int argc, char **argv)
     }
     (void)output_sync_extra(); /* Xwayland's outputs exist before it starts */
     if (xwayland_server) xwayland_restart_configure(xwayland_server,xwm_helper,xdisplay);
-    if (xwayland_server && !xwayland_start(xwayland_server,xwm_helper,xdisplay)) {
+    if (xwayland_server && xwayland_gpu_hold()) {
+        g_xrestart_pending=1;g_xrestart_at=g_now_ms();   /* xwayland_pump starts it once renderD130 exists */
+    } else if (xwayland_server && !xwayland_start(xwayland_server,xwm_helper,xdisplay)) {
         fprintf(stderr,"[waylandd] owned Xwayland launch failed; native Wayland remains available\n");
     }
 

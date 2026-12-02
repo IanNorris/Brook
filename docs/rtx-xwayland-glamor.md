@@ -85,7 +85,17 @@ instead of a separate `--waylandd` override. Keep `--nv-glass-icd` and
 `--steam-vk-icd` on the same ICD for a gameplay comparison.
 
 The NVIDIA overlay waits up to five seconds for renderD130, then selects
-software GLX if the node is unavailable. With the profile marker and the
+software GLX if the node is unavailable. GSP-RM publishes the node several
+seconds after the desktop starts (int30g: about 7 s after Xwayland would
+start), so with the flag admitted waylandd holds the first Xwayland start
+until `/dev/dri/renderD130` exists, for up to 60 s
+(`BROOK_XWAYLAND_GPU_WAIT_MS`), when `/etc/nv-drm` is present and GSP-RM
+autostart is not opted out. After the deadline it starts Xwayland in software
+GLX mode. Without the hold, Xwayland ran software GLX for the whole boot
+(`LIBGL_ALWAYS_SOFTWARE=1`, no DRI3, no render-node fd), the wrappers' DRI3
+probe failed, and every Steam game kept `MESA_VK_WSI_DEBUG=sw,noshm`. Look
+for `[waylandd] Xwayland DRI3: renderD130 published after N ms; starting
+Xwayland with glamor` in the waylandd log. With the profile marker and the
 importer enabled, waylandd sends the device identity from its open import fd
 only to owned Xwayland. Native Wayland clients keep the existing feedback.
 The Intel and virtio backends keep their existing feedback and Intel's tiled

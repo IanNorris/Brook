@@ -91,12 +91,19 @@ def main():
             return path
 
         result['hold_windowed'] = wait_line('WINE_PROBE HOLD windowed', 90)
+        seen = time.monotonic()
         time.sleep(1.5)
         rows = [r for r in guest.call('hw_windows')['windows'] if r.get('title') == TITLE]
         assert rows, 'the probe window is not in the window list'
         x, y, w, h = window_rect(rows[0], 'client')
         result['client_rect'] = [x, y, w, h]
         image = shot('windowed')
+        # The probe holds the windowed picture for 7 s from its HOLD line. Under host load the
+        # line can reach the harness late enough that the window list and screendump already
+        # show the fullscreen phase (client rect 0,0 = the output, child colour everywhere):
+        # a harness timing miss, not a geometry change. Record it so the two can be told apart.
+        result['windowed_shot_after_s'] = round(time.monotonic() - seen, 2)
+        result['windowed_missed_hold'] = bool(rows[0].get('fullscreen'))
         samples = {
             'parent_corner': (ppm_pixel(image, x + 10, y + 10), PARENT),
             'parent_below_child': (ppm_pixel(image, x + 200, y + 30 + 240 + 20), PARENT),
@@ -132,6 +139,8 @@ def main():
         write()
         guest.stop()
     ok = result.get('probe_pass') and result.get('pixels_ok')
+    if not ok and result.get('windowed_missed_hold'):
+        print('WAYLAND_WINE_QEMU_NOTE windowed screendump taken after the probe went fullscreen (harness timing)')
     print('WAYLAND_WINE_QEMU_PASS' if ok else 'WAYLAND_WINE_QEMU_FAIL')
     print(args.output / 'verdict.json')
     return 0 if ok else 1

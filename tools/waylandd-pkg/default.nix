@@ -81,6 +81,8 @@ in stdenv.mkDerivation {
         python3 xwm-helper-check.py --xvfb ${xorgserver}/bin/Xvfb \
         --helper "$PWD/xwm-helper-fixture" --fixture "$PWD/xwm-helper-test"
 
+    $CC -O2 -UNDEBUG -Wall -Wextra -Werror xwayland-gpu-wait-test.c -o xwayland-gpu-wait-test
+    ./xwayland-gpu-wait-test
     $CC -O2 -UNDEBUG -Wall -Wextra -Werror latency-stats-test.c -o latency-stats-test
     ./latency-stats-test
     $CC -O2 -UNDEBUG -Wall -Wextra -I. surface-blit-test.c -o surface-blit-test
