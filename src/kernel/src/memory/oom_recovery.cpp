@@ -5,6 +5,7 @@
 #include "virtual_memory.h"
 #include "file_page_cache.h"
 #include "exec_page_cache.h"
+#include "ext2_vfs.h"
 #include "pageable_memory.h"
 #include "process.h"
 #include "scheduler.h"
@@ -160,6 +161,7 @@ void Worker(void*) {
             // Existing reclaim owns cache/backing lifetime and TLB retirement.
             FilePageCacheReclaim(256);
             ExecPageCacheReclaimIdleStep(256);
+            Ext2TryReclaimBlockCache(1024);
         } else if(action==OomPolicy::Action::SelectVictim) {
             const auto choice=Select();
             // A busy larger address space must not cause a readily measured
