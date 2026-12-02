@@ -172,6 +172,27 @@ class JobTests(unittest.TestCase):
         self.assertTrue(all(len(command.encode())<=220 for batch in self.batches for command in batch))
         self.assertEqual(self.commits,1)
 
+    def test_v3_upload_uses_fresh_deadline_and_retries_only_before_challenge(self):
+        from bridge_v3 import BridgeV3NoChallenge
+
+        self.data['auth_mode']='v3'
+        calls=[]
+        def batch(data,commands,timeout):
+            self.assertEqual(len(commands),1)
+            self.assertEqual(timeout,8)
+            calls.append(commands[0])
+            if len(calls)==6:
+                raise BridgeV3NoChallenge('v3 server challenge timed out')
+            return [self.guest(data,commands[0],timeout)]
+        self.client.guest_batch=batch
+        argv=['/bin/test','x'*1730]
+        result=self.client.submit(self.session,self.ident,argv,wait_s=2)
+        self.assertEqual(result['state'],'completed')
+        self.assertEqual(calls[5],calls[6])
+        self.assertIn(' 320 ',calls[5])
+        self.assertEqual(bytes(self.payload),request_bytes(argv))
+        self.assertEqual(self.commits,1)
+
     def test_batch_lost_reply_replays_staged_prefix_without_double_commit(self):
         self.batches=[];self.client.guest_batch=self.batch
         self.fail_put=True

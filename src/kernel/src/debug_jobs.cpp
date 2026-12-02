@@ -1,4 +1,5 @@
 #include "debug_jobs.h"
+#include "apic.h"
 #include "debug_epoch.h"
 #include "debug_job_wire.h"
 #include "process.h"
@@ -16,6 +17,7 @@ namespace {
 // of requests. Keep a separate bounded window of recently evicted IDs.
 constexpr uint32_t MaxJobs=256,MaxActive=8,Retain=65536;
 constexpr uint32_t EvictedIds=1024;
+constexpr uint64_t UploadIdleMs=120000;
 char evicted[EvictedIds][33]{};
 uint32_t nextEvicted=0;
 uint64_t accessClock=0;
@@ -29,7 +31,7 @@ struct Output {
 struct Job {
     char id[33];State state;uint8_t* request;uint32_t size,received;
     uint16_t pid;uint64_t incarnation;uint64_t tag;
-    uint64_t lastAccess;
+    uint64_t lastAccess,lastUploadProgress;
     bool leaderExited,waited,terminateRequested;int waitStatus;
     uint32_t tasks,groupTasks;
     Output output[2];
@@ -97,6 +99,24 @@ void Recycle(Job& job) {
     kfree(job.output[0].bytes);
     kfree(job.output[1].bytes);
     job={};
+}
+void SweepUploads(uint64_t now) {
+    for(auto& job:jobs)
+        if(job.id[0] && job.state==State::Uploading && now-job.lastUploadProgress>=UploadIdleMs)
+            Recycle(job);
+}
+void ListUploads(uint64_t now) {
+    Send("{\"uploads\":[");
+    bool first=true;
+    for(const auto& job:jobs) {
+        if(!job.id[0] || job.state!=State::Uploading)continue;
+        if(!first)Send(",");
+        first=false;
+        Send("{\"job_id\":\"");Send(job.id);Send("\"");
+        Field("received",job.received);Field("request_size",job.size);
+        Field("idle_ms",now-job.lastUploadProgress);Send("}");
+    }
+    Send("]");Field("upload_idle_ms",UploadIdleMs);Send("}\n");
 }
 void Fail(Job& job,const char* error) {
     Guard guard;
@@ -187,6 +207,11 @@ void Worker(void* argument) {
 }
 } // namespace
 
+void DebugJobsSweepUploads() {
+    Guard guard;
+    SweepUploads(ApicTickCount());
+}
+
 void DebugJobsSetLaunchInhibited(bool inhibited) {Guard guard;launchInhibited=inhibited;}
 bool DebugJobsActive() {
     Guard guard;for(const auto& job:jobs)if(job.id[0]&&(job.state==State::Queued||job.state==State::Running))return true;
@@ -207,10 +232,13 @@ bool DebugJobHandleCommand(const char* command) {
     }
     if(*at || !count) {Error("Invalid fields");return true;}
     if(count==1 && !strcmp(args[0],"caps")) {
-        char boot[33];DebugEpochCopy(boot);Send("{\"boot_id\":\"");Send(boot);Send("\",\"job_api\":2,\"terminate_api\":1,\"task_budget_version\":1,\"max_task_limit\":1023,\"max_request_bytes\":32768,\"max_jobs\":256,\"max_active\":8,\"retained_stream_bytes\":65536,\"dedup_retention\":\"recent\",\"evicted_id_window\":1024,\"stdin\":\"null\",\"auto_window\":false}\n");return true;
+        char boot[33];DebugEpochCopy(boot);Send("{\"boot_id\":\"");Send(boot);Send("\",\"job_api\":2,\"terminate_api\":1,\"task_budget_version\":1,\"max_task_limit\":1023,\"max_request_bytes\":32768,\"max_jobs\":256,\"max_active\":8,\"retained_stream_bytes\":65536,\"dedup_retention\":\"recent\",\"evicted_id_window\":1024,\"stdin\":\"null\",\"auto_window\":false,\"upload_control_api\":1");Field("upload_idle_ms",UploadIdleMs);Send("}\n");return true;
     }
-    if(count<3 || !DebugEpochMatches(args[count-1])) {Error("Stale guest boot");return true;}
+    if(count<2 || !DebugEpochMatches(args[count-1])) {Error("Stale guest boot");return true;}
     --count; // All operation reads and writes carry the expected boot epoch.
+    const uint64_t now=ApicTickCount();
+    SweepUploads(now);
+    if(count==1 && !strcmp(args[0],"uploads")) {ListUploads(now);return true;}
     if(count<2 || !Id(args[1])) {Error("Invalid job ID");return true;}
     Job* job=nullptr;Job* free=nullptr;uint32_t active=0;
     for(uint32_t i=0;i<MaxJobs;++i) {
@@ -250,10 +278,15 @@ bool DebugJobHandleCommand(const char* command) {
             free=victim;
         }
         job=free;memcpy(job->id,args[1],33);job->request=request;job->size=size;
-        job->lastAccess=++accessClock;
+        job->lastAccess=++accessClock;job->lastUploadProgress=now;
         job->tag=uint64_t(job-jobs)+1;job->state=State::Uploading;Status(*job);return true;
     }
     if(!job) {Error("Unknown job");return true;}
+    if(!strcmp(args[0],"cancel-upload") && count==2) {
+        if(job->state!=State::Uploading) {Error("Job is not uploading");return true;}
+        Send("{\"job_id\":\"");Send(job->id);Send("\",\"state\":\"cancelled\"}\n");
+        Recycle(*job);return true;
+    }
     if(!strcmp(args[0],"put") && count==4) {
         uint64_t offset;if(!Decimal(args[2],&offset)) {Error("Invalid offset");return true;}
         uint32_t length=0;while(args[3][length]) ++length;
@@ -268,6 +301,7 @@ bool DebugJobHandleCommand(const char* command) {
         } else {
             if(job->state!=State::Uploading) {Error("Request is immutable");return true;}
             memcpy(job->request+offset,bytes,length/2);job->received+=length/2;
+            job->lastUploadProgress=now;
         }
         Status(*job);return true;
     }
