@@ -10,7 +10,7 @@ struct Stop{};
 uint64_t clockMs=0,freeFrames=0,stopAt=0,killAt=0;
 unsigned kills=0,rejections=0,busyScorePasses=0;
 const char* bootOption="on";
-bool active=true,completeCleanup=true,reclaimWorks=false,recoverDuringScore=false,scoringLocked=false;
+bool active=true,completeCleanup=true,reclaimWorks=false,ext2ReclaimWorks=false,recoverDuringScore=false,scoringLocked=false;
 brook::Process app{},kernelWorker{},otherApp{};
 brook::AddressSpaceState appSpace{},otherSpace{};
 bool includeOther=false;
@@ -45,6 +45,10 @@ void KRwLockWriteUnlock(KRwLock*){assert(scoringLocked);scoringLocked=false;}
 FilePageCache::ReclaimResult FilePageCacheReclaim(uint32_t count) {
     assert(count==256);if(reclaimWorks)freeFrames=OomPolicy::HighPages;
     return {};
+}
+void Ext2TryReclaimBlockCache(uint32_t limit) {
+    assert(limit==1024);
+    if(ext2ReclaimWorks)freeFrames=OomPolicy::HighPages;
 }
 uint64_t ExecPageCacheReclaimIdleStep(uint32_t count){assert(count==256);return 0;}
 PageableBackingStatus PageableMemoryBackingStatus() {
@@ -110,7 +114,7 @@ static void reset(bool candidate=true) {
     mapping.range={};mapping.range.begin=4096;mapping.range.end=8192;
     mapping.range.kind=MappingKind::Anonymous;mapping.range.sharing=MappingSharing::Private;
     mapping.range.leafOwnership=MappingLeafOwnership::Managed;
-    active=candidate;completeCleanup=true;reclaimWorks=recoverDuringScore=scoringLocked=false;
+    active=candidate;completeCleanup=true;reclaimWorks=ext2ReclaimWorks=recoverDuringScore=scoringLocked=false;
     clockMs=0;kills=rejections=busyScorePasses=0;killAt=0;events.clear();freeFrames=OomPolicy::HighPages*3;
     OomRecoveryStartWorker();assert(OomRecoveryEnabled() && entry);
     freeFrames=256;
@@ -136,6 +140,7 @@ int main() {
     reset(false);run(20000);
     assert(!kills && events.size()==1 && events[0].code==BROOK_MESSAGE_NO_MEMORY_VICTIM);
     reset();reclaimWorks=true;run(1000);assert(!kills && events.empty());
+    reset();ext2ReclaimWorks=true;run(1000);assert(!kills && events.empty());
     reset();recoverDuringScore=true;run(1000);assert(!kills && events.empty() && !cleanupWatch.identity);
     reset();rejections=1;run(2000);assert(kills==1 && events.size()==2);
     reset();busyScorePasses=2;run(2000);assert(kills==1 && events.size()==2);
