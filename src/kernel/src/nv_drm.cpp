@@ -12,6 +12,7 @@
 #include "syscall_poll.h"
 #include "syscall_time.h"
 #include "kprintf.h"
+#include "klog.h"
 #include "memory/mapping_ranges.h"
 #include "nv_gsp_live.h"
 #include "memory/virtual_memory.h"
@@ -235,7 +236,19 @@ static void Hex(char* out, uint32_t v) {
     out[o++] = '\n'; out[o] = 0;
 }
 
+// EXEC blocked on a full job queue for over 1 s (nv_drm_core.h ExecFullWaitReport).
+static void NvDrmExecFullWaitLog(const nvdrm::ExecFullWaitReport& r) {
+    if (r.done)
+        KLog("nv-drm: EXEC full-queue wait ended pid=%u (%s) channel=%u hw=%u waited_ms=%lu rc=%ld head=%s fence=%p point=%lu waits=%u inflight=%u",
+             r.tgid, r.executable ? r.executable : "?", r.channel, r.hw, (unsigned long)(r.waited_us / 1000), (long)r.rc,
+             r.reason, r.fence, (unsigned long)r.fence_point, r.head_waits, r.in_count);
+    else
+        KLog("nv-drm: EXEC blocked on a full queue pid=%u (%s) channel=%u hw=%u waited_ms=%lu head=%s fence=%p point=%lu waits=%u inflight=%u",
+             r.tgid, r.executable ? r.executable : "?", r.channel, r.hw, (unsigned long)(r.waited_us / 1000),
+             r.reason, r.fence, (unsigned long)r.fence_point, r.head_waits, r.in_count);
+}
 void NvDrmPublish(const nvdrm::DeviceInfo& info, const nvdrm::Backend* backend) {
+    nvdrm::g_execFullWaitLog = NvDrmExecFullWaitLog;
 #if defined(BROOK_NV_GSP) && !defined(BROOK_HOST_TEST)
     if (!g_be) {
         nvdrm::g_execCaptureOps = {
@@ -312,6 +325,7 @@ nvdrm::ExecHealth NvDrmExecHealth() {
     const auto& g = nvdrm::g_execHealth;
     h.full_waits = rd(g.full_waits); h.full_wait_max_us = rd(g.full_wait_max_us);
     h.full_wait_interrupted = rd(g.full_wait_interrupted); h.ebusy = rd(g.ebusy); h.etime = rd(g.etime);
+    h.full_wait_reports = rd(g.full_wait_reports);
     h.abandoned_files = rd(g.abandoned_files); h.killed_queued = rd(g.killed_queued);
     h.killed_inflight = rd(g.killed_inflight); h.dying_dropped = rd(g.dying_dropped);
     return h;

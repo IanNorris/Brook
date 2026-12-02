@@ -1167,6 +1167,43 @@ static void TestExecQueueFull(const DeviceInfo& dev) {
         assert(g_execHealth.full_waits == start.full_waits + 2 && g_execHealth.full_wait_max_us >= 3000);
         hw.completed = hw.subs.back().first; assert(WaitOne(f, done) == 0);
     }
+    {   // int30k: a 10 s block was only counted. Over 1 s it is reported (pid, channel, time,
+        // the head job's pending fence), again every 5 s, and when it ends.
+        GpuFence* g3 = GpuFenceCreate(false); InstallFence(f, gateSync, g3);
+        for (uint32_t i = 0; i < kMaxExecJobs; ++i) assert(Exe(f, ch, {{0x100000, 8, 0}}, {{SYNC_SYNCOBJ, gateSync, 0}}) == 0);
+        static std::vector<ExecFullWaitReport> reports;
+        reports.clear();
+        g_execFullWaitLog = [](const ExecFullWaitReport& r) { reports.push_back(r); };
+        struct Ctx { GpuFence* gate; unsigned ticks; } ctx{g3, 0};
+        UserAccess slow = U; slow.ctx = &ctx; slow.tgid = 4242; slow.executable = "/bin/Xwayland";
+        slow.now_ns = [](void*) { return g_now; };
+        slow.sleep_tick = [](void* p) {   // 100 ms per tick; the producer finishes after 6.5 s
+            auto& x = *static_cast<Ctx*>(p);
+            g_now += 100000000ull;
+            if (++x.ticks == 65) assert(GpuFenceComplete(x.gate, true));
+            return true;
+        };
+        const ExecHealth h0 = g_execHealth;
+        assert(ExeAs(f, slow, ch, {{0x200000, 8, 0}}) == 0);
+        assert(reports.size() == 3);   // at 1 s, at 6 s, and the end
+        assert(!reports[0].done && reports[0].tgid == 4242 && reports[0].channel == uint32_t(ch) && reports[0].hw == c->hw);
+        assert(reports[0].waited_us >= 1000000 && reports[0].waited_us < 1200000);
+        assert(!std::strcmp(reports[0].reason, "fence") && reports[0].fence == g3 && reports[0].head_waits == 1);
+        assert(!std::strcmp(reports[0].executable, "/bin/Xwayland"));
+        assert(!reports[1].done && reports[1].waited_us >= 6000000 && reports[1].waited_us < 6200000);
+        assert(reports[2].done && reports[2].rc == 0 && reports[2].waited_us >= 6500000);
+        assert(g_execHealth.full_wait_reports == h0.full_wait_reports + 3);
+        // A short block is not reported.
+        reports.clear();
+        GpuFence* g4 = GpuFenceCreate(false); InstallFence(f, gateSync, g4);
+        hw.completed = hw.subs.back().first; PumpExec(f);
+        while (c->job_count < kMaxExecJobs) assert(Exe(f, ch, {{0x100000, 8, 0}}, {{SYNC_SYNCOBJ, gateSync, 0}}) == 0);
+        ctx = {g4, 60};
+        assert(ExeAs(f, slow, ch, {{0x200000, 8, 0}}) == 0 && reports.empty());
+        g_execFullWaitLog = nullptr;
+        hw.completed = hw.subs.back().first; PumpExec(f);
+        GpuFenceUnref(g3); GpuFenceUnref(g4);
+    }
     {   // the channel is freed while the EXEC sleeps (the sleep drops the file lock): -ENOENT
         GpuFence* g2 = GpuFenceCreate(false); InstallFence(f, gateSync, g2);
         for (uint32_t i = 0; i < kMaxExecJobs; ++i) assert(Exe(f, ch, {{0x100000, 8, 0}}, {{SYNC_SYNCOBJ, gateSync, 0}}) == 0);

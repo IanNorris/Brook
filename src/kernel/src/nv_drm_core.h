@@ -162,6 +162,7 @@ struct ExecHealth {
     uint64_t full_waits = 0;        // EXECs that found their channel's job queue full and blocked
     uint64_t full_wait_max_us = 0;  // longest such block
     uint64_t full_wait_interrupted = 0;   // the block ended in -EINTR (signal / fatal wake)
+    uint64_t full_wait_reports = 0; // klog reports of blocks over 1 s (ExecFullWaitReport)
     uint64_t ebusy = 0, etime = 0;  // EXEC returned -EBUSY / -ETIME (must stay 0 now)
     uint64_t abandoned_files = 0;   // files whose last user's thread group began exiting
     uint64_t killed_queued = 0;     // queued jobs signalled -ESRCH (never ran)
@@ -169,6 +170,24 @@ struct ExecHealth {
     uint64_t dying_dropped = 0;     // exit notices lost to a full notice table (close still kills)
 };
 inline ExecHealth g_execHealth;
+// A full-queue EXEC block longer than kExecFullWaitLogNs is reported (2 Dec, int30k: one
+// EXEC waited 10 s and was interrupted with nothing naming it): once when it passes the
+// threshold, every kExecFullWaitRepeatNs while it lasts, and when it ends. `fence` is the
+// first unsignalled wait of the channel's head job (what the queue is waiting on).
+constexpr uint64_t kExecFullWaitLogNs = 1000000000ull, kExecFullWaitRepeatNs = 5000000000ull;
+struct ExecFullWaitReport {
+    uint32_t tgid, channel, hw;
+    uint64_t waited_us;
+    bool done;           // false: still blocked; true: the block ended with `rc`
+    int64_t rc;
+    const char* reason;  // head job: "fence" | "inflight_full" | "topology" | "ring" | "dead" | "none"
+    const void* fence;   // the pending wait fence (nullptr unless reason == "fence")
+    uint64_t fence_point;
+    uint32_t head_waits, in_count;
+    const char* executable;
+};
+// Set by the live node (klog); host tests capture it. Called without any lock it needs.
+inline void (*g_execFullWaitLog)(const ExecFullWaitReport&) = nullptr;
 inline void ExecHealthAdd(uint64_t& counter, uint64_t n = 1) { __atomic_fetch_add(&counter, n, __ATOMIC_RELAXED); }
 
 constexpr uint32_t kMaxChannels = 16, kMaxObjects = 8, kMaxSyncobjs = 256;
@@ -1298,6 +1317,23 @@ inline void ChannelTeardown(File& f, Channel& c) {
     c.used = false;
 }
 inline void PrimeNoteExec(File& f, GpuFence* done);   // nv_drm_prime.h
+// What a full channel's head job is waiting for (for the full-wait report).
+inline void ExecFullWaitDescribe(File& f, Channel& c, ExecFullWaitReport& r) {
+    r.reason = "none"; r.fence = nullptr; r.fence_point = 0; r.head_waits = 0; r.in_count = c.in_count; r.hw = c.hw;
+    if (!c.job_count) return;
+    if (c.dead || c.kill_error || c.cancel_queued) { r.reason = "dead"; return; }
+    const ExecJob* j = c.jobs[c.job_head];
+    r.head_waits = j->nwaits;
+    for (uint32_t i = 0; i < j->nwaits; ++i)
+        if (!GpuFenceState(j->waits[i])) { r.reason = "fence"; r.fence = j->waits[i]; r.fence_point = j->waits[i]->point; return; }
+    if (c.in_count == kMaxInflight) r.reason = "inflight_full";
+    else if (HoldExecForTopology(f)) r.reason = "topology";
+    else r.reason = "ring";
+}
+inline void ExecFullWaitEmit(ExecFullWaitReport& r) {
+    ExecHealthAdd(g_execHealth.full_wait_reports);
+    if (auto* log = g_execFullWaitLog) log(r);
+}
 inline int64_t ExecIoctl(File& f, const UserAccess& u, uint64_t arg) {
     Exec e{};
     if (!u.read(u.ctx, &e, arg, sizeof(e))) return kEFAULT;
@@ -1319,7 +1355,21 @@ inline int64_t ExecIoctl(File& f, const UserAccess& u, uint64_t arg) {
         ExecHealthAdd(g_execHealth.full_waits);
         const uint64_t begin = u.now_ns(u.ctx);
         int64_t rc = 0;
+        // Long blocks are named (pid, channel, time, the fence the head job waits on). Not
+        // capped: the head job waits only on fences that existed before it, a dead producer's
+        // are signalled by Abandon/teardown, and failing EXEC is DEVICE_LOST in NVK. A signal
+        // or fatal wake still ends it (-EINTR; drmIoctl restarts an interrupted EXEC).
+        ExecFullWaitReport report{};
+        report.tgid = u.tgid; report.channel = e.channel; report.executable = u.executable;
+        uint64_t nextReport = begin + kExecFullWaitLogNs;
+        bool reported = false;
         for (;;) {
+            if (const uint64_t now = u.now_ns(u.ctx); now >= nextReport) {
+                ExecFullWaitDescribe(f, *c, report);
+                report.waited_us = (now - begin) / 1000; report.done = false; report.rc = 0;
+                ExecFullWaitEmit(report);
+                reported = true; nextReport = now + kExecFullWaitRepeatNs;
+            }
             if (!u.sleep_tick(u.ctx)) { rc = kEINTR; ExecHealthAdd(g_execHealth.full_wait_interrupted); break; }
             // The sleep released the file lock: the channel may be gone or dead now.
             if (f.vm_poisoned) { rc = -5; break; }
@@ -1330,6 +1380,12 @@ inline int64_t ExecIoctl(File& f, const UserAccess& u, uint64_t arg) {
             if (c->job_count < kMaxExecJobs) break;
         }
         const uint64_t us = (u.now_ns(u.ctx) - begin) / 1000;
+        if (reported || us * 1000 >= kExecFullWaitLogNs) {
+            if (c && FindChannel(f, e.channel) == c) ExecFullWaitDescribe(f, *c, report);
+            else { report.reason = "gone"; report.fence = nullptr; }
+            report.waited_us = us; report.done = true; report.rc = rc;
+            ExecFullWaitEmit(report);
+        }
         uint64_t prev = __atomic_load_n(&g_execHealth.full_wait_max_us, __ATOMIC_RELAXED);
         while (us > prev && !__atomic_compare_exchange_n(&g_execHealth.full_wait_max_us, &prev, us, true, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {}
         if (rc) return rc;

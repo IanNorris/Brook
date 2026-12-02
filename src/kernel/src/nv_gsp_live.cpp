@@ -3838,7 +3838,7 @@ void NvdHeapStats(uint32_t offset) {
         const auto h = NvDrmExecHealth();
         o.k("exec_health"); o.raw("{");
         o.kd("full_waits", h.full_waits); o.kd("full_wait_max_us", h.full_wait_max_us);
-        o.kd("full_wait_interrupted", h.full_wait_interrupted); o.kd("ebusy", h.ebusy); o.kd("etime", h.etime);
+        o.kd("full_wait_interrupted", h.full_wait_interrupted); o.kd("full_wait_reports", h.full_wait_reports); o.kd("ebusy", h.ebusy); o.kd("etime", h.etime);
         o.kd("abandoned_files", h.abandoned_files); o.kd("killed_queued", h.killed_queued);
         o.kd("killed_inflight", h.killed_inflight); o.kd("dying_dropped", h.dying_dropped);
         o.raw("}");
