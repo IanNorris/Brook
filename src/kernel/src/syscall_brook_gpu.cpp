@@ -4,6 +4,8 @@
 // Adapted from Enkel OS (IanNorris/Enkel, MIT license).
 
 #include "kprintf.h"
+#include "klog.h"
+#include "glass_cpu_policy.h"
 #include "apic.h"
 #include "desktop_identity.h"
 
@@ -157,6 +159,15 @@ bool DesktopBootRendererAuthorized(Process* proc)
 
 #if defined(BROOK_NV_DISPLAY) && !defined(BROOK_HOST_TEST)
 static uint64_t g_nvRendererOwner;
+static uint64_t g_nvRendererAttachedTick, g_nvRendererDetachedTick;
+static bool g_nvRendererEverAttached;
+DesktopNvRendererHistory DesktopNvRendererState()
+{
+    return {__atomic_load_n(&g_nvRendererOwner, __ATOMIC_ACQUIRE) != 0,
+            __atomic_load_n(&g_nvRendererEverAttached, __ATOMIC_ACQUIRE),
+            __atomic_load_n(&g_nvRendererAttachedTick, __ATOMIC_ACQUIRE),
+            __atomic_load_n(&g_nvRendererDetachedTick, __ATOMIC_ACQUIRE)};
+}
 bool DesktopNvRendererOwnedBy(uint64_t owner)
 {
     return owner && __atomic_load_n(&g_nvRendererOwner, __ATOMIC_ACQUIRE) == owner;
@@ -166,8 +177,13 @@ void DesktopNvRendererRevoke(uint64_t owner)
 {
     if (DesktopNvRendererOwnedBy(owner)) {
         const uint64_t departing = owner;
-        if (__atomic_compare_exchange_n(&g_nvRendererOwner, &owner, 0, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+        if (__atomic_compare_exchange_n(&g_nvRendererOwner, &owner, 0, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            // The CPU path may present for a bounded recovery window (glass_cpu_policy.h).
+            __atomic_store_n(&g_nvRendererDetachedTick, ApicTickCount(), __ATOMIC_RELEASE);
+            KLog("glass: renderer detached; CPU presenter recovery window %u ms",unsigned(kGlassRecoveryMs));
+            NvDispSetCpuScanoutBlocked(false);
             CompositorReleasePresentLease(departing);
+        }
     }
 }
 
@@ -190,6 +206,12 @@ static int64_t NvRendererHandoff(uint64_t op, uint64_t arg)
         uint64_t empty = 0;
         if (!__atomic_compare_exchange_n(&g_nvRendererOwner, &empty, owner, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)
             && empty != owner) return -16;
+        if (!empty) {   // a new attachment (not a repeat by the same owner)
+            __atomic_store_n(&g_nvRendererAttachedTick, ApicTickCount(), __ATOMIC_RELEASE);
+            const bool again = __atomic_exchange_n(&g_nvRendererEverAttached, true, __ATOMIC_ACQ_REL);
+            KLog("glass: renderer attached%s; the CPU presenter no longer writes scanout", again ? " again" : "");
+            NvDispSetCpuScanoutBlocked(true);
+        }
         return 0;
     }
     if (!DesktopNvRendererOwnedBy(owner)) return -EPERM;

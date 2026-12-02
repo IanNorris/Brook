@@ -487,9 +487,25 @@ bool CeFinishLocked(uint32_t budgetUs){
 // Head-0 flip fence (26 Nov head-0 freeze: window 0 re-armed with a foreign ISO ctxdma during
 // the GSP bring-up). While set, head-0 damage is kept pending and no flip is submitted.
 volatile bool g_head0Fence=false;
+// Glass owns the display (glass_cpu_policy.h): software slot writes are refused here, the one
+// place every CPU/software-CE write and flip of the NV presenter passes through.
+bool g_cpuScanoutBlocked=false;
+uint64_t g_cpuScanoutRefused=0,g_cpuScanoutRefusedLogged=0;
 int FlipPendingLocked(uint32_t o,const uint32_t* src,uint32_t srcStride){
     auto& p=g_presenter[o];auto& f=g_driver.f[o];
     if(o==0&&p.ceInflight){(void)CeFinishLocked(kCeWaitUs);return 1;}
+    if(__atomic_load_n(&g_cpuScanoutBlocked,__ATOMIC_ACQUIRE)){
+        // Drop the deferred damage: the slots hold Glass frames. A later CPU takeover
+        // (recovery) must send a complete frame, so the shadow is invalidated.
+        p.pending={};p.shadowValid=false;p.needFull=true;
+        const uint64_t n=__atomic_add_fetch(&g_cpuScanoutRefused,1,__ATOMIC_RELAXED);
+        const uint64_t now=PresentNowNs();
+        if(n==1||now-g_cpuScanoutRefusedLogged>=10000000000ull){
+            g_cpuScanoutRefusedLogged=now;
+            KPrintf("nv-display: CPU scanout refused head=%u (Glass owns the display) count=%lu\n",o,(unsigned long)n);
+        }
+        return 0;
+    }
     const DamageRect hole=o==0?p.hole:DamageRect{};
     struct LayerPin {
         NvLayer layer{};
@@ -995,6 +1011,7 @@ void PresenterStats(bool reset){
             retry.raw(",\"ce_refused\":");retry.dec(p.glassCeRefused);
             retry.raw(",\"ce_write_owned\":");retry.dec(p.ceWriteOwned);
             retry.raw(",\"software_ce_quarantined\":");retry.dec(o==0&&g_softwareUncertainDestination>=0);
+            retry.raw(",\"cpu_refused\":");retry.dec(__atomic_load_n(&g_cpuScanoutRefused,__ATOMIC_RELAXED));
             retry.raw(",\"window\":{\"aux_busy\":");retry.dec(now.glassAux[o]-a.glassAux[o]);
             retry.raw(",\"ce_busy\":");retry.dec(now.glassCe[o]-a.glassCe[o]);
             retry.raw(",\"slot_busy\":");retry.dec(now.glassSlot[o]-a.glassSlot[o]);
@@ -1416,6 +1433,8 @@ static bool NvGlassReadyLocked(uint32_t head){
 }
 
 bool NvDispRmBoot(){return g_dispRmBoot;}
+void NvDispSetCpuScanoutBlocked(bool blocked){__atomic_store_n(&g_cpuScanoutBlocked,blocked,__ATOMIC_RELEASE);}
+uint64_t NvDispCpuScanoutRefused(){return __atomic_load_n(&g_cpuScanoutRefused,__ATOMIC_RELAXED);}
 bool NvGlassAvailable(){
     SpinLock* lock=NvAuxSharedLock();
     if(!SpinLockTryAcquire(lock))return false;

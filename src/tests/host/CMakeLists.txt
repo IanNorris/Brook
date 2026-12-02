@@ -1320,6 +1320,8 @@ target_compile_options(test_intel_bdw_client_scanout PRIVATE "-iquote${BROOK_ROO
 add_host_test(test_intel_bdw_scanout_capture)
 target_compile_options(test_intel_bdw_scanout_capture PRIVATE "-iquote${BROOK_ROOT}/src/kernel/src")
 add_host_test(test_compositor_row_filter)
+add_host_test(test_glass_cpu_policy)
+target_compile_options(test_glass_cpu_policy PRIVATE -UNDEBUG "-iquote${BROOK_ROOT}/src/kernel/src")
 add_host_test(test_wm_chrome_key)
 target_compile_options(test_wm_chrome_key PRIVATE -UNDEBUG "-iquote${BROOK_ROOT}/src/kernel/src" "-iquote${BROOK_ROOT}/src/shared" "-iquote${BROOK_ROOT}/tools/vulkan-compositor-pkg")
 target_compile_options(test_compositor_row_filter PRIVATE -UNDEBUG "-iquote${BROOK_ROOT}/src/kernel/src")

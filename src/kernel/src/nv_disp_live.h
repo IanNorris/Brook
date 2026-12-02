@@ -32,6 +32,12 @@ struct OutputRect;
 struct NvGlassDamageUpdate;
 struct OutputBackendOps;
 bool NvGlassAvailable();
+// One compositor path (glass_cpu_policy.h): while set, the NV presenter refuses every software
+// (CPU / software-CE) slot write and flip, including deferred damage flushed by the poll hook.
+// The compositor publishes it each frame. Refusals are counted (stats_glass_retry
+// "cpu_refused") and logged rate-limited.
+void NvDispSetCpuScanoutBlocked(bool blocked);
+uint64_t NvDispCpuScanoutRefused();
 bool NvGlassIsSecondary(const OutputBackendOps* backend);
 bool NvGlassRetainedCurrent(uint32_t head,uint64_t owner,uint64_t display,uint64_t serial);
 int64_t NvGlassPresent(uint32_t head, void* prime, uint32_t width, uint32_t height,

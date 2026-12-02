@@ -18,6 +18,8 @@
 #if defined(BROOK_NV_DISPLAY) && !defined(BROOK_HOST_TEST)
 #include "nv_disp_live.h"
 #include "nv_glass_layout.h"
+#include "glass_cpu_policy.h"
+#include "klog.h"
 #include "desktop_capture_access.h"
 #endif
 #include "wm_capture_protection.h"
@@ -5370,6 +5372,41 @@ OutputRect CompositorPrimaryOutputRect()
     return rect;
 }
 
+#if defined(BROOK_NV_DISPLAY) && !defined(BROOK_HOST_TEST)
+// One compositor path when a GPU is present (glass_cpu_policy.h). Under g_scanoutMappingLock.
+static CpuScanoutStats g_cpuScanout{};
+static_assert(sizeof(CompositorCpuScanoutReport::frames)/sizeof(uint64_t)==uint32_t(CpuScanoutVerdict::Count),"verdicts");
+static CpuScanoutVerdict CompositorCpuScanoutVerdictLocked(uint64_t tick)
+{
+    const auto renderer=DesktopNvRendererState();
+    CpuScanoutState s{};
+    s.attached=renderer.attached;s.everAttached=renderer.everAttached;
+    s.attachedTick=renderer.attachedTick;s.detachedTick=renderer.detachedTick;
+    s.gpu=s.attached || s.everAttached || NvGlassAvailable();
+    for(uint32_t i=0;i<NvGlassHeads;++i)
+        if(g_nvGlassLeases.presentedAt[i]>s.lastGlassTick)s.lastGlassTick=g_nvGlassLeases.presentedAt[i];
+    // Kernel-owned screens Glass refuses to present over (CompositorPresentNvGlass -11):
+    // the lock screen, the kernel console, the boot logo, the manual power-off screen.
+    s.locked=SessionLocked() || !WmIsActive() || !TtyDisplaySuppressed() || BootLogoActive() ||
+             ShutdownReadyForManualPowerOff();
+    s.shutdown=!ShutdownLaunchAllowed();
+    return CpuScanoutPolicy(s,tick);
+}
+#endif
+CompositorCpuScanoutReport CompositorReadCpuScanout()
+{
+    CompositorCpuScanoutReport r{};
+#if defined(BROOK_NV_DISPLAY) && !defined(BROOK_HOST_TEST)
+    CompositorMutexGuard geometry(&g_scanoutMappingLock);
+    for(uint32_t i=0;i<uint32_t(CpuScanoutVerdict::Count);++i)r.frames[i]=g_cpuScanout.frames[i];
+    r.violations=g_cpuScanout.frames[uint32_t(CpuScanoutVerdict::Degraded)];
+    r.refused=g_cpuScanout.frames[uint32_t(CpuScanoutVerdict::Refuse)];
+    r.presenterRefused=NvDispCpuScanoutRefused();
+    r.verdict=uint32_t(CompositorCpuScanoutVerdictLocked(ApicTickCount()));
+#endif
+    return r;
+}
+
 static bool CompositorFlipSoftware(bool clientFrame = false, bool hardwareCursor = false,
                                    bool* allOutputs = nullptr)
 {
@@ -5385,6 +5422,10 @@ static bool CompositorFlipSoftware(bool clientFrame = false, bool hardwareCursor
     const uint64_t tick=ApicTickCount();
 #if defined(BROOK_NV_DISPLAY) && !defined(BROOK_HOST_TEST)
     const uint32_t glassHeads=g_nvGlassLeases.ActiveMask(g_displayGeneration,tick);
+    // Published before the lease check, so the NV presenter's poll hook cannot flush
+    // deferred software damage between Glass frames either.
+    const auto cpuVerdict=CompositorCpuScanoutVerdictLocked(tick);
+    NvDispSetCpuScanoutBlocked(!CpuScanoutAllowed(cpuVerdict));
 #endif
     // Another writer owns the framebuffer: what it holds is no longer ours.
     if(g_gopWriter || g_presentLease.Active(tick)){
@@ -5393,6 +5434,26 @@ static bool CompositorFlipSoftware(bool clientFrame = false, bool hardwareCursor
         return false;
     }
     if(!g_physFb || !g_backBuffer)return false;
+#if defined(BROOK_NV_DISPLAY) && !defined(BROOK_HOST_TEST)
+    // Glass attached and alive: the CPU path never writes scanout, even between Glass
+    // frames (lease lapse, EAGAIN backoff, a present failure). The last Glass frame stays
+    // on screen and Glass retries/redraws; a later CPU takeover repaints in full.
+    if(!CpuScanoutAllowed(cpuVerdict)){
+        if(!full && g_dirtyMinY>=g_dirtyMaxY)return true;
+        const bool first=!g_cpuScanout.lastRefusedTick;
+        ++g_cpuScanout.frames[uint32_t(CpuScanoutVerdict::Refuse)];
+        if(first || tick-g_cpuScanout.lastRefusedTick>=10000)
+            KPrintf("compositor: CPU frame withheld, Glass owns the display (lease lapsed or retrying) count=%lu\n",
+                    (unsigned long)g_cpuScanout.frames[uint32_t(CpuScanoutVerdict::Refuse)]);
+        g_cpuScanout.lastRefusedTick=tick;
+        if (hardwareCursor) DisplayPrepareCursor(nullptr, 0, 0);
+        if(g_gopShadowValid)GopShadowInvalidate();
+        // The scanout still holds Glass's frame (g_scanoutContainsLeasedFrame), so a
+        // later CPU takeover repaints in full; Glass itself redraws on its next present.
+        ClearDirty();
+        return false;
+    }
+#endif
     if (!full && g_dirtyMinY >= g_dirtyMaxY) {
         if (hardwareCursor) DisplayCommitCursor();
         return true;
@@ -5418,6 +5479,18 @@ static bool CompositorFlipSoftware(bool clientFrame = false, bool hardwareCursor
     if(minY>=maxY)return false;
     ++g_idleStats.softwareFlips;g_idleStats.rowsDirty+=maxY-minY;
     if(g_rendererCapsOwner)++g_cpuFramesOverRenderer; // a CPU frame while a renderer is registered
+#if defined(BROOK_NV_DISPLAY) && !defined(BROOK_HOST_TEST)
+    ++g_cpuScanout.frames[uint32_t(cpuVerdict)];
+    if(cpuVerdict==CpuScanoutVerdict::Degraded){
+        // A CPU frame reaches scanout although a GPU compositor is present and none of
+        // boot / lock / shutdown / the recovery window applies. Must stay 0.
+        if(!g_cpuScanout.lastViolationTick || tick-g_cpuScanout.lastViolationTick>=10000)
+            KLog("compositor: CPU scanout while a GPU compositor is present (Glass %s) count=%lu",
+                 DesktopNvRendererState().attached?"attached but silent":"gone past the recovery window",
+                 (unsigned long)g_cpuScanout.frames[uint32_t(CpuScanoutVerdict::Degraded)]);
+        g_cpuScanout.lastViolationTick=tick;
+    }
+#endif
     if(full)++g_idleStats.fullFlips;
     // Present the damage to every output, clipped to its rectangle. The row
     // span is the damage: full-width rows of the desktop.
@@ -6767,6 +6840,11 @@ int CompositorScanoutFlip(uint32_t minY, uint32_t maxY)
     if (SessionLockEnabled()) return -95;
     CompositorMutexGuard geometry(&g_scanoutMappingLock);
     if(g_gopWriter)return -16;
+#if defined(BROOK_NV_DISPLAY) && !defined(BROOK_HOST_TEST)
+    // The legacy direct copy into the GOP surface is a CPU scanout write too.
+    if(!CpuScanoutAllowed(CompositorCpuScanoutVerdictLocked(ApicTickCount()))){
+        ++g_cpuScanout.frames[uint32_t(CpuScanoutVerdict::Refuse)];return -16;}
+#endif
     if (g_managedBackBufferPages) return -95;
     if (!g_physFb || !g_backBuffer) return -1;
     if (minY >= g_deskHeight) return -1;

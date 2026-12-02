@@ -8428,6 +8428,13 @@ void DebugHandleCommand(const char* cmd, uint32_t len)
          }
          r.text("],");r.field("cpu_frames_over_renderer",d.cpuFramesOverRenderer);
          r.text(",");r.field("lease_live_renewals",d.leaseLiveRenewals);}
+        {   // One compositor path when a GPU is present (glass_cpu_policy.h): violation must stay 0.
+            const auto c=CompositorReadCpuScanout();
+            static const char* const verdicts[]={"no_gpu","boot","kernel_screen","shutdown","recovery","refused","violation"};
+            r.text(",\"cpu_scanout\":{\"now\":\"");r.text(c.verdict<7?verdicts[c.verdict]:"?");r.text("\"");
+            for(uint32_t i=0;i<7;++i){r.text(",");r.field(verdicts[i],c.frames[i]);}
+            r.text(",");r.field("presenter_refused",c.presenterRefused);r.text("}");
+        }
         r.text(",");r.field("appearance",WmGetAppearance());
         r.text(",");r.field("effective_opacity",CompositorGlassActive()?CompositorMaterialOpacity():255);
         r.text(",");r.field("effective_blur_strength",CompositorGlassActive()?CompositorMaterialBlur():0);

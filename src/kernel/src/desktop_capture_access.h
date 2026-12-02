@@ -8,6 +8,9 @@ struct Process;
 bool DesktopBootRendererAuthorized(Process* proc);
 bool DesktopNvRendererOwnedBy(uint64_t owner);
 void DesktopNvRendererRevoke(uint64_t owner);
+// Glass attachment history for the one-compositor-path policy (glass_cpu_policy.h).
+struct DesktopNvRendererHistory { bool attached, everAttached; uint64_t attachedTick, detachedTick; };
+DesktopNvRendererHistory DesktopNvRendererState();
 
 inline bool DesktopLayerContentOperation(uint64_t op)
 {

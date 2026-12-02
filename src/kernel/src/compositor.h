@@ -68,6 +68,14 @@ struct CompositorBlurDiagnostics {
     uint64_t leaseLiveRenewals;       // leases extended by a refused-but-reserving renderer
 };
 CompositorBlurDiagnostics CompositorReadBlurDiagnostics();
+// One compositor path when a GPU is present (glass_cpu_policy.h): CPU-path frames by verdict
+// (no_gpu, boot, locked, shutdown, recovery, refused, violation). violations must stay 0.
+struct CompositorCpuScanoutReport {
+    uint64_t frames[7];
+    uint64_t violations, refused, presenterRefused;
+    uint32_t verdict;   // the verdict now
+};
+CompositorCpuScanoutReport CompositorReadCpuScanout();
 // Extend the lease of a renderer that is still reserving frames while its
 // presents are refused (bounded by COMPOSITOR_PRESENT_LEASE_STALL_MS).
 bool CompositorRenewLiveRendererLease(uint64_t owner);
