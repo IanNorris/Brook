@@ -1,3 +1,4 @@
+#include "debug_jobs.h"
 #include "apic.h"
 // debug_overlay.cpp — Kernel console: ring buffer + WM window + TCP debug server.
 //
@@ -531,8 +532,14 @@ static void DebugTcpThread(void* /*arg*/)
     KPrintf("DEBUG_TCP: listening on port %u\n", DEBUG_TCP_PORT);
 
     // Accept loop — handle one client at a time
+    uint64_t nextUploadSweep=0;
     for (;;)
     {
+        const uint64_t now=ApicTickCount();
+        if(now>=nextUploadSweep) {
+            DebugJobsSweepUploads();
+            nextUploadSweep=now+1000;
+        }
         SockAddrIn peer{};
         bool localIngress = false;
         int clientSock = SockAccept(listenSock, &peer, &localIngress);

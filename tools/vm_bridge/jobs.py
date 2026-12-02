@@ -192,7 +192,7 @@ class Jobs:
             with self.lock(path,blocking=False) as acquired:
                 if acquired:
                     existing=json.loads(path.read_text())
-                    resume=existing['stage']!='committed' and existing['state']!='failed'
+                    resume=existing['stage']!='committed' and existing['state'] not in ('failed', 'lost')
                     if resume:
                         existing.update(state='queued',resume_requested=True)
                         self.write_json(path,existing)
@@ -226,10 +226,11 @@ class Jobs:
                 received=begun.get('received',0)
                 if not 0<=received<=len(payload):
                     raise RuntimeError('Guest request upload extent mismatch')
-                # Keep each existing 64-byte PUT and its acknowledgement, but
-                # amortize TCP connection/accept over up to eight PUTs. Replays
-                # still verify every byte of a staged prefix before commit.
-                width=8 if self.guest_batch is not None else 1
+                # Legacy batches share a connection. V3 opens and authenticates
+                # a separate socket per command. Give each V3 PUT its own
+                # deadline so earlier handshakes cannot consume its budget.
+                v3=self.load_session(session).get('auth_mode')=='v3'
+                width=8 if self.guest_batch is not None and not v3 else 1
                 for first in range(0,len(payload),64*width):
                     offsets=list(range(first,min(first+64*width,len(payload)),64))
                     stage(f'put_dispatched:{first}')
@@ -241,7 +242,18 @@ class Jobs:
                             if data['generation']!=generation:
                                 raise RuntimeError('Guest generation changed; operation targets are stale')
                             for command in commands:self.before_exchange(session,command)
-                            replies=self.guest_batch(data,[command+' '+boot_id for command in commands],timeout=3)
+                            framed=[command+' '+boot_id for command in commands]
+                            if v3:
+                                from bridge_v3 import BridgeV3NoChallenge
+                                try:
+                                    replies=self.guest_batch(data,framed,timeout=8)
+                                except BridgeV3NoChallenge:
+                                    # Only a hello was sent. The command itself
+                                    # goes on the wire after authenticated READY.
+                                    time.sleep(.1)
+                                    replies=self.guest_batch(data,framed,timeout=8)
+                            else:
+                                replies=self.guest_batch(data,framed,timeout=3)
                         if len(replies)!=len(commands):
                             raise RuntimeError('Guest request upload reply count mismatch')
                     for offset,reply in zip(offsets,replies):
@@ -255,7 +267,7 @@ class Jobs:
                 operation.update(stage='committed', effect='confirmed', state=reply['state'], guest=reply)
             except Exception as error:
                 # A timeout never means that a mutation did not happen.
-                operation.update(state='lost' if str(error)=='Stale guest boot' else 'unknown', effect='unknown', error=str(error))
+                operation.update(state='lost' if str(error) in ('Stale guest boot', 'Job result expired') else 'unknown', effect='unknown', error=str(error))
             self.write_json(path, operation)
 
     @staticmethod
@@ -330,7 +342,8 @@ class Jobs:
                         reply = self.query(session, operation['generation'], f'bridge job status {operation_id}',inline_deadline,boot_id=operation['guest_boot_id'])
                     except (OSError,RuntimeError,ValueError) as error:
                         operation['observation_error']=str(error)
-                        if str(error)=='Stale guest boot':
+                        if (str(error)=='Stale guest boot' or
+                                (str(error)=='Job result expired' and operation['stage']!='committed')):
                             operation.update(state='lost',effect='unknown')
                             self.write_json(path,operation)
                         break
