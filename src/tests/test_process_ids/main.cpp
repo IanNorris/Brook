@@ -26,9 +26,13 @@ int main() {
     auto untagged=limited.Allocate(true);CHECK(untagged);
     CHECK(limited.Release(two));CHECK(!limited.Release(two));
     CHECK(limited.JobSnapshot(1,snapshot)&&snapshot.reserved==1);
+    CHECK(!limited.ForgetJob(1));
     auto replacement=limited.Allocate(true,1);CHECK(replacement);
     CHECK(limited.Release(one));CHECK(limited.Release(replacement));
     CHECK(limited.JobSnapshot(1,snapshot)&&snapshot.reserved==0&&snapshot.peak==2);
+    CHECK(limited.ForgetJob(1));CHECK(!limited.JobSnapshot(1,snapshot));
+    CHECK(limited.RegisterJob(1,3));CHECK(limited.JobSnapshot(1,snapshot));
+    CHECK(snapshot.limit==3&&!snapshot.reserved&&!snapshot.peak&&!snapshot.denied);
     CHECK(limited.Release(other));CHECK(limited.Release(untagged));
     brook::ProcessIdPool<32> budgetRace;std::mutex budgetMutex;
     CHECK(budgetRace.RegisterJob(7,8));
