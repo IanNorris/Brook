@@ -415,6 +415,57 @@ FRESULT f_object_rename (const FF_OBJECT* old_parent, const TCHAR* old_name,
     FREE_NAMEBUFF();return res;
 }
 
+/* Private FAT transactions may publish fully flushed file data with a single
+ * directory-sector write. Both entries keep their names and their allocation
+ * chains stay singly owned. The caller must exclude concurrent volume access,
+ * close both files, and keep a separately verified boot backup. */
+FRESULT f_object_exchange_file_data (const FF_OBJECT* first, const FF_OBJECT* second)
+{
+    FATFS *fs, *other;
+    FRESULT result = object_validate(first, &fs);
+    if (result != FR_OK) return result;
+    result = object_validate(second, &other);
+    if (result != FR_OK) return result;
+    if (fs != other) return FR_INVALID_DRIVE;
+    if (!first->entry_sector || first->entry_sector != second->entry_sector ||
+        first->entry_offset == second->entry_offset ||
+        first->entry_offset % SZDIRE || second->entry_offset % SZDIRE ||
+        first->entry_offset > SS(fs) - SZDIRE || second->entry_offset > SS(fs) - SZDIRE)
+        return FR_DENIED;
+    result = sync_window(fs);
+    if (result != FR_OK) return result;
+    result = move_window(fs, first->entry_sector);
+    if (result != FR_OK) return result;
+
+    BYTE updated[FF_MAX_SS], data[SZDIRE - DIR_CrtTime10];
+    memcpy(updated, fs->win, SS(fs));
+    BYTE* a = updated + first->entry_offset;
+    BYTE* b = updated + second->entry_offset;
+    DWORD a_cluster = ld_clust(fs, a);
+    DWORD b_cluster = ld_clust(fs, b);
+    if (!a[DIR_Name] || a[DIR_Name] == DDEM || (a[DIR_Attr] & (AM_VOL | AM_DIR | AM_RDO)) ||
+        !b[DIR_Name] || b[DIR_Name] == DDEM || (b[DIR_Attr] & (AM_VOL | AM_DIR | AM_RDO)) ||
+        !clst2sect(fs, a_cluster) || !clst2sect(fs, b_cluster) || a_cluster == b_cluster ||
+        a_cluster != first->object.sclust || b_cluster != second->object.sclust ||
+        !first->object.objsize || !second->object.objsize ||
+        ld_32(a + DIR_FileSize) != first->object.objsize ||
+        ld_32(b + DIR_FileSize) != second->object.objsize)
+        return FR_DENIED;
+
+    /* Keep short names, their case flags and attributes attached to the names. */
+    memcpy(data, a + DIR_CrtTime10, sizeof data);
+    memcpy(a + DIR_CrtTime10, b + DIR_CrtTime10, sizeof data);
+    memcpy(b + DIR_CrtTime10, data, sizeof data);
+
+    /* Drop the cached old sector regardless of the write result. A failed
+     * write or flush has an unknown outcome and requires fresh readback. */
+    fs->winsect = (LBA_t)-1;
+    if (disk_write(fs->pdrv, updated, first->entry_sector, 1) != RES_OK ||
+        disk_ioctl(fs->pdrv, CTRL_SYNC, 0) != RES_OK)
+        return FR_DISK_ERR;
+    return FR_OK;
+}
+
 FRESULT f_object_image_map (FIL* fp, DWORD* table, UINT entries)
 {
 #if FF_USE_FASTSEEK

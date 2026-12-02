@@ -38,3 +38,36 @@ If the connection drops, inspect the receipt and guest job before reissuing
 anything. The default loader and root/PREV markers remain available during
 an incomplete loader transfer. Candidate names can accumulate with distinct
 versions. A candidate already referenced by firmware must remain on disk.
+
+A file set built with a different `BOOTX64.EFI` can still be pushed with
+the current receiver. The push updates the kernel and initrd as a normal
+trial and preserves the default EFI file. Use `stage-loader` for the
+candidate itself.
+
+## Attended default promotion design
+
+Authorize promotion with its own signed request. Include the staged
+candidate SHA-256, the expected current default SHA-256, and the authenticated
+boot and transaction identities in the signed record. Verify the candidate
+and the backup at their content-addressed paths on the admitted stick.
+Refuse when their contents, the expected current default, or the attached
+boot identity differ. The current default must have an independently
+allocated backup with verified bytes before any write to the default.
+
+Copy the candidate into a private temporary file and flush it and its
+directory entry before publication. Publish by changing the active file
+entry in one directory-sector write. The generic FAT rename path is
+unsuitable because it refuses an existing target or removes it before
+renaming. When the two entries are in the same sector, exchanging the
+allocation and size metadata keeps both complete files reachable throughout
+the operation. The original default remains reachable at the immutable
+backup path after temporary-file cleanup.
+
+Existing sticks can have a full sector around the default entry. For
+different sectors, use a recoverable allocation handoff or refuse until a
+compatible publication operation is available. Keep this case as an
+acceptance gate. A failed device write or flush makes the result uncertain.
+Read back the active loader and backup from a fresh read-only mount and
+report their hashes before any retry or restart. A sector write depends on
+the device's sector durability and tear behavior, so the recovery plan
+keeps the original loader bytes available independently.
