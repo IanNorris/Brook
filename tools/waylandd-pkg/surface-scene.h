@@ -33,6 +33,9 @@ struct brook_image {
      * tree commit the offer stood for, and, for CPU pixels, a GEM copy
      * uploaded once (gem_fd prime fd, gem_handle) and its idle fence. */
     unsigned group_refs;uint32_t group_wait_ms,queued_ms;
+    /* A rootless Xwayland buffer committed before brook-xwm's map pairs its
+     * surface with the X window: when the queue started waiting (int30m). */
+    uint32_t pair_wait_ms;
     uint64_t offer_tree_commit;
     int gem_fd,gem_fence;uint32_t gem_handle;uint64_t gem_words;
     uint64_t pace_commit_us,pace_offer_us; /* frame pacing (waylandd.c) */
@@ -514,6 +517,15 @@ static int surface_render_damage(struct brook_surface *root,const struct brook_d
         for(unsigned j=i;j<count;++j){struct brook_image *held=draws[j].view->image;
             if(held->pending_cpu && held->offer_state==1 && (held->group_refs || count!=1 || draws[0].view!=base ||
                memcmp(&base->geometry,&held->offer_geometry,sizeof(base->geometry))))intel_image_want_pixels(held);}
+        /* Mapping never waits on CPU-readable content. A settled image
+         * without pixels (pending_cpu 2: a VRAM buffer the renderer did not
+         * take, or a failed completion) will never become pixels, so a
+         * window still without one is created now, blank until its next
+         * buffer is offered. Before int30m the surface stayed at wm 0,
+         * no_window: its frame callbacks waited for a window, so the client
+         * never committed the buffer that would have been offered. */
+        if(!root->wm_id)for(unsigned j=0;j<count;++j)if(draws[j].view->image->pending_cpu==2)
+            return surface_window(root,base);
         return 1;
     }
     const uint32_t previous_scale=root->rendered_scale;

@@ -387,6 +387,9 @@ static void xwayland_pair_surfaces(void) {
             snprintf(s->app_id,sizeof(s->app_id),"%s",w->app_id);
             snprintf(s->title,sizeof(s->title),"%s",w->state.title[0]?w->state.title:"X11 application");
             if (!surface_repaint(s)) XWM_DROP(w,"native window");
+            /* A GPU buffer committed before this pairing waits in the
+             * queue (gpu_offer_root_pairing): offer it now. */
+            intel_pending_schedule();
         }
     }
 }

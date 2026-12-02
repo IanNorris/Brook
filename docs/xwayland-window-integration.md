@@ -31,6 +31,27 @@ waits, as on the CPU path (`offer_skipped.xwayland_resize_wait`). Counters:
 `capture-release-test.c` (direct variant): offer and release, resize wait, and
 an unpaired surface staying on the CPU.
 
+**VRAM-only X11 windows never mapped (RTX int30k/int30l, fixed in int30m).**
+glxgears, vkcube and Steam through Xwayland's DRI3/Present on NVK stayed at
+`wm 0`, `state no_window`, `pending_cpu 2`, with klog `nv dmabuf: VRAM buffer
+WxH needed on the CPU and cannot be read`. Xwayland commits a newly mapped
+window's first buffer before brook-xwm's map pairs the surface, so that offer
+found no window root (`offer_skipped.no_root`) and fell back to a CPU read,
+which a VRAM buffer refuses. The image settled at `pending_cpu 2`, and
+`surface_render_damage` kept treating it as pending, so it never created the
+window. With no window, the frame callback was never sent, and Xwayland never
+committed again. Two fixes:
+- A role 4 root that is not paired yet (`gpu_offer_root_pairing`) keeps its
+  buffer in the queue for up to `XWAYLAND_PAIR_WAIT_MS` (1 s), counted in
+  `offer_skipped.xwayland_pair_wait`. `xwayland_pair_surfaces` reschedules
+  the queue, and the offer creates the window. No CPU read happens.
+- Mapping does not wait on CPU-readable content. A settled image with no
+  pixels (`pending_cpu 2`) creates the window (blank until the next offer),
+  so callbacks flow again.
+
+Host test: `check_xwayland_vram_window_mapped` in `capture-release-test.c`
+(both variants).
+
 **The 9% memset was not GPU buffer zero-fill.** Symbolising the gen 423
 profile against the int22 `kernel.elf` puts it inside `epoll_wait_impl`.
 `EpollWalkOwner` cleared the whole roughly 78 KiB `EpollWalk`, and

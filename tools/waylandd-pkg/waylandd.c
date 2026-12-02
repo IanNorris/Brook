@@ -727,6 +727,7 @@ static int g_nv_fd = -1;
 static struct brook_image *nv_dmabuf_snapshot(const struct brook_dmabuf_buffer *db,int *uncertain);
 static int popup_apply_position(struct brook_surface *);
 static int xwayland_surface_ready(const struct brook_surface *);
+static void intel_pending_schedule(void);
 static unsigned xwayland_surface_flags(const struct brook_surface *);
 static void xwayland_surface_created(struct brook_surface *);
 static void xwayland_surface_detach(struct brook_surface *);
@@ -4941,7 +4942,7 @@ static uint64_t g_gpu_window_offers,g_gpu_window_acks,g_gpu_window_recovered,g_g
 /* Aggregate failures instead of logging each frame; the latter perturbs pacing. */
 static uint64_t g_gpu_offer_no_channel,g_gpu_offer_no_root,g_gpu_offer_layers,g_gpu_offer_geometry,g_gpu_offer_window,g_gpu_offer_metadata;
 static uint64_t g_gpu_offer_size_mismatch,g_gpu_opaque_offers,g_gpu_scaled_offers;
-static uint64_t g_gpu_xwayland_offers,g_gpu_xwayland_resize_wait;
+static uint64_t g_gpu_xwayland_offers,g_gpu_xwayland_resize_wait,g_gpu_xwayland_pair_wait;
 /* A root the renderer may take a GPU source for: a configured xdg_toplevel,
  * or a rootless Xwayland surface paired with its mapped X window. Role 4
  * surfaces never have an xdg handshake; brook-xwm's map and serial pairing
@@ -4958,6 +4959,19 @@ static int gpu_offer_root_ready(const struct brook_surface *root){
     if(!root || root->tree.parent)return 0;
     if(root->xdg_toplevel)return root->xdg_acked;
     return root->role==4 && gpu_xwayland_offers_enabled() && xwayland_surface_ready(root);
+}
+/* A rootless Xwayland surface whose X window brook-xwm has not paired yet.
+ * Xwayland commits a mapped window's first buffer (often a DRI3/Present
+ * flip of the client's own VRAM image) before the XWM's map reaches us, so
+ * the first offer finds no window root. Falling back to the CPU then read
+ * nothing (VRAM has no CPU view), and the surface never got a window, so
+ * Xwayland never got a frame callback and never committed again (int30l:
+ * glxgears, vkcube and Steam stuck at wm 0, state no_window). The queue
+ * keeps such a buffer for the pairing, up to XWAYLAND_PAIR_WAIT_MS. */
+enum { XWAYLAND_PAIR_WAIT_MS=1000 };
+static int gpu_offer_root_pairing(const struct brook_surface *root){
+    return root && !root->tree.parent && root->role==4 && !root->xwindow && gpu_xwayland_offers_enabled() &&
+        root->xwayland_generation==g_xwayland_generation && g_xwayland_client && !g_xwm_failed;
 }
 /* BROOK_WAYLAND_GPU_SCALED=0 keeps scaled single-buffer windows on the
  * provider's composition path (the previous behaviour, for A/B runs). */
@@ -5155,7 +5169,9 @@ static int gpu_window_offer(struct brook_image *image){
         struct brook_view *view=s->tree.current?s->tree.current->value:NULL;
         if(!view || view->image!=image || !s->tree.parent)continue;
         root=s;while(root->tree.parent)root=root->tree.parent->user;}
-    if(!gpu_offer_root_ready(root)){++g_gpu_offer_no_root;return 0;}
+    if(!gpu_offer_root_ready(root)){
+        if(gpu_offer_root_pairing(root)){++g_gpu_xwayland_pair_wait;return -3;}
+        ++g_gpu_offer_no_root;return 0;}
     struct brook_draw draws[64];unsigned count=0;
     if(!surface_layers(root,draws,&count)){++g_gpu_offer_layers;return 0;}
     /* A game under Wine's Wayland driver: an SHM toplevel with the Vulkan client area in a
@@ -5549,6 +5565,14 @@ static void intel_pending_poll(void){
                         if(now-image->group_wait_ms<50){intel_retry_after(INTEL_RETRY_MS);intel_pending_append(image);continue;}
                         image->offer_state=4;
                     }
+                    else if(offered==-3){
+                        /* Unpaired Xwayland surface: wait for brook-xwm's map
+                         * (xwayland_pair_surfaces reschedules this queue). */
+                        const uint32_t now=g_now_ms();
+                        if(!image->pair_wait_ms)image->pair_wait_ms=now?now:1;
+                        if(now-image->pair_wait_ms<XWAYLAND_PAIR_WAIT_MS){intel_retry_after(INTEL_RETRY_DRAIN_MS);intel_pending_append(image);continue;}
+                        ++g_gpu_offer_no_root;image->offer_state=4;
+                    }
                     else if(offered<0){if(!image->offer_state)gpu_image_mark_uncertain(image);intel_pending_append(image);continue;}
                     else if(offered>0){intel_pending_append(image);continue;}
                     else image->offer_state=4; /* fallback, no fd transferred */
@@ -5651,6 +5675,12 @@ static void intel_pending_poll(void){
                     if(surface_layers(surface,draws,&count) && count==1 && draws[0].view->image==image)
                         gpu_window_timing_add(&g_snapshotWait,image->offer_ack_ms,g_now_ms());}
             }
+        }
+        /* Settled without pixels: a root still without a window gets one now
+         * (surface_render_damage), so its frame callbacks flow again. */
+        if(unreadable)for(struct brook_surface *surface=g_surfaces;surface;surface=surface->next){
+            struct brook_view *view=surface->tree.current?surface->tree.current->value:NULL;
+            if(view && view->image==image && !surface->tree.parent && !surface->wm_id && !surface->is_cursor)surface_repaint(surface);
         }
         if(image->trace_queued_ms){
             uint32_t trace_done=g_now_ms();
@@ -6239,11 +6269,11 @@ static void waylandd_status_write(const char *display){
      for(int r=0;r<XPACE_REASONS;++r)fprintf(f,"%s\"%s\":%llu",r?",":"",reasons[r],(unsigned long long)g_xpace_reasons[r]);
      fprintf(f,"}},");}
     fprintf(f,"\"offer_skipped\":{\"no_channel_or_fence\":%llu,\"no_root\":%llu,\"layers\":%llu,\"geometry\":%llu,\"window\":%llu,"
-        "\"metadata\":%llu,\"connect_fail\":%llu,\"auth_fail\":%llu,\"sent_with_client_size_mismatch\":%llu,\"xwayland_resize_wait\":%llu},",
+        "\"metadata\":%llu,\"connect_fail\":%llu,\"auth_fail\":%llu,\"sent_with_client_size_mismatch\":%llu,\"xwayland_resize_wait\":%llu,\"xwayland_pair_wait\":%llu},",
         (unsigned long long)g_gpu_offer_no_channel,(unsigned long long)g_gpu_offer_no_root,(unsigned long long)g_gpu_offer_layers,
         (unsigned long long)g_gpu_offer_geometry,(unsigned long long)g_gpu_offer_window,(unsigned long long)g_gpu_offer_metadata,
         (unsigned long long)g_gpu_connect_fail,(unsigned long long)g_gpu_auth_fail,(unsigned long long)g_gpu_offer_size_mismatch,
-        (unsigned long long)g_gpu_xwayland_resize_wait);
+        (unsigned long long)g_gpu_xwayland_resize_wait,(unsigned long long)g_gpu_xwayland_pair_wait);
     fprintf(f,"\"opaque_regions\":{\"null\":%llu,\"infinite\":%llu,\"by_ops\":[%llu,%llu,%llu,%llu,%llu],"
         "\"last_first_op\":[%d,%d,%d,%d,%d],\"last_ops\":%d,\"last_kind\":%d,\"opaque_views\":%llu},",g_opaque_null,g_opaque_infinite,g_opaque_rects[0],g_opaque_rects[1],
         g_opaque_rects[2],g_opaque_rects[3],g_opaque_rects[4],g_opaque_last[0],g_opaque_last[1],g_opaque_last[2],g_opaque_last[3],

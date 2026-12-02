@@ -48,6 +48,7 @@ static int test_fprintf(FILE *stream,const char *format,...)
 static long result;
 static int result_errno, calls;
 static unsigned intel_fail_request;
+static unsigned created_windows;static uint32_t created_vfb[16];
 static int try_error,snapshot_error,snapshot_status=1,mock_fence_fd=-1,gem_create_ok,gem_creates,gem_closes;
 static int test_ioctl(int fd,unsigned long request,...)
 {
@@ -107,7 +108,20 @@ static long test_syscall(long number, ...)
         if(window_stale && expected){errno=ESTALE;return -1;}
         *state=(BrookWindowState){.version=BROOK_WINDOW_STATE_VERSION,.window=(uint32_t)window,.incarnation=window_incarnation,.width=1,.height=1};return 0;
     }
+#else
+    if(number==BROOK_SYS_WM_WINDOW_STATE){
+        long window=va_arg(args,long);(void)va_arg(args,long);BrookWindowState *state=(void *)(uintptr_t)va_arg(args,long);va_end(args);
+        *state=(BrookWindowState){.version=BROOK_WINDOW_STATE_VERSION,.window=(uint32_t)window,.incarnation=77,.width=1,.height=1};return 0;
+    }
 #endif
+    /* Native windows (check_xwayland_vram_window_mapped). */
+    if(number==BROOK_SYS_WM_CREATE_WINDOW){
+        (void)va_arg(args,long);(void)va_arg(args,long);(void)va_arg(args,long);
+        struct brook_wm_create_out *out=(void *)(uintptr_t)va_arg(args,long);va_end(args);
+        ++created_windows;*out=(struct brook_wm_create_out){(uint32_t)(40+created_windows),1,(uintptr_t)created_vfb};return 0;
+    }
+    if(number==BROOK_SYS_WM_SET_CLIENT_SOCKET || number==BROOK_SYS_WM_SET_APP_ID || number==BROOK_SYS_WM_SET_TITLE ||
+       number==BROOK_SYS_WM_SET_CONTENT_PROCESS){va_end(args);return 0;}
     if(number==BROOK_SYS_GPU_BUFFER_SNAPSHOT_FENCE){va_end(args);if(snapshot_error){errno=snapshot_error;return -1;}return dup(mock_fence_fd>=0?mock_fence_fd:g_drm_fd);}
     if(number==BROOK_SYS_GPU_BUFFER_TRY_CPU_READ){va_end(args);if(try_error){errno=try_error;return -1;}return 0;}
     if(number==BROOK_SYS_WM_SIGNAL_DIRTY || number==BROOK_SYS_WM_DESTROY_WINDOW){va_end(args);return 0;}
@@ -279,6 +293,13 @@ static void check_superseded_intel_image(void)
     try_error=0;mock_fence_fd=-1;close(fence[0]);close(fence[1]);
     close(g_drm_fd);g_drm_fd=-1;unsetenv("BROOK_WAYLAND_SNAPSHOT_FENCE");
 }
+static struct wl_resource *retained_test_buffer(struct wl_client *client,uint32_t id){
+    struct brook_dmabuf_buffer *db=calloc(1,sizeof(*db));assert(db);
+    db->refs=1;db->width=db->height=1;db->stride=4;db->bo_handle=123;db->fourcc=0x34325258;
+    struct wl_resource *resource=wl_resource_create(client,&wl_buffer_interface,1,id);assert(resource);
+    wl_resource_set_implementation(resource,&dmabuf_buffer_impl,db,dmabuf_buffer_destroy);
+    return resource;
+}
 #ifdef BROOK_DIRECT_TEST
 enum offer_fixture {
     OFFER_SAFE, OFFER_DRAIN_FAILED, OFFER_DRAIN_RETRY, OFFER_LIVE_RETIRE,
@@ -436,13 +457,6 @@ static unsigned count_events(int socket,uint32_t object,uint32_t opcode){
         i+=size/4;
     }
     return found;
-}
-static struct wl_resource *retained_test_buffer(struct wl_client *client,uint32_t id){
-    struct brook_dmabuf_buffer *db=calloc(1,sizeof(*db));assert(db);
-    db->refs=1;db->width=db->height=1;db->stride=4;db->bo_handle=123;db->fourcc=0x34325258;
-    struct wl_resource *resource=wl_resource_create(client,&wl_buffer_interface,1,id);assert(resource);
-    wl_resource_set_implementation(resource,&dmabuf_buffer_impl,db,dmabuf_buffer_destroy);
-    return resource;
 }
 static void check_gpu_window_retained(int nv)
 {
@@ -1098,6 +1112,88 @@ static void check_intel_direct(int mode)
     wl_client_destroy(client);close(sockets[1]);wl_display_destroy(display);
 }
 #endif
+/* int30l: an X11 GPU window (glxgears, vkcube, Steam through Xwayland's
+ * DRI3/Present) whose buffer is VRAM-only gets mapped. Xwayland commits the
+ * first buffer before brook-xwm's map pairs the surface with its X window.
+ * That buffer waits in the queue for the pairing and is then offered to the
+ * renderer, which creates the window; nothing is read on the CPU. If the
+ * pairing comes after the wait bound, the unreadable buffer settles without
+ * pixels and the window is still created when the map arrives, so frame
+ * callbacks flow and the client commits a buffer that can be offered. */
+static void check_xwayland_vram_window_mapped(void)
+{
+    int clientSockets[2],channel[2];assert(!socketpair(AF_UNIX,SOCK_STREAM,0,clientSockets));
+    assert(!socketpair(AF_UNIX,SOCK_SEQPACKET,0,channel));
+    struct wl_display *display=wl_display_create();assert(display);
+    struct wl_client *client=wl_client_create(display,clientSockets[0]);assert(client);
+    struct wl_resource *first=retained_test_buffer(client,2);
+    struct brook_surface root={0};surface_tree_init(&root);
+    root.resource=wl_resource_create(client,&wl_surface_interface,4,3);assert(root.resource);
+    wl_resource_set_user_data(root.resource,&root);
+    root.role=4;root.xwayland_serial=9;root.xwayland_generation=g_xwayland_generation;g_xwm_failed=0;
+    root.scene_disabled=1;g_surfaces=&root;g_xwayland_client=client;
+    struct brook_xwindow xw={0};xw.state.flags=BXWM_MAPPED;xw.state.serial=9;xw.state.width=xw.state.height=1;
+    xw.state.window=0x400002;xw.state.identity=1;snprintf(xw.state.title,sizeof(xw.state.title),"glxgears");
+    char path[]="/tmp/brook-xwl-vram-XXXXXX";g_drm_fd=mkstemp(path);assert(g_drm_fd>=0);unlink(path);assert(!ftruncate(g_drm_fd,4096));
+    g_drm_intel=0;g_nv_glass_source=1;g_nv_fd=g_drm_fd;
+    g_nv_imports=calloc(1,sizeof(*g_nv_imports));assert(g_nv_imports);
+    g_nv_imports->bo=123;g_nv_imports->refs=2;g_nv_imports->size=4096;g_nv_imports->vram=1;
+    {struct brook_dmabuf_buffer *db=wl_resource_get_user_data(first);db->nv_bo=123;db->bo_handle=0;}
+    g_gpu_window_channel=channel[0];created_windows=0;
+#ifdef BROOK_DIRECT_TEST
+    window_stale=0;
+#endif
+    assert(!setenv("BROOK_WAYLAND_INTEL_ASYNC","1",1));assert(!setenv("BROOK_WAYLAND_SNAPSHOT_FENCE","1",1));
+    assert(!setenv("BROOK_WAYLAND_GPU_SOCKET","/tmp/fake-consumer",1));
+    uint64_t copies=g_nv_snapshots,unreadable=g_nv_vram_unreadable,noRoot=g_gpu_offer_no_root,
+        waits=g_gpu_xwayland_pair_wait,offers=g_gpu_xwayland_offers;
+    /* The first buffer arrives before the map: no window, no CPU read, it waits. */
+    surface_frame(client,root.resource,4);
+    surface_attach(client,root.resource,first,0,0);surface_commit(client,root.resource);
+    struct brook_view *view=root.tree.current->value;struct brook_image *image=view->image;
+    struct brook_buffer *held=image->source;++held->refs;
+    intel_pending_poll();
+    assert(g_gpu_xwayland_pair_wait==waits+1 && g_gpu_offer_no_root==noRoot && image->pending_cpu==1 && !image->offer_state);
+    assert(g_intel_pending_count==1 && !root.wm_id && g_nv_vram_unreadable==unreadable && g_nv_snapshots==copies);
+    struct BrookGpuWindowPacket offer={0};int fds[2];assert(brook_gpu_window_receive(channel[1],&offer,fds)==0);
+    /* brook-xwm's map pairs the surface: the waiting VRAM buffer is offered
+     * to the renderer and that offer creates the native window. */
+    g_xwindows=&xw;xwayland_pair_surfaces();assert(root.xwindow==&xw && xw.surface==&root);
+    intel_pending_poll();
+    assert(root.wm_id==41 && created_windows==1 && image->offer_state==1 && g_gpu_xwayland_offers==offers+1);
+    assert(brook_gpu_window_receive(channel[1],&offer,fds)==1);close(fds[0]);close(fds[1]);
+    assert(offer.type==BROOK_GPU_WINDOW_OFFER && offer.identity.window==41);
+    assert(g_nv_vram_unreadable==unreadable && g_nv_snapshots==copies && g_gpu_offer_no_root==noRoot);
+    assert(brook_gpu_window_send_safe(channel[1],&offer.identity)==1);
+    intel_pending_poll();assert(!g_intel_pending_count && !held->uses);
+    xwayland_unpair(&xw);g_xwindows=NULL;assert(!root.wm_id && !root.xwindow);
+    bt_state_set(&root.tree.current,NULL);bt_state_set(&root.tree.latest,NULL);buffer_drop(held);
+    /* The map comes after the wait bound: the buffer settles unreadable
+     * (pending_cpu 2), and the late map still creates the window. */
+    unreadable=g_nv_vram_unreadable;   /* SAFE above may have asked a non-retained offer for pixels */
+    struct wl_resource *second=retained_test_buffer(client,5);
+    {struct brook_dmabuf_buffer *db=wl_resource_get_user_data(second);db->nv_bo=123;db->bo_handle=0;}
+    surface_frame(client,root.resource,6);
+    surface_attach(client,root.resource,second,0,0);surface_commit(client,root.resource);
+    view=root.tree.current->value;image=view->image;held=image->source;++held->refs;
+    intel_pending_poll();assert(g_gpu_xwayland_pair_wait>=waits+2 && image->pending_cpu==1);
+    image->pair_wait_ms=g_now_ms()-XWAYLAND_PAIR_WAIT_MS;if(!image->pair_wait_ms)image->pair_wait_ms=1;
+    intel_pending_poll();
+    assert(image->pending_cpu==2 && g_nv_vram_unreadable==unreadable+1 && g_gpu_offer_no_root==noRoot+1);
+    assert(!g_intel_pending_count && !held->uses && !root.wm_id && g_nv_snapshots==copies);
+    assert(!strcmp(surface_callback_state(&root,g_now_ms()),"no_window"));
+    g_xwindows=&xw;xwayland_pair_surfaces();
+    assert(root.wm_id==42 && created_windows==2 && root.vfb);
+    assert(!strcmp(surface_callback_state(&root,g_now_ms()+GPU_CALLBACK_FALLBACK_MS),"due"));
+    xwayland_unpair(&xw);g_xwindows=NULL;
+    bt_state_set(&root.tree.current,NULL);bt_state_set(&root.tree.latest,NULL);buffer_drop(held);
+    free(root.composite);g_surfaces=NULL;g_xwayland_client=NULL;close(g_drm_fd);g_drm_fd=-1;
+    close(channel[1]);gpu_window_channel_lost("fixture-close");gpu_window_reap_dead();
+    unsetenv("BROOK_WAYLAND_INTEL_ASYNC");unsetenv("BROOK_WAYLAND_SNAPSHOT_FENCE");unsetenv("BROOK_WAYLAND_GPU_SOCKET");
+    wl_client_destroy(client);close(clientSockets[1]);wl_display_destroy(display);
+    assert(!g_nv_imports);g_nv_glass_source=0;g_nv_fd=-1;
+    puts("XWAYLAND_VRAM_WINDOW_MAPPED_PASS");
+}
 static void check(long rc,int error,int safe,int destroy_early)
 {
     int sockets[2];assert(!socketpair(AF_UNIX,SOCK_STREAM,0,sockets));
@@ -1210,6 +1306,7 @@ int main(void)
     check_decoration_policy();
     check_intel_direct(0);check_intel_direct(2);check_intel_direct(3);check_intel_direct(1);
 #endif
+    check_xwayland_vram_window_mapped();
     {
         struct brook_dmabuf_buffer db={.width=4,.height=4,.stride=16,.bo_handle=123};
         g_drm_fd=open("/dev/zero",O_RDWR);assert(g_drm_fd>=0);int uncertain=1;
