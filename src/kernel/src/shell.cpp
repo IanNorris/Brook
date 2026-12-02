@@ -124,6 +124,8 @@ static constexpr char kDesktopDataDirs[] = BROOK_SYSTEM_DATA_DIRS
 #undef BROOK_SYSTEM_DATA_DIRS
 
 static constexpr char kWaylandShmDamageDefault[] = "BROOK_WAYLAND_SHM_DAMAGE=";
+// nv-glass-fast-release: read by the Glass renderer (and logged by waylandd).
+static constexpr char kNvFastReleaseDefault[] = "BROOK_NV_FAST_RELEASE=";
 
 const char* ShellLaunchEnvironmentEntry(const char* entry, uint32_t uid) {
     if (entry == kWaylandShmDamageDefault) {
@@ -135,6 +137,16 @@ const char* ShellLaunchEnvironmentEntry(const char* entry, uint32_t uid) {
                                                      "BROOK_WAYLAND_SHM_DAMAGE=0";
         }
     }
+#ifdef BROOK_NV_GSP
+    if (entry == kNvFastReleaseDefault) {
+        constexpr char flag[] = "nv-glass-fast-release";
+        const auto value = BootFeatureOverride(flag, features::Platform::Nvidia);
+        if (value.data) {
+            BootFeatureApplied(flag);
+            return features::Matches(value, "on") ? "BROOK_NV_FAST_RELEASE=1" : "BROOK_NV_FAST_RELEASE=0";
+        }
+    }
+#endif
     return entry == kSystemDataDirs && uid == DesktopUid ? kDesktopDataDirs : entry;
 }
 
@@ -164,6 +176,7 @@ static constexpr const char* g_defaultEnvp[] = {
     "NETSURFRES=/nix/store/gmnvrjdanknxjyp3ccjch8jybi126ayy-netsurf-brook-3.11-brook/share/netsurf/",
     "WAYLAND_DISPLAY=wayland-0",
     kWaylandShmDamageDefault,
+    kNvFastReleaseDefault,
     "DISPLAY=:0",
     "XDG_RUNTIME_DIR=/run/user/1000",
     "TMPDIR=/tmp",

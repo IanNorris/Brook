@@ -84,6 +84,11 @@ inline constexpr Flag kFlags[] = {
     // Admitted only with nv-drm-pages 64k or 2m and RM's 1:1 comptag policy (nv_compression.h).
     {"nv-drm-compression", "NVIDIA colour and depth compression (needs 64k or 2m pages)",
      Phase::Boot, Platform::Nvidia, Kind::Switch, "off", nullptr, nullptr, 0},
+    // int30j: Glass returns a composed window's older buffers (wl_buffer.release, so Xwayland's
+    // PresentIdleNotify) and sends PRESENTED once the composite completes, instead of after the
+    // scanout slot, CE copy and flip; a busy slot is retried every millisecond, not with backoff.
+    {"nv-glass-fast-release", "Return game buffers as soon as NVIDIA Glass has composed them",
+     Phase::Boot, Platform::Nvidia, Kind::Switch, "off", nullptr, nullptr, 0},
 };
 
 constexpr BrookUpdateSize kFlagCount = sizeof(kFlags) / sizeof(kFlags[0]);

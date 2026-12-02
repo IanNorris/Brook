@@ -62,6 +62,10 @@ void Defaults() {
     assert(compression.platform == Platform::Nvidia && compression.phase == Phase::Boot &&
            compression.kind == Kind::Switch);
     assert(!strcmp(Default(compression, false), "off") && !strcmp(Default(compression, true), "off"));
+    const Flag& fastRelease = kFlags[Index("nv-glass-fast-release")];
+    assert(fastRelease.platform == Platform::Nvidia && fastRelease.phase == Phase::Boot &&
+           fastRelease.kind == Kind::Switch);
+    assert(!strcmp(Default(fastRelease, false), "off") && !strcmp(Default(fastRelease, true), "off"));
     const Flag& damage = kFlags[Index("wayland-shm-damage")];
     assert(damage.platform == Platform::Any && damage.phase == Phase::Boot);
     assert(!strcmp(Default(damage, true), "off") && ValidateValue(damage, {"on", 2}));
