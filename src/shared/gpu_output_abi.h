@@ -184,3 +184,18 @@ struct BrookGpuNvRegionalPresent {
     uint64_t serial, base; // base is the last frame acknowledged to this renderer
     uint32_t x, y, width, height; // changed rectangle in desktop pixels
 };
+/* Per-output regional damage. REGIONAL_DRAW_CAP with arg RECTS returns 1 when
+ * this op is available. Each rectangle is in desktop pixels; a head copies only
+ * the union of the rectangles that touch it, so damage on one output never
+ * widens another output's copy (a single bounding box across a two-head
+ * desktop covered both heads with small updates on each). */
+#define BROOK_GPU_HANDOFF_NV_PRESENT_REGIONAL_RECTS 48
+#define BROOK_GPU_NV_REGIONAL_CAP_RECTS 1u
+#define BROOK_GPU_NV_REGIONAL_MAX_RECTS 4u
+struct BrookGpuNvRect { uint32_t x, y, width, height; };
+struct BrookGpuNvRegionalRectsPresent {
+    struct BrookGpuNvPresent frame;
+    uint64_t serial, base;
+    uint32_t count, reserved;
+    struct BrookGpuNvRect rects[BROOK_GPU_NV_REGIONAL_MAX_RECTS];
+};

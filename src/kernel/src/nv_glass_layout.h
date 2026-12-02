@@ -27,10 +27,29 @@ inline bool NvGlassFrameCrop(uint32_t width,uint32_t height,uint32_t pitch,
     return crop.end<=extent;
 }
 
+inline constexpr uint32_t NvGlassDamageRects=BROOK_GPU_NV_REGIONAL_MAX_RECTS;
+// desktop plus more[0..extra): the frame's changed rectangles. Each head copies
+// only the bounds of the rectangles that intersect it.
 struct NvGlassDamageUpdate {
     uint64_t owner, display, serial, base;
     DamageRect desktop;
+    DamageRect more[NvGlassDamageRects-1]{};
+    uint32_t extra=0;
 };
+// Validated wire rectangles (desktop pixels, inside the frame) to an update.
+inline bool NvGlassDamageFromRects(const BrookGpuNvRect* rects,uint32_t count,
+                                   uint32_t width,uint32_t height,NvGlassDamageUpdate& out)
+{
+    if(!rects || !count || count>NvGlassDamageRects)return false;
+    for(uint32_t i=0;i<count;++i){
+        const auto& r=rects[i];
+        if(!r.width || !r.height || uint64_t(r.x)+r.width>width || uint64_t(r.y)+r.height>height)return false;
+        const DamageRect d{int32_t(r.x),int32_t(r.y),int32_t(r.x+r.width),int32_t(r.y+r.height)};
+        if(i)out.more[i-1]=d;else out.desktop=d;
+    }
+    out.extra=count-1;
+    return true;
+}
 
 // The caller serializes this with slot selection and CE completion. Repair
 // only a writable slot, and publish its age only after scheduling its flip.
@@ -51,9 +70,7 @@ struct NvGlassDamageFrames {
         return SameStream(u) && serial==u.base;
     }
     static DamageRect Full(const OutputRect& head) { return {0,0,int32_t(head.w),int32_t(head.h)}; }
-    DamageRect Changed(const NvGlassDamageUpdate& u,const OutputRect& head) const {
-        if(!Continuous(u))return Full(head);
-        const auto& d=u.desktop;
+    static DamageRect Clip(const DamageRect& d,const OutputRect& head) {
         const int32_t x0=d.x0>head.x?d.x0:head.x,y0=d.y0>head.y?d.y0:head.y;
         const int32_t x1=d.x1<head.right()?d.x1:int32_t(head.right());
         const int32_t y1=d.y1<head.bottom()?d.y1:int32_t(head.bottom());
@@ -65,6 +82,13 @@ struct NvGlassDamageFrames {
         if(b.empty())return a;
         return {a.x0<b.x0?a.x0:b.x0,a.y0<b.y0?a.y0:b.y0,
                 a.x1>b.x1?a.x1:b.x1,a.y1>b.y1?a.y1:b.y1};
+    }
+    // The head-local bounds of the rectangles touching this head (empty: unchanged).
+    DamageRect Changed(const NvGlassDamageUpdate& u,const OutputRect& head) const {
+        if(!Continuous(u) || u.extra>=NvGlassDamageRects)return Full(head);
+        DamageRect change=Clip(u.desktop,head);
+        for(uint32_t i=0;i<u.extra;++i)change=Bounds(change,Clip(u.more[i],head));
+        return change;
     }
     DamageRect Repair(const NvGlassDamageUpdate& u,const OutputRect& head,
                       uint32_t slot,DamageRect change) const {

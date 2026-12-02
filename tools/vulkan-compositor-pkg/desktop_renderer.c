@@ -17,6 +17,7 @@
 #include "desktop_chrome_spans.h"
 #include "desktop_damage.h"
 #include "desktop_graphics_damage.h"
+#include "desktop_head_damage.h"
 #include "desktop_retry.h"
 #include "desktop_supervisor_restart.h"
 #include "desktop_tile.h"
@@ -51,7 +52,7 @@ struct nv_gem_info {uint32_t handle,domain;uint64_t size,offset,map_handle;uint3
 struct nv_gem_new {struct nv_gem_info info;uint32_t channel_hint,align;};
 enum { NV_GEM_VRAM=2, NV_GEM_GART=4, NV_GEM_MAPPABLE=8 };
 _Static_assert(sizeof(struct nv_gem_new)==48,"Nouveau GEM_NEW ABI");
-static int g_nvGlass,g_nvTimingVerbose,g_nvFullscreenCopy,g_nvRegionalDraw;
+static int g_nvGlass,g_nvTimingVerbose,g_nvFullscreenCopy,g_nvRegionalDraw,g_nvRegionalRects;
 static uint64_t g_nvPresentSequence,g_nvPresentedSequence;
 #define NV_GLASS_TIMING_INTERVAL_NS 5000000000ull
 #define DESKTOP_NV_UNTRACKED_BYTES (4u<<20)
@@ -1767,9 +1768,28 @@ static int render_frame(int drm,struct RenderContext *ctx,uint32_t *visible,uint
                 if(r->bottom>bounds.bottom)bounds.bottom=r->bottom;
             }
             draw.rects[0]=bounds;
+            /* One box per output: damage on one head never widens the other's
+             * draw or CE copy, and an unchanged head copies nothing. */
+            struct brook_outputs_header outputsHeader={0};
+            struct brook_output_desc outputs[BROOK_OUTPUTS_MAX];
+            const long reported=g_nvRegionalRects?brook_wm_get_outputs(&outputsHeader,outputs,BROOK_OUTPUTS_MAX):0;
+            struct DesktopDamageRect heads[DESKTOP_HEAD_DAMAGE_MAX];unsigned headCount=0;
+            for(long i=0;i<reported && i<BROOK_OUTPUTS_MAX && headCount<DESKTOP_HEAD_DAMAGE_MAX;++i){
+                const struct brook_output_desc *o=&outputs[i];
+                if(o->flags&BROOK_OUTPUT_ENABLED)
+                    heads[headCount++]=(struct DesktopDamageRect){o->x,o->y,(int64_t)o->x+o->width,(int64_t)o->y+o->height};
+            }
+            struct DesktopDamageSet perHead={0};
+            if(headCount>1 && headCount<=BROOK_GPU_NV_REGIONAL_MAX_RECTS &&
+               desktop_head_damage(&damage,heads,headCount,&perHead))draw=perHead;
         }
-        const struct DesktopDamageRect area=draw.rects[0];
-        const uint64_t drawPixels=(uint64_t)(area.right-area.left)*(area.bottom-area.top);
+        struct DesktopDamageRect area=draw.rects[0];
+        uint64_t drawPixels=0;
+        for(uint32_t i=0;i<draw.count;++i){
+            const struct DesktopDamageRect *r=&draw.rects[i];
+            drawPixels+=(uint64_t)(r->right-r->left)*(uint64_t)(r->bottom-r->top);
+            if(i)area=desktop_damage_union(area,*r);
+        }
         const uint64_t base=ctx->nvOutputReady?g_nvPresentedSequence:0;
         /* The retained BO is only a valid baseline after its frame presents.
          * A failed submission or handoff can leave the desktop and BO unequal. */
@@ -1846,8 +1866,18 @@ static int render_frame(int drm,struct RenderContext *ctx,uint32_t *visible,uint
         const struct BrookGpuNvRegionalPresent regional={
             .frame=request,.serial=g_nvRegionalDraw?++g_nvPresentSequence:0,.base=base,
             .x=area.left,.y=area.top,.width=area.right-area.left,.height=area.bottom-area.top};
-        const int presentOp=g_nvRegionalDraw?BROOK_GPU_HANDOFF_NV_PRESENT_REGIONAL:BROOK_GPU_HANDOFF_NV_PRESENT;
-        const void *presentRequest=g_nvRegionalDraw?(const void *)&regional:(const void *)&request;
+        struct BrookGpuNvRegionalRectsPresent regionalRects={.frame=request,.serial=regional.serial,.base=base};
+        const int useRects=g_nvRegionalDraw && g_nvRegionalRects && draw.count>1 && draw.count<=BROOK_GPU_NV_REGIONAL_MAX_RECTS;
+        if(useRects){
+            regionalRects.count=draw.count;
+            for(uint32_t i=0;i<draw.count;++i){const struct DesktopDamageRect *r=&draw.rects[i];
+                regionalRects.rects[i]=(struct BrookGpuNvRect){(uint32_t)r->left,(uint32_t)r->top,
+                    (uint32_t)(r->right-r->left),(uint32_t)(r->bottom-r->top)};}
+        }
+        const int presentOp=useRects?BROOK_GPU_HANDOFF_NV_PRESENT_REGIONAL_RECTS:
+            g_nvRegionalDraw?BROOK_GPU_HANDOFF_NV_PRESENT_REGIONAL:BROOK_GPU_HANDOFF_NV_PRESENT;
+        const void *presentRequest=useRects?(const void *)&regionalRects:
+            g_nvRegionalDraw?(const void *)&regional:(const void *)&request;
         unsigned presentDelayUs=1000;
         int presentError=0;
         for(;;){
@@ -2848,8 +2878,11 @@ int main(int argc,char **argv){
         }
         g_nvFullscreenCopy=syscall(BROOK_SYS_GPU_HANDOFF_CTL,BROOK_GPU_HANDOFF_NV_FULLSCREEN_CAP,0,0,0,0,0)==1;
         g_nvRegionalDraw=syscall(BROOK_SYS_GPU_HANDOFF_CTL,BROOK_GPU_HANDOFF_NV_REGIONAL_DRAW_CAP,0,0,0,0,0)==1;
-        fprintf(stderr,"DESKTOP_NV_GLASS_ATTACHED renderD130 fullscreen_copy=%d regional_draw=%d\n",
-                g_nvFullscreenCopy,g_nvRegionalDraw);
+        /* An older kernel rejects the argument: keep one desktop-wide box. */
+        g_nvRegionalRects=g_nvRegionalDraw && syscall(BROOK_SYS_GPU_HANDOFF_CTL,BROOK_GPU_HANDOFF_NV_REGIONAL_DRAW_CAP,
+                                                      BROOK_GPU_NV_REGIONAL_CAP_RECTS,0,0,0,0)==1;
+        fprintf(stderr,"DESKTOP_NV_GLASS_ATTACHED renderD130 fullscreen_copy=%d regional_draw=%d regional_rects=%d\n",
+                g_nvFullscreenCopy,g_nvRegionalDraw,g_nvRegionalRects);
     }else{
         drm=open("/dev/dri/renderD129",O_RDWR|O_CLOEXEC);
         if(drm<0){perror("desktop render node");return 1;}

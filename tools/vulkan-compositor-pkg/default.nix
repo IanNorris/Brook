@@ -82,6 +82,8 @@ pkgs.stdenv.mkDerivation {
     ./brook-graphics-layers-test
     $CC -std=c11 -O2 -Wall -Wextra -Werror desktop_graphics_damage_test.c -o brook-desktop-graphics-damage-test
     ./brook-desktop-graphics-damage-test
+    $CC -std=c11 -O2 -Wall -Wextra -Werror desktop_head_damage_test.c -o brook-desktop-head-damage-test
+    ./brook-desktop-head-damage-test
     $CC -std=c11 -O2 -Wall -Wextra -Werror import_cache_test.c -lvulkan -o brook-import-cache-test
     ./brook-import-cache-test
     $CC -std=c11 -O2 -Wall -Wextra -Werror -c surface.c -o surface.o

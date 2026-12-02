@@ -585,6 +585,58 @@ static void TestGlassDamageFrames(){
     assert(!age.SameStream(skipped) && age.Changed(skipped,left)==full);
 }
 
+// int30e-switch2: panel meters on head 0 and Mission Control on head 1. One
+// desktop-wide bounding box covered both 4K heads (~33 MB CE per frame); per-head
+// rectangles keep each copy to its own change and leave an idle head alone.
+static void TestGlassPerHeadDamage(){
+    using namespace brook;
+    const OutputRect left{0,0,3840,2160},right{3840,0,3840,2160};
+    const BrookGpuNvRect meters{3600,2100,200,40},mission{3900,80,600,400};
+    const BrookGpuNvRect wire[2]={meters,mission};
+    NvGlassDamageUpdate update{};
+    update.owner=10;update.display=80;update.serial=2;update.base=1;
+    assert(NvGlassDamageFromRects(wire,2,7680,2160,update) && update.extra==1);
+    NvGlassDamageFrames h0{},h1{};
+    const NvGlassDamageUpdate previous{10,80,1,0,{0,0,7680,2160}};
+    h0.Commit(previous,1,h0.Changed(previous,left));
+    h1.Commit(previous,1,h1.Changed(previous,right));
+    const DamageRect c0=h0.Changed(update,left),c1=h1.Changed(update,right);
+    assert((c0==DamageRect{3600,2100,3800,2140}));
+    assert((c1==DamageRect{60,80,660,480}));
+    // The old single box spanned both heads.
+    const NvGlassDamageUpdate box{10,80,2,1,{3600,80,4500,2140}};
+    const DamageRect b0=h0.Changed(box,left),b1=h1.Changed(box,right);
+    const auto area=[](const DamageRect& r){return uint64_t(r.x1-r.x0)*uint64_t(r.y1-r.y0);};
+    assert(5*(area(c0)+area(c1))<area(b0)+area(b1));
+    // Only head 0 changes: head 1 copies nothing.
+    const BrookGpuNvRect only[1]={meters};
+    NvGlassDamageUpdate quiet{};
+    quiet.owner=10;quiet.display=80;quiet.serial=2;quiet.base=1;
+    assert(NvGlassDamageFromRects(only,1,7680,2160,quiet) && quiet.extra==0);
+    assert(h1.Changed(quiet,right).empty() && !h0.Changed(quiet,left).empty());
+    // A rectangle crossing the seam reaches both heads, clipped.
+    const BrookGpuNvRect seam[2]={{3830,0,20,20},{100,100,10,10}};
+    NvGlassDamageUpdate crossing{};
+    crossing.owner=10;crossing.display=80;crossing.serial=2;crossing.base=1;
+    assert(NvGlassDamageFromRects(seam,2,7680,2160,crossing));
+    assert((h0.Changed(crossing,left)==DamageRect{100,0,3840,110}));
+    assert((h1.Changed(crossing,right)==DamageRect{0,0,10,20}));
+    // A missed frame still repairs the whole head; ages accumulate per head.
+    NvGlassDamageUpdate gap=update;gap.base=0;
+    assert(h0.Changed(gap,left)==NvGlassDamageFrames::Full(left));
+    h0.Commit(update,2,c0);
+    assert(h0.slots[1].valid && (h0.slots[1].missing==c0));
+    // Wire validation.
+    NvGlassDamageUpdate bad{};
+    const BrookGpuNvRect empty[1]={{0,0,0,10}},outside[1]={{7600,0,100,10}};
+    const BrookGpuNvRect five[5]={meters,meters,meters,meters,meters};
+    assert(!NvGlassDamageFromRects(empty,1,7680,2160,bad));
+    assert(!NvGlassDamageFromRects(outside,1,7680,2160,bad));
+    assert(!NvGlassDamageFromRects(wire,0,7680,2160,bad));
+    assert(!NvGlassDamageFromRects(five,5,7680,2160,bad));
+    assert(NvGlassDamageFromRects(five,4,7680,2160,bad) && bad.extra==3);
+}
+
 static void TestGlassRegionalAcknowledgement(){
     using namespace brook;
     const OutputRect left{0,0,3840,2160},right{3840,0,3840,2160};
@@ -684,6 +736,7 @@ static void TestCaptureTimeoutDoesNotInterruptPresent(){
 int main(){
     TestGlassLayoutAndLease();
     TestGlassDamageFrames();
+    TestGlassPerHeadDamage();
     TestGlassRegionalAcknowledgement();
     TestLateWindowUpdateKeepsFront();
     TestStaticBar1Fallback();

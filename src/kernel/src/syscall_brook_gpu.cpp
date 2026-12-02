@@ -198,12 +198,15 @@ static int64_t NvRendererHandoff(uint64_t op, uint64_t arg)
         DesktopNvRendererRevoke(owner);
         return 0;
     }
-    if (op == BROOK_GPU_HANDOFF_NV_REGIONAL_DRAW_CAP) {
+    if (op == BROOK_GPU_HANDOFF_NV_REGIONAL_DRAW_CAP && arg != BROOK_GPU_NV_REGIONAL_CAP_RECTS) {
         if (arg) return -EINVAL;
         constexpr char flag[] = "nv-glass-regional-draw";
         const auto request = BootFeatureOverride(flag, features::Platform::Nvidia);
         if (request.data) BootFeatureApplied(flag);
         return features::Matches(request, "on") ? 1 : 0;
+    }
+    if (op == BROOK_GPU_HANDOFF_NV_REGIONAL_DRAW_CAP && arg == BROOK_GPU_NV_REGIONAL_CAP_RECTS) {
+        return features::Matches(BootFeatureOverride("nv-glass-regional-draw", features::Platform::Nvidia), "on") ? 1 : 0;
     }
     if (op == BROOK_GPU_HANDOFF_NV_FULLSCREEN_CAP || op == BROOK_GPU_HANDOFF_NV_FULLSCREEN_COPY ||
         op == BROOK_GPU_HANDOFF_NV_FULLSCREEN_HEAD_COPY) {
@@ -238,8 +241,20 @@ static int64_t NvRendererHandoff(uint64_t op, uint64_t arg)
     }
     BrookGpuNvPresent wire{};
     NvGlassDamageUpdate damage{};
-    const bool regional=op==BROOK_GPU_HANDOFF_NV_PRESENT_REGIONAL;
-    if (regional) {
+    const bool rects=op==BROOK_GPU_HANDOFF_NV_PRESENT_REGIONAL_RECTS;
+    const bool regional=op==BROOK_GPU_HANDOFF_NV_PRESENT_REGIONAL || rects;
+    if (rects) {
+        if (!features::Matches(BootFeatureOverride("nv-glass-regional-draw", features::Platform::Nvidia), "on"))
+            return -ENODEV;
+        BrookGpuNvRegionalRectsPresent update{};
+        if (!CopyFromUser(&update, arg, sizeof(update))) return -EFAULT;
+        wire=update.frame;
+        if (update.reserved || !BrookGpuNvGlassFrameFits(wire.width,wire.height) ||
+            !update.serial || update.base>=update.serial)
+            return -EINVAL;
+        damage.owner=owner;damage.display=wire.display;damage.serial=update.serial;damage.base=update.base;
+        if (!NvGlassDamageFromRects(update.rects,update.count,wire.width,wire.height,damage)) return -EINVAL;
+    } else if (regional) {
         if (!features::Matches(BootFeatureOverride("nv-glass-regional-draw", features::Platform::Nvidia), "on"))
             return -ENODEV;
         BrookGpuNvRegionalPresent update{};
@@ -267,7 +282,7 @@ int64_t sys_brook_gpu_handoff_ctl(uint64_t op,uint64_t arg,uint64_t a,uint64_t b
     if (op == BROOK_GPU_HANDOFF_NV_ATTACH || op == BROOK_GPU_HANDOFF_NV_PRESENT || op == BROOK_GPU_HANDOFF_NV_DETACH ||
         op == BROOK_GPU_HANDOFF_NV_FULLSCREEN_CAP || op == BROOK_GPU_HANDOFF_NV_FULLSCREEN_COPY ||
         op == BROOK_GPU_HANDOFF_NV_REGIONAL_DRAW_CAP || op == BROOK_GPU_HANDOFF_NV_PRESENT_REGIONAL ||
-        op == BROOK_GPU_HANDOFF_NV_FULLSCREEN_HEAD_COPY)
+        op == BROOK_GPU_HANDOFF_NV_FULLSCREEN_HEAD_COPY || op == BROOK_GPU_HANDOFF_NV_PRESENT_REGIONAL_RECTS)
         return a || b || c || d ? -EINVAL : NvRendererHandoff(op, arg);
 #endif
 #if defined(BROOK_SSD_AUTO_RECOVERY) && !defined(BROOK_HOST_TEST)
