@@ -280,7 +280,9 @@ def read_user_maps(lines):
     mappings = []
     for line in lines:
         fields = line.split(maxsplit=5)
-        if len(fields) != 6 or 'x' not in fields[1] or fields[4] == '0':
+        # Brook maps print cacheId in the inode field. A mutable file can
+        # have cacheId zero while still carrying a real executable path.
+        if len(fields) != 6 or 'x' not in fields[1]:
             continue
         start, end = (int(value, 16) for value in fields[0].split('-'))
         path = fields[5].rstrip('\n')

@@ -31,10 +31,12 @@ class ProfileCompletenessTest(unittest.TestCase):
             '2000-3000 r-xp 00004000 01:02 42 /lib/example library.so\n',
             '3000-4000 rw-p 00005000 01:02 42 /lib/example library.so\n',
             '4000-5000 r-xp 00000000 00:00 0 [vdso]\n',
+            '5000-6000 r-xp 00001000 00:00 0 /data/game.exe\n',
         ])
         self.assertEqual(resolve_user_rip(0x2123, maps), '/lib/example library.so+0x4123')
         self.assertEqual(resolve_user_rip(0x3000, maps), '0x3000')
         self.assertEqual(resolve_user_rip(0x4123, maps), '0x4123')
+        self.assertEqual(resolve_user_rip(0x5123, maps), '/data/game.exe+0x1123')
         self.assertEqual(resolve_user_rip(0x2123, None), '0x2123')
 
     def test_truncated_rejected(self):
