@@ -114,6 +114,11 @@ void KRwLockReadLock(KRwLock* lock){fsLocks.at(lock)->lock_shared();}
 void KRwLockReadUnlock(KRwLock* lock){fsLocks.at(lock)->unlock_shared();}
 void KRwLockWriteLock(KRwLock* lock){fsLocks.at(lock)->lock();lock->writerActive=1;}
 void KRwLockWriteUnlock(KRwLock* lock){lock->writerActive=0;fsLocks.at(lock)->unlock();}
+bool KRwLockTryWriteLock(KRwLock* lock) {
+    if (!fsLocks.at(lock)->try_lock()) return false;
+    lock->writerActive=1;
+    return true;
+}
 void FileObjectInit(FileObject* object){*object={};}
 // This backend fixture bypasses cache/coherence, which has dedicated tests.
 int FileObjectRead(FileObject*,Vnode* vn,void* out,uint64_t bytes,uint64_t* offset){return vn->ops->read(vn,out,bytes,offset);}
@@ -1071,11 +1076,18 @@ int main(int argc,char** argv){
         // Drop only the clean copies. A cache miss must still see any
         // queued data, and reclaim must preserve the pending writes.
         const auto queuedBeforeReclaim = cm->writeback.count;
+        const auto beforeReclaim = frames.size();
         KRwLockWriteLock(&g_ext2Lock);
-        const auto reclaimed = Ext2ReclaimBlockCache(cm, 1);
-        Ext2ReclaimBlockCache(cm, cm->blockCacheSlots);
+        std::thread contender([] { Ext2TryReclaimBlockCache(1); });
+        contender.join();
         KRwLockWriteUnlock(&g_ext2Lock);
-        assert(reclaimed == 1 && cm->writeback.count == queuedBeforeReclaim);
+        assert(frames.size() == beforeReclaim);
+        Ext2TryReclaimBlockCache(1);
+        assert(frames.size() == beforeReclaim - 1);
+        Ext2TryReclaimBlockCache(2 * Ext2Mount::BLOCK_CACHE_SLOTS);
+        for (uint32_t i = 0; i < cm->blockCacheSlots; ++i)
+            assert(!cm->blockCacheData[i]);
+        assert(cm->writeback.count == queuedBeforeReclaim);
         std::fill(actual.begin(), actual.end(), 0);
         position=0;
         assert(file->ops->read(file,actual.data(),actual.size(),&position)==static_cast<int>(actual.size()));

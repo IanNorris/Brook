@@ -5240,10 +5240,6 @@ static uint32_t Ext2ReclaimBlockCache(Ext2Mount* mount, uint32_t limit) {
     return released;
 }
 
-#ifndef BROOK_HOST_TEST
-static bool g_ext2WritebackEnabled=false;
-static bool g_ext2WritebackStarted=false;
-
 void Ext2TryReclaimBlockCache(uint32_t limit) {
     if (!limit || !g_ext2LockInit || !KRwLockTryWriteLock(&g_ext2Lock)) return;
     for (auto* mount : g_ext2Mounts) {
@@ -5252,6 +5248,10 @@ void Ext2TryReclaimBlockCache(uint32_t limit) {
     }
     KRwLockWriteUnlock(&g_ext2Lock);
 }
+
+#ifndef BROOK_HOST_TEST
+static bool g_ext2WritebackEnabled=false;
+static bool g_ext2WritebackStarted=false;
 
 static void Ext2WritebackWorker(void*) {
     uint64_t lastSafety=ApicTickCount();
