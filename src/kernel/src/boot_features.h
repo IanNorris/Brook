@@ -1,4 +1,5 @@
 #pragma once
+#include <stddef.h>
 #include "../../shared/update/feature_flag_history.h"
 namespace brook {
 struct BootProtocol;
