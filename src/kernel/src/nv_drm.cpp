@@ -120,6 +120,40 @@ void RegisterMemoryOwner(nvdrm::MemoryOwner* owner) {
 // 1 ms cadence while busy and for kHotMs after (a synchronous submit/wait loop goes idle between
 // frames; a 20 ms idle sleep then capped NVK at ~50 fps, offscreen vkcube 27 Nov), 20 ms when cold.
 constexpr uint64_t kHotMs = 500;
+// Thread groups that began exiting (NvDrmGroupExiting). Posted from the scheduler's
+// group-exit and fatal-signal paths, possibly from an ISR with interrupts off, so posting
+// is lock-free; the poller applies each notice under the matching files' locks.
+struct DyingNotice { uint32_t state; uint32_t tgid; uint64_t group; uint32_t fatal; };   // state 0 free, 1 writing, 2 ready
+constexpr uint32_t kDyingSlots = 32;
+constexpr uint64_t kDyingKeepMs = 2000;   // a notice whose files stay locked this long is dropped (close still kills)
+DyingNotice g_dying[kDyingSlots];
+uint64_t g_dyingPosted[kDyingSlots];
+void ApplyDyingNotices(NvDrmFile* const* list, uint32_t n, uint64_t nowMs) {
+    for (uint32_t k = 0; k < kDyingSlots; ++k) {
+        auto& d = g_dying[k];
+        if (__atomic_load_n(&d.state, __ATOMIC_ACQUIRE) != 2) continue;
+        const uint32_t tgid = d.tgid; const uint64_t group = d.group;
+        const bool fatal = __atomic_load_n(&d.fatal, __ATOMIC_ACQUIRE) != 0;
+        bool pending = false;
+        for (uint32_t i = 0; i < n; ++i) {
+            if (__atomic_load_n(&list[i]->core.last_user_tgid, __ATOMIC_RELAXED) != tgid) continue;
+            if (!KMutexTryLock(&list[i]->lock)) { pending = true; continue; }
+            auto& core = list[i]->core;
+            if (core.be && nvdrm::AbandonMatches(core, tgid, group)) {
+                const bool first = !core.abandoned;
+                nvdrm::Abandon(core, ClockNowNs(1), fatal);
+                if (first)
+                    KPrintf("nv-drm: pid %u exiting (%s): file %lu abandoned, queued jobs %s, in-flight work signalled after %lu ms\n",
+                            tgid, fatal ? "fatal signal" : "exit", (unsigned long)core.capture_file,
+                            fatal ? "cancelled" : "kept for the grace", (unsigned long)(nvdrm::kAbandonGraceNs / 1000000));
+            }
+            KMutexUnlock(&list[i]->lock);
+        }
+        if (pending && nowMs - g_dyingPosted[k] < kDyingKeepMs) continue;
+        if (pending) nvdrm::ExecHealthAdd(nvdrm::g_execHealth.dying_dropped);
+        __atomic_store_n(&d.state, 0u, __ATOMIC_RELEASE);
+    }
+}
 // The last external unref can reach zero before removing the registry entry.
 bool TryRef(NvDrmFile* f) {
     uint32_t refs = __atomic_load_n(&f->references, __ATOMIC_RELAXED);
@@ -136,12 +170,17 @@ void Poller(void*) {
         for (auto* f : g_files) if (f && TryRef(f)) list[n++] = f;
         KMutexUnlock(&g_filesLock);
         bool queued = false, inflight = false;
+        ApplyDyingNotices(list, n, ApicTickCount());
         for (uint32_t i = 0; i < n; ++i) {
             // One ioctl may be waiting for work on another file. Keep visiting
             // the other files even when this file is locked.
             if (KMutexTryLock(&list[i]->lock)) {
                 if (list[i]->core.be) {
                     nvdrm::Pump(list[i]->core);
+                    if (list[i]->core.abandoned) {
+                        nvdrm::PumpAbandoned(list[i]->core, ClockNowNs(1));
+                        queued |= nvdrm::AbandonPending(list[i]->core);
+                    }
                     nvdrm::PumpExec(list[i]->core);
                     queued |= list[i]->core.job_count != 0;
                     for (const auto& channel : list[i]->core.channels) {
@@ -248,6 +287,34 @@ void NvDrmCompletionIrqNotify() {
     const auto flags = IrqSpinLockAcquire(&g_completionLock);
     if (g_completionIrqActive) SignalCompletionWorkerLocked();
     IrqSpinLockRelease(&g_completionLock, flags);
+}
+
+void NvDrmGroupExiting(uint16_t tgid, uint64_t group, bool fatal) {
+    if (!tgid || !__atomic_load_n(&g_pollerStarted, __ATOMIC_ACQUIRE)) return;   // no render file was ever opened
+    for (auto& d : g_dying)   // a repeated notice (exit_group, then the fatal path) upgrades to fatal
+        if (__atomic_load_n(&d.state, __ATOMIC_ACQUIRE) == 2 && d.tgid == tgid && d.group == group) {
+            if (fatal) __atomic_store_n(&d.fatal, 1u, __ATOMIC_RELEASE);
+            return;
+        }
+    for (uint32_t k = 0; k < kDyingSlots; ++k) {
+        uint32_t expected = 0;
+        if (!__atomic_compare_exchange_n(&g_dying[k].state, &expected, 1u, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) continue;
+        g_dying[k].tgid = tgid; g_dying[k].group = group; g_dying[k].fatal = fatal ? 1 : 0;
+        g_dyingPosted[k] = ApicTickCount();
+        __atomic_store_n(&g_dying[k].state, 2u, __ATOMIC_RELEASE);
+        return;   // the poller visits at least every 20 ms
+    }
+    nvdrm::ExecHealthAdd(nvdrm::g_execHealth.dying_dropped);
+}
+nvdrm::ExecHealth NvDrmExecHealth() {
+    nvdrm::ExecHealth h;
+    auto rd = [](const uint64_t& v) { return __atomic_load_n(&v, __ATOMIC_RELAXED); };
+    const auto& g = nvdrm::g_execHealth;
+    h.full_waits = rd(g.full_waits); h.full_wait_max_us = rd(g.full_wait_max_us);
+    h.full_wait_interrupted = rd(g.full_wait_interrupted); h.ebusy = rd(g.ebusy); h.etime = rd(g.etime);
+    h.abandoned_files = rd(g.abandoned_files); h.killed_queued = rd(g.killed_queued);
+    h.killed_inflight = rd(g.killed_inflight); h.dying_dropped = rd(g.dying_dropped);
+    return h;
 }
 
 void NvDrmRetract() { __atomic_store_n(&g_published, false, __ATOMIC_RELEASE); }
@@ -432,6 +499,10 @@ int64_t NvDrmIoctl(NvDrmFile* f, uint64_t cmd, uint64_t arg) {
     nvdrm::UserAccess locked = u;
     locked.ctx = f;
     locked.sleep_retire = nullptr;
+    if (caller) {   // EXEC records its thread group as the file's last user (context death)
+        locked.tgid = caller->tgid ? caller->tgid : caller->pid;
+        locked.group = caller->isThread ? caller->leaderIncarnation : caller->incarnation;
+    }
     locked.sleep_tick = [](void* ctx) {
         auto* file = static_cast<NvDrmFile*>(ctx);
         Process* self = ProcessCurrent(); if (!self || HasPendingSignals()) return false;
@@ -506,8 +577,15 @@ int64_t NvDrmIoctl(NvDrmFile* f, uint64_t cmd, uint64_t arg) {
         KMutexUnlock(&f->lock);
     }
     // M5 bring-up: failing ioctls (except expected waits/busy) go to the kernel log, rate-limited.
+    // EXEC is the exception: NVK turns any EXEC error into VK_ERROR_DEVICE_LOST, so its
+    // EBUSY/ETIME are counted and logged too (int30j: an unlogged EBUSY lost Xwayland). Its
+    // EINTR (a signal while blocked on a full queue; libdrm restarts) is only counted.
+    const bool exec = nvdrm::IocType(cmd) == 'd' && nr == nvdrm::kDrmCommandBase + nvdrm::NV_EXEC;
+    if (exec && r == nvdrm::kEBUSY) nvdrm::ExecHealthAdd(nvdrm::g_execHealth.ebusy);
+    if (exec && r == nvdrm::kETIME) nvdrm::ExecHealthAdd(nvdrm::g_execHealth.etime);
     static uint32_t logged = 0;
-    if (r < 0 && r != nvdrm::kETIME && r != nvdrm::kEBUSY && logged < 400) {
+    const bool expected = exec ? r == nvdrm::kEINTR : (r == nvdrm::kETIME || r == nvdrm::kEBUSY);
+    if (r < 0 && !expected && logged < 400) {
         ++logged;
         KPrintf("nv-drm: ioctl nr 0x%x size %u -> %ld (%s)\n", nr, nvdrm::IocSize(cmd), (long)r, f->core.why);
         f->core.why = "";

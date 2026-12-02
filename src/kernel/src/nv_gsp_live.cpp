@@ -3834,6 +3834,15 @@ void NvdHeapStats(uint32_t offset) {
     o.kd("vas_live", __atomic_load_n(&nvd::g_vasLive, __ATOMIC_RELAXED));
     o.kd("vas_peak", __atomic_load_n(&nvd::g_vasPeak, __ATOMIC_RELAXED));
     o.kd("file_open_refusals", NvDrmFileOpenRefusals());
+    {   // EXEC queue health and dead-context kills since boot (nv_drm_core.h ExecHealth)
+        const auto h = NvDrmExecHealth();
+        o.k("exec_health"); o.raw("{");
+        o.kd("full_waits", h.full_waits); o.kd("full_wait_max_us", h.full_wait_max_us);
+        o.kd("full_wait_interrupted", h.full_wait_interrupted); o.kd("ebusy", h.ebusy); o.kd("etime", h.etime);
+        o.kd("abandoned_files", h.abandoned_files); o.kd("killed_queued", h.killed_queued);
+        o.kd("killed_inflight", h.killed_inflight); o.kd("dying_dropped", h.dying_dropped);
+        o.raw("}");
+    }
     // Keep a worst-case histogram page within Out's 6000-byte reply buffer.
     constexpr uint32_t maxOwners = 12;
     const uint32_t cap = stats.visible_bytes ? 4 : maxOwners;

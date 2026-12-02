@@ -418,7 +418,7 @@ resolve_path:
     // table / file VMAs, causing use-after-free crashes (BRO-091).
     if (proc->tgid && proc->pid == proc->tgid)
     {
-        SchedulerKillThreadGroup(proc->tgid, proc, 128 + 9, 9 /* SIGKILL */);
+        SchedulerKillThreadGroup(proc->tgid, proc, 128 + 9, 9 /* SIGKILL */, true /* reimage */);
         // SchedulerKillThreadGroup latches tgidExiting=true on the whole group
         // (including this surviving leader) to stillbirth any racing clone.
         // But execve is a RE-IMAGE, not a group exit: this thread lives on as

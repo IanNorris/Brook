@@ -17,6 +17,9 @@ inline void GpuFenceRef(GpuFence* f) { BdwFenceRef(f); }
 inline void GpuFenceUnref(GpuFence* f) { BdwFenceUnref(f); }
 inline uint32_t GpuFenceState(const GpuFence* f, uint64_t* ts = nullptr) { return BdwFenceState(f, ts); }   // 0 pending, 1 done, 2 failed
 inline bool GpuFenceComplete(GpuFence* f, bool success, uint64_t ns = 0) { return BdwFenceComplete(f, success, ns); }
+// Upstream "signalled with an error" (a dead context's fences): see BdwFence::error.
+inline bool GpuFenceCompleteError(GpuFence* f, int32_t error) { return BdwFenceCompleteError(f, error); }
+inline int32_t GpuFenceError(const GpuFence* f) { return BdwFenceError(f); }
 
 // A DRM sync object: one timeline (point 0 = the binary payload).
 struct BdwGpuSync;

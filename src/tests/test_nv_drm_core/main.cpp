@@ -1109,6 +1109,175 @@ static void TestExec(const DeviceInfo& dev) {
     assert(g_fake.chans.empty() && g_fake.chans_destroyed == 3 && g_fake.vram_used() == 0 && g_fake.sys.empty());
 }
 
+// EXEC with an explicit caller (tgid for context death, sleep_tick for a full queue).
+static int64_t ExeAs(File& f, const UserAccess& u, int32_t ch, std::vector<ExecPush> p, std::vector<SyncDesc> waits = {}, std::vector<SyncDesc> sigs = {}) {
+    Exec e{}; e.channel = uint32_t(ch); e.push_count = uint32_t(p.size()); e.push_ptr = uint64_t(p.data());
+    e.wait_count = uint32_t(waits.size()); e.wait_ptr = uint64_t(waits.data()); e.sig_count = uint32_t(sigs.size()); e.sig_ptr = uint64_t(sigs.data());
+    return Ioctl(f, u, Cmd(kDrmCommandBase + NV_EXEC, sizeof(e)), uint64_t(&e));
+}
+static void InstallFence(File& f, uint32_t handle, GpuFence* fence) {
+    GpuSync* s = f.syncs.Get(handle); assert(s && GpuSyncReplace(s, fence)); GpuSyncUnref(s);
+}
+// The syncobj fd round trip (SYNCOBJ_HANDLE_TO_FD / FD_TO_HANDLE) without the fd table.
+static uint32_t ShareSync(File& from, uint32_t handle, File& to) {
+    GpuSync* s = from.syncs.Get(handle); assert(s);
+    const uint32_t h = to.syncs.Import(s); GpuSyncUnref(s); assert(h); return h;
+}
+static uint32_t NewSync(File& f) { DrmSyncobjCreate c{0, 0}; assert(Io(f, NR_SYNCOBJ_CREATE, c) == 0); return c.handle; }
+static int32_t OpenGr(File& f) {
+    NvVmInit vm{kKernelVaBase, kVasLimit - kKernelVaBase}; assert(NvIo(f, NV_VM_INIT, &vm, sizeof(vm)) == 0);
+    NvChannelAlloc ca{}; ca.tt_ctxdma_handle = 0x01; assert(NvIo(f, NV_CHANNEL_ALLOC, &ca, sizeof(ca)) == 0);
+    return ca.channel;
+}
+static int64_t WaitOne(File& f, uint32_t h, uint64_t timeout = 0) {
+    DrmSyncobjWait w{uint64_t(&h), int64_t(timeout), 1, DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL, 0, 0, 0};
+    return Io(f, NR_SYNCOBJ_WAIT, w);
+}
+
+// int30j: Xwayland's 17th EXEC behind a stalled producer got -EBUSY (kMaxExecJobs) and NVK
+// reported VK_ERROR_DEVICE_LOST. A full queue now blocks (interruptibly) instead.
+static void TestExecQueueFull(const DeviceInfo& dev) {
+    g_fake.vram.Init(0x140000000ull, 0x140000000ull + (8ull << 20));
+    static File f; f.Init(&dev, &kFakeBe);
+    const int32_t ch = OpenGr(f);
+    Channel* c = FindChannel(f, ch); auto& hw = g_fake.chans[c->hw];
+    const uint32_t gateSync = NewSync(f), done = NewSync(f);
+    GpuFence* gate = GpuFenceCreate(false); InstallFence(f, gateSync, gate);
+    const size_t before = hw.subs.size();
+    for (uint32_t i = 0; i < kMaxExecJobs; ++i)
+        assert(Exe(f, ch, {{0x100000, 8, 0}}, {{SYNC_SYNCOBJ, gateSync, 0}}) == 0);
+    assert(c->job_count == kMaxExecJobs && hw.subs.size() == before);
+    const ExecHealth start = g_execHealth;
+    {   // a signal while blocked: -EINTR (libdrm restarts), nothing queued, nothing lost
+        UserAccess sig = U; sig.sleep_tick = [](void*) { return false; };
+        assert(ExeAs(f, sig, ch, {{0x200000, 8, 0}}, {}, {{SYNC_SYNCOBJ, done, 0}}) == kEINTR);
+        assert(c->job_count == kMaxExecJobs && g_execHealth.full_wait_interrupted == start.full_wait_interrupted + 1);
+        assert(WaitOne(f, done) == kEINVAL);   // nothing was installed in the signal syncobj
+    }
+    {   // the producer finishes while the EXEC sleeps: it queues and every job is submitted
+        struct Ctx { GpuFence* gate; unsigned ticks; } ctx{gate, 0};
+        UserAccess wake = U; wake.ctx = &ctx; wake.now_ns = [](void*) { return g_now; };
+        wake.sleep_tick = [](void* p) {
+            auto& x = *static_cast<Ctx*>(p);
+            if (++x.ticks == 3) assert(GpuFenceComplete(x.gate, true));
+            g_now += 1000000; return true;
+        };
+        assert(ExeAs(f, wake, ch, {{0x200000, 8, 0}}, {}, {{SYNC_SYNCOBJ, done, 0}}) == 0);
+        assert(ctx.ticks == 3 && c->job_count == 0 && hw.subs.size() == before + kMaxExecJobs + 1);
+        assert(g_execHealth.full_waits == start.full_waits + 2 && g_execHealth.full_wait_max_us >= 3000);
+        hw.completed = hw.subs.back().first; assert(WaitOne(f, done) == 0);
+    }
+    {   // the channel is freed while the EXEC sleeps (the sleep drops the file lock): -ENOENT
+        GpuFence* g2 = GpuFenceCreate(false); InstallFence(f, gateSync, g2);
+        for (uint32_t i = 0; i < kMaxExecJobs; ++i) assert(Exe(f, ch, {{0x100000, 8, 0}}, {{SYNC_SYNCOBJ, gateSync, 0}}) == 0);
+        struct Ctx { File* f; int32_t ch; } ctx{&f, ch};
+        UserAccess gone = U; gone.ctx = &ctx;
+        gone.sleep_tick = [](void* p) {
+            auto& x = *static_cast<Ctx*>(p);
+            NvChannelFree fr{x.ch}; assert(NvIo(*x.f, NV_CHANNEL_FREE, &fr, sizeof(fr)) == 0); return true;
+        };
+        assert(ExeAs(f, gone, ch, {{0x200000, 8, 0}}) == kENOENT);
+        GpuFenceUnref(g2);
+    }
+    assert(g_execHealth.ebusy == start.ebusy);
+    GpuFenceUnref(gate);
+    f.Close();
+}
+
+// int30j: BG3 crashed mid-frame while Glass and Xwayland waited on its fences. A dying
+// context's fences are signalled with an error (upstream dma_fence_set_error semantics):
+// importers' waits return 0 and their dependent jobs run; nothing waits for the descriptor
+// to close, and a failed producer no longer fails Xwayland's own timeline.
+static void TestDeadProducer(const DeviceInfo& dev) {
+    g_fake.vram.Init(0x140000000ull, 0x140000000ull + (8ull << 20));
+    static File bg3, xwl, glass; bg3.Init(&dev, &kFakeBe); xwl.Init(&dev, &kFakeBe); glass.Init(&dev, &kFakeBe);
+    UserAccess game = U; game.tgid = 273; game.group = 9001;
+    const int32_t bch = OpenGr(bg3), xch = OpenGr(xwl);
+    Channel* bc = FindChannel(bg3, bch); Channel* xc = FindChannel(xwl, xch);
+    auto& xhw = g_fake.chans[xc->hw];
+    // BG3: frame N in flight on the GPU (signals `drawn`), frame N+1 queued behind a fence
+    // its crashed thread was going to signal (`present`), never submitted to the ring.
+    const uint32_t drawn = NewSync(bg3), stuck = NewSync(bg3), present = NewSync(bg3);
+    GpuFence* never = GpuFenceCreate(false); InstallFence(bg3, stuck, never);
+    assert(ExeAs(bg3, game, bch, {{0x100000, 8, 0}}, {}, {{SYNC_SYNCOBJ, drawn, 0}}) == 0);
+    assert(ExeAs(bg3, game, bch, {{0x100000, 8, 0}}, {{SYNC_SYNCOBJ, stuck, 0}}, {{SYNC_TIMELINE_SYNCOBJ, present, 7}}) == 0);
+    assert(bc->in_count == 1 && bc->job_count == 1 && bg3.last_user_tgid == 273);
+    // Xwayland (zink) composites both frames: its EXEC waits on them and signals its own point.
+    const uint32_t xDrawn = ShareSync(bg3, drawn, xwl), xPresent = ShareSync(bg3, present, xwl), xTl = NewSync(xwl);
+    const size_t xBefore = xhw.subs.size();
+    assert(Exe(xwl, xch, {{0x300000, 8, 0}}, {{SYNC_SYNCOBJ, xDrawn, 0}, {SYNC_TIMELINE_SYNCOBJ, xPresent, 7}},
+               {{SYNC_TIMELINE_SYNCOBJ, xTl, 1}}) == 0);
+    assert(xc->job_count == 1 && xhw.subs.size() == xBefore);
+    // Glass waits on the present point directly.
+    const uint32_t gPresent = ShareSync(bg3, present, glass);
+    uint64_t p7 = 7, p1 = 1;
+    DrmTimelineWait gw{uint64_t(&gPresent), uint64_t(&p7), int64_t(g_now + 2000000), 1, DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL, 0, 0, 0};
+    assert(Io(glass, NR_SYNCOBJ_TIMELINE_WAIT, gw) == kETIME);
+    // A fork child that never submitted does not own the context.
+    assert(!AbandonMatches(bg3, 274, 9001) && !AbandonMatches(bg3, 273, 9002) && AbandonMatches(bg3, 273, 9001));
+    // SIGSEGV kills the group: queued work is cancelled at once, before any close.
+    const ExecHealth start = g_execHealth;
+    const uint64_t t0 = g_now;
+    Abandon(bg3, t0, true);
+    assert(bg3.abandoned && bc->job_count == 0 && g_execHealth.killed_queued == start.killed_queued + 1);
+    GpuSync* ps = bg3.syncs.Get(present); GpuFence* pf = GpuSyncFindTimeline(ps, 7); GpuSyncUnref(ps);
+    assert(GpuFenceState(pf) == 1 && GpuFenceError(pf) == int32_t(kESRCH)); GpuFenceUnref(pf);
+    gw.timeout_nsec = int64_t(g_now + 2000000);
+    assert(Io(glass, NR_SYNCOBJ_TIMELINE_WAIT, gw) == 0);   // Glass wakes: 0, not -EIO, not ETIME
+    assert(ExeAs(bg3, game, bch, {{0x100000, 8, 0}}) == kENODEV);   // the dying process cannot submit
+    // Frame N is still running on the GPU: it gets the grace, then -ENODEV.
+    PumpAbandoned(bg3, t0 + kAbandonGraceNs / 2);
+    assert(bc->in_count == 1 && AbandonPending(bg3));
+    PumpAbandoned(bg3, t0 + kAbandonGraceNs);
+    assert(bc->in_count == 0 && !AbandonPending(bg3) && g_execHealth.killed_inflight == start.killed_inflight + 1);
+    assert(WaitOne(xwl, xDrawn) == 0);
+    // Xwayland's job runs (it is not failed by the dead producer) and its own point completes.
+    NvGetparam g{GP_PCI_DEVICE, 0}; assert(NvIo(xwl, NV_GETPARAM, &g, sizeof(g)) == 0);
+    assert(xc->job_count == 0 && xhw.subs.size() == xBefore + 1);
+    xhw.completed = xhw.subs.back().first;
+    DrmTimelineWait xw{uint64_t(&xTl), uint64_t(&p1), int64_t(g_now + 2000000), 1, DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL, 0, 0, 0};
+    assert(Io(xwl, NR_SYNCOBJ_TIMELINE_WAIT, xw) == 0);
+    {   // Xwayland keeps submitting afterwards
+        assert(Exe(xwl, xch, {{0x300000, 8, 0}}, {{SYNC_SYNCOBJ, xDrawn, 0}}) == 0 && xc->job_count == 0);
+    }
+    bg3.Close(); GpuFenceUnref(never);
+
+    // An ordinary exit (exit_group, no signal) keeps queued work for the grace (drm_sched's
+    // 1 s entity flush), then cancels it.
+    static File quiet; quiet.Init(&dev, &kFakeBe);
+    const int32_t qch = OpenGr(quiet); Channel* qc = FindChannel(quiet, qch);
+    const uint32_t qGate = NewSync(quiet), qOut = NewSync(quiet);
+    GpuFence* qg = GpuFenceCreate(false); InstallFence(quiet, qGate, qg);
+    assert(ExeAs(quiet, game, qch, {{0x100000, 8, 0}}, {{SYNC_SYNCOBJ, qGate, 0}}, {{SYNC_SYNCOBJ, qOut, 0}}) == 0);
+    const uint32_t gOut = ShareSync(quiet, qOut, glass);
+    Abandon(quiet, g_now, false);
+    assert(qc->job_count == 1 && WaitOne(glass, gOut) == kETIME);
+    PumpAbandoned(quiet, g_now + kAbandonGraceNs);
+    assert(qc->job_count == 0 && WaitOne(glass, gOut) == 0);
+    quiet.Close(); GpuFenceUnref(qg);
+
+    // Close without any exit notice (the old path): queued and in-flight work is signalled
+    // with an error too, so an importer's dependent EXEC still runs and its waits return 0.
+    static File late; late.Init(&dev, &kFakeBe);
+    const int32_t lch = OpenGr(late);
+    const uint32_t lDrawn = NewSync(late), lGate = NewSync(late), lQueued = NewSync(late);
+    GpuFence* lg = GpuFenceCreate(false); InstallFence(late, lGate, lg);
+    assert(Exe(late, lch, {{0x100000, 8, 0}}, {}, {{SYNC_SYNCOBJ, lDrawn, 0}}) == 0);
+    assert(Exe(late, lch, {{0x100000, 8, 0}}, {{SYNC_SYNCOBJ, lGate, 0}}, {{SYNC_SYNCOBJ, lQueued, 0}}) == 0);
+    const uint32_t x1 = ShareSync(late, lDrawn, xwl), x2 = ShareSync(late, lQueued, xwl), xOut = NewSync(xwl);
+    const size_t xb2 = xhw.subs.size();
+    assert(Exe(xwl, xch, {{0x300000, 8, 0}}, {{SYNC_SYNCOBJ, x1, 0}, {SYNC_SYNCOBJ, x2, 0}}, {{SYNC_SYNCOBJ, xOut, 0}}) == 0);
+    assert(xc->job_count == 1);
+    late.Close(); GpuFenceUnref(lg);
+    assert(WaitOne(xwl, x1) == 0 && WaitOne(xwl, x2) == 0);
+    assert(NvIo(xwl, NV_GETPARAM, &g, sizeof(g)) == 0 && xc->job_count == 0 && xhw.subs.size() == xb2 + 1);
+    xhw.completed = xhw.subs.back().first; assert(WaitOne(xwl, xOut) == 0);
+
+    // A GPU fault on the producer's own channel keeps the old contract for its owner: its
+    // waits see -EIO and its next EXEC -ENODEV (TestExec covers it).
+    xwl.Close(); glass.Close();
+}
+
 // ---- GPU statistics (nv_gpu_stats.h) through EXEC: where the three stamps are taken ---------
 static uint64_t g_statsNow = 0;
 static void TestGpuStats(const DeviceInfo& dev) {
@@ -1547,6 +1716,8 @@ int main() {
     TestIoctlLocks(dev);
     TestScale(dev);
     TestExec(dev);
+    TestExecQueueFull(dev);
+    TestDeadProducer(dev);
     TestExecDump(dev);
     TestPrime(dev);
     TestInvalidateRetirement(dev);

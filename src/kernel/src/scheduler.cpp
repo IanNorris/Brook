@@ -3538,6 +3538,7 @@ void SchedulerFreePid(uint16_t pid)
 }
 
 static bool RequestFatalSignalImpl(Process*,int,AddressSpaceState*,uint64_t);
+void NvDrmGroupExiting(uint16_t tgid, uint64_t group, bool fatal);   // nv_drm.cpp, ISR-safe
 static int QueueCoreDumpLocked(const Process*,int);
 static Process* CoreGroupLeaderLocked(const Process*);
 #include "scheduler_oom.inc"
@@ -3576,7 +3577,7 @@ void SchedulerReleaseDeadGroupFiles(Process* member)
 }
 
 void SchedulerKillThreadGroup(uint16_t tgid, Process* caller, int exitStatus,
-                              int terminationSignal)
+                              int terminationSignal, bool reimage)
 {
     Process* executing = SchedulerCurrentProcess();
     // Snapshot references and cleanup work must survive cancellation too.
@@ -3627,6 +3628,13 @@ void SchedulerKillThreadGroup(uint16_t tgid, Process* caller, int exitStatus,
         }
     }
     SchedLockRelease(g_allProcLock, alf);
+
+    // GPU contexts: the render files this group last submitted on stop holding other
+    // clients' fences hostage while its threads wind down (nv_drm_core.h Abandon).
+    if (!reimage)
+        NvDrmGroupExiting(tgid, caller && caller->tgid == tgid
+                              ? (caller->isThread ? caller->leaderIncarnation : caller->incarnation) : 0,
+                          terminationSignal != 0);
 
     // The group-exit latch prevents concurrent timer creation from surviving
     // this cancellation, even while the leader remains an unreaped zombie.

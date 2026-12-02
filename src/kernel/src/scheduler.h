@@ -96,8 +96,9 @@ void KernelThreadTrampoline();
 
 // Terminate the current process and reschedule. Never returns.
 [[noreturn]] void SchedulerExitCurrentProcess(int status, int terminationSignal = 0);
+// reimage: execve's de-thread (the caller lives on as the new program), not a group exit.
 void SchedulerKillThreadGroup(uint16_t tgid, Process* caller, int exitStatus,
-                              int terminationSignal = 0);
+                              int terminationSignal = 0, bool reimage = false);
 int SchedulerChildSubreaperControl(Process* proc,bool set,bool enabled);
 // Serialize terminal state publication against block/wake/dispatch transitions.
 // Enter before taking a sleeping-lock guard; leave after releasing it. Entry

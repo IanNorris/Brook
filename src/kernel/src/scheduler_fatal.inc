@@ -54,5 +54,8 @@ static bool RequestFatalSignalImpl(Process* anchor,int signal,AddressSpaceState*
 }
 
 void SchedulerRequestFatalSignal(Process* anchor,int signal) {
-    (void)RequestFatalSignalImpl(anchor,signal,nullptr,0);
+    if(!anchor)return;
+    const uint16_t tgid=anchor->tgid;
+    const uint64_t group=anchor->isThread?anchor->leaderIncarnation:anchor->incarnation;
+    if(RequestFatalSignalImpl(anchor,signal,nullptr,0))NvDrmGroupExiting(tgid,group,true);
 }

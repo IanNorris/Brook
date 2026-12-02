@@ -21,7 +21,7 @@
 namespace brook::nvdrm {
 
 constexpr int64_t kEINVAL = -22, kENOENT = -2, kENOMEM = -12, kEFAULT = -14, kENOTTY = -25, kETIME = -62,
-                  kEBUSY = -16, kENOSPC = -28, kEEXIST = -17;
+                  kEBUSY = -16, kENOSPC = -28, kEEXIST = -17, kESRCH = -3, kEINTR = -4, kENODEV = -19;
 constexpr uint64_t kVasLimit = 1ull << 40;
 constexpr uint64_t kKernelVaBase = 1ull << 39;
 
@@ -151,7 +151,25 @@ struct UserAccess {
     bool wait_retire(uint64_t generation, uint64_t deadline) const {
         return sleep_retire ? sleep_retire(ctx, generation, deadline) : sleep_tick(ctx);
     }
+    // The calling thread group (tgid + leader incarnation): EXEC records it as the file's
+    // last user, which is what context death (Abandon) matches. 0 = unknown (host tests).
+    uint32_t tgid = 0;
+    uint64_t group = 0;
 };
+
+// EXEC queue health, all files, since boot (`nv-gsp vm heap` "exec_health").
+struct ExecHealth {
+    uint64_t full_waits = 0;        // EXECs that found their channel's job queue full and blocked
+    uint64_t full_wait_max_us = 0;  // longest such block
+    uint64_t full_wait_interrupted = 0;   // the block ended in -EINTR (signal / fatal wake)
+    uint64_t ebusy = 0, etime = 0;  // EXEC returned -EBUSY / -ETIME (must stay 0 now)
+    uint64_t abandoned_files = 0;   // files whose last user's thread group began exiting
+    uint64_t killed_queued = 0;     // queued jobs signalled -ESRCH (never ran)
+    uint64_t killed_inflight = 0;   // in-flight jobs signalled -ENODEV (dead context / teardown)
+    uint64_t dying_dropped = 0;     // exit notices lost to a full notice table (close still kills)
+};
+inline ExecHealth g_execHealth;
+inline void ExecHealthAdd(uint64_t& counter, uint64_t n = 1) { __atomic_fetch_add(&counter, n, __ATOMIC_RELAXED); }
 
 constexpr uint32_t kMaxChannels = 16, kMaxObjects = 8, kMaxSyncobjs = 256;
 constexpr uint32_t kMaxExecJobs = 16, kMaxInflight = 64, kMaxPushes = 512;
@@ -175,6 +193,11 @@ struct Channel { bool used = false; int32_t id = 0; uint32_t engine = 0; uint32_
                  struct { uint64_t token; uint32_t handle; int32_t oclass; } obj[kMaxObjects] = {};
                  uint32_t hw = 0;           // backend channel
                  bool dead = false;         // RC / fault: every later EXEC fails
+                 // Context death / teardown (Abandon, ChannelTeardown): what is still in flight is
+                 // signalled with this error (upstream nouveau_fence_context_kill(-ENODEV)) rather than
+                 // failed, so other files' jobs and waits that depend on it proceed.
+                 int32_t kill_error = 0;
+                 bool cancel_queued = false;   // queued jobs are signalled -ESRCH (drm_sched_entity_kill)
                  uint32_t next_seqno = 1;
                  ExecJob* jobs[kMaxExecJobs] = {}; uint32_t job_head = 0, job_count = 0;   // waiting for fences / ring room
                  struct { uint32_t seqno; GpuFence* fence; uint64_t queued_us, submit_us, dump_cookie; } inflight[kMaxInflight] = {};   // stamps: nv_gpu_stats.h, 0 = not counted
@@ -315,6 +338,10 @@ struct File {
     GpuFence* last_exec = nullptr;   // CPU_PREP waits for it (M5.3 sets it)
     uint32_t nshared = 0;            // BOs with a Shared backing (PRIME)
     const char* why = "";            // reason for the last refusal (bring-up logging)
+    // Context death (Abandon): drm_sched's entity->last_user. Only the thread group that last
+    // submitted can abandon the file; a fork child that never submitted cannot.
+    uint32_t last_user_tgid = 0; uint64_t last_user_group = 0;
+    bool abandoned = false, abandon_fatal = false; uint64_t abandon_ns = 0;
     void Init(const DeviceInfo* d, const Backend* b = nullptr) { dev = d; be = b; syncs.Init(); }
     void Close();
 };
@@ -1187,6 +1214,13 @@ inline void FreeJob(ExecJob* j, bool ok) {
     if (j->done) { GpuFenceComplete(j->done, ok); GpuFenceUnref(j->done); }
     kfree(j);
 }
+// A queued job of a dead context: dropped unrun, its fence signalled with `error`.
+inline void KillJob(ExecJob* j, int32_t error) {
+    for (uint32_t i = 0; i < j->nwaits; ++i) GpuFenceUnref(j->waits[i]);
+    if (j->done) { GpuFenceCompleteError(j->done, error); GpuFenceUnref(j->done); }
+    kfree(j);
+    ExecHealthAdd(g_execHealth.killed_queued);
+}
 // Retire what the GPU finished; then submit queued jobs whose waits completed, in order.
 inline void PumpChannel(File& f, Channel& c) {
     if (f.vm_poisoned) c.dead = true;
@@ -1194,9 +1228,11 @@ inline void PumpChannel(File& f, Channel& c) {
     const uint32_t done = f.be->chan_completed(f.be->ctx, c.hw);
     while (c.in_count) {
         auto& x = c.inflight[c.in_head];
-        if (!c.dead && int32_t(done - x.seqno) < 0) break;
         const bool completed = int32_t(done - x.seqno) >= 0;
-        GpuFenceComplete(x.fence, !c.dead || completed);
+        if (!completed && !c.dead && !c.kill_error) break;
+        if (completed) GpuFenceComplete(x.fence, true);
+        else if (c.kill_error) { GpuFenceCompleteError(x.fence, c.kill_error); ExecHealthAdd(g_execHealth.killed_inflight); }
+        else GpuFenceComplete(x.fence, false);   // RC / MMU fault: the owner's own waits see -EIO
         if (x.submit_us | x.dump_cookie) {
             if (x.submit_us) nvgpustats::g_stats.Complete(c.hw, x.queued_us, x.submit_us);
             if (x.dump_cookie) CaptureFinish(x.dump_cookie, completed);
@@ -1206,6 +1242,14 @@ inline void PumpChannel(File& f, Channel& c) {
     }
     while (c.job_count) {
         ExecJob* j = c.jobs[c.job_head];
+        if (c.cancel_queued || c.kill_error) {   // dead context: never run, signal -ESRCH
+            if (j->dump_cookie) CaptureFinish(j->dump_cookie, false);
+            KillJob(j, int32_t(kESRCH));
+            c.jobs[c.job_head] = nullptr; c.job_head = (c.job_head + 1) % kMaxExecJobs; --c.job_count;
+            continue;
+        }
+        // A wait signalled with an error (another file's dead context) is ready, not failed:
+        // upstream drm_sched runs such a job. Only state 2 (this driver's own failures) fails it.
         bool ready = true, failed = c.dead;
         for (uint32_t i = 0; i < j->nwaits; ++i) { const uint32_t st = GpuFenceState(j->waits[i]); ready &= st != 0; failed |= st == 2; }
         if (!ready && !failed) return;
@@ -1234,15 +1278,20 @@ inline void PumpChannel(File& f, Channel& c) {
     }
 }
 inline void PumpExec(File& f) { for (auto& c : f.channels) if (c.used && (c.job_count || c.in_count)) PumpChannel(f, c); }
+// CHANNEL_FREE / close: the context is gone, so nothing it queued will run and what is in
+// flight is abandoned. Its fences are signalled with an error (queued -ESRCH, in flight
+// -ENODEV) instead of failed: an importer's EXEC or wait on them (Xwayland compositing a
+// crashed client, 2 Dec int30j) proceeds instead of failing in turn.
 inline void ChannelTeardown(File& f, Channel& c) {
     while (c.job_count) {
         auto*& job = c.jobs[c.job_head];
         if (job->dump_cookie) CaptureFinish(job->dump_cookie, false);
-        FreeJob(job, false); job = nullptr;
+        KillJob(job, int32_t(kESRCH)); job = nullptr;
         c.job_head = (c.job_head + 1) % kMaxExecJobs; --c.job_count;
     }
     if (f.be) {
         c.dead = true;
+        if (!c.kill_error) c.kill_error = int32_t(kENODEV);
         PumpChannel(f, c);
         if (!f.be->chan_destroy(f.be->ctx, c.hw)) f.vm_poisoned = true;
     }
@@ -1256,13 +1305,41 @@ inline int64_t ExecIoctl(File& f, const UserAccess& u, uint64_t arg) {
     if (f.vm_poisoned) return -5;
     Channel* c = FindChannel(f, e.channel);
     if (!c) return kENOENT;
-    if (c->dead) return -19;   // -ENODEV as nouveau after a channel kill
+    if (c->dead || f.abandoned) return kENODEV;   // as nouveau after a channel kill
     if (e.push_count > ExecPushLimit(f.dev) || e.wait_count > 16 || e.sig_count > 16) { f.why = "exec counts"; return kEINVAL; }
+    PumpChannel(f, *c);
+    if (c->job_count == kMaxExecJobs) {
+        // Queue full (16 jobs waiting on fences or ring room; the GPFIFO itself has 512
+        // entries and 64 in-flight slots). Upstream nouveau never fails EXEC for this, and
+        // NVK maps any EXEC error to VK_ERROR_DEVICE_LOST (Xwayland/zink, int30j), so block
+        // until the head job leaves. Each tick pumps every channel of the file: the head's
+        // waits are fences that existed before it was queued, so they complete (or a dead
+        // producer's are signalled by Abandon/teardown) without anything behind it.
+        // sleep_tick drops the file lock and returns false on a signal or fatal wake.
+        ExecHealthAdd(g_execHealth.full_waits);
+        const uint64_t begin = u.now_ns(u.ctx);
+        int64_t rc = 0;
+        for (;;) {
+            if (!u.sleep_tick(u.ctx)) { rc = kEINTR; ExecHealthAdd(g_execHealth.full_wait_interrupted); break; }
+            // The sleep released the file lock: the channel may be gone or dead now.
+            if (f.vm_poisoned) { rc = -5; break; }
+            c = FindChannel(f, e.channel);
+            if (!c) { rc = kENOENT; break; }
+            if (c->dead || f.abandoned) { rc = kENODEV; break; }
+            PumpExec(f);
+            if (c->job_count < kMaxExecJobs) break;
+        }
+        const uint64_t us = (u.now_ns(u.ctx) - begin) / 1000;
+        uint64_t prev = __atomic_load_n(&g_execHealth.full_wait_max_us, __ATOMIC_RELAXED);
+        while (us > prev && !__atomic_compare_exchange_n(&g_execHealth.full_wait_max_us, &prev, us, true, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {}
+        if (rc) return rc;
+    }
+    // Read the syncobjs only now: a blocked EXEC dropped the file lock, and a handle may
+    // have been destroyed meanwhile (ReadSyncs validates them).
     SyncDesc waits[16], sigs[16];
     if (int64_t r = ReadSyncs(f, u, e.wait_ptr, e.wait_count, waits)) return r;
     if (int64_t r = ReadSyncs(f, u, e.sig_ptr, e.sig_count, sigs)) return r;
-    PumpChannel(f, *c);
-    if (c->job_count == kMaxExecJobs) return kEBUSY;
+    if (u.tgid) { f.last_user_tgid = u.tgid; f.last_user_group = u.group; }
     auto* j = static_cast<ExecJob*>(kmalloc(sizeof(ExecJob)));
     if (!j) return kENOMEM;
     __builtin_memset(j, 0, sizeof(*j));
@@ -1293,7 +1370,7 @@ inline void File::Close() {
     while (job_count) {   // drop queued binds (their fences fail)
         BindJob& j = jobs[job_head];
         if (be) JobBoRefs(*this, j, false);
-        GpuFenceComplete(j.done, false); GpuFenceUnref(j.done);
+        GpuFenceCompleteError(j.done, int32_t(kESRCH)); GpuFenceUnref(j.done);
         for (uint32_t i = 0; i < j.nwaits; ++i) GpuFenceUnref(j.waits[i]);
         j = BindJob{}; job_head = (job_head + 1) % kMaxBindJobs; --job_count;
     }
@@ -1320,6 +1397,43 @@ inline void File::Close() {
     bos.release();
     GpuFenceUnref(last_exec); last_exec = nullptr;
     syncs.CloseAll();
+}
+
+// ---- context death -------------------------------------------------------------------------
+// The thread group that last submitted on this file began exiting (nv_drm.cpp, from the
+// scheduler's group-exit / fatal-signal paths). Its descriptors close only after every thread
+// has stopped, which can take a long time (a Wine crash handler, a thread stuck in the kernel),
+// and meanwhile the compositor and Xwayland wait on its fences (int30j: Glass 590 ms, then
+// Xwayland's queue filled). Upstream drm_sched_entity_flush/_kill + nouveau_fence_context_kill:
+//   fatal signal: queued jobs are cancelled at once, their fences signalled -ESRCH;
+//   any exit:     after kAbandonGraceNs, queued jobs -ESRCH and in-flight work -ENODEV.
+// The fences complete with an error (state 1), so waiters wake and dependent jobs in other
+// files run. Later EXECs on the file fail -ENODEV. The VAS and BOs stay until close.
+constexpr uint64_t kAbandonGraceNs = 1000000000ull;   // MAX_WAIT_SCHED_ENTITY_Q_EMPTY: 1 s
+inline bool AbandonMatches(const File& f, uint32_t tgid, uint64_t group) {
+    return tgid && f.last_user_tgid == tgid && (!group || !f.last_user_group || f.last_user_group == group);
+}
+// Caller holds the file lock (live: the poller). Idempotent; call again to apply the grace.
+inline void PumpAbandoned(File& f, uint64_t now) {
+    if (!f.abandoned || !f.be) return;
+    const bool expired = now - f.abandon_ns >= kAbandonGraceNs;
+    for (auto& c : f.channels) {
+        if (!c.used) continue;
+        if (f.abandon_fatal || expired) c.cancel_queued = true;
+        if (expired && !c.kill_error) c.kill_error = int32_t(kENODEV);
+        if (c.job_count || c.in_count) PumpChannel(f, c);
+    }
+}
+inline void Abandon(File& f, uint64_t now, bool fatal) {
+    if (!f.abandoned) { f.abandoned = true; f.abandon_ns = now; ExecHealthAdd(g_execHealth.abandoned_files); }
+    if (fatal) f.abandon_fatal = true;
+    PumpAbandoned(f, now);
+}
+// True while the file still owes an error completion (the poller keeps visiting it).
+inline bool AbandonPending(const File& f) {
+    if (!f.abandoned) return false;
+    for (const auto& c : f.channels) if (c.used && (c.job_count || c.in_count)) return true;
+    return false;
 }
 
 // Which lock an ioctl needs on the live node (nv_drm.cpp), 28 Nov: BG3's upload threads

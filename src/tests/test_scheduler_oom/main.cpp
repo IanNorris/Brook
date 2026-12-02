@@ -36,6 +36,8 @@ void ReleaseThreadAddressSpaceLocked(Process*){}
 struct {void Rebind(uint16_t,uint64_t,uint16_t,uint64_t){}} g_runtime;
 #include "../../kernel/src/scheduler_exec_identity.inc"
 #include "../../kernel/src/scheduler_oom.inc"
+unsigned groupExitNotices=0;
+void NvDrmGroupExiting(uint16_t,uint64_t,bool fatal){assert(fatal);++groupExitNotices;}
 #include "../../kernel/src/scheduler_fatal.inc"
 }
 using namespace brook;

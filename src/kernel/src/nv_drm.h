@@ -17,6 +17,11 @@ void NvDrmCompletionIrqNotify();
 uint64_t NvDrmCompletionIrqWatchdogs();
 void NvDrmCompletionIrqSetActive(bool active);
 void NvDrmRetract();                                 // before RM unload
+// A thread group began exiting (scheduler group-exit / fatal-signal paths; ISR-safe, lock-free).
+// Render files it last submitted on are abandoned by the poller (nvdrm::Abandon): fatal cancels
+// their queued jobs at once; any exit signals what is left with an error after 1 s.
+void NvDrmGroupExiting(uint16_t tgid, uint64_t group, bool fatal);
+nvdrm::ExecHealth NvDrmExecHealth();   // `nv-gsp vm heap` exec_health
 // Kernel diagnostic only. Original allocation-owner rows include detached
 // PRIME/quarantine charges after the owning render file has closed.
 // Returns total matching rows. Writes min(cap, total-offset) rows, newest

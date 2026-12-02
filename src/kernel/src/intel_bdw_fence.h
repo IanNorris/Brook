@@ -13,6 +13,11 @@ namespace brook {
 // One immutable fence identity: state changes exactly once. A sync object may
 // replace its current fence without changing references held by queued work.
 struct BdwFence {uint32_t references,state,dependencyDepth,resolved,orderedPredecessor,isTimeline;BdwFence* predecessor;BdwFence* dependency;BdwFence* reapNext;uint64_t point, signalNs, resolvedNs;
+    // dma_fence_set_error: a *completed* (state 1) fence whose producer was torn down (its
+    // context died: -ESRCH queued and never run, -ENODEV killed on the GPU). Waiters and
+    // dependent jobs treat it as signalled, as upstream DRM does; only the producer's own
+    // checks and diagnostics read it. 0 for an ordinary completion. Written before state.
+    int32_t error;
 #if defined(BROOK_GPU_SUBMISSION_TIMING) && !defined(BROOK_HOST_TEST)
     uint64_t traceId;
 #endif
@@ -36,7 +41,7 @@ inline BdwFence* BdwFenceCreate(bool completed=false,BdwFence* predecessor=nullp
     static uint64_t serial;
     f->traceId=__atomic_add_fetch(&serial,1,__ATOMIC_RELAXED);
 #endif
-    f->references=1;f->state=completed?1:0;f->dependencyDepth=depth;f->resolved=0;
+    f->references=1;f->state=completed?1:0;f->dependencyDepth=depth;f->resolved=0;f->error=0;
     f->signalNs=completed && !predecessor && !dependency && !synthetic?(signalNs?signalNs:BdwFenceClockNs()):0;
     f->resolvedNs=0;
     f->orderedPredecessor=0;f->isTimeline=0;
@@ -132,6 +137,32 @@ inline bool BdwFenceComplete(BdwFence* f,bool success,uint64_t signalNs=0){
 #endif
     // Woken waiters re-check state after publication.
     return true;
+}
+// Signal `f` with an error (upstream dma_fence_set_error + dma_fence_signal): state 1, so
+// waiters wake with success and dependent work runs, and the error stays readable.
+inline bool BdwFenceCompleteError(BdwFence* f,int32_t error,uint64_t signalNs=0){
+    if(!f)return false;
+    uint32_t expected=0;
+    if(!__atomic_compare_exchange_n(&f->state,&expected,3,false,__ATOMIC_RELAXED,__ATOMIC_RELAXED))return false;
+    f->error=error;
+    f->signalNs=signalNs?signalNs:BdwFenceClockNs();
+    __atomic_store_n(&f->state,1u,__ATOMIC_RELEASE);
+#if defined(BROOK_GPU_SUBMISSION_TIMING) && !defined(BROOK_HOST_TEST)
+    ProfilerTraceFencePublished(f->traceId, 1u);
+    BdwGpuFenceSignalled(f->traceId);
+#else
+    BdwGpuFenceSignalled();
+#endif
+    return true;
+}
+// The error a completed fence carries: its own, else (timeline point / chain node) the first
+// error along its dependency chain. 0 while pending or for a clean completion.
+inline int32_t BdwFenceError(const BdwFence* f){
+    for(uint32_t hops=0;f&&hops<64;++hops,f=f->dependency){
+        if(__atomic_load_n(&f->state,__ATOMIC_ACQUIRE)!=1)return 0;
+        if(f->error)return f->error;
+    }
+    return 0;
 }
 // Prepare a timeline node after an unpublished predecessor from the same
 // admission transaction. The caller serializes all sync-object publication.
