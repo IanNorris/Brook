@@ -293,6 +293,20 @@ def read_user_maps(lines):
     return [mapping[0] for mapping in mappings], mappings
 
 
+def load_user_maps(specs):
+    by_pid = {}
+    for spec in specs:
+        pids, path = spec.split('=', 1)
+        ids = [int(pid) for pid in pids.split(',')]
+        if any(not 0 < pid < 0xffff for pid in ids):
+            raise ValueError('thread IDs must be between 1 and 65534')
+        with open(path, encoding='utf-8', errors='surrogateescape') as stream:
+            address_space = read_user_maps(stream)
+        for pid in ids:
+            by_pid[pid] = address_space
+    return by_pid
+
+
 def resolve_user_rip(rip, address_space):
     if address_space:
         starts, mappings = address_space
@@ -352,12 +366,7 @@ def main():
             i += 2
         elif sys.argv[i] == '--maps':
             try:
-                spec = sys.argv[i + 1]
-                pids, path = spec.split('=', 1)
-                with open(path, encoding='utf-8', errors='surrogateescape') as stream:
-                    address_space = read_user_maps(stream)
-                for pid in pids.split(','):
-                    maps_by_pid[int(pid)] = address_space
+                maps_by_pid.update(load_user_maps([sys.argv[i + 1]]))
             except (IndexError, OSError, ValueError) as error:
                 sys.exit(f'Invalid --maps TID=FILE: {error}')
             i += 2

@@ -9,7 +9,9 @@ import json
 import math
 from pathlib import Path
 
-SWITCH, READY = 0, 1
+from profiler_to_speedscope import load_user_maps, resolve_user_rip
+
+SWITCH, READY, SAMPLE = 0, 1, 4
 BEGIN, END, OBSERVED, FUTEX_WAKE, GPU_WAKE, PUBLISHED = range(5, 11)
 IOCTL_BASE = 0x100
 IOCTLS = {
@@ -65,7 +67,7 @@ def parse(lines):
             event = Event(int(fields[1], 16), int(fields[2]), int(fields[3]),
                           int(fields[4], 16), int(fields[5], 16), int(fields[6]),
                           tuple(int(value, 16) for value in fields[7:]))
-            if event.kind not in (SWITCH, 4) and len(event.data) != 2:
+            if event.kind not in (SWITCH, SAMPLE) and len(event.data) != 2:
                 raise ValueError("malformed trace point")
             events.append(event)
         elif fields[0] == "PROF_END":
@@ -101,7 +103,7 @@ def next_after(events, tick, limit=None):
     return None
 
 
-def analyze(parsed, include_timeline=False):
+def analyze(parsed, include_timeline=False, user_maps=None):
     origin, khz, tgid, dropped, events = parsed
 
     def to_us(delta):
@@ -112,6 +114,7 @@ def analyze(parsed, include_timeline=False):
     starts = {}
     spans = defaultdict(list)
     ioctl_results = Counter()
+    user_locations = Counter()
     kinds = Counter()
     observation = {}
     publications = {}
@@ -127,6 +130,9 @@ def analyze(parsed, include_timeline=False):
         kinds[event.kind] += 1
         if event.kind == SWITCH:
             running[event.peer].append(event)
+        elif event.kind == SAMPLE and event.flags & 1 and event.data and user_maps:
+            location = resolve_user_rip(event.data[0], user_maps.get(event.tid))
+            user_locations[location] += 1
         elif event.kind == READY:
             readied[event.tid].append(event)
         elif event.kind in (BEGIN, END):
@@ -191,6 +197,7 @@ def analyze(parsed, include_timeline=False):
         "unpaired_wait_boundaries": unmatched + len(starts),
         "waits": {source: distribution(spans[source]) for source in sorted(spans)},
         "ioctl_results": dict(ioctl_results),
+        "user_sample_locations": dict(user_locations.most_common()),
         "fence_resolution_to_first_observation": distribution(observation.values()),
         "fence_publication_to_gpu_wake_request": distribution(signal_to_gpu_wake),
         "wake_request_to_ready": {kind: distribution(wake_to_ready[kind]) for kind in ("gpu", "futex")},
@@ -207,9 +214,14 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("profile", type=Path)
     parser.add_argument("--timeline", type=Path, help="write Chrome Trace JSON for Perfetto")
+    parser.add_argument("--maps", metavar="TID=FILE", action="append", default=[])
     args = parser.parse_args()
+    try:
+        maps = load_user_maps(args.maps)
+    except (OSError, ValueError) as error:
+        parser.error(f'invalid --maps: {error}')
     with args.profile.open() as profile:
-        summary, timeline = analyze(parse(profile), args.timeline is not None)
+        summary, timeline = analyze(parse(profile), args.timeline is not None, maps)
     print(json.dumps(summary, indent=2))
     if args.timeline:
         args.timeline.write_text(json.dumps(timeline) + "\n")
