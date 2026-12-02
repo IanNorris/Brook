@@ -5929,7 +5929,8 @@ static void DebugMemoryBreakdown()
     r.field("quarantined_pages", memory.quarantinedPages); r.text(",");
     r.field("cached_pages", memory.CachedPages()); r.text(",");
     r.field("available_pages", memory.AvailablePages()); r.text(",");
-    r.field("reclaimable_exec_cache_pages", memory.idleExecCachePages);
+    r.field("reclaimable_exec_cache_pages", memory.idleExecCachePages); r.text(",");
+    r.field("reclaimable_fs_buffer_pages", memory.Pages(PmmOwner::FsBlockCache));
     r.text(",\"classes\":{");
     for (unsigned i = 1; i < PmmOwnerCount; ++i) {
         if (i > 1) r.text(",");

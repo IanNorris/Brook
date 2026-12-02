@@ -107,6 +107,18 @@ int main() {
     measured=PmmReadOwnerStats();
     CHECK(measured.freePages==accountingBefore.freePages);
     for (unsigned i=0; i<PmmOwnerCount; ++i) CHECK(measured.pages[i]==accountingBefore.pages[i]);
+    auto metadata = PmmAllocPageAccounted(MemTag::KernelData, KernelPid, PmmOwner::FsBuffers);
+    auto blockCache = PmmAllocPageAccounted(MemTag::KernelData, KernelPid, PmmOwner::FsBlockCache);
+    CHECK(metadata && blockCache);
+    auto fsMemory = PmmReadOwnerStats();
+    CHECK(fsMemory.BufferPages() == accountingBefore.BufferPages() + 2);
+    CHECK(fsMemory.AvailablePages() == accountingBefore.AvailablePages() - 1);
+    PmmFreePage(blockCache);
+    fsMemory = PmmReadOwnerStats();
+    CHECK(fsMemory.BufferPages() == accountingBefore.BufferPages() + 1);
+    CHECK(fsMemory.AvailablePages() == accountingBefore.AvailablePages() - 1);
+    PmmFreePage(metadata);
+    CHECK(PmmReadOwnerStats().AvailablePages() == accountingBefore.AvailablePages());
     auto page=PmmAllocPage(MemTag::User,7); CHECK(page); describe(page,1,0,1);
     constexpr unsigned aliases=70000;
     for(unsigned i=0;i<aliases;++i) {
