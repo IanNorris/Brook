@@ -1,0 +1,75 @@
+--- a/src/nouveau/vulkan/nvk_descriptor_types.h
++++ b/src/nouveau/vulkan/nvk_descriptor_types.h
+@@ -116,16 +116,20 @@
+    struct nvk_bindless_cbuf_2 cbuf2;
+ };
+ 
++bool nvk_brook_disable_bindless_cbuf(void);
++
+ static inline bool
+ nvk_use_bindless_cbuf(const struct nv_device_info *info)
+ {
+-   return info->cls_eng3d >= 0xC597 /* TURING_A */;
++   return info->cls_eng3d >= 0xC597 /* TURING_A */ &&
++          !nvk_brook_disable_bindless_cbuf();
+ }
+ 
+ static inline bool
+ nvk_use_bindless_cbuf_2(const struct nv_device_info *info)
+ {
+-   return info->cls_eng3d >= 0xCB97 /* HOPPER_A */;
++   return info->cls_eng3d >= 0xCB97 /* HOPPER_A */ &&
++          nvk_use_bindless_cbuf(info);
+ }
+ 
+ static inline struct nvk_buffer_address
+--- a/src/nouveau/vulkan/nvk_shader.c
++++ b/src/nouveau/vulkan/nvk_shader.c
+@@ -12,6 +12,7 @@
+ #include "nvk_sampler.h"
+ #include "nvk_shader.h"
+ 
++#include "util/u_debug.h"
+ #include "vk_nir_convert_ycbcr.h"
+ #include "vk_pipeline.h"
+ #include "vk_pipeline_layout.h"
+@@ -44,6 +45,15 @@
+    *size = comp_size * length, *align = comp_size;
+ }
+ 
++DEBUG_GET_ONCE_BOOL_OPTION(brook_no_bindless_cbuf,
++                           "NVK_BROOK_NO_BINDLESS_CBUF", false)
++
++bool
++nvk_brook_disable_bindless_cbuf(void)
++{
++   return debug_get_option_brook_no_bindless_cbuf();
++}
++
+ uint64_t
+ nvk_physical_device_compiler_flags(const struct nvk_physical_device *pdev)
+ {
+@@ -55,6 +65,7 @@
+ 
+    return ((uint64_t)no_cbufs << 12)
+       | ((uint64_t)use_edb_buffer_views << 13)
++      | ((uint64_t)nvk_brook_disable_bindless_cbuf() << 14)
+       | (nak_flags << 48);
+ }
+ 
+--- a/src/nouveau/vulkan/nvk_nir_lower_descriptors.c
++++ b/src/nouveau/vulkan/nvk_nir_lower_descriptors.c
+@@ -465,7 +465,12 @@
+        * pushing bits of the descriptor set.  Doing this every draw call is
+        * probably more overhead than it's worth.
+        */
+-      if (ctx->dev_info->cls_eng3d < TURING_A &&
++      /* The Brook A/B also skips these promotions on Turing+. Even
++       * uncompressed UBO descriptors otherwise take the MME DMA path.
++       * Leave descriptor loads in the shader so updates remain visible.
++       */
++      if ((ctx->dev_info->cls_eng3d < TURING_A ||
++           nvk_brook_disable_bindless_cbuf()) &&
+           cbufs[i].key.type == NVK_CBUF_TYPE_UBO_DESC)
+          continue;
+ 
