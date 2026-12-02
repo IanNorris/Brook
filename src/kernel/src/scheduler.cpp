@@ -3508,6 +3508,12 @@ bool SchedulerRegisterDebugJobBudget(uint64_t tag,uint32_t limit)
     bool ok=g_processIds.RegisterJob(tag,limit);
     SchedLockRelease(g_pidLock,flags);return ok;
 }
+bool SchedulerForgetDebugJobBudget(uint64_t tag)
+{
+    uint64_t flags=SchedLockAcquire(g_pidLock);
+    bool ok=g_processIds.ForgetJob(tag);
+    SchedLockRelease(g_pidLock,flags);return ok;
+}
 bool SchedulerDebugJobBudgetSnapshot(uint64_t tag,DebugJobBudgetSnapshot& out)
 {
     ProcessIdPool<MAX_PROCESSES>::BudgetSnapshot snapshot{};
