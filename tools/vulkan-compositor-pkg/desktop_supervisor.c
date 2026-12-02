@@ -54,6 +54,9 @@ int main(int argc,char **argv){
        (pipeline && !asyncPartial) || (nvNoBlur && !nvIcd) || (nvIcd && (nvIcd[0]!='/' || partial || asyncPartial || socketPath))){
         fprintf(stderr,"usage: brook-desktop-supervisor [--partial | --async-partial [--pipeline]] [--gpu-source /socket] [--trace-gpu-source] [--nv-glass /nvk-icd.json [--nv-glass-no-blur]] /absolute/path/to/brook-desktop-renderer\n");return 2;
     }
+    /* Boot feature nv-glass-blur (shell environment): transparency is on by default on
+     * GPU machines (Ian, 2 Dec); "off" is the opaque A/B control. */
+    {const char *featureBlur=getenv("BROOK_NV_GLASS_BLUR");if(nvIcd && featureBlur && !strcmp(featureBlur,"0"))nvNoBlur=1;}
     if(nvIcd){
         if(access(nvIcd,R_OK)!=0){
             fprintf(stderr,"DESKTOP_SUPERVISOR_NV_FALLBACK ICD unavailable: %s\n",nvIcd);

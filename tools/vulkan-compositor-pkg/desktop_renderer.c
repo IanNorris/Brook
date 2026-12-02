@@ -168,6 +168,16 @@ static uint64_t g_lastPresentNs;
 static uint64_t g_idlePollNs=16000000ull;
 enum { DESKTOP_KEEPALIVE_NS=200000000ull };
 static int g_backdropBlur;
+/* Glass blur (transparency) A/B at run time (int30l, Ian 2 Dec: transparency on by
+ * default; measure Glass frame time on vs off). /tmp/brook-glass-blur holding "0" turns the
+ * backdrop blur off (the kernel falls back to the Opaque theme), "1" turns it on, absent =
+ * the boot setting (BROOK_RENDER_BLUR). Polled once a second. Frame times are kept per
+ * state in the stats file's "glass_frame_time"; touch /tmp/brook-glass-frame-time-reset to
+ * restart them. */
+static int g_backdropBlurBoot=-1;
+struct GlassFrameTime {uint64_t frames,sumNs,maxNs,gpuFrames,gpuNs,atlasNs,drawNs;uint64_t hist[8];};
+static struct GlassFrameTime g_glassFrameTime[2];
+static uint64_t g_blurPollNs;
 static uint64_t g_backdropSkips;
 static struct BrookVkBackdropStats g_backdropRetired;
 static int g_quadMode=1,g_quadOcclusion=1,g_chromeHoles=1,g_trackDamage=1;
@@ -198,6 +208,32 @@ static void disable_backdrop(void)
 {
     g_backdropUnavailable=1;
     renderer_report_capabilities(0);
+}
+static void glass_blur_poll(uint64_t now)
+{
+    if(g_blurPollNs && now>=g_blurPollNs && now-g_blurPollNs<1000000000ull)return;
+    g_blurPollNs=now;
+    if(g_backdropBlurBoot<0)g_backdropBlurBoot=g_backdropBlur;
+    if(!access("/tmp/brook-glass-frame-time-reset",F_OK)){
+        (void)unlink("/tmp/brook-glass-frame-time-reset");memset(g_glassFrameTime,0,sizeof(g_glassFrameTime));
+        fprintf(stderr,"DESKTOP_GLASS_FRAME_TIME reset\n");
+    }
+    int want=g_backdropBlurBoot;
+    {FILE *f=fopen("/tmp/brook-glass-blur","r");
+     if(f){const int c=fgetc(f);if(c=='0')want=0;else if(c=='1')want=1;fclose(f);}}
+    if(want==g_backdropBlur)return;
+    g_backdropBlur=want;
+    if(!want)renderer_report_capabilities(0);   /* the next frame draws without blur */
+    else g_backdropUnavailable=0;                /* re-probe at the next frame */
+    fprintf(stderr,"DESKTOP_GLASS_BLUR %s (run-time toggle)\n",want?"on":"off");
+}
+static void glass_frame_time_add(uint64_t frameNs,int gpuValid,uint64_t gpuNs,uint64_t atlasNs,uint64_t drawNs)
+{
+    struct GlassFrameTime *t=&g_glassFrameTime[(g_rendererCapsAccepted&BROOK_DESKTOP_CAP_BACKDROP_BLUR)?1:0];
+    static const uint64_t bounds[7]={4000000ull,8000000ull,12000000ull,16700000ull,25000000ull,33400000ull,50000000ull};
+    unsigned b=0;while(b<7 && frameNs>=bounds[b])++b;
+    ++t->frames;t->sumNs+=frameNs;if(frameNs>t->maxNs)t->maxNs=frameNs;++t->hist[b];
+    if(gpuValid){++t->gpuFrames;t->gpuNs+=gpuNs;t->atlasNs+=atlasNs;t->drawNs+=drawNs;}
 }
 static struct DesktopSurfaceSet g_frameSurfaces;
 /* In-place spans make several layers sample one chrome buffer, which only
@@ -1959,7 +1995,10 @@ nv_quad_replan:
         const uint64_t presentEnd=monotonic_ns();
         g_nvTiming.present+=presentEnd-timing[4];
         struct BrookVkQuadFrameTiming gpu;
-        if(brook_vk_quad_pass_frame_timing(ctx->quad,&gpu)){
+        const int gpuValid=brook_vk_quad_pass_frame_timing(ctx->quad,&gpu);
+        if(!presentError)glass_frame_time_add(presentEnd-timing[0],gpuValid,
+            gpuValid?gpu.uploadNs+gpu.atlasNs+gpu.drawNs+gpu.outputNs:0,gpuValid?gpu.atlasNs:0,gpuValid?gpu.drawNs:0);
+        if(gpuValid){
             ++g_nvTiming.gpuFrames;
             g_nvTiming.gpu.uploadNs+=gpu.uploadNs;
             g_nvTiming.gpu.atlasNs+=gpu.atlasNs;
@@ -2668,6 +2707,24 @@ static void stats_publish(uint64_t now){
                 memcpy(g_statsJson+length-2,rows,used);length=length-2+used;}
         }
     }
+    /* Glass frame time with blur on and off (start of the frame to the present returning;
+     * GPU = upload+atlas+draw+output timestamps; hist bounds 4,8,12,16.7,25,33.4,50 ms). */
+    if(g_nvGlass && length>=2 && g_statsJson[length-2]=='}'){
+        char ft[1024];size_t u=0;
+        u+=(size_t)snprintf(ft+u,sizeof(ft)-u,",\"glass_frame_time\":{\"blur_now\":%d",
+            (g_rendererCapsAccepted&BROOK_DESKTOP_CAP_BACKDROP_BLUR)?1:0);
+        for(int k=1;k>=0 && u<sizeof(ft);--k){const struct GlassFrameTime *t=&g_glassFrameTime[k];
+            u+=(size_t)snprintf(ft+u,sizeof(ft)-u,",\"%s\":{\"frames\":%llu,\"mean_us\":%llu,\"max_us\":%llu,\"gpu_frames\":%llu,"
+                "\"gpu_mean_us\":%llu,\"atlas_mean_us\":%llu,\"draw_mean_us\":%llu,\"hist\":[%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu]}",
+                k?"blur_on":"blur_off",(unsigned long long)t->frames,(unsigned long long)(t->frames?t->sumNs/t->frames/1000:0),
+                (unsigned long long)(t->maxNs/1000),(unsigned long long)t->gpuFrames,
+                (unsigned long long)(t->gpuFrames?t->gpuNs/t->gpuFrames/1000:0),(unsigned long long)(t->gpuFrames?t->atlasNs/t->gpuFrames/1000:0),
+                (unsigned long long)(t->gpuFrames?t->drawNs/t->gpuFrames/1000:0),
+                (unsigned long long)t->hist[0],(unsigned long long)t->hist[1],(unsigned long long)t->hist[2],(unsigned long long)t->hist[3],
+                (unsigned long long)t->hist[4],(unsigned long long)t->hist[5],(unsigned long long)t->hist[6],(unsigned long long)t->hist[7]);}
+        if(u<sizeof(ft)-4){u+=(size_t)snprintf(ft+u,sizeof(ft)-u,"}}\n");
+            if(length-2+u<sizeof(g_statsJson)){memcpy(g_statsJson+length-2,ft,u);length=length-2+u;}}
+    }
     const int fd=length?open(g_statsOutput.temporary,O_WRONLY|O_CREAT|O_TRUNC|O_CLOEXEC,0644):-1;
     int ok=fd>=0;
     for(size_t done=0;ok && done<length;){const ssize_t n=write(fd,g_statsJson+done,length-done);
@@ -2677,6 +2734,7 @@ static void stats_publish(uint64_t now){
     if(!ok){++g_statsOutput.failures;if(fd>=0)(void)unlink(g_statsOutput.temporary);}
 }
 static void stats_tick(int force){
+    if(g_nvGlass)glass_blur_poll(monotonic_ns());
     if(!g_statsOutput.ready || !g_statsOutput.enabled)return;
     const uint64_t now=monotonic_ns();
     if(!force && !g_statsRequested && g_statsOutput.lastNs && now>=g_statsOutput.lastNs && now-g_statsOutput.lastNs<1000000000ull)return;

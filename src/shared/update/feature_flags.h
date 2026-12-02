@@ -89,6 +89,10 @@ inline constexpr Flag kFlags[] = {
     // scanout slot, CE copy and flip; a busy slot is retried every millisecond, not with backoff.
     {"nv-glass-fast-release", "Return game buffers as soon as NVIDIA Glass has composed them",
      Phase::Boot, Platform::Nvidia, Kind::Switch, "off", nullptr, nullptr, 0},
+    // int30l (Ian, 2 Dec): Glass backdrop blur (desktop transparency) is on by default on GPU
+    // machines; "off" is the opaque control for frame-time comparisons.
+    {"nv-glass-blur", "Desktop transparency (NVIDIA Glass backdrop blur)",
+     Phase::Boot, Platform::Nvidia, Kind::Switch, "on", nullptr, nullptr, 0},
 };
 
 constexpr BrookUpdateSize kFlagCount = sizeof(kFlags) / sizeof(kFlags[0]);

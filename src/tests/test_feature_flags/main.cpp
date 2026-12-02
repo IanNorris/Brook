@@ -66,6 +66,9 @@ void Defaults() {
     assert(fastRelease.platform == Platform::Nvidia && fastRelease.phase == Phase::Boot &&
            fastRelease.kind == Kind::Switch);
     assert(!strcmp(Default(fastRelease, false), "off") && !strcmp(Default(fastRelease, true), "off"));
+    const Flag& blur = kFlags[Index("nv-glass-blur")];   // transparency on by default (Ian, 2 Dec)
+    assert(blur.platform == Platform::Nvidia && blur.phase == Phase::Boot && blur.kind == Kind::Switch);
+    assert(!strcmp(Default(blur, false), "on") && !strcmp(Default(blur, true), "on") && ValidateValue(blur, {"off", 3}));
     const Flag& damage = kFlags[Index("wayland-shm-damage")];
     assert(damage.platform == Platform::Any && damage.phase == Phase::Boot);
     assert(!strcmp(Default(damage, true), "off") && ValidateValue(damage, {"on", 2}));

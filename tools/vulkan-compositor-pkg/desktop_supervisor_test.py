@@ -194,6 +194,15 @@ with tempfile.TemporaryDirectory(prefix="brook-supervisor-nv-glass-") as tmp:
                    capture_output=True, timeout=5, check=True)
     assert seen.read_text().splitlines() == [str(icd), "1", "0", "1", "", "", ""]
     seen.unlink()
+    # Boot feature nv-glass-blur=off (BROOK_NV_GLASS_BLUR=0 from the shell) turns blur off;
+    # "1" (the default) keeps it on.
+    subprocess.run(argv, env=dict(env, BROOK_NV_GLASS_BLUR="0", BROOK_RENDER_BLUR="1"),
+                   capture_output=True, timeout=5, check=True)
+    assert seen.read_text().splitlines() == [str(icd), "1", "0", "1", "", "", ""]
+    seen.unlink()
+    subprocess.run(argv, env=dict(env, BROOK_NV_GLASS_BLUR="1"), capture_output=True, timeout=5, check=True)
+    assert seen.read_text().splitlines() == [str(icd), "1", "1", "1", "", "", ""]
+    seen.unlink()
     child.write_text(
         "#!/bin/sh\n"
         'printf "attempt\\n" >> "$BROOK_TEST_SEEN"\n'
