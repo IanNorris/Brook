@@ -172,7 +172,8 @@ ShutdownAcStatus ShutdownGetAcStatus(){return {AcPowerSource::Unknown,false,fals
 const char* ShutdownRequestStatus(const char*){return "Safe to power off manually";}
 void ShutdownRequestBlockers(const char*,ShutdownBlockerReport* out){
     *out={};std::strcpy(out->stage,"sigterm");std::strcpy(out->status,"Closing apps - no window: pulse\"audio pid 51; SIGKILL in 4 s, or Cancel");
-    out->count=2;out->listed=1;out->nextSignalMs=3500;out->entries[0].pid=51;std::strcpy(out->entries[0].name,"pulse\"audio");}
+    out->count=2;out->listed=1;out->nextSignalMs=3500;out->entries[0].pid=51;std::strcpy(out->entries[0].name,"pulse\"audio");
+    if(powerVerb=="force_apps"){out->entries[0].inhibited=true;std::strcpy(out->entries[0].reason,"Saving \"document\"");}}
 bool ShutdownCanForceApps(const char*){return powerVerb=="shutdown";}
 bool ShutdownCanForceRestart(const char*){return powerVerb=="force_restart";}
 ShutdownRequestInfo ShutdownRequestOrigin(const char*){return {true,ShutdownOrigin::Bridge,15};}
@@ -423,6 +424,7 @@ int main(){
     assert(reply.find("\"force_apps_available\":true")!=std::string::npos);
     assert(reply.find("\"origin\":\"bridge\",\"auto_force_close_s\":15")!=std::string::npos);
     assert(handle("bridge hardware power "+request+" force_apps "+boot) && powerCalls==2 && powerVerb=="force_apps");
+    assert(reply.find("\"inhibited\":true,\"reason\":\"Saving \\\"document\\\"\"")!=std::string::npos);
     assert(reply.find("\"force_apps_available\":false")!=std::string::npos);
     assert(handle("bridge hardware power "+request+" commit "+boot) && powerCalls==3 && reply.find("\"error\":-95")!=std::string::npos);
     assert(handle("bridge hardware power "+request+" retry "+boot) && powerCalls==4 && powerVerb=="retry");

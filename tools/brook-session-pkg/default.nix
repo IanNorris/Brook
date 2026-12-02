@@ -1,7 +1,7 @@
 # The compatibility session bus is a desktop service, not an app descendant.
 { pkgs ? import ../../nix/nixpkgs.nix {} }:
 let testPython = pkgs.python3.withPackages (ps: [ ps.pygobject3 ]);
-in pkgs.runCommand "brook-session-dbus-1" {
+in pkgs.runCommandCC "brook-session-dbus-1" {
   nativeBuildInputs = [ pkgs.pkg-config ];
   buildInputs = [ pkgs.glib ];
   meta = {
