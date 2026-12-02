@@ -14,7 +14,7 @@ Usage:
     --allow-partial   Explicitly allow an incomplete capture, with a warning
 
 The serial log contains lines like:
-    PROF_BEGIN <cpuCount> <startTick>
+    PROF_BEGIN <cpuCount> <startTick> [samplePeriodMs]
     P  <tick_dec> <pid_hex> <cpu> <flags> <rip_hex>;<rip_hex>;...
     CS <tick_dec> <cpu> <old_pid_hex> <new_pid_hex>
     ...
@@ -35,6 +35,7 @@ import json
 import sys
 import os
 import re
+from bisect import bisect_right
 from collections import defaultdict
 
 
@@ -170,6 +171,7 @@ def parse_serial_log(path, allow_partial=False):
     """Parse profiler lines from serial log."""
     cpuCount = 0
     startTick = 0
+    sample_period_ms = 10
     samples = []
     context_switches = []  # (tick, cpu, old_pid, new_pid)
     dropped = 0
@@ -190,6 +192,9 @@ def parse_serial_log(path, allow_partial=False):
                 if len(parts) >= 3:
                     cpuCount = int(parts[1])
                     startTick = int(parts[2])
+                    sample_period_ms = int(parts[3]) if len(parts) >= 4 else 10
+                    if sample_period_ms <= 0:
+                        raise ValueError('invalid profile sample period')
                 in_profile = True
                 continue
 
@@ -227,7 +232,7 @@ def parse_serial_log(path, allow_partial=False):
         if not allow_partial:
             raise ValueError('profile is incomplete: a PROF_END record is missing')
         print('Warning: incomplete profile; results cover only recorded events', file=sys.stderr)
-    return cpuCount, startTick, samples, context_switches, dropped
+    return cpuCount, startTick, samples, context_switches, dropped, sample_period_ms
 
 
 def pid_label(pid):
@@ -270,13 +275,61 @@ def _symmap_from_elf(elf_path):
         return None
 
 
-def write_folded(outpath, samples, syms, sorted_addrs):
+def read_user_maps(lines):
+    """Load file-backed executable mappings from one captured proc maps snapshot."""
+    mappings = []
+    for line in lines:
+        fields = line.split(maxsplit=5)
+        # Brook maps print cacheId in the inode field. A mutable file can
+        # have cacheId zero while still carrying a real executable path.
+        if len(fields) != 6 or 'x' not in fields[1]:
+            continue
+        start, end = (int(value, 16) for value in fields[0].split('-'))
+        path = fields[5].rstrip('\n')
+        if start >= end or not path.startswith('/'):
+            continue
+        mappings.append((start, end, int(fields[2], 16), path))
+    mappings.sort()
+    if any(first[1] > second[0] for first, second in zip(mappings, mappings[1:])):
+        raise ValueError('overlapping executable mappings')
+    return [mapping[0] for mapping in mappings], mappings
+
+
+def load_user_maps(specs):
+    by_pid = {}
+    for spec in specs:
+        pids, path = spec.split('=', 1)
+        ids = [int(pid) for pid in pids.split(',')]
+        if any(not 0 < pid < 0xffff for pid in ids):
+            raise ValueError('thread IDs must be between 1 and 65534')
+        with open(path, encoding='utf-8', errors='surrogateescape') as stream:
+            address_space = read_user_maps(stream)
+        for pid in ids:
+            by_pid[pid] = address_space
+    return by_pid
+
+
+def resolve_user_rip(rip, address_space):
+    if address_space:
+        starts, mappings = address_space
+        index = bisect_right(starts, rip) - 1
+        if index >= 0:
+            start, end, offset, path = mappings[index]
+            if rip < end:
+                return f'{path}+0x{rip - start + offset:x}'
+    return f'0x{rip:x}'
+
+
+def write_folded(outpath, samples, syms, sorted_addrs, maps_by_pid):
     """Write folded stacks format: 'frame\\tcount' per unique frame."""
     from collections import Counter
     counts = Counter()
-    for _tick, _pid, _cpu, ring, stack in samples:
+    for _tick, pid, _cpu, ring, stack in samples:
         if stack:
-            frame = resolve_rip(stack[0], syms, sorted_addrs)
+            if ring == 'user' and maps_by_pid:
+                frame = '[user] ' + resolve_user_rip(stack[0], maps_by_pid.get(pid))
+            else:
+                frame = resolve_rip(stack[0], syms, sorted_addrs)
             counts[frame] += 1
     with open(outpath, 'w') as f:
         for frame, count in counts.most_common():
@@ -286,7 +339,7 @@ def write_folded(outpath, samples, syms, sorted_addrs):
 
 def main():
     if len(sys.argv) < 2:
-        print(f"Usage: {sys.argv[0]} serial.log [output] [--symmap symbols.txt] [--elf kernel.elf] [--ksym ksym_addr_table.cpp] [--disk brook_disk.img] [--folded]")
+        print(f"Usage: {sys.argv[0]} serial.log [output] [--symmap symbols.txt] [--elf kernel.elf] [--ksym ksym_addr_table.cpp] [--disk brook_disk.img] [--maps TID=FILE] [--folded]")
         sys.exit(1)
 
     inpath = None
@@ -295,6 +348,7 @@ def main():
     ksym_path = None
     elf_path = None
     disk_path = None
+    maps_by_pid = {}
     folded = False
     allow_partial = False
 
@@ -311,6 +365,12 @@ def main():
             i += 2
         elif sys.argv[i] == '--disk' and i + 1 < len(sys.argv):
             disk_path = sys.argv[i + 1]
+            i += 2
+        elif sys.argv[i] == '--maps':
+            try:
+                maps_by_pid.update(load_user_maps([sys.argv[i + 1]]))
+            except (IndexError, OSError, ValueError) as error:
+                sys.exit(f'Invalid --maps TID=FILE: {error}')
             i += 2
         elif sys.argv[i] == '--folded':
             folded = True
@@ -393,7 +453,7 @@ def main():
     sorted_addrs = sorted(syms.keys()) if syms else []
 
     try:
-        cpuCount, startTick, samples, context_switches, dropped = parse_serial_log(inpath, allow_partial)
+        cpuCount, startTick, samples, context_switches, dropped, sample_period_ms = parse_serial_log(inpath, allow_partial)
     except ValueError as error:
         print(f'Error: {error}', file=sys.stderr)
         sys.exit(1)
@@ -406,19 +466,22 @@ def main():
           f"{len(context_switches)} context switches, {dropped} dropped")
 
     if folded:
-        write_folded(outpath, samples, syms, sorted_addrs)
+        write_folded(outpath, samples, syms, sorted_addrs, maps_by_pid)
         return
 
     # Build frame table (unique RIP → index)
     frame_map = {}
     frames = []
 
-    def get_frame(rip, ring):
-        key = (rip, ring)
+    def get_frame(rip, ring, pid):
+        key = (rip, ring, pid if ring == 'user' and pid in maps_by_pid else None)
         if key not in frame_map:
-            name = resolve_rip(rip, syms, sorted_addrs)
-            if ring == 'user':
-                name = f"[user] {name}"
+            if ring == 'user' and maps_by_pid:
+                name = '[user] ' + resolve_user_rip(rip, maps_by_pid.get(pid))
+            else:
+                name = resolve_rip(rip, syms, sorted_addrs)
+                if ring == 'user':
+                    name = f"[user] {name}"
             frame_map[key] = len(frames)
             frames.append({"name": name})
         return frame_map[key]
@@ -440,11 +503,11 @@ def main():
 
     profiles = []
 
-    def make_sample_stack(ring, stack):
+    def make_sample_stack(ring, stack, pid):
         """Convert a stack trace to Speedscope frame indices (bottom-to-top)."""
         frame_indices = []
         for rip in reversed(stack):
-            fi = get_frame(rip, ring)
+            fi = get_frame(rip, ring, pid)
             frame_indices.append(fi)
         return frame_indices
 
@@ -456,14 +519,14 @@ def main():
         ss = []
         weights = []
         for tick, pid, ring, stack in cpu_samples:
-            ss.append(make_sample_stack(ring, stack))
-            weights.append(10)  # 10ms per sample at 100Hz
+            ss.append(make_sample_stack(ring, stack, pid))
+            weights.append(sample_period_ms)
         profiles.append({
             "type": "sampled",
             "name": f"CPU {cpu}",
             "unit": "milliseconds",
             "startValue": cpu_samples[0][0],
-            "endValue": cpu_samples[-1][0] + 10,
+            "endValue": cpu_samples[-1][0] + sample_period_ms,
             "samples": ss,
             "weights": weights,
         })
@@ -476,14 +539,14 @@ def main():
         ss = []
         weights = []
         for tick, cpu, ring, stack in pid_samples:
-            ss.append(make_sample_stack(ring, stack))
-            weights.append(10)
+            ss.append(make_sample_stack(ring, stack, pid))
+            weights.append(sample_period_ms)
         profiles.append({
             "type": "sampled",
             "name": pid_label(pid),
             "unit": "milliseconds",
             "startValue": pid_samples[0][0],
-            "endValue": pid_samples[-1][0] + 10,
+            "endValue": pid_samples[-1][0] + sample_period_ms,
             "samples": ss,
             "weights": weights,
         })

@@ -28,3 +28,20 @@ A request that did not observe the thread during its 250-ms window returns
 errno 110. Errno 16 means the diagnostic is serving another request. Samples
 are taken at a LAPIC timer interrupt, so time with local interrupts masked
 cannot be sampled until interrupts resume.
+
+CPU sampling uses every local timer tick (1 ms at the standard 1 kHz LAPIC rate).
+The optional fourth field in `PROF_BEGIN` is the sample period in milliseconds.
+Converters continue to use 10 ms for older captures that omit it.
+
+Use `prof frame PID 2500 /tmp` to start a short, group-targeted frame and wait
+trace in a Release kernel. Up to 65,536 events per CPU are reserved only
+during this mode. The trace uses the admitted native TSC or stable KVM clock.
+Intel submission-detail and
+scheduler ready markers still depend on their existing diagnostic hooks.
+
+For user module attribution, preserve `/proc/PID/maps` during the capture and
+pass `--maps TID=FILE` to the Speedscope converter. A comma-separated list of
+thread IDs can share one snapshot. Labelled offsets are file offsets, and
+only executable file-backed mappings are attributed. Use a snapshot from
+the captured boot and process lifetime, especially when PIDs or mappings
+change.

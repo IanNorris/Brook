@@ -1,6 +1,7 @@
 import unittest
 
 from analyze_gpu_wait_profile import analyze, parse
+from profiler_to_speedscope import read_user_maps
 
 
 def line(tick, kind, tid, peer, *data):
@@ -55,6 +56,17 @@ class GpuWaitAnalysis(unittest.TestCase):
         self.assertEqual(report["pre_window_events"], 1)
         self.assertEqual(report["unpaired_wait_boundaries"], 2)
         self.assertEqual(report["wake_request_to_ready"]["futex"]["count"], 0)
+
+    def test_user_trace_sample_resolves_file_offset(self):
+        profile = [
+            "FRAME_CLOCK 100 1000000 23",
+            "T 200 0 4 17 0 1 2123",
+            "T 210 0 4 17 0 0 2123",
+            "PROF_END 2 0",
+        ]
+        maps = {23: read_user_maps(['2000-3000 r-xp 00004000 01:02 42 /lib/wine.so'])}
+        report, _ = analyze(parse(profile), user_maps=maps)
+        self.assertEqual(report["user_sample_locations"], {"/lib/wine.so+0x4123": 1})
 
     def test_malformed_count_rejected(self):
         with self.assertRaisesRegex(ValueError, "count mismatch"):

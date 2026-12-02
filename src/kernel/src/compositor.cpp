@@ -2780,7 +2780,7 @@ static void CaptureDesktopOverlay(const ShellFrame& frame,uint64_t now,int32_t m
 static void CompositorInputWM();
 static bool CompositorWmGestureActive();
 
-#if defined(BROOK_GPU_SUBMISSION_TIMING) && !defined(BROOK_HOST_TEST)
+#if !defined(BROOK_HOST_TEST)
 static uint64_t desktopTraceCycle;
 static void TraceDesktopCycle(FrameGpuStage stage,uint64_t tick)
 {
@@ -3112,7 +3112,7 @@ static void CompositorLoopWM(bool& clientFrame, uint64_t& captureScene)
     uint32_t wcount = WmGetZOrder(sorted, WM_MAX_WINDOWS);
 
     WmObserveDesktopTick(now);
-#if defined(BROOK_GPU_SUBMISSION_TIMING) && !defined(BROOK_HOST_TEST)
+#if !defined(BROOK_HOST_TEST)
     TraceDesktopCycle(FrameDesktopCadence,now);
 #endif
     {   // Zero-copy step 2: choose the direct window. Leaving (or moving) a hole redraws its old
@@ -6135,7 +6135,7 @@ static void CompositorThreadFn(void* /*arg*/)
     for (;;)
     {
         const uint64_t frameGeneration=g_compositorWakeSequence.Snapshot();
-#if defined(BROOK_GPU_SUBMISSION_TIMING) && !defined(BROOK_HOST_TEST)
+#if !defined(BROOK_HOST_TEST)
         ++desktopTraceCycle;
         TraceDesktopCycle(FrameDesktopBegin,ApicTickCount());
 #endif
@@ -6191,7 +6191,7 @@ static void CompositorThreadFn(void* /*arg*/)
         // Block until either a process signals dirty (CompositorWake) or
         // the fallback interval elapses (ensures cursor updates even with
         // no dirty frames).
-#if defined(BROOK_GPU_SUBMISSION_TIMING) && !defined(BROOK_HOST_TEST)
+#if !defined(BROOK_HOST_TEST)
         TraceDesktopCycle(FrameDesktopEnd,ApicTickCount());
 #endif
         // A flip presenter paces the loop to its vblanks (its hint replaces the free-running

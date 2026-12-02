@@ -30,6 +30,8 @@
 #include "rtc.h"
 #include "memory/heap.h"
 #include "native_tsc_observe.h"
+#include "tsc_clock.h"
+#include "kvmclock.h"
 
 extern "C" uint8_t __text_start[], __text_end[];
 
@@ -84,45 +86,63 @@ struct ProfileSample {
     uint8_t  depth;                    // number of valid frames
     // Used only for ContextSwitch events:
     uint16_t newPid;
-#ifdef BROOK_GPU_SUBMISSION_TIMING
     uint64_t timestamp;
-#endif
 };
 
 // ---------------------------------------------------------------------------
 // Per-CPU lock-free ring buffer (single-producer ISR, single-consumer thread)
 // ---------------------------------------------------------------------------
-// Each sample is ~80 bytes with 8 stack frames.
-// 4096 samples per CPU (~2.5 MB total), drained once at end of profiling.
-// Why not continuous drain: DrainToSerial holds the serial lock while
-// busy-waiting on the UART TX FIFO (115200 baud = ~87 µs/byte).  With CS
-// events filling up at hundreds/second the drain takes ~8 s per cycle,
-// starving serial_writer and all direct SerialPrintf callers for ~98% of the
-// profiling window.  Accept ring-buffer overflow instead; the last
-// SAMPLES_PER_CPU events per CPU are always preserved.
+// Writers drop an event if the consumer has not freed enough space. The
+// ordinary file capture drains every 250 ms; the short frame trace keeps its
+// separate deferred-drain behavior so profile I/O is outside the trace.
+static constexpr uint32_t kSamplePeriodMs = 1;
+static constexpr uint32_t kProfileDrainMs = 250;
+static constexpr uint32_t kProfileSyncMs = 5000;
 
-#ifdef BROOK_GPU_SUBMISSION_TIMING
-static constexpr uint32_t SAMPLES_PER_CPU = 32768;
-#else
-static constexpr uint32_t SAMPLES_PER_CPU = 4096;
-#endif
+static constexpr uint32_t kSamplesPerCpu = 4096;
+static constexpr uint32_t kFrameEventsPerCpu = 65536;
 
 struct PerCpuBuffer {
-    ProfileSample samples[SAMPLES_PER_CPU];
-    volatile uint32_t writeIdx;   // ISR increments (mod SAMPLES_PER_CPU)
-    uint32_t          readIdx;    // consumer thread advances
+    ProfileSample* samples;
+    uint32_t          capacity;
+    uint32_t          writeIdx;   // producer publishes with release ordering
+    uint32_t          readIdx;    // consumer publishes with release ordering
     uint32_t          dropped;    // samples dropped when buffer full
 };
 
-// Cover the 12-thread RTX desktop. The ring is large on trace builds, so
-// cap it explicitly and report the actual captured CPU count in PROF_BEGIN.
+// Cover the 12-thread RTX desktop. Cap the trace allocation and report the
+// actual captured CPU count in PROF_BEGIN.
 static constexpr uint32_t MAX_PROFILER_CPUS = 16;
 static uint32_t ProfileCpuCount()
 {
     const auto count = SmpGetCpuCount();
     return count < MAX_PROFILER_CPUS ? count : MAX_PROFILER_CPUS;
 }
+static ProfileSample g_sampleEvents[MAX_PROFILER_CPUS][kSamplesPerCpu];
 static PerCpuBuffer g_cpuBuf[MAX_PROFILER_CPUS];
+static PerCpuBuffer g_frameBuf[MAX_PROFILER_CPUS];
+
+static void ReleaseFrameBuffers()
+{
+    for (auto& buf : g_frameBuf) {
+        if (buf.samples) kfree(buf.samples);
+        buf = {};
+    }
+}
+
+static bool PrepareFrameBuffers()
+{
+    for (uint32_t cpu = 0; cpu < ProfileCpuCount(); ++cpu) {
+        auto& buf = g_frameBuf[cpu];
+        buf.samples = static_cast<ProfileSample*>(kmalloc(kFrameEventsPerCpu * sizeof(ProfileSample)));
+        if (!buf.samples) {
+            ReleaseFrameBuffers();
+            return false;
+        }
+        buf.capacity = kFrameEventsPerCpu;
+    }
+    return true;
+}
 
 // ---------------------------------------------------------------------------
 // Global profiler state
@@ -136,6 +156,36 @@ static volatile bool     g_profilerFlushing  = false; // true while drain/close 
 static volatile int      g_profilerLastError = 0;
 static Process*          g_profilerThread    = nullptr;
 static bool              g_profilerStartClaim = false;
+// Odd tickets admit writes. A stop claims the exact active capture by
+// advancing its ticket to even before handing work back to the drain thread.
+static uint64_t g_profileTicket;
+struct alignas(64) ProfileWriters { uint32_t count; };
+static ProfileWriters g_profileWriters[MAX_PROFILER_CPUS];
+
+static uint64_t ActiveProfileTicket()
+{
+    const auto ticket = __atomic_load_n(&g_profileTicket, __ATOMIC_SEQ_CST);
+    return (ticket & 1) && __atomic_load_n(&g_profilerEnabled, __ATOMIC_ACQUIRE) ? ticket : 0;
+}
+
+static bool DisableProfile(uint64_t ticket)
+{
+    if (!ticket || !__atomic_compare_exchange_n(&g_profileTicket, &ticket, ticket + 1,
+                                                 false, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED))
+        return false;
+    // The worker owes a final drain before a new start may reuse the rings.
+    __atomic_store_n(&g_profilerFlushReq, true, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_profilerEnabled, false, __ATOMIC_RELEASE);
+    return true;
+}
+
+static void QuiesceProfileWriters()
+{
+    for (const auto& cpu : g_profileWriters) {
+        while (__atomic_load_n(&cpu.count, __ATOMIC_SEQ_CST))
+            __asm__ volatile("pause" ::: "memory");
+    }
+}
 
 // Serialize capture admission across the debug command and the user profiler
 // syscall. The worker owns output until its final flush state is cleared.
@@ -146,13 +196,23 @@ struct ProfileStartClaim {
     }
 };
 
-#ifdef BROOK_GPU_SUBMISSION_TIMING
 static uint16_t g_traceTgid;
 static uint64_t g_traceIncarnation;
-static uint64_t g_traceStartTsc;
-static uint32_t g_traceWriters;
-static uint64_t TraceTime()
+
+static uint16_t TraceTgid()
 {
+    return __atomic_load_n(&g_traceTgid, __ATOMIC_RELAXED);
+}
+static uint64_t g_traceStart;
+static uint32_t g_traceClockKhz;
+static bool g_tracePvclock;
+static uint64_t TraceTime(uint64_t observedTsc = 0)
+{
+    if (g_tracePvclock) {
+        uint64_t value = 0;
+        return KvmClockReadStableNs(&value) ? value : 0;
+    }
+    if (observedTsc) return observedTsc;
     uint32_t lo, hi;
     __asm__ volatile("lfence; rdtsc" : "=a"(lo), "=d"(hi) :: "memory");
     return (uint64_t{hi} << 32) | lo;
@@ -167,10 +227,10 @@ static bool TraceName(const char* name, const char* expected)
 
 static bool TraceWatchesClient(const Process* process)
 {
-    if (!process || process->tgid != g_traceTgid) return false;
+    if (!process || process->tgid != TraceTgid()) return false;
     const uint64_t incarnation = process->pid == process->tgid
         ? process->incarnation : process->leaderIncarnation;
-    return incarnation == g_traceIncarnation;
+    return incarnation == __atomic_load_n(&g_traceIncarnation, __ATOMIC_RELAXED);
 }
 
 static bool TraceWatches(const Process* process)
@@ -183,25 +243,33 @@ static bool TraceWatches(const Process* process)
         TraceName(process->name, "VKSUP.ELF"));
 }
 
-// Pin the CPU by disabling interrupts. The writer count fences the final drain
-// against a remote CPU that entered just before sampling stopped.
-struct TraceWriter {
+// Pin the CPU while reserving its writer count and publishing an event.
+// A writer delayed before pinning must recheck its ticket before touching
+// the ring. The final drain waits for the writers admitted by the old ticket.
+struct CaptureWriter {
     uint64_t flags = 0;
+    uint64_t ticket = 0;
+    uint32_t cpu = MAX_PROFILER_CPUS;
     bool pinned = false;
     bool enabled = false;
-    TraceWriter()
+    bool trace = false;
+    explicit CaptureWriter(bool traceOnly = true)
     {
-        if (!__atomic_load_n(&g_profilerEnabled, __ATOMIC_ACQUIRE) || !g_traceTgid)
-            return;
+        ticket = ActiveProfileTicket();
+        if (!ticket || (traceOnly && !TraceTgid())) return;
         __asm__ volatile("pushfq; pop %0; cli" : "=r"(flags) :: "memory");
         pinned = true;
-        __atomic_add_fetch(&g_traceWriters, 1, __ATOMIC_ACQ_REL);
-        enabled = __atomic_load_n(&g_profilerEnabled, __ATOMIC_ACQUIRE) && g_traceTgid;
+        cpu = SmpCurrentCpuIndex();
+        if (cpu >= MAX_PROFILER_CPUS) return;
+        __atomic_add_fetch(&g_profileWriters[cpu].count, 1, __ATOMIC_SEQ_CST);
+        trace = TraceTgid() != 0;
+        enabled = ActiveProfileTicket() == ticket && (!traceOnly || trace);
     }
-    ~TraceWriter()
+    ~CaptureWriter()
     {
         if (!pinned) return;
-        __atomic_sub_fetch(&g_traceWriters, 1, __ATOMIC_RELEASE);
+        if (cpu < MAX_PROFILER_CPUS)
+            __atomic_sub_fetch(&g_profileWriters[cpu].count, 1, __ATOMIC_SEQ_CST);
         if (flags & 0x200) __asm__ volatile("sti" ::: "memory");
     }
 };
@@ -211,10 +279,15 @@ static void TracePoint(unsigned kind, uint16_t pid, uint16_t peer,
 {
     const uint32_t cpu = SmpCurrentCpuIndex();
     if (cpu >= MAX_PROFILER_CPUS) return;
-    auto& buf = g_cpuBuf[cpu];
+    auto& buf = g_frameBuf[cpu];
     const uint32_t wi = buf.writeIdx;
-    const uint32_t next = (wi + 1) % SAMPLES_PER_CPU;
-    if (next == buf.readIdx) {
+    const uint32_t next = (wi + 1) & (buf.capacity - 1);
+    if (next == __atomic_load_n(&buf.readIdx, __ATOMIC_ACQUIRE)) {
+        ++buf.dropped;
+        return;
+    }
+    const uint64_t recorded = TraceTime(timestamp);
+    if (!recorded) {
         ++buf.dropped;
         return;
     }
@@ -224,7 +297,7 @@ static void TracePoint(unsigned kind, uint16_t pid, uint16_t peer,
     row.flags = static_cast<uint8_t>(kind);
     row.pid = pid;
     row.newPid = peer;
-    row.timestamp = timestamp ? timestamp : TraceTime();
+    row.timestamp = recorded;
     row.rip[0] = id;
     row.rip[1] = value;
     __atomic_store_n(&buf.writeIdx, next, __ATOMIC_RELEASE);
@@ -232,7 +305,7 @@ static void TracePoint(unsigned kind, uint16_t pid, uint16_t peer,
 
 void ProfilerTraceReady(const Process* process)
 {
-    TraceWriter writer;
+    CaptureWriter writer;
     if (writer.enabled && TraceWatches(process)) {
         const auto* waker = ProcessCurrent();
         TracePoint(1, process->pid, waker ? waker->pid : 0, process->incarnation, 0, 0);
@@ -242,7 +315,7 @@ void ProfilerTraceReady(const Process* process)
 void ProfilerTraceMutex(const Process* waiter, const Process* holder,
                         const void* mutex, bool granted)
 {
-    TraceWriter writer;
+    CaptureWriter writer;
     if (writer.enabled && TraceWatches(waiter))
         TracePoint(granted ? 3 : 2, waiter->pid, holder ? holder->pid : 0,
                    reinterpret_cast<uint64_t>(mutex), waiter->incarnation, 0);
@@ -250,7 +323,7 @@ void ProfilerTraceMutex(const Process* waiter, const Process* holder,
 
 bool ProfilerFrameTraceActive()
 {
-    return __atomic_load_n(&g_profilerEnabled, __ATOMIC_ACQUIRE) && g_traceTgid;
+    return __atomic_load_n(&g_profilerEnabled, __ATOMIC_ACQUIRE) && TraceTgid();
 }
 
 bool ProfilerFrameTraceWatchesClient()
@@ -261,7 +334,7 @@ bool ProfilerFrameTraceWatchesClient()
 void ProfilerTraceClientWait(const Process* task, FrameWaitStage stage,
                              uint64_t id, uint64_t value)
 {
-    TraceWriter writer;
+    CaptureWriter writer;
     if (writer.enabled && TraceWatchesClient(task)) {
         const auto* current = ProcessCurrent();
         TracePoint(stage, task->pid, current ? current->pid : 0, id, value, 0);
@@ -275,7 +348,7 @@ void ProfilerTraceCurrentWait(FrameWaitStage stage, uint64_t id, uint64_t value)
 
 void ProfilerTraceFencePublished(uint64_t id, uint32_t state)
 {
-    TraceWriter writer;
+    CaptureWriter writer;
     if (writer.enabled) {
         const auto* current = ProcessCurrent();
         TracePoint(FrameFencePublished, current ? current->pid : 0, 0, id, state, 0);
@@ -285,13 +358,12 @@ void ProfilerTraceFencePublished(uint64_t id, uint32_t state)
 void ProfilerTraceGpu(uint16_t origin, unsigned stage, uint64_t id,
                       uint64_t value, uint64_t timestamp)
 {
-    TraceWriter writer;
+    CaptureWriter writer;
     if (writer.enabled && origin) {
         const auto* current = ProcessCurrent();
         TracePoint(16 + stage, origin, current ? current->pid : 0, id, value, timestamp);
     }
 }
-#endif
 
 // ---------------------------------------------------------------------------
 // ISR hot path — called from LAPIC timer handler on every CPU
@@ -381,22 +453,16 @@ int ProfilerPollThreadSample(uint16_t tid, uint64_t incarnation, ProfilerThreadS
     return -11;
 }
 
-// Sample every Nth tick to reduce data volume.  10 = one sample per 10ms
-// per CPU.  8 CPUs × 100 Hz × 8s = 6400 samples ≈ 100 KB on disk.
-static constexpr uint32_t SAMPLE_DIVIDER = 10;
-
 void ProfilerSample(uint64_t interruptedRip, uint64_t interruptedCs, uint64_t interruptedRbp)
 {
     SampleWatchedThread(interruptedRip, interruptedCs, interruptedRbp);
-    if (!g_profilerEnabled) return;
+    CaptureWriter writer(false);
+    if (!writer.enabled) return;
 
     // Auto-stop after duration
     uint64_t now = ApicTickCount();
     if (g_profilerEndTick != 0 && now >= g_profilerEndTick) {
-        // Publish the handoff before disabling sampling: status/start must
-        // not observe idle while the worker still owes a final drain.
-        __atomic_store_n(&g_profilerFlushReq,true,__ATOMIC_RELEASE);
-        __atomic_store_n(&g_profilerEnabled,false,__ATOMIC_RELEASE);
+        if (!DisableProfile(writer.ticket)) return;
         // Wake the profiler thread promptly via pendingWakeup — we can't call
         // SchedulerUnblock from ISR context (it acquires g_readyLock), but
         // CheckBlockedWakeups checks pendingWakeup on the next timer tick.
@@ -405,23 +471,17 @@ void ProfilerSample(uint64_t interruptedRip, uint64_t interruptedCs, uint64_t in
         return;
     }
 
-    // Only sample every Nth tick to keep data small enough for disk write
-    if ((now % SAMPLE_DIVIDER) != 0) return;
-
     uint32_t cpu = SmpCurrentCpuIndex();
     if (cpu >= MAX_PROFILER_CPUS) return;
 
     Process* proc = ProcessCurrent();
-#ifdef BROOK_GPU_SUBMISSION_TIMING
-    TraceWriter writer;
-    if (g_traceTgid && (!writer.enabled || !TraceWatches(proc))) return;
-#endif
-    PerCpuBuffer& buf = g_cpuBuf[cpu];
+    if (writer.trace && !TraceWatches(proc)) return;
+    PerCpuBuffer& buf = writer.trace ? g_frameBuf[cpu] : g_cpuBuf[cpu];
 
     // Check if buffer is full (leave 1 slot gap for SPSC safety)
     uint32_t wi = buf.writeIdx;
-    uint32_t nextWi = (wi + 1) % SAMPLES_PER_CPU;
-    if (nextWi == buf.readIdx) {
+    uint32_t nextWi = (wi + 1) & (buf.capacity - 1);
+    if (nextWi == __atomic_load_n(&buf.readIdx, __ATOMIC_ACQUIRE)) {
         buf.dropped++;
         return;
     }
@@ -435,9 +495,11 @@ void ProfilerSample(uint64_t interruptedRip, uint64_t interruptedCs, uint64_t in
     s.pid   = pid;
     s.cpu   = static_cast<uint8_t>(cpu);
     s.flags = userMode ? 1 : 0;
-#ifdef BROOK_GPU_SUBMISSION_TIMING
-    s.timestamp = writer.enabled ? TraceTime() : 0;
-#endif
+    s.timestamp = writer.trace ? TraceTime() : 0;
+    if (writer.trace && !s.timestamp) {
+        ++buf.dropped;
+        return;
+    }
 
     // Frame 0 = leaf (interrupted RIP)
     s.rip[0] = interruptedRip;
@@ -468,20 +530,18 @@ static const char kHexDigits[] = "0123456789abcdef";
 void ProfilerContextSwitch(const Process* outgoing, const Process* incoming)
 {
     if (!g_profilerEnabled || outgoing->pid == incoming->pid) return;
-#ifdef BROOK_GPU_SUBMISSION_TIMING
-    TraceWriter writer;
-    if (g_traceTgid && (!writer.enabled ||
-        (!TraceWatches(outgoing) && !TraceWatches(incoming)))) return;
-#endif
+    CaptureWriter writer(false);
+    if (!writer.enabled || (writer.trace &&
+        !TraceWatches(outgoing) && !TraceWatches(incoming))) return;
 
     uint32_t cpu = SmpCurrentCpuIndex();
     if (cpu >= MAX_PROFILER_CPUS) return;
 
-    PerCpuBuffer& buf = g_cpuBuf[cpu];
+    PerCpuBuffer& buf = writer.trace ? g_frameBuf[cpu] : g_cpuBuf[cpu];
 
     uint32_t wi = buf.writeIdx;
-    uint32_t nextWi = (wi + 1) % SAMPLES_PER_CPU;
-    if (nextWi == buf.readIdx) {
+    uint32_t nextWi = (wi + 1) & (buf.capacity - 1);
+    if (nextWi == __atomic_load_n(&buf.readIdx, __ATOMIC_ACQUIRE)) {
         buf.dropped++;
         return;
     }
@@ -494,10 +554,12 @@ void ProfilerContextSwitch(const Process* outgoing, const Process* incoming)
     s.cpu    = static_cast<uint8_t>(cpu);
     s.pid    = outgoing->pid;
     s.newPid = incoming->pid;
-#ifdef BROOK_GPU_SUBMISSION_TIMING
-    s.timestamp = writer.enabled ? TraceTime() : 0;
+    s.timestamp = writer.trace ? TraceTime() : 0;
+    if (writer.trace && !s.timestamp) {
+        ++buf.dropped;
+        return;
+    }
     s.flags = static_cast<uint8_t>(outgoing->state);
-#endif
 
     // Capture the outgoing process's kernel stack at the CS point. This is
     // the most useful piece of data when investigating why a PID is stuck:
@@ -567,7 +629,6 @@ static uint32_t FormatEvent(const ProfileSample& s, char* buf)
 {
     uint32_t p = 0;
 
-#ifdef BROOK_GPU_SUBMISSION_TIMING
     if (s.timestamp) {
         // T <tsc_hex> <cpu> <kind> <pid_hex> <peer_hex> <flags> <data_hex...>
         buf[p++] = 'T'; buf[p++] = ' ';
@@ -591,7 +652,6 @@ static uint32_t FormatEvent(const ProfileSample& s, char* buf)
         buf[p++] = '\n';
         return p;
     }
-#endif
     if (s.type == ProfileEventType::ContextSwitch) {
         // CS <tick> <cpu> <old_pid_hex> <new_pid_hex> [<rip0>;<rip1>;...]
         // Stack frames are the OUTGOING process's kernel callstack at the
@@ -656,14 +716,6 @@ static uint32_t AppendStr(char* buf, uint32_t pos, const char* str)
 // ---------------------------------------------------------------------------
 
 static constexpr uint32_t kProfBufSize = 16384;
-
-// Flush + fsync the profile file every ~5 drain cycles (~5 s).  This persists
-// the FatFS directory-entry size so an abrupt VM poweroff before ProfilerStop
-// still yields a valid, parseable file.  Without it the sample sectors are on
-// disk but the dirent reads 0 bytes (FatFS only updates the dirent size on
-// f_sync/f_close).  Coarser than the old per-drain flush (commit a4fbce6) so
-// steady-state recordings keep most of that commit's I/O reduction.
-static constexpr uint32_t kProfSyncDrains = 5;
 
 // Output directory for captures. "/boot" by default; `prof start MS DIR`
 // selects another (e.g. the writable store on the Dell, whose /boot is a full
@@ -828,20 +880,20 @@ static bool ProfileWriterOpen(ProfileWriter& pw)
     p = AppendDec(hdr, p, cpuCount);
     hdr[p++] = ' ';
     p = AppendDec(hdr, p, static_cast<uint32_t>(g_profilerStartTick));
+    hdr[p++] = ' ';
+    p = AppendDec(hdr, p, kSamplePeriodMs);
     hdr[p++] = '\n';
     ProfileWriterAppend(pw, hdr, p);
-#ifdef BROOK_GPU_SUBMISSION_TIMING
-    if (g_traceTgid) {
+    if (TraceTgid()) {
         p = AppendStr(hdr, 0, "FRAME_CLOCK ");
-        p = AppendHex16(hdr, p, g_traceStartTsc);
+        p = AppendHex16(hdr, p, g_traceStart);
         hdr[p++] = ' ';
-        p = AppendDec(hdr, p, NativeTscObserveRead().khz);
+        p = AppendDec(hdr, p, g_traceClockKhz);
         hdr[p++] = ' ';
-        p = AppendDec(hdr, p, g_traceTgid);
+        p = AppendDec(hdr, p, TraceTgid());
         hdr[p++] = '\n';
         ProfileWriterAppend(pw, hdr, p);
     }
-#endif
     return true;
 }
 
@@ -852,17 +904,19 @@ static void ProfileWriterDrain(ProfileWriter& pw)
     uint32_t cpuCount = ProfileCpuCount();
     char lineBuf[300];
     for (uint32_t c = 0; c < cpuCount; c++) {
-        PerCpuBuffer& buf = g_cpuBuf[c];
+        PerCpuBuffer& buf = TraceTgid() ? g_frameBuf[c] : g_cpuBuf[c];
         uint32_t ri = buf.readIdx;
         uint32_t wi = __atomic_load_n(&buf.writeIdx, __ATOMIC_ACQUIRE);
         while (ri != wi) {
             uint32_t len = FormatEvent(buf.samples[ri], lineBuf);
+            ri = (ri + 1) & (buf.capacity - 1);
+            // The row is now on the worker stack. Release the slot before
+            // formatting output can block on a write to the backing file.
+            __atomic_store_n(&buf.readIdx, ri, __ATOMIC_RELEASE);
             ProfileWriterAppend(pw, lineBuf, len);
-            if(pw.error)return;
-            ri = (ri + 1) % SAMPLES_PER_CPU;
+            if (pw.error) return;
             pw.written++;
         }
-        buf.readIdx = ri;
     }
     // Don't force-flush here — let the write buffer fill naturally.
     // ProfileWriterAppend flushes at 16KB boundaries; forcing a flush
@@ -892,7 +946,8 @@ static void ProfileWriterClose(ProfileWriter& pw)
 
     uint32_t dropped = 0;
     uint32_t cpuCount = ProfileCpuCount();
-    for (uint32_t c = 0; c < cpuCount; c++) dropped += g_cpuBuf[c].dropped;
+    auto* buffers = TraceTgid() ? g_frameBuf : g_cpuBuf;
+    for (uint32_t c = 0; c < cpuCount; c++) dropped += buffers[c].dropped;
 
     char ftr[80]; uint32_t p = 0;
     p = AppendStr(ftr, p, "PROF_END ");
@@ -933,79 +988,70 @@ static void ProfilerThreadFn(void* /*arg*/)
             }
         }
 
-#ifdef BROOK_GPU_SUBMISSION_TIMING
-        if (g_traceTgid) {
+        if (TraceTgid()) {
             while (__atomic_load_n(&g_profilerEnabled, __ATOMIC_ACQUIRE)) {
                 Process* self = ProcessCurrent();
                 self->wakeupTick = ApicTickCount() + 1000;
                 SchedulerBlock(self);
             }
             __atomic_store_n(&g_profilerFlushing, true, __ATOMIC_RELEASE);
-            while (__atomic_load_n(&g_traceWriters, __ATOMIC_ACQUIRE))
-                __asm__ volatile("pause" ::: "memory");
+            QuiesceProfileWriters();
             ProfileWriter pw;
             if (ProfileWriterOpen(pw)) {
                 ProfileWriterDrain(pw);
                 ProfileWriterClose(pw);
             }
             __atomic_store_n(&g_profilerLastError, pw.error, __ATOMIC_RELEASE);
-            for (auto& buf : g_cpuBuf) {
-                buf.readIdx = buf.writeIdx = buf.dropped = 0;
-            }
-            g_traceTgid = 0;
-            g_traceIncarnation = 0;
+            ReleaseFrameBuffers();
+            __atomic_store_n(&g_traceTgid, 0, __ATOMIC_RELAXED);
+            __atomic_store_n(&g_traceIncarnation, 0, __ATOMIC_RELAXED);
             __atomic_store_n(&g_profilerFlushReq, false, __ATOMIC_RELEASE);
             __atomic_store_n(&g_profilerFlushing, false, __ATOMIC_RELEASE);
             continue;
         }
-#endif
         if (g_profilerEnabled || g_profilerFlushReq) {
             // Open even if a short capture stopped before this worker ran.
-            // Open the profile file immediately so we can drain into it each
-            // second.  This prevents the 4096-slot per-CPU ring buffers from
-            // overflowing during long recordings.
+            // Periodic drains keep space free while recording.
             ProfileWriter pw;
             bool fileOk = ProfileWriterOpen(pw);
             if(!fileOk) {
                 __atomic_store_n(&g_profilerLastError,pw.error,__ATOMIC_RELEASE);
-                __atomic_store_n(&g_profilerFlushReq,true,__ATOMIC_RELEASE);
-                __atomic_store_n(&g_profilerEnabled,false,__ATOMIC_RELEASE);
+                DisableProfile(ActiveProfileTicket());
             }
 
             uint32_t cpuCount = ProfileCpuCount();
-            uint32_t drainsSinceSync = 0;
+            uint64_t nextSync = g_profilerStartTick + kProfileSyncMs;
+            uint64_t nextProgress = g_profilerStartTick + 10000;
             while (g_profilerEnabled) {
                 Process* self = ProcessCurrent();
                 if (self) {
-                    self->wakeupTick = ApicTickCount() + 1000; // 1 s
+                    self->wakeupTick = ApicTickCount() + kProfileDrainMs;
                     SchedulerBlock(self);
                 }
-                // Use real wall time for progress messages, not wake count
-                uint32_t elapsed = static_cast<uint32_t>(
-                    (ApicTickCount() - g_profilerStartTick) / 1000);
-                if (elapsed % 10 == 0 && elapsed > 0)
+                const uint64_t now = ApicTickCount();
+                if (now >= nextProgress) {
+                    const auto elapsed = static_cast<uint32_t>((now - g_profilerStartTick) / 1000);
                     SerialPrintf("PROFILER: recording (%u s)\n", elapsed);
+                    nextProgress = g_profilerStartTick + (elapsed / 10 + 1) * 10000ULL;
+                }
 
-                // Drain ring buffers into the file every second so they
-                // don't overflow during long recordings.
                 if (fileOk) {
                     ProfileWriterDrain(pw);
-                    // Persist the dirent periodically so an abrupt poweroff
-                    // before ProfilerStop still leaves a valid file.
-                    if (++drainsSinceSync >= kProfSyncDrains) {
+                    // Keep the FAT dirent durable on the same five-second
+                    // schedule even though ring drains are more frequent.
+                    if (now >= nextSync) {
                         ProfileWriterSync(pw);
-                        drainsSinceSync = 0;
+                        nextSync = now + kProfileSyncMs;
                     }
                     if(pw.error) {
-                        __atomic_store_n(&g_profilerFlushReq,true,__ATOMIC_RELEASE);
-                        __atomic_store_n(&g_profilerEnabled,false,__ATOMIC_RELEASE);
+                        DisableProfile(ActiveProfileTicket());
                     }
                 }
             }
 
-            // Final drain to catch any events that arrived after the last
-            // 1 s tick.
+            // Fence any writers that entered before the stop was claimed.
             __atomic_store_n(&g_profilerFlushing, true, __ATOMIC_RELEASE);
+            QuiesceProfileWriters();
             if (fileOk)
                 ProfileWriterDrain(pw);
 
@@ -1044,11 +1090,8 @@ static void ProfilerThreadFn(void* /*arg*/)
 
 void ProfilerInit()
 {
-    // Zero all buffers
-    for (uint32_t c = 0; c < MAX_PROFILER_CPUS; c++) {
-        g_cpuBuf[c].writeIdx = 0;
-        g_cpuBuf[c].readIdx  = 0;
-        g_cpuBuf[c].dropped  = 0;
+    for (uint32_t c = 0; c < MAX_PROFILER_CPUS; ++c) {
+        g_cpuBuf[c] = {g_sampleEvents[c], kSamplesPerCpu, 0, 0, 0};
     }
 
     g_profilerThread = KernelThreadCreate("profiler", ProfilerThreadFn, nullptr, 3 /* low prio */);
@@ -1065,7 +1108,8 @@ static void StartProfile(uint32_t durationMs)
     g_profilerEndTick   = durationMs > 0 ? (g_profilerStartTick + durationMs) : 0;
     g_profilerFlushReq  = false;
 
-    // Enable sampling (ISRs will start recording on next tick)
+    // Publish the next capture ticket before enabling its writers.
+    __atomic_add_fetch(&g_profileTicket, 1, __ATOMIC_SEQ_CST);
     __atomic_store_n(&g_profilerEnabled, true, __ATOMIC_RELEASE);
 
     // Wake the profiler thread (it sleeps indefinitely on the disabled flag)
@@ -1086,20 +1130,29 @@ int ProfilerStart(uint32_t durationMs, const char* outputDir)
     return 0;
 }
 
-#ifdef BROOK_GPU_SUBMISSION_TIMING
 int ProfilerStartFrameTrace(uint32_t durationMs, uint16_t group, uint64_t incarnation,
                             const char* outputDir)
 {
     if (!group || !incarnation || !durationMs || durationMs > 4000) return -22;
-    const auto& tsc = NativeTscObserveRead();
-    if (!tsc.capable || !tsc.consistent || !tsc.khz) return -95;
     ProfileStartClaim claim;
     if (!g_profilerThread) return -19;
     if (!claim.acquired || ProfilerIsRunning()) return -16;
     if (!ProfileSetOutputDir(outputDir)) return -22;
-    g_traceStartTsc = TraceTime();
-    g_traceTgid = group;
-    g_traceIncarnation = incarnation;
+
+    const auto& observed = NativeTscObserveRead();
+    g_traceClockKhz = TscClockAvailable() ? TscClockReadStatus().khz :
+                      (observed.capable && observed.consistent ? observed.khz : 0);
+    g_tracePvclock = !g_traceClockKhz && KvmClockStableAvailable();
+    if (g_tracePvclock) g_traceClockKhz = 1000000; // nanosecond timestamps
+    if (!g_traceClockKhz) return -95;
+    if (!PrepareFrameBuffers()) return -12;
+    g_traceStart = TraceTime();
+    if (!g_traceStart) {
+        ReleaseFrameBuffers();
+        return -95;
+    }
+    __atomic_store_n(&g_traceIncarnation, incarnation, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_traceTgid, group, __ATOMIC_RELAXED);
     StartProfile(durationMs);
     return 0;
 }
@@ -1111,13 +1164,10 @@ int ProfilerStartFrameTrace(uint32_t durationMs, const Process* application)
         ? application->incarnation : application->leaderIncarnation;
     return ProfilerStartFrameTrace(durationMs, application->tgid, incarnation, nullptr);
 }
-#endif
 
 void ProfilerStop()
 {
-    if (!g_profilerEnabled) return;
-    __atomic_store_n(&g_profilerFlushReq,true,__ATOMIC_RELEASE);
-    __atomic_store_n(&g_profilerEnabled,false,__ATOMIC_RELEASE);
+    if (!DisableProfile(ActiveProfileTicket())) return;
     if (g_profilerThread)
         SchedulerUnblock(g_profilerThread);
     SerialPrintf("PROFILER: stop requested\n");

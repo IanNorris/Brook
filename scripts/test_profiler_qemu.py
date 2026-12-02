@@ -103,6 +103,11 @@ def main():
                           lambda value: value["errno"] == 0, 4)
             assert sample["tid"] == tid and sample["incarnation"] == incarnation and sample["frames"], sample
             assert json.loads(query(f"prof sample {tid} {incarnation+100000}"))["errno"] == 3
+            frame = json.loads(query(f"prof frame {tid} 500 /tmp/prof-frame"))
+            assert frame["started"] and frame["errno"] == 0, frame
+            frame_verdict = wait(guest, serial_text, lambda text: re.search(
+                r"PROFILE_FRAME_GUEST_PASS[^\r\n]+", text), 10)
+            frame_row = re.search(r"PROFILE_FRAME_GUEST_PASS[^\r\n]+", frame_verdict)[0]
             assert query("prof start 100 /no-profile-dir").startswith("OK:")
             failure = wait(guest, lambda: query("prof status"), lambda value: "output failed" in value, 5)
             assert failure.endswith('"errno":2'), failure
@@ -113,8 +118,10 @@ def main():
             assert re.search(r"PROFILER: create /no-profile-dir/[^ ]+ failed \(-2\)", verdict)
             row = re.search(r"PROFILE_GUEST_PASS[^\r\n]+", verdict)[0]
             (output / "verdict.json").write_text(json.dumps(
-                {"passed": True, "guest": row, "sample": sample, "invalid_directory": failure}, indent=2) + "\n")
+                {"passed": True, "guest": row, "frame_guest": frame_row,
+                 "sample": sample, "invalid_directory": failure}, indent=2) + "\n")
             print(row)
+            print(frame_row)
         finally:
             guest.terminate()
             try:
