@@ -317,7 +317,7 @@ class Session:
                 if ofn:
                     chain.append(("wl offer commit %s (superseding)" % ofn.get("commit"), ofn["t"]))
                     ln = self.first_after(self.latch, ofn["t"], lambda e: e.get("commit") == ofn.get("commit")
-                                          and e.get("state") in ("ready", "current", "unready_first", "unready_selected"),
+                                          and e.get("state") in ("ready", "current", "inflight", "unready_first", "unready_selected"),
                                           limit_ns=lim)
                     if ln:
                         chain.append(("glass latch %s frame %s" % (ln.get("state"), ln.get("frame")), ln["t"]))
