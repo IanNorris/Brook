@@ -30,6 +30,8 @@
 #include "rtc.h"
 #include "memory/heap.h"
 #include "native_tsc_observe.h"
+#include "tsc_clock.h"
+#include "kvmclock.h"
 
 extern "C" uint8_t __text_start[], __text_end[];
 
@@ -171,10 +173,17 @@ static uint16_t TraceTgid()
 {
     return __atomic_load_n(&g_traceTgid, __ATOMIC_RELAXED);
 }
-static uint64_t g_traceStartTsc;
+static uint64_t g_traceStart;
+static uint32_t g_traceClockKhz;
+static bool g_tracePvclock;
 static uint32_t g_traceWriters;
-static uint64_t TraceTime()
+static uint64_t TraceTime(uint64_t observedTsc = 0)
 {
+    if (g_tracePvclock) {
+        uint64_t value = 0;
+        return KvmClockReadStableNs(&value) ? value : 0;
+    }
+    if (observedTsc) return observedTsc;
     uint32_t lo, hi;
     __asm__ volatile("lfence; rdtsc" : "=a"(lo), "=d"(hi) :: "memory");
     return (uint64_t{hi} << 32) | lo;
@@ -240,13 +249,18 @@ static void TracePoint(unsigned kind, uint16_t pid, uint16_t peer,
         ++buf.dropped;
         return;
     }
+    const uint64_t recorded = TraceTime(timestamp);
+    if (!recorded) {
+        ++buf.dropped;
+        return;
+    }
     auto& row = buf.samples[wi];
     row.type = ProfileEventType::TracePoint;
     row.cpu = static_cast<uint8_t>(cpu);
     row.flags = static_cast<uint8_t>(kind);
     row.pid = pid;
     row.newPid = peer;
-    row.timestamp = timestamp ? timestamp : TraceTime();
+    row.timestamp = recorded;
     row.rip[0] = id;
     row.rip[1] = value;
     __atomic_store_n(&buf.writeIdx, next, __ATOMIC_RELEASE);
@@ -448,6 +462,10 @@ void ProfilerSample(uint64_t interruptedRip, uint64_t interruptedCs, uint64_t in
     s.cpu   = static_cast<uint8_t>(cpu);
     s.flags = userMode ? 1 : 0;
     s.timestamp = writer.enabled ? TraceTime() : 0;
+    if (writer.enabled && !s.timestamp) {
+        ++buf.dropped;
+        return;
+    }
 
     // Frame 0 = leaf (interrupted RIP)
     s.rip[0] = interruptedRip;
@@ -503,6 +521,10 @@ void ProfilerContextSwitch(const Process* outgoing, const Process* incoming)
     s.pid    = outgoing->pid;
     s.newPid = incoming->pid;
     s.timestamp = writer.enabled ? TraceTime() : 0;
+    if (writer.enabled && !s.timestamp) {
+        ++buf.dropped;
+        return;
+    }
     s.flags = static_cast<uint8_t>(outgoing->state);
 
     // Capture the outgoing process's kernel stack at the CS point. This is
@@ -830,9 +852,9 @@ static bool ProfileWriterOpen(ProfileWriter& pw)
     ProfileWriterAppend(pw, hdr, p);
     if (TraceTgid()) {
         p = AppendStr(hdr, 0, "FRAME_CLOCK ");
-        p = AppendHex16(hdr, p, g_traceStartTsc);
+        p = AppendHex16(hdr, p, g_traceStart);
         hdr[p++] = ' ';
-        p = AppendDec(hdr, p, NativeTscObserveRead().khz);
+        p = AppendDec(hdr, p, g_traceClockKhz);
         hdr[p++] = ' ';
         p = AppendDec(hdr, p, TraceTgid());
         hdr[p++] = '\n';
@@ -1080,14 +1102,23 @@ int ProfilerStartFrameTrace(uint32_t durationMs, uint16_t group, uint64_t incarn
                             const char* outputDir)
 {
     if (!group || !incarnation || !durationMs || durationMs > 4000) return -22;
-    const auto& tsc = NativeTscObserveRead();
-    if (!tsc.capable || !tsc.consistent || !tsc.khz) return -95;
     ProfileStartClaim claim;
     if (!g_profilerThread) return -19;
     if (!claim.acquired || ProfilerIsRunning()) return -16;
     if (!ProfileSetOutputDir(outputDir)) return -22;
+
+    const auto& observed = NativeTscObserveRead();
+    g_traceClockKhz = TscClockAvailable() ? TscClockReadStatus().khz :
+                      (observed.capable && observed.consistent ? observed.khz : 0);
+    g_tracePvclock = !g_traceClockKhz && KvmClockStableAvailable();
+    if (g_tracePvclock) g_traceClockKhz = 1000000; // nanosecond timestamps
+    if (!g_traceClockKhz) return -95;
     if (!PrepareFrameBuffers()) return -12;
-    g_traceStartTsc = TraceTime();
+    g_traceStart = TraceTime();
+    if (!g_traceStart) {
+        ReleaseFrameBuffers();
+        return -95;
+    }
     __atomic_store_n(&g_traceIncarnation, incarnation, __ATOMIC_RELAXED);
     __atomic_store_n(&g_traceTgid, group, __ATOMIC_RELAXED);
     StartProfile(durationMs);
