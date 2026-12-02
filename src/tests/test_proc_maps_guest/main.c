@@ -13,6 +13,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/mman.h>
 #include <unistd.h>
 
@@ -53,7 +54,8 @@ int main(int argc, char** argv)
         prevEnd = end;
         const uintptr_t f = (uintptr_t)file, a = (uintptr_t)anon, l = (uintptr_t)&local;
         if (f >= begin && f < end) {
-            if (strcmp(n, path) || offset != 4096 + (f - begin) || strncmp(perms, "r--p", 4))
+            // FAT reports its own (upper-case) spelling of the opening path.
+            if (strcasecmp(n, path) || offset != 4096 + (f - begin) || strncmp(perms, "r--p", 4))
                 return Fail("file mapping line", line);
             fileOk = 1;
         }
@@ -62,7 +64,7 @@ int main(int argc, char** argv)
             if (strcmp(n, "[stack]")) return Fail("stack line", line);
             stackOk = 1;
         }
-        if (!strcmp(n, exe)) exeOk = 1;
+        if (!strcasecmp(n, exe)) exeOk = 1;
     }
     fclose(maps);
     if (!fileOk) return Fail("no line for the file mapping", path);

@@ -69,9 +69,8 @@ def boot(args, base, mode, elf, maps):
             text = serial.read_text(errors='replace') if serial.exists() else ''
             if 'PANIC_HEX:' in text or 'KERNEL PANIC' in text: verdict = 'kernel panic'; break
             if 'SCHED_YIELD_FAILED' in text: verdict = 'guest failure'; break
-            if 'PROC_MAPS_FAILED' in text: verdict = 'proc maps failure'; break
-            if re.search(rf'SCHED_YIELD_DONE {re.escape(mode)}\s', text) and 'PROC_MAPS_OK' in text:
-                verdict = 'done'; break
+            if re.search(rf'SCHED_YIELD_DONE {re.escape(mode)}\s', text):
+                verdict = 'done' if 'PROC_MAPS_OK' in text else 'proc maps failure'; break
             time.sleep(.5)
         else:
             verdict = 'timeout'
