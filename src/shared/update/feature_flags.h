@@ -113,6 +113,8 @@ inline constexpr Flag kFlags[] = {
      Phase::Boot, Platform::Any, Kind::Switch, "on", nullptr, nullptr, 0},
     {"scheduler-policy", "Boot scheduler policy (requires the EEVDF module for eevdf)",
      Phase::Boot, Platform::Nvidia, Kind::Choice, "eevdf", nullptr, "rr|eevdf", 0},
+    {"nv-glass-vblank-clock", "Phase-lock Wayland frame ticks to NVIDIA Glass flip feedback",
+     Phase::Boot, Platform::Nvidia, Kind::Switch, "off", nullptr, nullptr, 0},
 };
 
 constexpr BrookUpdateSize kFlagCount = sizeof(kFlags) / sizeof(kFlags[0]);

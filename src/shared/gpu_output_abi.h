@@ -219,3 +219,10 @@ struct BrookGpuNvFlipLog {
     uint32_t head, capacity, count, dropped;
     struct BrookGpuNvFlipEvent events[BROOK_GPU_NV_FLIP_LOG_MAX];
 };
+/* Latest Glass head-0 flip, corrected to the measured raster blank start.
+ * All timestamps are CLOCK_MONOTONIC microseconds. Boot provider only. */
+#define BROOK_GPU_HANDOFF_NV_VBLANK_PHASE 50
+struct BrookGpuNvVblankPhase {
+    uint64_t observedUs, phaseUs;
+    uint32_t periodUs, reserved;
+};
