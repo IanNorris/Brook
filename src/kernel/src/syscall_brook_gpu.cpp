@@ -215,6 +215,13 @@ static int64_t NvRendererHandoff(uint64_t op, uint64_t arg)
         return 0;
     }
     if (!DesktopNvRendererOwnedBy(owner)) return -EPERM;
+    if (op == BROOK_GPU_HANDOFF_NV_FLIP_LOG) {
+        BrookGpuNvFlipLog log{};
+        if (!CopyFromUser(&log, arg, sizeof(log))) return -EFAULT;
+        const int64_t r = NvGlassFlipLog(log);
+        if (r) return r;
+        return CopyToUser(arg, &log, sizeof(log)) ? 0 : -EFAULT;
+    }
     if (op == BROOK_GPU_HANDOFF_NV_DETACH) {
         if (arg) return -EINVAL;
         DesktopNvRendererRevoke(owner);
@@ -304,7 +311,8 @@ int64_t sys_brook_gpu_handoff_ctl(uint64_t op,uint64_t arg,uint64_t a,uint64_t b
     if (op == BROOK_GPU_HANDOFF_NV_ATTACH || op == BROOK_GPU_HANDOFF_NV_PRESENT || op == BROOK_GPU_HANDOFF_NV_DETACH ||
         op == BROOK_GPU_HANDOFF_NV_FULLSCREEN_CAP || op == BROOK_GPU_HANDOFF_NV_FULLSCREEN_COPY ||
         op == BROOK_GPU_HANDOFF_NV_REGIONAL_DRAW_CAP || op == BROOK_GPU_HANDOFF_NV_PRESENT_REGIONAL ||
-        op == BROOK_GPU_HANDOFF_NV_FULLSCREEN_HEAD_COPY || op == BROOK_GPU_HANDOFF_NV_PRESENT_REGIONAL_RECTS)
+        op == BROOK_GPU_HANDOFF_NV_FULLSCREEN_HEAD_COPY || op == BROOK_GPU_HANDOFF_NV_PRESENT_REGIONAL_RECTS ||
+        op == BROOK_GPU_HANDOFF_NV_FLIP_LOG)
         return a || b || c || d ? -EINVAL : NvRendererHandoff(op, arg);
 #endif
 #if defined(BROOK_SSD_AUTO_RECOVERY) && !defined(BROOK_HOST_TEST)

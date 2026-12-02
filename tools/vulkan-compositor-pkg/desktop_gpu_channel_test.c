@@ -348,6 +348,10 @@ static void check_latch_ready(void){
         p_.identity=(struct BrookGpuWindowIdentity){(window_),0,(incarnation_),(commit_),(uint64_t)st[index_].st_dev,(uint64_t)st[index_].st_ino};\
         assert(brook_gpu_window_send_offer(pair[0],&p_,buffers[index_],fences[index_][0])==1);desktop_gpu_channel_poll(&c);}while(0)
     g_desktopGpuLatchReady=1;memset(&g_desktopGpuLatch,0,sizeof(g_desktopGpuLatch));
+    /* Frame stamps (int30o) record this sequence: checked after commit 3. */
+    char stampPath[]="/tmp/brook-desktop-stamps-XXXXXX";{const int fd=mkstemp(stampPath);assert(fd>=0);close(fd);}
+    setenv("BROOK_GLASS_STAMPS","1",1);setenv("BROOK_GLASS_STAMPS_OUT",stampPath,1);
+    assert(brook_frame_stamps_poll(&g_glassStamps,brook_frame_stamps_now()) && g_glassStamps.on);
     /* Commit 1 rendered before its offer: latched at once. */
     latch_signal(fences[0]);OFFER(9,900,1,0);
     f=desktop_gpu_channel_begin_frame(&c);o=desktop_gpu_channel_select(&c,&layer,100,100,&scene,f);
@@ -384,6 +388,17 @@ static void check_latch_ready(void){
     assert(o && o->packet.identity.commit==3 && g_desktopGpuLatch.latchedAfterWait==2);
     desktop_gpu_channel_composited(&c,f);
     expect_reply(pair[0],BROOK_GPU_WINDOW_PRESENTED,3);expect_reply(pair[0],BROOK_GPU_WINDOW_SAFE,2);expect_quiet(pair[0]);
+    {brook_frame_stamps_close(&g_glassStamps);
+     FILE *log=fopen(stampPath,"r");assert(log);char text[16384];const size_t n=fread(text,1,sizeof(text)-1,log);fclose(log);text[n]=0;
+     unlink(stampPath);unsetenv("BROOK_GLASS_STAMPS");
+     assert(strstr(text,"\"ev\":\"latch\"") && strstr(text,"\"wm\":9,\"commit\":1,\"state\":\"ready\",\"pending\":0"));
+     assert(strstr(text,"\"wm\":9,\"commit\":1,\"state\":\"deferred\",\"pending\":2,"));
+     assert(strstr(text,"\"wm\":9,\"commit\":1,\"state\":\"deferred\",\"pending\":3,\"npending\":2,"));
+     assert(strstr(text,"\"wm\":9,\"commit\":2,\"state\":\"ready\",\"pending\":3,"));
+     assert(strstr(text,"\"wm\":9,\"commit\":3,\"state\":\"ready\",\"pending\":0"));
+     assert(strstr(text,"{\"ev\":\"presented\",") && strstr(text,"{\"ev\":\"safe\",") && strstr(text,"\"wm\":9,\"commit\":1}"));
+     for(char *p=text;*p;){char *e=strchr(p,'\n');assert(e && *p=='{' && e[-1]=='}');p=e+1;}
+     puts("DESKTOP_GPU_STAMPS_PASS latch ready/deferred/pending, presented and safe lines");}
     desktop_gpu_channel_presented(&c,f);desktop_gpu_channel_finish(&c,f);expect_quiet(pair[0]);
     /* A pending commit overtaken by a newer complete one: the newest ready
      * commit is latched and the pending one is released with the old one. */

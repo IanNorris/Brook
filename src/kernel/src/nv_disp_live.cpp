@@ -27,6 +27,7 @@
 #include "nv_ce_present_api.h"
 #include "nv_disp_hole.h"
 #include "nv_glass_layout.h"
+#include "../../shared/gpu_output_abi.h"
 #include "nv_drm.h"
 #include "nv_layer.h"
 #include "nv_vram_dump.h"
@@ -474,6 +475,7 @@ bool CeFinishLocked(uint32_t budgetUs){
     p.ceInflight=false;p.ceLayer=false;
     __asm__ volatile("sfence":::"memory");
     TraceSlotWrite(0,p.ceBb,rows,r==1&&!g_ceVerifyOff?"software-ce":"software-repair");
+    f.tag[p.ceBb]=0;
     if(f.Present(p.ceBb)<0){g_driver.Tick();return true;}
     ++p.frames;NoteFrame(p);
     return true;
@@ -581,6 +583,7 @@ int FlipPendingLocked(uint32_t o,const uint32_t* src,uint32_t srcStride){
     if(kicked)return 1;   // CeFinishLocked flips it
     if(bo)rows.Add(lrect.y0,lrect.y1);
     TraceSlotWrite(o,bb,rows,"software-cpu");
+    if(!scanning)f.tag[bb]=0;
     if(!scanning&&f.Present(bb)<0){g_driver.Tick();return g_driver.Live(o)?0:-1;}
     ++p.frames;NoteFrame(p);
     return 1;
@@ -811,7 +814,7 @@ void NvPanicHook(){
     if(f.front==0&&f.armed<0)return;
     f.state=nvdisp::FlipState::Idle;f.queued=-1;f.armed=-1;f.paced=false;
     if (g_backend.StaticBar1()) f.Arm(0);
-    else (void)f.Present(0);
+    else {f.tag[0]=0;(void)f.Present(0);}
 }
 bool FitsExtraGlassSlot(const LiveFlipper& f)
 {
@@ -1447,6 +1450,35 @@ bool NvGlassIsSecondary(const OutputBackendOps* backend){
     return backend==&g_head1Ops;
 }
 
+int64_t NvGlassFlipLog(::BrookGpuNvFlipLog& log){
+    if(log.head>=2)return -22;
+    if(!log.capacity||log.capacity>BROOK_GPU_NV_FLIP_LOG_MAX)log.capacity=BROOK_GPU_NV_FLIP_LOG_MAX;
+    log.count=log.dropped=0;
+    SpinLock* lock=NvAuxSharedLock();
+    const uint64_t end=g_backend.nowUs()+2000;bool held=false;
+    while(!(held=SpinLockTryAcquire(lock))&&g_backend.nowUs()<end)__asm__ volatile("pause");
+    if(!held)return -11;
+    auto& f=g_driver.f[log.head];
+    constexpr uint64_t kLog=sizeof(f.flipLog)/sizeof(f.flipLog[0]);
+    const uint64_t n=f.flipLogN;
+    uint64_t from=log.cursor>n?n:log.cursor;
+    if(n-from>kLog){log.dropped=uint32_t(n-from-kLog);from=n-kLog;}
+    // nowUs and CLOCK_MONOTONIC (ElapsedClockNs) are one clock on hardware (invariant TSC);
+    // the offset keeps them in one domain where they are not (KVM pvclock).
+    const int64_t offsetNs=int64_t(ElapsedClockNs())-int64_t(g_backend.nowUs()*1000);
+    for(;from<n&&log.count<log.capacity;++from){
+        const auto& r=f.flipLog[from%kLog];
+        auto& e=log.events[log.count++];
+        e.completeNs=uint64_t(int64_t(r.completeUs*1000)+offsetNs);
+        e.armNs=uint64_t(int64_t(r.armUs*1000)+offsetNs);
+        e.serial=r.tag;e.line=r.line;e.vtotal=f.vtotal;e.frameUs=f.frameUs;
+        e.latUs=uint32_t(r.completeUs-r.armUs);e.completes=r.completes;e.slot=r.buf;
+    }
+    log.cursor=from;
+    SpinLockRelease(lock);
+    return 0;
+}
+
 bool NvGlassRetainedCurrent(uint32_t head,uint64_t owner,uint64_t display,uint64_t serial){
     if(!serial || head>=NvGlassHeads)return false;
     SpinLock* lock=NvAuxSharedLock();
@@ -1551,6 +1583,7 @@ int64_t NvGlassPresent(uint32_t head,void* prime,uint32_t width,uint32_t height,
         p.pending=DamageRects{};p.hole=DamageRect{};p.holeFlipped=false;
         p.glassEpoch[bb]=epoch;
         TraceSlotWrite(head,bb,{uint32_t(copy.y0),uint32_t(copy.y1)},"glass-ce");
+        f.tag[bb]=damage?damage->serial:0;   // flip log: the Glass serial this slot shows
         if(f.Present(bb)<0){frames.Reset();return -5;}
         if(damage)frames.Commit(*damage,bb,change);
         else frames.Reset();

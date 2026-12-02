@@ -637,6 +637,24 @@ static void TestBar1ProgramFilter() {
     assert(g_fake.visible.Free() == kBytes && g_fake.sys.empty());
     g_fake.visible.Init(0, 0);
 }
+// Frame stamps (int30o): GP_BROOK_GPU_TIME answers the backend's GPU PTIMER, not
+// CLOCK_MONOTONIC (GP_PTIMER_TIME), and ENOTTY without the hook or before RM runs.
+static void TestGpuTime() {
+    DeviceInfo dev;
+    dev.valid = true;
+    Backend backend = kFakeBe;
+    static File file;
+    file.Init(&dev, &backend);
+    NvGetparam t{GP_BROOK_GPU_TIME, 7};
+    assert(Ioctl(file, U, Cmd(kDrmCommandBase + NV_GETPARAM, sizeof(t)), uint64_t(&t)) == kENOTTY);
+    backend.gpu_time_ns = [](void*) -> uint64_t { return 0; };
+    assert(Ioctl(file, U, Cmd(kDrmCommandBase + NV_GETPARAM, sizeof(t)), uint64_t(&t)) == kENOTTY);
+    backend.gpu_time_ns = [](void*) -> uint64_t { return 0x1234567890ull; };
+    assert(Ioctl(file, U, Cmd(kDrmCommandBase + NV_GETPARAM, sizeof(t)), uint64_t(&t)) == 0 && t.value == 0x1234567890ull);
+    NvGetparam cpu{GP_PTIMER_TIME, 0};
+    assert(Ioctl(file, U, Cmd(kDrmCommandBase + NV_GETPARAM, sizeof(cpu)), uint64_t(&cpu)) == 0 && cpu.value != 0x1234567890ull);
+    file.Close();
+}
 static void TestStaticBar1() {
     using namespace brook::nvbar1;
     constexpr uint64_t base = 6ull << 30, granule = VramHeap::kGranule;
@@ -1624,6 +1642,7 @@ int main() {
     TestBar1ProgramFilter();
     TestBar1SizeCap();
     TestStaticBar1();
+    TestGpuTime();
     TestVramHeap();
     DeviceInfo dev;
     dev.valid = true; dev.chipset = 0x164; dev.revision = 0xa1; dev.pci_device = 0x1e87;

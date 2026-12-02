@@ -17,6 +17,13 @@
 #include <sys/ioctl.h>
 #include <poll.h>
 #include <string.h>
+#include "brook_frame_stamps.h"
+/* Frame stamps (int30o): BROOK_GLASS_STAMPS=1 or the marker /tmp/brook-glass-stamps
+ * (polled once a second with the blur file); JSON lines to $BROOK_GLASS_STAMPS_OUT or
+ * /tmp/brook-stamps-glass-<pid>.jsonl, CLOCK_MONOTONIC ns. The renderer polls it. */
+static struct brook_frame_stamps g_glassStamps=BROOK_FRAME_STAMPS_INIT("glass","BROOK_GLASS_STAMPS",
+    "/tmp/brook-glass-stamps","BROOK_GLASS_STAMPS_OUT");
+#define GLASS_STAMP(...) do{if(g_glassStamps.on)brook_frame_stamps_emit(&g_glassStamps,__VA_ARGS__);}while(0)
 #define DESKTOP_GPU_OFFERS 64
 /* Frames that may sample one retained offer concurrently; at least the
  * handoff's maximum depth, plus the selective-capture preselection. */
@@ -250,6 +257,9 @@ static inline void desktop_gpu_channel_flush(struct DesktopGpuChannel *c){
         int sent=brook_gpu_window_send_reply(c->peer,o->packet.version,BROOK_GPU_WINDOW_PRESENTED,&o->packet.identity);
         if(!sent)return;
         if(sent<0){desktop_gpu_channel_disconnect(c);return;}
+        GLASS_STAMP("{\"ev\":\"presented\",\"t\":%llu,\"frame\":%llu,\"wm\":%u,\"commit\":%llu}",
+            (unsigned long long)brook_frame_stamps_now(),(unsigned long long)o->frame,o->packet.identity.window,
+            (unsigned long long)o->packet.identity.commit);
         o->notify=2;
     }
     for(unsigned i=0;i<DESKTOP_GPU_OFFERS;++i){struct DesktopGpuOffer *o=&c->offers[i];if(o->state!=3 || o->scanoutHeld)continue;
@@ -260,6 +270,9 @@ static inline void desktop_gpu_channel_flush(struct DesktopGpuChannel *c){
         if(busy)continue;
         int sent=brook_gpu_window_send_reply(c->peer,o->packet.version,BROOK_GPU_WINDOW_SAFE,&o->packet.identity);if(!sent)return;
         if(sent<0){desktop_gpu_channel_disconnect(c);return;}
+        GLASS_STAMP("{\"ev\":\"safe\",\"t\":%llu,\"frame\":%llu,\"wm\":%u,\"commit\":%llu}",
+            (unsigned long long)brook_frame_stamps_now(),(unsigned long long)o->frame,o->packet.identity.window,
+            (unsigned long long)o->packet.identity.commit);
         desktop_gpu_offer_free(o);
     }
 }
@@ -445,6 +458,27 @@ static inline struct DesktopGpuOffer *desktop_gpu_channel_select(struct DesktopG
         0,0,screenW,screenH,opacity|flags};
     if(best->layers)desktop_gpu_offer_scene_layer(best,l,screenW,screenH,0,out);
     ++g_desktopGpuSelect[DESKTOP_GPU_SELECTED];
+    if(g_glassStamps.on){
+        /* ready: first selection, fences done (waited_us: how long it was passed over);
+         * deferred: the shown source kept while a newer commit renders; current: shown,
+         * nothing newer; unready_first / unready_selected: the composite waits on it
+         * (nothing complete to show / latch off); inflight: selected by an earlier frame. */
+        const char *state;uint64_t waited=0;
+        if(firstUnready)state="unready_first";
+        else if(best->current)state=unready && unready->packet.identity.commit>best->packet.identity.commit?"deferred":"current";
+        else if(best->latchCounted)state="inflight";
+        else if(best->latchDeferNs){state="ready";const uint64_t now=DESKTOP_GPU_LATCH_NOW_NS();
+            waited=now>best->latchDeferNs?(now-best->latchDeferNs)/1000:0;}
+        else if(g_desktopGpuLatchReady || desktop_gpu_offer_signalled(best))state="ready";
+        else state="unready_selected";
+        uint64_t dev=0;const uint64_t ino=desktop_gpu_offer_inode(best,0,&dev);
+        GLASS_STAMP("{\"ev\":\"latch\",\"t\":%llu,\"frame\":%llu,\"wm\":%u,\"commit\":%llu,\"state\":\"%s\",\"pending\":%llu,"
+                    "\"npending\":%u,\"waited_us\":%llu,\"dev\":%llu,\"ino\":%llu}",
+            (unsigned long long)brook_frame_stamps_now(),(unsigned long long)frame,l->window,
+            (unsigned long long)best->packet.identity.commit,state,
+            (unsigned long long)(unready?unready->packet.identity.commit:0),pendingCount,(unsigned long long)waited,
+            (unsigned long long)dev,(unsigned long long)ino);
+    }
     if(!best->latchCounted && !best->current){
         best->latchCounted=1;best->latchArmed=0;
         if(firstUnready)++g_desktopGpuLatch.unreadyFirst;

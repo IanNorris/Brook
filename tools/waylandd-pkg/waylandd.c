@@ -74,6 +74,7 @@
 #include "intel_pending_drain.h"
 #include "wm-window-state.h"
 #include "xwm-wire.h"
+#include "brook_frame_stamps.h"
 /* /etc/xwayland-input-trace (or BROOK_WAYLAND_INPUT_TRACE=1): log every key
  * delivery and have brook-xwm log where X routes presses. Off by default. */
 static int g_input_trace;
@@ -381,6 +382,20 @@ struct brook_buffer {
     uint64_t trace_epoch, trace_cycle;
     unsigned trace_serial;
 };
+/* Frame stamps (int30o, notes/m5/hw/int30o): BROOK_WAYLAND_STAMPS=1 or the marker
+ * /tmp/brook-wayland-stamps; JSON lines to $BROOK_WAYLAND_STAMPS_OUT or
+ * /tmp/brook-stamps-waylandd-<pid>.jsonl (CLOCK_MONOTONIC ns). Off: one flag test per site. */
+static struct brook_frame_stamps g_stamps=BROOK_FRAME_STAMPS_INIT("waylandd","BROOK_WAYLAND_STAMPS",
+    "/tmp/brook-wayland-stamps","BROOK_WAYLAND_STAMPS_OUT");
+#define STAMP(...) do{if(g_stamps.on)brook_frame_stamps_emit(&g_stamps,__VA_ARGS__);}while(0)
+/* Reason named by the caller of the next frame-callback send (the XPACE reason). */
+static const char *g_stamp_cb_reason="other";
+static void stamp_buffer_release(const struct brook_buffer *buffer){
+    const struct brook_dmabuf_buffer *db=buffer->dmabuf;
+    STAMP("{\"ev\":\"release\",\"t\":%llu,\"surf\":0,\"buf\":%u,\"dev\":%llu,\"ino\":%llu,\"kind\":\"wl_buffer\",\"pt\":0}",
+        (unsigned long long)brook_frame_stamps_now(),buffer->resource?wl_resource_get_id(buffer->resource):0u,
+        (unsigned long long)(db?db->trace_device:0),(unsigned long long)(db?db->trace_inode:0));
+}
 static void buffer_resource_destroyed(struct wl_listener *listener,void *data) {
     (void)data;
     struct brook_buffer *buffer=wl_container_of(listener,buffer,destroy);
@@ -420,6 +435,7 @@ static void buffer_release(struct brook_buffer *buffer) {
     if (!buffer || !buffer->uses) return;
     if (!--buffer->uses && !buffer->uncertain && buffer->resource) {
         wl_buffer_send_release(buffer->resource);
+        stamp_buffer_release(buffer);
         client_count(wl_resource_get_client(buffer->resource), CLIENT_SENT_RELEASE);
         if (g_buffer_trace.pid && buffer->trace_epoch == g_buffer_trace.epoch && buffer->trace_cycle)
             buffer_trace_record(BUFFER_RELEASE, buffer->trace_serial, 0, buffer->trace_cycle, 0, 0, NULL);
@@ -1090,8 +1106,10 @@ static void latency_frame_done(struct brook_surface *s, const struct brook_frame
 static void surface_send_frame_callbacks_upto(struct brook_surface *surface, uint32_t now, uint64_t limit,
                                              const struct brook_image *presented) {
     struct brook_frame_callback *callback, *next;
+    unsigned stamp_sent=0;uint64_t stamp_commit=0;
     wl_list_for_each_safe(callback, next, &surface->committed_frames, link) {
         if (callback->commit > limit) continue;
+        ++stamp_sent;if(callback->commit>stamp_commit)stamp_commit=callback->commit;
         if (!surface->subsurface_parent && surface->pace_commit_us>surface->pace_callback_us) {
             const uint64_t now_us=g_now_us();
             pace_add(surface->role==4,PACE_CALLBACK,surface->pace_commit_us,now_us);
@@ -1110,6 +1128,12 @@ static void surface_send_frame_callbacks_upto(struct brook_surface *surface, uin
         wl_callback_send_done(callback->resource, now);
         client_count(wl_resource_get_client(callback->resource), CLIENT_SENT_FRAME_DONE);
         wl_resource_destroy(callback->resource);
+    }
+    if(stamp_sent && g_stamps.on){
+        const struct brook_surface *root=surface;while(root->subsurface_parent)root=root->subsurface_parent;
+        STAMP("{\"ev\":\"cb\",\"t\":%llu,\"wm\":%u,\"surf\":%u,\"xw\":%d,\"reason\":\"%s\",\"n\":%u,\"tree_commit\":%llu}",
+            (unsigned long long)brook_frame_stamps_now(),root->wm_id,surface->resource?wl_resource_get_id(surface->resource):0u,
+            root->role==4,g_stamp_cb_reason,stamp_sent,(unsigned long long)stamp_commit);
     }
 }
 static void surface_send_frame_callbacks(struct brook_surface *surface, uint32_t now) {
@@ -1231,8 +1255,23 @@ static int frame_clock_delay_ms(uint64_t *deadline,uint64_t now_us){
 static int frame_clock_next_ms(uint64_t now_us){return frame_clock_delay_ms(&g_frame_deadline_us,now_us);}
 static void output_refresh_due(uint32_t now);
 static void cursor_shape_refresh(uint32_t now);
+static const char *stamp_xpace_name(int reason){
+    static const char *names[XPACE_REASONS]={"offer","tick_early","tick_due","presented","fallback"};
+    return reason>=0 && reason<XPACE_REASONS?names[reason]:"tick_due";
+}
+static void stamps_poll(void){
+    const uint64_t now=brook_frame_stamps_now();
+    if(brook_frame_stamps_poll(&g_stamps,now))
+        STAMP("{\"ev\":\"hdr\",\"src\":\"waylandd\",\"pid\":%ld,\"t\":%llu,\"frame_mode\":\"%s\",\"frame_min_us\":%llu,\"period_us\":%u}",
+            (long)getpid(),(unsigned long long)now,xwayland_early_frames()?"early":"presented",
+            (unsigned long long)XWAYLAND_FRAME_MIN_US,(unsigned)FRAME_CLOCK_PERIOD_US);
+}
+static void stamps_exit(void){brook_frame_stamps_close(&g_stamps);}
 static int frame_clock_tick(void *unused) {
     (void)unused;
+    stamps_poll();
+    STAMP("{\"ev\":\"tick\",\"t\":%llu,\"due\":%llu}",(unsigned long long)brook_frame_stamps_now(),
+        (unsigned long long)g_frame_deadline_us*1000ull);
     intel_pending_poll();
     uint32_t now = g_now_ms();
     output_refresh_due(now);
@@ -1255,7 +1294,9 @@ static int frame_clock_tick(void *unused) {
         if (root->wm_id || surface->is_cursor) {
             if (surface==root && root->role==4 && reason>=0 && !wl_list_empty(&surface->committed_frames)){
                 ++g_xpace_reasons[reason];++root->xpace_reasons[reason];}
+            g_stamp_cb_reason=stamp_xpace_name(reason);
             surface_send_frame_callbacks(surface, now);
+            g_stamp_cb_reason="other";
         }
     }
     xpace_window_log(now);
@@ -1504,6 +1545,7 @@ static int toplevel_send_state(struct brook_surface *s,int32_t width,int32_t hei
 }
 static void surface_commit(struct wl_client *c,struct wl_resource *r) {
     struct brook_surface *s=wl_resource_get_user_data(r);
+    const uint64_t stamp_t=g_stamps.on?brook_frame_stamps_now():0;
     const struct brook_damage logical_damage=s->pending_damage, buffer_damage=s->pending_buffer_damage;
     s->pending_damage=s->pending_buffer_damage=(struct brook_damage){0};
     latency_commit(s, c);
@@ -1690,6 +1732,15 @@ static void surface_commit(struct wl_client *c,struct wl_resource *r) {
         }
     }
     int committed=surface_tree_commit(s,image),published=1;
+    if(g_stamps.on && s->pending_attach && s->pending_buffer){
+        const struct brook_surface *root=s;while(root->subsurface_parent)root=root->subsurface_parent;
+        const struct brook_buffer *b=s->pending_buffer;const struct brook_dmabuf_buffer *db=b->dmabuf;
+        STAMP("{\"ev\":\"commit\",\"t\":%llu,\"done\":%llu,\"surf\":%u,\"wm\":%u,\"xw\":%d,\"buf\":%u,\"dev\":%llu,\"ino\":%llu,"
+              "\"tree_commit\":%llu,\"es\":0,\"acq\":0,\"rel\":0}",
+            (unsigned long long)stamp_t,(unsigned long long)brook_frame_stamps_now(),wl_resource_get_id(r),root->wm_id,root->role==4,
+            b->resource?wl_resource_get_id(b->resource):0u,(unsigned long long)(db?db->trace_device:0),
+            (unsigned long long)(db?db->trace_inode:0),(unsigned long long)(s->tree.latest?s->tree.latest->commit:0));
+    }
     if (s->is_cursor && committed>0) {
         const int64_t x=(int64_t)s->cursor_hot_x-s->pending_offset_x;
         const int64_t y=(int64_t)s->cursor_hot_y-s->pending_offset_y;
@@ -5101,7 +5152,9 @@ static void gpu_window_presented(const struct BrookGpuWindowIdentity *identity){
         if(s->tree.parent || s->wm_id!=identity->window)continue;
         const struct brook_view *view=s->tree.current?s->tree.current->value:NULL;
         if(s->role==4 && !wl_list_empty(&s->committed_frames)){++g_xpace_reasons[XPACE_REASON_PRESENTED];++s->xpace_reasons[XPACE_REASON_PRESENTED];}
+        g_stamp_cb_reason="presented";
         surface_send_frame_callbacks_upto(s,now,view && view->image==match?UINT64_MAX:match->offer_tree_commit,match);
+        g_stamp_cb_reason="other";
     }
 }
 /* A source may appear in a standalone offer and several layered commits.
@@ -5123,6 +5176,8 @@ static void gpu_window_channel_drain(void){
             if(result>0){if(fds[0]>=0)close(fds[0]);if(fds[1]>=0)close(fds[1]);}
             gpu_window_channel_lost(result<0?"receive-error-or-eof":"unexpected-message");return;
         }
+        STAMP("{\"ev\":\"%s\",\"t\":%llu,\"wm\":%u,\"commit\":%llu}",packet.type==BROOK_GPU_WINDOW_PRESENTED?"presented":"safe",
+            (unsigned long long)brook_frame_stamps_now(),packet.identity.window,(unsigned long long)packet.identity.commit);
         if(packet.type==BROOK_GPU_WINDOW_PRESENTED){gpu_window_presented(&packet.identity);continue;}
         struct brook_image *match=NULL;
         for(struct brook_image *i=g_intel_pending_head;i;i=i->pending_next)
@@ -5258,8 +5313,12 @@ static int gpu_window_offer(struct brook_image *image){
         if(xwayland_early_frames() && now_us_since(root->pace_callback_us)>=XWAYLAND_FRAME_MIN_US && draws[pick].view==root->tree.current->value){
             ++g_pace_early_callbacks;
             if(!wl_list_empty(&root->committed_frames)){++g_xpace_reasons[XPACE_REASON_OFFER];++root->xpace_reasons[XPACE_REASON_OFFER];}
-            surface_send_frame_callbacks(root,g_now_ms());}
+            g_stamp_cb_reason="offer";surface_send_frame_callbacks(root,g_now_ms());g_stamp_cb_reason="other";}
     }
+    if(sent==1)STAMP("{\"ev\":\"offer\",\"t\":%llu,\"wm\":%u,\"commit\":%llu,\"dev\":%llu,\"ino\":%llu,\"tree_commit\":%llu,\"layers\":1}",
+        (unsigned long long)brook_frame_stamps_now(),root->wm_id,(unsigned long long)offer.identity.commit,
+        (unsigned long long)offer.identity.device,(unsigned long long)offer.identity.inode,
+        (unsigned long long)root->tree.current->commit);
     if(sent==1){++root->publish_commit;image->offer_tree_commit=root->tree.current->commit;
         image->offer_identity=offer.identity;image->offer_state=1;++g_gpu_window_offers;++g_layer_offer_frames;
         image->buffer_trace_offer_ack = 0;
@@ -5336,7 +5395,7 @@ static void gpu_group_presented(struct gpu_group *g){
         if(root->wm_id!=g->identity.window)continue;
         struct brook_draw draws[64];unsigned n=0;int pending=!surface_layers(root,draws,&n);
         for(unsigned k=0;!pending && k<n;++k)if(!image_callbacks_due(draws[k].view->image,now))pending=1;
-        if(!pending)surface_send_frame_callbacks(s,now);
+        if(!pending){g_stamp_cb_reason="presented";surface_send_frame_callbacks(s,now);g_stamp_cb_reason="other";}
     }
 }
 static void gpu_group_release(struct gpu_group *g){
@@ -5437,6 +5496,10 @@ static int gpu_window_offer_layers(struct brook_surface *root,const struct brook
         gpu_window_channel_lost("send-error");return -1;
     }
     if(!sent)return 2;
+    STAMP("{\"ev\":\"offer\",\"t\":%llu,\"wm\":%u,\"commit\":%llu,\"dev\":%llu,\"ino\":%llu,\"tree_commit\":%llu,\"layers\":%u}",
+        (unsigned long long)brook_frame_stamps_now(),root->wm_id,(unsigned long long)packet.header.identity.commit,
+        (unsigned long long)packet.header.identity.device,(unsigned long long)packet.header.identity.inode,
+        (unsigned long long)root->tree.current->commit,count);
     struct gpu_group *group=&g_gpu_groups[slot];
     *group=(struct gpu_group){.live=1,.identity=packet.header.identity,.tree_commit=root->tree.current->commit,
                               .sent_ms=g_now_ms(),.count=count};
@@ -6500,6 +6563,7 @@ int main(int argc, char **argv)
     if (!loop) return 1;
     g_frame_timer = wl_event_loop_add_timer(loop, frame_clock_tick, NULL);
     if (!g_frame_timer) return 1;
+    stamps_poll();atexit(stamps_exit);
     wl_event_source_timer_update(g_frame_timer, 16);
     {
         const char *trace=getenv("BROOK_WAYLAND_INPUT_TRACE");

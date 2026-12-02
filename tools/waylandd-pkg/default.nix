@@ -47,6 +47,7 @@ in stdenv.mkDerivation {
     cp ${../../src/shared/gpu_window_source_abi.h} "$sourceRoot/gpu_window_source_abi.h"
     cp ${../../src/shared/gpu_window_channel.h} "$sourceRoot/gpu_window_channel.h"
     cp ${../../src/shared/intel_tiling.h} "$sourceRoot/intel-tiling.h"
+    cp ${../../src/shared/brook_frame_stamps.h} "$sourceRoot/brook_frame_stamps.h"
     ${if enableVulkanCompositor then ''
       cp ${../vulkan-compositor-pkg/renderer.c} "$sourceRoot/renderer.c"
       cp ${../vulkan-compositor-pkg/renderer.h} "$sourceRoot/renderer.h"
@@ -85,6 +86,8 @@ in stdenv.mkDerivation {
     ./xwayland-gpu-wait-test
     $CC -O2 -UNDEBUG -Wall -Wextra -Werror latency-stats-test.c -o latency-stats-test
     ./latency-stats-test
+    $CC -O2 -UNDEBUG -Wall -Wextra -Werror frame-stamps-test.c -o frame-stamps-test
+    ./frame-stamps-test
     $CC -O2 -UNDEBUG -Wall -Wextra -Werror xwayland-pace-test.c -o xwayland-pace-test
     ./xwayland-pace-test
     $CC -O2 -UNDEBUG -Wall -Wextra -I. surface-blit-test.c -o surface-blit-test

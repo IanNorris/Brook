@@ -73,6 +73,13 @@ template<typename B> struct NvWindowFlipper{
     // probe: per-flip raw samples for the latch question (driver `probe`).
     struct Sample{uint32_t armLine,doneLine,latUs,evtAfter;};
     static constexpr uint32_t kProbeMax=32;Sample probe[kProbeMax]{};uint32_t probeCount=0,probeWant=0;
+    // Flip log (int30o frame stamps): one record per completed flip, written where the
+    // completion is detected. tag[buf] is the producer's frame identity for a slot (Glass:
+    // its regional serial), set by the presenter before Present(buf); readers copy records
+    // newer than their cursor (flipLogN counts every record ever written, wraps at 2^64).
+    struct FlipRecord{uint64_t completeUs,armUs,tag;uint32_t line,completes;int8_t buf;};
+    static constexpr uint32_t kFlipLog=256;
+    FlipRecord flipLog[kFlipLog]{};uint64_t flipLogN=0;uint64_t tag[kMaxBuffers]{};
 
     void SetThird(const Surface& c){surf[2]=c;nbuf=3;}
     void SetFourth(const Surface& d){surf[3]=d;nbuf=4;}
@@ -236,6 +243,8 @@ template<typename B> struct NvWindowFlipper{
                 retiredLoadv=lastLoadv;
                 front=armed;
             }
+            {FlipRecord& r=flipLog[flipLogN%kFlipLog];
+             r=FlipRecord{now,armedAtUs,front>=0&&front<int8_t(kMaxBuffers)?tag[front]:0,line,st.completes,front};++flipLogN;}
             armed=-1;state=FlipState::Idle;
             st.lastLatchLine=line;
             if(InBlank(line))++st.latchBlank;else ++st.latchActive;

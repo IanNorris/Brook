@@ -199,3 +199,23 @@ struct BrookGpuNvRegionalRectsPresent {
     uint32_t count, reserved;
     struct BrookGpuNvRect rects[BROOK_GPU_NV_REGIONAL_MAX_RECTS];
 };
+/* Frame stamps (int30o): head flip completions, newest first never; records are
+ * returned oldest first after `cursor` (in: the last record seen + 1, or 0; out:
+ * the next cursor). completeNs is when the kernel saw the flip complete (LOADV
+ * moved past the arm), armNs when the flip was armed, both CLOCK_MONOTONIC ns.
+ * line is the head's raster line at detection (of vtotal, frameUs per frame);
+ * serial is the Glass regional serial the slot held (0 = not a Glass frame or
+ * not regional). dropped counts records overwritten before this read (the
+ * kernel keeps 256 per head). head in: 0 or 1. */
+#define BROOK_GPU_HANDOFF_NV_FLIP_LOG 49
+#define BROOK_GPU_NV_FLIP_LOG_MAX 32u
+struct BrookGpuNvFlipEvent {
+    uint64_t completeNs, armNs, serial;
+    uint32_t line, vtotal, frameUs, latUs, completes;
+    int32_t slot;
+};
+struct BrookGpuNvFlipLog {
+    uint64_t cursor;
+    uint32_t head, capacity, count, dropped;
+    struct BrookGpuNvFlipEvent events[BROOK_GPU_NV_FLIP_LOG_MAX];
+};

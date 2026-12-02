@@ -60,6 +60,11 @@ constexpr uint64_t GP_BROOK_VISIBLE_FREE = 0x42524f4f4b000001ull;
 // trial ICD enables NVK's compression path on it instead of on nouveau uAPI 1.4.2, which
 // would also turn on features Brook does not implement (1.4.1: the transfer queue).
 constexpr uint64_t GP_BROOK_COMPRESSION = 0x42524f4f4b000002ull;
+// Frame stamps (int30o): the GPU's PTIMER in ns, the clock of NVK's semaphore-release
+// timestamps. GP_PTIMER_TIME answers CLOCK_MONOTONIC instead (Brook has no GPU-time ioctl
+// otherwise), so a trial ICD brackets this query with CLOCK_MONOTONIC reads to map GPU
+// stamps onto the common clock. ENOTTY without a backend hook (host, Intel).
+constexpr uint64_t GP_BROOK_GPU_TIME = 0x42524f4f4b000003ull;
 constexpr uint8_t NVIF_SCLASS = 0x01, NVIF_NEW = 0x02, NVIF_DEL = 0x03, NVIF_MTHD = 0x04;
 constexpr int32_t NV_DEVICE = 0x80;
 constexpr uint8_t NV_DEVICE_V0_INFO = 0x00, NV_DEVICE_V0_TIME = 0x01, NV_DEVICE_INFO_V0_PCIE = 0x03;
@@ -264,6 +269,8 @@ struct Backend {
     // A free can follow an EXEC that never retired (dead channel) or the uncached submit
     // path, which emits no L2 flush of its own.
     void (*l2_flush)(void* ctx) = nullptr;
+    // GPU PTIMER ns (GP_BROOK_GPU_TIME); 0 = unavailable.
+    uint64_t (*gpu_time_ns)(void* ctx) = nullptr;
 };
 
 struct Shared;                    // a PRIME-shared backing (nv_drm_prime.h)
@@ -603,6 +610,9 @@ inline int64_t Getparam(File& f, const UserAccess& u, uint64_t arg) {
         }
         case GP_HAS_VMA_TILEMODE: g.value = f.dev && f.dev->TiledBos() ? 1 : 0; break;
         case GP_BROOK_COMPRESSION: g.value = f.dev && f.dev->compression ? 1 : 0; break;
+        case GP_BROOK_GPU_TIME:
+            if (!f.be || !f.be->gpu_time_ns || !(g.value = f.be->gpu_time_ns(f.be->ctx))) return kENOTTY;
+            break;
         default: return kEINVAL;
     }
     return u.write(u.ctx, arg, &g, sizeof(g)) ? 0 : kEFAULT;

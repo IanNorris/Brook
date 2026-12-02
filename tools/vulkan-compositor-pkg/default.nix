@@ -7,6 +7,7 @@ pkgs.stdenv.mkDerivation {
   buildInputs = [ pkgs.vulkan-headers pkgs.vulkan-loader ];
   buildPhase = ''
     cp ${../../src/shared/gpu_output_abi.h} gpu_output_abi.h
+    cp ${../../src/shared/brook_frame_stamps.h} brook_frame_stamps.h
     cp ${../../src/shared/brook_outputs.h} brook_outputs.h
     cp ${../../src/shared/desktop_layers_abi.h} desktop_layers_abi.h
     cp ${../../src/shared/gpu_buffer_abi.h} gpu_buffer_abi.h

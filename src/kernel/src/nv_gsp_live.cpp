@@ -4323,10 +4323,11 @@ void NvdL2Flush(void*) {
         if (!(n & (n - 1))) KPrintf("nv-drm: L2 flush before a compressed BO free timed out (%lu)\n", (unsigned long)n);
     }
 }
+uint64_t NvdGpuTimeNs(void*) { return g_rmRunning ? NvdPtimerNs() : 0; }
 const nvdrm::Backend g_nvdBackend{nullptr, NvdVramAlloc, NvdVramFree, NvdSysAlloc, NvdSysFree, NvdVasCreate, NvdVasDestroy,
                                   NvdVasMap, NvdVasUnmap, NvdVasFlush, NvdChanCreate, NvdChanDestroy, NvdChanSubmit,
                                   NvdChanCompleted, NvdChanError, NvdVramAllocVisible, NvdMemoryStats, NvdCaptureRead,
-                                  NvdL2Flush};
+                                  NvdL2Flush, NvdGpuTimeNs};
 
 // `nv-gsp gr clear vas2 [1|2]` (27 Nov NVK Xid 44 A/B): NVK's kernel path without NVK. One VAS
 // from NvdVasCreate, N GR channels from NvdChanCreate (1 or 2, default 2; as nv-drm makes them

@@ -215,8 +215,49 @@ static void disable_backdrop(void)
     g_backdropUnavailable=1;
     renderer_report_capabilities(0);
 }
+/* Frame stamps (int30o): head-0 flip completions from the kernel flip log
+ * (BROOK_GPU_HANDOFF_NV_FLIP_LOG), drained after each present and each loop. */
+static uint64_t g_glassFlipCursor;static int g_glassFlipLogOff,g_glassStampsLatch=-1;
+static void glass_flip_drain(void)
+{
+    if(!g_glassStamps.on || g_glassFlipLogOff)return;
+    for(unsigned round=0;round<8;++round){
+        struct BrookGpuNvFlipLog log={.cursor=g_glassFlipCursor,.head=0,.capacity=BROOK_GPU_NV_FLIP_LOG_MAX};
+        const int savedErrno=errno;
+        if(syscall(BROOK_SYS_GPU_HANDOFF_CTL,BROOK_GPU_HANDOFF_NV_FLIP_LOG,&log,0,0,0,0)){
+            if(errno!=EAGAIN){g_glassFlipLogOff=1;
+                fprintf(stderr,"DESKTOP_GLASS_STAMPS flip log unavailable errno=%d (older kernel?)\n",errno);}
+            errno=savedErrno;return;
+        }
+        errno=savedErrno;
+        if(log.dropped)GLASS_STAMP("{\"ev\":\"flip_drop\",\"t\":%llu,\"n\":%u}",
+            (unsigned long long)brook_frame_stamps_now(),log.dropped);
+        for(uint32_t i=0;i<log.count && i<BROOK_GPU_NV_FLIP_LOG_MAX;++i){const struct BrookGpuNvFlipEvent *e=&log.events[i];
+            GLASS_STAMP("{\"ev\":\"flip\",\"t\":%llu,\"arm_t\":%llu,\"head\":0,\"line\":%u,\"vtotal\":%u,\"frame_us\":%u,"
+                        "\"lat_us\":%u,\"serial\":%llu,\"seq\":%u,\"slot\":%d}",
+                (unsigned long long)e->completeNs,(unsigned long long)e->armNs,e->line,e->vtotal,e->frameUs,e->latUs,
+                (unsigned long long)e->serial,e->completes,e->slot);}
+        g_glassFlipCursor=log.cursor;
+        if(log.count<log.capacity)return;
+    }
+}
+static void glass_stamps_poll(uint64_t now)
+{
+    if(brook_frame_stamps_poll(&g_glassStamps,now)){
+        GLASS_STAMP("{\"ev\":\"hdr\",\"src\":\"glass\",\"pid\":%ld,\"t\":%llu,\"latch_ready\":%d,\"fast_release\":%d,\"regional\":%d}",
+            (long)getpid(),(unsigned long long)now,g_desktopGpuLatchReady,g_nvFastRelease,g_nvRegionalDraw);
+        g_glassStampsLatch=-1;
+    }
+    if(g_glassStamps.on && g_glassStampsLatch!=g_desktopGpuLatchReady){
+        g_glassStampsLatch=g_desktopGpuLatchReady;
+        GLASS_STAMP("{\"ev\":\"latch_mode\",\"t\":%llu,\"on\":%d}",(unsigned long long)now,g_desktopGpuLatchReady);
+    }
+    glass_flip_drain();
+}
+static void glass_stamps_exit(void){glass_flip_drain();brook_frame_stamps_close(&g_glassStamps);}
 static void glass_blur_poll(uint64_t now)
 {
+    glass_stamps_poll(now);
     if(g_blurPollNs && now>=g_blurPollNs && now-g_blurPollNs<1000000000ull)return;
     g_blurPollNs=now;
     if(g_backdropBlurBoot<0)g_backdropBlurBoot=g_backdropBlur;
@@ -229,7 +270,8 @@ static void glass_blur_poll(uint64_t now)
         FILE *f=fopen("/tmp/brook-glass-latch-ready","r");
         if(f){const int c=fgetc(f);if(c=='0')latch=0;else if(c=='1')latch=1;fclose(f);}
         if(latch!=g_desktopGpuLatchReady){g_desktopGpuLatchReady=latch;
-            fprintf(stderr,"DESKTOP_GLASS_LATCH_READY %s (run-time toggle)\n",latch?"on":"off");}}
+            fprintf(stderr,"DESKTOP_GLASS_LATCH_READY %s (run-time toggle)\n",latch?"on":"off");
+            glass_stamps_poll(now);}}
     int want=g_backdropBlurBoot;
     {FILE *f=fopen("/tmp/brook-glass-blur","r");
      if(f){const int c=fgetc(f);if(c=='0')want=0;else if(c=='1')want=1;fclose(f);}}
@@ -1894,6 +1936,8 @@ nv_quad_replan:
         for(unsigned i=0;i<count;++i)syncPending+=inputs[i].buffer.syncFd>=0 && !DESKTOP_GPU_FENCE_SIGNALLED(inputs[i].buffer.syncFd);
         status=brook_vk_quad_pass_submit_snapshots(ctx->quad,scene,words,inputs,count,&output,ctx->plan,&blur,holes,snapshots);
         const uint64_t waitStart=monotonic_ns();
+        GLASS_STAMP("{\"ev\":\"submit\",\"t0\":%llu,\"t\":%llu,\"frame\":%llu,\"sync_pending\":%u,\"inputs\":%u}",
+            (unsigned long long)statsSubmitStart,(unsigned long long)waitStart,(unsigned long long)frame,syncPending,count);
         struct DesktopNvFenceWait nvWait={0};
         if(status==BROOK_VK_PENDING){
             stage="nv_quad_wait";
@@ -1907,6 +1951,9 @@ nv_quad_replan:
                 status=brook_vk_quad_pass_wait(ctx->quad,next);
             }
         }
+        if(g_glassStamps.on){const uint64_t fenceNs=monotonic_ns();
+            GLASS_STAMP("{\"ev\":\"fence\",\"t\":%llu,\"frame\":%llu,\"wait_us\":%llu,\"status\":%d}",
+                (unsigned long long)fenceNs,(unsigned long long)frame,(unsigned long long)((fenceNs-waitStart)/1000u),(int)status);}
         if(status==BROOK_VK_PENDING || status==BROOK_VK_UNCERTAIN){
             // Do not release device objects through userspace while work is uncertain.
             fprintf(stderr,"DESKTOP_NV_GLASS_REARM stage=%s state=%s vk_result=%d elapsed_ms=%llu timeouts=%u\n",
@@ -1978,7 +2025,7 @@ nv_quad_replan:
         const void *presentRequest=useRects?(const void *)&regionalRects:
             g_nvRegionalDraw?(const void *)&regional:(const void *)&request;
         unsigned presentDelayUs=desktop_nv_slot_retry_next_us(0,g_nvFastRelease);
-        int presentError=0;uint64_t retryStartNs=0;
+        int presentError=0;uint64_t retryStartNs=0;unsigned frameRetries=0;
         for(;;){
             if(!syscall(BROOK_SYS_GPU_HANDOFF_CTL,presentOp,presentRequest,0,0,0,0)){
                 presentError=0;break;
@@ -1986,12 +2033,18 @@ nv_quad_replan:
             presentError=errno;
             const uint64_t now=monotonic_ns();
             if(presentError!=EAGAIN || !now || now<presentStartNs || now-presentStartNs>=100000000ull)break;
-            ++g_nvTiming.retries;
+            ++g_nvTiming.retries;++frameRetries;
             if(!retryStartNs)retryStartNs=now;
             // The output BO is already complete. Retry the handoff without
             // repeating GPU work. Bound the lifetime of this captured scene.
             usleep(presentDelayUs);
             presentDelayUs=desktop_nv_slot_retry_next_us(presentDelayUs,g_nvFastRelease);
+        }
+        if(g_glassStamps.on){
+            GLASS_STAMP("{\"ev\":\"present\",\"t0\":%llu,\"t\":%llu,\"frame\":%llu,\"serial\":%llu,\"err\":%d,\"retries\":%u}",
+                (unsigned long long)presentStartNs,(unsigned long long)monotonic_ns(),(unsigned long long)frame,
+                (unsigned long long)regional.serial,presentError,frameRetries);
+            glass_flip_drain();
         }
         {const uint64_t end=monotonic_ns(),retryNs=retryStartNs && end>retryStartNs?end-retryStartNs:0;
          g_nvTiming.retryWaitNs+=retryNs;if(retryNs>g_nvTiming.retryWaitMaxNs)g_nvTiming.retryWaitMaxNs=retryNs;
@@ -3032,6 +3085,7 @@ int main(int argc,char **argv){
         g_nvRegionalRects=g_nvRegionalDraw && syscall(BROOK_SYS_GPU_HANDOFF_CTL,BROOK_GPU_HANDOFF_NV_REGIONAL_DRAW_CAP,
                                                       BROOK_GPU_NV_REGIONAL_CAP_RECTS,0,0,0,0)==1;
         {const char *fast=getenv("BROOK_NV_FAST_RELEASE");g_nvFastRelease=fast && !strcmp(fast,"1");}
+        atexit(glass_stamps_exit);
         {const char *latch=getenv("BROOK_NV_GLASS_LATCH_READY");g_nvLatchReadyBoot=!(latch && !strcmp(latch,"0"));
          g_desktopGpuLatchReady=g_nvLatchReadyBoot;}
         fprintf(stderr,"DESKTOP_NV_GLASS_ATTACHED renderD130 fullscreen_copy=%d regional_draw=%d regional_rects=%d fast_release=%d latch_ready=%d\n",
