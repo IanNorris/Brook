@@ -275,3 +275,43 @@ Layout for later GPU breadcrumbs (extensible on purpose):
   a GPU timestamp and an op index) and three 32-bit ones (`img`, `res`, `c`).
 - GPU timer domain: `cal` lines (cpu0, gpu, cpu1) every flush map GPU ns to CLOCK_MONOTONIC;
   `brook-frame-merge.py` (`GpuClock`) interpolates between samples.
+
+### GPU breadcrumbs (aq-i)
+
+Set `NVK_BROOK_BREADCRUMBS=1` to enable GPU breadcrumbs, aq-h's buffered
+frame tracing, and GPU clock calibration. Keep the flag off for the baseline.
+`NVK_BROOK_SYNC_STAMPS_OUT` selects the JSONL file. Breadcrumbs add:
+
+- Host FIFO timestamp reports for barrier drains and SetEvent/WaitEvents.
+  The reports disable release WFI. A barrier ends before destination
+  invalidation. An event-wait measurement covers the acquire sequence
+  (or the local barrier when `NVK_BROOK_EVENT_NOSWITCH=2`).
+- Render-pass and copy timing inherited from aq-h, plus consecutive dispatch
+  runs, blits, clears (including fills), resolves and buffer updates. GPU
+  intervals across different engines can overlap. NVK's internal rendering
+  for transfer commands can appear as nested render-pass intervals.
+- `s_cb` (zero-based index within a submit), independent of the frame-relative
+  `cb`. The sixth event array item is the closing `vkCmd*` ordinal, one-based
+  in the recording. A seventh item gives the opening ordinal when it differs.
+  Supported Vulkan aliases share an ordinal with their core entry point.
+  Nested Mesa calls get the enclosing application's command ordinal.
+
+The existing recorder traces primary command buffers recorded without
+`SIMULTANEOUS_USE`. Missing or skipped command buffers leave holes in
+`s_cb`. The ring can drop records under load. Timestamp reports also cost
+GPU work, so compare the same scene with tracing on and off before comparing
+timings across drivers.
+
+```sh
+python3 tools/mesa-nvk-pages-pkg/nvk-breadcrumbs-summary.py trace.jsonl \
+  --frame FRAME --queue QUEUE --submit SUBMIT \
+  --windows /data/Programming/Brook/notes/render/windows-nsight-bg3-tools/Withers.cbsum.txt
+```
+
+The report gives GPU elapsed time, barrier drain time, event wait/release
+time, and time outside instrumented scopes per command buffer and render
+pass. A positive inter-CB gap is the difference between adjacent recorded
+timestamps. It can contain work outside the sampled scopes. The Windows
+comparison is positional, using CB 2 for Brook index 0 by default. Use
+`--windows-first-cb` when the submits start in different places and check
+pass counts before interpreting ratios.

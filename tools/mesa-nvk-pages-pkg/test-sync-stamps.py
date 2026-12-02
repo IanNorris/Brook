@@ -149,15 +149,15 @@ int main(int argc, char **argv)
 
    /* empty-pair record prints an empty event list; labels are named */
    struct nvk_brook_stamp_meta m4[2] = {
-      { NVK_BROOK_STAMP_CE_COPY_IMAGE, NVK_BROOK_STAMP_ENG_COPY, 0, -1, 0 },
-      { NVK_BROOK_STAMP_CE_COPY_IMAGE, NVK_BROOK_STAMP_ENG_COPY, 0, 0, 17 },
+      { NVK_BROOK_STAMP_DISPATCH, NVK_BROOK_STAMP_ENG_COMPUTE, 0, -1, 15 },
+      { NVK_BROOK_STAMP_DISPATCH, NVK_BROOK_STAMP_ENG_COMPUTE, 0, 0, 17 },
    };
    CHECK(nvk_brook_stamp_ring_reserve(&ring, 2, &a, &t));
    gpu_write(&ring, a, t, base);
    gpu_write(&ring, a + 1, t + 1, base + 31000);
    struct nvk_brook_stamp_record r4 = {
       .first_abs = a, .count = 2, .first_token = t, .submit = 9,
-      .frame = 4, .cb = 0, .meta = m4, .cpu_ns = 777,
+      .frame = 4, .cb = 0, .submit_cb = 3, .meta = m4, .cpu_ns = 777,
    };
    CHECK(nvk_brook_stamp_record_status(&ring, &r4) == NVK_BROOK_STAMP_COMPLETE);
    nvk_brook_stamp_record_print(out, &ring, &r4, "0.1");
@@ -181,13 +181,18 @@ def main():
     with tempfile.TemporaryDirectory() as d:
         d = pathlib.Path(d)
         for path, text in files.items():
-            (d / os.path.basename(path)).write_text(text)
+            target = d / path
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(text)
+        subprocess.run(["git", "apply", *["--include=" + path for path in WANT],
+                        str(HERE / "nvk-breadcrumbs.patch")], cwd=d, check=True)
+        ring_dir = (d / WANT[0]).parent
         (d / "harness.c").write_text(HARNESS)
         cc = os.environ.get("CC", "cc")
         exe = d / "harness"
         subprocess.run([cc, "-std=c11", "-Wall", "-Wextra", "-Werror",
                         "-fsanitize=address,undefined", "-g",
-                        "-I", str(d), str(d / "nvk_brook_stamp_ring.c"),
+                        "-I", str(ring_dir), str(ring_dir / "nvk_brook_stamp_ring.c"),
                         str(d / "harness.c"), "-o", str(exe)], check=True)
         out = d / "out.jsonl"
         subprocess.run([str(exe), str(out)], check=True)
@@ -204,7 +209,8 @@ def main():
         ["cb", 0, 0.0, 110.25, "3d"],
     ], a["ev"]
     # the optional 6th element is the API op index (only printed when set)
-    assert b["q"] == "0.1" and b["ev"] == [["ce_img", 0, 0.0, 31.0, "ce", 17]], b
+    assert b["q"] == "0.1" and b["ev"] == [["disp", 0, 0.0, 31.0, "cs", 17, 15]], b
+    assert b["s_cb"] == 3, b
     assert a["fmt"] == 2 and b["fmt"] == 2
     # t1 = the CB's last stamp (GPU ns); cpu_ns = driver submit (CLOCK_MONOTONIC), omitted when unknown
     assert a["t1"] == 1000000000 + 110250 and "cpu_ns" not in a, a

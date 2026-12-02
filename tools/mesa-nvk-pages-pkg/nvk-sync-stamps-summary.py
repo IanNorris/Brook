@@ -60,7 +60,7 @@ def summarise(recs, skip):
         sums = collections.Counter()
         counts = collections.Counter()
         cb_ms = 0.0
-        for label, _pass, _start, dt, _eng in r["ev"]:
+        for label, _pass, _start, dt, _eng, *_ in r["ev"]:
             k = kind_of(label)
             if k == "cb":
                 cb_ms = dt / 1000.0

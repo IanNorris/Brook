@@ -1,0 +1,544 @@
+diff --git a/src/nouveau/vulkan/meson.build b/src/nouveau/vulkan/meson.build
+index d33be7c..a2e8d10 100644
+--- a/src/nouveau/vulkan/meson.build
++++ b/src/nouveau/vulkan/meson.build
+@@ -97,6 +97,17 @@ nvk_entrypoints = custom_target(
+   depend_files : vk_entrypoints_gen_depend_files,
+ )
+ 
++nvk_brook_cmds = custom_target(
++  'nvk_brook_cmds',
++  input : [files('nvk_brook_cmd_gen.py'), vk_api_xml],
++  output : 'nvk_brook_cmds.c',
++  command : [prog_python, '-B', '@INPUT0@', '@INPUT1@',
++             with_vulkan_beta.to_string(), '@OUTPUT@'],
++  env : {'PYTHONPATH': meson.current_source_dir() / '../../vulkan/util'},
++  depend_files : [vk_entrypoints_gen, vk_entrypoints_gen_depend_files,
++                  '../../vulkan/util/vk_entrypoints.py'],
++)
++
+ nvkcl_spv = custom_target(
+   input : nvkcl_files,
+   output : 'nvkcl.spv',
+@@ -141,6 +152,7 @@ libnvk = static_library(
+   'nvk',
+   [
+     nvk_entrypoints,
++    nvk_brook_cmds,
+     cl_generated,
+     nvk_files,
+     nvkcl,
+diff --git a/src/nouveau/vulkan/nvk_brook_cmd_gen.py b/src/nouveau/vulkan/nvk_brook_cmd_gen.py
+new file mode 100644
+index 0000000..8ae2c38
+--- /dev/null
++++ b/src/nouveau/vulkan/nvk_brook_cmd_gen.py
+@@ -0,0 +1,69 @@
++# SPDX-License-Identifier: MIT
++"""Wrap the public vkCmd entrypoints to count application commands."""
++import sys
++
++from vk_entrypoints import get_entrypoints_from_xml
++
++
++def guarded(entry, lines):
++    if entry.guard:
++        yield f"#ifdef {entry.guard}"
++    yield from lines
++    if entry.guard:
++        yield "#endif"
++
++
++def command_kind(name):
++    if name.startswith("CmdDispatch"):
++        return "NVK_BROOK_API_DISPATCH"
++    if name.startswith("CmdBlit"):
++        return "NVK_BROOK_API_BLIT"
++    if name.startswith("CmdClear") or name == "CmdFillBuffer":
++        return "NVK_BROOK_API_CLEAR"
++    if name.startswith("CmdResolve") or name == "CmdUpdateBuffer":
++        return "NVK_BROOK_API_COPY"
++    return "NVK_BROOK_API_OTHER"
++
++
++def wrapper(entry):
++    handle = entry.params[0].name
++    ret = entry.return_type
++    yield f"static VKAPI_ATTR {ret} VKAPI_CALL"
++    yield f"brook_{entry.name}({entry.decl_params()})"
++    yield "{"
++    yield f"   VK_FROM_HANDLE(nvk_cmd_buffer, brook_cmd, {handle});"
++    yield "   struct nvk_device *brook_dev = nvk_cmd_buffer_device(brook_cmd);"
++    yield f"   nvk_brook_api_enter(brook_cmd, {command_kind(entry.name)});"
++    result = f"{ret} brook_result = " if ret != "void" else ""
++    yield f"   {result}brook_dev->brook->cmd_dispatch.{entry.name}({entry.call_params()});"
++    yield "   nvk_brook_api_leave(brook_cmd);"
++    if result:
++        yield "   return brook_result;"
++    yield "}"
++
++
++def main(xml, beta, output):
++    entries = [
++        entry for entry in get_entrypoints_from_xml([xml], beta == "true")
++        if entry.alias is None and entry.name.startswith("Cmd")
++        and entry.params[0].type == "VkCommandBuffer"
++    ]
++    with open(output, "w") as out:
++        def emit(lines):
++            for line in lines:
++                print(line, file=out)
++
++        emit(['#include "nvk_cmd_buffer.h"', '#include "nvk_device.h"'])
++        for entry in entries:
++            emit(guarded(entry, wrapper(entry)))
++        emit(["void", "nvk_brook_wrap_cmds(struct nvk_device *dev)", "{",
++              "   struct vk_device_dispatch_table *table = &dev->vk.dispatch_table;",
++              "   dev->brook->cmd_dispatch = *table;"])
++        for entry in entries:
++            emit(guarded(entry, [f"   if (table->{entry.name})",
++                                 f"      table->{entry.name} = brook_{entry.name};"]))
++        emit(["}"])
++
++
++if __name__ == "__main__":
++    main(*sys.argv[1:])
+diff --git a/src/nouveau/vulkan/nvk_brook_stamp_ring.c b/src/nouveau/vulkan/nvk_brook_stamp_ring.c
+index 35caaf0..453efb0 100644
+--- a/src/nouveau/vulkan/nvk_brook_stamp_ring.c
++++ b/src/nouveau/vulkan/nvk_brook_stamp_ring.c
+@@ -12,6 +12,11 @@ static const char *const label_names[NVK_BROOK_STAMP_LABEL_COUNT] = {
+    [NVK_BROOK_STAMP_BARRIER] = "bar",
+    [NVK_BROOK_STAMP_WAIT_EVENTS] = "wev",
+    [NVK_BROOK_STAMP_RENDER_PASS] = "rp",
++   [NVK_BROOK_STAMP_SET_EVENT] = "sev",
++   [NVK_BROOK_STAMP_DISPATCH] = "disp",
++   [NVK_BROOK_STAMP_BLIT] = "blit",
++   [NVK_BROOK_STAMP_CLEAR] = "clear",
++   [NVK_BROOK_STAMP_COPY] = "copy",
+    [NVK_BROOK_STAMP_CE_COPY_IMAGE] = "ce_img",
+    [NVK_BROOK_STAMP_CE_COPY_BUFFER] = "ce_buf",
+    [NVK_BROOK_STAMP_CE_COPY_BUF_TO_IMG] = "ce_b2i",
+@@ -19,7 +24,7 @@ static const char *const label_names[NVK_BROOK_STAMP_LABEL_COUNT] = {
+    [NVK_BROOK_STAMP_META_COPY_IMAGE] = "mcopy",
+ };
+ 
+-static const char *const engine_names[] = { "3d", "cs", "ce" };
++static const char *const engine_names[] = { "3d", "cs", "ce", "host" };
+ 
+ const char *
+ nvk_brook_stamp_label_name(unsigned label)
+@@ -105,6 +110,7 @@ nvk_brook_stamp_record_print(FILE *f,
+               ",\"sub\":%" PRIu64 ",\"t0\":%" PRIu64 ",\"fmt\":%d",
+            queue_name, rec->frame, rec->cb, rec->submit, t0,
+            NVK_BROOK_STAMP_FORMAT);
++   fprintf(f, ",\"s_cb\":%" PRIu32, rec->submit_cb);
+    if (rec->cpu_ns != 0)
+       fprintf(f, ",\"cpu_ns\":%" PRIu64, rec->cpu_ns);
+    /* GPU time of the CB's last stamp (end of the CB on its engine). */
+@@ -122,13 +128,16 @@ nvk_brook_stamp_record_print(FILE *f,
+       const uint64_t ta = stamp_ts(ring, rec, i);
+       const double start_us = ((double)(int64_t)(tb - t0)) / 1000.0;
+       const double dt_us = ((double)(int64_t)(ta - tb)) / 1000.0;
+-      const unsigned eng = m->engine < 3 ? m->engine : 0;
++      const unsigned eng = m->engine < 4 ? m->engine : 0;
+ 
+       fprintf(f, "%s[\"%s\",%u,%.3f,%.3f,\"%s\"",
+               first ? "" : ",", nvk_brook_stamp_label_name(m->label),
+               (unsigned)m->pass, start_us, dt_us, engine_names[eng]);
+-      if (m->op != 0)
++      const uint32_t begin_op = rec->meta[m->pair].op;
++      if (m->op != 0 || begin_op != 0)
+          fprintf(f, ",%u", m->op);
++      if (begin_op != m->op)
++         fprintf(f, ",%u", begin_op);
+       fprintf(f, "]");
+       first = false;
+    }
+diff --git a/src/nouveau/vulkan/nvk_brook_stamp_ring.h b/src/nouveau/vulkan/nvk_brook_stamp_ring.h
+index 56ef547..2c22a2e 100644
+--- a/src/nouveau/vulkan/nvk_brook_stamp_ring.h
++++ b/src/nouveau/vulkan/nvk_brook_stamp_ring.h
+@@ -30,6 +30,11 @@ enum nvk_brook_stamp_label {
+    NVK_BROOK_STAMP_BARRIER,
+    NVK_BROOK_STAMP_WAIT_EVENTS,
+    NVK_BROOK_STAMP_RENDER_PASS,
++   NVK_BROOK_STAMP_SET_EVENT,
++   NVK_BROOK_STAMP_DISPATCH,
++   NVK_BROOK_STAMP_BLIT,
++   NVK_BROOK_STAMP_CLEAR,
++   NVK_BROOK_STAMP_COPY,
+    NVK_BROOK_STAMP_CE_COPY_IMAGE,
+    NVK_BROOK_STAMP_CE_COPY_BUFFER,
+    NVK_BROOK_STAMP_CE_COPY_BUF_TO_IMG,
+@@ -43,6 +48,7 @@ enum nvk_brook_stamp_engine {
+    NVK_BROOK_STAMP_ENG_3D = 0,   /* front end (NONE) or end of pipe (ALL) */
+    NVK_BROOK_STAMP_ENG_COMPUTE,  /* after preceding compute work */
+    NVK_BROOK_STAMP_ENG_COPY,     /* after preceding copy-engine work */
++   NVK_BROOK_STAMP_ENG_HOST,     /* FIFO release, no WFI */
+ };
+ 
+ struct nvk_brook_stamp_meta {
+@@ -72,6 +78,7 @@ struct nvk_brook_stamp_record {
+    uint32_t first_token;
+    uint64_t submit;      /* queue submit ordinal */
+    uint32_t frame;       /* device present count at submit */
++   uint32_t submit_cb;   /* zero-based index in this submit */
+    uint32_t cb;          /* command-buffer ordinal within the frame */
+    struct nvk_brook_stamp_meta *meta; /* count entries, owned */
+    uint64_t cpu_ns;      /* CLOCK_MONOTONIC at driver submit, 0 = unknown */
+diff --git a/src/nouveau/vulkan/nvk_brook_sync.c b/src/nouveau/vulkan/nvk_brook_sync.c
+index d85d80e..5610149 100644
+--- a/src/nouveau/vulkan/nvk_brook_sync.c
++++ b/src/nouveau/vulkan/nvk_brook_sync.c
+@@ -22,6 +22,7 @@
+ #include "util/u_debug.h"
+ #include "util/os_time.h"
+ 
++#include "nv_push_cl906f.h"
+ #include "nv_push_cl9097.h"
+ #include "nv_push_cl90b5.h"
+ #include "nv_push_cla0c0.h"
+@@ -30,6 +31,7 @@
+ #include <stdlib.h>
+ #include <unistd.h>
+ 
++DEBUG_GET_ONCE_BOOL_OPTION(brook_breadcrumbs, "NVK_BROOK_BREADCRUMBS", false)
+ DEBUG_GET_ONCE_BOOL_OPTION(brook_sync_stamps, "NVK_BROOK_SYNC_STAMPS", false)
+ DEBUG_GET_ONCE_OPTION(brook_sync_stamps_out, "NVK_BROOK_SYNC_STAMPS_OUT", NULL)
+ DEBUG_GET_ONCE_NUM_OPTION(brook_sync_stamps_every,
+@@ -47,7 +49,8 @@ DEBUG_GET_ONCE_BOOL_OPTION(brook_att_nowfi, "NVK_BROOK_ATT_NOWFI", false)
+ bool
+ nvk_brook_sync_stamps(void)
+ {
+-   return debug_get_option_brook_sync_stamps();
++   return debug_get_option_brook_sync_stamps() ||
++          debug_get_option_brook_breadcrumbs();
+ }
+ 
+ uint64_t
+@@ -134,6 +137,11 @@ nvk_brook_cmd_reset(struct nvk_cmd_buffer *cmd)
+    struct nvk_brook_cmd_state *st = &cmd->brook;
+    util_dynarray_clear(&st->sites);
+    st->stamps = false;
++   st->breadcrumbs = false;
++   st->api_depth = 0;
++   st->api_op = 0;
++   st->dispatch_open = -1;
++   st->api_open = -1;
+    st->pass = 0;
+    st->rp_depth = 0;
+    st->cb_open = -1;
+@@ -172,7 +180,25 @@ nvk_brook_stamp(struct nvk_cmd_buffer *cmd,
+    uint32_t *site_dw;
+    uint8_t engine;
+ 
+-   switch (subc) {
++   const bool front_end = st->breadcrumbs &&
++      (label == NVK_BROOK_STAMP_BARRIER ||
++       label == NVK_BROOK_STAMP_WAIT_EVENTS ||
++       label == NVK_BROOK_STAMP_SET_EVENT);
++   if (front_end) {
++      /* Use the host FIFO so a compute/copy report cannot drain the work
++       * before the opening sample. This keeps the previous subchannel. */
++      __push_mthd(p, subc, NV906F_SEMAPHOREA);
++      site_dw = p->end;
++      P_NV906F_SEMAPHOREA(p, addr >> 32);
++      P_NV906F_SEMAPHOREB(p, (uint32_t)addr >> 2);
++      P_NV906F_SEMAPHOREC(p, 0);
++      P_NV906F_SEMAPHORED(p, {
++         .operation = OPERATION_RELEASE,
++         .release_wfi = RELEASE_WFI_DIS,
++         .release_size = RELEASE_SIZE_16BYTE,
++      });
++      engine = NVK_BROOK_STAMP_ENG_HOST;
++   } else switch (subc) {
+    case SUBC_NV9097:
+       P_MTHD(p, NV9097, SET_REPORT_SEMAPHORE_A);
+       site_dw = p->end;
+@@ -237,6 +263,7 @@ nvk_brook_stamp(struct nvk_cmd_buffer *cmd,
+          .engine = engine,
+          .pass = pass,
+          .pair = pair,
++         .op = st->breadcrumbs ? st->api_op : 0,
+       },
+    };
+    util_dynarray_append(&st->sites, site);
+@@ -254,14 +281,71 @@ nvk_brook_cmd_begin(struct nvk_cmd_buffer *cmd,
+    st->stamps = dev->brook != NULL && dev->brook->gpu &&
+                 cmd->vk.level == VK_COMMAND_BUFFER_LEVEL_PRIMARY &&
+                 !(info->flags & VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT);
++   st->breadcrumbs = st->stamps && debug_get_option_brook_breadcrumbs();
+    if (st->stamps)
+       st->cb_open = nvk_brook_stamp(cmd, NVK_BROOK_STAMP_CB, -1, false, -1);
+ }
+ 
++static void
++brook_end_dispatch_run(struct nvk_cmd_buffer *cmd)
++{
++   struct nvk_brook_cmd_state *st = &cmd->brook;
++   if (st->dispatch_open < 0)
++      return;
++
++   nvk_brook_stamp(cmd, NVK_BROOK_STAMP_DISPATCH, st->dispatch_open, true,
++                   SUBC_NV90C0);
++   st->dispatch_open = -1;
++}
++
++void
++nvk_brook_api_enter(struct nvk_cmd_buffer *cmd, enum nvk_brook_api_kind kind)
++{
++   struct nvk_brook_cmd_state *st = &cmd->brook;
++   if (!st->breadcrumbs || st->api_depth++ != 0)
++      return;
++
++   if (kind != NVK_BROOK_API_DISPATCH)
++      brook_end_dispatch_run(cmd);
++   st->api_op++;
++
++   switch (kind) {
++   case NVK_BROOK_API_DISPATCH:
++      if (st->dispatch_open < 0)
++         st->dispatch_open = nvk_brook_stamp(cmd, NVK_BROOK_STAMP_DISPATCH,
++                                             -1, false, SUBC_NV90C0);
++      return;
++   case NVK_BROOK_API_BLIT:
++      st->api_label = NVK_BROOK_STAMP_BLIT;
++      break;
++   case NVK_BROOK_API_CLEAR:
++      st->api_label = NVK_BROOK_STAMP_CLEAR;
++      break;
++   case NVK_BROOK_API_COPY:
++      st->api_label = NVK_BROOK_STAMP_COPY;
++      break;
++   default:
++      return;
++   }
++   st->api_open = nvk_brook_stamp(cmd, st->api_label, -1, false, -1);
++}
++
++void
++nvk_brook_api_leave(struct nvk_cmd_buffer *cmd)
++{
++   struct nvk_brook_cmd_state *st = &cmd->brook;
++   if (!st->breadcrumbs || --st->api_depth != 0 || st->api_open < 0)
++      return;
++
++   nvk_brook_stamp(cmd, st->api_label, st->api_open, true, -1);
++   st->api_open = -1;
++}
++
+ void
+ nvk_brook_cmd_end(struct nvk_cmd_buffer *cmd)
+ {
+    struct nvk_brook_cmd_state *st = &cmd->brook;
++   brook_end_dispatch_run(cmd);
+    if (st->stamps && st->cb_open >= 0)
+       nvk_brook_stamp(cmd, NVK_BROOK_STAMP_CB, st->cb_open, true, -1);
+ }
+@@ -589,6 +673,8 @@ nvk_brook_sync_device_init(struct nvk_device *dev)
+    bd->cal_ok = bd->drm_fd >= 0;
+ 
+    dev->brook = bd;
++   if (debug_get_option_brook_breadcrumbs())
++      nvk_brook_wrap_cmds(dev);
+ 
+    FILE *out = wsi_brook_trace_file();
+    wsi_brook_trace_lock();
+@@ -761,7 +847,8 @@ brook_patch_site(const struct nvk_brook_stamp_site *site,
+ {
+    uint32_t *dw = (uint32_t *)site->mem->map + site->dw;
+    dw[0] = (uint32_t)(addr >> 32);
+-   dw[1] = (uint32_t)addr;
++   dw[1] = site->meta.engine == NVK_BROOK_STAMP_ENG_HOST ?
++      (uint32_t)addr & ~3u : (uint32_t)addr;
+    dw[2] = token;
+    nvkmd_mem_sync_map_to_gpu(site->mem, (uint64_t)site->dw * 4, 12);
+ }
+@@ -769,7 +856,8 @@ brook_patch_site(const struct nvk_brook_stamp_site *site,
+ #define BROOK_MAX_PENDING_RECORDS 16384
+ 
+ void
+-nvk_brook_sync_queue_cmd(struct nvk_queue *queue, struct nvk_cmd_buffer *cmd)
++nvk_brook_sync_queue_cmd(struct nvk_queue *queue, struct nvk_cmd_buffer *cmd,
++                         uint32_t submit_cb)
+ {
+    struct nvk_brook_sync_queue *bq = queue->brook;
+    if (bq == NULL)
+@@ -777,8 +865,7 @@ nvk_brook_sync_queue_cmd(struct nvk_queue *queue, struct nvk_cmd_buffer *cmd)
+ 
+    const uint32_t n = util_dynarray_num_elements(&cmd->brook.sites,
+                                                  struct nvk_brook_stamp_site);
+-   if (n == 0)
+-      return;
++
+ 
+    struct nvk_device *dev = nvk_queue_device(queue);
+    struct nvk_brook_sync_dev *bd = dev->brook;
+@@ -793,6 +880,12 @@ nvk_brook_sync_queue_cmd(struct nvk_queue *queue, struct nvk_cmd_buffer *cmd)
+       bq->frame_cb = 0;
+    }
+ 
++   const uint32_t frame_cb = bq->frame_cb++;
++   if (n == 0) {
++      simple_mtx_unlock(&bq->mutex);
++      return;
++   }
++
+    if (util_dynarray_num_elements(&bq->records,
+                                   struct nvk_brook_stamp_record) >=
+        BROOK_MAX_PENDING_RECORDS) {
+@@ -812,7 +905,6 @@ nvk_brook_sync_queue_cmd(struct nvk_queue *queue, struct nvk_cmd_buffer *cmd)
+       for (uint32_t i = 0; i < n; i++)
+          brook_patch_site(&sites[i], bd->dummy->va->addr, 0);
+       bq->skipped++;
+-      bq->frame_cb++;
+       simple_mtx_unlock(&bq->mutex);
+       __sync_synchronize();
+       return;
+@@ -835,7 +927,8 @@ nvk_brook_sync_queue_cmd(struct nvk_queue *queue, struct nvk_cmd_buffer *cmd)
+       .first_token = first_token,
+       .submit = bq->submits,
+       .frame = frame,
+-      .cb = bq->frame_cb++,
++      .cb = frame_cb,
++      .submit_cb = submit_cb,
+       .meta = meta,
+       .cpu_ns = cpu_ns,
+    };
+diff --git a/src/nouveau/vulkan/nvk_brook_sync.h b/src/nouveau/vulkan/nvk_brook_sync.h
+index 3418eb2..4a3bfac 100644
+--- a/src/nouveau/vulkan/nvk_brook_sync.h
++++ b/src/nouveau/vulkan/nvk_brook_sync.h
+@@ -28,6 +28,7 @@
+ #define NVK_BROOK_SYNC_H 1
+ 
+ #include "nvk_private.h"
++#include "vk_dispatch_table.h"
+ #include "nvk_brook_stamp_ring.h"
+ 
+ #include "util/simple_mtx.h"
+@@ -58,6 +59,12 @@ struct nvk_brook_stamp_site {
+ 
+ struct nvk_brook_cmd_state {
+    bool stamps;
++   bool breadcrumbs;
++   unsigned api_depth;
++   uint32_t api_op;
++   int32_t dispatch_open;
++   int32_t api_open;
++   uint8_t api_label;
+    uint16_t pass;
+    uint8_t rp_depth;
+    int32_t rp_open[NVK_BROOK_MAX_RP_DEPTH];
+@@ -88,6 +95,18 @@ nvk_brook_cmd_stamping(const struct nvk_brook_cmd_state *st)
+    return st->stamps;
+ }
+ 
++enum nvk_brook_api_kind {
++   NVK_BROOK_API_OTHER,
++   NVK_BROOK_API_DISPATCH,
++   NVK_BROOK_API_BLIT,
++   NVK_BROOK_API_CLEAR,
++   NVK_BROOK_API_COPY,
++};
++
++void nvk_brook_wrap_cmds(struct nvk_device *dev);
++void nvk_brook_api_enter(struct nvk_cmd_buffer *cmd, enum nvk_brook_api_kind kind);
++void nvk_brook_api_leave(struct nvk_cmd_buffer *cmd);
++
+ void nvk_brook_rp_begin(struct nvk_cmd_buffer *cmd);
+ void nvk_brook_rp_end(struct nvk_cmd_buffer *cmd);
+ 
+@@ -105,6 +124,7 @@ void nvk_brook_events_forget(struct nvk_cmd_buffer *cmd);
+ /* Exists when frame stamps are on (NVK_BROOK_FRAME_STAMPS or _SYNC_STAMPS).
+  * Output goes to the shared stamp log (vulkan/wsi/wsi_brook_trace.h). */
+ struct nvk_brook_sync_dev {
++   struct vk_device_dispatch_table cmd_dispatch;
+    struct nvkmd_mem *dummy;  /* unpatched stamps land here (gpu only) */
+    uint32_t frame;           /* presents seen on this device */
+    uint32_t every;           /* sync_dump: dump every N submits per queue */
+@@ -138,7 +158,7 @@ VkResult nvk_brook_sync_queue_init(struct nvk_queue *queue);
+ void nvk_brook_sync_queue_finish(struct nvk_queue *queue);
+ /* Before the CB's pushes are executed. */
+ void nvk_brook_sync_queue_cmd(struct nvk_queue *queue,
+-                              struct nvk_cmd_buffer *cmd);
++                              struct nvk_cmd_buffer *cmd, uint32_t submit_cb);
+ /* After a successful submit. */
+ void nvk_brook_sync_queue_submitted(struct nvk_queue *queue);
+ 
+diff --git a/src/nouveau/vulkan/nvk_cmd_buffer.c b/src/nouveau/vulkan/nvk_cmd_buffer.c
+index 74ee6b4..ec5a759 100644
+--- a/src/nouveau/vulkan/nvk_cmd_buffer.c
++++ b/src/nouveau/vulkan/nvk_cmd_buffer.c
+@@ -810,9 +810,11 @@ nvk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
+       nvk_brook_stamp(cmd, NVK_BROOK_STAMP_BARRIER, -1, false, -1);
+ 
+    nvk_cmd_flush_wait_dep(cmd, pDependencyInfo, true);
+-   nvk_cmd_invalidate_deps(cmd, 1, pDependencyInfo);
++   if (stamp >= 0 && cmd->brook.breadcrumbs)
++      nvk_brook_stamp(cmd, NVK_BROOK_STAMP_BARRIER, stamp, false, -1);
+ 
+-   if (stamp >= 0)
++   nvk_cmd_invalidate_deps(cmd, 1, pDependencyInfo);
++   if (stamp >= 0 && !cmd->brook.breadcrumbs)
+       nvk_brook_stamp(cmd, NVK_BROOK_STAMP_BARRIER, stamp, false, -1);
+ }
+ 
+diff --git a/src/nouveau/vulkan/nvk_event.c b/src/nouveau/vulkan/nvk_event.c
+index 36af4c6..8506007 100644
+--- a/src/nouveau/vulkan/nvk_event.c
++++ b/src/nouveau/vulkan/nvk_event.c
+@@ -220,7 +220,11 @@ nvk_CmdSetEvent2(VkCommandBuffer commandBuffer,
+    VkPipelineStageFlags2 stages =
+       vk_collect_dependency_info_src_stages(pDependencyInfo);
+ 
++   const int32_t stamp = cmd->brook.breadcrumbs ?
++      nvk_brook_stamp(cmd, NVK_BROOK_STAMP_SET_EVENT, -1, false, -1) : -1;
+    nvk_event_report_semaphore(cmd, stages, event->addr, VK_EVENT_SET);
++   if (stamp >= 0)
++      nvk_brook_stamp(cmd, NVK_BROOK_STAMP_SET_EVENT, stamp, false, -1);
+    nvk_brook_event_set(cmd, event);
+ }
+ 
+@@ -280,9 +284,11 @@ nvk_CmdWaitEvents2(VkCommandBuffer commandBuffer,
+       }
+    }
+ 
+-   nvk_cmd_invalidate_deps(cmd, eventCount, pDependencyInfos);
++   if (stamp >= 0 && cmd->brook.breadcrumbs)
++      nvk_brook_stamp(cmd, NVK_BROOK_STAMP_WAIT_EVENTS, stamp, false, -1);
+ 
+-   if (stamp >= 0)
++   nvk_cmd_invalidate_deps(cmd, eventCount, pDependencyInfos);
++   if (stamp >= 0 && !cmd->brook.breadcrumbs)
+       nvk_brook_stamp(cmd, NVK_BROOK_STAMP_WAIT_EVENTS, stamp, false, -1);
+ }
+ 
+diff --git a/src/nouveau/vulkan/nvk_queue.c b/src/nouveau/vulkan/nvk_queue.c
+index d290612..475dbf7 100644
+--- a/src/nouveau/vulkan/nvk_queue.c
++++ b/src/nouveau/vulkan/nvk_queue.c
+@@ -250,7 +250,7 @@ nvk_queue_submit_exec(struct nvk_queue *queue,
+          container_of(submit->command_buffers[i], struct nvk_cmd_buffer, vk);
+ 
+       /* Brook NVK_BROOK_SYNC_STAMPS: point this CB's stamps at ring slots */
+-      nvk_brook_sync_queue_cmd(queue, cmd);
++      nvk_brook_sync_queue_cmd(queue, cmd, i);
+ 
+       const uint32_t max_execs =
+          util_dynarray_num_elements(&cmd->pushes, struct nvk_cmd_push);
+diff --git a/src/vulkan/wsi/wsi_brook_trace.c b/src/vulkan/wsi/wsi_brook_trace.c
+index 55cb600..602e76a 100644
+--- a/src/vulkan/wsi/wsi_brook_trace.c
++++ b/src/vulkan/wsi/wsi_brook_trace.c
+@@ -102,7 +102,8 @@ brook_atfork_child(void)
+ static void
+ brook_init(void)
+ {
+-   if (!env_on("NVK_BROOK_FRAME_STAMPS") && !env_on("NVK_BROOK_SYNC_STAMPS"))
++   if (!env_on("NVK_BROOK_FRAME_STAMPS") && !env_on("NVK_BROOK_SYNC_STAMPS") &&
++       !env_on("NVK_BROOK_BREADCRUMBS"))
+       return;
+ 
+    uint64_t slots = env_num("NVK_BROOK_FRAME_STAMPS_SLOTS", 65536, 1024,
