@@ -12,15 +12,24 @@
 
 namespace brook {
 namespace {
-// At most 32 MiB retained output + 8 MiB request bodies per boot. IDs remain
-// reserved until reboot so an old commit can never execute a second process.
+// Bound live requests and retained results to 32 MiB of output plus 8 MiB
+// of requests. Keep a separate bounded window of recently evicted IDs.
 constexpr uint32_t MaxJobs=256,MaxActive=8,Retain=65536;
+constexpr uint32_t EvictedIds=1024;
+char evicted[EvictedIds][33]{};
+uint32_t nextEvicted=0;
+uint64_t accessClock=0;
 static_assert(DebugJobMaxTaskLimit<MAX_PROCESSES,"debug budget must fit the PID pool");
 enum class State { Uploading,Queued,Running,Complete,Failed };
-struct Output { char* bytes;uint64_t total,fullWaits;bool eof; };
+struct Output {
+    char* bytes;
+    uint64_t total,fullWaits,fetched;
+    bool eof,fetchedEof;
+};
 struct Job {
     char id[33];State state;uint8_t* request;uint32_t size,received;
     uint16_t pid;uint64_t incarnation;uint64_t tag;
+    uint64_t lastAccess;
     bool leaderExited,waited,terminateRequested;int waitStatus;
     uint32_t tasks,groupTasks;
     Output output[2];
@@ -72,6 +81,29 @@ void Status(const Job& job) {
     if (job.error) {Send(",\"error\":\"");Send(job.error);Send("\"");}
     Send("}\n");
 }
+bool Recyclable(const Job& job) {
+    return (job.state==State::Complete || job.state==State::Failed) &&
+           job.output[0].fetchedEof && job.output[1].fetchedEof;
+}
+bool WasEvicted(const char* id) {
+    for(const auto& old:evicted)
+        if(old[0] && !strcmp(old,id))return true;
+    return false;
+}
+void Recycle(Job& job) {
+    memcpy(evicted[nextEvicted],job.id,sizeof(job.id));
+    nextEvicted=(nextEvicted+1)%EvictedIds;
+    kfree(job.request);
+    kfree(job.output[0].bytes);
+    kfree(job.output[1].bytes);
+    job={};
+}
+void Fail(Job& job,const char* error) {
+    Guard guard;
+    job.error=error;
+    job.output[0].eof=job.output[1].eof=true;
+    job.state=State::Failed;
+}
 int Hex(char c) {return c>='0' && c<='9'?c-'0':c>='a' && c<='f'?c-'a'+10:-1;}
 bool Decimal(const char* text,uint64_t* out) {
     if (!*text) return false;
@@ -104,13 +136,13 @@ void Worker(void* argument) {
     auto& job=*static_cast<Job*>(argument);
     DebugJobRequest request{};
     if (!DebugJobDecode(job.request,job.size,&request)) {
-        Guard guard;job.error="Invalid structured request";job.state=State::Failed;return;
+        Fail(job,"Invalid structured request");return;
     }
     auto* out=PipeBufferCreate(PIPE_BUF_DEFAULT_SIZE);
     auto* err=PipeBufferCreate(PIPE_BUF_DEFAULT_SIZE);
     if (!out || !err) {
         PipeBufferDestroy(out);PipeBufferDestroy(err);
-        Guard guard;job.error="Pipe allocation failed";job.state=State::Failed;return;
+        Fail(job,"Pipe allocation failed");return;
     }
     out->readers=out->writers=1;err->readers=err->writers=1;
     FdEntry fds[3]{};fds[0].type=FdType::DevNull;
@@ -121,7 +153,7 @@ void Worker(void* argument) {
                                   request.envc,request.env,request.uid,fds,job.tag);
     if (!child) {
         PipeBufferDestroy(out);PipeBufferDestroy(err);
-        Guard guard;job.error="Executable, cwd or process creation failed";job.state=State::Failed;return;
+        Fail(job,"Executable, cwd or process creation failed");return;
     }
     child->parentPid=ProcessCurrent()->tgid;
     {Guard guard;job.pid=child->pid;job.incarnation=child->incarnation;job.tasks=1;job.groupTasks=1;job.state=State::Running;}
@@ -138,7 +170,6 @@ void Worker(void* argument) {
           job.tasks=snapshot.liveTasks;job.groupTasks=snapshot.originalGroupTasks;
           if (wait==1) {job.waited=true;job.waitStatus=result.status;}
           complete=job.waited && !job.tasks && job.output[0].eof && job.output[1].eof;
-          if (complete) job.state=State::Complete;
         }
         if (complete) break;
         SchedulerSleepMs(10);
@@ -150,6 +181,9 @@ void Worker(void* argument) {
         SpinLockAcquire(&pipe->lock);pipe->writerWaiter=nullptr;SpinLockRelease(&pipe->lock);
         PipeReleaseEnd(pipe,false);
     }
+    // Publish the terminal state after the worker's final use of the job.
+    Guard guard;
+    job.state=State::Complete;
 }
 } // namespace
 
@@ -173,7 +207,7 @@ bool DebugJobHandleCommand(const char* command) {
     }
     if(*at || !count) {Error("Invalid fields");return true;}
     if(count==1 && !strcmp(args[0],"caps")) {
-        char boot[33];DebugEpochCopy(boot);Send("{\"boot_id\":\"");Send(boot);Send("\",\"job_api\":2,\"terminate_api\":1,\"task_budget_version\":1,\"max_task_limit\":1023,\"max_request_bytes\":32768,\"max_jobs\":256,\"max_active\":8,\"retained_stream_bytes\":65536,\"dedup_retention\":\"until_reboot\",\"stdin\":\"null\",\"auto_window\":false}\n");return true;
+        char boot[33];DebugEpochCopy(boot);Send("{\"boot_id\":\"");Send(boot);Send("\",\"job_api\":2,\"terminate_api\":1,\"task_budget_version\":1,\"max_task_limit\":1023,\"max_request_bytes\":32768,\"max_jobs\":256,\"max_active\":8,\"retained_stream_bytes\":65536,\"dedup_retention\":\"recent\",\"evicted_id_window\":1024,\"stdin\":\"null\",\"auto_window\":false}\n");return true;
     }
     if(count<3 || !DebugEpochMatches(args[count-1])) {Error("Stale guest boot");return true;}
     --count; // All operation reads and writes carry the expected boot epoch.
@@ -184,6 +218,8 @@ bool DebugJobHandleCommand(const char* command) {
         if(!strcmp(jobs[i].id,args[1])) job=&jobs[i];
         if(jobs[i].state==State::Uploading || jobs[i].state==State::Queued || jobs[i].state==State::Running) ++active;
     }
+    if(job) job->lastAccess=++accessClock;
+    if(!job && WasEvicted(args[1])) {Error("Job result expired");return true;}
     if(!strcmp(args[0],"begin") && count==3) {
         uint64_t size;if(!Decimal(args[2],&size) || size<16 || size>DebugJobMaxRequest) {Error("Invalid request size");return true;}
         if(job) {
@@ -191,10 +227,30 @@ bool DebugJobHandleCommand(const char* command) {
             return true;
         }
         if(launchInhibited){Error("Shutdown in progress");return true;}
-        if(!free || active>=MaxActive) {Error("Job capacity exceeded");return true;}
+        if(active>=MaxActive) {Error("Job capacity exceeded");return true;}
+        Job* victim=nullptr;
+        if(!free) {
+            for(auto& candidate:jobs) {
+                if(!Recyclable(candidate) || (victim && candidate.lastAccess>=victim->lastAccess))
+                    continue;
+                DebugJobBudgetSnapshot budget{};
+                if(SchedulerDebugJobBudgetSnapshot(candidate.tag,budget) && budget.reserved)
+                    continue;
+                victim=&candidate;
+            }
+            if(!victim) {Error("Job capacity exceeded");return true;}
+        }
         auto* request=static_cast<uint8_t*>(kmalloc(size));
         if(!request) {Error("Request allocation failed");return true;}
+        if(victim) {
+            if(!SchedulerForgetDebugJobBudget(victim->tag)) {
+                kfree(request);Error("Job capacity exceeded");return true;
+            }
+            Recycle(*victim);
+            free=victim;
+        }
         job=free;memcpy(job->id,args[1],33);job->request=request;job->size=size;
+        job->lastAccess=++accessClock;
         job->tag=uint64_t(job-jobs)+1;job->state=State::Uploading;Status(*job);return true;
     }
     if(!job) {Error("Unknown job");return true;}
@@ -255,8 +311,16 @@ bool DebugJobHandleCommand(const char* command) {
         uint64_t first=output.total>Retain?output.total-Retain:0;
         uint64_t start=offset<first?first:offset;
         uint64_t length=output.total-start;if(length>limit) length=limit;
-        Send("{\"start\":");Number(start);Field("next",start+length);Field("dropped",start-offset);
-        Send(",\"eof\":");Send(output.eof && start+length==output.total?"true":"false");
+        const uint64_t next=start+length;
+        const bool eof=output.eof && next==output.total;
+        // Only advance contiguous coverage. Bytes already overwritten in the
+        // bounded ring are acknowledged as dropped by this reply.
+        if((offset<=output.fetched || offset<=first) && next>=output.fetched) {
+            output.fetched=next;
+            output.fetchedEof=eof;
+        }
+        Send("{\"start\":");Number(start);Field("next",next);Field("dropped",start-offset);
+        Send(",\"eof\":");Send(eof?"true":"false");
         Send(",\"hex\":\"");char encoded[2049];const char* hex="0123456789abcdef";
         for(uint32_t i=0;i<length;++i) {uint8_t c=output.bytes[(start+i)%Retain];encoded[i*2]=hex[c>>4];encoded[i*2+1]=hex[c&15];}
         encoded[length*2]=0;Send(encoded);Send("\"}\n");return true;

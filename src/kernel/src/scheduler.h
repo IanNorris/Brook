@@ -166,6 +166,7 @@ uint16_t SchedulerAllocPid(); // Kernel/internal allocation; returns zero on exh
 uint16_t SchedulerAllocUserPid(); // Holds a birth lease until publish or free.
 uint16_t SchedulerAllocDebugUserPid(uint64_t tag);
 bool SchedulerRegisterDebugJobBudget(uint64_t tag,uint32_t limit);
+bool SchedulerForgetDebugJobBudget(uint64_t tag);
 struct DebugJobBudgetSnapshot { uint32_t limit,reserved,peak,denied; };
 bool SchedulerDebugJobBudgetSnapshot(uint64_t tag,DebugJobBudgetSnapshot& snapshot);
 // Lifecycle coordinator only: close after app-save/close handling, before the

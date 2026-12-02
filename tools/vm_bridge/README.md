@@ -471,11 +471,20 @@ use the separate implemented `vm_launch` tool for semantic launcher activation.
 
 Requests support 1–64 NUL-free arguments, 64 environment overrides and a
 32 KiB total serialized payload, uploaded in bounded checked chunks. Paths
-for the executable and cwd are at most 255 bytes. The guest retains 256 job
-identities per boot, permits eight active/uploading jobs, and retains the last
-64 KiB per stream. Capacity exhaustion is explicit; IDs are never evicted and
-reused. Worst-case retained output/request storage is about 40 MiB, plus active
-pipes and process overhead. The capability handshake reports these limits.
+for the executable and cwd are at most 255 bytes. The guest has 256 job slots,
+permits eight active/uploading jobs, and retains the last 64 KiB per stream.
+When all slots are occupied, a new job reclaims the least recently accessed
+terminal result whose retained stdout and stderr have both been fetched
+through EOF. Capacity errors can still occur when every slot is in use by
+active jobs or unread results. Worst-case retained output/request storage is
+about 40 MiB, plus active pipes and process overhead.
+
+The guest keeps the 1,024 most recently evicted IDs as tombstones. A replay
+of a retained ID returns the same job. A replay of a tombstoned ID returns
+`Job result expired` without launching a process. The capability handshake
+reports `dedup_retention: recent` and the tombstone window. Always use fresh
+identities for new operations. The host's durable request records still
+distinguish retries from new launches.
 
 An optional `task_limit` (1–1023) applies only to a structured job and its
 forked and threaded descendants, including the initial process. It counts PID

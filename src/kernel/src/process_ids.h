@@ -23,6 +23,10 @@ public:
         if(b.registered)return b.limit==limit;
         b.registered=true;b.limit=limit;return true;
     }
+    bool ForgetJob(uint64_t tag) {
+        if(!tag || tag>256 || budgets[tag].reserved)return false;
+        budgets[tag]={};return true;
+    }
     bool JobSnapshot(uint64_t tag,BudgetSnapshot& out) const {
         if(!tag || tag>256 || !budgets[tag].registered)return false;
         const auto& b=budgets[tag];out={b.limit,b.reserved,b.peak,b.denied};return true;
