@@ -92,14 +92,12 @@ struct ProfileSample {
 // ---------------------------------------------------------------------------
 // Per-CPU lock-free ring buffer (single-producer ISR, single-consumer thread)
 // ---------------------------------------------------------------------------
-// Each sample is ~80 bytes with 8 stack frames.
-// 4096 samples per CPU (~2.5 MB total), drained once at end of profiling.
-// Why not continuous drain: DrainToSerial holds the serial lock while
-// busy-waiting on the UART TX FIFO (115200 baud = ~87 µs/byte).  With CS
-// events filling up at hundreds/second the drain takes ~8 s per cycle,
-// starving serial_writer and all direct SerialPrintf callers for ~98% of the
-// profiling window.  Accept ring-buffer overflow instead; the last
-// SAMPLES_PER_CPU events per CPU are always preserved.
+// Writers drop an event if the consumer has not freed enough space. The
+// ordinary file capture drains every 250 ms; the short frame trace keeps its
+// separate deferred-drain behavior so profile I/O is outside the trace.
+static constexpr uint32_t kSamplePeriodMs = 1;
+static constexpr uint32_t kProfileDrainMs = 250;
+static constexpr uint32_t kProfileSyncMs = 5000;
 
 #ifdef BROOK_GPU_SUBMISSION_TIMING
 static constexpr uint32_t SAMPLES_PER_CPU = 32768;
@@ -109,8 +107,8 @@ static constexpr uint32_t SAMPLES_PER_CPU = 4096;
 
 struct PerCpuBuffer {
     ProfileSample samples[SAMPLES_PER_CPU];
-    volatile uint32_t writeIdx;   // ISR increments (mod SAMPLES_PER_CPU)
-    uint32_t          readIdx;    // consumer thread advances
+    uint32_t          writeIdx;   // producer publishes with release ordering
+    uint32_t          readIdx;    // consumer publishes with release ordering
     uint32_t          dropped;    // samples dropped when buffer full
 };
 
@@ -214,7 +212,7 @@ static void TracePoint(unsigned kind, uint16_t pid, uint16_t peer,
     auto& buf = g_cpuBuf[cpu];
     const uint32_t wi = buf.writeIdx;
     const uint32_t next = (wi + 1) % SAMPLES_PER_CPU;
-    if (next == buf.readIdx) {
+    if (next == __atomic_load_n(&buf.readIdx, __ATOMIC_ACQUIRE)) {
         ++buf.dropped;
         return;
     }
@@ -381,10 +379,6 @@ int ProfilerPollThreadSample(uint16_t tid, uint64_t incarnation, ProfilerThreadS
     return -11;
 }
 
-// Sample every Nth tick to reduce data volume.  10 = one sample per 10ms
-// per CPU.  8 CPUs × 100 Hz × 8s = 6400 samples ≈ 100 KB on disk.
-static constexpr uint32_t SAMPLE_DIVIDER = 10;
-
 void ProfilerSample(uint64_t interruptedRip, uint64_t interruptedCs, uint64_t interruptedRbp)
 {
     SampleWatchedThread(interruptedRip, interruptedCs, interruptedRbp);
@@ -405,9 +399,6 @@ void ProfilerSample(uint64_t interruptedRip, uint64_t interruptedCs, uint64_t in
         return;
     }
 
-    // Only sample every Nth tick to keep data small enough for disk write
-    if ((now % SAMPLE_DIVIDER) != 0) return;
-
     uint32_t cpu = SmpCurrentCpuIndex();
     if (cpu >= MAX_PROFILER_CPUS) return;
 
@@ -421,7 +412,7 @@ void ProfilerSample(uint64_t interruptedRip, uint64_t interruptedCs, uint64_t in
     // Check if buffer is full (leave 1 slot gap for SPSC safety)
     uint32_t wi = buf.writeIdx;
     uint32_t nextWi = (wi + 1) % SAMPLES_PER_CPU;
-    if (nextWi == buf.readIdx) {
+    if (nextWi == __atomic_load_n(&buf.readIdx, __ATOMIC_ACQUIRE)) {
         buf.dropped++;
         return;
     }
@@ -481,7 +472,7 @@ void ProfilerContextSwitch(const Process* outgoing, const Process* incoming)
 
     uint32_t wi = buf.writeIdx;
     uint32_t nextWi = (wi + 1) % SAMPLES_PER_CPU;
-    if (nextWi == buf.readIdx) {
+    if (nextWi == __atomic_load_n(&buf.readIdx, __ATOMIC_ACQUIRE)) {
         buf.dropped++;
         return;
     }
@@ -657,14 +648,6 @@ static uint32_t AppendStr(char* buf, uint32_t pos, const char* str)
 
 static constexpr uint32_t kProfBufSize = 16384;
 
-// Flush + fsync the profile file every ~5 drain cycles (~5 s).  This persists
-// the FatFS directory-entry size so an abrupt VM poweroff before ProfilerStop
-// still yields a valid, parseable file.  Without it the sample sectors are on
-// disk but the dirent reads 0 bytes (FatFS only updates the dirent size on
-// f_sync/f_close).  Coarser than the old per-drain flush (commit a4fbce6) so
-// steady-state recordings keep most of that commit's I/O reduction.
-static constexpr uint32_t kProfSyncDrains = 5;
-
 // Output directory for captures. "/boot" by default; `prof start MS DIR`
 // selects another (e.g. the writable store on the Dell, whose /boot is a full
 // RAM FAT image). Set from the debug command before the capture starts.
@@ -828,6 +811,8 @@ static bool ProfileWriterOpen(ProfileWriter& pw)
     p = AppendDec(hdr, p, cpuCount);
     hdr[p++] = ' ';
     p = AppendDec(hdr, p, static_cast<uint32_t>(g_profilerStartTick));
+    hdr[p++] = ' ';
+    p = AppendDec(hdr, p, kSamplePeriodMs);
     hdr[p++] = '\n';
     ProfileWriterAppend(pw, hdr, p);
 #ifdef BROOK_GPU_SUBMISSION_TIMING
@@ -857,12 +842,14 @@ static void ProfileWriterDrain(ProfileWriter& pw)
         uint32_t wi = __atomic_load_n(&buf.writeIdx, __ATOMIC_ACQUIRE);
         while (ri != wi) {
             uint32_t len = FormatEvent(buf.samples[ri], lineBuf);
-            ProfileWriterAppend(pw, lineBuf, len);
-            if(pw.error)return;
             ri = (ri + 1) % SAMPLES_PER_CPU;
+            // The row is now on the worker stack. Release the slot before
+            // formatting output can block on a write to the backing file.
+            __atomic_store_n(&buf.readIdx, ri, __ATOMIC_RELEASE);
+            ProfileWriterAppend(pw, lineBuf, len);
+            if (pw.error) return;
             pw.written++;
         }
-        buf.readIdx = ri;
     }
     // Don't force-flush here — let the write buffer fill naturally.
     // ProfileWriterAppend flushes at 16KB boundaries; forcing a flush
@@ -961,9 +948,7 @@ static void ProfilerThreadFn(void* /*arg*/)
 #endif
         if (g_profilerEnabled || g_profilerFlushReq) {
             // Open even if a short capture stopped before this worker ran.
-            // Open the profile file immediately so we can drain into it each
-            // second.  This prevents the 4096-slot per-CPU ring buffers from
-            // overflowing during long recordings.
+            // Periodic drains keep space free while recording.
             ProfileWriter pw;
             bool fileOk = ProfileWriterOpen(pw);
             if(!fileOk) {
@@ -973,28 +958,28 @@ static void ProfilerThreadFn(void* /*arg*/)
             }
 
             uint32_t cpuCount = ProfileCpuCount();
-            uint32_t drainsSinceSync = 0;
+            uint64_t nextSync = g_profilerStartTick + kProfileSyncMs;
+            uint64_t nextProgress = g_profilerStartTick + 10000;
             while (g_profilerEnabled) {
                 Process* self = ProcessCurrent();
                 if (self) {
-                    self->wakeupTick = ApicTickCount() + 1000; // 1 s
+                    self->wakeupTick = ApicTickCount() + kProfileDrainMs;
                     SchedulerBlock(self);
                 }
-                // Use real wall time for progress messages, not wake count
-                uint32_t elapsed = static_cast<uint32_t>(
-                    (ApicTickCount() - g_profilerStartTick) / 1000);
-                if (elapsed % 10 == 0 && elapsed > 0)
+                const uint64_t now = ApicTickCount();
+                if (now >= nextProgress) {
+                    const auto elapsed = static_cast<uint32_t>((now - g_profilerStartTick) / 1000);
                     SerialPrintf("PROFILER: recording (%u s)\n", elapsed);
+                    nextProgress = g_profilerStartTick + (elapsed / 10 + 1) * 10000ULL;
+                }
 
-                // Drain ring buffers into the file every second so they
-                // don't overflow during long recordings.
                 if (fileOk) {
                     ProfileWriterDrain(pw);
-                    // Persist the dirent periodically so an abrupt poweroff
-                    // before ProfilerStop still leaves a valid file.
-                    if (++drainsSinceSync >= kProfSyncDrains) {
+                    // Keep the FAT dirent durable on the same five-second
+                    // schedule even though ring drains are more frequent.
+                    if (now >= nextSync) {
                         ProfileWriterSync(pw);
-                        drainsSinceSync = 0;
+                        nextSync = now + kProfileSyncMs;
                     }
                     if(pw.error) {
                         __atomic_store_n(&g_profilerFlushReq,true,__ATOMIC_RELEASE);

@@ -14,7 +14,7 @@ Usage:
     --allow-partial   Explicitly allow an incomplete capture, with a warning
 
 The serial log contains lines like:
-    PROF_BEGIN <cpuCount> <startTick>
+    PROF_BEGIN <cpuCount> <startTick> [samplePeriodMs]
     P  <tick_dec> <pid_hex> <cpu> <flags> <rip_hex>;<rip_hex>;...
     CS <tick_dec> <cpu> <old_pid_hex> <new_pid_hex>
     ...
@@ -170,6 +170,7 @@ def parse_serial_log(path, allow_partial=False):
     """Parse profiler lines from serial log."""
     cpuCount = 0
     startTick = 0
+    sample_period_ms = 10
     samples = []
     context_switches = []  # (tick, cpu, old_pid, new_pid)
     dropped = 0
@@ -190,6 +191,9 @@ def parse_serial_log(path, allow_partial=False):
                 if len(parts) >= 3:
                     cpuCount = int(parts[1])
                     startTick = int(parts[2])
+                    sample_period_ms = int(parts[3]) if len(parts) >= 4 else 10
+                    if sample_period_ms <= 0:
+                        raise ValueError('invalid profile sample period')
                 in_profile = True
                 continue
 
@@ -227,7 +231,7 @@ def parse_serial_log(path, allow_partial=False):
         if not allow_partial:
             raise ValueError('profile is incomplete: a PROF_END record is missing')
         print('Warning: incomplete profile; results cover only recorded events', file=sys.stderr)
-    return cpuCount, startTick, samples, context_switches, dropped
+    return cpuCount, startTick, samples, context_switches, dropped, sample_period_ms
 
 
 def pid_label(pid):
@@ -393,7 +397,7 @@ def main():
     sorted_addrs = sorted(syms.keys()) if syms else []
 
     try:
-        cpuCount, startTick, samples, context_switches, dropped = parse_serial_log(inpath, allow_partial)
+        cpuCount, startTick, samples, context_switches, dropped, sample_period_ms = parse_serial_log(inpath, allow_partial)
     except ValueError as error:
         print(f'Error: {error}', file=sys.stderr)
         sys.exit(1)
@@ -457,13 +461,13 @@ def main():
         weights = []
         for tick, pid, ring, stack in cpu_samples:
             ss.append(make_sample_stack(ring, stack))
-            weights.append(10)  # 10ms per sample at 100Hz
+            weights.append(sample_period_ms)
         profiles.append({
             "type": "sampled",
             "name": f"CPU {cpu}",
             "unit": "milliseconds",
             "startValue": cpu_samples[0][0],
-            "endValue": cpu_samples[-1][0] + 10,
+            "endValue": cpu_samples[-1][0] + sample_period_ms,
             "samples": ss,
             "weights": weights,
         })
@@ -477,13 +481,13 @@ def main():
         weights = []
         for tick, cpu, ring, stack in pid_samples:
             ss.append(make_sample_stack(ring, stack))
-            weights.append(10)
+            weights.append(sample_period_ms)
         profiles.append({
             "type": "sampled",
             "name": pid_label(pid),
             "unit": "milliseconds",
             "startValue": pid_samples[0][0],
-            "endValue": pid_samples[-1][0] + 10,
+            "endValue": pid_samples[-1][0] + sample_period_ms,
             "samples": ss,
             "weights": weights,
         })

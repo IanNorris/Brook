@@ -28,3 +28,7 @@ A request that did not observe the thread during its 250-ms window returns
 errno 110. Errno 16 means the diagnostic is serving another request. Samples
 are taken at a LAPIC timer interrupt, so time with local interrupts masked
 cannot be sampled until interrupts resume.
+
+CPU sampling uses every local timer tick (1 ms at the standard 1 kHz LAPIC rate).
+The optional fourth field in `PROF_BEGIN` is the sample period in milliseconds.
+Converters continue to use 10 ms for older captures that omit it.

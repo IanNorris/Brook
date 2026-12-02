@@ -20,6 +20,12 @@ class ProfileCompletenessTest(unittest.TestCase):
         data = self.parse('PROF_BEGIN 1 42\nP 1 0001 0 0 ffffffff80001000\nPROF_END 1 0\n')
         self.assertEqual((data[0], data[1], len(data[2]), data[4]), (1, 42, 1, 0))
 
+    def test_new_header_preserves_the_sample_period(self):
+        for field, period in (('', 10), (' 1', 1)):
+            with self.subTest(period=period):
+                data = self.parse(f'PROF_BEGIN 1 42{field}\nPROF_END 0 0\n')
+                self.assertEqual(data[5], period)
+
     def test_truncated_rejected(self):
         with self.assertRaisesRegex(ValueError, 'PROF_END'):
             self.parse('PROF_BEGIN 1 42\nP 1 0001 0 0 ffffffff80001000\n')
