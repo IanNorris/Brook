@@ -157,7 +157,7 @@ int main(int argc, char **argv)
    gpu_write(&ring, a + 1, t + 1, base + 31000);
    struct nvk_brook_stamp_record r4 = {
       .first_abs = a, .count = 2, .first_token = t, .submit = 9,
-      .frame = 4, .cb = 0, .meta = m4,
+      .frame = 4, .cb = 0, .meta = m4, .cpu_ns = 777,
    };
    CHECK(nvk_brook_stamp_record_status(&ring, &r4) == NVK_BROOK_STAMP_COMPLETE);
    nvk_brook_stamp_record_print(out, &ring, &r4, "0.1");
@@ -204,6 +204,9 @@ def main():
         ["cb", 0, 0.0, 110.25, "3d"],
     ], a["ev"]
     assert b["q"] == "0.1" and b["ev"] == [["ce_img", 0, 0.0, 31.0, "ce"]], b
+    # t1 = the CB's last stamp (GPU ns); cpu_ns = driver submit (CLOCK_MONOTONIC), omitted when unknown
+    assert a["t1"] == 1000000000 + 110250 and "cpu_ns" not in a, a
+    assert b["t1"] == 1000000000 + 31000 and b["cpu_ns"] == 777, b
     print("test-sync-stamps: OK (C harness + 2 JSON lines)")
     return 0
 

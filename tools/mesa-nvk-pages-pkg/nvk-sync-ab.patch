@@ -15,10 +15,10 @@ index 9ecfa13..d33be7c 100644
    'nvk_cmd_draw.c',
 diff --git a/src/nouveau/vulkan/nvk_brook_stamp_ring.c b/src/nouveau/vulkan/nvk_brook_stamp_ring.c
 new file mode 100644
-index 0000000..01410bc
+index 0000000..07c67e2
 --- /dev/null
 +++ b/src/nouveau/vulkan/nvk_brook_stamp_ring.c
-@@ -0,0 +1,126 @@
+@@ -0,0 +1,132 @@
 +/*
 + * Brook trial: GPU timestamp ring for NVK_BROOK_SYNC_STAMPS.
 + * SPDX-License-Identifier: MIT
@@ -123,8 +123,14 @@ index 0000000..01410bc
 +   const uint64_t t0 = rec->count ? stamp_ts(ring, rec, 0) : 0;
 +
 +   fprintf(f, "{\"q\":\"%s\",\"f\":%" PRIu32 ",\"cb\":%" PRIu32
-+              ",\"sub\":%" PRIu64 ",\"t0\":%" PRIu64 ",\"ev\":[",
++              ",\"sub\":%" PRIu64 ",\"t0\":%" PRIu64,
 +           queue_name, rec->frame, rec->cb, rec->submit, t0);
++   if (rec->cpu_ns != 0)
++      fprintf(f, ",\"cpu_ns\":%" PRIu64, rec->cpu_ns);
++   /* GPU time of the CB's last stamp (end of the CB on its engine). */
++   if (rec->count != 0)
++      fprintf(f, ",\"t1\":%" PRIu64, stamp_ts(ring, rec, rec->count - 1));
++   fprintf(f, ",\"ev\":[");
 +
 +   bool first = true;
 +   for (uint32_t i = 0; i < rec->count; i++) {
@@ -147,10 +153,10 @@ index 0000000..01410bc
 +}
 diff --git a/src/nouveau/vulkan/nvk_brook_stamp_ring.h b/src/nouveau/vulkan/nvk_brook_stamp_ring.h
 new file mode 100644
-index 0000000..2656b1e
+index 0000000..62c132f
 --- /dev/null
 +++ b/src/nouveau/vulkan/nvk_brook_stamp_ring.h
-@@ -0,0 +1,116 @@
+@@ -0,0 +1,117 @@
 +/*
 + * Brook trial: GPU timestamp ring for NVK_BROOK_SYNC_STAMPS.
 + * SPDX-License-Identifier: MIT
@@ -220,6 +226,7 @@ index 0000000..2656b1e
 +   uint32_t frame;       /* device present count at submit */
 +   uint32_t cb;          /* command-buffer ordinal within the frame */
 +   struct nvk_brook_stamp_meta *meta; /* count entries, owned */
++   uint64_t cpu_ns;      /* CLOCK_MONOTONIC at driver submit, 0 = unknown */
 +};
 +
 +enum nvk_brook_stamp_status {
@@ -269,10 +276,10 @@ index 0000000..2656b1e
 +#endif /* NVK_BROOK_STAMP_RING_H */
 diff --git a/src/nouveau/vulkan/nvk_brook_sync.c b/src/nouveau/vulkan/nvk_brook_sync.c
 new file mode 100644
-index 0000000..5c337ad
+index 0000000..d85d80e
 --- /dev/null
 +++ b/src/nouveau/vulkan/nvk_brook_sync.c
-@@ -0,0 +1,696 @@
+@@ -0,0 +1,869 @@
 +/*
 + * Brook trial switches for NVK synchronisation experiments (nvk-sync-ab).
 + * SPDX-License-Identifier: MIT
@@ -288,6 +295,10 @@ index 0000000..5c337ad
 +#include "vk_dispatch_table.h"
 +#include "vk_synchronization.h"
 +#include "vulkan/wsi/wsi_common.h"
++#include "vulkan/wsi/wsi_brook_trace.h"
++#include "drm-uapi/nouveau_drm.h"
++
++#include <xf86drm.h>
 +
 +#include "util/u_atomic.h"
 +#include "util/u_debug.h"
@@ -522,7 +533,7 @@ index 0000000..5c337ad
 +   struct nvk_brook_cmd_state *st = &cmd->brook;
 +   struct nvk_device *dev = nvk_cmd_buffer_device(cmd);
 +
-+   st->stamps = dev->brook != NULL &&
++   st->stamps = dev->brook != NULL && dev->brook->gpu &&
 +                cmd->vk.level == VK_COMMAND_BUFFER_LEVEL_PRIMARY &&
 +                !(info->flags & VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT);
 +   if (st->stamps)
@@ -612,6 +623,26 @@ index 0000000..5c337ad
 +
 +/* ---------------------------------------------------------------------- */
 +/* Device and queue                                                        */
++/*
++ * Frame stamps (NVK_BROOK_FRAME_STAMPS=1, implied by NVK_BROOK_SYNC_STAMPS):
++ * vkAcquireNextImage*, vkQueuePresentKHR and vkQueueSubmit2 entry/exit go
++ * into the WSI stamp ring (vulkan/wsi/wsi_brook_trace.h) together with the
++ * X11 WSI's own events. A helper thread drains the ring every
++ * NVK_BROOK_FRAME_STAMPS_FLUSH_MS and, through brook_dev_flush, dumps the
++ * completed GPU stamp records and writes a GPU/CPU clock calibration
++ * sample. Nothing is formatted or written on the application's threads
++ * unless NVK_BROOK_SYNC_STAMPS_SYNC=1 asks for the old synchronous dump at
++ * every present (for measuring the probe's own cost).
++ */
++
++DEBUG_GET_ONCE_BOOL_OPTION(brook_sync_stamps_sync, "NVK_BROOK_SYNC_STAMPS_SYNC",
++                           false)
++
++/* Brook private GETPARAM: the GPU's PTIMER in ns (the clock GPU semaphore
++ * timestamps use). Other kernels reject it; calibration is then skipped. */
++#define NVK_BROOK_GETPARAM_GPU_TIME 0x42524f4f4b000003ull
++
++static PFN_vkQueueSubmit2 brook_orig_queue_submit2;
 +
 +static void
 +brook_log_switches_once(void)
@@ -622,54 +653,124 @@ index 0000000..5c337ad
 +   logged = true;
 +
 +   const uint64_t meta = nvk_brook_meta_copy_min_bytes();
++   const bool frame = wsi_brook_trace_enabled();
 +   if (!nvk_brook_sync_stamps() && !meta && !nvk_brook_event_noswitch() &&
-+       !nvk_brook_no_barrier_wfi() && !nvk_brook_att_nowfi())
++       !nvk_brook_no_barrier_wfi() && !nvk_brook_att_nowfi() && !frame)
 +      return;
 +
 +   fprintf(stderr,
 +           "nvk-brook: sync-ab SYNC_STAMPS=%d META_COPY=%d(min %" PRIu64
-+           " KiB) EVENT_NOSWITCH=%u NO_BARRIER_WFI=%d ATT_NOWFI=%d\n",
++           " KiB) EVENT_NOSWITCH=%u NO_BARRIER_WFI=%d ATT_NOWFI=%d"
++           " FRAME_STAMPS=%d SYNC_DUMP=%d\n",
 +           nvk_brook_sync_stamps(), meta != 0, meta / 1024,
 +           nvk_brook_event_noswitch(), nvk_brook_no_barrier_wfi(),
-+           nvk_brook_att_nowfi());
++           nvk_brook_att_nowfi(), frame,
++           debug_get_option_brook_sync_stamps_sync());
 +}
 +
 +static void brook_dump_queue_locked(struct nvk_device *dev,
 +                                    struct nvk_brook_sync_queue *bq,
-+                                    bool final);
++                                    FILE *out, bool final);
++
++static inline void
++brook_ev(uint32_t kind, uint64_t t0, uint64_t t, uint64_t sc, uint32_t img,
++         uint64_t a, uint64_t b, uint32_t c, int32_t res)
++{
++   const struct wsi_brook_ev ev = {
++      .t = t, .t0 = t0, .sc = sc, .a = a, .b = b,
++      .kind = kind, .img = img, .res = res, .c = c,
++   };
++   wsi_brook_trace(&ev);
++}
++
++static VKAPI_ATTR VkResult VKAPI_CALL
++nvk_brook_AcquireNextImageKHR(VkDevice device, VkSwapchainKHR swapchain,
++                              uint64_t timeout, VkSemaphore semaphore,
++                              VkFence fence, uint32_t *pImageIndex)
++{
++   const uint64_t t0 = wsi_brook_now();
++   VkResult result =
++      wsi_device_entrypoints.AcquireNextImageKHR(device, swapchain, timeout,
++                                                 semaphore, fence,
++                                                 pImageIndex);
++   const uint64_t t1 = wsi_brook_now();
++   brook_ev(WSI_BROOK_EV_ACQ, t0, t1, (uint64_t)(uintptr_t)swapchain,
++            result >= 0 ? *pImageIndex : UINT32_MAX, timeout, 0, 0, result);
++   wsi_brook_trace_probe_cost(WSI_BROOK_PROBE_ACQ, wsi_brook_now() - t1);
++   return result;
++}
++
++static VKAPI_ATTR VkResult VKAPI_CALL
++nvk_brook_AcquireNextImage2KHR(VkDevice device,
++                               const VkAcquireNextImageInfoKHR *info,
++                               uint32_t *pImageIndex)
++{
++   const uint64_t t0 = wsi_brook_now();
++   VkResult result =
++      wsi_device_entrypoints.AcquireNextImage2KHR(device, info, pImageIndex);
++   const uint64_t t1 = wsi_brook_now();
++   brook_ev(WSI_BROOK_EV_ACQ, t0, t1, (uint64_t)(uintptr_t)info->swapchain,
++            result >= 0 ? *pImageIndex : UINT32_MAX, info->timeout, 0, 0,
++            result);
++   wsi_brook_trace_probe_cost(WSI_BROOK_PROBE_ACQ, wsi_brook_now() - t1);
++   return result;
++}
++
++static VKAPI_ATTR VkResult VKAPI_CALL
++nvk_brook_QueueSubmit2(VkQueue queue, uint32_t submitCount,
++                       const VkSubmitInfo2 *pSubmits, VkFence fence)
++{
++   const uint64_t t0 = wsi_brook_now();
++   VkResult result =
++      brook_orig_queue_submit2(queue, submitCount, pSubmits, fence);
++   const uint64_t t1 = wsi_brook_now();
++   uint64_t cbs = 0;
++   for (uint32_t i = 0; i < submitCount; i++)
++      cbs += pSubmits[i].commandBufferInfoCount;
++   brook_ev(WSI_BROOK_EV_SUBMIT, t0, t1, (uint64_t)(uintptr_t)queue, 0, cbs,
++            0, submitCount, result);
++   wsi_brook_trace_probe_cost(WSI_BROOK_PROBE_SUBMIT, wsi_brook_now() - t1);
++   return result;
++}
 +
 +static VKAPI_ATTR VkResult VKAPI_CALL
 +nvk_brook_QueuePresentKHR(VkQueue _queue, const VkPresentInfoKHR *info)
 +{
++   const uint64_t t0 = wsi_brook_now();
 +   VK_FROM_HANDLE(vk_queue, vkq, _queue);
 +   struct nvk_device *dev = (struct nvk_device *)vkq->base.device;
 +
 +   VkResult result = wsi_device_entrypoints.QueuePresentKHR(_queue, info);
++   const uint64_t t1 = wsi_brook_now();
 +
 +   struct nvk_brook_sync_dev *bd = dev->brook;
-+   if (bd != NULL) {
-+      const uint32_t frame = p_atomic_inc_return(&bd->frame);
++   if (bd == NULL)
++      return result;
 +
-+      vk_foreach_queue(iter, &dev->vk) {
-+         struct nvk_queue *q = container_of(iter, struct nvk_queue, vk);
-+         struct nvk_brook_sync_queue *bq = q->brook;
-+         if (bq == NULL)
-+            continue;
-+         simple_mtx_lock(&bq->mutex);
-+         brook_dump_queue_locked(dev, bq, false);
-+         simple_mtx_unlock(&bq->mutex);
-+      }
++   const uint32_t frame = p_atomic_inc_return(&bd->frame);
 +
-+      simple_mtx_lock(&bd->out_mutex);
-+      if (bd->out != NULL) {
-+         fprintf(bd->out, "{\"present\":%" PRIu32 ",\"cpu_ns\":%" PRIu64
-+                          ",\"result\":%d}\n",
-+                 frame, (uint64_t)os_time_get_nano(), (int)result);
-+         fflush(bd->out);
-+      }
-+      simple_mtx_unlock(&bd->out_mutex);
++   /* The old probe dumped every queue here, before taking its CPU stamp.
++    * Now t1 is taken first, and the dump runs only when asked for (its
++    * cost is reported as probe_ns and in the sync_dump probe counter). */
++   uint64_t dump_ns = 0;
++   if (bd->sync_dump) {
++      wsi_brook_trace_flush(false);
++      dump_ns = wsi_brook_now() - t1;
++      wsi_brook_trace_probe_cost(WSI_BROOK_PROBE_SYNC_DUMP, dump_ns);
 +   }
 +
++   const VkPresentIdKHR *ids =
++      vk_find_struct_const(info->pNext, PRESENT_ID_KHR);
++   for (uint32_t i = 0; i < info->swapchainCount; i++) {
++      const uint64_t id = ids != NULL && ids->pPresentIds != NULL &&
++                          i < ids->swapchainCount ? ids->pPresentIds[i] : 0;
++      const VkResult r = info->pResults != NULL ? info->pResults[i] : result;
++      brook_ev(WSI_BROOK_EV_PRES, t0, t1,
++               (uint64_t)(uintptr_t)info->pSwapchains[i],
++               info->pImageIndices[i], id, dump_ns, frame, r);
++   }
++   wsi_brook_trace_probe_cost(WSI_BROOK_PROBE_PRES,
++                              wsi_brook_now() - t1 - dump_ns);
 +   return result;
 +}
 +
@@ -677,14 +778,69 @@ index 0000000..5c337ad
 +nvk_brook_sync_patch_dispatch(struct vk_device_dispatch_table *table)
 +{
 +   brook_log_switches_once();
-+   if (nvk_brook_sync_stamps())
-+      table->QueuePresentKHR = nvk_brook_QueuePresentKHR;
++   if (!wsi_brook_trace_enabled())
++      return;
++   table->QueuePresentKHR = nvk_brook_QueuePresentKHR;
++   table->AcquireNextImageKHR = nvk_brook_AcquireNextImageKHR;
++   table->AcquireNextImage2KHR = nvk_brook_AcquireNextImage2KHR;
++   if (table->QueueSubmit2 != NULL &&
++       table->QueueSubmit2 != nvk_brook_QueueSubmit2) {
++      brook_orig_queue_submit2 = table->QueueSubmit2;
++      table->QueueSubmit2 = nvk_brook_QueueSubmit2;
++   }
++}
++
++/* Best of three: the sample with the shortest CPU bracket. */
++static void
++brook_calibrate_locked(struct nvk_brook_sync_dev *bd, FILE *out)
++{
++   if (!bd->cal_ok)
++      return;
++   uint64_t best_c0 = 0, best_c1 = 0, best_gpu = 0;
++   for (unsigned i = 0; i < 3; i++) {
++      struct drm_nouveau_getparam gp = { .param = NVK_BROOK_GETPARAM_GPU_TIME };
++      const uint64_t c0 = wsi_brook_now();
++      const int ret = drmCommandWriteRead(bd->drm_fd, DRM_NOUVEAU_GETPARAM,
++                                          &gp, sizeof(gp));
++      const uint64_t c1 = wsi_brook_now();
++      if (ret != 0 || gp.value == 0) {
++         bd->cal_ok = false;
++         fprintf(out, "{\"w\":\"cal_unsupported\",\"ret\":%d}\n", ret);
++         return;
++      }
++      if (best_c0 == 0 || c1 - c0 < best_c1 - best_c0) {
++         best_c0 = c0;
++         best_c1 = c1;
++         best_gpu = gp.value;
++      }
++   }
++   fprintf(out, "{\"w\":\"cal\",\"cpu0\":%" PRIu64 ",\"gpu\":%" PRIu64
++                ",\"cpu1\":%" PRIu64 "}\n", best_c0, best_gpu, best_c1);
++}
++
++/* Helper thread (or a synchronous flush), trace lock held. */
++static void
++brook_dev_flush(void *ctx, FILE *out, bool final)
++{
++   struct nvk_device *dev = ctx;
++   struct nvk_brook_sync_dev *bd = dev->brook;
++   if (bd == NULL || out == NULL)
++      return;
++   brook_calibrate_locked(bd, out);
++   for (unsigned i = 0; i < NVK_BROOK_MAX_QUEUES; i++) {
++      struct nvk_brook_sync_queue *bq = bd->queues[i];
++      if (bq == NULL)
++         continue;
++      simple_mtx_lock(&bq->mutex);
++      brook_dump_queue_locked(dev, bq, out, final);
++      simple_mtx_unlock(&bq->mutex);
++   }
 +}
 +
 +VkResult
 +nvk_brook_sync_device_init(struct nvk_device *dev)
 +{
-+   if (!nvk_brook_sync_stamps())
++   if (!wsi_brook_trace_enabled())
 +      return VK_SUCCESS;
 +
 +   struct nvk_brook_sync_dev *bd =
@@ -693,48 +849,45 @@ index 0000000..5c337ad
 +   if (bd == NULL)
 +      return VK_ERROR_OUT_OF_HOST_MEMORY;
 +
-+   VkResult result =
-+      nvkmd_dev_alloc_mapped_mem(dev->nvkmd, &dev->vk.base, 0x1000, 0,
-+                                 NVKMD_MEM_GART | NVKMD_MEM_COHERENT,
-+                                 NVKMD_MEM_MAP_RDWR, &bd->dummy);
-+   if (result != VK_SUCCESS) {
-+      vk_free(&dev->vk.alloc, bd);
-+      return result;
++   bd->gpu = nvk_brook_sync_stamps();
++   if (bd->gpu) {
++      VkResult result =
++         nvkmd_dev_alloc_mapped_mem(dev->nvkmd, &dev->vk.base, 0x1000, 0,
++                                    NVKMD_MEM_GART | NVKMD_MEM_COHERENT,
++                                    NVKMD_MEM_MAP_RDWR, &bd->dummy);
++      if (result != VK_SUCCESS) {
++         vk_free(&dev->vk.alloc, bd);
++         return result;
++      }
++      memset(bd->dummy->map, 0, 0x1000);
 +   }
-+   memset(bd->dummy->map, 0, 0x1000);
-+
-+   simple_mtx_init(&bd->out_mutex, mtx_plain);
 +
 +   int64_t every = debug_get_option_brook_sync_stamps_every();
 +   bd->every = every < 0 ? 0 : (uint32_t)MIN2(every, UINT32_MAX);
 +   int64_t slots = debug_get_option_brook_sync_stamps_slots();
 +   bd->slots = (uint32_t)CLAMP(slots, 1024, 1 << 22);
-+
-+   const char *path = debug_get_option_brook_sync_stamps_out();
-+   char def_path[64];
-+   if (path == NULL || path[0] == '\0') {
-+      snprintf(def_path, sizeof(def_path), "/tmp/nvk-sync-%d.log",
-+               (int)getpid());
-+      path = def_path;
-+   }
-+   bd->out = fopen(path, "a");
-+   if (bd->out == NULL) {
-+      fprintf(stderr, "nvk-brook: cannot open %s, stamps go nowhere\n", path);
-+   } else {
-+      setvbuf(bd->out, NULL, _IOFBF, 1 << 16);
-+      fprintf(bd->out, "{\"nvk_sync_stamps\":1,\"pid\":%d,\"slots\":%" PRIu32
-+                       ",\"every\":%" PRIu32 ",\"meta_copy\":%d"
-+                       ",\"event_noswitch\":%u,\"no_barrier_wfi\":%d"
-+                       ",\"att_nowfi\":%d,\"unit\":\"us\"}\n",
-+              (int)getpid(), bd->slots, bd->every,
-+              nvk_brook_meta_copy_min_bytes() != 0,
-+              nvk_brook_event_noswitch(), nvk_brook_no_barrier_wfi(),
-+              nvk_brook_att_nowfi());
-+      fflush(bd->out);
-+      fprintf(stderr, "nvk-brook: sync stamps -> %s\n", path);
-+   }
++   bd->sync_dump = debug_get_option_brook_sync_stamps_sync();
++   bd->drm_fd = nvkmd_dev_get_drm_fd(dev->nvkmd);
++   bd->cal_ok = bd->drm_fd >= 0;
 +
 +   dev->brook = bd;
++
++   FILE *out = wsi_brook_trace_file();
++   wsi_brook_trace_lock();
++   if (out != NULL) {
++      fprintf(out, "{\"nvk_sync_stamps\":1,\"pid\":%d,\"gpu\":%d,\"slots\":%"
++                   PRIu32 ",\"every\":%" PRIu32 ",\"meta_copy\":%d"
++                   ",\"event_noswitch\":%u,\"no_barrier_wfi\":%d"
++                   ",\"att_nowfi\":%d,\"sync_dump\":%d,\"unit\":\"us\"}\n",
++              (int)getpid(), bd->gpu, bd->slots, bd->every,
++              nvk_brook_meta_copy_min_bytes() != 0,
++              nvk_brook_event_noswitch(), nvk_brook_no_barrier_wfi(),
++              nvk_brook_att_nowfi(), bd->sync_dump);
++      brook_calibrate_locked(bd, out);
++      fflush(out);
++   }
++   wsi_brook_trace_unlock();
++   wsi_brook_trace_add_flusher(brook_dev_flush, dev);
 +   return VK_SUCCESS;
 +}
 +
@@ -745,10 +898,12 @@ index 0000000..5c337ad
 +   if (bd == NULL)
 +      return;
 +
-+   if (bd->out != NULL)
-+      fclose(bd->out);
-+   simple_mtx_destroy(&bd->out_mutex);
-+   nvkmd_mem_unref(bd->dummy);
++   /* After this returns the helper never calls into this device again. */
++   wsi_brook_trace_remove_flusher(brook_dev_flush, dev);
++   wsi_brook_trace_flush(false);
++
++   if (bd->dummy != NULL)
++      nvkmd_mem_unref(bd->dummy);
 +   vk_free(&dev->vk.alloc, bd);
 +   dev->brook = NULL;
 +}
@@ -758,7 +913,7 @@ index 0000000..5c337ad
 +{
 +   struct nvk_device *dev = nvk_queue_device(queue);
 +   struct nvk_brook_sync_dev *bd = dev->brook;
-+   if (bd == NULL || queue->exec_ctx == NULL)
++   if (bd == NULL || !bd->gpu || queue->exec_ctx == NULL)
 +      return VK_SUCCESS;
 +
 +   struct nvk_brook_sync_queue *bq =
@@ -785,6 +940,15 @@ index 0000000..5c337ad
 +   snprintf(bq->name, sizeof(bq->name), "%u.%u",
 +            queue->vk.queue_family_index, queue->vk.index_in_family);
 +
++   wsi_brook_trace_lock();
++   for (unsigned i = 0; i < NVK_BROOK_MAX_QUEUES; i++) {
++      if (bd->queues[i] == NULL) {
++         bd->queues[i] = bq;
++         break;
++      }
++   }
++   wsi_brook_trace_unlock();
++
 +   queue->brook = bq;
 +   return VK_SUCCESS;
 +}
@@ -802,22 +966,22 @@ index 0000000..5c337ad
 +   bq->records.size = (total - n) * sizeof(*recs);
 +}
 +
++/* Trace lock and bq->mutex held. */
 +static void
 +brook_dump_queue_locked(struct nvk_device *dev,
-+                        struct nvk_brook_sync_queue *bq, bool final)
++                        struct nvk_brook_sync_queue *bq, FILE *out,
++                        bool final)
 +{
-+   struct nvk_brook_sync_dev *bd = dev->brook;
++   (void)dev;
 +   const uint32_t total =
 +      util_dynarray_num_elements(&bq->records, struct nvk_brook_stamp_record);
-+   if (total == 0)
-+      return;
 +
-+   nvkmd_mem_sync_map_from_gpu(bq->ring_mem, 0, bq->ring_mem->size_B);
++   if (total != 0)
++      nvkmd_mem_sync_map_from_gpu(bq->ring_mem, 0, bq->ring_mem->size_B);
 +
 +   struct nvk_brook_stamp_record *recs = bq->records.data;
 +   uint32_t done = 0;
 +
-+   simple_mtx_lock(&bd->out_mutex);
 +   for (; done < total; done++) {
 +      const enum nvk_brook_stamp_status s =
 +         nvk_brook_stamp_record_status(&bq->ring, &recs[done]);
@@ -827,21 +991,18 @@ index 0000000..5c337ad
 +         bq->lapped++;
 +         continue;
 +      }
-+      if (bd->out != NULL)
-+         nvk_brook_stamp_record_print(bd->out, &bq->ring, &recs[done],
-+                                      bq->name);
++      if (out != NULL)
++         nvk_brook_stamp_record_print(out, &bq->ring, &recs[done], bq->name);
 +   }
-+   if (final && bd->out != NULL) {
-+      fprintf(bd->out, "{\"queue\":\"%s\",\"final\":1,\"submits\":%" PRIu64
-+                       ",\"pending\":%u,\"lapped\":%" PRIu64
-+                       ",\"skipped\":%" PRIu64 "}\n",
++   if (final && out != NULL) {
++      fprintf(out, "{\"queue\":\"%s\",\"final\":1,\"submits\":%" PRIu64
++                   ",\"pending\":%u,\"lapped\":%" PRIu64
++                   ",\"skipped\":%" PRIu64 "}\n",
 +              bq->name, bq->submits, total - done, bq->lapped, bq->skipped);
 +   }
-+   if (bd->out != NULL)
-+      fflush(bd->out);
-+   simple_mtx_unlock(&bd->out_mutex);
 +
-+   brook_free_records(bq, final ? total : done);
++   if (total != 0)
++      brook_free_records(bq, final ? total : done);
 +}
 +
 +void
@@ -852,10 +1013,22 @@ index 0000000..5c337ad
 +      return;
 +
 +   struct nvk_device *dev = nvk_queue_device(queue);
++   struct nvk_brook_sync_dev *bd = dev->brook;
 +
++   FILE *out = wsi_brook_trace_file();
++   wsi_brook_trace_lock();
++   if (bd != NULL) {
++      for (unsigned i = 0; i < NVK_BROOK_MAX_QUEUES; i++) {
++         if (bd->queues[i] == bq)
++            bd->queues[i] = NULL;
++      }
++   }
 +   simple_mtx_lock(&bq->mutex);
-+   brook_dump_queue_locked(dev, bq, true);
++   brook_dump_queue_locked(dev, bq, out, true);
 +   simple_mtx_unlock(&bq->mutex);
++   if (out != NULL)
++      fflush(out);
++   wsi_brook_trace_unlock();
 +
 +   util_dynarray_fini(&bq->records);
 +   simple_mtx_destroy(&bq->mutex);
@@ -892,6 +1065,7 @@ index 0000000..5c337ad
 +   struct nvk_device *dev = nvk_queue_device(queue);
 +   struct nvk_brook_sync_dev *bd = dev->brook;
 +   const struct nvk_brook_stamp_site *sites = cmd->brook.sites.data;
++   const uint64_t cpu_ns = wsi_brook_now();
 +
 +   simple_mtx_lock(&bq->mutex);
 +
@@ -945,6 +1119,7 @@ index 0000000..5c337ad
 +      .frame = frame,
 +      .cb = bq->frame_cb++,
 +      .meta = meta,
++      .cpu_ns = cpu_ns,
 +   };
 +   util_dynarray_append(&bq->records, rec);
 +
@@ -965,16 +1140,21 @@ index 0000000..5c337ad
 +
 +   simple_mtx_lock(&bq->mutex);
 +   bq->submits++;
-+   if (dev->brook->every != 0 && bq->submits % dev->brook->every == 0)
-+      brook_dump_queue_locked(dev, bq, false);
++   const bool dump = dev->brook->sync_dump && dev->brook->every != 0 &&
++                     bq->submits % dev->brook->every == 0;
 +   simple_mtx_unlock(&bq->mutex);
++
++   /* Buffered mode: the helper thread dumps. The old every-N-submits dump
++    * stays for NVK_BROOK_SYNC_STAMPS_SYNC=1. */
++   if (dump)
++      wsi_brook_trace_flush(false);
 +}
 diff --git a/src/nouveau/vulkan/nvk_brook_sync.h b/src/nouveau/vulkan/nvk_brook_sync.h
 new file mode 100644
-index 0000000..b3145f8
+index 0000000..3418eb2
 --- /dev/null
 +++ b/src/nouveau/vulkan/nvk_brook_sync.h
-@@ -0,0 +1,138 @@
+@@ -0,0 +1,151 @@
 +/*
 + * Brook trial switches for NVK synchronisation experiments (nvk-sync-ab).
 + * SPDX-License-Identifier: MIT
@@ -995,6 +1175,11 @@ index 0000000..b3145f8
 + *                                WAIT_FOR_IDLE (flush_data -> _NO_WFI).
 + *   NVK_BROOK_ATT_NOWFI=1        no WFI for attachment->attachment
 + *                                barriers without a layout change.
++ *   NVK_BROOK_FRAME_STAMPS=1     CPU frame stamps only (acquire, present,
++ *                                submit, X11 WSI events, GPU clock
++ *                                calibration); implied by SYNC_STAMPS.
++ *   NVK_BROOK_SYNC_STAMPS_SYNC=1 old synchronous dump at every present, to
++ *                                measure the probe's cost.
 + */
 +#ifndef NVK_BROOK_SYNC_H
 +#define NVK_BROOK_SYNC_H 1
@@ -1072,13 +1257,21 @@ index 0000000..b3145f8
 +void nvk_brook_events_forget(struct nvk_cmd_buffer *cmd);
 +
 +/* Device and queue state. */
++#define NVK_BROOK_MAX_QUEUES 16
++
++/* Exists when frame stamps are on (NVK_BROOK_FRAME_STAMPS or _SYNC_STAMPS).
++ * Output goes to the shared stamp log (vulkan/wsi/wsi_brook_trace.h). */
 +struct nvk_brook_sync_dev {
-+   struct nvkmd_mem *dummy;  /* unpatched stamps land here */
-+   FILE *out;
-+   simple_mtx_t out_mutex;
++   struct nvkmd_mem *dummy;  /* unpatched stamps land here (gpu only) */
 +   uint32_t frame;           /* presents seen on this device */
-+   uint32_t every;           /* dump every N submits per queue */
++   uint32_t every;           /* sync_dump: dump every N submits per queue */
 +   uint32_t slots;           /* per-queue ring slots */
++   bool gpu;                 /* NVK_BROOK_SYNC_STAMPS: GPU stamps */
++   bool sync_dump;           /* NVK_BROOK_SYNC_STAMPS_SYNC: old dump at present */
++   bool cal_ok;              /* Brook GPU-time GETPARAM answered */
++   int drm_fd;
++   /* Registered GPU-stamp queues; changed and read under the trace lock. */
++   struct nvk_brook_sync_queue *queues[NVK_BROOK_MAX_QUEUES];
 +};
 +
 +struct nvk_brook_sync_queue {
@@ -1800,3 +1993,801 @@ index 1e72efc..0290def 100644
  };
  
  static inline struct nvk_device *
+diff --git a/src/vulkan/wsi/meson.build b/src/vulkan/wsi/meson.build
+index 38a83d0..0bc1502 100644
+--- a/src/vulkan/wsi/meson.build
++++ b/src/vulkan/wsi/meson.build
+@@ -1,7 +1,7 @@
+ # Copyright © 2017 Intel Corporation
+ # SPDX-License-Identifier: MIT
+ 
+-files_vulkan_wsi = files('wsi_common.c')
++files_vulkan_wsi = files('wsi_common.c', 'wsi_brook_trace.c')
+ links_vulkan_wsi = []
+ platform_deps = []
+ 
+diff --git a/src/vulkan/wsi/wsi_brook_trace.c b/src/vulkan/wsi/wsi_brook_trace.c
+new file mode 100644
+index 0000000..55cb600
+--- /dev/null
++++ b/src/vulkan/wsi/wsi_brook_trace.c
+@@ -0,0 +1,443 @@
++/*
++ * Brook frame stamps (trial), see wsi_brook_trace.h.
++ * SPDX-License-Identifier: MIT
++ *
++ * Writers (any thread) claim a slot with one atomic add and publish it with
++ * a release store of its sequence number; nothing on the writer side takes
++ * a lock, allocates or formats. One helper thread drains the ring every
++ * NVK_BROOK_FRAME_STAMPS_FLUSH_MS and writes JSON lines. A slot overwritten
++ * before the helper reached it (ring lapped) is counted as dropped.
++ */
++#ifndef _GNU_SOURCE
++#define _GNU_SOURCE /* pthread_setname_np */
++#endif
++#include "wsi_brook_trace.h"
++
++#include <errno.h>
++#include <inttypes.h>
++#include <pthread.h>
++#include <stdlib.h>
++#include <string.h>
++#include <time.h>
++#include <unistd.h>
++
++#define BROOK_MAX_FLUSHERS 8
++
++struct wsi_brook_flusher {
++   wsi_brook_flush_cb cb;
++   void *ctx;
++};
++
++static struct {
++   pthread_once_t once;
++   bool enabled;
++   FILE *out;
++   pthread_mutex_t lock;
++   struct wsi_brook_ev *ring;
++   uint64_t mask;
++   uint64_t head;  /* next sequence to claim (atomic) */
++   uint64_t tail;  /* next sequence to drain (helper / flush, under lock) */
++   uint64_t dropped;
++   uint64_t written;
++   uint32_t flush_ms;
++   pthread_t helper;
++   bool helper_started;
++   struct wsi_brook_flusher flushers[BROOK_MAX_FLUSHERS];
++   /* probe cost: count, sum, max per wrapper kind */
++   uint64_t probe_n[WSI_BROOK_PROBE_COUNT];
++   uint64_t probe_sum[WSI_BROOK_PROBE_COUNT];
++   uint64_t probe_max[WSI_BROOK_PROBE_COUNT];
++   uint64_t helper_runs, helper_ns, helper_max_ns;
++   uint64_t last_stats_ns;
++} g_brook = {
++   .once = PTHREAD_ONCE_INIT,
++   .lock = PTHREAD_MUTEX_INITIALIZER,
++};
++
++uint64_t
++wsi_brook_now(void)
++{
++   struct timespec ts;
++   clock_gettime(CLOCK_MONOTONIC, &ts);
++   return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
++}
++
++static bool
++env_on(const char *name)
++{
++   const char *v = getenv(name);
++   return v != NULL && v[0] != '\0' && strcmp(v, "0") != 0 &&
++          strcmp(v, "false") != 0 && strcmp(v, "no") != 0;
++}
++
++static uint64_t
++env_num(const char *name, uint64_t def, uint64_t lo, uint64_t hi)
++{
++   const char *v = getenv(name);
++   if (v == NULL || v[0] == '\0')
++      return def;
++   char *end = NULL;
++   unsigned long long n = strtoull(v, &end, 0);
++   if (end == v)
++      return def;
++   return n < lo ? lo : n > hi ? hi : n;
++}
++
++static void *brook_helper_main(void *arg);
++
++static void
++brook_atexit(void)
++{
++   wsi_brook_trace_flush(true);
++}
++
++static void
++brook_atfork_child(void)
++{
++   /* The helper thread does not exist in the child; never flush there. */
++   g_brook.enabled = false;
++   g_brook.out = NULL;
++}
++
++static void
++brook_init(void)
++{
++   if (!env_on("NVK_BROOK_FRAME_STAMPS") && !env_on("NVK_BROOK_SYNC_STAMPS"))
++      return;
++
++   uint64_t slots = env_num("NVK_BROOK_FRAME_STAMPS_SLOTS", 65536, 1024,
++                            1u << 22);
++   uint64_t pow2 = 1024;
++   while (pow2 < slots)
++      pow2 <<= 1;
++   g_brook.ring = calloc(pow2, sizeof(*g_brook.ring));
++   if (g_brook.ring == NULL)
++      return;
++   g_brook.mask = pow2 - 1;
++   g_brook.flush_ms = (uint32_t)env_num("NVK_BROOK_FRAME_STAMPS_FLUSH_MS",
++                                        100, 5, 10000);
++
++   const char *path = getenv("NVK_BROOK_SYNC_STAMPS_OUT");
++   char def_path[64];
++   if (path == NULL || path[0] == '\0') {
++      snprintf(def_path, sizeof(def_path), "/tmp/nvk-sync-%d.log",
++               (int)getpid());
++      path = def_path;
++   }
++   g_brook.out = fopen(path, "a");
++   if (g_brook.out == NULL) {
++      fprintf(stderr, "nvk-brook: cannot open %s, frame stamps off\n", path);
++      free(g_brook.ring);
++      g_brook.ring = NULL;
++      return;
++   }
++   setvbuf(g_brook.out, NULL, _IOFBF, 1 << 16);
++   const uint64_t now = wsi_brook_now();
++   fprintf(g_brook.out,
++           "{\"frame_stamps\":1,\"pid\":%d,\"clock\":\"monotonic\",\"t\":%" PRIu64
++           ",\"slots\":%" PRIu64 ",\"flush_ms\":%u,\"sync_dump\":%d}\n",
++           (int)getpid(), now, pow2, g_brook.flush_ms,
++           env_on("NVK_BROOK_SYNC_STAMPS_SYNC"));
++   fflush(g_brook.out);
++   fprintf(stderr, "nvk-brook: frame stamps -> %s (flush %u ms)\n", path,
++           g_brook.flush_ms);
++   g_brook.last_stats_ns = now;
++   g_brook.enabled = true;
++
++   if (pthread_create(&g_brook.helper, NULL, brook_helper_main, NULL) == 0) {
++      g_brook.helper_started = true;
++      pthread_detach(g_brook.helper);
++   }
++   pthread_atfork(NULL, NULL, brook_atfork_child);
++   atexit(brook_atexit);
++}
++
++bool
++wsi_brook_trace_enabled(void)
++{
++   pthread_once(&g_brook.once, brook_init);
++   return __atomic_load_n(&g_brook.enabled, __ATOMIC_RELAXED);
++}
++
++void
++wsi_brook_trace(const struct wsi_brook_ev *ev)
++{
++   if (!wsi_brook_trace_enabled())
++      return;
++   const uint64_t idx = __atomic_fetch_add(&g_brook.head, 1, __ATOMIC_RELAXED);
++   struct wsi_brook_ev *s = &g_brook.ring[idx & g_brook.mask];
++   __atomic_store_n(&s->seq, 0, __ATOMIC_RELAXED);
++   __atomic_thread_fence(__ATOMIC_RELEASE);
++   s->t = ev->t;
++   s->t0 = ev->t0;
++   s->sc = ev->sc;
++   s->a = ev->a;
++   s->b = ev->b;
++   s->kind = ev->kind;
++   s->img = ev->img;
++   s->res = ev->res;
++   s->c = ev->c;
++   __atomic_store_n(&s->seq, idx + 1, __ATOMIC_RELEASE);
++}
++
++void
++wsi_brook_trace_probe_cost(unsigned which, uint64_t ns)
++{
++   if (which >= WSI_BROOK_PROBE_COUNT)
++      return;
++   __atomic_fetch_add(&g_brook.probe_n[which], 1, __ATOMIC_RELAXED);
++   __atomic_fetch_add(&g_brook.probe_sum[which], ns, __ATOMIC_RELAXED);
++   uint64_t max = __atomic_load_n(&g_brook.probe_max[which], __ATOMIC_RELAXED);
++   while (ns > max &&
++          !__atomic_compare_exchange_n(&g_brook.probe_max[which], &max, ns,
++                                       true, __ATOMIC_RELAXED,
++                                       __ATOMIC_RELAXED))
++      ;
++}
++
++FILE *
++wsi_brook_trace_file(void)
++{
++   return wsi_brook_trace_enabled() ? g_brook.out : NULL;
++}
++
++void
++wsi_brook_trace_lock(void)
++{
++   pthread_mutex_lock(&g_brook.lock);
++}
++
++void
++wsi_brook_trace_unlock(void)
++{
++   pthread_mutex_unlock(&g_brook.lock);
++}
++
++void
++wsi_brook_trace_add_flusher(wsi_brook_flush_cb cb, void *ctx)
++{
++   if (!wsi_brook_trace_enabled())
++      return;
++   pthread_mutex_lock(&g_brook.lock);
++   for (unsigned i = 0; i < BROOK_MAX_FLUSHERS; i++) {
++      if (g_brook.flushers[i].cb == NULL) {
++         g_brook.flushers[i] = (struct wsi_brook_flusher){ cb, ctx };
++         break;
++      }
++   }
++   pthread_mutex_unlock(&g_brook.lock);
++}
++
++void
++wsi_brook_trace_remove_flusher(wsi_brook_flush_cb cb, void *ctx)
++{
++   if (!wsi_brook_trace_enabled())
++      return;
++   pthread_mutex_lock(&g_brook.lock);
++   for (unsigned i = 0; i < BROOK_MAX_FLUSHERS; i++) {
++      if (g_brook.flushers[i].cb == cb && g_brook.flushers[i].ctx == ctx)
++         g_brook.flushers[i] = (struct wsi_brook_flusher){ NULL, NULL };
++   }
++   pthread_mutex_unlock(&g_brook.lock);
++}
++
++static const char *
++acq_how_name(uint32_t how)
++{
++   switch (how) {
++   case WSI_BROOK_ACQ_PULL:     return "pull";
++   case WSI_BROOK_ACQ_RELEASE:  return "release";
++   case WSI_BROOK_ACQ_SHMFENCE: return "shmfence";
++   default:                     return "?";
++   }
++}
++
++/* One JSON line per event. "w" names the event; times are CLOCK_MONOTONIC ns. */
++void
++wsi_brook_ev_print(FILE *out, const struct wsi_brook_ev *e);
++
++void
++wsi_brook_ev_print(FILE *out, const struct wsi_brook_ev *e)
++{
++   switch (e->kind) {
++   case WSI_BROOK_EV_ACQ:
++      fprintf(out, "{\"w\":\"acq\",\"t0\":%" PRIu64 ",\"t\":%" PRIu64
++                   ",\"sc\":%" PRIu64 ",\"img\":%d,\"res\":%d,\"timeout\":%" PRId64
++                   "}\n", e->t0, e->t, e->sc,
++              e->img == UINT32_MAX ? -1 : (int)e->img, e->res, (int64_t)e->a);
++      break;
++   case WSI_BROOK_EV_ACQ_WAIT:
++      fprintf(out, "{\"w\":\"acq_wait\",\"t0\":%" PRIu64 ",\"t\":%" PRIu64
++                   ",\"sc\":%" PRIu64 ",\"img\":%d,\"how\":\"%s\",\"res\":%d}\n",
++              e->t0, e->t, e->sc, e->img == UINT32_MAX ? -1 : (int)e->img,
++              acq_how_name(e->c), e->res);
++      break;
++   case WSI_BROOK_EV_PRES:
++      /* Starts like the old probe's {"present":N,"cpu_ns":..} line, which
++       * the int30 analysis scripts match; cpu_ns is now the return of
++       * vkQueuePresentKHR, no longer after a synchronous stamp dump. */
++      fprintf(out, "{\"present\":%u,\"cpu_ns\":%" PRIu64 ",\"result\":%d"
++                   ",\"w\":\"pres\",\"t0\":%" PRIu64 ",\"t\":%" PRIu64
++                   ",\"sc\":%" PRIu64 ",\"img\":%u,\"present_id\":%" PRIu64
++                   ",\"res\":%d,\"frame\":%u,\"probe_ns\":%" PRIu64 "}\n",
++              e->c, e->t, e->res, e->t0, e->t, e->sc, e->img, e->a, e->res,
++              e->c, e->b);
++      break;
++   case WSI_BROOK_EV_Q_PULL:
++      fprintf(out, "{\"w\":\"q_pull\",\"t\":%" PRIu64 ",\"sc\":%" PRIu64
++                   ",\"img\":%u}\n", e->t, e->sc, e->img);
++      break;
++   case WSI_BROOK_EV_Q_FENCE:
++      fprintf(out, "{\"w\":\"q_fence\",\"t0\":%" PRIu64 ",\"t\":%" PRIu64
++                   ",\"sc\":%" PRIu64 ",\"img\":%u,\"res\":%d}\n",
++              e->t0, e->t, e->sc, e->img, e->res);
++      break;
++   case WSI_BROOK_EV_SEND:
++      fprintf(out, "{\"w\":\"send\",\"t\":%" PRIu64 ",\"sc\":%" PRIu64
++                   ",\"img\":%u,\"serial\":%" PRIu64 ",\"msc\":%" PRIu64
++                   ",\"opt\":%u,\"sent\":%d}\n",
++              e->t, e->sc, e->img, e->a, e->b, e->c, e->res);
++      break;
++   case WSI_BROOK_EV_FIFO_WAIT:
++      fprintf(out, "{\"w\":\"fifo_wait\",\"t0\":%" PRIu64 ",\"t\":%" PRIu64
++                   ",\"sc\":%" PRIu64 ",\"img\":%u,\"serial\":%" PRIu64 "}\n",
++              e->t0, e->t, e->sc, e->img, e->a);
++      break;
++   case WSI_BROOK_EV_COMPLETE:
++      fprintf(out, "{\"w\":\"complete\",\"t\":%" PRIu64 ",\"sc\":%" PRIu64
++                   ",\"serial\":%u,\"msc\":%" PRIu64 ",\"ust\":%" PRIu64
++                   ",\"mode\":%d,\"kind\":%u}\n",
++              e->t, e->sc, e->c, e->a, e->b, e->res, e->img);
++      break;
++   case WSI_BROOK_EV_IDLE:
++      fprintf(out, "{\"w\":\"idle\",\"t\":%" PRIu64 ",\"sc\":%" PRIu64
++                   ",\"img\":%d,\"serial\":%u,\"sent\":%d}\n",
++              e->t, e->sc, e->img == UINT32_MAX ? -1 : (int)e->img, e->c,
++              e->res);
++      break;
++   case WSI_BROOK_EV_SUBMIT:
++      fprintf(out, "{\"w\":\"submit\",\"t0\":%" PRIu64 ",\"t\":%" PRIu64
++                   ",\"q\":%" PRIu64 ",\"subs\":%u,\"cbs\":%" PRIu64
++                   ",\"res\":%d}\n",
++              e->t0, e->t, e->sc, e->c, e->a, e->res);
++      break;
++   case WSI_BROOK_EV_CAL:
++      fprintf(out, "{\"w\":\"cal\",\"cpu0\":%" PRIu64 ",\"gpu\":%" PRIu64
++                   ",\"cpu1\":%" PRIu64 "}\n", e->t0, e->a, e->t);
++      break;
++   case WSI_BROOK_EV_RELEASE:
++      fprintf(out, "{\"w\":\"release\",\"t\":%" PRIu64 ",\"sc\":%" PRIu64
++                   ",\"img\":%u}\n", e->t, e->sc, e->img);
++      break;
++   default:
++      break;
++   }
++}
++
++static void
++brook_print_stats_locked(uint64_t now)
++{
++   static const char *names[WSI_BROOK_PROBE_COUNT] = {
++      "acq", "pres", "submit", "wsi", "sync_dump",
++   };
++   fprintf(g_brook.out, "{\"w\":\"stats\",\"t\":%" PRIu64 ",\"written\":%" PRIu64
++                        ",\"dropped\":%" PRIu64 ",\"helper_runs\":%" PRIu64
++                        ",\"helper_ns\":%" PRIu64 ",\"helper_max_ns\":%" PRIu64,
++           now, g_brook.written, g_brook.dropped, g_brook.helper_runs,
++           g_brook.helper_ns, g_brook.helper_max_ns);
++   for (unsigned i = 0; i < WSI_BROOK_PROBE_COUNT; i++) {
++      fprintf(g_brook.out, ",\"probe_%s\":[%" PRIu64 ",%" PRIu64 ",%" PRIu64 "]",
++              names[i], __atomic_load_n(&g_brook.probe_n[i], __ATOMIC_RELAXED),
++              __atomic_load_n(&g_brook.probe_sum[i], __ATOMIC_RELAXED),
++              __atomic_load_n(&g_brook.probe_max[i], __ATOMIC_RELAXED));
++   }
++   fprintf(g_brook.out, "}\n");
++}
++
++/* Lock held. */
++static void
++brook_drain_locked(void)
++{
++   for (;;) {
++      const uint64_t head = __atomic_load_n(&g_brook.head, __ATOMIC_ACQUIRE);
++      if (g_brook.tail >= head)
++         break;
++      if (head - g_brook.tail > g_brook.mask + 1) {
++         const uint64_t skip = head - g_brook.tail - (g_brook.mask + 1);
++         g_brook.dropped += skip;
++         g_brook.tail += skip;
++         continue;
++      }
++      struct wsi_brook_ev *s = &g_brook.ring[g_brook.tail & g_brook.mask];
++      const uint64_t want = g_brook.tail + 1;
++      const uint64_t s1 = __atomic_load_n(&s->seq, __ATOMIC_ACQUIRE);
++      if (s1 != want) {
++         if (s1 > want) {          /* overwritten by a later lap */
++            g_brook.dropped++;
++            g_brook.tail++;
++            continue;
++         }
++         break;                    /* writer still filling this slot */
++      }
++      struct wsi_brook_ev copy = *s;
++      __atomic_thread_fence(__ATOMIC_ACQUIRE);
++      const uint64_t s2 = __atomic_load_n(&s->seq, __ATOMIC_RELAXED);
++      g_brook.tail++;
++      if (s2 != want) {
++         g_brook.dropped++;
++         continue;
++      }
++      wsi_brook_ev_print(g_brook.out, &copy);
++      g_brook.written++;
++   }
++}
++
++void
++wsi_brook_trace_flush(bool final)
++{
++   if (!wsi_brook_trace_enabled() || g_brook.out == NULL)
++      return;
++   const uint64_t t0 = wsi_brook_now();
++   pthread_mutex_lock(&g_brook.lock);
++   if (g_brook.out == NULL) {
++      pthread_mutex_unlock(&g_brook.lock);
++      return;
++   }
++   brook_drain_locked();
++   for (unsigned i = 0; i < BROOK_MAX_FLUSHERS; i++) {
++      if (g_brook.flushers[i].cb != NULL)
++         g_brook.flushers[i].cb(g_brook.flushers[i].ctx, g_brook.out, final);
++   }
++   const uint64_t now = wsi_brook_now();
++   if (final || now - g_brook.last_stats_ns >= 1000000000ull) {
++      g_brook.last_stats_ns = now;
++      brook_print_stats_locked(now);
++   }
++   fflush(g_brook.out);
++   const uint64_t dt = wsi_brook_now() - t0;
++   g_brook.helper_runs++;
++   g_brook.helper_ns += dt;
++   if (dt > g_brook.helper_max_ns)
++      g_brook.helper_max_ns = dt;
++   pthread_mutex_unlock(&g_brook.lock);
++}
++
++static void *
++brook_helper_main(void *arg)
++{
++   (void)arg;
++#ifdef __linux__
++   pthread_setname_np(pthread_self(), "nvk-brook-stamp");
++#endif
++   const struct timespec ts = {
++      .tv_sec = g_brook.flush_ms / 1000,
++      .tv_nsec = (long)(g_brook.flush_ms % 1000) * 1000000l,
++   };
++   for (;;) {
++      struct timespec rem = ts;
++      while (nanosleep(&rem, &rem) != 0 && errno == EINTR)
++         ;
++      wsi_brook_trace_flush(false);
++   }
++   return NULL;
++}
+diff --git a/src/vulkan/wsi/wsi_brook_trace.h b/src/vulkan/wsi/wsi_brook_trace.h
+new file mode 100644
+index 0000000..92c3555
+--- /dev/null
++++ b/src/vulkan/wsi/wsi_brook_trace.h
+@@ -0,0 +1,88 @@
++/*
++ * Brook frame stamps (trial): CPU-side swapchain/present/submit events on
++ * CLOCK_MONOTONIC, buffered in a lock-free ring and written by a helper
++ * thread, so the probe never formats or writes on the application's
++ * present path.
++ * SPDX-License-Identifier: MIT
++ *
++ * Switches (read once per process, all default off):
++ *   NVK_BROOK_FRAME_STAMPS=1     CPU/WSI events only.
++ *   NVK_BROOK_SYNC_STAMPS=1      also enables this (plus NVK's GPU stamps).
++ *   NVK_BROOK_SYNC_STAMPS_OUT    log path (default /tmp/nvk-sync-<pid>.log),
++ *                                shared with NVK's GPU stamp lines.
++ *   NVK_BROOK_FRAME_STAMPS_FLUSH_MS  helper-thread period (default 100).
++ *   NVK_BROOK_FRAME_STAMPS_SLOTS ring entries (power of two, default 65536).
++ */
++#ifndef WSI_BROOK_TRACE_H
++#define WSI_BROOK_TRACE_H
++
++#include <stdbool.h>
++#include <stdint.h>
++#include <stdio.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++enum wsi_brook_ev_kind {
++   WSI_BROOK_EV_NONE = 0,
++   WSI_BROOK_EV_ACQ,        /* t0,t sc img res        vkAcquireNextImage* */
++   WSI_BROOK_EV_ACQ_WAIT,   /* t0,t sc img how res    inside the X11 WSI */
++   WSI_BROOK_EV_PRES,       /* t0,t sc img id res probe  vkQueuePresentKHR */
++   WSI_BROOK_EV_Q_PULL,     /* t sc img               present thread took it */
++   WSI_BROOK_EV_Q_FENCE,    /* t0,t sc img            present thread fence wait */
++   WSI_BROOK_EV_SEND,       /* t sc img serial msc opt sent  PresentPixmap */
++   WSI_BROOK_EV_FIFO_WAIT,  /* t0,t sc img serial     FIFO wait for Complete */
++   WSI_BROOK_EV_COMPLETE,   /* t sc serial msc ust mode */
++   WSI_BROOK_EV_IDLE,       /* t sc img serial sent */
++   WSI_BROOK_EV_SUBMIT,     /* t0,t queue cbs res     vkQueueSubmit2 */
++   WSI_BROOK_EV_CAL,        /* cpu0 gpu cpu1          GPU timer calibration */
++   WSI_BROOK_EV_RELEASE,    /* t sc img               vkReleaseSwapchainImages */
++   WSI_BROOK_EV_COUNT,
++};
++
++enum wsi_brook_acq_how {
++   WSI_BROOK_ACQ_PULL = 0,     /* implicit sync: acquire queue (Idle/initial) */
++   WSI_BROOK_ACQ_RELEASE = 1,  /* explicit sync: release point submission */
++   WSI_BROOK_ACQ_SHMFENCE = 2, /* implicit sync: xshmfence_await */
++};
++
++struct wsi_brook_ev {
++   uint64_t t;      /* CLOCK_MONOTONIC ns (end of the interval) */
++   uint64_t t0;     /* start of the interval, or 0 */
++   uint64_t sc;     /* VkSwapchainKHR / VkQueue handle */
++   uint64_t a, b;   /* kind-specific */
++   uint32_t kind;
++   uint32_t img;
++   int32_t res;
++   uint32_t c;
++   uint64_t seq;    /* ring sequence (internal) */
++};
++
++bool wsi_brook_trace_enabled(void);
++uint64_t wsi_brook_now(void);
++void wsi_brook_trace(const struct wsi_brook_ev *ev);
++
++/* A callback the helper thread runs at every flush with the log file locked
++ * (NVK dumps its GPU stamp records through it). Up to 8 registrations. */
++typedef void (*wsi_brook_flush_cb)(void *ctx, FILE *out, bool final);
++void wsi_brook_trace_add_flusher(wsi_brook_flush_cb cb, void *ctx);
++void wsi_brook_trace_remove_flusher(wsi_brook_flush_cb cb, void *ctx);
++
++/* The shared log (NULL when off or unopenable). Callers writing to it must
++ * hold the lock. */
++FILE *wsi_brook_trace_file(void);
++void wsi_brook_trace_lock(void);
++void wsi_brook_trace_unlock(void);
++/* Drain now (helper thread does this periodically). */
++void wsi_brook_trace_flush(bool final);
++/* Probe cost accounting: ns spent inside a wrapper outside the wrapped call. */
++void wsi_brook_trace_probe_cost(unsigned which, uint64_t ns);
++enum { WSI_BROOK_PROBE_ACQ, WSI_BROOK_PROBE_PRES, WSI_BROOK_PROBE_SUBMIT,
++       WSI_BROOK_PROBE_WSI, WSI_BROOK_PROBE_SYNC_DUMP, WSI_BROOK_PROBE_COUNT };
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif
+diff --git a/src/vulkan/wsi/wsi_common_x11.c b/src/vulkan/wsi/wsi_common_x11.c
+index 637b078..2cd3052 100644
+--- a/src/vulkan/wsi/wsi_common_x11.c
++++ b/src/vulkan/wsi/wsi_common_x11.c
+@@ -64,6 +64,8 @@
+ #include "wsi_common_entrypoints.h"
+ #include "wsi_common_private.h"
+ #include "wsi_common_queue.h"
++#include "wsi_brook_trace.h"
++#include <sys/stat.h>
+ 
+ #ifdef HAVE_SYS_SHM_H
+ #include <sys/ipc.h>
+@@ -1100,6 +1102,7 @@ struct x11_image {
+ #define X11_SWAPCHAIN_MAX_PENDING_COMPLETIONS 128
+    uint32_t                                  present_queued_count;
+    struct x11_image_pending_completion       pending_completions[X11_SWAPCHAIN_MAX_PENDING_COMPLETIONS];
++   uint64_t                                  brook_ino; /* dma-buf inode (frame stamps) */
+ #ifdef HAVE_DRI3_EXPLICIT_SYNC
+    uint32_t                                  dri3_syncobj[WSI_ES_COUNT];
+ #endif
+@@ -1155,6 +1158,22 @@ struct x11_swapchain {
+ VK_DEFINE_NONDISP_HANDLE_CASTS(x11_swapchain, base.base, VkSwapchainKHR,
+                                VK_OBJECT_TYPE_SWAPCHAIN_KHR)
+ 
++/* Brook frame stamps: one ring event, plus its own cost. t0 = 0 for points. */
++static inline void
++x11_brook_ev(struct x11_swapchain *chain, uint32_t kind, uint64_t t0,
++             uint64_t t, uint32_t img, uint64_t a, uint64_t b, uint32_t c,
++             int32_t res)
++{
++   const struct wsi_brook_ev ev = {
++      .t = t, .t0 = t0,
++      .sc = (uint64_t)(uintptr_t)x11_swapchain_to_handle(chain),
++      .a = a, .b = b, .kind = kind, .img = img, .res = res, .c = c,
++   };
++   wsi_brook_trace(&ev);
++   wsi_brook_trace_probe_cost(WSI_BROOK_PROBE_WSI, wsi_brook_now() - t);
++}
++#define X11_BROOK_ON() unlikely(wsi_brook_trace_enabled())
++
+ static void x11_signal_present_id(struct x11_swapchain *swapchain,
+                                   uint64_t signal_present_id)
+ {
+@@ -1321,20 +1340,30 @@ x11_handle_dri3_present_event(struct x11_swapchain *chain,
+       xcb_present_idle_notify_event_t *idle = (void *) event;
+ 
+       assert(!chain->base.image_info.explicit_sync);
++      const uint64_t brook_t = X11_BROOK_ON() ? wsi_brook_now() : 0;
++      uint32_t brook_img = UINT32_MAX;
+       for (unsigned i = 0; i < chain->base.image_count; i++) {
+          if (chain->images[i].pixmap == idle->pixmap) {
+             chain->sent_image_count--;
+             assert(chain->sent_image_count >= 0);
+             wsi_queue_push(&chain->acquire_queue, i);
++            brook_img = i;
+             break;
+          }
+       }
++      if (brook_t)
++         x11_brook_ev(chain, WSI_BROOK_EV_IDLE, 0, brook_t, brook_img, 0, 0,
++                      idle->serial, (int32_t)chain->sent_image_count);
+ 
+       break;
+    }
+ 
+    case XCB_PRESENT_EVENT_COMPLETE_NOTIFY: {
+       xcb_present_complete_notify_event_t *complete = (void *) event;
++      if (X11_BROOK_ON())
++         x11_brook_ev(chain, WSI_BROOK_EV_COMPLETE, 0, wsi_brook_now(),
++                      complete->kind, complete->msc, complete->ust,
++                      complete->serial, complete->mode);
+       if (complete->kind == XCB_PRESENT_COMPLETE_KIND_PIXMAP) {
+          unsigned i, j;
+          for (i = 0; i < chain->base.image_count; i++) {
+@@ -1490,6 +1519,10 @@ x11_present_to_x11_dri3(struct x11_swapchain *chain, uint32_t image_index,
+    }
+    xcb_discard_reply(chain->conn, cookie.sequence);
+    xcb_flush(chain->conn);
++   if (X11_BROOK_ON())
++      x11_brook_ev(chain, WSI_BROOK_EV_SEND, 0, wsi_brook_now(), image_index,
++                   serial, target_msc, options,
++                   (int32_t)chain->sent_image_count);
+    return x11_swapchain_result(chain, VK_SUCCESS);
+ }
+ #endif
+@@ -1784,6 +1817,9 @@ x11_release_images(struct wsi_swapchain *wsi_chain,
+          uint32_t index = indices[i];
+          assert(index < chain->base.image_count);
+          wsi_queue_push(&chain->acquire_queue, index);
++         if (X11_BROOK_ON())
++            x11_brook_ev(chain, WSI_BROOK_EV_RELEASE, 0, wsi_brook_now(),
++                         index, 0, 0, 0, 0);
+       }
+    }
+ 
+@@ -1795,6 +1831,18 @@ x11_set_present_mode(struct wsi_swapchain *wsi_chain,
+                      VkPresentModeKHR mode)
+ {
+    struct x11_swapchain *chain = (struct x11_swapchain *)wsi_chain;
++   if (chain->base.present_mode != mode && X11_BROOK_ON()) {
++      FILE *out = wsi_brook_trace_file();
++      wsi_brook_trace_lock();
++      if (out != NULL)
++         fprintf(out, "{\"w\":\"mode_change\",\"t\":%llu,\"sc\":%llu,"
++                      "\"from\":\"%s\",\"to\":\"%s\"}\n",
++                 (unsigned long long)wsi_brook_now(),
++                 (unsigned long long)(uintptr_t)x11_swapchain_to_handle(chain),
++                 vk_PresentModeKHR_to_str(chain->base.present_mode),
++                 vk_PresentModeKHR_to_str(mode));
++      wsi_brook_trace_unlock();
++   }
+    chain->base.present_mode = mode;
+ }
+ 
+@@ -1817,6 +1865,7 @@ x11_acquire_next_image(struct wsi_swapchain *wsi_chain,
+    if (result < 0)
+       return result;
+ 
++   const uint64_t brook_t0 = X11_BROOK_ON() ? wsi_brook_now() : 0;
+    if (chain->base.image_info.explicit_sync) {
+       result = x11_wait_for_explicit_sync_release_submission(chain, timeout,
+                                                              image_index);
+@@ -1830,6 +1879,11 @@ x11_acquire_next_image(struct wsi_swapchain *wsi_chain,
+       if (result == VK_TIMEOUT && info->timeout == 0)
+          result = VK_NOT_READY;
+    }
++   if (brook_t0)
++      x11_brook_ev(chain, WSI_BROOK_EV_ACQ_WAIT, brook_t0, wsi_brook_now(),
++                   result >= 0 ? *image_index : UINT32_MAX, 0, 0,
++                   chain->base.image_info.explicit_sync ?
++                      WSI_BROOK_ACQ_RELEASE : WSI_BROOK_ACQ_PULL, result);
+ 
+    if (result == VK_TIMEOUT || result == VK_NOT_READY)
+       return result;
+@@ -1848,8 +1902,13 @@ x11_acquire_next_image(struct wsi_swapchain *wsi_chain,
+    assert(*image_index < chain->base.image_count);
+ #ifdef HAVE_X11_DRM
+    if (chain->images[*image_index].shm_fence &&
+-       !chain->base.image_info.explicit_sync)
++       !chain->base.image_info.explicit_sync) {
++      const uint64_t brook_f0 = X11_BROOK_ON() ? wsi_brook_now() : 0;
+       xshmfence_await(chain->images[*image_index].shm_fence);
++      if (brook_f0)
++         x11_brook_ev(chain, WSI_BROOK_EV_ACQ_WAIT, brook_f0, wsi_brook_now(),
++                      *image_index, 0, 0, WSI_BROOK_ACQ_SHMFENCE, 0);
++   }
+ #endif
+ 
+    return result;
+@@ -2031,6 +2090,9 @@ x11_manage_present_queue(void *state)
+          result = wsi_queue_pull(&chain->present_queue, &image_index, INT64_MAX);
+          assert(result != VK_TIMEOUT);
+       }
++      if (result >= 0 && image_index != UINT32_MAX && X11_BROOK_ON())
++         x11_brook_ev(chain, WSI_BROOK_EV_Q_PULL, 0, wsi_brook_now(),
++                      image_index, 0, 0, 0, 0);
+ 
+       /* The status can change underneath us if the swapchain is destroyed
+        * from another thread. */
+@@ -2046,9 +2108,13 @@ x11_manage_present_queue(void *state)
+           /* not necessary with explicit sync */
+           !chain->base.image_info.explicit_sync) {
+          MESA_TRACE_SCOPE("wait fence");
++         const uint64_t brook_w0 = X11_BROOK_ON() ? wsi_brook_now() : 0;
+          result = chain->base.wsi->WaitForFences(chain->base.device, 1,
+                                                  &chain->base.fences[image_index],
+                                                  true, UINT64_MAX);
++         if (brook_w0)
++            x11_brook_ev(chain, WSI_BROOK_EV_Q_FENCE, brook_w0,
++                         wsi_brook_now(), image_index, 0, 0, 0, result);
+          if (result != VK_SUCCESS) {
+             result = VK_ERROR_OUT_OF_DATE_KHR;
+             break;
+@@ -2081,11 +2147,16 @@ x11_manage_present_queue(void *state)
+           present_mode == VK_PRESENT_MODE_FIFO_RELAXED_KHR) {
+          MESA_TRACE_SCOPE("wait present");
+ 
++         const uint64_t brook_c0 = X11_BROOK_ON() ? wsi_brook_now() : 0;
+          while (chain->status >= 0 && chain->images[image_index].present_queued_count != 0) {
+             /* In FIFO mode, we need to make sure we observe a COMPLETE before queueing up
+              * another present. */
+             u_cnd_monotonic_wait(&chain->thread_state_cond, &chain->thread_state_lock);
+          }
++         if (brook_c0)
++            x11_brook_ev(chain, WSI_BROOK_EV_FIFO_WAIT, brook_c0,
++                         wsi_brook_now(), image_index, chain->send_sbc, 0, 0,
++                         0);
+ 
+          /* If next present is not FIFO, we still need to ensure we don't override that
+           * present. If FIFO, we need to ensure MSC is larger than the COMPLETED frame. */
+@@ -2141,6 +2212,12 @@ x11_image_init(VkDevice device_h, struct x11_swapchain *chain,
+       return result;
+ 
+    image->update_region = None;
++   image->brook_ino = 0;
++   if (image->base.dma_buf_fd >= 0 && wsi_brook_trace_enabled()) {
++      struct stat st;
++      if (fstat(image->base.dma_buf_fd, &st) == 0)
++         image->brook_ino = (uint64_t)st.st_ino;
++   }
+    if (chain->base.wsi->sw && !chain->has_mit_shm)
+       return VK_SUCCESS;
+ 
+@@ -2886,6 +2963,37 @@ x11_surface_create_swapchain(VkIcdSurfaceBase *icd_surface,
+    wsi_x11_set_adaptive_sync_property(conn, window,
+                                       wsi_device->enable_adaptive_sync);
+ 
++   if (X11_BROOK_ON()) {
++      FILE *out = wsi_brook_trace_file();
++      wsi_brook_trace_lock();
++      if (out != NULL) {
++         fprintf(out, "{\"w\":\"swapchain\",\"t\":%llu,\"sc\":%llu,"
++                      "\"mode\":\"%s\",\"requested_mode\":\"%s\","
++                      "\"images\":%u,\"min_requested\":%u,"
++                      "\"explicit_sync\":%d,\"xwayland\":%d,\"sw\":%d,"
++                      "\"modifiers\":%d,\"width\":%u,\"height\":%u,"
++                      "\"window\":%u,\"ino\":[",
++                 (unsigned long long)wsi_brook_now(),
++                 (unsigned long long)(uintptr_t)x11_swapchain_to_handle(chain),
++                 vk_PresentModeKHR_to_str(present_mode),
++                 vk_PresentModeKHR_to_str(pCreateInfo->presentMode),
++                 chain->base.image_count, pCreateInfo->minImageCount,
++                 chain->base.image_info.explicit_sync, wsi_conn->is_xwayland,
++                 chain->base.wsi->sw, chain->has_dri3_modifiers,
++                 chain->extent.width, chain->extent.height,
++                 (unsigned)chain->window);
++         for (uint32_t i = 0; i < chain->base.image_count; i++)
++            fprintf(out, "%s%llu", i ? "," : "",
++                    (unsigned long long)chain->images[i].brook_ino);
++         fprintf(out, "],\"pixmap\":[");
++         for (uint32_t i = 0; i < chain->base.image_count; i++)
++            fprintf(out, "%s%u", i ? "," : "", (unsigned)chain->images[i].pixmap);
++         fprintf(out, "]}\n");
++         fflush(out);
++      }
++      wsi_brook_trace_unlock();
++   }
++
+    *swapchain_out = &chain->base;
+ 
+    return VK_SUCCESS;

@@ -224,3 +224,40 @@ ring from the patch with ASan/UBSan and checks reservation, wrap, lap
 detection, token completion and the JSON format. The barrier and META
 paths need an NVK device; the build host's GM107 runs the proprietary
 driver, and QEMU has no NVK path.
+
+### Frame stamps (aq-h, 2 Dec)
+
+`NVK_BROOK_FRAME_STAMPS=1` (implied by `NVK_BROOK_SYNC_STAMPS=1`) records the
+present chain on CLOCK_MONOTONIC into the same log, so one bad frame can be
+joined with the waylandd and Glass stamp logs (`tools/frame-stamps`):
+
+| line `"w"` | where | fields |
+|---|---|---|
+| `swapchain` | X11 WSI, once per swapchain | actual and requested present mode, image count, min requested, explicit sync, Xwayland, size, dma-buf inode and pixmap per image |
+| `mode_change` | X11 WSI | per-present mode switches (maintenance1) |
+| `acq` | vkAcquireNextImage(2)KHR | entry `t0`, exit `t`, image, result, timeout |
+| `acq_wait` | inside the X11 acquire | how long and on what: `pull` (implicit sync acquire queue, fed by IdleNotify), `release` (explicit sync release point), `shmfence` |
+| `pres` | vkQueuePresentKHR | entry/exit, image, present id, device frame number |
+| `submit` | vkQueueSubmit(2) | entry/exit, queue, submit and CB counts |
+| `q_pull`, `q_fence` | WSI present thread | took the image; WaitForFences (mailbox on Xwayland) |
+| `send` | WSI present thread | PresentPixmap: image, serial, target msc, options |
+| `fifo_wait` | WSI present thread | FIFO wait for the previous serial's CompleteNotify |
+| `complete` | WSI event thread | CompleteNotify arrival: serial, msc, ust, mode |
+| `idle` | WSI event thread | IdleNotify arrival: image, serial |
+| `cal` | helper thread | GPU timer vs CLOCK_MONOTONIC (`cpu0`, `gpu`, `cpu1`), best of three every flush; needs the Brook GETPARAM `0x42524f4f4b000003` (int30o kernel), else one `cal_unsupported` line |
+| `stats` | helper thread, 1/s | ring written/dropped, helper time, probe cost per wrapper `[n, sum_ns, max_ns]` |
+
+GPU CB lines (SYNC_STAMPS) gain `cpu_ns` (driver submit, CLOCK_MONOTONIC) and
+`t1` (GPU time of the CB's last stamp).
+
+The probe is buffered: writers claim a slot in a lock-free ring
+(`src/vulkan/wsi/wsi_brook_trace.c`, `NVK_BROOK_FRAME_STAMPS_SLOTS`, default
+65536) and a helper thread (`nvk-brook-stamp`) drains it every
+`NVK_BROOK_FRAME_STAMPS_FLUSH_MS` (default 100), dumping completed GPU stamp
+records and a calibration sample in the same pass, and at exit. The present
+wrapper no longer dumps the queues before taking its CPU stamp;
+`NVK_BROOK_SYNC_STAMPS_SYNC=1` restores that synchronous dump (and the
+every-N-submits dump) for measuring the probe, with its cost in `probe_ns` and
+`probe_sync_dump`. `test-frame-stamps.py` checks the ring under ASan/UBSan and
+TSan (order, no loss, lap accounting, flusher removal) and prints the cost of
+one stamp.
