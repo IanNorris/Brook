@@ -5,6 +5,7 @@ Run in nix-shell. Existing guest/review disks are never inputs. The generated
 candidate stays private until the exact corresponding-source/notice review is
 complete; open-source package selection alone is not release clearance.
 """
+from boot_module_requirements import validate_initrd
 import argparse
 import hashlib
 import json
@@ -179,6 +180,7 @@ def main():
     if selected:
         shell_hashes = stage_selected_shell(initrd, script)
     run('mcopy', '-i', initrd, script, '::BOOT/INIT.RC')
+    validate_initrd(initrd)
     run('mcopy', '-i', initrd, ROOT / 'data/shortcuts/terminal.rc', '::BOOT/SHORTCUTS/TERMINAL.RC')
     run('mcopy', '-i', initrd, Path(metadata['profile']) / 'bin/bash', '::BOOT/BIN/BASH')
     wallpaper = ROOT / 'data/wallpaper.raw'

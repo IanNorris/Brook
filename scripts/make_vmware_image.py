@@ -8,6 +8,7 @@ Fresh images use the selected-app composer so the launcher reflects the
 installed profile.
 """
 
+from boot_module_requirements import validate_initrd
 import argparse
 import gzip
 import hashlib
@@ -198,6 +199,8 @@ def make_initrds(work, build, payload, policy, profile, commit, name, autofit):
         fat_write(desktop, 'ETC/vmware-autofit', b'1\n')
     fat_write(desktop, 'BOOT/INIT.RC', add_clearwater_start(DESKTOP_RC))
     fat_write(recovery, 'BOOT/INIT.RC', RECOVERY_RC)
+    validate_initrd(desktop)
+    validate_initrd(recovery)
     fat_write(desktop, 'BOOT/BIN/BASH', (profile / 'bin/bash').read_bytes())
     wallpaper = wallpaper_raw()
     check_wallpaper(wallpaper)

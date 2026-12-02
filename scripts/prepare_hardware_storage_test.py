@@ -6,6 +6,7 @@ remain on the image but are not mounted. Runtime, diagnostics and probe are RAM
 resident; writes require an explicit HWIO invocation against a provisioned file.
 Run in nix-shell with MUSL_CC and the current xHCI and EEVDF modules built.
 """
+from boot_module_requirements import validate_initrd
 import argparse, hashlib, json, os, shutil, struct, subprocess, uuid, zlib
 from pathlib import Path
 ROOT=Path(__file__).resolve().parents[1]
@@ -48,6 +49,7 @@ marker=out/'hardware-storage-test';marker.write_text('writable scratch test; no 
 run('mcopy','-i',initrd,marker,'::ETC/hardware-storage-test')
 rc=out/'INIT.RC';rc.write_text('set wm\nset vfb none\nsched eevdf\nkconsole\nrun --console --uid 0 /boot/HWSTATUS.ELF\n')
 run('mcopy','-o','-i',initrd,rc,'::BOOT/INIT.RC')
+validate_initrd(initrd)
 nonce=uuid.uuid4().hex;test_name='BROOK-TEST/IO-CONTROL.BIN';test=out/'payload'/test_name;test.parent.mkdir()
 header=b'BROOK_IO_TEST_V1'+nonce.encode()+struct.pack('<Q',1048576)
 header+=struct.pack('<II',zlib.crc32(header),0)

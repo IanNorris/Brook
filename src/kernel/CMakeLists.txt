@@ -373,6 +373,7 @@ add_executable(kernel
     src/hw_inventory.cpp
     src/boot_status.cpp
     src/boot_stick.cpp
+    src/boot_modules.cpp
     src/boot_features.cpp
     src/usb_system.cpp
     src/usb_system_fsck.cpp

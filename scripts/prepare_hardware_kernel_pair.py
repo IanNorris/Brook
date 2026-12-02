@@ -7,6 +7,7 @@ other initrd contents are preserved. This script does not activate the pair.
 The supplied ABI is not extracted from the kernel; a separate exact-pair boot
 test is required to verify kernel/module compatibility.
 """
+from boot_module_requirements import validate_initrd
 import argparse
 import hashlib
 import io
@@ -254,6 +255,7 @@ def prepare(source, build, abi, payload_id, output, expected_kernel_sha256, pani
                 raise RuntimeError(f'{name}: readback mismatch')
         if subprocess.check_output(['mtype', '-i', str(image), '::/ETC/hardware-payload-id']) != marker.read_bytes():
             raise RuntimeError('payload ID readback mismatch')
+        validate_initrd(image)
         result = {'scope': 'prepared private files only; no deployment or boot test',
                   'payload_id': payload_id, 'module_abi': abi,
                   'source_initrd_sha256': digest(source_data),

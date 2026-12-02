@@ -27,6 +27,7 @@
 #include "taskbar_volume.h"
 #include "volume_feedback.h"
 #include "debug_hardware.h"
+#include "boot_modules.h"
 #include "agent_status.h"
 #include "device.h"
 #include "virtio_blk.h"
@@ -402,6 +403,7 @@ static void WmRestoreTheme()
     else g_buildPayloadId[0] = 0;
     HardwareBuildProvenanceRead(g_buildProvenance);
     HardwareBuildNotesRead(g_buildNotes);
+    BootModulePrependBuildNotes(g_buildNotes.text, sizeof(g_buildNotes.text));
     BrookThemeSettings themeSettings=brook_theme_settings_init();
     uint32_t selectedScale = 100;
     uint32_t appearance=WmGetAppearance();

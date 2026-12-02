@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Prepare a private diagnostic kernel/initrd pair; never writes a device."""
+from boot_module_requirements import validate_initrd
 import argparse,hashlib,json,re,shutil,subprocess
 from pathlib import Path
 
@@ -35,6 +36,7 @@ for name in ('kernel.elf','INITRD.IMG'):
     rows[name]={'bytes':path.stat().st_size,'sha256':digest}
 abi=re.search(r'MODULE_ABI_VERSION\s*=\s*(\d+)',(ROOT/'src/kernel/src/module_abi.h').read_text())
 if not abi:raise RuntimeError('Cannot determine current module ABI')
+validate_initrd(image)
 (out/'manifest.json').write_text(json.dumps({'payload_id':identity,'module_abi':int(abi[1]),
     'base':str(base),'files':rows,'physical_status':'prepared only; not installed'},indent=2)+'\n')
 print('DELL_NETWORK_SNAPSHOT_PREPARED',out)

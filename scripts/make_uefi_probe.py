@@ -5,6 +5,7 @@ Does not open host devices. Copy payload/ to an existing FAT32 USB partition.
 The default payload has no runtime modules; --driver opts into individual
 bring-up drivers. Built-in PS/2 fallbacks may still provide input.
 """
+from boot_module_requirements import validate_initrd
 import argparse
 import hashlib
 import json
@@ -87,6 +88,7 @@ def main():
     run('mmd','-i',initrd,'::BOOT')
     startup=out/'INIT.RC';startup.write_text('set wm\nset vfb none\nkconsole\n'+('hwprobe on\n' if args.input_probe else ''))
     run('mcopy','-i',initrd,startup,'::BOOT/INIT.RC')
+    validate_initrd(initrd)
     payload=out/'payload';(payload/'EFI/BOOT').mkdir(parents=True);(payload/'KERNEL').mkdir()
     shutil.copy2(loader,payload/'EFI/BOOT/BOOTX64.EFI')
     shutil.copy2(kernel,payload/'KERNEL/BROOK.ELF')

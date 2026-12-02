@@ -11,6 +11,7 @@
 #include "boot_status.h"
 #include "system_notification.h"
 #include "boot_stick.h"
+#include "boot_modules.h"
 #include "boot_features.h"
 #include "live_store.h"
 #include "core_autodump.h"
@@ -1257,6 +1258,7 @@ __attribute__((noreturn)) static void KernelMainBody(brook::BootProtocol* bootPr
         brook::BootLogoProgress(90, "Scheduler");
         uint64_t stepStart = brook::ApicTickCount();
         brook::SchedulerInit();
+        brook::BootModuleReadPreviousFailure();
         // Opted-in RTX media select the policy before queuing desktop services.
         // This also covers the recovery console when the USB profile cannot mount.
         brook::VnodeStat schedulerDefault{};
@@ -1265,8 +1267,8 @@ __attribute__((noreturn)) static void KernelMainBody(brook::BootProtocol* bootPr
             const auto value = brook::BootFeatureOverride(flag, brook::features::Platform::Nvidia);
             const char* requested = brook::features::Matches(value, "rr") ? "rr" : "eevdf";
             const bool applied = brook::SchedulerSwitchPolicy(requested);
-            if (applied && value.data)
-                brook::BootFeatureApplied(flag);
+            if (!applied) brook::BootModuleRequiredFailure("scheduler policy", requested);
+            if (applied && value.data) brook::BootFeatureApplied(flag);
             brook::KPrintf("SCHED: boot policy requested=%s active=%s\n",
                           requested, brook::SchedulerPolicyName());
         }

@@ -6,6 +6,7 @@ image keeps its identity-bound writable SSD access but removes desktop-store
 mounts and applications. An optional static supervisor starts a read-only
 check locally. This preparer does not repair, reboot, or write a physical disk.
 """
+from boot_module_requirements import validate_initrd
 import argparse
 import hashlib
 import json
@@ -139,6 +140,7 @@ def prepare(source, checker, validator, out, check_program=None, network_program
                 raise RuntimeError(f'maintenance policy changed: {name}')
         init.unlink()
         kernel = (out / 'KERNEL.ELF').read_bytes()
+        validate_initrd(image)
         initrd = image.read_bytes()
         selection = record(1, 0, kernel, initrd)
         (out / 'SELECT.BIN').write_bytes(selection)

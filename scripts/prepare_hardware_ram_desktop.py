@@ -6,6 +6,7 @@ APPS.BRK is snapshotted and SHA-256 verified at boot; no mutable USB application
 source remains open. Root recovery files are not modified. Home/settings stay
 volatile. Build the kernel/xHCI/EEVDF modules before running inside nix-shell.
 """
+from boot_module_requirements import validate_initrd
 import argparse,hashlib,json,os,shutil,subprocess,uuid
 from pathlib import Path
 from bridge_keyless_image import require_keyless_image
@@ -79,6 +80,7 @@ rc=out/'INIT.RC';rc.write_text('set wm\nset vfb none\nsched eevdf\nkconsole\n'
     'run --service --once --uid 1000 /nix/profile/bin/hardware-message\n'
     'run --console --uid 1000 /boot/HWSTATUS.ELF\n')
 run('mcopy','-o','-i',initrd,rc,'::BOOT/INIT.RC')
+validate_initrd(initrd)
 files={name:{'bytes':(out/name).stat().st_size,'sha256':sha(out/name)} for name in ['kernel.elf','INITRD.IMG']}
 if files['kernel.elf']['bytes']>8*1024**2 or files['INITRD.IMG']['bytes']>64*1024**2:p.error('Upload exceeds bootstrap slot capacities')
 manifest={'scope':'Opt-in RAM application desktop; kernel/initrd upload only','payload_id':payload_id,'files':files,

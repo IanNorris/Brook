@@ -3,6 +3,7 @@
 
 Target: a generic x86-64 UEFI PC booted once from USB (first use: the Z370 /
 RTX 3080 desktop). The payload is derived from scripts/make_uefi_probe.py, not
+from boot_module_requirements import validate_initrd
 from the Dell maintenance stick: the maintenance builder starts from the
 private Dell source initrd, which carries identity-bound AHCI selectors.
 
@@ -755,6 +756,7 @@ def build(args):
         nv_gsp_fw = {'root': f'{fw}/lib/firmware', 'source': 'store', 'store_sha256': store['sha256']}
     init_rc.write_bytes(init_rc_bytes)
     run(['mcopy', '-o', '-i', initrd, init_rc, '::BOOT/INIT.RC'])
+    validate_initrd(initrd)
     helpers = build_helpers(args.build_root, initrd, operators, signer_hex, usb_profiles=bool(args.usb_system))
     etc = etc_listing(initrd)
     unexpected = sorted(set(etc) - ETC_ALLOWED)

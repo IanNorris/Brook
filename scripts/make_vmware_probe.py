@@ -5,6 +5,7 @@ Run inside nix-shell after scripts/build.sh Release. This is a bring-up image,
 not the full Nix desktop: no persistent storage, network, audio or 3D driver.
 The destination must not already exist. No host devices are opened.
 """
+from boot_module_requirements import validate_initrd
 import argparse
 import hashlib
 import json
@@ -95,6 +96,7 @@ def main():
     script.write_text('set wm\nset vfb none\nkconsole\n')
     run('mcopy', '-i', initrd, script, '::BOOT/INIT.RC')
     assert subprocess.check_output(['mtype', '-i', str(initrd), '::BOOT/INIT.RC']) == script.read_bytes()
+    validate_initrd(initrd)
     esp = output/'esp.img'
     with esp.open('xb') as stream:
         stream.truncate(ESP_SECTORS*SECTOR)
