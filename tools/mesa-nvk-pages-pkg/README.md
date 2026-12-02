@@ -64,6 +64,18 @@ internal leases. Cumulative backing allocation failures survive owner exit.
 Structured rows are paged, with total count and a distinct owner identity
 for each render file opened by a PID.
 
+## Optional compression gate
+
+`--arg compression true` adds `brook-compression.patch` through a separate
+override, so the main patch list is unchanged. NVK 26.0.6 enables Turing
+colour/Z compression only for nouveau uAPI 1.4.2 or later; Brook reports
+1.4.0 because 1.4.1 also enables NVK's transfer queue. The patch also
+accepts the private GETPARAM `0x42524f4f4b000002`, which a Brook kernel
+answers with 1 only when `nv-drm-compression` was admitted. Linux and older
+Brook kernels reject the parameter, leaving the stock gate. Setting
+`NVK_BROOK_NO_COMPRESSION=1` turns compression off for one process, for A/B
+runs on the same ICD.
+
 ## Verification
 
 `test_nv_memory_accounting` exercises truthful zero queries, unsupported
@@ -89,15 +101,3 @@ budget samples with `nv-gsp vm heap` while allocating and releasing known
 general and BAR buffers. A controlled producer/export/import sequence
 should retain usage until the final reference. This build and its host
 fixtures do not establish physical allocation success or game performance.
-
-## Optional compression gate
-
-`--arg compression true` adds `brook-compression.patch` through a separate
-override, so the main patch list is unchanged. NVK 26.0.6 enables Turing
-colour/Z compression only for nouveau uAPI 1.4.2 or later; Brook reports
-1.4.0 because 1.4.1 also enables NVK's transfer queue. The patch also
-accepts the private GETPARAM `0x42524f4f4b000002`, which a Brook kernel
-answers with 1 only when `nv-drm-compression` was admitted. Linux and older
-Brook kernels reject the parameter, leaving the stock gate. Setting
-`NVK_BROOK_NO_COMPRESSION=1` turns compression off for one process, for A/B
-runs on the same ICD.
