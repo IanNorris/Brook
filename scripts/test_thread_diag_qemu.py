@@ -39,6 +39,7 @@ def main():
     parser.add_argument('--output', type=Path, required=True, help='New directory for the disposable image and logs')
     parser.add_argument('--build', type=Path, default=root / 'build/release')
     parser.add_argument('--smp', default='4')
+    parser.add_argument('--accounting-only', action='store_true', help='Exercise task birth and CPU tick accounting under wake load')
     parser.add_argument('--timeout', type=float, default=300)
     args = parser.parse_args()
     base = args.output.resolve(); base.mkdir(parents=True, exist_ok=False)
@@ -51,8 +52,9 @@ def main():
         '--display-width', '800', '--display-height', '600', env=env)
     initrd = base / 'INITRD.IMG'; shutil.copy2(probe / 'payload/INITRD.IMG', initrd)
     run('mcopy', '-i', initrd, elf, '::BOOT/THRDIAG.ELF')
-    rc = base / 'INIT.RC'; rc.write_text('set wm\nset vfb none\nkconsole\n'
-                                         'run /boot/THRDIAG.ELF\nrun --strace-klog /boot/THRDIAG.ELF klog\n')
+    commands = ('run /boot/THRDIAG.ELF accounting\n' if args.accounting_only else
+                'run /boot/THRDIAG.ELF\nrun --strace-klog /boot/THRDIAG.ELF klog\n')
+    rc = base / 'INIT.RC'; rc.write_text('set wm\nset vfb none\nkconsole\n' + commands)
     run('mcopy', '-o', '-i', initrd, rc, '::BOOT/INIT.RC')
     disk = probe / 'probe.raw'
     run('mcopy', '-o', '-i', str(disk) + '@@1048576', initrd, '::INITRD.IMG')
@@ -77,7 +79,7 @@ def main():
             text = serial.read_text(errors='replace') if serial.exists() else ''
             if 'PANIC_HEX:' in text or 'KERNEL PANIC' in text: verdict = 'kernel panic'; break
             if 'THREAD_DIAG_FAIL' in text: verdict = 'guest failure'; break
-            if text.count('THREAD_DIAG_OK') >= 2: verdict = 'pass'; break
+            if text.count('THREAD_DIAG_OK') >= (1 if args.accounting_only else 2): verdict = 'pass'; break
             time.sleep(.2)
         else:
             verdict = 'timeout'

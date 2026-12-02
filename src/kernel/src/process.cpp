@@ -147,6 +147,9 @@ static void CopyParentProcess(Process* child, Process* parent) {
         child->savedCtx.ia32Tls = {};
     }
 #endif
+    // These are charges to the parent task, not inherited process state.
+    child->userTicks = 0;
+    child->sysTicks = 0;
     ProcessNamespacesInherit(child,parent);
     ProcessFsReadDisplay(parent,child->cwdDisplay,sizeof(child->cwdDisplay));
     child->oomEpisode=__atomic_load_n(&parent->oomEpisode,__ATOMIC_ACQUIRE);

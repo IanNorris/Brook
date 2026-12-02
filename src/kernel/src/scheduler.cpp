@@ -2453,22 +2453,25 @@ void SchedulerTimerTick(bool allowPreempt, const TimerWakeToken* timerProbe,bool
     if (!cur)
         return;
 
-    // CPU time accounting: charge one tick to the running process.
-    // allowPreempt is true when the timer interrupted user mode (ring 3).
-    if (cur != g_perCpu[cpu].idleProcess)
+    // A reschedule IPI can arrive at any rate and carries no elapsed tick.
+    // Only the periodic LAPIC timer supplies a 1 ms accounting sample.
+    if (periodicTimer)
     {
-        if (allowPreempt)
-            cur->userTicks++;
+        if (cur != g_perCpu[cpu].idleProcess)
+        {
+            if (allowPreempt)
+                cur->userTicks++;
+            else
+                cur->sysTicks++;
+            g_perCpu[cpu].busyTicks++;
+            // ITIMER_VIRTUAL/PROF: one load unless a CPU interval timer is armed.
+            if (__builtin_expect(IntervalTimerCpuArmed(), 0))
+                IntervalTimerChargeTick(cur, allowPreempt, 1000000);
+        }
         else
-            cur->sysTicks++;
-        g_perCpu[cpu].busyTicks++;
-        // ITIMER_VIRTUAL/PROF: one load unless a CPU interval timer is armed.
-        if (__builtin_expect(IntervalTimerCpuArmed(), 0))
-            IntervalTimerChargeTick(cur, allowPreempt, 1000000);
-    }
-    else
-    {
-        g_perCpu[cpu].idleTicks++;
+        {
+            g_perCpu[cpu].idleTicks++;
+        }
     }
 
     // Idle — if something became ready, switch to it.
