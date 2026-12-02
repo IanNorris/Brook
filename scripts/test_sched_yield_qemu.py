@@ -2,13 +2,12 @@
 """QEMU benchmark/check for sched_yield and futex wake latency, toggles on vs off
 (src/tests/test_sched_yield_guest, int30p sched-yield-fast / sched-wake-idle).
 
-Run inside nix-shell after building Release, under the QEMU lock. For each mode
-and policy it builds a disposable RAM-only probe image whose INIT.RC sets the toggles with
-the kernel shell (`sched yield-fast on|off`, `sched wake-idle on|off`) and runs
-the guest benchmark for each workload, then boots it headless under KVM and
-collects SCHED_YIELD_RESULT lines from the serial log. Both policies use
-the production boot command, with EEVDF as the image default and RR selected
-through a kept feature journal on the disposable ESP.
+Run inside nix-shell after building Release, under the QEMU lock. Each arm
+boots a disposable RAM-only probe with the production policy command and a
+kept feature journal. The journal selects RR or the image default (EEVDF)
+and supplies the yield and wake toggles that startup applies before any
+workload runs. The harness checks the resulting boot log and collects the
+SCHED_YIELD_RESULT lines from the benchmark.
 
 Workloads (spinners workers): "idle-cpus" leaves idle vCPUs (BG3 on the RTX:
 ~1.4 busy CPUs of 12); "saturated" has more runnable threads than vCPUs.
@@ -36,12 +35,12 @@ def run(*args, **kw):
     subprocess.run(list(map(str, args)), check=True, **kw)
 
 
-def write_rr_override(disk, esp):
+def write_feature_overrides(disk, esp, values):
     # Seed a kept local record on a disposable GPT ESP. See feature_flags.h
     # (BRKLOC01) and feature_flag_trial.h (BRKFLJR1).
     table = json.loads(subprocess.check_output(['sfdisk', '--json', disk]))
     guid = uuid.UUID(table['partitiontable']['partitions'][0]['uuid']).bytes_le
-    payload = b'scheduler-policy=rr\n'
+    payload = ''.join(f'{key}={value}\n' for key, value in values.items()).encode('ascii')
     record = struct.pack('<8sQ16sI4xQ32s', b'BRKLOC01', 1, guid, len(payload), 1,
                          b'qemu-scheduler-test') + payload
     record += struct.pack('<I', zlib.crc32(record))
@@ -60,7 +59,7 @@ def boot(args, out, policy, mode, elf, maps):
     initrd = out / 'INITRD.IMG'; shutil.copy2(probe / 'payload/INITRD.IMG', initrd)
     fat_write(initrd, 'BOOT/SCHEDYLD.ELF', elf.read_bytes())
     fat_write(initrd, 'BOOT/MAPS.ELF', maps.read_bytes())
-    rc = f'set wm\nset vfb none\nkconsole\nsched boot\nsched yield-fast {yield_fast}\nsched wake-idle {wake_idle}\n'
+    rc = 'set wm\nset vfb none\nkconsole\nsched boot\n'
     rc += 'run /boot/MAPS.ELF /boot/SCHEDYLD.ELF\n'
     loads = ' '.join(f'{name}={s}:{w}' for name, (s, w) in WORKLOADS.items())
     rc += f'run /boot/SCHEDYLD.ELF {mode} {args.seconds} {args.work_us} {loads}\n'
@@ -71,8 +70,10 @@ def boot(args, out, policy, mode, elf, maps):
     fat_write(esp, 'BROOK.CFG', loader_config(800, 600))
     fat_write(esp, 'SET.BIN', stick_set((probe / 'payload/KERNEL/BROOK.ELF').read_bytes(),
                                         initrd.read_bytes(), 'brook-scheduler-test'))
+    values = {'sched-yield-fast': yield_fast, 'sched-wake-idle': wake_idle}
     if policy == 'rr':
-        write_rr_override(disk, esp)
+        values['scheduler-policy'] = 'rr'
+    write_feature_overrides(disk, esp, values)
     vars_fd = out / 'VARS.fd'; shutil.copy2(os.environ['OVMF_VARS'], vars_fd); vars_fd.chmod(0o600)
     serial = out / 'serial.log'
     argv = ['qemu-system-x86_64', '-machine', 'q35', '-accel', args.accel,
@@ -116,8 +117,10 @@ def boot(args, out, policy, mode, elf, maps):
         expected = f'SCHED: boot policy requested={policy} active={policy}'
         if expected not in toggles or not any("SCHED: registered policy 'eevdf'" in line for line in toggles):
             verdict = f'{policy}: missing policy selection or module registration'
-        elif policy == 'rr' and 'features: selected=1' not in toggles:
-            verdict = 'RR did not select the boot feature journal'
+        elif 'features: selected=1' not in toggles or any(
+                f'SCHED: {flag}={value} (boot override)' not in toggles
+                for flag, value in values.items() if flag != 'scheduler-policy'):
+            verdict = 'scheduler flags did not match the selected journal'
     shutil.rmtree(probe, ignore_errors=True); initrd.unlink(missing_ok=True)
     return {'verdict': verdict, 'toggles': toggles, 'results': results}
 
