@@ -923,14 +923,19 @@ void PresenterStatus(){
 nvdisp::UnderflowTotals g_underflow{};   // `nv-disp underflow` running totals (nv-aux lock)
 // `driver desktop stats [reset]`: per-head counters over a window (pacing, LOADV, CPU).
 struct StatsMark{uint64_t us=0,pollNs=0;uint32_t polls=0;
-    uint32_t presents[2]{},completes[2]{},replaced[2]{},loadv[2]{},frames[2]{},hist[2][4]{};uint64_t vblanks[2]{},cpuNs[2]{};};
+    uint32_t presents[2]{},completes[2]{},replaced[2]{},loadv[2]{},frames[2]{},hist[2][4]{};uint64_t vblanks[2]{},cpuNs[2]{};
+    // Glass retry counters are lifetime totals (stats_glass_retry); the window
+    // deltas are reported beside them so a run is not read against since-boot sums.
+    uint64_t glassAux[2]{},glassCe[2]{},glassSlot[2]{},glassFence[2]{};};
 StatsMark g_mark{};
 StatsMark TakeMark(){
     StatsMark m{};m.us=g_backend.nowUs();m.pollNs=g_pollNs;m.polls=g_polls;
     for(uint32_t o=0;o<2;++o){const auto& f=g_driver.f[o];const auto& p=g_presenter[o];
         m.presents[o]=f.st.presents;m.completes[o]=f.st.completes;m.replaced[o]=f.st.replaced;m.vblanks[o]=f.st.vblanks;
         m.loadv[o]=g_driver.Live(o)?g_backend.rd(nvdisp::RegLoadvCounter(o)):0;m.frames[o]=p.frames;m.cpuNs[o]=p.cpuNs;
-        for(uint32_t i=0;i<4;++i)m.hist[o][i]=p.hist[i];}
+        for(uint32_t i=0;i<4;++i)m.hist[o][i]=p.hist[i];
+        m.glassAux[o]=__atomic_load_n(&p.glassAuxBusy,__ATOMIC_RELAXED);m.glassCe[o]=p.glassCeBusy;
+        m.glassSlot[o]=p.glassSlotBusy;m.glassFence[o]=p.glassFenceBusy;}
     return m;
 }
 void PresenterStats(bool reset){
@@ -980,7 +985,7 @@ void PresenterStats(bool reset){
             direct.raw(",\"copies\":");direct.dec(p.glassFullscreenCopies);
             direct.raw("}\n");DebugChannelSend(direct.t);
         }
-        {   // lifetime counters, including lock misses outside nv-aux
+        {   // lifetime counters, including lock misses outside nv-aux; "window" = since the stats mark
             nvdisp::NvDisplayDriver<LiveBackend>::Line retry;
             retry.raw("{\"nv_display\":\"stats_glass_retry\",\"output\":");retry.dec(o);
             retry.raw(",\"aux_busy\":");retry.dec(__atomic_load_n(&p.glassAuxBusy,__ATOMIC_RELAXED));
@@ -990,7 +995,11 @@ void PresenterStats(bool reset){
             retry.raw(",\"ce_refused\":");retry.dec(p.glassCeRefused);
             retry.raw(",\"ce_write_owned\":");retry.dec(p.ceWriteOwned);
             retry.raw(",\"software_ce_quarantined\":");retry.dec(o==0&&g_softwareUncertainDestination>=0);
-            retry.raw("}\n");DebugChannelSend(retry.t);
+            retry.raw(",\"window\":{\"aux_busy\":");retry.dec(now.glassAux[o]-a.glassAux[o]);
+            retry.raw(",\"ce_busy\":");retry.dec(now.glassCe[o]-a.glassCe[o]);
+            retry.raw(",\"slot_busy\":");retry.dec(now.glassSlot[o]-a.glassSlot[o]);
+            retry.raw(",\"fence_busy\":");retry.dec(now.glassFence[o]-a.glassFence[o]);
+            retry.raw("}}\n");DebugChannelSend(retry.t);
         }
         if(o==0){
             nvdisp::NvDisplayDriver<LiveBackend>::Line zc;const NvLayerStats ls=NvLayerStatsGet();

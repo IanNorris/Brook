@@ -102,7 +102,8 @@ renderer after repeated `nv_present` EAGAINs. This return can occur after
 the Vulkan fence completes, while the presenter waits for the shared nv-aux
 lock, the previous copy, or an available scanout slot. It does not identify
 the upstream bottleneck by itself. The retry build reports `stats_glass_retry`
-with per-head `aux_busy`, `ce_busy` and `slot_busy` counts.
+with per-head `aux_busy`, `ce_busy` and `slot_busy` counts (lifetime totals;
+the `window` object holds the same counts since the last `stats reset`).
 
 Glass retries the already rendered image with backoff, then drops that
 attempt and continues watching the desktop if the handoff is still busy.

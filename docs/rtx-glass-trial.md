@@ -300,5 +300,7 @@ The flag defaults to off.
    damage is one completion per refresh in steady state, or at least 95%
    over the interval, with no head loss, banding, or writes to owned slots.
    Compare `slot_busy` deltas with `ce_busy`, `aux_busy`, and stage timings.
+   The top-level `stats_glass_retry` counts are lifetime totals since boot;
+   use its `window` object (since the last `stats reset`) for an interval.
    The new slot can remove the ownership wait while GPU copies or CPU
    capture can still push a frame past its refresh.
