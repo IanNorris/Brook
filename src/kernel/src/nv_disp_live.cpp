@@ -303,7 +303,7 @@ struct NvPresenterState{
     uint64_t glassFrames=0,glassBytes=0,glassFullscreenCopies=0;
     uint64_t glassPartial=0,glassUnchanged=0;
     NvGlassDamageFrames glassDamage{};
-    uint64_t glassAuxBusy=0,glassCeBusy=0,glassSlotBusy=0;
+    uint64_t glassAuxBusy=0,glassCeBusy=0,glassSlotBusy=0,glassFenceBusy=0,glassCeRefused=0;
     uint64_t lastSlotTrace=0;uint32_t slotWriteFrame[LiveFlipper::kMaxBuffers]{};
     // A kicked copy (shadow -> px[ceBb]) not yet flipped; its rectangles for a CPU fallback.
     bool ceInflight=false,shadowContig=false;int8_t ceBb=-1;uint32_t ceTicket=0,ceN=0;NvCeRect ceRects[100]{};
@@ -986,6 +986,8 @@ void PresenterStats(bool reset){
             retry.raw(",\"aux_busy\":");retry.dec(__atomic_load_n(&p.glassAuxBusy,__ATOMIC_RELAXED));
             retry.raw(",\"ce_busy\":");retry.dec(p.glassCeBusy);
             retry.raw(",\"slot_busy\":");retry.dec(p.glassSlotBusy);
+            retry.raw(",\"fence_busy\":");retry.dec(p.glassFenceBusy);
+            retry.raw(",\"ce_refused\":");retry.dec(p.glassCeRefused);
             retry.raw(",\"ce_write_owned\":");retry.dec(p.ceWriteOwned);
             retry.raw(",\"software_ce_quarantined\":");retry.dec(o==0&&g_softwareUncertainDestination>=0);
             retry.raw("}\n");DebugChannelSend(retry.t);
@@ -1387,11 +1389,21 @@ uint32_t NvDispAwakeHeads(){
     return mask;
 }
 
-static bool NvGlassReadyLocked(uint32_t head){
+// Conditions that end Glass on this head until something is rebuilt (no CE, a
+// quarantined copy, the head down). Only these may hand the head back to the
+// kernel's software presenter (EOPNOTSUPP releases the Glass lease).
+static bool NvGlassUsableLocked(uint32_t head){
     return head<NvGlassHeads && g_ceOps && !g_ceVerifyOff && !g_glassUncertainSource &&
            g_presenter[head].active && g_driver.Live(head) &&
-           (head ? __atomic_load_n(&g_head1Rect,__ATOMIC_ACQUIRE)!=0 :
-              !__atomic_load_n(&g_head0Fence,__ATOMIC_ACQUIRE));
+           (!head || __atomic_load_n(&g_head1Rect,__ATOMIC_ACQUIRE)!=0);
+}
+// The head-0 fence is held for bounded RM work: Glass waits (EAGAIN keeps its
+// lease) instead of letting the CPU compositor present an older scene meanwhile.
+static bool NvGlassFencedLocked(uint32_t head){
+    return !head && __atomic_load_n(&g_head0Fence,__ATOMIC_ACQUIRE);
+}
+static bool NvGlassReadyLocked(uint32_t head){
+    return NvGlassUsableLocked(head) && !NvGlassFencedLocked(head);
 }
 
 bool NvDispRmBoot(){return g_dispRmBoot;}
@@ -1436,7 +1448,8 @@ int64_t NvGlassPresent(uint32_t head,void* prime,uint32_t width,uint32_t height,
     const int64_t result=[&]() -> int64_t {
         auto& p=g_presenter[head];
         auto& f=g_driver.f[head];
-        if(!NvGlassReadyLocked(head))return -95;
+        if(!NvGlassUsableLocked(head))return -95;
+        if(NvGlassFencedLocked(head)){++p.glassFenceBusy;return -11;}
         if(g_dpReconnect[head].drain)return -11;
         const uint64_t second=__atomic_load_n(&g_head1Rect,__ATOMIC_ACQUIRE);
         if(rect.w!=p.width || rect.h!=p.height || rect.y ||
@@ -1445,7 +1458,8 @@ int64_t NvGlassPresent(uint32_t head,void* prime,uint32_t width,uint32_t height,
         if(!g_driver.Live(head))return -95;
         // The legacy head-0 presenter shares this CE channel.
         if(g_presenter[0].ceInflight && !CeFinishLocked(kCeWaitUs)){++p.glassCeBusy;return -11;}
-        if(!NvGlassReadyLocked(head))return -95;
+        if(!NvGlassUsableLocked(head))return -95;
+        if(NvGlassFencedLocked(head)){++p.glassFenceBusy;return -11;}
         auto& frames=p.glassDamage;
         if(damage && frames.SameStream(*damage)){
             if(damage->serial<frames.serial)return -116;
@@ -1474,8 +1488,15 @@ int64_t NvGlassPresent(uint32_t head,void* prime,uint32_t width,uint32_t height,
         const int kicked=g_ceOps->kick(job,&bytes,&ticket);
         if(kicked<=0){
             frames.Reset();
-            if(kicked<0)g_ceOps=nullptr;
-            return kicked<0?-5:-95;
+            if(kicked<0){g_ceOps=nullptr;return -5;}
+            // The CE declined this copy (busy, or a destination outside its window)
+            // but is still healthy. Keep the Glass lease and let the renderer retry:
+            // EOPNOTSUPP here handed the head to the software presenter, which then
+            // flipped an older kernel scene between Glass frames (int30e arms b/c/c').
+            if(++p.glassCeRefused<=4)
+                KPrintf("nv-display: Glass CE copy declined head=%u slot=%d vram=%lx\n",
+                        head,int(bb),(unsigned long)p.vram[bb]);
+            return -11;
         }
 
         // Keep the source and the exact destination pinned on an uncertain

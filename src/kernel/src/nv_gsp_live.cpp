@@ -1525,6 +1525,16 @@ int CeCaptureWaitHook(uint32_t ticket, uint32_t budget_us) {
 }
 const NvCeOps g_ceCaptureOps{CeCaptureKickHook, CeCaptureWaitHook};
 
+static_assert(kCeVramMaxBytes == nvbar1::kGlassExtraLimit, "the CE window must reach the extra Glass slots");
+// `nv-glass-extra-scanout` (static BAR1): the extra Glass slots live in [kApertureBytes,
+// kGlassExtraLimit), so the CE VRAM window has to reach that far before the VA bind.
+uint64_t CeVramWindowBytes() {
+#if defined(BROOK_NV_DISPLAY)
+    if (features::Matches(NvidiaFlag("nv-glass-extra-scanout"), "on") && VmmNvStaticBar1Prepared(g_bar1Phys))
+        return kCeVramMaxBytes;
+#endif
+    return kCeVramBytes;
+}
 M2Result CeStartChannel(CePresent& cp, const ChipOps& chip, uint64_t lo, uint64_t hi,
                         uint32_t client, uint32_t chid) {
     cp.in = M2Inputs{};
@@ -1549,10 +1559,13 @@ M2Result CeStartChannel(CePresent& cp, const ChipOps& chip, uint64_t lo, uint64_
     const uint64_t fenceEnd = NowUs() + 2000000;
     auto fence = [&] { FlushRange(cp.in.sem.cpu, 64); g_bus.udelay(5); return NowUs() < fenceEnd; };
     CeHookSync sync{cp};
+    CeExtra extra;
+    extra.vram_bytes = CeVramWindowBytes();
     const M2Result result = RunM2(g_bus, chip, vio, cp.in, g_rm->ch, g_rm->rx, g_rm->rxcap,
-                                 wait, bell, dma, fence, sync, CeExtra{});
+                                 wait, bell, dma, fence, sync, extra);
     pr.Restore();
     cp.active = result.ok() && cp.k.kept;
+    cp.vram_mapped = cp.active ? extra.vram_bytes : kCeVramBytes;
     cp.broken = !cp.active;
     return result;
 }
@@ -3446,10 +3459,22 @@ uint64_t EnableVisibleBar1(bool staticPool, bool requestedAperture) {
                     const bool allocated = g_heap.AllocInRange(nvbar1::kGlassExtraBytes,
                         kArenaAlignment, nvbar1::kApertureBytes, nvbar1::kGlassExtraLimit, &scanout);
                     IrqSpinLockRelease(&g_heapLock, heapFlags);
-                    if (allocated && NvDispAdoptGlassExtraSlots(scanout, nvbar1::kGlassExtraBytes)) {
+                    // The Glass copy engine (and the capture CE, which reads a front slot back)
+                    // must accept the adopted slots as destinations before the display uses them.
+                    const uint64_t extraEnd = scanout + nvbar1::kGlassExtraBytes;
+                    const bool ceWindow = allocated &&
+                        CeAllowExtraDestination(g_cePresentState, scanout, extraEnd);
+                    if (ceWindow && NvDispAdoptGlassExtraSlots(scanout, nvbar1::kGlassExtraBytes)) {
                         g_glassExtraReservation = nvbar1::kGlassExtraBytes;
+                        if (g_ceCaptureState.active &&
+                            !CeAllowExtraDestination(g_ceCaptureState, scanout, extraEnd))
+                            KPrintf("nv-display: capture CE cannot read the extra Glass slots\n");
                         BootFeatureApplied(extraFlag);
                     } else {
+                        if (ceWindow) g_cePresentState.extra_lo = g_cePresentState.extra_hi = 0;
+                        if (allocated && !ceWindow)
+                            KPrintf("nv-display: Glass extra scanout slots outside the CE VRAM window (%lu MiB)\n",
+                                    (unsigned long)(g_cePresentState.vram_mapped >> 20));
                         if (allocated) {
                             const auto releaseFlags = IrqSpinLockAcquire(&g_heapLock);
                             (void)g_heap.Release(scanout, nvbar1::kGlassExtraBytes);

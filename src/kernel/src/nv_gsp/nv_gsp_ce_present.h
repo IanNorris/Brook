@@ -14,6 +14,12 @@
 namespace brook::nvgsp {
 
 constexpr uint64_t kCeVaVram = 0x0000005000000000ull, kCeVramBytes = 256ull << 20;
+// `nv-glass-extra-scanout` puts a third Glass slot per head in ordinary VRAM above BAR1
+// (nvbar1::kGlassExtraLimit). The VRAM window then extends to that limit (still one PD0
+// table at kCeVaVram), but a destination there is accepted only inside the window the
+// display adopted (CeAllowExtraDestination). Without it, every Glass copy into that slot
+// was refused and nv_present returned EOPNOTSUPP (int30e arms b/c/c').
+constexpr uint64_t kCeVramMaxBytes = 512ull << 20;
 constexpr uint64_t kCeVaBb = 0x0000006000000000ull, kCeVaBbSlot = 1ull << 32;
 constexpr uint32_t kCeVaBbSlots = 64;
 // Zero-copy step 2: client GART BOs (physically contiguous) are mapped at kCeVaLayer + pa,
@@ -55,17 +61,34 @@ struct CePresent {
     CeStats st;
     uint64_t layer_mapped[kCeLayerChunks / 64] = {};   // 2 MiB chunks mapped at kCeVaLayer + pa
     uint64_t glass_mapped[kCeGlassChunks / 64] = {};
+    uint64_t vram_mapped = kCeVramBytes;   // [0, vram_mapped) is mapped at kCeVaVram
+    uint64_t extra_lo = 0, extra_hi = 0;   // an adopted destination window above kCeVramBytes
     CeTimeout last_timeout;
     const char* last_error = "";
 };
 
 template <class B>
-inline bool CePremapVram(B& b) { return b.Map(kCeVaVram, 0, kCeVramBytes, 21, Aperture::Video); }
+inline bool CePremapVram(B& b, uint64_t bytes = kCeVramBytes) {
+    if (bytes < kCeVramBytes || bytes > kCeVramMaxBytes || (bytes & ((1ull << 21) - 1))) return false;
+    return b.Map(kCeVaVram, 0, bytes, 21, Aperture::Video);
+}
+// Accept copies into [lo, hi) above the default window. It must lie inside the premapped
+// VRAM window; one window per channel, set once (nv-aux lock held).
+inline bool CeAllowExtraDestination(CePresent& cp, uint64_t lo, uint64_t hi) {
+    if (cp.extra_hi || lo < kCeVramBytes || hi <= lo || hi > cp.vram_mapped) return false;
+    cp.extra_lo = lo; cp.extra_hi = hi;
+    return true;
+}
+inline bool CeDestinationAllowed(const CePresent& cp, uint64_t dst, uint64_t bytes) {
+    if (dst <= kCeVramBytes && bytes <= kCeVramBytes - dst) return true;
+    return cp.extra_hi && dst >= cp.extra_lo && dst < cp.extra_hi && bytes <= cp.extra_hi - dst;
+}
 
 // RunM2 extra for `ce-present on`: VRAM window before the bind; on the live channel,
 // the copy object and its SET_OBJECT.
 struct CeExtra {
-    template <class B> bool premap(B& b) { return CePremapVram(b); }
+    uint64_t vram_bytes = kCeVramBytes;
+    template <class B> bool premap(B& b) { return CePremapVram(b, vram_bytes); }
     template <class Ctx> bool operator()(Ctx& ctx) {
         ce::NVC0B5_ALLOCATION_PARAMETERS a = {1, ctx.ce_engine()};
         if (!ctx.alloc(ctx.channel(), kCeHandle, ce::kClass, &a, sizeof(a))) return false;
@@ -212,7 +235,7 @@ inline int CePresentKick(Bus& bus, const ChipOps& c, VramIo& vram, CePresent& cp
     } else if (!job.src || job.src_stride_px < job.width || (!job.n && !layer) || job.n > 100) return 0;
     if (layer && job.n > 99) { ++cp.st.layer_refused; return 0; }   // the push page: 99 * 10 + 15 + 8 words
     const uint64_t dstBytes=uint64_t(job.dst_pitch)*(job.height-1)+uint64_t(job.width)*4;
-    if (job.dst_vram > kCeVramBytes || dstBytes > kCeVramBytes-job.dst_vram ||
+    if (!CeDestinationAllowed(cp, job.dst_vram, dstBytes) ||
         uint64_t(job.dst_pitch) < uint64_t(job.width)*4) {
         ++cp.st.refused; return 0;
     }

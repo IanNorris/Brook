@@ -26,6 +26,7 @@
 #include "nv_gsp/nv_gsp_m3.h"
 #include "nv_gsp/nv_gsp_ce_present.h"
 #include "nv_glass_layout.h"
+#include "nv_bar1_pool.h"
 #include "nv_gsp/nv_gsp_m4.h"
 using brook::NvCeJob; using brook::NvCeRect;
 #include "../nv_gsp_fake/fake_gpu.h"
@@ -283,7 +284,8 @@ struct Rig {
         return m;
     }
     // CE presenter: a kept channel with the copy object bound (`nv-gsp ce-present on`).
-    M2Result CeOn(CePresent& cp, uint32_t client = m2h::kClient, uint32_t chid = kM2Chid) {
+    M2Result CeOn(CePresent& cp, uint32_t client = m2h::kClient, uint32_t chid = kM2Chid,
+                  uint64_t vramBytes = kCeVramBytes) {
         struct W { Rig* r; bool operator()() { return r->Wait(); } } wait{this};
         GspDoorbell<fake_gpu::FakeGpu, NoSync> bell{gpu, kChipTu104, sync};
         Pramin<fake_gpu::FakeGpu> vram(gpu, kChipTu104);
@@ -298,9 +300,11 @@ struct Rig {
         auto mthd = [&](uint32_t bytes, M2Sys* s) { DmaRegion d; if (!arena(bytes, &d)) return false;
             s->cpu = d.cpu; s->bus = d.bus; s->bytes = d.bytes; return true; };
         auto fence = [&] { return Wait(); };
-        M2Result m = RunM2(gpu, kChipTu104, vram, cp.in, ch.get(), rx.data(), uint32_t(rx.size()), wait, bell, mthd, fence, sync, CeExtra{});
+        CeExtra extra; extra.vram_bytes = vramBytes;
+        M2Result m = RunM2(gpu, kChipTu104, vram, cp.in, ch.get(), rx.data(), uint32_t(rx.size()), wait, bell, mthd, fence, sync, extra);
         vram.Restore();
         cp.active = m.ok() && cp.k.kept;
+        cp.vram_mapped = cp.active ? vramBytes : kCeVramBytes;
         return m;
     }
     int CePresentOnce(CePresent& cp, const NvCeJob& job, const DmaRegion& bb, uint64_t* bytes) {
@@ -898,6 +902,96 @@ int main(int argc, char** argv) {
         job.video_src = cp.in.si.usable_hi - 4;
         assert(r.CePresentOnce(cp, job, {}, &bytes) == 0 && !cp.broken);
         assert(r.CeFree(cp) == 7 && r.rm.objs.empty());
+    }
+    // ---- Glass with `nv-glass-extra-scanout`: the third Glass slot per head lives in
+    // ordinary VRAM above BAR1 (int30e: 0x10000000..0x14400000). With the old 256 MiB CE
+    // window every copy into it was refused, NvGlassPresent returned EOPNOTSUPP and the
+    // software presenter took the head between Glass frames (arms b/c/c').
+    {
+        const uint64_t extraLo = brook::nvbar1::kApertureBytes;              // 0x10000000
+        const uint64_t extraHi = extraLo + brook::nvbar1::kGlassExtraBytes;  // 0x14400000
+        static_assert(kCeVramMaxBytes == brook::nvbar1::kGlassExtraLimit);
+        assert(brook::nvbar1::GlassExtraFits(extraLo, brook::nvbar1::kGlassExtraBytes));
+        const uint64_t video = 0x16000000ull;
+        const uint32_t width = 8, height = 6, pitch = 4096, destPitch = 64;
+        auto glassJob = [&](uint64_t dst) {
+            NvCeJob job{};
+            job.width = width; job.height = height;
+            job.video_src = video; job.video_pitch = pitch;
+            job.dst_vram = dst; job.dst_pitch = destPitch;
+            return job;
+        };
+        auto setVideo = [&](Rig& r, uint32_t seed) {
+            r.gpu.SetVram32(0x15000000ull, 0);
+            for (uint32_t y = 0; y < height; ++y)
+                for (uint32_t x = 0; x < width; ++x)
+                    r.gpu.SetVram32(video + uint64_t(y) * pitch + x * 4, seed + y * width + x);
+        };
+        auto expectSlot = [&](Rig& r, uint64_t slot, uint32_t seed) {
+            for (uint32_t y = 0; y < height; ++y)
+                for (uint32_t x = 0; x < width; ++x)
+                    assert(r.gpu.Vram32(slot + uint64_t(y) * destPitch + x * 4) == (0xff000000u | (seed + y * width + x)));
+        };
+        auto glassSources = [&](CePresent& cp) {
+            cp.in.si.usable_hi = 0x18000000ull;
+            cp.in.si.fb_regions = 2;
+            cp.in.si.fb[0] = {0x10000000ull, cp.in.si.usable_hi - 1};
+            cp.in.si.fb[1] = {cp.in.si.usable_hi, cp.in.si.usable_hi + 0x1fffff, 0x200000};
+        };
+        uint64_t bytes = 0;
+        {   // the int30e kernel: 256 MiB window. The extra slot is refused, the low ring is not.
+            Rig r(I, 0x1); r.last = r.Run(); assert(r.last.init_done);
+            CePresent cp;
+            assert(r.CeOn(cp).ok() && cp.vram_mapped == kCeVramBytes);
+            glassSources(cp);
+            setVideo(r, 0x00120000u);
+            assert(r.CePresentOnce(cp, glassJob(0x4400000), {}, &bytes) == 1);
+            expectSlot(r, 0x4400000, 0x00120000u);
+            assert(r.CePresentOnce(cp, glassJob(extraLo), {}, &bytes) == 0 && cp.st.refused == 1 && !cp.broken);
+            assert(!CeAllowExtraDestination(cp, extraLo, extraHi));   // outside the mapped window
+            assert(r.CePresentOnce(cp, glassJob(extraLo), {}, &bytes) == 0 && cp.st.refused == 2);
+            assert(r.CeFree(cp) == 7);
+        }
+        {   // the fix: a 512 MiB window plus the adopted destination window
+            Rig r(I, 0x1); r.last = r.Run(); assert(r.last.init_done);
+            CePresent cp;
+            assert(r.CeOn(cp, m2h::kClient, kM2Chid, kCeVramMaxBytes).ok() && cp.vram_mapped == kCeVramMaxBytes);
+            glassSources(cp);
+            // mapped but not adopted: still refused
+            assert(r.CePresentOnce(cp, glassJob(extraLo), {}, &bytes) == 0 && cp.st.refused == 1);
+            assert(!CeAllowExtraDestination(cp, kCeVramBytes - 0x200000, extraHi));  // must start above the low window
+            assert(!CeAllowExtraDestination(cp, extraLo, kCeVramMaxBytes + 0x200000));
+            assert(CeAllowExtraDestination(cp, extraLo, extraHi));
+            assert(!CeAllowExtraDestination(cp, extraLo, extraHi));              // set once
+            // Four Glass slots on each head: the two ring slots, the shared third, and the
+            // extra slot (head 0 at extraLo, head 1 one scanout slot above it).
+            const uint64_t ring[] = {0x4400000, 0x6600000, 0xaa00000, extraLo, extraLo + brook::nvbar1::kScanoutSlot};
+            uint32_t seed = 0x00300000u;
+            for (uint32_t frame = 0; frame < 10; ++frame, seed += 0x1000u) {
+                const uint64_t slot = ring[frame % 5];
+                setVideo(r, seed);
+                assert(r.CePresentOnce(cp, glassJob(slot), {}, &bytes) == 1 && bytes == uint64_t(width) * height * 4);
+                expectSlot(r, slot, seed);
+            }
+            assert(r.rm.host_error.empty() && cp.st.refused == 1 && !cp.broken);
+            // the last full row of the extra window fits; past its end, or straddling the two windows, does not
+            const uint64_t lastRow = extraHi - uint64_t(destPitch) * (height - 1) - width * 4;
+            assert(r.CePresentOnce(cp, glassJob(lastRow), {}, &bytes) == 1);
+            assert(r.CePresentOnce(cp, glassJob(lastRow + 4), {}, &bytes) == 0 && cp.st.refused == 2);
+            assert(r.CePresentOnce(cp, glassJob(kCeVramBytes - destPitch), {}, &bytes) == 0 && cp.st.refused == 3);
+            assert(r.CePresentOnce(cp, glassJob(extraHi), {}, &bytes) == 0 && cp.st.refused == 4);
+            // a capture reads the extra slot back through the same window
+            DmaRegion captured{};
+            assert(r.arena(width * height * 4, &captured));
+            NvCeJob readback{};
+            readback.width = width; readback.height = height;
+            readback.dst_vram = ring[4]; readback.dst_pitch = destPitch;
+            readback.readback_phys = captured.bus;
+            assert(r.CePresentOnce(cp, readback, {}, &bytes) == 1);
+            const auto* pixels = reinterpret_cast<const uint32_t*>(captured.cpu);
+            for (uint32_t i = 0; i < width * height; ++i) assert(pixels[i] == (0xff000000u | ((seed - 0x1000u) + i)));
+            assert(r.CeFree(cp) == 7 && r.rm.objs.empty());
+        }
     }
     // ---- M4 step 2: context-buffer list, golden context, TU10x scrubber
     {
