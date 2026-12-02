@@ -1052,6 +1052,7 @@ static bool WmFeatureEditable(const features::Flag& flag, bool nvidia, bool inte
     if (flag.platform == features::Platform::Nvidia) return nvidia &&
         (!strncmp(name, "nv-drm-bar1-", 12) || !strcmp(name, "nv-drm-pages") ||
          !strcmp(name, "nv-drm-gart-l2cache") || !strcmp(name, "nv-drm-completion-irq") ||
+         !strcmp(name, "nv-drm-compression") ||
          flag.phase == features::Phase::Runtime);
     return !strcmp(name, "ext2-writeback-mib") || !strcmp(name, "ext2-stream-io");
 }

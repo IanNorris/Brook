@@ -16,6 +16,7 @@
 #include "nv_bar1_pool_programs.h"
 #include "nv_gpu_stats.h"
 #include "nv_exec_dump.h"
+#include "nv_gsp/nv_gmmu.h"
 
 namespace brook::nvdrm {
 
@@ -55,6 +56,10 @@ constexpr uint64_t GP_PCI_VENDOR = 3, GP_PCI_DEVICE = 4, GP_BUS_TYPE = 5, GP_FB_
                    GP_EXEC_PUSH_MAX = 17, GP_VRAM_BAR_SIZE = 18, GP_VRAM_USED = 19, GP_HAS_VMA_TILEMODE = 20;
 // Optional Brook trial-ICD query. Stock nouveau clients never request it.
 constexpr uint64_t GP_BROOK_VISIBLE_FREE = 0x42524f4f4b000001ull;
+// 1 when the kernel admitted TU10x compression (`nv-drm-compression`), else 0. The Brook
+// trial ICD enables NVK's compression path on it instead of on nouveau uAPI 1.4.2, which
+// would also turn on features Brook does not implement (1.4.1: the transfer queue).
+constexpr uint64_t GP_BROOK_COMPRESSION = 0x42524f4f4b000002ull;
 constexpr uint8_t NVIF_SCLASS = 0x01, NVIF_NEW = 0x02, NVIF_DEL = 0x03, NVIF_MTHD = 0x04;
 constexpr int32_t NV_DEVICE = 0x80;
 constexpr uint8_t NV_DEVICE_V0_INFO = 0x00, NV_DEVICE_V0_TIME = 0x01, NV_DEVICE_INFO_V0_PCIE = 0x03;
@@ -119,6 +124,9 @@ struct DeviceInfo {
     bool TiledBos() const {
         return tiled_bos || (tiled_bos_admitted && __atomic_load_n(tiled_bos_admitted, __ATOMIC_ACQUIRE));
     }
+    // `nv-drm-compression` admitted (nv_gsp/nv_compression.h): GEM_NEW keeps compressible kinds
+    // 0x08-0x0e on VRAM-only BOs and the backend writes comptag lines for them.
+    bool compression = false;
     Bar1PoolPrograms bar1_pool_programs{};
 };
 
@@ -209,6 +217,11 @@ struct Backend {
     // Snapshot owns its allocator locks. General pool and BAR pool are disjoint.
     bool (*memory_stats)(void* ctx, MemoryStats* out) = nullptr;
     bool (*capture_read)(void* ctx, uint64_t cookie, uint64_t offset, uint64_t bytes, void* out) = nullptr;
+    // Write back dirty L2 lines (with their compression state) before VRAM that held a
+    // compressed BO returns to the allocator, and before a new compressed BO is first used.
+    // A free can follow an EXEC that never retired (dead channel) or the uncached submit
+    // path, which emits no L2 flush of its own.
+    void (*l2_flush)(void* ctx) = nullptr;
 };
 
 struct Shared;                    // a PRIME-shared backing (nv_drm_prime.h)
@@ -235,6 +248,7 @@ struct Bo {
     MemoryOwner* memory_owner = nullptr; // charge moves into Shared on first export
     Bo* invalidate_next = nullptr;
     bool retained_for_invalidate = false;
+    bool compressed = false;   // admitted compressible kind on a VRAM-only, never CPU-mapped BO
     Aper aper() const { return (domain & GEM_DOMAIN_VRAM) ? Aper::Vram : Aper::Sys; }
     uint8_t kind() const { return uint8_t((tile_flags >> 8) & 0xff); }
 };
@@ -542,6 +556,7 @@ inline int64_t Getparam(File& f, const UserAccess& u, uint64_t arg) {
             break;
         }
         case GP_HAS_VMA_TILEMODE: g.value = f.dev && f.dev->TiledBos() ? 1 : 0; break;
+        case GP_BROOK_COMPRESSION: g.value = f.dev && f.dev->compression ? 1 : 0; break;
         default: return kEINVAL;
     }
     return u.write(u.ctx, arg, &g, sizeof(g)) ? 0 : kEFAULT;
@@ -711,7 +726,10 @@ inline const Bo* FindBoByToken(File& f, uint64_t token) {
 inline void BoPut(File& f, Bo& b) {
     if (--b.refs) return;
     if (b.shared) { SharedUnref(b.shared); --f.nshared; b = Bo{}; return; }   // PRIME: the Shared object frees the backing
-    if (f.be) { if (b.aper() == Aper::Vram) f.be->vram_free(f.be->ctx, b.backing, b.size); else f.be->sys_free(f.be->ctx, b.backing); }
+    if (f.be) {
+        if (b.compressed && f.be->l2_flush) f.be->l2_flush(f.be->ctx);
+        if (b.aper() == Aper::Vram) f.be->vram_free(f.be->ctx, b.backing, b.size); else f.be->sys_free(f.be->ctx, b.backing);
+    }
     MemoryOwnerRelease(b.memory_owner, b.aper() == Aper::Vram, b.size, b.bar_pool);
     b = Bo{};
 }
@@ -738,17 +756,31 @@ inline int64_t GemNewIoctl(File& f, const UserAccess& u, uint64_t arg) {
     if ((d & GEM_DOMAIN_VRAM) && (d & GEM_DOMAIN_MAPPABLE) && f.dev &&
         (f.dev->legacy_mappable_gart || !f.dev->bar1_pool_programs.Allows(u.executable)))
         d = (d & ~GEM_DOMAIN_VRAM) | GEM_DOMAIN_GART;
-    const bool vram = d & GEM_DOMAIN_VRAM, gart = d & GEM_DOMAIN_GART;
+    bool vram = d & GEM_DOMAIN_VRAM, gart = d & GEM_DOMAIN_GART;
     if (!n.info.size || n.info.size > (8ull << 30) || (!vram && !gart)) return kEINVAL;
     if (n.info.domain & ~(GEM_DOMAIN_VRAM | GEM_DOMAIN_GART | GEM_DOMAIN_MAPPABLE | GEM_DOMAIN_COHERENT | GEM_DOMAIN_NO_SHARE)) return kEINVAL;
     if (n.align & (n.align - 1)) return kEINVAL;
+    // Compression (admitted only): kinds 0x08-0x0e stay compressible on a VRAM-only BO that is
+    // never CPU-mapped; no GART fallback, as nouveau pins compressed BOs to VRAM. A request
+    // that cannot be honoured (GART, MAPPABLE) gets the uncompressed kind instead.
+    uint32_t tile_flags = n.info.tile_flags & 0x0000ff00u;
+    bool compress = false;
+    if (f.dev && f.dev->compression) {
+        const uint8_t kind = uint8_t(tile_flags >> 8);
+        if (kind == 0x07 || kind > 0x0e) { f.why = "GEM_NEW: invalid TU102 PTE kind"; return kEINVAL; }
+        if (nvgsp::gmmu::Tu102Compressible(kind)) {
+            compress = (n.info.domain & GEM_DOMAIN_VRAM) && !(n.info.domain & GEM_DOMAIN_MAPPABLE);
+            if (compress) { d = GEM_DOMAIN_VRAM | (d & GEM_DOMAIN_NO_SHARE); vram = true; gart = false; }
+            else tile_flags = uint32_t(nvgsp::gmmu::Tu102UncompressedKind(kind)) << 8;
+        }
+    }
     // VRAM|GART: VRAM first, GART when VRAM is full (as TTM placement order)
     uint32_t h = 0;
     Bo* slot = AllocBoSlot(f, &h);
     if (!slot) return kENOSPC;
     const uint64_t size = (n.info.size + kPage - 1) & ~(kPage - 1);
     Bo b; b.handle = h; b.refs = 1; b.handle_open = true; b.size = size;
-    b.tile_mode = n.info.tile_mode; b.tile_flags = n.info.tile_flags & 0x0000ff00u;
+    b.tile_mode = n.info.tile_mode; b.tile_flags = tile_flags;
     const uint32_t extra = d & (GEM_DOMAIN_MAPPABLE | GEM_DOMAIN_COHERENT | GEM_DOMAIN_NO_SHARE);
     bool ok = false;
     const bool visible = vram && (d & GEM_DOMAIN_MAPPABLE);
@@ -763,7 +795,7 @@ inline int64_t GemNewIoctl(File& f, const UserAccess& u, uint64_t arg) {
         ok = f.dev && f.dev->tu102_page_experiment && alloc && size >= huge && align < huge &&
              alloc(f.be->ctx, size, huge, &b.backing);
         if (!ok) ok = alloc && alloc(f.be->ctx, size, align, &b.backing);
-        if (ok) { b.domain = GEM_DOMAIN_VRAM | extra; b.bar_pool = pool; }
+        if (ok) { b.domain = GEM_DOMAIN_VRAM | extra; b.bar_pool = pool; b.compressed = compress; }
     }
     if (!ok && gart && (!visible || pool)) {
         ok = f.be->sys_alloc(f.be->ctx, size, &b.backing);
@@ -773,6 +805,9 @@ inline int64_t GemNewIoctl(File& f, const UserAccess& u, uint64_t arg) {
         }
     }
     if (!ok) { MemoryOwnerFailure(f.memory_owner, size, d, oversize); f.why = "GEM backing allocation failed"; return kENOMEM; }
+    // The range may have held another BO: land its dirty L2 lines before the first
+    // compressed access, as the free of a compressed BO does for the next owner.
+    if (b.compressed && f.be->l2_flush) f.be->l2_flush(f.be->ctx);
     b.memory_owner = f.memory_owner;
     MemoryOwnerCharge(b.memory_owner, b.aper() == Aper::Vram, b.size, b.bar_pool);
     b.map_token = kMapTokenBase + (uint64_t(h) << 32);
@@ -878,6 +913,24 @@ inline uint8_t BindKind(const File& f, const BindOp& op, const Bo& bo) {
     // (zero). Test and older providers can still inherit the BO kind.
     return kind || (f.dev && f.dev->tu102_page_experiment) ? kind : bo.kind();
 }
+// A kind the page experiment can map: uncompressed 0..6, and 0x08-0x0e once compression is
+// admitted (BindApply demotes what cannot stay compressed).
+inline bool BindKindValid(const File& f, uint8_t kind) {
+    return kind <= 6 || (f.dev && f.dev->compression && nvgsp::gmmu::Tu102Compressible(kind));
+}
+// A compressible kind stays compressed only on a compressed BO whose whole binding gets 64 KiB
+// or 2 MiB VRAM leaves (VmPages::Choose): VA, physical address and size 64 KiB aligned and no
+// sparse region underneath (its SPT holes force 4 KiB leaves). Otherwise the binding gets the
+// uncompressed kind, as nouveau demotes when no compressible page size fits (nouveau_bo.c).
+inline bool CompressedBind(const File& f, const BindOp& o, const Bo& b) {
+    constexpr uint64_t big = 64ull << 10;
+    if (!f.dev || !f.dev->compression || !b.compressed || b.aper() != Aper::Vram ||
+        f.dev->vm_max_page_shift < 16 || ((o.addr | (b.backing + o.bo_offset) | o.range) & (big - 1)))
+        return false;
+    for (uint32_t i = 0; i < f.nmaps; ++i)
+        if (f.maps[i].sparse && Overlaps(f.maps[i], o.addr, o.addr + o.range)) return false;
+    return true;
+}
 // Structural checks for a whole batch at submit (flags, alignment, handles, BO bounds).
 // VA-state checks run per op at apply time (a batch may unmap and remap the same range).
 inline int64_t BindCheck(File& f, const BindOp& o) {
@@ -889,7 +942,7 @@ inline int64_t BindCheck(File& f, const BindOp& o) {
             Bo* b = FindBo(f, o.handle);
             if (!b || !b->handle_open) return kENOENT;
             if ((o.bo_offset & (kPage - 1)) || o.bo_offset + o.range > b->size || o.bo_offset + o.range < o.bo_offset) return kEINVAL;
-            if (f.dev && f.dev->tu102_page_experiment && BindKind(f, o, *b) > 6) return kEINVAL;
+            if (f.dev && f.dev->tu102_page_experiment && !BindKindValid(f, BindKind(f, o, *b))) return kEINVAL;
         } else if (o.handle || o.bo_offset) return kEINVAL;
         return 0;
     }
@@ -918,7 +971,9 @@ inline int64_t BindApply(File& f, const BindOp& o) {
         }
         Bo* b = FindBo(f, o.handle);
         if (!b) return kENOENT;
-        const uint8_t kind = BindKind(f, o, *b);
+        uint8_t kind = BindKind(f, o, *b);
+        if (f.dev && f.dev->compression && nvgsp::gmmu::Tu102Compressible(kind) && !CompressedBind(f, o, *b))
+            kind = nvgsp::gmmu::Tu102UncompressedKind(kind);
         if (!f.be->vas_map(f.be->ctx, f.vas, va, b->aper(), b->backing, o.bo_offset, o.range, kind,
                            CacheGartBo(*b))) {
             // A failed backend operation might have published a prefix even

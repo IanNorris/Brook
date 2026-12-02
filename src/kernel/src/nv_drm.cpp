@@ -327,7 +327,8 @@ bool NvDrmMapBo(NvDrmFile* f, uint64_t offset, uint64_t length, uint64_t* phys,
     KMutexLock(&f->lock);
     const uint64_t token = offset & ~0xffffffffull, rel = offset & 0xffffffffull;
     const nvdrm::Bo* b = nvdrm::FindBoByToken(f->core, token);
-    const bool ok = b && NvDrmMapBacking(b->domain, b->backing, b->size, rel, length, phys, life, wc);
+    // A compressed BO is never CPU-mapped: BAR1 would read and write the compressed bytes.
+    const bool ok = b && !b->compressed && NvDrmMapBacking(b->domain, b->backing, b->size, rel, length, phys, life, wc);
     KMutexUnlock(&f->lock);
     return ok;
 }
