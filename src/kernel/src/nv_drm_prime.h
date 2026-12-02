@@ -111,6 +111,8 @@ inline int64_t PrimeExport(File& f, uint32_t handle, Shared** out) {
     Bo* b = FindBo(f, handle);
     if (!b || !b->handle_open) { f.why = "prime export: no such handle"; return kENOENT; }
     if (b->domain & GEM_DOMAIN_NO_SHARE) { f.why = "prime export: NO_SHARE BO"; return kEINVAL; }
+    // Importers know neither the kind nor the comptag lines; NVK never exports one.
+    if (b->compressed) { f.why = "prime export: compressed BO"; return kEINVAL; }
     if (!b->shared) {
         auto* s = static_cast<Shared*>(kmalloc(sizeof(Shared)));
         if (!s) return kENOMEM;

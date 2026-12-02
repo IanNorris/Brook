@@ -58,6 +58,10 @@ void Defaults() {
     assert(!strcmp(Default(kFlags[Index("ext2-writeback-mib")], true), "16"));
     assert(!strcmp(Default(kFlags[Index("nv-drm-completion-irq")], true), "off"));
     assert(kFlags[Index("nv-gpu-perf-hold")].phase == Phase::Runtime);
+    const Flag& compression = kFlags[Index("nv-drm-compression")];
+    assert(compression.platform == Platform::Nvidia && compression.phase == Phase::Boot &&
+           compression.kind == Kind::Switch);
+    assert(!strcmp(Default(compression, false), "off") && !strcmp(Default(compression, true), "off"));
     const Flag& damage = kFlags[Index("wayland-shm-damage")];
     assert(damage.platform == Platform::Any && damage.phase == Phase::Boot);
     assert(!strcmp(Default(damage, true), "off") && ValidateValue(damage, {"on", 2}));

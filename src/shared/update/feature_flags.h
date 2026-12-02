@@ -81,6 +81,9 @@ inline constexpr Flag kFlags[] = {
      Kind::Switch, "off", nullptr, nullptr, 0},
     {"nv-xwayland-dri3", "Direct Xwayland Vulkan presentation through NVIDIA Glass",
      Phase::Boot, Platform::Nvidia, Kind::Switch, "off", nullptr, nullptr, 0},
+    // Admitted only with nv-drm-pages 64k or 2m and RM's 1:1 comptag policy (nv_compression.h).
+    {"nv-drm-compression", "NVIDIA colour and depth compression (needs 64k or 2m pages)",
+     Phase::Boot, Platform::Nvidia, Kind::Switch, "off", nullptr, nullptr, 0},
 };
 
 constexpr BrookUpdateSize kFlagCount = sizeof(kFlags) / sizeof(kFlags[0]);

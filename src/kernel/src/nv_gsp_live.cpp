@@ -53,6 +53,7 @@
 #include "nv_gsp/nv_gsp_ce_present.h"
 #include "nv_gsp/nv_gsp_m4.h"
 #include "nv_gsp/nv_vm_pages.h"
+#include "nv_gsp/nv_compression.h"
 #include "nv_gsp/nv_mmu_invalidate.h"
 #include "nv_gsp/nv_vram_layout.h"
 #include "nv_gsp/nak_m4_kernel.h"
@@ -728,6 +729,13 @@ uint8_t g_nvdPageShift = 12;
 bool g_nvdPageExperiment = false;
 bool g_nvdGartL2Cache = false;
 bool g_nvGlassPriority = false;
+// `nv-drm-compression` (nv_gsp/nv_compression.h): admitted at publish; the RM probe result and
+// the reason are kept for `nv-gsp vm pages`.
+bool g_nvdCompression = false;
+const char* g_nvdCompressionWhy = "not requested";
+nvgsp::CompressionInputs g_nvdCompressionIn;
+uint64_t g_nvdL2Flushes = 0, g_nvdL2FlushTimeouts = 0, g_nvdCompressionFallbacks = 0;
+constexpr uint32_t kRegL2FlushDirty = 0x70010;   // NV_UFLUSH_L2_FLUSH_DIRTY (nouveau gf100_ltc_flush)
 // nv-drm GPU statistics (nv_gpu_stats.h): per-channel EXEC timing and occupancy, off unless
 // /etc/nv-drm-gpu-stats or `nv-gsp gpu stats on`. The lock is a leaf: taken by the core at
 // submit/retire (under a file lock) and here, held for a few stores, never around other locks.
@@ -1982,7 +1990,22 @@ void AutostartRun(bool display, bool dispRm) {
                     ok = api.Control(g_static.h_internal_client, g_static.h_internal_subdevice, 0x20800138u, &t, sizeof(t));
                     tpcs += __builtin_popcount(t.tpcMask); ++gpcs;
                 }
+                // Compression admission input (any outcome is fine: off unless it passes).
+                auto& in = g_nvdCompressionIn;
+                in.rm = {};
+                in.rm_ok = api.Control(g_static.h_internal_client, g_static.h_internal_subdevice,
+                                       nvgsp::rm570::NV2080_CTRL_CMD_INTERNAL_MEMSYS_GET_STATIC_CONFIG,
+                                       &in.rm, sizeof(in.rm));
+                (void)g_bus.Map(kRegL2FlushDirty);   // map now, under the nv-aux lock: Bar0Bus::Map is not locked
                 SpinLockRelease(lk);
+                if (in.rm_ok)
+                    KPrintf("nv-gsp: memsys static config: comptag 1:1 %u 1:4 %u raw %u, compbit backing %s, "
+                            "post-L2 compression %s, compr page %u (shift %u), L2 %lu KiB, LTC %u x %u LTS\n",
+                            in.rm.bOneToOneComptagLineAllocation, in.rm.bUseOneToFourComptagLineAllocation,
+                            in.rm.bUseRawModeComptaglineAllocation, in.rm.bDisableCompbitBacking ? "off" : "on",
+                            in.rm.bDisablePostL2Compression ? "off" : "on", in.rm.comprPageSize, in.rm.comprPageShift,
+                            (unsigned long)(in.rm.l2CacheSize >> 10), in.rm.ltcCount, in.rm.ltsPerLtcCount);
+                else KPrintf("nv-gsp: memsys static config query failed (rm 0x%x)\n", api.status);
                 if (ok) KPrintf("nv-drm: GR units from RM: gpc mask %x, %u GPC, %u TPC\n", gm, gpcs, tpcs);
             }
             if (busy) __atomic_store_n(&g_busy, 0u, __ATOMIC_RELEASE);
@@ -2048,6 +2071,21 @@ void AutostartRun(bool display, bool dispRm) {
         }
         d.vm_max_page_shift = g_nvdPageShift;
         d.tu102_page_experiment = g_nvdPageExperiment;
+        {   // Compression needs the large-page bindings and RM's 1:1 comptag policy.
+            const auto compression = NvidiaFlag("nv-drm-compression");
+            auto& in = g_nvdCompressionIn;
+            in.requested = compression.data ? features::Matches(compression, "on") : MarkerSet("/etc/nv-drm-compression");
+            in.chipset = d.chipset;
+            in.page_experiment = g_nvdPageExperiment;
+            in.max_page_shift = g_nvdPageShift;
+            const char* refusal = nvgsp::CompressionRefusal(in);
+            g_nvdCompression = d.compression = !refusal;
+            g_nvdCompressionWhy = refusal ? refusal : "admitted";
+            if (compression.data && (g_nvdCompression || !in.requested)) BootFeatureApplied("nv-drm-compression");
+            if (in.requested)
+                KPrintf("nv-drm: compression %s%s%s\n", g_nvdCompression ? "on (TU10x 1:1 comptag lines, kinds 0x08-0x0e on 64 KiB/2 MiB VRAM leaves)" : "off: ",
+                        g_nvdCompression ? "" : refusal, compression.data ? "" : " (/etc/nv-drm-compression)");
+        }
         const auto tiling = NvidiaFlag("nv-drm-tiled-bo");
         d.tiled_bos = tiling.data ? features::Matches(tiling, {"on", 2}) :
             (MarkerSet("/etc/nv-drm-tiled-bo") ||
@@ -3031,6 +3069,19 @@ void NvdPageStats() {
     o.kd("gart_4k_leaves", __atomic_load_n(&nvd::g_sysPageWrites, __ATOMIC_RELAXED));
     o.kd("split_64k", __atomic_load_n(&nvd::g_pageWrites.split_big, __ATOMIC_RELAXED));
     o.kd("split_2m", __atomic_load_n(&nvd::g_pageWrites.split_huge, __ATOMIC_RELAXED));
+    o.kb("compression", g_nvdCompression);
+    o.ks("compression_status", g_nvdCompressionWhy);
+    if (g_nvdCompressionIn.rm_ok) {
+        const auto& rm = g_nvdCompressionIn.rm;
+        o.kb("rm_comptag_1to1", rm.bOneToOneComptagLineAllocation);
+        o.kb("rm_compbit_backing", !rm.bDisableCompbitBacking);
+        o.kd("rm_compr_page_bytes", rm.comprPageSize);
+    }
+    o.kd("compressed_leaves", __atomic_load_n(&nvd::g_pageWrites.compressed, __ATOMIC_RELAXED));
+    o.kd("compression_demoted", __atomic_load_n(&nvd::g_pageWrites.demoted, __ATOMIC_RELAXED));
+    o.kd("split_compressed", __atomic_load_n(&nvd::g_pageWrites.split_compressed, __ATOMIC_RELAXED));
+    o.kd("l2_flushes", __atomic_load_n(&g_nvdL2Flushes, __ATOMIC_RELAXED));
+    o.kd("l2_flush_timeouts", __atomic_load_n(&g_nvdL2FlushTimeouts, __ATOMIC_RELAXED));
     o.send();
 }
 
@@ -3051,6 +3102,19 @@ void CensusBytes(Out& o, const nvdrm::CensusTotals& t) {
     o.kd("vram_4k", t.Vram4k()); o.kd("vram_64k", t.pages.b64k); o.kd("vram_2m", t.pages.b2m);
     o.kd("gart", t.gart); o.kd("maps", t.maps); o.kd("sparse_bytes", t.sparse); o.kd("split_bytes", t.split);
     if (t.approx) o.kd("approx", t.approx);
+    o.kd("compressed_bytes", t.compressed); o.kd("compressed_maps", t.compressed_maps);
+    // VRAM bytes per PTE kind, nonzero kinds only ("9": generic compressible, "11": Z16, ...).
+    o.k("kinds"); o.raw("{");
+    bool first = true;
+    for (uint32_t k = 0; k < nvdrm::CensusTotals::kKinds; ++k) {
+        if (!t.kind_bytes[k]) continue;
+        char key[4] = {char(k >= 10 ? '1' : '0' + k), k >= 10 ? char('0' + k - 10) : 0, 0, 0};
+        if (!first) o.raw(",");
+        first = false;
+        o.raw("\""); o.raw(key); o.raw("\":"); o.dec(t.kind_bytes[k]);
+    }
+    if (t.kind_other) { if (!first) o.raw(","); o.raw("\"other\":"); o.dec(t.kind_other); }
+    o.raw("}");
 }
 void CensusComm(Out& o, uint32_t pid) {
     char comm[16] = {};
@@ -3847,9 +3911,9 @@ bool NvdVasMap(void*, uint32_t vas, uint64_t va, nvdrm::Aper aper, uint64_t back
     if (vas >= nvd::kMaxVas || !nvd::g_vas[vas].used || !nvdrm::ClientVaRange(va, bytes)) return false;
     const bool sys = aper == nvdrm::Aper::Sys;
     const uint64_t pa = sys ? reinterpret_cast<const NvDrmSysPages*>(backing)->phys + off : backing + off;
-    // The r570 TU102 kind table defines uncompressed kinds 0..6.
-    // Compressed kinds need comp-tags, which this nouveau ABI does not expose.
-    if (g_nvdPageExperiment && kind > 6) return false;
+    // The r570 TU102 kind table defines uncompressed kinds 0..6. Compressible kinds 0x08-0x0e
+    // need comptag lines: only with `nv-drm-compression` admitted (VmPages writes RM's 1:1 lines).
+    if (g_nvdPageExperiment && kind > 6 && !(g_nvdCompression && nvgsp::gmmu::Tu102Compressible(kind))) return false;
     return NvdWithRm("VM_BIND map", [&](auto& x, auto&, const ChipOps&) {
         nvd::Own own(1 + vas, 1 + vas);
         auto& v = nvd::g_vas[vas];
@@ -3857,12 +3921,21 @@ bool NvdVasMap(void*, uint32_t vas, uint64_t va, nvdrm::Aper aper, uint64_t back
             VmPageWrites writes;
             if (!VmPages(b).Map(va, pa, bytes, sys ? 12 : g_nvdPageShift,
                                  sys ? Aperture::SysCoh : Aperture::Video, kind, writes,
-                                 g_nvdGartL2Cache && cacheSysmem)) return false;
+                                 g_nvdGartL2Cache && cacheSysmem, g_nvdCompression && !sys)) return false;
             if (sys) v.sys_pending += writes.small;
             else {
                 v.pending.small += writes.small;
                 v.pending.big += writes.big;
                 v.pending.huge += writes.huge;
+                v.pending.compressed += writes.compressed;
+            }
+            v.pending.demoted += writes.demoted;
+            if (writes.demoted && g_nvdCompression) {
+                // nv-drm predicted large leaves (CompressedBind) but VmPages found a 4 KiB one.
+                const auto n = __atomic_add_fetch(&g_nvdCompressionFallbacks, uint64_t(1), __ATOMIC_RELAXED);
+                if (!(n & (n - 1)))
+                    KPrintf("nv-drm: compressed kind %x demoted at va %lx (+%lu bytes): a 4 KiB leaf, %lu so far\n",
+                            kind, (unsigned long)va, (unsigned long)bytes, (unsigned long)n);
             }
             return true;
         });
@@ -3887,12 +3960,18 @@ bool NvdVasFlush(void*, uint32_t vas) {
         v.installed.huge += v.pending.huge;
         v.installed.split_big += v.pending.split_big;
         v.installed.split_huge += v.pending.split_huge;
+        v.installed.compressed += v.pending.compressed;
+        v.installed.demoted += v.pending.demoted;
+        v.installed.split_compressed += v.pending.split_compressed;
         v.sys_installed += v.sys_pending;
         __atomic_fetch_add(&nvd::g_pageWrites.small, v.pending.small, __ATOMIC_RELAXED);
         __atomic_fetch_add(&nvd::g_pageWrites.big, v.pending.big, __ATOMIC_RELAXED);
         __atomic_fetch_add(&nvd::g_pageWrites.huge, v.pending.huge, __ATOMIC_RELAXED);
         __atomic_fetch_add(&nvd::g_pageWrites.split_big, v.pending.split_big, __ATOMIC_RELAXED);
         __atomic_fetch_add(&nvd::g_pageWrites.split_huge, v.pending.split_huge, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&nvd::g_pageWrites.compressed, v.pending.compressed, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&nvd::g_pageWrites.demoted, v.pending.demoted, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&nvd::g_pageWrites.split_compressed, v.pending.split_compressed, __ATOMIC_RELAXED);
         __atomic_fetch_add(&nvd::g_sysPageWrites, v.sys_pending, __ATOMIC_RELAXED);
         v.pending = {};
         v.sys_pending = 0;
@@ -4163,9 +4242,29 @@ bool NvdCaptureRead(void*, uint64_t cookie, uint64_t offset, uint64_t size, void
     memcpy(destination, reinterpret_cast<const void*>(address.raw()), size);
     return true;
 }
+// Before a compressed BO's VRAM returns to the heap, and before a new compressed BO is first
+// used: write back dirty L2 lines and their compression state, so no owner of the range has
+// another owner's dirty lines evicted over its data (RM scrubs on free instead). The register
+// was mapped at publish.
+void NvdL2Flush(void*) {
+    if (!g_rmRunning) return;
+    SpinLock* lock = NvAuxSharedLock();
+    SpinLockAcquire(lock);
+    g_bus.wr32(kRegL2FlushDirty, 1);
+    bool done = false;
+    const uint64_t deadline = NowUs() + 2000;   // nouveau gf100_ltc_flush waits up to 2 s; this is a free path
+    do done = !(g_bus.rd32(kRegL2FlushDirty) & 3); while (!done && NowUs() < deadline);
+    SpinLockRelease(lock);
+    __atomic_fetch_add(&g_nvdL2Flushes, uint64_t(1), __ATOMIC_RELAXED);
+    if (!done) {
+        const auto n = __atomic_add_fetch(&g_nvdL2FlushTimeouts, uint64_t(1), __ATOMIC_RELAXED);
+        if (!(n & (n - 1))) KPrintf("nv-drm: L2 flush before a compressed BO free timed out (%lu)\n", (unsigned long)n);
+    }
+}
 const nvdrm::Backend g_nvdBackend{nullptr, NvdVramAlloc, NvdVramFree, NvdSysAlloc, NvdSysFree, NvdVasCreate, NvdVasDestroy,
                                   NvdVasMap, NvdVasUnmap, NvdVasFlush, NvdChanCreate, NvdChanDestroy, NvdChanSubmit,
-                                  NvdChanCompleted, NvdChanError, NvdVramAllocVisible, NvdMemoryStats, NvdCaptureRead};
+                                  NvdChanCompleted, NvdChanError, NvdVramAllocVisible, NvdMemoryStats, NvdCaptureRead,
+                                  NvdL2Flush};
 
 // `nv-gsp gr clear vas2 [1|2]` (27 Nov NVK Xid 44 A/B): NVK's kernel path without NVK. One VAS
 // from NvdVasCreate, N GR channels from NvdChanCreate (1 or 2, default 2; as nv-drm makes them

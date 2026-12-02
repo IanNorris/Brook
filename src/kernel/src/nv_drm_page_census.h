@@ -19,9 +19,16 @@ struct CensusTotals {
     uint64_t gart = 0, sparse = 0;    // GART bytes; unbacked sparse reservations (not mapped memory)
     uint64_t split = 0;               // remnants of partial unmaps (their real leaves may be 4 KiB)
     uint32_t maps = 0, sparse_maps = 0, approx = 0;   // approx: more sparse overlaps than kCensusHoles
+    // VRAM bytes by the PTE kind the MAP wrote (TU102 kinds 0x00-0x0f; others in kind_other), and
+    // the compressed share: kinds 0x08-0x0e, which BindApply keeps only on comptag-backed leaves.
+    static constexpr uint32_t kKinds = 16;
+    uint64_t kind_bytes[kKinds] = {}, kind_other = 0, compressed = 0;
+    uint32_t compressed_maps = 0;
     void Add(const CensusTotals& o) {
         pages.Add(o.pages); gart += o.gart; sparse += o.sparse; split += o.split;
         maps += o.maps; sparse_maps += o.sparse_maps; approx += o.approx;
+        for (uint32_t k = 0; k < kKinds; ++k) kind_bytes[k] += o.kind_bytes[k];
+        kind_other += o.kind_other; compressed += o.compressed; compressed_maps += o.compressed_maps;
     }
     uint64_t Vram4k() const { return pages.b4k - pages.c4k[nvgsp::kC4Gart]; }
 };
@@ -60,6 +67,10 @@ inline void CensusFile(File& f, CensusTotals& t, CensusDetail* d) {
         t.pages.Add(c); ++t.maps;
         if (gart) t.gart += m.range;
         if (m.split) t.split += m.range;
+        if (!gart) {
+            if (m.kind < CensusTotals::kKinds) t.kind_bytes[m.kind] += m.range; else t.kind_other += m.range;
+            if (nvgsp::gmmu::Tu102Compressible(m.kind)) { t.compressed += m.range; ++t.compressed_maps; }
+        }
         if (!d || gart) continue;
         uint32_t k = 0;
         while (k + 1 < kCensusClasses && m.range >= kCensusClassBelow[k]) ++k;

@@ -85,7 +85,7 @@ ETC_ALLOWED = {*MARKERS, 'i219-attach', 'i219-reset', 'i219-poll', 'hardware-pay
                # waylandd renderD130 dmabuf import (work/nv-dmabuf)
                'waylandd-nv-dmabuf', 'waylandd-shm-damage',
                'nv-drm-bar1-aperture', 'nv-drm-bar1-pool', 'nv-drm-gart-l2cache',
-               'nv-drm-pages-4k', 'nv-drm-pages-64k', 'nv-drm-pages-2m',
+               'nv-drm-pages-4k', 'nv-drm-pages-64k', 'nv-drm-pages-2m', 'nv-drm-compression',
                # opt-in Xwayland input tracing (waylandd key delivery, brook-xwm X routing)
                'xwayland-input-trace',
                'waylandd-nv-no-layer', 'waylandd-nv-glass-source', 'waylandd-nv-vram-source', 'waylandd-nv-modifiers', 'nv-drm-tiled-bo', 'nv-glass', 'nv-glass-priority', 'lock-watch',
@@ -506,6 +506,8 @@ def desktop_payload(args, initrd):
             fat_write(initrd, 'ETC/nv-drm-vas-invalidate', b'1\n')
         if getattr(args, 'nv_drm_pages', None):
             fat_write(initrd, 'ETC/nv-drm-pages-' + args.nv_drm_pages, b'1\n')
+        if getattr(args, 'nv_drm_compression', False):  # TU10x compression trial (needs 64k/2m pages)
+            fat_write(initrd, 'ETC/nv-drm-compression', b'1\n')
         if args.nv_gsp_headless_p4:  # A/B: nv-disp drives the heads, GSP-RM boots headless
             fat_write(initrd, 'ETC/nv-gsp-headless-p4', b'1\n')
         if args.nv_gsp_no_ce_present:  # A/B: keep nv-disp, but no CE present at autostart
@@ -773,6 +775,8 @@ def build(args):
         raise SystemExit('Initrd completion IRQ marker differs from the requested trial setting')
     if ('nv-drm-gart-l2cache' in etc) != getattr(args, 'nv_drm_gart_l2cache', False):
         raise SystemExit('Initrd GART L2 marker differs from requested setting')
+    if ('nv-drm-compression' in etc) != getattr(args, 'nv_drm_compression', False):
+        raise SystemExit('Initrd compression marker differs from requested setting')
     if ('nv-drm-bar1-pool' in etc) != getattr(args, 'nv_drm_bar1_pool', False):
         raise SystemExit('Initrd fixed BAR1 overflow marker differs from requested setting')
     if ('nv-disp-rm' in etc) != disp_rm or (disp_rm and 'dp-idle-seconds' in etc):
@@ -1025,6 +1029,8 @@ def parse_args(argv=None):
                    help='keep the historical VAS-invalidate marker for older kernels')
     p.add_argument('--nv-drm-pages', choices=('4k', '64k', '2m'),
                    help='matched NVIDIA VRAM VM_BIND trial (choose 4k for the experiment control)')
+    p.add_argument('--nv-drm-compression', action='store_true',
+                   help='with --nv-drm-pages 64k or 2m: /etc/nv-drm-compression (TU10x colour/Z compression trial)')
     p.add_argument('--nv-gsp-headless-p4', action='store_true', help='with --nv-display: GSP-RM boots headless (A/B)')
     p.add_argument('--nv-gsp-no-ce-present', action='store_true', help='with --nv-gsp: autostart without CE present (A/B)')
     p.add_argument('--nv-gsp-primary', action='store_true', help='with --nv-gsp: SET_SYSTEM_INFO bIsPrimary=1 (A/B)')
@@ -1090,6 +1096,8 @@ def parse_args(argv=None):
         args.timezone = os.environ.get('BROOK_TIMEZONE') or profile_timezone
     if args.nv_drm_pages and not (args.nv_drm and args.nv_gsp and args.session == 'desktop'):
         p.error('--nv-drm-pages requires --session desktop --nv-gsp --nv-drm')
+    if args.nv_drm_compression and args.nv_drm_pages not in ('64k', '2m'):
+        p.error('--nv-drm-compression requires --nv-drm-pages 64k or 2m')
     if args.nv_glass_settle_ms and not (args.nv_glass and 1 <= args.nv_glass_settle_ms <= 200):
         p.error('--nv-glass-settle-ms requires --nv-glass and a value from 1 to 200')
     if args.nv_drm_completion_irq and not (args.nv_drm and args.nv_gsp):

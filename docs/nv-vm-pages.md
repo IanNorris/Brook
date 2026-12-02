@@ -149,3 +149,36 @@ waits. A faster probe alone does not establish the cause of BG3 frame time.
 
 Software smoke uses `--placement shared` with the lavapipe ICD. It checks
 the shader and timing path without exercising hardware GPU page tables.
+
+## Colour and depth compression (`nv-drm-compression`)
+
+Boot flag `nv-drm-compression=on` (or the marker `/etc/nv-drm-compression`,
+builder option `--nv-drm-compression`) is off by default. It is admitted only
+with `nv-drm-pages` 64k or 2m on a TU10x, and only when RM's
+`NV2080_CTRL_CMD_INTERNAL_MEMSYS_GET_STATIC_CONFIG` reports 1:1 comptag lines,
+compbit backing enabled and a 64 KiB compression page (r570.144 layout,
+`nv_gsp/nv_compression.h`). Otherwise compression stays off and the boot log
+gives the reason (`nv-drm: compression off: ...`). `nv-gsp vm pages` reports
+`compression`, `compression_status`, the RM fields and the leaf counters.
+
+Under GSP-RM, RM backs all of VRAM with compbits at boot. Brook writes the
+compressible kind (0x08-0x0e) and `COMPTAGLINE = 1 + PA[35:16]` (PTE bits
+55:36) on each 64 KiB or 2 MiB VRAM leaf, as nouveau does. The PTE address
+field of a video PTE is 35:8, so the comptag never reads as address bits.
+GEM_NEW keeps a compressible kind only on a VRAM-only BO that is not
+`MAPPABLE` (no GART fallback, kinds 0x07 and above 0x0e refused); others get
+the uncompressed kind. VM_BIND keeps it only when the whole binding gets
+large leaves (64 KiB aligned VA, physical address and size, no sparse region
+underneath) and demotes it otherwise. Compressed BOs cannot be CPU mapped or
+PRIME exported. L2 is flushed (`NV_UFLUSH_L2_FLUSH_DIRTY`) before a
+compressed BO is first used and before its VRAM returns to the heap. A
+partial unmap splitting a compressed large leaf keeps the kind and the
+comptag line in each surviving 4 KiB piece (`split_compressed`); NVK's
+dedicated allocations are never partly unmapped. `nv-gsp vm census` adds
+`compressed_bytes`, `compressed_maps` and VRAM bytes per PTE kind (`kinds`,
+decimal keys: 9 generic, 10 S8, 11 Z16, 12 S8Z24, 13 ZF32_X24S8, 14 Z24S8).
+
+NVK enables compression on a private GETPARAM (`0x42524f4f4b000002`) in the
+trial ICD built with `nix-build tools/mesa-nvk-pages-pkg --arg compression
+true`; the nouveau uAPI version stays 1.4.0, because 1.4.1 also enables the
+transfer queue. `NVK_BROOK_NO_COMPRESSION=1` turns it off per process.

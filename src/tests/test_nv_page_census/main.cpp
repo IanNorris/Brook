@@ -274,6 +274,120 @@ static void TestFile() {
     std::printf("census file: VM_BIND sequence matches the walked tables (split remnant flagged)\n");
 }
 
+// ---- compression through GEM_NEW and VM_BIND (nv-drm-compression admitted) -------------------
+static uint32_t g_l2_flushes = 0;
+static nvdrm::Backend CompressedBackend() {
+    nvdrm::Backend be = RigBackend();
+    be.vas_map = [](void*, uint32_t, uint64_t va, nvdrm::Aper a, uint64_t backing, uint64_t off, uint64_t bytes, uint8_t kind, bool) {
+        VmPageWrites w; const bool sys = a == nvdrm::Aper::Sys;
+        return VmPages(g_rig->tables.b).Map(va, sys ? (backing << 20) + off : backing + off, bytes, sys ? 12 : 21,
+                                            sys ? Aperture::SysCoh : Aperture::Video, kind, w, false, !sys); };
+    be.l2_flush = [](void*) { ++g_l2_flushes; };
+    return be;
+}
+static uint32_t NewTiled(nvdrm::File& f, uint64_t size, uint32_t domain, uint8_t kind, int64_t* rc = nullptr,
+                         uint32_t* tile_flags = nullptr, uint32_t* out_domain = nullptr) {
+    nvdrm::GemNew n{}; n.info.size = size; n.info.domain = domain; n.info.tile_flags = uint32_t(kind) << 8; n.align = 0x10000;
+    const int64_t r = NvIo(f, nvdrm::NV_GEM_NEW, &n, sizeof(n));
+    if (rc) *rc = r;
+    if (tile_flags) *tile_flags = n.info.tile_flags;
+    if (out_domain) *out_domain = n.info.domain;
+    return r == 0 ? n.info.handle : 0;
+}
+static void TestCompressedFile() {
+    static Rig rig; g_rig = &rig;
+    rig.vram.Init(0x100000000ull, 0x100000000ull + (1ull << 30));
+    static const nvdrm::Backend be = CompressedBackend();
+    static nvdrm::DeviceInfo dev; dev.valid = true; dev.vm_max_page_shift = 21; dev.tu102_page_experiment = true;
+    dev.compression = true; dev.legacy_mappable_gart = true;   // MAPPABLE VRAM is placed in GART
+    static nvdrm::File f; f.Init(&dev, &be);
+    nvdrm::NvVmInit vm{nvdrm::kKernelVaBase, nvdrm::kVasLimit - nvdrm::kKernelVaBase};
+    assert(NvIo(f, nvdrm::NV_VM_INIT, &vm, sizeof(vm)) == 0);
+    nvdrm::NvGetparam gp{nvdrm::GP_BROOK_COMPRESSION, 0};
+    assert(NvIo(f, nvdrm::NV_GETPARAM, &gp, sizeof(gp)) == 0 && gp.value == 1);
+
+    // GEM_NEW: compressible kinds force VRAM; MAPPABLE and GART-only are demoted; invalid kinds refused.
+    uint32_t tf = 0, dom = 0; int64_t rc = 0;
+    const uint32_t color = NewTiled(f, 4 * H, nvdrm::GEM_DOMAIN_VRAM | nvdrm::GEM_DOMAIN_GART | nvdrm::GEM_DOMAIN_NO_SHARE, 0x09, &rc, &tf, &dom);
+    assert(color && tf == 0x900 && dom == (nvdrm::GEM_DOMAIN_VRAM | nvdrm::GEM_DOMAIN_NO_SHARE) && nvdrm::FindBo(f, color)->compressed);
+    assert(g_l2_flushes == 1);   // before its first use
+    const uint32_t depth = NewTiled(f, 5 * B, nvdrm::GEM_DOMAIN_VRAM, 0x0b, &rc, &tf);
+    assert(depth && tf == 0xb00 && nvdrm::FindBo(f, depth)->compressed && !(nvdrm::FindBo(f, depth)->backing & (B - 1)));
+    const uint32_t mapped = NewTiled(f, 2 * B, nvdrm::GEM_DOMAIN_VRAM | nvdrm::GEM_DOMAIN_MAPPABLE, 0x09, &rc, &tf);
+    assert(mapped && tf == 0x600 && !nvdrm::FindBo(f, mapped)->compressed);
+    const uint32_t gart = NewTiled(f, 2 * B, nvdrm::GEM_DOMAIN_GART, 0x0e, &rc, &tf);
+    assert(gart && tf == 0x500 && !nvdrm::FindBo(f, gart)->compressed);
+    assert(!NewTiled(f, B, nvdrm::GEM_DOMAIN_VRAM, 0x07, &rc) && rc == nvdrm::kEINVAL);
+    assert(!NewTiled(f, B, nvdrm::GEM_DOMAIN_VRAM, 0x0f, &rc) && rc == nvdrm::kEINVAL);
+    assert(!NewTiled(f, B, nvdrm::GEM_DOMAIN_VRAM, 0xdb, &rc) && rc == nvdrm::kEINVAL);
+    // VRAM-only: no GART fallback when VRAM is exhausted.
+    assert(!NewTiled(f, 2ull << 30, nvdrm::GEM_DOMAIN_VRAM | nvdrm::GEM_DOMAIN_GART, 0x09, &rc) && rc == nvdrm::kENOMEM);
+    assert(g_l2_flushes == 2);   // color and depth allocations
+    // A compressed BO is never exported.
+    nvdrm::Shared* shared = nullptr;
+    assert(nvdrm::PrimeExport(f, color, &shared) == nvdrm::kEINVAL && !shared);
+
+    const uint64_t base = 0x2000000000ull;
+    assert(Bind(f, MapOp(color, base, 4 * H, 0, 0x09)) == 0);                // whole BO, 2 MiB aligned
+    assert(Bind(f, MapOp(depth, base + 8 * H, 5 * B, 0, 0x0b)) == 0);         // 64 KiB leaves
+    assert(Bind(f, MapOp(depth, base + 9 * H + S, 4 * B, 0, 0x0b)) == 0);     // VA off by 4 KiB: demoted
+    assert(Bind(f, MapOp(mapped, base + 10 * H, 2 * B, 0, 0x09)) == 0);       // not a compressed BO: demoted
+    assert(Bind(f, MapOp(gart, base + 11 * H, 2 * B, 0, 0x0e)) == 0);
+    assert(Bind(f, SparseOp(base + 12 * H, 2 * H)) == 0);
+    assert(Bind(f, MapOp(depth, base + 12 * H, 4 * B, 0, 0x0b)) == 0);       // in a sparse region: demoted
+    assert(Bind(f, MapOp(color, base + 14 * H, B, 0, 0x07)) == nvdrm::kEINVAL);
+    auto pte = [&](uint64_t va) {
+        const Translation t = GmmuWalk(rig.tables.m, kGmmuV2, rig.tables.b.root, rig.tables.b.root_aper, va);
+        assert(t.ok); return t;
+    };
+    const uint64_t cpa = nvdrm::FindBo(f, color)->backing, dpa = nvdrm::FindBo(f, depth)->backing;
+    for (uint64_t o = 0; o < 4 * H; o += 37 * S) {
+        const Translation t = pte(base + o);
+        assert(t.page_shift == 21 && t.pa == cpa + o && gmmu::PteKind(t.pte) == 0x09 &&
+               gmmu::PteComptag(t.pte) == gmmu::Tu102Comptagline(cpa + (o & ~(H - 1))));
+    }
+    for (uint64_t o = 0; o < 5 * B; o += S) {
+        const Translation t = pte(base + 8 * H + o);
+        assert(t.page_shift == 16 && gmmu::PteKind(t.pte) == 0x0b && gmmu::PteComptag(t.pte) == gmmu::Tu102Comptagline(dpa + o));
+        const Translation u = pte(base + 9 * H + S + (o % (4 * B)));
+        assert(gmmu::PteKind(u.pte) == 0x01 && !gmmu::PteComptag(u.pte));
+    }
+    assert(gmmu::PteKind(pte(base + 10 * H).pte) == 0x06 && gmmu::PteKind(pte(base + 11 * H).pte) == 0x05);
+    assert(gmmu::PteKind(pte(base + 12 * H + B).pte) == 0x01 && !gmmu::PteComptag(pte(base + 12 * H + B).pte));
+
+    // The census reports the kinds the MAP wrote.
+    nvdrm::CensusTotals t; nvdrm::CensusFile(f, t, nullptr);
+    assert(t.compressed == 4 * H + 5 * B && t.compressed_maps == 2);
+    assert(t.kind_bytes[0x09] == 4 * H && t.kind_bytes[0x0b] == 5 * B && t.kind_bytes[0x01] == 8 * B &&
+           !t.kind_bytes[0x06] && !t.kind_other);   // the demoted MAPPABLE and GART BOs are in GART
+
+    // Partial unmap: the remnant keeps its compressed kind (flagged split), and the tables agree.
+    assert(Bind(f, UnmapOp(base + 8 * H + B + S, S)) == 0);
+    const Translation sp = pte(base + 8 * H + B + 2 * S);
+    assert(sp.page_shift == 12 && gmmu::PteKind(sp.pte) == 0x0b && gmmu::PteComptag(sp.pte) == gmmu::Tu102Comptagline(dpa + B));
+    nvdrm::CensusTotals t2; nvdrm::CensusFile(f, t2, nullptr);
+    assert(t2.compressed == 4 * H + 5 * B - S && t2.split == 5 * B - S);
+
+    // Freeing a compressed BO's VRAM flushes L2 first; other BOs do not.
+    nvdrm::GemClose c{color, 0};
+    assert(nvdrm::GemCloseIoctl(f, U, uint64_t(&c)) == 0 && g_l2_flushes == 2);   // still mapped
+    assert(Bind(f, UnmapOp(base, 4 * H)) == 0);
+    f.Close();
+    assert(g_l2_flushes == 4);   // and their frees
+    // Admission off: compressible kinds are refused at bind as before, and GETPARAM reports 0.
+    static nvdrm::DeviceInfo off; off.valid = true; off.vm_max_page_shift = 21; off.tu102_page_experiment = true;
+    static nvdrm::File g; g.Init(&off, &be);
+    assert(NvIo(g, nvdrm::NV_VM_INIT, &vm, sizeof(vm)) == 0);
+    gp = {nvdrm::GP_BROOK_COMPRESSION, 7};
+    assert(NvIo(g, nvdrm::NV_GETPARAM, &gp, sizeof(gp)) == 0 && gp.value == 0);
+    const uint32_t legacy = NewTiled(g, H, nvdrm::GEM_DOMAIN_VRAM, 0x09, &rc, &tf);
+    assert(legacy && tf == 0x900 && !nvdrm::FindBo(g, legacy)->compressed);
+    assert(Bind(g, MapOp(legacy, base, H, 0, 0x09)) == nvdrm::kEINVAL);
+    g.Close();
+    assert(g_l2_flushes == 4);
+    std::printf("census compression: kinds 0x08-0x0e on 64 KiB/2 MiB leaves with comptag lines, demotions, L2 flush on free\n");
+}
+
 // The walk the verb does under the file lock, at 50,000 mappings.
 static void TestWalkTime() {
     static Rig rig; g_rig = &rig;
@@ -325,6 +439,7 @@ int main() {
     TestSparse();
     TestHistory();
     TestFile();
+    TestCompressedFile();
     TestWalkTime();
     std::printf("test_nv_page_census: ok\n");
     return 0;
