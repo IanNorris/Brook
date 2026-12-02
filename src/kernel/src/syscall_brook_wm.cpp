@@ -10,6 +10,7 @@
 #include "compositor.h"
 #include "window.h"
 #include "idle_inhibit.h"
+#include "shutdown.h"
 #include "boot_timing_runtime.h"
 #include "keyboard.h"
 #include "../../shared/input_preferences.h"
@@ -603,6 +604,28 @@ int64_t sys_brook_wm_pointer_timeline(uint64_t op, uint64_t wmId, uint64_t type,
     BootTimingPointerMark(BootPointerEvent::Wayland, static_cast<uint32_t>(type));
     return 0;
 #endif
+}
+
+int64_t sys_brook_shutdown_inhibit(uint64_t op,uint64_t value,uint64_t text,
+                                       uint64_t,uint64_t,uint64_t)
+{
+    Process* caller=ProcessCurrent();
+    if(!caller)return -ESRCH;
+    if(caller->userNamespace || caller->pidNamespaceIds.Active())return -EPERM;
+    if(op==BROOK_SHUTDOWN_INHIBIT_RELEASE)return ShutdownReleaseInhibitor(*caller,value);
+    if(op!=BROOK_SHUTDOWN_INHIBIT_ACQUIRE || value>0xffffu)return -EINVAL;
+    char reason[ShutdownInhibitReasonBytes]{};
+    if(text) {
+        const int error=CopyUserCStringResult(text,reason,sizeof(reason));
+        if(error)return error;
+    }
+    if(!value)return ShutdownAcquireInhibitor(*caller,*caller,reason);
+    Process* target=SchedulerFindProcessReference(static_cast<uint16_t>(value));
+    if(!target)return -ESRCH;
+    const int64_t result=target->state==ProcessState::Terminated ? -ESRCH :
+        ShutdownAcquireInhibitor(*caller,*target,reason);
+    ProcessUnref(target);
+    return result;
 }
 
 // 0xB2C: WM_SET_CONTENT_PROCESS(wmId, pid). The provider of an owned window

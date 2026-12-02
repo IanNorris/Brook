@@ -557,6 +557,8 @@ int64_t sys_brook_wm_set_content_process(uint64_t wmId, uint64_t pid, uint64_t,
 int64_t sys_brook_wm_set_nv_layer(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
 int64_t sys_brook_wm_exclude_capture(uint64_t wmId, uint64_t, uint64_t,
                                      uint64_t, uint64_t, uint64_t);
+int64_t sys_brook_shutdown_inhibit(uint64_t op,uint64_t value,uint64_t text,
+                                      uint64_t,uint64_t,uint64_t);
 int64_t sys_brook_wm_set_idle_inhibit(uint64_t wmId, uint64_t count,
                                       uint64_t, uint64_t, uint64_t, uint64_t);
 int64_t sys_brook_wm_begin_move(uint64_t wmId, uint64_t,
