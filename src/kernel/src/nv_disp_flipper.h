@@ -80,6 +80,7 @@ template<typename B> struct NvWindowFlipper{
     struct FlipRecord{uint64_t completeUs,armUs,tag;uint32_t line,completes;int8_t buf;};
     static constexpr uint32_t kFlipLog=256;
     FlipRecord flipLog[kFlipLog]{};uint64_t flipLogN=0,flipRasterUs=0;uint64_t tag[kMaxBuffers]{};
+    bool sampleVblankPhase=false;
 
     void SetThird(const Surface& c){surf[2]=c;nbuf=3;}
     void SetFourth(const Surface& d){surf[3]=d;nbuf=4;}
@@ -231,12 +232,13 @@ template<typename B> struct NvWindowFlipper{
         lastPollUs=now;
         const bool hadArmMatch=armLoadvSure;
         if(Complete()){
-            const uint64_t rasterStart=b->nowUs();
+            const uint64_t rasterStart=sampleVblankPhase?b->nowUs():0;
             const uint32_t line=b->rd(RegRgPos(head))&0xffff;     // first, closest to the detection
-            const uint64_t rasterEnd=b->nowUs();
-            // Discard delayed samples rather than feeding scheduler or slow MMIO stalls into phase.
-            const uint64_t rasterSpan=rasterEnd-rasterStart;
-            flipRasterUs=rasterSpan<=250?rasterStart+rasterSpan/2:0;
+            if(sampleVblankPhase){
+                // Discard delayed samples rather than using scheduler or slow MMIO stalls as phase.
+                const uint64_t rasterSpan=b->nowUs()-rasterStart;
+                flipRasterUs=rasterSpan<=250?rasterStart+rasterSpan/2:0;
+            }
             const uint32_t evt=b->rd(RegHeadTimingEvt(head));
             const uint32_t lat=uint32_t(now-armedAtUs);st.lastLatUs=lat;if(lat>st.maxLatUs)st.maxLatUs=lat;++st.completes;st.latSumUs+=lat;
             ++st.latHist[lat<100?0:lat<1000?1:lat<4000?2:lat<8000?3:lat<12000?4:lat<17000?5:6];

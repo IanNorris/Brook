@@ -1266,7 +1266,8 @@ static int frame_clock_next_ms(uint64_t now_us)
             phase = sample;
         } else if (errno != EAGAIN) {
             phase = (struct BrookGpuNvVblankPhase){0};
-            unsupported = errno == ENOSYS || errno == EINVAL || errno == EOPNOTSUPP;
+            unsupported = errno == ENOSYS || errno == EINVAL || errno == EOPNOTSUPP ||
+                          errno == ENODEV || errno == EPERM;
         }
         /* Sample after the syscall: its timestamp can be later than now_us. */
         now_us = g_now_us();
