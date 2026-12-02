@@ -63,11 +63,17 @@ allocation and size metadata keeps both complete files reachable throughout
 the operation. The original default remains reachable at the immutable
 backup path after temporary-file cleanup.
 
-Existing sticks can have a full sector around the default entry. For
-different sectors, use a recoverable allocation handoff or refuse until a
-compatible publication operation is available. Keep this case as an
-acceptance gate. A failed device write or flush makes the result uncertain.
-Read back the active loader and backup from a fresh read-only mount and
-report their hashes before any retry or restart. A sector write depends on
-the device's sector durability and tear behavior, so the recovery plan
-keeps the original loader bytes available independently.
+A full default directory sector can place the temporary in a different
+sector. In this case, detach its directory entry and flush, publish the
+default with one directory-sector write and flush, then give the old
+allocation to the temporary entry again. No committed intermediate state
+has two active references to the same allocation. A reset at an
+intermediate step can leave one orphan FAT chain, which requires
+filesystem maintenance to recover the space. The complete old or new
+default and the separately allocated backup remain readable.
+
+A failed device write or flush makes the result uncertain. Read back the
+active loader and backup from a fresh read-only mount and report their
+hashes before any retry or restart. A sector write depends on the
+device's sector durability and tear behavior, so the recovery plan keeps
+the original loader bytes available independently.

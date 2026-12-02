@@ -11,6 +11,7 @@ static bool failRead=false;
 static bool failWrite=false;
 static bool failFlush=false;
 static unsigned writeSectors=0;
+static unsigned failAtWriteSector=0;
 extern "C" DSTATUS disk_initialize(BYTE drive){return drive?STA_NOINIT:0;}
 extern "C" DSTATUS disk_status(BYTE drive){return drive?STA_NOINIT:0;}
 extern "C" DRESULT disk_read(BYTE drive,BYTE* out,LBA_t sector,UINT count){
@@ -20,7 +21,8 @@ extern "C" DRESULT disk_read(BYTE drive,BYTE* out,LBA_t sector,UINT count){
 }
 extern "C" DRESULT disk_write(BYTE drive,const BYTE* in,LBA_t sector,UINT count){
     uint64_t offset=uint64_t(sector)*512,bytes=uint64_t(count)*512;
-    if(drive || failWrite || offset>disk.size() || bytes>disk.size()-offset)return RES_ERROR;
+    if(drive || failWrite || (failAtWriteSector && writeSectors+1==failAtWriteSector) ||
+       offset>disk.size() || bytes>disk.size()-offset)return RES_ERROR;
     writeSectors+=count;
     std::memcpy(disk.data()+offset,in,bytes);return RES_OK;
 }
@@ -102,11 +104,58 @@ static void verifyBootExchange(FATFS& fs)
     assert(f_unlink("0:/BOOT/PROMOTE.TMP")==FR_OK);
     expectFile("0:/BOOT/BOOTX64.EFI","old default");
 }
+static void verifyCrossSectorBootExchange(FATFS& fs)
+{
+    assert(f_mkdir("0:/FULL")==FR_OK);
+    makeFile("0:/FULL/BOOTX64.EFI","old default");
+    makeFile("0:/FULL/BACKUP.EFI","old default");
+    makeFile("0:/FULL/CANDIDAT.EFI","new candidate payload");
+    for (unsigned i=0;i<16;++i) {
+        char path[32]{};
+        std::snprintf(path,sizeof path,"0:/FULL/FILL%u.TXT",i);
+        makeFile(path,"occupy a directory entry");
+    }
+    makeFile("0:/FULL/PROMOTE.TMP","new candidate payload");
+    const auto original=disk;
+    for (unsigned cut=0;cut<4;++cut) {
+        FF_OBJECT root{},boot{},current{},staged{};
+        assert(f_object_root(&fs,&root)==FR_OK);
+        assert(f_object_lookup(&root,"FULL",&boot)==FR_OK);
+        assert(f_object_lookup(&boot,"BOOTX64.EFI",&current)==FR_OK);
+        assert(f_object_lookup(&boot,"PROMOTE.TMP",&staged)==FR_OK);
+        assert(current.entry_sector!=staged.entry_sector);
+        const unsigned before=writeSectors;
+        failAtWriteSector=cut<3?before+cut+1:0;
+        assert(f_object_exchange_file_data(&current,&staged)==(cut<3?FR_DISK_ERR:FR_OK));
+        failAtWriteSector=0;
+        assert(writeSectors==before+cut);
+        // Simulate reset and validate on a newly mounted view.
+        assert(f_mount(nullptr,"0:",0)==FR_OK);
+        assert(f_mount(&fs,"0:",1)==FR_OK);
+        expectFile("0:/FULL/BOOTX64.EFI",cut<2?"old default":"new candidate payload");
+        expectFile("0:/FULL/BACKUP.EFI","old default");
+        expectFile("0:/FULL/CANDIDAT.EFI","new candidate payload");
+        if (cut==0) {
+            expectFile("0:/FULL/PROMOTE.TMP","new candidate payload");
+        } else if (cut<3) {
+            assert(f_stat("0:/FULL/PROMOTE.TMP",nullptr)==FR_NO_FILE);
+        } else {
+            expectFile("0:/FULL/PROMOTE.TMP","old default");
+            assert(f_unlink("0:/FULL/PROMOTE.TMP")==FR_OK);
+        }
+        if (cut<3) {
+            assert(f_mount(nullptr,"0:",0)==FR_OK);
+            disk=original;
+            assert(f_mount(&fs,"0:",1)==FR_OK);
+        }
+    }
+}
 int main(int argc,char** argv){
     assert(argc==2);std::ifstream input(argv[1],std::ios::binary);assert(input);
     disk.assign(std::istreambuf_iterator<char>(input),{});input.close();
     FATFS fs{};assert(f_mount(&fs,"0:",1)==FR_OK);
     verifyBootExchange(fs);
+    verifyCrossSectorBootExchange(fs);
     assert(f_mkdir("0:/dir")==FR_OK);assert(f_mkdir("0:/parent")==FR_OK);
     makeFile("0:/dir/meaningfully-long-name.txt","original");makeFile("0:/dir/empty","");
     FF_OBJECT root{},held{},file{},empty{},after{},parent{};
