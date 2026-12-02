@@ -73,7 +73,7 @@ pkgs.stdenv.mkDerivation {
     mkdir -p $out/libexec
     makeWrapper ${cataloguePython}/bin/python3 $out/libexec/brook-flathub-catalog \
       --add-flags "$out/libexec/flathub_catalog.py"
-    install -m644 flathub_catalog.py flathub_ops.py flathub.flatpakrepo portal_stub.py $out/libexec/
+    install -m644 flathub_catalog.py flathub_ops.py flathub.flatpakrepo portal_stub.py shutdown_inhibit.py $out/libexec/
     makeWrapper ${operationsPython}/bin/python3 $out/libexec/brook-flathub-operations \
       --add-flags "$out/libexec/flathub_ops.py ${apps}/bin/brook-apps-index" \
       --prefix GI_TYPELIB_PATH : "${typelibPath}" \
@@ -92,6 +92,11 @@ pkgs.stdenv.mkDerivation {
     [D-BUS Service]
     Name=org.freedesktop.portal.Desktop
     Exec=$out/libexec/brook-portal-stub
+    SERVICE
+    cat > $out/share/dbus-1/services/org.gnome.SessionManager.service <<SERVICE
+    [D-BUS Service]
+    Name=org.gnome.SessionManager
+    Exec=$out/libexec/brook-portal-stub --session-manager
     SERVICE
     makeWrapper ${flatpak}/bin/flatpak $out/bin/flatpak \
       --unset FONTCONFIG_FILE --unset FONTCONFIG_PATH --unset GSETTINGS_SCHEMA_DIR \
