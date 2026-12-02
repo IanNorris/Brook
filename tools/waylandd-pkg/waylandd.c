@@ -361,6 +361,8 @@ struct brook_dmabuf_buffer {
     uint32_t nv_bo;       /* nv-drm (renderD130) GEM alias; 0 = not an nv-drm import */
 };
 static int is_dmabuf_buffer(struct wl_resource *buf);
+static int is_inert_dmabuf_buffer(struct wl_resource *buf);
+static uint64_t g_dmabuf_inert_created, g_dmabuf_inert_attached;
 
 /* Protocol resource lifetime is independent of a pending/retained attachment.
  * SHM holds its pool through libwayland; dmabuf holds the import-cache GEM.
@@ -975,6 +977,15 @@ static void surface_attach(struct wl_client *c, struct wl_resource *r,
         return;
     }
     struct brook_surface *s = wl_resource_get_user_data(r);
+    if (is_inert_dmabuf_buffer(buffer)) {
+        /* A failed import: keep the surface's content and release the buffer at once. */
+        const uint64_t n=++g_dmabuf_inert_attached;
+        if (!(n&(n-1)))
+            fprintf(stderr,"[waylandd] attach of a failed dmabuf ignored (%llu so far)\n",
+                    (unsigned long long)g_dmabuf_inert_attached);
+        wl_buffer_send_release(buffer);
+        return;
+    }
     struct brook_buffer *next=buffer?buffer_hold(buffer):NULL;
     if (buffer && !next) {
         if (errno==ENOMEM) wl_client_post_no_memory(c);
@@ -4499,6 +4510,15 @@ static void nv_dmabuf_release(uint32_t bo){
     nv_gem_close(e->bo);
     free(e);
 }
+/* 1 the first time a refusal reason (a string literal) is seen. */
+static int nv_dmabuf_refusal_first(const char *why){
+    static const char *seen[16];
+    for (unsigned i=0;i<16;++i) {
+        if (seen[i]==why) return 0;
+        if (!seen[i]) { seen[i]=why;return 1; }
+    }
+    return 0;
+}
 /* PRIME_FD_TO_HANDLE + GEM_INFO: accept a GART pitch-linear BO that holds the declared
  * layout. Repeated imports of one BO share the handle (the kernel returns the same one). */
 static int nv_dmabuf_import_for(int fd, struct brook_dmabuf_buffer *db, struct wl_client *client){
@@ -4525,8 +4545,13 @@ static int nv_dmabuf_import_for(int fd, struct brook_dmabuf_buffer *db, struct w
         why="VRAM BO (no CPU window; needs the GPU present path)";
     if (!why && !e) {
         if (block) {
-            if (((info.tile_flags>>8)&0xff)!=BROOK_NV_TU_KIND_GENERIC || (info.tile_mode>>4)!=layout_nv.height_log2)
-                why="block-linear modifier does not match the BO's kind/tile_mode";
+            /* NVK clamps the block height to a surface shorter than one block (NIL), so a
+             * 102-row window with the 32-GOB modifier is a 16-GOB BO. */
+            const uint32_t height_log2=brook_nv_effective_height_log2((uint32_t)db->height,layout_nv.height_log2);
+            if (((info.tile_flags>>8)&0xff)!=BROOK_NV_TU_KIND_GENERIC)
+                why="block-linear modifier does not match the BO's kind (compressed or not colour)";
+            else if ((info.tile_mode>>4)!=height_log2)
+                why="block-linear modifier does not match the BO's tile_mode";
         }
         else if (((info.tile_flags>>8)&0xff) || info.tile_mode) why="tiled BO (kind/tile_mode set) declared linear";
         else if (!vram && !info.map_handle) why="BO not mappable";
@@ -4551,10 +4576,13 @@ static int nv_dmabuf_import_for(int fd, struct brook_dmabuf_buffer *db, struct w
                if(block)++g_nv_block_imported; }
     }
     if (why) {
-        fprintf(stderr,"[waylandd] nv dmabuf refused: %s (%dx%d stride=%u size=%llu offset=%u modifier=0x%llx domain=0x%x tile_mode=0x%x tile_flags=0x%x map_token=0x%llx cached=%d)\n",
-                why,db->width,db->height,db->stride,(unsigned long long)size,db->offset,(unsigned long long)db->modifier,
-                e?NOUVEAU_GEM_DOMAIN_GART:info.domain,e?0:info.tile_mode,e?0:info.tile_flags,
-                (unsigned long long)(e?e->map_handle:info.map_handle),e!=NULL);
+        /* Once per reason (then at powers of two of the total), the BO's record first: the
+         * klog line is cut at ~170 characters (2 Dec: the tile_mode was lost). */
+        if (nv_dmabuf_refusal_first(why) || !(g_nv_refused&(g_nv_refused+1)))
+            fprintf(stderr,"[waylandd] nv dmabuf refused: %s (tile_mode=0x%x tile_flags=0x%x domain=0x%x size=%llu %dx%d stride=%u offset=%u modifier=0x%llx cached=%d refused=%llu)\n",
+                    why,e?0:info.tile_mode,e?0:info.tile_flags,e?NOUVEAU_GEM_DOMAIN_GART:info.domain,(unsigned long long)size,
+                    db->width,db->height,db->stride,db->offset,(unsigned long long)db->modifier,e!=NULL,
+                    (unsigned long long)g_nv_refused+1);
         if (!e) nv_gem_close(ph.handle);   /* a shared handle stays with its other users */
         ++g_nv_refused;return 0;
     }
@@ -5602,6 +5630,38 @@ struct brook_dmabuf_params {
 static void params_destroy(struct wl_client *c, struct wl_resource *r)
 { (void)c; wl_resource_destroy(r); }
 
+/* A dmabuf whose import failed (the kernel refused the handle, or the BO's record does not
+ * match the declared layout) fails only that buffer, never the client: create sends `failed`,
+ * and create_immed makes the inert wl_buffer the protocol allows ("the server creates an
+ * invalid wl_buffer, marks it as failed and sends a 'failed' event"; its use is ours to
+ * define). Attaching it leaves the surface's content as it was. 2 Dec: Xwayland got a fatal
+ * invalid_wl_buffer for one refused 561x102 window and exited, taking Steam with it. */
+static uint64_t g_dmabuf_inert_created, g_dmabuf_inert_attached;
+static const struct wl_buffer_interface dmabuf_inert_buffer_impl = {
+    .destroy = dmabuf_buffer_destroy_req,
+};
+static int is_inert_dmabuf_buffer(struct wl_resource *buf)
+{
+    return buf && wl_resource_instance_of(buf, &wl_buffer_interface, &dmabuf_inert_buffer_impl);
+}
+static void dmabuf_import_failed(struct wl_client *c, struct wl_resource *params, uint32_t id,
+                                 int32_t width, int32_t height, uint64_t modifier)
+{
+    pid_t pid=0;
+    wl_client_get_credentials(c,&pid,NULL,NULL);
+    ++g_dmabuf_inert_created;
+    if (!(g_dmabuf_inert_created&(g_dmabuf_inert_created-1)))
+        fprintf(stderr,"[waylandd] dmabuf import failed (%dx%d modifier=0x%llx, pid %d%s): buffer failed, client kept (%llu so far)\n",
+                width,height,(unsigned long long)modifier,(int)pid,c==g_xwayland_client?" Xwayland":"",
+                (unsigned long long)g_dmabuf_inert_created);
+    if (id) {
+        struct wl_resource *buf=wl_resource_create(c,&wl_buffer_interface,1,id);
+        if (buf) wl_resource_set_implementation(buf,&dmabuf_inert_buffer_impl,NULL,NULL);
+        else wl_client_post_no_memory(c);
+    }
+    zwp_linux_buffer_params_v1_send_failed(params);
+}
+
 static void params_add(struct wl_client *c, struct wl_resource *r, int32_t fd,
                        uint32_t plane_idx, uint32_t offset, uint32_t stride,
                        uint32_t mod_hi, uint32_t mod_lo)
@@ -5671,8 +5731,7 @@ params_make_buffer(struct wl_client *c, struct wl_resource *r, uint32_t id,
     close(p->fd); p->fd = -1;   /* the import cache now holds the GEM reference */
     if (!db->gres) {
         free(db);
-        if (id) wl_resource_post_error(r, ZWP_LINUX_BUFFER_PARAMS_V1_ERROR_INVALID_WL_BUFFER,
-                                       "dmabuf import failed");
+        dmabuf_import_failed(c, r, id, width, height, p->modifier);   /* sends `failed` */
         return NULL;
     }
     if (db->nv_bo && c==g_xwayland_client) {
@@ -5698,10 +5757,11 @@ static void params_create(struct wl_client *c, struct wl_resource *r,
                           int32_t width, int32_t height, uint32_t format,
                           uint32_t flags)
 {
+    const uint64_t failed_before = g_dmabuf_inert_created;
     struct wl_resource *buf = params_make_buffer(c, r, 0, width, height, format, flags);
     if (buf)
         zwp_linux_buffer_params_v1_send_created(r, buf);
-    else
+    else if (g_dmabuf_inert_created == failed_before)   /* a failed import already sent it */
         zwp_linux_buffer_params_v1_send_failed(r);
 }
 
@@ -6120,6 +6180,8 @@ static void waylandd_status_write(const char *display){
             (unsigned long long)g_gpu_covering_offers,(unsigned long long)g_nv_block_imported);
     fprintf(f, "\"nv_xwayland\":{\"dri3_requested\":%d,\"vram_imports\":%llu,\"gart_imports\":%llu},",
             g_nv_xwayland_dri3,(unsigned long long)g_nv_xwayland_vram,(unsigned long long)g_nv_xwayland_gart);
+    fprintf(f, "\"dmabuf_import_failed\":{\"inert_buffers\":%llu,\"inert_attaches\":%llu},",
+            (unsigned long long)g_dmabuf_inert_created,(unsigned long long)g_dmabuf_inert_attached);
     fprintf(f, "\"readback_bytes\":%llu,\"paths\":{",g_layer_readback_bytes);
     for(unsigned i=0;i<LAYER_PATHS;++i)fprintf(f,"%s\"%s\":%llu",i?",":"",g_layer_path_names[i],g_layer_paths[i]);
     fprintf(f,"},\"windows\":[");

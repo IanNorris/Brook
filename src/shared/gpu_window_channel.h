@@ -71,8 +71,10 @@ static inline uint32_t brook_gpu_window_nv_layer_flags(uint64_t modifier){
         return BROOK_GPU_WINDOW_LAYER_NV_BLOCK|(h<<BROOK_GPU_WINDOW_LAYER_NV_HEIGHT_SHIFT);
     return 0;
 }
-/* Bytes of a one-level block-linear surface: blocks of 64 bytes by 8<<h rows. */
+/* Bytes of a one-level block-linear surface: blocks of 64 bytes by 8<<h rows, h clamped to the
+ * surface as NVK (NIL Tiling::clamp) lays out a modifier image shorter than one block. */
 static inline uint64_t brook_gpu_window_nv_block_bytes(uint32_t width,uint32_t height,uint32_t heightLog2){
+    {const uint32_t gobRows=(height+7u)/8u;uint32_t h=0;while(h<heightLog2 && (1u<<h)<gobRows)++h;heightLog2=h;}
     const uint64_t rows=8ull<<heightLog2,across=((uint64_t)width*4u+63u)/64u,down=((uint64_t)height+rows-1u)/rows;
     return across*down*(512ull<<heightLog2);
 }

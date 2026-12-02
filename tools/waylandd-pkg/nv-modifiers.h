@@ -52,10 +52,25 @@ static inline int brook_nv_turing_modifier_supported(uint64_t m)
     return brook_nv_parse_modifier(m, &b) && b.height_log2 <= 5 && b.kind == BROOK_NV_TU_KIND_GENERIC &&
            b.gob_kind == BROOK_NV_TU_GOB_KIND_VERSION && b.sector == BROOK_NV_SECTOR_DESKTOP && !b.compression;
 }
+/* The block height NVK actually lays a surface out with for a modifier of height 2^h GOBs:
+ * NIL clamps the modifier's tiling to the image (nil/image.rs new_tiled -> Tiling::clamp), so
+ * a surface shorter than one block gets the smallest height that covers it, ceil(log2(GOB
+ * rows)). A 561x102 window with the 32-GOB modifier (2 Dec int30h trial: Xwayland refused,
+ * then killed) is laid out with 16-GOB blocks: tile_mode 0x40 and 2304 x 128 bytes. Every NVK
+ * importer applies the same clamp, so the modifier stays as declared on the wire. */
+static inline uint32_t brook_nv_effective_height_log2(uint32_t height, uint32_t height_log2)
+{
+    const uint32_t gob_rows = (height + 7u) / 8u;
+    uint32_t ceil = 0;
+    while (ceil < height_log2 && (1u << ceil) < gob_rows) ++ceil;
+    return ceil;
+}
 /* Bytes of a block-linear 2D surface (one level, one layer), for bounds checks: GOBs are
- * 64 B x 8 rows; a block is 1 GOB wide and 2^h GOBs high. `width_bytes` = width * bpp. */
+ * 64 B x 8 rows; a block is 1 GOB wide and 2^h GOBs high, h clamped to the surface as NVK
+ * does. `width_bytes` = width * bpp. */
 static inline uint64_t brook_nv_block_linear_bytes(uint32_t width_bytes, uint32_t height, uint32_t height_log2)
 {
+    height_log2 = brook_nv_effective_height_log2(height, height_log2);
     const uint64_t block_rows = 8ull << height_log2;
     const uint64_t blocks_x = ((uint64_t)width_bytes + 63) / 64, blocks_y = ((uint64_t)height + block_rows - 1) / block_rows;
     return blocks_x * blocks_y * 512ull << height_log2;

@@ -193,6 +193,30 @@ int main(void)
         assert(!nv_dmabuf_import(16, pitch));
         mock(6, 2, need - 512); bos[6].tile_flags = 0x06u << 8; struct brook_dmabuf_buffer *small = buf(64, 64, 256, h0);
         assert(!nv_dmabuf_import(16, small));
+        /* 2 Dec int30h trial: a 561x102 glamor pixmap with the 32-GOB modifier. NVK (NIL
+         * Tiling::clamp) lays it out with 16-GOB blocks: tile_mode 0x40, 2304 x 128 bytes. */
+        {
+            const uint64_t h5 = brook_nv_turing_modifier(0);
+            assert(brook_nv_effective_height_log2(102, 5) == 4 && brook_nv_effective_height_log2(2160, 5) == 5);
+            assert(brook_nv_effective_height_log2(8, 5) == 0 && brook_nv_effective_height_log2(64, 2) == 2);
+            assert(brook_nv_block_linear_bytes(561 * 4, 102, 5) == 294912);
+            assert(brook_gpu_window_nv_block_bytes(561, 102, 5) == 294912);
+            struct BrookGpuWindowLayer small_wire = {.words = 294912 / 4, .device = 1, .inode = 1, .stride = 576, .width = 561,
+                .height = 102, .fourcc = 0x34325258, .flags = brook_gpu_window_nv_layer_flags(h5), .srcWidth = 561,
+                .srcHeight = 102, .dstWidth = 561, .dstHeight = 102};
+            assert(brook_gpu_window_layer_valid(&small_wire));
+            const unsigned before_closes = closes;
+            mock(6, 2, 294912); bos[6].tile_flags = 0x06u << 8; bos[6].tile_mode = 4u << 4;
+            struct brook_dmabuf_buffer *pix = buf(561, 102, 2304, h5);
+            assert(nv_dmabuf_import(16, pix) && pix->nv_bo == 6 && pix->modifier == h5);
+            dmabuf_buffer_unref(pix); assert(closes == before_closes + 1);
+            mock(6, 2, 294912); bos[6].tile_flags = 0x06u << 8; bos[6].tile_mode = 5u << 4;   /* not what NVK lays out */
+            struct brook_dmabuf_buffer *tall = buf(561, 102, 2304, h5);
+            assert(!nv_dmabuf_import(16, tall)); free(tall);
+            mock(6, 2, 294912); bos[6].tile_flags = 0x09u << 8; bos[6].tile_mode = 4u << 4;   /* a compressible kind */
+            struct brook_dmabuf_buffer *comp = buf(561, 102, 2304, h5);
+            assert(!nv_dmabuf_import(16, comp)); free(comp);
+        }
         g_nv_modifiers_wanted = 0;
         mock(6, 2, need); bos[6].tile_flags = 0x06u << 8; struct brook_dmabuf_buffer *off = buf(64, 64, 256, h0);
         assert(!nv_dmabuf_import(16, off));                                 /* not offered: refused as before */

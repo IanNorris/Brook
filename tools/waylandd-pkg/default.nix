@@ -140,6 +140,11 @@ in stdenv.mkDerivation {
         -L${wayland}/lib -lwayland-server -lXcursor -o dmabuf-params-test
     ./dmabuf-params-test
     $CC -O2 -UNDEBUG -Wall -Wextra -I${wayland.dev}/include -I. ${cursorFlags} \
+        dmabuf-failed-test.c xdg-shell-protocol.c xdg-decoration-protocol.c viewporter-protocol.c fractional-scale-protocol.c \
+        linux-dmabuf-unstable-v1-protocol.c kde-server-decoration-protocol.c text-input-v3-protocol.c xwayland-shell-v1-protocol.c relative-pointer-v1-protocol.c pointer-constraints-v1-protocol.c idle-inhibit-unstable-v1-protocol.c ${cursorProtocols} \
+        -L${wayland}/lib -lwayland-server -lXcursor -o dmabuf-failed-test
+    ./dmabuf-failed-test
+    $CC -O2 -UNDEBUG -Wall -Wextra -I${wayland.dev}/include -I. ${cursorFlags} \
         nv-dmabuf-test.c xdg-shell-protocol.c xdg-decoration-protocol.c viewporter-protocol.c fractional-scale-protocol.c \
         linux-dmabuf-unstable-v1-protocol.c kde-server-decoration-protocol.c text-input-v3-protocol.c xwayland-shell-v1-protocol.c relative-pointer-v1-protocol.c pointer-constraints-v1-protocol.c idle-inhibit-unstable-v1-protocol.c ${cursorProtocols} \
         -L${wayland}/lib -lwayland-server -lXcursor -o nv-dmabuf-test
