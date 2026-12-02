@@ -484,20 +484,80 @@ static int feature_hex_digit(char c) {
     return -1;
 }
 
-static int stage_feature_hex(int count, char** chunks) {
-    uint8_t bytes[BROOK_FEATURE_STAGE_MAX];
+static size_t decode_hex_chunks(int count, char** chunks, uint8_t* bytes, size_t capacity) {
     size_t offset = 0;
     for (int i = 0; i < count; ++i) {
         const size_t length = strlen(chunks[i]);
-        if (!length || length % 2 || length / 2 > sizeof(bytes) - offset) return 28;
+        if (!length || length % 2 || length / 2 > capacity - offset) return 0;
         for (size_t at = 0; at < length; at += 2) {
             const int hi = feature_hex_digit(chunks[i][at]);
             const int lo = feature_hex_digit(chunks[i][at + 1]);
-            if (hi < 0 || lo < 0) return 28;
+            if (hi < 0 || lo < 0) return 0;
             bytes[offset++] = (uint8_t)(16 * hi + lo);
         }
     }
+    return offset;
+}
+
+static int stage_feature_hex(int count, char** chunks) {
+    uint8_t bytes[BROOK_FEATURE_STAGE_MAX];
+    const size_t offset = decode_hex_chunks(count, chunks, bytes, sizeof(bytes));
     return offset ? stage_feature_bytes(bytes, offset) : 28;
+}
+
+static int loader_identity(void) {
+    BrookBootStickStatus status;
+    if (gate_status(&status)) return 3;
+    fputs("HWRTXUP_ESP_GUID ", stdout);
+    for (unsigned i = 0; i < sizeof(status.partition_guid); ++i)
+        printf("%02x", status.partition_guid[i]);
+    putchar('\n');
+    return 0;
+}
+
+static int loader_file_digest(const char* name, uint8_t out[32]) {
+    char path[256];
+    RtxPath(path, sizeof(path), BROOK_BOOT_STICK_MOUNT, name, NULL);
+    uint64_t bytes = 0;
+    uint8_t* file = RtxReadFile(path, RTX_LOADER_MAX, &bytes);
+    if (!file) return -1;
+    const int valid = bytes >= 512 && file[0] == 'M' && file[1] == 'Z';
+    if (valid) BrookUpdateHash(file, (BrookUpdateSize)bytes, out);
+    free(file);
+    return valid ? 0 : -1;
+}
+
+static int promote_loader_hex(int count, char** chunks) {
+    BrookRtxLoaderPromotion request;
+    if (decode_hex_chunks(count, chunks, (uint8_t*)&request, sizeof(request)) != sizeof(request))
+        return 28;
+    const int promoted = ioctl(gate, BROOK_IOCTL_BOOT_STICK_LOADER_PROMOTE, &request);
+    const int promotion_error = promoted ? errno : 0;
+    if (promotion_error) fprintf(stderr, "HWRTXUP_LOADER_PROMOTION_ERROR errno=%d\n", promotion_error);
+
+    char backupName[RTX_LOADER_PATH_BYTES], candidateName[RTX_LOADER_PATH_BYTES];
+    RtxLoaderCandidateHash(request.current_sha256, backupName);
+    RtxLoaderCandidateHash(request.candidate_sha256, candidateName);
+    if (arm(BROOK_BOOT_STICK_RO)) {
+        puts("HWRTXUP_LOADER_PROMOTION_READBACK unavailable");
+        return 29;
+    }
+    uint8_t actual[32], copy[32];
+    const int read = loader_file_digest(RTX_NAMES[RTX_LOADER], actual);
+    const char* selected = read ? "unreadable" :
+        BrookUpdateEqual(actual, request.candidate_sha256, 32) ? "candidate" :
+        BrookUpdateEqual(actual, request.current_sha256, 32) ? "original" : "unexpected";
+    const int backup = !loader_file_digest(backupName, copy) &&
+        BrookUpdateEqual(copy, request.current_sha256, 32);
+    const int staged = !loader_file_digest(candidateName, copy) &&
+        BrookUpdateEqual(copy, request.candidate_sha256, 32);
+    const int disarmed = disarm();
+    printf("HWRTXUP_LOADER_PROMOTION_READBACK default=%s backup=%d staged=%d disarmed=%d\n",
+           selected, backup, staged, !disarmed);
+    if (promoted || disarmed || strcmp(selected, "candidate") || !backup || !staged)
+        return 29;
+    puts("HWRTXUP_LOADER_PROMOTED verified=1 restart_required=1");
+    return 0;
 }
 
 static int hex32(const char* p) {
@@ -516,6 +576,9 @@ int main(int argc, char** argv) {
     if (argc == 2 && !strcmp(argv[1], "--unpin")) return slot_main(argv[1], NULL);
     if (argc == 3 && (!strcmp(argv[1], "--pin") || !strcmp(argv[1], "--promote")))
         return slot_main(argv[1], argv[2]);
+    if (argc == 2 && !strcmp(argv[1], "--loader-identity")) return loader_identity();
+    if (argc >= 3 && !strcmp(argv[1], "--promote-loader-hex"))
+        return promote_loader_hex(argc - 2, argv + 2);
     if (argc == 3 && !strcmp(argv[1], "--feature-stage")) return stage_feature(argv[2]);
     if (argc >= 3 && !strcmp(argv[1], "--feature-stage-hex")) return stage_feature_hex(argc - 2, argv + 2);
     if (argc == 2 && !strcmp(argv[1], "--confirm")) return confirm_main();

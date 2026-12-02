@@ -44,7 +44,27 @@ the current receiver. The push updates the kernel and initrd as a normal
 trial and preserves the default EFI file. Use `stage-loader` for the
 candidate itself.
 
-## Attended default promotion design
+## Attended default promotion
+
+On a confirmed, accessible Brook session, stage both the current default
+image and the desired replacement with `stage-loader`. The exact content
+hashes are in the staging receipts. With the operator present and prepared
+to restore the old default from the backup if needed, run:
+
+```sh
+python3 scripts/rtx_smoke_update.py promote-loader \
+    --session "$session" --current "$current_sha256" --candidate "$candidate_sha256" \
+    --key "$update_key" --output "$new_receipt_dir"
+```
+
+The terminal asks for the full candidate hash. Proceed only after the
+receipt says `loader_promoted` and reports a verified default, backup and
+staged candidate. Promotion leaves a running userspace session in place.
+An attended restart separately checks the new default. To undo a
+successful promotion on a reachable session, reverse the two hashes in
+a new signed request. Both content-addressed copies remain available.
+If the new loader cannot boot, restore the old default on the stick
+through the operator's recovery environment.
 
 Authorize promotion with its own signed request. Include the staged
 candidate SHA-256, the expected current default SHA-256, and the authenticated

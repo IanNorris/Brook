@@ -389,16 +389,20 @@ static inline int RtxVerifyInstalled(const char* root, const RtxManifest* m) {
 
 /* Immutable candidate name. Once accepted, a firmware entry stays pinned to
  * that exact image. The removable-media default is never a target here. */
-static inline void RtxLoaderCandidate(const RtxManifest* m, char name[RTX_LOADER_PATH_BYTES]) {
+static inline void RtxLoaderCandidateHash(const uint8_t hash[32], char name[RTX_LOADER_PATH_BYTES]) {
     static const char hex[] = "0123456789ABCDEF";
     const char prefix[] = "EFI/BOOT/B";
     memcpy(name, prefix, sizeof(prefix) - 1);
     char* out = name + sizeof(prefix) - 1;
     for (unsigned i = 0; i < 32; ++i) {
-        *out++ = hex[m->sha[RTX_LOADER][i] >> 4];
-        *out++ = hex[m->sha[RTX_LOADER][i] & 15];
+        *out++ = hex[hash[i] >> 4];
+        *out++ = hex[hash[i] & 15];
     }
     memcpy(out, ".EFI", 5);
+}
+
+static inline void RtxLoaderCandidate(const RtxManifest* m, char name[RTX_LOADER_PATH_BYTES]) {
+    RtxLoaderCandidateHash(m->sha[RTX_LOADER], name);
 }
 
 static inline int RtxLoaderContentValid(const RtxManifest* m, const uint8_t* bytes) {

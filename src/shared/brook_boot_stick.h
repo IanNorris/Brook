@@ -30,6 +30,14 @@ typedef struct BrookStoreWrite { uint64_t offset, data; uint32_t length, reserve
 enum { BROOK_IOCTL_BOOT_STICK_FEATURE_STAGE = 0xb2f7 };
 typedef struct BrookFeatureStage { uint64_t data; uint32_t length, reserved; } BrookFeatureStage;
 #define BROOK_FEATURE_STAGE_MAX 4240u
+/* Ed25519 over the domain (including NUL) and all fields before signature. */
+enum { BROOK_IOCTL_BOOT_STICK_LOADER_PROMOTE = 0xb2f9 };
+#define BROOK_RTX_LOADER_PROMOTE_DOMAIN "BROOK-RTX-LOADER-PROMOTE-V1"
+typedef struct BrookRtxLoaderPromotion {
+    uint8_t partition_guid[16];
+    char boot[32], transaction[32];
+    uint8_t current_sha256[32], candidate_sha256[32], signature[64];
+} BrookRtxLoaderPromotion;
 typedef struct BrookStoreHash { uint64_t bytes; uint8_t sha256[32]; } BrookStoreHash;
 #define BROOK_STORE_WRITE_MAX (4u << 20)
 #define BROOK_BOOT_STICK_MOUNT "/media/bootstick"

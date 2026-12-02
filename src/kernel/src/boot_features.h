@@ -44,4 +44,5 @@ features::Text BootFeatureRuntimeInitial(const char* name, features::Platform pl
 void BootFeatureApplied(const char* name);
 void BootFeaturesStartKeepWorker();
 bool BootFeatureVerifyRemote(features::Record record, const uint8_t esp[16], features::Config& config);
+bool BootVerifyRtxUpdateSignature(const uint8_t* bytes, size_t length, const uint8_t* signature);
 } // namespace brook
