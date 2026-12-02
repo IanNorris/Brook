@@ -3108,7 +3108,9 @@ void CensusBytes(Out& o, const nvdrm::CensusTotals& t) {
     bool first = true;
     for (uint32_t k = 0; k < nvdrm::CensusTotals::kKinds; ++k) {
         if (!t.kind_bytes[k]) continue;
-        char key[4] = {char(k >= 10 ? '1' : '0' + k), k >= 10 ? char('0' + k - 10) : 0, 0, 0};
+        char key[4] = {};
+        key[0] = char(k >= 10 ? '1' : '0' + k);
+        if (k >= 10) key[1] = char('0' + k - 10);
         if (!first) o.raw(",");
         first = false;
         o.raw("\""); o.raw(key); o.raw("\":"); o.dec(t.kind_bytes[k]);
