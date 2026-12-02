@@ -368,6 +368,10 @@ void TestShutdownInhibitors() {
     assert(own>0 && ShutdownReleaseInhibitor(appTasks[1],own)==-1);
     appTasks[1].euid=1001;
     assert(ShutdownAcquireInhibitor(appTasks[1],appTasks[0],"Wrong owner")==-1);
+    appTasks[1].euid=1000;
+    strcpy(appTasks[1].exePath,"/nix/store/example/bin/xdg-dbus-proxy");
+    assert(ShutdownAcquireInhibitor(appTasks[0],appTasks[1],"Unknown proxied app")==-95);
+    appTasks[1].exePath[0]=0;
     // A competing register cannot claim success once the worker has reserved a kill.
     pendingAutomaticSignal=Group(appTasks[0]);
     assert(ShutdownAcquireInhibitor(appTasks[0],appTasks[0],"Too late")==-16);

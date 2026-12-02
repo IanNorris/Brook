@@ -651,6 +651,13 @@ int64_t ShutdownAcquireInhibitor(const Process& issuer,const Process& client,con
     if(!owner.incarnation || !target.incarnation || !target.pid || !owner.pid)return -3;
     if(issuer.isKernelThread || client.isKernelThread || client.lifecycleRole==ProcessLifecycleRole::Service ||
        (issuer.euid && issuer.euid!=client.euid))return -1;
+    if(!SameClient(owner,target)) {
+        // A Flatpak proxy is the bus peer, with a separate process group from
+        // the application. An accepted hold would otherwise protect only it.
+        const char* name=client.exePath;
+        for(const char* p=name;*p;++p)if(*p=='/')name=p+1;
+        if(!strcmp(name,"xdg-dbus-proxy"))return -95;
+    }
     Inhibitor hold{};
     hold.issuer=owner;hold.client=target;
     uint32_t n=0;
