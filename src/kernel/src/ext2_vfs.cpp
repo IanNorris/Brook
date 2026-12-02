@@ -797,7 +797,7 @@ static void Ext2BlockCachePut(Ext2Mount* mnt, uint32_t blockNum, const void* buf
     uint8_t* candidate = nullptr;
     {
         if (mnt->blockSize <= 4096) {
-            PhysicalAddress page = PmmAllocPageAccounted(MemTag::KernelData,KernelPid,PmmOwner::FsBuffers);
+            PhysicalAddress page = PmmAllocPageAccounted(MemTag::KernelData,KernelPid,PmmOwner::FsBlockCache);
             if (page) candidate = reinterpret_cast<uint8_t*>(PhysToVirt(page).raw());
         } else {
             candidate = static_cast<uint8_t*>(kmalloc(mnt->blockSize));
@@ -5220,15 +5220,13 @@ static int Ext2BackgroundMaybeSync(Ext2Mount* mnt,uint64_t now,bool safetyPass) 
     return error;
 }
 
-#ifndef BROOK_HOST_TEST
-static bool g_ext2WritebackEnabled=false;
-static bool g_ext2WritebackStarted=false;
-// The worker holds the filesystem write lock here, so nobody can be
-// copying cache entries. Free only expanded-cache slots under pressure.
-static void Ext2ReclaimBlockCache(Ext2Mount* mount) {
-    if (!mount || !mount->blockCacheData || mount->blockCacheSlots==Ext2Mount::BLOCK_CACHE_SLOTS ||
-        PmmGetFreePageCount()>=128*1024*1024/4096) return;
-    for (uint32_t i=0;i<8192;++i) {
+// The filesystem writer excludes cache readers and mount teardown. Each
+// slot is dispensable: pending writes are separately owned by writeback.
+static uint32_t Ext2ReclaimBlockCache(Ext2Mount* mount, uint32_t limit) {
+    if (!mount || !mount->blockCacheData) return 0;
+    const uint32_t scanLimit = mount->blockCacheSlots < 8192 ? mount->blockCacheSlots : 8192;
+    uint32_t released = 0;
+    for (uint32_t i=0; i<scanLimit && released<limit; ++i) {
         const uint32_t slot=mount->blockCacheReclaimCursor++ & (mount->blockCacheSlots-1);
         auto* data=mount->blockCacheData[slot];
         if (!data) continue;
@@ -5237,8 +5235,24 @@ static void Ext2ReclaimBlockCache(Ext2Mount* mount) {
         if (mount->blockSize<=4096)
             PmmFreePage(VirtToPhys(VirtualAddress(reinterpret_cast<uint64_t>(data))));
         else kfree(data);
+        ++released;
     }
+    return released;
 }
+
+#ifndef BROOK_HOST_TEST
+static bool g_ext2WritebackEnabled=false;
+static bool g_ext2WritebackStarted=false;
+
+void Ext2TryReclaimBlockCache(uint32_t limit) {
+    if (!limit || !g_ext2LockInit || !KRwLockTryWriteLock(&g_ext2Lock)) return;
+    for (auto* mount : g_ext2Mounts) {
+        limit -= Ext2ReclaimBlockCache(mount, limit);
+        if (!limit) break;
+    }
+    KRwLockWriteUnlock(&g_ext2Lock);
+}
+
 static void Ext2WritebackWorker(void*) {
     uint64_t lastSafety=ApicTickCount();
     for(;;) {
@@ -5251,7 +5265,8 @@ static void Ext2WritebackWorker(void*) {
             if(safety)lastSafety=tick;
             for(uint32_t i=0;i<EXT2_MAX_MOUNTS;++i) {
                 (void)Ext2BackgroundMaybeSync(g_ext2Mounts[i],now,safety);
-                Ext2ReclaimBlockCache(g_ext2Mounts[i]);
+                if (PmmGetFreePageCount()<128*1024*1024/4096)
+                    Ext2ReclaimBlockCache(g_ext2Mounts[i], 8192);
             }
         }
         KRwLockWriteUnlock(&g_ext2Lock);

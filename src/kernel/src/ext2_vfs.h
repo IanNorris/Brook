@@ -29,6 +29,7 @@ bool Ext2GetWritebackProbe(uint8_t pdrv,Ext2WritebackProbe& out);
 void Ext2StartWriteback();
 bool Ext2BootWritebackAdmitted();
 void Ext2StopWriteback();
+void Ext2TryReclaimBlockCache(uint32_t limit);
 
 // Register "ext2" filesystem driver with the VFS.
 void Ext2VfsRegister();

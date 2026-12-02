@@ -1068,6 +1068,18 @@ int main(int argc,char** argv){
         assert(cm->writeback.count && cachedDisk==disk); // accepted, not persisted
         position=0;assert(file->ops->read(file,actual.data(),actual.size(),&position)==static_cast<int>(actual.size()));
         assert(actual==expected);
+        // Drop only the clean copies. A cache miss must still see any
+        // queued data, and reclaim must preserve the pending writes.
+        const auto queuedBeforeReclaim = cm->writeback.count;
+        KRwLockWriteLock(&g_ext2Lock);
+        const auto reclaimed = Ext2ReclaimBlockCache(cm, 1);
+        Ext2ReclaimBlockCache(cm, cm->blockCacheSlots);
+        KRwLockWriteUnlock(&g_ext2Lock);
+        assert(reclaimed == 1 && cm->writeback.count == queuedBeforeReclaim);
+        std::fill(actual.begin(), actual.end(), 0);
+        position=0;
+        assert(file->ops->read(file,actual.data(),actual.size(),&position)==static_cast<int>(actual.size()));
+        assert(actual==expected && cachedDisk==disk);
         failFlush=true;assert(file->ops->fsync(file)==-5);
         assert(cm->writeback.count && cm->bgdtDirty);
         assert(Ext2FsUnmount(cm)==-5 && g_ext2Mounts[1]==cm && cm->writeback.count);
