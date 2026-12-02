@@ -3685,6 +3685,10 @@ static void CompositorInputWM()
                         !WmStatsFlyoutScroll(sx,sy,LauncherScroll120(ev),sv.w,sv.h) &&
                         (ev.scanCode || ev.ascii))
                     WmVolumeScroll(sx,sy,static_cast<int8_t>(ev.scanCode),sv.w,sv.h);
+                if (kind == DesktopPointerEvent::Down && ev.scanCode == 2 &&
+                    !launcher && !taskbarPanel && ShellTaskbarBand(mx,my) &&
+                    !WmDockPointerOwned(dx,dy,dv.w,dv.h))
+                    WmTaskbarLaunchAnother(sx,sy,sv.w,sv.h);
                 // Right click on the volume icon (or its popup) toggles mute.
                 if(kind==DesktopPointerEvent::Down && ev.scanCode==1 && !launcher)
                     WmVolumeToggleMuteAt(sx,sy,sv.w,sv.h);

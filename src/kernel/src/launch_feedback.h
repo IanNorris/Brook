@@ -48,9 +48,10 @@ public:
     // A catalog identity coalesces only the exact frozen launch specification.
     // -2 means the same app is already admitted under a different specification.
     int Begin(uint64_t now,uint64_t ceiling,const char* title,const char* appId,const char* executable,
-              const char* identity=nullptr,const char* specification=nullptr,bool* created=nullptr,uint32_t generation=0) {
+              const char* identity=nullptr,const char* specification=nullptr,bool* created=nullptr,uint32_t generation=0,
+              bool newInstance=false) {
         if(created)*created=false;
-        for(unsigned i=0;i<Capacity;++i) {
+        for(unsigned i=0;!newInstance&&i<Capacity;++i) {
             const auto& e=entries[i];
             if(!(e.busy()||e.inFlight()))continue;
             if(identity&&*identity) {
