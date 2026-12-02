@@ -35,7 +35,8 @@ Converters continue to use 10 ms for older captures that omit it.
 
 Use `prof frame PID 2500 /tmp` to start a short, group-targeted frame and wait
 trace in a Release kernel. Up to 65,536 events per CPU are reserved only
-during this mode. A consistent TSC is required. Intel submission-detail and
+during this mode. The trace uses the admitted native TSC or stable KVM clock.
+Intel submission-detail and
 scheduler ready markers still depend on their existing diagnostic hooks.
 
 For user module attribution, preserve `/proc/PID/maps` during the capture and
