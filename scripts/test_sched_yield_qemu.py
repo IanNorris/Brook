@@ -3,7 +3,7 @@
 (src/tests/test_sched_yield_guest, int30p sched-yield-fast / sched-wake-idle).
 
 Run inside nix-shell after building Release, under the QEMU lock. Each arm
-boots a disposable RAM-only probe with the production policy command and a
+boots a disposable RAM-only probe with the production policy marker and a
 kept feature journal. The journal selects RR or the image default (EEVDF)
 and supplies the yield and wake toggles that startup applies before any
 workload runs. The harness checks the resulting boot log and collects the
@@ -59,7 +59,8 @@ def boot(args, out, policy, mode, elf, maps):
     initrd = out / 'INITRD.IMG'; shutil.copy2(probe / 'payload/INITRD.IMG', initrd)
     fat_write(initrd, 'BOOT/SCHEDYLD.ELF', elf.read_bytes())
     fat_write(initrd, 'BOOT/MAPS.ELF', maps.read_bytes())
-    rc = 'set wm\nset vfb none\nkconsole\nsched boot\n'
+    fat_write(initrd, 'ETC/sched-policy-eevdf', b'1\n')
+    rc = 'set wm\nset vfb none\nkconsole\n'
     rc += 'run /boot/MAPS.ELF /boot/SCHEDYLD.ELF\n'
     loads = ' '.join(f'{name}={s}:{w}' for name, (s, w) in WORKLOADS.items())
     rc += f'run /boot/SCHEDYLD.ELF {mode} {args.seconds} {args.work_us} {loads}\n'

@@ -1257,6 +1257,19 @@ __attribute__((noreturn)) static void KernelMainBody(brook::BootProtocol* bootPr
         brook::BootLogoProgress(90, "Scheduler");
         uint64_t stepStart = brook::ApicTickCount();
         brook::SchedulerInit();
+        // Opted-in RTX media select the policy before queuing desktop services.
+        // This also covers the recovery console when the USB profile cannot mount.
+        brook::VnodeStat schedulerDefault{};
+        if (brook::VfsStatPath("/etc/sched-policy-eevdf", &schedulerDefault) == 0) {
+            constexpr auto flag = "scheduler-policy";
+            const auto value = brook::BootFeatureOverride(flag, brook::features::Platform::Nvidia);
+            const char* requested = brook::features::Matches(value, "rr") ? "rr" : "eevdf";
+            const bool applied = brook::SchedulerSwitchPolicy(requested);
+            if (applied && value.data)
+                brook::BootFeatureApplied(flag);
+            brook::KPrintf("SCHED: boot policy requested=%s active=%s\n",
+                          requested, brook::SchedulerPolicyName());
+        }
         brook::DeviceDiscoveryStart();
         BootStepTime("SchedulerInit", stepStart);
         brook::CompositorInit();

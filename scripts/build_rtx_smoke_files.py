@@ -73,7 +73,8 @@ LOADER_FLAGS = {
 KERNEL_CONSOLE_SHORTCUT = 'BOOT/SHORTCUTS/KCONSOLE.RC'
 DRIVERS = ('xhci', 'i219', 'sched_eevdf')
 I219_STAGES = {'probe': (), 'attach': ('i219-attach',), 'reset': ('i219-reset',)}
-MARKERS = ('usb-read-only', 'audio-muted', 'hw-inventory', 'boot-status', 'boot-stick-update')
+MARKERS = ('usb-read-only', 'audio-muted', 'hw-inventory', 'boot-status', 'boot-stick-update',
+           'sched-policy-eevdf')
 # Exact /etc contents allowed in the initrd (lower-case FAT names).
 ETC_ALLOWED = {*MARKERS, 'i219-attach', 'i219-reset', 'i219-poll', 'hardware-payload-id', 'resolv.conf', 'machine-id', 'ssl',
                'keyboard-layout', 'timezone', 'brook-tz-offsets', 'localtime',
@@ -120,7 +121,6 @@ ETC_ALLOWED.update(('brook-release-notes', 'build-provenance'))
 # fail to start and the kernel console, bridge and remote update stay usable.
 DESKTOP_RC = b'''set wm
 set vfb none
-sched boot
 run --service --once --console --uid 1000 /nix/profile/bin/hardware-dbus
 run --service --once --console --uid 1000 /nix/profile/bin/hardware-message
 run --service --once --console /nix/profile/bin/waylandd
