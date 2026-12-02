@@ -142,18 +142,22 @@ static int64_t ValidateGpuWindowProvider(Process* proc,uint64_t fdValue,uint64_t
 }
 
 #if (defined(BROOK_SSD_AUTO_RECOVERY) || defined(BROOK_NV_DISPLAY)) && !defined(BROOK_HOST_TEST)
-bool DesktopBootRendererAuthorized(Process* proc)
+static bool DesktopBootGpuServiceAuthorized(Process* proc, bool bootExecutable)
 {
     const bool service = proc->lifecycleRole == ProcessLifecycleRole::Service;
-    const bool bootRenderer = !strcmp(proc->exePath, "/boot/VKRENDER.ELF") ||
-                              !strcmp(proc->exePath, "/BOOT/VKRENDER.ELF");
     const bool originalNamespace = !proc->userNamespace &&
         __atomic_load_n(&proc->mountNamespaceMember, __ATOMIC_ACQUIRE) == VfsMountNamespaceInitial();
-    if (!DesktopLayerContentAllowed(service, originalNamespace, bootRenderer, true)) return false;
+    if (!DesktopLayerContentAllowed(service, originalNamespace, bootExecutable, true)) return false;
     auto* fs = ProcessFsAcquire(proc);
     const bool globalRoot = fs && FsContextHasNamespaceRoot(fs);
     if (fs) FsContextRelease(fs);
     return globalRoot;
+}
+
+bool DesktopBootRendererAuthorized(Process* proc)
+{
+    return DesktopBootGpuServiceAuthorized(proc, !strcmp(proc->exePath, "/boot/VKRENDER.ELF") ||
+                                                !strcmp(proc->exePath, "/BOOT/VKRENDER.ELF"));
 }
 #endif
 
@@ -308,6 +312,30 @@ static int64_t NvRendererHandoff(uint64_t op, uint64_t arg)
 int64_t sys_brook_gpu_handoff_ctl(uint64_t op,uint64_t arg,uint64_t a,uint64_t b,uint64_t c,uint64_t d)
 {
 #if defined(BROOK_NV_DISPLAY) && !defined(BROOK_HOST_TEST)
+    if (op == BROOK_GPU_HANDOFF_NV_VBLANK_PHASE) {
+        if (a || b || c || d) return -EINVAL;
+        constexpr char flag[] = "nv-glass-vblank-clock";
+        const auto request = BootFeatureOverride(flag, features::Platform::Nvidia);
+        if (!features::Matches(request, "on")) {
+            if (request.data) BootFeatureApplied(flag);
+            return -95; // EOPNOTSUPP
+        }
+        auto* proc = ProcessCurrent();
+        if (!proc || !proc->fds) return -ESRCH;
+        KernelOperationGuard operation(proc);
+        const bool bootWayland = !strcmp(proc->exePath, "/boot/bin/WAYLANDD") ||
+                                 !strcmp(proc->exePath, "/BOOT/BIN/WAYLANDD");
+        if (!DesktopBootGpuServiceAuthorized(proc, bootWayland)) return -EPERM;
+        const uint64_t renderer = __atomic_load_n(&g_nvRendererOwner, __ATOMIC_ACQUIRE);
+        if (!renderer) return -61; // ENODATA
+        BrookGpuNvVblankPhase phase{};
+        const int64_t status = NvGlassVblankPhase(phase);
+        if (status) return status;
+        if (!DesktopNvRendererOwnedBy(renderer)) return -61; // ENODATA
+        if (!CopyToUser(arg, &phase, sizeof(phase))) return -EFAULT;
+        BootFeatureApplied(flag);
+        return 0;
+    }
     if (op == BROOK_GPU_HANDOFF_NV_ATTACH || op == BROOK_GPU_HANDOFF_NV_PRESENT || op == BROOK_GPU_HANDOFF_NV_DETACH ||
         op == BROOK_GPU_HANDOFF_NV_FULLSCREEN_CAP || op == BROOK_GPU_HANDOFF_NV_FULLSCREEN_COPY ||
         op == BROOK_GPU_HANDOFF_NV_REGIONAL_DRAW_CAP || op == BROOK_GPU_HANDOFF_NV_PRESENT_REGIONAL ||

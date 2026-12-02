@@ -79,7 +79,8 @@ template<typename B> struct NvWindowFlipper{
     // newer than their cursor (flipLogN counts every record ever written, wraps at 2^64).
     struct FlipRecord{uint64_t completeUs,armUs,tag;uint32_t line,completes;int8_t buf;};
     static constexpr uint32_t kFlipLog=256;
-    FlipRecord flipLog[kFlipLog]{};uint64_t flipLogN=0;uint64_t tag[kMaxBuffers]{};
+    FlipRecord flipLog[kFlipLog]{};uint64_t flipLogN=0,flipRasterUs=0;uint64_t tag[kMaxBuffers]{};
+    bool sampleVblankPhase=false;
 
     void SetThird(const Surface& c){surf[2]=c;nbuf=3;}
     void SetFourth(const Surface& d){surf[3]=d;nbuf=4;}
@@ -87,7 +88,7 @@ template<typename B> struct NvWindowFlipper{
         b=backend;window=window_;chid=ChidWndw(window_);head=head_;ring=ringVram;put=putBytes;
         surf[0]=a;surf[1]=bb;surf[2]=surf[3]=Surface{};nbuf=2;front=frontBuf;armed=queued=retired=-1;state=FlipState::Idle;fail=FlipFail::None;st=FlipStats{};
         kickLoadv=armLoadv=0;armLoadvSure=false;loadvLive=true;
-        lastVline=0;latchFrame=~0ull;probeCount=probeWant=0;
+        lastVline=0;latchFrame=~0ull;probeCount=probeWant=0;flipRasterUs=0;
         vtotal=b->rd(RegArm(kChidCore,0x2064+head_*0x400))>>16;
         vblankEnd=b->rd(RegArm(kChidCore,0x206c+head_*0x400))>>16;vblankStart=b->rd(RegArm(kChidCore,0x2070+head_*0x400))>>16;
         const uint32_t htotal=b->rd(RegArm(kChidCore,0x2064+head_*0x400))&0xffff,pclk=b->rd(RegArm(kChidCore,0x200c+head_*0x400))&0x7fffffff;
@@ -231,7 +232,13 @@ template<typename B> struct NvWindowFlipper{
         lastPollUs=now;
         const bool hadArmMatch=armLoadvSure;
         if(Complete()){
+            const uint64_t rasterStart=sampleVblankPhase?b->nowUs():0;
             const uint32_t line=b->rd(RegRgPos(head))&0xffff;     // first, closest to the detection
+            if(sampleVblankPhase){
+                // Discard delayed samples rather than using scheduler or slow MMIO stalls as phase.
+                const uint64_t rasterSpan=b->nowUs()-rasterStart;
+                flipRasterUs=rasterSpan<=250?rasterStart+rasterSpan/2:0;
+            }
             const uint32_t evt=b->rd(RegHeadTimingEvt(head));
             const uint32_t lat=uint32_t(now-armedAtUs);st.lastLatUs=lat;if(lat>st.maxLatUs)st.maxLatUs=lat;++st.completes;st.latSumUs+=lat;
             ++st.latHist[lat<100?0:lat<1000?1:lat<4000?2:lat<8000?3:lat<12000?4:lat<17000?5:6];

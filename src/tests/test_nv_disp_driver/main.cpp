@@ -364,6 +364,19 @@ static void TestVblankCounter(){
     assert(g.d->Down0());
 }
 // Poll hint while a flip is in flight: time to the next vblank start, 1..17 ms at 60 Hz.
+static void TestOptInFlipPhaseSample(){
+    DRig g;
+    assert(g.d->Up0());
+    auto& flip = g.d->f[0];
+    g.Flip(0,1);
+    assert(!flip.sampleVblankPhase && !flip.flipRasterUs);
+    flip.sampleVblankPhase = true;
+    g.Flip(0,1);
+    const auto& record = flip.flipLog[(flip.flipLogN-1)%flip.kFlipLog];
+    assert(flip.flipRasterUs >= record.completeUs && flip.flipRasterUs <= g.b.t);
+    assert(g.d->Down0() && g.d->Up0() && !flip.flipRasterUs);
+}
+
 static void TestMsToVblank(){
     DRig g;assert(g.d->Up0());auto f=g.d->f[0];
     f.vtotal=2222;f.vblankStart=2218;f.vblankEnd=58;                    // 3840x2160@60 as read on the RTX
@@ -792,6 +805,7 @@ static void TestCaptureTimeoutDoesNotInterruptPresent(){
     assert(!detached.Available() && captureKicks == 4);
 }
 int main(){
+    TestOptInFlipPhaseSample();
     TestGlassLayoutAndLease();
     TestGlassDamageFrames();
     TestGlassPerHeadDamage();

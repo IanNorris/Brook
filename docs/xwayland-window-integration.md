@@ -733,3 +733,23 @@ at boot and is absent by default. This marker permits a physical diagnostic;
 it has not been deployed or validated on the Dell. The IPI fixture uses
 `BROOK_REGISTER_TEST_HOOKS` and repeated test-only IPI requests. Logs and
 kernel hashes are in `irq-signal-termination-qemu/`.
+
+## Glass vblank frame clock
+
+Enable the boot flag `nv-glass-vblank-clock` in the Build popup for an RTX
+trial with the new waylandd installed in the boot image. Use a bootloader
+built with the same feature registry so it recognizes the saved flag. The kernel
+reports the primary head's raster phase after a Glass flip completes. waylandd aligns its
+frame timer to that phase and takes the period from the display mode. The
+timer skips missed periods and returns to the existing 60 Hz clock when Glass
+detaches, the head is unavailable, or feedback is older than 250 ms.
+
+For an attended A/B, use the same display mode, Xwayland callback mode and
+minimum interval on both runs. Enable the existing frame stamps and exercise
+a steadily presenting client on the primary head. Check the `pacing.clock`
+field in the waylandd status file and compare the drift between waylandd
+`tick` timestamps and head-0 Glass `flip` timestamps. In the enabled run the
+phase should stay bounded instead of ramping, including at 59.94 Hz where
+available. Then stop the client and wait for the feedback to go stale,
+or detach Glass. Verify `pacing.clock` returns to `free-run`, the desktop
+still responds, and a steady client restores `glass-vblank` when Glass returns.

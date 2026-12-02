@@ -70,6 +70,7 @@
 #include "gpu_buffer_abi.h"
 #include "gpu_window_source_abi.h"
 #include "gpu_window_channel.h"
+#include "nv_glass_vblank_phase.h"
 #include "intel-tiling.h"
 #include "intel_pending_drain.h"
 #include "wm-window-state.h"
@@ -1252,7 +1253,34 @@ static int frame_clock_delay_ms(uint64_t *deadline,uint64_t now_us){
     *deadline=next;
     return (int)((next-now_us+999)/1000);
 }
-static int frame_clock_next_ms(uint64_t now_us){return frame_clock_delay_ms(&g_frame_deadline_us,now_us);}
+static int g_glass_vblank_clock;
+static int frame_clock_next_ms(uint64_t now_us)
+{
+    static struct BrookGpuNvVblankPhase phase;
+    static uint64_t glass_deadline_us;
+    static int unsupported;
+    if (!unsupported) {
+        struct BrookGpuNvVblankPhase sample;
+        if (!syscall(BROOK_SYS_GPU_HANDOFF_CTL, BROOK_GPU_HANDOFF_NV_VBLANK_PHASE,
+                     &sample, 0, 0, 0, 0)) {
+            phase = sample;
+        } else if (errno != EAGAIN) {
+            phase = (struct BrookGpuNvVblankPhase){0};
+            unsupported = errno == ENOSYS || errno == EINVAL || errno == EOPNOTSUPP ||
+                          errno == ENODEV || errno == EPERM;
+        }
+        /* Sample after the syscall: its timestamp can be later than now_us. */
+        now_us = g_now_us();
+        const int delay = BrookNvVblankDelayMs(&phase, &glass_deadline_us, now_us);
+        if (delay) {
+            g_frame_deadline_us = glass_deadline_us;
+            g_glass_vblank_clock = 1;
+            return delay;
+        }
+    }
+    g_glass_vblank_clock = 0;
+    return frame_clock_delay_ms(&g_frame_deadline_us, now_us);
+}
 static void output_refresh_due(uint32_t now);
 static void cursor_shape_refresh(uint32_t now);
 static const char *stamp_xpace_name(int reason){
@@ -6311,7 +6339,8 @@ static void waylandd_status_write(const char *display){
         (unsigned long long)g_intel_retained_snapshots,(unsigned long long)g_gpu_window_recovered,
         (unsigned long long)g_gpu_xwayland_offers,gpu_xwayland_offers_enabled());
     {static const char *kinds[PACE_KINDS]={"interval","offer","presented","callback","turnaround"};
-     fprintf(f,"\"pacing\":{\"xwayland_frame\":\"%s\",\"xwayland_frame_min_us\":%llu,\"early_callbacks\":%llu,\"tiled_created\":%llu,",xwayland_early_frames()?"offer":"presented",
+     fprintf(f,"\"pacing\":{\"clock\":\"%s\",\"xwayland_frame\":\"%s\",\"xwayland_frame_min_us\":%llu,\"early_callbacks\":%llu,\"tiled_created\":%llu,",
+         g_glass_vblank_clock?"glass-vblank":"free-run",xwayland_early_frames()?"offer":"presented",
          (unsigned long long)XWAYLAND_FRAME_MIN_US,
          (unsigned long long)g_pace_early_callbacks,(unsigned long long)g_dmabuf_tiled_created);
      for(int x=0;x<2;++x){fprintf(f,"\"%s\":{\"dmabuf_created\":%llu",x?"x11":"native",(unsigned long long)g_pace_dmabuf_created[x]);

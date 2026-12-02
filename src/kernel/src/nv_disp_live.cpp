@@ -1,3 +1,4 @@
+#include "nv_glass_vblank_phase.h"
 #include "nv_bar1_pool.h"
 // RTX 2080 display step 3: the gated live path for nv_disp_runner.h.
 // `bridge hardware nv-disp plan|preflight|noop|flip|continue|abort|status`.
@@ -1448,6 +1449,31 @@ bool NvGlassAvailable(){
 
 bool NvGlassIsSecondary(const OutputBackendOps* backend){
     return backend==&g_head1Ops;
+}
+
+int64_t NvGlassVblankPhase(::BrookGpuNvVblankPhase& phase)
+{
+    SpinLock* lock = NvAuxSharedLock();
+    if (!SpinLockTryAcquire(lock)) return -11; // EAGAIN
+    auto& flipper = g_driver.f[0];
+    flipper.sampleVblankPhase = true;
+    bool valid = false;
+    if (NvGlassReadyLocked(0) && flipper.flipLogN) {
+        constexpr uint64_t capacity = sizeof(flipper.flipLog) / sizeof(flipper.flipLog[0]);
+        const auto& flip = flipper.flipLog[(flipper.flipLogN - 1) % capacity];
+        const uint64_t elapsedUs = ElapsedClockNs() / 1000;
+        const uint64_t backendUs = g_backend.nowUs();
+        if (flipper.flipRasterUs && backendUs >= flipper.flipRasterUs) {
+            const uint64_t ageUs = backendUs - flipper.flipRasterUs;
+            const auto blankStart = flipper.vblankStart && flipper.vblankStart < flipper.vtotal
+                ? flipper.vblankStart : flipper.surf[0].height;
+            if (ageUs < elapsedUs && ageUs <= BROOK_NV_VBLANK_MAX_AGE_US)
+                valid = BrookNvVblankPhase(&phase, elapsedUs - ageUs, flipper.frameUs,
+                                           flip.line, flipper.vtotal, blankStart);
+        }
+    }
+    SpinLockRelease(lock);
+    return valid ? 0 : -61; // ENODATA
 }
 
 int64_t NvGlassFlipLog(::BrookGpuNvFlipLog& log){
