@@ -1352,8 +1352,8 @@ int FatFsPromoteRtxLoader(uint8_t pdrv, Device* device, const uint8_t expected[3
         if (occupied != FR_NO_FILE) return occupied == FR_OK ? -16 : -FVFS_EIO;
 
         FIL file{};
-        if (f_object_create(&parent, temporaryName, &file, FA_WRITE | FA_CREATE_NEW) != FR_OK)
-            return -FVFS_EIO;
+        const auto created = f_object_create(&parent, temporaryName, &file, FA_WRITE);
+        if (created != FR_OK) return FrToErrno(created);
         const int copied = CheckRtxLoader(staged, candidate, &file);
         const auto finished = f_close(&file);
         if (copied || finished != FR_OK || !FeatureFatJournal::Flush(&files)) {
