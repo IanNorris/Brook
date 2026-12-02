@@ -114,12 +114,16 @@ def clip_rect(rect,width,height):
     return {'x':x0,'y':y0,'width':x1-x0,'height':y1-y0}
 
 class BulkRun(UpdateRun):
+    guest_python = "/nix/profile/bin/python3"
+
     def stage_guest_file(self, session, boot, guest_file, artifact_id):
         producer = uuid.uuid4().hex
-        self.save(state='producer_launch_dispatched', producer_job_id=producer)
-        args = ['/nix/profile/bin/python3', '-c', STAGE_GUEST_FILE, guest_file,
+        args = [self.guest_python, '-c', STAGE_GUEST_FILE, guest_file,
                 TRANSFER_ROOT, f'{artifact_id}.bin', str(LIMIT)]
-        self.bridge.guest_run(session, producer, args, cwd='/tmp', uid=0, wait_s=2)
+        request = {'argv': args, 'cwd': '/tmp', 'uid': 0}
+        self.save(state='producer_launch_dispatched', producer_job_id=producer,
+                  producer_request=request)
+        self.bridge.guest_run(session, producer, **request, wait_s=2)
         job = self.wait_job(session, producer, lambda reply: reply.get('state') == 'completed')
         self.save(producer_job=job)
         job_identity = (job.get('session'), job.get('guest_boot_id'), job.get('operation_id'))
