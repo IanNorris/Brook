@@ -212,3 +212,15 @@ ring from the patch with ASan/UBSan and checks reservation, wrap, lap
 detection, token completion and the JSON format. The barrier and META
 paths need an NVK device; the build host's GM107 runs the proprietary
 driver, and QEMU has no NVK path.
+
+## Optional compression gate
+
+`--arg compression true` adds `brook-compression.patch` through a separate
+override, so the main patch list is unchanged. NVK 26.0.6 enables Turing
+colour/Z compression only for nouveau uAPI 1.4.2 or later; Brook reports
+1.4.0 because 1.4.1 also enables NVK's transfer queue. The patch also
+accepts the private GETPARAM `0x42524f4f4b000002`, which a Brook kernel
+answers with 1 only when `nv-drm-compression` was admitted. Linux and older
+Brook kernels reject the parameter, leaving the stock gate. Setting
+`NVK_BROOK_NO_COMPRESSION=1` turns compression off for one process, for A/B
+runs on the same ICD.
