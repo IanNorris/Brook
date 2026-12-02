@@ -14,6 +14,7 @@
 #include "nv_gsp/nv_gsp_m2.h"
 #include "nv_gsp/nv_render_cache.h"
 #include "nv_vram_recycle.h"
+#include "nv_gsp/nv_compression.h"
 
 using namespace brook::nvgsp;
 
@@ -391,7 +392,152 @@ static void TestPtShadow() {
     }
 }
 
+// ---- compression: PTE address vs comptag fields, comptag leaves, splits, shadow, admission --------
+static void TestCompressedFields() {
+    // A video PTE: ADDRESS_VID 35:8 and COMPTAGLINE 55:36 are separate fields.
+    const uint64_t pa = 0x1f3f60000ull;   // near the top of an 8 GiB card
+    const uint32_t line = gmmu::Tu102Comptagline(pa);
+    assert(line == 1 + (pa >> 16));
+    const uint64_t e = gmmu::Pte(pa, Aperture::Video, 0x09, false, false, false, line);
+    assert(gmmu::FieldAddr(e) == pa && gmmu::PteComptag(e) == line && gmmu::PteKind(e) == 0x09);
+    assert(((e >> 36) & 0xfffff) == line && (e & gmmu::kComptagMask) && gmmu::PteValid(e));
+    // The 55:8 mask this replaced read the comptag as address bits 59:40.
+    assert(((e & 0x00ffffffffffff00ull) << 4) != pa);
+    // System memory keeps ADDRESS_SYS 53:8 (no comptag field there), as do PDEs.
+    const uint64_t sys = gmmu::Pte(0x3fff12345000ull, Aperture::SysCoh, 0x06, true);
+    assert(gmmu::FieldAddr(sys) == 0x3fff12345000ull && gmmu::PteComptag(sys) == 0);
+    assert(gmmu::FieldAddr(gmmu::Pde(0x3fff12345000ull, Aperture::SysNcoh)) == 0x3fff12345000ull);
+    assert(gmmu::FieldAddr(gmmu::Pde(0x1f76c3000ull, Aperture::Video)) == 0x1f76c3000ull);
+    // Relocation keeps every attribute and advances the comptag per 64 KiB.
+    const uint64_t r = gmmu::PteRelocate(e, 3 * 0x10000 + 0x5000);
+    assert(gmmu::FieldAddr(r) == pa + 0x35000 && gmmu::PteComptag(r) == line + 3 && gmmu::PteKind(r) == 0x09);
+    assert((r & 0xff) == (e & 0xff));
+    const uint64_t plain = gmmu::Pte(0x90000000, Aperture::Video, 0x06);
+    assert(gmmu::PteRelocate(plain, 0x21000) == gmmu::Pte(0x90021000, Aperture::Video, 0x06));
+    assert(gmmu::PteRelocate(sys, 0x1000) == gmmu::Pte(0x3fff12346000ull, Aperture::SysCoh, 0x06, true));
+    // Kind table (nouveau tu102_mmu_kind).
+    const uint8_t demoted[] = {0x06, 0x06, 0x02, 0x01, 0x03, 0x04, 0x05};
+    for (uint8_t k = 0; k < 16; ++k) {
+        assert(gmmu::Tu102Compressible(k) == (k >= 8 && k <= 14));
+        if (k >= 8 && k <= 14) assert(gmmu::Tu102UncompressedKind(k) == demoted[k - 8]);
+        else if (k <= 6) assert(gmmu::Tu102UncompressedKind(k) == k);
+    }
+    assert(gmmu::Tu102UncompressedKind(0x0f) == 0x07 && gmmu::Tu102UncompressedKind(0x40) == 0x07);
+}
+
+static void TestCompressedLeaves() {
+    constexpr uint64_t S = 4096, B = 65536, H = 2 << 20;
+    Mem m;
+    GmmuBuilder<Mem> b{m, kGmmuV2};
+    assert(b.Init());
+    VmPages pages(b);
+    auto walk = [&](uint64_t va) { return GmmuWalk(m, kGmmuV2, b.root, b.root_aper, va); };
+    // 2 MiB + 64 KiB leaves with comptag lines from their physical address.
+    const uint64_t va = 0x40000000, pa = 0x180000000ull;
+    VmPageWrites w;
+    assert(pages.Map(va, pa, H + 2 * B, 21, Aperture::Video, 0x09, w, false, true));
+    assert(w.huge == 1 && w.big == 2 && w.compressed == 3 && !w.demoted);
+    std::mt19937_64 rng(36);
+    for (int i = 0; i < 4000; ++i) {
+        const uint64_t o = rng() % (H + 2 * B);
+        const Translation t = walk(va + o);
+        assert(t.ok && t.pa == pa + o && gmmu::PteKind(t.pte) == 0x09);
+        const uint64_t leaf = (pa + o) & ~((1ull << t.page_shift) - 1);
+        assert(gmmu::PteComptag(t.pte) == gmmu::Tu102Comptagline(leaf));
+    }
+    // A 4 KiB leaf anywhere in the binding demotes all of it; so do sysmem and comptags off.
+    w = {};
+    assert(pages.Map(0x50000000 + S, 0x190000000ull + S, 4 * B, 21, Aperture::Video, 0x0b, w, false, true));
+    assert(w.demoted == 1 && !w.compressed && w.big == 3);
+    for (uint64_t o = 0; o < 4 * B; o += S) {
+        const Translation t = walk(0x50000000 + S + o);
+        assert(t.ok && gmmu::PteKind(t.pte) == 0x01 && !gmmu::PteComptag(t.pte) && t.pa == 0x190000000ull + S + o);
+    }
+    w = {};
+    assert(pages.Map(0x60000000, 0x1a0000000ull, B, 21, Aperture::Video, 0x0e, w, false, false));
+    assert(w.demoted == 1 && gmmu::PteKind(walk(0x60000000).pte) == 0x05 && !gmmu::PteComptag(walk(0x60000000).pte));
+    w = {};
+    assert(pages.Map(0x61000000, 0x1234000, 2 * S, 12, Aperture::SysCoh, 0x09, w, false, true));
+    assert(w.demoted == 1 && gmmu::PteKind(walk(0x61000000).pte) == 0x06 && walk(0x61001000).pa == 0x1235000);
+    // Splits keep the kind and the comptag line of the 64 KiB unit each 4 KiB piece is in.
+    w = {};
+    assert(pages.Unmap(va + H + 3 * S, S, false, w) && w.split_big == 1 && w.split_compressed == 1);
+    for (uint64_t o = 0; o < B; o += S) {
+        const Translation t = walk(va + H + o);
+        if (o == 3 * S) { assert(!t.ok); continue; }
+        assert(t.ok && t.page_shift == 12 && t.pa == pa + H + o && gmmu::PteKind(t.pte) == 0x09 &&
+               gmmu::PteComptag(t.pte) == gmmu::Tu102Comptagline(pa + H));
+    }
+    assert(pages.Unmap(va + 5 * B, S, false, w) && w.split_huge == 1 && w.split_compressed == 2);
+    for (uint64_t o = 0; o < H; o += S) {
+        const Translation t = walk(va + o);
+        if (o == 5 * B) { assert(!t.ok); continue; }
+        assert(t.ok && t.page_shift == 12 && t.pa == pa + o && gmmu::PteComptag(t.pte) == gmmu::Tu102Comptagline(pa + o));
+    }
+    // Unmapping everything and rebinding the range uncompressed leaves no comptag behind.
+    assert(pages.Unmap(va, H + 2 * B, false, w));
+    w = {};
+    assert(pages.Map(va + H, pa + H, 2 * B, 21, Aperture::Video, 0x06, w));
+    assert(!gmmu::PteComptag(walk(va + H).pte) && walk(va + H + B + 7).pa == pa + H + B + 7);
+}
+
+static void TestCompressedShadow() {
+    // The PT shadow keeps comptag PTEs exact, and walks through it translate them correctly.
+    constexpr uint64_t S = 4096, B = 65536, H = 2 << 20;
+    ShadowRig plain(false), fast(true);
+    for (ShadowRig* r : {&plain, &fast}) {
+        VmPageWrites w;
+        assert(r->With([&](auto& b) { return VmPages(b).Map(0x10000000, 0x200000000ull, 2 * H, 21, Aperture::Video, 0x0c, w, false, true); }));
+        assert(r->With([&](auto& b) { return VmPages(b).Map(0x10400000, 0x210000000ull, 8 * B, 16, Aperture::Video, 0x09, w, false, true); }));
+        assert(r->With([&](auto& b) { return VmPages(b).Unmap(0x10400000 + 2 * B + S, S, false, w); }));
+        assert(r->With([&](auto& b) { return VmPages(b).Unmap(0x10000000 + 3 * S, S, false, w); }));
+        assert(w.compressed == 2 + 8 && w.split_compressed == 2);
+    }
+    assert(plain.vram.words == fast.vram.words && fast.VerifyAll() == 0);
+    M2PtMem<CountingVram> ptm{fast.vram, fast.arena, 0, &fast.shadow};
+    for (uint64_t o = 0; o < 2 * H; o += 7 * S + 0x123) {
+        const Translation t = GmmuWalk(ptm, kGmmuV2, fast.root, Aperture::Video, 0x10000000 + o);
+        if (!t.ok) { assert(o >= 3 * S && o < 4 * S); continue; }
+        assert(t.pa == 0x200000000ull + o && gmmu::PteKind(t.pte) == 0x0c &&
+               gmmu::PteComptag(t.pte) == gmmu::Tu102Comptagline((0x200000000ull + o) & ~((1ull << t.page_shift) - 1)));
+    }
+    for (uint64_t o = 0; o < 8 * B; o += S) {
+        const Translation t = GmmuWalk(ptm, kGmmuV2, fast.root, Aperture::Video, 0x10400000 + o);
+        if (o == 2 * B + S) { assert(!t.ok); continue; }
+        assert(t.ok && t.pa == 0x210000000ull + o && gmmu::PteComptag(t.pte) == gmmu::Tu102Comptagline(0x210000000ull + o));
+    }
+}
+
+static void TestCompressionAdmission() {
+    CompressionInputs in;
+    assert(!std::strcmp(CompressionRefusal(in), "not requested"));
+    in.requested = true; in.chipset = 0x164; in.page_experiment = true; in.max_page_shift = 16; in.rm_ok = true;
+    in.rm.bOneToOneComptagLineAllocation = 1; in.rm.comprPageSize = 0x10000; in.rm.comprPageShift = 16;
+    assert(!CompressionRefusal(in));
+    in.max_page_shift = 21; assert(!CompressionRefusal(in));
+    auto refused = [&](auto edit) { CompressionInputs x = in; edit(x); return CompressionRefusal(x) != nullptr; };
+    assert(refused([](CompressionInputs& x) { x.chipset = 0x174; }));              // GA10x
+    assert(refused([](CompressionInputs& x) { x.max_page_shift = 12; }));          // nv-drm-pages 4k
+    assert(refused([](CompressionInputs& x) { x.page_experiment = false; }));
+    assert(refused([](CompressionInputs& x) { x.rm_ok = false; }));
+    assert(refused([](CompressionInputs& x) { x.rm.bOneToOneComptagLineAllocation = 0; }));
+    assert(refused([](CompressionInputs& x) { x.rm.bUseRawModeComptaglineAllocation = 1; }));
+    assert(refused([](CompressionInputs& x) { x.rm.bDisableCompbitBacking = 1; }));
+    assert(refused([](CompressionInputs& x) { x.rm.comprPageShift = 17; x.rm.comprPageSize = 0x20000; }));
+    // r570.144 wire layout of NV2080_CTRL_INTERNAL_MEMSYS_GET_STATIC_CONFIG_PARAMS.
+    uint8_t raw[40] = {};
+    raw[0] = 1; raw[3] = 0; const uint64_t l2 = 4ull << 20; std::memcpy(raw + 8, &l2, 8);
+    const uint32_t size = 0x10000, shift = 16, ltc = 8; std::memcpy(raw + 20, &size, 4); std::memcpy(raw + 24, &shift, 4);
+    std::memcpy(raw + 32, &ltc, 4);
+    rm570::MemsysStaticConfig c; std::memcpy(&c, raw, sizeof(c));
+    assert(c.bOneToOneComptagLineAllocation && c.l2CacheSize == l2 && c.comprPageSize == size && c.comprPageShift == 16 && c.ltcCount == 8);
+}
+
 int main() {
+    TestCompressedFields();
+    TestCompressedLeaves();
+    TestCompressedShadow();
+    TestCompressionAdmission();
     TestPtShadow();
     TestNvkWholeBoBind();
     TestApertureEviction();

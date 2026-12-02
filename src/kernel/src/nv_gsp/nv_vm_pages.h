@@ -7,6 +7,11 @@ namespace brook::nvgsp {
 struct VmPageWrites {
     uint64_t small = 0, big = 0, huge = 0;
     uint64_t split_big = 0, split_huge = 0;
+    // Compression (TU102 comptag lines): large leaves written with a compressible kind and
+    // a comptag line; mappings whose compressible kind was demoted here (a 4 KiB leaf or no
+    // comptags); and splits of a compressed large leaf (its 4 KiB pieces keep the kind and
+    // their comptag lines so the data written compressed stays readable).
+    uint64_t compressed = 0, demoted = 0, split_compressed = 0;
 };
 
 // TU102 runtime bindings. The legacy GMMU builder remains available for BAR,
@@ -22,26 +27,41 @@ public:
                f.lv[3].entry_bytes == 16 && f.big_shift == 16 && f.lv[4].shift == 12;
     }
 
+    // `comptags`: a compressible kind (0x08-0x0e) on VRAM gets RM's 1:1 comptag line in every
+    // leaf, provided every leaf of the binding is 64 KiB or 2 MiB (TU102 compresses only those
+    // page sizes, nouveau vmmtu102 NVKM_VMM_PAGE_COMP). Otherwise the whole binding is demoted
+    // to the uncompressed kind, so one binding never mixes compressed and plain leaves.
     bool Map(uint64_t va, uint64_t pa, uint64_t bytes, uint8_t limit,
-             Aperture aperture, uint8_t kind, VmPageWrites& writes, bool cache_sysmem = false) {
+             Aperture aperture, uint8_t kind, VmPageWrites& writes, bool cache_sysmem = false,
+             bool comptags = false) {
         const uint64_t physical_limit = aperture == Aperture::Video ? (1ull << 37) : (1ull << 47);
         if (!Range(va, bytes) || ((pa | bytes) & (Small - 1)) ||
             pa >= physical_limit || bytes > physical_limit - pa) return Fail("binding bounds");
+        bool compress = gmmu::Tu102Compressible(kind);
+        if (compress && (!comptags || aperture != Aperture::Video)) compress = false;
         // Preallocate the paths before changing any translation. A failed
         // reservation may leave reachable zeroed tables, never mapped pages.
+        // The reservation pass also sees every leaf size before anything is published.
         for (unsigned pass = 0; pass != 2; ++pass) {
             const bool publish = pass != 0;
+            if (publish && gmmu::Tu102Compressible(kind) && !compress) {
+                kind = gmmu::Tu102UncompressedKind(kind);
+                ++writes.demoted;
+            }
             for (uint64_t offset = 0; offset < bytes;) {
                 const uint64_t addr = va + offset, phys = pa + offset;
                 Entry pd;
                 if (!Directory(addr, true, pd)) return false;
                 const uint8_t shift = Choose(pd, addr, phys, bytes - offset, limit);
-                if (!shift || !MapLeaf(pd, addr, phys, shift, aperture, kind, publish, cache_sysmem))
+                const uint32_t comptag = publish && compress ? gmmu::Tu102Comptagline(phys) : 0;
+                if (!shift || !MapLeaf(pd, addr, phys, shift, aperture, kind, publish, cache_sysmem, comptag))
                     return Fail("binding overlaps a live page or table allocation failed");
+                if (!publish && shift == 12) compress = false;
                 if (publish) {
                     if (shift == 21) ++writes.huge;
                     else if (shift == 16) ++writes.big;
                     else ++writes.small;
+                    if (comptag) ++writes.compressed;
                 }
                 offset += 1ull << shift;
             }
@@ -130,8 +150,9 @@ private:
         return 16;
     }
     bool MapLeaf(Entry pd, uint64_t va, uint64_t pa, uint8_t shift,
-                 Aperture aperture, uint8_t kind, bool publish, bool cache_sysmem) {
-        const uint64_t pte = gmmu::Pte(pa, aperture, kind, aperture == Aperture::SysCoh && !cache_sysmem);
+                 Aperture aperture, uint8_t kind, bool publish, bool cache_sysmem, uint32_t comptag = 0) {
+        const uint64_t pte = gmmu::Pte(pa, aperture, kind, aperture == Aperture::SysCoh && !cache_sysmem,
+                                       false, false, comptag);
         if (shift == 21) {
             if (publish) Write(pd, 0, pte);
             return true;
@@ -143,9 +164,9 @@ private:
         if (publish) Write(table, slot, pte);
         return true;
     }
-    static uint64_t Relocate(uint64_t pte, uint64_t offset) {
-        return (pte & ~gmmu::AddrField(~uint64_t{0})) | gmmu::AddrField(gmmu::FieldAddr(pte) + offset);
-    }
+    // Keeps the kind and advances a comptag line: the surviving 4 KiB pieces of a compressed
+    // leaf still read the data that was written compressed.
+    static uint64_t Relocate(uint64_t pte, uint64_t offset) { return gmmu::PteRelocate(pte, offset); }
     bool UnmapDirectory(Entry pd, uint64_t start, uint64_t end, bool sparse, bool publish,
                         Split* splits, uint32_t& split_count, VmPageWrites& writes) {
         const uint64_t base = start & ~(Huge - 1);
@@ -176,6 +197,7 @@ private:
             Write(pd, 0, 0);
             Write(pd, 8, gmmu::Pde(table.ptr, table.ap));
             ++writes.split_huge;
+            if (gmmu::PteComptag(lo)) ++writes.split_compressed;
             return true;
         }
 
@@ -193,6 +215,7 @@ private:
                     for (uint64_t x = at; x < at + Big; x += Small)
                         Write(spt, Index(x, Huge, Small), x >= va && x < z ? hole : Relocate(lpte, x - at));
                     ++writes.split_big;
+                    if (gmmu::PteComptag(lpte)) ++writes.split_compressed;
                 } else if (spt.ptr) {
                     for (uint64_t x = va; x < z; x += Small)
                         Write(spt, Index(x, Huge, Small), hole);

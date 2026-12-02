@@ -17,6 +17,9 @@
 //        VOL 3 (nouveau sets it for coherent sysmem), address >> 4 (addr 12+ at bit 8).
 //   PTE: VALID 0, aperture 2:1 (0 video, 1 peer, 2 sys coherent, 3 sys non-coh),
 //        VOL 3, PRIV 5, RO 6, ATOMIC_DISABLE 7, address >> 4, kind 63:56.
+//        The address field depends on the aperture (TU102 dev_mmu.h): a video or peer
+//        PTE carries ADDRESS_VID 32:8 plus the peer id 35:33, and COMPTAGLINE 55:36
+//        above it; a system-memory PTE (and every PDE) carries ADDRESS_SYS 53:8.
 #include <stdint.h>
 #include <stddef.h>
 
@@ -41,8 +44,34 @@ inline constexpr GmmuFormat kGmmuV2 = {
 
 namespace gmmu {
 constexpr uint64_t kPteValid = 1ull << 0, kVol = 1ull << 3, kPriv = 1ull << 5, kRo = 1ull << 6;
-inline uint64_t AddrField(uint64_t pa) { return (pa >> 4) & 0x00ffffffffffff00ull; }
-inline uint64_t FieldAddr(uint64_t e) { return (e & 0x00ffffffffffff00ull) << 4; }
+constexpr uint64_t kSysAddrMask = 0x003fffffffffff00ull;   // ADDRESS_SYS 53:8 (PTE and PDE)
+constexpr uint64_t kVidAddrMask = 0x0000000fffffff00ull;   // ADDRESS_VID 32:8 + VID_PEER 35:33
+constexpr uint32_t kComptagShift = 36;
+constexpr uint64_t kComptagMask = 0x00fffff000000000ull;   // NV_MMU_VER2_PTE_COMPTAGLINE 55:36
+// Aperture values 2 and 3 are system memory in both the PDE and the PTE encoding.
+inline bool SysAperture(uint64_t e) { return (e >> 2) & 1; }
+inline uint64_t AddrMask(uint64_t e) { return SysAperture(e) ? kSysAddrMask : kVidAddrMask; }
+// Encode for a PDE or a system-memory PTE; video PTEs go through Pte()/VidAddrField.
+inline uint64_t AddrField(uint64_t pa) { return (pa >> 4) & kSysAddrMask; }
+inline uint64_t VidAddrField(uint64_t pa) { return (pa >> 4) & kVidAddrMask; }
+// The address of a PDE or PTE. A video PTE's comptag line (55:36) is not part of it.
+inline uint64_t FieldAddr(uint64_t e) { return (e & AddrMask(e)) << 4; }
+inline uint64_t ComptagField(uint32_t line) { return (uint64_t(line) << kComptagShift) & kComptagMask; }
+inline uint32_t PteComptag(uint64_t e) { return SysAperture(e) ? 0 : uint32_t((e & kComptagMask) >> kComptagShift); }
+inline uint8_t PteKind(uint64_t e) { return uint8_t(e >> 56); }
+
+// TU102 PTE kinds (dev_mmu.h NV_MMU_PTE_KIND_*): 0x00-0x06 uncompressed, 0x07 invalid,
+// 0x08-0x0e compressible, 0x0f SMSKED_MESSAGE (never mapped by clients). The demotion
+// table is nouveau tu102_mmu_kind (memmgrGetUncompressedKind_TU102).
+inline bool Tu102Compressible(uint8_t kind) { return kind >= 0x08 && kind <= 0x0e; }
+inline uint8_t Tu102UncompressedKind(uint8_t kind) {
+    static constexpr uint8_t k[16] = {0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07,
+                                      0x06, 0x06, 0x02, 0x01, 0x03, 0x04, 0x05, 0x07};
+    return kind < 16 ? k[kind] : 0x07;
+}
+// RM's 1:1 comptag line for a VRAM page on Turing (memmgrDetermineComptag_TU102: 1 + PA[35:16];
+// nouveau gp100_vmm_pte_comptagline_base). One line covers 64 KiB; a 2 MiB leaf names its first.
+inline uint32_t Tu102Comptagline(uint64_t pa) { return uint32_t(1 + ((pa >> 16) & 0xfffff)); }
 // PDE pointing at a table in `a` (never Peer).
 inline uint64_t Pde(uint64_t table, Aperture a) {
     const uint64_t ap = a == Aperture::Video ? 1 : a == Aperture::SysCoh ? 2 : 3;
@@ -60,9 +89,20 @@ inline Aperture PdeAperture(uint64_t e) {
     const uint32_t ap = (e >> 1) & 3;
     return ap == 1 ? Aperture::Video : ap == 2 ? Aperture::SysCoh : Aperture::SysNcoh;
 }
-inline uint64_t Pte(uint64_t pa, Aperture a, uint8_t kind = 0, bool vol = false, bool priv = false, bool ro = false) {
+inline uint64_t Pte(uint64_t pa, Aperture a, uint8_t kind = 0, bool vol = false, bool priv = false, bool ro = false,
+                    uint32_t comptag = 0) {
+    const bool sys = a == Aperture::SysCoh || a == Aperture::SysNcoh;
     return kPteValid | (uint64_t(uint8_t(a)) << 1) | (vol ? kVol : 0) | (priv ? kPriv : 0) | (ro ? kRo : 0) |
-           AddrField(pa) | (uint64_t(kind) << 56);
+           (sys ? AddrField(pa) : VidAddrField(pa) | ComptagField(comptag)) | (uint64_t(kind) << 56);
+}
+// The same leaf moved `offset` bytes into the page it came from (a large-leaf split). Keeps
+// every attribute; a comptag line advances with the 64 KiB unit the new address falls in.
+inline uint64_t PteRelocate(uint64_t e, uint64_t offset) {
+    const uint64_t mask = AddrMask(e);
+    uint64_t out = (e & ~mask) | (((FieldAddr(e) + offset) >> 4) & mask);
+    if (const uint32_t line = PteComptag(e))
+        out = (out & ~kComptagMask) | ComptagField(line + uint32_t(offset >> 16));
+    return out;
 }
 inline bool PteValid(uint64_t e) { return e & kPteValid; }
 inline Aperture PteAperture(uint64_t e) { return Aperture((e >> 1) & 3); }
