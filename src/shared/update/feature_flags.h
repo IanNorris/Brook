@@ -111,6 +111,8 @@ inline constexpr Flag kFlags[] = {
     // Runtime: `sched wake-idle on|off`.
     {"sched-wake-idle", "Wake threads on an idle core (SMT-aware) and pull queued work to idle CPUs at once",
      Phase::Boot, Platform::Any, Kind::Switch, "on", nullptr, nullptr, 0},
+    {"scheduler-policy", "Boot scheduler policy (requires the EEVDF module for eevdf)",
+     Phase::Boot, Platform::Nvidia, Kind::Choice, "eevdf", nullptr, "rr|eevdf", 0},
 };
 
 constexpr BrookUpdateSize kFlagCount = sizeof(kFlags) / sizeof(kFlags[0]);

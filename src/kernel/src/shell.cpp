@@ -1737,6 +1737,22 @@ static int ExecCommand(int argc, const char* const* argv, bool guardedDesktopBoo
             KPrintf("Scheduler policy: %s\n", SchedulerPolicyName());
             return 0;
         }
+        // The image opts into EEVDF by invoking this after module loading.
+        if (StrEq(argv[1], "boot"))
+        {
+            constexpr auto flag = "scheduler-policy";
+            const auto override = BootFeatureOverride(flag, features::Platform::Nvidia);
+            const char* requested = features::Matches(override, "rr") ? "rr" : "eevdf";
+            const bool applied = SchedulerSwitchPolicy(requested);
+            if (applied && override.data)
+                BootFeatureApplied(flag);
+            if (!applied)
+                KPrintf("Scheduler policy '%s' unavailable, keeping '%s'\n",
+                        requested, SchedulerPolicyName());
+            KPrintf("SCHED: boot policy requested=%s active=%s\n",
+                         requested, SchedulerPolicyName());
+            return applied ? 0 : -1;
+        }
         // int30p A/B: sched yield-fast|wake-idle on|off (boot features of the same name).
         if (argc >= 3 && (StrEq(argv[1], "yield-fast") || StrEq(argv[1], "wake-idle")))
         {

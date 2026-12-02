@@ -166,7 +166,7 @@ def make_initrds(work, build, payload, policy, profile, commit, name, autofit):
     tree = work / 'initrd'
     modules = tree / 'kernel/drivers'
     modules.mkdir(parents=True)
-    for module in ('e1000.mod', 'vmware_svga.mod', 'intel_hda.mod'):
+    for module in ('e1000.mod', 'vmware_svga.mod', 'intel_hda.mod', 'sched_eevdf.mod'):
         shutil.copy2(build / 'drivers' / module, modules / module)
     env = dict(os.environ, BROOK_BUILD_DIR=str(tree), BROOK_INITRD_KIB='16384')
     for key in ('BROOK_PROVIDER_PAYLOAD', 'BROOK_INITRD_MARKERS', 'BROOK_HARDWARE_PAYLOAD_ID'):
