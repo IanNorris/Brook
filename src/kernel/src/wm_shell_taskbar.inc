@@ -782,8 +782,10 @@ static void WmCaptureBuildCatalog(DesktopBuildCatalog& out)
     out.canAccept = !g_catalogBusy && snap.running && snap.running == snap.active && snap.trial;
     out.canApprove = !g_catalogBusy && snap.runningVerified && !snap.approvedDate;
     const auto approvedDate = snap.approvedDate;
-    out.state = g_catalogSaving ? Catalog::State::Saving : g_catalogBusy ? Catalog::State::Loading :
-                !snap.running ? Catalog::State::Unavailable : snap.running != snap.active ? Catalog::State::Previous :
+    const auto pending = BootStickBootedTrial() ? Catalog::State::Trial :
+                         g_catalogBusy ? Catalog::State::Loading : Catalog::State::Unavailable;
+    out.state = g_catalogSaving ? Catalog::State::Saving : g_catalogBusy || !snap.running ? pending :
+                snap.running != snap.active ? Catalog::State::Previous :
                 snap.trial ? Catalog::State::Trial : Catalog::State::Confirmed;
     const char* message = g_catalogMessage;
     if (!message && out.page == Catalog::Page::List && !out.count)

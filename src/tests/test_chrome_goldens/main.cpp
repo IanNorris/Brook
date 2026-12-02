@@ -1244,6 +1244,21 @@ void WebAppTitles(const std::string& prefix, uint32_t theme, const DesktopMetric
 } // namespace
 
 int main(int argc, char** argv) {
+    {
+        brook::DesktopBuildInfo info{};
+        char title[brook::BuildIdCapacity]{};
+        std::strcpy(info.id, "brook-rtx-smoke-9af62512-int30q");
+        brook::DesktopBuildPopupTitle(info, title);
+        if (std::strcmp(title, "Build: int30q (9af62512)") != 0) return 1;
+        info.catalog.state = brook::DesktopBuildCatalog::State::Trial;
+        brook::DesktopBuildPopupTitle(info, title);
+        if (std::strcmp(title, "Build: int30q · trial") != 0) return 1;
+        info.initrd.dirty = true;
+        std::strcpy(info.id, "brook-rtx-smoke-cd47e9de-dirty-int30r");
+        info.catalog.state = brook::DesktopBuildCatalog::State::Previous;
+        brook::DesktopBuildPopupTitle(info, title);
+        if (std::strcmp(title, "Build: int30r (cd47e9de)") != 0) return 1;
+    }
     for (int i = 1; i < argc; ++i)
         if (!std::strcmp(argv[i], "--update")) update = true;
     MakeIcon();

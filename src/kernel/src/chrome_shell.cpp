@@ -2346,8 +2346,10 @@ void ChromeBuildBuildPopup(const ChromeBuildPopupLayout& l, const DesktopBuildIn
     const int pad = Px(s, FlyoutPad), x = l.panel.x + pad;
     const auto& p = s.P();
     PanelFrame(dl, s, l.panel);
+    char title[BuildIdCapacity]{};
+    DesktopBuildPopupTitle(info, title);
     PanelHeader(dl, s, x, l.panel.y + pad, l.pin.x - x - Px(s, 8), ChromeGlyph::Doc,
-                info.catalog.page == DesktopBuildCatalog::Page::List ? "Boot generations" : "Build", nullptr, 0);
+                info.catalog.page == DesktopBuildCatalog::Page::List ? "Boot generations" : title, nullptr, 0);
     PopupPin(dl, s, l.pin, pinned, mx, my);
     if (!l.pageRows) return;
     first = DesktopDiskPageFirst(first, l.totalRows, l.pageRows);
