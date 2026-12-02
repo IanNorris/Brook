@@ -29,7 +29,7 @@ def verify(bus_daemon, service, system_config):
         root = Path(tmp)
         config = root / "bus.conf"
         address = f"unix:path={root}/bus"
-        config.write_text(Path(system_config).read_text().replace('user="root"', f'user="{os.getuid()}"'))
+        config.write_text(Path(system_config).read_text().replace('user="0"', f'user="{os.getuid()}"'))
         bus = subprocess.Popen([bus_daemon, f"--config-file={config}", f"--address={address}",
                                 "--nofork", "--print-address=1"], stdout=subprocess.PIPE, text=True)
         try:
