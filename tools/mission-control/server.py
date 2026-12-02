@@ -839,6 +839,7 @@ class App:
             if (only is not None and mid != only) or (not every and m.get("thread") != thread) or m.get("from") == by or by in (m.get("readBy") or []):
                 continue
             m["readBy"] = list(m.get("readBy") or []) + [by]
+            m["readAt"] = dict(m.get("readAt") or {}, **{by: now_iso_ms()})  # lets the chat rank threads by when Ian last read in them
             changes.append(("put", "messages", mid, m))
         if changes:
             await self.commit(changes)

@@ -164,6 +164,11 @@ the favicon dot orange. Sound needs one click on "Enable sound" in the header (a
   "Show archived" toggles, and an agent that reports again (`mc agent`/`mc step`)
   un-archives itself. CLI: `mc task <id> --status done`, `mc task <id> --archive`,
   `mc agent <id> --archive`.
+
+  Chat thread chips: Coordinator, Drop and the 3 threads Ian was most recently active in
+  (sent, or read via `readAt.ian`) stay as one-line chips; the rest sit in a "More (N)" dropdown.
+  A thread is archived (hidden, listed read-only under "Archived") when its agent is archived and
+  every task it owns is done or archived; a newer message brings it back.
 - `POST /api/ack {collection: agents|tasks|summons, id, detail?}` needs a
   paired device (cookie plus `X-MC-CSRF`; the agent token is refused). It records `acks/<collection>:<id>` = `{id, collection, at, detail}`
   and pushes it over the WebSocket. A row counts as acknowledged while its
@@ -204,7 +209,7 @@ messages, tokens); crop them or skip them.
 
 Ian talks to the coordinator, any agent or Codex from the page; they answer
 with `mc`. Messages live in the `messages` collection
-(`{id, thread, from, to, text, at, readBy?}`; ids `m000000123`, stamped by the
+(`{id, thread, from, to, text, at, readBy?, readAt?}`; ids `m000000123`, stamped by the
 server). A conversation is the thread
 between Ian and one party: `coordinator`, an agent id, `codex` or `all`. Ian's
 messages and the party's replies share that thread; `from` and `to` say who

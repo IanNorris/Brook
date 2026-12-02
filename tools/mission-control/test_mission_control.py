@@ -1815,6 +1815,112 @@ class CloseBrowserTest(MissionControlTest):
 
 
 @unittest.skipUnless(PLAYWRIGHT, "no headless Chromium with playwright")
+class ThreadChipsBrowserTest(MissionControlTest):
+    """Chat thread chips: Coordinator, Drop and the most recent threads; the rest in a More dropdown, one line always."""
+
+    def chips(self, page):
+        return page.eval_on_selector_all("#threads > button:not(.more)", "els => els.map(e => e.dataset.thread)")
+
+    def test_recent_chips_dropdown_and_single_line(self):
+        sync_playwright, chrome = PLAYWRIGHT
+        for i in range(1, 7):
+            self.req("PUT", f"/api/agents/agent-{i}", {"name": f"Agent number {i} with a long name", "status": "running"})
+        for i in range(1, 7):  # one unread message from each agent, in its own thread
+            self.hreq("POST", "/api/messages", {"thread": f"agent-{i}", "from": f"agent-{i}", "to": "ian", "text": f"msg {i}"}, bearer=self.token)
+        tok = self.pair("Ian desk")
+        self.hreq("POST", "/api/messages", {"thread": "agent-2", "text": "ian says"}, device=tok)  # Ian sent in agent-2
+        self.hreq("POST", "/api/messages/read", {"thread": "agent-1"}, device=tok)  # then read agent-1 (the most recent activity)
+        self.assertIn("ian", self.hreq("GET", "/api/messages?thread=agent-1")["messages"][0]["readAt"])
+        with sync_playwright() as p:
+            browser = p.chromium.launch(executable_path=chrome, args=["--no-sandbox"])
+            try:
+                for size in ({"width": 1400, "height": 900}, {"width": 390, "height": 760}):
+                    ctx = browser.new_context(viewport=size)
+                    ctx.add_cookies([{"name": "mc_device", "value": tok, "url": f"http://127.0.0.1:{self.port}"}])
+                    page = ctx.new_page()
+                    errs = []
+                    page.on("pageerror", lambda e: errs.append(str(e)))
+                    page.goto(f"http://127.0.0.1:{self.port}/")
+                    page.click("#chat-open")
+                    page.wait_for_selector("#threads-more")
+                    chips = self.chips(page)
+                    self.assertEqual(chips[:2], ["coordinator", "__drop"])
+                    self.assertEqual(chips[2:4], ["agent-1", "agent-2"])  # Ian's most recent activity first
+                    self.assertEqual(len(chips), 5)  # Coordinator, Drop and 3 threads
+                    hidden = page.eval_on_selector_all("#threads-menu button", "els => els.map(e => e.dataset.thread)")
+                    self.assertEqual(len(hidden), len(set(hidden)))
+                    self.assertFalse(set(hidden) & set(chips))
+                    self.assertIn(f"More ({len(hidden)})", page.inner_text("#threads-more"))
+                    self.assertFalse(page.is_visible("#threads-menu"))
+                    # one line, nothing clipped sideways, conversation area keeps room
+                    tops = page.eval_on_selector_all("#threads > button", "els => els.map(e => Math.round(e.getBoundingClientRect().top))")
+                    self.assertEqual(len(set(tops)), 1, tops)
+                    self.assertLessEqual(page.evaluate("(() => { const t = document.getElementById('threads'); return t.scrollWidth - t.clientWidth; })()"), 1)
+                    self.assertLess(page.evaluate("document.getElementById('threads').getBoundingClientRect().height"), 60)
+                    self.assertGreater(page.evaluate("document.getElementById('msgs').getBoundingClientRect().height"), 150)
+                    # unread total of hidden threads on the button
+                    want = sum(1 for t in hidden if t.startswith('agent-'))  # one unread message per hidden agent thread
+                    self.assertEqual(page.inner_text("#threads-more .badge"), str(want))
+                    # picking from the dropdown shows the thread and promotes it
+                    page.click("#threads-more")
+                    self.assertTrue(page.is_visible("#threads-menu"))
+                    pick = hidden[0]
+                    page.click(f"#threads-menu button[data-thread='{pick}']")
+                    page.wait_for_selector(f"#threads > button[data-thread='{pick}'][aria-pressed='true']")
+                    after = self.chips(page)
+                    self.assertEqual(after[2], pick)
+                    self.assertEqual(len(after), 5)
+                    self.assertFalse(page.is_visible("#threads-menu"))
+                    self.assertEqual(len(set(page.eval_on_selector_all("#threads > button", "els => els.map(e => Math.round(e.getBoundingClientRect().top))"))), 1)
+                    self.assertEqual(errs, [])
+                    ctx.close()
+            finally:
+                browser.close()
+
+    def test_archived_threads_leave_chips_and_return_on_new_message(self):
+        sync_playwright, chrome = PLAYWRIGHT
+        for i in range(1, 7):
+            self.req("PUT", f"/api/agents/agent-{i}", {"name": f"Agent {i}", "status": "running"})
+            self.hreq("POST", "/api/messages", {"thread": f"agent-{i}", "from": f"agent-{i}", "to": "ian", "text": f"msg {i}"}, bearer=self.token)
+        self.req("PUT", "/api/tasks/t-arch", {"title": "Old", "status": "running", "owner": "agent-6"})
+        self.req("PUT", "/api/tasks/t-live", {"title": "Live", "status": "running", "owner": "agent-5"})
+        tok = self.pair("Ian desk")
+        time.sleep(1.1)  # the archive stamp is second-resolution; messages after it un-archive
+        close = lambda coll, rid, act: self.hreq("POST", "/api/close", {"collection": coll, "id": rid, "action": act}, device=tok)
+        close("agents", "agent-6", "archive")  # task still open: thread stays
+        close("agents", "agent-5", "archive")
+        close("tasks", "t-live", "archive")    # agent and task both archived: thread goes
+        with sync_playwright() as p:
+            browser = p.chromium.launch(executable_path=chrome, args=["--no-sandbox"])
+            try:
+                ctx = browser.new_context(viewport={"width": 390, "height": 760})
+                ctx.add_cookies([{"name": "mc_device", "value": tok, "url": f"http://127.0.0.1:{self.port}"}])
+                page = ctx.new_page()
+                page.goto(f"http://127.0.0.1:{self.port}/")
+                page.click("#chat-open")
+                page.wait_for_selector("#threads-more")
+                every = lambda: page.eval_on_selector_all("#threads button[data-thread]", "els => els.map(e => e.dataset.thread)")
+                self.assertIn("agent-6", every())  # open task keeps it
+                self.assertNotIn("agent-5", every())
+                self.assertIn("Archived (1)", page.inner_text("#threads-menu") if page.click("#threads-more") is None else "")
+                page.click("#threads-menu .archhead")
+                page.click("#threads-menu button[data-thread='agent-5']")
+                page.wait_for_selector("#msgs .msg")
+                self.assertIn("msg 5", page.inner_text("#msgs"))
+                self.assertFalse(page.is_visible("#compose"))  # read-only
+                self.assertIn("archived", page.inner_text("#chat-title"))
+                self.assertNotIn("agent-5", [c for c in page.eval_on_selector_all("#threads > button:not(.more)", "els => els.map(e => e.dataset.thread)")])
+                # a new message brings it back
+                self.hreq("POST", "/api/messages", {"thread": "agent-5", "from": "agent-5", "to": "ian", "text": "back"}, bearer=self.token)
+                page.wait_for_selector("#threads > button[data-thread='agent-5']")
+                self.assertTrue(page.is_visible("#compose"))
+                self.assertEqual(len(set(page.eval_on_selector_all("#threads > button", "els => els.map(e => Math.round(e.getBoundingClientRect().top))"))), 1)
+                ctx.close()
+            finally:
+                browser.close()
+
+
+@unittest.skipUnless(PLAYWRIGHT, "no headless Chromium with playwright")
 class DropBrowserTest(MissionControlTest):
     """The real end-to-end flow in headless Chromium: A sends to B, B decrypts, C (not targeted) sees nothing,
     and the server only ever receives ciphertext."""
@@ -1826,7 +1932,7 @@ class DropBrowserTest(MissionControlTest):
         page = ctx.new_page()
         page.goto(f"http://127.0.0.1:{self.port}/")
         page.click("#chat-open")
-        page.click("#threads button:last-child")  # the Drop chip
+        page.click("#threads button[data-thread='__drop']")  # the Drop chip
         page.wait_for_selector("#dropform:not([hidden])", timeout=15000)  # key generated and registered
         return ctx, page
 
@@ -1840,7 +1946,7 @@ class DropBrowserTest(MissionControlTest):
                 sent = []
                 a.on("request", lambda r: sent.append((r.url, r.post_data or "")) if r.method == "POST" else None)
                 for pg in (a, b, c):  # every device must know every other device's key before sending
-                    pg.reload(); pg.click("#chat-open"); pg.click("#threads button:last-child"); pg.wait_for_selector("#dropform:not([hidden])", timeout=15000)
+                    pg.reload(); pg.click("#chat-open"); pg.click("#threads button[data-thread='__drop']"); pg.wait_for_selector("#dropform:not([hidden])", timeout=15000)
                 opts = a.eval_on_selector_all("#drop-to option", "els => els.map(e => [e.value, e.disabled])")
                 self.assertIn(["dev-b", False], opts)
                 a.select_option("#drop-to", "dev-b")
