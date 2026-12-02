@@ -3,7 +3,6 @@
 
 Target: a generic x86-64 UEFI PC booted once from USB (first use: the Z370 /
 RTX 3080 desktop). The payload is derived from scripts/make_uefi_probe.py, not
-from boot_module_requirements import validate_initrd
 from the Dell maintenance stick: the maintenance builder starts from the
 private Dell source initrd, which carries identity-bound AHCI selectors.
 
@@ -31,6 +30,7 @@ What the payload binds or touches (everything else is never probed):
 Writes only the new --output directory and --build-root. Run in nix-shell from
 a clean checkout. Never pass a private seed: --operators takes public keys.
 """
+from boot_module_requirements import validate_initrd
 import argparse
 import time
 import hashlib
