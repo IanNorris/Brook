@@ -57,6 +57,9 @@ Process* ShellCreateDebugJob(int argc, const char* const* argv, const char* cwd,
 //
 // Returns a NULL-terminated array of "KEY=VALUE" strings.
 const char* const* ShellGetDefaultEnvp();
+// Set (for the rest of the boot) once `nv-xwayland-dri3` is on and the selected
+// profile's marker is a trusted store file; read with an atomic load.
+const bool* ShellXwaylandDri3Admission();
 const char* ShellLaunchEnvironmentEntry(const char* entry, uint32_t uid);
 
 // Number of entries (excluding the terminating nullptr) in

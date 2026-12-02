@@ -112,6 +112,13 @@ struct DeviceInfo {
     // already does) and exposes VK_EXT_image_drm_format_modifier, which is what lets a
     // swapchain image be shared as a block-linear dma-buf. Off unless /etc/nv-drm-tiled-bo.
     bool tiled_bos = false;
+    // `nv-xwayland-dri3`: report tiling only once the shell has admitted DRI3 (the
+    // profile marker is trusted). Unadmitted, block-linear images only cost the
+    // linear-copy consumers (BG3 -3..5% on int30e arm d) and buy nothing.
+    const bool* tiled_bos_admitted = nullptr;
+    bool TiledBos() const {
+        return tiled_bos || (tiled_bos_admitted && __atomic_load_n(tiled_bos_admitted, __ATOMIC_ACQUIRE));
+    }
     Bar1PoolPrograms bar1_pool_programs{};
 };
 
@@ -534,7 +541,7 @@ inline int64_t Getparam(File& f, const UserAccess& u, uint64_t arg) {
             g.value = g.param == GP_VRAM_USED ? stats.used_bytes : stats.visible_free_bytes;
             break;
         }
-        case GP_HAS_VMA_TILEMODE: g.value = f.dev && f.dev->tiled_bos ? 1 : 0; break;
+        case GP_HAS_VMA_TILEMODE: g.value = f.dev && f.dev->TiledBos() ? 1 : 0; break;
         default: return kEINVAL;
     }
     return u.write(u.ctx, arg, &g, sizeof(g)) ? 0 : kEFAULT;

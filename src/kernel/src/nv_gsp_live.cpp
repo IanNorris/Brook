@@ -91,6 +91,7 @@
 #include "nv_bar1_fault.h"
 #include "string.h"
 #include "vfs.h"
+#include "shell.h"
 #include "../../shared/update/payload.h"
 
 extern "C" void NvGpuMarkEnginesUsed();
@@ -2062,11 +2063,13 @@ void AutostartRun(bool display, bool dispRm) {
         d.vm_max_page_shift = g_nvdPageShift;
         d.tu102_page_experiment = g_nvdPageExperiment;
         const auto tiling = NvidiaFlag("nv-drm-tiled-bo");
-        d.tiled_bos = tiling.data ? features::Matches(tiling, {"on", 2}) :
-            (MarkerSet("/etc/nv-drm-tiled-bo") ||
-             features::Matches(NvidiaFlag("nv-xwayland-dri3"), {"on", 2}));
+        d.tiled_bos = tiling.data ? features::Matches(tiling, {"on", 2}) : MarkerSet("/etc/nv-drm-tiled-bo");
+        // The DRI3 flag alone no longer turns tiling on: only an admitted DRI3 profile does.
+        d.tiled_bos_admitted = !tiling.data && features::Matches(NvidiaFlag("nv-xwayland-dri3"), {"on", 2}) ?
+            ShellXwaylandDri3Admission() : nullptr;
         if (tiling.data) BootFeatureApplied("nv-drm-tiled-bo");
         if (d.tiled_bos) KPrintf("nv-drm: tiled BOs reported (HAS_VMA_TILEMODE): NVK exposes DRM format modifiers\n");
+        else if (d.tiled_bos_admitted) KPrintf("nv-drm: tiled BOs follow Xwayland DRI3 admission\n");
         g_nvGlassPriority = MarkerSet("/etc/nv-glass-priority");
         // NVK's ordinary VRAM heap excludes the separate BAR-backed type.
         const auto irq = IrqSpinLockAcquire(&g_heapLock);

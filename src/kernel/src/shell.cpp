@@ -260,6 +260,7 @@ static constexpr auto g_nvFullscreenEnvironment =
 static constexpr auto g_nvFullscreenXwaylandEnvironment =
     DesktopBuildGpuEnvironment(g_defaultEnvp, false, false, nullptr, nullptr, true, true);
 #endif
+static bool g_xwaylandDri3Admitted = false;
 static bool NvXwaylandProfileAvailable()
 {
     constexpr char flag[] = "nv-xwayland-dri3";
@@ -268,13 +269,31 @@ static bool NvXwaylandProfileAvailable()
         if (override.data) BootFeatureApplied(flag);
         return false;
     }
-    VnodeStat profile{};
-    if (VfsStatPath("/nix/profile/share/brook/xwayland-dri3", &profile) ||
-        !DesktopTrustedGpuPath(profile.uid, profile.mode, profile.isDir, profile.isSymlink, false))
+    if (__atomic_load_n(&g_xwaylandDri3Admitted, __ATOMIC_ACQUIRE)) return true;
+    // The selected profile's marker resolves into the Nix store. On the RTX the
+    // store belongs to the desktop user (uid 1000), so a uid 0 rule never admitted it.
+    auto lstat = [](const char* path, DesktopPathInfo* out) {
+        VnodeStat st{};
+        if (VfsLstatPath(path, &st)) return false;
+        out->uid = st.uid; out->mode = st.mode; out->isDir = st.isDir; out->isSymlink = st.isSymlink;
+        return true;
+    };
+    auto readlink = [](const char* path, char* buf, uint32_t capacity) {
+        return VfsReadlink(path, buf, capacity);
+    };
+    if (!DesktopTrustedStoreFile("/nix/profile/share/brook/xwayland-dri3", lstat, readlink)) {
+        static bool logged = false;
+        if (!__atomic_exchange_n(&logged, true, __ATOMIC_ACQ_REL))
+            KPrintf("shell: nv-xwayland-dri3 requested but the profile marker is not a trusted store file\n");
         return false;
+    }
+    // Latched for the boot: launch environments and NVK's tiled-BO report stay consistent.
+    if (!__atomic_exchange_n(&g_xwaylandDri3Admitted, true, __ATOMIC_ACQ_REL))
+        KPrintf("shell: Xwayland DRI3 admitted (trusted profile marker)\n");
     BootFeatureApplied(flag);
     return true;
 }
+const bool* ShellXwaylandDri3Admission() { return &g_xwaylandDri3Admitted; }
 
 // The Dell's staged Mesa closure differs from the QEMU image's closure. Only
 // select it after its actual loader components can be opened on this boot.
