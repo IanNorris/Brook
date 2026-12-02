@@ -28,7 +28,7 @@
 #include <cstring>
 #include <string>
 std::string reply,dispatched;
-unsigned powerCalls=0;std::string powerVerb;
+unsigned powerCalls=0;std::string powerVerb,powerId;std::string activeId;
 unsigned backlightCalls=0;uint32_t backlightSeconds=0;bool backlightOn=true;
 bool audioProbePresent=false,hdaPciPresent=false;
 bool pchPresent=false;
@@ -175,7 +175,8 @@ void ShutdownRequestBlockers(const char*,ShutdownBlockerReport* out){
     out->count=2;out->listed=1;out->nextSignalMs=3500;out->entries[0].pid=51;std::strcpy(out->entries[0].name,"pulse\"audio");}
 bool ShutdownCanForceApps(const char*){return powerVerb=="shutdown";}
 bool ShutdownCanForceRestart(const char*){return powerVerb=="force_restart";}
-void ShutdownBridgeCommand(const char*,const char* verb,char state[24],int* error){++powerCalls;powerVerb=verb;std::strcpy(state,"ready");*error=std::strcmp(verb,"commit")?0:-95;}
+bool ShutdownActiveRequest(char id[33],bool* restart){if(activeId.empty()){id[0]=0;return false;}std::memcpy(id,activeId.c_str(),33);if(restart)*restart=true;return true;}
+void ShutdownBridgeCommand(const char* id,const char* verb,char state[24],int* error){++powerCalls;powerVerb=verb;powerId=id;std::strcpy(state,"ready");*error=std::strcmp(verb,"commit")?0:-95;}
 uint32_t SmpGetCpuCount(){return 4;}
 uint32_t PciBootInventoryCount(){return 2;}
 uint32_t PciBootInventorySeen(){return 2;}
@@ -424,6 +425,19 @@ int main(){
     assert(handle("bridge hardware power "+request+" retry "+boot) && powerCalls==4 && powerVerb=="retry");
     assert(handle("bridge hardware power "+request+" force_power_off "+boot) && powerCalls==5 && powerVerb=="force_power_off");
     assert(handle("bridge hardware power "+request+" force_restart "+boot) && powerCalls==6 && powerVerb=="force_restart");
+    {   // int30j: act on a stuck request whose ID was lost
+        const std::string fresh(32,'7');
+        assert(handle("bridge hardware power "+fresh+" active "+boot) && powerCalls==6 && reply.find("\"state\":\"none\"")!=std::string::npos);
+        assert(reply.find("\"active_request_id\":null")!=std::string::npos && reply.find("\"request_id\":\""+fresh+"\"")!=std::string::npos);
+        activeId=std::string(32,'5');
+        assert(handle("bridge hardware power "+fresh+" active "+boot) && powerCalls==7 && powerVerb=="power_status" && powerId==activeId);
+        assert(reply.find("\"active_request_id\":\""+activeId+"\"")!=std::string::npos && reply.find("\"request_id\":\""+fresh+"\"")!=std::string::npos);
+        assert(handle("bridge hardware power "+fresh+" cancel_active "+boot) && powerCalls==8 && powerVerb=="cancel" && powerId==activeId);
+        assert(handle("bridge hardware power "+fresh+" force_active "+boot) && powerCalls==9 && powerVerb=="force_apps" && powerId==activeId);
+        powerVerb="force_restart";   // the stub's ShutdownCanForceRestart: a restart is closing
+        assert(handle("bridge hardware power "+fresh+" force_active "+boot) && powerCalls==10 && powerVerb=="force_restart");   // restart closing: escalates the restart
+        activeId.clear();
+    }
     powerCalls=3;
     for(const auto& bad : {"bridge hardware power short shutdown "+boot,"bridge hardware power "+request+" exec "+boot,"bridge hardware power "+request+" restart "+std::string(32,'b'),"bridge hardware power "+request+" restart "+boot+" more"}){
         assert(handle(bad) && powerCalls==3);

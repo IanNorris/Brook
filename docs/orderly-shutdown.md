@@ -209,6 +209,39 @@ print that stage and blocker list when a restart does not reach `ready`.
 This supersedes the "timeouts never become an implicit kill" rule above for
 windowless processes only; open windows are still never closed by force.
 
+### Bounded closing, takeover and ID-less verbs (2 December)
+
+On the RTX (int30j), an agent restart's prompt timed out and the request entered
+`closing` while Xwayland was hung on a crashed game's GPU fence. Xwayland still
+listed the game's window and never answered the close request. Open windows
+were never escalated, so the request waited forever. Every new request returned
+`busy` (-16), and `force_apps`/`force_restart` needed the original request ID,
+which the helper had discarded. The windowless escalation above did not apply
+because a window was open, and the confirmed force close needed someone at
+the desktop or the lost ID.
+
+- `closing` is now bounded. After 15 s without a force decision the worker
+  escalates as for an explicit `force_apps`: it closes user births and sends
+  SIGKILL to every remaining app group, window owners included. SIGKILL marks
+  the whole group terminated at once, even a thread blocked in the kernel, so
+  such a group stops blocking the census. Its address space still has to drain
+  in `cleanup`. The status shows `force close in N s` while windows are open,
+  and Cancel works until then. `/etc/shutdown-force-close-seconds` (1..600)
+  changes the bound; `0` restores the old policy (an open window is never
+  escalated). This supersedes "open windows are still never closed by force".
+- A forced restart (`restart` with `force: true`, verb `restart_force`) takes
+  over a request that is still reversible (`checking_trial`, `prompting` or
+  `closing`) instead of returning `busy`. The old request reports `cancelled`,
+  and admission stays closed. The new request is a `force_restart`: it keeps
+  the old request's closing start, escalates as soon as the 10 s grace has
+  passed, and restarts automatically after the checked sync. Once services are
+  being stopped (irreversible), it is still `busy`.
+- `hw_power` operations `active`, `cancel_active` and `force_active` act on the
+  current request without its ID. Pass any fresh `request_id`; the reply keeps
+  it and adds `active_request_id` (null and state `none` when nothing is
+  active). `force_active` is `force_restart` while a restart is closing apps
+  (or after an irreversible failure), otherwise `force_apps`.
+
 ### Coordinator acceptance (18 October)
 
 All 44 native suites and the compiled entry audit pass. Native fixtures exercise

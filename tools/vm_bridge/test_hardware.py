@@ -68,6 +68,9 @@ class Endpoint:
                                 if self.power_drop and verb in ('shutdown','restart'):
                                     self.power_drop=False;break
                                 result={'power_api':1,'request_id':request,'operation':verb,'state':self.power_requests.get(request,'missing'),'error':-95 if verb=='commit' else 0}
+                                if verb in ('active','cancel_active','force_active'):
+                                    active=next(iter(self.power_requests),None)
+                                    result['active_request_id']=active;result['state']=self.power_requests.get(active,'none')
                         elif command.startswith('bridge hardware logs '):result={'logs_api':1,'lines':['hello "world"'],'next_cursor':2,'dropped_lines':1,'more':False}
                         elif command.startswith('bridge presence'):
                             verb=command[len('bridge presence'):].strip()
@@ -278,6 +281,14 @@ class HardwareTests(unittest.TestCase):
         result=self.hardware.power(session,request,'force_apps')
         self.assertEqual((result['request_id'],result['operation']),(request,'force_apps'))
         self.assertEqual(self.endpoint.power_effects,1)
+    def test_active_verbs_reach_a_request_whose_id_was_lost(self):
+        session=self.attach();lost='3'*32;probe='4'*32
+        self.hardware.power(session,lost,'restart')
+        for op in ('active','cancel_active','force_active'):
+            result=self.hardware.power(session,probe,op)
+            self.assertEqual((result['request_id'],result['operation'],result['active_request_id']),(probe,op,lost))
+        self.assertEqual(self.endpoint.power_effects,1)
+        with self.assertRaises(ValueError):self.hardware.power(session,probe,'cancel_active',force=True)
     def test_hardware_power_unknown_delivery_is_recovered_without_replay(self):
         session=self.attach();request='2'*32;self.endpoint.power_drop=True
         with self.assertRaises(TimeoutError):self.hardware.power(session,request,'shutdown')

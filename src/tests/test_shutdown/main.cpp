@@ -295,6 +295,62 @@ void TestConfirmedForceApps() {
     assert(operations[current].automatic && !operations[current].forced);
     current=-1;irreversible=false;visible=false;gate=false;
 }
+// int30j (2 Dec): an unattended restart reached Closing while Xwayland was hung on a dead
+// game's GPU fence, still listing the game's window. Nothing escalated an open window,
+// every new request was refused busy and the force verbs needed the lost request ID.
+void TestCloseTimeoutAndTakeover() {
+    closeForceMs=CloseForceDefaultMs;
+    current=-1;irreversible=false;acRecovery={};powerRestart=true;powerOff=true;tick=5000000;
+    cleanup={};births=0;gate=false;jobsBusy=false;dispatching=false;signalCount=0;signals=0;promptDesktop=false;
+    syncError=0;finalError=0;directFinalError=0;canFreeze=true;
+    {char none[33];assert(!ShutdownActiveRequest(none) && !none[0]);}
+    // The close request is never answered: after 15 s the worker force closes on its own.
+    const char* hung="eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+    command(hung,"restart","closing");
+    censusCount=1;App(0,77,"Xwayland");
+    visible=true;window={};window.id=12;window.incarnation=120;window.focusable=true;window.clientPid=77;window.clientIncarnation=1077;
+    ShutdownCompositorPoll();step();
+    Show(hung,"windows","force close in 15 s; force close loses unsaved work; 1 window open");
+    tick+=CloseForceDefaultMs-1;ShutdownCompositorPoll();step();assert(!signalCount);
+    tick+=1;step();
+    assert(signalCount==1 && signalLog[0]==9 && signalPids[0]==77 && gate && operations[current].autoForced);
+    Show(hung,"force_apps","waiting for forced app exit");
+    // SIGKILL marks the group terminated at once (even a thread blocked in the kernel).
+    censusCount=0;visible=false;ShutdownCompositorPoll();
+    for(unsigned i=0;i<10&&operations[current].phase!=Phase::Ready;++i)step();
+    command(hung,"power_status","ready");
+    current=-1;irreversible=false;gate=false;signalCount=0;launched=jobsAllowed=true;
+
+    // Cancel inside the countdown stops it.
+    const char* cancelled="edededededededededededededededed";
+    command(cancelled,"shutdown","closing");censusCount=1;App(0,77,"Xwayland");visible=true;window.incarnation=121;
+    ShutdownCompositorPoll();step();tick+=CloseForceDefaultMs/2;step();
+    command(cancelled,"cancel","closing");step();command(cancelled,"power_status","cancelled");
+    tick+=CloseForceDefaultMs;step();assert(!signalCount && launched && jobsAllowed);
+
+    // A forced restart takes over a stuck request (old policy: it would wait forever).
+    closeForceMs=0;
+    const char* lost="ffffffffffffffffffffffffffffffff";
+    const char* fresh="fafafafafafafafafafafafafafafafa";
+    command(lost,"restart","closing");window.incarnation=122;ShutdownCompositorPoll();step();
+    tick+=60000;ShutdownCompositorPoll();step();assert(!signalCount);
+    command(fresh,"restart","busy",-16);
+    {char active[33];bool restart=false;assert(ShutdownActiveRequest(active,&restart) && !strcmp(active,lost) && restart);}
+    command(fresh,"restart_force","closing");
+    command(lost,"power_status","cancelled");assert(operations[current].superseded==false && !strcmp(operations[current].id,fresh));
+    {char active[33];assert(ShutdownActiveRequest(active) && !strcmp(active,fresh));}
+    assert(!launched && !jobsAllowed);   // admission never reopened in between
+    assert(operations[current].forceRequested && operations[current].forceClosingRestart && operations[current].automatic);
+    ShutdownCompositorPoll();step();   // the stuck request already spent the grace: kill now
+    assert(signalCount==1 && signalLog[0]==9 && signalPids[0]==77);
+    censusCount=0;visible=false;ShutdownCompositorPoll();
+    for(unsigned i=0;i<12&&operations[current].phase!=Phase::Committing;++i)step();
+    assert(operations[current].phase==Phase::Committing);   // automatic restart after checked sync
+    for(int i=0;i<64;++i)if(!strcmp(operations[i].id,lost))assert(operations[i].phase==Phase::Cancelled && operations[i].superseded);
+    // Once irreversible, a forced restart can no longer take over.
+    command("fbfbfbfbfbfbfbfbfbfbfbfbfbfbfbfb","restart_force","busy",-16);
+    current=-1;irreversible=false;gate=false;closeForceMs=0;launched=jobsAllowed=true;
+}
 }
 static void TestRestartPromptPolicy() {
     using namespace brook;
@@ -421,6 +477,7 @@ int main(){
     TestAcShutdownRecord();
     TestRestartPromptPolicy();
     using namespace brook;workerStarted=false;
+    closeForceMs=0;   // the original no-escalation policy; TestCloseTimeoutAndTakeover covers the bound
     command(id,"shutdown","unsupported",-95);assert(launched&&jobsAllowed);
     workerStarted=true;powerOff=true;powerRestart=true;
     command(id,"shutdown","closing");assert(!launched&&!jobsAllowed);
@@ -542,6 +599,7 @@ step();assert(!signals&&!syncs&&!gate);
     TestFailureRecovery();
     TestRestartPromptCoordinator();
     TestPowerMenuTrial();
+    TestCloseTimeoutAndTakeover();
     // Never execute the host's actual power I/O from this native fixture.
     std::puts("SHUTDOWN_COORDINATOR PASS");
 }

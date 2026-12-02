@@ -2692,7 +2692,13 @@ bool DebugHardwareHandleCommand(const char* command,uint32_t length){
         // A forced transition requires the corresponding platform capability.
         const bool pendingBoot=!strcmp(verb,"pending_boot");
         const bool pendingSoftware=!strcmp(verb,"pending_software");
-        if(!pendingBoot && !pendingSoftware && strcmp(verb,"restart_force") &&
+        // Act on the current request without its ID (a stuck request whose ID was lost):
+        // active = its status, cancel_active = cancel, force_active = force_restart while a
+        // restart is closing apps (or after an irreversible failure), else force_apps.
+        // The reply keeps the caller's request_id and adds active_request_id.
+        const bool activeOnly=!strcmp(verb,"active"),cancelActive=!strcmp(verb,"cancel_active"),
+                   forceActive=!strcmp(verb,"force_active");
+        if(!pendingBoot && !pendingSoftware && !activeOnly && !cancelActive && !forceActive && strcmp(verb,"restart_force") &&
            strcmp(verb,"restart_boot") && strcmp(verb,"restart_software") &&
            strcmp(verb,"shutdown") && strcmp(verb,"restart") && strcmp(verb,"power_status") && strcmp(verb,"cancel") && strcmp(verb,"commit") && strcmp(verb,"force_apps") &&
            strcmp(verb,"retry") && strcmp(verb,"force_power_off") && strcmp(verb,"force_restart")){
@@ -2701,29 +2707,37 @@ bool DebugHardwareHandleCommand(const char* command,uint32_t length){
 #if defined(BROOK_BRIDGE_V3) && !defined(BROOK_HOST_TEST)
         if (DebugChannelReplyAuthenticated() && AgentStatusPaused() &&
             (!strcmp(verb,"restart") || !strcmp(verb,"restart_boot") || !strcmp(verb,"restart_software") ||
-             !strcmp(verb,"restart_force") || !strcmp(verb,"force_restart") || !strcmp(verb,"commit"))) {
+             !strcmp(verb,"restart_force") || !strcmp(verb,"force_restart") || !strcmp(verb,"commit") || forceActive)) {
             DebugChannelSend("{\"power_error\":\"Agent is paused by the local seat\"}\n");
             return true;
         }
 #endif
         char state[24]{};int error=0;
-        if (pendingBoot || pendingSoftware) {
+        char target[33]{};memcpy(target,id,33);bool haveActive=true;
+        if (activeOnly || cancelActive || forceActive) {
+            bool restart=false;haveActive=ShutdownActiveRequest(target,&restart);
+            if(!haveActive){memcpy(state,"none",5);error=-2;memcpy(target,id,33);}
+            else if(activeOnly)ShutdownBridgeCommand(target,"power_status",state,&error);
+            else if(cancelActive)ShutdownBridgeCommand(target,"cancel",state,&error);
+            else ShutdownBridgeCommand(target,ShutdownCanForceRestart(target)?"force_restart":"force_apps",state,&error);
+        } else if (pendingBoot || pendingSoftware) {
             ShutdownRestartPending(pendingBoot?RestartReason::BootUpdate:RestartReason::SoftwareUpdate);
             memcpy(state,"pending",8);
         } else ShutdownBridgeCommand(id,verb,state,&error);
-        const auto prompt=ShutdownRestartPromptStatus(id);
+        const auto prompt=ShutdownRestartPromptStatus(target);
         Reply r;r.text("{\"power_api\":1,\"request_id\":");r.quoted(id);r.text(",\"operation\":");r.quoted(verb);
+        if(activeOnly || cancelActive || forceActive){r.text(",\"active_request_id\":");if(haveActive)r.quoted(target);else r.text("null");}
         r.text(",\"state\":");r.quoted(state);r.text(",\"error\":");
         if(error<0){r.text("-");r.number(static_cast<uint64_t>(-int64_t(error)));}else r.number(error);
-        ShutdownBlockerReport blockers{};ShutdownRequestBlockers(id,&blockers);
+        ShutdownBlockerReport blockers{};ShutdownRequestBlockers(target,&blockers);
         r.text(",\"prompt_state\":");r.quoted(RestartDecisionName(prompt.decision));
         r.text(",");r.field("prompt_seconds",prompt.remainingSeconds);
         r.text(",\"restart_pending\":");r.text(prompt.pending?"true":"false");
         r.text(",\"restart_automatic\":");r.text(prompt.automatic?"true":"false");
         r.text(",\"status\":");r.quoted(blockers.status);
         r.text(",\"stage\":");r.quoted(blockers.stage);
-        r.text(",\"force_apps_available\":");r.text(ShutdownCanForceApps(id)?"true":"false");
-        r.text(",\"force_restart_available\":");r.text(ShutdownCanForceRestart(id)?"true":"false");
+        r.text(",\"force_apps_available\":");r.text(ShutdownCanForceApps(target)?"true":"false");
+        r.text(",\"force_restart_available\":");r.text(ShutdownCanForceRestart(target)?"true":"false");
         r.text(",");r.field("blocker_count",blockers.count);
         r.text(",");r.field("next_signal_ms",blockers.nextSignalMs);
         r.text(",\"blockers\":[");

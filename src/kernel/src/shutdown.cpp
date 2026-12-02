@@ -50,7 +50,10 @@ enum class Phase { Empty,CheckingTrial,Prompting,Rejected,Closing,Services,Clean
 struct Operation {
     char id[33];Phase phase;bool restart,automatic,cancel,commit,acLoss;
     bool forceRequested,forceDispatched,forceClosingRestart;
-    uint64_t nextForceSignal;
+    // autoForced: Closing outlived closeForceMs and the worker escalated by itself.
+    // superseded: a forced restart took this stuck request over (reported as cancelled).
+    bool autoForced,superseded;
+    uint64_t nextForceSignal,closingSince;
     // syncFailed: Failed came from the final sync (an explicit retry may
     // repeat it). retry/forced: the explicit desktop actions after Failed.
     bool syncFailed,retry,forced,forcedReset;
@@ -80,6 +83,15 @@ struct CloseTarget {uint32_t id;uint64_t incarnation;bool sent;};
 struct ClientIdentity {uint32_t pid;uint64_t incarnation;};
 constexpr uint64_t ForceAppsGraceMs=10000;
 constexpr uint64_t ForceAppsRetryMs=250;
+// Closing is bounded (2 Dec, int30j): a hung client (Xwayland stuck on a dead game's GPU
+// fence, still listing the game's window) never answers the close request, and an
+// unattended restart then sat in Closing with every new request refused busy. After this
+// long the worker force closes the remaining app groups itself (SIGKILL marks a group
+// terminated at once, even a thread blocked in the kernel). The status shows the countdown
+// and Cancel stays available until then. /etc/shutdown-force-close-seconds: 1..600, or 0
+// for the old policy (an open window is never escalated).
+constexpr uint64_t CloseForceDefaultMs=15000;
+uint64_t closeForceMs=CloseForceDefaultMs;
 ClientIdentity closeClients[MAX_PROCESSES]{};uint32_t closeClientCount=0;
 CloseTarget closeTargets[WM_MAX_WINDOWS]{};uint32_t closeCount=0,guiRemaining=0;
 DebugTaskSnapshot tasks[MAX_PROCESSES];uint32_t taskCount=0;
@@ -122,7 +134,15 @@ bool CanForceAppsLocked(const Operation& op) {
 }
 void BeginClosing(Operation& op) {
     op.phase=Phase::Closing;
-    op.nextForceSignal=ApicTickCount()+ForceAppsGraceMs;
+    op.closingSince=ApicTickCount();
+    op.nextForceSignal=op.closingSince+ForceAppsGraceMs;
+}
+// Under lock. True once the current request has been closing for closeForceMs without
+// a force decision; it then escalates exactly like an explicit force_apps.
+bool CloseTimedOutLocked(int selected,uint64_t now) {
+    const auto& op=operations[selected];
+    return closeForceMs && current==selected && op.phase==Phase::Closing && !op.cancel &&
+        !op.forceRequested && now-op.closingSince>=closeForceMs;
 }
 bool Active(Phase phase) {return phase!=Phase::Empty&&phase!=Phase::Failed&&phase!=Phase::Cancelled&&phase!=Phase::Rejected;}
 void SetPhase(int index,Phase phase,int error=0) {
@@ -267,7 +287,8 @@ void ForceCloseApps(int selected,uint64_t now) {
     // descendants that have no windows, using the same incarnation checks as
     // the ordinary shutdown census. Service shutdown and checked sync follow.
     SchedulerSetUserBirthClosed(true);
-    if(first)KLog("shutdown: force close requested; terminating remaining app groups");
+    if(first)KLog(op.autoForced?"shutdown: apps still open after the close timeout; terminating remaining app groups":
+                                "shutdown: force close requested; terminating remaining app groups");
     SignalGroups(false,9,nullptr,0,false);
 }
 void StopServices(int signal=15) {SignalGroups(true,signal,nullptr,0,true);}
@@ -282,6 +303,7 @@ void UpdateClosing(int selected,bool captured,uint32_t windows,uint32_t apps,uin
     const bool forceRequested=op.forceRequested,forceDispatched=op.forceDispatched;
     const bool forceAvailable=CanForceAppsLocked(op);
     const uint64_t signalAt=op.nextForceSignal;
+    const uint64_t autoAt=closeForceMs&&!forceRequested&&!op.cancel ? op.closingSince+closeForceMs : 0;
     SpinLockRelease(&lock);
     const bool eligible=!forceRequested&&captured&&!windows&&apps&&!dispatching;
     const auto action=windowless.Poll(now,eligible);
@@ -318,6 +340,7 @@ void UpdateClosing(int selected,bool captured,uint32_t windows,uint32_t apps,uin
         if(r.listed){t.put("; ");PutBlockers(t,r,3);}
     }else if(windows) {
         stage="windows";
+        if(autoAt){r.nextSignalMs=autoAt>now?autoAt-now:0;t.put("force close in ");t.num((r.nextSignalMs+999)/1000);t.put(" s; ");}
         if(forceAvailable)t.put("force close loses unsaved work; ");
         t.num(windows);t.put(windows==1?" window open":" windows open");
         if(r.listed){t.put("; waiting for ");PutBlockers(t,r,3);}
@@ -410,6 +433,14 @@ void Worker(void*) {
                 windowless.Reset();
                 SchedulerSetUserBirthClosed(false);WmSetLaunchInhibited(false);DebugJobsSetLaunchInhibited(false);
                 SetPhase(selected,Phase::Cancelled);continue;
+            }
+            {
+                const uint64_t now=ApicTickCount();
+                SpinLockAcquire(&lock);
+                const bool timedOut=CloseTimedOutLocked(selected,now);
+                if(timedOut){auto& cur=operations[selected];cur.forceRequested=true;cur.autoForced=true;cur.nextForceSignal=now;}
+                SpinLockRelease(&lock);
+                if(timedOut)KLog("shutdown: apps did not close within %u s; force closing them",unsigned(closeForceMs/1000));
             }
             ForceCloseApps(selected,ApicTickCount());
             uint32_t apps=0;Census(&apps);
@@ -527,6 +558,15 @@ static bool ReadShutdownOptIn(const char* path) {
 }
 void ShutdownConfigure() {
     PlatformPowerConfigure();
+    if (auto* file=VfsOpen("/etc/shutdown-force-close-seconds",VFS_O_STREAM)) {
+        char text[5]{};uint64_t offset=0;
+        const int count=VfsRead(file,text,sizeof(text),&offset);
+        uint32_t seconds=0;int i=0;bool valid=count>0;
+        for(;i<count&&text[i]>='0'&&text[i]<='9';++i)seconds=seconds*10+uint32_t(text[i]-'0');
+        valid=valid&&i>0&&(i==count||text[i]=='\n')&&seconds<=600;
+        if(valid)closeForceMs=uint64_t(seconds)*1000;
+        VfsRelease(file);
+    }
     if (auto* file=VfsOpen("/etc/restart-prompt-seconds",VFS_O_STREAM)) {
         char text[5]{};uint64_t offset=0;
         const int count=VfsRead(file,text,sizeof(text),&offset);
@@ -596,7 +636,7 @@ bool ShutdownLaunchAllowed() {
 namespace {
 void HandleShutdownCommand(const char* id,const char* verb,char state[24],int* error,
                            bool automatic,bool acLoss,bool fromBridge=false,bool powerMenu=false) {
-    *error=0;bool admitted=false;int found=-1,empty=-1;
+    *error=0;bool admitted=false;int found=-1,empty=-1;char supersededId[33]{};
     const bool forceRestart=!strcmp(verb,"restart_force");
     const bool bootUpdate=!strcmp(verb,"restart_boot");
     const bool softwareUpdate=!strcmp(verb,"restart_software");
@@ -615,10 +655,27 @@ void HandleShutdownCommand(const char* id,const char* verb,char state[24],int* e
     if(start&&found>=0&&(operations[found].restart!=restart ||
         (restart && (operations[found].reason!=reason || operations[found].forceRestart!=forceRestart)))){result="conflict";*error=-22;}
     else if(start&&found<0) {
+        // A forced restart takes over a request that is still reversible (prompting or
+        // closing apps) instead of being refused busy: the stuck request's ID may be lost
+        // (int30j), and the operator already chose to lose unsaved work.
+        const bool takeover=forceRestart&&workerStarted&&powerRestart&&current>=0&&!irreversible&&empty>=0&&
+            (operations[current].phase==Phase::CheckingTrial||operations[current].phase==Phase::Prompting||
+             operations[current].phase==Phase::Closing);
+        Operation* stuck=takeover?&operations[current]:nullptr;
         if(!workerStarted||(restart&&!powerRestart)){result="unsupported";*error=-95;}
-        else if(current>=0&&(Active(operations[current].phase)||irreversible)){result="busy";*error=-16;}
+        else if(!takeover&&current>=0&&(Active(operations[current].phase)||irreversible)){result="busy";*error=-16;}
         else if(empty<0){result="full";*error=-28;}
         else {
+            const bool stuckClosing=stuck&&stuck->phase==Phase::Closing;
+            const uint64_t stuckSince=stuckClosing?stuck->closingSince:0;
+            if(stuck) {
+                // cancel stops the worker acting on the old index mid-iteration (it checks
+                // cancel under this lock before any irreversible step); admission stays closed.
+                stuck->cancel=true;stuck->superseded=true;
+                if(stuck->phase==Phase::Prompting||stuck->phase==Phase::CheckingTrial)stuck->prompt.Choose(RestartDecision::Rejected);
+                stuck->phase=Phase::Cancelled;
+                memcpy(supersededId,stuck->id,33);
+            }
             found=empty;auto& op=operations[found];memcpy(op.id,id,33);op.restart=restart;
             op.reason=restart ? reason : RestartReason::None;
             op.forceRestart=forceRestart;
@@ -629,6 +686,13 @@ void HandleShutdownCommand(const char* id,const char* verb,char state[24],int* e
             if (fromBridge && (bootUpdate || softwareUpdate) && restartPending!=RestartReason::BootUpdate)
                 restartPending=reason;
             op.automatic=automatic;op.acLoss=acLoss;
+            if(stuck&&op.phase==Phase::Closing) {
+                // Escalate at once when the stuck request already spent the close grace.
+                if(stuckClosing)op.closingSince=stuckSince;
+                op.forceRequested=true;op.forceClosingRestart=true;op.automatic=true;
+                const uint64_t graceEnd=op.closingSince+ForceAppsGraceMs,now=ApicTickCount();
+                op.nextForceSignal=graceEnd>now?graceEnd:now;
+            }
             // Admission closes under the launch/job locks before the worker can
             // observe this operation. Already dispatched work is awaited.
             current=found;closeCaptured=false;guiRemaining=0;windowOwnerCount=0;admissionReady=false;admitted=op.phase==Phase::Closing;
@@ -677,6 +741,7 @@ void HandleShutdownCommand(const char* id,const char* verb,char state[24],int* e
         if(!result){result=Name(op.phase);*error=op.error;}
     }
     unsigned i=0;while(result[i]&&i<23){state[i]=result[i];++i;}state[i]=0;SpinLockRelease(&lock);
+    if(supersededId[0])KLog("shutdown: forced restart %s took over stuck request %s",id,supersededId);
     if(admitted) {
         if (forceRestart) KLog("restart: operator forced prompt bypass");
         WmSetLaunchInhibited(true);DebugJobsSetLaunchInhibited(true);
@@ -852,6 +917,14 @@ const char* ShutdownRequestStatus(const char* id) {
     SpinLockAcquire(&lock);
     for(int i=0;i<64;++i){const auto& op=operations[i];if(op.id[0]&&!strcmp(op.id,id)){phase=op.phase;restart=op.restart;live=i==current;cancelling=op.cancel;syncFailed=op.syncFailed;error=op.error;break;}}
     SpinLockRelease(&lock);return DescribePhase(phase,restart,live,cancelling,syncFailed,error);
+}
+bool ShutdownActiveRequest(char id[33],bool* restart) {
+    SpinLockAcquire(&lock);
+    const bool found=current>=0&&(Active(operations[current].phase)||operations[current].phase==Phase::Failed);
+    if(found){memcpy(id,operations[current].id,33);if(restart)*restart=operations[current].restart;}
+    else id[0]=0;
+    SpinLockRelease(&lock);
+    return found;
 }
 void ShutdownRequestBlockers(const char* id,ShutdownBlockerReport* out) {
     memset(out,0,sizeof(*out));

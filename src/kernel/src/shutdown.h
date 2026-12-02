@@ -56,6 +56,9 @@ uint32_t ShutdownFailureGeneration();
 // True after the current shutdown is clean and the machine has no soft-off method.
 bool ShutdownReadyForManualPowerOff();
 const char* ShutdownRequestStatus(const char* requestId);
+// The current request (any phase but finished/cancelled/rejected; Failed included), for
+// the bridge verbs that act without knowing its ID (active, cancel_active, force_active).
+bool ShutdownActiveRequest(char id[33],bool* restart=nullptr);
 // Processes still holding the current request in closing/services, for the
 // bridge reply. A request that is not current reports count 0 and its stage.
 struct ShutdownBlocker { uint16_t pid; bool window, service; char name[32]; };
