@@ -8411,7 +8411,7 @@ void DebugHandleCommand(const char* cmd, uint32_t len)
         r.text(",\"backend_blur\":");r.text(CompositorBackendBlurActive()?"true":"false");
         {const auto d=CompositorReadBlurDiagnostics();
          static const char* const reasons[]={"renderer","gpu","writer_unleased","writer_revoked","foreign_writer",
-             "caps_owner_mismatch","caps_bit_clear","lease_lapsed","no_renderer"};
+             "caps_owner_mismatch","caps_bit_clear","lease_lapsed","no_renderer","renderer_grace"};
          static_assert(sizeof(reasons)/sizeof(reasons[0])==uint32_t(CompositorBlurReason::Count),"blur reason names");
          r.text(",");r.field("backend_blur_changes",d.changes);
          r.text(",\"backend_blur_change_reasons\":{");
@@ -8425,7 +8425,10 @@ void DebugHandleCommand(const char* cmd, uint32_t len)
              r.text(",\"reason\":\"");r.text(reasons[c.reason]);r.text("\",");r.field("leased_frame_age_ms",c.leasedFrameAgeMs);r.text("}");
          }
          r.text("],");r.field("cpu_frames_over_renderer",d.cpuFramesOverRenderer);
-         r.text(",");r.field("lease_live_renewals",d.leaseLiveRenewals);}
+         r.text(",");r.field("lease_live_renewals",d.leaseLiveRenewals);
+         r.text(",");r.field("material_flips_per_minute",d.materialFlipsPerMinute);
+         r.text(",");r.field("material_grace_ms",d.materialGraceMs);
+         r.text(",\"material_grace_active\":");r.text(d.materialGraceActive?"true":"false");}
         {   // One compositor path when a GPU is present (glass_cpu_policy.h): violation must stay 0.
             const auto c=CompositorReadCpuScanout();
             static const char* const verdicts[]={"no_gpu","boot","kernel_screen","shutdown","recovery","refused","violation"};

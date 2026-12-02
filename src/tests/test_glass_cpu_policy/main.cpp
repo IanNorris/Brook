@@ -6,10 +6,56 @@
 #include <cassert>
 #include <cstdio>
 #include <cstring>
+#include <initializer_list>
 #include "glass_cpu_policy.h"
+#include "glass_material_hold.h"
+#include "compositor_present_lease.h"
 using namespace brook;
 using V = CpuScanoutVerdict;
+static void CheckMaterialHysteresis() {
+    const uint64_t owner = 42, display = 3, start = 5000;
+    GlassMaterialHold material;
+    CompositorPresentLease lease;
+    CpuScanoutState scanout{true, true, true, 2000, 0, start};
+
+    assert(!material.Covers(owner, display, start)); // no frame yet
+    material.Presented(owner, display, start);
+    assert(lease.Acquire(owner, start, COMPOSITOR_PRESENT_LEASE_MS));
+    assert(lease.Expire(start + COMPOSITOR_PRESENT_LEASE_MS));
+    // Measured int30p lapsed ages (502–572 ms) and the following refresh.
+    for (uint64_t age : {502, 514, 572, 687}) {
+        assert(material.Covers(owner, display, start + age));
+        assert(!lease.Active(start + age));
+        assert(CpuScanoutPolicy(scanout, start + age) == V::Refuse);
+    }
+    assert(material.Covers(owner, display, start + GlassMaterialHold::DurationMs - 1));
+    assert(!material.Covers(owner, display, start + GlassMaterialHold::DurationMs));
+    assert(CpuScanoutPolicy(scanout, start + GlassMaterialHold::DurationMs) == V::Refuse);
+    assert(!material.Covers(owner, display + 1, start + 580)); // new display layout
+    assert(!material.Covers(owner + 1, display, start + 580)); // replacement renderer
+    assert(!material.Covers(0, display, start + 580)); // detach before cleanup
+    assert(!material.Release(owner + 1));
+    assert(material.Release(owner) && !material.Covers(owner, display, start + 581));
+    scanout.attached = false;
+    scanout.detachedTick = start + 580;
+    assert(CpuScanoutPolicy(scanout, start + 581) == V::Recovery);
+    material.Presented(owner + 1, display, start + 650);
+    assert(material.Covers(owner + 1, display, start + 651));
+    assert(!material.Covers(owner, display, start + 651));
+
+    MaterialFlipRate rate;
+    rate.Note(500);
+    for (unsigned i = 0; i < 22; ++i) rate.Note(1123); // more than the old 16-event ring
+    rate.Note(59999);
+    assert(rate.PerMinute(59999) == 24);
+    rate.Note(60000);
+    assert(rate.PerMinute(60001) == 24);
+    assert(rate.PerMinute(61000) == 2);
+    assert(rate.PerMinute(120000) == 0);
+}
+
 int main() {
+    CheckMaterialHysteresis();
     CpuScanoutState s{};
     // No GPU compositor (Dell without Glass, QEMU): the CPU compositor is the desktop.
     assert(CpuScanoutPolicy(s, 1000) == V::NoGpu && CpuScanoutAllowed(V::NoGpu));

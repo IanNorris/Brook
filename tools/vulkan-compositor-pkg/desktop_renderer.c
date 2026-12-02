@@ -1229,6 +1229,7 @@ static int render_frame(int drm,struct RenderContext *ctx,uint32_t *visible,uint
     unsigned clientSourceIndex[BROOK_DESKTOP_LAYER_LIMIT]={0};
     uint64_t traceReceived=0,traceIncarnation=0,traceCommit=0,traceSubmitStart=0;uint32_t traceWindow=0;
     uint32_t scene[SCENE_HEADER]={0};long ticket=-1;int result=-1,attemptPartial=0,savedErrno=0,presentFailed=0;unsigned frameDirect=0;const char *stage="query";
+    const char *deferReason=NULL;
     uint64_t statsSubmitStart=0;
     struct DesktopGpuOffer *layerOffer[BROOK_DESKTOP_LAYER_LIMIT]={0};
     g_appWakeNs=0;
@@ -1725,13 +1726,15 @@ static int render_frame(int drm,struct RenderContext *ctx,uint32_t *visible,uint
                 desktop_overlay_cursor_equal(&overlayBase->cursor,&frameOverlay.cursor);
             if(overlayOnly){const uint64_t now=monotonic_ns();
                 if(g_lastOverlayOnlyNs && now>=g_lastOverlayOnlyNs && now-g_lastOverlayOnlyNs<DESKTOP_OVERLAY_ONLY_NS){
-                    ++g_stats.idleSkips;++g_overlayOnlySkips;result=2;stage="idle";goto done;}
+                    ++g_stats.idleSkips;++g_overlayOnlySkips;result=2;stage="idle";deferReason="overlay_throttle";goto done;}
                 g_lastOverlayOnlyNs=now;}
         }
     }
     /* Nothing new relative to an in-flight frame: it will present on its
      * own and keeps the lease, so stay idle. */
-    if(tracked && !damage.count && pipe && pipe->carry){++g_stats.idleSkips;result=2;stage="idle";goto done;}
+    if(tracked && !damage.count && pipe && pipe->carry){
+        ++g_stats.idleSkips;result=2;stage="idle";deferReason="inflight";goto done;
+    }
     /* App-driven cadence: while a focused window covers most of the output,
      * damage it did not cause (pointer, overlay, other windows, popups)
      * waits for its next commit, at most the deferral (desktop_app_present.h). */
@@ -1758,13 +1761,13 @@ static int render_frame(int drm,struct RenderContext *ctx,uint32_t *visible,uint
             uint64_t wake=0;
             const enum DesktopAppAction action=desktop_app_cadence(&g_appCadence,&af,&wake);
             ++g_app.actions[action];
-            if(action==DESKTOP_APP_DEFER){g_appWakeNs=wake;result=2;stage="idle";goto done;}
+            if(action==DESKTOP_APP_DEFER){g_appWakeNs=wake;result=2;stage="idle";deferReason="app_cadence";goto done;}
         }
     }
     if(tracked && !damage.count){
         const uint64_t now=monotonic_ns();
         if(!g_neverIdle && g_lastPresentNs && now>=g_lastPresentNs && now-g_lastPresentNs<DESKTOP_KEEPALIVE_NS){
-            ++g_stats.idleSkips;result=2;stage="idle";goto done;
+            ++g_stats.idleSkips;result=2;stage="idle";deferReason="no_damage";goto done;
         }
         /* Renew the presentation lease with a minimal, exact partial frame. */
         damage.count=1;damage.rects[0]=(struct DesktopDamageRect){0,0,width<16?width:16,1};++g_stats.keepalives;
@@ -2507,6 +2510,10 @@ presented_frame:
             (unsigned long)((timing[5]-timing[4])/1000000ull));
 done:
     savedErrno=errno;
+    if(result==2 && g_nvGlass)
+        GLASS_STAMP("{\"ev\":\"defer\",\"t0\":%llu,\"t\":%llu,\"frame\":%llu,\"reason\":\"%s\"}",
+            (unsigned long long)timing[0],(unsigned long long)brook_frame_stamps_now(),
+            (unsigned long long)frame,deferReason?deferReason:stage);
     if(result<0)g_failStage=stage;
     if(result<0){
         if(presentFailed){
