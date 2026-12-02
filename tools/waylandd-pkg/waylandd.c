@@ -508,6 +508,7 @@ struct brook_surface {
     int pending_attach;
     struct brook_damage pending_damage, pending_buffer_damage;
     int retained_cpu_frame;
+    struct brook_shm_frame *retained_shm_frame;
     int32_t pending_offset_x, pending_offset_y;
     /* Own committed SHM pixels after releasing the client's buffer. Never use
      * the shared kernel VFB as the backing store for a surface tree. */
