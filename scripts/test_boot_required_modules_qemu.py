@@ -22,19 +22,23 @@ def run(*command):
 def prepare(args, output, case):
     probe = output / 'probe'
     run(sys.executable, ROOT / 'scripts/make_uefi_probe.py', '--build', args.build, '--output', probe,
-        '--driver', 'xhci', '--usb-read-only')
+        '--driver', 'xhci', '--driver', 'sched_eevdf', '--usb-read-only')
     good = probe / 'payload/INITRD.IMG'
     kernel = probe / 'payload/KERNEL/BROOK.ELF'
     broken = output / 'INITRD.IMG'
     fat_write(good, 'ETC/boot-stick-update', b'1\n')
     fat_write(good, 'ETC/hardware-payload-id', b'module-known-good\n')
+    fat_write(good, 'ETC/sched-policy-eevdf', b'1\n')
+    validate_initrd(good)
     shutil.copyfile(good, broken)
+    run('mdel', '-i', broken, '::DRIVERS/SCHED_EEVDF.MOD')
     bad_id = 'module-trial' if case == 'trial' else 'module-known-good'
     fat_write(broken, 'ETC/hardware-payload-id', (bad_id + '\n').encode())
-    if case == 'trial':
-        fat_write(broken, 'ETC/sched-policy-eevdf', b'1\n')
-    else:
+    if case != 'trial':
+        run('mdel', '-i', broken, '::ETC/sched-policy-eevdf')
         directive = 'sched eevdf' + (' --optional' if case == 'optional' else '')
+        if case == 'optional':
+            directive += '\nmodload /drivers/missing.mod --optional'
         fat_write(broken, 'BOOT/INIT.RC', f'{directive}\nset wm\nset vfb none\nkconsole\n'.encode())
 
     if case == 'optional':
@@ -88,13 +92,17 @@ def boot(args, output, case):
                 text = serial.read_text(errors='replace') if serial.exists() else ''
                 assert 'KERNEL PANIC' not in text, f'kernel panic: {serial}'
                 if case == 'trial':
+                    recovered = f'BOOT_MODULE_PREVIOUS_FAILURE {FAILURE}'
                     if ('BOOT_MODULE_TRIAL_REJECTED fallback=module-known-good persist=0' in text and
-                            f'BOOT_MODULE_PREVIOUS_FAILURE {FAILURE}' in text and
-                            'set=prev' in text.lower() and 'BOOT: desktop presented' in text):
-                        break
+                            recovered in text and 'set=prev' in text.lower()):
+                        fallback_log = text.split(recovered, 1)[1]
+                        if ('SCHED: boot policy requested=eevdf active=eevdf' in fallback_log and
+                                'BOOT: desktop presented' in fallback_log):
+                            break
                 elif 'BOOT: desktop presented' in text:
                     if case == 'optional':
                         assert 'BOOT_MODULE_FAILURE' not in text and 'Failed to switch' in text
+                        assert "Failed to load '/drivers/missing.mod'" in text
                     else:
                         assert f'BOOT_MODULE_FAILURE {FAILURE}' in text and 'BOOT_MODULE_DEGRADED' in text
                     assert text.count('BOOT: desktop presented') == 1 and 'BOOT_MODULE_TRIAL_REJECTED' not in text
