@@ -285,7 +285,7 @@ static void surface_unmap(struct brook_surface *s) {
     if (s->wm_id) wm_destroy_window(s->wm_id);   /* the kernel detaches its nv layer */
     nv_layer_forget(s);
     s->idle_inhibit_sent=0; /* the kernel drops the count with the window */
-    s->retained_cpu_frame=0;
+    s->retained_cpu_layers=0;
     s->wm_id=0;s->native_focused=0;s->vfb=NULL;s->vfb_w=s->vfb_h=s->vfb_stride=0;s->deco_sent_mode=-1;
     s->strip_due=3;s->strip_trailing=0;s->strip_style=0;strip_retry_drop(s);
 }
@@ -574,8 +574,8 @@ static int shm_scene_clip(const struct brook_surface *root,const struct brook_dr
 }
 
 static int surface_render_damage(struct brook_surface *root,const struct brook_damage *damage) {
-    const int retained=root->retained_cpu_frame;
-    root->retained_cpu_frame=0;
+    const unsigned retained=root->retained_cpu_layers;
+    root->retained_cpu_layers=0;
     if ((root->xdg_toplevel || root->xdg_popup) && !root->xdg_acked) return 1;
     struct brook_view *base=root->tree.current?root->tree.current->value:NULL;
     if (root->role==4 && base && !xwayland_accept_view(root,base->geometry.w,base->geometry.h)) return 1;
@@ -637,17 +637,17 @@ static int surface_render_damage(struct brook_surface *root,const struct brook_d
     struct brook_damage clip={0};
     int partial=retained && multi_shm && shm_scene_clip(root,draws,count,scale,&clip);
     if (partial && brook_damage_empty(clip)) {
-        root->retained_cpu_frame=1;
+        root->retained_cpu_layers=count;
         shm_scene_remember(root,draws,count,scale);
         ++g_shm_damage_skipped;
         return 1;
     }
     if (partial) {
         partial=clip.x0 || clip.y0 || clip.x1!=root->vfb_w || clip.y1!=root->vfb_h;
-    } else if (damage && retained && single_shm && previous_scale==scale) {
+    } else if (damage && retained==1 && single_shm && previous_scale==scale) {
         if (brook_damage_empty(*damage)) {
             // surface_tree_commit already advanced waiting frame callbacks.
-            root->retained_cpu_frame=1;
+            root->retained_cpu_layers=count;
             ++g_shm_damage_skipped;
             return 1;
         }
@@ -770,7 +770,7 @@ publish:;
     }
 #endif
     if (tagged || !wm_signal_dirty(root->wm_id)) {
-        root->retained_cpu_frame=(single_shm || multi_shm) && !gpuComposed;
+        root->retained_cpu_layers=(single_shm || multi_shm) && !gpuComposed ? count : 0;
         if (multi_shm && !gpuComposed) shm_scene_remember(root,draws,count,scale);
         else if (root->retained_shm_frame) root->retained_shm_frame->count=0;
     }

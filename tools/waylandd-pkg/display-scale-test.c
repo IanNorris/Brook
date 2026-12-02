@@ -72,7 +72,7 @@ static void test_fractional_shm_damage(void) {
     for (unsigned i=0;i<64;++i) input[i]=0xc0302000+i;
     struct brook_image *before=image_snapshot((const void *)input,8,8,32,WL_SHM_FORMAT_ARGB8888);
     assert(before);before->shm_snapshot=1;
-    assert(surface_tree_commit(s,before)==1 && surface_render(s) && s->retained_cpu_frame);
+    assert(surface_tree_commit(s,before)==1 && surface_render(s) && s->retained_cpu_layers);
     const unsigned writes=dirty_calls;
     struct brook_damage changed={0};
     const struct brook_damage all={0,0,8,8};
@@ -135,7 +135,15 @@ static void test_fractional_shm_damage(void) {
     subsurface_set_position(client,child->subsurface_resource,0,0);
     assert(surface_tree_commit(s,next)==1 && surface_render(s));
     assert(dirty_calls==before_move+1 && g_shm_damage_partial==scene_partials+1);
+    // A synchronized child detach can arrive in an otherwise identical parent
+    // commit. The retained two-layer frame still contains the child's pixels.
+    const unsigned before_detach=dirty_calls;
+    const struct brook_damage unchanged={0};
+    assert(surface_tree_commit(child,NULL)==1 && surface_tree_commit(s,next)==1);
+    assert(surface_repaint_damage(s,&unchanged) && dirty_calls==before_detach+1);
+    memcpy(partial,framebuffer,sizeof(partial));
     g_shm_damage_enabled=0;
+    assert(surface_render(s) && !memcmp(partial,framebuffer,sizeof(partial)));
     image_unref(child_next);image_unref(layer);
     image_unref(next);image_unref(before);
     wl_client_destroy(client);close(pair[1]);wl_display_destroy(display);
