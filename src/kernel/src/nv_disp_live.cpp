@@ -1455,7 +1455,8 @@ int64_t NvGlassVblankPhase(::BrookGpuNvVblankPhase& phase)
 {
     SpinLock* lock = NvAuxSharedLock();
     if (!SpinLockTryAcquire(lock)) return -11; // EAGAIN
-    const auto& flipper = g_driver.f[0];
+    auto& flipper = g_driver.f[0];
+    flipper.sampleVblankPhase = true;
     bool valid = false;
     if (NvGlassReadyLocked(0) && flipper.flipLogN) {
         constexpr uint64_t capacity = sizeof(flipper.flipLog) / sizeof(flipper.flipLog[0]);
