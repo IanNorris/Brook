@@ -99,6 +99,8 @@ inline constexpr Flag kFlags[] = {
     // "off" is the A/B control: Glass waits for the unfinished render inside its own frame.
     {"nv-glass-latch-ready", "Show a game's new frame only once it has finished rendering (NVIDIA Glass)",
      Phase::Boot, Platform::Nvidia, Kind::Switch, "on", nullptr, nullptr, 0},
+    {"nv-glass-vblank-clock", "Phase-lock Wayland frame ticks to NVIDIA Glass flip feedback",
+     Phase::Boot, Platform::Nvidia, Kind::Switch, "off", nullptr, nullptr, 0},
 };
 
 constexpr BrookUpdateSize kFlagCount = sizeof(kFlags) / sizeof(kFlags[0]);
