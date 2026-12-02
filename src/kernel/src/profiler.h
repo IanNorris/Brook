@@ -20,7 +20,6 @@
 namespace brook {
 struct Process;
 
-#ifdef BROOK_GPU_SUBMISSION_TIMING
 // Capture only the selected application and its graphics infrastructure.
 enum FrameGpuStage : unsigned {
     FrameQueued, FrameTaken, FramePrepBegin, FrameDeviceSyncBegin,
@@ -56,7 +55,6 @@ void ProfilerTraceMutex(const Process* waiter, const Process* holder,
                         const void* mutex, bool granted);
 void ProfilerTraceGpu(uint16_t origin, unsigned stage, uint64_t id,
                       uint64_t value = 0, uint64_t timestamp = 0);
-#endif
 
 // Initialise profiler subsystem (creates kernel thread, does NOT start sampling).
 void ProfilerInit();
