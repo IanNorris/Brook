@@ -318,7 +318,7 @@ int64_t sys_brook_gpu_handoff_ctl(uint64_t op,uint64_t arg,uint64_t a,uint64_t b
         const auto request = BootFeatureOverride(flag, features::Platform::Nvidia);
         if (!features::Matches(request, "on")) {
             if (request.data) BootFeatureApplied(flag);
-            return -EOPNOTSUPP;
+            return -95; // EOPNOTSUPP
         }
         auto* proc = ProcessCurrent();
         if (!proc || !proc->fds) return -ESRCH;
@@ -327,11 +327,11 @@ int64_t sys_brook_gpu_handoff_ctl(uint64_t op,uint64_t arg,uint64_t a,uint64_t b
                                  !strcmp(proc->exePath, "/BOOT/BIN/WAYLANDD");
         if (!DesktopBootGpuServiceAuthorized(proc, bootWayland)) return -EPERM;
         const uint64_t renderer = __atomic_load_n(&g_nvRendererOwner, __ATOMIC_ACQUIRE);
-        if (!renderer) return -ENODATA;
+        if (!renderer) return -61; // ENODATA
         BrookGpuNvVblankPhase phase{};
         const int64_t status = NvGlassVblankPhase(phase);
         if (status) return status;
-        if (!DesktopNvRendererOwnedBy(renderer)) return -ENODATA;
+        if (!DesktopNvRendererOwnedBy(renderer)) return -61; // ENODATA
         if (!CopyToUser(arg, &phase, sizeof(phase))) return -EFAULT;
         BootFeatureApplied(flag);
         return 0;
