@@ -103,7 +103,9 @@ ETC_ALLOWED = {*MARKERS, 'i219-attach', 'i219-reset', 'i219-poll', 'hardware-pay
                # the retained /etc/hosts seed container runtimes bind (make_initrd.sh)
                'hosts',
                # trial: Glass waits this many ms after its render fence before presenting
-               'nv-glass-settle-ms'}
+               'nv-glass-settle-ms',
+               # trial: waylandd's minimum interval between Xwayland frame callbacks (microseconds)
+               'waylandd-xwayland-frame-min-us'}
 # --tcp-markers: the experimental windowed TCP sender (docs/tcp-sender-pipeline-plan.md), the
 # set scripts/test_guard_repair_handoff_qemu.py exercises. The default sender is stop-and-wait
 # (one MSS per RTT: ~1.2 Mbit/s upload at a 10 ms RTT, 27 Nov desktop speed test).
@@ -590,6 +592,8 @@ def desktop_payload(args, initrd):
     rc = DESKTOP_RC
     if getattr(args, 'waylandd_shm_damage', False):
         fat_write(initrd, 'ETC/waylandd-shm-damage', b'1\n')
+    if getattr(args, 'waylandd_xwayland_frame_min_us', None) is not None:
+        fat_write(initrd, 'ETC/waylandd-xwayland-frame-min-us', f'{args.waylandd_xwayland_frame_min_us}\n'.encode())
     if getattr(args, 'waylandd', None):   # hardware try: a waylandd build whose runtime closure is on the SSD
         w = Path(args.waylandd)
         if not w.is_file():
@@ -1041,6 +1045,10 @@ def parse_args(argv=None):
     p.add_argument('--nv-drm', action='store_true',
                    help='with --nv-gsp: /etc/nv-drm (M5: /dev/dri/renderD130, the nouveau uAPI subset for Mesa NVK, '
                         'published once GSP-RM is up)')
+    p.add_argument('--waylandd-xwayland-frame-min-us', type=int, default=None, metavar='US',
+                   help='/etc/waylandd-xwayland-frame-min-us: minimum interval between Xwayland frame callbacks '
+                        '(0..100000, default 15000 in waylandd; /nix/var/brook/waylandd-xwayland-frame-min-us or '
+                        'BROOK_WAYLAND_XWAYLAND_FRAME_MIN_US override it)')
     p.add_argument('--nv-glass-settle-ms', type=int, default=0, metavar='MS',
                    help='with --nv-glass: /etc/nv-glass-settle-ms (trial: Glass waits MS ms, 1 to 200, after its '
                         'render fence before presenting; also settable at run time in /tmp/brook-nv-glass-settle-ms)')
@@ -1098,6 +1106,8 @@ def parse_args(argv=None):
         p.error('--nv-drm-pages requires --session desktop --nv-gsp --nv-drm')
     if args.nv_drm_compression and args.nv_drm_pages not in ('64k', '2m'):
         p.error('--nv-drm-compression requires --nv-drm-pages 64k or 2m')
+    if args.waylandd_xwayland_frame_min_us is not None and not 0 <= args.waylandd_xwayland_frame_min_us <= 100000:
+        p.error('--waylandd-xwayland-frame-min-us must be 0..100000')
     if args.nv_glass_settle_ms and not (args.nv_glass and 1 <= args.nv_glass_settle_ms <= 200):
         p.error('--nv-glass-settle-ms requires --nv-glass and a value from 1 to 200')
     if args.nv_drm_completion_irq and not (args.nv_drm and args.nv_gsp):

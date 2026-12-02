@@ -612,6 +612,9 @@ struct brook_surface {
     /* Frame pacing (status "pacing"): last buffer commit and last frame
      * callback sent, in microseconds. */
     uint64_t pace_commit_us,pace_callback_us;
+    /* Per-window Xwayland callback reasons (XPACE_REASON_*: offer, tick_early, ...),
+     * logged as WAYLANDD_XPACE_WINDOW (bg3-bimodal-2dec: at-offer vs on-tick). */
+    uint64_t xpace_reasons[8],xpace_logged[8];uint32_t xpace_log_ms;
     /* Zero-copy step 2: the image whose nv dmabuf the kernel shows for this window (one
      * reference; its wl_buffer is released when it is replaced or detached). */
     struct brook_image *nv_layer_image;
@@ -1139,7 +1142,39 @@ static int image_callbacks_due(const struct brook_image *image, uint32_t now) {
  * to the renderer, at most once per XWAYLAND_FRAME_MIN_US; buffer release
  * (SAFE, after a newer commit is shown) still bounds how far the client gets
  * ahead. BROOK_WAYLAND_XWAYLAND_FRAME=presented keeps PRESENTED pacing. */
-enum { XWAYLAND_FRAME_MIN_US=15000 };
+/* The minimum interval is configurable (int30l, bg3-bimodal-2dec: a 7 ms present burst
+ * collides with 15 ms, so its second commit waits for the frame clock):
+ * BROOK_WAYLAND_XWAYLAND_FRAME_MIN_US, else /nix/var/brook/waylandd-xwayland-frame-min-us,
+ * else /etc/waylandd-xwayland-frame-min-us (decimal microseconds, 0..100000), else 15000. */
+enum { XWAYLAND_FRAME_MIN_US_DEFAULT=15000, XWAYLAND_FRAME_MIN_US_MAX=100000 };
+static int xwayland_frame_min_parse(const char *text,uint64_t *out){
+    if(!text || !*text)return 0;
+    uint64_t v=0;const char *p=text;
+    for(;*p>='0' && *p<='9';++p){v=v*10+(uint64_t)(*p-'0');if(v>XWAYLAND_FRAME_MIN_US_MAX)return 0;}
+    if(p==text || (*p && !(*p=='\n' && !p[1])))return 0;
+    *out=v;return 1;
+}
+static uint64_t xwayland_frame_min_us(void){
+    static int64_t value=-1;
+    if(value<0){
+        uint64_t v=XWAYLAND_FRAME_MIN_US_DEFAULT;const char *source="default";
+        const char *env=getenv("BROOK_WAYLAND_XWAYLAND_FRAME_MIN_US");
+        if(env){if(xwayland_frame_min_parse(env,&v))source="env";else v=XWAYLAND_FRAME_MIN_US_DEFAULT;}
+        else{
+            /* The persistent marker (ext2 /nix/var, survives reboots; /etc is rebuilt from the
+             * initrd each boot) lets a trial set it without a new image; the /etc one comes
+             * from the image builder (--waylandd-xwayland-frame-min-us). */
+            static const char *const paths[]={"/nix/var/brook/waylandd-xwayland-frame-min-us","/etc/waylandd-xwayland-frame-min-us"};
+            for(unsigned i=0;i<2 && !strcmp(source,"default");++i){FILE *f=fopen(paths[i],"r");
+                if(f){char line[32]={0};uint64_t m=0;
+                    if(fgets(line,sizeof(line),f) && xwayland_frame_min_parse(line,&m)){v=m;source=paths[i];}
+                    fclose(f);}}}
+        value=(int64_t)v;
+        fprintf(stderr,"WAYLANDD_XWAYLAND_FRAME_MIN_US %llu source=%s\n",(unsigned long long)v,source);
+    }
+    return (uint64_t)value;
+}
+#define XWAYLAND_FRAME_MIN_US xwayland_frame_min_us()
 static int xwayland_early_frames(void){
     static int enabled=-1;
     if(enabled<0){const char *v=getenv("BROOK_WAYLAND_XWAYLAND_FRAME");enabled=!v || strcmp(v,"presented");}
@@ -1158,6 +1193,26 @@ static int root_callbacks_due(const struct brook_surface *root,const struct broo
     return root_callbacks_reason(root,image,now)>=0;
 }
 static struct wl_event_source *g_frame_timer;
+/* Every 10 s per Xwayland window with new callbacks: cumulative and window counts by reason
+ * ("offer" = released when the commit was offered, "tick_early"/"tick_due" = on the frame
+ * clock, "presented", "fallback"). */
+static void xpace_window_log(uint32_t now){
+    static const char *names[XPACE_REASONS]={"offer","tick_early","tick_due","presented","fallback"};
+    for(struct brook_surface *s=g_surfaces;s;s=s->next){
+        if(s->subsurface_parent || s->role!=4 || !s->wm_id)continue;
+        if(s->xpace_log_ms && (int32_t)(now-s->xpace_log_ms)<10000)continue;
+        uint64_t delta=0;for(int r=0;r<XPACE_REASONS;++r)delta+=s->xpace_reasons[r]-s->xpace_logged[r];
+        if(!s->xpace_log_ms){s->xpace_log_ms=now?now:1;if(!delta)continue;}
+        if(!delta)continue;
+        char line[256];int n=snprintf(line,sizeof(line),"WAYLANDD_XPACE_WINDOW wm=%u min_us=%llu",s->wm_id,(unsigned long long)XWAYLAND_FRAME_MIN_US);
+        for(int r=0;r<XPACE_REASONS && n>0 && (size_t)n<sizeof(line);++r)
+            n+=snprintf(line+n,sizeof(line)-(size_t)n," %s=%llu(+%llu)",names[r],(unsigned long long)s->xpace_reasons[r],
+                        (unsigned long long)(s->xpace_reasons[r]-s->xpace_logged[r]));
+        fprintf(stderr,"%s\n",line);
+        for(int r=0;r<XPACE_REASONS;++r)s->xpace_logged[r]=s->xpace_reasons[r];
+        s->xpace_log_ms=now?now:1;
+    }
+}
 /* The frame clock keeps an absolute 60 Hz deadline. Re-arming a fixed 16 ms
  * after each tick added the time the loop spent in commits (a 4K snapshot
  * and source write take several ms) to every period, so a client that draws
@@ -1197,11 +1252,12 @@ static int frame_clock_tick(void *unused) {
             reason=xpace_reason_merge(reason,r);}
         if(pending)continue;
         if (root->wm_id || surface->is_cursor) {
-            if (surface==root && root->role==4 && reason>=0 && !wl_list_empty(&surface->committed_frames))
-                ++g_xpace_reasons[reason];
+            if (surface==root && root->role==4 && reason>=0 && !wl_list_empty(&surface->committed_frames)){
+                ++g_xpace_reasons[reason];++root->xpace_reasons[reason];}
             surface_send_frame_callbacks(surface, now);
         }
     }
+    xpace_window_log(now);
     wl_event_source_timer_update(g_frame_timer, frame_clock_next_ms(g_now_us()));
     return 0;
 }
@@ -5030,7 +5086,7 @@ static void gpu_window_presented(const struct BrookGpuWindowIdentity *identity){
     for(struct brook_surface *s=g_surfaces;s;s=s->next){
         if(s->tree.parent || s->wm_id!=identity->window)continue;
         const struct brook_view *view=s->tree.current?s->tree.current->value:NULL;
-        if(s->role==4 && !wl_list_empty(&s->committed_frames))++g_xpace_reasons[XPACE_REASON_PRESENTED];
+        if(s->role==4 && !wl_list_empty(&s->committed_frames)){++g_xpace_reasons[XPACE_REASON_PRESENTED];++s->xpace_reasons[XPACE_REASON_PRESENTED];}
         surface_send_frame_callbacks_upto(s,now,view && view->image==match?UINT64_MAX:match->offer_tree_commit,match);
     }
 }
@@ -5185,7 +5241,7 @@ static int gpu_window_offer(struct brook_image *image){
         ++g_gpu_xwayland_offers;
         if(xwayland_early_frames() && now_us_since(root->pace_callback_us)>=XWAYLAND_FRAME_MIN_US && draws[pick].view==root->tree.current->value){
             ++g_pace_early_callbacks;
-            if(!wl_list_empty(&root->committed_frames))++g_xpace_reasons[XPACE_REASON_OFFER];
+            if(!wl_list_empty(&root->committed_frames)){++g_xpace_reasons[XPACE_REASON_OFFER];++root->xpace_reasons[XPACE_REASON_OFFER];}
             surface_send_frame_callbacks(root,g_now_ms());}
     }
     if(sent==1){++root->publish_commit;image->offer_tree_commit=root->tree.current->commit;
@@ -6162,7 +6218,8 @@ static void waylandd_status_write(const char *display){
         (unsigned long long)g_intel_retained_snapshots,(unsigned long long)g_gpu_window_recovered,
         (unsigned long long)g_gpu_xwayland_offers,gpu_xwayland_offers_enabled());
     {static const char *kinds[PACE_KINDS]={"interval","offer","presented","callback","turnaround"};
-     fprintf(f,"\"pacing\":{\"xwayland_frame\":\"%s\",\"early_callbacks\":%llu,\"tiled_created\":%llu,",xwayland_early_frames()?"offer":"presented",
+     fprintf(f,"\"pacing\":{\"xwayland_frame\":\"%s\",\"xwayland_frame_min_us\":%llu,\"early_callbacks\":%llu,\"tiled_created\":%llu,",xwayland_early_frames()?"offer":"presented",
+         (unsigned long long)XWAYLAND_FRAME_MIN_US,
          (unsigned long long)g_pace_early_callbacks,(unsigned long long)g_dmabuf_tiled_created);
      for(int x=0;x<2;++x){fprintf(f,"\"%s\":{\"dmabuf_created\":%llu",x?"x11":"native",(unsigned long long)g_pace_dmabuf_created[x]);
          for(int k=0;k<PACE_KINDS;++k)fprintf(f,",\"%s\":[%llu,%llu,%llu]",kinds[k],(unsigned long long)g_pace[x][k].count,
