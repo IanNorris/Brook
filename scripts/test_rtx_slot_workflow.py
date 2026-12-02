@@ -4,7 +4,7 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import rtx_smoke_update as rtx
 
@@ -49,6 +49,12 @@ class Bridge:
             output = 'HWRTXUP_SLOTS ' + json.dumps(slot_list())
         elif argv[1] == '--pin':
             output = f'HWRTXUP_PINNED slot={argv[2]} payload=vgla1'
+        elif argv[1] == '--loader-identity':
+            output = 'HWRTXUP_ESP_GUID ' + '4' * 32
+        elif argv[1] == '--promote-loader-hex':
+            backup = int(self.read_fault != 'loader-backup')
+            output = (f'HWRTXUP_LOADER_PROMOTION_READBACK default=candidate backup={backup} staged=1 disarmed=1\n'
+                      'HWRTXUP_LOADER_PROMOTED verified=1 restart_required=1')
         elif argv[1] == '--promote':
             restart = int(not self.selection_is_running)
             output = (f'HWRTXUP_PROMOTED slot={self.promotion_slot} restart_required={restart} '
@@ -72,6 +78,43 @@ class SlotTests(unittest.TestCase):
         self.run.restart = Mock(return_value={'session': FRESH, 'guest': {'initrd_sha256': DIGEST}})
         self.run.payload_id = Mock(return_value='vgla1')
         self.run.status = Mock(return_value={'set': 'PREV2', 'trial': 'none', 'exit': 0})
+
+    def test_promote_loader_signs_the_pinned_target_and_requires_readback(self):
+        signed = Mock()
+        signed.sign.return_value.signature = b'Q' * 64
+        with patch.object(rtx, 'signing_key', return_value=signed):
+            result = self.run.promote_loader(SESSION, DIGEST, 'b' * 64, Path('local-key'))
+        self.assertEqual(result['state'], 'loader_promoted')
+        session, transaction, argv = self.bridge.launches[-1]
+        self.assertEqual(session, SESSION)
+        self.assertEqual(argv[1], '--promote-loader-hex')
+        request = bytes.fromhex(''.join(argv[2:]))
+        self.assertEqual(len(request), 208)
+        self.assertEqual(request[:16], bytes.fromhex('4' * 32))
+        self.assertEqual(request[16:48], BOOT.encode())
+        self.assertEqual(request[48:80], transaction.encode())
+        self.assertEqual(request[80:112], bytes.fromhex(DIGEST))
+        self.assertEqual(request[112:144], bytes.fromhex('b' * 64))
+        self.assertEqual(request[144:], b'Q' * 64)
+        signed.sign.assert_called_once_with(rtx.LOADER_PROMOTE_DOMAIN + request[:144])
+        self.run.restart.assert_not_called()
+
+    def test_promote_loader_rejects_a_stale_identity_before_signing(self):
+        self.bridge.read_fault = 'epoch'
+        with patch.object(rtx, 'signing_key') as signer:
+            with self.assertRaisesRegex(RuntimeError, 'attest'):
+                self.run.promote_loader(SESSION, DIGEST, 'b' * 64, Path('local-key'))
+            signer.assert_not_called()
+        self.assertEqual(len(self.bridge.launches), 1)
+
+    def test_promote_loader_readback_checks_the_independent_backup(self):
+        self.bridge.read_fault = 'loader-backup'
+        signed = Mock()
+        signed.sign.return_value.signature = b'Q' * 64
+        with patch.object(rtx, 'signing_key', return_value=signed):
+            result = self.run.promote_loader(SESSION, DIGEST, 'b' * 64, Path('local-key'))
+        self.assertEqual(result['state'], 'needs_inspection')
+        self.run.restart.assert_not_called()
 
     def test_list_reports_pin_rank_and_free_bytes_without_creating_receipt(self):
         self.assertEqual(self.run.list_slots(SESSION), slot_list())

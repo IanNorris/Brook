@@ -1264,6 +1264,120 @@ static FRESULT PrivateBootReadSmall(const char* path, void* bytes, UINT limit, U
     return read == FR_OK ? closed : read;
 }
 
+namespace {
+
+void RtxLoaderFilename(char (&name)[70], const uint8_t hash[32])
+{
+    static constexpr char hex[] = "0123456789ABCDEF";
+    name[0] = 'B';
+    for (unsigned i = 0; i < 32; ++i) {
+        name[1 + 2 * i] = hex[hash[i] >> 4];
+        name[2 + 2 * i] = hex[hash[i] & 15];
+    }
+    memcpy(name + 65, ".EFI", 5);
+}
+
+int CheckRtxLoader(const FF_OBJECT& entry, const uint8_t expected[32], FIL* copy = nullptr)
+{
+    if (entry.object.objsize < 512 || entry.object.objsize > (4u << 20) ||
+        entry.object.attr & AM_DIR)
+        return -FVFS_EINVAL;
+    FIL file{};
+    if (f_object_open(&entry, &file, FA_READ) != FR_OK) return -FVFS_EIO;
+    BrookSha256 hash{};
+    BrookShaInit(&hash);
+    int result = 0;
+    uint8_t bytes[1024];
+    for (FSIZE_t remaining = entry.object.objsize; remaining;) {
+        const UINT request = remaining < sizeof(bytes) ? remaining : sizeof(bytes);
+        UINT count = 0;
+        if (f_read(&file, bytes, request, &count) != FR_OK || count != request) {
+            result = -FVFS_EIO;
+            break;
+        }
+        if (remaining == entry.object.objsize && (bytes[0] != 'M' || bytes[1] != 'Z')) {
+            result = -FVFS_EINVAL;
+            break;
+        }
+        BrookShaAdd(&hash, bytes, count);
+        if (copy) {
+            UINT written = 0;
+            if (f_write(copy, bytes, count, &written) != FR_OK || written != count) {
+                result = -FVFS_EIO;
+                break;
+            }
+        }
+        remaining -= count;
+    }
+    if (f_close(&file) != FR_OK) return -FVFS_EIO;
+    uint8_t digest[32];
+    BrookShaFinish(&hash, digest);
+    return result ? result : BrookUpdateEqual(expected, digest, sizeof(digest)) ? 0 : -116;
+}
+
+} // namespace
+
+int FatFsPromoteRtxLoader(uint8_t pdrv, Device* device, const uint8_t expected[32],
+                          const uint8_t candidate[32])
+{
+    if (pdrv >= FF_VOLUMES || pdrv > 9 || BrookUpdateEqual(expected, candidate, 32))
+        return -FVFS_EINVAL;
+    return WithPrivateFeatureFat(pdrv, device, [&](FeatureFatJournal& files) {
+        char folder[] = "0:/EFI/BOOT";
+        folder[0] += pdrv;
+        DIR directory{};
+        if (f_opendir(&directory, folder) != FR_OK) return -FVFS_EIO;
+        FF_OBJECT parent{}, current{}, backup{}, staged{}, temporary{};
+        const auto opened = f_object_from_directory(&directory, &parent);
+        const auto closed = f_closedir(&directory);
+        if (opened != FR_OK || closed != FR_OK) return -FVFS_EIO;
+
+        char backupName[70], stagedName[70];
+        RtxLoaderFilename(backupName, expected);
+        RtxLoaderFilename(stagedName, candidate);
+        constexpr char defaultName[] = "BOOTX64.EFI";
+        constexpr char temporaryName[] = "PROMOTE.TMP";
+        if (f_object_lookup(&parent, defaultName, &current) != FR_OK ||
+            f_object_lookup(&parent, backupName, &backup) != FR_OK ||
+            f_object_lookup(&parent, stagedName, &staged) != FR_OK)
+            return -2;
+        if (current.object.sclust == backup.object.sclust ||
+            current.object.sclust == staged.object.sclust ||
+            staged.object.sclust == backup.object.sclust)
+            return -FVFS_EINVAL;
+        if (const int valid = CheckRtxLoader(current, expected)) return valid;
+        if (const int valid = CheckRtxLoader(backup, expected)) return valid;
+        if (const int valid = CheckRtxLoader(staged, candidate)) return valid;
+        const auto occupied = f_object_lookup(&parent, temporaryName, &temporary);
+        if (occupied != FR_NO_FILE) return occupied == FR_OK ? -16 : -FVFS_EIO;
+
+        FIL file{};
+        const auto created = f_object_create(&parent, temporaryName, &file, FA_WRITE);
+        if (created != FR_OK) return FrToErrno(created);
+        const int copied = CheckRtxLoader(staged, candidate, &file);
+        const auto finished = f_close(&file);
+        if (copied || finished != FR_OK || !FeatureFatJournal::Flush(&files)) {
+            (void)f_object_unlink(&parent, temporaryName);
+            return copied ? copied : -FVFS_EIO;
+        }
+        if (f_object_lookup(&parent, temporaryName, &temporary) != FR_OK ||
+            CheckRtxLoader(temporary, candidate)) {
+            (void)f_object_unlink(&parent, temporaryName);
+            return -FVFS_EIO;
+        }
+
+        // A failed publication may already have changed the default. Leave
+        // both independent copies and the temporary for read-only inspection.
+        if (f_object_exchange_file_data(&current, &temporary) != FR_OK) return -FVFS_EIO;
+        if (f_object_lookup(&parent, defaultName, &current) != FR_OK ||
+            CheckRtxLoader(current, candidate) || CheckRtxLoader(backup, expected))
+            return -FVFS_EIO;
+        if (f_object_unlink(&parent, temporaryName) != FR_OK || !FeatureFatJournal::Flush(&files))
+            return -FVFS_EIO;
+        return 0;
+    });
+}
+
 int FatFsAcceptLegacyBootTrial(uint8_t pdrv, Device* device, uint64_t revision) {
     if (pdrv >= FF_VOLUMES || pdrv > 9 || !revision) return -FVFS_EINVAL;
     return WithPrivateFeatureFat(pdrv, device, [&](FeatureFatJournal& files) {

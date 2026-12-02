@@ -415,6 +415,84 @@ FRESULT f_object_rename (const FF_OBJECT* old_parent, const TCHAR* old_name,
     FREE_NAMEBUFF();return res;
 }
 
+static FRESULT object_read_exchange_entry (FATFS* fs, const FF_OBJECT* file, BYTE* entry)
+{
+    if (!file->entry_sector || file->entry_offset % SZDIRE ||
+        file->entry_offset > SS(fs) - SZDIRE)
+        return FR_DENIED;
+    FRESULT result = move_window(fs, file->entry_sector);
+    if (result != FR_OK) return result;
+    memcpy(entry, fs->win + file->entry_offset, SZDIRE);
+    if (!entry[DIR_Name] || entry[DIR_Name] == DDEM || (entry[DIR_Attr] & (AM_VOL | AM_DIR | AM_RDO)) ||
+        !clst2sect(fs, file->object.sclust) || ld_clust(fs, entry) != file->object.sclust ||
+        !file->object.objsize || ld_32(entry + DIR_FileSize) != file->object.objsize)
+        return FR_DENIED;
+    return FR_OK;
+}
+
+static FRESULT object_write_exchange_sector (FATFS* fs, LBA_t sector)
+{
+    /* A write or flush failure has an unknown durable outcome. Drop the
+     * window so subsequent readback comes from the device. */
+    fs->winsect = (LBA_t)-1;
+    if (disk_write(fs->pdrv, fs->win, sector, 1) != RES_OK ||
+        disk_ioctl(fs->pdrv, CTRL_SYNC, 0) != RES_OK)
+        return FR_DISK_ERR;
+    return FR_OK;
+}
+
+/* Publish a fully flushed replacement of the default by switching one
+ * directory sector. The caller owns the private volume, a fresh short-name
+ * PROMOTE.TMP entry, and a separately verified boot backup. */
+FRESULT f_object_exchange_file_data (const FF_OBJECT* first, const FF_OBJECT* second)
+{
+    FATFS *fs, *other;
+    FRESULT result = object_validate(first, &fs);
+    if (result != FR_OK) return result;
+    result = object_validate(second, &other);
+    if (result != FR_OK) return result;
+    if (fs != other) return FR_INVALID_DRIVE;
+    if (first->parent_cluster != second->parent_cluster ||
+        first->object.sclust == second->object.sclust)
+        return FR_DENIED;
+    result = sync_window(fs);
+    if (result != FR_OK) return result;
+
+    BYTE first_entry[SZDIRE], second_entry[SZDIRE];
+    result = object_read_exchange_entry(fs, first, first_entry);
+    if (result != FR_OK) return result;
+    result = object_read_exchange_entry(fs, second, second_entry);
+    if (result != FR_OK) return result;
+    if (memcmp(first_entry, "BOOTX64 EFI", 11) || memcmp(second_entry, "PROMOTE TMP", 11))
+        return FR_DENIED;
+
+    const UINT data_size = SZDIRE - DIR_CrtTime10;
+    if (first->entry_sector == second->entry_sector) {
+        memcpy(fs->win + first->entry_offset + DIR_CrtTime10, second_entry + DIR_CrtTime10, data_size);
+        memcpy(fs->win + second->entry_offset + DIR_CrtTime10, first_entry + DIR_CrtTime10, data_size);
+        return object_write_exchange_sector(fs, first->entry_sector);
+    }
+
+    /* Detach the temporary before publishing it to ensure no allocation
+     * chain is referenced by two live directory entries. A cut after
+     * detachment can leave an orphan chain, but the default remains either
+     * the complete old file or the complete new file. Do not attempt a
+     * second mutation after an I/O error. */
+    fs->win[second->entry_offset] = DDEM;
+    result = object_write_exchange_sector(fs, second->entry_sector);
+    if (result != FR_OK) return result;
+    result = move_window(fs, first->entry_sector);
+    if (result != FR_OK) return result;
+    memcpy(fs->win + first->entry_offset + DIR_CrtTime10, second_entry + DIR_CrtTime10, data_size);
+    result = object_write_exchange_sector(fs, first->entry_sector);
+    if (result != FR_OK) return result;
+    result = move_window(fs, second->entry_sector);
+    if (result != FR_OK) return result;
+    memcpy(fs->win + second->entry_offset, second_entry, SZDIRE);
+    memcpy(fs->win + second->entry_offset + DIR_CrtTime10, first_entry + DIR_CrtTime10, data_size);
+    return object_write_exchange_sector(fs, second->entry_sector);
+}
+
 FRESULT f_object_image_map (FIL* fp, DWORD* table, UINT entries)
 {
 #if FF_USE_FASTSEEK

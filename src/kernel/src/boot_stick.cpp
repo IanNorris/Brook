@@ -10,6 +10,7 @@
 #include "boot_catalog_desktop.h"
 #include "boot_stick_inventory.h"
 #include "boot_features.h"
+#include "debug_epoch.h"
 #include "nv_gsp_live.h"
 #include "usb_system.h"
 #include "live_store_record.h"
@@ -1088,6 +1089,29 @@ static int StageRemoteFeature(uint64_t arg, bool (*copyIn)(void*, uint64_t, uint
     return result;
 }
 
+// Called under the transaction lock. Signature and boot binding are checked
+// before asking the disk gate for write access.
+static int PromoteRtxLoader(uint64_t arg, bool (*copyIn)(void*, uint64_t, uint64_t)) {
+    BrookRtxLoaderPromotion request{};
+    if (!copyIn(&request, arg, sizeof(request))) return -14;
+    if (!g_stickPresent || memcmp(request.partition_guid, g_stick.partitionGuid, sizeof(request.partition_guid)))
+        return -116;
+    char boot[33]{};
+    memcpy(boot, request.boot, sizeof(request.boot));
+    if (!DebugEpochMatches(boot)) return -116;
+    constexpr char domain[] = BROOK_RTX_LOADER_PROMOTE_DOMAIN;
+    constexpr auto signedBytes = sizeof(request) - sizeof(request.signature);
+    static_assert(signedBytes == 144);
+    uint8_t signedMessage[sizeof(domain) + signedBytes];
+    memcpy(signedMessage, domain, sizeof(domain));
+    memcpy(signedMessage + sizeof(domain), &request, signedBytes);
+    if (!BootVerifyRtxUpdateSignature(signedMessage, sizeof(signedMessage), request.signature))
+        return -13;
+    return WithPrivateFeatureEsp([&](uint8_t drive, Device* partition) {
+        return FatFsPromoteRtxLoader(drive, partition, request.current_sha256, request.candidate_sha256);
+    });
+}
+
 int BootStickIoctl(uint32_t cmd, uint64_t arg, bool (*copyOut)(uint64_t, const void*, uint64_t),
                    bool (*copyIn)(void*, uint64_t, uint64_t))
 {
@@ -1111,6 +1135,8 @@ int BootStickIoctl(uint32_t cmd, uint64_t arg, bool (*copyOut)(uint64_t, const v
         result = StoreCloseLocked();
     } else if (cmd == BROOK_IOCTL_BOOT_STICK_FEATURE_STAGE) {
         result = StageRemoteFeature(arg, copyIn);
+    } else if (cmd == BROOK_IOCTL_BOOT_STICK_LOADER_PROMOTE) {
+        result = PromoteRtxLoader(arg, copyIn);
     } else if (cmd == BROOK_IOCTL_BOOT_STICK_CATALOG) {
         const BrookBootStickCatalog catalog{g_catalog.id, g_catalog.trial};
         if (!g_enabled || g_catalog.platform != BROOK_BOOT_CATALOG_RTX || g_stick.set != 4) result = -19;

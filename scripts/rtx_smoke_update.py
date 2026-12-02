@@ -10,6 +10,7 @@
   unpin   --session S [--output DIR]
   push    --session S --files DIR --key KEY --output NEW_DIR [--restart [--confirm]]
   stage-loader --session S --files DIR --key KEY --output NEW_DIR
+  promote-loader --session S --current SHA --candidate SHA --key KEY --output NEW_DIR
   confirm --session S                     mark the running root set good (drop TRIAL.RUN)
   profile-bootstrap --session S --output DIR
   profile --session S --profile-plan DIR --public-key FILE --output DIR
@@ -40,6 +41,7 @@ sys.path[:0] = [str(ROOT / 'tools'), str(ROOT / 'tools/vm_bridge')]
 
 DOMAIN = b'BROOK-RTX-STICK-MANIFEST-V1\0'
 LOADER_DOMAIN = b'BROOK-RTX-LOADER-MANIFEST-V1\0'
+LOADER_PROMOTE_DOMAIN = b'BROOK-RTX-LOADER-PROMOTE-V1\0'
 SEED_LABEL = b'brook-rtx-stick-update-signing-v1\0'
 NAMES = ('EFI/BOOT/BOOTX64.EFI', 'KERNEL/BROOK.ELF', 'INITRD.IMG', 'BROOK.CFG', 'README.TXT', 'manifest.json', 'SET.BIN')
 UPDATE, STICK = 2, 3
@@ -221,6 +223,17 @@ def stream_set(host, port, operator, boot, tx, manifest, signature, blobs, *, ta
     return replies
 
 
+def loader_promotion_record(key, esp, boot, transaction, current, candidate):
+    for value, size in ((esp, 32), (boot, 32), (transaction, 32), (current, 64), (candidate, 64)):
+        if not re.fullmatch(f'[0-9a-f]{{{size}}}', value) or not any(c != '0' for c in value):
+            raise ValueError('invalid loader promotion identity or digest')
+    if current == candidate:
+        raise ValueError('the current and candidate loader hashes must differ')
+    body = bytes.fromhex(esp) + boot.encode('ascii') + transaction.encode('ascii')
+    body += bytes.fromhex(current) + bytes.fromhex(candidate)
+    return body + key.sign(LOADER_PROMOTE_DOMAIN + body).signature
+
+
 class JobWaitExpired(TimeoutError):
     def __init__(self, operation, observation):
         super().__init__(f'inspect guest job {operation}')
@@ -246,8 +259,8 @@ class Run:
         finally:
             os.close(directory)
 
-    def job(self, session, argv, predicate=lambda r: r.get('state') == 'completed', timeout=120, name='job', uid=0):
-        ident = uuid.uuid4().hex
+    def job(self, session, argv, predicate=lambda r: r.get('state') == 'completed', timeout=120, name='job', uid=0, ident=None):
+        ident = ident or uuid.uuid4().hex
         if name:
             self.save(**{name + '_id': ident})
         end = time.monotonic() + timeout
@@ -514,6 +527,38 @@ class Run:
                   slot_manifest=str(out) if out else None)
         return self.receipt
 
+    def promote_loader(self, session, current, candidate, key_file):
+        from boot_catalog_protocol import complete_job
+
+        data = self.bridge.load_session(session)
+        doctor = self.bridge.doctor(session)
+        if (data.get('auth_mode') != 'v3' or doctor.get('probe_stage') != 'verified' or
+                not doctor.get('reachable') or not doctor.get('identity_matches')):
+            raise RuntimeError('loader promotion requires a verified v3 boot session')
+        boot = data['guest_boot_id']
+        self.output.mkdir(parents=True, exist_ok=False, mode=0o700)
+        self.save(state='checking_identity', session=session, guest_boot_id=boot,
+                  current_sha256=current, candidate_sha256=candidate)
+        ident, identity = self.job(session, ['/boot/HWRTXUP.ELF', '--loader-identity'], name='identity_job')
+        fields = identity.get('stdout', {}).get('text', '').splitlines()
+        guid = [line.removeprefix('HWRTXUP_ESP_GUID ') for line in fields
+                if line.startswith('HWRTXUP_ESP_GUID ')]
+        if not complete_job(identity, session, boot, ident) or len(guid) != 1:
+            raise RuntimeError('could not attest the boot stick partition')
+        transaction = uuid.uuid4().hex
+        record = loader_promotion_record(signing_key(key_file), guid[0], boot, transaction, current, candidate)
+        self.save(state='prepared', esp_guid=guid[0], promotion_id=transaction)
+        payload = record.hex()
+        _, job = self.job(session, ['/boot/HWRTXUP.ELF', '--promote-loader-hex', payload[:208], payload[208:]],
+                          name='promotion_job', ident=transaction)
+        lines = job.get('stdout', {}).get('text', '').splitlines()
+        verified = (complete_job(job, session, boot, transaction) and
+                    'HWRTXUP_LOADER_PROMOTION_READBACK default=candidate backup=1 staged=1 disarmed=1' in lines and
+                    'HWRTXUP_LOADER_PROMOTED verified=1 restart_required=1' in lines)
+        self.save(state='loader_promoted' if verified else 'needs_inspection',
+                  readback=lines, job_exit=job.get('exit'), job_error=job.get('stderr', {}).get('text'))
+        return self.receipt
+
     def push(self, session, files, key_file, upload_port, restart, confirm, boot_timeout, tamper=None, *, loader=False):
         blobs, manifest = load_set(files)
         payload_id = manifest['payload_id']
@@ -704,6 +749,12 @@ def main():
     s.add_argument('--upload-port', type=int, default=1235)
     s.add_argument('--tamper', choices=['signature', 'file'], help=argparse.SUPPRESS)
     s.set_defaults(restart=False, confirm=False, boot_timeout_s=180)
+    s = sub.add_parser('promote-loader', help='attended promotion of an already staged EFI candidate')
+    s.add_argument('--session', required=True)
+    s.add_argument('--current', required=True, help='SHA-256 of the current default and its staged backup')
+    s.add_argument('--candidate', required=True, help='SHA-256 of the staged candidate')
+    s.add_argument('--key', type=Path, required=True)
+    s.add_argument('--output', type=Path, required=True)
     a = p.parse_args()
     if a.command == 'signer-public':
         print(signing_key(a.key).verify_key.encode().hex())
@@ -754,6 +805,25 @@ def main():
         receipt = run.store(a.session, a.store, a.key, a.first_lba, a.sectors, a.upload_port)
         print(json.dumps({k: receipt.get(k) for k in ('state', 'seconds', 'replies', 'slot_manifest', 'upload_error')}, indent=2))
         sys.exit(0 if receipt.get('state') == 'stored' else 1)
+    if a.command == 'promote-loader':
+        current, candidate = a.current.lower(), a.candidate.lower()
+        if not re.fullmatch(r'[0-9a-f]{64}', current) or not re.fullmatch(r'[0-9a-f]{64}', candidate):
+            p.error('loader hashes must be full hexadecimal SHA-256 digests')
+        if current == candidate:
+            p.error('the current and candidate loader hashes must differ')
+        if not sys.stdin.isatty():
+            p.error('loader promotion requires a local operator at the terminal')
+        print(f'Session {a.session}\nCurrent and backup {current}\nStaged candidate {candidate}')
+        try:
+            if input(f'Type {candidate} to promote the default EFI loader: ').strip() != candidate:
+                p.exit(1, 'Loader promotion cancelled.\n')
+            result = run.promote_loader(a.session, current, candidate, a.key)
+        except (EOFError, OSError, TimeoutError, ValueError, RuntimeError) as error:
+            if run.receipt:
+                run.save(state='needs_inspection', error=str(error))
+            p.exit(1, f'{error}\n')
+        print(json.dumps(result, indent=2))
+        sys.exit(0 if result['state'] == 'loader_promoted' else 1)
     if a.confirm and not a.restart:
         p.error('--confirm needs --restart (confirm a set only after it booted)')
     try:
