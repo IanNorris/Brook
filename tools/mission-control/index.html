@@ -1599,7 +1599,8 @@
   function syncDropMode(quiet) {
     const on = curThread === DROP; $('thread-read').hidden = on;
     const ready = dropKeyState === 'ready';
-    $('compose').hidden = on; $('compose-hint').hidden = on; $('dropform').hidden = !on || !ready;
+    // Messaging agents from the board is retired (2 Dec): Ian talks to agents via the coordinator. Threads are read-only; Drop stays.
+    $('compose').hidden = true; $('compose-hint').hidden = true; $('dropform').hidden = !on || !ready;
     if (on && !quiet) { dropUnseen.clear(); $('drop-note').hidden = true; loadDropDevices(); loadDrops(); }
     else if (!on) wipeRevealed();
     if (on && quiet) drawDrops();
@@ -1640,7 +1641,7 @@
     const shown = ordered.slice(0, VISIBLE_RECENT), hidden = ordered.slice(VISIBLE_RECENT);
     const archived = threadIds().filter(threadArchived).sort((a, b) => lastMsgMs(b) - lastMsgMs(a));
     const ro = curThread !== DROP && archived.includes(curThread);
-    $('compose').hidden = $('compose-hint').hidden = curThread === DROP || ro; if (curThread !== DROP) $('thread-read').hidden = ro;
+    $('compose').hidden = $('compose-hint').hidden = true; if (curThread !== DROP) $('thread-read').hidden = ro;
     const chip = (t) => {
       const b = el('button', null, threadLabel(t)); b.type = 'button'; b.setAttribute('aria-pressed', String(t === curThread)); b.title = threadLabel(t); b.dataset.thread = t;
       const n = unreadCount(t);
