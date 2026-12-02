@@ -45,3 +45,16 @@ static inline unsigned desktop_head_damage(const struct DesktopDamageSet *damage
     *out=result;
     return result.count;
 }
+
+/* A regional Glass plan the quad pass rejected (or could not plan) is redrawn
+ * as one full Glass frame, never handed to the software presenter (the
+ * 3b1e6846 policy: only conditions that end Glass on a head leave Glass).
+ * Returns 1 when draw was partial and is now the whole desktop; 0 when it was
+ * already full (the rejection is real). */
+static inline int desktop_glass_full_redraw(struct DesktopDamageSet *draw,int64_t width,int64_t height){
+    if(!draw || width<=0 || height<=0)return 0;
+    if(draw->count==1 && !draw->rects[0].left && !draw->rects[0].top &&
+       draw->rects[0].right==width && draw->rects[0].bottom==height)return 0;
+    draw->count=1;draw->rects[0]=(struct DesktopDamageRect){0,0,width,height};
+    return 1;
+}

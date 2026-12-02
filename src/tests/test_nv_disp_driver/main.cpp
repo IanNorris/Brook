@@ -637,6 +637,64 @@ static void TestGlassPerHeadDamage(){
     assert(NvGlassDamageFromRects(five,4,7680,2160,bad) && bad.extra==3);
 }
 
+// int30h model check of per-head regional rects with the extra Glass scanout
+// slot: each head rotates its CE destination through slots 1..2 (or 1..3 with
+// nv-glass-extra-scanout), sometimes skips a head (no damage), takes the
+// renderer's full-frame fallback (a regional present covering the desktop) and
+// loses a frame (serial gap). After every frame, every slot the head wrote
+// must equal the desktop wherever that slot is the one being scanned out.
+static void TestGlassPerHeadDamageExtraSlots(bool extra){
+    using namespace brook;
+    constexpr uint32_t HW=48,HH=24,W=2*HW;
+    const OutputRect heads[2]={{0,0,HW,HH},{int32_t(HW),0,HW,HH}};
+    static uint32_t desktop[HH][W];
+    static uint32_t slot[2][NvGlassDamageFrames::Slots][HH][HW];
+    NvGlassDamageFrames frames[2]{};
+    memset(desktop,0,sizeof(desktop));memset(slot,0xff,sizeof(slot));
+    uint32_t rng=0x2dec2026u;
+    auto rnd=[&](uint32_t n){rng^=rng<<13;rng^=rng>>17;rng^=rng<<5;return n?rng%n:0;};
+    const uint32_t lastSlot=extra?3:2;
+    int8_t front[2]={0,0};
+    uint64_t serial=0,acked=0;
+    unsigned unchanged=0,used3=0,fallbacks=0;
+    for(uint32_t n=1;n<=600;++n){
+        // Damage: up to two rectangles per head, or a full-frame fallback.
+        BrookGpuNvRect wire[BROOK_GPU_NV_REGIONAL_MAX_RECTS]{};uint32_t count=0;
+        const bool fallback=rnd(10)==0;
+        if(fallback){wire[0]={0,0,W,HH};count=1;++fallbacks;}
+        else for(uint32_t h=0;h<2;++h){
+            if(rnd(3)==0)continue; // this head is idle
+            const uint32_t x=rnd(HW-4),y=rnd(HH-4),w=1+rnd(HW-x),hgt=1+rnd(HH-y);
+            wire[count++]={h*HW+x,y,w,hgt};
+        }
+        if(!count){wire[0]={0,0,1,1};count=1;}
+        for(uint32_t i=0;i<count;++i)
+            for(uint32_t y=wire[i].y;y<wire[i].y+wire[i].height;++y)
+                for(uint32_t x=wire[i].x;x<wire[i].x+wire[i].width;++x)desktop[y][x]=n;
+        NvGlassDamageUpdate u{};
+        u.owner=7;u.display=3;u.serial=++serial;u.base=acked;
+        if(rnd(50)==0)u.base=acked?acked-1:0; // a lost frame: the next one repairs fully
+        assert(NvGlassDamageFromRects(wire,count,W,HH,u));
+        for(uint32_t h=0;h<2;++h){
+            auto& age=frames[h];
+            const DamageRect change=age.Changed(u,heads[h]);
+            if(change.empty()){age.Commit(u,-1,change);++unchanged;continue;}
+            int8_t bb;do bb=int8_t(1+rnd(lastSlot));while(bb==front[h]);
+            used3+=bb==3;
+            const DamageRect copy=age.Repair(u,heads[h],uint32_t(bb),change);
+            for(int32_t y=copy.y0;y<copy.y1;++y)
+                for(int32_t x=copy.x0;x<copy.x1;++x)slot[h][bb][y][x]=desktop[y][heads[h].x+x];
+            age.Commit(u,bb,change);
+            front[h]=bb;
+        }
+        acked=u.serial;
+        for(uint32_t h=0;h<2;++h)if(front[h])
+            for(uint32_t y=0;y<HH;++y)for(uint32_t x=0;x<HW;++x)
+                assert(slot[h][front[h]][y][x]==desktop[y][heads[h].x+x]);
+    }
+    assert(unchanged && fallbacks && (extra?used3>0:used3==0));
+}
+
 static void TestGlassRegionalAcknowledgement(){
     using namespace brook;
     const OutputRect left{0,0,3840,2160},right{3840,0,3840,2160};
@@ -737,6 +795,8 @@ int main(){
     TestGlassLayoutAndLease();
     TestGlassDamageFrames();
     TestGlassPerHeadDamage();
+    TestGlassPerHeadDamageExtraSlots(false);
+    TestGlassPerHeadDamageExtraSlots(true);
     TestGlassRegionalAcknowledgement();
     TestLateWindowUpdateKeepsFront();
     TestStaticBar1Fallback();

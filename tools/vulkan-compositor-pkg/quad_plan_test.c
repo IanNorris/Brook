@@ -4,6 +4,7 @@
 #include "quad_plan.h"
 #include "quad_reference.h"
 #include "gpu_output_abi.h"
+#include "desktop_head_damage.h"
 #include <stdio.h>
 #include <stdlib.h>
 
@@ -198,7 +199,55 @@ static int dual_4k_scene(void){
     puts("QUAD_PLAN_DUAL_4K_PASS");
     return 0;
 }
+/* int30g overnight: with nv-glass-regional-draw, 783e7848 split the damage
+ * into one rectangle per output (meters on head 0, a window on head 1). The
+ * Glass (optimal output) quad pass accepted only one region, so every such
+ * frame was BROOK_VK_REJECTED (DESKTOP_NV_GLASS_QUAD_REJECTED result=0, then
+ * errno 95 at nv_quad_submit and software-presenter frames). */
+static int per_head_regional_plan(void){
+    enum { HEAD_W=3840,W=HEAD_W*2,H=2160 };
+    uint32_t scene[BROOK_VK_SCENE_HEADER+2*BROOK_VK_LAYER_WORDS]={W,H,2,0};
+    set_layer(scene,0,&(struct BrookVkSceneLayer){0,W,W,H,0,0,W,H,0,0,W,H,0,0,W,H,255});
+    set_layer(scene,1,&(struct BrookVkSceneLayer){0,640,640,480,0,0,640,480,3900,80,640,480,0,0,W,H,255});
+    const struct DesktopDamageRect heads[2]={{0,0,HEAD_W,H},{HEAD_W,0,W,H}};
+    struct DesktopDamageSet damage={0},draw={0};
+    desktop_damage_add(&damage,(struct DesktopDamageRect){3600,2100,3800,2140},W,H);
+    desktop_damage_add(&damage,(struct DesktopDamageRect){3900,80,4500,480},W,H);
+    CHECK(desktop_head_damage(&damage,heads,2,&draw)==2);
+    static struct QuadPlan plan;
+    CHECK(quad_plan_build_auto(scene,sizeof(scene)/4,NULL,&draw,1,&plan));
+    CHECK(plan.regionCount==2);
+    /* The int30g rule (regionCount must be 1) rejected exactly this plan. */
+    CHECK(plan.regionCount!=1);
+    CHECK(quad_plan_optimal_output_valid(&plan,1));
+    for(uint32_t i=0;i<draw.count;++i){const struct DesktopDamageRect *r=&draw.rects[i];
+        CHECK(plan.regions[i].x0==r->left && plan.regions[i].y0==r->top &&
+              plan.regions[i].x1==r->right && plan.regions[i].y1==r->bottom);}
+    /* Regions stay disjoint: nothing between them is cleared or copied. */
+    CHECK(quad_rect_empty(quad_rect_intersect(plan.regions[0],plan.regions[1])));
+    /* Without regional output only a full frame is accepted. */
+    CHECK(!quad_plan_optimal_output_valid(&plan,0));
+    const struct DesktopDamageSet full={1,{{0,0,W,H}}};
+    CHECK(quad_plan_build_auto(scene,sizeof(scene)/4,NULL,&full,1,&plan));
+    CHECK(quad_plan_optimal_output_valid(&plan,0) && quad_plan_optimal_output_valid(&plan,1));
+    /* A one-head damage set stays one region. */
+    struct DesktopDamageSet one={0};
+    desktop_damage_add(&one,(struct DesktopDamageRect){10,10,20,20},W,H);
+    CHECK(desktop_head_damage(&one,heads,2,&draw)==1);
+    CHECK(quad_plan_build_auto(scene,sizeof(scene)/4,NULL,&draw,1,&plan));
+    CHECK(quad_plan_optimal_output_valid(&plan,1) && !quad_plan_optimal_output_valid(&plan,0));
+    /* Four heads (the wire maximum). */
+    const struct DesktopDamageRect quad[4]={{0,0,1920,1080},{1920,0,3840,1080},{0,1080,1920,2160},{1920,1080,3840,2160}};
+    struct DesktopDamageSet corners={0};
+    desktop_damage_add(&corners,(struct DesktopDamageRect){1900,1060,1940,1100},W,H);
+    CHECK(desktop_head_damage(&corners,quad,4,&draw)==4);
+    CHECK(quad_plan_build_auto(scene,sizeof(scene)/4,NULL,&draw,1,&plan));
+    CHECK(plan.regionCount==4 && quad_plan_optimal_output_valid(&plan,1));
+    puts("QUAD_PLAN_PER_HEAD_REGIONAL_PASS");
+    return 0;
+}
 int main(void){
+    if(per_head_regional_plan())return 1;
     if(dual_4k_scene())return 1;
     if(desktop_scene())return 1;
     if(game_over_idle())return 1;

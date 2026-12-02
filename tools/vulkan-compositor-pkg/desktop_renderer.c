@@ -53,7 +53,7 @@ struct nv_gem_new {struct nv_gem_info info;uint32_t channel_hint,align;};
 enum { NV_GEM_VRAM=2, NV_GEM_GART=4, NV_GEM_MAPPABLE=8 };
 _Static_assert(sizeof(struct nv_gem_new)==48,"Nouveau GEM_NEW ABI");
 static int g_nvGlass,g_nvTimingVerbose,g_nvFullscreenCopy,g_nvRegionalDraw,g_nvRegionalRects;
-static uint64_t g_nvPresentSequence,g_nvPresentedSequence;
+static uint64_t g_nvPresentSequence,g_nvPresentedSequence,g_nvRegionalFallbacks;
 #define NV_GLASS_TIMING_INTERVAL_NS 5000000000ull
 #define DESKTOP_NV_UNTRACKED_BYTES (4u<<20)
 static struct {
@@ -1802,8 +1802,20 @@ static int render_frame(int drm,struct RenderContext *ctx,uint32_t *visible,uint
         }
         // The context owns one stable output BO. CE consumes it synchronously.
         const struct BrookVkQuadSource output={{ctx->output,-1,width,height,0,width,ctx->outputBytes},1};
+        int fullRedraw=0;
+nv_quad_replan:
         stage="nv_quad_plan";
-        if(!quad_plan_build_auto(scene,words,holes,&draw,g_quadOcclusion,ctx->plan)){errno=ENOTSUP;goto done;}
+        if(!quad_plan_build_auto(scene,words,holes,&draw,g_quadOcclusion,ctx->plan)){
+            if(!fullRedraw && desktop_glass_full_redraw(&draw,width,height)){
+                fullRedraw=1;
+                if(!(g_nvRegionalFallbacks++%100))
+                    fprintf(stderr,"DESKTOP_NV_GLASS_REGIONAL_FALLBACK stage=%s count=%llu\n",stage,
+                        (unsigned long long)g_nvRegionalFallbacks);
+                area=draw.rects[0];drawPixels=(uint64_t)width*height;
+                goto nv_quad_replan;
+            }
+            errno=ENOTSUP;goto done;
+        }
         stage="nv_quad_submit";
         statsSubmitStart=monotonic_ns();
         struct BrookVkQuadSnapshot snapshots[BROOK_VK_MAX_LAYERS]={0};
@@ -1843,6 +1855,17 @@ static int render_frame(int drm,struct RenderContext *ctx,uint32_t *visible,uint
             }
             for(unsigned i=0;i<count;++i)if(directOffer[i]){
                 result=2;g_appWakeNs=monotonic_ns()+2000000ull;goto done;
+            }
+            if(!fullRedraw && desktop_glass_full_redraw(&draw,width,height)){
+                fullRedraw=1;
+                /* A rejected regional plan becomes a full Glass frame (same
+                 * serial and base), not a software-presenter frame. */
+                if(!(g_nvRegionalFallbacks++%100))
+                    fprintf(stderr,"DESKTOP_NV_GLASS_REGIONAL_FALLBACK stage=%s count=%llu\n",stage,
+                        (unsigned long long)g_nvRegionalFallbacks);
+                area=draw.rects[0];
+                drawPixels=(uint64_t)width*height;
+                goto nv_quad_replan;
             }
             fprintf(stderr,"DESKTOP_NV_GLASS_QUAD_REJECTED result=%d\n",brook_vk_quad_pass_last_result(ctx->quad));
             errno=ENOTSUP;

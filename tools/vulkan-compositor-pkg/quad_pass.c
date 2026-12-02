@@ -936,10 +936,7 @@ static BrookVkResult quad_pass_submit(BrookVkQuadPass *p,const uint32_t *scene,s
        output->buffer.width!=scene[0] || output->buffer.height!=scene[1] || (!plan->drawCount && !plan->clearCount) ||
        plan->drawCount>QUAD_PLAN_MAX_DRAWS || plan->clearCount>QUAD_PLAN_MAX_CLEARS ||
        !rect_inside(plan->bounds,scene[0],scene[1]))return BROOK_VK_REJECTED;
-    if(p->optimalOutput && (plan->regionCount!=1 ||
-        (!p->regionalOutput && (plan->bounds.x0 || plan->bounds.y0 ||
-         (uint32_t)plan->bounds.x1!=scene[0] || (uint32_t)plan->bounds.y1!=scene[1]))))
-        return BROOK_VK_REJECTED;
+    if(p->optimalOutput && !quad_plan_optimal_output_valid(plan,p->regionalOutput))return BROOK_VK_REJECTED;
     const uint64_t outputLast=((uint64_t)(output->buffer.height-1u)*output->buffer.strideWords+output->buffer.width)*4u;
     if(outputLast>output->buffer.allocationBytes)return BROOK_VK_REJECTED;
     size_t sizes[BROOK_VK_MAX_LAYERS];
@@ -1142,8 +1139,11 @@ static BrookVkResult quad_pass_submit(BrookVkQuadPass *p,const uint32_t *scene,s
         VkClearRect rects[QUAD_PLAN_MAX_CLEARS];
         for(uint32_t i=0;i<plan->clearCount;++i){const struct QuadRect r=plan->clears[i];
             rects[i]=(VkClearRect){{{r.x0,r.y0},{(uint32_t)(r.x1-r.x0),(uint32_t)(r.y1-r.y0)}},0,1};}
-        if(p->optimalOutput)rects[0]=(VkClearRect){render.renderArea,0,1};
-        vkCmdClearAttachments(p->command,1,&clear,p->optimalOutput?1u:plan->clearCount,rects);
+        /* Optimal output: clear every region (the whole render area when there
+         * is one); pixels between regions keep the retained output's values. */
+        if(p->optimalOutput)for(uint32_t i=0;i<plan->regionCount;++i){const struct QuadRect r=plan->regions[i];
+            rects[i]=(VkClearRect){{{r.x0,r.y0},{(uint32_t)(r.x1-r.x0),(uint32_t)(r.y1-r.y0)}},0,1};}
+        vkCmdClearAttachments(p->command,1,&clear,p->optimalOutput?plan->regionCount:plan->clearCount,rects);
     }
     vkCmdBindDescriptorSets(p->command,VK_PIPELINE_BIND_POINT_GRAPHICS,p->layout,1,1,&target->set,0,NULL);
     if(glass)vkCmdBindDescriptorSets(p->command,VK_PIPELINE_BIND_POINT_GRAPHICS,p->layout,2,1,&p->atlasSample[QUAD_BACKDROP_FINAL],0,NULL);
@@ -1199,13 +1199,16 @@ static BrookVkResult quad_pass_submit(BrookVkQuadPass *p,const uint32_t *scene,s
             .srcQueueFamilyIndex=VK_QUEUE_FAMILY_EXTERNAL,.dstQueueFamilyIndex=p->family,.buffer=p->frameOutput,.size=VK_WHOLE_SIZE};
         vkCmdPipelineBarrier(p->command,VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,VK_PIPELINE_STAGE_TRANSFER_BIT,
             0,0,NULL,1,&transfer,1,&color);
-        const VkBufferImageCopy copy={
-            .bufferOffset=((uint64_t)bounds.y0*output->buffer.strideWords+(uint32_t)bounds.x0)*4,
-            .bufferRowLength=output->buffer.strideWords,
-            .imageSubresource={.aspectMask=VK_IMAGE_ASPECT_COLOR_BIT,.layerCount=1},
-            .imageOffset={bounds.x0,bounds.y0,0},
-            .imageExtent={render.renderArea.extent.width,render.renderArea.extent.height,1}};
-        vkCmdCopyImageToBuffer(p->command,target->image,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,p->frameOutput,1,&copy);
+        VkBufferImageCopy copies[QUAD_PLAN_MAX_CLEARS];
+        for(uint32_t i=0;i<plan->regionCount;++i){const struct QuadRect r=plan->regions[i];
+            copies[i]=(VkBufferImageCopy){
+                .bufferOffset=((uint64_t)r.y0*output->buffer.strideWords+(uint32_t)r.x0)*4,
+                .bufferRowLength=output->buffer.strideWords,
+                .imageSubresource={.aspectMask=VK_IMAGE_ASPECT_COLOR_BIT,.layerCount=1},
+                .imageOffset={r.x0,r.y0,0},
+                .imageExtent={(uint32_t)(r.x1-r.x0),(uint32_t)(r.y1-r.y0),1}};}
+        vkCmdCopyImageToBuffer(p->command,target->image,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,p->frameOutput,
+                               plan->regionCount,copies);
         transfer.srcAccessMask=VK_ACCESS_TRANSFER_WRITE_BIT;
         transfer.dstAccessMask=0;
         transfer.srcQueueFamilyIndex=p->family;

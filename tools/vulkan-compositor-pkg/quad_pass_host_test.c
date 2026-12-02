@@ -752,8 +752,30 @@ static void optimal_output(void)
         }
         CHECK(out.map[y*PITCH+x]==expected);
     }
+    /* Per-output regional damage (783e7848): two disjoint regions, one per
+     * "head". int30g rejected this plan; now both regions are drawn and
+     * copied, and the pixels between them keep the retained output. */
+    const struct DesktopDamageSet heads={2,{{2,3,9,8},{40,30,58,45}}};
+    CHECK(quad_plan_build_auto(scene,sizeof(scene)/4,NULL,&heads,1,&plan));
+    CHECK(plan.regionCount==2);
+    gem_cpu(&out,0);
+    uint32_t *before=malloc((size_t)PITCH*H*4);CHECK(before);
+    memcpy(before,out.map,(size_t)PITCH*H*4);
+    gem_cpu(&src,1);
+    for(unsigned y=0;y<H;++y)
+        for(unsigned x=0;x<W;++x)
+            src.map[SOURCE_OFFSET+y*SOURCE_PITCH+x]^=0x00123456u;
+    snapshots[0].version++;
+    CHECK(brook_vk_quad_pass_submit_snapshots(quad,scene,sizeof(scene)/4,&input,1,&target,&plan,NULL,NULL,snapshots)==BROOK_VK_PENDING);
+    CHECK(brook_vk_quad_pass_wait(quad,5000000000ull)==BROOK_VK_COMPLETE);
+    gem_cpu(&out,0);
+    for(unsigned y=0;y<H;++y)for(unsigned x=0;x<PITCH;++x){
+        const int inside=(x>=2 && x<9 && y>=3 && y<8) || (x>=40 && x<58 && y>=30 && y<45);
+        CHECK(out.map[y*PITCH+x]==(inside?src.map[SOURCE_OFFSET+y*SOURCE_PITCH+x]:before[y*PITCH+x]));
+    }
+    free(before);
     gem_free(&out);gem_free(&src);
-    printf("QUAD_HOST_OPTIMAL_OUTPUT_PASS full and regional output with padded stride\n");
+    printf("QUAD_HOST_OPTIMAL_OUTPUT_PASS full, regional and per-head regional output with padded stride\n");
 }
 int main(int argc,char **argv){
     if(argc>1 && !strcmp(argv[1],"--blur-layout")){blur_test_layout();blur_shimmer_reference();return 0;}

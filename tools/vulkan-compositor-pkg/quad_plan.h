@@ -34,6 +34,7 @@ struct QuadPlan {
     uint64_t damagePixels,pixelsShaded,clearPixels;
     struct QuadRect bounds;
     uint8_t used[BROOK_VK_MAX_LAYERS];
+    struct QuadRect regions[QUAD_PLAN_MAX_CLEARS]; /* the damage rectangles, in order */
     struct QuadRect clears[QUAD_PLAN_MAX_CLEARS];
     struct QuadDraw draws[QUAD_PLAN_MAX_DRAWS];
 };
@@ -102,7 +103,7 @@ static inline int quad_plan_build(const uint32_t *scene,size_t words,const struc
     for(uint32_t i=0;i<count;++i)bounds[i]=quad_layer_bounds(scene+BROOK_VK_SCENE_HEADER+i*BROOK_VK_LAYER_WORDS,width,height);
     uint8_t base[QUAD_PLAN_MAX_CLEARS];
     for(uint32_t r=0;r<damage->count;++r){
-        const struct QuadRect d=rects[r];plan->damagePixels+=quad_rect_area(d);
+        const struct QuadRect d=rects[r];plan->damagePixels+=quad_rect_area(d);plan->regions[r]=d;
         if(d.x0<plan->bounds.x0)plan->bounds.x0=d.x0;
         if(d.y0<plan->bounds.y0)plan->bounds.y0=d.y0;
         if(d.x1>plan->bounds.x1)plan->bounds.x1=d.x1;
@@ -140,6 +141,21 @@ static inline int quad_plan_build(const uint32_t *scene,size_t words,const struc
     return 1;
 }
 /* Retry without occlusion when the occluded plan does not fit. */
+/* Optimal-tiling (Glass) output: the quad pass renders into its own image and
+ * copies the plan's regions into the linear output buffer. Without regional
+ * output only one full-frame region is allowed. With it, every region is
+ * cleared, drawn and copied on its own (per-output damage on a two-head
+ * desktop is one rectangle per head; int30g rejected those plans because only
+ * one region was accepted, and the renderer fell back to the software
+ * presenter). Pixels between regions are neither cleared nor copied. */
+static inline int quad_plan_optimal_output_valid(const struct QuadPlan *plan,int regional){
+    if(!plan || !plan->regionCount || plan->regionCount>QUAD_PLAN_MAX_CLEARS)return 0;
+    for(uint32_t i=0;i<plan->regionCount;++i)
+        if(quad_rect_empty(plan->regions[i]) || !quad_rect_contains(plan->bounds,plan->regions[i]))return 0;
+    if(regional)return 1;
+    return plan->regionCount==1 && !plan->bounds.x0 && !plan->bounds.y0 &&
+           (uint32_t)plan->bounds.x1==plan->width && (uint32_t)plan->bounds.y1==plan->height;
+}
 static inline int quad_plan_build_auto(const uint32_t *scene,size_t words,const struct QuadRect *holes,
                                        const struct DesktopDamageSet *damage,int occlusion,struct QuadPlan *plan){
     return quad_plan_build(scene,words,holes,damage,occlusion,plan) ||

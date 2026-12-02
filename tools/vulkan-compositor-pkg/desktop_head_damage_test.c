@@ -39,6 +39,14 @@ int main(void){
     const struct DesktopDamageRect narrow[1]={{0,0,3840,2160}};
     assert(desktop_head_damage(&seam,narrow,1,&out)==0);
     assert(desktop_head_damage(&seam,heads,0,&out)==0);
+    /* A rejected regional plan is redrawn as one full Glass frame, once. */
+    struct DesktopDamageSet redraw=out;redraw.count=2;
+    assert(desktop_glass_full_redraw(&redraw,7680,2160)==1);
+    assert(redraw.count==1 && !redraw.rects[0].left && !redraw.rects[0].top &&
+           redraw.rects[0].right==7680 && redraw.rects[0].bottom==2160);
+    assert(desktop_glass_full_redraw(&redraw,7680,2160)==0);
+    struct DesktopDamageSet small={1,{{0,0,100,100}}};
+    assert(desktop_glass_full_redraw(&small,7680,2160)==1 && small.rects[0].right==7680);
     puts("DESKTOP_HEAD_DAMAGE_PASS");
     return 0;
 }
