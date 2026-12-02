@@ -10,11 +10,17 @@ import argparse,hashlib,json,os,shutil,subprocess,sys,uuid
 from pathlib import Path
 from bridge_keyless_image import require_keyless_image
 ROOT=Path(__file__).resolve().parents[1];sys.path.insert(0,str(ROOT/'tools'))
-from hardware_update_protocol import record,KERNEL_MAX,INITRD_MAX
+from hardware_update_protocol import record,kernel_capacity,INITRD_MAX,KERNEL_16M_MARKER
 p=argparse.ArgumentParser(description=__doc__)
 p.add_argument('--recovery-probe',type=Path,required=True);p.add_argument('--scratch-probe',type=Path,required=True)
 p.add_argument('--output',type=Path,required=True);p.add_argument('--build',type=Path,default=ROOT/'build/release')
+p.add_argument('--kernel-slot-mib', type=int, choices=(8,16), default=8)
 a=p.parse_args();recovery=a.recovery_probe.resolve(strict=True);scratch=a.scratch_probe.resolve(strict=True);out=a.output.resolve();build=a.build.resolve(strict=True)
+kernel_max = kernel_capacity(a.kernel_slot_mib)
+if a.kernel_slot_mib == 16 and KERNEL_16M_MARKER not in (build/'bootloader/BOOTX64.efi').read_bytes():
+    p.error('The selected EFI loader does not advertise 16 MiB kernel support')
+if (recovery/'payload/KERNEL/BROOK.ELF').stat().st_size > kernel_max:
+    p.error('Recovery kernel exceeds the selected slot capacity')
 if not os.environ.get('MUSL_CC'):p.error('Run inside nix-shell with MUSL_CC')
 def run(*cmd):subprocess.run(list(map(str,cmd)),check=True,cwd=ROOT,stdin=subprocess.DEVNULL)
 def sha(path):
@@ -51,7 +57,7 @@ for file in (marker,identity):run('mcopy','-o','-i',maintenance,file,'::ETC/'+fi
 kernel=(out/'payload/KERNEL/BROOK.ELF').read_bytes();initrd=maintenance.read_bytes()
 selection=record(1,0,kernel,initrd)
 for slot in 'AB':
-    for name,capacity,data in [('KERNEL.ELF',KERNEL_MAX,kernel if slot=='A' else b''),('INITRD.IMG',INITRD_MAX,initrd if slot=='A' else b'')]:
+    for name,capacity,data in [('KERNEL.ELF',kernel_max,kernel if slot=='A' else b''),('INITRD.IMG',INITRD_MAX,initrd if slot=='A' else b'')]:
         with (updates/slot/name).open('wb') as f:f.write(data);f.truncate(capacity)
 (updates/'SELECT0.BIN').write_bytes(selection);(updates/'SELECT1.BIN').write_bytes(bytes(128))
 # Include the already-tested nonce gate so hardware writes can be checked before

@@ -5,7 +5,13 @@
 typedef __SIZE_TYPE__ BrookUpdateSize;
 #define BROOK_UPDATE_RECORD_BYTES 128u
 #define BROOK_UPDATE_ONLINE_SLOTS 3u
-#define BROOK_UPDATE_KERNEL_MAX (8u * 1024u * 1024u)
+#define BROOK_UPDATE_LEGACY_KERNEL_MAX (8u * 1024u * 1024u)
+#ifndef BROOK_UPDATE_KERNEL_MAX
+#define BROOK_UPDATE_KERNEL_MAX (16u * 1024u * 1024u)
+#endif
+#define BROOK_UPDATE_KERNEL_16M_MARKER "BROOK-UPDATE-KERNEL-16M-1"
+#define BROOK_UPDATE_UTF16_LITERAL(value) BROOK_UPDATE_UTF16_LITERAL_(value)
+#define BROOK_UPDATE_UTF16_LITERAL_(value) u##value
 #define BROOK_UPDATE_INITRD_MAX (64u * 1024u * 1024u)
 static inline uint32_t BrookUpdateGet32(const uint8_t* p) {
     return (uint32_t)p[0]|(uint32_t)p[1]<<8|(uint32_t)p[2]<<16|(uint32_t)p[3]<<24;

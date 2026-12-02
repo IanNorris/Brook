@@ -35,12 +35,16 @@ import stat
 import struct
 import subprocess
 import tempfile
+import sys
 
 from bridge_keyless_image import require_keyless_disk, require_keyless_image
 from bridge_operator_policy import validate_operator_policy
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
+from hardware_update_protocol import KERNEL_16M_MARKER, KERNEL_MAX, LEGACY_KERNEL_MAX
+
 NAMES = ("KERNEL/BROOK.ELF", "INITRD.IMG", "BROOK.CFG", "EFI/BOOT/BOOTX64.EFI")
-LIMITS = (8 << 20, 64 << 20, 1024, 4 << 20)
+LIMITS = (KERNEL_MAX, 64 << 20, 1024, 4 << 20)
 CONFIG = b"# Brook v3 USB maintenance\nUPDATE_SLOTS=0\nRECOVERY_MENU=0\n"
 FORMAT = "brook-usb-maintenance-v3"
 STAGE = "BRKNEW"
@@ -301,6 +305,8 @@ def file_set(payload):
         result[name] = value
     if not result[NAMES[0]].startswith(b"\x7fELF") or not result[NAMES[-1]].startswith(b"MZ"):
         raise ValueError("Expected an ELF kernel and a PE executable")
+    if len(result[NAMES[0]]) > LEGACY_KERNEL_MAX and KERNEL_16M_MARKER not in result[NAMES[-1]]:
+        raise ValueError("A kernel above 8 MiB requires the paired 16 MiB EFI loader")
     if result["BROOK.CFG"] != CONFIG:
         raise ValueError("Expected the fixed maintenance boot and FAT protection marker")
     # Check exactly the bytes retained for apply. The input directory may be

@@ -9,7 +9,7 @@ import argparse,hashlib,json,os,shutil,socket,struct,subprocess,sys,time,uuid
 from pathlib import Path
 from test_hardware_power import Qmp,Rpc
 ROOT=Path(__file__).resolve().parents[1];sys.path.insert(0,str(ROOT/'tools'))
-from hardware_update_protocol import record,KERNEL_MAX,INITRD_MAX
+from hardware_update_protocol import record,LEGACY_KERNEL_MAX,INITRD_MAX
 p=argparse.ArgumentParser(description=__doc__)
 p.add_argument('--desktop',required=True,type=Path);p.add_argument('--maintenance',required=True,type=Path);p.add_argument('--output',required=True,type=Path)
 p.add_argument('--width',type=int,default=1920);p.add_argument('--height',type=int,default=1080)
@@ -133,7 +133,7 @@ if a.installer_source:
         marker=out/'INSTCMP.OK';marker.write_text('test-only compact source\n')
         run('mcopy','-o','-i',str(disk)+'@@1048576',marker,'::INSTCMP.OK')
 kernel=(desktop/'kernel.elf').read_bytes();initrd=(desktop/'INITRD.IMG').read_bytes()
-for name,capacity,data in [('KERNEL.ELF',KERNEL_MAX,kernel),('INITRD.IMG',INITRD_MAX,initrd)]:
+for name,capacity,data in [('KERNEL.ELF',LEGACY_KERNEL_MAX,kernel),('INITRD.IMG',INITRD_MAX,initrd)]:
     path=out/name
     with path.open('wb') as f:f.write(data);f.truncate(capacity)
     run('mcopy','-o','-i',str(disk)+'@@1048576',path,'::UPDATES/B/'+name)

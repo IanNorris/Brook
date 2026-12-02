@@ -19,7 +19,7 @@ import sys
 from hardware_recovery_fsck import validate_checker
 from prepare_ssd_recovery_pair import read_regular
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'tools'))
-from hardware_update_protocol import record
+from hardware_update_protocol import kernel_capacity, record
 
 CHECKER_SHA='99cc8160e7a076ecd9cb04e13bdbe71c4aad4c64bfdc43ea83a016c8fee9d5e3'
 E2FSCK_SHA='acc6dee6fb21afd670d052617b665588070d536e2e73b5c4f95db11f98922268'
@@ -47,7 +47,7 @@ def selector(data,kind):
     return disk,part,first,count,extra
 
 
-def prepare(build,kernel_hash,checker,validator,controller,disk,esp,data,profile,out,automatic=False,e2fsck=None,recovery_network=False,module_abi=None,network_hash=None,compact_initrd=False,tiny_initrd=False):
+def prepare(build,kernel_hash,checker,validator,controller,disk,esp,data,profile,out,automatic=False,e2fsck=None,recovery_network=False,module_abi=None,network_hash=None,compact_initrd=False,tiny_initrd=False,kernel_slot_mib=8):
     if profile not in ('physical','qemu-fixture'):raise ValueError('unsupported inventory profile')
     if compact_initrd and tiny_initrd:raise ValueError('choose one initrd size')
     if bool(e2fsck)!=automatic:raise ValueError('automatic recovery requires the pinned ext2 checker')
@@ -107,7 +107,7 @@ def prepare(build,kernel_hash,checker,validator,controller,disk,esp,data,profile
         observed=[(op,value) for op,value in defines if value.split('=')[0] in protected]
         if len(observed)!=len(expected) or set(observed)!={('-D',key+'=1') for key in expected}:
             raise ValueError('unsafe compile flags in '+name)
-    kernel=read_regular(build/'BROOK.elf',8*1024*1024)
+    kernel=read_regular(build/'BROOK.elf',kernel_capacity(kernel_slot_mib))
     if not re.fullmatch('[0-9a-f]{64}',kernel_hash) or sha(kernel)!=kernel_hash:raise ValueError('kernel digest mismatch')
     subprocess.run([str(validator)],input=kernel,check=True)
     checker_info=validate_checker(checker)
@@ -172,8 +172,9 @@ def main():
     p.add_argument('--network-module-sha256',help='Required expected SHA-256 of the selected build network module')
     p.add_argument('--compact-initrd',action='store_true',help='Use a 16 MiB FAT initrd for limited ESP space')
     p.add_argument('--tiny-initrd',action='store_true',help='Use an 8 MiB FAT initrd for limited ESP space')
+    p.add_argument('--kernel-slot-mib', type=int, choices=(8, 16), default=8)
     a=p.parse_args();print(json.dumps(prepare(a.kernel_build,a.kernel_sha256,a.checker,a.elf_validator,a.controller,a.disk,
-                                               a.esp_selector,a.data_selector,a.profile,a.output,a.automatic,a.e2fsck,a.recovery_network,a.module_abi,a.network_module_sha256,a.compact_initrd,a.tiny_initrd),indent=2))
+                                               a.esp_selector,a.data_selector,a.profile,a.output,a.automatic,a.e2fsck,a.recovery_network,a.module_abi,a.network_module_sha256,a.compact_initrd,a.tiny_initrd,kernel_slot_mib=a.kernel_slot_mib),indent=2))
 
 
 if __name__=='__main__':main()

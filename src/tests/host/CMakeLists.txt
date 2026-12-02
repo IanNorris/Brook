@@ -124,6 +124,16 @@ add_host_test(test_update_slots "${BROOK_ROOT}/src/bootloader/src/update_slots.c
 target_include_directories(test_update_slots PRIVATE
     "${BROOK_ROOT}/vendor/uefi-headers/Include" "${BROOK_ROOT}/vendor/uefi-headers/Include/X64"
     "${BROOK_ROOT}/src/shared/inc_km" "${BROOK_ROOT}/src/bootloader/src")
+add_executable(test_update_slots_legacy
+    "${BROOK_ROOT}/src/tests/test_update_slots/main.cpp"
+    "${BROOK_ROOT}/src/bootloader/src/update_slots.cpp"
+    "${BROOK_ROOT}/src/bootloader/src/config.cpp"
+    "${BROOK_ROOT}/src/bootloader/src/boot_payload.cpp")
+target_compile_definitions(test_update_slots_legacy PRIVATE BROOK_UPDATE_KERNEL_MAX=BROOK_UPDATE_LEGACY_KERNEL_MAX)
+target_compile_options(test_update_slots_legacy PRIVATE -Wall -Wextra -Werror -O2)
+target_include_directories(test_update_slots_legacy PRIVATE
+    "$<TARGET_PROPERTY:test_update_slots,INCLUDE_DIRECTORIES>")
+add_test(NAME test_update_slots_legacy COMMAND test_update_slots_legacy)
 add_host_test(test_recovery_firmware_discovery "${BROOK_ROOT}/src/bootloader/src/recovery_firmware_discovery.cpp")
 target_include_directories(test_recovery_firmware_discovery PRIVATE
     "${BROOK_ROOT}/vendor/uefi-headers/Include" "${BROOK_ROOT}/vendor/uefi-headers/Include/X64"

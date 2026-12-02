@@ -109,6 +109,7 @@ endif()
 # Separate experimental binary: never replace the generic EFI target by
 # enabling this build option. Deployment requires every firmware-reachable EFI
 # entrypoint to be inventoried and migrated independently.
+option(BROOK_GUARD_LEGACY_KERNEL_CAPACITY "Keep the old 8 MiB guarded kernel limit for fixture comparisons" OFF)
 option(BROOK_BUILD_GUARDED_BOOTLOADER "Build a mandatory recovery-guard EFI variant" OFF)
 option(BROOK_GUARD_CHECK_DATA "Experimental: select verified recovery for dirty or invalid data" OFF)
 option(BROOK_GUARD_ALTERNATE_RECOVERY "Try independently staged RECOV2 before legacy recovery" OFF)
@@ -132,6 +133,9 @@ if(BROOK_BUILD_GUARDED_BOOTLOADER)
         -Wall -Wextra -Werror -Wshadow -Wno-unused-parameter)
     target_compile_definitions(bootloader_guarded PRIVATE BROOK_RECOVERY_GUARD_REQUIRED=1
         BROOK_GUARD_IDENTITY="${BROOK_GUARD_IDENTITY}")
+    if(BROOK_GUARD_LEGACY_KERNEL_CAPACITY)
+        target_compile_definitions(bootloader_guarded PRIVATE BROOK_UPDATE_KERNEL_MAX=BROOK_UPDATE_LEGACY_KERNEL_MAX)
+    endif()
     if(BROOK_GUARD_ALTERNATE_RECOVERY)
         target_compile_definitions(bootloader_guarded PRIVATE BROOK_GUARD_ALTERNATE_RECOVERY=1)
     endif()

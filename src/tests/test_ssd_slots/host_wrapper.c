@@ -15,8 +15,8 @@ int main(int argc,char** argv) {
         return 0;
     }
     uint8_t expected[32];
-    if(argc!=3 || hash_arg(argv[2],expected))return 2;
+    if((argc!=3 && argc!=4) || (argc==4 && strcmp(argv[3],"--kernel-16m")) || hash_arg(argv[2],expected))return 2;
     int root=open(argv[1],O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);
     if(root<0)return 3;
-    int result=setup(root,expected);close(root);return result;
+    int result=setup(root,expected,argc==4?BROOK_UPDATE_KERNEL_MAX:BROOK_UPDATE_LEGACY_KERNEL_MAX);close(root);return result;
 }

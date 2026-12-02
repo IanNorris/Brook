@@ -3,7 +3,7 @@
 import argparse,hashlib,json,os,socket,subprocess,sys,time,uuid
 from pathlib import Path
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'tools'))
-from hardware_update_protocol import record,authenticate,line,upload,promote as promote_client,KERNEL_MAX,INITRD_MAX
+from hardware_update_protocol import record,authenticate,line,upload,promote as promote_client,KERNEL_MAX,LEGACY_KERNEL_MAX,KERNEL_16M_MARKER,INITRD_MAX
 p=argparse.ArgumentParser(description=__doc__);p.add_argument('--program',type=Path,required=True);p.add_argument('--output',type=Path,required=True)
 a=p.parse_args();out=a.output.resolve();out.mkdir(parents=True,exist_ok=False)
 key=uuid.uuid4().hex;boot=uuid.uuid4().hex;tx=uuid.uuid4().hex
@@ -16,7 +16,7 @@ struct.pack_into('<IIQQQQQ',kernel,64,1,1,0,0xffffffff80000000,0,len(kernel),len
 kernel=bytes(kernel);initrd=bytes(510)+b'\x55\xaa'
 for slot in 'AB':
     (out/slot).mkdir()
-    for name,size,data in [('KERNEL.ELF',KERNEL_MAX,kernel),('INITRD.IMG',INITRD_MAX,initrd)]:
+    for name,size,data in [('KERNEL.ELF',LEGACY_KERNEL_MAX,kernel),('INITRD.IMG',INITRD_MAX,initrd)]:
         with (out/slot/name).open('wb') as f:f.write(data);f.truncate(size)
 (out/'SELECT0.BIN').write_bytes(record(1,0,kernel,initrd));(out/'SELECT1.BIN').write_bytes(bytes(128))
 files=list((out/'A').iterdir())+list((out/'B').iterdir())+[out/'SELECT0.BIN',out/'SELECT1.BIN']
@@ -73,6 +73,40 @@ for mode,expected in [('oversize',16),('interrupted',18),('corrupt',19),('staged
     results.append(run_case(mode,lambda port,m=mode:transfer(port,m),expected))
 results.append(run_case('activate',lambda port:transfer(port,'activate'),0,False))
 assert (out/'SELECT1.BIN').read_bytes()==record(2,1,kernel,initrd)
+
+# The old preallocated slot negotiates its actual limit and never writes an
+# oversized transfer. A 16 MiB slot requires the matching loader marker.
+def capacity_upload(port, capacity, data, activate):
+    with socket.create_connection(('127.0.0.1',port)) as connection:
+        plan=authenticate(connection,key,boot,tx)
+        assert plan.get('kernel_max',LEGACY_KERNEL_MAX)==capacity, plan
+        connection.sendall(record(plan['generation'], plan['slot'], data, initrd))
+        if len(data)>capacity:
+            assert line(connection)['code']==16
+            return
+        connection.sendall(data+initrd)
+        assert line(connection)['state']=='staged'
+        if activate:
+            connection.sendall(b'ACTIVATE')
+            assert line(connection)['state']=='activated'
+
+large=kernel.ljust(KERNEL_MAX,b'\0')
+results.append(run_case('legacy-slot-rejects-8m-plus-one',
+    lambda port:capacity_upload(port,LEGACY_KERNEL_MAX,large[:LEGACY_KERNEL_MAX+1],False),16))
+with (out/'A/KERNEL.ELF').open('r+b') as stream:stream.truncate(KERNEL_MAX)
+def rejected_enlarged_slot(port):
+    with socket.create_connection(('127.0.0.1',port)) as connection:
+        connection.sendall(b'BRUPLOAD'+key.encode()+boot.encode()+tx.encode())
+        assert line(connection)['code']==32
+results.append(run_case('16m-physical-slot-with-legacy-efi',rejected_enlarged_slot,32))
+(out/'EFI/BOOT').mkdir(parents=True)
+(out/'EFI/BOOT/BOOTX64.EFI').write_bytes(b'MZ'.ljust(64,b'\0')+KERNEL_16M_MARKER)
+results.append(run_case('16m-slot-stages-full-payload',
+    lambda port:capacity_upload(port,KERNEL_MAX,large,False),22))
+(out/'EFI/BOOT/BOOTX64.EFI').unlink()
+(out/'EFI/BOOT').rmdir(); (out/'EFI').rmdir()
+with (out/'A/KERNEL.ELF').open('r+b') as stream:stream.truncate(LEGACY_KERNEL_MAX)
+
 def operational_failure(port):
     with socket.create_connection(('127.0.0.1',port)) as c:
         c.sendall(b'BRUPLOAD'+key.encode()+boot.encode()+tx.encode());assert line(c)['code']==27
@@ -255,7 +289,7 @@ slot_records=[]
 for slot,letter in enumerate('ABC'):
     path=out/letter
     path.mkdir(exist_ok=True)
-    for name,size,data in [('KERNEL.ELF',KERNEL_MAX,kernel),('INITRD.IMG',INITRD_MAX,initrd)]:
+    for name,size,data in [('KERNEL.ELF',LEGACY_KERNEL_MAX,kernel),('INITRD.IMG',INITRD_MAX,initrd)]:
         with (path/name).open('wb') as stream:
             stream.write(data)
             stream.truncate(size)

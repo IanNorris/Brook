@@ -16,6 +16,7 @@
 #include "../src/shared/update/executable.h"
 #include "../src/shared/brook_system_esp.h"
 #include <sys/ioctl.h>
+#include "dell_loader_capacity.h"
 static unsigned mutated;
 
 static int checkpoint(const char *stage) {
@@ -91,16 +92,25 @@ static int config_allows_activation(const uint8_t *config,size_t length) {
     }
     return 1;
 }
-static int setup(int root,const uint8_t expectedEfi[32]) {
+static int loader_supports_capacity(int root,size_t kernelCapacity) {
+#ifdef BROOK_SSD_SLOT_TEST
+    const int verify_member=0;
+#else
+    const int verify_member=1;
+#endif
+    return kernelCapacity==BROOK_UPDATE_LEGACY_KERNEL_MAX || dell_loader_kernel_16m(root,verify_member);
+}
+static int setup(int root,const uint8_t expectedEfi[32],size_t kernelCapacity) {
     int result=1,updates=-1,a=-1,b=-1,configfd=-1;uint8_t *kernel=NULL,*initrd=NULL,*config=NULL,*efi=NULL;
     size_t kb=0,ib=0,cb=0,eb=0;uint8_t records[2][128],efiHash[32];struct statvfs freeSpace;
     static const char activation[]="\nUPDATE_SLOTS=1\n";
     int activationAttempted=0;
+    if(!loader_supports_capacity(root,kernelCapacity))goto done;
     if(fstatvfs(root,&freeSpace)||!freeSpace.f_frsize||freeSpace.f_bavail>UINT64_MAX/freeSpace.f_frsize ||
-       (uint64_t)freeSpace.f_bavail*freeSpace.f_frsize<2ULL*(BROOK_UPDATE_KERNEL_MAX+BROOK_UPDATE_INITRD_MAX)+1048576)goto done;
+       (uint64_t)freeSpace.f_bavail*freeSpace.f_frsize<2ULL*(kernelCapacity+BROOK_UPDATE_INITRD_MAX)+1048576)goto done;
     if(load_file(root,"EFI/BOOT/BOOTX64.EFI",64,8*1024*1024,&efi,&eb))goto done;
     BrookUpdateHash(efi,eb,efiHash);if(!BrookUpdateEqual(efiHash,expectedEfi,32))goto done;
-    if(load_file(root,"KERNEL/BROOK.ELF",64,BROOK_UPDATE_KERNEL_MAX,&kernel,&kb)||!BrookUpdateExecutable(kernel,kb)||
+    if(load_file(root,"KERNEL/BROOK.ELF",64,kernelCapacity,&kernel,&kb)||!BrookUpdateExecutable(kernel,kb)||
        load_file(root,"INITRD.IMG",512,BROOK_UPDATE_INITRD_MAX,&initrd,&ib)||
        load_file(root,"BROOK.CFG",1,4096,&config,&cb))goto done;
     /* Reject existing or ambiguous configuration rather than changing an
@@ -116,11 +126,11 @@ static int setup(int root,const uint8_t expectedEfi[32]) {
     if(mkdirat(updates,"A",0755)||mkdirat(updates,"B",0755))goto done;
     a=openat(updates,"A",O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);
     b=openat(updates,"B",O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);if(a<0||b<0)goto done;
-    if(create_file(a,"KERNEL.ELF",kernel,kb,BROOK_UPDATE_KERNEL_MAX))goto done;
+    if(create_file(a,"KERNEL.ELF",kernel,kb,kernelCapacity))goto done;
     if(checkpoint("slot-a-kernel"))goto done;
     if(create_file(a,"INITRD.IMG",initrd,ib,BROOK_UPDATE_INITRD_MAX)||fsync(a))goto done;
     if(checkpoint("slot-a"))goto done;
-    if(create_file(b,"KERNEL.ELF",kernel,kb,BROOK_UPDATE_KERNEL_MAX))goto done;
+    if(create_file(b,"KERNEL.ELF",kernel,kb,kernelCapacity))goto done;
     if(checkpoint("slot-b-kernel"))goto done;
     if(create_file(b,"INITRD.IMG",initrd,ib,BROOK_UPDATE_INITRD_MAX)||fsync(b))goto done;
     if(checkpoint("slot-b"))goto done;
@@ -154,12 +164,13 @@ done:
 }
 /* Install only additional capacity. Nothing changes existing slots or the
  * recovery pair. Publish SELECT2 last, after all supporting files are durable. */
-static int extend_third(int root,const uint8_t expectedEfi[32]) {
+static int extend_third(int root,const uint8_t expectedEfi[32],size_t kernelCapacity) {
     struct statvfs space;
+    if(!loader_supports_capacity(root,kernelCapacity))return 1;
     if(fstatvfs(root,&space)||!space.f_frsize||space.f_bavail>UINT64_MAX/space.f_frsize ||
        (uint64_t)space.f_bavail*space.f_frsize<
-           (uint64_t)BROOK_UPDATE_KERNEL_MAX+BROOK_UPDATE_INITRD_MAX+1048576) {
-        fputs("SSD_SLOT_NO_SPACE need=76546048 bytes\n",stderr);
+           (uint64_t)kernelCapacity+BROOK_UPDATE_INITRD_MAX+1048576) {
+        fprintf(stderr,"SSD_SLOT_NO_SPACE need=%zu bytes\n",kernelCapacity+BROOK_UPDATE_INITRD_MAX+1048576);
         return 1;
     }
     uint8_t *efi=NULL,hash[32];
@@ -222,7 +233,7 @@ static int extend_third(int root,const uint8_t expectedEfi[32]) {
     mutated=1;
     if(mkdirat(updates,"C",0755))goto done;
     c=openat(updates,"C",O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);
-    if(c<0||create_file(c,"KERNEL.ELF",NULL,0,BROOK_UPDATE_KERNEL_MAX)||
+    if(c<0||create_file(c,"KERNEL.ELF",NULL,0,kernelCapacity)||
        create_file(c,"INITRD.IMG",NULL,0,BROOK_UPDATE_INITRD_MAX)||fsync(c))goto done;
     if(create_file(recovery,"BOOTST3.BIN",blank,1024,1024)||fsync(recovery)||
        create_file(updates,"ROUTE0.BIN",blank,128,128)||
@@ -245,8 +256,13 @@ static int hash_arg(const char *text,uint8_t hash[32]) {
     return 0;
 }
 int main(int argc,char **argv) {
-    const int third=argc==3&&!strcmp(argv[1],"--extend-third");
-    uint8_t expectedEfi[32];if((argc!=2&&!third)||geteuid()!=0||hash_arg(argv[third?2:1],expectedEfi))return 2;
+    int arg=1;
+    const int third=arg<argc&&!strcmp(argv[arg],"--extend-third");
+    arg+=third;
+    const int enlarged=arg<argc&&!strcmp(argv[arg],"--kernel-16m");
+    arg+=enlarged;
+    const size_t kernelCapacity=enlarged ? BROOK_UPDATE_KERNEL_MAX : BROOK_UPDATE_LEGACY_KERNEL_MAX;
+    uint8_t expectedEfi[32];if(arg+1!=argc||geteuid()!=0||hash_arg(argv[arg],expectedEfi))return 2;
     int root=open("/media/system",O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);struct stat st,parent;struct statfs fs;
     if(root<0||fstat(root,&st)||stat("/media",&parent)||fstatfs(root,&fs)||
        (uint64_t)fs.f_type!=0x4d44 || st.st_dev==parent.st_dev){if(root>=0)close(root);return 3;}
@@ -257,7 +273,8 @@ int main(int argc,char **argv) {
     }
     int lock=open("/tmp/hardware-update.lock",O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW|O_CLOEXEC,0600);
     if(lock<0){close(root);return 5;}
-    int result=third?extend_third(root,expectedEfi):setup(root,expectedEfi);close(root);close(lock);
+    int result=third?extend_third(root,expectedEfi,kernelCapacity):setup(root,expectedEfi,kernelCapacity);
+    close(root);close(lock);
     // As with the updater, uncertain partial mutations retain the lock until
     // reboot and require explicit inspection rather than an automatic retry.
     if((!result || !mutated) && unlink("/tmp/hardware-update.lock"))result=1;
