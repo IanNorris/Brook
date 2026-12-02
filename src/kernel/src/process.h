@@ -622,6 +622,9 @@ struct Process
     // protected by that lock and is never copied when creating a task.
     uint32_t userSchedWord;
     uint64_t userSchedService, userSchedVruntime, userSchedOrder;
+    // CPU this task last ran on, plus one (0 = never ran). Wake-placement hint
+    // only (sched-wake-idle); written by the dispatching CPU, read racily.
+    uint32_t schedLastCpu;
 };
 
 // A completed producer update invalidates any copied desktop-layer snapshot.

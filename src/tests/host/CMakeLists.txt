@@ -723,6 +723,9 @@ target_compile_options(test_loopback PRIVATE
 )
 add_host_test(test_user_sched)
 target_compile_options(test_user_sched PRIVATE "-iquote${BROOK_ROOT}/src/kernel/src")
+# int30p: sched_yield fast path and SMT-aware idle placement (+ dispatch model).
+add_host_test(test_sched_cpu_select)
+target_compile_options(test_sched_cpu_select PRIVATE "-iquote${BROOK_ROOT}/src/kernel/src")
 add_host_test(test_sched_policy
     "${BROOK_ROOT}/src/kernel/src/sched_policy.cpp"
 )

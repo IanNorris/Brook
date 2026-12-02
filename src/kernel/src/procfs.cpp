@@ -1295,33 +1295,149 @@ static Vnode* GenPidStatm(const ProcessSnapshot& proc)
     return MakeProcVnode(buf, n);
 }
 
-// /proc/[pid]/maps — Linux-style VM map showing stack and heap regions.
-// glibc's pthread_getattr_np() consults this for the initial thread's stack.
-static Vnode* GenPidMaps(const ProcessSnapshot& proc)
+// /proc/[pid]/maps — Linux-style VM map from the address space's mapping
+// table: "start-end perms offset dev inode path", one line per range, in
+// address order. File mappings carry their opening path and file offset, the
+// executable and the interpreter (kernel-loaded Image ranges) their paths, so
+// profiler RIPs can be attributed to a library. glibc's pthread_getattr_np()
+// reads the [stack] line for the initial thread's stack.
+// Linux requires PTRACE_MODE_READ; here root or the same uid see the table,
+// anyone else only the legacy [heap]/[stack] summary.
+static constexpr uint64_t ProcMapsInterpBase = 0x7F0000000000ULL; // process.cpp INTERP_LOAD_BASE
+static constexpr uint64_t ProcMapsMaxBytes = 4u << 20;
+
+static char* ProcMapsPad(char* p, char* lineStart, uint32_t column)
+{
+    *p++ = ' ';
+    while (static_cast<uint32_t>(p - lineStart) < column) *p++ = ' ';
+    return p;
+}
+
+static char* ProcMapsLine(char* p, uint64_t begin, uint64_t end, uint32_t protection, bool shared,
+                          uint64_t offset, uint64_t inode, const char* name)
+{
+    char* line = p;
+    p = U64ToHex(p, begin);
+    *p++ = '-';
+    p = U64ToHex(p, end);
+    *p++ = ' ';
+    *p++ = (protection & 1) ? 'r' : '-';
+    *p++ = (protection & 2) ? 'w' : '-';
+    *p++ = (protection & 4) ? 'x' : '-';
+    *p++ = shared ? 's' : 'p';
+    *p++ = ' ';
+    char hex[17];
+    char* h = U64ToHex(hex, offset);
+    for (long pad = 8 - (h - hex); pad > 0; --pad) *p++ = '0';
+    for (char* c = hex; c < h; ++c) *p++ = *c;
+    p = AppendStr(p, " 00:00 ");
+    p = AppendU64(p, inode);
+    if (name && *name) {
+        p = ProcMapsPad(p, line, 73);
+        p = AppendStr(p, name);
+    }
+    *p++ = '\n';
+    return p;
+}
+
+static Vnode* GenPidMapsLegacy(const ProcessSnapshot& proc)
 {
     auto* buf = static_cast<char*>(kmalloc(512));
     if (!buf) return nullptr;
-
     char* p = buf;
-
-    // Heap region (program break)
     if (proc.programBreak > 0)
     {
-        // The heap starts at the end of loaded ELF segments.
-        // We approximate the heap start as programBreak rounded down to a reasonable base.
+        // The heap starts at the end of loaded ELF segments; approximate it.
         uint64_t heapEnd = proc.programBreak;
         uint64_t heapStart = heapEnd > (64 * 1024) ? heapEnd - (64 * 1024) : 0x400000;
-        p = U64ToHex(p, heapStart);
-        *p++ = '-';
-        p = U64ToHex(p, heapEnd);
-        p = AppendStr(p, " rw-p 00000000 00:00 0                          [heap]\n");
+        p = ProcMapsLine(p, heapStart, heapEnd, 3, false, 0, 0, "[heap]");
     }
+    p = ProcMapsLine(p, proc.stackBase, USER_STACK_TOP, 3, false, 0, 0, "[stack]");
+    *p = '\0';
+    return MakeProcVnode(buf, static_cast<uint32_t>(p - buf));
+}
 
-    // Stack region
-    p = U64ToHex(p, proc.stackBase);
-    *p++ = '-';
-    p = U64ToHex(p, USER_STACK_TOP);
-    p = AppendStr(p, " rw-p 00000000 00:00 0                          [stack]\n");
+static Vnode* GenPidMaps(const ProcessSnapshot& proc)
+{
+    Process* reader = ProcessCurrent();
+    if (!reader || (reader->euid && reader->euid != proc.euid)) return GenPidMapsLegacy(proc);
+    // Image names: the executable span and the interpreter's fixed base.
+    uint64_t imageBase = 0, imageSize = 0;
+    char* interp = static_cast<char*>(kmalloc(PathMax));
+    if (!interp) return nullptr;
+    interp[0] = '\0';
+    if (Process* live = SchedulerFindProcessReference(proc.pid)) {
+        if (live->incarnation == proc.incarnation) {
+            imageBase = live->elf.baseAddress;
+            imageSize = live->elf.allocatedSize;
+            uint32_t n = 0;
+            while (n + 1 < PathMax && live->elf.interpPath[n]) { interp[n] = live->elf.interpPath[n]; ++n; }
+            interp[n] = '\0';
+        }
+        ProcessUnref(live);
+    }
+    bool exists = false;
+    auto* space = SchedulerReferenceProcessAddressSpace(proc.pid, proc.incarnation, &exists);
+    if (!space) { kfree(interp); return GenPidMapsLegacy(proc); }
+    const char* exe = proc.exePath[0] ? proc.exePath : proc.name;
+    auto nameOf = [&](const MappingRange& r, uint64_t* offset, uint64_t* inode) -> const char* {
+        *offset = r.offset; *inode = 0;
+        switch (r.kind) {
+        case MappingKind::File: case MappingKind::MemFd: case MappingKind::Device:
+            if (r.backing && r.backing->fileVnode) {
+                *inode = r.backing->fileVnode->cacheId;
+                if (r.backing->fileVnode->directoryPath) return r.backing->fileVnode->directoryPath;
+            }
+            return r.kind == MappingKind::MemFd ? "/memfd: (deleted)" : nullptr;
+        case MappingKind::Image:
+            if (imageSize && r.begin >= imageBase && r.begin - imageBase < imageSize) {
+                *offset = r.begin - imageBase; return exe;
+            }
+            if (interp[0] && r.begin >= ProcMapsInterpBase) {
+                *offset = r.begin - ProcMapsInterpBase; return interp;
+            }
+            return nullptr;
+        case MappingKind::Stack: return "[stack]";
+        case MappingKind::Heap: return "[heap]";
+        default: return nullptr;
+        }
+    };
+    // Size under the lock, allocate outside it, then fill (bounded) under it.
+    auto measure = [&]() -> uint64_t {
+        uint64_t bytes = 256;
+        KRwLockReadLock(&space->mutation);
+        for (const auto* node = space->ranges.head; node; node = node->next) {
+            uint64_t offset, inode;
+            const char* name = nameOf(node->range, &offset, &inode);
+            bytes += 112 + (name ? strlen(name) : 0);
+            if (bytes > ProcMapsMaxBytes) break;
+        }
+        KRwLockReadUnlock(&space->mutation);
+        return bytes + 4096; // ranges added before the fill pass
+    };
+    uint64_t capacity = measure();
+    if (capacity > ProcMapsMaxBytes) capacity = ProcMapsMaxBytes;
+    auto* buf = static_cast<char*>(kmalloc(capacity));
+    if (!buf) { AddressSpaceUnref(space); kfree(interp); return nullptr; }
+    char* p = buf;
+    bool stackSeen = false;
+    KRwLockReadLock(&space->mutation);
+    for (const auto* node = space->ranges.head; node; node = node->next) {
+        const auto& r = node->range;
+        uint64_t offset, inode;
+        const char* name = nameOf(r, &offset, &inode);
+        const uint64_t need = 112 + (name ? strlen(name) : 0);
+        if (static_cast<uint64_t>(p - buf) + need + 1 > capacity) break;
+        stackSeen |= r.kind == MappingKind::Stack;
+        p = ProcMapsLine(p, r.begin, r.end, r.protection, r.sharing == MappingSharing::Shared,
+                         offset, inode, name);
+    }
+    KRwLockReadUnlock(&space->mutation);
+    AddressSpaceUnref(space);
+    kfree(interp);
+    // The initial thread's stack is reported as before if no Stack range names it.
+    if (!stackSeen && proc.stackBase && static_cast<uint64_t>(p - buf) + 113 < capacity)
+        p = ProcMapsLine(p, proc.stackBase, USER_STACK_TOP, 3, false, 0, 0, "[stack]");
     *p = '\0';
     return MakeProcVnode(buf, static_cast<uint32_t>(p - buf));
 }

@@ -42,7 +42,8 @@ uint64_t ProcessPendingSignals(Process* p){return p->sigPending;}
 static unsigned inserts=0,notifications=0,kicks=0,queued=0;
 static void ReadyQueueInsertLocked(Process*){++inserts;}
 static void NotifyParentGroupLocked(Process*){++notifications;}
-static void KickIdleCpu(){++kicks;}
+struct WakeHint{};static WakeHint SchedulerWakeHint(Process*){return {};}
+static void KickIdleCpu(WakeHint){++kicks;}
 static uint64_t ApicTickCount(){return 1;}
 static struct {bool Watching(uint16_t,uint64_t){return false;}void Deadline(uint16_t,uint64_t,uint64_t,uint64_t){}} g_readyLatency;
 #include "../../kernel/src/scheduler_unblock.inc"

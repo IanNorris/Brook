@@ -8664,6 +8664,32 @@ void DebugHandleCommand(const char* cmd, uint32_t len)
         const bool locked=SchedulerKernelRegionLockedMode(mode);BridgeReply r;
         r.text("{\"mode\":");r.text(locked?"\"locked\"":"\"lockfree\"");r.text("}\n");r.send();
     }
+    else if(StrStartsWith(cmd,"sched yield-fast ") || StrStartsWith(cmd,"sched wake-idle ") ||
+            NetStrEq(cmd,"sched yield-stats") || NetStrEq(cmd,"sched yield-stats reset")){
+        // int30p A/B toggles (boot features sched-yield-fast / sched-wake-idle) and counters.
+        const bool yield=StrStartsWith(cmd,"sched yield-fast ");
+        if(yield || StrStartsWith(cmd,"sched wake-idle ")){
+            const char* a=cmd+(yield?sizeof("sched yield-fast ")-1:sizeof("sched wake-idle ")-1);
+            const int mode=NetStrEq(a,"on")?1:NetStrEq(a,"off")?0:NetStrEq(a,"status")?-1:-2;
+            if(mode==-2){DebugChannelSend("{\"error\":\"usage: sched yield-fast|wake-idle on|off|status\"}\n");return;}
+            if(yield)SchedulerYieldFastMode(mode);else SchedulerWakeIdleMode(mode);
+        }
+        static SchedulerYieldStats st;SchedulerYieldStatsRead(&st,NetStrEq(cmd,"sched yield-stats reset"));
+        BridgeReply r;
+        r.text("{\"yield_fast\":");r.text(SchedulerYieldFastMode(-1)?"true":"false");
+        r.text(",\"wake_idle\":");r.text(SchedulerWakeIdleMode(-1)?"true":"false");
+        r.text(",\"yield\":{");r.field("fast_empty",st.yield.fastEmpty);r.text(",");r.field("no_peer",st.yield.noPeer);
+        r.text(",");r.field("kicked",st.yield.kicked);r.text(",");r.field("switched",st.yield.switched);
+        r.text(",");r.field("legacy",st.yield.legacy);r.text("},\"wake\":{");
+        r.field("prev_core",st.wake.prevCore);r.text(",");r.field("idle_core",st.wake.idleCore);
+        r.text(",");r.field("prev_thread",st.wake.prevThread);r.text(",");r.field("any_idle",st.wake.anyIdle);
+        r.text(",");r.field("none",st.wake.none);r.text(",");r.field("bsp_used",st.wake.avoided);
+        r.text(",");r.field("in_flight",st.wake.inFlight);r.text(",");r.field("requeue_kicks",st.wake.requeueKicks);
+        r.text("},");r.field("idle_mask",st.idleMask);r.text(",");r.field("kick_pending_mask",st.kickPendingMask);
+        r.text(",");r.field("ready_hint",st.readyHint);r.text(",");r.field("cpus",st.cpus);r.text(",\"core\":[");
+        for(uint32_t i=0;i<st.cpus;++i){if(i)r.text(",");r.number(st.core[i]);}
+        r.text("]}\n");r.send();
+    }
     else if(NetStrEq(cmd,"sched idle-skip on") || NetStrEq(cmd,"sched idle-skip off") || NetStrEq(cmd,"sched idle-skip status")){
         int mode=NetStrEq(cmd,"sched idle-skip on")?1:NetStrEq(cmd,"sched idle-skip off")?0:-1;
         const bool on=SchedulerIdleTickSkipMode(mode);BridgeReply r;

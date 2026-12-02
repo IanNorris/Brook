@@ -63,7 +63,8 @@ static void SchedTrace(Process*,unsigned){}
 static void ReadyQueueRemoveLocked(Process*){++removes;}
 static void ReadyQueueInsertLocked(Process*){++inserts;}
 static void NotifyParentGroupLocked(Process*){}
-static void KickIdleCpu(){}
+struct WakeHint{};static WakeHint SchedulerWakeHint(Process*){return {};}
+static void KickIdleCpu(WakeHint){}
 static void PolicyVoluntaryYield(void*,uint16_t){++voluntary;if(afterBlock)afterBlock();}
 static SchedOps policyOps{};
 static const SchedOps* g_schedOps=&policyOps;

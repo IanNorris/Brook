@@ -72,6 +72,11 @@ void Defaults() {
     const Flag& latch = kFlags[Index("nv-glass-latch-ready")];   // int30n: on by default, "off" is the A/B control
     assert(latch.platform == Platform::Nvidia && latch.phase == Phase::Boot && latch.kind == Kind::Switch);
     assert(!strcmp(Default(latch, false), "on") && !strcmp(Default(latch, true), "on") && ValidateValue(latch, {"off", 3}));
+    for (const char* name : {"sched-yield-fast", "sched-wake-idle"}) {   // int30p: on by default, "off" is the A/B control
+        const Flag& sched = kFlags[Index(name)];
+        assert(sched.platform == Platform::Any && sched.phase == Phase::Boot && sched.kind == Kind::Switch);
+        assert(!strcmp(Default(sched, false), "on") && !strcmp(Default(sched, true), "on") && ValidateValue(sched, {"off", 3}));
+    }
     const Flag& damage = kFlags[Index("wayland-shm-damage")];
     assert(damage.platform == Platform::Any && damage.phase == Phase::Boot);
     assert(!strcmp(Default(damage, true), "off") && ValidateValue(damage, {"on", 2}));

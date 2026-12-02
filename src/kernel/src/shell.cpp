@@ -1737,6 +1737,14 @@ static int ExecCommand(int argc, const char* const* argv, bool guardedDesktopBoo
             KPrintf("Scheduler policy: %s\n", SchedulerPolicyName());
             return 0;
         }
+        // int30p A/B: sched yield-fast|wake-idle on|off (boot features of the same name).
+        if (argc >= 3 && (StrEq(argv[1], "yield-fast") || StrEq(argv[1], "wake-idle")))
+        {
+            const int mode = StrEq(argv[2], "on") ? 1 : StrEq(argv[2], "off") ? 0 : -1;
+            const bool on = StrEq(argv[1], "yield-fast") ? SchedulerYieldFastMode(mode) : SchedulerWakeIdleMode(mode);
+            KPrintf("sched %s=%s\n", argv[1], on ? "on" : "off");
+            return 0;
+        }
         if (SchedulerSwitchPolicy(argv[1]))
             KPrintf("Switched to '%s'\n", argv[1]);
         else

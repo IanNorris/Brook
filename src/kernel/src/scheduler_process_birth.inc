@@ -137,6 +137,8 @@ static bool AddProcessForBirth(Process* proc, Process* parent)
     [[maybe_unused]] char name[sizeof(proc->name)];
     for (unsigned i = 0; i < sizeof(name); ++i) name[i] = proc->name[i];
     if (stillborn) ProcessRef(proc);
+    // Placement hints are copied while the birth locks still pin the task.
+    const auto wakeHint = SchedulerWakeHint(proc);
     uint64_t pidFlags=SchedLockAcquire(g_pidLock);
     g_processIds.Publish(pid);
     SchedLockRelease(g_pidLock,pidFlags);
@@ -150,7 +152,7 @@ static bool AddProcessForBirth(Process* proc, Process* parent)
 
     DbgPrintf("SCHED: added '%s' (pid %u) to ready queue\n", name, pid);
 
-    KickIdleCpu();
+    KickIdleCpu(wakeHint);
     return true;
 }
 
