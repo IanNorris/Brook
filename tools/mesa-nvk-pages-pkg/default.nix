@@ -3,10 +3,13 @@
 # Frames larger than one X request are drawn to a pixmap and copied to the
 # window in one request, so Xwayland cannot show half of one.
 , atomicPresent ? true
+# Enable NVK compression when the Brook kernel admits `nv-drm-compression`
+# (private GETPARAM). NVK_BROOK_NO_COMPRESSION=1 turns it off per process.
+, compression ? false
 }:
 
 let
-  mesa = (pkgs.mesa.override {
+  mesaBase = (pkgs.mesa.override {
     galliumDrivers = [ "llvmpipe" "virgl" ];
     vulkanDrivers = [ "nouveau" ];
   }).overrideAttrs (old: {
@@ -18,8 +21,12 @@ let
       mkdir -p "$spirv2dxil"
     '';
   });
+  # A separate override keeps this patch independent of the main patch list.
+  mesa = if compression then mesaBase.overrideAttrs (old: {
+    patches = old.patches ++ [ ./brook-compression.patch ];
+  }) else mesaBase;
 in
-pkgs.runCommand "brook-nvk-${if largeVa then "pages" else "present"}-${mesa.version}" { } ''
+pkgs.runCommand "brook-nvk-${if largeVa then "pages" else "present"}${if compression then "-compress" else ""}-${mesa.version}" { } ''
   manifest=nouveau_icd.x86_64.json
   mkdir -p "$out/lib" "$out/share/vulkan/icd.d"
   cp "${mesa}/lib/libvulkan_nouveau.so" "$out/lib/"
