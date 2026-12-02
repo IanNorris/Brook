@@ -3015,7 +3015,15 @@ namespace {
 // through GmmuBuilder over PRAMIN with an MMU invalidate per batch, VRAM BOs from a heap above
 // Brook's fixed users, GART BOs as contiguous pinned pages. Every call runs under the nv-aux lock.
 namespace nvd {
-constexpr uint32_t kMaxVas = 16, kMaxChans = 32, kChidFirst = 8, kChidCount = 56;
+// kMaxVas: one VAS per renderD130 file that ran VM_INIT. 16 ran out on 2 Dec (int30h trial:
+// glamor Xwayland holds several, and every Wine/DXVK process creates devices while it probes),
+// so 64. What bounds it: RM client handles kClientBase + vas * 0x400 stay far below
+// RS_CLIENT_HANDLE_MAX (client index < 0x100000); an empty VAS costs 8 GR-arena table pages
+// (32 KiB of the 512 MiB arena); arena owner ids 1..kMaxVas and kChanOwner.. must fit a uint8_t
+// below PageOwners::kFree; nv_drm.cpp's open-file table (kMaxFiles) must not be smaller.
+// Channels (kMaxChans) and their chids are unchanged: an extra VAS has no channel until NVK
+// creates one, and channel exhaustion is its own error.
+constexpr uint32_t kMaxVas = 64, kMaxChans = 32, kChidFirst = 8, kChidCount = 56;
 constexpr uint32_t kClientBase = 0xc1d20000;            // + vas * 0x400
 constexpr uint64_t kCtxVa = nvdrm::kKernelVaBase;
 constexpr uint64_t kRingVa = 0x0000009000000000ull;     // per channel: gpfifo, kernel push, semaphore
@@ -3040,13 +3048,15 @@ Chan g_chan[kMaxChans];
 nvdrm::SlotTable<kMaxVas> g_vasSlots;    // slot ownership (create/destroy race, nv_drm_slots.h)
 nvdrm::SlotTable<kMaxChans> g_chanSlots;
 uint64_t g_vasSlotFailures = 0;
+uint32_t g_vasLive = 0, g_vasPeak = 0;   // VASes published now / most at once this boot (nv-gsp mem)
 volatile bool g_dead[kChidFirst + kChidCount];
 uint32_t g_grce = 0;                  // GR runlist copy engine (RM engine type), from the device info table
 volatile bool g_minObjects = false;   // `nv-gsp drm minobj on`: only TURING_A + COMPUTE_A on channels (Xid 62 A/B)
 // GR arena reuse (nv_vram_recycle.h): owner ids 1..kMaxVas for a VAS (its GMMU tables),
 // kChanOwner + slot for a channel (instance block, USERD, context buffers). Set only inside an
 // NvdWithRm body (under the nv-aux lock) by Own; golden/scrubber allocations stay untracked.
-constexpr uint8_t kChanOwner = 32;
+constexpr uint8_t kChanOwner = 1 + kMaxVas;
+static_assert(kChanOwner + kMaxChans < 0xff, "arena owner ids: VAS 1..kMaxVas, channels kChanOwner.., kFree = 0xff");
 nvdrm::PageOwners<uint32_t(kGrArenaBytes / 0x1000)> g_owners;
 uint8_t g_ownPt = 0, g_ownObj = 0;
 struct Own { Own(uint32_t pt, uint32_t obj) { g_ownPt = uint8_t(pt); g_ownObj = uint8_t(obj); } ~Own() { g_ownPt = g_ownObj = 0; } };
@@ -3820,6 +3830,10 @@ void NvdHeapStats(uint32_t offset) {
     o.kh("ce_lo", g_vramLayout.ce.lo); o.kh("ce_hi", g_vramLayout.ce.hi);
     o.kd("allocation_failures", NvDrmMemoryAllocationFailures());
     o.kd("vas_slot_failures", __atomic_load_n(&nvd::g_vasSlotFailures, __ATOMIC_RELAXED));
+    o.kd("vas_capacity", nvd::kMaxVas);
+    o.kd("vas_live", __atomic_load_n(&nvd::g_vasLive, __ATOMIC_RELAXED));
+    o.kd("vas_peak", __atomic_load_n(&nvd::g_vasPeak, __ATOMIC_RELAXED));
+    o.kd("file_open_refusals", NvDrmFileOpenRefusals());
     // Keep a worst-case histogram page within Out's 6000-byte reply buffer.
     constexpr uint32_t maxOwners = 12;
     const uint32_t cap = stats.visible_bytes ? 4 : maxOwners;
@@ -3877,9 +3891,12 @@ bool NvdVasCreate(void*, uint64_t, uint64_t, uint32_t* out) {
     uint32_t i = 0;
     if (!nvd::g_vasSlots.Reserve(&i)) {
         const auto count = __atomic_add_fetch(&nvd::g_vasSlotFailures, 1, __ATOMIC_RELAXED);
-        if (!(count & (count - 1)))
-            KPrintf("nv-drm: VM_INIT ENOMEM: no free VAS slots, capacity=%u failures=%lu\n",
-                    nvd::kMaxVas, (unsigned long)count);
+        if (!(count & (count - 1))) {
+            const Process* p = ProcessCurrent();
+            KPrintf("nv-drm: VM_INIT ENOMEM: no free VAS slots, capacity=%u live=%u failures=%lu (pid %u)\n",
+                    nvd::kMaxVas, __atomic_load_n(&nvd::g_vasLive, __ATOMIC_RELAXED), (unsigned long)count,
+                    p ? p->pid : 0);
+        }
         return false;
     }   // exclusive until Publish/Release (nv_drm_slots.h)
     nvd::Vas& v = nvd::g_vas[i];
@@ -3909,6 +3926,11 @@ bool NvdVasCreate(void*, uint64_t, uint64_t, uint32_t* out) {
         return false;
     }
     v.used = true; nvd::g_vasSlots.Publish(i); *out = i;
+    {
+        const uint32_t live = __atomic_add_fetch(&nvd::g_vasLive, 1u, __ATOMIC_RELAXED);
+        uint32_t peak = __atomic_load_n(&nvd::g_vasPeak, __ATOMIC_RELAXED);
+        while (live > peak && !__atomic_compare_exchange_n(&nvd::g_vasPeak, &peak, live, true, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {}
+    }
     KPrintf("nv-drm: VAS %u created (client %x, root %lx)%s\n", i, v.s.base, (unsigned long)v.s.root,
             recovered ? " after freeing a stale client" : "");
     return true;
@@ -3932,6 +3954,7 @@ bool NvdVasDestroy(void*, uint32_t vas) {
     });
     const bool retire_uncertain = v.gart_retire_uncertain;
     v.used = false;
+    __atomic_sub_fetch(&nvd::g_vasLive, 1u, __ATOMIC_RELAXED);
     if (closed) nvd::g_vasSlots.Release(vas);
     if (retire_uncertain)
         KPrintf("nv-drm: VAS %u GART writeback unproven, retaining BO backing\n", vas);

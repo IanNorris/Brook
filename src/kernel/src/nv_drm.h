@@ -24,6 +24,7 @@ void NvDrmRetract();                                 // before RM unload
 uint32_t NvDrmMemoryOwners(nvdrm::MemoryOwnerSnapshot* out, uint32_t cap,
                           uint32_t offset = 0, uint32_t pid = 0);
 uint64_t NvDrmMemoryAllocationFailures(); // cumulative, including pruned/exited owners
+uint64_t NvDrmFileOpenRefusals();        // opens refused because the file table was full
 bool NvDrmNodeEnabled();
 const char* NvDrmSysAttrContent(const char* path);   // /sys/dev/char/226:130/device/*
 bool NvDrmSysIsDir(const char* path);

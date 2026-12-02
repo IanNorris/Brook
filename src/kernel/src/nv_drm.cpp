@@ -59,7 +59,11 @@ struct NvDrmFile {
 
 // ---- completion poller: queued binds/execs and in-flight fences advance without an ioctl.
 namespace {
-constexpr uint32_t kMaxFiles = 32;
+// Open renderD130 files. Each one that runs VM_INIT takes one of nv_gsp_live.cpp's kMaxVas
+// (64) VAS slots, and Xwayland, Steam and Wine hold several files apiece; 32 would bound VAS
+// use below its capacity. A full table refuses the open (counted, logged at powers of two).
+constexpr uint32_t kMaxFiles = 128;
+uint64_t g_fileOpenRefusals = 0;
 NvDrmFile* g_files[kMaxFiles];
 KMutex g_filesLock{};
 bool g_pollerStarted = false;
@@ -274,6 +278,9 @@ NvDrmFile* NvDrmFileCreate() {
     f->core.capture_file = f->core.memory_owner->identity;
     RegisterMemoryOwner(f->core.memory_owner);
     if (!Register(f, true)) {
+        const auto n = __atomic_add_fetch(&g_fileOpenRefusals, uint64_t(1), __ATOMIC_RELAXED);
+        if (!(n & (n - 1)))
+            KPrintf("nv-drm: open refused: %u renderD130 files already open (%lu refusals)\n", kMaxFiles, (unsigned long)n);
         f->core.Close();
         kfree(f);
         return nullptr;
@@ -296,6 +303,7 @@ uint32_t NvDrmMemoryOwners(nvdrm::MemoryOwnerSnapshot* out, uint32_t cap,
     KMutexUnlock(&g_memoryOwnersLock);
     return total;
 }
+uint64_t NvDrmFileOpenRefusals() { return __atomic_load_n(&g_fileOpenRefusals, __ATOMIC_RELAXED); }
 uint64_t NvDrmMemoryAllocationFailures() {
     return __atomic_load_n(&nvdrm::g_memory_allocation_failures, __ATOMIC_RELAXED);
 }
