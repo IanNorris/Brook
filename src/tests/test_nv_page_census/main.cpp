@@ -311,17 +311,29 @@ static void TestCompressedFile() {
     const uint32_t color = NewTiled(f, 4 * H, nvdrm::GEM_DOMAIN_VRAM | nvdrm::GEM_DOMAIN_GART | nvdrm::GEM_DOMAIN_NO_SHARE, 0x09, &rc, &tf, &dom);
     assert(color && tf == 0x900 && dom == (nvdrm::GEM_DOMAIN_VRAM | nvdrm::GEM_DOMAIN_NO_SHARE) && nvdrm::FindBo(f, color)->compressed);
     assert(g_l2_flushes == 1);   // before its first use
-    const uint32_t depth = NewTiled(f, 5 * B, nvdrm::GEM_DOMAIN_VRAM, 0x0b, &rc, &tf);
+    const uint32_t depth = NewTiled(f, 5 * B, nvdrm::GEM_DOMAIN_VRAM | nvdrm::GEM_DOMAIN_NO_SHARE, 0x0b, &rc, &tf);
     assert(depth && tf == 0xb00 && nvdrm::FindBo(f, depth)->compressed && !(nvdrm::FindBo(f, depth)->backing & (B - 1)));
     const uint32_t mapped = NewTiled(f, 2 * B, nvdrm::GEM_DOMAIN_VRAM | nvdrm::GEM_DOMAIN_MAPPABLE, 0x09, &rc, &tf);
     assert(mapped && tf == 0x600 && !nvdrm::FindBo(f, mapped)->compressed);
     const uint32_t gart = NewTiled(f, 2 * B, nvdrm::GEM_DOMAIN_GART, 0x0e, &rc, &tf);
     assert(gart && tf == 0x500 && !nvdrm::FindBo(f, gart)->compressed);
+    // Shareable (no NO_SHARE: NVK memory with export/import handle types, e.g. a WSI or DRI3
+    // image): demoted, so it stays exportable and every importer sees an uncompressed kind.
+    const uint32_t shareable = NewTiled(f, 2 * B, nvdrm::GEM_DOMAIN_VRAM, 0x09, &rc, &tf, &dom);
+    assert(shareable && tf == 0x600 && dom == nvdrm::GEM_DOMAIN_VRAM && !nvdrm::FindBo(f, shareable)->compressed);
+    const uint32_t shareable_z = NewTiled(f, 2 * B, nvdrm::GEM_DOMAIN_VRAM, 0x0b, &rc, &tf);
+    assert(shareable_z && tf == uint32_t(nvgsp::gmmu::Tu102UncompressedKind(0x0b)) << 8 &&
+           !nvdrm::FindBo(f, shareable_z)->compressed);
+    {
+        nvdrm::Shared* s = nullptr;
+        assert(nvdrm::PrimeExport(f, shareable, &s) == 0 && s && s->tile_flags == 0x600);
+        nvdrm::SharedUnref(s);   // the "fd" reference
+    }
     assert(!NewTiled(f, B, nvdrm::GEM_DOMAIN_VRAM, 0x07, &rc) && rc == nvdrm::kEINVAL);
     assert(!NewTiled(f, B, nvdrm::GEM_DOMAIN_VRAM, 0x0f, &rc) && rc == nvdrm::kEINVAL);
     assert(!NewTiled(f, B, nvdrm::GEM_DOMAIN_VRAM, 0xdb, &rc) && rc == nvdrm::kEINVAL);
     // VRAM-only: no GART fallback when VRAM is exhausted.
-    assert(!NewTiled(f, 2ull << 30, nvdrm::GEM_DOMAIN_VRAM | nvdrm::GEM_DOMAIN_GART, 0x09, &rc) && rc == nvdrm::kENOMEM);
+    assert(!NewTiled(f, 2ull << 30, nvdrm::GEM_DOMAIN_VRAM | nvdrm::GEM_DOMAIN_GART | nvdrm::GEM_DOMAIN_NO_SHARE, 0x09, &rc) && rc == nvdrm::kENOMEM);
     assert(g_l2_flushes == 2);   // color and depth allocations
     // A compressed BO is never exported.
     nvdrm::Shared* shared = nullptr;

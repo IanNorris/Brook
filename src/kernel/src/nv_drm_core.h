@@ -761,15 +761,19 @@ inline int64_t GemNewIoctl(File& f, const UserAccess& u, uint64_t arg) {
     if (n.info.domain & ~(GEM_DOMAIN_VRAM | GEM_DOMAIN_GART | GEM_DOMAIN_MAPPABLE | GEM_DOMAIN_COHERENT | GEM_DOMAIN_NO_SHARE)) return kEINVAL;
     if (n.align & (n.align - 1)) return kEINVAL;
     // Compression (admitted only): kinds 0x08-0x0e stay compressible on a VRAM-only BO that is
-    // never CPU-mapped; no GART fallback, as nouveau pins compressed BOs to VRAM. A request
-    // that cannot be honoured (GART, MAPPABLE) gets the uncompressed kind instead.
+    // never CPU-mapped and never shared; no GART fallback, as nouveau pins compressed BOs to
+    // VRAM. A request that cannot be honoured (GART, MAPPABLE, or no NO_SHARE) gets the
+    // uncompressed kind instead. NO_SHARE is what NVK sets on memory allocated without export
+    // or import handle types, and PRIME export refuses it: so a compressed BO can never reach
+    // another process, whose import would know neither the kind nor the comptag lines.
     uint32_t tile_flags = n.info.tile_flags & 0x0000ff00u;
     bool compress = false;
     if (f.dev && f.dev->compression) {
         const uint8_t kind = uint8_t(tile_flags >> 8);
         if (kind == 0x07 || kind > 0x0e) { f.why = "GEM_NEW: invalid TU102 PTE kind"; return kEINVAL; }
         if (nvgsp::gmmu::Tu102Compressible(kind)) {
-            compress = (n.info.domain & GEM_DOMAIN_VRAM) && !(n.info.domain & GEM_DOMAIN_MAPPABLE);
+            compress = (n.info.domain & GEM_DOMAIN_VRAM) && !(n.info.domain & GEM_DOMAIN_MAPPABLE) &&
+                       (n.info.domain & GEM_DOMAIN_NO_SHARE);
             if (compress) { d = GEM_DOMAIN_VRAM | (d & GEM_DOMAIN_NO_SHARE); vram = true; gart = false; }
             else tile_flags = uint32_t(nvgsp::gmmu::Tu102UncompressedKind(kind)) << 8;
         }
