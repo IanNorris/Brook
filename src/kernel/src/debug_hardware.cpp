@@ -2738,6 +2738,9 @@ bool DebugHardwareHandleCommand(const char* command,uint32_t length){
         r.text(",\"stage\":");r.quoted(blockers.stage);
         r.text(",\"force_apps_available\":");r.text(ShutdownCanForceApps(target)?"true":"false");
         r.text(",\"force_restart_available\":");r.text(ShutdownCanForceRestart(target)?"true":"false");
+        {const auto info=ShutdownRequestOrigin(target);
+         r.text(",\"origin\":");if(info.found)r.quoted(ShutdownOriginName(info.origin));else r.text("null");
+         r.text(",");r.field("auto_force_close_s",info.autoForceSeconds);}
         r.text(",");r.field("blocker_count",blockers.count);
         r.text(",");r.field("next_signal_ms",blockers.nextSignalMs);
         r.text(",\"blockers\":[");

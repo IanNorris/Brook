@@ -720,7 +720,7 @@ static void WmCatalogPopupWorker(void* change)
     g_catalogBusy = g_catalogSaving = false;
     SpinLockRelease(&g_catalogPopupLock);
 
-    if (!result && restart) ShutdownDesktopRequest(true);
+    if (!result && restart) ShutdownDesktopRequest(true, ShutdownOrigin::BuildPopup);
     CompositorMarkDirty();
     CompositorWake();
 }

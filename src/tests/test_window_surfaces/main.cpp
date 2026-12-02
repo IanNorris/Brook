@@ -82,7 +82,7 @@ ShutdownFailureActions ShutdownDesktopFailureActions() { return {shutdownFailed,
 void ShutdownDesktopRetry() { CHECK(shutdownFailed);++retryCalls; }
 void ShutdownDesktopForcePowerOff() { CHECK(shutdownFailed);++forcePowerOffCalls; }
 void ShutdownDesktopForceRestart() { CHECK(shutdownFailed);++forceRestartCalls; }
-void ShutdownDesktopRequest(bool) { std::abort(); }
+void ShutdownDesktopRequest(bool,ShutdownOrigin) { std::abort(); }
 void ShutdownRestartFromPowerMenu() { std::abort(); }
 void ShutdownDesktopCancel() { std::abort(); }
 ShutdownRestartStatus ShutdownRestartPromptStatus(const char*) { return {}; }

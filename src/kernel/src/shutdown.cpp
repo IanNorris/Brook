@@ -62,6 +62,8 @@ struct Operation {
     RestartReason reason;
     bool forceRestart,trialChoice,keepTrial;
     char previousBuild[48];
+    // Who asked (2 Dec, Ian): interactive requests never force close by themselves.
+    ShutdownOrigin origin;
 };
 Operation operations[64]{};int current=-1;SpinLock lock{};
 bool workerStarted=false,powerOff=false,powerRestart=false,irreversible=false;
@@ -90,6 +92,9 @@ constexpr uint64_t ForceAppsRetryMs=250;
 // terminated at once, even a thread blocked in the kernel). The status shows the countdown
 // and Cancel stays available until then. /etc/shutdown-force-close-seconds: 1..600, or 0
 // for the old policy (an open window is never escalated).
+// Only non-interactive requests (bridge, trial/update tool, console, lifecycle channel,
+// system) use it: a restart from the desktop power menu holds until the user presses
+// "Close anyway" or Cancel (2 Dec, Ian).
 constexpr uint64_t CloseForceDefaultMs=15000;
 uint64_t closeForceMs=CloseForceDefaultMs;
 ClientIdentity closeClients[MAX_PROCESSES]{};uint32_t closeClientCount=0;
@@ -100,12 +105,14 @@ WindowlessStopPolicy windowless{};
 // Client/provider processes of the focusable windows still open, published by
 // the compositor poll with guiRemaining (under lock). Used to name windowed
 // blockers and to never signal a process that owns an open window.
-uint32_t windowOwners[WM_MAX_WINDOWS*2]{};uint32_t windowOwnerCount=0;
+// X11 windows behind Xwayland add their content (X client) pid, reported by brook-xwm.
+constexpr uint32_t MaxWindowOwners=WM_MAX_WINDOWS*3;
+uint32_t windowOwners[MaxWindowOwners]{};uint32_t windowOwnerCount=0;
 WmDebugWindow workerWindows[WM_MAX_WINDOWS];
 // Status and blockers for the current request (under lock). The last status
 // byte is never written, so an unlocked reader always finds a terminator.
 ShutdownBlockerReport blockerReport{};
-void RequestDesktopPower(bool restart,bool acLoss,bool powerMenu=false);
+void RequestDesktopPower(bool restart,bool acLoss,ShutdownOrigin origin);
 const char* Name(Phase phase) {
     switch(phase) {
     case Phase::CheckingTrial:return "checking_trial";
@@ -139,9 +146,12 @@ void BeginClosing(Operation& op) {
 }
 // Under lock. True once the current request has been closing for closeForceMs without
 // a force decision; it then escalates exactly like an explicit force_apps.
+bool AutoForceLocked(const Operation& op) {
+    return closeForceMs && !ShutdownOriginInteractive(op.origin);
+}
 bool CloseTimedOutLocked(int selected,uint64_t now) {
     const auto& op=operations[selected];
-    return closeForceMs && current==selected && op.phase==Phase::Closing && !op.cancel &&
+    return AutoForceLocked(op) && current==selected && op.phase==Phase::Closing && !op.cancel &&
         !op.forceRequested && now-op.closingSince>=closeForceMs;
 }
 bool Active(Phase phase) {return phase!=Phase::Empty&&phase!=Phase::Failed&&phase!=Phase::Cancelled&&phase!=Phase::Rejected;}
@@ -295,7 +305,7 @@ void StopServices(int signal=15) {SignalGroups(true,signal,nullptr,0,true);}
 // Closing phase: bounded escalation for processes that have no window to
 // answer the advisory close, and the status naming what still blocks.
 void UpdateClosing(int selected,bool captured,uint32_t windows,uint32_t apps,uint64_t now) {
-    uint32_t owners[WM_MAX_WINDOWS*2];uint32_t ownerCount=0;
+    uint32_t owners[MaxWindowOwners];uint32_t ownerCount=0;
     SpinLockAcquire(&lock);ownerCount=windowOwnerCount;memcpy(owners,windowOwners,ownerCount*sizeof(owners[0]));SpinLockRelease(&lock);
     const bool dispatching=WmLauncherDispatching();
     SpinLockAcquire(&lock);
@@ -303,7 +313,7 @@ void UpdateClosing(int selected,bool captured,uint32_t windows,uint32_t apps,uin
     const bool forceRequested=op.forceRequested,forceDispatched=op.forceDispatched;
     const bool forceAvailable=CanForceAppsLocked(op);
     const uint64_t signalAt=op.nextForceSignal;
-    const uint64_t autoAt=closeForceMs&&!forceRequested&&!op.cancel ? op.closingSince+closeForceMs : 0;
+    const uint64_t autoAt=AutoForceLocked(op)&&!forceRequested&&!op.cancel ? op.closingSince+closeForceMs : 0;
     SpinLockRelease(&lock);
     const bool eligible=!forceRequested&&captured&&!windows&&apps&&!dispatching;
     const auto action=windowless.Poll(now,eligible);
@@ -377,13 +387,13 @@ void Worker(void*) {
         SpinLockRelease(&lock);
         if(acShutdown) {
             KLog("shutdown: reason=ac-loss");
-            RequestDesktopPower(false,true);
+            RequestDesktopPower(false,true,ShutdownOrigin::AcLoss);
         }
         if(usbBootRecovery.enabled && !usbBootRecovery.decided && ApicTickCount()>=60000) {
             UsbBootResetReport report{};const bool available=UsbBootReadReset(report);
             const bool shutdown=usbBootRecovery.ShouldShutdown(ApicTickCount(),powerOff,available,report);
             SerialPrintf("shutdown: usb-boot-recovery uptime_ms=%lu report=%u poweroff=%u requested=%u\n",ApicTickCount(),available?1u:0u,powerOff?1u:0u,shutdown?1u:0u);
-            if(shutdown)ShutdownDesktopRequest(false);
+            if(shutdown)ShutdownDesktopRequest(false,ShutdownOrigin::System);
         }
         int selected;Operation op{};bool captured,ready,polling;uint32_t windows;
         SpinLockAcquire(&lock);selected=current;if(selected>=0)op=operations[selected];captured=closeCaptured;ready=admissionReady;polling=closePolling;windows=guiRemaining;SpinLockRelease(&lock);
@@ -635,7 +645,9 @@ bool ShutdownLaunchAllowed() {
 }
 namespace {
 void HandleShutdownCommand(const char* id,const char* verb,char state[24],int* error,
-                           bool automatic,bool acLoss,bool fromBridge=false,bool powerMenu=false) {
+                           bool automatic,bool acLoss,ShutdownOrigin origin) {
+    const bool fromBridge=origin==ShutdownOrigin::Bridge,powerMenu=origin==ShutdownOrigin::PowerMenu;
+    bool started=false;
     *error=0;bool admitted=false;int found=-1,empty=-1;char supersededId[33]{};
     const bool forceRestart=!strcmp(verb,"restart_force");
     const bool bootUpdate=!strcmp(verb,"restart_boot");
@@ -685,7 +697,7 @@ void HandleShutdownCommand(const char* id,const char* verb,char state[24],int* e
             else BeginClosing(op);
             if (fromBridge && (bootUpdate || softwareUpdate) && restartPending!=RestartReason::BootUpdate)
                 restartPending=reason;
-            op.automatic=automatic;op.acLoss=acLoss;
+            op.automatic=automatic;op.acLoss=acLoss;op.origin=origin;started=true;
             if(stuck&&op.phase==Phase::Closing) {
                 // Escalate at once when the stuck request already spent the close grace.
                 if(stuckClosing)op.closingSince=stuckSince;
@@ -741,6 +753,14 @@ void HandleShutdownCommand(const char* id,const char* verb,char state[24],int* e
         if(!result){result=Name(op.phase);*error=op.error;}
     }
     unsigned i=0;while(result[i]&&i<23){state[i]=result[i];++i;}state[i]=0;SpinLockRelease(&lock);
+    if(started) {
+        // The origin decides the close policy; log it so a trial log shows which applied.
+        if(ShutdownOriginInteractive(origin)||!closeForceMs)
+            KLog("shutdown: request %s %s from %s; apps close on request only (no automatic force close)",
+                 id,restart?"restart":"shutdown",ShutdownOriginName(origin));
+        else KLog("shutdown: request %s %s from %s; apps still open after %u s are force closed",
+                  id,restart?"restart":"shutdown",ShutdownOriginName(origin),unsigned(closeForceMs/1000));
+    }
     if(supersededId[0])KLog("shutdown: forced restart %s took over stuck request %s",id,supersededId);
     if(admitted) {
         if (forceRestart) KLog("restart: operator forced prompt bypass");
@@ -749,22 +769,37 @@ void HandleShutdownCommand(const char* id,const char* verb,char state[24],int* e
     }
     CompositorMarkDirty();CompositorWake();
 }
-void RequestDesktopPower(bool restart,bool acLoss,bool powerMenu) {
+void RequestDesktopPower(bool restart,bool acLoss,ShutdownOrigin origin) {
     char id[33];const auto n=__atomic_add_fetch(&desktopSequence,1ULL,__ATOMIC_RELAXED);
     for(unsigned i=0;i<32;++i)id[i]=i<16?'d':"0123456789abcdef"[(n>>((31-i)*4))&15];id[32]=0;
-    char state[24];int error;HandleShutdownCommand(id,restart?"restart":"shutdown",state,&error,true,acLoss,false,powerMenu);
+    char state[24];int error;HandleShutdownCommand(id,restart?"restart":"shutdown",state,&error,true,acLoss,origin);
     if(error)__atomic_store_n(&desktopNotice,error==-95?"Requested power transition is unavailable on this machine":"Another shutdown operation is pending",__ATOMIC_RELEASE);
     else __atomic_store_n(&desktopNotice,static_cast<const char*>(nullptr),__ATOMIC_RELEASE);
 }
 }
+const char* ShutdownOriginName(ShutdownOrigin origin) {
+    switch(origin) {
+    case ShutdownOrigin::System:return "system";
+    case ShutdownOrigin::PowerMenu:return "power_menu";
+    case ShutdownOrigin::Notice:return "restart_notice";
+    case ShutdownOrigin::BuildPopup:return "build_popup";
+    case ShutdownOrigin::Console:return "console";
+    case ShutdownOrigin::Bridge:return "bridge";
+    case ShutdownOrigin::Lifecycle:return "lifecycle";
+    case ShutdownOrigin::AcLoss:return "ac_loss";
+    }return "system";
+}
 void ShutdownCommand(const char* id,const char* verb,char state[24],int* error) {
-    HandleShutdownCommand(id,verb,state,error,false,false);
+    HandleShutdownCommand(id,verb,state,error,false,false,ShutdownOrigin::Lifecycle);
+}
+void ShutdownCommandFrom(const char* id,const char* verb,char state[24],int* error,ShutdownOrigin origin) {
+    HandleShutdownCommand(id,verb,state,error,false,false,origin);
 }
 void ShutdownBridgeCommand(const char* id,const char* verb,char state[24],int* error) {
-    HandleShutdownCommand(id,verb,state,error,false,false,true);
+    HandleShutdownCommand(id,verb,state,error,false,false,ShutdownOrigin::Bridge);
 }
-void ShutdownDesktopRequest(bool restart) {RequestDesktopPower(restart,false);}
-void ShutdownRestartFromPowerMenu() {RequestDesktopPower(true,false,true);}
+void ShutdownDesktopRequest(bool restart,ShutdownOrigin origin) {RequestDesktopPower(restart,false,origin);}
+void ShutdownRestartFromPowerMenu() {RequestDesktopPower(true,false,ShutdownOrigin::PowerMenu);}
 
 ShutdownRestartStatus ShutdownRestartPromptStatus(const char* requestId) {
     SpinLockAcquire(&lock);
@@ -804,7 +839,7 @@ void ShutdownRestartPending(RestartReason reason) {
 }
 void ShutdownRestartPendingNow() {
     SpinLockAcquire(&lock);const auto reason=restartPending;SpinLockRelease(&lock);
-    if (reason!=RestartReason::None) RequestDesktopPower(true,false);
+    if (reason!=RestartReason::None) RequestDesktopPower(true,false,ShutdownOrigin::Notice);
 }
 void ShutdownRestartPromptChoose(uint32_t token,bool restart,bool keepTrial) {
     bool proceed=false;
@@ -926,6 +961,14 @@ bool ShutdownActiveRequest(char id[33],bool* restart) {
     SpinLockRelease(&lock);
     return found;
 }
+ShutdownRequestInfo ShutdownRequestOrigin(const char* id) {
+    ShutdownRequestInfo info{false,ShutdownOrigin::System,0};
+    SpinLockAcquire(&lock);
+    for(int i=0;i<64;++i){const auto& op=operations[i];if(op.id[0]&&!strcmp(op.id,id)){
+        info.found=true;info.origin=op.origin;info.autoForceSeconds=AutoForceLocked(op)?uint32_t(closeForceMs/1000):0;break;}}
+    SpinLockRelease(&lock);
+    return info;
+}
 void ShutdownRequestBlockers(const char* id,ShutdownBlockerReport* out) {
     memset(out,0,sizeof(*out));
     Phase phase=Phase::Empty;bool restart=false,live=false,cancelling=false,syncFailed=false;int error=0;
@@ -983,11 +1026,12 @@ void ShutdownCompositorPoll() {
         const int error=WmApplyDebugAction(target.id,target.incarnation,WmDebugAction::Close,0,&result,&method);
         if(error!=-11)target.sent=true;
     }
-    uint32_t remaining=0,owners[WM_MAX_WINDOWS*2];uint32_t ownerCount=0;
+    uint32_t remaining=0,owners[MaxWindowOwners];uint32_t ownerCount=0;
     for(uint32_t i=0;i<count;++i)if(!windows[i].providerKernel&&windows[i].focusable) {
         ++remaining;
-        const uint32_t ids[2]={windows[i].clientPid,windows[i].providerPid};
-        for(const uint32_t pid:ids){if(!pid)continue;bool seen=false;for(uint32_t j=0;j<ownerCount;++j)if(owners[j]==pid)seen=true;if(!seen&&ownerCount<WM_MAX_WINDOWS*2)owners[ownerCount++]=pid;}
+        // contentPid: the X11 client behind the shared Xwayland (brook-xwm reports it).
+        const uint32_t ids[3]={windows[i].clientPid,windows[i].providerPid,windows[i].contentPid};
+        for(const uint32_t pid:ids){if(!pid)continue;bool seen=false;for(uint32_t j=0;j<ownerCount;++j)if(owners[j]==pid)seen=true;if(!seen&&ownerCount<MaxWindowOwners)owners[ownerCount++]=pid;}
     }
     SpinLockAcquire(&lock);closePolling=false;if(current==selected&&operations[selected].phase==Phase::Closing){closeCaptured=true;guiRemaining=remaining;
         memcpy(windowOwners,owners,ownerCount*sizeof(owners[0]));windowOwnerCount=ownerCount;}SpinLockRelease(&lock);

@@ -21,9 +21,23 @@ struct ShutdownAcStatus {
 void ShutdownReportAcSource(AcPowerSource source);
 ShutdownAcStatus ShutdownGetAcStatus();
 // Request/result identities are retained until reboot. Caller binds the boot.
+// The VM lifecycle channel's verbs (origin "lifecycle" for a request they start).
 void ShutdownCommand(const char* id,const char* verb,char state[24],int* error);
 void ShutdownBridgeCommand(const char* id,const char* verb,char state[24],int* error);
-void ShutdownDesktopRequest(bool restart);
+// Where a request came from (2 Dec, Ian). Interactive origins (the desktop power menu,
+// the "Restart now" notice and the Build popup) hold in Closing until the user presses
+// "Close anyway" (force close) or Cancel: there is no automatic force close. Every other origin
+// (bridge/hw_power, the trial/update tool, the VM lifecycle channel, the kernel console,
+// AC loss, boot recovery, the guard checker) force closes after
+// /etc/shutdown-force-close-seconds (default 15 s).
+enum class ShutdownOrigin : uint8_t { System, PowerMenu, Notice, BuildPopup, Console, Bridge, Lifecycle, AcLoss };
+const char* ShutdownOriginName(ShutdownOrigin origin);
+inline bool ShutdownOriginInteractive(ShutdownOrigin origin) {
+    return origin==ShutdownOrigin::PowerMenu || origin==ShutdownOrigin::Notice || origin==ShutdownOrigin::BuildPopup;
+}
+void ShutdownDesktopRequest(bool restart,ShutdownOrigin origin);
+// Any verb with an explicit origin (used for the verbs that start a request).
+void ShutdownCommandFrom(const char* id,const char* verb,char state[24],int* error,ShutdownOrigin origin);
 void ShutdownRestartFromPowerMenu();
 struct ShutdownRestartStatus {
     RestartReason reason;
@@ -59,6 +73,9 @@ const char* ShutdownRequestStatus(const char* requestId);
 // The current request (any phase but finished/cancelled/rejected; Failed included), for
 // the bridge verbs that act without knowing its ID (active, cancel_active, force_active).
 bool ShutdownActiveRequest(char id[33],bool* restart=nullptr);
+// The recorded origin of a request, and whether it force closes on its own (0: holds).
+struct ShutdownRequestInfo { bool found; ShutdownOrigin origin; uint32_t autoForceSeconds; };
+ShutdownRequestInfo ShutdownRequestOrigin(const char* requestId);
 // Processes still holding the current request in closing/services, for the
 // bridge reply. A request that is not current reports count 0 and its stage.
 struct ShutdownBlocker { uint16_t pid; bool window, service; char name[32]; };

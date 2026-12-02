@@ -210,6 +210,11 @@ struct Window
     // window shows (an X11 client behind the shared Xwayland). Matches launch
     // feedback only; no client-origin or signal authority.
     uint64_t    contentLaunchId;
+    // The same reported content process (TGID + incarnation at report time). Shutdown
+    // counts it as a window owner (2 Dec, int30k: glxgears/vkcube under Xwayland were
+    // "no window" and took the windowless SIGTERM/SIGKILL path). Never signal authority.
+    uint16_t    contentPid;
+    uint64_t    contentIncarnation;
     char        taskbarCatalogId[33]; // exact catalog identity learned from an owned launch
     WmClientOrigin clientOrigin;
     int16_t     x, y;           // window position (outer top-left, including chrome)
@@ -461,6 +466,8 @@ struct WmDebugWindow {
     uint32_t id,providerPid,clientPid;
     uint64_t incarnation,providerIncarnation,clientIncarnation,launchId;
     WmClientOrigin clientOrigin;
+    // Content process the provider reported (an X11 client behind Xwayland), or 0.
+    uint32_t contentPid;uint64_t contentIncarnation;
     int32_t x,y;uint32_t width,height,outerWidth,outerHeight,bufferWidth,bufferHeight;
     bool visible,minimized,maximized,focused,focusable,apiWindow,providerKernel;
     bool fullscreen;

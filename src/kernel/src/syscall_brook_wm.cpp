@@ -607,8 +607,10 @@ int64_t sys_brook_wm_pointer_timeline(uint64_t op, uint64_t wmId, uint64_t type,
 
 // 0xB2C: WM_SET_CONTENT_PROCESS(wmId, pid). The provider of an owned window
 // (waylandd for an X11 window of its Xwayland) names the process whose content
-// it shows. Only that process's launch token is recorded, so the launch it
-// belongs to can end its feedback; no origin, ownership or signal authority.
+// it shows. Its launch token is recorded, so the launch it belongs to can end
+// its feedback, and its pid/incarnation, so a restart counts it as a window
+// owner (closed through the window, not signalled as windowless). The provider
+// is the trusted compositor; this grants no origin or signal authority.
 int64_t sys_brook_wm_set_content_process(uint64_t wmId, uint64_t pid, uint64_t,
                                          uint64_t, uint64_t, uint64_t)
 {

@@ -126,6 +126,8 @@ static constexpr char kDesktopDataDirs[] = BROOK_SYSTEM_DATA_DIRS
 static constexpr char kWaylandShmDamageDefault[] = "BROOK_WAYLAND_SHM_DAMAGE=";
 // nv-glass-fast-release: read by the Glass renderer (and logged by waylandd).
 static constexpr char kNvFastReleaseDefault[] = "BROOK_NV_FAST_RELEASE=";
+// nv-glass-blur: read by the Glass supervisor (desktop_supervisor.c); empty = image default (on).
+static constexpr char kNvGlassBlurDefault[] = "BROOK_NV_GLASS_BLUR=";
 
 const char* ShellLaunchEnvironmentEntry(const char* entry, uint32_t uid) {
     if (entry == kWaylandShmDamageDefault) {
@@ -144,6 +146,14 @@ const char* ShellLaunchEnvironmentEntry(const char* entry, uint32_t uid) {
         if (value.data) {
             BootFeatureApplied(flag);
             return features::Matches(value, "on") ? "BROOK_NV_FAST_RELEASE=1" : "BROOK_NV_FAST_RELEASE=0";
+        }
+    }
+    if (entry == kNvGlassBlurDefault) {
+        constexpr char flag[] = "nv-glass-blur";
+        const auto value = BootFeatureOverride(flag, features::Platform::Nvidia);
+        if (value.data) {
+            BootFeatureApplied(flag);
+            return features::Matches(value, "on") ? "BROOK_NV_GLASS_BLUR=1" : "BROOK_NV_GLASS_BLUR=0";
         }
     }
 #endif
@@ -177,6 +187,7 @@ static constexpr const char* g_defaultEnvp[] = {
     "WAYLAND_DISPLAY=wayland-0",
     kWaylandShmDamageDefault,
     kNvFastReleaseDefault,
+    kNvGlassBlurDefault,
     "DISPLAY=:0",
     "XDG_RUNTIME_DIR=/run/user/1000",
     "TMPDIR=/tmp",
@@ -1406,7 +1417,7 @@ static int ExecCommand(int argc, const char* const* argv, bool guardedDesktopBoo
 
     // Cooperative desktop lifecycle; never discard unsaved application work.
     if(StrEq(cmd,"shutdown")||StrEq(cmd,"halt")||StrEq(cmd,"reboot")) {
-        ShutdownDesktopRequest(StrEq(cmd,"reboot"));
+        ShutdownDesktopRequest(StrEq(cmd,"reboot"),ShutdownOrigin::Console);
         KPrintf("%s\n",ShutdownDesktopStatus());return 0;
     }
 

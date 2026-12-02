@@ -101,7 +101,7 @@ uint32_t Tick(bool& announced, uint32_t& reportedIp)
     if (poll.committed != vmware::PowerOp::None) {
         SerialPrintf("vmware-tools: starting checked %s\n",
                      poll.committed == vmware::PowerOp::Halt ? "shutdown" : "restart");
-        ShutdownDesktopRequest(poll.committed == vmware::PowerOp::Reboot);
+        ShutdownDesktopRequest(poll.committed == vmware::PowerOp::Reboot, ShutdownOrigin::Lifecycle);
     }
     if (poll.result == RpcResult::TransportError) return ReconnectMs;
     // Answer an accepted power request promptly.

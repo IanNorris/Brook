@@ -351,6 +351,72 @@ void TestCloseTimeoutAndTakeover() {
     command("fbfbfbfbfbfbfbfbfbfbfbfbfbfbfbfb","restart_force","busy",-16);
     current=-1;irreversible=false;gate=false;closeForceMs=0;launched=jobsAllowed=true;
 }
+
+// 2 Dec (Ian): a restart from the desktop power menu holds until the user presses
+// "Close anyway" or Cancel; only remote/agent/system requests force close after 15 s.
+// X11 windows (an X client behind the shared Xwayland) count as window owners.
+void TestOriginPolicy() {
+    closeForceMs=CloseForceDefaultMs;trialBoot=false;
+    current=-1;irreversible=false;acRecovery={};powerRestart=true;powerOff=true;tick=9000000;
+    cleanup={};births=0;gate=false;jobsBusy=false;dispatching=false;signalCount=0;signals=0;promptDesktop=false;
+    syncError=0;finalError=0;directFinalError=0;canFreeze=true;launched=jobsAllowed=true;
+    // glxgears (pid 156, stopped, ignores SIGTERM) shows an X11 window: waylandd (pid 30)
+    // provides it and brook-xwm reported the X client's pid (WM_SET_CONTENT_PROCESS).
+    auto x11=[]{
+        censusCount=2;App(0,156,"glxgears",ProcessState::Stopped);App(1,30,"waylandd");
+        visible=true;window={};window.id=14;window.incarnation=140;window.focusable=true;window.apiWindow=true;
+        window.providerPid=30;window.providerIncarnation=1030;window.contentPid=156;window.contentIncarnation=1156;
+    };
+    x11();
+    ShutdownRestartFromPowerMenu();
+    char menu[33];assert(ShutdownActiveRequest(menu));
+    {const auto info=ShutdownRequestOrigin(menu);assert(info.found&&info.origin==ShutdownOrigin::PowerMenu&&!info.autoForceSeconds);}
+    ShutdownCompositorPoll();step();
+    for(unsigned i=0;i<12;++i){tick+=10000;ShutdownCompositorPoll();step();}
+    // Two minutes later: nothing signalled, no countdown, the X client named as a window owner.
+    assert(!signalCount&&!gate&&operations[current].phase==Phase::Closing&&!operations[current].autoForced);
+    Show(menu,"windows","force close loses unsaved work; 1 window open; waiting for glxgears pid 156 (window)");
+    {ShutdownBlockerReport r{};ShutdownRequestBlockers(menu,&r);assert(!Contains(r.status,"force close in")&&r.entries[0].pid==156&&r.entries[0].window);}
+    // The user presses "Close anyway".
+    assert(ShutdownCanForceApps());ShutdownDesktopForceApps();step();
+    tick+=ForceAppsGraceMs;step();
+    assert(signalCount>=1&&signalLog[0]==9&&gate);
+    ShutdownDesktopCancel();step();command(menu,"power_status","cancelled");
+    current=-1;gate=false;signalCount=0;launched=jobsAllowed=true;
+
+    // The same blocker on a bridge (agent/trial tool) restart: force closed after 15 s.
+    const char* remote="12121212121212121212121212121212";
+    x11();command(remote,"restart","closing",0,ShutdownBridgeCommand);
+    {const auto info=ShutdownRequestOrigin(remote);assert(info.origin==ShutdownOrigin::Bridge&&info.autoForceSeconds==15);}
+    ShutdownCompositorPoll();step();Show(remote,"windows","force close in 15 s");
+    tick+=CloseForceDefaultMs;ShutdownCompositorPoll();step();
+    assert(signalCount>=1&&signalLog[0]==9&&operations[current].autoForced);
+    command(remote,"cancel","closing");step();
+    current=-1;gate=false;signalCount=0;launched=jobsAllowed=true;
+
+    // Console, lifecycle and system requests are not interactive either; the notice is.
+    ShutdownDesktopRequest(true,ShutdownOrigin::Console);
+    {char a[33];assert(ShutdownActiveRequest(a));assert(ShutdownRequestOrigin(a).autoForceSeconds==15);ShutdownDesktopCancel();step();}
+    current=-1;
+    const char* lifecycle="13131313131313131313131313131313";
+    command(lifecycle,"restart","closing");
+    assert(ShutdownRequestOrigin(lifecycle).origin==ShutdownOrigin::Lifecycle&&ShutdownRequestOrigin(lifecycle).autoForceSeconds==15);
+    command(lifecycle,"cancel","closing");step();current=-1;
+    ShutdownDesktopRequest(true,ShutdownOrigin::BuildPopup);
+    {char a[33];assert(ShutdownActiveRequest(a));assert(!ShutdownRequestOrigin(a).autoForceSeconds);ShutdownDesktopCancel();step();}
+    current=-1;
+    restartPending=RestartReason::SoftwareUpdate;ShutdownRestartPendingNow();
+    {char a[33];assert(ShutdownActiveRequest(a));const auto info=ShutdownRequestOrigin(a);
+     assert(info.origin==ShutdownOrigin::Notice&&!info.autoForceSeconds);ShutdownDesktopCancel();step();}
+    restartPending=RestartReason::None;
+    // Without the content pid (the int30k behaviour) the X client is a windowless blocker.
+    current=-1;x11();window.contentPid=0;
+    ShutdownRestartFromPowerMenu();{char a[33];assert(ShutdownActiveRequest(a));ShutdownCompositorPoll();step();
+     ShutdownBlockerReport r{};ShutdownRequestBlockers(a,&r);
+     bool glxWindow=true;for(uint32_t i=0;i<r.listed;++i)if(r.entries[i].pid==156)glxWindow=r.entries[i].window;assert(!glxWindow);
+     ShutdownDesktopCancel();step();}
+    current=-1;irreversible=false;gate=false;closeForceMs=0;launched=jobsAllowed=true;visible=false;censusCount=0;signalCount=0;
+}
 }
 static void TestRestartPromptPolicy() {
     using namespace brook;
@@ -418,7 +484,7 @@ static void TestRestartPromptCoordinator() {
 
     // The confirmed launcher, kconsole reboot, VMware GuestRPC and guarded
     // recovery all call the same internal entry point.
-    ShutdownDesktopRequest(true);
+    ShutdownDesktopRequest(true,ShutdownOrigin::Console);
     assert(operations[current].phase==Phase::Closing && operations[current].automatic);
     assert(operations[current].prompt.decision==RestartDecision::Bypassed);
     ShutdownDesktopCancel();
@@ -600,6 +666,7 @@ step();assert(!signals&&!syncs&&!gate);
     TestRestartPromptCoordinator();
     TestPowerMenuTrial();
     TestCloseTimeoutAndTakeover();
+    TestOriginPolicy();
     // Never execute the host's actual power I/O from this native fixture.
     std::puts("SHUTDOWN_COORDINATOR PASS");
 }

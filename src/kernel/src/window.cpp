@@ -1257,7 +1257,7 @@ static int CreateWindowLocked(Process* proc, int16_t x, int16_t y,
     w.clientPid=proc?(proc->tgid?proc->tgid:proc->pid):0;
     w.clientIncarnation=proc?(proc->isThread?proc->leaderIncarnation:proc->incarnation):0;
     w.clientLaunchId=proc?proc->launchId:0;
-    w.contentLaunchId=0;
+    w.contentLaunchId=0;w.contentPid=0;w.contentIncarnation=0;
     w.clientOrigin=proc?WmClientOrigin::NativeProcess:WmClientOrigin::Unknown;
     w.appId[0] = w.webAppTitle[0] = w.taskbarCatalogId[0] = 0;
     w.x = x;
@@ -2154,6 +2154,7 @@ static void SnapshotDebugWindowLocked(const Window& w,WmDebugWindow* out)
     out->providerIncarnation=w.proc->isThread?w.proc->leaderIncarnation:w.proc->incarnation;
     out->clientPid=w.clientPid;out->clientIncarnation=w.clientIncarnation;
     out->clientOrigin=w.clientOrigin;out->launchId=w.clientLaunchId;
+    out->contentPid=w.contentPid;out->contentIncarnation=w.contentIncarnation;
     out->x=w.x;out->y=w.y;out->width=w.clientW;out->height=w.clientH;
     out->outerWidth=w.outerWidth();out->outerHeight=w.outerHeight();
     out->bufferWidth=w.vfbWidth;out->bufferHeight=w.vfbHeight;
@@ -3392,7 +3393,7 @@ static void LauncherPowerRun(LauncherPowerCommand command)
     switch(command) {
     case LauncherPowerCommand::None:break;
     case LauncherPowerCommand::Restart:SerialPuts("WM: launcher restart confirmed\n");ShutdownRestartFromPowerMenu();break;
-    case LauncherPowerCommand::Shutdown:SerialPuts("WM: launcher shutdown confirmed\n");ShutdownDesktopRequest(false);break;
+    case LauncherPowerCommand::Shutdown:SerialPuts("WM: launcher shutdown confirmed\n");ShutdownDesktopRequest(false,ShutdownOrigin::PowerMenu);break;
     case LauncherPowerCommand::CancelShutdown:ShutdownDesktopCancel();break;
     case LauncherPowerCommand::ForceApps:ShutdownDesktopForceApps();break;
     case LauncherPowerCommand::RetryShutdown:SerialPuts("WM: launcher shutdown retry\n");ShutdownDesktopRetry();break;
@@ -4377,11 +4378,14 @@ bool WmSetContentProcess(Process* provider,uint32_t wmId,uint16_t pid)
     Process* content=SchedulerFindProcessReference(pid);
     if (!content) return false;
     const uint64_t launchId=content->launchId;
+    const uint16_t contentPid=content->tgid?content->tgid:content->pid;
+    const uint64_t contentIncarnation=content->isThread?content->leaderIncarnation:content->incarnation;
     ProcessUnref(content);
     VfbGuard guard;
     Window* w=WmFindWindowById(provider,wmId);
     if (!w) return false;
     w->contentLaunchId=launchId;
+    w->contentPid=contentPid;w->contentIncarnation=contentIncarnation;
     return true;
 }
 

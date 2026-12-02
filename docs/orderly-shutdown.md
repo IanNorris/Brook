@@ -242,6 +242,34 @@ the desktop or the lost ID.
   active). `force_active` is `force_restart` while a restart is closing apps
   (or after an irreversible failure), otherwise `force_apps`.
 
+### Interactive restarts hold; X11 windows are window owners (2 December, int30l)
+
+Ian's policy: a restart or shutdown started from the desktop (the power menu,
+the "Restart now" update notice, the Build popup) holds in `closing` until the
+user presses **Close anyway** (the force close) or Cancel. There is no automatic
+force close; the overlay names each blocker. The 15 s force close above applies
+only to requests that nobody is watching: the bridge (`hw_power`, the trial and
+update tools, agents), the VM lifecycle channel, VMware tools, the kernel
+console and system requests (AC loss, USB boot recovery, fsck reboot, the guard
+checker). Each request records its origin. Klog prints
+`shutdown: request <id> restart from <origin>; ...` with the policy that
+applies, and the bridge power reply adds `origin` and `auto_force_close_s`
+(0 means the request holds). `/etc/shutdown-force-close-seconds` still sets the
+non-interactive bound. A bridge restart that the user accepts at the desktop
+prompt keeps its bridge origin, so it is still force closed after 15 s.
+
+Windowless processes still get the SIGTERM/SIGKILL escalation above (10 s and
+5 s) once no window is open, whatever the origin.
+
+X11 apps under Xwayland now count as window owners. brook-xwm finds the X
+client's pid (X-Resource, then `_NET_WM_PID`) and waylandd reports it with
+`WM_SET_CONTENT_PROCESS`. The kernel now keeps that pid and incarnation on the
+window (`contentPid`) instead of only its launch token. Shutdown adds it to the
+window owners, so glxgears and vkcube are listed as `(window)` blockers and are
+not signalled as windowless. A client without `WM_DELETE_WINDOW` (glxgears) is
+closed by brook-xwm with `XKillClient`. Its window then goes away. If the
+process is stopped, it lingers without a window and takes the windowless path.
+
 ### Coordinator acceptance (18 October)
 
 All 44 native suites and the compiled entry audit pass. Native fixtures exercise

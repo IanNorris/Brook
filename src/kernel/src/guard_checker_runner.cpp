@@ -166,7 +166,7 @@ bool RequestGuardedScriptRestart(const BootGuardSlot& slot, int error,
         KPrintf("GUARD_SLOT_RESTART requested=%u generation=%lu slot=%u stage=script status=%d\n",
                 restart?1u:0u,slot.generation,slot.slot,error);
     }
-    if(restart)ShutdownDesktopRequest(true);
+    if(restart)ShutdownDesktopRequest(true,ShutdownOrigin::System);
     return restart;
 }
 #endif
@@ -618,7 +618,7 @@ void Worker(void* arg) {
                 if(desktopPanic)KernelPanic("guarded desktop handoff panic");
                 if(desktopShutdown) {
                     char state[24]{};int shutdownError=0;
-                    ShutdownCommand("dddddddddddddddd0000000000000001","shutdown",state,&shutdownError);
+                    ShutdownCommandFrom("dddddddddddddddd0000000000000001","shutdown",state,&shutdownError,ShutdownOrigin::System);
                     KPrintf("GUARD_JOURNAL_DESKTOP_SHUTDOWN state=%s error=%d\n",state,shutdownError);
                 }
                 return;

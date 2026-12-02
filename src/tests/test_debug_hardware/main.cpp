@@ -175,6 +175,8 @@ void ShutdownRequestBlockers(const char*,ShutdownBlockerReport* out){
     out->count=2;out->listed=1;out->nextSignalMs=3500;out->entries[0].pid=51;std::strcpy(out->entries[0].name,"pulse\"audio");}
 bool ShutdownCanForceApps(const char*){return powerVerb=="shutdown";}
 bool ShutdownCanForceRestart(const char*){return powerVerb=="force_restart";}
+ShutdownRequestInfo ShutdownRequestOrigin(const char*){return {true,ShutdownOrigin::Bridge,15};}
+const char* ShutdownOriginName(ShutdownOrigin){return "bridge";}
 bool ShutdownActiveRequest(char id[33],bool* restart){if(activeId.empty()){id[0]=0;return false;}std::memcpy(id,activeId.c_str(),33);if(restart)*restart=true;return true;}
 void ShutdownBridgeCommand(const char* id,const char* verb,char state[24],int* error){++powerCalls;powerVerb=verb;powerId=id;std::strcpy(state,"ready");*error=std::strcmp(verb,"commit")?0:-95;}
 uint32_t SmpGetCpuCount(){return 4;}
@@ -419,6 +421,7 @@ int main(){
     assert(reply.find("\"force_restart_available\":false")!=std::string::npos);
     assert(reply.find("\"status\":\"Closing apps - no window: pulse\\\"audio pid 51; SIGKILL in 4 s, or Cancel\"")!=std::string::npos);
     assert(reply.find("\"force_apps_available\":true")!=std::string::npos);
+    assert(reply.find("\"origin\":\"bridge\",\"auto_force_close_s\":15")!=std::string::npos);
     assert(handle("bridge hardware power "+request+" force_apps "+boot) && powerCalls==2 && powerVerb=="force_apps");
     assert(reply.find("\"force_apps_available\":false")!=std::string::npos);
     assert(handle("bridge hardware power "+request+" commit "+boot) && powerCalls==3 && reply.find("\"error\":-95")!=std::string::npos);

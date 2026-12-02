@@ -461,7 +461,7 @@ struct Builder {
             case TK::Confirm: TextButton(h.rect, c.promptRestart ? "Restart now" : "Shut down now", true, c.confirmFocused); break;
             case TK::Dismiss: TextButton(h.rect, "Cancel", false, !c.confirmFocused); break;
             case TK::CancelShutdown: TextButton(h.rect, "Cancel shutdown", false, false); break;
-            case TK::ForceApps: TextButton(h.rect, "Force close apps", true, false); break;
+            case TK::ForceApps: TextButton(h.rect, "Close anyway", true, false); break;
             case TK::RetryShutdown: TextButton(h.rect, "Retry", true, false); break;
             case TK::ForcePowerOff: TextButton(h.rect, "Force power off", false, false); break;
             case TK::ForceRestart: TextButton(h.rect, "Restart anyway", false, false); break;
@@ -916,7 +916,7 @@ void ChromeLauncherFrameFor(const LauncherModel& m, const ChromeLauncherChrome& 
         if (c.forceRestart) textButton(TK::ForceRestart, "Restart anyway");
     } else if (c.shutdownActive) {
         textButton(TK::CancelShutdown, "Cancel shutdown");
-        if(c.forceApps)textButton(TK::ForceApps, "Force close apps");
+        if(c.forceApps)textButton(TK::ForceApps, "Close anyway");
     } else if (c.prompt) {
         textButton(TK::Dismiss, "Cancel");
         textButton(TK::Confirm, c.promptRestart ? "Restart now" : "Shut down now");

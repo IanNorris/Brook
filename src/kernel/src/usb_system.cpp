@@ -598,7 +598,7 @@ bool Repair() {
             return Refuse("e2fsck asked for a reboot, which is unavailable",fsckExit);
         }
         KPrintf("usb-system: e2fsck repaired BROOK_SYSTEM and asked for a reboot; restarting\n");
-        ShutdownDesktopRequest(true);
+        ShutdownDesktopRequest(true,ShutdownOrigin::System);
         return false;
     }
     boot.fsck="repaired";
