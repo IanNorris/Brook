@@ -93,6 +93,12 @@ inline constexpr Flag kFlags[] = {
     // machines; "off" is the opaque control for frame-time comparisons.
     {"nv-glass-blur", "Desktop transparency (NVIDIA Glass backdrop blur)",
      Phase::Boot, Platform::Nvidia, Kind::Switch, "on", nullptr, nullptr, 0},
+    // int30n: NVIDIA Glass composes a window's new GPU buffer only once the app's render of it
+    // has finished, keeping the previous complete frame meanwhile (as mutter/KWin/wlroots do), so
+    // a game that presents before its render completes no longer stalls every desktop frame.
+    // "off" is the A/B control: Glass waits for the unfinished render inside its own frame.
+    {"nv-glass-latch-ready", "Show a game's new frame only once it has finished rendering (NVIDIA Glass)",
+     Phase::Boot, Platform::Nvidia, Kind::Switch, "on", nullptr, nullptr, 0},
 };
 
 constexpr BrookUpdateSize kFlagCount = sizeof(kFlags) / sizeof(kFlags[0]);

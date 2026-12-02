@@ -26,10 +26,16 @@
  * 2 sent PRESENTED. */
 /* Version 3 offers carry layers (count>0): layer 0's buffer and fence are
  * buffer/fence; extraBuffer/extraFence[i-1] hold layer i. */
+/* nv-glass-latch-ready (int30n): fenceReady caches that every producer fence
+ * of the offer has signalled; latchDeferNs is when selection first passed it
+ * over because a fence had not (0 = never deferred); latchArmed: the renderer
+ * should wake when it signals; latchCounted: the latch statistics counted its
+ * first selection. */
 struct DesktopGpuOffer {struct BrookGpuWindowPacket packet;int buffer,fence,state;uint64_t frame,receivedNs;
     uint64_t uses[DESKTOP_GPU_OFFER_USES];int current,notify,failed,retire,scanoutHeld;
     unsigned layers;struct BrookGpuWindowLayer layer[BROOK_GPU_WINDOW_LAYERS_MAX];
-    int extraBuffer[BROOK_GPU_WINDOW_LAYERS_MAX-1],extraFence[BROOK_GPU_WINDOW_LAYERS_MAX-1];};
+    int extraBuffer[BROOK_GPU_WINDOW_LAYERS_MAX-1],extraFence[BROOK_GPU_WINDOW_LAYERS_MAX-1];
+    int fenceReady,latchArmed,latchCounted;uint64_t latchDeferNs;};
 static inline void desktop_gpu_offer_free(struct DesktopGpuOffer *o){
     if(o->buffer>=0)close(o->buffer);
     if(o->fence>=0)close(o->fence);
@@ -73,6 +79,90 @@ static inline int desktop_gpu_fence_failed(int fd){
 #ifndef DESKTOP_GPU_BUFFER_FAILED
 #define DESKTOP_GPU_BUFFER_FAILED(fd) ((fd)>=0 && syscall(BROOK_SYS_GPU_HANDOFF_CTL,BROOK_GPU_HANDOFF_BUFFER_FAILED,(long)(fd),0,0,0,0)==1)
 #endif
+/* ---- nv-glass-latch-ready (int30n) -------------------------------------
+ * Latch only client buffers whose producer fence has already signalled, as
+ * mutter, KWin and wlroots do. A game that presents before its GPU render
+ * finishes (BG3 with 6 swapchain images: 18-35 ms early) otherwise makes
+ * every Glass composite wait for one or two unfinished client frames: Glass
+ * submits with the offer's fence as a wait (sync input) and then CPU-waits
+ * its own fence, so the whole desktop runs at the client's GPU completion
+ * rate minus overlap (RTX int30m: Glass frame ~49.5 ms, head 0 ~20 Hz).
+ *
+ * With the latch, selection passes over an offer whose fence is pending and
+ * keeps showing the window's current (presented, so complete) offer. The
+ * passed-over offer stays queued: it is neither presented nor released, and
+ * the first frame after its fence signals selects it (the renderer waits on
+ * the channel with a 1 ms fence poll while one is armed; Brook's poll does not
+ * wake on NVIDIA sync-file signalling). Several queued offers latch in order
+ * of readiness, newest ready first, so a client running two frames ahead is
+ * shown frame by frame instead of starving behind ever-newer pending commits.
+ * The previous buffer is released (SAFE) only after a newer offer has been
+ * composed (presented, or composited with nv-glass-fast-release), exactly as
+ * before: a deferred offer is "the newest unpresented commit", never dead.
+ *
+ * A window with nothing ready to show (its first offer, or after a CPU
+ * snapshot) still selects the pending offer: the composite then waits on its
+ * fence as before (unready_first). The fence stays a sync input of the
+ * submission in every case, a no-op wait once it has signalled.
+ *
+ * The provider (waylandd) offers immediately: it applies commits to its
+ * surface tree at once, so a commit superseded while its fence is pending has
+ * lost its geometry there, and gating the offer in waylandd would drop every
+ * frame of a client that stays one commit ahead. The renderer's offer table
+ * is the per-window transaction queue.
+ *
+ * Enabled by the renderer for NVIDIA Glass (BROOK_NV_GLASS_LATCH_READY, the
+ * boot feature, default on; /tmp/brook-glass-latch-ready "0"/"1" at run time). */
+static int g_desktopGpuLatchReady;
+enum { DESKTOP_GPU_LATCH_BINS=9 };
+static const uint64_t desktop_gpu_latch_bounds_us[DESKTOP_GPU_LATCH_BINS-1]={500,1000,2000,4000,8000,16700,33400,50000};
+/* latchedReady: offers selected the first time with every fence already
+ * signalled (never deferred). latchedAfterWait: deferred offers selected
+ * once ready; their deferral time (first pass-over to selection) is in
+ * waitNs/waitMaxNs/hist. deferred: offers passed over at least once.
+ * unreadyFirst: pending offers selected because the window had nothing ready
+ * (the composite waits on them). unreadySelected: pending offers selected
+ * with the latch off (the A/B control's count of composites that wait). */
+struct DesktopGpuLatchStats {uint64_t latchedReady,latchedAfterWait,deferred,unreadyFirst,unreadySelected,waitNs,waitMaxNs;
+    uint64_t hist[DESKTOP_GPU_LATCH_BINS];};
+static struct DesktopGpuLatchStats g_desktopGpuLatch;
+#ifndef DESKTOP_GPU_FENCE_SIGNALLED
+/* Signalled (successfully or not; a failed fence is caught by the
+ * DESKTOP_GPU_FENCE_FAILED check that follows selection). No fence: ready. */
+static inline int desktop_gpu_fence_signalled(int fd){
+    if(fd<0)return 1;
+    struct pollfd p={.fd=fd,.events=POLLIN};
+    return poll(&p,1,0)>0 && (p.revents&(POLLIN|POLLERR|POLLHUP|POLLNVAL));
+}
+#define DESKTOP_GPU_FENCE_SIGNALLED(fd) desktop_gpu_fence_signalled(fd)
+#endif
+#ifndef DESKTOP_GPU_LATCH_NOW_NS
+static inline uint64_t desktop_gpu_latch_now_ns(void){
+    struct timespec t={0};if(clock_gettime(CLOCK_MONOTONIC,&t))return 0;
+    return (uint64_t)t.tv_sec*1000000000ull+(uint64_t)t.tv_nsec;
+}
+#define DESKTOP_GPU_LATCH_NOW_NS() desktop_gpu_latch_now_ns()
+#endif
+static inline int desktop_gpu_offer_signalled(struct DesktopGpuOffer *o){
+    if(o->fenceReady)return 1;
+    if(!DESKTOP_GPU_FENCE_SIGNALLED(o->fence))return 0;
+    for(unsigned i=1;i<o->layers && i<BROOK_GPU_WINDOW_LAYERS_MAX;++i)if(!DESKTOP_GPU_FENCE_SIGNALLED(o->extraFence[i-1]))return 0;
+    o->fenceReady=1;return 1;
+}
+static inline void desktop_gpu_latch_wait_add(struct DesktopGpuLatchStats *s,uint64_t ns){
+    const uint64_t us=ns/1000ull;unsigned b=0;
+    while(b<DESKTOP_GPU_LATCH_BINS-1 && us>=desktop_gpu_latch_bounds_us[b])++b;
+    ++s->hist[b];++s->latchedAfterWait;s->waitNs+=ns;if(ns>s->waitMaxNs)s->waitMaxNs=ns;
+}
+/* Upper bound (us) of the bin holding the median deferral, 0 without any;
+ * UINT64_MAX when it lies in the open last bin. */
+static inline uint64_t desktop_gpu_latch_p50_us(const struct DesktopGpuLatchStats *s){
+    if(!s->latchedAfterWait)return 0;
+    uint64_t seen=0;
+    for(unsigned b=0;b<DESKTOP_GPU_LATCH_BINS;++b){seen+=s->hist[b];
+        if(2*seen>=s->latchedAfterWait)return b<DESKTOP_GPU_LATCH_BINS-1?desktop_gpu_latch_bounds_us[b]:UINT64_MAX;}
+    return UINT64_MAX;
+}
 static inline int desktop_gpu_offer_retained(const struct DesktopGpuOffer *o){
     return o->packet.version>=BROOK_GPU_WINDOW_WIRE_VERSION_RETAIN;
 }
@@ -278,7 +368,7 @@ static inline struct DesktopGpuOffer *desktop_gpu_channel_select(struct DesktopG
            (c->snapshot[l->window-1].incarnation!=l->incarnation || tag>c->snapshot[l->window-1].commit)){
             c->snapshot[l->window-1].incarnation=l->incarnation;c->snapshot[l->window-1].commit=tag;}}
     const uint64_t tagged=c->snapshot[l->window-1].incarnation==l->incarnation?c->snapshot[l->window-1].commit:0;
-    struct DesktopGpuOffer *best=NULL;
+    struct DesktopGpuOffer *best=NULL,*unready=NULL,*pending[DESKTOP_GPU_OFFERS];unsigned pendingCount=0;
     for(unsigned i=0;i<DESKTOP_GPU_OFFERS;++i){struct DesktopGpuOffer *o=&c->offers[i];
         if(o->packet.identity.window!=l->window || o->packet.identity.incarnation!=l->incarnation || o->failed)continue;
         if(o->packet.identity.commit<=tagged){
@@ -290,8 +380,28 @@ static inline struct DesktopGpuOffer *desktop_gpu_channel_select(struct DesktopG
              * step back to an older source while a newer one is retiring. */
             if((o->state!=1 && o->state!=2) || (!newer && !o->current))continue;
         }else if(o->state!=1 || !newer)continue;
+        /* nv-glass-latch-ready: a new commit whose render is unfinished
+         * waits in the table; the current (complete) source is kept. Offers
+         * already sampled by a frame (current, or in flight) are complete
+         * or already waited on. Version 1 (unretained) offers are released
+         * at the end of every frame that does not sample them, so they are
+         * never held back. */
+        if(g_desktopGpuLatchReady && desktop_gpu_offer_retained(o) && !o->current && o->state==1 && !desktop_gpu_offer_signalled(o)){
+            if(!unready || o->packet.identity.commit>unready->packet.identity.commit)unready=o;
+            pending[pendingCount++]=o;
+            continue;
+        }
         if(!best || o->packet.identity.commit>best->packet.identity.commit)best=o;
     }
+    const int firstUnready=unready && !best;
+    if(firstUnready)best=unready;
+    /* Every pending commit newer than what is shown waits for its own fence:
+     * whichever signals first is latched next (in commit order when they
+     * complete in order). */
+    for(unsigned i=0;i<pendingCount;++i){struct DesktopGpuOffer *o=pending[i];
+        if(o==best || o->packet.identity.commit<best->packet.identity.commit)continue;
+        if(!o->latchDeferNs){o->latchDeferNs=DESKTOP_GPU_LATCH_NOW_NS();if(!o->latchDeferNs)o->latchDeferNs=1;++g_desktopGpuLatch.deferred;}
+        o->latchArmed=1;}
     if(!best){if(offered)++g_desktopGpuSelect[DESKTOP_GPU_REFUSE_NO_CANDIDATE];return NULL;}
     /* A client/VFB size mismatch is drawn only when the offer is the VFB
      * itself (cropped 1:1 below); anything else keeps the CPU source. */
@@ -335,7 +445,33 @@ static inline struct DesktopGpuOffer *desktop_gpu_channel_select(struct DesktopG
         0,0,screenW,screenH,opacity|flags};
     if(best->layers)desktop_gpu_offer_scene_layer(best,l,screenW,screenH,0,out);
     ++g_desktopGpuSelect[DESKTOP_GPU_SELECTED];
+    if(!best->latchCounted && !best->current){
+        best->latchCounted=1;best->latchArmed=0;
+        if(firstUnready)++g_desktopGpuLatch.unreadyFirst;
+        else if(best->latchDeferNs){const uint64_t now=DESKTOP_GPU_LATCH_NOW_NS();
+            desktop_gpu_latch_wait_add(&g_desktopGpuLatch,now>best->latchDeferNs?now-best->latchDeferNs:0);}
+        else if(g_desktopGpuLatchReady || desktop_gpu_offer_signalled(best))++g_desktopGpuLatch.latchedReady;
+        else ++g_desktopGpuLatch.unreadySelected;
+    }
     best->state=2;best->frame=frame;return best;
+}
+/* A deferred offer is waiting for its fence (the renderer should poll it). */
+static inline int desktop_gpu_channel_latch_armed(const struct DesktopGpuChannel *c){
+    if(!g_desktopGpuLatchReady)return 0;
+    for(unsigned i=0;i<DESKTOP_GPU_OFFERS;++i){const struct DesktopGpuOffer *o=&c->offers[i];
+        if(o->latchArmed && o->state==1 && !o->failed)return 1;}
+    return 0;
+}
+/* 1 when a deferred offer's fences have signalled since the last call: a new
+ * frame can latch it. Each offer wakes the renderer once. */
+static inline int desktop_gpu_channel_latch_poll(struct DesktopGpuChannel *c){
+    int woke=0;
+    for(unsigned i=0;i<DESKTOP_GPU_OFFERS;++i){struct DesktopGpuOffer *o=&c->offers[i];
+        if(!o->latchArmed)continue;
+        if(o->state!=1 || o->failed){o->latchArmed=0;continue;}
+        if(desktop_gpu_offer_signalled(o)){o->latchArmed=0;woke=1;}
+    }
+    return woke;
 }
 static inline int desktop_gpu_offer_in_frame(const struct DesktopGpuOffer *o,uint64_t frame){
     return desktop_gpu_offer_retained(o)?(o->state==2 && desktop_gpu_offer_used_by(o,frame)):(o->state==2 && o->frame==frame);
@@ -396,9 +532,14 @@ static inline int desktop_gpu_offer_dead(struct DesktopGpuChannel *c,const struc
     if(c->snapshot[id->window-1].incarnation==id->incarnation && id->commit<=c->snapshot[id->window-1].commit)return 1;
     if(!o->current){
         if(c->presented[id->window-1].incarnation==id->incarnation && id->commit<=c->presented[id->window-1].commit)return 1;
-        for(unsigned i=0;i<DESKTOP_GPU_OFFERS;++i){const struct DesktopGpuOffer *p=&c->offers[i];
+        /* nv-glass-latch-ready: only a newer commit that can be shown
+         * (its render complete) supersedes this one. Otherwise a client one
+         * frame ahead would have every complete commit released unshown by
+         * the next, still rendering, one. */
+        for(unsigned i=0;i<DESKTOP_GPU_OFFERS;++i){struct DesktopGpuOffer *p=&c->offers[i];
             if(p!=o && desktop_gpu_offer_retained(p) && (p->state==1 || p->state==2) && p->packet.identity.window==id->window &&
-               p->packet.identity.incarnation==id->incarnation && p->packet.identity.commit>id->commit)return 1;}
+               p->packet.identity.incarnation==id->incarnation && p->packet.identity.commit>id->commit &&
+               (!g_desktopGpuLatchReady || p->state==2 || p->current || desktop_gpu_offer_signalled(p)))return 1;}
     }
     /* A window that is not composed (closed, minimized, occluded) is checked
      * against the OS; only a closed or replaced incarnation releases it. */

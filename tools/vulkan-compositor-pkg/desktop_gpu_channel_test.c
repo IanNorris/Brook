@@ -327,7 +327,99 @@ static void check_unpresented_superseded_by_cpu(void){
     snapshot_tagged=0;snapshot_commit=0;
     desktop_gpu_channel_close(&c);close(page);close(ad);close(fence[0]);close(fence[1]);close(pair[0]);
 }
-int main(void){check_early_notify();check_fast_release();check_failed_fence();check_layers();check_unpresented_superseded_by_cpu();
+/* int30n nv-glass-latch-ready: a slow producer (its fence signals late) must
+ * not delay the compositor's frame. The window keeps its current, complete
+ * offer meanwhile; the pending commit is latched by the first frame after its
+ * fence signals, in commit order even when the client runs two frames ahead;
+ * the previous buffer is released only after the newer one is composed. */
+static void latch_signal(int fence[2]){assert(write(fence[1],"x",1)==1);}
+static void check_latch_ready(void){
+    struct DesktopGpuChannel c;desktop_gpu_channel_init(&c);
+    int pair[2];assert(!socketpair(AF_UNIX,SOCK_SEQPACKET,0,pair));
+    c.peer=pair[1];c.listener=dup(pair[1]);assert(c.listener>=0);
+    enum {N=6};int buffers[N],fences[N][2];struct stat st[N];
+    for(unsigned i=0;i<N;++i){char path[]="/tmp/brook-desktop-latch-XXXXXX";buffers[i]=mkstemp(path);assert(buffers[i]>=0);
+        unlink(path);assert(!ftruncate(buffers[i],4096) && !fstat(buffers[i],&st[i]) && !pipe(fences[i]));}
+    struct BrookGpuWindowPacket base={.magic=BROOK_GPU_WINDOW_WIRE_MAGIC,.version=BROOK_GPU_WINDOW_WIRE_VERSION_RETAIN,.type=BROOK_GPU_WINDOW_OFFER,
+        .words=1024,.stride=16,.width=16,.height=16,.fourcc=0x34325258};
+    struct BrookDesktopLayer layer={.window=9,.incarnation=900,.generation=9,.width=16,.height=16,.clientWidth=16,.clientHeight=16,.upscale=1};
+    struct BrookVkSceneLayer scene;struct DesktopGpuOffer *o;uint64_t f;
+#define OFFER(window_,incarnation_,commit_,index_) do{struct BrookGpuWindowPacket p_=base;\
+        p_.identity=(struct BrookGpuWindowIdentity){(window_),0,(incarnation_),(commit_),(uint64_t)st[index_].st_dev,(uint64_t)st[index_].st_ino};\
+        assert(brook_gpu_window_send_offer(pair[0],&p_,buffers[index_],fences[index_][0])==1);desktop_gpu_channel_poll(&c);}while(0)
+    g_desktopGpuLatchReady=1;memset(&g_desktopGpuLatch,0,sizeof(g_desktopGpuLatch));
+    /* Commit 1 rendered before its offer: latched at once. */
+    latch_signal(fences[0]);OFFER(9,900,1,0);
+    f=desktop_gpu_channel_begin_frame(&c);o=desktop_gpu_channel_select(&c,&layer,100,100,&scene,f);
+    assert(o && o->packet.identity.commit==1 && g_desktopGpuLatch.latchedReady==1 && !g_desktopGpuLatch.deferred);
+    desktop_gpu_channel_presented(&c,f);desktop_gpu_channel_finish(&c,f);expect_reply(pair[0],BROOK_GPU_WINDOW_PRESENTED,1);expect_quiet(pair[0]);
+    /* Commits 2 and 3 arrive with their renders unfinished (two frames
+     * ahead). Frames keep composing commit 1, whose fence has signalled, so
+     * the composite waits for nothing. Neither is presented or released. */
+    OFFER(9,900,2,1);
+    for(unsigned k=0;k<3;++k){
+        f=desktop_gpu_channel_begin_frame(&c);o=desktop_gpu_channel_select(&c,&layer,100,100,&scene,f);
+        assert(o && o->packet.identity.commit==1 && DESKTOP_GPU_FENCE_SIGNALLED(o->fence));
+        assert(g_desktopGpuLatch.deferred==1u+(k>0) && desktop_gpu_channel_latch_armed(&c) && !desktop_gpu_channel_latch_poll(&c));
+        desktop_gpu_channel_presented(&c,f);desktop_gpu_channel_finish(&c,f);expect_quiet(pair[0]);
+        if(!k)OFFER(9,900,3,2);
+    }
+    assert(g_desktopGpuLatch.deferred==2);
+    /* Commit 2's render finishes: one wakeup, then commit 2 is latched while
+     * commit 3 keeps waiting. Commit 1 is released only after commit 2 is
+     * composed, never before. */
+    latch_signal(fences[1]);
+    assert(desktop_gpu_channel_latch_poll(&c)==1 && !desktop_gpu_channel_latch_poll(&c) && desktop_gpu_channel_latch_armed(&c));
+    f=desktop_gpu_channel_begin_frame(&c);o=desktop_gpu_channel_select(&c,&layer,100,100,&scene,f);
+    assert(o && o->packet.identity.commit==2 && g_desktopGpuLatch.latchedAfterWait==1);
+    expect_quiet(pair[0]);
+    desktop_gpu_channel_presented(&c,f);desktop_gpu_channel_finish(&c,f);
+    expect_reply(pair[0],BROOK_GPU_WINDOW_PRESENTED,2);expect_reply(pair[0],BROOK_GPU_WINDOW_SAFE,1);expect_quiet(pair[0]);
+    /* Commit 3 with nv-glass-fast-release: SAFE for commit 2 once composed. */
+    f=desktop_gpu_channel_begin_frame(&c);o=desktop_gpu_channel_select(&c,&layer,100,100,&scene,f);
+    assert(o && o->packet.identity.commit==2);
+    desktop_gpu_channel_presented(&c,f);desktop_gpu_channel_finish(&c,f);expect_quiet(pair[0]);
+    latch_signal(fences[2]);assert(desktop_gpu_channel_latch_poll(&c)==1 && !desktop_gpu_channel_latch_armed(&c));
+    f=desktop_gpu_channel_begin_frame(&c);o=desktop_gpu_channel_select(&c,&layer,100,100,&scene,f);
+    assert(o && o->packet.identity.commit==3 && g_desktopGpuLatch.latchedAfterWait==2);
+    desktop_gpu_channel_composited(&c,f);
+    expect_reply(pair[0],BROOK_GPU_WINDOW_PRESENTED,3);expect_reply(pair[0],BROOK_GPU_WINDOW_SAFE,2);expect_quiet(pair[0]);
+    desktop_gpu_channel_presented(&c,f);desktop_gpu_channel_finish(&c,f);expect_quiet(pair[0]);
+    /* A pending commit overtaken by a newer complete one: the newest ready
+     * commit is latched and the pending one is released with the old one. */
+    OFFER(9,900,4,3);latch_signal(fences[4]);OFFER(9,900,5,4);
+    f=desktop_gpu_channel_begin_frame(&c);o=desktop_gpu_channel_select(&c,&layer,100,100,&scene,f);
+    assert(o && o->packet.identity.commit==5);
+    desktop_gpu_channel_presented(&c,f);desktop_gpu_channel_finish(&c,f);
+    {struct BrookGpuWindowPacket reply;int fds[2];unsigned safe=0;
+     expect_reply(pair[0],BROOK_GPU_WINDOW_PRESENTED,5);
+     for(unsigned k=0;k<2;++k){assert(brook_gpu_window_receive(pair[0],&reply,fds)==1 && reply.type==BROOK_GPU_WINDOW_SAFE);
+         safe|=1u<<reply.identity.commit;}
+     assert(safe==((1u<<3)|(1u<<4)));expect_quiet(pair[0]);}
+    /* A new window with nothing complete yet shows its first commit and the
+     * composite waits on it, as without the latch. */
+    struct BrookDesktopLayer other=layer;other.window=10;other.incarnation=1000;
+    OFFER(10,1000,1,5);
+    f=desktop_gpu_channel_begin_frame(&c);o=desktop_gpu_channel_select(&c,&other,100,100,&scene,f);
+    assert(o && o->packet.identity.commit==1 && g_desktopGpuLatch.unreadyFirst==1 && !g_desktopGpuLatch.unreadySelected);
+    desktop_gpu_channel_presented(&c,f);desktop_gpu_channel_finish(&c,f);expect_reply(pair[0],BROOK_GPU_WINDOW_PRESENTED,1);
+    /* The A/B control (latch off) selects pending commits and counts them. */
+    g_desktopGpuLatchReady=0;
+    {int late[2];assert(!pipe(late));struct BrookGpuWindowPacket p=base;
+     p.identity=(struct BrookGpuWindowIdentity){10,0,1000,2,(uint64_t)st[0].st_dev,(uint64_t)st[0].st_ino};
+     assert(brook_gpu_window_send_offer(pair[0],&p,buffers[0],late[0])==1);desktop_gpu_channel_poll(&c);
+     f=desktop_gpu_channel_begin_frame(&c);o=desktop_gpu_channel_select(&c,&other,100,100,&scene,f);
+     assert(o && o->packet.identity.commit==2 && g_desktopGpuLatch.unreadySelected==1 && !desktop_gpu_channel_latch_armed(&c));
+     desktop_gpu_channel_presented(&c,f);desktop_gpu_channel_finish(&c,f);
+     expect_reply(pair[0],BROOK_GPU_WINDOW_PRESENTED,2);expect_reply(pair[0],BROOK_GPU_WINDOW_SAFE,1);expect_quiet(pair[0]);
+     close(late[0]);close(late[1]);}
+    assert(g_desktopGpuLatch.latchedAfterWait==2 && desktop_gpu_latch_p50_us(&g_desktopGpuLatch)>0);
+#undef OFFER
+    desktop_gpu_channel_close(&c);close(pair[0]);
+    for(unsigned i=0;i<N;++i){close(buffers[i]);close(fences[i][0]);close(fences[i][1]);}
+    puts("DESKTOP_GPU_LATCH_READY_PASS slow producer: current source kept, pending commits latched in order, release after compose");
+}
+int main(void){check_latch_ready();check_early_notify();check_fast_release();check_failed_fence();check_layers();check_unpresented_superseded_by_cpu();
     char dir[]="/tmp/brook-channel-restart-XXXXXX";assert(mkdtemp(dir));
     char socketPath[108];assert(snprintf(socketPath,sizeof(socketPath),"%s/socket",dir)>0);
     assert(!setenv("BROOK_DESKTOP_GPU_SOCKET",socketPath,1));

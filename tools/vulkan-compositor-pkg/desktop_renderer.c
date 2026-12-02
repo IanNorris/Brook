@@ -55,6 +55,10 @@ _Static_assert(sizeof(struct nv_gem_new)==48,"Nouveau GEM_NEW ABI");
 static int g_nvGlass,g_nvTimingVerbose,g_nvFullscreenCopy,g_nvRegionalDraw,g_nvRegionalRects;
 /* nv-glass-fast-release (BROOK_NV_FAST_RELEASE=1): see the NV present path. */
 static int g_nvFastRelease;
+/* nv-glass-latch-ready (int30n, desktop_gpu_channel.h): the boot setting
+ * (BROOK_NV_GLASS_LATCH_READY, "0" = off, default on) and the run-time
+ * override /tmp/brook-glass-latch-ready ("0"/"1", polled with the blur file). */
+static int g_nvLatchReadyBoot=-1;
 static uint64_t g_nvPresentSequence,g_nvPresentedSequence,g_nvRegionalFallbacks;
 #define NV_GLASS_TIMING_INTERVAL_NS 5000000000ull
 #define DESKTOP_NV_UNTRACKED_BYTES (4u<<20)
@@ -62,7 +66,9 @@ static struct {
     uint64_t client,backdrop,chrome,overlay,submit,wait,present;
     struct BrookVkQuadFrameTiming gpu;
     struct BrookVkQuadCpuTiming cpu;
-    unsigned frames,gpuFrames,retries,dropped,backdropUploads,syncInputs;
+    /* syncPending: client sync inputs still unsignalled when the composite
+     * was submitted (the composite waits on the client's render). */
+    unsigned frames,gpuFrames,retries,dropped,backdropUploads,syncInputs,syncPending;
     uint64_t firstNs;
     /* Time each frame spent retrying an EAGAIN present (desktop_nv_retry_bin),
      * and frames whose sources were released at composite completion. */
@@ -216,8 +222,14 @@ static void glass_blur_poll(uint64_t now)
     if(g_backdropBlurBoot<0)g_backdropBlurBoot=g_backdropBlur;
     if(!access("/tmp/brook-glass-frame-time-reset",F_OK)){
         (void)unlink("/tmp/brook-glass-frame-time-reset");memset(g_glassFrameTime,0,sizeof(g_glassFrameTime));
+        memset(&g_desktopGpuLatch,0,sizeof(g_desktopGpuLatch));
         fprintf(stderr,"DESKTOP_GLASS_FRAME_TIME reset\n");
     }
+    if(g_nvLatchReadyBoot>=0){int latch=g_nvLatchReadyBoot;
+        FILE *f=fopen("/tmp/brook-glass-latch-ready","r");
+        if(f){const int c=fgetc(f);if(c=='0')latch=0;else if(c=='1')latch=1;fclose(f);}
+        if(latch!=g_desktopGpuLatchReady){g_desktopGpuLatchReady=latch;
+            fprintf(stderr,"DESKTOP_GLASS_LATCH_READY %s (run-time toggle)\n",latch?"on":"off");}}
     int want=g_backdropBlurBoot;
     {FILE *f=fopen("/tmp/brook-glass-blur","r");
      if(f){const int c=fgetc(f);if(c=='0')want=0;else if(c=='1')want=1;fclose(f);}}
@@ -434,9 +446,16 @@ static void nv_timing_report(uint32_t width,uint32_t height,uint64_t now){
     fprintf(stderr,"DESKTOP_NV_GLASS_TIMING capture id=%llu size=%ux%u n=%u client_us=%llu backdrop_us=%llu chrome_us=%llu overlay_us=%llu backdrop_n=%u\n",
             id,width,height,n,(unsigned long long)(g_nvTiming.client/d),(unsigned long long)(g_nvTiming.backdrop/d),
             (unsigned long long)(g_nvTiming.chrome/d),(unsigned long long)(g_nvTiming.overlay/d),g_nvTiming.backdropUploads);
-    fprintf(stderr,"DESKTOP_NV_GLASS_TIMING submit id=%llu submit_us=%llu queue_us=%llu imports=%u sync_inputs=%u\n",
+    fprintf(stderr,"DESKTOP_NV_GLASS_TIMING submit id=%llu submit_us=%llu queue_us=%llu imports=%u sync_inputs=%u sync_pending=%u\n",
             id,(unsigned long long)(g_nvTiming.submit/d),(unsigned long long)(g_nvTiming.cpu.queueNs/d),
-            g_nvTiming.cpu.outputImports,g_nvTiming.syncInputs);
+            g_nvTiming.cpu.outputImports,g_nvTiming.syncInputs,g_nvTiming.syncPending);
+    {const struct DesktopGpuLatchStats *l=&g_desktopGpuLatch;const uint64_t p50=desktop_gpu_latch_p50_us(l);
+     fprintf(stderr,"DESKTOP_NV_GLASS_TIMING latch id=%llu latch_ready=%d latched_ready=%llu deferred_unsignalled=%llu "
+             "latched_after_wait=%llu wait_mean_us=%llu wait_p50_us=%lld wait_max_us=%llu unready_first=%llu unready_selected=%llu\n",
+             id,g_desktopGpuLatchReady,(unsigned long long)l->latchedReady,(unsigned long long)l->deferred,
+             (unsigned long long)l->latchedAfterWait,(unsigned long long)(l->latchedAfterWait?l->waitNs/l->latchedAfterWait/1000ull:0),
+             p50==UINT64_MAX?-1ll:(long long)p50,(unsigned long long)(l->waitMaxNs/1000ull),
+             (unsigned long long)l->unreadyFirst,(unsigned long long)l->unreadySelected);}
     fprintf(stderr,"DESKTOP_NV_GLASS_TIMING wait id=%llu wait_us=%llu fence_us=%llu retire_us=%llu present_us=%llu retry=%u dropped=%u\n",
             id,(unsigned long long)(g_nvTiming.wait/d),(unsigned long long)(g_nvTiming.cpu.fenceNs/d),
             (unsigned long long)(g_nvTiming.cpu.retireNs/d),(unsigned long long)(g_nvTiming.present/d),
@@ -1871,6 +1890,8 @@ nv_quad_replan:
                 snapshots[source]=(struct BrookVkQuadSnapshot){client[i].map,client[i].snapshotVersion};
         }
         if(!brook_vk_quad_pass_set_source_modifiers(ctx->quad,sourceModifier,count)){errno=ENOTSUP;goto done;}
+        unsigned syncPending=0;
+        for(unsigned i=0;i<count;++i)syncPending+=inputs[i].buffer.syncFd>=0 && !DESKTOP_GPU_FENCE_SIGNALLED(inputs[i].buffer.syncFd);
         status=brook_vk_quad_pass_submit_snapshots(ctx->quad,scene,words,inputs,count,&output,ctx->plan,&blur,holes,snapshots);
         const uint64_t waitStart=monotonic_ns();
         struct DesktopNvFenceWait nvWait={0};
@@ -1983,6 +2004,7 @@ nv_quad_replan:
         g_nvTiming.cpu.outputImports+=cpu.outputImports;
         g_nvTiming.cpu.uploadBytes+=cpu.uploadBytes;
         for(unsigned i=0;i<count;++i)g_nvTiming.syncInputs+=inputs[i].buffer.syncFd>=0;
+        g_nvTiming.syncPending+=syncPending;
         ++g_nvTiming.frames;
         g_nvTiming.dropped+=presentError!=0;
         g_nvTiming.backdropUploads+=!reuseBackdrop;
@@ -2710,7 +2732,7 @@ static void stats_publish(uint64_t now){
     /* Glass frame time with blur on and off (start of the frame to the present returning;
      * GPU = upload+atlas+draw+output timestamps; hist bounds 4,8,12,16.7,25,33.4,50 ms). */
     if(g_nvGlass && length>=2 && g_statsJson[length-2]=='}'){
-        char ft[1024];size_t u=0;
+        char ft[2048];size_t u=0;
         u+=(size_t)snprintf(ft+u,sizeof(ft)-u,",\"glass_frame_time\":{\"blur_now\":%d",
             (g_rendererCapsAccepted&BROOK_DESKTOP_CAP_BACKDROP_BLUR)?1:0);
         for(int k=1;k>=0 && u<sizeof(ft);--k){const struct GlassFrameTime *t=&g_glassFrameTime[k];
@@ -2722,6 +2744,16 @@ static void stats_publish(uint64_t now){
                 (unsigned long long)(t->gpuFrames?t->drawNs/t->gpuFrames/1000:0),
                 (unsigned long long)t->hist[0],(unsigned long long)t->hist[1],(unsigned long long)t->hist[2],(unsigned long long)t->hist[3],
                 (unsigned long long)t->hist[4],(unsigned long long)t->hist[5],(unsigned long long)t->hist[6],(unsigned long long)t->hist[7]);}
+        {const struct DesktopGpuLatchStats *l=&g_desktopGpuLatch;const uint64_t p50=desktop_gpu_latch_p50_us(l);
+         if(u<sizeof(ft))u+=(size_t)snprintf(ft+u,sizeof(ft)-u,"},\"glass_latch\":{\"latch_ready\":%d,\"latched_ready\":%llu,"
+            "\"deferred_unsignalled\":%llu,\"latched_after_wait\":%llu,\"wait_mean_us\":%llu,\"wait_p50_us\":%lld,"
+            "\"wait_max_us\":%llu,\"unready_first\":%llu,\"unready_selected\":%llu,\"wait_hist\":[",g_desktopGpuLatchReady,
+            (unsigned long long)l->latchedReady,(unsigned long long)l->deferred,(unsigned long long)l->latchedAfterWait,
+            (unsigned long long)(l->latchedAfterWait?l->waitNs/l->latchedAfterWait/1000ull:0),p50==UINT64_MAX?-1ll:(long long)p50,
+            (unsigned long long)(l->waitMaxNs/1000ull),(unsigned long long)l->unreadyFirst,(unsigned long long)l->unreadySelected);
+         for(unsigned b=0;b<DESKTOP_GPU_LATCH_BINS && u<sizeof(ft);++b)
+            u+=(size_t)snprintf(ft+u,sizeof(ft)-u,"%s%llu",b?",":"",(unsigned long long)l->hist[b]);
+         if(u<sizeof(ft))u+=(size_t)snprintf(ft+u,sizeof(ft)-u,"]");}
         if(u<sizeof(ft)-4){u+=(size_t)snprintf(ft+u,sizeof(ft)-u,"}}\n");
             if(length-2+u<sizeof(g_statsJson)){memcpy(g_statsJson+length-2,ft,u);length=length-2+u;}}
     }
@@ -2748,6 +2780,20 @@ static int desktop_channel_wait(const struct DesktopGpuChannel *c,int timeoutMs)
     else if(c->listener>=0 && !c->blockAccept)fds[n++]=(struct pollfd){.fd=c->listener,.events=POLLIN};
     if(!n){if(timeoutMs>0)usleep((useconds_t)timeoutMs*1000u);return 0;}
     return poll(fds,n,timeoutMs)>0;
+}
+/* NVIDIA Glass idle wait. While a deferred offer waits for its producer
+ * fence (nv-glass-latch-ready), poll that fence every millisecond next to the
+ * channel, so the first frame after it signals latches it without spinning
+ * render_frame. Brook's poll() does not wake on NVIDIA sync-file signalling. */
+static int desktop_channel_wait_latch(struct DesktopGpuChannel *c,uint64_t until){
+    for(;;){
+        if(desktop_gpu_channel_latch_poll(c))return 1;
+        const uint64_t now=monotonic_ns();
+        const int ms=until>now?(int)((until-now+999999ull)/1000000ull):0;
+        if(!desktop_gpu_channel_latch_armed(c))return desktop_channel_wait(c,ms);
+        if(!ms)return 0;
+        if(desktop_channel_wait(c,1))return 1;
+    }
 }
 static int run_buffered(int drm,unsigned limit,int crash,unsigned depth){
     struct RenderContext ctx[BROOK_GPU_HANDOFF_MAX_DEPTH];
@@ -2986,8 +3032,10 @@ int main(int argc,char **argv){
         g_nvRegionalRects=g_nvRegionalDraw && syscall(BROOK_SYS_GPU_HANDOFF_CTL,BROOK_GPU_HANDOFF_NV_REGIONAL_DRAW_CAP,
                                                       BROOK_GPU_NV_REGIONAL_CAP_RECTS,0,0,0,0)==1;
         {const char *fast=getenv("BROOK_NV_FAST_RELEASE");g_nvFastRelease=fast && !strcmp(fast,"1");}
-        fprintf(stderr,"DESKTOP_NV_GLASS_ATTACHED renderD130 fullscreen_copy=%d regional_draw=%d regional_rects=%d fast_release=%d\n",
-                g_nvFullscreenCopy,g_nvRegionalDraw,g_nvRegionalRects,g_nvFastRelease);
+        {const char *latch=getenv("BROOK_NV_GLASS_LATCH_READY");g_nvLatchReadyBoot=!(latch && !strcmp(latch,"0"));
+         g_desktopGpuLatchReady=g_nvLatchReadyBoot;}
+        fprintf(stderr,"DESKTOP_NV_GLASS_ATTACHED renderD130 fullscreen_copy=%d regional_draw=%d regional_rects=%d fast_release=%d latch_ready=%d\n",
+                g_nvFullscreenCopy,g_nvRegionalDraw,g_nvRegionalRects,g_nvFastRelease,g_desktopGpuLatchReady);
     }else{
         drm=open("/dev/dri/renderD129",O_RDWR|O_CLOEXEC);
         if(drm<0){perror("desktop render node");return 1;}
@@ -3071,8 +3119,7 @@ int main(int argc,char **argv){
         if(g_nvGlass && rendered>=0)nv_trim_window_sources(drm,&ctx,monotonic_ns());
         if(!rendered || (g_nvGlass && rendered>0)){failures=0;failureStart=0;}
         if(rendered==2){
-            const uint64_t until=idle_until(),now=monotonic_ns();
-            (void)desktop_channel_wait(&g_gpuChannel,until>now?(int)((until-now+999999ull)/1000000ull):0);
+            (void)desktop_channel_wait_latch(&g_gpuChannel,idle_until());
             continue;
         }
         if(rendered==3){

@@ -69,6 +69,9 @@ void Defaults() {
     const Flag& blur = kFlags[Index("nv-glass-blur")];   // transparency on by default (Ian, 2 Dec)
     assert(blur.platform == Platform::Nvidia && blur.phase == Phase::Boot && blur.kind == Kind::Switch);
     assert(!strcmp(Default(blur, false), "on") && !strcmp(Default(blur, true), "on") && ValidateValue(blur, {"off", 3}));
+    const Flag& latch = kFlags[Index("nv-glass-latch-ready")];   // int30n: on by default, "off" is the A/B control
+    assert(latch.platform == Platform::Nvidia && latch.phase == Phase::Boot && latch.kind == Kind::Switch);
+    assert(!strcmp(Default(latch, false), "on") && !strcmp(Default(latch, true), "on") && ValidateValue(latch, {"off", 3}));
     const Flag& damage = kFlags[Index("wayland-shm-damage")];
     assert(damage.platform == Platform::Any && damage.phase == Phase::Boot);
     assert(!strcmp(Default(damage, true), "off") && ValidateValue(damage, {"on", 2}));
