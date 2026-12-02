@@ -92,13 +92,17 @@ bool WasEvicted(const char* id) {
         if(old[0] && !strcmp(old,id))return true;
     return false;
 }
-void Recycle(Job& job) {
+bool Recycle(Job& job) {
+    // A failed commit can register a budget before allocating its worker.
+    // Clear that unused budget before anyone reuses the slot's tag.
+    if(!SchedulerForgetDebugJobBudget(job.tag))return false;
     memcpy(evicted[nextEvicted],job.id,sizeof(job.id));
     nextEvicted=(nextEvicted+1)%EvictedIds;
     kfree(job.request);
     kfree(job.output[0].bytes);
     kfree(job.output[1].bytes);
     job={};
+    return true;
 }
 void SweepUploads(uint64_t now) {
     for(auto& job:jobs)
@@ -271,10 +275,9 @@ bool DebugJobHandleCommand(const char* command) {
         auto* request=static_cast<uint8_t*>(kmalloc(size));
         if(!request) {Error("Request allocation failed");return true;}
         if(victim) {
-            if(!SchedulerForgetDebugJobBudget(victim->tag)) {
+            if(!Recycle(*victim)) {
                 kfree(request);Error("Job capacity exceeded");return true;
             }
-            Recycle(*victim);
             free=victim;
         }
         job=free;memcpy(job->id,args[1],33);job->request=request;job->size=size;
@@ -284,8 +287,9 @@ bool DebugJobHandleCommand(const char* command) {
     if(!job) {Error("Unknown job");return true;}
     if(!strcmp(args[0],"cancel-upload") && count==2) {
         if(job->state!=State::Uploading) {Error("Job is not uploading");return true;}
-        Send("{\"job_id\":\"");Send(job->id);Send("\",\"state\":\"cancelled\"}\n");
-        Recycle(*job);return true;
+        if(!Recycle(*job)) {Error("Job slot is still in use");return true;}
+        Send("{\"job_id\":\"");Send(args[1]);Send("\",\"state\":\"cancelled\"}\n");
+        return true;
     }
     if(!strcmp(args[0],"put") && count==4) {
         uint64_t offset;if(!Decimal(args[2],&offset)) {Error("Invalid offset");return true;}
