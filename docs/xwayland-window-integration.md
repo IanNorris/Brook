@@ -737,8 +737,9 @@ kernel hashes are in `irq-signal-termination-qemu/`.
 ## Glass vblank frame clock
 
 Enable the boot flag `nv-glass-vblank-clock` in the Build popup for an RTX
-trial with the new waylandd installed in the boot image. The kernel reports the
-primary head's raster phase after a Glass flip completes. waylandd aligns its
+trial with the new waylandd installed in the boot image. Use a bootloader
+built with the same feature registry so it recognizes the saved flag. The kernel
+reports the primary head's raster phase after a Glass flip completes. waylandd aligns its
 frame timer to that phase and takes the period from the display mode. The
 timer skips missed periods and returns to the existing 60 Hz clock when Glass
 detaches, the head is unavailable, or feedback is older than 250 ms.
