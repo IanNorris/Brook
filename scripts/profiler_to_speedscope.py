@@ -35,6 +35,7 @@ import json
 import sys
 import os
 import re
+from bisect import bisect_right
 from collections import defaultdict
 
 
@@ -274,13 +275,45 @@ def _symmap_from_elf(elf_path):
         return None
 
 
-def write_folded(outpath, samples, syms, sorted_addrs):
+def read_user_maps(lines):
+    """Load file-backed executable mappings from one captured proc maps snapshot."""
+    mappings = []
+    for line in lines:
+        fields = line.split(maxsplit=5)
+        if len(fields) != 6 or 'x' not in fields[1] or fields[4] == '0':
+            continue
+        start, end = (int(value, 16) for value in fields[0].split('-'))
+        path = fields[5].rstrip('\n')
+        if start >= end or not path.startswith('/'):
+            continue
+        mappings.append((start, end, int(fields[2], 16), path))
+    mappings.sort()
+    if any(first[1] > second[0] for first, second in zip(mappings, mappings[1:])):
+        raise ValueError('overlapping executable mappings')
+    return [mapping[0] for mapping in mappings], mappings
+
+
+def resolve_user_rip(rip, address_space):
+    if address_space:
+        starts, mappings = address_space
+        index = bisect_right(starts, rip) - 1
+        if index >= 0:
+            start, end, offset, path = mappings[index]
+            if rip < end:
+                return f'{path}+0x{rip - start + offset:x}'
+    return f'0x{rip:x}'
+
+
+def write_folded(outpath, samples, syms, sorted_addrs, maps_by_pid):
     """Write folded stacks format: 'frame\\tcount' per unique frame."""
     from collections import Counter
     counts = Counter()
-    for _tick, _pid, _cpu, ring, stack in samples:
+    for _tick, pid, _cpu, ring, stack in samples:
         if stack:
-            frame = resolve_rip(stack[0], syms, sorted_addrs)
+            if ring == 'user' and maps_by_pid:
+                frame = '[user] ' + resolve_user_rip(stack[0], maps_by_pid.get(pid))
+            else:
+                frame = resolve_rip(stack[0], syms, sorted_addrs)
             counts[frame] += 1
     with open(outpath, 'w') as f:
         for frame, count in counts.most_common():
@@ -290,7 +323,7 @@ def write_folded(outpath, samples, syms, sorted_addrs):
 
 def main():
     if len(sys.argv) < 2:
-        print(f"Usage: {sys.argv[0]} serial.log [output] [--symmap symbols.txt] [--elf kernel.elf] [--ksym ksym_addr_table.cpp] [--disk brook_disk.img] [--folded]")
+        print(f"Usage: {sys.argv[0]} serial.log [output] [--symmap symbols.txt] [--elf kernel.elf] [--ksym ksym_addr_table.cpp] [--disk brook_disk.img] [--maps TID=FILE] [--folded]")
         sys.exit(1)
 
     inpath = None
@@ -299,6 +332,7 @@ def main():
     ksym_path = None
     elf_path = None
     disk_path = None
+    maps_by_pid = {}
     folded = False
     allow_partial = False
 
@@ -315,6 +349,17 @@ def main():
             i += 2
         elif sys.argv[i] == '--disk' and i + 1 < len(sys.argv):
             disk_path = sys.argv[i + 1]
+            i += 2
+        elif sys.argv[i] == '--maps':
+            try:
+                spec = sys.argv[i + 1]
+                pids, path = spec.split('=', 1)
+                with open(path, encoding='utf-8', errors='surrogateescape') as stream:
+                    address_space = read_user_maps(stream)
+                for pid in pids.split(','):
+                    maps_by_pid[int(pid)] = address_space
+            except (IndexError, OSError, ValueError) as error:
+                sys.exit(f'Invalid --maps TID=FILE: {error}')
             i += 2
         elif sys.argv[i] == '--folded':
             folded = True
@@ -410,19 +455,22 @@ def main():
           f"{len(context_switches)} context switches, {dropped} dropped")
 
     if folded:
-        write_folded(outpath, samples, syms, sorted_addrs)
+        write_folded(outpath, samples, syms, sorted_addrs, maps_by_pid)
         return
 
     # Build frame table (unique RIP → index)
     frame_map = {}
     frames = []
 
-    def get_frame(rip, ring):
-        key = (rip, ring)
+    def get_frame(rip, ring, pid):
+        key = (rip, ring, pid if ring == 'user' and pid in maps_by_pid else None)
         if key not in frame_map:
-            name = resolve_rip(rip, syms, sorted_addrs)
-            if ring == 'user':
-                name = f"[user] {name}"
+            if ring == 'user' and maps_by_pid:
+                name = '[user] ' + resolve_user_rip(rip, maps_by_pid.get(pid))
+            else:
+                name = resolve_rip(rip, syms, sorted_addrs)
+                if ring == 'user':
+                    name = f"[user] {name}"
             frame_map[key] = len(frames)
             frames.append({"name": name})
         return frame_map[key]
@@ -444,11 +492,11 @@ def main():
 
     profiles = []
 
-    def make_sample_stack(ring, stack):
+    def make_sample_stack(ring, stack, pid):
         """Convert a stack trace to Speedscope frame indices (bottom-to-top)."""
         frame_indices = []
         for rip in reversed(stack):
-            fi = get_frame(rip, ring)
+            fi = get_frame(rip, ring, pid)
             frame_indices.append(fi)
         return frame_indices
 
@@ -460,7 +508,7 @@ def main():
         ss = []
         weights = []
         for tick, pid, ring, stack in cpu_samples:
-            ss.append(make_sample_stack(ring, stack))
+            ss.append(make_sample_stack(ring, stack, pid))
             weights.append(sample_period_ms)
         profiles.append({
             "type": "sampled",
@@ -480,7 +528,7 @@ def main():
         ss = []
         weights = []
         for tick, cpu, ring, stack in pid_samples:
-            ss.append(make_sample_stack(ring, stack))
+            ss.append(make_sample_stack(ring, stack, pid))
             weights.append(sample_period_ms)
         profiles.append({
             "type": "sampled",

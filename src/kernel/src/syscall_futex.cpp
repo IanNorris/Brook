@@ -229,7 +229,7 @@ extern "C" int64_t FutexWake(uint64_t owner, uint64_t uaddr, uint32_t maxWake,
             // until that hold is dropped: a killed caller never resumes.
             IrqSpinLockRelease(&g_futexLock, fxFlags & ~0x200ULL);
 
-#if defined(BROOK_GPU_SUBMISSION_TIMING) && !defined(BROOK_HOST_TEST)
+#if !defined(BROOK_HOST_TEST)
             ProfilerTraceClientWait(waiter, FrameFutexWake, waiter->incarnation);
 #endif
             WakeProcess(waiter);
@@ -772,11 +772,11 @@ static int64_t SysFutexImpl(uint64_t uaddrVal, uint64_t opVal, uint64_t val,
         FutexLog(0, uaddrVal, proc->pid, (int32_t)val);  // WAIT-enqueue
 
         for (;;) {
-#if defined(BROOK_GPU_SUBMISSION_TIMING) && !defined(BROOK_HOST_TEST)
+#if !defined(BROOK_HOST_TEST)
             ProfilerTraceClientWait(proc, FrameWaitBegin, FrameWaitFutex, op);
 #endif
             SchedulerBlockInterruptible(proc);
-#if defined(BROOK_GPU_SUBMISSION_TIMING) && !defined(BROOK_HOST_TEST)
+#if !defined(BROOK_HOST_TEST)
             ProfilerTraceClientWait(proc, FrameWaitEnd, FrameWaitFutex, op);
 #endif
             const bool interrupted = HasPendingSignals();

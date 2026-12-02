@@ -6543,9 +6543,7 @@ void DebugHandleCommand(const char* cmd, uint32_t len)
             "  proc autodump on|off|status - control managed crash dumps\n"
             "  prof start [ms] [/dir] - start profiler (ms=0 or omitted: indefinite)\n"
             "  prof sample TID [INC] - arm/poll a running thread's RIP and kernel frames\n"
-#ifdef BROOK_GPU_SUBMISSION_TIMING
             "  prof frame PID MS [/dir] - targeted frame and wait trace (1–4000 ms)\n"
-#endif
             "  prof stop        - stop profiler + flush\n"
             "  prof status      - profiler status\n"
             "\n"
@@ -9038,7 +9036,6 @@ void DebugHandleCommand(const char* cmd, uint32_t len)
         }
     }
 
-#ifdef BROOK_GPU_SUBMISSION_TIMING
     else if (StrStartsWith(cmd, "prof frame ")) {
         const char* args = cmd + sizeof("prof frame ") - 1;
         uint32_t pid = 0, duration = 0;
@@ -9066,7 +9063,6 @@ void DebugHandleCommand(const char* cmd, uint32_t len)
         reply.text(",");reply.field("group_incarnation", snapshot.groupIncarnation);
         reply.text("}\n");reply.send();
     }
-#endif
 
     else if (StrStartsWith(cmd, "prof sample ")) {
         const char* p = cmd + sizeof("prof sample ") - 1;

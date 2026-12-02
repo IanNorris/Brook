@@ -6,7 +6,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from profiler_to_speedscope import parse_serial_log
+from profiler_to_speedscope import parse_serial_log, read_user_maps, resolve_user_rip
 
 
 class ProfileCompletenessTest(unittest.TestCase):
@@ -25,6 +25,17 @@ class ProfileCompletenessTest(unittest.TestCase):
             with self.subTest(period=period):
                 data = self.parse(f'PROF_BEGIN 1 42{field}\nPROF_END 0 0\n')
                 self.assertEqual(data[5], period)
+
+    def test_user_attribution_uses_file_offsets_and_half_open_ranges(self):
+        maps = read_user_maps([
+            '2000-3000 r-xp 00004000 01:02 42 /lib/example library.so\n',
+            '3000-4000 rw-p 00005000 01:02 42 /lib/example library.so\n',
+            '4000-5000 r-xp 00000000 00:00 0 [vdso]\n',
+        ])
+        self.assertEqual(resolve_user_rip(0x2123, maps), '/lib/example library.so+0x4123')
+        self.assertEqual(resolve_user_rip(0x3000, maps), '0x3000')
+        self.assertEqual(resolve_user_rip(0x4123, maps), '0x4123')
+        self.assertEqual(resolve_user_rip(0x2123, None), '0x2123')
 
     def test_truncated_rejected(self):
         with self.assertRaisesRegex(ValueError, 'PROF_END'):
