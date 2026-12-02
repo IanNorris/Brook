@@ -60,8 +60,8 @@ def prepare(args, output, case):
     fat_write(esp, 'SET.BIN', stick_set(kernel.read_bytes(), broken.read_bytes(), bad_id))
     run('mcopy', '-o', '-i', esp, broken, '::INITRD.IMG')
     if case == 'trial':
-        run('mmd', '-i', esp, '::PREV', '::PREV/KERNEL')
-        run('mcopy', '-i', esp, kernel, '::PREV/KERNEL/BROOK.ELF')
+        run('mmd', '-i', esp, '::PREV')
+        run('mcopy', '-i', esp, kernel, '::PREV/BROOK.ELF')
         run('mcopy', '-i', esp, good, '::PREV/INITRD.IMG')
         fat_write(esp, 'PREV/SET.BIN', stick_set(kernel.read_bytes(), good.read_bytes(), 'module-known-good'))
         fat_write(esp, 'TRIAL.BIN', bad_id.encode())
