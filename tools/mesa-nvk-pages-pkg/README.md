@@ -161,3 +161,54 @@ verify `SHA256SUMS`, and set `VK_DRIVER_FILES` to that folder's
 
 1. Start a fresh BG3 process with `NVK_BROOK_MAPPABLE_VRAM=on`. Measure frame rate and take an EXEC capture in the same scene.
 2. Repeat with `NVK_BROOK_MAPPABLE_VRAM=off`. Compare vertex and constant residency and frame rate, or record the Vulkan error if the application requires the removed type.
+
+## Synchronisation A/B switches (`nvk-sync-ab.patch`, 2 Dec)
+
+Five more trial switches, all off by default, for the BG3 barrier analysis
+(`notes/render/nvk-barrier-analysis-2dec.md`). The active set is printed
+once to stderr as `nvk-brook: sync-ab ...`.
+
+| switch | effect | where |
+|---|---|---|
+| `NVK_BROOK_SYNC_STAMPS=1` | GPU timestamps before and after each pipeline barrier, `vkCmdWaitEvents`, CE copy, META copy, render pass and command buffer; one JSON line per executed CB | `nvk_brook_sync.c`, `nvk_brook_stamp_ring.c` |
+| `NVK_BROOK_META_COPY=1` | same-format colour `vkCmdCopyImage` of at least `NVK_BROOK_META_COPY_MIN_KIB` (256) on a graphics queue is drawn by 3D (vk_meta blit, nearest, raw UINT views) instead of the copy engine | `nvk_cmd_meta.c:nvk_brook_meta_copy_image` |
+| `NVK_BROOK_EVENT_NOSWITCH=1` | `vkCmdWaitEvents` acquires with `ACQUIRE_SWITCH_DISABLED`; `=2` also replaces the acquire by a plain barrier when every event was set earlier in the same CB | `nvk_event.c:nvk_CmdWaitEvents2` |
+| `NVK_BROOK_NO_BARRIER_WFI=1` | diagnostic upper bound: pipeline barriers emit no `WAIT_FOR_IDLE`/CE non-pipelined drain; storage-write flushes become `INVALIDATE_SHADER_CACHES_NO_WFI`. Rendering may break. | `nvk_cmd_buffer.c:nvk_cmd_flush_wait_dep` |
+| `NVK_BROOK_ATT_NOWFI=1` | no drain for barriers whose source and destination are only attachment stages/accesses, with no layout change or ownership transfer | `nvk_cmd_buffer.c:nvk_cmd_flush_wait_dep`, `nvk_brook_sync.c:nvk_brook_attachment_only_barrier` |
+
+### Stamps
+
+Each stamp is a four-word semaphore release (payload + 64-bit ns timestamp)
+on the subchannel in use: 3D `SET_REPORT_SEMAPHORE` (pipeline location NONE
+for openers and barrier/event closers, ALL for render-pass and CB ends),
+compute `SET_REPORT_SEMAPHORE` (after preceding compute work), or a CE
+four-word semaphore for copies. Recording writes a dummy address. At submit
+`nvk_queue_submit_exec` patches the semaphore address and a unique token into
+the push buffer, pointing at a per-queue 1 MiB GART ring
+(`NVK_BROOK_SYNC_STAMPS_SLOTS`, default 65536). A record is complete when all
+its tokens have landed. Secondary and `SIMULTANEOUS_USE` command buffers are
+not stamped.
+
+The log goes to `$NVK_BROOK_SYNC_STAMPS_OUT` (default
+`/tmp/nvk-sync-<pid>.log`). It is flushed at every `vkQueuePresentKHR` and
+every `NVK_BROOK_SYNC_STAMPS_EVERY` (256) submits, with a final line per
+queue at device destroy. Lines:
+
+```
+{"q":"0.0","f":12,"cb":3,"sub":456,"t0":<ns>,"ev":[["bar",2,10.123,4.200,"3d"],["rp",3,14.5,812.0,"3d"],...,["cb",0,0.0,2400.1,"3d"]]}
+{"present":13,"cpu_ns":...,"result":0}
+```
+
+Each `ev` entry is `[label, pass, start_us, dt_us, engine]`, with start
+relative to the CB's first stamp. `cb` is the CB ordinal since the last
+present (+1 matches the Windows `cbN` numbering). Labels: `cb`, `bar`,
+`wev`, `rp`, `ce_img`, `ce_buf`, `ce_b2i`, `ce_i2b`, `mcopy`.
+
+`nvk-sync-stamps-summary.py LOG --windows .../Withers.cbsum.txt` prints the
+per-CB medians next to the Windows per-CB times.
+
+Tests: `python3 tools/mesa-nvk-pages-pkg/test-sync-stamps.py` compiles the
+ring from the patch with ASan/UBSan and checks reservation, wrap, lap
+detection, token completion and the JSON format. The barrier and META
+paths need an NVK device; the build host's GM107 runs the proprietary
+driver, and QEMU has no NVK path.

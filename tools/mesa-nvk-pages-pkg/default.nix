@@ -16,6 +16,9 @@ let
         ./brook-memory-budget.patch
         ./brook-mappable-vram.patch
         ./no-bindless-cbuf.patch
+        # NVK_BROOK_SYNC_STAMPS, _META_COPY, _EVENT_NOSWITCH,
+        # _NO_BARRIER_WFI, _ATT_NOWFI (all default off).
+        ./nvk-sync-ab.patch
       ];
     # Pinned nixpkgs declares this output even with Dozen disabled.
     postInstall = old.postInstall + ''
