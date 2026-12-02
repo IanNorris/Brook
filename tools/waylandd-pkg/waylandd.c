@@ -193,6 +193,9 @@ struct brook_pace { uint64_t count,sum_us,max_us; };
 enum { PACE_INTERVAL,PACE_OFFER,PACE_PRESENTED,PACE_CALLBACK,PACE_TURNAROUND,PACE_KINDS };
 static struct brook_pace g_pace[2][PACE_KINDS];
 static uint64_t g_pace_dmabuf_created[2],g_pace_early_callbacks;
+#include "xwayland-pace.h"
+static struct xpace_hist g_xpace[XPACE_KINDS];
+static uint64_t g_xpace_reasons[XPACE_REASONS];
 static void pace_add(int x11,int kind,uint64_t start_us,uint64_t end_us){
     if(!start_us || end_us<start_us)return;
     struct brook_pace *p=&g_pace[x11?1:0][kind];const uint64_t d=end_us-start_us;
@@ -1087,7 +1090,9 @@ static void surface_send_frame_callbacks_upto(struct brook_surface *surface, uin
         if (callback->commit > limit) continue;
         if (!surface->subsurface_parent && surface->pace_commit_us>surface->pace_callback_us) {
             const uint64_t now_us=g_now_us();
-            pace_add(surface->role==4,PACE_CALLBACK,surface->pace_commit_us,now_us);surface->pace_callback_us=now_us;
+            pace_add(surface->role==4,PACE_CALLBACK,surface->pace_commit_us,now_us);
+            if(surface->role==4)xpace_record(&g_xpace[XPACE_CALLBACK],surface->pace_commit_us,now_us);
+            surface->pace_callback_us=now_us;
         }
         if (g_trace_frames) {
             uint32_t requested = now - callback->requested_ms;
@@ -1112,13 +1117,18 @@ static void surface_send_frame_callbacks(struct brook_surface *surface, uint32_t
  * already presented source, and, after this delay, offers the renderer does
  * not compose (minimized, occluded or rejected windows). */
 enum { GPU_CALLBACK_FALLBACK_MS=100 };
-static int image_callbacks_due(const struct brook_image *image, uint32_t now) {
-    if (!image->pending_cpu || image->gpu_presented) return 1;
-    if (image->offer_state==1 && image->offer_ms && (int32_t)(now-image->offer_ms)>=GPU_CALLBACK_FALLBACK_MS) return 1;
+/* -1 not due, else the XPACE_REASON_* that makes it due (TICK_DUE or FALLBACK). */
+static int image_callbacks_reason(const struct brook_image *image, uint32_t now) {
+    if (!image->pending_cpu || image->gpu_presented) return XPACE_REASON_TICK_DUE;
+    if (image->offer_state==1 && image->offer_ms && (int32_t)(now-image->offer_ms)>=GPU_CALLBACK_FALLBACK_MS)
+        return XPACE_REASON_FALLBACK;
     /* Never hold callbacks indefinitely on a missing PRESENTED, a slow
      * producer fence, a layered wait or channel recovery: after the same
      * delay from queueing, release them regardless of offer state. */
-    return image->queued_ms && (int32_t)(now-image->queued_ms)>=GPU_CALLBACK_FALLBACK_MS;
+    return image->queued_ms && (int32_t)(now-image->queued_ms)>=GPU_CALLBACK_FALLBACK_MS?XPACE_REASON_FALLBACK:-1;
+}
+static int image_callbacks_due(const struct brook_image *image, uint32_t now) {
+    return image_callbacks_reason(image,now)>=0;
 }
 /* Rootless Xwayland paces Present by frame callbacks: a sync flip completes
  * (PresentCompleteNotify) at the next frame done after its commit, and Mesa
@@ -1135,10 +1145,17 @@ static int xwayland_early_frames(void){
     if(enabled<0){const char *v=getenv("BROOK_WAYLAND_XWAYLAND_FRAME");enabled=!v || strcmp(v,"presented");}
     return enabled;
 }
+/* -1 not due, else why (XPACE_REASON_TICK_DUE, _TICK_EARLY or _FALLBACK). The
+ * early rule is named before the fallback: it would have released them first. */
+static int root_callbacks_reason(const struct brook_surface *root,const struct brook_image *image,uint32_t now){
+    const int reason=image_callbacks_reason(image,now);
+    if(reason==XPACE_REASON_TICK_DUE)return reason;
+    if(root->role==4 && image->offer_state==1 && xwayland_early_frames() &&
+       g_now_us()-root->pace_callback_us>=XWAYLAND_FRAME_MIN_US)return XPACE_REASON_TICK_EARLY;
+    return reason;
+}
 static int root_callbacks_due(const struct brook_surface *root,const struct brook_image *image,uint32_t now){
-    if(image_callbacks_due(image,now))return 1;
-    return root->role==4 && image->offer_state==1 && xwayland_early_frames() &&
-        g_now_us()-root->pace_callback_us>=XWAYLAND_FRAME_MIN_US;
+    return root_callbacks_reason(root,image,now)>=0;
 }
 static struct wl_event_source *g_frame_timer;
 /* The frame clock keeps an absolute 60 Hz deadline. Re-arming a fixed 16 ms
@@ -1173,11 +1190,17 @@ static int frame_clock_tick(void *unused) {
     for (struct brook_surface *surface = g_surfaces; surface; surface = surface->next) {
         struct brook_surface *root = surface;
         while (root->subsurface_parent) root = root->subsurface_parent;
-        struct brook_draw draws[64];unsigned n=0;int pending=0;
+        struct brook_draw draws[64];unsigned n=0;int pending=0,reason=-1;
         if(!surface_layers(root,draws,&n))pending=1;
-        for(unsigned i=0;i<n;++i)if(!root_callbacks_due(root,draws[i].view->image,now)){pending=1;break;}
+        for(unsigned i=0;i<n;++i){const int r=root_callbacks_reason(root,draws[i].view->image,now);
+            if(r<0){pending=1;break;}
+            reason=xpace_reason_merge(reason,r);}
         if(pending)continue;
-        if (root->wm_id || surface->is_cursor) surface_send_frame_callbacks(surface, now);
+        if (root->wm_id || surface->is_cursor) {
+            if (surface==root && root->role==4 && reason>=0 && !wl_list_empty(&surface->committed_frames))
+                ++g_xpace_reasons[reason];
+            surface_send_frame_callbacks(surface, now);
+        }
     }
     wl_event_source_timer_update(g_frame_timer, frame_clock_next_ms(g_now_us()));
     return 0;
@@ -5007,6 +5030,7 @@ static void gpu_window_presented(const struct BrookGpuWindowIdentity *identity){
     for(struct brook_surface *s=g_surfaces;s;s=s->next){
         if(s->tree.parent || s->wm_id!=identity->window)continue;
         const struct brook_view *view=s->tree.current?s->tree.current->value:NULL;
+        if(s->role==4 && !wl_list_empty(&s->committed_frames))++g_xpace_reasons[XPACE_REASON_PRESENTED];
         surface_send_frame_callbacks_upto(s,now,view && view->image==match?UINT64_MAX:match->offer_tree_commit,match);
     }
 }
@@ -5039,6 +5063,7 @@ static void gpu_window_channel_drain(void){
             ++g_gpu_group_safe;gpu_group_release(g);continue;
         }
         ++g_gpu_window_acks;
+        if(match->pace_x11)xpace_record(&g_xpace[XPACE_SAFE],match->pace_commit_us,g_now_us());
         image_buffer_trace(match, BUFFER_SAFE, &packet.identity);
         match->offer_identity=(struct BrookGpuWindowIdentity){0};
         gpu_release_if_unheld(match);
@@ -5159,7 +5184,9 @@ static int gpu_window_offer(struct brook_image *image){
     if(sent==1 && root->role==4){
         ++g_gpu_xwayland_offers;
         if(xwayland_early_frames() && now_us_since(root->pace_callback_us)>=XWAYLAND_FRAME_MIN_US && draws[pick].view==root->tree.current->value){
-            ++g_pace_early_callbacks;surface_send_frame_callbacks(root,g_now_ms());}
+            ++g_pace_early_callbacks;
+            if(!wl_list_empty(&root->committed_frames))++g_xpace_reasons[XPACE_REASON_OFFER];
+            surface_send_frame_callbacks(root,g_now_ms());}
     }
     if(sent==1){++root->publish_commit;image->offer_tree_commit=root->tree.current->commit;
         image->offer_identity=offer.identity;image->offer_state=1;++g_gpu_window_offers;++g_layer_offer_frames;
@@ -5505,6 +5532,8 @@ static void intel_pending_poll(void){
          * the source back after a newer commit replaced it. No CPU copy. */
         if(image->producer_fence_required && image->refs==1){
             ++g_intel_discarded;
+            if(image->pace_x11 && image->source && !image->uncertain)
+                xpace_record(&g_xpace[XPACE_RELEASE],image->pace_commit_us,g_now_us());
             close(image->producer_fence);
             close(image->pending_fd);
             image_unref(image);
@@ -5551,6 +5580,7 @@ static void intel_pending_poll(void){
             if(!uncertain){buffer_release(image->source);buffer_drop(image->source);image->source=NULL;}
         }else{
             ++g_intel_ready;
+            if(image->pace_x11)xpace_record(&g_xpace[XPACE_RELEASE],image->pace_commit_us,g_now_us());
             buffer_release(image->source);buffer_drop(image->source);image->source=NULL;
         }
         if(image->producer_fence>=0)close(image->producer_fence);
@@ -5984,6 +6014,7 @@ static void dmabuf_bind(struct wl_client *client, void *data, uint32_t version,
 
 static void latency_stats_reset(void) {
     ++g_stats_epoch;
+    memset(g_xpace,0,sizeof(g_xpace));memset(g_xpace_reasons,0,sizeof(g_xpace_reasons));
     struct client_latency *client;
     wl_list_for_each(client, &g_latency_clients, link)
         client->data = (struct client_latency_data){0};
@@ -6137,6 +6168,19 @@ static void waylandd_status_write(const char *display){
          for(int k=0;k<PACE_KINDS;++k)fprintf(f,",\"%s\":[%llu,%llu,%llu]",kinds[k],(unsigned long long)g_pace[x][k].count,
              (unsigned long long)g_pace[x][k].sum_us,(unsigned long long)g_pace[x][k].max_us);
          fprintf(f,"}%s",x?"},":",");}}
+    {static const char *hists[XPACE_KINDS]={"callback","safe","release"};
+     static const char *reasons[XPACE_REASONS]={"offer","tick_early","tick_due","presented","fallback"};
+     fprintf(f,"\"xwayland_chain\":{\"bounds_ms\":[");
+     for(unsigned b=0;b+1<XPACE_BUCKETS;++b)fprintf(f,"%s%u",b?",":"",xpace_bounds_ms[b]);
+     fprintf(f,"]");
+     for(int k=0;k<XPACE_KINDS;++k){const struct xpace_hist *h=&g_xpace[k];
+         fprintf(f,",\"%s\":{\"count\":%llu,\"sum_us\":%llu,\"max_us\":%llu,\"hist\":[",hists[k],
+             (unsigned long long)h->count,(unsigned long long)h->sum_us,(unsigned long long)h->max_us);
+         for(unsigned b=0;b<XPACE_BUCKETS;++b)fprintf(f,"%s%llu",b?",":"",(unsigned long long)h->buckets[b]);
+         fprintf(f,"]}");}
+     fprintf(f,",\"callback_reasons\":{");
+     for(int r=0;r<XPACE_REASONS;++r)fprintf(f,"%s\"%s\":%llu",r?",":"",reasons[r],(unsigned long long)g_xpace_reasons[r]);
+     fprintf(f,"}},");}
     fprintf(f,"\"offer_skipped\":{\"no_channel_or_fence\":%llu,\"no_root\":%llu,\"layers\":%llu,\"geometry\":%llu,\"window\":%llu,"
         "\"metadata\":%llu,\"connect_fail\":%llu,\"auth_fail\":%llu,\"sent_with_client_size_mismatch\":%llu,\"xwayland_resize_wait\":%llu},",
         (unsigned long long)g_gpu_offer_no_channel,(unsigned long long)g_gpu_offer_no_root,(unsigned long long)g_gpu_offer_layers,

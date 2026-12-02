@@ -85,6 +85,8 @@ in stdenv.mkDerivation {
     ./xwayland-gpu-wait-test
     $CC -O2 -UNDEBUG -Wall -Wextra -Werror latency-stats-test.c -o latency-stats-test
     ./latency-stats-test
+    $CC -O2 -UNDEBUG -Wall -Wextra -Werror xwayland-pace-test.c -o xwayland-pace-test
+    ./xwayland-pace-test
     $CC -O2 -UNDEBUG -Wall -Wextra -I. surface-blit-test.c -o surface-blit-test
     ./surface-blit-test
     $CC -O2 -UNDEBUG -Wall -Wextra intel-pending-drain-test.c -o intel-pending-drain-test
