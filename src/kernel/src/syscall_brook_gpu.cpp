@@ -314,8 +314,12 @@ int64_t sys_brook_gpu_handoff_ctl(uint64_t op,uint64_t arg,uint64_t a,uint64_t b
 #if defined(BROOK_NV_DISPLAY) && !defined(BROOK_HOST_TEST)
     if (op == BROOK_GPU_HANDOFF_NV_VBLANK_PHASE) {
         if (a || b || c || d) return -EINVAL;
-        if (!features::Matches(BootFeatureOverride("nv-glass-vblank-clock", features::Platform::Nvidia), "on"))
+        constexpr char flag[] = "nv-glass-vblank-clock";
+        const auto request = BootFeatureOverride(flag, features::Platform::Nvidia);
+        if (!features::Matches(request, "on")) {
+            if (request.data) BootFeatureApplied(flag);
             return -EOPNOTSUPP;
+        }
         auto* proc = ProcessCurrent();
         if (!proc || !proc->fds) return -ESRCH;
         KernelOperationGuard operation(proc);
@@ -328,7 +332,9 @@ int64_t sys_brook_gpu_handoff_ctl(uint64_t op,uint64_t arg,uint64_t a,uint64_t b
         const int64_t status = NvGlassVblankPhase(phase);
         if (status) return status;
         if (!DesktopNvRendererOwnedBy(renderer)) return -ENODATA;
-        return CopyToUser(arg, &phase, sizeof(phase)) ? 0 : -EFAULT;
+        if (!CopyToUser(arg, &phase, sizeof(phase))) return -EFAULT;
+        BootFeatureApplied(flag);
+        return 0;
     }
     if (op == BROOK_GPU_HANDOFF_NV_ATTACH || op == BROOK_GPU_HANDOFF_NV_PRESENT || op == BROOK_GPU_HANDOFF_NV_DETACH ||
         op == BROOK_GPU_HANDOFF_NV_FULLSCREEN_CAP || op == BROOK_GPU_HANDOFF_NV_FULLSCREEN_COPY ||
