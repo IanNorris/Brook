@@ -150,6 +150,55 @@ static void check_early_notify(void){
     expect_reply(pair[0],BROOK_GPU_WINDOW_SAFE,1);expect_quiet(pair[0]);
     desktop_gpu_channel_close(&c);close(pair[0]);close(buffers[0]);close(buffers[1]);close(fence[0]);close(fence[1]);
 }
+/* int30j nv-glass-fast-release: Glass calls presented() once the composite
+ * has completed, before the kernel present. Commit 1's SAFE (the game's
+ * buffer release) must go out then, not after the flip. If that present is
+ * then dropped, commit 2 stays current and retained (no SAFE for it), the
+ * next frame resamples it, and the later presented() at the real present
+ * sends nothing twice. */
+static void check_fast_release(void){
+    struct DesktopGpuChannel c;desktop_gpu_channel_init(&c);
+    int pair[2],fence[2];assert(!socketpair(AF_UNIX,SOCK_SEQPACKET,0,pair) && !pipe(fence));
+    c.peer=pair[1];c.listener=dup(pair[1]);assert(c.listener>=0);
+    int buffers[3];struct stat st[3];
+    for(unsigned i=0;i<3;++i){char path[]="/tmp/brook-desktop-fast-XXXXXX";buffers[i]=mkstemp(path);assert(buffers[i]>=0);
+        unlink(path);assert(!ftruncate(buffers[i],4096) && !fstat(buffers[i],&st[i]));}
+    struct BrookGpuWindowPacket base={.magic=BROOK_GPU_WINDOW_WIRE_MAGIC,.version=BROOK_GPU_WINDOW_WIRE_VERSION_RETAIN,.type=BROOK_GPU_WINDOW_OFFER,
+        .words=1024,.stride=16,.width=16,.height=16,.fourcc=0x34325258};
+    struct BrookDesktopLayer layer={.window=8,.incarnation=800,.generation=9,.width=16,.height=16,.clientWidth=16,.clientHeight=16,.upscale=1};
+    struct BrookVkSceneLayer scene;struct DesktopGpuOffer *o;
+#define OFFER(commit_,index_) do{struct BrookGpuWindowPacket p_=base;p_.identity=(struct BrookGpuWindowIdentity){8,0,800,(commit_),\
+        (uint64_t)st[index_].st_dev,(uint64_t)st[index_].st_ino};assert(brook_gpu_window_send_offer(pair[0],&p_,buffers[index_],fence[0])==1);\
+        desktop_gpu_channel_poll(&c);}while(0)
+    OFFER(1,0);
+    uint64_t f=desktop_gpu_channel_begin_frame(&c);assert(desktop_gpu_channel_select(&c,&layer,100,100,&scene,f));
+    desktop_gpu_channel_composited(&c,f);expect_reply(pair[0],BROOK_GPU_WINDOW_PRESENTED,1);expect_quiet(pair[0]);
+    desktop_gpu_channel_presented(&c,f);desktop_gpu_channel_finish(&c,f);expect_quiet(pair[0]);
+    /* Commit 2 composed: early presented() releases commit 1 before any present. */
+    OFFER(2,1);
+    f=desktop_gpu_channel_begin_frame(&c);o=desktop_gpu_channel_select(&c,&layer,100,100,&scene,f);
+    assert(o && o->packet.identity.commit==2);
+    desktop_gpu_channel_composited(&c,f);
+    expect_reply(pair[0],BROOK_GPU_WINDOW_PRESENTED,2);expect_reply(pair[0],BROOK_GPU_WINDOW_SAFE,1);expect_quiet(pair[0]);
+    /* The kernel present is dropped (EAGAIN for 100 ms): finish without a
+     * second presented(). Commit 2 is current and kept. */
+    desktop_gpu_channel_finish(&c,f);expect_quiet(pair[0]);
+    assert(o->state==1 && o->current);
+    /* The retry frame resamples commit 2 and presents: nothing is repeated. */
+    f=desktop_gpu_channel_begin_frame(&c);o=desktop_gpu_channel_select(&c,&layer,100,100,&scene,f);
+    assert(o && o->packet.identity.commit==2);
+    desktop_gpu_channel_composited(&c,f);desktop_gpu_channel_presented(&c,f);desktop_gpu_channel_finish(&c,f);expect_quiet(pair[0]);
+    /* The producer reuses commit 1's buffer for commit 3: composing it frees
+     * commit 2 at once, as the late path would after the flip. */
+    OFFER(3,0);
+    f=desktop_gpu_channel_begin_frame(&c);o=desktop_gpu_channel_select(&c,&layer,100,100,&scene,f);
+    assert(o && o->packet.identity.commit==3);
+    desktop_gpu_channel_composited(&c,f);
+    expect_reply(pair[0],BROOK_GPU_WINDOW_PRESENTED,3);expect_reply(pair[0],BROOK_GPU_WINDOW_SAFE,2);expect_quiet(pair[0]);
+    desktop_gpu_channel_finish(&c,f);expect_quiet(pair[0]);
+#undef OFFER
+    desktop_gpu_channel_close(&c);close(pair[0]);for(unsigned i=0;i<3;++i)close(buffers[i]);close(fence[0]);close(fence[1]);
+}
 /* gen 375: a producer frame whose fence failed is never sampled (a
  * compositor job waiting on it would fail and park the renderer); the
  * window falls back to its CPU source until a newer good offer arrives. */
@@ -278,7 +327,7 @@ static void check_unpresented_superseded_by_cpu(void){
     snapshot_tagged=0;snapshot_commit=0;
     desktop_gpu_channel_close(&c);close(page);close(ad);close(fence[0]);close(fence[1]);close(pair[0]);
 }
-int main(void){check_early_notify();check_failed_fence();check_layers();check_unpresented_superseded_by_cpu();
+int main(void){check_early_notify();check_fast_release();check_failed_fence();check_layers();check_unpresented_superseded_by_cpu();
     char dir[]="/tmp/brook-channel-restart-XXXXXX";assert(mkdtemp(dir));
     char socketPath[108];assert(snprintf(socketPath,sizeof(socketPath),"%s/socket",dir)>0);
     assert(!setenv("BROOK_DESKTOP_GPU_SOCKET",socketPath,1));

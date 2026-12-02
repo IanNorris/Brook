@@ -406,6 +406,25 @@ static inline int desktop_gpu_offer_dead(struct DesktopGpuChannel *c,const struc
        syscall(BROOK_SYS_GPU_WINDOW_VALIDATE,(long)c->peer,(long)id->window,(long)id->incarnation,0L,0L,0L))return 1;
     return 0;
 }
+/* nv-glass-fast-release (int30j): `frame`'s composite has completed and no
+ * longer reads any client buffer (NVIDIA Glass copies its own output BO to
+ * scanout), but the OS present (scanout slot, CE copy, flip) has not run yet.
+ * Treat the frame as presented for the provider: its offers become current
+ * and PRESENTED, and retained offers it superseded are retired (SAFE) now
+ * instead of at desktop_gpu_channel_finish after the present. If the present
+ * is then dropped, the frame's offers stay current and retained, so the next
+ * frame shows the same content; later presented()/finish() calls for the
+ * frame repeat nothing. */
+static inline int desktop_gpu_offer_dead(struct DesktopGpuChannel *c,const struct DesktopGpuOffer *o,uint64_t frame);
+static inline void desktop_gpu_channel_composited(struct DesktopGpuChannel *c,uint64_t frame){
+    if(!frame)return;
+    desktop_gpu_channel_presented(c,frame);
+    for(unsigned i=0;i<DESKTOP_GPU_OFFERS;++i){struct DesktopGpuOffer *o=&c->offers[i];
+        if(!desktop_gpu_offer_retained(o) || o->state!=1 || o->current || !desktop_gpu_offer_dead(c,o,frame))continue;
+        o->state=3;
+    }
+    desktop_gpu_channel_flush(c);
+}
 /* Safe only before GPU submission or after its completion has been proved. */
 static inline void desktop_gpu_channel_finish(struct DesktopGpuChannel *c,uint64_t frame){
     if(!frame)return;

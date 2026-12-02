@@ -802,6 +802,9 @@ static int nv_timing_rate_qa(void)
     assert(g_nvTiming.frames==20);
     g_nvTiming.frames=300;
     g_nvTiming.client=300*2000ull;
+    /* int30j retry line: 290 frames never retried, 10 waited 3 ms (one 17 ms). */
+    g_nvTiming.retryHist[0]=290;g_nvTiming.retryHist[2]=9;g_nvTiming.retryHist[5]=1;
+    g_nvTiming.retryWaitNs=9*3000000ull+17000000ull;g_nvTiming.retryWaitMaxNs=17000000ull;g_nvTiming.earlyReleases=300;
     nv_timing_report(7680,2160,6000000000ull-1);
     assert(g_nvTiming.frames==300);
     nv_timing_report(7680,2160,6000000000ull);

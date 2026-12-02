@@ -53,6 +53,8 @@ struct nv_gem_new {struct nv_gem_info info;uint32_t channel_hint,align;};
 enum { NV_GEM_VRAM=2, NV_GEM_GART=4, NV_GEM_MAPPABLE=8 };
 _Static_assert(sizeof(struct nv_gem_new)==48,"Nouveau GEM_NEW ABI");
 static int g_nvGlass,g_nvTimingVerbose,g_nvFullscreenCopy,g_nvRegionalDraw,g_nvRegionalRects;
+/* nv-glass-fast-release (BROOK_NV_FAST_RELEASE=1): see the NV present path. */
+static int g_nvFastRelease;
 static uint64_t g_nvPresentSequence,g_nvPresentedSequence,g_nvRegionalFallbacks;
 #define NV_GLASS_TIMING_INTERVAL_NS 5000000000ull
 #define DESKTOP_NV_UNTRACKED_BYTES (4u<<20)
@@ -62,6 +64,9 @@ static struct {
     struct BrookVkQuadCpuTiming cpu;
     unsigned frames,gpuFrames,retries,dropped,backdropUploads,syncInputs;
     uint64_t firstNs;
+    /* Time each frame spent retrying an EAGAIN present (desktop_nv_retry_bin),
+     * and frames whose sources were released at composite completion. */
+    uint64_t retryWaitNs,retryWaitMaxNs;unsigned retryHist[DESKTOP_NV_RETRY_BINS],earlyReleases;
 } g_nvTiming;
 struct map_offset {uint32_t handle,pad;uint64_t offset,flags,extensions;};
 struct prime {uint32_t handle,flags;int32_t fd;};
@@ -400,6 +405,11 @@ static void nv_timing_report(uint32_t width,uint32_t height,uint64_t now){
             id,(unsigned long long)(g_nvTiming.wait/d),(unsigned long long)(g_nvTiming.cpu.fenceNs/d),
             (unsigned long long)(g_nvTiming.cpu.retireNs/d),(unsigned long long)(g_nvTiming.present/d),
             g_nvTiming.retries,g_nvTiming.dropped);
+    {const unsigned *h=g_nvTiming.retryHist;
+     fprintf(stderr,"DESKTOP_NV_GLASS_TIMING retry id=%llu n=%u fast_release=%d early_releases=%u retry_wait_us=%llu retry_wait_max_us=%llu "
+             "retry_hist=%u,%u,%u,%u,%u,%u,%u,%u\n",id,n,g_nvFastRelease,g_nvTiming.earlyReleases,
+             (unsigned long long)(g_nvTiming.retryWaitNs/1000ull),(unsigned long long)(g_nvTiming.retryWaitMaxNs/1000ull),
+             h[0],h[1],h[2],h[3],h[4],h[5],h[6],h[7]);}
     fprintf(stderr,"DESKTOP_NV_GLASS_TIMING gpu id=%llu gpu_n=%u upload_us=%llu atlas_us=%llu draw_us=%llu output_us=%llu upload_bytes=%llu\n",
             id,gpu,(unsigned long long)(g_nvTiming.gpu.uploadNs/gpuDiv),(unsigned long long)(g_nvTiming.gpu.atlasNs/gpuDiv),
             (unsigned long long)(g_nvTiming.gpu.drawNs/gpuDiv),(unsigned long long)(g_nvTiming.gpu.outputNs/gpuDiv),
@@ -1881,6 +1891,15 @@ nv_quad_replan:
             result=3; // recovered fence, no frame presented
             goto done;
         }
+        /* nv-glass-fast-release: the composite has completed, so this frame no
+         * longer reads any client buffer (the CE copies Glass's own output BO).
+         * Publish it to the provider now: superseded sources get SAFE (their
+         * wl_buffer.release, Xwayland's PresentIdleNotify, a game's next
+         * vkAcquireNextImageKHR) and the composed offers PRESENTED, without
+         * waiting for a scanout slot, the CE copy and the flip. A present that
+         * then fails or is dropped leaves the newest offers current and
+         * retained, so the next frame redraws the same content. */
+        if(g_nvFastRelease){desktop_gpu_channel_composited(&g_gpuChannel,frame);++g_nvTiming.earlyReleases;}
         desktop_nv_settle();
         timing[4]=monotonic_ns();
         stage=kNvPresentStage;
@@ -1901,8 +1920,8 @@ nv_quad_replan:
             g_nvRegionalDraw?BROOK_GPU_HANDOFF_NV_PRESENT_REGIONAL:BROOK_GPU_HANDOFF_NV_PRESENT;
         const void *presentRequest=useRects?(const void *)&regionalRects:
             g_nvRegionalDraw?(const void *)&regional:(const void *)&request;
-        unsigned presentDelayUs=1000;
-        int presentError=0;
+        unsigned presentDelayUs=desktop_nv_slot_retry_next_us(0,g_nvFastRelease);
+        int presentError=0;uint64_t retryStartNs=0;
         for(;;){
             if(!syscall(BROOK_SYS_GPU_HANDOFF_CTL,presentOp,presentRequest,0,0,0,0)){
                 presentError=0;break;
@@ -1911,11 +1930,15 @@ nv_quad_replan:
             const uint64_t now=monotonic_ns();
             if(presentError!=EAGAIN || !now || now<presentStartNs || now-presentStartNs>=100000000ull)break;
             ++g_nvTiming.retries;
+            if(!retryStartNs)retryStartNs=now;
             // The output BO is already complete. Retry the handoff without
             // repeating GPU work. Bound the lifetime of this captured scene.
             usleep(presentDelayUs);
-            if(presentDelayUs<16000)presentDelayUs*=2;
+            presentDelayUs=desktop_nv_slot_retry_next_us(presentDelayUs,g_nvFastRelease);
         }
+        {const uint64_t end=monotonic_ns(),retryNs=retryStartNs && end>retryStartNs?end-retryStartNs:0;
+         g_nvTiming.retryWaitNs+=retryNs;if(retryNs>g_nvTiming.retryWaitMaxNs)g_nvTiming.retryWaitMaxNs=retryNs;
+         ++g_nvTiming.retryHist[desktop_nv_retry_bin(retryNs)];}
         if(!g_nvTiming.frames)g_nvTiming.firstNs=timing[0];
         const struct BrookVkQuadCpuTiming cpu=brook_vk_quad_pass_cpu_timing(ctx->quad);
         g_nvTiming.cpu.queueNs+=cpu.queueNs;
@@ -2904,8 +2927,9 @@ int main(int argc,char **argv){
         /* An older kernel rejects the argument: keep one desktop-wide box. */
         g_nvRegionalRects=g_nvRegionalDraw && syscall(BROOK_SYS_GPU_HANDOFF_CTL,BROOK_GPU_HANDOFF_NV_REGIONAL_DRAW_CAP,
                                                       BROOK_GPU_NV_REGIONAL_CAP_RECTS,0,0,0,0)==1;
-        fprintf(stderr,"DESKTOP_NV_GLASS_ATTACHED renderD130 fullscreen_copy=%d regional_draw=%d regional_rects=%d\n",
-                g_nvFullscreenCopy,g_nvRegionalDraw,g_nvRegionalRects);
+        {const char *fast=getenv("BROOK_NV_FAST_RELEASE");g_nvFastRelease=fast && !strcmp(fast,"1");}
+        fprintf(stderr,"DESKTOP_NV_GLASS_ATTACHED renderD130 fullscreen_copy=%d regional_draw=%d regional_rects=%d fast_release=%d\n",
+                g_nvFullscreenCopy,g_nvRegionalDraw,g_nvRegionalRects,g_nvFastRelease);
     }else{
         drm=open("/dev/dri/renderD129",O_RDWR|O_CLOEXEC);
         if(drm<0){perror("desktop render node");return 1;}

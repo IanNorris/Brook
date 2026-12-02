@@ -133,7 +133,8 @@ pkgs.stdenv.mkDerivation {
     ./brook-desktop-renderer-host-test --scanout-backpressure-qa
     ./brook-desktop-renderer-host-test --client-scanout-qa
     ./brook-desktop-renderer-host-test --nv-timing-rate-qa 2> nv-timing-rate.log
-    test "$(wc -l < nv-timing-rate.log)" -eq 8
+    test "$(wc -l < nv-timing-rate.log)" -eq 10
+    grep -F 'retry id=1000 n=300 fast_release=0 early_releases=300 retry_wait_us=44000 retry_wait_max_us=17000 retry_hist=290,0,9,0,0,1,0,0' nv-timing-rate.log
     grep -F 'capture id=1000 size=7680x2160 n=300 client_us=2' nv-timing-rate.log
     grep -F 'capture id=6100 size=7680x2160 n=20' nv-timing-rate.log
     $CC -std=c11 -O2 -Wall -Wextra -Werror desktop_renderer.c renderer.o graphics_image.o graphics_pass.o quad_pass.o -lvulkan -o brook-desktop-renderer
