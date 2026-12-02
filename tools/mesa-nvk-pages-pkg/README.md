@@ -261,3 +261,17 @@ every-N-submits dump) for measuring the probe, with its cost in `probe_ns` and
 `probe_sync_dump`. `test-frame-stamps.py` checks the ring under ASan/UBSan and
 TSan (order, no loss, lap accounting, flusher removal) and prints the cost of
 one stamp.
+
+Layout for later GPU breadcrumbs (extensible on purpose):
+- GPU stamp sites carry `nvk_brook_stamp_meta {label (type), engine, pass, pair, op}`;
+  `label` is the type (add enum values to `nvk_brook_stamp_label` and names), `op` is the API
+  op index (vkCmd* ordinal in the CB, 0 = not recorded) printed as an optional 6th element of an
+  `ev` entry. Each CB line carries `"fmt":2` (`NVK_BROOK_STAMP_FORMAT`), `t0`/`t1` and `cpu_ns`.
+  Each stamp is a 4-word semaphore release (payload + 64-bit GPU ns), so a WFI-bracketing pair is
+  two sites with `pair` linking them.
+- The CPU ring (`struct wsi_brook_ev`, 64 bytes) has a `kind` type field (`enum wsi_brook_ev_kind`,
+  append new kinds before `WSI_BROOK_EV_COUNT` and a case in `wsi_brook_ev_print`), two
+  CLOCK_MONOTONIC times (`t0`, `t`), an object handle (`sc`), two 64-bit payloads (`a`, `b`, e.g.
+  a GPU timestamp and an op index) and three 32-bit ones (`img`, `res`, `c`).
+- GPU timer domain: `cal` lines (cpu0, gpu, cpu1) every flush map GPU ns to CLOCK_MONOTONIC;
+  `brook-frame-merge.py` (`GpuClock`) interpolates between samples.

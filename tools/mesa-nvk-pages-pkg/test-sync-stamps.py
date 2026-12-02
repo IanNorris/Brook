@@ -94,12 +94,12 @@ int main(int argc, char **argv)
 
    /* record 1 (6 stamps): cb open, bar open/close, rp open/close, cb close */
    struct nvk_brook_stamp_meta m1[6] = {
-      { NVK_BROOK_STAMP_CB, NVK_BROOK_STAMP_ENG_3D, 0, -1 },
-      { NVK_BROOK_STAMP_BARRIER, NVK_BROOK_STAMP_ENG_3D, 0, -1 },
-      { NVK_BROOK_STAMP_BARRIER, NVK_BROOK_STAMP_ENG_3D, 0, 1 },
-      { NVK_BROOK_STAMP_RENDER_PASS, NVK_BROOK_STAMP_ENG_3D, 1, -1 },
-      { NVK_BROOK_STAMP_RENDER_PASS, NVK_BROOK_STAMP_ENG_3D, 1, 3 },
-      { NVK_BROOK_STAMP_CB, NVK_BROOK_STAMP_ENG_3D, 0, 0 },
+      { NVK_BROOK_STAMP_CB, NVK_BROOK_STAMP_ENG_3D, 0, -1, 0 },
+      { NVK_BROOK_STAMP_BARRIER, NVK_BROOK_STAMP_ENG_3D, 0, -1, 0 },
+      { NVK_BROOK_STAMP_BARRIER, NVK_BROOK_STAMP_ENG_3D, 0, 1, 0 },
+      { NVK_BROOK_STAMP_RENDER_PASS, NVK_BROOK_STAMP_ENG_3D, 1, -1, 0 },
+      { NVK_BROOK_STAMP_RENDER_PASS, NVK_BROOK_STAMP_ENG_3D, 1, 3, 0 },
+      { NVK_BROOK_STAMP_CB, NVK_BROOK_STAMP_ENG_3D, 0, 0, 0 },
    };
    struct nvk_brook_stamp_record r1 = {
       .first_abs = rec1_abs, .count = 6, .first_token = rec1_tok,
@@ -149,8 +149,8 @@ int main(int argc, char **argv)
 
    /* empty-pair record prints an empty event list; labels are named */
    struct nvk_brook_stamp_meta m4[2] = {
-      { NVK_BROOK_STAMP_CE_COPY_IMAGE, NVK_BROOK_STAMP_ENG_COPY, 0, -1 },
-      { NVK_BROOK_STAMP_CE_COPY_IMAGE, NVK_BROOK_STAMP_ENG_COPY, 0, 0 },
+      { NVK_BROOK_STAMP_CE_COPY_IMAGE, NVK_BROOK_STAMP_ENG_COPY, 0, -1, 0 },
+      { NVK_BROOK_STAMP_CE_COPY_IMAGE, NVK_BROOK_STAMP_ENG_COPY, 0, 0, 17 },
    };
    CHECK(nvk_brook_stamp_ring_reserve(&ring, 2, &a, &t));
    gpu_write(&ring, a, t, base);
@@ -203,7 +203,9 @@ def main():
         ["rp", 1, 6.0, 100.0, "3d"],
         ["cb", 0, 0.0, 110.25, "3d"],
     ], a["ev"]
-    assert b["q"] == "0.1" and b["ev"] == [["ce_img", 0, 0.0, 31.0, "ce"]], b
+    # the optional 6th element is the API op index (only printed when set)
+    assert b["q"] == "0.1" and b["ev"] == [["ce_img", 0, 0.0, 31.0, "ce", 17]], b
+    assert a["fmt"] == 2 and b["fmt"] == 2
     # t1 = the CB's last stamp (GPU ns); cpu_ns = driver submit (CLOCK_MONOTONIC), omitted when unknown
     assert a["t1"] == 1000000000 + 110250 and "cpu_ns" not in a, a
     assert b["t1"] == 1000000000 + 31000 and b["cpu_ns"] == 777, b

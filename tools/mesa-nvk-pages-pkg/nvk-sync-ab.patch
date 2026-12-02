@@ -15,10 +15,10 @@ index 9ecfa13..d33be7c 100644
    'nvk_cmd_draw.c',
 diff --git a/src/nouveau/vulkan/nvk_brook_stamp_ring.c b/src/nouveau/vulkan/nvk_brook_stamp_ring.c
 new file mode 100644
-index 0000000..07c67e2
+index 0000000..35caaf0
 --- /dev/null
 +++ b/src/nouveau/vulkan/nvk_brook_stamp_ring.c
-@@ -0,0 +1,132 @@
+@@ -0,0 +1,136 @@
 +/*
 + * Brook trial: GPU timestamp ring for NVK_BROOK_SYNC_STAMPS.
 + * SPDX-License-Identifier: MIT
@@ -123,8 +123,9 @@ index 0000000..07c67e2
 +   const uint64_t t0 = rec->count ? stamp_ts(ring, rec, 0) : 0;
 +
 +   fprintf(f, "{\"q\":\"%s\",\"f\":%" PRIu32 ",\"cb\":%" PRIu32
-+              ",\"sub\":%" PRIu64 ",\"t0\":%" PRIu64,
-+           queue_name, rec->frame, rec->cb, rec->submit, t0);
++              ",\"sub\":%" PRIu64 ",\"t0\":%" PRIu64 ",\"fmt\":%d",
++           queue_name, rec->frame, rec->cb, rec->submit, t0,
++           NVK_BROOK_STAMP_FORMAT);
 +   if (rec->cpu_ns != 0)
 +      fprintf(f, ",\"cpu_ns\":%" PRIu64, rec->cpu_ns);
 +   /* GPU time of the CB's last stamp (end of the CB on its engine). */
@@ -144,19 +145,22 @@ index 0000000..07c67e2
 +      const double dt_us = ((double)(int64_t)(ta - tb)) / 1000.0;
 +      const unsigned eng = m->engine < 3 ? m->engine : 0;
 +
-+      fprintf(f, "%s[\"%s\",%u,%.3f,%.3f,\"%s\"]",
++      fprintf(f, "%s[\"%s\",%u,%.3f,%.3f,\"%s\"",
 +              first ? "" : ",", nvk_brook_stamp_label_name(m->label),
 +              (unsigned)m->pass, start_us, dt_us, engine_names[eng]);
++      if (m->op != 0)
++         fprintf(f, ",%u", m->op);
++      fprintf(f, "]");
 +      first = false;
 +   }
 +   fprintf(f, "]}\n");
 +}
 diff --git a/src/nouveau/vulkan/nvk_brook_stamp_ring.h b/src/nouveau/vulkan/nvk_brook_stamp_ring.h
 new file mode 100644
-index 0000000..62c132f
+index 0000000..56ef547
 --- /dev/null
 +++ b/src/nouveau/vulkan/nvk_brook_stamp_ring.h
-@@ -0,0 +1,117 @@
+@@ -0,0 +1,124 @@
 +/*
 + * Brook trial: GPU timestamp ring for NVK_BROOK_SYNC_STAMPS.
 + * SPDX-License-Identifier: MIT
@@ -209,6 +213,9 @@ index 0000000..62c132f
 +   uint8_t engine;     /* enum nvk_brook_stamp_engine */
 +   uint16_t pass;      /* render-pass ordinal in the command buffer */
 +   int32_t pair;       /* index of the opening stamp, -1 if this one opens */
++   /* API op index within the command buffer (vkCmd* call ordinal), 0 = not
++    * recorded. Reserved for per-op GPU breadcrumbs; printed only when set. */
++   uint32_t op;
 +};
 +
 +struct nvk_brook_stamp_ring {
@@ -217,6 +224,10 @@ index 0000000..62c132f
 +   uint64_t head;        /* absolute number of slots handed out */
 +   uint32_t next_token;  /* never 0 */
 +};
++
++/* Record layout version, printed as "fmt" in each CB line: 2 = cpu_ns/t1
++ * and the optional per-event op index. */
++#define NVK_BROOK_STAMP_FORMAT 2
 +
 +struct nvk_brook_stamp_record {
 +   uint64_t first_abs;   /* absolute slot of stamp 0 */
