@@ -104,7 +104,7 @@ static void verifyBootExchange(FATFS& fs)
     assert(f_unlink("0:/BOOT/PROMOTE.TMP")==FR_OK);
     expectFile("0:/BOOT/BOOTX64.EFI","old default");
 }
-static void verifyCrossSectorBootExchange(FATFS& fs)
+static void verifyCrossSectorBootExchange(FATFS& fs,const char* imagePath)
 {
     assert(f_mkdir("0:/FULL")==FR_OK);
     makeFile("0:/FULL/BOOTX64.EFI","old default");
@@ -143,6 +143,14 @@ static void verifyCrossSectorBootExchange(FATFS& fs)
             expectFile("0:/FULL/PROMOTE.TMP","old default");
             assert(f_unlink("0:/FULL/PROMOTE.TMP")==FR_OK);
         }
+        if (cut==1 || cut==2) {
+            char snapshot[4096]{};
+            const int length=std::snprintf(snapshot,sizeof snapshot,"%s.cut-%u",imagePath,cut);
+            assert(length>0 && static_cast<size_t>(length)<sizeof snapshot);
+            std::ofstream image(snapshot,std::ios::binary|std::ios::trunc);
+            image.write(reinterpret_cast<const char*>(disk.data()),disk.size());
+            assert(image);
+        }
         if (cut<3) {
             assert(f_mount(nullptr,"0:",0)==FR_OK);
             disk=original;
@@ -155,7 +163,7 @@ int main(int argc,char** argv){
     disk.assign(std::istreambuf_iterator<char>(input),{});input.close();
     FATFS fs{};assert(f_mount(&fs,"0:",1)==FR_OK);
     verifyBootExchange(fs);
-    verifyCrossSectorBootExchange(fs);
+    verifyCrossSectorBootExchange(fs,argv[1]);
     assert(f_mkdir("0:/dir")==FR_OK);assert(f_mkdir("0:/parent")==FR_OK);
     makeFile("0:/dir/meaningfully-long-name.txt","original");makeFile("0:/dir/empty","");
     FF_OBJECT root{},held{},file{},empty{},after{},parent{};
