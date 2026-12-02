@@ -1,0 +1,75 @@
+--- a/src/nouveau/vulkan/nvk_physical_device.c
++++ b/src/nouveau/vulkan/nvk_physical_device.c
+@@ -21,6 +21,7 @@
+ #include "util/detect_os.h"
+ #include "util/disk_cache.h"
+ #include "util/mesa-sha1.h"
++#include "util/u_debug.h"
+ 
+ #include "vk_android.h"
+ #include "vk_device.h"
+@@ -28,6 +29,7 @@
+ #include "vk_shader_module.h"
+ #include "vulkan/wsi/wsi_common.h"
+ 
++#include <string.h>
+ #include <sys/sysmacros.h>
+ 
+ #include "nv_push.h"
+@@ -1383,6 +1385,26 @@
+    return ROUND_DOWN_TO(sysmem_size_B * 3 / 4, 1 << 20);
+ }
+ 
++static bool
++nvk_advertise_mappable_vram(const struct nvk_physical_device *pdev)
++{
++   if (pdev->info.cls_eng3d < MAXWELL_A)
++      return false;
++
++   const char *mode = debug_get_option("NVK_BROOK_MAPPABLE_VRAM", "auto");
++   if (strcmp(mode, "on") == 0)
++      return true;
++   if (strcmp(mode, "off") == 0)
++      return false;
++
++   /* The private query identifies Brook's explicit aperture report.
++    * A zero free-space reading is valid even when the aperture is full.
++    * Other kernels retain NVK's stock memory types.
++    */
++   return !pdev->nvkmd->kmd_info.has_get_visible_available ||
++          pdev->info.bar_size_B > 0;
++}
++
+ static uint64_t
+ nvk_get_visible_heap_available(struct nvk_physical_device *pdev)
+ {
+@@ -1507,6 +1529,7 @@
+    }
+ 
+    if (pdev->info.vram_size_B > 0) {
++      const bool mappable = nvk_advertise_mappable_vram(pdev);
+       uint32_t vram_heap_idx = pdev->mem_heap_count++;
+       uint32_t bar_heap_idx = vram_heap_idx;
+       pdev->mem_heaps[vram_heap_idx] = (struct nvk_memory_heap) {
+@@ -1514,10 +1537,9 @@
+          .flags = VK_MEMORY_HEAP_DEVICE_LOCAL_BIT,
+       };
+ 
+-      if (pdev->info.bar_size_B > 0 &&
++      if (mappable && pdev->info.bar_size_B > 0 &&
+           (nvkmd->kmd_info.has_get_visible_available ||
+-           pdev->info.bar_size_B < pdev->info.vram_size_B) &&
+-          pdev->info.cls_eng3d >= MAXWELL_A) {
++           pdev->info.bar_size_B < pdev->info.vram_size_B)) {
+          bar_heap_idx = pdev->mem_heap_count++;
+          pdev->mem_heaps[bar_heap_idx] = (struct nvk_memory_heap) {
+             .size = pdev->info.bar_size_B,
+@@ -1536,7 +1558,7 @@
+          .heapIndex = vram_heap_idx,
+       };
+ 
+-      if (pdev->info.cls_eng3d >= MAXWELL_A) {
++      if (mappable) {
+          pdev->mem_types[pdev->mem_type_count++] = (VkMemoryType) {
+             .propertyFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT |
+                              VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |

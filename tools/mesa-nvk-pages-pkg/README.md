@@ -89,3 +89,75 @@ budget samples with `nv-gsp vm heap` while allocating and releasing known
 general and BAR buffers. A controlled producer/export/import sequence
 should retain usage until the final reference. This build and its host
 fixtures do not establish physical allocation success or game performance.
+
+## BG3 constant-buffer A/B
+
+Use this same trial ICD for both runs with identical graphics settings and
+`NVK_BROOK_LARGE_VA=1` on the 2 MiB kernel trial. Start a fresh BG3 process
+for each run. Use `NVK_BROOK_NO_BINDLESS_CBUF=0` for the control and
+`NVK_BROOK_NO_BINDLESS_CBUF=1` for the experiment. The switch defaults to
+off and participates in NVK's shader and pipeline cache identity. Warm
+each mode's cache before measuring the same scene.
+
+In the experimental mode, NVK stops promoting descriptor-backed UBO
+loads to indirect constant-buffer binds. It reads these descriptors
+from the shader in the ordinary address format. This preserves late
+descriptor updates and removes the synchronous MME fetch. Bindings whose
+address NVK already knows during command recording, such as dynamic UBO
+bindings, can still be emitted directly. Switching the descriptor format
+alone would leave the Turing MME's synchronous read in place.
+
+Compare long GPU jobs per frame, frame pacing and presents/s. Capture a
+short EXEC sample with each mode to verify the indirect binds disappear
+and compare total graphics work.
+
+## BG3 mappable-VRAM A/B
+
+`NVK_BROOK_MAPPABLE_VRAM` controls the discrete GPU's
+`DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT` type. The private visible-free
+GETPARAM distinguishes Brook's BAR capacity report from other kernels'
+reports. A successful query returning zero free bytes still identifies the
+capability.
+
+| Mode | Brook with BAR size zero | Brook with a nonzero BAR size |
+| --- | --- | --- |
+| `auto` (default) | VRAM and system heaps, two types | Separate BAR heap, three types |
+| `on` | Two heaps, three types, with the mappable type on VRAM | Separate BAR heap, three types |
+| `off` | VRAM and system heaps, two types | VRAM and system heaps, two types |
+
+With an unsupported private query, `auto` preserves stock classification.
+Tegra keeps its two device-local system-memory types. The fixture above
+compiles and tests the patched heap and type initialization, including
+BAR capacity equal to VRAM, an exhausted BAR pool, and pre-Maxwell GPUs.
+
+The pinned Mesa source builds buffer, image and generated-command type
+masks from `mem_type_count`. Image and imported-memory restrictions filter
+by flags. Device allocation resolves the selected type index into that
+type's heap and flags. The memory budget enumerates the heaps that were
+created. Common WSI iterates `memoryTypeCount` and filters each candidate
+by its flags. The system type moves from index 2 to 1 and the system heap
+moves from index 2 to 1 only when a separate BAR heap was present.
+
+This flag changes Vulkan's public types. NVK's direct allocations still
+reach Nouveau's kernel memory interface:
+
+- The sampled-image and sampler descriptor tables, host-updated descriptor
+  sets, event heap, zero page, mapped command-pool BOs and indirect execution
+  sets request local mappable allocations. Brook's legacy BAR-zero policy
+  can still place them in GART. Relevant source includes
+  `nvk_descriptor_table.c:71–73`, `nvk_descriptor_set.c:741–744`,
+  `nvk_device.c:179–181,252–255`, `nvk_cmd_pool.c:24–30` and
+  `nvk_indirect_execution_set.c:311–313`.
+- The queue push stream, upload staging stream and query results request
+  GART explicitly, in `nvk_mem_stream.c:32–35` and `nvk_query_pool.c:109–113`.
+  The shader heap uses CPU mappings only with a fully visible BAR and
+  otherwise uses the upload path (`nvk_device.c:242–248`). The legacy QMD
+  heap is mappable on pre-Maxwell-B devices (`nvk_device.c:259–264`).
+
+For the int29o daily A/B, extract the bundle under `/data/home/aq-mvram`,
+verify `SHA256SUMS`, and set `VK_DRIVER_FILES` to that folder's
+`nouveau_icd.x86_64.json`. Hold `NVK_BROOK_LARGE_VA`,
+`NVK_BROOK_NO_BINDLESS_CBUF`, graphics settings and the scene fixed.
+
+1. Start a fresh BG3 process with `NVK_BROOK_MAPPABLE_VRAM=on`. Measure frame rate and take an EXEC capture in the same scene.
+2. Repeat with `NVK_BROOK_MAPPABLE_VRAM=off`. Compare vertex and constant residency and frame rate, or record the Vulkan error if the application requires the removed type.

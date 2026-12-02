@@ -12,7 +12,11 @@ let
   }).overrideAttrs (old: {
     patches = (old.patches or [ ]) ++ [ ../mesa-venus-brook-pkg/x11-software-present-wait.patch ]
       ++ pkgs.lib.optional atomicPresent ../mesa-venus-brook-pkg/x11-software-present-atomic.patch
-      ++ pkgs.lib.optional largeVa ./prefer-large-va.patch ++ [ ./brook-memory-budget.patch ];
+      ++ pkgs.lib.optional largeVa ./prefer-large-va.patch ++ [
+        ./brook-memory-budget.patch
+        ./brook-mappable-vram.patch
+        ./no-bindless-cbuf.patch
+      ];
     # Pinned nixpkgs declares this output even with Dozen disabled.
     postInstall = old.postInstall + ''
       mkdir -p "$spirv2dxil"
