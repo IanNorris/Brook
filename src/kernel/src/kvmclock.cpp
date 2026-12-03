@@ -205,6 +205,7 @@ static bool ReadClockNs(uint64_t* result,bool stable)
     return false;
 }
 bool KvmClockReadStableNs(uint64_t* result) {return ReadClockNs(result,true);}
+bool KvmClockTryReadLocalNs(uint64_t* result) {return ReadClockNs(result,false);}
 uint64_t KvmClockReadNs() {
     if (!g_enabled || !g_pvti) return 0;
     const uint32_t cpu=ClockCpuIndex();

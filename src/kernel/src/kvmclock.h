@@ -58,5 +58,8 @@ uint64_t KvmClockReadNs();
 // bounds. Requires both CPUID stable-clock capability and the snapshot flag.
 // Failure leaves *result unchanged; there is no delivered-tick fallback.
 bool KvmClockReadStableNs(uint64_t* result);
+// A validated, bounded sample from this vCPU. Independent of the global
+// stability flag, so callers must not use it for cross-CPU exact deadlines.
+bool KvmClockTryReadLocalNs(uint64_t* result);
 
 } // namespace brook

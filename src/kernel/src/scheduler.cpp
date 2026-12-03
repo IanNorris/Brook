@@ -2301,12 +2301,15 @@ static void DoSwitch(Process* oldProc, Process* newProc, bool requeueOld = false
         }
     }
 
-    if (holdingReadyLock) RuntimeDispatchLocked(cpu, newProc);
-    else {
-        const uint64_t runtimeFlags = SchedLockAcquire(g_readyLock);
-        RuntimeDispatchLocked(cpu, newProc);
-        SchedLockRelease(g_readyLock, runtimeFlags);
-    }
+    const uint64_t runtimeFlags = holdingReadyLock ? 0 : SchedLockAcquire(g_readyLock);
+    RuntimeDispatchLocked(cpu, newProc);
+#if defined(BROOK_GPU_SUBMISSION_TIMING)
+    auto& deadline = newProc->highresWait;
+    const uint64_t deadlineIrqNs = deadline.irqNs;
+    const uint64_t deadlineReadyNs = deadline.readyNs;
+    if (deadlineIrqNs) deadline.irqNs = deadline.readyNs = 0;
+#endif
+    if (!holdingReadyLock) SchedLockRelease(g_readyLock, runtimeFlags);
     g_perCpu[cpu].currentProcess = newProc;
     PublishCpuOwner(cpu, newProc);
     if (newProc != g_perCpu[cpu].idleProcess)
@@ -2402,13 +2405,11 @@ static void DoSwitch(Process* oldProc, Process* newProc, bool requeueOld = false
     SmpSetCurrentCr3(cpu, newProc->savedCtx.cr3);
 
 #if defined(BROOK_GPU_SUBMISSION_TIMING)
-    auto& deadline = newProc->highresWait;
-    if (deadline.irqNs) {
+    if (deadlineIrqNs && deadlineReadyNs >= deadlineIrqNs) {
         uint64_t now;
-        if (deadline.readyNs >= deadline.irqNs && ApicReadHighresLocalClock(now) && now >= deadline.readyNs)
+        if (ApicReadHighresLocalClock(now) && now >= deadlineReadyNs)
             ProfilerTraceClientWait(newProc, FrameHighresWakeLatency,
-                                    deadline.readyNs - deadline.irqNs, now - deadline.readyNs);
-        deadline.irqNs = deadline.readyNs = 0;
+                                    deadlineReadyNs - deadlineIrqNs, now - deadlineReadyNs);
     }
 #endif
     ProfilerContextSwitch(oldProc, newProc);

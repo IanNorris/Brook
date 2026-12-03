@@ -227,6 +227,8 @@ int main() {
     initialize();CHECK(KvmClockReadStableNs(&result) && result==2600);
     page.tsc_shift=-1;CHECK(KvmClockReadStableNs(&result) && result==2150);
     page.flags=0;CHECK(!KvmClockReadStableNs(&result) && result==2150);
+    CHECK(KvmClockTryReadLocalNs(&result) && result==2150);
+    page.version=3;CHECK(!KvmClockTryReadLocalNs(&result) && result==2150);
     initialize();g_stableFeature=false;CHECK(!KvmClockReadStableNs(&result) && !samples);
     initialize();g_enabled=false;CHECK(!KvmClockReadStableNs(&result));
     initialize();page.version=3;CHECK(!KvmClockReadStableNs(&result) && !samples);

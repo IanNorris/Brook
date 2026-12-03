@@ -522,6 +522,7 @@ extern "C" void LapicTimerHandlerInner(uint64_t interruptedRip, uint64_t interru
     }
 
     bool highresEoi = false;
+    bool highresClockUnstable = false;
     if (__atomic_load_n(&g_highresRequested, __ATOMIC_ACQUIRE)) {
         const uint32_t cpu = SmpCurrentCpuIndex();
         auto& clock = g_highresClock[cpu];
@@ -548,23 +549,26 @@ extern "C" void LapicTimerHandlerInner(uint64_t interruptedRip, uint64_t interru
                 if (ready) SchedulerHighresDispatchIdle(cpu);
                 return;
             }
-        } else if (clock.nextPeriodic || SchedulerHighresEarliest(cpu) != HighresNoDeadline) {
-            const bool wasDeadlineOnly = clock.nextPeriodic && clock.programmed < clock.nextPeriodic;
-            if (clock.nextPeriodic) {
-                // Disable precise admission on this CPU. The next periodic IRQ
-                // can switch back only after obtaining a stable clock sample.
-                clock = {};
-                LapicWrite(LapicReg::LVT_TIMER, LAPIC_TIMER_PERIODIC | LAPIC_TIMER_VECTOR);
-                LapicWrite(LapicReg::TIMER_INIT_CNT, g_timerTicksPerMs);
-            }
-            LapicWrite(LapicReg::EOI, 0);
-            highresEoi = true;
-            const bool ready = SchedulerHighresClockFallback(cpu);
-            if (wasDeadlineOnly) {
-                // A timer programmed before the periodic boundary cannot
-                // supply a scheduler tick when there is no elapsed timestamp.
-                if (ready) SchedulerHighresDispatchIdle(cpu);
-                return;
+        } else {
+            highresClockUnstable = true;
+            if (clock.nextPeriodic || SchedulerHighresEarliest(cpu) != HighresNoDeadline) {
+                const bool wasDeadlineOnly = clock.nextPeriodic && clock.programmed < clock.nextPeriodic;
+                if (clock.nextPeriodic) {
+                    // Disable precise admission; a periodic IRQ can switch
+                    // back only after obtaining a stable clock sample.
+                    clock = {};
+                    LapicWrite(LapicReg::LVT_TIMER, LAPIC_TIMER_PERIODIC | LAPIC_TIMER_VECTOR);
+                    LapicWrite(LapicReg::TIMER_INIT_CNT, g_timerTicksPerMs);
+                }
+                LapicWrite(LapicReg::EOI, 0);
+                highresEoi = true;
+                const bool ready = SchedulerHighresClockFallback(cpu);
+                if (wasDeadlineOnly) {
+                    // A deadline-only IRQ cannot supply a scheduler tick
+                    // when there is no elapsed timestamp.
+                    if (ready) SchedulerHighresDispatchIdle(cpu);
+                    return;
+                }
             }
         }
     }
@@ -592,7 +596,18 @@ extern "C" void LapicTimerHandlerInner(uint64_t interruptedRip, uint64_t interru
         if (__atomic_load_n(&g_tickSource, __ATOMIC_ACQUIRE)==TickIrqs)
             ApicInitElapsedClock();
     }
-    if (__atomic_load_n(&g_tickSource, __ATOMIC_ACQUIRE)!=TickIrqs) {
+    const auto source = __atomic_load_n(&g_tickSource, __ATOMIC_ACQUIRE);
+    if (source == TickPvclock && highresClockUnstable && SmpCurrentCpuIndex() == 0) {
+        // The BSP's own versioned pvclock record can still supply coarse
+        // ticks if KVM only revoked the cross-vCPU stability guarantee. Use
+        // the BSP boot origin and publish only monotonic samples; invalid
+        // data, unlike a missing stability flag, cannot advance the clock.
+        uint64_t now, sample;
+        if (KvmClockTryReadLocalNs(&now) && TickClockElapsedMs(g_tickOriginNs, g_tickOriginMs, now, &sample))
+            TickClockPublishFloor(&g_lapicTickCount, sample);
+        else
+            ApicTickCount();
+    } else if (source != TickIrqs) {
         ApicTickCount();
     } else if (cpuId == 0) {
         const uint64_t previous = __atomic_load_n(&g_lapicTickCount, __ATOMIC_ACQUIRE);
