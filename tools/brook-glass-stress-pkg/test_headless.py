@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 """Bounded Linux host regression for the real headless worker lifecycle."""
 
+import fcntl
 import json
 import os
 from pathlib import Path
 import resource
+import select
 import signal
 import subprocess
 import sys
@@ -85,6 +87,29 @@ def check_spawn_limits(command):
         print("constrained process count", report["spawn_failures"])
 
 
+def check_controlled_output(command, output, drain):
+    args = command + ["--control", "--stream", "--preset", "storm", "--priority", "wide-spread",
+                      "--duration", "8", "--json", str(output)]
+    with subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                          stderr=subprocess.PIPE, text=True) as runner:
+        assert fcntl.fcntl(runner.stdout, fcntl.F_SETPIPE_SZ, 4096) == 4096
+        assert select.select([runner.stdout], [], [], 3)[0], "no running sample"
+        if drain:
+            runner.send_signal(signal.SIGTERM)
+            time.sleep(.020)  # Keep the first record queued while terminal output begins.
+            rows = [json.loads(line) for line in runner.stdout]
+            assert runner.wait(timeout=2) == 0, runner.stderr.read()
+            assert rows[0]["reason"] == "running" and rows[-1]["reason"] == "stopped", rows
+            assert rows[-1]["priority_bands"][-1]["wake_histogram"], rows[-1]
+        else:
+            assert runner.wait(timeout=5) == 1
+            assert "controller did not drain output" in runner.stderr.read()
+        report = json.loads(output.read_text())
+        assert report["reason"] == ("stopped" if drain else "output-backpressure"), report
+        check_reaped(report)
+        print("slow reader" if drain else "stopped reader", report["reason"], report["stop_ms"])
+
+
 def main():
     executable = str(Path(sys.argv[1]).resolve())
     command = [executable, "--headless"]
@@ -124,6 +149,8 @@ def main():
         bad = subprocess.run(command + ["--duration", "1801"], capture_output=True, text=True)
         assert bad.returncode == 2 and "1800" in bad.stderr, bad
         check_spawn_limits(command)
+        check_controlled_output(command, output, drain=True)
+        check_controlled_output(command, output, drain=False)
 
         # A stopped run produces live data, then the terminal sample. Measure
         # all the way from the external signal through process exit.

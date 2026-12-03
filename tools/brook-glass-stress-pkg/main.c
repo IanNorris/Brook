@@ -12,6 +12,7 @@
 #include <string.h>
 #include <sys/resource.h>
 #include <sys/utsname.h>
+#include <time.h>
 #include <unistd.h>
 
 static volatile sig_atomic_t stopped;
@@ -291,24 +292,88 @@ struct cli_state {
     struct stress_config *config;
     char command[96];
     unsigned used, revision;
-    bool discard, output_blocked;
+    bool controlled, discard, output_blocked;
 };
+
+static void output_failed(struct cli_state *cli)
+{
+    cli->output_blocked = true;
+    stopped = 1;
+}
 
 static void flush_output(struct cli_state *cli)
 {
-    if (fflush(stdout) == EOF || ferror(stdout)) {
-        cli->output_blocked = true;
-        stopped = 1;
+    if (fflush(stdout) == EOF || ferror(stdout))
+        output_failed(cli);
+}
+
+static int64_t monotonic_ms(void)
+{
+    struct timespec now;
+    if (clock_gettime(CLOCK_MONOTONIC, &now) != 0)
+        return -1;
+    return (int64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000;
+}
+
+static void send_record(struct cli_state *cli, const char *record, size_t size)
+{
+    if (cli->output_blocked)
+        return;
+    /* A reader may be healthy even though a terminal JSON record is larger
+       than the whole pipe. Keep ownership of the record until it drains or
+       this one absolute deadline expires, including signals and short writes. */
+    int64_t start = monotonic_ms();
+    int64_t deadline = start + 50;
+    while (size && start >= 0) {
+        ssize_t sent = write(STDOUT_FILENO, record, size);
+        const int error = sent < 0 ? errno : 0;
+        if (sent > 0) {
+            size -= (size_t)sent;
+            record += sent;
+            if (!size)
+                return;
+        } else if (!sent || (error != EINTR && error != EAGAIN && error != EWOULDBLOCK)) {
+            break;
+        }
+        int64_t now = monotonic_ms();
+        if (now < 0 || now >= deadline)
+            break;
+        if (sent < 0 && error != EINTR) {
+            struct pollfd channel = {.fd = STDOUT_FILENO, .events = POLLOUT};
+            int ready = poll(&channel, 1, (int)(deadline - now));
+            if (ready == 0 || (ready < 0 && errno != EINTR) ||
+                (channel.revents & (POLLERR | POLLHUP | POLLNVAL)))
+                break;
+        }
     }
+    if (size)
+        output_failed(cli);
 }
 
 static void stream_sample(const struct stress_sample *sample, void *context)
 {
     struct cli_state *cli = context;
-    if (!cli->output_blocked) {
+    if (cli->output_blocked)
+        return;
+    if (!cli->controlled) {
         write_sample(stdout, cli->config, sample);
         flush_output(cli);
+        return;
     }
+    char *record = NULL;
+    size_t size = 0;
+    FILE *buffer = open_memstream(&record, &size);
+    if (buffer) {
+        write_sample(buffer, cli->config, sample);
+        bool failed = ferror(buffer);
+        if (fclose(buffer) == 0 && !failed)
+            send_record(cli, record, size);
+        else
+            output_failed(cli);
+    } else {
+        output_failed(cli);
+    }
+    free(record);
 }
 
 static int usage(FILE *file, int exit_code)
@@ -374,8 +439,8 @@ static int take_update(void *opaque, struct stress_live_update *update)
                 cli->revision = update->id;
                 return 1;
             }
-            puts("{\"control\":\"invalid\"}");
-            flush_output(cli);
+            const char invalid[] = "{\"control\":\"invalid\"}\n";
+            send_record(cli, invalid, sizeof(invalid) - 1);
             return 0;
         }
         if (ch == '\0' || cli->used == sizeof(cli->command) - 1)
@@ -396,11 +461,14 @@ static bool controller_closed(void *opaque)
 static void update_applied(void *opaque, const struct stress_live_update *update)
 {
     struct cli_state *cli = opaque;
-    if (cli->output_blocked) return;
-    printf("{\"control\":\"applied\",\"id\":%u,\"cpu_percent\":%u,"
-           "\"wakes_per_thread_s\":%u,\"interactive_percent\":%u}\n",
-           update->id, update->cpu_percent, update->wakes_per_second, update->interactive_percent);
-    flush_output(cli);
+    char record[160];
+    int length = snprintf(record, sizeof(record), "{\"control\":\"applied\",\"id\":%u,\"cpu_percent\":%u,"
+                          "\"wakes_per_thread_s\":%u,\"interactive_percent\":%u}\n",
+                          update->id, update->cpu_percent, update->wakes_per_second, update->interactive_percent);
+    if (length > 0 && (size_t)length < sizeof(record))
+        send_record(cli, record, (size_t)length);
+    else
+        output_failed(cli);
 }
 
 int main(int argc, char **argv)
@@ -494,7 +562,7 @@ int main(int argc, char **argv)
     const struct stress_control control = {
         .take = take_update, .applied = update_applied, .closed = controller_closed,
     };
-    struct cli_state cli = {.config = &config};
+    struct cli_state cli = {.config = &config, .controlled = controlled};
     int status = stress_run_controlled(&config, &stopped, stream ? stream_sample : NULL,
                                        &cli, &sample, controlled ? &control : NULL);
     if (status < 0)

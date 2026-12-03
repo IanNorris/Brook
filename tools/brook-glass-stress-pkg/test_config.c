@@ -198,11 +198,60 @@ static void test_rain_stats(void)
     assert(unlink(path) == 0 && unlink(link) == 0 && unlink(fifo) == 0 && rmdir(dir) == 0);
 }
 
+static void test_control_output(bool draining)
+{
+    int ends[2];
+    assert(pipe(ends) == 0);
+    assert(fcntl(ends[1], F_SETFL, O_NONBLOCK) == 0);
+    assert(fcntl(ends[1], F_SETPIPE_SZ, 4096) == 4096);
+    pid_t child = fork();
+    assert(child >= 0);
+    if (!child) {
+        close(ends[0]);
+        assert(dup2(ends[1], STDOUT_FILENO) == STDOUT_FILENO);
+        close(ends[1]);
+        struct stress_config config;
+        assert(stress_preset("storm", 2, &config) == 0);
+        struct stress_sample sample = {.reason="stopped", .core_count=320};
+        for (unsigned i = 0; i < sample.core_count; ++i)
+            sample.cores[i] = (struct stress_core){i, 10.5};
+        struct cli_state cli = {.config=&config, .controlled=true};
+        stream_sample(&sample, &cli);
+        _exit(cli.output_blocked || stopped ? 1 : 0);
+    }
+    assert(close(ends[1]) == 0);
+    if (draining) {
+        const struct timespec pause = {0, 12000000L};
+        nanosleep(&pause, NULL);
+        char line[32768];
+        size_t filled = 0;
+        for (;;) {
+            assert(filled < sizeof(line));
+            ssize_t got = read(ends[0], line + filled, sizeof(line) - filled);
+            assert(got >= 0);
+            if (!got)
+                break;
+            filled += (size_t)got;
+        }
+        assert(filled > 4096 && filled < sizeof(line));
+        line[filled] = '\0';
+        assert(!strncmp(line, "{\"settings\":", 12));
+        assert(strstr(line, "\"reason\":\"stopped\"") && strstr(line, "\"cpu\":319"));
+        assert(strchr(line, '\n') == line + filled - 1 && line[filled - 2] == '}');
+    }
+    int status = 0;
+    assert(waitpid(child, &status, 0) == child && WIFEXITED(status));
+    assert(WEXITSTATUS(status) == (draining ? 0 : 1));
+    assert(close(ends[0]) == 0);
+}
+
 int main(void)
 {
     test_online_cpus();
     test_proc_stats();
     test_rain_stats();
+    test_control_output(true);
+    test_control_output(false);
     struct stress_config config;
     char error[128];
     assert(stress_preset("storm", 12, &config) == 0);
