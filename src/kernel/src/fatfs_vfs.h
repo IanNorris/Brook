@@ -22,6 +22,8 @@ int FatFsPromoteRtxLoader(uint8_t pdrv, Device* device, const uint8_t expected[3
                           const uint8_t candidate[32]);
 int FatFsAcceptLegacyBootTrial(uint8_t pdrv, Device* device, uint64_t revision);
 int FatFsSetBootStickTrialKeep(uint8_t pdrv, Device* device, bool rearm);
+struct BootModuleFailureRecord;
+int FatFsRecordBootModuleFailure(uint8_t pdrv, Device* device, const BootModuleFailureRecord& record);
 int FatFsApproveBootCatalogEntry(uint8_t pdrv, Device* device, const BrookBootCatalogEntry& entry,
                                uint64_t date, uint32_t platform);
 int FatFsSetBootCatalogTrialKeep(uint8_t pdrv, Device* device, uint64_t id, uint64_t token, bool rearm);
@@ -105,6 +107,7 @@ int FatFsPrivateRecoveryCheckPinnedSlotHealth(FatPrivateMount*,const uint8_t (&d
 int FatFsPrivateRecoveryStartSlot(FatPrivateMount* mount, const BootGuardSlot& slot, uint32_t& starts);
 enum class GuardSlotCompletion { Confirmed, ProfileRejected, CheckedShutdown };
 int FatFsPrivateRecoveryFinishSlot(FatPrivateMount* mount, GuardSlotCompletion completion);
+int FatFsPrivateRecoveryBootModuleFailure(FatPrivateMount*, BootModuleFailureRecord&, bool write);
 // Call only on the checked, private ESP before publishing the desktop mount.
 int FatFsPrivateRecoveryPinAcShutdown(FatPrivateMount* mount,AcShutdownRecord& previous);
 // Shutdown coordinator only, after checked filesystem sync and clean readback.

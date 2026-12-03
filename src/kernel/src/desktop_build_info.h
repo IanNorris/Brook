@@ -80,6 +80,43 @@ struct DesktopBuildInfo {
     DesktopBuildCatalog catalog;
 };
 
+// RTX file sets encode the manifest's short assembly commit and tag in the
+// payload ID. Using the running initrd's ID keeps the title correct after PREV.
+inline void DesktopBuildPopupTitle(const DesktopBuildInfo& info, char (&title)[BuildIdCapacity])
+{
+    unsigned used = 0;
+    const auto add = [&](const char* text, unsigned limit = BuildIdCapacity) {
+        for (unsigned i = 0; i < limit && text[i] && used + 1 < sizeof(title); ++i)
+            title[used++] = text[i];
+        title[used] = 0;
+    };
+    add("Build");
+    constexpr char prefix[] = "brook-rtx-smoke-";
+    for (unsigned i = 0; i + 1 < sizeof(prefix); ++i)
+        if (info.id[i] != prefix[i]) return;
+    const char* commit = info.id + sizeof(prefix) - 1;
+    for (unsigned i = 0; i < 8; ++i) {
+        const char c = commit[i];
+        if ((c < '0' || c > '9') && (c < 'a' || c > 'f')) return;
+    }
+    const char* suffix = commit + 8;
+    if (*suffix && *suffix != '-') return;
+    if (info.initrd.dirty && suffix[0] == '-' && suffix[1] == 'd' &&
+        suffix[2] == 'i' && suffix[3] == 'r' && suffix[4] == 't' && suffix[5] == 'y')
+        suffix += 6;
+    const char* slug = *suffix == '-' ? suffix + 1 : suffix;
+    const bool trial = info.catalog.state == DesktopBuildCatalog::State::Trial ||
+        (info.catalog.state == DesktopBuildCatalog::State::Saving && info.catalog.accepting);
+    add(": ");
+    if (*slug) {
+        add(slug, 48);
+        if (!trial) add(" (");
+    }
+    if (!*slug || !trial) add(commit, 8);
+    if (*slug && !trial) add(")");
+    if (trial) add(" · trial");
+}
+
 inline bool DesktopBuildCommitValid(const char* text, unsigned length) {
     if (length != 40 && length != 64) return false;
     for (unsigned i = 0; i < length; ++i) {

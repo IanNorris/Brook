@@ -242,7 +242,8 @@ static int64_t NvRendererHandoff(uint64_t op, uint64_t arg)
         return features::Matches(BootFeatureOverride("nv-glass-regional-draw", features::Platform::Nvidia), "on") ? 1 : 0;
     }
     if (op == BROOK_GPU_HANDOFF_NV_FULLSCREEN_CAP || op == BROOK_GPU_HANDOFF_NV_FULLSCREEN_COPY ||
-        op == BROOK_GPU_HANDOFF_NV_FULLSCREEN_HEAD_COPY) {
+        op == BROOK_GPU_HANDOFF_NV_FULLSCREEN_HEAD_COPY ||
+        op == BROOK_GPU_HANDOFF_NV_FULLSCREEN_BLOCK_COPY) {
         constexpr char flag[] = "nv-glass-fullscreen-copy";
         const auto request = BootFeatureOverride(flag, features::Platform::Nvidia);
         const bool enabled = features::Matches(request, "on");
@@ -254,8 +255,16 @@ static int64_t NvRendererHandoff(uint64_t op, uint64_t arg)
         if (!enabled) return -ENODEV;
         BrookGpuNvFullscreenCopy copy{};
         uint32_t output=NvGlassAnyOutput;
-        uint64_t baseline=0;
-        if(op==BROOK_GPU_HANDOFF_NV_FULLSCREEN_HEAD_COPY){
+        uint64_t baseline=0,modifier=0;
+        if(op==BROOK_GPU_HANDOFF_NV_FULLSCREEN_BLOCK_COPY){
+            BrookGpuNvFullscreenBlockCopy target{};
+            if(!CopyFromUser(&target,arg,sizeof(target)))return -EFAULT;
+            if(target.head.reserved || target.head.output>=OutputMax || !target.modifier)return -EINVAL;
+            copy=target.head.copy;
+            output=target.head.output;
+            baseline=target.head.baseline;
+            modifier=target.modifier;
+        } else if(op==BROOK_GPU_HANDOFF_NV_FULLSCREEN_HEAD_COPY){
             BrookGpuNvFullscreenHeadCopy target{};
             if(!CopyFromUser(&target,arg,sizeof(target)))return -EFAULT;
             if(target.reserved || target.output>=OutputMax)return -EINVAL;
@@ -270,7 +279,7 @@ static int64_t NvRendererHandoff(uint64_t op, uint64_t arg)
         FdRef source(proc, copy.primeFd);
         if (!source || source->type != FdType::NvPrime || !source->handle) return -EBADF;
         return CompositorPresentNvGlass(owner, copy.display, source->handle, copy.width, copy.height,
-                                        copy.stride, copy.window, copy.incarnation, nullptr, output, baseline);
+                                        copy.stride, copy.window, copy.incarnation, nullptr, output, baseline, modifier);
     }
     BrookGpuNvPresent wire{};
     NvGlassDamageUpdate damage{};
@@ -312,6 +321,8 @@ static int64_t NvRendererHandoff(uint64_t op, uint64_t arg)
 int64_t sys_brook_gpu_handoff_ctl(uint64_t op,uint64_t arg,uint64_t a,uint64_t b,uint64_t c,uint64_t d)
 {
 #if defined(BROOK_NV_DISPLAY) && !defined(BROOK_HOST_TEST)
+    if (op == BROOK_GPU_HANDOFF_NV_IMPORT_CACHE)
+        return arg || a || b || c || d ? -EINVAL : NvAuxSharedLock()->ImportCacheEnabled();
     if (op == BROOK_GPU_HANDOFF_NV_VBLANK_PHASE) {
         if (a || b || c || d) return -EINVAL;
         constexpr char flag[] = "nv-glass-vblank-clock";
@@ -340,6 +351,7 @@ int64_t sys_brook_gpu_handoff_ctl(uint64_t op,uint64_t arg,uint64_t a,uint64_t b
         op == BROOK_GPU_HANDOFF_NV_FULLSCREEN_CAP || op == BROOK_GPU_HANDOFF_NV_FULLSCREEN_COPY ||
         op == BROOK_GPU_HANDOFF_NV_REGIONAL_DRAW_CAP || op == BROOK_GPU_HANDOFF_NV_PRESENT_REGIONAL ||
         op == BROOK_GPU_HANDOFF_NV_FULLSCREEN_HEAD_COPY || op == BROOK_GPU_HANDOFF_NV_PRESENT_REGIONAL_RECTS ||
+        op == BROOK_GPU_HANDOFF_NV_FULLSCREEN_BLOCK_COPY ||
         op == BROOK_GPU_HANDOFF_NV_FLIP_LOG)
         return a || b || c || d ? -EINVAL : NvRendererHandoff(op, arg);
 #endif

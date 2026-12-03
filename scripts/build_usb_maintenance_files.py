@@ -4,6 +4,7 @@
 Use the pinned dev shell. This writes only the requested output and build
 directories. To migrate the stick, use migrate_usb_maintenance.py separately.
 """
+from boot_module_requirements import validate_initrd
 import argparse
 import json
 import os
@@ -92,6 +93,7 @@ def build(output, build_root, shared, operators, payload_id, epoch):
         if any("::/ETC/" + name in remaining for name in REMOVED):
             raise ValueError("Unexpected desktop or USB-reset selector in the initrd")
         put(image, "BOOT/INIT.RC", INIT)
+        validate_initrd(image)
         put(image, "ETC/build-provenance", provenance)
         helpers = embed_update_helpers(pair, kernel_build, operator_input)
         if any(fat_read(image, "ETC/" + name) != content for name, content in maintenance.items()):

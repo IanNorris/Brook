@@ -3,6 +3,7 @@
 #include "../../shared/update/boot_catalog_approval.h"
 #include "path_buffer.h"
 #include "fatfs_vfs.h"
+#include "boot_modules.h"
 #include "../../shared/update/feature_flag_boot.h"
 #include "../../shared/update/feature_flag_journal_io.h"
 #include "../../shared/update/feature_flag_history.h"
@@ -1521,6 +1522,20 @@ static bool PrivateCatalogWrite(const char* path, const uint8_t* bytes, UINT len
         const auto closed = f_close(&file);
         return result == FR_OK && count == length ? closed : FR_DISK_ERR;
     }) == FR_OK;
+}
+
+int FatFsRecordBootModuleFailure(uint8_t pdrv, Device* device, const BootModuleFailureRecord& record) {
+    if (pdrv >= FF_VOLUMES || pdrv > 9) return -FVFS_EINVAL;
+    return WithPrivateFeatureFat(pdrv, device, [&](FeatureFatJournal& files) {
+        char path[] = "0:/BOOTFAIL.BIN";
+        path[0] += pdrv;
+        const auto* bytes = reinterpret_cast<const uint8_t*>(&record);
+        uint8_t check[sizeof(record) + 1]{};
+        UINT count = 0;
+        return PrivateCatalogWrite(path, bytes, sizeof(record)) && FeatureFatJournal::Flush(&files) &&
+            PrivateBootReadSmall(path, check, sizeof(check), count) == FR_OK &&
+            count == sizeof(record) && !memcmp(bytes, check, sizeof(record)) ? 0 : -FVFS_EIO;
+    });
 }
 
 static int PublishBootCatalogDesktopLocked(FeatureFatJournal& files, uint32_t platform,
@@ -3324,6 +3339,27 @@ namespace {
 using AcShutdownSectorIo = FixedRecoverySectorIo<AcShutdownSlots>;
 static_assert(AcShutdownSectorIo::SectorBytes == AcShutdownSectorBytes);
 }
+int FatFsPrivateRecoveryBootModuleFailure(FatPrivateMount* session, BootModuleFailureRecord& record, bool write)
+{
+    if (!session || !session->mount || !session->inspectionSucceeded || !session->journalReady)
+        return -FVFS_EINVAL;
+    const uint8_t drive = session->mount->pdrv;
+    char path[] = "0:/BOOTFAIL.BIN";
+    path[0] += drive;
+    const auto* bytes = reinterpret_cast<const uint8_t*>(&record);
+    uint8_t stored[sizeof(record) + 1]{};
+    UINT count = 0;
+    KMutexLock(&g_fatLock);
+    const bool written = !write || (PrivateCatalogWrite(path, bytes, sizeof(record)) && FatFsFlushDrive(drive) == 0);
+    const bool read = written && PrivateBootReadSmall(path, stored, sizeof(stored), count) == FR_OK &&
+        count == sizeof(record);
+    KMutexUnlock(&g_fatLock);
+    if (!read) return -FVFS_EIO;
+    if (write) return memcmp(bytes, stored, sizeof(record)) ? -FVFS_EIO : 0;
+    memcpy(&record, stored, sizeof(record));
+    return 0;
+}
+
 int FatFsPrivateRecoveryPinAcShutdown(FatPrivateMount* session,AcShutdownRecord& previous)
 {
     previous={};

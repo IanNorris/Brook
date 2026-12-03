@@ -132,6 +132,9 @@ add_host_test(test_boot_status_text)
 target_compile_options(test_boot_status_text PRIVATE "-iquote${BROOK_ROOT}/src/kernel/src" "-iquote${BROOK_ROOT}/src/shared")
 add_host_test(test_live_store_record)
 target_compile_options(test_live_store_record PRIVATE "-iquote${BROOK_ROOT}/src/kernel/src")
+add_host_test(test_nv_aux_lock)
+target_compile_options(test_nv_aux_lock PRIVATE "-iquote${BROOK_ROOT}/src/kernel/src")
+set_tests_properties(test_nv_aux_lock PROPERTIES LABELS stress TIMEOUT 30)
 add_host_test(test_nv_aux_reply)
 target_compile_options(test_nv_aux_reply PRIVATE "-iquote${BROOK_ROOT}/src/kernel/src")
 add_host_test(test_nv_dp_link_watch)
@@ -723,6 +726,9 @@ target_compile_options(test_loopback PRIVATE
 )
 add_host_test(test_user_sched)
 target_compile_options(test_user_sched PRIVATE "-iquote${BROOK_ROOT}/src/kernel/src")
+# int30p: sched_yield fast path and SMT-aware idle placement (+ dispatch model).
+add_host_test(test_sched_cpu_select)
+target_compile_options(test_sched_cpu_select PRIVATE "-iquote${BROOK_ROOT}/src/kernel/src")
 add_host_test(test_sched_policy
     "${BROOK_ROOT}/src/kernel/src/sched_policy.cpp"
 )

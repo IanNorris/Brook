@@ -624,6 +624,7 @@ bool WmTrayTooltipGetRect(uint32_t screenW, uint32_t screenH, int32_t mx, int32_
 // Hit-test the taskbar. Returns the window index if a button was clicked, -1 otherwise.
 void WmLaunchFeedbackPoll();
 void WmTaskbarPendingClick(int target);
+void WmTaskbarLaunchAnother(int32_t x, int32_t y, uint32_t screenW, uint32_t screenH);
 bool WmLaunchBusy();
 
 int WmTaskbarHitTest(int32_t mx, int32_t my, uint32_t screenW, uint32_t screenH);

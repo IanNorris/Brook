@@ -30,6 +30,7 @@ What the payload binds or touches (everything else is never probed):
 Writes only the new --output directory and --build-root. Run in nix-shell from
 a clean checkout. Never pass a private seed: --operators takes public keys.
 """
+from boot_module_requirements import validate_initrd
 import argparse
 import time
 import hashlib
@@ -71,9 +72,10 @@ LOADER_FLAGS = {
     'BROOK_BUILD_RECOVERY_PROBE': 'OFF',
 }
 KERNEL_CONSOLE_SHORTCUT = 'BOOT/SHORTCUTS/KCONSOLE.RC'
-DRIVERS = ('xhci', 'i219')
+DRIVERS = ('xhci', 'i219', 'sched_eevdf')
 I219_STAGES = {'probe': (), 'attach': ('i219-attach',), 'reset': ('i219-reset',)}
-MARKERS = ('usb-read-only', 'audio-muted', 'hw-inventory', 'boot-status', 'boot-stick-update')
+MARKERS = ('usb-read-only', 'audio-muted', 'hw-inventory', 'boot-status', 'boot-stick-update',
+           'sched-policy-eevdf')
 # Exact /etc contents allowed in the initrd (lower-case FAT names).
 ETC_ALLOWED = {*MARKERS, 'i219-attach', 'i219-reset', 'i219-poll', 'hardware-payload-id', 'resolv.conf', 'machine-id', 'ssl',
                'keyboard-layout', 'timezone', 'brook-tz-offsets', 'localtime',
@@ -103,7 +105,7 @@ ETC_ALLOWED = {*MARKERS, 'i219-attach', 'i219-reset', 'i219-poll', 'hardware-pay
                # the retained /etc/hosts seed container runtimes bind (make_initrd.sh)
                'hosts',
                # trial: Glass waits this many ms after its render fence before presenting
-               'nv-glass-settle-ms',
+               'nv-glass-settle-ms', 'nv-glass-import-cache',
                # trial: waylandd's minimum interval between Xwayland frame callbacks (microseconds)
                'waylandd-xwayland-frame-min-us'}
 # --tcp-markers: the experimental windowed TCP sender (docs/tcp-sender-pipeline-plan.md), the
@@ -120,7 +122,6 @@ ETC_ALLOWED.update(('brook-release-notes', 'build-provenance'))
 # fail to start and the kernel console, bridge and remote update stay usable.
 DESKTOP_RC = b'''set wm
 set vfb none
-sched eevdf
 run --service --once --console --uid 1000 /nix/profile/bin/hardware-dbus
 run --service --once --console --uid 1000 /nix/profile/bin/hardware-message
 run --service --once --console /nix/profile/bin/waylandd
@@ -387,6 +388,8 @@ def embed_nv_glass(args, initrd, rc):
     dependencies = run(['nix-store', '--query', '--requisites', package, mesa],
                        stdout=subprocess.PIPE, text=True).stdout.splitlines()
     fat_write(initrd, 'ETC/nv-glass', b'1\n')
+    if args.nv_glass_import_cache_default:
+        fat_write(initrd, 'ETC/nv-glass-import-cache', b'1\n')
     if args.nv_glass_priority:
         fat_write(initrd, 'ETC/nv-glass-priority', b'1\n')
     if getattr(args, 'nv_glass_settle_ms', 0):
@@ -755,6 +758,7 @@ def build(args):
         nv_gsp_fw = {'root': f'{fw}/lib/firmware', 'source': 'store', 'store_sha256': store['sha256']}
     init_rc.write_bytes(init_rc_bytes)
     run(['mcopy', '-o', '-i', initrd, init_rc, '::BOOT/INIT.RC'])
+    validate_initrd(initrd)
     helpers = build_helpers(args.build_root, initrd, operators, signer_hex, usb_profiles=bool(args.usb_system))
     etc = etc_listing(initrd)
     unexpected = sorted(set(etc) - ETC_ALLOWED)
@@ -767,6 +771,8 @@ def build(args):
         raise SystemExit("Initrd lock-watch marker differs from the requested setting")
     if ('brook-notifications' in etc) != getattr(args, 'brook_notifications', False):
         raise SystemExit('Initrd notifications marker differs from the requested trial setting')
+    if ('nv-glass-import-cache' in etc) != args.nv_glass_import_cache_default:
+        raise SystemExit('NVIDIA Glass import-cache marker mismatch')
     if ('nv-glass-priority' in etc) != args.nv_glass_priority:
         raise SystemExit('Initrd Glass priority marker differs from the requested trial setting')
     link_watch = getattr(args, 'nv_dp_link_watch', False)
@@ -959,6 +965,8 @@ def parse_args(argv=None):
                    help='disable backdrop blur for a matched RTX Glass timing control')
     p.add_argument("--lock-watch", action="store_true",
                    help="record long kernel lock holds and acquisition stacks during a diagnostic trial")
+    p.add_argument('--nv-glass-import-cache-default', action='store_true',
+                   help='default to retained NVIDIA Glass GPU imports in this set')
     p.add_argument('--nv-glass-priority', action='store_true',
                    help='try high interleave and a short slice for authenticated RTX Glass rendering')
     p.add_argument('--nv-glass-icd', type=Path, metavar='NVK_ICD_JSON',
@@ -1139,6 +1147,8 @@ def parse_args(argv=None):
         p.error('--nv-glass-source requires --nv-glass')
     if args.nv_glass_no_blur and not args.nv_glass:
         p.error('--nv-glass-no-blur requires --nv-glass')
+    if args.nv_glass_import_cache_default and not args.nv_glass:
+        p.error('--nv-glass-import-cache-default requires --nv-glass')
     if args.nv_glass_priority and not args.nv_glass:
         p.error('--nv-glass-priority requires --nv-glass')
     if args.nv_drm_gart_l2cache and not args.nv_drm:

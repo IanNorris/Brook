@@ -56,7 +56,8 @@ enum class CompositorBlurReason : uint32_t {
     CapsOwnerMismatch,  // lease held by a process that did not report caps
     CapsBitClear,       // the lease holder reported no blur
     LeaseLapsed,        // caps registered, but the lease expired
-    NoRenderer,         // no lease and no renderer caps
+    NoRenderer,         // no attached renderer or no renderer capabilities
+    RendererGrace,      // same attached NVIDIA renderer within material-only hysteresis
     Count
 };
 static constexpr uint32_t COMPOSITOR_BLUR_CHANGE_RING=16;
@@ -66,6 +67,9 @@ struct CompositorBlurDiagnostics {
     CompositorBlurChange ring[COMPOSITOR_BLUR_CHANGE_RING];
     uint64_t cpuFramesOverRenderer;   // software flips while renderer caps were registered
     uint64_t leaseLiveRenewals;       // leases extended by a refused-but-reserving renderer
+    uint64_t materialFlipsPerMinute; // visible Glass/opaque changes in 60 one-second buckets
+    uint64_t materialGraceMs;       // zero without an NVIDIA display build
+    bool materialGraceActive;
 };
 CompositorBlurDiagnostics CompositorReadBlurDiagnostics();
 // One compositor path when a GPU is present (glass_cpu_policy.h): CPU-path frames by verdict
@@ -301,7 +305,8 @@ int64_t CompositorPresentNvGlass(uint64_t owner, uint64_t display, void* prime,
                                  uint32_t width, uint32_t height, uint32_t stride,
                                  uint32_t fullscreenWindow = 0, uint64_t incarnation = 0,
                                  const NvGlassDamageUpdate* damage = nullptr,
-                                 uint32_t fullscreenOutput = NvGlassAnyOutput, uint64_t fullscreenBaseline = 0);
+                                 uint32_t fullscreenOutput = NvGlassAnyOutput, uint64_t fullscreenBaseline = 0,
+                                 uint64_t fullscreenModifier = 0);
 #endif
 bool CompositorRefreshClientScanoutLease(uint64_t owner);
 

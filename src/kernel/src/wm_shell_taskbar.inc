@@ -782,8 +782,10 @@ static void WmCaptureBuildCatalog(DesktopBuildCatalog& out)
     out.canAccept = !g_catalogBusy && snap.running && snap.running == snap.active && snap.trial;
     out.canApprove = !g_catalogBusy && snap.runningVerified && !snap.approvedDate;
     const auto approvedDate = snap.approvedDate;
-    out.state = g_catalogSaving ? Catalog::State::Saving : g_catalogBusy ? Catalog::State::Loading :
-                !snap.running ? Catalog::State::Unavailable : snap.running != snap.active ? Catalog::State::Previous :
+    const auto pending = BootStickBootedTrial() ? Catalog::State::Trial :
+                         g_catalogBusy ? Catalog::State::Loading : Catalog::State::Unavailable;
+    out.state = g_catalogSaving ? Catalog::State::Saving : g_catalogBusy || !snap.running ? pending :
+                snap.running != snap.active ? Catalog::State::Previous :
                 snap.trial ? Catalog::State::Trial : Catalog::State::Confirmed;
     const char* message = g_catalogMessage;
     if (!message && out.page == Catalog::Page::List && !out.count)
@@ -2057,6 +2059,33 @@ int WmTaskbarHitTest(int32_t mx, int32_t my, uint32_t screenW, uint32_t screenH)
 static const LauncherItem* TaskbarWindowItem(const Window& window, const LauncherSnapshot& catalog)
 {
     return FindLauncherWindowItem(catalog.items, catalog.count, window.taskbarCatalogId, window.appId);
+}
+
+void WmTaskbarLaunchAnother(int32_t x, int32_t y, uint32_t sw, uint32_t sh)
+{
+    if (WmTaskbarHidden() || WmWindowMenuOpen()) return;
+    const auto layout = GetTaskbarLayout(sw, sh);
+    int target = -1;
+    for (int i = 0; i < layout.count; ++i) {
+        if (!layout.buttons[i].contains(x, y)) continue;
+        target = layout.indices[i];
+        break;
+    }
+    const int pin = TaskbarPinIndex(target);
+    if (pin < 0 && (target < 0 || target >= int(WM_MAX_WINDOWS))) return;
+    LauncherReadGuard reader;
+    const auto& catalog = reader.get();
+    const LauncherItem* item = nullptr;
+    if (pin >= 0) item = TaskbarPinItem(catalog, unsigned(pin));
+    else {
+        VfbGuard guard;
+        const auto& window = g_windows[target];
+        if (window.proc && window.visible) item = TaskbarWindowItem(window, catalog);
+    }
+    if (!item) return;
+    uint64_t token = 0;
+    bool coalesced = false;
+    AdmitLauncherItem(catalog, int(item - catalog.items), false, &token, &coalesced, true);
 }
 
 bool WmTaskbarStatsContains(int32_t x, int32_t y, uint32_t sw, uint32_t sh)

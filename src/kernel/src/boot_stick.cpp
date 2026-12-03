@@ -5,6 +5,7 @@
 // grants is a USB write window over the one partition the firmware loaded
 // this boot from, and only between ARM(RW) and DISARM.
 #include "boot_stick.h"
+#include "boot_modules.h"
 #include "ahci_system_volume.h"
 #include "guard_checker_runner.h"
 #include "boot_catalog_desktop.h"
@@ -784,6 +785,7 @@ static int WithPrivateFeatureEsp(Operation operation, bool finalSync = false) {
 }
 
 int BootStickChangeCatalogDesktop(const BootCatalogDesktopRequest& request, bool& restart) {
+    if (request.action == BootCatalogDesktopAction::Accept && BootModuleFailed()) return -5;
     restart = false;
     if (!BootStickCatalogCanSwitch() && BootStickCatalogDesktopAvailable() &&
         request.action == BootCatalogDesktopAction::Accept &&
@@ -919,6 +921,21 @@ bool BootStickBootedTrial() {
         g_enabled && g_stickPresent && g_stick.trial == BROOK_STICK_TRIAL_STARTED &&
         (g_stick.set == BROOK_STICK_ROOT ||
          (g_stick.set == 4 && g_catalog.platform == BROOK_BOOT_CATALOG_RTX && g_catalog.trial));
+}
+
+bool BootStickModuleFailureReadable() {
+    return g_enabled && g_stickPresent && g_stick.volumeValid &&
+        (g_stick.set == BROOK_STICK_PREV || (g_stick.set == 4 && !g_catalog.trial));
+}
+
+int BootStickRecordModuleFailure(const BootModuleFailureRecord& record) {
+    if (!BootStickBootedTrial()) return -19;
+    KMutexLock(&g_lock);
+    const int result = WithPrivateFeatureEsp([&](uint8_t drive, Device* partition) {
+        return FatFsRecordBootModuleFailure(drive, partition, record);
+    });
+    KMutexUnlock(&g_lock);
+    return result;
 }
 
 bool BootStickReadTrialPrevious(char (&out)[48]) {
@@ -1118,7 +1135,8 @@ int BootStickIoctl(uint32_t cmd, uint64_t arg, bool (*copyOut)(uint64_t, const v
     KMutexLock(&g_lock);
     int result = -25;
     if (cmd == BROOK_IOCTL_BOOT_STICK_ARM) {
-        result = (arg == BROOK_BOOT_STICK_RO || arg == BROOK_BOOT_STICK_RW) ? ArmLocked(uint32_t(arg)) : -22;
+        result = arg == BROOK_BOOT_STICK_RW && BootStickBootedTrial() && BootModuleFailed() ? -5 :
+            (arg == BROOK_BOOT_STICK_RO || arg == BROOK_BOOT_STICK_RW) ? ArmLocked(uint32_t(arg)) : -22;
     } else if (cmd == BROOK_IOCTL_BOOT_STICK_DISARM) {
         result = DisarmLocked();
     } else if (cmd == BROOK_IOCTL_BOOT_STICK_STORE_OPEN) {

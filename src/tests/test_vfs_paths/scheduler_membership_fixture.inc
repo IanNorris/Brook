@@ -26,7 +26,9 @@ void UserPublishTaskLocked(Process*) {assert(g_readyLock.held);}
 void ReadyQueueInsertLocked(Process*) {assert(g_readyLock.held);queued=true;}
 void ReadyQueueRemoveLocked(Process*) {assert(g_readyLock.held);queued=false;}
 void SchedulerRecordAsLive(Process*,uint16_t,uint16_t,uint32_t,uint32_t,int32_t,int) {assert(g_allProcLock.held);}
-void KickIdleCpu() {assert(!schedulerLockDepth);}
+struct WakeHint {};
+WakeHint SchedulerWakeHint(Process*) {return {};}
+void KickIdleCpu(WakeHint) {assert(!schedulerLockDepth);}
 void ReparentDeadGroupLocked(uint16_t) {assert(g_allProcLock.held);}
 void PosixTimersCleanup(Process*,bool) {assert(!schedulerLockDepth);}
 void SysvSemExit(Process*) {assert(!schedulerLockDepth);}

@@ -10,6 +10,21 @@ int main(){
         CHECK(legacy.Begin(1,0,"Legacy shortcut","","")==slot);
         CHECK(legacy.Begin(2,0,"Different shortcut","","")!=slot);
     }
+    {
+        LaunchFeedbackTable instances;
+        bool created = false;
+        const auto first = instances.Begin(0, 0, "Editor", "editor", "brook-run",
+                                           "org.editor", "editor.desktop", &created, 1);
+        CHECK(first >= 0 && created);
+        const auto second = instances.Begin(1, 0, "Editor", "editor", "brook-run",
+                                            "org.editor", "editor.desktop", &created, 1, true);
+        CHECK(second >= 0 && second != first && created);
+        CHECK(instances.entries[first].token != instances.entries[second].token);
+        CHECK(instances.Take(2) == first);
+        CHECK(instances.Take(3) == second);
+        CHECK(instances.Begin(4, 0, "Editor", "editor", "brook-run",
+                              "org.editor", "editor.desktop", &created, 1) == first && !created);
+    }
     LaunchFeedbackTable t;
     int a=t.Begin(10,20,"Browser","org.brook.browser","browser");CHECK(a==0);
     uint64_t first=t.entries[a].token;

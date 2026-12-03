@@ -19,6 +19,7 @@ Steps (each is deterministic for a given checkout and asset set):
 This prepares private files only. Deployment is separate (scripts/hardware_update_device.py) and needs
 the target to already contain the runtime store paths listed in the manifest.
 """
+from boot_module_requirements import validate_initrd
 import argparse, hashlib, json, os, re, subprocess, sys
 from datetime import datetime, timezone
 from pathlib import Path
@@ -357,6 +358,8 @@ def main():
         run(['mcopy', '-o', '-i', image, '-', '::/ETC/ssd-trim'], input=marker)
         if subprocess.check_output(['mtype', '-i', str(image), '::/ETC/ssd-trim']) != marker:
             sys.exit('initrd ssd-trim marker readback mismatch')
+
+    validate_initrd(image)
 
     # 4. Independent verification
     verify = [sys.executable, ROOT / 'scripts/verify_guarded_desktop_candidate.py', '--candidate', a.output,

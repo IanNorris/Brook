@@ -337,6 +337,11 @@ struct Ext2DirentCacheEntry {
 };
 
 static uint32_t g_ext2AutoSyncOps = 256;
+#ifdef BROOK_HOST_TEST
+static constexpr bool g_ext2Reclaimable = true;
+#else
+static bool g_ext2Reclaimable = false;
+#endif
 static uint32_t g_ext2WritebackMiB = 0; // opt-in until native acceptance
 static uint32_t g_ext2SequentialReads = 2; // 0 off, 1 all, 2 opted-in direct USB
 
@@ -797,7 +802,8 @@ static void Ext2BlockCachePut(Ext2Mount* mnt, uint32_t blockNum, const void* buf
     uint8_t* candidate = nullptr;
     {
         if (mnt->blockSize <= 4096) {
-            PhysicalAddress page = PmmAllocPageAccounted(MemTag::KernelData,KernelPid,PmmOwner::FsBlockCache);
+            const auto owner = g_ext2Reclaimable ? PmmOwner::FsBlockCache : PmmOwner::FsBuffers;
+            PhysicalAddress page = PmmAllocPageAccounted(MemTag::KernelData,KernelPid,owner);
             if (page) candidate = reinterpret_cast<uint8_t*>(PhysToVirt(page).raw());
         } else {
             candidate = static_cast<uint8_t*>(kmalloc(mnt->blockSize));
@@ -5174,6 +5180,12 @@ static const VfsFsOps g_ext2FsOps = {
 
 void Ext2ConfigureAutoSync() {
 #ifndef BROOK_HOST_TEST
+    const auto reclaimable = BootFeatureOverride("ext2-reclaimable");
+    g_ext2Reclaimable = features::Matches(reclaimable, "on");
+    if (reclaimable.data) {
+        BootFeatureApplied("ext2-reclaimable");
+        SerialPrintf("features: ext2-reclaimable=%s\n", g_ext2Reclaimable ? "on" : "off");
+    }
     char option[8]{};
     const uint32_t length=FwCfgReadFile("opt/ext2-auto-sync-ops",option,sizeof(option));
     g_ext2AutoSyncOps=Ext2ParseAutoSyncOps(option,length);
@@ -5241,7 +5253,7 @@ static uint32_t Ext2ReclaimBlockCache(Ext2Mount* mount, uint32_t limit) {
 }
 
 void Ext2TryReclaimBlockCache(uint32_t limit) {
-    if (!limit || !g_ext2LockInit || !KRwLockTryWriteLock(&g_ext2Lock)) return;
+    if (!g_ext2Reclaimable || !limit || !g_ext2LockInit || !KRwLockTryWriteLock(&g_ext2Lock)) return;
     for (auto* mount : g_ext2Mounts) {
         limit -= Ext2ReclaimBlockCache(mount, limit);
         if (!limit) break;
@@ -5265,8 +5277,10 @@ static void Ext2WritebackWorker(void*) {
             if(safety)lastSafety=tick;
             for(uint32_t i=0;i<EXT2_MAX_MOUNTS;++i) {
                 (void)Ext2BackgroundMaybeSync(g_ext2Mounts[i],now,safety);
-                if (PmmGetFreePageCount()<128*1024*1024/4096)
-                    Ext2ReclaimBlockCache(g_ext2Mounts[i], 8192);
+                auto* mount = g_ext2Mounts[i];
+                if (mount && (g_ext2Reclaimable || mount->blockCacheSlots != Ext2Mount::BLOCK_CACHE_SLOTS)
+                    && PmmGetFreePageCount()<128*1024*1024/4096)
+                    Ext2ReclaimBlockCache(mount, 8192);
             }
         }
         KRwLockWriteUnlock(&g_ext2Lock);

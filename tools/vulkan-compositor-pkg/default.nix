@@ -13,6 +13,7 @@ pkgs.stdenv.mkDerivation {
     cp ${../../src/shared/gpu_buffer_abi.h} gpu_buffer_abi.h
     cp ${../../src/shared/gpu_window_source_abi.h} gpu_window_source_abi.h
     cp ${../../src/shared/gpu_window_channel.h} gpu_window_channel.h
+    cp ${../../src/shared/nv_block_linear.h} nv_block_linear.h
     cp ${../../src/shared/intel_tiling.h} intel_tiling.h
     cp ${../../scripts/workloads/intel_cpu_try_probe.c} intel_cpu_try_probe.c
     cp ${../../scripts/workloads/intel_sdl_same_title_probe.c} intel_sdl_same_title_probe.c
@@ -130,6 +131,8 @@ pkgs.stdenv.mkDerivation {
     $CC -std=c11 -O2 -Wall -Wextra -Werror desktop_layers_vulkan_test.c renderer.o -lvulkan -o brook-desktop-layers-vulkan-test
     $CC -std=c11 -O2 -Wall -Wextra -Werror quad_pass_host_test.c renderer.o quad_pass.o -lvulkan -o brook-quad-pass-host-test
     ./brook-quad-pass-host-test --blur-layout
+    $CC -std=c11 -O2 -Wall -Wextra -Werror quad_shared_cache_test.c -lvulkan -o quad-shared-cache-test
+    ./quad-shared-cache-test
     $CC -std=c11 -O2 -Wall -Wextra -Werror desktop_renderer_host_test.c renderer.o graphics_image.o graphics_pass.o quad_pass.o -lvulkan -o brook-desktop-renderer-host-test
     ./brook-desktop-renderer-host-test --scanout-backpressure-qa
     ./brook-desktop-renderer-host-test --client-scanout-qa

@@ -99,7 +99,29 @@ inline constexpr Flag kFlags[] = {
     // "off" is the A/B control: Glass waits for the unfinished render inside its own frame.
     {"nv-glass-latch-ready", "Show a game's new frame only once it has finished rendering (NVIDIA Glass)",
      Phase::Boot, Platform::Nvidia, Kind::Switch, "on", nullptr, nullptr, 0},
+    // int30p: sched_yield returns at once when nothing else is queued, and hands a queued peer
+    // to an idle CPU instead of switching (BG3's job system yields ~15k times a second).
+    // "off" is the A/B control (every yield takes the ready lock and switches to any queued peer).
+    // Runtime: `sched yield-fast on|off` (debug bridge or kernel shell).
+    {"sched-yield-fast", "Cheap sched_yield: no switch when idle CPUs can run the waiting threads",
+     Phase::Boot, Platform::Any, Kind::Switch, "on", nullptr, nullptr, 0},
+    // int30p: wakeups and requeues kick an idle CPU chosen SMT- and cache-aware (prefer the task's
+    // last CPU, then a fully idle core, never the BSP if avoidable) instead of the lowest-numbered
+    // idle CPU; preempted/yielded tasks requeued while CPUs idle are pulled at once.
+    // Runtime: `sched wake-idle on|off`.
+    {"sched-wake-idle", "Wake threads on an idle core (SMT-aware) and pull queued work to idle CPUs at once",
+     Phase::Boot, Platform::Any, Kind::Switch, "on", nullptr, nullptr, 0},
+    {"scheduler-policy", "Boot scheduler policy (requires the EEVDF module for eevdf)",
+     Phase::Boot, Platform::Nvidia, Kind::Choice, "eevdf", nullptr, "rr|eevdf", 0},
     {"nv-glass-vblank-clock", "Phase-lock Wayland frame ticks to NVIDIA Glass flip feedback",
+     Phase::Boot, Platform::Nvidia, Kind::Switch, "off", nullptr, nullptr, 0},
+    {"ext2-reclaimable", "Count clean ext2 read buffers as available and reclaim them under pressure",
+     Phase::Boot, Platform::Any, Kind::Switch, "off", nullptr, nullptr, 0},
+    {"sched-yield-native", "Use the native sched_yield dispatch fast path",
+     Phase::Boot, Platform::Any, Kind::Switch, "off", nullptr, nullptr, 0},
+    {"nv-aux-frame-unlock", "Release NVIDIA AUX ownership while waiting for frame copies",
+     Phase::Boot, Platform::Nvidia, Kind::Switch, "off", nullptr, nullptr, 0},
+    {"nv-glass-import-cache", "Retain NVIDIA Glass GPU imports across frames",
      Phase::Boot, Platform::Nvidia, Kind::Switch, "off", nullptr, nullptr, 0},
 };
 

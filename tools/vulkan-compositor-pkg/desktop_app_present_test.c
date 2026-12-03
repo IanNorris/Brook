@@ -177,6 +177,27 @@ static void test_buffer(void){
     b=(struct DesktopDirectBuffer){1600,900,1600,0,0x34325258u,0,1600ull*900,0,0,1600,900,W,H};
     assert(desktop_direct_buffer_ok(&b,W,H)==DESKTOP_DIRECT_SCALED);         /* 640x480-style upscale */
 }
+static void test_block_buffer(void){
+    const uint64_t modifier=0x0300000000606015ull;
+    const uint64_t bytes=35389440;
+    const uint32_t flags=brook_gpu_window_nv_layer_flags(modifier);
+    assert(flags && brook_gpu_window_nv_fullscreen_bytes(3840,2160,15360,modifier)==bytes);
+    assert(brook_gpu_window_nv_fullscreen_bytes(3840,2160,15360,modifier|(1ull<<23))==0);
+    assert(brook_gpu_window_nv_fullscreen_bytes(3840,2160,15360,modifier^(1ull<<22))==0);
+    assert(brook_gpu_window_nv_fullscreen_bytes(3840,2160,15424,modifier)==0);
+    assert(brook_gpu_window_nv_fullscreen_bytes(561,102,2304,modifier)==294912);
+    struct DesktopDirectBuffer b={3840,2160,3840,0,0x34325258u,flags,bytes/4,0,0,3840,2160,3840,2160};
+    assert(desktop_direct_buffer_ok(&b,3840,2160)==DESKTOP_DIRECT_TILING_Y);
+    assert(desktop_direct_buffer_for_path(&b,3840,2160,1)==DESKTOP_DIRECT_OK);
+    --b.words;
+    assert(desktop_direct_buffer_for_path(&b,3840,2160,1)==DESKTOP_DIRECT_STRIDE);
+    ++b.words;
+    b.offset=1024;
+    assert(desktop_direct_buffer_for_path(&b,3840,2160,1)==DESKTOP_DIRECT_STRIDE);
+    b.offset=0;
+    b.srcX=1;
+    assert(desktop_direct_buffer_for_path(&b,3840,2160,1)==DESKTOP_DIRECT_SCALED);
+}
 static void test_scene(void){
     struct BrookDesktopLayer l[3]={layer(1,10,0,0,W,H),layer(2,20,1000,800,400,300),layer(3,30,0,0,W,H)};
     struct DesktopDirectScene s={.dominant=0,.layers=l,.count=1,.gpuSource=1,.offerLayers=1,.buffer=xrgb(W*4,BROOK_GPU_WINDOW_LAYER_TILED_X),
@@ -299,9 +320,26 @@ static void test_fullscreen_on_one_head(void){
     assert(!desktop_direct_damage_within(&damage,W,0,W,H));
 }
 
+static void test_fullscreen_commits(void){
+    const struct DesktopFullscreenSource shown={.window=7,.incarnation=10,.commit=27};
+    struct DesktopFullscreenSource selected=shown;
+    assert(desktop_fullscreen_commit(&shown,&selected)==DESKTOP_FULLSCREEN_SAME);
+    ++selected.commit;
+    assert(desktop_fullscreen_commit(&shown,&selected)==DESKTOP_FULLSCREEN_NEW);
+    selected=shown;
+    ++selected.incarnation;
+    assert(desktop_fullscreen_commit(&shown,&selected)==DESKTOP_FULLSCREEN_NEW);
+    selected=shown;
+    ++selected.window;
+    assert(desktop_fullscreen_commit(&shown,&selected)==DESKTOP_FULLSCREEN_NEW);
+    selected.commit=0;
+    assert(desktop_fullscreen_commit(&shown,&selected)==DESKTOP_FULLSCREEN_UNKNOWN);
+}
+
 int main(void){
-    test_dominance();test_changed();test_cadence();test_geometry();test_overlay_capture();test_buffer();test_scene();test_machine();
+    test_dominance();test_changed();test_cadence();test_geometry();test_overlay_capture();test_buffer();test_block_buffer();test_scene();test_machine();
     test_fullscreen_on_one_head();
+    test_fullscreen_commits();
     printf("desktop_app_present_test: ok\n");
     return 0;
 }

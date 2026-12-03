@@ -4,8 +4,9 @@
 Uses an accepted offline desktop probe as its recoverable base. Applications
 remain on the image but are not mounted. Runtime, diagnostics and probe are RAM
 resident; writes require an explicit HWIO invocation against a provisioned file.
-Run in nix-shell with MUSL_CC and the current xHCI module built.
+Run in nix-shell with MUSL_CC and the current xHCI and EEVDF modules built.
 """
+from boot_module_requirements import validate_initrd
 import argparse, hashlib, json, os, shutil, struct, subprocess, uuid, zlib
 from pathlib import Path
 ROOT=Path(__file__).resolve().parents[1]
@@ -15,7 +16,7 @@ parser.add_argument('--output',type=Path,required=True)
 parser.add_argument('--build',type=Path,default=ROOT/'build/release')
 args=parser.parse_args();base=args.base_probe.resolve(strict=True);out=args.output.resolve();build=args.build.resolve(strict=True)
 if not os.environ.get('MUSL_CC'):parser.error('Run inside nix-shell with MUSL_CC')
-for p in [base/'manifest.json',base/'probe.raw',build/'kernel/BROOK.elf',build/'kernel/drivers/xhci.mod']:
+for p in [base/'manifest.json',base/'probe.raw',build/'kernel/BROOK.elf',build/'kernel/drivers/xhci.mod',build/'kernel/drivers/sched_eevdf.mod']:
     if not p.is_file():parser.error('Missing '+str(p))
 meta=json.loads((base/'manifest.json').read_text())
 if meta.get('usb_read_only') is not True:parser.error('Base must be the accepted read-only profile')
@@ -41,12 +42,14 @@ initrd=out/'payload/INITRD.IMG'
 # device's permanent read-only guarantee beneath a retained image source.
 for name in ['usb-read-only','boot-app-image']:
     run('mdel','-i',initrd,'::ETC/'+name)
-run('mcopy','-o','-i',initrd,build/'kernel/drivers/xhci.mod','::DRIVERS/XHCI.MOD')
+for name in ('xhci', 'sched_eevdf'):
+    run('mcopy','-o','-i',initrd,build/'kernel/drivers'/f'{name}.mod','::DRIVERS/'+name.upper()+'.MOD')
 run('mcopy','-i',initrd,program,'::BOOT/HWIO.ELF')
 marker=out/'hardware-storage-test';marker.write_text('writable scratch test; no application image mount\n')
 run('mcopy','-i',initrd,marker,'::ETC/hardware-storage-test')
 rc=out/'INIT.RC';rc.write_text('set wm\nset vfb none\nsched eevdf\nkconsole\nrun --console --uid 0 /boot/HWSTATUS.ELF\n')
 run('mcopy','-o','-i',initrd,rc,'::BOOT/INIT.RC')
+validate_initrd(initrd)
 nonce=uuid.uuid4().hex;test_name='BROOK-TEST/IO-CONTROL.BIN';test=out/'payload'/test_name;test.parent.mkdir()
 header=b'BROOK_IO_TEST_V1'+nonce.encode()+struct.pack('<Q',1048576)
 header+=struct.pack('<II',zlib.crc32(header),0)

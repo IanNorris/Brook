@@ -20,6 +20,7 @@
 #include "process.h"
 #include "desktop_identity.h"
 #include "scheduler.h"
+#include "syscall.h"
 #include "compositor.h"
 #include "window.h"
 #include "terminal.h"
@@ -37,6 +38,7 @@
 #include "memory/physical_memory.h"
 #include "apic.h"
 #include "klog.h"
+#include "boot_modules.h"
 #include "system_notification.h"
 #include "profiler.h"
 #include "module.h"
@@ -1737,11 +1739,30 @@ static int ExecCommand(int argc, const char* const* argv, bool guardedDesktopBoo
             KPrintf("Scheduler policy: %s\n", SchedulerPolicyName());
             return 0;
         }
-        if (SchedulerSwitchPolicy(argv[1]))
+        if (StrEq(argv[1], "yield-native")) {
+            if (argc > 3 || (argc == 3 && !StrEq(argv[2], "status") &&
+                             !StrEq(argv[2], "on") && !StrEq(argv[2], "off"))) {
+                KPrintf("Usage: sched yield-native [status|on|off]\n");
+                return -1;
+            }
+            const int mode = argc != 3 ? -1 : StrEq(argv[2], "on") ? 1 : StrEq(argv[2], "off") ? 0 : -1;
+            KPrintf("sched yield-native=%s\n", SyscallNativeYieldMode(mode) ? "on" : "off");
+            return 0;
+        }
+        // int30p A/B: sched yield-fast|wake-idle on|off (boot features of the same name).
+        if (argc >= 3 && (StrEq(argv[1], "yield-fast") || StrEq(argv[1], "wake-idle")))
+        {
+            const int mode = StrEq(argv[2], "on") ? 1 : StrEq(argv[2], "off") ? 0 : -1;
+            const bool on = StrEq(argv[1], "yield-fast") ? SchedulerYieldFastMode(mode) : SchedulerWakeIdleMode(mode);
+            KPrintf("sched %s=%s\n", argv[1], on ? "on" : "off");
+            return 0;
+        }
+        const bool applied = SchedulerSwitchPolicy(argv[1]);
+        if (applied)
             KPrintf("Switched to '%s'\n", argv[1]);
         else
             KPrintf("Failed to switch to '%s'\n", argv[1]);
-        return 0;
+        return applied ? 0 : -1;
     }
 
     // Built-in: display [WxH] — show or change display mode
@@ -2089,7 +2110,16 @@ static int ExecScript(const char* path, bool guardedDesktopBoot)
         int argc = ParseLine(line, argv, MAX_ARGS);
         if (argc > 0)
         {
-            if (ExecCommand(argc, argv, guardedDesktopBoot) < 0) result = -1;
+            const int status = ExecCommand(argc, argv, guardedDesktopBoot);
+            if (status >= 0) continue;
+            const bool driver = argc >= 2 && StrEq(argv[0], "modload");
+            const bool policy = argc >= 2 && StrEq(argv[0], "sched") &&
+                !StrEq(argv[1], "yield-fast") && !StrEq(argv[1], "wake-idle") && !StrEq(argv[1], "yield-native");
+            if (StrEq(path, "/boot/INIT.RC") && (driver || policy)) {
+                if (argc == 3 && StrEq(argv[2], "--optional")) continue;
+                BootModuleRequiredFailure(driver ? "driver module" : "scheduler policy", argv[1]);
+            }
+            result = -1;
         }
     }
 

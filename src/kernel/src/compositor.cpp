@@ -11,6 +11,7 @@
 #include "scene_damage.h"
 #include "desktop_backdrop.h"
 #include "compositor_present_lease.h"
+#include "glass_material_hold.h"
 #include "compositor_row_filter.h"
 #include "desktop_pointer_route.h"
 #include "global_shortcuts.h"
@@ -98,6 +99,7 @@ static CompositorPresentLease g_presentLease{};
 #if defined(BROOK_NV_DISPLAY) && !defined(BROOK_HOST_TEST)
 static bool g_nvGlassPrimaryPresented;
 static NvGlassLeases g_nvGlassLeases;
+static GlassMaterialHold g_nvGlassMaterial;
 #endif
 // Compositor progress and guest time when the most recent leased image was
 // published. Protected by the scanout mapping lock, like the image itself.
@@ -1218,6 +1220,16 @@ static uint64_t g_rendererCapsOwner=0;
 static uint32_t g_rendererCaps=0;
 static bool g_backendBlurLatched=false;
 static uint64_t g_backendBlurChanges=0; // latch transitions (gpu glass status)
+static MaterialFlipRate g_materialFlipRate;
+#if defined(BROOK_NV_DISPLAY) && !defined(BROOK_HOST_TEST)
+static bool CompositorNvMaterialGraceLocked(uint64_t tick)
+{
+    return !g_gopWriter && !g_presentLease.Active(tick) &&
+           (g_rendererCaps & BROOK_DESKTOP_CAP_BACKDROP_BLUR) &&
+           DesktopNvRendererOwnedBy(g_rendererCapsOwner) &&
+           g_nvGlassMaterial.Covers(g_rendererCapsOwner, g_displayGeneration, tick);
+}
+#endif
 uint32_t CompositorSetRendererCapabilities(uint64_t owner,uint32_t caps){
     if(!owner)return 0;
     caps&=BROOK_DESKTOP_CAP_KNOWN;
@@ -1228,7 +1240,9 @@ uint32_t CompositorSetRendererCapabilities(uint64_t owner,uint32_t caps){
 // Which compositor shows the desktop decides backdrop blur: a renderer
 // holding the present lease reports it (op 18); otherwise the kernel GPU
 // path (virgl) has it when its driver can blur; the CPU path never does.
-// Lease expiry, release, renderer exit and a foreign GOP writer change it.
+// For NVIDIA Glass, the same attached renderer may retain the material
+// briefly after expiry. This changes neither the physical scanout lease nor
+// CPU presenter admission. Release, exit and foreign writers still win.
 // The lease holder's own present (g_gopWriter held across the BCS copy or
 // flip, several milliseconds per frame) does not: it is writing the frame
 // it rendered with blur. Treating it as a loss made a compositor loop that
@@ -1242,6 +1256,13 @@ static bool CompositorBackendBlur(uint64_t now,CompositorBlurReason* reason=null
         if(g_gopWriter && !leased)why=CompositorBlurReason::WriterUnleased;
         else if(g_gopWriter && g_gopWriterRevoked)why=CompositorBlurReason::WriterRevoked;
         else if(g_gopWriter && g_gopWriterOwner!=g_presentLease.owner)why=CompositorBlurReason::ForeignWriter;
+#if defined(BROOK_NV_DISPLAY) && !defined(BROOK_HOST_TEST)
+        else if(g_nvGlassMaterial.owner &&
+                (g_nvGlassMaterial.owner==g_rendererCapsOwner ||
+                 (leased && g_nvGlassMaterial.owner==g_presentLease.owner)) &&
+                !DesktopNvRendererOwnedBy(g_nvGlassMaterial.owner))why=CompositorBlurReason::NoRenderer;
+        else if(CompositorNvMaterialGraceLocked(now)){why=CompositorBlurReason::RendererGrace;blur=true;}
+#endif
         else if(leased){
             if(g_rendererCapsOwner!=g_presentLease.owner)why=CompositorBlurReason::CapsOwnerMismatch;
             else if(!(g_rendererCaps&BROOK_DESKTOP_CAP_BACKDROP_BLUR))why=CompositorBlurReason::CapsBitClear;
@@ -1275,6 +1296,12 @@ CompositorBlurDiagnostics CompositorReadBlurDiagnostics(){
     for(uint32_t i=0;i<COMPOSITOR_BLUR_CHANGE_RING;++i)d.ring[i]=g_blurChangeRing[i];
     CompositorMutexGuard geometry(&g_scanoutMappingLock);
     d.cpuFramesOverRenderer=g_cpuFramesOverRenderer;d.leaseLiveRenewals=g_leaseLiveRenewals;
+    const uint64_t tick=ApicTickCount();
+    d.materialFlipsPerMinute=g_materialFlipRate.PerMinute(tick);
+#if defined(BROOK_NV_DISPLAY) && !defined(BROOK_HOST_TEST)
+    d.materialGraceActive=CompositorNvMaterialGraceLocked(tick);
+    d.materialGraceMs=GlassMaterialHold::DurationMs;
+#endif
     return d;
 }
 // A renderer whose presents are refused (a stale source, a moved baseline)
@@ -3658,6 +3685,10 @@ static void CompositorInputWM()
                         !WmStatsFlyoutScroll(sx,sy,LauncherScroll120(ev),sv.w,sv.h) &&
                         (ev.scanCode || ev.ascii))
                     WmVolumeScroll(sx,sy,static_cast<int8_t>(ev.scanCode),sv.w,sv.h);
+                if (kind == DesktopPointerEvent::Down && ev.scanCode == 2 &&
+                    !launcher && !taskbarPanel && ShellTaskbarBand(mx,my) &&
+                    !WmDockPointerOwned(dx,dy,dv.w,dv.h))
+                    WmTaskbarLaunchAnother(sx,sy,sv.w,sv.h);
                 // Right click on the volume icon (or its popup) toggles mute.
                 if(kind==DesktopPointerEvent::Down && ev.scanCode==1 && !launcher)
                     WmVolumeToggleMuteAt(sx,sy,sv.w,sv.h);
@@ -5793,7 +5824,12 @@ static void CompositorLoop()
         WmSetBackendBlur(blur);
     }
     const auto material=WmResolvedAppearance();
-    if(material!=__atomic_load_n(&g_materialFrame,__ATOMIC_ACQUIRE)){
+    const auto previousMaterial=__atomic_load_n(&g_materialFrame,__ATOMIC_ACQUIRE);
+    if(material!=previousMaterial){
+        if((material^previousMaterial)&BROOK_APPEARANCE_PERFORMANCE){
+            CompositorMutexGuard geometry(&g_scanoutMappingLock);
+            g_materialFlipRate.Note(ApicTickCount());
+        }
         __atomic_store_n(&g_materialFrame,material,__ATOMIC_RELEASE);CompositorMarkDirty();
     }
     // Keep the same splash through display takeover and asynchronous asset loading.
@@ -6516,7 +6552,8 @@ bool CompositorRefreshClientScanoutLease(uint64_t owner)
 int64_t CompositorPresentNvGlass(uint64_t owner, uint64_t display, void* prime,
                                  uint32_t width, uint32_t height, uint32_t stride,
                                  uint32_t fullscreenWindow, uint64_t incarnation,
-                                 const NvGlassDamageUpdate* damage, uint32_t fullscreenOutput, uint64_t fullscreenBaseline)
+                                 const NvGlassDamageUpdate* damage, uint32_t fullscreenOutput, uint64_t fullscreenBaseline,
+                                 uint64_t fullscreenModifier)
 {
     CompositorMutexGuard frame(&g_linearDisplayFrameLock);
     CompositorMutexGuard geometry(&g_scanoutMappingLock);
@@ -6576,7 +6613,9 @@ int64_t CompositorPresentNvGlass(uint64_t owner, uint64_t display, void* prime,
             failure=-16;
             continue;
         }
-        const int64_t result=NvGlassPresent(head,prime,width,height,stride,layout.rect(i),epoch,fullscreenWindow != 0,damage);
+        const int64_t result=NvGlassPresent(head,prime,width,height,stride,layout.rect(i),epoch,fullscreenWindow != 0,damage,fullscreenModifier);
+        // A BO that cannot be copied by the fullscreen path can still be composited.
+        if(fullscreenModifier && result==-22)return result;
         if(!result) {
             if(!g_nvGlassLeases.Presented(head,owner,ApicTickCount()))return -75;
             presented|=1u<<head;
@@ -6613,6 +6652,7 @@ int64_t CompositorPresentNvGlass(uint64_t owner, uint64_t display, void* prime,
         g_scanoutContainsLeasedFrame=true;
         g_scanoutNeedsRepair=false;
         g_leasedFrameTick=tick;
+        g_nvGlassMaterial.Presented(owner,display,tick);
         g_leasedFrameEpoch=epoch;
         g_leasedFrameDisplay=display;
         g_leasedFrameMode=BROOK_DEBUG_FRAME_PRESENT_NONE;
@@ -6650,8 +6690,9 @@ void CompositorReleasePresentLease(uint64_t owner)
      released=g_presentLease.Release(owner);
 #if defined(BROOK_NV_DISPLAY) && !defined(BROOK_HOST_TEST)
      if(g_nvGlassLeases.Release(owner)){released=true;g_scanoutNeedsRepair=true;}
+     released|=g_nvGlassMaterial.Release(owner);
 #endif
-     if(owner && g_rendererCapsOwner==owner){g_rendererCapsOwner=0;g_rendererCaps=0;}}
+     if(owner && g_rendererCapsOwner==owner){g_rendererCapsOwner=0;g_rendererCaps=0;released=true;}}
     if(released){CompositorMarkDirty();CompositorWake();}
 }
 

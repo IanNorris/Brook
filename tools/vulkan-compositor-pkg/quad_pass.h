@@ -29,11 +29,16 @@
 typedef struct BrookVkQuadPass BrookVkQuadPass;
 /* On the optimal-output path an immutable source keeps its uploaded texels
  * across frames. Its contents must stay fixed for this fd's lifetime. */
-enum { BROOK_VK_QUAD_SOURCE_IMMUTABLE=2 };
+enum { BROOK_VK_QUAD_SOURCE_IMMUTABLE=2, BROOK_VK_QUAD_SOURCE_SHARED=3 };
 struct BrookVkQuadSource { struct BrookVkGraphicsBuffer buffer; int cache; };
-struct BrookVkQuadStats { uint64_t imports,cacheHits,evictions,submits,targetEvictions; };
+struct BrookVkQuadStats {
+    uint64_t imports,cacheHits,evictions,submits,targetEvictions;
+    uint64_t sharedImports,sharedHits;
+};
 /* Retire a cached upload when the renderer closes its source BO. */
 void brook_vk_quad_pass_forget_source(BrookVkQuadPass *,int fd);
+/* Release idle shared imports once the last submission has retired. */
+void brook_vk_quad_pass_trim_shared(BrookVkQuadPass *,uint64_t nowNs);
 /* Mesa hasvk (softpin, Gen8) adds the BO of every live VkDeviceMemory of the
  * device to each execbuffer, not only the ones the batch uses. A cached
  * import of another zero-copy ring image therefore makes every later job

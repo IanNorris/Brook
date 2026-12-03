@@ -1,7 +1,9 @@
 #include "task_rows.h"
+#include "task_cpu.h"
 
 #include <errno.h>
 #include <gtk/gtk.h>
+#include <stdio.h>
 #include <string.h>
 #include <unistd.h>
 
@@ -18,12 +20,15 @@ typedef struct TaskManager {
     GtkListStore *store;
     GtkScrolledWindow *scroller;
     GtkLabel *status;
+    GtkLabel *cpu_total;
     GtkWidget *end_button;
     BrookTaskManagerRow *rows;
     BrookTaskManagerRow *scratch;
     BrookTaskManagerSnapshot sample;
     guint timer;
     bool sample_available;
+    bool cpu_sample_available;
+    TaskCpuCounters cpu_sample;
     bool confirming;
 } TaskManager;
 
@@ -52,9 +57,32 @@ static char *display_name(const BrookTaskManagerRow *row)
         g_strdup("Unknown");
 }
 
+static void refresh_cpu_total(TaskManager *manager)
+{
+    FILE *stat = fopen("/proc/stat", "r");
+    char line[256];
+    TaskCpuCounters next;
+    const bool available = stat && fgets(line, sizeof(line), stat) &&
+        strchr(line, '\n') && task_cpu_parse(line, &next);
+    if (stat)
+        fclose(stat);
+
+    const double cpu = available && manager->cpu_sample_available ?
+        task_cpu_total_percent(next, manager->cpu_sample) : -1;
+    if (available)
+        manager->cpu_sample = next;
+    manager->cpu_sample_available = available;
+
+    char *text = cpu >= 0 ? g_strdup_printf("Total CPU %.1f%%", cpu) :
+        g_strdup("Total CPU unavailable");
+    gtk_label_set_text(manager->cpu_total, text);
+    g_free(text);
+}
+
 static gboolean refresh_tasks(gpointer data)
 {
     TaskManager *manager = data;
+    refresh_cpu_total(manager);
     BrookTaskManagerSnapshot next = {0};
     const long result = syscall(BROOK_SYS_TASK_MANAGER, (unsigned long)BROOK_TASK_MANAGER_SNAPSHOT,
                                 (unsigned long)BROOK_TASK_MANAGER_VERSION, (unsigned long)(uintptr_t)&next,
@@ -243,6 +271,15 @@ static void activate(GtkApplication *app, gpointer data)
 
     GtkWidget *box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
     gtk_container_add(GTK_CONTAINER(window), box);
+    GtkWidget *cpu_total = gtk_label_new(NULL);
+    manager->cpu_total = GTK_LABEL(cpu_total);
+    gtk_widget_set_halign(cpu_total, GTK_ALIGN_START);
+    gtk_widget_set_margin_start(cpu_total, 10);
+    gtk_widget_set_margin_top(cpu_total, 8);
+    gtk_widget_set_margin_bottom(cpu_total, 8);
+    gtk_widget_set_tooltip_text(cpu_total,
+        "Share of total CPU time spent working across all logical CPUs, including kernel work.");
+    gtk_box_pack_start(GTK_BOX(box), cpu_total, FALSE, FALSE, 0);
     GtkWidget *scroller = gtk_scrolled_window_new(NULL, NULL);
     manager->scroller = GTK_SCROLLED_WINDOW(scroller);
     gtk_box_pack_start(GTK_BOX(box), scroller, TRUE, TRUE, 0);

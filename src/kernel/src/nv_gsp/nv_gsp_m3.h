@@ -51,12 +51,12 @@ inline uint32_t CeCopyWords(uint32_t* w, const CeRect& r, bool bind) {
 // The same copy of 32-bit pixels with alpha forced to 255 (zero-copy step 2: an XRGB client
 // buffer, whose X byte is undefined, into an A8R8G8B8 scanout surface). Component remap
 // (cl90b5.h): 4 one-byte components in and out, DST_X/Y/Z = SRC_X/Y/Z, DST_W = CONST_A; with
-// remap on, LINE_LENGTH_IN counts pixels (NVK nvk_cmd_copy.c). 15 words.
+// remap on, LINE_LENGTH_IN counts pixels (NVK nvk_cmd_copy.c). 15 pitch words, 24 tiled.
 namespace ce {
 constexpr uint32_t SET_REMAP_CONST_A = 0x0700, LAUNCH_REMAP = 1u << 10;
 constexpr uint32_t kRemapOpaque = 0u | (1u << 4) | (2u << 8) | (4u << 12) | (0u << 16) | (3u << 20) | (3u << 24);
 }
-inline uint32_t CeOpaqueCopyWords(uint32_t* w, const CeRect& r) {
+inline uint32_t CeOpaqueCopyWords(uint32_t* w, const CeRect& r, uint8_t blockHeight = 0) {
     namespace h = rm570::host;
     uint32_t n = 0;
     w[n++] = h::IncHeader(ce::kSubc, ce::SET_REMAP_CONST_A, 3);
@@ -65,7 +65,23 @@ inline uint32_t CeOpaqueCopyWords(uint32_t* w, const CeRect& r) {
     w[n++] = uint32_t(r.src >> 32) & 0xff; w[n++] = uint32_t(r.src);
     w[n++] = uint32_t(r.dst >> 32) & 0xff; w[n++] = uint32_t(r.dst);
     w[n++] = r.src_pitch; w[n++] = r.dst_pitch; w[n++] = r.line_bytes / 4; w[n++] = r.lines;
-    w[n++] = h::IncHeader(ce::kSubc, ce::LAUNCH_DMA, 1); w[n++] = ce::kLaunchPitch2D | ce::LAUNCH_REMAP;
+    uint32_t launch = ce::kLaunchPitch2D | ce::LAUNCH_REMAP;
+    if (blockHeight) {
+        // NVC5B5: one GOB wide/deep, eight rows per GOB. With four
+        // one-byte components, source width and line length count pixels.
+        constexpr uint32_t srcBlockSize = 0x0728, srcOriginX = 0x0744;
+        constexpr uint32_t gobHeightFermi8 = 1u << 12;
+        w[n++] = h::IncHeader(ce::kSubc, srcBlockSize, 5);
+        w[n++] = gobHeightFermi8 | (uint32_t(blockHeight - 1) << 4);
+        w[n++] = r.src_pitch / 4;
+        w[n++] = r.lines;
+        w[n++] = 1; // surface depth
+        w[n++] = 0; // source layer
+        w[n++] = h::IncHeader(ce::kSubc, srcOriginX, 2);
+        w[n++] = 0; w[n++] = 0;
+        launch &= ~ce::LAUNCH_SRC_PITCH;
+    }
+    w[n++] = h::IncHeader(ce::kSubc, ce::LAUNCH_DMA, 1); w[n++] = launch;
     return n;
 }
 

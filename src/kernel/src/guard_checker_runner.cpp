@@ -1,3 +1,4 @@
+#include "boot_modules.h"
 #include "guard_checker_runner.h"
 #include "sync/kmutex.h"
 #include "guard_checker_session.h"
@@ -444,10 +445,26 @@ void Worker(void* arg) {
             SchedulerSleepMs(8000);
         }
 #endif
+        if (!catalogTrial) {
+            BootModuleFailureRecord previous{};
+            if (!FatFsPrivateRecoveryBootModuleFailure(mount, previous, false))
+                BootModuleRestoreFailure(previous);
+        }
         GuardTestPrepareDesktopHome();
         const int script=ShellExecGuardedDesktop();
         KPrintf("GUARD_DESKTOP_HANDOFF_SCRIPT status=%d\n",script);
         if(script) {
+            BootModuleFailureRecord failure{};
+            if (BootModuleCopyFailureRecord(failure)) {
+                if (catalogTrial) {
+                    const int persisted = FatFsPrivateRecoveryBootModuleFailure(mount, failure, true);
+                    KPrintf("GUARD_BOOT_MODULE_TRIAL_REJECTED persist=%d reason=%s\n", persisted, failure.reason);
+                    (void)RequestGuardedScriptRestart({}, script, &catalog, "required-module");
+                } else if (slotStarted) {
+                    PublishRecoverySlotStatus(mount, "desktop-degraded");
+                }
+                return;
+            }
             if (catalogTrial) (void)RequestGuardedScriptRestart({}, script, &catalog);
             if(slotStarted && !RequestGuardedScriptRestart(guardedBootSlot,script))
                 PublishRecoverySlotStatus(mount,"desktop-failure");

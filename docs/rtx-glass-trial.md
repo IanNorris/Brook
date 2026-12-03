@@ -304,3 +304,45 @@ The flag defaults to off.
    use its `window` object (since the last `stats reset`) for an interval.
    The new slot can remove the ownership wait while GPU copies or CPU
    capture can still push a frame past its refresh.
+
+## Material flicker under BG3 load
+
+In the int30p load trace, 53 lease lapses switched backdrop blur off at a
+leased-frame age of 502–572 ms. The renderer restored it 20–115 ms later.
+CPU scanout violations and display underflows stayed at zero. This establishes
+the lease-to-material link, while the recorded transitions alone cannot
+classify the renderer's wait.
+
+On NVIDIA, the same attached renderer's last accepted desktop frame holds
+its blur-capable material for 2.5 seconds. The hold expires with the display
+generation or renderer identity. Detach and capability withdrawal take effect
+at the next compositor frame boundary. Scanout lease expiry and the existing
+CPU presenter policy continue independently.
+
+For an attended RTX comparison, keep BG3, its save, display modes and the
+material setting fixed. Use the matching kernel and desktop renderer.
+Capture a quiet minute and BG3's splash-to-menu period on both builds.
+
+1. Sample `gpu glass status` before and after loading. Log
+   `material_flips_per_minute`, `material_grace_active`,
+   `backend_blur_recent`, and the `cpu_scanout` counters. Transient
+   500–700 ms frame gaps should retain the Glass material. The CPU scanout
+   violation counter should stay flat. `material_flips_per_minute` covers
+   the current and previous 59 one-second buckets of Glass/opaque changes,
+   including an explicit material toggle.
+2. Keep `/tmp/brook-glass-stamps` present during the sample. Compare
+   `submit`, `fence`, `present`, `flip`, and the new `defer` records
+   on the monotonic clock. A `defer` reason of `no_damage` is a deliberate
+   idle poll, with the normal 200 ms minimal keepalive. App cadence and
+   overlay throttling have separate reasons. A long submit-to-fence interval
+   measures wall-clock fence wait. Pair it with GPU job activity
+   (`nv-gsp gpu stats`, when enabled) before attributing the interval to GPU
+   execution. To attribute a gap to CPU scheduling, match a renderer thread's
+   ready-to-dispatch delay from `sched timing watch PID` and `sched timing
+   status` to that gap. An absent renderer stamp alone does not show why it
+   was absent.
+3. In a separate attended check, stop and let the supervisor replace Glass.
+   Verify that the departed renderer loses its material grace on the next
+   frame boundary and cannot donate it to the next renderer or a new output
+   layout. The normal bounded detach recovery remains available and should
+   end once the replacement attaches.

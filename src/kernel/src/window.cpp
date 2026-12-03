@@ -27,6 +27,7 @@
 #include "taskbar_volume.h"
 #include "volume_feedback.h"
 #include "debug_hardware.h"
+#include "boot_modules.h"
 #include "agent_status.h"
 #include "device.h"
 #include "virtio_blk.h"
@@ -402,6 +403,7 @@ static void WmRestoreTheme()
     else g_buildPayloadId[0] = 0;
     HardwareBuildProvenanceRead(g_buildProvenance);
     HardwareBuildNotesRead(g_buildNotes);
+    BootModulePrependBuildNotes(g_buildNotes.text, sizeof(g_buildNotes.text));
     BrookThemeSettings themeSettings=brook_theme_settings_init();
     uint32_t selectedScale = 100;
     uint32_t appearance=WmGetAppearance();
@@ -878,7 +880,7 @@ static void TaskbarPinsSaveState();
 static void TaskbarNotePins();
 static const LauncherItem* TaskbarCatalogItem(const LauncherSnapshot&, const char* key);
 static const char* TaskbarKeyForItem(const LauncherSnapshot&, const LauncherItem*);
-static int AdmitLauncherItem(const LauncherSnapshot&, int, bool, uint64_t*, bool*);
+static int AdmitLauncherItem(const LauncherSnapshot&, int, bool, uint64_t*, bool*, bool newInstance=false);
 static void LauncherItemKey(const LauncherItem&, char (&key)[LauncherLimits::KeyLength]);
 static void LauncherPowerRun(LauncherPowerCommand command);
 
@@ -3006,9 +3008,6 @@ bool WmLauncherVisible()
     return g_launcherOpen;
 }
 
-static int AdmitLauncherItem(const LauncherSnapshot& catalog, int itemIdx, bool tracked,
-                             uint64_t* token, bool* coalesced);
-
 #include "wm_shell_launcher.inc"
 #include "wm_shell_dock.inc"
 
@@ -3328,17 +3327,17 @@ bool WmCaptureShellModel(const WmShellSurface& placed, uint32_t screenW, uint32_
     return model.kind != ChromeShellKind::None;
 }
 
-static int AdmitLauncherRequest(const LauncherItem&, uint32_t, bool, uint64_t*, bool*);
+static int AdmitLauncherRequest(const LauncherItem&, uint32_t, bool, uint64_t*, bool*, bool newInstance=false);
 
 static int AdmitLauncherItem(const LauncherSnapshot& catalog,int itemIdx,bool tracked,
-                             uint64_t* token,bool* coalesced)
+                             uint64_t* token,bool* coalesced,bool newInstance)
 {
     if(itemIdx<0||itemIdx>=static_cast<int>(catalog.count)||!catalog.items[itemIdx].valid)return -2;
-    return AdmitLauncherRequest(catalog.items[itemIdx], catalog.generation, tracked, token, coalesced);
+    return AdmitLauncherRequest(catalog.items[itemIdx], catalog.generation, tracked, token, coalesced, newInstance);
 }
 
 static int AdmitLauncherRequest(const LauncherItem& item, uint32_t generation, bool tracked,
-                                uint64_t* token, bool* coalesced)
+                                uint64_t* token, bool* coalesced, bool newInstance)
 {
     LauncherStartWorker();
     if(!__atomic_load_n(&g_launcherWorkerStarted,__ATOMIC_ACQUIRE))return -12;
@@ -3351,7 +3350,7 @@ static int AdmitLauncherRequest(const LauncherItem& item, uint32_t generation, b
     if(tracked&&!g_launchHistory.CanTrack(pending)){SpinLockRelease(&g_launchLock);return -28;}
     bool created=false;
     slot=g_launches.Begin(ApicTickCount(),__atomic_load_n(&g_windowIdentity,__ATOMIC_ACQUIRE),
-        item.title,item.appId,item.executable,item.catalogId,item.specification,&created,generation);
+        item.title,item.appId,item.executable,item.catalogId,item.specification,&created,generation,newInstance);
     if(slot>=0) {
         const auto& entry=g_launches.entries[slot];*token=entry.token;*coalesced=!created;
         if(created) {

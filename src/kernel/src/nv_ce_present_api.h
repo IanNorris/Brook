@@ -24,6 +24,7 @@ struct NvCeJob {
     NvCeRect layer_dst{};
     // Full-frame Glass output. A nonzero address selects a pitch-linear
     // video-memory source instead of the system-memory shadow and layer.
+    uint8_t video_block_height = 0; // GOB height log2 + 1 for a tiled source, 0 for pitch
     uint64_t video_src = 0;        // byte address in the NVK VRAM heap
     uint32_t video_pitch = 0;      // bytes
     // Readback reverses the copy, from the fixed scanout VRAM into a
@@ -38,8 +39,25 @@ struct NvCeOps {
     int (*kick)(const NvCeJob& job, uint64_t* bytes, uint32_t* ticket);
     int (*wait)(uint32_t ticket, uint32_t budget_us);
 };
-// nv-aux lock held by the caller. Clearing (nullptr) first finishes a kicked copy.
+// nv-aux held. Callers must drain the current ticket before clearing the hook.
 void NvDispSetCePresent(const NvCeOps* ops);
+bool NvDispDrainCePresentLocked();
+void NvDispSetCeStopPendingLocked(bool pending);
+
+// The probe and its final result are serialized with kick and teardown.
+// Between incomplete probes, other users can take the shared AUX lock.
+template<class Probe, class Unlock, class Lock, class Backoff>
+int NvCeWaitBetweenProbes(Probe probe, Unlock unlock, Lock lock, Backoff backoff)
+{
+    for (;;) {
+        const int result = probe();
+        if (result != 0) return result;
+        unlock();
+        backoff();
+        lock();
+    }
+}
+
 
 // Capture is read-only with respect to scanout. If a wait consumes its CPU
 // budget, keep the old staging buffer pinned and discard that capture. A
@@ -54,7 +72,8 @@ struct NvCeReadback {
         ops = next;
     }
     bool Available() const { return ops && !failed; }
-    int Copy(const NvCeJob& job, uint64_t* bytes, uint32_t budget_us) {
+    template<class Wait>
+    int CopyWithWait(const NvCeJob& job, uint64_t* bytes, Wait wait) {
         if (!Available()) return 0;
         if (pending) {
             const int retired = ops->wait(pending, 0);
@@ -65,10 +84,16 @@ struct NvCeReadback {
         const int kicked = ops->kick(job, bytes, &pending);
         if (kicked < 0) failed = true;
         if (kicked <= 0) return kicked;
-        const int copied = ops->wait(pending, budget_us);
+        const int copied = wait(ops, pending);
         if (copied < 0) failed = true;
         if (copied != 0) pending = 0;
         return copied;
+    }
+
+    int Copy(const NvCeJob& job, uint64_t* bytes, uint32_t budget_us) {
+        return CopyWithWait(job, bytes, [budget_us](const NvCeOps* active, uint32_t ticket) {
+            return active->wait(ticket, budget_us);
+        });
     }
 };
 // Independent channel; uses the same nv-aux lock as the presenter.

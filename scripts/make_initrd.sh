@@ -198,6 +198,8 @@ PY
     echo "  packed: validated provider cache and /lib64/ld-linux-x86-64.so.2"
 fi
 
+python3 "${SCRIPT_DIR}/boot_module_requirements.py" "${INITRD_IMG}.tmp"
+
 # Move into place
 mv "${INITRD_IMG}.tmp" "${INITRD_IMG}"
 

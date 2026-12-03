@@ -7,6 +7,9 @@ void BootStickConfigure();
 // One status-block line (only when the marker is present).
 void BootStickStatusLine();
 bool BootStickBootedTrial();
+bool BootStickModuleFailureReadable();
+struct BootModuleFailureRecord;
+int BootStickRecordModuleFailure(const BootModuleFailureRecord& record);
 bool BootStickReadTrialPrevious(char (&out)[48]);
 int BootStickSetTrialKeep(bool rearm);
 namespace features { struct Journal; struct TrialState; enum class Origin; }

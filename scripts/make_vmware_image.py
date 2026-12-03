@@ -8,6 +8,7 @@ Fresh images use the selected-app composer so the launcher reflects the
 installed profile.
 """
 
+from boot_module_requirements import validate_initrd
 import argparse
 import gzip
 import hashlib
@@ -166,7 +167,7 @@ def make_initrds(work, build, payload, policy, profile, commit, name, autofit):
     tree = work / 'initrd'
     modules = tree / 'kernel/drivers'
     modules.mkdir(parents=True)
-    for module in ('e1000.mod', 'vmware_svga.mod', 'intel_hda.mod'):
+    for module in ('e1000.mod', 'vmware_svga.mod', 'intel_hda.mod', 'sched_eevdf.mod'):
         shutil.copy2(build / 'drivers' / module, modules / module)
     env = dict(os.environ, BROOK_BUILD_DIR=str(tree), BROOK_INITRD_KIB='16384')
     for key in ('BROOK_PROVIDER_PAYLOAD', 'BROOK_INITRD_MARKERS', 'BROOK_HARDWARE_PAYLOAD_ID'):
@@ -198,6 +199,8 @@ def make_initrds(work, build, payload, policy, profile, commit, name, autofit):
         fat_write(desktop, 'ETC/vmware-autofit', b'1\n')
     fat_write(desktop, 'BOOT/INIT.RC', add_clearwater_start(DESKTOP_RC))
     fat_write(recovery, 'BOOT/INIT.RC', RECOVERY_RC)
+    validate_initrd(desktop)
+    validate_initrd(recovery)
     fat_write(desktop, 'BOOT/BIN/BASH', (profile / 'bin/bash').read_bytes())
     wallpaper = wallpaper_raw()
     check_wallpaper(wallpaper)

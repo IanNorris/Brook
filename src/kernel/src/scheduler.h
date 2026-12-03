@@ -4,6 +4,7 @@
 #include "sched_ops.h"
 #include "ready_latency.h"
 #include "runtime_accounting.h"
+#include "sched_cpu_select.h"
 
 struct KernelCpuEnv;
 
@@ -60,7 +61,8 @@ uint64_t SchedulerContextSwitchGeneration(unsigned cpu);
 
 // Yield the current timeslice voluntarily.
 extern "C" void SchedulerYield();
-void SchedulerUserYield();
+// syscallThread is the issuing thread when already known by the caller.
+void SchedulerUserYield(const Process* syscallThread = nullptr);
 struct UserSchedConfig;
 uint8_t SchedulerUserPiRank(const Process* task);
 enum class UserSchedChange : uint8_t { Nice, Param, Policy, Attributes };
@@ -366,6 +368,21 @@ const char* SchedulerPolicyName();
 // callers format/send after release. No blocked-time or wakeup-IPI measurement.
 void SchedulerReadyLatency(ReadyLatencyAction action, ReadyLatencySnapshot* output);
 bool SchedulerReadyLatencyWatch(uint32_t pid);
+
+// int30p sched_yield / wake placement toggles (boot features sched-yield-fast,
+// sched-wake-idle; both default on). Mode: -1 query, 0 off, 1 on. Returns the
+// resulting mode. SchedulerApplyBootFeatures reads the boot overrides once.
+bool SchedulerYieldFastMode(int mode);
+bool SchedulerWakeIdleMode(int mode);
+void SchedulerApplyBootFeatures();
+struct SchedulerYieldStats {
+    SchedYieldCounters yield;
+    SchedWakeCounters wake;
+    uint64_t idleMask = 0, kickPendingMask = 0;
+    uint32_t cpus = 0, readyHint = 0;
+    uint16_t core[SchedCpuSelectMax]{};
+};
+void SchedulerYieldStatsRead(SchedulerYieldStats* out, bool reset);
 
 // Panic-safe process enumeration — no locks, assumes all other CPUs halted.
 uint32_t PanicGetProcessCount();

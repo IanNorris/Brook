@@ -1,4 +1,5 @@
 #include "task_rows.h"
+#include "task_cpu.h"
 #include <assert.h>
 
 int main(void)
@@ -39,5 +40,19 @@ int main(void)
     assert(!task_can_end(next, 3, selected));
     assert(task_can_end(next, 3, task_identity(&next[1])));
     assert(task_cpu_percent(&next[1], old, 2100, 2000) < 0);
+
+    TaskCpuCounters start, end;
+    assert(task_cpu_parse("cpu  100 0 0 900 0 0 0 0 0 0\n", &start));
+    assert(task_cpu_parse("cpu  185 5 6 1770 15 2 2 15 40 1\n", &end));
+    assert(task_cpu_total_percent(end, start) == 10.0);
+    assert(task_cpu_total_percent(end, end) < 0);
+    assert(task_cpu_total_percent(start, end) < 0);
+    assert(task_cpu_total_percent((TaskCpuCounters){200, 900}, start) == 100.0);
+    assert(task_cpu_total_percent((TaskCpuCounters){100, 1000}, start) == 0.0);
+    assert(task_cpu_parse("cpu  100 0 0 900\n", &start));
+    assert(!task_cpu_parse("cpu0 100 0 0 900\n", &end));
+    assert(!task_cpu_parse("cpu  100 0 0\n", &end));
+    assert(!task_cpu_parse("cpu  100 0 0 -1\n", &end));
+    assert(!task_cpu_parse("cpu  18446744073709551615 1 0 0\n", &end));
     return 0;
 }

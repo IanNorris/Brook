@@ -20,12 +20,28 @@
 #include "nv_gsp/nv_mmu_invalidate.h"
 #include "nv_gsp/nv_gsp_bar1.h"
 #include "nv_gsp/nv_vram_layout.h"
+#include "nv_gsp/nv_gsp_m3.h"
 
 using namespace brook::nvgsp;
 namespace rm = brook::nvgsp::rm570;
 
 constexpr uint64_t kElf570 = 28528288;   // .fwimage of gsp-570.144.bin
 constexpr uint64_t kBoot570 = 0x1000;    // bootloader-570.144.bin data_size
+
+static void TestFullscreenCopyWords() {
+    constexpr CeRect rect{0x9c02400000, 0x5001000000, 15360, 16384, 15360, 2160};
+    uint32_t words[24] = {};
+    assert(CeOpaqueCopyWords(words, rect) == 15);
+    assert(words[14] == 0x786); // pitch input and output, remap, flush
+    assert(CeOpaqueCopyWords(words, rect, 6) == 24);
+    assert(words[11] == 3840 && words[12] == 2160);
+    assert(words[13] == rm::host::IncHeader(4, 0x0728, 5));
+    assert(words[14] == 0x1050 && words[15] == 3840 && words[16] == 2160);
+    assert(words[17] == 1 && words[18] == 0);
+    assert(words[19] == rm::host::IncHeader(4, 0x0744, 2));
+    assert(words[20] == 0 && words[21] == 0);
+    assert(words[22] == rm::host::IncHeader(4, 0x0300, 1) && words[23] == 0x706);
+}
 
 static void TestWprTrace() {
     FbLayoutInput in;
@@ -393,6 +409,7 @@ static void TestVramLayout() {
 }
 
 int main() {
+    TestFullscreenCopyWords();
     TestWprTrace();
     TestWprDesignDoc();
     TestRadix3();

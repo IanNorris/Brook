@@ -4,6 +4,7 @@
 Build nix/hardware-packages.nix -A profile first, then run inside nix-shell.
 The generated desktop stores home/settings in RAM and loses them at shutdown.
 """
+from boot_module_requirements import validate_initrd
 import argparse, json, os, shutil, struct, subprocess
 from pathlib import Path
 ROOT=Path(__file__).resolve().parents[1]
@@ -68,6 +69,7 @@ rc=base/'INIT.RC';rc.write_text('set wm\nset vfb none\nsched eevdf\nkconsole\n'
  'run --console --uid 1000 /boot/HWSTATUS.ELF\n'
  'run --console --uid 1000 /boot/USBPROBE.ELF /media/usb/READTEST.BIN --concurrent\n')
 run('mcopy','-o','-i',initrd,rc,'::BOOT/INIT.RC')
+validate_initrd(initrd)
 readme=probe/'payload/README.TXT'
 readme.write_text("Brook Dell XPS 13 9343 offline hardware desktop\n\n"
     "Boot the UEFI USB entry with Secure Boot disabled. No installation or disk formatting is performed.\n"

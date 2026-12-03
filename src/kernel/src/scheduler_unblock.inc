@@ -34,9 +34,11 @@ static void SchedulerMakeReadyLocked(Process* proc)
         if (ready)
             SchedulerMakeReadyLocked(proc);
     }
+    // Copy placement hints while the ready lock still orders this wake.
+    const auto wakeHint = SchedulerWakeHint(proc);
     SchedLockRelease(g_readyLock, flags);
     if (ready)
-        KickIdleCpu();
+        KickIdleCpu(wakeHint);
     return ready;
 }
 
@@ -116,9 +118,10 @@ static void SchedulerUnblockInternal(Process* proc, bool continued)
         return;
     }
     SchedulerMakeReadyLocked(proc);
+    const auto wakeHint = SchedulerWakeHint(proc);
     SchedLockRelease(g_readyLock, rlf4);
 
-    KickIdleCpu();
+    KickIdleCpu(wakeHint);
 }
 
 void SchedulerUnblock(Process* proc) { SchedulerUnblockInternal(proc, false); }
