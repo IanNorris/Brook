@@ -56,7 +56,7 @@ struct App {
     unsigned setup[3][CONTROL_COUNT], active[CONTROL_COUNT], cpus, seconds;
     double series[3][HISTORY];
     unsigned samples;
-    gboolean described, sampled, waited, eof, errors_eof, stopped, closing, success;
+    gboolean described, sampled, waited, eof, errors_eof, stopped, closing, success, space_down;
     gint64 start_us, request_us;
     guint clock;
 };
@@ -507,6 +507,7 @@ static void toggle(GtkButton *button, gpointer opaque)
         set_text(app->note, error->message);
         return;
     }
+    g_debug("Stress started runner (workers=%u)", app->active[THREADS]);
     app->start_us = g_get_monotonic_time();
     app->request_us = 0;
     app->sampled = app->stopped = app->waited = app->eof = app->errors_eof = FALSE;
@@ -542,11 +543,25 @@ static gboolean shortcut(GtkWidget *widget, GdkEventKey *event, gpointer opaque)
 {
     (void)widget;
     struct App *app = opaque;
-    if (event->keyval != GDK_KEY_space ||
-        (event->state & gtk_accelerator_get_default_mod_mask()) ||
-        !gtk_widget_get_sensitive(app->toggle)) return FALSE;
-    toggle(NULL, app);
+    if (event->keyval != GDK_KEY_space) return FALSE;
+    if (event->type == GDK_KEY_PRESS) {
+        if (event->state & gtk_accelerator_get_default_mod_mask()) return FALSE;
+        app->space_down = TRUE;
+        return TRUE;
+    }
+    if (!app->space_down) return FALSE;
+    app->space_down = FALSE;
+    if (gtk_widget_get_sensitive(app->toggle)) toggle(NULL, app);
     return TRUE;
+}
+
+static gboolean forget_space(GtkWidget *widget, GdkEventFocus *event, gpointer opaque)
+{
+    (void)widget;
+    (void)event;
+    struct App *app = opaque;
+    app->space_down = FALSE;
+    return FALSE;
 }
 
 static void copy_results(GtkButton *button, gpointer opaque)
@@ -856,6 +871,8 @@ int main(int argc, char **argv)
     g_signal_connect(app.window, "delete-event", G_CALLBACK(close_window), &app);
     g_signal_connect(app.window, "destroy", G_CALLBACK(window_destroyed), &app);
     g_signal_connect(app.window, "key-press-event", G_CALLBACK(shortcut), &app);
+    g_signal_connect(app.window, "key-release-event", G_CALLBACK(shortcut), &app);
+    g_signal_connect(app.window, "focus-out-event", G_CALLBACK(forget_space), &app);
     g_signal_connect(app.toggle, "clicked", G_CALLBACK(toggle), &app);
     g_signal_connect(app.copy, "clicked", G_CALLBACK(copy_results), &app);
     update_theme(&app);
