@@ -1,9 +1,11 @@
 """Opt-in Brook physical-machine TCP sessions; no QEMU or host desktop APIs."""
 import contextlib
+from contextvars import ContextVar
 import re
 import fcntl
 import ipaddress
 import json
+import math
 import os
 from pathlib import Path
 import stat
@@ -14,8 +16,9 @@ import hashlib
 import zlib
 
 from common import ROOT,write_json
-from guest_transport import exchange,exchange_v3
+from guest_transport import exchange,exchange_v3,validate_commands
 from jobs import Jobs,GuestJobError,validate_id
+import presence as agent_presence
 from ui import Ui
 from mc_activity import report, tracked
 if str(Path(__file__).resolve().parents[1]) not in sys.path:
@@ -27,9 +30,12 @@ class HardwareBootChanged(GuestJobError):
     pass
 
 class Hardware:
-    def __init__(self,registry=None):
+    def __init__(self,registry=None,*,presence=True):
         self.registry=Path(registry or os.environ.get('BROOK_HARDWARE_REGISTRY',ROOT/'build/hardware-bridge')).absolute()
-        self.jobs=Jobs(self.registry,self.load_session,self.session_lock,self.guest,write_json,self.guest_batch)
+        self.presence_enabled=presence
+        self._presence_lease=ContextVar('hardware_presence',default=None)
+        self.jobs=Jobs(self.registry,self.load_session,self.session_lock,self.guest,write_json,self.guest_batch,
+                       presence=self.presence_operation)
         self.ui=Ui(self.registry,self.load_session,self.session_lock,self.guest,write_json,self.guest_batch)
 
     def activity(self, session, op, label):
@@ -83,8 +89,46 @@ class Hardware:
         if command.startswith(('bridge job ','bridge ui ')) and command.endswith(' '+boot):return command
         return 'bridge guard '+boot+' '+command
 
-    def guest_batch(self,data,commands,timeout=8,progress=None,on_reply=None):
-        arguments=(data['host'],data['port'],[self.guarded(data,c) for c in commands],timeout)
+    @staticmethod
+    def named_presence(data):
+        caps=data.get('guest_capabilities',{})
+        return session_auth_mode(data)=='v3' and caps.get('presence_named_api')==1
+
+    @contextlib.contextmanager
+    def presence_operation(self,session,label):
+        current=self._presence_lease.get()
+        if not self.presence_enabled or not agent_presence.enabled() or not session:
+            yield None
+            return
+        if current is not None and current.session==session:
+            yield None
+            return
+        lease=agent_presence.OperationPresence(
+            session,label,lambda command,named:self.send_presence(session,command,named))
+        token=self._presence_lease.set(lease)
+        try:
+            yield lease
+        except BaseException:
+            lease.failed=True
+            raise
+        finally:
+            try:
+                lease.close()
+            finally:
+                self._presence_lease.reset(token)
+
+    def send_presence(self,session,command,named):
+        try:
+            data=self.load_session(session)
+            if named and not self.named_presence(data):
+                raise agent_presence.PresenceGone('Named presence is not available')
+            wire=command if named else self.guarded(data,command)
+            return self._exchange(data,[wire],agent_presence.OPERATION_BEAT_TIMEOUT_S)[0]
+        except (RuntimeError,ValueError,KeyError) as error:
+            raise agent_presence.PresenceGone(str(error)) from error
+
+    def _exchange(self,data,commands,timeout,progress=None,on_reply=None):
+        arguments=(data['host'],data['port'],commands,timeout)
         if session_auth_mode(data)=='v3':
             from bridge_v3 import BridgeV3BootMismatch
 
@@ -97,6 +141,23 @@ class Hardware:
         for reply in replies:
             if 'boot_error' in reply:raise HardwareBootChanged('Stale guest boot')
         return replies
+
+    def guest_batch(self,data,commands,timeout=8,progress=None,on_reply=None):
+        guarded=[self.guarded(data,c) for c in commands]
+        validate_commands(guarded)
+        session=data.get('session')
+        if (not session or any(c.startswith('bridge presence') for c in commands) or
+                data.get('guest_capabilities',{}).get('recovery_only')):
+            return self._exchange(data,guarded,timeout,progress,on_reply)
+        with self.presence_operation(session,'Guest command') as lease:
+            current=lease or self._presence_lease.get()
+            if current is not None and current.session==session:
+                current.start(data,self.named_presence(data))
+            replies=self._exchange(data,guarded,timeout,progress,on_reply)
+            if lease is not None:
+                for reply in replies:
+                    lease.observe(reply)
+            return replies
 
     def guest(self,data,command,timeout=8):return self.guest_batch(data,[command],timeout)[0]
 
@@ -156,12 +217,16 @@ class Hardware:
         mark the descriptor detached. Idempotent; attach again to resume."""
         with self.session_lock(session,live=False) as data:
             result={'session':session,'guest_boot_id':data['guest_boot_id'],'previous_state':data.get('state')}
+            data['state']='detached';write_json(self.registry/session/'session.json',data)
             try:
-                reply=self.guest(data,'bridge presence detach',3)
-                result['guest_presence']=reply.get('state') if reply.get('presence_api')==1 else 'unsupported'
+                if self.named_presence(data):
+                    reply,=self._exchange(data,[f'bridge presence leave {session}'],3)
+                    result['guest_presence']=reply.get('state','hidden') if reply.get('presence_named_api')==1 and not reply.get('presence_error') else 'unsupported'
+                else:
+                    reply=self.guest(data,'bridge presence detach',3)
+                    result['guest_presence']=reply.get('state') if reply.get('presence_api')==1 else 'unsupported'
             except HardwareBootChanged:result['guest_presence']='boot_changed'
             except (OSError,ValueError) as error:result.update(guest_presence='unreachable',error=str(error))
-            data['state']='detached';write_json(self.registry/session/'session.json',data)
         result['note']='Detached; later calls on this session are refused. Use hw_attach to start a new pinned session.'
         return result
 
@@ -176,6 +241,7 @@ class Hardware:
         return {'sessions':rows,'reachability':'Not probed; call hw_doctor for the selected session'}
 
     @tracked("Check bridge health")
+    @agent_presence.operation('Bridge health')
     def doctor(self,session,**_):
         data=self.load_session(session)
         caps={'qmp':False,'host_desktop':False,'pause':False,'force_stop':False,'registers':False,
@@ -237,8 +303,48 @@ class Hardware:
         return result
 
     @tracked("Kernel debug command")
+    @agent_presence.operation('Debug command')
     def command(self,session,command,**_):
         with self.session_lock(session) as data:return self.guest(data,command)
+
+    AGENT_EVENTS = ("message", "pause", "resume", "done", "skip", "ill_do_it", "give_back")
+
+    def agent_status_id(self, session, **_):
+        """Stable per-operator ID, recovered without a guest request or private-key output."""
+        from bridge_v3 import read_operator_key
+        data = self.load_session(session)
+        if session_auth_mode(data) != 'v3':
+            raise ValueError('Agent status requires an authenticated v3 session')
+        public_key = bytes(read_operator_key(Path(data['operator_key_file'])).verify_key)
+        return {"id": hashlib.sha256(b"Brook agent status v1\0" + public_key).hexdigest()[:32]}
+
+    @agent_presence.operation('Wait for panel')
+    def agent_status_wait(self, session, status_id=None, timeout_s=60, events=None, since=0, **_):
+        """One boot-pinned guest long poll. No host retry or status polling."""
+        if isinstance(timeout_s, bool) or not isinstance(timeout_s, (int, float)) or not math.isfinite(timeout_s) or not 0 <= timeout_s <= 60:
+            raise ValueError('timeout_s must be a finite number from 0 through 60')
+        if isinstance(since, bool) or not isinstance(since, int) or not 0 <= since <= 0xffffffff:
+            raise ValueError('since must be a uint32 event cursor')
+        events = list(self.AGENT_EVENTS) if events is None else events
+        if not isinstance(events, list) or not events or any(not isinstance(e, str) or e not in self.AGENT_EVENTS for e in events):
+            raise ValueError('events must be a nonempty list of panel event names')
+        mask = sum(1 << i for i, name in enumerate(self.AGENT_EVENTS) if name in events)
+        if status_id is None:
+            status_id = self.agent_status_id(session)['id']
+        validate_id(status_id)
+        milliseconds = math.ceil(timeout_s * 1000)
+        command = f'bridge hardware agent-status wait {status_id} {milliseconds} {mask} {since}'
+        with self.session_lock(session) as data:
+            if session_auth_mode(data) != 'v3':
+                raise ValueError('Agent status requires an authenticated v3 session')
+            result = self.guest(data, command, timeout=timeout_s + 8)
+        if result.get('agent_status_api') != 1 or result.get('id') != status_id:
+            raise RuntimeError(result.get('agent_status_error', 'Agent status wait unavailable on this boot'))
+        if result.get('errno'):
+            raise OSError(result['errno'], 'Agent status wait refused')
+        if result.get('wait_result') not in ('event', 'timeout', 'inactive'):
+            raise RuntimeError('Incomplete agent status wait response')
+        return result
 
     # Synthetic input through the kernel's `inject` debug commands (a registered
     # debug input device, as QEMU input reaches the same compositor queue). Each
@@ -246,6 +352,7 @@ class Hardware:
     INPUT_TYPES={'move','click','key','keydown','keyup','type','combo','sleep','button','rel'}
     BUTTONS={'left':0,'right':1,'middle':2}
     @tracked("Send input")
+    @agent_presence.operation('Send input')
     def input(self,session,actions,**_):
         if not isinstance(actions,list) or not 1<=len(actions)<=64:raise ValueError('actions: 1..64 entries')
         cmds=[]
@@ -290,6 +397,7 @@ class Hardware:
         return {'session':session,'completed':sum(1 for x in results if x['ok']),'requested':len(cmds),'results':results}
 
     @tracked("Transfer guest data")
+    @agent_presence.operation('Transfer data')
     def transfer(self,session,request_id,action,key_file,output,source=None,artifact_id=None,port=1236,keep_raw=False,
                  window=None,window_area='frame',cursor=False,**_):
         # Payloads never pass through the MCP serializer. One job identity,
@@ -331,6 +439,7 @@ class Hardware:
         return reply
 
     @tracked("Retrieve panic report")
+    @agent_presence.operation('Get panic report')
     def panic_report(self,session,request_id,key_file=None,output=None,port=1236,**_):
         from hardware_panic_workflow import PanicRun
         if output is None:raise ValueError('A panic report output directory is required')
@@ -341,6 +450,7 @@ class Hardware:
                 'artifact_path':result['artifact_path'],'receipt_path':str(Path(output).absolute()/'receipt.json')}
 
     @tracked("Read recovery panic")
+    @agent_presence.operation('Recovery panic')
     def recovery_panic(self,session,output,previous=False,**_):
         """Read the immutable boot-pinned recovery snapshot; never touch guest storage."""
         if type(previous) is not bool:raise ValueError('previous must be a boolean')
@@ -377,6 +487,7 @@ class Hardware:
                     'crc32':f'{crc:08x}','sha256':hashlib.sha256(packet).hexdigest(),'artifact_path':str(path)}
 
     @tracked("Power request")
+    @agent_presence.operation('Power request')
     def power(self,session,request_id,operation,force=False,reason=None,**_):
         validate_id(request_id)
         verbs={'shutdown':'shutdown','restart':'restart','status':'power_status','cancel':'cancel','commit':'commit','force_apps':'force_apps',
@@ -407,6 +518,7 @@ class Hardware:
         return {'session':session,'guest_boot_id':data['guest_boot_id'],**result}
 
     @tracked("Sample system statistics")
+    @agent_presence.operation('System stats')
     def stats(self,session,audio_details=False,**_):
         commands=['bridge stats']+(['audio stats'] if audio_details else [])
         with self.session_lock(session) as data:replies=self.guest_batch(data,commands)
@@ -415,6 +527,7 @@ class Hardware:
         return result
 
     @tracked("Sample temperatures")
+    @agent_presence.operation('Temperatures')
     def thermal(self,session,history=False,graph=False,power=False,**_):
         # Read-only CPU/GPU temperature, power and frequency from the kernel
         # thermal sampler; history = last 60 s of 250 ms samples, graph = last
@@ -428,6 +541,7 @@ class Hardware:
         return result
 
     @tracked("Read kernel log")
+    @agent_presence.operation('Read kernel log')
     def logs(self,session,cursor=0,limit=64,**_):
         if any(isinstance(n,bool) or not isinstance(n,int) for n in (cursor,limit)) or not 0<=cursor<=0xffffffff or not 1<=limit<=64:raise ValueError('Use uint32 line cursor and limit 1..64')
         with self.session_lock(session) as data:reply=self.guest(data,f'bridge hardware logs {cursor} {limit}')
@@ -435,25 +549,32 @@ class Hardware:
         return {'session':session,'guest_boot_id':data['guest_boot_id'],**reply}
 
     @tracked("Run guest program")
+    @agent_presence.operation('Run guest app')
     def guest_run(self,session,request_id,argv,cwd='/data/home',env=None,uid=1000,wait_s=0,_cancel=None,task_limit=None,**_):
         return self.jobs.submit(session,request_id,argv,cwd,env,uid,wait_s,_cancel,task_limit)
 
     @tracked("Inspect guest job")
+    @agent_presence.operation('Inspect job')
     def job(self,session,operation_id,stdout_offset=0,stderr_offset=0,output_limit=4096,wait_s=0,_cancel=None,**_):
         return self.jobs.status(session,operation_id,stdout_offset,stderr_offset,output_limit,wait_s,_cancel)
 
     @tracked("List guest windows")
+    @agent_presence.operation('List windows')
     def windows(self,session,**_):return self.ui.windows(session)
     @tracked("List installed apps")
+    @agent_presence.operation('List apps')
     def apps(self,session,**_):return self.ui.apps(session)
     @tracked("Launch guest app")
+    @agent_presence.operation('Launch app')
     def launch(self,session,app,request_id,wait_for='window',wait_s=2,_cancel=None,**_):
         return self.ui.launch(session,app,request_id,wait_for,wait_s,_cancel)
 
     @tracked("Apply window action")
+    @agent_presence.operation('Window action')
     def window(self,session,window,action,request_id,restore_target=None,wait_for='applied',wait_s=2,_cancel=None,**_):
         return self.ui.submit(session,window,action,request_id,restore_target,wait_for,wait_s,_cancel)
 
     @tracked("Inspect window action")
+    @agent_presence.operation('Inspect UI')
     def ui_status(self,session,operation_id,wait_s=0,wait_for='applied',_cancel=None,**_):
         return self.ui.status(session,operation_id,wait_s,wait_for,_cancel)

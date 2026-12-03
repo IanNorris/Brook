@@ -1021,6 +1021,8 @@ register("hw_stats",hardware.stats,"Memory, processes and compositor intervals f
 register("hw_thermal",hardware.thermal,"Boot-pinned CPU/GPU temperature (package, per-core, TjMax), RAPL power (package/cores/GT), CPU C0 frequency and GPU clock, with maxima since boot; optional 60 s history, 2 min graph or P-state/C-state registers; read-only",{**SESSION,"history":{"type":"boolean"},"graph":{"type":"boolean"},"power":{"type":"boolean"}},["session"],True)
 register("hw_logs",hardware.logs,"Boot-pinned bounded kernel log lines with retention loss and a next cursor",{**SESSION,"cursor":INT,"limit":INT},["session"],True)
 register("hw_power",hardware.power,"Request, observe, cancel or commit a checked hardware shutdown/reset. When force_apps is available, it closes apps and discards unsaved changes. After a failed checked shutdown, retry repeats the final sync. force_power_off and force_restart proceed without a successful final sync; pending writes may be lost.",{**SESSION,"request_id":STR,"operation":{"type":"string","enum":["shutdown","restart","status","cancel","commit","force_apps","retry","force_power_off","force_restart","pending"]},"force":{"type":"boolean"},"reason":{"type":"string","enum":["boot_update","software_update"]}},["session","request_id","operation"])
+register("hw_agent_status_id",hardware.agent_status_id,"Recover the stable status ID for the authenticated operator after a runner restart. No guest request.",SESSION,["session"],True)
+register("hw_agent_status_wait",hardware.agent_status_wait,"Wait in one authenticated guest request for panel events or a deadline. Reuse event_cursor as since. The single guest command lane is occupied while waiting, local panel controls remain live.",{**SESSION,"status_id":STR,"timeout_s":{"type":"number","minimum":0,"maximum":60},"since":{"type":"integer","minimum":0,"maximum":4294967295},"events":{"type":"array","minItems":1,"items":{"type":"string","enum":list(Hardware.AGENT_EVENTS)}}},["session"],True)
 register("hw_command",hardware.command,"Run one kernel debug command on the pinned hardware boot; no host shell, no automatic retry after uncertain delivery",{**SESSION,"command":STR},["session","command"])
 register("hw_guest_run",hardware.guest_run,"Structured guest argv with durable request identity and separate output; uses the same guarded jobs as VMs",{**SESSION,"request_id":STR,"argv":{"type":"array","items":STR},"cwd":STR,"env":{"type":"object"},"uid":INT,"wait_s":NUM,"task_limit":INT},["session","request_id","argv"])
 register("hw_job",hardware.job,"Recover or observe an existing hardware job without replaying it",{**SESSION,"operation_id":STR,"stdout_offset":INT,"stderr_offset":INT,"output_limit":INT,"wait_s":NUM},["session","operation_id"],True)
@@ -1082,30 +1084,25 @@ register("vm_audio_capture",audio_capture,"Bounded PCM WAV capture without speak
 register("vm_audio_analyze",audio_analyze,"Return waveform artifact and metrics for a session WAV artifact",{**SESSION,**IMAGE_OPTION,"artifact_name":STR},["session","artifact_name"],True)
 
 
-# MCP server mode only (see presence.py): heartbeats for sessions this
-# process has used, driving the guest taskbar agent indicator.
+# MCP keeps virtual sessions visible between calls. Hardware and the CLI
+# drive bounded operation-scoped presence in Hardware itself.
 PRESENCE=None
-PRESENCE_UNTRACKED={"vm_sessions","hw_sessions","hw_detach","vm_start"}
 
 
 def presence_send(kind,session,command):
-    try:data=hardware.load_session(session) if kind=="hw" else load_session(session)
-    except Exception as error:raise agent_presence.PresenceGone(str(error)) from error
     try:
-        if kind=="hw":return hardware.guest(data,command,agent_presence.BEAT_TIMEOUT_S)
+        data=load_session(session)
         return guest(data,command,agent_presence.BEAT_TIMEOUT_S)
-    except (HardwareBootChanged,RuntimeError,ValueError) as error:
+    except (HardwareBootChanged,RuntimeError,ValueError,FileNotFoundError) as error:
         raise agent_presence.PresenceGone(str(error)) from error
 
 
 def presence_note(name,arguments,result):
-    if PRESENCE is None:return
-    kind=name[:2]
+    if PRESENCE is None or not name.startswith("vm_"):return
     session=arguments.get("session")
-    if name=="hw_attach" and isinstance(result,dict):session=result.get("session")
-    if name not in PRESENCE_UNTRACKED and session:PRESENCE.touch(kind,session)
-    if name in {"vm_doctor","hw_doctor"} and isinstance(result,dict):
-        result["agent_presence"]=PRESENCE.entry(kind,session) or {"state":"not_tracked"}
+    if name not in {"vm_sessions","vm_start"} and session:PRESENCE.touch("vm",session)
+    if name=="vm_doctor" and isinstance(result,dict):
+        result["agent_presence"]=PRESENCE.entry("vm",session) or {"state":"not_tracked"}
 
 
 def call_tool(name,arguments,cancel=None):
@@ -1119,7 +1116,6 @@ def call_tool(name,arguments,cancel=None):
            (kind=="array" and not isinstance(v,list)) or (kind=="object" and not isinstance(v,dict)) or (kind in {"integer","number"} and
             (isinstance(v,bool) or not isinstance(v,(int,float)) or not math.isfinite(v) or (kind=="integer" and not isinstance(v,int)))):
             raise ValueError("Invalid type for "+k)
-    if name=="hw_detach" and PRESENCE is not None:PRESENCE.forget("hw",arguments["session"])
     result=fn(**arguments,_cancel=cancel)
     presence_note(name,arguments,result)
     delivery=Delivery(REGISTRY,arguments.get("session"),arguments.get("include_image",False))
@@ -1220,7 +1216,10 @@ if __name__=="__main__":
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--call",choices=TOOLS)
     parser.add_argument("--arguments",default="{}")
+    parser.add_argument("--no-presence",action="store_true",help="Disable automatic agent presence")
     options=parser.parse_args()
+    if options.no_presence:
+        os.environ["BROOK_BRIDGE_HEARTBEAT"]="0"
     if options.call:
         try:print(json.dumps(call_tool(options.call,json.loads(options.arguments))),flush=True)
         except Exception as error:print(json.dumps({"error":str(error)}));raise SystemExit(1)
