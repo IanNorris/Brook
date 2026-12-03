@@ -75,7 +75,7 @@ int SockSendUntil(int sock,const void* source,uint32_t len,uint64_t deadline)
 }
 bool DebugEpochInitialize(const char* proposal){std::memcpy(bootEpoch,proposal,sizeof(bootEpoch));return true;}
 bool DebugEpochMatches(const char* expected){return std::strcmp(bootEpoch,expected)==0;}
-bool DebugChannelSetReplyWriter(DebugReplyWriter,void*,bool){assert(false);return false;}
+bool DebugChannelSetReplyWriter(DebugReplyWriter,void*,bool,bool){assert(false);return false;}
 void DebugChannelClearReplyWriter(){assert(false);}
 void DebugPresenceRequestBegin(uint32_t){assert(false);}
 void DebugPresenceRequestEnd(){assert(false);}

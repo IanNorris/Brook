@@ -59,6 +59,8 @@ Vnode* VfsPathOpen(const VfsPath& path,int flags,int* error);
 // name to dispatch a backend mutation.
 Vnode* VfsOpenAt(const VfsPath& root,const VfsPath& start,const char* text,int flags,
                  uint16_t mode,uint16_t mask,int* error,bool followFinal=true);
+// Debug export: absolute existing regular file, forbids symlinks and bind mounts.
+Vnode* VfsOpenReadOnlyArtifact(const char* text,VnodeStat* info,int* error);
 // Open and executable permission check use held identities in one walk. The
 // resolved name is reporting only, derived from that walk's final parent/leaf.
 int VfsOpenExecutableAt(const VfsPath& root,const VfsPath& start,const char* text,

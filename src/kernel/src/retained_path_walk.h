@@ -104,6 +104,7 @@ int WalkRetainedPath(const Path& root, const Path& start, const char* text,
         }
         RetainedNodeInfo childInfo{};
         if(int e=fs.Stat(child.value,childInfo))return e;
+        if(childInfo.isSymlink && options.rejectSymlinks)return -40;
         if(childInfo.isSymlink && (!final || options.followFinal || trailing)) {
             if(++links>40)return -40;
             Owned magic{fs};

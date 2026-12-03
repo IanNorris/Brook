@@ -20,6 +20,7 @@
 #include "bridge_reply.h"
 #include "debug_local_policy.h"
 #include "debug_bridge_v3.h"
+#include "debug_bridge_ro_policy.h"
 #include "klog.h"
 #include "kprintf.h"
 #include "string.h"
@@ -450,6 +451,9 @@ static constexpr uint64_t TCP_LOCAL_REQUEST_TIMEOUT_MS = 250;
 // Recovery starts this before desktop handoff; the desktop script may request
 // it again. Keep one listener, including during concurrent spawn attempts.
 static uint32_t g_debugTcpSpawned = 0;
+#if defined(BROOK_BRIDGE_V3)
+static uint32_t g_debugRoSpawned = 0;
+#endif
 
 #if !defined(BROOK_BRIDGE_V3)
 static bool DebugTcpSendAll(int socket, const char* bytes, uint32_t length, uint64_t deadline=0)
@@ -491,27 +495,30 @@ static void DebugTcpRejectLocal(const char* command, uint32_t tokenBytes)
 }
 #endif
 
-static void DebugTcpThread(void* /*arg*/)
+static void DebugTcpThread(void* role)
 {
+    auto* running=static_cast<uint32_t*>(role);
+    const bool readOnly=running!=&g_debugTcpSpawned;
+    const uint16_t port=readOnly?DebugBridgeRoPort:DEBUG_TCP_PORT;
     // Create listen socket
     int listenSock = SockCreate(AF_INET, SOCK_STREAM, IPPROTO_TCP);
     if (listenSock < 0)
     {
         SerialPuts("DEBUG_TCP: failed to create socket\n");
-        __atomic_store_n(&g_debugTcpSpawned,0,__ATOMIC_RELEASE);
+        __atomic_store_n(running,0,__ATOMIC_RELEASE);
         return;
     }
 
     SockAddrIn addr;
     addr.sin_family = AF_INET;
-    addr.sin_port   = htons(DEBUG_TCP_PORT);
+    addr.sin_port   = htons(port);
     addr.sin_addr   = 0; // INADDR_ANY
 
     if (SockBind(listenSock, &addr) < 0)
     {
         SerialPuts("DEBUG_TCP: bind failed\n");
         SockClose(listenSock);
-        __atomic_store_n(&g_debugTcpSpawned,0,__ATOMIC_RELEASE);
+        __atomic_store_n(running,0,__ATOMIC_RELEASE);
         return;
     }
 
@@ -521,22 +528,22 @@ static void DebugTcpThread(void* /*arg*/)
 #else
     constexpr int PendingConnections = 2;
 #endif
-    if (SockListen(listenSock, PendingConnections) < 0)
+    if (SockListen(listenSock, readOnly?1:PendingConnections) < 0)
     {
         SerialPuts("DEBUG_TCP: listen failed\n");
         SockClose(listenSock);
-        __atomic_store_n(&g_debugTcpSpawned,0,__ATOMIC_RELEASE);
+        __atomic_store_n(running,0,__ATOMIC_RELEASE);
         return;
     }
 
-    KPrintf("DEBUG_TCP: listening on port %u\n", DEBUG_TCP_PORT);
+    KPrintf("DEBUG_TCP: listening on port %u%s\n",port,readOnly?" (read-only)":"");
 
     // Accept loop — handle one client at a time
     uint64_t nextUploadSweep=0;
     for (;;)
     {
         const uint64_t now=ApicTickCount();
-        if(now>=nextUploadSweep) {
+        if(!readOnly && now>=nextUploadSweep) {
             DebugJobsSweepUploads();
             nextUploadSweep=now+1000;
         }
@@ -557,7 +564,7 @@ static void DebugTcpThread(void* /*arg*/)
         const auto deadline = ApicTickCount() +
             (local ? TCP_LOCAL_REQUEST_TIMEOUT_MS : TCP_REMOTE_HELLO_TIMEOUT_MS);
         NetCountDebugClient(true);
-        DebugBridgeV3Serve(clientSock, peer.sin_addr, local, deadline);
+        DebugBridgeV3Serve(clientSock, peer.sin_addr, local, deadline, readOnly);
         NetCountDebugClient(false);
         if (local) SockUnrefUntil(clientSock, deadline);
         else SockUnrefBefore(clientSock, ApicTickCount() + TCP_LOCAL_REQUEST_TIMEOUT_MS);
@@ -691,19 +698,26 @@ static void DebugTcpThread(void* /*arg*/)
     }
 }
 
-void DebugTcpSpawn()
+static void DebugTcpSpawnOnce(uint32_t* running,const char* name)
 {
     uint32_t expected=0;
-    if(!__atomic_compare_exchange_n(&g_debugTcpSpawned,&expected,1,false,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE))return;
-    Process* thread = KernelThreadCreate("debug_tcp", DebugTcpThread, nullptr);
-    if (!thread)
-    {
+    if(!__atomic_compare_exchange_n(running,&expected,1,false,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE))return;
+    Process* thread=KernelThreadCreate(name,DebugTcpThread,running);
+    if(!thread) {
         SerialPuts("DEBUG_TCP: failed to create thread\n");
-        __atomic_store_n(&g_debugTcpSpawned,0,__ATOMIC_RELEASE);
+        __atomic_store_n(running,0,__ATOMIC_RELEASE);
         return;
     }
     SchedulerAddProcess(thread);
-    SerialPrintf("DEBUG_TCP: spawned pid=%u\n", thread->pid);
+    SerialPrintf("DEBUG_TCP: spawned pid=%u\n",thread->pid);
+}
+
+void DebugTcpSpawn()
+{
+    DebugTcpSpawnOnce(&g_debugTcpSpawned,"debug_tcp");
+#if defined(BROOK_BRIDGE_V3)
+    DebugTcpSpawnOnce(&g_debugRoSpawned,"debug_tcp_ro");
+#endif
 }
 
 #endif // BROOK_DEBUG_RING_TEST

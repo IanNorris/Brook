@@ -10,6 +10,7 @@ struct PathWalkOptions {
     bool parentOnly = false;
     // An open with O_CREAT and a missing trailing-slash leaf reports EISDIR.
     int missingTrailingError = -2;
+    bool rejectSymlinks = false;
 };
 
 // Provider: Stat(path, Node&), Search(path, const Node&), Readlink(path,buf,size).
@@ -86,6 +87,7 @@ int WalkPath(const char* path, char* output, uint32_t capacity, Provider& fs,
             if (length(current)>=capacity) return -36;
             copy(output,current); return 0;
         }
+        if (child.isSymlink && options.rejectSymlinks) return -40;
         if (child.isSymlink && (!final || options.followFinal || trailing)) {
             if (++links>40) return -40;
             if (!target.allocate()) return -12;

@@ -179,6 +179,7 @@ int VfsMountNamespaceCopy(MountNamespace* source,const VfsPath& root,const VfsPa
         mount->backing->RetainLocked();mount->used=true;mount->linked=original->linked;mount->lockedInherited=original->lockedInherited;
         mount->publication=++g_mountPublication;mount->rootIdentity=original->rootIdentity;
         mount->rootObjectOps=original->rootObjectOps;mount->rootIdentityKnown=original->rootIdentityKnown;
+        mount->bindAttachment=original->bindAttachment;
         mount->rootDevice=original->rootDevice;mount->attributes=original->attributes;mount->lockedAttributes=original->lockedAttributes;
         mount->rootFileUnlinked=original->rootFileUnlinked;
         StrCopy(mount->physicalRoot,original->physicalRoot,sizeof(mount->physicalRoot));
@@ -511,6 +512,7 @@ static int VfsMountNamespaceRecursiveBindLocked(MountNamespace* ns,const VfsPath
         *mount={};mount->owner=ns;mount->referenceState=1;mount->linked=true;
         mount->backing=original->backing;mount->backing->RetainLocked();
         mount->lockedInherited=original->lockedInherited;
+        mount->bindAttachment=original->bindAttachment;
         mount->rootIdentity=original->rootIdentity;mount->rootObjectOps=original->rootObjectOps;
         mount->rootIdentityKnown=original->rootIdentityKnown;
         mount->rootDevice=original->rootDevice;mount->attributes=original->attributes;
@@ -526,6 +528,7 @@ static int VfsMountNamespaceRecursiveBindLocked(MountNamespace* ns,const VfsPath
     MountEntry* graft=nullptr;int error=prepare(sourceMount,&graft);
     uint32_t count=error?0:1;
     if(!error) {
+        graft->bindAttachment=true;
         graft->lockedInherited=false; // new bind root; copied descendants keep restrictions
         graft->rootObject=source.object;VfsObjectRetain(source.object);
         graft->rootIdentity=source.object->identity;graft->rootObjectOps=source.object->ops;graft->rootIdentityKnown=true;
@@ -657,6 +660,7 @@ static int VfsMountNamespaceBindLocked(MountNamespace* ns,const VfsPath& source,
     mount->rootDevice=sourceAttachment->rootDevice;mount->attributes=sourceAttachment->attributes;
     mount->lockedAttributes=VfsBindRestrictionFloor(*sourceAttachment,*ns);
     mount->owner=ns;mount->referenceState=1;mount->backing=static_cast<MountEntry*>(source.attachment)->backing;
+    mount->bindAttachment=true;
     mount->backing->RetainLocked();mount->rootObject=source.object;VfsObjectRetain(source.object);
     mount->rootIdentity=source.object->identity;mount->rootObjectOps=source.object->ops;mount->rootIdentityKnown=true;
     mount->covered=target;VfsPathRetain(target);

@@ -1,6 +1,7 @@
 #include "debug_bridge_v3.h"
 #include "debug_bridge_v3_keys.h"
 #include "debug_bridge_v3_policy.h"
+#include "debug_bridge_ro_policy.h"
 
 #include "apic.h"
 #include "build_info.h"
@@ -279,12 +280,12 @@ bool DebugBridgeV3Available() { return authAvailable; }
 const char* DebugBridgeV3PolicySha256() { return policySha; }
 const char* DebugBridgeV3InitrdSha256() { return initrdSha; }
 
-void DebugBridgeV3Serve(int socket, uint32_t peerAddress, bool local, uint64_t helloDeadline)
+void DebugBridgeV3Serve(int socket,uint32_t peerAddress,bool local,uint64_t helloDeadline,bool readOnly)
 {
     uint8_t client[BrookBridgeV3ClientBytes];
     if (!ReadExact(socket, client, 1, helloDeadline)) return;
     if (client[0] != ClientMagic[0]) {
-        if (client[0] == '@' || client[0] == 'b')
+        if (!readOnly && (client[0] == '@' || client[0] == 'b'))
             ServePublicCaps(socket, static_cast<char>(client[0]), local, helloDeadline);
         return;
     }
@@ -306,12 +307,27 @@ void DebugBridgeV3Serve(int socket, uint32_t peerAddress, bool local, uint64_t h
         !session.Read(BrookBridgeV3End, nullptr, 0, endLength, requestDeadline)) return;
     command[--length] = '\0';
 
-    if (!DebugChannelSetReplyWriter(WriteEncryptedReply, &session, true)) return;
-    if (request.operation == 1) DebugPresenceRequestBegin(peerAddress);
-    DebugHandleCommand(command, length);
+    if (!DebugChannelSetReplyWriter(WriteEncryptedReply,&session,true,readOnly))return;
+    const char* body=command+1;
+    while(*body>='0' && *body<='9')++body;
+    if(readOnly && DebugRoClassify(body+1)==DebugRoKind::Denied) {
+        // Preserve the request envelope for typed client-side refusal handling.
+        static constexpr char begin[]="BRIDGE_BEGIN ",end[]="BRIDGE_END ";
+        static constexpr char error[]="\n{\"ro_error\":\"Operation unavailable on read-only bridge\"}\n";
+        session.Append(begin,sizeof(begin)-1);
+        session.Append(command+1,static_cast<uint32_t>(body-command-1));
+        session.Append(error,sizeof(error)-1);
+        session.Append(end,sizeof(end)-1);
+        session.Append(command+1,static_cast<uint32_t>(body-command-1));
+        session.Append("\n",1);
+    }else {
+        const bool presence=!readOnly && request.operation==1;
+        if(presence)DebugPresenceRequestBegin(peerAddress);
+        DebugHandleCommand(command,length);
+        if(presence)DebugPresenceRequestEnd();
+    }
     DebugChannelClearReplyWriter();
-    if (request.operation == 1) DebugPresenceRequestEnd();
-    if (session.Flush()) session.Send(BrookBridgeV3End, 0, session.replyDeadline);
+    if(session.Flush())session.Send(BrookBridgeV3End,0,session.replyDeadline);
     crypto_wipe(command, sizeof(command));
 }
 

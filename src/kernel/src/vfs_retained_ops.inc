@@ -14,6 +14,35 @@ static int VfsWalkAtLocked(const VfsPath& root,const VfsPath& start,const char* 
     if(!root.object || !start.object)return -9;
     VfsRetainedProvider provider{realIds};return WalkRetainedPath(root,start,text,&walk.value,provider,options);
 }
+// Strict export open: no symlink, bind alias, special file, or additional link.
+Vnode* VfsOpenReadOnlyArtifact(const char* text,VnodeStat* info,int* error)
+{
+    if(!text || text[0]!='/' || !info || !error)return nullptr;
+    VfsPath root{};
+    *error=VfsPathRoot(&root);
+    if(*error)return nullptr;
+    Vnode* node=nullptr;
+    {
+        FileMutationGuard lookup(false);
+        VfsOwnedWalk walk;
+        VfsRetainedProvider provider{};
+        provider.rejectBind=true;
+        PathWalkOptions options{};
+        options.rejectSymlinks=true;
+        *error=WalkRetainedPath(root,root,text,&walk.value,provider,options);
+        if(!*error) {
+            const auto& path=walk.value.object;
+            const auto* ops=path.object->ops;
+            *info={};
+            *error=ops->stat?ops->stat(path.object,info):-95;
+            if(!*error && ((info->mode&0170000)!=0100000 || info->nlink!=1)) *error=-13;
+            if(!*error)node=VfsPathOpenLocked(path,VFS_O_READ,error);
+        }
+    }
+    VfsPathRelease(root);
+    return node;
+}
+
 static int VfsMutationLeaf(const VfsPath& parent,const char* name,bool requireWritable=true)
 {
     if(!parent.object)return -16;

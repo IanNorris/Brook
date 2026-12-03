@@ -198,7 +198,7 @@ struct MountEntry {
     MountEntry* next;
     MountNamespace* owner; // borrowed only while registered; namespace registry lease pins storage
     uint64_t referenceState; // publication + path/vnode holds; high bit marks detach
-    VfsObject* rootObject; // optional arbitrary bind root, independent of covered-parent paths
+    VfsObject* rootObject; // retained root for fresh and bind mounts
     char             mountPoint[PathMax];
     char             fsType[16];     // filesystem type name (e.g. "fatfs", "ext2")
     MountBacking*    backing;     // owned driver-mount reference
@@ -216,6 +216,7 @@ struct MountEntry {
     bool             rootIdentityKnown;
     bool             linked;
     bool             detachSelected;
+    bool             bindAttachment;
     bool             lockedInherited;
     // Conservative, transaction-protected lookup hints. Once set they stay
     // true for this attachment's lifetime; a stale true only costs a scan.

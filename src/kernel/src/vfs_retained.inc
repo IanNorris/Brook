@@ -163,7 +163,7 @@ static int VfsCoveredEntryMatchesLocked(const MountEntry& mount,const VfsPath& p
     const bool same=VfsPathSame(mount.coveredParent,{path.attachment,held}) && StrEq(mount.coveredName,leaf);
     VfsObjectRelease(held);return same;
 }
-static int VfsEnterMountsLocked(VfsPath* path,const VfsPath* parent=nullptr,const char* name=nullptr)
+static int VfsEnterMountsLocked(VfsPath* path,const VfsPath* parent=nullptr,const char* name=nullptr,bool rejectBind=false)
 {
     // Edges always point into a new attachment, so traversal cannot cycle.
     for(uint32_t step=0;step<VFS_MAX_MOUNT_DEPTH;++step) {
@@ -176,6 +176,7 @@ static int VfsEnterMountsLocked(VfsPath* path,const VfsPath* parent=nullptr,cons
             if(match) {child=&mount;break;}
         }
         if(!child)return 0;
+        if(rejectBind && child->bindAttachment)return -13;
         VfsPath next{};int error=VfsMountRootLocked(child,&next);
         if(error)return error;
         VfsPathRelease(*path);*path=next;
@@ -187,6 +188,7 @@ struct VfsRetainedProvider {
     // Legacy mount alias matching needs attachment identity before it can
     // check access. Callers exposing objects leave policy enabled.
     bool enforceSystemAccess=true;
+    bool rejectBind=false;
     bool Denied(const VfsPath& path) const {
         return enforceSystemAccess && VfsSystemMountDenied(static_cast<MountEntry*>(path.attachment));
     }
@@ -222,7 +224,7 @@ struct VfsRetainedProvider {
             VfsPathHoldMount(mount);
             out={mount,object};
         }
-        int error=VfsEnterMountsLocked(&out,&parent,name);
+        int error=VfsEnterMountsLocked(&out,&parent,name,rejectBind);
         if(!error && Denied(out))error=-13;
         if(error) { VfsPathRelease(out);out={}; }
         return error;

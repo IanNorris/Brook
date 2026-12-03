@@ -257,6 +257,26 @@ static void testFreshMounts(brook::MountNamespace* ns,const brook::VfsPath& root
     assert(!VfsMountNamespaceMountFresh(ns,target,"fresh",&freshOps,&first,0,0,&publication) && publication);
     auto source = resolve(root,root,"/ns-target");
     {
+        Node artifact{&first,1004,false,&first.root,{},{}};
+        Node link{&first,1005,false,&first.root,{},"/ns-target/artifact"};
+        first.root.children["artifact"]=&artifact;
+        first.root.children["link"]=&link;
+        VnodeStat info{};int error=0;
+        auto* found=VfsOpenReadOnlyArtifact("/ns-target/artifact",&info,&error);
+        assert(found && !error && info.ino==1004);
+        VfsClose(found);
+        assert(!VfsOpenReadOnlyArtifact("/ns-target/link",&info,&error) && error==-40);
+        artifact.nlink=2;
+        assert(!VfsOpenReadOnlyArtifact("/ns-target/artifact",&info,&error) && error==-13);
+        artifact.nlink=1;
+        assert(!VfsMountNamespaceBind(ns,source,second));
+        assert(!VfsOpenReadOnlyArtifact("/ns-a/artifact",&info,&error) && error==-13);
+        auto bound=resolve(root,root,"/ns-a");
+        assert(!VfsMountNamespaceDetach(ns,bound));VfsPathRelease(bound);VfsDrainMountCleanup();
+        first.root.children.erase("link");
+        first.root.children.erase("artifact");
+    }
+    {
         FileMutationGuard transaction;
         MountViewGuard view;
         static_cast<MountEntry*>(source.attachment)->attributes = MountReadOnly;

@@ -1,4 +1,5 @@
 #include "session_lock.h"
+#include "debug_bridge_ro_policy.h"
 #include "agent_status.h"
 #include "../../shared/brook_debug_frame.h"
 #include "core_dump.h"
@@ -5265,36 +5266,46 @@ void DebugChannelInit()
 static uint16_t g_debugReplySockets[65536] = {}; // socket+1, scoped by kernel-thread PID
 static uint64_t g_debugReplyDeadlines[MAX_SOCKETS]; // live reply socket, read by its owner only
 #if defined(BROOK_BRIDGE_V3)
-static Process* g_debugWriterOwner;
-static DebugReplyWriter g_debugReplyWriter;
-static void* g_debugWriterContext;
-static bool g_debugWriterAuthenticated;
+struct DebugReplySlot {
+    Process* owner=nullptr;
+    DebugReplyWriter writer=nullptr;
+    void* context=nullptr;
+    bool authenticated=false;
+};
+static DebugReplySlot g_debugWriters[2];
 
-bool DebugChannelSetReplyWriter(DebugReplyWriter writer, void* context, bool authenticated)
+static DebugReplySlot* DebugReplyWriterForCurrent()
 {
-    auto* self = ProcessCurrent();
-    if (!self || !writer || __atomic_load_n(&g_debugWriterOwner, __ATOMIC_ACQUIRE)) return false;
-    g_debugReplyWriter = writer;
-    g_debugWriterContext = context;
-    g_debugWriterAuthenticated = authenticated;
-    __atomic_store_n(&g_debugWriterOwner, self, __ATOMIC_RELEASE);
+    auto* self=ProcessCurrent();
+    if(!self)return nullptr;
+    for(auto& slot:g_debugWriters)
+        if(__atomic_load_n(&slot.owner,__ATOMIC_ACQUIRE)==self)return &slot;
+    return nullptr;
+}
+
+bool DebugChannelSetReplyWriter(DebugReplyWriter writer,void* context,bool authenticated,bool readOnly)
+{
+    auto* self=ProcessCurrent();
+    auto& slot=g_debugWriters[readOnly?1:0];
+    if(!self || !writer || __atomic_load_n(&slot.owner,__ATOMIC_ACQUIRE))return false;
+    // Each slot is installed and removed by its own serial listener thread.
+    slot.writer=writer;
+    slot.context=context;
+    slot.authenticated=authenticated;
+    __atomic_store_n(&slot.owner,self,__ATOMIC_RELEASE);
     return true;
 }
 
 void DebugChannelClearReplyWriter()
 {
-    if (__atomic_load_n(&g_debugWriterOwner, __ATOMIC_ACQUIRE) != ProcessCurrent()) return;
-    __atomic_store_n(&g_debugWriterOwner, nullptr, __ATOMIC_RELEASE);
-    g_debugWriterContext = nullptr;
-    g_debugReplyWriter = nullptr;
-    g_debugWriterAuthenticated = false;
+    auto* slot=DebugReplyWriterForCurrent();
+    if(slot)__atomic_store_n(&slot->owner,nullptr,__ATOMIC_RELEASE);
 }
 
 bool DebugChannelReplyAuthenticated()
 {
-    auto* self = ProcessCurrent();
-    return self && __atomic_load_n(&g_debugWriterOwner, __ATOMIC_ACQUIRE) == self &&
-           g_debugWriterAuthenticated;
+    auto* slot=DebugReplyWriterForCurrent();
+    return slot && slot->authenticated;
 }
 #endif
 
@@ -5346,9 +5357,7 @@ static int DebugSendAll(int sock, const char* data, uint32_t length)
 static int DebugReplySend(const char* data, uint32_t length)
 {
 #if defined(BROOK_BRIDGE_V3)
-    auto* self = ProcessCurrent();
-    if (self && __atomic_load_n(&g_debugWriterOwner, __ATOMIC_ACQUIRE) == self)
-        return g_debugReplyWriter(g_debugWriterContext, data, length);
+    if(auto* slot=DebugReplyWriterForCurrent())return slot->writer(slot->context,data,length);
 #endif
     const int sock = DebugReplySocket();
     return sock >= 0 ? DebugSendAll(sock, data, length) : -1;
@@ -6111,6 +6120,9 @@ void DebugHandleCommand(const char* cmd, uint32_t len)
 #endif
     if (DebugHardwareHandleCommand(cmd,len)) return;
     if (DebugEpochHandleCommand(cmd)) return;
+#if defined(BROOK_BRIDGE_V3) && !defined(BROOK_HOST_TEST)
+    if (DebugRoHandleCommand(cmd)) return;
+#endif
     if (DebugPresenceHandleCommand(cmd)) return;
     if (DebugJobHandleCommand(cmd)) return;
     if (DebugUiHandleCommand(cmd)) return;
@@ -7633,10 +7645,12 @@ void DebugHandleCommand(const char* cmd, uint32_t len)
             r.text("]");
             const bool graph=NetStrEq(cmd,"thermal graph");
             if(NetStrEq(cmd,"thermal history") || graph){
-                static ThermalSample rows[ThermalHistory];
-                const uint32_t n=graph?ThermalReadGraph(rows,ThermalGraphHistory):ThermalReadHistory(rows,ThermalHistory);
+                // RWX and RO both inspect the sampler, with separate result buffers.
+                auto* rows=static_cast<ThermalSample*>(kmalloc(sizeof(ThermalSample)*ThermalHistory));
+                const uint32_t n=rows?(graph?ThermalReadGraph(rows,ThermalGraphHistory):ThermalReadHistory(rows,ThermalHistory)):0;
                 r.text(graph?",\"graph\":[":",\"history\":[");
                 for(uint32_t i=0;i<n;++i){if(i)r.text(",");sample(r,rows[i]);}
+                if(rows)kfree(rows);
                 r.text("]");
             }
             r.text(",\"scope\":\"per-CPU pinned sampler every period_ms: pkg_c=IA32_PACKAGE_THERM_STATUS DTS, core temps IA32_THERM_STATUS per logical CPU (siblings share a core), mhz=base*dAPERF/dMPERF (C0 average), c0_pct=dMPERF/dTSC, ratio=IA32_PERF_STATUS, power=RAPL PKG/PP0/PP1 energy deltas, gpu_mhz=last render-job RPSTAT1 CAGF within 2 s (0 = GPU idle); max since boot or 'thermal reset'; history=60 s of samples, graph=1 s points (max temp, mean power)\"}\n");

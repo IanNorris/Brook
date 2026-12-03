@@ -569,7 +569,7 @@ void DebugChannelSetReplySock(int sock, uint64_t deadline=0);
 void DebugChannelClearReplySock();
 #if defined(BROOK_BRIDGE_V3)
 using DebugReplyWriter = int (*)(void*, const char*, uint32_t);
-bool DebugChannelSetReplyWriter(DebugReplyWriter writer, void* context, bool authenticated);
+bool DebugChannelSetReplyWriter(DebugReplyWriter writer, void* context, bool authenticated, bool readOnly=false);
 void DebugChannelClearReplyWriter();
 bool DebugChannelReplyAuthenticated();
 #else
