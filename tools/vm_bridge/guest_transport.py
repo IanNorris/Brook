@@ -1,8 +1,15 @@
 """Bounded framed Brook TCP exchanges, independent of hypervisor/process state."""
 import json
+from pathlib import Path
 import socket
+import sys
 import time
 import uuid
+
+tools_path = str(Path(__file__).resolve().parents[1])
+if tools_path not in sys.path:
+    sys.path.insert(0, tools_path)
+import relay_client
 
 def parse_guest_reply(reply):
     # Keep the leading object at the top level for existing command callers.
@@ -32,6 +39,9 @@ def validate_commands(commands):
 
 def exchange(host,port,commands,timeout=8,progress=None,on_reply=None):
     """Bounded framed RPCs on one connection; never retry unknown delivery."""
+    if relay_client.enabled():
+        raise ValueError("Mission Control relay requires a v3 guest bridge")
+    relay_client.require_direct_permission("legacy bridge")
     validate_commands(commands)
     frames=[(str(int(uuid.uuid4().hex[:12],16)),command) for command in commands]
     deadline = time.monotonic() + timeout
@@ -69,9 +79,9 @@ def exchange(host,port,commands,timeout=8,progress=None,on_reply=None):
     raise TimeoutError("No complete guest response; delivery/completion is unknown (not retried)")
 
 
-def exchange_v3(host, port, commands, timeout, key_file, boot_id=None, progress=None, on_reply=None):
+def exchange_v3(host, port, commands, timeout, key_file, boot_id=None, progress=None, on_reply=None,
+                *, machine=None, session=None):
     """One authenticated command and terminal response per socket."""
-    from pathlib import Path
     from bridge_v3 import COMMAND, DATA, END, ZERO_ID, BridgeV3Error, open_bridge_v3, read_operator_key
 
     validate_commands(commands)
@@ -80,6 +90,7 @@ def exchange_v3(host, port, commands, timeout, key_file, boot_id=None, progress=
     key = read_operator_key(Path(key_file))
     expected = ZERO_ID if boot_id is None else bytes.fromhex(boot_id)
     results = []
+    relay = relay_client.RelayClient(machine, session) if relay_client.enabled() else None
     deadline = time.monotonic() + timeout
     for command in commands:
         token = str(int(uuid.uuid4().hex[:12], 16))
@@ -89,7 +100,13 @@ def exchange_v3(host, port, commands, timeout, key_file, boot_id=None, progress=
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             raise TimeoutError("Bridge command batch deadline")
-        with socket.create_connection((host, port), timeout=min(remaining, 4)) as sock:
+        op = relay_client.command_operation(command)
+        connect_timeout = min(remaining, 4)
+        if not relay:
+            relay_client.require_direct_permission(op)
+        sock = (relay.connect(op, connect_timeout, boot_id) if relay else
+                socket.create_connection((host, port), timeout=connect_timeout))
+        with sock:
             if progress:
                 progress("connected", len(results))
             connection = open_bridge_v3(

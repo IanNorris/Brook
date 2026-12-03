@@ -188,14 +188,15 @@ def install_timeout(blobs):
 
 
 def stream_set(host, port, operator, boot, tx, manifest, signature, blobs, *, tamper=None, replies=None,
-               final_timeout=300, loader=False):
+               final_timeout=300, loader=False, broker=None):
     """One upload; tamper is for negative tests only ('signature' or 'file').
 
     replies is filled in place so a caller keeps the lines received before a
     timeout or disconnect."""
     from binary_bridge import binary_stream, finish_request, require_response_end
+    from relay_client import receiver_connection
     replies = [] if replies is None else replies
-    with socket.create_connection((host, port), timeout=30) as connection:
+    with receiver_connection(host, port, operator, boot, "update", **(broker or {})) as connection:
         connection.settimeout(180)
         stream, _ = binary_stream(connection, operator, UPDATE, STICK, boot, tx)
         stream.sendall((b'BRRTXLD1' if loader else b'BRRTXUP1') + boot.encode() + tx.encode())
@@ -407,15 +408,19 @@ class Run:
             except (OSError,TimeoutError,ConnectionError,RuntimeError):
                 self.save(commit_reply_missing=True)
         self.save(state='awaiting_new_boot')
+        route = {key: value for key, value in
+                 (("machine", data.get("machine")), ("session", data.get("session_name"))) if value}
+        named = {key: value for key, value in
+                 (("machine", data.get("machine")), ("name", data.get("session_name")), ("agent", data.get("agent"))) if value}
         end = time.monotonic() + timeout
         while time.monotonic() < end:
             try:
-                _, caps = self.bridge.probe_v3(data['host'], data['port'], operator_file, timeout=4)
+                _, caps = self.bridge.probe_v3(data['host'], data['port'], operator_file, timeout=4, **route)
             except (OSError, ValueError, RuntimeError):
                 time.sleep(1)
                 continue
             if caps.get('boot_id') and caps['boot_id'] != boot:
-                fresh = self.bridge.attach(data['host'], data['port'], auth_mode='v3', operator_key_file=operator_file)
+                fresh = self.bridge.attach(data['host'], data['port'], auth_mode='v3', operator_key_file=operator_file, **named)
                 if fresh['guest_boot_id'] != caps['boot_id']:
                     raise RuntimeError('Boot changed between verification and attachment')
                 self.save(state='new_boot_attached', new_session=fresh['session'], new_guest_boot_id=fresh['guest_boot_id'],
@@ -492,7 +497,9 @@ class Run:
         replies = []
         started = time.monotonic()
         try:
-            with socket.create_connection((data['host'], upload_port), timeout=30) as connection:
+            from relay_client import receiver_connection
+            with receiver_connection(data['host'], upload_port, operator, boot, "update",
+                                     machine=data.get("machine"), session=data.get("session_name")) as connection:
                 connection.settimeout(300)
                 stream, _ = binary_stream(connection, operator, UPDATE, STICK, boot, tx)
                 stream.sendall(b'BRRTXST1' + boot.encode() + tx.encode())
@@ -602,6 +609,7 @@ class Run:
         started = time.monotonic()
         try:
             stream_set(data['host'], upload_port, operator, boot, tx, binary, signature, upload_blobs, tamper=tamper,
+                       broker={"machine": data.get("machine"), "session": data.get("session_name")},
                        replies=replies, final_timeout=final_timeout, loader=loader)
         except (OSError, ConnectionError, ValueError, RuntimeError) as error:
             self.save(upload_error=str(error))
@@ -827,8 +835,11 @@ def main():
     if a.confirm and not a.restart:
         p.error('--confirm needs --restart (confirm a set only after it booted)')
     try:
-        receipt = run.push(a.session, a.files, a.key, a.upload_port, a.restart, a.confirm, a.boot_timeout_s, a.tamper,
-                           loader=a.command == 'stage-loader')
+        with run.bridge.activity(a.session, 'hw_deploy', 'Stage loader' if a.command == 'stage-loader' else 'Push boot set') as operation:
+            receipt = run.push(a.session, a.files, a.key, a.upload_port, a.restart, a.confirm, a.boot_timeout_s, a.tamper,
+                               loader=a.command == 'stage-loader')
+            if operation is not None:
+                operation.ok = receipt['state'] in ('updated', 'new_boot_verified', 'confirmed', 'loader_staged')
     except Exception as error:
         run.save(state='needs_inspection', error=str(error))
         print(json.dumps({'state': 'needs_inspection', 'error': str(error),

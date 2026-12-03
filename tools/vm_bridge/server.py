@@ -266,7 +266,7 @@ def doctor(session, **_):
         return result
 
 
-def start(scenario="desktop", gpu="software", **_):
+def start(scenario="desktop", gpu="software", _broker_worker=False, **_):
     if scenario not in {"desktop", "video", "quake-soft", "quake-gl3", "office"}:
         raise ValueError("Unknown named experiment")
     if gpu not in {"software", "gl"}:
@@ -291,11 +291,19 @@ def start(scenario="desktop", gpu="software", **_):
     else:
         raise RuntimeError("No free VM debug port")
     env["BROOK_INSTANCE"] = str(instance)
+    launch = ["nix-shell", "--run", f"exec ./scripts/run_experiment.sh {scenario}"]
+    if _broker_worker:
+        launch = ["flock", "-n", "/tmp/brook-qemu.lock", *launch]
+        env.update(BROOK_MEMORY="8G", BROOK_EXPERIMENT_DISPLAY="headless")
+        env.pop("WAYLAND_DISPLAY", None)
+        env.pop("DISPLAY", None)
     with log_path.open("wb") as out:
-        subprocess.Popen(["nix-shell", "--run", f"exec ./scripts/run_experiment.sh {scenario}"],
+        process = subprocess.Popen(launch,
                          cwd=ROOT, env=env, stdout=out, stderr=subprocess.STDOUT, start_new_session=True)
     deadline = time.monotonic() + 30
     while time.monotonic() < deadline:
+        if _broker_worker and process.poll() not in (None, 0):
+            raise RuntimeError("Managed VM launch failed or QEMU is already in use")
         for p in REGISTRY.glob("*/session.json"):
             if p.parent.name not in before:
                 data = load_session(p.parent.name)
@@ -1013,7 +1021,7 @@ register("hw_transfer",hardware.transfer,"Transfer a staged file or a screenshot
     ["session","request_id","action","key_file","output"])
 register("hw_panic_report",hardware.panic_report,"Retrieve the newest valid preallocated panic journal record after reboot through the authenticated binary bridge; writes a local packet and receipts, requires key_file only for explicit legacy sessions",{**SESSION,"request_id":STR,"key_file":STR,"output":STR,"port":INT},["session","request_id","output"])
 register("hw_recovery_panic",hardware.recovery_panic,"Read the newest or previous boot-pinned recovery panic snapshot into a new local file and verify its checksum",{**SESSION,"output":STR,"previous":{"type":"boolean"}},["session","output"],True)
-register("hw_attach",hardware.attach,"Attach to an explicit Brook endpoint using v3 operator authentication or explicit legacy cutover mode, optionally identify the agent, machine and session",{"host":STR,"port":INT,"auth_mode":STR,"operator_key_file":STR,"name":STR,"machine":STR,"agent":STR},["host"])
+register("hw_attach",hardware.attach,"Attach to an explicit Brook endpoint with a descriptive session name. Give the Mission Control machine id for tracking. Uses v3 operator authentication or explicit legacy cutover mode",{"host":STR,"port":INT,"auth_mode":STR,"operator_key_file":STR,"name":STR,"machine":STR,"agent":STR},["host","name"])
 register("hw_detach",hardware.detach,"End a hardware attachment: clear the guest's taskbar agent indicator and mark the session detached; attach again to resume",SESSION,["session"])
 register("hw_sessions",hardware.sessions,"List opted-in hardware sessions without probing the network",readonly=True)
 register("hw_doctor",hardware.doctor,"Report network reachability and supported hardware operations; QEMU and post-panic access stay explicitly unavailable",SESSION,["session"],True)
@@ -1107,7 +1115,7 @@ def presence_note(name,arguments,result):
         result["agent_presence"]=PRESENCE.entry("vm",session) or {"state":"not_tracked"}
 
 
-def call_tool(name,arguments,cancel=None):
+def call_tool(name,arguments,cancel=None,*,broker_worker=False):
     if name not in TOOLS:raise ValueError("Unknown tool")
     fn,spec=TOOLS[name];properties=spec["inputSchema"]["properties"]
     if any(k not in properties for k in arguments):raise ValueError("Unknown argument")
@@ -1118,7 +1126,13 @@ def call_tool(name,arguments,cancel=None):
            (kind=="array" and not isinstance(v,list)) or (kind=="object" and not isinstance(v,dict)) or (kind in {"integer","number"} and
             (isinstance(v,bool) or not isinstance(v,(int,float)) or not math.isfinite(v) or (kind=="integer" and not isinstance(v,int)))):
             raise ValueError("Invalid type for "+k)
-    result=fn(**arguments,_cancel=cancel)
+    if name.startswith("vm_") and not broker_worker:
+        import relay_client
+        if relay_client.enabled():
+            return relay_client.typed_vm_operation(name, arguments)
+        relay_client.require_direct_permission(name)
+    options = {"_broker_worker": True} if broker_worker and name == "vm_start" else {}
+    result=fn(**arguments,_cancel=cancel,**options)
     presence_note(name,arguments,result)
     delivery=Delivery(REGISTRY,arguments.get("session"),arguments.get("include_image",False))
     if isinstance(result,dict) and 'post_action_observation' in result:

@@ -1,0 +1,130 @@
+#!/usr/bin/env python3
+"""tls-setup: create (or reuse) a private local CA and issue the Mission Control server certificate.
+
+  tls-setup [--dir DIR] [--san DNS:name|IP:addr ...] [--port 9150]
+
+Keys and certificates live in DIR (default: <MC_DATA_DIR>/tls, i.e. the private notes directory), never in the repo:
+  ca.key (0600, keep private)  ca.crt (install on devices)  server.key (0600)  server.crt  san.txt  public-url
+The server certificate covers localhost, 127.0.0.1, ::1, this host's name and its LAN address, plus any --san.
+Re-running keeps the CA and re-issues the server certificate (e.g. when the LAN address changes).
+Needs the openssl binary: $OPENSSL, else `openssl` on PATH, else `nix-shell -p openssl`.
+"""
+import argparse
+import hashlib
+import os
+import shutil
+import socket
+import ssl
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+DEFAULT_DIR = Path(os.environ.get("MC_DATA_DIR", "/data/Programming/Brook/notes/mission-control")) / "tls"
+
+
+def openssl_cmd():
+    exe = os.environ.get("OPENSSL") or shutil.which("openssl")
+    if exe:
+        return [exe]
+    if shutil.which("nix-shell"):
+        return ["nix-shell", "-p", "openssl", "--run"]
+    sys.exit("tls-setup: no openssl; set $OPENSSL to the binary")
+
+
+def run(base, *args):
+    if base[-1] == "--run":
+        cmd = base[:-1] + ["--run", "openssl " + " ".join(subprocess.list2cmdline([a]) for a in args)]
+    else:
+        cmd = base + list(args)
+    subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+
+
+def lan_ip():
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.connect(("192.0.2.1", 9))  # no packet is sent; this just picks the outbound interface
+            return s.getsockname()[0]
+    except OSError:
+        return None
+
+
+def fingerprint(crt):
+    der = ssl.PEM_cert_to_DER_cert(Path(crt).read_text())
+    h = hashlib.sha256(der).hexdigest().upper()
+    return ":".join(h[i:i + 2] for i in range(0, len(h), 2))
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--dir", type=Path, default=DEFAULT_DIR)
+    p.add_argument("--san", action="append", default=[], metavar="DNS:name|IP:addr")
+    p.add_argument("--port", type=int, default=9150)
+    p.add_argument("--new-ca", action="store_true", help="replace the CA (needed when the LAN address or names change: the CA is name-constrained)")
+    a = p.parse_args()
+    d = a.dir
+    d.mkdir(parents=True, exist_ok=True)
+    os.chmod(d, 0o700)
+    ossl = openssl_cmd()
+    ca_key, ca_crt = d / "ca.key", d / "ca.crt"
+    sans = ["DNS:localhost", "IP:127.0.0.1", "IP:::1", "DNS:" + socket.gethostname()]
+    ip = lan_ip()
+    if ip:
+        sans.append("IP:" + ip)
+    sans += a.san
+    sans = list(dict.fromkeys(sans))
+    names_file = d / "ca-names.txt"
+    if (ca_key.exists() and ca_crt.exists()) and not a.new_ca:
+        allowed = set(names_file.read_text().split()) if names_file.exists() else set()
+        missing = [x for x in sans if x not in allowed]
+        if missing:
+            sys.exit("tls-setup: the CA is name-constrained and does not permit " + ", ".join(missing) + "; re-run with --new-ca (the CA must then be reinstalled on devices)")
+    else:
+        # The CA may only ever vouch for this board's own names, so a stolen ca.key cannot impersonate any other site.
+        nc = []
+        for x in sans:
+            kind, _, val = x.partition(":")
+            if kind == "IP":
+                mask = "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff" if ":" in val else "255.255.255.255"
+                nc.append(f"permitted;IP:{val}/{mask}")
+            else:
+                nc.append(f"permitted;DNS:{val}")
+        old = os.umask(0o077)
+        try:
+            run(ossl, "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes", "-keyout", str(ca_key),
+                "-out", str(ca_crt), "-days", "1825", "-subj", "/CN=Brook Mission Control local CA (this board only)",
+                "-addext", "basicConstraints=critical,CA:TRUE,pathlen:0", "-addext", "keyUsage=critical,keyCertSign,cRLSign",
+                "-addext", "subjectKeyIdentifier=hash", "-addext", "nameConstraints=critical," + ",".join(nc))
+        finally:
+            os.umask(old)
+        names_file.write_text("\n".join(sans) + "\n")
+        print("created a new name-constrained CA")
+    os.chmod(ca_key, 0o600)
+    os.chmod(ca_crt, 0o644)
+    with tempfile.TemporaryDirectory(dir=d) as t:
+        t = Path(t)
+        ext = t / "ext"
+        ext.write_text("subjectAltName=" + ",".join(sans) + "\nbasicConstraints=critical,CA:FALSE\n"
+                       "keyUsage=critical,digitalSignature\nextendedKeyUsage=serverAuth\nsubjectKeyIdentifier=hash\n"
+                       "authorityKeyIdentifier=keyid\n")
+        old = os.umask(0o077)
+        try:
+            run(ossl, "req", "-new", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes", "-keyout", str(t / "server.key"),
+                "-out", str(t / "server.csr"), "-subj", "/CN=Brook Mission Control")
+        finally:
+            os.umask(old)
+        run(ossl, "x509", "-req", "-in", str(t / "server.csr"), "-CA", str(ca_crt), "-CAkey", str(ca_key), "-CAcreateserial",
+            "-CAserial", str(t / "ca.srl"), "-out", str(t / "server.crt"), "-days", "800", "-extfile", str(ext))
+        os.replace(t / "server.key", d / "server.key")
+        os.replace(t / "server.crt", d / "server.crt")
+    os.chmod(d / "server.key", 0o600)
+    (d / "san.txt").write_text("\n".join(sans) + "\n")
+    if ip:
+        (d / "public-url").write_text(f"https://{ip}:{a.port}/\n")
+    print("SANs: " + ", ".join(sans))
+    print("CA SHA-256 fingerprint: " + fingerprint(ca_crt))
+    print(f"CA certificate to install on devices: {ca_crt}")
+
+
+if __name__ == "__main__":
+    main()

@@ -338,6 +338,17 @@ class Contracts(unittest.TestCase):
         self.assertEqual(server.parse_guest_reply(wire), {**first, 'records':records})
         self.assertEqual(server.parse_guest_reply(json.dumps(first)), first)
 
+    def test_lock_stats_preserve_all_site_rows_in_wire_order(self):
+        header = {"nv_aux_lock_stats": True}
+        sites = [
+            {"nv_aux_lock_site": "NvdWithRm", "line": 3311, "count": 162442, "max_ns": 7349300},
+            {"nv_aux_lock_site": "NvdChannelSubmit", "line": 4233, "count": 159233, "max_ns": 922200},
+            {"nv_aux_lock_site": "NvdWithRm", "line": 3311, "count": 321592, "max_ns": 1449900},
+        ]
+        wire = "banner\r\n" + "\r\n".join(json.dumps(row) for row in [header, *sites]) + "\r\n"
+        self.assertEqual(server.parse_guest_reply(wire), {**header, "records": sites})
+        self.assertEqual(server.parse_guest_reply(json.dumps(header)), header)
+
     def test_stats_census_is_opt_in(self):
         data={'guest_debug_port':1234}
         with patch.object(server,'session_lock',return_value=contextlib.nullcontext(data)), \

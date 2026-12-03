@@ -190,3 +190,17 @@ are listed in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 ## Licence
 
 MIT. See [LICENSE](LICENSE).
+
+## Guest file fetch receipts
+
+Run `python3 tools/fetch.py get SESSION /absolute/guest/file OUTPUT` with
+an existing boot-pinned hardware attachment. OUTPUT may already contain
+earlier attempts. Each call creates a fresh private attempt directory
+and prints the receipt and artifact paths as JSON. Use `--guest-python`
+if this boot's profile does not expose the staging interpreter.
+
+After an interrupted producer upload, use
+`python3 tools/fetch.py resume-producer SESSION OUTPUT/attempt-…/receipt.json`
+to resubmit the exact recorded job ID, argv, cwd and UID on the same boot.
+The receipt remains intact. If the staging job completed, the existing
+artifact ID can be fetched through the receiver-only workflow.

@@ -289,7 +289,7 @@ class Tests(unittest.TestCase):
             def __enter__(self):return self
             def __exit__(self,*args):pass
             def setsockopt(self,*args):raise OSError('injected pacing failure')
-        with patch('hardware_update_protocol.socket.create_connection',return_value=Conn()), \
+        with patch('relay_client.socket.create_connection',return_value=Conn()), \
              patch('hardware_update_protocol.authenticate') as auth,self.assertRaises(OSError):
             upload('127.0.0.1',1235,'1'*32,'a'*32,'b'*32,bytes(64),bytes(512),pace_bytes_per_second=16000000)
         auth.assert_not_called()

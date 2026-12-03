@@ -3,6 +3,7 @@
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
+import os
 from pathlib import Path
 import shutil
 import socket
@@ -293,6 +294,9 @@ def run(output, registry, ports, seed, expected, nic_model=None, module_sha256=N
     check_operator_refusal(command_port)
 
     session = attachment["session"]
+    if os.environ.get("BROOK_QEMU_RELAY_QA") == "1":
+        from relay_qemu_qa import run as run_relay_qa
+        run_relay_qa(output / "relay", command_port, bulk_port, seed, attachment["guest_boot_id"])
     with ThreadPoolExecutor(max_workers=2) as pool:
         concurrent_caps = [
             pool.submit(exchange_v3, "127.0.0.1", command_port, ["bridge hardware caps"], 6, seed)

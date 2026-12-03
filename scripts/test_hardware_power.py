@@ -87,7 +87,7 @@ def main():
    else:raise TimeoutError(serial[-3000:])
    q=Qmp(base/'qmp.sock');rpc=Rpc(base);init=rpc.request('initialize',{'protocolVersion':'2025-06-18'});assert init['serverInfo']['version']=='0.11.0'
    assert 'hw_power' in {row['name'] for row in rpc.request('tools/list')['tools']}
-   attach=rpc.tool('hw_attach',{'host':'127.0.0.1','port':port});session=attach['session']
+   attach=rpc.tool('hw_attach',{'name':'QEMU validation','host':'127.0.0.1','port':port});session=attach['session']
    doctor=rpc.tool('hw_doctor',{'session':session});caps=doctor['capabilities']['power']
    if operation=='q35-stop':
     assert caps['graceful_quiescence'] and not caps['reset'] and caps['power_off'] and caps['reset_method']=='disabled',doctor

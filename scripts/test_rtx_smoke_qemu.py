@@ -356,7 +356,7 @@ def run_one(args, base, topology):
             assert forbidden not in text, f'unexpected storage activity: {forbidden}'
         results['serial_ok'] = required
         rpc = Rpc(base); rpc.request('initialize', {'protocolVersion': '2025-06-18'})
-        attached = rpc.tool('hw_attach', {'host': '127.0.0.1', 'port': port, 'auth_mode': 'v3',
+        attached = rpc.tool('hw_attach', {'name': 'QEMU validation', 'host': '127.0.0.1', 'port': port, 'auth_mode': 'v3',
                                           'operator_key_file': str(args.operator_seed.absolute())})
         session = attached['session']
         assert attached['auth_mode'] == 'v3' and attached['guest']['auth_ready'] is True

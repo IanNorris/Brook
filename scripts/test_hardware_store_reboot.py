@@ -47,7 +47,7 @@ def main():
             time.sleep(.2)
         else:raise TimeoutError(serial[-4000:])
         q=Qmp(out/'qmp.sock');rpc=Rpc(out);rpc.request('initialize',{'protocolVersion':'2025-06-18'})
-        attach=rpc.tool('hw_attach',{'host':'127.0.0.1','port':port});s=attach['session'];h=Hardware(out/'registry');doctor=h.doctor(s);save(out/'doctor.json',doctor)
+        attach=rpc.tool('hw_attach',{'name':'QEMU validation','host':'127.0.0.1','port':port});s=attach['session'];h=Hardware(out/'registry');doctor=h.doctor(s);save(out/'doctor.json',doctor)
         assert doctor['guest']['writable_desktop']['ready'] and not doctor['guest']['app_snapshot']['configured'],doctor
         candidate=json.loads((desktop/'manifest.json').read_text());assert candidate['payload_id'] in serial,serial[-3000:]
         apps=h.apps(s);save(out/'apps.json',apps);titles={x['title'] for x in apps['apps']};assert {'Firefox','Chromium','App Gallery'}<=titles,titles

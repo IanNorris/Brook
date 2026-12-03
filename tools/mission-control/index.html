@@ -1,0 +1,1908 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>Brook Mission Control</title>
+<link rel="icon" id="favicon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Ccircle cx='8' cy='8' r='5' fill='%23888'/%3E%3C/svg%3E">
+<style>
+  :root {
+    --bg: #f7f6f2; --panel: #ffffff; --fg: #1d1c1a; --muted: #6b6862; --line: #e2dfd8;
+    --ok: #2f7d4f; --warn: #b5641b; --bad: #b3261e; --bar-bg: #e9e6df; --bar: #4a6fa5;
+    --gap: 16px; --radius: 10px;
+    --sans: system-ui, -apple-system, "Segoe UI", Roboto, "Noto Sans", sans-serif;
+    --serif: "Iowan Old Style", "Palatino Linotype", Palatino, Georgia, serif;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #1a1918; --panel: #242321; --fg: #ece9e3; --muted: #a29e96; --line: #3a3835;
+      --ok: #6cc28f; --warn: #e6a35c; --bad: #f08a80; --bar-bg: #34322f; --bar: #86a8dc;
+    }
+  }
+  * { box-sizing: border-box; }
+  html { -webkit-text-size-adjust: 100%; }
+  body { margin: 0; background: var(--bg); color: var(--fg); font: 15px/1.45 var(--sans); }
+  .page { display: flex; align-items: flex-start; }
+  .page > .shell { flex: 1 1 0; min-width: 0; }
+  .shell { display: grid; grid-template-columns: 320px minmax(0, 1fr); gap: 24px; align-items: start; padding: 20px 20px 48px; max-width: 2200px; margin: 0 auto; }
+  .mc { display: grid; gap: 24px; min-width: 0; }
+  .mc-scroll { display: grid; gap: 24px; min-width: 0; }
+  .hint { font-size: 11.5px; padding: 0 12px 6px; }
+  header { padding: 14px 0 10px; background: var(--bg); border-bottom: 1px solid var(--line); }
+  /* Wide: app shell. Nothing scrolls but the sidebar, the main column and the message list. */
+  @media (min-width: 901px) {
+    html, body { height: 100%; overflow: hidden; }
+    .page { height: 100vh; height: 100dvh; align-items: stretch; }
+    .page > .shell { height: 100%; padding: 0; gap: 0; align-items: stretch; max-width: none; margin: 0; }
+    .page .side { position: static; max-height: none; height: 100%; padding: 18px 16px 24px 20px; }
+    .mc { height: 100%; min-height: 0; display: flex; flex-direction: column; gap: 0; }
+    .mc > header { flex: none; padding: 16px 24px 12px; }
+    .mc-scroll { flex: 1 1 0; min-height: 0; overflow-y: auto; align-content: start; padding: 20px 24px 48px; overscroll-behavior: contain; }
+    .chat { position: static; height: 100%; }
+  }
+  .side { position: sticky; top: 12px; max-height: calc(100vh - 24px); overflow-y: auto; display: grid; gap: 18px; align-content: start;
+    padding: 2px 6px 2px 0; overscroll-behavior: contain; }
+  .side h2 { font-size: 15px; margin-bottom: 8px; }
+  .side-toggle { display: none; width: 100%; justify-content: space-between; text-align: left; border-radius: var(--radius); padding: 8px 12px; }
+  .side-toggle[aria-expanded="true"] { margin-bottom: 0; }
+  .lower { display: grid; gap: 24px; grid-template-columns: minmax(0, 1fr); align-items: start; }
+  @media (min-width: 1280px) { .lower { grid-template-columns: minmax(0, 3fr) minmax(320px, 2fr); }
+    .lower:has(#gallery-sec[hidden]) { grid-template-columns: minmax(0, 1fr); } }
+  .lower > * { min-width: 0; }
+  .machines { display: grid; gap: 8px; }
+  .mcard { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; display: grid; gap: 2px; min-width: 0; }
+  .mcard .l1 { display: flex; gap: 8px; align-items: baseline; min-width: 0; }
+  .mcard .nm { font-weight: 600; flex: none; }
+  .mcard .bld { color: var(--muted); font-size: 12.5px; flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .mcard .l1 .pill { flex: none; margin-left: auto; }
+  .mcard .act { font-size: 12.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; cursor: pointer; }
+  .mcard .act.open { white-space: normal; overflow-wrap: anywhere; }
+  .mcard .act:focus-visible { outline: 2px solid var(--bar); outline-offset: 2px; }
+  .mcard .k { font-size: 11.5px; }
+  .mcard .disk-low { color: var(--warn); font-weight: 600; }
+  .feature-panel { border-top: 1px solid var(--line); margin-top: 4px; padding-top: 4px; font-size: 12px; min-width: 0; }
+  .feature-panel summary { cursor: pointer; font-weight: 600; }
+  .feature-panel ul { padding-left: 16px; margin: 3px 0; }
+  .feature-panel li { overflow-wrap: anywhere; }
+  .feature-entry { border-top: 1px solid var(--line); margin-top: 6px; padding-top: 4px; }
+  .tlist { list-style: none; margin: 0; padding: 0; display: grid; gap: 6px; }
+  .titem { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 6px 10px; display: grid; gap: 2px; min-width: 0; }
+  .titem .t1 { display: flex; gap: 8px; align-items: baseline; justify-content: space-between; min-width: 0; }
+  .titem .ttl { overflow-wrap: anywhere; font-size: 14px; line-height: 1.3; }
+  .titem .t1 .pill { flex: none; font-size: 11.5px; padding: 0 7px; }
+  .titem .t2 { font-size: 12px; color: var(--muted); display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
+  .titem .detail { margin: 0; }
+  .titem .strip { margin-top: 3px; gap: 4px; }
+  .titem .thumb { width: 40px; height: 27px; border-radius: 4px; }
+  .side .tabs { margin-bottom: 8px; gap: 4px; }
+  .more-btn { font: inherit; font-size: 14px; line-height: 1; border: 1px solid transparent; background: none; color: var(--muted); border-radius: 6px; padding: 0 6px; min-height: 22px; cursor: pointer; flex: none; }
+  .more-btn:hover, .more-btn[aria-expanded="true"] { border-color: var(--line); color: var(--fg); }
+  .more-btn:focus-visible, .rmenu button:focus-visible, .showarch:focus-visible { outline: 2px solid var(--bar); outline-offset: 2px; }
+  .rmenu { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 3px; }
+  .rmenu button { font: inherit; font-size: 12px; border: 1px solid var(--line); background: var(--bg); color: var(--fg); border-radius: 999px; padding: 1px 8px; cursor: pointer; }
+  .rmenu button:disabled { opacity: .5; cursor: default; }
+  .showarch { font: inherit; font-size: 12px; color: var(--muted); display: flex; gap: 5px; align-items: center; margin: 6px 0 0; cursor: pointer; }
+  .archived { opacity: .65; }
+  .side .tabs button { font-size: 12px; padding: 1px 8px; }
+  .tabs button:focus-visible { outline: 2px solid var(--bar); outline-offset: 2px; }
+  header { display: flex; justify-content: space-between; align-items: flex-start; gap: var(--gap); flex-wrap: wrap; }
+  h1 { font-family: var(--serif); font-weight: 400; font-size: 30px; line-height: 1.15; margin: 0; text-wrap: balance; }
+  h2 { font-size: 17px; font-weight: 600; margin: 0 0 10px; }
+  .lede { color: var(--muted); margin: 6px 0 0; max-width: 70ch; }
+  .hdr-side { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+  .live { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; color: var(--muted); white-space: nowrap; }
+  .live::before { content: ""; width: 8px; height: 8px; border-radius: 50%; background: var(--muted); }
+  .live.on { color: var(--ok); } .live.on::before { background: var(--ok); }
+  .live.off { color: var(--warn); } .live.off::before { background: var(--warn); }
+  button.small { font: inherit; font-size: 13px; border: 1px solid var(--line); background: var(--panel); color: var(--fg);
+    border-radius: 999px; padding: 3px 10px; cursor: pointer; }
+  .attn { border: 1px solid var(--warn); border-radius: var(--radius); padding: 14px 18px; background: var(--panel); }
+  .attn h2 { color: var(--warn); }
+  .attn ul { margin: 0; padding-left: 1.2em; display: grid; gap: 6px; }
+  .card { background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); padding: 16px; display: grid; gap: 6px; min-width: 0; }
+  .card .name { font-weight: 600; display: flex; justify-content: space-between; gap: 8px; align-items: baseline; }
+  .k { color: var(--muted); font-size: 12.5px; }
+  .v { overflow-wrap: anywhere; }
+  .pill { display: inline-block; border-radius: 999px; padding: 1px 8px; font-size: 12.5px; border: 1px solid var(--line); white-space: nowrap; font-weight: 400; }
+  .pill.ok { color: var(--ok); border-color: var(--ok); }
+  .pill.warn { color: var(--warn); border-color: var(--warn); }
+  .pill.bad { color: var(--bad); border-color: var(--bad); }
+  .pill.muted { color: var(--muted); }
+  .tbl-wrap { overflow-x: auto; background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); }
+  table { width: 100%; border-collapse: collapse; }
+  th { text-align: left; font-weight: 600; color: var(--muted); font-size: 12.5px; padding: 8px 10px; border-bottom: 1px solid var(--line); white-space: nowrap; }
+  td { padding: 10px; border-bottom: 1px solid var(--line); vertical-align: top; overflow-wrap: break-word; }
+  .mc > * { min-width: 0; }
+  tr:last-child td { border-bottom: 0; }
+  .bar { height: 6px; background: var(--bar-bg); border-radius: 3px; min-width: 80px; overflow: hidden; margin-top: 4px; }
+  .bar > span { display: block; height: 100%; background: var(--bar); transition: width .4s; }
+  .num { font-variant-numeric: tabular-nums; }
+  .detail { color: var(--muted); font-size: 12.5px; margin-top: 2px; }
+  .mark-btn { font-weight: 700; font-size: 15px; padding: 6px 18px; border-color: var(--bar); background: var(--bar); color: #fff; }
+  .mark-btn .kbd { margin-left: 8px; font-size: 11px; font-weight: 600; opacity: .8; border: 1px solid currentColor; border-radius: 4px; padding: 0 4px; }
+  .mark-btn:active { transform: scale(.97); }
+  .markbox { position: fixed; z-index: 60; right: 16px; top: 64px; width: min(420px, calc(100vw - 32px)); display: flex; flex-wrap: wrap; gap: 8px; align-items: center;
+    background: var(--panel); border: 1px solid var(--bar); border-radius: 10px; padding: 10px; box-shadow: 0 6px 24px rgba(0,0,0,.25); }
+  .markbox[hidden] { display: none; }
+  .markbox .mark-when { flex: 1 1 100%; font-size: 12.5px; color: var(--muted); font-variant-numeric: tabular-nums; }
+  .markbox input { flex: 1 1 200px; font: inherit; padding: 6px 8px; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); color: var(--fg); }
+  .markbox select { font: inherit; padding: 6px; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); color: var(--fg); }
+  .msg.markrow { border-color: var(--bar); border-style: dashed; justify-self: stretch; max-width: 100%; }
+  .feed .markrow .who { color: var(--bar); }
+  .feed { list-style: none; margin: 0; padding: 0; display: grid; gap: 10px; }
+  .feed li { display: grid; grid-template-columns: auto 1fr; gap: 10px; align-items: baseline; }
+  .feed time { color: var(--muted); font-size: 12.5px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+  .who { font-weight: 600; }
+  .tabs { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 10px; }
+  .tabs button { font: inherit; font-size: 12.5px; border: 1px solid var(--line); background: var(--bg); color: var(--fg); border-radius: 999px; padding: 2px 10px; cursor: pointer; }
+  .tabs button[aria-pressed="true"] { background: var(--panel); border-color: var(--muted); }
+  .muted { color: var(--muted); }
+  .flash { animation: flash 1.2s ease-out; }
+  @keyframes flash { from { background: color-mix(in srgb, var(--bar) 18%, transparent); } to { background: transparent; } }
+  .strip { display: flex; gap: 6px; margin-top: 6px; flex-wrap: wrap; }
+  .thumb { padding: 0; border: 1px solid var(--line); background: var(--bar-bg); border-radius: 6px; cursor: zoom-in; overflow: hidden;
+    width: 72px; height: 48px; display: block; flex: none; }
+  .thumb img { width: 100%; height: 100%; object-fit: cover; display: block; }
+  .thumb:focus-visible, .lb button:focus-visible { outline: 2px solid var(--bar); outline-offset: 2px; }
+  .more { align-self: center; font-size: 12.5px; color: var(--muted); }
+  .gallery { display: grid; grid-template-columns: repeat(auto-fill, minmax(170px, 1fr)); gap: 12px; }
+  .gallery figure { margin: 0; display: grid; gap: 4px; min-width: 0; }
+  .gallery .thumb { width: 100%; height: auto; aspect-ratio: 16 / 10; }
+  .gallery figcaption { font-size: 12.5px; color: var(--muted); overflow-wrap: anywhere; }
+  .feed .thumb { margin-top: 4px; }
+  .lb { position: fixed; inset: 0; z-index: 10; background: rgba(0,0,0,.82); display: grid; grid-template-rows: 1fr auto; padding: 12px; gap: 10px; color: #f1eee8; }
+  .lb[hidden] { display: none; }
+  .lb-img { min-height: 0; display: grid; place-items: center; }
+  .lb-img img { max-width: 100%; max-height: 100%; object-fit: contain; border-radius: 6px; }
+  .lb-bar { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+  .lb-info { flex: 1 1 200px; min-width: 0; overflow-wrap: anywhere; }
+  .lb-meta { font-size: 12.5px; opacity: .75; }
+  .lb button { font: inherit; border: 1px solid rgba(255,255,255,.4); background: rgba(0,0,0,.4); color: inherit; border-radius: 999px; padding: 6px 14px; cursor: pointer; min-height: 36px; }
+  .lb button:disabled { opacity: .35; cursor: default; }
+  .summon-wrap { position: relative; z-index: 6; }
+  .summon { margin: 0; padding: 0; }
+  .summon[hidden] { display: none; }
+  .summon-box { border: 2px solid var(--warn); border-radius: var(--radius); background: var(--panel); padding: 12px 16px;
+    box-shadow: 0 4px 18px rgba(0,0,0,.18); animation: slidein .35s ease-out; }
+  @keyframes slidein { from { transform: translateY(-16px); opacity: 0; } to { transform: none; opacity: 1; } }
+  .summon-head { display: flex; gap: 8px; align-items: center; justify-content: space-between; flex-wrap: wrap; }
+  .summon-head h2 { margin: 0; color: var(--warn); }
+  .summon ul { list-style: none; margin: 8px 0 0; padding: 0; display: grid; gap: 8px; }
+  .summon li { display: flex; gap: 8px 12px; align-items: center; justify-content: space-between; flex-wrap: wrap;
+    border-top: 1px solid var(--line); padding-top: 8px; }
+  .summon li:first-child { border-top: 0; padding-top: 0; }
+  .s-text { flex: 1 1 260px; min-width: 0; overflow-wrap: anywhere; }
+  .s-ago { color: var(--muted); font-size: 12.5px; white-space: nowrap; }
+  .s-btns { display: flex; gap: 6px; }
+  .summon button.small { min-height: 34px; }
+  .summon button.primary { background: var(--warn); color: var(--bg); border-color: var(--warn); font-weight: 600; }
+  .hl { outline: 2px solid var(--warn); outline-offset: -2px; }
+  @media (prefers-reduced-motion: reduce) { .summon-box { animation: none; } .flash { animation: none; } }
+  .a-goal { font-weight: 600; }
+  .a-step { margin-top: 1px; }
+  .mcard .act2 { font-size: 12.5px; display: flex; gap: 6px; align-items: baseline; min-width: 0; }
+  .mcard .act2 .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--muted); flex: none; align-self: center; opacity: .5; }
+  .mcard .act2.hot .dot { background: var(--ok); opacity: 1; animation: pulse 1.8s ease-in-out infinite; }
+  .mcard .act2-t { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+  .mcard .act2 .k { white-space: nowrap; flex: none; }
+  @keyframes pulse { 0%, 100% { box-shadow: 0 0 0 0 color-mix(in srgb, var(--ok) 50%, transparent); } 50% { box-shadow: 0 0 0 4px transparent; } }
+  .mcard .linkbtn { justify-self: start; }
+  .decision-card { padding: 10px 0; border-bottom: 1px solid var(--line); }
+  .decision-card p { margin: 6px 0; white-space: pre-wrap; }
+  .decision-options { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+  .decision-options button { max-width: 100%; white-space: normal; overflow-wrap: anywhere; text-align: left; }
+  .acts { list-style: none; margin: 2px 0 0; padding: 0; display: grid; gap: 2px; font-size: 12px; max-height: 20rem; overflow-y: auto; }
+  .acts li { display: flex; flex-wrap: wrap; gap: 0 8px; align-items: baseline; border-top: 1px solid var(--line); padding-top: 2px; overflow-wrap: anywhere; }
+  .acts li.bad b, .acts li.bad span:not(.k) { color: var(--bad); }
+  @media (prefers-reduced-motion: reduce) { .mcard .act2.hot .dot { animation: none; } }
+  /* Drop: Ian-only ephemeral notes between paired devices */
+  .dropform { display: grid; gap: 6px; padding: 6px 10px; border-top: 1px solid var(--line); }
+  .dropform[hidden], .compose[hidden] { display: none; }
+  .dropform textarea { font: inherit; resize: vertical; min-height: 60px; max-height: 160px; border: 1px solid var(--line); border-radius: 8px; padding: 6px 8px; background: var(--bg); color: var(--fg); width: 100%; }
+  .drop-opts { display: flex; gap: 6px 12px; flex-wrap: wrap; align-items: center; font-size: 13px; }
+  .drop-opts select { font: inherit; font-size: 13px; background: var(--bg); color: var(--fg); border: 1px solid var(--line); border-radius: 6px; padding: 1px 4px; max-width: 150px; }
+  .drop-opts .chk { display: inline-flex; gap: 4px; align-items: center; }
+  .drop { border: 1px solid var(--line); border-radius: 10px; padding: 8px 10px; background: var(--bg); display: grid; gap: 6px; }
+  .drop .d-head { display: flex; gap: 4px 10px; flex-wrap: wrap; align-items: baseline; font-size: 13px; }
+  .drop .d-body { font: 13px/1.4 ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace; white-space: pre-wrap; overflow-wrap: anywhere; background: var(--panel); border: 1px solid var(--line); border-radius: 6px; padding: 6px 8px; user-select: all; }
+  .drop .d-btns { display: flex; gap: 6px; flex-wrap: wrap; }
+  .drop .d-btns button:focus-visible { outline: 2px solid var(--bar); outline-offset: 2px; }
+  /* Active operations */
+  .jobs-sec[hidden], .jobs[hidden], .hist[hidden] { display: none; }
+  .jobs-head { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; }
+  .jobs-head h2 { margin: 0 0 8px; }
+  .jobs { display: grid; gap: 6px; }
+  .job { display: grid; grid-template-columns: 20px minmax(0, 1fr); gap: 4px 10px; background: var(--panel); border: 1px solid var(--line);
+    border-radius: 8px; padding: 8px 12px; min-width: 0; transition: opacity 1s; }
+  .job .j-ic { width: 20px; height: 20px; color: var(--muted); margin-top: 1px; }
+  .job .j-ic svg { width: 20px; height: 20px; display: block; }
+  .job .j-main { display: grid; gap: 4px 14px; min-width: 0; align-items: center; }
+  .job .j-who { display: flex; gap: 8px; align-items: baseline; min-width: 0; }
+  .job .j-title { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+  .job .j-meta { color: var(--muted); font-size: 12.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 0 1 auto; }
+  .job .j-stage { font-size: 13px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+  .job .j-bar { height: 8px; margin: 0; min-width: 0; position: relative; }
+  .job .j-bar > span { transition: width .6s linear; }
+  .job .j-bar.ind > span { position: absolute; left: 0; width: 35%; transition: none; animation: jind 1.4s ease-in-out infinite alternate; }
+  @keyframes jind { from { transform: translateX(0); } to { transform: translateX(185%); } }
+  .job .j-stats { display: flex; gap: 4px 12px; flex-wrap: wrap; font-size: 12.5px; color: var(--muted); font-variant-numeric: tabular-nums; }
+  .job .j-stats b { color: var(--fg); font-weight: 600; }
+  .job .j-err { color: var(--bad); font-size: 12.5px; overflow-wrap: anywhere; grid-column: 1 / -1; }
+  .job .j-log { grid-column: 1 / -1; color: var(--muted); font: 11.5px/1.35 ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace; margin: 2px 0 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+  .job.failed { border-color: var(--bad); }
+  .job.failed .j-ic, .job.failed .j-title { color: var(--bad); }
+  .job.failed .j-bar > span { background: var(--bad); }
+  .job.done .j-bar > span { background: var(--ok); }
+  .job.done .j-ic { color: var(--ok); }
+  .job.stale .j-bar > span { background: var(--warn); animation: none; }
+  .job.stale .j-stale { color: var(--warn); font-weight: 600; }
+  .job.cancelled { opacity: .7; }
+  .job .j-main { grid-template-columns: minmax(0, 1fr); }
+  @media (min-width: 1400px) {
+    .job .j-main { grid-template-columns: minmax(200px, 1.3fr) minmax(0, 1.5fr) minmax(160px, 1.4fr) 330px; }
+    .job .j-stats { justify-content: flex-end; }
+    .job .j-stats { flex-wrap: nowrap; white-space: nowrap; }
+  }
+  .jobs-badge { font-size: 11.5px; color: var(--bar); border: 1px solid var(--bar); border-radius: 999px; padding: 0 8px; justify-self: start; }
+  .hist { list-style: none; margin: 8px 0 0; padding: 0; display: grid; gap: 4px; font-size: 13px; }
+  .hist li { display: flex; gap: 6px 12px; flex-wrap: wrap; align-items: baseline; border-top: 1px solid var(--line); padding-top: 4px; }
+  .hist .h-t { font-weight: 600; min-width: 0; overflow-wrap: anywhere; }
+  @media (prefers-reduced-motion: reduce) { .job .j-bar.ind > span { animation: none; transform: translateX(90%); } .job .j-bar > span { transition: none; } .job { transition: none; } }
+  /* Chat drawer */
+  .badge { display: inline-block; min-width: 18px; padding: 0 5px; border-radius: 999px; background: var(--warn); color: var(--bg);
+    font-size: 11.5px; font-weight: 600; line-height: 18px; text-align: center; margin-left: 4px; }
+  .badge[hidden] { display: none; }
+  button.small:focus-visible, .chat button:focus-visible, .chat textarea:focus-visible, .chat input:focus-visible { outline: 2px solid var(--bar); outline-offset: 2px; }
+  /* Docked right panel: a flex column, so only .msgs scrolls and the composer stays at the bottom. */
+  .chat { position: sticky; top: 0; align-self: flex-start; flex: 0 0 clamp(380px, 24vw, 440px); width: clamp(380px, 24vw, 440px);
+    height: 100vh; height: 100dvh; display: flex; flex-direction: column; background: var(--panel); border-left: 1px solid var(--line); overflow: hidden; }
+  .chat > * { flex: none; }
+  .msgs-wrap { position: relative; flex: 1 1 0; min-height: 0; display: flex; }
+  .newpill { position: absolute; left: 50%; bottom: 8px; transform: translateX(-50%); border-radius: 999px; box-shadow: 0 2px 10px rgba(0,0,0,.3);
+    background: var(--bar); color: var(--bg); border: 0; font: inherit; font-size: 12.5px; font-weight: 600; padding: 4px 14px; cursor: pointer; }
+  .newpill[hidden] { display: none; }
+  .newpill:focus-visible { outline: 2px solid var(--fg); outline-offset: 2px; }
+  .chat[hidden] { display: none; }
+  .chat-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; padding: 6px 10px; border-bottom: 1px solid var(--line); }
+  .chat-head h2 { margin: 0; font-size: 15px; }
+  .chat-head .btns { display: flex; gap: 6px; align-items: center; }
+  .threads { position: relative; display: flex; gap: 6px; flex-wrap: nowrap; align-items: center; padding: 5px 10px; border-bottom: 1px solid var(--line); }
+  .threads > button { flex: 0 1 auto; min-width: 2.5em; max-width: 9em; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .threads > button[data-thread="coordinator"], .threads > button[data-thread="__drop"] { flex: none; max-width: none; }
+  .threads > button.more { flex: none; max-width: none; margin-left: auto; }
+  .threads .tmenu { position: absolute; z-index: 5; top: 100%; right: 10px; display: grid; gap: 2px; min-width: 12em; max-width: calc(100% - 20px); max-height: 50vh; overflow-y: auto;
+    padding: 4px; background: var(--panel); border: 1px solid var(--muted); border-radius: 8px; box-shadow: 0 6px 20px rgba(0,0,0,.3); }
+  .threads .tmenu .archhead { color: var(--muted); border-style: dashed; }
+  .threads .tmenu[hidden] { display: none; }
+  .threads .tmenu button { display: flex; justify-content: space-between; gap: 8px; border-radius: 6px; text-align: left; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .threads button { font: inherit; font-size: 12.5px; border: 1px solid var(--line); background: var(--bg); color: var(--fg); border-radius: 999px; padding: 2px 10px; cursor: pointer; }
+  .threads button[aria-pressed="true"] { background: var(--panel); border-color: var(--muted); font-weight: 600; }
+  .msgs { flex: 1 1 auto; min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding: 8px 10px; display: grid; gap: 6px; align-content: start; }
+  .msg { display: grid; gap: 1px; max-width: 92%; justify-self: start; border: 1px solid var(--line); border-radius: 10px; padding: 6px 10px; background: var(--bg); }
+  .msg.mine { justify-self: end; border-color: var(--bar); }
+  .msg .meta { font-size: 12px; color: var(--muted); }
+  .msg .meta b { color: var(--fg); }
+  .msg .body { white-space: pre-wrap; overflow-wrap: anywhere; }
+  .compose { display: grid; grid-template-columns: 1fr auto; gap: 6px; padding: 6px 10px; border-top: 1px solid var(--line); align-items: end; }
+  .compose textarea { font: inherit; resize: none; min-height: 34px; max-height: 120px; border: 1px solid var(--line); border-radius: 8px; padding: 6px 8px; background: var(--bg); color: var(--fg); width: 100%; }
+  .compose button.small { min-height: 34px; padding: 3px 16px; }
+  .pairbox { display: grid; gap: 6px; padding: 6px 10px; border-bottom: 1px solid var(--line); font-size: 13px; }
+  .pairbox[hidden], .pairnote[hidden] { display: none; }
+  .pairnote { padding: 4px 10px; border-top: 1px solid var(--line); font-size: 12.5px; }
+  .linkbtn { font: inherit; background: none; border: 0; padding: 0; color: var(--bar); text-decoration: underline; cursor: pointer; }
+  .linkbtn:focus-visible { outline: 2px solid var(--bar); outline-offset: 2px; }
+  .pairbox input { font: inherit; border: 1px solid var(--line); border-radius: 8px; padding: 4px 8px; background: var(--bg); color: var(--fg); min-width: 0; width: 100%; }
+  .pairbox .row { display: flex; gap: 6px; flex-wrap: wrap; }
+  .pairbox .row input { flex: 1 1 140px; }
+  .pairbox .err { color: var(--bad); font-size: 12.5px; }
+  .pairbox .err:empty { display: none; }
+  .agent-msg { margin-left: 8px; font-weight: 400; }
+  @media (max-width: 900px) {
+    .chat { position: fixed; z-index: 8; top: 0; right: 0; bottom: 0; left: auto; width: min(420px, 100vw); height: auto; box-shadow: 0 6px 28px rgba(0,0,0,.35); }
+    .shell { grid-template-columns: minmax(0, 1fr); gap: 16px; padding: 16px 12px 40px; }
+    .side { position: static; max-height: none; overflow: visible; padding: 0; }
+    .side-toggle { display: flex; }
+    header { position: sticky; top: 0; z-index: 7; margin: -16px -12px 0; padding: 12px; }
+    .side:not(.open) > .side-body { display: none; }
+    .side-body { display: grid; gap: 18px; }
+  }
+  @media (min-width: 901px) { .side-body { display: grid; gap: 18px; } }
+  @media (max-width: 600px) {
+    .chat { inset: auto 0 0 0; width: auto; height: min(78vh, 640px); height: min(78dvh, 640px); border: 1px solid var(--muted); border-radius: var(--radius) var(--radius) 0 0; }
+  }
+  @media (prefers-reduced-motion: reduce) { .chat { transition: none; } }
+  /* Phone: table rows become small stacked cards. */
+  @media (max-width: 600px) {
+    .summon { position: sticky; top: 0; }
+    .summon-box { max-height: 60vh; overflow-y: auto; }
+    h1 { font-size: 25px; }
+    thead { display: none; }
+    table, tbody { display: block; }
+    tr { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; padding: 10px 12px; border-bottom: 1px solid var(--line); }
+    tr:last-child { border-bottom: 0; }
+    td { display: block; padding: 0; border: 0; }
+    td[colspan] { flex: 1 1 100%; }
+    .c-name { order: 1; flex: 1 1 auto; font-weight: 600; }
+    .c-status { order: 2; }
+    .c-task { order: 3; flex: 1 1 100%; }
+    .c-where { order: 4; font-size: 12.5px; color: var(--muted); }
+    .c-prog { order: 5; flex: 1 1 auto; display: flex; align-items: center; gap: 8px; }
+    .c-prog .bar { flex: 1; margin: 0; }
+    .c-upd { order: 6; font-size: 12.5px; }
+  }
+</style>
+</head>
+<body>
+<div class="page">
+<div class="shell">
+<aside class="side" id="side" aria-label="Machines and work queue">
+  <button type="button" class="small side-toggle" id="side-toggle" aria-expanded="false" aria-controls="side-body"><span>Machines and work queue</span><span aria-hidden="true" id="side-caret">+</span></button>
+  <div class="side-body" id="side-body">
+    <section>
+      <h2>Machines</h2>
+      <div class="machines" id="machines"></div>
+    </section>
+    <section>
+      <h2>Work queue</h2>
+      <div class="tabs" role="group" aria-label="Filter work by status">
+        <button type="button" data-filter="active" aria-pressed="true">Active</button>
+        <button type="button" data-filter="ready">Ready</button>
+        <button type="button" data-filter="queued">Backlog</button>
+        <button type="button" data-filter="done">Done</button>
+      </div>
+      <label class="showarch" id="arch-t-l" hidden><input type="checkbox" id="arch-t"> Show archived</label>
+      <ul class="tlist" id="tasks"></ul>
+    </section>
+  </div>
+</aside>
+<div class="mc">
+  <header>
+    <div>
+      <h1>Brook Mission Control</h1>
+      <p class="lede" id="lede">Connecting…</p>
+    </div>
+    <div class="hdr-side">
+      <span class="live" id="live">connecting</span>
+      <button type="button" class="small mark-btn" id="mark-btn" title="Record a timestamped mark right now (key: M)" aria-keyshortcuts="M">Mark<span class="kbd" aria-hidden="true">M</span></button>
+      <button type="button" class="small" id="chat-open" aria-controls="chat">Chat<span class="badge" id="chat-badge" hidden></span></button>
+      <button type="button" class="small" id="sound" aria-pressed="false">Enable sound</button>
+      <button type="button" class="small" id="sound-test">Test sound</button>
+      <button type="button" class="small" id="notify" hidden>Notify me</button>
+      <button type="button" class="small" id="drop-note" hidden></button>
+    </div>
+  </header>
+<div class="mc-scroll">
+  <div class="summon-wrap">
+    <section class="summon" id="summon" aria-label="Waiting on Ian" aria-live="polite" hidden>
+      <div class="summon-box">
+        <div class="summon-head">
+          <h2 id="summon-title">Ian needed</h2>
+          <span class="btns"><button type="button" class="small" id="mark-all-read">Mark all read</button>
+          <button type="button" class="small" id="snooze">Snooze 30 min</button></span>
+        </div>
+        <button type="button" class="small" id="sound-hint" hidden>Click to enable sound</button>
+        <ul id="summon-list"></ul>
+      </div>
+    </section>
+  </div>
+
+  <section id="decision-board" aria-label="Decisions" hidden>
+    <h2>Decisions</h2>
+    <div id="open-decisions"></div>
+    <details id="answered-decisions" hidden>
+      <summary>Answered decisions</summary>
+      <div id="decision-history"></div>
+    </details>
+    <p id="decision-error" class="k" role="status"></p>
+  </section>
+
+  <section class="jobs-sec" id="jobs-sec" aria-label="Active operations" hidden>
+    <div class="jobs-head">
+      <h2>Active operations</h2>
+      <button type="button" class="small" id="hist-toggle" aria-expanded="false" aria-controls="hist">Recent jobs</button>
+    </div>
+    <div class="jobs" id="jobs"></div>
+    <ul class="hist" id="hist" hidden></ul>
+  </section>
+
+  <section>
+    <h2>Agents</h2>
+    <label class="showarch" id="arch-a-l" hidden><input type="checkbox" id="arch-a"> Show archived agents</label>
+    <div class="tbl-wrap">
+      <table class="agents-t">
+        <thead><tr><th>Agent</th><th>Working on</th><th>Where</th><th>Status</th><th>Progress</th><th>Updated</th></tr></thead>
+        <tbody id="agents"></tbody>
+      </table>
+    </div>
+  </section>
+
+  <div class="lower">
+    <section id="gallery-sec" hidden>
+      <h2>Latest screenshots <a class="muted" href="/archive" style="font-size:12.5px;font-weight:400">archive</a></h2>
+      <div class="gallery" id="gallery"></div>
+    </section>
+
+    <section>
+      <h2>Latest</h2>
+      <ul class="feed" id="events"></ul>
+    </section>
+  </div>
+</div>
+</div>
+</div>
+
+<form class="markbox" id="markbox" hidden autocomplete="off" aria-label="Mark note">
+  <div class="mark-when" id="mark-when"></div>
+  <input type="text" id="mark-note" maxlength="300" placeholder="What did you see? (optional)" aria-label="Mark note">
+  <select id="mark-machine" aria-label="Machine"><option value="">machine?</option><option>rtx</option><option>dell</option><option>host</option></select>
+  <button type="submit" class="small" id="mark-save">Save</button>
+  <button type="button" class="small" id="mark-skip">Skip</button>
+</form>
+
+<section class="chat" id="chat" role="dialog" aria-label="Chat" hidden>
+  <div class="chat-head">
+    <h2 id="chat-title">Chat</h2>
+    <div class="btns"><span class="muted k" id="chat-who"></span><button type="button" class="small" id="thread-read" title="Mark every message in this conversation read" aria-label="Mark thread read">&#x2713;&#x2713;</button><button type="button" class="small" id="chat-close" title="Close" aria-label="Close">&#x2715;</button></div>
+  </div>
+  <div class="threads" id="threads" role="group" aria-label="Choose who to message"></div>
+  <div class="msgs-wrap"><div class="msgs" id="msgs" aria-live="polite" tabindex="0" aria-label="Messages"></div>
+    <button type="button" class="newpill" id="newpill" hidden>New messages \u2193</button></div>
+  <div id="chat-foot">
+    <form class="compose" id="compose">
+      <textarea id="compose-text" rows="1" maxlength="4000" placeholder="Message&hellip;" title="Enter sends, Shift+Enter adds a new line" aria-describedby="compose-hint" aria-label="Message"></textarea>
+      <button type="submit" class="small" id="send">Send</button>
+    </form>
+    <div class="hint muted" id="compose-hint">Enter sends &middot; Shift+Enter new line</div>
+    <form class="dropform" id="dropform" hidden autocomplete="off">
+      <textarea id="drop-text" rows="3" placeholder="Password or link to pass to your other devices" aria-label="Drop content" spellcheck="false"></textarea>
+      <div class="drop-opts">
+        <label>To <select id="drop-to"><option value="all">All my devices</option></select></label>
+        <label>Keep <select id="drop-ttl"><option value="120">2 min</option><option value="600" selected>10 min</option><option value="3600">1 hour</option><option value="86400">24 hours</option></select></label>
+        <label class="chk"><input type="checkbox" id="drop-burn"> Burn after reading</label>
+        <button type="submit" class="small" id="drop-send">Drop</button>
+      </div>
+      <div class="hint muted" id="drop-hint">End-to-end encrypted to your chosen devices; the server only holds ciphertext, in memory, until it expires.</div>
+    </form>
+  </div>
+</section>
+</div>
+
+<div class="lb" id="lb" role="dialog" aria-modal="true" aria-label="Screenshot viewer" hidden>
+  <div class="lb-img"><img id="lb-img" alt=""></div>
+  <div class="lb-bar">
+    <div class="lb-info"><div id="lb-cap"></div><div class="lb-meta" id="lb-meta"></div></div>
+    <button type="button" id="lb-prev" aria-label="Previous screenshot">Prev</button>
+    <button type="button" id="lb-next" aria-label="Next screenshot">Next</button>
+    <button type="button" id="lb-close" aria-label="Close viewer">Close</button>
+  </div>
+</div>
+
+<script>
+(() => {
+  'use strict';
+  const COLLS = ['agents', 'machines', 'tasks', 'events', 'shots', 'acks', 'summons', 'messages', 'jobs', 'marks', 'decisions'];
+  let state = null;            // {agents: {id: row}, ...}
+  let filter = 'active';
+  let lastChanged = null;      // [collection, id] for a brief highlight
+  const STATUS = {
+    running: ['Working', 'ok'], waiting: ['Waiting', 'muted'], blocked: ['Blocked', 'bad'],
+    'needs-ian': ['Needs Ian', 'warn'], done: ['Done', 'muted'], failed: ['Failed', 'bad'],
+    queued: ['Backlog', 'muted'], 'in-progress': ['In progress', 'ok'], ready: ['Ready to test', 'warn'],
+    held: ['Held', 'muted'], testing: ['Testing', 'ok'], idle: ['Idle', 'muted'], up: ['Up', 'ok'],
+    down: ['Down', 'bad'], busy: ['Busy', 'ok']
+  };
+  const $ = (id) => document.getElementById(id);
+  const el = (tag, cls, text) => {
+    const e = document.createElement(tag);
+    if (cls) e.className = cls;
+    if (text !== undefined && text !== null) e.textContent = String(text);
+    return e;
+  };
+  const str = (v) => (v === undefined || v === null || v === '') ? '—' : String(v);
+  const pill = (s) => { const [label, cls] = STATUS[s] || [str(s), 'muted']; return el('span', 'pill ' + cls, label); };
+  const ago = (iso) => {
+    if (!iso) return '—';
+    const t = Date.parse(iso); if (isNaN(t)) return String(iso);
+    const m = Math.round((Date.now() - t) / 60000);
+    if (m < 1) return 'just now'; if (m < 60) return m + ' min ago';
+    const h = Math.round(m / 60); if (h < 24) return h + ' h ago';
+    return Math.round(h / 24) + ' d ago';
+  };
+  const agoS = (iso) => {
+    const t = Date.parse(iso); if (!iso || isNaN(t)) return '';
+    const s = Math.max(0, Math.round((Date.now() - t) / 1000));
+    if (s < 60) return s + ' s ago'; if (s < 3600) return Math.round(s / 60) + ' min ago';
+    if (s < 86400) return Math.round(s / 3600) + ' h ago'; return Math.round(s / 86400) + ' d ago';
+  };
+  const hhmm = (iso) => {
+    const d = new Date(iso); if (isNaN(d)) return '—';
+    const now = new Date();
+    const t = String(d.getHours()).padStart(2, '0') + ':' + String(d.getMinutes()).padStart(2, '0');
+    if (d.toDateString() === now.toDateString()) return t;
+    return d.toLocaleDateString(undefined, { day: 'numeric', month: 'short' }) + ' ' + t;
+  };
+  const actCache = {};         // machine id -> newest-first list of recent bridge actions
+  const openActs = new Set();  // machine ids whose recent-actions list is expanded
+  const openFeatures = new Set();
+  const rows = (c) => state ? Object.entries(state[c] || {}).map(([id, r]) => Object.assign({}, r, { id })) : [];
+  const visible = (c) => rows(c).filter((r) => !r.archived);
+  const flash = (node, c, id) => { if (lastChanged && lastChanged[0] === c && lastChanged[1] === id) node.classList.add('flash'); };
+  const order = { 'needs-ian': 0, blocked: 1, running: 2, testing: 3, waiting: 4, failed: 5, idle: 6, done: 7 };
+
+  // ---- Screenshots
+  const shotsNewestFirst = () => rows('shots').sort((a, b) => String(b.at || '').localeCompare(String(a.at || '')) || String(b.id).localeCompare(String(a.id)));
+  function thumb(list, i, label) {
+    const s = list[i];
+    const b = el('button', 'thumb'); b.type = 'button';
+    b.setAttribute('aria-label', 'View screenshot: ' + (s.caption || label || 'untitled'));
+    const img = el('img'); img.src = '/media/' + encodeURIComponent(s.id); img.alt = ''; img.loading = 'lazy';
+    if (s.w && s.h) { img.width = s.w; img.height = s.h; }
+    img.addEventListener('error', () => { b.hidden = true; });
+    b.append(img);
+    b.addEventListener('click', () => openLb(list.map((x) => x.id), i, b));
+    return b;
+  }
+  function drawGallery() {
+    const list = shotsNewestFirst().slice(0, 12);
+    $('gallery-sec').hidden = !list.length;
+    $('gallery').replaceChildren(...list.map((s, i) => {
+      const f = el('figure'); f.append(thumb(list, i));
+      const t = (state.tasks[s.task] || {}).title;
+      f.append(el('figcaption', null, (s.caption || 'Screenshot') + (t ? ' · ' + t : '') + ' · ' + hhmm(s.at)));
+      return f;
+    }));
+  }
+  let lb = { ids: [], i: 0, opener: null };
+  function showLb() {
+    const s = state.shots[lb.ids[lb.i]];
+    if (!s) return closeLb();
+    $('lb-img').src = '/media/' + encodeURIComponent(lb.ids[lb.i]);
+    $('lb-img').alt = s.caption || 'Screenshot';
+    $('lb-cap').textContent = s.caption || '(no caption)';
+    const t = (state.tasks[s.task] || {}).title || s.task;
+    $('lb-meta').textContent = [hhmm(s.at), s.agent, t, (lb.i + 1) + ' of ' + lb.ids.length].filter(Boolean).join(' · ');
+    $('lb-prev').disabled = lb.i <= 0; $('lb-next').disabled = lb.i >= lb.ids.length - 1;
+  }
+  function openLb(ids, i, opener) {
+    lb = { ids, i, opener };
+    $('lb').hidden = false; showLb(); $('lb-close').focus();
+  }
+  function closeLb() {
+    $('lb').hidden = true; $('lb-img').removeAttribute('src');
+    if (lb.opener && document.contains(lb.opener)) lb.opener.focus();
+  }
+  function stepLb(d) { const n = lb.i + d; if (n >= 0 && n < lb.ids.length) { lb.i = n; showLb(); } }
+  $('lb-close').addEventListener('click', closeLb);
+  $('lb-prev').addEventListener('click', () => stepLb(-1));
+  $('lb-next').addEventListener('click', () => stepLb(1));
+  $('lb').addEventListener('click', (e) => { if (e.target === $('lb') || e.target === $('lb-img').parentNode) closeLb(); });
+  document.addEventListener('keydown', (e) => {
+    if ($('lb').hidden) return;
+    if (e.key === 'Escape') closeLb();
+    else if (e.key === 'ArrowLeft') stepLb(-1);
+    else if (e.key === 'ArrowRight') stepLb(1);
+    else if (e.key === 'Tab') {  // keep focus inside the dialog
+      const bs = [...$('lb').querySelectorAll('button:not(:disabled)')];
+      if (!bs.length) return;
+      const at = bs.indexOf(document.activeElement);
+      const next = e.shiftKey ? (at <= 0 ? bs.length - 1 : at - 1) : (at < 0 || at === bs.length - 1 ? 0 : at + 1);
+      e.preventDefault(); bs[next].focus();
+    } else return;
+    if (e.key !== 'Tab') e.preventDefault();
+  });
+
+  function drawLede() {
+    const ag = visible('agents'), tk = visible('tasks');
+    if (!ag.length && !tk.length) { $('lede').textContent = 'Live status of Brook agents, machines and the work queue. Agents report in as they work.'; return; }
+    const working = ag.filter((r) => r.status === 'running' || r.status === 'testing').length;
+    const ian = ag.filter((r) => r.status === 'needs-ian').length + tk.filter((r) => r.status === 'needs-ian').length;
+    const ready = tk.filter((r) => r.status === 'ready').length;
+    const parts = [working + (working === 1 ? ' agent working' : ' agents working')];
+    if (ian) parts.push(ian + (ian === 1 ? ' item needs Ian' : ' items need Ian'));
+    if (ready) parts.push(ready + ' ready to test');
+    $('lede').textContent = parts.join(' · ') + '.';
+  }
+
+  function attnItems() {
+    return [...visible('agents').filter((r) => r.status === 'needs-ian').map((r) => ['agents:' + r.id, r.name || r.id, r.detail || r.task]),
+            ...visible('tasks').filter((r) => r.status === 'needs-ian').map((r) => ['tasks:' + r.id, r.title || r.id, r.note || ''])];
+  }
+
+  function showHostDisk(row) {
+    const disk = state.host_disk;
+    row.classList.toggle('disk-low', !!disk?.low);
+    row.textContent = !disk || disk.free_bytes == null ? '/data free space unavailable'
+      : '/data ' + (disk.free_bytes / 2 ** 30).toFixed(1) + ' GiB free' + (disk.low ? ' · Low space' : '');
+    if (disk?.at) {
+      const time = el('time', '', new Date(disk.at).toLocaleTimeString());
+      time.dateTime = disk.at;
+      time.title = disk.at;
+      row.append(' · ', time);
+    }
+  }
+
+  function featureTime(value) {
+    if (!value) return '';
+    const date = new Date(value);
+    return isNaN(date.getTime()) ? '' : date.toLocaleString();
+  }
+
+  function featureHistory(machine) {
+    const report = machine.feature_history;
+    if (!report || typeof report.current !== 'object' || !report.current || !Array.isArray(report.entries)) return null;
+    const current = report.current;
+    const phase = {empty: 'Image defaults', pending: 'Pending restart', booting: 'Provisional boot', kept: 'Kept', reverted: 'Reverted'};
+    const outcome = state => state.phase === 'kept' && state.runtime_commit
+      ? 'Saved live' : phase[state.phase] || 'Unknown outcome';
+    const value = item => item == null ? 'Image default' : item === '' ? '(empty)' : String(item);
+    const actorTime = (actor, origin, at) => [actor, origin === 'signed_remote' ? 'Signed request' : origin === 'local' ? 'Local request' : '',
+      featureTime(at ? Number(at) * 1000 : null)].filter(Boolean).join(' · ');
+    const panel = el('details', 'feature-panel');
+    panel.open = openFeatures.has(machine.id);
+    panel.addEventListener('toggle', () => {
+      if (panel.open) openFeatures.add(machine.id); else openFeatures.delete(machine.id);
+    });
+    panel.append(el('summary', '', 'Feature history · ' + outcome(current)));
+    const sampled = featureTime(report.sampled_at);
+    if (sampled) panel.append(el('div', 'k', 'Sampled ' + sampled));
+    const active = current.safe_mode ? 'Safe mode · image defaults' : 'Boot generation ' + (current.boot_selected ?? 0);
+    panel.append(el('div', '', active));
+    if (!current.safe_mode && current.known_good != null && current.known_good !== current.boot_selected) {
+      panel.append(el('div', '', 'Saved generation ' + current.known_good));
+    }
+    if (Number(current.proposal) > 0) {
+      const subject = current.runtime_commit ? 'Runtime generation ' : 'Current trial ';
+      panel.append(el('div', '', subject + current.proposal + ' · ' + outcome(current)));
+      const meta = actorTime(current.proposal_actor, current.proposal_origin, current.proposal_requested_at);
+      if (meta) panel.append(el('div', 'k', meta));
+    }
+    if (Array.isArray(current.overrides) && current.overrides.length) {
+      const overrides = el('ul', '');
+      for (const flag of current.overrides) {
+        if (!flag || !flag.name) continue;
+        const text = flag.name + ' = ' + value(flag.boot_override) + (flag.admitted ? '' : ' · Admission not confirmed');
+        overrides.append(el('li', '', text));
+      }
+      panel.append(overrides);
+    }
+    if (Array.isArray(current.runtime) && current.runtime.length) {
+      panel.append(el('div', 'k', 'Runtime settings'));
+      const settings = el('ul', '');
+      for (const flag of current.runtime) {
+        if (!flag || !flag.name) continue;
+        settings.append(el('li', '', flag.name + ' · Live ' + (flag.live_value == null ? 'unavailable' : value(flag.live_value))
+          + ' · Saved ' + value(flag.saved_override) + ' · Boot ' + value(flag.boot_override)));
+      }
+      panel.append(settings);
+    }
+    const history = report.entries.filter(entry => entry && typeof entry === 'object');
+    if (!history.length) panel.append(el('div', 'k', 'No earlier trials in this snapshot.'));
+    for (const entry of history) {
+      const card = el('div', 'feature-entry');
+      if (entry.errno) {
+        card.append(el('div', 'k', 'Archive entry unavailable'));
+      } else {
+        card.append(el('strong', '', 'Generation ' + entry.generation + ' · ' + outcome(entry)));
+        const meta = actorTime(entry.actor, entry.origin, entry.requested_at);
+        if (meta) card.append(el('div', 'k', meta));
+        if (!entry.before_available || !entry.proposed_available) {
+          card.append(el('div', 'k', 'Settings comparison unavailable.'));
+        } else if (Array.isArray(entry.changes) && entry.changes.length) {
+          const list = el('ul', '');
+          for (const change of entry.changes) {
+            if (!change || !change.name) continue;
+            list.append(el('li', '', change.name + ' · ' + value(change.before)
+              + (entry.phase === 'reverted' ? ' · Tried ' : ' → ') + value(change.proposed)));
+          }
+          card.append(list);
+        } else {
+          card.append(el('div', 'k', 'No override values changed.'));
+        }
+      }
+      panel.append(card);
+    }
+    if (report.next_before != null) panel.append(el('div', 'k', 'Earlier trials remain on the boot stick.'));
+    return panel;
+  }
+
+  function drawMachines() {
+    const ms = rows('machines').sort((a, b) => String(a.name || a.id).localeCompare(String(b.name || b.id)));
+    if (!ms.length) { $('machines').replaceChildren(el('div', 'muted', 'No machines have reported yet.')); return; }
+    $('machines').replaceChildren(...ms.map((m) => {
+      const c = el('div', 'mcard');
+      const build = m.id === 'host' && /^\s*\/data\b.*\bfree\b/i.test(str(m.build)) ? '' : str(m.build);
+      const l1 = el('div', 'l1'); l1.append(el('span', 'nm', m.name || m.id), el('span', 'bld', build), pill(m.state));
+      if (build) l1.children[1].title = build;
+      c.append(l1);
+      if (m.id === 'host') {
+        const disk = el('div', 'k');
+        disk.id = 'host-disk-usage';
+        showHostDisk(disk);
+        c.append(disk);
+      }
+      const nj = jobCount(m);
+      if (nj) c.append(el('span', 'jobs-badge', nj + (nj === 1 ? ' job' : ' jobs')));
+      if (m.activity) {
+        const act = el('div', 'act', m.activity); act.title = String(m.activity); act.tabIndex = 0; act.setAttribute('role', 'button');
+        act.setAttribute('aria-expanded', 'false');
+        const tog = () => { act.classList.toggle('open'); act.setAttribute('aria-expanded', String(act.classList.contains('open'))); };
+        act.addEventListener('click', tog);
+        act.addEventListener('keydown', (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); tog(); } });
+        c.append(act);
+      }
+      const keys = [m.id, m.name].filter(Boolean).map((x) => String(x).toLowerCase());
+      const onM = (x) => x.machine && keys.includes(String(x.machine).toLowerCase());
+      const ags = rows('agents').filter(onM);
+      const newest = [m.updated, m.last_activity, m.last_bridge_activity, ...ags.map((x) => x.step_at), ...rows('jobs').filter(onM).map((x) => x.updated)]
+        .map((x) => Date.parse(x)).filter((x) => !isNaN(x)).reduce((a, b) => Math.max(a, b), 0);
+      const lastAct = Date.parse(m.last_activity);
+      if (m.active_agent && m.active_step && !isNaN(lastAct)) {
+        const who = (state.agents[m.active_agent] || {}).name || m.active_agent;
+        const al = el('div', 'act2'); al.append(el('span', 'dot')); al.dataset.last = m.last_activity;
+        const tx = el('span', 'act2-t', who + ': ' + m.active_step); tx.title = who + ': ' + m.active_step;
+        const ag = el('span', 'k', ' · ' + agoS(m.last_activity)); ag.dataset.sago = m.last_activity;
+        al.append(tx, ag); c.append(al);
+        if (Date.now() - lastAct < 120000) al.classList.add('hot');
+      }
+      const lastBridge = Date.parse(m.last_bridge_activity);
+      if (!isNaN(lastBridge) && (isNaN(lastAct) || !m.active_agent || !m.active_step || lastBridge > lastAct)) {
+        const al = el('div', 'act2'); al.dataset.last = m.last_bridge_activity;
+        const age = el('span', 'k', ' · ' + agoS(m.last_bridge_activity)); age.dataset.sago = m.last_bridge_activity;
+        al.append(el('span', 'dot'), el('span', 'act2-t', 'Bridge activity'), age); c.append(al);
+        if (Date.now() - lastBridge < 120000) al.classList.add('hot');
+      }
+      const upd = el('div', 'k'); const iso = newest ? new Date(newest).toISOString() : (m.updated || '');
+      upd.dataset.ago = iso; upd.dataset.prefix = 'Updated '; upd.textContent = 'Updated ' + ago(iso);
+      c.append(upd);
+      const tracked = state.bridge_status?.[m.id];
+      const busy = tracked?.commands?.[0];
+      const attached = tracked?.sessions || [];
+      const agentName = id => state.agents[id]?.name || id;
+      if (busy) {
+        const subject = [busy.display_name || agentName(busy.agent), busy.session_name].filter(Boolean).join(' / ');
+        const more = tracked.commands.length - 1;
+        c.append(el('div', 'act2 hot', 'Running · ' + subject + ' · ' + busy.summary + (more ? ' · +' + more : '')));
+      }
+      if (attached.length) {
+        c.append(el('div', 'k', 'Attached · ' + attached.map(row => agentName(row.agent) + ' / ' + row.session_name).join(' · ')));
+      }
+      for (const [role, slot] of Object.entries(tracked?.leases || {})) {
+        const holder = slot.holder;
+        const name = holder ? holder.display_name + ' / ' + holder.session : 'Available';
+        const queued = slot.queue || [];
+        const next = queued.length ? ' · Queue: ' + queued.map(row => row.display_name).join(', ') : '';
+        c.append(el('div', 'k', role.toUpperCase() + ' · ' + name + (holder?.retiring ? ' · Releasing' : '') + next));
+      }
+      const recent = actCache[m.id] || [];
+      if (recent.length) {
+        const open = openActs.has(m.id);
+        const tg = el('button', 'linkbtn k', (open ? 'Hide command log' : 'Command log') + (open ? '' : ' (' + recent.length + ')')); tg.type = 'button';
+        tg.setAttribute('aria-expanded', String(open));
+        tg.addEventListener('click', () => { if (open) openActs.delete(m.id); else openActs.add(m.id); drawMachines(); });
+        c.append(tg);
+        if (open) {
+          const ul = el('ul', 'acts');
+          recent.forEach((r) => {
+            const li = el('li', r.ok === false ? 'bad' : '');
+            const tm = el('time', 'k', hhmm(r.at)); tm.title = r.at || '';
+            li.append(tm, el('b', null, r.op || ''), el('span', null, r.summary || ''));
+            if (r.agent) li.append(el('span', 'k', [r.agent, r.session_name].filter(Boolean).join(' / ')));
+            if (r.source === 'unmanaged') li.append(el('span', 'k', 'Unmanaged'));
+            if (r.transport) li.append(el('span', 'k', r.transport.replaceAll('_', ' ')));
+            if (r.from_guest !== undefined) li.append(el('span', 'k', r.from_guest + ' received / ' + r.to_guest + ' sent bytes'));
+            if (r.ok !== undefined) li.append(el('span', 'k', r.ok ? 'OK' : 'Failed'));
+            if (r.ms !== undefined && r.ms !== null) li.append(el('span', 'k num', r.ms + ' ms'));
+            ul.append(li);
+          });
+          c.append(ul);
+        }
+      }
+      const features = featureHistory(m);
+      if (features) c.append(features);
+      flash(c, 'machines', m.id);
+      return c;
+    }));
+  }
+
+  // ---- Closing tasks down / tidying agents (paired browsers; POST /api/close)
+  let menuFor = null;          // 'tasks:id' / 'agents:id' whose menu is open
+  const STALE_MS = 24 * 3600 * 1000;
+  const isStale = (r) => { const t = Date.parse(r.updated); return !isNaN(t) && Date.now() - t > STALE_MS; };
+  async function closeRow(coll, id, action, btn) {
+    btn.disabled = true;
+    try {
+      const r = await fetch('/api/close', { method: 'POST', headers: csrf({ 'Content-Type': 'application/json' }), body: JSON.stringify({ collection: coll, id, action }) });
+      if (r.status === 401) { dropDevice(); throw new Error('unpaired'); }
+      if (!r.ok) throw new Error('HTTP ' + r.status);
+      const j = await r.json();
+      menuFor = null;
+      if (state && j && j.row) { state[coll][id] = j.row; draw(coll); }  // the WebSocket echo is idempotent
+    } catch (e) { btn.disabled = false; btn.textContent = 'Retry'; }
+  }
+  function moreButton(coll, r) {
+    const key = coll + ':' + r.id, b = el('button', 'more-btn', '\u22ef'); b.type = 'button';
+    b.setAttribute('aria-haspopup', 'true'); b.setAttribute('aria-expanded', String(menuFor === key));
+    b.setAttribute('aria-label', 'Actions for ' + (r.title || r.name || r.id));
+    b.addEventListener('click', () => { menuFor = menuFor === key ? null : key; draw(coll); });
+    return b;
+  }
+  function menuRow(coll, r, items) {
+    const m = el('div', 'rmenu'); m.setAttribute('role', 'group');
+    items.forEach(([label, action]) => { const b = el('button', null, label); b.type = 'button'; b.addEventListener('click', () => closeRow(coll, r.id, action, b)); m.append(b); });
+    return m;
+  }
+  function taskActions(r) {
+    if (r.archived) return [['Restore', 'unarchive']];
+    const out = [];
+    if (r.status === 'done') out.push(['Reopen', 'reopen']);
+    else out.push(['Mark done', 'done']);
+    if (r.status !== 'ready') out.push(['Move to Ready', 'ready']);
+    if (r.status !== 'queued') out.push(['Move to Backlog', 'queued']);
+    if (r.status !== 'in-progress') out.push(['Move to In progress', 'in-progress']);
+    out.push(['Archive', 'archive']);
+    return out;
+  }
+  document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && menuFor) { const c = menuFor.split(':')[0]; menuFor = null; draw(c); } });
+  $('arch-t').addEventListener('change', drawTasks);
+  $('arch-a').addEventListener('change', drawAgents);
+
+  function drawAgents() {
+    const nArch = rows('agents').filter((r) => r.archived).length;
+    $('arch-a-l').hidden = !nArch; if (!nArch) $('arch-a').checked = false;
+    const showA = $('arch-a').checked;
+    const rs = rows('agents').filter((r) => showA || !r.archived).sort((a, b) => (order[a.status] ?? 9) - (order[b.status] ?? 9) || String(b.updated || '').localeCompare(String(a.updated || '')));
+    if (!rs.length) { const tr = el('tr'); const td = el('td', 'muted', 'No agents have reported yet.'); td.colSpan = 6; tr.append(td); $('agents').replaceChildren(tr); return; }
+    $('agents').replaceChildren(...rs.map((r) => {
+      const tr = el('tr');
+      const task = el('td');
+      if (r.goal) task.append(el('div', 'a-goal', r.goal));
+      task.append(el('div', null, str(r.task)));
+      if (r.step) {
+        const sl = el('div', 'detail a-step'); sl.append(el('span', null, r.step));
+        const sa = el('span', null, ' · ' + agoS(r.step_at)); sa.dataset.sago = r.step_at || ''; sl.append(sa); task.append(sl);
+      } else if (r.detail) task.append(el('div', 'detail', r.detail));
+      const st = el('td'); st.append(pill(r.status));
+      const pr = el('td'); const p = Number(r.progress);
+      if (r.progress !== undefined && r.progress !== null && r.progress !== '' && isFinite(p)) {
+        const bar = el('div', 'bar'); const fill = el('span'); fill.style.width = Math.max(0, Math.min(100, p)) + '%'; bar.append(fill);
+        pr.append(el('div', 'num', Math.round(p) + '%'), bar);
+      } else pr.textContent = '—';
+      const up = el('td', 'muted', ago(r.updated)); up.dataset.ago = r.updated || ''; up.title = r.updated || '';
+      task.className = 'c-task'; st.className = 'c-status'; pr.className = 'c-prog'; up.classList.add('c-upd');
+      const nm = el('td', 'c-name', r.name || r.id);
+      const mb = el('button', 'small agent-msg', 'Message'); mb.type = 'button';
+      mb.setAttribute('aria-label', 'Message ' + (r.name || r.id));
+      mb.addEventListener('click', () => openChat(r.id)); nm.append(mb);
+      if (r.archived) tr.classList.add('archived');
+      const acts = r.archived ? [['Restore', 'unarchive']] : (r.status === 'done' || isStale(r)) ? [['Archive', 'archive']] : [];
+      if (acts.length) { acts.forEach(([label, action]) => { const b = el('button', 'small agent-msg', label); b.type = 'button'; b.addEventListener('click', () => closeRow('agents', r.id, action, b)); nm.append(b); }); }
+      tr.append(nm, task, el('td', 'c-where', str(r.machine)), st, pr, up);
+      flash(tr, 'agents', r.id); tr.dataset.row = 'agents:' + r.id;
+      return tr;
+    }));
+  }
+
+  function drawTasks() {
+    const pick = (r) => filter === 'active' ? ['in-progress', 'testing', 'needs-ian', 'blocked'].includes(r.status)
+      : filter === 'ready' ? r.status === 'ready' : filter === 'queued' ? ['queued', 'held'].includes(r.status) : r.status === 'done';
+    const prio = { high: 0, medium: 1, low: 2 };
+    const nArch = rows('tasks').filter((r) => r.archived).length;
+    $('arch-t-l').hidden = filter !== 'done' || !nArch;
+    const showT = filter === 'done' && $('arch-t').checked;
+    const rs = rows('tasks').filter((r) => r.archived ? showT : pick(r)).sort((a, b) => (prio[a.priority] ?? 3) - (prio[b.priority] ?? 3) || String(a.title || a.id).localeCompare(String(b.title || b.id)));
+    if (!rs.length) { $('tasks').replaceChildren(el('li', 'muted', 'Nothing here right now.')); return; }
+    const allShots = shotsNewestFirst();
+    $('tasks').replaceChildren(...rs.map((r) => {
+      const li = el('li', 'titem');
+      const t1 = el('div', 't1'); t1.append(el('span', 'ttl', r.title || r.id), pill(r.status), moreButton('tasks', r));
+      if (r.archived) li.classList.add('archived');
+      const t2 = el('div', 't2'); t2.append(el('span', null, str(r.owner)), '·', el('span', null, str(r.lane)));
+      li.append(t1, t2);
+      if (menuFor === 'tasks:' + r.id) li.append(menuRow('tasks', r, taskActions(r)));
+      if (r.closedAt && r.status === 'done') t2.append('·', el('span', null, 'closed ' + ago(r.closedAt) + (r.closedBy ? ' by ' + r.closedBy : '')));
+      if (r.note) li.append(el('div', 'detail', r.note));
+      const mine = allShots.filter((x) => x.task === r.id);
+      if (mine.length) {
+        const strip = el('div', 'strip');
+        mine.slice(0, 5).forEach((x, i) => strip.append(thumb(mine, i, r.title)));
+        if (mine.length > 5) strip.append(el('span', 'more', '+' + (mine.length - 5)));
+        li.append(strip);
+      }
+      flash(li, 'tasks', r.id); li.dataset.row = 'tasks:' + r.id;
+      return li;
+    }));
+  }
+
+  const hmsms = (iso) => { const d = new Date(iso); return isNaN(d) ? '—' : d.toTimeString().slice(0, 8) + '.' + String(d.getMilliseconds()).padStart(3, '0'); };
+  const markText = (k) => [k.machine, k.note, k.device && 'by ' + k.device].filter(Boolean).join(' · ');
+  function drawEvents() {
+    const rs = rows('events').concat(rows('marks').map((k) => Object.assign(k, { mark: true, who: 'Mark', text: markText(k) }))).sort((a, b) => String(b.at || '').localeCompare(String(a.at || '')) || String(b.id).localeCompare(String(a.id))).slice(0, 30);
+    if (!rs.length) { $('events').replaceChildren(el('li', 'muted', 'No updates yet.')); return; }
+    $('events').replaceChildren(...rs.map((r) => {
+      const li = el('li', r.mark ? 'markrow' : null);
+      const tm = el('time', null, r.at ? (r.mark ? hmsms(r.at) : hhmm(r.at)) : '—'); tm.dateTime = r.at || ''; tm.title = r.at || '';
+      const body = el('div'); body.append(el('span', 'who', (r.who || '') + ' '), String(r.text ?? ''));
+      const sh = r.shot && state.shots[r.shot] ? Object.assign({}, state.shots[r.shot], { id: r.shot }) : null;
+      if (sh) body.append(thumb([sh], 0, r.text));
+      li.append(tm, body); flash(li, r.mark ? 'marks' : 'events', r.id);
+      return li;
+    }));
+  }
+
+
+  // ---- Active operations (jobs)
+  const SVG = 'http://www.w3.org/2000/svg';
+  const ICONS = {
+    copy: 'M8 8h10v10H8z M6 16V6h10',
+    deploy: 'M12 19V6 M7 11l5-5 5 5 M6 20h12',
+    build: 'M12 3l7 4v10l-7 4-7-4V7z M12 12l7-4 M12 12v9 M12 12L5 8',
+    test: 'M5 12l4 4 10-10',
+    download: 'M12 5v10 M7 11l5 5 5-5 M6 20h12',
+    failed: 'M6 6l12 12 M18 6L6 18',
+    other: 'M12 8v0.5 M12 12v5 M4 12a8 8 0 1 0 16 0a8 8 0 1 0-16 0'
+  };
+  function kindIcon(kind) {
+    const s = document.createElementNS(SVG, 'svg');
+    s.setAttribute('viewBox', '0 0 24 24'); s.setAttribute('fill', 'none'); s.setAttribute('stroke', 'currentColor');
+    s.setAttribute('stroke-width', '2'); s.setAttribute('stroke-linecap', 'round'); s.setAttribute('stroke-linejoin', 'round');
+    s.setAttribute('aria-hidden', 'true');
+    const p = document.createElementNS(SVG, 'path'); p.setAttribute('d', ICONS[kind] || ICONS.other); s.append(p);
+    return s;
+  }
+  const JOB_STALE_MS = 120000;
+  const jobIsRunning = (j) => (j.state || 'running') === 'running';
+  const jobCount = (m) => {
+    const keys = [m.id, m.name].filter(Boolean).map((x) => String(x).toLowerCase());
+    return rows('jobs').filter((j) => jobIsRunning(j) && j.machine && keys.includes(String(j.machine).toLowerCase())).length;
+  };
+  function fmtBytes(n, unitFrom) {
+    const u = ['B', 'KB', 'MB', 'GB', 'TB'];
+    const ref = unitFrom === undefined ? n : unitFrom;
+    let i = 0, v = ref; while (v >= 1000 && i < u.length - 1) { v /= 1000; i++; }
+    return [(n / Math.pow(1000, i)).toFixed(i <= 1 ? 0 : 1), u[i]];
+  }
+  const fmtCount = (n) => String(Math.round(n)).replace(/\B(?=(\d{3})+(?!\d))/g, ',');
+  function fmtDur(s) {
+    s = Math.max(0, Math.round(s));
+    if (s < 60) return s + 's';
+    if (s < 3600) return Math.floor(s / 60) + 'm ' + String(s % 60).padStart(2, '0') + 's';
+    return Math.floor(s / 3600) + 'h ' + String(Math.floor(s % 3600 / 60)).padStart(2, '0') + 'm';
+  }
+  function fmtAmount(j) {
+    const d = Number(j.done), t = Number(j.total), hasD = j.done !== undefined && j.done !== null && isFinite(d), hasT = j.total !== undefined && j.total !== null && isFinite(t);
+    if (!hasD) return '';
+    if (j.unit === 'bytes') {
+      const [dv, du] = fmtBytes(d, hasT ? t : d);
+      if (!hasT) return dv + ' ' + du;
+      const [tv, tu] = fmtBytes(t);
+      return dv + ' / ' + tv + ' ' + tu;
+    }
+    return fmtCount(d) + (hasT ? '/' + fmtCount(t) : '') + (j.unit ? ' ' + j.unit : '');
+  }
+  function fmtRate(j) {
+    const r = Number(j.rate); if (!(r > 0)) return '';
+    if (j.unit === 'bytes') { const [v, u] = fmtBytes(r); return v + ' ' + u + '/s'; }
+    return (r >= 10 ? Math.round(r) : r.toFixed(1)) + (j.unit ? ' ' + j.unit : '') + '/s';
+  }
+  const jobNodes = new Map();   // id -> {root, parts...}
+  function makeJobNode(id) {
+    const root = el('div', 'job'); root.dataset.row = 'jobs:' + id;
+    const ic = el('div', 'j-ic');
+    const main = el('div', 'j-main');
+    const who = el('div', 'j-who'); const title = el('span', 'j-title'); const meta = el('span', 'j-meta'); who.append(title, meta);
+    const stage = el('div', 'j-stage');
+    const bar = el('div', 'bar j-bar'); const fill = el('span'); bar.append(fill);
+    bar.setAttribute('role', 'progressbar'); bar.setAttribute('aria-valuemin', '0'); bar.setAttribute('aria-valuemax', '100');
+    const stats = el('div', 'j-stats');
+    const amount = el('span', 'num'), rate = el('span', 'num'), eta = el('span', 'num'), elapsed = el('span', 'num'), flag = el('span', 'j-stale');
+    stats.append(amount, rate, eta, elapsed, flag);
+    const err = el('div', 'j-err'); const log = el('pre', 'j-log');
+    main.append(who, stage, bar, stats);
+    root.append(ic, main, err, log);
+    return { id, root, ic, title, meta, stage, bar, fill, amount, rate, eta, elapsed, flag, err, log, kind: '' };
+  }
+  function fillJob(n, j) {
+    const state = j.state || 'running';
+    const stale = state === 'running' && (j.stale || (Date.parse(j.updated) && Date.now() - Date.parse(j.updated) > JOB_STALE_MS));
+    n.j = j;
+    n.root.className = 'job ' + state + (stale ? ' stale' : '');
+    if (n.kind !== (state === 'failed' ? 'failed' : j.kind)) { n.kind = state === 'failed' ? 'failed' : j.kind; n.ic.replaceChildren(kindIcon(n.kind)); n.ic.title = String(j.kind || 'other'); }
+    n.title.textContent = j.title || j.id; n.title.title = j.title || j.id;
+    n.meta.textContent = [j.agent, j.machine].filter(Boolean).join(' · ');
+    const stageText = state === 'done' ? (j.detail || 'finished') : state === 'cancelled' ? (j.detail || 'cancelled') : (j.stage || '');
+    n.stage.textContent = stageText; n.stage.title = stageText;
+    const p = Number(j.pct), hasP = j.pct !== undefined && j.pct !== null && isFinite(p);
+    const ind = state === 'running' && !hasP;
+    n.bar.classList.toggle('ind', ind);
+    if (ind) { n.fill.style.width = ''; n.bar.removeAttribute('aria-valuenow'); n.bar.setAttribute('aria-label', (j.title || j.id) + ': in progress'); }
+    else {
+      const w = Math.max(0, Math.min(100, hasP ? p : state === 'done' ? 100 : 0));
+      n.fill.style.width = w + '%'; n.bar.setAttribute('aria-valuenow', String(Math.round(w))); n.bar.setAttribute('aria-label', (j.title || j.id) + ' progress');
+    }
+    const amt = fmtAmount(j);
+    n.amount.textContent = amt || (hasP ? Math.round(p) + '%' : '');
+    n.amount.style.fontWeight = '600'; n.amount.style.color = 'var(--fg)';
+    n.rate.textContent = state === 'running' ? fmtRate(j) : '';
+    n.err.textContent = state === 'failed' ? (j.error || 'failed') : '';
+    n.err.hidden = !n.err.textContent;
+    const tail = Array.isArray(j.log_tail) ? j.log_tail.slice(-5) : [];
+    n.log.textContent = state === 'failed' ? tail.join('\n') : '';
+    n.log.hidden = !n.log.textContent;
+    tickJob(n);
+  }
+  function tickJob(n) {
+    const j = n.j, state = j.state || 'running', now = Date.now();
+    const st = Date.parse(j.started), en = state === 'running' ? now : (Date.parse(j.finished) || now);
+    n.elapsed.textContent = isNaN(st) ? '' : fmtDur((en - st) / 1000);
+    if (state === 'running' && j.eta !== undefined && j.eta !== null && !isNaN(Date.parse(j.updated))) {
+      n.eta.textContent = 'ETA ' + fmtDur(Number(j.eta) - (now - Date.parse(j.updated)) / 1000);
+    } else n.eta.textContent = '';
+    const upd = Date.parse(j.updated);
+    const stale = state === 'running' && (j.stale || (upd && now - upd > JOB_STALE_MS));
+    n.flag.textContent = stale && upd ? 'stale ' + fmtDur((now - upd) / 1000) : '';
+    n.root.classList.toggle('stale', !!stale);
+    if (state === 'done' && j.finished) n.root.style.opacity = String(Math.max(0.4, 1 - ((now - Date.parse(j.finished)) / 600000) * 0.6));
+    else n.root.style.opacity = '';
+  }
+  const jobRank = { running: 0, failed: 1, cancelled: 2, done: 3 };
+  function drawJobs() {
+    const js = rows('jobs').sort((a, b) => (jobRank[a.state || 'running'] ?? 4) - (jobRank[b.state || 'running'] ?? 4) ||
+      String(a.started || '').localeCompare(String(b.started || '')) || a.id.localeCompare(b.id));
+    const live = new Set(js.map((j) => j.id));
+    for (const id of [...jobNodes.keys()]) if (!live.has(id)) jobNodes.delete(id);
+    const nodes = js.map((j) => {
+      let n = jobNodes.get(j.id);
+      if (!n) { n = makeJobNode(j.id); jobNodes.set(j.id, n); }
+      fillJob(n, j);
+      return n.root;
+    });
+    const box = $('jobs');
+    // keep existing nodes (so bars animate between updates); only reorder/insert when the list changed
+    if (nodes.length !== box.children.length || nodes.some((nd, i) => box.children[i] !== nd)) box.replaceChildren(...nodes);
+    $('jobs-sec').hidden = !js.length && $('hist').hidden;
+    $('jobs-sec').querySelector('h2').textContent = js.length ? 'Active operations' : 'Recent jobs';
+    $('jobs').hidden = !js.length;
+  }
+  setInterval(() => { jobNodes.forEach(tickJob); }, 1000);
+  $('hist-toggle').addEventListener('click', async () => {
+    const open = $('hist').hidden;
+    $('hist-toggle').setAttribute('aria-expanded', String(open));
+    $('hist').hidden = !open;
+    if (open) {
+      $('hist').replaceChildren(el('li', 'muted', 'Loading…'));
+      try {
+        const r = await fetch('/api/jobs-history', { cache: 'no-store' });
+        if (r.status === 401) return dropDevice();
+        const list = (await r.json()).jobs || [];
+        $('hist').replaceChildren(...(list.length ? list.slice(0, 50).map((j) => {
+          const li = el('li');
+          const st = j.state || 'done';
+          const dur = Date.parse(j.finished) - Date.parse(j.started);
+          li.append(el('span', 'pill ' + (st === 'done' ? 'ok' : st === 'failed' ? 'bad' : 'muted'), st), el('span', 'h-t', j.title || j.id),
+            el('span', 'k', [j.kind, j.agent, j.machine].filter(Boolean).join(' · ')), el('span', 'k num', isNaN(dur) ? '' : fmtDur(dur / 1000)),
+            el('span', 'k', hhmm(j.finished)));
+          if (st === 'failed' && j.error) li.append(el('span', 'k', j.error));
+          return li;
+        }) : [el('li', 'muted', 'No finished jobs yet.')]));
+      } catch (e) { $('hist').replaceChildren(el('li', 'muted', 'Could not load history.')); }
+    }
+    drawJobs();
+  });
+
+  async function answerDecision(id, option, buttons) {
+    const feedback = $('decision-error');
+    feedback.textContent = '';
+    buttons.forEach(button => button.disabled = true);
+    try {
+      const reply = await fetch('/api/decisions/' + encodeURIComponent(id) + '/answer', {
+        method: 'POST', headers: csrf({'Content-Type': 'application/json'}), body: JSON.stringify({option}),
+      });
+      const result = await reply.json();
+      if (!reply.ok) throw new Error(result.error || 'Could not save answer');
+      state.decisions[id] = result.row;
+      drawDecisions();
+    } catch (error) {
+      feedback.textContent = error.message;
+      buttons.forEach(button => button.disabled = false);
+    }
+  }
+
+  function drawDecisions() {
+    const decisions = rows('decisions').sort((a, b) => (b.at || '').localeCompare(a.at || ''));
+    $('decision-board').hidden = !decisions.length;
+    const pending = [], answered = [];
+    for (const row of decisions) {
+      const card = el('article', 'decision-card');
+      card.append(el('strong', '', row.question));
+      if (row.context) card.append(el('p', '', row.context));
+      const blocked = (row.blocked || []).map(id => state.agents[id]?.name || id);
+      const requester = state.agents[row.agent]?.name || row.agent;
+      card.append(el('div', 'k', requester + (blocked.length ? ' · Waiting: ' + blocked.join(', ') : '')));
+      if (row.answer) {
+        card.append(el('p', '', row.options[row.answer.option]));
+        card.append(el('div', 'k', 'Answered on ' + row.answer.device + ' · ' + featureTime(row.answer.at)));
+        answered.push(card);
+      } else {
+        const options = el('div', 'decision-options');
+        const buttons = row.options.map((label, index) => {
+          const button = el('button', 'small', label + (index === row.recommended ? ' (recommended)' : ''));
+          button.type = 'button';
+          button.addEventListener('click', () => answerDecision(row.id, index, buttons));
+          return button;
+        });
+        options.append(...buttons);
+        card.append(options);
+        pending.push(card);
+      }
+    }
+    $('open-decisions').replaceChildren(...pending);
+    $('answered-decisions').hidden = !answered.length;
+    $('decision-history').replaceChildren(...answered);
+  }
+
+  const DRAW = { agents: [drawAgents, drawChatThreads, drawMachines], machines: [drawMachines], tasks: [drawTasks], events: [drawEvents], shots: [drawTasks, drawGallery, drawEvents], acks: [], summons: [], messages: [drawChat], jobs: [drawJobs, drawMachines], marks: [drawEvents, drawChat], decisions: [drawDecisions] };
+  function draw(c) {
+    if (!state) return;
+    (c ? DRAW[c] : Object.values(DRAW).flat()).forEach((f) => f());
+    drawLede(); checkNotify(); drawSummon(); checkChime();
+    lastChanged = null;
+  }
+
+  $('side-toggle').addEventListener('click', () => {
+    const o = $('side').classList.toggle('open');
+    $('side-toggle').setAttribute('aria-expanded', String(o)); $('side-caret').textContent = o ? '–' : '+';
+  });
+
+  document.querySelectorAll('.tabs button').forEach((b) => b.addEventListener('click', () => {
+    filter = b.dataset.filter;
+    document.querySelectorAll('.tabs button').forEach((x) => x.setAttribute('aria-pressed', String(x === b)));
+    drawTasks();
+  }));
+
+  setInterval(() => {
+    document.querySelectorAll('[data-sago]').forEach((n) => { const t = agoS(n.dataset.sago); n.textContent = ' · ' + t; });
+    document.querySelectorAll('.act2[data-last]').forEach((n) => { n.classList.toggle('hot', Date.now() - Date.parse(n.dataset.last) < 120000); });
+  }, 5000);
+  // Relative times tick without a redraw.
+  setInterval(() => {
+    document.querySelectorAll('[data-ago]').forEach((n) => { n.textContent = (n.dataset.prefix || '') + ago(n.dataset.ago); });
+  }, 20000);
+
+  // ---- Browser notifications for new needs-ian items
+  let seenAttn = null;
+  // Browsers only allow notifications on https or localhost, so the button
+  // shows only there (e.g. the build host's own browser), not on plain LAN http.
+  const canNotify = 'Notification' in window && window.isSecureContext;
+  const nbtn = $('notify');
+  function syncNotifyButton() {
+    if (!canNotify) { nbtn.hidden = true; return; }
+    nbtn.hidden = Notification.permission === 'granted';
+    if (Notification.permission === 'denied') { nbtn.textContent = 'Notifications blocked'; nbtn.disabled = true; }
+  }
+  nbtn.addEventListener('click', () => {
+    Notification.requestPermission().then(syncNotifyButton);
+  });
+  syncNotifyButton();
+  function checkNotify() {
+    const items = attnItems();
+    const keys = new Set(items.map((i) => i[0]));
+    if (seenAttn && canNotify && Notification.permission === 'granted') {
+      items.filter((i) => !seenAttn.has(i[0])).forEach(([key, n, d]) => {
+        try { new Notification('Brook: waiting on Ian', { body: n + (d ? ' — ' + d : ''), tag: key }); } catch (e) { /* ignore */ }
+      });
+    }
+    seenAttn = keys;
+  }
+
+
+  // ---- Summon Ian: panel, chime, tab title
+  const firstSeen = {};        // key -> ms; tasks carry no timestamp, so use when this page first saw them
+  // Only messages that arrive AFTER this page loaded its first snapshot (higher id, and recent) may chime.
+  let baseMsgId = null;
+  const MAX_ALERT_AGE = 12 * 3600 * 1000;
+  const canAlert = (i) => i.coll !== 'messages' || (baseMsgId !== null && String(i.id) > baseMsgId && Date.now() - i.since < MAX_ALERT_AGE);
+  let prevPending = null;      // Set of pending keys at the last draw (null before the first one)
+  let snoozeUntil = 0, lastChime = 0, flashOn = false;
+  const SOUND_KEY = 'mc-sound';
+  let soundOn = false, actx = null;
+  try { soundOn = localStorage.getItem(SOUND_KEY) === '1'; } catch (e) { /* storage unavailable */ }
+  const BASE_TITLE = 'Brook Mission Control', ALERT_TITLE = '● Ian needed — Brook Mission Control';
+
+  function pendingItems() {
+    const acked = (coll, id, detail) => {
+      const a = state.acks && state.acks[coll + ':' + id];
+      return !!a && (a.detail || '') === (detail || '');
+    };
+    const out = [];
+    visible('agents').filter((r) => r.status === 'needs-ian').forEach((r) => {
+      const d = r.detail || r.task || '';
+      if (!acked('agents', r.id, d)) out.push({ coll: 'agents', id: r.id, who: r.name || r.id, text: d, since: Date.parse(r.updated) });
+    });
+    visible('tasks').filter((r) => r.status === 'needs-ian').forEach((r) => {
+      const d = r.note || '';
+      if (!acked('tasks', r.id, d)) out.push({ coll: 'tasks', id: r.id, who: r.title || r.id, text: d, since: NaN });
+    });
+    rows('messages').filter((r) => r.to === 'ian' && r.from !== 'ian' && !(r.readBy || []).includes('ian')).forEach((r) => {
+      out.push({ coll: 'messages', id: r.id, thread: r.thread, who: 'Message from ' + (r.from || '?'), text: r.text || '', since: Date.parse(r.at) });
+    });
+    rows('summons').forEach((r) => {
+      if (!(state.acks && state.acks['summons:' + r.id])) out.push({ coll: 'summons', id: r.id, who: r.who || 'Summons', text: r.message || '', since: Date.parse(r.at) });
+    });
+    out.forEach((i) => {
+      i.key = i.coll + ':' + i.id + '\n' + i.text;
+      if (!(i.key in firstSeen)) firstSeen[i.key] = Date.now();
+      if (isNaN(i.since)) i.since = firstSeen[i.key];
+    });
+    return out.sort((a, b) => a.since - b.since);
+  }
+
+  function openRow(coll, id) {
+    if (coll === 'tasks') {
+      const t = state.tasks[id];
+      if (t && ['in-progress', 'testing', 'needs-ian', 'blocked'].indexOf(t.status) < 0) return;
+      if (filter !== 'active') { const b = document.querySelector('.tabs button[data-filter="active"]'); if (b) b.click(); }
+    }
+    const node = [...document.querySelectorAll('[data-row]')].find((n) => n.dataset.row === coll + ':' + id);
+    if (!node) return;
+    if (coll === 'tasks' && !node.offsetParent && !$('side').classList.contains('open')) $('side-toggle').click();
+    node.scrollIntoView({ behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth', block: 'center' });
+    node.classList.add('hl'); setTimeout(() => node.classList.remove('hl'), 2500);
+  }
+
+  async function sendAck(item, btn) {
+    btn.disabled = true;
+    try {
+      const r = await fetch('/api/ack', { method: 'POST', headers: csrf({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ collection: item.coll, id: item.id, detail: item.text }) });
+      if (r.status === 401) { dropDevice(); throw new Error('unpaired'); }
+      if (!r.ok) throw new Error('HTTP ' + r.status);
+      const j = await r.json();
+      if (state && j && j.row) { state.acks[j.id] = j.row; draw('acks'); }  // the WebSocket echo is idempotent
+    } catch (e) {
+      btn.disabled = false; btn.textContent = 'Retry';
+    }
+  }
+
+  function drawSummon() {
+    const items = pendingItems();
+    $('summon').hidden = !items.length;
+    $('summon-title').textContent = items.length === 1 ? 'Ian needed: 1 item' : 'Ian needed: ' + items.length + ' items';
+    $('summon-list').replaceChildren(...items.map((it) => {
+      const li = el('li');
+      const t = el('div', 's-text'); t.append(el('b', null, it.who));
+      if (it.text) t.append(' — ' + it.text);
+      const ago_ = el('span', 's-ago', ago(new Date(it.since).toISOString())); ago_.dataset.ago = new Date(it.since).toISOString();
+      const btns = el('div', 's-btns');
+      if (it.coll === 'messages') {
+        const o = el('button', 'small', 'Reply'); o.type = 'button'; o.addEventListener('click', () => openChat(it.thread)); btns.append(o);
+      } else if (it.coll !== 'summons') {
+        const o = el('button', 'small', 'Open'); o.type = 'button'; o.addEventListener('click', () => openRow(it.coll, it.id)); btns.append(o);
+      }
+      const k = el('button', 'small primary', 'Acknowledge'); k.type = 'button';
+      k.addEventListener('click', () => (it.coll === 'messages' ? ackMessage(it, k) : sendAck(it, k))); btns.append(k);
+      li.append(t, ago_, btns);
+      return li;
+    }));
+    const snoozed = Date.now() < snoozeUntil;
+    $('snooze').textContent = snoozed ? 'Snoozed until ' + hhmm(new Date(snoozeUntil).toISOString()) + ' (resume)' : 'Snooze 30 min';
+    syncTitle(items.length > 0);
+    drawSoundHint();
+  }
+  $('snooze').addEventListener('click', () => {
+    snoozeUntil = Date.now() < snoozeUntil ? 0 : Date.now() + 30 * 60000;
+    drawSummon();
+  });
+
+  // Tab title flash and favicon dot.
+  const icon = (c) => "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Ccircle cx='8' cy='8' r='5' fill='%23" + c + "'/%3E%3C/svg%3E";
+  function syncTitle(waiting) {
+    $('favicon').href = icon(waiting ? 'e0661a' : '888888');
+    document.title = waiting && (flashOn || matchMedia('(prefers-reduced-motion: reduce)').matches) ? ALERT_TITLE : BASE_TITLE;
+  }
+  setInterval(() => {
+    if (!state || $('summon').hidden) return;
+    flashOn = !flashOn; syncTitle(true);
+  }, 1000);
+
+  // Chime: two soft sine notes on ONE shared AudioContext, created/resumed inside a user gesture.
+  function ensureCtx() {
+    if (!actx) { const C = window.AudioContext || window.webkitAudioContext; if (C) actx = new C(); }
+    if (actx && actx.state !== 'running' && actx.state !== 'closed') { try { actx.resume().catch(() => {}); } catch (e) { /* ignore */ } }
+    return actx;
+  }
+  function playNotes(c) {
+    const now = c.currentTime;
+    [[784, 0], [1046.5, 0.2]].forEach(([f, dt]) => {
+      const t = now + dt;
+      const o = c.createOscillator(), g = c.createGain();
+      o.type = 'sine'; o.frequency.setValueAtTime(f, t);
+      g.gain.setValueAtTime(0.25, t);
+      g.gain.exponentialRampToValueAtTime(0.0001, t + 0.4);
+      o.connect(g); g.connect(c.destination);
+      o.start(t); o.stop(now + dt + 0.6);
+    });
+    lastChime = Date.now();
+  }
+  // Returns true if played (or queued behind a pending resume); false if the browser still blocks audio.
+  async function chime() {
+    const c = ensureCtx();
+    if (!c) return false;
+    if (c.state !== 'running') { try { await c.resume(); } catch (e) { /* needs a gesture */ } }
+    console.log('[mc] audioContext.state =', c.state);
+    if (c.state !== 'running') { audioBlocked = true; drawSoundHint(); return false; }
+    audioBlocked = false; drawSoundHint();
+    playNotes(c);
+    return true;
+  }
+  let audioBlocked = false;
+  const sbtn = $('sound'), tbtn = $('sound-test');
+  function syncSound() {
+    sbtn.textContent = soundOn ? 'Sound on' : 'Enable sound';
+    sbtn.setAttribute('aria-pressed', String(soundOn));
+  }
+  function drawSoundHint() {
+    const h = $('sound-hint');
+    if (h) h.hidden = !(soundOn && (audioBlocked || (actx ? actx.state !== 'running' : true)) && !$('summon').hidden);
+  }
+  sbtn.addEventListener('click', () => {
+    soundOn = !soundOn;
+    try { localStorage.setItem(SOUND_KEY, soundOn ? '1' : '0'); } catch (e) { /* ignore */ }
+    syncSound();
+    if (soundOn) { ensureCtx(); chime(); }  // inside the click gesture; confirmation chime
+    else drawSoundHint();
+  });
+  tbtn.addEventListener('click', () => { ensureCtx(); chime(); });
+  $('sound-hint').addEventListener('click', () => { ensureCtx(); chime(); });
+  // Any later gesture resumes a suspended context (e.g. after a reload with sound remembered).
+  const unlock = () => {
+    if (!soundOn) return;
+    const c = ensureCtx();
+    if (c) c.resume().then(() => { drawSoundHint(); }, () => {});
+  };
+  ['pointerdown', 'keydown', 'touchstart'].forEach((ev) => document.addEventListener(ev, unlock, { passive: true }));
+  syncSound();
+
+  function checkChime() {
+    const items = pendingItems();
+    const keys = new Set(items.map((i) => i.key));
+    const fresh = prevPending && items.some((i) => !prevPending.has(i.key) && canAlert(i));
+    if (!prevPending && items.length) lastChime = Date.now();  // already waiting on load: no chime now
+    prevPending = keys;
+    if (fresh && soundOn && Date.now() >= snoozeUntil) chime();
+  }
+  setInterval(() => {  // reminder every ~5 min while anything still waits
+    if (!state || !prevPending || !prevPending.size || !soundOn || !pendingItems().some(canAlert)) return;
+    if (Date.now() >= snoozeUntil && Date.now() - lastChime >= 5 * 60000) chime();
+    if (snoozeUntil && Date.now() >= snoozeUntil) { snoozeUntil = 0; drawSummon(); }
+  }, 15000);
+
+  // ---- Chat (this page is only served to a paired browser; its HttpOnly cookie authenticates every request)
+  const csrf = (extra) => Object.assign({ 'X-MC-CSRF': '1' }, extra || {});  // required with the cookie on every write
+  let forceBottom = false, deviceName = '', chatOpenFlag = false, curThread = 'coordinator', markTimer = null;
+  const msgRows = () => rows('messages').sort((a, b) => String(a.id).localeCompare(String(b.id)));
+  const unreadForIan = (m) => m.from !== 'ian' && !(m.readBy || []).includes('ian');
+  const threadLabel = (t) => t === 'coordinator' ? 'Coordinator' : t === 'codex' ? 'Codex' : t === 'all' ? 'All' : t === 'ian' ? 'To Ian'
+    : ((state && state.agents[t] && state.agents[t].name) || t);
+  function threadIds() {
+    const ids = ['coordinator', 'codex', 'all'];
+    rows('agents').forEach((a) => { if (!ids.includes(a.id)) ids.push(a.id); });
+    msgRows().forEach((m) => { if (!ids.includes(m.thread)) ids.push(m.thread); });
+    return ids;
+  }
+  function unreadCount(t) { return msgRows().filter((m) => (!t || m.thread === t) && unreadForIan(m)).length; }
+  function syncPairUi() {
+    const who = $('chat-who'); who.replaceChildren();
+    const u = el('button', 'linkbtn', 'Unpair'); u.type = 'button'; u.addEventListener('click', unpairHere);
+    who.append('Paired as ' + (deviceName || 'this browser') + ' \u00b7 ', u);
+  }
+  async function unpairHere() {
+    if (!confirm('Unpair this browser? It will need a new code to open Mission Control again.')) return;
+    try { await fetch('/api/device/unpair', { method: 'POST', headers: csrf() }); } catch (e) { /* reload shows the state */ }
+    dropDevice();
+  }
+
+  // ---- Drop: Ian-only ephemeral notes between paired devices, END-TO-END ENCRYPTED in the browser (WebCrypto).
+  //      This device holds a non-extractable ECDH P-256 private key in IndexedDB and registers only the public key.
+  //      Sender: per recipient an ephemeral ECDH key -> HKDF-SHA256 -> AES-256-GCM. The server stores ciphertext only;
+  //      the WebSocket carries metadata only. Plaintext exists only here, while revealed, and is wiped on hide/leave/expiry.
+  const DROP = '__drop';
+  const drops = new Map();        // id -> metadata (never content)
+  const revealed = new Map();     // id -> plaintext, only while the Drop tab is open
+  let dropDevices = [], dropUnseen = new Set(), dropSending = false, dropMe = '', dropMyFp = '', dropKeyState = 'checking';
+  const dropFetch = (path, opt) => fetch(path, Object.assign({ cache: 'no-store' }, opt || {}));
+  const hasCrypto = !!(window.crypto && crypto.subtle && window.indexedDB);
+  const enc = new TextEncoder(), dec = new TextDecoder();
+  const b64 = (buf) => { let s = ''; new Uint8Array(buf).forEach((c) => { s += String.fromCharCode(c); }); return btoa(s); };
+  const unb64 = (t) => Uint8Array.from(atob(t), (c) => c.charCodeAt(0));
+  const fpOf = async (raw) => { const h = [...new Uint8Array(await crypto.subtle.digest('SHA-256', raw))].map((x) => x.toString(16).padStart(2, '0')).join(''); return [0, 4, 8, 12].map((i) => h.slice(i, i + 4)).join('-'); };
+  function idb(mode, fn) {
+    return new Promise((res, rej) => {
+      const open = indexedDB.open('mc-drop', 1);
+      open.onupgradeneeded = () => open.result.createObjectStore('keys');
+      open.onerror = () => rej(open.error);
+      open.onsuccess = () => {
+        const tx = open.result.transaction('keys', mode), st = tx.objectStore('keys'); let out;
+        out = fn(st); tx.oncomplete = () => { open.result.close(); res(out instanceof IDBRequest ? out.result : out); }; tx.onerror = () => rej(tx.error);
+      };
+    });
+  }
+  async function myKeyPair(create) {
+    let kp = await idb('readonly', (st) => st.get('me'));
+    if (!kp && create) {
+      kp = await crypto.subtle.generateKey({ name: 'ECDH', namedCurve: 'P-256' }, false, ['deriveBits']);  // private key not extractable
+      await idb('readwrite', (st) => st.put(kp, 'me'));
+    }
+    return kp || null;
+  }
+  async function setupDropKey() {
+    if (!hasCrypto) { dropKeyState = 'unsupported'; return; }
+    try {
+      const kp = await myKeyPair(true);
+      const raw = await crypto.subtle.exportKey('raw', kp.publicKey);
+      const r = await dropFetch('/api/drops/key', { method: 'POST', headers: csrf({ 'Content-Type': 'application/json' }), body: JSON.stringify({ pub: b64(raw) }) });
+      if (r.status === 401) return dropDevice();
+      if (!r.ok) throw new Error('HTTP ' + r.status);
+      dropMyFp = (await r.json()).fp; dropKeyState = 'ready';
+    } catch (e) { dropKeyState = 'failed'; }
+  }
+  async function loadDropDevices(retried) {
+    try {
+      const r = await dropFetch('/api/drops/devices'); if (!r.ok) return;
+      const j = await r.json(); dropMe = j.me; dropDevices = j.devices || [];
+      const mine = dropDevices.find((d) => d.name === dropMe);
+      if (hasCrypto) {
+        const kp = await myKeyPair(false).catch(() => null);
+        let raw = kp ? b64(await crypto.subtle.exportKey('raw', kp.publicKey)) : null;
+        if (!kp || !mine || mine.pub !== raw) { await setupDropKey(); return retried ? undefined : loadDropDevices(true); }  // first load, or the server's copy is stale
+        dropMyFp = mine.fp; dropKeyState = 'ready';
+      } else dropKeyState = 'unsupported';
+      const sel = $('drop-to'), cur = sel.value;
+      sel.replaceChildren(...[['all', 'All my devices']].concat(dropDevices.filter((d) => d.name !== dropMe)
+        .map((d) => [d.name, d.name + (d.fp ? ' (' + d.fp + ')' : ' (not set up)')])).map(([v, t]) => { const o = el('option', null, t); o.value = v; if (/not set up/.test(t)) o.disabled = true; return o; }));
+      if ([...sel.options].some((o) => o.value === cur && !o.disabled)) sel.value = cur;
+      syncDropMode(true);
+    } catch (e) { /* offline */ }
+  }
+  async function loadDrops() {
+    try {
+      const r = await dropFetch('/api/drops');
+      if (r.status === 401) return dropDevice();
+      if (!r.ok) return;
+      const j = await r.json(); drops.clear(); (j.drops || []).forEach((d) => drops.set(d.id, d));
+      drawDrops();
+    } catch (e) { /* offline */ }
+  }
+  async function aesKey(priv, epkRaw, info) {
+    const epk = await crypto.subtle.importKey('raw', epkRaw, { name: 'ECDH', namedCurve: 'P-256' }, false, []);
+    const bits = await crypto.subtle.deriveBits({ name: 'ECDH', public: epk }, priv, 256);
+    const base = await crypto.subtle.importKey('raw', bits, 'HKDF', false, ['deriveKey']);
+    return crypto.subtle.deriveKey({ name: 'HKDF', hash: 'SHA-256', salt: new Uint8Array(32), info: enc.encode(info) }, base, { name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']);
+  }
+  const dropInfo = (from, to) => 'brook-drop-v1|' + from + '|' + to;
+  async function encryptFor(plain, recipient) {   // recipient: {name, pub}
+    const eph = await crypto.subtle.generateKey({ name: 'ECDH', namedCurve: 'P-256' }, true, ['deriveBits']);
+    const rpub = await crypto.subtle.importKey('raw', unb64(recipient.pub), { name: 'ECDH', namedCurve: 'P-256' }, false, []);
+    const bits = await crypto.subtle.deriveBits({ name: 'ECDH', public: rpub }, eph.privateKey, 256);
+    const base = await crypto.subtle.importKey('raw', bits, 'HKDF', false, ['deriveKey']);
+    const key = await crypto.subtle.deriveKey({ name: 'HKDF', hash: 'SHA-256', salt: new Uint8Array(32), info: enc.encode(dropInfo(dropMe, recipient.name)) }, base, { name: 'AES-GCM', length: 256 }, false, ['encrypt']);
+    const iv = crypto.getRandomValues(new Uint8Array(12));
+    const ct = await crypto.subtle.encrypt({ name: 'AES-GCM', iv, additionalData: enc.encode(dropInfo(dropMe, recipient.name)) }, key, enc.encode(plain));
+    return { epk: b64(await crypto.subtle.exportKey('raw', eph.publicKey)), iv: b64(iv), ct: b64(ct) };
+  }
+  async function decryptDrop(d, c) {
+    const kp = await myKeyPair(false); if (!kp) throw new Error('no key on this device');
+    const info = dropInfo(d.from, dropMe);
+    const key = await aesKey(kp.privateKey, unb64(c.epk), info);
+    return dec.decode(await crypto.subtle.decrypt({ name: 'AES-GCM', iv: unb64(c.iv), additionalData: enc.encode(info) }, key, unb64(c.ct)));
+  }
+  function onDropMsg(m) {
+    if (m.type === 'drop' && m.row && m.row.id) {
+      const fresh = !drops.has(m.row.id); drops.set(m.row.id, m.row);
+      if (fresh && m.row.from !== dropMe) {
+        dropUnseen.add(m.row.id);
+        const note = 'New drop from ' + m.row.from;
+        $('drop-note').textContent = note; $('drop-note').hidden = false;
+        try { if (canNotify && Notification.permission === 'granted' && !(chatOpenFlag && curThread === DROP)) new Notification('Brook', { body: note, tag: 'drop' }); } catch (e) { /* ignore */ }
+      }
+    } else if (m.type === 'drop-delete') { drops.delete(m.id); revealed.delete(m.id); dropUnseen.delete(m.id); }
+    else return;
+    if (!dropUnseen.size) $('drop-note').hidden = true;
+    drawChatThreads(); if (chatOpenFlag && curThread === DROP) drawDrops();
+  }
+  function wipeRevealed() { revealed.clear(); }
+  $('drop-note').addEventListener('click', () => { openChat(DROP); });
+  const leftIn = (d) => Math.max(0, Math.round((Date.parse(d.expires) - Date.now()) / 1000));
+  const fmtLeft = (s) => s >= 3600 ? Math.floor(s / 3600) + 'h ' + String(Math.floor(s % 3600 / 60)).padStart(2, '0') + 'm' : Math.floor(s / 60) + ':' + String(s % 60).padStart(2, '0');
+  async function copyText(text) {
+    try { if (navigator.clipboard && window.isSecureContext) { await navigator.clipboard.writeText(text); return true; } } catch (e) { /* fall back */ }
+    const ta = document.createElement('textarea'); ta.value = text; ta.style.position = 'fixed'; ta.style.opacity = '0';
+    document.body.append(ta); ta.select(); let ok = false;
+    try { ok = document.execCommand('copy'); } catch (e) { /* ignore */ }
+    ta.remove(); return ok;
+  }
+  async function revealDrop(d, btn) {
+    btn.disabled = true;
+    try {
+      const r = await dropFetch('/api/drops/' + encodeURIComponent(d.id));
+      if (r.status === 401) return dropDevice();
+      if (!r.ok) { drops.delete(d.id); return drawDrops(); }
+      const j = await r.json();
+      let text;
+      try { text = await decryptDrop(d, j.ciphertext); } catch (e) { text = null; }
+      dropUnseen.delete(d.id);
+      if (j.burn && j.from !== dropMe) drops.set(d.id, Object.assign({}, d, { burned: true }));  // the server already deleted it
+      if (text === null) { drops.set(d.id, Object.assign({}, drops.get(d.id) || d, { undecryptable: true })); }
+      else revealed.set(d.id, text);
+      drawChatThreads(); drawDrops();
+    } catch (e) { btn.disabled = false; }
+  }
+  async function deleteDrop(d) {
+    drops.delete(d.id); revealed.delete(d.id); dropUnseen.delete(d.id); drawDrops();
+    if (!d.burned) { try { await dropFetch('/api/drops/' + encodeURIComponent(d.id), { method: 'DELETE', headers: csrf() }); } catch (e) { /* expiry cleans up */ } }
+  }
+  function drawDrops() {
+    if (!(chatOpenFlag && curThread === DROP)) return;
+    const box = $('msgs'); box.dataset.thread = DROP;
+    if (dropKeyState === 'unsupported' || dropKeyState === 'failed') {
+      const b = el('div', 'drop'); b.append(el('div', null, dropKeyState === 'unsupported'
+        ? 'Drop needs a secure page (https) with WebCrypto. Open Mission Control over https after installing the CA.' : 'Could not set up this device for Drop.'));
+      if (dropKeyState === 'failed') { const s = el('button', 'small', 'Set up this device for Drop'); s.type = 'button'; s.addEventListener('click', async () => { await setupDropKey(); loadDropDevices(); }); b.append(s); }
+      box.replaceChildren(b); return;
+    }
+    const list = [...drops.values()].sort((a, b) => String(b.created).localeCompare(String(a.created)));
+    const intro = el('div', 'k', dropMyFp ? 'This device: ' + dropMyFp : '');
+    if (!list.length) { box.replaceChildren(intro, el('div', 'muted', 'No drops. Send a password or a link to your other devices; it is end-to-end encrypted to the devices you choose; the server only holds ciphertext, in memory, until it expires.')); return; }
+    box.replaceChildren(intro, ...list.map((d) => {
+      const c = el('div', 'drop'); c.dataset.drop = d.id;
+      const head = el('div', 'd-head');
+      head.append(el('b', null, d.from === dropMe ? 'You' : d.from), el('span', 'k', d.from_fp ? '[' + d.from_fp + ']' : ''), ' → ' + (d.to === 'all' ? 'all devices' : d.to === dropMe ? 'you' : d.to));
+      const left = el('span', 'k num', ''); left.dataset.exp = d.expires; left.textContent = d.burned ? 'burned' : 'expires in ' + fmtLeft(leftIn(d));
+      head.append(left);
+      if (d.burn) head.append(el('span', 'pill warn', d.burned ? 'burned' : 'burn after reading'));
+      c.append(head);
+      const btns = el('div', 'd-btns');
+      if (d.undecryptable) c.append(el('div', 'k', 'Could not decrypt: this device\'s key changed or the drop was altered.'));
+      if (revealed.has(d.id)) {
+        const text = revealed.get(d.id);
+        c.append(el('div', 'd-body', text));
+        const cp = el('button', 'small', 'Copy'); cp.type = 'button';
+        cp.addEventListener('click', async () => { cp.textContent = (await copyText(text)) ? 'Copied' : 'Copy failed'; setTimeout(() => { cp.textContent = 'Copy'; }, 1500); });
+        btns.append(cp);
+        if (/^https?:\/\/\S+$/i.test(text.trim())) {
+          const op = el('button', 'small', 'Open'); op.type = 'button';
+          op.addEventListener('click', () => { const w = window.open(text.trim(), '_blank', 'noopener,noreferrer'); if (w) w.opener = null; });
+          btns.append(op);
+        }
+        const hide = el('button', 'small', 'Hide'); hide.type = 'button';
+        hide.addEventListener('click', () => { revealed.delete(d.id); drawDrops(); });
+        btns.append(hide);
+      } else if (!d.undecryptable) {
+        const rv = el('button', 'small', 'Reveal'); rv.type = 'button'; rv.addEventListener('click', () => revealDrop(d, rv)); btns.append(rv);
+      }
+      const del = el('button', 'small', d.burned ? 'Dismiss' : 'Delete'); del.type = 'button'; del.addEventListener('click', () => deleteDrop(d)); btns.append(del);
+      c.append(btns);
+      return c;
+    }));
+  }
+  setInterval(() => {
+    if (!drops.size) return;
+    let gone = false;
+    drops.forEach((d, id) => { if (leftIn(d) <= 0) { drops.delete(id); revealed.delete(id); dropUnseen.delete(id); gone = true; } });
+    if (gone) { drawChatThreads(); drawDrops(); return; }
+    document.querySelectorAll('[data-exp]').forEach((n) => { const d = [...drops.values()].find((x) => x.expires === n.dataset.exp); if (d && !d.burned) n.textContent = 'expires in ' + fmtLeft(leftIn(d)); });
+  }, 1000);
+  $('dropform').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const ta = $('drop-text'), text = ta.value;
+    if (!text.trim() || dropSending || dropKeyState !== 'ready') return;
+    if (enc.encode(text).length > 4096) { $('drop-hint').textContent = 'Too long: a drop is limited to 4 KB.'; return; }
+    dropSending = true; $('drop-send').disabled = true;
+    try {
+      await loadDropDevices();   // fresh recipient keys
+      const to = $('drop-to').value;
+      const targets = dropDevices.filter((d) => d.pub && (to === 'all' || d.name === to || d.name === dropMe));
+      const ciphertexts = {};
+      for (const t of targets) ciphertexts[t.name] = await encryptFor(text, t);
+      const r = await dropFetch('/api/drops', { method: 'POST', headers: csrf({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ ciphertexts, to, ttl: +$('drop-ttl').value, burn: $('drop-burn').checked }) });
+      if (r.status === 401) return dropDevice();
+      if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error || 'HTTP ' + r.status);
+      ta.value = ''; const d = await r.json(); drops.set(d.id, d); $('drop-hint').textContent = DROP_HINT; drawDrops();
+    } catch (err) { $('drop-hint').textContent = 'Could not send: ' + (err.message || err); }
+    dropSending = false; $('drop-send').disabled = false;
+  });
+  const DROP_HINT = $('drop-hint').textContent;
+  function syncDropMode(quiet) {
+    const on = curThread === DROP; $('thread-read').hidden = on;
+    const ready = dropKeyState === 'ready';
+    // Messaging agents from the board is retired (2 Dec): Ian talks to agents via the coordinator. Threads are read-only; Drop stays.
+    $('compose').hidden = true; $('compose-hint').hidden = true; $('dropform').hidden = !on || !ready;
+    if (on && !quiet) { dropUnseen.clear(); $('drop-note').hidden = true; loadDropDevices(); loadDrops(); }
+    else if (!on) wipeRevealed();
+    if (on && quiet) drawDrops();
+  }
+
+  const VISIBLE_RECENT = 3;  // threads Ian was most recently active in that stay as chips (besides Coordinator and Drop)
+  const touched = {};        // thread -> ms when picked on this page (covers opening a thread with nothing to read)
+  let moreOpen = false;
+  function activityMs(t) {   // when Ian last sent or read a message in thread t
+    let best = touched[t] || 0;
+    msgRows().forEach((m) => {
+      if (m.thread !== t) return;
+      const at = m.from === 'ian' ? Date.parse(m.at) : m.readAt && m.readAt.ian ? Date.parse(m.readAt.ian) : 0;
+      if (at > best) best = at;
+    });
+    return best;
+  }
+  function lastMsgMs(t) { let b = 0; msgRows().forEach((m) => { if (m.thread === t) b = Math.max(b, Date.parse(m.at) || 0); }); return b; }
+  // A conversation is archived when its agent is archived and every task it owns is done or archived. A message newer
+  // than the archive time brings it back (so does the agent reporting again, which clears its archived flag).
+  function threadArchived(t) {
+    const a = state && state.agents && state.agents[t];
+    if (!a || !a.archived) return false;
+    const mine = rows('tasks').filter((k) => k.agent === t || k.owner === t || (a.name && k.owner === a.name));
+    if (!mine.every((k) => k.archived || k.status === 'done')) return false;
+    const since = Date.parse(a.closedAt || a.updated || '') || 0;
+    return !msgRows().some((m) => m.thread === t && (Date.parse(m.at) || 0) > since);
+  }
+  let archOpen = false;
+  function pickThread(t) { if (!threadArchived(t)) touched[t] = Date.now(); archOpen = false; curThread = t; moreOpen = false; syncDropMode(); drawChat(); }
+  function drawChatThreads() {
+    if (!state) return;
+    const total = unreadCount();
+    $('chat-badge').hidden = !total; $('chat-badge').textContent = total;
+    if (!chatOpenFlag) return;
+    const rank = new Map(); threadIds().forEach((t) => { if (t !== 'coordinator' && !threadArchived(t)) rank.set(t, [activityMs(t), lastMsgMs(t)]); });
+    const ordered = [...rank.keys()].sort((a, b) => (rank.get(b)[0] - rank.get(a)[0]) || (rank.get(b)[1] - rank.get(a)[1]));
+    const shown = ordered.slice(0, VISIBLE_RECENT), hidden = ordered.slice(VISIBLE_RECENT);
+    const archived = threadIds().filter(threadArchived).sort((a, b) => lastMsgMs(b) - lastMsgMs(a));
+    const ro = curThread !== DROP && archived.includes(curThread);
+    $('compose').hidden = $('compose-hint').hidden = true; if (curThread !== DROP) $('thread-read').hidden = ro;
+    const chip = (t) => {
+      const b = el('button', null, threadLabel(t)); b.type = 'button'; b.setAttribute('aria-pressed', String(t === curThread)); b.title = threadLabel(t); b.dataset.thread = t;
+      const n = unreadCount(t);
+      if (n) { const g = el('span', 'badge', n); b.append(g); b.setAttribute('aria-label', threadLabel(t) + ', ' + n + ' unread'); }
+      b.addEventListener('click', () => pickThread(t));
+      return b;
+    };
+    const drop = el('button', null, 'Drop'); drop.type = 'button'; drop.setAttribute('aria-pressed', String(curThread === DROP)); drop.dataset.thread = DROP;
+    drop.title = 'Passwords and links between your own devices';
+    if (dropUnseen.size) drop.append(el('span', 'badge', dropUnseen.size));
+    drop.addEventListener('click', () => { curThread = DROP; moreOpen = false; syncDropMode(); drawChat(); });
+    const out = [chip('coordinator'), drop].concat(shown.map(chip));
+    if (hidden.length || archived.length) {
+      const hn = hidden.reduce((s, t) => s + unreadCount(t), 0);
+      const more = el('button', 'more', 'More (' + hidden.length + ') \u25be'); more.type = 'button'; more.id = 'threads-more';
+      more.setAttribute('aria-haspopup', 'true'); more.setAttribute('aria-expanded', String(moreOpen));
+      if (hn) { more.append(el('span', 'badge', hn)); more.setAttribute('aria-label', 'More threads, ' + hidden.length + ', ' + hn + ' unread'); }
+      const menu = el('div', 'tmenu'); menu.id = 'threads-menu'; menu.hidden = !moreOpen;
+      hidden.forEach((t) => { const c = chip(t); c.removeAttribute('title'); menu.append(c); });
+      if (archived.length) {
+        const ah = el('button', 'archhead', 'Archived (' + archived.length + ') ' + (archOpen ? '\u25b4' : '\u25be')); ah.type = 'button'; ah.setAttribute('aria-expanded', String(archOpen));
+        ah.addEventListener('click', (e) => { e.stopPropagation(); archOpen = !archOpen; drawChatThreads(); });
+        menu.append(ah);
+        if (archOpen) archived.forEach((t) => { const c = chip(t); c.removeAttribute('title'); c.classList.add('archived'); menu.append(c); });
+      }
+      more.addEventListener('click', () => { moreOpen = !moreOpen; if (!moreOpen) archOpen = false; menu.hidden = !moreOpen; more.setAttribute('aria-expanded', String(moreOpen)); });
+      out.push(more, menu);
+    }
+    $('threads').replaceChildren(...out);
+  }
+  function drawChat() {
+    drawChatThreads();
+    if (!state || !chatOpenFlag) return;
+    if (curThread === DROP) { $('chat-title').textContent = 'Drop (only your devices)'; return drawDrops(); }
+    $('chat-title').textContent = 'Chat: ' + threadLabel(curThread) + (threadArchived(curThread) ? ' (archived, read-only)' : '');
+    const list = msgRows().filter((m) => m.thread === curThread)
+      .concat(rows('marks').filter((k) => k.thread === curThread).map((k) => Object.assign(k, { mark: true })))
+      .sort((a, b) => String(a.at || '').localeCompare(String(b.at || '')) || String(a.id).localeCompare(String(b.id)));
+    const box = $('msgs');
+    const atEnd = box.scrollHeight - box.scrollTop - box.clientHeight < 40;
+    const prevCount = +box.dataset.count || 0, fresh = box.dataset.thread !== curThread;
+    if (!list.length) { box.replaceChildren(el('div', 'muted', 'No messages yet.')); }
+    else box.replaceChildren(...list.map((m) => {
+      if (m.mark) {
+        const d = el('div', 'msg markrow'), meta = el('div', 'meta');
+        meta.append(el('b', null, 'Mark'), ' · ' + hmsms(m.at));
+        d.append(meta, el('div', 'body', markText(m))); return d;
+      }
+      const d = el('div', 'msg' + (m.from === 'ian' ? ' mine' : ''));
+      const meta = el('div', 'meta'); meta.append(el('b', null, m.from || '?'), ' · ' + hhmm(m.at));
+      if ((m.readBy || []).length) meta.append(' · read by ' + m.readBy.join(', '));
+      d.append(meta, el('div', 'body', m.text));
+      return d;
+    }));
+    if (atEnd || fresh || forceBottom) { box.scrollTop = box.scrollHeight; $('newpill').hidden = true; }
+    else if (list.length > prevCount) $('newpill').hidden = false;
+    forceBottom = false;
+    box.dataset.thread = curThread; box.dataset.count = list.length;
+    scheduleMarkRead();
+  }
+  function scheduleMarkRead() {
+    if (!chatOpenFlag || markTimer || document.visibilityState === 'hidden') return;
+    if (threadArchived(curThread) || !msgRows().some((m) => m.thread === curThread && unreadForIan(m))) return;
+    markTimer = setTimeout(async () => {
+      markTimer = null;
+      try {
+        const r = await fetch('/api/messages/read', { method: 'POST', headers: csrf({ 'Content-Type': 'application/json' }), body: JSON.stringify({ thread: curThread }) });
+        if (r.status === 401) dropDevice();
+      } catch (e) { /* the next delta retries */ }
+    }, 400);
+  }
+  async function markRead(body, btn) {
+    if (btn) btn.disabled = true;
+    try {
+      const r = await fetch('/api/messages/read', { method: 'POST', headers: csrf({ 'Content-Type': 'application/json' }), body: JSON.stringify(body) });
+      if (r.status === 401) return dropDevice();
+    } catch (e) { /* the button stays usable */ }
+    if (btn) btn.disabled = false;
+  }
+  $('mark-all-read').addEventListener('click', (e) => markRead({ all: true }, e.currentTarget));
+  $('thread-read').addEventListener('click', (e) => { if (curThread !== DROP) markRead({ thread: curThread }, e.currentTarget); });
+  async function ackMessage(it, btn) {
+    btn.disabled = true;
+    try {
+      const r = await fetch('/api/messages/read', { method: 'POST', headers: csrf({ 'Content-Type': 'application/json' }), body: JSON.stringify({ thread: it.thread, id: it.id }) });
+      if (r.status === 401) { dropDevice(); throw new Error('unpaired'); }
+      if (!r.ok) throw new Error('HTTP ' + r.status);
+    } catch (e) { btn.disabled = false; btn.textContent = 'Retry'; }
+  }
+  function dropDevice() { location.reload(); }  // no valid cookie: the server answers with the pairing page
+  function openChat(t) {
+    if (t) { curThread = t; touched[t] = Date.now(); }
+    chatOpenFlag = true; syncDropMode(); $('chat').hidden = false; $('msgs').dataset.thread = ''; syncPairUi(); drawChat();
+    $('compose-text').focus();
+  }
+  function closeChat() { wipeRevealed(); chatOpenFlag = false; $('newpill').hidden = true; $('chat').hidden = true; $('chat-open').focus(); }
+  $('chat-open').addEventListener('click', () => (chatOpenFlag ? closeChat() : openChat()));
+  $('chat-close').addEventListener('click', closeChat);
+  const toBottom = () => { const b = $('msgs'); b.scrollTop = b.scrollHeight; $('newpill').hidden = true; };
+  $('newpill').addEventListener('click', () => { toBottom(); $('compose-text').focus(); });
+  $('msgs').addEventListener('scroll', () => { const b = $('msgs'); if (b.scrollHeight - b.scrollTop - b.clientHeight < 40) $('newpill').hidden = true; });
+  $('chat').addEventListener('keydown', (e) => { if (e.key === 'Escape') { if (moreOpen) { moreOpen = false; drawChatThreads(); } else closeChat(); } });
+  document.addEventListener('click', (e) => { if (moreOpen && !e.target.closest('#threads-more, #threads-menu')) { moreOpen = false; drawChatThreads(); } });
+  $('compose').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const ta = $('compose-text'), text = ta.value.trim();
+    if (!text) return;
+    $('send').disabled = true;
+    try {
+      const r = await fetch('/api/messages', { method: 'POST', headers: csrf({ 'Content-Type': 'application/json' }), body: JSON.stringify({ thread: curThread, text }) });
+      if (r.status === 401) { dropDevice(); throw new Error('This browser is no longer paired.'); }
+      if (!r.ok) throw new Error('HTTP ' + r.status);
+      ta.value = ''; forceBottom = true;
+      const j = await r.json();
+      if (state && j && j.row) { state.messages[j.id] = j.row; drawChat(); }  // the WebSocket echo is idempotent
+    } catch (err) { $('send').textContent = 'Retry'; setTimeout(() => { $('send').textContent = 'Send'; }, 3000); }
+    $('send').disabled = false; ta.focus();
+  });
+  $('compose-text').addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); $('compose').requestSubmit(); }
+  });
+  document.addEventListener('visibilitychange', scheduleMarkRead);
+
+  // ---- Mark: the server stamps the press itself (ms); the note box only decorates the stored row afterwards
+  let lastMarkId = '', markHide = null;
+  const markMachineGuess = () => {
+    const a = chatOpenFlag && state && state.agents[curThread];
+    const m = a && a.machine ? String(a.machine).toLowerCase() : '';
+    if (['rtx', 'dell', 'host'].includes(m)) return m;
+    try { return localStorage.getItem('mc-mark-machine') || ''; } catch (e) { return ''; }
+  };
+  const closeMarkBox = () => { $('markbox').hidden = true; clearTimeout(markHide); };
+  async function pressMark() {
+    const clientAt = Date.now(), machine = markMachineGuess();
+    const thread = chatOpenFlag && curThread !== DROP && curThread !== 'all' ? curThread : undefined;
+    const btn = $('mark-btn'); btn.classList.add('pressed');
+    try {
+      const r = await fetch('/api/marks', { method: 'POST', headers: csrf({ 'Content-Type': 'application/json' }), body: JSON.stringify({ client_at: clientAt, machine: machine || undefined, thread }) });
+      if (r.status === 401) return dropDevice();
+      if (!r.ok) throw new Error('HTTP ' + r.status);
+      const j = await r.json();
+      lastMarkId = j.id;
+      if (state && j.row) { state.marks[j.id] = j.row; lastChanged = ['marks', j.id]; draw('marks'); }
+      $('mark-when').textContent = 'Marked ' + hmsms(j.row.at) + ' (server time)';
+      $('mark-machine').value = machine; $('mark-note').value = '';
+      $('markbox').hidden = false; $('mark-note').focus();
+      clearTimeout(markHide); markHide = setTimeout(closeMarkBox, 20000);
+    } catch (e) { btn.textContent = 'Retry'; setTimeout(() => { btn.replaceChildren('Mark', Object.assign(el('span', 'kbd', 'M'), { ariaHidden: 'true' })); }, 2500); }
+    btn.classList.remove('pressed');
+  }
+  $('mark-btn').addEventListener('click', pressMark);
+  $('markbox').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const machine = $('mark-machine').value, note = $('mark-note').value.trim();
+    try { localStorage.setItem('mc-mark-machine', machine); } catch (err) { /* storage unavailable */ }
+    closeMarkBox();
+    if (!lastMarkId) return;
+    try {
+      const r = await fetch('/api/marks/update', { method: 'POST', headers: csrf({ 'Content-Type': 'application/json' }), body: JSON.stringify({ id: lastMarkId, note, machine }) });
+      if (r.ok) { const j = await r.json(); if (state && j.row) { state.marks[j.id] = j.row; draw('marks'); } }
+    } catch (err) { /* the mark itself is already stored */ }
+  });
+  $('mark-skip').addEventListener('click', closeMarkBox);
+  $('markbox').addEventListener('keydown', (e) => { if (e.key === 'Escape') closeMarkBox(); });
+  document.addEventListener('keydown', (e) => {
+    if ((e.key !== 'm' && e.key !== 'M') || e.ctrlKey || e.metaKey || e.altKey || e.repeat || e.isComposing) return;
+    const t = e.target, tag = t && t.tagName;
+    if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || (t && t.isContentEditable)) return;
+    e.preventDefault(); pressMark();
+  });
+  (async () => {
+    // A browser paired before cookies still holds its token in localStorage: trade it for the cookie once, then forget it.
+    let old = ''; try { old = localStorage.getItem('mc-device') || ''; } catch (e) { /* storage unavailable */ }
+    if (old) {
+      try {
+        const r = await fetch('/api/pair/cookie', { method: 'POST', headers: { 'X-MC-Device': old, 'X-MC-CSRF': '1' } });
+        if (r.ok || r.status === 401) { try { localStorage.removeItem('mc-device'); } catch (e) { /* ignore */ } }
+      } catch (e) { /* offline: try again next load */ }
+    }
+    try {
+      const r = await fetch('/api/device');
+      if (r.status === 401) return dropDevice();
+      if (r.ok) deviceName = (await r.json()).name || '';
+    } catch (e) { /* offline: keep going */ }
+    syncPairUi();
+  })();
+
+  // ---- WebSocket with backoff
+  const live = $('live');
+  let delay = 1000, ws = null, timer = null;
+  function setLive(on, text) { live.className = 'live ' + (on ? 'on' : 'off'); live.textContent = text; }
+  function connect() {
+    const url = (location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/ws';
+    try { ws = new WebSocket(url); } catch (e) { return retry(); }
+    ws.onopen = () => {
+      delay = 1000; setLive(true, 'live'); loadDrops(); if (hasCrypto) loadDropDevices();
+      fetch('/api/activity?limit=200', { cache: 'no-store' }).then((r) => r.ok ? r.json() : {}).then((j) => {
+        Object.keys(actCache).forEach((k) => delete actCache[k]); Object.assign(actCache, j); if (state) drawMachines();
+      }).catch(() => { /* offline */ });
+    };
+    ws.onmessage = (ev) => {
+      let m; try { m = JSON.parse(ev.data); } catch (e) { return; }
+      if (m.type === 'state') {
+        state = {}; COLLS.forEach((c) => { state[c] = (m.state && m.state[c]) || {}; });
+        state.host_disk = m.state?.host_disk;
+        state.bridge_status = m.state?.bridge_status || {};
+        if (baseMsgId === null) baseMsgId = Object.keys(state.messages).reduce((a, k) => (k > a ? k : a), '');  // first snapshot only: a reconnect keeps it
+        draw();
+      } else if (state && m.type === 'host_disk') {
+        state.host_disk = m.disk;
+        const disk = $('host-disk-usage');
+        if (disk) showHostDisk(disk);
+      } else if (state && m.type === 'bridge_status' && m.machine) {
+        if (m.status) state.bridge_status[m.machine] = m.status;
+        else delete state.bridge_status[m.machine];
+        drawMachines();
+      } else if (m.type === 'drop' || m.type === 'drop-delete') { onDropMsg(m);
+      } else if (m.type === 'activity' && m.machine && m.row) {
+        actCache[m.machine] = [m.row, ...(actCache[m.machine] || [])].slice(0, 200); drawMachines();
+      } else if (state && COLLS.includes(m.collection) && typeof m.id === 'string') {
+        if (m.type === 'put' && m.row && typeof m.row === 'object') { state[m.collection][m.id] = m.row; lastChanged = [m.collection, m.id]; }
+        else if (m.type === 'delete') delete state[m.collection][m.id];
+        else return;
+        draw(m.collection);
+      }
+    };
+    ws.onclose = async () => {
+      try { const r = await fetch('/api/device', { cache: 'no-store' }); if (r.status === 401) return dropDevice(); } catch (e) { /* offline */ }
+      retry();
+    };
+    ws.onerror = () => { try { ws.close(); } catch (e) { /* ignore */ } };
+  }
+  function retry() {
+    if (ws) { ws.onclose = null; ws.onerror = null; ws = null; }
+    setLive(false, 'reconnecting');
+    timer = setTimeout(() => { timer = null; connect(); }, delay + Math.random() * 500);
+    delay = Math.min(delay * 2, 30000);
+  }
+  // A phone waking from sleep: reconnect at once rather than waiting out the backoff.
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible' && timer) { clearTimeout(timer); timer = null; delay = 1000; connect(); }
+  });
+  connect();
+})();
+</script>
+</body>
+</html>

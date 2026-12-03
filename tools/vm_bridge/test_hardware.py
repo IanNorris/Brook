@@ -1,5 +1,6 @@
 import json
 import errno
+import os
 from contextlib import contextmanager
 from pathlib import Path
 import socket
@@ -88,9 +89,57 @@ class Endpoint:
         self.stop=True;self.listener.close();self.thread.join(3)
 
 class HardwareTests(unittest.TestCase):
-    def setUp(self):self.tmp=tempfile.TemporaryDirectory();self.endpoint=Endpoint();self.hardware=Hardware(self.tmp.name)
+    def setUp(self):
+        self.bridge_activity = self.enterContext(patch('hardware.post_bridge_activity'))
+        self.tmp=tempfile.TemporaryDirectory();self.endpoint=Endpoint();self.hardware=Hardware(self.tmp.name)
     def tearDown(self):self.endpoint.close();self.tmp.cleanup()
     def attach(self):return self.hardware.attach('127.0.0.1',self.endpoint.port,auth_mode='legacy')['session']
+    def test_named_session_reports_operation_lifecycle_without_guest_data(self):
+        with patch('mc_activity.post_activity') as post:
+            attached = self.hardware.attach('127.0.0.1', self.endpoint.port, auth_mode='legacy',
+                                            name='BG3 profile', machine='rtx', agent='codex')
+            session = attached['session']
+            self.assertEqual(self.hardware.sessions()['sessions'][0]['session_name'], 'BG3 profile')
+            with patch.object(self.hardware, 'guest', return_value={"errno": 5}):
+                self.assertEqual(self.hardware.command(session, 'prof start 1000 /private/path'), {'errno': 5})
+            self.hardware.detach(session)
+        calls = [call.args[0] for call in post.call_args_list]
+        self.assertEqual([r['phase'] for r in calls], ['begin', 'end'] * 3)
+        self.assertEqual([r['op'] for r in calls[1::2]], ['hw_attach', 'hw_command', 'hw_detach'])
+        self.assertTrue(all(r['session_name'] == 'BG3 profile' and r['machine'] == 'rtx' for r in calls))
+        self.assertTrue(all(r['session'] == session for r in calls[1:]))
+        self.assertEqual(calls[3]['summary'], 'Start kernel profile')
+        self.assertFalse(calls[3]['ok'])
+        self.assertGreaterEqual(calls[3]['ms'], 0)
+        self.assertNotIn('/private/path', json.dumps(calls))
+
+    def test_confirmed_commands_and_jobs_stamp_identified_machine_without_agent_status(self):
+        hardware = Hardware(self.tmp.name, presence=False)
+        session = hardware.attach('127.0.0.1', self.endpoint.port, auth_mode='legacy',
+                                  machine='dell')['session']
+        data = hardware.load_session(session)
+        self.assertNotIn('agent', data)
+        with patch.dict(os.environ, {'MC_MACHINE': 'rtx'}):
+            with patch.object(hardware, '_exchange', side_effect=HardwareBootChanged('old boot')):
+                with self.assertRaises(HardwareBootChanged):
+                    hardware.guest(data, 'audio stats')
+            self.bridge_activity.assert_not_called()
+            hardware.guest(data, 'bridge presence beat 10')
+            self.bridge_activity.assert_not_called()
+            with patch.object(hardware, '_exchange', return_value=[{}]), \
+                 patch('hardware.time.monotonic', side_effect=[10, 11, 16]):
+                hardware.guest(data, 'audio stats')
+                hardware.guest(data, 'audio stats')
+                hardware.guest(data, 'bridge job commit ' + 'a' * 32)
+        self.assertEqual([call.args for call in self.bridge_activity.call_args_list], [('dell',), ('dell',)])
+
+    def test_old_attachment_can_use_explicit_machine_environment(self):
+        session = self.attach()
+        data = self.hardware.load_session(session)
+        with patch.dict(os.environ, {'MC_MACHINE': 'dell'}):
+            Hardware(self.tmp.name, presence=False).guest(data, 'audio stats')
+        self.bridge_activity.assert_called_once_with('dell')
+
     def test_missing_session_auth_mode_requires_reattach_before_network(self):
         session = self.attach()
         path = Path(self.tmp.name) / session / 'session.json'

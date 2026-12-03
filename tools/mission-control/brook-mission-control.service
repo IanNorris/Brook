@@ -1,0 +1,17 @@
+# User unit for Brook Mission Control. install.sh fills in @MC_DIR@ (this
+# directory) and copies the result to ~/.config/systemd/user/.
+[Unit]
+Description=Brook Mission Control status board
+After=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/run/current-system/sw/bin/python3 @MC_DIR@/server.py
+# Optional overrides (MC_PORT, MC_BIND, MC_DATA_DIR) go in this file:
+EnvironmentFile=-%h/.config/brook-mission-control.env
+Restart=on-failure
+RestartSec=3
+UMask=0077
+
+[Install]
+WantedBy=default.target

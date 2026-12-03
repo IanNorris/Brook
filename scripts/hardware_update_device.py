@@ -46,10 +46,12 @@ def main():
     target = bridge.load_session(a.session)
     run=UpdateRun(bridge,a.output)
     try:
-        with inhibit_recovery(target['host'], target['port']):
+        with bridge.activity(a.session, 'hw_deploy', 'Deploy boot pair') as operation, inhibit_recovery(target['host'], target['port']):
             result=run.execute(a.session,a.key_file,a.kernel,a.initrd,
                 a.activate,a.restart,a.expected_payload_id,a.port,a.boot_timeout_s,a.helper,a.pace_bytes_per_second,
                 first_slot_aware_install=a.first_slot_aware_install,next_v3=next_v3,three_slots=a.three_slots,catalog_metadata=a.catalog_metadata)
+            if operation is not None:
+                operation.observe(result)
     except Exception as error:
         receipt=run.receipt
         summary={'state':receipt.get('state','not_started'),'last_stage':receipt.get('last_stage'),'error':str(error),

@@ -114,7 +114,7 @@ def main():
                 time.sleep(.2)
             else:raise TimeoutError(serial[-4000:])
             q=Qmp(base/'qmp.sock');rpc=Rpc(base);rpc.request('initialize',{'protocolVersion':'2025-06-18'})
-            attached=rpc.tool('hw_attach',{'host':'127.0.0.1','port':port});s=attached['session'];h=Hardware(base/'registry')
+            attached=rpc.tool('hw_attach',{'name':'QEMU validation','host':'127.0.0.1','port':port});s=attached['session'];h=Hardware(base/'registry')
             doctor=h.doctor(s);save(base/'doctor.json',doctor)
             assert 'writable desktop: ready' in serial and 'immutable RAM application snapshot ready' not in serial,doctor
             assert doctor['guest']['writable_desktop']['ready'] and not doctor['guest']['app_snapshot']['configured'],doctor

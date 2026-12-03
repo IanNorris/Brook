@@ -2,7 +2,7 @@
 import hashlib
 import os
 import re
-import socket
+from relay_client import receiver_connection
 import stat
 import struct
 from pathlib import Path
@@ -30,7 +30,7 @@ def prepare_source(image, record, expected_sha256):
         if identity(before)!=identity(after):raise OSError('Source changed during validation')
         return {'path':str(image),'identity':identity(before),'sha256':expected_sha256,'record':record}
 
-def provision(host, port, key, boot, transaction, image, record, expected_sha256, prepared=None):
+def provision(host, port, key, boot, transaction, image, record, expected_sha256, prepared=None, *, broker=None):
     for value in (boot, transaction): identifier(value)
     prepared=prepared or prepare_source(image,record,expected_sha256)
     image=Path(image).resolve(strict=True)
@@ -40,7 +40,7 @@ def provision(host, port, key, boot, transaction, image, record, expected_sha256
         before=os.fstat(source.fileno())
         if (before.st_dev,before.st_ino,before.st_size,before.st_mtime_ns,before.st_ctime_ns)!=prepared['identity']:raise OSError('Prepared source changed')
         source.seek(0)
-        with socket.create_connection((host, port), timeout=30) as connection:
+        with receiver_connection(host, port, key, boot, 'store', **(broker or {})) as connection:
             connection.settimeout(1800)  # the receiver hashes the full USB image before staging
             connection,key_field=binary_stream(connection,key,4,1,boot,transaction)
             connection.sendall(b'BRSTORE1'+key_field+boot.encode()+transaction.encode())

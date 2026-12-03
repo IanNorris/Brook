@@ -1,0 +1,1259 @@
+#!/usr/bin/env python3
+"""mc: report into Brook Mission Control in one line.
+
+  mc agent <id> --name "Desktop agent" --machine rtx --status running \\
+                --task "Glass perf" --progress 40 --detail "A/B run 2 of 3"
+  mc step <agent-id> "launching BG3" [--machine rtx] [--task "§7 games"] [--goal "..."]   latest concrete action (fire and forget)
+  mc activity <agent> --machine rtx --op hw_launch --summary "launched BG3" [--ok|--fail] [--ms 420]   one bridge action
+  mc machine rtx --state busy --build "<build id>" --activity "Running Glass A/B"
+  mc features <machine> --session <id> --brook-root <checkout>   publish a bridge snapshot and archived trials
+  mc task <id> --title "..." --owner Codex --lane Compat --status ready --priority high --note "..."
+  mc event --who "Desktop agent" "Glass A/B finished: 61 fps"
+  mc shot <file> --task <task-id> [--agent <id>] --caption "..."   (or: ... | mc shot --from-stdin ...)
+  mc summon "Please switch the KVM to the desktop" [--wait [--timeout s]]
+  mc acks                          mc wait-ack <collection> <id> [--timeout s]
+  mc say <thread> "text" [--to ian] [--as <agent-id>]   thread: coordinator | <agent-id> | codex | all
+  mc reply <thread> "text" [--as <agent-id>]   reply to Ian in that thread (= say <thread> --to ian)
+  mc inbox <thread> [--since <id> | --unread] [--json]     mc read <thread>
+  mc wait-msg <thread> [--timeout s] [--from ian]   block until a new message arrives (exit 1 on timeout)
+  mc marks [--machine M] [--since <iso|id>] [--json]   Ian's Mark presses (server timestamps, ms)
+  mc wait-mark [--machine M] [--timeout s] [--json]    block until Ian presses Mark (exit 1 on timeout / after 60 s of connection failure)
+  mc job start <id> --kind copy|deploy|build|test|download|other --title "..." [--total N --unit bytes|files|steps|tests]
+                    [--agent X --machine Y --task T]       live progress of a long operation (shown on the board)
+  mc job update <id> [--done N] [--pct P] [--stage "..."] [--log "line"] [--total N] [--unit U]
+  mc job done <id> [--detail "..."]      mc job fail <id> --error "..."      mc job cancel <id>
+  mc job run <id> --kind build --title "..." -- <command...>   run it, stream its output, report progress, keep its exit code
+  mc job copy <id> --title "..." [--rsync] <src> <dst>         byte-counting copy, total = source size
+  ssh host cat big | mc job pipe <id> --total BYTES [--title ...] | consumer     count bytes passing through
+  mc pair                          print a single-use code (valid 10 min) to pair a browser
+  mc devices                       mc unpair <name>
+  mc get [collection [id]]         mc delete <collection> <id>
+  mc import <file.json | seed-dir> (rows kept verbatim, timestamps included)
+
+Row commands merge (PATCH) by default; --replace sends the whole row (PUT).
+`--unset field` removes a field; `--set key=value` sets any other field
+(value parsed as JSON when it can be, e.g. --set progress=null).
+
+Env: MC_URL (default http://127.0.0.1:9150), MC_TOKEN_FILE (default
+/data/Programming/Brook/notes/mission-control/token), or MC_TOKEN.
+"""
+
+import argparse
+import base64
+from datetime import datetime, timezone
+import json
+import os
+import re
+import signal
+import socket
+import struct
+import subprocess
+import sys
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
+
+NOTES_DIR = "/data/Programming/Brook/notes/mission-control"
+TOKEN_FILE = os.environ.get("MC_TOKEN_FILE", NOTES_DIR + "/token")
+CA_FILE = os.environ.get("MC_CAFILE", NOTES_DIR + "/tls/ca.crt")  # pinned CA for https
+# https when the local CA exists (the service serves TLS once tls-setup has run); MC_URL always wins
+URL = os.environ.get("MC_URL", "https://127.0.0.1:9150" if os.path.exists(CA_FILE) else "http://127.0.0.1:9150").rstrip("/")
+_ctx = None
+
+
+def ssl_context():
+    """TLS context that trusts ONLY the Mission Control CA (pinned), not the system store."""
+    global _ctx
+    if _ctx is None:
+        import ssl
+        try:
+            _ctx = ssl.create_default_context(cafile=CA_FILE)
+        except (OSError, ssl.SSLError) as e:
+            sys.exit(f"mc: cannot load the CA file {CA_FILE} ({e}); set MC_CAFILE")
+    return _ctx
+FAIL_LIMIT = float(os.environ.get("MC_FAIL_LIMIT", "60"))  # seconds of consecutive failures before a wait gives up
+COLLECTIONS = ("agents", "machines", "tasks", "events", "shots", "acks", "summons", "messages", "jobs", "marks", "decisions")
+
+FIELDS = {
+    "agent": ("agents", ["name", "machine", "goal", "task", "step", "status", "progress", "detail"]),
+    "machine": ("machines", ["name", "state", "build", "activity"]),
+    "task": ("tasks", ["title", "owner", "lane", "status", "priority", "note"]),
+}
+
+
+def token():
+    t = os.environ.get("MC_TOKEN")
+    if t:
+        return t.strip()
+    try:
+        return Path(TOKEN_FILE).read_text().strip()
+    except OSError as e:
+        sys.exit(f"mc: cannot read token ({e}); set MC_TOKEN_FILE or MC_TOKEN")
+
+
+def call(method, path, body=None, auth=True, raw=None):
+    data = raw if raw is not None else None if body is None else json.dumps(body).encode()
+    req = urllib.request.Request(URL + path, data=data, method=method)
+    if raw is not None:
+        req.add_header("Content-Type", "application/octet-stream")
+    elif data is not None:
+        req.add_header("Content-Type", "application/json")
+    if auth:
+        req.add_header("Authorization", "Bearer " + token())
+    try:
+        with urllib.request.urlopen(req, timeout=60 if raw is not None else 10, context=ssl_context() if URL.startswith("https") else None) as r:
+            return json.loads(r.read() or b"null")
+    except urllib.error.HTTPError as e:
+        try:
+            msg = json.loads(e.read()).get("error", "")
+        except Exception:
+            msg = ""
+        sys.exit(f"mc: {method} {path}: HTTP {e.code} {msg}")
+    except (urllib.error.URLError, OSError) as e:
+        sys.exit(f"mc: cannot reach {URL} ({getattr(e, 'reason', e)}); is the service running?")
+
+
+def find_ack(collection, rid):
+    try:
+        req = urllib.request.Request(f"{URL}/api/acks/{collection}:{rid}", headers={"Authorization": "Bearer " + token()})
+        with urllib.request.urlopen(req, timeout=10, context=ssl_context() if URL.startswith("https") else None) as r:
+            return json.loads(r.read())
+    except urllib.error.HTTPError as e:
+        if e.code == 404:
+            return None
+        sys.exit(f"mc: GET acks/{collection}:{rid}: HTTP {e.code}")
+    except (urllib.error.URLError, OSError):
+        return False  # server unreachable right now: keep polling
+
+
+def wait_ack(collection, rid, timeout, interval, baseline="unset"):
+    """Block until Ian acknowledges collection/id after this call started. Exit 1 on timeout."""
+    if baseline == "unset":
+        first = find_ack(collection, rid)
+        baseline = first["at"] if first else None
+    end = time.monotonic() + timeout if timeout else None
+    print(f"mc: waiting for an acknowledgement of {collection}/{rid} on {URL}", file=sys.stderr, flush=True)
+    bad_since = None
+    while True:
+        ack = find_ack(collection, rid)
+        if ack is False:  # unreachable, TLS or similar: retry briefly-down servers silently, give up after FAIL_LIMIT
+            bad_since = bad_since or time.monotonic()
+            if time.monotonic() - bad_since >= FAIL_LIMIT:
+                sys.exit(f"mc: wait-ack: {URL} unreachable or refusing for {FAIL_LIMIT:g}s; restart this wait (check MC_URL and the CA)")
+        else:
+            bad_since = None
+        if ack and ack.get("at") != baseline:
+            print(json.dumps(ack, sort_keys=True))
+            return
+        if end is not None and time.monotonic() >= end:
+            sys.exit(f"mc: no acknowledgement of {collection}/{rid} within {timeout:g}s")
+        time.sleep(interval)
+
+
+
+# ---- chat
+
+def who_am_i(a=None):
+    return (getattr(a, "as_", None) or os.environ.get("MC_WHO") or "").strip()
+
+
+def fmt_msg(m):
+    to, thread = m.get("to") or m.get("thread", "?"), m.get("thread", "?")
+    return f"[{m.get('id')}] {m.get('at', '')} {m.get('from', '?')} -> {to}{'' if to == thread else ' (thread ' + thread + ')'}: {m.get('text', '')}"
+
+
+def print_msgs(msgs, as_json=False):
+    for m in msgs:
+        print(json.dumps(m, sort_keys=True) if as_json else fmt_msg(m), flush=True)
+
+
+def fetch_messages(thread, since="", unread_by="", frm="", auth=True, quiet=False):
+    q = {"thread": thread}
+    for k, v in (("since", since), ("unread_by", unread_by), ("from", frm)):
+        if v:
+            q[k] = v
+    return call("GET", "/api/messages?" + urllib.parse.urlencode(q), auth=auth)["messages"]
+
+
+class WsListener:
+    """Tiny blocking WebSocket client: yields the JSON text frames the server pushes."""
+
+    def __init__(self):
+        u = urllib.parse.urlparse(URL)
+        host, port = u.hostname, u.port or (443 if u.scheme == "https" else 80)
+        if u.scheme == "https":
+            self.sock = ssl_context().wrap_socket(socket.create_connection((host, port), timeout=10), server_hostname=host)
+        else:
+            self.sock = socket.create_connection((host, port), timeout=10)
+        key = base64.b64encode(os.urandom(16)).decode()
+        try:
+            auth = "Bearer " + token()  # re-read from the token file on every (re)connect
+        except SystemExit as e:
+            raise ConnectionError(str(e))
+        self.sock.sendall((f"GET /ws HTTP/1.1\r\nHost: {u.netloc}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                           f"Authorization: {auth}\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n").encode())
+        head = b""
+        while b"\r\n\r\n" not in head:
+            c = self.sock.recv(1)
+            if not c:
+                raise ConnectionError("closed during handshake")
+            head += c
+        if not head.startswith(b"HTTP/1.1 101"):
+            self.sock.close()
+            raise ConnectionError("websocket upgrade refused: " + head.split(b"\r\n")[0].decode("latin-1"))
+
+    def _read(self, n):
+        out = b""
+        while len(out) < n:
+            c = self.sock.recv(n - len(out))
+            if not c:
+                raise ConnectionError("closed")
+            out += c
+        return out
+
+    def frame(self, timeout):
+        """Next text frame (parsed JSON), None after `timeout` seconds of silence; raises on drop."""
+        self.sock.settimeout(max(0.05, timeout))
+        while True:
+            try:
+                b1, b2 = self._read(2)
+            except socket.timeout:
+                return None
+            self.sock.settimeout(30)
+            n = b2 & 0x7F
+            if n == 126:
+                (n,) = struct.unpack("!H", self._read(2))
+            elif n == 127:
+                (n,) = struct.unpack("!Q", self._read(8))
+            data = self._read(n)
+            op = b1 & 0x0F
+            if op == 0x8:
+                raise ConnectionError("closed by server")
+            if op == 0x9:  # ping: masked pong
+                mask = os.urandom(4)
+                self.sock.sendall(bytes([0x8A, 0x80 | len(data)]) + mask + bytes(b ^ mask[i & 3] for i, b in enumerate(data)))
+            elif op == 0x1:
+                try:
+                    return json.loads(data)
+                except ValueError:
+                    pass
+            self.sock.settimeout(max(0.05, timeout))
+
+    def close(self):
+        try:
+            self.sock.close()
+        except OSError:
+            pass
+
+
+def wait_msg(thread, timeout, frm, since, as_json, me, poll=5.0):
+    """Block until a message newer than `since` arrives in `thread`. Survives restarts and long idle waits:
+    the WebSocket only wakes us; every wake-up (and a slow 60 s timer) re-reads over HTTP, so nothing is missed
+    across reconnects. While the socket is down we poll every `poll` s (no busy loop)."""
+    fail = {"since": None, "why": ""}
+
+    def failing(why):
+        fail["since"] = fail["since"] or time.monotonic()
+        fail["why"] = str(why)
+        if time.monotonic() - fail["since"] >= FAIL_LIMIT:
+            sys.exit(f"mc: wait-msg {thread}: {URL} failing for {FAIL_LIMIT:g}s ({fail['why']}); restart this wait (check MC_URL, the token and the CA)")
+
+    def fresh(base):
+        try:
+            ms = fetch_messages(thread, since=base, frm=frm)
+        except SystemExit as e:
+            failing(e)  # server down right now (or a stale token; the next poll re-reads the token file)
+            return None
+        fail["since"] = None
+        return [m for m in ms if m.get("from") != me or frm]
+
+    print(f"mc: listening on {URL} for {thread}" + (f" from {frm}" if frm else "") + (f" as {me}" if me else ""), file=sys.stderr, flush=True)
+
+    if since is None:
+        since = ""
+        while True:
+            try:
+                every = fetch_messages(thread)
+                since = every[-1]["id"] if every else ""
+                break
+            except SystemExit as e:
+                failing(e)
+                time.sleep(poll)
+    end = time.monotonic() + timeout if timeout else None
+    ws = None
+    backoff = 1.0
+    try:
+        while True:
+            left = None if end is None else end - time.monotonic()
+            if left is not None and left <= 0:
+                sys.exit(f"mc: no new message in {thread} within {timeout:g}s")
+            if ws is None:
+                try:
+                    ws = WsListener()
+                    backoff = 1.0
+                except (OSError, ConnectionError):
+                    ws = None
+            got = fresh(since)
+            if got:
+                print_msgs(got[:1], as_json)
+                return
+            step = 60.0 if left is None else min(60.0, left)
+            if ws is not None:
+                wake = time.monotonic() + step
+                try:
+                    while True:
+                        f = ws.frame(wake - time.monotonic())
+                        if f is None:
+                            break
+                        if f.get("collection") == "messages" and f.get("type") == "put":
+                            break
+                except (OSError, ConnectionError):
+                    ws.close()
+                    ws = None
+                    time.sleep(min(backoff, max(0.05, step)))
+                    backoff = min(backoff * 2, 30.0)
+            else:
+                time.sleep(min(poll, max(0.05, step)))
+    finally:
+        if ws is not None:
+            ws.close()
+
+
+def fmt_mark(m):
+    return (f"[{m.get('id')}] {m.get('at', '')} mark by {m.get('device', '?')}" + (f" on {m['machine']}" if m.get("machine") else "")
+            + (f" (thread {m['thread']})" if m.get("thread") else "") + (f": {m['note']}" if m.get("note") else "")
+            + (f" [client {m['client_at']}]" if m.get("client_at") else ""))
+
+
+def print_marks(ms, as_json=False):
+    for m in ms:
+        print(json.dumps(m, sort_keys=True) if as_json else fmt_mark(m), flush=True)
+
+
+def fetch_marks(machine="", since=""):
+    rows = call("GET", "/api/marks")
+    out = [dict(r, id=i) for i, r in rows.items()]
+    if machine:
+        out = [m for m in out if str(m.get("machine", "")).lower() == machine.lower()]
+    if since:
+        if re.match(r"^k\d+$", since):
+            out = [m for m in out if m["id"] > since]
+        else:
+            out = [m for m in out if str(m.get("at", "")) > since]
+    out.sort(key=lambda m: (m.get("at", ""), m["id"]))
+    return out
+
+
+def wait_mark(machine, timeout, as_json, poll=5.0):
+    """Block until a mark newer than now arrives. Same shape as wait_msg: the WebSocket only wakes us,
+    every wake-up (and a 60 s timer) re-reads over HTTP; a sustained failure exits non-zero."""
+    fail = {"since": None, "why": ""}
+
+    def failing(why):
+        fail["since"] = fail["since"] or time.monotonic()
+        fail["why"] = str(why)
+        if time.monotonic() - fail["since"] >= FAIL_LIMIT:
+            sys.exit(f"mc: wait-mark: {URL} failing for {FAIL_LIMIT:g}s ({fail['why']}); restart this wait (check MC_URL, the token and the CA)")
+
+    def fresh(base):
+        try:
+            ms = fetch_marks(machine, since=base)
+        except SystemExit as e:
+            failing(e)
+            return None
+        fail["since"] = None
+        return ms
+
+    print(f"mc: listening on {URL} for marks" + (f" on {machine}" if machine else ""), file=sys.stderr, flush=True)
+    base = None
+    while base is None:
+        try:
+            every = call("GET", "/api/marks")
+            base = max(every) if every else ""
+        except SystemExit as e:
+            failing(e)
+            time.sleep(poll)
+    end = time.monotonic() + timeout if timeout else None
+    ws = None
+    backoff = 1.0
+    try:
+        while True:
+            left = None if end is None else end - time.monotonic()
+            if left is not None and left <= 0:
+                sys.exit(f"mc: no new mark within {timeout:g}s")
+            if ws is None:
+                try:
+                    ws = WsListener()
+                    backoff = 1.0
+                except (OSError, ConnectionError):
+                    ws = None
+            got = fresh(base)
+            if got:
+                print_marks(got[:1], as_json)
+                return
+            step = 60.0 if left is None else min(60.0, left)
+            if ws is not None:
+                wake = time.monotonic() + step
+                try:
+                    while True:
+                        f = ws.frame(wake - time.monotonic())
+                        if f is None:
+                            break
+                        if f.get("collection") == "marks" and f.get("type") == "put":
+                            break
+                except (OSError, ConnectionError):
+                    ws.close()
+                    ws = None
+                    time.sleep(min(backoff, max(0.05, step)))
+                    backoff = min(backoff * 2, 30.0)
+            else:
+                time.sleep(min(poll, max(0.05, step)))
+    finally:
+        if ws is not None:
+            ws.close()
+
+
+# ---- jobs: live progress of long-running operations
+
+JOB_KINDS = ("copy", "deploy", "build", "test", "download", "other")
+JOB_UNITS = ("bytes", "files", "steps", "tests")
+ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
+CTEST_RE = re.compile(r"^\s*(\d+)/(\d+)\s+Test\b")
+STEP_RE = re.compile(r"^\s*\[\s*(\d+)/(\d+)\]")
+RSYNC_RE = re.compile(r"^\s*([\d,]+)\s+(\d{1,3})%\s+[\d.]+\s*[kMGT]?B/s")
+PCT_RE = re.compile(r"(?<![\w.])(\d{1,3}(?:\.\d+)?)\s*%")
+
+
+def num(v):
+    """Parse a CLI number: ints stay ints."""
+    try:
+        f = float(v)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"not a number: {v!r}")
+    return int(f) if f == int(f) else f
+
+
+def parse_progress(line):
+    """Progress fields found in one output line (ninja/cmake [n/N], ctest n/N Test, rsync progress2, NN%)."""
+    line = ANSI_RE.sub("", line)
+    m = CTEST_RE.match(line)
+    if m:
+        return {"done": int(m.group(1)), "total": int(m.group(2)), "unit": "tests"}
+    m = STEP_RE.match(line)
+    if m:
+        return {"done": int(m.group(1)), "total": int(m.group(2)), "unit": "steps"}
+    m = RSYNC_RE.match(line)
+    if m:
+        out = {"done": int(m.group(1).replace(",", "")), "unit": "bytes", "pct": int(m.group(2))}
+        if out["pct"] >= 2:
+            out["total"] = round(out["done"] * 100 / out["pct"])  # rsync does not print the total
+        return out
+    pcts = PCT_RE.findall(line)
+    if pcts:
+        p = float(pcts[-1])
+        if 0 <= p <= 100:
+            return {"pct": p}
+    return {}
+
+
+def try_call(method, path, body):
+    """call() that never exits the process: wrappers must not die because the board is down."""
+    try:
+        return call(method, path, body)
+    except SystemExit as e:
+        if os.environ.get("MC_JOB_VERBOSE"):
+            sys.stderr.write(f"{e}\n")
+        return None
+
+
+class Reporter:
+    """Posts job updates from a background thread, at most one per `gap` seconds, latest values winning,
+    so a slow or absent server never delays the wrapped command."""
+
+    def __init__(self, rid, gap=1.0):
+        self.rid, self.gap = rid, gap
+        self.pending, self.lock, self.wake = {}, threading.Lock(), threading.Event()
+        self.stop, self.last, self.down_until = False, 0.0, 0.0
+        self.thread = threading.Thread(target=self.loop, daemon=True)
+        self.thread.start()
+
+    def update(self, **patch):
+        with self.lock:
+            self.pending.update(patch)
+        self.wake.set()
+
+    def send(self):
+        with self.lock:
+            patch, self.pending = self.pending, {}
+        if not patch:
+            return
+        self.last = time.monotonic()
+        if self.last < self.down_until:
+            return
+        if try_call("PATCH", f"/api/jobs/{self.rid}", patch) is None:
+            self.down_until = self.last + 15  # server unreachable: stop trying for a bit
+
+    def loop(self):
+        while not self.stop:
+            self.wake.wait(1.0)
+            self.wake.clear()
+            if self.stop:
+                break
+            wait = self.last + self.gap - time.monotonic()
+            if wait > 0:
+                time.sleep(wait)
+            self.send()
+
+    def finish(self, state, **patch):
+        self.stop = True
+        self.wake.set()
+        self.thread.join(5)
+        self.pending.update(patch, state=state)
+        self.down_until = 0
+        self.send()
+
+
+def job_ident(a):
+    return {"agent": a.agent or os.environ.get("MC_WHO") or None,
+            "machine": a.machine or os.environ.get("MC_MACHINE") or None, "task": a.task}
+
+
+def job_start(a, **extra):
+    body = {"state": "running", "kind": a.kind, "title": a.title or a.id}
+    body.update({k: v for k, v in job_ident(a).items() if v})
+    if getattr(a, "total", None) is not None:
+        body["total"] = a.total
+    if getattr(a, "unit", None):
+        body["unit"] = a.unit
+    if getattr(a, "stage", None):
+        body["stage"] = a.stage
+    body.update(extra)
+    try_call("PUT", f"/api/jobs/{a.id}", body)
+
+
+def exit_code(rc):
+    return 128 - rc if rc < 0 else rc
+
+
+def job_run(a, cmd, start=True, keep_total=False):
+    if not cmd:
+        sys.exit("mc job run: give a command after --")
+    if start:
+        job_start(a)
+    rep = Reporter(a.id, 1.0)
+    tail, got_signal = [], []
+    try:
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=None)
+    except OSError as e:
+        sys.stderr.write(f"mc job run: {e}\n")
+        rep.finish("failed", error=f"cannot run {cmd[0]}: {e.strerror or e}")
+        sys.exit(127)
+
+    def fwd(sig, _frame):
+        got_signal.append(sig)
+        try:
+            proc.send_signal(sig)
+        except OSError:
+            pass
+    old = {s: signal.signal(s, fwd) for s in (signal.SIGINT, signal.SIGTERM)}
+
+    def pump(src, dst):
+        buf = b""
+        while True:
+            chunk = os.read(src.fileno(), 65536)
+            if not chunk:
+                break
+            dst.write(chunk)
+            dst.flush()
+            buf += chunk
+            parts = re.split(rb"[\r\n]", buf)
+            buf = parts.pop()
+            if len(buf) > 8192:
+                buf = buf[-8192:]
+            for raw in parts:
+                text = ANSI_RE.sub("", raw.decode("utf-8", "replace")).strip()
+                if not text:
+                    continue
+                patch = {"stage": text[:120]}
+                patch.update(parse_progress(text))
+                if keep_total:
+                    patch.pop("total", None)  # the copy already knows the real source size
+                if tail[-1:] != [text[:200]]:
+                    tail.append(text[:200])
+                    del tail[:-5]
+                patch["log_tail"] = list(tail)
+                rep.update(**patch)
+    ts = [threading.Thread(target=pump, args=(proc.stdout, sys.stdout.buffer), daemon=True),
+          threading.Thread(target=pump, args=(proc.stderr, sys.stderr.buffer), daemon=True)]
+    for t in ts:
+        t.start()
+    while True:
+        try:
+            rc = proc.wait()
+            break
+        except KeyboardInterrupt:
+            continue
+    for t in ts:
+        t.join(2)
+    for s, h in old.items():
+        signal.signal(s, h)
+    code = exit_code(rc)
+    if got_signal:
+        rep.finish("cancelled", detail="interrupted")
+    elif rc == 0:
+        rep.finish("done", detail=tail[-1] if tail else None)
+    else:
+        rep.finish("failed", error=(f"killed by signal {-rc}" if rc < 0 else f"exit code {rc}") + (f": {tail[-1]}" if tail else ""))
+    sys.exit(code)
+
+
+def dir_size(path):
+    n = 0
+    for root, _dirs, files in os.walk(path):
+        for f in files:
+            p = os.path.join(root, f)
+            if not os.path.islink(p):
+                try:
+                    n += os.path.getsize(p)
+                except OSError:
+                    pass
+    return n
+
+
+def copy_one(src, dst, progress):
+    with open(src, "rb") as fi, open(dst, "wb") as fo:
+        while True:
+            b = fi.read(1 << 20)
+            if not b:
+                break
+            fo.write(b)
+            progress(len(b))
+    try:
+        import shutil
+        shutil.copystat(src, dst)
+    except OSError:
+        pass
+
+
+def job_copy(a):
+    src, dst = Path(a.src), Path(a.dst)
+    if not src.exists():
+        sys.exit(f"mc job copy: {src} does not exist")
+    total = dir_size(src) if src.is_dir() else src.stat().st_size
+    a.kind, a.total, a.unit = "copy", total, "bytes"
+    job_start(a)
+    if a.rsync:
+        return job_run(a, ["rsync", "-a", "--info=progress2", str(src), str(dst)], start=False, keep_total=True)
+    rep = Reporter(a.id, 0.5)
+    done = [0]
+
+    def progress(n):
+        done[0] += n
+        rep.update(done=done[0])
+    try:
+        if src.is_dir():
+            top = dst / src.name if dst.is_dir() else dst
+            files = [(r, f) for r, _d, fs in os.walk(src) for f in fs]
+            for i, (r, f) in enumerate(files, 1):
+                sp = Path(r) / f
+                tp = top / sp.relative_to(src)
+                tp.parent.mkdir(parents=True, exist_ok=True)
+                rep.update(stage=f"{sp.relative_to(src)} ({i}/{len(files)} files)")
+                if sp.is_symlink():
+                    if tp.is_symlink() or tp.exists():
+                        tp.unlink()
+                    tp.symlink_to(os.readlink(sp))
+                else:
+                    copy_one(sp, tp, progress)
+            top.mkdir(parents=True, exist_ok=True)
+        else:
+            tp = dst / src.name if dst.is_dir() else dst
+            rep.update(stage=f"copying {src.name}")
+            copy_one(src, tp, progress)
+    except OSError as e:
+        rep.finish("failed", error=str(e), done=done[0])
+        sys.exit(f"mc job copy: {e}")
+    rep.finish("done", detail=f"{done[0]} bytes copied", done=done[0])
+
+
+def job_pipe(a):
+    a.kind = a.kind or "copy"
+    a.unit = "bytes"
+    job_start(a, done=0, stage="streaming")
+    rep = Reporter(a.id, 0.5)
+    done = 0
+    try:
+        rin, rout = sys.stdin.fileno(), sys.stdout.fileno()
+        while True:
+            chunk = os.read(rin, 1 << 20)
+            if not chunk:
+                break
+            view = memoryview(chunk)
+            while view:
+                view = view[os.write(rout, view):]
+            done += len(chunk)
+            rep.update(done=done)
+    except BrokenPipeError:
+        rep.finish("failed", error="downstream closed the pipe", done=done)
+        sys.exit(141)
+    except KeyboardInterrupt:
+        rep.finish("cancelled", detail="interrupted", done=done)
+        sys.exit(130)
+    rep.finish("done", detail=f"{done} bytes", done=done)
+
+
+def job_command(a, cmd):
+    if a.jcmd == "start":
+        job_start(a)
+        print(a.id)
+    elif a.jcmd == "update":
+        body = {k: getattr(a, k) for k in ("done", "pct", "stage", "total", "unit", "detail") if getattr(a, k, None) is not None}
+        if a.log:
+            body["log"] = a.log
+        if not body:
+            sys.exit("mc job update: nothing to update")
+        call("PATCH", f"/api/jobs/{a.id}", body)
+    elif a.jcmd in ("done", "fail", "cancel"):
+        body = {"state": {"done": "done", "fail": "failed", "cancel": "cancelled"}[a.jcmd]}
+        if a.jcmd == "fail":
+            body["error"] = a.error
+        elif a.detail:
+            body["detail"] = a.detail
+        call("PATCH", f"/api/jobs/{a.id}", body)
+    elif a.jcmd == "run":
+        job_run(a, cmd)
+    elif a.jcmd == "copy":
+        job_copy(a)
+    elif a.jcmd == "pipe":
+        job_pipe(a)
+
+
+def add_job_parser(sub):
+    jp = sub.add_parser("job", help="live progress for long operations (copies, deploys, builds, tests)")
+    js = jp.add_subparsers(dest="jcmd", required=True)
+
+    def common(sp, kind=True, ident=True):
+        sp.add_argument("id")
+        if kind:
+            sp.add_argument("--kind", choices=JOB_KINDS, default="other")
+        sp.add_argument("--title", default="")
+        if ident:
+            sp.add_argument("--agent", help="owner agent id (default: $MC_WHO)")
+            sp.add_argument("--machine", help="machine id (default: $MC_MACHINE)")
+            sp.add_argument("--task", help="task id this job belongs to")
+
+    s = js.add_parser("start", help="create (or restart) a job row")
+    common(s)
+    s.add_argument("--total", type=num)
+    s.add_argument("--unit", choices=JOB_UNITS)
+    s.add_argument("--stage")
+    u = js.add_parser("update", help="report progress")
+    u.add_argument("id")
+    u.add_argument("--done", type=num)
+    u.add_argument("--total", type=num)
+    u.add_argument("--pct", type=num)
+    u.add_argument("--unit", choices=JOB_UNITS)
+    u.add_argument("--stage")
+    u.add_argument("--detail")
+    u.add_argument("--log", help="append one line to the job's short log tail")
+    d = js.add_parser("done", help="mark finished")
+    d.add_argument("id")
+    d.add_argument("--detail")
+    f = js.add_parser("fail", help="mark failed")
+    f.add_argument("id")
+    f.add_argument("--error", required=True)
+    c = js.add_parser("cancel", help="mark cancelled")
+    c.add_argument("id")
+    c.add_argument("--detail")
+    r = js.add_parser("run", help="run a command (after --), stream its output, report parsed progress, keep its exit code")
+    common(r)
+    r.add_argument("--total", type=num)
+    r.add_argument("--unit", choices=JOB_UNITS)
+    cp = js.add_parser("copy", help="byte-counting copy of a file or directory")
+    common(cp, kind=False)
+    cp.add_argument("--rsync", action="store_true", help="use rsync -a --info=progress2 instead of the built-in copy")
+    cp.add_argument("src")
+    cp.add_argument("dst")
+    pp = js.add_parser("pipe", help="count bytes passing stdin to stdout")
+    common(pp)
+    pp.add_argument("--total", type=num, help="expected bytes (omit for an indeterminate bar)")
+    pp.set_defaults(kind=None)
+
+
+def decision_command(args):
+    if args.action == "ask":
+        body = {"agent": args.agent, "question": args.question, "context": args.context,
+                "options": args.option, "recommended": args.recommended - 1}
+        if args.blocked is not None:
+            body["blocked"] = args.blocked
+        result = call("POST", "/api/decisions", body)
+        print(result["id"])
+        return
+    if args.action == "list":
+        print(json.dumps(call("GET", "/api/decisions"), indent=2))
+        return
+    path = "/api/decisions/" + urllib.parse.quote(args.id, safe="")
+    if args.action == "get":
+        print(json.dumps(call("GET", path), indent=2))
+        return
+
+    if not 0 <= args.timeout < float("inf"):
+        sys.exit("mc: decision wait timeout must be a non-negative number")
+    end = time.monotonic() + args.timeout if args.timeout else None
+    failing_since = None
+    while True:
+        left = 8.0 if end is None else max(0, end - time.monotonic())
+        timeout = min(left, 8.0)
+        try:
+            result = call("GET", path + f"/wait?timeout={timeout:.3f}")
+        except SystemExit as error:
+            if not str(error).startswith("mc: cannot reach"):
+                raise
+            now = time.monotonic()
+            if failing_since is None:
+                failing_since = now
+            if now - failing_since >= FAIL_LIMIT or (end is not None and now >= end):
+                raise
+            time.sleep(1 if end is None else min(1, end - now))
+            continue
+        failing_since = None
+        row = result["row"]
+        if "answer" in row:
+            answer = row["answer"]
+            print(json.dumps({"id": result["id"], **answer, "choice": row["options"][answer["option"]]}))
+            return
+        if end is not None and time.monotonic() >= end:
+            sys.exit(f"mc: no answer for {args.id} within {args.timeout:g}s")
+
+
+def parse_value(v):
+    try:
+        return json.loads(v)
+    except ValueError:
+        return v
+
+
+def sync_features(args):
+    tool = args.brook_root.resolve() / "scripts/brook_features.py"
+    if not tool.is_file():
+        sys.exit("mc: --brook-root must contain scripts/brook_features.py")
+
+    def read(*action):
+        command = [args.python, str(tool), "--session", args.session, *action]
+        result = subprocess.run(command, text=True, stdout=subprocess.PIPE, check=True)
+        value = json.loads(result.stdout)
+        if not isinstance(value, dict):
+            raise ValueError("guest returned an invalid feature response")
+        return value
+
+    try:
+        current = read("list")
+        if current.get("feature_api") != 1:
+            raise ValueError("guest does not provide a feature snapshot")
+        history_args = ["history", "--limit", str(args.limit)]
+        if args.before is not None:
+            history_args += ["--before", str(args.before)]
+        history = read(*history_args)
+        fresh = read("list")
+        identity = ("esp_guid_bytes", "revision", "phase", "boot_selected", "known_good", "proposal", "runtime_commit")
+        if any(current.get(key) != fresh.get(key) for key in identity):
+            raise ValueError("feature generation changed during the read; run it again")
+        current_keys = ("revision", "phase", "boot_selected", "known_good", "proposal",
+                        "proposal_actor", "proposal_origin", "proposal_requested_at", "safe_mode")
+        snapshot = {key: fresh[key] for key in current_keys}
+        snapshot["runtime_commit"] = fresh.get("runtime_commit") is True
+        # The board's JavaScript number type cannot represent all uint64 IDs.
+        for key in ("revision", "boot_selected", "known_good", "proposal"):
+            snapshot[key] = str(snapshot[key])
+        snapshot["overrides"] = [
+            {key: row[key] for key in ("name", "boot_override", "admitted")}
+            for row in fresh["flags"] if row.get("phase") != "runtime" and row["boot_override"] is not None
+        ]
+        snapshot["runtime"] = [
+            {"name": row["name"], "boot_override": row["boot_override"],
+             "saved_override": row.get("saved_override", row["boot_override"]),
+             "live_value": row.get("live_value")}
+            for row in fresh["flags"] if row.get("phase") == "runtime" and
+            any(row.get(key) is not None for key in ("boot_override", "saved_override", "live_value"))
+        ]
+        if not isinstance(history.get("entries"), list) or "next_before" not in history:
+            raise ValueError("guest returned an invalid feature archive page")
+        for entry in history["entries"]:
+            if not isinstance(entry, dict):
+                raise ValueError("guest returned an invalid feature archive entry")
+            for key in ("index", "revision", "generation", "before_generation"):
+                if entry.get(key) is not None:
+                    entry[key] = str(entry[key])
+        cursor = history["next_before"]
+        report = {
+            "sampled_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            "current": snapshot,
+            "entries": history["entries"],
+            "next_before": str(cursor) if cursor is not None else None,
+        }
+    except (OSError, ValueError, KeyError, subprocess.CalledProcessError) as error:
+        sys.exit(f"mc: could not read feature history ({error})")
+    body = {"feature_history": report}
+    if len(json.dumps(body).encode()) > 256 * 1024:
+        sys.exit("mc: feature history page is too large; use a smaller --limit")
+    path = "/api/machines/" + urllib.parse.quote(args.machine, safe="")
+    call("PATCH", path, body)
+    print(json.dumps(report, sort_keys=True))
+
+
+def row_command(kind, a):
+    coll, fields = FIELDS[kind]
+    body = {}
+    for f in fields:
+        v = getattr(a, f, None)
+        if v is not None:
+            body[f] = v
+    for kv in a.set or []:
+        k, sep, v = kv.partition("=")
+        if not sep:
+            sys.exit(f"mc: --set wants key=value, got {kv!r}")
+        body[k] = parse_value(v)
+    for k in a.unset or []:
+        body[k] = None
+    if getattr(a, "archive", False) and kind in ("agent", "task"):
+        if body or a.replace:
+            sys.exit(f"mc: --archive stands alone (it hides {kind} {a.id}); run the update separately")
+        res = call("POST", "/api/close", {"collection": coll, "id": a.id, "action": "archive"})
+        if not a.quiet:
+            print(json.dumps(res["row"], sort_keys=True))
+        return
+    if not body and not a.replace:
+        sys.exit(f"mc: nothing to set for {kind} {a.id}")
+    res = call("PUT" if a.replace else "PATCH", f"/api/{coll}/{a.id}", body)
+    if not a.quiet:
+        print(json.dumps(res["row"], sort_keys=True))
+
+
+def load_import(src: Path):
+    if src.is_dir():
+        base = src / "data" / "mc" if (src / "data" / "mc").is_dir() else src
+        out = {}
+        for c in COLLECTIONS:
+            for f in sorted((base / c).glob("*.json")) if (base / c).is_dir() else []:
+                if not f.name.startswith("."):
+                    out.setdefault(c, {})[f.stem] = json.loads(f.read_text())
+        return out
+    data = json.loads(src.read_text())
+    return {c: data[c] for c in COLLECTIONS if c in data}
+
+
+
+def relay_command(args):
+    tools_path = str(Path(__file__).resolve().parents[1])
+    if tools_path not in sys.path:
+        sys.path.insert(0, tools_path)
+    from relay_client import RelayClient
+
+    try:
+        relay = RelayClient(args.machine, args.name, args.role)
+        action = args.action
+        fields = {}
+        if action in ("renew", "release"):
+            if not args.lease_id:
+                raise ValueError(f"{action} requires --lease-id")
+            fields["lease_id"] = args.lease_id
+        else:
+            fields["estimate_seconds"] = args.estimate_seconds
+        if action == "takeover":
+            if not args.reason:
+                raise ValueError("takeover requires --reason")
+            fields["reason"] = args.reason
+        reply = relay.lease(action, **fields)
+        deadline = time.monotonic() + args.wait
+        while reply.get("active") is False and time.monotonic() < deadline:
+            time.sleep(min(1, max(0, deadline - time.monotonic())))
+            reply = relay.lease("request", estimate_seconds=args.estimate_seconds)
+        print(json.dumps(reply))
+        if reply.get("active") is False:
+            sys.exit(2)
+    except (KeyError, OSError, ValueError) as error:
+        sys.exit(f"mc: {error}")
+
+def main():
+    p = argparse.ArgumentParser(prog="mc", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    def add_row(kind, help_):
+        sp = sub.add_parser(kind, help=help_)
+        sp.add_argument("id")
+        for f in FIELDS[kind][1]:
+            sp.add_argument("--" + f, type=int if f == "progress" else str)
+        sp.add_argument("--set", action="append", metavar="KEY=VALUE")
+        sp.add_argument("--unset", action="append", metavar="FIELD")
+        sp.add_argument("--replace", action="store_true", help="replace the whole row instead of merging")
+        sp.add_argument("-q", "--quiet", action="store_true")
+        if kind in ("agent", "task"):
+            sp.add_argument("--archive", action="store_true", help=f"hide this {kind} from the board (kept in state; a new report un-archives an agent)")
+
+    add_row("agent", "update an agent row (status: running|testing|waiting|needs-ian|blocked|failed|done|idle)")
+    add_row("machine", "update a machine row (state: up|busy|idle|down)")
+    add_row("task", "update a task row (status: queued|held|in-progress|testing|ready|needs-ian|blocked|done)")
+
+    features = sub.add_parser("features", help="report read-only feature state and archive to a machine card")
+    features.add_argument("machine")
+    features.add_argument("--session", required=True, help="authenticated Brook bridge session on that machine")
+    features.add_argument("--brook-root", type=Path, required=True, help="checkout with scripts/brook_features.py")
+    features.add_argument("--python", default=sys.executable, help="Python interpreter with the bridge dependencies")
+    features.add_argument("--limit", type=int, default=20, metavar="1..100")
+    features.add_argument("--before", type=int, help="show an older page using the returned next_before cursor")
+
+    attach = sub.add_parser("hw-attach", help="attach a named hardware session and report it on the machine card")
+    attach.add_argument("machine")
+    attach.add_argument("host")
+    attach.add_argument("name", help="purpose of this session")
+    attach.add_argument("--brook-root", type=Path, required=True)
+    attach.add_argument("--python", default=sys.executable, help="Python interpreter with the bridge dependencies")
+    attach.add_argument("--port", type=int, default=1234)
+    attach.add_argument("--agent", default=os.environ.get("MC_AGENT") or "bridge")
+
+    relay = sub.add_parser("relay", help="request, renew, release or take over a bridge relay lease")
+    relay.add_argument("machine")
+    relay.add_argument("role", choices=("ro", "rwx"))
+    relay.add_argument("action", choices=("request", "renew", "release", "takeover"))
+    relay.add_argument("--name", help="session purpose")
+    relay.add_argument("--estimate-seconds", type=int, default=0)
+    relay.add_argument("--wait", type=int, default=0, help="wait this many seconds for a queued lease")
+    relay.add_argument("--lease-id")
+    relay.add_argument("--reason")
+
+    decision = sub.add_parser("decision", help="ask the operator a multiple-choice question and wait for the answer")
+    ds = decision.add_subparsers(dest="action", required=True)
+    ask = ds.add_parser("ask")
+    ask.add_argument("question")
+    ask.add_argument("--context", default="")
+    ask.add_argument("--option", action="append", required=True, help="repeat for each answer option")
+    ask.add_argument("--recommended", type=int, required=True, help="recommended option number, starting at 1")
+    ask.add_argument("--agent", default=os.environ.get("MC_AGENT") or "agent")
+    ask.add_argument("--blocked", action="append", help="blocked agent id, repeat as needed; defaults to the requester")
+    ds.add_parser("list")
+    ds.add_parser("get").add_argument("id")
+    dw = ds.add_parser("wait")
+    dw.add_argument("id")
+    dw.add_argument("--timeout", type=float, default=0, help="seconds to wait; 0 waits indefinitely")
+
+    ev = sub.add_parser("event", help="post a one-line progress note")
+    ev.add_argument("--who", default=os.environ.get("MC_WHO", ""))
+    ev.add_argument("text", nargs="+")
+
+    sh = sub.add_parser("shot", help="upload a screenshot (PNG/JPEG/WebP, max 8 MB) and post an event for it")
+    sh.add_argument("file", nargs="?", type=Path)
+    sh.add_argument("--from-stdin", action="store_true", help="read the image from stdin")
+    sh.add_argument("--task", help="task id the shot belongs to")
+    sh.add_argument("--agent", help="agent id or name (default: $MC_WHO)")
+    sh.add_argument("--caption", default="", help="what the shot shows")
+    sh.add_argument("--no-event", action="store_true", help="upload only; do not post a feed event")
+
+    sm = sub.add_parser("summon", help="chime and show a message to Ian without changing any row")
+    sm.add_argument("message", nargs="+")
+    sm.add_argument("--who", default=os.environ.get("MC_WHO", ""))
+    sm.add_argument("--wait", action="store_true", help="block until Ian acknowledges it")
+
+    sy = sub.add_parser("say", help="send a chat message to a thread")
+    sy.add_argument("thread")
+    sy.add_argument("text", nargs="+")
+    sy.add_argument("--as", dest="as_", metavar="AGENT_ID", help="sender (default: $MC_WHO, else coordinator)")
+    sy.add_argument("--to", help="addressee, default the thread; `--to ian` chimes Ian and stays in this thread")
+
+    rp = sub.add_parser("reply", help="reply to Ian in a thread (same as say <thread> --to ian)")
+    rp.add_argument("thread")
+    rp.add_argument("text", nargs="+")
+    rp.add_argument("--as", dest="as_", metavar="AGENT_ID", help="sender (default: $MC_WHO, else the thread)")
+
+    ib = sub.add_parser("inbox", help="print messages in a thread")
+    ib.add_argument("thread")
+    ib.add_argument("--since", help="only messages after this id")
+    ib.add_argument("--unread", action="store_true", help="only messages you have not read (see mc read)")
+    ib.add_argument("--as", dest="as_", metavar="AGENT_ID", help="reader for --unread (default: $MC_WHO, else the thread)")
+    ib.add_argument("--json", action="store_true")
+
+    rd = sub.add_parser("read", help="mark a thread's messages read")
+    rd.add_argument("thread", nargs="?", default="coordinator")
+    rd.add_argument("--all", action="store_true", help="mark every thread read")
+    rd.add_argument("--as", dest="as_", metavar="AGENT_ID", help="reader (default: $MC_WHO, else the thread)")
+
+    wm = sub.add_parser("wait-msg", help="block until a new message arrives in a thread")
+    wm.add_argument("thread")
+    wm.add_argument("--timeout", type=float, default=0, help="give up after this many seconds (exit 1); default: wait forever")
+    wm.add_argument("--from", dest="frm", default="", help="only messages from this sender (e.g. ian)")
+    wm.add_argument("--since", help="return messages after this id (default: only ones arriving from now)")
+    wm.add_argument("--as", dest="as_", metavar="AGENT_ID", help="ignore this sender's own messages (default: $MC_WHO)")
+    wm.add_argument("--json", action="store_true")
+    wm.add_argument("--interval", type=float, default=5, help=argparse.SUPPRESS)
+
+    mk = sub.add_parser("marks", help="list Ian's Mark presses (server timestamps)")
+    mk.add_argument("--machine", default="")
+    mk.add_argument("--since", default="", help="an ISO time or a mark id: only newer marks")
+    mk.add_argument("--json", action="store_true")
+    wk = sub.add_parser("wait-mark", help="block until Ian presses Mark")
+    wk.add_argument("--machine", default="")
+    wk.add_argument("--timeout", type=float, default=0, help="give up after this many seconds (exit 1); default: wait forever")
+    wk.add_argument("--json", action="store_true")
+    wk.add_argument("--interval", type=float, default=5, help=argparse.SUPPRESS)
+
+    add_job_parser(sub)
+
+    st = sub.add_parser("step", help="say what an agent is doing right now (cheap; never fails the caller)")
+    st.add_argument("agent")
+    st.add_argument("text", nargs="+")
+    st.add_argument("--machine", default=os.environ.get("MC_MACHINE") or None)
+    st.add_argument("--task")
+    st.add_argument("--goal")
+    ac = sub.add_parser("activity", help="record one debug-bridge action on a machine (never fails the caller)")
+    ac.add_argument("agent", nargs="?", default=os.environ.get("MC_AGENT") or "bridge")
+    ac.add_argument("--machine", required=True)
+    ac.add_argument("--op", required=True)
+    ac.add_argument("--summary", required=True)
+    ok = ac.add_mutually_exclusive_group()
+    ok.add_argument("--ok", dest="ok", action="store_true", default=True)
+    ok.add_argument("--fail", dest="ok", action="store_false")
+    ac.add_argument("--ms", type=num)
+
+    sub.add_parser("pair", help="print a single-use code (valid 10 minutes) to pair a browser")
+    sub.add_parser("devices", help="list paired browsers")
+    up = sub.add_parser("unpair", help="revoke a paired browser")
+    up.add_argument("name")
+
+    sub.add_parser("acks", help="print Ian's acknowledgements")
+
+    wa = sub.add_parser("wait-ack", help="block until Ian acknowledges <collection> <id> (agents|tasks|summons)")
+    wa.add_argument("collection", choices=("agents", "tasks", "summons"))
+    wa.add_argument("id")
+
+    for sp in (sm, wa):
+        sp.add_argument("--timeout", type=float, default=0, help="give up after this many seconds (default: wait forever)")
+        sp.add_argument("--interval", type=float, default=2, help=argparse.SUPPRESS)
+
+    g = sub.add_parser("get", help="print state, a collection or a row")
+    g.add_argument("collection", nargs="?")
+    g.add_argument("id", nargs="?")
+
+    d = sub.add_parser("delete", help="delete a row")
+    d.add_argument("collection", choices=COLLECTIONS)
+    d.add_argument("id")
+
+    im = sub.add_parser("import", help="bulk-load a JSON file {collection: {id: row}} or a seed directory")
+    im.add_argument("source", type=Path)
+
+    argv, cmd = sys.argv[1:], []
+    if argv[:2] == ["job", "run"] and "--" in argv:  # everything after -- is the command, untouched
+        i = argv.index("--")
+        argv, cmd = argv[:i], argv[i + 1:]
+    a = p.parse_args(argv)
+    if a.cmd == "job":
+        job_command(a, cmd)
+    elif a.cmd == "features":
+        if not 1 <= a.limit <= 100 or (a.before is not None and not 0 <= a.before < (1 << 64) - 1):
+            p.error("feature history requires a limit of 1–100 and a valid archive cursor")
+        sync_features(a)
+    elif a.cmd == "decision":
+        decision_command(a)
+    elif a.cmd == "relay":
+        if not 0 <= a.wait <= 4 * 3600:
+            p.error("relay wait must be 0 to 14400 seconds")
+        relay_command(a)
+    elif a.cmd == "hw-attach":
+        bridge = a.brook_root.resolve() / "tools/vm_bridge/server.py"
+        if not bridge.is_file():
+            p.error("--brook-root must contain tools/vm_bridge/server.py")
+        request = {key: getattr(a, key) for key in ("host", "port", "name", "machine", "agent")}
+        result = subprocess.run([a.python, str(bridge), "--call", "hw_attach", "--arguments", json.dumps(request)],
+                                text=True, stdout=subprocess.PIPE)
+        if result.returncode:
+            print(result.stdout, end="", file=sys.stderr)
+            sys.exit(result.returncode)
+        print(json.loads(result.stdout)["content"][-1]["text"])
+    elif a.cmd == "step":
+        body = {"agent": a.agent, "text": " ".join(a.text)}
+        body.update({k: v for k, v in (("machine", a.machine), ("task", a.task), ("goal", a.goal)) if v})
+        try_call("POST", "/api/step", body)
+    elif a.cmd == "activity":
+        body = {"agent": a.agent, "machine": a.machine, "op": a.op, "summary": a.summary, "ok": a.ok}
+        if a.ms is not None:
+            body["ms"] = a.ms
+        try_call("POST", "/api/activity", body)
+    elif a.cmd in FIELDS:
+        row_command(a.cmd, a)
+    elif a.cmd == "event":
+        res = call("POST", "/api/events", {"who": a.who, "text": " ".join(a.text)})
+        print(res["id"])
+    elif a.cmd == "shot":
+        if a.from_stdin == bool(a.file):
+            sys.exit("mc: give exactly one of <file> or --from-stdin")
+        try:
+            raw = sys.stdin.buffer.read() if a.from_stdin else a.file.read_bytes()
+        except OSError as e:
+            sys.exit(f"mc: cannot read image ({e})")
+        who = a.agent or os.environ.get("MC_WHO", "")
+        q = {k: v for k, v in (("task", a.task), ("agent", a.agent), ("caption", a.caption)) if v}
+        res = call("POST", "/api/media" + ("?" + urllib.parse.urlencode(q) if q else ""), raw=raw)
+        if not a.no_event:
+            call("POST", "/api/events", {"who": who, "text": a.caption or "posted a screenshot", "shot": res["id"]})
+        print(res["id"])
+    elif a.cmd == "summon":
+        res = call("POST", "/api/summon", {"who": a.who, "message": " ".join(a.message)})
+        print(res["id"], flush=True)
+        if a.wait:
+            wait_ack("summons", res["id"], a.timeout, a.interval, baseline=None)
+    elif a.cmd in ("say", "reply"):
+        who = who_am_i(a) or ("coordinator" if a.cmd == "say" else a.thread)
+        body = {"thread": a.thread, "from": who, "text": " ".join(a.text)}
+        if a.cmd == "reply":
+            body["to"] = "ian"
+        elif a.to:
+            body["to"] = a.to
+        res = call("POST", "/api/messages", body)
+        print(res["id"])
+    elif a.cmd == "inbox":
+        me = who_am_i(a) or a.thread
+        print_msgs(fetch_messages(a.thread, since=a.since or "", unread_by=me if a.unread else ""), a.json)
+    elif a.cmd == "read":
+        body = {"all": True, "by": who_am_i(a) or a.thread} if a.all else {"thread": a.thread, "by": who_am_i(a) or a.thread}
+        res = call("POST", "/api/messages/read", body)
+        print(res["marked"])
+    elif a.cmd == "wait-msg":
+        wait_msg(a.thread, a.timeout, a.frm, a.since, a.json, who_am_i(a), a.interval)
+    elif a.cmd == "marks":
+        print_marks(fetch_marks(a.machine, a.since), a.json)
+    elif a.cmd == "wait-mark":
+        wait_mark(a.machine, a.timeout, a.json, a.interval)
+    elif a.cmd == "pair":
+        res = call("POST", "/api/pair/code", {})
+        print(f"Pairing code: {res['code']}  (single use, valid until {res['expires']}, 10 minutes)")
+        try:
+            pub = Path(CA_FILE).parent.joinpath("public-url").read_text().strip()
+        except OSError:
+            pub = URL + "/"
+        print(f"Open {pub} in the browser to pair (install the CA first from the http port 9151 /ca page if this device has not)")
+    elif a.cmd == "devices":
+        ds = call("GET", "/api/devices")["devices"]
+        for d in ds:
+            print(f"{d['name']}\t{d['created']}")
+        if not ds:
+            print("no paired devices")
+    elif a.cmd == "unpair":
+        call("DELETE", "/api/devices/" + urllib.parse.quote(a.name, safe=""))
+        print("unpaired " + a.name)
+    elif a.cmd == "acks":
+        print(json.dumps(call("GET", "/api/acks"), indent=1, sort_keys=True))
+    elif a.cmd == "wait-ack":
+        wait_ack(a.collection, a.id, a.timeout, a.interval)
+    elif a.cmd == "get":
+        path = "/api/state" if not a.collection else f"/api/{a.collection}" + (f"/{a.id}" if a.id else "")
+        print(json.dumps(call("GET", path), indent=1, sort_keys=True))
+    elif a.cmd == "delete":
+        call("DELETE", f"/api/{a.collection}/{a.id}")
+    elif a.cmd == "import":
+        rows = load_import(a.source)
+        print(json.dumps(call("POST", "/api/import", rows)))
+
+
+if __name__ == "__main__":
+    main()

@@ -11,6 +11,7 @@ from hardware_update_protocol import upload,read_payload,KERNEL_MAX,INITRD_MAX
 from hardware_update_bootstat import inspect_bootstat
 from hardware_bulk_protocol import validate_pacing
 from binary_bridge import receiver_key
+import relay_client
 from boot_catalog_protocol import complete_job, parse_page, validate_dell_metadata
 
 def checked_catalog_job(job, session, boot, operation):
@@ -250,8 +251,12 @@ class UpdateRun:
                     raise RuntimeError('First-install BOOTSTAT evidence changed before upload')
                 self.save(first_install_bootstat_locked=locked_bootstat)
             upload_start=self.clock()
-            if pace_bytes_per_second is None:result=self.uploader(data['host'],port,key,boot,tx,kernel,initrd,activate)
-            else:result=self.uploader(data['host'],port,key,boot,tx,kernel,initrd,activate,pace_bytes_per_second=pace_bytes_per_second)
+            options = {}
+            if pace_bytes_per_second is not None:
+                options["pace_bytes_per_second"] = pace_bytes_per_second
+            if relay_client.enabled():
+                options["broker"] = {"machine": data.get("machine"), "session": data.get("session_name")}
+            result = self.uploader(data['host'],port,key,boot,tx,kernel,initrd,activate,**options)
             self.save(state='upload_reply',upload=result,upload_phase_s=self.clock()-upload_start)
             job=self.wait_job(session,tx,lambda r:r.get('state')=='completed')
             self.save(job=job)
@@ -292,6 +297,7 @@ class UpdateRun:
                     self.save(commit_reply_missing=True)
             self.save(state='awaiting_new_boot')
             end=self.clock()+boot_timeout_s;fresh=None
+            named = dict(name=data['session_name'], machine=data.get('machine'), agent=data.get('agent')) if data.get('session_name') else {}
             while self.clock()<end:
                 if next_v3 is not None:
                     try:
@@ -304,7 +310,7 @@ class UpdateRun:
                         evidence=verify_v3_boot(caps,next_v3,self.receipt['kernel']['sha256'],
                                                 self.receipt['initrd']['sha256'])
                         fresh=self.bridge.attach(data['host'],data['port'],auth_mode='v3',
-                                                 operator_key_file=next_v3['operator_key_file'])
+                                                 operator_key_file=next_v3['operator_key_file'], **named)
                         if fresh['guest_boot_id']!=caps['boot_id']:
                             raise RuntimeError('Boot changed between v3 verification and attachment')
                         self.save(v3_boot_evidence=evidence)
@@ -312,7 +318,7 @@ class UpdateRun:
                 else:
                     observed=self.bridge.doctor(session)
                     if observed.get('reachable') and observed.get('identity_matches') is False:
-                        fresh=self.bridge.attach(data['host'],data['port'],auth_mode='legacy')
+                        fresh=self.bridge.attach(data['host'],data['port'],auth_mode='legacy', **named)
                         if fresh['guest_boot_id']==boot:raise RuntimeError('Attach did not establish a different boot')
                         break
                 self.sleep(1)

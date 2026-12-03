@@ -358,7 +358,7 @@ class Guest:
         while True:
             try:
                 attached = self.rpc.tool("hw_attach", {
-                    "host": "127.0.0.1", "port": self.port, "auth_mode": "v3",
+                    "name": "USB QEMU validation", "host": "127.0.0.1", "port": self.port, "auth_mode": "v3",
                     "operator_key_file": str(self.key)})
                 self.session = attached["session"]
                 self.restart_prompt_api = attached["guest"].get("restart_prompt_api") == 1

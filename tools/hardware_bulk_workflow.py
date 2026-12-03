@@ -1,8 +1,10 @@
 """One boot-pinned transfer, bounded polling, no implicit mutation replay."""
 import hashlib,json,re,stat,uuid
+import contextlib
 from pathlib import Path
 from hardware_update_workflow import UpdateRun
 from binary_bridge import receiver_key
+import relay_client
 from hardware_bulk_protocol import identifier,upload,download,disk_download,frame_png,validate_pacing,LIMIT
 
 # Debug-frame provenance (src/shared/brook_debug_frame.h) in bridge terms.
@@ -113,12 +115,16 @@ def clip_rect(rect,width,height):
     return {'x':x0,'y':y0,'width':x1-x0,'height':y1-y0}
 
 class BulkRun(UpdateRun):
+    guest_python = "/nix/profile/bin/python3"
+
     def stage_guest_file(self, session, boot, guest_file, artifact_id):
         producer = uuid.uuid4().hex
-        self.save(state='producer_launch_dispatched', producer_job_id=producer)
-        args = ['/nix/profile/bin/python3', '-c', STAGE_GUEST_FILE, guest_file,
+        args = [self.guest_python, '-c', STAGE_GUEST_FILE, guest_file,
                 TRANSFER_ROOT, f'{artifact_id}.bin', str(LIMIT)]
-        self.bridge.guest_run(session, producer, args, cwd='/tmp', uid=0, wait_s=2)
+        request = {'argv': args, 'cwd': '/tmp', 'uid': 0}
+        self.save(state='producer_launch_dispatched', producer_job_id=producer,
+                  producer_request=request)
+        self.bridge.guest_run(session, producer, **request, wait_s=2)
         job = self.wait_job(session, producer, lambda reply: reply.get('state') == 'completed')
         self.save(producer_job=job)
         job_identity = (job.get('session'), job.get('guest_boot_id'), job.get('operation_id'))
@@ -151,7 +157,21 @@ class BulkRun(UpdateRun):
         else:
             self.save(guest_cleanup={'state': 'completed', 'job_id': cleanup})
 
-    def execute(self,session,key_file,action,source=None,artifact_id=None,port=1236,request_id=None,keep_raw=False,disk_identity=None,max_bytes=None,pace_bytes_per_second=None,frame_options=None,crop=None,guest_file=None):
+    def execute(self,session,key_file,action,source=None,artifact_id=None,port=1236,request_id=None,keep_raw=False,disk_identity=None,max_bytes=None,pace_bytes_per_second=None,frame_options=None,crop=None,guest_file=None,report_activity=True):
+        reporter = getattr(self.bridge, "activity", None)
+        tracking = contextlib.nullcontext()
+        if report_activity and callable(reporter):
+            from mc_activity import TRANSFER_NAMES
+            label = TRANSFER_NAMES.get(action, "Bulk transfer") if isinstance(action, str) else "Bulk transfer"
+            tracking = reporter(session, "hw_transfer", label)
+        with tracking as operation:
+            result = self.transfer(session,key_file,action,source,artifact_id,port,request_id,keep_raw,disk_identity,
+                                   max_bytes,pace_bytes_per_second,frame_options,crop,guest_file)
+            if operation is not None:
+                operation.observe(result)
+            return result
+
+    def transfer(self,session,key_file,action,source,artifact_id,port,request_id,keep_raw,disk_identity,max_bytes,pace_bytes_per_second,frame_options,crop,guest_file):
         if action not in ('put','get','frame','disk','getz','framez'):raise ValueError('Expected put/get/frame/disk/getz/framez')
         if action=='disk' and (disk_identity is None or max_bytes is None):raise ValueError('Disk export requires a pinned identity and explicit maximum size')
         if action!='disk' and (disk_identity is not None or max_bytes is not None):raise ValueError('Disk options require disk action')
@@ -198,14 +218,16 @@ class BulkRun(UpdateRun):
                 raise
             self.save(state='receiver_listening',job=listening)
             binary_start=self.clock()
+            transport = ({"broker": {"machine": data.get("machine"), "session": data.get("session_name")}}
+                         if relay_client.enabled() else {})
             if action=='put':
-                if pace_bytes_per_second is None:result=upload(data['host'],port,key,boot,tx,source)
-                else:result=upload(data['host'],port,key,boot,tx,source,pace_bytes_per_second=pace_bytes_per_second)
+                if pace_bytes_per_second is None:result=upload(data['host'],port,key,boot,tx,source,**transport)
+                else:result=upload(data['host'],port,key,boot,tx,source,pace_bytes_per_second=pace_bytes_per_second,**transport)
             elif action=='disk':
                 def event(name,details):
                     self.save(state='disk_'+name,**({'artifact_path':details['artifact_path']} if 'artifact_path' in details else {}),**{'disk_'+name:details})
-                result=disk_download(data['host'],port,key,boot,tx,self.output/'disk.img',disk_identity,max_bytes,event)
-            else:result=download(data['host'],port,key,boot,tx,self.output/'artifact.bin',action)
+                result=disk_download(data['host'],port,key,boot,tx,self.output/'disk.img',disk_identity,max_bytes,event,**transport)
+            else:result=download(data['host'],port,key,boot,tx,self.output/'artifact.bin',action,**transport)
             self.save(state='binary_reply',transfer=result,binary_phase_s=self.clock()-binary_start)
             job=self.wait_job(session,tx,lambda r:r.get('state')=='completed')
             self.save(job=job)
