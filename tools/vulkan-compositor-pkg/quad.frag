@@ -16,7 +16,7 @@ layout(push_constant) uniform Quad {
     ivec4 glassRect; ivec4 atlasRect; uint radius; float rainTime; float rainIntensity;
 } q;
 layout(location=0) out vec4 color;
-const uint STRAIGHT=1u,OPAQUE=2u,OVER_ZERO=4u,FETCH_SAMPLER=8u,FETCH_DIVIDE=16u,READ_DESTINATION=32u,RAIN_MIST_ONLY=64u;
+const uint STRAIGHT=1u,OPAQUE=2u,OVER_ZERO=4u,FETCH_SAMPLER=8u,FETCH_DIVIDE=16u,READ_DESTINATION=32u,RAIN_MIST_ONLY=64u,CLIENT_BODY=128u,ATLAS_RAIN_VIEW=1024u;
 uint scale8(uint x,uint f){return (x*f+127u)/255u;}
 uvec4 scale8(uvec4 x,uint f){return (x*f+127u)/255u;}
 #ifdef BROOK_QUAD_BLUR
@@ -28,7 +28,7 @@ const vec2 atlasSize=vec2(1024.0,1024.0); // QUAD_BACKDROP_WIDTH/HEIGHT >> QUAD_
 // holds mips 0..QUAD_BACKDROP_FINAL and the blurred mip is lod 1.
 vec4 glass_backdrop() {
     const vec2 at=vec2(q.atlasRect.xy)+(gl_FragCoord.xy-vec2(q.glassRect.xy))/float(q.radius);
-    return textureLod(backdrop,clamp(at,vec2(q.atlasRect.xy)+0.5,vec2(q.atlasRect.zw)-0.5)/atlasSize,q.rainIntensity>0.0?1.0:0.0);
+    return textureLod(backdrop,clamp(at,vec2(q.atlasRect.xy)+0.5,vec2(q.atlasRect.zw)-0.5)/atlasSize,(q.mode&ATLAS_RAIN_VIEW)!=0u?1.0:0.0);
 }
 
 // ---- Rain on glass (rainIntensity > 0 only; quad_pass.c glass_rain.h) ----
@@ -335,6 +335,7 @@ void rain_runner(inout RainHit best,inout float wake,vec2 p,Lane L,float scale){
 // nonzero alpha (straight colour, alpha). Content is drawn over the tint in
 // the same layer, so a pixel of alpha a is content of alpha (a-ta)/(1-ta).
 vec4 rain_tint(ivec2 pixel,vec4 own){
+    if((q.mode&CLIENT_BODY)!=0u)return own;
     vec4 tint=own;
     const ivec2 o[8]=ivec2[8](ivec2(12,0),ivec2(-12,0),ivec2(0,12),ivec2(0,-12),
                               ivec2(26,9),ivec2(-26,-9),ivec2(9,-26),ivec2(-9,26));
@@ -426,7 +427,8 @@ vec4 glass_rain(vec4 c,vec4 own){
     }
     if(best.cov<=0.0 && wake<=0.0)return c;
     const vec4 tint=rain_tint(ivec2(p),own);
-    const float ac=rain_content(own.a,tint.a);
+    const bool body=(q.mode&CLIENT_BODY)!=0u;
+    const float ac=body?0.0:rain_content(own.a,tint.a);
     if(ac>=1.0)return c;
     // The water sits behind the content: drops touching text or icons fade
     // out whole, and moving water fades as it nears them (the broad wake
@@ -435,8 +437,10 @@ vec4 glass_rain(vec4 c,vec4 own){
     if(best.cov>0.0){
         // Drops at rest by their own disk; a film by its own width as well as its runner's fade.
         const bool film=best.mover>2.5 && best.mover<4.5;
-        if(best.mover<0.5 || film)hidden=smoothstep(0.05,0.4,rain_drop_content(best.c,best.r,tint.a,scale));
-        if(best.mover>0.5)hidden=max(hidden,rain_mover_content(L,mod(best.mover,2.0)<0.5,best.when,tint.a,scale));
+        if(!body){
+            if(best.mover<0.5 || film)hidden=smoothstep(0.05,0.4,rain_drop_content(best.c,best.r,tint.a,scale));
+            if(best.mover>0.5)hidden=max(hidden,rain_mover_content(L,mod(best.mover,2.0)<0.5,best.when,tint.a,scale));
+        }
     }
     const float keep=(1.0-ac)*(1.0-0.85*hidden);
     if(keep<=0.0)return c;
@@ -482,11 +486,13 @@ void main(){
     vec4 t=source_at(uvec2(pixel-q.dst));
     uvec4 s=uvec4(round(t*255.0));
     if((q.mode&OPAQUE)!=0u)s.a=255u;
-    const uint op=q.opacity;
+    const bool body=(q.mode&CLIENT_BODY)!=0u;
+    if(body)s.a=q.opacity;
+    const uint op=body?255u:q.opacity;
     if((q.mode&READ_DESTINATION)!=0u){
         uvec4 r=s;
 #ifdef BROOK_QUAD_BLUR
-        const bool glass=s.a!=0u && op!=0u;
+        const bool glass=body || (s.a!=0u && op!=0u);
 #endif
         if(op!=255u || s.a!=255u){
 #ifdef BROOK_QUAD_BLUR

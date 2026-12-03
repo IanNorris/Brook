@@ -777,6 +777,74 @@ static void optimal_output(void)
     gem_free(&out);gem_free(&src);
     printf("QUAD_HOST_OPTIMAL_OUTPUT_PASS full, regional and per-head regional output with padded stride\n");
 }
+static void client_body_pixels(void)
+{
+    enum { W=512,H=256,L=5,WORDS=BROOK_VK_SCENE_HEADER+L*BROOK_VK_LAYER_WORDS };
+    const uint32_t tint=0xff223344u, ink=0xfff0e0d0u;
+    const struct BrookVkSceneLayer layers[L]={
+        {0,W,W,H,0,0,W,H,0,0,W,H,0,0,W,H,255|BROOK_VK_STRAIGHT_ALPHA|BROOK_VK_OPAQUE_SOURCE},
+        {0,1,1,1,0,0,1,1,16,24,224,176,0,0,W,H,255|BROOK_VK_STRAIGHT_ALPHA},
+        {0,1,1,1,0,0,1,1,272,24,224,176,0,0,W,H,255|BROOK_VK_STRAIGHT_ALPHA},
+        {0,1,1,1,0,0,1,1,64,64,128,16,0,0,W,H,255|BROOK_VK_STRAIGHT_ALPHA|BROOK_VK_OPAQUE_SOURCE},
+        {0,1,1,1,0,0,1,1,0,224,W,32,0,0,W,H,255|BROOK_VK_STRAIGHT_ALPHA}
+    };
+    uint32_t scene[WORDS]={W,H,L,0};
+    memcpy(scene+BROOK_VK_SCENE_HEADER,layers,sizeof(layers));
+    struct Gem inputs[L], out;
+    struct BrookVkQuadSource sources[L];
+    for(unsigned i=0;i<L;++i){
+        gem_new((uint64_t)layers[i].sourceStrideWords*layers[i].sourceHeight*4,&inputs[i]);
+        gem_cpu(&inputs[i],1);
+        if(!i)for(unsigned y=0;y<H;++y)for(unsigned x=0;x<W;++x)
+            inputs[i].map[y*W+x]=0xff000000u | (((x^y)&64u)?0xd2ba90u:0x284c80u);
+        else inputs[i].map[0]=i==3?ink:i==4?0x99223344u:tint;
+        sources[i]=(struct BrookVkQuadSource){{inputs[i].fd,-1,layers[i].sourceWidth,
+            layers[i].sourceHeight,0,layers[i].sourceStrideWords,inputs[i].size},1};
+    }
+    gem_new(W*H*4,&out);
+    const struct BrookVkQuadSource target={{out.fd,-1,W,H,0,W,out.size},1};
+    const struct DesktopDamageSet full={1,{{0,0,W,H}}};
+    static struct QuadPlan plan;
+    CHECK(quad_plan_build_auto(scene,WORDS,NULL,&full,1,&plan));
+    struct QuadBackdrop glass={0};
+    const struct QuadBackdropTile candidates[]={
+        {.screen={16,24,240,200},.layer=1,.below=1,.radius=8,.bodyIndex=1,.bodyOpacity=144},
+        {.screen={272,24,496,200},.layer=2,.below=2,.radius=8,.bodyIndex=2,.bodyOpacity=144,.rainDisabled=1}
+    };
+    const uint64_t keys[L]={1,2,3,4,5};
+    quad_backdrop_add(&glass,(struct QuadRect){0,224,W,H},4,4,8);
+    CHECK(quad_backdrop_layout_materials(&glass,scene,NULL,keys,NULL,0,candidates,2) && glass.count==3);
+    CHECK(!glass.tiles[0].bodyIndex && glass.tiles[1].bodyIndex==2 && glass.tiles[2].bodyIndex==1);
+    glass.tiles[0].rainDisabled=1; /* App decides: shell stays dry. */
+    static uint32_t dry[W*H];
+    unsigned wet=0;
+    for(unsigned step=0;step<3;++step){
+        const struct QuadBackdrop *effect=step?&glass:NULL;
+        brook_vk_quad_pass_set_rain(quad,7.125f,step==2?0.83f:0.0f);
+        CHECK(brook_vk_quad_pass_submit_backdrop(quad,scene,WORDS,sources,L,&target,&plan,effect,NULL)==BROOK_VK_PENDING);
+        CHECK(brook_vk_quad_pass_wait(quad,5000000000ull)==BROOK_VK_COMPLETE);
+        gem_cpu(&out,0);
+        if(!step){
+            CHECK(out.map[40*W+40]==tint && out.map[40*W+300]==tint);
+            continue;
+        }
+        CHECK(out.map[40*W+40]!=tint && out.map[40*W+300]!=tint);
+        CHECK(out.map[70*W+120]==ink);
+        if(step==1){memcpy(dry,out.map,sizeof(dry));continue;}
+        for(unsigned y=0;y<H;++y)for(unsigned x=0;x<W;++x){
+            const int weather=x>=16 && x<240 && y>=24 && y<200 &&
+                !(x>=64 && x<192 && y>=64 && y<80);
+            const int changed=dry[y*W+x]!=out.map[y*W+x];
+            if(!weather)CHECK(!changed);
+            wet+=changed;
+        }
+    }
+    CHECK(wet>100);
+    printf("QUAD_HOST_CLIENT_BODY_PASS wet_pixels=%u dry_control_and_shell=unchanged ink=unchanged fallback=opaque\n",wet);
+    gem_free(&out);
+    for(unsigned i=0;i<L;++i)gem_free(&inputs[i]);
+}
+
 int main(int argc,char **argv){
     if(argc>1 && !strcmp(argv[1],"--blur-layout")){blur_test_layout();blur_shimmer_reference();return 0;}
     const int optimalOnly=argc>1 && !strcmp(argv[1],"--optimal-output");
@@ -794,6 +862,7 @@ int main(int argc,char **argv){
         brook_vk_quad_pass_create(physical,device,queue,family);
     CHECK(quad);
     brook_vk_quad_pass_set_modifiers(quad,brook_vk_renderer_modifiers(compute));
+    if(argc>1 && !strcmp(argv[1],"--client-body")){client_body_pixels();goto done;}
     if(optimalOnly){optimal_output();blur_scene();goto done;}
     if(blurOnly){blur_scene();blur_shimmer_gpu();goto done;}
     if(benchOnly){for(unsigned level=2;level<=16;level*=(level==2?4:2))blur_bench(level);goto done;}

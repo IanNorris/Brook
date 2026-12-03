@@ -23,6 +23,7 @@ pkgs.stdenv.mkDerivation {
     cp ${../../src/shared/brook_debug_frame.h} brook_debug_frame.h
     cp ${../../src/shared/brook_theme.h} brook_theme.h
     cp ${../../src/shared/brook_rain_preferences.h} brook_rain_preferences.h
+    cp ${../../src/shared/brook_glass_body.h} brook_glass_body.h
     cp ${../../src/shared/brook_experience_config.h} brook_experience_config.h
     cp ${../../src/shared/brook_chrome_shadow.h} brook_chrome_shadow.h
     glslangValidator -V --target-env vulkan1.1 composite.comp -o composite.spv

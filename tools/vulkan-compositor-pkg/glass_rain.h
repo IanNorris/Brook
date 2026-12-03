@@ -114,9 +114,7 @@ static inline float glass_rain_target(const struct GlassRain *r)
     const int legacy=r->override==GLASS_RAIN_OVERRIDE_AUTO;
     const float scale=legacy?1.0f:(float)r->settings.scale/100.0f;
     if(!legacy){
-        /* No client-body material protocol in this renderer yet. */
-        if(r->settings.mode==BROOK_RAIN_OFF || r->settings.mode==BROOK_RAIN_APP_DECIDES)
-            return 0.0f;
+        if(r->settings.mode==BROOK_RAIN_OFF)return 0.0f;
         if(r->settings.mode==BROOK_RAIN_ALWAYS)return fminf(1.0f,scale);
     }
     const struct GlassRainLoad *load=&r->load[glass_rain_effective_driver(r)];
@@ -125,6 +123,14 @@ static inline float glass_rain_target(const struct GlassRain *r)
     if(x<=0.0f)return 0.0f;
     if(x>1.0f)x=1.0f;
     return fminf(1.0f,x*x*(3.0f-2.0f*x)*scale);
+}
+
+static inline int glass_rain_tile_eligible(const struct GlassRain *r,int body,int optedIn)
+{
+    if(!r->enabled || r->paused || (body && !optedIn))return 0;
+    if(r->override==GLASS_RAIN_OVERRIDE_OFF)return 0;
+    if(r->override==GLASS_RAIN_OVERRIDE_FORCED || r->override==GLASS_RAIN_OVERRIDE_AUTO)return 1;
+    return r->settings.mode!=BROOK_RAIN_OFF && (body || r->settings.mode!=BROOK_RAIN_APP_DECIDES);
 }
 
 static inline uint64_t glass_rain_frame(struct GlassRain *r,uint64_t now,int glassVisible)
@@ -178,7 +184,6 @@ static inline const char *glass_rain_status(const struct GlassRain *r)
     case GLASS_RAIN_OVERRIDE_AUTO:break;
     case GLASS_RAIN_OVERRIDE_NONE:
         if(r->settings.mode==BROOK_RAIN_OFF)return "off";
-        if(r->settings.mode==BROOK_RAIN_APP_DECIDES)return "awaiting-app-opt-in";
         if(r->settings.mode==BROOK_RAIN_ALWAYS)return "constant";
         break;
     }

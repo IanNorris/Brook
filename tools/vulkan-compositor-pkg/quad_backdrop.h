@@ -39,8 +39,10 @@ struct QuadBackdropTile {
     struct QuadRect screen;   /* S: the glass rectangle */
     struct QuadRect capture;  /* P: what mip 0 holds */
     struct QuadRect atlas;    /* P's mip-0 texels: origin, then ceil(P/B) texels */
-    uint16_t layer,below;
+    uint16_t layer,below,firstOccluder;
     uint8_t depth,base,mips,rainMist;
+    uint8_t bodyIndex,bodyOpacity,rainDisabled;
+    /* bodyIndex is one plus the descriptor row for a client underlay. */
     uint32_t radius;          /* blur level from the surface record */
     uint64_t key;             /* placement, P and every sampled input */
 };
@@ -179,7 +181,8 @@ static inline int quad_backdrop_visible(struct QuadBackdropTile *t,const uint32_
     const uint32_t *own=quad_backdrop_layer(scene,t->layer);
     t->screen=quad_rect_intersect(t->screen,quad_layer_bounds(own,scene[0],scene[1]));
     if(quad_rect_empty(t->screen))return 0;
-    for(unsigned top=t->layer+1;top<scene[2];++top){
+    const unsigned first=t->firstOccluder>t->layer+1u?t->firstOccluder:t->layer+1u;
+    for(unsigned top=first;top<scene[2];++top){
         const uint32_t *higher=quad_backdrop_layer(scene,top);
         if(quad_layer_replaces(higher) &&
            quad_rect_contains(quad_layer_bounds(higher,scene[0],scene[1]),t->screen) &&
@@ -197,9 +200,10 @@ static inline int quad_backdrop_overlaps(const struct QuadBackdrop *p,unsigned c
     return 0;
 }
 
-static inline int quad_backdrop_layout_edges(struct QuadBackdrop *p,const uint32_t *scene,
+static inline int quad_backdrop_layout_materials(struct QuadBackdrop *p,const uint32_t *scene,
                                             const struct QuadRect *holes,const uint64_t *keys,
-                                            const struct QuadBackdropTile *edges,unsigned edgeCount)
+                                            const struct QuadBackdropTile *edges,unsigned edgeCount,
+                                            const struct QuadBackdropTile *bodies,unsigned bodyCount)
 {
     if(p->count>QUAD_BACKDROP_TILES || !scene[0] || !scene[1])goto fail;
     for(unsigned i=0;i<p->count;){
@@ -227,6 +231,14 @@ static inline int quad_backdrop_layout_edges(struct QuadBackdrop *p,const uint32
         struct QuadBackdropTile t=edges[i-1];
         if(quad_backdrop_visible(&t,scene,holes)<=0 ||
            (holes && !quad_rect_empty(quad_rect_intersect(holes[t.layer],t.screen))) ||
+           quad_backdrop_overlaps(p,p->count,&t) ||
+           !quad_backdrop_place(&shelf,&t,scene[0],scene[1],base))continue;
+        p->tiles[p->count++]=t;
+    }
+    /* Bodies use only the space left by shell and chrome, frontmost first. */
+    for(unsigned i=bodyCount;i>0 && p->count<QUAD_BACKDROP_TILES;--i){
+        struct QuadBackdropTile t=bodies[i-1];
+        if(quad_backdrop_visible(&t,scene,holes)<=0 ||
            quad_backdrop_overlaps(p,p->count,&t) ||
            !quad_backdrop_place(&shelf,&t,scene[0],scene[1],base))continue;
         p->tiles[p->count++]=t;
@@ -259,6 +271,13 @@ static inline int quad_backdrop_layout_edges(struct QuadBackdrop *p,const uint32
 fail:
     p->key=p->damageKey=p->count=0;memset(p->used,0,sizeof(p->used));
     return 0;
+}
+
+static inline int quad_backdrop_layout_edges(struct QuadBackdrop *p,const uint32_t *scene,
+                                            const struct QuadRect *holes,const uint64_t *keys,
+                                            const struct QuadBackdropTile *edges,unsigned edgeCount)
+{
+    return quad_backdrop_layout_materials(p,scene,holes,keys,edges,edgeCount,NULL,0);
 }
 
 static inline int quad_backdrop_layout(struct QuadBackdrop *p,const uint32_t *scene,

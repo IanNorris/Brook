@@ -52,7 +52,8 @@ static void glass_body_commit(struct brook_surface *s, int has_image)
     }
     if (glass_body_owned(s, BROOK_GLASS_BODY_SET, flags) == 0 || !flags)
         s->glass_body_flags = flags;
-    glass_body_effective(s, flags ? BROOK_GLASS_BODY_OPAQUE : BROOK_GLASS_BODY_NONE);
+    if (!flags || s->glass_body_effective != BROOK_GLASS_BODY_EFFECTIVE)
+        glass_body_effective(s, flags ? BROOK_GLASS_BODY_OPAQUE : BROOK_GLASS_BODY_NONE);
 }
 
 static void glass_body_poll(void)

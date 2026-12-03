@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "desktop_layers_abi.h"
+#include "brook_glass_body.h"
 #include "gpu_output_abi.h"
 #include "brook_outputs.h"
 #include "desktop_buffer_age.h"
@@ -102,6 +103,7 @@ struct RenderContext {
     uint64_t lastPresentNs;
     int nvOutputReady;
     struct Source client[BROOK_DESKTOP_LAYER_LIMIT],chrome[BROOK_DESKTOP_LAYER_LIMIT];
+    struct Source body[BROOK_DESKTOP_LAYER_LIMIT];
     /* Span-only chrome capture leaves the client interior of chrome[i]
      * untouched: the interior zeroed last (per buffer allocation), so a
      * frame that falls back to the whole chrome layer samples transparency. */
@@ -140,6 +142,7 @@ struct PendingDesktopFrame {
     struct BrookGpuPresentRegions kernelRegions;int hasKernelRegions;
     uint64_t presentCallNs,drawPixels,cursorEpoch;int drawPartial;
     uint64_t rainRevision;
+    struct BrookDesktopBodies bodies;
     float rainApplied;
     int rainEligible;
     /* Pipelined: an older in-flight frame failed, so this frame's success
@@ -216,6 +219,8 @@ static int g_surfaceRecords=1,g_chromeSpans=1,g_chromeSpanCapture=1;
 /* A lease only advertises Glass after proving it can draw the backing atlas. */
 static uint32_t g_rendererCapsAccepted,g_rendererCapsRequested=UINT32_MAX;
 static int g_backdropUnavailable;
+static int g_bodyProtocol=1;
+static struct {uint64_t requested,admitted,fallback,stale,atlasRejected;} g_bodyStats;
 static void renderer_report_capabilities(uint32_t requested)
 {
     if(g_rendererCapsRequested==requested)return;
@@ -644,6 +649,11 @@ static int direct_scanout_evaluate(int dominant,const struct BrookDesktopLayers 
         if((l->flags&BROOK_DESKTOP_LAYER_HAS_OPACITY) &&
            (l->flags&BROOK_DESKTOP_LAYER_OPACITY_MASK)!=BROOK_DESKTOP_LAYER_OPACITY_MASK)s.buffer.fourcc=0;
     }
+    for(unsigned i=0;i<track->bodyDamage.count;++i){
+        const struct DesktopDamageRect *r=&track->bodyDamage.rects[i];
+        if(desktop_direct_overlaps(r->left,r->top,r->right-r->left,r->bottom-r->top,
+                                   originX,originY,width,height))++s.overlayBands;
+    }
     for(uint32_t i=0;i<overlay->bands.count && i<BROOK_DESKTOP_OVERLAY_MAX_BANDS;++i){const struct BrookDesktopOverlayBand *b=&overlay->bands.bands[i];
         if(desktop_direct_overlaps(b->x,b->y,b->width,b->height,originX,originY,width,height))++s.overlayBands;}
     {const struct DesktopOverlayCursorState *c=&overlay->cursor;
@@ -794,7 +804,9 @@ static void context_init(struct RenderContext *ctx){
     for(unsigned w=0;w<DESKTOP_SHADOW_WINDOWS+BROOK_DESKTOP_OVERLAY_MAX_SURFACES;++w)
         for(unsigned k=0;k<DESKTOP_SHADOW_PIECES;++k)ctx->shadow[w][k].source.fd=-1;
     for(unsigned i=0;i<BROOK_DESKTOP_OVERLAY_MAX_BANDS;++i)ctx->overlay[i].fd=-1;
-    for(unsigned i=0;i<BROOK_DESKTOP_LAYER_LIMIT;++i){ctx->client[i].fd=-1;ctx->chrome[i].fd=-1;}
+    for(unsigned i=0;i<BROOK_DESKTOP_LAYER_LIMIT;++i){
+        ctx->client[i].fd=-1;ctx->chrome[i].fd=-1;ctx->body[i].fd=-1;
+    }
 }
 
 static void backdrop_stats_merge(struct BrookVkBackdropStats *total,struct BrookVkBackdropStats s){
@@ -826,7 +838,9 @@ static void context_close(int drm,struct RenderContext *ctx){
     for(unsigned w=0;w<DESKTOP_SHADOW_WINDOWS+BROOK_DESKTOP_OVERLAY_MAX_SURFACES;++w)
         for(unsigned k=0;k<DESKTOP_SHADOW_PIECES;++k)source_close(drm,&ctx->shadow[w][k].source);
     source_close(drm,&ctx->background);
-    for(unsigned i=0;i<BROOK_DESKTOP_LAYER_LIMIT;++i){source_close(drm,&ctx->chrome[i]);source_close(drm,&ctx->client[i]);}
+    for(unsigned i=0;i<BROOK_DESKTOP_LAYER_LIMIT;++i){
+        source_close(drm,&ctx->chrome[i]);source_close(drm,&ctx->client[i]);source_close(drm,&ctx->body[i]);
+    }
     context_init(ctx);
 }
 static int context_prepare(int drm,struct RenderContext *ctx,uint32_t width,uint32_t height,size_t words){
@@ -1246,6 +1260,39 @@ static const uint8_t *desktop_offer_used_merge(struct DesktopGpuOffer *const *of
     for(unsigned i=0;i<count;++i)out[i]=used[i] || (offers[i] && desktop_offer_slot_used(offers,used,count,offers[i]));
     return out;
 }
+/* Match the body descriptor to the actual captured client layer, which can
+ * have changed since the earlier query. Do not reuse a material past a remap. */
+static unsigned client_body_row(const struct BrookDesktopBodies *bodies,const struct BrookDesktopLayer *layer)
+{
+    for(unsigned i=0;i<bodies->count;++i){
+        const struct BrookDesktopBody *b=&bodies->bodies[i];
+        if(b->window!=layer->window)continue;
+        if(b->incarnation==layer->incarnation && b->generation==layer->generation &&
+           b->x==layer->clientX && b->y==layer->clientY &&
+           b->width==layer->clientWidth && b->height==layer->clientHeight &&
+           (b->flags&BROOK_GLASS_BODY_MATERIAL) && brook_glass_body_flags_valid(b->flags))
+            return i+1;
+        break;
+    }
+    return 0;
+}
+
+static void client_bodies_presented(struct BrookDesktopBodies *bodies,int quad)
+{
+    if(!bodies->count)return;
+    const int saved=errno;
+    if(!quad)bodies->admitted=0;
+    if(syscall(BROOK_SYS_DESKTOP_LAYERS,BROOK_DESKTOP_BODIES_APPLIED,bodies,sizeof(*bodies),0,0,0))
+        ++g_bodyStats.stale;
+    else {
+        const unsigned admitted=(unsigned)__builtin_popcount(bodies->admitted);
+        g_bodyStats.requested+=bodies->count;
+        g_bodyStats.admitted+=admitted;
+        g_bodyStats.fallback+=bodies->count-admitted;
+    }
+    errno=saved;
+}
+
 static int render_frame(int drm,struct RenderContext *ctx,uint32_t *visible,uint64_t *presentedNs,struct PendingDesktopFrame *pending,
                         int asyncPartial,uint64_t baselineTicket,int quiescent,const struct PipelineBase *pipe){
     const uint64_t statsCpuStart=frame_thread_cpu_ns();
@@ -1264,6 +1311,7 @@ static int render_frame(int drm,struct RenderContext *ctx,uint32_t *visible,uint
     struct Source *background=&ctx->background,*overlay=ctx->overlay;
     struct BrookDesktopLayers layers={.version=BROOK_DESKTOP_LAYERS_VERSION};
     struct BrookDesktopLayers backdrop={.version=BROOK_DESKTOP_LAYERS_VERSION};
+    struct BrookDesktopBodies bodies={.version=BROOK_DESKTOP_BODIES_VERSION};
     struct BrookVkExternalSource sources[BROOK_VK_MAX_LAYERS];
     uint64_t sourceModifier[BROOK_VK_MAX_LAYERS]={0};
     /* Tiled offers only for frames the quad pass draws (see g_desktopGpuTiledOk). NV Glass
@@ -1291,9 +1339,17 @@ static int render_frame(int drm,struct RenderContext *ctx,uint32_t *visible,uint
     struct DesktopFullscreenSource fullscreenSource={0};
 
     g_appWakeNs=0;
-    if(syscall(BROOK_SYS_DESKTOP_LAYERS,BROOK_DESKTOP_LAYERS_QUERY,&layers,sizeof(layers),0,0,0) ||
-       layers.count>BROOK_DESKTOP_LAYER_LIMIT ||
+    long queried=g_bodyProtocol?syscall(BROOK_SYS_DESKTOP_LAYERS,BROOK_DESKTOP_LAYERS_QUERY_SCENE,&layers,sizeof(layers),0,0,0):-1;
+    if(g_bodyProtocol && queried && errno==EINVAL)g_bodyProtocol=0;
+    if(!g_bodyProtocol)queried=syscall(BROOK_SYS_DESKTOP_LAYERS,BROOK_DESKTOP_LAYERS_QUERY,&layers,sizeof(layers),0,0,0);
+    if(queried || layers.count>BROOK_DESKTOP_LAYER_LIMIT ||
        syscall(BROOK_SYS_DESKTOP_LAYERS,BROOK_DESKTOP_BACKDROP_QUERY,&backdrop,sizeof(backdrop),0,0,0))goto done;
+    if(layers.reserved&BROOK_DESKTOP_BODY_PRESENT){
+        bodies.scene=layers.reserved&~BROOK_DESKTOP_BODY_PRESENT;
+        if(syscall(BROOK_SYS_DESKTOP_LAYERS,BROOK_DESKTOP_BODIES_QUERY,&bodies,sizeof(bodies),0,0,0) ||
+           bodies.count>BROOK_DESKTOP_LAYER_LIMIT){++g_bodyStats.stale;goto done;}
+    }
+    layers.reserved=0;
     uint32_t width=backdrop.layers[0].width,height=backdrop.layers[0].height;
     if(g_nvGlass ? !BrookGpuNvGlassFrameFits(width,height) :
        (!width || !height || width>4096 || height>2160 ||
@@ -1328,7 +1384,8 @@ static int render_frame(int drm,struct RenderContext *ctx,uint32_t *visible,uint
        !getenv("BROOK_RENDER_TEST_BLOCKED_FENCE")){
         if(brook_vk_quad_pass_enable_backdrop(ctx->quad))
             renderer_report_capabilities(BROOK_DESKTOP_CAP_BACKDROP_BLUR |
-                (g_rain.enabled?BROOK_DESKTOP_CAP_GLASS_FRAME_EDGES:0));
+                (g_rain.enabled?BROOK_DESKTOP_CAP_GLASS_FRAME_EDGES:0) |
+                (g_bodyProtocol?BROOK_DESKTOP_CAP_GLASS_CLIENT_BODY:0));
         else disable_backdrop();
     }
     if(traceEnabled)traceQuery=monotonic_ns();
@@ -1339,12 +1396,15 @@ static int render_frame(int drm,struct RenderContext *ctx,uint32_t *visible,uint
     scene[0]=width;scene[1]=height;
     struct QuadBackdrop blur={0};
     struct DesktopGlassFrameEdges frameEdges={.count=0};
+    struct QuadBackdropTile bodyTiles[BROOK_DESKTOP_LAYER_LIMIT];
+    unsigned bodyCount=0;
+    uint64_t bodyKey=0;
     struct DesktopGlassFrameEdges *edges=(g_rendererCapsAccepted&BROOK_DESKTOP_CAP_GLASS_FRAME_EDGES)?
         &frameEdges:NULL;
     uint64_t blurKeys[BROOK_VK_MAX_LAYERS]={0};
     const int blurEnabled=(g_rendererCapsAccepted&BROOK_DESKTOP_CAP_BACKDROP_BLUR) && (pending || g_nvGlass) && ctx->quad;
-    track->glassKey=track->shellShadowKey=0;
-    track->glassDamage=(struct DesktopDamageSet){0};
+    track->glassKey=track->shellShadowKey=track->rainKey=0;
+    track->glassDamage=track->bodyDamage=track->rainDamage=(struct DesktopDamageSet){0};
     track->shellShadowDamage=(struct DesktopDamageSet){0};
     const int sharedOk=pending && ctx->quad && !getenv("BROOK_RENDER_TEST_BLOCKED_FENCE") && monotonic_ns()>=g_sharedLayersHoldNs;
     int sharedUsed=0;unsigned shadowWindows=0;
@@ -1471,7 +1531,7 @@ static int render_frame(int drm,struct RenderContext *ctx,uint32_t *visible,uint
             const unsigned n=shadowWindows<DESKTOP_SHADOW_WINDOWS && i+DESKTOP_SHADOW_WINDOWS>=layers.count?
                 desktop_surface_shadow_layers(surface,width,height,pieces):0;
             /* Headroom of 4 for layered GPU offers beyond the 2-per-window reserve. */
-            if(n && count+n+2*(layers.count-i)+4+BROOK_DESKTOP_OVERLAY_MAX_BANDS+1<=BROOK_VK_MAX_LAYERS){
+            if(n && count+n+2*(layers.count-i)+bodies.count+4+BROOK_DESKTOP_OVERLAY_MAX_BANDS+1<=BROOK_VK_MAX_LAYERS){
                 if(push_shadow(drm,ctx,shadowWindows,surface,pieces,n,scene,&count,sources,&blur,blurKeys,QUAD_GPU_FRAME))
                     goto done;
                 ++shadowWindows;
@@ -1497,6 +1557,28 @@ static int render_frame(int drm,struct RenderContext *ctx,uint32_t *visible,uint
         if(pending && !direct)(void)syscall(BROOK_SYS_WM_QUERY_SOURCE_COMMIT,(long)l->window,(long)l->incarnation,
                                            (long)l->generation,(long)&snapshotCommit,0L,0L);
         frameSources[i]=(struct AsyncWindowSource){l->incarnation,l->generation,direct?direct->packet.identity.commit:0,snapshotCommit,l->window,0};
+        const unsigned bodyRow=hidden?0:client_body_row(&bodies,l);
+        const unsigned bodyCandidate=bodyCount;
+        if(bodyRow){
+            const struct QuadRect r={l->clientX,l->clientY,l->clientX+(int32_t)l->clientWidth,l->clientY+(int32_t)l->clientHeight};
+            const struct DesktopDamageRect damageRect={r.x0,r.y0,r.x1,r.y1};
+            desktop_damage_add(&track->bodyDamage,damageRect,width,height);
+            desktop_damage_add(&footprint,damageRect,width,height);
+            const unsigned reserve=2*(layers.count-i)+4+BROOK_DESKTOP_OVERLAY_MAX_BANDS+1;
+            if(count+1+reserve<=BROOK_VK_MAX_LAYERS){
+                if(source_ensure(drm,sizeof(uint32_t),&ctx->body[i]))goto done;
+                *(uint32_t *)ctx->body[i].map=bodies.tint;
+                const struct BrookVkSceneLayer underlay={0,1,1,1,0,0,1,1,r.x0,r.y0,
+                    l->clientWidth,l->clientHeight,0,0,width,height,255|BROOK_VK_STRAIGHT_ALPHA};
+                blurKeys[count]=bodies.tint;
+                bodyKey=quad_backdrop_mix_rect(quad_backdrop_mix(bodyKey,bodies.tint),r);
+                if(blurEnabled && bodies.radius && (g_rendererCapsAccepted&BROOK_DESKTOP_CAP_GLASS_CLIENT_BODY)){
+                    bodyTiles[bodyCount++]=(struct QuadBackdropTile){.screen=r,.layer=count,.below=belowWindow,
+                        .radius=bodies.radius,.bodyIndex=bodyRow,.bodyOpacity=bodies.opacity};
+                }
+                if(push(scene,&count,sources,&ctx->body[i],&underlay))goto done;
+            }
+        }
         clientSourceIndex[i]=count;
         if(direct){
             if(!traceWindow){traceReceived=direct->receivedNs;traceWindow=l->window;traceIncarnation=l->incarnation;traceCommit=direct->packet.identity.commit;}
@@ -1517,6 +1599,9 @@ static int render_frame(int drm,struct RenderContext *ctx,uint32_t *visible,uint
                 content.height=l->height<l->clientHeight?l->height:l->clientHeight;
             }
         }else if(!hidden && push(scene,&count,sources,&client[i],&content))goto done;
+        /* The application's own XRGB buffer may hide its underlay until it
+         * switches to ARGB in response to admission. Higher windows still cull. */
+        if(bodyCount>bodyCandidate)bodyTiles[bodyCandidate].firstOccluder=count;
         if(hidden){memset(&content,0,sizeof(content));clientSourceIndex[i]=ASYNC_SOURCE_NOT_DRAWN;}
         if(blurEnabled && !hidden)for(unsigned slot=clientSourceIndex[i];slot<count;++slot){
             const uint64_t generation=direct?direct->packet.identity.commit:l->generation;
@@ -1750,23 +1835,45 @@ static int render_frame(int drm,struct RenderContext *ctx,uint32_t *visible,uint
     desktop_overlay_damage(overlayBase,&frameOverlay,&footprint);
     scene[2]=count;
     const unsigned edgeCount=(focus.state&BROOK_WINDOW_STATE_FULLSCREEN)?0:frameEdges.count;
-    if((blur.count || edgeCount) &&
-       !quad_backdrop_layout_edges(&blur,scene,holes,blurKeys,frameEdges.tiles,edgeCount)){
+    if((blur.count || edgeCount || bodyCount) &&
+       !quad_backdrop_layout_materials(&blur,scene,holes,blurKeys,frameEdges.tiles,edgeCount,bodyTiles,bodyCount)){
         ++g_backdropSkips;
         disable_backdrop();
     }
-    track->glassKey=blur.damageKey;
+    track->glassKey=bodyKey?quad_backdrop_mix(blur.damageKey,bodyKey):blur.damageKey;
+    track->glassDamage=track->bodyDamage;
     for(unsigned n=0;n<blur.count;++n){
-        const struct QuadRect r=blur.tiles[n].screen;
+        const struct QuadBackdropTile *tile=&blur.tiles[n];
+        const struct QuadRect r=tile->screen;
         desktop_damage_add(&track->glassDamage,(struct DesktopDamageRect){r.x0,r.y0,r.x1,r.y1},width,height);
+        if(tile->bodyIndex){
+            const unsigned i=tile->bodyIndex-1;
+            bodies.admitted|=1u<<i;
+            track->glassKey=quad_backdrop_mix(track->glassKey,tile->bodyOpacity);
+        }
     }
+    g_bodyStats.atlasRejected+=bodyCount-(unsigned)__builtin_popcount(bodies.admitted);
     /* Rain: redraw the visible glass at most at 30 Hz while it rains, once
      * more when it stops, and never while no glass is on screen. */
     const uint64_t rainNow=monotonic_ns();
     glass_rain_poll(rainNow);
     g_rain.paused=(focus.state&BROOK_WINDOW_STATE_FULLSCREEN)!=0;
-    rainVisible=ctx->quad && blurEnabled && blur.count!=0;
+    for(unsigned n=0;n<blur.count;++n){
+        struct QuadBackdropTile *tile=&blur.tiles[n];
+        const unsigned row=tile->bodyIndex;
+        const int optedIn=row && (bodies.bodies[row-1].flags&BROOK_GLASS_BODY_RAIN);
+        tile->rainDisabled=!glass_rain_tile_eligible(&g_rain,row!=0,optedIn);
+        if(!tile->rainDisabled){
+            const struct QuadRect r=tile->screen;
+            desktop_damage_add(&track->rainDamage,(struct DesktopDamageRect){r.x0,r.y0,r.x1,r.y1},width,height);
+        }
+    }
+    rainVisible=ctx->quad && blurEnabled && track->rainDamage.count!=0;
     rainFrame=glass_rain_frame(&g_rain,rainNow,rainVisible);
+    if(g_rain.drawn>0.0f){
+        for(unsigned n=0;n<blur.count;++n)if(!blur.tiles[n].rainDisabled)
+            track->rainKey=quad_backdrop_mix_rect(quad_backdrop_mix(track->rainKey,blur.tiles[n].layer),blur.tiles[n].screen);
+    }
     if(ctx->quad)brook_vk_quad_pass_set_rain(ctx->quad,g_rain.time,g_rain.drawn);
     /* A cursor handoff needs a clean scanout image even if cached damage
      * says the desktop was idle or the previous cursor was hidden. */
@@ -1811,8 +1918,12 @@ static int render_frame(int drm,struct RenderContext *ctx,uint32_t *visible,uint
                 for(unsigned n=0;n<track->glassDamage.count;++n)
                     desktop_damage_add(&changes,track->glassDamage.rects[n],width,height);
             }
-            if(rainFrame)for(unsigned n=0;n<track->glassDamage.count;++n)
-                desktop_damage_add(&changes,track->glassDamage.rects[n],width,height);
+            if(trackBase->rainKey!=track->rainKey)
+                for(unsigned n=0;n<trackBase->rainDamage.count;++n)
+                    desktop_damage_add(&changes,trackBase->rainDamage.rects[n],width,height);
+            if(rainFrame || trackBase->rainKey!=track->rainKey)
+                for(unsigned n=0;n<track->rainDamage.count;++n)
+                    desktop_damage_add(&changes,track->rainDamage.rects[n],width,height);
             if(trackBase->shellShadowKey!=track->shellShadowKey){
                 for(unsigned n=0;n<trackBase->shellShadowDamage.count;++n)
                     desktop_damage_add(&changes,trackBase->shellShadowDamage.rects[n],width,height);
@@ -2519,7 +2630,7 @@ nv_quad_replan:
             .kernelRegions=kernelRegions,.hasKernelRegions=hasKernelRegions,.cursorEpoch=cursorEpoch,
             .drawPixels=quadUsed?plan_draw_pixels(ctx->plan):0,.drawPartial=ringImage>=0?ringDrawPartial:attemptPartial,
             .statsLayers=traceLayers,.statsDraws=statsDraws,.statsShaded=statsShaded,.statsDamage=statsDamage,
-            .rainRevision=rainFrame,.rainEligible=quadUsed && rainVisible,
+            .rainRevision=rainFrame,.rainEligible=quadUsed && rainVisible,.bodies=bodies,
             .rainApplied=quadUsed?brook_vk_quad_pass_rain_applied(ctx->quad):0.0f,
             .damage={identity.display,identity.generation,width,height,footprint},.overlay=frameOverlay,
             .carryExcess=attemptPartial && desktop_pipeline_carry_excess(ownPixels,regionPixels,desktop_pipeline_carry_slack(g_carrySlack,width,height))};
@@ -2685,8 +2796,11 @@ done:
         ++stats->reasons[fullscreenReason];
     }
     if(result==0 && g_nvFullscreenCopy)g_fullscreenShown=fullscreenSource;
-    if(result==0)glass_rain_record_presented(rainFrame,monotonic_ns(),quadUsed && rainVisible,
-        quadUsed?brook_vk_quad_pass_rain_applied(ctx->quad):0.0f);
+    if(result==0){
+        if(!fullscreenCopied)client_bodies_presented(&bodies,quadUsed);
+        glass_rain_record_presented(rainFrame,monotonic_ns(),quadUsed && rainVisible,
+            quadUsed?brook_vk_quad_pass_rain_applied(ctx->quad):0.0f);
+    }
     if(result==2 && g_nvGlass)
         GLASS_STAMP("{\"ev\":\"defer\",\"t0\":%llu,\"t\":%llu,\"frame\":%llu,\"reason\":\"%s\"}",
             (unsigned long long)timing[0],(unsigned long long)brook_frame_stamps_now(),
@@ -2794,6 +2908,7 @@ static int retire_async_frame(struct RenderContext *ctx,struct PendingDesktopFra
         if(!p->partial)direct_scanout_repainted();
         if(p->ringImage)cursor_presented(p->cursorEpoch);
         *presented=monotonic_ns();ctx->lastPresentNs=*presented;ctx->lastPartial=p->partial;
+        client_bodies_presented(&p->bodies,p->quad);
         glass_rain_record_presented(p->rainRevision,*presented,p->rainEligible,p->rainApplied);
         desktop_async_damage_retire(displayedDamage,p->damage,p->partial,1);
         /* Gaps near the kernel's 500 ms present lease (a refused streak):
@@ -2901,7 +3016,7 @@ static void stats_publish(uint64_t now){
      * closing brace. */
     if(length){
         size_t end=length;while(end && g_statsJson[end-1]!='}')--end;
-        if(end){char tail[3200],intensity[32]="null";
+        if(end){char tail[3500],intensity[32]="null";
             if(g_rainPresented.known)snprintf(intensity,sizeof(intensity),"%.3f",g_rainPresented.intensity);
             const struct BrookVkBackdropStats blur=desktop_backdrop_stats();
             const int n=snprintf(tail,sizeof(tail),",\"scanout\":{\"images\":%u,\"picks\":%llu,\"waits\":%llu,\"starved\":%llu,\"present_defers\":%llu,"
@@ -2915,6 +3030,7 @@ static void stats_publish(uint64_t now){
                 "\"atlas_timed_frames\":%u,\"tile_rebuilds\":%llu,\"tile_reuses\":%llu},"
                 "\"gpu_channel\":{\"listening\":%d,\"connected\":%d,\"accept_blocked\":%d,\"accepted\":%llu,\"disconnected\":%llu},"
                 "\"client\":{\"keep\":%d,\"keeps\":%llu,\"keep_misses\":%llu,\"captures\":%llu,\"bytes_copied\":%llu,\"bytes_kept\":%llu,\"band_reuses\":%llu,\"occluded\":%llu,\"dropped\":%llu,\"drop_frames\":%llu,\"cull\":%d},"
+                "\"glass_bodies\":{\"requested\":%llu,\"admitted\":%llu,\"fallback\":%llu,\"stale\":%llu,\"atlas_rejected\":%llu},"
                 "\"rain\":{\"mode\":\"%s\",\"driver\":\"%s\",\"scale_percent\":%u,\"status\":\"%s\",\"override\":\"%s\","
                 "\"override_active\":%d,\"enabled\":%d,\"paused\":%d,\"source_available\":%d,"
                 "\"eligible_presented\":%d,\"intensity\":%s,\"frames\":%llu}}\n",g_ring.count,
@@ -2935,6 +3051,9 @@ static void stats_publish(uint64_t now){
                 g_clientKeep,g_clientStats.keeps,g_clientStats.keepMisses,
                 g_clientStats.captures,g_clientStats.bytesCopied,g_clientStats.bytesKept,g_clientStats.bandReuses,
                 g_clientStats.occluded,g_clientStats.dropped,g_clientStats.dropFrames,g_cullOccluded,
+                (unsigned long long)g_bodyStats.requested,(unsigned long long)g_bodyStats.admitted,
+                (unsigned long long)g_bodyStats.fallback,(unsigned long long)g_bodyStats.stale,
+                (unsigned long long)g_bodyStats.atlasRejected,
                 brook_rain_mode_keys[g_rain.settings.mode],brook_rain_driver_keys[g_rain.settings.driver],g_rain.settings.scale,
                 glass_rain_status(&g_rain),glass_rain_override_key(g_rain.override),
                 glass_rain_effective_override(&g_rain)!=GLASS_RAIN_OVERRIDE_NONE,g_rain.enabled,g_rain.paused,glass_rain_source_available(&g_rain),g_rainPresented.eligible,intensity,

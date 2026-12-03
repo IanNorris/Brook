@@ -50,10 +50,15 @@ static void drivers_and_modes(void)
     assert(glass_rain_source_available(&rain) && glass_rain_target(&rain)==0.5);
     rain.settings.mode=BROOK_RAIN_OFF;
     assert(glass_rain_target(&rain)==0);
+    assert(!glass_rain_tile_eligible(&rain,0,0) && !glass_rain_tile_eligible(&rain,1,1));
     rain.settings.mode=BROOK_RAIN_APP_DECIDES;
-    assert(glass_rain_target(&rain)==0);
+    assert(glass_rain_target(&rain)==0.5);
+    assert(!glass_rain_tile_eligible(&rain,0,0) && !glass_rain_tile_eligible(&rain,1,0));
+    assert(glass_rain_tile_eligible(&rain,1,1));
     rain.settings.mode=BROOK_RAIN_ALWAYS;
     assert(glass_rain_target(&rain)==0.5);
+    assert(glass_rain_tile_eligible(&rain,0,0) && glass_rain_tile_eligible(&rain,1,1));
+    assert(!glass_rain_tile_eligible(&rain,1,0));
     rain.settings.scale=0;
     assert(glass_rain_target(&rain)==0);
     rain.settings.scale=200;

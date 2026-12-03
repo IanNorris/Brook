@@ -117,6 +117,11 @@ in stdenv.mkDerivation {
         linux-dmabuf-unstable-v1-protocol.c kde-server-decoration-protocol.c text-input-v3-protocol.c xwayland-shell-v1-protocol.c relative-pointer-v1-protocol.c pointer-constraints-v1-protocol.c idle-inhibit-unstable-v1-protocol.c ${extraProtocols} \
         -L${wayland}/lib -lwayland-server -lXcursor -o idle-inhibit-test
     ./idle-inhibit-test
+    $CC -O2 -UNDEBUG -Wall -Wextra -I${wayland.dev}/include -I. ${cursorFlags} \
+        glass-body-test.c xdg-shell-protocol.c xdg-decoration-protocol.c viewporter-protocol.c fractional-scale-protocol.c \
+        linux-dmabuf-unstable-v1-protocol.c kde-server-decoration-protocol.c text-input-v3-protocol.c xwayland-shell-v1-protocol.c relative-pointer-v1-protocol.c pointer-constraints-v1-protocol.c idle-inhibit-unstable-v1-protocol.c ${extraProtocols} \
+        -L${wayland}/lib -lwayland-server -lXcursor -o glass-body-test
+    ./glass-body-test
     $CC -O2 -UNDEBUG -Wall -Wextra -I${libxkbfile.dev}/include -I${libX11.dev}/include \
         keyboard-keymap-test.c -L${libxkbfile}/lib -L${libX11}/lib \
         -lxkbfile -lX11 -o keyboard-keymap-test
