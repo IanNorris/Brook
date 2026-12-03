@@ -18,6 +18,7 @@
 #include "brook_pointer.h"
 #include "input_preferences.h"
 #include "brook_user_experience.h"
+#include "brook_rain_preferences.h"
 
 static GtkWidget *scale_choice,*preview,*status;
 static GtkWidget *volume_slider,*mute_check,*audio_status;
@@ -56,6 +57,10 @@ static int pro_mode_supported;
 static const char pro_mode_label[]="Pro mode";
 static const char pro_mode_tooltip[]="Show technical details where available, including system message diagnostics and detailed CPU and memory views.";
 static char *settings_path;
+static GtkWidget *rain_mode,*rain_driver,*rain_slider,*rain_value,*rain_status;
+static GtkWidget *rain_heading,*rain_controls,*rain_intensity_row,*rain_driver_row,*rain_hint;
+static struct BrookRainPreferences rain_selection,rain_saved;
+static void rain_refresh(void);
 static unsigned selected_scale=BROOK_DESKTOP_SCALE_MIN;
 static void color(cairo_t *cr,uint32_t rgb) {
     cairo_set_source_rgb(cr,((rgb>>16)&255)/255.,((rgb>>8)&255)/255.,(rgb&255)/255.);
@@ -175,6 +180,7 @@ static void refresh_appearance(void){
     gtk_widget_set_sensitive(opacity_slider,glass);gtk_widget_set_sensitive(blur_choice,glass);
     gtk_label_set_text(GTK_LABEL(accel_note),"Opaque is in use until backdrop blur is available.");
     gtk_widget_set_visible(accel_note,glass && !glass_available);
+    if(rain_controls)rain_refresh();
     updating_controls=0;
     /* This window's own colours preview the selection's app content. */
     const BrookContentTokens *c=&tokens_for(hue)->content[brook_theme_content_dark(mode)?1:0];
@@ -279,6 +285,169 @@ static int save_appearance(uint64_t theme,unsigned scale,uint32_t appearance,
                     G_FILE_SET_CONTENTS_CONSISTENT|G_FILE_SET_CONTENTS_DURABLE,0600,error);
     g_free(contents);g_key_file_unref(settings);return ok;
 }
+static struct BrookRainPreferences load_rain(void)
+{
+    char path[4096],contents[BROOK_RAIN_FILE_MAX+1];
+    struct BrookRainPreferences preferences=brook_rain_defaults();
+    if(!brook_rain_preferences_path(settings_path,path,sizeof(path)))return preferences;
+    FILE *file=fopen(path,"r");
+    if(!file)return preferences;
+    const size_t count=fread(contents,1,sizeof(contents),file);
+    if(count<sizeof(contents) && !ferror(file) && !memchr(contents,0,count)){
+        contents[count]=0;
+        brook_rain_parse_preferences(contents,&preferences);
+    }
+    fclose(file);
+    return preferences;
+}
+
+static gboolean save_rain(struct BrookRainPreferences selection,GError **error)
+{
+    char path[4096];
+    if(!brook_rain_preferences_path(settings_path,path,sizeof(path))){
+        g_set_error_literal(error,G_FILE_ERROR,G_FILE_ERROR_NAMETOOLONG,"The rain settings path is too long.");
+        return FALSE;
+    }
+    char *directory=g_path_get_dirname(path);
+    if(g_mkdir_with_parents(directory,0700)<0){
+        const int cause=errno;
+        g_free(directory);
+        g_set_error(error,G_FILE_ERROR,g_file_error_from_errno(cause),
+            "Could not create the rain settings folder: %s",g_strerror(cause));
+        return FALSE;
+    }
+    g_free(directory);
+    GKeyFile *file=g_key_file_new();
+    g_key_file_set_string(file,BROOK_RAIN_GROUP,BROOK_RAIN_MODE_KEY,brook_rain_mode_keys[selection.mode]);
+    g_key_file_set_integer(file,BROOK_RAIN_GROUP,BROOK_RAIN_SCALE_KEY,(int)selection.scale);
+    g_key_file_set_string(file,BROOK_RAIN_GROUP,BROOK_RAIN_DRIVER_KEY,brook_rain_driver_keys[selection.driver]);
+    gsize length=0;
+    char *contents=g_key_file_to_data(file,&length,error);
+    const gboolean ok=contents && g_file_set_contents_full(path,contents,(gssize)length,
+        G_FILE_SET_CONTENTS_CONSISTENT|G_FILE_SET_CONTENTS_DURABLE,0600,error);
+    g_free(contents);
+    g_key_file_unref(file);
+    return ok;
+}
+
+static void rain_refresh(void)
+{
+    const int glass=sel_theme()==BROOK_THEME_GLASS;
+    const int off=rain_selection.mode==BROOK_RAIN_OFF;
+    const int always=rain_selection.mode==BROOK_RAIN_ALWAYS;
+    gtk_widget_set_sensitive(rain_heading,glass);
+    gtk_widget_set_sensitive(rain_controls,glass);
+    gtk_widget_set_sensitive(rain_intensity_row,!off);
+    gtk_widget_set_sensitive(rain_driver_row,!off && !always);
+    gtk_widget_set_opacity(rain_mode,glass?1.0:0.55);
+    gtk_widget_set_opacity(rain_slider,glass && !off?1.0:0.55);
+    gtk_widget_set_opacity(rain_driver,glass && !off && !always?1.0:0.55);
+    const char *hint=!glass?"Rain needs the Glass material.":
+        off?"Intensity and driver are not used while rain is off.":
+        always?"Not used while always raining.":"";
+    gtk_label_set_text(GTK_LABEL(rain_hint),hint);
+    gtk_widget_set_visible(rain_hint,*hint!=0);
+    char value[16];
+    snprintf(value,sizeof(value),"%u%%",rain_selection.scale);
+    gtk_label_set_text(GTK_LABEL(rain_value),value);
+}
+
+static gboolean apply_rain_settings(GError **error)
+{
+    if(sel_theme()!=BROOK_THEME_GLASS || brook_rain_preferences_equal(rain_selection,rain_saved))
+        return TRUE;
+    if(!save_rain(rain_selection,error))return FALSE;
+    rain_saved=rain_selection;
+    return TRUE;
+}
+
+static void rain_changed(GtkWidget *widget,gpointer unused)
+{
+    (void)widget;(void)unused;
+    const int mode=gtk_combo_box_get_active(GTK_COMBO_BOX(rain_mode));
+    const int driver=gtk_combo_box_get_active(GTK_COMBO_BOX(rain_driver));
+    if(mode<0 || driver<0)return;
+    rain_selection=(struct BrookRainPreferences){(enum BrookRainMode)mode,
+        (unsigned)(gtk_range_get_value(GTK_RANGE(rain_slider))+0.5),(enum BrookRainDriver)driver};
+    rain_refresh();
+}
+
+static GtkWidget *rain_row(GtkWidget *box,const char *name,GtkWidget *control)
+{
+    GtkWidget *row=gtk_box_new(GTK_ORIENTATION_HORIZONTAL,12);
+    GtkWidget *label=gtk_label_new(name);
+    gtk_widget_set_halign(label,GTK_ALIGN_START);
+    gtk_box_pack_start(GTK_BOX(row),label,TRUE,TRUE,0);
+    gtk_box_pack_end(GTK_BOX(row),control,FALSE,FALSE,0);
+    atk_object_set_name(gtk_widget_get_accessible(control),name);
+    gtk_box_pack_start(GTK_BOX(box),row,FALSE,FALSE,0);
+    return row;
+}
+
+static GtkWidget *rain_note(GtkWidget *box,const char *text)
+{
+    GtkWidget *label=gtk_label_new(text);
+    gtk_label_set_xalign(GTK_LABEL(label),0);
+    gtk_label_set_line_wrap(GTK_LABEL(label),TRUE);
+    gtk_style_context_add_class(gtk_widget_get_style_context(label),"muted");
+    gtk_box_pack_start(GTK_BOX(box),label,FALSE,FALSE,0);
+    return label;
+}
+
+static void add_rain_controls(GtkWidget *appearance)
+{
+    GtkWidget *section=gtk_box_new(GTK_ORIENTATION_VERTICAL,8);
+    gtk_box_pack_start(GTK_BOX(appearance),section,FALSE,FALSE,0);
+    rain_heading=gtk_label_new("Rain on glass");
+    gtk_widget_set_halign(rain_heading,GTK_ALIGN_START);
+    gtk_style_context_add_class(gtk_widget_get_style_context(rain_heading),"rain-subheading");
+    gtk_box_pack_start(GTK_BOX(section),rain_heading,FALSE,FALSE,0);
+    rain_controls=gtk_box_new(GTK_ORIENTATION_VERTICAL,8);
+    gtk_box_pack_start(GTK_BOX(section),rain_controls,FALSE,FALSE,0);
+    rain_saved=rain_selection=load_rain();
+
+    rain_mode=gtk_combo_box_text_new();
+    const char *modes[]={"Off","App decides","On","Always raining"};
+    for(unsigned i=0;i<G_N_ELEMENTS(modes);++i)
+        gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(rain_mode),modes[i]);
+    gtk_combo_box_set_active(GTK_COMBO_BOX(rain_mode),rain_selection.mode);
+    gtk_widget_set_tooltip_text(rain_mode,"App decides waits for apps to opt in. Always raining uses a constant intensity.");
+    rain_row(rain_controls,"Rain mode",rain_mode);
+
+    rain_intensity_row=gtk_box_new(GTK_ORIENTATION_VERTICAL,4);
+    gtk_box_pack_start(GTK_BOX(rain_controls),rain_intensity_row,FALSE,FALSE,0);
+    rain_value=gtk_label_new("");
+    rain_row(rain_intensity_row,"Intensity",rain_value);
+    rain_slider=gtk_scale_new_with_range(GTK_ORIENTATION_HORIZONTAL,0,BROOK_RAIN_SCALE_MAX,1);
+    gtk_scale_set_draw_value(GTK_SCALE(rain_slider),FALSE);
+    gtk_scale_add_mark(GTK_SCALE(rain_slider),BROOK_RAIN_SCALE_DEFAULT,GTK_POS_BOTTOM,NULL);
+    gtk_range_set_value(GTK_RANGE(rain_slider),rain_selection.scale);
+    atk_object_set_name(gtk_widget_get_accessible(rain_slider),"Rain intensity percent");
+    slider_ignore_wheel(rain_slider);
+    gtk_box_pack_start(GTK_BOX(rain_intensity_row),rain_slider,FALSE,FALSE,0);
+
+    rain_driver=gtk_combo_box_text_new();
+    const char *drivers[]={"System load","CPU only","GPU only"};
+    for(unsigned i=0;i<G_N_ELEMENTS(drivers);++i)
+        gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(rain_driver),drivers[i]);
+    gtk_combo_box_set_active(GTK_COMBO_BOX(rain_driver),rain_selection.driver);
+    rain_driver_row=rain_row(rain_controls,"Driven by",rain_driver);
+    GtkSizeGroup *dropdowns=gtk_size_group_new(GTK_SIZE_GROUP_HORIZONTAL);
+    gtk_size_group_add_widget(dropdowns,rain_mode);
+    gtk_size_group_add_widget(dropdowns,rain_driver);
+    g_object_unref(dropdowns);
+
+    rain_hint=rain_note(section,"");
+    gtk_widget_set_no_show_all(rain_hint,TRUE);
+    rain_note(section,"Rain pauses while a game is fullscreen.");
+    rain_status=rain_note(section,"");
+    gtk_widget_set_no_show_all(rain_status,TRUE);
+    rain_refresh();
+    g_signal_connect(rain_mode,"changed",G_CALLBACK(rain_changed),NULL);
+    g_signal_connect(rain_slider,"value-changed",G_CALLBACK(rain_changed),NULL);
+    g_signal_connect(rain_driver,"changed",G_CALLBACK(rain_changed),NULL);
+}
+
 static void scale_changed(GtkComboBox *box,gpointer unused) {
     (void)unused;int index=gtk_combo_box_get_active(box);
     if(index>=0 && (unsigned)index<BROOK_DESKTOP_SCALE_COUNT)
@@ -397,6 +566,14 @@ static void apply(GtkButton *button,gpointer unused) {
     GError *error=NULL;
     if(applied && save_appearance(selected_theme,selected_scale,selected_appearance,pro_mode,&error)) {
         gtk_cursor_size(selected_cursor_size());
+        if(!apply_rain_settings(&error)){
+            gtk_label_set_text(GTK_LABEL(status),"Appearance saved. Rain changes could not be saved.");
+            gtk_label_set_text(GTK_LABEL(rain_status),error?error->message:"Could not save rain settings.");
+            gtk_widget_show(rain_status);
+            g_clear_error(&error);
+            return;
+        }
+        gtk_widget_hide(rain_status);
         gtk_label_set_text(GTK_LABEL(status),cursor_live?
             "Settings saved. Keyboard layout applies after restart.":
             "Settings saved. Keyboard layout and cursor size apply after restart.");
@@ -443,7 +620,7 @@ int main(int argc,char **argv) {
     /* Shape only: every colour comes from the theme's content tokens
      * (brook_gtk_appearance.h's @define-color names). */
     gtk_css_provider_load_from_data(brook_css,
-        ".eyebrow { font-size: 10px; font-weight: bold; }"
+        ".eyebrow { font-size: 10px; font-weight: bold; } .rain-subheading { font-weight: 600; }"
         ".heading { font-size: 27px; font-weight: 500; } .muted { font-size: 11px; }"
         "button, combobox { border: 1px solid @brook_line; border-radius: 4px; }"
         "button.swatch { background: transparent; border: 2px solid transparent; padding: 3px; box-shadow: none; }"
@@ -608,6 +785,7 @@ int main(int argc,char **argv) {
     slider_ignore_wheel(opacity_slider);g_signal_connect(opacity_slider,"value-changed",G_CALLBACK(controls_changed),NULL);
     g_signal_connect(blur_choice,"changed",G_CALLBACK(controls_changed),NULL);
     g_timeout_add(1000,follow_status,NULL);
+    add_rain_controls(box);
     GtkWidget *scale_row=gtk_box_new(GTK_ORIENTATION_HORIZONTAL,16);gtk_box_pack_start(GTK_BOX(box),scale_row,FALSE,FALSE,4);
     GtkWidget *scale_label=gtk_label_new("Desktop scale");gtk_widget_set_halign(scale_label,GTK_ALIGN_START);
     gtk_box_pack_start(GTK_BOX(scale_row),scale_label,TRUE,TRUE,0);
@@ -692,5 +870,6 @@ int main(int argc,char **argv) {
     gtk_style_context_add_class(gtk_widget_get_style_context(status),"muted");gtk_box_pack_start(GTK_BOX(footer),status,TRUE,TRUE,0);
     GtkWidget *button=gtk_button_new_with_label("Apply settings");gtk_style_context_add_class(gtk_widget_get_style_context(button),"primary");
     gtk_box_pack_end(GTK_BOX(footer),button,FALSE,FALSE,0);g_signal_connect(button,"clicked",G_CALLBACK(apply),NULL);
-    controls_changed(NULL,NULL);gtk_widget_show_all(window);refresh_appearance();gtk_main();brook_gtk_appearance_free(appearance_style);g_free(settings_path);return 0;
+    controls_changed(NULL,NULL);gtk_widget_show_all(window);refresh_appearance();gtk_main();
+    brook_gtk_appearance_free(appearance_style);g_free(settings_path);return 0;
 }

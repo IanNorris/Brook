@@ -11,6 +11,7 @@ pkgs.stdenv.mkDerivation {
     cp ${../../src/shared/brook_appearance.h} brook_appearance.h
     cp ${../../src/shared/brook_user_experience.h} brook_user_experience.h
     cp ${../../src/shared/brook_experience_config.h} brook_experience_config.h
+    cp ${../../src/shared/brook_rain_preferences.h} brook_rain_preferences.h
     cp ${../../src/shared/brook_taskbar.h} brook_taskbar.h
     cp ${../../src/shared/brook_pointer.h} brook_pointer.h
     cp ${../../src/shared/input_preferences.h} input_preferences.h

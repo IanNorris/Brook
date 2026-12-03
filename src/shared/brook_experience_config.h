@@ -1,6 +1,8 @@
 #pragma once
 #include <stdint.h>
 
+#define BROOK_USER_SETTINGS_DEFAULT_PATH "/data/home/.config/brook/settings.ini"
+
 #define BROOK_EXPERIENCE_GROUP "Experience"
 #define BROOK_EXPERIENCE_DETAILS_KEY "technical_details"
 enum { BROOK_EXPERIENCE_PRO_MODE_DEFAULT = 0 };

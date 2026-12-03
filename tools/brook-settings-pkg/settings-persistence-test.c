@@ -33,6 +33,47 @@ static void save(gboolean value)
     g_assert_no_error(error);
 }
 
+static void check_rain(const char *directory)
+{
+    char path[4096];
+    g_assert_true(brook_rain_preferences_path(settings_path,path,sizeof(path)));
+    char *expected=g_build_filename(directory,"rain.ini",NULL);
+    g_assert_cmpstr(path,==,expected);
+    g_free(expected);
+    g_assert_true(brook_rain_preferences_equal(load_rain(),brook_rain_defaults()));
+
+    GError *error=NULL;
+    const struct BrookRainPreferences always={BROOK_RAIN_ALWAYS,200,BROOK_RAIN_GPU};
+    g_assert_true(save_rain(always,&error));
+    g_assert_no_error(error);
+    g_assert_true(brook_rain_preferences_equal(load_rain(),always));
+    GStatBuf original,current;
+    g_assert_cmpint(g_stat(path,&original),==,0);
+    g_assert_cmpint(original.st_mode & 0777,==,0600);
+
+    const struct BrookRainPreferences off={BROOK_RAIN_OFF,0,BROOK_RAIN_GPU};
+    rain_saved=always;
+    rain_selection=off;
+    selected_theme=BROOK_THEME_SELECTION(BROOK_THEME_OPAQUE,BROOK_MODE_LIGHT,BROOK_HUE_BLUE);
+    g_assert_true(apply_rain_settings(&error));
+    g_assert_no_error(error);
+    g_assert_true(brook_rain_preferences_equal(load_rain(),always));
+    selected_theme=BROOK_THEME_SELECTION(BROOK_THEME_GLASS,BROOK_MODE_LIGHT,BROOK_HUE_BLUE);
+    g_assert_true(apply_rain_settings(&error));
+    g_assert_no_error(error);
+    g_assert_true(brook_rain_preferences_equal(load_rain(),off));
+    g_assert_cmpint(g_stat(path,&current),==,0);
+    g_assert_cmpuint(original.st_ino,!=,current.st_ino);
+    g_assert_cmpint(current.st_mode & 0777,==,0600);
+    original=current;
+    g_assert_true(apply_rain_settings(&error));
+    g_assert_no_error(error);
+    g_assert_cmpint(g_stat(path,&current),==,0);
+    g_assert_cmpuint(original.st_ino,==,current.st_ino);
+    check_pro_mode(TRUE);
+    g_assert_cmpint(g_remove(path),==,0);
+}
+
 int main(void)
 {
     GError *error=NULL;
@@ -54,6 +95,7 @@ int main(void)
     check_pro_mode(FALSE);
     save(TRUE);
     check_pro_mode(TRUE);
+    check_rain(directory);
     g_assert_cmpint(g_remove(settings_path),==,0);
     g_assert_cmpint(g_rmdir(directory),==,0);
     g_free(settings_path);g_free(directory);

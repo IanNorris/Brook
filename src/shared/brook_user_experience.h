@@ -5,7 +5,7 @@
 /* Presentation preference only. It must never change recovery policy. */
 static inline const char *brook_user_settings_path(void) {
     const char *path = g_getenv("BROOK_USER_SETTINGS");
-    return path && *path ? path : "/data/home/.config/brook/settings.ini";
+    return path && *path ? path : BROOK_USER_SETTINGS_DEFAULT_PATH;
 }
 static inline gboolean brook_user_technical_details(const char *path) {
     GKeyFile *file = g_key_file_new();
