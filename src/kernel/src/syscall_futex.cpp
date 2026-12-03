@@ -278,6 +278,17 @@ static bool FutexRemoveWaiter(uint64_t owner, uint64_t uaddr, Process* proc)
     return false;
 }
 
+static void FutexBlockWithDeadline(Process* proc, const FutexWaitDeadline& deadline)
+{
+    if (deadline.finite && deadline.clockId == 1) {
+        // The futex bucket published the coarse fallback alongside the waiter.
+        // A concurrent wake wins through the normal pending-wake admission test.
+        SchedulerBlockInterruptibleUntil(proc, deadline.nanoseconds, proc->wakeupTick);
+    } else {
+        SchedulerBlockInterruptible(proc);
+    }
+}
+
 // A coarse tick can wake us before the selected-clock deadline. Keep the
 // existing queue entry/reference while rearming: removing and re-enqueuing
 // would create a gap in which FUTEX_WAKE could be lost.
@@ -775,7 +786,7 @@ static int64_t SysFutexImpl(uint64_t uaddrVal, uint64_t opVal, uint64_t val,
 #if !defined(BROOK_HOST_TEST)
             ProfilerTraceClientWait(proc, FrameWaitBegin, FrameWaitFutex, op);
 #endif
-            SchedulerBlockInterruptible(proc);
+            FutexBlockWithDeadline(proc, deadline);
 #if !defined(BROOK_HOST_TEST)
             ProfilerTraceClientWait(proc, FrameWaitEnd, FrameWaitFutex, op);
 #endif
@@ -955,7 +966,7 @@ static int64_t SysFutexWaitvImpl(uint64_t waitersAddr, uint64_t count, uint64_t 
             IrqSpinLockRelease(&g_futexLock, fxFlags);
         }
         if (ready) break;
-        SchedulerBlockInterruptible(proc);
+        FutexBlockWithDeadline(proc, deadline);
         if (HasPendingSignals()) { interrupted = true; break; }
         // Otherwise a timer hint or spurious wake: recheck while still queued.
     }
