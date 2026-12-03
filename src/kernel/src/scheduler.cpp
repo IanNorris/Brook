@@ -48,6 +48,8 @@
 #include "clock_interval.h"
 #include "runtime_accounting.h"
 #include "wake_scan_handoff.h"
+#include "sched_cpu_select.h"
+#include "boot_features.h"
 
 
 // Context switch — implemented in context_switch.S
@@ -331,27 +333,16 @@ static void ContextSwitchCommitted(unsigned cpu){
 // Reschedule IPI — kick an idle CPU to pick up a newly-enqueued process
 // ---------------------------------------------------------------------------
 
-static void KickIdleCpu()
+// Placement hint copied from a task while the caller still pins it (int30p).
+struct WakeHint { int32_t affinity = -1; int prev = -1; };
+static WakeHint SchedulerWakeHint(const Process* task)
 {
-    uint32_t cpuCount = brook::SmpGetCpuCount();
-    if (cpuCount <= 1) return;
-
-    uint32_t self = brook::SmpCurrentCpuIndex();
-
-    // Find a CPU running its idle process and send it a reschedule IPI.
-    // Skip self — the caller will pick up work via its own timer tick.
-    for (uint32_t i = 0; i < cpuCount; ++i) {
-        if (i == self) continue;
-        Process* cur = g_perCpu[i].currentProcess;
-        if (cur && cur == g_perCpu[i].idleProcess) {
-            const brook::CpuInfo* ci = brook::SmpGetCpu(i);
-            if (ci && ci->online) {
-                brook::ApicSendRescheduleIpi(ci->apicId);
-                return;
-            }
-        }
-    }
+    if (!task) return {};
+    return {__atomic_load_n(&task->cpuAffinity, __ATOMIC_ACQUIRE),
+            int(__atomic_load_n(&task->schedLastCpu, __ATOMIC_RELAXED)) - 1};
 }
+// Defined after the ready hint (needs the queue length).
+static void KickIdleCpu(WakeHint hint = {});
 
 // Helpers
 static inline uint32_t ThisCpu() { return SmpCurrentCpuIndex(); }
@@ -490,6 +481,186 @@ static void PublishReadyHintLocked()
 static inline bool ReadyHintEmpty() { return __atomic_load_n(&g_readyHint, __ATOMIC_RELAXED) == 0; }
 // Idle ticks with an empty ready hint skip the ready lock (`sched idle-skip`).
 static bool g_idleTickSkip = true;
+
+// ---------------------------------------------------------------------------
+// int30p: idle-CPU tracking, wake placement and the sched_yield fast path.
+//
+// BG3's job system spin-waits with sched_yield (~15k/s on the RTX, int30o O3).
+// Each yield took the global ready lock twice and switched to another spinner
+// whenever anything was queued, so the spinners circulated through the global
+// queue (ServerWorker migrated ~13k times in 30 s) and the ready-lock path was
+// 30% of BG3's CPU. Linux returns at once when the local runqueue has nothing
+// else, and idle CPUs pull waiting tasks. With one global queue the equivalent
+// is: return when nothing is queued (lock-free); when something is queued but
+// idle CPUs can take all of it, kick one and keep running; rotate only when
+// the peer would otherwise wait for this CPU.
+// ---------------------------------------------------------------------------
+static uint64_t g_idleCpuMask = 0;      // CPUs whose current task is their idle task
+static uint64_t g_kickPendingMask = 0;  // reschedule IPIs sent and not yet taken
+static SchedCpuTopology g_cpuTopology;  // built once by the BSP in SchedulerStart
+static bool g_yieldFast = true;         // boot feature sched-yield-fast
+static bool g_wakeIdle = true;          // boot feature sched-wake-idle
+static SchedYieldCounters g_yieldCounters;
+static SchedWakeCounters g_wakeCounters;
+static inline void SchedCount(uint64_t& counter) { __atomic_fetch_add(&counter, 1, __ATOMIC_RELAXED); }
+
+static inline void PublishCpuOwner(uint32_t cpu, const Process* owner)
+{
+    if (cpu >= 64) return;
+    const uint64_t bit = uint64_t{1} << cpu;
+    const bool idle = owner && owner == g_perCpu[cpu].idleProcess;
+    const bool was = __atomic_load_n(&g_idleCpuMask, __ATOMIC_RELAXED) & bit;
+    if (idle == was) return;
+    if (idle) __atomic_or_fetch(&g_idleCpuMask, bit, __ATOMIC_RELEASE);
+    else __atomic_and_fetch(&g_idleCpuMask, ~bit, __ATOMIC_RELEASE);
+}
+
+static uint64_t OnlineCpuMask()
+{
+    const uint32_t count = SmpGetCpuCount();
+    return count >= 64 ? ~uint64_t{0} : (uint64_t{1} << count) - 1;
+}
+
+static void SendKick(uint32_t cpu)
+{
+    const CpuInfo* info = SmpGetCpu(cpu);
+    if (!info || !info->online) return;
+    __atomic_or_fetch(&g_kickPendingMask, uint64_t{1} << cpu, __ATOMIC_RELEASE);
+    ApicSendRescheduleIpi(info->apicId);
+}
+
+// Legacy placement (sched-wake-idle off): the first idle CPU by index.
+static void KickFirstIdleCpu()
+{
+    const uint32_t cpuCount = SmpGetCpuCount();
+    const uint32_t self = SmpCurrentCpuIndex();
+    for (uint32_t i = 0; i < cpuCount; ++i) {
+        if (i == self) continue;
+        Process* cur = g_perCpu[i].currentProcess;
+        if (cur && cur == g_perCpu[i].idleProcess) {
+            const CpuInfo* ci = SmpGetCpu(i);
+            if (ci && ci->online) {
+                SendKick(i); // records the kick for the yield path's in-flight check
+                return;
+            }
+        }
+    }
+}
+
+// Wake an idle CPU for a task just made runnable (affinity/prev are copied
+// by the caller under its reference). A kick already in flight to an idle
+// CPU the task may use takes the queue head, so no further IPI is sent then.
+static void KickIdleFor(int32_t affinity, int prev)
+{
+    const uint32_t cpuCount = SmpGetCpuCount();
+    if (cpuCount <= 1) return;
+    if (!__atomic_load_n(&g_wakeIdle, __ATOMIC_RELAXED) || !g_cpuTopology.count) {
+        KickFirstIdleCpu();
+        return;
+    }
+    const uint32_t self = SmpCurrentCpuIndex();
+    const uint64_t idle = __atomic_load_n(&g_idleCpuMask, __ATOMIC_ACQUIRE) & OnlineCpuMask() &
+                          ~(uint64_t{1} << self);
+    if (!idle) return;
+    const uint64_t allowed = affinity >= 0 && affinity < 64 ? uint64_t{1} << affinity : ~uint64_t{0};
+    const uint64_t pending = __atomic_load_n(&g_kickPendingMask, __ATOMIC_ACQUIRE);
+    uint32_t queued = __atomic_load_n(&g_readyHint, __ATOMIC_RELAXED);
+    if (!queued) queued = 1;
+    if (!SchedKicksNeeded(queued, SchedPopCount(idle & pending & allowed),
+                          SchedPopCount(idle & ~pending & allowed))) {
+        SchedCount(g_wakeCounters.inFlight);
+        return;
+    }
+    SchedIdlePick why{};
+    bool avoided = false;
+    const int cpu = SchedSelectIdleCpu(g_cpuTopology, idle, allowed & ~pending, prev, int(self),
+                                       uint64_t{1} /* BSP: timer housekeeping */, &why, &avoided);
+    switch (why) {
+    case SchedIdlePick::PrevCore: SchedCount(g_wakeCounters.prevCore); break;
+    case SchedIdlePick::IdleCore: SchedCount(g_wakeCounters.idleCore); break;
+    case SchedIdlePick::PrevThread: SchedCount(g_wakeCounters.prevThread); break;
+    case SchedIdlePick::AnyIdle: SchedCount(g_wakeCounters.anyIdle); break;
+    default: SchedCount(g_wakeCounters.none); break;
+    }
+    if (avoided) SchedCount(g_wakeCounters.avoided);
+    if (cpu >= 0) SendKick(uint32_t(cpu));
+}
+
+static void KickIdleCpu(WakeHint hint) { KickIdleFor(hint.affinity, hint.prev); }
+
+bool SchedulerYieldFastMode(int mode)
+{
+    if (mode >= 0) __atomic_store_n(&g_yieldFast, mode != 0, __ATOMIC_RELAXED);
+    return __atomic_load_n(&g_yieldFast, __ATOMIC_RELAXED);
+}
+
+bool SchedulerWakeIdleMode(int mode)
+{
+    if (mode >= 0) __atomic_store_n(&g_wakeIdle, mode != 0, __ATOMIC_RELAXED);
+    return __atomic_load_n(&g_wakeIdle, __ATOMIC_RELAXED);
+}
+
+void SchedulerApplyBootFeatures()
+{
+    struct { const char* name; bool* target; } flags[] = {
+        {"sched-yield-fast", &g_yieldFast}, {"sched-wake-idle", &g_wakeIdle}};
+    for (auto& flag : flags) {
+        const auto value = BootFeatureOverride(flag.name);
+        // Empty = registry default (on). The trial is kept only once applied.
+        const bool on = value.data ? features::Matches(value, "on") : true;
+        __atomic_store_n(flag.target, on, __ATOMIC_RELAXED);
+        if (value.data) BootFeatureApplied(flag.name);
+        SerialPrintf("SCHED: %s=%s%s\n", flag.name, on ? "on" : "off", value.data ? " (boot override)" : "");
+    }
+}
+
+static void SchedulerInitTopology()
+{
+    uint32_t maxLeaf = 0, b = 0, c = 0, d = 0;
+    __asm__ volatile("cpuid" : "=a"(maxLeaf), "=b"(b), "=c"(c), "=d"(d) : "a"(0), "c"(0));
+    uint32_t smtShift = 0;
+    if (maxLeaf >= 0xB) {
+        uint32_t a = 0xB, bb = 0, cc = 0, dd = 0;
+        __asm__ volatile("cpuid" : "+a"(a), "=b"(bb), "+c"(cc), "=d"(dd) : "c"(0));
+        // Level 0 must be the SMT level with a non-zero processor count.
+        if ((bb & 0xFFFF) && ((cc >> 8) & 0xFF) == 1) smtShift = a & 0x1F;
+    }
+    uint32_t ids[SchedCpuSelectMax]{};
+    uint32_t count = SmpGetCpuCount();
+    if (count > SchedCpuSelectMax) count = SchedCpuSelectMax;
+    for (uint32_t i = 0; i < count; ++i) {
+        const CpuInfo* info = SmpGetCpu(i);
+        ids[i] = info ? info->apicId : i << smtShift;
+    }
+    SchedTopologyFromApicIds(g_cpuTopology, ids, count, smtShift);
+    uint32_t cores = 0;
+    for (uint32_t i = 0; i < count; ++i) {
+        bool first = true;
+        for (uint32_t j = 0; j < i; ++j) first &= g_cpuTopology.core[j] != g_cpuTopology.core[i];
+        cores += first;
+    }
+    SerialPrintf("SCHED: topology %u CPUs, %u cores (SMT shift %u)\n", count, cores, smtShift);
+}
+
+void SchedulerYieldStatsRead(SchedulerYieldStats* out, bool reset)
+{
+    if (!out) return;
+    auto copy = [reset](uint64_t& from, uint64_t& to) {
+        to = reset ? __atomic_exchange_n(&from, 0, __ATOMIC_RELAXED) : __atomic_load_n(&from, __ATOMIC_RELAXED);
+    };
+    auto& y = g_yieldCounters; auto& w = g_wakeCounters;
+    copy(y.fastEmpty, out->yield.fastEmpty); copy(y.noPeer, out->yield.noPeer);
+    copy(y.kicked, out->yield.kicked); copy(y.switched, out->yield.switched); copy(y.legacy, out->yield.legacy);
+    copy(w.prevCore, out->wake.prevCore); copy(w.idleCore, out->wake.idleCore);
+    copy(w.prevThread, out->wake.prevThread); copy(w.anyIdle, out->wake.anyIdle);
+    copy(w.none, out->wake.none); copy(w.avoided, out->wake.avoided);
+    copy(w.inFlight, out->wake.inFlight); copy(w.requeueKicks, out->wake.requeueKicks);
+    out->idleMask = __atomic_load_n(&g_idleCpuMask, __ATOMIC_RELAXED);
+    out->kickPendingMask = __atomic_load_n(&g_kickPendingMask, __ATOMIC_RELAXED);
+    out->cpus = g_cpuTopology.count;
+    out->readyHint = __atomic_load_n(&g_readyHint, __ATOMIC_RELAXED);
+    for (uint32_t i = 0; i < g_cpuTopology.count && i < SchedCpuSelectMax; ++i) out->core[i] = g_cpuTopology.core[i];
+}
 
 void SchedulerLockStatsControl(int mode,bool reset){g_lockStats.Control(mode,reset);}
 bool SchedulerLockStatsEnabled(){return g_lockStats.Enabled();}
@@ -1361,11 +1532,20 @@ static bool DrainPostSwitch(uint32_t cpu)
     if (toRequeue)
     {
         uint64_t rlf = SchedLockAcquire(g_readyLock);
-        if (toRequeue->state == ProcessState::Ready)
+        const bool requeued = toRequeue->state == ProcessState::Ready;
+        if (requeued)
             ReadyQueueInsertLocked(toRequeue);
         else
             SchedTrace(toRequeue, STR_REQUEUE_SKIP);
+        const auto hint = SchedulerWakeHint(toRequeue);
         SchedLockRelease(g_readyLock, rlf);
+        // sched-wake-idle: a preempted or yielding task requeued while CPUs
+        // sit idle is pulled by one at once, not at its next periodic tick.
+        if (requeued && __atomic_load_n(&g_wakeIdle, __ATOMIC_RELAXED) &&
+            (__atomic_load_n(&g_idleCpuMask, __ATOMIC_RELAXED) & ~(uint64_t{1} << cpu))) {
+            SchedCount(g_wakeCounters.requeueKicks);
+            KickIdleCpu(hint);
+        }
         ReleaseSchedulerReference(toRequeue, false);
     }
     // First post-switch completion only. No extra ledger charge or ready-lock
@@ -2120,6 +2300,9 @@ static void DoSwitch(Process* oldProc, Process* newProc, bool requeueOld = false
         SchedLockRelease(g_readyLock, runtimeFlags);
     }
     g_perCpu[cpu].currentProcess = newProc;
+    PublishCpuOwner(cpu, newProc);
+    if (newProc != g_perCpu[cpu].idleProcess)
+        __atomic_store_n(&newProc->schedLastCpu, cpu + 1, __ATOMIC_RELAXED);
     {   // Who held this CPU until now, and for how long (one TSC read).
         auto& s = g_perCpu[cpu];
         uint32_t lo, hi; __asm__ volatile("rdtsc" : "=a"(lo), "=d"(hi));
@@ -2240,6 +2423,11 @@ void SchedulerTimerTick(bool allowPreempt, const TimerWakeToken* timerProbe,bool
 {
     if (!g_schedulerRunning)
         return;
+    {   // A reschedule IPI (or any tick) on this CPU consumes its pending kick.
+        const uint32_t kickCpu=ThisCpu();
+        if(kickCpu<64 && (__atomic_load_n(&g_kickPendingMask,__ATOMIC_RELAXED)&(uint64_t{1}<<kickCpu)))
+            __atomic_and_fetch(&g_kickPendingMask,~(uint64_t{1}<<kickCpu),__ATOMIC_RELEASE);
+    }
     const uint64_t timerScheduler=timerProbe?TimerWakeTimingNow():0;
     IdleIrqAccountingPending idleAccounting;
 
@@ -2453,25 +2641,24 @@ void SchedulerTimerTick(bool allowPreempt, const TimerWakeToken* timerProbe,bool
     if (!cur)
         return;
 
-    // A reschedule IPI can arrive at any rate and carries no elapsed tick.
-    // Only the periodic LAPIC timer supplies a 1 ms accounting sample.
-    if (periodicTimer)
+    // CPU time accounting: charge one tick to the running process.
+    // allowPreempt is true when the timer interrupted user mode (ring 3).
+    // Only the periodic 1 ms timer is a tick: reschedule IPIs (more frequent
+    // with sched-wake-idle) must not inflate busy/idle or user/sys ticks.
+    if (periodicTimer && cur != g_perCpu[cpu].idleProcess)
     {
-        if (cur != g_perCpu[cpu].idleProcess)
-        {
-            if (allowPreempt)
-                cur->userTicks++;
-            else
-                cur->sysTicks++;
-            g_perCpu[cpu].busyTicks++;
-            // ITIMER_VIRTUAL/PROF: one load unless a CPU interval timer is armed.
-            if (__builtin_expect(IntervalTimerCpuArmed(), 0))
-                IntervalTimerChargeTick(cur, allowPreempt, 1000000);
-        }
+        if (allowPreempt)
+            cur->userTicks++;
         else
-        {
-            g_perCpu[cpu].idleTicks++;
-        }
+            cur->sysTicks++;
+        g_perCpu[cpu].busyTicks++;
+        // ITIMER_VIRTUAL/PROF: one load unless a CPU interval timer is armed.
+        if (__builtin_expect(IntervalTimerCpuArmed(), 0))
+            IntervalTimerChargeTick(cur, allowPreempt, 1000000);
+    }
+    else if (periodicTimer)
+    {
+        g_perCpu[cpu].idleTicks++;
     }
 
     // Idle — if something became ready, switch to it.
@@ -2665,8 +2852,37 @@ void SchedulerYield()
     DoSwitch(old, next, requeue, /* holdingReadyLock */ true);
 }
 
-void SchedulerUserYield()
+// Is any queued task restricted to `cpu`? Only such a task needs this CPU
+// to yield while other CPUs idle. Caller holds g_readyLock.
+static bool QueuedPinnedToCpuLocked(uint32_t cpu)
 {
+    for (unsigned word = 0; word < sizeof(g_userReady) / sizeof(g_userReady[0]); ++word) {
+        for (uint64_t bits = g_userReady[word]; bits; bits &= bits - 1) {
+            const auto* task = g_pidToProcess[word * 64 + __builtin_ctzll(bits)];
+            if (task && task->magic == PROCESS_MAGIC && task->state == ProcessState::Ready &&
+                __atomic_load_n(&task->cpuAffinity, __ATOMIC_ACQUIRE) == int32_t(cpu))
+                return true;
+        }
+    }
+    return false;
+}
+
+void SchedulerUserYield(const Process* syscallThread)
+{
+    // sched-yield-fast: with nothing queued there is nothing to yield to.
+    // Return without the global ready lock, a switch or a requeue (Linux:
+    // yield on a runqueue holding only the caller is a no-op). A stale zero
+    // only delays a just-queued peer to the next yield, tick or idle kick.
+    // Real-time callers keep the locked path: an exhausted RT budget must
+    // still give the CPU to idle.
+    const bool fast = __atomic_load_n(&g_yieldFast, __ATOMIC_RELAXED);
+    if (fast && ReadyHintEmpty()) {
+        const Process* self = syscallThread ? syscallThread : ProcessCurrent();
+        if (!self || !UserSchedRealtime(SchedulerGetUserPolicy(self).policy)) {
+            SchedCount(g_yieldCounters.fastEmpty);
+            return;
+        }
+    }
     const auto flags = SchedLockAcquire(g_readyLock);
     const auto cpu = ThisCpu();
     auto* current = g_perCpu[cpu].currentProcess;
@@ -2676,27 +2892,60 @@ void SchedulerUserYield()
     }
     const auto sample = RuntimeNow(cpu);
     RuntimeChargeLocked(cpu, sample);
+    // Equal or higher rank only; yield never demotes the caller (no policy
+    // TimesliceExpired/VoluntaryYield call) and keeps its fair-share vruntime.
+    const uint16_t pid = UserPickLocked(cpu);
+    const bool throttled = g_userShapedCount && UserThrottledLocked(cpu, current);
+    const bool peer = pid != SCHED_PID_NONE &&
+        (throttled || UserDispatchRankLocked(cpu, g_pidToProcess[pid]) <= UserDispatchRankLocked(cpu, current));
+    WakeHint peerHint{};
+    if (fast && !throttled) {
+        bool pinnedHere = false;
+        uint32_t idleOthers = 0;
+        if (peer) {
+            peerHint = SchedulerWakeHint(g_pidToProcess[pid]);
+            pinnedHere = peerHint.affinity == int32_t(cpu) || QueuedPinnedToCpuLocked(cpu);
+            uint64_t idle = __atomic_load_n(&g_idleCpuMask, __ATOMIC_ACQUIRE) & OnlineCpuMask() &
+                            ~(uint64_t{1} << cpu);
+            if (peerHint.affinity >= 0 && peerHint.affinity < 64) idle &= uint64_t{1} << peerHint.affinity;
+            idleOthers = SchedPopCount(idle);
+        }
+        const auto action = SchedYieldDecide(peer, pinnedHere, g_schedOps->ReadyCount(g_schedState), idleOthers);
+        if (action != SchedYieldAction::Switch) {
+            SchedLockRelease(g_readyLock, flags);
+            if (action == SchedYieldAction::Kick) {
+                // Every queued task has an idle CPU: make sure one is coming
+                // and keep this CPU (no requeue, no migration). A spinning
+                // caller must not resend an IPI while one is in flight.
+                SchedCount(g_yieldCounters.kicked);
+                const uint64_t inFlight = __atomic_load_n(&g_kickPendingMask, __ATOMIC_ACQUIRE) &
+                                          __atomic_load_n(&g_idleCpuMask, __ATOMIC_ACQUIRE);
+                if (__atomic_load_n(&g_wakeIdle, __ATOMIC_RELAXED) || !inFlight)
+                    KickIdleCpu(peerHint);
+            } else {
+                SchedCount(g_yieldCounters.noPeer);
+            }
+            return;
+        }
+        SchedCount(g_yieldCounters.switched);
+    } else {
+        SchedCount(g_yieldCounters.legacy);
+    }
     Process* next = nullptr;
     if (g_userShapedCount) {
-        const uint16_t pid = UserPickLocked(cpu);
-        const bool throttled = UserThrottledLocked(cpu, current);
-        if (pid != SCHED_PID_NONE &&
-            (throttled || UserDispatchRankLocked(cpu, g_pidToProcess[pid]) <= UserDispatchRankLocked(cpu, current)))
+        if (peer)
             next = PickNextLocked(cpu);
         if (!next && throttled) next = g_perCpu[cpu].idleProcess;
-    } else {
-        const uint16_t pid = UserPickLocked(cpu);
-        if (pid != SCHED_PID_NONE &&
-            UserDispatchRankLocked(cpu, g_pidToProcess[pid]) <= UserDispatchRankLocked(cpu, current)) {
-            PolicyDequeueLocked(pid);
-            next = g_pidToProcess[pid];
-            SchedTrace(next, STR_PICK_RETURN);
-        }
+    } else if (peer) {
+        PolicyDequeueLocked(pid);
+        next = g_pidToProcess[pid];
+        SchedTrace(next, STR_PICK_RETURN);
     }
     if (!next) {
         SchedLockRelease(g_readyLock, flags);
         return;
     }
+    // Tail of its own level: the requeue after the switch takes a fresh order.
     current->state = ProcessState::Ready;
     current->userSchedOrder = current->userSchedService = 0;
     SchedTrace(current, STR_READY_YIELD);
@@ -2859,6 +3108,7 @@ extern "C" void SchedulerSleepMs(uint32_t ms)
 
     RuntimeDispatchLocked(cpu, next);
     g_perCpu[cpu].currentProcess = next;
+    PublishCpuOwner(cpu, next);
     if (g_perCpu[cpu].cpuEnv) {
         g_perCpu[cpu].cpuEnv->currentPid = next->pid;
         g_perCpu[cpu].cpuEnv->currentProcess = reinterpret_cast<uint64_t>(next);
@@ -2933,6 +3183,8 @@ extern "C" void SchedulerSleepMs(uint32_t ms)
 
     SerialPrintf("SCHED: starting scheduler, %u processes ready\n",
                  SchedulerReadyCount());
+    SchedulerInitTopology();
+    SchedulerApplyBootFeatures();
 
     uint32_t cpu = ThisCpu();
 
@@ -2944,6 +3196,7 @@ extern "C" void SchedulerSleepMs(uint32_t ms)
 
     RuntimeDispatchLocked(cpu, first);
     g_perCpu[cpu].currentProcess = first;
+    PublishCpuOwner(cpu, first);
     if (g_perCpu[cpu].cpuEnv) { g_perCpu[cpu].cpuEnv->currentPid = first->pid; g_perCpu[cpu].cpuEnv->currentProcess = reinterpret_cast<uint64_t>(first); }
     
     first->state = ProcessState::Running;
@@ -3003,6 +3256,7 @@ extern "C" void SchedulerSleepMs(uint32_t ms)
 
     RuntimeDispatchLocked(cpu, first);
     g_perCpu[cpu].currentProcess = first;
+    PublishCpuOwner(cpu, first);
     if (g_perCpu[cpu].cpuEnv) { g_perCpu[cpu].cpuEnv->currentPid = first->pid; g_perCpu[cpu].cpuEnv->currentProcess = reinterpret_cast<uint64_t>(first); }
     
     first->state = ProcessState::Running;
