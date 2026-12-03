@@ -3,6 +3,7 @@ static void SchedulerMakeReadyLocked(Process* proc)
     __atomic_store_n(&proc->resumePending, false, __ATOMIC_RELEASE);
     __atomic_store_n(&proc->wakeAfterSwitch, false, __ATOMIC_RELEASE);
     proc->waitingForBlockIo = false;
+    SchedulerCancelHighresBlockLocked(proc);
     proc->state = ProcessState::Ready;
     const uint64_t wakeDeadline=proc->wakeupTick;
     proc->wakeupTick = 0;
@@ -102,6 +103,7 @@ static void SchedulerUnblockInternal(Process* proc, bool continued)
         NotifyParentGroupLocked(proc);
         SchedLockRelease(g_allProcLock, alf);
     }
+    SchedulerCancelHighresBlockLocked(proc);
     if (__atomic_load_n(&proc->runningOnCpu, __ATOMIC_ACQUIRE) != -1)
     {
         // Never enqueue a stack still owned by a CPU. Keep stopped tasks

@@ -389,6 +389,11 @@ struct Process
 
     // Blocking info (e.g. nanosleep wakeup tick)
     uint64_t wakeupTick;        // ApicTickCount() elapsed-ms deadline (0 = N/A)
+    struct HighresWait {
+        Process* task;
+        uint16_t position;      // one-based index in this CPU's ready-lock-protected timer heap
+        uint8_t cpu;
+    } highresWait;
 
     // BRO-176 lost-enqueue diagnostic: a small ring of recent scheduler events
     // touching this process. Each entry packs (tick<<16 | site<<8 | state).

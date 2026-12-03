@@ -42,6 +42,12 @@ void SchedulerBlockIo(Process* proc);
 // its wait records and unwind resources after return, then reach the ordinary
 // kernel-operation boundary. Never use for mutex/ownership-grant waits.
 void SchedulerBlockInterruptible(Process* proc);
+// An exact absolute monotonic deadline, with a legacy tick hint for disabled
+// clock-event admission, transient clock failure or a saturated local queue.
+void SchedulerBlockInterruptibleUntil(Process* proc, uint64_t deadline, uint64_t fallbackTick);
+uint64_t SchedulerHighresEarliest(uint32_t cpu);
+bool SchedulerHighresExpire(uint32_t cpu, uint64_t now);
+void SchedulerHighresDispatchIdle(uint32_t cpu);
 // Like SchedulerBlockInterruptible, but a pending ordinary signal does not
 // refuse the wait (senders still wake it). Only group termination (SIGKILL,
 // a fatal default signal, exit_group) cancels admission and resumes it. For

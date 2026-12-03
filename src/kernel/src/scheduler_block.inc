@@ -47,7 +47,13 @@ static inline void BlockRecordWaitSite(Process* proc, const void* frame)
 // Interruptible: killable, and a deliverable pending signal ends admission.
 enum class BlockMode : uint8_t { Uninterruptible, Killable, Interruptible };
 
-static void SchedulerBlockImpl(Process* proc, BlockMode mode, bool blockIo = false)
+struct BlockDeadline {
+    uint64_t nanoseconds;
+    uint64_t fallbackTick;
+};
+
+static void SchedulerBlockImpl(Process* proc, BlockMode mode, const BlockDeadline* deadline = nullptr,
+                               bool blockIo = false)
 {
     const bool cancellable = mode != BlockMode::Uninterruptible;
     // UAF guard — same rationale as in DoSwitch.
@@ -152,6 +158,11 @@ static void SchedulerBlockImpl(Process* proc, BlockMode mode, bool blockIo = fal
         return;
     }
 
+    if (deadline && !SchedulerArmHighresBlockLocked(proc, deadline->nanoseconds, deadline->fallbackTick)) {
+        SchedLockRelease(g_readyLock, rlf3);
+        BlockRestoreIrq(flags);
+        return;
+    }
     proc->waitingForBlockIo = blockIo;
     proc->state = ProcessState::Blocked;
     SchedTrace(proc, STR_BLOCK);
@@ -178,7 +189,7 @@ __attribute__((noinline)) void SchedulerBlock(Process* proc)
 __attribute__((noinline)) void SchedulerBlockIo(Process* proc)
 {
     BlockRecordWaitSite(proc, __builtin_frame_address(0));
-    SchedulerBlockImpl(proc, BlockMode::Uninterruptible, true);
+    SchedulerBlockImpl(proc, BlockMode::Uninterruptible, nullptr, true);
 }
 
 __attribute__((noinline)) void SchedulerBlockInterruptible(Process* proc)
@@ -188,6 +199,16 @@ __attribute__((noinline)) void SchedulerBlockInterruptible(Process* proc)
     // Leave retains the latch until syscall return; it is not a terminal boundary.
     SchedulerKernelRegionEnter(proc);
     SchedulerBlockImpl(proc, BlockMode::Interruptible);
+    SchedulerKernelRegionLeave(proc);
+}
+
+__attribute__((noinline)) void SchedulerBlockInterruptibleUntil(Process* proc, uint64_t deadline,
+                                                                uint64_t fallbackTick)
+{
+    BlockRecordWaitSite(proc, __builtin_frame_address(0));
+    SchedulerKernelRegionEnter(proc);
+    const BlockDeadline request{deadline, fallbackTick};
+    SchedulerBlockImpl(proc, BlockMode::Interruptible, &request);
     SchedulerKernelRegionLeave(proc);
 }
 

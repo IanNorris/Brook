@@ -75,6 +75,11 @@ void SchedulerKernelRegionLeave(Process* p){--p->kernelRegionDepth;}
 extern "C" void SchedulerYield(){
     ++yields;if(atYield)atYield();g_perCpu[0].currentProcess->state=ProcessState::Running;
 }
+static bool SchedulerArmHighresBlockLocked(Process* p, uint64_t, uint64_t fallbackTick) {
+    p->wakeupTick = fallbackTick;
+    return true;
+}
+static void SchedulerCancelHighresBlockLocked(Process*) {}
 #define BROOK_SCHED_BLOCK_HOST_TEST
 uint64_t ProcessPendingSignals(Process* p){return p->sigPending;}
 #include "../../kernel/src/scheduler_block.inc"

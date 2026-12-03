@@ -54,6 +54,7 @@ void SchedulerMarkTerminated(Process* proc, int waitStatus)
                          static_cast<uint8_t>(ProcessState::Terminated),
                          __ATOMIC_RELEASE);
     }
+    SchedulerCancelHighresBlockLocked(proc);
     ReadyQueueRemoveLocked(proc);
     uint64_t parentFlags = SchedLockAcquire(g_allProcLock);
     ReparentDeadGroupLocked(proc->tgid);

@@ -23,6 +23,8 @@ extern "C" void PlatformPowerResetWatchdogTick(uint64_t now);
 #include "tick_clock.h"
 #include "runtime_accounting.h"
 #include "timer_irq_arrivals.h"
+#include "highres_deadline.h"
+#include "scheduler.h"
 #include "process.h"
 #include "mouse.h"
 
@@ -442,6 +444,53 @@ void TimerWakeTimingComplete(const TimerWakeToken& t,uint64_t scheduler,uint64_t
     g_timerWake.Complete(t,scheduler,runtime,scan,end,candidates,afterBsp,completionCpu);SpinLockRelease(&g_timerWakeLock);
 }
 
+namespace {
+struct HighresLocalClockEvent {
+    uint64_t nextPeriodic = 0;
+    uint64_t programmed = HighresNoDeadline;
+};
+HighresLocalClockEvent g_highresClock[MAX_CPUS];
+bool g_highresRequested = false;
+
+bool ReadHighresClock(uint64_t& now)
+{
+    if (KvmClockAvailable()) return KvmClockReadStableNs(&now);
+    if (!TscClockAvailable()) return false;
+    now = TscClockReadNs();
+    return true;
+}
+
+void ProgramHighres(HighresLocalClockEvent& clock, uint64_t now, uint64_t deadline)
+{
+    clock.programmed = deadline < clock.nextPeriodic ? deadline : clock.nextPeriodic;
+    LapicWrite(LapicReg::TIMER_INIT_CNT, HighresLapicCount(now, clock.programmed, g_timerTicksPerMs));
+}
+}
+
+bool ApicEnableHighresDeadlines()
+{
+    uint64_t now;
+    if (!g_lapicVirt || !g_timerTicksPerMs || !ReadHighresClock(now)) return false;
+    __atomic_store_n(&g_highresRequested, true, __ATOMIC_RELEASE);
+    SerialPuts("features: highres-deadline=on (LAPIC one-shot)\n");
+    return true;
+}
+
+bool ApicReadHighresLocalClock(uint64_t& now)
+{
+    // The ready lock masks IRQs so local mode cannot change under the caller.
+    if (!__atomic_load_n(&g_highresRequested, __ATOMIC_RELAXED)) return false;
+    return g_highresClock[SmpCurrentCpuIndex()].nextPeriodic && ReadHighresClock(now);
+}
+
+void ApicAdvanceHighresDeadline(uint64_t deadline)
+{
+    auto& clock = g_highresClock[SmpCurrentCpuIndex()];
+    uint64_t now;
+    if (deadline < clock.programmed && ReadHighresClock(now))
+        ProgramHighres(clock, now, deadline);
+}
+
 // C handler called from the naked ISR wrapper below.
 // interruptedRip/interruptedCs/interruptedRbp are passed from the naked
 // handler (extracted from the CPU interrupt frame on the stack).
@@ -467,9 +516,43 @@ extern "C" void LapicTimerHandlerInner(uint64_t interruptedRip, uint64_t interru
         }
     }
 
+    bool highresEoi = false;
+    if (__atomic_load_n(&g_highresRequested, __ATOMIC_ACQUIRE)) {
+        const uint32_t cpu = SmpCurrentCpuIndex();
+        auto& clock = g_highresClock[cpu];
+        uint64_t now;
+        if (ReadHighresClock(now)) {
+            const bool first = !clock.nextPeriodic;
+            if (first) {
+                // Switch modes on the original periodic interrupt, preserving
+                // one service tick at handover rather than starting a new one.
+                clock.nextPeriodic = now;
+                LapicWrite(LapicReg::LVT_TIMER, LAPIC_TIMER_VECTOR);
+            }
+            const bool periodic = now >= clock.nextPeriodic;
+            clock.nextPeriodic = HighresNextBoundary(clock.nextPeriodic, now);
+            LapicWrite(LapicReg::EOI, 0);
+            highresEoi = true;
+            const bool ready = SchedulerHighresExpire(cpu, now);
+            uint64_t after = now;
+            ReadHighresClock(after);
+            ProgramHighres(clock, after, SchedulerHighresEarliest(cpu));
+            if (!periodic) {
+                // A deadline IRQ does not add a scheduler tick. In particular
+                // it must not run BSP housekeeping or sample the profiler.
+                if (ready) SchedulerHighresDispatchIdle(cpu);
+                return;
+            }
+        } else if (clock.nextPeriodic) {
+            // A transient pvclock update must not disarm the one-shot. Retain
+            // pending exact deadlines and service the clock again in 1 ms.
+            LapicWrite(LapicReg::TIMER_INIT_CNT, g_timerTicksPerMs);
+        }
+    }
+
     const auto peerProbe=TimerIrqArrivalsObserve(interruptedRip,interruptedCs);
     const auto timerProbe=TimerWakeTimingBegin(interruptedRip,interruptedCs);
-    LapicWrite(LapicReg::EOI, 0);
+    if (!highresEoi) LapicWrite(LapicReg::EOI, 0);
     if (__atomic_load_n(&g_hardLockupNmiRequested, __ATOMIC_RELAXED)) HardLockupTick();
     brook::StallWatchTick(interruptedRip);
     if (SmpCurrentCpuIndex() == 0) SerialDeferredDrain();
@@ -506,7 +589,7 @@ extern "C" void LapicTimerHandlerInner(uint64_t interruptedRip, uint64_t interru
     // it bumps g_timerRateEpoch. Each CPU checks here and reprograms its
     // local LAPIC TIMER_INIT_CNT when stale. Writing TIMER_INIT_CNT during
     // a running periodic timer is safe — it restarts the countdown.
-    if (cpuId < MAX_CPUS_FOR_RATE_CACHE)
+    if (!highresEoi && cpuId < MAX_CPUS_FOR_RATE_CACHE)
     {
         uint32_t curEpoch = g_timerRateEpoch;
         if (g_lastSeenRateEpoch[cpuId] != curEpoch)

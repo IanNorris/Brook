@@ -50,6 +50,7 @@
 #include "wake_scan_handoff.h"
 #include "sched_cpu_select.h"
 #include "boot_features.h"
+#include "highres_deadline.h"
 
 
 // Context switch — implemented in context_switch.S
@@ -350,6 +351,8 @@ static inline uint32_t ThisCpu() { return SmpCurrentCpuIndex(); }
 // Drain per-CPU bookkeeping after context_switch — forward declared, defined below.
 static bool DrainPostSwitch(uint32_t cpu);
 static bool SchedulerConsumeDeferredWake(Process* proc, uint64_t now, bool afterSwitch);
+static void SchedulerMakeReadyLocked(Process* proc);
+static void DoSwitch(Process* oldProc, Process* newProc, bool requeueOld, bool holdingReadyLock);
 
 // Update the per-CPU syscall stack pointer.
 static inline void SetSyscallStack(uint32_t cpuIdx, uint64_t stackTop)
@@ -1842,6 +1845,7 @@ void SchedulerRemoveProcess(Process* proc)
     SchedulerFreePid(proc->pid);
 }
 
+#include "scheduler_highres.inc"
 #include "scheduler_block.inc"
 
 void SchedulerMarkStopped(Process* proc, int signal)
@@ -1849,6 +1853,7 @@ void SchedulerMarkStopped(Process* proc, int signal)
     uint64_t rlf = SchedLockAcquire(g_readyLock);
     if (proc->state != ProcessState::Terminated && !proc->terminalPending)
     {
+        SchedulerCancelHighresBlockLocked(proc);
         proc->state = ProcessState::Stopped;
         proc->stopSignal = static_cast<uint8_t>(signal);
         proc->stopReported = false;

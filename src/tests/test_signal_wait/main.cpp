@@ -44,6 +44,11 @@ static void SchedulerYield(){stateAtYield=g_perCpu[0].currentProcess->state;++yi
 static void SchedulerKernelRegionEnter(Process* p){++p->depth;}
 static void SchedulerKernelRegionLeave(Process* p){--p->depth;}
 [[maybe_unused]] static uint64_t PosixTimerPending(Process*){return timerPending;}
+static bool SchedulerArmHighresBlockLocked(Process* p, uint64_t, uint64_t fallbackTick) {
+    p->wakeupTick = fallbackTick;
+    return true;
+}
+static void SchedulerCancelHighresBlockLocked(Process*) {}
 #define BROOK_SCHED_BLOCK_HOST_TEST
 uint64_t ProcessPendingSignals(Process* p){return p->sigPending;}
 #include "../../kernel/src/scheduler_block.inc"

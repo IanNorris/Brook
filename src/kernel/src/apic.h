@@ -49,6 +49,11 @@ static constexpr uint8_t  LAPIC_TIMER_VECTOR     = 32;
 // Returns false if the LAPIC is absent or init fails.
 bool ApicInit(uint64_t localApicPhysical);
 
+// Optional local LAPIC one-shot multiplexing with the periodic scheduler tick.
+bool ApicEnableHighresDeadlines();
+bool ApicReadHighresLocalClock(uint64_t& now);
+void ApicAdvanceHighresDeadline(uint64_t deadline);
+
 // Send End-of-Interrupt to the LAPIC.  Must be called at the end of every
 // LAPIC-sourced interrupt handler.
 extern "C" void ApicSendEoi();

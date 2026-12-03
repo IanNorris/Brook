@@ -122,8 +122,7 @@ int64_t sys_nanosleep(uint64_t reqAddr, uint64_t remAddr, uint64_t,
         // another event can unblock this process before the sleep expires.
         uint64_t remaining = deadline - now;
         uint64_t ticks = remaining / 1000000ULL + (remaining % 1000000ULL != 0);
-        proc->wakeupTick = ApicTickCount() + ticks;
-        SchedulerBlockInterruptible(proc);
+        SchedulerBlockInterruptibleUntil(proc, deadline, ApicTickCount() + ticks);
         now = ClockNowNs(1);
     }
 
@@ -155,8 +154,13 @@ int64_t sys_clock_nanosleep(uint64_t clockid, uint64_t flags, uint64_t reqAddr,
             if (HasPendingSignals()) return -EINTR;
             const uint64_t remaining = deadline - now;
             const uint64_t ticks = remaining / 1000000ULL + (remaining % 1000000ULL != 0);
-            proc->wakeupTick = ApicTickCount() + ticks;
-            SchedulerBlockInterruptible(proc);
+            const uint64_t tick = ApicTickCount() + ticks;
+            if (clockid == 1) {
+                SchedulerBlockInterruptibleUntil(proc, deadline, tick);
+            } else {
+                proc->wakeupTick = tick;
+                SchedulerBlockInterruptible(proc);
+            }
             // LAPIC ticks and unrelated wakeups are scheduling hints, not
             // evidence that the selected clock's absolute deadline expired.
             now = ClockNowNs(clockid);

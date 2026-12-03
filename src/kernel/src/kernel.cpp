@@ -828,6 +828,16 @@ __attribute__((noreturn)) static void KernelMainBody(brook::BootProtocol* bootPr
         // rendezvous. Decide the elapsed clock before any user process.
         brook::TscClockSelect();
     }
+    {
+        constexpr char flag[] = "highres-deadline";
+        const auto request = brook::BootFeatureOverride(flag);
+        if (request.data) {
+            if (!brook::features::Matches(request, "on") || brook::ApicEnableHighresDeadlines())
+                brook::BootFeatureApplied(flag);
+            else
+                brook::KPrintf("features: %s declined (requires a stable monotonic clock and LAPIC)\n", flag);
+        }
+    }
     brook::BootLogoProgress(40, "SMP");
 
     // Child attachments require the root identity to exist first.

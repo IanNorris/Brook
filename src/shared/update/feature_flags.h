@@ -115,6 +115,8 @@ inline constexpr Flag kFlags[] = {
      Phase::Boot, Platform::Any, Kind::Switch, "on", nullptr, nullptr, 0},
     {"nmi-hard-lockup", "Capture stalled CPUs with the NMI watchdog",
      Phase::Boot, Platform::Any, Kind::Switch, "off", nullptr, nullptr, 0},
+    {"highres-deadline", "Wake short monotonic waits using a high-resolution timer",
+     Phase::Boot, Platform::Any, Kind::Switch, "off", nullptr, nullptr, 0},
     {"scheduler-policy", "Boot scheduler policy (requires the EEVDF module for eevdf)",
      Phase::Boot, Platform::Nvidia, Kind::Choice, "eevdf", nullptr, "rr|eevdf", 0},
     {"nv-glass-vblank-clock", "Phase-lock Wayland frame ticks to NVIDIA Glass flip feedback",

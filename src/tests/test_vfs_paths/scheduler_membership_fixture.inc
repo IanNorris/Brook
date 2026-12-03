@@ -41,6 +41,7 @@ void SchedulerMarkTerminated(Process*,int);
 void InheritSeccompForBirth(Process*, Process*) {assert(g_allProcLock.held);}
 bool ProcessPidPublish(Process*, bool) {assert(g_allProcLock.held);return true;}
 #include "../../kernel/src/scheduler_process_birth.inc"
+void SchedulerCancelHighresBlockLocked(Process*) {assert(g_readyLock.held);}
 #include "../../kernel/src/scheduler_process_terminal.inc"
 
 void test(Process& parent) {

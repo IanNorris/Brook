@@ -1,0 +1,124 @@
+#include <cassert>
+#include <cstdint>
+#include "../../kernel/src/highres_deadline.h"
+
+namespace brook {
+namespace {
+constexpr unsigned MAX_CPUS = 2;
+enum class ProcessState { Running, Blocked, Stopped, Ready };
+struct Process {
+    struct HighresWait { Process* task; uint16_t position; uint8_t cpu; } highresWait{};
+    ProcessState state = ProcessState::Running;
+    uint64_t wakeupTick = 0;
+    int runningOnCpu = -1;
+    unsigned refs = 0;
+    bool pendingWakeup = false;
+    bool wakeAfterSwitch = false;
+};
+struct Cpu { Process* currentProcess; Process* idleProcess; } g_perCpu[MAX_CPUS];
+struct WakeHint {};
+unsigned g_readyLock, cpu, kicks, switches;
+uint64_t clockNow, programmed;
+bool precise = true;
+Process* readyTask;
+
+uint64_t SchedLockAcquire(unsigned& lock, const char* = nullptr) { assert(lock == 0); ++lock; return 512; }
+void SchedLockRelease(unsigned& lock, uint64_t flags) { assert(lock == 1 && flags == 512); --lock; }
+uint32_t ThisCpu() { return cpu; }
+bool ApicReadHighresLocalClock(uint64_t& now) { now = clockNow; return precise; }
+void ApicAdvanceHighresDeadline(uint64_t deadline) { programmed = deadline; }
+void ProcessRef(Process* proc) { ++proc->refs; }
+void ProcessUnref(Process* proc) { assert(proc->refs); --proc->refs; }
+WakeHint SchedulerWakeHint(Process*) { return {}; }
+void KickIdleCpu(WakeHint) { assert(!g_readyLock); ++kicks; }
+bool ReadyHintEmpty() { return readyTask == nullptr; }
+Process* PickNextLocked(uint32_t) { assert(g_readyLock); return readyTask; }
+void DoSwitch(Process*, Process*, bool requeue, bool holding) {
+    assert(!requeue && holding && g_readyLock); ++switches;
+    --g_readyLock; readyTask = nullptr;
+}
+void SchedulerMakeReadyLocked(Process* proc);
+}
+
+#include "../../kernel/src/scheduler_highres.inc"
+
+namespace {
+void SchedulerMakeReadyLocked(Process* proc) {
+    assert(g_readyLock && proc->state == ProcessState::Blocked);
+    SchedulerCancelHighresBlockLocked(proc);
+    proc->state = ProcessState::Ready;
+    readyTask = proc;
+}
+
+bool Arm(Process& proc, uint64_t deadline, uint64_t fallbackTick = 700) {
+    const uint64_t flags = SchedLockAcquire(g_readyLock);
+    const bool sleep = SchedulerArmHighresBlockLocked(&proc, deadline, fallbackTick);
+    if (sleep) proc.state = ProcessState::Blocked;
+    SchedLockRelease(g_readyLock, flags);
+    return sleep;
+}
+
+void Cancel(Process& proc) {
+    const uint64_t flags = SchedLockAcquire(g_readyLock);
+    SchedulerCancelHighresBlockLocked(&proc);
+    SchedLockRelease(g_readyLock, flags);
+}
+}
+}
+
+int main()
+{
+    using namespace brook;
+    assert(HighresNextBoundary(1000, 999) == 1000);
+    assert(HighresNextBoundary(1000, 1000) == 1001000);
+    assert(HighresNextBoundary(1000, 3501000) == 4001000);
+    assert(HighresLapicCount(1000, 11000, 16000) == 160);
+    assert(HighresLapicCount(1000, 800, 16000) == 48);
+    assert(HighresLapicCount(1000, 2000000, 16000) == 16000);
+
+    Process task, idle, later, owned;
+    g_perCpu[0] = {&idle, &idle};
+    clockNow = 200;
+    assert(!Arm(task, 199));
+    assert(Arm(task, 300));
+    assert(Arm(later, 420));
+    assert(programmed == 300 && SchedulerHighresEarliest(0) == 300);
+    assert(task.refs == 1 && !task.wakeupTick);
+    assert(!SchedulerHighresExpire(0, 299));
+
+    cpu = 1;
+    Cancel(task); // e.g. stop, exit or ordinary wake from another CPU
+    assert(SchedulerHighresEarliest(0) == 420 && !task.refs);
+    assert(Arm(task, 310)); // later block on a different CPU
+    assert(!SchedulerHighresExpire(0, 300)); // old hardware IRQ observes no old waiter
+    assert(!SchedulerHighresExpire(0, 310));
+    assert(SchedulerHighresExpire(1, 312));
+    assert(task.state == ProcessState::Ready && !task.refs && kicks == 1);
+    assert(SchedulerHighresEarliest(1) == HighresNoDeadline);
+    SchedulerHighresDispatchIdle(0);
+    assert(switches == 1);
+
+    cpu = 0;
+    owned.runningOnCpu = 0;
+    assert(Arm(owned, 350));
+    assert(!SchedulerHighresExpire(0, 350));
+    assert(owned.state == ProcessState::Blocked && owned.pendingWakeup && owned.wakeAfterSwitch);
+    assert(!owned.refs && SchedulerHighresEarliest(0) == 420);
+    assert(SchedulerHighresExpire(0, 500));
+    assert(!later.refs && SchedulerHighresEarliest(0) == HighresNoDeadline);
+
+    Process queued[129];
+    for (auto& proc : queued) assert(Arm(proc, 5000));
+    assert(queued[127].refs == 1 && !queued[127].wakeupTick);
+    assert(!queued[128].refs && queued[128].wakeupTick == 700);
+    assert(SchedulerHighresExpire(0, 5010));
+    assert(SchedulerHighresEarliest(0) == 5000); // remaining work stays armed after bounded batch
+    unsigned armed = 0;
+    for (auto& proc : queued) {
+        armed += proc.refs;
+        Cancel(proc);
+    }
+    assert(armed == 128 - 16);
+    precise = false;
+    assert(Arm(task, 6000) && task.wakeupTick == 700 && !task.refs);
+}
