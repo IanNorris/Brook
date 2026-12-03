@@ -46,6 +46,7 @@ struct GlassRain {
     uint64_t frameNs;        /* last presented rain frame */
     float time,drawn;        /* what the glass shows: shader time and intensity */
     int owed;                /* a rain frame was asked for and not yet presented */
+    int paused;              /* a fullscreen client has focus: auto mode stays dry on every head */
 };
 
 static inline void glass_rain_init(struct GlassRain *r,int enabled,uint64_t now)
@@ -103,7 +104,9 @@ static inline float glass_rain_target(const struct GlassRain *r)
 {
     if(!r->enabled || r->mode==GLASS_RAIN_OFF)return 0.0f;
     if(r->mode==GLASS_RAIN_FORCED)return r->forced;
-    if(!r->primed)return 0.0f;
+    /* The load a fullscreen game makes is the game's, not the desktop's;
+     * raining on the other head would only cost the game frames. */
+    if(r->paused || !r->primed)return 0.0f;
     float x=(r->load-GLASS_RAIN_LOAD_LOW)/(GLASS_RAIN_LOAD_HIGH-GLASS_RAIN_LOAD_LOW);
     if(x<=0.0f)return 0.0f;
     if(x>1.0f)x=1.0f;
