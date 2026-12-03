@@ -67,7 +67,9 @@ std::atomic<unsigned> indirectReaders{0};
 std::atomic<bool> indirectGate{false};
 bool indirectCheckSingle=false;
 bool indirectFailRead=false;
+unsigned diskWriteCalls=0;
 int writeDisk(brook::Device* device,uint64_t offset,const void* in,uint64_t bytes){
+    ++diskWriteCalls;
     if(offset==failWriteOffset){failWriteOffset=nextFailWriteOffset;nextFailWriteOffset=~uint64_t{0};writeFailureInjected=true;++injectedWriteFailures;return -5;}
     auto& storage=device->priv?*static_cast<std::vector<unsigned char>*>(device->priv):disk;
     if(offset>storage.size() || bytes>storage.size()-offset)return -5;
@@ -982,12 +984,14 @@ int main(int argc,char** argv){
     auto allocateBlock = [](Ext2Mount* mount) {
         KRwLockWriteLock(&g_ext2Lock);
         const uint32_t block = Ext2AllocBlock(mount);
+        if (block) (void)Ext2FinishMutation(mount, 0);
         KRwLockWriteUnlock(&g_ext2Lock);
         return block;
     };
     auto freeBlock = [](Ext2Mount* mount, uint32_t block) {
         KRwLockWriteLock(&g_ext2Lock);
         const bool freed = Ext2FreeBlock(mount, block);
+        if (freed) (void)Ext2FinishMutation(mount, 0);
         KRwLockWriteUnlock(&g_ext2Lock);
         return freed;
     };
@@ -1013,9 +1017,11 @@ int main(int argc,char** argv){
     assert(Ext2FsSync(m)==-5); // report the earlier failed flush once
     // If the worker cannot start, successful writes flush synchronously.
     g_ext2SynchronousFallback=true;periodicFlushes=flushCalls;
-    assert(periodicIo.Write(4096,stableBytes,sizeof(stableBytes)) && !m->backingDirty);
+    assert(periodicIo.Write(4096,stableBytes,sizeof(stableBytes)));
+    assert(!Ext2FinishMutation(m,0) && !m->backingDirty);
     assert(flushCalls==periodicFlushes+1);
-    failFlush=true;assert(!periodicIo.Write(4096,stableBytes,sizeof(stableBytes)) && m->backingDirty);
+    failFlush=true;assert(periodicIo.Write(4096,stableBytes,sizeof(stableBytes)));
+    assert(Ext2FinishMutation(m,0)==-5 && m->backingDirty);
     assert(m->deferredSyncError==-5);failFlush=false;g_ext2SynchronousFallback=false;
     assert(Ext2FsSync(m)==-5 && !m->backingDirty);
     m->syncProbe.errors=0;
@@ -1038,9 +1044,15 @@ int main(int argc,char** argv){
     auto retainedBlock=allocateBlock(m);assert(retainedBlock);
     assert(m->pendingMetaOps==1 && m->bgdtDirty && m->deferredSyncError==-5);
     assert(m->syncProbe.errors==1);
+    const unsigned submittedWrites=diskWriteCalls;
+    assert(Ext2PrepareMutation(m)==-5);
+    assert(!Ext2DevWrite(m,4096,stableBytes,sizeof(stableBytes)));
+    assert(Ext2FsSync(m)==-5 && m->bgdtDirty);
+    assert(diskWriteCalls==submittedWrites);
     failFlush=false;
     assert(Ext2FsSync(m)==-5); // sticky automatic error is reported once
     assert(!m->pendingMetaOps && !m->bgdtDirty);
+    assert(!Ext2PrepareMutation(m) && diskWriteCalls==submittedWrites);
     assert(freeBlock(m,retainedBlock));assert(!Ext2FsSync(m));
     m->syncProbe.autoOps=4096;
     retainedBlock=allocateBlock(m);assert(retainedBlock && m->pendingMetaOps);
