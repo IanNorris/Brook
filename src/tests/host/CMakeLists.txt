@@ -56,10 +56,13 @@ enable_testing()
 
 if(CMAKE_HOST_SYSTEM_NAME STREQUAL "Linux")
     set(GLASS_STRESS_SOURCES "${BROOK_ROOT}/tools/brook-glass-stress-pkg")
+    set(GLASS_STRESS_ABI "${CMAKE_CURRENT_BINARY_DIR}/stress-abi")
+    configure_file("${BROOK_ROOT}/src/shared/brook_sched_run_probe.h"
+        "${GLASS_STRESS_ABI}/brook_sched_run_probe.h" COPYONLY)
     add_executable(test_glass_stress_config
         "${GLASS_STRESS_SOURCES}/test_config.c" "${GLASS_STRESS_SOURCES}/stress.c"
         "${GLASS_STRESS_SOURCES}/stress_metrics.c")
-    target_include_directories(test_glass_stress_config PRIVATE "${BROOK_ROOT}/src/shared")
+    target_include_directories(test_glass_stress_config PRIVATE "${GLASS_STRESS_ABI}")
     target_compile_features(test_glass_stress_config PRIVATE c_std_11)
     target_compile_options(test_glass_stress_config PRIVATE -Wall -Wextra -Werror)
     add_test(NAME test_glass_stress_config COMMAND test_glass_stress_config)
@@ -68,7 +71,7 @@ if(CMAKE_HOST_SYSTEM_NAME STREQUAL "Linux")
         add_executable(brook_glass_stress_headless
             "${GLASS_STRESS_SOURCES}/main.c" "${GLASS_STRESS_SOURCES}/stress.c"
             "${GLASS_STRESS_SOURCES}/stress_metrics.c")
-        target_include_directories(brook_glass_stress_headless PRIVATE "${BROOK_ROOT}/src/shared")
+        target_include_directories(brook_glass_stress_headless PRIVATE "${GLASS_STRESS_ABI}")
         target_compile_features(brook_glass_stress_headless PRIVATE c_std_11)
         target_compile_options(brook_glass_stress_headless PRIVATE -Wall -Wextra -Werror)
         add_test(NAME test_glass_stress_headless
