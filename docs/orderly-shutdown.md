@@ -482,3 +482,28 @@ proof fails the call. Proofs are consumed once, cannot be mapped and do not
 retain the application connection. Closing the portal request or disconnecting
 from the bus releases the hold. Group exit removes any residual hold during
 the shutdown census.
+
+## XSMP checked request handoff
+
+The kernel enables the XSMP pre-close stage only when the init-assigned
+brook-xsmp service registers a live application from an accepted local Unix
+stream. It binds the service and that stream's connector to their exact
+process group incarnations. The X11 window PID and other window
+properties do not participate in this authorization.
+
+The handoff uses the existing checked shutdown request ID. It withholds
+ordinary window closure while session clients prepare and when the service
+has a final protocol message outstanding. The manager must claim the final
+delivery once under the same kernel lock used by Cancel and Close anyway.
+A stale request or a cancel or force that wins before the claim cannot
+authorize Die. After that claim, Cancel has the ordinary close semantics for
+messages already delivered. A manager veto cancels the checked request.
+Manager loss, final-delivery timeout and explicit force let the existing
+close workflow continue. An unregistered session takes the ordinary path.
+
+The libSM adapter uses accepted ICE sockets for registration and drops
+registrations on disconnect. It maps the kernel request to the existing
+save, cancel or Die protocol. Package tests exercise this with real local
+ICE clients and a syscall fixture. The relay QEMU test exercises the real
+kernel ABI with an init-assigned fixture manager. Desktop startup and a real
+application across both layers still require an integration run.

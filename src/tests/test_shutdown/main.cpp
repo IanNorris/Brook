@@ -409,6 +409,89 @@ void TestShutdownInhibitors() {
     closeForceMs=0;
 }
 
+void TestXsmpShutdownHandoff() {
+    current=-1;irreversible=false;acRecovery={};powerRestart=true;tick=6200000;
+    gate=false;jobsBusy=false;dispatching=false;closeForceMs=0;
+    signals=signalCount=0;censusCount=3;
+    App(0,91,"XSMP client");App(1,92,"ordinary app");App(2,93,"XSMP service");
+    appTasks[0].euid=appTasks[1].euid=appTasks[2].euid=1000;
+    appTasks[2].lifecycleRole=ProcessLifecycleRole::Service;
+    census[2].systemService=true;
+    auto& owner=appTasks[2];
+    auto& client=appTasks[0];
+    auto& other=appTasks[1];
+    other.euid=1001;
+    assert(ShutdownXsmpRegister(owner,other)==-1);
+    other.euid=1000;
+    const auto token=ShutdownXsmpRegister(owner,client);
+    assert(token>0 && ShutdownXsmpRegister(other,client)==-16);
+    assert(ShutdownXsmpUnregister(other,token)==-1);
+
+    visible=true;window={};window.id=1;window.incarnation=1001;window.clientPid=92;
+    window.clientIncarnation=other.incarnation;window.focusable=true;
+    const auto initialCloses=closes;
+    const char* veto="a1515151515151515151515151515151";
+    const char* agree="a1616161616161616161616161616161";
+    const char* force="a1717171717171717171717171717171";
+    const char* lost="a1818181818181818181818181818181";
+    const char* cancel="a1919191919191919191919191919191";
+    auto action=[&](const char* request,uint8_t expected) {
+        brook_shutdown_xsmp_request out{};
+        assert(!ShutdownXsmpPoll(owner,out));
+        assert(!strcmp(out.id,request) && out.action==expected);
+    };
+
+    command(veto,"restart","closing");
+    ShutdownCompositorPoll();step();assert(closes==initialCloses && !signalCount);
+    Show(veto,"session_save","waiting for X11 session clients");
+    action(veto,BROOK_SHUTDOWN_XSMP_PREPARE);
+    assert(ShutdownXsmpReply(other,veto,BROOK_SHUTDOWN_XSMP_PREPARED)==-1);
+    assert(ShutdownXsmpReply(owner,agree,BROOK_SHUTDOWN_XSMP_PREPARED)==-2);
+    assert(ShutdownXsmpReply(owner,veto,BROOK_SHUTDOWN_XSMP_DELIVERED)==-22);
+    assert(!ShutdownXsmpReply(owner,veto,BROOK_SHUTDOWN_XSMP_VETO));
+    action("",BROOK_SHUTDOWN_XSMP_IDLE);
+    step();command(veto,"power_status","cancelled");assert(closes==initialCloses);
+
+    command(agree,"restart","closing");
+    action(agree,BROOK_SHUTDOWN_XSMP_PREPARE);
+    assert(ShutdownXsmpReply(owner,veto,BROOK_SHUTDOWN_XSMP_PREPARED)==-2);
+    assert(!ShutdownXsmpReply(owner,agree,BROOK_SHUTDOWN_XSMP_PREPARED));
+    action(agree,BROOK_SHUTDOWN_XSMP_COMMIT);
+    ShutdownCompositorPoll();assert(closes==initialCloses);
+    assert(ShutdownXsmpReply(owner,agree,BROOK_SHUTDOWN_XSMP_DELIVERED)==-22);
+    assert(!ShutdownXsmpReply(owner,agree,BROOK_SHUTDOWN_XSMP_CLAIM_COMMIT));
+    assert(ShutdownXsmpReply(owner,agree,BROOK_SHUTDOWN_XSMP_CLAIM_COMMIT)==-22);
+    assert(!ShutdownXsmpReply(owner,agree,BROOK_SHUTDOWN_XSMP_DELIVERED));
+    action("",BROOK_SHUTDOWN_XSMP_IDLE);
+    ShutdownCompositorPoll();assert(closes==initialCloses+1);
+    command(agree,"cancel","closing");step();
+
+    command(cancel,"restart","closing");
+    assert(!ShutdownXsmpReply(owner,cancel,BROOK_SHUTDOWN_XSMP_PREPARED));
+    action(cancel,BROOK_SHUTDOWN_XSMP_COMMIT);
+    command(cancel,"cancel","closing");
+    assert(ShutdownXsmpReply(owner,cancel,BROOK_SHUTDOWN_XSMP_CLAIM_COMMIT)==-2);
+    step();assert(closes==initialCloses+1);
+
+    command(force,"restart","closing");
+    action(force,BROOK_SHUTDOWN_XSMP_PREPARE);
+    command(force,"force_apps","closing");
+    action("",BROOK_SHUTDOWN_XSMP_IDLE);
+    assert(ShutdownXsmpReply(owner,force,BROOK_SHUTDOWN_XSMP_PREPARED)==-2);
+    ShutdownCompositorPoll();assert(closes==initialCloses+2);
+    command(force,"cancel","closing");step();
+
+    command(lost,"restart","closing");
+    action(lost,BROOK_SHUTDOWN_XSMP_PREPARE);
+    ++owner.incarnation; // same PID, new process incarnation
+    ++census[2].groupIncarnation;
+    assert(ShutdownXsmpReply(owner,lost,BROOK_SHUTDOWN_XSMP_PREPARED)==-1);
+    step();assert(xsmpCount==0);
+    ShutdownCompositorPoll();assert(closes==initialCloses+3);
+    command(lost,"cancel","closing");step();
+    current=-1;visible=false;censusCount=0;
+}
+
 // 2 Dec (Ian): a restart from the desktop power menu holds until the user presses
 // "Close anyway" or Cancel; only remote/agent/system requests force close after 15 s.
 // X11 windows (an X client behind the shared Xwayland) count as window owners.
@@ -724,6 +807,7 @@ step();assert(!signals&&!syncs&&!gate);
     TestPowerMenuTrial();
     TestCloseTimeoutAndTakeover();
     TestShutdownInhibitors();
+    TestXsmpShutdownHandoff();
     TestOriginPolicy();
     // Never execute the host's actual power I/O from this native fixture.
     std::puts("SHUTDOWN_COORDINATOR PASS");

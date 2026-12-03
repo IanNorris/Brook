@@ -41,7 +41,8 @@ in pkgs.runCommandCC "brook-session-dbus-1" {
   cp ${./xsmp-session.h} xsmp-session.h
   $CC -std=c11 -O2 -Wall -Wextra -Werror -I. \
     ${./xsmp-shutdown.c} ${./xsmp-session.c} ${./test_xsmp_transport.c} \
-    $(pkg-config --cflags --libs ice sm) -o test-xsmp-transport
+    $(pkg-config --cflags --libs ice sm) -Wl,--wrap=syscall -o test-xsmp-transport
   ./test-xsmp-transport
+  ./test-xsmp-transport --brook
   $out/bin/brook-dbus --version
 ''

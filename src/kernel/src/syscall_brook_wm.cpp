@@ -621,34 +621,45 @@ constexpr VnodeOps shutdownPeerProofOps = [] {
     return ops;
 }();
 
-bool ShutdownProxy(const Process& proc) {
+bool ShutdownProgram(const Process& proc, const char* basename) {
     const char* name=proc.exePath;
     for(const char* p=name;*p;++p)if(*p=='/')name=p+1;
-    return !strcmp(name,"xdg-dbus-proxy") && !proc.pidNamespaceIds.Active();
+    return !strcmp(name,basename) && !proc.pidNamespaceIds.Active();
 }
 
-int64_t MintShutdownPeerProof(Process* proxy,uint64_t fd) {
-    if(!ShutdownProxy(*proxy))return -EPERM;
+bool ShutdownProxy(const Process& proc) {
+    return ShutdownProgram(proc,"xdg-dbus-proxy");
+}
+
+int AcceptedShutdownPeer(Process* caller, uint64_t fd, uint16_t& pid, uint64_t& incarnation) {
     if(fd>=MAX_FDS)return -EBADF;
-    KernelOperationGuard operation(proxy);
-    FdRef socketRef(proxy,static_cast<int>(fd));
+    FdRef socketRef(caller,static_cast<int>(fd));
     if(!socketRef || socketRef->type!=FdType::UnixSocket || !socketRef->handle)return -EBADF;
     auto* socket=static_cast<UnixSocketData*>(socketRef->handle);
-    // Capture the actual connector, not an asserted PID or app ID. The raw
-    // socket stays with the proxy, and the proof cannot extend its lifetime.
+    // The credential snapshot belongs to the connector at accept time.
     SpinLockAcquire(&g_unixRegistryLock);
     const bool accepted=socket->state==UnixSocketData::State::Connected &&
         socket->acceptedEndpoint && socket->socketType==1;
     const auto peer=socket->peerCredentials;
-    const auto incarnation=socket->peerIncarnation;
+    incarnation=socket->peerIncarnation;
     SpinLockRelease(&g_unixRegistryLock);
     if(!accepted || peer.raw.pid<=0 || peer.raw.pid>0xffff || !incarnation)return -EPERM;
+    pid=static_cast<uint16_t>(peer.raw.pid);
+    return 0;
+}
+
+int64_t MintShutdownPeerProof(Process* proxy,uint64_t fd) {
+    if(!ShutdownProxy(*proxy))return -EPERM;
+    KernelOperationGuard operation(proxy);
+    uint16_t pid=0;
+    uint64_t incarnation=0;
+    if(const int error=AcceptedShutdownPeer(proxy,fd,pid,incarnation))return error;
     auto* proof=static_cast<ShutdownPeerProof*>(kmalloc(sizeof(ShutdownPeerProof)));
     if(!proof)return -ENOMEM;
     auto* node=static_cast<Vnode*>(kmalloc(sizeof(Vnode)));
     if(!node){kfree(proof);return -ENOMEM;}
     *proof={static_cast<uint16_t>(proxy->tgid?proxy->tgid:proxy->pid),
-            static_cast<uint16_t>(peer.raw.pid),UnixCurrentIncarnation(proxy),incarnation,false};
+            pid,UnixCurrentIncarnation(proxy),incarnation,false};
     *node={};
     node->type=VnodeType::File;
     node->ops=&shutdownPeerProofOps;
@@ -688,6 +699,33 @@ int64_t AcquireProxiedShutdownHold(Process* issuer,uint64_t fd,uint64_t sender,c
     ProcessUnref(client);
     return result;
 }
+
+int64_t ShutdownXsmpOperation(Process* caller,uint64_t op,uint64_t value,uint64_t text) {
+    if(caller->lifecycleRole!=ProcessLifecycleRole::Service || !ShutdownProgram(*caller,"brook-xsmp"))
+        return -EPERM;
+    if(op==BROOK_SHUTDOWN_XSMP_UNREGISTER)return ShutdownXsmpUnregister(*caller,value);
+    if(op==BROOK_SHUTDOWN_XSMP_POLL) {
+        brook_shutdown_xsmp_request request{};
+        if(const int error=ShutdownXsmpPoll(*caller,request))return error;
+        return CopyToUser(value,&request,sizeof(request)) ? 0 : -EFAULT;
+    }
+    if(op==BROOK_SHUTDOWN_XSMP_REPLY) {
+        char id[33];
+        if(const int error=CopyUserCStringResult(text,id,sizeof(id)))return error;
+        return ShutdownXsmpReply(*caller,id,value);
+    }
+    KernelOperationGuard operation(caller);
+    uint16_t pid=0;
+    uint64_t incarnation=0;
+    if(const int error=AcceptedShutdownPeer(caller,value,pid,incarnation))return error;
+    Process* peer=SchedulerFindProcessReference(pid);
+    if(!peer)return -ESRCH;
+    const int64_t result=peer->incarnation==incarnation && peer->state!=ProcessState::Terminated ?
+        ShutdownXsmpRegister(*caller,*peer) : -ESRCH;
+    ProcessUnref(peer);
+    return result;
+}
+
 }
 
 int64_t sys_brook_shutdown_inhibit(uint64_t op,uint64_t value,uint64_t text,
@@ -697,6 +735,8 @@ int64_t sys_brook_shutdown_inhibit(uint64_t op,uint64_t value,uint64_t text,
     if(!caller)return -ESRCH;
     if(op==BROOK_SHUTDOWN_INHIBIT_MINT_PEER)return MintShutdownPeerProof(caller,value);
     if(caller->userNamespace || caller->pidNamespaceIds.Active())return -EPERM;
+    if(op>=BROOK_SHUTDOWN_XSMP_REGISTER && op<=BROOK_SHUTDOWN_XSMP_REPLY)
+        return ShutdownXsmpOperation(caller,op,value,text);
     if(op==BROOK_SHUTDOWN_INHIBIT_RELEASE)return ShutdownReleaseInhibitor(*caller,value);
     if((op!=BROOK_SHUTDOWN_INHIBIT_ACQUIRE && op!=BROOK_SHUTDOWN_INHIBIT_ACQUIRE_PROXIED) ||
        value>0xffffu)return -EINVAL;

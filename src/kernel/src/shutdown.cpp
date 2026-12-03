@@ -54,6 +54,11 @@ struct Operation {
     // superseded: a forced restart took this stuck request over (reported as cancelled).
     bool autoForced,superseded;
     uint64_t nextForceSignal,closingSince;
+    // A session gate belongs to this existing checked request, not to a
+    // separate desktop shutdown transaction.
+    uint8_t xsmpAction;
+    bool xsmpCommitClaimed;
+    uint64_t xsmpDeadline;
     // syncFailed: Failed came from the final sync (an explicit retry may
     // repeat it). retry/forced: the explicit desktop actions after Failed.
     bool syncFailed,retry,forced,forcedReset;
@@ -90,6 +95,12 @@ struct Inhibitor {
 };
 Inhibitor inhibitors[64]{};
 uint64_t lastInhibitorToken=0;
+struct XsmpPeer { uint64_t token; ClientIdentity identity; };
+XsmpPeer xsmpPeers[64]{};
+ClientIdentity xsmpOwner{};
+uint64_t lastXsmpToken=0;
+uint32_t xsmpCount=0;
+constexpr uint64_t XsmpCommitWaitMs=2000;
 // Reserve the target under the same lock as registration. Do not hold it
 // across signal delivery, which may wake a task through the scheduler.
 ClientIdentity pendingAutomaticSignal{};
@@ -167,8 +178,13 @@ bool GroupInCensus(ClientIdentity group) {
 bool CanForceAppsLocked(const Operation& op) {
     return op.phase==Phase::Closing && !op.cancel && (!op.forceRequested || op.autoForced);
 }
+bool XsmpWaitingLocked(const Operation& op) {
+    return xsmpCount && op.phase==Phase::Closing && !op.cancel && !op.forceRequested &&
+        op.xsmpAction!=BROOK_SHUTDOWN_XSMP_IDLE;
+}
 void BeginClosing(Operation& op) {
     op.phase=Phase::Closing;
+    op.xsmpAction=xsmpCount ? BROOK_SHUTDOWN_XSMP_PREPARE : BROOK_SHUTDOWN_XSMP_IDLE;
     op.closingSince=ApicTickCount();
     op.nextForceSignal=op.closingSince+ForceAppsGraceMs;
 }
@@ -212,7 +228,10 @@ void FinishSync(int index,int error) {
     SetPhase(index,error?Phase::Failed:Phase::Ready,error);
 }
 uint32_t Census(uint32_t* applications) {
-    SpinLockAcquire(&lock);const uint64_t cutoff=lastInhibitorToken;SpinLockRelease(&lock);
+    SpinLockAcquire(&lock);
+    const uint64_t cutoff=lastInhibitorToken,xsmpCutoff=lastXsmpToken;
+    const auto censusXsmpOwner=xsmpOwner;
+    SpinLockRelease(&lock);
     uint32_t total=0;uint64_t begin=0,end=0;
     const auto count=SchedulerSnapshotDebugTasks(tasks,MAX_PROCESSES,&total,&begin,&end);taskCount=count;
     if(total>count){*applications=MAX_PROCESSES;return MAX_PROCESSES;}
@@ -221,6 +240,23 @@ uint32_t Census(uint32_t* applications) {
         if(!hold.token || hold.token>cutoff ||
            (GroupInCensus(hold.client) && GroupInCensus(hold.issuer)))continue;
         SpinLockAcquire(&lock);if(entry.token==hold.token)entry={};SpinLockRelease(&lock);
+    }
+    if(censusXsmpOwner.incarnation) {
+        const bool ownerAlive=GroupInCensus(censusXsmpOwner);
+        for(auto& entry:xsmpPeers) {
+            SpinLockAcquire(&lock);
+            const auto peer=entry;
+            SpinLockRelease(&lock);
+            if(!peer.token || peer.token>xsmpCutoff || (ownerAlive && GroupInCensus(peer.identity)))continue;
+            SpinLockAcquire(&lock);
+            bool emptied=false;
+            if(entry.token==peer.token) {
+                entry={};
+                if(!--xsmpCount){xsmpOwner={};emptied=true;}
+            }
+            SpinLockRelease(&lock);
+            if(emptied)CompositorWake();
+        }
     }
     uint32_t users=0;*applications=0;
     for(uint32_t i=0;i<count;++i)if(!tasks[i].kernel&&tasks[i].state!=ProcessState::Terminated) {
@@ -387,6 +423,7 @@ void UpdateClosing(int selected,bool captured,uint32_t windows,uint32_t apps,uin
     const bool automatic=op.autoForced;
     const bool interactive=ShutdownOriginInteractive(op.origin);
     const bool forceAvailable=CanForceAppsLocked(op);
+    const bool xsmpWaiting=XsmpWaitingLocked(op);
     const uint64_t signalAt=op.nextForceSignal;
     const uint64_t autoAt=AutoForceLocked(op)&&!forceRequested&&!op.cancel ? op.closingSince+closeForceMs : 0;
     SpinLockRelease(&lock);
@@ -415,7 +452,11 @@ void UpdateClosing(int selected,bool captured,uint32_t windows,uint32_t apps,uin
     ShutdownBlockerReport r{};CollectBlockers(false,owners,ownerCount,r);
     Text t{r.status,sizeof(r.status)};const char* stage="waiting";
     t.put("Closing apps - ");
-    if(r.listed && r.entries[0].inhibited && (!forceRequested||automatic)) {
+    if(xsmpWaiting) {
+        stage="session_save";
+        t.put("waiting for X11 session clients");
+        if(forceAvailable)t.put("; Close anyway or Cancel");
+    }else if(r.listed && r.entries[0].inhibited && (!forceRequested||automatic)) {
         stage="inhibited";
         t.put("waiting for ");
         PutBlockers(t,r,3);
@@ -528,8 +569,13 @@ void Worker(void*) {
                 const uint64_t now=ApicTickCount();
                 SpinLockAcquire(&lock);
                 const bool timedOut=CloseTimedOutLocked(selected,now);
-                if(timedOut){auto& cur=operations[selected];cur.forceRequested=true;cur.autoForced=true;cur.nextForceSignal=now;}
+                auto& cur=operations[selected];
+                if(timedOut){cur.forceRequested=true;cur.autoForced=true;cur.nextForceSignal=now;}
+                const bool deliverTimedOut=current==selected && XsmpWaitingLocked(cur) &&
+                    cur.xsmpAction==BROOK_SHUTDOWN_XSMP_COMMIT && now>=cur.xsmpDeadline;
+                if(deliverTimedOut)cur.xsmpAction=BROOK_SHUTDOWN_XSMP_IDLE;
                 SpinLockRelease(&lock);
+                if(deliverTimedOut){KLog("shutdown: XSMP completion timed out");CompositorWake();}
                 if(timedOut)KLog("shutdown: apps did not close within %u s; force closing them",unsigned(closeForceMs/1000));
             }
             ForceCloseApps(selected,ApicTickCount());
@@ -703,6 +749,113 @@ int ShutdownReleaseInhibitor(const Process& issuer,uint64_t token) {
     SpinLockRelease(&lock);
     return -2;
 }
+int64_t ShutdownXsmpRegister(const Process& owner,const Process& client) {
+    const auto service=Group(owner),target=Group(client);
+    if(!service.incarnation || !target.incarnation || !target.pid || client.isKernelThread ||
+       client.lifecycleRole==ProcessLifecycleRole::Service || owner.euid!=client.euid)
+        return -1;
+
+    SpinLockAcquire(&lock);
+    const auto previous=xsmpOwner;
+    if(xsmpCount && !SameClient(previous,service)) {
+        SpinLockRelease(&lock);
+        // Access the scheduler outside the shutdown lock. A restarted
+        // service may replace a dead registration before the next census.
+        if(SchedulerCountTasks(static_cast<uint16_t>(previous.pid),previous.incarnation))return -16;
+        SpinLockAcquire(&lock);
+        if(SameClient(xsmpOwner,previous)) {
+            memset(xsmpPeers,0,sizeof(xsmpPeers));
+            xsmpCount=0;
+            xsmpOwner={};
+        }
+    }
+    if(irreversible || (current>=0 && operations[current].phase==Phase::Closing) ||
+       (xsmpCount && !SameClient(xsmpOwner,service))) {
+        SpinLockRelease(&lock);
+        return -16;
+    }
+    for(auto& peer:xsmpPeers)if(!peer.token) {
+        peer={++lastXsmpToken,target};
+        xsmpOwner=service;
+        ++xsmpCount;
+        const auto token=peer.token;
+        SpinLockRelease(&lock);
+        return static_cast<int64_t>(token);
+    }
+    SpinLockRelease(&lock);
+    return -28;
+}
+
+int ShutdownXsmpUnregister(const Process& owner,uint64_t token) {
+    SpinLockAcquire(&lock);
+    if(!SameClient(xsmpOwner,Group(owner))) {
+        SpinLockRelease(&lock);
+        return -1;
+    }
+    for(auto& peer:xsmpPeers)if(peer.token && peer.token==token) {
+        peer={};
+        if(!--xsmpCount)xsmpOwner={};
+        SpinLockRelease(&lock);
+        CompositorWake();
+        return 0;
+    }
+    SpinLockRelease(&lock);
+    return -2;
+}
+
+int ShutdownXsmpPoll(const Process& owner,brook_shutdown_xsmp_request& out) {
+    SpinLockAcquire(&lock);
+    if(xsmpCount && !SameClient(xsmpOwner,Group(owner))) {
+        SpinLockRelease(&lock);
+        return -1;
+    }
+    if(current>=0 && admissionReady && XsmpWaitingLocked(operations[current])) {
+        const auto& op=operations[current];
+        memcpy(out.id,op.id,sizeof(out.id));
+        out.action=op.xsmpAction;
+        out.restart=op.restart;
+    }
+    SpinLockRelease(&lock);
+    return 0;
+}
+
+int ShutdownXsmpReply(const Process& owner,const char* id,uint64_t disposition) {
+    SpinLockAcquire(&lock);
+    if(!SameClient(xsmpOwner,Group(owner))) {
+        SpinLockRelease(&lock);
+        return -1;
+    }
+    if(current<0 || strcmp(operations[current].id,id) ||
+       !admissionReady || !XsmpWaitingLocked(operations[current])) {
+        SpinLockRelease(&lock);
+        return -2;
+    }
+    auto& op=operations[current];
+    if(op.xsmpAction==BROOK_SHUTDOWN_XSMP_PREPARE && disposition==BROOK_SHUTDOWN_XSMP_PREPARED) {
+        op.xsmpAction=BROOK_SHUTDOWN_XSMP_COMMIT;
+        op.xsmpDeadline=ApicTickCount()+XsmpCommitWaitMs;
+    }else if(op.xsmpAction==BROOK_SHUTDOWN_XSMP_PREPARE && disposition==BROOK_SHUTDOWN_XSMP_VETO) {
+        op.cancel=true;
+    }else if(op.xsmpAction==BROOK_SHUTDOWN_XSMP_COMMIT &&
+             disposition==BROOK_SHUTDOWN_XSMP_CLAIM_COMMIT &&
+             !op.xsmpCommitClaimed && ApicTickCount()<op.xsmpDeadline) {
+        // Serialize the irreversible protocol send against desktop cancel
+        // and force, which both take this same lock.
+        op.xsmpCommitClaimed=true;
+    }else if(op.xsmpAction==BROOK_SHUTDOWN_XSMP_COMMIT &&
+             disposition==BROOK_SHUTDOWN_XSMP_DELIVERED && op.xsmpCommitClaimed) {
+        op.xsmpAction=BROOK_SHUTDOWN_XSMP_IDLE;
+    }else {
+        SpinLockRelease(&lock);
+        return -22;
+    }
+    SpinLockRelease(&lock);
+    if(disposition==BROOK_SHUTDOWN_XSMP_VETO)KLog("shutdown: X11 session client cancelled the request");
+    CompositorMarkDirty();
+    CompositorWake();
+    return 0;
+}
+
 void ShutdownConfigure() {
     PlatformPowerConfigure();
     if (auto* file=VfsOpen("/etc/shutdown-force-close-seconds",VFS_O_STREAM)) {
@@ -1140,7 +1293,9 @@ bool ShutdownReadyForManualPowerOff() {
     return ready;
 }
 void ShutdownCompositorPoll() {
-    SpinLockAcquire(&lock);const int selected=current;const bool closing=selected>=0&&operations[selected].phase==Phase::Closing&&!operations[selected].cancel&&admissionReady;
+    SpinLockAcquire(&lock);const int selected=current;const bool closing=selected>=0&&
+        operations[selected].phase==Phase::Closing&&!operations[selected].cancel&&
+        admissionReady&&!XsmpWaitingLocked(operations[selected]);
     if(closing)closePolling=true;
     const bool capture=closing&&!closeCaptured;SpinLockRelease(&lock);if(!closing)return;
     WmDebugWindow windows[WM_MAX_WINDOWS];uint64_t tick=0;const auto count=WmSnapshotDebugWindows(windows,WM_MAX_WINDOWS,&tick);

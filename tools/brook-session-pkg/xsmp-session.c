@@ -1,9 +1,16 @@
 #define _GNU_SOURCE
 #include "xsmp-session.h"
+#include "shutdown_inhibit_abi.h"
 
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <unistd.h>
+
+static long brook_xsmp(unsigned operation, unsigned long value, const char *id)
+{
+    return syscall(BROOK_SYS_SHUTDOWN_INHIBIT, (long)operation, value, id, 0L, 0L, 0L);
+}
 
 static Bool same_uid_already_checked(char *host)
 {
@@ -77,6 +84,12 @@ static void save_done(SmsConn sm, SmPointer context, Bool success)
     struct xsmp_connection *connection = context;
     if (connection->initializing) {
         connection->initializing = false;
+        if (connection->owner->brook_enabled) {
+            const long token = brook_xsmp(BROOK_SHUTDOWN_XSMP_REGISTER,
+                                         (unsigned long)IceConnectionNumber(connection->ice), NULL);
+            if (token > 0)
+                connection->brook_token = (uint64_t)token;
+        }
         SmsSaveComplete(sm);
         return;
     }
@@ -152,6 +165,8 @@ static Status new_client(SmsConn sm, SmPointer context, unsigned long *mask,
 static void forget_connection(struct xsmp_connection *connection)
 {
     xsmp_disconnect(&connection->owner->shutdown, connection->peer);
+    if (connection->brook_token)
+        brook_xsmp(BROOK_SHUTDOWN_XSMP_UNREGISTER, (unsigned long)connection->brook_token, NULL);
     SmsConn sm = connection->sm;
     *connection = (struct xsmp_connection){0};
     if (sm)
@@ -266,7 +281,8 @@ bool xsmp_session_begin(struct xsmp_session *session, uint64_t generation)
     unsigned count = 0;
     for (unsigned i = 0; i < XSMP_CLIENT_LIMIT; ++i) {
         const struct xsmp_connection *connection = &session->connection[i];
-        if (connection->registered && !connection->closed && !connection->initializing)
+        if (connection->registered && !connection->closed && !connection->initializing &&
+            (!session->brook_enabled || connection->brook_token))
             peers[count++] = connection->peer;
     }
     return xsmp_begin(&session->shutdown, generation, peers, count);
@@ -294,4 +310,63 @@ void xsmp_session_dispatch(struct xsmp_session *session)
             break;
         }
     }
+}
+
+void xsmp_session_enable_brook(struct xsmp_session *session)
+{
+    session->brook_enabled = true;
+}
+
+static void cancel_brook_attempt(struct xsmp_session *session)
+{
+    if (!session->brook_attempt[0])
+        return;
+    xsmp_finish(&session->shutdown, session->shutdown.generation, false);
+    xsmp_session_dispatch(session);
+    session->brook_attempt[0] = 0;
+}
+
+bool xsmp_session_poll_brook(struct xsmp_session *session)
+{
+    struct brook_shutdown_xsmp_request request = {0};
+    if (!session->brook_enabled)
+        return false;
+    if (brook_xsmp(BROOK_SHUTDOWN_XSMP_POLL, (unsigned long)&request, NULL) < 0) {
+        cancel_brook_attempt(session);
+        return false;
+    }
+    if (strcmp(session->brook_attempt, request.id) != 0)
+        cancel_brook_attempt(session);
+    if (request.action == BROOK_SHUTDOWN_XSMP_IDLE)
+        return true;
+
+    struct xsmp_shutdown *shutdown = &session->shutdown;
+    if (!session->brook_attempt[0]) {
+        if (request.action != BROOK_SHUTDOWN_XSMP_PREPARE ||
+            !xsmp_session_begin(session, shutdown->generation + 1))
+            return false;
+        memcpy(session->brook_attempt, request.id, sizeof(request.id));
+    }
+    xsmp_session_dispatch(session);
+    if (request.action == BROOK_SHUTDOWN_XSMP_PREPARE) {
+        if (shutdown->state == XSMP_CANCEL_REQUIRED) {
+            brook_xsmp(BROOK_SHUTDOWN_XSMP_REPLY, BROOK_SHUTDOWN_XSMP_VETO, request.id);
+            cancel_brook_attempt(session);
+        } else if (shutdown->state == XSMP_READY) {
+            if (brook_xsmp(BROOK_SHUTDOWN_XSMP_REPLY, BROOK_SHUTDOWN_XSMP_PREPARED, request.id) < 0)
+                cancel_brook_attempt(session);
+        }
+        return true;
+    }
+
+    if (request.action != BROOK_SHUTDOWN_XSMP_COMMIT || shutdown->state != XSMP_READY)
+        return false;
+    if (brook_xsmp(BROOK_SHUTDOWN_XSMP_REPLY, BROOK_SHUTDOWN_XSMP_CLAIM_COMMIT, request.id) < 0) {
+        cancel_brook_attempt(session);
+        return false;
+    }
+    xsmp_finish(shutdown, shutdown->generation, true);
+    xsmp_session_dispatch(session);
+    session->brook_attempt[0] = 0;
+    return brook_xsmp(BROOK_SHUTDOWN_XSMP_REPLY, BROOK_SHUTDOWN_XSMP_DELIVERED, request.id) == 0;
 }

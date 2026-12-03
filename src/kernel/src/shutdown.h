@@ -42,6 +42,10 @@ constexpr unsigned ShutdownInhibitReasonBytes=BROOK_SHUTDOWN_INHIBIT_REASON_BYTE
 // Positive token or negative errno. Both registered process groups must stay alive.
 int64_t ShutdownAcquireInhibitor(const Process& issuer,const Process& client,const char* reason);
 int ShutdownReleaseInhibitor(const Process& issuer,uint64_t token);
+int64_t ShutdownXsmpRegister(const Process& owner, const Process& client);
+int ShutdownXsmpUnregister(const Process& owner, uint64_t token);
+int ShutdownXsmpPoll(const Process& owner, brook_shutdown_xsmp_request& out);
+int ShutdownXsmpReply(const Process& owner, const char* id, uint64_t disposition);
 // Any verb with an explicit origin (used for the verbs that start a request).
 void ShutdownCommandFrom(const char* id,const char* verb,char state[24],int* error,ShutdownOrigin origin);
 void ShutdownRestartFromPowerMenu();
