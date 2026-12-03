@@ -118,6 +118,14 @@ static void frames(void){
         }
     }
     assert(started && prev>0.99f);
+    /* A focused fullscreen client pauses auto rain: one dry frame clears the
+     * drops, then nothing until it loses focus. Forced rain is unaffected. */
+    r.paused=1;
+    assert(glass_rain_frame(&r,61*S,1)==1 && r.drawn==0.0f);glass_rain_presented(&r,61*S);
+    n=0;for(uint64_t t=61*S+16*MS;t<62*S;t+=16*MS){glass_rain_feed(&r,t,1.0f);n+=glass_rain_frame(&r,t,1);}
+    assert(n==0);
+    r.paused=0;assert(glass_rain_frame(&r,62*S,1)==1 && r.drawn>0.99f);
+    r.mode=GLASS_RAIN_FORCED;r.forced=0.5f;r.paused=1;assert(glass_rain_target(&r)==0.5f);
     glass_rain_init(&r,1,5*S);r.mode=GLASS_RAIN_FORCED;r.forced=1.0f;
     assert(glass_rain_frame(&r,5*S+256*S+1500*MS,1) && fabsf(r.time-1.5f)<1e-3f);
 }

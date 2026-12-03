@@ -1734,6 +1734,7 @@ static int render_frame(int drm,struct RenderContext *ctx,uint32_t *visible,uint
     if(g_rain.enabled && ctx->quad){
         const uint64_t now=monotonic_ns();
         glass_rain_poll(now);
+        g_rain.paused=(focus.state&BROOK_WINDOW_STATE_FULLSCREEN)!=0;
         rainFrame=glass_rain_frame(&g_rain,now,blurEnabled && blur.count!=0);
         brook_vk_quad_pass_set_rain(ctx->quad,g_rain.time,g_rain.drawn);
     }
