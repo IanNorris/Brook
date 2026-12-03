@@ -203,6 +203,27 @@ vec4 rain_tint(ivec2 pixel,vec4 own){
     return tint;
 }
 
+// Content alpha of a layer texel of alpha a over a tint of alpha ta.
+float rain_content(float a,float ta){
+    return a<=ta+0.5/255.0?0.0:clamp((a-ta)/max(1.0-ta,1.0/255.0),0.0,1.0);
+}
+// The most content over a drop's disk (centre c, radius r) plus a margin of
+// about 3 px, sampled on two rings: a drop that touches text or an icon fades
+// as a whole, so the water reads as behind the content and glyph edges never
+// cut shapes out of it.
+float rain_drop_content(vec2 c,float r,float ta,float scale){
+    const ivec2 hi=ivec2(q.dstSize)-1;
+    float m=rain_content(source_at(uvec2(clamp(ivec2(c)-q.dst,ivec2(0),hi))).a,ta);
+    for(int ring=0;ring<2;++ring){
+        const float rr=ring==0?0.55*r:r+3.0*scale;
+        for(int i=0;i<8;++i){
+            const float a=0.785398*(float(i)+0.5*float(ring));
+            const ivec2 at=ivec2(c+rr*vec2(cos(a),sin(a)));
+            m=max(m,rain_content(source_at(uvec2(clamp(at-q.dst,ivec2(0),hi))).a,ta));
+        }
+    }
+    return m;
+}
 vec3 rain_sharp(vec2 at){
     return textureLod(backdrop,clamp(2.0*at,2.0*vec2(q.atlasRect.xy)+0.5,2.0*vec2(q.atlasRect.zw)-0.5)/(2.0*atlasSize),0.0).rgb;
 }
@@ -231,8 +252,12 @@ vec4 glass_rain(vec4 c,vec4 own){
     rain_slider(best,wake,p,L,scale);
     if(best.cov<=0.0 && wake<=0.0)return c;
     const vec4 tint=rain_tint(ivec2(p),own);
-    const float ac=own.a<=tint.a+0.5/255.0?0.0:clamp((own.a-tint.a)/max(1.0-tint.a,1.0/255.0),0.0,1.0);
+    const float ac=rain_content(own.a,tint.a);
     if(ac>=1.0)return c;
+    // The water sits behind the content: drops touching text or icons fade
+    // out whole (sliding wakes keep only the per-pixel rule).
+    const float keep=(1.0-ac)*(best.cov>0.0?1.0-0.85*smoothstep(0.05,0.4,rain_drop_content(best.c,best.r,tint.a,scale)):1.0);
+    if(keep<=0.0)return c;
     const vec2 at=vec2(q.atlasRect.xy)+(p-vec2(q.glassRect.xy))/float(q.radius);
     const vec3 B=textureLod(backdrop,clamp(at,vec2(q.atlasRect.xy)+0.5,vec2(q.atlasRect.zw)-0.5)/atlasSize,1.0).rgb;
     const vec3 G=ac>0.0?tint.rgb*tint.a+B*(1.0-tint.a):c.rgb;
@@ -241,13 +266,15 @@ vec4 glass_rain(vec4 c,vec4 own){
         // Clear water: what is directly behind, upright, magnified about 1.1x,
         // sharp (mip 0), a touch cooler and lifted; never darker than the frost.
         const vec2 src=best.c+(p-best.c)/1.1;
-        g=mix(g,rain_water(rain_sharp(vec2(q.atlasRect.xy)+(src-vec2(q.glassRect.xy))/float(q.radius)),G),best.clear*best.cov);
+        // Partly clear: the frost still shows through, so a drop is a soft
+        // lens on the glass rather than a hole in it.
+        g=mix(g,rain_water(rain_sharp(vec2(q.atlasRect.xy)+(src-vec2(q.glassRect.xy))/float(q.radius)),G),0.55*best.clear*best.cov);
         const float edge=smoothstep(0.8,1.0,best.l)*best.cov*smoothstep(1.5,5.0,best.r);
-        g*=1.0-best.shade*edge*(0.12+0.3*clamp(best.d.y,0.0,1.0));          // thin rim, heavier below
+        g*=1.0-best.shade*edge*(0.05+0.14*clamp(best.d.y,0.0,1.0));         // faint rim, heavier below
         const vec2 h=best.d-vec2(-0.3,-0.5);                                  // highlight in the upper part
-        g+=best.shade*best.cov*smoothstep(1.5,4.0,best.r)*0.45*exp(-26.0*dot(h,h));
-    }else g=mix(g,rain_water(rain_sharp(at),G),wake);
-    return vec4(clamp(c.rgb+(1.0-ac)*(g-G),0.0,1.0),c.a);
+        g+=best.shade*best.cov*smoothstep(1.5,4.0,best.r)*0.22*exp(-26.0*dot(h,h));
+    }else g=mix(g,rain_water(rain_sharp(at),G),0.5*wake);
+    return vec4(clamp(c.rgb+keep*(g-G),0.0,1.0),c.a);
 }
 #endif
 vec4 source_at(uvec2 u){
