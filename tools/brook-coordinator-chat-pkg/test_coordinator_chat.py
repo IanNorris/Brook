@@ -49,6 +49,20 @@ class CoordinatorChatTest(unittest.TestCase):
         self.assertEqual(client.opener.open.call_args.args[0].full_url,
                          "https://mc.invalid:9150/api/coordinator-chat?request_id=" + REQUEST)
 
+    def test_robot_reads_only_the_paired_machine_route(self):
+        client = self.client("scoped-token")
+        feed = {"machine": "dell", "leases": {}, "commands": [], "recent": []}
+        self.respond(client, feed)
+        self.assertEqual(client.robot("dell"), feed)
+        request = client.opener.open.call_args.args[0]
+        self.assertEqual(request.full_url, "https://mc.invalid:9150/api/relay/robot/dell")
+        self.assertEqual(request.get_header("X-mc-device"), "scoped-token")
+        self.assertNotIn("Authorization", request.headers)
+        with self.assertRaises(ChatError):
+            client.robot("../../dell")
+        with self.assertRaises(ChatError):
+            client.robot("rtx")
+
     def test_pairing_requires_narrow_role(self):
         client = self.client()
         self.respond(client, {"role": "ordinary-browser", "token": "unused"})

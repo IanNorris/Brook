@@ -15,18 +15,18 @@ namespace brook {
 enum class WmShellSurfaceKind : uint8_t {
     Taskbar, Launcher, VolumePopup, TrayTooltip, BootSummary, TrayFlyout, PerformanceHud,
     AppTrayMenu, AppTrayTooltip, Notification, Dock,
-    TemperatureFlyout, DiskFlyout, CpuMemoryFlyout, CompositorFlyout, AppFlyout, CalendarFlyout, BuildFlyout, RestartPrompt, AgentStatus, NotificationHistory,
+    TemperatureFlyout, DiskFlyout, CpuMemoryFlyout, CompositorFlyout, AppFlyout, CalendarFlyout, BuildFlyout, RestartPrompt, AgentStatus, NotificationHistory, RobotFlyout,
     Count
 };
 inline constexpr WmShellSurfaceKind TaskbarPopupSurfaceKinds[] = {
     WmShellSurfaceKind::Count, WmShellSurfaceKind::VolumePopup, WmShellSurfaceKind::TrayFlyout,
     WmShellSurfaceKind::TemperatureFlyout, WmShellSurfaceKind::PerformanceHud, WmShellSurfaceKind::AppTrayMenu,
     WmShellSurfaceKind::DiskFlyout, WmShellSurfaceKind::CpuMemoryFlyout, WmShellSurfaceKind::CompositorFlyout,
-    WmShellSurfaceKind::AppFlyout, WmShellSurfaceKind::CalendarFlyout, WmShellSurfaceKind::BuildFlyout,
+    WmShellSurfaceKind::AppFlyout, WmShellSurfaceKind::CalendarFlyout, WmShellSurfaceKind::BuildFlyout, WmShellSurfaceKind::RobotFlyout,
 };
-static_assert(sizeof(TaskbarPopupSurfaceKinds) / sizeof(*TaskbarPopupSurfaceKinds) == unsigned(TaskbarPopup::Build) + 1);
+static_assert(sizeof(TaskbarPopupSurfaceKinds) / sizeof(*TaskbarPopupSurfaceKinds) == unsigned(TaskbarPopup::Robot) + 1);
 inline TaskbarPopup WmTaskbarPopupForSurface(WmShellSurfaceKind kind) {
-    for (unsigned i = 1; i <= unsigned(TaskbarPopup::Build); ++i)
+    for (unsigned i = 1; i <= unsigned(TaskbarPopup::Robot); ++i)
         if (TaskbarPopupSurfaceKinds[i] == kind) return TaskbarPopup(i);
     return TaskbarPopup::None;
 }
@@ -41,8 +41,10 @@ struct WmShellTrayGeometry {
     DesktopRect popup, notice;
     bool menu, windowMenu;
 };
-// Taskbar, dock, every independent popup, and a notice/boot toast.
-static constexpr uint32_t WM_SHELL_SURFACE_LIMIT = 3 + unsigned(TaskbarPopup::Build);
+// Three slots are reserved for the taskbar, dock and a notice. Keep popup
+// capacity within the existing overlay ABI when adding more popup types.
+static constexpr uint32_t WM_TASKBAR_POPUP_SURFACE_LIMIT = BROOK_DESKTOP_OVERLAY_MAX_SURFACES - 3;
+static constexpr uint32_t WM_SHELL_SURFACE_LIMIT = 3 + WM_TASKBAR_POPUP_SURFACE_LIMIT;
 uint32_t WmCollectTaskbarPopupSurfaces(uint32_t sw, uint32_t sh, WmShellSurface* out);
 
 // Back to front. (mx,my) is the pointer the caller renders hover state with.

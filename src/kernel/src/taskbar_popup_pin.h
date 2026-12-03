@@ -3,7 +3,7 @@
 
 namespace brook {
 
-enum class TaskbarPopup : uint8_t { None, Volume, Network, Temperature, Performance, AppMenu, Disk, CpuMemory, Compositor, App, Calendar, Build };
+enum class TaskbarPopup : uint8_t { None, Volume, Network, Temperature, Performance, AppMenu, Disk, CpuMemory, Compositor, App, Calendar, Build, Robot };
 
 // Built-in panels have independent pins. The tray service publishes only
 // one app menu at a time, bound to the stable owner that requested its pin.
@@ -31,7 +31,7 @@ struct TaskbarPopupPin {
 
 private:
     static uint32_t Bit(TaskbarPopup popup) {
-        return popup != TaskbarPopup::None && popup <= TaskbarPopup::Build ? 1u << unsigned(popup) : 0;
+        return popup != TaskbarPopup::None && popup <= TaskbarPopup::Robot ? 1u << unsigned(popup) : 0;
     }
 
     uint32_t AppOwner() const { return __atomic_load_n(&appOwner, __ATOMIC_RELAXED); }

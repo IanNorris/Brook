@@ -301,7 +301,7 @@ static void NetworkIndicator(ChromeDisplayList& dl, const ChromeStyle& s, const 
 // A small robot head: antenna, outlined face, two eyes. Connected draws it in
 // the clock colour with green eyes; stale dims it, closes the eyes and adds
 // an amber "!" badge at the lower right.
-static void AgentIndicator(ChromeDisplayList& dl, const ChromeStyle& s, const DesktopRect& r, bool shown, bool stale)
+static void AgentIndicator(ChromeDisplayList& dl, const ChromeStyle& s, const DesktopRect& r, bool shown, bool stale, bool busy)
 {
     if (r.w <= 0 || !shown) return;
     const uint32_t fg = s.P().secondaryText;
@@ -320,7 +320,7 @@ static void AgentIndicator(ChromeDisplayList& dl, const ChromeStyle& s, const De
     box(1, 6, 2, 8, ink);
     box(13, 6, 2, 8, ink);
     if (!stale) {
-        const uint32_t eye = BROOK_AGENT_ICON_EYE;
+        const uint32_t eye = busy ? BROOK_AGENT_ICON_EYE : s.P().mutedText;
         box(4, 8, 3, 3, eye);
         box(9, 8, 3, 3, eye);
         return;
@@ -640,7 +640,7 @@ void ChromeBuildTaskbar(const ChromeTaskbarModel& m, const ChromeStyle& s, Chrom
                                l.volume.y + (l.volume.h - size) / 2, size,
                                m.volumeControl, m.volumeAvailable, p.taskbar);
     }
-    AgentIndicator(dl, s, l.agent, m.agentShown, m.agentStale);
+    AgentIndicator(dl, s, l.agent, m.agentShown, m.agentStale, m.agentBusy);
     for (unsigned i = 0; i < 6; ++i) DesktopMetric(dl, s, m.telemetry, l.metrics[i], i, m.uptimeMs);
 }
 
@@ -1155,6 +1155,74 @@ static constexpr int FlyoutPad = 16, FlyoutGap = 12, FlyoutGraph = 48;
 DesktopRect ChromeTrayFlyoutPinRect(const ChromeStyle& s, DesktopRect panel)
 {
     return TaskbarPopupPinRect(*s.metrics, panel, Px(s, FlyoutPad), PanelHeaderHeight(s));
+}
+
+DesktopRect ChromeRobotPopupRect(const ChromeStyle& s, DesktopRect anchor, int screenW, int taskbarY)
+{
+    const int margin = Px(s, SM::PanelMargin);
+    const int availableW = screenW - 2 * margin, availableH = taskbarY - 2 * margin;
+    if (anchor.w <= 0 || availableW < Px(s, 180) || availableH < Px(s, 100)) return {};
+    const int width = Px(s, 400), height = Px(s, 338);
+    return TaskbarTooltipBox(anchor, width < availableW ? width : availableW,
+                             height < availableH ? height : availableH,
+                             taskbarY, margin, screenW, margin);
+}
+
+void ChromeBuildRobotPopup(DesktopRect p, const NamedPresenceSnapshot& data, bool pinned,
+                           int mx, int my, const ChromeStyle& s, ChromeDisplayList& dl)
+{
+    if (p.w <= 0 || p.h <= 0) return;
+    const auto& pal = s.P();
+    PanelFrame(dl, s, p);
+    const int pad = Px(s, FlyoutPad), x = p.x + pad, width = p.w - 2 * pad;
+    const int bottom = p.y + p.h - pad, line = s.Line(CF::Label) + Px(s, 3);
+    int y = p.y + pad;
+    const auto pin = ChromeTrayFlyoutPinRect(s, p);
+    PopupPin(dl, s, pin, pinned, mx, my);
+    const int headerWidth = pin.w > 0 ? pin.x - x - Px(s, 8) : width;
+    PanelHeader(dl, s, x, y, headerWidth, ChromeGlyph::Inbox, "Agents",
+                data.busy ? "Active" : "Idle", data.busy ? pal.ok : pal.mutedText);
+    y += PanelHeaderHeight(s) + Px(s, FlyoutGap);
+    auto text = [&](const char* value, uint32_t ink) {
+        if (y + line > bottom) return;
+        ChromeElidedText(dl, s, CF::Label, x, y, value, ink, width);
+        y += line;
+    };
+    bool attached = false;
+    for (const auto& row : data.sessions) {
+        if (!row.occupied) continue;
+        attached = true;
+        if (y + 2 * line > bottom) break;
+        const int nameWidth = width / 2;
+        ChromeElidedText(dl, s, CF::Label, x, y, row.data.display, pal.text, nameWidth);
+        ChromeElidedText(dl, s, CF::Small, x + nameWidth + Px(s, 4), y,
+                         row.data.machine, pal.secondaryText, width - nameWidth - Px(s, 4));
+        y += line;
+        if (row.active && row.data.step[0] && row.data.name[0]) {
+            ChromeElidedText(dl, s, CF::Small, x, y, row.data.name, pal.mutedText, nameWidth);
+            ChromeElidedText(dl, s, CF::Label, x + nameWidth + Px(s, 4), y,
+                             row.data.step, pal.secondaryText, width - nameWidth - Px(s, 4));
+            y += line;
+        } else {
+            text(row.active && row.data.step[0] ? row.data.step :
+                 row.data.name[0] ? row.data.name : "Attached", pal.secondaryText);
+        }
+    }
+    if (!attached) text("No agent attached", pal.secondaryText);
+    y += Px(s, FlyoutGap);
+    text("Recent activity", pal.text);
+    if (!data.recentCount) text("No recent commands", pal.secondaryText);
+    for (uint32_t i = 0; i < data.recentCount && i < NamedPresenceRecentLimit; ++i) {
+        if (y + line > bottom) break;
+        const auto& row = data.recent[i];
+        const char* result = row.outcome == NamedPresenceOutcome::Succeeded ? "Completed" :
+                             row.outcome == NamedPresenceOutcome::Failed ? "Failed" : "Expired";
+        const int statusWidth = s.TextWidth(result, CF::Small);
+        ChromeElidedText(dl, s, CF::Label, x, y, row.data.step[0] ? row.data.step : row.data.name[0] ? row.data.name : row.data.display,
+                         pal.secondaryText, width - statusWidth - Px(s, 8));
+        dl.Text(CF::Small, x + width - statusWidth, y, result, pal.mutedText);
+        y += line;
+    }
 }
 
 int ChromeTrayFlyoutHeight(const ChromeStyle& s, bool network, bool live, unsigned powerRows, bool gpu)

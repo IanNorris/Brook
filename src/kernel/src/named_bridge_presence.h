@@ -1,27 +1,9 @@
 #pragma once
 
+#include "named_bridge_presence_view.h"
 #include "agent_status.h" // Bounded bridge word, number, and hex decoding.
 
 namespace brook {
-
-constexpr uint32_t NamedPresenceTextLimit = 48;
-constexpr uint32_t NamedPresenceSessionLimit = 4;
-constexpr uint32_t NamedPresenceRecentLimit = 6;
-
-enum class NamedPresenceCommandKind { Active, Finish, Leave };
-enum class NamedPresenceOutcome { Running, Succeeded, Failed, Expired };
-
-struct NamedPresenceCommand {
-    NamedPresenceCommandKind kind{};
-    uint32_t intervalSeconds{};
-    char session[33]{};
-    char operation[33]{};
-    char display[NamedPresenceTextLimit + 1]{};
-    char machine[NamedPresenceTextLimit + 1]{};
-    char name[NamedPresenceTextLimit + 1]{};
-    char step[NamedPresenceTextLimit + 1]{};
-    bool success{};
-};
 
 inline bool NamedPresenceId(const char*& text, char (&id)[33])
 {
@@ -76,26 +58,6 @@ inline bool ParseNamedPresence(const char* text, NamedPresenceCommand& out)
     out.success = AgentEqual(text, "ok");
     return out.success || AgentEqual(text, "failed");
 }
-
-struct NamedPresenceSession {
-    NamedPresenceCommand data;
-    uint64_t lastSeen{};
-    bool occupied{};
-    bool active{};
-};
-
-struct NamedPresenceRecent {
-    NamedPresenceCommand data;
-    uint64_t finishedAt{};
-    NamedPresenceOutcome outcome{};
-};
-
-struct NamedPresenceSnapshot {
-    NamedPresenceSession sessions[NamedPresenceSessionLimit]{};
-    NamedPresenceRecent recent[NamedPresenceRecentLimit]{}; // Newest first.
-    uint32_t recentCount{};
-    bool busy{};
-};
 
 // Externally serialized by the bridge presence lock. Passive lifecycle only.
 // It never changes input ownership or the operator prompts.

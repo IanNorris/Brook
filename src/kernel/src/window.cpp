@@ -3312,6 +3312,7 @@ bool WmCaptureShellModel(const WmShellSurface& placed, uint32_t screenW, uint32_
     case WmShellSurfaceKind::AppFlyout:
     case WmShellSurfaceKind::CalendarFlyout:
     case WmShellSurfaceKind::BuildFlyout:
+    case WmShellSurfaceKind::RobotFlyout:
         WmCaptureTrayFlyout(s, screenW, screenH, uptimeMs, mx, my, model);
         break;
     case WmShellSurfaceKind::AgentStatus: // Drawn by the kernel on the shared overlay.
@@ -4055,6 +4056,7 @@ BrookDesktopSurface WmShellSurfaceRecord(const WmShellSurface& surface,uint64_t 
     case WmShellSurfaceKind::AppFlyout:
     case WmShellSurfaceKind::CalendarFlyout:
     case WmShellSurfaceKind::BuildFlyout:
+    case WmShellSurfaceKind::RobotFlyout:
         kind=BROOK_DESKTOP_SURFACE_TRAY_FLYOUT;
         break;
     case WmShellSurfaceKind::Count: break;

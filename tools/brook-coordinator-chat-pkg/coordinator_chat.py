@@ -18,6 +18,8 @@ ROLE = "coordinator-desktop"
 REQUEST_ID = re.compile(r"[0-9a-f]{32}\Z")
 MAX_TEXT = 4000
 MAX_REPLY = 16384
+ROBOT_MAX_REPLY = 64 * 1024
+MACHINE_ID = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9._-]{0,95}\Z")
 
 
 class ChatError(Exception):
@@ -87,7 +89,7 @@ class CoordinatorChat:
         self.opener = urllib.request.build_opener(
             urllib.request.ProxyHandler({}), urllib.request.HTTPSHandler(context=trust), NoRedirect())
 
-    def request(self, route, data=None):
+    def request(self, route, data=None, *, max_reply=MAX_REPLY):
         headers = {"Accept": "application/json"}
         if self.token:
             headers["X-MC-Device"] = self.token
@@ -97,7 +99,7 @@ class CoordinatorChat:
         req = urllib.request.Request(self.url + route, data=data, headers=headers)
         try:
             with self.opener.open(req, timeout=8) as reply:
-                raw = reply.read(MAX_REPLY + 1)
+                raw = reply.read(max_reply + 1)
         except urllib.error.HTTPError as error:
             if error.code in (401, 403):
                 reason = "Mission Control refused this desktop pairing."
@@ -110,7 +112,7 @@ class CoordinatorChat:
             raise ChatError(reason) from None
         except (OSError, urllib.error.URLError):
             raise ChatError("Unable to reach Mission Control securely. Delivery is unconfirmed.") from None
-        if len(raw) > MAX_REPLY:
+        if len(raw) > max_reply:
             raise ChatError("Mission Control sent an oversized response.")
         try:
             result = json.loads(raw)
@@ -127,6 +129,16 @@ class CoordinatorChat:
         if reply.get("role") != ROLE or not isinstance(reply.get("token"), str) or not reply["token"]:
             raise ChatError("Use a coordinator-desktop pairing code.")
         return {"origin": self.url, "ca": self.ca, "token": reply["token"], "role": ROLE}
+
+    def robot(self, machine):
+        if not isinstance(machine, str) or not MACHINE_ID.fullmatch(machine):
+            raise ChatError("Use the machine ID paired with this desktop.")
+        result = self.request("/api/relay/robot/" + machine, max_reply=ROBOT_MAX_REPLY)
+        if (result.get("machine") != machine or not isinstance(result.get("leases"), dict)
+                or not isinstance(result.get("commands"), list) or not isinstance(result.get("recent"), list)
+                or len(result["recent"]) > 10):
+            raise ChatError("Mission Control sent invalid machine activity.")
+        return result
 
     def receipt(self, request_id=None):
         query = ""
@@ -173,6 +185,8 @@ def main(argv=None):
     send.add_argument("request_id")
     status = sub.add_parser("status", help="read listener or message receipt status")
     status.add_argument("request_id", nargs="?")
+    robot = sub.add_parser("robot", help="read paired machine activity")
+    robot.add_argument("machine")
     args = parser.parse_args(argv)
     path = config_path()
     try:
@@ -185,6 +199,8 @@ def main(argv=None):
             client = CoordinatorChat(paired["origin"], paired["ca"], paired["token"])
             if args.op == "send":
                 reply = client.send(args.request_id, sys.stdin.read(MAX_TEXT + 1))
+            elif args.op == "robot":
+                reply = client.robot(args.machine)
             else:
                 reply = client.receipt(args.request_id)
         print(json.dumps(reply, ensure_ascii=False))

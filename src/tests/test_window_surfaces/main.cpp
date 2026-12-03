@@ -36,6 +36,8 @@ const ChromeFontSet& ChromeFontsForScale(uint32_t) { return g_chromeFonts100; }
 const FontAtlas& DesktopFontForScale(uint32_t) { return g_desktopFont100; }
 const char* BuildGitHash(){return "test";}
 const char* BuildGitCommit(){return "0123456789abcdef0123456789abcdef01234567";}
+static NamedPresenceSnapshot fixtureRobot{};
+void DebugNamedPresenceSnapshot(uint64_t, NamedPresenceSnapshot& out) { out = fixtureRobot; }
 static BootGuardSlot fixtureSlot{};
 BootGuardSlot BootTimingHandoffSlot() { return fixtureSlot; }
 bool HardwareBuildProvenanceRead(DesktopBuildProvenance& info) { info={};return false; }
@@ -904,6 +906,38 @@ int main() {
         CHECK(kinds(s) >= 2 && s[1].kind == WmShellSurfaceKind::TrayFlyout);
         CHECK(WmTrayFlyoutPress(s[1].x + 12, s[1].y + 12, sw, sh) && WmTrayFlyoutVisible());
         CHECK(WmTrayFlyoutPress(tray.x, tray.y, sw, sh) && !WmTrayFlyoutVisible());
+        const auto robot = GetTaskbarLayout(sw, sh).agent;
+        CHECK(robot.w > 0 && WmTrayFlyoutPress(robot.x, robot.y, sw, sh));
+        CHECK(kinds(s) >= 2 && s[1].kind == WmShellSurfaceKind::RobotFlyout);
+        CHECK(WmTaskbarPopupForSurface(s[1].kind) == TaskbarPopup::Robot);
+        static ChromeShellModel robotModel{};
+        CHECK(WmCaptureShellModel(s[1], sw, sh, testTick, -1, -1, robotModel));
+        CHECK(robotModel.robotPopup && !robotModel.robot.busy);
+        fixtureRobot.busy = true;
+        fixtureRobot.sessions[0].occupied = fixtureRobot.sessions[0].active = true;
+        WmStrCopy(fixtureRobot.sessions[0].data.display, "Claude", sizeof(fixtureRobot.sessions[0].data.display));
+        WmStrCopy(fixtureRobot.sessions[0].data.name, "Troubleshooting", sizeof(fixtureRobot.sessions[0].data.name));
+        WmStrCopy(fixtureRobot.sessions[0].data.step, "Reading logs", sizeof(fixtureRobot.sessions[0].data.step));
+        fixtureRobot.recentCount = 1;
+        fixtureRobot.recent[0].outcome = NamedPresenceOutcome::Succeeded;
+        CHECK(WmCaptureShellModel(s[1], sw, sh, testTick, -1, -1, robotModel));
+        CHECK(robotModel.robot.busy && robotModel.robot.recentCount == 1);
+        CHECK(!strcmp(robotModel.robot.sessions[0].data.display, "Claude"));
+        ChromeListStorage<64, 1024> robotStorage;
+        auto robotList = ChromeListOn(robotStorage);
+        BuildShellModel(robotModel, WmChromeStyle(), robotList);
+        auto hasText = [&](const char* wanted) {
+            for (uint32_t i = 0; i < robotList.Count(); ++i) {
+                const auto& cmd = robotList.At(i);
+                if (cmd.op == ChromeOp::Text && !strcmp(robotList.TextAt(cmd.arg), wanted)) return true;
+            }
+            return false;
+        };
+        CHECK(!robotList.Overflowed() && hasText("Claude") && hasText("Troubleshooting") &&
+              hasText("Reading logs") && hasText("Completed"));
+
+        CHECK(WmTrayFlyoutPress(robot.x, robot.y, sw, sh) && !WmTrayFlyoutVisible());
+        fixtureRobot = {};
         WmCyclePerformanceHud();
         CHECK(GetTaskbarLayout(sw, sh).hud.w > 0);
         WmCyclePerformanceHud();
