@@ -65,3 +65,21 @@ Default to fail closed when Mission Control is unavailable. Attended recovery th
 4. Compare direct and relayed multi-GB transfers using the same checksummed artifact. Record throughput, RSS, control latency and resume after injected disconnects. Exercise RO fetch while a mutating upload is stalled and verify no use of the mutating job pool. Check logs for sensitive fields and verify the robot popup and board agree about the queue and active operation.
 
 Review decisions: agree the guest signing-key enrollment and receipt transport, confirm the first RO artifact and screenshot scopes, and approve priority aging and takeover rules before enforcement.
+
+## Local v3 guest check
+
+Run this on the disposable guarded QEMU fixture with a previously verified
+v3 pair and that pair's matching kernel-build directory. The QA step starts
+a loopback-only HTTPS relay with ephemeral TLS and broker credentials. It
+checks that the real guest command channel and the bulk receiver work
+through the broker, using an unusable guest address in the client. The
+artifact receipt records only the random test file's hash and relay
+metadata.
+
+```bash
+BROOK_QEMU_RELAY_QA=1 flock /tmp/brook-qemu.lock nix-shell --run \
+  'python3 scripts/check_dell_image_qemu.py --pair "$PAIR" --kernel-build "$KERNEL_BUILD" --output "$OUT" --bridge-v3-qa "$QA_OPERATOR"'
+```
+
+Pass requires `GUARD_BRIDGE_RELAY_QEMU_PASS` in the fixture log and
+`run-1/relay/verdict.json` in the output.

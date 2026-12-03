@@ -47,7 +47,7 @@ It checks the guarded boot, recovery, reset and startup-script path for this ker
 With --bridge-v3-qa, the guarded desktop also runs authenticated commands and
 the packaged bulk helpers on loopback-only QEMU forwards, using a synthetic operator.
 """
-import argparse, gzip, hashlib, json, os, re, shutil, subprocess, sys, time
+import argparse, gzip, hashlib, json, os, re, shutil, subprocess, sys, tempfile, time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -212,9 +212,7 @@ def main():
 
     # Short scratch path: QEMU monitor sockets below the test's temporary directory must fit in
     # sun_path (108 bytes).
-    tmp_root = ROOT / 'build/qc'
-    if len(str(tmp_root)) > 60:
-        raise SystemExit(f'{tmp_root} is too long for QEMU socket paths')
+    tmp_root = Path(tempfile.mkdtemp(prefix='brook-dell-qc-', dir='/tmp'))
     scratch = tmp_root / f'p{os.getpid()}'
     scratch.mkdir(parents=True)
     verdict = {'pair': str(pair), 'kernel_sha256': kernel_sha, 'initrd_sha256': initrd_sha,
