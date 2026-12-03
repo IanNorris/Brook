@@ -257,3 +257,22 @@ Future work.
 6. Check timeslice: if not expired, return
 7. Stopped process: remove from queue, switch to next or idle
 8. Running process with expired timeslice: `TimesliceExpired()`, pick next, `DoSwitch()`
+
+### `/proc/stat` scheduler counters
+
+`ctxt` sums existing per-CPU committed task switches. The one-time switch
+from each CPU's disposable bootstrap stack is excluded. Selecting the
+current task again does not contribute. `procs_running` counts Ready and
+Running tasks, including kernel workers and user threads, with PID-zero
+idle tasks excluded. The membership and state census takes the ready lock
+before the task registry lock. Reads add no separate switch-path counters.
+
+`procs_blocked` counts only tasks that successfully enter a tagged
+block-device completion wait. AHCI's interrupt-backed command wait is the
+current source. Waking or timing out removes it from the count, and a
+completion that races block admission never enters the count. VirtIO
+block and USB mass-storage completion polling keep their caller runnable
+and contribute no blocked task. Generic timer sleeps, pipe/socket waits,
+futex waits and ownership/lock waits do not qualify. Additional storage
+backends that genuinely suspend tasks for device completion should opt in
+at that wait boundary.

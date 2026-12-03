@@ -47,7 +47,7 @@ static inline void BlockRecordWaitSite(Process* proc, const void* frame)
 // Interruptible: killable, and a deliverable pending signal ends admission.
 enum class BlockMode : uint8_t { Uninterruptible, Killable, Interruptible };
 
-static void SchedulerBlockImpl(Process* proc, BlockMode mode)
+static void SchedulerBlockImpl(Process* proc, BlockMode mode, bool blockIo = false)
 {
     const bool cancellable = mode != BlockMode::Uninterruptible;
     // UAF guard — same rationale as in DoSwitch.
@@ -152,6 +152,7 @@ static void SchedulerBlockImpl(Process* proc, BlockMode mode)
         return;
     }
 
+    proc->waitingForBlockIo = blockIo;
     proc->state = ProcessState::Blocked;
     SchedTrace(proc, STR_BLOCK);
     ReadyQueueRemoveLocked(proc);
@@ -172,6 +173,12 @@ __attribute__((noinline)) void SchedulerBlock(Process* proc)
 {
     BlockRecordWaitSite(proc, __builtin_frame_address(0));
     SchedulerBlockImpl(proc, BlockMode::Uninterruptible);
+}
+
+__attribute__((noinline)) void SchedulerBlockIo(Process* proc)
+{
+    BlockRecordWaitSite(proc, __builtin_frame_address(0));
+    SchedulerBlockImpl(proc, BlockMode::Uninterruptible, true);
 }
 
 __attribute__((noinline)) void SchedulerBlockInterruptible(Process* proc)

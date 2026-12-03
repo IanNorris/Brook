@@ -4730,6 +4730,8 @@ void SchedulerGetReapedTicks(uint64_t& userTicks, uint64_t& sysTicks)
     sysTicks = g_reapedSysTicks;
 }
 
+#include "scheduler_proc_stats.inc"
+
 void SchedulerGetProcessCounts(uint32_t& total, uint32_t& running)
 {
     uint64_t flags = SchedLockAcquire(g_allProcLock);

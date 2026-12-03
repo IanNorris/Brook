@@ -668,15 +668,16 @@ static Vnode* GenStat()
             c, perUser, 0UL, 0UL, perIdle);
     }
 
+    const auto schedule = SchedulerReadProcStats();
     n += ProcFmt(buf + n, bufSize - n,
         "intr 0\n"
-        "ctxt 0\n"
+        "ctxt %lu\n"
         "btime %lu\n"
         "processes %lu\n"
-        "procs_running 1\n"
-        "procs_blocked 0\n",
-        0UL,  // btime
-        SchedulerGetTotalForks());
+        "procs_running %u\n"
+        "procs_blocked %u\n",
+        schedule.contextSwitches, 0UL, // btime
+        SchedulerGetTotalForks(), schedule.runnable, schedule.ioBlocked);
 
     return MakeProcVnode(buf, n);
 }

@@ -247,7 +247,7 @@ SleepOutcome SleepForCompletion(PortIo& port) {
     // When the ISR already consumed the arming, pendingWakeup makes this
     // block return at once, consuming that wake here.
     const uint64_t blockedNs=ElapsedClockNs();
-    if(block){self->wakeupTick=ApicTickCount()+1;SchedulerBlock(self);}
+    if(block){self->wakeupTick=ApicTickCount()+1;SchedulerBlockIo(self);}
     const uint64_t resumedNs=ElapsedClockNs();
     flags=IrqSpinLockAcquire(&irqLock);
     const bool interrupted=irqWaiter!=self;

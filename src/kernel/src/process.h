@@ -625,6 +625,8 @@ struct Process
     // CPU this task last ran on, plus one (0 = never ran). Wake-placement hint
     // only (sched-wake-idle); written by the dispatching CPU, read racily.
     uint32_t schedLastCpu;
+    // Valid only while Blocked, under the scheduler ready lock.
+    bool waitingForBlockIo;
 };
 
 // A completed producer update invalidates any copied desktop-layer snapshot.

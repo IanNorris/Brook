@@ -3,22 +3,30 @@
 #include <functional>
 #include <mutex>
 #include <stdexcept>
+#include <vector>
+#include "../../kernel/src/scheduler_proc_stats.h"
 #include "../../kernel/src/signal_restart.h"
 #include "../../kernel/src/signal_defaults.h"
 namespace brook {
 enum class ProcessState{Running,Ready,Blocked,Stopped,Terminated};
 constexpr uint64_t PROCESS_MAGIC=0x12345;
 struct PidNamespace { const PidNamespace* parent; };
-struct Process{const PidNamespace* view=nullptr;bool pidNamespaceInit=false;uint64_t magic=PROCESS_MAGIC;uint16_t pid=1,tgid=1;ProcessState state=ProcessState::Running;bool wakeAfterSwitch=false;bool interruptibleWait=false,terminalPending=false,resumePending=false,continuedPending=false,stopReported=false;int runningOnCpu=-1;uint32_t pendingWakeup=0;uint64_t sigPending=0,sigMask=0,wakeupTick=0,incarnation=1;unsigned depth=0;};
+struct Process{const PidNamespace* view=nullptr;bool pidNamespaceInit=false;uint64_t magic=PROCESS_MAGIC;uint16_t pid=1,tgid=1;ProcessState state=ProcessState::Running;bool wakeAfterSwitch=false;bool waitingForBlockIo=false;bool interruptibleWait=false,terminalPending=false,resumePending=false,continuedPending=false,stopReported=false;int runningOnCpu=-1;uint32_t pendingWakeup=0;uint64_t sigPending=0,sigMask=0,wakeupTick=0,incarnation=1;unsigned depth=0;};
 struct SchedLock{};static SchedLock g_readyLock,g_allProcLock;static std::mutex ready,allProc;
 static std::function<void()> afterReadyRelease;
+static std::vector<int>* lockTrace = nullptr;
 static bool irq=true;static unsigned removes=0,voluntary=0,yields=0;
 static ProcessState stateAtYield=ProcessState::Running;
 static uint64_t timerPending=0;static std::function<void(Process*)> hook;
 static struct {Process* currentProcess=nullptr;} g_perCpu[1];
 static unsigned ThisCpu(){return 0;}
-static uint64_t SchedLockAcquire(SchedLock& lock){(&lock==&g_readyLock?ready:allProc).lock();return 0;}
+static uint64_t SchedLockAcquire(SchedLock& lock){
+    (&lock==&g_readyLock?ready:allProc).lock();
+    if(lockTrace)lockTrace->push_back(&lock==&g_readyLock?1:2);
+    return 0;
+}
 static void SchedLockRelease(SchedLock& lock,uint64_t){
+    if(lockTrace)lockTrace->push_back(&lock==&g_readyLock?-1:-2);
     (&lock==&g_readyLock?ready:allProc).unlock();
     if(&lock==&g_readyLock && afterReadyRelease){auto call=afterReadyRelease;afterReadyRelease={};call();}
 }
@@ -47,6 +55,13 @@ static void KickIdleCpu(WakeHint){++kicks;}
 static uint64_t ApicTickCount(){return 1;}
 static struct {bool Watching(uint16_t,uint64_t){return false;}void Deadline(uint16_t,uint64_t,uint64_t,uint64_t){}} g_readyLatency;
 #include "../../kernel/src/scheduler_unblock.inc"
+static constexpr uint32_t SCHED_MAX_CPUS=4;
+static uint64_t switchGeneration[SCHED_MAX_CPUS]={0,1,24,7};
+static uint32_t SmpGetCpuCount() { return SCHED_MAX_CPUS; }
+static uint64_t SchedulerContextSwitchGeneration(unsigned cpu) { return switchGeneration[cpu]; }
+static Process* g_allProcesses[8];
+static uint32_t g_processCount=0;
+#include "../../kernel/src/scheduler_proc_stats.inc"
 struct SignalInfo{int32_t si_code=0;};
 struct KernelSigaction{uint64_t handler=0;};
 static KernelSigaction action;
@@ -72,7 +87,60 @@ static void SchedulerStop(Process* p,int){p->state=ProcessState::Stopped;}
 }
 static unsigned failures=0;
 #define CHECK(x) do{if(!(x)){std::fprintf(stderr,"signal wait line %d: %s\n",__LINE__,#x);++failures;}}while(0)
+static void ProcStatsTransitions() {
+    using namespace brook;
+    Process idle, running, readyTask, generic, io, stopped, dead;
+    idle.pid=0;
+    generic.state=readyTask.state=ProcessState::Ready;
+    stopped.state=ProcessState::Stopped;
+    dead.state=ProcessState::Terminated;
+    stopped.waitingForBlockIo=dead.waitingForBlockIo=true;
+    g_perCpu[0].currentProcess=&running;
+    g_processCount=0;
+    for(Process* task:{&idle,&running,&readyTask,&generic,&io,&stopped,&dead})
+        g_allProcesses[g_processCount++]=task;
+    auto snapshot=[] {
+        std::vector<int> events;
+        lockTrace=&events;
+        const auto result=SchedulerReadProcStats();
+        lockTrace=nullptr;
+        CHECK(events==std::vector<int>({1,2,-2,-1}));
+        return result;
+    };
+    auto stats=snapshot();
+    CHECK(stats.contextSwitches==29 && stats.runnable==4 && stats.ioBlocked==0);
+    switchGeneration[1]=2;
+    SchedulerBlock(&generic);
+    io.pendingWakeup=1;
+    SchedulerBlockIo(&io); // completion won before admission
+    CHECK(io.state==ProcessState::Running && !io.waitingForBlockIo);
+    stats=snapshot();
+    CHECK(stats.contextSwitches==30 && stats.runnable==3 && stats.ioBlocked==0);
+    io.wakeupTick=20;
+    SchedulerBlockIo(&io);
+    stats=snapshot();
+    CHECK(stats.runnable==2 && stats.ioBlocked==1);
+    CHECK(!SchedulerConsumeDeferredWake(&io,19,false));
+    CHECK(snapshot().ioBlocked==1);
+    CHECK(SchedulerConsumeDeferredWake(&io,20,false));
+    CHECK(!io.waitingForBlockIo && snapshot().ioBlocked==0 && snapshot().runnable==3);
+    SchedulerBlockIo(&io);
+    SchedulerUnblock(&io); // explicit completion, including clearing the wait tag
+    CHECK(io.state==ProcessState::Ready && !io.waitingForBlockIo && snapshot().ioBlocked==0);
+    io.runningOnCpu=0;
+    SchedulerBlockIo(&io);
+    SchedulerUnblock(&io); // a completion on the pre-switch IRQ window defers the wake
+    CHECK(io.wakeAfterSwitch && snapshot().ioBlocked==1);
+    io.runningOnCpu=-1;
+    CHECK(SchedulerConsumeDeferredWake(&io,21,true));
+    CHECK(!io.waitingForBlockIo && snapshot().ioBlocked==0);
+    SchedulerBlock(&io); // later unrelated block must not reuse I/O status
+    CHECK(!io.waitingForBlockIo && snapshot().ioBlocked==0);
+    g_processCount=0;
+    g_perCpu[0].currentProcess=nullptr;
+}
 int main(){using namespace brook;
+    ProcStatsTransitions();
     {
         Process p;
         const SignalInfo abort{-6};

@@ -2,6 +2,7 @@ static void SchedulerMakeReadyLocked(Process* proc)
 {
     __atomic_store_n(&proc->resumePending, false, __ATOMIC_RELEASE);
     __atomic_store_n(&proc->wakeAfterSwitch, false, __ATOMIC_RELEASE);
+    proc->waitingForBlockIo = false;
     proc->state = ProcessState::Ready;
     const uint64_t wakeDeadline=proc->wakeupTick;
     proc->wakeupTick = 0;

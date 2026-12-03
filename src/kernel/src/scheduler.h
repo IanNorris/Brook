@@ -5,6 +5,7 @@
 #include "ready_latency.h"
 #include "runtime_accounting.h"
 #include "sched_cpu_select.h"
+#include "scheduler_proc_stats.h"
 
 struct KernelCpuEnv;
 
@@ -34,6 +35,9 @@ void SchedulerRemoveProcess(Process* proc);
 
 // Block the current process. Triggers an immediate reschedule.
 void SchedulerBlock(Process* proc);
+// The existing uninterruptible wait path, tagged for an actual block-device
+// completion. Do not use for throttling, settling or ownership waits.
+void SchedulerBlockIo(Process* proc);
 // Current-thread wait with terminal-cancellation wakeup. Caller must unregister
 // its wait records and unwind resources after return, then reach the ordinary
 // kernel-operation boundary. Never use for mutex/ownership-grant waits.
@@ -292,6 +296,7 @@ AddressSpaceState* SchedulerCoreDumpThreads(uint16_t pid,CoreThreadNote*,uint32_
 
 // Cumulative scheduler stats for /proc/stat
 uint64_t SchedulerGetTotalForks();
+SchedulerProcStats SchedulerReadProcStats();
 void SchedulerGetReapedTicks(uint64_t& userTicks, uint64_t& sysTicks);
 
 // Get total and running process counts for /proc/loadavg
