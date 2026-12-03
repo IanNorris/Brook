@@ -21,9 +21,11 @@ whether the opted-in surface shows rain.
 
 ## Attended RTX check
 
-1. Launch Stress from System and verify it opens at 720 × 520 logical pixels,
-   can be resized to 560 × 420, and shows the complete layout at 4K desktop
-   scale. Check the desktop's Light and Dark palettes.
+1. Launch Stress from System. GTK requests 720 × 520 logical pixels. Brook's
+   current Wayland compositor gives ordinary windows an initial 800 × 600
+   configure. Resize to 560 × 420 and check that the controls and footer
+   remain reachable by scrolling. Check the desktop's Light and Dark
+   palettes at 4K.
 2. In **Settings → Appearance → Rain on glass**, select **On** and
    **CPU only** at 100%. Capture the Stress window and taskbar during
    sustained Calm and Storm runs in both palettes. Compare the readout with
