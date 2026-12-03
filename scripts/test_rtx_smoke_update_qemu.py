@@ -134,7 +134,6 @@ def scenario(args, base, name):
     disks = make_fixture_disks(base)
     keep = {**disks, 'other_stick': other}
     before = {k: sha(p) for k, p in keep.items()}
-    stick_before = sha(stick)
     names = list(tool.NAMES)
     result = {'scenario': name}
     vm = Vm(base, stick, other, disks)
@@ -149,6 +148,9 @@ def scenario(args, base, name):
         run = tool.Run(bridge, None)
         result['boot1_status'] = run.status(session)
         assert result['boot1_status'].get('set') == 'root', result['boot1_status']
+        # The EFI loader can persist LOADER.TXT during boot. Compare from
+        # the live pre-update state so that boot-time writes are excluded.
+        stick_before = sha(stick)
         if name == 'cycle':
             blobs, manifest = tool.load_set(args.files_b)
             binary = tool.binary_manifest(blobs, manifest['payload_id'], manifest['commit'])
