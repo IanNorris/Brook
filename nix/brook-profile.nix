@@ -24,9 +24,9 @@ let
                  "quake2" "steam" "vscodium" ];
   fonts = import ../tools/brook-fonts-pkg {};
   cursors = import ../tools/brook-cursor-theme {};
-  baseLaunchers = [ "brook-settings" "org.brook.TaskManager" ];
+  baseLaunchers = [ "brook-settings" "org.brook.TaskManager" "org.brook.Photos" ];
   baseExecutables = [ "brook-run" "hardware-dbus" "hardware-message" "hardware-brook-settings"
-                      "hardware-brook-task-manager" "brook-stage-profile" ];
+                      "hardware-brook-task-manager" "hardware-brook-photos" "brook-stage-profile" ];
   selection = import ./resolve-brook-apps.nix {
     inherit lib apps target allowUnfree publicRelease kernelCapabilities baseLaunchers baseExecutables;
     registry = catalog.apps;

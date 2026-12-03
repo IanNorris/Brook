@@ -36,8 +36,8 @@ let
   profile = overrides: import ./brook-profile.nix ({ inherit pkgs; target = "qemu"; } // overrides);
 in
 # A compatibility preset update needs a deliberate change to both pins.
-assert compat.drvPath == "/nix/store/78bdqk21dskpwfgbhgrb5gi4dkxfzspb-brook-network-hardware-desktop.drv";
-assert compat.outPath == "/nix/store/gv08r680fpbb1vw9nx9gi2sx3m6fgxpm-brook-network-hardware-desktop";
+assert compat.drvPath == "/nix/store/2df8f9xb13g74gkp121q8568l8wvaspz-brook-network-hardware-desktop.drv";
+assert compat.outPath == "/nix/store/zivw16lmbhhs6sj7fhjixfr8jwgyzpyr-brook-network-hardware-desktop";
 assert normalizedSelectedWrapper == wrapper false;
 assert (resolve {}).launcherIds == [ "example.Settings" "example.Demo" ];
 assert (resolve { kernelCapabilities.wayland-demo = 1; }).requiredCapabilities.wayland-demo == 1;
@@ -67,7 +67,7 @@ assert rejects ((profile { apps = [ "steam" ]; allowUnfree = true; publicRelease
 assert rejects ((profile { extraPackageNames = [ "steam" ]; allowUnfree = true; }).manifest);
 assert !(profile { apps = [ "steam" ]; allowUnfree = true; }).manifest.redistributable;
 assert (profile { apps = [ "steam" ]; allowUnfree = true; }).manifest.launcherIds
-  == [ "brook-settings" "org.brook.TaskManager" "brook-hardware-steam" ];
+  == [ "brook-settings" "org.brook.TaskManager" "org.brook.Photos" "brook-hardware-steam" ];
 assert rejects ((profile { extraPackageNames = [ "no-such-brook-test-package" ]; }).manifest);
 assert rejects ((profile { extraPackageNames = [ "lib" ]; }).manifest);
 assert rejects ((profile { extraPackageNames = [ "pkgsCross.aarch64-multiplatform.hello" ]; }).manifest);
@@ -79,9 +79,9 @@ assert rejects ((profile { apps = [ "chromium" ]; kernelCapabilities = { }; }).m
 assert (profile { apps = [ "chromium" ]; kernelCapabilities.chromium-sandbox = 1; })
   .manifest.requiredCapabilities.chromium-sandbox == 1;
 assert (profile { apps = [ "mousepad" ]; extraPackageNames = [ "htop" ]; })
-  .manifest.launcherIds == [ "brook-settings" "org.brook.TaskManager" "org.xfce.mousepad" ];
+  .manifest.launcherIds == [ "brook-settings" "org.brook.TaskManager" "org.brook.Photos" "org.xfce.mousepad" ];
 assert (profile { target = "vmware"; apps = [ "mousepad" "qalculate" ]; })
-  .manifest.launcherIds == [ "brook-settings" "org.brook.TaskManager" "org.xfce.mousepad" "qalculate-gtk" ];
+  .manifest.launcherIds == [ "brook-settings" "org.brook.TaskManager" "org.brook.Photos" "org.xfce.mousepad" "qalculate-gtk" ];
 assert !(builtins.elem "calculator" (lib.attrNames (import ./app-registry.nix { inherit pkgs; }).apps));
 assert (profile { target = "vmware"; apps = [ "qalculate" ]; }).manifest.redistributable;
 true
