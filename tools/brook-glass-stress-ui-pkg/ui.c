@@ -662,8 +662,9 @@ static void finish_if_ready(struct App *app)
     } else {
         status = g_strdup("Run finished.");
     }
-    g_debug("Stress runner exited success=%d workers=%u/%u stop_ms=%.3f request_ms=%.3f close=%d",
-            good, app->sample.reaped, app->sample.started, app->sample.stop_ms, request_ms, app->closing);
+    g_debug("Stress runner exited success=%d workers=%u/%u stop_ms=%.3f request_ms=%.3f close=%d processes=%u/%u",
+            good, app->sample.reaped, app->sample.started, app->sample.stop_ms, request_ms, app->closing,
+            app->sample.process_reaped, app->sample.process_started);
     g_clear_object(&app->input);
     g_clear_object(&app->errors);
     g_clear_object(&app->runner);
@@ -869,6 +870,7 @@ static gboolean launch_runner(struct App *app)
     g_debug("Stress started runner (workers=%u) processes=%u priority=%s",
             app->active[THREADS], app->active[PROCESSES], priority_ids[priority]);
     app->request_us = 0;
+    app->topology_ready_us = 0;
     app->pending = app->revision = 0;
     app->stopped = app->waited = app->eof = app->errors_eof = FALSE;
     app->error_summary[0] = 0;
