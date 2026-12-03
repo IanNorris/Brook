@@ -57,6 +57,10 @@ int main(int argc,char **argv){
     /* Boot feature nv-glass-blur (shell environment): transparency is on by default on
      * GPU machines (Ian, 2 Dec); "off" is the opaque A/B control. */
     {const char *featureBlur=getenv("BROOK_NV_GLASS_BLUR");if(nvIcd && featureBlur && !strcmp(featureBlur,"0"))nvNoBlur=1;}
+    /* Boot feature glass-rain (shell environment, default on): "0" turns the load-driven rain
+     * off in the renderer (BROOK_RENDER_RAIN=0); otherwise the renderer's default applies. */
+    {const char *featureRain=getenv("BROOK_GLASS_RAIN");
+     if(featureRain && !strcmp(featureRain,"0") && setenv("BROOK_RENDER_RAIN","0",1))return 1;}
     if(nvIcd){
         if(access(nvIcd,R_OK)!=0){
             fprintf(stderr,"DESKTOP_SUPERVISOR_NV_FALLBACK ICD unavailable: %s\n",nvIcd);

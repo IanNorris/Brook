@@ -32,6 +32,7 @@
 #include "desktop_pipeline.h"
 #include "desktop_app_present.h"
 #include "desktop_surfaces.h"
+#include "glass_rain.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <stdint.h>
@@ -288,6 +289,27 @@ static void glass_blur_poll(uint64_t now)
     if(!want)renderer_report_capabilities(0);   /* the next frame draws without blur */
     else g_backdropUnavailable=0;                /* re-probe at the next frame */
     fprintf(stderr,"DESKTOP_GLASS_BLUR %s (run-time toggle)\n",want?"on":"off");
+}
+/* Rain on glass (glass_rain.h): boot feature via BROOK_RENDER_RAIN (default
+ * on), runtime file /tmp/brook-glass-rain read about once a second. */
+static struct GlassRain g_rain;
+static uint64_t g_rainPollNs;
+static unsigned g_surfacesVersion=BROOK_DESKTOP_SURFACES_VERSION_LOAD;
+static uint64_t g_rainFrames;
+static void glass_rain_poll(uint64_t now)
+{
+    if(!g_rain.enabled || (g_rainPollNs && now>=g_rainPollNs && now-g_rainPollNs<1000000000ull))return;
+    g_rainPollNs=now;
+    char text[32];size_t n=0;
+    FILE *f=fopen("/tmp/brook-glass-rain","r");
+    if(f){n=fread(text,1,sizeof(text),f);fclose(f);}
+    float forced=g_rain.forced;
+    const enum GlassRainMode mode=glass_rain_parse(text,n,&forced);
+    if(mode!=g_rain.mode || (mode==GLASS_RAIN_FORCED && forced!=g_rain.forced)){
+        fprintf(stderr,"DESKTOP_GLASS_RAIN mode=%s forced=%.2f (run-time control)\n",
+            mode==GLASS_RAIN_OFF?"off":mode==GLASS_RAIN_AUTO?"auto":"forced",mode==GLASS_RAIN_FORCED?forced:0.0f);
+        g_rain.mode=mode;g_rain.forced=forced;
+    }
 }
 static void glass_frame_time_add(uint64_t frameNs,int gpuValid,uint64_t gpuNs,uint64_t atlasNs,uint64_t drawNs)
 {
@@ -1242,6 +1264,7 @@ static int render_frame(int drm,struct RenderContext *ctx,uint32_t *visible,uint
     uint64_t traceReceived=0,traceIncarnation=0,traceCommit=0,traceSubmitStart=0;uint32_t traceWindow=0;
     uint32_t scene[SCENE_HEADER]={0};long ticket=-1;int result=-1,attemptPartial=0,savedErrno=0,presentFailed=0;unsigned frameDirect=0;const char *stage="query";
     const char *deferReason=NULL;
+    int rainFrame=0; /* this frame redraws the glass for rain (glass_rain_frame) */
     uint64_t statsSubmitStart=0;
     struct DesktopGpuOffer *layerOffer[BROOK_DESKTOP_LAYER_LIMIT]={0};
     int fullscreenObserved=0, fullscreenCopied=0, fullscreenLatchDeferred=0, fullscreenLayer=-1;
@@ -1260,9 +1283,20 @@ static int render_frame(int drm,struct RenderContext *ctx,uint32_t *visible,uint
      * them off for good; any other failure leaves this frame without. */
     g_frameSurfaces.count=0;
     if(g_surfaceRecords){
-        static struct BrookDesktopSurfaces reply;memset(&reply,0,sizeof(reply));reply.version=BROOK_DESKTOP_SURFACES_VERSION;
-        if(!syscall(BROOK_SYS_DESKTOP_LAYERS,BROOK_DESKTOP_SURFACES_QUERY,&reply,sizeof(reply),0,0,0)){
-            desktop_surface_set_from(&g_frameSurfaces,&reply);++g_surfaceStats.queries;}
+        /* Surfaces v3 also carries the system load (rain); an older kernel
+         * refuses v3 with EINVAL: ask v2 from then on. */
+        static struct BrookDesktopSurfaces reply;memset(&reply,0,sizeof(reply));reply.version=g_surfacesVersion;
+        long queried=syscall(BROOK_SYS_DESKTOP_LAYERS,BROOK_DESKTOP_SURFACES_QUERY,&reply,sizeof(reply),0,0,0);
+        if(queried && errno==EINVAL && g_surfacesVersion!=BROOK_DESKTOP_SURFACES_VERSION){
+            g_surfacesVersion=BROOK_DESKTOP_SURFACES_VERSION;
+            memset(&reply,0,sizeof(reply));reply.version=g_surfacesVersion;
+            queried=syscall(BROOK_SYS_DESKTOP_LAYERS,BROOK_DESKTOP_SURFACES_QUERY,&reply,sizeof(reply),0,0,0);
+        }
+        if(!queried){
+            desktop_surface_set_from(&g_frameSurfaces,&reply);++g_surfaceStats.queries;
+            if(g_rain.enabled && reply.version==BROOK_DESKTOP_SURFACES_VERSION_LOAD)
+                glass_rain_feed(&g_rain,monotonic_ns(),glass_rain_load_sample(reply.reserved));
+        }
         else if(errno==EINVAL)g_surfaceRecords=0;
     }
     const size_t words=SCENE_HEADER;
@@ -1695,6 +1729,14 @@ static int render_frame(int drm,struct RenderContext *ctx,uint32_t *visible,uint
         const struct QuadRect r=blur.tiles[n].screen;
         desktop_damage_add(&track->glassDamage,(struct DesktopDamageRect){r.x0,r.y0,r.x1,r.y1},width,height);
     }
+    /* Rain: redraw the visible glass at most at 30 Hz while it rains, once
+     * more when it stops, and never while no glass is on screen. */
+    if(g_rain.enabled && ctx->quad){
+        const uint64_t now=monotonic_ns();
+        glass_rain_poll(now);
+        rainFrame=glass_rain_frame(&g_rain,now,blurEnabled && blur.count!=0);
+        brook_vk_quad_pass_set_rain(ctx->quad,g_rain.time,g_rain.drawn);
+    }
     /* A cursor handoff needs a clean scanout image even if cached damage
      * says the desktop was idle or the previous cursor was hidden. */
     const int cursorHandoff=cursorEpoch && ctx->scanoutCount;
@@ -1738,6 +1780,8 @@ static int render_frame(int drm,struct RenderContext *ctx,uint32_t *visible,uint
                 for(unsigned n=0;n<track->glassDamage.count;++n)
                     desktop_damage_add(&changes,track->glassDamage.rects[n],width,height);
             }
+            if(rainFrame)for(unsigned n=0;n<track->glassDamage.count;++n)
+                desktop_damage_add(&changes,track->glassDamage.rects[n],width,height);
             if(trackBase->shellShadowKey!=track->shellShadowKey){
                 for(unsigned n=0;n<trackBase->shellShadowDamage.count;++n)
                     desktop_damage_add(&changes,trackBase->shellShadowDamage.rects[n],width,height);
@@ -2579,6 +2623,7 @@ done:
         ++stats->reasons[fullscreenReason];
     }
     if(result==0 && g_nvFullscreenCopy)g_fullscreenShown=fullscreenSource;
+    if(result==0 && rainFrame){glass_rain_presented(&g_rain,monotonic_ns());++g_rainFrames;}
     if(result==2 && g_nvGlass)
         GLASS_STAMP("{\"ev\":\"defer\",\"t0\":%llu,\"t\":%llu,\"frame\":%llu,\"reason\":\"%s\"}",
             (unsigned long long)timing[0],(unsigned long long)brook_frame_stamps_now(),
@@ -3233,6 +3278,7 @@ int main(int argc,char **argv){
     g_quadOcclusion=!getenv("BROOK_RENDER_QUAD_NO_OCCLUSION");
     const char *blur=getenv("BROOK_RENDER_BLUR");
     g_backdropBlur=blur && !strcmp(blur,"1");
+    {const char *rain=getenv("BROOK_RENDER_RAIN");glass_rain_init(&g_rain,!(rain && rain[0]=='0'),monotonic_ns());}
     g_carrySlack=getenv("BROOK_RENDER_CARRY_SLACK");
     g_chromeHoles=!getenv("BROOK_RENDER_CHROME_FULL");
     {const char *keep=getenv("BROOK_RENDER_CHROME_KEEP");g_chromeKeep=!(keep && keep[0]=='0');}

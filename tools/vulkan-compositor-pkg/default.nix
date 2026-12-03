@@ -74,6 +74,8 @@ pkgs.stdenv.mkDerivation {
     $CC -std=c11 -O2 -Wall -Wextra -Werror -c graphics_image.c -o graphics_image.o
     $CC -std=c11 -O2 -Wall -Wextra -Werror -c graphics_pass.c -o graphics_pass.o
     $CC -std=c11 -O2 -Wall -Wextra -Werror -c quad_pass.c -o quad_pass.o
+    $CC -std=c11 -O2 -Wall -Wextra -Werror glass_rain_test.c -lm -o brook-glass-rain-test
+    ./brook-glass-rain-test
     $CC -std=c11 -O2 -Wall -Wextra -Werror quad_plan_test.c -o brook-quad-plan-test
     ./brook-quad-plan-test
     $CC -std=c11 -O2 -Wall -Wextra -Werror quad_upload_damage_test.c -o brook-quad-upload-damage-test
@@ -131,9 +133,9 @@ pkgs.stdenv.mkDerivation {
     $CC -std=c11 -O2 -Wall -Wextra -Werror desktop_layers_vulkan_test.c renderer.o -lvulkan -o brook-desktop-layers-vulkan-test
     $CC -std=c11 -O2 -Wall -Wextra -Werror quad_pass_host_test.c renderer.o quad_pass.o -lvulkan -o brook-quad-pass-host-test
     ./brook-quad-pass-host-test --blur-layout
-    $CC -std=c11 -O2 -Wall -Wextra -Werror quad_shared_cache_test.c -lvulkan -o quad-shared-cache-test
+    $CC -std=c11 -O2 -Wall -Wextra -Werror quad_shared_cache_test.c -lvulkan -lm -o quad-shared-cache-test
     ./quad-shared-cache-test
-    $CC -std=c11 -O2 -Wall -Wextra -Werror desktop_renderer_host_test.c renderer.o graphics_image.o graphics_pass.o quad_pass.o -lvulkan -o brook-desktop-renderer-host-test
+    $CC -std=c11 -O2 -Wall -Wextra -Werror desktop_renderer_host_test.c renderer.o graphics_image.o graphics_pass.o quad_pass.o -lvulkan -lm -o brook-desktop-renderer-host-test
     ./brook-desktop-renderer-host-test --scanout-backpressure-qa
     ./brook-desktop-renderer-host-test --client-scanout-qa
     ./brook-desktop-renderer-host-test --nv-timing-rate-qa 2> nv-timing-rate.log
@@ -142,10 +144,10 @@ pkgs.stdenv.mkDerivation {
     grep -F 'retry id=1000 n=300 fast_release=0 early_releases=300 retry_wait_us=44000 retry_wait_max_us=17000 retry_hist=290,0,9,0,0,1,0,0' nv-timing-rate.log
     grep -F 'capture id=1000 size=7680x2160 n=300 client_us=2' nv-timing-rate.log
     grep -F 'capture id=6100 size=7680x2160 n=20' nv-timing-rate.log
-    $CC -std=c11 -O2 -Wall -Wextra -Werror desktop_renderer.c renderer.o graphics_image.o graphics_pass.o quad_pass.o -lvulkan -o brook-desktop-renderer
+    $CC -std=c11 -O2 -Wall -Wextra -Werror desktop_renderer.c renderer.o graphics_image.o graphics_pass.o quad_pass.o -lvulkan -lm -o brook-desktop-renderer
     $CC -std=c11 -O2 -Wall -Wextra -Werror -DBROOK_SUPERVISOR_DIAGNOSTIC_REUSE_BACKDROP=1 desktop_supervisor.c -o brook-desktop-supervisor-reuse-backdrop
     $CC -std=c11 -O2 -Wall -Wextra -Werror -DBROOK_SUPERVISOR_DIAGNOSTIC_BARE=1 desktop_supervisor.c -o brook-desktop-supervisor-bare
-    $CC -std=c11 -O2 -Wall -Wextra -Werror -DBROOK_RENDER_TEST_SOURCE_CRASH=1 desktop_renderer.c renderer.o graphics_image.o graphics_pass.o quad_pass.o -lvulkan -o brook-desktop-renderer-test-source-crash
+    $CC -std=c11 -O2 -Wall -Wextra -Werror -DBROOK_RENDER_TEST_SOURCE_CRASH=1 desktop_renderer.c renderer.o graphics_image.o graphics_pass.o quad_pass.o -lvulkan -lm -o brook-desktop-renderer-test-source-crash
     $CC -std=c11 -O2 -Wall -Wextra -Werror desktop_renderer_client_test.c -o brook-desktop-renderer-client-test
     $CC -std=c11 -O2 -Wall -Wextra -Werror desktop_present_test.c -o brook-desktop-present-test
     $CC -std=c11 -O2 -Wall -Wextra -Werror desktop_same_title_test.c -o brook-desktop-same-title-test

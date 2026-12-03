@@ -7,6 +7,27 @@ static uint64_t g_metricsAppIdentity=0,g_metricsAppGeneration=0;
 // the renderer's GPU-source frame reports, on different threads.
 static SpinLock g_appCadenceLock;
 static DesktopClientFrameFilter g_appClientFrames;
+// GPU busy for the load word (Glass rain), sampled with the CPU figure.
+// Intel: the thermal balance's render occupancy while it runs; NVIDIA: the
+// nv-drm statistics (nv-drm-gpu-stats) without Glass's own channels.
+#ifdef BROOK_NV_GSP
+bool NvGpuLoadPermille(uint64_t nowMs,uint32_t& permille);
+#endif
+static uint32_t g_desktopGpuPermille=0;
+static bool g_desktopGpuValid=false;
+static void SampleDesktopGpuLoad(uint64_t now) {
+    uint32_t gpu=0;bool valid=false;
+    const auto balance=ThermalBalanceRead();
+    if(balance.enabled && balance.last.loadValid && balance.lastSampleAt && now>=balance.lastSampleAt &&
+       now-balance.lastSampleAt<3000){
+        gpu=balance.last.gpuBusyPermille>1000?1000:balance.last.gpuBusyPermille;valid=true;
+    }
+#ifdef BROOK_NV_GSP
+    if(!valid)valid=NvGpuLoadPermille(now,gpu);
+#endif
+    __atomic_store_n(&g_desktopGpuPermille,valid?gpu:0u,__ATOMIC_RELAXED);
+    __atomic_store_n(&g_desktopGpuValid,valid,__ATOMIC_RELAXED);
+}
 static void SampleDesktopMetrics(uint64_t now) {
     if(g_desktopStats.tick && now-g_desktopStats.tick<500)return;
     uint64_t busy=0,idle=0;
@@ -27,6 +48,7 @@ static void SampleDesktopMetrics(uint64_t now) {
     const uint64_t total=PmmGetTotalPageCount(),free=PmmGetFreePageCount();
     g_desktopStats={now,rate(disk[0],g_metricsRead),rate(disk[1],g_metricsWrite),rate(down,g_metricsDown),rate(up,g_metricsUp),
         static_cast<uint32_t>(elapsed && db+di?db*100/(db+di):0),static_cast<uint32_t>(total && free<=total?(total-free)*100/total:0)};
+    SampleDesktopGpuLoad(now);
     g_metricsBusy=busy;g_metricsIdle=idle;g_metricsRead=disk[0];g_metricsWrite=disk[1];g_metricsDown=down;g_metricsUp=up;
 }
 DesktopTelemetry WmDesktopTelemetryRead() {
@@ -39,6 +61,15 @@ DesktopTelemetry WmDesktopTelemetryRead() {
     copy.cpuPercent=__atomic_load_n(&g_desktopStats.cpuPercent,__ATOMIC_RELAXED);
     copy.memoryPercent=__atomic_load_n(&g_desktopStats.memoryPercent,__ATOMIC_RELAXED);
     return copy;
+}
+uint64_t WmDesktopLoadWord() {
+    const uint64_t tick=__atomic_load_n(&g_desktopStats.tick,__ATOMIC_RELAXED);
+    if(!tick)return 0;
+    uint64_t cpu=__atomic_load_n(&g_desktopStats.cpuPercent,__ATOMIC_RELAXED)*10ull;if(cpu>1000)cpu=1000;
+    uint64_t word=cpu|BROOK_DESKTOP_LOAD_CPU_VALID;
+    if(__atomic_load_n(&g_desktopGpuValid,__ATOMIC_RELAXED))
+        word|=(uint64_t)__atomic_load_n(&g_desktopGpuPermille,__ATOMIC_RELAXED)<<16|BROOK_DESKTOP_LOAD_GPU_VALID;
+    return word;
 }
 void WmObserveDesktopTick(uint64_t now) {
     g_desktopCadence.Record(now);SampleDesktopMetrics(now);

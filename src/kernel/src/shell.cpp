@@ -132,6 +132,8 @@ static constexpr char kNvFastReleaseDefault[] = "BROOK_NV_FAST_RELEASE=";
 static constexpr char kNvGlassBlurDefault[] = "BROOK_NV_GLASS_BLUR=";
 // nv-glass-latch-ready: read by the Glass renderer; empty = image default (on).
 static constexpr char kNvGlassLatchReadyDefault[] = "BROOK_NV_GLASS_LATCH_READY=";
+// glass-rain: read by the Glass supervisor (desktop_supervisor.c); empty = image default (on).
+static constexpr char kGlassRainDefault[] = "BROOK_GLASS_RAIN=";
 
 const char* ShellLaunchEnvironmentEntry(const char* entry, uint32_t uid) {
     if (entry == kWaylandShmDamageDefault) {
@@ -141,6 +143,14 @@ const char* ShellLaunchEnvironmentEntry(const char* entry, uint32_t uid) {
             BootFeatureApplied(flag);
             return features::Matches(value, "on") ? "BROOK_WAYLAND_SHM_DAMAGE=1" :
                                                      "BROOK_WAYLAND_SHM_DAMAGE=0";
+        }
+    }
+    if (entry == kGlassRainDefault) {
+        constexpr char flag[] = "glass-rain";
+        const auto value = BootFeatureOverride(flag);
+        if (value.data) {
+            BootFeatureApplied(flag);
+            return features::Matches(value, "on") ? "BROOK_GLASS_RAIN=1" : "BROOK_GLASS_RAIN=0";
         }
     }
 #ifdef BROOK_NV_GSP
@@ -201,6 +211,7 @@ static constexpr const char* g_defaultEnvp[] = {
     kNvFastReleaseDefault,
     kNvGlassBlurDefault,
     kNvGlassLatchReadyDefault,
+    kGlassRainDefault,
     "DISPLAY=:0",
     "XDG_RUNTIME_DIR=/run/user/1000",
     "TMPDIR=/tmp",
