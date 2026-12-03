@@ -819,7 +819,41 @@ static int nv_timing_rate_qa(void)
     assert(!g_nvTiming.frames);
     return 0;
 }
+static void rain_stats_output(const char *prefix,const char *name,uint64_t time)
+{
+    static char path[192];
+    const int size=snprintf(path,sizeof(path),"%s-%s.json",prefix,name);
+    assert(size>0 && (size_t)size<sizeof(path));
+    assert(setenv("BROOK_RENDER_STATS_PATH",path,1)==0);
+    stats_init(2);
+    stats_publish(time);
+    assert(!g_statsOutput.failures && access(path,R_OK)==0);
+}
+
+static int rain_stats_qa(const char *prefix)
+{
+    glass_rain_init(&g_rain,1,0);
+    g_rain.settings.driver=BROOK_RAIN_GPU;
+    glass_rain_feed(&g_rain,1000000000ull,1ull<<32);
+    rain_stats_output(prefix,"unavailable",1000000000ull);
+    g_rain.override=GLASS_RAIN_OVERRIDE_FORCED;
+    g_rain.forced=0.7f;
+    const uint64_t frame=glass_rain_frame(&g_rain,1100000000ull,1);
+    assert(frame);
+    glass_rain_submitted(&g_rain,frame);
+    // Publish the intensity actually bound by the presented quad.
+    glass_rain_record_presented(frame,1200000000ull,1,0.625f);
+    rain_stats_output(prefix,"presented",1200000000ull);
+    g_rain.paused=1;
+    const uint64_t cooling=glass_rain_frame(&g_rain,1300000000ull,1);
+    assert(cooling && cooling!=frame);
+    glass_rain_record_presented(cooling,1400000000ull,1,0.0f);
+    rain_stats_output(prefix,"paused",1400000000ull);
+    return 0;
+}
+
 int main(int argc,char **argv){
+    if(argc==3 && !strcmp(argv[1],"--rain-stats-qa"))return rain_stats_qa(argv[2]);
     if(argc==2 && !strcmp(argv[1],"--nv-timing-rate-qa"))return nv_timing_rate_qa();
     if(argc==2 && !strcmp(argv[1],"--scanout-backpressure-qa"))return scanout_backpressure_qa();
     if(argc==2 && !strcmp(argv[1],"--client-scanout-qa"))return client_scanout_qa();

@@ -485,6 +485,10 @@ void brook_vk_quad_pass_set_rain(BrookVkQuadPass *p,float time,float intensity){
     p->rainTime=time;
     p->rainIntensity=intensity>0.0f?(intensity<1.0f?intensity:1.0f):0.0f;
 }
+float brook_vk_quad_pass_rain_applied(const BrookVkQuadPass *p){
+    return p?p->rainDraw:0.0f;
+}
+
 void brook_vk_quad_pass_set_modifiers(BrookVkQuadPass *p,int enabled){if(p)p->modifiers=enabled!=0;}
 int brook_vk_quad_pass_set_source_modifiers(BrookVkQuadPass *p,const uint64_t *modifiers,size_t count){
     if(!p || count>BROOK_VK_MAX_LAYERS)return 0;

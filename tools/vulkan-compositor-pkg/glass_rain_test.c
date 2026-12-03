@@ -1,137 +1,176 @@
+#define _POSIX_C_SOURCE 200809L
 #include "glass_rain.h"
+#include "glass_rain_preferences_file.h"
 #include <assert.h>
-#include <math.h>
 #include <stdio.h>
 
 #define MS 1000000ull
-#define S 1000000000ull
-static uint64_t word(unsigned cpu,int gpuValid,unsigned gpu){
-    return (uint64_t)cpu|((uint64_t)gpu<<16)|(1ull<<32)|(gpuValid?1ull<<33:0);
+#define S (1000*MS)
+
+static uint64_t sample(unsigned cpu,int cpuValid,unsigned gpu,int gpuValid)
+{
+    return cpu | (uint64_t)gpu<<16 | (uint64_t)!!cpuValid<<32 | (uint64_t)!!gpuValid<<33;
 }
 
-static void parse(void){
-    float f=-1.0f;
-    assert(glass_rain_parse(NULL,0,&f)==GLASS_RAIN_AUTO);
-    assert(glass_rain_parse("auto\n",5,&f)==GLASS_RAIN_AUTO);
-    assert(glass_rain_parse("0\n",2,&f)==GLASS_RAIN_OFF);
-    assert(glass_rain_parse("0.0",3,&f)==GLASS_RAIN_OFF);
-    assert(glass_rain_parse(" 0.7 \n",6,&f)==GLASS_RAIN_FORCED && fabsf(f-0.7f)<1e-6f);
-    assert(glass_rain_parse("1",1,&f)==GLASS_RAIN_FORCED && f==1.0f);
-    assert(glass_rain_parse("1.5",3,&f)==GLASS_RAIN_AUTO);
-    assert(glass_rain_parse("-0.2",4,&f)==GLASS_RAIN_AUTO);
-    assert(glass_rain_parse("rain",4,&f)==GLASS_RAIN_AUTO);
-    assert(glass_rain_parse("nan",3,&f)==GLASS_RAIN_AUTO);
+static void debug_override(void)
+{
+    float value=0;
+    assert(glass_rain_parse_override(NULL,0,&value)==GLASS_RAIN_OVERRIDE_NONE);
+    assert(glass_rain_parse_override("junk",4,&value)==GLASS_RAIN_OVERRIDE_NONE);
+    assert(glass_rain_parse_override("auto\n",5,&value)==GLASS_RAIN_OVERRIDE_AUTO);
+    assert(glass_rain_parse_override("0\n",2,&value)==GLASS_RAIN_OVERRIDE_OFF);
+    assert(glass_rain_parse_override(" 0.7 \n",6,&value)==GLASS_RAIN_OVERRIDE_FORCED && fabsf(value-0.7f)<1e-6f);
+    assert(glass_rain_parse_override("1.5",3,&value)==GLASS_RAIN_OVERRIDE_NONE);
+    assert(glass_rain_parse_override("nan",3,&value)==GLASS_RAIN_OVERRIDE_NONE);
+    assert(glass_rain_parse_override("0.7\0junk",8,&value)==GLASS_RAIN_OVERRIDE_NONE);
 }
 
-static void load_word(void){
-    assert(glass_rain_load_sample(0)<0.0f);                       /* older kernel: nothing */
-    assert(fabsf(glass_rain_load_sample(word(300,0,900))-0.3f)<1e-6f); /* GPU not valid: CPU only */
-    assert(fabsf(glass_rain_load_sample(word(300,1,900))-0.9f)<1e-6f); /* max(CPU, GPU) */
-    assert(fabsf(glass_rain_load_sample(word(700,1,200))-0.7f)<1e-6f);
-    assert(glass_rain_load_sample(word(4000,1,0))==1.0f);
-}
-
-/* Exponential smoothing with tau = 6 s, independent of the sampling rate. */
-static void smoothing(void){
-    struct GlassRain a,b;glass_rain_init(&a,1,0);glass_rain_init(&b,1,0);
-    glass_rain_feed(&a,1*S,0.0f);glass_rain_feed(&b,1*S,0.0f);
-    assert(a.load==0.0f);
-    for(uint64_t t=1*S+16*MS;t<=7*S;t+=16*MS)glass_rain_feed(&a,t,1.0f);   /* 60 Hz polls */
-    glass_rain_feed(&b,1*S+500*MS,1.0f);
-    for(uint64_t t=1*S+500*MS;t<=7*S;t+=500*MS)glass_rain_feed(&b,t,1.0f); /* 2 Hz samples */
-    /* After one tau about 63 % of the step, either way. */
-    const float want=1.0f-expf(-1.0f);
-    assert(fabsf(a.load-want)<0.01f && fabsf(b.load-want)<0.01f);
-    for(uint64_t t=7*S;t<=40*S;t+=16*MS)glass_rain_feed(&a,t,1.0f);
-    assert(a.load>0.99f);
-    /* A step down eases out the same way. */
-    for(uint64_t t=40*S+16*MS;t<=46*S;t+=16*MS)glass_rain_feed(&a,t,0.0f);
-    assert(fabsf(a.load-expf(-1.0f))<0.015f);
-    /* A long gap (renderer stalled, or the glass hidden for a minute) restarts from the sample. */
-    glass_rain_feed(&a,200*S,0.5f);
-    assert(a.load==0.5f);
-    glass_rain_feed(&a,201*S,-1.0f);          /* no sample: unchanged */
-    assert(a.load==0.5f);
-}
-
-static void target(void){
-    struct GlassRain r;glass_rain_init(&r,1,0);
-    assert(glass_rain_target(&r)==0.0f);      /* no load yet */
-    glass_rain_feed(&r,1,0.05f);
-    assert(glass_rain_target(&r)==0.0f);      /* quiet desktop: dry */
-    r.load=GLASS_RAIN_LOAD_LOW;assert(glass_rain_target(&r)==0.0f);
-    r.load=0.5f;const float mid=glass_rain_target(&r);assert(mid>0.3f && mid<0.7f);
-    r.load=0.95f;assert(glass_rain_target(&r)==1.0f);
-    r.mode=GLASS_RAIN_OFF;assert(glass_rain_target(&r)==0.0f);
-    r.mode=GLASS_RAIN_FORCED;r.forced=0.3f;r.load=0.0f;assert(glass_rain_target(&r)==0.3f);
-    r.enabled=0;assert(glass_rain_target(&r)==0.0f); /* boot feature off wins */
-}
-
-/* Damage: at most 30 Hz while raining, none without glass, one clearing
- * frame when it stops, then nothing. */
-static void frames(void){
-    struct GlassRain r;glass_rain_init(&r,1,0);
-    unsigned n=0;
-    for(uint64_t t=0;t<10*S;t+=1*MS)n+=glass_rain_frame(&r,t,1);   /* dry: never */
-    assert(n==0 && r.drawn==0.0f);
-    r.mode=GLASS_RAIN_FORCED;r.forced=0.5f;
-    uint64_t last=0;n=0;
-    for(uint64_t t=10*S;t<20*S;t+=1*MS)if(glass_rain_frame(&r,t,1)){
-        glass_rain_presented(&r,t);
-        if(n)assert(t-last>=GLASS_RAIN_FRAME_NS);
-        last=t;++n;
-        assert(r.drawn==0.5f && r.time>=0.0f && r.time<256.0f);
+static void drivers_and_modes(void)
+{
+    struct GlassRain rain;
+    glass_rain_init(&rain,1,0);
+    assert(rain.settings.mode==BROOK_RAIN_ON && rain.settings.scale==100);
+    assert(!glass_rain_source_available(&rain) && glass_rain_target(&rain)==0);
+    glass_rain_feed(&rain,S,sample(95,1,999,1));
+    assert(glass_rain_target(&rain)==1);  // System uses the maximum.
+    rain.settings.driver=BROOK_RAIN_CPU;
+    assert(glass_rain_source_available(&rain) && glass_rain_target(&rain)==0);
+    rain.settings.driver=BROOK_RAIN_GPU;
+    for(unsigned scale=0;scale<=200;scale=scale?scale*2:50){
+        rain.settings.scale=scale;
+        assert(glass_rain_target(&rain)==fminf((float)scale/100,1));
     }
-    assert(n>=295 && n<=300);
-    /* 60 Hz polls: every other poll. */
-    n=0;for(uint64_t t=20*S;t<21*S;t+=16666667ull)if(glass_rain_frame(&r,t,1)){glass_rain_presented(&r,t);++n;}
-    assert(n>=29 && n<=31);
-    /* No glass on screen (fullscreen game): no damage, values kept. */
-    n=0;for(uint64_t t=21*S;t<25*S;t+=1*MS)n+=glass_rain_frame(&r,t,0);
-    assert(n==0 && r.drawn==0.5f);
-    /* Glass back: drawn at once. */
-    assert(glass_rain_frame(&r,25*S,1)==1);glass_rain_presented(&r,25*S);
-    /* A deferred rain frame is asked for again at the next poll. */
-    assert(glass_rain_frame(&r,25*S+40*MS,1)==1);
-    assert(glass_rain_frame(&r,25*S+56*MS,1)==1);glass_rain_presented(&r,25*S+56*MS);
-    assert(glass_rain_frame(&r,25*S+72*MS,1)==0);
-    /* Off: one clearing frame (again until it is presented), then idle. */
-    r.mode=GLASS_RAIN_OFF;
-    assert(glass_rain_frame(&r,25*S+100*MS,1)==1 && r.drawn==0.0f);
-    assert(glass_rain_frame(&r,25*S+116*MS,1)==1 && r.drawn==0.0f);
-    glass_rain_presented(&r,25*S+116*MS);
-    n=0;for(uint64_t t=26*S;t<30*S;t+=1*MS)n+=glass_rain_frame(&r,t,1);
-    assert(n==0);
-    /* At or below the threshold counts as dry. */
-    r.mode=GLASS_RAIN_FORCED;r.forced=GLASS_RAIN_MIN;
-    assert(!glass_rain_frame(&r,31*S,1));
-    /* Auto: load ramps the rain in gradually; time wraps every 256 s. */
-    glass_rain_init(&r,1,0);
-    float prev=0.0f;int started=0;
-    for(uint64_t t=0;t<60*S;t+=16*MS){
-        glass_rain_feed(&r,t,t<1*S?0.0f:1.0f);
-        if(glass_rain_frame(&r,t,1)){
-            glass_rain_presented(&r,t);
-            assert(r.drawn>=prev-1e-6f);
-            if(!started){started=1;assert(r.drawn<0.05f && t>1*S);}
-            prev=r.drawn;
-        }
-    }
-    assert(started && prev>0.99f);
-    /* A focused fullscreen client pauses auto rain: one dry frame clears the
-     * drops, then nothing until it loses focus. Forced rain is unaffected. */
-    r.paused=1;
-    assert(glass_rain_frame(&r,61*S,1)==1 && r.drawn==0.0f);glass_rain_presented(&r,61*S);
-    n=0;for(uint64_t t=61*S+16*MS;t<62*S;t+=16*MS){glass_rain_feed(&r,t,1.0f);n+=glass_rain_frame(&r,t,1);}
-    assert(n==0);
-    r.paused=0;assert(glass_rain_frame(&r,62*S,1)==1 && r.drawn>0.99f);
-    r.mode=GLASS_RAIN_FORCED;r.forced=0.5f;r.paused=1;assert(glass_rain_target(&r)==0.5f);
-    glass_rain_init(&r,1,5*S);r.mode=GLASS_RAIN_FORCED;r.forced=1.0f;
-    assert(glass_rain_frame(&r,5*S+256*S+1500*MS,1) && fabsf(r.time-1.5f)<1e-3f);
+    rain.settings.scale=50;
+    glass_rain_feed(&rain,2*S,sample(999,1,999,0));
+    assert(!glass_rain_source_available(&rain) && glass_rain_target(&rain)==0);
+    assert(!strcmp(glass_rain_status(&rain),"load-unavailable"));
+    rain.settings.driver=BROOK_RAIN_SYSTEM;
+    assert(glass_rain_source_available(&rain) && glass_rain_target(&rain)==0.5);
+    glass_rain_feed(&rain,3*S,sample(999,0,999,1));
+    assert(glass_rain_source_available(&rain) && glass_rain_target(&rain)==0.5);
+    rain.settings.mode=BROOK_RAIN_OFF;
+    assert(glass_rain_target(&rain)==0);
+    rain.settings.mode=BROOK_RAIN_APP_DECIDES;
+    assert(glass_rain_target(&rain)==0);
+    rain.settings.mode=BROOK_RAIN_ALWAYS;
+    assert(glass_rain_target(&rain)==0.5);
+    rain.settings.scale=0;
+    assert(glass_rain_target(&rain)==0);
+    rain.settings.scale=200;
+    assert(glass_rain_target(&rain)==1);
+    rain.override=GLASS_RAIN_OVERRIDE_OFF;
+    assert(glass_rain_target(&rain)==0);
+    rain.settings.mode=BROOK_RAIN_OFF;
+    rain.settings.driver=BROOK_RAIN_CPU;
+    rain.settings.scale=0;
+    rain.override=GLASS_RAIN_OVERRIDE_AUTO;
+    assert(glass_rain_target(&rain)==1); // Debug auto picks System and 100%.
+    rain.override=GLASS_RAIN_OVERRIDE_FORCED;
+    rain.forced=0.7f;
+    assert(glass_rain_target(&rain)==0.7f);
+    rain.paused=1;
+    assert(glass_rain_target(&rain)==0 && glass_rain_effective_override(&rain)==GLASS_RAIN_OVERRIDE_NONE);
+    rain.paused=0;rain.enabled=0;
+    assert(glass_rain_target(&rain)==0 && glass_rain_effective_override(&rain)==GLASS_RAIN_OVERRIDE_NONE);
 }
 
-int main(void){
-    parse();load_word();smoothing();target();frames();
-    printf("GLASS_RAIN_TEST_PASS\n");
-    return 0;
+static void smoothing(void)
+{
+    struct GlassRain a,b;
+    glass_rain_init(&a,1,0);
+    glass_rain_init(&b,1,0);
+    glass_rain_feed(&a,S,sample(0,1,0,0));
+    glass_rain_feed(&b,S,sample(0,1,0,0));
+    for(uint64_t t=S+10*MS;t<=7*S;t+=10*MS)
+        glass_rain_feed(&a,t,sample(1000,1,0,0));
+    for(uint64_t t=S+500*MS;t<=7*S;t+=500*MS)
+        glass_rain_feed(&b,t,sample(1000,1,0,0));
+    assert(fabsf(a.load[BROOK_RAIN_SYSTEM].value-b.load[BROOK_RAIN_SYSTEM].value)<1e-5f);
+    assert(fabsf(a.load[BROOK_RAIN_SYSTEM].value-(1.0f-expf(-1.0f)))<1e-5f);
+}
+
+static void frame_lifecycle(void)
+{
+    struct GlassRain rain;
+    glass_rain_init(&rain,1,0);
+    assert(!glass_rain_frame(&rain,S,1));
+    rain.override=GLASS_RAIN_OVERRIDE_FORCED;rain.forced=0.7f;
+    uint64_t revision=glass_rain_frame(&rain,2*S,1);
+    assert(revision && rain.drawn==0.7f);
+    glass_rain_submitted(&rain,revision);
+    assert(!glass_rain_frame(&rain,2*S+10*MS,1));
+    glass_rain_retired(&rain,revision,2*S+11*MS,0);
+    assert(glass_rain_frame(&rain,2*S+12*MS,1)==revision);
+    glass_rain_submitted(&rain,revision);
+    glass_rain_retired(&rain,revision,2*S+13*MS,1);
+    assert(!glass_rain_frame(&rain,2*S+43*MS,1));
+    revision=glass_rain_frame(&rain,2*S+47*MS,1);
+    assert(revision);
+    glass_rain_submitted(&rain,revision);
+
+    // A fullscreen transition owns its own clearing frame even with a wet
+    // submission in flight. Retiring the older frame cannot clear that debt.
+    rain.paused=1;
+    const uint64_t dry=glass_rain_frame(&rain,2*S+48*MS,1);
+    assert(dry && dry!=revision && rain.drawn==0);
+    glass_rain_retired(&rain,revision,2*S+49*MS,1);
+    assert(glass_rain_frame(&rain,2*S+50*MS,1)==dry);
+    glass_rain_submitted(&rain,dry);
+    assert(!glass_rain_frame(&rain,2*S+51*MS,1));
+    glass_rain_retired(&rain,dry,2*S+52*MS,1);
+    for(uint64_t t=3*S;t<5*S;t+=MS)assert(!glass_rain_frame(&rain,t,1));
+    rain.paused=0;
+    unsigned frames=0;
+    for(uint64_t t=5*S;t<6*S;t+=MS){
+        revision=glass_rain_frame(&rain,t,1);
+        if(revision){++frames;glass_rain_retired(&rain,revision,t,1);}
+    }
+    assert(frames==30);
+    assert(!glass_rain_frame(&rain,6*S,0) && rain.drawn==0);
+}
+
+static void replace(const char *path,const char *text)
+{
+    char temporary[512];
+    assert(snprintf(temporary,sizeof(temporary),"%s.tmp",path)>0);
+    FILE *file=fopen(temporary,"w");
+    assert(file && fputs(text,file)>=0 && !fclose(file));
+    assert(!rename(temporary,path));
+}
+
+static void preferences_reload(void)
+{
+    char temp[]="/tmp/brook-rain-test-XXXXXX",path[512],desktop[512];
+    assert(mkdtemp(temp));
+    assert(snprintf(desktop,sizeof(desktop),"%s/settings.ini",temp)>0);
+    assert(brook_rain_preferences_path(desktop,path,sizeof(path)));
+    assert(strstr(path,"/rain.ini"));
+    struct GlassRainPreferencesFile file={0};
+    struct BrookRainPreferences preferences=brook_rain_defaults();
+
+    // Initial invalid value uses the default, with the other fields retained.
+    replace(path,"[Rain]\nmode=app-decides\nscale_percent=garbage\ndriver=gpu\n");
+    glass_rain_reload_preferences(&file,path,&preferences);
+    assert(preferences.mode==BROOK_RAIN_APP_DECIDES && preferences.scale==100 && preferences.driver==BROOK_RAIN_GPU);
+    replace(path,"[Rain]\nmode=always\nscale_percent=200\ndriver=cpu\n");
+    glass_rain_reload_preferences(&file,path,&preferences);
+    assert(preferences.mode==BROOK_RAIN_ALWAYS && preferences.scale==200 && preferences.driver==BROOK_RAIN_CPU);
+    // An incomplete live replacement keeps the last valid snapshot.
+    replace(path,"[Rain]\nmode=off\nscale_percent=0\n");
+    glass_rain_reload_preferences(&file,path,&preferences);
+    assert(preferences.mode==BROOK_RAIN_ALWAYS && preferences.scale==200 && preferences.driver==BROOK_RAIN_CPU);
+    assert(!unlink(path));
+    glass_rain_reload_preferences(&file,path,&preferences);
+    assert(brook_rain_preferences_equal(preferences,brook_rain_defaults()));
+    assert(!rmdir(temp));
+}
+
+int main(void)
+{
+    debug_override();
+    drivers_and_modes();
+    smoothing();
+    frame_lifecycle();
+    preferences_reload();
+    puts("GLASS_RAIN_PREFERENCES_RUNTIME_PASS");
 }

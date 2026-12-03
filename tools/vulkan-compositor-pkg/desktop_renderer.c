@@ -35,6 +35,7 @@
 #include "desktop_app_present.h"
 #include "desktop_surfaces.h"
 #include "glass_rain.h"
+#include "glass_rain_preferences_file.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <stdint.h>
@@ -138,6 +139,9 @@ struct PendingDesktopFrame {
      * damage (zero-copy: everything drawn into the image). */
     struct BrookGpuPresentRegions kernelRegions;int hasKernelRegions;
     uint64_t presentCallNs,drawPixels,cursorEpoch;int drawPartial;
+    uint64_t rainRevision;
+    float rainApplied;
+    int rainEligible;
     /* Pipelined: an older in-flight frame failed, so this frame's success
      * must not re-establish the change-tracking baseline. */
     int tainted;
@@ -294,26 +298,35 @@ static void glass_blur_poll(uint64_t now)
     else g_backdropUnavailable=0;                /* re-probe at the next frame */
     fprintf(stderr,"DESKTOP_GLASS_BLUR %s (run-time toggle)\n",want?"on":"off");
 }
-/* Rain on glass (glass_rain.h): boot feature via BROOK_RENDER_RAIN (default
- * on), runtime file /tmp/brook-glass-rain read about once a second. */
+/* The renderer's existing idle poll also checks for replaced preferences
+ * and the separate debugging override. */
 static struct GlassRain g_rain;
+static struct GlassRainPreferencesFile g_rainFile;
 static uint64_t g_rainPollNs;
 static unsigned g_surfacesVersion=BROOK_DESKTOP_SURFACES_VERSION_LOAD;
 static uint64_t g_rainFrames;
+static struct {float intensity;int known,eligible;} g_rainPresented;
 static void glass_rain_poll(uint64_t now)
 {
-    if(!g_rain.enabled || (g_rainPollNs && now>=g_rainPollNs && now-g_rainPollNs<1000000000ull))return;
+    if(g_rainPollNs && now>=g_rainPollNs && now-g_rainPollNs<1000000000ull)return;
     g_rainPollNs=now;
-    char text[32];size_t n=0;
-    FILE *f=fopen("/tmp/brook-glass-rain","r");
-    if(f){n=fread(text,1,sizeof(text),f);fclose(f);}
-    float forced=g_rain.forced;
-    const enum GlassRainMode mode=glass_rain_parse(text,n,&forced);
-    if(mode!=g_rain.mode || (mode==GLASS_RAIN_FORCED && forced!=g_rain.forced)){
-        fprintf(stderr,"DESKTOP_GLASS_RAIN mode=%s forced=%.2f (run-time control)\n",
-            mode==GLASS_RAIN_OFF?"off":mode==GLASS_RAIN_AUTO?"auto":"forced",mode==GLASS_RAIN_FORCED?forced:0.0f);
-        g_rain.mode=mode;g_rain.forced=forced;
-    }
+    char path[4096];
+    if(brook_rain_preferences_path(getenv("BROOK_USER_SETTINGS"),path,sizeof(path)))
+        glass_rain_reload_preferences(&g_rainFile,path,&g_rain.settings);
+    struct stat identity;
+    char text[32];
+    size_t n=0;
+    const int fd=glass_rain_open_config("/tmp/brook-glass-rain",&identity);
+    if(fd>=0){n=glass_rain_read_text(fd,text,sizeof(text));close(fd);}
+    g_rain.forced=0.0f;
+    g_rain.override=glass_rain_parse_override(text,n,&g_rain.forced);
+}
+static void glass_rain_record_presented(uint64_t revision,uint64_t now,int eligible,float intensity)
+{
+    glass_rain_retired(&g_rain,revision,now,1);
+    if(revision)++g_rainFrames;
+    g_rainPresented.known=1;g_rainPresented.eligible=eligible;
+    g_rainPresented.intensity=eligible?intensity:0.0f;
 }
 static void glass_frame_time_add(uint64_t frameNs,int gpuValid,uint64_t gpuNs,uint64_t atlasNs,uint64_t drawNs)
 {
@@ -1268,7 +1281,8 @@ static int render_frame(int drm,struct RenderContext *ctx,uint32_t *visible,uint
     uint64_t traceReceived=0,traceIncarnation=0,traceCommit=0,traceSubmitStart=0;uint32_t traceWindow=0;
     uint32_t scene[SCENE_HEADER]={0};long ticket=-1;int result=-1,attemptPartial=0,savedErrno=0,presentFailed=0;unsigned frameDirect=0;const char *stage="query";
     const char *deferReason=NULL;
-    int rainFrame=0; /* this frame redraws the glass for rain (glass_rain_frame) */
+    uint64_t rainFrame=0;
+    int rainVisible=0,quadUsed=0;
     uint64_t statsSubmitStart=0,statsGpuNs=0,statsFenceCpuNs=0;
     int statsGpuValid=0;
     struct DesktopGpuOffer *layerOffer[BROOK_DESKTOP_LAYER_LIMIT]={0};
@@ -1300,9 +1314,13 @@ static int render_frame(int drm,struct RenderContext *ctx,uint32_t *visible,uint
         if(!queried){
             desktop_surface_set_from(&g_frameSurfaces,&reply);++g_surfaceStats.queries;
             if(g_rain.enabled && reply.version==BROOK_DESKTOP_SURFACES_VERSION_LOAD)
-                glass_rain_feed(&g_rain,monotonic_ns(),glass_rain_load_sample(reply.reserved));
+                glass_rain_feed(&g_rain,monotonic_ns(),reply.reserved);
+            else glass_rain_feed(&g_rain,monotonic_ns(),0);
         }
-        else if(errno==EINVAL)g_surfaceRecords=0;
+        else {
+            if(errno==EINVAL)g_surfaceRecords=0;
+            glass_rain_feed(&g_rain,monotonic_ns(),0);
+        }
     }
     const size_t words=SCENE_HEADER;
     if(context_prepare(drm,ctx,width,height,words))goto done;
@@ -1744,13 +1762,12 @@ static int render_frame(int drm,struct RenderContext *ctx,uint32_t *visible,uint
     }
     /* Rain: redraw the visible glass at most at 30 Hz while it rains, once
      * more when it stops, and never while no glass is on screen. */
-    if(g_rain.enabled && ctx->quad){
-        const uint64_t now=monotonic_ns();
-        glass_rain_poll(now);
-        g_rain.paused=(focus.state&BROOK_WINDOW_STATE_FULLSCREEN)!=0;
-        rainFrame=glass_rain_frame(&g_rain,now,blurEnabled && blur.count!=0);
-        brook_vk_quad_pass_set_rain(ctx->quad,g_rain.time,g_rain.drawn);
-    }
+    const uint64_t rainNow=monotonic_ns();
+    glass_rain_poll(rainNow);
+    g_rain.paused=(focus.state&BROOK_WINDOW_STATE_FULLSCREEN)!=0;
+    rainVisible=ctx->quad && blurEnabled && blur.count!=0;
+    rainFrame=glass_rain_frame(&g_rain,rainNow,rainVisible);
+    if(ctx->quad)brook_vk_quad_pass_set_rain(ctx->quad,g_rain.time,g_rain.drawn);
     /* A cursor handoff needs a clean scanout image even if cached damage
      * says the desktop was idle or the previous cursor was hidden. */
     const int cursorHandoff=cursorEpoch && ctx->scanoutCount;
@@ -1898,7 +1915,7 @@ static int render_frame(int drm,struct RenderContext *ctx,uint32_t *visible,uint
                 damagePixels+=(uint64_t)(r->right-r->left)*(uint64_t)(r->bottom-r->top);}
         }
     }
-    BrookVkResult status=BROOK_VK_REJECTED;int testArmed=0,graphicsUsed=0,quadUsed=0;uint32_t traceLayers=count;
+    BrookVkResult status=BROOK_VK_REJECTED;int testArmed=0,graphicsUsed=0;uint32_t traceLayers=count;
     /* Even a successful timestamp pair is not attributable to renderer work
      * if a client fence can delay a later stage of the measured submission. */
     int sourcesReady=1;
@@ -2502,8 +2519,11 @@ nv_quad_replan:
             .kernelRegions=kernelRegions,.hasKernelRegions=hasKernelRegions,.cursorEpoch=cursorEpoch,
             .drawPixels=quadUsed?plan_draw_pixels(ctx->plan):0,.drawPartial=ringImage>=0?ringDrawPartial:attemptPartial,
             .statsLayers=traceLayers,.statsDraws=statsDraws,.statsShaded=statsShaded,.statsDamage=statsDamage,
+            .rainRevision=rainFrame,.rainEligible=quadUsed && rainVisible,
+            .rainApplied=quadUsed?brook_vk_quad_pass_rain_applied(ctx->quad):0.0f,
             .damage={identity.display,identity.generation,width,height,footprint},.overlay=frameOverlay,
             .carryExcess=attemptPartial && desktop_pipeline_carry_excess(ownPixels,regionPixels,desktop_pipeline_carry_slack(g_carrySlack,width,height))};
+        glass_rain_submitted(&g_rain,rainFrame);
         memcpy(pending->sources,frameSources,sizeof(frameSources));
         /* The dominant app's frame is on its way: release its frame
          * callbacks now rather than after the OS present. */
@@ -2665,7 +2685,8 @@ done:
         ++stats->reasons[fullscreenReason];
     }
     if(result==0 && g_nvFullscreenCopy)g_fullscreenShown=fullscreenSource;
-    if(result==0 && rainFrame){glass_rain_presented(&g_rain,monotonic_ns());++g_rainFrames;}
+    if(result==0)glass_rain_record_presented(rainFrame,monotonic_ns(),quadUsed && rainVisible,
+        quadUsed?brook_vk_quad_pass_rain_applied(ctx->quad):0.0f);
     if(result==2 && g_nvGlass)
         GLASS_STAMP("{\"ev\":\"defer\",\"t0\":%llu,\"t\":%llu,\"frame\":%llu,\"reason\":\"%s\"}",
             (unsigned long long)timing[0],(unsigned long long)brook_frame_stamps_now(),
@@ -2773,6 +2794,7 @@ static int retire_async_frame(struct RenderContext *ctx,struct PendingDesktopFra
         if(!p->partial)direct_scanout_repainted();
         if(p->ringImage)cursor_presented(p->cursorEpoch);
         *presented=monotonic_ns();ctx->lastPresentNs=*presented;ctx->lastPartial=p->partial;
+        glass_rain_record_presented(p->rainRevision,*presented,p->rainEligible,p->rainApplied);
         desktop_async_damage_retire(displayedDamage,p->damage,p->partial,1);
         /* Gaps near the kernel's 500 ms present lease (a refused streak):
          * the software compositor may have shown a frame meanwhile. */
@@ -2800,6 +2822,7 @@ static int retire_async_frame(struct RenderContext *ctx,struct PendingDesktopFra
                 p->ticket,s->window,(unsigned long long)s->incarnation,(unsigned long long)s->generation,
                 s->commit?"gpu":"cpu",(unsigned long long)s->commit,(unsigned long long)s->snapshotCommit,s->omitted);}
     }else {
+        glass_rain_retired(&g_rain,p->rainRevision,0,0);
         if(p->ringImage)desktop_buffer_age_reset(&g_ring.age);
         if(p->ringImage && savedErrno==EAGAIN)++g_scanoutPresentDefers;
         else {++g_stats.presentFailures;if(savedErrno==ESTALE)++g_stats.presentStale;}
@@ -2878,7 +2901,8 @@ static void stats_publish(uint64_t now){
      * closing brace. */
     if(length){
         size_t end=length;while(end && g_statsJson[end-1]!='}')--end;
-        if(end){char tail[2816];
+        if(end){char tail[3200],intensity[32]="null";
+            if(g_rainPresented.known)snprintf(intensity,sizeof(intensity),"%.3f",g_rainPresented.intensity);
             const struct BrookVkBackdropStats blur=desktop_backdrop_stats();
             const int n=snprintf(tail,sizeof(tail),",\"scanout\":{\"images\":%u,\"picks\":%llu,\"waits\":%llu,\"starved\":%llu,\"present_defers\":%llu,"
                 "\"full_draws\":%llu,\"partial_draws\":%llu,\"repair_pixels\":%llu},\"overlay_only_skips\":%llu,\"overlay_bands_kept\":%llu,"
@@ -2890,7 +2914,10 @@ static void stats_publish(uint64_t now){
                 "\"atlas_gpu_ns\":%llu,\"glass_gpu_ns\":%llu,\"frame_gpu_ns\":%llu,\"shell_gpu_ns\":%llu,\"timed_frames\":%u,"
                 "\"atlas_timed_frames\":%u,\"tile_rebuilds\":%llu,\"tile_reuses\":%llu},"
                 "\"gpu_channel\":{\"listening\":%d,\"connected\":%d,\"accept_blocked\":%d,\"accepted\":%llu,\"disconnected\":%llu},"
-                "\"client\":{\"keep\":%d,\"keeps\":%llu,\"keep_misses\":%llu,\"captures\":%llu,\"bytes_copied\":%llu,\"bytes_kept\":%llu,\"band_reuses\":%llu,\"occluded\":%llu,\"dropped\":%llu,\"drop_frames\":%llu,\"cull\":%d}}\n",g_ring.count,
+                "\"client\":{\"keep\":%d,\"keeps\":%llu,\"keep_misses\":%llu,\"captures\":%llu,\"bytes_copied\":%llu,\"bytes_kept\":%llu,\"band_reuses\":%llu,\"occluded\":%llu,\"dropped\":%llu,\"drop_frames\":%llu,\"cull\":%d},"
+                "\"rain\":{\"mode\":\"%s\",\"driver\":\"%s\",\"scale_percent\":%u,\"status\":\"%s\",\"override\":\"%s\","
+                "\"override_active\":%d,\"enabled\":%d,\"paused\":%d,\"source_available\":%d,"
+                "\"eligible_presented\":%d,\"intensity\":%s,\"frames\":%llu}}\n",g_ring.count,
                 (unsigned long long)g_scanoutPicks,(unsigned long long)g_scanoutWaits,(unsigned long long)g_scanoutStarved,
                 (unsigned long long)g_scanoutPresentDefers,
                 (unsigned long long)g_scanoutFullDraws,(unsigned long long)g_scanoutPartialDraws,(unsigned long long)g_scanoutRepairPixels,
@@ -2907,7 +2934,11 @@ static void stats_publish(uint64_t now){
                 (unsigned long long)g_gpuChannel.accepted,(unsigned long long)g_gpuChannel.disconnected,
                 g_clientKeep,g_clientStats.keeps,g_clientStats.keepMisses,
                 g_clientStats.captures,g_clientStats.bytesCopied,g_clientStats.bytesKept,g_clientStats.bandReuses,
-                g_clientStats.occluded,g_clientStats.dropped,g_clientStats.dropFrames,g_cullOccluded);
+                g_clientStats.occluded,g_clientStats.dropped,g_clientStats.dropFrames,g_cullOccluded,
+                brook_rain_mode_keys[g_rain.settings.mode],brook_rain_driver_keys[g_rain.settings.driver],g_rain.settings.scale,
+                glass_rain_status(&g_rain),glass_rain_override_key(g_rain.override),
+                glass_rain_effective_override(&g_rain)!=GLASS_RAIN_OVERRIDE_NONE,g_rain.enabled,g_rain.paused,glass_rain_source_available(&g_rain),g_rainPresented.eligible,intensity,
+                (unsigned long long)g_rainFrames);
             if(n>0 && (size_t)n<sizeof(tail) && end-1+(size_t)n<sizeof(g_statsJson)){memcpy(g_statsJson+end-1,tail,(size_t)n);length=end-1+(size_t)n;}
             /* "timeline":[[start,submit,fence,present_call,presented (us), image, partial, draw_pixels, commit],...] */
             char rows[DESKTOP_TIMELINE*120+640+2560];size_t used=0;
@@ -3070,6 +3101,7 @@ static int run_buffered(int drm,unsigned limit,int crash,unsigned depth){
     while((!g_asyncStop && (!limit || frames<limit)) || active){
         const uint64_t clientPresented=direct_scanout_poll();
         if(clientPresented){
+            glass_rain_record_presented(0,clientPresented,0,0.0f);
             ++frames;previous=clientPresented;idleUntil=0;lastPresentedTicket=0;
             displayedDamage=(struct DesktopDamageState){0};
             if(crash && frames==limit){(void)kill(getpid(),SIGKILL);return 3;}
@@ -3374,6 +3406,7 @@ int main(int argc,char **argv){
     while(!limit || frames<limit){
         const uint64_t clientPresented=direct_scanout_poll();
         if(clientPresented){
+            glass_rain_record_presented(0,clientPresented,0,0.0f);
             ++frames;previous=clientPresented;
             if(crash && frames==limit){(void)kill(getpid(),SIGKILL);return 3;}
             if(limit && frames==limit)break;

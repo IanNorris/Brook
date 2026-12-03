@@ -22,6 +22,8 @@ pkgs.stdenv.mkDerivation {
     cp ${../../src/shared/brook_notification.h} brook_notification.h
     cp ${../../src/shared/brook_debug_frame.h} brook_debug_frame.h
     cp ${../../src/shared/brook_theme.h} brook_theme.h
+    cp ${../../src/shared/brook_rain_preferences.h} brook_rain_preferences.h
+    cp ${../../src/shared/brook_experience_config.h} brook_experience_config.h
     cp ${../../src/shared/brook_chrome_shadow.h} brook_chrome_shadow.h
     glslangValidator -V --target-env vulkan1.1 composite.comp -o composite.spv
     glslangValidator -V --target-env vulkan1.1 -DBROOK_EXTERNAL_SOURCE=1 composite.comp -o composite_external.spv
@@ -138,6 +140,18 @@ pkgs.stdenv.mkDerivation {
     $CC -std=c11 -O2 -Wall -Wextra -Werror desktop_renderer_host_test.c renderer.o graphics_image.o graphics_pass.o quad_pass.o -lvulkan -lm -o brook-desktop-renderer-host-test
     ./brook-desktop-renderer-host-test --scanout-backpressure-qa
     ./brook-desktop-renderer-host-test --client-scanout-qa
+    ./brook-desktop-renderer-host-test --rain-stats-qa "$PWD/rain"
+    python3 - <<'PY'
+    import json
+    def rain(stage):
+        with open(f"rain-{stage}.json") as stats:
+            return json.load(stats)["rain"]
+    unavailable, presented, paused = map(rain, ("unavailable", "presented", "paused"))
+    assert unavailable["status"] == "load-unavailable" and unavailable["intensity"] is None
+    assert presented["eligible_presented"] and presented["override_active"] and presented["intensity"] == 0.625
+    assert paused["status"] == "fullscreen-paused" and paused["intensity"] == 0
+    assert paused["override"] == "forced" and not paused["override_active"]
+    PY
     ./brook-desktop-renderer-host-test --nv-timing-rate-qa 2> nv-timing-rate.log
     test "$(wc -l < nv-timing-rate.log)" -eq 12
     grep -F 'latch id=1000 latch_ready=0 latched_ready=0 deferred_unsignalled=0' nv-timing-rate.log

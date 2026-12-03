@@ -81,6 +81,8 @@ int brook_vk_quad_pass_enable_backdrop(BrookVkQuadPass *);
  * seconds (patterns repeat every 256 s; wrap it there), intensity 0..1.
  * Intensity 0 (the default) draws exactly what Glass drew without rain. */
 void brook_vk_quad_pass_set_rain(BrookVkQuadPass *,float time,float intensity);
+/* Intensity bound to the shaders in the last accepted submit. */
+float brook_vk_quad_pass_rain_applied(const BrookVkQuadPass *);
 /* Optional CPU-readable snapshot with the same stride and offset as its
  * buffer. A nonzero version stays unchanged only while the contents do.
  * The caller keeps the pixels stable until GPU completion. */
