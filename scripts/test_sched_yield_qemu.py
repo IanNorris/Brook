@@ -113,11 +113,13 @@ def boot(args, out, policy, mode, elf, maps):
         except json.JSONDecodeError: pass
     toggles = [l.strip() for l in text.splitlines() if l.startswith('sched ') or 'SCHED: topology' in l
                or 'SCHED: sched-' in l or 'SCHED: boot policy' in l or 'PROC_MAPS' in l
-               or "SCHED: registered policy 'eevdf'" in l or 'features: selected=' in l]
+               or "SCHED: registered policy 'eevdf'" in l or 'features: selected=' in l or l.startswith('SCHED_YIELD_SECCOMP_PASS')]
     if verdict == 'done':
         expected = f'SCHED: boot policy requested={policy} active={policy}'
         if expected not in toggles or not any("SCHED: registered policy 'eevdf'" in line for line in toggles):
             verdict = f'{policy}: missing policy selection or module registration'
+        elif 'SCHED_YIELD_SECCOMP_PASS' not in toggles:
+            verdict = 'native sched_yield seccomp denial was not observed'
         elif 'features: selected=1' not in toggles or any(
                 f'SCHED: {flag}={value} (boot override)' not in toggles
                 for flag, value in values.items() if flag != 'scheduler-policy'):

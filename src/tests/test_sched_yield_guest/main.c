@@ -18,7 +18,10 @@
 // SCHED_YIELD_DONE <mode>.
 // A Linux run of the same binary is the reference.
 #define _GNU_SOURCE
+#include <errno.h>
+#include <linux/filter.h>
 #include <linux/futex.h>
+#include <linux/seccomp.h>
 #include <pthread.h>
 #include <sched.h>
 #include <stdatomic.h>
@@ -26,6 +29,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/prctl.h>
 #include <sys/syscall.h>
 #include <time.h>
 #include <unistd.h>
@@ -198,6 +202,20 @@ static int RunWorkload(const char* label, int spinners, int seconds)
     return 0;
 }
 
+static int YieldFilterEnforced(void)
+{
+    struct sock_filter instructions[] = {
+        BPF_STMT(BPF_LD | BPF_W | BPF_ABS, 0),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_sched_yield, 0, 1),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EPERM),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+    };
+    struct sock_fprog filter = {sizeof(instructions) / sizeof(instructions[0]), instructions};
+    if (prctl(PR_SET_NO_NEW_PRIVS, 1L, 0L, 0L, 0L) ||
+        syscall(SYS_seccomp, SECCOMP_SET_MODE_FILTER, 0, &filter)) return 0;
+    return syscall(SYS_sched_yield) == -1 && errno == EPERM;
+}
+
 int main(int argc, char** argv)
 {
     setvbuf(stdout, NULL, _IONBF, 0);
@@ -216,6 +234,11 @@ int main(int argc, char** argv)
         g_workers = workers;
         if (RunWorkload(label, spinners, seconds)) { printf("SCHED_YIELD_FAILED (bad workload %s)\n", argv[i]); return 2; }
     }
+    if (!YieldFilterEnforced()) {
+        puts("SCHED_YIELD_FAILED (seccomp sched_yield denial)");
+        return 1;
+    }
+    puts("SCHED_YIELD_SECCOMP_PASS");
     printf("SCHED_YIELD_DONE %s\n", mode);
     return 0;
 }

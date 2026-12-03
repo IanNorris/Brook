@@ -2867,7 +2867,7 @@ static bool QueuedPinnedToCpuLocked(uint32_t cpu)
     return false;
 }
 
-void SchedulerUserYield()
+void SchedulerUserYield(const Process* syscallThread)
 {
     // sched-yield-fast: with nothing queued there is nothing to yield to.
     // Return without the global ready lock, a switch or a requeue (Linux:
@@ -2877,7 +2877,7 @@ void SchedulerUserYield()
     // still give the CPU to idle.
     const bool fast = __atomic_load_n(&g_yieldFast, __ATOMIC_RELAXED);
     if (fast && ReadyHintEmpty()) {
-        const Process* self = ProcessCurrent();
+        const Process* self = syscallThread ? syscallThread : ProcessCurrent();
         if (!self || !UserSchedRealtime(SchedulerGetUserPolicy(self).policy)) {
             SchedCount(g_yieldCounters.fastEmpty);
             return;
