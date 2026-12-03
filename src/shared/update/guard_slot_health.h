@@ -95,6 +95,23 @@ inline bool GuardSlotFinish(GuardSlotHealth& health, const BootGuardSlot& key, b
     return true;
 }
 
+
+// The legacy loader already skips exhausted selectors. Reject a freshly
+// introduced pair without marking the shared application volume suspect.
+inline bool GuardSlotRejectRequiredModule(GuardSlotHealth& health,
+                                         const BootGuardSlot& trial,
+                                         const BootGuardSlot& knownGood)
+{
+    if (trial.slot == knownGood.slot || trial.generation <= knownGood.generation ||
+        !GuardSlotMatches(health, trial) || !GuardSlotMatches(health, knownGood)) return false;
+    auto& failed = health.slots[trial.slot];
+    const auto& fallback = health.slots[knownGood.slot];
+    if (failed.starts != 1 || failed.profileRejected || fallback.starts || fallback.profileRejected)
+        return false;
+    failed.starts = GuardSlotFailureLimit;
+    return true;
+}
+
 inline bool GuardSlotWithdrawStart(GuardSlotHealth& health, const BootGuardSlot& key)
 {
     if (!GuardSlotMatches(health, key)) return false;

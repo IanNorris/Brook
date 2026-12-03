@@ -164,8 +164,8 @@ bool RequestGuardedScriptRestart(const BootGuardSlot& slot, int error,
         KPrintf("GUARD_CATALOG_TRIAL_REJECTED requested=%u id=%lu stage=%s status=%d\n",
                 restart?1u:0u,catalog->id,stage,error);
     } else {
-        KPrintf("GUARD_SLOT_RESTART requested=%u generation=%lu slot=%u stage=script status=%d\n",
-                restart?1u:0u,slot.generation,slot.slot,error);
+        KPrintf("GUARD_SLOT_RESTART requested=%u generation=%lu slot=%u stage=%s status=%d\n",
+                restart?1u:0u,slot.generation,slot.slot,stage,error);
     }
     if(restart)ShutdownDesktopRequest(true,ShutdownOrigin::System);
     return restart;
@@ -398,9 +398,10 @@ void Worker(void* arg) {
         // was at fault. The common profile is an exception: record this slot's
         // observation so the other verified kernel can independently try it.
         bool slotStarted=false;
+        bool newSlotGeneration=false;
         if(trackSlot && (!handoff || sharedProfileRejected)) {
             uint32_t starts=0;
-            const int recorded=FatFsPrivateRecoveryStartSlot(mount,guardedBootSlot,starts);
+            const int recorded=FatFsPrivateRecoveryStartSlot(mount,guardedBootSlot,starts,newSlotGeneration);
             slotStarted=!recorded;
             KPrintf("GUARD_SLOT_START status=%d generation=%lu slot=%u starts=%u\n",
                     recorded,guardedBootSlot.generation,guardedBootSlot.slot,starts);
@@ -461,7 +462,17 @@ void Worker(void* arg) {
                     KPrintf("GUARD_BOOT_MODULE_TRIAL_REJECTED persist=%d reason=%s\n", persisted, failure.reason);
                     (void)RequestGuardedScriptRestart({}, script, &catalog, "required-module");
                 } else if (slotStarted) {
-                    PublishRecoverySlotStatus(mount, "desktop-degraded");
+                    bool restarting = false;
+                    if (newSlotGeneration && guardedBootSlot.slot < 2) {
+                        const int persisted = FatFsPrivateRecoveryBootModuleFailure(mount, failure, true);
+                        const int rejected = persisted ? persisted :
+                            FatFsPrivateRecoveryRejectSlotModule(mount, guardedBootSlot);
+                        KPrintf("GUARD_SLOT_MODULE_REJECTED status=%d generation=%lu slot=%u persist=%d reason=%s\n",
+                                rejected, guardedBootSlot.generation, guardedBootSlot.slot, persisted, failure.reason);
+                        if (!rejected) restarting = RequestGuardedScriptRestart(guardedBootSlot, script, nullptr,
+                                                                               "required-module");
+                    }
+                    if (!restarting) PublishRecoverySlotStatus(mount, "desktop-degraded");
                 }
                 return;
             }

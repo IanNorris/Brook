@@ -102,7 +102,9 @@ struct BootGuardSlot;
 // One when the canonical slot journal still matches a validated live pin,
 // zero when there is no pin, and a negative error on uncertain state.
 int FatFsPrivateRecoveryCheckPinnedSlotHealth(FatPrivateMount*,const uint8_t (&digest)[32]);
-int FatFsPrivateRecoveryStartSlot(FatPrivateMount* mount, const BootGuardSlot& slot, uint32_t& starts);
+int FatFsPrivateRecoveryStartSlot(FatPrivateMount* mount, const BootGuardSlot& slot,
+                                  uint32_t& starts, bool& newGeneration);
+int FatFsPrivateRecoveryRejectSlotModule(FatPrivateMount* mount, const BootGuardSlot& slot);
 enum class GuardSlotCompletion { Confirmed, ProfileRejected, CheckedShutdown };
 int FatFsPrivateRecoveryFinishSlot(FatPrivateMount* mount, GuardSlotCompletion completion);
 int FatFsPrivateRecoveryBootModuleFailure(FatPrivateMount*, BootModuleFailureRecord&, bool write);

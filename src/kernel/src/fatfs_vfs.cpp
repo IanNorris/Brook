@@ -3174,9 +3174,11 @@ int FatFsPrivateRecoveryCheckPinnedSlotHealth(FatPrivateMount* session,const uin
     return valid?BROOK_ESP_GUARD_PINNED_SLOT_HEALTH:-117;
 }
 
-int FatFsPrivateRecoveryStartSlot(FatPrivateMount* session, const BootGuardSlot& slot, uint32_t& starts)
+int FatFsPrivateRecoveryStartSlot(FatPrivateMount* session, const BootGuardSlot& slot,
+                                  uint32_t& starts, bool& newGeneration)
 {
     starts = 0;
+    newGeneration = false;
     if (!session || !GuardSlotKeyValid(slot) || session->slotHealthThird!=(slot.slot==2)) return -22;
     auto* device = FatFsImageLeaseDevice(session->slotHealthLease);
     if (!device) return -5;
@@ -3189,6 +3191,7 @@ int FatFsPrivateRecoveryStartSlot(FatPrivateMount* session, const BootGuardSlot&
         session->slotHealthReady = false;return -117;
     }
     const auto bankKey=GuardSlotBankKey(slot);
+    const bool first = !GuardSlotMatches(journal.health, bankKey);
     if (!GuardSlotStart(journal.health, bankKey)) return -13;
     if (!GuardSlotWrite(io, session->slotHealthDisk, journal.health)) {
         session->slotHealthReady = false;return -5;
@@ -3196,6 +3199,34 @@ int FatFsPrivateRecoveryStartSlot(FatPrivateMount* session, const BootGuardSlot&
     session->slotHealthKey = bankKey;
     session->slotStartSequence = journal.health.sequence + 1;
     starts = journal.health.slots[bankKey.slot].starts;
+    newGeneration = first;
+    return 0;
+}
+
+int FatFsPrivateRecoveryRejectSlotModule(FatPrivateMount* session, const BootGuardSlot& slot)
+{
+    if (!session || slot.slot > 1 || session->slotHealthThird) return -22;
+    auto* device = FatFsImageLeaseDevice(session->slotHealthLease);
+    if (!device) return -5;
+    GuardFatLock lock;
+    SlotHealthSectorIo io{device, session->slotHealthSectors};
+    SlotSelectors records{};
+    GuardSlotJournal journal;
+    GuardRecoverySlotState state{};
+    if (const int error = ReadSlotStateLocked(session, io, records, journal, state)) return error;
+    if (state.sequence != session->slotStartSequence || state.generations[2] ||
+        state.newestGeneration != slot.generation || state.generations[slot.slot] != slot.generation ||
+        !BrookUpdateEqual(state.selectorDigests[slot.slot], slot.selectorDigest, sizeof(slot.selectorDigest)))
+        return -116;
+    const unsigned previous = 1 - slot.slot;
+    BootGuardSlot fallback{state.generations[previous], previous, 0, {}};
+    memcpy(fallback.selectorDigest, state.selectorDigests[previous], sizeof(fallback.selectorDigest));
+    if (!GuardSlotRejectRequiredModule(journal.health, slot, fallback)) return -13;
+    if (!GuardSlotWrite(io, session->slotHealthDisk, journal.health)) {
+        session->slotHealthReady = false;
+        return -5;
+    }
+    session->slotStartSequence = 0;
     return 0;
 }
 
