@@ -1,5 +1,6 @@
-#define _POSIX_C_SOURCE 200809L
+#define _GNU_SOURCE
 #include "stress.h"
+#include "brook_sched_run_probe.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -9,6 +10,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/resource.h>
+#include <sys/utsname.h>
 #include <unistd.h>
 
 static volatile sig_atomic_t stopped;
@@ -37,6 +40,86 @@ static void write_config(FILE *file, const struct stress_config *config)
             config->processes, stress_priority_name(config->priority));
 }
 
+struct task_capacity {
+    double remaining, ceiling;
+    const char *source;
+};
+
+static double numeric_file(const char *path)
+{
+    unsigned long long value;
+    FILE *file = fopen(path, "r");
+    if (!file)
+        return NAN;
+    bool valid = fscanf(file, "%llu", &value) == 1;
+    fclose(file);
+    return valid ? (double)value : NAN;
+}
+
+static void cgroup_capacity(struct task_capacity *capacity)
+{
+    char membership[PATH_MAX], bound[PATH_MAX], usage[PATH_MAX];
+    FILE *file = fopen("/proc/self/cgroup", "r");
+    if (!file)
+        return;
+    bool found = false;
+    while (fgets(membership, sizeof(membership), file)) {
+        if (strncmp(membership, "0::/", 4) == 0) {
+            found = true;
+            break;
+        }
+    }
+    fclose(file);
+    if (!found)
+        return;
+    char *path = membership + 3;
+    path[strcspn(path, "\n")] = 0;
+    do {
+        int bound_len = snprintf(bound, sizeof(bound), "/sys/fs/cgroup%s/pids.max", path);
+        int usage_len = snprintf(usage, sizeof(usage), "/sys/fs/cgroup%s/pids.current", path);
+        if (bound_len > 0 && (size_t)bound_len < sizeof(bound) &&
+            usage_len > 0 && (size_t)usage_len < sizeof(usage)) {
+            double limit = numeric_file(bound), count = numeric_file(usage);
+            if (isfinite(limit) && (!isfinite(capacity->ceiling) || limit < capacity->ceiling)) {
+                capacity->ceiling = limit;
+                capacity->source = "cgroup-pids-max";
+            }
+            if (isfinite(limit) && isfinite(count)) {
+                double remaining = limit > count ? limit - count : 0;
+                if (!isfinite(capacity->remaining) || remaining < capacity->remaining)
+                    capacity->remaining = remaining;
+            }
+        }
+        char *last = strrchr(path, '/');
+        if (!last)
+            break;
+        *last = 0;
+    } while (true);
+}
+
+static struct task_capacity describe_task_capacity(void)
+{
+    struct task_capacity capacity = {NAN, NAN, NULL};
+    struct utsname system;
+    if (uname(&system) == 0 && !strcmp(system.version, "#1 Brook")) {
+        long remaining = syscall(BROOK_SYS_SCHED_RUN_PROBE, (long)BROOK_SCHED_RUN_SLOTS,
+                                 0L, 0L, 0L, 0L, 0L);
+        if (remaining >= 0) {
+            capacity.remaining = (double)remaining;
+            capacity.source = "brook-pid-slots";
+        }
+        return capacity;
+    }
+
+    struct rlimit user;
+    if (getuid() && getrlimit(RLIMIT_NPROC, &user) == 0 && user.rlim_cur != RLIM_INFINITY) {
+        capacity.ceiling = (double)user.rlim_cur;
+        capacity.source = "rlimit-nproc";
+    }
+    cgroup_capacity(&capacity);
+    return capacity;
+}
+
 static int describe(void)
 {
     unsigned cpus = stress_cpu_count();
@@ -44,8 +127,24 @@ static int describe(void)
            cpus, STRESS_MAX_DURATION, STRESS_MAX_THREADS_PER_CPU * cpus, STRESS_MAX_PROCESSES);
     for (unsigned priority = 0; priority < STRESS_PRIORITY_COUNT; ++priority)
         printf("%s\"%s\"", priority ? "," : "", stress_priority_name((enum stress_priority)priority));
-    fputs("],\"presets\":{", stdout);
-    const char *names[] = {"calm", "busy", "storm"};
+    const struct task_capacity capacity = describe_task_capacity();
+    fputs("],\"available_task_slots\":", stdout);
+    if (isfinite(capacity.remaining))
+        printf("%.0f", capacity.remaining);
+    else
+        fputs("null", stdout);
+    fputs(",\"system_thread_cap\":", stdout);
+    if (isfinite(capacity.ceiling))
+        printf("%.0f", capacity.ceiling);
+    else
+        fputs("null", stdout);
+    fputs(",\"system_thread_cap_source\":", stdout);
+    if (capacity.source)
+        printf("\"%s\"", capacity.source);
+    else
+        fputs("null", stdout);
+    fputs(",\"presets\":{", stdout);
+    const char *names[] = {"calm", "busy", "storm", "beyond-limits"};
     for (unsigned i = 0; i < sizeof(names) / sizeof(*names); ++i) {
         struct stress_config config;
         if (stress_preset(names[i], cpus, &config))
@@ -215,7 +314,7 @@ static void stream_sample(const struct stress_sample *sample, void *context)
 static int usage(FILE *file, int exit_code)
 {
     fputs("Usage: brook-glass-stress --describe\n"
-          "       brook-glass-stress --headless [--preset calm|busy|storm]\n"
+          "       brook-glass-stress --headless [--preset calm|busy|storm|beyond-limits]\n"
           "       [--duration seconds] [--json path|-] [--stream [--control]]\n"
           "       [--cpu percent] [--threads total] [--processes count] [--wakeups count]\n"
           "       [--mix percent] [--memory-mib count] [--priority equal|mostly-normal|wide-spread]\n", file);

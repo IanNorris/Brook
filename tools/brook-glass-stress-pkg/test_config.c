@@ -207,6 +207,11 @@ int main(void)
     char error[128];
     assert(stress_preset("storm", 12, &config) == 0);
     assert(config.cpu_percent == 100 && config.workers == 48 && config.wakes_per_second == 10000);
+    assert(config.processes == 8);
+    struct stress_config beyond;
+    assert(stress_preset("beyond-limits", 12, &beyond) == 0);
+    assert(beyond.workers == 64 * 12 && beyond.processes == 256);
+    assert(stress_preset("storm", 1, &beyond) == 0 && beyond.workers == 4 && beyond.processes == 4);
     assert(stress_validate(&config, 12, 0, error, sizeof(error)) == 0);
     config.memory_mib = 1024;
     assert(stress_validate(&config, 12, 2048 * MIB, error, sizeof(error)) == 0);

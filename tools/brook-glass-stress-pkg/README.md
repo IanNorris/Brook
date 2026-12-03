@@ -96,6 +96,14 @@ further thread starts after a failed creation. The others remain independent.
 includes requests skipped when a group reaches a limit. `spawn_cap_reached`
 distinguishes a resource cap from other errors.
 
+Storm requests four times the available CPUs and up to eight groups. Beyond
+limits requests the maximum settings, which may still fit on a particular
+machine. `--describe` reports an available task-slot snapshot where the Brook
+allocator or a Linux cgroup provides one, and any observable finite Linux
+task limit. A group's leader consumes a slot independently of its workers.
+Unavailable limits are null. Actual spawn failures are decisive because the
+slot estimate can change with other activity between Describe and Start.
+
 `--priority equal|mostly-normal|wide-spread` selects the requested priority
 distribution. Reported bands correspond to requested nice values, and the
 expected nice-weight share uses each admitted worker's effective nice after
@@ -110,5 +118,8 @@ reference most relevant while contending. Workers deliberately sleeping or
 reaching a duty limit can also change it. Wake latency histograms are cumulative
 per run. Each final row has sparse `[inclusive_bound_us, count]` pairs, with
 `null` as the last bound when the overflow bucket has samples. The checkpoint
-and service-event fields are estimates based on workload observations, with
-no claim to measure uninterrupted scheduler ready intervals or all dispatches.
+and service-event fields are estimates based on workload observations. On
+Brook with an admitted synchronized clock, exact probe measurements replace
+them for a band after every worker has supplied a snapshot. They count actual
+dispatches and completed uninterrupted ready intervals since each worker
+armed. Other kernels leave those exact fields null.

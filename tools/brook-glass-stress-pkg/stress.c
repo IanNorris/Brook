@@ -148,7 +148,11 @@ int stress_preset(const char *name, unsigned cpus, struct stress_config *config)
     else if (strcmp(name, "busy") == 0 || strcmp(name, "busy-desktop") == 0)
         *config = (struct stress_config){55, 2 * cpus, 2000, 50, 0, 60, 1, STRESS_PRIORITY_EQUAL};
     else if (strcmp(name, "storm") == 0)
-        *config = (struct stress_config){100, 4 * cpus, 10000, 50, 0, 60, 1, STRESS_PRIORITY_EQUAL};
+        *config = (struct stress_config){100, 4 * cpus, 10000, 50, 0, 60,
+                                         cpus < 2 ? 4 : 8, STRESS_PRIORITY_EQUAL};
+    else if (strcmp(name, "beyond-limits") == 0)
+        *config = (struct stress_config){100, STRESS_MAX_THREADS_PER_CPU * cpus, 10000, 50, 0, 60,
+                                         STRESS_MAX_PROCESSES, STRESS_PRIORITY_EQUAL};
     else
         return -1;
     return 0;
