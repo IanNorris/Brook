@@ -32,6 +32,7 @@ static const char *metrics[] = {
     "Total CPU", "Wake p50", "Wake p99", "Switches", "Runnable", "I/O blocked",
     "Run queue depth", "Rain intensity", "Fairness",
 };
+static const char fairness_tooltip[] = "Jain's index of CPU share ÷ expected weight. 1.0 = perfectly fair.";
 static const char *units[] = {"%", " µs", " µs", "/s", "", "", "", "%", ""};
 static const char *presets[PRESET_COUNT] = {"calm", "busy", "storm", "beyond-limits"};
 static const char *preset_labels[PRESET_COUNT] = {"Calm", "Busy desktop", "Storm", "Beyond limits"};
@@ -585,7 +586,7 @@ static void show_sample(struct App *app)
         "99th-percentile worker wake lateness in this worker pool", "System context switches per second",
         "Runnable processes reported by the kernel", "Tasks in tagged storage waits",
         "Tasks waiting in the scheduler ready queue", "Intensity reported by Glass for presented frames",
-        "Jain's index of CPU share ÷ expected weight. 1.0 = perfectly fair.",
+        fairness_tooltip,
     };
     for (unsigned i = 0; i < METRIC_COUNT; ++i) {
         double value = app->sampled ? app->sample.metric[i] : NAN;
@@ -1129,8 +1130,8 @@ static double threads_within_capacity(double tasks, unsigned groups)
 static double thread_capacity(struct App *app)
 {
     if (!app->scales[PROCESSES]) return NAN;
-    double tasks = isfinite(app->available_tasks) ? app->available_tasks : app->system_task_cap;
-    return threads_within_capacity(tasks, selected_value(app, PROCESSES));
+    return threads_within_capacity(fmin(app->available_tasks, app->system_task_cap),
+                                   selected_value(app, PROCESSES));
 }
 
 static void update_thread_hint(struct App *app)
@@ -1148,7 +1149,9 @@ static void update_thread_hint(struct App *app)
         gtk_style_context_remove_class(hint, "limit");
         gtk_style_context_remove_class(scale, "limit");
     }
-    const char *source = isfinite(app->available_tasks) ? "available task slots" :
+    gboolean from_slots = isfinite(app->available_tasks) &&
+                          (!isfinite(app->system_task_cap) || app->available_tasks <= app->system_task_cap);
+    const char *source = from_slots ? "available task slots" :
                          app->task_cap_source[0] ? app->task_cap_source : "reported task ceiling";
     g_autofree gchar *tip = isfinite(limit) ?
         g_strdup_printf("About %.0f threads fit with the selected groups, based on %s.", limit, source) :
@@ -1354,6 +1357,7 @@ static GtkWidget *make_metrics(struct App *app)
         gboolean left = i <= WAKE_TAIL || i >= RAIN;
         unsigned col = left ? 0 : 3;
         GtkWidget *name = label(metrics[i], 0, "muted");
+        if (i == FAIRNESS) gtk_widget_set_tooltip_text(name, fairness_tooltip);
         app->values[i] = label("—", 1, "measure");
         gtk_label_set_width_chars(GTK_LABEL(app->values[i]), left ? 8 : 10);
         gtk_widget_set_hexpand(app->values[i], !left);
