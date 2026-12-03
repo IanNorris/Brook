@@ -1854,6 +1854,9 @@ void SchedulerMarkStopped(Process* proc, int signal)
     if (proc->state != ProcessState::Terminated && !proc->terminalPending)
     {
         SchedulerCancelHighresBlockLocked(proc);
+#if defined(BROOK_GPU_SUBMISSION_TIMING)
+        proc->highresWait.irqNs = proc->highresWait.readyNs = 0;
+#endif
         proc->state = ProcessState::Stopped;
         proc->stopSignal = static_cast<uint8_t>(signal);
         proc->stopReported = false;
@@ -2398,6 +2401,16 @@ static void DoSwitch(Process* oldProc, Process* newProc, bool requeueOld = false
     // are running a given address space (critical for CoW fork correctness).
     SmpSetCurrentCr3(cpu, newProc->savedCtx.cr3);
 
+#if defined(BROOK_GPU_SUBMISSION_TIMING)
+    auto& deadline = newProc->highresWait;
+    if (deadline.irqNs) {
+        uint64_t now;
+        if (deadline.readyNs >= deadline.irqNs && ApicReadHighresLocalClock(now) && now >= deadline.readyNs)
+            ProfilerTraceClientWait(newProc, FrameHighresWakeLatency,
+                                    deadline.readyNs - deadline.irqNs, now - deadline.readyNs);
+        deadline.irqNs = deadline.readyNs = 0;
+    }
+#endif
     ProfilerContextSwitch(oldProc, newProc);
 
 #ifdef BROOK_SCHED_START_TEST_HOOKS

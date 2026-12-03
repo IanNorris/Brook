@@ -36,6 +36,7 @@ enum FrameGpuStage : unsigned {
 enum FrameWaitStage : unsigned {
     FrameWaitBegin = 5, FrameWaitEnd = 6, FrameFenceObserved = 7,
     FrameFutexWake = 8, FrameGpuWake = 9, FrameFencePublished = 10,
+    FrameHighresWakeLatency = 11, // id = IRQ to ready (ns), value = ready to dispatch (ns)
 };
 enum FrameWaitSource : uint64_t {
     FrameWaitSyncFilePoll = 1, FrameWaitSyncFileEpoll = 2,

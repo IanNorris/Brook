@@ -34,6 +34,9 @@ static bool SchedulerArmHighresBlockLocked(Process* proc, uint64_t deadline, uin
 
     const uint32_t cpu = ThisCpu();
     auto& queue = g_highres[cpu];
+#if defined(BROOK_GPU_SUBMISSION_TIMING)
+    proc->highresWait.irqNs = proc->highresWait.readyNs = 0;
+#endif
     proc->highresWait.task = proc;
     proc->highresWait.cpu = static_cast<uint8_t>(cpu);
     if (!queue.timers.Insert(&proc->highresWait, deadline)) {
@@ -76,6 +79,9 @@ bool SchedulerHighresExpire(uint32_t cpu, uint64_t now)
             SchedulerCancelHighresBlockLocked(proc);
             continue;
         }
+#if defined(BROOK_GPU_SUBMISSION_TIMING)
+        if (ProfilerFrameTraceActive()) proc->highresWait.irqNs = now;
+#endif
         if (__atomic_load_n(&proc->runningOnCpu, __ATOMIC_ACQUIRE) != -1) {
             // Its stack is still live. The post-switch path consumes this
             // latch before another block generation on the same task exists.

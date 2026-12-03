@@ -5,6 +5,12 @@ static void SchedulerMakeReadyLocked(Process* proc)
     proc->waitingForBlockIo = false;
     SchedulerCancelHighresBlockLocked(proc);
     proc->state = ProcessState::Ready;
+#if defined(BROOK_GPU_SUBMISSION_TIMING)
+    if (proc->highresWait.irqNs) {
+        uint64_t now;
+        if (ApicReadHighresLocalClock(now)) proc->highresWait.readyNs = now;
+    }
+#endif
     const uint64_t wakeDeadline=proc->wakeupTick;
     proc->wakeupTick = 0;
     __atomic_store_n(&proc->pendingWakeup, 0, __ATOMIC_RELEASE);
@@ -103,9 +109,9 @@ static void SchedulerUnblockInternal(Process* proc, bool continued)
         NotifyParentGroupLocked(proc);
         SchedLockRelease(g_allProcLock, alf);
     }
-    SchedulerCancelHighresBlockLocked(proc);
     if (__atomic_load_n(&proc->runningOnCpu, __ATOMIC_ACQUIRE) != -1)
     {
+        SchedulerCancelHighresBlockLocked(proc);
         // Never enqueue a stack still owned by a CPU. Keep stopped tasks
         // Stopped so their CPU completes the stop/switch-out path. A distinct
         // token survives parent consumption of the continued event and cannot

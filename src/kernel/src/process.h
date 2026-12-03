@@ -393,6 +393,7 @@ struct Process
         Process* task;
         uint16_t position;      // one-based index in this CPU's ready-lock-protected timer heap
         uint8_t cpu;
+        uint64_t irqNs, readyNs; // populated only by diagnostic kernels
     } highresWait;
 
     // BRO-176 lost-enqueue diagnostic: a small ring of recent scheduler events
