@@ -49,8 +49,10 @@ struct BootInspection {
     Config proposal;
     bool safe = false;
     Config Selected(bool attemptCommitted) const {
-        return attemptCommitted && journal.trial.phase == TrialPhase::Booting && proposal.generation
-            ? proposal : good;
+        // Keep needs consumer admissions for every requested key. A kernel
+        // with only a partial view can use an already-kept record, not a trial.
+        return attemptCommitted && journal.trial.phase == TrialPhase::Booting &&
+            proposal.generation && !proposal.unrecognized ? proposal : good;
     }
 };
 
@@ -72,8 +74,8 @@ inline BootInspection InspectBootFiles(const BootFeatureFiles& files, const uint
     };
     for (unsigned i = 0; i < BootFeatureCopies; ++i) {
         Config parsed{};
-        if (ParseLocalRecord(View(files.local[i]), esp, parsed) == Error::None) match(parsed);
-        if (ParseRecord(View(files.remote[i]), esp, verify, ctx, parsed) == Error::None) match(parsed);
+        if (ParseLocalRecord(View(files.local[i]), esp, parsed, UnknownKeys::KeepKnown) == Error::None) match(parsed);
+        if (ParseRecord(View(files.remote[i]), esp, verify, ctx, parsed, UnknownKeys::KeepKnown) == Error::None) match(parsed);
     }
     return result;
 }

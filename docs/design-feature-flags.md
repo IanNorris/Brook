@@ -121,3 +121,26 @@ python3 scripts/brook_features.py --session "$SESSION" reset ext2-writeback-mib 
 The receipt preserves the original guest job identity. If delivery is
 uncertain, use that ID to inspect the job and read feature status before
 submitting another change. A pending or running trial blocks another edit.
+
+## Reusing settings on an older image
+
+A journal-aware kernel with compatibility support applies the settings it
+recognizes from an already-kept record. The entire record still has to match
+the journal's digest and pass the same version, ESP identity, and integrity
+checks. A malformed recognized value invalidates the record. A provisional
+record containing unrecognized settings cannot be applied or kept. The
+regular next-boot reversion restores the preceding kept record. Edits are
+disabled while a kept record is only partially understood, so a routine
+toggle or signed reset does not erase settings from a newer image.
+
+Legacy readers reject a record that names an absent feature. Before
+switching to such an image, use its feature registry to identify the absent
+keys and out-of-range values. While still running the image that understands
+the saved record, use the signed reset command above with those names
+(for example, `reset nv-drm-sysmem-userd` before going from int30uus to
+int30ufr), or replace incompatible values with ones both images accept.
+Reboot that same image if the request is provisional. Verify the new generation is both the
+known-good and selected record before switching. Keep a copy of the feature
+status if you will want to restore the removed settings later. This works
+when the older image is booted as the journal-bearing root or active catalog
+entry. A PREV or inactive catalog boot uses its image defaults by design.

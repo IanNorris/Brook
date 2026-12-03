@@ -122,7 +122,6 @@ void BootFeaturesInspect() {
     g_status.signedRequests = g_hasSigner;
     if (!g_present) return;
     g_status.safe = g_files.safe != 0;
-    g_status.localChanges = g_status.rootStick && !g_status.safe;
     if (g_files.safe) {
         KPrintf("features: safe boot requested; using image defaults\n");
         return;
@@ -138,6 +137,16 @@ void BootFeaturesInspect() {
     g_effective = inspected.Selected(committed);
     g_status.journal = inspected.journal;
     g_status.selected = g_effective;
+    g_status.safe = inspected.safe;
+    g_status.localChanges = g_status.rootStick && !g_status.safe && !g_effective.unrecognized;
+    if (g_effective.unrecognized)
+        KPrintf("features: kept generation contains %u unrecognized overrides; edits disabled\n",
+                g_effective.unrecognized);
+    if (inspected.proposal.unrecognized &&
+        (inspected.journal.trial.phase == features::TrialPhase::Pending ||
+         inspected.journal.trial.phase == features::TrialPhase::Booting))
+        KPrintf("features: trial skipped; proposal contains %u unrecognized overrides\n",
+                inspected.proposal.unrecognized);
     if (inspected.proposal.generation) SetProposalStatus(inspected.proposal);
     if (committed && inspected.journal.trial.phase == features::TrialPhase::Booting &&
         inspected.proposal.generation && g_effective.generation == inspected.proposal.generation)
@@ -167,8 +176,9 @@ int BootFeaturesReadHistory(uint64_t index, BootFeatureHistoryPage& page) {
     page.entry = DecodeHistory({page.bytes, sizeof(page.bytes)});
     if (!page.entry.outcome.revision) return -74;
     const auto parse = [](Record record, Config& config) {
-        return ParseLocalRecord(record, g_esp, config) == Error::None ||
-            (g_hasSigner && ParseRecord(record, g_esp, VerifySigner, g_signer, config) == Error::None);
+        return ParseLocalRecord(record, g_esp, config, UnknownKeys::KeepKnown) == Error::None ||
+            (g_hasSigner &&
+             ParseRecord(record, g_esp, VerifySigner, g_signer, config, UnknownKeys::KeepKnown) == Error::None);
     };
     if (page.entry.beforeKnown) {
         page.beforeAvailable = !page.entry.before.generation ||

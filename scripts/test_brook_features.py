@@ -102,7 +102,8 @@ class FeaturesTest(unittest.TestCase):
         self.assertEqual(record[80:-64], b'ext2-writeback-mib=0\n')
         key.verify_key.verify(record[:-64], record[-64:])
         for fields in ({'safe_mode': True}, {'root_stick': False}, {'phase': 'pending'},
-                       {'signer_configured': False}, {'esp_guid_bytes': None}):
+                       {'signer_configured': False}, {'esp_guid_bytes': None},
+                       {'unrecognized_overrides': 1}):
             with self.subTest(fields=fields), self.assertRaises(ValueError):
                 build_record({**status, **fields}, {}, key, 'ian', 42)
 

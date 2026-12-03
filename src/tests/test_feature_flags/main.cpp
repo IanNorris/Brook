@@ -430,6 +430,96 @@ void BootHandoff() {
     assert(result.safe && !result.journal.revision && !result.good.generation);
 }
 
+void FeatureRecordCompatibility() {
+    constexpr auto keepKnown = UnknownKeys::KeepKnown;
+    const auto mixed = Sign(1, "future-v3=on\nsched-yield-fast=off\nfuture-config=a=b\n");
+    const auto oldCompatible = Sign(2, "sched-yield-fast=off\n");
+    Config parsed{};
+    assert(ParseRecord(View(mixed), esp, Check, signer, parsed) == Error::Key);
+    assert(ParseRecord(View(oldCompatible), esp, Check, signer, parsed) == Error::None);
+    assert(ParseRecord(View(mixed), esp, Check, signer, parsed, keepKnown) == Error::None);
+    assert(parsed.unrecognized == 2 && parsed.raw == mixed.data() && parsed.bytes == mixed.size());
+    assert(Matches(BootOverride(parsed, "sched-yield-fast", Platform::Any), "off"));
+
+    const auto validId = Identify(parsed);
+    brook::BootFeatureFiles files{};
+    auto& record = files.remote[0];
+    assert(mixed.size() <= sizeof(record.bytes));
+    memcpy(record.bytes, mixed.data(), mixed.size());
+    record.size = mixed.size();
+    auto& journal = files.journal[0];
+    journal.size = sizeof(journal.bytes);
+    TrialState trial{};
+    assert(KeepRuntime(trial, validId));
+    assert(EncodeJournal({1, trial}, journal.bytes));
+    auto inspected = InspectBootFiles(files, esp, Check, signer);
+    assert(Same(Identify(inspected.good), validId));
+    assert(inspected.Selected(false).unrecognized == 2);
+    assert(Matches(BootOverride(inspected.Selected(true), "sched-yield-fast", Platform::Any), "off"));
+    files.safe = 1;
+    assert(!InspectBootFiles(files, esp, Check, signer).Selected(false).generation);
+    files.safe = 0;
+    record.bytes[kHeaderBytes] ^= 1;
+    assert(!InspectBootFiles(files, esp, Check, signer).Selected(false).generation);
+    const auto substituted = Sign(1, "sched-yield-fast=off\nfuture-v3=off\n");
+    memcpy(record.bytes, substituted.data(), substituted.size());
+    record.size = substituted.size();
+    assert(!InspectBootFiles(files, esp, Check, signer).Selected(false).generation);
+
+    // A new writer may stage unknown keys before a downgrade. This kernel can
+    // identify the attempted record but can only apply the previous good one.
+    const auto futureTrial = Sign(3, "sched-yield-fast=on\nfuture-feature=on\n");
+    memcpy(record.bytes, futureTrial.data(), futureTrial.size());
+    record.size = futureTrial.size();
+    assert(ParseRecord(View(futureTrial), esp, Check, signer, parsed, keepKnown) == Error::None);
+    const auto proposalId = Identify(parsed);
+    memcpy(files.remote[1].bytes, oldCompatible.data(), oldCompatible.size());
+    files.remote[1].size = oldCompatible.size();
+    assert(ParseRecord(View(oldCompatible), esp, Check, signer, parsed) == Error::None);
+    trial.good = Identify(parsed);
+    assert(Stage(trial, proposalId));
+    assert(EncodeJournal({2, trial}, journal.bytes));
+    inspected = InspectBootFiles(files, esp, Check, signer);
+    assert(inspected.Selected(false).generation == 2);
+    const auto attempt = PlanBoot(trial, proposalId, 3, BootMode::Normal);
+    assert(EncodeJournal({3, attempt.next}, journal.bytes));
+    inspected = InspectBootFiles(files, esp, Check, signer);
+    assert(Same(Identify(inspected.proposal), proposalId));
+    assert(inspected.Selected(true).generation == 2);
+    const auto revert = PlanBoot(attempt.next, proposalId, 4, BootMode::Normal);
+    assert(revert.next.phase == TrialPhase::Reverted && Same(revert.fallback, trial.good));
+
+    const std::pair<const char*, Error> invalid[] = {
+        {"new-key=on\nsched-yield-fast=maybe\n", Error::Value},
+        {"new-key=on\nnew-key=off\n", Error::Duplicate},
+        {"NEW-KEY=on\n", Error::Key},
+        {"new-key=\t\n", Error::Value},
+        {"new-key=on", Error::Format},
+    };
+    for (const auto& [payload, error] : invalid) {
+        assert(ParseRecord(View(Sign(5, payload)), esp, Check, signer, parsed, keepKnown) == error);
+        assert(!parsed.generation);
+    }
+
+    // Model a CRC-checked local record written by the other registry. The
+    // current local writer must continue to reject requests for unknown keys.
+    constexpr char localPayload[] = "future-gate=on\nsched-yield-fast=off\n";
+    auto local = Sign(6, localPayload);
+    local.resize(kHeaderBytes + sizeof(localPayload) - 1 + kLocalChecksumBytes);
+    memcpy(local.data(), "BRKLOC01", 8);
+    const auto body = local.size() - kLocalChecksumBytes;
+    BrookUpdatePut32(local.data() + body, BrookUpdateCrc(local.data(), body));
+    assert(ParseLocalRecord(View(local), esp, parsed, keepKnown) == Error::None);
+    assert(parsed.unrecognized == 1 && parsed.generation == 6);
+    assert(Matches(BootOverride(parsed, "sched-yield-fast", Platform::Any), "off"));
+    assert(ParseLocalRecord(View(local), esp, parsed) == Error::Key);
+    uint8_t output[kRecordMax];
+    assert(!EncodeLocalRecord(output, sizeof(output), esp, 6, 1796083200, {"ian", 3},
+                              {localPayload, sizeof(localPayload) - 1}));
+    local[kHeaderBytes] ^= 1;
+    assert(ParseLocalRecord(View(local), esp, parsed, keepKnown) == Error::Checksum);
+}
+
 }
 
 static void DurableHistory() {
@@ -569,6 +659,7 @@ int main() {
     TornTrialJournal();
     JournalCommit();
     BootHandoff();
+    FeatureRecordCompatibility();
     DurableHistory();
     DurableRuntimeCommit();
     SignedFeatureRouting();

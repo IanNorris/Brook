@@ -110,6 +110,8 @@ def build_record(status, values, key, actor, now):
         raise ValueError('Guest image has no feature signing key configured')
     if status.get('safe_mode'):
         raise ValueError('Boot normally before proposing new settings')
+    if status.get('unrecognized_overrides'):
+        raise ValueError('Boot a set that recognizes all saved features before editing them')
     if status['phase'] in ('pending', 'booting'):
         raise ValueError('A feature trial is already pending or running')
     if not ACTOR.fullmatch(actor):

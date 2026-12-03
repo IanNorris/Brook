@@ -212,6 +212,7 @@ struct Config {
     uint64_t requestedAt = 0;
     Text actor;
     Text saved[kFlagCount]{};
+    unsigned unrecognized = 0;
     const uint8_t* raw = nullptr;
     BrookUpdateSize bytes = 0;
 };
@@ -225,6 +226,7 @@ inline Text BootOverride(const Config& config, const char* name, Platform platfo
     return config.saved[index];
 }
 enum class Error { None, Missing, Format, Target, Signature, Checksum, Key, Value, Duplicate };
+enum class UnknownKeys { Reject, KeepKnown };
 
 // "BRKFEAT2" is the signed domain and format version. Header fields are LE
 // generation[8], ESP GUID[16], payload size[4], reserved zero[4], request
@@ -253,7 +255,30 @@ inline Error CheckEnvelope(Record record, const uint8_t esp[16], const char* mag
     return Error::None;
 }
 
-inline Error DecodeValues(Record record, BrookUpdateSize message, Origin origin, Config& result) {
+inline bool ValidUnknownKey(Text key) {
+    if (!key.size || key.data[0] < 'a' || key.data[0] > 'z') return false;
+    for (BrookUpdateSize i = 1; i < key.size; ++i) {
+        const char c = key.data[i];
+        if ((c < 'a' || c > 'z') && (c < '0' || c > '9') && c != '-') return false;
+    }
+    return true;
+}
+
+inline bool AlreadyPresent(const char* payload, const char* current, Text key) {
+    // DecodeValues has already checked each preceding line's delimiters.
+    for (const char* line = payload; line < current;) {
+        const char* equal = line;
+        while (*equal != '=') ++equal;
+        if (Matches({line, BrookUpdateSize(equal - line)}, key)) return true;
+        line = equal + 1;
+        while (*line != '\n') ++line;
+        ++line;
+    }
+    return false;
+}
+
+inline Error DecodeValues(Record record, BrookUpdateSize message, Origin origin, Config& result,
+                          UnknownKeys unknownKeys) {
     const auto* data = record.data;
     Config parsed{};
     parsed.origin = origin;
@@ -273,15 +298,24 @@ inline Error DecodeValues(Record record, BrookUpdateSize message, Origin origin,
         BrookUpdateSize equal = start;
         while (equal < message && text[equal] != '=' && text[equal] != '\n') ++equal;
         if (equal == message || text[equal] != '=') return Error::Format;
-        const BrookUpdateSize index = Lookup({text + start, equal - start});
-        if (index == kFlagCount) return Error::Key;
-        if (parsed.saved[index].data) return Error::Duplicate;
+        const Text key{text + start, equal - start};
+        const BrookUpdateSize index = Lookup(key);
+        if (index == kFlagCount && unknownKeys == UnknownKeys::Reject) return Error::Key;
         BrookUpdateSize end = equal + 1;
         while (end < message && text[end] != '\n') ++end;
         if (end == message) return Error::Format;
         const Text value{text + equal + 1, end - equal - 1};
-        if (!ValidateValue(kFlags[index], value)) return Error::Value;
-        parsed.saved[index] = value;
+        if (index == kFlagCount) {
+            if (!ValidUnknownKey(key)) return Error::Key;
+            for (BrookUpdateSize i = 0; i < value.size; ++i)
+                if (value.data[i] < ' ' || value.data[i] > '~') return Error::Value;
+            if (AlreadyPresent(text + kHeaderBytes, text + start, key)) return Error::Duplicate;
+            ++parsed.unrecognized;
+        } else {
+            if (parsed.saved[index].data) return Error::Duplicate;
+            if (!ValidateValue(kFlags[index], value)) return Error::Value;
+            parsed.saved[index] = value;
+        }
         start = end + 1;
     }
     parsed.generation = BrookUpdateGet64(data + 8);
@@ -293,25 +327,27 @@ inline Error DecodeValues(Record record, BrookUpdateSize message, Origin origin,
 
 } // namespace detail
 
-inline Error ParseRecord(Record record, const uint8_t esp[16], Verify verify, void* ctx, Config& result) {
+inline Error ParseRecord(Record record, const uint8_t esp[16], Verify verify, void* ctx, Config& result,
+                         UnknownKeys unknownKeys = UnknownKeys::Reject) {
     result = {};
     BrookUpdateSize message = 0;
     const auto error = detail::CheckEnvelope(record, esp, "BRKFEAT2", kSignatureBytes, message);
     if (error != Error::None) return error;
     if (!verify || !verify(ctx, record.data, message, record.data + message)) return Error::Signature;
-    return detail::DecodeValues(record, message, Origin::SignedRemote, result);
+    return detail::DecodeValues(record, message, Origin::SignedRemote, result, unknownKeys);
 }
 
 // Only read this format from the local-only journal. The checksum detects
 // interrupted writes and is never accepted as proof of remote authorization.
-inline Error ParseLocalRecord(Record record, const uint8_t esp[16], Config& result) {
+inline Error ParseLocalRecord(Record record, const uint8_t esp[16], Config& result,
+                              UnknownKeys unknownKeys = UnknownKeys::Reject) {
     result = {};
     BrookUpdateSize message = 0;
     const auto error = detail::CheckEnvelope(record, esp, "BRKLOC01", kLocalChecksumBytes, message);
     if (error != Error::None) return error;
     if (BrookUpdateGet32(record.data + message) != BrookUpdateCrc(record.data, message))
         return Error::Checksum;
-    return detail::DecodeValues(record, message, Origin::LocalDesktop, result);
+    return detail::DecodeValues(record, message, Origin::LocalDesktop, result, unknownKeys);
 }
 
 // Inputs come from the trusted desktop writer after confirmation. In

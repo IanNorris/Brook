@@ -192,6 +192,7 @@ void FeatureStatusReply() {
         r.append('"');
     } else r.text("null");
     r.text(","); r.field("boot_selected", status.selected.generation);
+    r.text(","); r.field("unrecognized_overrides", status.selected.unrecognized);
     r.text(",\"boot_origin\":"); r.quoted(FeatureOrigin(status.selected.origin));
     r.text(",\"proposal_origin\":"); r.quoted(FeatureOrigin(status.proposalOrigin));
     r.text(",\"proposal_actor\":"); r.quoted(status.proposalActor);

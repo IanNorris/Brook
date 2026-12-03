@@ -1110,6 +1110,9 @@ static int StageRemoteFeature(uint64_t arg, bool (*copyIn)(void*, uint64_t, uint
         using namespace features;
         const auto status = BootFeaturesStatus();
         if (status.safe) return -19;
+        // A replacement from this registry would silently discard settings
+        // this kernel does not understand, including from signed CLI edits.
+        if (status.selected.unrecognized) return -95;
         Config saved = status.selected;
         for (unsigned i = 0; i < kFlagCount; ++i) saved.saved[i] = BootFeatureSaved(status, i);
         const auto changed = CompareFeatures(saved, proposal);
