@@ -2,7 +2,7 @@ import threading
 import time
 import unittest
 
-from presence import Presence, PresenceGone
+from presence import OperationPresence, Presence, PresenceGone
 
 
 class Clock:
@@ -83,6 +83,29 @@ class PresenceTests(unittest.TestCase):
             presence.touch('vm','a'*32)
             self.assertTrue(beats.wait(2))
         finally:presence.close()
+
+
+class OperationPresenceTests(unittest.TestCase):
+    def test_refresh_reuses_the_operation_then_stops_before_finish(self):
+        sent = []
+        refreshed = threading.Event()
+
+        def send(command, named):
+            self.assertTrue(named)
+            sent.append(command)
+            if len(sent) == 2:
+                refreshed.set()
+            return {'presence_named_api': 1}
+
+        presence = OperationPresence('a' * 32, 'Fixture job', send, interval=1)
+        presence.start({}, named=True)
+        try:
+            self.assertTrue(refreshed.wait(2))
+        finally:
+            presence.close()
+        self.assertEqual(len(sent), 3)
+        self.assertEqual(sent[0], sent[1])
+        self.assertEqual(sent[2], f'bridge presence finish {"a" * 32} {presence.id} ok')
 
 
 if __name__=='__main__':

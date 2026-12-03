@@ -63,11 +63,12 @@ def validate_id(value):
 
 class Jobs:
     directory_name = "jobs"
-    def __init__(self, registry, load_session, session_lock, guest, write_json, guest_batch=None):
+    def __init__(self, registry, load_session, session_lock, guest, write_json, guest_batch=None, presence=None):
         self.registry = Path(registry)
         self.load_session, self.session_lock = load_session, session_lock
         self.guest, self.write_json = guest, write_json
         self.guest_batch = guest_batch
+        self.presence = presence
         self.read_retries=0
 
     def path(self, session, operation):
@@ -200,8 +201,15 @@ class Jobs:
             # A normal one-shot CLI exit or stdio EOF must not abandon staging
             # after returning the queued operation ID. A forced process exit is
             # recovered through the same persisted identity and guest checks.
-            threading.Thread(target=self.upload, args=(path, payload), daemon=False).start()
+            threading.Thread(target=self.upload_with_presence, args=(session, path, payload), daemon=False).start()
         return self.status(session, request_id, wait_s=wait_s, cancel=cancel,_deadline=deadline)
+
+    def upload_with_presence(self, session, path, payload):
+        scope = self.presence(session, 'Stage guest job') if self.presence else contextlib.nullcontext()
+        with scope as lease:
+            result = self.upload(path, payload)
+            if lease is not None:
+                lease.observe(result)
 
     def upload(self, path, payload):
         with self.lock(path):
@@ -220,7 +228,7 @@ class Jobs:
                 if observed and observed['state']!='uploading':
                     operation.update(stage='committed',effect='confirmed',state=observed['state'],guest=observed)
                     self.write_json(path,operation)
-                    return
+                    return operation
                 stage('begin_dispatched')
                 begun=self.query(session, generation, f'bridge job begin {ident} {len(payload)}',boot_id=boot_id)
                 received=begun.get('received',0)
@@ -269,6 +277,7 @@ class Jobs:
                 # A timeout never means that a mutation did not happen.
                 operation.update(state='lost' if str(error) in ('Stale guest boot', 'Job result expired') else 'unknown', effect='unknown', error=str(error))
             self.write_json(path, operation)
+            return operation
 
     @staticmethod
     def validate_wait(wait_s):

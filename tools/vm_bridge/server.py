@@ -1013,7 +1013,7 @@ register("hw_transfer",hardware.transfer,"Transfer a staged file or a screenshot
     ["session","request_id","action","key_file","output"])
 register("hw_panic_report",hardware.panic_report,"Retrieve the newest valid preallocated panic journal record after reboot through the authenticated binary bridge; writes a local packet and receipts, requires key_file only for explicit legacy sessions",{**SESSION,"request_id":STR,"key_file":STR,"output":STR,"port":INT},["session","request_id","output"])
 register("hw_recovery_panic",hardware.recovery_panic,"Read the newest or previous boot-pinned recovery panic snapshot into a new local file and verify its checksum",{**SESSION,"output":STR,"previous":{"type":"boolean"}},["session","output"],True)
-register("hw_attach",hardware.attach,"Attach to an explicit Brook endpoint using v3 operator authentication or explicit legacy cutover mode",{"host":STR,"port":INT,"auth_mode":STR,"operator_key_file":STR},["host"])
+register("hw_attach",hardware.attach,"Attach to an explicit Brook endpoint using v3 operator authentication or explicit legacy cutover mode, optionally identify the agent, machine and session",{"host":STR,"port":INT,"auth_mode":STR,"operator_key_file":STR,"name":STR,"machine":STR,"agent":STR},["host"])
 register("hw_detach",hardware.detach,"End a hardware attachment: clear the guest's taskbar agent indicator and mark the session detached; attach again to resume",SESSION,["session"])
 register("hw_sessions",hardware.sessions,"List opted-in hardware sessions without probing the network",readonly=True)
 register("hw_doctor",hardware.doctor,"Report network reachability and supported hardware operations; QEMU and post-panic access stay explicitly unavailable",SESSION,["session"],True)
@@ -1086,30 +1086,25 @@ register("vm_audio_capture",audio_capture,"Bounded PCM WAV capture without speak
 register("vm_audio_analyze",audio_analyze,"Return waveform artifact and metrics for a session WAV artifact",{**SESSION,**IMAGE_OPTION,"artifact_name":STR},["session","artifact_name"],True)
 
 
-# MCP server mode only (see presence.py): heartbeats for sessions this
-# process has used, driving the guest taskbar agent indicator.
+# MCP keeps virtual sessions visible between calls. Hardware and the CLI
+# drive bounded operation-scoped presence in Hardware itself.
 PRESENCE=None
-PRESENCE_UNTRACKED={"vm_sessions","hw_sessions","hw_detach","vm_start"}
 
 
 def presence_send(kind,session,command):
-    try:data=hardware.load_session(session) if kind=="hw" else load_session(session)
-    except Exception as error:raise agent_presence.PresenceGone(str(error)) from error
     try:
-        if kind=="hw":return hardware.guest(data,command,agent_presence.BEAT_TIMEOUT_S)
+        data=load_session(session)
         return guest(data,command,agent_presence.BEAT_TIMEOUT_S)
-    except (HardwareBootChanged,RuntimeError,ValueError) as error:
+    except (HardwareBootChanged,RuntimeError,ValueError,FileNotFoundError) as error:
         raise agent_presence.PresenceGone(str(error)) from error
 
 
 def presence_note(name,arguments,result):
-    if PRESENCE is None:return
-    kind=name[:2]
+    if PRESENCE is None or not name.startswith("vm_"):return
     session=arguments.get("session")
-    if name=="hw_attach" and isinstance(result,dict):session=result.get("session")
-    if name not in PRESENCE_UNTRACKED and session:PRESENCE.touch(kind,session)
-    if name in {"vm_doctor","hw_doctor"} and isinstance(result,dict):
-        result["agent_presence"]=PRESENCE.entry(kind,session) or {"state":"not_tracked"}
+    if name not in {"vm_sessions","vm_start"} and session:PRESENCE.touch("vm",session)
+    if name=="vm_doctor" and isinstance(result,dict):
+        result["agent_presence"]=PRESENCE.entry("vm",session) or {"state":"not_tracked"}
 
 
 def call_tool(name,arguments,cancel=None):
@@ -1123,7 +1118,6 @@ def call_tool(name,arguments,cancel=None):
            (kind=="array" and not isinstance(v,list)) or (kind=="object" and not isinstance(v,dict)) or (kind in {"integer","number"} and
             (isinstance(v,bool) or not isinstance(v,(int,float)) or not math.isfinite(v) or (kind=="integer" and not isinstance(v,int)))):
             raise ValueError("Invalid type for "+k)
-    if name=="hw_detach" and PRESENCE is not None:PRESENCE.forget("hw",arguments["session"])
     result=fn(**arguments,_cancel=cancel)
     presence_note(name,arguments,result)
     delivery=Delivery(REGISTRY,arguments.get("session"),arguments.get("include_image",False))
@@ -1224,7 +1218,10 @@ if __name__=="__main__":
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--call",choices=TOOLS)
     parser.add_argument("--arguments",default="{}")
+    parser.add_argument("--no-presence",action="store_true",help="Disable automatic agent presence")
     options=parser.parse_args()
+    if options.no_presence:
+        os.environ["BROOK_BRIDGE_HEARTBEAT"]="0"
     if options.call:
         try:print(json.dumps(call_tool(options.call,json.loads(options.arguments))),flush=True)
         except Exception as error:print(json.dumps({"error":str(error)}));raise SystemExit(1)

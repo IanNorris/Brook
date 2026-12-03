@@ -93,31 +93,30 @@ The 253-test host regression run completed successfully with five skips;
 evidence is under `build/workloads/drm-map-token-20261019/baseline/` and
 `build/vm-bridge-batch-host-tests-20261019.log`.
 
-### Taskbar agent indicator (bridge 0.12.0)
+### Taskbar agent indicator
 
-While the long-lived MCP stdio server holds a session, it sends the guest a
-cheap framed `bridge presence beat 10` every 10 s (`presence.py`). The guest
-taskbar then shows a small robot icon, tooltip "Agent connected from ADDRESS".
-Every session a tool call used is beaten (`hw_attach` included); `vm_doctor`
-and `hw_doctor` report the server's `agent_presence` entry. Beats skip the
-per-session operation lock: one idempotent line on its own connection.
+Hardware clients report a scoped presence lease before the first valid
+boot-pinned guest request. The lease refreshes every 10 seconds during a
+long operation, including staged jobs and binary transfers. This applies to
+both the Python `Hardware` client and `server.py --call`. Presence is
+advisory and transport failures leave the user operation and its recovery
+rules intact.
 
-| Guest observes | Indicator |
-| --- | --- |
-| Beat, or any framed request from that peer, within 3x interval (min 30 s), or a framed request still executing | Robot icon |
-| Silence beyond that | Dimmed robot with amber badge; tooltip "Agent stopped responding N s ago", or "network down" when the guest's own link is down |
-| `bridge presence detach`, or 10 min of silence | Nothing |
+On authenticated v3 boots advertising `presence_named_api`, the guest
+receives the named attachment and a short operation label. Normal completion
+marks the operation finished. `hw_detach` leaves only that session. Use
+`BROOK_BRIDGE_AGENT_NAME` for the display name, or the existing agent ID
+from a named attachment or `MC_AGENT`. The machine and session name come
+from `hw_attach`. Labels are bounded display text, with no raw command
+arguments, paths, or guest output.
 
-The guest cannot see why beats stop. A clean server exit (stdin EOF or
-SIGTERM) sends detach to every beaten session, as does `hw_detach` (which also
-marks the hardware session detached) and 30 minutes without tool use for that
-session (`BROOK_BRIDGE_HEARTBEAT_IDLE_S`). Therefore a cleared icon means the
-agent left deliberately, while a warning means the server was killed or the
-host or network path failed; those last cases are indistinguishable. One-shot
-`--call` CLI processes never attach presence, so their normal gaps raise no
-warning. Older guests without `presence_api` are dropped after one beat. Set
-`BROOK_BRIDGE_HEARTBEAT=0` to disable beats, for example during idle-network
-measurements. `bridge presence` on the guest reports the current state.
+Older guests receive a guarded `bridge presence beat 10`. The single legacy
+indicator remains subject to the guest's silence timeout and explicit
+detach. The long-lived MCP server's virtual-machine heartbeat is unchanged
+and remains visible through `vm_doctor`.
+
+Use `BROOK_BRIDGE_HEARTBEAT=0`, `server.py --no-presence`, or
+`Hardware(presence=False)` to disable automatic hardware presence.
 
 ### Media delivery (bridge 0.3.0)
 

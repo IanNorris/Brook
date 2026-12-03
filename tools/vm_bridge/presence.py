@@ -1,8 +1,7 @@
 """Agent-presence heartbeats behind the guest taskbar agent indicator.
 
-Only the long-lived MCP stdio server runs this. One-shot CLI calls never
-attach presence (their gaps would look like a dead agent), although their
-framed requests refresh a presence the server already holds.
+VM sessions use a long-lived MCP presence tracker. Hardware operations,
+including one-shot CLI calls, hold a scoped lease while their request runs.
 
 The guest sees only its debug listener. It shows the agent icon while beats
 are fresh, a warning variant once they have been silent for 3x the interval
@@ -20,12 +19,17 @@ indicator fresh during long transfers. BROOK_BRIDGE_HEARTBEAT=0 disables them
 import os
 import threading
 import time
+import uuid
+from functools import wraps
 
 INTERVAL_S = 10
 # Stop (and detach) a session the agent has not used for this long, so an
 # abandoned chat's server does not claim a connected agent indefinitely.
 IDLE_DETACH_S = 30 * 60
 BEAT_TIMEOUT_S = 3
+# Presence is advisory. An overloaded bridge should still serve the user's
+# requested operation within its own timeout budget.
+OPERATION_BEAT_TIMEOUT_S = 0.75
 
 
 class PresenceGone(Exception):
@@ -34,6 +38,111 @@ class PresenceGone(Exception):
 
 def enabled():
     return os.environ.get('BROOK_BRIDGE_HEARTBEAT', '1') != '0'
+
+
+def operation(label):
+    """Keep one passive status row across all RPCs in a Hardware operation."""
+    def decorate(method):
+        @wraps(method)
+        def invoke(self, session, *args, **kwargs):
+            with self.presence_operation(session, label) as lease:
+                result = method(self, session, *args, **kwargs)
+                if lease is not None:
+                    lease.observe(result)
+                return result
+        return invoke
+    return decorate
+
+
+def _field(value, limit):
+    # The guest UI consumes printable ASCII. Encoding encloses each field,
+    # including spaces, without admitting a control character to the parser.
+    value = value if isinstance(value, str) else ''
+    text = ''.join(c if 32 <= ord(c) <= 126 else '?' for c in value[:limit + 1])
+    if len(text) > limit:
+        text = text[:limit - 3] + '...'
+    return text.encode('ascii').hex() or '-'
+
+
+class OperationPresence:
+    """Best-effort status attached to an otherwise unchanged guest operation."""
+
+    def __init__(self, session, label, send, interval=INTERVAL_S):
+        self.session = session
+        self.label = label
+        self.send = send
+        self.interval = interval
+        self.id = uuid.uuid4().hex
+        self.thread = None
+        self.stop = threading.Event()
+        self.started = False
+        self.announced = False
+        self.failed = False
+
+    def start(self, data, named):
+        if self.started:
+            return
+        self.started, self.named = True, named
+        if named:
+            display = os.environ.get('BROOK_BRIDGE_AGENT_NAME') or data.get('agent') or os.environ.get('MC_AGENT') or 'Brook agent'
+            machine = data.get('machine')
+            fields = [_field(display, 20), _field(machine if machine != data.get('host') else None, 8),
+                      _field(data.get('session_name'), 18), _field(self.label, 16)]
+            # The four encoded fields plus two UUIDs fit the 220-byte
+            # command line. v3 already pins the boot in its handshake.
+            self.command = f'bridge presence active {self.interval} {self.session} {self.id} ' + ' '.join(fields)
+        else:
+            self.command = f'bridge presence beat {self.interval}'
+        try:
+            if not self.beat():
+                return
+        except (PresenceGone, OSError):
+            # The main command owns delivery and its error reporting.
+            return
+        self.announced = True
+        thread = threading.Thread(target=self.refresh, name='hardware-presence', daemon=True)
+        try:
+            thread.start()
+        except RuntimeError:
+            return
+        self.thread = thread
+
+    def beat(self):
+        reply = self.send(self.command, self.named)
+        version = 'presence_named_api' if self.named else 'presence_api'
+        return isinstance(reply, dict) and reply.get(version) == 1 and not reply.get('presence_error')
+
+    def refresh(self):
+        while not self.stop.wait(self.interval):
+            try:
+                if not self.beat():
+                    return
+            except PresenceGone:
+                return
+            except OSError:
+                continue
+
+    def observe(self, result):
+        if not isinstance(result, dict):
+            return
+        exit_code = result['exit'].get('code') if isinstance(result.get('exit'), dict) else None
+        self.failed |= bool(result.get('ok') is False or result.get('error') or result.get('errno')
+                            or exit_code or result.get('state') in ('failed', 'refused', 'cancelled', 'needs_inspection')
+                            or (type(result.get('requested')) is int and result.get('completed') != result['requested']))
+
+    def close(self):
+        self.stop.set()
+        if self.thread is not None:
+            # The send has its own bounded timeout. Join it before finish so a
+            # heartbeat cannot be queued locally after the finish request.
+            self.thread.join(timeout=OPERATION_BEAT_TIMEOUT_S + 0.25)
+        if not self.announced or not self.named:
+            return
+        outcome = 'failed' if self.failed else 'ok'
+        try:
+            self.send(f'bridge presence finish {self.session} {self.id} {outcome}', True)
+        except (PresenceGone, OSError):
+            pass
 
 
 class Presence:
