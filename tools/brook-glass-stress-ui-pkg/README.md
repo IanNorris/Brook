@@ -1,20 +1,25 @@
 # Stress
 
 Open **Stress** in the System category. Space starts or stops the selected
-workload. CPU load, Wakeups and Mix apply during the run. Threads changes
-reap and replace the worker pool without resetting the 30-minute limit.
-Memory is fixed for the run. The runner ramps up over one second and checks
-the memory budget against current MemAvailable. Closing the window requests
-Stop and waits for the runner to reap the worker processes.
+workload. CPU load, Wakeups and Mix apply during the run. Total threads uses
+a logarithmic slider up to 64× the available CPUs. Processes spreads those
+threads across up to 256 subprocesses. Select Equal, Mostly normal or Wide
+spread to choose how work is distributed across priorities. Threads,
+Processes and Priority changes replace the reaped worker pool while keeping
+the run's original 30-minute cap. Memory stays fixed for that run. The amber
+end of the threads control is intended for testing operating-system limits.
 
-The UI launches the packaged headless runner directly and reads its JSON
-samples. `brook-glass-stress --describe` supplies the presets and machine
-limits. The CPU, two wake charts and applied rain chart retain one minute
-of samples. CPU is system utilisation, and the core bars are in CPU ID order.
-Wake percentiles in each sample describe the current worker pool. Runnable is the
-exported process count. The scheduler ready-queue depth has its own field.
-Rain is the intensity most recently reported by Glass. Missing measurements
-display as an em dash.
+The live readout charts system CPU, wake latency, applied rain and the
+weight-normalised fairness index over up to a minute. CPU bars are ordered
+by CPU ID. The band table shows measured and expected CPU share, wake
+latency p50/p99/max, runnable delay and run rate. When the kernel measures
+are unavailable, Probe gap shows the longest delay between runnable
+checkpoints, and Steps/s counts workload service events. An em dash means
+unavailable. Idle appears only when the engine admits SCHED_IDLE workers
+and has no conventional nice-weight expectation. A negative-nice denial
+is shown on its requested band, with the worker running at nice 0.
+Process and thread counts, limit hits and errno details appear with the
+readout and in Copy results. Max values describe workers in the current pool.
 
 The app requests Glass and rain on GTK's own Wayland surface. It makes the
 body transparent after the compositor admits it. The fallback uses the
@@ -36,5 +41,7 @@ whether the opted-in surface shows rain.
 3. Save the p99 wake lateness and the CPU/GPU compositor cost in each run
    and compare Storm cost with d3int6 at the same scale and output mode.
    Check that Stop and window close report full worker reap within 200 ms.
-4. Copy results and paste into a desktop text editor. Check that the pasted
-   settings and wake statistics match the run.
+4. Select Storm and Wide spread. Verify negative nice denials and an Idle
+   row if admitted. Change Processes while running and verify full reap
+   before the replacement starts. Copy results into a text editor and
+   compare the band stats against the readout.

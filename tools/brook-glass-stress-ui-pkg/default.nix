@@ -1,7 +1,6 @@
-{ pkgs ? import ../../nix/nixpkgs.nix {} }:
-let
-  runner = import ../brook-glass-stress-pkg { inherit pkgs; };
-in
+{ pkgs ? import ../../nix/nixpkgs.nix {}
+, runner ? import ../brook-glass-stress-pkg { inherit pkgs; }
+}:
 pkgs.stdenv.mkDerivation {
   pname = "brook-glass-stress-ui";
   version = "0.1";
