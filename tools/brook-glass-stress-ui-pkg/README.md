@@ -3,7 +3,9 @@
 Open **Stress** in the System category. Space starts or stops the selected
 workload. CPU load, Wakeups and Mix apply during the run. Total threads uses
 a logarithmic slider up to 64× the available CPUs. Processes spreads those
-threads across up to 256 subprocesses. Select Equal, Mostly normal or Wide
+threads across up to 256 subprocesses. Each group requires one thread, so
+the controls and readout show the effective group cap when the request is
+higher. Select Equal, Mostly normal or Wide
 spread to choose how work is distributed across priorities. Threads,
 Processes and Priority changes replace the reaped worker pool while keeping
 the run's original 30-minute cap. Memory stays fixed for that run. The amber

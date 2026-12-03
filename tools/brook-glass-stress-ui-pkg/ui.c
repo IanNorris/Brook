@@ -64,7 +64,7 @@ struct Sample {
 
 struct App {
     GtkWidget *window, *canvas, *frame, *content, *metric_grid, *editor, *state, *toggle;
-    GtkWidget *scales[CONTROL_COUNT], *priority, *pool_summary, *pool_errors;
+    GtkWidget *scales[CONTROL_COUNT], *priority, *process_hint, *pool_summary, *pool_errors;
     GtkWidget *band_names[BAND_COUNT], *band_values[BAND_COUNT][BAND_COLUMNS];
     GtkWidget *gap_title, *rate_title;
     GtkWidget *note, *copy, *chips[3], *values[METRIC_COUNT], *chart[CHART_COUNT], *cores;
@@ -548,9 +548,12 @@ static void show_bands(struct App *app)
     if (!have_pool) return;
     g_autofree gchar *idle = sample->idle_denied ?
         g_strdup_printf(" · Idle refused %u", sample->idle_denied) : g_strdup("");
-    g_autofree gchar *summary = g_strdup_printf("%u/%u threads · %u/%u processes%s%s",
-        sample->started, app->active[THREADS], sample->process_started,
-        MIN(app->active[PROCESSES], app->active[THREADS]),
+    unsigned requested = app->active[PROCESSES];
+    unsigned effective = MIN(requested, app->active[THREADS]);
+    g_autofree gchar *groups = requested > effective ?
+        g_strdup_printf(" (%u requested)", requested) : g_strdup("");
+    g_autofree gchar *summary = g_strdup_printf("%u/%u threads · %u/%u processes%s%s%s",
+        sample->started, app->active[THREADS], sample->process_started, effective, groups,
         sample->cap_reached ? " · limit reached" : "", idle);
     gtk_widget_set_tooltip_text(app->pool_summary, sample->idle_denied ?
         "SCHED_IDLE admission was refused. Those workers used normal nice 0." : NULL);
@@ -1108,6 +1111,20 @@ static void update_presets(struct App *app)
     }
 }
 
+static void update_process_hint(struct App *app)
+{
+    if (!app->process_hint) return;
+    unsigned threads = selected_value(app, THREADS);
+    unsigned groups = selected_value(app, PROCESSES);
+    g_autofree gchar *hint = groups > threads ?
+        g_strdup_printf("Effective cap: %u (%u requested)", threads, groups) :
+        g_strdup(controls[PROCESSES][1]);
+    set_text(app->process_hint, hint);
+    gtk_widget_set_tooltip_text(app->process_hint, groups > threads ?
+        "Every subprocess group needs at least one thread. The thread count limits the number of groups." :
+        controls[PROCESSES][1]);
+}
+
 static void scale_changed(GtkRange *range, gpointer opaque)
 {
     struct App *app = opaque;
@@ -1121,6 +1138,8 @@ static void scale_changed(GtkRange *range, gpointer opaque)
         if (count > 4 * app->cpus) gtk_style_context_add_class(context, "limit");
         else gtk_style_context_remove_class(context, "limit");
     }
+    if (index == THREADS || index == PROCESSES)
+        update_process_hint(app);
     if (app->scales[MEMORY]) {
         if (app->runner && (index == THREADS || index == PROCESSES))
             app->topology_ready_us = g_get_monotonic_time() + 180000;
@@ -1196,6 +1215,7 @@ static GtkWidget *make_effort(struct App *app)
         app->scales[i] = scale;
         GtkWidget *value = label("—", 1, "measure");
         GtkWidget *hint = label(controls[i][1], 0, i == THREADS ? "limit" : "muted");
+        if (i == PROCESSES) app->process_hint = hint;
         gtk_label_set_ellipsize(GTK_LABEL(hint), PANGO_ELLIPSIZE_END);
         gtk_label_set_max_width_chars(GTK_LABEL(hint), 34);
         const char *description = controls[i][1];
