@@ -25,6 +25,19 @@ fi
 # GPU rendering (WebRender on EGL) through the opt-in patched Iris stack;
 # BROOK_BROWSER_SOFTWARE=1, or an image without brook-iris-run, keeps software.
 gpu=("${BROOK_IRIS_RUN:-/nix/profile/bin/brook-iris-run}")
-if [ -n "${BROOK_BROWSER_SOFTWARE:-}" ] || [ ! -x "${gpu[0]}" ]; then gpu=(); fi
+if [ -n "${BROOK_BROWSER_SOFTWARE:-}" ]; then
+  gpu=()
+elif [ "${BROOK_FIREFOX_RTX_GPU:-0}" = 1 ] &&
+     [ -c /dev/dri/renderD130 ] && [ -x /nix/profile/bin/brook-vulkan-run ]; then
+  # The RTX profile's existing Vulkan wrapper supplies matching Mesa EGL,
+  # GLVND, GBM and NVK libraries. Keep the Firefox sandbox in place.
+  # brook-run establishes the session's software GL defaults before this
+  # override executes. Leave its defaults alone on the Iris/software arms.
+  gpu=(/nix/profile/bin/env -u LIBGL_ALWAYS_SOFTWARE -u GBM_ALWAYS_SOFTWARE -u MESA_VK_WSI_DEBUG
+       BROOK_VULKAN_DRIVER=nvk MESA_LOADER_DRIVER_OVERRIDE=zink GALLIUM_DRIVER=zink
+       GBM_BACKEND=dri MOZ_WEBRENDER=1 MOZ_ACCELERATED=1 /nix/profile/bin/brook-vulkan-run)
+elif [ ! -x "${gpu[0]}" ]; then
+  gpu=()
+fi
 exec /nix/profile/bin/brook-run "${gpu[@]}" /nix/profile/bin/firefox \
   --no-remote --profile "$profile" "$@"

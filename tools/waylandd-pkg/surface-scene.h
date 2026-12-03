@@ -12,6 +12,8 @@ struct brook_image {
     /* Every pixel has alpha 255 (XRGB SHM snapshots force it), so CPU
      * composition may copy instead of blending. */
     int opaque,shm_snapshot;
+    uint64_t snapshot_id,snapshot_parent;
+    struct brook_damage snapshot_damage;
     struct brook_buffer *source;
     struct brook_scene_owner *owner;
     uint64_t version;
@@ -117,13 +119,16 @@ static void image_unref(void *value) {
     image_gem_free(image);
     pixel_free(image->pixels,(size_t)image->width*image->height*4);free(image);
 }
+/* Identifiers distinguish immutable snapshots without pinning their pixels.
+ * A render may skip several cached synchronized-subsurface commits. */
+static uint64_t g_snapshot_id;
 static struct brook_image *image_snapshot(const uint8_t *src,int w,int h,int stride,uint32_t format) {
     if (!src || w<=0 || h<=0 || w>16384 || h>16384 || stride<0 ||
         (uint64_t)stride<(uint64_t)w*4 || (format!=WL_SHM_FORMAT_ARGB8888 && format!=WL_SHM_FORMAT_XRGB8888)) return NULL;
     struct brook_image *image=calloc(1,sizeof(*image));if (!image) return NULL;
     image->pixels=pixel_alloc((size_t)w*h*4);
     if (!image->pixels) { free(image);return NULL; }
-    image->refs=1;image->width=w;image->height=h;image->format=format==WL_SHM_FORMAT_ARGB8888?1:2;image->opaque=image->format==2;
+    image->refs=1;image->snapshot_id=++g_snapshot_id;image->width=w;image->height=h;image->format=format==WL_SHM_FORMAT_ARGB8888?1:2;image->opaque=image->format==2;
     for (int y=0;y<h;++y) {
         const uint32_t *row=(const uint32_t *)(src+(size_t)y*stride);
         uint32_t *out=image->pixels+(size_t)y*w;
@@ -161,6 +166,9 @@ static struct brook_image *image_snapshot_damage(struct brook_image *old, const 
     if (!image->pixels) { free(image);return NULL; }
     image->refs=1;image->width=old->width;image->height=old->height;
     image->format=old->format;image->opaque=old->opaque;image->shm_snapshot=1;
+    image->snapshot_id=++g_snapshot_id;
+    image->snapshot_parent=old->snapshot_id;
+    image->snapshot_damage=*changed;
     memcpy(image->pixels,old->pixels,bytes);
     for (int64_t y=changed->y0; y<changed->y1; ++y) {
         const uint32_t *row=(const uint32_t *)(src+(size_t)y*stride);
@@ -198,7 +206,7 @@ static int surface_opaque_covers(const struct brook_surface *s,uint32_t w,uint32
 }
 static int shm_damage_eligible(const struct brook_surface *s, const struct brook_view *previous,
         int width, int height, uint32_t format) {
-    if (s->role!=1 || s->tree.parent || s->tree.children || s->is_cursor ||
+    if ((s->role!=1 && s->role!=2) || s->is_cursor ||
         s->pending_offset_x || s->pending_offset_y || !previous) return 0;
     const struct brook_image *image=previous->image;
     if (!image->shm_snapshot || !image->pixels || width!=(int)image->width || height!=(int)image->height ||
@@ -222,7 +230,11 @@ static void surface_tree_apply(struct bt_node *node,void *value) {
         wl_list_remove(&frame->link);wl_list_insert(s->committed_frames.prev,&frame->link);
     }
 }
-static void surface_tree_free(struct bt_node *node) { free(node->user); }
+static void surface_tree_free(struct bt_node *node) {
+    struct brook_surface *s=node->user;
+    free(s->retained_shm_frame);
+    free(s);
+}
 static const struct bt_ops surface_tree_ops={view_ref,view_unref,surface_tree_apply,surface_tree_free};
 static void surface_tree_init(struct brook_surface *s) {
     bt_node_init(&s->tree,&surface_tree_ops,s);
@@ -273,7 +285,7 @@ static void surface_unmap(struct brook_surface *s) {
     if (s->wm_id) wm_destroy_window(s->wm_id);   /* the kernel detaches its nv layer */
     nv_layer_forget(s);
     s->idle_inhibit_sent=0; /* the kernel drops the count with the window */
-    s->retained_cpu_frame=0;
+    s->retained_cpu_layers=0;
     s->wm_id=0;s->native_focused=0;s->vfb=NULL;s->vfb_w=s->vfb_h=s->vfb_stride=0;s->deco_sent_mode=-1;
     s->strip_due=3;s->strip_trailing=0;s->strip_style=0;strip_retry_drop(s);
 }
@@ -486,9 +498,84 @@ static void surface_layer_trace(const struct brook_surface *root,const struct br
 }
 static unsigned long long g_shm_damage_skipped,g_shm_damage_partial;
 
+struct brook_shm_layer {
+    struct brook_geometry geometry;
+    int64_t x,y;
+    uint64_t snapshot;
+    int opaque;
+};
+struct brook_shm_frame {
+    const uint32_t *vfb;
+    uint32_t wm,width,height,scale;
+    unsigned count;
+    struct brook_shm_layer layers[64];
+};
+
+static int shm_scene_admitted(const struct brook_surface *root,
+                              const struct brook_draw *draws,unsigned count) {
+    if (!g_shm_damage_enabled || root->role!=1 || root->scene || count<2) return 0;
+    for (unsigned i=0;i<count;++i) {
+        const struct brook_view *view=draws[i].view;
+        const struct brook_image *image=view->image;
+        const struct brook_geometry *g=&view->geometry;
+        if (!image->shm_snapshot || !image->snapshot_id || !image->pixels || g->transform ||
+            g->sx || g->sy || g->sw!=image->width*256 || g->sh!=image->height*256) return 0;
+    }
+    return 1;
+}
+
+static void shm_scene_remember(struct brook_surface *root,
+        const struct brook_draw *draws,unsigned count,uint32_t scale) {
+    struct brook_shm_frame *frame=root->retained_shm_frame;
+    if (!frame) {
+        frame=malloc(sizeof(*frame));
+        if (!frame) return; /* A full redraw remains valid. */
+        root->retained_shm_frame=frame;
+    }
+    frame->wm=root->wm_id;frame->vfb=root->vfb;frame->width=root->vfb_w;frame->height=root->vfb_h;
+    frame->scale=scale;frame->count=count;
+    for (unsigned i=0;i<count;++i) {
+        const struct brook_view *view=draws[i].view;
+        frame->layers[i]=(struct brook_shm_layer){view->geometry,draws[i].x,draws[i].y,
+                                                   view->image->snapshot_id,view->opaque};
+    }
+}
+
+/* Compare against the last published frame, not the last applied wl_surface
+ * commit. A missing predecessor, geometry change or z-order change needs a
+ * full redraw. Replaying a clip blends every layer over a cleared region. */
+static int shm_scene_clip(const struct brook_surface *root,const struct brook_draw *draws,
+                          unsigned count,uint32_t scale,struct brook_damage *clip) {
+    const struct brook_shm_frame *frame=root->retained_shm_frame;
+    if (!frame || frame->count!=count || frame->wm!=root->wm_id || frame->vfb!=root->vfb ||
+        frame->width!=root->vfb_w || frame->height!=root->vfb_h || frame->scale!=scale) return 0;
+    for (unsigned i=0;i<count;++i) {
+        const struct brook_shm_layer *old=&frame->layers[i];
+        const struct brook_view *view=draws[i].view;
+        const struct brook_image *image=view->image;
+        const struct brook_geometry *g=&view->geometry;
+        if (old->x!=draws[i].x || old->y!=draws[i].y || old->opaque!=view->opaque ||
+            memcmp(&old->geometry,g,sizeof(*g))) return 0;
+        if (old->snapshot==image->snapshot_id) continue;
+        if (old->snapshot!=image->snapshot_parent) return 0;
+
+        const int64_t dx=logical_to_physical(draws[i].x,scale),dy=logical_to_physical(draws[i].y,scale);
+        const uint32_t dw=logical_to_physical(draws[i].x+g->w,scale)-dx;
+        const uint32_t dh=logical_to_physical(draws[i].y+g->h,scale)-dy;
+        const int halo=(scale % BROOK_WL_SCALE_ONE) && (image->width>dw || image->height>dh);
+        struct brook_damage change=brook_damage_scale(image->snapshot_damage,image->width,
+                                                       image->height,dw,dh,halo);
+        if (!brook_damage_empty(change)) {
+            change.x0+=dx;change.x1+=dx;change.y0+=dy;change.y1+=dy;
+            brook_damage_add(clip,brook_damage_clip(change,root->vfb_w,root->vfb_h));
+        }
+    }
+    return 1;
+}
+
 static int surface_render_damage(struct brook_surface *root,const struct brook_damage *damage) {
-    const int retained=root->retained_cpu_frame;
-    root->retained_cpu_frame=0;
+    const unsigned retained=root->retained_cpu_layers;
+    root->retained_cpu_layers=0;
     if ((root->xdg_toplevel || root->xdg_popup) && !root->xdg_acked) return 1;
     struct brook_view *base=root->tree.current?root->tree.current->value:NULL;
     if (root->role==4 && base && !xwayland_accept_view(root,base->geometry.w,base->geometry.h)) return 1;
@@ -546,15 +633,24 @@ static int surface_render_damage(struct brook_surface *root,const struct brook_d
            draws[i].view->geometry.h>physical_to_logical(16384,scale)) return 0;
     const int single_shm=count==1 && draws[0].view==base && draws[0].x==0 && draws[0].y==0 &&
         base && base->image->shm_snapshot;
-    int partial=damage && retained && single_shm && previous_scale==scale;
-    if (partial && brook_damage_empty(*damage)) {
-        // surface_tree_commit already advanced waiting frame callbacks.
-        root->retained_cpu_frame=1;
+    const int multi_shm=shm_scene_admitted(root,draws,count);
+    struct brook_damage clip={0};
+    int partial=retained && multi_shm && shm_scene_clip(root,draws,count,scale,&clip);
+    if (partial && brook_damage_empty(clip)) {
+        root->retained_cpu_layers=count;
+        shm_scene_remember(root,draws,count,scale);
         ++g_shm_damage_skipped;
         return 1;
     }
-    struct brook_damage clip={0};
     if (partial) {
+        partial=clip.x0 || clip.y0 || clip.x1!=root->vfb_w || clip.y1!=root->vfb_h;
+    } else if (damage && retained==1 && single_shm && previous_scale==scale) {
+        if (brook_damage_empty(*damage)) {
+            // surface_tree_commit already advanced waiting frame callbacks.
+            root->retained_cpu_layers=count;
+            ++g_shm_damage_skipped;
+            return 1;
+        }
         const uint32_t width=base->image->width,height=base->image->height;
         const int halo=(scale % BROOK_WL_SCALE_ONE) && (width>root->vfb_w || height>root->vfb_h);
         clip=brook_damage_scale(*damage,width,height,root->vfb_w,root->vfb_h,halo);
@@ -631,6 +727,9 @@ static int surface_render_damage(struct brook_surface *root,const struct brook_d
         }
     }
     if (!partial) memset(root->composite,0,pixels*4);
+    else if (multi_shm)
+        for (int64_t y=clip.y0;y<clip.y1;++y)
+            memset(root->composite+(size_t)y*root->vfb_w+clip.x0,0,(clip.x1-clip.x0)*4);
     for (unsigned i=0;i<count;++i) {
         struct brook_draw *d=&draws[i];struct brook_view *view=d->view;
             struct brook_image *image=view->image;const struct brook_geometry *g=&view->geometry;
@@ -670,18 +769,22 @@ publish:;
                                     (long)(root->publish_commit+1),0L,0L,0L)){tagged=1;++root->publish_commit;}
     }
 #endif
-    if (tagged || !wm_signal_dirty(root->wm_id))
-        root->retained_cpu_frame=single_shm && !gpuComposed;
+    if (tagged || !wm_signal_dirty(root->wm_id)) {
+        root->retained_cpu_layers=(single_shm || multi_shm) && !gpuComposed ? count : 0;
+        if (multi_shm && !gpuComposed) shm_scene_remember(root,draws,count,scale);
+        else if (root->retained_shm_frame) root->retained_shm_frame->count=0;
+    }
     return 1;
 }
 static inline int surface_render(struct brook_surface *root) { return surface_render_damage(root,NULL); }
 static int surface_repaint_damage(struct brook_surface *s,const struct brook_damage *damage) {
-    int result=surface_render_damage(s,damage);
+    struct brook_surface *root=s;
+    while (root->tree.parent) root=root->tree.parent->user;
+    int result=surface_render_damage(root,s==root?damage:NULL);
     if (!result) wl_client_post_implementation_error(wl_resource_get_client(s->resource),"Brook retained scene failed or exceeded its bounded capacity");
     return result;
 }
 static int surface_repaint(struct brook_surface *s) {
-    while (s->tree.parent) s=s->tree.parent->user;
     return surface_repaint_damage(s,NULL);
 }
 #endif

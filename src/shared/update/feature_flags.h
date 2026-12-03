@@ -77,6 +77,8 @@ inline constexpr Flag kFlags[] = {
      Kind::Switch, "off", nullptr, nullptr, 0},
     {"wayland-shm-damage", "Retain unchanged Wayland shared-memory frames", Phase::Boot, Platform::Any,
      Kind::Switch, "off", nullptr, nullptr, 0},
+    {"firefox-rtx-gpu", "Try Firefox WebRender on NVIDIA EGL", Phase::Boot, Platform::Nvidia,
+     Kind::Switch, "off", nullptr, nullptr, 0},
     {"nv-glass-regional-draw", "Limit NVIDIA Glass drawing to changed pixels", Phase::Boot, Platform::Nvidia,
      Kind::Switch, "off", nullptr, nullptr, 0},
     {"nv-xwayland-dri3", "Direct Xwayland Vulkan presentation through NVIDIA Glass",

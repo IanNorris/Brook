@@ -72,7 +72,7 @@ static void test_fractional_shm_damage(void) {
     for (unsigned i=0;i<64;++i) input[i]=0xc0302000+i;
     struct brook_image *before=image_snapshot((const void *)input,8,8,32,WL_SHM_FORMAT_ARGB8888);
     assert(before);before->shm_snapshot=1;
-    assert(surface_tree_commit(s,before)==1 && surface_render(s) && s->retained_cpu_frame);
+    assert(surface_tree_commit(s,before)==1 && surface_render(s) && s->retained_cpu_layers);
     const unsigned writes=dirty_calls;
     struct brook_damage changed={0};
     const struct brook_damage all={0,0,8,8};
@@ -98,6 +98,53 @@ static void test_fractional_shm_damage(void) {
     assert(surface_render(s) && !memcmp(partial,framebuffer,sizeof(partial)));
     s->geometry.transform=WL_OUTPUT_TRANSFORM_90;
     assert(!shm_damage_eligible(s,s->tree.current->value,8,8,WL_SHM_FORMAT_ARGB8888));
+    s->geometry.transform=WL_OUTPUT_TRANSFORM_NORMAL;
+    struct brook_surface *child=make_surface(client);
+    struct wl_resource *sub=wl_resource_create(client,&wl_subcompositor_interface,1,0);
+    subcomp_get_subsurface(client,sub,0,child->resource,s->resource);
+    subsurface_set_position(client,child->subsurface_resource,1,1);
+    child->geometry.scale=2;
+    uint32_t overlay[16];
+    for (unsigned i=0;i<16;++i) overlay[i]=0xc0805522;
+    struct brook_image *layer=image_snapshot((const void *)overlay,4,4,16,WL_SHM_FORMAT_ARGB8888);
+    assert(layer);layer->shm_snapshot=1;
+    g_shm_damage_enabled=1;
+    assert(surface_tree_commit(child,layer)==1 && surface_tree_commit(s,next)==1 && surface_render(s));
+    const unsigned scene_writes=dirty_calls;
+    surface_frame(client,child->resource,0);
+    assert(surface_tree_commit(child,layer)==1 && surface_tree_commit(s,next)==1 && surface_render(s));
+    assert(dirty_calls==scene_writes && wl_list_length(&child->committed_frames)==1);
+
+    overlay[5]=0x40201508;
+    struct brook_damage child_changed={0};
+    struct brook_damage child_request={1,1,2,2};
+    assert(shm_damage_eligible(child,child->tree.current->value,4,4,WL_SHM_FORMAT_ARGB8888));
+    struct brook_image *child_next=image_snapshot_damage(layer,(const void *)overlay,16,child_request,&child_changed);
+    assert(child_next && child_next!=layer);
+    const unsigned long long scene_partials=g_shm_damage_partial;
+    assert(surface_tree_commit(child,child_next)==1 && surface_tree_commit(s,next)==1 && surface_render(s));
+    assert(dirty_calls==scene_writes+1 && g_shm_damage_partial==scene_partials+1);
+    memcpy(partial,framebuffer,sizeof(partial));
+    /* A full redraw must match clipped recomposition, including alpha and
+     * both taps of the fractional-scale filter with the child offset. */
+    g_shm_damage_enabled=0;
+    assert(surface_render(s) && !memcmp(partial,framebuffer,sizeof(partial)));
+    g_shm_damage_enabled=1;
+    assert(surface_render(s));
+    const unsigned before_move=dirty_calls;
+    subsurface_set_position(client,child->subsurface_resource,0,0);
+    assert(surface_tree_commit(s,next)==1 && surface_render(s));
+    assert(dirty_calls==before_move+1 && g_shm_damage_partial==scene_partials+1);
+    // A synchronized child detach can arrive in an otherwise identical parent
+    // commit. The retained two-layer frame still contains the child's pixels.
+    const unsigned before_detach=dirty_calls;
+    const struct brook_damage unchanged={0};
+    assert(surface_tree_commit(child,NULL)==1 && surface_tree_commit(s,next)==1);
+    assert(surface_repaint_damage(s,&unchanged) && dirty_calls==before_detach+1);
+    memcpy(partial,framebuffer,sizeof(partial));
+    g_shm_damage_enabled=0;
+    assert(surface_render(s) && !memcmp(partial,framebuffer,sizeof(partial)));
+    image_unref(child_next);image_unref(layer);
     image_unref(next);image_unref(before);
     wl_client_destroy(client);close(pair[1]);wl_display_destroy(display);
     assert(!g_surfaces);

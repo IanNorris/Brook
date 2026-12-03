@@ -126,6 +126,7 @@ static constexpr char kDesktopDataDirs[] = BROOK_SYSTEM_DATA_DIRS
 #undef BROOK_SYSTEM_DATA_DIRS
 
 static constexpr char kWaylandShmDamageDefault[] = "BROOK_WAYLAND_SHM_DAMAGE=";
+static constexpr char kFirefoxRtxGpuDefault[] = "BROOK_FIREFOX_RTX_GPU=";
 // nv-glass-fast-release: read by the Glass renderer (and logged by waylandd).
 static constexpr char kNvFastReleaseDefault[] = "BROOK_NV_FAST_RELEASE=";
 // nv-glass-blur: read by the Glass supervisor (desktop_supervisor.c); empty = image default (on).
@@ -144,6 +145,14 @@ const char* ShellLaunchEnvironmentEntry(const char* entry, uint32_t uid) {
         }
     }
 #ifdef BROOK_NV_GSP
+    if (entry == kFirefoxRtxGpuDefault) {
+        constexpr char flag[] = "firefox-rtx-gpu";
+        const auto value = BootFeatureOverride(flag, features::Platform::Nvidia);
+        if (value.data) {
+            BootFeatureApplied(flag);
+            return features::Matches(value, "on") ? "BROOK_FIREFOX_RTX_GPU=1" : "BROOK_FIREFOX_RTX_GPU=0";
+        }
+    }
     if (entry == kNvFastReleaseDefault) {
         constexpr char flag[] = "nv-glass-fast-release";
         const auto value = BootFeatureOverride(flag, features::Platform::Nvidia);
@@ -198,6 +207,7 @@ static constexpr const char* g_defaultEnvp[] = {
     "NETSURFRES=/nix/store/gmnvrjdanknxjyp3ccjch8jybi126ayy-netsurf-brook-3.11-brook/share/netsurf/",
     "WAYLAND_DISPLAY=wayland-0",
     kWaylandShmDamageDefault,
+    kFirefoxRtxGpuDefault,
     kNvFastReleaseDefault,
     kNvGlassBlurDefault,
     kNvGlassLatchReadyDefault,
