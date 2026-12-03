@@ -3255,7 +3255,7 @@ void NvdPageCensusVerb(const char* arg) {
     o.send();
 }
 
-template <class F> bool NvdWithRm(const char* what, F f);
+template <class F> bool NvdWithRm(const char* what, F f, NvAuxLockSite* lockSite = nullptr);
 // `nv-gsp vm shadow [on|off|verify]`: counters, the switch, and a device comparison of every copy
 // (64 pages per lock hold, so the display keeps its turns).
 void NvdPtShadowVerb(const char* arg) {
@@ -3304,11 +3304,12 @@ void NvdPtShadowVerb(const char* arg) {
     o.send();
 }
 
-template <class F> bool NvdWithRm(const char* what, F f) {
+template <class F> bool NvdWithRm(const char* what, F f, NvAuxLockSite* lockSite) {
     const ChipOps* c = ChipForBoot0(g_bus.rd32(0));
     if (!c || !g_rmRunning || g_finiDone || !g_vramLayoutReady) return false;
     NvAuxLock* lock = NvAuxSharedLock();
-    NvAuxAcquire(lock);
+    if (lockSite) NvAuxAcquireAt(lock, *lockSite);
+    else NvAuxAcquire(lock);
     g_bus.praminOperation = what;
     Pramin<Bar0Bus> pr(g_bus, *c); PraminIo vio{pr};
     RmWait wait; g_rm->wait_deadline_us = NowUs() + 5000000;
@@ -3989,6 +3990,7 @@ bool NvdVasDestroy(void*, uint32_t vas) {
     return closed && !retire_uncertain;
 }
 bool NvdVasMap(void*, uint32_t vas, uint64_t va, nvdrm::Aper aper, uint64_t backing, uint64_t off, uint64_t bytes, uint8_t kind, bool cacheSysmem = false) {
+    static NvAuxLockSite lockSite{__FILE__, __func__, __LINE__};
     if (vas >= nvd::kMaxVas || !nvd::g_vas[vas].used || !nvdrm::ClientVaRange(va, bytes)) return false;
     const bool sys = aper == nvdrm::Aper::Sys;
     const uint64_t pa = sys ? reinterpret_cast<const NvDrmSysPages*>(backing)->phys + off : backing + off;
@@ -4020,18 +4022,20 @@ bool NvdVasMap(void*, uint32_t vas, uint64_t va, nvdrm::Aper aper, uint64_t back
             }
             return true;
         });
-    });
+    }, &lockSite);
 }
 bool NvdVasUnmap(void*, uint32_t vas, uint64_t va, uint64_t bytes, bool sparse) {
+    static NvAuxLockSite lockSite{__FILE__, __func__, __LINE__};
     if (vas >= nvd::kMaxVas || !nvd::g_vas[vas].used || !nvdrm::ClientVaRange(va, bytes)) return false;
     return NvdWithRm("VM_BIND unmap", [&](auto& x, auto&, const ChipOps&) {
         nvd::Own own(1 + vas, 1 + vas);
         auto& v = nvd::g_vas[vas];
         v.needs_membar = true;
         return x.builder(v.s, [&](auto& b) { return VmPages(b).Unmap(va, bytes, sparse, v.pending); });
-    });
+    }, &lockSite);
 }
 bool NvdVasFlush(void*, uint32_t vas) {
+    static NvAuxLockSite lockSite{__FILE__, __func__, __LINE__};
     if (vas >= nvd::kMaxVas || !nvd::g_vas[vas].used) return false;
     return NvdWithRm("MMU invalidate", [&](auto& x, auto&, const ChipOps& c) {
         auto& v = nvd::g_vas[vas];
@@ -4057,7 +4061,7 @@ bool NvdVasFlush(void*, uint32_t vas) {
         v.pending = {};
         v.sys_pending = 0;
         return true;
-    });
+    }, &lockSite);
 }
 
 bool NvdChanCreate(void*, uint32_t vas, uint32_t engine, uint32_t* out) {
