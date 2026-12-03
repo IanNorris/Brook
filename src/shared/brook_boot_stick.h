@@ -8,10 +8,13 @@
  * the set the loader booted (root or PREV/) hash to what the loader verified
  * and to the kernel's own initrd digest. Mode RW also opens a USB write window
  * limited to that partition; every other device stays read-only. DISARM
- * flushes, closes the window and unmounts. */
+ * flushes, closes the window and unmounts. READBACK may only transition an
+ * active RW arm. It closes and flushes that arm, rechecks the same device
+ * and volume identity, and mounts read-only for installed-payload verification. */
 enum { BROOK_IOCTL_BOOT_STICK_ARM = 0xb2f0, BROOK_IOCTL_BOOT_STICK_DISARM = 0xb2f1,
        BROOK_IOCTL_BOOT_STICK_STATUS = 0xb2f2, BROOK_IOCTL_BOOT_STICK_CATALOG = 0xb2f8 };
-enum { BROOK_BOOT_STICK_RO = 1, BROOK_BOOT_STICK_RW = 2 };
+enum { BROOK_BOOT_STICK_RO = 1, BROOK_BOOT_STICK_RW = 2, BROOK_BOOT_STICK_READBACK = 3 };
+#define BROOK_BOOT_STICK_READBACK_VERSION 2u
 /* Live-store slot writes (network store updates). STORE_OPEN validates the
  * running set like ARM, then opens a USB write window over one extent of the
  * boot stick's disk that is exactly a GPT partition named BROOK_STORE_A or
@@ -37,7 +40,7 @@ typedef struct BrookBootStickCatalog {
     uint64_t id, trial;
 } BrookBootStickCatalog;
 typedef struct BrookBootStickStatus {
-    uint32_t version;        /* 1 */
+    uint32_t version;        /* 1 original, 2 adds the RW-to-RO readback arm */
     uint32_t armed;          /* 0, BROOK_BOOT_STICK_RO or _RW */
     uint32_t set;            /* loader: 0 legacy, 1 root, 2 PREV */
     uint32_t trial;          /* loader: BROOK_STICK_TRIAL_* */
