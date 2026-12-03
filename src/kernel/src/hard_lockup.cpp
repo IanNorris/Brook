@@ -59,7 +59,7 @@ struct alignas(64) State {
     uint64_t ticks, reload, stackBase, stackTop, savedCounter;
     uint32_t savedLvt;
     uint64_t consumed;
-    Admission admission;
+    uint8_t admission;
     bool reported;
     Heartbeat heartbeat;
     HardLockupSnapshot record;
@@ -127,7 +127,7 @@ bool Arm(State& state)
         return false;
     }
     state.heartbeat.latched = __atomic_load_n(&state.ticks, __ATOMIC_RELAXED);
-    __atomic_store_n(&state.admission, Admission::Armed, __ATOMIC_RELEASE);
+    __atomic_store_n(&state.admission, uint8_t(Admission::Armed), __ATOMIC_RELEASE);
     ApicSetWatchdogLvt(ApicNmi);
     return true;
 }
@@ -135,7 +135,7 @@ bool Arm(State& state)
 void Disarm(State& state)
 {
     // Publish non-ownership first, so a pending PMI cannot race restoration.
-    __atomic_store_n(&state.admission, Admission::Declined, __ATOMIC_RELEASE);
+    __atomic_store_n(&state.admission, uint8_t(Admission::Declined), __ATOMIC_RELEASE);
     WriteMsr(GlobalCtrlMsr, 0);
     WriteMsr(FixedCtrlMsr, 0);
     WriteMsr(FixedCounterMsr, state.savedCounter);
@@ -195,16 +195,16 @@ void HardLockupTick()
     const uint32_t cpu = SmpCurrentCpuIndex();
     if (cpu >= MAX_CPUS) return;
     auto& state = g_watchdog[cpu];
-    auto admission = __atomic_load_n(&state.admission, __ATOMIC_RELAXED);
+    auto admission = Admission(__atomic_load_n(&state.admission, __ATOMIC_RELAXED));
     if (__atomic_load_n(&g_admissionFailed, __ATOMIC_ACQUIRE)) {
         if (admission == Admission::Armed) Disarm(state);
-        else __atomic_store_n(&state.admission, Admission::Declined, __ATOMIC_RELEASE);
+        else __atomic_store_n(&state.admission, uint8_t(Admission::Declined), __ATOMIC_RELEASE);
         return;
     }
     if (admission == Admission::Pending) {
         if (!Arm(state)) {
             __atomic_store_n(&g_admissionFailed, true, __ATOMIC_RELEASE);
-            __atomic_store_n(&state.admission, Admission::Declined, __ATOMIC_RELEASE);
+            __atomic_store_n(&state.admission, uint8_t(Admission::Declined), __ATOMIC_RELEASE);
             return;
         }
         admission = Admission::Armed;
@@ -226,7 +226,7 @@ extern "C" void HardLockupNmi(uint64_t cpu, const uint64_t* frame, uint64_t rbp)
         return;
     }
 #endif
-    if (__atomic_load_n(&state.admission, __ATOMIC_ACQUIRE) != Admission::Armed ||
+    if (Admission(__atomic_load_n(&state.admission, __ATOMIC_ACQUIRE)) != Admission::Armed ||
         !(ReadMsr(GlobalStatusMsr) & FixedEnable)) return;
     if (__atomic_load_n(&g_admissionFailed, __ATOMIC_ACQUIRE)) {
         Disarm(state);
@@ -272,7 +272,7 @@ void HardLockupHarvest()
     uint32_t armed = 0;
     for (unsigned cpu = 0; cpu < expected && cpu < MAX_CPUS; ++cpu) {
         auto& state = g_watchdog[cpu];
-        const auto admission = __atomic_load_n(&state.admission, __ATOMIC_ACQUIRE);
+        const auto admission = Admission(__atomic_load_n(&state.admission, __ATOMIC_ACQUIRE));
         if (admission == Admission::Armed) ++armed;
         if (!state.reported && admission != Admission::Pending) {
             state.reported = true;
