@@ -66,6 +66,8 @@ extern unsigned g_userCopies;
 // and an interruptible block that returns with a pending signal).
 extern void (*g_wakeHook)(brook::Process*);
 extern void (*g_blockInterruptibleHook)(brook::Process*);
+extern bool g_admitPreciseTimers;
+extern uint64_t g_preciseDeadlineNs;
 // Simulate a sibling munmap between UserBuffer* validation and the access.
 extern bool g_raceUnmapAfterCheck;
 extern unsigned g_racedUnmaps;

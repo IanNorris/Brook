@@ -196,7 +196,28 @@ static void GpuFdDiagnosticNames() {
     CHECK(brook::StrEq(out, "/existing"));
 }
 
+static void PollAndSelectTimeoutUnits()
+{
+    for (unsigned precise = 0; precise < 2; ++precise) {
+        Reset(); ResetProcess();
+        g_admitPreciseTimers = precise != 0;
+        auto* timeout = reinterpret_cast<int64_t*>(UserBase());
+        const uint64_t now = brook::ClockNowNs(1);
+        timeout[1] = 100000; // ppoll: ns
+        CHECK(brook::sys_ppoll(0, 0, UserBase(), 0, 0, 0) == -brook::EINTR);
+        CHECK(g_preciseDeadlineNs == (precise ? now + 100000 : 0));
+
+        brook::g_pendingSignals = false;
+        timeout[1] = 100; // select: µs, updated with the unslept duration
+        g_preciseDeadlineNs = 0;
+        CHECK(brook::sys_select(0, 0, 0, 0, UserBase(), 0) == -brook::EINTR);
+        CHECK(g_preciseDeadlineNs == (precise ? now + 100000 : 0));
+        CHECK(timeout[0] == 0 && timeout[1] == (precise ? 100 : 1000));
+    }
+}
+
 void RunWaitTests() {
+    PollAndSelectTimeoutUnits();
     GpuFdDiagnosticNames();
     PipeAtFullTable();
     PollHoldOutlivesEndpoints();

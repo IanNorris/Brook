@@ -25,6 +25,8 @@ void (*g_wakeHook)(brook::Process*);
 bool g_raceUnmapAfterCheck;
 unsigned g_racedUnmaps;
 void (*g_blockInterruptibleHook)(brook::Process*);
+bool g_admitPreciseTimers;
+uint64_t g_preciseDeadlineNs;
 unsigned g_userCopies;
 
 void KernelCanary::Fill() { for(uint64_t i=0;i<Size;++i)bytes[i]=static_cast<uint8_t>(0xA5^i); }
@@ -45,6 +47,7 @@ void Reset() {
     g_refusedKernelCopies=0;
     g_userCopyHook=nullptr;g_userCopies=0;
     g_wakeHook=nullptr;g_blockInterruptibleHook=nullptr;
+    g_admitPreciseTimers=false;g_preciseDeadlineNs=0;
     g_raceUnmapAfterCheck=false;g_racedUnmaps=0;brook::g_pendingSignals=false;
 }
 uint64_t UserBase() { return reinterpret_cast<uint64_t>(g_arena); }
@@ -187,6 +190,12 @@ void SchedulerBlock(Process* p) { if(g_schedulerBlockHook)g_schedulerBlockHook(p
 // Killable waits are ordinary blocks to these tests (they replaced SchedulerBlock).
 void SchedulerBlockKillable(Process* p) { SchedulerBlock(p); }
 void SchedulerBlockInterruptible(Process* p) { if(harness::g_blockInterruptibleHook)harness::g_blockInterruptibleHook(p);else g_pendingSignals=true; }
+bool ApicHighresDeadlinesEnabled() { return harness::g_admitPreciseTimers; }
+void SchedulerBlockInterruptibleUntil(Process* p, uint64_t deadline, uint64_t fallbackTick) {
+    if (harness::g_admitPreciseTimers) harness::g_preciseDeadlineNs = deadline;
+    p->wakeupTick = fallbackTick;
+    SchedulerBlockInterruptible(p);
+}
 void SchedulerUnblock(Process* p) { if(harness::g_wakeHook)harness::g_wakeHook(p); }
 void KMutexInit(KMutex*) {}
 void KMutexLock(KMutex*) {}
