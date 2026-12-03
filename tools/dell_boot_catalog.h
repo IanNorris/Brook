@@ -267,14 +267,26 @@ static int catalog_serve(int client,const char* transaction) {
        !current.verifiedOrder||BrookBootStoreVerifyPair(dell_catalog_root,&current))return 45;
     uint64_t id=0;
     if(BrookBootStoreNextId(dell_catalog_root,&dell_catalog,&id))return 45;
+#ifdef BROOK_UPDATE_TEST
+    const int verify_member=0;
+#else
+    const int verify_member=1;
+#endif
+    const size_t capacity=dell_loader_kernel_16m(dell_catalog_root,verify_member) ?
+        BROOK_UPDATE_KERNEL_MAX : BROOK_UPDATE_LEGACY_KERNEL_MAX;
     char plan[160];
-    snprintf(plan,sizeof(plan),"{\"state\":\"ready\",\"generation\":%" PRIu64
-             ",\"slot\":0,\"selector\":0}\n",id);
+    if(capacity==BROOK_UPDATE_LEGACY_KERNEL_MAX)
+        snprintf(plan,sizeof(plan),"{\"state\":\"ready\",\"generation\":%" PRIu64
+                 ",\"slot\":0,\"selector\":0}\n",id);
+    else
+        snprintf(plan,sizeof(plan),"{\"state\":\"ready\",\"generation\":%" PRIu64
+                 ",\"slot\":0,\"selector\":0,\"kernel_max\":%zu}\n",id,capacity);
     if(reply(client,plan))return 15;
     uint8_t incoming[128];
     if(network_bytes(client,incoming,sizeof(incoming)) || !BrookUpdateRecordValid(incoming) ||
        BrookUpdateGet64(incoming+8)!=id || BrookUpdateGet32(incoming+16)!=0)return 16;
     const size_t kb=(size_t)BrookUpdateGet64(incoming+24),ib=(size_t)BrookUpdateGet64(incoming+32);
+    if(kb>capacity)return 16;
     uint8_t* kernel=malloc(kb);
     uint8_t* initrd=malloc(ib);
     uint8_t digest[32];

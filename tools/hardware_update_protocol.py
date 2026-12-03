@@ -3,7 +3,15 @@ import hashlib, json, socket, struct, zlib
 from pathlib import Path
 from binary_bridge import binary_stream, finish_request, require_response_end
 from hardware_bulk_protocol import apply_pacing,validate_pacing
-KERNEL_MAX=8*1024*1024
+LEGACY_KERNEL_MAX = 8 * 1024 * 1024
+KERNEL_MAX = 16 * 1024 * 1024
+KERNEL_16M_MARKER = "BROOK-UPDATE-KERNEL-16M-1".encode("utf-16-le") + b"\0\0"
+
+def kernel_capacity(mib):
+    if mib not in (8, 16):
+        raise ValueError("Kernel capacity must be 8 or 16 MiB")
+    return mib * 1024 * 1024
+
 INITRD_MAX=64*1024*1024
 
 def record(generation,slot,kernel,initrd):
@@ -48,6 +56,9 @@ def upload(host,port,key,boot_id,transaction_id,kernel,initrd,activate=False,*,p
         apply_pacing(connection,pace_bytes_per_second)
         connection.settimeout(180)
         plan,connection=_authenticate(connection,key,boot_id,transaction_id)
+        maximum = plan.get('kernel_max', LEGACY_KERNEL_MAX)
+        if maximum not in (LEGACY_KERNEL_MAX, KERNEL_MAX) or len(kernel) > maximum:
+            raise ValueError(f'Kernel payload exceeds the receiver slot capacity ({maximum} bytes)')
         connection.sendall(record(plan['generation'],plan['slot'],kernel,initrd))
         connection.sendall(kernel);connection.sendall(initrd)
         staged=line(connection)

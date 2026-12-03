@@ -25,6 +25,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from bridge_operator_policy import validate_operator_policy
+from prepare_hardware_kernel_pair import INITRD_MAX, kernel_capacity
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_SHARED = Path('/data/Programming/Brook/shared/dell')
@@ -199,6 +200,8 @@ def main():
     p.add_argument('--app-selection-config', type=Path,
                    help='host-side app selection JSON from brook_image.py')
     p.add_argument('--shared', type=Path, default=DEFAULT_SHARED, help='private Dell asset directory')
+    p.add_argument('--kernel-slot-mib', type=int, choices=(8, 16), default=8,
+                   help='16 requires a separately verified 16 MiB loader; default preserves legacy compatibility')
     p.add_argument('--kernel-build', type=Path, default=ROOT / 'build/dell/kernel')
     p.add_argument('--kernel-option', action='append', default=[], metavar='NAME=ON|OFF',
                    help='override one kernel option (repeatable)')
@@ -328,7 +331,7 @@ def main():
     abi = module_abi()
     run([sys.executable, ROOT / 'scripts/prepare_hardware_kernel_pair.py', '--source-initrd', source,
          '--build', build, '--abi', abi, '--payload-id', a.payload_id, '--output', a.output,
-         '--expected-kernel-sha256', sha(kernel), '--enable-efi-poweroff', '--enable-usb-boot-poweroff',
+         '--expected-kernel-sha256', sha(kernel), '--kernel-slot-mib', a.kernel_slot_mib, '--enable-efi-poweroff', '--enable-usb-boot-poweroff',
          '--enable-dell-acpi-monitor', '--enable-ac-loss-poweroff', '--enable-vulkan-desktop',
          '--enable-vulkan-async-partial', '--enable-dell-bcs-present', '--vulkan-supervisor', supervisor,
          '--vulkan-renderer', renderer, '--gpu-source-provider', provider]
@@ -364,6 +367,7 @@ def main():
     # 4. Independent verification
     verify = [sys.executable, ROOT / 'scripts/verify_guarded_desktop_candidate.py', '--candidate', a.output,
               '--source', source, '--reference', source, '--build', build, '--expected-kernel', sha(kernel),
+              '--kernel-slot-mib', a.kernel_slot_mib,
               '--expected-source', SOURCE_INITRD_SHA, '--expected-reference', SOURCE_INITRD_SHA, '--abi', abi,
               '--allow-vulkan-desktop', '--allow-vulkan-async-partial', '--allow-dell-bcs-present',
               '--allow-ac-loss-poweroff', '--expected-vulkan-supervisor', sha(supervisor),
@@ -384,6 +388,7 @@ def main():
     # 5. Manifest
     manifest = {
         'payload_id': a.payload_id, 'commit': commit, 'dirty': dirty, 'module_abi': abi,
+        'kernel_slot_mib': a.kernel_slot_mib,
         'tag': a.tag, 'build_time': int(datetime.fromisoformat(assembly['assembled_utc'].replace('Z', '+00:00')).timestamp()),
         'kernel_options': options, 'kernel_console_hidden': not a.show_kernel_console, 'kernel_sha256': sha(a.output / 'kernel.elf'),
         'initrd_sha256': sha(a.output / 'INITRD.IMG'), 'source_initrd_sha256': SOURCE_INITRD_SHA,
@@ -409,7 +414,7 @@ def main():
         stored = a.output / 'boot-compressed'
         stored.mkdir()
         entries = {}
-        for name, kind, maximum in (('kernel.elf', KERNEL, 8 << 20), ('INITRD.IMG', INITRD, 64 << 20)):
+        for name, kind, maximum in (('kernel.elf', KERNEL, kernel_capacity(a.kernel_slot_mib)), ('INITRD.IMG', INITRD, INITRD_MAX)):
             data = compress((a.output / name).read_bytes(), kind, signer, maximum)
             (stored / name).write_bytes(data)
             entries[name] = {'bytes': len(data), 'sha256': sha(stored / name)}

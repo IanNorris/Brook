@@ -105,6 +105,9 @@ extern "C" EFI_STATUS EFIAPI EfiMain(EFI_HANDLE imageHandle, EFI_SYSTEM_TABLE* s
     }
     splash(2);
     ConsolePrintLine(u"Brook UEFI: ACPI located; reading kernel");
+#if BROOK_UPDATE_KERNEL_MAX > BROOK_UPDATE_LEGACY_KERNEL_MAX
+    ConsolePrintLine(BROOK_UPDATE_UTF16_LITERAL(BROOK_UPDATE_KERNEL_16M_MARKER));
+#endif
 
     // --- Load kernel ---
     UINTN kernelFileSize = 0;

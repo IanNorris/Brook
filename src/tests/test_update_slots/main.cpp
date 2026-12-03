@@ -61,7 +61,7 @@ static void provision(unsigned slot,uint64_t generation,Bytes elf=kernel()) {
     files[std::u16string(directory)+u"KERNEL.ELF"]=elf;files[std::u16string(directory)+u"INITRD.IMG"]=initrd;
     files[slot==2?u"UPDATES\\SELECT2.BIN":slot?u"UPDATES\\SELECT1.BIN":u"UPDATES\\SELECT0.BIN"]=r;
 }
-static void expect(bool success,uint64_t generation=0) {
+static void expect(bool success,uint64_t generation=0,size_t kernelBytes=4096) {
     uint8_t *k=nullptr,*i=nullptr;UINTN kb=0,ib=0;
     brook::BootProtocol boot{};
     boot.version=brook::BootProtocolVersion;
@@ -82,7 +82,7 @@ static void expect(bool success,uint64_t generation=0) {
         assert(!generation || selection.generation==generation);
         assert(BrookUpdateEqual(selection.selectorDigest,expected,sizeof(expected)));
     }
-    if(success){assert(k&&i&&kb==4096&&ib==512);brook::bootloader::FreePages(nullptr,(EFI_PHYSICAL_ADDRESS)k,kb);brook::bootloader::FreePages(nullptr,(EFI_PHYSICAL_ADDRESS)i,ib);}
+    if(success){assert(k&&i&&kb==kernelBytes&&ib==512);brook::bootloader::FreePages(nullptr,(EFI_PHYSICAL_ADDRESS)k,kb);brook::bootloader::FreePages(nullptr,(EFI_PHYSICAL_ADDRESS)i,ib);}
     else assert(!k&&!i);
     assert(allocations.empty());
 }
@@ -550,6 +550,16 @@ int main() {
     }
     provision(0,2);provision(1,2);expect(false); // ambiguous selection fails closed
     provision(1,3);expect(true);
+    constexpr size_t legacy=8u*1024u*1024u, enlarged=16u*1024u*1024u;
+    auto boundary=kernel();
+    boundary.resize(legacy);
+    provision(1,3,boundary);expect(true,3,legacy);
+    for(const size_t size : {legacy+1,enlarged,enlarged+1}) {
+        boundary.resize(size);
+        provision(1,3,boundary);
+        if(size<=BROOK_UPDATE_KERNEL_MAX) expect(true,3,size);
+        else expect(true,2); // The old loader falls back to the untouched A pair.
+    }
     files[u"UPDATES\\B\\KERNEL.ELF"].resize(BROOK_UPDATE_KERNEL_MAX+1);expect(true); // older A only
     files.erase(u"UPDATES\\A\\KERNEL.ELF");expect(false);
     puts("UPDATE_SLOTS_PASS");

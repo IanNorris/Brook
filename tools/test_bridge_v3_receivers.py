@@ -17,7 +17,7 @@ from binary_bridge import binary_stream
 from bridge_v3 import BULK, STORE, UPDATE, BridgeV3Error, open_bridge_v3
 from hardware_bulk_protocol import download, upload as bulk_upload
 from hardware_store_protocol import provision
-from hardware_update_protocol import INITRD_MAX, KERNEL_MAX, line, promote, record, upload as update_upload
+from hardware_update_protocol import INITRD_MAX, LEGACY_KERNEL_MAX, line, promote, record, upload as update_upload
 
 ROOT = Path(__file__).resolve().parents[1]
 BOOT = uuid.uuid4().hex
@@ -105,7 +105,7 @@ class Receivers(unittest.TestCase):
         initrd = bytes(510) + b"\x55\xaa"
         for slot in "AB":
             (self.directory / slot).mkdir()
-            for name, maximum, data in (("KERNEL.ELF", KERNEL_MAX, kernel),
+            for name, maximum, data in (("KERNEL.ELF", LEGACY_KERNEL_MAX, kernel),
                                         ("INITRD.IMG", INITRD_MAX, initrd)):
                 with (self.directory / slot / name).open("wb") as stream:
                     stream.write(data)

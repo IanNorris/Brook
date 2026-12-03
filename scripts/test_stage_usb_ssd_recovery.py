@@ -7,7 +7,7 @@ import os
 from pathlib import Path
 import tempfile
 from stage_usb_ssd_recovery import stage, verify_pair
-from hardware_update_protocol import record, KERNEL_MAX, INITRD_MAX
+from hardware_update_protocol import record, LEGACY_KERNEL_MAX, INITRD_MAX
 
 
 def digest(path):
@@ -20,7 +20,7 @@ def fixture(root, kernel, initrd, malformed=False):
     for slot in ('A', 'B'):
         d = updates / slot; d.mkdir()
         k = (bytes([0]) + kernel[1:]) if malformed and slot == 'A' else kernel
-        for name, data, capacity in (('KERNEL.ELF', k, KERNEL_MAX), ('INITRD.IMG', initrd, INITRD_MAX)):
+        for name, data, capacity in (('KERNEL.ELF', k, LEGACY_KERNEL_MAX), ('INITRD.IMG', initrd, INITRD_MAX)):
             with (d / name).open('xb') as f:
                 f.write(data); f.truncate(capacity)
         (updates / ('SELECT0.BIN' if slot == 'A' else 'SELECT1.BIN')).write_bytes(

@@ -17,7 +17,7 @@ from bridge_keyless_image import require_keyless_image
 from bridge_operator_policy import validate_operator_policy
 from stage_clearwater_shell import CLEARWATER_EXECUTABLES, TERMINAL_SHORTCUT, TERMINAL_SHORTCUT_PATH
 from prepare_guard_check_pair import CHECKER_SHA, E2FSCK_SHA, REQUIRED, selector
-from prepare_hardware_kernel_pair import (INITRD_MAX, KERNEL_MAX, module_version, regular, desktop_startup, add_vulkan_desktop_start,
+from prepare_hardware_kernel_pair import (INITRD_MAX, kernel_capacity, module_version, regular, desktop_startup, add_vulkan_desktop_start,
                                           KERNEL_CONSOLE_SHORTCUT, KERNEL_CONSOLE_SHORTCUT_PATH)
 
 FILES=('ETC/ahci-write-target','ETC/ahci-boot-volume','ETC/ahci-data-volume',
@@ -30,7 +30,7 @@ DERIVED={'BROOK_SSD_GUARD_TRANSACTION','BROOK_SSD_GUARD_REPAIR','BROOK_SSD_GUARD
 
 def sha(data):return hashlib.sha256(data).hexdigest()
 
-def verify(candidate, source, reference, build, expected_kernel, expected_source, expected_reference, abi, allow_gpu_capture_test=False, allow_gpu_submission_timing=False, allow_vulkan_desktop=False, expected_vulkan_supervisor=None, expected_vulkan_renderer=None, allow_vulkan_partial=False, allow_gpu_blocked_recovery_test=False, expected_gpu_provider=None, allow_gpu_source_trace=False, allow_dell_acpi_monitor=False, allow_ac_loss_poweroff=False, allow_dell_bcs_present=False, allow_vulkan_async_partial=False, allow_bdw_cache_probe=False, allow_bdw_rps_trial=False, allow_bdw_coherent_render=False, allow_irq_signal_probe=False, allow_hidden_kernel_console=False, allow_bdw_persistent_scanout_map=False, allow_bdw_scanout_flip=False, allow_bdw_zero_copy_scanout=False, allow_bdw_video_engine=False, expected_clearwater_supervisor=None, expected_clearwater_shell=None, expected_update_helpers=(), expected_bridge_policy=None):
+def verify(candidate, source, reference, build, expected_kernel, expected_source, expected_reference, abi, allow_gpu_capture_test=False, allow_gpu_submission_timing=False, allow_vulkan_desktop=False, expected_vulkan_supervisor=None, expected_vulkan_renderer=None, allow_vulkan_partial=False, allow_gpu_blocked_recovery_test=False, expected_gpu_provider=None, allow_gpu_source_trace=False, allow_dell_acpi_monitor=False, allow_ac_loss_poweroff=False, allow_dell_bcs_present=False, allow_vulkan_async_partial=False, allow_bdw_cache_probe=False, allow_bdw_rps_trial=False, allow_bdw_coherent_render=False, allow_irq_signal_probe=False, allow_hidden_kernel_console=False, allow_bdw_persistent_scanout_map=False, allow_bdw_scanout_flip=False, allow_bdw_zero_copy_scanout=False, allow_bdw_video_engine=False, expected_clearwater_supervisor=None, expected_clearwater_shell=None, expected_update_helpers=(), expected_bridge_policy=None, kernel_slot_mib=8):
     if bool(expected_clearwater_supervisor) != bool(expected_clearwater_shell):
         raise ValueError('Clearwater requires both executable hashes')
     if (allow_vulkan_partial or allow_vulkan_async_partial) and not allow_vulkan_desktop:
@@ -41,11 +41,12 @@ def verify(candidate, source, reference, build, expected_kernel, expected_source
     if allow_ac_loss_poweroff and not allow_dell_acpi_monitor:
         raise ValueError('AC loss power-off requires the Dell monitor opt-in')
     if type(abi) is not int or abi<1:raise ValueError('invalid module ABI')
-    image=regular(candidate/'INITRD.IMG',INITRD_MAX);kernel=regular(candidate/'kernel.elf',KERNEL_MAX)
+    kernel_max=kernel_capacity(kernel_slot_mib)
+    image=regular(candidate/'INITRD.IMG',INITRD_MAX);kernel=regular(candidate/'kernel.elf',kernel_max)
     original=regular(source,INITRD_MAX);guard=regular(reference,INITRD_MAX)
     for label,actual,expected in (('kernel',sha(kernel),expected_kernel),('source',sha(original),expected_source),('reference',sha(guard),expected_reference)):
         if not re.fullmatch('[0-9a-f]{64}',expected) or actual!=expected:raise ValueError(label+' hash mismatch')
-    if kernel!=regular(build/'BROOK.elf',KERNEL_MAX):raise ValueError('candidate kernel differs from build')
+    if kernel!=regular(build/'BROOK.elf',kernel_max):raise ValueError('candidate kernel differs from build')
     cache=regular(build/'CMakeCache.txt',1024*1024).decode()
     expected_options=dict(EXPECTED)
     if expected_bridge_policy or 'BROOK_BRIDGE_V3:BOOL=' in cache:
@@ -231,8 +232,10 @@ def main():
     p.add_argument('--expected-clearwater-shell', help='SHA-256 of the embedded Clearwater shell')
     p.add_argument('--expected-update-helper', nargs=2, action='append', default=[], metavar=('NAME', 'SHA256'))
     p.add_argument('--expected-bridge-policy', help='SHA-256 of canonical operator public key allowlist')
+    p.add_argument('--kernel-slot-mib', type=int, choices=(8, 16), default=8)
     a=p.parse_args();print(json.dumps(verify(a.candidate,a.source,a.reference,a.build,a.expected_kernel,a.expected_source,a.expected_reference,a.abi,a.allow_gpu_capture_test,a.allow_gpu_submission_timing,a.allow_vulkan_desktop,a.expected_vulkan_supervisor,a.expected_vulkan_renderer,a.allow_vulkan_partial,a.allow_gpu_blocked_recovery_test,a.expected_gpu_provider,a.allow_gpu_source_trace,a.allow_dell_acpi_monitor,a.allow_ac_loss_poweroff,a.allow_dell_bcs_present,a.allow_vulkan_async_partial,a.allow_bdw_cache_probe,a.allow_bdw_rps_trial,a.allow_bdw_coherent_render,a.allow_irq_signal_probe,a.allow_hidden_kernel_console,a.allow_bdw_persistent_scanout_map,a.allow_bdw_scanout_flip,a.allow_bdw_zero_copy_scanout,a.allow_bdw_video_engine,
                                         a.expected_clearwater_supervisor, a.expected_clearwater_shell,
-                                        a.expected_update_helper, a.expected_bridge_policy),indent=2))
+                                        a.expected_update_helper, a.expected_bridge_policy,
+                                        kernel_slot_mib=a.kernel_slot_mib),indent=2))
 
 if __name__=='__main__':main()

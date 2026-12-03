@@ -60,6 +60,8 @@ def main():
     p.add_argument('--shared', type=Path, default=DEFAULT_SHARED)
     p.add_argument('--boot-compression-public-key',
                    help='enable signed compressed boot with this Ed25519 public key in lowercase hex')
+    p.add_argument('--legacy-kernel-capacity', action='store_true',
+                   help='build an 8 MiB compatibility loader for comparative fixtures')
     p.add_argument('--allow-dirty', action='store_true', help='permit uncommitted changes (recorded)')
     a = p.parse_args()
     out = a.output.resolve()
@@ -86,6 +88,8 @@ def main():
     configure = ['cmake', '-S', ROOT / 'src/bootloader', '-B', build, '-G', 'Ninja', '-C', cache,
                  f'-DCMAKE_TOOLCHAIN_FILE={ROOT}/cmake/toolchains/uefi-x86_64-clang.cmake']
     configure += [f'-D{k}:BOOL={v}' for k, v in sorted(PUBLIC_OPTIONS.items())]
+    if a.legacy_kernel_capacity:
+        configure += ['-DBROOK_GUARD_LEGACY_KERNEL_CAPACITY=ON']
     if a.boot_compression_public_key:
         configure += [f'-DBROOK_BOOT_COMPRESSION_KEY={a.boot_compression_public_key}']
     print('+ cmake configure (private guard values from initial cache)', flush=True)
@@ -101,6 +105,7 @@ def main():
     manifest = {
         'commit': commit, 'dirty': dirty, 'sha256': sha(image), 'bytes': len(image),
         'options': PUBLIC_OPTIONS,
+        'kernel_slot_mib': 8 if a.legacy_kernel_capacity else 16,
         'guard_identity_sha256': sha(private['BROOK_GUARD_IDENTITY'].encode()),
         'guard_data_bounds_sha256': sha(f"{private['BROOK_GUARD_DATA_FIRST']}:{private['BROOK_GUARD_DATA_SECTORS']}".encode()),
         'boot_protocol': next((line.split('=')[1].strip().rstrip(';') for line in

@@ -98,3 +98,40 @@ Run every command from the repo root with `BROOK_ROOT` set to the checkout whose
 - **The physical Dell loader has never booted.** Only the QEMU-identity build with identical options passed the guard repair-to-desktop fixture, with the gen 369 kernel.
 - **The two new helpers are not yet proven on the maintenance kernel itself.** The transaction tool and the T6 stage were tested on the host and on cloned SATA in QEMU using that kernel (`dell-usb-ssd-maintenance-candidate-20261106`). The updated inventory tool (optional entries) was compiled but not run in QEMU, because the fixture's guards don't match its identity.
 - **Ownership of `/data/.brook-transfer` uploads is assumed.** BRKMODE requires the upload to be root-owned. It was in the 7 Nov run.
+
+## Guarded 16 MiB kernel capacity
+
+The 16 MiB guarded loader advertises `BROOK-UPDATE-KERNEL-16M-1`. It
+continues to load existing 8 MiB A/B files and old-format selector records.
+The initrd ceiling stays at 64 MiB. RTX stick sets have their own 32 MiB
+kernel ceiling.
+
+1. Keep preparing Dell pairs at the default `--kernel-slot-mib 8`. Verify
+   the installed loader, slot file capacities, and a bootable 8 MiB rollback
+   pair. Preserve the original loader, selectors, and recovery files off-device.
+   For catalog installs, retain both pre-change index banks and the referenced
+   payloads in the backup. Check the independent USB rescue before proceeding.
+2. Stage and promote the 16 MiB loader using the attended procedure above.
+   Boot the same 8 MiB pair first and read back the promoted EFI against its
+   manifest. The loader build and sound 8 MiB rollback must be reviewed before
+   allocating larger files or publishing a larger payload.
+3. For fresh legacy provisioning, `SSDSLOT.ELF --kernel-16m <EFI SHA-256>`
+   requests two 16 MiB slots. An A/B installation can retain both original
+   8 MiB slots and add an enlarged third slot with
+   `SSDSLOT.ELF --extend-third --kernel-16m <EFI SHA-256>`, subject to the
+   existing healthy-slot and free-space checks. These commands require the
+   new published EFI. They do not enlarge any existing slot. Where the
+   verified boot catalog is already active, the new receiver uses variable-size
+   files and negotiates the published EFI capacity.
+4. Build larger guarded pairs with `build_dell_image.py --kernel-slot-mib 16`.
+   The receiver announces the actual inactive slot limit before transfer and
+   refuses an oversized request before any storage mutation. Transfer refusal
+   on an 8 MiB destination leaves the old files and selector intact.
+
+The old loader checks the *padded file size* of a legacy slot, so putting a
+small payload in a 16 MiB file will still make that slot unreadable to it.
+Keep an original 8 MiB slot and recovery pair if rolling back the EFI. When
+using a catalog, an old loader may reject an index bank containing any 16 MiB
+entry. Restore the backed-up old-cap catalog and its payloads before booting
+that loader, or use the independent rescue. Keep the rollback pair available
+through the first larger boot and confirmation.

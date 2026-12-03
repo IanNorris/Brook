@@ -18,6 +18,7 @@ import re
 import shutil
 import stat
 import struct
+import sys
 import subprocess
 import tempfile
 
@@ -27,8 +28,8 @@ from hardware_recovery_fsck import validate_checker
 from stage_clearwater_shell import add_clearwater_start, embed_clearwater_executables, embed_terminal_shortcut
 
 MAGIC = 0x4B524F42
-KERNEL_MAX = 8 * 1024 * 1024
-INITRD_MAX = 64 * 1024 * 1024
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
+from hardware_update_protocol import INITRD_MAX, kernel_capacity
 FAT_CHECKER_SHA256 = '99cc8160e7a076ecd9cb04e13bdbe71c4aad4c64bfdc43ea83a016c8fee9d5e3'
 VULKAN_DESKTOP_START = (b'run --service --once --console --uid 1000 '
                         b'/boot/VKSUP.ELF /boot/VKRENDER.ELF')
@@ -116,7 +117,8 @@ def prepare(source, build, abi, payload_id, output, expected_kernel_sha256, pani
             vulkan_supervisor=None,vulkan_renderer=None,enable_vulkan_partial=False,
             gpu_source_provider=None,enable_gpu_source_trace=False,enable_ac_loss_poweroff=False,
             enable_dell_acpi_monitor=False,enable_dell_bcs_present=False,enable_vulkan_async_partial=False, enable_irq_signal_probe=False,
-            hide_kernel_console_window=False, clearwater_supervisor=None, clearwater_shell=None):
+            hide_kernel_console_window=False, clearwater_supervisor=None, clearwater_shell=None,
+            kernel_slot_mib=8):
     if bool(clearwater_supervisor) != bool(clearwater_shell):
         raise ValueError('Clearwater requires both the supervisor and shell executables')
     if enable_gpu_source_trace and not gpu_source_provider:
@@ -139,7 +141,7 @@ def prepare(source, build, abi, payload_id, output, expected_kernel_sha256, pani
             raise ValueError('The selected kernel does not include the Dell AC monitor')
     if not re.fullmatch(r'[A-Za-z0-9_.-]{1,95}', payload_id):
         raise ValueError('invalid payload ID')
-    kernel = regular(build / 'BROOK.elf', KERNEL_MAX)
+    kernel = regular(build / 'BROOK.elf', kernel_capacity(kernel_slot_mib))
     if not re.fullmatch(r'[0-9a-f]{64}', expected_kernel_sha256) or digest(kernel) != expected_kernel_sha256:
         raise ValueError('kernel hash does not match the explicitly selected build')
     source_data = regular(source, INITRD_MAX)
@@ -300,6 +302,7 @@ def main():
                    help='Do not open the Kernel Console window at boot; add an Apps menu entry that opens it')
     p.add_argument('--clearwater-supervisor', type=Path, help='Embed the Clearwater restart supervisor')
     p.add_argument('--clearwater-shell', type=Path, help='Embed and start the supervised Clearwater shell')
+    p.add_argument('--kernel-slot-mib', type=int, choices=(8, 16), default=8)
     a = p.parse_args()
     print(json.dumps(prepare(a.source_initrd, a.build, a.abi, a.payload_id, a.output,
                              a.expected_kernel_sha256, a.panic_exporter, a.fat_checker,
@@ -307,7 +310,8 @@ def main():
                              a.vulkan_supervisor,a.vulkan_renderer,a.enable_vulkan_partial,a.gpu_source_provider,
                              a.enable_gpu_source_trace,a.enable_ac_loss_poweroff,a.enable_dell_acpi_monitor,
                              a.enable_dell_bcs_present,a.enable_vulkan_async_partial,a.enable_irq_signal_probe,
-                             a.hide_kernel_console, a.clearwater_supervisor, a.clearwater_shell), indent=2))
+                             a.hide_kernel_console, a.clearwater_supervisor, a.clearwater_shell,
+                             kernel_slot_mib=a.kernel_slot_mib), indent=2))
 
 
 if __name__ == '__main__':

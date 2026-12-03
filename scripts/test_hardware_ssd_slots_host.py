@@ -9,7 +9,7 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'tools'))
-from hardware_update_protocol import record, KERNEL_MAX, INITRD_MAX
+from hardware_update_protocol import record, LEGACY_KERNEL_MAX, KERNEL_MAX, KERNEL_16M_MARKER, INITRD_MAX
 
 
 def main():
@@ -65,10 +65,19 @@ def main():
         assert (root / 'INITRD.IMG').read_bytes() == initrd
         for index, slot in enumerate(('A', 'B')):
             base = root / 'UPDATES' / slot
-            for name, data, capacity in (('KERNEL.ELF', kernel, KERNEL_MAX), ('INITRD.IMG', initrd, INITRD_MAX)):
+            for name, data, capacity in (('KERNEL.ELF', kernel, LEGACY_KERNEL_MAX), ('INITRD.IMG', initrd, INITRD_MAX)):
                 path = base / name; assert path.stat().st_size == capacity
                 with path.open('rb') as f: assert f.read(len(data)) == data
             assert (root / 'UPDATES' / f'SELECT{index}.BIN').read_bytes() == record(index + 1, index, kernel, initrd)
+        expanded = fixture('expanded')
+        assert subprocess.run([executable, expanded, expected, '--kernel-16m']).returncode != 0
+        assert not (expanded / 'UPDATES').exists()
+        expanded_efi = b'MZ' + bytes(62) + KERNEL_16M_MARKER
+        (expanded / 'EFI/BOOT/BOOTX64.EFI').write_bytes(expanded_efi)
+        expected_expanded = hashlib.sha256(expanded_efi).hexdigest()
+        subprocess.run([executable, expanded, expected_expanded, '--kernel-16m'], check=True)
+        for slot in ('A', 'B'):
+            assert (expanded / 'UPDATES' / slot / 'KERNEL.ELF').stat().st_size == KERNEL_MAX
         disabled = fixture('disabled')
         before = b'TARGET=KERNEL\\BROOK.ELF\nUPDATE_SLOTS=0\n'
         (disabled / 'BROOK.CFG').write_bytes(before)

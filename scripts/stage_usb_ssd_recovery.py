@@ -18,14 +18,15 @@ import zlib
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'tools'))
-from hardware_update_protocol import record, KERNEL_MAX, INITRD_MAX
+from hardware_update_protocol import record, KERNEL_MAX, LEGACY_KERNEL_MAX, INITRD_MAX, KERNEL_16M_MARKER
 
 
-def readfile(path, size=None):
+def readfile(path, size=None, maximum=None):
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
     try:
         info = os.fstat(fd)
-        if not stat.S_ISREG(info.st_mode) or (size is not None and info.st_size != size):
+        if (not stat.S_ISREG(info.st_mode) or (size is not None and info.st_size != size) or
+                (maximum is not None and info.st_size > maximum)):
             raise ValueError('unexpected file type or size: ' + str(path))
         with os.fdopen(fd, 'rb', closefd=False) as stream:
             return stream.read()
@@ -52,7 +53,9 @@ def executable(validator, data):
 def verify_pair(updates, raw, validator):
     generation, slot, ks, rs = parse(raw)
     directory = updates / ('A' if slot == 0 else 'B')
-    kernel = readfile(directory / 'KERNEL.ELF', KERNEL_MAX)
+    kernel = readfile(directory / 'KERNEL.ELF', maximum=KERNEL_MAX)
+    if len(kernel) not in (LEGACY_KERNEL_MAX, KERNEL_MAX) or ks > len(kernel):
+        raise ValueError('selection record exceeds its physical kernel slot')
     initrd = readfile(directory / 'INITRD.IMG', INITRD_MAX)
     if hashlib.sha256(kernel[:ks]).digest() != raw[40:72] or hashlib.sha256(initrd[:rs]).digest() != raw[72:104]:
         raise ValueError('selection record does not match its slot')
@@ -100,7 +103,15 @@ def stage(mount, payload, backup, expected_generation, validator):
     if (pairs[active][:2] != (expected_generation, active) or
             pairs[inactive][:2] != (expected_generation - 1, inactive)):
         raise ValueError('unexpected USB slot generations; inspect before staging')
-    kernel = readfile(payload / 'kernel.elf'); initrd = readfile(payload / 'INITRD.IMG')
+    kernel = readfile(payload / 'kernel.elf', maximum=KERNEL_MAX)
+    initrd = readfile(payload / 'INITRD.IMG', maximum=INITRD_MAX)
+    kernel_capacity = len(pairs[inactive][2])
+    if len(kernel) > kernel_capacity:
+        raise ValueError('recovery kernel exceeds the inactive physical slot capacity')
+    if kernel_capacity == KERNEL_MAX:
+        loader = readfile(mount / 'EFI/BOOT/BOOTX64.EFI', maximum=4 << 20)
+        if KERNEL_16M_MARKER not in loader:
+            raise ValueError('the published loader cannot read a 16 MiB slot')
     manifest = json.loads(readfile(payload / 'manifest.json'))
     for name, data in (('kernel.elf', kernel), ('INITRD.IMG', initrd)):
         expected = manifest['files'][name]
@@ -133,7 +144,7 @@ def stage(mount, payload, backup, expected_generation, validator):
     try:
         receipt['state'] = 'slot_write_started'; save()
         inactive_dir = updates / ('A' if inactive == 0 else 'B')
-        overwrite(inactive_dir / 'KERNEL.ELF', kernel, KERNEL_MAX)
+        overwrite(inactive_dir / 'KERNEL.ELF', kernel, kernel_capacity)
         overwrite(inactive_dir / 'INITRD.IMG', initrd, INITRD_MAX)
         receipt['state'] = 'slot_verified'; save()
         overwrite(updates / f'SELECT{inactive}.BIN', new_record, 128)

@@ -23,6 +23,7 @@
 #include "../src/shared/update/executable.h"
 #include "../src/shared/update/boot_compression_magic.h"
 #include "../src/shared/update/dell_slot_route.h"
+#include "dell_loader_capacity.h"
 #ifdef BROOK_BRIDGE_V3
 #include "bridge_v3_posix.h"
 static BridgeV3Posix transport;
@@ -37,12 +38,38 @@ static int directory=-1;
 static int system_esp=-1;
 #endif
 static unsigned mutated;
-static int open_existing(unsigned index) {
+static int open_existing_capacity(unsigned index, size_t* capacity) {
     int fd=openat(directory,names[index],O_RDWR|O_CLOEXEC|O_NOFOLLOW);
     if(fd<0)return -1;
-    struct stat st;uint64_t want=index>=SelectFile?128:(index%2?BROOK_UPDATE_INITRD_MAX:BROOK_UPDATE_KERNEL_MAX);
-    if(fstat(fd,&st)||!S_ISREG(st.st_mode)||st.st_nlink!=1||(uint64_t)st.st_size!=want){close(fd);errno=EINVAL;return -1;}
+    struct stat st;
+    const int kernel=index<SelectFile && !(index%2);
+    const size_t want=kernel ? BROOK_UPDATE_KERNEL_MAX : index<SelectFile ? BROOK_UPDATE_INITRD_MAX : 128;
+    if(fstat(fd,&st)||!S_ISREG(st.st_mode)||st.st_nlink!=1||
+       ((uint64_t)st.st_size!=want && !(kernel && st.st_size==BROOK_UPDATE_LEGACY_KERNEL_MAX))) {
+        close(fd);errno=EINVAL;return -1;
+    }
+    if(capacity)*capacity=(size_t)st.st_size;
     return fd;
+}
+static int open_existing(unsigned index) {
+    return open_existing_capacity(index,NULL);
+}
+static size_t slot_kernel_capacity(unsigned slot) {
+    size_t capacity=0;
+    int fd=open_existing_capacity(slot*2,&capacity);
+    if(fd<0||close(fd))return 0;
+    if(capacity==BROOK_UPDATE_LEGACY_KERNEL_MAX)return capacity;
+#if defined(BROOK_UPDATE_SYSTEM) && !defined(BROOK_UPDATE_TEST)
+    return dell_loader_kernel_16m(system_esp,1) ? capacity : 0;
+#elif defined(BROOK_UPDATE_TEST)
+    return dell_loader_kernel_16m(directory,0) ? capacity : 0;
+#else
+    int root=openat(directory,"..",O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);
+    if(root<0)return 0;
+    const int supported=dell_loader_kernel_16m(root,0);
+    if(close(root))return 0;
+    return supported ? capacity : 0;
+#endif
 }
 static int file_read(int fd,uint8_t* p,size_t n) {
     while(n){ssize_t got=read(fd,p,n);if(got<0&&errno==EINTR)continue;if(got<=0)return -1;p+=got;n-=(size_t)got;}return 0;
@@ -163,7 +190,9 @@ static int running_selector(const uint8_t records[3][128],int* active) {
 #endif
 }
 static int write_file(unsigned index,const uint8_t* bytes,size_t length) {
-    int fd=open_existing(index);if(fd<0)return -1;
+    size_t capacity=0;
+    int fd=open_existing_capacity(index,&capacity);if(fd<0)return -1;
+    if(length>capacity){close(fd);return -1;}
     int result=0;mutated=1;
 #ifdef BROOK_UPDATE_TEST
     const char* failure=getenv("BROOK_UPDATE_TEST_FAILURE");
@@ -483,12 +512,21 @@ static int serve(int client,const char* key,const char* boot,const char* transac
         slot=1-BrookUpdateGet32(records[active]+16);
         selector=1-(unsigned)active;
     }
-    char plan[160];snprintf(plan,sizeof(plan),"{\"state\":\"ready\",\"generation\":%" PRIu64 ",\"slot\":%u,\"selector\":%u}\n",generation,slot,selector);
+    const size_t capacity=slot_kernel_capacity(slot);
+    if(!capacity)return 32;
+    char plan[160];
+    if(capacity==BROOK_UPDATE_LEGACY_KERNEL_MAX)
+        snprintf(plan,sizeof(plan),"{\"state\":\"ready\",\"generation\":%" PRIu64
+                 ",\"slot\":%u,\"selector\":%u}\n",generation,slot,selector);
+    else
+        snprintf(plan,sizeof(plan),"{\"state\":\"ready\",\"generation\":%" PRIu64
+                 ",\"slot\":%u,\"selector\":%u,\"kernel_max\":%zu}\n",generation,slot,selector,capacity);
     if(reply(client,plan))return 15;
     uint8_t incoming[128];
     if(network_bytes(client,incoming,128)||!BrookUpdateRecordValid(incoming)||
        BrookUpdateGet64(incoming+8)!=generation||BrookUpdateGet32(incoming+16)!=slot)return 16;
     size_t kb=(size_t)BrookUpdateGet64(incoming+24),ib=(size_t)BrookUpdateGet64(incoming+32);
+    if(kb>capacity)return 16;
     uint8_t* kernel=malloc(kb);uint8_t* initrd=malloc(ib);
     if(!kernel||!initrd){free(kernel);free(initrd);return 17;}
     int result=0;uint8_t h[32];
@@ -681,6 +719,7 @@ done:
     // A failed write locks out further updates until a fresh maintenance boot.
     if(!result||!mutated)unlink(lock);
     if(result==29)fputs("HWUPDATE: Cannot verify the current system slot; use checked maintenance.\n",stderr);
+    if(result==32)fputs("HWUPDATE: Inactive kernel slot does not match the installed loader.\n",stderr);
     if(result==30)fputs("HWUPDATE: Selectors changed before activation; inspect the current selection.\n",stderr);
     if(result)fprintf(stderr,"HWUPDATE_FAILED code=%d storage_modified=%u\n",result,mutated);
     return result;

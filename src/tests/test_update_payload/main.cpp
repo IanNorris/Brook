@@ -3,6 +3,9 @@
 #include <cstring>
 #include <string>
 #include "../../shared/update/payload.h"
+#include "../../shared/update/stick_set.h"
+
+static_assert(BROOK_STICK_SET_KERNEL_MAX == 32u * 1024u * 1024u);
 static std::string hash(const std::string& text) {
     uint8_t result[32];BrookSha256 s;BrookShaInit(&s);
     // Deliberately exercise incremental boundaries, not only the one-shot helper.

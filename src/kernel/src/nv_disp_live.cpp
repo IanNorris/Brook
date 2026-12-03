@@ -153,7 +153,7 @@ struct LiveBackend{
 [[clang::require_constant_initialization]] LiveBackend g_backend{};
 // The runners are ~160 KiB each with non-zero member defaults; as constant-
 // initialised globals they sat in .data and pushed the Dell kernel ELF past
-// the installed loader's 8 MiB BROOK_UPDATE_KERNEL_MAX. Keep their storage in
+// the installed legacy loader's 8 MiB kernel limit. Keep their storage in
 // .bss and construct them on first use (an nv-disp command, under the AUX lock).
 using RunnerT=nvdisp::Runner<LiveBackend>;
 using HeadT=nvdisp::HeadRunner<LiveBackend>;

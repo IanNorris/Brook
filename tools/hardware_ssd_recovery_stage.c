@@ -13,6 +13,7 @@
 #include "../src/shared/brook_system_esp.h"
 #include "../src/shared/update/payload.h"
 #include "../src/shared/update/executable.h"
+#include "dell_loader_capacity.h"
 
 #if defined(BROOK_RECOVERY_STAGE_REPLACEMENT)
 #define STAGE_DIRECTORY "RECOVNEW"
@@ -97,6 +98,7 @@ int main(int argc,char **argv) {
        fstatvfs(root,&space)||!space.f_frsize||space.f_bavail>UINT64_MAX/space.f_frsize||
        (uint64_t)space.f_bavail*space.f_frsize<(uint64_t)kb+ib+1048576)goto done;
     lock=open("/tmp/hardware-update.lock",O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW|O_CLOEXEC,0600);if(lock<0)goto done;
+    if(kb>BROOK_UPDATE_LEGACY_KERNEL_MAX && !dell_loader_kernel_16m(root,1))goto done;
     /* An existing directory is never modified: inspect interrupted attempts. */
     if(fstatat(root,STAGE_DIRECTORY,&child,AT_SYMLINK_NOFOLLOW)==0 || errno!=ENOENT)goto done;
     /* FAT mkdir can change disk state even when its final sync fails. */

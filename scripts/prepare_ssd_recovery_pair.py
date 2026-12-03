@@ -19,7 +19,7 @@ import sys
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'tools'))
-from hardware_update_protocol import INITRD_MAX, KERNEL_MAX, record
+from hardware_update_protocol import INITRD_MAX, kernel_capacity, record
 from hardware_recovery_fsck import embed_checker, validate_checker
 
 INIT = (b'set wm\nset vfb none\nsched eevdf\nkconsole\n'
@@ -51,11 +51,11 @@ def read_regular(path, maximum):
         os.close(fd)
 
 
-def prepare(source, checker, validator, out, check_program=None, network_program=None):
+def prepare(source, checker, validator, out, check_program=None, network_program=None, kernel_slot_mib=8):
     manifest_data = read_regular(source / 'manifest.json', 1024 * 1024)
     manifest = json.loads(manifest_data)
     inputs = {}
-    for name, maximum in (('kernel.elf', KERNEL_MAX), ('INITRD.IMG', INITRD_MAX)):
+    for name, maximum in (('kernel.elf', kernel_capacity(kernel_slot_mib)), ('INITRD.IMG', INITRD_MAX)):
         data = read_regular(source / name, maximum)
         if 'files' in manifest:
             expected = manifest['files'][name]
@@ -168,10 +168,11 @@ def main():
                    help='Optional trusted static supervisor to start as root for the local read-only check')
     p.add_argument('--network-program', type=Path,
                    help='Optional static local network diagnostic and recovery launcher shortcuts')
+    p.add_argument('--kernel-slot-mib', type=int, choices=(8, 16), default=8)
     a = p.parse_args()
     print(json.dumps(prepare(a.source.resolve(strict=True), a.checker,
                              a.elf_validator.resolve(strict=True), a.output.absolute(),
-                             a.check_program, a.network_program), indent=2))
+                             a.check_program, a.network_program, kernel_slot_mib=a.kernel_slot_mib), indent=2))
 
 
 if __name__ == '__main__':
