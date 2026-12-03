@@ -945,6 +945,38 @@ def load_import(src: Path):
     return {c: data[c] for c in COLLECTIONS if c in data}
 
 
+
+def relay_command(args):
+    tools_path = str(Path(__file__).resolve().parents[1])
+    if tools_path not in sys.path:
+        sys.path.insert(0, tools_path)
+    from relay_client import RelayClient
+
+    try:
+        relay = RelayClient(args.machine, args.name, args.role)
+        action = args.action
+        fields = {}
+        if action in ("renew", "release"):
+            if not args.lease_id:
+                raise ValueError(f"{action} requires --lease-id")
+            fields["lease_id"] = args.lease_id
+        else:
+            fields["estimate_seconds"] = args.estimate_seconds
+        if action == "takeover":
+            if not args.reason:
+                raise ValueError("takeover requires --reason")
+            fields["reason"] = args.reason
+        reply = relay.lease(action, **fields)
+        deadline = time.monotonic() + args.wait
+        while reply.get("active") is False and time.monotonic() < deadline:
+            time.sleep(min(1, max(0, deadline - time.monotonic())))
+            reply = relay.lease("request", estimate_seconds=args.estimate_seconds)
+        print(json.dumps(reply))
+        if reply.get("active") is False:
+            sys.exit(2)
+    except (KeyError, OSError, ValueError) as error:
+        sys.exit(f"mc: {error}")
+
 def main():
     p = argparse.ArgumentParser(prog="mc", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -981,6 +1013,16 @@ def main():
     attach.add_argument("--python", default=sys.executable, help="Python interpreter with the bridge dependencies")
     attach.add_argument("--port", type=int, default=1234)
     attach.add_argument("--agent", default=os.environ.get("MC_AGENT") or "bridge")
+
+    relay = sub.add_parser("relay", help="request, renew, release or take over a bridge relay lease")
+    relay.add_argument("machine")
+    relay.add_argument("role", choices=("ro", "rwx"))
+    relay.add_argument("action", choices=("request", "renew", "release", "takeover"))
+    relay.add_argument("--name", help="session purpose")
+    relay.add_argument("--estimate-seconds", type=int, default=0)
+    relay.add_argument("--wait", type=int, default=0, help="wait this many seconds for a queued lease")
+    relay.add_argument("--lease-id")
+    relay.add_argument("--reason")
 
     decision = sub.add_parser("decision", help="ask the operator a multiple-choice question and wait for the answer")
     ds = decision.add_subparsers(dest="action", required=True)
@@ -1113,6 +1155,10 @@ def main():
         sync_features(a)
     elif a.cmd == "decision":
         decision_command(a)
+    elif a.cmd == "relay":
+        if not 0 <= a.wait <= 4 * 3600:
+            p.error("relay wait must be 0 to 14400 seconds")
+        relay_command(a)
     elif a.cmd == "hw-attach":
         bridge = a.brook_root.resolve() / "tools/vm_bridge/server.py"
         if not bridge.is_file():

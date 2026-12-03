@@ -62,7 +62,7 @@ class Operation:
 
 @contextlib.contextmanager
 def report(info, op, summary):
-    if not info.get("machine") or not info.get("agent"):
+    if os.environ.get("BROOK_MC_RELAY_URL") or not info.get("machine") or not info.get("agent"):
         yield None
         return
     operation = Operation(info, op, summary)

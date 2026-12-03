@@ -117,14 +117,15 @@ def install_timeout(blobs):
 
 
 def stream_set(host, port, operator, boot, tx, manifest, signature, blobs, *, tamper=None, replies=None,
-               final_timeout=300):
+               final_timeout=300, broker=None):
     """One upload; tamper is for negative tests only ('signature' or 'file').
 
     replies is filled in place so a caller keeps the lines received before a
     timeout or disconnect."""
     from binary_bridge import binary_stream, finish_request, require_response_end
+    from relay_client import receiver_connection
     replies = [] if replies is None else replies
-    with socket.create_connection((host, port), timeout=30) as connection:
+    with receiver_connection(host, port, operator, boot, "update", **(broker or {})) as connection:
         connection.settimeout(180)
         stream, _ = binary_stream(connection, operator, UPDATE, STICK, boot, tx)
         stream.sendall(b'BRRTXUP1' + boot.encode() + tx.encode())
@@ -308,7 +309,9 @@ class Run:
         replies = []
         started = time.monotonic()
         try:
-            with socket.create_connection((data['host'], upload_port), timeout=30) as connection:
+            from relay_client import receiver_connection
+            with receiver_connection(data['host'], upload_port, operator, boot, "update",
+                                     machine=data.get("machine"), session=data.get("session_name")) as connection:
                 connection.settimeout(300)
                 stream, _ = binary_stream(connection, operator, UPDATE, STICK, boot, tx)
                 stream.sendall(b'BRRTXST1' + boot.encode() + tx.encode())
@@ -382,6 +385,7 @@ class Run:
         started = time.monotonic()
         try:
             stream_set(data['host'], upload_port, operator, boot, tx, binary, signature, blobs, tamper=tamper,
+                       broker={"machine": data.get("machine"), "session": data.get("session_name")},
                        replies=replies, final_timeout=final_timeout)
         except (OSError, ConnectionError, ValueError, RuntimeError) as error:
             self.save(upload_error=str(error))

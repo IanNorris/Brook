@@ -760,12 +760,19 @@
       const attached = tracked?.sessions || [];
       const agentName = id => state.agents[id]?.name || id;
       if (busy) {
-        const subject = [agentName(busy.agent), busy.session_name].filter(Boolean).join(' / ');
+        const subject = [busy.display_name || agentName(busy.agent), busy.session_name].filter(Boolean).join(' / ');
         const more = tracked.commands.length - 1;
         c.append(el('div', 'act2 hot', 'Running · ' + subject + ' · ' + busy.summary + (more ? ' · +' + more : '')));
       }
       if (attached.length) {
         c.append(el('div', 'k', 'Attached · ' + attached.map(row => agentName(row.agent) + ' / ' + row.session_name).join(' · ')));
+      }
+      for (const [role, slot] of Object.entries(tracked?.leases || {})) {
+        const holder = slot.holder;
+        const name = holder ? holder.display_name + ' / ' + holder.session : 'Available';
+        const queued = slot.queue || [];
+        const next = queued.length ? ' · Queue: ' + queued.map(row => row.display_name).join(', ') : '';
+        c.append(el('div', 'k', role.toUpperCase() + ' · ' + name + (holder?.retiring ? ' · Releasing' : '') + next));
       }
       const recent = actCache[m.id] || [];
       if (recent.length) {
@@ -781,6 +788,9 @@
             const tm = el('time', 'k', hhmm(r.at)); tm.title = r.at || '';
             li.append(tm, el('b', null, r.op || ''), el('span', null, r.summary || ''));
             if (r.agent) li.append(el('span', 'k', [r.agent, r.session_name].filter(Boolean).join(' / ')));
+            if (r.source === 'unmanaged') li.append(el('span', 'k', 'Unmanaged'));
+            if (r.transport) li.append(el('span', 'k', r.transport.replaceAll('_', ' ')));
+            if (r.from_guest !== undefined) li.append(el('span', 'k', r.from_guest + ' received / ' + r.to_guest + ' sent bytes'));
             if (r.ok !== undefined) li.append(el('span', 'k', r.ok ? 'OK' : 'Failed'));
             if (r.ms !== undefined && r.ms !== null) li.append(el('span', 'k num', r.ms + ' ms'));
             ul.append(li);

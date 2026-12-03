@@ -6,6 +6,7 @@ and final receipt always describe the uncompressed payload.
 """
 import hashlib,json,os,platform,socket,stat,struct,sys,time,zlib
 from pathlib import Path
+import relay_client
 from binary_bridge import BULK_OPERATIONS, binary_stream, finish_request, require_response_end
 
 LIMIT=1024**3
@@ -50,14 +51,20 @@ def authenticate(connection,key,boot,transaction,action='get'):
     if ready!={'state':'ready','bulk_api':1}:raise ValueError('Unsupported bulk receiver')
     return connection
 
-def upload(host,port,key,boot,transaction,path,finalize=True,*,max_bytes=LIMIT,timeout=60,pace_bytes_per_second=None):
+
+def connect_receiver(host, port, key, boot, op, broker):
+    if relay_client.enabled():
+        return relay_client.receiver_connection(host, port, key, boot, op, **(broker or {}))
+    return socket.create_connection((host, port), timeout=30)
+
+def upload(host,port,key,boot,transaction,path,finalize=True,*,max_bytes=LIMIT,timeout=60,pace_bytes_per_second=None,broker=None):
     validate_pacing(pace_bytes_per_second)
     path=Path(path).resolve(strict=True)
     with path.open('rb') as source:
         before=os.fstat(source.fileno())
         if not stat.S_ISREG(before.st_mode) or not 0<=before.st_size<=max_bytes:raise ValueError('Source must be a regular file within the transfer limit')
         digest=hashlib.file_digest(source,'sha256').digest();source.seek(0)
-        with socket.create_connection((host,port),timeout=30) as connection:
+        with connect_receiver(host,port,key,boot,"upload",broker) as connection:
             if pace_bytes_per_second is not None:
                 # Linux SO_MAX_PACING_RATE is bytes/second. Never silently
                 # ignore an unsupported option: this is a controlled test knob.
@@ -81,14 +88,14 @@ def upload(host,port,key,boot,transaction,path,finalize=True,*,max_bytes=LIMIT,t
             if (completed.get('state'),completed.get('transaction_id'),completed.get('action'),completed.get('bytes'),completed.get('sha256'))!=('completed',transaction,'put',sent,digest.hex()):raise ValueError('Final receipt mismatch')
             return completed
 
-def download(host,port,key,boot,transaction,path,action='get',*,max_bytes=LIMIT,timeout=60):
+def download(host,port,key,boot,transaction,path,action='get',*,max_bytes=LIMIT,timeout=60,broker=None):
     if action not in ('get','frame','getz','framez'):raise ValueError('Invalid download action')
     path=Path(path).absolute();partial=path.with_name(path.name+'.part')
     # Exclusive temporary creation; final no-replace publication occurs only
     # after payload hash AND the final guest receipt have both been verified.
     fd=os.open(partial,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600)
     try:
-        with os.fdopen(fd,'wb') as output,socket.create_connection((host,port),timeout=30) as connection:
+        with os.fdopen(fd,'wb') as output,connect_receiver(host,port,key,boot,"fetch",broker) as connection:
             connection.settimeout(timeout);connection=authenticate(connection,key,boot,transaction,action);meta=line(connection)
             count=meta.get('bytes')
             if meta.get('state')!='payload' or isinstance(count,bool) or not isinstance(count,int) or not 0<=count<=max_bytes:raise ValueError('Invalid binary extent')
@@ -135,7 +142,7 @@ def download(host,port,key,boot,transaction,path,action='get',*,max_bytes=LIMIT,
         # existing destination belonging to the user.
         partial.unlink(missing_ok=True)
 
-def disk_download(host,port,key,boot,transaction,path,expected,max_bytes,on_event=lambda *_:None):
+def disk_download(host,port,key,boot,transaction,path,expected,max_bytes,on_event=lambda *_:None,*,broker=None):
     """Stream one pinned, read-only AHCI disk; never synthesize missing data.
 
     The caller must independently obtain the exact expected identity from the
@@ -162,7 +169,7 @@ def disk_download(host,port,key,boot,transaction,path,expected,max_bytes,on_even
         return raw[:zero].decode('ascii')
     fd=os.open(partial,os.O_RDWR|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600)
     try:
-        with os.fdopen(fd,'w+b') as output,socket.create_connection((host,port),timeout=30) as connection:
+        with os.fdopen(fd,'w+b') as output,connect_receiver(host,port,key,boot,"bulk",broker) as connection:
             connection.settimeout(120);connection=authenticate(connection,key,boot,transaction,'disk')
             offer=exact(connection,154);magic,sectors,logical,physical,portnum,model,serial,offer_boot,offer_tx=struct.unpack('<8sQIII41s21s32s32s',offer)
             actual={'sectors':sectors,'logical_sector_bytes':logical,'physical_sector_bytes':physical,'port':portnum,'model':text_field(model),'serial':text_field(serial)}

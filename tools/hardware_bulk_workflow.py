@@ -4,6 +4,7 @@ import contextlib
 from pathlib import Path
 from hardware_update_workflow import UpdateRun
 from binary_bridge import receiver_key
+import relay_client
 from hardware_bulk_protocol import identifier,upload,download,disk_download,frame_png,validate_pacing,LIMIT
 
 # Debug-frame provenance (src/shared/brook_debug_frame.h) in bridge terms.
@@ -217,14 +218,16 @@ class BulkRun(UpdateRun):
                 raise
             self.save(state='receiver_listening',job=listening)
             binary_start=self.clock()
+            transport = ({"broker": {"machine": data.get("machine"), "session": data.get("session_name")}}
+                         if relay_client.enabled() else {})
             if action=='put':
-                if pace_bytes_per_second is None:result=upload(data['host'],port,key,boot,tx,source)
-                else:result=upload(data['host'],port,key,boot,tx,source,pace_bytes_per_second=pace_bytes_per_second)
+                if pace_bytes_per_second is None:result=upload(data['host'],port,key,boot,tx,source,**transport)
+                else:result=upload(data['host'],port,key,boot,tx,source,pace_bytes_per_second=pace_bytes_per_second,**transport)
             elif action=='disk':
                 def event(name,details):
                     self.save(state='disk_'+name,**({'artifact_path':details['artifact_path']} if 'artifact_path' in details else {}),**{'disk_'+name:details})
-                result=disk_download(data['host'],port,key,boot,tx,self.output/'disk.img',disk_identity,max_bytes,event)
-            else:result=download(data['host'],port,key,boot,tx,self.output/'artifact.bin',action)
+                result=disk_download(data['host'],port,key,boot,tx,self.output/'disk.img',disk_identity,max_bytes,event,**transport)
+            else:result=download(data['host'],port,key,boot,tx,self.output/'artifact.bin',action,**transport)
             self.save(state='binary_reply',transfer=result,binary_phase_s=self.clock()-binary_start)
             job=self.wait_job(session,tx,lambda r:r.get('state')=='completed')
             self.save(job=job)

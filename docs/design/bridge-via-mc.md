@@ -1,6 +1,33 @@
 # Debug bridge through Mission Control
 
-Status: proposed for review. The relay, lease protocol and guest changes need approval before implementation.
+Status: P1 approved on 3 December 2026. The rollout starts with opt-in
+server and client work. The guest listener stays as it is during P1.
+
+## Approved phases
+
+- P1 adds an HTTPS relay, declared-operation registry, wire accounting,
+  command log and last-active feeds, and a lease queue for each class.
+  The v3 encrypted stream passes through unchanged. Existing direct
+  clients can still connect and reported direct activity is labelled unmanaged.
+- P2 adds the bounded guest read-only listener, the positive operation
+  and artifact allowlist, and dedicated capture/fetch paths outside the
+  mutating job pool.
+- P3 adds signed grants and guest receipts, boot-bound fencing and
+  mandatory relay enforcement. The guest generates a receipt key and
+  Ian confirms enrollment of its public half. The signed set carries
+  the public verification key for grants.
+
+Priority is operator, coordinator, trial agent, then background. Waiting
+adds one level every 15 minutes. An idle lease expires after 10 minutes
+and re-queueing is required after four hours. A takeover needs an audit
+reason and operator or coordinator authority. P1 can retire its own
+streams. Guest fencing or grant expiry provides enforcement in P3.
+
+The first guest read-only fetch policy covers the specified Brook stamps,
+desktop and profiler outputs under `/tmp` and the approved
+`/data/home/aq-*`, `/data/home/prof` and `/data/home/gfxcap` paths.
+Configuration and credential files stay outside that policy. Coordinate
+the enforcement cut-over around overnight RTX runs.
 
 ## Routing and visibility
 

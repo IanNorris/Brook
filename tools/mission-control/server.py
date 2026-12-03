@@ -35,6 +35,8 @@ import time
 import urllib.parse
 from pathlib import Path
 
+from bridge_relay import CLASSES, Relay, display_text, transfer
+
 COLLECTIONS = ("agents", "machines", "tasks", "events", "shots", "acks", "summons", "messages", "jobs", "marks", "decisions")
 STAMPED = ("agents", "machines")  # server sets `updated` on every write
 MAX_EVENTS = 500
@@ -465,6 +467,8 @@ class App:
         self.activity_dirty = False
         self.bridge_commands = {}
         self.bridge_sessions = {}
+        self.relay = None
+        self.relay_snapshot = {}
         self.decision_changed = asyncio.Condition()
         self.drops = {}  # id -> drop; MEMORY ONLY, never saved, never in state/events/archive/logs; restart wipes them
 
@@ -1146,6 +1150,10 @@ class App:
                     continue
                 target = status.setdefault(mid, {"commands": [], "sessions": []})
                 target[field].append({k: v for k, v in dict(row, id=rid).items() if k != "_expires"})
+        if self.relay:
+            for mid, leases in self.relay.leases.snapshot().items():
+                if machine is None or mid == machine:
+                    status.setdefault(mid, {"commands": [], "sessions": []})["leases"] = leases
         return status
 
     async def push_bridge_status(self, mid):
@@ -1160,6 +1168,10 @@ class App:
                 if row["_expires"] <= now:
                     dirty.add(row["machine"])
                     del source[rid]
+        if self.relay:
+            snapshot = self.relay.leases.snapshot()
+            dirty.update(mid for mid in snapshot if snapshot[mid] != self.relay_snapshot.get(mid))
+            self.relay_snapshot = snapshot
         for mid in sorted(dirty):
             await self.push_bridge_status(mid)
 
@@ -1193,6 +1205,7 @@ class App:
         if boot is not None and (not isinstance(boot, str) or not re.fullmatch(r"[a-f0-9]{32}", boot)):
             raise HttpError(400, "invalid guest boot id")
         entry = {"at": iso_at(now), "agent": agent, "machine": mid, "op": op, "summary": summary.strip()[:300], "ok": ok}
+        entry["source"] = "unmanaged"
         if session is not None:
             entry["session"] = session
         if label is not None:
@@ -1808,6 +1821,118 @@ class App:
         await self.broadcast({"type": "state", "state": self.snapshot()})
         return {"imported": count}
 
+    async def relay_control(self, path, headers, body):
+        parts = path.split("/")
+        if len(parts) != 6 or parts[1:4] != ["api", "relay", "lease"] or not isinstance(body, dict):
+            raise HttpError(400, "invalid relay lease request")
+        _, _, _, _, machine, cls = parts
+        relay = self.relay
+        if machine not in relay.routes or cls not in CLASSES:
+            raise HttpError(404, "unknown relay lease slot")
+        try:
+            agent = relay.authenticate(headers.get("authorization", ""))
+            action = body.get("action")
+            lease_id = body.get("lease_id")
+            if action in ("request", "takeover"):
+                label = display_text(body.get("session"))
+                estimate = body.get("estimate_seconds", 0)
+                if type(estimate) is not int or not 0 <= estimate <= 4 * 3600:
+                    raise ValueError("invalid duration estimate")
+                if action == "takeover":
+                    reason = display_text(body.get("reason"))
+                    lease = relay.leases.takeover(machine, cls, agent, label, estimate)
+                    await self.post_event({"who": "Mission Control",
+                                           "text": f"{agent.id} requested {machine} {cls} takeover: {reason}"})
+                else:
+                    lease = relay.leases.request(machine, cls, agent, label, estimate)
+            elif action == "renew":
+                relay.leases.renew(machine, cls, agent, lease_id)
+                lease = None
+            elif action == "release":
+                relay.leases.release(machine, cls, agent, lease_id)
+                lease = None
+            else:
+                raise ValueError("unknown lease action")
+        except PermissionError as e:
+            raise HttpError(403, str(e)) from e
+        except OverflowError as e:
+            raise HttpError(429, str(e)) from e
+        except ValueError as e:
+            raise HttpError(400, str(e)) from e
+        await self.push_bridge_status(machine)
+        if lease is None:
+            return 200, {"ok": True}
+        active = relay.leases.holders.get((machine, cls)) is lease and not lease.retiring
+        return 200, {"lease_id": lease.id, "active": active}
+
+    async def relay_stream(self, parts, headers, reader, writer):
+        _, _, _, _, machine, cls = parts
+        relay = self.relay
+        op = headers.get("x-mc-relay-op", "")
+        boot = headers.get("x-mc-relay-boot")
+        if boot is not None and not re.fullmatch(r"[a-f0-9]{32}", boot):
+            return await self.respond(writer, 400, {"error": "invalid boot identity"})
+        try:
+            agent = relay.authenticate(headers.get("authorization", ""))
+            target = relay.target(machine, cls, op)
+            lease = relay.leases.begin(machine, cls, agent, headers.get("x-mc-relay-lease"))
+        except PermissionError as e:
+            return await self.respond(writer, 403, {"error": str(e)})
+        except OverflowError as e:
+            return await self.respond(writer, 429, {"error": str(e)})
+        except ValueError as e:
+            return await self.respond(writer, 400, {"error": str(e)})
+        rid = secrets.token_hex(16)
+        started = self.clock()
+        counts = {"to_guest": 0, "from_guest": 0}
+        entry = {"at": iso_at(started), "agent": agent.id, "display_name": agent.display_name,
+                 "machine": machine, "op": op, "summary": f"Relay {op}",
+                 "session_name": lease.session, "source": "relay",
+                 "declared_boot_id": boot, "guest_outcome": "unknown"}
+        guest_writer = None
+        status = "connect_failed"
+        try:
+            try:
+                guest_reader, guest_writer = await asyncio.wait_for(asyncio.open_connection(*target), 4)
+            except (OSError, asyncio.TimeoutError):
+                return await self.respond(writer, 502, {"error": "guest relay endpoint unavailable"})
+            status = "transport_error"
+            if len(self.bridge_commands) >= BRIDGE_MAX_ACTIVE:
+                return await self.respond(writer, 429, {"error": "bridge command tracking is full"})
+            self.bridge_commands[rid] = dict(entry, _expires=started + 4 * 3600)
+            row = self.store.data["machines"].get(machine)
+            if row is not None:
+                row["last_bridge_activity"] = entry["at"]
+                await self.commit_throttled([("put", "machines", machine, row)])
+            await self.push_bridge_status(machine)
+            writer.write(b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\n"
+                         b"Upgrade: brook-relay/1\r\n\r\n")
+            await writer.drain()
+            async def publish_progress(wire):
+                if rid in self.bridge_commands:
+                    self.bridge_commands[rid].update(wire)
+                    await self.push_bridge_status(machine)
+
+            status = await transfer(reader, writer, guest_reader, guest_writer, counts,
+                                    lambda: relay.leases.retired(machine, cls, lease),
+                                    progress=publish_progress)
+        finally:
+            if guest_writer is not None:
+                guest_writer.close()
+                try:
+                    await asyncio.wait_for(guest_writer.wait_closed(), 1)
+                except (OSError, asyncio.TimeoutError):
+                    pass
+            relay.leases.end(machine, cls, lease)
+            self.bridge_commands.pop(rid, None)
+            entry.update(counts, transport=status, command_id=rid, ms=max(0, int((self.clock() - started) * 1000)))
+            ring = self.activity.setdefault(machine, [])
+            ring.append(entry)
+            del ring[:-ACTIVITY_RING]
+            self.activity_dirty = True
+            await self.broadcast({"type": "activity", "machine": machine, "row": entry})
+            await self.push_bridge_status(machine)
+
     # ---- HTTP
     async def handle(self, reader, writer):
         try:
@@ -1850,6 +1975,18 @@ class App:
         except ValueError:
             return await self.respond(writer, 400, {"error": "bad content-length"})
         head = method == "HEAD"
+        if path.startswith("/api/relay/"):
+            if self.relay is None:
+                return await self.respond(writer, 404, {"error": "relay unavailable"})
+            if writer.get_extra_info("ssl_object") is None:
+                return await self.respond(writer, 403, {"error": "relay requires TLS"})
+            if headers.get("transfer-encoding") or length < 0:
+                return await self.respond(writer, 400, {"error": "invalid relay request framing"})
+            parts = path.split("/")
+            if len(parts) == 6 and parts[1:4] == ["api", "relay", "stream"]:
+                if method != "POST" or length != 0 or headers.get("upgrade") != "brook-relay/1":
+                    return await self.respond(writer, 400, {"error": "invalid relay upgrade"})
+                return await self.relay_stream(parts, headers, reader, writer)
         if method == "POST" and path == "/api/media":
             query = urllib.parse.parse_qs(target.partition("?")[2])
             try:
@@ -1890,6 +2027,8 @@ class App:
 
     async def route(self, method, path, headers, body, query=None, ip=""):
         query = query or {}
+        if method == "POST" and path.startswith("/api/relay/lease/") and self.relay:
+            return await self.relay_control(path, headers, body)
         parts = [p for p in path.split("/") if p]
         who = self.identify(headers)
         reading = method in ("GET", "HEAD")
@@ -2045,7 +2184,7 @@ class App:
             payload = (json.dumps(payload, indent=None) + "\n").encode()
         reason = {200: "OK", 201: "Created", 400: "Bad Request", 401: "Unauthorized", 404: "Not Found",
                   405: "Method Not Allowed", 413: "Payload Too Large", 415: "Unsupported Media Type", 431: "Headers Too Large",
-                  403: "Forbidden", 409: "Conflict", 429: "Too Many Requests", 507: "Insufficient Storage"}.get(status, "OK")
+                  403: "Forbidden", 409: "Conflict", 429: "Too Many Requests", 502: "Bad Gateway", 507: "Insufficient Storage"}.get(status, "OK")
         hdr = (f"HTTP/1.1 {status} {reason}\r\nContent-Type: {ctype}\r\nContent-Length: {len(payload)}\r\n"
                "{cache}X-Content-Type-Options: nosniff\r\n"
                "Content-Security-Policy: default-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; "
@@ -2214,6 +2353,8 @@ async def main_async(args):
         if store.migrated:
             print(f"mission-control: moved {store.migrated} 'ian'-thread messages into their senders' threads", flush=True)
     app = App(store, load_token(Path(args.token)), Path(args.page), Path(args.media), state_path.parent)
+    if args.relay_config:
+        app.relay = Relay.load(Path(args.relay_config))
     await app.refresh_host_disk()
     hosts = [h.strip() for h in args.bind.split(",") if h.strip()]
     tls_dir = Path(args.tls_dir) if args.tls_dir else state_path.parent / "tls"
@@ -2260,6 +2401,7 @@ def main():
                    help="directory of <collection>/<id>.json rows imported when no state file exists yet")
     p.add_argument("--media", default=str(data_dir / "media"), help="directory for uploaded screenshots")
     p.add_argument("--page", default=str(HERE / "index.html"))
+    p.add_argument("--relay-config", default=env("MC_RELAY_CONFIG"))
     args = p.parse_args()
     try:
         asyncio.run(main_async(args))

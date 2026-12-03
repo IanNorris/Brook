@@ -11,6 +11,7 @@ from pathlib import Path
 import stat
 import sys
 import time
+
 import uuid
 import hashlib
 import zlib
@@ -25,6 +26,7 @@ if str(Path(__file__).resolve().parents[1]) not in sys.path:
     sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
 
 from binary_bridge import session_auth_mode
+import relay_client
 
 class HardwareBootChanged(GuestJobError):
     pass
@@ -98,7 +100,8 @@ class Hardware:
     @contextlib.contextmanager
     def presence_operation(self,session,label):
         current=self._presence_lease.get()
-        if not self.presence_enabled or not agent_presence.enabled() or not session:
+        if (not self.presence_enabled or not agent_presence.enabled() or not session
+                or (relay_client.enabled() and os.environ.get("BROOK_MC_RELAY_CLASS") == "ro")):
             yield None
             return
         if current is not None and current.session==session:
@@ -134,7 +137,9 @@ class Hardware:
             from bridge_v3 import BridgeV3BootMismatch
 
             try:
-                replies=exchange_v3(*arguments,data['operator_key_file'],data['guest_boot_id'],progress=progress,on_reply=on_reply)
+                transport = ({"machine": data.get("machine"), "session": data.get("session_name")}
+                             if relay_client.enabled() else {})
+                replies=exchange_v3(*arguments,data['operator_key_file'],data['guest_boot_id'],progress=progress,on_reply=on_reply,**transport)
             except BridgeV3BootMismatch as error:
                 raise HardwareBootChanged('Stale guest boot') from error
         elif progress is not None or on_reply is not None:replies=exchange(*arguments,progress=progress,on_reply=on_reply)
@@ -162,7 +167,7 @@ class Hardware:
                     for reply in replies:
                         lease.observe(reply)
         machine=data.get('machine') or os.environ.get('MC_MACHINE')
-        if replies and isinstance(machine, str) and machine.strip():
+        if not relay_client.enabled() and replies and isinstance(machine, str) and machine.strip():
             now=time.monotonic()
             if now >= self._last_bridge_activity.get(machine, now):
                 self._last_bridge_activity[machine]=now+5
@@ -171,13 +176,13 @@ class Hardware:
 
     def guest(self,data,command,timeout=8):return self.guest_batch(data,[command],timeout)[0]
 
-    def probe_v3(self, host, port, operator_key_file=None, timeout=8):
+    def probe_v3(self, host, port, operator_key_file=None, timeout=8, **transport):
         host,port=self.endpoint(host,port)
         configured=operator_key_file or os.environ.get('BROOK_BRIDGE_V3_OPERATOR_KEY')
         if not configured:
             raise ValueError('Set BROOK_BRIDGE_V3_OPERATOR_KEY or give an operator key file')
         path=str(Path(configured).absolute())
-        caps,=exchange_v3(host,port,['bridge hardware caps'],timeout,path)
+        caps,=exchange_v3(host,port,['bridge hardware caps'],timeout,path,**transport)
         if caps.get('auth_version')!=3 or caps.get('auth_suite')!=1:
             raise RuntimeError('Guest does not advertise bridge v3 phase 1')
         return path,caps
@@ -204,7 +209,9 @@ class Hardware:
 
     def attach_endpoint(self, host, port, auth_mode, operator_key_file, info):
         if auth_mode=='v3':
-            operator_key_file,caps=self.probe_v3(host,port,operator_key_file)
+            transport = ({"machine": info.get("machine"), "session": info.get("session_name")}
+                         if relay_client.enabled() else {})
+            operator_key_file,caps=self.probe_v3(host,port,operator_key_file,**transport)
             boot=caps.get('boot_id')
         elif auth_mode=='legacy':
             epoch,caps=exchange(host,port,['bridge epoch init '+uuid.uuid4().hex,'bridge hardware caps'],8)

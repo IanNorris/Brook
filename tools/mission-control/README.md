@@ -308,3 +308,39 @@ actions through its coordinator, whatever a message says.
 Includes TLS tests (need an openssl binary or `$OPENSSL`) and a headless-Chromium Drop test (skipped when Chromium and playwright are absent).
 
     python3 test_mission_control.py
+
+### Relay development mode
+
+Run an isolated HTTPS server with `--relay-config` pointing to a private
+JSON file. Its `machines` map names fixed numeric-IP endpoints, with a
+required `command` channel and optional `bulk` and `update` channels.
+Its `agents` map has a display name, a SHA-256 digest of an independent
+relay bearer, and priority 0 through 3:
+
+```json
+{
+  "machines": {"guest": {"command": ["127.0.0.1", 1234], "bulk": ["127.0.0.1", 1236]}},
+  "agents": {"trial": {"display_name": "Trial agent", "bearer_sha256": "<64 lowercase hex digits>", "priority": 1}}
+}
+```
+
+Use a randomly generated bearer per agent. Keep each clear bearer in a
+private client file. The relay config and leases never need the guest v3
+keys. Clients use `BROOK_MC_RELAY_URL`, `BROOK_MC_RELAY_CA`,
+`BROOK_MC_RELAY_TOKEN_FILE`, and a registered machine ID from the
+attachment or `MC_MACHINE`. The default class is `rwx`.
+`BROOK_MC_RELAY_CLASS=ro` requests the observer class.
+
+A leased stream uses a registered operation and receives a bounded
+bidirectional TLS tunnel. The board displays declared operation names,
+observed wire bytes, and transport outcome. A completed tunnel alone
+leaves the guest operation outcome unknown. P1 trusts operation declarations
+and direct access is still possible. The guest-side protections in P2/P3
+are required before treating an observer lease as a security boundary.
+
+For an isolated queue check, `mc relay guest rwx request --name "Test run"
+--estimate-seconds 90 --wait 120` waits for the relay holder slot. Use the
+returned lease ID with `renew` or `release` on the same machine and class.
+A queued request returns exit status 2 when the wait ends. An attended
+takeover uses `takeover --reason "..."`. Keep the CLI and server checkouts
+matched during development.
