@@ -161,6 +161,9 @@ bool CheckGlassFrameEdges(const DesktopMetrics& metrics, bool glass)
     };
     const auto legacy=capture(false);
     const auto negotiated=capture(true);
+    const uint32_t expectedGlass=glass && style.P().chromeDark?
+        style.material->rows[m.focused][metrics.title()-1]:
+        style.MaterialColor(style.P().titleInactive);
     bool changed=false;
     for(int y=0;y<outer.h;++y)for(int x=0;x<outer.w;++x){
         const auto index=y*outer.w+x;
@@ -168,7 +171,7 @@ bool CheckGlassFrameEdges(const DesktopMetrics& metrics, bool glass)
                         x>0 && x<outer.w-1 && y<outer.h-1;
         if(edge){
             if((legacy[index]>>24)!=255 ||
-               negotiated[index]!=(glass?style.MaterialColor(style.P().titleInactive):legacy[index]))
+               negotiated[index]!=(glass?expectedGlass:legacy[index]))
                 return false;
             changed|=negotiated[index]!=legacy[index];
         }else if(negotiated[index]!=legacy[index] || (client.contains(x,y) && legacy[index]!=0)){
@@ -1432,11 +1435,14 @@ int main(int argc, char** argv) {
     for (int i = 1; i < argc; ++i)
         if (!std::strcmp(argv[i], "--update")) update = true;
     MakeIcon();
-    SetPalette({"glass-edges-light",BROOK_THEME_GLASS,BROOK_MODE_LIGHT,BROOK_HUE_BLUE});
-    for(const auto* metrics:{&DesktopMetric100,&DesktopMetric200}){
-        if(!CheckGlassFrameEdges(*metrics,true) || !CheckGlassFrameEdges(*metrics,false)){
-            std::fprintf(stderr,"Glass frame edge capture alpha mismatch at %u%%\n",metrics->percent);
-            return 1;
+    for (unsigned mode : {BROOK_MODE_LIGHT, BROOK_MODE_DARK}) {
+        SetPalette({"glass-edges",BROOK_THEME_GLASS,mode,BROOK_HUE_BLUE});
+        for (const auto* metrics : {&DesktopMetric100, &DesktopMetric200}) {
+            if (!CheckGlassFrameEdges(*metrics,true) || !CheckGlassFrameEdges(*metrics,false)) {
+                std::fprintf(stderr,"Glass frame edge capture alpha mismatch at %u%%, mode %u\n",
+                             metrics->percent,mode);
+                return 1;
+            }
         }
     }
     for (unsigned i = 0; i < 40; ++i) compositorCadence.Record(now - 2000 + i * 16 + (i % 3) * 3);
