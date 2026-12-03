@@ -1233,13 +1233,15 @@ ChromeRobotChatLayout ChromeRobotChat(const ChromeStyle& s, DesktopRect p, const
         if (chat.agentsOpen) {
             // Reserve the thread and room for the board link on short displays.
             int availableRows = (footer - top - Px(s, 122)) / row;
-            if (availableRows >= 2 && worker.activeCount && worker.readyCount) {
+            if (availableRows >= 2 && worker.readyCount) {
                 l.readyRows = 1;
-                --availableRows;
+                availableRows -= 2;  // Budget the Up next heading and first item together.
             }
             while (availableRows > 0 && l.activeRows < worker.activeCount) { ++l.activeRows; --availableRows; }
-            while (availableRows > 0 && l.readyRows < worker.readyCount) { ++l.readyRows; --availableRows; }
-            top += row * (l.activeRows + l.readyRows);
+            while (availableRows > 0 && l.readyRows && l.readyRows < worker.readyCount) {
+                ++l.readyRows; --availableRows;
+            }
+            top += row * (l.activeRows + l.readyRows + (l.readyRows ? 1 : 0));
             if (worker.activeTotal > l.activeRows || worker.readyTotal > l.readyRows) {
                 l.agentsMore = {left, top, width, row};
                 top += row;
@@ -1455,11 +1457,17 @@ void ChromeBuildRobotPopup(DesktopRect p, const NamedPresenceSnapshot& fallback,
                              width - taskColumn - elapsedColumn);
             TextRight(dl, s, CF::Small, x + width, y, entry.status, pal.secondaryText);
         }
+        if (l.readyRows) {
+            dl.Text(CF::Small, x, y, "Up next", pal.mutedText);
+            y += row;
+        }
         for (unsigned i = 0; i < l.readyRows; ++i, y += row) {
             const auto& entry = worker.ready[i];
-            const char* owner = entry.agent[0] ? entry.agent : "Ready";
-            ChromeElidedText(dl, s, CF::Small, x, y, owner, pal.secondaryText, taskColumn - gap);
-            ChromeElidedText(dl, s, CF::Label, x + taskColumn, y, entry.step, pal.text, width - taskColumn);
+            const char* owner = entry.agent[0] ? entry.agent : "Unassigned";
+            const int ownerWidth = Px(s, 105);
+            ChromeElidedText(dl, s, CF::Label, x + taskColumn, y, entry.step, pal.secondaryText,
+                             width - taskColumn - ownerWidth - gap);
+            ChromeElidedText(dl, s, CF::Small, x + width - ownerWidth, y, owner, pal.mutedText, ownerWidth);
         }
         if (l.agentsMore.w) {
             char remaining[24];

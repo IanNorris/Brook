@@ -1007,6 +1007,38 @@ int main() {
         CHECK(!strcmp(shown, "m000000002,m000000001"));
         ChromeRobotReadBatch(WmChromeStyle(), {}, fixtureRobotWorker, g_robotChat, shown);
         CHECK(!shown[0]);
+        fixtureRobotWorker.activeCount = fixtureRobotWorker.activeTotal = 1;
+        fixtureRobotWorker.readyCount = fixtureRobotWorker.readyTotal = 2;
+        WmStrCopy(fixtureRobotWorker.active[0].agent, "Working agent", sizeof(fixtureRobotWorker.active[0].agent));
+        WmStrCopy(fixtureRobotWorker.active[0].step, "Measure desktop", sizeof(fixtureRobotWorker.active[0].step));
+        WmStrCopy(fixtureRobotWorker.active[0].status, "12 min", sizeof(fixtureRobotWorker.active[0].status));
+        WmStrCopy(fixtureRobotWorker.ready[0].step, "Check logs", sizeof(fixtureRobotWorker.ready[0].step));
+        WmStrCopy(fixtureRobotWorker.ready[0].agent, "Assigned owner", sizeof(fixtureRobotWorker.ready[0].agent));
+        WmStrCopy(fixtureRobotWorker.ready[1].step, "Capture frame", sizeof(fixtureRobotWorker.ready[1].step));
+        const auto groups = ChromeRobotChat(WmChromeStyle(), robotModel.rect, fixtureRobotWorker, g_robotChat);
+        CHECK(WmRobotPointerPress(groups.agents.x + 1, groups.agents.y + 1, sw, sh, true));
+        CHECK(g_robotChat.agentsOpen);
+        CHECK(WmCaptureShellModel(s[1], sw, sh, testTick, -1, -1, robotModel));
+        ChromeListStorage<128, 2048> workStorage;
+        auto workList = ChromeListOn(workStorage);
+        BuildShellModel(robotModel, WmChromeStyle(), workList);
+        auto textRect = [&](const char* label) {
+            for (uint32_t i = 0; i < workList.Count(); ++i) {
+                const auto& cmd = workList.At(i);
+                if (cmd.op == ChromeOp::Text && !strcmp(workList.TextAt(cmd.arg), label))
+                    return DesktopRect{cmd.x, cmd.y, 1, 1};
+            }
+            return DesktopRect{};
+        };
+        const auto active = textRect("Measure desktop");
+        const auto upNext = textRect("Up next");
+        const auto queued = textRect("Check logs");
+        CHECK(!workList.Overflowed() && active.w && upNext.w && queued.w);
+        CHECK(active.y < upNext.y && upNext.y < queued.y && active.x == queued.x);
+        const auto owner = textRect("Assigned owner");
+        CHECK(owner.y == queued.y && owner.x > queued.x && textRect("Unassigned").w);
+        CHECK(textRect("12 min").y == active.y && !textRect("Ready").w);
+        g_robotChat.agentsOpen = false;
         fixtureRobotWorker = {};
         CHECK(WmTrayFlyoutPress(robot.x, robot.y, sw, sh) && !WmTrayFlyoutVisible());
         fixtureRobot = {};

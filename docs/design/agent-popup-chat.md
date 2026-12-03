@@ -64,8 +64,9 @@ The robot is always reachable from the taskbar. The popup uses the same
 anchored surface, material, pin and dismissal behavior as other flyouts.
 It shows machine state, both lease holders, the current operation, the
 expandable machine lease queue, blockers and collapsed recent activity.
-The separate Agents section shows four currently active agent summaries and
-three Ready tasks ordered the same way as the Work queue. The paired route
+The separate Agents section shows up to four working agents with their
+current task and elapsed time. **Up next** lists up to three Ready tasks
+and their owners in Work queue order. The paired route
 returns only names, titles, timestamps for elapsed time and counts. A decision link opens the decision in the operator’s browser. Guest bridge presence supplies
 the same panel when Mission Control activity is unavailable.
 
