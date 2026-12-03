@@ -255,10 +255,12 @@ int64_t sys_brook_desktop_layers(uint64_t op,uint64_t address,uint64_t size,uint
         if(!wire)return -ENOMEM;
         int64_t result=-EFAULT;
         if(CopyFromUser(wire,address,sizeof(*wire))){
-            if(wire->version!=BROOK_DESKTOP_SURFACES_VERSION || wire->reserved)result=-EINVAL;
+            if((wire->version!=BROOK_DESKTOP_SURFACES_VERSION && wire->version!=BROOK_DESKTOP_SURFACES_VERSION_LOAD) ||
+               wire->reserved)result=-EINVAL;
             else {
                 const uint32_t version=wire->version;__builtin_memset(wire,0,sizeof(*wire));wire->version=version;
                 wire->count=brook::WmDesktopSurfaceRecords(wire->surfaces,BROOK_DESKTOP_LAYER_LIMIT);
+                if(version==BROOK_DESKTOP_SURFACES_VERSION_LOAD)wire->reserved=brook::WmDesktopLoadWord();
                 result=CopyToUser(address,wire,sizeof(*wire))?0:-EFAULT;
             }
         }

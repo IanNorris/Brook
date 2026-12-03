@@ -26,8 +26,10 @@ struct QuadGlassPush {
     uint32_t padding[2];
     struct QuadRect screen,atlas;
     uint32_t radius;
+    float rainTime,rainIntensity; /* quad.frag glass_rain(); intensity 0: no rain, today's pixels */
 };
-_Static_assert(offsetof(struct QuadGlassPush,screen)==80 && sizeof(struct QuadGlassPush)==116,"glass push layout");
+_Static_assert(offsetof(struct QuadGlassPush,screen)==80 && offsetof(struct QuadGlassPush,rainTime)==116 &&
+               sizeof(struct QuadGlassPush)==124,"glass push layout");
 /* quad_backdrop.frag's push block (within the guaranteed 128 bytes). */
 struct QuadBackdropPush {
     struct QuadPush quad;
@@ -87,6 +89,11 @@ struct BrookVkQuadPass {
     struct QuadImage atlas;
     VkImageView atlasLevel[QUAD_BACKDROP_MIPS];VkFramebuffer atlasFramebuffer[QUAD_BACKDROP_MIPS];
     VkDescriptorSet atlasSample[QUAD_BACKDROP_MIPS];
+    /* Rain (brook_vk_quad_pass_set_rain): a view of mips 0..QUAD_BACKDROP_FINAL,
+     * bound instead of atlasSample[FINAL] while it rains, so drops can show
+     * the sharper capture. rainDraw is the frame's intensity (0 without the view). */
+    VkImageView atlasRainView;VkDescriptorSet atlasRain;VkSampler rainSampler;
+    float rainTime,rainIntensity,rainDraw;
     uint64_t atlasBuilt[QUAD_BACKDROP_TILES];unsigned atlasBuiltCount;int atlasInitialized;
     /* Timestamps for the blur only (BROOK_RENDER_BLUR without
      * BROOK_RENDER_GPU_TIMESTAMPS): no per-chrome-draw pairs. */
@@ -158,6 +165,10 @@ static void frame_cleanup(BrookVkQuadPass *p){
 }
 
 static void atlas_destroy(BrookVkQuadPass *p){
+    if(p->atlasRain)vkFreeDescriptorSets(p->device,p->pool,1,&p->atlasRain);
+    if(p->atlasRainView)vkDestroyImageView(p->device,p->atlasRainView,NULL);
+    if(p->rainSampler)vkDestroySampler(p->device,p->rainSampler,NULL);
+    p->atlasRain=VK_NULL_HANDLE;p->atlasRainView=VK_NULL_HANDLE;p->rainSampler=VK_NULL_HANDLE;
     for(unsigned m=0;m<QUAD_BACKDROP_MIPS;++m){
         if(p->atlasSample[m])vkFreeDescriptorSets(p->device,p->pool,1,&p->atlasSample[m]);
         if(m && p->atlasFramebuffer[m])vkDestroyFramebuffer(p->device,p->atlasFramebuffer[m],NULL);
@@ -236,10 +247,10 @@ static BrookVkQuadPass *quad_pass_create(VkPhysicalDevice physical,VkDevice devi
     binding.descriptorType=VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT;
     OK(vkCreateDescriptorSetLayout(device,&dl,NULL,&p->inputLayout));
     /* Each image: a sampled or input set, and a linear set for the backdrop. */
-    VkDescriptorPoolSize sizes[2]={{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,2*(QUAD_CACHE_SLOTS+QUAD_FRAME_SLOTS)+1+QUAD_BACKDROP_MIPS},
+    VkDescriptorPoolSize sizes[2]={{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,2*(QUAD_CACHE_SLOTS+QUAD_FRAME_SLOTS)+2+QUAD_BACKDROP_MIPS},
                                    {VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT,QUAD_CACHE_SLOTS+QUAD_FRAME_SLOTS+2}};
     VkDescriptorPoolCreateInfo dp={.sType=VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,.flags=VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT,
-        .maxSets=2*(QUAD_CACHE_SLOTS+QUAD_FRAME_SLOTS)+2+QUAD_BACKDROP_MIPS,.poolSizeCount=2,.pPoolSizes=sizes};
+        .maxSets=2*(QUAD_CACHE_SLOTS+QUAD_FRAME_SLOTS)+3+QUAD_BACKDROP_MIPS,.poolSizeCount=2,.pPoolSizes=sizes};
     OK(vkCreateDescriptorPool(device,&dp,NULL,&p->pool));
     p->fixedBlend=getenv("BROOK_RENDER_QUAD_FIXED_BLEND")!=NULL;
     VkPushConstantRange push={.stageFlags=VK_SHADER_STAGE_VERTEX_BIT|VK_SHADER_STAGE_FRAGMENT_BIT,.offset=0,.size=sizeof(struct QuadGlassPush)};
@@ -463,6 +474,11 @@ static int output_buffer(BrookVkQuadPass *p,const struct BrookVkQuadSource *outp
  * the memory binding offset. */
 void brook_vk_quad_pass_enable_regional_output(BrookVkQuadPass *p){
     if(p && p->optimalOutput && !p->pending)p->regionalOutput=1;
+}
+void brook_vk_quad_pass_set_rain(BrookVkQuadPass *p,float time,float intensity){
+    if(!p)return;
+    p->rainTime=time;
+    p->rainIntensity=intensity>0.0f?(intensity<1.0f?intensity:1.0f):0.0f;
 }
 void brook_vk_quad_pass_set_modifiers(BrookVkQuadPass *p,int enabled){if(p)p->modifiers=enabled!=0;}
 int brook_vk_quad_pass_set_source_modifiers(BrookVkQuadPass *p,const uint64_t *modifiers,size_t count){
@@ -726,6 +742,23 @@ int brook_vk_quad_pass_enable_backdrop(BrookVkQuadPass *p)
             .descriptorType=VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,.pImageInfo=&sample};
         vkUpdateDescriptorSets(p->device,1,&write,0,NULL);
     }
+    /* Rain: mips 0..FINAL in one sampled view (never an attachment while sampled),
+     * through atlasSampler's filtering without its lod clamp (maxLod 0). */
+    {
+        VkSamplerCreateInfo rain=sampler;rain.maxLod=(float)QUAD_BACKDROP_FINAL;
+        if(vkCreateSampler(p->device,&rain,NULL,&p->rainSampler)!=VK_SUCCESS){p->rainSampler=VK_NULL_HANDLE;goto fail;}
+        const VkImageViewCreateInfo view={.sType=VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,.image=a->image,
+            .viewType=VK_IMAGE_VIEW_TYPE_2D,.format=info.format,
+            .subresourceRange={.aspectMask=VK_IMAGE_ASPECT_COLOR_BIT,.baseMipLevel=0,.levelCount=QUAD_BACKDROP_FINAL+1,.layerCount=1}};
+        if(vkCreateImageView(p->device,&view,NULL,&p->atlasRainView)!=VK_SUCCESS){p->atlasRainView=VK_NULL_HANDLE;goto fail;}
+        const VkDescriptorSetAllocateInfo ds={.sType=VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,.descriptorPool=p->pool,
+            .descriptorSetCount=1,.pSetLayouts=&p->setLayout};
+        if(vkAllocateDescriptorSets(p->device,&ds,&p->atlasRain)!=VK_SUCCESS){p->atlasRain=VK_NULL_HANDLE;goto fail;}
+        const VkDescriptorImageInfo sample={.sampler=p->rainSampler,.imageView=p->atlasRainView,.imageLayout=VK_IMAGE_LAYOUT_GENERAL};
+        const VkWriteDescriptorSet write={.sType=VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,.dstSet=p->atlasRain,.descriptorCount=1,
+            .descriptorType=VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,.pImageInfo=&sample};
+        vkUpdateDescriptorSets(p->device,1,&write,0,NULL);
+    }
     const VkDescriptorSetAllocateInfo ds={.sType=VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,.descriptorPool=p->pool,
         .descriptorSetCount=1,.pSetLayouts=&p->inputLayout};
     if(vkAllocateDescriptorSets(p->device,&ds,&a->set)!=VK_SUCCESS){a->set=VK_NULL_HANDLE;goto fail;}
@@ -784,7 +817,8 @@ static void quad_draw_rect(BrookVkQuadPass *p,const uint32_t *scene,const uint32
         (kind==QUAD_KIND_OVER_ZERO?QUAD_MODE_OVER_ZERO:0u)|((blending && exact) || glass?QUAD_MODE_READ:0u)),
         .screen=glass?glass->capture:(struct QuadRect){0},
         .atlas=glass?atlas_level_rect(glass,QUAD_BACKDROP_FINAL):(struct QuadRect){0},
-        .radius=glass?1u<<(glass->base+QUAD_BACKDROP_FINAL):0u};
+        .radius=glass?1u<<(glass->base+QUAD_BACKDROP_FINAL):0u,
+        .rainTime=glass?p->rainTime:0.0f,.rainIntensity=glass?p->rainDraw:0.0f};
     vkCmdPushConstants(p->command,p->layout,VK_SHADER_STAGE_VERTEX_BIT|VK_SHADER_STAGE_FRAGMENT_BIT,
         0,sizeof(push),&push);
     vkCmdDraw(p->command,4,1,0,0);
@@ -1176,7 +1210,9 @@ static BrookVkResult quad_pass_submit(BrookVkQuadPass *p,const uint32_t *scene,s
         vkCmdClearAttachments(p->command,1,&clear,p->optimalOutput?plan->regionCount:plan->clearCount,rects);
     }
     vkCmdBindDescriptorSets(p->command,VK_PIPELINE_BIND_POINT_GRAPHICS,p->layout,1,1,&target->set,0,NULL);
-    if(glass)vkCmdBindDescriptorSets(p->command,VK_PIPELINE_BIND_POINT_GRAPHICS,p->layout,2,1,&p->atlasSample[QUAD_BACKDROP_FINAL],0,NULL);
+    p->rainDraw=glass && p->atlasRain?p->rainIntensity:0.0f;
+    if(glass)vkCmdBindDescriptorSets(p->command,VK_PIPELINE_BIND_POINT_GRAPHICS,p->layout,2,1,
+        p->rainDraw>0.0f?&p->atlasRain:&p->atlasSample[QUAD_BACKDROP_FINAL],0,NULL);
     int boundPipeline=-1,boundLayer=-1,written=p->optimalOutput || plan->clearCount!=0;
     for(uint32_t i=0;i<plan->drawCount;++i){
         const struct QuadDraw *d=&plan->draws[i];

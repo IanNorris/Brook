@@ -156,6 +156,9 @@ void WmObserveDesktopTick(uint64_t now);
 // Latest taskbar sample (CPU, memory, disk and network rates), for diagnostics.
 struct DesktopTelemetry;
 DesktopTelemetry WmDesktopTelemetryRead();
+// System load for surfaces v3 (desktop_layers_abi.h BROOK_DESKTOP_LOAD_*):
+// the latest taskbar CPU sample and, when a source exists, GPU busy.
+uint64_t WmDesktopLoadWord();
 // The renderer composited a GPU-source frame for window identity/commit.
 void WmNoteClientFrame(uint64_t identity,uint64_t commit);
 // Surface records (layers ABI v2, chrome_surface.h): one per visible window

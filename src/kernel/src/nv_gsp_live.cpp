@@ -1733,6 +1733,31 @@ void Trace(uint32_t from) {
 
 }  // namespace
 
+// Busy permille of the busiest non-Glass channel since the previous call, for the desktop load
+// word (Glass rain). Only while the nv-drm statistics are on; Glass's own channels are left out
+// so the effect cannot feed itself. Compositor thread only (static state).
+bool NvGpuLoadPermille(uint64_t nowMs, uint32_t& permille) {
+    static nvgpustats::Snapshot snap;   // too large for the stack
+    static uint64_t prevWindow = 0, prevActive[nvgpustats::kMaxChans] = {}, prevAt = 0;
+    static bool primed = false;
+    if (!nvgpustats::g_stats.Enabled()) { primed = false; return false; }
+    nvgpustats::g_stats.Sample(&snap);
+    if (!snap.enabled) { primed = false; return false; }
+    const bool ok = primed && snap.window_us > prevWindow && nowMs - prevAt < 5000;
+    const uint64_t window = ok ? snap.window_us - prevWindow : 0;
+    uint64_t busiest = 0;
+    for (uint32_t i = 0; i < nvgpustats::kMaxChans; ++i) {
+        const auto& c = snap.chan[i];
+        const uint64_t active = c.active_us >= prevActive[i] ? c.active_us - prevActive[i] : 0;
+        if (ok && c.live && !c.glass && active > busiest) busiest = active;
+        prevActive[i] = c.active_us;
+    }
+    prevWindow = snap.window_us; prevAt = nowMs; primed = true;
+    if (!ok) return false;
+    permille = static_cast<uint32_t>(nvgpustats::Permille(busiest, window));
+    return true;
+}
+
 namespace {
 void AutostartRun(bool display, bool dispRm = false);
 void AutostartHeadlessThread(void*) {
