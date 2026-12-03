@@ -66,3 +66,23 @@ run. For guest acceptance, run Calm, Busy and Storm in QEMU and verify that
 each JSON report contains real latency and that an interrupted run reaps every
 worker in under 200 ms. The UI, its launcher entry and the compositor rain
 request are separate work.
+
+## Live control for the GUI
+
+`brook-glass-stress --headless --stream --control` uses a private stdin pipe.
+Send `SET <id> <cpu-percent> <wakeups-per-worker-second> <interactive-percent>`
+followed by a newline. IDs are strictly increasing nonzero unsigned 32-bit
+integers. CPU and mix take 0–100; wakeups take 0–10000. A control line holds
+at most 95 bytes before its newline. Invalid lines emit a control error and
+leave the previous settings active.
+
+An applied reply carries the ID and the three accepted values. It is emitted
+after every worker observes the update at a duty-window boundary. Live mix
+changes the worker's burst/yield behavior; nice values remain spread across
+the pool. The GUI handles thread changes by reaping the old pool before
+starting the new one. Memory stays fixed within a run.
+
+EOF requests worker teardown, including during a pending configuration.
+A controlled runner also stops if stdout cannot be drained. With a separate
+`--json` file, the terminal sample records `output-backpressure` after all
+workers have been reaped. Headless runs without `--control` do not poll stdin.

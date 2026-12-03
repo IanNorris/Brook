@@ -13,14 +13,16 @@
 
 enum { CPU, THREADS, WAKES, MIX, MEMORY, CONTROL_COUNT };
 enum { TOTAL, WAKE_MEDIAN, WAKE_TAIL, SWITCHES, RUNNABLE, IO_BLOCKED, DEPTH, RAIN, METRIC_COUNT };
+enum { CPU_CHART, MEDIAN_CHART, TAIL_CHART, RAIN_CHART, CHART_COUNT, CORE_BARS = CHART_COUNT };
 enum { HISTORY = 60, MAX_CORES = 1024 };
+static const unsigned chart_metric[CHART_COUNT] = {TOTAL, WAKE_MEDIAN, WAKE_TAIL, RAIN};
 
 static const char *controls[][5] = {
     {"CPU load", "Target across all cores", "%", "--cpu", "cpu_percent"},
     {"Threads", "Number of workers", " threads", "--threads", "threads"},
     {"Wakeups", "Per worker, per second", "/s", "--wakeups", "wakes_per_thread_s"},
     {"Mix", "Interactive workers vs batch", "% interactive", "--mix", "interactive_percent"},
-    {"Memory", "Working set, up to half of available RAM", " MiB", "--memory-mib", "memory_mib"},
+    {"Memory", "Fixed per run; ≤ half of available RAM", " MiB", "--memory-mib", "memory_mib"},
 };
 static const char *metrics[] = {
     "Total CPU", "Wake p50", "Wake p99", "Switches", "Runnable", "I/O blocked",
@@ -40,7 +42,7 @@ struct Sample {
 
 struct App {
     GtkWidget *window, *canvas, *editor, *scales[CONTROL_COUNT], *state, *toggle;
-    GtkWidget *note, *copy, *values[METRIC_COUNT], *chart[3], *cores;
+    GtkWidget *note, *copy, *chips[3], *values[METRIC_COUNT], *chart[CHART_COUNT], *cores;
     GtkStyleContext *ink;
     GtkCssProvider *style;
     BrookThemePalette palette;
@@ -54,11 +56,14 @@ struct App {
     char error_summary[256];
     struct Sample sample;
     unsigned setup[3][CONTROL_COUNT], active[CONTROL_COUNT], cpus, seconds;
-    double series[3][HISTORY];
+    double series[CHART_COUNT][HISTORY];
     unsigned samples;
-    gboolean described, sampled, waited, eof, errors_eof, stopped, closing, success, space_down;
-    gint64 start_us, request_us;
-    guint clock;
+    gboolean described, sampled, waited, eof, errors_eof, stopped, closing, success;
+    gboolean space_down, replacing;
+    gint64 start_us, request_us, revision_us;
+    double run_seconds;
+    guint clock, debounce, key_release;
+    unsigned revision, pending;
 };
 
 static JsonObject *as_object(JsonNode *node)
@@ -294,7 +299,7 @@ static gboolean draw_chart(GtkWidget *widget, cairo_t *cr, gpointer opaque)
         gdk_rgba_parse(&accent, "#336dcc");
     gdk_cairo_set_source_rgba(cr, &accent);
 
-    if (index == 3) {
+    if (index == CORE_BARS) {
         double width = (double)box.width / MAX(1u, app->sample.core_count);
         for (unsigned i = 0; i < app->sample.core_count; ++i) {
             double v = app->sample.core[i];
@@ -306,15 +311,16 @@ static gboolean draw_chart(GtkWidget *widget, cairo_t *cr, gpointer opaque)
         return FALSE;
     }
 
-    double max = index == TOTAL ? 100 : 1;
+    double max = index == CPU_CHART || index == RAIN_CHART ? 100 : 1;
     unsigned shown = MIN(app->samples, HISTORY);
-    if (index != TOTAL) {
+    if (index != CPU_CHART && index != RAIN_CHART) {
         for (unsigned i = 0; i < shown; ++i) {
             double v = app->series[index][(app->samples - shown + i) % HISTORY];
             if (isfinite(v)) max = MAX(max, v);
         }
     }
     cairo_set_line_width(cr, 1.5);
+    cairo_set_line_cap(cr, CAIRO_LINE_CAP_ROUND);
     gboolean in_line = FALSE;
     for (unsigned i = 0; i < shown; ++i) {
         double v = app->series[index][(app->samples - shown + i) % HISTORY];
@@ -322,10 +328,13 @@ static gboolean draw_chart(GtkWidget *widget, cairo_t *cr, gpointer opaque)
             in_line = FALSE;
             continue;
         }
-        double x = 1 + (HISTORY - shown + i) * (box.width - 2.) / (HISTORY - 1);
+        double x = shown > 1 ? 1 + i * (box.width - 2.) / (shown - 1) : box.width - 2.;
         double y = 1 + (1 - CLAMP(v / max, 0., 1.)) * (box.height - 2.);
         if (in_line) cairo_line_to(cr, x, y);
-        else cairo_move_to(cr, x, y);
+        else {
+            cairo_move_to(cr, x, y);
+            cairo_line_to(cr, x + .1, y);
+        }
         in_line = TRUE;
     }
     cairo_stroke(cr);
@@ -335,8 +344,8 @@ static gboolean draw_chart(GtkWidget *widget, cairo_t *cr, gpointer opaque)
 static void show_sample(struct App *app)
 {
     static const char *hints[] = {
-        "System CPU busy, across all online CPUs", "Median worker wake lateness",
-        "99th-percentile worker wake lateness", "System context switches per second",
+        "System CPU busy, across all online CPUs", "Median worker wake lateness in this worker pool",
+        "99th-percentile worker wake lateness in this worker pool", "System context switches per second",
         "Runnable processes reported by the kernel", "Tasks in tagged storage waits",
         "Tasks waiting in the scheduler ready queue", "Intensity reported by Glass for presented frames",
     };
@@ -353,7 +362,7 @@ static void show_sample(struct App *app)
     for (unsigned i = 0; i < app->sample.core_count; ++i)
         have_cores |= isfinite(app->sample.core[i]);
     gtk_widget_set_tooltip_text(app->cores, have_cores ? "CPU busy by core, ordered by CPU ID" : "not exported yet");
-    for (unsigned i = 0; i < 3; ++i)
+    for (unsigned i = 0; i < CHART_COUNT; ++i)
         gtk_widget_queue_draw(app->chart[i]);
     gtk_widget_queue_draw(app->cores);
 }
@@ -362,11 +371,31 @@ static gboolean update_clock(gpointer opaque)
 {
     struct App *app = opaque;
     guint elapsed = (g_get_monotonic_time() - app->start_us) / G_USEC_PER_SEC;
-    g_autofree gchar *label = g_strdup_printf("%s · %u:%02u",
-                                             app->stopped ? "Stopping" : "Running",
-                                             elapsed / 60, elapsed % 60);
+    const char *state = app->replacing ? "Changing threads" : app->stopped ? "Stopping" :
+                        app->pending ? "Applying" : "Running";
+    g_autofree gchar *label = g_strdup_printf("%s · %u:%02u", state, elapsed / 60, elapsed % 60);
     set_text(app->state, label);
     return G_SOURCE_CONTINUE;
+}
+
+static gboolean launch_runner(struct App *app);
+static gboolean apply_effort(gpointer opaque);
+
+static void notice(struct App *app, const char *message)
+{
+    set_text(app->note, message ? message : "");
+    gtk_widget_set_visible(app->note, message != NULL);
+}
+
+static void queue_effort(struct App *app)
+{
+    if (app->runner && !app->debounce && !app->stopped && !app->pending)
+        app->debounce = g_timeout_add(55, apply_effort, app);
+}
+
+static unsigned selected_value(struct App *app, unsigned index)
+{
+    return (unsigned)gtk_range_get_value(GTK_RANGE(app->scales[index]));
 }
 
 static void finish_if_ready(struct App *app)
@@ -403,16 +432,54 @@ static void finish_if_ready(struct App *app)
     g_clear_object(&app->input);
     g_clear_object(&app->errors);
     g_clear_object(&app->runner);
+    app->pending = 0;
+    app->run_seconds = (g_get_monotonic_time() - app->start_us) / 1000000.;
     if (app->closing) {
         gtk_widget_destroy(app->window);
         return;
     }
-    set_text(app->state, "Idle");
-    set_text(app->note, status);
+    if (app->replacing && good) {
+        app->replacing = FALSE;
+        launch_runner(app);
+        return;
+    }
+    app->replacing = FALSE;
+    set_text(app->state, good ? "Stopped" : "Run ended");
+    gtk_widget_set_tooltip_text(app->state, status);
+    notice(app, good ? NULL : status);
     gtk_button_set_label(GTK_BUTTON(app->toggle), "Start");
     gtk_widget_set_sensitive(app->toggle, TRUE);
-    gtk_widget_set_sensitive(app->editor, TRUE);
+    gtk_widget_set_sensitive(app->scales[MEMORY], TRUE);
     gtk_widget_set_sensitive(app->copy, app->sampled);
+}
+
+static void accept_effort(struct App *app, const char *line)
+{
+    g_autoptr(JsonParser) parser = json_parser_new();
+    if (!json_parser_load_from_data(parser, line, -1, NULL)) return;
+    JsonObject *object = as_object(json_parser_get_root(parser));
+    const char *kind = string_member(object, "control");
+    if (kind && !strcmp(kind, "invalid")) {
+        app->pending = 0;
+        notice(app, "The runner rejected this effort change.");
+        update_clock(app);
+        return;
+    }
+    if (!app->pending || g_strcmp0(kind, "applied") ||
+        count(object, "id", G_MAXUINT) != app->pending)
+        return;
+    app->active[CPU] = count(object, "cpu_percent", 100);
+    app->active[WAKES] = count(object, "wakes_per_thread_s", 10000);
+    app->active[MIX] = count(object, "interactive_percent", 100);
+    g_debug("Stress applied effort id=%u cpu=%u wakes=%u mix=%u elapsed_ms=%.3f",
+            app->pending, app->active[CPU], app->active[WAKES], app->active[MIX],
+            (g_get_monotonic_time() - app->revision_us) / 1000.);
+    app->pending = 0;
+    if (!app->stopped) {
+        notice(app, NULL);
+        update_clock(app);
+        queue_effort(app);
+    }
 }
 
 static void got_line(GObject *source, GAsyncResult *result, gpointer opaque)
@@ -432,11 +499,13 @@ static void got_line(GObject *source, GAsyncResult *result, gpointer opaque)
         app->sample = sample;
         app->sampled = TRUE;
         if (!strcmp(sample.reason, "running")) {
-            for (unsigned i = 0; i < 3; ++i)
-                app->series[i][app->samples % HISTORY] = sample.metric[i];
+            for (unsigned i = 0; i < CHART_COUNT; ++i)
+                app->series[i][app->samples % HISTORY] = sample.metric[chart_metric[i]];
             ++app->samples;
         }
         show_sample(app);
+    } else {
+        accept_effort(app, line);
     }
     g_data_input_stream_read_line_async(app->input, G_PRIORITY_DEFAULT, NULL, got_line, app);
 }
@@ -473,10 +542,104 @@ static void stop(struct App *app)
 {
     if (app->stopped || app->waited) return;
     app->stopped = TRUE;
+    if (app->debounce) g_source_remove(app->debounce);
+    app->debounce = 0;
     app->request_us = g_get_monotonic_time();
     gtk_widget_set_sensitive(app->toggle, FALSE);
     update_clock(app);
     g_subprocess_send_signal(app->runner, SIGTERM);
+}
+
+static gboolean apply_effort(gpointer opaque)
+{
+    struct App *app = opaque;
+    app->debounce = 0;
+    if (!app->runner || app->stopped || app->pending) return G_SOURCE_REMOVE;
+
+    unsigned threads = selected_value(app, THREADS);
+    if (threads != app->active[THREADS]) {
+        app->replacing = TRUE;
+        stop(app);
+        return G_SOURCE_REMOVE;
+    }
+    unsigned cpu = selected_value(app, CPU), wakes = selected_value(app, WAKES);
+    unsigned mix = selected_value(app, MIX);
+    if (cpu == app->active[CPU] && wakes == app->active[WAKES] && mix == app->active[MIX])
+        return G_SOURCE_REMOVE;
+
+    char command[80];
+    unsigned id = ++app->revision;
+    gint size = g_snprintf(command, sizeof(command), "SET %u %u %u %u\n", id, cpu, wakes, mix);
+    GOutputStream *channel = g_subprocess_get_stdin_pipe(app->runner);
+    g_autoptr(GError) error = NULL;
+    /* Exactly one command can be outstanding on a private pipe. */
+    app->revision_us = g_get_monotonic_time();
+    if (!g_output_stream_write_all(channel, command, size, NULL, NULL, &error)) {
+        notice(app, error->message);
+        return G_SOURCE_REMOVE;
+    }
+    app->pending = id;
+    update_clock(app);
+    return G_SOURCE_REMOVE;
+}
+
+static void launch_failed(struct App *app, const char *message)
+{
+    notice(app, message);
+    gtk_button_set_label(GTK_BUTTON(app->toggle), "Start");
+    gtk_widget_set_sensitive(app->toggle, TRUE);
+    gtk_widget_set_sensitive(app->scales[MEMORY], TRUE);
+    gtk_widget_set_sensitive(app->copy, app->sampled);
+    set_text(app->state, "Idle");
+}
+
+static gboolean launch_runner(struct App *app)
+{
+    gint64 now = g_get_monotonic_time();
+    gint64 spent = (now - app->start_us + G_USEC_PER_SEC - 1) / G_USEC_PER_SEC;
+    gint64 remaining = app->seconds - (app->sampled ? spent : 0);
+    g_autoptr(GError) error = NULL;
+    if (remaining < 1) {
+        launch_failed(app, "Stopped at the 30-minute limit.");
+        return FALSE;
+    }
+    const char *argv[2 * CONTROL_COUNT + 7] = {
+        STRESS_RUNNER, "--headless", "--stream", "--control", "--duration",
+    };
+    g_autofree gchar *duration = g_strdup_printf("%lld", (long long)remaining);
+    argv[5] = duration;
+    g_autoptr(GPtrArray) values = g_ptr_array_new_with_free_func(g_free);
+    for (unsigned i = 0; i < CONTROL_COUNT; ++i) {
+        if (i != MEMORY || !app->sampled) app->active[i] = selected_value(app, i);
+        argv[6 + i * 2] = controls[i][3];
+        argv[7 + i * 2] = g_strdup_printf("%u", app->active[i]);
+        g_ptr_array_add(values, (gpointer)argv[7 + i * 2]);
+    }
+    app->runner = g_subprocess_newv(argv, G_SUBPROCESS_FLAGS_STDIN_PIPE |
+        G_SUBPROCESS_FLAGS_STDOUT_PIPE | G_SUBPROCESS_FLAGS_STDERR_PIPE, &error);
+    if (!app->runner) {
+        launch_failed(app, error->message);
+        return FALSE;
+    }
+    g_debug("Stress started runner (workers=%u)", app->active[THREADS]);
+    app->request_us = 0;
+    app->pending = app->revision = 0;
+    app->stopped = app->waited = app->eof = app->errors_eof = FALSE;
+    app->error_summary[0] = 0;
+    app->input = g_data_input_stream_new(g_subprocess_get_stdout_pipe(app->runner));
+    app->errors = g_data_input_stream_new(g_subprocess_get_stderr_pipe(app->runner));
+    g_data_input_stream_read_line_async(app->errors, G_PRIORITY_DEFAULT, NULL, got_error, app);
+    g_data_input_stream_read_line_async(app->input, G_PRIORITY_DEFAULT, NULL, got_line, app);
+    g_subprocess_wait_async(app->runner, NULL, runner_exited, app);
+    gtk_button_set_label(GTK_BUTTON(app->toggle), "Stop");
+    gtk_widget_set_sensitive(app->toggle, TRUE);
+    gtk_widget_set_sensitive(app->scales[MEMORY], FALSE);
+    gtk_widget_set_sensitive(app->copy, FALSE);
+    notice(app, NULL);
+    show_sample(app);
+    update_clock(app);
+    app->clock = g_timeout_add_seconds(1, update_clock, app);
+    return TRUE;
 }
 
 static void toggle(GtkButton *button, gpointer opaque)
@@ -484,48 +647,16 @@ static void toggle(GtkButton *button, gpointer opaque)
     (void)button;
     struct App *app = opaque;
     if (app->runner) {
+        app->replacing = FALSE;
         stop(app);
         return;
     }
     if (!app->described) return;
-    const char *argv[2 * CONTROL_COUNT + 6] = {
-        STRESS_RUNNER, "--headless", "--stream", "--duration",
-    };
-    g_autofree gchar *duration = g_strdup_printf("%u", app->seconds);
-    argv[4] = duration;
-    g_autoptr(GPtrArray) values = g_ptr_array_new_with_free_func(g_free);
-    for (unsigned i = 0; i < CONTROL_COUNT; ++i) {
-        app->active[i] = (unsigned)gtk_range_get_value(GTK_RANGE(app->scales[i]));
-        argv[5 + i * 2] = controls[i][3];
-        argv[6 + i * 2] = g_strdup_printf("%u", app->active[i]);
-        g_ptr_array_add(values, (gpointer)argv[6 + i * 2]);
-    }
-    g_autoptr(GError) error = NULL;
-    app->runner = g_subprocess_newv(argv,
-        G_SUBPROCESS_FLAGS_STDOUT_PIPE | G_SUBPROCESS_FLAGS_STDERR_PIPE, &error);
-    if (!app->runner) {
-        set_text(app->note, error->message);
-        return;
-    }
-    g_debug("Stress started runner (workers=%u)", app->active[THREADS]);
     app->start_us = g_get_monotonic_time();
-    app->request_us = 0;
-    app->sampled = app->stopped = app->waited = app->eof = app->errors_eof = FALSE;
-    app->error_summary[0] = 0;
+    app->sampled = FALSE;
     app->samples = 0;
     app->sample = (struct Sample){0};
-    app->input = g_data_input_stream_new(g_subprocess_get_stdout_pipe(app->runner));
-    app->errors = g_data_input_stream_new(g_subprocess_get_stderr_pipe(app->runner));
-    g_data_input_stream_read_line_async(app->errors, G_PRIORITY_DEFAULT, NULL, got_error, app);
-    g_data_input_stream_read_line_async(app->input, G_PRIORITY_DEFAULT, NULL, got_line, app);
-    g_subprocess_wait_async(app->runner, NULL, runner_exited, app);
-    gtk_button_set_label(GTK_BUTTON(app->toggle), "Stop");
-    gtk_widget_set_sensitive(app->editor, FALSE);
-    gtk_widget_set_sensitive(app->copy, FALSE);
-    set_text(app->note, "Effort is fixed until the run stops.");
-    show_sample(app);
-    update_clock(app);
-    app->clock = g_timeout_add_seconds(1, update_clock, app);
+    launch_runner(app);
 }
 
 static gboolean close_window(GtkWidget *widget, GdkEvent *event, gpointer opaque)
@@ -535,8 +666,24 @@ static gboolean close_window(GtkWidget *widget, GdkEvent *event, gpointer opaque
     struct App *app = opaque;
     if (!app->runner) return FALSE;
     app->closing = TRUE;
+    app->replacing = FALSE;
     stop(app);
     return TRUE;
+}
+
+static gboolean release_space(gpointer opaque)
+{
+    struct App *app = opaque;
+    app->key_release = 0;
+    app->space_down = FALSE;
+    if (gtk_widget_get_sensitive(app->toggle)) toggle(NULL, app);
+    return G_SOURCE_REMOVE;
+}
+
+static void cancel_space_release(struct App *app)
+{
+    if (app->key_release) g_source_remove(app->key_release);
+    app->key_release = 0;
 }
 
 static gboolean shortcut(GtkWidget *widget, GdkEventKey *event, gpointer opaque)
@@ -546,12 +693,14 @@ static gboolean shortcut(GtkWidget *widget, GdkEventKey *event, gpointer opaque)
     if (event->keyval != GDK_KEY_space) return FALSE;
     if (event->type == GDK_KEY_PRESS) {
         if (event->state & gtk_accelerator_get_default_mod_mask()) return FALSE;
+        cancel_space_release(app);
         app->space_down = TRUE;
         return TRUE;
     }
     if (!app->space_down) return FALSE;
-    app->space_down = FALSE;
-    if (gtk_widget_get_sensitive(app->toggle)) toggle(NULL, app);
+    /* X11 can send a release/press pair for autorepeat. Wait briefly
+     * for the paired press before committing a single shortcut action. */
+    if (!app->key_release) app->key_release = g_timeout_add(35, release_space, app);
     return TRUE;
 }
 
@@ -560,6 +709,7 @@ static gboolean forget_space(GtkWidget *widget, GdkEventFocus *event, gpointer o
     (void)widget;
     (void)event;
     struct App *app = opaque;
+    cancel_space_release(app);
     app->space_down = FALSE;
     return FALSE;
 }
@@ -573,7 +723,7 @@ static void copy_results(GtkButton *button, gpointer opaque)
     g_autoptr(GString) result = g_string_new("Brook Stress\n");
     for (unsigned i = 0; i < CONTROL_COUNT; ++i)
         g_string_append_printf(result, "%s: %u%s\n", controls[i][0], app->active[i], controls[i][2]);
-    g_string_append_printf(result, "Duration: %.2f s\n", sample->seconds);
+    g_string_append_printf(result, "Duration: %.2f s\n", app->run_seconds);
     for (unsigned i = TOTAL; i <= SWITCHES; ++i) {
         g_autofree gchar *value = format_value(sample->metric[i], units[i]);
         g_string_append_printf(result, "%s: %s\n", metrics[i], value);
@@ -583,7 +733,7 @@ static void copy_results(GtkButton *button, gpointer opaque)
     GtkClipboard *clipboard = gtk_widget_get_clipboard(app->window, GDK_SELECTION_CLIPBOARD);
     gtk_clipboard_set_text(clipboard, result->str, -1);
     gtk_clipboard_store(clipboard);
-    set_text(app->note, "Results copied.");
+    set_text(app->state, "Copied");
 }
 
 static gboolean update_theme(gpointer opaque)
@@ -617,6 +767,8 @@ static gboolean update_theme(gpointer opaque)
         ".stress button { min-height: 18px; padding: 4px 11px; background: transparent;"
         "  border: 1px solid alpha(@stress_ink,.19); border-radius: 7px; box-shadow: none; }"
         ".stress button.chip { border-radius: 14px; }"
+        ".stress button.chip.selected { border-color: @stress_accent; background: alpha(@stress_accent,.18); }"
+        ".stress button.chip.selected label { font-weight: 700; }"
         ".stress button:hover { background: alpha(@stress_accent,.13); }"
         ".stress button.primary { background: @stress_accent; border-color: @stress_accent; }"
         ".stress button.primary label { color: @stress_on_accent; font-weight: 700; }"
@@ -658,11 +810,31 @@ static void margins(GtkWidget *widget, unsigned horizontal, unsigned vertical)
     gtk_widget_set_margin_bottom(widget, vertical);
 }
 
-static void scale_changed(GtkRange *range, gpointer data)
+static void update_presets(struct App *app)
 {
+    for (unsigned p = 0; p < G_N_ELEMENTS(presets); ++p) {
+        gboolean selected = app->described;
+        for (unsigned i = 0; i < CONTROL_COUNT; ++i) {
+            if (selected_value(app, i) != app->setup[p][i])
+                selected = FALSE;
+        }
+        GtkStyleContext *context = gtk_widget_get_style_context(app->chips[p]);
+        if (selected) gtk_style_context_add_class(context, "selected");
+        else gtk_style_context_remove_class(context, "selected");
+    }
+}
+
+static void scale_changed(GtkRange *range, gpointer opaque)
+{
+    struct App *app = opaque;
     unsigned index = GPOINTER_TO_UINT(g_object_get_data(G_OBJECT(range), "index"));
+    GtkWidget *label = g_object_get_data(G_OBJECT(range), "value-label");
     g_autofree gchar *value = format_value(gtk_range_get_value(range), controls[index][2]);
-    set_text(GTK_WIDGET(data), value);
+    set_text(label, value);
+    if (app->scales[MEMORY]) {
+        update_presets(app);
+        queue_effort(app);
+    }
 }
 
 static void select_preset(GtkButton *button, gpointer opaque)
@@ -670,9 +842,11 @@ static void select_preset(GtkButton *button, gpointer opaque)
     struct App *app = opaque;
     unsigned index = button ? GPOINTER_TO_UINT(g_object_get_data(G_OBJECT(button), "preset")) : 0;
     if (!app->described) return;
-    for (unsigned i = 0; i < CONTROL_COUNT; ++i)
-        gtk_range_set_value(GTK_RANGE(app->scales[i]), app->setup[index][i]);
-    set_text(app->note, "Space starts or stops a run.");
+    for (unsigned i = 0; i < CONTROL_COUNT; ++i) {
+        if (i != MEMORY || !app->runner)
+            gtk_range_set_value(GTK_RANGE(app->scales[i]), app->setup[index][i]);
+    }
+    update_presets(app);
 }
 
 static GtkWidget *make_effort(struct App *app)
@@ -682,6 +856,7 @@ static GtkWidget *make_effort(struct App *app)
     for (unsigned i = 0; i < G_N_ELEMENTS(presets); ++i) {
         GtkWidget *button = gtk_button_new_with_label(preset_labels[i]);
         add_class(button, "chip");
+        app->chips[i] = button;
         g_object_set_data(G_OBJECT(button), "preset", GUINT_TO_POINTER(i));
         g_signal_connect(button, "clicked", G_CALLBACK(select_preset), app);
         gtk_box_pack_start(GTK_BOX(chips), button, FALSE, FALSE, 0);
@@ -706,10 +881,12 @@ static GtkWidget *make_effort(struct App *app)
         GtkWidget *hint = label(controls[i][1], 0, "muted");
         gtk_label_set_ellipsize(GTK_LABEL(hint), PANGO_ELLIPSIZE_END);
         gtk_label_set_max_width_chars(GTK_LABEL(hint), 34);
-        gtk_widget_set_tooltip_text(scale, controls[i][1]);
+        gtk_widget_set_tooltip_text(scale, i == MEMORY
+            ? "Set before starting a run. Limited to half of available RAM." : controls[i][1]);
         g_object_set_data(G_OBJECT(scale), "index", GUINT_TO_POINTER(i));
-        g_signal_connect(scale, "value-changed", G_CALLBACK(scale_changed), value);
-        scale_changed(GTK_RANGE(scale), value);
+        g_object_set_data(G_OBJECT(scale), "value-label", value);
+        g_signal_connect(scale, "value-changed", G_CALLBACK(scale_changed), app);
+        scale_changed(GTK_RANGE(scale), app);
         gtk_grid_attach(GTK_GRID(grid), name, 0, i, 1, 1);
         gtk_grid_attach(GTK_GRID(grid), scale, 1, i, 1, 1);
         gtk_grid_attach(GTK_GRID(grid), value, 2, i, 1, 1);
@@ -728,11 +905,22 @@ static GtkWidget *make_effort(struct App *app)
 static GtkWidget *chart(struct App *app, unsigned index)
 {
     GtkWidget *widget = gtk_drawing_area_new();
-    gtk_widget_set_hexpand(widget, TRUE);
-    gtk_widget_set_size_request(widget, 36, 19);
+    gtk_widget_set_size_request(widget, 92, 19);
     g_object_set_data(G_OBJECT(widget), "series", GUINT_TO_POINTER(index));
     g_signal_connect(widget, "draw", G_CALLBACK(draw_chart), app);
     return widget;
+}
+
+static void chart_allocation(GtkWidget *widget, GtkAllocation *allocation, gpointer opaque)
+{
+    (void)widget;
+    struct App *app = opaque;
+    int width = CLAMP(92 + (allocation->width - 560) * 108 / 160, 92, 220);
+    for (unsigned i = 0; i < CHART_COUNT; ++i) {
+        int current;
+        gtk_widget_get_size_request(app->chart[i], &current, NULL);
+        if (current != width) gtk_widget_set_size_request(app->chart[i], width, 19);
+    }
 }
 
 static GtkWidget *make_metrics(struct App *app)
@@ -742,26 +930,30 @@ static GtkWidget *make_metrics(struct App *app)
     GtkWidget *grid = gtk_grid_new();
     margins(grid, 12, 8);
     gtk_grid_set_column_spacing(GTK_GRID(grid), 10);
-    gtk_grid_set_row_spacing(GTK_GRID(grid), 3);
+    gtk_grid_set_row_spacing(GTK_GRID(grid), 4);
     gtk_box_pack_start(GTK_BOX(card), grid, TRUE, TRUE, 0);
-    gtk_grid_attach(GTK_GRID(grid), label("Live readout", 0, "section"), 0, 0, 2, 1);
-    gtk_grid_attach(GTK_GRID(grid), label("Last 60 s", 1, "muted"), 2, 0, 1, 1);
+    gtk_grid_attach(GTK_GRID(grid), label("Live readout", 0, "section"), 0, 0, 1, 1);
+    gtk_grid_attach(GTK_GRID(grid), label("Up to 60 s", 0, "muted"), 1, 0, 1, 1);
 
+    const unsigned rows[] = {1, 3, 4, 1, 2, 3, 4, 5};
     for (unsigned i = 0; i < METRIC_COUNT; ++i) {
-        unsigned row = i < 3 ? i + 1 : i == RAIN ? 6 : i - 2;
-        unsigned col = i < 3 || i == RAIN ? 0 : 3;
-        GtkWidget *name = label(metrics[i], 0, i == RAIN ? "section" : "muted");
+        gboolean left = i <= WAKE_TAIL || i == RAIN;
+        unsigned col = left ? 0 : 3;
+        GtkWidget *name = label(metrics[i], 0, "muted");
         app->values[i] = label("—", 1, "measure");
-        gtk_grid_attach(GTK_GRID(grid), name, col, row, 1, 1);
-        gtk_grid_attach(GTK_GRID(grid), app->values[i], col + (col == 0 ? 2 : 1), row, 1, 1);
-        if (i < 3) {
-            app->chart[i] = chart(app, i);
-            gtk_grid_attach(GTK_GRID(grid), app->chart[i], 1, row, 1, 1);
-        }
+        gtk_label_set_width_chars(GTK_LABEL(app->values[i]), left ? 8 : 10);
+        gtk_widget_set_hexpand(app->values[i], !left);
+        gtk_grid_attach(GTK_GRID(grid), name, col, rows[i], 1, 1);
+        gtk_grid_attach(GTK_GRID(grid), app->values[i], left ? 2 : 4, rows[i], 1, 1);
     }
-    gtk_grid_attach(GTK_GRID(grid), label("Per core", 0, "muted"), 0, 4, 1, 1);
-    app->cores = chart(app, 3);
-    gtk_grid_attach(GTK_GRID(grid), app->cores, 1, 4, 2, 1);
+    for (unsigned i = 0; i < CHART_COUNT; ++i) {
+        app->chart[i] = chart(app, i);
+        gtk_grid_attach(GTK_GRID(grid), app->chart[i], 1, rows[chart_metric[i]], 1, 1);
+    }
+    gtk_grid_attach(GTK_GRID(grid), label("Per core", 0, "muted"), 0, 2, 1, 1);
+    app->cores = chart(app, CORE_BARS);
+    gtk_grid_attach(GTK_GRID(grid), app->cores, 1, 2, 2, 1);
+    g_signal_connect(app->window, "size-allocate", G_CALLBACK(chart_allocation), app);
     return card;
 }
 
@@ -807,6 +999,7 @@ int main(int argc, char **argv)
     if (argc == 2 && !strcmp(argv[1], "--self-test")) return self_test();
     g_set_prgname("org.brook.GlassStress");
     gtk_init(&argc, &argv);
+    signal(SIGPIPE, SIG_IGN);
     struct App app = { .selection = G_MAXUINT64 };
     app.described = describe(&app);
     app.window = gtk_window_new(GTK_WINDOW_TOPLEVEL);
@@ -847,17 +1040,18 @@ int main(int argc, char **argv)
     app.editor = make_effort(&app);
     gtk_box_pack_start(GTK_BOX(content), app.editor, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(content), make_metrics(&app), FALSE, FALSE, 0);
-    app.note = label(app.described ? "Space starts or stops a run." : "Could not read the Stress runner settings.",
-                     0, "muted");
+    app.note = label("", 0, "muted");
+    gtk_widget_set_no_show_all(app.note, TRUE);
+    notice(&app, app.described ? NULL : "Could not read the Stress runner settings.");
     gtk_label_set_ellipsize(GTK_LABEL(app.note), PANGO_ELLIPSIZE_END);
     GtkWidget *footer = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
-    GtkWidget *footer_text = label("Rain follows load. Set /tmp/brook-glass-rain to override.", 0, "muted");
+    GtkWidget *footer_text = label("Rain follows load · /tmp/brook-glass-rain overrides", 0, "muted");
     gtk_label_set_ellipsize(GTK_LABEL(footer_text), PANGO_ELLIPSIZE_END);
     gtk_box_pack_start(GTK_BOX(footer), footer_text, TRUE, TRUE, 0);
     app.copy = gtk_button_new_with_label("Copy results");
     gtk_box_pack_start(GTK_BOX(footer), app.copy, FALSE, FALSE, 0);
-    gtk_box_pack_end(GTK_BOX(content), footer, FALSE, FALSE, 0);
-    gtk_box_pack_end(GTK_BOX(content), app.note, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(content), app.note, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(content), footer, FALSE, FALSE, 0);
     gtk_widget_set_sensitive(app.copy, FALSE);
     gtk_widget_set_sensitive(app.toggle, app.described);
     gtk_widget_set_sensitive(app.editor, app.described);
@@ -879,6 +1073,7 @@ int main(int argc, char **argv)
     guint theme_clock = g_timeout_add_seconds(1, update_theme, &app);
     gtk_widget_show_all(app.window);
     gtk_main();
+    cancel_space_release(&app);
     g_source_remove(theme_clock);
     if (app.manager) brook_glass_material_v1_destroy(app.manager);
     g_object_unref(app.style);

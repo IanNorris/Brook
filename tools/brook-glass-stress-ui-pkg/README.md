@@ -1,15 +1,17 @@
 # Stress
 
 Open **Stress** in the System category. Space starts or stops the selected
-workload. The controls are locked during a run. The runner ramps up over one
-second, checks the memory budget against current MemAvailable, and enforces
-a 30-minute limit. Closing the window requests Stop and waits for the runner
-to reap the worker processes.
+workload. CPU load, Wakeups and Mix apply during the run. Threads changes
+reap and replace the worker pool without resetting the 30-minute limit.
+Memory is fixed for the run. The runner ramps up over one second and checks
+the memory budget against current MemAvailable. Closing the window requests
+Stop and waits for the runner to reap the worker processes.
 
 The UI launches the packaged headless runner directly and reads its JSON
 samples. `brook-glass-stress --describe` supplies the presets and machine
-limits. The CPU and two wake charts retain one minute of samples. CPU is
-system utilisation, and the core bars are in CPU ID order. Runnable is the
+limits. The CPU, two wake charts and applied rain chart retain one minute
+of samples. CPU is system utilisation, and the core bars are in CPU ID order.
+Wake percentiles in each sample describe the current worker pool. Runnable is the
 exported process count. The scheduler ready-queue depth has its own field.
 Rain is the intensity most recently reported by Glass. Missing measurements
 display as an em dash.
