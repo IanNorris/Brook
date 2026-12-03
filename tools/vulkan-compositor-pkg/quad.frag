@@ -35,18 +35,23 @@ vec4 glass_backdrop() {
 // Water on the outside of a frosted pane seen from a dim room. Three kinds
 // of static drop: a faint mist of micro-beads, the main beads (long-tailed
 // sizes, slightly irregular, flattened and bottom-heavy) and a few large
-// drops; and drops that slide down in eased two-second strides with a short
-// tail, leaving a thin cleared streak and a few tiny beads, and absorbing
-// the beads they run over. Each drop is a small clear lens: it removes most
-// of the glass tint and shows the sharp capture (atlas mip 0), flipped and
-// minified about its centre, with a thin dark rim (heavier below) and a
-// soft highlight at the upper left. Rain changes only the glass part of a
-// pixel: content drawn over the tint in the same layer keeps its weight.
-// Positions are desktop pixels (one sheet behind every glass surface);
-// every timed pattern divides 256 s (the renderer wraps rainTime there).
+// drops; and trickles: drops that swell until they break away and run down
+// a meandering channel in stick-slip darts, taking the beads in their way
+// and leaving a wet film that breaks up into a string of tiny beads, until
+// they run off the screen (rain_lane). Each drop is a small clear lens: it
+// removes most of the glass tint and shows the sharp capture (atlas mip 0)
+// about its centre, with a thin dark rim (heavier below) and a small glint
+// at the upper left. Rain changes only the glass part of a pixel: content
+// drawn over the tint in the same layer keeps its weight. Positions are
+// desktop pixels (one sheet behind every glass surface); the picture is a
+// function of the pixel, rainTime and rainIntensity alone, and every timed
+// pattern divides 256 s (the renderer wraps rainTime there).
 vec4 source_at(uvec2 u);
-struct RainHit { vec2 d; float l; vec2 c; float r; float cov; float clear; float shade; };
+struct RainHit { vec2 d; float l; vec2 c; float r; float cov; float clear; float shade; float mover; float when; };
 // d: offset in the drop's own frame (highlight, lower rim); l: shaped distance (edge at 1).
+// mover: 0 a drop at rest; 1 the lane's runner, 2 its streak; +2 the film either leaves
+// (3, 4); +4 the upper part of its own tail (5, 6: no glint there). when: the cycle time
+// the runner or streak is (was) at this place (rain_mover_content).
 
 // Mixing hash of a lattice key: four 8-bit uniforms in [0,1).
 vec4 rain_rand(uvec3 k){
@@ -57,59 +62,145 @@ vec4 rain_rand(uvec3 k){
 uvec3 rain_key(vec2 cell,uint salt){return uvec3(uvec2(ivec2(cell)+ivec2(65536)),salt);}
 // Coverage of a unit-radius shape of r pixels at shaped distance l (1 px edge).
 float rain_cover(float l,float r){return clamp((1.0-l)*r+0.5,0.0,1.0);}
-void rain_take(inout RainHit best,vec2 d,float l,vec2 c,float r,float clear,float shade){
+void rain_take(inout RainHit best,vec2 d,float l,vec2 c,float r,float clear,float shade,float mover,float when){
     const float cov=rain_cover(l,r);
-    if(cov>0.0 && (best.cov<=0.0 || r>best.r))best=RainHit(d,l,c,r,cov,clear,shade);
+    if(cov>0.0 && (best.cov<=0.0 || r>best.r))best=RainHit(d,l,c,r,cov,clear,shade,mover,when);
+}
+void rain_take(inout RainHit best,vec2 d,float l,vec2 c,float r,float clear,float shade){
+    rain_take(best,d,l,c,r,clear,shade,0.0,0.0);
 }
 
-// One slider lane (a column of width lane): a 32-second cycle per column
-// from its own phase. The drop lands, rests, takes up to eight eased
-// two-second strides (some are pauses), stops, and dries in place; its
-// streak and trail are gone before the cycle ends.
-struct Lane { float x0,y0,amp,start,strides,stop,dry,land,speed,cycle,s,since0,present,column,lane; vec2 w,wp; uint salt; };
-Lane rain_lane(float px,float lane,float scale,uint salt,float density,float t,float height){
-    Lane L;L.salt=salt;L.lane=lane;L.column=floor(px/lane);
-    const float phase=rain_rand(rain_key(vec2(L.column,0.0),salt)).x;
-    const float life=t/32.0+phase;
+// One trickle lane (a column of width lane). Its channel, the meandering
+// path water takes down the pane, belongs to the column and never changes,
+// so every runner of the lane reuses it. A 32-second cycle per column from
+// its own phase: a drop lands and swells for 4-7 s, breaks away and runs
+// down the channel in three to six stick-slip steps (a slow creep, then a
+// dart that eases out), then gathers speed and runs off the bottom of the
+// screen. Half of the steps have a bead waiting just below the place the
+// runner sticks: it creeps into the bead, takes it and darts. Behind it the
+// channel stays wet: a thin film that breaks up, within a second or two,
+// into a string of tiny beads that dry over 3-15 s. In heavy rain a thin
+// fast streak follows down the same channel late in the cycle and takes
+// what is left of the string. The motion is in closed form both ways (where
+// the runner is at a time, when it passed a place), so nothing loops, and
+// everything a cycle draws is gone before it ends.
+struct Lane { float column,lane,scale,cycle,s,since0,present,x0,amp,y0,R,land,start,P,D,stopT,stopY,vmax,streak,ts,tv,ty,sr; vec2 w,wp; uint salt; };
+struct Step { vec4 k; float n,t0,t1,y0,y1,a; };       // times and travels in step units
+const float RAIN_CREEP=0.08;                           // share of a step's travel made while it sticks
+const float RAIN_RUNOFF=0.5;                           // seconds to gather speed for the run off the screen
+// Knot n of a run (n = 0 .. steps): x and y jitter its time and travel (the
+// run starts at knot 0, unjittered), z sets the speed of the slip that
+// follows, and w < 0.5 puts a bead below it. The time's jitter leans on the
+// travel's, so a long step is not also a short one in time: no step asks
+// for more than about 190 px/s over its whole length.
+vec4 rain_knot(Lane L,float n){
+    vec4 k=rain_rand(rain_key(vec2(L.column,L.cycle*16.0+n),L.salt+0xe1u));
+    k.x=mix(k.x,k.y,0.6);
+    if(n<0.5)k.xy=vec2(0.0);
+    return k;
+}
+Lane rain_lane(float px,float lane,float scale,uint salt,float density,float fast,float t,float height){
+    Lane L;L.salt=salt;L.lane=lane;L.scale=scale;L.column=floor(px/lane);
+    const vec4 c=rain_rand(rain_key(vec2(L.column,0.0),salt));
+    const float life=t/32.0+c.x;
     L.cycle=mod(floor(life),8.0);                       // 256 s / 32 s
     L.s=fract(life)*32.0;
     L.since0=t-L.s;                                     // rainTime at the cycle's start
     const vec4 a=rain_rand(rain_key(vec2(L.column,L.cycle),salt+0x3du));
     const vec4 b=rain_rand(rain_key(vec2(L.column,L.cycle),salt+0x95u));
+    const vec4 e=rain_rand(rain_key(vec2(L.column,L.cycle),salt+0xc3u));
+    L.x0=(L.column+0.5+0.3*(c.y-0.5))*lane;L.amp=(2.5+3.5*c.z)*scale;
+    L.w=vec2(0.043,0.117)/scale;L.wp=vec2(c.z,c.w)*6.2831853;
     L.present=smoothstep(a.x,a.x+0.06,density);
-    L.land=a.y*6.0;L.start=L.land+1.0+3.0*a.z;L.strides=3.0+floor(5.0*a.w);
-    L.stop=L.start+2.0*L.strides;L.dry=L.stop+2.0+2.0*b.x;   // dry + streak fade <= 30 s
-    L.speed=(18.0+30.0*b.y)*scale;
+    L.land=3.0*a.y;L.start=L.land+4.0+3.0*a.z;         // breaks away at 4-10 s
+    const float steps=3.0+floor(4.0*a.w);
+    L.P=0.9+0.4*b.x;L.D=(70.0+50.0*b.y)*scale;         // a step: about a second and 70-120 px
     L.y0=(b.z*1.1-0.1)*height;
-    L.amp=(2.0+5.0*b.w)*scale;L.x0=(L.column+0.5)*lane;
-    L.w=vec2(0.043,0.117)/scale;L.wp=vec2(b.z,b.w)*6.2831853;
+    L.R=mix(5.5,9.5,b.w)*scale*L.present;              // 11-19 px wide drops
+    const vec4 k=rain_knot(L,steps);
+    L.stopT=L.start+L.P*(steps+0.6*k.x);L.stopY=L.D*(steps+0.6*k.y);   // <= 18.6 s; off the screen by 22 s
+    L.vmax=(330.0+120.0*k.z)*scale;
+    L.streak=smoothstep(e.x,e.x+0.06,fast);
+    L.ts=22.5+4.5*e.y;L.tv=(460.0+240.0*e.z)*scale;L.ty=-0.06*height;   // off the screen by 29.6 s
+    L.sr=(3.2+1.2*e.w)*scale*L.streak;
     return L;
 }
-float rain_lane_x(Lane L,float y){return L.x0+L.amp*(sin(y*L.w.x+L.wp.x)+0.5*sin(y*L.w.y+L.wp.y));}
-// Travel at cycle time s, and when (cycle time) the drop passed travel `want` (-1: not yet / never).
-float rain_lane_travel(Lane L,float s,float want,out float passed){
-    float travel=0.0;passed=-1.0;
-    for(int i=0;i<8;++i){
-        if(float(i)>=L.strides)break;
-        const float t0=L.start+2.0*float(i);
-        const vec4 k=rain_rand(rain_key(vec2(L.column,L.cycle*8.0+float(i)),L.salt+0xe1u));
-        const float stride=k.x<0.3?0.0:(0.5+0.8*k.y)*L.speed*2.0;
-        if(passed<0.0 && want>=travel && want<travel+stride)passed=t0+2.0*(want-travel)/stride;
-        travel+=stride*smoothstep(t0,t0+2.0,s);
+// The channel: straight falls joined by short sideways jogs at uneven
+// intervals (the slow drift also bends the phase of the jogs).
+float rain_lane_x(Lane L,float y){
+    const float m=sin(y*L.w.x*0.37+L.wp.y);
+    const vec2 s=sin(y*L.w+L.wp+vec2(1.7,2.9)*m);
+    const vec2 k=smoothstep(-0.8,0.8,s)*2.0-1.0;
+    return L.x0+L.amp*(0.7*k.x+0.3*k.y+0.5*m);
+}
+// The step holding v, a time (travel false) or a travel in step units; 0 <= v < the run's end.
+Step rain_step(Lane L,float v,bool travel){
+    const float n0=floor(v);
+    const vec4 k0=rain_knot(L,n0);
+    const bool before=v<n0+0.6*(travel?k0.y:k0.x);
+    const vec4 k1=rain_knot(L,before?n0-1.0:n0+1.0);
+    const vec4 A=before?k1:k0,B=before?k0:k1;
+    Step S;S.k=A;S.n=before?n0-1.0:n0;
+    S.t0=S.n+0.6*A.x;S.t1=S.n+1.0+0.6*B.x;S.y0=S.n+0.6*A.y;S.y1=S.n+1.0+0.6*B.y;
+    // The slip covers the step's travel at 150-240 px/s on average (240-310
+    // after taking a bead; the peak is 1.4 times that, under 15 px a frame
+    // at 30 Hz); the rest of the step's time is the stick.
+    const float rate=(A.w<0.5?240.0+70.0*A.z:150.0+90.0*A.z)*L.scale;
+    S.a=clamp(1.0-(S.y1-S.y0)*L.D/(rate*(S.t1-S.t0)*L.P),0.05,0.92);
+    return S;
+}
+// A step's travel (0-1) over its time f (0-1): the creep while it sticks
+// (f < a), then the slip: a quick start and a longer ease out, 1-(1-x^1.5)^2.
+float rain_ease(float f,float a,out float slope){
+    if(f<a){slope=RAIN_CREEP/a;return RAIN_CREEP*f/a;}
+    const float x=(f-a)/(1.0-a),u=1.0-x*sqrt(x);
+    slope=(1.0-RAIN_CREEP)*3.0*sqrt(x)*u/(1.0-a);
+    return RAIN_CREEP+(1.0-RAIN_CREEP)*(1.0-u*u);
+}
+float rain_ease_inverse(float g,float a){
+    if(g<RAIN_CREEP)return a*g/RAIN_CREEP;
+    const float y=clamp((g-RAIN_CREEP)/(1.0-RAIN_CREEP),0.0,1.0);
+    return a+(1.0-a)*pow(1.0-sqrt(1.0-y),1.0/1.5);
+}
+// The runner's travel at cycle time s, its speed (px/s) and its step (n < 0: not in one).
+float rain_travel(Lane L,float s,out float speed,out Step S){
+    speed=0.0;S=Step(vec4(1.0),-1.0,0.0,1.0,0.0,1.0,0.5);
+    if(s<=L.start)return 0.0;
+    if(s>=L.stopT){
+        const float x=s-L.stopT;
+        speed=L.vmax*x*(x+2.0*RAIN_RUNOFF)/((x+RAIN_RUNOFF)*(x+RAIN_RUNOFF));
+        return L.stopY+L.vmax*x*x/(x+RAIN_RUNOFF);
     }
-    if(passed>L.s)passed=-1.0;
-    return travel;
+    const float v=(s-L.start)/L.P;
+    S=rain_step(L,v,false);
+    float slope;const float e=rain_ease((v-S.t0)/(S.t1-S.t0),S.a,slope),len=(S.y1-S.y0)*L.D;
+    speed=len*slope/((S.t1-S.t0)*L.P);
+    return S.y0*L.D+len*e;
 }
-float rain_lane_radius(Lane L,float scale){
-    const float b=rain_rand(rain_key(vec2(L.column,L.cycle),L.salt+0x77u)).x;
-    return mix(4.0,8.5,b)*scale*L.present;             // 8-17 px wide drops
+// The cycle time at which the runner passes travel want (it may be still to come; -1: never), and that step.
+float rain_passed(Lane L,float want,out Step S){
+    S=Step(vec4(1.0),-1.0,0.0,1.0,0.0,1.0,0.5);
+    if(want<0.0)return -1.0;
+    if(want>=L.stopY){
+        const float x=(want-L.stopY)/L.vmax;
+        return L.stopT+0.5*(x+sqrt(x*x+4.0*x*RAIN_RUNOFF));
+    }
+    const float v=want/L.D;
+    S=rain_step(L,v,true);
+    return L.start+L.P*(S.t0+(S.t1-S.t0)*rain_ease_inverse((v-S.y0)/(S.y1-S.y0),S.a));
 }
-// Has the lane's drop run over a bead at c that landed at rainTime landed?
-bool rain_absorbed(Lane L,vec2 c,float br,float landed,float scale){
-    if(L.present<=0.0 || floor(c.x/L.lane)!=L.column)return false;
-    float passed;rain_lane_travel(L,L.s,c.y-L.y0,passed);
-    if(passed<0.0 || L.since0+passed<landed)return false;
-    return abs(c.x-rain_lane_x(L,c.y))<rain_lane_radius(L,scale)+br;
+// What the lane's runner has left of a bead at c (a scale for its radius
+// br; size is its radius at full growth) that landed at rainTime landed:
+// nothing once the runner touches it, and a new one gathers there after. A
+// drop larger than the runner stays as it is: the water runs through it.
+// (Its radius must not change with the pass: beside text that would flip
+// the whole-drop content rule and the drop would pop.)
+float rain_left(Lane L,vec2 c,float br,float size,float landed){
+    if(L.present<=0.0 || floor(c.x/L.lane)!=L.column)return 1.0;
+    Step S;const float passed=rain_passed(L,c.y-L.y0-0.6*(L.R+br),S);
+    if(passed<0.0 || passed>L.s || L.since0+passed<landed || size>0.9*L.R)return 1.0;
+    if(abs(c.x-rain_lane_x(L,c.y))>=L.R+br)return 1.0;
+    return smoothstep(passed+2.0,passed+9.0,L.s);       // whole again by 31 s
 }
 
 // Static drops: at most one per cell, centred anywhere in it, with radius
@@ -117,7 +208,7 @@ bool rain_absorbed(Lane L,vec2 c,float br,float landed,float scale){
 // that can cover it. 64-second lives from each cell's phase: a drop lands,
 // rests, and evaporates over the last part of its life.
 void rain_bead(inout RainHit best,vec2 p,vec2 g,float cell,uint salt,float density,float rMin,float rMax,float tail,
-               float clear,float shade,float t,Lane L,float scale){
+               float clear,float shade,float t,Lane L){
     const float phase=rain_rand(rain_key(g,salt)).x;
     const float life=t/64.0+phase;
     const float cycle=mod(floor(life),4.0);             // 256 s / 64 s
@@ -126,12 +217,16 @@ void rain_bead(inout RainHit best,vec2 p,vec2 g,float cell,uint salt,float densi
     if(present<=0.0)return;
     const vec4 b=rain_rand(rain_key(g,salt+0xa7u+uint(cycle)*0x1000u));
     const float age=fract(life);
-    const float r=mix(rMin,rMax,pow(b.x,tail))*present*smoothstep(0.0,0.006,age)*(1.0-smoothstep(0.55+0.3*b.y,1.0,age));
+    const float size=mix(rMin,rMax,pow(b.x,tail))*present;
+    float r=size*smoothstep(0.0,0.006,age)*(1.0-smoothstep(0.55+0.3*b.y,1.0,age));
     if(r<0.45)return;
     const vec2 c=(g+a.zw)*cell;
+    if(dot(p-c,p-c)>3.0*r*r || (best.cov>0.0 && r<=best.r))return;
+    if(shade>0.0){
+        r*=rain_left(L,c,r,size,t-age*64.0);
+        if(r<0.45)return;
+    }
     vec2 d=(p-c)/r;
-    if(dot(d,d)>3.0 || (best.cov>0.0 && r<=best.r))return;
-    if(shade>0.0 && rain_absorbed(L,c,r,t-age*64.0,scale))return;
     // Gravity: a round, wider, heavier lower half and a narrower, flatter
     // upper half; 1.15-1.35 times taller than wide, per drop. A faint
     // irregularity (low harmonics of the angle) on the larger kinds.
@@ -146,46 +241,94 @@ void rain_bead(inout RainHit best,vec2 p,vec2 g,float cell,uint salt,float densi
     rain_take(best,d,length(d),c,r,clear,shade);
 }
 void rain_beads(inout RainHit best,vec2 p,float cell,uint salt,float density,float rMin,float rMax,float tail,
-                float clear,float shade,float t,Lane L,float scale){
+                float clear,float shade,float t,Lane L){
     if(density<=0.0)return;
     const vec2 f=p/cell,g=floor(f),side=vec2(fract(f.x)<0.5?-1.0:1.0,fract(f.y)<0.5?-1.0:1.0);
     for(int i=0;i<4;++i)
-        rain_bead(best,p,g+side*vec2(float(i&1),float(i>>1)),cell,salt,density,rMin,rMax,tail,clear,shade,t,L,scale);
+        rain_bead(best,p,g+side*vec2(float(i&1),float(i>>1)),cell,salt,density,rMin,rMax,tail,clear,shade,t,L);
 }
 
-void rain_slider(inout RainHit best,inout float wake,vec2 p,Lane L,float scale){
-    if(L.present<=0.0 || L.s<L.land || L.s>=L.dry+5.0)return;
-    float passed;const float want=p.y-L.y0;
-    const float y=L.y0+rain_lane_travel(L,L.s,want,passed);
-    const float grow=smoothstep(L.land,L.land+0.4,L.s),shrink=1.0-smoothstep(L.stop,L.dry,L.s);
-    const float r=rain_lane_radius(L,scale)*grow*shrink;
-    if(r>=0.5){
-        const vec2 c=vec2(rain_lane_x(L,y),y);
-        // A teardrop 1.6-2 times taller than wide: a round lower half and a
-        // tail of t radii narrowing to a point up into the streak.
-        const float tl=2.2+0.8*rain_rand(rain_key(vec2(L.column,L.cycle),L.salt+0x77u)).y;
-        vec2 d=(p-c)/r;
-        if(d.y<0.0){
-            const float u=-d.y/tl,hw=max((1.0-u)*(1.0+0.8*u),1e-3);
-            rain_take(best,vec2(d.x/hw,-2.0*u),max(u,abs(d.x)/hw),c,r,0.9,1.0);
-        }else rain_take(best,d,length(d),c,r,0.9,1.0);
+// A running drop of radius r at c: bead-shaped at rest, drawn out into a
+// teardrop with a tail of up to three radii as it gathers speed (stretch 0-1).
+// The drop and the film behind it are one body of water on one path: above
+// its centre the drop is drawn about cx, the channel's x at the pixel's own
+// row, so the tail bends with the channel exactly as the film does; and
+// where a film of half-width film (px) follows at that row, the tail is no
+// narrower than the film, has no end of its own, and takes the film's
+// shading (filmShade) towards its top, so the one runs into the other.
+void rain_head(inout RainHit best,vec2 p,vec2 c,float cx,float film,float filmShade,float r,float stretch,float clear,float shade,float mover,float when){
+    if(r<0.5)return;
+    vec2 d=(p-c)/r;
+    if(d.y<0.0){
+        const float tl=1.25+1.75*stretch,u=-d.y/tl;
+        if(u>=1.0)return;
+        const float f=film/r,joined=smoothstep(0.0,0.15,f);
+        const float hw=max(max(mix(sqrt(1.0-u*u),(1.0-u)*(1.0+0.8*u),stretch),f),1e-3);
+        const float x=(p.x-cx)/(r*hw),t=joined*smoothstep(0.5,1.0,u);
+        rain_take(best,vec2(x,mix(-2.0*u,0.3,t)),max(u*(1.0-joined),abs(x)),c,r,mix(clear,0.55,t),mix(shade,filmShade,t),mover+(u>0.5?4.0:0.0),when);
+    }else{
+        d.y/=1.3-0.25*stretch;
+        rain_take(best,d,length(d),c,r,clear,shade,mover,when);
     }
-    // Behind the drop: a thin cleared streak fading over 3-5 s, and a few tiny beads.
-    if(passed<0.0 || p.y>y-0.8*r)return;
+}
+void rain_runner(inout RainHit best,inout float wake,vec2 p,Lane L,float scale){
+    const float wx=rain_lane_x(L,p.y),dx=p.x-wx;
+    float ys=-1e6;
+    if(L.streak>0.0 && L.s>L.ts){
+        // The streak: a small fast drop on a thin tail that fades in about a second.
+        ys=L.ty+L.tv*(L.s-L.ts);
+        const float hw=p.y<ys?(0.6*L.sr+0.4*scale*L.streak)*(1.0-smoothstep(0.05,1.1,(ys-p.y)/L.tv)):0.0;
+        rain_head(best,p,vec2(rain_lane_x(L,ys),ys),wx,hw,1.5,L.sr,1.0,0.9,1.0,2.0,L.s);
+        if(hw>0.3*scale)                                    // lit like a bead of the string
+            rain_take(best,vec2(dx/hw,0.3),abs(dx)/hw,vec2(wx,p.y),hw,0.55,1.5,4.0,L.ts+(p.y-L.ty)/L.tv);
+    }
+    if(L.present<=0.0 || L.s<L.land)return;
+    float speed;Step S;
+    const float y=L.y0+rain_travel(L,L.s,speed,S);
+    // The drop lands as a bead, swells until it breaks away, and swells
+    // again for a moment with each bead it takes.
+    float r=L.R*smoothstep(L.land,L.land+0.2,L.s)*mix(0.5,1.0,smoothstep(L.land,L.start,L.s));
+    if(S.n>=0.0 && S.k.w<0.5){
+        const float f=((L.s-L.start)/L.P-S.t0)/(S.t1-S.t0);
+        r*=1.0+0.16*smoothstep(S.a,S.a+0.06,f)*(1.0-smoothstep(S.a+0.2,1.0,f));
+    }
+    const float want=p.y-L.y0;
+    const float passed=rain_passed(L,want,S);
+    // Behind the runner: the wet film, rounded off where the run began and
+    // breaking up at a time that varies along the channel.
+    const bool behind=passed>=0.0 && passed<=L.s && p.y<=y;
     const float since=L.s-passed;
-    const vec4 e=rain_rand(rain_key(vec2(L.column*64.0+L.cycle,floor(want/(6.0*scale))),L.salt+0x2bu));
-    const float fade=L.present*(1.0-smoothstep(0.0,3.0+2.0*e.y,since));
-    const float hw=0.32*rain_lane_radius(L,scale)+0.6*scale;
-    const float wx=rain_lane_x(L,p.y);
-    wake=max(wake,0.6*fade*(1.0-smoothstep(hw-0.8*scale,hw+0.8*scale,abs(p.x-wx))));
-    if(e.x>0.28)return;
-    const float spacing=6.0*scale,slot=floor(want/spacing);
-    const float by=L.y0+(slot+0.25+0.5*e.z)*spacing;
-    const vec2 bc=vec2(rain_lane_x(L,by)+(e.w-0.5)*3.0*scale,by);
-    const float br=(0.8+0.9*e.z)*scale*L.present*(1.0-smoothstep(1.0,3.0+2.0*e.y,since));
+    const float breakup=0.6+0.7*(1.0+sin(want*0.19/scale+L.wp.y));
+    const float wet=0.42*L.R+0.5*scale*L.present,dried=smoothstep(breakup,breakup+0.6,since);
+    const float hw=behind?wet*sqrt(min(want/max(wet,1e-3),1.0))*(1.0-dried):0.0;
+    // Once it has left its place the drop leans into the channel (see rain_head).
+    const float hx=rain_lane_x(L,y);
+    rain_head(best,p,vec2(hx,y),mix(hx,wx,smoothstep(0.0,0.5*L.R,y-L.y0)),hw,1.0,r,smoothstep(20.0*scale,260.0*scale,speed),0.9,1.0,1.0,L.s);
+    // A bead waiting below the knot of this pixel's step, until the runner darts.
+    if(S.n>=0.0 && S.k.w<0.5 && L.s<L.start+L.P*(S.t0+S.a*(S.t1-S.t0))){
+        const float fr=(2.2+4.8*S.k.w)*scale*L.present*smoothstep(0.3*S.n,0.3*S.n+2.5,L.s);
+        const float fy=L.y0+L.D*(S.y0+RAIN_CREEP*(S.y1-S.y0))+1.3*L.R+1.2*fr-2.0*scale;   // they touch as the stick ends
+        const vec2 fc=vec2(rain_lane_x(L,fy)+(S.k.z-0.5)*0.9*L.R,fy);
+        vec2 d=(p-fc)/max(fr,0.5);
+        d.y/=d.y>0.0?1.35:1.2;
+        if(fr>=0.5)rain_take(best,d,length(d),fc,fr,0.85,1.0);
+    }
+    if(!behind)return;
+    // The film, and the string of beads it leaves.
+    if(hw>0.3*scale)rain_take(best,vec2(dx/hw,0.3),abs(dx)/hw,vec2(wx,p.y),hw,0.55,1.0,3.0,passed);
+    wake=max(wake,0.4*L.present*(1.0-smoothstep(3.0,9.0,since))*(1.0-smoothstep(0.5*L.R,L.R,abs(dx))));
+    const float spacing=11.0*scale,slot=floor(want/spacing);
+    const vec4 e=rain_rand(rain_key(vec2(L.column*64.0+L.cycle,slot),L.salt+0x2bu));
+    const float by=L.y0+(slot+0.36+0.28*e.z)*spacing;
+    if(e.x>0.62 || by<ys)return;
+    const vec2 bc=vec2(rain_lane_x(L,by)+(e.w-0.5)*2.4*scale,by);
+    const float life=3.0+9.0*e.y+3.0*e.w;               // the larger last longer
+    // (three quarters of its size until the film dries, so it comes out of the film rather than sitting in it)
+    const float br=(1.2+2.2*e.y*sqrt(e.y))*scale*L.present*smoothstep(0.0,0.5,since)*(0.75+0.25*dried)*
+                   (1.0-smoothstep(0.6*life,life,since))*(1.0-smoothstep(27.0,30.5,L.s));
     if(br<0.5)return;
     const vec2 d=(p-bc)/br;
-    rain_take(best,d,length(d),bc,br,0.75,0.6);
+    rain_take(best,d,length(d),bc,br,0.8,1.6);        // shade > 1: a bead of the string
 }
 
 // The plain glass tint around a layer pixel: the nearby texel of lowest
@@ -211,6 +354,7 @@ float rain_content(float a,float ta){
 // about 3 px, sampled on two rings: a drop that touches text or an icon fades
 // as a whole, so the water reads as behind the content and glyph edges never
 // cut shapes out of it.
+// Content is any layer alpha above the glass tint (text, icons, hairlines, any other UI): nothing here knows what it is.
 float rain_drop_content(vec2 c,float r,float ta,float scale){
     const ivec2 hi=ivec2(q.dstSize)-1;
     float m=rain_content(source_at(uvec2(clamp(ivec2(c)-q.dst,ivec2(0),hi))).a,ta);
@@ -221,6 +365,27 @@ float rain_drop_content(vec2 c,float r,float ta,float scale){
             const ivec2 at=ivec2(c+rr*vec2(cos(a),sin(a)));
             m=max(m,rain_content(source_at(uvec2(clamp(at-q.dst,ivec2(0),hi))).a,ta));
         }
+    }
+    return m;
+}
+// The same rule for water that moves (the lane's runner, or its streak), as
+// a share hidden, 0-1. A runner that hid only while it touched content would
+// blink in the gaps between rows of text, so it is hidden by what it touches
+// over 0.12 s either side of the time `when`: wholly while it touches, three
+// quarters 40 ms before or after, and so on down. It is gone before it
+// reaches the content, comes back over about 150 ms once it is clear, and
+// stays hidden through a gap it crosses faster than that. The disk is the
+// runner's largest (it swells as it takes a bead), so the test does not
+// change with its size. A film is hidden as its runner was when it laid
+// that part.
+float rain_mover_content(Lane L,bool streak,float when,float ta,float scale){
+    float m=0.0;
+    for(int i=-3;i<=3;++i){
+        const float s=when+0.04*float(i);
+        float speed;Step S;
+        const float y=streak?L.ty+L.tv*(s-L.ts):L.y0+rain_travel(L,s,speed,S);
+        const float hit=rain_drop_content(vec2(rain_lane_x(L,y),y),streak?L.sr:1.16*L.R,ta,scale);
+        m=max(m,(1.0-0.25*abs(float(i)))*smoothstep(0.05,0.4,hit));
     }
     return m;
 }
@@ -244,20 +409,32 @@ vec4 glass_rain(vec4 c,vec4 own){
     const float height=2.0/q.invHalf.y,scale=max(1.0,height/1080.0);
     const vec2 p=gl_FragCoord.xy;
     // Density keeps rising to 1: a light shower at 0.3, pouring at 1.
-    const Lane L=rain_lane(p.x,80.0*scale,scale,0x101u,pow(clamp((I-0.2)/0.8,0.0,1.0),1.8),t,height);
-    RainHit best=RainHit(vec2(0.0),0.0,vec2(0.0),0.0,0.0,0.0,0.0);
+    // A trickle in one lane in ten in the lightest rain (rare, but there to
+    // be seen), in half at 0.7 and in all when it pours; the thin fast
+    // streaks only in heavy rain.
+    const float trickles=smoothstep(0.05,0.2,I)*(0.1+0.9*pow(clamp((I-0.2)/0.8,0.0,1.0),1.6));
+    const Lane L=rain_lane(p.x,80.0*scale,scale,0x101u,trickles,0.7*clamp((I-0.5)/0.5,0.0,1.0),t,height);
+    RainHit best=RainHit(vec2(0.0),0.0,vec2(0.0),0.0,0.0,0.0,0.0,0.0,0.0);
     float wake=0.0;
-    if(I>0.0)rain_bead(best,p,floor(p/(12.0*scale)),12.0*scale,0x11u,0.6*I,0.5*scale,1.0*scale,1.0,0.22,0.0,t,L,scale); // mist, 1-2 px: own cell only
-    rain_beads(best,p,22.0*scale,0x23u,0.95*pow(I,1.8),2.0*scale,6.0*scale,2.4,0.85,1.0,t,L,scale); // 4-12 px
-    rain_beads(best,p,64.0*scale,0x37u,0.6*pow(I,2.5),7.0*scale,12.0*scale,1.6,0.9,1.0,t,L,scale);       // 14-24 px
-    rain_slider(best,wake,p,L,scale);
+    if(I>0.0)rain_bead(best,p,floor(p/(12.0*scale)),12.0*scale,0x11u,0.6*I,0.5*scale,1.0*scale,1.0,0.22,0.0,t,L); // mist, 1-2 px: own cell only
+    rain_beads(best,p,22.0*scale,0x23u,0.95*pow(I,1.8),2.0*scale,6.0*scale,2.4,0.85,1.0,t,L); // 4-12 px
+    rain_beads(best,p,64.0*scale,0x37u,0.6*pow(I,2.5),7.0*scale,12.0*scale,1.6,0.9,1.0,t,L);       // 14-24 px
+    rain_runner(best,wake,p,L,scale);
     if(best.cov<=0.0 && wake<=0.0)return c;
     const vec4 tint=rain_tint(ivec2(p),own);
     const float ac=rain_content(own.a,tint.a);
     if(ac>=1.0)return c;
     // The water sits behind the content: drops touching text or icons fade
-    // out whole (sliding wakes keep only the per-pixel rule).
-    const float keep=(1.0-ac)*(best.cov>0.0?1.0-0.85*smoothstep(0.05,0.4,rain_drop_content(best.c,best.r,tint.a,scale)):1.0);
+    // out whole, and moving water fades as it nears them (the broad wake
+    // keeps only the per-pixel rule).
+    float hidden=0.0;
+    if(best.cov>0.0){
+        // Drops at rest by their own disk; a film by its own width as well as its runner's fade.
+        const bool film=best.mover>2.5 && best.mover<4.5;
+        if(best.mover<0.5 || film)hidden=smoothstep(0.05,0.4,rain_drop_content(best.c,best.r,tint.a,scale));
+        if(best.mover>0.5)hidden=max(hidden,rain_mover_content(L,mod(best.mover,2.0)<0.5,best.when,tint.a,scale));
+    }
+    const float keep=(1.0-ac)*(1.0-0.85*hidden);
     if(keep<=0.0)return c;
     const vec2 at=vec2(q.atlasRect.xy)+(p-vec2(q.glassRect.xy))/float(q.radius);
     const vec3 B=textureLod(backdrop,clamp(at,vec2(q.atlasRect.xy)+0.5,vec2(q.atlasRect.zw)-0.5)/atlasSize,1.0).rgb;
@@ -276,10 +453,15 @@ vec4 glass_rain(vec4 c,vec4 own){
         // left, and a faint caustic crescent just inside the lower right rim.
         const float big=smoothstep(2.5,6.0,best.r);
         const vec2 h=best.d-vec2(-0.32,-0.42);
-        g+=vec3(1.0,0.99,0.96)*best.shade*best.cov*big*0.8*exp(-90.0*dot(h,h));
+        g+=vec3(1.0,0.99,0.96)*best.shade*best.cov*big*(best.mover>4.5?0.0:0.8)*exp(-90.0*dot(h,h));
         const float crescent=smoothstep(0.55,0.8,best.l)*(1.0-smoothstep(0.82,0.95,best.l))*
                              clamp(dot(normalize(best.d+1e-4),vec2(0.55,0.83)),0.0,1.0);
         g+=(0.10+0.6*G)*best.shade*best.cov*smoothstep(1.5,4.0,best.r)*0.7*crescent;
+        // The string's beads and the streak's tail (shade > 1) are too small
+        // for a rim: darker at the upper left and lit at the lower right instead.
+        const float bead=max(best.shade-1.0,0.0)*best.cov,tone=dot(best.d,vec2(0.55,0.83));
+        g*=1.0-0.2*bead*clamp(0.4-tone,0.0,1.0);
+        g+=(0.10+0.6*G)*0.6*bead*clamp(tone,0.0,1.0);
     }else g=mix(g,rain_water(rain_sharp(at),G),0.5*wake);
     return vec4(clamp(c.rgb+keep*(g-G),0.0,1.0),c.a);
 }
