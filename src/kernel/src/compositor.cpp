@@ -3924,6 +3924,10 @@ static void CompositorInputWM()
 
             if (signum)
             {
+                // Only terminal windows turn these chords into signals. Every
+                // other client must receive Ctrl+C/Z/\ as ordinary key events
+                // (copy, undo); swallowing them broke keyboard copy everywhere.
+                bool signalled = false;
                 // Find the terminal's child process and send signal to its group
                 for (uint32_t ti = 0; ti < MAX_TERMINALS; ti++)
                 {
@@ -3943,10 +3947,11 @@ static void CompositorInputWM()
                         }
                         // Send signal to foreground process group
                         ProcessSendSignalToGroup(t->foregroundPgid, signum);
+                        signalled = true;
                         break;
                     }
                 }
-                continue;
+                if (signalled) continue;
             }
         }
         } // end KeyPress-only block
