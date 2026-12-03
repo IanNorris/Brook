@@ -14,6 +14,7 @@
  * frames) is dropped, so a replaced buffer is not pinned for long while the
  * wallpaper survives long runs of game-only frames that never sample it. */
 enum { QUAD_CACHE_SLOTS=48, QUAD_CACHE_MAX_AGE=120, QUAD_FRAME_SLOTS=BROOK_VK_MAX_LAYERS+1 };
+static const uint64_t sharedCacheMaxBytes=256ull*1024*1024,sharedCacheIdleNs=2000000000ull;
 enum { QUAD_MODE_STRAIGHT=1, QUAD_MODE_OPAQUE=2, QUAD_MODE_OVER_ZERO=4, QUAD_MODE_SAMPLER=8, QUAD_MODE_DIVIDE=16, QUAD_MODE_READ=32,
        QUAD_MODE_UP=256, QUAD_MODE_BOX=512 };
 enum { QUAD_PIPELINE_STRAIGHT=0, QUAD_PIPELINE_PREMULTIPLIED=1, QUAD_PIPELINE_NONE=2, QUAD_PIPELINE_GLASS=3,
@@ -50,6 +51,7 @@ struct QuadImage {
     uint32_t *shadow;int shadowValid;uint64_t shadowVersion;
     /* The snapshot version whose pixels the image holds, with or without a shadow. */
     uint64_t uploadedVersion;
+    uint64_t sharedLastUseNs;
     /* Frames left before the shadow is tried again after whole-layer changes. */
     unsigned shadowRest;
     VkDescriptorSet linear; /* sampled with linearSampler (backdrop capture), made on first use */
@@ -76,6 +78,7 @@ struct BrookVkQuadPass {
     uint64_t outputBytes;
     struct BrookVkQuadCpuTiming cpuTiming;
     uint64_t shadowBytes;
+    uint64_t sharedCacheBytes;
     VkSemaphore wait[BROOK_VK_MAX_LAYERS];unsigned waitCount;
     /* The backdrop atlas: atlas holds mip 0's view, input-attachment set and
      * framebuffer; atlasLevel and atlasFramebuffer the other mips';
@@ -107,6 +110,7 @@ static void image_destroy(BrookVkQuadPass *p,struct QuadImage *m){
     if(m->upload)vkDestroyBuffer(p->device,m->upload,NULL);
     if(m->uploadMemory)vkFreeMemory(p->device,m->uploadMemory,NULL);
     if(m->shadow){p->shadowBytes-=(uint64_t)m->width*m->height*4;free(m->shadow);}
+    if(m->sharedLastUseNs)p->sharedCacheBytes-=m->bytes;
     if(m->pin>=0)close(m->pin);
     *m=(struct QuadImage){.pin=-1};
 }
@@ -119,6 +123,17 @@ void brook_vk_quad_pass_forget_source(BrookVkQuadPass *p,int fd){
             image_destroy(p,m);
             ++p->stats.evictions;
         }
+    }
+}
+
+void brook_vk_quad_pass_trim_shared(BrookVkQuadPass *p,uint64_t nowNs){
+    if(!p || p->pending || p->uncertain || !p->sharedCacheBytes)return;
+    for(unsigned i=0;i<QUAD_CACHE_SLOTS;++i){
+        struct QuadImage *m=&p->cache[i];
+        if(!m->sharedLastUseNs || nowNs<m->sharedLastUseNs ||
+           nowNs-m->sharedLastUseNs<sharedCacheIdleNs)continue;
+        image_destroy(p,m);
+        ++p->stats.evictions;
     }
 }
 static uint64_t quad_now_ns(void){
@@ -599,10 +614,19 @@ static int image_matches(const struct QuadImage *m,const struct BrookVkGraphicsB
 static struct QuadImage *image_get(BrookVkQuadPass *p,const struct BrookVkQuadSource *s,uint64_t modifier,const struct stat *id,VkImageUsageFlags usage){
     const struct BrookVkGraphicsBuffer *b=&s->buffer;
     const int upload=quad_source_uploads(p,b,modifier);
+    const int shared=s->cache==BROOK_VK_QUAD_SOURCE_SHARED;
     for(unsigned i=0;i<QUAD_CACHE_SLOTS;++i)if(image_matches(&p->cache[i],b,modifier,id,usage,upload)){
-        p->cache[i].lastUse=p->clock;++p->stats.cacheHits;return &p->cache[i];}
+        struct QuadImage *entry=&p->cache[i];
+        if(entry->sharedLastUseNs && !shared)continue;
+        if(entry->sharedLastUseNs){
+            const uint64_t now=quad_now_ns();
+            if(now)entry->sharedLastUseNs=now;
+            ++p->stats.sharedHits;
+        }
+        entry->lastUse=p->clock;++p->stats.cacheHits;return entry;}
     for(unsigned i=0;i<p->frameCount;++i)if(image_matches(&p->frame[i],b,modifier,id,usage,upload))return &p->frame[i];
-    if(s->cache){
+    const uint64_t sharedNow=shared?quad_now_ns():0;
+    if(s->cache && (!shared || (sharedNow && b->allocationBytes<=sharedCacheMaxBytes-p->sharedCacheBytes))){
         int slot=-1;
         for(unsigned i=0;i<QUAD_CACHE_SLOTS && slot<0;++i)if(!p->cache[i].live)slot=(int)i;
         if(slot<0){ /* Evict the least recently used entry not used by this frame. */
@@ -611,8 +635,14 @@ static struct QuadImage *image_get(BrookVkQuadPass *p,const struct BrookVkQuadSo
             if(slot>=0){image_destroy(p,&p->cache[slot]);++p->stats.evictions;}
         }
         if(slot>=0){
-            if(!image_import(p,b,modifier,id,usage,1,&p->cache[slot]))return NULL;
-            p->cache[slot].lastUse=p->clock;return &p->cache[slot];
+            struct QuadImage *entry=&p->cache[slot];
+            if(image_import(p,b,modifier,id,usage,1,entry)){
+                entry->lastUse=p->clock;
+                entry->sharedLastUseNs=sharedNow;
+                if(sharedNow){p->sharedCacheBytes+=entry->bytes;++p->stats.sharedImports;}
+                return entry;
+            }
+            if(!shared)return NULL;
         }
     }
     if(p->frameCount==QUAD_FRAME_SLOTS || !image_import(p,b,modifier,id,usage,0,&p->frame[p->frameCount]))return NULL;

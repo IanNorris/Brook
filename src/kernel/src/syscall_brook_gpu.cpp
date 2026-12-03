@@ -312,6 +312,8 @@ static int64_t NvRendererHandoff(uint64_t op, uint64_t arg)
 int64_t sys_brook_gpu_handoff_ctl(uint64_t op,uint64_t arg,uint64_t a,uint64_t b,uint64_t c,uint64_t d)
 {
 #if defined(BROOK_NV_DISPLAY) && !defined(BROOK_HOST_TEST)
+    if (op == BROOK_GPU_HANDOFF_NV_IMPORT_CACHE)
+        return arg || a || b || c || d ? -EINVAL : NvAuxSharedLock()->ImportCacheEnabled();
     if (op == BROOK_GPU_HANDOFF_NV_VBLANK_PHASE) {
         if (a || b || c || d) return -EINVAL;
         constexpr char flag[] = "nv-glass-vblank-clock";

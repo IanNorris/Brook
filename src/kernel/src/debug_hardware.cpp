@@ -752,6 +752,17 @@ bool NvAuxHandle(const char* command,char* out,uint32_t cap){
     constexpr char prefix[] = "bridge hardware nv-aux ";
     if (!Prefix(command, prefix)) return false;
     const char* verb = command + sizeof(prefix) - 1;
+    if (strcmp(verb, "import-cache status") == 0 || strcmp(verb, "import-cache on") == 0 ||
+        strcmp(verb, "import-cache off") == 0) {
+        if (strcmp(verb, "import-cache on") == 0) g_nvAuxLock.SetImportCache(true);
+        if (strcmp(verb, "import-cache off") == 0) g_nvAuxLock.SetImportCache(false);
+        Reply r;
+        r.text("{\"nv_glass_import_cache\":");
+        r.text(g_nvAuxLock.ImportCacheEnabled() ? "true" : "false");
+        r.text("}\n");
+        r.send();
+        return true;
+    }
     if (strcmp(verb, "frame-unlock") == 0 || strcmp(verb, "frame-unlock status") == 0 ||
         strcmp(verb, "frame-unlock on") == 0 || strcmp(verb, "frame-unlock off") == 0) {
         if (strcmp(verb, "frame-unlock on") == 0) g_nvAuxLock.SetFrameUnlocked(true);

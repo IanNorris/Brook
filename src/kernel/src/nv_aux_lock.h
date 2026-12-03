@@ -30,12 +30,15 @@ struct NvAuxLock {
     SpinLock gate;
     bool measuring = false;
     bool frameUnlock = false;
+    bool importCache = false;
     NvAuxLockSite* sites = nullptr;
     NvAuxLockSite* owner = nullptr;
     uint64_t acquiredNs = 0;
 
     bool FrameUnlocked() const { return __atomic_load_n(&frameUnlock, __ATOMIC_RELAXED); }
     void SetFrameUnlocked(bool on) { __atomic_store_n(&frameUnlock, on, __ATOMIC_RELAXED); }
+    bool ImportCacheEnabled() const { return __atomic_load_n(&importCache, __ATOMIC_RELAXED); }
+    void SetImportCache(bool on) { __atomic_store_n(&importCache, on, __ATOMIC_RELAXED); }
     bool Measuring() const { return __atomic_load_n(&measuring, __ATOMIC_RELAXED); }
     void SetMeasuring(bool on) { __atomic_store_n(&measuring, on, __ATOMIC_RELAXED); }
     NvAuxLockSite* Sites() const { return __atomic_load_n(&sites, __ATOMIC_ACQUIRE); }

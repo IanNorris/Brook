@@ -222,6 +222,7 @@ struct BrookGpuNvFlipLog {
 /* Latest Glass head-0 flip, corrected to the measured raster blank start.
  * All timestamps are CLOCK_MONOTONIC microseconds. Boot provider only. */
 #define BROOK_GPU_HANDOFF_NV_VBLANK_PHASE 50
+#define BROOK_GPU_HANDOFF_NV_IMPORT_CACHE 51 /* read the current renderer experiment switch */
 struct BrookGpuNvVblankPhase {
     uint64_t observedUs, phaseUs;
     uint32_t periodUs, reserved;

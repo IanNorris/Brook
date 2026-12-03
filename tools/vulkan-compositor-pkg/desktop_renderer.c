@@ -54,7 +54,7 @@ enum { NV_GEM_VRAM=2, NV_GEM_GART=4, NV_GEM_MAPPABLE=8 };
 _Static_assert(sizeof(struct nv_gem_new)==48,"Nouveau GEM_NEW ABI");
 static int g_nvGlass,g_nvTimingVerbose,g_nvFullscreenCopy,g_nvRegionalDraw,g_nvRegionalRects;
 /* nv-glass-fast-release (BROOK_NV_FAST_RELEASE=1): see the NV present path. */
-static int g_nvFastRelease;
+static int g_nvFastRelease,g_nvImportCache;
 /* nv-glass-latch-ready (int30n, desktop_gpu_channel.h): the boot setting
  * (BROOK_NV_GLASS_LATCH_READY, "0" = off, default on) and the run-time
  * override /tmp/brook-glass-latch-ready ("0"/"1", polled with the blur file). */
@@ -890,6 +890,7 @@ static int source_ensure(int drm,uint64_t size,struct Source *source){
 static void nv_trim_window_sources(int drm,struct RenderContext *ctx,uint64_t now){
     // This is the synchronous NV path. Every previously submitted draw
     // retired before we got here. Release both references to expired BOs.
+    brook_vk_quad_pass_trim_shared(ctx->quad,g_nvImportCache?now:UINT64_MAX);
     for(unsigned i=0;i<BROOK_DESKTOP_LAYER_LIMIT;++i){
         if(desktop_source_idle(ctx->client[i].lastUseNs,now)){
             brook_vk_quad_pass_forget_source(ctx->quad,ctx->client[i].fd);
@@ -1908,7 +1909,8 @@ static int render_frame(int drm,struct RenderContext *ctx,uint32_t *visible,uint
         for(unsigned i=0;i<count;++i){
             const uint32_t *l=scene+BROOK_VK_SCENE_HEADER+i*BROOK_VK_LAYER_WORDS;
             inputs[i]=(struct BrookVkQuadSource){{sources[i].fd,sources[i].syncFd,l[2],l[3],l[0],l[1],
-                (uint64_t)sources[i].words*4u},i==0?BROOK_VK_QUAD_SOURCE_IMMUTABLE:!directSource[i]};
+                (uint64_t)sources[i].words*4u},i==0?BROOK_VK_QUAD_SOURCE_IMMUTABLE:
+                    directSource[i]?(g_nvImportCache?BROOK_VK_QUAD_SOURCE_SHARED:0):1};
         }
         // The context owns one stable output BO. CE consumes it synchronously.
         const struct BrookVkQuadSource output={{ctx->output,-1,width,height,0,width,ctx->outputBytes},1};
@@ -2132,7 +2134,7 @@ nv_quad_replan:
             struct BrookVkQuadSource inputs[BROOK_VK_MAX_LAYERS];
             for(unsigned i=0;i<count;++i){const uint32_t *l=scene+BROOK_VK_SCENE_HEADER+i*BROOK_VK_LAYER_WORDS;
                 inputs[i]=(struct BrookVkQuadSource){{sources[i].fd,sources[i].syncFd,l[2],l[3],l[0],l[1],(uint64_t)sources[i].words*4u},
-                    !directSource[i]};}
+                    directSource[i]?(g_nvImportCache?BROOK_VK_QUAD_SOURCE_SHARED:0):1};}
             const int modifiersSet=brook_vk_quad_pass_set_source_modifiers(ctx->quad,sourceModifier,count);
             /* Ring images are imported for the frame only (see quad_pass.h). */
             const struct BrookVkQuadSource output={{ctx->output,-1,width,height,0,width,ctx->outputBytes},ctx->scanoutCount?0:1};
@@ -3176,6 +3178,17 @@ int main(int argc,char **argv){
         }
         uint32_t visible=0;uint64_t presented=0;
         stats_tick(0);
+        if(g_nvGlass){
+            const int cache=syscall(BROOK_SYS_GPU_HANDOFF_CTL,BROOK_GPU_HANDOFF_NV_IMPORT_CACHE,0,0,0,0,0)==1;
+            if(cache!=g_nvImportCache){
+                const struct BrookVkQuadStats stats=brook_vk_quad_pass_stats(ctx.quad);
+                fprintf(stderr,"DESKTOP_NV_IMPORT_CACHE enabled=%d imports=%llu shared_imports=%llu shared_hits=%llu\n",
+                    cache,(unsigned long long)stats.imports,(unsigned long long)stats.sharedImports,
+                    (unsigned long long)stats.sharedHits);
+                if(!cache)brook_vk_quad_pass_trim_shared(ctx.quad,UINT64_MAX);
+            }
+            g_nvImportCache=cache;
+        }
         const int rendered=render_frame(drm,&ctx,&visible,&presented,NULL,0,0,1,NULL);
         if(g_nvGlass && rendered>=0)nv_trim_window_sources(drm,&ctx,monotonic_ns());
         if(!rendered || (g_nvGlass && rendered>0)){failures=0;failureStart=0;}
