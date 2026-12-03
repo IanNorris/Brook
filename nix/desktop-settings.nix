@@ -16,7 +16,11 @@ pkgs.runCommand "brook-desktop-settings" {
   for version in 3.0 4.0; do
     settings="$out/etc/xdg/gtk-$version"
     mkdir -p "$settings"
-    printf '%s\n' '[Settings]' 'gtk-decoration-layout=${gtkLayout}' >"$settings/settings.ini"
+    # GTK's legacy default points down for ascending. Use the desktop's
+    # increasing-up convention while leaving the sort order itself alone.
+    printf '%s\n' '[Settings]' 'gtk-decoration-layout=${gtkLayout}' \
+      'gtk-alternative-sort-arrows=true' >"$settings/settings.ini"
+    grep -Fx 'gtk-alternative-sort-arrows=true' "$settings/settings.ini"
   done
 
   # Brook's runtime uses this directory for GSettings. Bundle the schemas
