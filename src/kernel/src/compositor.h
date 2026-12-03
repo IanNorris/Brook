@@ -44,6 +44,9 @@ bool CompositorGlassRequested();
 // (owner: the present-lease owner identity). Returns the bits recorded.
 uint32_t CompositorSetRendererCapabilities(uint64_t owner,uint32_t caps);
 bool CompositorRendererHasGlassFrameEdges(uint64_t owner);
+// Zero means no matching admitted renderer. A token changes on reattach.
+uint64_t CompositorBodyRendererToken(uint64_t owner, bool requireActiveLease);
+uint64_t CompositorSceneRevision();
 // The active backend can blur (latched at the last frame boundary).
 bool CompositorBackendBlurActive();
 uint64_t CompositorBackendBlurChanges();

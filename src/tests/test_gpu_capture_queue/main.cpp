@@ -859,8 +859,24 @@ int main() {
         ops.BlurSupported=[]{return false;};CHECK(!CompositorBackendBlur(t));
         ops.BlurSupported=nullptr;CHECK(!CompositorBackendBlur(t));g_gpuComposite=g_gpuDrawReady=false;
         CHECK(g_presentLease.Acquire(42,t,COMPOSITOR_PRESENT_LEASE_MS));CHECK(!CompositorBackendBlur(t));
-        CHECK(CompositorSetRendererCapabilities(42,0xffffffffu)==BROOK_DESKTOP_CAP_BACKDROP_BLUR);
+        CHECK(CompositorSetRendererCapabilities(42,0xffffffffu)==BROOK_DESKTOP_CAP_KNOWN);
         CHECK(CompositorBackendBlur(t));
+        {
+            const unsigned material=g_materialFrame;
+            g_materialFrame=BROOK_APPEARANCE_DEFAULT;
+            const auto token=CompositorBodyRendererToken(42,true);
+            CHECK(token && !CompositorBodyRendererToken(43,false));
+            CHECK(AcquireDesktopPresentLeaseLocked(42,t+1));
+            CHECK(CompositorBodyRendererToken(42,true)==token);
+            g_lapicTickCount=t+1+COMPOSITOR_PRESENT_LEASE_MS;
+            CHECK(!CompositorBodyRendererToken(42,true));
+            CHECK(AcquireDesktopPresentLeaseLocked(42,g_lapicTickCount));
+            CHECK(CompositorBodyRendererToken(42,true)>token);
+            g_lapicTickCount=t;
+            g_presentLease.Clear();
+            CHECK(g_presentLease.Acquire(42,t,COMPOSITOR_PRESENT_LEASE_MS));
+            g_materialFrame=material;
+        }
         CHECK(CompositorSetRendererCapabilities(43,BROOK_DESKTOP_CAP_BACKDROP_BLUR)==BROOK_DESKTOP_CAP_BACKDROP_BLUR);
         CHECK(!CompositorBackendBlur(t)); // reported by a process that does not hold the lease
         CompositorSetRendererCapabilities(42,BROOK_DESKTOP_CAP_BACKDROP_BLUR);CHECK(CompositorBackendBlur(t));

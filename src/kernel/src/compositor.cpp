@@ -993,6 +993,8 @@ static void UploadLayerTexture(const GpuCompositorOps* gpu,GpuTexId texture,
 }
 static uint32_t* g_chromeBuffer   = nullptr; // full-screen, per-window chrome only
 static GpuTexId  g_shadowTex = 0;
+static GpuTexId  g_bodyFallbackTex = 0;
+alignas(4096) static uint32_t g_bodyFallbackPixel = 0;
 alignas(4096) static uint32_t g_shadowPixels[BROOK_CHROME_SHADOW_SIZE * BROOK_CHROME_SHADOW_ATLAS_HEIGHT]{};
 static GpuTexId  g_chromeTex      = 0;       // g_chromeBuffer as an alpha texture
 static bool      g_chromeTexNeedsFull = true; // force a full chrome upload
@@ -1241,6 +1243,17 @@ bool CompositorGlassActive(){
 // the present lease they apply to.
 static uint64_t g_rendererCapsOwner=0;
 static uint32_t g_rendererCaps=0;
+static uint64_t g_bodyRendererToken=0;
+// The same process may acquire a new lease after an expiry. Its previous
+// frame's body admission cannot survive the handoff back from a fallback.
+static bool AcquireDesktopPresentLeaseLocked(uint64_t owner, uint64_t tick)
+{
+    const bool newLease = g_presentLease.owner != owner || !g_presentLease.Active(tick);
+    if (!g_presentLease.Acquire(owner, tick, COMPOSITOR_PRESENT_LEASE_MS)) return false;
+    if (newLease && owner == g_rendererCapsOwner && (g_rendererCaps & BROOK_DESKTOP_CAP_GLASS_CLIENT_BODY))
+        ++g_bodyRendererToken;
+    return true;
+}
 static bool g_backendBlurLatched=false;
 static uint64_t g_backendBlurChanges=0; // latch transitions (gpu glass status)
 static MaterialFlipRate g_materialFlipRate;
@@ -1256,14 +1269,32 @@ static bool CompositorNvMaterialGraceLocked(uint64_t tick)
 uint32_t CompositorSetRendererCapabilities(uint64_t owner,uint32_t caps){
     if(!owner)return 0;
     caps&=BROOK_DESKTOP_CAP_KNOWN;
-    if(!(caps&BROOK_DESKTOP_CAP_BACKDROP_BLUR))caps&=~BROOK_DESKTOP_CAP_GLASS_FRAME_EDGES;
-    {CompositorMutexGuard geometry(&g_scanoutMappingLock);g_rendererCapsOwner=caps?owner:0;g_rendererCaps=caps;}
+    if (!(caps & BROOK_DESKTOP_CAP_BACKDROP_BLUR))
+        caps &= ~(BROOK_DESKTOP_CAP_GLASS_FRAME_EDGES | BROOK_DESKTOP_CAP_GLASS_CLIENT_BODY);
+    {
+        CompositorMutexGuard geometry(&g_scanoutMappingLock);
+        const auto nextOwner = caps ? owner : 0;
+        if (g_rendererCapsOwner != nextOwner ||
+            ((g_rendererCaps ^ caps) & BROOK_DESKTOP_CAP_GLASS_CLIENT_BODY))
+            ++g_bodyRendererToken;
+        g_rendererCapsOwner = nextOwner;
+        g_rendererCaps = caps;
+    }
     CompositorWake();
     return caps;
 }
 bool CompositorRendererHasGlassFrameEdges(uint64_t owner){
     CompositorMutexGuard geometry(&g_scanoutMappingLock);
     return owner && owner==g_rendererCapsOwner && (g_rendererCaps&BROOK_DESKTOP_CAP_GLASS_FRAME_EDGES);
+}
+uint64_t CompositorBodyRendererToken(uint64_t owner, bool requireActiveLease)
+{
+    CompositorMutexGuard geometry(&g_scanoutMappingLock);
+    if (!g_rendererCapsOwner || (owner && owner != g_rendererCapsOwner) ||
+        !(g_rendererCaps & BROOK_DESKTOP_CAP_GLASS_CLIENT_BODY)) return 0;
+    if (requireActiveLease && (!CompositorGlassActive() ||
+        !g_presentLease.Active(ApicTickCount()) || g_presentLease.owner != g_rendererCapsOwner)) return 0;
+    return g_bodyRendererToken;
 }
 // Which compositor shows the desktop decides backdrop blur: a renderer
 // holding the present lease reports it (op 18); otherwise the kernel GPU
@@ -2867,6 +2898,10 @@ static void TraceDesktopCycle(FrameGpuStage stage,uint64_t tick)
 // scene request the diff cannot explain, still repaints fully. Shell-surface moves and
 // caption-hover changes are localised the same way.
 static volatile bool g_sceneChanged=false;
+uint64_t CompositorSceneRevision()
+{
+    return __atomic_load_n(&g_captureSceneRevision, __ATOMIC_ACQUIRE) & ~BROOK_DESKTOP_BODY_PRESENT;
+}
 void CompositorMarkSceneChanged()
 {
     __atomic_add_fetch(&g_captureSceneRevision, 1, __ATOMIC_RELEASE);
@@ -2890,6 +2925,7 @@ static uint64_t WindowSceneHash(const Window& w)
                  uint64_t(w.docked)<<4|uint64_t(w.focusable)<<5);
     h=SceneMix(h,uint64_t(w.captionInsetRight)|uint64_t(w.captionInsetTop)<<16|uint64_t(w.captionHeight)<<32);
     h=SceneMix(h,w.captionStyle);h=SceneMix(h,w.captionStripRevision);
+    h=SceneMix(h,w.glassBodyFlags);
     h=SceneMixText(h,w.title,sizeof(w.title));h=SceneMixText(h,w.webAppTitle,sizeof(w.webAppTitle));
     return h;
 }
@@ -3287,7 +3323,7 @@ static void CompositorLoopWM(bool& clientFrame, uint64_t& captureScene)
         // Zero-copy step 2: a window with an NVK layer shows the client's buffer, not its VFB.
         NvLayer layer{};
         const bool layered=localVfb && NvLayerGet(uint32_t(sorted[i]),w->creationIdentity,&layer,true);
-        const bool directHole=layered && g_direct.on && g_direct.slot==uint32_t(sorted[i]) && g_direct.identity==w->creationIdentity;
+        const bool directHole=layered && !w->glassBodyFlags && g_direct.on && g_direct.slot==uint32_t(sorted[i]) && g_direct.identity==w->creationIdentity;
         if (layered) {
             localVfb=reinterpret_cast<uint32_t*>(PhysToVirt(PhysicalAddress(layer.phys)).raw());
             localStride=layer.stride/4;localBytes=uint64_t(layer.stride)*layer.h;
@@ -3331,6 +3367,25 @@ static void CompositorLoopWM(bool& clientFrame, uint64_t& captureScene)
                     if (!layered)
                         for (unsigned wait = 0; !(reading = WmSourceReadEnter(w, &gateSeen)) && wait < 8; ++wait)
                             SchedulerSleepMs(1);
+                    if (w->glassBodyFlags) {
+                        restoreBackdrop();
+                        uint32_t* base = g_backBuffer ? g_backBuffer : const_cast<uint32_t*>(g_physFb);
+                        const uint32_t stride = g_backBuffer ? g_backBufStride : g_physFbStride;
+                        auto r = SceneRect{w->clientX(),w->clientY(),int64_t(w->clientX())+w->clientW,
+                                           int64_t(w->clientY())+w->clientH}.clipped(g_deskWidth,g_deskHeight);
+                        if (cpuPartial) {
+                            if (r.left < cpuDamage.left) r.left=cpuDamage.left;
+                            if (r.top < cpuDamage.top) r.top=cpuDamage.top;
+                            if (r.right > cpuDamage.right) r.right=cpuDamage.right;
+                            if (r.bottom > cpuDamage.bottom) r.bottom=cpuDamage.bottom;
+                        }
+                        const uint32_t tint = WmCurrentPalette().launcher | 0xff000000u;
+                        if (!r.empty()) {
+                            for (int64_t y=r.top; y<r.bottom; ++y)
+                                for (int64_t x=r.left; x<r.right; ++x) base[y*stride+x]=tint;
+                            MarkDirtyRect(r.left,r.top,r.right,r.bottom);
+                        }
+                    }
                     const bool copied = BlitWindowVfb(localVfb, blitW, blitH, localStride,
                                                       w->clientX(), w->clientY(), cpuPartial ? &cpuDamage : nullptr,
                                                       backdropPending, layered);
@@ -5092,6 +5147,18 @@ static void CompositorPresentGPU(uint32_t dirtyMinY, uint32_t dirtyMaxY)
             gpu->BlurBarrier(effBlur(w));                               // blur everything below this window
             GpuComposeWindowBlur(gpu, w);                              // frosted backdrop over the whole window
         }
+        if (w->glassBodyFlags) {
+            const uint32_t tint = WmCurrentPalette().launcher | 0xff000000u;
+            if (!g_bodyFallbackTex)
+                g_bodyFallbackTex = gpu->CreateTexture(1,1,reinterpret_cast<uint64_t>(&g_bodyFallbackPixel),false);
+            if (g_bodyFallbackTex) {
+                if (g_bodyFallbackPixel != tint) {
+                    g_bodyFallbackPixel = tint;
+                    gpu->UpdateTexture(g_bodyFallbackTex,0,0,1,1);
+                }
+                GpuComposeLayer(gpu,g_bodyFallbackTex,0,0,1,1,w->clientX(),w->clientY(),w->clientW,w->clientH,false,255);
+            }
+        }
         GpuDrawWindowContent(gpu, w, g_winTex[idx], scrW, scrH, op);   // content (translucent for glass)
         if (useChromeLayer)
             GpuComposeChrome(gpu, w, op);
@@ -6462,7 +6529,7 @@ int CompositorFinishGopWrite(const CompositorGopWrite& write,int result,bool tou
                write.backdrop!=g_backdropGeneration || (write.partial &&
                (!g_presentLease.Active(tick) || g_presentLease.owner!=write.owner ||
                 (wroteGop && !g_leasedFramePrivacy.matches(privacy)))))result=-116;
-            else if(!g_presentLease.Acquire(write.owner,tick,COMPOSITOR_PRESENT_LEASE_MS))result=-75;
+            else if(!AcquireDesktopPresentLeaseLocked(write.owner,tick))result=-75;
             else {
                 DisplayFlush(write.minY,write.maxY);
                 CompositorRecordDesktopPresent();
@@ -6533,7 +6600,7 @@ int CompositorPresentProbe(uint32_t x,uint32_t y,uint32_t width,uint32_t height,
             if(leaseOwner) {
                 const uint64_t tick=ApicTickCount();
                 if(region && (!g_presentLease.Active(tick) || g_presentLease.owner!=leaseOwner))result=-116;
-                else if(!g_presentLease.Acquire(leaseOwner,tick,COMPOSITOR_PRESENT_LEASE_MS))result=-75;
+                else if(!AcquireDesktopPresentLeaseLocked(leaseOwner,tick))result=-75;
                 else {g_leasedFrameEpoch=__atomic_load_n(&g_compositorEpoch,__ATOMIC_ACQUIRE);g_leasedFrameTick=tick;
                     g_leasedFrameDisplay=expectedDisplay;g_leasedFrameBackdrop=expectedBackdrop;
                     g_leasedFrameMode=region?BROOK_DEBUG_FRAME_PRESENT_PARTIAL:BROOK_DEBUG_FRAME_PRESENT_FULL;
@@ -6593,7 +6660,7 @@ int CompositorPresentRegions(const CompositorPresentRegion* regions,uint32_t cou
         if(!result){
             const uint64_t tick=ApicTickCount();
             if(!g_presentLease.Active(tick) || g_presentLease.owner!=owner)result=-116;
-            else if(!g_presentLease.Acquire(owner,tick,COMPOSITOR_PRESENT_LEASE_MS))result=-75;
+            else if(!AcquireDesktopPresentLeaseLocked(owner,tick))result=-75;
             else {DisplayFlush(minY,maxY);g_leasedFrameEpoch=__atomic_load_n(&g_compositorEpoch,__ATOMIC_ACQUIRE);g_leasedFrameTick=tick;
                 g_leasedFrameMode=BROOK_DEBUG_FRAME_PRESENT_PARTIAL;
                 CompositorRecordDesktopPresent();}
@@ -6618,7 +6685,7 @@ bool CompositorRefreshClientScanoutLease(uint64_t owner)
     const bool softwareCursor=g_overlayCursorVisible && g_overlayCursorImage.width && g_overlayCursorImage.height;
     SpinLockRelease(&g_overlayCursorLock);
     if(softwareCursor && !BdwCursorReadStatus().active)return false;
-    return g_presentLease.Acquire(owner,tick,COMPOSITOR_PRESENT_LEASE_MS);
+    return AcquireDesktopPresentLeaseLocked(owner,tick);
 }
 #endif
 
@@ -6722,7 +6789,7 @@ int64_t CompositorPresentNvGlass(uint64_t owner, uint64_t display, void* prime,
     // the baseline prematurely.
     const bool regionalComplete=!damage || NvGlassRegionalFrameComplete(expected,presented,active);
     if(presented && expected && !unsupportedOutput && (active&expected)==expected && regionalComplete) {
-        if(!g_presentLease.Acquire(owner,tick,COMPOSITOR_PRESENT_LEASE_MS))return -75;
+        if(!AcquireDesktopPresentLeaseLocked(owner,tick))return -75;
         g_scanoutContainsLeasedFrame=true;
         g_scanoutNeedsRepair=false;
         g_leasedFrameTick=tick;

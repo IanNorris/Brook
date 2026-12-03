@@ -61,7 +61,10 @@ void KMutexLock(KMutex*) { CHECK(lockDepth++ < 2); }
 void KMutexUnlock(KMutex*) { CHECK(lockDepth-- > 0); }
 extern "C" void CompositorWake() { ++wakes; }
 void CompositorMarkDirty() { ++dirty; }
-void CompositorMarkSceneChanged() { CompositorMarkDirty(); }
+static uint64_t bodySceneTest = 1;
+uint64_t CompositorSceneRevision() { return bodySceneTest; }
+void CompositorMarkSceneChanged() { ++bodySceneTest; CompositorMarkDirty(); }
+uint32_t CompositorMaterialBlur() { return 0; }
 // Launcher save runs the real worker step against a minimal owned home.
 static Vnode layoutFile{}, layoutDirectory{};
 static char layoutText[LauncherLayoutLimit];
@@ -593,9 +596,63 @@ int main() {
         CHECK(WmQuerySourceCommit(window.wmId,incarnation,generation,&tagged)==-116);
         CHECK(WmQuerySourceCommit(window.wmId,incarnation,window.publishedGeneration,&tagged)==-116);
     }
-    WmDesktopLayers layers{};CHECK(WmAcquireDesktopLayers(&layers) && layers.count==2);
     Process* actualOwner=window.proc;
     Process* otherOwner=actualOwner==owner?stranger:owner;
+    {
+        const auto id=window.wmId;
+        const auto incarnation=window.creationIdentity;
+        CHECK(WmSetOwnedGlassBody(otherOwner,id,incarnation,BROOK_GLASS_BODY_FLAGS)==-116);
+        CHECK(WmSetOwnedGlassBody(actualOwner,id,incarnation+1,BROOK_GLASS_BODY_FLAGS)==-116);
+        CHECK(WmSetOwnedGlassBody(actualOwner,id,incarnation,BROOK_GLASS_BODY_RAIN)==-22);
+        CHECK(WmSetOwnedGlassBody(actualOwner,id,incarnation,BROOK_GLASS_BODY_FLAGS)==0);
+        CHECK(WmOwnedGlassBodyStatus(actualOwner,id,incarnation,0)==BROOK_GLASS_BODY_OPAQUE);
+        CHECK(WmOwnedGlassBodyStatus(otherOwner,id,incarnation,0)==-116);
+        BrookDesktopBodies table{};
+        table.scene=CompositorSceneRevision();
+        CHECK(WmDesktopBodiesQuery(table)==0 && table.count==1 && table.bodies[0].window==id);
+
+        table.admitted=1;
+        CHECK(WmDesktopBodiesApplied(table,501)==0);
+        CHECK(WmOwnedGlassBodyStatus(actualOwner,id,incarnation,501)==BROOK_GLASS_BODY_EFFECTIVE);
+        CHECK(WmOwnedGlassBodyStatus(actualOwner,id,incarnation,0)==BROOK_GLASS_BODY_OPAQUE);
+        CHECK(WmOwnedGlassBodyStatus(actualOwner,id,incarnation,502)==BROOK_GLASS_BODY_OPAQUE);
+        CHECK(WmDesktopBodiesApplied(table,502)==0);
+        CHECK(WmOwnedGlassBodyStatus(actualOwner,id,incarnation,502)==BROOK_GLASS_BODY_EFFECTIVE);
+
+        const auto generation=window.publishedGeneration;
+        ++window.publishedGeneration;
+        CHECK(WmDesktopBodiesApplied(table,501)==-11);
+        window.publishedGeneration=generation;
+        CHECK(WmSetOwnedGlassBody(actualOwner,id,incarnation,BROOK_GLASS_BODY_MATERIAL)==0);
+        CHECK(WmDesktopBodiesApplied(table,501)==-11);
+        table.scene=CompositorSceneRevision();
+        CHECK(WmDesktopBodiesApplied(table,501)==-11); // New scene cannot authorize an old request.
+        table.count=table.admitted=0;
+        CHECK(WmDesktopBodiesQuery(table)==0 && table.count==1);
+        CHECK(WmDesktopBodiesApplied(table,502)==0);
+        CHECK(WmOwnedGlassBodyStatus(actualOwner,id,incarnation,502)==BROOK_GLASS_BODY_OPAQUE);
+
+        const auto focussed=g_focusedIdx;
+        const auto noChrome=window.noChrome;
+        const auto fullscreen=window.fullscreen;
+        const auto caption=window.captionOverlay;
+        window.noChrome=true;window.fullscreen=true;window.captionOverlay=false;
+        g_focusedIdx=int(id)-1;
+        CapturePrivacy privacy{};
+        CHECK(!WmClientScanoutWindowMatches(id,incarnation,window.clientW,window.clientH,
+                                            privacy,true,window.clientX(),window.clientY()));
+        CHECK(WmSetOwnedGlassBody(actualOwner,id,incarnation,0)==0);
+        CHECK(WmClientScanoutWindowMatches(id,incarnation,window.clientW,window.clientH,
+                                           privacy,true,window.clientX(),window.clientY()));
+        window.noChrome=noChrome;window.fullscreen=fullscreen;window.captionOverlay=caption;
+        g_focusedIdx=focussed;
+        CHECK(WmOwnedGlassBodyStatus(actualOwner,id,incarnation,502)==BROOK_GLASS_BODY_NONE);
+        CHECK(WmDesktopBodiesApplied(table,502)==-11);
+        CHECK(brook_glass_body_opaque_pixel(0x00ffaa00,0xff203040)==0xff203040);
+        CHECK(brook_glass_body_opaque_pixel(0x80ff0080,0xff000080)==0xff800080);
+        CHECK(brook_glass_body_opaque_pixel(0xff302010,0xff203040)==0xff302010);
+    }
+    WmDesktopLayers layers{};CHECK(WmAcquireDesktopLayers(&layers) && layers.count==2);
     CHECK(!WmSetOwnedWindowProperties(otherOwner,window.wmId,WM_PROP_OPACITY,128,0));
     CHECK(WmDesktopLayersCurrent(layers));
     const auto initialOpacity=window.opacity;

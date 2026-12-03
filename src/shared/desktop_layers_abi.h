@@ -218,7 +218,29 @@ struct BrookDesktopOverlaySurfaces {
 // inner side/bottom frame strips with Glass. The outer 1 px rim stays opaque.
 // Implies BACKDROP_BLUR. The legacy and CPU paths keep the legacy pixel alpha.
 #define BROOK_DESKTOP_CAP_GLASS_FRAME_EDGES 2u
-#define BROOK_DESKTOP_CAP_KNOWN (BROOK_DESKTOP_CAP_BACKDROP_BLUR|BROOK_DESKTOP_CAP_GLASS_FRAME_EDGES)
+#define BROOK_DESKTOP_CAP_GLASS_CLIENT_BODY 4u
+#define BROOK_DESKTOP_CAP_KNOWN (BROOK_DESKTOP_CAP_BACKDROP_BLUR|BROOK_DESKTOP_CAP_GLASS_FRAME_EDGES|BROOK_DESKTOP_CAP_GLASS_CLIENT_BODY)
+
+// The opt-in layer query reports the WM scene revision in reserved. Its
+// high bit indicates that the captured scene has requested body materials.
+#define BROOK_DESKTOP_LAYERS_QUERY_SCENE 19
+#define BROOK_DESKTOP_BODY_PRESENT (1ull<<63)
+#define BROOK_DESKTOP_BODIES_QUERY 20
+#define BROOK_DESKTOP_BODIES_APPLIED 21
+#define BROOK_DESKTOP_BODIES_VERSION 1u
+struct BrookDesktopBody {
+    uint32_t window,flags;
+    uint64_t incarnation,generation,requestRevision;
+    int32_t x,y;
+    uint32_t width,height;
+};
+struct BrookDesktopBodies {
+    uint32_t version,count;
+    uint64_t scene;
+    uint32_t admitted,tint;
+    uint32_t radius,opacity;
+    struct BrookDesktopBody bodies[BROOK_DESKTOP_LAYER_LIMIT];
+};
 #define BROOK_DESKTOP_LAYER_LEGACY_OPAQUE 1u
 // Omitted means 255; older renderers reject these new flag bits safely.
 #define BROOK_DESKTOP_LAYER_HAS_OPACITY 2u
@@ -241,12 +263,14 @@ struct BrookDesktopLayers {
 };
 #ifdef __cplusplus
 static_assert(sizeof(BrookDesktopLayer)==80 && sizeof(BrookDesktopLayers)==2576,"desktop layer ABI layout");
+static_assert(sizeof(BrookDesktopBody)==48 && sizeof(BrookDesktopBodies)==1568,"desktop body ABI layout");
 static_assert(sizeof(BrookDesktopFocus)==48,"desktop focus ABI layout");
 static_assert(sizeof(BrookDesktopSurface)==96 && sizeof(BrookDesktopSurfaces)==16+96*BROOK_DESKTOP_LAYER_LIMIT &&
               sizeof(BrookDesktopOverlaySurfacesLegacy)==8+96*5 &&
               sizeof(BrookDesktopOverlaySurfaces)==8+96*14,"desktop surface ABI layout");
 #else
 _Static_assert(sizeof(struct BrookDesktopLayer)==80 && sizeof(struct BrookDesktopLayers)==2576,"desktop layer ABI layout");
+_Static_assert(sizeof(struct BrookDesktopBody)==48 && sizeof(struct BrookDesktopBodies)==1568,"desktop body ABI layout");
 _Static_assert(sizeof(struct BrookDesktopFocus)==48,"desktop focus ABI layout");
 _Static_assert(sizeof(struct BrookDesktopSurface)==96 && sizeof(struct BrookDesktopSurfaces)==16+96*BROOK_DESKTOP_LAYER_LIMIT &&
                sizeof(struct BrookDesktopOverlaySurfacesLegacy)==8+96*5 &&

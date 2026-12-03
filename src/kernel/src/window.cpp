@@ -13,6 +13,7 @@
 
 #include "window.h"
 #include "../../shared/brook_glass_body.h"
+#include "../../shared/desktop_layers_abi.h"
 #include "nv_layer.h"
 #include "nv_gsp_live.h"
 #include "nv_gpu_telemetry.h"
@@ -3685,9 +3686,10 @@ int WmSetOwnedGlassBody(Process* proc, uint32_t wmId, uint64_t incarnation, uint
         auto* window = WmFindWindowById(proc, wmId);
         if (!window || window->creationIdentity != incarnation) return -116;
         if (window->glassBodyFlags == flags) return 0;
+        if ((window->glassBodyFlags ^ flags) & BROOK_GLASS_BODY_MATERIAL)
+            window->glassBodyRenderer = 0;
         window->glassBodyFlags = static_cast<uint8_t>(flags);
         ++window->glassBodyRevision;
-        window->glassBodyRenderer = 0;
         CompositorMarkSceneChanged();
     }
     CompositorWake();
@@ -3700,7 +3702,7 @@ int WmOwnedGlassBodyStatus(Process* proc, uint32_t wmId, uint64_t incarnation, u
     const auto* window = WmFindWindowById(proc, wmId);
     if (!incarnation || !window || window->creationIdentity != incarnation) return -116;
     if (!window->glassBodyFlags) return BROOK_GLASS_BODY_NONE;
-    return renderer && window->glassBodyRenderer == renderer
+    return renderer && window->visible && !window->minimized && window->glassBodyRenderer == renderer
         ? BROOK_GLASS_BODY_EFFECTIVE : BROOK_GLASS_BODY_OPAQUE;
 }
 
@@ -3723,7 +3725,7 @@ bool WmClientScanoutWindowMatches(uint32_t window,uint64_t incarnation,uint32_t 
     if (!w.proc || w.wmId != window || w.creationIdentity != incarnation || !w.visible ||
         w.minimized || !w.noChrome || w.clientX()!=x || w.clientY()!=y ||
         w.clientW != width || w.clientH != height ||
-        (requireFullscreen && (!w.fullscreen || w.opacity != 255 || w.captionOverlay))) return false;
+        (requireFullscreen && (!w.fullscreen || w.opacity != 255 || w.captionOverlay || w.glassBodyFlags))) return false;
     privacy = {};
     privacy.known = true;
     privacy.epoch = WmCaptureProtectionEpoch();
@@ -3994,6 +3996,7 @@ static bool DesktopLayerLocked(const Window& w,WmDesktopLayer& out,bool retain) 
          w.clientX(),w.clientY(),w.upscale,uint8_t(legacy),0,0,0,0,0,{}, {},0,0,0,0,0,0};
     out.focused=w.focused;out.noChrome=w.noChrome?(w.captionOverlay?2:1):0;out.state=uint8_t(w.state);
     out.opacity=w.opacity;out.blurRadius=w.blurRadius;
+    out.glassBodyFlags=w.glassBodyFlags;out.glassBodyRevision=w.glassBodyRevision;
     WmStrCopy(out.title, WindowDisplayTitle(w), sizeof(out.title));
     __builtin_memcpy(out.appId, w.appId, sizeof(out.appId));
     out.ownerPid=w.proc->pid;out.ownerIncarnation=w.proc->incarnation;
@@ -4010,8 +4013,10 @@ bool WmAcquireDesktopLayers(WmDesktopLayers* out) {
       if (out->privacy.epoch) out->privacy.count = CaptureMasksLocked(out->privacy.masks);
       SpinLockAcquire(&g_launcherLock);out->launcherGeneration=g_launcherSnapshotEpoch;SpinLockRelease(&g_launcherLock);
       if(!out->launcherGeneration || !out->settingsGeneration)success=false;
+      out->bodyScene=CompositorSceneRevision();
       for(uint32_t i=0;success && i<count;++i){
           if(!DesktopLayerLocked(g_windows[sorted[i]],out->layers[i],true)){success=false;break;}
+          if (out->layers[i].glassBodyFlags) out->bodyScene |= BROOK_DESKTOP_BODY_PRESENT;
           ++out->count;
       }
     }
@@ -4026,6 +4031,59 @@ bool WmAcquireDesktopLayers(WmDesktopLayers* out) {
     if(!success)WmReleaseDesktopLayers(out);
     return success;
 }
+static bool DesktopBodyLocked(const Window& w, BrookDesktopBody& body)
+{
+    if (!w.proc || !w.visible || w.minimized || !w.vfb || !w.glassBodyFlags ||
+        w.externalCaptured || w.publicationGeneration == ~uint64_t{0}) return false;
+    body = {w.wmId,w.glassBodyFlags,w.creationIdentity,w.publishedGeneration,
+            w.glassBodyRevision,w.clientX(),w.clientY(),w.clientW,w.clientH};
+    return true;
+}
+
+int WmDesktopBodiesQuery(BrookDesktopBodies& out)
+{
+    VfbGuard guard;
+    if (!out.scene || out.scene != CompositorSceneRevision()) return -11;
+    out.tint = WmCurrentPalette().launcher | 0xff000000u;
+    out.radius = CompositorGlassActive() ? CompositorMaterialBlur() : 0;
+    out.opacity = CompositorMaterialOpacity();
+    int sorted[WM_MAX_WINDOWS];
+    const uint32_t count = WmGetZOrder(sorted, WM_MAX_WINDOWS);
+    for (uint32_t i = 0; i < count && out.count < BROOK_DESKTOP_LAYER_LIMIT; ++i) {
+        BrookDesktopBody body{};
+        if (DesktopBodyLocked(g_windows[sorted[i]], body)) out.bodies[out.count++] = body;
+    }
+    return 0;
+}
+
+int WmDesktopBodiesApplied(const BrookDesktopBodies& applied, uint64_t renderer)
+{
+    if (!renderer || applied.count > BROOK_DESKTOP_LAYER_LIMIT ||
+        (applied.count < 32 && (applied.admitted >> applied.count))) return -22;
+    VfbGuard guard;
+    if (!applied.scene || applied.scene != CompositorSceneRevision()) return -11;
+    int sorted[WM_MAX_WINDOWS];
+    const uint32_t count = WmGetZOrder(sorted, WM_MAX_WINDOWS);
+    uint32_t row = 0;
+    Window* matched[BROOK_DESKTOP_LAYER_LIMIT]{};
+    for (uint32_t i = 0; i < count; ++i) {
+        auto& window = g_windows[sorted[i]];
+        BrookDesktopBody current{};
+        if (!DesktopBodyLocked(window, current)) continue;
+        if (row >= applied.count) return -11;
+        const auto& sent = applied.bodies[row];
+        if (current.window != sent.window || current.flags != sent.flags ||
+            current.incarnation != sent.incarnation || current.generation != sent.generation ||
+            current.requestRevision != sent.requestRevision || current.x != sent.x ||
+            current.y != sent.y || current.width != sent.width || current.height != sent.height) return -11;
+        matched[row++] = &window;
+    }
+    if (row != applied.count) return -11;
+    for (uint32_t i = 0; i < applied.count; ++i)
+        matched[i]->glassBodyRenderer = (applied.admitted & (uint32_t{1} << i)) ? renderer : 0;
+    return 0;
+}
+
 bool WmRetainDesktopLayers(const WmDesktopLayers& source,WmDesktopLayers* out) {
     if(!out || out==&source || source.count>WM_MAX_WINDOWS)return false;
     VfbGuard guard;
@@ -4051,7 +4109,8 @@ static bool DesktopLayersCurrentLocked(const WmDesktopLayers& layers,bool visual
            now.stride!=old.stride || now.clientWidth!=old.clientWidth || now.clientHeight!=old.clientHeight ||
            now.clientX!=old.clientX || now.clientY!=old.clientY || now.upscale!=old.upscale ||
            now.legacyOpaque!=old.legacyOpaque || (visual && now.focused!=old.focused) || now.noChrome!=old.noChrome ||
-           now.state!=old.state || now.opacity!=old.opacity || now.blurRadius!=old.blurRadius)return false;
+           now.state!=old.state || now.opacity!=old.opacity || now.blurRadius!=old.blurRadius ||
+           now.glassBodyRevision!=old.glassBodyRevision)return false;
         if(visual){
             for(uint32_t j=0;j<sizeof(now.title);++j)if(now.title[j]!=old.title[j])return false;
             for(uint32_t j=0;j<sizeof(now.appId);++j)if(now.appId[j]!=old.appId[j])return false;
@@ -4078,7 +4137,8 @@ static bool DesktopLayersPresentableLocked(const WmDesktopLayers& layers) {
             if(!DesktopLayerLocked(g_windows[sorted[j]],now,false))return false;
             if(now.window!=old.window || now.incarnation!=old.incarnation)continue;
             if(now.backing!=old.backing || now.width!=old.width || now.height!=old.height ||
-               now.stride!=old.stride || now.bytes!=old.bytes || now.legacyOpaque!=old.legacyOpaque)return false;
+               now.stride!=old.stride || now.bytes!=old.bytes || now.legacyOpaque!=old.legacyOpaque ||
+               now.glassBodyRevision!=old.glassBodyRevision)return false;
             found=true;break;
         }
         if(!found)return false;

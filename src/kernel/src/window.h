@@ -13,6 +13,7 @@
 #include "../../shared/wm_window_state.h"
 
 struct BrookDesktopSurface;
+struct BrookDesktopBodies;
 
 namespace brook {
 
@@ -63,16 +64,21 @@ struct WmDesktopLayer {
     char title[64],appId[128];
     uint16_t ownerPid;uint64_t ownerIncarnation;
     uint32_t caretX,caretY,caretWidth,caretHeight;
+    uint64_t glassBodyRevision = 0;
+    uint32_t glassBodyFlags = 0;
 };
 struct WmDesktopLayers {
     uint32_t count,theme,appearance,scale;
     uint64_t launcherGeneration,settingsGeneration;
     CapturePrivacy privacy;
     WmDesktopLayer layers[WM_MAX_WINDOWS];
+    uint64_t bodyScene;
 };
 // Unsupported visible content fails the entire capture, so callers can fall
 // back to the existing compositor without silently omitting a window.
 bool WmAcquireDesktopLayers(WmDesktopLayers* out);
+int WmDesktopBodiesQuery(::BrookDesktopBodies& out);
+int WmDesktopBodiesApplied(const ::BrookDesktopBodies& applied, uint64_t renderer);
 // Clone an already retained snapshot; the caller serializes its lifetime and
 // releases the independent clone with WmReleaseDesktopLayers.
 bool WmRetainDesktopLayers(const WmDesktopLayers& source,WmDesktopLayers* out);

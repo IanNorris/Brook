@@ -244,7 +244,8 @@ int64_t sys_brook_wm_glass_body(uint64_t op, uint64_t version, uint64_t window,
     if (op == BROOK_GLASS_BODY_SET && brook_glass_body_flags_valid(flags))
         return brook::WmSetOwnedGlassBody(proc, static_cast<uint32_t>(window), incarnation, flags);
     if (op == BROOK_GLASS_BODY_STATUS && !flags)
-        return brook::WmOwnedGlassBodyStatus(proc, static_cast<uint32_t>(window), incarnation, 0);
+        return brook::WmOwnedGlassBodyStatus(proc, static_cast<uint32_t>(window), incarnation,
+                                             brook::CompositorBodyRendererToken(0, true));
     return -EINVAL;
 }
 

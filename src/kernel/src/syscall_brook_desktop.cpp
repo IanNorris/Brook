@@ -9,6 +9,7 @@
 
 #include "syscall.h"
 #include "desktop_layers_export.h"
+#include "../../shared/brook_glass_body.h"
 #include "desktop_capture_access.h"
 #include "fs_context.h"
 #include "mount_namespace.h"
@@ -243,12 +244,36 @@ int64_t sys_brook_desktop_layers(uint64_t op,uint64_t address,uint64_t size,uint
         // Stage 1.5: the renderer's backdrop-blur capability, used while it
         // holds the present lease (owner as in the capture ops).
         if(address || size || a!=BROOK_DESKTOP_CAPS_VERSION || b>0xffffffffULL || c)return -EINVAL;
+        if ((b & BROOK_DESKTOP_CAP_GLASS_CLIENT_BODY) && !nv && !DesktopIntelCaptureOwner(proc,owner))
+            return -EPERM;
         return CompositorSetRendererCapabilities(proc->leaderIncarnation?proc->leaderIncarnation:proc->incarnation,
                                                  static_cast<uint32_t>(b));
     }
     if(op==BROOK_DESKTOP_CLIENT_FRAME){
         if(address || size || !a || a>BROOK_DESKTOP_LAYER_LIMIT || !b || !c)return -EINVAL;
         brook::WmNoteClientFrame(b,c);return 0;
+    }
+    if (op == BROOK_DESKTOP_BODIES_QUERY || op == BROOK_DESKTOP_BODIES_APPLIED) {
+        if (!address || address > ~uint64_t{0} - size || size != sizeof(BrookDesktopBodies) ||
+            a || b || c) return -EINVAL;
+        const bool applied = op == BROOK_DESKTOP_BODIES_APPLIED;
+        const uint64_t token = brook::CompositorBodyRendererToken(owner, applied);
+        if (applied && !token) return -ENODEV;
+        auto* wire = static_cast<BrookDesktopBodies*>(kmalloc(sizeof(BrookDesktopBodies)));
+        if (!wire) return -ENOMEM;
+        int64_t result = -EFAULT;
+        if (CopyFromUser(wire, address, sizeof(*wire))) {
+            if (wire->version != BROOK_DESKTOP_BODIES_VERSION ||
+                (!applied && (wire->count || wire->admitted || wire->tint || wire->radius || wire->opacity))) result = -EINVAL;
+            else if (applied) result = brook::WmDesktopBodiesApplied(*wire, token);
+            else {
+                __builtin_memset(wire->bodies, 0, sizeof(wire->bodies));
+                result = brook::WmDesktopBodiesQuery(*wire);
+                if (!result && !CopyToUser(address, wire, sizeof(*wire))) result = -EFAULT;
+            }
+        }
+        kfree(wire);
+        return result;
     }
     if(op==BROOK_DESKTOP_SURFACES_QUERY){
         if(size!=sizeof(BrookDesktopSurfaces) || a || b || c || !address || address>~uint64_t{0}-size)return -EINVAL;
@@ -280,10 +305,11 @@ int64_t sys_brook_desktop_layers(uint64_t op,uint64_t address,uint64_t size,uint
     // c: BROOK_DESKTOP_LAYERS_CULL_OCCLUDED with the keep op only.
     const bool cull=keepOp && c==BROOK_DESKTOP_LAYERS_CULL_OCCLUDED;
     const bool tracked=op==BROOK_DESKTOP_LAYERS_CAPTURE_TRACKED || op==BROOK_DESKTOP_LAYERS_CAPTURE_TRACKED_SELECTIVE || keepOp;
-    if((op!=BROOK_DESKTOP_LAYERS_QUERY && op!=BROOK_DESKTOP_LAYERS_CAPTURE && !tracked) ||
+    const bool sceneQuery = op == BROOK_DESKTOP_LAYERS_QUERY_SCENE;
+    if((!sceneQuery && op!=BROOK_DESKTOP_LAYERS_QUERY && op!=BROOK_DESKTOP_LAYERS_CAPTURE && !tracked) ||
        size!=sizeof(BrookDesktopLayers) || (op!=BROOK_DESKTOP_LAYERS_CAPTURE_TRACKED_SELECTIVE && !keepOp && a) ||
        a>0xffffffffULL || (!keepOp && b) || b>0xffffffffULL || (c && !cull) || address>~uint64_t{0}-size)return -EINVAL;
-    const bool capture=op!=BROOK_DESKTOP_LAYERS_QUERY;
+    const bool capture=!sceneQuery && op!=BROOK_DESKTOP_LAYERS_QUERY;
     auto* wire=static_cast<BrookDesktopLayers*>(kmalloc(sizeof(BrookDesktopLayers)));
     auto* layers=static_cast<brook::WmDesktopLayers*>(kmalloc(sizeof(brook::WmDesktopLayers)));
     uint64_t scratchBytes=65536;
@@ -311,11 +337,17 @@ int64_t sys_brook_desktop_layers(uint64_t op,uint64_t address,uint64_t size,uint
             __atomic_add_fetch(&brook::g_desktopCaptureStats.writerBusy,1,__ATOMIC_RELAXED);result=-EAGAIN;
         }else if(!acquired)result=-95;
         else {
+            // Legacy renderers still see an opaque body while the toolkit
+            // restores its theme after losing the newer renderer's lease.
+            const bool flattenBodies = !brook::CompositorBodyRendererToken(owner, false) &&
+                (layers->bodyScene & BROOK_DESKTOP_BODY_PRESENT);
+            const uint32_t bodyTint = flattenBodies ? brook::WmCurrentPalette().launcher | 0xff000000u : 0;
             auto sink=[&](const brook::WmDesktopLayer& layer,uint64_t offset,uint64_t destination,uint64_t bytes){
                 // Never let pixel output overwrite the request/metadata.
                 if(destination<address+size && address<destination+bytes)return false;
                 // Straight from the VFB pages to the caller unless the caret has to be drawn in.
-                if(!layer.caretWidth || !layer.caretHeight){
+                const bool flatten = flattenBodies && layer.glassBodyFlags && !layer.legacyOpaque;
+                if(!flatten && (!layer.caretWidth || !layer.caretHeight)){
                     for(uint64_t done=0;done<bytes;){
                         const uint64_t at=offset+done,inPage=at&4095,n=4096-inPage<bytes-done?4096-inPage:bytes-done;
                         const auto* page=static_cast<const uint8_t*>(brook::UserMappingBufferPage(layer.backing,at/4096));
@@ -325,6 +357,11 @@ int64_t sys_brook_desktop_layers(uint64_t op,uint64_t address,uint64_t size,uint
                     return true;
                 }
                 if(!brook::UserMappingBufferRead(layer.backing,offset,scratch,bytes))return false;
+                if (flatten) {
+                    auto* pixels = reinterpret_cast<uint32_t*>(scratch);
+                    for (uint64_t i = 0; i < bytes / sizeof(uint32_t); ++i)
+                        pixels[i] = brook_glass_body_opaque_pixel(pixels[i], bodyTint);
+                }
                 brook::DesktopInvertCaret(layer,offset,scratch,bytes);
                 return CopyToUser(destination,scratch,bytes);
             };
@@ -353,6 +390,7 @@ int64_t sys_brook_desktop_layers(uint64_t op,uint64_t address,uint64_t size,uint
                 result=brook::BdwOffscreenRegisterScene(owner,layers,&wire->reserved);adopted=!result;
             }
 #endif
+            if (!result && sceneQuery) wire->reserved = layers->bodyScene;
             if(!result && !CopyToUser(address,wire,sizeof(*wire)))result=-EFAULT;
             if(!adopted)brook::WmReleaseDesktopLayers(layers);
             else layers=nullptr;
