@@ -54,6 +54,7 @@ in stdenv.mkDerivation {
     ${if enableVulkanCompositor then ''
       cp ${../vulkan-compositor-pkg/renderer.c} "$sourceRoot/renderer.c"
       cp ${../vulkan-compositor-pkg/renderer.h} "$sourceRoot/renderer.h"
+      cp ${../vulkan-compositor-pkg/frame_cpu_clock.h} "$sourceRoot/frame_cpu_clock.h"
       cp ${../vulkan-compositor-pkg/surface.c} "$sourceRoot/surface.c"
       cp ${../vulkan-compositor-pkg/surface.h} "$sourceRoot/surface.h"
       cp ${../vulkan-compositor-pkg/scene.h} "$sourceRoot/scene.h"
