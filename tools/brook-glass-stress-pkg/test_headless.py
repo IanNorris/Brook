@@ -4,6 +4,7 @@
 import json
 import os
 from pathlib import Path
+import resource
 import signal
 import subprocess
 import sys
@@ -29,7 +30,59 @@ def check_wakes(report):
 
 def check_reaped(report):
     assert report["workers_started"] == report["workers_reaped"], report
-    assert report["stop_ms"] < 200, report
+    assert report["processes_started"] == report["processes_reaped"], report
+    assert report["stop_ms"] < 250, report
+
+
+def check_bands(report):
+    bands = report["priority_bands"]
+    assert [b["nice"] for b in bands[:5]] == [-10, -5, 0, 10, 19], bands
+    assert sum(b["workers_started"] for b in bands) == report["workers_started"], bands
+    assert sum(b["measured_wakes"] for b in bands) == report["measured_wakes"], bands
+    assert 0 < report["fairness_index"] <= 1, report
+    assert abs(sum(b["expected_share_percent"] for b in bands if b["policy"] == "normal") - 100) < .01
+    if len(bands) == 6:
+        assert bands[5]["policy"] == "idle" and bands[5]["expected_share_percent"] is None, bands
+    for band in bands:
+        assert sum(count for _, count in band["wake_histogram"]) == band["measured_wakes"], band
+        if band["measured_wakes"]:
+            assert 0 <= band["wake_p50_us"] <= band["wake_p99_us"] <= band["wake_max_us"], band
+
+
+def address_space_limit():
+    # Only the temporary subprocess and its children get the low limit.
+    resource.setrlimit(resource.RLIMIT_AS, (6 * 1024 * 1024,) * 2)
+
+
+def check_spawn_limits(command):
+    args = command + ["--threads", "128", "--processes", "3", "--priority", "wide-spread",
+                      "--duration", "1", "--cpu", "15", "--wakeups", "500"]
+    result = subprocess.run(args, preexec_fn=address_space_limit, capture_output=True, text=True,
+                            check=True, timeout=6)
+    report = json.loads(result.stdout)
+    assert report["reason"] == "duration" and report["spawn_cap_reached"], report
+    assert 0 < report["workers_started"] < report["settings"]["threads"], report
+    assert report["workers_unstarted"] == 128 - report["workers_started"], report
+    assert any(f["kind"] == "thread" and f["errno"] in (11, 12) and f["count"]
+               for f in report["spawn_failures"]), report
+    check_wakes(report)
+    check_bands(report)
+    check_reaped(report)
+    print("constrained address space", report["processes_started"], report["workers_started"],
+          report["spawn_failures"], report["stop_ms"])
+
+    if os.geteuid() != 0:
+        def no_children():
+            resource.setrlimit(resource.RLIMIT_NPROC, (0, 0))
+
+        args = command + ["--threads", "6", "--processes", "3", "--duration", "1"]
+        result = subprocess.run(args, preexec_fn=no_children, capture_output=True, text=True,
+                                check=True, timeout=3)
+        report = json.loads(result.stdout)
+        assert report["reason"] == "spawn-cap" and report["workers_unstarted"] == 6, report
+        assert report["spawn_failures"] == [{"kind": "process", "errno": 11, "count": 3}], report
+        check_reaped(report)
+        print("constrained process count", report["spawn_failures"])
 
 
 def main():
@@ -52,6 +105,7 @@ def main():
             assert report["settings"]["threads"] == len(cpus) * multiplier, report
             assert report["workers_started"] == len(cpus) * multiplier, report
             assert report["worker_errors"] == 0, report
+            check_bands(report)
             assert report["elapsed_sec"] >= 1.99, report
             assert report["per_core_cpu_percent"], report
             assert report["context_switches_per_second"] > 0, report
@@ -69,6 +123,7 @@ def main():
 
         bad = subprocess.run(command + ["--duration", "1801"], capture_output=True, text=True)
         assert bad.returncode == 2 and "1800" in bad.stderr, bad
+        check_spawn_limits(command)
 
         # A stopped run produces live data, then the terminal sample. Measure
         # all the way from the external signal through process exit.

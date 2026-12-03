@@ -86,3 +86,29 @@ EOF requests worker teardown, including during a pending configuration.
 A controlled runner also stops if stdout cannot be drained. With a separate
 `--json` file, the terminal sample records `output-backpressure` after all
 workers have been reaped. Headless runs without `--control` do not poll stdin.
+# Grouped workers and priority statistics
+
+`--threads` is the total workload thread count, up to 64 times the available
+CPUs. `--processes` distributes them over up to 256 child process groups, with
+no empty groups when fewer threads are requested. Each group stops trying
+further thread starts after a failed creation. The others remain independent.
+`spawn_failures` counts actual failed calls by errno, and `workers_unstarted`
+includes requests skipped when a group reaches a limit. `spawn_cap_reached`
+distinguishes a resource cap from other errors.
+
+`--priority equal|mostly-normal|wide-spread` selects the requested priority
+distribution. Reported bands correspond to requested nice values, and the
+expected nice-weight share uses each admitted worker's effective nice after
+any fallback. `idle` is an opportunistic band only when `SCHED_IDLE` succeeds.
+Its expected weighted share is unavailable and it does not enter the Jain
+index. Permission failures fall back to nice 0 where allowed and remain visible
+in the requested bands. Mix changes work bursts and yields independently.
+
+The Jain index compares cumulative CPU service per worker divided by effective
+nice weight. It describes distribution in the workload, with a weight-based
+reference most relevant while contending. Workers deliberately sleeping or
+reaching a duty limit can also change it. Wake latency histograms are cumulative
+per run. Each final row has sparse `[inclusive_bound_us, count]` pairs, with
+`null` as the last bound when the overflow bucket has samples. The checkpoint
+and service-event fields are estimates based on workload observations, with
+no claim to measure uninterrupted scheduler ready intervals or all dispatches.

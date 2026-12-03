@@ -31,16 +31,20 @@ static void write_config(FILE *file, const struct stress_config *config)
 {
     fprintf(file, "{\"cpu_percent\":%u,\"threads\":%u,"
                   "\"wakes_per_thread_s\":%u,\"interactive_percent\":%u,"
-                  "\"memory_mib\":%u,\"duration_sec\":%u}",
+                  "\"memory_mib\":%u,\"duration_sec\":%u,\"processes\":%u,\"priority\":\"%s\"}",
             config->cpu_percent, config->workers, config->wakes_per_second,
-            config->interactive_percent, config->memory_mib, config->duration_sec);
+            config->interactive_percent, config->memory_mib, config->duration_sec,
+            config->processes, stress_priority_name(config->priority));
 }
 
 static int describe(void)
 {
     unsigned cpus = stress_cpu_count();
-    printf("{\"cpus\":%u,\"max_duration_sec\":%u,\"presets\":{",
-           cpus, STRESS_MAX_DURATION);
+    printf("{\"cpus\":%u,\"max_duration_sec\":%u,\"max_threads\":%u,\"max_processes\":%u,\"priorities\":[",
+           cpus, STRESS_MAX_DURATION, STRESS_MAX_THREADS_PER_CPU * cpus, STRESS_MAX_PROCESSES);
+    for (unsigned priority = 0; priority < STRESS_PRIORITY_COUNT; ++priority)
+        printf("%s\"%s\"", priority ? "," : "", stress_priority_name((enum stress_priority)priority));
+    fputs("],\"presets\":{", stdout);
     const char *names[] = {"calm", "busy", "storm"};
     for (unsigned i = 0; i < sizeof(names) / sizeof(*names); ++i) {
         struct stress_config config;
@@ -51,6 +55,84 @@ static int describe(void)
     }
     puts("}}");
     return fflush(stdout) == EOF;
+}
+
+static void json_metric(FILE *file, const char *name, double value)
+{
+    fprintf(file, ",\"%s\":", name);
+    json_number(file, value);
+}
+
+static void write_bands(FILE *file, const struct stress_sample *sample)
+{
+    fputs(",\"priority_bands\":[", file);
+    for (unsigned i = 0; i < STRESS_PRIORITY_BANDS; ++i) {
+        const struct stress_priority_band *band = &sample->priority_bands[i];
+        if (i == STRESS_NICE_BANDS) {
+            if (!band->workers_started)
+                break;
+            fputs(",{\"policy\":\"idle\",\"nice\":null", file);
+        } else {
+            fprintf(file, "%s{\"policy\":\"normal\",\"nice\":%d", i ? "," : "", stress_band_nice(i));
+        }
+        fprintf(file, ",\"workers_started\":%u,\"priority_fallbacks\":%u,\"measured_wakes\":%llu",
+                band->workers_started, band->priority_fallbacks, (unsigned long long)band->wake_count);
+        json_metric(file, "cpu_share_percent", band->cpu_share_percent);
+        json_metric(file, "expected_share_percent", band->expected_share_percent);
+        json_metric(file, "runs_per_second", band->runs_per_second);
+        json_metric(file, "max_runnable_gap_us", band->max_runnable_gap_us);
+        json_metric(file, "service_events_per_second", band->service_events_per_second);
+        json_metric(file, "max_runnable_checkpoint_delay_us", band->max_runnable_checkpoint_delay_us);
+        if (band->wake_count) {
+            fprintf(file, ",\"wake_p50_us\":%llu,\"wake_p99_us\":%llu,\"wake_max_us\":%llu",
+                    (unsigned long long)band->wake_p50_us, (unsigned long long)band->wake_p99_us,
+                    (unsigned long long)band->wake_max_us);
+        } else {
+            fputs(",\"wake_p50_us\":null,\"wake_p99_us\":null,\"wake_max_us\":null", file);
+        }
+        if (strcmp(sample->reason, "running")) {
+            /* Sparse [inclusive upper bound in us, count]. null is the terminal overflow bucket. */
+            fputs(",\"wake_histogram\":[", file);
+            bool comma = false;
+            for (unsigned bucket = 0; bucket < STRESS_WAKE_BUCKETS; ++bucket) {
+                uint64_t count = band->wake_histogram[bucket];
+                if (!count)
+                    continue;
+                if (bucket == STRESS_WAKE_BUCKETS - 1)
+                    fprintf(file, "%s[null,%llu]", comma ? "," : "", (unsigned long long)count);
+                else
+                    fprintf(file, "%s[%llu,%llu]", comma ? "," : "",
+                            (unsigned long long)stress_wake_bucket_upper(bucket), (unsigned long long)count);
+                comma = true;
+            }
+            fputc(']', file);
+        }
+        fputc('}', file);
+    }
+    fputc(']', file);
+}
+
+static void write_spawn_failures(FILE *file, const struct stress_config *config,
+                                 const struct stress_sample *sample)
+{
+    fprintf(file, ",\"processes_started\":%u,\"processes_reaped\":%u,\"workers_unstarted\":%u,"
+                  "\"idle_admission_failures\":%u,\"spawn_cap_reached\":%s,\"spawn_failures\":[",
+            sample->processes_started, sample->processes_reaped, config->workers - sample->workers_started,
+            sample->idle_admission_failures, sample->spawn_cap_reached ? "true" : "false");
+    bool comma = false;
+    for (unsigned error = 0; error < STRESS_ERRNO_COUNT; ++error) {
+        if (sample->process_spawn_failures[error]) {
+            fprintf(file, "%s{\"kind\":\"process\",\"errno\":%u,\"count\":%u}", comma ? "," : "",
+                    error, sample->process_spawn_failures[error]);
+            comma = true;
+        }
+        if (sample->thread_spawn_failures[error]) {
+            fprintf(file, "%s{\"kind\":\"thread\",\"errno\":%u,\"count\":%u}", comma ? "," : "",
+                    error, sample->thread_spawn_failures[error]);
+            comma = true;
+        }
+    }
+    fputc(']', file);
 }
 
 static void write_sample(FILE *file, const struct stress_config *config,
@@ -100,6 +182,9 @@ static void write_sample(FILE *file, const struct stress_config *config,
     json_number(file, sample->run_queue_depth);
     fputs(",\"rain_intensity\":", file);
     json_number(file, sample->rain_intensity);
+    write_spawn_failures(file, config, sample);
+    json_metric(file, "fairness_index", sample->fairness_index);
+    write_bands(file, sample);
     fputs("}\n", file);
 }
 
@@ -132,8 +217,8 @@ static int usage(FILE *file, int exit_code)
     fputs("Usage: brook-glass-stress --describe\n"
           "       brook-glass-stress --headless [--preset calm|busy|storm]\n"
           "       [--duration seconds] [--json path|-] [--stream [--control]]\n"
-          "       [--cpu percent] [--threads count] [--wakeups count] [--mix percent]\n"
-          "       [--memory-mib count]\n", file);
+          "       [--cpu percent] [--threads total] [--processes count] [--wakeups count]\n"
+          "       [--mix percent] [--memory-mib count] [--priority equal|mostly-normal|wide-spread]\n", file);
     return exit_code;
 }
 
@@ -229,12 +314,13 @@ int main(int argc, char **argv)
         return usage(stderr, 2);
 
     unsigned cpus = stress_cpu_count();
-    const char *preset = "calm", *json = "-";
+    const char *preset = "calm", *json = "-", *priority = NULL;
     bool stream = false, controlled = false;
     struct stress_config override = {0};
-    const char *flags[] = {"--cpu", "--threads", "--wakeups", "--mix", "--memory-mib", "--duration"};
+    const char *flags[] = {"--cpu", "--threads", "--wakeups", "--mix", "--memory-mib", "--duration", "--processes"};
     unsigned *values[] = {&override.cpu_percent, &override.workers, &override.wakes_per_second,
-                          &override.interactive_percent, &override.memory_mib, &override.duration_sec};
+                          &override.interactive_percent, &override.memory_mib, &override.duration_sec,
+                          &override.processes};
     unsigned present = 0;
     for (int i = 2; i < argc; ++i) {
         const char *flag = argv[i];
@@ -252,6 +338,8 @@ int main(int argc, char **argv)
             preset = argv[i];
         else if (strcmp(flag, "--json") == 0)
             json = argv[i];
+        else if (strcmp(flag, "--priority") == 0)
+            priority = argv[i];
         else {
             unsigned j = 0;
             while (j < sizeof(values) / sizeof(*values) && strcmp(flag, flags[j]) != 0)
@@ -264,10 +352,10 @@ int main(int argc, char **argv)
     if (controlled && !stream)
         return usage(stderr, 2);
     struct stress_config config;
-    if (stress_preset(preset, cpus, &config))
+    if (stress_preset(preset, cpus, &config) || (priority && stress_priority_parse(priority, &config.priority)))
         return usage(stderr, 2);
     unsigned *settings[] = {&config.cpu_percent, &config.workers, &config.wakes_per_second,
-                            &config.interactive_percent, &config.memory_mib, &config.duration_sec};
+                            &config.interactive_percent, &config.memory_mib, &config.duration_sec, &config.processes};
     for (unsigned i = 0; i < sizeof(values) / sizeof(*values); ++i) {
         if (present & (1u << i))
             *settings[i] = *values[i];

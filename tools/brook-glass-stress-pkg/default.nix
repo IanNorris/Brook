@@ -5,14 +5,14 @@ pkgs.stdenv.mkDerivation {
   src = ./.;
   buildPhase = ''
     runHook preBuild
-    $CC -std=c11 -O2 -Wall -Wextra -Werror main.c stress.c stress_metrics.c -o brook-glass-stress
+    $CC -std=c11 -O2 -Wall -Wextra -Werror -pthread main.c stress.c stress_metrics.c -o brook-glass-stress
     runHook postBuild
   '';
   doCheck = pkgs.stdenv.buildPlatform.canExecute pkgs.stdenv.hostPlatform
     && pkgs.stdenv.hostPlatform.isLinux;
   checkPhase = ''
     runHook preCheck
-    $CC -std=c11 -O2 -Wall -Wextra -Werror test_config.c stress.c stress_metrics.c -o test-config
+    $CC -std=c11 -O2 -Wall -Wextra -Werror -pthread test_config.c stress.c stress_metrics.c -o test-config
     ./test-config
     runHook postCheck
   '';

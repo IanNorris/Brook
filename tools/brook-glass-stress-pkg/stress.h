@@ -11,6 +11,15 @@
 #define STRESS_MAX_DURATION 1800u
 #define STRESS_MAX_CPU_COUNT 1024u
 #define STRESS_MAX_MEMORY_MIB 1024u
+#define STRESS_MAX_PROCESSES 256u
+#define STRESS_MAX_THREADS_PER_CPU 64u
+#define STRESS_NICE_BANDS 5u
+#define STRESS_PRIORITY_BANDS (STRESS_NICE_BANDS + 1u)
+#define STRESS_WAKE_BUCKETS 144u
+#define STRESS_ERRNO_COUNT 256u
+
+enum stress_priority { STRESS_PRIORITY_EQUAL, STRESS_PRIORITY_MOSTLY_NORMAL,
+                       STRESS_PRIORITY_WIDE_SPREAD, STRESS_PRIORITY_COUNT };
 
 struct stress_config {
     unsigned cpu_percent;
@@ -19,11 +28,22 @@ struct stress_config {
     unsigned interactive_percent;
     unsigned memory_mib;
     unsigned duration_sec;
+    unsigned processes;
+    enum stress_priority priority;
 };
 
 struct stress_core {
     unsigned id;
     double busy_percent;
+};
+
+struct stress_priority_band {
+    unsigned workers_started, priority_fallbacks;
+    double cpu_share_percent, expected_share_percent;
+    double runs_per_second, max_runnable_gap_us;
+    double service_events_per_second, max_runnable_checkpoint_delay_us;
+    uint64_t wake_count, wake_p50_us, wake_p99_us, wake_max_us;
+    uint64_t wake_histogram[STRESS_WAKE_BUCKETS];
 };
 
 struct stress_sample {
@@ -33,6 +53,11 @@ struct stress_sample {
     unsigned core_count;
     unsigned workers_started;
     unsigned workers_reaped;
+    unsigned processes_started, processes_reaped;
+    unsigned idle_admission_failures;
+    unsigned process_spawn_failures[STRESS_ERRNO_COUNT];
+    unsigned thread_spawn_failures[STRESS_ERRNO_COUNT];
+    bool spawn_cap_reached;
     unsigned worker_errors;
     int first_worker_error_pid;
     int first_worker_exit_status;
@@ -48,6 +73,8 @@ struct stress_sample {
     double tagged_io_blocked;
     double run_queue_depth;
     double rain_intensity;
+    double fairness_index;
+    struct stress_priority_band priority_bands[STRESS_PRIORITY_BANDS];
     const char *reason;
 };
 
@@ -65,6 +92,10 @@ struct stress_control {
 typedef void (*stress_observe_fn)(const struct stress_sample *, void *);
 
 unsigned stress_cpu_count(void);
+const char *stress_priority_name(enum stress_priority priority);
+int stress_priority_parse(const char *name, enum stress_priority *priority);
+int stress_band_nice(unsigned band);
+uint64_t stress_wake_bucket_upper(unsigned bucket);
 int stress_count_online_cpus(FILE *file, const cpu_set_t *affinity);
 int stress_preset(const char *name, unsigned cpus, struct stress_config *config);
 int stress_validate(const struct stress_config *config, unsigned cpus,

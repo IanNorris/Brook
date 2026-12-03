@@ -178,7 +178,7 @@ static void test_rain_stats(void)
         .rain_intensity = stress_rain_intensity(path, now),
         .reason = "running",
     };
-    const struct stress_config config = {0};
+    const struct stress_config config = {.processes = 1};
     char *output = NULL;
     size_t length = 0;
     FILE *record = open_memstream(&output, &length);
@@ -216,9 +216,18 @@ int main(void)
     config.memory_mib = 1025;
     assert(stress_validate(&config, 12, UINT64_MAX, error, sizeof(error)) == -1);
     config.memory_mib = 0;
-    config.workers = 49;
+    config.workers = 64 * 12;
+    config.processes = 256;
+    assert(stress_validate(&config, 12, 0, error, sizeof(error)) == 0);
+    ++config.workers;
     assert(stress_validate(&config, 12, 0, error, sizeof(error)) == -1);
-    config.workers = 48;
+    --config.workers;
+    ++config.processes;
+    assert(stress_validate(&config, 12, 0, error, sizeof(error)) == -1);
+    config.processes = 1;
+    assert(stress_priority_parse("wide-spread", &config.priority) == 0);
+    assert(config.priority == STRESS_PRIORITY_WIDE_SPREAD);
+    assert(stress_priority_parse("unknown", &config.priority) == -1);
     config.duration_sec = STRESS_MAX_DURATION;
     assert(stress_validate(&config, 12, 0, error, sizeof(error)) == 0);
     ++config.duration_sec;
