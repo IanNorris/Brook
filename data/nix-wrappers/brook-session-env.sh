@@ -13,6 +13,14 @@ fi
 
 export XDG_SESSION_TYPE=wayland
 
+if [[ -z "${SESSION_MANAGER:-}" && -f /etc/brook-xsmp && -x /nix/profile/bin/brook-xsmp ]]; then
+    if brook_xsmp_address=$(/nix/profile/bin/brook-xsmp --print-address); then
+        export SESSION_MANAGER="$brook_xsmp_address"
+    fi
+    unset brook_xsmp_address
+fi
+
+
 export XDG_DATA_DIRS="${XDG_DATA_DIRS:-/usr/share}"
 case ":$XDG_DATA_DIRS:" in
     *":/nix/profile/share:"*) ;;

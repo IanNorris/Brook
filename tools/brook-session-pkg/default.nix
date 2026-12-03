@@ -44,5 +44,13 @@ in pkgs.runCommandCC "brook-session-dbus-1" {
     $(pkg-config --cflags --libs ice sm) -Wl,--wrap=syscall -o test-xsmp-transport
   ./test-xsmp-transport
   ./test-xsmp-transport --brook
+  $CC -std=c11 -O2 -Wall -Wextra -Werror -I. \
+    ${./xsmp-shutdown.c} ${./xsmp-session.c} ${./xsmp-manager.c} \
+    $(pkg-config --cflags --libs ice sm) -o $out/bin/brook-xsmp
+  { printf '#!%s/bin/bash\n' '${pkgs.bash}'
+    printf 'set -- %s/bin/brook-xsmp\n' "$out"
+    cat ${./start-xsmp.sh}
+  } > "$out/bin/hardware-xsmp"
+  chmod +x "$out/bin/hardware-xsmp"
   $out/bin/brook-dbus --version
 ''

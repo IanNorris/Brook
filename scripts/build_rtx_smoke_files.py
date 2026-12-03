@@ -116,7 +116,7 @@ TCP_MARKERS = ('arp-async-probe', 'tcp-async-neighbor', 'tcp-try-transmit', 'tcp
 ETC_ALLOWED |= set(TCP_MARKERS)
 RELEASE_NOTES_LIMIT = 4096
 RELEASE_NOTES_PATH = 'ETC/brook-release-notes'
-ETC_ALLOWED.update(('brook-release-notes', 'build-provenance'))
+ETC_ALLOWED.update(('brook-release-notes', 'build-provenance', 'brook-xsmp'))
 # Desktop live stick (--session desktop): the VMware RC session over the RAM
 # store, plus the RTX status helper. If the store does not mount, the services
 # fail to start and the kernel console, bridge and remote update stay usable.
@@ -594,6 +594,15 @@ def desktop_payload(args, initrd):
                    ('bytes', 'sha256', 'partition_guid', 'partition_name', 'profile', 'record', 'slot')
                    if k in store}
     rc = DESKTOP_RC
+    if getattr(args, 'brook_xsmp', False):
+        for program in ('brook-xsmp', 'hardware-xsmp'):
+            executable = profile / 'bin' / program
+            if not executable.is_file() or not os.access(executable, os.X_OK):
+                raise SystemExit(f'--brook-xsmp: profile is missing {program}')
+        fat_write(initrd, 'ETC/brook-xsmp', b'1\n')
+        launch = b'run --service --once --console --uid 1000 --gid 100 /nix/profile/bin/hardware-xsmp\n'
+        rc = rc.replace(b'run --service --once --console /nix/profile/bin/waylandd\n',
+                        launch + b'run --service --once --console /nix/profile/bin/waylandd\n')
     if getattr(args, 'waylandd_shm_damage', False):
         fat_write(initrd, 'ETC/waylandd-shm-damage', b'1\n')
     if getattr(args, 'waylandd_xwayland_frame_min_us', None) is not None:
@@ -772,6 +781,8 @@ def build(args):
         raise SystemExit("Initrd lock-watch marker differs from the requested setting")
     if ('brook-notifications' in etc) != getattr(args, 'brook_notifications', False):
         raise SystemExit('Initrd notifications marker differs from the requested trial setting')
+    if ('brook-xsmp' in etc) != getattr(args, 'brook_xsmp', False):
+        raise SystemExit('Initrd XSMP marker differs from the requested trial setting')
     if ('nv-glass-import-cache' in etc) != args.nv_glass_import_cache_default:
         raise SystemExit('NVIDIA Glass import-cache marker mismatch')
     if ('nv-glass-priority' in etc) != args.nv_glass_priority:
@@ -974,6 +985,8 @@ def parse_args(argv=None):
                    help='exact Mesa NVK ICD in the /nix store on BROOK_SYSTEM, required by --nv-glass')
     p.add_argument('--brook-notifications', action='store_true',
                    help='trial stacked Clearwater notifications and the history tray')
+    p.add_argument('--brook-xsmp', action='store_true',
+                   help='enable the restartable local XSMP manager in an updated desktop profile')
     p.add_argument('--nv-dp-link-watch', action='store_true',
                    help='observe both DP links and EDID on the qualified RTX board; disable experimental dp-idle')
     p.add_argument('--nv-dp-reconnect', action='store_true',
@@ -1096,6 +1109,8 @@ def parse_args(argv=None):
     args = p.parse_args(argv)
     if args.brook_notifications and args.session != 'desktop':
         p.error('--brook-notifications requires --session desktop')
+    if args.brook_xsmp and args.session != 'desktop':
+        p.error('--brook-xsmp requires --session desktop')
     if args.nv_dp_reconnect:
         if not args.nv_gsp or args.nv_gsp_no_autostart:
             p.error('--nv-dp-reconnect requires GSP-RM autostart')

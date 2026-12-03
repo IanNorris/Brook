@@ -483,7 +483,17 @@ retain the application connection. Closing the portal request or disconnecting
 from the bus releases the hold. Group exit removes any residual hold during
 the shutdown census.
 
-## XSMP checked request handoff
+## XSMP session preparation
+
+The XSMP adapter uses the accepted local ICE socket's kernel credentials. It
+keeps the client's connection incarnation for the current shutdown attempt.
+`SmProcessID` and the ICE host string have no authority. XSMP serializes
+interaction, starts phase two only after all remaining clients have finished
+phase one, and separates preparation from `Die`. After
+`ShutdownCancelled`, any outstanding `SaveYourselfDone` drains against the
+old attempt before the same connection can take part in another one.
+
+### Checked request handoff for XSMP
 
 The kernel enables the XSMP pre-close stage only when the init-assigned
 brook-xsmp service registers a live application from an accepted local Unix
@@ -504,6 +514,27 @@ close workflow continue. An unregistered session takes the ordinary path.
 The libSM adapter uses accepted ICE sockets for registration and drops
 registrations on disconnect. It maps the kernel request to the existing
 save, cancel or Die protocol. Package tests exercise this with real local
-ICE clients and a syscall fixture. The relay QEMU test exercises the real
-kernel ABI with an init-assigned fixture manager. Desktop startup and a real
-application across both layers still require an integration run.
+ICE clients and a syscall fixture. The smaller relay QEMU test exercises the kernel ABI with an init-assigned
+fixture manager. The installed-session test uses the packaged manager and a
+real local libSM client.
+
+### Opt-in desktop startup
+
+An RTX desktop set can select the local manager with `--brook-xsmp` once its
+profile contains the updated session package and the normal brook-run
+wrapper. The image sets `/etc/brook-xsmp` and starts `hardware-xsmp` as an
+init-assigned service for the desktop UID. The supervisor restarts a failed
+manager. The manager listens on one filesystem ICE Unix socket in the
+existing private runtime directory and admits only peers with the same
+kernel-reported UID.
+
+The session wrapper publishes `SESSION_MANAGER` to new applications when no
+explicit value already exists. It resolves the published address through
+the manager executable, which checks the runtime directory, filesystem
+socket and current liveness lock. A stale address left by a killed manager
+is ignored. Existing connections do not survive a manager restart. Newly
+launched clients can reconnect, and the normal close path remains available
+for unregistered clients.
+
+The opt-in does not enable Wine or change the checked final sync and power
+operation.
