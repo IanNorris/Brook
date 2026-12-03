@@ -11,7 +11,7 @@ let
     f (if builtins.hasAttr "pkgs" (builtins.functionArgs f) then { inherit pkgs; } else {})) [
     "waylandd-pkg" "brook-player-pkg"
     "brook-gallery-pkg" "brook-settings-pkg" "brook-message-pkg" "brook-session-pkg" "locale-brook-pkg"
-    "brook-task-manager-pkg"
+    "brook-task-manager-pkg" "brook-photos-pkg"
   ];
   launchers = pkgs.runCommand "brook-release-launchers" { meta.license = pkgs.lib.licenses.mit; } ''
     mkdir -p $out/bin
@@ -40,6 +40,10 @@ let
     cat > $out/bin/hardware-brook-task-manager <<'SCRIPT'
     #!${pkgs.bash}/bin/bash
     exec /nix/profile/bin/brook-run /nix/profile/bin/brook-task-manager "$@"
+    SCRIPT
+    cat > $out/bin/hardware-brook-photos <<'SCRIPT'
+    #!${pkgs.bash}/bin/bash
+    exec /nix/profile/bin/brook-run /nix/profile/bin/brook-photos "$@"
     SCRIPT
     cat > $out/bin/brook-vlc <<'SCRIPT'
     #!${pkgs.bash}/bin/bash

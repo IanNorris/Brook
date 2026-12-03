@@ -35,6 +35,12 @@ in {
     cat > "$out/etc/xdg/mimeapps.list" <<'MIME'
     [Default Applications]
     inode/directory=org.gnome.Nautilus.desktop;
+    image/png=org.brook.Photos.desktop;
+    image/jpeg=org.brook.Photos.desktop;
+    image/webp=org.brook.Photos.desktop;
+    image/gif=org.brook.Photos.desktop;
+    image/bmp=org.brook.Photos.desktop;
+    image/tiff=org.brook.Photos.desktop;
     MIME
     for name in org.gnome.Nautilus org.freedesktop.FileManager1; do
       cat > "$out/share/dbus-1/services/$name.service" <<SERVICE

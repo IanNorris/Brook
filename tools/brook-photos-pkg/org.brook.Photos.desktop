@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Photos
+Comment=View pictures and screenshots
+Exec=brook-photos %f
+Icon=image-x-generic
+Categories=Graphics;Viewer;Photography;
+MimeType=image/png;image/jpeg;image/webp;image/gif;image/bmp;image/tiff;
+StartupWMClass=org.brook.Photos
+Terminal=false
