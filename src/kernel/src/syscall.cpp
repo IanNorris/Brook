@@ -590,6 +590,7 @@ void SyscallTableInit()
     g_syscallTable[SYS_EPOLL_CTL]       = sys_epoll_ctl;
     g_syscallTable[SYS_EPOLL_WAIT]      = sys_epoll_wait;
     g_syscallTable[SYS_EPOLL_PWAIT]     = sys_epoll_pwait;
+    g_syscallTable[SYS_EPOLL_PWAIT2]    = sys_epoll_pwait2;
     g_syscallTable[SYS_TIMER_CREATE] = sys_timer_create;
     g_syscallTable[SYS_TIMER_SETTIME] = sys_timer_settime;
     g_syscallTable[SYS_TIMER_GETTIME] = sys_timer_gettime;

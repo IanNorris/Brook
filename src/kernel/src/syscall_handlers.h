@@ -140,6 +140,10 @@ int64_t sys_epoll_pwait(uint64_t epfd, uint64_t eventsAddr,
                          uint64_t maxevents, uint64_t timeout_ms,
                          uint64_t sigmaskAddr, uint64_t sigsetsize);
 
+int64_t sys_epoll_pwait2(uint64_t epfd, uint64_t eventsAddr,
+                         uint64_t maxevents, uint64_t timeoutAddr,
+                         uint64_t sigmaskAddr, uint64_t sigsetsize);
+
 // syscall_fd.cpp
 int64_t sys_close(uint64_t fd, uint64_t, uint64_t,
                    uint64_t, uint64_t, uint64_t);

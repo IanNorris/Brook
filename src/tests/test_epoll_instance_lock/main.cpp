@@ -296,6 +296,22 @@ static void WaitInside(int si) {
 // Tests
 // ---------------------------------------------------------------------------
 
+static void TestEpollPwait2()
+{
+    const int ep = Create();
+    EpollEvent event{};
+    auto wait = [&](const brook::timespec& timeout) {
+        return sys_epoll_pwait2(ep, reinterpret_cast<uint64_t>(&event), 1,
+                                reinterpret_cast<uint64_t>(&timeout), 0, 0);
+    };
+    CHECK(wait({-1, 0}) == -EINVAL);
+    CHECK(wait({0, 1000000000}) == -EINVAL);
+    CHECK(wait({0, 0}) == 0);
+    const int fd = EventFd(1);
+    CHECK(Ctl(ep, EPOLL_CTL_ADD, fd, EPOLLIN, 44) == 0);
+    CHECK(wait({0, 100000}) == 1 && event.data.u64 == 44);
+}
+
 // One instance's scan is parked inside a readiness check. Other instances'
 // waits, ctl and poll readiness proceed; the stalled instance's own ctl
 // proceeds too (no epoll lock is held across watchReady).
@@ -796,6 +812,7 @@ int main() {
     g_proc = static_cast<Process*>(calloc(1, sizeof(Process)));
     g_proc->pid = 7;
     g_proc->fds = static_cast<FdEntry*>(calloc(MAX_FDS, sizeof(FdEntry)));
+    TestEpollPwait2();
     TestIndependentInstances();
     TestNested();
     TestEdgeTriggered();

@@ -232,6 +232,7 @@ static constexpr uint64_t SYS_ACCEPT4         = 288;
 static constexpr uint64_t SYS_EPOLL_CREATE1   = 291;
 static constexpr uint64_t SYS_MEMFD_CREATE    = 319;
 static constexpr uint64_t SYS_PIDFD_OPEN      = 434;
+static constexpr uint64_t SYS_EPOLL_PWAIT2    = 441;
 static constexpr uint64_t SYS_MEMFD_SECRET    = 447;
 static constexpr uint64_t SYS_FUTEX_WAITV     = 449;
 

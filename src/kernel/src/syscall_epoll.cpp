@@ -18,6 +18,7 @@
 #include "syscall_pipe.h"
 #include "syscall_unix_socket.h"
 #include "syscall_time.h"
+#include "timeout_value.h"
 #include "syscall_poll.h"
 #include "syscall_epoll.h"
 #include "syscall_netlink.h"
@@ -768,9 +769,10 @@ int64_t sys_epoll_ctl(uint64_t epfd, uint64_t op, uint64_t watchfd,
 
 static int64_t epoll_wait_impl(Process* proc, EpollInstance* ep,
                                 EpollEvent* kEvents, int maxevents,
-                                int timeout_ms, EpollDiagSnapshot* diag, uint64_t eventsAddr)
+                                uint64_t timeoutNs, EpollDiagSnapshot* diag, uint64_t eventsAddr)
 {
-    const uint64_t deadline = WaitDeadlineNs(timeout_ms < 0 ? ~0ULL : static_cast<uint64_t>(timeout_ms));
+    const bool infinite = timeoutNs == ~0ULL;
+    const uint64_t deadline = infinite ? ~0ULL : TimeoutAddSafe(ClockNowNs(1), timeoutNs);
     bool firstScan = true;
     for (;;) {
         EpollDiagAdd(diag, EpIterations);
@@ -780,7 +782,7 @@ static int64_t epoll_wait_impl(Process* proc, EpollInstance* ep,
         int n = EpollScanReady(walk, ep, kEvents, maxevents, diag, eventsAddr);
         if (n < 0) return n;
         if (n > 0) { EpollDiagAdd(diag, firstScan ? EpInitialReady : EpLaterReady); return n; }
-        if (timeout_ms == 0) { EpollDiagAdd(diag, EpTimeouts); return 0; }
+        if (timeoutNs == 0) { EpollDiagAdd(diag, EpTimeouts); return 0; }
         firstScan = false;
         walk->clearMemo();
         walk->collect(ep);
@@ -861,7 +863,7 @@ static int64_t epoll_wait_impl(Process* proc, EpollInstance* ep,
         // The instance mutex can sleep. Arm the timeout only after this scan:
         // SchedulerUnblock clears wakeupTick when granting a contended mutex.
         n = EpollScanReady(walk, ep, kEvents, maxevents, diag, eventsAddr);
-        if (!n && !fenceRetired && !HasReadInterruptSignal() && (timeout_ms < 0 || ClockNowNs(1) < deadline)) {
+        if (!n && !fenceRetired && !HasReadInterruptSignal() && (infinite || ClockNowNs(1) < deadline)) {
             uint64_t safetyMs = (timerWaiters.allocationFailed || fallbackTick) ? 5 : 100;
             for (int fd = 0; fd < EPOLL_MAX_FDS; fd++) {
                 auto* fde = walk->pins[fd];
@@ -893,16 +895,14 @@ static int64_t epoll_wait_impl(Process* proc, EpollInstance* ep,
         n = EpollScanReady(walk, ep, kEvents, maxevents, diag, eventsAddr);
         if (n < 0) return n;
         if (n > 0) { EpollDiagAdd(diag, EpLaterReady); return n; }
-        if (timeout_ms >= 0 && ClockNowNs(1) >= deadline) {
+        if (!infinite && ClockNowNs(1) >= deadline) {
             EpollDiagAdd(diag, EpTimeouts); return 0;
         }
         // Release pins only after unregistering the exact flattened leaves.
     }
 }
 
-int64_t sys_epoll_wait(uint64_t epfd, uint64_t eventsAddr,
-                        uint64_t maxevents, uint64_t timeout_ms,
-                        uint64_t, uint64_t)
+static int64_t EpollWaitUser(uint64_t epfd, uint64_t eventsAddr, uint64_t maxevents, uint64_t timeoutNs)
 {
     Process* proc = ProcessCurrent();
     if (!proc) return -EBADF;
@@ -944,13 +944,19 @@ int64_t sys_epoll_wait(uint64_t epfd, uint64_t eventsAddr,
 
     auto* diag = EpollDiagFor(proc);
     EpollDiagAdd(diag, EpCalls);
-    if (static_cast<int>(static_cast<int64_t>(timeout_ms)) == 0) EpollDiagAdd(diag, EpZeroTimeout);
-    int n = epoll_wait_impl(proc, ep, kEvents,
-                             static_cast<int>(maxevents),
-                             static_cast<int>(static_cast<int64_t>(timeout_ms)), diag, eventsAddr);
+    if (timeoutNs == 0) EpollDiagAdd(diag, EpZeroTimeout);
+    int64_t n = epoll_wait_impl(proc, ep, kEvents, static_cast<int>(maxevents), timeoutNs, diag, eventsAddr);
 
     if (kEvents != localEvents) kfree(kEvents);
     return n;
+}
+
+int64_t sys_epoll_wait(uint64_t epfd, uint64_t eventsAddr, uint64_t maxevents,
+                       uint64_t timeoutMs, uint64_t, uint64_t)
+{
+    const auto milliseconds = static_cast<int32_t>(timeoutMs);
+    const uint64_t timeoutNs = milliseconds < 0 ? ~0ULL : static_cast<uint64_t>(milliseconds) * 1000000ULL;
+    return EpollWaitUser(epfd, eventsAddr, maxevents, timeoutNs);
 }
 
 int64_t sys_epoll_pwait(uint64_t epfd, uint64_t eventsAddr,
@@ -960,6 +966,19 @@ int64_t sys_epoll_pwait(uint64_t epfd, uint64_t eventsAddr,
     int error = InstallWaitSignalMask(sigmaskAddr, sigsetsize);
     if (error) return error;
     return sys_epoll_wait(epfd, eventsAddr, maxevents, timeout_ms, 0, 0);
+}
+
+int64_t sys_epoll_pwait2(uint64_t epfd, uint64_t eventsAddr, uint64_t maxevents,
+                         uint64_t timeoutAddr, uint64_t sigmaskAddr, uint64_t sigsetsize)
+{
+    uint64_t timeoutNs = ~0ULL;
+    if (timeoutAddr) {
+        timespec requested{};
+        if (!CopyFromUser(&requested, timeoutAddr, sizeof(requested))) return -EFAULT;
+        if (!TimeoutNanoseconds(requested.tv_sec, requested.tv_nsec, &timeoutNs)) return -EINVAL;
+    }
+    const int error = InstallWaitSignalMask(sigmaskAddr, sigsetsize);
+    return error ? error : EpollWaitUser(epfd, eventsAddr, maxevents, timeoutNs);
 }
 
 } // namespace brook
