@@ -133,7 +133,7 @@ void Decode() {
 }
 
 void BootConsumerValues() {
-    const auto encoded = Sign(19, "ext2-writeback-mib=0\next2-stream-io=off\nnv-drm-pages=64k\nnv-drm-gpu-stats=on\n");
+    const auto encoded = Sign(19, "ext2-writeback-mib=0\next2-stream-io=off\nnv-drm-pages=64k\nnv-drm-gpu-stats=on\nsched-yield-native=on\nnv-aux-frame-unlock=on\nnv-glass-import-cache=off\n");
     Config config;
     assert(ParseRecord(View(encoded), esp, Check, signer, config) == Error::None);
     assert(Matches(BootOverride(config, "ext2-writeback-mib", Platform::Any), "0"));
@@ -143,6 +143,11 @@ void BootConsumerValues() {
     assert(!BootOverride(config, "nv-drm-pages", Platform::Intel).data);
     assert(!BootOverride(config, "nv-drm-gpu-stats", Platform::Nvidia).data);
     assert(Matches(BootOverride(config, "nv-drm-pages", Platform::Nvidia), "64k"));
+    assert(Matches(BootOverride(config, "sched-yield-native", Platform::Any), "on"));
+    assert(Matches(BootOverride(config, "nv-aux-frame-unlock", Platform::Nvidia), "on"));
+    assert(Matches(BootOverride(config, "nv-glass-import-cache", Platform::Nvidia), "off"));
+    assert(!BootOverride(config, "nv-glass-import-cache", Platform::Intel).data);
+    assert(!BootOverride(config, "nv-aux-frame-unlock", Platform::Nvidia, Phase::Runtime).data);
 }
 
 void TrialAdmission() {

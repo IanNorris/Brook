@@ -105,7 +105,7 @@ ETC_ALLOWED = {*MARKERS, 'i219-attach', 'i219-reset', 'i219-poll', 'hardware-pay
                # the retained /etc/hosts seed container runtimes bind (make_initrd.sh)
                'hosts',
                # trial: Glass waits this many ms after its render fence before presenting
-               'nv-glass-settle-ms',
+               'nv-glass-settle-ms', 'nv-glass-import-cache',
                # trial: waylandd's minimum interval between Xwayland frame callbacks (microseconds)
                'waylandd-xwayland-frame-min-us'}
 # --tcp-markers: the experimental windowed TCP sender (docs/tcp-sender-pipeline-plan.md), the
@@ -388,6 +388,8 @@ def embed_nv_glass(args, initrd, rc):
     dependencies = run(['nix-store', '--query', '--requisites', package, mesa],
                        stdout=subprocess.PIPE, text=True).stdout.splitlines()
     fat_write(initrd, 'ETC/nv-glass', b'1\n')
+    if args.nv_glass_import_cache_default:
+        fat_write(initrd, 'ETC/nv-glass-import-cache', b'1\n')
     if args.nv_glass_priority:
         fat_write(initrd, 'ETC/nv-glass-priority', b'1\n')
     if getattr(args, 'nv_glass_settle_ms', 0):
@@ -769,6 +771,8 @@ def build(args):
         raise SystemExit("Initrd lock-watch marker differs from the requested setting")
     if ('brook-notifications' in etc) != getattr(args, 'brook_notifications', False):
         raise SystemExit('Initrd notifications marker differs from the requested trial setting')
+    if ('nv-glass-import-cache' in etc) != args.nv_glass_import_cache_default:
+        raise SystemExit('NVIDIA Glass import-cache marker mismatch')
     if ('nv-glass-priority' in etc) != args.nv_glass_priority:
         raise SystemExit('Initrd Glass priority marker differs from the requested trial setting')
     link_watch = getattr(args, 'nv_dp_link_watch', False)
@@ -961,6 +965,8 @@ def parse_args(argv=None):
                    help='disable backdrop blur for a matched RTX Glass timing control')
     p.add_argument("--lock-watch", action="store_true",
                    help="record long kernel lock holds and acquisition stacks during a diagnostic trial")
+    p.add_argument('--nv-glass-import-cache-default', action='store_true',
+                   help='default to retained NVIDIA Glass GPU imports in this set')
     p.add_argument('--nv-glass-priority', action='store_true',
                    help='try high interleave and a short slice for authenticated RTX Glass rendering')
     p.add_argument('--nv-glass-icd', type=Path, metavar='NVK_ICD_JSON',
@@ -1141,6 +1147,8 @@ def parse_args(argv=None):
         p.error('--nv-glass-source requires --nv-glass')
     if args.nv_glass_no_blur and not args.nv_glass:
         p.error('--nv-glass-no-blur requires --nv-glass')
+    if args.nv_glass_import_cache_default and not args.nv_glass:
+        p.error('--nv-glass-import-cache-default requires --nv-glass')
     if args.nv_glass_priority and not args.nv_glass:
         p.error('--nv-glass-priority requires --nv-glass')
     if args.nv_drm_gart_l2cache and not args.nv_drm:

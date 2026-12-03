@@ -52,6 +52,14 @@ struct nv_gem_info {uint32_t handle,domain;uint64_t size,offset,map_handle;uint3
 struct nv_gem_new {struct nv_gem_info info;uint32_t channel_hint,align;};
 enum { NV_GEM_VRAM=2, NV_GEM_GART=4, NV_GEM_MAPPABLE=8 };
 _Static_assert(sizeof(struct nv_gem_new)==48,"Nouveau GEM_NEW ABI");
+enum FullscreenOutcome { FULLSCREEN_COPIED, FULLSCREEN_COMPOSED, FULLSCREEN_SKIPPED, FULLSCREEN_FAILED,
+                         FULLSCREEN_OUTCOMES };
+struct FullscreenCounters {
+    uint64_t commits[DESKTOP_FULLSCREEN_UNKNOWN+1], latchDeferred;
+    uint64_t reasons[DESKTOP_DIRECT_REASONS];
+};
+static struct FullscreenCounters g_fullscreenStats[FULLSCREEN_OUTCOMES];
+static struct DesktopFullscreenSource g_fullscreenShown;
 static int g_nvGlass,g_nvTimingVerbose,g_nvFullscreenCopy,g_nvRegionalDraw,g_nvRegionalRects;
 /* nv-glass-fast-release (BROOK_NV_FAST_RELEASE=1): see the NV present path. */
 static int g_nvFastRelease,g_nvImportCache;
@@ -572,7 +580,8 @@ static uint64_t idle_until(void){
 static int direct_scanout_evaluate(int dominant,const struct BrookDesktopLayers *layers,const struct DesktopTrackState *track,
                                    const struct DesktopGpuOffer *offer,int sampled,const struct DesktopOverlayFrameState *overlay,
                                    int shellOpen,int ringActive,int32_t originX,int32_t originY,
-                                   uint32_t width,uint32_t height,int nvBlock,struct DesktopDirectBuffer *layout){
+                                   uint32_t width,uint32_t height,int nvBlock,struct DesktopDirectBuffer *layout,
+                                   enum DesktopDirectReason *reasonOut){
     if(g_app.direct==DIRECT_MODE_OFF && !g_nvFullscreenCopy)return 0;
     struct DesktopDirectScene s={.dominant=dominant,.originX=originX,.originY=originY,.layers=layers->layers,.count=layers->count,.ringActive=ringActive,
         .kernelCapable=g_nvFullscreenCopy || g_app.direct==DIRECT_MODE_SHADOW || g_clientScanoutCap,.overlayBands=shellOpen!=0,
@@ -602,6 +611,7 @@ static int direct_scanout_evaluate(int dominant,const struct BrookDesktopLayers 
      s.cursorVisible=c->visible && desktop_direct_overlaps(c->x,c->y,c->width,c->height,
                                                           originX,originY,width,height);}
     const enum DesktopDirectReason reason=desktop_direct_eligible(&s,width,height);
+    if(reasonOut)*reasonOut=reason;
     ++g_direct.evaluated;++g_direct.reasons[reason];g_direct.last=(int)reason;
     const int eligible=reason==DESKTOP_DIRECT_OK;
     if(eligible && !g_direct.wasEligible)++g_direct.eligibleEnters;
@@ -1234,6 +1244,10 @@ static int render_frame(int drm,struct RenderContext *ctx,uint32_t *visible,uint
     const char *deferReason=NULL;
     uint64_t statsSubmitStart=0;
     struct DesktopGpuOffer *layerOffer[BROOK_DESKTOP_LAYER_LIMIT]={0};
+    int fullscreenObserved=0, fullscreenCopied=0, fullscreenLatchDeferred=0, fullscreenLayer=-1;
+    enum DesktopDirectReason fullscreenReason=DESKTOP_DIRECT_PREPARE;
+    struct DesktopFullscreenSource fullscreenSource={0};
+
     g_appWakeNs=0;
     if(syscall(BROOK_SYS_DESKTOP_LAYERS,BROOK_DESKTOP_LAYERS_QUERY,&layers,sizeof(layers),0,0,0) ||
        layers.count>BROOK_DESKTOP_LAYER_LIMIT ||
@@ -1586,6 +1600,27 @@ static int render_frame(int drm,struct RenderContext *ctx,uint32_t *visible,uint
     chromeEndNs=monotonic_ns();
     track->count=layers.count;track->valid=trackOk;
     struct DesktopFocusInfo focus;focus_query(&focus);
+    if(g_nvFullscreenCopy && (focus.state&BROOK_WINDOW_STATE_FULLSCREEN)){
+        fullscreenObserved=1;
+        fullscreenSource.window=focus.window;
+        fullscreenSource.incarnation=focus.incarnation;
+        for(unsigned i=0;i<layers.count;++i){
+            if(layers.layers[i].window!=focus.window || layers.layers[i].incarnation!=focus.incarnation)continue;
+            fullscreenLayer=(int)i;
+            if(layerOffer[i])fullscreenSource.commit=layerOffer[i]->packet.identity.commit;
+            break;
+        }
+        for(unsigned i=0;i<DESKTOP_GPU_OFFERS;++i){
+            const struct DesktopGpuOffer *o=&g_gpuChannel.offers[i];
+            const struct BrookGpuWindowIdentity *id=&o->packet.identity;
+            if(o->state==1 && o->latchArmed && id->window==focus.window &&
+               id->incarnation==focus.incarnation && id->commit>fullscreenSource.commit){
+                fullscreenLatchDeferred=1;
+                break;
+            }
+        }
+    }
+
     stage="overlay_capture";
     /* Recapture only when the kernel's overlay content generation changed. */
     const uint64_t overlayGeneration=overlay_generation();
@@ -1673,7 +1708,7 @@ static int render_frame(int drm,struct RenderContext *ctx,uint32_t *visible,uint
         const int ring=ctx->scanoutCount && (g_clientScanoutCap?direct_scanout_ring_active(&scanout):g_scanoutActive);
         const int ringBusy=scanout.armed!=UINT32_MAX || scanout.queued!=UINT32_MAX;
         if(direct_scanout_evaluate(dominant,&layers,track,offer,offer && desktop_gpu_offer_retained(offer),
-                                   &frameOverlay,focus.shell,ring,0,0,width,height,0,&layout) &&
+                                   &frameOverlay,focus.shell,ring,0,0,width,height,0,&layout,NULL) &&
            quiescent && !g_directMachine.fullDrawOwed && direct_scanout_frame(offer,&layout,frame,ringBusy)){
             result=2;stage="client_scanout";goto done;
         }
@@ -1728,14 +1763,14 @@ static int render_frame(int drm,struct RenderContext *ctx,uint32_t *visible,uint
                 desktop_overlay_cursor_equal(&overlayBase->cursor,&frameOverlay.cursor);
             if(overlayOnly){const uint64_t now=monotonic_ns();
                 if(g_lastOverlayOnlyNs && now>=g_lastOverlayOnlyNs && now-g_lastOverlayOnlyNs<DESKTOP_OVERLAY_ONLY_NS){
-                    ++g_stats.idleSkips;++g_overlayOnlySkips;result=2;stage="idle";deferReason="overlay_throttle";goto done;}
+                    ++g_stats.idleSkips;++g_overlayOnlySkips;fullscreenReason=DESKTOP_DIRECT_OVERLAY_THROTTLED;result=2;stage="idle";deferReason="overlay_throttle";goto done;}
                 g_lastOverlayOnlyNs=now;}
         }
     }
     /* Nothing new relative to an in-flight frame: it will present on its
      * own and keeps the lease, so stay idle. */
     if(tracked && !damage.count && pipe && pipe->carry){
-        ++g_stats.idleSkips;result=2;stage="idle";deferReason="inflight";goto done;
+        ++g_stats.idleSkips;fullscreenReason=DESKTOP_DIRECT_NO_DAMAGE;result=2;stage="idle";deferReason="inflight";goto done;
     }
     /* App-driven cadence: while a focused window covers most of the output,
      * damage it did not cause (pointer, overlay, other windows, popups)
@@ -1763,14 +1798,15 @@ static int render_frame(int drm,struct RenderContext *ctx,uint32_t *visible,uint
             uint64_t wake=0;
             const enum DesktopAppAction action=desktop_app_cadence(&g_appCadence,&af,&wake);
             ++g_app.actions[action];
-            if(action==DESKTOP_APP_DEFER){g_appWakeNs=wake;result=2;stage="idle";deferReason="app_cadence";goto done;}
+            if(action==DESKTOP_APP_DEFER){fullscreenReason=DESKTOP_DIRECT_APP_CADENCE;g_appWakeNs=wake;result=2;stage="idle";deferReason="app_cadence";goto done;}
         }
     }
     if(tracked && !damage.count){
         const uint64_t now=monotonic_ns();
         if(!g_neverIdle && g_lastPresentNs && now>=g_lastPresentNs && now-g_lastPresentNs<DESKTOP_KEEPALIVE_NS){
-            ++g_stats.idleSkips;result=2;stage="idle";deferReason="no_damage";goto done;
+            ++g_stats.idleSkips;fullscreenReason=DESKTOP_DIRECT_NO_DAMAGE;result=2;stage="idle";deferReason="no_damage";goto done;
         }
+        fullscreenReason=DESKTOP_DIRECT_KEEPALIVE;
         /* Renew the presentation lease with a minimal, exact partial frame. */
         damage.count=1;damage.rects[0]=(struct DesktopDamageRect){0,0,width<16?width:16,1};++g_stats.keepalives;
     }
@@ -1821,30 +1857,41 @@ static int render_frame(int drm,struct RenderContext *ctx,uint32_t *visible,uint
         }
         ctx->scanoutImage=ringImage;ctx->output=g_ringFds[ringImage];
     }
-    if(g_nvFullscreenCopy && (focus.state&BROOK_WINDOW_STATE_FULLSCREEN)){
-        int focused=-1;
-        for(unsigned i=0;i<layers.count;++i)
-            if(layers.layers[i].window==focus.window && layers.layers[i].incarnation==focus.incarnation)
-                focused=(int)i;
+    if(fullscreenObserved){
+        const int focused=fullscreenLayer;
         struct brook_outputs_header header={0};
         struct brook_output_desc outputs[BROOK_OUTPUTS_MAX];
         const long reported=focused<0?0:brook_wm_get_outputs(&header,outputs,BROOK_OUTPUTS_MAX);
+        if(fullscreenReason!=DESKTOP_DIRECT_KEEPALIVE)
+            fullscreenReason=focused<0?DESKTOP_DIRECT_NO_DOMINANT:DESKTOP_DIRECT_OUTPUTS;
         for(long i=0;i<reported && i<BROOK_OUTPUTS_MAX;++i){
             const struct brook_output_desc *head=&outputs[i];
-            if(!(head->flags&BROOK_OUTPUT_ENABLED))continue;
+            const struct BrookDesktopLayer *layer=&layers.layers[focused];
+            if(!(head->flags&BROOK_OUTPUT_ENABLED) || layer->clientX!=head->x || layer->clientY!=head->y ||
+               layer->clientWidth!=head->width || layer->clientHeight!=head->height)continue;
             const int wholeDesktop=!head->x && !head->y && head->width==width && head->height==height;
             // On a mixed desktop, the other head must already show the
             // previous scene, and the new scene must leave its pixels alone.
-            if(!wholeDesktop && (!g_nvRegionalDraw || !g_nvPresentedSequence || !tracked ||
-               !desktop_direct_damage_within(&damage,head->x,head->y,head->width,head->height)))continue;
+            if(!wholeDesktop){
+                if(!g_nvRegionalDraw){fullscreenReason=DESKTOP_DIRECT_REGIONAL_OFF;continue;}
+                if(!g_nvPresentedSequence){fullscreenReason=DESKTOP_DIRECT_NO_BASELINE;continue;}
+                if(!tracked){fullscreenReason=DESKTOP_DIRECT_UNTRACKED_DAMAGE;continue;}
+                if(!desktop_direct_damage_within(&damage,head->x,head->y,head->width,head->height)){
+                    if(fullscreenReason!=DESKTOP_DIRECT_KEEPALIVE)fullscreenReason=DESKTOP_DIRECT_SIBLING_DAMAGE;
+                    continue;
+                }
+            }
             struct DesktopGpuOffer *offer=layerOffer[focused];
             struct DesktopDirectBuffer layout={0};
             const uint64_t modifier=desktop_gpu_offer_modifier(offer,0);
-            if(!offer || !desktop_gpu_offer_retained(offer) ||
-               (desktop_gpu_offer_tiled(offer) && !brook_gpu_window_nv_layer_flags(modifier)) ||
-               !direct_scanout_evaluate(focused,&layers,track,offer,1,&frameOverlay,
-                   focus.shell,1,head->x,head->y,head->width,head->height,1,&layout) ||
-               !direct_scanout_fence_ready(offer->fence))continue;
+            if(!offer){fullscreenReason=DESKTOP_DIRECT_CPU_SOURCE;continue;}
+            if(!desktop_gpu_offer_retained(offer)){fullscreenReason=DESKTOP_DIRECT_UNRETAINED;continue;}
+            if(desktop_gpu_offer_tiled(offer) && !brook_gpu_window_nv_layer_flags(modifier)){
+                fullscreenReason=DESKTOP_DIRECT_MODIFIER;continue;
+            }
+            if(!direct_scanout_evaluate(focused,&layers,track,offer,1,&frameOverlay,
+                   focus.shell,1,head->x,head->y,head->width,head->height,1,&layout,&fullscreenReason))continue;
+            if(!direct_scanout_fence_ready(offer->fence)){fullscreenReason=DESKTOP_DIRECT_FENCE_NOT_READY;continue;}
             const struct BrookGpuWindowIdentity *id=&offer->packet.identity;
             const struct BrookGpuNvFullscreenHeadCopy request={.copy={
                 .display=identity.display,.incarnation=id->incarnation,.primeFd=offer->buffer,
@@ -1861,15 +1908,21 @@ static int render_frame(int drm,struct RenderContext *ctx,uint32_t *visible,uint
                     if(&g_gpuChannel.offers[o]!=offer)
                         desktop_gpu_channel_unselect(&g_gpuChannel,&g_gpuChannel.offers[o],frame);
                 frameDirect=1;
+                fullscreenCopied=1;
                 ctx->nvOutputReady=0;
                 timing[4]=monotonic_ns();
                 goto presented_frame;
             }
             if(errno==EAGAIN) {
+                fullscreenReason=DESKTOP_DIRECT_HANDOFF_BUSY;
                 g_appWakeNs=monotonic_ns()+1000000ull;
                 result=2;stage="nv_fullscreen_wait";goto done;
             }
-            if(errno==EIO){presentFailed=1;stage=kNvPresentStage;goto done;}
+            if(errno==EIO){
+                fullscreenReason=DESKTOP_DIRECT_HANDOFF_IO;
+                presentFailed=1;stage=kNvPresentStage;goto done;
+            }
+            fullscreenReason=DESKTOP_DIRECT_HANDOFF_REJECTED;
         }
     }
     if(g_nvGlass){
@@ -2386,7 +2439,7 @@ nv_quad_replan:
         if(pointerOnly){++g_app.pointerOnly;if(dominant>=0)++g_app.pointerOnlyDriven;}
         if(g_app.direct==DIRECT_MODE_SHADOW)
             (void)direct_scanout_evaluate(dominant,&layers,track,dominant>=0?layerOffer[dominant]:NULL,
-                dominant>=0 && frameSources[dominant].commit,&frameOverlay,focus.shell,ctx->scanoutCount && g_scanoutActive,0,0,width,height,0,NULL);
+                dominant>=0 && frameSources[dominant].commit,&frameOverlay,focus.shell,ctx->scanoutCount && g_scanoutActive,0,0,width,height,0,NULL,NULL);
         return 1;
     }
     if(status==BROOK_VK_UNCERTAIN){
@@ -2517,6 +2570,15 @@ presented_frame:
             (unsigned long)((timing[5]-timing[4])/1000000ull));
 done:
     savedErrno=errno;
+    if(fullscreenObserved){
+        const enum FullscreenOutcome outcome=result==0?(fullscreenCopied?FULLSCREEN_COPIED:FULLSCREEN_COMPOSED):
+            result==2?FULLSCREEN_SKIPPED:FULLSCREEN_FAILED;
+        struct FullscreenCounters *stats=&g_fullscreenStats[outcome];
+        ++stats->commits[desktop_fullscreen_commit(&g_fullscreenShown,&fullscreenSource)];
+        stats->latchDeferred+=fullscreenLatchDeferred;
+        ++stats->reasons[fullscreenReason];
+    }
+    if(result==0 && g_nvFullscreenCopy)g_fullscreenShown=fullscreenSource;
     if(result==2 && g_nvGlass)
         GLASS_STAMP("{\"ev\":\"defer\",\"t0\":%llu,\"t\":%llu,\"frame\":%llu,\"reason\":\"%s\"}",
             (unsigned long long)timing[0],(unsigned long long)brook_frame_stamps_now(),
@@ -2788,12 +2850,33 @@ static void stats_publish(uint64_t now){
                 (unsigned long long)g_directStatus.front,(unsigned long long)g_directStatus.armed,
                 (unsigned long long)g_directStatus.queued,g_directStatus.flags,(unsigned long long)g_directStatus.restores,
                 desktop_direct_reason_names[g_direct.last]);
-            for(unsigned r=1;r<DESKTOP_DIRECT_REASONS;++r)used+=(size_t)snprintf(rows+used,sizeof(rows)-used,"%s\"%s\":%llu",r>1?",":"",
+            for(unsigned r=1;r<DESKTOP_DIRECT_OUTPUTS;++r)used+=(size_t)snprintf(rows+used,sizeof(rows)-used,"%s\"%s\":%llu",r>1?",":"",
                 desktop_direct_reason_names[r],(unsigned long long)g_direct.reasons[r]);
             used+=(size_t)snprintf(rows+used,sizeof(rows)-used,"}}}\n");
             /* replace the final "}\n" of the spliced block with the timeline */
             if(length>=2 && g_statsJson[length-2]=='}' && length-2+used<sizeof(g_statsJson)){
                 memcpy(g_statsJson+length-2,rows,used);length=length-2+used;}
+        }
+    }
+    if(g_nvFullscreenCopy && length>=2 && g_statsJson[length-2]=='}'){
+        static const char *const names[]={"copied","composed","skipped","failed"};
+        char rows[6144];size_t used=0;
+        used+=(size_t)snprintf(rows+used,sizeof(rows)-used,",\"fullscreen_copy\":{");
+        for(unsigned i=0;i<FULLSCREEN_OUTCOMES && used<sizeof(rows);++i){
+            const struct FullscreenCounters *stats=&g_fullscreenStats[i];
+            used+=(size_t)snprintf(rows+used,sizeof(rows)-used,
+                "%s\"%s\":{\"new_client\":%llu,\"same_client\":%llu,\"unknown_client\":%llu,\"latch_deferred\":%llu,\"reasons\":{",
+                i?",":"",names[i],(unsigned long long)stats->commits[DESKTOP_FULLSCREEN_NEW],
+                (unsigned long long)stats->commits[DESKTOP_FULLSCREEN_SAME],
+                (unsigned long long)stats->commits[DESKTOP_FULLSCREEN_UNKNOWN],(unsigned long long)stats->latchDeferred);
+            for(unsigned r=0;r<DESKTOP_DIRECT_REASONS && used<sizeof(rows);++r)
+                used+=(size_t)snprintf(rows+used,sizeof(rows)-used,"%s\"%s\":%llu",r?",":"",
+                    desktop_direct_reason_names[r],(unsigned long long)stats->reasons[r]);
+            if(used<sizeof(rows))used+=(size_t)snprintf(rows+used,sizeof(rows)-used,"}}");
+        }
+        if(used<sizeof(rows))used+=(size_t)snprintf(rows+used,sizeof(rows)-used,"}}\n");
+        if(used<sizeof(rows) && length-2+used<sizeof(g_statsJson)){
+            memcpy(g_statsJson+length-2,rows,used);length=length-2+used;
         }
     }
     /* Glass frame time with blur on and off (start of the frame to the present returning;

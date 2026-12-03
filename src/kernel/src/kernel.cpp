@@ -778,6 +778,34 @@ __attribute__((noreturn)) static void KernelMainBody(brook::BootProtocol* bootPr
     if(const int keyPolicy=brook::FatFsProtectBootKey())
         KernelPanic("initrd: hardware update key policy failed (%d)",keyPolicy);
     brook::BootFeaturesInspect();
+    {
+        constexpr char flag[] = "sched-yield-native";
+        const auto request = brook::BootFeatureOverride(flag);
+        const bool enabled = brook::features::Matches(request, "on");
+        brook::SyscallNativeYieldMode(enabled);
+        if (request.data) brook::BootFeatureApplied(flag);
+        brook::KPrintf("features: %s=%s\n", flag, enabled ? "on" : "off");
+    }
+
+#if defined(BROOK_NV_DISPLAY)
+    {
+        constexpr char unlock[] = "nv-aux-frame-unlock";
+        constexpr char imports[] = "nv-glass-import-cache";
+        const auto unlockRequest = brook::BootFeatureOverride(unlock, brook::features::Platform::Nvidia);
+        const auto importRequest = brook::BootFeatureOverride(imports, brook::features::Platform::Nvidia);
+        brook::VnodeStat marker{};
+        const bool imageImports = brook::VfsStatPath("/etc/nv-glass-import-cache", &marker) == 0;
+        const bool frameUnlocked = brook::features::Matches(unlockRequest, "on");
+        const bool importCache = importRequest.data ? brook::features::Matches(importRequest, "on") : imageImports;
+        auto* aux = brook::NvAuxSharedLock();
+        aux->SetFrameUnlocked(frameUnlocked);
+        aux->SetImportCache(importCache);
+        if (unlockRequest.data) brook::BootFeatureApplied(unlock);
+        if (importRequest.data) brook::BootFeatureApplied(imports);
+        brook::KPrintf("features: %s=%s %s=%s\n", unlock, frameUnlocked ? "on" : "off",
+                      imports, importCache ? "on" : "off");
+    }
+#endif
 
 #if defined(BROOK_NV_GSP) && defined(BROOK_NV_DISPLAY)
     brook::NvGspPrepareStaticBar1(bootProtocol);

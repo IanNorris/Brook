@@ -320,9 +320,26 @@ static void test_fullscreen_on_one_head(void){
     assert(!desktop_direct_damage_within(&damage,W,0,W,H));
 }
 
+static void test_fullscreen_commits(void){
+    const struct DesktopFullscreenSource shown={.window=7,.incarnation=10,.commit=27};
+    struct DesktopFullscreenSource selected=shown;
+    assert(desktop_fullscreen_commit(&shown,&selected)==DESKTOP_FULLSCREEN_SAME);
+    ++selected.commit;
+    assert(desktop_fullscreen_commit(&shown,&selected)==DESKTOP_FULLSCREEN_NEW);
+    selected=shown;
+    ++selected.incarnation;
+    assert(desktop_fullscreen_commit(&shown,&selected)==DESKTOP_FULLSCREEN_NEW);
+    selected=shown;
+    ++selected.window;
+    assert(desktop_fullscreen_commit(&shown,&selected)==DESKTOP_FULLSCREEN_NEW);
+    selected.commit=0;
+    assert(desktop_fullscreen_commit(&shown,&selected)==DESKTOP_FULLSCREEN_UNKNOWN);
+}
+
 int main(void){
     test_dominance();test_changed();test_cadence();test_geometry();test_overlay_capture();test_buffer();test_block_buffer();test_scene();test_machine();
     test_fullscreen_on_one_head();
+    test_fullscreen_commits();
     printf("desktop_app_present_test: ok\n");
     return 0;
 }

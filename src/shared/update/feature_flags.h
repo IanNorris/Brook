@@ -117,6 +117,12 @@ inline constexpr Flag kFlags[] = {
      Phase::Boot, Platform::Nvidia, Kind::Switch, "off", nullptr, nullptr, 0},
     {"ext2-reclaimable", "Count clean ext2 read buffers as available and reclaim them under pressure",
      Phase::Boot, Platform::Any, Kind::Switch, "off", nullptr, nullptr, 0},
+    {"sched-yield-native", "Use the native sched_yield dispatch fast path",
+     Phase::Boot, Platform::Any, Kind::Switch, "off", nullptr, nullptr, 0},
+    {"nv-aux-frame-unlock", "Release NVIDIA AUX ownership while waiting for frame copies",
+     Phase::Boot, Platform::Nvidia, Kind::Switch, "off", nullptr, nullptr, 0},
+    {"nv-glass-import-cache", "Retain NVIDIA Glass GPU imports across frames",
+     Phase::Boot, Platform::Nvidia, Kind::Switch, "off", nullptr, nullptr, 0},
 };
 
 constexpr BrookUpdateSize kFlagCount = sizeof(kFlags) / sizeof(kFlags[0]);
