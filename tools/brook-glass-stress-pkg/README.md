@@ -23,10 +23,12 @@ loss. The live `--stream` option emits one newline-delimited JSON sample per
 second and a final sample on stdout. The caller must keep reading that pipe.
 The final sample can also be written to a separate `--json` path.
 
-A worker records wake latency only after a real absolute monotonic sleep
-returns. The requested wake rate is a target that competes with the CPU duty
-budget and scheduler timer resolution. The output gives the actual number
-measured. Latency percentiles are histogram upper bounds and the max is the
+A worker first satisfies its CPU budget in each staggered duty window. It then
+requests timed wakes during the remaining time. Interactive workers yield
+between short CPU bursts. A worker records wake latency only after a real
+absolute monotonic sleep returns. The reported wake count depends on the time
+available after the CPU budget and the scheduler timer resolution. Latency
+percentiles are histogram upper bounds and the max is the
 maximum observed latency. CPU percentages are derived from /proc/stat, span
 the whole interval in the final report and include other runnable work on the
 machine. CPU duty settings are workload targets, so they need not match total

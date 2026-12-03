@@ -234,7 +234,9 @@ static int worker(const struct stress_config *config, unsigned cpus, unsigned in
     uint64_t end = started + (uint64_t)config->duration_sec * NS_PER_SEC;
     uint64_t max_budget = min_u64(DUTY_WINDOW_NS,
         DUTY_WINDOW_NS * config->cpu_percent * cpus / (100 * config->workers));
-    uint64_t epoch = UINT64_MAX, cpu_start = 0, next_wake = 0, next_burst = 0;
+    /* Spread duty windows so every worker doesn't spin and sleep together. */
+    uint64_t phase = DUTY_WINDOW_NS * index / config->workers;
+    uint64_t epoch = UINT64_MAX, cpu_start = 0;
     size_t touched = 0, page = 0;
     volatile uint64_t work = (uint64_t)index + 1;
     for (;;) {
@@ -242,13 +244,12 @@ static int worker(const struct stress_config *config, unsigned cpus, unsigned in
         if (atomic_load_explicit(&run->stop, memory_order_relaxed) || now >= end)
             return 0;
         uint64_t elapsed = now - started;
-        uint64_t window = elapsed / DUTY_WINDOW_NS;
+        uint64_t window = (elapsed + phase) / DUTY_WINDOW_NS;
         if (window != epoch) {
             if (getppid() != supervisor)
                 return 0;
             epoch = window;
             cpu_start = clock_ns(CLOCK_THREAD_CPUTIME_ID);
-            next_burst = now;
         }
         uint64_t ramp = min_u64(elapsed, RAMP_NS);
         uint64_t cap = max_budget * ramp / RAMP_NS;
@@ -261,27 +262,13 @@ static int worker(const struct stress_config *config, unsigned cpus, unsigned in
             now = clock_ns(CLOCK_MONOTONIC);
         }
 
-        uint64_t window_end = started + (window + 1) * DUTY_WINDOW_NS;
+        uint64_t window_end = min_u64(started + (window + 1) * DUTY_WINDOW_NS - phase, end);
         if (now >= window_end)
             continue;
         uint64_t cpu_ns = clock_ns(CLOCK_THREAD_CPUTIME_ID);
         uint64_t consumed = cpu_ns - cpu_start;
-        uint64_t next_sleep = min_u64(window_end, end);
-        uint64_t rate = config->wakes_per_second * ramp / RAMP_NS;
-        if (rate) {
-            uint64_t period = NS_PER_SEC / rate;
-            if (next_wake <= now)
-                next_wake = now + period;
-            next_sleep = min_u64(next_wake, next_sleep);
-        }
-        bool measuring_soon = rate && next_sleep == next_wake && next_sleep - now <= 25000;
-        if (!measuring_soon && consumed < cap && (!interactive || now >= next_burst)) {
-            uint64_t burst_end = interactive ?
-                now + min_u64((cap - consumed) / 2 + 1, 250000) : next_sleep;
-            if (rate && next_sleep == next_wake)
-                burst_end = min_u64(burst_end, next_wake - 25000);
-            else
-                burst_end = min_u64(burst_end, next_sleep);
+        if (consumed < cap) {
+            uint64_t burst_end = interactive ? min_u64(now + 250000, window_end) : window_end;
             do {
                 for (unsigned i = 0; i < 64; ++i)
                     work = work * UINT64_C(6364136223846793005) + 1;
@@ -295,16 +282,17 @@ static int worker(const struct stress_config *config, unsigned cpus, unsigned in
                      clock_ns(CLOCK_THREAD_CPUTIME_ID) - cpu_start < cap &&
                      !atomic_load_explicit(&run->stop, memory_order_relaxed));
             if (interactive)
-                next_burst = now + 100000;
+                sched_yield();
             continue;
         }
-        if (interactive && consumed < cap && now < next_burst)
-            next_sleep = min_u64(next_sleep, next_burst);
         if (touched < touch_limit)
             continue;
-        if (next_sleep <= now)
-            continue;
-        bool measure = rate && next_sleep == next_wake;
+        /* Measure requested wakes during the remainder of the duty window.
+         * A short wake interval must not cut into the CPU budget. */
+        uint64_t rate = config->wakes_per_second * ramp / RAMP_NS;
+        uint64_t wake = rate ? now + NS_PER_SEC / rate : UINT64_MAX;
+        bool measure = wake <= window_end;
+        uint64_t next_sleep = measure ? wake : window_end;
         int error = sleep_until(next_sleep);
         if (error && error != EINTR)
             return 3;
