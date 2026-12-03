@@ -143,11 +143,15 @@ struct ChromeTaskbarModel {
     int32_t mouseX, mouseY;
     const ChromeTrayState* tray = nullptr;
     bool agentBusy = false;
+    uint8_t robotUnread = 0;
 };
 
 DesktopRect ChromeRobotPopupRect(const ChromeStyle&, DesktopRect anchor, int screenW, int taskbarY);
-struct ChromeRobotChatLayout { DesktopRect edit, send, status; };
-ChromeRobotChatLayout ChromeRobotChat(const ChromeStyle&, DesktopRect);
+struct ChromeRobotChatLayout {
+    DesktopRect edit, send, status, presence, queue, activity, thread, markRead;
+    DesktopRect leases[2], blockers[RobotBlockers];
+};
+ChromeRobotChatLayout ChromeRobotChat(const ChromeStyle&, DesktopRect, const RobotWorkerView&, const RobotComposer&);
 void ChromeBuildRobotPopup(DesktopRect, const NamedPresenceSnapshot&, const RobotWorkerView&,
                            const RobotComposer&, bool pinned, int mouseX, int mouseY,
                            const ChromeStyle&, ChromeDisplayList&);

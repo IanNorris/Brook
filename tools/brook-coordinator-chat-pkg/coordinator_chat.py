@@ -2,6 +2,7 @@
 
 import argparse
 import ctypes
+from datetime import datetime
 import errno
 import json
 import os
@@ -9,12 +10,13 @@ from pathlib import Path
 import re
 import ssl
 import stat
+import subprocess
 import sys
 import tempfile
 import time
 import urllib.error
 import urllib.request
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 
 
 ROLE = "coordinator-desktop"
@@ -22,11 +24,14 @@ REQUEST_ID = re.compile(r"[0-9a-f]{32}\Z")
 MAX_TEXT = 4000
 MAX_REPLY = 16384
 ROBOT_MAX_REPLY = 64 * 1024
+MESSAGE_ID = re.compile(r"m[0-9]{9,20}\Z")
 MACHINE_ID = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9._-]{0,95}\Z")
 
 
 class ChatError(Exception):
-    pass
+    def __init__(self, message, status=None):
+        super().__init__(message)
+        self.status = status
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -112,7 +117,7 @@ class CoordinatorChat:
                 reason = "Mission Control has no receipt for this message."
             else:
                 reason = f"Mission Control returned HTTP {error.code}."
-            raise ChatError(reason) from None
+            raise ChatError(reason, error.code) from None
         except (OSError, urllib.error.URLError):
             raise ChatError("Unable to reach Mission Control securely. Delivery is unconfirmed.") from None
         if len(raw) > max_reply:
@@ -145,6 +150,35 @@ class CoordinatorChat:
                 or len(result["recent"]) > 10):
             raise ChatError("Mission Control sent invalid machine activity.")
         return result
+
+    def thread(self):
+        result = self.request("/api/coordinator-chat/thread")
+        rows, unread, through = result.get("messages"), result.get("unread"), result.get("unread_through")
+        if (not isinstance(rows, list) or len(rows) > 12 or type(unread) is not int or unread < 0
+                or (unread and (not isinstance(through, str) or not MESSAGE_ID.fullmatch(through)))
+                or (not unread and through is not None)):
+            raise ChatError("Coordinator thread is unavailable.")
+        self.validate(result, None)
+        for row in rows:
+            if (not isinstance(row, dict) or row.get("from") not in ("ian", "coordinator")
+                    or not isinstance(row.get("text"), str) or not isinstance(row.get("at"), str)
+                    or type(row.get("read")) is not bool or type(row.get("clipped")) is not bool):
+                raise ChatError("Invalid Coordinator thread message.")
+        return result
+
+    def mark_thread_read(self, through):
+        if not MESSAGE_ID.fullmatch(through):
+            raise ChatError("Invalid Coordinator reply.")
+        self.request("/api/coordinator-chat/thread", {"through": through})
+
+    def open_decision(self, decision):
+        if not MACHINE_ID.fullmatch(decision):
+            raise ChatError("Invalid decision link.")
+        try:
+            subprocess.run(["/nix/profile/bin/xdg-open", self.url + "/#decision-" + quote(decision, safe="")],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5, check=False)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
 
     def receipt(self, request_id=None):
         query = ""
@@ -187,26 +221,46 @@ class Activity(ctypes.Structure):
                 ("step", ctypes.c_char * 65), ("status", ctypes.c_char * 33)]
 
 
+class RobotMessage(ctypes.Structure):
+    _fields_ = [("text", ctypes.c_char * 513), ("clock", ctypes.c_char * 7),
+                ("incoming", ctypes.c_uint8), ("read", ctypes.c_uint8),
+                ("clipped", ctypes.c_uint8), ("reserved", ctypes.c_uint8 * 3)]
+
+
+class RobotBlocker(ctypes.Structure):
+    _fields_ = [("reason", ctypes.c_char * 97), ("decision", ctypes.c_char * 97),
+                ("kind", ctypes.c_uint8), ("reserved", ctypes.c_uint8)]
+
+
 class WorkerView(ctypes.Structure):
-    _fields_ = [("attempt", ctypes.c_uint64), ("holders", Activity * 2),
-                ("queue", Activity * 4), ("recent", Activity * 4),
-                ("machine", ctypes.c_char * 49), ("last_seen", ctypes.c_char * 33),
-                ("queue_count", ctypes.c_uint8), ("recent_count", ctypes.c_uint8),
-                ("paired", ctypes.c_uint8), ("observed", ctypes.c_uint8),
-                ("listener", ctypes.c_uint8), ("receipt", ctypes.c_uint8),
-                ("reserved", ctypes.c_uint8 * 4)]
+    _fields_ = [("attempt", ctypes.c_uint64), ("action", ctypes.c_uint64),
+                ("holders", Activity * 2), ("queue", Activity * 4), ("recent", Activity * 4),
+                ("messages", RobotMessage * 12), ("blockers", RobotBlocker * 3),
+                ("machine", ctypes.c_char * 49), ("unread_through", ctypes.c_char * 22),
+                ("queue_count", ctypes.c_uint8), ("queue_total", ctypes.c_uint8),
+                ("recent_count", ctypes.c_uint8), ("message_count", ctypes.c_uint8),
+                ("blocker_count", ctypes.c_uint8), ("unread", ctypes.c_uint8),
+                ("paired", ctypes.c_uint8), ("observed", ctypes.c_uint8), ("thread_available", ctypes.c_uint8),
+                ("listener", ctypes.c_uint8), ("receipt", ctypes.c_uint8), ("state", ctypes.c_uint8),
+                ("reserved", ctypes.c_uint8 * 5)]
 
 
 class Request(ctypes.Structure):
-    _fields_ = [("attempt", ctypes.c_uint64), ("id", ctypes.c_char * 33),
-                ("draft", ctypes.c_char * 257), ("reserved", ctypes.c_uint8 * 6)]
+    _fields_ = [("attempt", ctypes.c_uint64), ("action", ctypes.c_uint64),
+                ("id", ctypes.c_char * 33), ("draft", ctypes.c_char * 257),
+                ("argument", ctypes.c_char * 97), ("kind", ctypes.c_uint8),
+                ("reserved", ctypes.c_uint8 * 4)]
 
 
-assert ctypes.sizeof(WorkerView) == 2064 and ctypes.sizeof(Request) == 304
+assert ctypes.sizeof(RobotMessage) == 526 and ctypes.sizeof(RobotBlocker) == 196
+assert ctypes.sizeof(WorkerView) == 8968 and ctypes.sizeof(Request) == 408
 SHELL_SYSCALL = 0xB24
 PUBLISH, GET_REQUEST = 19, 20
 UNCERTAIN, DELIVERED, READ = 1, 2, 3
 OFFLINE, ONLINE = 1, 2
+MARK_READ, OPEN_DECISION = 1, 2
+MACHINE_STATES = {"free": 1, "busy": 2, "down": 3, "limit": 4, "decision": 5}
+BLOCKER_KINDS = {"limit": 1, "decision": 2}
 
 
 def bounded(value, limit):
@@ -222,30 +276,56 @@ def activity(row, *, operation=None, status=""):
                     bounded(operation or row.get("op"), 64), bounded(status, 32))
 
 
+def relative_time(stamp, now):
+    try:
+        seconds = max(0, int(now - datetime.fromisoformat(stamp).timestamp()))
+    except (TypeError, ValueError, OverflowError, OSError):
+        return ""
+    if seconds < 60:
+        return "Now"
+    if seconds < 3600:
+        return f"{seconds // 60} min ago"
+    return f"{seconds // 3600} h ago"
+
+
+def lease_time(holder, now):
+    try:
+        minutes = max(0, int(now - holder["granted_unix"])) // 60
+        estimate = int(holder.get("estimate_seconds") or 0)
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return ""
+    return f"{minutes} of ~{max(1, (estimate + 59) // 60)} min" if estimate > 0 else f"{minutes} min"
+
+
 def observed(view, feed):
-    if feed is None:
-        return
     view.observed = 1
-    view.machine = bounded(feed["machine"], 48)
+    view.machine = bounded(feed.get("name") or feed["machine"], 48)
+    state = feed.get("state")
+    if isinstance(state, str):
+        view.state = MACHINE_STATES.get(state, 0)
+    now = feed.get("now_unix")
     commands = [row for row in feed["commands"] if isinstance(row, dict)]
     for index, key in enumerate(("rwx", "ro")):
         slot = feed["leases"].get(key)
         if not isinstance(slot, dict):
             continue
+        lease = "Read/write" if index == 0 else "Read only"
         holder = slot.get("holder")
         if isinstance(holder, dict):
             command = next((row for row in commands if row.get("agent") == holder.get("agent")
                             and row.get("session_name") == holder.get("session")), {})
-            state = "Releasing" if holder.get("retiring") else ("RW" if index == 0 else "RO")
-            view.holders[index] = activity(holder, operation=command.get("op"), status=state)
+            state = "Releasing" if holder.get("retiring") else lease_time(holder, now)
+            title = command.get("title", "Relay operation") if command else ""
+            view.holders[index] = activity(holder, operation=title, status=state)
         queue = slot.get("queue")
         if not isinstance(queue, list):
             continue
+        view.queue_total = min(255, view.queue_total + len(queue))
         for row in queue:
             if view.queue_count == len(view.queue):
                 break
             if isinstance(row, dict):
-                view.queue[view.queue_count] = activity(row, status="RW" if index == 0 else "RO")
+                view.queue[view.queue_count] = activity(row, status=lease)
                 view.queue_count += 1
     for row in reversed(feed["recent"]):
         if view.recent_count == len(view.recent):
@@ -255,14 +335,50 @@ def observed(view, feed):
         outcome = row.get("guest_outcome")
         if outcome == "unknown":
             outcome = row.get("transport")
-        view.recent[view.recent_count] = activity(row, status=outcome if isinstance(outcome, str) else "Recorded")
+        name = row.get("title", "Relay operation")
+        status = outcome.capitalize() if isinstance(outcome, str) else "Recorded"
+        when = relative_time(row.get("at"), now)
+        status = f"{when} / {status}" if when else status
+        view.recent[view.recent_count] = activity(row, operation=name, status=status)
         view.recent_count += 1
+    blockers = feed.get("blockers")
+    if not isinstance(blockers, list):
+        return
+    for row in blockers:
+        if view.blocker_count == len(view.blockers):
+            break
+        if not isinstance(row, dict):
+            continue
+        kind = row.get("kind")
+        if not isinstance(kind, str):
+            continue
+        view.blockers[view.blocker_count] = RobotBlocker(
+            bounded(row.get("reason"), 96), bounded(row.get("decision"), 96), BLOCKER_KINDS.get(kind, 0))
+        view.blocker_count += 1
+
+
+def conversation(view, thread):
+    view.thread_available = 1
+    view.unread = min(255, thread["unread"])
+    view.unread_through = bounded(thread["unread_through"], 21)
+    for row in thread["messages"]:
+        # ISO timestamps coming from the server have a known UTC zone. The
+        # popup labels the visible time as UTC without rendering raw dates.
+        try:
+            clock = datetime.fromisoformat(row["at"]).strftime("%H:%M")
+        except (ValueError, TypeError):
+            clock = ""
+        view.messages[view.message_count] = RobotMessage(
+            bounded(row["text"], 512), bounded(clock, 6), int(row["from"] == "coordinator"),
+            int(row["read"]), int(row["clipped"]))
+        view.message_count += 1
 
 
 class DesktopSession:
     def __init__(self, client_for_update):
         self.client_for_update = client_for_update
         self.last_attempt = 0
+        self.action = 0
         self.receipt = 0
 
     def update(self, request):
@@ -270,6 +386,17 @@ class DesktopSession:
         attempt = int(request.attempt)
         client = self.client_for_update()
         view.paired = int(client is not None)
+        if client is not None and request.action and request.action != self.action:
+            self.action = request.action
+            try:
+                argument = request.argument.decode("ascii")
+                if request.kind == MARK_READ:
+                    client.mark_thread_read(argument)
+                elif request.kind == OPEN_DECISION:
+                    client.open_decision(argument)
+            except (ChatError, OSError, ValueError):
+                pass
+        view.action = self.action
         if attempt and attempt != self.last_attempt:
             self.receipt = UNCERTAIN
         view.attempt = attempt
@@ -287,9 +414,14 @@ class DesktopSession:
             if receipt is not None:
                 listener = receipt["listener"]
                 view.listener = ONLINE if listener["online"] else OFFLINE
-                view.last_seen = bounded(listener["last_seen_at"], 32)
                 if attempt:
                     self.receipt = READ if receipt["read_at"] else max(self.receipt, DELIVERED)
+            try:
+                thread = client.thread()
+                conversation(view, thread)
+                view.listener = ONLINE if thread["listener"]["online"] else OFFLINE
+            except (ChatError, OSError, ValueError):
+                pass
             try:
                 observed(view, client.robot())
             except (ChatError, OSError, ValueError):
@@ -332,16 +464,17 @@ def run_session(path):
             raise OSError(ctypes.get_errno(), "Clearwater robot exchange failed")
 
     session = DesktopSession(session_client(path))
-    previous = 0
+    previous = (0, 0)
     next_refresh = 0
     while os.getppid() == parent:
         request = Request()
         try:
             exchange(GET_REQUEST, request)
             now = time.monotonic()
-            if now >= next_refresh or request.attempt != previous:
+            identity = (request.attempt, request.action)
+            if now >= next_refresh or identity != previous:
                 exchange(PUBLISH, session.update(request))
-                previous = request.attempt
+                previous = identity
                 next_refresh = time.monotonic() + 4
         except OSError as error:
             if error.errno == errno.EINTR:

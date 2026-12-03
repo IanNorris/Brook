@@ -5,10 +5,15 @@ namespace brook {
 
 inline constexpr unsigned RobotDraftBytes = 257;
 inline constexpr unsigned RobotActivityRows = 4;
+inline constexpr unsigned RobotMessages = 12;
+inline constexpr unsigned RobotBlockers = 3;
 
 // Also used by the desktop user helper. Keep these layouts fixed-width.
 enum class RobotReceipt : uint8_t { Pending, Uncertain, Delivered, Read };
 enum class RobotListener : uint8_t { Unknown, Offline, Online };
+enum class RobotMachine : uint8_t { Unknown, Free, Busy, Down, Limit, Decision };
+enum class RobotBlockerKind : uint8_t { Unavailable, Limit, Decision };
+enum class RobotAction : uint8_t { None, Read, Decision };
 
 struct RobotActivity {
     char agent[49]{};
@@ -17,24 +22,43 @@ struct RobotActivity {
     char status[33]{};
 };
 
+struct RobotMessage {
+    char text[513]{};
+    char clock[7]{};
+    uint8_t incoming{}, read{}, clipped{}, reserved[3]{};
+};
+
+struct RobotBlocker {
+    char reason[97]{};
+    char decision[97]{};
+    RobotBlockerKind kind{};
+    uint8_t reserved{};
+};
+
 struct RobotWorkerView {
-    uint64_t attempt{};
+    uint64_t attempt{}, action{};
     RobotActivity holders[2]{};
     RobotActivity queue[RobotActivityRows]{};
     RobotActivity recent[RobotActivityRows]{};
+    RobotMessage messages[RobotMessages]{};
+    RobotBlocker blockers[RobotBlockers]{};
     char machine[49]{};
-    char lastSeen[33]{};
-    uint8_t queueCount{}, recentCount{}, paired{}, observed{};
+    char unreadThrough[22]{};
+    uint8_t queueCount{}, queueTotal{}, recentCount{}, messageCount{}, blockerCount{}, unread{};
+    uint8_t paired{}, observed{}, threadAvailable{};
     RobotListener listener{};
     RobotReceipt receipt{};
-    uint8_t reserved[4]{};
+    RobotMachine state{};
+    uint8_t reserved[5]{};
 };
 
 struct RobotRequest {
-    uint64_t attempt{};
+    uint64_t attempt{}, action{};
     char id[33]{};
     char draft[RobotDraftBytes]{};
-    uint8_t reserved[6]{};
+    char argument[97]{};
+    RobotAction kind{};
+    uint8_t reserved[4]{};
 };
 
 struct RobotComposer {
@@ -42,7 +66,8 @@ struct RobotComposer {
     char id[33]{};
     unsigned length{};
     uint64_t attempt{};
-    bool focused{};
+    bool focused{}, queueOpen{}, activityOpen{};
+    uint8_t threadOffset{};
     RobotReceipt receipt{};
 
     bool Edit(char letter, bool erase)
@@ -78,7 +103,9 @@ struct RobotComposer {
 };
 
 static_assert(sizeof(RobotActivity) == 196);
-static_assert(sizeof(RobotWorkerView) == 2064);
-static_assert(sizeof(RobotRequest) == 304);
+static_assert(sizeof(RobotMessage) == 526);
+static_assert(sizeof(RobotBlocker) == 196);
+static_assert(sizeof(RobotWorkerView) == 8968);
+static_assert(sizeof(RobotRequest) == 408);
 
 } // namespace brook

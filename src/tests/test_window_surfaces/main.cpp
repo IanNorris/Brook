@@ -180,6 +180,12 @@ bool ShellServiceSendRobot(RobotRequest& request)
     fixtureRobotRequest = request;
     return true;
 }
+bool ShellServiceRobotAction(RobotAction kind, const char* argument)
+{
+    fixtureRobotRequest.kind = kind;
+    WmStrCopy(fixtureRobotRequest.argument, argument, sizeof(fixtureRobotRequest.argument));
+    return true;
+}
 bool SystemNoticeHasHistory() { return false; }
 bool SystemNotificationsEnabled() { return fixtureNotificationsEnabled; }
 void ShellServiceQueueTrayInput(const TrayInput& event) {
@@ -945,9 +951,9 @@ int main() {
             return false;
         };
         CHECK(!robotList.Overflowed() && hasText("Claude") && hasText("Troubleshooting") &&
-              hasText("Reading logs") && hasText("Completed"));
+              hasText("Reading logs") && hasText("Recent activity") && !hasText("Completed"));
 
-        const auto controls = ChromeRobotChat(WmChromeStyle(), robotModel.rect);
+        const auto controls = ChromeRobotChat(WmChromeStyle(), robotModel.rect, fixtureRobotWorker, g_robotChat);
         CHECK(controls.edit.w > 0 && controls.send.w > 0);
         fixtureRobotWorker.paired = fixtureRobotWorker.observed = 1;
         fixtureRobotWorker.listener = RobotListener::Online;
@@ -975,7 +981,22 @@ int main() {
         CHECK(!robotModel.robotComposer.draft[0] && robotModel.robotComposer.receipt == RobotReceipt::Read);
         robotList.Clear();
         BuildShellModel(robotModel, WmChromeStyle(), robotList);
-        CHECK(hasText("Read by coordinator") && hasText("Fake agent"));
+        CHECK(hasText("Read by coordinator") && hasText("Queue smoke " BROOK_CHROME_DOT " Fake agent"));
+        fixtureRobotWorker.threadAvailable = true;
+        fixtureRobotWorker.unread = 1;
+        fixtureRobotWorker.messageCount = 2;
+        WmStrCopy(fixtureRobotWorker.unreadThrough, "m000000001", sizeof(fixtureRobotWorker.unreadThrough));
+        const auto thread = ChromeRobotChat(WmChromeStyle(), robotModel.rect, fixtureRobotWorker, g_robotChat);
+        CHECK(thread.thread.w > 0 && thread.markRead.w > 0);
+        CHECK(WmRobotScroll(thread.thread.x + 1, thread.thread.y + 1, 120, sw, sh, false));
+        CHECK(g_robotChat.threadOffset == 0);
+        CHECK(WmRobotScroll(thread.thread.x + 1, thread.thread.y + 1, 120, sw, sh, true));
+        CHECK(g_robotChat.threadOffset == 1);
+        CHECK(WmRobotPointerPress(thread.markRead.x + 1, thread.markRead.y + 1, sw, sh, false));
+        CHECK(fixtureRobotRequest.kind != RobotAction::Read);
+        CHECK(WmRobotPointerPress(thread.markRead.x + 1, thread.markRead.y + 1, sw, sh, true));
+        CHECK(fixtureRobotRequest.kind == RobotAction::Read &&
+              !strcmp(fixtureRobotRequest.argument, "m000000001"));
         fixtureRobotWorker = {};
         CHECK(WmTrayFlyoutPress(robot.x, robot.y, sw, sh) && !WmTrayFlyoutVisible());
         fixtureRobot = {};

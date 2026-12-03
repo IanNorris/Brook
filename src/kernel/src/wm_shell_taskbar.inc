@@ -1286,6 +1286,7 @@ static void WmRobotSend()
     memcpy(request.draft, g_robotChat.draft, g_robotChat.length + 1);
     if (!ShellServiceSendRobot(request)) return;
     g_robotChat.attempt = request.attempt;
+    g_robotChat.threadOffset = 0;
     g_robotChat.receipt = RobotReceipt::Pending;
     memcpy(g_robotChat.id, request.id, sizeof(request.id));
 }
@@ -1297,7 +1298,29 @@ bool WmRobotPointerPress(int32_t x, int32_t y, uint32_t sw, uint32_t sh, bool lo
         return false;
     }
     const auto place = WmPlacedTaskbarPopup(TaskbarPopup::Robot, sw, sh);
-    const auto controls = ChromeRobotChat(WmChromeStyle(), {place.x, place.y, int(place.w), int(place.h)});
+    const auto& worker = ShellServiceRobot();
+    const auto controls = ChromeRobotChat(WmChromeStyle(), {place.x, place.y, int(place.w), int(place.h)},
+                                          worker, g_robotChat);
+    const auto activate = [&](DesktopRect rect) { return rect.w > 0 && rect.contains(x, y); };
+    if (activate(controls.queue) || activate(controls.activity) || activate(controls.markRead)) {
+        if (!local) return true;
+        g_robotChat.focused = false;
+        if (activate(controls.queue) && worker.queueCount) g_robotChat.queueOpen = !g_robotChat.queueOpen;
+        if (activate(controls.activity) && worker.recentCount) g_robotChat.activityOpen = !g_robotChat.activityOpen;
+        if (activate(controls.markRead) && worker.unreadThrough[0])
+            ShellServiceRobotAction(RobotAction::Read, worker.unreadThrough);
+        return true;
+    }
+    for (unsigned i = 0; i < worker.blockerCount && i < RobotBlockers; ++i) {
+        const auto& blocker = worker.blockers[i];
+        if (blocker.kind != RobotBlockerKind::Decision || !blocker.decision[0] || !activate(controls.blockers[i]))
+            continue;
+        if (local) {
+            g_robotChat.focused = false;
+            ShellServiceRobotAction(RobotAction::Decision, blocker.decision);
+        }
+        return true;
+    }
     if (controls.edit.contains(x, y) || controls.send.contains(x, y)) {
         if (local) {
             if (controls.edit.contains(x, y)) g_robotChat.focused = true;
@@ -1307,6 +1330,21 @@ bool WmRobotPointerPress(int32_t x, int32_t y, uint32_t sw, uint32_t sh, bool lo
     }
     if (local) g_robotChat.focused = false;
     return false;
+}
+
+bool WmRobotScroll(int32_t x, int32_t y, int delta120, uint32_t sw, uint32_t sh, bool local)
+{
+    if (WmTaskbarPopupAt(x, y, sw, sh) != TaskbarPopup::Robot) return false;
+    const auto place = WmPlacedTaskbarPopup(TaskbarPopup::Robot, sw, sh);
+    const auto& worker = ShellServiceRobot();
+    const auto layout = ChromeRobotChat(WmChromeStyle(), {place.x, place.y, int(place.w), int(place.h)},
+                                        worker, g_robotChat);
+    if (local && layout.thread.contains(x, y) && worker.messageCount && delta120) {
+        const int offset = int(g_robotChat.threadOffset) + (delta120 > 0 ? 1 : -1);
+        g_robotChat.threadOffset = offset < 0 ? 0 : offset >= worker.messageCount ? worker.messageCount - 1 : offset;
+        CompositorMarkDirty();
+    }
+    return true;
 }
 
 bool WmRobotKey(const InputEvent& event, bool local)
@@ -1939,6 +1977,7 @@ static void WmCaptureTaskbar(uint32_t screenW, uint32_t screenH, uint64_t uptime
         snapshot.agentShown = true;
         snapshot.agentBusy = __atomic_load_n(&g_agentIndicatorBusy, __ATOMIC_ACQUIRE);
         snapshot.agentStale = agent == static_cast<uint8_t>(BridgePresenceState::Stale);
+        snapshot.robotUnread = ShellServiceRobot().unread;
     }
     snapshot.uptimeMs = ShellCadenceTick + (busy ? (uptimeMs / 100 % 8) * 100 : 0);
     const DesktopRect bounds{0, layout.y, layout.screenW, layout.screenH - layout.y};

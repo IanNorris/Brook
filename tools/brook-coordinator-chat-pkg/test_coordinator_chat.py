@@ -8,7 +8,7 @@ import urllib.error
 
 from coordinator_chat import (
     ChatError, CoordinatorChat, DesktopSession, NoRedirect, Request, ROLE,
-    DELIVERED, ONLINE, READ, UNCERTAIN, endpoint, load_credentials, save_credentials,
+    DELIVERED, MARK_READ, ONLINE, READ, UNCERTAIN, endpoint, load_credentials, save_credentials,
 )
 
 
@@ -67,10 +67,27 @@ class CoordinatorChatTest(unittest.TestCase):
         with self.assertRaises(ChatError):
             client.robot("rtx")
 
+    def test_thread_reads_and_marks_only_coordinator_history(self):
+        client = self.client("scoped-token")
+        reply = {"from": "coordinator", "at": "2026-12-03T00:00:00Z", "text": "Ready",
+                 "read": False, "clipped": False}
+        snapshot = {"messages": [reply], "unread": 1, "unread_through": "m000000321", "listener": LISTENER}
+        self.respond(client, snapshot)
+        self.assertEqual(client.thread(), snapshot)
+        client.mark_thread_read("m000000321")
+        request = client.opener.open.call_args.args[0]
+        self.assertEqual(request.full_url, "https://mc.invalid:9150/api/coordinator-chat/thread")
+        self.assertEqual(json.loads(request.data), {"through": "m000000321"})
+        with self.assertRaises(ChatError):
+            client.mark_thread_read("../../invalid")
+        self.respond(client, {**snapshot, "messages": [{**reply, "from": "another-agent"}]})
+        with self.assertRaises(ChatError):
+            client.thread()
+
     def test_session_joins_machine_activity_to_scoped_chat(self):
         client = Mock()
         client.robot.return_value = {
-            "machine": "qemu", "commands": [{"agent": "a", "session_name": "Check boot", "op": "vm_doctor"}],
+            "machine": "qemu", "commands": [{"agent": "a", "session_name": "Check boot", "op": "vm_doctor", "title": "Health check"}],
             "leases": {"rwx": {
                 "holder": {"agent": "a", "display_name": "Fake agent", "session": "Check boot"},
                 "queue": [{"agent": "b", "display_name": "Next", "session": "Game smoke"}],
@@ -78,15 +95,20 @@ class CoordinatorChatTest(unittest.TestCase):
             "recent": [{"display_name": "Fake agent", "op": "vm_info", "guest_outcome": "completed"}],
         }
         client.receipt.return_value = {"listener": LISTENER}
+        client.thread.return_value = {"messages": [], "unread": 0, "unread_through": None, "listener": LISTENER}
         session = DesktopSession(lambda: client)
         idle = session.update(Request())
         self.assertEqual((idle.paired, idle.listener, idle.observed), (1, ONLINE, 1))
-        self.assertEqual((idle.holders[0].agent, idle.holders[0].step), (b"Fake agent", b"vm_doctor"))
+        self.assertEqual((idle.holders[0].agent, idle.holders[0].step), (b"Fake agent", b"Health check"))
         self.assertEqual((idle.queue_count, idle.queue[0].agent, idle.recent[0].status),
-                         (1, b"Next", b"completed"))
+                         (1, b"Next", b"Completed"))
         client.send.assert_not_called()
 
-        draft = Request(1, REQUEST.encode(), b"Hello coordinator")
+        mark = Request(action=1, kind=MARK_READ, argument=b"m000000321")
+        self.assertEqual(session.update(mark).action, 1)
+        session.update(mark)
+        client.mark_thread_read.assert_called_once_with("m000000321")
+        draft = Request(1, 0, REQUEST.encode(), b"Hello coordinator")
         client.send.side_effect = ChatError("Lost acknowledgement")
         self.assertEqual(session.update(draft).receipt, UNCERTAIN)
         client.receipt.side_effect = ChatError("No receipt yet")
@@ -94,7 +116,7 @@ class CoordinatorChatTest(unittest.TestCase):
         client.send.assert_called_once_with(REQUEST, "Hello coordinator")
         client.send.side_effect = None
         client.send.return_value = RECEIPT
-        retry = Request(2, REQUEST.encode(), b"Hello coordinator")
+        retry = Request(2, 0, REQUEST.encode(), b"Hello coordinator")
         self.assertEqual(session.update(retry).receipt, DELIVERED)
         self.assertEqual(client.send.call_count, 2)
         client.send.assert_called_with(REQUEST, "Hello coordinator")

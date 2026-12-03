@@ -80,7 +80,7 @@ uint64_t g_trayIncarnation = 0;
 RobotWorkerView g_robot{}, g_robotStaged{};
 RobotRequest g_robotRequest{};
 uint16_t g_robotPid = 0;
-uint64_t g_robotIncarnation = 0, g_robotAttempt = 0;
+uint64_t g_robotIncarnation = 0, g_robotAttempt = 0, g_robotAction = 0;
 bool g_robotPending = false;
 
 
@@ -364,12 +364,23 @@ bool ValidRobot(const RobotWorkerView& view)
 {
     if (view.paired > 1 || view.observed > 1 || view.listener > RobotListener::Online ||
         view.receipt > RobotReceipt::Read || view.queueCount > RobotActivityRows ||
-        view.recentCount > RobotActivityRows || !TrayString(view.machine) || !TrayString(view.lastSeen))
+        view.recentCount > RobotActivityRows || view.messageCount > RobotMessages ||
+        view.blockerCount > RobotBlockers || view.queueCount > view.queueTotal ||
+        view.threadAvailable > 1 || view.state > RobotMachine::Decision ||
+        !TrayString(view.machine) || !TrayString(view.unreadThrough))
         return false;
     for (const auto reserved : view.reserved) if (reserved) return false;
     for (const auto& row : view.holders) if (!ValidRobotActivity(row)) return false;
     for (const auto& row : view.queue) if (!ValidRobotActivity(row)) return false;
     for (const auto& row : view.recent) if (!ValidRobotActivity(row)) return false;
+    for (const auto& row : view.messages) {
+        if (row.incoming > 1 || row.read > 1 || row.clipped > 1 ||
+            !TrayString(row.text) || !TrayString(row.clock)) return false;
+        for (const auto reserved : row.reserved) if (reserved) return false;
+    }
+    for (const auto& row : view.blockers)
+        if (row.kind > RobotBlockerKind::Decision || row.reserved ||
+            !TrayString(row.reason) || !TrayString(row.decision)) return false;
     return true;
 }
 
@@ -381,21 +392,33 @@ int64_t RobotExchange(const Process& proc, ShellServiceOp op, uint64_t payload, 
     }
     if (op == ShellServiceOp::RobotPublish) {
         if (bytes != sizeof(RobotWorkerView)) return -22;
-        RobotWorkerView view{};
-        if (!CopyFromUser(&view, payload, sizeof(view))) return -14;
-        if (!ValidRobot(view)) return -22;
-        {
+        auto* view = static_cast<RobotWorkerView*>(kmalloc(sizeof(RobotWorkerView)));
+        if (!view) return -12;
+        int64_t result = 0;
+        bool changed = false;
+        if (!CopyFromUser(view, payload, sizeof(*view))) result = -14;
+        else if (!ValidRobot(*view)) result = -22;
+        else {
             Lock lock;
-            if (!RobotChild(proc)) return -1;
-            g_robotPid = proc.pid;
-            g_robotIncarnation = proc.incarnation;
-            if (!memcmp(&g_robotStaged, &view, sizeof(view))) return 0;
-            g_robotStaged = view;
-            g_robotPending = true;
-            __atomic_store_n(&g_adoptionPending, true, __ATOMIC_RELEASE);
+            if (!RobotChild(proc)) result = -1;
+            else {
+                g_robotPid = proc.pid;
+                g_robotIncarnation = proc.incarnation;
+                if (view->action == g_robotRequest.action) {
+                    g_robotRequest.kind = RobotAction::None;
+                    g_robotRequest.argument[0] = 0;
+                }
+                changed = memcmp(&g_robotStaged, view, sizeof(*view));
+                if (changed) {
+                    memcpy(&g_robotStaged, view, sizeof(*view));
+                    g_robotPending = true;
+                    __atomic_store_n(&g_adoptionPending, true, __ATOMIC_RELEASE);
+                }
+            }
         }
-        CompositorWake();
-        return 0;
+        kfree(view);
+        if (changed) CompositorWake();
+        return result;
     }
     if (bytes != sizeof(RobotRequest)) return -22;
     RobotRequest request{};
@@ -427,7 +450,23 @@ bool ShellServiceSendRobot(RobotRequest& request)
     Lock lock;
     if (!g_robotPid || !g_robot.paired) return false;
     request.attempt = ++g_robotAttempt;
-    g_robotRequest = request;
+    g_robotRequest.attempt = request.attempt;
+    memcpy(g_robotRequest.id, request.id, sizeof(request.id));
+    memcpy(g_robotRequest.draft, request.draft, sizeof(request.draft));
+    return true;
+}
+
+bool ShellServiceRobotAction(RobotAction kind, const char* argument)
+{
+    if (!argument || !*argument || kind == RobotAction::None) return false;
+    size_t length = 0;
+    while (length < sizeof(g_robotRequest.argument) && argument[length]) ++length;
+    if (length == sizeof(g_robotRequest.argument)) return false;
+    Lock lock;
+    if (!g_robotPid || !g_robot.paired || g_robotRequest.kind != RobotAction::None) return false;
+    g_robotRequest.kind = kind;
+    g_robotRequest.action = ++g_robotAction;
+    memcpy(g_robotRequest.argument, argument, length + 1);
     return true;
 }
 
@@ -498,7 +537,8 @@ void ShellServiceBeginFrame(uint64_t now)
                 ClearTray();
             }
             if (!g_pid || (g_robotPid && !OwnerAlive(g_robotPid, g_robotIncarnation))) {
-                g_robot = g_robotStaged = {};
+                memset(&g_robot, 0, sizeof(g_robot));
+                memset(&g_robotStaged, 0, sizeof(g_robotStaged));
                 g_robotPending = false;
                 g_robotPid = 0;
                 g_robotIncarnation = 0;
@@ -642,7 +682,7 @@ uint64_t ShellServiceCaptureDetached(uint32_t slot, const WmShellSurface& surfac
         ChromeBuildTaskbar({&model.taskbar, buttons, model.launcherOpen, model.icons[ChromeShellModel::AppsIcon].View(),
                            model.networkConnected, model.volumeControl, model.volumeAvailable, model.agentShown,
                            model.agentStale, model.telemetry.View(), model.uptimeMs, model.mouseX, model.mouseY,
-                           &model.tray, model.agentBusy}, style, d->list);
+                           &model.tray, model.agentBusy, model.robotUnread}, style, d->list);
         if (model.taskbar.hud.w > 0)
             ChromeBuildCompactHud({model.taskbar.hud, model.compactTelemetry.View(), model.hudTick}, style, d->list);
     }

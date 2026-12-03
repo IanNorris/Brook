@@ -3669,6 +3669,7 @@ static void CompositorInputWM()
                 if(kind==DesktopPointerEvent::Scroll && launcher)
                     WmLauncherScroll(LauncherScroll120(ev),sv.w,sv.h);
                 else if(kind==DesktopPointerEvent::Scroll &&
+                        !WmRobotScroll(sx,sy,LauncherScroll120(ev),sv.w,sv.h,localSeat) &&
                         !WmDiskFlyoutScroll(sx,sy,LauncherScroll120(ev),sv.w,sv.h) &&
                         !WmBuildFlyoutScroll(sx,sy,LauncherScroll120(ev),sv.w,sv.h) &&
                         !WmStatsFlyoutScroll(sx,sy,LauncherScroll120(ev),sv.w,sv.h) &&
