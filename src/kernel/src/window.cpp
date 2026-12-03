@@ -3603,6 +3603,7 @@ static int WmOpenWith(const char* program, bool brookRun, const char* option, co
 int WmOpenInPhotos(const char* path) { return WmOpenWith(WmPhotosProgram, true, nullptr, path); }
 int WmEditInPhotos(const char* path) { return WmOpenWith(WmPhotosProgram, true, "--edit", path); }
 int WmOpenFolderInFiles(const char* path) { return WmOpenWith(WmFilesProgram, false, "--new-window", path); }
+int WmCopyImageToClipboard(const char* path) { return WmOpenWith(WmClipboardProgram, false, "--type image/png --file", path); }
 
 int WmLauncherActivate(const char* appId,uint32_t generation,uint64_t* token,bool* coalesced)
 {
