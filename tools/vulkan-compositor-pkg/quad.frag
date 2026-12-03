@@ -227,11 +227,12 @@ float rain_drop_content(vec2 c,float r,float ta,float scale){
 vec3 rain_sharp(vec2 at){
     return textureLod(backdrop,clamp(2.0*at,2.0*vec2(q.atlasRect.xy)+0.5,2.0*vec2(q.atlasRect.zw)-0.5)/(2.0*atlasSize),0.0).rgb;
 }
-// Water seen through: the scene a touch cooler, less saturated and lifted,
-// never darker than the frosted glass G around it (no muddy drops).
+// Water seen through: the sharp scene behind, a touch cooler and slightly
+// deeper than the frost around it (no white lift, no mud: it stays within
+// a small step of the frost's brightness, so the light comes from the glint).
 vec3 rain_water(vec3 scene,vec3 G){
-    const vec3 w=mix(vec3(dot(scene,vec3(0.299,0.587,0.114))),scene,0.45)*1.1+vec3(0.05,0.065,0.085);
-    return max(clamp(w,0.0,1.0),G+0.02);
+    const vec3 w=scene*vec3(0.93,0.97,1.02);
+    return clamp(w,G*0.82,G*1.08+0.03);
 }
 // Shade a glass pixel whose blended colour is c; own is its layer texel.
 // Only the glass under the content changes: with content alpha ac, tint
@@ -268,11 +269,17 @@ vec4 glass_rain(vec4 c,vec4 own){
         const vec2 src=best.c+(p-best.c)/1.1;
         // Partly clear: the frost still shows through, so a drop is a soft
         // lens on the glass rather than a hole in it.
-        g=mix(g,rain_water(rain_sharp(vec2(q.atlasRect.xy)+(src-vec2(q.glassRect.xy))/float(q.radius)),G),0.55*best.clear*best.cov);
+        g=mix(g,rain_water(rain_sharp(vec2(q.atlasRect.xy)+(src-vec2(q.glassRect.xy))/float(q.radius)),G),0.8*best.clear*best.cov);
         const float edge=smoothstep(0.8,1.0,best.l)*best.cov*smoothstep(1.5,5.0,best.r);
-        g*=1.0-best.shade*edge*(0.05+0.14*clamp(best.d.y,0.0,1.0));         // faint rim, heavier below
-        const vec2 h=best.d-vec2(-0.3,-0.5);                                  // highlight in the upper part
-        g+=best.shade*best.cov*smoothstep(1.5,4.0,best.r)*0.22*exp(-26.0*dot(h,h));
+        g*=1.0-best.shade*edge*(0.10+0.26*clamp(best.d.y,0.0,1.0));         // dark rim, heavier below
+        // Specular glint: a small, sharp reflection of the light at the upper
+        // left, and a faint caustic crescent just inside the lower right rim.
+        const float big=smoothstep(2.5,6.0,best.r);
+        const vec2 h=best.d-vec2(-0.32,-0.42);
+        g+=vec3(1.0,0.99,0.96)*best.shade*best.cov*big*0.8*exp(-90.0*dot(h,h));
+        const float crescent=smoothstep(0.55,0.8,best.l)*(1.0-smoothstep(0.82,0.95,best.l))*
+                             clamp(dot(normalize(best.d+1e-4),vec2(0.55,0.83)),0.0,1.0);
+        g+=(0.10+0.6*G)*best.shade*best.cov*smoothstep(1.5,4.0,best.r)*0.7*crescent;
     }else g=mix(g,rain_water(rain_sharp(at),G),0.5*wake);
     return vec4(clamp(c.rgb+keep*(g-G),0.0,1.0),c.a);
 }
