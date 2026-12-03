@@ -2,10 +2,13 @@
 #include "stress.h"
 
 #include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 static volatile sig_atomic_t stopped;
 
@@ -99,18 +102,35 @@ static void write_sample(FILE *file, const struct stress_config *config,
     fputs("}\n", file);
 }
 
+struct cli_state {
+    struct stress_config *config;
+    char command[96];
+    unsigned used, revision;
+    bool discard, output_blocked;
+};
+
+static void flush_output(struct cli_state *cli)
+{
+    if (fflush(stdout) == EOF || ferror(stdout)) {
+        cli->output_blocked = true;
+        stopped = 1;
+    }
+}
+
 static void stream_sample(const struct stress_sample *sample, void *context)
 {
-    write_sample(stdout, context, sample);
-    if (fflush(stdout) == EOF)
-        stopped = 1;
+    struct cli_state *cli = context;
+    if (!cli->output_blocked) {
+        write_sample(stdout, cli->config, sample);
+        flush_output(cli);
+    }
 }
 
 static int usage(FILE *file, int exit_code)
 {
     fputs("Usage: brook-glass-stress --describe\n"
           "       brook-glass-stress --headless [--preset calm|busy|storm]\n"
-          "       [--duration seconds] [--json path|-] [--stream]\n"
+          "       [--duration seconds] [--json path|-] [--stream [--control]]\n"
           "       [--cpu percent] [--threads count] [--wakeups count] [--mix percent]\n"
           "       [--memory-mib count]\n", file);
     return exit_code;
@@ -129,6 +149,68 @@ static int parse_number(const char *value, unsigned *result)
     return 0;
 }
 
+static bool parse_update(const char *line, unsigned revision, struct stress_live_update *update)
+{
+    if (strncmp(line, "SET ", 4) != 0) return false;
+    line += 4;
+    unsigned fields[4];
+    const unsigned limits[] = {UINT_MAX, 100, 10000, 100};
+    for (unsigned i = 0; i < 4; ++i) {
+        if (*line < '0' || *line > '9') return false;
+        char *end;
+        errno = 0;
+        unsigned long n = strtoul(line, &end, 10);
+        if (errno || n > limits[i] || *end != (i == 3 ? '\0' : ' ')) return false;
+        fields[i] = (unsigned)n;
+        if (i < 3) line = end + 1;
+    }
+    if (fields[0] <= revision) return false;
+    *update = (struct stress_live_update){fields[0], fields[1], fields[2], fields[3]};
+    return true;
+}
+
+static int take_update(void *opaque, struct stress_live_update *update)
+{
+    struct cli_state *cli = opaque;
+    /* Bound work per pass even if a broken controller never sends a newline. */
+    for (unsigned i = 0; i < sizeof(cli->command); ++i) {
+        char ch;
+        ssize_t got = read(STDIN_FILENO, &ch, 1);
+        if (got < 0 && (errno == EAGAIN || errno == EINTR))
+            return 0;
+        if (got <= 0)
+            return -1;
+        if (ch == '\n') {
+            cli->command[cli->used] = '\0';
+            bool valid = !cli->discard && parse_update(cli->command, cli->revision, update);
+            cli->used = 0;
+            cli->discard = false;
+            if (valid) {
+                cli->revision = update->id;
+                return 1;
+            }
+            puts("{\"control\":\"invalid\"}");
+            flush_output(cli);
+            return 0;
+        }
+        if (ch == '\0' || cli->used == sizeof(cli->command) - 1)
+            cli->discard = true;
+        if (!cli->discard)
+            cli->command[cli->used++] = ch;
+    }
+    return 0;
+}
+
+static void update_applied(void *opaque, const struct stress_live_update *update)
+{
+    struct cli_state *cli = opaque;
+    if (cli->output_blocked) return;
+    printf("{\"control\":\"applied\",\"id\":%u,\"cpu_percent\":%u,"
+           "\"wakes_per_thread_s\":%u,\"interactive_percent\":%u}\n",
+           update->id, update->cpu_percent, update->wakes_per_second, update->interactive_percent);
+    flush_output(cli);
+}
+
 int main(int argc, char **argv)
 {
     if (argc == 2 && strcmp(argv[1], "--help") == 0)
@@ -140,7 +222,7 @@ int main(int argc, char **argv)
 
     unsigned cpus = stress_cpu_count();
     const char *preset = "calm", *json = "-";
-    bool stream = false;
+    bool stream = false, controlled = false;
     struct stress_config override = {0};
     const char *flags[] = {"--cpu", "--threads", "--wakeups", "--mix", "--memory-mib", "--duration"};
     unsigned *values[] = {&override.cpu_percent, &override.workers, &override.wakes_per_second,
@@ -150,6 +232,10 @@ int main(int argc, char **argv)
         const char *flag = argv[i];
         if (strcmp(flag, "--stream") == 0) {
             stream = true;
+            continue;
+        }
+        if (strcmp(flag, "--control") == 0) {
+            controlled = true;
             continue;
         }
         if (++i >= argc)
@@ -167,6 +253,8 @@ int main(int argc, char **argv)
             present |= 1u << j;
         }
     }
+    if (controlled && !stream)
+        return usage(stderr, 2);
     struct stress_config config;
     if (stress_preset(preset, cpus, &config))
         return usage(stderr, 2);
@@ -192,16 +280,34 @@ int main(int argc, char **argv)
         perror("brook-glass-stress: signal handling");
         return 1;
     }
+    if (controlled) {
+        const int channels[] = { STDIN_FILENO, STDOUT_FILENO };
+        for (unsigned i = 0; i < sizeof(channels) / sizeof(*channels); ++i) {
+            int fd = channels[i], flags = fcntl(fd, F_GETFL);
+            if (flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0) {
+                perror("brook-glass-stress: control pipe");
+                return 1;
+            }
+        }
+    }
     FILE *file = strcmp(json, "-") == 0 ? stdout : fopen(json, "w");
     if (!file) {
         perror(json);
         return 1;
     }
     struct stress_sample sample;
-    int status = stress_run(&config, &stopped, stream ? stream_sample : NULL, &config, &sample);
+    const struct stress_control control = {.take = take_update, .applied = update_applied};
+    struct cli_state cli = {.config = &config};
+    int status = stress_run_controlled(&config, &stopped, stream ? stream_sample : NULL,
+                                       &cli, &sample, controlled ? &control : NULL);
     if (status < 0)
         perror("brook-glass-stress");
-    if (!stream || file != stdout || status < 0)
+    if (controlled && cli.output_blocked) {
+        sample.reason = "output-backpressure";
+        fprintf(stderr, "brook-glass-stress: controller did not drain output; workers stopped\n");
+        if (!status) status = 1;
+    }
+    if ((!stream || file != stdout || status < 0) && (file != stdout || !cli.output_blocked))
         write_sample(file, &config, &sample);
     bool write_error = ferror(file);
     if (file == stdout) {

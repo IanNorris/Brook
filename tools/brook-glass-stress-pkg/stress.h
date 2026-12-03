@@ -51,6 +51,16 @@ struct stress_sample {
     const char *reason;
 };
 
+struct stress_live_update {
+    unsigned id, cpu_percent, wakes_per_second, interactive_percent;
+};
+
+struct stress_control {
+    /* Poll without waiting. Return 1 for a valid update, 0 when idle, -1 on close. */
+    int (*take)(void *, struct stress_live_update *);
+    void (*applied)(void *, const struct stress_live_update *);
+};
+
 typedef void (*stress_observe_fn)(const struct stress_sample *, void *);
 
 unsigned stress_cpu_count(void);
@@ -65,5 +75,12 @@ uint64_t stress_available_memory(void);
  * caller's handler. A UI can start the CLI and consume the same samples. */
 int stress_run(const struct stress_config *config, const volatile sig_atomic_t *stop,
                stress_observe_fn observe, void *context, struct stress_sample *result);
+
+/* Controlled mode consumes one update at a time. The applied callback runs
+ * after every worker has observed the new tuple at a duty-window boundary.
+ * config contains the last acknowledged settings for telemetry and export. */
+int stress_run_controlled(struct stress_config *config, const volatile sig_atomic_t *stop,
+                          stress_observe_fn observe, void *context,
+                          struct stress_sample *result, const struct stress_control *control);
 
 #endif

@@ -26,6 +26,7 @@
 #define HIST_SIZE 144u
 
 struct worker_sample {
+    _Atomic unsigned revision;
     _Atomic uint64_t max_us;
     _Atomic uint64_t memory_touched;
     _Atomic uint64_t histogram[HIST_SIZE];
@@ -34,6 +35,7 @@ struct worker_sample {
 struct shared_run {
     _Atomic uint64_t started;
     atomic_bool stop;
+    _Atomic uint64_t effort;
     struct worker_sample workers[];
 };
 
@@ -201,18 +203,32 @@ static uint64_t min_u64(uint64_t a, uint64_t b)
     return a < b ? a : b;
 }
 
+static bool interactive_worker(unsigned index, unsigned percent)
+{
+    return ((index + 1) * percent / 100) != (index * percent / 100);
+}
+
+static uint64_t pack_effort(const struct stress_live_update *update)
+{
+    /* 7 bits CPU, 14 bits wakes and 7 bits mix. The high half is the revision. */
+    return (uint64_t)update->id << 32 | (uint64_t)update->interactive_percent << 21 |
+           (uint64_t)update->wakes_per_second << 7 | update->cpu_percent;
+}
+
 static int worker(const struct stress_config *config, unsigned cpus, unsigned index,
-                  size_t page_size, struct shared_run *run, pid_t supervisor)
+                  size_t page_size, struct shared_run *run, pid_t supervisor, bool controlled)
 {
     signal(SIGINT, SIG_IGN);
     signal(SIGTERM, SIG_IGN);
-    bool interactive = ((index + 1) * config->interactive_percent / 100) !=
-                       (index * config->interactive_percent / 100);
+    bool interactive = interactive_worker(index, config->interactive_percent);
     /* Spread priorities within each class. Unprivileged nice changes are
      * positive and relative to the supervisor's inherited priority. */
     errno = 0;
     int inherited = getpriority(PRIO_PROCESS, 0);
-    int nice = inherited + (interactive ? (int)(index % 3) : 4 + (int)(index % 5));
+    /* Interactive/batch behavior can change live. In that mode keep a
+     * fixed range of nice levels across workers, without privileged raises. */
+    int nice = inherited + (controlled ? (int)(index % 9) :
+                            interactive ? (int)(index % 3) : 4 + (int)(index % 5));
     if (errno || setpriority(PRIO_PROCESS, 0, nice < 19 ? nice : 19) != 0)
         return 1;
 
@@ -238,6 +254,8 @@ static int worker(const struct stress_config *config, unsigned cpus, unsigned in
 
     struct worker_sample *sample = &run->workers[index];
     uint64_t end = started + (uint64_t)config->duration_sec * NS_PER_SEC;
+    unsigned wakes = config->wakes_per_second;
+    unsigned revision = 0;
     uint64_t max_budget = min_u64(DUTY_WINDOW_NS,
         DUTY_WINDOW_NS * config->cpu_percent * cpus / (100 * config->workers));
     /* Spread duty windows so every worker doesn't spin and sleep together. */
@@ -255,6 +273,19 @@ static int worker(const struct stress_config *config, unsigned cpus, unsigned in
             if (getppid() != supervisor)
                 return 0;
             epoch = window;
+            if (controlled) {
+                uint64_t value = atomic_load_explicit(&run->effort, memory_order_acquire);
+                unsigned current = (unsigned)(value >> 32);
+                if (current != revision) {
+                    unsigned percent = value & 127u;
+                    wakes = (value >> 7) & 16383u;
+                    interactive = interactive_worker(index, (value >> 21) & 127u);
+                    max_budget = min_u64(DUTY_WINDOW_NS,
+                        DUTY_WINDOW_NS * percent * cpus / (100 * config->workers));
+                    revision = current;
+                    atomic_store_explicit(&sample->revision, revision, memory_order_release);
+                }
+            }
             cpu_start = clock_ns(CLOCK_THREAD_CPUTIME_ID);
         }
         uint64_t ramp = min_u64(elapsed, RAMP_NS);
@@ -295,7 +326,7 @@ static int worker(const struct stress_config *config, unsigned cpus, unsigned in
             continue;
         /* Measure requested wakes during the remainder of the duty window.
          * A short wake interval must not cut into the CPU budget. */
-        uint64_t rate = config->wakes_per_second * ramp / RAMP_NS;
+        uint64_t rate = wakes * ramp / RAMP_NS;
         uint64_t wake = rate ? now + NS_PER_SEC / rate : UINT64_MAX;
         bool measure = wake <= window_end;
         uint64_t next_sleep = measure ? wake : window_end;
@@ -434,8 +465,18 @@ static void reap_workers(pid_t pids[], struct stress_sample *sample,
     }
 }
 
-int stress_run(const struct stress_config *config, const volatile sig_atomic_t *stop,
-               stress_observe_fn observe, void *context, struct stress_sample *result)
+static bool all_workers_applied(const struct shared_run *run, unsigned workers, unsigned revision)
+{
+    for (unsigned i = 0; i < workers; ++i) {
+        if (atomic_load_explicit(&run->workers[i].revision, memory_order_acquire) != revision)
+            return false;
+    }
+    return true;
+}
+
+int stress_run_controlled(struct stress_config *config, const volatile sig_atomic_t *stop,
+                          stress_observe_fn observe, void *context, struct stress_sample *result,
+                          const struct stress_control *control)
 {
     *result = (struct stress_sample){
         .cpu_percent = NAN, .stop_ms = NAN, .context_switches_per_second = NAN,
@@ -461,7 +502,9 @@ int stress_run(const struct stress_config *config, const volatile sig_atomic_t *
         return -1;
     atomic_init(&run->started, 0);
     atomic_init(&run->stop, false);
+    atomic_init(&run->effort, 0);
     for (unsigned i = 0; i < config->workers; ++i) {
+        atomic_init(&run->workers[i].revision, 0);
         atomic_init(&run->workers[i].max_us, 0);
         atomic_init(&run->workers[i].memory_touched, 0);
         for (unsigned bucket = 0; bucket < HIST_SIZE; ++bucket)
@@ -493,7 +536,7 @@ int stress_run(const struct stress_config *config, const volatile sig_atomic_t *
         }
         pid_t pid = fork();
         if (pid == 0)
-            _exit(worker(config, cpus, i, (size_t)page_size, run, supervisor));
+            _exit(worker(config, cpus, i, (size_t)page_size, run, supervisor, control != NULL));
         if (pid < 0) {
             spawn_error = errno;
             reason = "spawn-error";
@@ -508,6 +551,7 @@ int stress_run(const struct stress_config *config, const volatile sig_atomic_t *
     if (!reason)
         atomic_store_explicit(&run->started, started, memory_order_release);
     uint64_t now = started;
+    struct stress_live_update pending = {0};
     while (!reason) {
         now = clock_ns(CLOCK_MONOTONIC);
         reap_workers(pids, result, *stop != 0, end);
@@ -517,7 +561,23 @@ int stress_run(const struct stress_config *config, const volatile sig_atomic_t *
             reason = "stopped";
         else if (now >= end)
             reason = config->duration_sec == STRESS_MAX_DURATION ? "time-cap" : "duration";
-        else if (now >= next_sample) {
+        if (!reason && control) {
+            if (pending.id && all_workers_applied(run, config->workers, pending.id)) {
+                config->cpu_percent = pending.cpu_percent;
+                config->wakes_per_second = pending.wakes_per_second;
+                config->interactive_percent = pending.interactive_percent;
+                control->applied(context, &pending);
+                pending.id = 0;
+            }
+            if (!pending.id) {
+                int update = control->take(context, &pending);
+                if (update > 0)
+                    atomic_store_explicit(&run->effort, pack_effort(&pending), memory_order_release);
+                else if (update < 0)
+                    reason = "controller-closed";
+            }
+        }
+        if (!reason && now >= next_sample) {
             result->elapsed_sec = (double)(now - started) / (double)NS_PER_SEC;
             sample_system(result, &last, prior_cores, brook);
             sample_workers(run, result);
@@ -567,4 +627,11 @@ int stress_run(const struct stress_config *config, const volatile sig_atomic_t *
         return -1;
     }
     return result->worker_errors || stop_elapsed >= STOP_LIMIT_NS;
+}
+
+int stress_run(const struct stress_config *config, const volatile sig_atomic_t *stop,
+               stress_observe_fn observe, void *context, struct stress_sample *result)
+{
+    struct stress_config unchanged = *config;
+    return stress_run_controlled(&unchanged, stop, observe, context, result, NULL);
 }
