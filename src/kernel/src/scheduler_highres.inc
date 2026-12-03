@@ -72,7 +72,7 @@ static bool SchedulerHighresWakeThrough(uint32_t cpu, uint64_t cutoff, [[maybe_u
     if (earliest == HighresNoDeadline || earliest > cutoff) return false;
     auto& queue = g_highres[cpu];
     unsigned ready = 0;
-    WakeHint hint{};
+    WakeHint hints[HighresExpiryBatch];
     const uint64_t flags = SchedLockAcquire(g_readyLock);
     for (unsigned i = 0; i < HighresExpiryBatch; ++i) {
         const uint64_t head = queue.timers.Earliest();
@@ -93,12 +93,11 @@ static bool SchedulerHighresWakeThrough(uint32_t cpu, uint64_t cutoff, [[maybe_u
             SchedulerCancelHighresBlockLocked(proc);
             continue;
         }
-        hint = SchedulerWakeHint(proc);
+        hints[ready++] = SchedulerWakeHint(proc);
         SchedulerMakeReadyLocked(proc); // cancels the head and drops its ref
-        ++ready;
     }
     SchedLockRelease(g_readyLock, flags);
-    if (ready) KickIdleCpu(hint);
+    for (unsigned i = 0; i < ready; ++i) KickIdleCpu(hints[i]);
     return ready != 0;
 }
 

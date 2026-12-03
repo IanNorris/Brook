@@ -214,6 +214,12 @@ static void PollAndSelectTimeoutUnits()
         CHECK(g_preciseDeadlineNs == (precise ? now + 100000 : 0));
         CHECK(timeout[0] == 0 && timeout[1] == (precise ? 100 : 1000));
     }
+    Reset(); ResetProcess();
+    auto* longTimeout = reinterpret_cast<int64_t*>(UserBase());
+    longTimeout[0] = 20000000000LL;
+    longTimeout[1] = 100;
+    CHECK(brook::sys_select(0, 0, 0, 0, UserBase(), 0) == -brook::EINTR);
+    CHECK(longTimeout[0] == 20000000000LL && longTimeout[1] == 1000);
 }
 
 void RunWaitTests() {

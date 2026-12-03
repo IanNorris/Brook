@@ -535,7 +535,8 @@ int64_t PollWait(pollfd* fds, uint64_t nfds, uint64_t timeoutMs, bool selectMode
     return PollWaitNs(fds, nfds, WaitDurationNs(timeoutMs), selectMode);
 }
 
-static int ParseWaitTimeout(uint64_t address, bool nanoseconds, bool precise, uint64_t* timeoutNs)
+static int ParseWaitTimeout(uint64_t address, bool nanoseconds, bool precise, uint64_t* timeoutNs,
+                            uint64_t* legacyMilliseconds = nullptr)
 {
     *timeoutNs = ~0ULL;
     if (!address) return 0;
@@ -554,6 +555,7 @@ static int ParseWaitTimeout(uint64_t address, bool nanoseconds, bool precise, ui
     const uint64_t milliseconds = static_cast<uint64_t>(sec) > (~0ULL - 1 - partial) / 1000
         ? ~0ULL - 1 : static_cast<uint64_t>(sec) * 1000 + partial;
     *timeoutNs = WaitDurationNs(milliseconds);
+    if (legacyMilliseconds) *legacyMilliseconds = milliseconds;
     return 0;
 }
 
@@ -609,8 +611,8 @@ static int64_t SelectWait(uint64_t nfds, uint64_t readfdsAddr, uint64_t writefds
             !CopyFromUser(inputs[set], addresses[set], bytes)) return -EFAULT;
     }
     const bool precise = ApicHighresDeadlinesEnabled();
-    uint64_t timeoutNs;
-    int error = ParseWaitTimeout(timeoutAddr, nanoseconds, precise, &timeoutNs);
+    uint64_t timeoutNs, legacyMilliseconds = 0;
+    int error = ParseWaitTimeout(timeoutAddr, nanoseconds, precise, &timeoutNs, &legacyMilliseconds);
     if (error) return error;
     if (timeoutAddr && !nanoseconds && !UserBufferWritable(timeoutAddr, 16)) return -EFAULT;
     pollfd fds[MAX_FDS];
@@ -630,11 +632,18 @@ static int64_t SelectWait(uint64_t nfds, uint64_t readfdsAddr, uint64_t writefds
     uint64_t started = ClockNowNs(1);
     int64_t result = PollWaitNs(fds, count, timeoutNs, true);
     if (timeoutAddr && !nanoseconds) {
-        uint64_t elapsed = ClockNowNs(1) - started;
-        if (!precise) elapsed -= elapsed % 1000000ULL;
-        const uint64_t remaining = elapsed < timeoutNs ? (timeoutNs - elapsed) / 1000 : 0;
-        const int64_t value[2] = {static_cast<int64_t>(remaining / 1000000ULL),
-                                  static_cast<int64_t>(remaining % 1000000ULL)};
+        const uint64_t elapsed = ClockNowNs(1) - started;
+        int64_t value[2]{};
+        if (precise) {
+            const uint64_t remainingUs = elapsed < timeoutNs ? (timeoutNs - elapsed) / 1000 : 0;
+            value[0] = static_cast<int64_t>(remainingUs / 1000000ULL);
+            value[1] = static_cast<int64_t>(remainingUs % 1000000ULL);
+        } else {
+            const uint64_t elapsedMs = elapsed / 1000000ULL;
+            const uint64_t remainingMs = elapsedMs < legacyMilliseconds ? legacyMilliseconds - elapsedMs : 0;
+            value[0] = static_cast<int64_t>(remainingMs / 1000);
+            value[1] = static_cast<int64_t>(remainingMs % 1000) * 1000;
+        }
         if (!CopyToUser(timeoutAddr, value, sizeof(value))) return -EFAULT;
     }
     if (result < 0) return result;
