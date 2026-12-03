@@ -47,6 +47,7 @@ void SchedulerBlockInterruptible(Process* proc);
 void SchedulerBlockInterruptibleUntil(Process* proc, uint64_t deadline, uint64_t fallbackTick);
 uint64_t SchedulerHighresEarliest(uint32_t cpu);
 bool SchedulerHighresExpire(uint32_t cpu, uint64_t now);
+bool SchedulerHighresClockFallback(uint32_t cpu);
 void SchedulerHighresDispatchIdle(uint32_t cpu);
 // Like SchedulerBlockInterruptible, but a pending ordinary signal does not
 // refuse the wait (senders still wake it). Only group termination (SIGKILL,

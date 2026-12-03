@@ -66,21 +66,24 @@ static void SchedulerCancelHighresBlockLocked(Process* proc)
     // IRQ on its owning CPU revalidates the current heap, including any new arm.
 }
 
-bool SchedulerHighresExpire(uint32_t cpu, uint64_t now)
+static bool SchedulerHighresWakeThrough(uint32_t cpu, uint64_t cutoff, [[maybe_unused]] uint64_t irqNs)
 {
-    if (SchedulerHighresEarliest(cpu) > now) return false;
+    const uint64_t earliest = SchedulerHighresEarliest(cpu);
+    if (earliest == HighresNoDeadline || earliest > cutoff) return false;
     auto& queue = g_highres[cpu];
     unsigned ready = 0;
     WakeHint hint{};
     const uint64_t flags = SchedLockAcquire(g_readyLock);
-    for (unsigned i = 0; i < HighresExpiryBatch && queue.timers.Earliest() <= now; ++i) {
+    for (unsigned i = 0; i < HighresExpiryBatch; ++i) {
+        const uint64_t head = queue.timers.Earliest();
+        if (head == HighresNoDeadline || head > cutoff) break;
         Process* proc = queue.timers.First().handle->task;
         if (proc->state != ProcessState::Blocked) {
             SchedulerCancelHighresBlockLocked(proc);
             continue;
         }
 #if defined(BROOK_GPU_SUBMISSION_TIMING)
-        if (ProfilerFrameTraceActive()) proc->highresWait.irqNs = now;
+        if (irqNs && ProfilerFrameTraceActive()) proc->highresWait.irqNs = irqNs;
 #endif
         if (__atomic_load_n(&proc->runningOnCpu, __ATOMIC_ACQUIRE) != -1) {
             // Its stack is still live. The post-switch path consumes this
@@ -97,6 +100,19 @@ bool SchedulerHighresExpire(uint32_t cpu, uint64_t now)
     SchedLockRelease(g_readyLock, flags);
     if (ready) KickIdleCpu(hint);
     return ready != 0;
+}
+
+bool SchedulerHighresExpire(uint32_t cpu, uint64_t now)
+{
+    return SchedulerHighresWakeThrough(cpu, now, now);
+}
+
+bool SchedulerHighresClockFallback(uint32_t cpu)
+{
+    // No valid clock for reporting expiry. Wake existing wait generations so
+    // each syscall can recheck its condition and retry using its coarse hint.
+    // The regular LAPIC interrupts drain further batches if still unstable.
+    return SchedulerHighresWakeThrough(cpu, HighresNoDeadline, 0);
 }
 
 void SchedulerHighresDispatchIdle(uint32_t cpu)

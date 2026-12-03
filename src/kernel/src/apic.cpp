@@ -548,10 +548,24 @@ extern "C" void LapicTimerHandlerInner(uint64_t interruptedRip, uint64_t interru
                 if (ready) SchedulerHighresDispatchIdle(cpu);
                 return;
             }
-        } else if (clock.nextPeriodic) {
-            // A transient pvclock update must not disarm the one-shot. Retain
-            // pending exact deadlines and service the clock again in 1 ms.
-            LapicWrite(LapicReg::TIMER_INIT_CNT, g_timerTicksPerMs);
+        } else if (clock.nextPeriodic || SchedulerHighresEarliest(cpu) != HighresNoDeadline) {
+            const bool wasDeadlineOnly = clock.nextPeriodic && clock.programmed < clock.nextPeriodic;
+            if (clock.nextPeriodic) {
+                // Disable precise admission on this CPU. The next periodic IRQ
+                // can switch back only after obtaining a stable clock sample.
+                clock = {};
+                LapicWrite(LapicReg::LVT_TIMER, LAPIC_TIMER_PERIODIC | LAPIC_TIMER_VECTOR);
+                LapicWrite(LapicReg::TIMER_INIT_CNT, g_timerTicksPerMs);
+            }
+            LapicWrite(LapicReg::EOI, 0);
+            highresEoi = true;
+            const bool ready = SchedulerHighresClockFallback(cpu);
+            if (wasDeadlineOnly) {
+                // A timer programmed before the periodic boundary cannot
+                // supply a scheduler tick when there is no elapsed timestamp.
+                if (ready) SchedulerHighresDispatchIdle(cpu);
+                return;
+            }
         }
     }
 

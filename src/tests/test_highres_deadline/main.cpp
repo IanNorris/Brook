@@ -119,6 +119,15 @@ int main()
         Cancel(proc);
     }
     assert(armed == 128 - 16);
-    precise = false;
+    assert(Arm(task, 6000) && task.refs == 1);
+    precise = false; // a CPU that was admitted loses its stable clock flag
+    assert(SchedulerHighresClockFallback(0));
+    assert(task.state == ProcessState::Ready && !task.refs && !task.highresWait.position);
+    assert(!SchedulerHighresClockFallback(0)); // stale notices cannot wake a replacement block
     assert(Arm(task, 6000) && task.wakeupTick == 700 && !task.refs);
+    assert(!SchedulerHighresExpire(0, 6000));
+    precise = true;
+    assert(Arm(task, 7000));
+    assert(!SchedulerHighresExpire(0, 6000));
+    assert(SchedulerHighresExpire(0, 7000) && !task.refs);
 }
