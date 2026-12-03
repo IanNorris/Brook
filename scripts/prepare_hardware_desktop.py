@@ -65,6 +65,7 @@ run('mcopy','-i',initrd,raw,'::BOOT/WALLPAPER.RAW');raw.unlink()
 rc=base/'INIT.RC';rc.write_text('set wm\nset vfb none\nsched eevdf\nkconsole\n'
  'run --service --once --uid 1000 /nix/profile/bin/waylandd\n'
  'run --service --once --uid 1000 /nix/profile/bin/hardware-dbus\n'
+ 'run --service --once --quiet --uid 0 /nix/profile/bin/hardware-login1\n'
  'run --service --once --uid 1000 /nix/profile/bin/hardware-message\n'
  'run --console --uid 1000 /boot/HWSTATUS.ELF\n'
  'run --console --uid 1000 /boot/USBPROBE.ELF /media/usb/READTEST.BIN --concurrent\n')

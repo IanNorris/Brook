@@ -77,6 +77,7 @@ if a.waylandd:
 rc=out/'INIT.RC';rc.write_text('set wm\nset vfb none\nsched eevdf\nkconsole\n'
     f'run --service --once --uid 1000 {provider}\n'
     'run --service --once --uid 1000 /nix/profile/bin/hardware-dbus\n'
+    'run --service --once --quiet --uid 0 /nix/profile/bin/hardware-login1\n'
     'run --service --once --uid 1000 /nix/profile/bin/hardware-message\n'
     'run --console --uid 1000 /boot/HWSTATUS.ELF\n')
 run('mcopy','-o','-i',initrd,rc,'::BOOT/INIT.RC')

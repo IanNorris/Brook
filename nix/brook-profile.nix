@@ -25,7 +25,7 @@ let
   fonts = import ../tools/brook-fonts-pkg {};
   cursors = import ../tools/brook-cursor-theme {};
   baseLaunchers = [ "brook-settings" "org.brook.TaskManager" ];
-  baseExecutables = [ "brook-run" "hardware-dbus" "hardware-message" "hardware-brook-settings"
+  baseExecutables = [ "brook-run" "hardware-dbus" "hardware-login1" "hardware-message" "hardware-brook-settings"
                       "hardware-brook-task-manager" "brook-stage-profile" ];
   selection = import ./resolve-brook-apps.nix {
     inherit lib apps target allowUnfree publicRelease kernelCapabilities baseLaunchers baseExecutables;

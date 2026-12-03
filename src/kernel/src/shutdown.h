@@ -1,6 +1,7 @@
 #pragma once
 #include <stdint.h>
 #include "restart_prompt.h"
+#include "../../shared/shutdown_inhibit_abi.h"
 namespace brook {
 // One coordinator for the desktop and opted-in VM lifecycle channel.
 void ShutdownConfigure(); // boot-only validated firmware + explicit fw_cfg opt-in
@@ -36,6 +37,11 @@ inline bool ShutdownOriginInteractive(ShutdownOrigin origin) {
     return origin==ShutdownOrigin::PowerMenu || origin==ShutdownOrigin::Notice || origin==ShutdownOrigin::BuildPopup;
 }
 void ShutdownDesktopRequest(bool restart,ShutdownOrigin origin);
+struct Process;
+constexpr unsigned ShutdownInhibitReasonBytes=BROOK_SHUTDOWN_INHIBIT_REASON_BYTES;
+// Positive token or negative errno. Both registered process groups must stay alive.
+int64_t ShutdownAcquireInhibitor(const Process& issuer,const Process& client,const char* reason);
+int ShutdownReleaseInhibitor(const Process& issuer,uint64_t token);
 // Any verb with an explicit origin (used for the verbs that start a request).
 void ShutdownCommandFrom(const char* id,const char* verb,char state[24],int* error,ShutdownOrigin origin);
 void ShutdownRestartFromPowerMenu();
@@ -78,7 +84,11 @@ struct ShutdownRequestInfo { bool found; ShutdownOrigin origin; uint32_t autoFor
 ShutdownRequestInfo ShutdownRequestOrigin(const char* requestId);
 // Processes still holding the current request in closing/services, for the
 // bridge reply. A request that is not current reports count 0 and its stage.
-struct ShutdownBlocker { uint16_t pid; bool window, service; char name[32]; };
+struct ShutdownBlocker {
+    uint16_t pid;
+    bool window,service,inhibited;
+    char name[32],reason[ShutdownInhibitReasonBytes];
+};
 struct ShutdownBlockerReport {
     char stage[16];            // windows|waiting|grace|sigterm|sigkill|services|cleanup|none
     uint32_t count;            // total blocking processes (entries holds the first few)

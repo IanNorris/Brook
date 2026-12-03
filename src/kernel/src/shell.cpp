@@ -231,6 +231,7 @@ static constexpr const char* g_defaultEnvp[] = {
     "NO_AT_BRIDGE=1",
     // Desktop startup owns this Brook-user service outside app launch lineages.
     "DBUS_SESSION_BUS_ADDRESS=unix:path=/tmp/brook-session-bus",
+    "DBUS_SYSTEM_BUS_ADDRESS=unix:path=/run/user/brook-system-bus",
     // Reduced GIMP plugin trees are optional image assets. Legacy lite
     // scenarios select them through an explicit gimprc; ordinary package
     // launches must use the package's own plugin directory.

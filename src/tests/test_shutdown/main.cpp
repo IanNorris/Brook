@@ -72,6 +72,12 @@ Process* KernelThreadCreate(const char*,void(*)(void*),void*,uint8_t){return nul
 void SchedulerAddProcess(Process*){}
 extern "C" void SchedulerSleepMs(uint32_t ms){if(terminalSleeps && ms!=25)return;throw Yield{};}
 uint32_t SchedulerSnapshotDebugTasks(DebugTaskSnapshot* out,uint32_t cap,uint32_t* total,uint64_t* begin,uint64_t* end){*total=censusCount;*begin=*end=0;for(unsigned i=0;i<censusCount&&i<cap;++i)out[i]=census[i];return censusCount;}
+uint32_t SchedulerCountTasks(uint16_t pid,uint64_t incarnation){
+    uint32_t count=0;
+    for(unsigned i=0;i<censusCount;++i)
+        if(census[i].tgid==pid&&census[i].groupIncarnation==incarnation&&census[i].state!=ProcessState::Terminated)++count;
+    return count;
+}
 uint32_t SchedulerSetUserBirthClosed(bool closed){gate=closed;return births;}
 void SchedulerUserBirthStatus(bool* closed,uint32_t* pending){*closed=gate;*pending=births;}
 Process* SchedulerFindProcessReference(uint16_t pid){for(auto& p:serviceTasks)if(p.pid==pid){ProcessRef(&p);return &p;}for(auto& p:appTasks)if(p.pid==pid){ProcessRef(&p);return &p;}return nullptr;}
@@ -350,6 +356,57 @@ void TestCloseTimeoutAndTakeover() {
     // Once irreversible, a forced restart can no longer take over.
     command("fbfbfbfbfbfbfbfbfbfbfbfbfbfbfbfb","restart_force","busy",-16);
     current=-1;irreversible=false;gate=false;closeForceMs=0;launched=jobsAllowed=true;
+}
+
+void TestShutdownInhibitors() {
+    current=-1;irreversible=false;acRecovery={};powerRestart=true;tick=6000000;
+    gate=false;jobsBusy=false;dispatching=false;signalCount=0;signals=0;visible=false;
+    const char* requests[]={"15151515151515151515151515151515","16161616161616161616161616161616"};
+    censusCount=2;App(0,81,"editor");App(1,82,"slow-app");
+    appTasks[0].euid=appTasks[1].euid=1000;
+    const auto own=ShutdownAcquireInhibitor(appTasks[0],appTasks[0],"Saving document");
+    assert(own>0 && ShutdownReleaseInhibitor(appTasks[1],own)==-1);
+    appTasks[1].euid=1001;
+    assert(ShutdownAcquireInhibitor(appTasks[1],appTasks[0],"Wrong owner")==-1);
+    appTasks[1].euid=1000;
+    strcpy(appTasks[1].exePath,"/nix/store/example/bin/xdg-dbus-proxy");
+    assert(ShutdownAcquireInhibitor(appTasks[0],appTasks[1],"Unknown proxied app")==-95);
+    appTasks[1].exePath[0]=0;
+    // A competing register cannot claim success once the worker has reserved a kill.
+    pendingAutomaticSignal=Group(appTasks[0]);
+    assert(ShutdownAcquireInhibitor(appTasks[0],appTasks[0],"Too late")==-16);
+    pendingAutomaticSignal={};
+
+    closeForceMs=CloseForceDefaultMs+WindowlessStopPolicy::GraceMs+WindowlessStopPolicy::KillMs;
+    command(requests[0],"restart","closing",0,ShutdownBridgeCommand);
+    ShutdownCompositorPoll();step();
+    Show(requests[0],"inhibited","editor pid 81 (asked to hold: Saving document)");
+    tick+=WindowlessStopPolicy::GraceMs;step();
+    tick+=WindowlessStopPolicy::KillMs;step();
+    assert(signalCount==2 && signalPids[0]==82 && signalLog[0]==15 &&
+           signalPids[1]==82 && signalLog[1]==9);
+    tick+=closeForceMs;step();
+    assert(signalCount==3 && signalPids[2]==82 && !gate && ShutdownCanForceApps(requests[0]));
+    command(requests[0],"force_apps","closing",0,ShutdownBridgeCommand);
+    step();
+    assert(signalCount>=4 && signalPids[3]==81 && signalLog[3]==9 && gate);
+    command(requests[0],"cancel","closing");step();
+    assert(ShutdownReleaseInhibitor(appTasks[0],own)==0);
+
+    // A recycled PID gets no predecessor's hold.
+    const auto old=ShutdownAcquireInhibitor(appTasks[0],appTasks[0],"Old incarnation");
+    assert(old>0);
+    ++appTasks[0].incarnation;++census[0].incarnation;++census[0].groupIncarnation;
+    assert(ShutdownReleaseInhibitor(appTasks[0],old)==-1);
+    current=-1;signalCount=0;gate=false;
+    command(requests[1],"restart","closing",0,ShutdownBridgeCommand);
+    ShutdownCompositorPoll();step();
+    tick+=closeForceMs;step();
+    assert(signalCount==2 && signalPids[0]==81 && signalLog[0]==9);
+    assert(ShutdownReleaseInhibitor(appTasks[0],old)==-2);
+    command(requests[1],"cancel","closing");step();
+    current=-1;
+    closeForceMs=0;
 }
 
 // 2 Dec (Ian): a restart from the desktop power menu holds until the user presses
@@ -666,6 +723,7 @@ step();assert(!signals&&!syncs&&!gate);
     TestRestartPromptCoordinator();
     TestPowerMenuTrial();
     TestCloseTimeoutAndTakeover();
+    TestShutdownInhibitors();
     TestOriginPolicy();
     // Never execute the host's actual power I/O from this native fixture.
     std::puts("SHUTDOWN_COORDINATOR PASS");

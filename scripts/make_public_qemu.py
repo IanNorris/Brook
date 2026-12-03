@@ -171,6 +171,7 @@ def main():
     script = stage / 'INIT.RC'
     script.write_text('set wm\nset vfb none\n'
                       'run --service --once --uid 1000 --gid 100 /nix/profile/bin/brook-dbus --config-file=/nix/profile/bin/brook-session.conf --nofork --address=unix:path=/tmp/brook-session-bus --nosyslog\n'
+                      'run --service --once --quiet --uid 0 /nix/profile/bin/hardware-login1\n'
                       'run --service --once --quiet --uid 1000 --gid 100 /nix/profile/bin/brook-message --watch\n'
                       'run --service --once /nix/profile/bin/waylandd\n')
     # Virtio skips the GPT ESP. Leave the USB ESP without a mount marker

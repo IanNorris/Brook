@@ -55,6 +55,7 @@ DESKTOP_RC = b'''set wm
 set vfb none
 sched eevdf
 run --service --once --console --uid 1000 /nix/profile/bin/hardware-dbus
+run --service --once --quiet --uid 0 /nix/profile/bin/hardware-login1
 run --service --once --console --uid 1000 /nix/profile/bin/hardware-message
 run --service --once --console /nix/profile/bin/waylandd
 run --service --once --console /boot/HWSTATUS.ELF

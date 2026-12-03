@@ -83,6 +83,16 @@ const char* desktopNotice=nullptr;
 uint64_t desktopSequence=0;bool closeCaptured=false,admissionReady=false,closePolling=false;
 struct CloseTarget {uint32_t id;uint64_t incarnation;bool sent;};
 struct ClientIdentity {uint32_t pid;uint64_t incarnation;};
+struct Inhibitor {
+    uint64_t token;
+    ClientIdentity issuer,client;
+    char reason[ShutdownInhibitReasonBytes];
+};
+Inhibitor inhibitors[64]{};
+uint64_t lastInhibitorToken=0;
+// Reserve the target under the same lock as registration. Do not hold it
+// across signal delivery, which may wake a task through the scheduler.
+ClientIdentity pendingAutomaticSignal{};
 constexpr uint64_t ForceAppsGraceMs=10000;
 constexpr uint64_t ForceAppsRetryMs=250;
 // Closing is bounded (2 Dec, int30j): a hung client (Xwayland stuck on a dead game's GPU
@@ -136,8 +146,26 @@ ClientIdentity WindowClient(const WmDebugWindow& window) {
 bool SameClient(const ClientIdentity& a,const ClientIdentity& b) {
     return a.pid==b.pid && a.incarnation==b.incarnation;
 }
+ClientIdentity Group(const Process& process) {
+    return {process.tgid?process.tgid:process.pid,
+            process.isThread?process.leaderIncarnation:process.incarnation};
+}
+ClientIdentity Group(const DebugTaskSnapshot& task) {
+    return {task.tgid?task.tgid:task.pid,task.groupIncarnation};
+}
+const Inhibitor* FindInhibitorLocked(ClientIdentity client) {
+    for(const auto& hold:inhibitors)
+        if(hold.token && SameClient(hold.client,client))return &hold;
+    return nullptr;
+}
+bool GroupInCensus(ClientIdentity group) {
+    for(uint32_t i=0;i<taskCount;++i)
+        if(!tasks[i].kernel && tasks[i].state!=ProcessState::Terminated && SameClient(Group(tasks[i]),group))
+            return true;
+    return false;
+}
 bool CanForceAppsLocked(const Operation& op) {
-    return op.phase==Phase::Closing && !op.cancel && !op.forceRequested;
+    return op.phase==Phase::Closing && !op.cancel && (!op.forceRequested || op.autoForced);
 }
 void BeginClosing(Operation& op) {
     op.phase=Phase::Closing;
@@ -184,9 +212,16 @@ void FinishSync(int index,int error) {
     SetPhase(index,error?Phase::Failed:Phase::Ready,error);
 }
 uint32_t Census(uint32_t* applications) {
+    SpinLockAcquire(&lock);const uint64_t cutoff=lastInhibitorToken;SpinLockRelease(&lock);
     uint32_t total=0;uint64_t begin=0,end=0;
     const auto count=SchedulerSnapshotDebugTasks(tasks,MAX_PROCESSES,&total,&begin,&end);taskCount=count;
     if(total>count){*applications=MAX_PROCESSES;return MAX_PROCESSES;}
+    for(auto& entry:inhibitors) {
+        SpinLockAcquire(&lock);const auto hold=entry;SpinLockRelease(&lock);
+        if(!hold.token || hold.token>cutoff ||
+           (GroupInCensus(hold.client) && GroupInCensus(hold.issuer)))continue;
+        SpinLockAcquire(&lock);if(entry.token==hold.token)entry={};SpinLockRelease(&lock);
+    }
     uint32_t users=0;*applications=0;
     for(uint32_t i=0;i<count;++i)if(!tasks[i].kernel&&tasks[i].state!=ProcessState::Terminated) {
         ++users;if(!tasks[i].systemService)++*applications;
@@ -212,19 +247,39 @@ bool OwnsWindow(const DebugTaskSnapshot& t,const uint32_t* owners,uint32_t count
 }
 // Fills the blocker list from the last Census(): one entry per live process
 // group of the selected kind, window owners listed first. Returns the count.
-uint32_t CollectBlockers(bool services,const uint32_t* owners,uint32_t ownerCount,ShutdownBlockerReport& r) {
+int BlockerPriority(const ShutdownBlocker& entry) {
+    return entry.inhibited?0:entry.window?1:2;
+}
+uint32_t CollectBlockers(bool services,const uint32_t* owners,uint32_t ownerCount,
+                         ShutdownBlockerReport& r,bool includeHeld=true) {
     r.count=r.listed=0;
-    for(int pass=0;pass<2;++pass)for(uint32_t i=0;i<taskCount;++i) {
+    constexpr uint32_t capacity=sizeof(r.entries)/sizeof(r.entries[0]);
+    for(uint32_t i=0;i<taskCount;++i) {
         const auto& t=tasks[i];if(!Member(t,services)||!FirstOfGroup(i,services))continue;
-        const bool window=OwnsWindow(t,owners,ownerCount);if(window!=(pass==0))continue;
-        ++r.count;if(r.listed>=sizeof(r.entries)/sizeof(r.entries[0]))continue;
-        auto& e=r.entries[r.listed++];e.pid=t.tgid?t.tgid:t.pid;e.window=window;e.service=services;
-        memcpy(e.name,t.name,sizeof(e.name));e.name[sizeof(e.name)-1]=0;
+        ShutdownBlocker entry{};
+        entry.pid=t.tgid?t.tgid:t.pid;entry.window=OwnsWindow(t,owners,ownerCount);entry.service=services;
+        if(!services) {
+            SpinLockAcquire(&lock);
+            if(const auto* hold=FindInhibitorLocked(Group(t))) {
+                entry.inhibited=true;memcpy(entry.reason,hold->reason,sizeof(entry.reason));
+            }
+            SpinLockRelease(&lock);
+        }
+        if(!includeHeld && entry.inhibited)continue;
+        memcpy(entry.name,t.name,sizeof(entry.name));entry.name[sizeof(entry.name)-1]=0;
+        ++r.count;
+        uint32_t pos=0;
+        while(pos<r.listed && BlockerPriority(r.entries[pos])<=BlockerPriority(entry))++pos;
+        if(pos==capacity)continue;
+        if(r.listed<capacity)++r.listed;
+        for(uint32_t target=r.listed-1;target>pos;--target)r.entries[target]=r.entries[target-1];
+        r.entries[pos]=entry;
     }
     return r.count;
 }
 void PutBlockers(Text& t,const ShutdownBlockerReport& r,uint32_t limit) {
-    for(uint32_t i=0;i<r.listed&&i<limit;++i){if(i)t.put(", ");t.put(r.entries[i].name);t.put(" pid ");t.num(r.entries[i].pid);if(r.entries[i].window)t.put(" (window)");}
+    for(uint32_t i=0;i<r.listed&&i<limit;++i){if(i)t.put(", ");t.put(r.entries[i].name);t.put(" pid ");t.num(r.entries[i].pid);if(r.entries[i].inhibited){t.put(" (asked to hold: ");t.put(r.entries[i].reason);t.put(")");}
+        else if(r.entries[i].window)t.put(" (window)");}
     const uint32_t shown=r.listed<limit?r.listed:limit;
     if(r.count>shown){t.put(" (+");t.num(r.count-shown);t.put(")");}
 }
@@ -257,7 +312,8 @@ void FormatServicesStatus(uint64_t now) {
 // Signals each live process group of one kind once, through an incarnation-
 // checked member (preferring one that does not mask SIGTERM). Application
 // groups that own an open window (owners) are never signalled.
-uint32_t SignalGroups(bool services,int signal,const uint32_t* owners,uint32_t ownerCount,bool log) {
+uint32_t SignalGroups(bool services,int signal,const uint32_t* owners,uint32_t ownerCount,bool log,
+                      bool honorInhibitors=false) {
     uint32_t unused=0;Census(&unused);uint32_t sent=0;
     for(uint32_t i=0;i<taskCount;++i) {
         const auto& t=tasks[i];if(!Member(t,services)||!FirstOfGroup(i,services))continue;
@@ -275,10 +331,20 @@ uint32_t SignalGroups(bool services,int signal,const uint32_t* owners,uint32_t o
             if(unmasked)break;
         }
         if(recipient){
+            if(honorInhibitors){
+                SpinLockAcquire(&lock);
+                const bool held=FindInhibitorLocked(Group(t))!=nullptr;
+                if(!held)pendingAutomaticSignal=Group(t);
+                SpinLockRelease(&lock);
+                if(held){ProcessUnref(recipient);continue;}
+            }
             if(log)SerialPrintf("shutdown: %s %s pid=%u signal=%d\n",services?"service":"windowless",t.name,t.tgid,signal);
             ProcessSendSignal(recipient,signal);
             // A stopped process acts on SIGTERM only once continued.
             if(!services&&signal==15&&recipient->state==ProcessState::Stopped)ProcessSendSignal(recipient,18);
+            if(honorInhibitors){
+                SpinLockAcquire(&lock);pendingAutomaticSignal={};SpinLockRelease(&lock);
+            }
             ProcessUnref(recipient);++sent;}
     }
     return sent;
@@ -289,17 +355,24 @@ void ForceCloseApps(int selected,uint64_t now) {
     const bool dispatch=current==selected && op.phase==Phase::Closing &&
         op.forceRequested && !op.cancel && now>=op.nextForceSignal;
     const bool first=dispatch && !op.forceDispatched;
+    const bool automatic=op.autoForced;
     if(dispatch){op.forceDispatched=true;op.nextForceSignal=now+ForceAppsRetryMs;}
     SpinLockRelease(&lock);
     if(!dispatch)return;
 
-    // Close the birth gate before walking the live app groups. This includes
-    // descendants that have no windows, using the same incarnation checks as
-    // the ordinary shutdown census. Service shutdown and checked sync follow.
-    SchedulerSetUserBirthClosed(true);
-    if(first)KLog(op.autoForced?"shutdown: apps still open after the close timeout; terminating remaining app groups":
+    // A holder may need to create a helper to finish saving. Close the birth
+    // gate once all holds are gone or an explicit force overrides them.
+    bool hasInhibitor=false;
+    if(automatic){
+        uint32_t unused=0;Census(&unused);
+        SpinLockAcquire(&lock);
+        for(const auto& hold:inhibitors)if(hold.token){hasInhibitor=true;break;}
+        SpinLockRelease(&lock);
+    }
+    SchedulerSetUserBirthClosed(!hasInhibitor);
+    if(first)KLog(automatic?"shutdown: apps still open after the close timeout; terminating unheld app groups":
                                 "shutdown: force close requested; terminating remaining app groups");
-    SignalGroups(false,9,nullptr,0,false);
+    SignalGroups(false,9,nullptr,0,false,automatic);
 }
 void StopServices(int signal=15) {SignalGroups(true,signal,nullptr,0,true);}
 // Closing phase: bounded escalation for processes that have no window to
@@ -311,11 +384,13 @@ void UpdateClosing(int selected,bool captured,uint32_t windows,uint32_t apps,uin
     SpinLockAcquire(&lock);
     const auto& op=operations[selected];
     const bool forceRequested=op.forceRequested,forceDispatched=op.forceDispatched;
+    const bool automatic=op.autoForced;
+    const bool interactive=ShutdownOriginInteractive(op.origin);
     const bool forceAvailable=CanForceAppsLocked(op);
     const uint64_t signalAt=op.nextForceSignal;
     const uint64_t autoAt=AutoForceLocked(op)&&!forceRequested&&!op.cancel ? op.closingSince+closeForceMs : 0;
     SpinLockRelease(&lock);
-    const bool eligible=!forceRequested&&captured&&!windows&&apps&&!dispatching;
+    const bool eligible=!interactive&&!forceRequested&&captured&&!windows&&apps&&!dispatching;
     const auto action=windowless.Poll(now,eligible);
     if(action!=WindowlessStopPolicy::Action::None) {
         // Recheck from this thread: a window opened since the compositor's
@@ -327,20 +402,25 @@ void UpdateClosing(int selected,bool captured,uint32_t windows,uint32_t apps,uin
         else if(!cancelled) {
             const bool term=action==WindowlessStopPolicy::Action::Term;
             const bool first=term||windowless.since==windowless.lastKill;
-            ShutdownBlockerReport named{};CollectBlockers(false,owners,ownerCount,named);
-            if(first){
+            ShutdownBlockerReport named{};CollectBlockers(false,owners,ownerCount,named,false);
+            if(first && named.count){
                 char text[160];Text t{text,sizeof(text)};PutBlockers(t,named,4);
                 if(term)KLog("shutdown: no window for %u s; SIGTERM to %s",unsigned(WindowlessStopPolicy::GraceMs/1000),text);
                 else KLog("shutdown: still running %u s after SIGTERM; SIGKILL to %s",unsigned(WindowlessStopPolicy::KillMs/1000),text);
             }
-            SignalGroups(false,term?15:9,owners,ownerCount,first);
+            SignalGroups(false,term?15:9,owners,ownerCount,first,true);
         }
     }
     uint32_t unused=0;Census(&unused);
     ShutdownBlockerReport r{};CollectBlockers(false,owners,ownerCount,r);
     Text t{r.status,sizeof(r.status)};const char* stage="waiting";
     t.put("Closing apps - ");
-    if(forceRequested) {
+    if(r.listed && r.entries[0].inhibited && (!forceRequested||automatic)) {
+        stage="inhibited";
+        t.put("waiting for ");
+        PutBlockers(t,r,3);
+        if(forceAvailable)t.put("; Close anyway or Cancel");
+    }else if(forceRequested) {
         stage="force_apps";
         if(forceDispatched)t.put("waiting for forced app exit");
         else {
@@ -566,6 +646,63 @@ static bool ReadShutdownOptIn(const char* path) {
     VfsRelease(file);
     return enabled;
 }
+int64_t ShutdownAcquireInhibitor(const Process& issuer,const Process& client,const char* reason) {
+    const auto owner=Group(issuer),target=Group(client);
+    if(!owner.incarnation || !target.incarnation || !target.pid || !owner.pid)return -3;
+    if(issuer.isKernelThread || client.isKernelThread || client.lifecycleRole==ProcessLifecycleRole::Service ||
+       (issuer.euid && issuer.euid!=client.euid))return -1;
+    if(!SameClient(owner,target)) {
+        // A Flatpak proxy is the bus peer, with a separate process group from
+        // the application. An accepted hold would otherwise protect only it.
+        const char* name=client.exePath;
+        for(const char* p=name;*p;++p)if(*p=='/')name=p+1;
+        if(!strcmp(name,"xdg-dbus-proxy"))return -95;
+    }
+    Inhibitor hold{};
+    hold.issuer=owner;hold.client=target;
+    uint32_t n=0;
+    for(;reason && reason[n] && n+1<sizeof(hold.reason);++n) {
+        const unsigned char c=reason[n];
+        hold.reason[n]=c<32 || c==127?' ':char(c);
+    }
+    if(!n)memcpy(hold.reason,"App requested more time",sizeof("App requested more time"));
+    for(int attempt=0;attempt<2;++attempt) {
+        SpinLockAcquire(&lock);
+        if(irreversible || SameClient(pendingAutomaticSignal,target)) {
+            SpinLockRelease(&lock);return -16;
+        }
+        for(auto& entry:inhibitors)if(!entry.token) {
+            hold.token=++lastInhibitorToken;entry=hold;
+            SpinLockRelease(&lock);
+            return static_cast<int64_t>(hold.token);
+        }
+        SpinLockRelease(&lock);
+        if(attempt)break;
+        // Normal close/disconnect frees a slot immediately. Reclaim abandoned
+        // groups even when there has not been a shutdown census this boot.
+        for(auto& entry:inhibitors) {
+            SpinLockAcquire(&lock);const auto old=entry;SpinLockRelease(&lock);
+            if(!old.token || (SchedulerCountTasks(old.client.pid,old.client.incarnation) &&
+                              SchedulerCountTasks(old.issuer.pid,old.issuer.incarnation)))continue;
+            SpinLockAcquire(&lock);if(entry.token==old.token)entry={};SpinLockRelease(&lock);
+        }
+    }
+    return -28;
+}
+
+int ShutdownReleaseInhibitor(const Process& issuer,uint64_t token) {
+    if(!token)return -22;
+    const auto owner=Group(issuer);
+    SpinLockAcquire(&lock);
+    for(auto& hold:inhibitors)if(hold.token==token) {
+        const bool matches=SameClient(hold.issuer,owner);
+        if(matches)hold={};
+        SpinLockRelease(&lock);
+        return matches?0:-1;
+    }
+    SpinLockRelease(&lock);
+    return -2;
+}
 void ShutdownConfigure() {
     PlatformPowerConfigure();
     if (auto* file=VfsOpen("/etc/shutdown-force-close-seconds",VFS_O_STREAM)) {
@@ -698,7 +835,7 @@ void HandleShutdownCommand(const char* id,const char* verb,char state[24],int* e
             if (fromBridge && (bootUpdate || softwareUpdate) && restartPending!=RestartReason::BootUpdate)
                 restartPending=reason;
             op.automatic=automatic;op.acLoss=acLoss;op.origin=origin;started=true;
-            if(stuck&&op.phase==Phase::Closing) {
+            if(forceRestart&&op.phase==Phase::Closing) {
                 // Escalate at once when the stuck request already spent the close grace.
                 if(stuckClosing)op.closingSince=stuckSince;
                 op.forceRequested=true;op.forceClosingRestart=true;op.automatic=true;
@@ -715,9 +852,12 @@ void HandleShutdownCommand(const char* id,const char* verb,char state[24],int* e
     if(!result&&found<0){result="missing";*error=-2;}
     if(!result) {
         auto& op=operations[found];
-        if(forceApps && !op.forceRequested) {
+        if(forceApps && (!op.forceRequested || op.autoForced)) {
             if(current!=found || !CanForceAppsLocked(op)){result="not_ready";*error=-16;}
-            else op.forceRequested=true;
+            else {
+                if(op.autoForced){op.nextForceSignal=ApicTickCount();op.forceDispatched=false;}
+                op.forceRequested=true;op.autoForced=false;
+            }
         }
         if(!strcmp(verb,"cancel")) {
             if(op.phase==Phase::CheckingTrial || op.phase==Phase::Prompting) {

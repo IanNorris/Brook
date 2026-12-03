@@ -2804,7 +2804,11 @@ bool DebugHardwareHandleCommand(const char* command,uint32_t length){
             if(i)r.text(",");
             r.text("{");r.field("pid",blockers.entries[i].pid);r.text(",\"name\":");r.quoted(blockers.entries[i].name);
             r.text(",\"window\":");r.text(blockers.entries[i].window?"true":"false");
-            r.text(",\"service\":");r.text(blockers.entries[i].service?"true":"false");r.text("}");
+            r.text(",\"service\":");r.text(blockers.entries[i].service?"true":"false");
+            if(blockers.entries[i].inhibited){
+                r.text(",\"inhibited\":true,\"reason\":");r.quoted(blockers.entries[i].reason);
+            }
+            r.text("}");
         }
         r.text("]}\n");r.send();return true;
     }

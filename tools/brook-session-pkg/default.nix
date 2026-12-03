@@ -1,8 +1,11 @@
 # The compatibility session bus is a desktop service, not an app descendant.
 { pkgs ? import ../../nix/nixpkgs.nix {} }:
-pkgs.runCommand "brook-session-dbus-1" {
+let testPython = pkgs.python3.withPackages (ps: [ ps.pygobject3 ]);
+in pkgs.runCommandCC "brook-session-dbus-1" {
+  nativeBuildInputs = [ pkgs.pkg-config ];
+  buildInputs = [ pkgs.glib ];
   meta = {
-    description = "Brook desktop session D-Bus daemon";
+    description = "Brook desktop session D-Bus and shutdown inhibitor service";
     inherit (pkgs.dbus.meta) license;
     platforms = [ "x86_64-linux" ];
   };
@@ -16,5 +19,20 @@ pkgs.runCommand "brook-session-dbus-1" {
   substituteInPlace "$out/bin/brook-session.conf" \
     --replace-fail '<standard_session_servicedirs />' \
       '<standard_session_servicedirs /><servicedir>/nix/profile/share/dbus-1/services</servicedir>'
+  cp ${./login1-bus.conf} $out/bin/brook-login1-bus.conf
+  { printf '#!%s/bin/bash\n' '${pkgs.bash}'; cat ${./start-login1.sh}; } > $out/bin/hardware-login1
+  chmod +x $out/bin/hardware-login1
+  cp ${../../src/shared/shutdown_inhibit_abi.h} shutdown_inhibit_abi.h
+  $CC -O2 -Wall -Wextra -Werror -I. ${./login1.c} \
+    $(pkg-config --cflags --libs gio-unix-2.0) -o $out/bin/brook-login1
+  fixture="$PWD/login1-test"
+  mkdir -p "$fixture"
+  cp ${./test_login1.c} "$fixture/test_login1.c"
+  cp ${./login1.c} "$fixture/login1.c"
+  $CC -O2 -Wall -Wextra -Werror -I. "$fixture/test_login1.c" \
+    $(pkg-config --cflags --libs gio-unix-2.0) -o "$fixture/login1"
+  GI_TYPELIB_PATH=${pkgs.glib.bin}/lib/girepository-1.0 \
+    ${testPython}/bin/python3 ${./test_login1.py} ${pkgs.dbus}/bin/dbus-daemon \
+    "$fixture/login1" ${./login1-bus.conf}
   $out/bin/brook-dbus --version
 ''

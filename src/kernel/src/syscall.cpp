@@ -29,6 +29,7 @@
 #include "syscall_strace.h"
 #include "syscall_dispatch.h"
 #include "syscall_handlers.h"
+#include "../../shared/shutdown_inhibit_abi.h"
 #include "../../shared/wm_input_abi.h"
 #include "../../shared/input_preferences.h"
 #include "seccomp.h"
@@ -639,6 +640,7 @@ void SyscallTableInit()
     g_syscallTable[0xB0A]                = sys_brook_wm_pointer_capture;
     g_syscallTable[0xB25]                = sys_brook_wm_show_window_menu;
     g_syscallTable[0xB27]                = sys_brook_wm_set_idle_inhibit;
+    g_syscallTable[BROOK_SYS_SHUTDOWN_INHIBIT] = sys_brook_shutdown_inhibit;
     g_syscallTable[BROOK_SYS_WM_POINTER_TIMELINE] = sys_brook_wm_pointer_timeline;
     g_syscallTable[BROOK_SYS_INPUT_PREFERENCES] = sys_brook_input_preferences;
     g_syscallTable[0xB28]                = sys_brook_wm_exclude_capture;
