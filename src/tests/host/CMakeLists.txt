@@ -53,6 +53,26 @@ function(add_host_test TEST_NAME)
 endfunction()
 
 enable_testing()
+
+if(CMAKE_HOST_SYSTEM_NAME STREQUAL "Linux")
+    set(GLASS_STRESS_SOURCES "${BROOK_ROOT}/tools/brook-glass-stress-pkg")
+    add_executable(test_glass_stress_config
+        "${GLASS_STRESS_SOURCES}/test_config.c" "${GLASS_STRESS_SOURCES}/stress.c")
+    target_compile_features(test_glass_stress_config PRIVATE c_std_11)
+    target_compile_options(test_glass_stress_config PRIVATE -Wall -Wextra -Werror)
+    add_test(NAME test_glass_stress_config COMMAND test_glass_stress_config)
+    find_package(Python3 COMPONENTS Interpreter)
+    if(Python3_Interpreter_FOUND)
+        add_executable(brook_glass_stress_headless
+            "${GLASS_STRESS_SOURCES}/main.c" "${GLASS_STRESS_SOURCES}/stress.c")
+        target_compile_features(brook_glass_stress_headless PRIVATE c_std_11)
+        target_compile_options(brook_glass_stress_headless PRIVATE -Wall -Wextra -Werror)
+        add_test(NAME test_glass_stress_headless
+            COMMAND "${Python3_EXECUTABLE}" "${GLASS_STRESS_SOURCES}/test_headless.py"
+                    "$<TARGET_FILE:brook_glass_stress_headless>")
+        set_tests_properties(test_glass_stress_headless PROPERTIES LABELS stress TIMEOUT 25)
+    endif()
+endif()
 # Build the selector fixture under both maps, regardless of the kernel gate.
 foreach(map native compat)
     add_executable(test_ia32_entry_${map} "${BROOK_ROOT}/src/tests/test_ia32_entry/main.cpp")

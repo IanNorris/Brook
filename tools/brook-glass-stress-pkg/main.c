@@ -1,0 +1,185 @@
+#define _POSIX_C_SOURCE 200809L
+#include "stress.h"
+
+#include <errno.h>
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static volatile sig_atomic_t stopped;
+
+static void request_stop(int signal_number)
+{
+    (void)signal_number;
+    stopped = 1;
+}
+
+static void json_number(FILE *file, double value)
+{
+    if (isfinite(value))
+        fprintf(file, "%.3f", value);
+    else
+        fputs("null", file);
+}
+
+static void write_sample(FILE *file, const struct stress_config *config,
+                         const struct stress_sample *sample)
+{
+    fprintf(file, "{\"settings\":{\"cpu_percent\":%u,\"threads\":%u,"
+                  "\"wakes_per_thread_s\":%u,\"interactive_percent\":%u,"
+                  "\"memory_mib\":%u,\"duration_sec\":%u},",
+            config->cpu_percent, config->workers, config->wakes_per_second,
+            config->interactive_percent, config->memory_mib, config->duration_sec);
+    fprintf(file, "\"reason\":\"%s\",\"elapsed_sec\":%.3f,\"cpu_percent\":",
+            sample->reason, sample->elapsed_sec);
+    json_number(file, sample->cpu_percent);
+    fputs(",\"per_core_cpu_percent\":[", file);
+    for (unsigned i = 0; i < sample->core_count; ++i) {
+        fprintf(file, "%s{\"cpu\":%u,\"percent\":", i ? "," : "", sample->cores[i].id);
+        json_number(file, sample->cores[i].busy_percent);
+        fputc('}', file);
+    }
+    fprintf(file, "],\"workers_started\":%u,\"workers_reaped\":%u,\"worker_errors\":%u,"
+                  "\"memory_touched_bytes\":%llu,\"measured_wakes\":%llu,\"wake_latency_us\":",
+            sample->workers_started, sample->workers_reaped, sample->worker_errors,
+            (unsigned long long)sample->memory_touched_bytes, (unsigned long long)sample->wakes);
+    if (sample->wakes) {
+        fprintf(file, "{\"p50\":%llu,\"p99\":%llu,\"max\":%llu}",
+                (unsigned long long)sample->wake_p50_us,
+                (unsigned long long)sample->wake_p99_us,
+                (unsigned long long)sample->wake_max_us);
+    } else {
+        fputs("null", file);
+    }
+    fputs(",\"first_worker_error\":", file);
+    if (sample->worker_errors) {
+        fprintf(file, "{\"pid\":%d,\"exit_status\":%d,\"signal\":%d}",
+                sample->first_worker_error_pid, sample->first_worker_exit_status,
+                sample->first_worker_signal);
+    } else {
+        fputs("null", file);
+    }
+    fputs(",\"stop_ms\":", file);
+    json_number(file, sample->stop_ms);
+    fputs(",\"context_switches_per_second\":", file);
+    json_number(file, sample->context_switches_per_second);
+    fputs(",\"run_queue_depth\":", file);
+    json_number(file, sample->run_queue_depth);
+    fputs(",\"rain_intensity\":", file);
+    json_number(file, sample->rain_intensity);
+    fputs("}\n", file);
+}
+
+static void stream_sample(const struct stress_sample *sample, void *context)
+{
+    write_sample(stdout, context, sample);
+    if (fflush(stdout) == EOF)
+        stopped = 1;
+}
+
+static int usage(FILE *file, int exit_code)
+{
+    fputs("Usage: brook-glass-stress --headless [--preset calm|busy|storm]\n"
+          "       [--duration seconds] [--json path|-] [--stream]\n"
+          "       [--cpu percent] [--threads count] [--wakeups count] [--mix percent]\n"
+          "       [--memory-mib count]\n", file);
+    return exit_code;
+}
+
+static int parse_number(const char *value, unsigned *result)
+{
+    if (*value < '0' || *value > '9')
+        return -1;
+    errno = 0;
+    char *end;
+    unsigned long number = strtoul(value, &end, 10);
+    if (errno || *end || number > 1000000)
+        return -1;
+    *result = (unsigned)number;
+    return 0;
+}
+
+int main(int argc, char **argv)
+{
+    if (argc == 2 && strcmp(argv[1], "--help") == 0)
+        return usage(stdout, 0);
+    if (argc < 2 || strcmp(argv[1], "--headless") != 0)
+        return usage(stderr, 2);
+
+    unsigned cpus = stress_cpu_count();
+    const char *preset = "calm", *json = "-";
+    bool stream = false;
+    struct stress_config override = {0};
+    const char *flags[] = {"--cpu", "--threads", "--wakeups", "--mix", "--memory-mib", "--duration"};
+    unsigned *values[] = {&override.cpu_percent, &override.workers, &override.wakes_per_second,
+                          &override.interactive_percent, &override.memory_mib, &override.duration_sec};
+    unsigned present = 0;
+    for (int i = 2; i < argc; ++i) {
+        const char *flag = argv[i];
+        if (strcmp(flag, "--stream") == 0) {
+            stream = true;
+            continue;
+        }
+        if (++i >= argc)
+            return usage(stderr, 2);
+        if (strcmp(flag, "--preset") == 0)
+            preset = argv[i];
+        else if (strcmp(flag, "--json") == 0)
+            json = argv[i];
+        else {
+            unsigned j = 0;
+            while (j < sizeof(values) / sizeof(*values) && strcmp(flag, flags[j]) != 0)
+                ++j;
+            if (j == sizeof(values) / sizeof(*values) || parse_number(argv[i], values[j]))
+                return usage(stderr, 2);
+            present |= 1u << j;
+        }
+    }
+    struct stress_config config;
+    if (stress_preset(preset, cpus, &config))
+        return usage(stderr, 2);
+    unsigned *settings[] = {&config.cpu_percent, &config.workers, &config.wakes_per_second,
+                            &config.interactive_percent, &config.memory_mib, &config.duration_sec};
+    for (unsigned i = 0; i < sizeof(values) / sizeof(*values); ++i) {
+        if (present & (1u << i))
+            *settings[i] = *values[i];
+    }
+    char error[128];
+    if (stress_validate(&config, cpus, stress_available_memory(), error, sizeof(error))) {
+        fprintf(stderr, "brook-glass-stress: %s\n", error);
+        return 2;
+    }
+
+    struct sigaction action = {.sa_handler = request_stop};
+    sigemptyset(&action.sa_mask);
+    if (sigaction(SIGTERM, &action, NULL) || sigaction(SIGINT, &action, NULL)) {
+        perror("brook-glass-stress: signal handling");
+        return 1;
+    }
+    if (signal(SIGPIPE, SIG_IGN) == SIG_ERR) {
+        perror("brook-glass-stress: signal handling");
+        return 1;
+    }
+    FILE *file = strcmp(json, "-") == 0 ? stdout : fopen(json, "w");
+    if (!file) {
+        perror(json);
+        return 1;
+    }
+    struct stress_sample sample;
+    int status = stress_run(&config, &stopped, stream ? stream_sample : NULL, &config, &sample);
+    if (status < 0)
+        perror("brook-glass-stress");
+    if (!stream || file != stdout || status < 0)
+        write_sample(file, &config, &sample);
+    bool write_error = ferror(file);
+    if (file == stdout) {
+        if (fflush(file) == EOF)
+            write_error = true;
+    } else if (fclose(file) != 0) {
+        write_error = true;
+    }
+    if (write_error)
+        fprintf(stderr, "brook-glass-stress: could not write results\n");
+    return status != 0 || write_error;
+}

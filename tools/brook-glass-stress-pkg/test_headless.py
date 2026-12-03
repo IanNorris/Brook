@@ -1,0 +1,112 @@
+#!/usr/bin/env python3
+"""Bounded Linux host regression for the real headless worker lifecycle."""
+
+import json
+import os
+from pathlib import Path
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+
+
+def await_workers(pid):
+    children = Path(f"/proc/{pid}/task/{pid}/children")
+    deadline = time.monotonic() + 3
+    while time.monotonic() < deadline:
+        if pids := children.read_text().split():
+            return [int(child) for child in pids]
+        time.sleep(0.005)
+    raise AssertionError("no worker processes started")
+
+
+def check_wakes(report):
+    assert report["measured_wakes"] > 0, report
+    latency = report["wake_latency_us"]
+    assert 0 <= latency["p50"] <= latency["p99"] <= latency["max"], report
+
+
+def check_reaped(report):
+    assert report["workers_started"] == report["workers_reaped"], report
+    assert report["stop_ms"] < 200, report
+
+
+def main():
+    executable = str(Path(sys.argv[1]).resolve())
+    command = [executable, "--headless"]
+    cpus = sorted(os.sched_getaffinity(0))[:2]
+    os.sched_setaffinity(0, cpus)
+
+    with tempfile.TemporaryDirectory(prefix="brook-glass-stress-") as workdir:
+        output = Path(workdir) / "stats.json"
+        for preset, load, multiplier in (("calm", 20, 1), ("busy", 55, 2), ("storm", 100, 4)):
+            args = command + ["--preset", preset, "--duration", "2", "--json", str(output)]
+            if preset == "calm":
+                args.extend(["--memory-mib", "1"])
+            result = subprocess.run(args, check=True, capture_output=True, text=True, timeout=6)
+            assert not result.stdout
+            report = json.loads(output.read_text())
+            assert report["reason"] == "duration", report
+            assert report["settings"]["cpu_percent"] == load, report
+            assert report["settings"]["threads"] == len(cpus) * multiplier, report
+            assert report["workers_started"] == len(cpus) * multiplier, report
+            assert report["worker_errors"] == 0, report
+            assert report["elapsed_sec"] >= 1.99, report
+            assert report["per_core_cpu_percent"], report
+            assert report["context_switches_per_second"] > 0, report
+            for field in ("run_queue_depth", "rain_intensity"):
+                assert report[field] is None, report
+            if preset == "calm":
+                assert report["memory_touched_bytes"] == 1024 * 1024, report
+            check_wakes(report)
+            check_reaped(report)
+            print(preset, report["measured_wakes"], report["wake_latency_us"], report["stop_ms"])
+
+        bad = subprocess.run(command + ["--duration", "1801"], capture_output=True, text=True)
+        assert bad.returncode == 2 and "1800" in bad.stderr, bad
+
+        # A stopped run produces live data, then the terminal sample. Measure
+        # all the way from the external signal through process exit.
+        args = command + ["--preset", "storm", "--duration", "10", "--stream"]
+        with subprocess.Popen(args, stdout=subprocess.PIPE, text=True) as process:
+            try:
+                first = json.loads(process.stdout.readline())
+                assert first["reason"] == "running", first
+                started = time.monotonic()
+                process.send_signal(signal.SIGTERM)
+                output_text, _ = process.communicate(timeout=3)
+                stop_ms = (time.monotonic() - started) * 1000
+                final = json.loads(output_text.splitlines()[-1])
+                assert process.returncode == 0, final
+                assert final["reason"] == "stopped" and final["worker_errors"] == 0, final
+                assert stop_ms < 200, (stop_ms, final)
+                check_reaped(final)
+                print("stop signal to process exit", round(stop_ms, 1), "ms")
+            finally:
+                if process.poll() is None:
+                    process.kill()
+
+        # A killed child must surface in JSON and stop its peers.
+        args = command + ["--preset", "busy", "--duration", "10"]
+        with subprocess.Popen(args, stdout=subprocess.PIPE, text=True) as process:
+            try:
+                workers = await_workers(process.pid)
+                os.kill(workers[0], signal.SIGKILL)
+                output_text, _ = process.communicate(timeout=3)
+                failure = json.loads(output_text)
+                assert process.returncode == 1, failure
+                assert failure["reason"] == "worker-error", failure
+                assert failure["first_worker_error"] == {
+                    "pid": workers[0], "exit_status": -1, "signal": signal.SIGKILL
+                }, failure
+                check_reaped(failure)
+                assert all(not Path(f"/proc/{pid}").exists() for pid in workers), workers
+                print("worker death reported and peers reaped")
+            finally:
+                if process.poll() is None:
+                    process.kill()
+
+
+if __name__ == "__main__":
+    main()

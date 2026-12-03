@@ -1,0 +1,24 @@
+{ pkgs ? import ../../nix/nixpkgs.nix {} }:
+pkgs.stdenv.mkDerivation {
+  pname = "brook-glass-stress";
+  version = "0.1";
+  src = ./.;
+  buildPhase = ''
+    runHook preBuild
+    $CC -std=c11 -O2 -Wall -Wextra -Werror main.c stress.c -o brook-glass-stress
+    runHook postBuild
+  '';
+  doCheck = pkgs.stdenv.buildPlatform.canExecute pkgs.stdenv.hostPlatform
+    && pkgs.stdenv.hostPlatform.isLinux;
+  checkPhase = ''
+    runHook preCheck
+    $CC -std=c11 -O2 -Wall -Wextra -Werror test_config.c stress.c -o test-config
+    ./test-config
+    runHook postCheck
+  '';
+  installPhase = ''
+    runHook preInstall
+    install -Dm755 brook-glass-stress "$out/bin/brook-glass-stress"
+    runHook postInstall
+  '';
+}
