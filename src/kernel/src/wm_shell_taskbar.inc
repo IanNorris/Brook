@@ -232,7 +232,8 @@ bool WmAgentIndicatorRefresh(uint64_t now)
     __atomic_store_n(&g_agentIndicatorSilentMs, view.silentMs, __ATOMIC_RELAXED);
     NamedPresenceSnapshot named{};
     DebugNamedPresenceSnapshot(now, named);
-    const bool busy = view.busy || named.busy;
+    const auto& observed = ShellServiceRobot();
+    const bool busy = view.busy || named.busy || observed.holders[0].agent[0] || observed.holders[1].agent[0];
     const bool busyChanged = __atomic_exchange_n(&g_agentIndicatorBusy, busy, __ATOMIC_ACQ_REL) != busy;
     const uint8_t previous = __atomic_exchange_n(&g_agentIndicatorState, state, __ATOMIC_ACQ_REL);
     if (previous == state) return busyChanged;
@@ -524,6 +525,7 @@ static void WmCaptureVolumePopup(uint32_t screenW, uint32_t screenH, int32_t mou
 
 using WmTrayFlyout = TaskbarPopup;
 static WmTrayFlyout g_trayFlyout;
+static RobotComposer g_robotChat;
 static uint32_t g_diskPopupFirst;
 static int32_t g_diskScrollRemainder;
 
@@ -583,6 +585,7 @@ bool WmTrayFlyoutVisible()
 static void WmBuildFeatureCancel();
 void WmTrayFlyoutClose()
 {
+    g_robotChat.focused = false;
     WmBuildFeatureCancel();
     if (!g_taskbarPopupPin.Is(g_trayFlyout)) g_trayFlyout = WmTrayFlyout::None;
 }
@@ -1274,6 +1277,56 @@ bool WmBuildFlyoutScroll(int32_t x, int32_t y, int delta120, uint32_t sw, uint32
 
 static DesktopRect WmTrayFlyoutLayout(uint32_t sw, uint32_t sh, TaskbarPopup popup);
 
+static void WmRobotSend()
+{
+    g_robotChat.Reconcile(ShellServiceRobot());
+    if (!g_robotChat.CanSend()) return;
+    RobotRequest request{};
+    memcpy(request.id, g_robotChat.id, sizeof(request.id));
+    memcpy(request.draft, g_robotChat.draft, g_robotChat.length + 1);
+    if (!ShellServiceSendRobot(request)) return;
+    g_robotChat.attempt = request.attempt;
+    g_robotChat.receipt = RobotReceipt::Pending;
+    memcpy(g_robotChat.id, request.id, sizeof(request.id));
+}
+
+bool WmRobotPointerPress(int32_t x, int32_t y, uint32_t sw, uint32_t sh, bool local)
+{
+    if (WmTaskbarHidden() || WmLauncherVisible() || WmTaskbarPopupAt(x, y, sw, sh) != TaskbarPopup::Robot) {
+        if (local) g_robotChat.focused = false;
+        return false;
+    }
+    const auto place = WmPlacedTaskbarPopup(TaskbarPopup::Robot, sw, sh);
+    const auto controls = ChromeRobotChat(WmChromeStyle(), {place.x, place.y, int(place.w), int(place.h)});
+    if (controls.edit.contains(x, y) || controls.send.contains(x, y)) {
+        if (local) {
+            if (controls.edit.contains(x, y)) g_robotChat.focused = true;
+            else WmRobotSend();
+        }
+        return true;
+    }
+    if (local) g_robotChat.focused = false;
+    return false;
+}
+
+bool WmRobotKey(const InputEvent& event, bool local)
+{
+    if (!g_robotChat.focused) return false;
+    if (WmTaskbarHidden() || WmLauncherVisible() ||
+        (g_trayFlyout != TaskbarPopup::Robot && !g_taskbarPopupPin.Is(TaskbarPopup::Robot))) {
+        g_robotChat.focused = false;
+        return false;
+    }
+    if (!local || event.type != InputEventType::KeyPress) return true;
+    g_robotChat.Reconcile(ShellServiceRobot());
+    if (event.scanCode == 0x01) g_robotChat.focused = false;
+    else if (!(event.modifiers & (INPUT_MOD_CTRL | INPUT_MOD_ALT | INPUT_MOD_SUPER))) {
+        if (event.scanCode == 0x1c) WmRobotSend();
+        else g_robotChat.Edit(event.ascii, event.scanCode == 0x0e);
+    }
+    return true;
+}
+
 bool WmTrayFlyoutPress(int32_t mx, int32_t my, uint32_t sw, uint32_t sh)
 {
     if (WmTaskbarHidden() || (WmLauncherVisible() && WmTaskbarPopupPinned())) return false;
@@ -1610,6 +1663,9 @@ static void WmCaptureTrayFlyout(const WmShellSurface& surface, uint32_t sw, uint
         snapshot.rect = {surface.x, surface.y, int(surface.w), int(surface.h)};
         snapshot.robotPopup = true;
         DebugNamedPresenceSnapshot(uptimeMs, snapshot.robot);
+        snapshot.robotWorker = ShellServiceRobot();
+        g_robotChat.Reconcile(snapshot.robotWorker);
+        snapshot.robotComposer = g_robotChat;
         WmCapturePopupPin(ChromeTrayFlyoutPinRect(WmChromeStyle(), snapshot.rect), mx, my,
                           g_taskbarPopupPin.Is(popup), snapshot);
         return;

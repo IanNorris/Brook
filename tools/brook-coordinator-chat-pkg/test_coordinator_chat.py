@@ -7,7 +7,8 @@ from unittest.mock import Mock, patch
 import urllib.error
 
 from coordinator_chat import (
-    ChatError, CoordinatorChat, NoRedirect, ROLE, endpoint, load_credentials, save_credentials,
+    ChatError, CoordinatorChat, DesktopSession, NoRedirect, Request, ROLE,
+    DELIVERED, ONLINE, READ, UNCERTAIN, endpoint, load_credentials, save_credentials,
 )
 
 
@@ -53,6 +54,9 @@ class CoordinatorChatTest(unittest.TestCase):
         client = self.client("scoped-token")
         feed = {"machine": "dell", "leases": {}, "commands": [], "recent": []}
         self.respond(client, feed)
+        self.assertEqual(client.robot(), feed)
+        self.assertEqual(client.opener.open.call_args.args[0].full_url,
+                         "https://mc.invalid:9150/api/relay/robot")
         self.assertEqual(client.robot("dell"), feed)
         request = client.opener.open.call_args.args[0]
         self.assertEqual(request.full_url, "https://mc.invalid:9150/api/relay/robot/dell")
@@ -62,6 +66,43 @@ class CoordinatorChatTest(unittest.TestCase):
             client.robot("../../dell")
         with self.assertRaises(ChatError):
             client.robot("rtx")
+
+    def test_session_joins_machine_activity_to_scoped_chat(self):
+        client = Mock()
+        client.robot.return_value = {
+            "machine": "qemu", "commands": [{"agent": "a", "session_name": "Check boot", "op": "vm_doctor"}],
+            "leases": {"rwx": {
+                "holder": {"agent": "a", "display_name": "Fake agent", "session": "Check boot"},
+                "queue": [{"agent": "b", "display_name": "Next", "session": "Game smoke"}],
+            }},
+            "recent": [{"display_name": "Fake agent", "op": "vm_info", "guest_outcome": "completed"}],
+        }
+        client.receipt.return_value = {"listener": LISTENER}
+        session = DesktopSession(lambda: client)
+        idle = session.update(Request())
+        self.assertEqual((idle.paired, idle.listener, idle.observed), (1, ONLINE, 1))
+        self.assertEqual((idle.holders[0].agent, idle.holders[0].step), (b"Fake agent", b"vm_doctor"))
+        self.assertEqual((idle.queue_count, idle.queue[0].agent, idle.recent[0].status),
+                         (1, b"Next", b"completed"))
+        client.send.assert_not_called()
+
+        draft = Request(1, REQUEST.encode(), b"Hello coordinator")
+        client.send.side_effect = ChatError("Lost acknowledgement")
+        self.assertEqual(session.update(draft).receipt, UNCERTAIN)
+        client.receipt.side_effect = ChatError("No receipt yet")
+        self.assertEqual(session.update(draft).receipt, UNCERTAIN)
+        client.send.assert_called_once_with(REQUEST, "Hello coordinator")
+        client.send.side_effect = None
+        client.send.return_value = RECEIPT
+        retry = Request(2, REQUEST.encode(), b"Hello coordinator")
+        self.assertEqual(session.update(retry).receipt, DELIVERED)
+        self.assertEqual(client.send.call_count, 2)
+        client.send.assert_called_with(REQUEST, "Hello coordinator")
+        client.receipt.side_effect = None
+        client.receipt.return_value = {**RECEIPT, "read_at": "2026-12-03T00:00:01Z"}
+        self.assertEqual(session.update(retry).receipt, READ)
+        client.robot.side_effect = ChatError("No broker feed")
+        self.assertEqual(session.update(retry).observed, 0)  # Restore the local presence view.
 
     def test_pairing_requires_narrow_role(self):
         client = self.client()

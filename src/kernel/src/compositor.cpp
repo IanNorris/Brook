@@ -3556,6 +3556,10 @@ static void CompositorInputWM()
                         ev.type==InputEventType::KeyPress?"down":"up",ev.scanCode,ev.modifiers,
                         ev.origin==InputOrigin::LocalDevice?"local":
                         ev.origin==InputOrigin::Synthetic?"synthetic":"unknown");
+            if (WmRobotKey(ev, localSeat)) {
+                if (localSeat) { CompositorMarkDirty(); CompositorWake(); }
+                continue;
+            }
             if (WmBuildFeatureKey(ev)) continue;
             GlobalShortcutContext context{};
             context.launcherVisible=WmLauncherVisible();
@@ -3624,6 +3628,18 @@ static void CompositorInputWM()
                         g_agentStatusButtonDown = true;
                         continue;
                     }
+                }
+            }
+            if (ev.scanCode == 0 && (kind == DesktopPointerEvent::Down || kind == DesktopPointerEvent::Up)) {
+                static bool robotButtonDown = false;
+                if (robotButtonDown) {
+                    if (kind == DesktopPointerEvent::Up) robotButtonDown = false;
+                    continue;
+                }
+                if (kind == DesktopPointerEvent::Down && WmRobotPointerPress(sx, sy, sv.w, sv.h, localSeat)) {
+                    robotButtonDown = true;
+                    if (localSeat) { CompositorMarkDirty(); CompositorWake(); }
+                    continue;
                 }
             }
             const bool launcher=WmLauncherVisible();

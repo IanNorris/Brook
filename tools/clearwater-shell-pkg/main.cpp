@@ -49,6 +49,18 @@ static pid_t StartSessionServices()
     _exit(RunSessionServices(publish, input, parent, players));
 }
 
+static pid_t StartRobotServices()
+{
+    constexpr char helper[] = "/nix/profile/bin/brook-coordinator-chat";
+    if (access(helper, X_OK)) return -1;
+    const auto parent = getpid();
+    const pid_t child = fork();
+    if (child != 0) return child;
+    if (getppid() != parent || setgid(100) || setuid(1000)) _exit(1);
+    execl(helper, "brook-coordinator-chat", "session", nullptr);
+    _exit(1);
+}
+
 // Interrupt a blocked Receive. The timer also covers exits between waitpid
 // and Receive, and lets a failed worker restart even on an idle desktop.
 static void WakeForSessionServices(int) {}
@@ -81,7 +93,7 @@ struct SessionServiceChild {
         if (delay < 8) delay *= 2;
     }
 
-    void Poll()
+    void Poll(pid_t (*start)())
     {
         const auto now = Clock::now();
         if (pid > 0) {
@@ -92,7 +104,7 @@ struct SessionServiceChild {
             BackOff(now);
         }
         if (now < retry) return;
-        pid = StartSessionServices();
+        pid = start();
         if (pid > 0) started = now;
         else BackOff(now);
     }
@@ -109,10 +121,11 @@ int main()
         usleep(100000);
     }
     InstallSessionServiceWakeups();
-    SessionServiceChild tray;
+    SessionServiceChild tray, robot;
     bool ready = false;
     for (;;) {
-        tray.Poll();
+        tray.Poll(StartSessionServices);
+        robot.Poll(StartRobotServices);
         ShellExchange offer{};
         if (Exchange(ShellServiceOp::Receive, &offer, &snapshot, sizeof(snapshot))) {
             if (errno == EINTR) continue;

@@ -1,6 +1,8 @@
 """Brook user-session client for the paired Mission Control desktop role."""
 
 import argparse
+import ctypes
+import errno
 import json
 import os
 from pathlib import Path
@@ -9,6 +11,7 @@ import ssl
 import stat
 import sys
 import tempfile
+import time
 import urllib.error
 import urllib.request
 from urllib.parse import urlsplit
@@ -130,11 +133,14 @@ class CoordinatorChat:
             raise ChatError("Use a coordinator-desktop pairing code.")
         return {"origin": self.url, "ca": self.ca, "token": reply["token"], "role": ROLE}
 
-    def robot(self, machine):
-        if not isinstance(machine, str) or not MACHINE_ID.fullmatch(machine):
+    def robot(self, machine=None):
+        if machine is not None and (not isinstance(machine, str) or not MACHINE_ID.fullmatch(machine)):
             raise ChatError("Use the machine ID paired with this desktop.")
-        result = self.request("/api/relay/robot/" + machine, max_reply=ROBOT_MAX_REPLY)
-        if (result.get("machine") != machine or not isinstance(result.get("leases"), dict)
+        route = "/api/relay/robot"
+        result = self.request(route + ("/" + machine if machine else ""), max_reply=ROBOT_MAX_REPLY)
+        resolved = result.get("machine")
+        if (not isinstance(resolved, str) or not MACHINE_ID.fullmatch(resolved)
+                or (machine is not None and resolved != machine) or not isinstance(result.get("leases"), dict)
                 or not isinstance(result.get("commands"), list) or not isinstance(result.get("recent"), list)
                 or len(result["recent"]) > 10):
             raise ChatError("Mission Control sent invalid machine activity.")
@@ -173,6 +179,181 @@ def require_id(request_id):
     if not isinstance(request_id, str) or not REQUEST_ID.fullmatch(request_id):
         raise ChatError("A 32-character hexadecimal message request ID is required.")
 
+# Matched Clearwater kernel wire layouts from chrome_robot.h. The session
+# receives only explicit Send/Retry requests. Neither pairing credentials nor
+# arbitrary Mission Control JSON cross into the kernel.
+class Activity(ctypes.Structure):
+    _fields_ = [("agent", ctypes.c_char * 49), ("session", ctypes.c_char * 49),
+                ("step", ctypes.c_char * 65), ("status", ctypes.c_char * 33)]
+
+
+class WorkerView(ctypes.Structure):
+    _fields_ = [("attempt", ctypes.c_uint64), ("holders", Activity * 2),
+                ("queue", Activity * 4), ("recent", Activity * 4),
+                ("machine", ctypes.c_char * 49), ("last_seen", ctypes.c_char * 33),
+                ("queue_count", ctypes.c_uint8), ("recent_count", ctypes.c_uint8),
+                ("paired", ctypes.c_uint8), ("observed", ctypes.c_uint8),
+                ("listener", ctypes.c_uint8), ("receipt", ctypes.c_uint8),
+                ("reserved", ctypes.c_uint8 * 4)]
+
+
+class Request(ctypes.Structure):
+    _fields_ = [("attempt", ctypes.c_uint64), ("id", ctypes.c_char * 33),
+                ("draft", ctypes.c_char * 257), ("reserved", ctypes.c_uint8 * 6)]
+
+
+assert ctypes.sizeof(WorkerView) == 2064 and ctypes.sizeof(Request) == 304
+SHELL_SYSCALL = 0xB24
+PUBLISH, GET_REQUEST = 19, 20
+UNCERTAIN, DELIVERED, READ = 1, 2, 3
+OFFLINE, ONLINE = 1, 2
+
+
+def bounded(value, limit):
+    if not isinstance(value, str):
+        return b""
+    clean = "".join(char if char.isprintable() else " " for char in value)
+    return clean.encode("utf-8", "replace")[:limit].decode("utf-8", "ignore").encode("utf-8")
+
+
+def activity(row, *, operation=None, status=""):
+    return Activity(bounded(row.get("display_name") or row.get("agent"), 48),
+                    bounded(row.get("session_name") or row.get("session"), 48),
+                    bounded(operation or row.get("op"), 64), bounded(status, 32))
+
+
+def observed(view, feed):
+    if feed is None:
+        return
+    view.observed = 1
+    view.machine = bounded(feed["machine"], 48)
+    commands = [row for row in feed["commands"] if isinstance(row, dict)]
+    for index, key in enumerate(("rwx", "ro")):
+        slot = feed["leases"].get(key)
+        if not isinstance(slot, dict):
+            continue
+        holder = slot.get("holder")
+        if isinstance(holder, dict):
+            command = next((row for row in commands if row.get("agent") == holder.get("agent")
+                            and row.get("session_name") == holder.get("session")), {})
+            state = "Releasing" if holder.get("retiring") else ("RW" if index == 0 else "RO")
+            view.holders[index] = activity(holder, operation=command.get("op"), status=state)
+        queue = slot.get("queue")
+        if not isinstance(queue, list):
+            continue
+        for row in queue:
+            if view.queue_count == len(view.queue):
+                break
+            if isinstance(row, dict):
+                view.queue[view.queue_count] = activity(row, status="RW" if index == 0 else "RO")
+                view.queue_count += 1
+    for row in reversed(feed["recent"]):
+        if view.recent_count == len(view.recent):
+            break
+        if not isinstance(row, dict):
+            continue
+        outcome = row.get("guest_outcome")
+        if outcome == "unknown":
+            outcome = row.get("transport")
+        view.recent[view.recent_count] = activity(row, status=outcome if isinstance(outcome, str) else "Recorded")
+        view.recent_count += 1
+
+
+class DesktopSession:
+    def __init__(self, client_for_update):
+        self.client_for_update = client_for_update
+        self.last_attempt = 0
+        self.receipt = 0
+
+    def update(self, request):
+        view = WorkerView()
+        attempt = int(request.attempt)
+        client = self.client_for_update()
+        view.paired = int(client is not None)
+        if attempt and attempt != self.last_attempt:
+            self.receipt = UNCERTAIN
+        view.attempt = attempt
+        receipt = None
+        if client is not None:
+            try:
+                if not attempt:
+                    receipt = client.receipt()
+                elif attempt != self.last_attempt:
+                    receipt = client.send(request.id.decode("ascii"), request.draft.decode("ascii"))
+                else:
+                    receipt = client.receipt(request.id.decode("ascii"))
+            except (ChatError, OSError, ValueError):
+                pass
+            if receipt is not None:
+                listener = receipt["listener"]
+                view.listener = ONLINE if listener["online"] else OFFLINE
+                view.last_seen = bounded(listener["last_seen_at"], 32)
+                if attempt:
+                    self.receipt = READ if receipt["read_at"] else max(self.receipt, DELIVERED)
+            try:
+                observed(view, client.robot())
+            except (ChatError, OSError, ValueError):
+                pass
+            self.last_attempt = attempt
+        view.receipt = self.receipt if attempt else 0
+        return view
+
+
+def session_client(path):
+    cached = None
+    client = None
+
+    def load():
+        nonlocal cached, client
+        try:
+            paired = load_credentials(path)
+            if paired != cached:
+                client = CoordinatorChat(paired["origin"], paired["ca"], paired["token"])
+                cached = paired
+            return client
+        except (ChatError, OSError, ValueError, KeyError):
+            cached = None
+            client = None
+            return None
+
+    return load
+
+
+def run_session(path):
+    parent = os.getppid()
+    if parent <= 1:
+        return 1
+    system_call = ctypes.CDLL(None, use_errno=True).syscall
+    system_call.restype = ctypes.c_long
+
+    def exchange(op, value):
+        result = system_call(SHELL_SYSCALL, op, 0, ctypes.byref(value), ctypes.sizeof(value), 0, 0)
+        if result < 0:
+            raise OSError(ctypes.get_errno(), "Clearwater robot exchange failed")
+
+    session = DesktopSession(session_client(path))
+    previous = 0
+    next_refresh = 0
+    while os.getppid() == parent:
+        request = Request()
+        try:
+            exchange(GET_REQUEST, request)
+            now = time.monotonic()
+            if now >= next_refresh or request.attempt != previous:
+                exchange(PUBLISH, session.update(request))
+                previous = request.attempt
+                next_refresh = time.monotonic() + 4
+        except OSError as error:
+            if error.errno == errno.EINTR:
+                continue
+            if error.errno == errno.EPERM:
+                # The compositor may still be retiring a stale owner.
+                time.sleep(0.25)
+                continue
+            return 1
+        time.sleep(0.25)
+    return 0
+
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
@@ -187,8 +368,11 @@ def main(argv=None):
     status.add_argument("request_id", nargs="?")
     robot = sub.add_parser("robot", help="read paired machine activity")
     robot.add_argument("machine")
+    sub.add_parser("session", help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
     path = config_path()
+    if args.op == "session":
+        return run_session(path)
     try:
         if args.op == "pair":
             client = CoordinatorChat(args.origin, args.ca.resolve(strict=True))

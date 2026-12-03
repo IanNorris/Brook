@@ -15,6 +15,7 @@
 #include "sync/kmutex.h"
 #include "syscall_internal.h"
 #include "user_copy.h"
+#include "strong_random.h"
 
 inline void* operator new(size_t, void* storage) noexcept { return storage; }
 
@@ -76,6 +77,12 @@ bool g_trayPending = false;
 uint16_t g_trayPid = 0;
 uint32_t g_trayMediaPlayers = 0;  // under g_lock; MPRIS players the tray child reported
 uint64_t g_trayIncarnation = 0;
+RobotWorkerView g_robot{}, g_robotStaged{};
+RobotRequest g_robotRequest{};
+uint16_t g_robotPid = 0;
+uint64_t g_robotIncarnation = 0, g_robotAttempt = 0;
+bool g_robotPending = false;
+
 
 
 struct Lock {
@@ -341,7 +348,88 @@ int64_t TrayNextInput(const Process& proc, uint64_t address)
     return CopyToUser(address, &input, sizeof(input)) ? 0 : -14;
 }
 
+bool RobotChild(const Process& proc)
+{
+    return !proc.userNamespace && proc.euid == DesktopUid && g_pid &&
+           proc.parentPid == g_pid && proc.pid != g_trayPid &&
+           (!g_robotPid || (proc.pid == g_robotPid && proc.incarnation == g_robotIncarnation));
+}
+
+bool ValidRobotActivity(const RobotActivity& row)
+{
+    return TrayString(row.agent) && TrayString(row.session) && TrayString(row.step) && TrayString(row.status);
+}
+
+bool ValidRobot(const RobotWorkerView& view)
+{
+    if (view.paired > 1 || view.observed > 1 || view.listener > RobotListener::Online ||
+        view.receipt > RobotReceipt::Read || view.queueCount > RobotActivityRows ||
+        view.recentCount > RobotActivityRows || !TrayString(view.machine) || !TrayString(view.lastSeen))
+        return false;
+    for (const auto reserved : view.reserved) if (reserved) return false;
+    for (const auto& row : view.holders) if (!ValidRobotActivity(row)) return false;
+    for (const auto& row : view.queue) if (!ValidRobotActivity(row)) return false;
+    for (const auto& row : view.recent) if (!ValidRobotActivity(row)) return false;
+    return true;
+}
+
+int64_t RobotExchange(const Process& proc, ShellServiceOp op, uint64_t payload, uint64_t bytes)
+{
+    {
+        Lock lock;
+        if (!RobotChild(proc)) return -1;
+    }
+    if (op == ShellServiceOp::RobotPublish) {
+        if (bytes != sizeof(RobotWorkerView)) return -22;
+        RobotWorkerView view{};
+        if (!CopyFromUser(&view, payload, sizeof(view))) return -14;
+        if (!ValidRobot(view)) return -22;
+        {
+            Lock lock;
+            if (!RobotChild(proc)) return -1;
+            g_robotPid = proc.pid;
+            g_robotIncarnation = proc.incarnation;
+            if (!memcmp(&g_robotStaged, &view, sizeof(view))) return 0;
+            g_robotStaged = view;
+            g_robotPending = true;
+            __atomic_store_n(&g_adoptionPending, true, __ATOMIC_RELEASE);
+        }
+        CompositorWake();
+        return 0;
+    }
+    if (bytes != sizeof(RobotRequest)) return -22;
+    RobotRequest request{};
+    {
+        Lock lock;
+        if (!RobotChild(proc)) return -1;
+        g_robotPid = proc.pid;
+        g_robotIncarnation = proc.incarnation;
+        request = g_robotRequest;
+    }
+    return CopyToUser(payload, &request, sizeof(request)) ? 0 : -14;
+}
+
 } // namespace
+
+const RobotWorkerView& ShellServiceRobot() { return g_robot; }
+
+bool ShellServiceSendRobot(RobotRequest& request)
+{
+    if (!request.id[0]) {
+        uint8_t random[16];
+        if (!StrongRandomBytes(random, sizeof(random))) return false;
+        constexpr char hex[] = "0123456789abcdef";
+        for (unsigned i = 0; i < sizeof(random); ++i) {
+            request.id[2*i] = hex[random[i] >> 4];
+            request.id[2*i+1] = hex[random[i] & 15];
+        }
+    }
+    Lock lock;
+    if (!g_robotPid || !g_robot.paired) return false;
+    request.attempt = ++g_robotAttempt;
+    g_robotRequest = request;
+    return true;
+}
 
 bool ShellServiceHasSession()
 {
@@ -409,8 +497,18 @@ void ShellServiceBeginFrame(uint64_t now)
             } else if (g_trayPid && !OwnerAlive(g_trayPid, g_trayIncarnation)) {
                 ClearTray();
             }
+            if (!g_pid || (g_robotPid && !OwnerAlive(g_robotPid, g_robotIncarnation))) {
+                g_robot = g_robotStaged = {};
+                g_robotPending = false;
+                g_robotPid = 0;
+                g_robotIncarnation = 0;
+            }
         }
         if (__atomic_exchange_n(&g_adoptionPending, false, __ATOMIC_ACQ_REL)) {
+            if (g_robotPending) {
+                g_robot = g_robotStaged;
+                g_robotPending = false;
+            }
             if (g_trayPending) {
                 g_tray = g_trayStaged;
                 g_trayPending = false;
@@ -675,6 +773,11 @@ int64_t ShellServiceSyscallInvoke(uint64_t op, uint64_t exchange, uint64_t paylo
                                              SystemNoticeSeverity(request.severity), view, nullptr});
         return id ? int64_t(id) : -28;
     }
+    if (op == uint64_t(ShellServiceOp::RobotPublish) || op == uint64_t(ShellServiceOp::RobotRequest)) {
+        if (exchange || !payload || reserved1 || reserved2) return -22;
+        KernelOperationGuard guard(proc);
+        return RobotExchange(*proc, ShellServiceOp(op), payload, bytes);
+    }
     const bool tray = op == uint64_t(ShellServiceOp::TrayPublish) ||
                       op == uint64_t(ShellServiceOp::TrayNextInput) ||
                       op == uint64_t(ShellServiceOp::TrayMediaPlayers);
@@ -720,6 +823,8 @@ int64_t ShellServiceSyscallInvoke(uint64_t op, uint64_t exchange, uint64_t paylo
     case ShellServiceOp::TrayPublish:
     case ShellServiceOp::TrayNextInput:
     case ShellServiceOp::TrayMediaPlayers:
+    case ShellServiceOp::RobotPublish:
+    case ShellServiceOp::RobotRequest:
     case ShellServiceOp::SystemNoticePost:
     case ShellServiceOp::NoticeEvent:
     case ShellServiceOp::SystemNoticeQuery:

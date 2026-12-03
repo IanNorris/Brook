@@ -1162,67 +1162,145 @@ DesktopRect ChromeRobotPopupRect(const ChromeStyle& s, DesktopRect anchor, int s
     const int margin = Px(s, SM::PanelMargin);
     const int availableW = screenW - 2 * margin, availableH = taskbarY - 2 * margin;
     if (anchor.w <= 0 || availableW < Px(s, 180) || availableH < Px(s, 100)) return {};
-    const int width = Px(s, 400), height = Px(s, 338);
+    const int width = Px(s, 400), height = Px(s, 384);
     return TaskbarTooltipBox(anchor, width < availableW ? width : availableW,
                              height < availableH ? height : availableH,
                              taskbarY, margin, screenW, margin);
 }
 
-void ChromeBuildRobotPopup(DesktopRect p, const NamedPresenceSnapshot& data, bool pinned,
+ChromeRobotChatLayout ChromeRobotChat(const ChromeStyle& s, DesktopRect p)
+{
+    const int pad = Px(s, FlyoutPad);
+    const int x = p.x + pad, width = p.w - 2 * pad;
+    const int line = s.Line(CF::Small) + Px(s, 3);
+    const int statusY = p.y + p.h - pad - line;
+    const int buttonW = Px(s, 64), gap = Px(s, 6), height = Px(s, 30);
+    const int y = statusY - gap - height;
+    if (width < buttonW + 2 * gap || y < p.y + pad + PanelHeaderHeight(s)) return {};
+    return {{x, y, width - buttonW - gap, height},
+            {x + width - buttonW, y, buttonW, height},
+            {x, statusY, width, line}};
+}
+
+void ChromeBuildRobotPopup(DesktopRect p, const NamedPresenceSnapshot& data,
+                           const RobotWorkerView& worker, const RobotComposer& chat, bool pinned,
                            int mx, int my, const ChromeStyle& s, ChromeDisplayList& dl)
 {
     if (p.w <= 0 || p.h <= 0) return;
     const auto& pal = s.P();
     PanelFrame(dl, s, p);
     const int pad = Px(s, FlyoutPad), x = p.x + pad, width = p.w - 2 * pad;
-    const int bottom = p.y + p.h - pad, line = s.Line(CF::Label) + Px(s, 3);
+    const auto layout = ChromeRobotChat(s, p);
+    const int bottom = layout.edit.w > 0 ? layout.edit.y - Px(s, FlyoutGap) : p.y + p.h - pad;
+    const int line = s.Line(CF::Label) + Px(s, 3);
     int y = p.y + pad;
     const auto pin = ChromeTrayFlyoutPinRect(s, p);
     PopupPin(dl, s, pin, pinned, mx, my);
     const int headerWidth = pin.w > 0 ? pin.x - x - Px(s, 8) : width;
-    PanelHeader(dl, s, x, y, headerWidth, ChromeGlyph::Inbox, "Agents",
-                data.busy ? "Active" : "Idle", data.busy ? pal.ok : pal.mutedText);
+    const bool busy = worker.observed ? (worker.holders[0].agent[0] || worker.holders[1].agent[0]) : data.busy;
+    PanelHeader(dl, s, x, y, headerWidth, ChromeGlyph::Inbox, worker.machine[0] ? worker.machine : "Agents",
+                busy ? "Active" : "Idle", busy ? pal.ok : pal.mutedText);
     y += PanelHeaderHeight(s) + Px(s, FlyoutGap);
     auto text = [&](const char* value, uint32_t ink) {
         if (y + line > bottom) return;
         ChromeElidedText(dl, s, CF::Label, x, y, value, ink, width);
         y += line;
     };
-    bool attached = false;
-    for (const auto& row : data.sessions) {
-        if (!row.occupied) continue;
-        attached = true;
-        if (y + 2 * line > bottom) break;
-        const int nameWidth = width / 2;
-        ChromeElidedText(dl, s, CF::Label, x, y, row.data.display, pal.text, nameWidth);
-        ChromeElidedText(dl, s, CF::Small, x + nameWidth + Px(s, 4), y,
-                         row.data.machine, pal.secondaryText, width - nameWidth - Px(s, 4));
-        y += line;
-        if (row.active && row.data.step[0] && row.data.name[0]) {
-            ChromeElidedText(dl, s, CF::Small, x, y, row.data.name, pal.mutedText, nameWidth);
-            ChromeElidedText(dl, s, CF::Label, x + nameWidth + Px(s, 4), y,
-                             row.data.step, pal.secondaryText, width - nameWidth - Px(s, 4));
+    if (worker.observed) {
+        if (!busy) text("No agent attached", pal.secondaryText);
+        auto row = [&](const RobotActivity& entry) {
+            if (y + line > bottom) return;
+            const int statusText = s.TextWidth(entry.status, CF::Small);
+            const int statusWidth = statusText > width / 3 ? width / 3 : statusText;
+            ChromeElidedText(dl, s, CF::Label, x, y, entry.agent, pal.text, width / 3);
+            ChromeElidedText(dl, s, CF::Small, x + width / 3 + Px(s, 3), y,
+                             entry.step[0] ? entry.step : entry.session, pal.secondaryText,
+                             width - width / 3 - statusWidth - Px(s, 9));
+            ChromeElidedText(dl, s, CF::Small, x + width - statusWidth, y, entry.status, pal.mutedText, statusWidth);
             y += line;
-        } else {
-            text(row.active && row.data.step[0] ? row.data.step :
-                 row.data.name[0] ? row.data.name : "Attached", pal.secondaryText);
+        };
+        for (const auto& holder : worker.holders) {
+            if (!holder.agent[0]) continue;
+            row(holder);
+            if (holder.step[0] && holder.session[0]) text(holder.session, pal.secondaryText);
+        }
+        if (worker.queueCount && y + 3 * line <= bottom) {
+            text("Queue", pal.text);
+            for (unsigned i = 0; i < worker.queueCount && i < RobotActivityRows && y + 3 * line <= bottom; ++i)
+                row(worker.queue[i]);
+        }
+        text("Recent activity", pal.text);
+        if (!worker.recentCount) text("No recent commands", pal.secondaryText);
+        for (unsigned i = 0; i < worker.recentCount && i < RobotActivityRows; ++i) row(worker.recent[i]);
+    } else {
+        bool attached = false;
+        for (const auto& row : data.sessions) {
+            if (!row.occupied) continue;
+            attached = true;
+            if (y + 2 * line > bottom) break;
+            const int nameWidth = width / 2;
+            ChromeElidedText(dl, s, CF::Label, x, y, row.data.display, pal.text, nameWidth);
+            ChromeElidedText(dl, s, CF::Small, x + nameWidth + Px(s, 4), y,
+                             row.data.machine, pal.secondaryText, width - nameWidth - Px(s, 4));
+            y += line;
+            if (row.active && row.data.step[0] && row.data.name[0]) {
+                ChromeElidedText(dl, s, CF::Small, x, y, row.data.name, pal.mutedText, nameWidth);
+                ChromeElidedText(dl, s, CF::Label, x + nameWidth + Px(s, 4), y,
+                                 row.data.step, pal.secondaryText, width - nameWidth - Px(s, 4));
+                y += line;
+            } else {
+                text(row.active && row.data.step[0] ? row.data.step :
+                     row.data.name[0] ? row.data.name : "Attached", pal.secondaryText);
+            }
+        }
+        if (!attached) text("No agent attached", pal.secondaryText);
+        y += Px(s, FlyoutGap);
+        text("Recent activity", pal.text);
+        if (!data.recentCount) text("No recent commands", pal.secondaryText);
+        for (uint32_t i = 0; i < data.recentCount && i < NamedPresenceRecentLimit; ++i) {
+            if (y + line > bottom) break;
+            const auto& row = data.recent[i];
+            const char* result = row.outcome == NamedPresenceOutcome::Succeeded ? "Completed" :
+                                 row.outcome == NamedPresenceOutcome::Failed ? "Failed" : "Expired";
+            const int statusWidth = s.TextWidth(result, CF::Small);
+            ChromeElidedText(dl, s, CF::Label, x, y, row.data.step[0] ? row.data.step : row.data.name[0] ? row.data.name : row.data.display,
+                             pal.secondaryText, width - statusWidth - Px(s, 8));
+            dl.Text(CF::Small, x + width - statusWidth, y, result, pal.mutedText);
+            y += line;
         }
     }
-    if (!attached) text("No agent attached", pal.secondaryText);
-    y += Px(s, FlyoutGap);
-    text("Recent activity", pal.text);
-    if (!data.recentCount) text("No recent commands", pal.secondaryText);
-    for (uint32_t i = 0; i < data.recentCount && i < NamedPresenceRecentLimit; ++i) {
-        if (y + line > bottom) break;
-        const auto& row = data.recent[i];
-        const char* result = row.outcome == NamedPresenceOutcome::Succeeded ? "Completed" :
-                             row.outcome == NamedPresenceOutcome::Failed ? "Failed" : "Expired";
-        const int statusWidth = s.TextWidth(result, CF::Small);
-        ChromeElidedText(dl, s, CF::Label, x, y, row.data.step[0] ? row.data.step : row.data.name[0] ? row.data.name : row.data.display,
-                         pal.secondaryText, width - statusWidth - Px(s, 8));
-        dl.Text(CF::Small, x + width - statusWidth, y, result, pal.mutedText);
-        y += line;
-    }
+    if (layout.edit.w <= 0) return;
+    const bool canSend = worker.paired && chat.CanSend();
+    const auto edit = layout.edit, send = layout.send;
+    dl.MaterialRect(edit, WellColor(s, pal.launcher), Px(s, 5));
+    if (chat.focused) dl.MaterialOutline(edit, s.MaterialColor(pal.text), Px(s, 5));
+    dl.MaterialRect(send, canSend ? s.MaterialColor(pal.taskHover) : WellColor(s, pal.launcher), Px(s, 5));
+    const int editLeft = edit.x + Px(s, 7), editWidth = edit.w - Px(s, 14);
+    const int editY = edit.y + (edit.h - s.Line(CF::Label)) / 2;
+    const char* tail = chat.draft;
+    while (*tail && s.TextWidth(tail, CF::Label) > editWidth - Px(s, 2)) ++tail;
+    ChromeElidedText(dl, s, CF::Label, editLeft, editY, chat.length ? tail : "Message Coordinator",
+                     chat.length ? pal.text : pal.mutedText, editWidth);
+    if (chat.focused && chat.length)
+        dl.Fill(editLeft + s.TextWidth(tail, CF::Label), editY, Px(s, 1), s.Line(CF::Label), pal.text);
+    const char* label = chat.attempt && chat.receipt == RobotReceipt::Uncertain ? "Retry" : "Send";
+    dl.Text(CF::Label, send.x + (send.w - s.TextWidth(label, CF::Label)) / 2, editY,
+            label, canSend ? pal.text : pal.mutedText);
+    const char* status = !worker.paired ? "Desktop chat is not paired" :
+        chat.attempt && chat.receipt == RobotReceipt::Pending ? "Sending" :
+        chat.attempt && chat.receipt == RobotReceipt::Uncertain ? "Delivery unconfirmed" :
+        chat.attempt && chat.receipt == RobotReceipt::Read ? "Read by coordinator" :
+        chat.attempt && chat.receipt == RobotReceipt::Delivered ? "Delivered to Mission Control" : "";
+    const char* listener = worker.listener == RobotListener::Online ? "Listening" :
+                           worker.listener == RobotListener::Offline ? "Offline" :
+                           worker.paired ? "Unavailable" : "";
+    const int listenerWidth = s.TextWidth(listener, CF::Small);
+    ChromeElidedText(dl, s, CF::Small, layout.status.x, layout.status.y,
+                     *status ? status : worker.lastSeen, pal.secondaryText,
+                     layout.status.w - listenerWidth - Px(s, 6));
+    dl.Text(CF::Small, layout.status.x + layout.status.w - listenerWidth, layout.status.y,
+            listener, worker.listener == RobotListener::Online ? pal.ok : pal.mutedText);
+
 }
 
 int ChromeTrayFlyoutHeight(const ChromeStyle& s, bool network, bool live, unsigned powerRows, bool gpu)

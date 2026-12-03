@@ -58,26 +58,31 @@ ID returns a receipt for that device's message. Listener activity expires
 60 seconds after the last accepted heartbeat and goes offline on a clean
 disconnect. A receipt remains independent of listener activity.
 
-## Clearwater popup checkpoint
+## Clearwater implementation
 
-The robot is always reachable from the taskbar. Gray eyes indicate idle,
-green eyes indicate activity, and the existing stale indicator remains
-distinct. The popup uses the same anchored surface, material, pin and
-dismissal behavior as the other tray flyouts. It displays bounded named
-bridge sessions and their recent results, using the guest's authenticated
-presence snapshot. Clearwater shell wire version 23 carries this model.
-Pair the kernel with the matching CWSHELL when testing it.
+The robot is always reachable from the taskbar. The popup uses the same
+anchored surface, material, pin and dismissal behavior as other flyouts.
+It shows the broker's two lease holders, current operation, next waiters
+and recent commands on the paired machine. Guest bridge presence supplies
+the same panel when Mission Control activity is unavailable.
 
-The scoped helper now accepts `robot <machine>` for the broker's activity
-feed. It uses the paired device credential and checks the returned
-machine ID. The server binds each credential to a machine. The helper
-can read observed progress and queue state without placing either a relay
-agent credential or a guest operator key on the desktop.
+Clearwater launches `/nix/profile/bin/brook-coordinator-chat session` as a
+desktop-user child. It exchanges bounded activity, listener and receipt
+data with its parent shell through two Clearwater calls. Only that
+registered shell's desktop-user child can use the exchange. The helper
+keeps the scoped device credential in the existing private user config.
+It reads the machine via `GET /api/relay/robot`; Mission Control resolves
+the paired device name to a single configured machine. The helper can
+send only a locally submitted draft. Synthetic bridge input cannot submit
+messages. The Clearwater text editor supports 256 printable ASCII
+characters. An unconfirmed retry keeps its request ID if the text is
+unchanged.
 
-The shell service still needs to connect the helper to the native popup.
-Send should require a local pointer or keyboard action. Keep drafts in
-the desktop session, retain their request IDs across uncertain sends,
-and show delivered or read only from the server receipt. When the broker
-feed is unavailable, the named bridge snapshot still supplies local
-presence. This checkpoint does not change the current coordinator
-mailbox, device pairing, or live Mission Control service.
+The kernel and CWSHELL must both use wire version 24. Include the updated
+`brook-coordinator-chat` package in the software profile and use the relay
+review branch with the scoped chat and paired-machine route on the host.
+Provision the desktop with `mc pair --coordinator-desktop`, then add the
+exact paired device name and intended machine to `robot_devices` in the
+broker config. Use `mc wait-msg coordinator --from ian --forever` from
+the coordinator console. A finite timeout exits 124 without printing a
+message. A missing device binding affects the activity feed only.

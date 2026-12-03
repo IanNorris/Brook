@@ -16,6 +16,7 @@
 #include "launcher_model.h"
 #include "chrome_tray.h"
 #include "named_bridge_presence_view.h"
+#include "chrome_robot.h"
 
 namespace brook {
 
@@ -145,7 +146,10 @@ struct ChromeTaskbarModel {
 };
 
 DesktopRect ChromeRobotPopupRect(const ChromeStyle&, DesktopRect anchor, int screenW, int taskbarY);
-void ChromeBuildRobotPopup(DesktopRect, const NamedPresenceSnapshot&, bool pinned, int mouseX, int mouseY,
+struct ChromeRobotChatLayout { DesktopRect edit, send, status; };
+ChromeRobotChatLayout ChromeRobotChat(const ChromeStyle&, DesktopRect);
+void ChromeBuildRobotPopup(DesktopRect, const NamedPresenceSnapshot&, const RobotWorkerView&,
+                           const RobotComposer&, bool pinned, int mouseX, int mouseY,
                            const ChromeStyle&, ChromeDisplayList&);
 void ChromeBuildTaskbar(const ChromeTaskbarModel& model, const ChromeStyle& style, ChromeDisplayList& out);
 

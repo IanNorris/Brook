@@ -169,6 +169,17 @@ static TrayInput fixtureLastTrayInput{};
 static unsigned fixtureTrayEvents{};
 static bool fixtureNotificationsEnabled;
 const ChromeTrayState& ShellServiceTrayState() { return fixtureTray; }
+static RobotWorkerView fixtureRobotWorker{};
+static RobotRequest fixtureRobotRequest{};
+const RobotWorkerView& ShellServiceRobot() { return fixtureRobotWorker; }
+bool ShellServiceSendRobot(RobotRequest& request)
+{
+    if (!fixtureRobotWorker.paired) return false;
+    request.attempt = fixtureRobotRequest.attempt + 1;
+    if (!request.id[0]) memcpy(request.id, "00000000000000000000000000000001", 33);
+    fixtureRobotRequest = request;
+    return true;
+}
 bool SystemNoticeHasHistory() { return false; }
 bool SystemNotificationsEnabled() { return fixtureNotificationsEnabled; }
 void ShellServiceQueueTrayInput(const TrayInput& event) {
@@ -936,6 +947,36 @@ int main() {
         CHECK(!robotList.Overflowed() && hasText("Claude") && hasText("Troubleshooting") &&
               hasText("Reading logs") && hasText("Completed"));
 
+        const auto controls = ChromeRobotChat(WmChromeStyle(), robotModel.rect);
+        CHECK(controls.edit.w > 0 && controls.send.w > 0);
+        fixtureRobotWorker.paired = fixtureRobotWorker.observed = 1;
+        fixtureRobotWorker.listener = RobotListener::Online;
+        memcpy(fixtureRobotWorker.machine, "qemu", 5);
+        memcpy(fixtureRobotWorker.holders[0].agent, "Fake agent", 11);
+        memcpy(fixtureRobotWorker.holders[0].session, "Queue smoke", 12);
+        CHECK(WmRobotPointerPress(controls.edit.x + 1, controls.edit.y + 1, sw, sh, true));
+        InputEvent entry{};
+        entry.type = InputEventType::KeyPress;
+        entry.scanCode = 0x1e;
+        entry.ascii = 'a';
+        CHECK(WmRobotKey(entry, false)); // Bridge-injected input is consumed, not used.
+        CHECK(WmRobotKey(entry, true));
+        CHECK(WmRobotPointerPress(controls.send.x + 1, controls.send.y + 1, sw, sh, false));
+        CHECK(fixtureRobotRequest.attempt == 0);
+        CHECK(WmRobotPointerPress(controls.send.x + 1, controls.send.y + 1, sw, sh, true));
+        CHECK(fixtureRobotRequest.attempt == 1 && !strcmp(fixtureRobotRequest.draft, "a"));
+        fixtureRobotWorker.attempt = 1;
+        fixtureRobotWorker.receipt = RobotReceipt::Uncertain;
+        CHECK(WmRobotPointerPress(controls.send.x + 1, controls.send.y + 1, sw, sh, true));
+        CHECK(fixtureRobotRequest.attempt == 2 && !strcmp(fixtureRobotRequest.id, "00000000000000000000000000000001"));
+        fixtureRobotWorker.attempt = 2;
+        fixtureRobotWorker.receipt = RobotReceipt::Read;
+        CHECK(WmCaptureShellModel(s[1], sw, sh, testTick, -1, -1, robotModel));
+        CHECK(!robotModel.robotComposer.draft[0] && robotModel.robotComposer.receipt == RobotReceipt::Read);
+        robotList.Clear();
+        BuildShellModel(robotModel, WmChromeStyle(), robotList);
+        CHECK(hasText("Read by coordinator") && hasText("Fake agent"));
+        fixtureRobotWorker = {};
         CHECK(WmTrayFlyoutPress(robot.x, robot.y, sw, sh) && !WmTrayFlyoutVisible());
         fixtureRobot = {};
         WmCyclePerformanceHud();

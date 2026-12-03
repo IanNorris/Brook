@@ -105,6 +105,8 @@ struct ChromeShellModel {
     bool buildPopup;
     bool robotPopup, agentBusy;
     NamedPresenceSnapshot robot;
+    RobotWorkerView robotWorker;
+    RobotComposer robotComposer;
     ChromeShellKind kind;
     SystemNoticeSeverity noticeSeverity;
     DesktopRect noticeRects[NoticeStackLimit];
@@ -171,7 +173,8 @@ inline void BuildShellModel(const ChromeShellModel& model, const ChromeStyle& st
         break;
     case ChromeShellKind::TrayFlyout:
         if (model.robotPopup) {
-            ChromeBuildRobotPopup(model.rect, model.robot, model.popupPinned, model.mouseX, model.mouseY, style, list);
+            ChromeBuildRobotPopup(model.rect, model.robot, model.robotWorker, model.robotComposer,
+                                  model.popupPinned, model.mouseX, model.mouseY, style, list);
         } else if (model.buildPopup) {
             ChromeBuildBuildPopup(model.buildLayout, model.buildInfo, model.buildFirstRow, model.popupPinned,
                                   model.mouseX, model.mouseY, style, list, model.buildNotes.text);

@@ -595,6 +595,8 @@ bool WmDiskFlyoutScroll(int32_t mx, int32_t my, int delta120, uint32_t width, ui
 bool WmBuildFlyoutScroll(int32_t mx, int32_t my, int delta120, uint32_t width, uint32_t height);
 bool WmTrayFlyoutVisible();
 bool WmBuildFeatureKey(const InputEvent& event);
+bool WmRobotPointerPress(int32_t x, int32_t y, uint32_t sw, uint32_t sh, bool local);
+bool WmRobotKey(const InputEvent&, bool local);
 bool WmTrayFlyoutPress(int32_t mx, int32_t my, uint32_t width, uint32_t height);
 void WmTrayFlyoutClose();
 bool WmTrayFlyoutRect(uint32_t width, uint32_t height, int32_t*, int32_t*, uint32_t*, uint32_t*);
