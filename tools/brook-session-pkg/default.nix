@@ -3,7 +3,7 @@
 let testPython = pkgs.python3.withPackages (ps: [ ps.pygobject3 ]);
 in pkgs.runCommandCC "brook-session-dbus-1" {
   nativeBuildInputs = [ pkgs.pkg-config ];
-  buildInputs = [ pkgs.glib ];
+  buildInputs = [ pkgs.glib pkgs.libice pkgs.libsm pkgs.xorgproto ];
   meta = {
     description = "Brook desktop session D-Bus and shutdown inhibitor service";
     inherit (pkgs.dbus.meta) license;
@@ -34,5 +34,14 @@ in pkgs.runCommandCC "brook-session-dbus-1" {
   GI_TYPELIB_PATH=${pkgs.glib.bin}/lib/girepository-1.0 \
     ${testPython}/bin/python3 ${./test_login1.py} ${pkgs.dbus}/bin/dbus-daemon \
     "$fixture/login1" ${./login1-bus.conf}
+  cp ${./xsmp-shutdown.h} xsmp-shutdown.h
+  $CC -std=c11 -O2 -Wall -Wextra -Werror -I. \
+    ${./xsmp-shutdown.c} ${./test_xsmp_shutdown.c} -o test-xsmp-shutdown
+  ./test-xsmp-shutdown
+  cp ${./xsmp-session.h} xsmp-session.h
+  $CC -std=c11 -O2 -Wall -Wextra -Werror -I. \
+    ${./xsmp-shutdown.c} ${./xsmp-session.c} ${./test_xsmp_transport.c} \
+    $(pkg-config --cflags --libs ice sm) -o test-xsmp-transport
+  ./test-xsmp-transport
   $out/bin/brook-dbus --version
 ''
