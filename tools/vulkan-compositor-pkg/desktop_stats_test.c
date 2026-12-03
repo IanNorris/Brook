@@ -1,3 +1,5 @@
+#define _POSIX_C_SOURCE 200809L
+#include "frame_cpu_clock.h"
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>
@@ -42,6 +44,25 @@ int main(void){
     assert(stats.cls[DESKTOP_STATS_DIRECT].prepare.sumNs==5*2000000ull);
     assert(stats.cls[DESKTOP_STATS_DIRECT].submitToFence.maxNs==500000);
 
+    assert(stats.gpuWork.count==5 && stats.gpuWork.sumNs==1000000);
+    desktop_stats_cpu_frame(&stats,frame_thread_cpu_add(0,100,200));
+    desktop_stats_cpu_frame(&stats,frame_thread_cpu_add(100,200,250));
+    desktop_stats_cpu_frame(&stats,frame_thread_cpu_add(0,0,0));
+    desktop_stats_cpu_frame(&stats,frame_thread_cpu_add(0,UINT64_MAX,0));
+    desktop_stats_cpu_frame(&stats,frame_thread_cpu_add(0,100,99));
+    desktop_stats_cpu_frame(&stats,frame_thread_cpu_add(UINT64_MAX-1,100,200));
+    assert(stats.cpuBusy.count==3 && stats.cpuBusy.sumNs==250 && stats.cpuBusy.minNs==0);
+    assert(desktop_stats_cpu_without_wait(100,30)==70);
+    assert(desktop_stats_cpu_without_wait(100,100)==0);
+    assert(desktop_stats_cpu_without_wait(100,101)==UINT64_MAX);
+    assert(desktop_stats_cpu_without_wait(100,UINT64_MAX)==UINT64_MAX);
+    desktop_stats_span(&stats.waits[DESKTOP_WAIT_PACING],base,base+16666667);
+    desktop_stats_span(&stats.waits[DESKTOP_WAIT_FENCE],base,base+1000000);
+    desktop_stats_span(&stats.waits[DESKTOP_WAIT_CLIENT],0,base);
+    assert(stats.waits[DESKTOP_WAIT_PACING].sumNs==16666667);
+    assert(stats.waits[DESKTOP_WAIT_FENCE].sumNs==1000000);
+    assert(!stats.waits[DESKTOP_WAIT_CLIENT].count);
+
     /* A new incarnation is a separate entry. */
     present(3,10,1,0,0,base+400000000,1);
     assert(find(3,10)->displayed==1 && find(3,9)->displayed==4 && !stats.evictions);
@@ -84,6 +105,9 @@ int main(void){
     assert(length && length==strlen(json) && json[length-1]=='\n');
     assert(strstr(json,"\"seq\":7,") && strstr(json,"\"window\":3,\"incarnation\":9,"));
     assert(strstr(json,"\"quad\":2,") && strstr(json,"\"skipped_polls\":5,") && strstr(json,"\"last_frame\":{\"path\":\"quad\""));
+    assert(strstr(json,"\"frame_work\":{\"cpu_thread\":{\"count\":3,\"sum_ns\":250,"));
+    assert(strstr(json,"\"app_gpu_execution\":null"));
+    assert(strstr(json,"\"measured_waits\":{\"pacing_or_idle\":{\"count\":1,\"sum_ns\":16666667,"));
     assert(strstr(json,"\"composition\":{\"frames\":"));
     assert(strstr(json,"\"pipeline\":{\"depth\":2,\"in_flight\":1,\"max_in_flight\":2,\"submitted_by_in_flight\":[1,2,1],\"carried_damage\":2,"));
     assert(strstr(json,"\"full_forced\":{\"total\":3,\"no_baseline\":1,\"in_flight\":1,\"other\":1}"));

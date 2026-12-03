@@ -58,14 +58,15 @@ BrookVkGraphicsPass *brook_vk_graphics_pass_create(VkPhysicalDevice physical,VkD
     p->physical=physical;p->device=device;p->queue=queue;
 #define OK(x) do { if((x)!=VK_SUCCESS)goto fail; } while(0)
     VkPhysicalDeviceProperties props;vkGetPhysicalDeviceProperties(physical,&props);
-    if(getenv("BROOK_RENDER_GPU_TIMESTAMPS")){
-        uint32_t n=0;vkGetPhysicalDeviceQueueFamilyProperties(physical,&n,NULL);
-        if(!n || n>64 || family>=n)goto fail;
-        VkQueueFamilyProperties q[64];vkGetPhysicalDeviceQueueFamilyProperties(physical,&n,q);
+    VkQueueFamilyProperties q[64];uint32_t n=sizeof(q)/sizeof(q[0]);
+    vkGetPhysicalDeviceQueueFamilyProperties(physical,&n,q);
+    if(family<n){
         p->timestampBits=q[family].timestampValidBits;p->timestampPeriod=props.limits.timestampPeriod;
-        if(!p->timestampBits || p->timestampBits>64 || !(p->timestampPeriod>0))goto fail;
-        VkQueryPoolCreateInfo query={.sType=VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,.queryType=VK_QUERY_TYPE_TIMESTAMP,.queryCount=2};
-        OK(vkCreateQueryPool(device,&query,NULL,&p->timestamps));
+        if(p->timestampBits && p->timestampBits<=64 && p->timestampPeriod>0){
+            const VkQueryPoolCreateInfo query={.sType=VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
+                .queryType=VK_QUERY_TYPE_TIMESTAMP,.queryCount=2};
+            if(vkCreateQueryPool(device,&query,NULL,&p->timestamps)!=VK_SUCCESS)p->timestamps=VK_NULL_HANDLE;
+        }
     }
     if(props.limits.maxPerStageDescriptorSamplers<BROOK_VK_GRAPHICS_MAX_LAYERS ||
        props.limits.maxDescriptorSetSamplers<BROOK_VK_GRAPHICS_MAX_LAYERS ||

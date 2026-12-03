@@ -5,6 +5,7 @@
 #include "desktop_buffer_age.h"
 #include "brook_debug_frame.h"
 #include "renderer.h"
+#include "frame_cpu_clock.h"
 #include "graphics_pass.h"
 #include "quad_pass.h"
 #include "quad_plan.h"
@@ -143,6 +144,8 @@ struct PendingDesktopFrame {
      * frame waits for it instead of carrying its regions (desktop_pipeline.h). */
     int carryExcess;
     uint32_t statsLayers,statsDraws;uint64_t statsShaded,statsDamage;
+    uint64_t statsCpuNs;
+    int statsGpuReady;
     struct DesktopOverlayFrameState overlay;
     uint64_t traceStart,traceSubmitStart,traceReceived,traceCompleted,statsSubmitStart,statsFence;uint32_t traceWindow;uint64_t traceIncarnation,traceCommit;
     uint64_t traceChannel,traceQuery,traceClients,traceBackdrop,traceChrome,traceOverlay,tracePixels;
@@ -1169,6 +1172,16 @@ static int push_shadow(int drm,struct RenderContext *ctx,unsigned slot,const str
 // GPU completion is uncertain: the retained process allows OS fallback while
 // preserving all userspace resources until device recovery.
 static uint64_t monotonic_ns(void){struct timespec t={0};return clock_gettime(CLOCK_MONOTONIC,&t)?0:(uint64_t)t.tv_sec*1000000000ull+(uint64_t)t.tv_nsec;}
+static void stats_wait_end(enum DesktopStatsWait kind,uint64_t start){
+    const int saved=errno;
+    desktop_stats_span(&g_stats.waits[kind],start,monotonic_ns());
+    errno=saved;
+}
+static void stats_sleep(enum DesktopStatsWait kind,unsigned usec){
+    const uint64_t start=monotonic_ns();
+    usleep(usec);
+    stats_wait_end(kind,start);
+}
 struct PendingDesktopFence {long ticket;BrookVkRenderer **renderer;long observed;int observeErrno;long released;int releaseErrno;};
 static long pending_observe(void *p){struct PendingDesktopFence *f=p;
     f->observed=syscall(BROOK_SYS_GPU_HANDOFF_CTL,BROOK_GPU_HANDOFF_OBSERVE,f->ticket,0,0,0,0);
@@ -1232,6 +1245,7 @@ static const uint8_t *desktop_offer_used_merge(struct DesktopGpuOffer *const *of
 }
 static int render_frame(int drm,struct RenderContext *ctx,uint32_t *visible,uint64_t *presentedNs,struct PendingDesktopFrame *pending,
                         int asyncPartial,uint64_t baselineTicket,int quiescent,const struct PipelineBase *pipe){
+    const uint64_t statsCpuStart=frame_thread_cpu_ns();
     const struct DesktopTrackState *trackBase=pipe?pipe->track:g_trackDisplayed;
     const struct DesktopOverlayFrameState *overlayBase=pipe?pipe->overlay:&g_overlayDisplayed;
     int carried=0;
@@ -1265,7 +1279,8 @@ static int render_frame(int drm,struct RenderContext *ctx,uint32_t *visible,uint
     uint32_t scene[SCENE_HEADER]={0};long ticket=-1;int result=-1,attemptPartial=0,savedErrno=0,presentFailed=0;unsigned frameDirect=0;const char *stage="query";
     const char *deferReason=NULL;
     int rainFrame=0; /* this frame redraws the glass for rain (glass_rain_frame) */
-    uint64_t statsSubmitStart=0;
+    uint64_t statsSubmitStart=0,statsGpuNs=0,statsFenceCpuNs=0;
+    int statsGpuValid=0;
     struct DesktopGpuOffer *layerOffer[BROOK_DESKTOP_LAYER_LIMIT]={0};
     int fullscreenObserved=0, fullscreenCopied=0, fullscreenLatchDeferred=0, fullscreenLayer=-1;
     enum DesktopDirectReason fullscreenReason=DESKTOP_DIRECT_PREPARE;
@@ -1886,6 +1901,12 @@ static int render_frame(int drm,struct RenderContext *ctx,uint32_t *visible,uint
         }
     }
     BrookVkResult status=BROOK_VK_REJECTED;int testArmed=0,graphicsUsed=0,quadUsed=0;uint32_t traceLayers=count;
+    /* Even a successful timestamp pair is not attributable to renderer work
+     * if a client fence can delay a later stage of the measured submission. */
+    int sourcesReady=1;
+    if(!g_nvGlass)for(unsigned i=0;i<count;++i)if(sources[i].syncFd>=0 && !DESKTOP_GPU_FENCE_SIGNALLED(sources[i].syncFd)){
+        sourcesReady=0;break;
+    }
     uint32_t statsDraws=0;uint64_t statsShaded=0,statsDamage=0;
     struct BrookGpuPresentRegions regionBatch={0},kernelRegions={0};int hasKernelRegions=0;
     /* Zero-copy ring: draw into a free image; it must end up complete, so
@@ -1948,7 +1969,10 @@ static int render_frame(int drm,struct RenderContext *ctx,uint32_t *visible,uint
                 wholeDesktop?BROOK_GPU_HANDOFF_NV_FULLSCREEN_COPY:BROOK_GPU_HANDOFF_NV_FULLSCREEN_HEAD_COPY;
             const void *wire=modifier?(const void *)&blockRequest:
                 wholeDesktop?(const void *)&request.copy:(const void *)&request;
-            if(!syscall(BROOK_SYS_GPU_HANDOFF_CTL,fullscreenOp,wire,0,0,0,0)){
+            const uint64_t copyStart=monotonic_ns();
+            const long copied=syscall(BROOK_SYS_GPU_HANDOFF_CTL,fullscreenOp,wire,0,0,0,0);
+            stats_wait_end(DESKTOP_WAIT_HANDOFF,copyStart);
+            if(!copied){
                 for(unsigned o=0;o<DESKTOP_GPU_OFFERS;++o)
                     if(&g_gpuChannel.offers[o]!=offer)
                         desktop_gpu_channel_unselect(&g_gpuChannel,&g_gpuChannel.offers[o],frame);
@@ -2058,6 +2082,9 @@ nv_quad_replan:
                 // retires. The scanout lease can expire while waiting.
                 status=brook_vk_quad_pass_wait(ctx->quad,next);
             }
+            const struct BrookVkQuadCpuTiming cpu=brook_vk_quad_pass_cpu_timing(ctx->quad);
+            desktop_stats_duration(&g_stats.waits[DESKTOP_WAIT_FENCE],cpu.fenceNs);
+            statsFenceCpuNs=cpu.fenceCpuNs;
         }
         if(g_glassStamps.on){const uint64_t fenceNs=monotonic_ns();
             GLASS_STAMP("{\"ev\":\"fence\",\"t\":%llu,\"frame\":%llu,\"wait_us\":%llu,\"status\":%d}",
@@ -2179,6 +2206,9 @@ nv_quad_replan:
         g_nvTiming.present+=presentEnd-timing[4];
         struct BrookVkQuadFrameTiming gpu;
         const int gpuValid=brook_vk_quad_pass_frame_timing(ctx->quad,&gpu);
+        /* A TOP_OF_PIPE report can precede a producer semaphore wait. */
+        if(!syncPending)statsGpuValid=brook_vk_quad_pass_gpu_timestamp_ns(ctx->quad,&statsGpuNs);
+        desktop_stats_span(&g_stats.waits[DESKTOP_WAIT_HANDOFF],presentStartNs,presentEnd);
         if(!presentError)glass_frame_time_add(presentEnd-timing[0],gpuValid,
             gpuValid?gpu.uploadNs+gpu.atlasNs+gpu.drawNs+gpu.outputNs:0,gpuValid?gpu.atlasNs:0,gpuValid?gpu.drawNs:0);
         if(gpuValid){
@@ -2485,6 +2515,8 @@ nv_quad_replan:
         if(g_app.direct==DIRECT_MODE_SHADOW)
             (void)direct_scanout_evaluate(dominant,&layers,track,dominant>=0?layerOffer[dominant]:NULL,
                 dominant>=0 && frameSources[dominant].commit,&frameOverlay,focus.shell,ctx->scanoutCount && g_scanoutActive,0,0,width,height,0,NULL,NULL);
+        pending->statsCpuNs=frame_thread_cpu_add(0,statsCpuStart,frame_thread_cpu_ns());
+        pending->statsGpuReady=sourcesReady;
         return 1;
     }
     if(status==BROOK_VK_UNCERTAIN){
@@ -2524,10 +2556,17 @@ nv_quad_replan:
                         pending.observed,pending.observeErrno,cancelled,cancelErrno);
                 nextReport=now<=UINT64_MAX-60000000000ull?now+60000000000ull:0;
             }
-            usleep(250000);
+            stats_sleep(DESKTOP_WAIT_FENCE,250000);
         }
     }
     if(status!=BROOK_VK_COMPLETE)goto done;
+    {
+        BrookVkRenderer *measured=attemptPartial?ctx->batchRenderer:ctx->renderer;
+        const uint64_t fenceWait=brook_vk_renderer_fence_wait_ns(measured);
+        desktop_stats_duration(&g_stats.waits[DESKTOP_WAIT_FENCE],fenceWait);
+        statsFenceCpuNs=brook_vk_renderer_fence_cpu_ns(measured);
+        if(sourcesReady)statsGpuValid=brook_vk_renderer_gpu_timestamp_ns(measured,&statsGpuNs);
+    }
     stage="observe";
     long observed=syscall(BROOK_SYS_GPU_HANDOFF_CTL,BROOK_GPU_HANDOFF_OBSERVE,ticket,0,0,0,0);
     if(observed!=1){
@@ -2537,16 +2576,20 @@ nv_quad_replan:
     timing[4]=monotonic_ns();
     stage=attemptPartial?"region_present":"full_present";
     presentStartNs=monotonic_ns();
+    int presentResult;
     if(attemptPartial){regionBatch.ticket=(uint64_t)ticket;
         if(hasKernelRegions)kernelRegions.ticket=(uint64_t)ticket;
-        if(syscall(BROOK_SYS_GPU_HANDOFF_CTL,BROOK_GPU_HANDOFF_PRESENT_REGIONS,hasKernelRegions?&kernelRegions:&regionBatch,0,0,0,0)){presentFailed=1;goto done;}
-    }else if(present_full((uint64_t)ticket,width,height)){presentFailed=1;goto done;}
+        presentResult=(int)syscall(BROOK_SYS_GPU_HANDOFF_CTL,BROOK_GPU_HANDOFF_PRESENT_REGIONS,hasKernelRegions?&kernelRegions:&regionBatch,0,0,0,0);
+    }else presentResult=present_full((uint64_t)ticket,width,height);
+    stats_wait_end(DESKTOP_WAIT_HANDOFF,presentStartNs);
+    if(presentResult){presentFailed=1;goto done;}
 presented_frame:
     direct_scanout_repainted();
     if(ctx->scanoutCount)cursor_presented(cursorEpoch);
     *presentedNs=monotonic_ns();ctx->lastPresentNs=*presentedNs;timing[5]=*presentedNs;ticket=-1;*visible=layers.count;result=0;
     desktop_stats_presented(&g_stats,&(struct DesktopStatsFrame){frameSources,layers.count,frameDirect,attemptPartial,graphicsUsed,
-        *presentedNs,timing[0],statsSubmitStart,timing[4],0,0,graphicsUsed?DESKTOP_STATS_PATH_GRAPHICS:DESKTOP_STATS_PATH_COMPUTE,
+        *presentedNs,timing[0],statsSubmitStart,timing[4],statsGpuNs,statsGpuValid,
+        graphicsUsed?DESKTOP_STATS_PATH_GRAPHICS:DESKTOP_STATS_PATH_COMPUTE,
         traceLayers,statsDraws,statsShaded,statsDamage});
     g_lastPresentNs=*presentedNs;
     desktop_gpu_channel_presented(&g_gpuChannel,frame);
@@ -2650,6 +2693,8 @@ done:
         fprintf(stderr,"DESKTOP_RENDERER_FAILURE stage=%s errno=%d age_ms=%lu present_start_age_ms=%lu\n",
                 stage,savedErrno,(unsigned long)age,(unsigned long)startAge);
     }
+    if(!result)desktop_stats_cpu_frame(&g_stats,desktop_stats_cpu_without_wait(
+        frame_thread_cpu_add(0,statsCpuStart,frame_thread_cpu_ns()),statsFenceCpuNs));
     errno=savedErrno;
     return result;
 }
@@ -2717,7 +2762,9 @@ static int retire_async_frame(struct RenderContext *ctx,struct PendingDesktopFra
         result=status==1?0:-1;
         if(result)errno=(int)(status-1);
     }else {
+        const uint64_t handoffStart=monotonic_ns();
         result=submit_present(p);
+        stats_wait_end(DESKTOP_WAIT_HANDOFF,handoffStart);
         if(g_asyncPresent){
             if(!result){g_presentingTicket=p->ticket;return 0;}
             if(errno==EBUSY){++g_stats.presentBusy;return 0;}
@@ -2744,8 +2791,8 @@ static int retire_async_frame(struct RenderContext *ctx,struct PendingDesktopFra
         async_sources_committed(g_asyncSourceBarriers,p->sources,p->visible);
         desktop_gpu_channel_presented(&g_gpuChannel,p->frame);
         g_gpuDirectLayers+=p->direct;g_gpuSkippedLayers+=p->skippedLayers;g_gpuSkippedBytes+=p->skippedBytes;
-        uint64_t gpuNs=0;const int gpuValid=p->quad?brook_vk_quad_pass_gpu_timestamp_ns(ctx->quad,&gpuNs):
-            p->graphics?brook_vk_graphics_pass_gpu_timestamp_ns(ctx->graphics,&gpuNs):brook_vk_renderer_gpu_timestamp_ns(renderer,&gpuNs);
+        uint64_t gpuNs=0;const int gpuValid=p->statsGpuReady && (p->quad?brook_vk_quad_pass_gpu_timestamp_ns(ctx->quad,&gpuNs):
+            p->graphics?brook_vk_graphics_pass_gpu_timestamp_ns(ctx->graphics,&gpuNs):brook_vk_renderer_gpu_timestamp_ns(renderer,&gpuNs));
         desktop_stats_presented(&g_stats,&(struct DesktopStatsFrame){p->sources,p->visible,p->direct,p->partial,p->graphics,
             *presented,p->traceStart,p->statsSubmitStart,p->statsFence,gpuNs,gpuValid,
             p->quad?DESKTOP_STATS_PATH_QUAD:p->graphics?DESKTOP_STATS_PATH_GRAPHICS:DESKTOP_STATS_PATH_COMPUTE,
@@ -2796,6 +2843,15 @@ static int retire_async_frame(struct RenderContext *ctx,struct PendingDesktopFra
         else ++g_asyncTimelineDropped;
     }
     *p=(struct PendingDesktopFrame){0};errno=savedErrno;return result?-1:1;
+}
+static int retire_async_frame_timed(struct RenderContext *ctx,struct PendingDesktopFrame *p,uint64_t *presented,
+        struct DesktopDamageState *displayedDamage,uint64_t lastPresentedTicket){
+    const uint64_t previous=p->statsCpuNs,start=frame_thread_cpu_ns();
+    const int result=retire_async_frame(ctx,p,presented,displayedDamage,lastPresentedTicket);
+    const uint64_t total=frame_thread_cpu_add(previous,start,frame_thread_cpu_ns());
+    if(!result)p->statsCpuNs=total;
+    else if(result>0)desktop_stats_cpu_frame(&g_stats,total);
+    return result;
 }
 /* Publish the counters as JSON: write a sibling temporary file and rename it
  * over the target, at most about once per second, on SIGUSR1, and at exit.
@@ -2986,9 +3042,15 @@ static int desktop_channel_wait_latch(struct DesktopGpuChannel *c,uint64_t until
         if(desktop_gpu_channel_latch_poll(c))return 1;
         const uint64_t now=monotonic_ns();
         const int ms=until>now?(int)((until-now+999999ull)/1000000ull):0;
-        if(!desktop_gpu_channel_latch_armed(c))return desktop_channel_wait(c,ms);
+        if(!desktop_gpu_channel_latch_armed(c)){
+            const int result=desktop_channel_wait(c,ms);
+            if(ms)stats_wait_end(DESKTOP_WAIT_PACING,now);
+            return result;
+        }
         if(!ms)return 0;
-        if(desktop_channel_wait(c,1))return 1;
+        const int result=desktop_channel_wait(c,1);
+        stats_wait_end(DESKTOP_WAIT_CLIENT,now);
+        if(result)return 1;
     }
 }
 static int run_buffered(int drm,unsigned limit,int crash,unsigned depth){
@@ -3038,7 +3100,7 @@ static int run_buffered(int drm,unsigned limit,int crash,unsigned depth){
                 i=desktop_pipeline_oldest(tickets,depth);if(i>=depth)break;}
             else if(!pending[i].ticket)continue;
             uint64_t presented=0;const int wasPartial=pending[i].partial;const uint64_t retiringTicket=(uint64_t)pending[i].ticket;
-            int result=retire_async_frame(&ctx[i],&pending[i],&presented,&displayedDamage,lastPresentedTicket);
+            int result=retire_async_frame_timed(&ctx[i],&pending[i],&presented,&displayedDamage,lastPresentedTicket);
             if(!result){
                 if(!pipelined)continue;
                 /* Record the younger frame's fence time while it waits. */
@@ -3143,8 +3205,15 @@ static int run_buffered(int drm,unsigned limit,int crash,unsigned depth){
             if(now>=failureStart && now-failureStart>=5000000000ull)break;}
         if(!progress){
             if(!active && idleUntil){const uint64_t t=monotonic_ns();
-                (void)desktop_channel_wait(&g_gpuChannel,t<idleUntil?(int)((idleUntil-t+999999ull)/1000000ull):0);}
-            else usleep(!active && retryWaiting?10000:1000);
+                (void)desktop_channel_wait(&g_gpuChannel,t<idleUntil?(int)((idleUntil-t+999999ull)/1000000ull):0);
+                if(t<idleUntil)stats_wait_end(DESKTOP_WAIT_PACING,t);
+            }else{
+                int fencePending=0;
+                for(unsigned i=0;i<depth;++i)fencePending|=pending[i].ticket && !pending[i].compositionReady;
+                enum DesktopStatsWait kind=active?(g_presentingTicket || !fencePending?DESKTOP_WAIT_HANDOFF:DESKTOP_WAIT_FENCE):
+                    retryWaiting?DESKTOP_WAIT_HANDOFF:DESKTOP_WAIT_PACING;
+                stats_sleep(kind,!active && retryWaiting?10000:1000);
+            }
             if(fullSince){
                 const uint64_t now=monotonic_ns();
                 if(now>=fullSince)fullWaitNs+=now-fullSince;
@@ -3332,7 +3401,7 @@ int main(int argc,char **argv){
             continue;
         }
         if(rendered==3){
-            usleep(16000);
+            stats_sleep(DESKTOP_WAIT_PACING,16000);
             continue;
         }
         if(!rendered){
@@ -3362,7 +3431,7 @@ int main(int argc,char **argv){
                     fprintf(stderr,"DESKTOP_NV_GLASS_PRESENT_BACKPRESSURE errno=%d stage=%s\n",failure,g_failStage);
                 ++nvPresentDefers;
                 nvPresentDelayUs=delay;
-                usleep(delay);
+                stats_sleep(DESKTOP_WAIT_HANDOFF,delay);
                 continue;
             }
             if(++failures==1){failureStart=now;fprintf(stderr,"DESKTOP_RENDERER_RETRY errno=%d stage=%s\n",failure,g_failStage);}
@@ -3374,7 +3443,7 @@ int main(int argc,char **argv){
                 break;
             }
             if(limit && ((failureStart && now>=failureStart && now-failureStart>=5000000000ull) || failures>=500))break;
-            usleep(desktop_sync_retry_delay_us(failure));
+            stats_sleep(g_failStage==kNvPresentStage?DESKTOP_WAIT_HANDOFF:DESKTOP_WAIT_PACING,desktop_sync_retry_delay_us(failure));
         }
     }
     direct_scanout_drain();

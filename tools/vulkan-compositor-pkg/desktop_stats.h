@@ -18,6 +18,10 @@ enum {DESKTOP_STATS_WINDOWS=16,DESKTOP_STATS_BUCKETS=9};
 static const uint32_t desktop_stats_bucket_ms[DESKTOP_STATS_BUCKETS-1]={8,12,17,20,25,33,50,100};
 
 struct DesktopStatsDuration {uint64_t count,sumNs,minNs,maxNs;};
+enum DesktopStatsWait {
+    DESKTOP_WAIT_PACING, DESKTOP_WAIT_FENCE, DESKTOP_WAIT_CLIENT, DESKTOP_WAIT_HANDOFF,
+    DESKTOP_WAIT_COUNT
+};
 struct DesktopStatsWindow {
     uint32_t window,lastGpu;uint64_t incarnation,lastUse;
     uint64_t displayed,repeated,stale,omitted,unidentified;
@@ -52,6 +56,7 @@ struct DesktopStats {
     /* Longest interval between accepted async presents, and those of 400 ms or more. */
     uint64_t presentGapMaxMs,presentLeaseGaps;
     struct DesktopStatsClass cls[2];
+    struct DesktopStatsDuration cpuBusy, gpuWork, waits[DESKTOP_WAIT_COUNT];
     uint64_t overlayCaptures,overlayFailures,overlayPolls,overlayMaxPolls;
     struct DesktopStatsDuration overlayWait;
     /* Frames in flight (desktop_pipeline.h): submissions by the number of
@@ -83,6 +88,13 @@ static inline void desktop_stats_duration(struct DesktopStatsDuration *d,uint64_
 }
 static inline void desktop_stats_span(struct DesktopStatsDuration *d,uint64_t from,uint64_t to){
     if(from && to>=from)desktop_stats_duration(d,to-from);
+}
+/* Untimed fence CPU work makes the whole net frame sample unavailable. */
+static inline uint64_t desktop_stats_cpu_without_wait(uint64_t frame,uint64_t fence){
+    return frame==UINT64_MAX || fence>frame?UINT64_MAX:frame-fence;
+}
+static inline void desktop_stats_cpu_frame(struct DesktopStats *s,uint64_t ns){
+    if(ns!=UINT64_MAX)desktop_stats_duration(&s->cpuBusy,ns);
 }
 /* Find or allocate the (window, incarnation) entry, evicting the least
  * recently used entry when the table is full. */
@@ -122,7 +134,10 @@ static inline void desktop_stats_presented(struct DesktopStats *s,const struct D
     s->directLayers+=f->direct;
     struct DesktopStatsClass *c=&s->cls[f->direct?DESKTOP_STATS_DIRECT:DESKTOP_STATS_NONDIRECT];
     ++c->frames;
-    if(f->gpuValid)desktop_stats_duration(&c->gpuTimestamp,f->gpuNs);
+    if(f->gpuValid){
+        desktop_stats_duration(&c->gpuTimestamp,f->gpuNs);
+        desktop_stats_duration(&s->gpuWork,f->gpuNs);
+    }
     desktop_stats_span(&c->submitToFence,f->submitStartNs,f->fenceNs);
     desktop_stats_span(&c->prepare,f->startNs,f->submitStartNs);
     struct DesktopStatsWork *w=&c->work;
@@ -183,6 +198,16 @@ static inline size_t desktop_stats_format(const struct DesktopStats *s,const str
     desktop_stats_put(&b,"\"interval_bucket_le_ms\":[");
     for(unsigned i=0;i<DESKTOP_STATS_BUCKETS-1;++i)desktop_stats_put(&b,"%u,",desktop_stats_bucket_ms[i]);
     desktop_stats_put(&b,"null],");
+    desktop_stats_put(&b,"\"frame_work\":{");
+    desktop_stats_put_duration(&b,"cpu_thread",&s->cpuBusy);desktop_stats_put(&b,",");
+    desktop_stats_put_duration(&b,"gpu_timestamp",&s->gpuWork);
+    desktop_stats_put(&b,",\"app_gpu_execution\":null},\"measured_waits\":{");
+    static const char *const waitNames[DESKTOP_WAIT_COUNT]={"pacing_or_idle","own_fence","client_latch","present_handoff"};
+    for(unsigned i=0;i<DESKTOP_WAIT_COUNT;++i){
+        if(i)desktop_stats_put(&b,",");
+        desktop_stats_put_duration(&b,waitNames[i],&s->waits[i]);
+    }
+    desktop_stats_put(&b,"},");
     desktop_stats_put(&b,"\"presents\":{\"completed\":%llu,\"full\":%llu,\"partial\":%llu,\"graphics\":%llu,\"compute\":%llu,"
         "\"quad\":%llu,\"failed\":%llu,\"stale\":%llu,\"stale_sources\":%llu,\"gap_max_ms\":%llu,\"lease_gaps\":%llu,\"busy_retries\":%llu,\"prepare_failures\":%llu,\"direct_layers\":%llu},",
         (unsigned long long)s->presents,(unsigned long long)s->full,(unsigned long long)s->partial,

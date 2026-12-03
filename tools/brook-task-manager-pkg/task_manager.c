@@ -1,5 +1,6 @@
 #include "task_rows.h"
 #include "task_cpu.h"
+#include "task_glass.h"
 
 #include <errno.h>
 #include <gtk/gtk.h>
@@ -21,6 +22,9 @@ typedef struct TaskManager {
     GtkScrolledWindow *scroller;
     GtkLabel *status;
     GtkLabel *cpu_total;
+    GtkLabel *glass_work;
+    GtkLabel *glass_waits;
+    struct TaskGlassSample glass_sample;
     GtkWidget *end_button;
     BrookTaskManagerRow *rows;
     BrookTaskManagerRow *scratch;
@@ -79,10 +83,40 @@ static void refresh_cpu_total(TaskManager *manager)
     g_free(text);
 }
 
+static void refresh_glass(TaskManager *manager)
+{
+    struct TaskGlassSample next = {0};
+    const gboolean available = task_glass_read(&next);
+    if (available && manager->glass_sample.pid == next.pid &&
+        manager->glass_sample.started == next.started && manager->glass_sample.seq == next.seq)
+        return;
+
+    static const char *const title[] = {
+        "CPU busy", "GPU work span", "Display pacing / idle", "GPU fence",
+        "Client buffer", "Present / handoff"
+    };
+    g_autoptr(GString) work = g_string_new("Compositor");
+    g_autoptr(GString) waits = g_string_new("Waits / second");
+    for (unsigned i = 0; i < TASK_GLASS_METRICS; ++i) {
+        const bool wait = i >= TASK_GLASS_PACING;
+        GString *label = wait ? waits : work;
+        const double metric = available ? task_glass_delta(&manager->glass_sample, &next, i) : -1;
+        g_string_append_printf(label, "   %s ", title[i]);
+        if (metric >= 0)
+            g_string_append_printf(label, "%.2f %s", metric, wait ? "ms" : "ms/frame");
+        else
+            g_string_append(label, "—");
+    }
+    manager->glass_sample = next;
+    gtk_label_set_text(manager->glass_work, work->str);
+    gtk_label_set_text(manager->glass_waits, waits->str);
+}
+
 static gboolean refresh_tasks(gpointer data)
 {
     TaskManager *manager = data;
     refresh_cpu_total(manager);
+    refresh_glass(manager);
     BrookTaskManagerSnapshot next = {0};
     const long result = syscall(BROOK_SYS_TASK_MANAGER, (unsigned long)BROOK_TASK_MANAGER_SNAPSHOT,
                                 (unsigned long)BROOK_TASK_MANAGER_VERSION, (unsigned long)(uintptr_t)&next,
@@ -142,7 +176,8 @@ static gboolean refresh_tasks(gpointer data)
     char *status = next.rows < next.total ?
         g_strdup_printf("Showing %u of %u processes", next.rows, next.total) :
         g_strdup_printf("%u %s", next.rows, next.rows == 1 ? "process" : "processes");
-    gtk_label_set_text(manager->status, status);
+    g_autofree char *summary = g_strdup_printf("%s  ·  Per-process GPU time unavailable", status);
+    gtk_label_set_text(manager->status, summary);
     g_free(status);
     selection_changed(NULL, manager);
     return G_SOURCE_CONTINUE;
@@ -280,6 +315,28 @@ static void activate(GtkApplication *app, gpointer data)
     gtk_widget_set_tooltip_text(cpu_total,
         "Share of total CPU time spent working across all logical CPUs, including kernel work.");
     gtk_box_pack_start(GTK_BOX(box), cpu_total, FALSE, FALSE, 0);
+    GtkWidget *glass_work = gtk_label_new(NULL);
+    GtkWidget *glass_waits = gtk_label_new(NULL);
+    manager->glass_work = GTK_LABEL(glass_work);
+    manager->glass_waits = GTK_LABEL(glass_waits);
+    GtkWidget *glass_labels[] = {glass_work, glass_waits};
+    for (unsigned i = 0; i < G_N_ELEMENTS(glass_labels); ++i) {
+        GtkWidget *label = glass_labels[i];
+        gtk_label_set_line_wrap(GTK_LABEL(label), TRUE);
+        gtk_label_set_xalign(GTK_LABEL(label), 0);
+        gtk_widget_set_margin_start(label, 10);
+        gtk_widget_set_margin_end(label, 10);
+        gtk_widget_set_margin_bottom(label, 6);
+        gtk_box_pack_start(GTK_BOX(box), label, FALSE, FALSE, 0);
+    }
+    gtk_widget_set_tooltip_text(glass_work,
+        "Per measured frame. CPU busy is time the compositor thread spent running. "
+        "GPU work span is the interval between that frame’s hardware timestamps. It can include GPU scheduling gaps. "
+        "A dash means no sample in this interval.");
+    gtk_widget_set_tooltip_text(glass_waits,
+        "Elapsed time at measured wait sites, in milliseconds per second. Display pacing includes idle polling. "
+        "Fence waits are for compositor GPU work, client buffers are producer waits, and present / handoff includes retries. "
+        "A dash means this interval is unavailable.");
     GtkWidget *scroller = gtk_scrolled_window_new(NULL, NULL);
     manager->scroller = GTK_SCROLLED_WINDOW(scroller);
     gtk_box_pack_start(GTK_BOX(box), scroller, TRUE, TRUE, 0);
@@ -295,7 +352,9 @@ static void activate(GtkApplication *app, gpointer data)
     manager->tree = GTK_TREE_VIEW(tree);
     gtk_tree_view_set_enable_search(manager->tree, TRUE);
     gtk_tree_view_set_search_column(manager->tree, COL_NAME);
-    gtk_widget_set_tooltip_text(tree, "CPU shows the share of one core. A process can use more than 100%.");
+    gtk_widget_set_tooltip_text(tree,
+        "CPU shows the share of one core. A process can use more than 100%. "
+        "GPU memory shows allocations. Per-process GPU execution time is unavailable.");
     append_column(manager->tree, "Process", COL_NAME, COL_NAME);
     append_column(manager->tree, "PID", COL_PID, COL_PID);
     append_column(manager->tree, "CPU", COL_CPU_TEXT, COL_CPU);

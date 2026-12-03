@@ -1,5 +1,6 @@
 #define _POSIX_C_SOURCE 200809L
 #include "renderer.h"
+#include "frame_cpu_clock.h"
 #include "scene.h"
 #include <vulkan/vulkan.h>
 #include <stdlib.h>
@@ -29,7 +30,7 @@ struct BrookVkRenderer {
     VkDescriptorSetLayout layout; VkDescriptorPool descriptors; VkDescriptorSet set;
     VkPipelineLayout pipelineLayout; VkPipeline pipeline; VkShaderModule shader;
     VkCommandPool pool; VkCommandBuffer command; VkFence fence;
-    VkQueryPool timestampPool;uint32_t timestampBits;uint64_t gpuTimestampNs;int gpuTimestampValid,timestampPending,timestampDispatchOnly;
+    VkQueryPool timestampPool;uint32_t timestampBits;uint64_t gpuTimestampNs,fenceWaitNs,fenceCpuNs;int gpuTimestampValid,timestampPending,timestampDispatchOnly;
     VkPhysicalDeviceProperties properties; size_t maxWords; uint32_t maxTiles; int quarantined,pending,external,syncSupported,modifiers;
     uint32_t family; VkBuffer source; VkDeviceMemory sourceMemory; VkSemaphore sourceSemaphore;
     VkBuffer multiSource[BROOK_VK_MAX_LAYERS+1]; VkDeviceMemory multiMemory[BROOK_VK_MAX_LAYERS+1];
@@ -51,6 +52,20 @@ struct BrookVkFailure brook_vk_renderer_failure(const BrookVkRenderer *r) {
 int brook_vk_renderer_gpu_timestamp_ns(const BrookVkRenderer *r,uint64_t *ns){
     if(!r || !ns || !r->gpuTimestampValid)return 0;
     *ns=r->gpuTimestampNs;return 1;
+}
+uint64_t brook_vk_renderer_fence_wait_ns(const BrookVkRenderer *r){return r?r->fenceWaitNs:0;}
+uint64_t brook_vk_renderer_fence_cpu_ns(const BrookVkRenderer *r){return r?r->fenceCpuNs:UINT64_MAX;}
+static void renderer_collect_timestamps(BrookVkRenderer *r){
+    if(!r->timestampPending)return;
+    r->timestampPending=0;
+    struct {uint64_t value,available;} q[2]={{0}};
+    const VkResult result=vkGetQueryPoolResults(r->device,r->timestampPool,0,2,sizeof(q),q,sizeof(q[0]),
+        VK_QUERY_RESULT_64_BIT|VK_QUERY_RESULT_WITH_AVAILABILITY_BIT);
+    if(result==VK_SUCCESS && q[0].available && q[1].available){
+        const uint64_t mask=r->timestampBits==64?UINT64_MAX:(UINT64_C(1)<<r->timestampBits)-1;
+        const double ns=(double)((q[1].value-q[0].value)&mask)*r->properties.limits.timestampPeriod;
+        if(ns>=0 && ns<(double)UINT64_MAX){r->gpuTimestampNs=(uint64_t)ns;r->gpuTimestampValid=1;}
+    }
 }
 
 static uint64_t renderer_now_ns(void) {
@@ -206,11 +221,12 @@ static BrookVkRenderer *renderer_create(size_t maxWords,int allowSoftware,int ex
         .pEnabledFeatures=external>=2?&enabled:NULL,
         .enabledExtensionCount=extensionCount,.ppEnabledExtensionNames=external?extensions:NULL};
     VK_OK(vkCreateDevice(r->physical,&di,NULL,&r->device));vkGetDeviceQueue(r->device,family,0,&r->queue);
-    if(getenv("BROOK_RENDER_GPU_TIMESTAMPS")){
+    if(external==3 || getenv("BROOK_RENDER_GPU_TIMESTAMPS")){
         r->timestampDispatchOnly=getenv("BROOK_RENDER_GPU_DISPATCH_ONLY")!=NULL;
-        if(!r->timestampBits || r->timestampBits>64 || !(r->properties.limits.timestampPeriod>0))goto fail;
-        VkQueryPoolCreateInfo query={.sType=VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,.queryType=VK_QUERY_TYPE_TIMESTAMP,.queryCount=2};
-        VK_OK(vkCreateQueryPool(r->device,&query,NULL,&r->timestampPool));
+        if(r->timestampBits && r->timestampBits<=64 && r->properties.limits.timestampPeriod>0){
+            const VkQueryPoolCreateInfo query={.sType=VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,.queryType=VK_QUERY_TYPE_TIMESTAMP,.queryCount=2};
+            if(vkCreateQueryPool(r->device,&query,NULL,&r->timestampPool)!=VK_SUCCESS)r->timestampPool=VK_NULL_HANDLE;
+        }
     }
     r->family=family;r->external=external;
     VkBufferCreateInfo bi={.sType=VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,.size=(VkDeviceSize)sceneWords*4,
@@ -361,7 +377,7 @@ static BrookVkResult compose(BrookVkRenderer *r,const uint32_t *scene,size_t wor
     if(vkResetCommandBuffer(r->command,0)!=VK_SUCCESS)return BROOK_VK_REJECTED;
     VkCommandBufferBeginInfo begin={.sType=VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     if(vkBeginCommandBuffer(r->command,&begin)!=VK_SUCCESS)return BROOK_VK_REJECTED;
-    r->gpuTimestampValid=0;r->timestampPending=asynchronous && r->timestampPool;
+    r->gpuTimestampValid=0;r->timestampPending=r->timestampPool!=VK_NULL_HANDLE;r->fenceWaitNs=r->fenceCpuNs=0;
     if(r->timestampPending){vkCmdResetQueryPool(r->command,r->timestampPool,0,2);
         if(!r->timestampDispatchOnly)vkCmdWriteTimestamp(r->command,VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,r->timestampPool,0);}
     VkMemoryBarrier barrier={.sType=VK_STRUCTURE_TYPE_MEMORY_BARRIER,.srcAccessMask=VK_ACCESS_HOST_WRITE_BIT,
@@ -435,7 +451,11 @@ static BrookVkResult compose(BrookVkRenderer *r,const uint32_t *scene,size_t wor
     if(asynchronous){r->pending=1;return BROOK_VK_PENDING;}
     static int testTimeoutObserved=0;
     const int testTimeout=r->external==3 && getenv("BROOK_RENDER_TEST_LATE_FENCE") && !testTimeoutObserved;
+    const uint64_t waitStart=renderer_now_ns(),cpuStart=r->external==3?frame_thread_cpu_ns():0;
     VkResult waitResult=vkWaitForFences(r->device,1,&r->fence,VK_TRUE,testTimeout?0:timeoutNs);
+    if(r->external==3)r->fenceCpuNs=frame_thread_cpu_add(0,cpuStart,frame_thread_cpu_ns());
+    const uint64_t waitEnd=renderer_now_ns();
+    if(waitStart && waitEnd>=waitStart)r->fenceWaitNs=waitEnd-waitStart;
     if(testTimeout && waitResult==VK_TIMEOUT){
         testTimeoutObserved=1;fprintf(stderr,"BROOK_VK_TEST_LATE_FENCE_TIMEOUT\n");
     }
@@ -443,6 +463,7 @@ static BrookVkResult compose(BrookVkRenderer *r,const uint32_t *scene,size_t wor
         r->failure=(struct BrookVkFailure){BROOK_VK_FAILURE_WAIT,(int)waitResult,0,0};
         r->quarantined=waitResult==VK_TIMEOUT?2:1;return BROOK_VK_UNCERTAIN;
     }
+    renderer_collect_timestamps(r);
     if(r->external==3 && getenv("BROOK_RENDER_TIMING")) {
         uint64_t completed=renderer_now_ns();
         if(submitted && completed>=submitted)fprintf(stderr,"BROOK_VK_TIMING submit_wait_ms=%lu\n",(unsigned long)((completed-submitted)/1000000ull));
@@ -684,17 +705,6 @@ BrookVkResult brook_vk_renderer_poll(BrookVkRenderer *r){
     if(status==VK_NOT_READY)return BROOK_VK_PENDING;
     r->pending=0;
     if(status!=VK_SUCCESS){r->quarantined=1;r->failure=(struct BrookVkFailure){BROOK_VK_FAILURE_WAIT,(int)status,0,0};return BROOK_VK_UNCERTAIN;}
-    if(r->timestampPending){
-        struct {uint64_t value,available;} q[2]={{0}};
-        VkResult result=vkGetQueryPoolResults(r->device,r->timestampPool,0,2,sizeof(q),q,sizeof(q[0]),
-                                              VK_QUERY_RESULT_64_BIT|VK_QUERY_RESULT_WITH_AVAILABILITY_BIT);
-        if(result==VK_SUCCESS && q[0].available && q[1].available){
-            const uint64_t mask=r->timestampBits==64?UINT64_MAX:(UINT64_C(1)<<r->timestampBits)-1;
-            const uint64_t ticks=(q[1].value-q[0].value)&mask;
-            const double ns=(double)ticks*r->properties.limits.timestampPeriod;
-            if(ns>=0 && ns<(double)UINT64_MAX){r->gpuTimestampNs=(uint64_t)ns;r->gpuTimestampValid=1;}
-        }
-        r->timestampPending=0;
-    }
+    renderer_collect_timestamps(r);
     multi_cleanup(r);return BROOK_VK_COMPLETE;
 }

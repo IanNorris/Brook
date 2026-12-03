@@ -11,8 +11,10 @@ enum { BROOK_VK_FAILURE_NONE=0, BROOK_VK_FAILURE_SUBMIT=1, BROOK_VK_FAILURE_WAIT
 /* Raw VkResult values, captured without probing or changing resource state. */
 struct BrookVkFailure { int stage, result, fence_status, fence_status_valid; };
 struct BrookVkFailure brook_vk_renderer_failure(const BrookVkRenderer *);
-/* Last completed asynchronous submission's GPU timestamp delta, if available. */
+/* Last completed submission's GPU timestamp delta, if available. */
 int brook_vk_renderer_gpu_timestamp_ns(const BrookVkRenderer *,uint64_t *);
+uint64_t brook_vk_renderer_fence_wait_ns(const BrookVkRenderer *);
+uint64_t brook_vk_renderer_fence_cpu_ns(const BrookVkRenderer *);
 /* Drain optional per-renderer timing totals; does not submit or wait. */
 struct BrookVkTiming { uint64_t samples,import_ns,compose_ns,cleanup_ns,cache_hits,cache_inserts,cache_evictions; };
 struct BrookVkTiming brook_vk_renderer_take_timing(BrookVkRenderer *);
