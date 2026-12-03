@@ -4,6 +4,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <poll.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -201,6 +202,13 @@ static int take_update(void *opaque, struct stress_live_update *update)
     return 0;
 }
 
+static bool controller_closed(void *opaque)
+{
+    (void)opaque;
+    struct pollfd channel = {.fd = STDIN_FILENO, .events = POLLIN};
+    return poll(&channel, 1, 0) > 0 && (channel.revents & (POLLHUP | POLLERR | POLLNVAL));
+}
+
 static void update_applied(void *opaque, const struct stress_live_update *update)
 {
     struct cli_state *cli = opaque;
@@ -296,7 +304,9 @@ int main(int argc, char **argv)
         return 1;
     }
     struct stress_sample sample;
-    const struct stress_control control = {.take = take_update, .applied = update_applied};
+    const struct stress_control control = {
+        .take = take_update, .applied = update_applied, .closed = controller_closed,
+    };
     struct cli_state cli = {.config = &config};
     int status = stress_run_controlled(&config, &stopped, stream ? stream_sample : NULL,
                                        &cli, &sample, controlled ? &control : NULL);

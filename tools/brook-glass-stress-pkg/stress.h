@@ -59,6 +59,7 @@ struct stress_control {
     /* Poll without waiting. Return 1 for a valid update, 0 when idle, -1 on close. */
     int (*take)(void *, struct stress_live_update *);
     void (*applied)(void *, const struct stress_live_update *);
+    bool (*closed)(void *);
 };
 
 typedef void (*stress_observe_fn)(const struct stress_sample *, void *);

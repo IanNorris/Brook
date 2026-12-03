@@ -569,7 +569,9 @@ int stress_run_controlled(struct stress_config *config, const volatile sig_atomi
                 control->applied(context, &pending);
                 pending.id = 0;
             }
-            if (!pending.id) {
+            if (pending.id && control->closed(context)) {
+                reason = "controller-closed";
+            } else if (!pending.id) {
                 int update = control->take(context, &pending);
                 if (update > 0)
                     atomic_store_explicit(&run->effort, pack_effort(&pending), memory_order_release);
