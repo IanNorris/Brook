@@ -399,10 +399,12 @@ void Worker(void* arg) {
         // observation so the other verified kernel can independently try it.
         bool slotStarted=false;
         bool newSlotGeneration=false;
+        bool knownGoodSlot=false;
         if(trackSlot && (!handoff || sharedProfileRejected)) {
             uint32_t starts=0;
             const int recorded=FatFsPrivateRecoveryStartSlot(mount,guardedBootSlot,starts,newSlotGeneration);
             slotStarted=!recorded;
+            knownGoodSlot=slotStarted && !newSlotGeneration && starts==1 && guardedBootSlot.slot<2;
             KPrintf("GUARD_SLOT_START status=%d generation=%lu slot=%u starts=%u\n",
                     recorded,guardedBootSlot.generation,guardedBootSlot.slot,starts);
         }
@@ -454,6 +456,7 @@ void Worker(void* arg) {
         GuardTestPrepareDesktopHome();
         const int script=ShellExecGuardedDesktop();
         KPrintf("GUARD_DESKTOP_HANDOFF_SCRIPT status=%d\n",script);
+        bool degraded=false;
         if(script) {
             BootModuleFailureRecord failure{};
             if (BootModuleCopyFailureRecord(failure)) {
@@ -461,6 +464,13 @@ void Worker(void* arg) {
                     const int persisted = FatFsPrivateRecoveryBootModuleFailure(mount, failure, true);
                     KPrintf("GUARD_BOOT_MODULE_TRIAL_REJECTED persist=%d reason=%s\n", persisted, failure.reason);
                     (void)RequestGuardedScriptRestart({}, script, &catalog, "required-module");
+                } else if (knownGoodSlot) {
+                    const int persisted = FatFsPrivateRecoveryBootModuleFailure(mount, failure, true);
+                    const int withdrawn = FatFsPrivateRecoveryFinishSlot(mount, GuardSlotCompletion::CheckedShutdown);
+                    KPrintf("GUARD_SLOT_MODULE_DEGRADED status=%d generation=%lu slot=%u persist=%d reason=%s\n",
+                            withdrawn, guardedBootSlot.generation, guardedBootSlot.slot, persisted, failure.reason);
+                    slotStarted=false;
+                    degraded=true;
                 } else if (slotStarted) {
                     bool restarting = false;
                     if (newSlotGeneration && guardedBootSlot.slot < 2) {
@@ -474,12 +484,13 @@ void Worker(void* arg) {
                     }
                     if (!restarting) PublishRecoverySlotStatus(mount, "desktop-degraded");
                 }
+                if (!degraded) return;
+            } else {
+                if (catalogTrial) (void)RequestGuardedScriptRestart({}, script, &catalog);
+                if(slotStarted && !RequestGuardedScriptRestart(guardedBootSlot,script))
+                    PublishRecoverySlotStatus(mount,"desktop-failure");
                 return;
             }
-            if (catalogTrial) (void)RequestGuardedScriptRestart({}, script, &catalog);
-            if(slotStarted && !RequestGuardedScriptRestart(guardedBootSlot,script))
-                PublishRecoverySlotStatus(mount,"desktop-failure");
-            return;
         }
         if(slotStarted) {
             KMutexLock(&slotTransition);
@@ -492,7 +503,7 @@ void Worker(void* arg) {
         BrookUpdateHash(reinterpret_cast<const uint8_t*>(identity),96,guardedDesktopIdentityDigest);
         guardedDesktopMount=mount;
         __atomic_store_n(&guardedDesktopBridge,true,__ATOMIC_RELEASE);
-        if(trackSlot)PublishRecoverySlotStatus(mount,"desktop");
+        if(trackSlot)PublishRecoverySlotStatus(mount,degraded?"desktop-degraded":"desktop");
         if(slotStarted || catalogTrial) {
             if (catalogTrial) {
                 KPrintf("GUARD_CATALOG_HEALTH_WAIT id=%lu window_ms=%lu\n",
