@@ -15,13 +15,14 @@ enum { CPU, THREADS, PROCESSES, WAKES, MIX, MEMORY, CONTROL_COUNT };
 enum { TOTAL, WAKE_MEDIAN, WAKE_TAIL, SWITCHES, RUNNABLE, IO_BLOCKED, DEPTH, RAIN, FAIRNESS, METRIC_COUNT };
 enum { CPU_CHART, MEDIAN_CHART, TAIL_CHART, RAIN_CHART, FAIRNESS_CHART, CHART_COUNT, CORE_BARS = CHART_COUNT };
 enum { HISTORY = 60, MAX_CORES = 1024, MAX_WORKERS = 64 * MAX_CORES, MAX_PROCESSES = 256 };
+enum { PRESET_COUNT = 4 };
 enum { SHARE, P50, P99, WAKE_MAX, GAP_MAX, RUN_RATE, BAND_COLUMNS };
 enum { NICE_BANDS = 5, IDLE_BAND = NICE_BANDS, BAND_COUNT, SPAWN_ERROR_COUNT = 24 };
 static const unsigned chart_metric[CHART_COUNT] = {TOTAL, WAKE_MEDIAN, WAKE_TAIL, RAIN, FAIRNESS};
 
 static const char *controls[][5] = {
     {"CPU load", "Target across all cores", "%", "--cpu", "cpu_percent"},
-    {"Total threads", "Log scale · beyond limits", "", "--threads", "threads"},
+    {"Total threads", "Log scale", "", "--threads", "threads"},
     {"Processes", "Distribute threads across subprocesses", "", "--processes", "processes"},
     {"Wakeups", "Per worker, per second", "/s", "--wakeups", "wakes_per_thread_s"},
     {"Mix", "Interactive workers vs batch", "% interactive", "--mix", "interactive_percent"},
@@ -32,8 +33,8 @@ static const char *metrics[] = {
     "Run queue depth", "Rain intensity", "Fairness",
 };
 static const char *units[] = {"%", " µs", " µs", "/s", "", "", "", "%", ""};
-static const char *presets[] = {"calm", "busy", "storm"};
-static const char *preset_labels[] = {"Calm", "Busy desktop", "Storm"};
+static const char *presets[PRESET_COUNT] = {"calm", "busy", "storm", "beyond-limits"};
+static const char *preset_labels[PRESET_COUNT] = {"Calm", "Busy desktop", "Storm", "Beyond limits"};
 
 static const char *priority_ids[] = {"equal", "mostly-normal", "wide-spread"};
 static const char *priority_labels[] = {"Equal", "Mostly normal", "Wide spread"};
@@ -63,11 +64,11 @@ struct Sample {
 };
 
 struct App {
-    GtkWidget *window, *canvas, *frame, *content, *metric_grid, *editor, *state, *toggle;
-    GtkWidget *scales[CONTROL_COUNT], *priority, *process_hint, *pool_summary, *pool_errors;
+    GtkWidget *window, *canvas, *frame, *scroller, *content, *metric_grid, *editor, *state, *toggle;
+    GtkWidget *scales[CONTROL_COUNT], *priority, *process_hint, *thread_hint, *pool_summary, *pool_errors;
     GtkWidget *band_names[BAND_COUNT], *band_values[BAND_COUNT][BAND_COLUMNS];
-    GtkWidget *gap_title, *rate_title;
-    GtkWidget *note, *copy, *chips[3], *values[METRIC_COUNT], *chart[CHART_COUNT], *cores;
+    GtkWidget *gap_title, *rate_title, *fallback_note;
+    GtkWidget *note, *copy, *chips[PRESET_COUNT], *values[METRIC_COUNT], *chart[CHART_COUNT], *cores;
     GtkStyleContext *ink;
     GtkCssProvider *style;
     BrookThemePalette palette;
@@ -80,8 +81,10 @@ struct App {
     GDataInputStream *input, *errors;
     char error_summary[256];
     struct Sample sample;
-    unsigned setup[3][CONTROL_COUNT], active[CONTROL_COUNT], cpus, seconds;
+    unsigned setup[PRESET_COUNT][CONTROL_COUNT], active[CONTROL_COUNT], cpus, seconds;
     unsigned max_threads, max_processes, active_priority, initial_priority;
+    double available_tasks, system_task_cap;
+    char task_cap_source[72];
     double series[CHART_COUNT][HISTORY];
     unsigned samples;
     gboolean described, sampled, waited, eof, errors_eof, stopped, closing, success;
@@ -261,6 +264,10 @@ static gboolean describe(struct App *app)
     app->seconds = count(object, "max_duration_sec", 1800);
     app->max_threads = count(object, "max_threads", MAX_WORKERS);
     app->max_processes = count(object, "max_processes", MAX_PROCESSES);
+    app->available_tasks = number(object, "available_task_slots");
+    app->system_task_cap = number(object, "system_thread_cap");
+    const char *source = string_member(object, "system_thread_cap_source");
+    if (source) g_strlcpy(app->task_cap_source, source, sizeof(app->task_cap_source));
     if (!app->cpus || !app->seconds || app->max_threads < 2 || app->max_processes < 2)
         return FALSE;
     JsonArray *priorities = array_member(object, "priorities");
@@ -496,15 +503,18 @@ static gchar *spawn_failures(const struct Sample *sample)
 static void show_bands(struct App *app)
 {
     const struct Sample *sample = &app->sample;
-    gboolean have_gap = FALSE, have_runs = FALSE;
+    gboolean have_gap = FALSE, have_runs = FALSE, have_fallback = FALSE;
     if (app->sampled) {
         for (unsigned i = 0; i < BAND_COUNT; ++i) {
             const struct Band *band = &sample->bands[i];
             if (!band->present) continue;
             have_gap |= isfinite(band->cell[GAP_MAX]);
             have_runs |= isfinite(band->cell[RUN_RATE]);
+            if (i < NICE_BANDS && priority_band[i] < 0)
+                have_fallback |= band->denied > 0;
         }
     }
+    gtk_widget_set_visible(app->fallback_note, have_fallback);
     set_text(app->gap_title, have_gap ? "Gap max" : "Probe gap");
     set_text(app->rate_title, have_runs ? "Runs/s" : "Steps/s");
     gtk_widget_set_tooltip_text(app->gap_title, have_gap ? "Maximum runnable-to-run interval" :
@@ -520,8 +530,8 @@ static void show_bands(struct App *app)
                 gtk_widget_set_visible(app->band_values[i][j], present);
         }
         g_autofree gchar *title = i == IDLE_BAND ? g_strdup("Idle") :
-            present && band->denied ? g_strdup_printf("%+d · %u→0", priority_band[i], band->denied) :
-            priority_band[i] ? g_strdup_printf("%+d", priority_band[i]) : g_strdup("0");
+            priority_band[i] ? g_strdup_printf("%+d%s", priority_band[i],
+                present && priority_band[i] < 0 && band->denied ? " †" : "") : g_strdup("0");
         set_text(app->band_names[i], title);
         g_autofree gchar *hint = band->denied
             ? g_strdup_printf("%u of %u workers were denied the requested nice and used nice 0",
@@ -575,7 +585,7 @@ static void show_sample(struct App *app)
         "99th-percentile worker wake lateness in this worker pool", "System context switches per second",
         "Runnable processes reported by the kernel", "Tasks in tagged storage waits",
         "Tasks waiting in the scheduler ready queue", "Intensity reported by Glass for presented frames",
-        "Jain fairness index on measured CPU share divided by expected share",
+        "Jain's index of CPU share ÷ expected weight. 1.0 = perfectly fair.",
     };
     for (unsigned i = 0; i < METRIC_COUNT; ++i) {
         double value = app->sampled ? app->sample.metric[i] : NAN;
@@ -583,7 +593,7 @@ static void show_sample(struct App *app)
                                   g_strdup_printf("%.3f", value) : format_value(value, units[i]);
         set_text(app->values[i], label);
         const char *hint = hints[i];
-        if (!isfinite(value))
+        if (!isfinite(value) && i != FAIRNESS)
             hint = i == WAKE_MEDIAN || i == WAKE_TAIL ? "No worker wake samples" : "not exported yet";
         gtk_widget_set_tooltip_text(app->values[i], hint);
     }
@@ -1043,7 +1053,7 @@ static gboolean update_theme(gpointer opaque)
         ".stress .muted, .stress .muted label { color: @stress_muted; }"
         ".stress label.limit { color: @stress_warning; }"
         ".stress scale.limit highlight, .stress scale.limit slider { background: @stress_warning; }"
-        ".stress scale marks.bottom mark:last-child { color: @stress_warning; }"
+        ".stress.compact button.chip { padding: 3px 7px; }"
         ".stress .band-heading { color: @stress_muted; font-size: 11px; }"
         ".stress .band-row { font-size: 12px; }"
         ".stress .title { font-size: 25px; font-weight: 700; }"
@@ -1111,6 +1121,68 @@ static void update_presets(struct App *app)
     }
 }
 
+static double threads_within_capacity(double tasks, unsigned groups)
+{
+    return tasks >= 2. * groups ? floor(tasks - groups) : floor(tasks / 2.);
+}
+
+static double thread_capacity(struct App *app)
+{
+    if (!app->scales[PROCESSES]) return NAN;
+    double tasks = isfinite(app->available_tasks) ? app->available_tasks : app->system_task_cap;
+    return threads_within_capacity(tasks, selected_value(app, PROCESSES));
+}
+
+static void update_thread_hint(struct App *app)
+{
+    if (!app->thread_hint) return;
+    double limit = thread_capacity(app);
+    gboolean beyond = selected_value(app, THREADS) > limit;
+    set_text(app->thread_hint, beyond ? "Beyond limits" : "Log scale");
+    GtkStyleContext *hint = gtk_widget_get_style_context(app->thread_hint);
+    GtkStyleContext *scale = gtk_widget_get_style_context(app->scales[THREADS]);
+    if (beyond) {
+        gtk_style_context_add_class(hint, "limit");
+        gtk_style_context_add_class(scale, "limit");
+    } else {
+        gtk_style_context_remove_class(hint, "limit");
+        gtk_style_context_remove_class(scale, "limit");
+    }
+    const char *source = isfinite(app->available_tasks) ? "available task slots" :
+                         app->task_cap_source[0] ? app->task_cap_source : "reported task ceiling";
+    g_autofree gchar *tip = isfinite(limit) ?
+        g_strdup_printf("About %.0f threads fit with the selected groups, based on %s.", limit, source) :
+        g_strdup("The engine did not report a system thread cap.");
+    gtk_widget_set_tooltip_text(app->scales[THREADS], tip);
+    gtk_widget_set_tooltip_text(app->thread_hint, tip);
+    gtk_widget_queue_draw(app->scales[THREADS]);
+}
+
+static gboolean draw_thread_threshold(GtkWidget *scale, cairo_t *cr, gpointer opaque)
+{
+    struct App *app = opaque;
+    double limit = thread_capacity(app);
+    if (app->max_threads < 2 || !isfinite(limit) || limit > app->max_threads) return FALSE;
+    GdkRectangle track;
+    gtk_range_get_range_rect(GTK_RANGE(scale), &track);
+    gint thumb_left, thumb_right;
+    gtk_range_get_slider_range(GTK_RANGE(scale), &thumb_left, &thumb_right);
+    double half_thumb = (thumb_right - thumb_left) / 2.;
+    double fraction = log2(MAX(1., limit)) / log2(app->max_threads);
+    double x = track.x + half_thumb + fraction * MAX(0., track.width - 2 * half_thumb);
+    double y = track.y + track.height / 2.;
+    uint32_t rgb = app->palette.warm;
+    cairo_save(cr);
+    cairo_set_source_rgb(cr, ((rgb >> 16) & 255) / 255.,
+                         ((rgb >> 8) & 255) / 255., (rgb & 255) / 255.);
+    cairo_set_line_width(cr, 2.);
+    cairo_move_to(cr, x, y - 4.);
+    cairo_line_to(cr, x, y + 4.);
+    cairo_stroke(cr);
+    cairo_restore(cr);
+    return FALSE;
+}
+
 static void update_process_hint(struct App *app)
 {
     if (!app->process_hint) return;
@@ -1133,13 +1205,10 @@ static void scale_changed(GtkRange *range, gpointer opaque)
     unsigned count = selected_value(app, index);
     g_autofree gchar *value = format_value(count, controls[index][2]);
     set_text(label, value);
-    if (index == THREADS) {
-        GtkStyleContext *context = gtk_widget_get_style_context(GTK_WIDGET(range));
-        if (count > 4 * app->cpus) gtk_style_context_add_class(context, "limit");
-        else gtk_style_context_remove_class(context, "limit");
-    }
-    if (index == THREADS || index == PROCESSES)
+    if (index == THREADS || index == PROCESSES) {
         update_process_hint(app);
+        update_thread_hint(app);
+    }
     if (app->scales[MEMORY]) {
         if (app->runner && (index == THREADS || index == PROCESSES))
             app->topology_ready_us = g_get_monotonic_time() + 180000;
@@ -1165,15 +1234,6 @@ static void priority_changed(GtkComboBox *box, gpointer opaque)
 {
     (void)box;
     queue_effort(opaque);
-}
-
-static void thread_marks(GtkScale *scale, double maximum, gboolean compact)
-{
-    gtk_scale_clear_marks(scale);
-    for (unsigned tick = 0; tick < (unsigned)ceil(maximum); ++tick)
-        gtk_scale_add_mark(scale, tick, GTK_POS_BOTTOM, tick == 0 && !compact ? "1" : NULL);
-    gtk_scale_add_mark(scale, maximum, GTK_POS_BOTTOM,
-                       compact ? NULL : "<small>Beyond limits</small>");
 }
 
 static GtkWidget *make_effort(struct App *app)
@@ -1207,20 +1267,21 @@ static GtkWidget *make_effort(struct App *app)
         GtkWidget *name = label(controls[i][0], 0, NULL);
         GtkWidget *scale = gtk_scale_new_with_range(GTK_ORIENTATION_HORIZONTAL,
                                                   i == PROCESSES ? 1 : 0, max[i], i == THREADS ? .04 : 1);
-        if (i == THREADS) thread_marks(GTK_SCALE(scale), max[i], FALSE);
+        if (i == THREADS)
+            g_signal_connect_after(scale, "draw", G_CALLBACK(draw_thread_threshold), app);
         gtk_scale_set_draw_value(GTK_SCALE(scale), FALSE);
         gtk_widget_set_hexpand(scale, TRUE);
         gtk_widget_set_size_request(scale, 80, 25);
         atk_object_set_name(gtk_widget_get_accessible(scale), controls[i][0]);
         app->scales[i] = scale;
         GtkWidget *value = label("—", 1, "measure");
-        GtkWidget *hint = label(controls[i][1], 0, i == THREADS ? "limit" : "muted");
+        GtkWidget *hint = label(controls[i][1], 0, "muted");
+        if (i == THREADS) app->thread_hint = hint;
         if (i == PROCESSES) app->process_hint = hint;
         gtk_label_set_ellipsize(GTK_LABEL(hint), PANGO_ELLIPSIZE_END);
         gtk_label_set_max_width_chars(GTK_LABEL(hint), 34);
         const char *description = controls[i][1];
         if (i == MEMORY) description = "Set before starting a run. Limited to half of available RAM.";
-        if (i == THREADS) description = "Logarithmic steps. The amber upper range deliberately tests beyond normal limits.";
         gtk_widget_set_tooltip_text(scale, description);
         g_object_set_data(G_OBJECT(scale), "index", GUINT_TO_POINTER(i));
         g_object_set_data(G_OBJECT(scale), "value-label", value);
@@ -1238,6 +1299,7 @@ static GtkWidget *make_effort(struct App *app)
     gtk_grid_attach(GTK_GRID(grid), gpu, 1, CONTROL_COUNT, 1, 1);
     gtk_grid_attach(GTK_GRID(grid), label("Later", 1, "muted"), 2, CONTROL_COUNT, 1, 1);
     gtk_box_pack_start(GTK_BOX(box), grid, FALSE, FALSE, 0);
+    update_thread_hint(app);
     return box;
 }
 
@@ -1262,7 +1324,7 @@ static void chart_allocation(GtkWidget *widget, GtkAllocation *allocation, gpoin
         margins(app->frame, 20, compact ? 8 : 13);
         gtk_box_set_spacing(GTK_BOX(app->content), compact ? 6 : 10);
         gtk_grid_set_row_spacing(GTK_GRID(app->metric_grid), compact ? 2 : 4);
-        thread_marks(GTK_SCALE(app->scales[THREADS]), log2(MAX(app->max_threads, 2u)), compact);
+        gtk_scrolled_window_set_overlay_scrolling(GTK_SCROLLED_WINDOW(app->scroller), !compact);
         for (unsigned i = 0; i < CONTROL_COUNT; ++i)
             gtk_widget_set_size_request(app->scales[i], 80, compact ? 20 : 25);
     }
@@ -1350,6 +1412,11 @@ static GtkWidget *make_bands(struct App *app)
             gtk_grid_attach(GTK_GRID(grid), value, column + 1, band + 2, 1, 1);
         }
     }
+    app->fallback_note = label("† Elevated priority was not permitted. Those workers ran at nice 0.",
+                               0, "muted");
+    margins(app->fallback_note, 12, 4);
+    gtk_widget_set_no_show_all(app->fallback_note, TRUE);
+    gtk_box_pack_start(GTK_BOX(card), app->fallback_note, FALSE, FALSE, 0);
     return card;
 }
 
@@ -1369,7 +1436,12 @@ static int self_test(void)
     g_assert_cmpuint(app.setup[1][CPU], ==, 55);
     g_assert_cmpuint(app.max_threads, ==, app.cpus * 64);
     g_assert_cmpuint(app.max_processes, ==, MAX_PROCESSES);
-    g_assert_cmpuint(app.setup[2][THREADS], <=, app.max_threads);
+    g_assert_cmpuint(app.setup[2][THREADS], >=, 4 * app.cpus);
+    g_assert_cmpuint(app.setup[2][PROCESSES], ==, MIN(8u, app.setup[2][THREADS]));
+    g_assert_cmpuint(app.setup[3][THREADS], ==, app.max_threads);
+    g_assert_cmpfloat(threads_within_capacity(8., 3), ==, 5.);
+    g_assert_cmpfloat(threads_within_capacity(5., 4), ==, 2.);
+    g_assert_true(isnan(threads_within_capacity(NAN, 4)));
     struct Sample sample;
     g_assert_true(parse_sample("{\"reason\":\"stopped\",\"elapsed_sec\":1.25,"
         "\"cpu_percent\":4.5,\"rain_intensity\":0.7,\"run_queue_depth\":null,"
@@ -1417,11 +1489,11 @@ int main(int argc, char **argv)
     g_set_prgname("org.brook.GlassStress");
     gtk_init(&argc, &argv);
     signal(SIGPIPE, SIG_IGN);
-    struct App app = { .selection = G_MAXUINT64 };
+    struct App app = { .selection = G_MAXUINT64, .available_tasks = NAN, .system_task_cap = NAN };
     app.described = describe(&app);
     app.window = gtk_window_new(GTK_WINDOW_TOPLEVEL);
     gtk_window_set_title(GTK_WINDOW(app.window), "Stress");
-    gtk_window_set_default_size(GTK_WINDOW(app.window), 760, 730);
+    gtk_window_set_default_size(GTK_WINDOW(app.window), 760, 750);
     GdkGeometry minimum = {.min_width = 560, .min_height = 420};
     gtk_window_set_geometry_hints(GTK_WINDOW(app.window), NULL, &minimum, GDK_HINT_MIN_SIZE);
     GdkVisual *rgba = gdk_screen_get_rgba_visual(gtk_widget_get_screen(app.window));
@@ -1442,6 +1514,7 @@ int main(int argc, char **argv)
     margins(app.frame, 20, 13);
     gtk_overlay_add_overlay(GTK_OVERLAY(overlay), app.frame);
     GtkWidget *scroller = gtk_scrolled_window_new(NULL, NULL);
+    app.scroller = scroller;
     gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(scroller), GTK_POLICY_NEVER, GTK_POLICY_AUTOMATIC);
     GtkWidget *content = gtk_box_new(GTK_ORIENTATION_VERTICAL, 10);
     app.content = content;

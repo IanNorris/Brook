@@ -8,8 +8,11 @@ the controls and readout show the effective group cap when the request is
 higher. Select Equal, Mostly normal or Wide
 spread to choose how work is distributed across priorities. Threads,
 Processes and Priority changes replace the reaped worker pool while keeping
-the run's original 30-minute cap. Memory stays fixed for that run. The amber
-end of the threads control is intended for testing operating-system limits.
+the run's original 30-minute cap. Memory stays fixed for that run. When the
+engine reports available task slots or a system ceiling, an amber mark
+shows the estimated thread boundary for the selected number of groups.
+The hint turns amber when the selection exceeds that boundary. Beyond
+limits selects the maximum request and can still fit on an unconstrained host.
 
 The live readout charts system CPU, wake latency, applied rain and the
 weight-normalised fairness index over up to a minute. CPU bars are ordered
