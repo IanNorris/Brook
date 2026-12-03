@@ -367,6 +367,34 @@ struct SnipToastTimer {
     }
 };
 
+// The toast's parts and what a click on each launches. Edit (and the
+// thumbnail) opens the file in Photos' markup mode, Open views it; without
+// Photos both open the Screenshots folder in Files. A failed save has no
+// actions (the caller passes actionable = false).
+enum class SnipToastPart : uint8_t { None, Thumb, Open, Edit };
+enum class SnipToastLaunch : uint8_t { None, ViewFile, EditFile, OpenFolder };
+// Laid out by the chrome builder (ChromeSnipToastLayoutFor), in the same
+// coordinates as the pointer.
+struct SnipToastHits {
+    DesktopRect panel{}, thumb{}, open{}, edit{};
+};
+inline SnipToastPart SnipToastHit(const SnipToastHits& h, int32_t x, int32_t y, bool actionable) {
+    if (!actionable || !h.panel.contains(x, y)) return SnipToastPart::None;
+    if (h.edit.contains(x, y)) return SnipToastPart::Edit;
+    if (h.open.contains(x, y)) return SnipToastPart::Open;
+    if (h.thumb.contains(x, y)) return SnipToastPart::Thumb;
+    return SnipToastPart::None;
+}
+inline SnipToastLaunch SnipToastLaunchFor(SnipToastPart part, bool photos, bool files) {
+    if (part == SnipToastPart::None) return SnipToastLaunch::None;
+    if (photos) return part == SnipToastPart::Open ? SnipToastLaunch::ViewFile : SnipToastLaunch::EditFile;
+    return files ? SnipToastLaunch::OpenFolder : SnipToastLaunch::None;
+}
+// The button drawn hot for a hovered part: the thumbnail lights Edit.
+inline SnipToastPart SnipToastHotButton(SnipToastPart hover) {
+    return hover == SnipToastPart::Thumb ? SnipToastPart::Edit : hover;
+}
+
 // Broken-down time of seconds since 1970-01-01 (civil-from-days).
 struct SnipCivilTime { unsigned year, month, day, hour, minute, second; };
 inline SnipCivilTime SnipCivil(uint64_t seconds) {

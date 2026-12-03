@@ -186,8 +186,10 @@ void Worker(void*) {
             continue;
         }
         if (job.open) {
-            const int r = job.folder ? WmOpenFolderInFiles(job.openPath) : WmOpenInPhotos(job.openPath);
-            if (r) KPrintf("snip: opening %s in %s failed (%d)\n", job.openPath, job.folder ? "Files" : "Photos", r);
+            const int r = job.folder ? WmOpenFolderInFiles(job.openPath)
+                          : job.edit ? WmEditInPhotos(job.openPath) : WmOpenInPhotos(job.openPath);
+            if (r) KPrintf("snip: opening %s in %s failed (%d)\n", job.openPath,
+                           job.folder ? "Files" : job.edit ? "Photos (edit)" : "Photos", r);
             continue;
         }
         SnipSaveResult result{};
@@ -242,15 +244,21 @@ bool SnipSubmit(const SnipSaveJob& job) {
     return false;
 }
 
-bool SnipOpenInPhotos(const char* path, bool folder) {
+namespace {
+bool EnqueueLaunch(const char* path, bool folder, bool edit) {
     SnipSaveJob job{};
     job.open = true;
     job.folder = folder;
+    job.edit = edit && !folder;
     uint32_t n = 0;
     while (path && path[n] && n + 1 < sizeof(job.openPath)) { job.openPath[n] = path[n]; ++n; }
     job.openPath[n] = 0;
     return n && Enqueue(job);
 }
+} // namespace
+
+bool SnipOpenInPhotos(const char* path, bool folder) { return EnqueueLaunch(path, folder, false); }
+bool SnipEditInPhotos(const char* path) { return EnqueueLaunch(path, false, true); }
 
 bool SnipTakeResult(SnipSaveResult* out) {
     bool have = false;

@@ -12,6 +12,7 @@
 ChromeStyle WmChromeStyle();
 const ChromeFontSet& WmChromeFonts();
 
+static bool SnipToastActivate(SnipToastPart part, uint64_t now); // the toast section, below
 namespace {
 enum class SnipPhase : uint8_t { Off, Freezing, Open, Outro };
 enum class SnipKind : uint8_t { Overlay, SaveFull, SaveRect, SaveWindow };
@@ -59,7 +60,8 @@ struct SnipRuntime {
     uint32_t pendingThumbW = 0, pendingThumbH = 0;
     SnipToastTimer toast;
     uint64_t toastRevision = 1, toastHideStart = 0;
-    bool toastHiding = false, toastOk = false, toastPhotos = false, toastFiles = false, toastHover = false, toastOpenHover = false, toastButton = false;
+    bool toastHiding = false, toastOk = false, toastPhotos = false, toastFiles = false, toastHover = false, toastButton = false;
+    SnipToastPart toastPart = SnipToastPart::None; // under the pointer
     char toastTitle[40]{}, toastDetail[64]{}, toastPath[192]{};
     DesktopRect toastPanel{};  // in primary-view coordinates, as last placed
     ChromeSnipToastLayout toastLayout{};
@@ -74,7 +76,7 @@ void SnipSetPhase(SnipPhase phase) {
 }
 
 // Debug requests, queued by the debug channel and run on the compositor thread.
-enum class SnipDebugOp : uint8_t { None, Open, Full, Region, Window, Drag, Hover, Capture, Cancel, Slow };
+enum class SnipDebugOp : uint8_t { None, Open, Full, Region, Window, Drag, Hover, Capture, Cancel, Slow, Toast };
 struct SnipDebugRequest { SnipDebugOp op; int32_t a, b, c, d; };
 SpinLock g_snipDebugLock;
 SnipDebugRequest g_snipDebugQueue[8];
@@ -108,7 +110,7 @@ void SnipToastShow(bool ok, const char* title, const char* detail, const char* p
     strncpy(g_snip.toastDetail, detail, sizeof(g_snip.toastDetail) - 1);
     g_snip.toastPath[0] = 0;
     if (path) strncpy(g_snip.toastPath, path, sizeof(g_snip.toastPath) - 1);
-    // Open: the file in Photos, else its folder in Files, else no action.
+    // Edit and Open: the file in Photos, else its folder in Files, else no action.
     g_snip.toastPhotos = ok && path && WmProgramAvailable(WmPhotosProgram);
     g_snip.toastFiles = ok && path && !g_snip.toastPhotos && WmProgramAvailable(WmFilesProgram);
     g_snip.toast.Show(ApicTickCount());
@@ -365,6 +367,7 @@ void SnipRunDebug(const SnipDebugRequest& q, uint64_t now) {
         break;
     case SnipDebugOp::Cancel: if (open) SnipApply(SnipResult{SnipAction::Cancel, {}, true}, now); break;
     case SnipDebugOp::Slow: g_snip.slow = q.a >= 1 && q.a <= 100 ? uint32_t(q.a) : 1; break;
+    case SnipDebugOp::Toast: (void)SnipToastActivate(SnipToastPart(q.a), now); break;
     }
 }
 } // namespace
@@ -437,7 +440,7 @@ static bool SnipToastSurface(uint32_t sw, uint32_t sh, WmShellSurface& out, uint
     const uint32_t bottom = WmTaskbarHidden() ? sh : WmDesktopHeight(sh);
     auto layout = ChromeSnipToastLayoutFor(style, sw, bottom, g_snip.thumbW, g_snip.thumbH);
     const int32_t slide = SnipToastSlide(ApicTickCount());
-    layout.panel.y += slide; layout.thumb.y += slide; layout.open.y += slide;
+    layout.panel.y += slide; layout.thumb.y += slide; layout.open.y += slide; layout.edit.y += slide;
     if (layout.panel.x < 0 || layout.panel.y < 0) return false;
     g_snip.toastLayout = layout;
     g_snip.toastPanel = layout.panel;
@@ -446,20 +449,19 @@ static bool SnipToastSurface(uint32_t sw, uint32_t sh, WmShellSurface& out, uint
     constexpr uint64_t prime = 0x100000001b3ull;
     uint64_t h = 0xcbf29ce484222325ull;
     auto mix = [&](uint64_t v) { h = (h ^ v) * prime; };
-    mix(g_snip.toastRevision); mix(uint64_t(slide)); mix(g_snip.toastOpenHover);
+    mix(g_snip.toastRevision); mix(uint64_t(slide)); mix(uint64_t(g_snip.toastPart));
     mix(WmDesktopMetrics().percent); mix(WmBackdropStyleVersion()); mix(style.P().accent); mix(style.P().launcher);
     *key = h ? h : 1;
     return true;
 }
 
-static void SnipDrawToast(uint32_t* base, uint32_t stride, uint32_t w, uint32_t h, int32_t mx, int32_t my) {
+static void SnipDrawToast(uint32_t* base, uint32_t stride, uint32_t w, uint32_t h, int32_t, int32_t) {
     const ChromeStyle style = WmChromeStyle();
     const auto& l = g_snip.toastLayout;
     ChromeListStorage<96, 512> storage;
     auto list = ChromeListOn(storage);
     const ChromeSnipToastModel model{g_snip.toastTitle, g_snip.toastDetail, SnipToastOpenable()};
-    ChromeBuildSnipToast(l, model, g_snip.toastOpenHover ? l.open.x + 1 : mx, g_snip.toastOpenHover ? l.open.y + 1 : my,
-                         style, list);
+    ChromeBuildSnipToast(l, model, g_snip.toastPart, style, list);
     ChromeExecute(list, {base, stride, w, h}, WmChromeFonts());
     // The thumbnail, opaque (the material alpha is applied only to clear pixels).
     for (int y = 0; y < l.thumb.h && y < int(g_snip.thumbH); ++y) {
@@ -473,6 +475,26 @@ static void SnipDrawToast(uint32_t* base, uint32_t stride, uint32_t w, uint32_t 
     }
 }
 
+// Launches a toast action on the snip worker (never on this thread): Edit and
+// the thumbnail open Photos' markup mode, Open views the file; without Photos
+// both open the folder in Files. True: launched, and the toast slides away.
+static bool SnipToastActivate(SnipToastPart part, uint64_t now) {
+    if (!g_snip.toast.visible || !SnipToastOpenable()) return false;
+    bool launched = false;
+    switch (SnipToastLaunchFor(part, g_snip.toastPhotos, g_snip.toastFiles)) {
+    case SnipToastLaunch::None: return false;
+    case SnipToastLaunch::ViewFile: launched = SnipOpenInPhotos(g_snip.toastPath); break;
+    case SnipToastLaunch::EditFile: launched = SnipEditInPhotos(g_snip.toastPath); break;
+    case SnipToastLaunch::OpenFolder: launched = SnipOpenInPhotos(SnipDirectory, true); break;
+    }
+    if (launched && !g_snip.toastHiding) {
+        g_snip.toastHiding = true;
+        g_snip.toastHideStart = now;
+        CompositorMarkDirty();
+    }
+    return launched;
+}
+
 // Pointer events over the toast (primary-view coordinates). True: consumed.
 static bool SnipToastPointer(DesktopPointerEvent kind, uint32_t button, int32_t x, int32_t y) {
     if (g_snip.toastButton && kind == DesktopPointerEvent::Up) { g_snip.toastButton = false; return true; }
@@ -482,18 +504,12 @@ static bool SnipToastPointer(DesktopPointerEvent kind, uint32_t button, int32_t 
         g_snip.toastHover = over;
         g_snip.toast.Hover(over, now);
     }
-    const bool openHover = over && SnipToastOpenable() && (g_snip.toastLayout.open.contains(x, y) ||
-                                                      g_snip.toastLayout.thumb.contains(x, y));
-    if (openHover != g_snip.toastOpenHover) { g_snip.toastOpenHover = openHover; ++g_snip.toastRevision; CompositorMarkDirty(); }
+    const SnipToastPart part = over ? SnipToastHit(g_snip.toastLayout, x, y, SnipToastOpenable()) : SnipToastPart::None;
+    if (part != g_snip.toastPart) { g_snip.toastPart = part; ++g_snip.toastRevision; CompositorMarkDirty(); }
     if (!over) return false;
     if (kind == DesktopPointerEvent::Down) {
         g_snip.toastButton = true;
-        if (button == 0 && openHover) {
-            if (g_snip.toastPhotos ? SnipOpenInPhotos(g_snip.toastPath) : SnipOpenInPhotos(SnipDirectory, true)) {
-                g_snip.toastHiding = true;
-                g_snip.toastHideStart = now;
-            }
-        }
+        if (button == 0) (void)SnipToastActivate(part, now);
     }
     return kind != DesktopPointerEvent::Move;
 }
@@ -525,7 +541,8 @@ static void CompositorSnipTick(uint64_t now) {
         if (g_snip.toastHiding && SnipTime(g_snip.toastHideStart, now) - g_snip.toastHideStart >= SnipMotion::ToastFadeMs) {
             g_snip.toast.Hide();
             g_snip.toastHiding = false;
-            g_snip.toastHover = g_snip.toastOpenHover = false;
+            g_snip.toastHover = false;
+            g_snip.toastPart = SnipToastPart::None;
             g_snip.toastPanel = {};
             CompositorMarkDirty();
             SnipPublishStatus();
@@ -693,7 +710,8 @@ struct SnipJson {
 } // namespace
 
 // "bridge snip status | open [window] | full | region X Y W H | window ID |
-//  drag X0 Y0 X1 Y1 | hover X Y | capture | cancel | slow N". Requests run on
+//  drag X0 Y0 X1 Y1 | hover X Y | capture | cancel | slow N |
+//  toast open|edit|thumb" (toast: click that part of the visible toast). Requests run on
 // the next compositor frame; status answers at once.
 static void SnipReply(const char* text) { if (!g_snipQuiet) DebugChannelSend(text); }
 
@@ -744,6 +762,7 @@ bool CompositorSnipDebugCommand(const char* cmd) {
         {"open", SnipDebugOp::Open, 0}, {"full", SnipDebugOp::Full, 0}, {"region", SnipDebugOp::Region, 4},
         {"window", SnipDebugOp::Window, 1}, {"drag", SnipDebugOp::Drag, 4}, {"hover", SnipDebugOp::Hover, 2},
         {"capture", SnipDebugOp::Capture, 0}, {"cancel", SnipDebugOp::Cancel, 0}, {"slow", SnipDebugOp::Slow, 1},
+        {"toast", SnipDebugOp::Toast, 1},
     };
     SnipDebugRequest q{};
     for (const auto& v : verbs) {
@@ -753,6 +772,15 @@ bool CompositorSnipDebugCommand(const char* cmd) {
             // "open" or "open window".
             if (count > 2 || (count == 2 && strcmp(words[1], "window"))) break;
             q.a = count == 2 ? 1 : 0;
+            break;
+        }
+        if (v.op == SnipDebugOp::Toast) {
+            // "toast open|edit|thumb".
+            const SnipToastPart part = count != 2 ? SnipToastPart::None : !strcmp(words[1], "open") ? SnipToastPart::Open
+                                     : !strcmp(words[1], "edit") ? SnipToastPart::Edit
+                                     : !strcmp(words[1], "thumb") ? SnipToastPart::Thumb : SnipToastPart::None;
+            if (part == SnipToastPart::None) q.op = SnipDebugOp::None;
+            q.a = int32_t(part);
             break;
         }
         if (count != v.args + 1) { q.op = SnipDebugOp::None; break; }
