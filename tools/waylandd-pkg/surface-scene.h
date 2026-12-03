@@ -271,6 +271,8 @@ static int surface_tree_commit(struct brook_surface *s,struct brook_image *image
     int result=bt_commit(&s->tree,view);view_unref(view);return result;
 }
 static void surface_unmap(struct brook_surface *s) {
+    glass_body_clear(s);
+    s->glass_body_window_identity = 0;
     pointer_constraints_unmap(s,0);
     seat_clients_unmap_surface(s);
     if (s->role==4) xwayland_native_unmapped(s);

@@ -29,6 +29,7 @@
 #include "syscall_strace.h"
 #include "syscall_dispatch.h"
 #include "syscall_handlers.h"
+#include "../../shared/brook_glass_body.h"
 #include "../../shared/shutdown_inhibit_abi.h"
 #include "../../shared/wm_input_abi.h"
 #include "../../shared/input_preferences.h"
@@ -645,6 +646,7 @@ void SyscallTableInit()
     g_syscallTable[BROOK_SYS_INPUT_PREFERENCES] = sys_brook_input_preferences;
     g_syscallTable[0xB28]                = sys_brook_wm_exclude_capture;
     g_syscallTable[0xB2C]                = sys_brook_wm_set_content_process;
+    g_syscallTable[BROOK_SYS_WM_GLASS_BODY] = sys_brook_wm_glass_body;
     g_syscallTable[0xB2B]                = sys_brook_wm_set_nv_layer;
     g_syscallTable[BROOK_SYS_GPU_OUTPUT_ALLOC] = sys_brook_gpu_output_alloc;
     g_syscallTable[BROOK_SYS_GPU_BUFFER_TRY_CPU_READ] = sys_brook_gpu_buffer_try_cpu_read;

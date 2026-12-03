@@ -514,6 +514,8 @@ int64_t sys_brook_wm_present_gres(uint64_t wmId, uint64_t gres,
                                   uint64_t, uint64_t);
 int64_t sys_brook_wm_place_window(uint64_t window, uint64_t incarnation,
                                   uint64_t x, uint64_t y, uint64_t flags, uint64_t reserved);
+int64_t sys_brook_wm_glass_body(uint64_t op, uint64_t version, uint64_t window,
+                                 uint64_t incarnation, uint64_t flags, uint64_t reserved);
 int64_t sys_brook_wm_window_state(uint64_t window, uint64_t incarnation,
                                   uint64_t output, uint64_t size,
                                   uint64_t flags, uint64_t reserved);

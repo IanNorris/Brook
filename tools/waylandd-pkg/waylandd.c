@@ -53,6 +53,8 @@
 #include "xdg-decoration-server-protocol.h"
 #include "kde-server-decoration-server-protocol.h"
 #include "viewporter-server-protocol.h"
+#include "brook-glass-material-v1-server-protocol.h"
+#include "brook_glass_body.h"
 #include "fractional-scale-server-protocol.h"
 #include "brook_desktop_scale.h"
 #include "dmabuf-layout.h"
@@ -495,6 +497,10 @@ struct brook_surface {
     int role; /* permanent: 1=xdg, 2=subsurface, 3=cursor, 4=Xwayland */
     struct wl_resource *resource;
     struct wl_resource *fractional_scale;
+    struct wl_resource *glass_body_resource;
+    uint64_t glass_body_window_identity;
+    uint32_t glass_body_flags, glass_body_pending, glass_body_effective;
+    int glass_body_staged;
     unsigned output_index, output_mask, entered_outputs;
     uint32_t preferred_scale, preferred_scale120;
     uint32_t rendered_scale;
@@ -875,6 +881,7 @@ static int nv_layer_candidate(const struct brook_surface *s,const struct brook_d
 static struct brook_image *nv_layer_image(struct brook_buffer *buffer,int *uncertain);
 /* VFB rewrites that waited for a renderer capture, and those forced after the wait (status file). */
 static unsigned long long g_source_write_waits, g_source_write_forced;
+#include "glass-body.h"
 #include "surface-scene.h"
 static struct brook_image *intel_dmabuf_snapshot(const struct brook_dmabuf_buffer *db,int *uncertain);
 static struct brook_image *intel_dmabuf_defer(struct brook_buffer *buffer);
@@ -1783,6 +1790,7 @@ static void surface_commit(struct wl_client *c,struct wl_resource *r) {
         if (damage_valid) published=surface_repaint_damage(s,&changed);
         else published=surface_repaint(s);
     }
+    if (committed > 0 && published) glass_body_commit(s, image != NULL);
     /* Window geometry (the CSD shadow margin) places overlaid captions, and
      * the client's strip colours them. */
     if (committed>0 && s->xdg_toplevel && s->deco_sent_mode==2) {
@@ -1848,6 +1856,10 @@ static const struct wl_surface_interface surface_impl = {
 static void surface_destroy_userdata(struct wl_resource *r) {
     struct brook_surface *s = wl_resource_get_user_data(r);
     if (!s) return;
+    if (s->glass_body_resource) {
+        wl_resource_set_user_data(s->glass_body_resource, NULL);
+        s->glass_body_resource = NULL;
+    }
     idle_inhibit_surface_destroyed(s);
     pointer_constraints_unmap(s,1);
     pointer_region_clear(&s->input_region);pointer_region_clear(&s->pending_input_region);
@@ -1912,6 +1924,82 @@ static void surface_destroy_userdata(struct wl_resource *r) {
     s->resource=NULL;
     bt_destroy(&s->tree);
     if (repaint_parent) surface_repaint(repaint_parent);
+}
+
+static void glass_resource_destroy_req(struct wl_client *client, struct wl_resource *resource)
+{
+    (void)client;
+    wl_resource_destroy(resource);
+}
+
+static void glass_body_resource_destroyed(struct wl_resource *resource)
+{
+    struct brook_surface *s = wl_resource_get_user_data(resource);
+    if (!s) return;
+    s->glass_body_resource = NULL;
+    glass_body_clear(s);
+}
+
+static void glass_body_set(struct wl_client *client, struct wl_resource *resource,
+                           uint32_t material, uint32_t rain)
+{
+    (void)client;
+    struct brook_surface *s = wl_resource_get_user_data(resource);
+    if (!s) return; /* The wl_surface was already destroyed. */
+    if (rain > 1 || material > BROOK_GLASS_SURFACE_V1_MATERIAL_GLASS ||
+        (rain && material != BROOK_GLASS_SURFACE_V1_MATERIAL_GLASS)) {
+        wl_resource_post_error(resource, BROOK_GLASS_SURFACE_V1_ERROR_INVALID_MATERIAL,
+                               "invalid Glass material or rain flag");
+        return;
+    }
+    s->glass_body_pending = material == BROOK_GLASS_SURFACE_V1_MATERIAL_GLASS
+                          ? BROOK_GLASS_BODY_MATERIAL | (rain ? BROOK_GLASS_BODY_RAIN : 0u) : 0u;
+    s->glass_body_staged = 1;
+}
+
+static const struct brook_glass_surface_v1_interface glass_body_impl = {
+    .destroy = glass_resource_destroy_req,
+    .set_material = glass_body_set,
+};
+
+static void glass_manager_get_surface(struct wl_client *client, struct wl_resource *resource,
+                                      uint32_t id, struct wl_resource *surface)
+{
+    if (!surface || wl_resource_get_client(surface) != client ||
+        !wl_resource_instance_of(surface, &wl_surface_interface, &surface_impl)) {
+        wl_resource_post_error(resource, BROOK_GLASS_MATERIAL_V1_ERROR_INVALID_SURFACE,
+                               "expected the client's own wl_surface");
+        return;
+    }
+    struct brook_surface *s = wl_resource_get_user_data(surface);
+    if (!s || s->resource != surface) {
+        wl_resource_post_error(resource, BROOK_GLASS_MATERIAL_V1_ERROR_INVALID_SURFACE,
+                               "wl_surface is no longer live");
+        return;
+    }
+    if (s->glass_body_resource) {
+        wl_resource_post_error(resource, BROOK_GLASS_MATERIAL_V1_ERROR_ALREADY_EXISTS,
+                               "wl_surface already has a Glass material object");
+        return;
+    }
+    struct wl_resource *body = wl_resource_create(client, &brook_glass_surface_v1_interface, 1, id);
+    if (!body) { wl_client_post_no_memory(client); return; }
+    s->glass_body_resource = body;
+    wl_resource_set_implementation(body, &glass_body_impl, s, glass_body_resource_destroyed);
+    brook_glass_surface_v1_send_state(body, BROOK_GLASS_BODY_NONE);
+}
+
+static const struct brook_glass_material_v1_interface glass_manager_impl = {
+    .destroy = glass_resource_destroy_req,
+    .get_surface = glass_manager_get_surface,
+};
+
+static void glass_manager_bind(struct wl_client *client, void *data, uint32_t version, uint32_t id)
+{
+    (void)data;
+    struct wl_resource *manager = wl_resource_create(client, &brook_glass_material_v1_interface, version, id);
+    if (!manager) { wl_client_post_no_memory(client); return; }
+    wl_resource_set_implementation(manager, &glass_manager_impl, NULL, NULL);
 }
 
 /* ---------------- wl_compositor ---------------- */
@@ -6474,6 +6562,7 @@ int main(int argc, char **argv)
     if (!wl_global_create(g_display,&zwp_relative_pointer_manager_v1_interface,1,NULL,relative_manager_bind)) return 1;
     if (!wl_global_create(g_display,&zwp_pointer_constraints_v1_interface,1,NULL,pointer_constraints_bind)) return 1;
     if (!wl_global_create(g_display, &brook_capture_manager_v1_interface, 1, NULL, capture_manager_bind)) return 1;
+    if (!wl_global_create(g_display, &brook_glass_material_v1_interface, 1, NULL, glass_manager_bind)) return 1;
     if (!wl_global_create(g_display,&zwp_idle_inhibit_manager_v1_interface,1,NULL,idle_manager_bind)) return 1;
     if (!wl_global_create(g_display, &zwp_text_input_manager_v3_interface, 1, NULL, text_input_manager_bind)) return 1;
     if (!wl_global_create(g_display, &wl_output_interface, 4, NULL, output_bind)) return 1;
@@ -6540,6 +6629,7 @@ int main(int argc, char **argv)
             }
             wl_display_flush_clients(g_display);
             waylandd_status_write(sock);
+            glass_body_poll();
             xwayland_pump();
             if (g_trace_frames) {
                 uint32_t now = g_now_ms();

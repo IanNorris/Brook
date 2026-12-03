@@ -12,6 +12,7 @@
 // blitting client areas to draw the window decorations.
 
 #include "window.h"
+#include "../../shared/brook_glass_body.h"
 #include "nv_layer.h"
 #include "nv_gsp_live.h"
 #include "nv_gpu_telemetry.h"
@@ -3674,6 +3675,33 @@ uint64_t WmWindowCreationIdentity(Process* proc, uint32_t wmId)
     VfbGuard guard;
     const Window* w = WmFindWindowById(proc, wmId);
     return w ? w->creationIdentity : 0;
+}
+
+int WmSetOwnedGlassBody(Process* proc, uint32_t wmId, uint64_t incarnation, uint32_t flags)
+{
+    if (!incarnation || !brook_glass_body_flags_valid(flags)) return -22;
+    {
+        VfbGuard guard;
+        auto* window = WmFindWindowById(proc, wmId);
+        if (!window || window->creationIdentity != incarnation) return -116;
+        if (window->glassBodyFlags == flags) return 0;
+        window->glassBodyFlags = static_cast<uint8_t>(flags);
+        ++window->glassBodyRevision;
+        window->glassBodyRenderer = 0;
+        CompositorMarkSceneChanged();
+    }
+    CompositorWake();
+    return 0;
+}
+
+int WmOwnedGlassBodyStatus(Process* proc, uint32_t wmId, uint64_t incarnation, uint64_t renderer)
+{
+    VfbGuard guard;
+    const auto* window = WmFindWindowById(proc, wmId);
+    if (!incarnation || !window || window->creationIdentity != incarnation) return -116;
+    if (!window->glassBodyFlags) return BROOK_GLASS_BODY_NONE;
+    return renderer && window->glassBodyRenderer == renderer
+        ? BROOK_GLASS_BODY_EFFECTIVE : BROOK_GLASS_BODY_OPAQUE;
 }
 
 bool WmGpuSourceProviderMatches(uint32_t window,uint64_t incarnation,uint32_t pid,uint64_t providerIncarnation)

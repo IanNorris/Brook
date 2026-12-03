@@ -201,6 +201,9 @@ struct Window
 {
     const DesktopMetrics* metrics; // Immutable decoration geometry for this window.
     uint64_t    creationIdentity; // Monotonic identity across reused window slots.
+    uint64_t    glassBodyRevision;
+    uint64_t    glassBodyRenderer;
+    uint8_t     glassBodyFlags;
     // Pointer-lock engagement (g_vfbLock). A capture revoked by the user or WM
     // (Super, Ctrl+Alt+Esc, focus/launcher/minimise) disengages the window; only
     // a physical primary press delivered to its client area re-engages it.
@@ -838,6 +841,8 @@ uint64_t WmPointerHoverIdentity();
 uint64_t WmPointerHoverIdentityOf(Process* proc);
 // Creation identity of `proc`'s window `wmId`, or 0 when it owns no such window.
 uint64_t WmWindowCreationIdentity(Process* proc, uint32_t wmId);
+int WmSetOwnedGlassBody(Process* proc, uint32_t wmId, uint64_t incarnation, uint32_t flags);
+int WmOwnedGlassBodyStatus(Process* proc, uint32_t wmId, uint64_t incarnation, uint64_t renderer);
 // A physical primary press was delivered to window `idx`'s client area.
 void WmPointerEngage(int idx);
 // Window `idx` was just deliberately activated (Alt+Tab, taskbar button) and

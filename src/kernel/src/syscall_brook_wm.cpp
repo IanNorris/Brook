@@ -24,6 +24,7 @@
 #include "syscall_memory.h"
 #include "syscall_handlers.h"
 #include "../../shared/wm_input_abi.h"
+#include "../../shared/brook_glass_body.h"
 #include "../../shared/brook_experience_config.h"
 #include "../../shared/brook_outputs.h"
 #include "display_output.h"
@@ -230,6 +231,21 @@ int64_t sys_brook_wm_window_state(uint64_t window, uint64_t incarnation,
     const int result = brook::WmSnapshotOwnedWindowState(proc, static_cast<uint32_t>(window), incarnation, &state);
     if (result) return result;
     return CopyToUser(output, &state, sizeof(state)) ? 0 : -EFAULT;
+}
+
+int64_t sys_brook_wm_glass_body(uint64_t op, uint64_t version, uint64_t window,
+                                 uint64_t incarnation, uint64_t flags, uint64_t reserved)
+{
+    auto* proc = ProcessCurrent();
+    if (!proc) return -ESRCH;
+    KernelOperationGuard operation(proc);
+    if (version != BROOK_GLASS_BODY_VERSION || !window || window > WM_MAX_WINDOWS ||
+        !incarnation || reserved) return -EINVAL;
+    if (op == BROOK_GLASS_BODY_SET && brook_glass_body_flags_valid(flags))
+        return brook::WmSetOwnedGlassBody(proc, static_cast<uint32_t>(window), incarnation, flags);
+    if (op == BROOK_GLASS_BODY_STATUS && !flags)
+        return brook::WmOwnedGlassBodyStatus(proc, static_cast<uint32_t>(window), incarnation, 0);
+    return -EINVAL;
 }
 
 // 0xB03: notify the desktop that installed application metadata changed.

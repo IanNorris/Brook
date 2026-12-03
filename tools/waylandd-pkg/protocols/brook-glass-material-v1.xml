@@ -1,0 +1,58 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<protocol name="brook_glass_material_v1">
+  <copyright>SPDX-License-Identifier: MIT</copyright>
+  <interface name="brook_glass_material_v1" version="1">
+    <description summary="material for a native toplevel's client body">
+      A client may request a Glass backdrop under its own surface. The request
+      does not grant the client access to pixels behind the window.
+    </description>
+    <enum name="error">
+      <entry name="invalid_surface" value="0" summary="surface does not belong to this client"/>
+      <entry name="already_exists" value="1" summary="surface already has a material object"/>
+    </enum>
+    <request name="destroy" type="destructor"/>
+    <request name="get_surface">
+      <description summary="associate one material object with a surface">
+        The client may create the object before the surface receives a role.
+        Glass can become effective only on a mapped, configured native xdg_toplevel.
+      </description>
+      <arg name="id" type="new_id" interface="brook_glass_surface_v1"/>
+      <arg name="surface" type="object" interface="wl_surface"/>
+    </request>
+  </interface>
+  <interface name="brook_glass_surface_v1" version="1">
+    <enum name="material">
+      <entry name="none" value="0"/>
+      <entry name="glass" value="1"/>
+    </enum>
+    <enum name="error">
+      <entry name="invalid_material" value="0" summary="unknown material or rain flag"/>
+    </enum>
+    <enum name="state">
+      <entry name="none" value="0" summary="no applied body request"/>
+      <entry name="opaque" value="1" summary="Glass request has an opaque fallback"/>
+      <entry name="glass" value="2" summary="the compositor admitted the Glass body"/>
+    </enum>
+    <request name="destroy" type="destructor">
+      <description summary="withdraw the material">
+        Discard staged intent and withdraw the applied material.
+      </description>
+    </request>
+    <request name="set_material">
+      <description summary="stage a material for the next surface commit">
+        Rain must be zero or one, and may be one only with Glass. This is a
+        per-body opt-in. The user's settings determine whether rain is drawn.
+        Unmapping clears the request. Request Glass again when remapping.
+      </description>
+      <arg name="material" type="uint" enum="material"/>
+      <arg name="rain" type="uint"/>
+    </request>
+    <event name="state">
+      <description summary="effective body material">
+        Keep an opaque client background until Glass is effective. The
+        compositor may withdraw admission and use the opaque fallback.
+      </description>
+      <arg name="effective" type="uint" enum="state"/>
+    </event>
+  </interface>
+</protocol>
