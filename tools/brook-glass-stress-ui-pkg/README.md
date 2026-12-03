@@ -25,8 +25,7 @@ whether the opted-in surface shows rain.
 
 1. Launch Stress from System. GTK requests 720 × 520 logical pixels. Brook's
    current Wayland compositor gives ordinary windows an initial 800 × 600
-   configure. Resize to 560 × 420 and check that the controls and footer
-   remain reachable by scrolling. Check the desktop's Light and Dark
+   configure. Resize to 560 × 420 and check the compact controls and footer. Check the desktop's Light and Dark
    palettes at 4K.
 2. In **Settings → Appearance → Rain on glass**, select **On** and
    **CPU only** at 100%. Capture the Stress window and taskbar during

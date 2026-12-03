@@ -41,7 +41,8 @@ struct Sample {
 };
 
 struct App {
-    GtkWidget *window, *canvas, *editor, *scales[CONTROL_COUNT], *state, *toggle;
+    GtkWidget *window, *canvas, *content, *metric_grid, *editor, *state, *toggle;
+    GtkWidget *scales[CONTROL_COUNT];
     GtkWidget *note, *copy, *chips[3], *values[METRIC_COUNT], *chart[CHART_COUNT], *cores;
     GtkStyleContext *ink;
     GtkCssProvider *style;
@@ -59,7 +60,7 @@ struct App {
     double series[CHART_COUNT][HISTORY];
     unsigned samples;
     gboolean described, sampled, waited, eof, errors_eof, stopped, closing, success;
-    gboolean space_down, replacing;
+    gboolean space_down, replacing, compact;
     gint64 start_us, request_us, revision_us;
     double run_seconds;
     guint clock, debounce, key_release;
@@ -774,6 +775,7 @@ static gboolean update_theme(gpointer opaque)
         ".stress button.primary label { color: @stress_on_accent; font-weight: 700; }"
         ".stress button:disabled label, .stress label:disabled { opacity: .55; }"
         ".stress scale.horizontal { padding: 5px 8px; }"
+        ".stress.compact scale.horizontal { padding: 2px 8px; }"
         ".stress scale.horizontal trough, .stress scale.horizontal highlight {"
         "  min-height: 4px; border: 0; border-radius: 2px; }"
         ".stress scale.horizontal trough { background: alpha(@stress_ink,.2); }"
@@ -915,6 +917,17 @@ static void chart_allocation(GtkWidget *widget, GtkAllocation *allocation, gpoin
 {
     (void)widget;
     struct App *app = opaque;
+    gboolean compact = allocation->height < 460;
+    if (compact != app->compact) {
+        app->compact = compact;
+        if (compact) add_class(app->window, "compact");
+        else gtk_style_context_remove_class(app->ink, "compact");
+        margins(app->content, 20, compact ? 8 : 13);
+        gtk_box_set_spacing(GTK_BOX(app->content), compact ? 6 : 10);
+        gtk_grid_set_row_spacing(GTK_GRID(app->metric_grid), compact ? 2 : 4);
+        for (unsigned i = 0; i < CONTROL_COUNT; ++i)
+            gtk_widget_set_size_request(app->scales[i], 80, compact ? 20 : 25);
+    }
     int width = CLAMP(92 + (allocation->width - 560) * 108 / 160, 92, 220);
     for (unsigned i = 0; i < CHART_COUNT; ++i) {
         int current;
@@ -928,6 +941,7 @@ static GtkWidget *make_metrics(struct App *app)
     GtkWidget *card = gtk_box_new(GTK_ORIENTATION_VERTICAL, 7);
     add_class(card, "metrics");
     GtkWidget *grid = gtk_grid_new();
+    app->metric_grid = grid;
     margins(grid, 12, 8);
     gtk_grid_set_column_spacing(GTK_GRID(grid), 10);
     gtk_grid_set_row_spacing(GTK_GRID(grid), 4);
@@ -1025,6 +1039,7 @@ int main(int argc, char **argv)
     gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(scroller), GTK_POLICY_NEVER, GTK_POLICY_AUTOMATIC);
     gtk_overlay_add_overlay(GTK_OVERLAY(overlay), scroller);
     GtkWidget *content = gtk_box_new(GTK_ORIENTATION_VERTICAL, 10);
+    app.content = content;
     margins(content, 20, 13);
     gtk_container_add(GTK_CONTAINER(scroller), content);
     GtkWidget *header = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
