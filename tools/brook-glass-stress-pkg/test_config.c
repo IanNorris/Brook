@@ -198,6 +198,25 @@ static void test_rain_stats(void)
     assert(unlink(path) == 0 && unlink(link) == 0 && unlink(fifo) == 0 && rmdir(dir) == 0);
 }
 
+static void test_wake_histogram_boundaries(void)
+{
+    uint64_t low = 0;
+    for (unsigned bucket = 0; bucket < STRESS_WAKE_BUCKETS - 1; ++bucket) {
+        uint64_t high = stress_wake_bucket_upper(bucket);
+        assert(high >= low);
+        if (bucket < 32)
+            assert(high == low && high == bucket);
+        else
+            assert((high - low + 1) * 16 <= low);
+        assert(stress_wake_bucket_index(low) == bucket);
+        assert(stress_wake_bucket_index(high) == bucket);
+        assert(stress_wake_bucket_index(high + 1) == bucket + 1);
+        low = high + 1;
+    }
+    assert(stress_wake_bucket_index(UINT64_MAX) == STRESS_WAKE_BUCKETS - 1);
+    assert(stress_wake_bucket_upper(STRESS_WAKE_BUCKETS - 1) == UINT64_MAX);
+}
+
 static void test_control_output(bool draining)
 {
     int ends[2];
@@ -250,6 +269,7 @@ int main(void)
     test_online_cpus();
     test_proc_stats();
     test_rain_stats();
+    test_wake_histogram_boundaries();
     test_control_output(true);
     test_control_output(false);
     struct stress_config config;

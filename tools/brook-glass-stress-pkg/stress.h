@@ -15,7 +15,7 @@
 #define STRESS_MAX_THREADS_PER_CPU 64u
 #define STRESS_NICE_BANDS 5u
 #define STRESS_PRIORITY_BANDS (STRESS_NICE_BANDS + 1u)
-#define STRESS_WAKE_BUCKETS 144u
+#define STRESS_WAKE_BUCKETS (32u + 16u * 16u + 1u)
 #define STRESS_ERRNO_COUNT 256u
 
 enum stress_priority { STRESS_PRIORITY_EQUAL, STRESS_PRIORITY_MOSTLY_NORMAL,
@@ -96,6 +96,7 @@ const char *stress_priority_name(enum stress_priority priority);
 int stress_priority_parse(const char *name, enum stress_priority *priority);
 int stress_band_nice(unsigned band);
 uint64_t stress_wake_bucket_upper(unsigned bucket);
+unsigned stress_wake_bucket_index(uint64_t us);
 int stress_count_online_cpus(FILE *file, const cpu_set_t *affinity);
 int stress_preset(const char *name, unsigned cpus, struct stress_config *config);
 int stress_validate(const struct stress_config *config, unsigned cpus,

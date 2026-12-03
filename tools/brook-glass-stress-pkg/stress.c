@@ -238,25 +238,25 @@ int stress_validate(const struct stress_config *config, unsigned cpus,
     return -1;
 }
 
-/* Exact for the first 15 us, then use eight sub-buckets per power of two.
- * A percentile reports its bucket's inclusive upper bound, capped at max. */
-static unsigned hist_bucket(uint64_t us)
+/* Whole microseconds below 32 us, then sixteen bins per octave. No finite
+ * upper bucket above 32 us is wider than 1/16 of its lower bound. */
+unsigned stress_wake_bucket_index(uint64_t us)
 {
-    if (us < 16)
+    if (us < 32)
         return (unsigned)us;
     unsigned shift = 63u - (unsigned)__builtin_clzll(us);
-    unsigned bucket = 16 + (shift - 4) * 8 + (unsigned)(us >> (shift - 3)) - 8;
+    unsigned bucket = 32 + (shift - 5) * 16 + (unsigned)(us >> (shift - 4)) - 16;
     return bucket < STRESS_WAKE_BUCKETS ? bucket : STRESS_WAKE_BUCKETS - 1;
 }
 
 uint64_t stress_wake_bucket_upper(unsigned bucket)
 {
-    if (bucket < 16)
+    if (bucket < 32)
         return bucket;
     if (bucket >= STRESS_WAKE_BUCKETS - 1)
         return UINT64_MAX;
-    unsigned index = bucket - 16;
-    return ((uint64_t)(9 + index % 8) << (1 + index / 8)) - 1;
+    unsigned index = bucket - 32;
+    return ((uint64_t)(17 + index % 16) << (1 + index / 16)) - 1;
 }
 
 static void record_wake(struct worker_sample *sample, uint64_t us)
@@ -264,7 +264,7 @@ static void record_wake(struct worker_sample *sample, uint64_t us)
     uint64_t max = atomic_load_explicit(&sample->max_us, memory_order_relaxed);
     if (us > max)
         atomic_store_explicit(&sample->max_us, us, memory_order_relaxed);
-    atomic_fetch_add_explicit(&sample->histogram[hist_bucket(us)], 1, memory_order_relaxed);
+    atomic_fetch_add_explicit(&sample->histogram[stress_wake_bucket_index(us)], 1, memory_order_relaxed);
 }
 
 static uint64_t min_u64(uint64_t a, uint64_t b)
