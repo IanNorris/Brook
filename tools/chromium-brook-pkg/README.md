@@ -16,6 +16,11 @@ Firefox package, it replaces an unset ALSA configuration or Brook's inherited
 configuration is preserved. Absolute store references retain the configuration
 and plugin in the package closure. Existing browser profiles are untouched.
 
+When using the packaged OSS-backed ALSA configuration, Chromium receives
+`--alsa-output-device=default`. This advertises Brook's virtual ALSA PCM to
+Chromium's device discovery so Web Audio can open an output stream. A
+caller-supplied ALSA device option takes precedence.
+
 The older file-over-null route turns an output-file `EPIPE` into ALSA `EIO`.
 Its prepare/reset operations do not reset the output DSP descriptor. A real
 device discontinuity can therefore leave that open unusable until reopened.

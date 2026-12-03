@@ -1,0 +1,87 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Brook audio probe ready</title>
+<button id="media">Test HTML media</button>
+<button id="web">Test Web Audio</button>
+<pre id="result"></pre>
+<script>
+"use strict";
+let context, element, analyser, run = 0;
+function record(kind, evidence) {
+    const line = {run, kind, ...evidence};
+    document.title = "Brook audio " + kind + " " + JSON.stringify(evidence);
+    document.getElementById("result").textContent += JSON.stringify(line) + "\n";
+    console.log("[brook-audio-probe]", line);
+}
+function sample(label) {
+    const t = context.getOutputTimestamp();
+    const waveform = new Float32Array(analyser.fftSize);
+    analyser.getFloatTimeDomainData(waveform);
+    const peak = waveform.reduce((max, value) => Math.max(max, Math.abs(value)), 0);
+    record(label, {state: context.state, sampleRate: context.sampleRate,
+        baseLatency: context.baseLatency, outputLatency: context.outputLatency,
+        currentTime: context.currentTime, outputContextTime: t.contextTime, peak});
+}
+function makeWave() {
+    const rate = 44100, frames = 2 * rate, hz = 784;
+    const wav = new DataView(new ArrayBuffer(44 + frames * 2));
+    for (const [offset, text] of [[0, "RIFF"], [8, "WAVE"], [12, "fmt "], [36, "data"]])
+        for (let i = 0; i < text.length; ++i) wav.setUint8(offset + i, text.charCodeAt(i));
+    wav.setUint32(4, wav.byteLength - 8, true);
+    wav.setUint32(16, 16, true);
+    wav.setUint16(20, 1, true);
+    wav.setUint16(22, 1, true);
+    wav.setUint32(24, rate, true);
+    wav.setUint32(28, rate * 2, true);
+    wav.setUint16(32, 2, true);
+    wav.setUint16(34, 16, true);
+    wav.setUint32(40, frames * 2, true);
+    for (let i = 0; i < frames; ++i)
+        wav.setInt16(44 + 2 * i, 3000 * Math.sin(2 * Math.PI * hz * i / rate), true);
+    return URL.createObjectURL(new Blob([wav.buffer], {type: "audio/wav"}));
+}
+document.getElementById("media").onclick = async () => {
+    run++;
+    if (!element) {
+        element = new Audio(makeWave());
+        element.addEventListener("ended", () => record("media-ended", {currentTime: element.currentTime}));
+    }
+    element.currentTime = 0;
+    try {
+        await element.play();
+        record("media-start", {paused: element.paused});
+        setTimeout(() => record("media-result", {paused: element.paused,
+            currentTime: element.currentTime}), 1100);
+    } catch (error) {
+        record("media-error", {name: error.name, message: error.message});
+    }
+};
+document.getElementById("web").onclick = async () => {
+    run++;
+    try {
+        context ||= new AudioContext();
+        analyser ||= context.createAnalyser();
+        analyser.connect(context.destination);
+        record("web-before-resume", {state: context.state, activation: navigator.userActivation.isActive});
+        const watchdog = setTimeout(() => sample("web-resume-pending"), 1000);
+        await context.resume();
+        clearTimeout(watchdog);
+        sample("web-running");
+        const origin = context.currentTime;
+        for (const [frequency, offset] of [[784, 0], [1046.5, 0.2]]) {
+            const oscillator = context.createOscillator(), gain = context.createGain();
+            oscillator.type = "sine";
+            oscillator.frequency.setValueAtTime(frequency, origin + offset);
+            gain.gain.setValueAtTime(0.25, origin + offset);
+            gain.gain.exponentialRampToValueAtTime(0.0001, origin + offset + 0.4);
+            oscillator.connect(gain).connect(analyser);
+            oscillator.start(origin + offset);
+            oscillator.stop(origin + offset + 0.6);
+        }
+        setTimeout(() => sample("web-signal"), 150);
+        setTimeout(() => sample("web-result"), 1200);
+    } catch (error) {
+        record("web-error", {name: error.name, message: error.message});
+    }
+};
+</script>
