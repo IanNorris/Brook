@@ -1,0 +1,101 @@
+import json
+from pathlib import Path
+import stat
+import tempfile
+import unittest
+from unittest.mock import Mock, patch
+import urllib.error
+
+from coordinator_chat import (
+    ChatError, CoordinatorChat, NoRedirect, ROLE, endpoint, load_credentials, save_credentials,
+)
+
+
+REQUEST = "1234567890abcdef" * 2
+LISTENER = {"online": True, "last_seen_at": "2026-12-03T00:00:00Z"}
+RECEIPT = {
+    "listener": LISTENER, "request_id": REQUEST, "message_id": "m000000321",
+    "delivered_at": "2026-12-03T00:00:00Z", "read_at": None,
+}
+
+
+class CoordinatorChatTest(unittest.TestCase):
+    def client(self, token=None):
+        with patch("coordinator_chat.ssl.create_default_context") as trust, \
+             patch("coordinator_chat.urllib.request.build_opener"):
+            client = CoordinatorChat("https://mc.invalid:9150/", "/paired/ca", token)
+            trust.assert_called_once_with(cafile="/paired/ca")
+        return client
+
+    @staticmethod
+    def respond(client, result):
+        stream = client.opener.open.return_value.__enter__.return_value
+        stream.read.return_value = json.dumps(result).encode()
+
+    def test_paired_send_and_check_receipt(self):
+        client = self.client("scoped-token")
+        self.respond(client, RECEIPT)
+        self.assertEqual(client.send(REQUEST, "Hi"), RECEIPT)
+        request = client.opener.open.call_args.args[0]
+        self.assertEqual(request.full_url, "https://mc.invalid:9150/api/coordinator-chat")
+        self.assertEqual(request.get_header("X-mc-device"), "scoped-token")
+        self.assertEqual(json.loads(request.data), {"request_id": REQUEST, "text": "Hi"})
+        self.assertNotIn("Authorization", request.headers)
+        self.assertEqual(client.send(REQUEST, "Hi"), RECEIPT)
+        self.assertEqual(client.opener.open.call_args.args[0].data, request.data)
+        seen = {**RECEIPT, "read_at": "2026-12-03T00:00:01Z"}
+        self.respond(client, seen)
+        self.assertEqual(client.receipt(REQUEST), seen)
+        self.assertEqual(client.opener.open.call_args.args[0].full_url,
+                         "https://mc.invalid:9150/api/coordinator-chat?request_id=" + REQUEST)
+
+    def test_pairing_requires_narrow_role(self):
+        client = self.client()
+        self.respond(client, {"role": "ordinary-browser", "token": "unused"})
+        with self.assertRaises(ChatError):
+            client.pair("pair-code", "desktop")
+        self.respond(client, {"role": ROLE, "token": "desktop-token"})
+        paired = client.pair("pair-code", "desktop")
+        self.assertEqual(paired, {"role": ROLE, "origin": client.url, "ca": "/paired/ca",
+                                  "token": "desktop-token"})
+        request = client.opener.open.call_args.args[0]
+        self.assertNotIn("X-mc-device", request.headers)
+        self.assertEqual(json.loads(request.data), {"code": "pair-code", "name": "desktop"})
+
+    def test_private_pairing_only(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            path = root / "brook" / "chat.json"
+            data = {"token": "secret", "role": ROLE}
+            save_credentials(path, data)
+            self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+            self.assertEqual(load_credentials(path), data)
+            link = root / "alias"
+            link.symlink_to(path)
+            with self.assertRaises(OSError):
+                load_credentials(link)
+            path.chmod(0o644)
+            with self.assertRaises(ChatError):
+                load_credentials(path)
+
+    def test_reject_redirect_and_invalid_origins(self):
+        self.assertIsNone(NoRedirect().redirect_request(Mock(), Mock(), 302, "", {},
+                                                        "https://other.invalid/"))
+        for address in ("http://mc.invalid", "https://mc.invalid/a", "https://token@mc.invalid"):
+            with self.assertRaises(ChatError):
+                endpoint(address)
+
+    def test_failure_does_not_count_as_delivery(self):
+        client = self.client("scoped-token")
+        self.respond(client, {"listener": LISTENER, "message_id": "different"})
+        with self.assertRaises(ChatError):
+            client.send(REQUEST, "Hello")
+        client.opener.open.side_effect = urllib.error.HTTPError("", 401, "revoked", {}, None)
+        with self.assertRaisesRegex(ChatError, "refused"):
+            client.receipt(REQUEST)
+        with self.assertRaises(ChatError):
+            client.send("a&thread=elsewhere", "Hello")
+
+
+if __name__ == "__main__":
+    unittest.main()

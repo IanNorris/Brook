@@ -1,6 +1,7 @@
 #pragma once
 #include <stdint.h>
 #include "bridge_presence.h"
+#include "named_bridge_presence.h"
 
 namespace brook {
 // Kernel owner of the debug-bridge agent presence (see bridge_presence.h).
@@ -9,6 +10,7 @@ namespace brook {
 void DebugPresenceRequestBegin(uint32_t peer);
 void DebugPresenceRequestEnd();
 BridgePresenceView DebugPresenceSnapshot(uint64_t now);
+void DebugNamedPresenceSnapshot(uint64_t now, NamedPresenceSnapshot& view);
 // "bridge presence", "bridge presence beat SECONDS", "bridge presence detach".
 bool DebugPresenceHandleCommand(const char* command);
 }

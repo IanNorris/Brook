@@ -43,9 +43,17 @@ ID is returned. Test rejection of a different destination, a revoked device
 and a mismatched retry. Mark the message read from the coordinator identity
 and verify the popup distinguishes delivery and read.
 
-## Coordinator decision
+## Coordinator contract
 
-Confirm that the coordinator will consume the existing Mission Control
-Coordinator inbox for desktop chat. The shell chat client and server change
-wait for this decision. Host presence and the status/activity popup can be
-implemented independently.
+The coordinator confirmed the Mission Control Coordinator inbox as the
+destination. It will wait as `mc wait-msg coordinator --from ian` and mark
+messages read under the coordinator identity.
+
+The operator issues a scoped code with `mc pair --coordinator-desktop`.
+The session client redeems the code at `POST /api/pair` and keeps the returned
+`coordinator-desktop` device token in its private user configuration. It
+sends only to `POST /api/coordinator-chat`, with the request ID and draft.
+`GET /api/coordinator-chat` reports listener activity. Passing the request
+ID returns a receipt for that device's message. Listener activity expires
+60 seconds after the last accepted heartbeat and goes offline on a clean
+disconnect. A receipt remains independent of listener activity.

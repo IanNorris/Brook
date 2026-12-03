@@ -1,8 +1,55 @@
 #include "../../kernel/src/bridge_presence.h"
+#include "../../kernel/src/named_bridge_presence.h"
 #include <cassert>
+#include <cstring>
 using namespace brook;
 
+static void NamedPresenceLifecycle()
+{
+    constexpr const char* active = "active 10 1234567890abcdef1234567890abcdef "
+        "abcdefabcdefabcdefabcdefabcdefab 436f646578 64656c6c 526576696577 566572696679";
+    constexpr const char* finish = "finish 1234567890abcdef1234567890abcdef "
+        "abcdefabcdefabcdefabcdefabcdefab ok";
+    constexpr const char* leave = "leave 1234567890abcdef1234567890abcdef";
+    NamedBridgePresence presence;
+    NamedPresenceCommand beat, done, detach;
+    NamedPresenceSnapshot state;
+    assert(ParseNamedPresence(active, beat));
+    assert(ParseNamedPresence(finish, done));
+    assert(ParseNamedPresence(leave, detach));
+    assert(!strcmp(beat.display, "Codex") && !strcmp(beat.step, "Verify"));
+    assert(presence.Apply(beat, 1));
+    presence.Snapshot(1000, state);
+    assert(state.busy && state.sessions[0].active && state.recentCount == 0);
+    assert(presence.Apply(beat, 20000)); // heartbeat refreshes, no history
+    presence.Snapshot(40000, state);
+    assert(state.busy && state.recentCount == 0);
+    assert(presence.Apply(done, 41000));
+    assert(presence.Apply(beat, 42000)); // late frame cannot resurrect a finished op
+    assert(presence.Apply(done, 43000)); // idempotent finish
+    presence.Snapshot(44000, state);
+    assert(!state.busy && state.sessions[0].occupied && state.recentCount == 1);
+    assert(state.recent[0].outcome == NamedPresenceOutcome::Succeeded);
+    beat.operation[0] = '9';
+    assert(presence.Apply(beat, 45000));
+    assert(presence.Apply(done, 46000)); // older finish cannot close the new op
+    presence.Snapshot(50000, state);
+    assert(state.busy);
+    presence.Snapshot(75000, state);
+    assert(!state.busy && state.recentCount == 2);
+    assert(state.recent[0].outcome == NamedPresenceOutcome::Expired);
+    assert(presence.Apply(detach, 75001));
+    presence.Snapshot(75001, state);
+    assert(!state.sessions[0].occupied && !state.busy && state.recentCount == 2);
+
+    assert(!ParseNamedPresence("active 10 12 1234567890abcdef1234567890abcdef 41 - - -", beat));
+    assert(!ParseNamedPresence("active 10 1234567890abcdef1234567890abcdef "
+                              "abcdefabcdefabcdefabcdefabcdefab 0a - - -", beat));
+    assert(!ParseNamedPresence("leave 1234567890abcdef1234567890abcdef trailing", beat));
+}
+
 int main() {
+    NamedPresenceLifecycle();
     constexpr uint32_t host = 0x0b02000a, other = 0x0c02000a;
     using S = BridgePresenceState;
 
