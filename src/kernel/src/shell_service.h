@@ -5,8 +5,14 @@ namespace brook {
 struct Process;
 struct WmShellSurface;
 struct ChromeTrayState;
+struct RobotWorkerView;
+struct RobotRequest;
+enum class RobotAction : uint8_t;
 struct TrayInput;
 const ChromeTrayState& ShellServiceTrayState();
+const RobotWorkerView& ShellServiceRobot();
+bool ShellServiceSendRobot(RobotRequest&);
+bool ShellServiceRobotAction(RobotAction, const char* argument);
 void ShellServiceQueueTrayInput(const TrayInput&);
 // Media key press for the session's MPRIS route; false (deliver the key to the
 // focused client instead) without a tray session that reported a player.

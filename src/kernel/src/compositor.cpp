@@ -3623,6 +3623,10 @@ static void CompositorInputWM()
                         ev.type==InputEventType::KeyPress?"down":"up",ev.scanCode,ev.modifiers,
                         ev.origin==InputOrigin::LocalDevice?"local":
                         ev.origin==InputOrigin::Synthetic?"synthetic":"unknown");
+            if (WmRobotKey(ev, localSeat)) {
+                if (localSeat) { CompositorMarkDirty(); CompositorWake(); }
+                continue;
+            }
             if (WmBuildFeatureKey(ev)) continue;
             GlobalShortcutContext context{};
             context.launcherVisible=WmLauncherVisible();
@@ -3694,6 +3698,18 @@ static void CompositorInputWM()
                 }
             }
             if (SnipToastPointer(kind, ev.scanCode, dx, dy)) { WmPointerSetHover(-1); continue; }
+            if (ev.scanCode == 0 && (kind == DesktopPointerEvent::Down || kind == DesktopPointerEvent::Up)) {
+                static bool robotButtonDown = false;
+                if (robotButtonDown) {
+                    if (kind == DesktopPointerEvent::Up) robotButtonDown = false;
+                    continue;
+                }
+                if (kind == DesktopPointerEvent::Down && WmRobotPointerPress(sx, sy, sv.w, sv.h, localSeat)) {
+                    robotButtonDown = true;
+                    if (localSeat) { CompositorMarkDirty(); CompositorWake(); }
+                    continue;
+                }
+            }
             const bool launcher=WmLauncherVisible();
             const bool taskbarPanel = WmTaskbarPopupPointerOwned(sx, sy, sv.w, sv.h);
             overlay=launcher || taskbarPanel || ShellTaskbarBand(mx,my) ||
@@ -3721,6 +3737,7 @@ static void CompositorInputWM()
                 if(kind==DesktopPointerEvent::Scroll && launcher)
                     WmLauncherScroll(LauncherScroll120(ev),sv.w,sv.h);
                 else if(kind==DesktopPointerEvent::Scroll &&
+                        !WmRobotScroll(sx,sy,LauncherScroll120(ev),sv.w,sv.h,localSeat) &&
                         !WmDiskFlyoutScroll(sx,sy,LauncherScroll120(ev),sv.w,sv.h) &&
                         !WmBuildFlyoutScroll(sx,sy,LauncherScroll120(ev),sv.w,sv.h) &&
                         !WmStatsFlyoutScroll(sx,sy,LauncherScroll120(ev),sv.w,sv.h) &&

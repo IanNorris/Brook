@@ -103,6 +103,11 @@ struct ChromeShellModel {
     DesktopBuildInfo buildInfo;
     uint32_t buildFirstRow;
     bool buildPopup;
+    bool robotPopup, agentBusy;
+    uint8_t robotUnread;
+    NamedPresenceSnapshot robot;
+    RobotWorkerView robotWorker;
+    RobotComposer robotComposer;
     ChromeShellKind kind;
     SystemNoticeSeverity noticeSeverity;
     DesktopRect noticeRects[NoticeStackLimit];
@@ -142,7 +147,7 @@ inline void BuildShellModel(const ChromeShellModel& model, const ChromeStyle& st
         ChromeBuildTaskbar({&model.taskbar, buttons, model.launcherOpen, model.icons[ChromeShellModel::AppsIcon].View(),
                            model.networkConnected,
                            model.volumeControl, model.volumeAvailable, model.agentShown, model.agentStale,
-                           model.telemetry.View(), model.uptimeMs, model.mouseX, model.mouseY, &model.tray}, style, list);
+                           model.telemetry.View(), model.uptimeMs, model.mouseX, model.mouseY, &model.tray, model.agentBusy, model.robotUnread}, style, list);
         if (model.taskbar.hud.w > 0)
             ChromeBuildCompactHud({model.taskbar.hud, model.compactTelemetry.View(), model.hudTick}, style, list);
         break;
@@ -168,7 +173,10 @@ inline void BuildShellModel(const ChromeShellModel& model, const ChromeStyle& st
         ChromeBuildBootSummary(model.boot.View(model.rect), style, list);
         break;
     case ChromeShellKind::TrayFlyout:
-        if (model.buildPopup) {
+        if (model.robotPopup) {
+            ChromeBuildRobotPopup(model.rect, model.robot, model.robotWorker, model.robotComposer,
+                                  model.popupPinned, model.mouseX, model.mouseY, style, list);
+        } else if (model.buildPopup) {
             ChromeBuildBuildPopup(model.buildLayout, model.buildInfo, model.buildFirstRow, model.popupPinned,
                                   model.mouseX, model.mouseY, style, list, model.buildNotes.text);
         } else if (model.calendar) {

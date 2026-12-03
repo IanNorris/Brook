@@ -8,6 +8,7 @@
 namespace brook {
 namespace {
 BridgePresence g_presence;
+NamedBridgePresence g_namedPresence;
 SpinLock g_presenceLock{};
 // Peer of the framed request being dispatched. Only the single debug_tcp
 // listener thread brackets requests, so at most one is current.
@@ -18,6 +19,33 @@ bool Equals(const char* a, const char* b)
 {
     while (*a && *a == *b) { ++a; ++b; }
     return *a == *b;
+}
+
+bool StartsWith(const char* text, const char* prefix)
+{
+    while (*prefix) if (*text++ != *prefix++) return false;
+    return true;
+}
+
+bool HandleNamedPresence(const char* command, uint64_t now)
+{
+    if (!StartsWith(command, "active ") && !StartsWith(command, "finish ") &&
+        !StartsWith(command, "leave ")) return false;
+    if (!DebugChannelReplyAuthenticated()) {
+        DebugChannelSend("{\"presence_error\":\"Authenticated operator required\"}\n");
+        return true;
+    }
+    NamedPresenceCommand request{};
+    if (!ParseNamedPresence(command, request)) {
+        DebugChannelSend("{\"presence_error\":\"Invalid named presence record\"}\n");
+        return true;
+    }
+    SpinLockAcquire(&g_presenceLock);
+    const bool accepted = g_namedPresence.Apply(request, now);
+    SpinLockRelease(&g_presenceLock);
+    DebugChannelSend(accepted ? "{\"presence_named_api\":1,\"accepted\":true}\n" :
+                               "{\"presence_error\":\"Named presence slots busy\"}\n");
+    return true;
 }
 
 void SendStatus(const BridgePresenceView& view)
@@ -66,6 +94,13 @@ BridgePresenceView DebugPresenceSnapshot(uint64_t now)
     return view;
 }
 
+void DebugNamedPresenceSnapshot(uint64_t now, NamedPresenceSnapshot& view)
+{
+    SpinLockAcquire(&g_presenceLock);
+    g_namedPresence.Snapshot(now, view);
+    SpinLockRelease(&g_presenceLock);
+}
+
 bool DebugPresenceHandleCommand(const char* command)
 {
     constexpr const char prefix[] = "bridge presence";
@@ -75,7 +110,9 @@ bool DebugPresenceHandleCommand(const char* command)
     const uint64_t now = ApicTickCount();
     if (*rest) {
         ++rest;
-        if (Equals(rest, "detach")) {
+        if (HandleNamedPresence(rest, now)) {
+            return true;
+        } else if (Equals(rest, "detach")) {
             SpinLockAcquire(&g_presenceLock);
             const bool was = g_presence.Attached();
             g_presence.Detach();

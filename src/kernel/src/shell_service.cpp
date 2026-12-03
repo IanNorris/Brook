@@ -1,5 +1,6 @@
 #include "shell_service.h"
 #include "system_notification.h"
+#include "apic.h"
 
 #include "chrome_shell_model.h"
 #include "chrome_shell_wire.h"
@@ -15,6 +16,7 @@
 #include "sync/kmutex.h"
 #include "syscall_internal.h"
 #include "user_copy.h"
+#include "strong_random.h"
 
 inline void* operator new(size_t, void* storage) noexcept { return storage; }
 
@@ -36,6 +38,7 @@ struct Submission {
     ChromeCmd* cmds;
     char* text;
     uint32_t scale;
+    char robotShown[RobotActionBytes];
 };
 
 struct Slot {
@@ -47,6 +50,8 @@ struct Slot {
     bool visible;
     int32_t lastMouseX, lastMouseY;
     uint32_t offeredScale;
+    char offeredRobotShown[RobotActionBytes];
+    uint64_t robotRasterized, robotFirstShown, robotNextAck;
     Submission* staged;
     // Compositor thread only. Swap staged lists in before drawing a frame.
     Submission* active;
@@ -76,6 +81,12 @@ bool g_trayPending = false;
 uint16_t g_trayPid = 0;
 uint32_t g_trayMediaPlayers = 0;  // under g_lock; MPRIS players the tray child reported
 uint64_t g_trayIncarnation = 0;
+RobotWorkerView g_robot{}, g_robotStaged{};
+RobotRequest g_robotRequest{};
+uint16_t g_robotPid = 0;
+uint64_t g_robotIncarnation = 0, g_robotAttempt = 0, g_robotAction = 0;
+bool g_robotPending = false;
+
 
 
 struct Lock {
@@ -149,6 +160,14 @@ int64_t Receive(Process& proc, uint64_t exchange, uint64_t modelAddress)
                 slot->offered = offer.sequence;
                 slot->offeredGeometry = slot->requestedGeometry;
                 slot->offeredScale = slot->style.metrics.percent;
+                slot->offeredRobotShown[0] = 0;
+                if (slot->model.robotPopup && slot->model.robotWorker.unread) {
+                    const auto& config = slot->style;
+                    const ChromeStyle style{config.palette, &config.metrics, &Fonts(slot->offeredScale),
+                                            config.glass != 0, config.materialOpacity, nullptr};
+                    ChromeRobotReadBatch(style, slot->model.rect, slot->model.robotWorker,
+                                         slot->model.robotComposer, slot->offeredRobotShown);
+                }
                 break;
             }
             if (HasPendingSignals()) return -4;
@@ -213,12 +232,16 @@ int64_t Present(Process& proc, uint64_t exchange, uint64_t address)
     if (!error) {
         ChromeDisplayList list(commands, count, text, textBytes, count, textBytes);
         const uint64_t key = ChromeListKey(list, geometry.style ^ (uint64_t(offer.kind) << 32));
-        *result = {geometry, key, offer.sequence, count, textBytes, commands, text, scale};
+        *result = {geometry, key, offer.sequence, count, textBytes, commands, text, scale, {}};
         Lock lock;
         auto& slot = g_shell->slots[offer.kind];
         if (!SameOwner(proc) || slot.offered != offer.sequence ||
             !SameGeometry(geometry, slot.requestedGeometry)) error = -116;
         else {
+            memcpy(result->robotShown, slot.offeredRobotShown, sizeof(result->robotShown));
+            for (const char* id = result->robotShown; *id; ++id)
+                result->key = (result->key ^ static_cast<unsigned char>(*id)) * 0x100000001b3ull;
+            if (!result->key) result->key = 1;
             auto* previous = slot.staged;
             slot.staged = result;
             result = previous;
@@ -341,7 +364,131 @@ int64_t TrayNextInput(const Process& proc, uint64_t address)
     return CopyToUser(address, &input, sizeof(input)) ? 0 : -14;
 }
 
+bool RobotChild(const Process& proc)
+{
+    return !proc.userNamespace && proc.euid == DesktopUid && g_pid &&
+           proc.parentPid == g_pid && proc.pid != g_trayPid &&
+           (!g_robotPid || (proc.pid == g_robotPid && proc.incarnation == g_robotIncarnation));
+}
+
+bool ValidRobotActivity(const RobotActivity& row)
+{
+    return TrayString(row.agent) && TrayString(row.session) && TrayString(row.step) && TrayString(row.status);
+}
+
+bool ValidRobot(const RobotWorkerView& view)
+{
+    if (view.paired > 1 || view.observed > 1 || view.listener > RobotListener::Online ||
+        view.receipt > RobotReceipt::Read || view.queueCount > RobotActivityRows ||
+        view.recentCount > RobotActivityRows || view.messageCount > RobotMessages ||
+        view.blockerCount > RobotBlockers || view.queueCount > view.queueTotal ||
+        view.threadAvailable > 1 || view.state > RobotMachine::Decision ||
+        view.activeCount > RobotActivityRows || view.activeCount > view.activeTotal ||
+        view.readyCount > RobotReadyRows || view.readyCount > view.readyTotal ||
+        !TrayString(view.machine))
+        return false;
+    for (const auto reserved : view.reserved) if (reserved) return false;
+    for (const auto& row : view.holders) if (!ValidRobotActivity(row)) return false;
+    for (const auto& row : view.queue) if (!ValidRobotActivity(row)) return false;
+    for (const auto& row : view.recent) if (!ValidRobotActivity(row)) return false;
+    for (const auto& row : view.active) if (!ValidRobotActivity(row)) return false;
+    for (const auto& row : view.ready) if (!ValidRobotActivity(row)) return false;
+    for (const auto& row : view.messages) {
+        if (row.incoming > 1 || row.read > 1 || row.clipped > 1 ||
+            !TrayString(row.text) || !TrayString(row.clock) || !TrayString(row.id)) return false;
+        for (const auto reserved : row.reserved) if (reserved) return false;
+    }
+    for (const auto& row : view.blockers)
+        if (row.kind > RobotBlockerKind::Decision || row.reserved ||
+            !TrayString(row.reason) || !TrayString(row.decision)) return false;
+    return true;
+}
+
+int64_t RobotExchange(const Process& proc, ShellServiceOp op, uint64_t payload, uint64_t bytes)
+{
+    {
+        Lock lock;
+        if (!RobotChild(proc)) return -1;
+    }
+    if (op == ShellServiceOp::RobotPublish) {
+        if (bytes != sizeof(RobotWorkerView)) return -22;
+        auto* view = static_cast<RobotWorkerView*>(kmalloc(sizeof(RobotWorkerView)));
+        if (!view) return -12;
+        int64_t result = 0;
+        bool changed = false;
+        if (!CopyFromUser(view, payload, sizeof(*view))) result = -14;
+        else if (!ValidRobot(*view)) result = -22;
+        else {
+            Lock lock;
+            if (!RobotChild(proc)) result = -1;
+            else {
+                g_robotPid = proc.pid;
+                g_robotIncarnation = proc.incarnation;
+                if (view->action == g_robotRequest.action) {
+                    g_robotRequest.kind = RobotAction::None;
+                    g_robotRequest.argument[0] = 0;
+                }
+                changed = memcmp(&g_robotStaged, view, sizeof(*view));
+                if (changed) {
+                    memcpy(&g_robotStaged, view, sizeof(*view));
+                    g_robotPending = true;
+                    __atomic_store_n(&g_adoptionPending, true, __ATOMIC_RELEASE);
+                }
+            }
+        }
+        kfree(view);
+        if (changed) CompositorWake();
+        return result;
+    }
+    if (bytes != sizeof(RobotRequest)) return -22;
+    RobotRequest request{};
+    {
+        Lock lock;
+        if (!RobotChild(proc)) return -1;
+        g_robotPid = proc.pid;
+        g_robotIncarnation = proc.incarnation;
+        request = g_robotRequest;
+    }
+    return CopyToUser(payload, &request, sizeof(request)) ? 0 : -14;
+}
+
 } // namespace
+
+const RobotWorkerView& ShellServiceRobot() { return g_robot; }
+
+bool ShellServiceSendRobot(RobotRequest& request)
+{
+    if (!request.id[0]) {
+        uint8_t random[16];
+        if (!StrongRandomBytes(random, sizeof(random))) return false;
+        constexpr char hex[] = "0123456789abcdef";
+        for (unsigned i = 0; i < sizeof(random); ++i) {
+            request.id[2*i] = hex[random[i] >> 4];
+            request.id[2*i+1] = hex[random[i] & 15];
+        }
+    }
+    Lock lock;
+    if (!g_robotPid || !g_robot.paired) return false;
+    request.attempt = ++g_robotAttempt;
+    g_robotRequest.attempt = request.attempt;
+    memcpy(g_robotRequest.id, request.id, sizeof(request.id));
+    memcpy(g_robotRequest.draft, request.draft, sizeof(request.draft));
+    return true;
+}
+
+bool ShellServiceRobotAction(RobotAction kind, const char* argument)
+{
+    if (!argument || !*argument || kind == RobotAction::None) return false;
+    size_t length = 0;
+    while (length < sizeof(g_robotRequest.argument) && argument[length]) ++length;
+    if (length == sizeof(g_robotRequest.argument)) return false;
+    Lock lock;
+    if (!g_robotPid || !g_robot.paired || g_robotRequest.kind != RobotAction::None) return false;
+    g_robotRequest.kind = kind;
+    g_robotRequest.action = ++g_robotAction;
+    memcpy(g_robotRequest.argument, argument, length + 1);
+    return true;
+}
 
 bool ShellServiceHasSession()
 {
@@ -409,8 +556,19 @@ void ShellServiceBeginFrame(uint64_t now)
             } else if (g_trayPid && !OwnerAlive(g_trayPid, g_trayIncarnation)) {
                 ClearTray();
             }
+            if (!g_pid || (g_robotPid && !OwnerAlive(g_robotPid, g_robotIncarnation))) {
+                memset(&g_robot, 0, sizeof(g_robot));
+                memset(&g_robotStaged, 0, sizeof(g_robotStaged));
+                g_robotPending = false;
+                g_robotPid = 0;
+                g_robotIncarnation = 0;
+            }
         }
         if (__atomic_exchange_n(&g_adoptionPending, false, __ATOMIC_ACQ_REL)) {
+            if (g_robotPending) {
+                g_robot = g_robotStaged;
+                g_robotPending = false;
+            }
             if (g_trayPending) {
                 g_tray = g_trayStaged;
                 g_trayPending = false;
@@ -467,9 +625,14 @@ static uint64_t CaptureModel(const WmShellSurface& surface, uint32_t width, uint
     // so a previous session's scroll, hover or confirmation cannot flash.
     if (visible && !slot.visible) slot.visibleFrom = slot.requested;
     slot.visible = visible;
-    return visible && slot.active && SameGeometry(slot.active->geometry, geometry) &&
-           slot.active->sequence >= slot.visibleFrom &&
-           slot.active->scale == config.metrics.percent ? slot.active->key : 0;
+    const auto* ready = slot.active;
+    if (!visible || !ready || !SameGeometry(ready->geometry, geometry) ||
+        ready->sequence < slot.visibleFrom || ready->scale != config.metrics.percent) return 0;
+    if (surface.kind == WmShellSurfaceKind::RobotFlyout && ready->robotShown[0] &&
+        slot.robotRasterized == ready->sequence && now - slot.robotFirstShown >= 800 &&
+        now >= slot.robotNextAck && ShellServiceRobotAction(RobotAction::Read, ready->robotShown))
+        slot.robotNextAck = now + 4000;
+    return ready->key;
 }
 
 #if !defined(BROOK_MULTI_OUTPUT) || BROOK_MULTI_OUTPUT
@@ -544,7 +707,7 @@ uint64_t ShellServiceCaptureDetached(uint32_t slot, const WmShellSurface& surfac
         ChromeBuildTaskbar({&model.taskbar, buttons, model.launcherOpen, model.icons[ChromeShellModel::AppsIcon].View(),
                            model.networkConnected, model.volumeControl, model.volumeAvailable, model.agentShown,
                            model.agentStale, model.telemetry.View(), model.uptimeMs, model.mouseX, model.mouseY,
-                           &model.tray}, style, d->list);
+                           &model.tray, model.agentBusy, model.robotUnread}, style, d->list);
         if (model.taskbar.hud.w > 0)
             ChromeBuildCompactHud({model.taskbar.hud, model.compactTelemetry.View(), model.hudTick}, style, d->list);
     }
@@ -610,13 +773,24 @@ void ShellServiceEndCapture(uint32_t kindMask)
 void ShellServiceDraw(const WmShellSurface& surface, uint32_t* pixels, uint32_t stride,
                       uint32_t width, uint32_t height)
 {
-    const auto* list = g_shell->slots[unsigned(surface.kind)].active;
+    auto& slot = g_shell->slots[unsigned(surface.kind)];
+    const auto* list = slot.active;
     if (!list || !SameGeometry(list->geometry, {surface, width, height, list->geometry.style})) return;
     if (surface.x < 0 || surface.y < 0 || uint64_t(surface.x) + surface.w > width ||
         uint64_t(surface.y) + surface.h > height) return;
     ChromeDisplayList view(list->cmds, list->count, list->text, list->textBytes, list->count, list->textBytes);
     ChromeExecute(view, {pixels + uint64_t(surface.y) * stride + surface.x, stride, surface.w, surface.h,
                          surface.x - surface.popupShiftX, surface.y}, Fonts(list->scale));
+    // Match the rendered list to its offered model, never the worker's newer
+    // inbox state. CaptureModel will acknowledge only if this list is still
+    // visible after the dwell. Hidden or superseded lists cannot queue reads.
+    if (surface.kind == WmShellSurfaceKind::RobotFlyout && slot.visible &&
+        list->robotShown[0] && slot.robotRasterized != list->sequence) {
+        slot.robotRasterized = list->sequence;
+        slot.robotFirstShown = ApicTickCount();
+        slot.robotNextAck = 0;
+        CompositorWake();
+    }
 }
 
 int64_t ShellServiceSyscallInvoke(uint64_t op, uint64_t exchange, uint64_t payload,
@@ -675,6 +849,11 @@ int64_t ShellServiceSyscallInvoke(uint64_t op, uint64_t exchange, uint64_t paylo
                                              SystemNoticeSeverity(request.severity), view, nullptr});
         return id ? int64_t(id) : -28;
     }
+    if (op == uint64_t(ShellServiceOp::RobotPublish) || op == uint64_t(ShellServiceOp::RobotRequest)) {
+        if (exchange || !payload || reserved1 || reserved2) return -22;
+        KernelOperationGuard guard(proc);
+        return RobotExchange(*proc, ShellServiceOp(op), payload, bytes);
+    }
     const bool tray = op == uint64_t(ShellServiceOp::TrayPublish) ||
                       op == uint64_t(ShellServiceOp::TrayNextInput) ||
                       op == uint64_t(ShellServiceOp::TrayMediaPlayers);
@@ -720,6 +899,8 @@ int64_t ShellServiceSyscallInvoke(uint64_t op, uint64_t exchange, uint64_t paylo
     case ShellServiceOp::TrayPublish:
     case ShellServiceOp::TrayNextInput:
     case ShellServiceOp::TrayMediaPlayers:
+    case ShellServiceOp::RobotPublish:
+    case ShellServiceOp::RobotRequest:
     case ShellServiceOp::SystemNoticePost:
     case ShellServiceOp::NoticeEvent:
     case ShellServiceOp::SystemNoticeQuery:

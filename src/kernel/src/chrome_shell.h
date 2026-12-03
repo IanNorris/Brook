@@ -15,6 +15,8 @@
 
 #include "launcher_model.h"
 #include "chrome_tray.h"
+#include "named_bridge_presence_view.h"
+#include "chrome_robot.h"
 
 namespace brook {
 
@@ -140,8 +142,22 @@ struct ChromeTaskbarModel {
     uint64_t uptimeMs;
     int32_t mouseX, mouseY;
     const ChromeTrayState* tray = nullptr;
+    bool agentBusy = false;
+    uint8_t robotUnread = 0;
 };
 
+DesktopRect ChromeRobotPopupRect(const ChromeStyle&, DesktopRect anchor, int screenW, int taskbarY);
+struct ChromeRobotChatLayout {
+    DesktopRect edit, send, status, presence, queue, activity, thread, agents, agentsMore;
+    uint8_t queueRows, activeRows, readyRows, recentRows;
+    DesktopRect leases[2], blockers[RobotBlockers];
+};
+ChromeRobotChatLayout ChromeRobotChat(const ChromeStyle&, DesktopRect, const RobotWorkerView&, const RobotComposer&);
+void ChromeRobotReadBatch(const ChromeStyle&, DesktopRect, const RobotWorkerView&, const RobotComposer&,
+                          char (&shown)[RobotActionBytes]);
+void ChromeBuildRobotPopup(DesktopRect, const NamedPresenceSnapshot&, const RobotWorkerView&,
+                           const RobotComposer&, bool pinned, int mouseX, int mouseY,
+                           const ChromeStyle&, ChromeDisplayList&);
 void ChromeBuildTaskbar(const ChromeTaskbarModel& model, const ChromeStyle& style, ChromeDisplayList& out);
 
 // The speaker glyph shared by the tray icon and the popup's mute button.

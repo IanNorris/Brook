@@ -36,6 +36,8 @@ const ChromeFontSet& ChromeFontsForScale(uint32_t) { return g_chromeFonts100; }
 const FontAtlas& DesktopFontForScale(uint32_t) { return g_desktopFont100; }
 const char* BuildGitHash(){return "test";}
 const char* BuildGitCommit(){return "0123456789abcdef0123456789abcdef01234567";}
+static NamedPresenceSnapshot fixtureRobot{};
+void DebugNamedPresenceSnapshot(uint64_t, NamedPresenceSnapshot& out) { out = fixtureRobot; }
 static BootGuardSlot fixtureSlot{};
 BootGuardSlot BootTimingHandoffSlot() { return fixtureSlot; }
 bool HardwareBuildProvenanceRead(DesktopBuildProvenance& info) { info={};return false; }
@@ -167,6 +169,23 @@ static TrayInput fixtureLastTrayInput{};
 static unsigned fixtureTrayEvents{};
 static bool fixtureNotificationsEnabled;
 const ChromeTrayState& ShellServiceTrayState() { return fixtureTray; }
+static RobotWorkerView fixtureRobotWorker{};
+static RobotRequest fixtureRobotRequest{};
+const RobotWorkerView& ShellServiceRobot() { return fixtureRobotWorker; }
+bool ShellServiceSendRobot(RobotRequest& request)
+{
+    if (!fixtureRobotWorker.paired) return false;
+    request.attempt = fixtureRobotRequest.attempt + 1;
+    if (!request.id[0]) memcpy(request.id, "00000000000000000000000000000001", 33);
+    fixtureRobotRequest = request;
+    return true;
+}
+bool ShellServiceRobotAction(RobotAction kind, const char* argument)
+{
+    fixtureRobotRequest.kind = kind;
+    WmStrCopy(fixtureRobotRequest.argument, argument, sizeof(fixtureRobotRequest.argument));
+    return true;
+}
 bool SystemNoticeHasHistory() { return false; }
 bool SystemNotificationsEnabled() { return fixtureNotificationsEnabled; }
 void ShellServiceQueueTrayInput(const TrayInput& event) {
@@ -904,6 +923,125 @@ int main() {
         CHECK(kinds(s) >= 2 && s[1].kind == WmShellSurfaceKind::TrayFlyout);
         CHECK(WmTrayFlyoutPress(s[1].x + 12, s[1].y + 12, sw, sh) && WmTrayFlyoutVisible());
         CHECK(WmTrayFlyoutPress(tray.x, tray.y, sw, sh) && !WmTrayFlyoutVisible());
+        const auto robot = GetTaskbarLayout(sw, sh).agent;
+        CHECK(robot.w > 0 && WmTrayFlyoutPress(robot.x, robot.y, sw, sh));
+        CHECK(kinds(s) >= 2 && s[1].kind == WmShellSurfaceKind::RobotFlyout);
+        CHECK(WmTaskbarPopupForSurface(s[1].kind) == TaskbarPopup::Robot);
+        static ChromeShellModel robotModel{};
+        CHECK(WmCaptureShellModel(s[1], sw, sh, testTick, -1, -1, robotModel));
+        CHECK(robotModel.robotPopup && !robotModel.robot.busy);
+        fixtureRobot.busy = true;
+        fixtureRobot.sessions[0].occupied = fixtureRobot.sessions[0].active = true;
+        WmStrCopy(fixtureRobot.sessions[0].data.display, "Claude", sizeof(fixtureRobot.sessions[0].data.display));
+        WmStrCopy(fixtureRobot.sessions[0].data.name, "Troubleshooting", sizeof(fixtureRobot.sessions[0].data.name));
+        WmStrCopy(fixtureRobot.sessions[0].data.step, "Reading logs", sizeof(fixtureRobot.sessions[0].data.step));
+        fixtureRobot.recentCount = 1;
+        fixtureRobot.recent[0].outcome = NamedPresenceOutcome::Succeeded;
+        CHECK(WmCaptureShellModel(s[1], sw, sh, testTick, -1, -1, robotModel));
+        CHECK(robotModel.robot.busy && robotModel.robot.recentCount == 1);
+        CHECK(!strcmp(robotModel.robot.sessions[0].data.display, "Claude"));
+        ChromeListStorage<64, 1024> robotStorage;
+        auto robotList = ChromeListOn(robotStorage);
+        BuildShellModel(robotModel, WmChromeStyle(), robotList);
+        auto hasText = [&](const char* wanted) {
+            for (uint32_t i = 0; i < robotList.Count(); ++i) {
+                const auto& cmd = robotList.At(i);
+                if (cmd.op == ChromeOp::Text && !strcmp(robotList.TextAt(cmd.arg), wanted)) return true;
+            }
+            return false;
+        };
+        CHECK(!robotList.Overflowed() && hasText("Claude") && hasText("Troubleshooting") &&
+              hasText("Reading logs") && hasText("Recent activity") && !hasText("Completed"));
+
+        const auto controls = ChromeRobotChat(WmChromeStyle(), robotModel.rect, fixtureRobotWorker, g_robotChat);
+        CHECK(controls.edit.w > 0 && controls.send.w > 0);
+        fixtureRobotWorker.paired = fixtureRobotWorker.observed = 1;
+        fixtureRobotWorker.listener = RobotListener::Online;
+        memcpy(fixtureRobotWorker.machine, "qemu", 5);
+        memcpy(fixtureRobotWorker.holders[0].agent, "Fake agent", 11);
+        memcpy(fixtureRobotWorker.holders[0].session, "Queue smoke", 12);
+        CHECK(WmRobotPointerPress(controls.edit.x + 1, controls.edit.y + 1, sw, sh, true));
+        InputEvent entry{};
+        entry.type = InputEventType::KeyPress;
+        entry.scanCode = 0x1e;
+        entry.ascii = 'a';
+        CHECK(WmRobotKey(entry, false)); // Bridge-injected input is consumed, not used.
+        CHECK(WmRobotKey(entry, true));
+        CHECK(WmRobotPointerPress(controls.send.x + 1, controls.send.y + 1, sw, sh, false));
+        CHECK(fixtureRobotRequest.attempt == 0);
+        CHECK(WmRobotPointerPress(controls.send.x + 1, controls.send.y + 1, sw, sh, true));
+        CHECK(fixtureRobotRequest.attempt == 1 && !strcmp(fixtureRobotRequest.draft, "a"));
+        fixtureRobotWorker.attempt = 1;
+        fixtureRobotWorker.receipt = RobotReceipt::Uncertain;
+        CHECK(WmRobotPointerPress(controls.send.x + 1, controls.send.y + 1, sw, sh, true));
+        CHECK(fixtureRobotRequest.attempt == 2 && !strcmp(fixtureRobotRequest.id, "00000000000000000000000000000001"));
+        fixtureRobotWorker.attempt = 2;
+        fixtureRobotWorker.receipt = RobotReceipt::Read;
+        CHECK(WmCaptureShellModel(s[1], sw, sh, testTick, -1, -1, robotModel));
+        CHECK(!robotModel.robotComposer.draft[0] && robotModel.robotComposer.receipt == RobotReceipt::Read);
+        robotList.Clear();
+        BuildShellModel(robotModel, WmChromeStyle(), robotList);
+        CHECK(hasText("Read by coordinator") && hasText("Queue smoke " BROOK_CHROME_DOT " Fake agent"));
+        fixtureRobotWorker.threadAvailable = true;
+        fixtureRobotWorker.unread = 1;
+        fixtureRobotWorker.messageCount = 2;
+        const auto thread = ChromeRobotChat(WmChromeStyle(), robotModel.rect, fixtureRobotWorker, g_robotChat);
+        CHECK(thread.thread.w > 0);
+        CHECK(WmRobotScroll(thread.thread.x + 1, thread.thread.y + 1, 120, sw, sh, false));
+        CHECK(g_robotChat.threadOffset == 0);
+        CHECK(WmRobotScroll(thread.thread.x + 1, thread.thread.y + 1, 120, sw, sh, true));
+        CHECK(g_robotChat.threadOffset == 1);
+        auto& first = fixtureRobotWorker.messages[0];
+        first.incoming = 1;
+        WmStrCopy(first.id, "m000000001", sizeof(first.id));
+        WmStrCopy(first.text, "First incoming reply", sizeof(first.text));
+        auto& latest = fixtureRobotWorker.messages[1];
+        latest.incoming = 1;
+        WmStrCopy(latest.id, "m000000002", sizeof(latest.id));
+        WmStrCopy(latest.text, "New incoming reply", sizeof(latest.text));
+        char shown[RobotActionBytes]{};
+        ChromeRobotReadBatch(WmChromeStyle(), robotModel.rect, fixtureRobotWorker, g_robotChat, shown);
+        CHECK(!strcmp(shown, "m000000001"));  // Newer reply is below the scrolled viewport.
+        g_robotChat.threadOffset = 0;
+        ChromeRobotReadBatch(WmChromeStyle(), robotModel.rect, fixtureRobotWorker, g_robotChat, shown);
+        CHECK(!strcmp(shown, "m000000002,m000000001"));
+        ChromeRobotReadBatch(WmChromeStyle(), {}, fixtureRobotWorker, g_robotChat, shown);
+        CHECK(!shown[0]);
+        fixtureRobotWorker.activeCount = fixtureRobotWorker.activeTotal = 1;
+        fixtureRobotWorker.readyCount = fixtureRobotWorker.readyTotal = 2;
+        WmStrCopy(fixtureRobotWorker.active[0].agent, "Working agent", sizeof(fixtureRobotWorker.active[0].agent));
+        WmStrCopy(fixtureRobotWorker.active[0].step, "Measure desktop", sizeof(fixtureRobotWorker.active[0].step));
+        WmStrCopy(fixtureRobotWorker.active[0].status, "12 min", sizeof(fixtureRobotWorker.active[0].status));
+        WmStrCopy(fixtureRobotWorker.ready[0].step, "Check logs", sizeof(fixtureRobotWorker.ready[0].step));
+        WmStrCopy(fixtureRobotWorker.ready[0].agent, "Assigned owner", sizeof(fixtureRobotWorker.ready[0].agent));
+        WmStrCopy(fixtureRobotWorker.ready[1].step, "Capture frame", sizeof(fixtureRobotWorker.ready[1].step));
+        const auto groups = ChromeRobotChat(WmChromeStyle(), robotModel.rect, fixtureRobotWorker, g_robotChat);
+        CHECK(WmRobotPointerPress(groups.agents.x + 1, groups.agents.y + 1, sw, sh, true));
+        CHECK(g_robotChat.agentsOpen);
+        CHECK(WmCaptureShellModel(s[1], sw, sh, testTick, -1, -1, robotModel));
+        ChromeListStorage<128, 2048> workStorage;
+        auto workList = ChromeListOn(workStorage);
+        BuildShellModel(robotModel, WmChromeStyle(), workList);
+        auto textRect = [&](const char* label) {
+            for (uint32_t i = 0; i < workList.Count(); ++i) {
+                const auto& cmd = workList.At(i);
+                if (cmd.op == ChromeOp::Text && !strcmp(workList.TextAt(cmd.arg), label))
+                    return DesktopRect{cmd.x, cmd.y, 1, 1};
+            }
+            return DesktopRect{};
+        };
+        const auto active = textRect("Measure desktop");
+        const auto upNext = textRect("Up next");
+        const auto queued = textRect("Check logs");
+        CHECK(!workList.Overflowed() && active.w && upNext.w && queued.w);
+        CHECK(active.y < upNext.y && upNext.y < queued.y && active.x == queued.x);
+        const auto owner = textRect("Assigned owner");
+        CHECK(owner.y == queued.y && owner.x > queued.x && textRect("Unassigned").w);
+        CHECK(textRect("12 min").y == active.y && !textRect("Ready").w);
+        g_robotChat.agentsOpen = false;
+        fixtureRobotWorker = {};
+        CHECK(WmTrayFlyoutPress(robot.x, robot.y, sw, sh) && !WmTrayFlyoutVisible());
+        fixtureRobot = {};
         WmCyclePerformanceHud();
         CHECK(GetTaskbarLayout(sw, sh).hud.w > 0);
         WmCyclePerformanceHud();

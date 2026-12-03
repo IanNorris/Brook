@@ -53,6 +53,7 @@ bool WmTaskbarPopupPinned()
 }
 
 // Debug-bridge agent indicator cache (see WmAgentIndicatorRefresh).
+static bool g_agentIndicatorBusy = false;
 static uint8_t g_agentIndicatorState = 0; // BridgePresenceState
 static uint32_t g_agentIndicatorPeer = 0;
 static uint64_t g_agentIndicatorSilentMs = 0;
@@ -178,7 +179,7 @@ static TaskbarLayout GetTaskbarLayout(uint32_t screenW, uint32_t screenH)
     for (int i = 0; i < total; ++i)
         if (ids[i] == g_taskbarPageTarget) focused = i;
     return ChromeTaskbarLayoutFor(WmChromeStyle(), screenW, screenH, clock,
-                                  __atomic_load_n(&g_agentIndicatorState, __ATOMIC_ACQUIRE) != 0,
+                                  true,
                                   WmGetTaskbarMetrics(), ids, total, focused, buildText, g_hudMode == WmHudMode::Compact,
                                   labels, ShellServiceTrayState().itemCount, ShutdownRestartPromptStatus().pending,
                                   SystemNotificationsEnabled() &&
@@ -229,8 +230,13 @@ bool WmAgentIndicatorRefresh(uint64_t now)
     const uint8_t state = static_cast<uint8_t>(view.state);
     __atomic_store_n(&g_agentIndicatorPeer, view.peer, __ATOMIC_RELAXED);
     __atomic_store_n(&g_agentIndicatorSilentMs, view.silentMs, __ATOMIC_RELAXED);
+    NamedPresenceSnapshot named{};
+    DebugNamedPresenceSnapshot(now, named);
+    const auto& observed = ShellServiceRobot();
+    const bool busy = view.busy || named.busy || observed.holders[0].agent[0] || observed.holders[1].agent[0];
+    const bool busyChanged = __atomic_exchange_n(&g_agentIndicatorBusy, busy, __ATOMIC_ACQ_REL) != busy;
     const uint8_t previous = __atomic_exchange_n(&g_agentIndicatorState, state, __ATOMIC_ACQ_REL);
-    if (previous == state) return false;
+    if (previous == state) return busyChanged;
     const uint8_t* o = reinterpret_cast<const uint8_t*>(&view.peer);
     SerialPrintf("WM: agent indicator %s peer=%u.%u.%u.%u silent_ms=%u\n", BridgePresenceStateName(view.state),
                  o[0], o[1], o[2], o[3], static_cast<uint32_t>(view.silentMs));
@@ -251,6 +257,10 @@ static void AgentIndicatorTooltip(char (&text)[48])
         append(digits);
     };
     text[0] = 0;
+    if (state == static_cast<uint8_t>(BridgePresenceState::Hidden)) {
+        append("Agents");
+        return;
+    }
     if (state == static_cast<uint8_t>(BridgePresenceState::Connected)) {
         append("Agent connected from ");
         const uint8_t* o = reinterpret_cast<const uint8_t*>(&peer);
@@ -515,6 +525,7 @@ static void WmCaptureVolumePopup(uint32_t screenW, uint32_t screenH, int32_t mou
 
 using WmTrayFlyout = TaskbarPopup;
 static WmTrayFlyout g_trayFlyout;
+static RobotComposer g_robotChat;
 static uint32_t g_diskPopupFirst;
 static int32_t g_diskScrollRemainder;
 
@@ -561,7 +572,7 @@ DesktopStatsPanel WmDetailedStatsSelected() { return WmStatsPanel(g_trayFlyout);
 
 static constexpr WmTrayFlyout TrayFlyouts[] = {
     WmTrayFlyout::Network, WmTrayFlyout::Temperature, WmTrayFlyout::Disk, WmTrayFlyout::CpuMemory,
-    WmTrayFlyout::Compositor, WmTrayFlyout::App, WmTrayFlyout::Calendar, WmTrayFlyout::Build,
+    WmTrayFlyout::Compositor, WmTrayFlyout::App, WmTrayFlyout::Calendar, WmTrayFlyout::Build, WmTrayFlyout::Robot,
 };
 bool WmTrayFlyoutVisible()
 {
@@ -574,6 +585,7 @@ bool WmTrayFlyoutVisible()
 static void WmBuildFeatureCancel();
 void WmTrayFlyoutClose()
 {
+    g_robotChat.focused = false;
     WmBuildFeatureCancel();
     if (!g_taskbarPopupPin.Is(g_trayFlyout)) g_trayFlyout = WmTrayFlyout::None;
 }
@@ -1267,6 +1279,95 @@ bool WmBuildFlyoutScroll(int32_t x, int32_t y, int delta120, uint32_t sw, uint32
 
 static DesktopRect WmTrayFlyoutLayout(uint32_t sw, uint32_t sh, TaskbarPopup popup);
 
+static void WmRobotSend()
+{
+    g_robotChat.Reconcile(ShellServiceRobot());
+    if (!g_robotChat.CanSend()) return;
+    RobotRequest request{};
+    memcpy(request.id, g_robotChat.id, sizeof(request.id));
+    memcpy(request.draft, g_robotChat.draft, g_robotChat.length + 1);
+    if (!ShellServiceSendRobot(request)) return;
+    g_robotChat.attempt = request.attempt;
+    g_robotChat.threadOffset = 0;
+    g_robotChat.receipt = RobotReceipt::Pending;
+    memcpy(g_robotChat.id, request.id, sizeof(request.id));
+}
+
+bool WmRobotPointerPress(int32_t x, int32_t y, uint32_t sw, uint32_t sh, bool local)
+{
+    if (WmTaskbarHidden() || WmLauncherVisible() || WmTaskbarPopupAt(x, y, sw, sh) != TaskbarPopup::Robot) {
+        if (local) g_robotChat.focused = false;
+        return false;
+    }
+    const auto place = WmPlacedTaskbarPopup(TaskbarPopup::Robot, sw, sh);
+    const auto& worker = ShellServiceRobot();
+    const auto controls = ChromeRobotChat(WmChromeStyle(), {place.x, place.y, int(place.w), int(place.h)},
+                                          worker, g_robotChat);
+    const auto activate = [&](DesktopRect rect) { return rect.w > 0 && rect.contains(x, y); };
+    if (activate(controls.queue) || activate(controls.activity) ||
+        activate(controls.agents) || activate(controls.agentsMore)) {
+        if (!local) return true;
+        g_robotChat.focused = false;
+        if (activate(controls.queue) && worker.queueCount) g_robotChat.queueOpen = !g_robotChat.queueOpen;
+        if (activate(controls.activity) && worker.recentCount) g_robotChat.activityOpen = !g_robotChat.activityOpen;
+        if (activate(controls.agents) && (worker.activeTotal || worker.readyTotal)) g_robotChat.agentsOpen = !g_robotChat.agentsOpen;
+        if (activate(controls.agentsMore)) ShellServiceRobotAction(RobotAction::Board, "tasks");
+        return true;
+    }
+    for (unsigned i = 0; i < worker.blockerCount && i < RobotBlockers; ++i) {
+        const auto& blocker = worker.blockers[i];
+        if (blocker.kind != RobotBlockerKind::Decision || !blocker.decision[0] || !activate(controls.blockers[i]))
+            continue;
+        if (local) {
+            g_robotChat.focused = false;
+            ShellServiceRobotAction(RobotAction::Decision, blocker.decision);
+        }
+        return true;
+    }
+    if (controls.edit.contains(x, y) || controls.send.contains(x, y)) {
+        if (local) {
+            if (controls.edit.contains(x, y)) g_robotChat.focused = true;
+            else WmRobotSend();
+        }
+        return true;
+    }
+    if (local) g_robotChat.focused = false;
+    return false;
+}
+
+bool WmRobotScroll(int32_t x, int32_t y, int delta120, uint32_t sw, uint32_t sh, bool local)
+{
+    if (WmTaskbarPopupAt(x, y, sw, sh) != TaskbarPopup::Robot) return false;
+    const auto place = WmPlacedTaskbarPopup(TaskbarPopup::Robot, sw, sh);
+    const auto& worker = ShellServiceRobot();
+    const auto layout = ChromeRobotChat(WmChromeStyle(), {place.x, place.y, int(place.w), int(place.h)},
+                                        worker, g_robotChat);
+    if (local && layout.thread.contains(x, y) && worker.messageCount && delta120) {
+        const int offset = int(g_robotChat.threadOffset) + (delta120 > 0 ? 1 : -1);
+        g_robotChat.threadOffset = offset < 0 ? 0 : offset >= worker.messageCount ? worker.messageCount - 1 : offset;
+        CompositorMarkDirty();
+    }
+    return true;
+}
+
+bool WmRobotKey(const InputEvent& event, bool local)
+{
+    if (!g_robotChat.focused) return false;
+    if (WmTaskbarHidden() || WmLauncherVisible() ||
+        (g_trayFlyout != TaskbarPopup::Robot && !g_taskbarPopupPin.Is(TaskbarPopup::Robot))) {
+        g_robotChat.focused = false;
+        return false;
+    }
+    if (!local || event.type != InputEventType::KeyPress) return true;
+    g_robotChat.Reconcile(ShellServiceRobot());
+    if (event.scanCode == 0x01) g_robotChat.focused = false;
+    else if (!(event.modifiers & (INPUT_MOD_CTRL | INPUT_MOD_ALT | INPUT_MOD_SUPER))) {
+        if (event.scanCode == 0x1c) WmRobotSend();
+        else g_robotChat.Edit(event.ascii, event.scanCode == 0x0e);
+    }
+    return true;
+}
+
 bool WmTrayFlyoutPress(int32_t mx, int32_t my, uint32_t sw, uint32_t sh)
 {
     if (WmTaskbarHidden() || (WmLauncherVisible() && WmTaskbarPopupPinned())) return false;
@@ -1312,7 +1413,8 @@ bool WmTrayFlyoutPress(int32_t mx, int32_t my, uint32_t sw, uint32_t sh)
         WmTrayFlyoutClose();
         return true;
     }
-    const auto next = l.network.contains(mx, my) ? WmTrayFlyout::Network :
+    const auto next = l.agent.contains(mx, my) ? WmTrayFlyout::Robot :
+                      l.network.contains(mx, my) ? WmTrayFlyout::Network :
                       l.metrics[6].contains(mx, my) ? WmTrayFlyout::Temperature :
                       l.metrics[2].contains(mx, my) ? WmTrayFlyout::Disk :
                       l.metrics[0].contains(mx, my) || l.metrics[1].contains(mx, my) ? WmTrayFlyout::CpuMemory :
@@ -1374,6 +1476,10 @@ static DesktopRect WmTrayFlyoutLayout(uint32_t sw, uint32_t sh, TaskbarPopup pop
     if (popup == TaskbarPopup::None || WmTaskbarHidden()) return {};
     if (popup == TaskbarPopup::Disk) return WmDiskPopupLayout(sw, sh).panel;
     if (popup == TaskbarPopup::Calendar) return WmCalendarPopupLayout(sw, sh, RtcReadTaskbarClock().date).panel;
+    if (popup == TaskbarPopup::Robot) {
+        const auto layout = GetTaskbarLayout(sw, sh);
+        return ChromeRobotPopupRect(WmChromeStyle(), layout.agent, int(sw), layout.y);
+    }
     if (popup == TaskbarPopup::Build) return WmBuildPopupLayout(sw, sh, WmBuildInformation(ApicTickCount())).panel;
     const auto stats = WmStatsPanel(popup);
     if (stats != DesktopStatsPanel::None) return WmStatsPopupLayout(sw, sh, stats).panel;
@@ -1449,7 +1555,7 @@ static DesktopRect WmAppMenuNaturalRect(uint32_t sw, uint32_t sh, uint32_t owner
 uint32_t WmCollectTaskbarPopupSurfaces(uint32_t sw, uint32_t sh, WmShellSurface* out)
 {
     if (WmTaskbarHidden() || WmLauncherVisible() || WmWindowMenuOpen()) return 0;
-    constexpr unsigned limit = unsigned(TaskbarPopup::Build);
+    constexpr unsigned limit = unsigned(TaskbarPopup::Robot);
     TaskbarPopup kinds[limit]{};
     DesktopRect original[limit]{}, placed[limit]{};
     uint32_t count = 0, seen = 0;
@@ -1501,7 +1607,7 @@ uint32_t WmCollectTaskbarPopupSurfaces(uint32_t sw, uint32_t sh, WmShellSurface*
     }
     TaskbarPlacePopups(placed, count, left, right, gap);
     uint32_t emitted = 0;
-    for (unsigned i = 0; i < count; ++i) {
+    for (unsigned i = 0; i < count && emitted < WM_TASKBAR_POPUP_SURFACE_LIMIT; ++i) {
         const auto p = placed[i];
         if (p.w <= 0) continue;
         out[emitted++] = {TaskbarPopupSurfaceKinds[unsigned(kinds[i])], p.x, p.y,
@@ -1512,7 +1618,7 @@ uint32_t WmCollectTaskbarPopupSurfaces(uint32_t sw, uint32_t sh, WmShellSurface*
 
 static WmShellSurface WmPlacedTaskbarPopup(TaskbarPopup popup, uint32_t sw, uint32_t sh)
 {
-    WmShellSurface surfaces[unsigned(TaskbarPopup::Build)]{};
+    WmShellSurface surfaces[unsigned(TaskbarPopup::Robot)]{};
     const uint32_t count = WmCollectTaskbarPopupSurfaces(sw, sh, surfaces);
     for (uint32_t i = 0; i < count; ++i)
         if (TaskbarPopupSurfaceKinds[unsigned(popup)] == surfaces[i].kind) return surfaces[i];
@@ -1521,7 +1627,7 @@ static WmShellSurface WmPlacedTaskbarPopup(TaskbarPopup popup, uint32_t sw, uint
 
 static TaskbarPopup WmTaskbarPopupAt(int32_t x, int32_t y, uint32_t sw, uint32_t sh)
 {
-    WmShellSurface surfaces[unsigned(TaskbarPopup::Build)]{};
+    WmShellSurface surfaces[unsigned(TaskbarPopup::Robot)]{};
     const uint32_t count = WmCollectTaskbarPopupSurfaces(sw, sh, surfaces);
     for (uint32_t i = 0; i < count; ++i) {
         const auto& s = surfaces[i];
@@ -1593,6 +1699,18 @@ static void WmCaptureTrayFlyout(const WmShellSurface& surface, uint32_t sw, uint
                                uint64_t uptimeMs, int32_t mx, int32_t my, ChromeShellModel& snapshot)
 {
     const auto popup = WmTaskbarPopupForSurface(surface.kind);
+    if (popup == TaskbarPopup::Robot) {
+        snapshot.kind = ChromeShellKind::TrayFlyout;
+        snapshot.rect = {surface.x, surface.y, int(surface.w), int(surface.h)};
+        snapshot.robotPopup = true;
+        DebugNamedPresenceSnapshot(uptimeMs, snapshot.robot);
+        snapshot.robotWorker = ShellServiceRobot();
+        g_robotChat.Reconcile(snapshot.robotWorker);
+        snapshot.robotComposer = g_robotChat;
+        WmCapturePopupPin(ChromeTrayFlyoutPinRect(WmChromeStyle(), snapshot.rect), mx, my,
+                          g_taskbarPopupPin.Is(popup), snapshot);
+        return;
+    }
     if (popup == TaskbarPopup::Build) {
         const auto info = WmBuildInformation(uptimeMs);
         const auto layout = WmBuildPopupLayout(sw, sh, info);
@@ -1859,8 +1977,10 @@ static void WmCaptureTaskbar(uint32_t screenW, uint32_t screenH, uint64_t uptime
     }
     if (layout.agent.w > 0) {
         const uint8_t agent = __atomic_load_n(&g_agentIndicatorState, __ATOMIC_ACQUIRE);
-        snapshot.agentShown = agent != 0;
+        snapshot.agentShown = true;
+        snapshot.agentBusy = __atomic_load_n(&g_agentIndicatorBusy, __ATOMIC_ACQUIRE);
         snapshot.agentStale = agent == static_cast<uint8_t>(BridgePresenceState::Stale);
+        snapshot.robotUnread = ShellServiceRobot().unread;
     }
     snapshot.uptimeMs = ShellCadenceTick + (busy ? (uptimeMs / 100 % 8) * 100 : 0);
     const DesktopRect bounds{0, layout.y, layout.screenW, layout.screenH - layout.y};
