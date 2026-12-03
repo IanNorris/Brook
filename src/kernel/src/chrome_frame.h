@@ -20,6 +20,7 @@ struct ChromeFrameModel {
     const uint32_t* icon;     // window icon (borrowed); null: missing glyph
     int32_t mouseX, mouseY;   // hover; a button is hovered anywhere in its hit rect
     const BrookCaptionStrip* captionStrip = nullptr;
+    bool glassFrameEdges = false; // a negotiated offscreen capture
 };
 
 void ChromeBuildFrame(const ChromeFrameModel& model, const ChromeStyle& style, ChromeDisplayList& out);

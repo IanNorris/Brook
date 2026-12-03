@@ -2449,13 +2449,14 @@ static void WmCaptureShellIcon(ChromeShellIcon& out, const uint32_t* icon)
 static void RenderWindowChrome(uint32_t* buf, uint32_t stride,
                                 uint32_t screenW, uint32_t screenH,
                                 const Window& w,
-                                int32_t mouseX = -1, int32_t mouseY = -1)
+                                int32_t mouseX = -1, int32_t mouseY = -1,
+                                bool glassFrameEdges = false)
 {
     if (!buf || !stride || !screenW || !screenH || !w.proc || !w.visible) return;
     if (w.noChrome && !w.captionOverlay) return;
     LauncherReadGuard icons;
     const ChromeFrameModel model{WindowChromeLayout(w), w.clientW, w.focused, w.state == WindowState::Maximized,
-                                 w.noChrome, w.captionStyle, WindowDisplayTitle(w), WindowIcon(w, icons.get()), mouseX, mouseY, &w.captionStrip};
+                                 w.noChrome, w.captionStyle, WindowDisplayTitle(w), WindowIcon(w, icons.get()), mouseX, mouseY, &w.captionStrip, glassFrameEdges};
     ChromeFrameStorage storage;
     ChromeDisplayList list = ChromeListOn(storage);
     ChromeBuildFrame(model, WmChromeStyle(), list);
@@ -4069,12 +4070,15 @@ int64_t WmDesktopLayersUseIfBothPresentable(const WmDesktopLayers& base,const Wm
     return use(context);
 }
 struct DesktopChromeEpochs {uint32_t theme,appearance,scale;uint64_t settings,launcher;};
-static uint64_t DesktopChromeKeyLocked(const DesktopChromeEpochs& layers,const Window& origin0,int32_t mouseX,int32_t mouseY);
-static uint64_t DesktopChromeKeyLocked(const WmDesktopLayers& layers,const Window& origin0,int32_t mouseX,int32_t mouseY) {
+static uint64_t DesktopChromeKeyLocked(const DesktopChromeEpochs& layers,const Window& origin0,int32_t mouseX,int32_t mouseY,
+                                       bool glassFrameEdges=false);
+static uint64_t DesktopChromeKeyLocked(const WmDesktopLayers& layers,const Window& origin0,int32_t mouseX,int32_t mouseY,
+                                       bool glassFrameEdges) {
     return DesktopChromeKeyLocked(DesktopChromeEpochs{uint32_t(layers.theme),uint32_t(layers.appearance),uint32_t(layers.scale),
-        layers.settingsGeneration,layers.launcherGeneration},origin0,mouseX,mouseY);
+        layers.settingsGeneration,layers.launcherGeneration},origin0,mouseX,mouseY,glassFrameEdges);
 }
-static uint64_t DesktopChromeKeyLocked(const DesktopChromeEpochs& layers,const Window& origin0,int32_t mouseX,int32_t mouseY) {
+static uint64_t DesktopChromeKeyLocked(const DesktopChromeEpochs& layers,const Window& origin0,int32_t mouseX,int32_t mouseY,
+                                       bool glassFrameEdges) {
     // origin0 has x=y=0, exactly as RenderWindowChrome sees it in a capture.
     int32_t hover=-1;
     const ChromeLayout layout=WindowChromeLayout(origin0);
@@ -4092,6 +4096,7 @@ static uint64_t DesktopChromeKeyLocked(const DesktopChromeEpochs& layers,const W
     in.clientOffsetX=origin0.clientX();in.clientOffsetY=origin0.clientY();
     in.state=static_cast<uint32_t>(origin0.state);
     in.focused=origin0.focused;in.visible=origin0.visible;in.noChrome=origin0.noChrome;
+    in.glassFrameEdges=glassFrameEdges && !origin0.noChrome;
     in.captionOverlay=origin0.noChrome && origin0.captionOverlay ?
         (1ull<<63)|(uint64_t(origin0.captionHeight)<<32)|(uint64_t(origin0.captionInsetTop)<<16)|origin0.captionInsetRight : 0;
     in.captionStyle=origin0.noChrome && origin0.captionOverlay ? origin0.captionStyle : 0;
@@ -4186,7 +4191,7 @@ BrookDesktopSurface WmShellSurfaceRecord(const WmShellSurface& surface,uint64_t 
 }
 int64_t WmDesktopChromeCapture(const WmDesktopLayers& layers,uint32_t index,
                                WmDesktopChrome* info,uint32_t* pixels,uint64_t capacity,
-                               int32_t mouseX,int32_t mouseY,bool tolerateVisualChanges,bool spansOnly) {
+                               int32_t mouseX,int32_t mouseY,bool tolerateVisualChanges,bool spansOnly,bool glassFrameEdges) {
     if(!info || index>=layers.count || layers.count>WM_MAX_WINDOWS)return -22;
     Window local{};uint32_t width=0,height=0;int16_t originX=0,originY=0;
     {
@@ -4211,7 +4216,7 @@ int64_t WmDesktopChromeCapture(const WmDesktopLayers& layers,uint32_t index,
                 return n<(-2147483647ll-1)?int32_t(-2147483647-1):n>2147483647ll?int32_t(2147483647):int32_t(n);
             };
             *info={source.noChrome?block.x:source.x,source.noChrome?block.y:source.y,width,height,
-                DesktopChromeKeyLocked(layers,origin0,noMouseKey?-1:rel(mouseX,source.x),noMouseKey?-1:rel(mouseY,source.y)),0,0,0,0};
+                DesktopChromeKeyLocked(layers,origin0,noMouseKey?-1:rel(mouseX,source.x),noMouseKey?-1:rel(mouseY,source.y),glassFrameEdges),0,0,0,0};
             if(!source.noChrome){
                 // Interior clipped to the surface (always inside it for a frame).
                 const int64_t ix=int64_t(origin0.clientX()),iy=int64_t(origin0.clientY());
@@ -4256,7 +4261,7 @@ int64_t WmDesktopChromeCapture(const WmDesktopLayers& layers,uint32_t index,
         return n<(-2147483647ll-1)?int32_t(-2147483647-1):n>2147483647ll?int32_t(2147483647):int32_t(n);
     };
     const bool noMouse=mouseX==-1 && mouseY==-1;
-    RenderWindowChrome(pixels,width,width,height,local,noMouse?-1:relative(mouseX,originX),noMouse?-1:relative(mouseY,originY));
+    RenderWindowChrome(pixels,width,width,height,local,noMouse?-1:relative(mouseX,originX),noMouse?-1:relative(mouseY,originY),glassFrameEdges);
     if(CompositorGlassActive() && local.state!=WindowState::Maximized && !local.blurRadius)
         ChromeMaskFrameCorners(pixels,width,width,height,{0,0,width,height},WmChromeMaterial(),local.focused);
     ProcessUnref(local.proc);

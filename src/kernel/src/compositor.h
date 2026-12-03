@@ -43,6 +43,7 @@ bool CompositorGlassRequested();
 // Layers op 18: record the calling renderer's BROOK_DESKTOP_CAP_* bits
 // (owner: the present-lease owner identity). Returns the bits recorded.
 uint32_t CompositorSetRendererCapabilities(uint64_t owner,uint32_t caps);
+bool CompositorRendererHasGlassFrameEdges(uint64_t owner);
 // The active backend can blur (latched at the last frame boundary).
 bool CompositorBackendBlurActive();
 uint64_t CompositorBackendBlurChanges();

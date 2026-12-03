@@ -74,7 +74,8 @@ void ChromeBuildFrame(const ChromeFrameModel& m, const ChromeStyle& s, ChromeDis
     const ChromeMaterialCache* cached = s.glass ? s.material : nullptr;
     const int tx = x + border, ty = y + border;
     const int titleH = s.M(DesktopMetrics::TitleBase);
-    const uint32_t flat = 0xff000000u | p.titleInactive;
+    const uint32_t flat = m.glassFrameEdges && s.glass ? s.MaterialColor(p.titleInactive) :
+                          0xff000000u | p.titleInactive;
     const uint32_t title = cached ? cached->rows[m.focused][0] : bg;
     const uint32_t top = cached ? cached->rims[m.focused][0] : edge;
     const uint32_t divider = cached ? (title & 0xff000000u) | p.titleDivider : 0xff000000u | p.titleDivider;

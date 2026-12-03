@@ -51,7 +51,6 @@ struct QuadBackdrop {
     uint8_t used[BROOK_VK_MAX_LAYERS],chromeClass[BROOK_VK_MAX_LAYERS];
     struct QuadBackdropTile tiles[QUAD_BACKDROP_TILES];
 };
-
 /* Theme strengths (brook_appearance_blur_strength): Light 2, Moderate 8,
  * Heavy 16. The result is close to a Gaussian with sigma about G: 15, 31
  * and 62 desktop pixels (7.5, 15 and 31 logical pixels at 200%). */
@@ -136,58 +135,100 @@ static inline void quad_backdrop_reserve(struct QuadRect s,unsigned depth,unsign
     *w=out[0];*h=out[1];
 }
 
-/* Shelf packing in tile order at capture scale 1/2^base. */
-static inline int quad_backdrop_pack(struct QuadBackdrop *p,uint32_t width,uint32_t height,unsigned base)
+/* Shelf packing in tile order at capture scale 1/2^base. A failed placement
+ * does not advance the shelf, so an optional tile can be skipped in place. */
+struct QuadBackdropShelf { uint32_t x,y,band; };
+static inline int quad_backdrop_place(struct QuadBackdropShelf *s,struct QuadBackdropTile *t,
+                                      uint32_t width,uint32_t height,unsigned base)
 {
-    uint32_t x=0,y=0,band=0;
-    for(unsigned i=0;i<p->count;++i){
-        struct QuadBackdropTile *t=&p->tiles[i];
-        t->depth=(uint8_t)quad_backdrop_depth(t->radius);
-        if(t->depth<base+QUAD_BACKDROP_FINAL+1 || t->depth-base>=QUAD_BACKDROP_MIPS)return 0;
-        uint32_t w,h;quad_backdrop_reserve(t->screen,t->depth,base,width,height,&w,&h);
-        if(w>QUAD_BACKDROP_WIDTH)return 0;
-        if(x+w>QUAD_BACKDROP_WIDTH){x=0;y+=band;band=0;}
-        if(y+h>QUAD_BACKDROP_HEIGHT)return 0;
-        t->base=(uint8_t)base;t->mips=(uint8_t)(t->depth-base);
-        t->capture=quad_backdrop_capture(t->screen,t->depth,width,height);
-        const int32_t b=1<<base;
-        t->atlas=(struct QuadRect){(int32_t)x,(int32_t)y,
-            (int32_t)x+(t->capture.x1-t->capture.x0+b-1)/b,(int32_t)y+(t->capture.y1-t->capture.y0+b-1)/b};
-        x+=w;if(h>band)band=h;
-    }
+    t->depth=(uint8_t)quad_backdrop_depth(t->radius);
+    if(t->depth<base+QUAD_BACKDROP_FINAL+1 || t->depth-base>=QUAD_BACKDROP_MIPS)return 0;
+    uint32_t w,h;quad_backdrop_reserve(t->screen,t->depth,base,width,height,&w,&h);
+    if(w>QUAD_BACKDROP_WIDTH)return 0;
+    struct QuadBackdropShelf next=*s;
+    if(next.x+w>QUAD_BACKDROP_WIDTH){next.x=0;next.y+=next.band;next.band=0;}
+    if(next.y+h>QUAD_BACKDROP_HEIGHT)return 0;
+    t->base=(uint8_t)base;t->mips=(uint8_t)(t->depth-base);
+    t->capture=quad_backdrop_capture(t->screen,t->depth,width,height);
+    const int32_t b=1<<base;
+    t->atlas=(struct QuadRect){(int32_t)next.x,(int32_t)next.y,
+        (int32_t)next.x+(t->capture.x1-t->capture.x0+b-1)/b,
+        (int32_t)next.y+(t->capture.y1-t->capture.y0+b-1)/b};
+    next.x+=w;if(h>next.band)next.band=h;
+    *s=next;
+    return 1;
+}
+static inline int quad_backdrop_pack(struct QuadBackdrop *p,uint32_t width,uint32_t height,
+                                     unsigned base,struct QuadBackdropShelf *shelf)
+{
+    *shelf=(struct QuadBackdropShelf){0};
+    for(unsigned i=0;i<p->count;++i)
+        if(!quad_backdrop_place(shelf,&p->tiles[i],width,height,base))return 0;
     return 1;
 }
 
-static inline int quad_backdrop_layout(struct QuadBackdrop *p,const uint32_t *scene,
-                                      const struct QuadRect *holes,const uint64_t *keys)
+/* Ignore hidden or off-output rectangles. Negative means the record is
+ * malformed (the primary plan retains its original fail-closed behavior). */
+static inline int quad_backdrop_visible(struct QuadBackdropTile *t,const uint32_t *scene,
+                                        const struct QuadRect *holes)
+{
+    if(t->layer>=scene[2] || !t->below || t->below>t->layer)return -1;
+    const uint32_t *own=quad_backdrop_layer(scene,t->layer);
+    t->screen=quad_rect_intersect(t->screen,quad_layer_bounds(own,scene[0],scene[1]));
+    if(quad_rect_empty(t->screen))return 0;
+    for(unsigned top=t->layer+1;top<scene[2];++top){
+        const uint32_t *higher=quad_backdrop_layer(scene,top);
+        if(quad_layer_replaces(higher) &&
+           quad_rect_contains(quad_layer_bounds(higher,scene[0],scene[1]),t->screen) &&
+           (!holes || quad_rect_empty(quad_rect_intersect(holes[top],t->screen))))return 0;
+    }
+    return quad_layer_replaces(own)?-1:1;
+}
+
+static inline int quad_backdrop_overlaps(const struct QuadBackdrop *p,unsigned count,
+                                         const struct QuadBackdropTile *tile)
+{
+    for(unsigned i=0;i<count;++i)
+        if(p->tiles[i].layer==tile->layer &&
+           !quad_rect_empty(quad_rect_intersect(p->tiles[i].screen,tile->screen)))return 1;
+    return 0;
+}
+
+static inline int quad_backdrop_layout_edges(struct QuadBackdrop *p,const uint32_t *scene,
+                                            const struct QuadRect *holes,const uint64_t *keys,
+                                            const struct QuadBackdropTile *edges,unsigned edgeCount)
 {
     if(p->count>QUAD_BACKDROP_TILES || !scene[0] || !scene[1])goto fail;
-    if(!p->count)return 1;
-    for(unsigned i=0;i<p->count;++i){
+    for(unsigned i=0;i<p->count;){
         struct QuadBackdropTile *t=&p->tiles[i];
-        if(t->layer>=scene[2] || !t->below || t->below>t->layer)goto fail;
-        const uint32_t *own=quad_backdrop_layer(scene,t->layer);
-        t->screen=quad_rect_intersect(t->screen,quad_layer_bounds(own,scene[0],scene[1]));
-        int covered=0;
-        for(unsigned top=t->layer+1;!covered && top<scene[2];++top){
-            const uint32_t *higher=quad_backdrop_layer(scene,top);
-            covered=quad_layer_replaces(higher) &&
-                quad_rect_contains(quad_layer_bounds(higher,scene[0],scene[1]),t->screen) &&
-                (!holes || quad_rect_empty(quad_rect_intersect(holes[top],t->screen)));
-        }
-        if(quad_rect_empty(t->screen) || covered){
+        const int visible=quad_backdrop_visible(t,scene,holes);
+        if(visible<0)goto fail;
+        if(!visible){
             --p->count;
             memmove(t,t+1,(p->count-i)*sizeof(*t));
-            --i;continue;
+            continue;
         }
-        if(quad_layer_replaces(own))goto fail;
-        for(unsigned j=0;j<i;++j)
-            if(p->tiles[j].layer==t->layer && !quad_rect_empty(quad_rect_intersect(p->tiles[j].screen,t->screen)))
-                goto fail;
+        if(quad_backdrop_overlaps(p,i,t))goto fail;
+        ++i;
+    }
+    /* Pack primary Glass before edges. Never lower the capture resolution or
+     * move a titlebar, taskbar or popup to accommodate an optional edge. */
+    struct QuadBackdropShelf shelf;
+    unsigned base=1;
+    if(!quad_backdrop_pack(p,scene[0],scene[1],base,&shelf)){
+        ++base;
+        if(!quad_backdrop_pack(p,scene[0],scene[1],base,&shelf))goto fail;
+    }
+    // Prefer the topmost visible windows when there is leftover space.
+    for(unsigned i=edgeCount;i>0 && p->count<QUAD_BACKDROP_TILES;--i){
+        struct QuadBackdropTile t=edges[i-1];
+        if(quad_backdrop_visible(&t,scene,holes)<=0 ||
+           (holes && !quad_rect_empty(quad_rect_intersect(holes[t.layer],t.screen))) ||
+           quad_backdrop_overlaps(p,p->count,&t) ||
+           !quad_backdrop_place(&shelf,&t,scene[0],scene[1],base))continue;
+        p->tiles[p->count++]=t;
     }
     if(!p->count)return 1;
-    /* Half-resolution capture; a quarter if the tiles do not fit. */
-    if(!quad_backdrop_pack(p,scene[0],scene[1],1) && !quad_backdrop_pack(p,scene[0],scene[1],2))goto fail;
     const uint64_t seed=quad_backdrop_mix(quad_backdrop_mix(UINT64_C(14695981039346656037),scene[0]),scene[1]);
     uint64_t key=seed;
     for(unsigned i=0;i<p->count;++i){
@@ -215,4 +256,10 @@ static inline int quad_backdrop_layout(struct QuadBackdrop *p,const uint32_t *sc
 fail:
     p->key=p->damageKey=p->count=0;memset(p->used,0,sizeof(p->used));
     return 0;
+}
+
+static inline int quad_backdrop_layout(struct QuadBackdrop *p,const uint32_t *scene,
+                                      const struct QuadRect *holes,const uint64_t *keys)
+{
+    return quad_backdrop_layout_edges(p,scene,holes,keys,NULL,0);
 }

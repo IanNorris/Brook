@@ -62,8 +62,9 @@ static bool DesktopIntelRendererEnabled()
 static int64_t CaptureDesktopChrome(uint64_t owner,uint64_t op,uint64_t address,uint64_t size,bool nv)
 {
 #if !defined(BROOK_SSD_AUTO_RECOVERY)
-    (void)owner;(void)nv;
+    (void)nv;
 #endif
+    const bool glassFrameEdges=CompositorRendererHasGlassFrameEdges(owner);
     auto* wire=static_cast<BrookDesktopLayers*>(kmalloc(sizeof(BrookDesktopLayers)));
     auto* snapshot=static_cast<brook::WmDesktopLayers*>(kmalloc(sizeof(brook::WmDesktopLayers)));
     if(!wire || !snapshot){kfree(wire);kfree(snapshot);return -ENOMEM;}
@@ -85,7 +86,7 @@ static int64_t CaptureDesktopChrome(uint64_t owner,uint64_t op,uint64_t address,
                 const bool tracked=op==BROOK_DESKTOP_CHROME_TRACKED_CAPTURE || keyed || keep;
                 int32_t keyMouseX=-1,keyMouseY=-1;
                 if(keep)MouseGetPosition(&keyMouseX,&keyMouseY);
-                result=brook::WmDesktopChromeCapture(*snapshot,index,&chrome,nullptr,0,keyMouseX,keyMouseY,tracked);
+                result=brook::WmDesktopChromeCapture(*snapshot,index,&chrome,nullptr,0,keyMouseX,keyMouseY,tracked,false,glassFrameEdges);
                 const uint64_t bytes=uint64_t(chrome.width)*chrome.height*4;
                 const bool capture=op!=BROOK_DESKTOP_CHROME_QUERY && !keep;
                 const auto& source=snapshot->layers[index];
@@ -116,7 +117,7 @@ static int64_t CaptureDesktopChrome(uint64_t owner,uint64_t op,uint64_t address,
                     else {
                         brook::WmDesktopChrome current{};
                         int32_t mouseX=0,mouseY=0;MouseGetPosition(&mouseX,&mouseY);
-                        result=brook::WmDesktopChromeCapture(*snapshot,index,&current,pixels,bytes,mouseX,mouseY,tracked,spans);
+                        result=brook::WmDesktopChromeCapture(*snapshot,index,&current,pixels,bytes,mouseX,mouseY,tracked,spans,glassFrameEdges);
                         if(!result && (current.x!=chrome.x || current.y!=chrome.y || current.width!=chrome.width || current.height!=chrome.height))result=-EAGAIN;
                         uint64_t copied=bytes;
                         const uint32_t ix=current.interiorX,iy=current.interiorY,iw=current.interiorW,ih=current.interiorH;

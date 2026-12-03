@@ -117,7 +117,8 @@ struct WmDesktopChrome {int32_t x,y;uint32_t width,height;uint64_t key;uint32_t 
 // interior pixels of the buffer are left as they were.
 int64_t WmDesktopChromeCapture(const WmDesktopLayers& layers,uint32_t index,
                                WmDesktopChrome* info,uint32_t* pixels,uint64_t capacity,
-                               int32_t mouseX,int32_t mouseY,bool tolerateVisualChanges=false,bool spansOnly=false);
+                               int32_t mouseX,int32_t mouseY,bool tolerateVisualChanges=false,
+                               bool spansOnly=false,bool glassFrameEdges=false);
 static constexpr uint32_t WM_TASKBAR_HEIGHT   = DesktopMetrics::TaskbarBase; // bottom taskbar height
 
 // Chrome layout constants

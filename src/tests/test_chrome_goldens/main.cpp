@@ -139,6 +139,45 @@ ChromeStyle StyleFor(uint32_t, const DesktopMetrics& m, bool glass) {
 
 // --- Window frames ----------------------------------------------------------
 
+bool CheckGlassFrameEdges(const DesktopMetrics& metrics, bool glass)
+{
+    const ChromeStyle style = StyleFor(BROOK_THEME_GLASS, metrics, glass);
+    ChromeFrameModel m{};
+    m.clientW=metrics.pixels(240);
+    m.layout=ChromeFrameLayout({{0,0,m.clientW,metrics.pixels(76),false},false,{}},metrics);
+    m.focused=true;
+    m.mouseX=m.mouseY=-1;
+    m.title="Glass frame";
+    const auto outer=m.layout.outer;
+    const auto client=m.layout.Find(ChromePartRole::Client)->visual;
+    auto capture=[&](bool edgeMaterial) {
+        m.glassFrameEdges=edgeMaterial;
+        ChromeFrameStorage storage;
+        auto list=ChromeListOn(storage);
+        ChromeBuildFrame(m,style,list);
+        std::vector<uint32_t> pixels(outer.w*outer.h,0);
+        ChromeExecute(list,{pixels.data(),uint32_t(outer.w),uint32_t(outer.w),uint32_t(outer.h)},*style.fonts);
+        return pixels;
+    };
+    const auto legacy=capture(false);
+    const auto negotiated=capture(true);
+    bool changed=false;
+    for(int y=0;y<outer.h;++y)for(int x=0;x<outer.w;++x){
+        const auto index=y*outer.w+x;
+        const bool edge=y>=client.y && !client.contains(x,y) &&
+                        x>0 && x<outer.w-1 && y<outer.h-1;
+        if(edge){
+            if((legacy[index]>>24)!=255 ||
+               negotiated[index]!=(glass?style.MaterialColor(style.P().titleInactive):legacy[index]))
+                return false;
+            changed|=negotiated[index]!=legacy[index];
+        }else if(negotiated[index]!=legacy[index] || (client.contains(x,y) && legacy[index]!=0)){
+            return false;
+        }
+    }
+    return changed==glass;
+}
+
 void Frames(const std::string& prefix, uint32_t theme, const DesktopMetrics& m) {
     const int clientW = m.pixels(360), clientH = m.pixels(80);
     struct Case { const char* name; bool focused, maximised, glass; const uint32_t* icon; int hover; uint8_t dock = 0; };
@@ -1393,6 +1432,13 @@ int main(int argc, char** argv) {
     for (int i = 1; i < argc; ++i)
         if (!std::strcmp(argv[i], "--update")) update = true;
     MakeIcon();
+    SetPalette({"glass-edges-light",BROOK_THEME_GLASS,BROOK_MODE_LIGHT,BROOK_HUE_BLUE});
+    for(const auto* metrics:{&DesktopMetric100,&DesktopMetric200}){
+        if(!CheckGlassFrameEdges(*metrics,true) || !CheckGlassFrameEdges(*metrics,false)){
+            std::fprintf(stderr,"Glass frame edge capture alpha mismatch at %u%%\n",metrics->percent);
+            return 1;
+        }
+    }
     for (unsigned i = 0; i < 40; ++i) compositorCadence.Record(now - 2000 + i * 16 + (i % 3) * 3);
     {
         const std::vector<uint8_t> text = ReadFile(goldenDir + "/MANIFEST");

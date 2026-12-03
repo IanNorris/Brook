@@ -21,14 +21,14 @@ struct FakeWin {
     uint32_t outerH()const{return clientH+titleH+2*border;}
 };
 
-static uint64_t Key(const FakeWin& w){
+static uint64_t Key(const FakeWin& w,bool glassFrameEdges=false){
     WmChromeKeyInput in{};
     in.title=w.title;in.titleCapacity=sizeof(w.title);in.appId=w.appId;in.appIdCapacity=sizeof(w.appId);
     in.windowIdentity=w.identity;in.metricsIdentity=w.metrics;
     in.outerWidth=w.outerW();in.outerHeight=w.outerH();in.clientWidth=w.clientW;in.clientHeight=w.clientH;
     in.clientOffsetX=int32_t(w.border);in.clientOffsetY=int32_t(w.titleH+w.border);in.state=w.state;
     in.focused=w.focused;in.visible=w.visible;in.noChrome=w.noChrome;in.captionOverlay=w.overlay;in.captionStyle=w.style;in.hoverButton=w.hover;in.dockButton=w.dock;
-    in.captionStripRevision=w.stripRevision;
+    in.captionStripRevision=w.stripRevision;in.glassFrameEdges=glassFrameEdges;
     in.theme=w.theme;in.appearance=w.appearance;in.scale=w.scale;in.settingsEpoch=w.settings;in.launcherEpoch=w.launcher;
     return WmChromeKey(in);
 }
@@ -36,6 +36,7 @@ static uint64_t Key(const FakeWin& w){
 static void KeyChanges(){
     FakeWin base;const uint64_t k=Key(base);
     assert(k && (k&1));
+    assert(Key(base,true)!=k); // Edge alpha changes a capture even if geometry is identical.
     { FakeWin w=base;assert(Key(w)==k); }                                   // no change
     { FakeWin w=base;w.x+=300;w.y-=40;assert(Key(w)==k); }                   // move: same pixels
     { FakeWin w=base;std::strcpy(w.title,"Quake II - map");assert(Key(w)!=k); }  // title

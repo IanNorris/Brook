@@ -214,7 +214,11 @@ struct BrookDesktopOverlaySurfaces {
 #define BROOK_DESKTOP_RENDERER_CAPS 18
 #define BROOK_DESKTOP_CAPS_VERSION 1
 #define BROOK_DESKTOP_CAP_BACKDROP_BLUR 1u
-#define BROOK_DESKTOP_CAP_KNOWN BROOK_DESKTOP_CAP_BACKDROP_BLUR
+// GLASS_FRAME_EDGES: a negotiated renderer's chrome captures tint the
+// inner side/bottom frame strips with Glass. The outer 1 px rim stays opaque.
+// Implies BACKDROP_BLUR. The legacy and CPU paths keep the legacy pixel alpha.
+#define BROOK_DESKTOP_CAP_GLASS_FRAME_EDGES 2u
+#define BROOK_DESKTOP_CAP_KNOWN (BROOK_DESKTOP_CAP_BACKDROP_BLUR|BROOK_DESKTOP_CAP_GLASS_FRAME_EDGES)
 #define BROOK_DESKTOP_LAYER_LEGACY_OPAQUE 1u
 // Omitted means 255; older renderers reject these new flag bits safely.
 #define BROOK_DESKTOP_LAYER_HAS_OPACITY 2u

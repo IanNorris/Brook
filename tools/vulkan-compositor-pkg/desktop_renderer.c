@@ -16,6 +16,7 @@
 #include "backdrop_cache.h"
 #include "desktop_content_layer.h"
 #include "desktop_chrome_spans.h"
+#include "desktop_glass_frame.h"
 #include "desktop_damage.h"
 #include "desktop_graphics_damage.h"
 #include "desktop_head_damage.h"
@@ -1117,17 +1118,6 @@ static int overlay_cursor(int drm,struct RenderContext *ctx,struct DesktopOverla
 static void cursor_presented(uint64_t epoch){
     if(epoch)(void)syscall(BROOK_SYS_DESKTOP_OVERLAY,BROOK_DESKTOP_OVERLAY_CURSOR_PRESENTED,0,0,0,epoch,0);
 }
-static void desktop_glass_frame(struct QuadBackdrop *blur,const struct BrookDesktopSurface *surface,
-                                struct QuadRect layer,unsigned slot,unsigned below)
-{
-    if(!surface || surface->material!=BROOK_DESKTOP_MATERIAL_GLASS ||
-       (surface->kind!=BROOK_DESKTOP_SURFACE_FRAME && surface->kind!=BROOK_DESKTOP_SURFACE_CAPTION_BLOCK))return;
-    const int32_t bottom=surface->kind==BROOK_DESKTOP_SURFACE_FRAME?surface->clientY:
-                                    surface->y+(int32_t)surface->height;
-    const struct QuadRect title={surface->x,surface->y,surface->x+(int32_t)surface->width,bottom};
-    quad_backdrop_add(blur,quad_rect_intersect(layer,title),slot,below,surface->level);
-}
-
 static void desktop_glass_shell(struct QuadBackdrop *blur,const struct BrookDesktopOverlaySurfaces *records,
                                 const struct BrookVkSceneLayer *band,unsigned slot,unsigned below)
 {
@@ -1318,7 +1308,9 @@ static int render_frame(int drm,struct RenderContext *ctx,uint32_t *visible,uint
     if(context_prepare(drm,ctx,width,height,words))goto done;
     if(g_backdropBlur && !g_backdropUnavailable && (pending || g_nvGlass) && g_surfaceRecords &&
        !getenv("BROOK_RENDER_TEST_BLOCKED_FENCE")){
-        if(brook_vk_quad_pass_enable_backdrop(ctx->quad))renderer_report_capabilities(BROOK_DESKTOP_CAP_BACKDROP_BLUR);
+        if(brook_vk_quad_pass_enable_backdrop(ctx->quad))
+            renderer_report_capabilities(BROOK_DESKTOP_CAP_BACKDROP_BLUR |
+                (g_rain.enabled?BROOK_DESKTOP_CAP_GLASS_FRAME_EDGES:0));
         else disable_backdrop();
     }
     if(traceEnabled)traceQuery=monotonic_ns();
@@ -1328,6 +1320,9 @@ static int render_frame(int drm,struct RenderContext *ctx,uint32_t *visible,uint
     struct QuadRect holes[BROOK_VK_MAX_LAYERS];memset(holes,0,sizeof(holes));
     scene[0]=width;scene[1]=height;
     struct QuadBackdrop blur={0};
+    struct DesktopGlassFrameEdges frameEdges={.count=0};
+    struct DesktopGlassFrameEdges *edges=(g_rendererCapsAccepted&BROOK_DESKTOP_CAP_GLASS_FRAME_EDGES)?
+        &frameEdges:NULL;
     uint64_t blurKeys[BROOK_VK_MAX_LAYERS]={0};
     const int blurEnabled=(g_rendererCapsAccepted&BROOK_DESKTOP_CAP_BACKDROP_BLUR) && (pending || g_nvGlass) && ctx->quad;
     track->glassKey=track->shellShadowKey=0;
@@ -1598,6 +1593,9 @@ static int render_frame(int drm,struct RenderContext *ctx,uint32_t *visible,uint
             const uint64_t chromeBlurKey=quad_backdrop_mix(l->incarnation,decor.reserved?decor.reserved:frame);
             /* The OS leaves the client interior of the chrome transparent. */
             const struct DesktopTrackHole hole=desktop_track_chrome_hole(l,c);
+            const struct QuadRect screenHole=hole.width && hole.height?(struct QuadRect){
+                (int32_t)((int64_t)c->clientX+hole.x),(int32_t)((int64_t)c->clientY+hole.y),
+                (int32_t)((int64_t)c->clientX+hole.x+hole.width),(int32_t)((int64_t)c->clientY+hole.y+hole.height)}:(struct QuadRect){0};
             trackWindow->hasChrome=1;trackWindow->chromeOpacity=opacity;trackWindow->chromeX=c->clientX;trackWindow->chromeY=c->clientY;
             trackWindow->chromeWidth=c->width;trackWindow->chromeHeight=c->height;
             if(trackOk && !desktop_track_bands(&trackWindow->chrome,chrome[i].map,chrome[i].size/4,c->stride,0,0,c->width,c->height,&hole))trackOk=0;
@@ -1617,7 +1615,7 @@ static int render_frame(int drm,struct RenderContext *ctx,uint32_t *visible,uint
                         0,0,width,height,opacity|BROOK_VK_STRAIGHT_ALPHA|flags};
                     if(blurEnabled && count<BROOK_VK_MAX_LAYERS){
                         const struct QuadRect r={span.x,span.y,span.x+(int32_t)span.width,span.y+(int32_t)span.height};
-                        desktop_glass_frame(&blur,surface,r,count,belowWindow);
+                        desktop_glass_frame(&blur,edges,surface,screenHole,r,count,belowWindow);
                         blurKeys[count]=chromeBlurKey;
                     }
                     if(count<BROOK_VK_MAX_LAYERS)blur.chromeClass[count]=QUAD_GPU_FRAME;
@@ -1630,12 +1628,10 @@ static int render_frame(int drm,struct RenderContext *ctx,uint32_t *visible,uint
                 /* A whole caption block in the opaque material replaces the client's title area beneath it. */
                 if(surface && surface->kind==BROOK_DESKTOP_SURFACE_CAPTION_BLOCK && desktop_surface_frame_opaque(surface,opacity)){
                     layer.opacity|=BROOK_VK_OPAQUE_SOURCE;++g_surfaceStats.opaqueSpans;}
-                if(g_chromeHoles && hole.width && hole.height && count<BROOK_VK_MAX_LAYERS)holes[count]=(struct QuadRect){
-                    (int32_t)((int64_t)c->clientX+hole.x),(int32_t)((int64_t)c->clientY+hole.y),
-                    (int32_t)((int64_t)c->clientX+hole.x+hole.width),(int32_t)((int64_t)c->clientY+hole.y+hole.height)};
+                if(g_chromeHoles && count<BROOK_VK_MAX_LAYERS)holes[count]=screenHole;
                 if(blurEnabled && count<BROOK_VK_MAX_LAYERS){
                     const struct QuadRect r={layer.x,layer.y,layer.x+(int32_t)layer.width,layer.y+(int32_t)layer.height};
-                    desktop_glass_frame(&blur,surface,r,count,belowWindow);
+                    desktop_glass_frame(&blur,edges,surface,screenHole,r,count,belowWindow);
                     blurKeys[count]=chromeBlurKey;
                 }
                 if(count<BROOK_VK_MAX_LAYERS)blur.chromeClass[count]=QUAD_GPU_FRAME;
@@ -1735,7 +1731,9 @@ static int render_frame(int drm,struct RenderContext *ctx,uint32_t *visible,uint
     }
     desktop_overlay_damage(overlayBase,&frameOverlay,&footprint);
     scene[2]=count;
-    if(blur.count && !quad_backdrop_layout(&blur,scene,holes,blurKeys)){
+    const unsigned edgeCount=(focus.state&BROOK_WINDOW_STATE_FULLSCREEN)?0:frameEdges.count;
+    if((blur.count || edgeCount) &&
+       !quad_backdrop_layout_edges(&blur,scene,holes,blurKeys,frameEdges.tiles,edgeCount)){
         ++g_backdropSkips;
         disable_backdrop();
     }

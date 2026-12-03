@@ -19,6 +19,7 @@ struct WmChromeKeyInput {
     int32_t clientOffsetX,clientOffsetY;
     uint32_t state;
     bool focused,visible,noChrome;
+    bool glassFrameEdges;
     uint64_t captionOverlay;      // 0, or bit 63 | height << 32 | top inset << 16 | right inset
     uint64_t captionStripRevision;
     uint32_t captionStyle;        // client-matched caption colour/corner, 0 = native
@@ -48,7 +49,7 @@ inline uint64_t WmChromeKey(const WmChromeKeyInput& in) {
     k.u64((uint64_t(in.clientWidth)<<32)|in.clientHeight);
     k.u64((uint64_t(uint32_t(in.clientOffsetX))<<32)|uint32_t(in.clientOffsetY));
     k.u64(in.state);
-    k.byte(uint8_t(in.focused)|uint8_t(in.visible)<<1|uint8_t(in.noChrome)<<2);
+    k.byte(uint8_t(in.focused)|uint8_t(in.visible)<<1|uint8_t(in.noChrome)<<2|uint8_t(in.glassFrameEdges)<<3);
     k.u64(in.captionOverlay);
     k.u64(in.captionStyle);
     if (in.captionStripRevision) k.u64(in.captionStripRevision);

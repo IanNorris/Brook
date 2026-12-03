@@ -905,7 +905,8 @@ int main(int argc,char **argv){
     printf("HOST_E2E_CAPS reports=%u requested=%#lx\n",K.capsReports,(unsigned long)K.capsRequested);
     if(!K.oldSurfaces){
         const unsigned blur=g_backdropBlur && g_quadSubmitted?BROOK_DESKTOP_CAP_BACKDROP_BLUR:0;
-        if(K.capsReports!=(blur?2u:1u) || K.capsRequested!=(long)blur)++bad;
+        const unsigned expected=blur | (blur && g_rain.enabled?BROOK_DESKTOP_CAP_GLASS_FRAME_EDGES:0);
+        if(K.capsReports!=(blur?2u:1u) || K.capsRequested!=(long)expected)++bad;
     }
     if(bad)printf("HOST_E2E_EXPECTATION_FAILED\n");
     else if(!K.failures && !result)printf("HOST_E2E_PASS\n");

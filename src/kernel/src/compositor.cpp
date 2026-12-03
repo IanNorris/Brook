@@ -1256,9 +1256,14 @@ static bool CompositorNvMaterialGraceLocked(uint64_t tick)
 uint32_t CompositorSetRendererCapabilities(uint64_t owner,uint32_t caps){
     if(!owner)return 0;
     caps&=BROOK_DESKTOP_CAP_KNOWN;
+    if(!(caps&BROOK_DESKTOP_CAP_BACKDROP_BLUR))caps&=~BROOK_DESKTOP_CAP_GLASS_FRAME_EDGES;
     {CompositorMutexGuard geometry(&g_scanoutMappingLock);g_rendererCapsOwner=caps?owner:0;g_rendererCaps=caps;}
     CompositorWake();
     return caps;
+}
+bool CompositorRendererHasGlassFrameEdges(uint64_t owner){
+    CompositorMutexGuard geometry(&g_scanoutMappingLock);
+    return owner && owner==g_rendererCapsOwner && (g_rendererCaps&BROOK_DESKTOP_CAP_GLASS_FRAME_EDGES);
 }
 // Which compositor shows the desktop decides backdrop blur: a renderer
 // holding the present lease reports it (op 18); otherwise the kernel GPU
