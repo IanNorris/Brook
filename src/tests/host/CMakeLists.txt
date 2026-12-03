@@ -653,6 +653,7 @@ target_compile_options(test_tcp_receive_fuzz PRIVATE
 # user memory only through the checked copies; see harness.h.
 add_host_test(test_syscall_user_memory
     "${BROOK_ROOT}/src/kernel/src/intel_bdw_wait_queue.cpp"
+    "${BROOK_ROOT}/src/kernel/src/wait_stats.cpp"
     "${BROOK_ROOT}/src/kernel/src/process_namespaces.cpp"
     "${BROOK_ROOT}/src/kernel/src/pid_namespace.cpp"
     "${BROOK_ROOT}/src/kernel/src/shell_service.cpp"
@@ -678,7 +679,9 @@ set_tests_properties(test_syscall_user_memory PROPERTIES TIMEOUT 20)
 
 # Real syscall_epoll.cpp under pthreads: per-instance locking, nested
 # readiness, ctl/wait races and close during wait.
-add_host_test(test_epoll_instance_lock "${BROOK_ROOT}/src/kernel/src/intel_bdw_wait_queue.cpp")
+add_host_test(test_epoll_instance_lock
+    "${BROOK_ROOT}/src/kernel/src/intel_bdw_wait_queue.cpp"
+    "${BROOK_ROOT}/src/kernel/src/wait_stats.cpp")
 target_compile_options(test_epoll_instance_lock PRIVATE -DBROOK_HOST_TEST -DBROOK_HOST_TEST_GPU_WAIT_REGISTRY
     -ffunction-sections -fdata-sections -Wno-unused-function -Wno-unused-variable -Wno-unused-parameter
     -Wno-attributes -Wno-missing-field-initializers -Wno-misleading-indentation
