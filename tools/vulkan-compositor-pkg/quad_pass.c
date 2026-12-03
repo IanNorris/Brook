@@ -17,7 +17,7 @@
 enum { QUAD_CACHE_SLOTS=48, QUAD_CACHE_MAX_AGE=120, QUAD_FRAME_SLOTS=BROOK_VK_MAX_LAYERS+1 };
 static const uint64_t sharedCacheMaxBytes=256ull*1024*1024,sharedCacheIdleNs=2000000000ull;
 enum { QUAD_MODE_STRAIGHT=1, QUAD_MODE_OPAQUE=2, QUAD_MODE_OVER_ZERO=4, QUAD_MODE_SAMPLER=8, QUAD_MODE_DIVIDE=16, QUAD_MODE_READ=32,
-       QUAD_MODE_UP=256, QUAD_MODE_BOX=512 };
+       QUAD_MODE_RAIN_MIST=64, QUAD_MODE_UP=256, QUAD_MODE_BOX=512 };
 enum { QUAD_PIPELINE_STRAIGHT=0, QUAD_PIPELINE_PREMULTIPLIED=1, QUAD_PIPELINE_NONE=2, QUAD_PIPELINE_GLASS=3,
        QUAD_PIPELINE_CAPTURE=4, QUAD_PIPELINE_FILTER=5, QUAD_PIPELINES=6 };
 struct QuadPush {int32_t rect[4];float invHalf[2];int32_t dst[2];uint32_t dstSize[2],src[2],srcSize[2];float scale[2];uint32_t opacity,mode;};
@@ -823,7 +823,8 @@ static void quad_draw_rect(BrookVkQuadPass *p,const uint32_t *scene,const uint32
     const int blending=kind==QUAD_KIND_STRAIGHT || kind==QUAD_KIND_PREMULTIPLIED;
     const int exact=glass || !p->fixedBlend;
     const struct QuadGlassPush push={.quad=quad_layer_push(scene,l,rect,
-        (kind==QUAD_KIND_OVER_ZERO?QUAD_MODE_OVER_ZERO:0u)|((blending && exact) || glass?QUAD_MODE_READ:0u)),
+        (kind==QUAD_KIND_OVER_ZERO?QUAD_MODE_OVER_ZERO:0u)|((blending && exact) || glass?QUAD_MODE_READ:0u)|
+        (glass && glass->rainMist?QUAD_MODE_RAIN_MIST:0u)),
         .screen=glass?glass->capture:(struct QuadRect){0},
         .atlas=glass?atlas_level_rect(glass,QUAD_BACKDROP_FINAL):(struct QuadRect){0},
         .radius=glass?1u<<(glass->base+QUAD_BACKDROP_FINAL):0u,

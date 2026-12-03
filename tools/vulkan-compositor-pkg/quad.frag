@@ -16,7 +16,7 @@ layout(push_constant) uniform Quad {
     ivec4 glassRect; ivec4 atlasRect; uint radius; float rainTime; float rainIntensity;
 } q;
 layout(location=0) out vec4 color;
-const uint STRAIGHT=1u,OPAQUE=2u,OVER_ZERO=4u,FETCH_SAMPLER=8u,FETCH_DIVIDE=16u,READ_DESTINATION=32u;
+const uint STRAIGHT=1u,OPAQUE=2u,OVER_ZERO=4u,FETCH_SAMPLER=8u,FETCH_DIVIDE=16u,READ_DESTINATION=32u,RAIN_MIST_ONLY=64u;
 uint scale8(uint x,uint f){return (x*f+127u)/255u;}
 uvec4 scale8(uvec4 x,uint f){return (x*f+127u)/255u;}
 #ifdef BROOK_QUAD_BLUR
@@ -417,9 +417,13 @@ vec4 glass_rain(vec4 c,vec4 own){
     RainHit best=RainHit(vec2(0.0),0.0,vec2(0.0),0.0,0.0,0.0,0.0,0.0,0.0);
     float wake=0.0;
     if(I>0.0)rain_bead(best,p,floor(p/(12.0*scale)),12.0*scale,0x11u,0.6*I,0.5*scale,1.0*scale,1.0,0.22,0.0,t,L); // mist, 1-2 px: own cell only
-    rain_beads(best,p,22.0*scale,0x23u,0.95*pow(I,1.8),2.0*scale,6.0*scale,2.4,0.85,1.0,t,L); // 4-12 px
-    rain_beads(best,p,64.0*scale,0x37u,0.6*pow(I,2.5),7.0*scale,12.0*scale,1.6,0.9,1.0,t,L);       // 14-24 px
-    rain_runner(best,wake,p,L,scale);
+    // A narrow material strip shows the same mist field as the title,
+    // without slicing through the larger drops or their moving trails.
+    if((q.mode&RAIN_MIST_ONLY)==0u){
+        rain_beads(best,p,22.0*scale,0x23u,0.95*pow(I,1.8),2.0*scale,6.0*scale,2.4,0.85,1.0,t,L); // 4-12 px
+        rain_beads(best,p,64.0*scale,0x37u,0.6*pow(I,2.5),7.0*scale,12.0*scale,1.6,0.9,1.0,t,L);   // 14-24 px
+        rain_runner(best,wake,p,L,scale);
+    }
     if(best.cov<=0.0 && wake<=0.0)return c;
     const vec4 tint=rain_tint(ivec2(p),own);
     const float ac=rain_content(own.a,tint.a);

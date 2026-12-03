@@ -95,6 +95,7 @@ static void check_frame_plan(int tracked,int withHole)
     }
     for(unsigned i=0;i<after.count;++i){
         assert(quad_rect_empty(quad_rect_intersect(hole,after.tiles[i].screen)) || i==2);
+        assert(after.tiles[i].rainMist==(i>=3));
         for(unsigned j=0;j<i;++j)
             assert(quad_rect_empty(quad_rect_intersect(after.tiles[i].atlas,after.tiles[j].atlas)));
     }
@@ -168,6 +169,23 @@ static void check_budget(void)
     assert(primaries.count==QUAD_BACKDROP_TILES);
 }
 
+static void check_mist_threshold(void)
+{
+    uint32_t scene[BROOK_VK_SCENE_HEADER+4*BROOK_VK_LAYER_WORDS]={512,256,4,0};
+    uint64_t keys[4]={0};
+    struct QuadBackdrop plan={0};
+    layer(scene,0,(struct QuadRect){0,0,512,256},1);
+    const struct QuadRect strips[]={{0,0,7,50},{20,0,28,50},{-32,61,2,90}};
+    for(unsigned i=0;i<3;++i){
+        layer(scene,i+1,strips[i],0);
+        quad_backdrop_add(&plan,strips[i],i+1,1,2);
+    }
+    assert(quad_backdrop_layout(&plan,scene,NULL,keys) && plan.count==3);
+    assert(plan.tiles[0].rainMist && !plan.tiles[1].rainMist);
+    // This was broad material before output clipping.
+    assert(plan.tiles[2].screen.x1-plan.tiles[2].screen.x0==2 && !plan.tiles[2].rainMist);
+}
+
 int main(void)
 {
     check_frame_plan(0,0);
@@ -175,5 +193,6 @@ int main(void)
     check_frame_plan(1,0);
     check_unrecognized();
     check_budget();
+    check_mist_threshold();
     puts("DESKTOP_GLASS_FRAME_PASS");
 }

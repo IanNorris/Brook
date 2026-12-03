@@ -40,7 +40,7 @@ struct QuadBackdropTile {
     struct QuadRect capture;  /* P: what mip 0 holds */
     struct QuadRect atlas;    /* P's mip-0 texels: origin, then ceil(P/B) texels */
     uint16_t layer,below;
-    uint8_t depth,base,mips,unused;
+    uint8_t depth,base,mips,rainMist;
     uint32_t radius;          /* blur level from the surface record */
     uint64_t key;             /* placement, P and every sampled input */
 };
@@ -173,6 +173,9 @@ static inline int quad_backdrop_visible(struct QuadBackdropTile *t,const uint32_
                                         const struct QuadRect *holes)
 {
     if(t->layer>=scene[2] || !t->below || t->below>t->layer)return -1;
+    /* The material rectangle determines rain detail. Padded atlas bounds
+     * and temporary output/damage clips must not reclassify the material. */
+    t->rainMist=t->screen.x1-t->screen.x0<8 || t->screen.y1-t->screen.y0<8;
     const uint32_t *own=quad_backdrop_layer(scene,t->layer);
     t->screen=quad_rect_intersect(t->screen,quad_layer_bounds(own,scene[0],scene[1]));
     if(quad_rect_empty(t->screen))return 0;
