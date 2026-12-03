@@ -485,6 +485,15 @@ uint32_t WmSnapshotDebugWindows(WmDebugWindow* out,uint32_t capacity,uint64_t* t
 // -11 the buffer outgrew capacityPixels since it was sized.
 uint64_t WmCaptureProtectionEpoch();
 int WmCheckWindowCapture(uint32_t id, uint64_t incarnation);
+// Screenshot overlay targets: the visible windows' frames (title bar
+// included), front to back. Returns the count written.
+struct SnipTarget;
+uint32_t WmSnipTargets(SnipTarget* out, uint32_t max);
+// The frame of window wmId (as WmSnipTargets reports it); false if absent.
+bool WmSnipWindowRect(uint32_t wmId, DesktopRect* out);
+// Opens a file in Photos (brook-photos <path>); runs the launch on the
+// caller's thread (a kernel worker, never the compositor).
+int WmOpenInPhotos(const char* path);
 uint32_t WmGetCaptureMasks(CaptureMaskRect* out);
 bool WmExcludeOwnedWindowFromCapture(Process* proc, uint32_t wmId);
 int WmCopyDebugWindowBuffer(uint32_t id,uint64_t incarnation,uint32_t* out,uint64_t capacityPixels,
@@ -648,7 +657,7 @@ bool WmDockPointerOwned(int32_t mx, int32_t my, uint32_t screenW, uint32_t scree
 bool WmDockPress(int32_t mx, int32_t my, uint32_t screenW, uint32_t screenH);
 // Super+S: open on the last page (or the first entry), or close.
 void WmDockToggle();
-// Super+Shift+S: dock the focused window, or return the focused page.
+// Super+Shift+D: dock the focused window, or return the focused page.
 void WmDockFocusedWindow();
 // Escape and the launcher: hide an open, unpinned dock. True if it closed.
 bool WmDockDismiss();

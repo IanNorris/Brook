@@ -48,7 +48,7 @@ function(brook_chrome_fonts OUT_VAR PYTHON3 REGULAR_TTF MONO_TTF OUT_DIR)
                 add_custom_command(
                     OUTPUT "${CPP}"
                     COMMAND ${PYTHON3} "${BROOK_ROOT}/scripts/bake_font.py" "${TTF}" "${SIZE}" "${CPP}"
-                            "${SYMBOL}" "b0,b7,2013,2014" ${NATIVE_ALIAS}
+                            "${SYMBOL}" "b0,b7,2013,2014,d7" ${NATIVE_ALIAS}
                     DEPENDS "${BROOK_ROOT}/scripts/bake_font.py" "${TTF}"
                     COMMENT "Baking chrome font ${NAME} (${SIZE}px)"
                     VERBATIM)

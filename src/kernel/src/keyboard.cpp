@@ -197,6 +197,7 @@ extern "C" void KbdIrqHandlerInner(void)
         case 0x4F: key = SC_EXT_END;    break;
         case 0x52: key = SC_EXT_INSERT; break;
         case 0x53: key = SC_EXT_DELETE; break;
+        case 0x37: key = 99; break; // Print Screen (evdev KEY_SYSRQ), as USB usage 0x46
         case 0x49: key = SC_EXT_PGUP;   break;
         case 0x51: key = SC_EXT_PGDN;   break;
         case 0x1D: // R-Ctrl

@@ -19,6 +19,7 @@
 #include "chrome_shell_model.h"
 #include "chrome_shell_wire.h"
 #include "web_app_title.h"
+#include "chrome_snip.h"
 #include "png.h"
 
 using namespace brook;
@@ -1241,6 +1242,42 @@ void WebAppTitles(const std::string& prefix, uint32_t theme, const DesktopMetric
     Check(prefix + "web-app-tooltip", tooltipList, s, box.x, box.y, box.w, box.h);
 }
 
+// The screenshot overlay's toolbar (Region selected, Window hovered, then the
+// close button hovered), its size label and the "Screenshot saved" toast.
+void Snip(const std::string& prefix, unsigned material, const DesktopMetrics& m) {
+    const ChromeStyle s = StyleFor(material, m, material == BROOK_THEME_GLASS);
+    const DesktopRect head{0, 0, m.pixels(900), m.pixels(400)};
+    const auto bar = ChromeSnipToolbarLayoutFor(s, head);
+    const DesktopRect& pill = bar.hits.pill;
+    {
+        ChromeListStorage<96, 512> storage;
+        auto list = ChromeListOn(storage);
+        ChromeBuildSnipToolbar(bar, SnipMode::Region, SnipButton::Window, s, list);
+        Check(prefix + "snip-toolbar", list, s, pill.x, pill.y, pill.w, pill.h);
+        auto hovered = ChromeListOn(storage);
+        ChromeBuildSnipToolbar(bar, SnipMode::Window, SnipButton::Close, s, hovered);
+        Check(prefix + "snip-toolbar-close", hovered, s, pill.x, pill.y, pill.w, pill.h);
+    }
+    {
+        const auto label = ChromeSnipLabelFor(s, head, m.pixels(300), m.pixels(200), 1280, 720);
+        if (std::strcmp(label.text, "1280 " BROOK_CHROME_TIMES " 720")) { std::fprintf(stderr, "snip label text\n"); ++failures; }
+        ChromeListStorage<96, 512> storage;
+        auto list = ChromeListOn(storage);
+        ChromeBuildSnipLabel(label, s, list);
+        Check(prefix + "snip-label", list, s, label.rect.x, label.rect.y, label.rect.w, label.rect.h);
+    }
+    {
+        uint32_t tw = 0, th = 0;
+        ChromeSnipThumbSize(s, 1920, 1080, &tw, &th);
+        const auto toast = ChromeSnipToastLayoutFor(s, m.pixels(900), m.pixels(400), tw, th);
+        ChromeListStorage<96, 512> storage;
+        auto list = ChromeListOn(storage);
+        const ChromeSnipToastModel model{"Screenshot saved", "Screenshot 2026-12-03 10-11-12.png", true};
+        ChromeBuildSnipToast(toast, model, toast.open.x + 2, toast.open.y + 2, s, list);
+        Check(prefix + "snip-toast", list, s, toast.panel.x, toast.panel.y, toast.panel.w, toast.panel.h);
+    }
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -1304,6 +1341,9 @@ int main(int argc, char** argv) {
                 theme.hue == BROOK_HUE_BLUE && m->percent == 200)
                 ChromiumCaptionStrip(prefix,theme.material,*m);
             Shell(prefix, theme.material, *m);
+            if (theme.hue == BROOK_HUE_BLUE && (m->percent == 100 ||
+                (m->percent == 200 && theme.material == BROOK_THEME_GLASS && theme.mode == BROOK_MODE_MIXED)))
+                Snip(prefix, theme.material, *m);
             if (m->percent == 100 && theme.hue == BROOK_HUE_BLUE && theme.mode == BROOK_MODE_MIXED)
                 WebAppTitles(prefix, theme.material, *m);
             // The side dock in Glass (mixed, at 100% and 200%) and Opaque Dark.

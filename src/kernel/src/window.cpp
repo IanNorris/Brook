@@ -44,6 +44,7 @@
 #include "launcher_user_manifest.h"
 #include "web_app_title.h"
 #include "launch_feedback.h"
+#include "snip_state.h"
 #include "launcher_power.h"
 #include "shell.h"
 #include "shell_service.h"
@@ -2197,6 +2198,35 @@ uint64_t WmCaptureProtectionEpoch()
     return __atomic_load_n(&g_captureProtectionEpoch, __ATOMIC_ACQUIRE);
 }
 
+static bool SnipWindowRectLocked(const Window& w, DesktopRect* out)
+{
+    if (!w.proc || !w.visible || w.minimized || !w.wmId) return false;
+    *out = {w.x, w.y, int(w.outerWidth()), int(w.outerHeight())};
+    return out->w > 0 && out->h > 0;
+}
+
+uint32_t WmSnipTargets(SnipTarget* out, uint32_t max)
+{
+    if (!out || !g_wmActive) return 0;
+    VfbGuard guard;
+    int sorted[WM_MAX_WINDOWS];
+    const uint32_t count = WmGetZOrder(sorted, WM_MAX_WINDOWS);
+    uint32_t n = 0;
+    for (uint32_t i = count; i-- > 0 && n < max;) {
+        const Window& w = g_windows[sorted[i]];
+        DesktopRect r{};
+        if (SnipWindowRectLocked(w, &r)) out[n++] = {r, w.creationIdentity ? w.creationIdentity : w.wmId};
+    }
+    return n;
+}
+
+bool WmSnipWindowRect(uint32_t wmId, DesktopRect* out)
+{
+    if (!out || !wmId || wmId > WM_MAX_WINDOWS || !g_wmActive) return false;
+    VfbGuard guard;
+    return SnipWindowRectLocked(g_windows[wmId - 1], out);
+}
+
 int WmCheckWindowCapture(uint32_t id, uint64_t incarnation)
 {
     if (SessionLocked()) return -13;
@@ -3312,6 +3342,7 @@ bool WmCaptureShellModel(const WmShellSurface& placed, uint32_t screenW, uint32_
         WmCaptureTrayFlyout(s, screenW, screenH, uptimeMs, mx, my, model);
         break;
     case WmShellSurfaceKind::AgentStatus: // Drawn by the kernel on the shared overlay.
+    case WmShellSurfaceKind::SnipToast:
     case WmShellSurfaceKind::Count: break;
     case WmShellSurfaceKind::PerformanceHud: WmCapturePerformanceHud(screenW, screenH, mx, my, model); break;
     case WmShellSurfaceKind::RestartPrompt: WmCaptureRestartPrompt(screenW,screenH,mx,my,model); break;
@@ -3490,6 +3521,37 @@ void WmOpenTaskManager()
     WmStrCopy(item.scriptPath, TaskManagerCommand, sizeof(item.scriptPath));
     IdentifyLauncherItem(catalog, 0, item);
     AdmitLauncherRequest(item, catalog.generation, false, &token, &coalesced);
+}
+
+int WmOpenInPhotos(const char* path)
+{
+    static constexpr char Photos[] = "/nix/profile/bin/brook-photos";
+    if (!WmIsActive() || !ShutdownLaunchAllowed()) return -11;
+    if (!path || path[0] != '/' || strlen(path) > 160 || strchr(path, '"')) return -22;
+    {
+        VfsPath root{};
+        if (VfsPathRoot(&root)) return -5;
+        VnodeStat st{};
+        const int missing = VfsStatAt(root, root, Photos, &st);
+        VfsPathRelease(root);
+        if (missing) return -2;
+    }
+    if (WaylandProviderRunning([](const char* base) { return SchedulerFindProcessByBaseName(base) != nullptr; }))
+        ShellExecString("set wm\nset vfb none\n");
+    else
+        ShellExecString("set wm\nset vfb none\nrun --service --once waylandd\n");
+    char script[256];
+    uint32_t n = 0;
+    auto add = [&](const char* text) { while (*text && n + 1 < sizeof(script)) script[n++] = *text++; };
+    add("run --uid 1000 /nix/profile/bin/brook-run ");
+    add(Photos);
+    add(" \"");
+    add(path);
+    add("\"");
+    script[n] = 0;
+    const int result = ShellLaunchCommand(script);
+    SerialPrintf("WM: open in Photos result=%d\n", result);
+    return result < 0 ? result : 0;
 }
 
 int WmLauncherActivate(const char* appId,uint32_t generation,uint64_t* token,bool* coalesced)
@@ -4063,6 +4125,7 @@ BrookDesktopSurface WmShellSurfaceRecord(const WmShellSurface& surface,uint64_t 
     case WmShellSurfaceKind::AppTrayMenu: kind=BROOK_DESKTOP_SURFACE_TRAY_FLYOUT;break;
     case WmShellSurfaceKind::AppTrayTooltip: kind=BROOK_DESKTOP_SURFACE_TOOLTIP;break;
     case WmShellSurfaceKind::NotificationHistory:
+    case WmShellSurfaceKind::SnipToast:
     case WmShellSurfaceKind::Notification: kind=BROOK_DESKTOP_SURFACE_BOOT_SUMMARY;break;
     }
     return ChromeShellSurfaceRecord(kind,{surface.x,surface.y,int(surface.w),int(surface.h)},surface.material,key,

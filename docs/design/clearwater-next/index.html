@@ -1747,12 +1747,12 @@ function renderDrawer() {
   const sidev = sd(), pw = pinW();
   Object.assign(stage.dataset, {drawer:v, dedge:right ? 'right' : 'left', dopen:DR.open ? '1' : '0', dfs:S.dfs ? '1' : '0', dpos:S.dpos, dpinned:pw ? '1' : '0'}); stage.style.setProperty('--d-w', railW() + 'px'); stage.style.setProperty('--dock-h', H + 'px');
   stage.style.setProperty('--side-w', sideW() + 'px'); stage.style.setProperty('--wa-left', (right ? 0 : pw) + 'px'); stage.style.setProperty('--wa-right', (right ? pw : 0) + 'px'); stage.style.setProperty('--drop-w', (sidev && DR.open ? sideW() : 200) + 'px');
-  const pane = $('#d-pane'); pane.hidden = !(sidev && DR.open); pane.textContent = DR.items.length ? 'Pick an app from the dock.' : 'Nothing docked. Drag a window here, right-click its title bar, or press Super+Shift+S.';
+  const pane = $('#d-pane'); pane.hidden = !(sidev && DR.open); pane.textContent = DR.items.length ? 'Pick an app from the dock.' : 'Nothing docked. Drag a window here, right-click its title bar, or press Super+Shift+D.';
   $('#d-size').hidden = !dockv; $('#d-grip').hidden = !(dockv && DR.peek); $('#d-drop span').innerHTML = ic(D.si) + D.send;
   $('#dockh-v').textContent = `${dockv ? H : S.dockh} px. Drag the dock's lower edge to set it.`;
-  $('#d-keys').textContent = sidev || !on ? 'Super+S, or Alt+S in a browser, opens the dock. Super+Shift+S sends the focused window to it. Right-click a title bar or task button, or drag a window to the dock\'s edge. Drag a tile out of the dock to float its window again.'
-    : dockv ? 'Super+S, or Alt+S in a browser, moves to the dock. Super+Shift+S sends the focused window to it. Right-click a title bar or task button, or drag a window onto the dock.'
-    : 'Super+S, or Alt+S in a browser, opens the drawer. Super+Shift+S stashes the focused window. Right-click a title bar or task button, or drag a window to the drawer\'s edge.';
+  $('#d-keys').textContent = sidev || !on ? 'Super+S, or Alt+S in a browser, opens the dock. Super+Shift+D sends the focused window to it. Right-click a title bar or task button, or drag a window to the dock\'s edge. Drag a tile out of the dock to float its window again.'
+    : dockv ? 'Super+S, or Alt+S in a browser, moves to the dock. Super+Shift+D sends the focused window to it. Right-click a title bar or task button, or drag a window onto the dock.'
+    : 'Super+S, or Alt+S in a browser, opens the drawer. Super+Shift+D stashes the focused window. Right-click a title bar or task button, or drag a window to the drawer\'s edge.';
   const n = DR.items.reduce((s, i) => s + (DMETA[i.id]?.n || 0), 0), att = n || DR.items.some(i => DMETA[i.id]?.dot);
   btn.hidden = !on || dockv || !!pw; btn.innerHTML = ic('drawer') + (n ? `<b class="d-bdg num">${n > 99 ? '99+' : n}</b>` : att ? '<b class="d-bdg dot"></b>' : '');
   btn.classList.toggle('on', DR.open); btn.setAttribute('aria-expanded', DR.open); btn.setAttribute('aria-label', (sidev ? 'Dock' : 'Drawer') + (n ? `, ${n} unread` : '')); btn.title = (sidev ? 'Dock' : 'Drawer') + ' (Super+S)';
@@ -1781,8 +1781,8 @@ function renderDrawer() {
   const pins = DR.items.filter(i => i.pin), guests = DR.items.filter(i => !i.pin);
   const list = pins.map(cell).join('') + (pins.length && guests.length ? '<i class="d-sep"></i>' : '') + guests.map(cell).join('');
   const addT = dockv ? 'Send the focused window to the dock' : 'Stash the focused window';
-  const add = `<button class="${v === 'cards' ? 'ibtn' : 'd-add'} flipx" data-dadd aria-label="${addT}" title="${addT} (Super+Shift+S)">${v === 'cards' ? ic('stash') : `<span>${ic('plus')}</span>`}</button>`;
-  const none = dockv ? 'Nothing docked. Drag a window here, right-click its title bar, or press Super+Shift+S.' : 'Nothing stashed. Drag a window to this edge, right-click its title bar, or press Super+Shift+S.';
+  const add = `<button class="${v === 'cards' ? 'ibtn' : 'd-add'} flipx" data-dadd aria-label="${addT}" title="${addT} (Super+Shift+D)">${v === 'cards' ? ic('stash') : `<span>${ic('plus')}</span>`}</button>`;
+  const none = dockv ? 'Nothing docked. Drag a window here, right-click its title bar, or press Super+Shift+D.' : 'Nothing stashed. Drag a window to this edge, right-click its title bar, or press Super+Shift+D.';
   DRW.innerHTML = sidev ? `<div class="d-list" role="group" aria-label="Docked apps">${list}<i class="d-slot">${ic('plus')}<span>Drop to dock</span></i></div>` +
       `<button class="d-add" data-dpin aria-pressed="${S.dpin}" aria-label="Pin dock open" title="${S.dpin ? 'Unpin: the dock closes when you click away' : 'Pin dock open'}"><span>${ic('pin')}</span></button>`
     : dockv ? `<div class="d-list" role="group" aria-label="Docked apps">${list || `<span class="d-hint">${none}</span>`}<i class="d-slot">${ic('dockup')}Drop to dock</i></div>` + add

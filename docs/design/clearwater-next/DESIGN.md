@@ -1339,7 +1339,7 @@ taskbar button moves to the bottom-right corner and toasts move inboard.
   a chip reads “Send to dock”. Release to dock it.
 - **Menu.** Right-click or long-press the title bar or the task button, then
   “Send to dock”.
-- **Key.** Super+Shift+S docks the focused window, or returns the page to the
+- **Key.** Super+Shift+D docks the focused window, or returns the page to the
   desktop.
 - **Native (D2).** Dragging a window by its title bar (Brook's or a
   client's, via xdg move) over the shut dock's last 28 px of edge shows a
@@ -1422,7 +1422,7 @@ Items marked † are already on the main list for the launcher.
   it is first mapped, so a resident never flashes on the desktop.
 - **A `[Dock]` section**: `edge`, `icons=top` or `bottom`, `pinned`, `width`,
   and the ordered list of residents. Guests are not saved.
-- **Two global keys**, Super+S and Super+Shift+S, and an edge swipe.
+- **Two global keys**, Super+S and Super+Shift+D (Super+Shift+S is the screenshot overlay), and an edge swipe.
 
 Not required: thumbnails, a text-summary protocol, media controls, or any new
 blur level.

@@ -65,6 +65,11 @@ ICONS = [
     ('swap', '<path d="M3 5.5h10m0 0-2.5-2.5M13 5.5 10.5 8M13 10.5H3m0 0 2.5-2.5M3 10.5 5.5 13"/>'),
     ('disk', '<rect x="2.5" y="3.5" width="11" height="9" rx="1.5"/>'
              '<path d="M2.5 9h11m-3.5 1.8h1"/>'),
+    # Screenshot overlay: region (corner marks), window, full screen (a display).
+    ('snip-region', '<path d="M2.5 5.5V4a1.5 1.5 0 0 1 1.5-1.5h1.5m5 0H12A1.5 1.5 0 0 1 13.5 4v1.5m0 5V12'
+                    'a1.5 1.5 0 0 1-1.5 1.5h-1.5m-5 0H4A1.5 1.5 0 0 1 2.5 12v-1.5"/>'),
+    ('snip-window', '<rect x="2.5" y="3.5" width="11" height="9" rx="1.5"/><path d="M2.5 6.5h11"/>'),
+    ('snip-screen', '<rect x="2" y="2.5" width="12" height="8.5" rx="1.5"/><path d="M5.5 13.5h5M8 11v2.5"/>'),
 ]
 COLUMNS = 8
 PAD = 1

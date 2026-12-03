@@ -84,6 +84,10 @@ glass-100-launcher-rename-app 0702440cadd59341
 glass-100-launcher-search 28abedabd840eb5a
 glass-100-launcher-unsorted c53917eb02781c39
 glass-100-network-flyout a3a73f4a383ad764
+glass-100-snip-label 79b59fbb13840605
+glass-100-snip-toast 858927b7983825f8
+glass-100-snip-toolbar 9997548026d786b6
+glass-100-snip-toolbar-close d3aeb655d6e3bc3b
 glass-100-stats-app 835c308e0cc126eb
 glass-100-stats-compositor 6bb861b7e7c1a857
 glass-100-stats-compositor-spike 4f81f395d42aee1a
@@ -186,6 +190,10 @@ glass-200-launcher-rename-app 7b47f9a6db2b254b
 glass-200-launcher-search 9f6c14322c53d88c
 glass-200-launcher-unsorted 30f676357db8da64
 glass-200-network-flyout 610a49a903de44dd
+glass-200-snip-label 04ad239f78e84c70
+glass-200-snip-toast 7c516825992ab363
+glass-200-snip-toolbar dafd619188d7f805
+glass-200-snip-toolbar-close 61c5fe45233b1d91
 glass-200-taskbar bdcaefc35cd232e8
 glass-200-taskbar-default 284881c67392654a
 glass-200-taskbar-diagnostics 1c528fc29a951627
@@ -224,6 +232,10 @@ glass-dark-100-launcher-rename-app 0702440cadd59341
 glass-dark-100-launcher-search 28abedabd840eb5a
 glass-dark-100-launcher-unsorted c53917eb02781c39
 glass-dark-100-network-flyout a3a73f4a383ad764
+glass-dark-100-snip-label 79b59fbb13840605
+glass-dark-100-snip-toast 858927b7983825f8
+glass-dark-100-snip-toolbar 9997548026d786b6
+glass-dark-100-snip-toolbar-close d3aeb655d6e3bc3b
 glass-dark-100-taskbar 3650443fd6cf8d78
 glass-dark-100-taskbar-default 6177eaec348d1318
 glass-dark-100-taskbar-diagnostics 27ce28d25857d50a
@@ -338,6 +350,10 @@ glass-light-100-launcher-rename-app 65db3fc96cad19ae
 glass-light-100-launcher-search 6179ad05a71fd509
 glass-light-100-launcher-unsorted 0c4951d628f4ce3c
 glass-light-100-network-flyout 3c58be6286a9967d
+glass-light-100-snip-label 9811508cb2e7e43e
+glass-light-100-snip-toast 7274b18bd2c9b982
+glass-light-100-snip-toolbar 65add7d1b5544172
+glass-light-100-snip-toolbar-close 19f7b0fdcab7ce5e
 glass-light-100-taskbar 9e9c3c2559837186
 glass-light-100-taskbar-default 495c43e68cd62b66
 glass-light-100-taskbar-diagnostics 197146099447dd22
@@ -690,6 +706,10 @@ opaque-dark-100-launcher-rename-app b3a7ea0a5f9183ca
 opaque-dark-100-launcher-search 35e183a9763e79e5
 opaque-dark-100-launcher-unsorted 22bcfdff08315286
 opaque-dark-100-network-flyout 562936a849197a51
+opaque-dark-100-snip-label ffeab454d81cd1a9
+opaque-dark-100-snip-toast 997f335b4d89ec58
+opaque-dark-100-snip-toolbar 6eb10d23e08bf67c
+opaque-dark-100-snip-toolbar-close d2b216ded08df7e6
 opaque-dark-100-taskbar cd38fbf22a120c7c
 opaque-dark-100-taskbar-default 3c32ac54bb0fa49d
 opaque-dark-100-taskbar-diagnostics b25c29187463f8d1
@@ -819,6 +839,10 @@ opaque-light-100-launcher-rename-app b87c329bc2b78619
 opaque-light-100-launcher-search 7f579b84c70cde5c
 opaque-light-100-launcher-unsorted ce92f5bb427f5682
 opaque-light-100-network-flyout a97d88e697cd1a2b
+opaque-light-100-snip-label f727df9caf0c2273
+opaque-light-100-snip-toast 267da10dd3be6dff
+opaque-light-100-snip-toolbar 4688540fc705bdb5
+opaque-light-100-snip-toolbar-close 0d707eaa3230cec5
 opaque-light-100-taskbar 8b7344003fbf4264
 opaque-light-100-taskbar-default 32129c7c1c687423
 opaque-light-100-taskbar-diagnostics b5110c81d940ae3b
@@ -947,6 +971,10 @@ opaque-mixed-100-launcher-rename-app b3a7ea0a5f9183ca
 opaque-mixed-100-launcher-search 35e183a9763e79e5
 opaque-mixed-100-launcher-unsorted 22bcfdff08315286
 opaque-mixed-100-network-flyout 562936a849197a51
+opaque-mixed-100-snip-label ffeab454d81cd1a9
+opaque-mixed-100-snip-toast 997f335b4d89ec58
+opaque-mixed-100-snip-toolbar 6eb10d23e08bf67c
+opaque-mixed-100-snip-toolbar-close d2b216ded08df7e6
 opaque-mixed-100-taskbar cd38fbf22a120c7c
 opaque-mixed-100-taskbar-default 3c32ac54bb0fa49d
 opaque-mixed-100-taskbar-diagnostics b25c29187463f8d1

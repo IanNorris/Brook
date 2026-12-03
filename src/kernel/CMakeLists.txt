@@ -354,6 +354,8 @@ add_executable(kernel
     src/chrome_raster.cpp
     src/chrome_frame.cpp
     src/chrome_shell.cpp
+    src/chrome_snip.cpp
+    src/snip.cpp
     src/chrome_launcher.cpp
     src/launcher_model.cpp
     src/shell_service.cpp

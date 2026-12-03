@@ -73,6 +73,10 @@
 #include "fw_cfg.h"
 #include "font_atlas.h"
 #include "debug_overlay.h"
+#include "snip.h"
+#include "snip_state.h"
+#include "snip_render.h"
+#include "chrome_snip.h"
 #ifdef BROOK_HOST_TEST
 #include <cstring>
 #else
@@ -80,6 +84,23 @@
 #endif
 
 namespace brook {
+
+// The screenshot overlay (compositor_snip.inc).
+static bool SnipOwnsScreen();
+static bool SnipFreezing();
+static bool SnipConsumeEvent(const InputEvent& ev);
+static CursorShape SnipCursorShape();
+static bool SnipToastSurface(uint32_t sw, uint32_t sh, WmShellSurface& out, uint64_t* key);
+static void SnipDrawToast(uint32_t* base, uint32_t stride, uint32_t w, uint32_t h, int32_t mx, int32_t my);
+static bool SnipToastPointer(DesktopPointerEvent kind, uint32_t button, int32_t x, int32_t y);
+static void CompositorSnipTick(uint64_t now);
+static void CompositorSnipFrame();
+static void SnipRequestOverlay();
+static void SnipRequestFullScreen();
+static void SnipNoteShellRects(const DesktopOverlaySurfaceSlot* slots, uint32_t count);
+// Kernel-owned screens that renderers may not present over: the lock screen
+// and the screenshot overlay.
+static bool CompositorKernelScreen() { return SessionLocked() || SnipOwnsScreen(); }
 
 #if defined(BROOK_SSD_GUARDED_DESKTOP)
 static uint64_t g_desktopPresents = 0;
@@ -2472,6 +2493,14 @@ static ShellFrame CaptureShellFrame(uint32_t width, uint32_t height, uint64_t no
         const WmShellSurface bar{WmShellSurfaceKind::Taskbar, 0, int32_t(top), view.w, view.h - top, true};
         append(bar, view, ShellServiceCaptureDetached(i, bar, view.w, view.h, now, localMx, localMy), uint8_t(i + 1));
     }
+    {
+        WmShellSurface toast{};
+        uint64_t toastKey = 0;
+        if (!restartVisible && SnipToastSurface(primary.w, primary.h, toast, &toastKey)) {
+            kindMask |= 1u << uint32_t(toast.kind);
+            append(toast, primary, toastKey, 0);
+        }
+    }
     if (notificationAvailable) {
         bool free = true;
         for (uint32_t i = 0; i < frame.count; ++i) {
@@ -2511,6 +2540,7 @@ static ShellFrame CaptureShellFrame(uint32_t width, uint32_t height, uint64_t no
     DesktopDiskSetVisible(diskVisible);
     DesktopStatsSetVisible(statsPanel);
     ShellServiceEndCapture(kindMask);
+    SnipNoteShellRects(frame.slots, frame.count);
     return frame;
 }
 
@@ -2524,6 +2554,10 @@ static void DrawShellFrameSurface(const ShellFrame& frame, uint32_t i, uint32_t*
     uint32_t* base = pixels + uint64_t(view.y) * stride + uint32_t(view.x);
     if (surface.kind == WmShellSurfaceKind::AgentStatus) {
         WmDrawAgentStatus(frame.agent, base, stride, view.w, view.h, frame.agentMouseX, frame.agentMouseY);
+        return;
+    }
+    if (surface.kind == WmShellSurfaceKind::SnipToast) {
+        SnipDrawToast(base, stride, view.w, view.h, frame.agentMouseX, frame.agentMouseY);
         return;
     }
     if (!(frame.fallbackMask >> i & 1u)) {
@@ -3542,6 +3576,8 @@ static void CompositorRunShortcut(const GlobalShortcutResult& r)
     case GlobalShortcutAction::OpenFiles:WmOpenFiles();break;
     case GlobalShortcutAction::OpenTaskManager:WmOpenTaskManager();break;
     case GlobalShortcutAction::ToggleGlass:WmToggleFocusedWindowGlass();break;
+    case GlobalShortcutAction::OpenSnip:SnipRequestOverlay();break;
+    case GlobalShortcutAction::SaveScreenshot:SnipRequestFullScreen();break;
     }
     if(r.releasePointer || r.action!=GlobalShortcutAction::None) {
         CompositorMarkDirty();CompositorWake();
@@ -3573,6 +3609,8 @@ static void CompositorInputWM()
 #endif
         if (!localSeat && AgentStatusBlocksRemoteInput() &&
             ev.type != InputEventType::KeyRelease && ev.type != InputEventType::MouseButtonUp) continue;
+        // The screenshot overlay takes every event while it is open.
+        if (SnipConsumeEvent(ev)) continue;
         const bool fineOnly = ev.type == InputEventType::MouseScroll && !InputHasScrollTicks(ev);
         const bool captured=WmRouteCapturedPointer(ev);
         CompositorReconcilePointerCapture();
@@ -3653,6 +3691,7 @@ static void CompositorInputWM()
                     }
                 }
             }
+            if (SnipToastPointer(kind, ev.scanCode, dx, dy)) { WmPointerSetHover(-1); continue; }
             const bool launcher=WmLauncherVisible();
             const bool taskbarPanel = WmTaskbarPopupPointerOwned(sx, sy, sv.w, sv.h);
             overlay=launcher || taskbarPanel || ShellTaskbarBand(mx,my) ||
@@ -4010,6 +4049,7 @@ static void CompositorReconcilePointerCapture() {
 // client sets its own cursor over its client area anyway.
 static CursorShape CompositorCursorShape()
 {
+    if (SnipOwnsScreen()) return SnipCursorShape();
     if (WmDockDragActive()) return CursorShape::DockGrip;
     if (g_wmResizing)
         return CursorShapeForEdges(uint8_t((g_wmResizeLeft ? 1 : 0) | (g_wmResizeTop ? 2 : 0) |
@@ -4830,7 +4870,7 @@ static void CompositorPresentGPU(uint32_t dirtyMinY, uint32_t dirtyMaxY)
     //    texture, so window animation does NOT dirty this.
     EnsureDesktopTex(gpu);
     if (!g_desktopTex) return;
-    if (SessionLocked()) {
+    if (CompositorKernelScreen()) {
         UploadLayerTexture(gpu,g_desktopTex,0,0,g_deskWidth,g_deskHeight,0);
         gpu->BeginFrame(0);
         GpuComposeLayer(gpu,g_desktopTex,0,0,g_deskWidth,g_deskHeight,
@@ -5418,7 +5458,7 @@ static CpuScanoutVerdict CompositorCpuScanoutVerdictLocked(uint64_t tick)
         if(g_nvGlassLeases.presentedAt[i]>s.lastGlassTick)s.lastGlassTick=g_nvGlassLeases.presentedAt[i];
     // Kernel-owned screens Glass refuses to present over (CompositorPresentNvGlass -11):
     // the lock screen, the kernel console, the boot logo, the manual power-off screen.
-    s.locked=SessionLocked() || !WmIsActive() || !TtyDisplaySuppressed() || BootLogoActive() ||
+    s.locked=CompositorKernelScreen() || !WmIsActive() || !TtyDisplaySuppressed() || BootLogoActive() ||
              ShutdownReadyForManualPowerOff();
     s.shutdown=!ShutdownLaunchAllowed();
     return CpuScanoutPolicy(s,tick);
@@ -5792,6 +5832,8 @@ static void CompositorLockedFrame()
     CaptureLockedFrame(epoch);
 }
 
+#include "compositor_snip.inc"
+
 static void CompositorLoop()
 {
     CompositorMutexGuard displayFrame(&g_linearDisplayFrameLock);
@@ -5801,6 +5843,7 @@ static void CompositorLoop()
     const uint64_t frameStartNs=FrameNowNs();
     CompositorExpirePresentLease();
     if (SessionLocked()) { CompositorLockedFrame(); return; }
+    if (SnipOwnsScreen()) { CompositorSnipFrame(); return; }
     if (ShutdownReadyForManualPowerOff()) {
         static uint64_t presentedDisplay;
         const uint64_t epoch = __atomic_add_fetch(&g_compositorEpoch, 1, __ATOMIC_ACQ_REL);
@@ -5996,7 +6039,8 @@ static void CompositorLoop()
         MouseGetPosition(&mx, &my);
         const bool displayOwned = !g_gopWriter && !g_presentLease.Active(ApicTickCount());
         hardwareCursor = DisplayPrepareCursor(displayOwned ? &g_cursorFrame : nullptr, mx, my);
-        if (!hardwareCursor) {
+        // The frame the screenshot overlay freezes carries no software pointer.
+        if (!hardwareCursor && !SnipFreezing()) {
             const int64_t drawX = int64_t(mx) - g_cursorFrame.hotX, drawY = int64_t(my) - g_cursorFrame.hotY;
             // Zero-copy step 2: the pointer moved onto the direct window since the choice. Put
             // the layer into the back buffer first (it is topmost there), then draw over it.
@@ -6075,6 +6119,7 @@ static void CompositorLoop()
     const uint64_t probePresentEnd=ApicTickCount();
     framePhase.Change(FramePhase::DebugCapture);
     CaptureCompletedDebugFrame(epoch,presented,false,captureScene);
+    if (WmIsActive()) CompositorSnipTick(ApicTickCount());
 
     // One-shot full-resolution frame dump (parity check), once the desktop has
     // settled (~15s uptime). Works in both GPU mode (GPUFULL via scanout
@@ -6318,7 +6363,7 @@ int CompositorReserveGopWrite(CompositorGopWrite& write,const CompositorPresentR
 {
     if(!regions || !count || count>COMPOSITOR_MAX_REGIONS || !display || !backdrop || !owner)return -22;
     CompositorMutexGuard geometry(&g_scanoutMappingLock);
-    if(SessionLocked())return -11;
+    if(CompositorKernelScreen())return -11;
     if(g_gopWriter)return -16;
     if(!CompositorCanBlitGopLocked() || CompositorGpuActive())return -95;
     if(!RefreshBackdropStyle() || display!=g_displayGeneration || backdrop!=g_backdropGeneration)return -116;
@@ -6384,7 +6429,7 @@ int CompositorFinishGopWrite(const CompositorGopWrite& write,int result,bool tou
         if(!write.token || write.token!=g_gopWriter || write.owner!=g_gopWriterOwner)return -116;
         const uint64_t tick=ApicTickCount();
         if(!result){
-            if(SessionLocked() || g_gopWriterRevoked || !RefreshBackdropStyle() || write.display!=g_displayGeneration ||
+            if(CompositorKernelScreen() || g_gopWriterRevoked || !RefreshBackdropStyle() || write.display!=g_displayGeneration ||
                write.backdrop!=g_backdropGeneration || (write.partial &&
                (!g_presentLease.Active(tick) || g_presentLease.owner!=write.owner ||
                 (wroteGop && !g_leasedFramePrivacy.matches(privacy)))))result=-116;
@@ -6403,7 +6448,7 @@ int CompositorFinishGopWrite(const CompositorGopWrite& write,int result,bool tou
 #if defined(BROOK_SSD_AUTO_RECOVERY) && defined(BROOK_BDW_SCANOUT_FLIP) && defined(BROOK_BDW_ZERO_COPY_SCANOUT)
         // Only an admitted, completed renderer frame may renew on a clean
         // deferral. Do not resurrect an expired or revoked lease.
-        if(result==-11 && !SessionLocked() && !touched && !g_gopWriterRevoked && !g_scanoutNeedsRepair &&
+        if(result==-11 && !CompositorKernelScreen() && !touched && !g_gopWriterRevoked && !g_scanoutNeedsRepair &&
            g_scanoutContainsLeasedFrame && g_presentLease.Active(tick) && g_presentLease.owner==write.owner &&
            RefreshBackdropStyle() && write.display==g_displayGeneration && write.backdrop==g_backdropGeneration &&
            BdwZeroCopyCanHoldFront(write.owner))
@@ -6427,7 +6472,7 @@ int CompositorPresentProbe(uint32_t x,uint32_t y,uint32_t width,uint32_t height,
     int result=0;bool touched=false;
     {
         CompositorMutexGuard geometry(&g_scanoutMappingLock);
-        if(SessionLocked())return -11;
+        if(CompositorKernelScreen())return -11;
         if(g_gopWriter)return -16;
         if(expectedDisplay && expectedDisplay!=g_displayGeneration)return -116;
         if(expectedBackdrop && (!RefreshBackdropStyle() || expectedBackdrop!=g_backdropGeneration))return -116;
@@ -6488,7 +6533,7 @@ int CompositorPresentRegions(const CompositorPresentRegion* regions,uint32_t cou
     int result=0;bool touched=false;uint32_t minY=~uint32_t{0},maxY=0;
     {
         CompositorMutexGuard geometry(&g_scanoutMappingLock);
-        if(SessionLocked())return -11;
+        if(CompositorKernelScreen())return -11;
         if(g_gopWriter)return -16;
         const uint64_t now=ApicTickCount();
         if(!RefreshBackdropStyle() || display!=g_displayGeneration || backdrop!=g_backdropGeneration ||
@@ -6558,7 +6603,7 @@ int64_t CompositorPresentNvGlass(uint64_t owner, uint64_t display, void* prime,
     CompositorMutexGuard frame(&g_linearDisplayFrameLock);
     CompositorMutexGuard geometry(&g_scanoutMappingLock);
     const uint64_t now=ApicTickCount();
-    if (SessionLocked())return -11;
+    if (CompositorKernelScreen())return -11;
     if (!owner || !display || display!=g_displayGeneration ||
         ((!fullscreenWindow || fullscreenOutput==NvGlassAnyOutput) &&
          (width!=g_deskWidth || height!=g_deskHeight))) return -116;

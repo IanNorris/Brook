@@ -16,6 +16,7 @@ enum class WmShellSurfaceKind : uint8_t {
     Taskbar, Launcher, VolumePopup, TrayTooltip, BootSummary, TrayFlyout, PerformanceHud,
     AppTrayMenu, AppTrayTooltip, Notification, Dock,
     TemperatureFlyout, DiskFlyout, CpuMemoryFlyout, CompositorFlyout, AppFlyout, CalendarFlyout, BuildFlyout, RestartPrompt, AgentStatus, NotificationHistory,
+    SnipToast, // the screenshot toast, drawn by the kernel
     Count
 };
 inline constexpr WmShellSurfaceKind TaskbarPopupSurfaceKinds[] = {
