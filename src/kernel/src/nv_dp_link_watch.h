@@ -29,7 +29,7 @@ struct DpLinkWatch {
 
     bool Sample(uint64_t now, DpLinkState observed, bool sinkUpdate)
     {
-        nextSample = now + 1000;
+        nextSample = now + 2000;
         if (sinkUpdate && !lastUpdate) {
             ++sinkUpdates;
             needEdid = true;
@@ -65,7 +65,7 @@ struct DpReconnect {
     uint64_t nextAttempt = 0;
     uint8_t rate = 0, lanes = 0;
     uint8_t attempts = 0, confirmed = 0;
-    bool drain = false, needsRepaint = false, edidKnown = false;
+    bool drain = false, needsRepaint = false, edidKnown = false, streamPending = false;
 
     void Remember(uint8_t linkRate, uint8_t linkLanes)
     {
@@ -84,15 +84,22 @@ struct DpReconnect {
     bool CanTrain(uint64_t now, bool haveEdid, uint64_t hash) const
     {
         return lanes && (!edidKnown || !haveEdid || hash == edid) &&
-               now >= nextAttempt && attempts < 3;
+               now >= nextAttempt;
+    }
+
+    bool NeedsRelink(DpLinkState state) const
+    {
+        return state == DpLinkState::Untrained || (streamPending && state == DpLinkState::Trained);
     }
 
     void Attempt(uint64_t now, uint32_t retryMs)
     {
         drain = false;
         needsRepaint = true;
-        ++attempts;
-        nextAttempt = now + (retryMs > 1000 ? retryMs : 1000);
+        confirmed = 0;
+        if (attempts != 0xff) ++attempts;
+        const uint32_t delay = attempts >= 3 ? 30000 : 2000;
+        nextAttempt = now + (retryMs > delay ? retryMs : delay);
     }
 
     void NewDisconnect()
@@ -103,7 +110,7 @@ struct DpReconnect {
 
     bool Observe(bool trained)
     {
-        if (!trained) {
+        if (!trained || streamPending) {
             confirmed = 0;
             return false;
         }

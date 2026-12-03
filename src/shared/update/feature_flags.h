@@ -52,7 +52,7 @@ inline constexpr Flag kFlags[] = {
     {"nv-disp-rm", "Experimental RM-owned NVIDIA modeset", Phase::Boot, Platform::Nvidia,
      Kind::Switch, "off", nullptr, nullptr, 0},
     {"nv-dp-reconnect", "Recover a lost DisplayPort link without rebooting", Phase::Boot, Platform::Nvidia,
-     Kind::Switch, "off", nullptr, nullptr, 0},
+     Kind::Switch, "on", nullptr, nullptr, 0},
     {"nv-drm-gpu-stats", "NVIDIA job timing and occupancy counters", Phase::Runtime, Platform::Nvidia,
      Kind::Switch, "off", nullptr, nullptr, 0},
     {"dell-gpu-prompt-wake", "Prompt Intel GPU completion wakeups", Phase::Boot, Platform::Intel,

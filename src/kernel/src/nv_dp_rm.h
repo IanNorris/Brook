@@ -1,5 +1,6 @@
 #pragma once
 #include <stdint.h>
+#include <stddef.h>
 
 namespace brook::nvdisp {
 
@@ -8,6 +9,7 @@ constexpr uint32_t kRmDisplayCommonClass = 0x0073;
 constexpr uint32_t kRmGetActive = 0x73010c;
 constexpr uint32_t kRmGetOutput = 0x73028b;
 constexpr uint32_t kRmDpCtrl = 0x731343;
+constexpr uint32_t kRmDpConfigStream = 0x731362;
 constexpr uint32_t kRmHotplugNotify = 1, kRmDpIrqNotify = 7;
 
 struct DpRmActive { uint32_t subdevice, head, flags, displayId; };
@@ -44,6 +46,48 @@ inline DpRmCtrl DpRmTrainSink(uint32_t displayId, unsigned rate, unsigned lanes,
     if (cap2 & 0x80u) command |= 1u << 7; // Enhanced framing.
     if ((cap2 & 0x20u) && !(cap3 & 0x80u)) command |= 1u << 10;
     return {0, displayId, command, rate << 8 | lanes, 0, 0, 0};
+}
+
+// NV0073_CTRL_CMD_DP_CONFIG_STREAM_PARAMS, 570.144 ctrl0073dp.h.
+// The fixed-SST path leaves the intervening MST fields zero.
+struct DpRmStream {
+    uint32_t subdevice, head, sor, link;
+    uint8_t enableOverride, mst, pad0[2];
+    uint32_t multistreamMode, hBlankSymbols, vBlankSymbols, colorFormat;
+    uint8_t twoHeads, pad1[3];
+    uint32_t mstFields[7];
+    uint8_t enhancedFraming, pad2[3];
+    uint32_t tuSize, watermark;
+    uint8_t audioOverRightPanel, pad3[3];
+};
+static_assert(sizeof(DpRmStream) == 84 && offsetof(DpRmStream, enhancedFraming) == 68 &&
+              offsetof(DpRmStream, tuSize) == 72);
+
+inline DpRmStream DpRmSavedStream(unsigned head, unsigned sor, unsigned link,
+                                  uint32_t h, uint32_t v, uint32_t watermark, uint32_t linkControl)
+{
+    DpRmStream stream{};
+    stream.head = head;
+    stream.sor = sor;
+    stream.link = (link == 2);
+    stream.enableOverride = 1;
+    stream.hBlankSymbols = h & 0xffff;
+    stream.vBlankSymbols = v & 0xffffff;
+    stream.enhancedFraming = (linkControl & 0x4000) != 0;
+    stream.tuSize = 64;
+    stream.watermark = watermark & 0x3f;
+    return stream;
+}
+
+template<typename Control>
+bool DpRmRestoreLink(Control control, DpRmCtrl& train, DpRmStream stream, const char*& stage)
+{
+    stage = "link training";
+    if (!control(kRmDpCtrl, &train, sizeof(train)) || train.error) return false;
+    stage = "SST stream restore";
+    if (!control(kRmDpConfigStream, &stream, sizeof(stream))) return false;
+    stage = "stream restored";
+    return true;
 }
 
 inline uint32_t DpRmRead32(const uint8_t* data)

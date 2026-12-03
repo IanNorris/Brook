@@ -48,9 +48,10 @@ bool NvGspFlushVisibleVram();
 // Caller holds NvAuxSharedLock. Event consumption does not issue an RPC.
 bool NvGspDpSubscribeLocked();
 uint32_t NvGspDpTakeEventsLocked();
+namespace nvdisp { struct DpRmStream; }
 bool NvGspDpRetrainLocked(unsigned head, unsigned sor, unsigned link,
                           unsigned rate, unsigned lanes, uint8_t cap2, uint8_t cap3,
-                          uint32_t& retryMs, const char*& stage);
+                          const nvdisp::DpRmStream& stream, uint32_t& retryMs, const char*& stage);
 // Caller holds NvAuxSharedLock. One NV5070 underflow/IMP control on RM's display object
 // (nv_disp_underflow.h allow-list); status is RM's NV_STATUS or an nvdisp::kRmStatus* word.
 bool NvGspDispControlLocked(uint32_t cmd, void* params, uint32_t size, uint32_t& status);
