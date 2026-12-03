@@ -44,6 +44,7 @@
 #include "launcher_user_manifest.h"
 #include "web_app_title.h"
 #include "launch_feedback.h"
+#include "snip_state.h"
 #include "launcher_power.h"
 #include "shell.h"
 #include "shell_service.h"
@@ -2197,6 +2198,75 @@ uint64_t WmCaptureProtectionEpoch()
     return __atomic_load_n(&g_captureProtectionEpoch, __ATOMIC_ACQUIRE);
 }
 
+// A client-decorated window's visible geometry inside its surface, without
+// the transparent shadow margin: the bounds of its (nearly) opaque pixels in
+// the CPU buffer, or the caption insets when the buffer is GPU-only.
+static DesktopRect SnipClientGeometryLocked(const Window& w, DesktopRect r)
+{
+    const bool cpu = w.vfb && !w.externalCaptured && w.vfbWidth && w.vfbHeight && w.vfbStride >= w.vfbWidth &&
+                     uint64_t(w.vfbStride) * w.vfbHeight * 4 <= w.vfbBytes;
+    if (cpu && r.w > 0 && r.h > 0) {
+        const uint32_t vw = w.vfbWidth, vh = w.vfbHeight;
+        auto opaque = [&](uint32_t x, uint32_t y) { return (w.vfb[uint64_t(y) * w.vfbStride + x] >> 24) >= 0xe0; };
+        auto rowHas = [&](uint32_t y) { for (uint32_t x = 0; x < vw; x += 2) if (opaque(x, y)) return true; return false; };
+        uint32_t top = 0, bottom = vh;
+        while (top < vh && !rowHas(top)) ++top;
+        if (top == vh) return r; // no alpha (an XRGB client): the whole surface
+        while (bottom > top && !rowHas(bottom - 1)) --bottom;
+        uint32_t left = vw, right = 0;
+        for (uint32_t y = top; y < bottom; y += 2) {
+            uint32_t x = 0;
+            while (x < left && !opaque(x, y)) ++x;
+            if (x < left) left = x;
+            uint32_t e = vw;
+            while (e > right && !opaque(e - 1, y)) --e;
+            if (e > right) right = e;
+        }
+        if (left >= right) return r;
+        // Buffer pixels to screen pixels (a scaled client buffer).
+        const int x0 = r.x + int(uint64_t(left) * uint32_t(r.w) / vw), x1 = r.x + int(uint64_t(right) * uint32_t(r.w) / vw);
+        const int y0 = r.y + int(uint64_t(top) * uint32_t(r.h) / vh), y1 = r.y + int(uint64_t(bottom) * uint32_t(r.h) / vh);
+        if (x1 > x0 && y1 > y0) return {x0, y0, x1 - x0, y1 - y0};
+        return r;
+    }
+    if (w.captionOverlay) {
+        // Shadow margins are close to symmetric; the insets give right and top.
+        const int side = w.captionInsetRight, edge = w.captionInsetTop;
+        if (2 * side < r.w && 2 * edge < r.h) return {r.x + side, r.y + edge, r.w - 2 * side, r.h - 2 * edge};
+    }
+    return r;
+}
+
+static bool SnipWindowRectLocked(const Window& w, DesktopRect* out)
+{
+    if (!w.proc || !w.visible || w.minimized || !w.wmId) return false;
+    *out = {w.x, w.y, int(w.outerWidth()), int(w.outerHeight())};
+    if (w.noChrome) *out = SnipClientGeometryLocked(w, *out);
+    return out->w > 0 && out->h > 0;
+}
+
+uint32_t WmSnipTargets(SnipTarget* out, uint32_t max)
+{
+    if (!out || !g_wmActive) return 0;
+    VfbGuard guard;
+    int sorted[WM_MAX_WINDOWS];
+    const uint32_t count = WmGetZOrder(sorted, WM_MAX_WINDOWS);
+    uint32_t n = 0;
+    for (uint32_t i = count; i-- > 0 && n < max;) {
+        const Window& w = g_windows[sorted[i]];
+        DesktopRect r{};
+        if (SnipWindowRectLocked(w, &r)) out[n++] = {r, w.creationIdentity ? w.creationIdentity : w.wmId};
+    }
+    return n;
+}
+
+bool WmSnipWindowRect(uint32_t wmId, DesktopRect* out)
+{
+    if (!out || !wmId || wmId > WM_MAX_WINDOWS || !g_wmActive) return false;
+    VfbGuard guard;
+    return SnipWindowRectLocked(g_windows[wmId - 1], out);
+}
+
 int WmCheckWindowCapture(uint32_t id, uint64_t incarnation)
 {
     if (SessionLocked()) return -13;
@@ -3312,6 +3382,7 @@ bool WmCaptureShellModel(const WmShellSurface& placed, uint32_t screenW, uint32_
         WmCaptureTrayFlyout(s, screenW, screenH, uptimeMs, mx, my, model);
         break;
     case WmShellSurfaceKind::AgentStatus: // Drawn by the kernel on the shared overlay.
+    case WmShellSurfaceKind::SnipToast:
     case WmShellSurfaceKind::Count: break;
     case WmShellSurfaceKind::PerformanceHud: WmCapturePerformanceHud(screenW, screenH, mx, my, model); break;
     case WmShellSurfaceKind::RestartPrompt: WmCaptureRestartPrompt(screenW,screenH,mx,my,model); break;
@@ -3491,6 +3562,48 @@ void WmOpenTaskManager()
     IdentifyLauncherItem(catalog, 0, item);
     AdmitLauncherRequest(item, catalog.generation, false, &token, &coalesced);
 }
+
+bool WmProgramAvailable(const char* path)
+{
+    VfsPath root{};
+    if (VfsPathRoot(&root)) return false;
+    VnodeStat st{};
+    const int missing = VfsStatAt(root, root, path, &st);
+    VfsPathRelease(root);
+    return !missing && !st.isDir;
+}
+
+// Runs `program [option] "path"` as the desktop user. brookRun wraps a
+// program that does not set up its own desktop environment.
+static int WmOpenWith(const char* program, bool brookRun, const char* option, const char* path)
+{
+    if (!WmIsActive() || !ShutdownLaunchAllowed()) return -11;
+    if (!path || path[0] != '/' || strlen(path) > 160 || strchr(path, '"')) return -22;
+    if (!WmProgramAvailable(program)) return -2;
+    if (WaylandProviderRunning([](const char* base) { return SchedulerFindProcessByBaseName(base) != nullptr; }))
+        ShellExecString("set wm\nset vfb none\n");
+    else
+        ShellExecString("set wm\nset vfb none\nrun --service --once waylandd\n");
+    char script[256];
+    uint32_t n = 0;
+    auto add = [&](const char* text) { while (*text && n + 1 < sizeof(script)) script[n++] = *text++; };
+    add("run --uid 1000 ");
+    if (brookRun) add("/nix/profile/bin/brook-run ");
+    add(program);
+    if (option) { add(" "); add(option); }
+    add(" \"");
+    add(path);
+    add("\"");
+    script[n] = 0;
+    const int result = ShellLaunchCommand(script);
+    SerialPrintf("WM: open %s with %s result=%d\n", path, program, result);
+    return result < 0 ? result : 0;
+}
+
+int WmOpenInPhotos(const char* path) { return WmOpenWith(WmPhotosProgram, true, nullptr, path); }
+int WmEditInPhotos(const char* path) { return WmOpenWith(WmPhotosProgram, true, "--edit", path); }
+int WmOpenFolderInFiles(const char* path) { return WmOpenWith(WmFilesProgram, false, "--new-window", path); }
+int WmCopyImageToClipboard(const char* path) { return WmOpenWith(WmClipboardProgram, false, "--type image/png --file", path); }
 
 int WmLauncherActivate(const char* appId,uint32_t generation,uint64_t* token,bool* coalesced)
 {
@@ -4063,6 +4176,7 @@ BrookDesktopSurface WmShellSurfaceRecord(const WmShellSurface& surface,uint64_t 
     case WmShellSurfaceKind::AppTrayMenu: kind=BROOK_DESKTOP_SURFACE_TRAY_FLYOUT;break;
     case WmShellSurfaceKind::AppTrayTooltip: kind=BROOK_DESKTOP_SURFACE_TOOLTIP;break;
     case WmShellSurfaceKind::NotificationHistory:
+    case WmShellSurfaceKind::SnipToast:
     case WmShellSurfaceKind::Notification: kind=BROOK_DESKTOP_SURFACE_BOOT_SUMMARY;break;
     }
     return ChromeShellSurfaceRecord(kind,{surface.x,surface.y,int(surface.w),int(surface.h)},surface.material,key,

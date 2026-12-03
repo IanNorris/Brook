@@ -1,0 +1,324 @@
+/* Clipboard against the production handlers and real libwayland clients:
+ * a Wayland client's selection reaching the focused client, brook-clip's
+ * control socket (SET/GET/TARGETS/CLEAR, refusals, peer uid rule), the
+ * brook-xwm channel in both directions, and the wire format. */
+#define _GNU_SOURCE
+#include <assert.h>
+#include <poll.h>
+#include <sys/wait.h>
+#include <wayland-client.h>
+#include <stdarg.h>
+static struct wl_client *g_test_focus;
+#define CLIP_TEST_FOCUS g_test_focus
+static long test_syscall(long,...);
+#define syscall test_syscall
+#define main brook_waylandd_main
+#include "waylandd.c"
+#undef main
+#undef syscall
+static long test_syscall(long number,...) { (void)number;return 0; }
+
+static struct wl_display *server;
+static struct wl_event_loop *loop;
+struct peer {
+    struct wl_display *display;struct wl_client *server_side;
+    struct wl_data_device_manager *manager;struct wl_data_device *device;
+    struct wl_seat *seat;
+    struct wl_data_offer *pending,*selection;
+    char offered[8][64];unsigned offered_count;unsigned selections;
+    /* As a source: */
+    char sent_mime[64];int sent_fd;unsigned cancelled;
+};
+static void pump(struct peer **peers,unsigned count) {
+    for (unsigned round=0;round<8;++round) {
+        for (unsigned i=0;i<count;++i) wl_display_flush(peers[i]->display);
+        wl_event_loop_dispatch(loop,0);
+        wl_display_flush_clients(server);
+        for (unsigned i=0;i<count;++i) {
+            struct wl_display *d=peers[i]->display;
+            while (wl_display_prepare_read(d)) wl_display_dispatch_pending(d);
+            struct pollfd p={wl_display_get_fd(d),POLLIN,0};
+            if (poll(&p,1,0)>0) wl_display_read_events(d); else wl_display_cancel_read(d);
+            wl_display_dispatch_pending(d);
+        }
+    }
+}
+static void offer_offer(void *data,struct wl_data_offer *offer,const char *mime) {
+    struct peer *p=data;(void)offer;
+    if (p->offered_count<8) snprintf(p->offered[p->offered_count++],64,"%s",mime);
+}
+static void offer_source_actions(void *d,struct wl_data_offer *o,uint32_t a) { (void)d;(void)o;(void)a; }
+static void offer_action(void *d,struct wl_data_offer *o,uint32_t a) { (void)d;(void)o;(void)a; }
+static const struct wl_data_offer_listener offer_listener={offer_offer,offer_source_actions,offer_action};
+static void device_data_offer(void *data,struct wl_data_device *device,struct wl_data_offer *offer) {
+    struct peer *p=data;(void)device;
+    p->pending=offer;p->offered_count=0;
+    wl_data_offer_add_listener(offer,&offer_listener,p);
+}
+static void device_enter(void *d,struct wl_data_device *dev,uint32_t s,struct wl_surface *su,wl_fixed_t x,wl_fixed_t y,struct wl_data_offer *o) {
+    (void)d;(void)dev;(void)s;(void)su;(void)x;(void)y;(void)o;
+}
+static void device_leave(void *d,struct wl_data_device *dev) { (void)d;(void)dev; }
+static void device_motion(void *d,struct wl_data_device *dev,uint32_t t,wl_fixed_t x,wl_fixed_t y) { (void)d;(void)dev;(void)t;(void)x;(void)y; }
+static void device_drop(void *d,struct wl_data_device *dev) { (void)d;(void)dev; }
+static void device_selection(void *data,struct wl_data_device *device,struct wl_data_offer *offer) {
+    struct peer *p=data;(void)device;
+    if (p->selection && p->selection!=offer) wl_data_offer_destroy(p->selection);
+    p->selection=offer;++p->selections;
+    if (!offer) p->offered_count=0;
+}
+static const struct wl_data_device_listener device_listener={device_data_offer,device_enter,device_leave,
+    device_motion,device_drop,device_selection};
+static void source_target(void *d,struct wl_data_source *s,const char *m) { (void)d;(void)s;(void)m; }
+static void source_send(void *data,struct wl_data_source *s,const char *mime,int32_t fd) {
+    struct peer *p=data;(void)s;snprintf(p->sent_mime,sizeof(p->sent_mime),"%s",mime);p->sent_fd=fd;
+}
+static void source_cancelled(void *data,struct wl_data_source *s) { struct peer *p=data;++p->cancelled;wl_data_source_destroy(s); }
+static void source_dnd_drop(void *d,struct wl_data_source *s) { (void)d;(void)s; }
+static void source_dnd_finished(void *d,struct wl_data_source *s) { (void)d;(void)s; }
+static void source_action(void *d,struct wl_data_source *s,uint32_t a) { (void)d;(void)s;(void)a; }
+static const struct wl_data_source_listener source_listener={source_target,source_send,source_cancelled,
+    source_dnd_drop,source_dnd_finished,source_action};
+static void registry_global(void *data,struct wl_registry *registry,uint32_t name,const char *interface,uint32_t version) {
+    struct peer *p=data;(void)version;
+    if (!strcmp(interface,"wl_data_device_manager"))
+        p->manager=wl_registry_bind(registry,name,&wl_data_device_manager_interface,3);
+    if (!strcmp(interface,"wl_seat")) p->seat=wl_registry_bind(registry,name,&wl_seat_interface,1);
+}
+/* A bare seat: get_data_device needs one, nothing else is used. */
+static void test_seat_bind(struct wl_client *client,void *data,uint32_t version,uint32_t id) {
+    (void)data;assert(wl_resource_create(client,&wl_seat_interface,(int)version,id));
+}
+static void registry_remove(void *d,struct wl_registry *r,uint32_t n) { (void)d;(void)r;(void)n; }
+static const struct wl_registry_listener registry_listener={registry_global,registry_remove};
+static void connect_peer(struct peer *p) {
+    memset(p,0,sizeof(*p));p->sent_fd=-1;
+    int sockets[2];assert(socketpair(AF_UNIX,SOCK_STREAM|SOCK_CLOEXEC,0,sockets)==0);
+    p->server_side=wl_client_create(server,sockets[0]);assert(p->server_side);
+    p->display=wl_display_connect_to_fd(sockets[1]);assert(p->display);
+    struct wl_registry *registry=wl_display_get_registry(p->display);
+    wl_registry_add_listener(registry,&registry_listener,p);
+    struct peer *one[1]={p};pump(one,1);
+    assert(p->manager && p->seat);
+    p->device=wl_data_device_manager_get_data_device(p->manager,p->seat);
+    wl_data_device_add_listener(p->device,&device_listener,p);
+    pump(one,1);
+}
+static int has_offer(const struct peer *p,const char *mime) {
+    for (unsigned i=0;i<p->offered_count;++i) if (!strcmp(p->offered[i],mime)) return 1;
+    return 0;
+}
+/* Reads a pipe to EOF while pumping the server (its writers are async). */
+static size_t drain(int fd,char *out,size_t capacity,struct peer **peers,unsigned count) {
+    size_t used=0;
+    int flags=fcntl(fd,F_GETFL);fcntl(fd,F_SETFL,flags|O_NONBLOCK);
+    for (unsigned spins=0;spins<20000;++spins) {
+        pump(peers,count);
+        ssize_t n=read(fd,out+used,capacity-used);
+        if (n==0) break;
+        if (n>0) { used+=(size_t)n;continue; }
+        if (errno==ECONNRESET) break;   /* refusal closed with request bytes unread */
+        if (errno!=EAGAIN) { fprintf(stderr,"drain: %s (used %zu)\n",strerror(errno),used);abort(); }
+    }
+    close(fd);return used;
+}
+static int control(const char *request,size_t length,char *reply,size_t capacity,size_t *got,
+                   struct peer **peers,unsigned count) {
+    int fd=socket(AF_UNIX,SOCK_STREAM|SOCK_CLOEXEC,0);assert(fd>=0);
+    struct sockaddr_un a={.sun_family=AF_UNIX};snprintf(a.sun_path,sizeof(a.sun_path),"%s",g_clip.path);
+    if (connect(fd,(struct sockaddr *)&a,sizeof(a))) { close(fd);return 0; }
+    for (size_t sent=0;sent<length;) {
+        pump(peers,count);
+        ssize_t n=send(fd,request+sent,length-sent,MSG_DONTWAIT);
+        if (n>0) sent+=(size_t)n; else assert(errno==EAGAIN);
+    }
+    *got=drain(fd,reply,capacity,peers,count);
+    return 1;
+}
+
+static void test_wire(void) {
+    const char *mimes[]={"text/plain;charset=utf-8","bad mime","image/png","noslash"};
+    char out[CLIP_WIRE_MAX];size_t n=clip_wire_format(out,sizeof(out),CLIP_WIRE_OFFER,mimes,4);
+    struct clip_wire_parsed parsed;
+    assert(clip_wire_parse(out,n,&parsed) && parsed.type=='O' && parsed.count==2);
+    assert(!strcmp(parsed.mimes[0],"text/plain;charset=utf-8") && !strcmp(parsed.mimes[1],"image/png"));
+    n=clip_wire_format(out,sizeof(out),CLIP_WIRE_OFFER,NULL,0);
+    assert(n==1 && clip_wire_parse(out,n,&parsed) && parsed.count==0);
+    n=clip_wire_format(out,12,CLIP_WIRE_OFFER,mimes,4);      /* only what fits, whole */
+    assert(n==11 && clip_wire_parse(out,n,&parsed) && parsed.count==1 && !strcmp(parsed.mimes[0],"image/png"));
+    assert(!clip_wire_mime_valid("a/") && clip_wire_mime_valid("image/png") && !clip_wire_mime_valid("image/png\n"));
+    assert(clip_peer_allowed(1000,1000) && clip_peer_allowed(0,1000) && !clip_peer_allowed(1001,1000));
+    assert(!clip_peer_allowed(1000,0) && clip_peer_allowed(0,0));
+}
+
+int main(void) {
+    signal(SIGPIPE,SIG_IGN);
+    test_wire();
+    server=wl_display_create();assert(server);g_display=server;
+    loop=wl_display_get_event_loop(server);
+    assert(wl_global_create(server,&wl_data_device_manager_interface,3,NULL,ddm_bind));
+    assert(wl_global_create(server,&wl_seat_interface,1,NULL,test_seat_bind));
+    char dir[]="/tmp/brook-clip-test-XXXXXX";assert(mkdtemp(dir));
+    assert(clipboard_listen(dir,"wayland-test"));
+    struct stat st;assert(stat(g_clip.path,&st)==0 && (st.st_mode&0777)==0600);
+
+    struct peer a,b;connect_peer(&a);connect_peer(&b);
+    struct peer *both[2]={&a,&b};
+    g_test_focus=b.server_side;
+
+    /* 1. A Wayland client's selection reaches the focused client only. */
+    struct wl_data_source *source=wl_data_device_manager_create_data_source(a.manager);
+    wl_data_source_add_listener(source,&source_listener,&a);
+    wl_data_source_offer(source,"text/plain;charset=utf-8");wl_data_source_offer(source,"text/plain");
+    wl_data_device_set_selection(a.device,source,1);
+    pump(both,2);
+    assert(b.selection && b.selection==b.pending && has_offer(&b,"text/plain") && has_offer(&b,"text/plain;charset=utf-8"));
+    assert(!a.selection);
+    int pipe_fds[2];assert(pipe2(pipe_fds,O_CLOEXEC)==0);
+    wl_data_offer_receive(b.selection,"text/plain",pipe_fds[1]);close(pipe_fds[1]);
+    pump(both,2);
+    assert(!strcmp(a.sent_mime,"text/plain") && a.sent_fd>=0);
+    assert(write(a.sent_fd,"hello",5)==5);close(a.sent_fd);a.sent_fd=-1;
+    char buffer[256];size_t got=drain(pipe_fds[0],buffer,sizeof(buffer),both,2);
+    assert(got==5 && !memcmp(buffer,"hello",5));
+    /* A type that is not offered is refused with EOF. */
+    assert(pipe2(pipe_fds,O_CLOEXEC)==0);
+    wl_data_offer_receive(b.selection,"image/png",pipe_fds[1]);close(pipe_fds[1]);
+    assert(drain(pipe_fds[0],buffer,sizeof(buffer),both,2)==0 && !a.sent_mime[5+5]);
+
+    /* 2. A focus change tells the newly focused client. */
+    g_test_focus=a.server_side;clipboard_focus(a.server_side);pump(both,2);
+    assert(a.selection && has_offer(&a,"text/plain"));
+    g_test_focus=b.server_side;
+
+    /* 3. The brook-xwm channel learns of Wayland-side selections. */
+    int xwm[2];assert(socketpair(AF_UNIX,SOCK_SEQPACKET|SOCK_CLOEXEC,0,xwm)==0);
+    clipboard_xwm_attach(xwm[0]);
+    char message[CLIP_WIRE_MAX];int passed=-1;
+    ssize_t n=clip_wire_receive(xwm[1],message,sizeof(message),&passed);
+    struct clip_wire_parsed parsed;
+    assert(n>0 && passed<0 && clip_wire_parse(message,(size_t)n,&parsed) && parsed.type=='O' && parsed.count==2);
+
+    /* 4. brook-clip SET replaces it: A's source is cancelled, B and X learn. */
+    static const char png[]="\x89PNG\r\n\x1a\nfake-image-bytes";
+    char request[256];size_t length=(size_t)snprintf(request,sizeof(request),"SET %zu image/png\n",sizeof(png)-1);
+    memcpy(request+length,png,sizeof(png)-1);length+=sizeof(png)-1;
+    char reply[512];
+    assert(control(request,length,reply,sizeof(reply),&got,both,2) && got==3 && !memcmp(reply,"OK\n",3));
+    assert(a.cancelled==1 && g_clip.kind==CLIP_INTERNAL);
+    assert(b.selection && has_offer(&b,"image/png") && b.offered_count==1);
+    n=clip_wire_receive(xwm[1],message,sizeof(message),&passed);
+    assert(n>0 && clip_wire_parse(message,(size_t)n,&parsed) && parsed.type=='O' && parsed.count==1 &&
+           !strcmp(parsed.mimes[0],"image/png"));
+    assert(pipe2(pipe_fds,O_CLOEXEC)==0);
+    wl_data_offer_receive(b.selection,"image/png",pipe_fds[1]);close(pipe_fds[1]);
+    got=drain(pipe_fds[0],buffer,sizeof(buffer),both,2);
+    assert(got==sizeof(png)-1 && !memcmp(buffer,png,got));
+    /* GET and TARGETS over the control socket. */
+    assert(control("GET image/png\n",14,reply,sizeof(reply),&got,both,2) && got==sizeof(png)-1 && !memcmp(reply,png,got));
+    assert(control("GET text/plain\n",15,reply,sizeof(reply),&got,both,2) && got==0);
+    assert(control("TARGETS\n",8,reply,sizeof(reply),&got,both,2) && got==10 && !memcmp(reply,"image/png\n",10));
+    /* An X client asks for the PNG (helper "W" with its pipe). */
+    assert(pipe2(pipe_fds,O_CLOEXEC)==0);
+    const char *one[1]={"image/png"};
+    n=(ssize_t)clip_wire_format(message,sizeof(message),CLIP_WIRE_REQUEST,one,1);
+    assert(clip_wire_send(xwm[1],message,(size_t)n,pipe_fds[1])==n);close(pipe_fds[1]);
+    got=drain(pipe_fds[0],buffer,sizeof(buffer),both,2);
+    assert(got==sizeof(png)-1 && !memcmp(buffer,png,got));
+    /* Large payloads stream through the non-blocking writer. */
+    {
+        const size_t big=3u<<20;char *data=malloc(big+64);assert(data);
+        size_t header=(size_t)snprintf(data,64,"SET %zu image/png\n",big);
+        for (size_t i=0;i<big;++i) data[header+i]=(char)(i*131u>>3);
+        char *out=malloc(big+1);assert(out);
+        assert(control(data,header+big,reply,sizeof(reply),&got,both,2) && got==3);
+        assert(control("GET image/png\n",14,out,big+1,&got,both,2) && got==big && !memcmp(out,data+header,big));
+        free(out);free(data);
+        n=clip_wire_receive(xwm[1],message,sizeof(message),&passed);assert(n>0);
+    }
+    /* Refusals. */
+    assert(control("SET 999999999999 image/png\n",27,reply,sizeof(reply),&got,both,2) && !memcmp(reply,"ERR size\n",9));
+    assert(control("SET 1 notamime\nx",16,reply,sizeof(reply),&got,both,2) && !memcmp(reply,"ERR mime\n",9));
+    assert(control("BOGUS\n",6,reply,sizeof(reply),&got,both,2) && !memcmp(reply,"ERR command\n",12));
+    assert(g_clip.kind==CLIP_INTERNAL);
+    /* Text set as utf-8 is also offered as plain text. */
+    assert(control("SET 2 text/plain;charset=utf-8\nhi",33,reply,sizeof(reply),&got,both,2) && got==3);
+    assert(has_offer(&b,"text/plain") && has_offer(&b,"text/plain;charset=utf-8"));
+    n=clip_wire_receive(xwm[1],message,sizeof(message),&passed);assert(n>0);
+
+    /* 5. An X client takes CLIPBOARD: Wayland clients see its types and the
+     * bytes come from the helper ("F" with the pipe). */
+    const char *x_types[2]={"text/plain;charset=utf-8","text/plain"};
+    n=(ssize_t)clip_wire_format(message,sizeof(message),CLIP_WIRE_X_OWNER,x_types,2);
+    assert(clip_wire_send(xwm[1],message,(size_t)n,-1)==n);
+    unsigned before=b.selections;pump(both,2);
+    assert(g_clip.kind==CLIP_X11 && b.selections>before && has_offer(&b,"text/plain"));
+    assert(pipe2(pipe_fds,O_CLOEXEC)==0);
+    wl_data_offer_receive(b.selection,"text/plain",pipe_fds[1]);close(pipe_fds[1]);
+    pump(both,2);
+    n=clip_wire_receive(xwm[1],message,sizeof(message),&passed);
+    assert(n>0 && passed>=0 && clip_wire_parse(message,(size_t)n,&parsed) && parsed.type=='F' &&
+           parsed.count==1 && !strcmp(parsed.mimes[0],"text/plain"));
+    assert(write(passed,"from-x",6)==6);close(passed);
+    got=drain(pipe_fds[0],buffer,sizeof(buffer),both,2);
+    assert(got==6 && !memcmp(buffer,"from-x",6));
+    /* While X owns it, waylandd does not echo an offer back to the helper. */
+    assert(clip_wire_receive(xwm[1],message,sizeof(message),&passed)<0 && errno==EAGAIN);
+    /* The X owner goes: the selection is empty. */
+    message[0]=CLIP_WIRE_X_GONE;assert(clip_wire_send(xwm[1],message,1,-1)==1);
+    pump(both,2);
+    assert(g_clip.kind==CLIP_NONE && !b.selection);
+    /* An X selection dies with its helper generation. */
+    n=(ssize_t)clip_wire_format(message,sizeof(message),CLIP_WIRE_X_OWNER,x_types,1);
+    assert(clip_wire_send(xwm[1],message,(size_t)n,-1)==n);pump(both,2);
+    assert(g_clip.kind==CLIP_X11);
+    clipboard_xwm_attach(-1);assert(g_clip.kind==CLIP_NONE && g_clip.xwm_fd<0);
+    close(xwm[1]);
+
+    /* 6. CLEAR, and a Wayland source that goes away clears its selection. */
+    assert(control("SET 1 text/plain\nz",18,reply,sizeof(reply),&got,both,2) && got==3);
+    assert(control("CLEAR\n",6,reply,sizeof(reply),&got,both,2) && got==3 && g_clip.kind==CLIP_NONE);
+    source=wl_data_device_manager_create_data_source(a.manager);
+    wl_data_source_add_listener(source,&source_listener,&a);
+    wl_data_source_offer(source,"text/plain");wl_data_device_set_selection(a.device,source,2);
+    pump(both,2);assert(g_clip.kind==CLIP_CLIENT && b.selection);
+    wl_data_source_destroy(source);pump(both,2);
+    assert(g_clip.kind==CLIP_NONE && !b.selection);
+    /* A client that disconnects with the selection clears it too. */
+    source=wl_data_device_manager_create_data_source(a.manager);
+    wl_data_source_offer(source,"text/plain");wl_data_device_set_selection(a.device,source,3);
+    pump(both,2);assert(g_clip.kind==CLIP_CLIENT);
+    wl_display_disconnect(a.display);
+    for (unsigned i=0;i<20 && g_clip.kind!=CLIP_NONE;++i) { struct peer *only[1]={&b};pump(only,1); }
+    assert(g_clip.kind==CLIP_NONE);
+
+    /* 7. The brook-clip CLI (built beside this test) end to end. */
+    if (access("./brook-clip",X_OK)==0) {
+        char file[300];snprintf(file,sizeof(file),"%s/shot.png",dir);
+        FILE *f=fopen(file,"wb");assert(f && fwrite(png,1,sizeof(png)-1,f)==sizeof(png)-1);fclose(f);
+        struct peer *only[1]={&b};
+        const char *argv_set[]={"./brook-clip","--file",file,NULL};
+        const char *argv_get[]={"./brook-clip","--get","image/png",NULL};
+        for (unsigned step=0;step<2;++step) {
+            int out[2];assert(pipe2(out,O_CLOEXEC)==0);
+            pid_t child=fork();assert(child>=0);
+            if (!child) {
+                dup2(out[1],1);
+                setenv("XDG_RUNTIME_DIR",dir,1);setenv("WAYLAND_DISPLAY","wayland-test",1);
+                execv("./brook-clip",(char *const *)(step?argv_get:argv_set));_exit(127);
+            }
+            close(out[1]);
+            got=drain(out[0],buffer,sizeof(buffer),only,1);
+            int status=0;assert(waitpid(child,&status,0)==child && WIFEXITED(status) && !WEXITSTATUS(status));
+            if (step) assert(got==sizeof(png)-1 && !memcmp(buffer,png,got));
+            else assert(g_clip.kind==CLIP_INTERNAL && has_offer(&b,"image/png") && b.offered_count==1);
+        }
+        unlink(file);
+        printf("BROOK_CLIP_CLI_PASS set from a .png file, get\n");
+    }
+
+    wl_display_disconnect(b.display);
+    clipboard_unlink();rmdir(dir);
+    printf("CLIPBOARD_TEST_PASS selection, control socket, X11 channel, wire\n");
+    return 0;
+}

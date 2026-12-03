@@ -224,3 +224,23 @@ with tempfile.TemporaryDirectory(prefix="brook-supervisor-nv-glass-") as tmp:
         bad = subprocess.run(argv + incompatible, env=env, capture_output=True, timeout=5, check=False)
         assert bad.returncode == 2
 print("DESKTOP_SUPERVISOR_NV_GLASS_PASS")
+
+# Boot feature glass-rain=off (BROOK_GLASS_RAIN=0 from the shell) turns the rain off;
+# "1" (the default) or no value leaves the renderer's own default (on).
+for feature, want in (("0", "0"), ("1", "unset"), (None, "unset")):
+    with tempfile.TemporaryDirectory(prefix="brook-supervisor-glass-rain-") as tmp:
+        root=Path(tmp);child=root/"renderer";seen=root/"seen"
+        child.write_text('#!/bin/sh\nprintf "%s\\n" "${BROOK_RENDER_RAIN-unset}" > "$BROOK_TEST_SEEN"\nexec sleep 30\n')
+        child.chmod(0o755)
+        env=dict(os.environ,BROOK_TEST_SEEN=str(seen));env.pop("BROOK_RENDER_RAIN",None)
+        if feature is not None:env["BROOK_GLASS_RAIN"]=feature
+        proc=subprocess.Popen([sys.argv[1],str(child)],env=env,stderr=subprocess.PIPE)
+        try:
+            deadline=time.monotonic()+5
+            while time.monotonic()<deadline and not (seen.exists() and seen.read_text()):time.sleep(0.05)
+            assert seen.read_text().strip()==want,(feature,seen.read_text())
+            proc.send_signal(signal.SIGTERM);assert proc.wait(timeout=5)==0
+        finally:
+            if proc.poll() is None:proc.kill();proc.wait()
+            proc.stderr.close()
+print("DESKTOP_SUPERVISOR_GLASS_RAIN_PASS")

@@ -156,6 +156,9 @@ void WmObserveDesktopTick(uint64_t now);
 // Latest taskbar sample (CPU, memory, disk and network rates), for diagnostics.
 struct DesktopTelemetry;
 DesktopTelemetry WmDesktopTelemetryRead();
+// System load for surfaces v3 (desktop_layers_abi.h BROOK_DESKTOP_LOAD_*):
+// the latest taskbar CPU sample and, when a source exists, GPU busy.
+uint64_t WmDesktopLoadWord();
 // The renderer composited a GPU-source frame for window identity/commit.
 void WmNoteClientFrame(uint64_t identity,uint64_t commit);
 // Surface records (layers ABI v2, chrome_surface.h): one per visible window
@@ -485,6 +488,27 @@ uint32_t WmSnapshotDebugWindows(WmDebugWindow* out,uint32_t capacity,uint64_t* t
 // -11 the buffer outgrew capacityPixels since it was sized.
 uint64_t WmCaptureProtectionEpoch();
 int WmCheckWindowCapture(uint32_t id, uint64_t incarnation);
+// Screenshot overlay targets: the visible windows' frames (title bar
+// included), front to back. Returns the count written.
+struct SnipTarget;
+uint32_t WmSnipTargets(SnipTarget* out, uint32_t max);
+// The frame of window wmId (as WmSnipTargets reports it); false if absent.
+bool WmSnipWindowRect(uint32_t wmId, DesktopRect* out);
+// Opens a file in Photos (brook-photos <path>), in Photos' markup mode
+// (brook-photos --edit <path>), or a folder in Files;
+// they run the launch on the caller's thread (a kernel worker, never the
+// compositor). -2: the program is not installed.
+inline constexpr char WmPhotosProgram[] = "/nix/profile/bin/brook-photos";
+inline constexpr char WmFilesProgram[] = "/nix/profile/bin/brook-nautilus";
+int WmOpenInPhotos(const char* path);
+int WmEditInPhotos(const char* path);
+int WmOpenFolderInFiles(const char* path);
+// Puts the PNG at path on the desktop clipboard: runs brook-clip as the
+// desktop user, which hands the bytes to waylandd (Wayland and, through
+// brook-xwm, X11 clients). Same threading rule as above. -2: no brook-clip.
+inline constexpr char WmClipboardProgram[] = "/nix/profile/bin/brook-clip";
+int WmCopyImageToClipboard(const char* path);
+bool WmProgramAvailable(const char* path);
 uint32_t WmGetCaptureMasks(CaptureMaskRect* out);
 bool WmExcludeOwnedWindowFromCapture(Process* proc, uint32_t wmId);
 int WmCopyDebugWindowBuffer(uint32_t id,uint64_t incarnation,uint32_t* out,uint64_t capacityPixels,
@@ -648,7 +672,7 @@ bool WmDockPointerOwned(int32_t mx, int32_t my, uint32_t screenW, uint32_t scree
 bool WmDockPress(int32_t mx, int32_t my, uint32_t screenW, uint32_t screenH);
 // Super+S: open on the last page (or the first entry), or close.
 void WmDockToggle();
-// Super+Shift+S: dock the focused window, or return the focused page.
+// Super+Shift+D: dock the focused window, or return the focused page.
 void WmDockFocusedWindow();
 // Escape and the launcher: hide an open, unpinned dock. True if it closed.
 bool WmDockDismiss();

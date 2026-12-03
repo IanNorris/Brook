@@ -77,6 +77,10 @@ BrookVkResult brook_vk_quad_pass_submit_backdrop(BrookVkQuadPass *,const uint32_
         const struct BrookVkQuadSource *sources,size_t count,const struct BrookVkQuadSource *output,
         const struct QuadPlan *plan,const struct QuadBackdrop *,const struct QuadRect *holes);
 int brook_vk_quad_pass_enable_backdrop(BrookVkQuadPass *);
+/* Rain on glass (quad.frag glass_rain()) for the following submits: time in
+ * seconds (patterns repeat every 256 s; wrap it there), intensity 0..1.
+ * Intensity 0 (the default) draws exactly what Glass drew without rain. */
+void brook_vk_quad_pass_set_rain(BrookVkQuadPass *,float time,float intensity);
 /* Optional CPU-readable snapshot with the same stride and offset as its
  * buffer. A nonzero version stays unchanged only while the contents do.
  * The caller keeps the pixels stable until GPU completion. */

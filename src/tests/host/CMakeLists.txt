@@ -954,6 +954,11 @@ add_host_test(test_media_keys)
 target_compile_options(test_media_keys PRIVATE "-iquote${BROOK_ROOT}/src/drivers/xhci" "-iquote${BROOK_ROOT}/src/kernel/src")
 target_compile_options(test_audio_settings PRIVATE "-iquote${BROOK_ROOT}/src/kernel/src")
 target_compile_options(test_global_shortcuts PRIVATE "-iquote${BROOK_ROOT}/src/kernel/src")
+add_host_test(test_snip_state)
+target_compile_options(test_snip_state PRIVATE "-iquote${BROOK_ROOT}/src/kernel/src")
+add_host_test(test_png_encode)
+target_compile_options(test_png_encode PRIVATE "-iquote${BROOK_ROOT}/src/kernel/src")
+set_tests_properties(test_png_encode PROPERTIES TIMEOUT 60)
 
 add_host_test(test_synaptics_touchpad)
 target_compile_options(test_synaptics_touchpad PRIVATE "-iquote${BROOK_ROOT}/src/kernel/src")
@@ -998,11 +1003,18 @@ if(CHROME_FONT_TTF AND CHROME_PYTHON3)
         "${BROOK_ROOT}/src/kernel/src/chrome_shell.cpp"
         "${BROOK_ROOT}/src/kernel/src/chrome_launcher.cpp"
         "${BROOK_ROOT}/src/kernel/src/launcher_model.cpp"
+        "${BROOK_ROOT}/src/kernel/src/chrome_snip.cpp"
         ${CHROME_FONT_SOURCES})
     target_compile_options(test_chrome_goldens PRIVATE "-iquote${BROOK_ROOT}/src/kernel/src")
     target_compile_definitions(test_chrome_goldens PRIVATE
         BROOK_CHROME_GOLDENS="${BROOK_ROOT}/src/tests/goldens/chrome")
     set_tests_properties(test_chrome_goldens PROPERTIES TIMEOUT 120)
+    add_host_test(test_snip_render
+        "${BROOK_ROOT}/src/kernel/src/chrome_raster.cpp"
+        "${BROOK_ROOT}/src/kernel/src/chrome_snip.cpp"
+        ${CHROME_FONT_SOURCES})
+    target_compile_options(test_snip_render PRIVATE "-iquote${BROOK_ROOT}/src/kernel/src")
+    set_tests_properties(test_snip_render PROPERTIES TIMEOUT 60)
 else()
     message(WARNING "Desktop font or python3 not found: test_chrome_goldens is not built (run from nix-shell)")
 endif()

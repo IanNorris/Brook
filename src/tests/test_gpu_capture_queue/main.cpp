@@ -60,6 +60,13 @@ void WmDrawAgentStatus(const AgentStatusView&, uint32_t* pixels, uint32_t stride
             pixels[y * stride + x] = 0x00ab1234;
 }
 const DesktopMetrics& WmDesktopMetrics() { static const DesktopMetrics metrics{}; return metrics; }
+// The screenshot toast is never shown here.
+ChromeStyle WmChromeStyle() { return ChromeStyle{}; }
+const ChromeFontSet& WmChromeFonts() { static const ChromeFontSet fonts{}; return fonts; }
+void ChromeExecute(const ChromeDisplayList&, const ChromeTarget&, const ChromeFontSet&) {}
+ChromeSnipToastLayout ChromeSnipToastLayoutFor(const ChromeStyle&, uint32_t, uint32_t, uint32_t, uint32_t) { return {}; }
+void ChromeBuildSnipToast(const ChromeSnipToastLayout&, const ChromeSnipToastModel&, SnipToastPart,
+                          const ChromeStyle&, ChromeDisplayList&) {}
 const FontAtlas g_fontAtlas{lettering, 1, 1, letters, 1, 'I', 1, 0, 1};
 const FontAtlas& DesktopFontForScale(uint32_t) {
     static const FontAtlas font{lettering, 1, 1, letters, 1, 'I', 1, 0, 1};

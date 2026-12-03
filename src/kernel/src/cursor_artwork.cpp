@@ -56,6 +56,25 @@ void FillCursorArtwork(CursorShape shape, uint32_t pixels, CursorImage& image)
     } else {
         image.hotX=image.hotY=pixels/2;
     }
+    if (shape==CursorShape::Crosshair) {
+        // Drawn, not baked: thin white arms with a dark rim and an open centre
+        // (the screenshot overlay's region cursor).
+        const int c=int(pixels)/2, t=pixels>=40?2:1, arm=int(pixels)/2-1, gap=pixels>=40?3:2;
+        auto on=[&](int x,int y){
+            const int dx=x-c,dy=y-c;
+            const bool v=dx>=-(t/2) && dx<t-t/2 && dy>=-arm && dy<=arm && (dy<-gap || dy>gap);
+            const bool h=dy>=-(t/2) && dy<t-t/2 && dx>=-arm && dx<=arm && (dx<-gap || dx>gap);
+            return v||h;
+        };
+        for (int y=0; y<int(pixels); ++y)
+            for (int x=0; x<int(pixels); ++x) {
+                uint32_t p=0;
+                if (on(x,y)) p=0xffffffffu;
+                else if (on(x-1,y)||on(x+1,y)||on(x,y-1)||on(x,y+1)) p=0xc0101318u;
+                image.pixels[y*CursorCapacity+x]=p;
+            }
+        return;
+    }
     const uint8_t* samples=variant.shapes[static_cast<unsigned>(shape)];
     for (uint32_t y=0; y<pixels; ++y)
         for (uint32_t x=0; x<pixels; ++x)

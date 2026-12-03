@@ -342,12 +342,12 @@ def collect(store_dir, output_dir, *, profile=None, hardware=False, profile_only
 
         if binary in (binary_name, '/nix/profile/bin/' + binary_name):
             hardware_names = ('mousepad', 'brook-settings', 'brook-gallery')
-            if binary_name == 'brook-task-manager' or (hardware and binary_name in hardware_names):
+            if binary_name in ('brook-task-manager', 'brook-photos') or (hardware and binary_name in hardware_names):
                 wrapper = '/nix/profile/bin/hardware-' + binary_name
                 if guest_path(wrapper).is_file():
                     exec_cmd = wrapper
 
-        if binary_name in ('brook-nautilus', 'brook-quake2', 'brook-task-manager'):
+        if binary_name in ('brook-nautilus', 'brook-quake2', 'brook-task-manager', 'brook-photos'):
             exec_cmd = '--uid 1000 ' + exec_cmd
 
         entries.append((name, exec_cmd, icon_file, categories, Path(df).stem, comment, startup_class, icon_identity(icon_name)))

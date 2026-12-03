@@ -6114,6 +6114,7 @@ void DebugHandleCommand(const char* cmd, uint32_t len)
     if (DebugPresenceHandleCommand(cmd)) return;
     if (DebugJobHandleCommand(cmd)) return;
     if (DebugUiHandleCommand(cmd)) return;
+    if (CompositorSnipDebugCommand(cmd)) return;
     // Guarded frame leases bind request/status/release to one guest boot.
     // Legacy unguarded capture remains available for older bridge clients.
     char guardedFrame[224];

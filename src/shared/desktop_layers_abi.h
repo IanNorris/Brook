@@ -128,6 +128,19 @@ struct BrookDesktopFocus {
 // translucent, exactly as before. Older renderers never call it.
 #define BROOK_DESKTOP_SURFACES_QUERY 16
 #define BROOK_DESKTOP_SURFACES_VERSION 2
+// Surfaces v3 (system load, for load-driven desktop effects such as Glass
+// rain): the request may carry version 3 instead of 2. The reply is v2's
+// records, version 3, and reserved = the load the kernel last sampled
+// (about every 500 ms): bits 0-15 CPU busy permille, 16-31 GPU busy
+// permille, BROOK_DESKTOP_LOAD_CPU_VALID / _GPU_VALID say which are
+// present. The GPU figure excludes the desktop renderer where the source
+// can tell (NVIDIA); Intel's covers the render engine. Older kernels return
+// EINVAL for version 3: ask again with version 2 (no load).
+#define BROOK_DESKTOP_SURFACES_VERSION_LOAD 3
+#define BROOK_DESKTOP_LOAD_CPU_VALID (1ull<<32)
+#define BROOK_DESKTOP_LOAD_GPU_VALID (1ull<<33)
+#define BROOK_DESKTOP_LOAD_CPU(word) ((uint32_t)((word)&0xffffu))
+#define BROOK_DESKTOP_LOAD_GPU(word) ((uint32_t)(((word)>>16)&0xffffu))
 #define BROOK_DESKTOP_SURFACE_FRAME 1          // title bar and border around a client
 #define BROOK_DESKTOP_SURFACE_CAPTION_BLOCK 2  // overlaid caption buttons (client-decorated)
 #define BROOK_DESKTOP_SURFACE_TASKBAR 3

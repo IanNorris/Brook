@@ -125,6 +125,10 @@ inline constexpr Flag kFlags[] = {
      Phase::Boot, Platform::Nvidia, Kind::Switch, "off", nullptr, nullptr, 0},
     {"nv-glass-import-cache", "Retain NVIDIA Glass GPU imports across frames",
      Phase::Boot, Platform::Nvidia, Kind::Switch, "off", nullptr, nullptr, 0},
+    // 3 Dec (Ian): rain on the Glass material, its intensity following system load; no drawing
+    // or redraws at idle. "off" removes the effect entirely. Runtime: /tmp/brook-glass-rain.
+    {"glass-rain", "Rain on glass surfaces that follows system load (Glass renderer)",
+     Phase::Boot, Platform::Any, Kind::Switch, "on", nullptr, nullptr, 0},
 };
 
 constexpr BrookUpdateSize kFlagCount = sizeof(kFlags) / sizeof(kFlags[0]);

@@ -182,6 +182,8 @@ struct DebugFrameSnapshot {
     uint32_t plane,planeSurface,planeControl,planeStride,infoFlags,windowId,windowScale,copyUs;
 };
 // An overlay request with overlayCursor=false omits the pointer image.
+// The screenshot overlay's debug command ("bridge snip ..."); false: not one.
+bool CompositorSnipDebugCommand(const char* cmd);
 DebugFrameSnapshot CompositorRequestDebugFrame(uint64_t owner=0,bool overlay=false,bool overlayCursor=true,uint32_t flags=0,
                                               uint32_t windowId=0,uint64_t windowIncarnation=0);
 // Root debug capture with options (BROOK_DEBUG_FRAME_FLAG_*). A window-buffer
