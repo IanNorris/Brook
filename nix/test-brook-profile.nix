@@ -36,8 +36,8 @@ let
   profile = overrides: import ./brook-profile.nix ({ inherit pkgs; target = "qemu"; } // overrides);
 in
 # A compatibility preset update needs a deliberate change to both pins.
-assert compat.drvPath == "/nix/store/jfjsn0brcdmslcfrkalz1cc86aqi13jh-brook-network-hardware-desktop.drv";
-assert compat.outPath == "/nix/store/zmlbxprp71mbz9hnfcl6pcgn64y84ha4-brook-network-hardware-desktop";
+assert compat.drvPath == "/nix/store/axj2by4hj4s9yxxy86x9620mbxnvjdhw-brook-network-hardware-desktop.drv";
+assert compat.outPath == "/nix/store/6ds04az890d4srdg8whd00l1fbawn3cl-brook-network-hardware-desktop";
 assert normalizedSelectedWrapper == wrapper false;
 assert (resolve {}).launcherIds == [ "example.Settings" "example.Demo" ];
 assert (resolve { kernelCapabilities.wayland-demo = 1; }).requiredCapabilities.wayland-demo == 1;
