@@ -3358,15 +3358,6 @@ static void CompositorLoopWM(bool& clientFrame, uint64_t& captureScene)
                         MarkDirtyRect(g_direct.hole.left,g_direct.hole.top,g_direct.hole.right,g_direct.hole.bottom);
                     clientFrame |= freshClient;
                 } else if (blitW && blitH) {
-                    // The window's owner rewrites its VFB in place. Read it as the renderer's
-                    // capture does: wait briefly for a rewrite under way, then hold the owner
-                    // off while the rows are copied, so the frame on screen is never the top
-                    // of one client frame over the bottom of another.
-                    uint64_t gateSeen = 0;
-                    bool reading = false;
-                    if (!layered)
-                        for (unsigned wait = 0; !(reading = WmSourceReadEnter(w, &gateSeen)) && wait < 8; ++wait)
-                            SchedulerSleepMs(1);
                     if (w->glassBodyFlags) {
                         restoreBackdrop();
                         uint32_t* base = g_backBuffer ? g_backBuffer : const_cast<uint32_t*>(g_physFb);
@@ -3386,6 +3377,15 @@ static void CompositorLoopWM(bool& clientFrame, uint64_t& captureScene)
                             MarkDirtyRect(r.left,r.top,r.right,r.bottom);
                         }
                     }
+                    // The window's owner rewrites its VFB in place. Read it as the renderer's
+                    // capture does: wait briefly for a rewrite under way, then hold the owner
+                    // off while the rows are copied, so the frame on screen is never the top
+                    // of one client frame over the bottom of another.
+                    uint64_t gateSeen = 0;
+                    bool reading = false;
+                    if (!layered)
+                        for (unsigned wait = 0; !(reading = WmSourceReadEnter(w, &gateSeen)) && wait < 8; ++wait)
+                            SchedulerSleepMs(1);
                     const bool copied = BlitWindowVfb(localVfb, blitW, blitH, localStride,
                                                       w->clientX(), w->clientY(), cpuPartial ? &cpuDamage : nullptr,
                                                       backdropPending, layered);
