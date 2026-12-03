@@ -45,7 +45,8 @@ vec4 glass_backdrop() {
 // Positions are desktop pixels (one sheet behind every glass surface);
 // every timed pattern divides 256 s (the renderer wraps rainTime there).
 vec4 source_at(uvec2 u);
-struct RainHit { vec2 d; vec2 c; float r; float cov; float clear; float shade; };
+struct RainHit { vec2 d; float l; vec2 c; float r; float cov; float clear; float shade; };
+// d: offset in the drop's own frame (highlight, lower rim); l: shaped distance (edge at 1).
 
 // Mixing hash of a lattice key: four 8-bit uniforms in [0,1).
 vec4 rain_rand(uvec3 k){
@@ -54,11 +55,12 @@ vec4 rain_rand(uvec3 k){
     return (vec4(h&255u,(h>>8)&255u,(h>>16)&255u,h>>24)+0.5)/256.0;
 }
 uvec3 rain_key(vec2 cell,uint salt){return uvec3(uvec2(ivec2(cell)+ivec2(65536)),salt);}
-void rain_take(inout RainHit best,vec2 d,vec2 c,float r,float cov,float clear,float shade){
-    if(cov>0.0 && (best.cov<=0.0 || r>best.r))best=RainHit(d,c,r,cov,clear,shade);
-}
 // Coverage of a unit-radius shape of r pixels at shaped distance l (1 px edge).
 float rain_cover(float l,float r){return clamp((1.0-l)*r+0.5,0.0,1.0);}
+void rain_take(inout RainHit best,vec2 d,float l,vec2 c,float r,float clear,float shade){
+    const float cov=rain_cover(l,r);
+    if(cov>0.0 && (best.cov<=0.0 || r>best.r))best=RainHit(d,l,c,r,cov,clear,shade);
+}
 
 // One slider lane (a column of width lane): a 32-second cycle per column
 // from its own phase. The drop lands, rests, takes up to eight eased
@@ -128,13 +130,20 @@ void rain_bead(inout RainHit best,vec2 p,vec2 g,float cell,uint salt,float densi
     if(r<0.45)return;
     const vec2 c=(g+a.zw)*cell;
     vec2 d=(p-c)/r;
-    if(dot(d,d)>2.0 || (best.cov>0.0 && r<=best.r))return;
+    if(dot(d,d)>3.0 || (best.cov>0.0 && r<=best.r))return;
     if(shade>0.0 && rain_absorbed(L,c,r,t-age*64.0,scale))return;
-    // Irregular outline (low harmonics of the angle), flattened, wider below.
-    const vec2 n=d/max(length(d),1e-4);
-    const float wob=1.0+(0.07*(n.x*n.x-n.y*n.y)*(b.z-0.5)*2.0+0.06*n.x*(4.0*n.x*n.x-3.0)*(b.w-0.5)*2.0)*shade;
-    d.y*=1.14;d.x*=1.0-0.1*clamp(d.y,-1.0,1.0);
-    rain_take(best,d/wob,c,r,rain_cover(length(d)/wob,r),clear,shade);
+    // Gravity: a round, wider, heavier lower half and a narrower, flatter
+    // upper half; 1.15-1.35 times taller than wide, per drop. A faint
+    // irregularity (low harmonics of the angle) on the larger kinds.
+    if(shade>0.0){
+        const float sag=1.3+0.2*b.z;                    // lower half's depth (radii)
+        const float cap=1.15+0.2*b.w;                   // upper half's height: (sag+cap)/2.12 = 1.16-1.34
+        d.y/=d.y>0.0?sag:cap;
+        d.x*=1.03-0.09*clamp(d.y,-1.0,1.0);            // narrower towards the top, continuously
+        const vec2 n=d/max(length(d),1e-4);
+        d*=1.0+0.05*n.x*(4.0*n.x*n.x-3.0)*(b.w-0.5)*2.0;
+    }
+    rain_take(best,d,length(d),c,r,clear,shade);
 }
 void rain_beads(inout RainHit best,vec2 p,float cell,uint salt,float density,float rMin,float rMax,float tail,
                 float clear,float shade,float t,Lane L,float scale){
@@ -152,10 +161,14 @@ void rain_slider(inout RainHit best,inout float wake,vec2 p,Lane L,float scale){
     const float r=rain_lane_radius(L,scale)*grow*shrink;
     if(r>=0.5){
         const vec2 c=vec2(rain_lane_x(L,y),y);
+        // A teardrop 1.6-2 times taller than wide: a round lower half and a
+        // tail of t radii narrowing to a point up into the streak.
+        const float tl=2.2+0.8*rain_rand(rain_key(vec2(L.column,L.cycle),L.salt+0x77u)).y;
         vec2 d=(p-c)/r;
-        if(d.y<0.0){d.x*=1.0+0.55*min(-d.y,1.3);d.y*=0.78;}   // short narrowing tail above
-        else d.x*=0.96;                                         // round below
-        rain_take(best,d,c,r,rain_cover(length(d),r),0.9,1.0);
+        if(d.y<0.0){
+            const float u=-d.y/tl,hw=max((1.0-u)*(1.0+0.8*u),1e-3);
+            rain_take(best,vec2(d.x/hw,-2.0*u),max(u,abs(d.x)/hw),c,r,0.9,1.0);
+        }else rain_take(best,d,length(d),c,r,0.9,1.0);
     }
     // Behind the drop: a thin cleared streak fading over 3-5 s, and a few tiny beads.
     if(passed<0.0 || p.y>y-0.8*r)return;
@@ -172,7 +185,7 @@ void rain_slider(inout RainHit best,inout float wake,vec2 p,Lane L,float scale){
     const float br=(0.8+0.9*e.z)*scale*L.present*(1.0-smoothstep(1.0,3.0+2.0*e.y,since));
     if(br<0.5)return;
     const vec2 d=(p-bc)/br;
-    rain_take(best,d,bc,br,rain_cover(length(d),br),0.75,0.6);
+    rain_take(best,d,length(d),bc,br,0.75,0.6);
 }
 
 // The plain glass tint around a layer pixel: the nearby texel of lowest
@@ -193,6 +206,12 @@ vec4 rain_tint(ivec2 pixel,vec4 own){
 vec3 rain_sharp(vec2 at){
     return textureLod(backdrop,clamp(2.0*at,2.0*vec2(q.atlasRect.xy)+0.5,2.0*vec2(q.atlasRect.zw)-0.5)/(2.0*atlasSize),0.0).rgb;
 }
+// Water seen through: the scene a touch cooler, less saturated and lifted,
+// never darker than the frosted glass G around it (no muddy drops).
+vec3 rain_water(vec3 scene,vec3 G){
+    const vec3 w=mix(vec3(dot(scene,vec3(0.299,0.587,0.114))),scene,0.45)*1.1+vec3(0.05,0.065,0.085);
+    return max(clamp(w,0.0,1.0),G+0.02);
+}
 // Shade a glass pixel whose blended colour is c; own is its layer texel.
 // Only the glass under the content changes: with content alpha ac, tint
 // (rgb, ta) and blurred backdrop B, the pixel is content over
@@ -204,7 +223,7 @@ vec4 glass_rain(vec4 c,vec4 own){
     const vec2 p=gl_FragCoord.xy;
     // Density keeps rising to 1: a light shower at 0.3, pouring at 1.
     const Lane L=rain_lane(p.x,80.0*scale,scale,0x101u,pow(clamp((I-0.2)/0.8,0.0,1.0),1.8),t,height);
-    RainHit best=RainHit(vec2(0.0),vec2(0.0),0.0,0.0,0.0,0.0);
+    RainHit best=RainHit(vec2(0.0),0.0,vec2(0.0),0.0,0.0,0.0,0.0);
     float wake=0.0;
     if(I>0.0)rain_bead(best,p,floor(p/(12.0*scale)),12.0*scale,0x11u,0.6*I,0.5*scale,1.0*scale,1.0,0.22,0.0,t,L,scale); // mist, 1-2 px: own cell only
     rain_beads(best,p,22.0*scale,0x23u,0.95*pow(I,1.8),2.0*scale,6.0*scale,2.4,0.85,1.0,t,L,scale); // 4-12 px
@@ -219,17 +238,15 @@ vec4 glass_rain(vec4 c,vec4 own){
     const vec3 G=ac>0.0?tint.rgb*tint.a+B*(1.0-tint.a):c.rgb;
     vec3 g=G;
     if(best.cov>0.0){
-        // A clear lens: the scene around the drop, flipped and minified about its centre.
-        const vec2 src=best.c-(p-best.c)*2.2;
-        vec3 under=rain_sharp(vec2(q.atlasRect.xy)+(src-vec2(q.glassRect.xy))/float(q.radius));
-        under=clamp(mix(vec3(dot(under,vec3(0.299,0.587,0.114))),under,1.15)*1.12+0.02,0.0,1.0);
-        under=max(under,0.85*B+0.04);   // water gathers light: never darker than the scene behind
-        g=mix(g,under,best.clear*best.cov);
-        const float edge=smoothstep(0.7,1.0,length(best.d))*best.cov;
-        g*=1.0-best.shade*edge*(0.22+0.4*clamp(best.d.y,0.0,1.0));          // thin rim, heavier below
-        const vec2 h=best.d-vec2(-0.36,-0.42);
-        g+=best.shade*best.cov*smoothstep(1.5,4.0,best.r)*0.5*exp(-30.0*dot(h,h)); // soft highlight
-    }else g=mix(g,rain_sharp(at),wake);
+        // Clear water: what is directly behind, upright, magnified about 1.1x,
+        // sharp (mip 0), a touch cooler and lifted; never darker than the frost.
+        const vec2 src=best.c+(p-best.c)/1.1;
+        g=mix(g,rain_water(rain_sharp(vec2(q.atlasRect.xy)+(src-vec2(q.glassRect.xy))/float(q.radius)),G),best.clear*best.cov);
+        const float edge=smoothstep(0.8,1.0,best.l)*best.cov*smoothstep(1.5,5.0,best.r);
+        g*=1.0-best.shade*edge*(0.12+0.3*clamp(best.d.y,0.0,1.0));          // thin rim, heavier below
+        const vec2 h=best.d-vec2(-0.3,-0.5);                                  // highlight in the upper part
+        g+=best.shade*best.cov*smoothstep(1.5,4.0,best.r)*0.45*exp(-26.0*dot(h,h));
+    }else g=mix(g,rain_water(rain_sharp(at),G),wake);
     return vec4(clamp(c.rgb+(1.0-ac)*(g-G),0.0,1.0),c.a);
 }
 #endif
