@@ -5,7 +5,9 @@
 // Split from syscall.cpp.
 // Adapted from Enkel OS (IanNorris/Enkel, MIT license).
 
+#include "apic.h"
 #include "signal_fd.h"
+#include "timeout_value.h"
 #include "sync_file.h"
 #include "net.h"
 #include "syscall_internal.h"
@@ -45,12 +47,9 @@ static short SelectPollAllowed(short events)
 
 // LAPIC ticks schedule wakeups, but can drift relative to CLOCK_MONOTONIC.
 // As with nanosleep, only the monotonic deadline can expire a user timeout.
-uint64_t WaitDeadlineNs(uint64_t timeoutMs)
+static uint64_t WaitDurationNs(uint64_t milliseconds)
 {
-    uint64_t now = ClockNowNs(1);
-    if (timeoutMs == ~0ULL || timeoutMs > (~0ULL - now) / 1000000ULL)
-        return ~0ULL;
-    return now + timeoutMs * 1000000ULL;
+    return milliseconds > (~0ULL - 1) / 1000000ULL ? ~0ULL : milliseconds * 1000000ULL;
 }
 
 uint64_t WaitWakeupTick(uint64_t deadlineNs, uint64_t safetyMs)
@@ -62,15 +61,27 @@ uint64_t WaitWakeupTick(uint64_t deadlineNs, uint64_t safetyMs)
     return ApicTickCount() + ticks;
 }
 
+void WaitBlockUntil(Process* task, uint64_t deadlineNs, uint64_t safetyMs)
+{
+    const uint64_t fallback = WaitWakeupTick(deadlineNs, safetyMs);
+    if (ApicHighresDeadlinesEnabled()) {
+        const uint64_t recheck = TimeoutAddSafe(ClockNowNs(1), safetyMs * 1000000ULL);
+        SchedulerBlockInterruptibleUntil(task, deadlineNs < recheck ? deadlineNs : recheck, fallback);
+    } else {
+        task->wakeupTick = fallback;
+        SchedulerBlockInterruptible(task);
+    }
+}
+
 // Trusted kernel array; syscall wrappers validate/copy user memory separately.
 int EpollPollReady(Process* proc, EpollInstance* ep);
 
-int64_t PollWait(pollfd* fds, uint64_t nfds, uint64_t timeout_ms, bool selectMode)
+static int64_t PollWaitNs(pollfd* fds, uint64_t nfds, uint64_t timeoutNs, bool selectMode = false)
 {
     Process* proc = ProcessCurrent();
     if (!proc) return -EFAULT;
-    const bool infinite = timeout_ms == ~0ULL;
-    const uint64_t deadline = WaitDeadlineNs(timeout_ms);
+    const bool infinite = timeoutNs == ~0ULL;
+    const uint64_t deadline = infinite ? ~0ULL : TimeoutAddSafe(ClockNowNs(1), timeoutNs);
 
     // Poll diagnostics are opt-in, like the syscall trace itself. Printing
     // each RequestServer poll directly to the UART stalls browser IPC and
@@ -293,7 +304,7 @@ retry_poll:
     }
 
     // If nothing ready and timeout != 0, block and retry
-    if (ready == 0 && timeout_ms != 0 && (infinite || ClockNowNs(1) < deadline))
+    if (ready == 0 && timeoutNs != 0 && (infinite || ClockNowNs(1) < deadline))
     {
         // Register as waiter BEFORE re-checking data availability.
         // This closes the race where data arrives between the initial
@@ -458,13 +469,12 @@ retry_poll:
             const uint64_t timerDeadline = timerWaiters.deadline(deadline);
             if (timerWaiters.allocationFailed) safetyMs = 5;
             safetyMs = syncWait.SafetyMs(safetyMs);
-            self->wakeupTick = WaitWakeupTick(timerDeadline, safetyMs);
             if (!HasReadInterruptSignal() && (infinite || ClockNowNs(1) < deadline)) {
 #if !defined(BROOK_HOST_TEST)
                 if (syncWait.wanted) ProfilerTraceClientWait(self, FrameWaitBegin, FrameWaitSyncFilePoll,
                                                            static_cast<uint64_t>(syncWait.arm));
 #endif
-                SchedulerBlockInterruptible(self);
+                WaitBlockUntil(self, timerDeadline, safetyMs);
 #if !defined(BROOK_HOST_TEST)
                 if (syncWait.wanted) ProfilerTraceClientWait(self, FrameWaitEnd, FrameWaitSyncFilePoll);
 #endif
@@ -520,25 +530,34 @@ retry_poll:
     return ready;
 }
 
-// Parse the ABI explicitly: timeval uses microseconds, timespec nanoseconds.
-// Round positive fractions up to the scheduler's millisecond resolution.
-static int ParseWaitTimeout(uint64_t address, bool nanoseconds, uint64_t* timeoutMs)
+int64_t PollWait(pollfd* fds, uint64_t nfds, uint64_t timeoutMs, bool selectMode)
 {
-    *timeoutMs = ~0ULL;
+    return PollWaitNs(fds, nfds, WaitDurationNs(timeoutMs), selectMode);
+}
+
+static int ParseWaitTimeout(uint64_t address, bool nanoseconds, bool precise, uint64_t* timeoutNs)
+{
+    *timeoutNs = ~0ULL;
     if (!address) return 0;
     int64_t value[2];
     if (!CopyFromUser(value, address, sizeof(value))) return -EFAULT;
-    int64_t sec = value[0], fraction = value[1];
-    int64_t scale = nanoseconds ? 1000000000LL : 1000000LL;
+    const int64_t sec = value[0], fraction = value[1];
+    const int64_t scale = nanoseconds ? 1000000000LL : 1000000LL;
     if (sec < 0 || fraction < 0 || fraction >= scale) return -EINVAL;
-    uint64_t unitsPerMs = static_cast<uint64_t>(scale / 1000);
-    uint64_t partial = (static_cast<uint64_t>(fraction) + unitsPerMs - 1) / unitsPerMs;
-    *timeoutMs = static_cast<uint64_t>(sec) > (~0ULL - 1 - partial) / 1000
+    if (precise) {
+        return TimeoutNanoseconds(sec, nanoseconds ? fraction : fraction * 1000, timeoutNs) ? 0 : -EINVAL;
+    }
+
+    // Keep the legacy ABI rounding when the boot feature is off or declined.
+    const auto unitsPerMs = static_cast<uint64_t>(scale / 1000);
+    const uint64_t partial = (static_cast<uint64_t>(fraction) + unitsPerMs - 1) / unitsPerMs;
+    const uint64_t milliseconds = static_cast<uint64_t>(sec) > (~0ULL - 1 - partial) / 1000
         ? ~0ULL - 1 : static_cast<uint64_t>(sec) * 1000 + partial;
+    *timeoutNs = WaitDurationNs(milliseconds);
     return 0;
 }
 
-static int64_t PollUser(uint64_t fdsAddr, uint64_t nfds, uint64_t timeoutMs)
+static int64_t PollUser(uint64_t fdsAddr, uint64_t nfds, uint64_t timeoutNs)
 {
     if (nfds > MAX_FDS) return -EINVAL;
     uint64_t bytes = nfds * sizeof(pollfd);
@@ -546,7 +565,7 @@ static int64_t PollUser(uint64_t fdsAddr, uint64_t nfds, uint64_t timeoutMs)
         return -EFAULT;
     pollfd fds[MAX_FDS];
     if (bytes && !CopyFromUser(fds, fdsAddr, bytes)) return -EFAULT;
-    int64_t result = PollWait(fds, nfds, timeoutMs);
+    int64_t result = PollWaitNs(fds, nfds, timeoutNs);
     // One checked copy of the whole array: fd and events are written back
     // unchanged from the snapshot taken above, revents with the results.
     if (result >= 0 && bytes && !CopyToUser(fdsAddr, fds, bytes)) return -EFAULT;
@@ -557,16 +576,16 @@ int64_t sys_poll(uint64_t fdsAddr, uint64_t nfds, uint64_t timeout,
                 uint64_t, uint64_t, uint64_t)
 {
     int32_t milliseconds = static_cast<int32_t>(timeout);
-    return PollUser(fdsAddr, nfds, milliseconds < 0 ? ~0ULL : static_cast<uint64_t>(milliseconds));
+    return PollUser(fdsAddr, nfds, milliseconds < 0 ? ~0ULL : WaitDurationNs(milliseconds));
 }
 
 int64_t sys_ppoll(uint64_t fdsAddr, uint64_t nfds, uint64_t tspecAddr,
                  uint64_t sigmaskAddr, uint64_t sigsetsize, uint64_t)
 {
-    uint64_t timeoutMs;
-    int error = ParseWaitTimeout(tspecAddr, true, &timeoutMs);
+    uint64_t timeoutNs;
+    int error = ParseWaitTimeout(tspecAddr, true, ApicHighresDeadlinesEnabled(), &timeoutNs);
     if (!error) error = InstallWaitSignalMask(sigmaskAddr, sigsetsize);
-    return error ? error : PollUser(fdsAddr, nfds, timeoutMs);
+    return error ? error : PollUser(fdsAddr, nfds, timeoutNs);
 }
 
 // ---------------------------------------------------------------------------
@@ -589,8 +608,9 @@ static int64_t SelectWait(uint64_t nfds, uint64_t readfdsAddr, uint64_t writefds
         if (!UserBufferWritable(addresses[set], bytes) ||
             !CopyFromUser(inputs[set], addresses[set], bytes)) return -EFAULT;
     }
-    uint64_t timeoutMs;
-    int error = ParseWaitTimeout(timeoutAddr, nanoseconds, &timeoutMs);
+    const bool precise = ApicHighresDeadlinesEnabled();
+    uint64_t timeoutNs;
+    int error = ParseWaitTimeout(timeoutAddr, nanoseconds, precise, &timeoutNs);
     if (error) return error;
     if (timeoutAddr && !nanoseconds && !UserBufferWritable(timeoutAddr, 16)) return -EFAULT;
     pollfd fds[MAX_FDS];
@@ -608,12 +628,13 @@ static int64_t SelectWait(uint64_t nfds, uint64_t readfdsAddr, uint64_t writefds
         fds[count++] = {static_cast<int>(fd), events, 0};
     }
     uint64_t started = ClockNowNs(1);
-    int64_t result = PollWait(fds, count, timeoutMs, true);
+    int64_t result = PollWaitNs(fds, count, timeoutNs, true);
     if (timeoutAddr && !nanoseconds) {
-        uint64_t elapsed = (ClockNowNs(1) - started) / 1000000ULL;
-        uint64_t remaining = elapsed < timeoutMs ? timeoutMs - elapsed : 0;
-        const int64_t value[2] = {static_cast<int64_t>(remaining / 1000),
-                                  static_cast<int64_t>((remaining % 1000) * 1000)};
+        uint64_t elapsed = ClockNowNs(1) - started;
+        if (!precise) elapsed -= elapsed % 1000000ULL;
+        const uint64_t remaining = elapsed < timeoutNs ? (timeoutNs - elapsed) / 1000 : 0;
+        const int64_t value[2] = {static_cast<int64_t>(remaining / 1000000ULL),
+                                  static_cast<int64_t>(remaining % 1000000ULL)};
         if (!CopyToUser(timeoutAddr, value, sizeof(value))) return -EFAULT;
     }
     if (result < 0) return result;

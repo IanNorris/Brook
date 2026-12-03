@@ -476,6 +476,11 @@ bool ApicEnableHighresDeadlines()
     return true;
 }
 
+bool ApicHighresDeadlinesEnabled()
+{
+    return __atomic_load_n(&g_highresRequested, __ATOMIC_ACQUIRE);
+}
+
 bool ApicReadHighresLocalClock(uint64_t& now)
 {
     // The ready lock masks IRQs so local mode cannot change under the caller.

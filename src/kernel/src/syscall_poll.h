@@ -42,7 +42,7 @@ struct pollfd {
 };
 
 static constexpr short POLLIN  = 0x0001;
-uint64_t WaitDeadlineNs(uint64_t timeoutMs);
+void WaitBlockUntil(struct Process* task, uint64_t deadlineNs, uint64_t safetyMs);
 int64_t PollWait(pollfd* fds, uint64_t nfds, uint64_t timeout_ms, bool selectMode = false);
 
 } // namespace brook

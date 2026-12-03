@@ -877,13 +877,12 @@ static int64_t epoll_wait_impl(Process* proc, EpollInstance* ep,
             }
             safetyMs = syncWait.SafetyMs(safetyMs);
             const uint64_t timerDeadline = timerWaiters.deadline(deadline);
-            proc->wakeupTick = WaitWakeupTick(timerDeadline, safetyMs);
             EpollDiagAdd(diag, EpBlocks);
 #if !defined(BROOK_HOST_TEST)
             if (syncWait.wanted) ProfilerTraceClientWait(proc, FrameWaitBegin, FrameWaitSyncFileEpoll,
                                                        static_cast<uint64_t>(syncWait.arm));
 #endif
-            SchedulerBlockInterruptible(proc);
+            WaitBlockUntil(proc, timerDeadline, safetyMs);
 #if !defined(BROOK_HOST_TEST)
             if (syncWait.wanted) ProfilerTraceClientWait(proc, FrameWaitEnd, FrameWaitSyncFileEpoll);
 #endif

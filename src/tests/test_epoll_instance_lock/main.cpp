@@ -172,7 +172,6 @@ static uint64_t NowNs() {
     return static_cast<uint64_t>(ts.tv_sec) * 1000000000ull + static_cast<uint64_t>(ts.tv_nsec);
 }
 uint64_t ClockNowNs(uint64_t) { return NowNs(); }
-uint64_t WaitDeadlineNs(uint64_t ms) { return ms == ~0ull ? ~0ull : NowNs() + ms * 1000000ull; }
 uint64_t WaitWakeupTick(uint64_t, uint64_t) { return 0; }
 static BdwFence* g_fenceOnBlock;
 static unsigned g_fenceWakes;
@@ -188,6 +187,8 @@ void SchedulerBlockInterruptible(Process*) {
         CHECK(BdwFenceComplete(fence, false));
     } else SleepUs(200);
 }
+
+void WaitBlockUntil(Process* task, uint64_t, uint64_t) { SchedulerBlockInterruptible(task); }
 
 EventFdSnapshot EventFdReady(EventFdData* efd, uint32_t events) {
     EventFdSnapshot s{};
@@ -310,6 +311,8 @@ static void TestEpollPwait2()
     const int fd = EventFd(1);
     CHECK(Ctl(ep, EPOLL_CTL_ADD, fd, EPOLLIN, 44) == 0);
     CHECK(wait({0, 100000}) == 1 && event.data.u64 == 44);
+    TestClose(ep);
+    TestClose(fd);
 }
 
 // One instance's scan is parked inside a readiness check. Other instances'

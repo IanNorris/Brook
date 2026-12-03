@@ -51,6 +51,7 @@ bool ApicInit(uint64_t localApicPhysical);
 
 // Optional local LAPIC one-shot multiplexing with the periodic scheduler tick.
 bool ApicEnableHighresDeadlines();
+bool ApicHighresDeadlinesEnabled();
 bool ApicReadHighresLocalClock(uint64_t& now);
 void ApicAdvanceHighresDeadline(uint64_t deadline);
 
