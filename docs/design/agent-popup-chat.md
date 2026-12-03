@@ -63,8 +63,10 @@ disconnect. A receipt remains independent of listener activity.
 The robot is always reachable from the taskbar. The popup uses the same
 anchored surface, material, pin and dismissal behavior as other flyouts.
 It shows machine state, both lease holders, the current operation, the
-expandable queue, blockers and collapsed recent activity for the paired
-machine. A decision link opens the decision in the operator’s browser. Guest bridge presence supplies
+expandable machine lease queue, blockers and collapsed recent activity.
+The separate Agents section shows four currently active agent summaries and
+three Ready tasks ordered the same way as the Work queue. The paired route
+returns only names, titles, timestamps for elapsed time and counts. A decision link opens the decision in the operator’s browser. Guest bridge presence supplies
 the same panel when Mission Control activity is unavailable.
 
 Clearwater launches `/nix/profile/bin/brook-coordinator-chat session` as a
@@ -82,13 +84,14 @@ unchanged.
 `GET /api/coordinator-chat/thread` returns the latest 12 messages exchanged
 between Ian and Coordinator, read state and the unread count. Text previews
 are limited to 512 bytes. The native panel shows them newest-first from the
-bottom and scrolls into the older preview rows. Selecting **Mark read**
-acknowledges inbound replies through the ID from the last paired snapshot.
-Newer arrivals keep their unread status. Delivery and read ticks under the
+bottom and scrolls into the older preview rows. The compositor acknowledges
+the exact inbound reply IDs rendered in the visible popup after a brief
+dwell. Hidden and clipped messages and concurrent arrivals keep their
+unread status. Delivery and read ticks under the
 last sent message refer to Mission Control persistence and Coordinator’s
 read receipt respectively.
 
-The kernel and CWSHELL both use wire version 25. Include the updated
+The kernel and CWSHELL both use wire version 26. Include the updated
 `brook-coordinator-chat` package in the software profile. Use the host
 extension with the scoped thread and board feed for the full panel. The
 earlier companion still supports sending and checking each send receipt.

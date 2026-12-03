@@ -1173,7 +1173,7 @@ DesktopRect ChromeRobotPopupRect(const ChromeStyle& s, DesktopRect anchor, int s
     const int margin = Px(s, SM::PanelMargin);
     const int availableW = screenW - 2 * margin, availableH = taskbarY - 2 * margin;
     if (anchor.w <= 0 || availableW < Px(s, 180) || availableH < Px(s, 100)) return {};
-    const int width = Px(s, 470), height = Px(s, 540);
+    const int width = Px(s, 470), height = Px(s, 640);
     return TaskbarTooltipBox(anchor, width < availableW ? width : availableW,
                              height < availableH ? height : availableH,
                              taskbarY, margin, screenW, margin);
@@ -1188,14 +1188,19 @@ ChromeRobotChatLayout ChromeRobotChat(const ChromeStyle& s, DesktopRect p, const
     if (width < buttonW + 2 * gap) return l;
     int top = p.y + pad + PanelHeaderHeight(s) + gap;
     const int bottom = p.y + p.h - pad;
-    int footer = bottom - row;
-    l.status = {left, footer, width, row};
-    footer -= row;
-    l.presence = {left, footer, width, row};
-    footer -= gap + height;
-    if (footer <= top) return {};
+    int footer = bottom - height;
+    if (footer - row <= top) return {};
     l.edit = {left, footer, width - buttonW - gap, height};
     l.send = {left + width - buttonW, footer, buttonW, height};
+    const bool delivery = !worker.paired ||
+        (chat.attempt && (chat.receipt == RobotReceipt::Pending || chat.receipt == RobotReceipt::Uncertain)) ||
+        (!worker.threadAvailable && worker.receipt >= RobotReceipt::Delivered);
+    if (delivery) {
+        footer -= row;
+        l.status = {left, footer, width, row};
+    }
+    footer -= row + gap;
+    l.presence = {left, footer, width, row};
     footer -= gap;
 
     for (unsigned i = 0; i < 2; ++i) {
@@ -1209,27 +1214,51 @@ ChromeRobotChatLayout ChromeRobotChat(const ChromeStyle& s, DesktopRect p, const
         l.blockers[i] = {left, top, width, 2 * row};
         top += 2 * row + gap / 2;
     }
-    if (worker.observed && top + 3 * row <= footer) {
+    const int sectionGap = Px(s, 10);
+    if (worker.observed && top + 3 * row + sectionGap <= footer) {
+        top += sectionGap;
         l.queue = {left, top, width, row};
         top += row;
         if (chat.queueOpen) {
             const int room = footer - top - 4 * row;
             const unsigned count = room > 0 ? static_cast<unsigned>(room / row) : 0;
-            top += row * static_cast<int>(count < worker.queueCount ? count : worker.queueCount);
+            l.queueRows = count < worker.queueCount ? count : worker.queueCount;
+            top += row * l.queueRows;
         }
     }
-    if (top + 3 * row <= footer) {
+    if (worker.observed && top + 4 * row + sectionGap <= footer) {
+        top += sectionGap;
+        l.agents = {left, top, width, row};
+        top += row;
+        if (chat.agentsOpen) {
+            // Reserve the thread and room for the board link on short displays.
+            int availableRows = (footer - top - Px(s, 122)) / row;
+            if (availableRows >= 2 && worker.activeCount && worker.readyCount) {
+                l.readyRows = 1;
+                --availableRows;
+            }
+            while (availableRows > 0 && l.activeRows < worker.activeCount) { ++l.activeRows; --availableRows; }
+            while (availableRows > 0 && l.readyRows < worker.readyCount) { ++l.readyRows; --availableRows; }
+            top += row * (l.activeRows + l.readyRows);
+            if (worker.activeTotal > l.activeRows || worker.readyTotal > l.readyRows) {
+                l.agentsMore = {left, top, width, row};
+                top += row;
+            }
+        }
+    }
+    if (top + 3 * row + sectionGap <= footer) {
+        top += sectionGap;
         l.activity = {left, top, width, row};
         top += row;
         if (chat.activityOpen) {
             const int room = footer - top - 3 * row;
             const unsigned count = room > 0 ? static_cast<unsigned>(room / row) : 0;
-            top += row * static_cast<int>(count < worker.recentCount ? count : worker.recentCount);
+            l.recentRows = count < worker.recentCount ? count : worker.recentCount;
+            top += row * l.recentRows;
         }
     }
-    if (top + 2 * row <= footer) {
-        const int readWidth = s.TextWidth("Mark read", CF::Small) + 2 * gap;
-        if (worker.unread) l.markRead = {left + width - readWidth, top, readWidth, row};
+    if (top + 2 * row + sectionGap <= footer) {
+        top += sectionGap;
         l.thread = {left, top + row, width, footer - top - row};
     }
     return l;
@@ -1274,6 +1303,50 @@ static unsigned RobotWrap(const ChromeStyle& s, const char* text, int width, cha
     return count;
 }
 
+template<typename Visitor>
+static void RobotThreadRows(const ChromeStyle& s, DesktopRect thread, const RobotWorkerView& worker,
+                            const RobotComposer& chat, Visitor visit)
+{
+    if (!thread.w || !worker.messageCount) return;
+    const int gap = Px(s, 6), line = s.Line(CF::Label), clock = s.Line(CF::Small);
+    const int last = worker.messageCount - 1;
+    int lastOutgoing = last;
+    while (lastOutgoing >= 0 && worker.messages[lastOutgoing].incoming) --lastOutgoing;
+    int firstUnread = 0;
+    while (firstUnread <= last && (!worker.messages[firstUnread].incoming || worker.messages[firstUnread].read)) ++firstUnread;
+    int bottom = thread.y + thread.h - gap;
+    const int offset = chat.threadOffset < last ? chat.threadOffset : last;
+    for (int i = last - offset; i >= 0 && bottom > thread.y; --i) {
+        const auto& message = worker.messages[i];
+        char lines[5][128]{};
+        const unsigned count = RobotWrap(s, message.text, thread.w * 4 / 5 - 2 * gap, lines);
+        if (!count) continue;
+        const bool receipt = i == lastOutgoing;
+        const bool divider = worker.unread > 1 && i == firstUnread;
+        if (receipt) bottom -= clock;
+        const int y = bottom - static_cast<int>(count) * line - clock - 2 * gap;
+        visit(message, lines, count, receipt, divider, y, bottom);
+        bottom = y - gap - (divider ? clock + gap : 0);
+    }
+}
+
+void ChromeRobotReadBatch(const ChromeStyle& s, DesktopRect panel, const RobotWorkerView& worker,
+                         const RobotComposer& chat, char (&shown)[RobotActionBytes])
+{
+    shown[0] = 0;
+    if (!worker.paired || !worker.unread) return;
+    const auto layout = ChromeRobotChat(s, panel, worker, chat);
+    unsigned count = 0;
+    RobotThreadRows(s, layout.thread, worker, chat, [&](const RobotMessage& message, auto&, unsigned, bool, bool,
+                                                       int top, int bottom) {
+        if (!message.incoming || message.read || !message.id[0] || top < layout.thread.y ||
+            bottom > layout.thread.y + layout.thread.h) return;
+        if (count) shown[count++] = ',';
+        for (const char* id = message.id; *id; ++id) shown[count++] = *id;
+        shown[count] = 0;
+    });
+}
+
 void ChromeBuildRobotPopup(DesktopRect p, const NamedPresenceSnapshot& fallback,
                            const RobotWorkerView& worker, const RobotComposer& chat, bool pinned,
                            int mx, int my, const ChromeStyle& s, ChromeDisplayList& dl)
@@ -1291,7 +1364,7 @@ void ChromeBuildRobotPopup(DesktopRect p, const NamedPresenceSnapshot& fallback,
     uint32_t dot = pal.mutedText;
     if (worker.state == RobotMachine::Down) { state = "Down"; dot = 0xe14a54; }
     else if (worker.state == RobotMachine::Limit) { state = "Blocked"; dot = 0xcc902b; }
-    else if (worker.state == RobotMachine::Decision) { state = "Blocked"; dot = pal.accent; }
+    else if (worker.state == RobotMachine::Decision) { state = "Blocked"; dot = 0xcc902b; }
     else if (worker.state == RobotMachine::Busy || (!worker.observed && fallback.busy)) {
         state = "Busy"; dot = pal.ok;
     }
@@ -1357,21 +1430,47 @@ void ChromeBuildRobotPopup(DesktopRect p, const NamedPresenceSnapshot& fallback,
     }
 
     if (l.queue.w) {
-        char count[40];
-        RobotNumber(count, worker.queueTotal, " waiting");
-        headline(l.queue, count, chat.queueOpen, worker.queueCount != 0);
+        if (worker.queueTotal) {
+            char count[40];
+            RobotNumber(count, worker.queueTotal, " waiting");
+            headline(l.queue, count, chat.queueOpen, worker.queueCount != 0);
+        } else dl.Text(CF::Small, l.queue.x, l.queue.y, "No one waiting", pal.mutedText);
         int y = l.queue.y + row;
-        for (unsigned i = 0; chat.queueOpen && i < worker.queueCount && i < RobotActivityRows && y < l.activity.y; ++i, y += row) {
+        for (unsigned i = 0; i < l.queueRows; ++i, y += row) {
             const auto& entry = worker.queue[i];
-            const int mid = width / 2;
+            const int mid = Px(s, 90);
             ChromeElidedText(dl, s, CF::Label, x, y, entry.agent, pal.text, mid - gap);
-            ChromeElidedText(dl, s, CF::Small, x + mid, y, entry.session, pal.secondaryText, mid);
+            ChromeElidedText(dl, s, CF::Small, x + mid, y, entry.session, pal.secondaryText, width - mid);
+        }
+    }
+    if (l.agents.w) {
+        const bool populated = worker.activeTotal || worker.readyTotal;
+        headline(l.agents, "Agents", chat.agentsOpen, populated);
+        const int taskColumn = Px(s, 90), elapsedColumn = Px(s, 56);
+        int y = l.agents.y + row;
+        for (unsigned i = 0; i < l.activeRows; ++i, y += row) {
+            const auto& entry = worker.active[i];
+            ChromeElidedText(dl, s, CF::Small, x, y, entry.agent, pal.secondaryText, taskColumn - gap);
+            ChromeElidedText(dl, s, CF::Label, x + taskColumn, y, entry.step, pal.text,
+                             width - taskColumn - elapsedColumn);
+            TextRight(dl, s, CF::Small, x + width, y, entry.status, pal.secondaryText);
+        }
+        for (unsigned i = 0; i < l.readyRows; ++i, y += row) {
+            const auto& entry = worker.ready[i];
+            const char* owner = entry.agent[0] ? entry.agent : "Ready";
+            ChromeElidedText(dl, s, CF::Small, x, y, owner, pal.secondaryText, taskColumn - gap);
+            ChromeElidedText(dl, s, CF::Label, x + taskColumn, y, entry.step, pal.text, width - taskColumn);
+        }
+        if (l.agentsMore.w) {
+            char remaining[24];
+            RobotNumber(remaining, worker.activeTotal + worker.readyTotal - l.activeRows - l.readyRows, " more");
+            dl.Text(CF::Small, x + taskColumn, l.agentsMore.y, remaining, pal.accent);
         }
     }
     headline(l.activity, "Recent activity", chat.activityOpen, worker.recentCount != 0);
-    if (l.activity.w && l.thread.w && chat.activityOpen) {
+    if (l.recentRows) {
         int y = l.activity.y + row;
-        for (unsigned i = 0; i < worker.recentCount && i < RobotActivityRows && y + row < l.thread.y; ++i, y += row) {
+        for (unsigned i = 0; i < l.recentRows; ++i, y += row) {
             const auto& entry = worker.recent[i];
             ChromeElidedText(dl, s, CF::Label, x, y, entry.step, pal.text, width / 2);
             TextRight(dl, s, CF::Small, x + width, y, entry.status, pal.secondaryText);
@@ -1382,8 +1481,6 @@ void ChromeBuildRobotPopup(DesktopRect p, const NamedPresenceSnapshot& fallback,
         const int heading = l.thread.y - row;
         dl.Fill(x, heading - Px(s, 1), width, Px(s, 1), HairlineColor(s, pal.launcher));
         dl.Text(CF::Strong, x, heading + Px(s, 2), "Coordinator", pal.text);
-        if (l.markRead.w)
-            TextRight(dl, s, CF::Small, l.markRead.x + l.markRead.w, heading + Px(s, 2), "Mark read", pal.accent);
         if (!worker.messageCount) {
             const char* label = worker.threadAvailable ? "No messages yet" : "Conversation unavailable";
             dl.Text(CF::Label, x, l.thread.y + gap, label, pal.mutedText, width);
@@ -1391,51 +1488,50 @@ void ChromeBuildRobotPopup(DesktopRect p, const NamedPresenceSnapshot& fallback,
         dl.Clip(l.thread);
         const int bubbleWidth = width * 4 / 5;
         const int line = s.Line(CF::Label), clockH = s.Line(CF::Small);
-        int bottom = l.thread.y + l.thread.h - gap;
-        int offset = chat.threadOffset;
-        if (offset >= worker.messageCount) offset = worker.messageCount ? worker.messageCount - 1 : 0;
-        const int last = worker.messageCount - 1;
-        int lastOutgoing = last;
-        while (lastOutgoing >= 0 && worker.messages[lastOutgoing].incoming) --lastOutgoing;
-        for (int i = last - offset; i >= 0 && bottom > l.thread.y; --i) {
-            const auto& message = worker.messages[i];
-            char lines[5][128]{};
-            const unsigned lineCount = RobotWrap(s, message.text, bubbleWidth - 2 * gap, lines);
-            if (!lineCount) continue;
+        RobotThreadRows(s, l.thread, worker, chat, [&](const RobotMessage& message, char (&lines)[5][128],
+                unsigned lineCount, bool receipt, bool divider, int y, int bottom) {
             const int bx = message.incoming ? x : x + width - bubbleWidth;
-            const bool receipt = i == lastOutgoing;
-            const int h = static_cast<int>(lineCount) * line + clockH + 2 * gap;
+            const int h = bottom - y;
             if (receipt) {
-                bottom -= clockH;
                 const char* label = message.read ? "Read" : "Delivered";
                 const int right = x + width;
                 const uint32_t ink = message.read ? pal.accent : pal.secondaryText;
                 TextRight(dl, s, CF::Small, right, bottom, label, ink);
                 const int mark = Px(s, 1);
                 int tick = right - s.TextWidth(label, CF::Small) - Px(s, 9);
-                const int y = bottom + clockH / 2;
+                const int tickY = bottom + clockH / 2;
                 for (unsigned n = 0; n < (message.read ? 2u : 1u); ++n, tick -= Px(s, 6)) {
-                    dl.Squares(tick, y, mark, mark, mark, mark, 2, ink);
-                    dl.Squares(tick + 2 * mark, y + mark, mark, mark, mark, -mark, 4, ink);
+                    dl.Squares(tick, tickY, mark, mark, mark, mark, 2, ink);
+                    dl.Squares(tick + 2 * mark, tickY + mark, mark, mark, mark, -mark, 4, ink);
                 }
             }
-            const int y = bottom - h;
+            const uint32_t outgoing = ChromeBlendColor(pal.accent, pal.launcher, 38);
             dl.MaterialRect({bx, y, bubbleWidth, h}, message.incoming ? WellColor(s, pal.launcher)
-                                                                   : s.MaterialColor(pal.taskActive), Px(s, 7));
+                                                                   : s.MaterialColor(outgoing), Px(s, 7));
+            if (message.incoming && !message.read)
+                dl.Fill(bx, y + Px(s, 5), Px(s, 3), h - Px(s, 10), pal.accent);
+            if (divider) {
+                char label[24];
+                RobotNumber(label, worker.unread, " new");
+                const int dividerY = y - clockH - gap;
+                const int labelW = s.TextWidth(label, CF::Small);
+                const int mid = x + width / 2;
+                const int rule = (width - labelW) / 2 - gap;
+                dl.Fill(x, dividerY + clockH / 2, rule, Px(s, 1), pal.accent);
+                dl.Fill(mid + labelW / 2 + gap, dividerY + clockH / 2, rule, Px(s, 1), pal.accent);
+                dl.Text(CF::Small, mid - labelW / 2, dividerY, label, pal.accent);
+            }
             for (unsigned lineIndex = 0; lineIndex < lineCount; ++lineIndex)
                 ChromeElidedText(dl, s, CF::Label, bx + gap, y + gap + static_cast<int>(lineIndex) * line,
                                  lines[lineIndex], pal.text, bubbleWidth - 2 * gap);
             dl.Text(CF::Small, bx + gap, bottom - clockH - gap, message.clock, pal.secondaryText);
-            if (message.incoming && !message.read)
-                TextRight(dl, s, CF::Small, bx + bubbleWidth - gap, bottom - clockH - gap, "Unread", pal.accent);
-            else if (message.clipped)
+            if (message.clipped)
                 TextRight(dl, s, CF::Small, bx + bubbleWidth - gap, bottom - clockH - gap, "Excerpt", pal.secondaryText);
-            bottom = y - gap;
-        }
+        });
         dl.Unclip();
     }
 
-    dl.Fill(x, l.edit.y - gap + Px(s, 1), width, Px(s, 1), HairlineColor(s, pal.launcher));
+    dl.Fill(x, l.presence.y - gap + Px(s, 1), width, Px(s, 1), HairlineColor(s, pal.launcher));
     const bool canSend = worker.paired && chat.CanSend();
     const auto edit = l.edit, send = l.send;
     dl.MaterialRect(edit, WellColor(s, pal.launcher), Px(s, 5));
@@ -1456,10 +1552,18 @@ void ChromeBuildRobotPopup(DesktopRect p, const NamedPresenceSnapshot& fallback,
         !worker.threadAvailable && worker.receipt == RobotReceipt::Read ? "Read by coordinator" :
         !worker.threadAvailable && worker.receipt == RobotReceipt::Delivered ? "Delivered to Mission Control" : "";
     const bool online = worker.listener == RobotListener::Online;
-    const char* presence = online ? "Coordinator online" :
-                           "Coordinator offline \x81 messages will wait";
-    ChromeElidedText(dl, s, CF::Small, l.presence.x, l.presence.y, presence,
-                     online ? pal.ok : pal.secondaryText, l.presence.w);
+    const int presenceX = l.presence.x + Px(s, 11);
+    const int presenceY = l.presence.y + s.Line(CF::Small) / 2;
+    dl.MaterialRect({l.presence.x, presenceY - Px(s, 3), Px(s, 6), Px(s, 6)},
+                    online ? pal.ok : pal.mutedText, Px(s, 3));
+    const char* label = online ? "Coordinator online" : "Coordinator offline";
+    dl.Text(CF::Small, presenceX, l.presence.y, label, online ? pal.ok : pal.secondaryText, l.presence.w);
+    if (!online) {
+        const int dashX = presenceX + s.TextWidth(label, CF::Small) + gap;
+        dl.Fill(dashX, presenceY, Px(s, 11), Px(s, 1), pal.secondaryText);
+        dl.Text(CF::Small, dashX + Px(s, 11) + gap, l.presence.y, "messages will wait",
+                pal.secondaryText, l.presence.x + l.presence.w - dashX - Px(s, 11) - gap);
+    }
     if (*status) ChromeElidedText(dl, s, CF::Small, l.status.x, l.status.y, status, pal.secondaryText, l.status.w);
 }
 

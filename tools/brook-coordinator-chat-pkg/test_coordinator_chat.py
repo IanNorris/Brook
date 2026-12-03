@@ -70,14 +70,14 @@ class CoordinatorChatTest(unittest.TestCase):
     def test_thread_reads_and_marks_only_coordinator_history(self):
         client = self.client("scoped-token")
         reply = {"from": "coordinator", "at": "2026-12-03T00:00:00Z", "text": "Ready",
-                 "read": False, "clipped": False}
+                 "read": False, "clipped": False, "id": "m000000321"}
         snapshot = {"messages": [reply], "unread": 1, "unread_through": "m000000321", "listener": LISTENER}
         self.respond(client, snapshot)
         self.assertEqual(client.thread(), snapshot)
         client.mark_thread_read("m000000321")
         request = client.opener.open.call_args.args[0]
         self.assertEqual(request.full_url, "https://mc.invalid:9150/api/coordinator-chat/thread")
-        self.assertEqual(json.loads(request.data), {"through": "m000000321"})
+        self.assertEqual(json.loads(request.data), {"shown": ["m000000321"]})
         with self.assertRaises(ChatError):
             client.mark_thread_read("../../invalid")
         self.respond(client, {**snapshot, "messages": [{**reply, "from": "another-agent"}]})
@@ -93,6 +93,8 @@ class CoordinatorChatTest(unittest.TestCase):
                 "queue": [{"agent": "b", "display_name": "Next", "session": "Game smoke"}],
             }},
             "recent": [{"display_name": "Fake agent", "op": "vm_info", "guest_outcome": "completed"}],
+            "work": {"active": [{"name": "Reviewer", "task": "Check the release"}], "active_total": 3,
+                     "ready": [{"title": "Capture a screenshot", "owner": "Tester"}], "ready_total": 1},
         }
         client.receipt.return_value = {"listener": LISTENER}
         client.thread.return_value = {"messages": [], "unread": 0, "unread_through": None, "listener": LISTENER}
@@ -102,6 +104,10 @@ class CoordinatorChatTest(unittest.TestCase):
         self.assertEqual((idle.holders[0].agent, idle.holders[0].step), (b"Fake agent", b"Health check"))
         self.assertEqual((idle.queue_count, idle.queue[0].agent, idle.recent[0].status),
                          (1, b"Next", b"Completed"))
+        self.assertEqual((idle.active_count, idle.active_total, idle.active[0].step),
+                         (1, 3, b"Check the release"))
+        self.assertEqual((idle.ready_count, idle.ready[0].agent, idle.ready[0].step),
+                         (1, b"Tester", b"Capture a screenshot"))
         client.send.assert_not_called()
 
         mark = Request(action=1, kind=MARK_READ, argument=b"m000000321")

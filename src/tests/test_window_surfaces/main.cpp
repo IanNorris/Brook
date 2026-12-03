@@ -985,18 +985,28 @@ int main() {
         fixtureRobotWorker.threadAvailable = true;
         fixtureRobotWorker.unread = 1;
         fixtureRobotWorker.messageCount = 2;
-        WmStrCopy(fixtureRobotWorker.unreadThrough, "m000000001", sizeof(fixtureRobotWorker.unreadThrough));
         const auto thread = ChromeRobotChat(WmChromeStyle(), robotModel.rect, fixtureRobotWorker, g_robotChat);
-        CHECK(thread.thread.w > 0 && thread.markRead.w > 0);
+        CHECK(thread.thread.w > 0);
         CHECK(WmRobotScroll(thread.thread.x + 1, thread.thread.y + 1, 120, sw, sh, false));
         CHECK(g_robotChat.threadOffset == 0);
         CHECK(WmRobotScroll(thread.thread.x + 1, thread.thread.y + 1, 120, sw, sh, true));
         CHECK(g_robotChat.threadOffset == 1);
-        CHECK(WmRobotPointerPress(thread.markRead.x + 1, thread.markRead.y + 1, sw, sh, false));
-        CHECK(fixtureRobotRequest.kind != RobotAction::Read);
-        CHECK(WmRobotPointerPress(thread.markRead.x + 1, thread.markRead.y + 1, sw, sh, true));
-        CHECK(fixtureRobotRequest.kind == RobotAction::Read &&
-              !strcmp(fixtureRobotRequest.argument, "m000000001"));
+        auto& first = fixtureRobotWorker.messages[0];
+        first.incoming = 1;
+        WmStrCopy(first.id, "m000000001", sizeof(first.id));
+        WmStrCopy(first.text, "First incoming reply", sizeof(first.text));
+        auto& latest = fixtureRobotWorker.messages[1];
+        latest.incoming = 1;
+        WmStrCopy(latest.id, "m000000002", sizeof(latest.id));
+        WmStrCopy(latest.text, "New incoming reply", sizeof(latest.text));
+        char shown[RobotActionBytes]{};
+        ChromeRobotReadBatch(WmChromeStyle(), robotModel.rect, fixtureRobotWorker, g_robotChat, shown);
+        CHECK(!strcmp(shown, "m000000001"));  // Newer reply is below the scrolled viewport.
+        g_robotChat.threadOffset = 0;
+        ChromeRobotReadBatch(WmChromeStyle(), robotModel.rect, fixtureRobotWorker, g_robotChat, shown);
+        CHECK(!strcmp(shown, "m000000002,m000000001"));
+        ChromeRobotReadBatch(WmChromeStyle(), {}, fixtureRobotWorker, g_robotChat, shown);
+        CHECK(!shown[0]);
         fixtureRobotWorker = {};
         CHECK(WmTrayFlyoutPress(robot.x, robot.y, sw, sh) && !WmTrayFlyoutVisible());
         fixtureRobot = {};

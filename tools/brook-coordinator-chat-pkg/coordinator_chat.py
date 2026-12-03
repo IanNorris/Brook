@@ -153,29 +153,32 @@ class CoordinatorChat:
 
     def thread(self):
         result = self.request("/api/coordinator-chat/thread")
-        rows, unread, through = result.get("messages"), result.get("unread"), result.get("unread_through")
-        if (not isinstance(rows, list) or len(rows) > 12 or type(unread) is not int or unread < 0
-                or (unread and (not isinstance(through, str) or not MESSAGE_ID.fullmatch(through)))
-                or (not unread and through is not None)):
+        rows, unread = result.get("messages"), result.get("unread")
+        if (not isinstance(rows, list) or len(rows) > 12 or type(unread) is not int or unread < 0):
             raise ChatError("Coordinator thread is unavailable.")
         self.validate(result, None)
         for row in rows:
             if (not isinstance(row, dict) or row.get("from") not in ("ian", "coordinator")
+                    or not isinstance(row.get("id"), str) or not MESSAGE_ID.fullmatch(row["id"])
                     or not isinstance(row.get("text"), str) or not isinstance(row.get("at"), str)
                     or type(row.get("read")) is not bool or type(row.get("clipped")) is not bool):
                 raise ChatError("Invalid Coordinator thread message.")
         return result
 
-    def mark_thread_read(self, through):
-        if not MESSAGE_ID.fullmatch(through):
+    def mark_thread_read(self, shown):
+        ids = shown.split(",")
+        if not 1 <= len(ids) <= 12 or not all(MESSAGE_ID.fullmatch(mid) for mid in ids):
             raise ChatError("Invalid Coordinator reply.")
-        self.request("/api/coordinator-chat/thread", {"through": through})
+        self.request("/api/coordinator-chat/thread", {"shown": ids})
 
     def open_decision(self, decision):
         if not MACHINE_ID.fullmatch(decision):
             raise ChatError("Invalid decision link.")
+        self.open_board("decision-" + quote(decision, safe=""))
+
+    def open_board(self, anchor="tasks"):
         try:
-            subprocess.run(["/nix/profile/bin/xdg-open", self.url + "/#decision-" + quote(decision, safe="")],
+            subprocess.run(["/nix/profile/bin/xdg-open", self.url + "/#" + anchor],
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5, check=False)
         except (OSError, subprocess.TimeoutExpired):
             pass
@@ -222,7 +225,7 @@ class Activity(ctypes.Structure):
 
 
 class RobotMessage(ctypes.Structure):
-    _fields_ = [("text", ctypes.c_char * 513), ("clock", ctypes.c_char * 7),
+    _fields_ = [("text", ctypes.c_char * 513), ("clock", ctypes.c_char * 7), ("id", ctypes.c_char * 22),
                 ("incoming", ctypes.c_uint8), ("read", ctypes.c_uint8),
                 ("clipped", ctypes.c_uint8), ("reserved", ctypes.c_uint8 * 3)]
 
@@ -234,12 +237,14 @@ class RobotBlocker(ctypes.Structure):
 
 class WorkerView(ctypes.Structure):
     _fields_ = [("attempt", ctypes.c_uint64), ("action", ctypes.c_uint64),
-                ("holders", Activity * 2), ("queue", Activity * 4), ("recent", Activity * 4),
+                ("holders", Activity * 2), ("queue", Activity * 4), ("recent", Activity * 4), ("active", Activity * 4), ("ready", Activity * 3),
                 ("messages", RobotMessage * 12), ("blockers", RobotBlocker * 3),
-                ("machine", ctypes.c_char * 49), ("unread_through", ctypes.c_char * 22),
+                ("machine", ctypes.c_char * 49),
                 ("queue_count", ctypes.c_uint8), ("queue_total", ctypes.c_uint8),
                 ("recent_count", ctypes.c_uint8), ("message_count", ctypes.c_uint8),
                 ("blocker_count", ctypes.c_uint8), ("unread", ctypes.c_uint8),
+                ("active_count", ctypes.c_uint8), ("active_total", ctypes.c_uint8),
+                ("ready_count", ctypes.c_uint8), ("ready_total", ctypes.c_uint8),
                 ("paired", ctypes.c_uint8), ("observed", ctypes.c_uint8), ("thread_available", ctypes.c_uint8),
                 ("listener", ctypes.c_uint8), ("receipt", ctypes.c_uint8), ("state", ctypes.c_uint8),
                 ("reserved", ctypes.c_uint8 * 5)]
@@ -248,17 +253,17 @@ class WorkerView(ctypes.Structure):
 class Request(ctypes.Structure):
     _fields_ = [("attempt", ctypes.c_uint64), ("action", ctypes.c_uint64),
                 ("id", ctypes.c_char * 33), ("draft", ctypes.c_char * 257),
-                ("argument", ctypes.c_char * 97), ("kind", ctypes.c_uint8),
+                ("argument", ctypes.c_char * 265), ("kind", ctypes.c_uint8),
                 ("reserved", ctypes.c_uint8 * 4)]
 
 
-assert ctypes.sizeof(RobotMessage) == 526 and ctypes.sizeof(RobotBlocker) == 196
-assert ctypes.sizeof(WorkerView) == 8968 and ctypes.sizeof(Request) == 408
+assert ctypes.sizeof(RobotMessage) == 548 and ctypes.sizeof(RobotBlocker) == 196
+assert ctypes.sizeof(WorkerView) == 10584 and ctypes.sizeof(Request) == 576
 SHELL_SYSCALL = 0xB24
 PUBLISH, GET_REQUEST = 19, 20
 UNCERTAIN, DELIVERED, READ = 1, 2, 3
 OFFLINE, ONLINE = 1, 2
-MARK_READ, OPEN_DECISION = 1, 2
+MARK_READ, OPEN_DECISION, OPEN_BOARD = 1, 2, 3
 MACHINE_STATES = {"free": 1, "busy": 2, "down": 3, "limit": 4, "decision": 5}
 BLOCKER_KINDS = {"limit": 1, "decision": 2}
 
@@ -341,6 +346,25 @@ def observed(view, feed):
         status = f"{when} / {status}" if when else status
         view.recent[view.recent_count] = activity(row, operation=name, status=status)
         view.recent_count += 1
+    work = feed.get("work")
+    if isinstance(work, dict):
+        for lane, capacity in (("active", len(view.active)), ("ready", len(view.ready))):
+            rows = work.get(lane)
+            total = work.get(lane + "_total")
+            if not isinstance(rows, list) or type(total) is not int or total < len(rows) or len(rows) > capacity:
+                continue
+            entries = getattr(view, lane)
+            for index, row in enumerate(rows):
+                if not isinstance(row, dict):
+                    continue
+                if lane == "active":
+                    elapsed = relative_time(row.get("since"), now).removesuffix(" ago")
+                    entries[index] = activity({"display_name": row.get("name")}, operation=row.get("task"),
+                                              status=elapsed)
+                else:
+                    entries[index] = activity({"display_name": row.get("owner")}, operation=row.get("title"))
+            setattr(view, lane + "_count", len(rows))
+            setattr(view, lane + "_total", min(255, total))
     blockers = feed.get("blockers")
     if not isinstance(blockers, list):
         return
@@ -360,7 +384,6 @@ def observed(view, feed):
 def conversation(view, thread):
     view.thread_available = 1
     view.unread = min(255, thread["unread"])
-    view.unread_through = bounded(thread["unread_through"], 21)
     for row in thread["messages"]:
         # ISO timestamps coming from the server have a known UTC zone. The
         # popup labels the visible time as UTC without rendering raw dates.
@@ -369,7 +392,8 @@ def conversation(view, thread):
         except (ValueError, TypeError):
             clock = ""
         view.messages[view.message_count] = RobotMessage(
-            bounded(row["text"], 512), bounded(clock, 6), int(row["from"] == "coordinator"),
+            bounded(row["text"], 512), bounded(clock, 6), bounded(row["id"], 21),
+            int(row["from"] == "coordinator"),
             int(row["read"]), int(row["clipped"]))
         view.message_count += 1
 
@@ -394,6 +418,8 @@ class DesktopSession:
                     client.mark_thread_read(argument)
                 elif request.kind == OPEN_DECISION:
                     client.open_decision(argument)
+                elif request.kind == OPEN_BOARD:
+                    client.open_board()
             except (ChatError, OSError, ValueError):
                 pass
         view.action = self.action

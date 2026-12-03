@@ -1247,7 +1247,7 @@ bool RobotPreviews(const std::string& directory) {
         const auto mode = light ? BROOK_MODE_LIGHT : BROOK_MODE_DARK;
         SetPalette({light ? "light" : "dark", BROOK_THEME_GLASS, mode, BROOK_HUE_BLUE});
         const auto s = StyleFor(BROOK_THEME_GLASS, DesktopMetric100, true);
-        const auto taskbarLayout = ChromeTaskbarLayoutFor(s, 640, 616, {{{2026, 12}, 3}, 14, 25},
+        const auto taskbarLayout = ChromeTaskbarLayoutFor(s, 640, 736, {{{2026, 12}, 3}, 14, 25},
                                                          true, 0, nullptr, 0, 0);
         const auto panel = ChromeRobotPopupRect(s, taskbarLayout.agent, 640, taskbarLayout.y);
         for (unsigned sample = 0; sample < 3; ++sample) {
@@ -1281,6 +1281,19 @@ bool RobotPreviews(const std::string& directory) {
                 chat.queueOpen = true;
             }
             if (sample == 2) {
+                chat.agentsOpen = true;
+                worker.activeCount = 2;
+                worker.activeTotal = 3;
+                worker.readyCount = worker.readyTotal = 2;
+                std::strcpy(worker.active[0].agent, "Alex");
+                std::strcpy(worker.active[0].step, "Checking presentation timing");
+                std::strcpy(worker.active[0].status, "12 min");
+                std::strcpy(worker.active[1].agent, "Sam");
+                std::strcpy(worker.active[1].step, "Verifying the installer");
+                std::strcpy(worker.active[1].status, "7 min");
+                std::strcpy(worker.ready[0].agent, "Jo");
+                std::strcpy(worker.ready[0].step, "Capture an idle profile");
+                std::strcpy(worker.ready[1].step, "Review the audio sample");
                 const char* entries[] = {"How is the desktop test going?", "The capture is ready.",
                                         "Please check the second monitor.", "Both monitors are active."};
                 for (unsigned i = 0; i < 4; ++i) {
@@ -1288,11 +1301,10 @@ bool RobotPreviews(const std::string& directory) {
                     std::strcpy(message.text, entries[i]);
                     std::strcpy(message.clock, i < 2 ? "14:20" : "14:21");
                     message.incoming = i % 2;
-                    message.read = i != 3;
+                    message.read = !message.incoming;
                 }
                 worker.messageCount = 4;
-                worker.unread = 1;
-                std::strcpy(worker.unreadThrough, "m000000123");
+                worker.unread = 2;
             }
             ChromeListStorage<2048, 32768> storage;
             auto list = ChromeListOn(storage);
@@ -1305,7 +1317,7 @@ bool RobotPreviews(const std::string& directory) {
             taskbar.robotUnread = worker.unread;
             ChromeBuildTaskbar(taskbar, s, list);
             if (list.Overflowed()) return false;
-            constexpr unsigned w = 640, h = 616;
+            constexpr unsigned w = 640, h = 736;
             std::vector<uint32_t> pixels(w * h, light ? 0x00c6d8e7 : 0x0030445b);
             ChromeTarget target{pixels.data(), w, w, h, 0, 0};
             ChromeExecute(list, target, *s.fonts);

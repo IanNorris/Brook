@@ -1,5 +1,6 @@
 #include "shell_service.h"
 #include "system_notification.h"
+#include "apic.h"
 
 #include "chrome_shell_model.h"
 #include "chrome_shell_wire.h"
@@ -37,6 +38,7 @@ struct Submission {
     ChromeCmd* cmds;
     char* text;
     uint32_t scale;
+    char robotShown[RobotActionBytes];
 };
 
 struct Slot {
@@ -48,6 +50,8 @@ struct Slot {
     bool visible;
     int32_t lastMouseX, lastMouseY;
     uint32_t offeredScale;
+    char offeredRobotShown[RobotActionBytes];
+    uint64_t robotRasterized, robotFirstShown, robotNextAck;
     Submission* staged;
     // Compositor thread only. Swap staged lists in before drawing a frame.
     Submission* active;
@@ -156,6 +160,14 @@ int64_t Receive(Process& proc, uint64_t exchange, uint64_t modelAddress)
                 slot->offered = offer.sequence;
                 slot->offeredGeometry = slot->requestedGeometry;
                 slot->offeredScale = slot->style.metrics.percent;
+                slot->offeredRobotShown[0] = 0;
+                if (slot->model.robotPopup && slot->model.robotWorker.unread) {
+                    const auto& config = slot->style;
+                    const ChromeStyle style{config.palette, &config.metrics, &Fonts(slot->offeredScale),
+                                            config.glass != 0, config.materialOpacity, nullptr};
+                    ChromeRobotReadBatch(style, slot->model.rect, slot->model.robotWorker,
+                                         slot->model.robotComposer, slot->offeredRobotShown);
+                }
                 break;
             }
             if (HasPendingSignals()) return -4;
@@ -220,12 +232,16 @@ int64_t Present(Process& proc, uint64_t exchange, uint64_t address)
     if (!error) {
         ChromeDisplayList list(commands, count, text, textBytes, count, textBytes);
         const uint64_t key = ChromeListKey(list, geometry.style ^ (uint64_t(offer.kind) << 32));
-        *result = {geometry, key, offer.sequence, count, textBytes, commands, text, scale};
+        *result = {geometry, key, offer.sequence, count, textBytes, commands, text, scale, {}};
         Lock lock;
         auto& slot = g_shell->slots[offer.kind];
         if (!SameOwner(proc) || slot.offered != offer.sequence ||
             !SameGeometry(geometry, slot.requestedGeometry)) error = -116;
         else {
+            memcpy(result->robotShown, slot.offeredRobotShown, sizeof(result->robotShown));
+            for (const char* id = result->robotShown; *id; ++id)
+                result->key = (result->key ^ static_cast<unsigned char>(*id)) * 0x100000001b3ull;
+            if (!result->key) result->key = 1;
             auto* previous = slot.staged;
             slot.staged = result;
             result = previous;
@@ -367,15 +383,19 @@ bool ValidRobot(const RobotWorkerView& view)
         view.recentCount > RobotActivityRows || view.messageCount > RobotMessages ||
         view.blockerCount > RobotBlockers || view.queueCount > view.queueTotal ||
         view.threadAvailable > 1 || view.state > RobotMachine::Decision ||
-        !TrayString(view.machine) || !TrayString(view.unreadThrough))
+        view.activeCount > RobotActivityRows || view.activeCount > view.activeTotal ||
+        view.readyCount > RobotReadyRows || view.readyCount > view.readyTotal ||
+        !TrayString(view.machine))
         return false;
     for (const auto reserved : view.reserved) if (reserved) return false;
     for (const auto& row : view.holders) if (!ValidRobotActivity(row)) return false;
     for (const auto& row : view.queue) if (!ValidRobotActivity(row)) return false;
     for (const auto& row : view.recent) if (!ValidRobotActivity(row)) return false;
+    for (const auto& row : view.active) if (!ValidRobotActivity(row)) return false;
+    for (const auto& row : view.ready) if (!ValidRobotActivity(row)) return false;
     for (const auto& row : view.messages) {
         if (row.incoming > 1 || row.read > 1 || row.clipped > 1 ||
-            !TrayString(row.text) || !TrayString(row.clock)) return false;
+            !TrayString(row.text) || !TrayString(row.clock) || !TrayString(row.id)) return false;
         for (const auto reserved : row.reserved) if (reserved) return false;
     }
     for (const auto& row : view.blockers)
@@ -605,9 +625,14 @@ static uint64_t CaptureModel(const WmShellSurface& surface, uint32_t width, uint
     // so a previous session's scroll, hover or confirmation cannot flash.
     if (visible && !slot.visible) slot.visibleFrom = slot.requested;
     slot.visible = visible;
-    return visible && slot.active && SameGeometry(slot.active->geometry, geometry) &&
-           slot.active->sequence >= slot.visibleFrom &&
-           slot.active->scale == config.metrics.percent ? slot.active->key : 0;
+    const auto* ready = slot.active;
+    if (!visible || !ready || !SameGeometry(ready->geometry, geometry) ||
+        ready->sequence < slot.visibleFrom || ready->scale != config.metrics.percent) return 0;
+    if (surface.kind == WmShellSurfaceKind::RobotFlyout && ready->robotShown[0] &&
+        slot.robotRasterized == ready->sequence && now - slot.robotFirstShown >= 800 &&
+        now >= slot.robotNextAck && ShellServiceRobotAction(RobotAction::Read, ready->robotShown))
+        slot.robotNextAck = now + 4000;
+    return ready->key;
 }
 
 #if !defined(BROOK_MULTI_OUTPUT) || BROOK_MULTI_OUTPUT
@@ -748,13 +773,24 @@ void ShellServiceEndCapture(uint32_t kindMask)
 void ShellServiceDraw(const WmShellSurface& surface, uint32_t* pixels, uint32_t stride,
                       uint32_t width, uint32_t height)
 {
-    const auto* list = g_shell->slots[unsigned(surface.kind)].active;
+    auto& slot = g_shell->slots[unsigned(surface.kind)];
+    const auto* list = slot.active;
     if (!list || !SameGeometry(list->geometry, {surface, width, height, list->geometry.style})) return;
     if (surface.x < 0 || surface.y < 0 || uint64_t(surface.x) + surface.w > width ||
         uint64_t(surface.y) + surface.h > height) return;
     ChromeDisplayList view(list->cmds, list->count, list->text, list->textBytes, list->count, list->textBytes);
     ChromeExecute(view, {pixels + uint64_t(surface.y) * stride + surface.x, stride, surface.w, surface.h,
                          surface.x - surface.popupShiftX, surface.y}, Fonts(list->scale));
+    // Match the rendered list to its offered model, never the worker's newer
+    // inbox state. CaptureModel will acknowledge only if this list is still
+    // visible after the dwell. Hidden or superseded lists cannot queue reads.
+    if (surface.kind == WmShellSurfaceKind::RobotFlyout && slot.visible &&
+        list->robotShown[0] && slot.robotRasterized != list->sequence) {
+        slot.robotRasterized = list->sequence;
+        slot.robotFirstShown = ApicTickCount();
+        slot.robotNextAck = 0;
+        CompositorWake();
+    }
 }
 
 int64_t ShellServiceSyscallInvoke(uint64_t op, uint64_t exchange, uint64_t payload,

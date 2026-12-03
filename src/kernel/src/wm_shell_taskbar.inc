@@ -1302,13 +1302,14 @@ bool WmRobotPointerPress(int32_t x, int32_t y, uint32_t sw, uint32_t sh, bool lo
     const auto controls = ChromeRobotChat(WmChromeStyle(), {place.x, place.y, int(place.w), int(place.h)},
                                           worker, g_robotChat);
     const auto activate = [&](DesktopRect rect) { return rect.w > 0 && rect.contains(x, y); };
-    if (activate(controls.queue) || activate(controls.activity) || activate(controls.markRead)) {
+    if (activate(controls.queue) || activate(controls.activity) ||
+        activate(controls.agents) || activate(controls.agentsMore)) {
         if (!local) return true;
         g_robotChat.focused = false;
         if (activate(controls.queue) && worker.queueCount) g_robotChat.queueOpen = !g_robotChat.queueOpen;
         if (activate(controls.activity) && worker.recentCount) g_robotChat.activityOpen = !g_robotChat.activityOpen;
-        if (activate(controls.markRead) && worker.unreadThrough[0])
-            ShellServiceRobotAction(RobotAction::Read, worker.unreadThrough);
+        if (activate(controls.agents) && (worker.activeTotal || worker.readyTotal)) g_robotChat.agentsOpen = !g_robotChat.agentsOpen;
+        if (activate(controls.agentsMore)) ShellServiceRobotAction(RobotAction::Board, "tasks");
         return true;
     }
     for (unsigned i = 0; i < worker.blockerCount && i < RobotBlockers; ++i) {
