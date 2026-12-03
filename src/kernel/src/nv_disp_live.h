@@ -72,6 +72,11 @@ inline void NvDispUnderflowSnapshotLocked(nvdisp::UnderflowSnap&) {}
 #endif
 // Suspend/restore dp-idle (idle-off, link watch) around a head-1 session.
 void DpIdleSuspendForDisplay(bool suspend);
+#ifdef BROOK_NV_DISPLAY
+bool NvDispDpWatchOwnsAux(uint32_t channel);
+#else
+inline bool NvDispDpWatchOwnsAux(uint32_t) { return false; }
+#endif
 // dp-idle (debug_hardware.cpp), lock-free: the AUX channel dp-idle has blanked (D3), or ~0u;
 // the AUX controller's sink-detect (HPD) bit for `ch`: 1/0, or -1 when unknown.
 uint32_t DpIdleBlankedAux();

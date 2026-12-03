@@ -933,7 +933,8 @@ void DpIdleWorker(void*){
         const uint64_t now=ApicTickCount(),seq=InputLatestSequence();
         if(seq!=g_dpIdle.seq){g_dpIdle.seq=seq;g_dpIdle.lastActivityMs=now;if(g_dpIdle.blanked)g_dpIdle.wakeRequested=true;
             else if(g_dpIdle.watch)g_dpIdle.linkCheckPending=true;}
-        if(g_dpIdle.watch){const bool sink=DpIdleSinkPresent(g_dpIdle.ch);
+        const bool watch=g_dpIdle.watch&&!NvDispDpWatchOwnsAux(g_dpIdle.ch);
+        if(watch){const bool sink=DpIdleSinkPresent(g_dpIdle.ch);
             if(sink!=g_dpIdle.sinkPresent)KPrintf("dp-idle: link-watch: sink on aux %u %s\n",g_dpIdle.ch,sink?"present (hotplug)":"gone");
             if(sink&&!g_dpIdle.sinkPresent){++g_dpIdle.hotplugs;g_dpIdle.linkCheckPending=true;g_dpIdle.linkCheckLog=true;
                 g_dpIdle.edgeMs=now;g_dpIdle.recheckStage=0;}
@@ -951,7 +952,7 @@ void DpIdleWorker(void*){
         // Link watch: at most every 2 s; after 5 failed retrains in a row, every 30 s.
         const uint64_t linkGap=g_dpIdle.linkFails>=5?30000:2000;
         if(g_dpIdle.handTest){}
-        else if(!g_dpIdle.blanked&&g_dpIdle.linkCheckPending&&g_dpIdle.sinkPresent&&
+        else if(watch&&!g_dpIdle.blanked&&g_dpIdle.linkCheckPending&&g_dpIdle.sinkPresent&&
                 ((g_dpIdle.linkCheckForce&&g_dpIdle.linkFails<5)||now-g_dpIdle.lastLinkCheckMs>=linkGap)){
             action=3;g_dpIdle.linkCheckPending=false;g_dpIdle.linkCheckForce=false;g_dpIdle.lastLinkCheckMs=now;}
         const bool logCheck=action==3&&g_dpIdle.linkCheckLog;if(action==3)g_dpIdle.linkCheckLog=false;

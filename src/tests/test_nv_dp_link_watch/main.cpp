@@ -102,7 +102,7 @@ int main()
     DpLinkWatch heads[2];
     for (auto& link : heads) {
         CHECK(link.Sample(1000, DpLinkState::Trained, false));
-        CHECK(link.nextSample == 2000 && !link.losses && link.needEdid);
+        CHECK(link.nextSample == 3000 && !link.losses && link.needEdid);
         CHECK(!link.Edid(10));
     }
     // A KVM may never lower HPD. Detect the silent lane loss.
@@ -138,11 +138,12 @@ int main()
     recovery[1].RememberEdid(11);
     CHECK(recovery[0].CanTrain(2000, true, 10) && !recovery[0].CanTrain(2000, true, 11));
     recovery[0].Attempt(2000, 1300);
-    CHECK(!recovery[0].CanTrain(3299, true, 10) && recovery[0].CanTrain(3300, true, 10));
+    CHECK(!recovery[0].CanTrain(3999, true, 10) && recovery[0].CanTrain(4000, true, 10));
     CHECK(recovery[1].CanTrain(2000, true, 11));
-    recovery[0].Attempt(3300, 0);
-    recovery[0].Attempt(4300, 0);
-    CHECK(!recovery[0].CanTrain(5300, true, 10));
+    recovery[0].Attempt(4000, 0);
+    recovery[0].Attempt(6000, 0);
+    CHECK(!recovery[0].CanTrain(35999, true, 10));
+    CHECK(recovery[0].CanTrain(36000, true, 10));
     CHECK(!recovery[0].Observe(true));
     CHECK(!recovery[0].Observe(false));
     CHECK(!recovery[0].Observe(true) && recovery[0].Observe(true));
@@ -151,6 +152,16 @@ int main()
     CHECK(!recovery[0].CanTrain(5400, true, 10));
     recovery[0].NewDisconnect();
     CHECK(recovery[0].CanTrain(5400, true, 10) && !recovery[0].CanTrain(5400, true, 11));
+
+    recovery[1].Attempt(2000, 0);
+    CHECK(!recovery[1].NeedsRelink(DpLinkState::Trained));
+    CHECK(recovery[1].NeedsRelink(DpLinkState::Untrained));
+    recovery[1].streamPending = true;
+    CHECK(recovery[1].NeedsRelink(DpLinkState::Trained));
+    CHECK(!recovery[1].NeedsRelink(DpLinkState::Disconnected));
+    CHECK(!recovery[1].Observe(true) && !recovery[1].Observe(true));
+    recovery[1].streamPending = false;
+    CHECK(!recovery[1].Observe(true) && recovery[1].Observe(true));
 
     DpRmActive active{0, 1, 0, 8};
     DpRmOutput route{};
@@ -166,6 +177,32 @@ int main()
     const auto train = DpRmTrainSink(8, 0x14, 4, 0xa0, 0);
     CHECK(train.displayId == 8 && train.data == 0x1404);
     CHECK(train.command == ((1u << 13) | (1u << 10) | (1u << 7) | 3u));
+
+    const auto stream = DpRmSavedStream(1, 2, 1, 0xcafe0065, 0xfa012345, 0x08000015, 0x4000);
+    CHECK(stream.head == 1 && stream.sor == 2 && stream.link == 0);
+    CHECK(stream.enableOverride && !stream.mst && stream.enhancedFraming);
+    CHECK(stream.hBlankSymbols == 0x65 && stream.vBlankSymbols == 0x012345);
+    CHECK(stream.tuSize == 64 && stream.watermark == 0x15);
+    CHECK(DpRmSavedStream(0, 1, 2, 0, 0, 0, 0).link == 1);
+    uint32_t calls = 0;
+    bool trainError = false, streamError = false;
+    auto control = [&](uint32_t cmd, void* payload, uint32_t bytes) {
+        if (++calls == 1) {
+            CHECK(cmd == kRmDpCtrl && bytes == sizeof(train));
+            static_cast<DpRmCtrl*>(payload)->error = trainError;
+            return true;
+        }
+        CHECK(calls == 2 && cmd == kRmDpConfigStream && bytes == sizeof(stream));
+        CHECK(static_cast<DpRmStream*>(payload)->head == 1);
+        return !streamError;
+    };
+    auto params = train;
+    const char* stage = nullptr;
+    CHECK(DpRmRestoreLink(control, params, stream, stage) && calls == 2);
+    calls = 0; trainError = true;
+    CHECK(!DpRmRestoreLink(control, params, stream, stage) && calls == 1);
+    calls = 0; trainError = false; streamError = true;
+    CHECK(!DpRmRestoreLink(control, params, stream, stage) && calls == 2);
 
     uint8_t event[40]{};
     event[0] = 0x22; event[4] = 0x33; event[24] = 8;

@@ -5211,7 +5211,7 @@ void NvGspSetSecondHook(void (*hook)()) { __atomic_store_n(&g_secondHook, hook, 
 
 bool NvGspDpRetrainLocked(unsigned head, unsigned sor, unsigned link,
                           unsigned rate, unsigned lanes, uint8_t cap2, uint8_t cap3,
-                          uint32_t& retryMs, const char*& stage)
+                          const nvdisp::DpRmStream& stream, uint32_t& retryMs, const char*& stage)
 {
     retryMs = 0;
     stage = "invalid link";
@@ -5236,10 +5236,14 @@ bool NvGspDpRetrainLocked(unsigned head, unsigned sor, unsigned link,
         if (!api.Control(client, kDpDisplayObject, kRmGetOutput, &out, sizeof(out)) ||
             !DpRmRouteMatches(active, out, sor, link)) return false;
         auto train = DpRmTrainSink(active.displayId, rate, lanes, cap2, cap3);
-        stage = "link training";
-        const bool ok = api.Control(client, kDpDisplayObject, kRmDpCtrl, &train, sizeof(train));
+        // Keep the sink training's framing consistent with the committed stream.
+        if (!stream.enhancedFraming) train.command &= ~(1u << 7);
+        auto control = [&](uint32_t cmd, void* params, uint32_t bytes) {
+            return api.Control(client, kDpDisplayObject, cmd, params, bytes);
+        };
+        const bool ok = DpRmRestoreLink(control, train, stream, stage);
         if (!ok && (api.status == 0x03 || api.status == 0x17)) retryMs = train.retryMs;
-        return ok && !train.error;
+        return ok;
     });
 }
 
