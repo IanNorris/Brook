@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "stress.h"
+#include "stress_metrics.h"
 
 #include <errno.h>
 #include <math.h>
@@ -10,6 +11,7 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
+#include <sys/utsname.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -38,7 +40,11 @@ struct shared_run {
 struct cpu_ticks {
     uint64_t total;
     uint64_t idle;
-    uint64_t context_switches;
+};
+
+struct cpu_snapshot {
+    struct cpu_ticks ticks;
+    struct stress_proc_stats process;
     uint64_t observed_ns;
 };
 
@@ -303,9 +309,7 @@ static int worker(const struct stress_config *config, unsigned cpus, unsigned in
     }
 }
 
-/* /proc/stat exposes actual CPU ticks on Brook. Its ctxt/procs_running values
- * are placeholders, so those fields need separate, measured sources. */
-static void read_cpu_ticks(struct cpu_ticks *total, struct cpu_ticks cores[])
+static void read_cpu_ticks(struct cpu_snapshot *total, struct cpu_ticks cores[])
 {
     FILE *file = fopen("/proc/stat", "r");
     if (!file)
@@ -313,11 +317,8 @@ static void read_cpu_ticks(struct cpu_ticks *total, struct cpu_ticks cores[])
     char line[512];
     while (fgets(line, sizeof(line), file)) {
         if (strncmp(line, "cpu", 3) != 0) {
-            unsigned long long switches;
-            if (sscanf(line, "ctxt %llu", &switches) == 1) {
-                total->context_switches = switches;
-                break;
-            }
+            if (strchr(line, '\n'))
+                stress_proc_stats_line(&total->process, line);
             continue;
         }
         char name[24];
@@ -329,14 +330,17 @@ static void read_cpu_ticks(struct cpu_ticks *total, struct cpu_ticks cores[])
         struct cpu_ticks ticks = {.total = u + n + s + idle + wait + irq + soft + steal,
                                   .idle = idle + wait};
         if (strcmp(name, "cpu") == 0) {
-            *total = ticks;
+            total->ticks = ticks;
         } else {
             int id = cpu_id(name);
             if (id >= 0)
                 cores[id] = ticks;
         }
     }
-    total->observed_ns = clock_ns(CLOCK_MONOTONIC);
+    if (!ferror(file))
+        total->observed_ns = clock_ns(CLOCK_MONOTONIC);
+    else
+        memset(&total->process, 0, sizeof(total->process));
     fclose(file);
 }
 
@@ -348,19 +352,18 @@ static double cpu_busy(struct cpu_ticks previous, struct cpu_ticks now)
     return idle <= total ? 100.0 * (double)(total - idle) / (double)total : NAN;
 }
 
-static void sample_cpu(struct stress_sample *sample, struct cpu_ticks *last,
-                       struct cpu_ticks prior_cores[])
+static void sample_system(struct stress_sample *sample, struct cpu_snapshot *last,
+                          struct cpu_ticks prior_cores[], bool brook)
 {
-    struct cpu_ticks total = {0}, now_cores[STRESS_MAX_CPU_COUNT] = {{0}};
+    struct cpu_snapshot total = {0};
+    struct cpu_ticks now_cores[STRESS_MAX_CPU_COUNT] = {{0}};
     read_cpu_ticks(&total, now_cores);
-    sample->cpu_percent = cpu_busy(*last, total);
-    if (last->context_switches && total.observed_ns > last->observed_ns &&
-        total.context_switches >= last->context_switches)
-        sample->context_switches_per_second =
-            (double)(total.context_switches - last->context_switches) * (double)NS_PER_SEC /
-            (double)(total.observed_ns - last->observed_ns);
-    else
-        sample->context_switches_per_second = NAN;
+    sample->cpu_percent = cpu_busy(last->ticks, total.ticks);
+    sample->context_switches_per_second = stress_context_switch_rate(
+        last->process, last->observed_ns, total.process, total.observed_ns);
+    sample->runnable = stress_runnable(total.process);
+    sample->tagged_io_blocked = stress_tagged_io_blocked(total.process, brook);
+    sample->rain_intensity = stress_rain_intensity(STRESS_DESKTOP_STATS_PATH, clock_ns(CLOCK_MONOTONIC));
     sample->core_count = 0;
     for (unsigned i = 0; i < STRESS_MAX_CPU_COUNT; ++i) {
         if (now_cores[i].total) {
@@ -436,7 +439,8 @@ int stress_run(const struct stress_config *config, const volatile sig_atomic_t *
 {
     *result = (struct stress_sample){
         .cpu_percent = NAN, .stop_ms = NAN, .context_switches_per_second = NAN,
-        .run_queue_depth = NAN, .rain_intensity = NAN, .reason = "setup-error",
+        .runnable = NAN, .tagged_io_blocked = NAN, .run_queue_depth = NAN,
+        .rain_intensity = NAN, .reason = "setup-error",
     };
     unsigned cpus = stress_cpu_count();
     char error[128];
@@ -470,9 +474,13 @@ int stress_run(const struct stress_config *config, const volatile sig_atomic_t *
         errno = saved;
         return -1;
     }
-    struct cpu_ticks first = {0}, first_cores[STRESS_MAX_CPU_COUNT] = {{0}};
+    struct utsname identity;
+    const bool brook = uname(&identity) == 0 && !strcmp(identity.version, "#1 Brook");
+    struct cpu_snapshot first = {0};
+    struct cpu_ticks first_cores[STRESS_MAX_CPU_COUNT] = {{0}};
     read_cpu_ticks(&first, first_cores);
-    struct cpu_ticks last = first, prior_cores[STRESS_MAX_CPU_COUNT];
+    struct cpu_snapshot last = first;
+    struct cpu_ticks prior_cores[STRESS_MAX_CPU_COUNT];
     memcpy(prior_cores, first_cores, sizeof(prior_cores));
 
     pid_t supervisor = getpid();
@@ -511,7 +519,7 @@ int stress_run(const struct stress_config *config, const volatile sig_atomic_t *
             reason = config->duration_sec == STRESS_MAX_DURATION ? "time-cap" : "duration";
         else if (now >= next_sample) {
             result->elapsed_sec = (double)(now - started) / (double)NS_PER_SEC;
-            sample_cpu(result, &last, prior_cores);
+            sample_system(result, &last, prior_cores, brook);
             sample_workers(run, result);
             result->reason = "running";
             if (observe)
@@ -548,7 +556,7 @@ int stress_run(const struct stress_config *config, const volatile sig_atomic_t *
         result->reason = "worker-error";
     else
         result->reason = reason;
-    sample_cpu(result, &first, first_cores);
+    sample_system(result, &first, first_cores, brook);
     sample_workers(run, result);
     if (observe)
         observe(result, context);

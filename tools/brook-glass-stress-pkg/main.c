@@ -64,6 +64,10 @@ static void write_sample(FILE *file, const struct stress_config *config,
     json_number(file, sample->stop_ms);
     fputs(",\"context_switches_per_second\":", file);
     json_number(file, sample->context_switches_per_second);
+    fputs(",\"runnable\":", file);
+    json_number(file, sample->runnable);
+    fputs(",\"tagged_io_blocked\":", file);
+    json_number(file, sample->tagged_io_blocked);
     fputs(",\"run_queue_depth\":", file);
     json_number(file, sample->run_queue_depth);
     fputs(",\"rain_intensity\":", file);

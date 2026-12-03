@@ -44,6 +44,8 @@ struct stress_sample {
     uint64_t wake_max_us;
     double stop_ms;
     double context_switches_per_second;
+    double runnable;
+    double tagged_io_blocked;
     double run_queue_depth;
     double rain_intensity;
     const char *reason;

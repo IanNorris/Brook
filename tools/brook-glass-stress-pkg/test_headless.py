@@ -55,8 +55,12 @@ def main():
             assert report["elapsed_sec"] >= 1.99, report
             assert report["per_core_cpu_percent"], report
             assert report["context_switches_per_second"] > 0, report
-            for field in ("run_queue_depth", "rain_intensity"):
-                assert report[field] is None, report
+            runnable = report["runnable"]
+            assert isinstance(runnable, (int, float)) and runnable >= 0 and int(runnable) == runnable, report
+            assert report["run_queue_depth"] is None, report
+            assert report["tagged_io_blocked"] is None, report
+            rain = report["rain_intensity"]
+            assert rain is None or 0 <= rain <= 1, report
             if preset == "calm":
                 assert report["memory_touched_bytes"] == 1024 * 1024, report
             check_wakes(report)

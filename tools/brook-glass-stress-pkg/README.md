@@ -32,17 +32,33 @@ percentiles are histogram upper bounds and the max is the
 maximum observed latency. CPU percentages are derived from /proc/stat, span
 the whole interval in the final report and include other runnable work on the
 machine. CPU duty settings are workload targets, so they need not match total
-system CPU. The runner uses the context switch counter only when /proc/stat
-exposes a working value. Brook currently returns a placeholder for it, so that
-field is `null` on Brook. Run-queue depth and applied Glass rain intensity are
-also `null` pending measured kernel and renderer sources.
+system CPU. The remaining system metrics come from the same one-second
+samples and the final sample:
+
+- `context_switches_per_second` uses the change in measured `ctxt` and elapsed
+  monotonic time. A missing, zero, malformed or reset kernel counter makes the
+  rate unavailable. A valid interval with zero new switches gives 0.
+- `runnable` is the instantaneous `procs_running` value, which counts ready
+  and running tasks together. `run_queue_depth` remains `null`.
+- `tagged_io_blocked` is Brook's `procs_blocked` count of completions waiting
+  in tagged AHCI sleeps. Other I/O, futex and pipe waits are outside this
+  count. On Linux this field is `null` because Linux reports a different
+  quantity under the same proc key.
+- `rain_intensity` is the compositor's applied intensity between 0 and 1.
+  It uses only `rain.intensity` in a complete snapshot from
+  `/tmp/brook-desktop-stats.json`, no more than three seconds old, with a
+  live renderer PID. A dry present gives 0. Old renderers, stale snapshots
+  and an unavailable presented intensity give `null`.
+
+The old Brook placeholder counters make all three scheduler metrics `null`.
+The renderer's requested intensity and debug override are outside the sample.
 
 `stress.h` is the shared runner interface. A future GTK UI can launch the same
 foreground runner as a subprocess, consume the JSON sample stream and send
 SIGTERM when Stop is pressed or the window closes. This lets the worker
 supervisor fork and reap independently of the UI process.
 
-`test_glass_stress_config` checks presets and bounds. The Linux host regression
+`test_glass_stress_config` checks presets, bounds and metric source fixtures. The Linux host regression
 `test_glass_stress_headless`, labeled `stress`, restricts itself to at most two
 CPUs and checks the three presets, actual wakes and memory touches, stop timing
 and worker failure reaping. Keep the normal Brook host build lock on the stress

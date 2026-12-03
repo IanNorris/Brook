@@ -1,9 +1,20 @@
 #define _GNU_SOURCE
 #include "stress.h"
+#include "stress_metrics.h"
 
 #include <assert.h>
+#include <math.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+/* Exercise the same serializer used by streaming and the final CLI report. */
+#define main brook_glass_stress_cli_main
+#include "main.c"
+#undef main
 
 #define MIB UINT64_C(1048576)
 
@@ -37,9 +48,161 @@ static void test_online_cpus(void)
     fclose(file);
 }
 
+static void test_proc_stats(void)
+{
+    struct stress_proc_stats older = {0}, first = {0}, last = {0};
+    stress_proc_stats_line(&older, "ctxt 0\n");
+    stress_proc_stats_line(&older, "procs_running 1\n");
+    stress_proc_stats_line(&older, "procs_blocked 0\n");
+    assert(isnan(stress_runnable(older)));
+    assert(isnan(stress_tagged_io_blocked(older, true)));
+
+    stress_proc_stats_line(&first, "ctxt 100\n");
+    stress_proc_stats_line(&last, "ctxt 104\n");
+    stress_proc_stats_line(&last, "procs_running 14\n");
+    stress_proc_stats_line(&last, "procs_blocked\t0\n");
+    assert(stress_context_switch_rate(first, UINT64_C(1000000000), last, UINT64_C(3000000000)) == 2);
+    assert(stress_context_switch_rate(last, UINT64_C(1000000000), last, UINT64_C(3000000000)) == 0);
+    assert(isnan(stress_context_switch_rate(last, 1, first, 2)));
+    assert(isnan(stress_context_switch_rate(older, 1, last, 2)));
+    assert(stress_runnable(last) == 14);
+    assert(stress_tagged_io_blocked(last, true) == 0);
+    assert(isnan(stress_tagged_io_blocked(last, false)));
+
+    struct stress_proc_stats malformed = {0};
+    stress_proc_stats_line(&malformed, "ctxt 18446744073709551616\n");
+    stress_proc_stats_line(&malformed, "procs_running 2\n");
+    assert(isnan(stress_runnable(malformed)));
+    malformed = first;
+    stress_proc_stats_line(&malformed, "procs_running -1\n");
+    stress_proc_stats_line(&malformed, "procs_blocked 4294967296\n");
+    assert(isnan(stress_runnable(malformed)));
+    assert(isnan(stress_tagged_io_blocked(malformed, true)));
+    malformed = last;
+    stress_proc_stats_line(&malformed, "procs_running 4\n");
+    assert(isnan(stress_runnable(malformed)));
+    malformed = first;
+    stress_proc_stats_line(&malformed, "procs_running 0\n");
+    stress_proc_stats_line(&malformed, "procs_blocked 7\n");
+    assert(stress_runnable(malformed) == 0);
+    assert(stress_tagged_io_blocked(malformed, true) == 7);
+}
+
+static void replace_desktop_stats(const char *path, const char *temporary,
+                                  const char *schema, pid_t pid,
+                                  uint64_t sample_ns, const char *fields)
+{
+    FILE *fp = fopen(temporary, "w");
+    assert(fp);
+    assert(fprintf(fp, "{\"schema\":\"%s\",\"pid\":%ld,\"seq\":1,"
+        "\"started_ns\":1,\"monotonic_ns\":%llu,%s}\n",
+        schema, (long)pid, (unsigned long long)sample_ns, fields) > 0);
+    assert(fclose(fp) == 0);
+    assert(rename(temporary, path) == 0);
+}
+
+static void test_rain_stats(void)
+{
+    char dir[] = "/tmp/brook-glass-stress-metrics.XXXXXX";
+    assert(mkdtemp(dir));
+    char path[128], temporary[128], link[128], fifo[128];
+    snprintf(path, sizeof(path), "%s/stats", dir);
+    snprintf(temporary, sizeof(temporary), "%s/next", dir);
+    snprintf(link, sizeof(link), "%s/link", dir);
+    snprintf(fifo, sizeof(fifo), "%s/fifo", dir);
+    const char *schema = "brook-desktop-stats/1";
+    const uint64_t now = UINT64_C(9000000000);
+    assert(isnan(stress_rain_intensity(path, now)));
+
+    const struct {
+        const char *fields;
+        double expected;
+    } cases[] = {
+        {"\"rain\":{\"intensity\":0.625,\"desired\":0.9,\"override\":\"forced\"}", .625},
+        {"\"rain\":{\"intensity\":0,\"status\":\"fullscreen-paused\"}", 0},
+        {"\"rain\":{\"intensity\":1}", 1},
+        {"\"nested\":{\"rain\":{\"intensity\":1}},\"rain\":{\"intensity\":6.25e-1},\"rows\":[null,true,false]", .625},
+        {"\"rain_intensity\":0.5,\"override\":0.8", NAN},
+        {"\"rain\":{\"desired\":0.8,\"override\":0.8}", NAN},
+        {"\"rain\":{\"intensity\":null,\"desired\":0.8}", NAN},
+        {"\"rain\":{\"intensity\":\"0.625\"}", NAN},
+        {"\"rain\":{\"intensity\":-0.2}", NAN},
+        {"\"rain\":{\"intensity\":1.01}", NAN},
+        {"\"rain\":{\"intensity\":1e-999}", NAN},
+        {"\"rain\":{\"intensity\":true}", NAN},
+        {"\"rain\":{\"intensity\":0.7,\"intensity\":0.2}", NAN},
+        {"\"rain\":{\"intensity\":0.7},\"rain\":{\"intensity\":0.6}", NAN},
+        {"\"other\":{\"rain\":{\"intensity\":0.75}}", NAN},
+        {"\"rain\":{\"intensity\":0.7,}", NAN},
+        {"\"rain\":{\"intensity\":0.7},\"foo\":\"bad\\q\"", NAN},
+        {"\"rain\":{\"intensity\":0.5},\"name\":\"\xf0\x9f\x8c\xa7\"", .5},
+        {"\"rain\":{\"intensity\":0.7},\"name\":\"\xc0\x80\"", NAN},
+        {"\"rain\":{\"intensity\":01}", NAN},
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        replace_desktop_stats(path, temporary, schema, getpid(), now - 1, cases[i].fields);
+        double value = stress_rain_intensity(path, now);
+        assert(isnan(cases[i].expected) ? isnan(value) : value == cases[i].expected);
+    }
+    const char *rain = "\"rain\":{\"intensity\":0.625}";
+    replace_desktop_stats(path, temporary, schema, getpid(), now + 1, rain);
+    assert(isnan(stress_rain_intensity(path, now)));
+    replace_desktop_stats(path, temporary, schema, getpid(), now - UINT64_C(3000000000), rain);
+    assert(stress_rain_intensity(path, now) == .625);
+    assert(isnan(stress_rain_intensity(path, now + 1)));
+    replace_desktop_stats(path, temporary, "brook-desktop-stats/0", getpid(), now, rain);
+    assert(isnan(stress_rain_intensity(path, now)));
+
+    pid_t renderer = fork();
+    assert(renderer >= 0);
+    if (!renderer)
+        _exit(0);
+    assert(waitpid(renderer, NULL, 0) == renderer);
+    replace_desktop_stats(path, temporary, schema, renderer, now, rain);
+    assert(isnan(stress_rain_intensity(path, now)));
+
+    replace_desktop_stats(path, temporary, schema, getpid(), now, rain);
+    assert(symlink(path, link) == 0 && isnan(stress_rain_intensity(link, now)));
+    assert(mkfifo(fifo, 0600) == 0 && isnan(stress_rain_intensity(fifo, now)));
+    assert(isnan(stress_rain_intensity(dir, now)));
+
+    struct stress_proc_stats counters = {0};
+    stress_proc_stats_line(&counters, "ctxt 104\n");
+    stress_proc_stats_line(&counters, "procs_running 9\n");
+    stress_proc_stats_line(&counters, "procs_blocked 0\n");
+    struct stress_sample sample = {
+        .context_switches_per_second = NAN,
+        .runnable = stress_runnable(counters),
+        .tagged_io_blocked = stress_tagged_io_blocked(counters, true),
+        .run_queue_depth = NAN,
+        .rain_intensity = stress_rain_intensity(path, now),
+        .reason = "running",
+    };
+    const struct stress_config config = {0};
+    char *output = NULL;
+    size_t length = 0;
+    FILE *record = open_memstream(&output, &length);
+    assert(record);
+    write_sample(record, &config, &sample);
+    assert(fclose(record) == 0 && length > 0);
+    assert(strstr(output, "\"context_switches_per_second\":null"));
+    assert(strstr(output, "\"runnable\":9.000,\"tagged_io_blocked\":0.000"));
+    assert(strstr(output, "\"run_queue_depth\":null,\"rain_intensity\":0.625"));
+    free(output);
+
+    FILE *fp = fopen(path, "a");
+    assert(fp && fputs("trailing junk", fp) >= 0 && fclose(fp) == 0);
+    assert(isnan(stress_rain_intensity(path, now)));
+    assert(truncate(path, 32769) == 0);
+    assert(isnan(stress_rain_intensity(path, now)));
+    assert(unlink(path) == 0 && unlink(link) == 0 && unlink(fifo) == 0 && rmdir(dir) == 0);
+}
+
 int main(void)
 {
     test_online_cpus();
+    test_proc_stats();
+    test_rain_stats();
     struct stress_config config;
     char error[128];
     assert(stress_preset("storm", 12, &config) == 0);
