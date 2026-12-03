@@ -76,6 +76,13 @@ class FakeInhibitors:
         self.line(f"acquire {pid} {reason}")
         return self.cookie
 
+    def acquire_proxied(self, pid, fd, reason):
+        if os.read(fd, 12) != b"fixture-peer":
+            raise PermissionError("fixture proof rejected")
+        self.cookie += 1
+        self.line(f"proxied {pid} {reason}")
+        return self.cookie
+
     def release(self, cookie):
         self.line(f"release {cookie}")
 
@@ -153,6 +160,49 @@ class InhibitAdapterTest(unittest.TestCase):
             transient.close_sync(None)
         self.wait_evidence([f"acquire {os.getpid()} Saving a document", "release 1",
                             f"acquire {os.getpid()} Saving a document", "release 2"])
+
+    def test_portal_proof_rejection_and_disconnect(self):
+        self.start_fixture("portal")
+        transient = self.new_connection()
+        typed = {"reason": GLib.Variant("s", "Proxied save"),
+                 "brook-shutdown-peer": GLib.Variant("h", 0)}
+        args = GLib.Variant("(sua{sv})", ("", 1, typed))
+        try:
+            with self.assertRaises(GLib.Error) as missing:
+                self.call(transient, ROOT, INHIBIT, "Inhibit", args, "(o)")
+            self.assertEqual(Gio.DBusError.get_remote_error(missing.exception),
+                             "org.freedesktop.DBus.Error.AccessDenied")
+            wrong = {**typed, "brook-shutdown-peer": GLib.Variant("s", "0")}
+            with self.assertRaises(GLib.Error) as malformed:
+                self.call(transient, ROOT, INHIBIT, "Inhibit", GLib.Variant("(sua{sv})", ("", 1, wrong)), "(o)")
+            self.assertEqual(Gio.DBusError.get_remote_error(malformed.exception),
+                             "org.freedesktop.DBus.Error.AccessDenied")
+
+            def request(payload):
+                read, write = os.pipe()
+                try:
+                    os.write(write, payload)
+                finally:
+                    os.close(write)
+                fds = Gio.UnixFDList.new()
+                try:
+                    fds.append(read)
+                finally:
+                    os.close(read)
+                return transient.call_with_unix_fd_list_sync(
+                    self.destination, ROOT, INHIBIT, "Inhibit", args, GLib.VariantType.new("(o)"),
+                    Gio.DBusCallFlags.NONE, 3000, fds, None)
+
+            with self.assertRaises(GLib.Error) as forged:
+                request(b"forged-proof")
+            self.assertEqual(Gio.DBusError.get_remote_error(forged.exception),
+                             "org.freedesktop.DBus.Error.AccessDenied")
+            self.assertFalse(self.evidence.exists())
+            reply, _ = request(b"fixture-peer")
+            self.assertTrue(reply.unpack()[0].startswith(ROOT + "/request/"))
+        finally:
+            transient.close_sync(None)
+        self.wait_evidence([f"proxied {os.getpid()} Proxied save", "release 1"])
 
     def test_gnome_cookie_owner_and_disconnect(self):
         other = self.start_fixture("gnome")

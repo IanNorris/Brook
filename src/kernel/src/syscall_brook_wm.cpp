@@ -606,19 +606,106 @@ int64_t sys_brook_wm_pointer_timeline(uint64_t op, uint64_t wmId, uint64_t type,
 #endif
 }
 
+namespace {
+struct ShutdownPeerProof {
+    uint16_t proxyPid, clientPid;
+    uint64_t proxyIncarnation, clientIncarnation;
+    bool redeemed;
+};
+
+void ReleaseShutdownPeerProof(Vnode* node) { kfree(node->priv); }
+constexpr VnodeOps shutdownPeerProofOps = [] {
+    VnodeOps ops{};
+    ops.close=ReleaseShutdownPeerProof;
+    ops.deny_mapping=true;
+    return ops;
+}();
+
+bool ShutdownProxy(const Process& proc) {
+    const char* name=proc.exePath;
+    for(const char* p=name;*p;++p)if(*p=='/')name=p+1;
+    return !strcmp(name,"xdg-dbus-proxy") && !proc.pidNamespaceIds.Active();
+}
+
+int64_t MintShutdownPeerProof(Process* proxy,uint64_t fd) {
+    if(!ShutdownProxy(*proxy))return -EPERM;
+    if(fd>=MAX_FDS)return -EBADF;
+    KernelOperationGuard operation(proxy);
+    FdRef socketRef(proxy,static_cast<int>(fd));
+    if(!socketRef || socketRef->type!=FdType::UnixSocket || !socketRef->handle)return -EBADF;
+    auto* socket=static_cast<UnixSocketData*>(socketRef->handle);
+    // Capture the actual connector, not an asserted PID or app ID. The raw
+    // socket stays with the proxy, and the proof cannot extend its lifetime.
+    SpinLockAcquire(&g_unixRegistryLock);
+    const bool accepted=socket->state==UnixSocketData::State::Connected &&
+        socket->acceptedEndpoint && socket->socketType==1;
+    const auto peer=socket->peerCredentials;
+    const auto incarnation=socket->peerIncarnation;
+    SpinLockRelease(&g_unixRegistryLock);
+    if(!accepted || peer.raw.pid<=0 || peer.raw.pid>0xffff || !incarnation)return -EPERM;
+    auto* proof=static_cast<ShutdownPeerProof*>(kmalloc(sizeof(ShutdownPeerProof)));
+    if(!proof)return -ENOMEM;
+    auto* node=static_cast<Vnode*>(kmalloc(sizeof(Vnode)));
+    if(!node){kfree(proof);return -ENOMEM;}
+    *proof={static_cast<uint16_t>(proxy->tgid?proxy->tgid:proxy->pid),
+            static_cast<uint16_t>(peer.raw.pid),UnixCurrentIncarnation(proxy),incarnation,false};
+    *node={};
+    node->type=VnodeType::File;
+    node->ops=&shutdownPeerProofOps;
+    node->priv=proof;
+    node->refCount=1;
+    const int result=FdAlloc(proxy,FdType::Vnode,node,0,0,1); // FD_CLOEXEC
+    if(result<0)VfsRelease(node);
+    return result;
+}
+
+int64_t AcquireProxiedShutdownHold(Process* issuer,uint64_t fd,uint64_t sender,const char* reason) {
+    if(fd>=MAX_FDS)return -EBADF;
+    KernelOperationGuard operation(issuer);
+    FdRef descriptor(issuer,static_cast<int>(fd));
+    if(!descriptor || descriptor->type!=FdType::Vnode || !descriptor->handle)return -EBADF;
+    auto* node=static_cast<Vnode*>(descriptor->handle);
+    if(node->ops!=&shutdownPeerProofOps)return -EPERM;
+    auto& proof=*static_cast<ShutdownPeerProof*>(node->priv);
+    if(sender!=proof.proxyPid)return -EPERM;
+    Process* proxy=SchedulerFindProcessReference(proof.proxyPid);
+    if(!proxy)return -ESRCH;
+    const bool proxyMatches=proxy->state!=ProcessState::Terminated &&
+        proxy->incarnation==proof.proxyIncarnation && ShutdownProxy(*proxy) &&
+        (!issuer->euid || issuer->euid==proxy->euid);
+    ProcessUnref(proxy);
+    if(!proxyMatches)return -EPERM;
+    Process* client=SchedulerFindProcessReference(proof.clientPid);
+    if(!client)return -ESRCH;
+    int64_t result=-ESRCH;
+    if(client->state!=ProcessState::Terminated && client->incarnation==proof.clientIncarnation) {
+        // The isolated app's original connection identity must be live.
+        // An ordinary host-side client of a proxy cannot use this operation.
+        if(!client->pidNamespaceIds.Active() ||
+           __atomic_exchange_n(&proof.redeemed,true,__ATOMIC_ACQ_REL))result=-EPERM;
+        else result=ShutdownAcquireInhibitor(*issuer,*client,reason);
+    }
+    ProcessUnref(client);
+    return result;
+}
+}
+
 int64_t sys_brook_shutdown_inhibit(uint64_t op,uint64_t value,uint64_t text,
-                                       uint64_t,uint64_t,uint64_t)
+                                       uint64_t sender,uint64_t,uint64_t)
 {
     Process* caller=ProcessCurrent();
     if(!caller)return -ESRCH;
+    if(op==BROOK_SHUTDOWN_INHIBIT_MINT_PEER)return MintShutdownPeerProof(caller,value);
     if(caller->userNamespace || caller->pidNamespaceIds.Active())return -EPERM;
     if(op==BROOK_SHUTDOWN_INHIBIT_RELEASE)return ShutdownReleaseInhibitor(*caller,value);
-    if(op!=BROOK_SHUTDOWN_INHIBIT_ACQUIRE || value>0xffffu)return -EINVAL;
+    if((op!=BROOK_SHUTDOWN_INHIBIT_ACQUIRE && op!=BROOK_SHUTDOWN_INHIBIT_ACQUIRE_PROXIED) ||
+       value>0xffffu)return -EINVAL;
     char reason[ShutdownInhibitReasonBytes]{};
     if(text) {
         const int error=CopyUserCStringResult(text,reason,sizeof(reason));
         if(error)return error;
     }
+    if(op==BROOK_SHUTDOWN_INHIBIT_ACQUIRE_PROXIED)return AcquireProxiedShutdownHold(caller,value,sender,reason);
     if(!value)return ShutdownAcquireInhibitor(*caller,*caller,reason);
     Process* target=SchedulerFindProcessReference(static_cast<uint16_t>(value));
     if(!target)return -ESRCH;

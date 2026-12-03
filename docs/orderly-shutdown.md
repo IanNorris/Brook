@@ -463,3 +463,22 @@ counter paths. Full bootstrap renewal remains pending.
 Evidence: `build/workloads/shutdown-services-20261018/acceptance-audit.json`,
 `review/verified-role-identities.json`, `review/firefox-audio/`, and
 `build/shutdown-services-build-20261018.log`.
+
+## Flatpak logout holds
+
+For the desktop portal's `Inhibit(Logout)` request, the bus authenticates the
+Flatpak D-Bus proxy as the sender. The patched proxy adds a one-use kernel
+descriptor for the sandbox process that connected to its accepted Unix stream.
+It adds the descriptor after D-Bus policy permits the call and only for the
+desktop portal at its standard object path. A call can use the portal's
+well-known name or its current unique name as reported by the bus.
+
+The portal uses the sender PID from D-Bus and passes it with the descriptor to
+the kernel. The kernel checks the proxy and application process incarnations
+before acquiring a hold for the application group. This identifies the
+process that opened the connection, consistent with D-Bus peer credentials.
+An ordinary local caller continues to use the direct path. A supplied invalid
+proof fails the call. Proofs are consumed once, cannot be mapped and do not
+retain the application connection. Closing the portal request or disconnecting
+from the bus releases the hold. Group exit removes any residual hold during
+the shutdown census.

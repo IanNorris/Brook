@@ -10,9 +10,16 @@ class ShutdownInhibitors:
         self.syscall.restype = ctypes.c_long
 
     def acquire(self, pid, reason):
+        return self._acquire(0, pid, reason, 0)
+
+    def acquire_proxied(self, pid, proof, reason):
+        return self._acquire(3, proof, reason, pid)
+
+    def _acquire(self, op, target, reason, sender):
         # Keep UTF-8 intact at the kernel record's 79-byte payload boundary.
         text = reason.encode()[:79].decode(errors="ignore").encode()
-        token = self.syscall(0xB2D, 0, ctypes.c_ulong(pid), ctypes.c_char_p(text))
+        token = self.syscall(0xB2D, op, ctypes.c_ulong(target), ctypes.c_char_p(text),
+                             ctypes.c_ulong(sender), 0, 0)
         if token < 0:
             code = ctypes.get_errno()
             raise OSError(code, os.strerror(code))

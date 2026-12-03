@@ -17,7 +17,13 @@ let
       hash = "sha256-VnhJ5bej3/GTHcU8+AkyR7f3J0KKDuoc94SFxo4grhk=";
     };
   });
-  flatpak = (pkgs.flatpak.override { inherit bubblewrap; withMalcontent = false; }).overrideAttrs (old: {
+  xdg-dbus-proxy = pkgs.xdg-dbus-proxy.overrideAttrs (old: {
+    patches = (old.patches or []) ++ [ ./xdg-dbus-proxy-shutdown-peer.patch ];
+    postPatch = (old.postPatch or "") + ''
+      cp ${../../src/shared/shutdown_inhibit_abi.h} shutdown_inhibit_abi.h
+    '';
+  });
+  flatpak = (pkgs.flatpak.override { inherit bubblewrap xdg-dbus-proxy; withMalcontent = false; }).overrideAttrs (old: {
     patches = (old.patches or []) ++ [
       ./flatpak-proxy-fat-root.patch
       ./flatpak-runtime-graphics-env.patch

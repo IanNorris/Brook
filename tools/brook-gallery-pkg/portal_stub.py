@@ -1,5 +1,6 @@
 """Fail-closed compatibility service for the initial Flatpak profile."""
 import itertools
+import os
 import re
 import sys
 from dataclasses import dataclass
@@ -16,6 +17,7 @@ GNOME = "org.gnome.SessionManager"
 GNOME_PATH = "/org/gnome/SessionManager"
 DBUS = "org.freedesktop.DBus"
 LOGOUT = 1
+PROXY_PROOF = "brook-shutdown-peer"
 MAX_REQUESTS = 32
 INTERFACES = Gio.DBusNodeInfo.new_for_xml("""
 <node>
@@ -131,6 +133,22 @@ class Portal:
         self.remove(bus, path)
         invocation.return_value(None)
 
+    def hold(self, pid, options, invocation):
+        reason = options.lookup_value("reason", GLib.VariantType.new("s"))
+        reason = reason.get_string() if reason else ""
+        proof = options.lookup_value(PROXY_PROOF, None)
+        if proof is None:
+            return self.inhibitors.acquire(pid, reason)
+        descriptors = invocation.get_message().get_unix_fd_list()
+        if (not proof.is_of_type(GLib.VariantType.new("h")) or proof.get_handle() != 0 or
+                descriptors is None or descriptors.get_length() != 1):
+            raise PermissionError("Invalid shutdown peer proof")
+        fd = descriptors.get(0)
+        try:
+            return self.inhibitors.acquire_proxied(pid, fd, reason)
+        finally:
+            os.close(fd)
+
     def call(self, bus, sender, _path, interface, method, args, invocation):
         if interface.endswith(".Settings"):
             if method == "ReadAll":
@@ -156,12 +174,14 @@ class Portal:
             if args.get_child_value(1).get_uint32() != LOGOUT:
                 dbus_error(invocation, "NotSupported", "Brook supports Logout inhibition")
                 return
-            reason = args.get_child_value(2).lookup_value("reason", GLib.VariantType.new("s"))
             try:
                 pid = peer_pid(bus, sender)
-                inhibition = self.inhibitors.acquire(pid, reason.get_string() if reason else "")
+                inhibition = self.hold(pid, args.get_child_value(2), invocation)
             except GLib.Error:
                 dbus_error(invocation, "AccessDenied", "Could not resolve the caller")
+                return
+            except PermissionError:
+                dbus_error(invocation, "AccessDenied", "Could not verify the shutdown caller")
                 return
             except OSError as error:
                 dbus_error(invocation, "Failed", f"Could not inhibit logout: {error.strerror}")

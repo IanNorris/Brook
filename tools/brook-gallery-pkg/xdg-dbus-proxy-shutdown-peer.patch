@@ -1,0 +1,141 @@
+--- a/flatpak-proxy.c
++++ b/flatpak-proxy.c
+@@ -24,6 +24,7 @@
+ #include <string.h>
+ 
+ #include "flatpak-proxy.h"
++#include "shutdown_inhibit_abi.h"
+ 
+ #include <gio/gunixsocketaddress.h>
+ #include <gio/gunixconnection.h>
+@@ -398,6 +399,7 @@
+ 
+   GHashTable *unique_id_policy;
+   GHashTable *unique_id_owned_names;
++  char *brook_portal_owner;
+ };
+ 
+ typedef struct
+@@ -506,6 +508,7 @@
+   g_hash_table_destroy (client->get_owner_reply);
+   g_hash_table_destroy (client->unique_id_policy);
+   g_hash_table_destroy (client->unique_id_owned_names);
++  g_free (client->brook_portal_owner);
+   g_hash_table_destroy (client->expected_replies_from_bus);
+   g_hash_table_destroy (client->expected_replies_from_client);
+ 
+@@ -2044,6 +2047,82 @@
+   return buffer;
+ }
+ 
++/* Brook's shutdown portal binds a Logout hold to the connector behind
++ * this client-side socket, not to this proxy's bus peer PID. */
++static Buffer *
++attach_brook_shutdown_peer (FlatpakProxyClient *client, Buffer *original,
++                           const Header *header)
++{
++  const char key[] = "brook-shutdown-peer";
++  const char portal[] = "org.freedesktop.portal.Desktop";
++  const GDBusCapabilityFlags capabilities = G_DBUS_CAPABILITY_FLAGS_UNIX_FD_PASSING;
++  g_autoptr(GDBusMessage) message = NULL;
++  g_autoptr(GVariant) options = NULL;
++  g_autoptr(GVariant) private_option = NULL;
++  g_autoptr(GSocketControlMessage) fds = NULL;
++  g_autofree guchar *bytes = NULL;
++  const char *window_id;
++  guint32 flags;
++  GVariantDict dict;
++  gsize size;
++  long proof;
++  gboolean attached;
++
++  if (header->type != G_DBUS_MESSAGE_TYPE_METHOD_CALL ||
++      header->unix_fds != 0 ||
++      header->destination == NULL ||
++      g_strcmp0 (header->path, "/org/freedesktop/portal/desktop") != 0 ||
++      g_strcmp0 (header->interface, "org.freedesktop.portal.Inhibit") != 0 ||
++      g_strcmp0 (header->member, "Inhibit") != 0)
++    return original;
++
++  if (g_strcmp0 (header->destination, portal) != 0)
++    {
++      /* The upstream visibility cache preserves past owners. Only the
++       * current owner may receive the proof if a client uses a unique name. */
++      if (g_strcmp0 (header->destination, client->brook_portal_owner) != 0)
++        return original;
++    }
++
++  message = g_dbus_message_new_from_blob (original->data, original->size, capabilities, NULL);
++  if (message == NULL || !g_dbus_message_get_body (message) ||
++      !g_variant_is_of_type (g_dbus_message_get_body (message), G_VARIANT_TYPE ("(sua{sv})")))
++    return original;
++
++  g_variant_get (g_dbus_message_get_body (message), "(&su@a{sv})", &window_id, &flags, &options);
++  private_option = g_variant_lookup_value (options, key, NULL);
++  if (flags != 1 || private_option != NULL)
++    return original;
++
++  GSocket *socket = g_socket_connection_get_socket (client->client_side.connection);
++  proof = syscall (BROOK_SYS_SHUTDOWN_INHIBIT, BROOK_SHUTDOWN_INHIBIT_MINT_PEER,
++                   (long) g_socket_get_fd (socket), 0L, 0L, 0L, 0L);
++  if (proof < 0)
++    return original;
++
++  fds = g_unix_fd_message_new ();
++  attached = g_unix_fd_message_append_fd (G_UNIX_FD_MESSAGE (fds), (int) proof, NULL);
++  close ((int) proof);
++  if (!attached)
++    return original;
++
++  g_variant_dict_init (&dict, options);
++  g_variant_dict_insert (&dict, key, "h", 0);
++  g_dbus_message_set_body (message, g_variant_new ("(su@a{sv})", window_id, flags,
++                                                 g_variant_dict_end (&dict)));
++  g_dbus_message_set_unix_fd_list (message, g_unix_fd_message_get_fd_list (G_UNIX_FD_MESSAGE (fds)));
++  bytes = g_dbus_message_to_blob (message, &size, capabilities, NULL);
++  if (bytes == NULL)
++    return original;
++
++  Buffer *buffer = buffer_new (size, NULL);
++  memcpy (buffer->data, bytes, size);
++  buffer->pos = size;
++  buffer->control_messages = g_list_append (NULL, g_steal_pointer (&fds));
++  buffer_unref (original);
++  return buffer;
++}
++
+ static GDBusMessage *
+ get_error_for_header (FlatpakProxyClient *client, Header *header, const char *error)
+ {
+@@ -2451,6 +2530,11 @@
+     {
+       if (name[0] != ':')
+         {
++          if (g_str_equal (name, "org.freedesktop.portal.Desktop"))
++            {
++              g_free (client->brook_portal_owner);
++              client->brook_portal_owner = *new ? g_strdup (new) : NULL;
++            }
+           if (new[0] != 0)
+             flatpak_proxy_client_add_unique_id_owned_name (client, new, name);
+         }
+@@ -2766,6 +2850,7 @@
+ 
+         case HANDLE_PASS:
+ handle_pass:
++          buffer = attach_brook_shutdown_peer (client, buffer, header);
+           if (client_message_generates_reply (header))
+             {
+               if (expecting_reply == EXPECTED_REPLY_NONE)
+@@ -2944,6 +3029,11 @@
+                 if (header->type == G_DBUS_MESSAGE_TYPE_METHOD_RETURN)
+                   {
+                     g_autofree char *owner = get_arg0_string (buffer);
++                    if (g_strcmp0 (requested_name, "org.freedesktop.portal.Desktop") == 0)
++                      {
++                        g_free (client->brook_portal_owner);
++                        client->brook_portal_owner = g_strdup (owner);
++                      }
+                     flatpak_proxy_client_add_unique_id_owned_name (client, owner, requested_name);
+                   }
+ 
