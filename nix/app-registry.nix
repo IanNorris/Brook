@@ -28,7 +28,6 @@ let
     firefox = import ./apps/firefox.nix { inherit pkgs downstreamStaging; };
     gallery = import ./apps/gallery.nix { inherit pkgs; };
     mousepad = import ./apps/mousepad.nix { inherit pkgs; };
-    photos = import ./apps/photos.nix { inherit pkgs; };
     qalculate = import ./apps/qalculate.nix { inherit pkgs; };
     quake2 = legacy "Quake II" "Launcher only; the engine and OpenAL come from a separately staged closure.";
     steam = import ./apps/steam.nix { inherit pkgs; };

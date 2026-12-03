@@ -12,9 +12,14 @@ static void test_curves(void)
 {
     const StripParams p = strip_default_params();
     assert(near(strip_scale(&p, 0), 1.0));
-    assert(near(strip_scale(&p, 1), 0.84));
-    assert(near(strip_scale(&p, -2), 0.68));
-    assert(near(strip_scale(&p, 10), 0.42));
+    assert(fabs(strip_scale(&p, 1) - (0.40 + 0.60 * exp(-1 / 5.76))) < 1e-12);
+    assert(near(strip_scale(&p, -2), strip_scale(&p, 2)));
+    assert(strip_scale(&p, 10) > 0.40 && strip_scale(&p, 10) < 0.4001);
+    /* Smooth falloff: no two outer steps collapse to the same size before d=6. */
+    for (int d = 0; d < 6; ++d) assert(strip_scale(&p, d) - strip_scale(&p, d + 1) > 0.005);
+    assert(near(strip_edge_alpha(0, 500, 0.15), 1));
+    assert(near(strip_edge_alpha(500, 500, 0.15), 0) && near(strip_edge_alpha(-600, 500, 0.15), 0));
+    assert(near(strip_edge_alpha(350, 500, 0.15), 1) && near(strip_edge_alpha(-425, 500, 0.15), 0.5));
     assert(near(strip_alpha(&p, 0), 1.0));
     assert(near(strip_alpha(&p, 3), 0.64));
     assert(near(strip_alpha(&p, -50), 0.35));
@@ -28,13 +33,19 @@ static void test_curves(void)
         assert(o - prev <= (p.tile_w + p.gap) * 0.01 + 1e-9);
         prev = o;
     }
-    /* Neighbouring centres are the mean of the two tiles plus the gap
-     * (exact for the linear part of the curve). */
-    const double c1 = strip_offset(&p, 1), c2 = strip_offset(&p, 2);
-    const double s1 = strip_scale(&p, 1), s2 = strip_scale(&p, 2);
-    assert(near(c2 - c1, (p.tile_w + p.gap) * 0.5 * (s1 + s2)));
-    /* Beyond the knee every step has the floor pitch. */
-    assert(near(strip_offset(&p, 9) - strip_offset(&p, 8), (p.tile_w + p.gap) * p.scale_min));
+    /* The offset is the integral of the pitch: check it numerically, and
+     * that neighbouring pitches track the mean of the two tile sizes. */
+    double sum = 0;
+    for (int k = 0; k < 40000; ++k) sum += strip_scale(&p, (k + 0.5) * 1e-4) * 1e-4;
+    assert(fabs(strip_offset(&p, 4) - (p.tile_w + p.gap) * sum) < 1e-6);
+    for (int d = 0; d < 10; ++d) {
+        const double pitch = strip_offset(&p, d + 1) - strip_offset(&p, d);
+        const double mean = (p.tile_w + p.gap) * 0.5 * (strip_scale(&p, d) + strip_scale(&p, d + 1));
+        assert(fabs(pitch - mean) < 0.05 * mean);
+        if (d) assert(pitch < strip_offset(&p, d) - strip_offset(&p, d - 1) + 1e-9); /* tightens outward */
+    }
+    /* Far out every step has the floor pitch. */
+    assert(fabs(strip_offset(&p, 12) - strip_offset(&p, 11) - (p.tile_w + p.gap) * p.scale_floor) < 1e-6);
 }
 
 static void test_wrap(void)

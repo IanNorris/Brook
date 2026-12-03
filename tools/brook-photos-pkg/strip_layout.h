@@ -12,7 +12,7 @@
 typedef struct StripParams {
     double tile_w, tile_h; /* focused tile size (px) */
     double gap;            /* focused gap (px); scales with the items */
-    double scale_min, scale_step; /* scale = max(scale_min, 1 - scale_step*|d|) */
+    double scale_floor, scale_sigma; /* bell: floor + (1-floor)*exp(-(d/sigma)^2) */
     double alpha_min, alpha_step; /* alpha = max(alpha_min, 1 - alpha_step*|d|) */
 } StripParams;
 
@@ -24,7 +24,7 @@ typedef struct StripItem {
     double scale, alpha;
 } StripItem;
 
-/* Spec values: 96 px focus, scale max(0.42, 1-0.16|d|), alpha max(0.35, 1-0.12|d|). */
+/* 96 px focus, scale 0.40 + 0.60*exp(-(d/2.4)^2), alpha max(0.35, 1-0.12|d|). */
 StripParams strip_default_params(void);
 
 double strip_scale(const StripParams *p, double d);
@@ -33,6 +33,9 @@ double strip_alpha(const StripParams *p, double d);
  * (tile_w + gap) * scale(s) from 0 to |d|, so tiles and gaps shrink together
  * and the motion is continuous for fractional d. */
 double strip_offset(const StripParams *p, double d);
+/* Opacity ramp towards the strip ends: 0 at |x| >= half, 1 inside the inner
+ * (1 - 2*edge) of the width, smoothstep between (edge = 0.15 of the width). */
+double strip_edge_alpha(double x, double half_width, double edge);
 
 /* Wrap x into [0, n). */
 double strip_wrap(double x, int n);

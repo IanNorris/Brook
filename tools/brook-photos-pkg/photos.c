@@ -21,12 +21,15 @@
 #define APP_ID "org.brook.Photos"
 
 /* Geometry (logical px). */
-#define STRIP_H 110.0
 #define TOPBAR_H 52.0
+#define TOP_SCRIM 72.0     /* neutral black, 55% -> 0 */
+#define BOTTOM_SCRIM 150.0 /* neutral black, 0 -> 65%, behind strip and pill */
+#define STRIP_BOTTOM 15.0  /* window bottom to the focused tile (ring at 12) */
+#define STRIP_EDGE 0.15    /* tiles dissolve over the outer 15% each side */
 #define NAV_R 24.0
 #define NAV_MARGIN 20.0
 #define PILL_H 36.0
-#define PILL_GAP 10.0 /* between the pill and the strip */
+#define PILL_GAP 12.0 /* between the pill and the focused tile's ring */
 
 /* Motion (seconds). */
 #define CONTROLS_FADE 0.18
@@ -618,8 +621,9 @@ static void nav_centre(int next, double *x, double *y)
     *y = height() / 2.0;
 }
 
-static double strip_top(void) { return height() - STRIP_H; }
-static double strip_row_y(void) { return height() - STRIP_H / 2; }
+/* Centre line of the tile row, and the top of the strip's hit band. */
+static double strip_row_y(void) { return height() - STRIP_BOTTOM - app.sp.tile_h / 2; }
+static double strip_top(void) { return strip_row_y() - app.sp.tile_h / 2 - 6; }
 
 static void pill_rect(double *x, double *y, double *w, double *h, PangoLayout *layout)
 {
@@ -628,7 +632,7 @@ static void pill_rect(double *x, double *y, double *w, double *h, PangoLayout *l
     *h = PILL_H;
     *w = 14 + 22 + 10 + tw + 16;
     *x = (width() - *w) / 2;
-    *y = strip_top() - PILL_GAP - *h;
+    *y = strip_row_y() - app.sp.tile_h / 2 - 3 - PILL_GAP - *h;
 }
 
 static PangoLayout *counter_layout(cairo_t *cr)
@@ -788,17 +792,26 @@ static void draw_pill(cairo_t *cr, double a)
     g_object_unref(l);
 }
 
-static void draw_topbar(cairo_t *cr, double a)
+/* A neutral black scrim, clear at y_clear and `alpha` dark at y_dark, with
+ * an eased ramp so neither end shows an edge. Neutral, so photos aren't
+ * colour-cast. */
+static void scrim(cairo_t *cr, double y_clear, double y_dark, double alpha)
 {
-    const double w = width();
-    cairo_pattern_t *g = cairo_pattern_create_linear(0, 0, 0, TOPBAR_H + 24);
-    cairo_pattern_add_color_stop_rgba(g, 0, app.c.backing[0], app.c.backing[1], app.c.backing[2], 0.80 * a);
-    cairo_pattern_add_color_stop_rgba(g, 0.6, app.c.backing[0], app.c.backing[1], app.c.backing[2], 0.42 * a);
-    cairo_pattern_add_color_stop_rgba(g, 1, app.c.backing[0], app.c.backing[1], app.c.backing[2], 0);
-    cairo_rectangle(cr, 0, 0, w, TOPBAR_H + 24);
+    cairo_pattern_t *g = cairo_pattern_create_linear(0, y_clear, 0, y_dark);
+    for (int i = 0; i <= 12; ++i) {
+        const double t = i / 12.0;
+        cairo_pattern_add_color_stop_rgba(g, t, 0, 0, 0, alpha * t * t * (3 - 2 * t));
+    }
+    cairo_rectangle(cr, 0, fmin(y_clear, y_dark), width(), fabs(y_dark - y_clear));
     cairo_set_source(cr, g);
     cairo_fill(cr);
     cairo_pattern_destroy(g);
+}
+
+static void draw_topbar(cairo_t *cr, double a)
+{
+    const double w = width();
+    scrim(cr, TOP_SCRIM, 0, 0.55 * a);
     if (!count()) return;
 
     char meta[128] = "";
@@ -833,21 +846,15 @@ static void draw_topbar(cairo_t *cr, double a)
 
 static void draw_strip(cairo_t *cr, double a)
 {
-    const double w = width(), top = strip_top();
-    /* Backing with a soft top fade. */
-    const double fade = 30;
-    cairo_pattern_t *g = cairo_pattern_create_linear(0, top - fade, 0, height());
-    const double total = STRIP_H + fade;
-    const double *b = app.c.backing;
-    cairo_pattern_add_color_stop_rgba(g, 0, b[0], b[1], b[2], 0);
-    cairo_pattern_add_color_stop_rgba(g, fade / total, b[0], b[1], b[2], app.c.backing_alpha * 0.82 * a);
-    cairo_pattern_add_color_stop_rgba(g, 1, b[0], b[1], b[2], app.c.backing_alpha * a);
-    cairo_rectangle(cr, 0, top - fade, w, total);
-    cairo_set_source(cr, g);
-    cairo_fill(cr);
-    cairo_pattern_destroy(g);
-
-    const double ox = w / 2, oy = strip_row_y();
+    const double w = width(), oy = strip_row_y(), ox = w / 2;
+    scrim(cr, height() - BOTTOM_SCRIM, height(), 0.65 * a);
+    /* Tiles go into a group masked by a horizontal ramp, so the strip
+     * dissolves towards the window edges instead of being cut by them. */
+    const double band = app.sp.tile_h / 2 + 8;
+    cairo_save(cr);
+    cairo_rectangle(cr, 0, oy - band, w, 2 * band);
+    cairo_clip(cr);
+    cairo_push_group(cr);
     for (int i = 0; i < app.item_count; ++i) {
         const StripItem *it = &app.items[i];
         const double x = ox + it->cx - it->w / 2, y = oy - it->h / 2;
@@ -901,6 +908,17 @@ static void draw_strip(cairo_t *cr, double a)
             cairo_stroke(cr);
         }
     }
+    cairo_pop_group_to_source(cr);
+    cairo_pattern_t *mask = cairo_pattern_create_linear(0, 0, w, 0);
+    for (int i = 0; i <= 16; ++i) {
+        const double x = w * STRIP_EDGE * i / 16.0;
+        const double e = strip_edge_alpha(x - ox, ox, STRIP_EDGE);
+        cairo_pattern_add_color_stop_rgba(mask, x / w, 0, 0, 0, e);
+        cairo_pattern_add_color_stop_rgba(mask, 1 - x / w, 0, 0, 0, e);
+    }
+    cairo_mask(cr, mask);
+    cairo_pattern_destroy(mask);
+    cairo_restore(cr);
 }
 
 static void layout_strip(void)

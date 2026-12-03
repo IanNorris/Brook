@@ -7,7 +7,7 @@ StripParams strip_default_params(void)
 {
     StripParams p = {
         .tile_w = 128.0, .tile_h = 96.0, .gap = 10.0,
-        .scale_min = 0.42, .scale_step = 0.16,
+        .scale_floor = 0.40, .scale_sigma = 2.4,
         .alpha_min = 0.35, .alpha_step = 0.12,
     };
     return p;
@@ -15,8 +15,8 @@ StripParams strip_default_params(void)
 
 double strip_scale(const StripParams *p, double d)
 {
-    const double s = 1.0 - p->scale_step * fabs(d);
-    return s > p->scale_min ? s : p->scale_min;
+    const double u = d / p->scale_sigma;
+    return p->scale_floor + (1.0 - p->scale_floor) * exp(-u * u);
 }
 
 double strip_alpha(const StripParams *p, double d)
@@ -25,14 +25,21 @@ double strip_alpha(const StripParams *p, double d)
     return a > p->alpha_min ? a : p->alpha_min;
 }
 
-/* Integral of max(m, 1 - k*x) over [0, t], t >= 0. */
+/* Integral of the bell scale over [0, t], t >= 0 (closed form via erf). */
 static double scale_integral(const StripParams *p, double t)
 {
-    const double m = p->scale_min, k = p->scale_step;
-    if (k <= 0.0) return t;
-    const double knee = (1.0 - m) / k;
-    if (t <= knee) return t - 0.5 * k * t * t;
-    return knee - 0.5 * k * knee * knee + m * (t - knee);
+    const double f = p->scale_floor, s = p->scale_sigma;
+    return f * t + (1.0 - f) * s * 0.886226925452758 /* sqrt(pi)/2 */ * erf(t / s);
+}
+
+double strip_edge_alpha(double x, double half_width, double edge)
+{
+    const double ramp = 2.0 * half_width * edge;
+    if (ramp <= 0.0) return 1.0;
+    double t = (half_width - fabs(x)) / ramp;
+    if (t <= 0.0) return 0.0;
+    if (t >= 1.0) return 1.0;
+    return t * t * (3.0 - 2.0 * t);
 }
 
 double strip_offset(const StripParams *p, double d)
