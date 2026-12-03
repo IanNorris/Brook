@@ -746,6 +746,14 @@ extern "C" uint64_t g_nmiStackBase = 0;
 // inline-asm symbol references resolve at link time.
 extern "C" volatile uint8_t g_tlbNmiActive;
 extern "C" void TlbNmiFlushRecord(uint64_t cpuIdx);
+extern "C" uint8_t g_hardLockupNmiRequested;
+extern "C" void HardLockupNmi(uint64_t cpu, const uint64_t* frame, uint64_t rbp);
+
+extern "C" void BrookRuntimeNmi(uint64_t cpu, const uint64_t* frame, uint64_t rbp)
+{
+    if (__atomic_load_n(&g_tlbNmiActive, __ATOMIC_ACQUIRE)) TlbNmiFlushRecord(cpu);
+    if (__atomic_load_n(&g_hardLockupNmiRequested, __ATOMIC_ACQUIRE)) HardLockupNmi(cpu, frame, rbp);
+}
 
 // C recorder called from the naked NMI asm. Plain integer stores only (no locks,
 // no SSE) so it is safe to call from NMI/IST context. Bounds-checked so a wild
@@ -768,10 +776,11 @@ __asm__(
     "PanicNmiHandlerAsm:\n"
     "    cmpl $0, g_panicHaltActive(%rip)\n"
     "    jne .Lnmi_panic\n"
-    // Not a panic NMI. Is the TLB epoch barrier escalating (BRO-179)? If so,
-    // service this CPU's epoch flush; otherwise it is a spurious NMI — return.
+    // Non-panic NMI: dispatch only when a known runtime source may claim it.
     "    cmpb $0, g_tlbNmiActive(%rip)\n"
-    "    jne .Lnmi_tlb\n"
+    "    jne .Lnmi_runtime\n"
+    "    cmpb $0, g_hardLockupNmiRequested(%rip)\n"
+    "    jne .Lnmi_runtime\n"
     "    iretq\n"
     ".Lnmi_panic:\n"
     // --- panic path: never returns, free to clobber ---
@@ -791,12 +800,9 @@ __asm__(
     "    cli\n"
     "    hlt\n"
     "    jmp .Lnmi_spin\n"
-    ".Lnmi_tlb:\n"
-    // --- BRO-179 epoch-service path: RETURNS, so it MUST preserve the interrupted
-    // context. NMI entry saves no GPRs, so save every caller-saved reg the C call
-    // may clobber, plus rbp (used below as the stack-realign anchor). The handler
-    // does only mov cr3 + an aligned atomic store to an always-mapped array; it
-    // cannot fault, so it cannot prematurely unmask NMI / re-enter the IST stack.
+    ".Lnmi_runtime:\n"
+    // The returning path must preserve all caller-saved registers. Recover the
+    // interrupted frame and RBP without assuming the interrupted GS is kernel GS.
     "    push %rax\n"
     "    push %rcx\n"
     "    push %rdx\n"
@@ -811,13 +817,15 @@ __asm__(
     // (10 pushes * 8). Derive from the IST RSP, NOT %gs (NMI may land on user GS).
     "    movq %rsp, %rax\n"
     "    addq $80, %rax\n"
+    "    movq %rax, %rsi\n"          // interrupted frame
+    "    movq %rbp, %rdx\n"          // interrupted RBP
     "    subq g_nmiStackBase(%rip), %rax\n"
     "    shrq $12, %rax\n"
     "    movq %rax, %rdi\n"             // arg1 = cpu index
     "    movq %rsp, %rbp\n"             // anchor original rsp
     "    andq $-16, %rsp\n"            // 16-byte align for the SysV call
     "    cld\n"
-    "    call TlbNmiFlushRecord\n"
+    "    call BrookRuntimeNmi\n"
     "    movq %rbp, %rsp\n"             // restore pre-align rsp
     "    pop %rbp\n"
     "    pop %r11\n"

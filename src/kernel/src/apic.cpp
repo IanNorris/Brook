@@ -2,6 +2,7 @@
 #include "ioapic_route_policy.h"
 #include "apic.h"
 #include "stall_watch.h"
+#include "hard_lockup.h"
 extern "C" void PlatformPowerResetWatchdogTick(uint64_t now);
 #include "boot_timing.h"
 #include "idt.h"
@@ -469,6 +470,7 @@ extern "C" void LapicTimerHandlerInner(uint64_t interruptedRip, uint64_t interru
     const auto peerProbe=TimerIrqArrivalsObserve(interruptedRip,interruptedCs);
     const auto timerProbe=TimerWakeTimingBegin(interruptedRip,interruptedCs);
     LapicWrite(LapicReg::EOI, 0);
+    if (__atomic_load_n(&g_hardLockupNmiRequested, __ATOMIC_RELAXED)) HardLockupTick();
     brook::StallWatchTick(interruptedRip);
     if (SmpCurrentCpuIndex() == 0) SerialDeferredDrain();
 
@@ -816,6 +818,14 @@ void ApicGetTscKhzSamples(uint32_t (&samples)[5])
 {
     for (unsigned i = 0; i < 5; ++i) samples[i] = g_tscKhzSamples[i];
 }
+
+uint8_t ApicWatchdogMaxLvt()
+{
+    return g_lapicVirt ? static_cast<uint8_t>(LapicRead(LapicReg::VERSION) >> 16) : 0;
+}
+
+uint32_t ApicWatchdogLvt() { return LapicRead(LapicReg::LVT_PERF); }
+void ApicSetWatchdogLvt(uint32_t value) { LapicWrite(LapicReg::LVT_PERF, value); }
 
 uint32_t ApicGetTimerTicksPerMs()
 {

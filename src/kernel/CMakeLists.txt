@@ -452,6 +452,7 @@ add_executable(kernel
     src/boot_timing.cpp
     src/apic.cpp
     src/stall_watch.cpp
+    src/hard_lockup.cpp
     src/lock_watch.cpp
     src/tlb_test.cpp
     src/tty.cpp
@@ -762,6 +763,7 @@ set_source_files_properties(
     src/tsc_clock.cpp
     src/apic.cpp
     src/stall_watch.cpp
+    src/hard_lockup.cpp
     src/lock_watch.cpp
     "${BROOK_ROOT}/src/shared/src_km/serial.cpp"
     src/tlb_test.cpp

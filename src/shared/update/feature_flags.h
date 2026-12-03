@@ -113,6 +113,8 @@ inline constexpr Flag kFlags[] = {
     // Runtime: `sched wake-idle on|off`.
     {"sched-wake-idle", "Wake threads on an idle core (SMT-aware) and pull queued work to idle CPUs at once",
      Phase::Boot, Platform::Any, Kind::Switch, "on", nullptr, nullptr, 0},
+    {"nmi-hard-lockup", "Capture stalled CPUs with the NMI watchdog",
+     Phase::Boot, Platform::Any, Kind::Switch, "off", nullptr, nullptr, 0},
     {"scheduler-policy", "Boot scheduler policy (requires the EEVDF module for eevdf)",
      Phase::Boot, Platform::Nvidia, Kind::Choice, "eevdf", nullptr, "rr|eevdf", 0},
     {"nv-glass-vblank-clock", "Phase-lock Wayland frame ticks to NVIDIA Glass flip feedback",

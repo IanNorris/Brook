@@ -1,4 +1,5 @@
 #include "stall_watch.h"
+#include "hard_lockup.h"
 #include "smp.h"
 #include "process.h"
 #include "scheduler.h"
@@ -82,6 +83,7 @@ void Watcher(void*) {
         const char* t = __atomic_exchange_n(&g_trigger, static_cast<const char*>(nullptr), __ATOMIC_ACQ_REL);
         if (late > 500) Dump("watcher woke late", late);
         else if (t) Dump(t, late);
+        HardLockupHarvest();
         LockWatchReport();
     }
 }

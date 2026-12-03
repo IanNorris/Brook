@@ -17,6 +17,7 @@
 #include "vfs.h"
 #include "../../shared/inc_um/crash_dump.h"
 #include "apic.h"
+#include "hard_lockup.h"
 #include "smp.h"
 #include "compositor.h"
 #include "ksym_addrs.h"
@@ -948,6 +949,7 @@ extern "C" void HandleExceptionFull(FullExceptionFrame* ef, uint64_t vector,
                                     brook::FxsaveArea* entryFp)
 {
     int mappingSignal=0,mappingSignalCode=0;
+    if (vector == 13 && !(ef->cs & 3) && brook::HardLockupProbeFault(ef->rip, ef->rip)) return;
     // The assembly stub has already done SWAPGS if needed.
     __asm__ volatile("cli");
     // Nested, recoverable faults while resolving or diagnosing this exception

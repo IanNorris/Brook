@@ -1,3 +1,4 @@
+#include "hard_lockup.h"
 #include "session_lock.h"
 #include "debug_hardware.h"
 #include "agent_status.h"
@@ -2513,6 +2514,42 @@ bool DebugHardwareHandleCommand(const char* command,uint32_t length){
         r.text(",");r.field("retry_ms",view.retryMs);
         r.text(",\"accepted\":");r.text(accepted?"true":"false");
         r.text("}\n");r.send();return true;
+    }
+#endif
+#if defined(BROOK_BRIDGE_V3) && !defined(BROOK_HOST_TEST)
+    constexpr char hardLockupPrefix[] = "bridge hardware hard-lockup last ";
+    if (Prefix(command, hardLockupPrefix)) {
+        if (!DebugChannelReplyAuthenticated()) {
+            DebugChannelSend("{\"hard_lockup_error\":\"Authenticated operator required\"}\n");
+            return true;
+        }
+        const char* tail = command + sizeof(hardLockupPrefix) - 1;
+        uint32_t cpu = 0;
+        if (!Decimal(tail, cpu) || *tail || cpu >= SmpGetCpuCount()) {
+            DebugChannelSend("{\"hard_lockup_error\":\"Expected an online CPU index\"}\n");
+            return true;
+        }
+        HardLockupSnapshot sample{};
+        const bool present = HardLockupRead(cpu, sample);
+        Reply r;
+        r.text("{\"hard_lockup_api\":1,\"present\":"); r.text(present ? "true" : "false");
+        r.text(","); r.field("cpu", cpu);
+        if (present) {
+            r.text(","); r.field("sequence", sample.sequence);
+            r.text(","); r.field("rip", sample.rip);
+            r.text(","); r.field("rsp", sample.rsp);
+            r.text(","); r.field("rbp", sample.rbp);
+            r.text(","); r.field("flags", sample.flags);
+            r.text(","); r.field("tsc", sample.tsc);
+            r.text(","); r.field("ticks", sample.ticks);
+            r.text(",\"frames\":[");
+            for (unsigned i = 0; i < sample.frames; ++i) {
+                if (i) r.text(",");
+                r.number(sample.trace[i]);
+            }
+            r.text("]");
+        }
+        r.text("}\n"); r.send(); return true;
     }
 #endif
     constexpr char backlightPrefix[]="bridge hardware backlight ";

@@ -25,6 +25,7 @@ namespace LapicReg {
     static constexpr uint32_t SVR            = 0x0F0;  // Spurious Interrupt Vector
     static constexpr uint32_t ICR_LO         = 0x300;  // Interrupt Command (low)
     static constexpr uint32_t ICR_HI         = 0x310;  // Interrupt Command (high)
+    static constexpr uint32_t LVT_PERF       = 0x340;
     static constexpr uint32_t LVT_TIMER      = 0x320;  // LVT Timer entry
     static constexpr uint32_t TIMER_INIT_CNT = 0x380;  // Timer Initial Count
     static constexpr uint32_t TIMER_CUR_CNT  = 0x390;  // Timer Current Count
@@ -60,6 +61,9 @@ extern "C" uint8_t ApicGetId();
 uint32_t ApicGetTimerTicksPerMs();
 // Boot CPU TSC rate (median of the LAPIC calibration PIT windows), 0 if unknown.
 uint32_t ApicGetTscKhz();
+uint8_t ApicWatchdogMaxLvt();
+uint32_t ApicWatchdogLvt();
+void ApicSetWatchdogLvt(uint32_t value);
 
 // Adjust LAPIC periodic timer rate. `observedTicksPerSec` is ISR increments
 // observed in the last real wall-clock second (measured against CMOS RTC).

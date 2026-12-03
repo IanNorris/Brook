@@ -44,6 +44,7 @@ namespace brook { void LifecycleChannelConfigure(); void LifecycleChannelStart()
 #include "memory/pageable_memory.h"
 #include "acpi.h"
 #include "apic.h"
+#include "hard_lockup.h"
 #include "input.h"
 #include "keyboard.h"
 #include "ksymtab.h"
@@ -779,6 +780,13 @@ __attribute__((noreturn)) static void KernelMainBody(brook::BootProtocol* bootPr
         KernelPanic("initrd: hardware update key policy failed (%d)",keyPolicy);
     brook::BootFeaturesInspect();
     {
+        constexpr char feature[] = "nmi-hard-lockup";
+        const auto request = brook::BootFeatureOverride(feature);
+        const bool enabled = brook::features::Matches(request, "on");
+        brook::HardLockupConfigure(enabled);
+        if (request.data && !enabled) brook::BootFeatureApplied(feature);
+    }
+    {
         constexpr char flag[] = "sched-yield-native";
         const auto request = brook::BootFeatureOverride(flag);
         const bool enabled = brook::features::Matches(request, "on");
@@ -1422,6 +1430,9 @@ __attribute__((noreturn)) static void KernelMainBody(brook::BootProtocol* bootPr
         // RTX DP sink idle-off (gated by /etc/dp-idle-seconds or bridge command).
         brook::DpIdleStart();
         brook::StallWatchStart();   // per-CPU timer stamps; dumps on a >500 ms watcher stall
+#if defined(BROOK_REGISTER_TEST_HOOKS)
+        brook::HardLockupQemuSelfTestStart();
+#endif
 #if defined(BROOK_NV_DISPLAY)
         // RTX head-0 flip presentation (gated by /etc/nv-display). Not on a headless boot:
         // with no GOP nothing is lit and the display engine is left alone (no GSP autostart).
