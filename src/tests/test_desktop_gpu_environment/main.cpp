@@ -1,4 +1,5 @@
 #include "desktop_gpu_environment.h"
+#include "desktop_steam_environment.h"
 #include <cassert>
 #include <cstring>
 #include <map>
@@ -77,8 +78,31 @@ static bool has(const char* const* env,const char* value) {
     for(;*env;++env)if(!std::strcmp(*env,value))return true;
     return false;
 }
+static void SteamEnvironment() {
+    assert(BrookSteamLaunchPath("/nix/profile/bin/brook-steam"));
+    assert(BrookSteamLaunchPath("/nix/profile/bin/brook-steam-soft"));
+    assert(BrookSteamLaunchPath(
+        "/nix/store/sb0zh4yd9g78yrvkc6y0fgspjhk91dss-brook-steam-launcher-int30a/bin/brook-steam"));
+    assert(!BrookSteamLaunchPath("/nix/profile/bin/hardware-login1"));
+    assert(!BrookSteamLaunchPath("/nix/profile/bin/brook-steam-check"));
+    assert(!BrookSteamLaunchPath("/data/home/bin/brook-steam"));
+    assert(!BrookSteamLaunchPath("/nix/store/too-short-brook-steam-launcher/bin/brook-steam"));
+    assert(!BrookSteamLaunchPath(
+        "/nix/store/sb0zh4yd9g78yrvkc6y0fgspjhk91dss-brook-steam-launcher-spoof/bin/brook-steam-helper"));
+
+    const char* otherSystemBus = "DBUS_SYSTEM_BUS_ADDRESS=unix:path=/tmp/user-bus";
+    const char* sessionBus = "DBUS_SESSION_BUS_ADDRESS=unix:path=/tmp/brook-session-bus";
+    const char* env[] = {"HOME=/data/home", BrookDesktopSystemBus, sessionBus,
+                         otherSystemBus, BrookDesktopSystemBus};
+    assert(DropBrookSteamSystemBus(env, 5) == 3);
+    assert(std::strcmp(env[0], "HOME=/data/home") == 0);
+    assert(env[1] == sessionBus && env[2] == otherSystemBus);
+    assert(DropBrookSteamSystemBus(env, 3) == 3);
+    assert(DropBrookSteamSystemBus(nullptr, 0) == 0);
+}
 int main() {
     StoreTrust();
+    SteamEnvironment();
     constexpr const char* base[]={"HOME=/home/test","MESA_LOADER_DRIVER_OVERRIDE=virtio_gpu",
         "VK_DRIVER_FILES=/mesa/virtio.json","LIBGL_DRIVERS_PATH=/mesa/dri",
         "GBM_BACKENDS_PATH=/mesa/gbm","__EGL_VENDOR_LIBRARY_DIRS=/mesa/egl",

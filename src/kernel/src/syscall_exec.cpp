@@ -9,6 +9,7 @@
 #include "gpu_window_peer_retirement.h"
 #include "syscall.h"
 #include "busybox_applets.h"
+#include "desktop_steam_environment.h"
 #include "cpu.h"
 #include "exec_limits.h"
 #include "exec_image.h"
@@ -272,6 +273,8 @@ resolve_path:
 
     // Keep the original lookup spelling for script argv, but record the final
     // ELF's resolved location (including a shebang interpreter's symlinks).
+    if (BrookSteamLaunchPath(lookupPath) || BrookSteamLaunchPath(newExePath))
+        envc = DropBrookSteamSystemBus(kEnvp, envc);
     uint32_t newExeLen = strlen(newExePath);
 
     ExecutableImage image{};

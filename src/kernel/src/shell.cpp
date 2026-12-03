@@ -47,6 +47,7 @@
 #include "sync/kmutex.h"
 #include "gpu_app.h"
 #include "desktop_gpu_environment.h"
+#include "desktop_steam_environment.h"
 #include "boot_features.h"
 #include "gpu_presentation_policy.h"
 #include "intel_bdw_scanout.h"
@@ -252,7 +253,7 @@ static constexpr const char* g_defaultEnvp[] = {
     "NO_AT_BRIDGE=1",
     // Desktop startup owns this Brook-user service outside app launch lineages.
     "DBUS_SESSION_BUS_ADDRESS=unix:path=/tmp/brook-session-bus",
-    "DBUS_SYSTEM_BUS_ADDRESS=unix:path=/run/user/brook-system-bus",
+    BrookDesktopSystemBus,
     // Reduced GIMP plugin trees are optional image assets. Legacy lite
     // scenarios select them through an explicit gimprc; ordinary package
     // launches must use the package's own plugin directory.
@@ -638,7 +639,8 @@ static int SpawnProcess(const char* path, int argc, const char* const* argv,
                              uint32_t gidOverride = CredentialUnchanged,
                              bool strace = false, bool straceErrors = false,
                              bool quiet = false, bool trackLaunch = true, bool service = false,
-                             bool consoleOutput = false, bool guardedDesktopBoot = false)
+                             bool consoleOutput = false, bool guardedDesktopBoot = false,
+                             const char* initialPath = nullptr)
 {
     if(!ShutdownLaunchAllowed()) {
         KPrintf("shell: shutdown in progress\n");return -108;
@@ -687,6 +689,10 @@ static int SpawnProcess(const char* path, int argc, const char* const* argv,
         if (defaults[i] && StrEq(defaults[i], "USER=root")) launchEnv[i] = userEnv;
         if (defaults[i] && StrEq(defaults[i], "LOGNAME=root")) launchEnv[i] = loginEnv;
         if (defaults[i] && StrEq(defaults[i], "XCURSOR_SIZE=24")) launchEnv[i] = cursorSize;
+    }
+    if (BrookSteamLaunchPath(initialPath ? initialPath : path)) {
+        envc = DropBrookSteamSystemBus(launchEnv, envc);
+        launchEnv[envc] = nullptr;
     }
     Process* proc = ProcessCreateExecutable(image, argc, argv,
                                    envc, launchEnv, nullptr, uid, gid);
@@ -1422,11 +1428,12 @@ static int ExecCommand(int argc, const char* const* argv, bool guardedDesktopBoo
             for (int i = 1; i < effArgc && i < 31; ++i)
                 newArgv[i] = effArgv[i];
             return SpawnProcess(shebangPath, effArgc, newArgv, uidOverride, gidOverride,
-                                strace, straceErrors, quiet, !runOnce, service, consoleOutput);
+                                strace, straceErrors, quiet, !runOnce, service, consoleOutput,
+                                false, resolved);
         }
         return SpawnProcess(shebangPath, effArgc, effArgv, uidOverride, gidOverride,
                             strace, straceErrors, quiet, !runOnce, service, consoleOutput,
-                            guardedDesktopBoot && StrEq(argv[pathIdx], "/boot/INTLWL.ELF"));
+                            guardedDesktopBoot && StrEq(argv[pathIdx], "/boot/INTLWL.ELF"), resolved);
     }
 
     // Built-in: wait — block until all user processes finish
@@ -2081,6 +2088,7 @@ Process* ShellCreateDebugJob(int argc, const char* const* argv, const char* cwd,
         if (!replaced) launchEnv[n++]=value;
     }
     for (int i=0;i<envc;++i) launchEnv[n++]=env[i];
+    if (BrookSteamLaunchPath(argv[0])) n = DropBrookSteamSystemBus(launchEnv, n);
     ExecutableImage image{};Vnode* vnode=nullptr;char executable[256];
     int result=VfsOpenExecutable(paths[depth],&vnode,executable,sizeof(executable));
     if (!result) result=ReadExecutableImage(vnode,&image);
