@@ -323,8 +323,16 @@ static int receive(const char* boot, const char* tx, int loader) {
     if (gate_status(&status) || (!BrookStickSlotValid(status.running_location) && status.running_location != 4)) {
         disarm(); result = 12; goto done;
     }
-    /* The running pair is the known-good one: PREV is rebuilt from it only
-     * when it is the root set; when it already is PREV/ it is kept. */
+    /* Older kernels can re-arm read-only only while the running pair remains
+     * on disk. Refuse before writing a set that would discard that pair. */
+    if (!loader && status.version < BROOK_BOOT_STICK_READBACK_VERSION &&
+        status.running_location == BROOK_STICK_ROOT && status.trial == BROOK_STICK_TRIAL_STARTED) {
+        disarm();
+        (void)send_line("{\"state\":\"failed\",\"code\":23,\"step\":\"kernel lacks same-volume readback\","
+                        "\"storage_modified\":false}\n");
+        result = 23;
+        goto done;
+    }
     if (loader) {
         result = RtxStageLoader(BROOK_BOOT_STICK_MOUNT, &m, files[RTX_LOADER]);
         if (result) snprintf(receipt.failed_step, sizeof(receipt.failed_step), "stage loader candidate");
@@ -334,14 +342,23 @@ static int receive(const char* boot, const char* tx, int loader) {
         if (result == 1 && BrookStickSlotValid(status.running_location))
             result = RtxApply(BROOK_BOOT_STICK_MOUNT, &m, files, (int)status.running_location, &receipt);
     }
-    const int disarmed = disarm();
+    const int dedicated_readback = !result && status.version >= BROOK_BOOT_STICK_READBACK_VERSION;
+    int disarmed = 0;
+    int readback = -1;
+    if (dedicated_readback) readback = arm(BROOK_BOOT_STICK_READBACK);
+    else {
+        disarmed = disarm();
+        if (!result && !disarmed) readback = arm(BROOK_BOOT_STICK_RO);
+    }
     int verified = 0;
-    if (!result && !disarmed && !arm(BROOK_BOOT_STICK_RO)) {
+    if (!readback) {
         /* Fresh read-only mount: every byte comes back from the stick. */
         if (loader) verified = RtxVerifyLoader(BROOK_BOOT_STICK_MOUNT, &m) == RTX_OK;
         else if (receipt.catalog_id) verified = !catalog_verify_install(&m, receipt.catalog_id);
         else verified = RtxVerifyInstalled(BROOK_BOOT_STICK_MOUNT, &m) == RTX_OK;
-        if (disarm()) verified = 0;
+    }
+    if (dedicated_readback || !readback) {
+        if (disarm()) { disarmed = -1; verified = 0; }
     }
     if (result || disarmed || !verified) {
         fprintf(stderr, "HWRTXUP_INSTALL_FAILED code=%d step=%s disarm=%d verified=%d\n", result,

@@ -90,8 +90,7 @@ static inline int RtxReadSlots(const char* root, RtxSlots* slots) {
             uint64_t bytes = 0;
             RtxPath(path, sizeof(path), root, run ? "TRIAL.RUN" : "TRIAL.BIN", NULL);
             uint8_t* marker = RtxReadFile(path, BROOK_STICK_PAYLOAD_ID_BYTES, &bytes);
-            const char* id = BrookStickSetPayloadId(slots->sets[0]);
-            if (marker && bytes == strlen(id) && !memcmp(marker, id, (size_t)bytes))
+            if (BrookStickTrialMatches(marker, bytes, slots->sets[0]))
                 BrookUpdateHash(slots->sets[0], BROOK_STICK_SET_BYTES, slots->journal + 120);
             free(marker);
         }
@@ -211,21 +210,26 @@ static inline int RtxArchiveRoot(const char* root, unsigned archive) {
     return 0;
 }
 
-/* Work out retention without touching disk. Preserve the booted pair,
- * the newest confirmed set and the pin. Refuse if those are three
+/* Work out retention without touching disk. Preserve the booted pair if
+ * confirmed, the newest confirmed set and the pin. Refuse if those are three
  * distinct sets. Prefer a second confirmed set when there is space. */
 static inline int RtxPlanTrial(const char* root, RtxSlots* slots, unsigned running,
                               unsigned* archive, const uint8_t pending[32]) {
     uint8_t* j = slots->journal;
     const unsigned pin = j[19];
-    if (!BrookStickSlotValid(running) || !RtxConfirmed(slots, running)) return -1;
+    if (!BrookStickSlotValid(running)) return -1;
+    const int runningTrial = running == BROOK_STICK_ROOT &&
+        BrookStickSlotBound(j + 120, slots->sets[0]);
+    if (!runningTrial && !RtxConfirmed(slots, running)) return -1;
     for (unsigned slot = 1; slot <= BROOK_STICK_SLOTS_COUNT; ++slot) {
         if (!BrookStickSlotRank(j, slot)) continue;
         if (RtxConfirmed(slots, slot) && RtxVerifySlot(root, slot, slots->sets[slot - 1])) continue;
         if (slot == running || slot == pin) return -1;
         RtxForget(j, slot);
     }
-    unsigned keep = (1u << running) | (1u << j[16]);
+    if (!j[16]) return -1;
+    unsigned keep = 1u << j[16];
+    if (!runningTrial) keep |= 1u << running;
     if (pin) keep |= 1u << pin;
     const unsigned mandatory = keep & (keep - 1);
     if (mandatory & (mandatory - 1)) return -1;

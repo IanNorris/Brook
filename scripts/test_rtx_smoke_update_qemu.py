@@ -11,6 +11,9 @@ partition GUID), and writable AHCI/NVMe/virtio fixture disks. Scenarios:
             the loader's trial state, confirm, check PREV/ holds A.
   fallback  push B, restart (trial boot of B), restart again without
             confirming: the loader must boot PREV/ (set A); confirm refused.
+  replace-trial
+            push and boot B without confirming, replace it with C, then
+            exhaust C's trial and verify the loader returns to A.
   label     same image with the FAT label changed to BROOK_RTY: the kernel
             gate refuses and the stick is unchanged.
 
@@ -131,7 +134,6 @@ def scenario(args, base, name):
     disks = make_fixture_disks(base)
     keep = {**disks, 'other_stick': other}
     before = {k: sha(p) for k, p in keep.items()}
-    stick_before = sha(stick)
     names = list(tool.NAMES)
     result = {'scenario': name}
     vm = Vm(base, stick, other, disks)
@@ -146,6 +148,9 @@ def scenario(args, base, name):
         run = tool.Run(bridge, None)
         result['boot1_status'] = run.status(session)
         assert result['boot1_status'].get('set') == 'root', result['boot1_status']
+        # The EFI loader can persist LOADER.TXT during boot. Compare from
+        # the live pre-update state so that boot-time writes are excluded.
+        stick_before = sha(stick)
         if name == 'cycle':
             blobs, manifest = tool.load_set(args.files_b)
             binary = tool.binary_manifest(blobs, manifest['payload_id'], manifest['commit'])
@@ -169,7 +174,7 @@ def scenario(args, base, name):
             assert receipt['state'] == 'refused' and receipt['job']['exit']['code'] == 23, receipt['job']
             assert 'code=5' in receipt['job']['stderr']  # BROOK_BOOT_STICK_REFUSED_LABEL
             assert 'STICK: update refused (volume is not FAT32 labelled BROOK_RTX)' in vm.text()
-        if name in ('cycle', 'fallback'):
+        if name in ('cycle', 'fallback', 'replace-trial'):
             receipt = tool.Run(bridge, base / 'push').push(session, args.files_b, args.key, vm.upload,
                                                           True, name == 'cycle', 240)
             result['push'] = {k: receipt.get(k) for k in ('state', 'update', 'new_payload_id', 'new_status',
@@ -184,7 +189,17 @@ def scenario(args, base, name):
             else:
                 assert receipt['state'] == 'new_boot_verified', receipt
                 fresh = receipt['new_session']
-                # Second restart without confirming: the trial is spent.
+                if name == 'replace-trial':
+                    replacement = tool.Run(bridge, base / 'replace-trial').push(
+                        fresh, args.files_c, args.key, vm.upload, True, False, 240)
+                    result['replacement'] = {k: replacement.get(k) for k in
+                                             ('state', 'update', 'new_payload_id', 'new_status')}
+                    assert replacement['state'] == 'new_boot_verified', replacement
+                    expected = json.loads((args.files_c / 'manifest.json').read_text())['payload_id']
+                    assert replacement['new_payload_id'] == expected, replacement
+                    assert replacement['new_status']['prev_payload'] == payload_a, replacement
+                    fresh = replacement['new_session']
+                # Restart without confirming: the installed trial is spent.
                 second = tool.Run(bridge, base / 'second-restart')
                 second.output.mkdir(mode=0o700)
                 data = bridge.load_session(fresh)
@@ -205,19 +220,20 @@ def scenario(args, base, name):
     assert all(result['untouched'].values()), result['untouched']
     files = fat_files(stick, names + ['PREV/' + n.rsplit('/', 1)[-1] for n in names] + ['TRIAL.BIN', 'TRIAL.RUN'])
     result['stick_files'] = files
-    want_b = {n: r['sha256'] for n, r in json.loads((args.files_b / 'manifest.json').read_text())['files'].items()}
+    latest = args.files_c if name == 'replace-trial' else args.files_b
+    want_latest = {n: r['sha256'] for n, r in json.loads((latest / 'manifest.json').read_text())['files'].items()}
     want_a = {n: r['sha256'] for n, r in json.loads((args.files_a / 'manifest.json').read_text())['files'].items()}
     if name == 'label':
         assert sha(stick) == stick_before, 'label scenario changed the stick'
         result['stick_unchanged'] = True
     else:
-        for n, digest in want_b.items():
+        for n, digest in want_latest.items():
             assert files[n] == (want_a[n] if n == tool.NAMES[0] else digest), (n, files[n])
         for n, digest in want_a.items():
             assert files['PREV/' + n.rsplit('/', 1)[-1]] == digest, ('PREV', n)
         assert files['TRIAL.BIN'] is None
         assert (files['TRIAL.RUN'] is None) == (name == 'cycle')
-        result['root_is_b_prev_is_a'] = True
+        result['root_is_c_prev_is_a' if name == 'replace-trial' else 'root_is_b_prev_is_a'] = True
         # Independent oracle: dosfsck on the written partition.
         part = base / 'stick-part.img'
         with stick.open('rb') as src, part.open('wb') as dst:
@@ -236,9 +252,12 @@ def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument('--files-a', type=Path, required=True); p.add_argument('--image', type=Path, required=True)
     p.add_argument('--files-b', type=Path, required=True); p.add_argument('--key', type=Path, required=True)
+    p.add_argument('--files-c', type=Path, help='replacement of the running unconfirmed set B')
     p.add_argument('--operator-seed', type=Path, required=True); p.add_argument('--output', type=Path, required=True)
-    p.add_argument('--scenario', action='append', choices=['cycle', 'fallback', 'label'])
+    p.add_argument('--scenario', action='append', choices=['cycle', 'fallback', 'replace-trial', 'label'])
     a = p.parse_args()
+    if a.scenario and 'replace-trial' in a.scenario and not a.files_c:
+        p.error('--scenario replace-trial requires --files-c')
     if subprocess.run(['pgrep', '-x', 'vmware-vmx'], stdout=subprocess.DEVNULL).returncode == 0:
         raise SystemExit('VMware is running; QEMU proof skipped')
     a.output = a.output.absolute(); a.output.mkdir(parents=True, exist_ok=False)

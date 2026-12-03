@@ -203,11 +203,11 @@ extern "C" EFI_STATUS EFIAPI EfiMain(EFI_HANDLE imageHandle, EFI_SYSTEM_TABLE* s
             }
             stickSet = updatePair = true;
         } else if (result == BootCatalogResult::Absent) {
-            bool managedStick = false;
+            bool stickRequired = false;
             stickSet = updatePair = LoadStickSet(imageHandle, systemTable->BootServices,
-                kernelData, kernelFileSize, initrdData, initrdFileSize, bootStick, managedStick);
-            if (!stickSet && managedStick)
-                Halt(EFI_SECURITY_VIOLATION, u"No verified set in the boot stick slot journal");
+                kernelData, kernelFileSize, initrdData, initrdFileSize, bootStick, stickRequired);
+            if (!stickSet && stickRequired)
+                Halt(EFI_SECURITY_VIOLATION, u"No verified boot stick fallback");
         } else {
             Halt(EFI_SECURITY_VIOLATION, u"No verified pair in the boot catalog");
         }

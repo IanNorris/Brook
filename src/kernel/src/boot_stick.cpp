@@ -251,7 +251,7 @@ int DisarmLocked()
         if (DeviceFlush(g_partition) != 0) result = -5;
         if (SetWindow(false) != 0) result = -5;
     }
-    VfsUnmount(MountPath);
+    if (!VfsUnmount(MountPath) && !result) result = -16;
     if (g_armed == BROOK_BOOT_STICK_RW && !FatFsSetBootStickWritable(g_pdrv, g_partition, false)) {
         // The window is already closed, so no write can reach the device.
         KPuts("STICK: FAT binding still writable (mount busy); USB window closed\n");
@@ -304,6 +304,28 @@ int ArmLocked(uint32_t mode)
     g_lastRefusal = 0;
     KPrintf("STICK: armed %s %s (set=%s)\n", mode == BROOK_BOOT_STICK_RW ? "read-write" : "read-only",
             part->name, SetName(g_stick.set));
+    return 0;
+}
+
+int ReadbackLocked()
+{
+    if (g_armed != BROOK_BOOT_STICK_RW) return -16;
+    Device* const previous = g_partition;
+    const uint8_t pdrv = g_pdrv;
+    // Root may have been a trial we intentionally replaced. Close its write
+    // lease and recheck partition identity; the ordinary arms still require
+    // the running payload to be present and verified.
+    if (const int result = DisarmLocked()) return result;
+    int code = 0;
+    Device* part = FindPartition(&code);
+    if (!part || part != previous)
+        return Refuse(code ? code : BROOK_BOOT_STICK_REFUSED_NO_DEVICE, "boot volume changed during update");
+    if (!LabelMatches(part)) return Refuse(BROOK_BOOT_STICK_REFUSED_LABEL, "volume label changed during update");
+    if (FatFsBoundDevice(pdrv) != part || !VfsMountConfigured(MountPath, "fatfs", pdrv, MountReadOnly))
+        return Refuse(BROOK_BOOT_STICK_REFUSED_MOUNT, "readback mount failed");
+    g_armed = BROOK_BOOT_STICK_RO;
+    g_lastRefusal = 0;
+    KPrintf("STICK: armed read-only post-update readback on %s\n", part->name);
     return 0;
 }
 
@@ -1136,6 +1158,7 @@ int BootStickIoctl(uint32_t cmd, uint64_t arg, bool (*copyOut)(uint64_t, const v
     int result = -25;
     if (cmd == BROOK_IOCTL_BOOT_STICK_ARM) {
         result = arg == BROOK_BOOT_STICK_RW && BootStickBootedTrial() && BootModuleFailed() ? -5 :
+            arg == BROOK_BOOT_STICK_READBACK ? ReadbackLocked() :
             (arg == BROOK_BOOT_STICK_RO || arg == BROOK_BOOT_STICK_RW) ? ArmLocked(uint32_t(arg)) : -22;
     } else if (cmd == BROOK_IOCTL_BOOT_STICK_DISARM) {
         result = DisarmLocked();
@@ -1161,7 +1184,7 @@ int BootStickIoctl(uint32_t cmd, uint64_t arg, bool (*copyOut)(uint64_t, const v
         else result = copyOut(arg, &catalog, sizeof(catalog)) ? 0 : -14;
     } else if (cmd == BROOK_IOCTL_BOOT_STICK_STATUS) {
         BrookBootStickStatus status{};
-        status.version = 1; status.armed = g_armed; status.set = g_stick.set; status.trial = g_stick.trial;
+        status.version = BROOK_BOOT_STICK_READBACK_VERSION; status.armed = g_armed; status.set = g_stick.set; status.trial = g_stick.trial;
         status.last_refusal = g_lastRefusal;
         status.running_location = g_runningLocation;
         __builtin_memcpy(status.partition_guid, g_stick.partitionGuid, 16);
