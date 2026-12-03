@@ -245,7 +245,12 @@ static gboolean dark(struct App *app)
     g_autofree char *theme = NULL;
     g_object_get(settings, "gtk-application-prefer-dark-theme", &prefer_dark,
                  "gtk-theme-name", &theme, NULL);
-    return prefer_dark || (theme && (g_strrstr(theme, "-dark") || g_strrstr(theme, "-Dark")));
+    const char *override = g_getenv("GTK_THEME");
+    if (override && *override) {
+        g_autofree char *variant = g_ascii_strdown(override, -1);
+        return g_str_has_suffix(variant, ":dark") || g_str_has_suffix(variant, "-dark");
+    }
+    return prefer_dark || (theme && (g_str_has_suffix(theme, "-dark") || g_str_has_suffix(theme, "-Dark")));
 }
 
 static gboolean paint_canvas(GtkWidget *widget, cairo_t *cr, gpointer opaque)
@@ -608,6 +613,8 @@ static gboolean update_theme(gpointer opaque)
         ".stress scale.horizontal highlight { background: @stress_accent; }"
         ".stress scale slider { min-width: 16px; min-height: 16px; border-radius: 50%%;"
         "  border: 0; background: @stress_accent; box-shadow: 0 1px 3px alpha(black,.4); }"
+        ".stress scale:disabled slider, .stress scale:disabled highlight {"
+        "  background: alpha(@stress_ink,.34); box-shadow: none; }"
         ".stress .metrics { border: 1px solid alpha(@stress_ink,.18); border-radius: 12px; }",
         p->accent, p->text, p->secondaryText, p->onAccent);
     gtk_css_provider_load_from_data(app->style, css, -1, NULL);
