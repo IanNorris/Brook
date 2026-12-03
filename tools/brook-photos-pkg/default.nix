@@ -18,7 +18,7 @@ pkgs.stdenv.mkDerivation {
     gdk-pixbuf-query-loaders ${pkgs.gdk-pixbuf}/$loaders/*.so ${pkgs.webp-pixbuf-loader}/$loaders/*.so > loaders.cache
     grep -q '"webp"' loaders.cache
     $CC -DPHOTOS_LOADERS_CACHE="\"$out/lib/brook-photos/loaders.cache\"" \
-       -std=c11 -O2 -Wall -Wextra -Werror -D_GNU_SOURCE photos.c loader.c strip_layout.c \
+       -std=c11 -O2 -Wall -Wextra -Werror -D_GNU_SOURCE photos.c loader.c strip_layout.c markup.c \
       $(pkg-config --cflags --libs gtk+-3.0) -lm -o brook-photos
     runHook postBuild
   '';
@@ -27,6 +27,8 @@ pkgs.stdenv.mkDerivation {
     runHook preCheck
     $CC -std=c11 -O2 -Wall -Wextra -Werror test_strip_layout.c strip_layout.c -lm -o test-strip-layout
     ./test-strip-layout
+    $CC -std=c11 -O2 -Wall -Wextra -Werror test_markup.c markup.c -lm -o test-markup
+    ./test-markup
     runHook postCheck
   '';
   installPhase = ''
