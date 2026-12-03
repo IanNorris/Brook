@@ -61,7 +61,8 @@ uint64_t SchedulerContextSwitchGeneration(unsigned cpu);
 
 // Yield the current timeslice voluntarily.
 extern "C" void SchedulerYield();
-void SchedulerUserYield();
+// syscallThread is the issuing thread when already known by the caller.
+void SchedulerUserYield(const Process* syscallThread = nullptr);
 struct UserSchedConfig;
 uint8_t SchedulerUserPiRank(const Process* task);
 enum class UserSchedChange : uint8_t { Nice, Param, Policy, Attributes };

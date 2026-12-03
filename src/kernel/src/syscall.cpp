@@ -25,6 +25,7 @@
 #include "user_copy.h"
 #include "gs_paranoid.h"
 #include "syscall_internal.h"
+#include "scheduler.h"
 #include "syscall_strace.h"
 #include "syscall_dispatch.h"
 #include "syscall_handlers.h"
@@ -49,20 +50,21 @@ using brook::CopyUserCString;
 // Must be extern "C" for the assembly call instruction.
 // ---------------------------------------------------------------------------
 
-namespace brook { int64_t SyscallDispatchInternal(uint64_t num, uint64_t a0, uint64_t a1,
+namespace brook { int64_t SyscallDispatchInternal(Process* proc, uint64_t num, uint64_t a0, uint64_t a1,
                                                    uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5); }
 
 extern "C" int64_t SyscallDispatchC(uint64_t a0, uint64_t a1, uint64_t a2,
                                       uint64_t a3, uint64_t a4, uint64_t a5)
 {
     uint64_t num;
+    brook::Process* proc;
     asm volatile("movq %%gs:120, %0" : "=r"(num));
+    // The native entry already performed SWAPGS. A blocking handler returns
+    // to this thread's stack, so proc still identifies the issuing thread.
+    asm volatile("movq %%gs:184, %0" : "=r"(proc) :: "memory");
 
-    const int64_t result = brook::SyscallDispatchInternal(num, a0, a1, a2, a3, a4, a5);
-    // Thread diagnostics: back in user mode once this returns (thread_diag.h).
-    uint64_t procPtr;
-    asm volatile("movq %%gs:184, %0" : "=r"(procPtr));
-    if (procPtr) reinterpret_cast<brook::Process*>(procPtr)->syscallEntryMs = 0;
+    const int64_t result = brook::SyscallDispatchInternal(proc, num, a0, a1, a2, a3, a4, a5);
+    if (proc) proc->syscallEntryMs = 0;
     return result;
 }
 
@@ -712,10 +714,9 @@ uint64_t SyscallGetEntryPoint()
     return reinterpret_cast<uint64_t>(&BrookSyscallDispatcher);
 }
 
-static int64_t SyscallDispatchBody(uint64_t num, uint64_t a0, uint64_t a1,
+static int64_t SyscallDispatchBody(Process* proc, uint64_t num, uint64_t a0, uint64_t a1,
                                    uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5)
 {
-    Process* proc = ProcessCurrent();
     SyscallTimingCall timing(proc?proc->pid:0,proc?proc->incarnation:0,num,a0,SyscallTimingPhase::Dispatch,num==SYS_IOCTL?a1:0);
     if (proc) {
         if (const auto* filter = SeccompLoad(proc)) {
@@ -745,6 +746,12 @@ static int64_t SyscallDispatchBody(uint64_t num, uint64_t a0, uint64_t a1,
         if (!fn2) return timing.Result(-38);
         return timing.Result(fn2(a0, a1, a2, a3, a4, a5));
     }
+    // Tracing, seccomp and paging admission above apply to yield as well.
+    if (num == SYS_SCHED_YIELD) {
+        SchedulerUserYield(proc);
+        return timing.Result(0);
+    }
+
     SyscallFn fn = (num < SYSCALL_MAX) ? g_syscallTable[num] : nullptr;
     if (!fn) {
         SerialPrintf("[syscall] FATAL-AVOIDED: pid=%u (%s) num=%lu has null/oob entry "
@@ -768,10 +775,10 @@ static uint64_t SyscallCensusOrigin(uint64_t num)
     return CompatOriginHandler;
 }
 
-int64_t SyscallDispatchInternal(uint64_t num, uint64_t a0, uint64_t a1,
+int64_t SyscallDispatchInternal(Process* proc, uint64_t num, uint64_t a0, uint64_t a1,
                                  uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5)
 {
-    const int64_t result = SyscallDispatchBody(num, a0, a1, a2, a3, a4, a5);
+    const int64_t result = SyscallDispatchBody(proc, num, a0, a1, a2, a3, a4, a5);
     // Success path: one compare. rt_sigreturn returns the restored user RAX,
     // which is not a syscall result.
     if (__builtin_expect(static_cast<uint64_t>(result) >= static_cast<uint64_t>(-4095), 0) &&
