@@ -142,7 +142,7 @@ inline bool CursorPixelsHaveAlpha(const uint32_t* pixels, uint32_t width, uint32
 
 // Built-in shapes the compositor shows away from client areas: the arrow,
 // and the resize arrows over WM frame edges and the side dock's grip.
-enum class CursorShape : uint8_t { Arrow, ResizeH, ResizeV, ResizeNwse, ResizeNesw, DockGrip };
+enum class CursorShape : uint8_t { Arrow, ResizeH, ResizeV, ResizeNwse, ResizeNesw, DockGrip, Crosshair };
 
 // The shape for resize edges (chrome_layout.h ChromeEdge* bits: 1 left,
 // 2 top, 4 right, 8 bottom).

@@ -32,7 +32,7 @@ enum class GlobalShortcutAction : uint8_t {
     LauncherPromptKey, // Enter/Escape/Tab/Left/Right for the launcher power prompt
     LauncherKey,       // any other key while the launcher is open: it takes every key
     ToggleDock,        // Super+S: open or close the side dock
-    DockFocusedWindow, // Super+Shift+S: dock the focused window, or return the page
+    DockFocusedWindow, // Super+Shift+D: dock the focused window, or return the page
     CloseDock,         // Escape while the dock is open and unpinned
     CloseWindowMenu,   // Escape while a window menu is open
     VolumeUp,          // volume keys: the desktop owns the master volume;
@@ -40,6 +40,8 @@ enum class GlobalShortcutAction : uint8_t {
     VolumeMute,
     ToggleAgentChat,
     AgentChatKey,
+    OpenSnip,          // Super+Shift+S or Shift+PrtScn: the screenshot overlay
+    SaveScreenshot,    // PrtScn: save the full screen now
 };
 
 struct GlobalShortcutResult {
@@ -64,7 +66,9 @@ struct GlobalShortcutContext {
 class GlobalShortcuts {
 public:
     static constexpr uint8_t ScEscape = 0x01, ScTab = 0x0F, ScQ = 0x10, ScE = 0x12,
-        ScP = 0x19, ScEnter = 0x1C, ScA = 0x1E, ScS = 0x1F, ScG = 0x22, ScF4 = 0x3E;
+        ScP = 0x19, ScEnter = 0x1C, ScA = 0x1E, ScS = 0x1F, ScD = 0x20, ScG = 0x22, ScF4 = 0x3E;
+    // Print Screen: evdev KEY_SYSRQ, from the PS/2 E0 37 make code and USB usage 0x46.
+    static constexpr uint8_t ScPrint = 99;
 
     static bool IsSuper(uint8_t scan) { return scan == SC_LSUPER || scan == SC_RSUPER; }
     // Shift, Ctrl, Alt and Caps Lock (set 1, both sides): state, not keys.
@@ -138,6 +142,16 @@ public:
                 return r;
             }
         }
+        if (scan == ScPrint && !alt) {
+            // Works over the launcher and any client; a held key fires once.
+            if (!Swallowed(scan))
+                r.action = (mods & INPUT_MOD_SHIFT) || super ? GlobalShortcutAction::OpenSnip
+                                                             : GlobalShortcutAction::SaveScreenshot;
+            SetSwallowed(scan, true);
+            r.deliver = false;
+            r.releasePointer = true;
+            return r;
+        }
         if (context.launcherPrompt && !super && !alt &&
             (scan == ScEscape || scan == ScEnter || scan == ScTab || scan == SC_EXT_LEFT || scan == SC_EXT_RIGHT)) {
             // The prompt owns its keys; Escape dismisses it before closing the launcher.
@@ -167,7 +181,9 @@ public:
         else if (super && scan == ScQ) r.action = GlobalShortcutAction::CloseFocusedWindow;
         else if (super && scan == ScG) r.action = GlobalShortcutAction::ToggleGlass;
         else if (super && scan == ScS)
-            r.action = (mods & INPUT_MOD_SHIFT) ? GlobalShortcutAction::DockFocusedWindow : GlobalShortcutAction::ToggleDock;
+            r.action = (mods & INPUT_MOD_SHIFT) ? GlobalShortcutAction::OpenSnip : GlobalShortcutAction::ToggleDock;
+        else if (super && scan == ScD && (mods & INPUT_MOD_SHIFT))
+            r.action = GlobalShortcutAction::DockFocusedWindow;
         if (r.action != GlobalShortcutAction::None || Swallowed(scan)) {
             // A repeat of a consumed key stays consumed (and does not re-fire
             // window actions); the release is swallowed once.

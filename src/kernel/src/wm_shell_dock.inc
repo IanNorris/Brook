@@ -8,7 +8,7 @@
 // at a time) and a resizable width, both persisted.
 //
 // D1 scope: guests only (no residents or [Dock] resident list), the icon
-// strip at the top of a left-edge sidebar, Super+S / Super+Shift+S, the pin,
+// strip at the top of a left-edge sidebar, Super+S / Super+Shift+D, the pin,
 // the edge tab. A docked window keeps running; while it is not the shown
 // page it is hidden through Window::minimized, which every compositor, hit
 // test and z-order path already skips. Explicit `docked` filters keep it out

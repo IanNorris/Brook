@@ -39,6 +39,7 @@ enum class ChromeGlyph : uint8_t {
     Temperature, Power, Restart, Bolt, ChevronRight, ChevronUp, ChevronDown,
     Search, Grid, Inbox, Pin, Trash, Folder, Sliders, Globe, Play, Doc, Brush, Pad, Spark,
     DockLeft, DockRight, Swap, Disk,
+    SnipRegion, SnipWindow, SnipScreen, // the screenshot overlay's modes
 };
 
 // Text fonts carry degree, middle dot and en dash after ASCII.

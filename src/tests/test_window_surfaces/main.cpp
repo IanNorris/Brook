@@ -1616,7 +1616,7 @@ int main() {
         for(Window* w:{&a,&b,&c})WmInputPop(w,drain,256);
         CHECK(!dockSurface(dock) && WmWorkArea(sw,sh).x==0); // nothing at rest without entries
 
-        // Super+Shift+S on the focused Chat docks it; docking opens the dock
+        // Super+Shift+D on the focused Chat docks it; docking opens the dock
         // on it, focused, so the window stays in view.
         WmSetFocus(chat);WmDockFocusedWindow();
         CHECK(a.docked && !a.minimized && a.noChrome && a.state==WindowState::Maximized && a.focused);

@@ -145,6 +145,31 @@ static void launcherTyping() {
 
 // Side dock: Super+S toggles it, Super+Shift+S docks or returns the focused
 // window, Escape hides an open unpinned dock (and is then not delivered).
+// Print Screen saves the screen; Shift (or Super) with it opens the snip
+// overlay. It works over the launcher and clients, fires once per press and
+// its release never reaches a client.
+static void printScreen() {
+    GlobalShortcuts s;
+    using G=GlobalShortcuts;
+    auto r=down(s,G::ScPrint);
+    CHECK(!r.deliver && r.releasePointer && r.action==Action::SaveScreenshot);
+    r=down(s,G::ScPrint);CHECK(!r.deliver && r.action==Action::None); // auto-repeat
+    CHECK(!up(s,G::ScPrint).deliver);
+    r=down(s,G::ScPrint,INPUT_MOD_LSHIFT);CHECK(!r.deliver && r.action==Action::OpenSnip);
+    CHECK(!up(s,G::ScPrint,INPUT_MOD_LSHIFT).deliver);
+    GlobalShortcutContext launcher{};launcher.launcherVisible=true;
+    r=down(s,G::ScPrint,0,launcher);CHECK(!r.deliver && r.action==Action::SaveScreenshot);
+    CHECK(!up(s,G::ScPrint,0,launcher).deliver);
+    // Alt+PrtScn (SysRq) is left alone.
+    r=down(s,G::ScPrint,INPUT_MOD_ALT);CHECK(r.deliver && r.action==Action::None);
+    CHECK(up(s,G::ScPrint).deliver);
+    // Super+PrtScn: a chord, so no launcher tap afterwards.
+    CHECK(!down(s,SC_LSUPER,INPUT_MOD_SUPER).deliver);
+    CHECK(down(s,G::ScPrint,INPUT_MOD_SUPER).action==Action::OpenSnip);
+    up(s,G::ScPrint);
+    CHECK(up(s,SC_LSUPER).action==Action::None);
+}
+
 static void dockKeys() {
     GlobalShortcuts s;
     using G=GlobalShortcuts;
@@ -152,10 +177,16 @@ static void dockKeys() {
     auto r=down(s,G::ScS,INPUT_MOD_SUPER);CHECK(!r.deliver && r.action==Action::ToggleDock);
     r=down(s,G::ScS,INPUT_MOD_SUPER);CHECK(!r.deliver && r.action==Action::None); // auto-repeat: once
     CHECK(!up(s,G::ScS,INPUT_MOD_SUPER).deliver);
-    r=down(s,G::ScS,INPUT_MOD_SUPER|INPUT_MOD_LSHIFT);CHECK(!r.deliver && r.action==Action::DockFocusedWindow);
-    CHECK(!up(s,G::ScS,INPUT_MOD_SUPER|INPUT_MOD_LSHIFT).deliver);
-    r=down(s,G::ScS,INPUT_MOD_SUPER|INPUT_MOD_RSHIFT);CHECK(r.action==Action::DockFocusedWindow);
-    up(s,G::ScS);
+    // Super+Shift+D docks (Super+Shift+S is the screenshot overlay).
+    r=down(s,G::ScD,INPUT_MOD_SUPER|INPUT_MOD_LSHIFT);CHECK(!r.deliver && r.action==Action::DockFocusedWindow);
+    CHECK(!up(s,G::ScD,INPUT_MOD_SUPER|INPUT_MOD_LSHIFT).deliver);
+    r=down(s,G::ScD,INPUT_MOD_SUPER|INPUT_MOD_RSHIFT);CHECK(r.action==Action::DockFocusedWindow);
+    up(s,G::ScD);
+    r=down(s,G::ScD,INPUT_MOD_SUPER);CHECK(r.deliver && r.action==Action::None); // Super+D stays the client's
+    up(s,G::ScD);
+    r=down(s,G::ScS,INPUT_MOD_SUPER|INPUT_MOD_LSHIFT);CHECK(!r.deliver && r.action==Action::OpenSnip);
+    r=down(s,G::ScS,INPUT_MOD_SUPER|INPUT_MOD_LSHIFT);CHECK(!r.deliver && r.action==Action::None); // repeat
+    CHECK(!up(s,G::ScS,INPUT_MOD_SUPER).deliver);
     CHECK(up(s,SC_LSUPER).action==Action::None); // a chord, not a launcher tap
     // Plain S reaches the client.
     r=down(s,G::ScS);CHECK(r.deliver && r.action==Action::None);CHECK(up(s,G::ScS).deliver);
@@ -243,7 +274,7 @@ static void agentChat()
 }
 
 int main() {
-    superTap();superChord();altF4();escape();launcherPrompt();launcherTyping();dockKeys();taskManager();agentChat();
+    superTap();superChord();altF4();escape();launcherPrompt();launcherTyping();dockKeys();printScreen();taskManager();agentChat();
     std::puts("global shortcuts: ok");
     return 0;
 }
