@@ -4,4 +4,5 @@ namespace brook {
 bool DebugJobHandleCommand(const char* command);
 void DebugJobsSetLaunchInhibited(bool inhibited);
 bool DebugJobsActive();
+void DebugJobsSweepUploads();
 }

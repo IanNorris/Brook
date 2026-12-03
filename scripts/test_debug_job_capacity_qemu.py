@@ -45,17 +45,62 @@ def get_output(guest, ident, stream, offset=0):
     return bytes.fromhex(reply["hex"])
 
 
+def check_upload_controls(guest, caps):
+    assert caps["upload_control_api"] == 1, caps
+    limit = caps["max_active"]
+    uploads = [secrets.token_hex(16) for _ in range(limit)]
+    for ident in uploads:
+        run(guest, "begin", ident, 128)
+        run(guest, "put", ident, 0, "ab" * 64)
+    expect_error("Job capacity exceeded", guest, "begin", secrets.token_hex(16), 128)
+    rows = run(guest, "uploads")["uploads"]
+    assert {row["job_id"] for row in rows} == set(uploads), rows
+    assert all(row["received"] == 64 for row in rows), rows
+    cancelled = uploads.pop()
+    assert run(guest, "cancel-upload", cancelled)["state"] == "cancelled"
+    expect_error("Job result expired", guest, "begin", cancelled, 128)
+    replacement = secrets.token_hex(16)
+    assert run(guest, "begin", replacement, 128)["state"] == "uploading"
+    stale = "bridge job uploads " + "0" * 32
+    try:
+        guest.query(stale)
+    except RuntimeError as error:
+        assert str(error) == "Stale guest boot", error
+    else:
+        raise AssertionError("accepted stale upload list")
+
+    lease = caps["upload_idle_ms"] / 1000
+    time.sleep(lease / 2)
+    run(guest, "put", uploads[0], 0, "ab" * 64)
+    run(guest, "put", uploads[1], 64, "cd" * 64)
+    deadline = time.monotonic() + lease * .75
+    while time.monotonic() < deadline:
+        live = {row["job_id"] for row in run(guest, "uploads")["uploads"]}
+        if live == {uploads[1]}:
+            break
+        time.sleep(1)
+    else:
+        raise AssertionError(f"unexpected uploads after lease expired: {live}")
+    expect_error("Job result expired", guest, "commit", uploads[0])
+    assert run(guest, "status", uploads[1])["received"] == 128
+    assert run(guest, "cancel-upload", uploads[1])["state"] == "cancelled"
+    print("DEBUG_JOB_UPLOAD_PASS cancellation, stale boot, expiry, progress and replay")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--port", type=int, required=True)
     parser.add_argument("--executable", required=True,
                         help="guest fixture writes its first argument to stdout and stderr")
+    parser.add_argument("--upload-controls", action="store_true")
     args = parser.parse_args()
     guest = Guest(args.port)
     caps = guest.query("bridge job caps")
     assert caps["dedup_retention"] == "recent", caps
     count = caps["max_jobs"]
     assert count == 256, caps
+    if args.upload_controls:
+        check_upload_controls(guest, caps)
 
     protected, _, _ = execute(guest, args.executable, 101)
     assert get_output(guest, protected, "out", 1) == b"01"
@@ -87,6 +132,8 @@ def main():
     assert begun["state"] == "completed" and begun["received"] == len(payload), begun
     replay = run(guest, "commit", ident)
     assert replay["incarnation"] == status["incarnation"], replay
+    if args.upload_controls:
+        expect_error("Job is not uploading", guest, "cancel-upload", ident)
     assert get_output(guest, ident, "out") == str(count + 19).encode()
     expect_error("Request ID data mismatch", guest, "put", ident, 0, "ff")
     assert get_output(guest, protected, "out") == b"101"
