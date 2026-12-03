@@ -20,6 +20,7 @@
 #include "process.h"
 #include "desktop_identity.h"
 #include "scheduler.h"
+#include "syscall.h"
 #include "compositor.h"
 #include "window.h"
 #include "terminal.h"
@@ -1738,6 +1739,16 @@ static int ExecCommand(int argc, const char* const* argv, bool guardedDesktopBoo
             KPrintf("Scheduler policy: %s\n", SchedulerPolicyName());
             return 0;
         }
+        if (StrEq(argv[1], "yield-native")) {
+            if (argc > 3 || (argc == 3 && !StrEq(argv[2], "status") &&
+                             !StrEq(argv[2], "on") && !StrEq(argv[2], "off"))) {
+                KPrintf("Usage: sched yield-native [status|on|off]\n");
+                return -1;
+            }
+            const int mode = argc != 3 ? -1 : StrEq(argv[2], "on") ? 1 : StrEq(argv[2], "off") ? 0 : -1;
+            KPrintf("sched yield-native=%s\n", SyscallNativeYieldMode(mode) ? "on" : "off");
+            return 0;
+        }
         // int30p A/B: sched yield-fast|wake-idle on|off (boot features of the same name).
         if (argc >= 3 && (StrEq(argv[1], "yield-fast") || StrEq(argv[1], "wake-idle")))
         {
@@ -2103,7 +2114,7 @@ static int ExecScript(const char* path, bool guardedDesktopBoot)
             if (status >= 0) continue;
             const bool driver = argc >= 2 && StrEq(argv[0], "modload");
             const bool policy = argc >= 2 && StrEq(argv[0], "sched") &&
-                !StrEq(argv[1], "yield-fast") && !StrEq(argv[1], "wake-idle");
+                !StrEq(argv[1], "yield-fast") && !StrEq(argv[1], "wake-idle") && !StrEq(argv[1], "yield-native");
             if (StrEq(path, "/boot/INIT.RC") && (driver || policy)) {
                 if (argc == 3 && StrEq(argv[2], "--optional")) continue;
                 BootModuleRequiredFailure(driver ? "driver module" : "scheduler policy", argv[1]);

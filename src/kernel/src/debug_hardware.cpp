@@ -752,6 +752,17 @@ bool NvAuxHandle(const char* command,char* out,uint32_t cap){
     constexpr char prefix[] = "bridge hardware nv-aux ";
     if (!Prefix(command, prefix)) return false;
     const char* verb = command + sizeof(prefix) - 1;
+    if (strcmp(verb, "frame-unlock") == 0 || strcmp(verb, "frame-unlock status") == 0 ||
+        strcmp(verb, "frame-unlock on") == 0 || strcmp(verb, "frame-unlock off") == 0) {
+        if (strcmp(verb, "frame-unlock on") == 0) g_nvAuxLock.SetFrameUnlocked(true);
+        if (strcmp(verb, "frame-unlock off") == 0) g_nvAuxLock.SetFrameUnlocked(false);
+        Reply r;
+        r.text("{\"nv_aux_frame_unlock\":");
+        r.text(g_nvAuxLock.FrameUnlocked() ? "true" : "false");
+        r.text("}\n");
+        r.send();
+        return true;
+    }
     if (strcmp(verb, "lock-stats on") == 0 || strcmp(verb, "lock-stats off") == 0) {
         g_nvAuxLock.SetMeasuring(strcmp(verb, "lock-stats on") == 0);
         Reply r;

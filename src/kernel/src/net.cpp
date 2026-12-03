@@ -69,6 +69,7 @@
 #include "serial.h"
 #include "kprintf.h"
 #include "scheduler.h"
+#include "syscall.h"
 #include "process.h"
 #include "posix_timer.h"
 #include "sync/kmutex.h"
@@ -8665,6 +8666,16 @@ void DebugHandleCommand(const char* cmd, uint32_t len)
         int mode=NetStrEq(cmd,"sched kregion locked")?1:NetStrEq(cmd,"sched kregion lockfree")?0:-1;
         const bool locked=SchedulerKernelRegionLockedMode(mode);BridgeReply r;
         r.text("{\"mode\":");r.text(locked?"\"locked\"":"\"lockfree\"");r.text("}\n");r.send();
+    }
+    else if (NetStrEq(cmd, "sched yield-native on") || NetStrEq(cmd, "sched yield-native off") ||
+             NetStrEq(cmd, "sched yield-native status")) {
+        const int mode = NetStrEq(cmd, "sched yield-native on") ? 1 :
+                         NetStrEq(cmd, "sched yield-native off") ? 0 : -1;
+        BridgeReply reply;
+        reply.text("{\"yield_native\":");
+        reply.text(SyscallNativeYieldMode(mode) ? "true" : "false");
+        reply.text("}\n");
+        reply.send();
     }
     else if(StrStartsWith(cmd,"sched yield-fast ") || StrStartsWith(cmd,"sched wake-idle ") ||
             NetStrEq(cmd,"sched yield-stats") || NetStrEq(cmd,"sched yield-stats reset")){

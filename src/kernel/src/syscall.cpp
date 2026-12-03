@@ -50,6 +50,15 @@ using brook::CopyUserCString;
 // Must be extern "C" for the assembly call instruction.
 // ---------------------------------------------------------------------------
 
+namespace brook {
+static bool g_nativeYield = false;
+bool SyscallNativeYieldMode(int mode)
+{
+    if (mode >= 0) __atomic_store_n(&g_nativeYield, mode != 0, __ATOMIC_RELAXED);
+    return __atomic_load_n(&g_nativeYield, __ATOMIC_RELAXED);
+}
+}
+
 namespace brook { int64_t SyscallDispatchInternal(Process* proc, uint64_t num, uint64_t a0, uint64_t a1,
                                                    uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5); }
 
@@ -57,13 +66,15 @@ extern "C" int64_t SyscallDispatchC(uint64_t a0, uint64_t a1, uint64_t a2,
                                       uint64_t a3, uint64_t a4, uint64_t a5)
 {
     uint64_t num;
-    brook::Process* proc;
+    brook::Process* proc = nullptr;
     asm volatile("movq %%gs:120, %0" : "=r"(num));
+    const bool native = brook::SyscallNativeYieldMode(-1);
     // The native entry already performed SWAPGS. A blocking handler returns
     // to this thread's stack, so proc still identifies the issuing thread.
-    asm volatile("movq %%gs:184, %0" : "=r"(proc) :: "memory");
+    if (native) asm volatile("movq %%gs:184, %0" : "=r"(proc) :: "memory");
 
     const int64_t result = brook::SyscallDispatchInternal(proc, num, a0, a1, a2, a3, a4, a5);
+    if (!native) asm volatile("movq %%gs:184, %0" : "=r"(proc) :: "memory");
     if (proc) proc->syscallEntryMs = 0;
     return result;
 }
@@ -717,6 +728,8 @@ uint64_t SyscallGetEntryPoint()
 static int64_t SyscallDispatchBody(Process* proc, uint64_t num, uint64_t a0, uint64_t a1,
                                    uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5)
 {
+    const bool native = proc != nullptr;
+    if (!native) proc = ProcessCurrent();
     SyscallTimingCall timing(proc?proc->pid:0,proc?proc->incarnation:0,num,a0,SyscallTimingPhase::Dispatch,num==SYS_IOCTL?a1:0);
     if (proc) {
         if (const auto* filter = SeccompLoad(proc)) {
@@ -747,7 +760,7 @@ static int64_t SyscallDispatchBody(Process* proc, uint64_t num, uint64_t a0, uin
         return timing.Result(fn2(a0, a1, a2, a3, a4, a5));
     }
     // Tracing, seccomp and paging admission above apply to yield as well.
-    if (num == SYS_SCHED_YIELD) {
+    if (native && num == SYS_SCHED_YIELD) {
         SchedulerUserYield(proc);
         return timing.Result(0);
     }

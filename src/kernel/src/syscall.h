@@ -270,6 +270,9 @@ void* DevTtyDeepCopy(void* handle);
 int64_t CloseProcessFd(Process* proc, int fd);
 int64_t CloseProcessFdForced(Process* proc, int fd);
 
+// Runtime A/B for the native dispatch path. A negative mode reads the state.
+bool SyscallNativeYieldMode(int mode);
+
 // Switch to user mode.
 // Saves kernel state, builds IRETQ frame, SWAPGS, jumps to ring 3.
 // When the user process calls sys_exit, control returns here.
