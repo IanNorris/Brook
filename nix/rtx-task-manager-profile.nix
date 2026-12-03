@@ -3,19 +3,8 @@
 let
   baseProfile = builtins.storePath base;
   taskManager = import ../tools/brook-task-manager-pkg { inherit pkgs; };
-  profileManifest = "share/brook/profile.json";
-  manifest = builtins.fromJSON (builtins.readFile "${baseProfile}/${profileManifest}");
-  isTaskManager = package: package.name == taskManager.pname;
-  packages = map (package:
-    if isTaskManager package then package // {
-      store = builtins.baseNameOf (toString taskManager);
-      inherit (taskManager) version;
-    } else package
-  ) manifest.packages;
-  updatedManifest = pkgs.writeText "profile.json" (builtins.toJSON (manifest // { inherit packages; }));
 in
-assert builtins.length (builtins.filter isTaskManager manifest.packages) == 1;
-pkgs.runCommand "brook-rtx-task-manager-profile" {} ''
+pkgs.runCommand "brook-rtx-task-manager-profile" { nativeBuildInputs = [ pkgs.python3 ]; } ''
   mkdir -p "$out"
   cp -a ${baseProfile}/. "$out/"
   for dir in bin share/applications share/brook; do
@@ -26,5 +15,18 @@ pkgs.runCommand "brook-rtx-task-manager-profile" {} ''
   ln -sfn ${taskManager}/bin/brook-task-manager "$out/bin/brook-task-manager"
   ln -sfn ${taskManager}/share/applications/org.brook.TaskManager.desktop \
     "$out/share/applications/org.brook.TaskManager.desktop"
-  ln -sfn ${updatedManifest} "$out/${profileManifest}"
+  python3 - "$out/share/brook/profile.json" "${taskManager}" "${taskManager.version}" <<'PY'
+import json
+from pathlib import Path
+import sys
+
+path, package = map(Path, sys.argv[1:3])
+manifest = json.loads(path.read_text())
+matches = [row for row in manifest["packages"] if row["name"] == "brook-task-manager"]
+if len(matches) != 1:
+    raise SystemExit("Expected exactly one Task Manager package in the base profile")
+matches[0].update(store=package.name, version=sys.argv[3])
+path.unlink()
+path.write_text(json.dumps(manifest, separators=(",", ":"), sort_keys=True) + "\n")
+PY
 ''
