@@ -21,7 +21,7 @@ static const unsigned chart_metric[CHART_COUNT] = {TOTAL, WAKE_MEDIAN, WAKE_TAIL
 
 static const char *controls[][5] = {
     {"CPU load", "Target across all cores", "%", "--cpu", "cpu_percent"},
-    {"Total threads", "Log scale · upper range tests limits", "", "--threads", "threads"},
+    {"Total threads", "Log scale · beyond limits", "", "--threads", "threads"},
     {"Processes", "Distribute threads across subprocesses", "", "--processes", "processes"},
     {"Wakeups", "Per worker, per second", "/s", "--wakeups", "wakes_per_thread_s"},
     {"Mix", "Interactive workers vs batch", "% interactive", "--mix", "interactive_percent"},
@@ -86,7 +86,7 @@ struct App {
     unsigned samples;
     gboolean described, sampled, waited, eof, errors_eof, stopped, closing, success;
     gboolean space_down, replacing, compact;
-    gint64 start_us, request_us, revision_us;
+    gint64 start_us, request_us, revision_us, topology_ready_us;
     double run_seconds;
     guint clock, debounce, key_release;
     unsigned revision, pending;
@@ -794,6 +794,11 @@ static gboolean apply_effort(gpointer opaque)
     unsigned threads = selected_value(app, THREADS);
     if (threads != app->active[THREADS] || selected_value(app, PROCESSES) != app->active[PROCESSES] ||
         selected_priority(app) != app->active_priority) {
+        gint64 until = app->topology_ready_us - g_get_monotonic_time();
+        if (until > 0) {
+            app->debounce = g_timeout_add((until + 999) / 1000, apply_effort, app);
+            return G_SOURCE_REMOVE;
+        }
         app->replacing = TRUE;
         stop(app);
         return G_SOURCE_REMOVE;
@@ -1033,6 +1038,7 @@ static gboolean update_theme(gpointer opaque)
         ".stress .muted, .stress .muted label { color: @stress_muted; }"
         ".stress label.limit { color: @stress_warning; }"
         ".stress scale.limit highlight, .stress scale.limit slider { background: @stress_warning; }"
+        ".stress scale marks.bottom mark:last-child { color: @stress_warning; }"
         ".stress .band-heading { color: @stress_muted; font-size: 11px; }"
         ".stress .band-row { font-size: 12px; }"
         ".stress .title { font-size: 25px; font-weight: 700; }"
@@ -1114,6 +1120,8 @@ static void scale_changed(GtkRange *range, gpointer opaque)
         else gtk_style_context_remove_class(context, "limit");
     }
     if (app->scales[MEMORY]) {
+        if (app->runner && (index == THREADS || index == PROCESSES))
+            app->topology_ready_us = g_get_monotonic_time() + 180000;
         update_presets(app);
         queue_effort(app);
     }
@@ -1136,6 +1144,15 @@ static void priority_changed(GtkComboBox *box, gpointer opaque)
 {
     (void)box;
     queue_effort(opaque);
+}
+
+static void thread_marks(GtkScale *scale, double maximum, gboolean compact)
+{
+    gtk_scale_clear_marks(scale);
+    for (unsigned tick = 0; tick < (unsigned)ceil(maximum); ++tick)
+        gtk_scale_add_mark(scale, tick, GTK_POS_BOTTOM, tick == 0 && !compact ? "1" : NULL);
+    gtk_scale_add_mark(scale, maximum, GTK_POS_BOTTOM,
+                       compact ? NULL : "<small>Beyond limits</small>");
 }
 
 static GtkWidget *make_effort(struct App *app)
@@ -1169,11 +1186,7 @@ static GtkWidget *make_effort(struct App *app)
         GtkWidget *name = label(controls[i][0], 0, NULL);
         GtkWidget *scale = gtk_scale_new_with_range(GTK_ORIENTATION_HORIZONTAL,
                                                   i == PROCESSES ? 1 : 0, max[i], i == THREADS ? .04 : 1);
-        if (i == THREADS) {
-            for (unsigned tick = 0; tick < (unsigned)ceil(max[i]); ++tick)
-                gtk_scale_add_mark(GTK_SCALE(scale), tick, GTK_POS_BOTTOM, NULL);
-            gtk_scale_add_mark(GTK_SCALE(scale), max[i], GTK_POS_BOTTOM, NULL);
-        }
+        if (i == THREADS) thread_marks(GTK_SCALE(scale), max[i], FALSE);
         gtk_scale_set_draw_value(GTK_SCALE(scale), FALSE);
         gtk_widget_set_hexpand(scale, TRUE);
         gtk_widget_set_size_request(scale, 80, 25);
@@ -1227,6 +1240,7 @@ static void chart_allocation(GtkWidget *widget, GtkAllocation *allocation, gpoin
         margins(app->frame, 20, compact ? 8 : 13);
         gtk_box_set_spacing(GTK_BOX(app->content), compact ? 6 : 10);
         gtk_grid_set_row_spacing(GTK_GRID(app->metric_grid), compact ? 2 : 4);
+        thread_marks(GTK_SCALE(app->scales[THREADS]), log2(MAX(app->max_threads, 2u)), compact);
         for (unsigned i = 0; i < CONTROL_COUNT; ++i)
             gtk_widget_set_size_request(app->scales[i], 80, compact ? 20 : 25);
     }
