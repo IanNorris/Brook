@@ -181,6 +181,7 @@ bool SchedulerRegisterDebugJobBudget(uint64_t tag,uint32_t limit);
 bool SchedulerForgetDebugJobBudget(uint64_t tag);
 struct DebugJobBudgetSnapshot { uint32_t limit,reserved,peak,denied; };
 bool SchedulerDebugJobBudgetSnapshot(uint64_t tag,DebugJobBudgetSnapshot& snapshot);
+uint32_t SchedulerAvailableTaskSlots(const Process* caller);
 // Lifecycle coordinator only: close after app-save/close handling, before the
 // final user-task census. pending==0 alone does NOT imply users have exited.
 uint32_t SchedulerSetUserBirthClosed(bool closed);
@@ -380,6 +381,7 @@ const char* SchedulerPolicyName();
 // callers format/send after release. No blocked-time or wakeup-IPI measurement.
 void SchedulerReadyLatency(ReadyLatencyAction action, ReadyLatencySnapshot* output);
 bool SchedulerReadyLatencyWatch(uint32_t pid);
+int SchedulerRunProbeControl(Process* caller, unsigned operation, brook_sched_run_sample* output);
 
 // int30p sched_yield / wake placement toggles (boot features sched-yield-fast,
 // sched-wake-idle; both default on). Mode: -1 query, 0 off, 1 on. Returns the

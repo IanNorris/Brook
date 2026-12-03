@@ -70,7 +70,7 @@ static_assert(offsetof(Process,pidNamespaceForChildren)>=offsetof(Process,pidNam
               "the future child PID namespace follows the active identities");
 static_assert(offsetof(Process,nofileLimits)>=offsetof(Process,pidNamespaceForChildren)+sizeof(Process::pidNamespaceForChildren),
               "descriptor limits follow PID namespace ownership");
-static_assert(sizeof(Process)-(offsetof(Process,userSchedOrder)+sizeof(Process::userSchedOrder))<alignof(Process),
+static_assert(sizeof(Process)-(offsetof(Process,schedRunProbe)+sizeof(Process::schedRunProbe))<alignof(Process),
               "scheduler state ends the process tail");
 
 namespace {
@@ -1816,6 +1816,8 @@ static uint64_t ProcessExecImpl(Process* proc, const uint8_t* elfData, uint64_t 
     PageTable kernelPt = VmmKernelCR3();
     __asm__ volatile("mov %0, %%cr3" : : "r"(kernelPt.pml4.raw()) : "memory");
     SchedulerReplaceProcessAddressSpace(proc, replacement);
+    if (proc->schedRunProbe.enabled)
+        SchedulerRunProbeControl(proc, BROOK_SCHED_RUN_STOP, nullptr);
     proc->tlbCpuMask = 0;
     if (wasThread) {
         // Detach the previous shared FD ownership before becoming a leader.

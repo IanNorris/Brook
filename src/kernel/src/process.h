@@ -7,6 +7,7 @@
 #include "thread_diag.h"
 #include "core_autodump_policy.h"
 #include "user_sched_policy.h"
+#include "sched_run_probe.h"
 #include <stdint.h>
 #include "memory/address.h"
 #include "memory/address_space.h"
@@ -633,6 +634,8 @@ struct Process
     uint32_t schedLastCpu;
     // Valid only while Blocked, under the scheduler ready lock.
     bool waitingForBlockIo;
+    // Self-opted scheduler run telemetry. Never inherited at fork/clone/exec.
+    SchedRunProbe schedRunProbe;
 };
 
 // A completed producer update invalidates any copied desktop-layer snapshot.

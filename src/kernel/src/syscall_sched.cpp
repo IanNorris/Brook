@@ -23,6 +23,28 @@ int64_t sys_sched_yield(uint64_t, uint64_t, uint64_t,
     return 0;
 }
 
+int64_t sys_brook_sched_run_probe(uint64_t operation, uint64_t address, uint64_t size,
+                                 uint64_t arg4, uint64_t arg5, uint64_t arg6)
+{
+    if (arg4 || arg5 || arg6) return -EINVAL;
+    if (operation == BROOK_SCHED_RUN_SLOTS) {
+        if (address || size) return -EINVAL;
+        const auto* caller = ProcessCurrent();
+        if (!caller) return -ESRCH;
+        return SchedulerAvailableTaskSlots(caller);
+    }
+    if (operation == BROOK_SCHED_RUN_READ) {
+        brook_sched_run_sample sample{};
+        if (!address || size != sizeof(sample)) return -EINVAL;
+        const int result = SchedulerRunProbeControl(ProcessCurrent(), BROOK_SCHED_RUN_READ, &sample);
+        if (result) return result;
+        return CopyToUser(address, &sample, sizeof(sample)) ? 0 : -EFAULT;
+    }
+    if (address || size || (operation != BROOK_SCHED_RUN_START && operation != BROOK_SCHED_RUN_STOP))
+        return -EINVAL;
+    return SchedulerRunProbeControl(ProcessCurrent(), unsigned(operation), nullptr);
+}
+
 // Linux x86-64 membarrier(324). Only private expedited barriers and their
 // registration are advertised; sync-core, rseq and global commands stay EINVAL.
 int64_t sys_membarrier(uint64_t command,uint64_t flags,uint64_t,

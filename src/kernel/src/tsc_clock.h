@@ -34,6 +34,13 @@ TscClockStatus TscClockReadStatus();
 // then invariant TSC, then delivered LAPIC ticks (ms resolution).
 bool KvmClockAvailable();
 uint64_t KvmClockReadNs();
+bool KvmClockReadStableNs(uint64_t* now);
+inline bool ReadStableElapsedClockNs(uint64_t* now) {
+    if (KvmClockAvailable()) return KvmClockReadStableNs(now);
+    if (!TscClockAvailable()) return false;
+    *now = TscClockReadNs();
+    return true;
+}
 uint64_t ApicTickCount();
 inline uint64_t ElapsedClockNs(){
     if(KvmClockAvailable())return KvmClockReadNs();

@@ -5,6 +5,7 @@ pkgs.stdenv.mkDerivation {
   src = ./.;
   buildPhase = ''
     runHook preBuild
+    cp ${../../src/shared/brook_sched_run_probe.h} brook_sched_run_probe.h
     $CC -std=c11 -O2 -Wall -Wextra -Werror -pthread main.c stress.c stress_metrics.c -o brook-glass-stress
     runHook postBuild
   '';

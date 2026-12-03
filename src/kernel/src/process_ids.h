@@ -67,6 +67,7 @@ public:
     }
     uint32_t SetUserClosed(bool closed) {userClosed=closed;return pending;}
     bool UserClosed() const {return userClosed;}
+    uint32_t Available() const {return userClosed ? 0 : Capacity-next+freeCount;}
     uint32_t Pending() const {return pending;}
 };
 }

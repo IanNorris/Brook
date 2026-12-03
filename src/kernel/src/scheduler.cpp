@@ -41,6 +41,7 @@
 #include "device.h"
 #include "sync/krwlock.h"
 #include "kvmclock.h"
+#include "tsc_clock.h"
 #include "process_ids.h"
 #include "process_user_namespace.h"
 
@@ -457,8 +458,22 @@ static void UserReadyUnmark(uint16_t pid)
     g_userReady[pid / 64] &= ~(uint64_t{1} << (pid % 64));
 }
 
+static uint64_t SchedRunNow()
+{
+    uint64_t now = 0;
+    return ReadStableElapsedClockNs(&now) ? now : 0;
+}
+
+static void SchedRunQueue(Process* task)
+{
+    auto& probe = task->schedRunProbe;
+    if (probe.enabled && !probe.readyAt)
+        probe.Queue(SchedRunNow());
+}
+
 static void PolicyEnqueueLocked(Process* task)
 {
+    SchedRunQueue(task);
     UserReadyMark(task);
     g_schedOps->Enqueue(g_schedState, task->pid);
 }
@@ -776,7 +791,7 @@ static void RuntimeChargeLocked(uint32_t cpu, RuntimeSample sample)
         current->userSchedVruntime += UserSchedFairCharge(service, fair);
     }
 }
-static void RuntimeDispatchLocked(uint32_t cpu, const Process* next)
+static void RuntimeDispatchLocked(uint32_t cpu, Process* next)
 {
     const RuntimeSample sample = RuntimeNow(cpu);
     RuntimeChargeLocked(cpu, sample);
@@ -784,6 +799,8 @@ static void RuntimeDispatchLocked(uint32_t cpu, const Process* next)
                        next->incarnation);
     if (next != g_perCpu[cpu].idleProcess)
         g_schedOps->SetRunnable(g_schedState, next->pid, true);
+    if (next->schedRunProbe.enabled)
+        next->schedRunProbe.Dispatch(SchedRunNow());
     auto& timing=g_perCpu[cpu].decisionDispatch;timing={};
     const auto token=SchedDecisionToken(next->pid,next->incarnation);
     if(token){
@@ -924,6 +941,29 @@ bool SchedulerReadyLatencyWatch(uint32_t pid) {
     const bool valid=!pid || (p && p->state!=ProcessState::Terminated);
     if(valid)g_readyLatency.Watch(pid,pid?p->incarnation:0);
     SchedLockRelease(g_readyLock,flags);return valid;
+}
+
+int SchedulerRunProbeControl(Process* caller, unsigned operation, brook_sched_run_sample* output)
+{
+    if (!caller || caller->isKernelThread) return -3; // ESRCH
+    const auto flags = SchedLockAcquire(g_readyLock);
+    auto& probe = caller->schedRunProbe;
+    int result = 0;
+    if (operation == BROOK_SCHED_RUN_START) {
+        probe = {};
+        probe.enabled = SchedRunNow() != 0;
+        if (!probe.enabled) result = -95; // ENOTSUP
+    } else if (operation == BROOK_SCHED_RUN_STOP) {
+        probe = {};
+    } else if (!probe.enabled) {
+        result = -61; // ENODATA
+    } else if (probe.clockFailed) {
+        result = -95; // ENOTSUP
+    } else {
+        *output = probe.sample;
+    }
+    SchedLockRelease(g_readyLock, flags);
+    return result;
 }
 
 // All processes (for blocked-process scanning).
@@ -1236,6 +1276,7 @@ static void ReadyQueueInsertLocked(Process* proc)
 static void ReadyQueueRemoveLocked(Process* proc)
 {
     if (proc->pid == 0) return; // idle never in policy queue
+    if (proc->schedRunProbe.enabled) proc->schedRunProbe.Cancel();
     SchedTrace(proc, STR_REMOVE);
     const uint32_t cpu = ThisCpu();
     if (g_perCpu[cpu].currentProcess == proc) RuntimeChargeLocked(cpu, RuntimeNow(cpu));
@@ -2302,6 +2343,7 @@ static void DoSwitch(Process* oldProc, Process* newProc, bool requeueOld = false
     }
 
     const uint64_t runtimeFlags = holdingReadyLock ? 0 : SchedLockAcquire(g_readyLock);
+    if (requeueOld) SchedRunQueue(oldProc);
     RuntimeDispatchLocked(cpu, newProc);
 #if defined(BROOK_GPU_SUBMISSION_TIMING)
     auto& deadline = newProc->highresWait;
@@ -3800,6 +3842,19 @@ bool SchedulerDebugJobBudgetSnapshot(uint64_t tag,DebugJobBudgetSnapshot& out)
     return ok;
 }
 
+uint32_t SchedulerAvailableTaskSlots(const Process* caller)
+{
+    const uint64_t flags = SchedLockAcquire(g_pidLock);
+    uint32_t free = g_processIds.Available();
+    ProcessIdPool<MAX_PROCESSES>::BudgetSnapshot job{};
+    if (caller->debugJobId && g_processIds.JobSnapshot(caller->debugJobId, job) && job.limit) {
+        const uint32_t jobFree = job.reserved < job.limit ? job.limit - job.reserved : 0;
+        if (free > jobFree) free = jobFree;
+    }
+    SchedLockRelease(g_pidLock, flags);
+    return free;
+}
+
 uint32_t SchedulerSetUserBirthClosed(bool closed)
 {
     uint64_t flags=SchedLockAcquire(g_pidLock);
@@ -4944,6 +4999,7 @@ bool SchedulerSwitchPolicy(const char* name)
                                 __atomic_load_n(&p->runningOnCpu, __ATOMIC_ACQUIRE),
                                 p->state == ProcessState::Running)) {
             UserReadyMark(p);
+                SchedRunQueue(p);
             RecordReadyEnqueue(p);
         }
     }

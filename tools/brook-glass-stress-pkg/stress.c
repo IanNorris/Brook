@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 #include "stress.h"
 #include "stress_metrics.h"
+#include "brook_sched_run_probe.h"
 
 #include <errno.h>
 #include <math.h>
@@ -12,6 +13,7 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
+#include <sys/syscall.h>
 #include <sys/utsname.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -37,6 +39,9 @@ struct worker_sample {
     _Atomic uint64_t cpu_ns;
     _Atomic uint64_t service_events;
     _Atomic uint64_t checkpoint_delay_ns;
+    atomic_bool has_run_probe;
+    _Atomic uint64_t scheduler_runs;
+    _Atomic uint64_t scheduler_max_gap_ns;
     _Atomic uint64_t max_us;
     _Atomic uint64_t memory_touched;
     _Atomic uint32_t histogram[STRESS_WAKE_BUCKETS];
@@ -50,6 +55,7 @@ struct process_sample {
 };
 
 struct shared_run {
+    bool brook;
     _Atomic uint64_t started;
     atomic_bool launch;
     atomic_bool stop;
@@ -309,6 +315,25 @@ static void record_checkpoint(struct worker_sample *sample, uint64_t wall, uint6
         atomic_store_explicit(&sample->checkpoint_delay_ns, delay, memory_order_relaxed);
 }
 
+static long run_probe(unsigned operation, struct brook_sched_run_sample *result)
+{
+    return syscall(BROOK_SYS_SCHED_RUN_PROBE, (long)operation, result,
+                   result ? (long)sizeof(*result) : 0L, 0L, 0L, 0L);
+}
+
+static bool update_run_probe(struct worker_sample *sample)
+{
+    struct brook_sched_run_sample snapshot;
+    if (run_probe(BROOK_SCHED_RUN_READ, &snapshot) != 0) {
+        atomic_store_explicit(&sample->has_run_probe, false, memory_order_release);
+        return false;
+    }
+    atomic_store_explicit(&sample->scheduler_runs, snapshot.dispatches, memory_order_relaxed);
+    atomic_store_explicit(&sample->scheduler_max_gap_ns, snapshot.max_runnable_ns, memory_order_relaxed);
+    atomic_store_explicit(&sample->has_run_probe, true, memory_order_release);
+    return true;
+}
+
 static int worker(const struct stress_config *config, unsigned cpus, unsigned index,
                   size_t page_size, struct shared_run *run, pid_t supervisor, bool controlled)
 {
@@ -347,6 +372,8 @@ static int worker(const struct stress_config *config, unsigned cpus, unsigned in
     /* Spread duty windows so every worker doesn't spin and sleep together. */
     uint64_t phase = DUTY_WINDOW_NS * index / config->workers;
     const uint64_t initial_cpu = clock_ns(CLOCK_THREAD_CPUTIME_ID);
+    bool probing = run->brook && run_probe(BROOK_SCHED_RUN_START, NULL) == 0;
+    uint64_t probe_at = started + ((uint64_t)(index % 128) * NS_PER_SEC / 128);
     uint64_t epoch = UINT64_MAX, cpu_start = 0, events = 0;
     size_t touched = 0, page = 0;
     volatile uint64_t work = (uint64_t)index + 1;
@@ -375,6 +402,10 @@ static int worker(const struct stress_config *config, unsigned cpus, unsigned in
             }
             cpu_start = clock_ns(CLOCK_THREAD_CPUTIME_ID);
             atomic_store_explicit(&sample->cpu_ns, cpu_start - initial_cpu, memory_order_relaxed);
+            if (probing && now >= probe_at) {
+                probing = update_run_probe(sample);
+                probe_at = now + NS_PER_SEC;
+            }
         }
         uint64_t ramp = min_u64(elapsed, RAMP_NS);
         uint64_t cap = max_budget * ramp / RAMP_NS;
@@ -437,6 +468,8 @@ static int worker(const struct stress_config *config, unsigned cpus, unsigned in
     }
     atomic_store_explicit(&sample->cpu_ns, clock_ns(CLOCK_THREAD_CPUTIME_ID) - initial_cpu,
                           memory_order_relaxed);
+    if (probing)
+        update_run_probe(sample);
     if (memory)
         munmap((void *)memory, own_pages * page_size);
     return 0;
@@ -609,6 +642,8 @@ static void sample_workers(const struct shared_run *run, const struct stress_con
     uint64_t histogram[STRESS_WAKE_BUCKETS] = {0};
     uint64_t cpu[STRESS_PRIORITY_BANDS] = {0}, weight[STRESS_PRIORITY_BANDS] = {0};
     uint64_t events[STRESS_PRIORITY_BANDS] = {0}, checkpoint[STRESS_PRIORITY_BANDS] = {0};
+    uint64_t dispatches[STRESS_PRIORITY_BANDS] = {0}, runnable_gap[STRESS_PRIORITY_BANDS] = {0};
+    unsigned probe_workers[STRESS_PRIORITY_BANDS] = {0};
     uint64_t total_cpu = 0, total_weight = 0;
     unsigned normal_workers = 0;
     double sum = 0, squared = 0;
@@ -647,6 +682,13 @@ static void sample_workers(const struct shared_run *run, const struct stress_con
         uint64_t delay = atomic_load_explicit(&w->checkpoint_delay_ns, memory_order_relaxed);
         if (delay > checkpoint[b])
             checkpoint[b] = delay;
+        if (atomic_load_explicit(&w->has_run_probe, memory_order_acquire)) {
+            ++probe_workers[b];
+            dispatches[b] += atomic_load_explicit(&w->scheduler_runs, memory_order_relaxed);
+            uint64_t gap = atomic_load_explicit(&w->scheduler_max_gap_ns, memory_order_relaxed);
+            if (gap > runnable_gap[b])
+                runnable_gap[b] = gap;
+        }
         sample->memory_touched_bytes += atomic_load_explicit(&w->memory_touched, memory_order_relaxed);
         uint64_t max = atomic_load_explicit(&w->max_us, memory_order_relaxed);
         if (max > band->wake_max_us)
@@ -670,6 +712,10 @@ static void sample_workers(const struct shared_run *run, const struct stress_con
         band->expected_share_percent = total_weight && b < STRESS_NICE_BANDS ?
                                        100.0 * weight[b] / total_weight : NAN;
         band->runs_per_second = band->max_runnable_gap_us = NAN;
+        if (probe_workers[b] && probe_workers[b] == band->workers_started) {
+            band->runs_per_second = sample->elapsed_sec > 0 ? dispatches[b] / sample->elapsed_sec : NAN;
+            band->max_runnable_gap_us = runnable_gap[b] / 1000.0;
+        }
         band->service_events_per_second = band->workers_started && sample->elapsed_sec > 0 ?
                                           events[b] / sample->elapsed_sec : NAN;
         band->max_runnable_checkpoint_delay_us = checkpoint[b] ? checkpoint[b] / 1000.0 : NAN;
@@ -806,6 +852,9 @@ int stress_run_controlled(struct stress_config *config, const volatile sig_atomi
         atomic_init(&w->cpu_ns, 0);
         atomic_init(&w->service_events, 0);
         atomic_init(&w->checkpoint_delay_ns, 0);
+        atomic_init(&w->has_run_probe, false);
+        atomic_init(&w->scheduler_runs, 0);
+        atomic_init(&w->scheduler_max_gap_ns, 0);
         atomic_init(&w->max_us, 0);
         atomic_init(&w->memory_touched, 0);
         for (unsigned bucket = 0; bucket < STRESS_WAKE_BUCKETS; ++bucket)
@@ -814,6 +863,7 @@ int stress_run_controlled(struct stress_config *config, const volatile sig_atomi
     pid_t pids[STRESS_MAX_PROCESSES] = {0};
     struct utsname identity;
     const bool brook = uname(&identity) == 0 && !strcmp(identity.version, "#1 Brook");
+    run->brook = brook;
     struct cpu_snapshot first = {0};
     struct cpu_ticks first_cores[STRESS_MAX_CPU_COUNT] = {{0}};
     read_cpu_ticks(&first, first_cores);

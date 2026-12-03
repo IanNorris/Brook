@@ -383,6 +383,7 @@ int64_t sys_execve(uint64_t pathAddr, uint64_t argvAddr, uint64_t envpAddr,
                     uint64_t, uint64_t, uint64_t);
 
 // syscall_sched.cpp
+int64_t sys_brook_sched_run_probe(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
 int64_t sys_sched_yield(uint64_t, uint64_t, uint64_t,
                          uint64_t, uint64_t, uint64_t);
 int64_t sys_membarrier(uint64_t command,uint64_t flags,uint64_t,

@@ -454,10 +454,7 @@ bool g_highresRequested = false;
 
 bool ReadHighresClock(uint64_t& now)
 {
-    if (KvmClockAvailable()) return KvmClockReadStableNs(&now);
-    if (!TscClockAvailable()) return false;
-    now = TscClockReadNs();
-    return true;
+    return ReadStableElapsedClockNs(&now);
 }
 
 void ProgramHighres(HighresLocalClockEvent& clock, uint64_t now, uint64_t deadline)
