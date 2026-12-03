@@ -5,15 +5,17 @@ import time
 import uuid
 
 def parse_guest_reply(reply):
-    # A census is a framed JSON-lines stream, not just its first header.
-    # Keep single-object responses and surrounding human logs compatible.
+    # Keep the leading object at the top level for existing command callers.
+    # Additional objects belong to the same frame and retain wire order.
     lines = [line for line in reply.splitlines() if line.startswith("{")]
     if not lines:
         return {"reply": reply.strip()}
     first = json.loads(lines[0])
-    if first.get("kind") != "memory_census":
-        return first
     records = [json.loads(line) for line in lines[1:]]
+    if first.get("kind") != "memory_census":
+        if records:
+            return {**first, "records": records}
+        return first
     if not records or records[-1].get("snapshot") != "rolling" or "spaces" not in records[-1]:
         raise ValueError("Incomplete memory census response")
     return {**first, "records": records[:-1], "summary": records[-1]}
