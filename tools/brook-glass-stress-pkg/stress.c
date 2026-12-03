@@ -56,11 +56,53 @@ static int sleep_until(uint64_t ns)
     return clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &deadline, NULL);
 }
 
+static int cpu_id(const char *name)
+{
+    const char *suffix = name + 3;
+    if (*suffix < '0' || *suffix > '9')
+        return -1;
+    char *end;
+    unsigned long id = strtoul(suffix, &end, 10);
+    return *end == '\0' && id < STRESS_MAX_CPU_COUNT ? (int)id : -1;
+}
+
+/* An empty intersection is different from an unavailable online CPU list. */
+int stress_count_online_cpus(FILE *file, const cpu_set_t *affinity)
+{
+    cpu_set_t online;
+    CPU_ZERO(&online);
+    char line[512];
+    while (fgets(line, sizeof(line), file)) {
+        if (strncmp(line, "cpu", 3) != 0)
+            continue;
+        char name[24];
+        unsigned long long u, n, s, idle;
+        if (sscanf(line, "%23s %llu %llu %llu %llu", name, &u, &n, &s, &idle) != 5)
+            continue;
+        int id = cpu_id(name);
+        if (id >= 0)
+            CPU_SET(id, &online);
+    }
+    if (ferror(file) || !CPU_COUNT(&online))
+        return -1;
+    if (affinity)
+        CPU_AND(&online, &online, affinity);
+    return CPU_COUNT(&online);
+}
+
 unsigned stress_cpu_count(void)
 {
-    cpu_set_t set;
-    if (sched_getaffinity(0, sizeof(set), &set) == 0)
-        return (unsigned)CPU_COUNT(&set);
+    cpu_set_t affinity;
+    bool have_affinity = sched_getaffinity(0, sizeof(affinity), &affinity) == 0;
+    FILE *file = fopen("/proc/stat", "r");
+    if (file) {
+        int online = stress_count_online_cpus(file, have_affinity ? &affinity : NULL);
+        fclose(file);
+        if (online >= 0)
+            return (unsigned)online;
+    }
+    if (have_affinity)
+        return (unsigned)CPU_COUNT(&affinity);
     long count = sysconf(_SC_NPROCESSORS_ONLN);
     return count > 0 && count <= STRESS_MAX_CPU_COUNT ? (unsigned)count : 1;
 }
@@ -301,8 +343,8 @@ static void read_cpu_ticks(struct cpu_ticks *total, struct cpu_ticks cores[])
         if (strcmp(name, "cpu") == 0) {
             *total = ticks;
         } else {
-            unsigned id = (unsigned)strtoul(name + 3, NULL, 10);
-            if (id < STRESS_MAX_CPU_COUNT)
+            int id = cpu_id(name);
+            if (id >= 0)
                 cores[id] = ticks;
         }
     }

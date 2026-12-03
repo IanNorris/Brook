@@ -1,3 +1,4 @@
+#define _GNU_SOURCE
 #include "stress.h"
 
 #include <assert.h>
@@ -6,8 +7,39 @@
 
 #define MIB UINT64_C(1048576)
 
+static void test_online_cpus(void)
+{
+    char stat[] =
+        "cpu 11 0 0 12\n"
+        "cpu0 1 0 0 2\n"
+        "cpu5 0 0 0 0\n"
+        "cpu19 10 0 0 10\n"
+        "cpu19 10 0 0 10\n"
+        "cpu11extra 10 0 0 10\n"
+        "cpu-1 1 0 0 1\n"
+        "cpu7 1 bad 0 1\n"
+        "ctxt 0\n";
+    FILE *file = fmemopen(stat, sizeof(stat) - 1, "r");
+    assert(file);
+    assert(stress_count_online_cpus(file, NULL) == 3);
+    rewind(file);
+    cpu_set_t affinity;
+    CPU_ZERO(&affinity);
+    CPU_SET(5, &affinity);
+    CPU_SET(19, &affinity);
+    CPU_SET(20, &affinity);
+    assert(stress_count_online_cpus(file, &affinity) == 2);
+    rewind(file);
+    CPU_ZERO(&affinity);
+    CPU_SET(11, &affinity);
+    assert(stress_count_online_cpus(file, &affinity) == 0);
+    assert(stress_count_online_cpus(file, &affinity) == -1);
+    fclose(file);
+}
+
 int main(void)
 {
+    test_online_cpus();
     struct stress_config config;
     char error[128];
     assert(stress_preset("storm", 12, &config) == 0);

@@ -2,9 +2,11 @@
 #define BROOK_GLASS_STRESS_H
 
 #include <signal.h>
+#include <sched.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdio.h>
 
 #define STRESS_MAX_DURATION 1800u
 #define STRESS_MAX_CPU_COUNT 1024u
@@ -50,6 +52,7 @@ struct stress_sample {
 typedef void (*stress_observe_fn)(const struct stress_sample *, void *);
 
 unsigned stress_cpu_count(void);
+int stress_count_online_cpus(FILE *file, const cpu_set_t *affinity);
 int stress_preset(const char *name, unsigned cpus, struct stress_config *config);
 int stress_validate(const struct stress_config *config, unsigned cpus,
                     uint64_t available_bytes, char *error, size_t error_size);

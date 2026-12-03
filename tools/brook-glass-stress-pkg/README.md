@@ -7,7 +7,8 @@ brook-glass-stress --headless --preset storm --duration 60 --json out.json
 Calm targets 20% CPU with one worker per available CPU. Busy desktop targets
 55% with two workers per CPU and 2,000 requested wakes per worker per second.
 Storm targets 100% with four workers per CPU and 10,000 requested wakes per
-worker per second. CPU and worker defaults respect the process's CPU affinity.
+worker per second. CPU and worker defaults use the online CPUs reported by
+`/proc/stat` that are also in the process's affinity mask when it is available.
 `--cpu`, `--threads`, `--wakeups`, `--mix` and `--memory-mib` can override the
 preset. `--mix` is the percentage of short-burst workers. Memory is a single
 group budget split over the workers, with a maximum of 1 GiB and half the
