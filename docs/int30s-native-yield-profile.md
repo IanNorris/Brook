@@ -28,8 +28,15 @@ and describe these boots only. The BG3 poll loop still consumes whatever
 CPU time the scheduler gives it. Check its CPU time, yield throughput, GR
 busy and frame distribution on a matched attended RTX run.
 
-The guest harness also installs a seccomp filter that denies native
-`sched_yield` and verifies the exact errno after the measured interval.
+The overnight scheduler setting was EEVDF with yield-fast on and wake-idle
+off. A separate matched baseline/candidate pair under those flags measured
+mean solo yield at 0.39/0.28 µs for the idle-CPU workload and 0.36/0.30 µs
+for the saturated workload. Both guests completed the workload and rejected
+native `sched_yield` with the configured seccomp errno after each timed run.
+
+The plain and NVIDIA Bridge v3 Release builds linked, all 495 non-stress
+host tests passed, and the guest fault-signal fixture passed all nine
+cases and its attribution checks.
 
 ## Render submit attribution
 
@@ -44,7 +51,10 @@ flush, USERD publication and the GPU doorbell.
 
 This identifies contention on the shared NVIDIA AUX/display lock as the
 submit-thread cost in this capture. The profile does not identify the lock
-holder. The lock also protects PRAMIN window changes, so splitting it
+holder. One candidate is the Glass display path, which calls the CE wait
+hook with the lock held. The fullscreen-copy path shares that wait.
+Compare the per-head `stats_ce.ce_wait_us` delta across the arms alongside
+the render thread’s lock-loop samples. The lock also protects PRAMIN window changes, so splitting it
 without tracking the owner and critical section would risk inconsistent
 mappings. Compare the same thread's lock-loop sample share in the fullscreen
 A/B, in a separate short profiling interval. If contention remains, measure
