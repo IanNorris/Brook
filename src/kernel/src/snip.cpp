@@ -186,8 +186,8 @@ void Worker(void*) {
             continue;
         }
         if (job.open) {
-            const int r = WmOpenInPhotos(job.openPath);
-            if (r) KPrintf("snip: opening %s in Photos failed (%d)\n", job.openPath, r);
+            const int r = job.folder ? WmOpenFolderInFiles(job.openPath) : WmOpenInPhotos(job.openPath);
+            if (r) KPrintf("snip: opening %s in %s failed (%d)\n", job.openPath, job.folder ? "Files" : "Photos", r);
             continue;
         }
         SnipSaveResult result{};
@@ -242,9 +242,10 @@ bool SnipSubmit(const SnipSaveJob& job) {
     return false;
 }
 
-bool SnipOpenInPhotos(const char* path) {
+bool SnipOpenInPhotos(const char* path, bool folder) {
     SnipSaveJob job{};
     job.open = true;
+    job.folder = folder;
     uint32_t n = 0;
     while (path && path[n] && n + 1 < sizeof(job.openPath)) { job.openPath[n] = path[n]; ++n; }
     job.openPath[n] = 0;

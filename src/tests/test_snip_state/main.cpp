@@ -168,6 +168,11 @@ static void motion() {
     uint32_t last = 255;
     for (uint64_t t = 1150; t <= 1300; t += 10) { CHECK(o.OverlayAlpha(t) <= last); last = o.OverlayAlpha(t); }
     CHECK(o.OverlayAlpha(1300) == 0 && o.Done(1300) && !o.Done(1299));
+    // PrtScn: a 20% flash and no fade.
+    SnipOutro quick;
+    quick.Begin(500, true);
+    CHECK(quick.FlashAlpha(500) == SnipOutro::QuickFlashAlpha && quick.FlashAlpha(650) == 0);
+    CHECK(!quick.Done(649) && quick.Done(650));
     // Ease-out: faster at the start.
     CHECK(SnipMotion::EaseOut256(0, 100) == 0 && SnipMotion::EaseOut256(100, 100) == 256);
     CHECK(SnipMotion::EaseOut256(50, 100) > 192);

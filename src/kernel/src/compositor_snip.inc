@@ -59,7 +59,7 @@ struct SnipRuntime {
     uint32_t pendingThumbW = 0, pendingThumbH = 0;
     SnipToastTimer toast;
     uint64_t toastRevision = 1, toastHideStart = 0;
-    bool toastHiding = false, toastOk = false, toastHover = false, toastOpenHover = false, toastButton = false;
+    bool toastHiding = false, toastOk = false, toastPhotos = false, toastFiles = false, toastHover = false, toastOpenHover = false, toastButton = false;
     char toastTitle[40]{}, toastDetail[64]{}, toastPath[192]{};
     DesktopRect toastPanel{};  // in primary-view coordinates, as last placed
     ChromeSnipToastLayout toastLayout{};
@@ -108,6 +108,9 @@ void SnipToastShow(bool ok, const char* title, const char* detail, const char* p
     strncpy(g_snip.toastDetail, detail, sizeof(g_snip.toastDetail) - 1);
     g_snip.toastPath[0] = 0;
     if (path) strncpy(g_snip.toastPath, path, sizeof(g_snip.toastPath) - 1);
+    // Open: the file in Photos, else its folder in Files, else no action.
+    g_snip.toastPhotos = ok && path && WmProgramAvailable(WmPhotosProgram);
+    g_snip.toastFiles = ok && path && !g_snip.toastPhotos && WmProgramAvailable(WmFilesProgram);
     g_snip.toast.Show(ApicTickCount());
     g_snip.toastHiding = false;
     ++g_snip.toastRevision;
@@ -161,7 +164,7 @@ DesktopRect g_snipShellRects[DESKTOP_OVERLAY_SURFACE_LIMIT];
 uint32_t g_snipShellCount = 0;
 
 // Test hook for agents without a debug channel (QEMU through the relay):
-// when /tmp/brook-snip-test exists as the overlay opens, each of its lines
+// when /tmp/brook-snip-test exists as a capture freezes, each of its lines
 // ("slow N", "drag X0 Y0 X1 Y1", "hover X Y", ...) runs as "bridge snip <line>".
 // /tmp is the session's tmpfs; nothing reads the file otherwise.
 void SnipRunTestFile() {
@@ -226,7 +229,6 @@ void SnipOpenOverlay() {
     g_direct = {};
     if (g_primaryPresenter && g_primaryPresenter->setHole) g_primaryPresenter->setHole(nullptr);
     KPrintf("snip: overlay open %ux%u, %u heads, %u targets\n", g_snip.frozenW, g_snip.frozenH, headCount, n);
-    SnipRunTestFile();
     SnipPublishStatus();
 }
 
@@ -267,9 +269,20 @@ void SnipPollFreeze(uint64_t now) {
         memcpy(g_snip.frozen + uint64_t(y) * frame.width, source + uint64_t(y) * frame.stride, frame.width * 4);
     CompositorReleaseDebugFrame(g_snip.freezeToken, SnipOwner);
     g_snip.freezeToken = 0;
+    SnipRunTestFile();
     switch (g_snip.kind) {
     case SnipKind::Overlay: SnipOpenOverlay(); return;
-    case SnipKind::SaveFull: SnipSetPhase(SnipPhase::Off); SnipSubmitCapture({0, 0, int(frame.width), int(frame.height)}); break;
+    case SnipKind::SaveFull:
+        // PrtScn: a short, gentle flash over the frozen screen, then the save.
+        g_snip.session.End();
+        g_snip.previous = {};
+        g_snip.captured = {0, 0, int(frame.width), int(frame.height)};
+        g_snip.capture = true;
+        g_snip.outro.Begin(now, true);
+        g_direct = {};
+        if (g_primaryPresenter && g_primaryPresenter->setHole) g_primaryPresenter->setHole(nullptr);
+        SnipSetPhase(SnipPhase::Outro);
+        break;
     case SnipKind::SaveRect: SnipSetPhase(SnipPhase::Off); SnipSubmitCapture(g_snip.requestRect); break;
     case SnipKind::SaveWindow: {
         SnipSetPhase(SnipPhase::Off);
@@ -405,6 +418,7 @@ static bool SnipConsumeEvent(const InputEvent& ev) {
 }
 
 // ---- the toast ---------------------------------------------------------------
+static bool SnipToastOpenable() { return g_snip.toastOk && g_snip.toastPath[0] && (g_snip.toastPhotos || g_snip.toastFiles); }
 static int32_t SnipToastSlide(uint64_t now) {
     const ChromeStyle style = WmChromeStyle();
     const int distance = int(style.M(12));
@@ -443,7 +457,7 @@ static void SnipDrawToast(uint32_t* base, uint32_t stride, uint32_t w, uint32_t 
     const auto& l = g_snip.toastLayout;
     ChromeListStorage<96, 512> storage;
     auto list = ChromeListOn(storage);
-    const ChromeSnipToastModel model{g_snip.toastTitle, g_snip.toastDetail, g_snip.toastOk && g_snip.toastPath[0]};
+    const ChromeSnipToastModel model{g_snip.toastTitle, g_snip.toastDetail, SnipToastOpenable()};
     ChromeBuildSnipToast(l, model, g_snip.toastOpenHover ? l.open.x + 1 : mx, g_snip.toastOpenHover ? l.open.y + 1 : my,
                          style, list);
     ChromeExecute(list, {base, stride, w, h}, WmChromeFonts());
@@ -468,14 +482,14 @@ static bool SnipToastPointer(DesktopPointerEvent kind, uint32_t button, int32_t 
         g_snip.toastHover = over;
         g_snip.toast.Hover(over, now);
     }
-    const bool openHover = over && g_snip.toastOk && (g_snip.toastLayout.open.contains(x, y) ||
+    const bool openHover = over && SnipToastOpenable() && (g_snip.toastLayout.open.contains(x, y) ||
                                                       g_snip.toastLayout.thumb.contains(x, y));
     if (openHover != g_snip.toastOpenHover) { g_snip.toastOpenHover = openHover; ++g_snip.toastRevision; CompositorMarkDirty(); }
     if (!over) return false;
     if (kind == DesktopPointerEvent::Down) {
         g_snip.toastButton = true;
-        if (button == 0 && openHover && g_snip.toastPath[0]) {
-            if (SnipOpenInPhotos(g_snip.toastPath)) {
+        if (button == 0 && openHover) {
+            if (g_snip.toastPhotos ? SnipOpenInPhotos(g_snip.toastPath) : SnipOpenInPhotos(SnipDirectory, true)) {
                 g_snip.toastHiding = true;
                 g_snip.toastHideStart = now;
             }
@@ -566,7 +580,8 @@ static void CompositorSnipFrame() {
         if (g_snip.outro.Done(t)) { SnipFinishOutro(); return; }
         v.clear = g_snip.captured;
         v.flashAlpha = g_snip.outro.FlashAlpha(t);
-        v.overlayAlpha = g_snip.outro.OverlayAlpha(t);
+        v.overlayAlpha = g_snip.outro.flashOnly ? 0 : g_snip.outro.OverlayAlpha(t);
+        v.chrome = !g_snip.outro.flashOnly;
     } else if (s.Dragging()) {
         v.clear = s.Selection();
         v.outline = true;

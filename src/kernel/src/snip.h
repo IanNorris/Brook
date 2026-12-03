@@ -18,6 +18,7 @@ struct SnipSaveJob {
     uint64_t sequence;   // identifies the result
     uint64_t localTime;  // capture time, local seconds since the epoch (the file name)
     bool open;           // a launch request instead of a save (pixels null)
+    bool folder;         // open: the folder in Files rather than the file in Photos
     char openPath[192];
 };
 
@@ -34,8 +35,8 @@ struct SnipSaveResult {
 // Queues a save (taking ownership of the pixels, even on failure, which frees
 // them) and wakes the worker. False: the queue is full.
 bool SnipSubmit(const SnipSaveJob& job);
-// Opens path in Photos from the worker thread.
-bool SnipOpenInPhotos(const char* path);
+// Opens path in Photos (or, folder, the folder in Files) from the worker thread.
+bool SnipOpenInPhotos(const char* path, bool folder = false);
 // The oldest finished save, if any.
 bool SnipTakeResult(SnipSaveResult* out);
 // The last finished save (for the debug command).

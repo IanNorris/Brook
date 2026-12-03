@@ -307,14 +307,20 @@ struct SnipMotion {
 
 // After a capture: the white flash over the captured rectangle, then the
 // overlay's dim fades out. Alphas are 0..255.
+// flashOnly (PrtScn): a gentler flash over the live screen and no overlay to fade.
 struct SnipOutro {
+    static constexpr uint32_t QuickFlashAlpha = 51; // white at 20%
     uint64_t start = 0;
-    bool active = false;
-    void Begin(uint64_t now) { start = now; active = true; }
+    uint32_t peak = SnipMotion::FlashAlpha;
+    bool active = false, flashOnly = false;
+    void Begin(uint64_t now, bool quick = false) {
+        start = now; active = true; flashOnly = quick;
+        peak = quick ? QuickFlashAlpha : SnipMotion::FlashAlpha;
+    }
     uint32_t FlashAlpha(uint64_t now) const {
         if (!active || now >= start + SnipMotion::FlashMs) return 0;
         const uint32_t e = SnipMotion::EaseOut256(now - start, SnipMotion::FlashMs);
-        return SnipMotion::FlashAlpha * (256 - e) / 256;
+        return peak * (256 - e) / 256;
     }
     // The overlay (dim and toolbar) opacity, 255 until the flash ends.
     uint32_t OverlayAlpha(uint64_t now) const {
@@ -322,7 +328,9 @@ struct SnipOutro {
         const uint32_t e = SnipMotion::EaseOut256(now - start - SnipMotion::FlashMs, SnipMotion::FadeMs);
         return 255 * (256 - e) / 256;
     }
-    bool Done(uint64_t now) const { return active && now >= start + SnipMotion::FlashMs + SnipMotion::FadeMs; }
+    bool Done(uint64_t now) const {
+        return active && now >= start + SnipMotion::FlashMs + (flashOnly ? 0 : SnipMotion::FadeMs);
+    }
 };
 
 // The "Screenshot saved" toast: 5 s, paused while hovered, with a fade in

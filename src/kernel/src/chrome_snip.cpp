@@ -169,8 +169,9 @@ void ChromeBuildSnipToast(const ChromeSnipToastLayout& l, const ChromeSnipToastM
     dl.Fill(t.x - 1, t.y, 1, t.h, frame);
     dl.Fill(t.x + t.w, t.y, 1, t.h, frame);
     const int pad = Px(s, SN::ToastPad), tx = l.open.x, width = r.x + r.w - pad - tx;
-    int y = r.y + pad + (l.open.y + l.open.h - r.y - pad - (s.Line(CF::Strong) + Px(s, 4) + s.Line(CF::Small) +
-                                                            Px(s, 12) + l.open.h)) / 2;
+    // The text (and Open) centred in the content height.
+    const int block = s.Line(CF::Strong) + Px(s, 4) + s.Line(CF::Small) + (m.openable ? Px(s, 12) + l.open.h : 0);
+    int y = r.y + pad + (l.open.y + l.open.h - r.y - pad - block) / 2;
     ChromeElidedText(dl, s, CF::Strong, tx, y, m.title, p.text, width);
     y += s.Line(CF::Strong) + Px(s, 4);
     ChromeElidedText(dl, s, CF::Small, tx, y, m.detail, p.mutedText, width);
