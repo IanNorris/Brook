@@ -18,6 +18,7 @@ struct ChromeSnipMetrics {
     static constexpr int SeparatorH = 20, SeparatorGap = 6, ButtonRadius = 8, ShellRadius = 12, LabelRadius = 6;
     static constexpr int LabelPadX = 8, LabelPadY = 4, LabelOffset = 18;
     static constexpr int ToastPad = 12, ToastGap = 12, ToastText = 224, ToastMargin = 16, ToastButtonH = 28;
+    static constexpr int ToastButtonGap = 8, ToastButtonPadX = 16, ToastButtonRadius = 6;
     static constexpr int ThumbW = 160, ThumbH = 90;
 };
 
@@ -44,19 +45,19 @@ ChromeSnipLabel ChromeSnipLabelFor(const ChromeStyle& s, const DesktopRect& head
 void ChromeBuildSnipLabel(const ChromeSnipLabel& l, const ChromeStyle& s, ChromeDisplayList& dl);
 
 // The toast: a thumbnail on the left, "Screenshot saved", the file name and
-// an Open button. thumbW x thumbH is the thumbnail (at most ThumbW x ThumbH,
-// scaled by the metrics); the caller blits its pixels into `thumb`.
-struct ChromeSnipToastLayout {
-    DesktopRect panel, thumb, open;
-};
+// two actions, Edit (primary: markup in Photos, like a thumbnail click) and
+// Open. thumbW x thumbH is the thumbnail (at most ThumbW x ThumbH, scaled by
+// the metrics); the caller blits its pixels into `thumb`.
+using ChromeSnipToastLayout = SnipToastHits;
 ChromeSnipToastLayout ChromeSnipToastLayoutFor(const ChromeStyle& s, uint32_t screenW, uint32_t desktopBottom,
                                                uint32_t thumbW, uint32_t thumbH);
 struct ChromeSnipToastModel {
     const char* title;   // "Screenshot saved", or a failure
     const char* detail;  // the file name, or why it failed
-    bool openable;       // the Open action (a saved file)
+    bool openable;       // the Edit and Open actions (a saved file)
 };
-void ChromeBuildSnipToast(const ChromeSnipToastLayout& l, const ChromeSnipToastModel& m, int32_t mx, int32_t my,
+// hover: the part under the pointer (SnipToastHit); the thumbnail lights Edit.
+void ChromeBuildSnipToast(const ChromeSnipToastLayout& l, const ChromeSnipToastModel& m, SnipToastPart hover,
                           const ChromeStyle& s, ChromeDisplayList& dl);
 // The thumbnail size for a capture of w x h at the style's scale.
 void ChromeSnipThumbSize(const ChromeStyle& s, uint32_t w, uint32_t h, uint32_t* tw, uint32_t* th);

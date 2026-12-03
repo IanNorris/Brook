@@ -146,12 +146,13 @@ ChromeSnipToastLayout ChromeSnipToastLayoutFor(const ChromeStyle& s, uint32_t sc
     const int tw = int(thumbW) < boxW ? int(thumbW) : boxW, th = int(thumbH) < boxH ? int(thumbH) : boxH;
     l.thumb = {l.panel.x + pad + (boxW - tw) / 2, l.panel.y + pad + (inner - th) / 2, tw, th};
     const int tx = l.panel.x + pad + boxW + gap;
-    const int buttonW = s.TextWidth("Open", CF::Label) + Px(s, 32);
-    l.open = {tx, l.panel.y + pad + inner - Px(s, SN::ToastButtonH), buttonW, Px(s, SN::ToastButtonH)};
+    const int bh = Px(s, SN::ToastButtonH), by = l.panel.y + pad + inner - bh, bpad = 2 * Px(s, SN::ToastButtonPadX);
+    l.edit = {tx, by, s.TextWidth("Edit", CF::Label) + bpad, bh};
+    l.open = {l.edit.x + l.edit.w + Px(s, SN::ToastButtonGap), by, s.TextWidth("Open", CF::Label) + bpad, bh};
     return l;
 }
 
-void ChromeBuildSnipToast(const ChromeSnipToastLayout& l, const ChromeSnipToastModel& m, int32_t mx, int32_t my,
+void ChromeBuildSnipToast(const ChromeSnipToastLayout& l, const ChromeSnipToastModel& m, SnipToastPart hover,
                           const ChromeStyle& s, ChromeDisplayList& dl) {
     const auto& p = s.P();
     const DesktopRect& r = l.panel;
@@ -161,25 +162,36 @@ void ChromeBuildSnipToast(const ChromeSnipToastLayout& l, const ChromeSnipToastM
     dl.Fill(r.x, r.y + r.h - 1, r.w, 1, border);
     dl.Fill(r.x, r.y, 1, r.h, border);
     dl.Fill(r.x + r.w - 1, r.y, 1, r.h, border);
-    // The thumbnail's frame (its pixels are blitted inside afterwards).
+    // The thumbnail's frame (its pixels are blitted inside afterwards); the
+    // accent while the thumbnail is hovered, as it is clickable.
     const DesktopRect& t = l.thumb;
-    const uint32_t frame = 0xff000000u | ChromeBlendColor(p.text, p.launcher, p.chromeDark ? 48 : 72);
+    const bool thumbHot = m.openable && hover == SnipToastPart::Thumb;
+    const uint32_t frame = 0xff000000u | (thumbHot ? p.accent : ChromeBlendColor(p.text, p.launcher, p.chromeDark ? 48 : 72));
     dl.Fill(t.x - 1, t.y - 1, t.w + 2, 1, frame);
     dl.Fill(t.x - 1, t.y + t.h, t.w + 2, 1, frame);
     dl.Fill(t.x - 1, t.y, 1, t.h, frame);
     dl.Fill(t.x + t.w, t.y, 1, t.h, frame);
-    const int pad = Px(s, SN::ToastPad), tx = l.open.x, width = r.x + r.w - pad - tx;
-    // The text (and Open) centred in the content height.
-    const int block = s.Line(CF::Strong) + Px(s, 4) + s.Line(CF::Small) + (m.openable ? Px(s, 12) + l.open.h : 0);
-    int y = r.y + pad + (l.open.y + l.open.h - r.y - pad - block) / 2;
+    const int pad = Px(s, SN::ToastPad), tx = l.edit.x, width = r.x + r.w - pad - tx;
+    // The text (and the actions) centred in the content height.
+    const int block = s.Line(CF::Strong) + Px(s, 4) + s.Line(CF::Small) + (m.openable ? Px(s, 12) + l.edit.h : 0);
+    int y = r.y + pad + (l.edit.y + l.edit.h - r.y - pad - block) / 2;
     ChromeElidedText(dl, s, CF::Strong, tx, y, m.title, p.text, width);
     y += s.Line(CF::Strong) + Px(s, 4);
     ChromeElidedText(dl, s, CF::Small, tx, y, m.detail, p.mutedText, width);
     if (!m.openable) return;
-    const bool hover = l.open.contains(mx, my);
-    dl.MaterialRect(l.open, 0xff000000u | (hover ? ChromeBlendColor(0xffffff, p.accent, 28) : p.accent), unsigned(Px(s, 6)));
-    dl.Text(CF::Label, l.open.x + (l.open.w - s.TextWidth("Open", CF::Label)) / 2,
-            l.open.y + (l.open.h - s.Line(CF::Label)) / 2, "Open", p.onAccent);
+    const SnipToastPart hot = SnipToastHotButton(hover);
+    const unsigned radius = unsigned(Px(s, SN::ToastButtonRadius));
+    auto label = [&](const DesktopRect& b, const char* text, uint32_t ink) {
+        dl.Text(CF::Label, b.x + (b.w - s.TextWidth(text, CF::Label)) / 2, b.y + (b.h - s.Line(CF::Label)) / 2, text, ink);
+    };
+    // Edit: the primary action, filled with the accent.
+    dl.MaterialRect(l.edit, 0xff000000u | (hot == SnipToastPart::Edit ? ChromeBlendColor(0xffffff, p.accent, 28) : p.accent),
+                    radius);
+    label(l.edit, "Edit", p.onAccent);
+    // Open: secondary, a quiet button on the card (the toolbar's hover fill).
+    dl.MaterialRect(l.open, s.MaterialColor(hot == SnipToastPart::Open ? p.taskHover : p.taskButton), radius);
+    dl.MaterialOutline(l.open, Hairline(s, p.launcher), radius);
+    label(l.open, "Open", p.text);
 }
 
 } // namespace brook

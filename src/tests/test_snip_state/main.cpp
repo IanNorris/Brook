@@ -1,5 +1,6 @@
 // Snip overlay state: region drags, the double-click window capture, window
-// hover, the toolbar, keys, head clamping, and the flash/fade/toast timing.
+// hover, the toolbar, keys, head clamping, the flash/fade/toast timing and
+// the toast's hit targets and launches.
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -192,6 +193,43 @@ static void motion() {
     CHECK(!t.Expired(30000) && t.Alpha(30000) == 0);
 }
 
+static void toast() {
+    // Thumbnail on the left, Edit then Open under the text.
+    SnipToastHits h{};
+    h.panel = {1000, 600, 420, 120};
+    h.thumb = {1012, 615, 160, 90};
+    h.edit = {1184, 680, 54, 28};
+    h.open = {1246, 680, 62, 28};
+    CHECK(SnipToastHit(h, 1100, 650, true) == SnipToastPart::Thumb);
+    CHECK(SnipToastHit(h, 1190, 690, true) == SnipToastPart::Edit);
+    CHECK(SnipToastHit(h, 1237, 707, true) == SnipToastPart::Edit);
+    CHECK(SnipToastHit(h, 1238, 690, true) == SnipToastPart::None);   // the gap between them
+    CHECK(SnipToastHit(h, 1246, 680, true) == SnipToastPart::Open);
+    CHECK(SnipToastHit(h, 1307, 707, true) == SnipToastPart::Open);
+    CHECK(SnipToastHit(h, 1308, 690, true) == SnipToastPart::None);
+    CHECK(SnipToastHit(h, 1300, 620, true) == SnipToastPart::None);   // the text
+    CHECK(SnipToastHit(h, 999, 650, true) == SnipToastPart::None);    // off the card
+    // A failed save: no actions anywhere.
+    CHECK(SnipToastHit(h, 1100, 650, false) == SnipToastPart::None);
+    CHECK(SnipToastHit(h, 1190, 690, false) == SnipToastPart::None);
+    CHECK(SnipToastHit(h, 1250, 690, false) == SnipToastPart::None);
+    // With Photos: Edit and the thumbnail edit, Open views.
+    CHECK(SnipToastLaunchFor(SnipToastPart::Edit, true, true) == SnipToastLaunch::EditFile);
+    CHECK(SnipToastLaunchFor(SnipToastPart::Thumb, true, false) == SnipToastLaunch::EditFile);
+    CHECK(SnipToastLaunchFor(SnipToastPart::Open, true, false) == SnipToastLaunch::ViewFile);
+    CHECK(SnipToastLaunchFor(SnipToastPart::None, true, true) == SnipToastLaunch::None);
+    // Without Photos: every action opens the folder in Files, or nothing.
+    CHECK(SnipToastLaunchFor(SnipToastPart::Edit, false, true) == SnipToastLaunch::OpenFolder);
+    CHECK(SnipToastLaunchFor(SnipToastPart::Thumb, false, true) == SnipToastLaunch::OpenFolder);
+    CHECK(SnipToastLaunchFor(SnipToastPart::Open, false, true) == SnipToastLaunch::OpenFolder);
+    CHECK(SnipToastLaunchFor(SnipToastPart::Edit, false, false) == SnipToastLaunch::None);
+    CHECK(SnipToastLaunchFor(SnipToastPart::Open, false, false) == SnipToastLaunch::None);
+    // Hovering the thumbnail lights Edit, its action.
+    CHECK(SnipToastHotButton(SnipToastPart::Thumb) == SnipToastPart::Edit);
+    CHECK(SnipToastHotButton(SnipToastPart::Open) == SnipToastPart::Open);
+    CHECK(SnipToastHotButton(SnipToastPart::None) == SnipToastPart::None);
+}
+
 static void names() {
     char name[48];
     auto t = SnipCivil(0);
@@ -215,6 +253,7 @@ int main() {
     toolbar();
     heads();
     motion();
+    toast();
     names();
     std::puts("test_snip_state: ok");
     return 0;

@@ -6,6 +6,7 @@
 #include <cstring>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 #include "snip_render.h"
 #include "png_encode.h"
@@ -169,17 +170,25 @@ void States(const char* theme, unsigned material, unsigned mode, const DesktopMe
     SnipRender(scene.Frozen(), scene.Out(), screen, v, scene.scratch);
     Save((base + "fade").c_str(), scene.out.data(), W, H, W);
 
-    // The toast on the desktop (drawn as the shell layer would).
-    {
+    // The toast on the desktop (drawn as the shell layer would), idle and with
+    // the thumbnail (which lights Edit) and Open hovered.
+    uint32_t tw = 0, th = 0;
+    ChromeSnipThumbSize(s, 760, 480, &tw, &th);
+    std::vector<uint32_t> thumb(size_t(tw) * th);
+    SnipDownscale(scene.Frozen(), {900, 380, 760, 480}, thumb.data(), tw, th);
+    const auto l = ChromeSnipToastLayoutFor(s, W, H - 48, tw, th);
+    const struct { SnipToastPart hover; bool openable; const char* name; } toasts[] = {
+        {SnipToastPart::None, true, "toast"}, {SnipToastPart::Thumb, true, "toast-thumb-hover"},
+        {SnipToastPart::Open, true, "toast-open-hover"}, {SnipToastPart::None, false, "toast-failed"},
+    };
+    for (const auto& variant : toasts) {
         std::vector<uint32_t> desk = scene.frozen;
-        uint32_t tw = 0, th = 0;
-        ChromeSnipThumbSize(s, 760, 480, &tw, &th);
-        std::vector<uint32_t> thumb(size_t(tw) * th);
-        SnipDownscale(scene.Frozen(), {900, 380, 760, 480}, thumb.data(), tw, th);
-        const auto l = ChromeSnipToastLayoutFor(s, W, H - 48, tw, th);
         ChromeListStorage<96, 512> storage;
         auto list = ChromeListOn(storage);
-        ChromeBuildSnipToast(l, {"Screenshot saved", "Screenshot 2026-12-03 10-11-12.png", true}, -1, -1, s, list);
+        const ChromeSnipToastModel model = variant.openable
+            ? ChromeSnipToastModel{"Screenshot saved", "Screenshot 2026-12-03 10-11-12.png", true}
+            : ChromeSnipToastModel{"Screenshot not saved", "The disk is full", false};
+        ChromeBuildSnipToast(l, model, variant.hover, s, list);
         std::vector<uint32_t> layer(size_t(l.panel.w) * l.panel.h, 0);
         ChromeTarget t{layer.data(), uint32_t(l.panel.w), uint32_t(l.panel.w), uint32_t(l.panel.h), l.panel.x, l.panel.y};
         ChromeExecute(list, t, *s.fonts);
@@ -192,12 +201,63 @@ void States(const char* theme, unsigned material, unsigned mode, const DesktopMe
                 uint32_t& d = desk[size_t(dy) * W + dx];
                 d = snip_detail::Mix(d, c & 0xffffff, a);
             }
-        Save((base + "toast").c_str(), desk.data(), W, H, W);
+        // The hovered button differs from the idle one.
+        if (variant.hover != SnipToastPart::None) {
+            ChromeListStorage<96, 512> idleStorage;
+            auto idle = ChromeListOn(idleStorage);
+            ChromeBuildSnipToast(l, model, SnipToastPart::None, s, idle);
+            std::vector<uint32_t> idleLayer(layer.size(), 0);
+            ChromeTarget it{idleLayer.data(), uint32_t(l.panel.w), uint32_t(l.panel.w), uint32_t(l.panel.h), l.panel.x, l.panel.y};
+            ChromeExecute(idle, it, *s.fonts);
+            const DesktopRect& hot = variant.hover == SnipToastPart::Open ? l.open : l.edit;
+            const DesktopRect& cold = variant.hover == SnipToastPart::Open ? l.edit : l.open;
+            auto at = [&](const std::vector<uint32_t>& px, int x, int y) {
+                return px[size_t(y - l.panel.y) * l.panel.w + (x - l.panel.x)];
+            };
+            CHECK(at(layer, hot.x + 3, hot.y + hot.h / 2) != at(idleLayer, hot.x + 3, hot.y + hot.h / 2));
+            CHECK(at(layer, cold.x + 3, cold.y + cold.h / 2) == at(idleLayer, cold.x + 3, cold.y + cold.h / 2));
+        }
+        Save((base + variant.name).c_str(), desk.data(), W, H, W);
+    }
+}
+
+// The toast's layout at each scale: the thumbnail, the text column and both
+// actions inside the card without overlapping, and hit tests that land on
+// what is drawn.
+void ToastLayout(const DesktopMetrics& m) {
+    for (unsigned material : {BROOK_THEME_GLASS, BROOK_THEME_OPAQUE}) {
+        const ChromeStyle s = Style(material, BROOK_MODE_DARK, m);
+        uint32_t tw = 0, th = 0;
+        for (const auto& size : {std::pair<uint32_t, uint32_t>{1920, 1080}, {300, 1200}, {2000, 100}}) {
+            ChromeSnipThumbSize(s, size.first, size.second, &tw, &th);
+            CHECK(tw <= s.M(ChromeSnipMetrics::ThumbW) && th <= s.M(ChromeSnipMetrics::ThumbH));
+            const uint32_t sw = m.pixels(1920), bottom = m.pixels(1032);
+            const auto l = ChromeSnipToastLayoutFor(s, sw, bottom, tw, th);
+            const int pad = int(s.M(ChromeSnipMetrics::ToastPad));
+            auto inside = [](const DesktopRect& a, const DesktopRect& b) {
+                return a.x >= b.x && a.y >= b.y && a.x + a.w <= b.x + b.w && a.y + a.h <= b.y + b.h;
+            };
+            const DesktopRect content{l.panel.x + pad, l.panel.y + pad, l.panel.w - 2 * pad, l.panel.h - 2 * pad};
+            CHECK(inside(l.thumb, content) && inside(l.edit, content) && inside(l.open, content));
+            CHECK(l.panel.x + l.panel.w < int(sw) && l.panel.y + l.panel.h < int(bottom));
+            CHECK(l.edit.x > l.thumb.x + l.thumb.w);                       // right of the thumbnail
+            CHECK(l.open.x >= l.edit.x + l.edit.w + int(s.M(ChromeSnipMetrics::ToastButtonGap)));
+            CHECK(l.open.y == l.edit.y && l.open.h == l.edit.h);
+            CHECK(l.edit.w >= s.TextWidth("Edit", ChromeFont::Label) + 2 * int(s.M(8)));
+            CHECK(l.open.w >= s.TextWidth("Open", ChromeFont::Label) + 2 * int(s.M(8)));
+            CHECK(SnipToastHit(l, l.edit.x + l.edit.w / 2, l.edit.y + l.edit.h / 2, true) == SnipToastPart::Edit);
+            CHECK(SnipToastHit(l, l.open.x + l.open.w / 2, l.open.y + l.open.h / 2, true) == SnipToastPart::Open);
+            CHECK(SnipToastHit(l, l.thumb.x + l.thumb.w / 2, l.thumb.y + l.thumb.h / 2, true) == SnipToastPart::Thumb);
+            CHECK(SnipToastHit(l, l.edit.x + l.edit.w + 1, l.edit.y + 1, true) == SnipToastPart::None);
+            CHECK(SnipToastHit(l, l.open.x + 1, l.open.y + 1, false) == SnipToastPart::None);
+        }
     }
 }
 } // namespace
 
 int main() {
+    ToastLayout(DesktopMetric100);
+    ToastLayout(DesktopMetric200);
     States("glass", BROOK_THEME_GLASS, BROOK_MODE_MIXED, DesktopMetric100);
     States("glass-light", BROOK_THEME_GLASS, BROOK_MODE_LIGHT, DesktopMetric100);
     States("opaque-dark", BROOK_THEME_OPAQUE, BROOK_MODE_DARK, DesktopMetric100);

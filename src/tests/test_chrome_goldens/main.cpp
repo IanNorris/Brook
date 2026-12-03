@@ -1243,7 +1243,8 @@ void WebAppTitles(const std::string& prefix, uint32_t theme, const DesktopMetric
 }
 
 // The screenshot overlay's toolbar (Region selected, Window hovered, then the
-// close button hovered), its size label and the "Screenshot saved" toast.
+// close button hovered), its size label and the "Screenshot saved" toast
+// (the thumbnail hovered, lighting Edit, then Open hovered).
 void Snip(const std::string& prefix, unsigned material, const DesktopMetrics& m) {
     const ChromeStyle s = StyleFor(material, m, material == BROOK_THEME_GLASS);
     const DesktopRect head{0, 0, m.pixels(900), m.pixels(400)};
@@ -1273,8 +1274,12 @@ void Snip(const std::string& prefix, unsigned material, const DesktopMetrics& m)
         ChromeListStorage<96, 512> storage;
         auto list = ChromeListOn(storage);
         const ChromeSnipToastModel model{"Screenshot saved", "Screenshot 2026-12-03 10-11-12.png", true};
-        ChromeBuildSnipToast(toast, model, toast.open.x + 2, toast.open.y + 2, s, list);
+        // Hovering the thumbnail lights Edit, its action.
+        ChromeBuildSnipToast(toast, model, SnipToastPart::Thumb, s, list);
         Check(prefix + "snip-toast", list, s, toast.panel.x, toast.panel.y, toast.panel.w, toast.panel.h);
+        auto openHover = ChromeListOn(storage);
+        ChromeBuildSnipToast(toast, model, SnipToastPart::Open, s, openHover);
+        Check(prefix + "snip-toast-open", openHover, s, toast.panel.x, toast.panel.y, toast.panel.w, toast.panel.h);
     }
 }
 

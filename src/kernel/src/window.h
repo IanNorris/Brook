@@ -491,12 +491,14 @@ struct SnipTarget;
 uint32_t WmSnipTargets(SnipTarget* out, uint32_t max);
 // The frame of window wmId (as WmSnipTargets reports it); false if absent.
 bool WmSnipWindowRect(uint32_t wmId, DesktopRect* out);
-// Opens a file in Photos (brook-photos <path>), or a folder in Files;
+// Opens a file in Photos (brook-photos <path>), in Photos' markup mode
+// (brook-photos --edit <path>), or a folder in Files;
 // they run the launch on the caller's thread (a kernel worker, never the
 // compositor). -2: the program is not installed.
 inline constexpr char WmPhotosProgram[] = "/nix/profile/bin/brook-photos";
 inline constexpr char WmFilesProgram[] = "/nix/profile/bin/brook-nautilus";
 int WmOpenInPhotos(const char* path);
+int WmEditInPhotos(const char* path);
 int WmOpenFolderInFiles(const char* path);
 bool WmProgramAvailable(const char* path);
 uint32_t WmGetCaptureMasks(CaptureMaskRect* out);
