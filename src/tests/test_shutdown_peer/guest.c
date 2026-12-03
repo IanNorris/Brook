@@ -63,6 +63,16 @@ static void wait_ok(pid_t pid)
     assert(WIFEXITED(status) && !WEXITSTATUS(status));
 }
 
+static void sandbox_fixture(void)
+{
+    int connector = socket(AF_UNIX, SOCK_STREAM, 0);
+    char byte;
+    assert(getpid() == 1 && connector >= 0);
+    assert(!connect(connector, (const struct sockaddr *)&address, sizeof(address)));
+    assert(read(connector, &byte, 1) == 0);
+    close(connector);
+}
+
 static void proxy_fixture(int control)
 {
     int pair[2];
@@ -84,12 +94,9 @@ static void proxy_fixture(int control)
     if (!app) {
         close(listener);
         close(control);
-        int connector = socket(AF_UNIX, SOCK_STREAM, 0);
-        assert(getpid() == 1 && connector >= 0);
-        assert(!connect(connector, (const struct sockaddr *)&address, sizeof(address)));
-        assert(read(connector, &byte, 1) == 0);
-        close(connector);
-        _exit(0);
+        execl("/data/shutdown-peer", "shutdown-peer", "sandbox", NULL);
+        perror("exec sandbox fixture");
+        _exit(1);
     }
     int accepted = accept(listener, NULL, NULL);
     assert(accepted >= 0);
@@ -112,6 +119,10 @@ static void proxy_fixture(int control)
 
 int main(int argc, char **argv)
 {
+    if (argc == 2 && strcmp(argv[1], "sandbox") == 0) {
+        sandbox_fixture();
+        return 0;
+    }
     if (argc == 2) {
         proxy_fixture(atoi(argv[1]));
         return 0;
@@ -132,6 +143,9 @@ int main(int argc, char **argv)
     close(transport[1]);
     int proof[2];
     proof_message(transport[0], proof, 0);
+    long legacy = inhibit(BROOK_SHUTDOWN_INHIBIT_ACQUIRE, 0, "direct fixture", 0);
+    assert(legacy > 0 && !inhibit(BROOK_SHUTDOWN_INHIBIT_RELEASE, legacy, NULL, 0));
+    check_error(inhibit(BROOK_SHUTDOWN_INHIBIT_ACQUIRE, proxy, "proxy without proof", 0), EOPNOTSUPP);
     check_error(inhibit(BROOK_SHUTDOWN_INHIBIT_ACQUIRE_PROXIED, transport[0], "nonproof", proxy), EBADF);
     check_error(inhibit(BROOK_SHUTDOWN_INHIBIT_ACQUIRE_PROXIED, proof[0], "wrong proxy", getpid()), EPERM);
     int alias = dup(proof[0]);
