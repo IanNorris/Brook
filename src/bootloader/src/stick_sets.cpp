@@ -129,6 +129,18 @@ static bool KeptTrial(EFI_HANDLE image, EFI_BOOT_SERVICES* bs) {
     return DeleteKeepMarker(image, bs) && match;
 }
 
+static bool LegacyTrialMatches(EFI_HANDLE image, EFI_BOOT_SERVICES* bs) {
+    UINTN markerBytes = 0, setBytes = 0;
+    auto* marker = ReadFile(image, bs, u"TRIAL.BIN", &markerBytes, BROOK_STICK_PAYLOAD_ID_BYTES);
+    if (!marker) return false;
+    auto* set = ReadFile(image, bs, u"SET.BIN", &setBytes, BROOK_STICK_SET_BYTES);
+    const bool match = set && setBytes == BROOK_STICK_SET_BYTES &&
+        BrookStickTrialMatches(marker, markerBytes, set);
+    if (set) FreePages(bs, reinterpret_cast<EFI_PHYSICAL_ADDRESS>(set), setBytes);
+    FreePages(bs, reinterpret_cast<EFI_PHYSICAL_ADDRESS>(marker), markerBytes);
+    return match;
+}
+
 static bool LoadSet(EFI_HANDLE image, EFI_BOOT_SERVICES* bs, unsigned slot, uint8_t*& kernel, UINTN& kb,
                     uint8_t*& initrd, UINTN& ib, BootStick& out, const uint8_t* expected = nullptr) {
     kernel = initrd = nullptr; kb = ib = 0;
@@ -218,11 +230,13 @@ static bool LoadManaged(EFI_HANDLE image, EFI_BOOT_SERVICES* bs, const uint8_t* 
 }
 
 bool LoadStickSet(EFI_HANDLE image, EFI_BOOT_SERVICES* bs, uint8_t*& kernel, UINTN& kb,
-                  uint8_t*& initrd, UINTN& ib, BootStick& out, bool& managed) {
+                  uint8_t*& initrd, UINTN& ib, BootStick& out, bool& required) {
     out = {};
     FillStickVolume(image, bs, out);
     uint8_t records[2][BROOK_STICK_SLOTS_BYTES]{};
+    bool managed = false;
     const auto* slots = ReadSlots(image, bs, records, managed);
+    required = managed;
     if (managed) {
         ConsoleSetQuiet(false);
         if (!LoadManaged(image, bs, slots, kernel, kb, initrd, ib, out)) return false;
@@ -231,23 +245,18 @@ bool LoadStickSet(EFI_HANDLE image, EFI_BOOT_SERVICES* bs, uint8_t*& kernel, UIN
     }
     const bool pending = Exists(image, bs, u"TRIAL.BIN");
     const bool run = Exists(image, bs, u"TRIAL.RUN");
-    int first = BrookStickFirstSet(pending, run);
-    if (pending && !DeleteKeepMarker(image, bs)) {
-        // A new trial must never inherit an earlier one-shot marker.
-        first = BROOK_STICK_PREV;
-        out.trial = BROOK_STICK_TRIAL_MARK_FAILED;
-    } else if (pending) {
-        // One attempt for the new set: consume the marker before booting it.
-        if (RenameRootFile(image, bs, u"TRIAL.BIN", u"TRIAL.RUN")) out.trial = BROOK_STICK_TRIAL_STARTED;
-        else out.trial = BROOK_STICK_TRIAL_MARK_FAILED;
-    } else if (run && KeptTrial(image, bs)) {
-        first = BROOK_STICK_ROOT;
-        out.trial = BROOK_STICK_TRIAL_STARTED;
+    required = pending || run;
+    bool tryRoot = !required;
+    if (pending && !run) {
+        tryRoot = LegacyTrialMatches(image, bs) && DeleteKeepMarker(image, bs) &&
+            RenameRootFile(image, bs, u"TRIAL.BIN", u"TRIAL.RUN");
+        out.trial = tryRoot ? BROOK_STICK_TRIAL_STARTED : BROOK_STICK_TRIAL_MARK_FAILED;
     } else if (run) {
-        out.trial = BROOK_STICK_TRIAL_UNCONFIRMED;
+        tryRoot = !pending && KeptTrial(image, bs);
+        out.trial = tryRoot ? BROOK_STICK_TRIAL_STARTED : BROOK_STICK_TRIAL_UNCONFIRMED;
     }
-    for (int attempt = 0; attempt < 2; ++attempt) {
-        const bool prev = (attempt == 0) == (first == BROOK_STICK_PREV);
+    for (unsigned attempt = 0; attempt < (tryRoot ? 2u : 1u); ++attempt) {
+        const bool prev = !tryRoot || attempt != 0;
         if (LoadSet(image, bs, prev ? BROOK_STICK_PREV : BROOK_STICK_ROOT, kernel, kb, initrd, ib, out)) {
             out.set = prev ? BROOK_STICK_PREV : BROOK_STICK_ROOT;
             ConsoleSetQuiet(false);
@@ -256,14 +265,13 @@ bool LoadStickSet(EFI_HANDLE image, EFI_BOOT_SERVICES* bs, uint8_t*& kernel, UIN
                 : u"Brook stick: root set invalid; booting the previous set (PREV)");
             else if (out.trial == BROOK_STICK_TRIAL_STARTED)
                 ConsolePrintLine(u"Brook stick: trial boot of the new set (one attempt)");
-            else if (out.trial == BROOK_STICK_TRIAL_MARK_FAILED)
-                ConsolePrintLine(u"Brook stick: could not mark the trial; booting the new set");
             else ConsolePrintLine(u"Brook stick: root set verified");
             return true;
         }
     }
     ConsoleSetQuiet(false);
-    ConsolePrintLine(u"Brook stick: no verified set; using the configured kernel");
+    ConsolePrintLine(required ? u"Brook stick: no confirmed fallback for this trial" :
+        u"Brook stick: no verified set; using the configured kernel");
     return false;
 }
 

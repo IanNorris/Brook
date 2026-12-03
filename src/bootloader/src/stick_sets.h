@@ -7,9 +7,10 @@ bool ReadStickFeatures(EFI_HANDLE image, EFI_BOOT_SERVICES* bs, const BootStick&
                        bool safe, BootFeatureFiles& out, bool catalogActive);
 // STICK_SETS=1: verify SET.BIN (root) or PREV/SET.BIN and load that pair.
 // Consumes TRIAL.BIN (renamed to TRIAL.RUN) before a trial boot; an
-// unconfirmed TRIAL.RUN selects PREV first. Fills the boot volume identity.
-// Returns false (no buffers) when neither set verifies.
+// unconfirmed TRIAL.RUN selects only the confirmed fallback. Fills the volume
+// identity. required stays true for journal and trial boots to prevent an
+// unverified configured-kernel fallback when no eligible set can load.
 void FillStickVolume(EFI_HANDLE image, EFI_BOOT_SERVICES* bs, BootStick& out);
 bool LoadStickSet(EFI_HANDLE image, EFI_BOOT_SERVICES* bs, uint8_t*& kernel, UINTN& kernelBytes,
-                  uint8_t*& initrd, UINTN& initrdBytes, BootStick& out, bool& managed);
+                  uint8_t*& initrd, UINTN& initrdBytes, BootStick& out, bool& required);
 }}

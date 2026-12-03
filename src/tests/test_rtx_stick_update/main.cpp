@@ -101,9 +101,12 @@ static void Install(const std::string& root, const FileSet& s) {
 // What STICK_SETS loader code would boot (mirror of stick_sets.cpp).
 static std::string LoaderChoice(const std::string& root) {
     const bool pending = Exists(root + "/TRIAL.BIN"), run = Exists(root + "/TRIAL.RUN");
-    const int first = BrookStickFirstSet(pending, run);
-    for (int attempt = 0; attempt < 2; ++attempt) {
-        const bool prev = (attempt == 0) == (first == BROOK_STICK_PREV);
+    const Bytes marker = Get(root + "/TRIAL.BIN");
+    const Bytes current = Get(root + "/SET.BIN");
+    const bool tryRoot = !run && (!pending || (current.size() == BROOK_STICK_SET_BYTES &&
+        BrookStickTrialMatches(marker.data(), marker.size(), current.data())));
+    for (unsigned attempt = 0; attempt < (tryRoot ? 2u : 1u); ++attempt) {
+        const bool prev = !tryRoot || attempt != 0;
         const Bytes set = Get(root + (prev ? "/PREV/SET.BIN" : "/SET.BIN"));
         const Bytes k = Get(root + (prev ? "/PREV/BROOK.ELF" : "/KERNEL/BROOK.ELF"));
         const Bytes i = Get(root + (prev ? "/PREV/INITRD.IMG" : "/INITRD.IMG"));
@@ -199,6 +202,66 @@ static void ManagedSlots() {
     assert(RtxConfirmed(&slots, BROOK_STICK_PREV));
     Put(root + "/PREV/SET.BIN", b.files[RTX_SET]);
     assert(!RtxReadSlots(root.c_str(), &slots) && !RtxConfirmed(&slots, BROOK_STICK_PREV));
+}
+
+static void ReplaceRunningTrial(bool managed) {
+    const auto a = SlotSet("confirmed-a", 1), b = SlotSet("trial-b", 2), c = SlotSet("trial-c", 3);
+    for (const char* failure : {"stage", "swap", ""}) {
+        const std::string root = Root();
+        Install(root, a);
+        RtxSlots slots;
+        if (managed) {
+            assert(!RtxReadSlots(root.c_str(), &slots));
+            assert(!RtxCommitSlots(root.c_str(), &slots));
+        }
+        RtxReceipt receipt;
+        assert(Apply(root, b, BROOK_STICK_ROOT, &receipt) == RTX_OK);
+        assert(!rename((root + "/TRIAL.BIN").c_str(), (root + "/TRIAL.RUN").c_str()));
+        Put(root + "/TRIAL.KPT", b.files[RTX_SET]);
+        const Bytes goodSet = Get(root + "/PREV/SET.BIN");
+        const Bytes goodKernel = Get(root + "/PREV/BROOK.ELF");
+        const Bytes goodInitrd = Get(root + "/PREV/INITRD.IMG");
+        assert(goodSet == a.files[RTX_SET]);
+        const int updated = Apply(root, c, BROOK_STICK_ROOT, &receipt, *failure ? failure : nullptr);
+        assert(Get(root + "/PREV/SET.BIN") == goodSet &&
+               Get(root + "/PREV/BROOK.ELF") == goodKernel && Get(root + "/PREV/INITRD.IMG") == goodInitrd);
+        assert(!Exists(root + "/PREV2/SET.BIN"));
+        if (!strcmp(failure, "stage")) {
+            assert(updated == RTX_E_STAGE && Exists(root + "/TRIAL.KPT"));
+            assert(Get(root + "/SET.BIN") == b.files[RTX_SET]);
+        } else if (!strcmp(failure, "swap")) {
+            assert(updated == RTX_E_SWAP && !Exists(root + "/TRIAL.KPT"));
+            assert(Exists(root + "/TRIAL.RUN") && !Exists(root + "/TRIAL.BIN"));
+            assert(LoaderChoice(root) == "PREV:confirmed-a");
+        } else {
+            assert(updated == RTX_OK && std::string(receipt.prev_payload_id) == a.id);
+            assert(!receipt.prev_rebuilt && !Exists(root + "/TRIAL.KPT"));
+            assert(LoaderChoice(root) == "root:trial-c");
+            assert(!rename((root + "/TRIAL.BIN").c_str(), (root + "/TRIAL.RUN").c_str()));
+            assert(LoaderChoice(root) == "PREV:confirmed-a");
+        }
+        if (managed) {
+            assert(!RtxReadSlots(root.c_str(), &slots));
+            assert(RtxConfirmed(&slots, BROOK_STICK_PREV) && !RtxConfirmed(&slots, BROOK_STICK_ROOT));
+            assert(slots.journal[16] == BROOK_STICK_PREV && !slots.journal[17]);
+            if (!*failure) assert(BrookStickSlotBound(slots.journal + 120, slots.sets[0]));
+        }
+        if (!*failure) {
+            // Stale or overlapping markers must never expose a spent root.
+            Put(root + "/TRIAL.BIN", Bytes(b.id.begin(), b.id.end()));
+            assert(LoaderChoice(root) == "PREV:confirmed-a");
+            assert(!unlink((root + "/TRIAL.RUN").c_str()));
+            assert(LoaderChoice(root) == "PREV:confirmed-a");
+            Bytes paddedMarker(c.id.begin(), c.id.end());
+            paddedMarker.push_back(0);
+            assert(!BrookStickTrialMatches(paddedMarker.data(), paddedMarker.size(), c.files[RTX_SET].data()));
+            // Refuse a replacement when the retained payload is no longer verified.
+            Put(root + "/PREV/BROOK.ELF", Bytes{1});
+            assert(Apply(root, b, BROOK_STICK_ROOT, &receipt) == RTX_E_PREV);
+            assert(Get(root + "/SET.BIN") == c.files[RTX_SET]);
+            assert(LoaderChoice(root) == "none");
+        }
+    }
 }
 
 static void ImportLegacyTrial() {
@@ -299,10 +362,6 @@ int main() {
         for (unsigned i = 0; i < RTX_FILE_COUNT; ++i)
             assert(Get(root + "/" + RTX_NAMES[i]) == a.files[i]);
     }
-    // Loader decision table.
-    assert(BrookStickFirstSet(0, 0) == BROOK_STICK_ROOT && BrookStickFirstSet(1, 0) == BROOK_STICK_ROOT &&
-           BrookStickFirstSet(0, 1) == BROOK_STICK_PREV && BrookStickFirstSet(1, 1) == BROOK_STICK_ROOT);
-
     // Successful update from a root boot: PREV = old set, trial pending.
     {
         const std::string root = Root(); Install(root, a);
@@ -368,11 +427,14 @@ int main() {
         RtxReceipt r;
         const FileSet c = MakeSet("brook-rtx-smoke-cccc", 0x33, 2);
         assert(Apply(root, c, BROOK_STICK_ROOT, &r, "swap") == RTX_E_SWAP);
-        assert(Get(root + "/EFI/BOOT/BOOTX64.EFI") == a.files[RTX_LOADER] && Exists(root + "/TRIAL.BIN"));
+        assert(Get(root + "/EFI/BOOT/BOOTX64.EFI") == a.files[RTX_LOADER] && Exists(root + "/TRIAL.RUN"));
+        assert(!Exists(root + "/TRIAL.BIN"));
         assert(LoaderChoice(root) == "PREV:brook-rtx-smoke-aaaa");
     }
     ManagedSlots();
     ImportLegacyTrial();
+    ReplaceRunningTrial(false);
+    ReplaceRunningTrial(true);
     unsetenv("RTX_TEST_FAIL_AT");
     puts("RTX_STICK_UPDATE_PASS");
 }

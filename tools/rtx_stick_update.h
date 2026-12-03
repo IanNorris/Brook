@@ -251,7 +251,7 @@ static inline int RtxApply(const char* root, const RtxManifest* m, uint8_t* cons
     memset(receipt, 0, sizeof(*receipt));
     char path[256], dest[256];
     int changed[RTX_FILE_COUNT] = {0};
-    int result = RTX_OK, swapping = 0;
+    int result = RTX_OK;
     if (!BrookStickSlotValid((unsigned)runningSet)) return RTX_E_RUNNING;
     RtxSlots slots;
     unsigned archive = 0;
@@ -278,6 +278,17 @@ static inline int RtxApply(const char* root, const RtxManifest* m, uint8_t* cons
         snprintf(receipt->failed_step, sizeof(receipt->failed_step), "retain running, newest and pin");
         return RTX_E_PREV;
     }
+    if (!managed) {
+        const int confirmedRoot = runningSet == BROOK_STICK_ROOT && RtxConfirmed(&slots, BROOK_STICK_ROOT);
+        const unsigned fallback = confirmedRoot ? BROOK_STICK_ROOT : BROOK_STICK_PREV;
+        if (!RtxConfirmed(&slots, fallback) || !RtxVerifySlot(root, fallback, slots.sets[fallback - 1]) ||
+            (runningSet == BROOK_STICK_ROOT && !confirmedRoot &&
+             !BrookStickSlotBound(slots.journal + 120, slots.sets[0]))) {
+            snprintf(receipt->failed_step, sizeof(receipt->failed_step), "verify confirmed fallback");
+            return RTX_E_PREV;
+        }
+        archive = confirmedRoot ? BROOK_STICK_PREV : 0;
+    }
     if (managed && !RtxRoomForTrial(root, m, archive)) {
         snprintf(receipt->failed_step, sizeof(receipt->failed_step), "insufficient FAT staging space");
         return RTX_E_SPACE;
@@ -295,8 +306,11 @@ static inline int RtxApply(const char* root, const RtxManifest* m, uint8_t* cons
             RTX_FAIL(RTX_E_STAGE, "write staged file");
         if (RtxFileMatches(path, m->bytes[i], m->sha[i]) != 1) RTX_FAIL(RTX_E_STAGE, "staged readback");
     }
-    /* 2. Finish and publish retained sets before touching the root. */
+    RtxPath(path, sizeof(path), root, "TRIAL.BIN", ".new");
     receipt->modified = 1;
+    if (RtxWriteFile(path, (const uint8_t*)m->payload_id, strlen(m->payload_id)) || RtxFailAt("trial"))
+        RTX_FAIL(RTX_E_TRIAL, "stage trial marker");
+    /* 2. Finish and publish retained sets before touching the root. */
     if (managed) {
         if (archive && (RtxArchiveRoot(root, archive) || !RtxVerifySlot(root, archive, slots.sets[0])))
             RTX_FAIL(RTX_E_PREV, "archive verified root pair");
@@ -305,52 +319,30 @@ static inline int RtxApply(const char* root, const RtxManifest* m, uint8_t* cons
         snprintf(receipt->prev_payload_id, sizeof(receipt->prev_payload_id), "%s", BrookStickSetPayloadId(previous));
         receipt->prev_rebuilt = archive != 0;
         if (RtxCommitSlots(root, &slots)) RTX_FAIL(RTX_E_JOURNAL, "publish slot journal");
-    } else if (runningSet == BROOK_STICK_ROOT) {
-        uint64_t setBytes = 0;
-        RtxPath(path, sizeof(path), root, "SET.BIN", NULL);
-        uint8_t* set = RtxReadFile(path, BROOK_STICK_SET_BYTES, &setBytes);
-        if (!set || setBytes != BROOK_STICK_SET_BYTES || !BrookStickSetValid(set)) { free(set); RTX_FAIL(RTX_E_PREV, "root SET.BIN"); }
-        snprintf(receipt->prev_payload_id, sizeof(receipt->prev_payload_id), "%s", BrookStickSetPayloadId(set));
-        free(set);
-        RtxPath(path, sizeof(path), root, "PREV", NULL);
-        if (mkdir(path, 0755) && errno != EEXIST) RTX_FAIL(RTX_E_PREV, "mkdir PREV");
-        RtxPath(path, sizeof(path), root, "PREV/SET.BIN", NULL);
-        if (unlink(path) && errno != ENOENT) RTX_FAIL(RTX_E_PREV, "invalidate PREV");
-        const unsigned order[RTX_FILE_COUNT] = {RTX_LOADER, RTX_KERNEL, RTX_INITRD, RTX_CFG, RTX_README,
-                                                RTX_MANIFEST_JSON, RTX_SET};
-        for (unsigned k = 0; k < RTX_FILE_COUNT; ++k) {
-            const unsigned i = order[k];
-            uint64_t length = 0;
-            RtxPath(path, sizeof(path), root, RTX_NAMES[i], NULL);
-            uint8_t* data = RtxReadFile(path, RTX_TOTAL_MAX, &length);
-            if (!data) {
-                if (i == RTX_README || i == RTX_MANIFEST_JSON) continue; /* optional in an old set */
-                RTX_FAIL(RTX_E_PREV, "read running file");
-            }
-            uint8_t sha[32]; BrookUpdateHash(data, (BrookUpdateSize)length, sha);
-            RtxPath(dest, sizeof(dest), root, RTX_PREV_NAMES[i], ".new");
-            const int wrote = RtxWriteFile(dest, data, length);
-            free(data);
-            if (wrote || RtxFileMatches(dest, length, sha) != 1 || RtxFailAt("prev"))
-                RTX_FAIL(RTX_E_PREV, "copy running file to PREV");
-            RtxPath(path, sizeof(path), root, RTX_PREV_NAMES[i], NULL);
-            if (RtxReplace(dest, path)) RTX_FAIL(RTX_E_PREV, "publish PREV file");
-        }
-        receipt->prev_rebuilt = 1;
+    } else {
+        const uint8_t* previous = slots.sets[archive ? 0 : BROOK_STICK_PREV - 1];
+        if (archive && (RtxArchiveRoot(root, archive) || !RtxVerifySlot(root, archive, previous)))
+            RTX_FAIL(RTX_E_PREV, "archive verified root pair");
+        snprintf(receipt->prev_payload_id, sizeof(receipt->prev_payload_id), "%s", BrookStickSetPayloadId(previous));
+        receipt->prev_rebuilt = archive != 0;
     }
-    /* 3. one trial boot of the new set */
-    RtxPath(path, sizeof(path), root, "TRIAL.RUN", NULL); unlink(path);
+    /* 3. Mark the root unconfirmed throughout publication. Only activate
+     * TRIAL.BIN after the last installed file has passed readback. */
+    RtxPath(path, sizeof(path), root, "TRIAL.KPT", NULL);
+    if (unlink(path) && errno != ENOENT) RTX_FAIL(RTX_E_TRIAL, "retire keep marker");
+    RtxPath(path, sizeof(path), root, "TRIAL.RUN", NULL);
+    if (RtxWriteFile(path, (const uint8_t*)m->payload_id, strlen(m->payload_id)))
+        RTX_FAIL(RTX_E_TRIAL, "write trial guard");
+    sync();
     RtxPath(path, sizeof(path), root, "TRIAL.BIN", NULL);
-    if (RtxWriteFile(path, (const uint8_t*)m->payload_id, strlen(m->payload_id)) || RtxFailAt("trial"))
-        RTX_FAIL(RTX_E_TRIAL, "write TRIAL.BIN");
-    /* 4. swap */
+    if (unlink(path) && errno != ENOENT) RTX_FAIL(RTX_E_TRIAL, "retire previous trial marker");
+    /* 4. Swap the set files while TRIAL.RUN guards the fallback. */
     for (unsigned k = 0; k < sizeof(RTX_SWAP_ORDER) / sizeof(RTX_SWAP_ORDER[0]); ++k) {
         const unsigned i = RTX_SWAP_ORDER[k];
         if (!changed[i]) continue;
         if (i == RTX_SET && RtxFailAt("swap")) RTX_FAIL(RTX_E_SWAP, "rename staged file");
         RtxPath(path, sizeof(path), root, RTX_NAMES[i], ".new");
         RtxPath(dest, sizeof(dest), root, RTX_NAMES[i], NULL);
-        swapping = 1; /* from here the root set may be partly new */
         if (RtxReplace(path, dest)) RTX_FAIL(RTX_E_SWAP, "rename staged file");
         ++receipt->written;
     }
@@ -360,13 +352,19 @@ static inline int RtxApply(const char* root, const RtxManifest* m, uint8_t* cons
         RtxPath(path, sizeof(path), root, RTX_NAMES[i], NULL);
         if (RtxFileMatches(path, m->bytes[i], m->sha[i]) != 1) RTX_FAIL(RTX_E_VERIFY, "installed readback");
     }
+    /* 6. Make a single trial boot available. During the two-marker window,
+     * the root already matches the fully verified candidate. */
+    RtxPath(path, sizeof(path), root, "TRIAL.BIN", ".new");
+    RtxPath(dest, sizeof(dest), root, "TRIAL.BIN", NULL);
+    if (RtxReplace(path, dest)) RTX_FAIL(RTX_E_TRIAL, "publish trial marker");
+    sync();
+    RtxPath(path, sizeof(path), root, "TRIAL.RUN", NULL);
+    if (unlink(path)) RTX_FAIL(RTX_E_TRIAL, "release trial guard");
+    sync();
     return RTX_OK;
 fail:
-    if (!swapping) {
-        RtxCleanupStaged(root);
-        /* Nothing in the root set changed; a stale TRIAL.BIN must not survive. */
-        RtxPath(path, sizeof(path), root, "TRIAL.BIN", NULL); unlink(path);
-    }
+    RtxCleanupStaged(root);
+    RtxPath(path, sizeof(path), root, "TRIAL.BIN", ".new"); unlink(path);
     sync();
     return result;
 }
@@ -378,13 +376,17 @@ static inline int RtxVerifyInstalled(const char* root, const RtxManifest* m) {
         RtxPath(path, sizeof(path), root, RTX_NAMES[i], NULL);
         if (RtxFileMatches(path, m->bytes[i], m->sha[i]) != 1) return RTX_E_VERIFY;
     }
-    RtxPath(path, sizeof(path), root, "TRIAL.BIN", NULL);
-    if (access(path, F_OK)) return RTX_E_TRIAL;
+    if (RtxExists(root, "TRIAL.RUN") != 0) return RTX_E_TRIAL;
     RtxSlots slots;
     if (RtxReadSlots(root, &slots) ||
         (slots.active >= 0 && !BrookUpdateEqual(slots.journal + 120, m->sha[RTX_SET], 32)))
         return RTX_E_JOURNAL;
-    return RTX_OK;
+    uint64_t markerBytes = 0;
+    RtxPath(path, sizeof(path), root, "TRIAL.BIN", NULL);
+    uint8_t* marker = RtxReadFile(path, BROOK_STICK_PAYLOAD_ID_BYTES, &markerBytes);
+    const int ready = BrookStickTrialMatches(marker, markerBytes, slots.sets[0]);
+    free(marker);
+    return ready ? RTX_OK : RTX_E_TRIAL;
 }
 
 /* Immutable candidate name. Once accepted, a firmware entry stays pinned to
