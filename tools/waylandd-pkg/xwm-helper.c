@@ -18,6 +18,7 @@
 #include <time.h>
 #include "input_preferences.h"
 #include "xwm-wire.h"
+#include "xwm-selection.h"
 
 struct window {
     struct window *next;
@@ -60,6 +61,7 @@ struct xwm {
     uint32_t scaled_clients[64];
     unsigned scaled_client_count;
     uint64_t activity;
+    struct xclip clip;   /* CLIPBOARD bridge (BROOK_XWM_CLIPBOARD_FD) */
 };
 static xcb_atom_t atom(struct xwm *wm,const char *name) {
     xcb_intern_atom_reply_t *reply=xcb_intern_atom_reply(wm->xcb,
@@ -483,6 +485,7 @@ static void trace_event(struct xwm *wm,xcb_generic_event_t *generic) {
     free(pointer);free(focus);
 }
 static int event(struct xwm *wm,xcb_generic_event_t *generic) {
+    if (xclip_event(wm->xcb,&wm->clip,generic)) return 1;
     unsigned type=generic->response_type&127;
     if (type==XCB_GE_GENERIC) { if (wm->trace) trace_event(wm,generic);return 1; }
     struct window *w=NULL;
@@ -856,7 +859,18 @@ int main(int argc,char **argv) {
     wm.trace=trace && !strcmp(trace,"1");
     if (scale && scale[0]>='1' && scale[0]<='4' && !scale[1]) wm.scale=(uint32_t)(scale[0]-'0');
     wm.scaled_apps=getenv("BROOK_XWAYLAND_SCALED_APPS");
+    wm.clip.fd=-1;
     int success=initialize(&wm,(int)wm_fd);
+    {
+        uint64_t clip_fd;
+        const char *clip=getenv("BROOK_XWM_CLIPBOARD_FD");
+        if (success && clip && number(clip,&clip_fd) && clip_fd<=INT_MAX && fcntl((int)clip_fd,F_GETFD)>=0 &&
+            (int)clip_fd!=(int)wm_fd && (int)clip_fd!=(int)control) {
+            (void)fcntl((int)clip_fd,F_SETFD,FD_CLOEXEC);
+            xclip_init(wm.xcb,&wm.clip,wm.root,(int)clip_fd);
+            xcb_flush(wm.xcb);
+        }
+    }
     while (success && !wm.failed && !xcb_connection_has_error(wm.xcb)) {
         xcb_generic_event_t *e;
         unsigned work=0;
@@ -875,10 +889,19 @@ int main(int argc,char **argv) {
         if ((e=xcb_poll_for_queued_event(wm.xcb))) {
             success=event(&wm,e);free(e);continue;
         }
+        xclip_service(wm.xcb,&wm.clip);
+        if (xcb_flush(wm.xcb)<=0) { success=0;break; }
+        if ((e=xcb_poll_for_queued_event(wm.xcb))) {
+            success=event(&wm,e);free(e);continue;
+        }
         if (work==64 || commands==64) continue;
-        struct pollfd fds[]={{xcb_get_file_descriptor(wm.xcb),POLLIN,0},
+        struct pollfd fds[2+XCLIP_MAX_SERVES+2]={{xcb_get_file_descriptor(wm.xcb),POLLIN,0},
             {wm.control,POLLIN|(wm.stream.count?POLLOUT:0),0}};
-        if (poll(fds,2,wm.cursor_live?100:-1)<0 && errno!=EINTR) { success=0;break; }
+        const unsigned nfds=2+xclip_poll_fds(&wm.clip,fds+2,XCLIP_MAX_SERVES+2);
+        int timeout=wm.cursor_live?100:-1;
+        const int clip_timeout=xclip_timeout_ms(&wm.clip);
+        if (clip_timeout>=0 && (timeout<0 || clip_timeout<timeout)) timeout=clip_timeout;
+        if (poll(fds,nfds,timeout)<0 && errno!=EINTR) { success=0;break; }
         if ((fds[0].revents|fds[1].revents)&(POLLERR|POLLHUP|POLLNVAL)) { success=0;break; }
     }
     if (wm.failed || (wm.xcb && xcb_connection_has_error(wm.xcb))) success=0;

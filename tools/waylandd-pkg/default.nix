@@ -78,13 +78,16 @@ in stdenv.mkDerivation {
     # helper accepts SendEvent to exercise the remaining association lifecycle.
     $CC -O2 -UNDEBUG -Wall -Wextra -DBROOK_XWM_TEST_SYNTHETIC_SERIAL -DBROOK_XWM_TEST_CURSOR_SOURCE -I${libxcb.dev}/include \
         -I${libxcb-cursor.dev}/include xwm-helper.c \
-        -L${libxcb}/lib -L${libxcb-cursor}/lib -lxcb -lxcb-composite -lxcb-cursor -lxcb-res -lxcb-xinput -o xwm-helper-fixture
+        -L${libxcb}/lib -L${libxcb-cursor}/lib -lxcb -lxcb-composite -lxcb-cursor -lxcb-res -lxcb-xinput -lxcb-xfixes -o xwm-helper-fixture
     BROOK_XWM_APP_ID=1 python3 xwm-helper-check.py --xvfb ${xorgserver}/bin/Xvfb \
         --helper "$PWD/xwm-helper-fixture" --fixture "$PWD/xwm-helper-test"
     BROOK_XWM_CURSOR_TEST=1 BROOK_XWM_PROTOCOL=2 BROOK_XWM_SCALE=2 BROOK_XWAYLAND_SCALED_APPS="other, brook-scaled-test" \
         python3 xwm-helper-check.py --xvfb ${xorgserver}/bin/Xvfb \
         --helper "$PWD/xwm-helper-fixture" --fixture "$PWD/xwm-helper-test"
 
+    $CC -O2 -UNDEBUG -Wall -Wextra -I${libxcb.dev}/include xwm-selection-test.c -L${libxcb}/lib -lxcb -o xwm-selection-test
+    python3 xwm-helper-check.py --xvfb ${xorgserver}/bin/Xvfb --helper "$PWD/brook-xwm" \
+        --fixture "$PWD/xwm-selection-test" --selection
     $CC -O2 -UNDEBUG -Wall -Wextra -Werror xwayland-gpu-wait-test.c -o xwayland-gpu-wait-test
     ./xwayland-gpu-wait-test
     $CC -O2 -UNDEBUG -Wall -Wextra -Werror latency-stats-test.c -o latency-stats-test
@@ -204,6 +207,11 @@ in stdenv.mkDerivation {
         linux-dmabuf-unstable-v1-protocol.c kde-server-decoration-protocol.c text-input-v3-protocol.c xwayland-shell-v1-protocol.c relative-pointer-v1-protocol.c pointer-constraints-v1-protocol.c idle-inhibit-unstable-v1-protocol.c ${cursorProtocols} \
         -L${wayland}/lib -lwayland-server -lXcursor -o xwayland-bridge-test
     ./xwayland-bridge-test
+    $CC -O2 -UNDEBUG -Wall -Wextra -I${wayland.dev}/include -I. ${cursorFlags} \
+        clipboard-test.c xdg-shell-protocol.c xdg-decoration-protocol.c viewporter-protocol.c fractional-scale-protocol.c \
+        linux-dmabuf-unstable-v1-protocol.c kde-server-decoration-protocol.c text-input-v3-protocol.c xwayland-shell-v1-protocol.c relative-pointer-v1-protocol.c pointer-constraints-v1-protocol.c idle-inhibit-unstable-v1-protocol.c ${cursorProtocols} \
+        -L${wayland}/lib -lwayland-server -lwayland-client -lXcursor -o clipboard-test
+    ./clipboard-test
   '';
 
   buildPhase = ''
@@ -281,13 +289,15 @@ in stdenv.mkDerivation {
         -Wl,-rpath,${wayland}/lib:${stdenv.cc.libc}/lib${if enableVulkanCompositor then ":${vulkanLoader}/lib" else ""} \
         -o waylandd
     $CC -O2 -Wall -Wextra -I${libxcb.dev}/include -I${libxcb-cursor.dev}/include xwm-helper.c \
-        -L${libxcb}/lib -L${libxcb-cursor}/lib -lxcb -lxcb-composite -lxcb-cursor -lxcb-res -lxcb-xinput -o brook-xwm
+        -L${libxcb}/lib -L${libxcb-cursor}/lib -lxcb -lxcb-composite -lxcb-cursor -lxcb-res -lxcb-xinput -lxcb-xfixes -o brook-xwm
+    $CC -O2 -Wall -Wextra brook-clip.c -o brook-clip
   '';
 
   installPhase = ''
     mkdir -p $out/bin
     install -m 755 waylandd $out/bin/waylandd
     install -m 755 brook-xwm $out/bin/brook-xwm
+    install -m 755 brook-clip $out/bin/brook-clip
     mkdir -p $out/share/licenses/waylandd-brook
     install -m 644 protocols/LGPL-2.1-or-later.txt protocols/README.md \
         $out/share/licenses/waylandd-brook/

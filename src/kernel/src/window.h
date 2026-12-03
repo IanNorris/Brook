@@ -501,6 +501,11 @@ inline constexpr char WmPhotosProgram[] = "/nix/profile/bin/brook-photos";
 inline constexpr char WmFilesProgram[] = "/nix/profile/bin/brook-nautilus";
 int WmOpenInPhotos(const char* path);
 int WmOpenFolderInFiles(const char* path);
+// Puts the PNG at path on the desktop clipboard: runs brook-clip as the
+// desktop user, which hands the bytes to waylandd (Wayland and, through
+// brook-xwm, X11 clients). Same threading rule as above. -2: no brook-clip.
+inline constexpr char WmClipboardProgram[] = "/nix/profile/bin/brook-clip";
+int WmCopyImageToClipboard(const char* path);
 bool WmProgramAvailable(const char* path);
 uint32_t WmGetCaptureMasks(CaptureMaskRect* out);
 bool WmExcludeOwnedWindowFromCapture(Process* proc, uint32_t wmId);

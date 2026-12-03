@@ -46,6 +46,8 @@ static void xwm_fail(const char *why,int line) {
 static void xwm_drop(struct brook_xwindow *w,const char *why,int line) {
     if (w && !w->drop_reason) { w->drop_reason=why;w->drop_line=line;w->drop_errno=errno; }
 }
+static void clipboard_xwm_attach(int fd); /* clipboard.h */
+static void clipboard_focus(struct wl_client *client);
 static struct bxwm_stream g_xwm_stream;
 static struct wl_event_source *g_xwm_source;
 static int g_xwm_fd=-1,g_xwm_retiring,g_xwm_ready;
@@ -174,6 +176,7 @@ static void xwayland_generation_lost(void) {
     if (g_xwm_source) { wl_event_source_remove(g_xwm_source);g_xwm_source=NULL; }
     if (g_xwm_fd>=0) { close(g_xwm_fd);g_xwm_fd=-1; }
     if (g_xdisplay_fd>=0) { close(g_xdisplay_fd);g_xdisplay_fd=-1; }
+    clipboard_xwm_attach(-1);
     g_xdisplay_ready=0;g_xdisplay_received=0;
     while (g_xwindows) {
         struct brook_xwindow *w=g_xwindows;g_xwindows=w->next;xwayland_unpair(w);free(w);
@@ -610,11 +613,14 @@ static void xwayland_pump(void) {
 static int xwayland_inherit_fd(int fd) { return fcntl(fd,F_SETFD,0)>=0; }
 static int xwayland_start(const char *server,const char *helper,const char *display) {
     if (g_xwayland_client || g_xwm_fd>=0 || g_xwayland_pid || g_xwm_pid) return 0;
-    int wayland[2]={-1,-1},wm[2]={-1,-1},control[2]={-1,-1},display_pipe[2]={-1,-1};
+    int wayland[2]={-1,-1},wm[2]={-1,-1},control[2]={-1,-1},display_pipe[2]={-1,-1},clip[2]={-1,-1};
     if (socketpair(AF_UNIX,SOCK_STREAM|SOCK_CLOEXEC,0,wayland) ||
         socketpair(AF_UNIX,SOCK_STREAM|SOCK_CLOEXEC,0,wm) ||
         socketpair(AF_UNIX,SOCK_STREAM|SOCK_CLOEXEC,0,control) ||
         socketpair(AF_UNIX,SOCK_STREAM|SOCK_CLOEXEC,0,display_pipe)) goto fail;
+    /* The clipboard bridge is optional: without the pair X11 has no clipboard
+     * link, everything else works. */
+    if (socketpair(AF_UNIX,SOCK_SEQPACKET|SOCK_CLOEXEC,0,clip)) { clip[0]=clip[1]=-1; }
     struct wl_client *client=wl_client_create(g_display,wayland[0]);
     if (!client) goto fail;
     wayland[0]=-1;
@@ -683,16 +689,24 @@ static int xwayland_start(const char *server,const char *helper,const char *disp
         if (setenv("BROOK_XWM_PROTOCOL","2",1) || setenv("BROOK_XWM_SCALE",scale,1) ||
             setenv("BROOK_XWM_CLIENT_PID","1",1) || setenv("BROOK_XWM_APP_ID","1",1)) _exit(126);
         if (g_input_trace && setenv("BROOK_XWM_TRACE","1",1)) _exit(126);
+        if (clip[1]>=0) {
+            char clip_fd[24];snprintf(clip_fd,sizeof(clip_fd),"%d",clip[1]);
+            if (!xwayland_inherit_fd(clip[1]) || setenv("BROOK_XWM_CLIPBOARD_FD",clip_fd,1)) _exit(126);
+        }
         execl(helper,helper,wm_fd,control_fd,generation,(char *)NULL);_exit(127);
     }
     g_xwm_pid=child;
-    close(wayland[1]);close(wm[0]);close(wm[1]);close(control[1]);close(display_pipe[1]);return 1;
+    close(wayland[1]);close(wm[0]);close(wm[1]);close(control[1]);close(display_pipe[1]);
+    if (clip[1]>=0) close(clip[1]);
+    if (clip[0]>=0) clipboard_xwm_attach(clip[0]);
+    return 1;
 fail:
     for (unsigned i=0;i<2;++i) {
         if (wayland[i]>=0) close(wayland[i]);
         if (wm[i]>=0) close(wm[i]);
         if (control[i]>=0) close(control[i]);
         if (display_pipe[i]>=0) close(display_pipe[i]);
+        if (clip[i]>=0) close(clip[i]);
     }
     XWM_FAIL("start");xwayland_generation_lost();return 0;
 }

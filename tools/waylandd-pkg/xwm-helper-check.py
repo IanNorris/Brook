@@ -31,6 +31,8 @@ def main():
     parser.add_argument('--xvfb', type=Path, required=True)
     parser.add_argument('--helper', type=Path, required=True)
     parser.add_argument('--fixture', type=Path, required=True)
+    parser.add_argument('--selection', action='store_true',
+                        help='give the helper a clipboard channel; the fixture is xwm-selection-test')
     args = parser.parse_args()
     processes = []
     with tempfile.TemporaryDirectory(prefix='brook-xwm-control-') as tmp:
@@ -59,12 +61,27 @@ def main():
                         os.pwrite(cursor.fileno(), struct.pack('=I', 24), 0)
                         cursor_fds = (cursor.fileno(),)
                         theme['BROOK_XWM_CURSOR_FD'] = fixture_env['BROOK_XWM_CURSOR_FD'] = str(cursor.fileno())
+                    clip_fds = ()
+                    if args.selection:
+                        clip = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+                        theme['BROOK_XWM_CLIPBOARD_FD'] = str(clip[0].fileno())
+                        clip_fds = (clip[0].fileno(),)
                     helper = subprocess.Popen([str(args.helper), str(wm.fileno()),
                                                str(control[0].fileno()), '7'],
-                                              pass_fds=(wm.fileno(), control[0].fileno()) + cursor_fds, stdout=log, stderr=log,
-                                              env=theme)
+                                              pass_fds=(wm.fileno(), control[0].fileno()) + cursor_fds + clip_fds,
+                                              stdout=log, stderr=log, env=theme)
                     processes.append(helper)
                     control[0].close()
+                    if args.selection:
+                        clip[0].close()
+                        result = subprocess.run([str(args.fixture), ':' + display.decode(), str(control[1].fileno()),
+                                                 str(clip[1].fileno())],
+                                                pass_fds=(control[1].fileno(), clip[1].fileno()), timeout=60)
+                        clip[1].close()
+                        if result.returncode:
+                            raise RuntimeError('XWM selection fixture failed\n' +
+                                               (Path(tmp) / 'server.log').read_text(errors='replace')[-4000:])
+                        return 0
                     expect = '%dx%d+%d+%d' % (CURSOR_SIZE + CURSOR_HOT)
                     result = subprocess.run([str(args.fixture), ':' + display.decode(), str(control[1].fileno())],
                                             pass_fds=(control[1].fileno(),) + cursor_fds, timeout=30,

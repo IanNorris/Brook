@@ -205,6 +205,12 @@ void Worker(void*) {
         g_results[(g_resultHead + g_resultCount++) % ResultDepth] = result;
         SpinLockRelease(&g_lock);
         CompositorWake();
+        // Copy to the clipboard as well, as Windows does; after the toast's
+        // result so the copy never delays it.
+        if (!result.error) {
+            const int r = WmCopyImageToClipboard(result.path);
+            if (r) KPrintf("snip: copying %s to the clipboard failed (%d)\n", result.path, r);
+        }
     }
 }
 
