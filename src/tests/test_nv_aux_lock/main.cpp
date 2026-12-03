@@ -1,0 +1,102 @@
+#include "nv_aux_lock.h"
+#include "nv_ce_present_api.h"
+
+#include <atomic>
+#include <chrono>
+#include <cstdlib>
+#include <thread>
+
+namespace brook {
+bool KvmClockAvailable() { return true; }
+bool TscClockAvailable() { return false; }
+uint64_t TscClockReadNs() { return 0; }
+uint64_t ApicTickCount() { return 0; }
+uint64_t KvmClockReadNs()
+{
+    return uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count());
+}
+}
+
+int main()
+{
+    using namespace brook;
+    NvAuxLock lock;
+    NvAuxLockSite hold{"test", "hold", 1}, submit{"test", "submit", 2}, poll{"test", "poll", 3};
+    NvAuxAcquireAt(&lock, hold);
+    NvAuxRelease(&lock);
+    if (lock.Sites()) return 1;
+    lock.SetMeasuring(true);
+    NvAuxAcquireAt(&lock, hold);
+    std::thread waiter([&] {
+        NvAuxAcquireAt(&lock, submit);
+        NvAuxRelease(&lock);
+    });
+    while (__atomic_load_n(&lock.gate.next, __ATOMIC_ACQUIRE) != 3) std::this_thread::yield();
+    if (NvAuxTryAcquireAt(&lock, poll)) std::abort();
+    while (__atomic_load_n(&hold.observedOwner, __ATOMIC_RELAXED) != 2) std::this_thread::yield();
+    lock.SetMeasuring(false);
+    NvAuxRelease(&lock);
+    waiter.join();
+    if (NvAuxReadHoldStats(hold).count != 1 || NvAuxReadHoldStats(submit).count != 1 ||
+        NvAuxReadHoldStats(poll).count != 0 || NvAuxReadHoldStats(poll).contended != 1 ||
+        NvAuxReadHoldStats(submit).contended != 1 || NvAuxReadHoldStats(hold).observedOwner != 2) return 2;
+
+    lock.SetMeasuring(true);
+    constexpr unsigned iterations = 25000;
+    unsigned complete = 0;
+    std::thread workers[6];
+    for (auto& worker : workers) {
+        worker = std::thread([&] {
+            for (unsigned i = 0; i < iterations; ++i) {
+                NvAuxAcquireAt(&lock, submit);
+                ++complete;
+                NvAuxRelease(&lock);
+                if (NvAuxTryAcquireAt(&lock, poll)) NvAuxRelease(&lock);
+            }
+        });
+    }
+    for (auto& worker : workers) worker.join();
+    const auto stats = NvAuxReadHoldStats(submit);
+    if (complete != 6 * iterations || stats.count != complete + 1 ||
+        !stats.p99UpperNs || stats.p99UpperNs > stats.maxNs) return 3;
+
+    // Simulate a renderer waiting for a CE ticket while submit enters the
+    // same lock. The probe bookkeeping and the final result stay locked.
+    std::atomic<unsigned> idle{0}, published{0};
+    std::thread renderer([&] {
+        for (unsigned ticket = 1; ticket <= 1000; ++ticket) {
+            NvAuxAcquireAt(&lock, hold);
+            const int result = NvCeWaitBetweenProbes(
+                [&] {
+                    if (__atomic_load_n(&lock.owner, __ATOMIC_RELAXED) != &hold) std::abort();
+                    return published.load() == ticket ? 1 : 0;
+                },
+                [&] { NvAuxRelease(&lock); },
+                [&] { NvAuxAcquireAt(&lock, hold); },
+                [&] {
+                    idle.store(ticket);
+                    while (published.load() != ticket) std::this_thread::yield();
+                });
+            if (result != 1) std::abort();
+            NvAuxRelease(&lock);
+        }
+    });
+    for (unsigned ticket = 1; ticket <= 1000; ++ticket) {
+        while (idle.load() != ticket) std::this_thread::yield();
+        NvAuxAcquireAt(&lock, submit);
+        published.store(ticket);
+        NvAuxRelease(&lock);
+    }
+    renderer.join();
+
+    NvAuxLockSite sample{"test", "histogram", 4};
+    for (unsigned i = 0; i < 99; ++i) sample.RecordHold(8);
+    sample.RecordHold(4096);
+    const auto distribution = NvAuxReadHoldStats(sample);
+    if (distribution.count != 100 || distribution.maxNs != 4096 ||
+        distribution.p99UpperNs != 15) return 4;
+    unsigned registered = 0;
+    for (auto* site = lock.Sites(); site; site = site->next) ++registered;
+    return registered == 3 ? 0 : 5;
+}

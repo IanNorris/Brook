@@ -558,7 +558,7 @@ namespace {
 // nv-aux runs from the debug command thread and from the dp-idle worker; one
 // lock serialises AUX and SOR access. A silent caller gets the JSON reply in
 // its own buffer instead of the debug channel.
-SpinLock g_nvAuxLock;
+NvAuxLock g_nvAuxLock;
 bool g_nvMapDone=false;
 char* g_nvAuxOut=nullptr;uint32_t g_nvAuxCap=0,g_nvAuxLen=0;
 void NvAuxSend(const char* t){
@@ -749,13 +749,47 @@ bool NvAuxHandleLocked(const char* command){
     return false;
 }
 bool NvAuxHandle(const char* command,char* out,uint32_t cap){
-    if(!Prefix(command,"bridge hardware nv-aux "))return false;
+    constexpr char prefix[] = "bridge hardware nv-aux ";
+    if (!Prefix(command, prefix)) return false;
+    const char* verb = command + sizeof(prefix) - 1;
+    if (strcmp(verb, "lock-stats on") == 0 || strcmp(verb, "lock-stats off") == 0) {
+        g_nvAuxLock.SetMeasuring(strcmp(verb, "lock-stats on") == 0);
+        Reply r;
+        r.text("{\"nv_aux_lock_stats\":");
+        r.text(g_nvAuxLock.Measuring() ? "true" : "false");
+        r.text("}\n");
+        r.send();
+        return true;
+    }
+    if (strcmp(verb, "lock-stats") == 0) {
+        Reply status;
+        status.text("{\"nv_aux_lock_stats\":");
+        status.text(g_nvAuxLock.Measuring() ? "true" : "false");
+        status.text("}\n");
+        status.send();
+        for (auto* site = g_nvAuxLock.Sites(); site; site = site->next) {
+            const auto stats = NvAuxReadHoldStats(*site);
+            const char* file = site->file;
+            for (const char* ch = file; *ch; ++ch) if (*ch == '/') file = ch + 1;
+            Reply r;
+            r.text("{\"nv_aux_lock_site\":"); r.quoted(site->function);
+            r.text(",\"file\":"); r.quoted(file);
+            r.text(","); r.field("line", site->line);
+            r.text(","); r.field("count", stats.count);
+            r.text(","); r.field("contended", stats.contended);
+            r.text(","); r.field("observed_owner", stats.observedOwner);
+            r.text(","); r.field("max_ns", stats.maxNs);
+            r.text(","); r.field("p99_upper_ns", stats.p99UpperNs);
+            r.text("}\n"); r.send();
+        }
+        return true;
+    }
     (void)NvAuxMapWindows();
-    SpinLockAcquire(&g_nvAuxLock);
+    NvAuxAcquire(&g_nvAuxLock);
     g_nvAuxOut=out;g_nvAuxCap=cap;g_nvAuxLen=0;if(out&&cap)out[0]=0;
     const bool handled=NvAuxHandleLocked(command);
     g_nvAuxOut=nullptr;g_nvAuxCap=0;
-    SpinLockRelease(&g_nvAuxLock);
+    NvAuxRelease(&g_nvAuxLock);
     return handled;
 }
 
@@ -981,7 +1015,7 @@ void DpIdleCommand(const char* p){
     r.send();
 }
 }
-SpinLock* NvAuxSharedLock(){return &g_nvAuxLock;}
+NvAuxLock* NvAuxSharedLock(){return &g_nvAuxLock;}
 // nv-disp head1 sessions suspend dp-idle (idle-off and link watch) and restore it.
 // Plain atomic stores, no g_dpIdleLock: the caller already holds the nv-aux lock.
 void DpIdleSuspendForDisplay(bool suspend){
