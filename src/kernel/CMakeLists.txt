@@ -274,6 +274,7 @@ add_executable(kernel
     src/syscall_drm.cpp
     src/syscall_memory.cpp
     src/syscall_time.cpp
+    src/wait_stats.cpp
     src/syscall_poll.cpp
     src/syscall_epoll.cpp
     src/syscall_fd.cpp

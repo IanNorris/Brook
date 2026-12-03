@@ -432,9 +432,12 @@ def logs(session, source="serial", offset=0, limit=65536, **_):
             "more": next_offset < size, "rotated": rotated, "source": source}
 
 
-def stats(session, memory_details=False, audio_details=False, gpu_details=False, **_):
+def stats(session, memory_details=False, audio_details=False, gpu_details=False, wait_details=False, **_):
     with session_lock(session) as data:
         result = guest(data, "bridge stats")
+        if wait_details:
+            result["wait_stats"] = (guest(data, "wait-stats status") if result.get("wait_stats_api") == 1
+                                    else {"supported": False})
         if memory_details:
             started = time.monotonic()
             result["memory_census"] = guest(data, "mem census", timeout=30)
@@ -1025,7 +1028,7 @@ register("hw_attach",hardware.attach,"Attach to an explicit Brook endpoint with 
 register("hw_detach",hardware.detach,"End a hardware attachment: clear the guest's taskbar agent indicator and mark the session detached; attach again to resume",SESSION,["session"])
 register("hw_sessions",hardware.sessions,"List opted-in hardware sessions without probing the network",readonly=True)
 register("hw_doctor",hardware.doctor,"Report network reachability and supported hardware operations; QEMU and post-panic access stay explicitly unavailable",SESSION,["session"],True)
-register("hw_stats",hardware.stats,"Memory, processes and compositor intervals from a boot-pinned physical Brook session",{**SESSION,"audio_details":{"type":"boolean"}},["session"],True)
+register("hw_stats",hardware.stats,"Memory, processes and compositor intervals from a boot-pinned physical Brook session",{**SESSION,"audio_details":{"type":"boolean"},"wait_details":{"type":"boolean"}},["session"],True)
 register("hw_thermal",hardware.thermal,"Boot-pinned CPU/GPU temperature (package, per-core, TjMax), RAPL power (package/cores/GT), CPU C0 frequency and GPU clock, with maxima since boot; optional 60 s history, 2 min graph or P-state/C-state registers; read-only",{**SESSION,"history":{"type":"boolean"},"graph":{"type":"boolean"},"power":{"type":"boolean"}},["session"],True)
 register("hw_logs",hardware.logs,"Boot-pinned bounded kernel log lines with retention loss and a next cursor",{**SESSION,"cursor":INT,"limit":INT},["session"],True)
 register("hw_power",hardware.power,"Request, observe, cancel or commit a checked hardware shutdown/reset. While closing apps, force_apps queues a forced app drain and force_restart also commits after checked sync; apps that never close are force closed after 15 s anyway. Unsaved app changes may be lost. A restart with force=true takes over a request still prompting or closing apps. active, cancel_active and force_active act on the current request without its ID (fresh request_id; the reply's active_request_id names it). After irreversible failure, retry repeats final sync and force_power_off or force_restart can proceed without it.",{**SESSION,"request_id":STR,"operation":{"type":"string","enum":["shutdown","restart","status","cancel","commit","force_apps","retry","force_power_off","force_restart","active","cancel_active","force_active","pending"]},"force":{"type":"boolean"},"reason":{"type":"string","enum":["boot_update","software_update"]}},["session","request_id","operation"])
@@ -1061,7 +1064,7 @@ register("vm_frame",frame_view,"Read a saved frame as tiny/medium/full or a nati
     "overlay":{"type":"boolean","default":False,"description":"Add a diagnostic ruler/grid labelled in native-frame coordinates; clean source retained"},
     "crop":schema({"x":INT,"y":INT,"width":INT,"height":INT},["x","y","width","height"]),"max_width":INT},["session","frame_id"],True)
 register("vm_logs",logs,"Read bounded logs by byte cursor",{**SESSION,"source":STR,"offset":INT,"limit":INT},["session"],True)
-register("vm_stats",stats,"OS memory/process counts and compositor intervals; optional audio queues, cumulative DRM backing mappings and rolling memory census (census holds guest mapping locks)",{**SESSION,"memory_details":{"type":"boolean"},"audio_details":{"type":"boolean"},"gpu_details":{"type":"boolean"}},["session"],True)
+register("vm_stats",stats,"OS memory/process counts and compositor intervals; optional audio queues, cumulative DRM backing mappings and rolling memory census (census holds guest mapping locks), and bounded wait counters",{**SESSION,"memory_details":{"type":"boolean"},"audio_details":{"type":"boolean"},"gpu_details":{"type":"boolean"},"wait_details":{"type":"boolean"}},["session"],True)
 register("vm_guest_run",guest_run,"Run structured guest argv with separate output and real exit status; requires request_id. Legacy command uses Brook run syntax and returns launch ACK only",{**SESSION,"command":STR,
     "argv":{"type":"array","items":STR,"minItems":1,"maxItems":64},"cwd":STR,
     "env":{"type":"object","additionalProperties":STR,"maxProperties":64},"uid":INT,

@@ -131,7 +131,7 @@ struct PiUnlockObservation {
 };
 
 static int64_t PiFutexOperation(uint64_t address,uint64_t operation,int op,uint64_t timeout,
-                                PiUnlockObservation& unlock)
+                                PiUnlockObservation& unlock, WaitStatsCall& stat)
 {
     auto* proc=ProcessCurrent();if(!proc || !proc->addressSpace)return -ENOSYS;
     if((operation&FUTEX_CLOCK_REALTIME) && op!=FUTEX_LOCK_PI2)return -ENOSYS;
@@ -149,7 +149,11 @@ static int64_t PiFutexOperation(uint64_t address,uint64_t operation,int op,uint6
         }
         if(!FutexTimeoutNanoseconds(request.tv_sec,request.tv_nsec,&value))return -EINVAL;
         const unsigned clock=op==FUTEX_LOCK_PI || (operation&FUTEX_CLOCK_REALTIME)?0:1;
-        if(!FutexMakeDeadline(false,value,ClockNowNs(clock),clock,&deadline))return -EINVAL;
+        const uint64_t now = ClockNowNs(clock);
+        if(!FutexMakeDeadline(false,value,now,clock,&deadline))return -EINVAL;
+        stat.Absolute(value, now);
+    } else {
+        stat.Indefinite();
     }
     const auto* view = ProcessPidView(proc);
     const uint32_t callerTid = ProcessVisibleTid(proc, view);
@@ -261,7 +265,10 @@ static int64_t PiFutexOperation(uint64_t address,uint64_t operation,int op,uint6
         if(deadline.expired(ClockNowNs(deadline.clockId)))return -ETIMEDOUT;
         SchedulerSleepMs(1);
     }
-    if(!queued)return result;
+    if (!queued) {
+        if (!result) stat.ReadyWithoutQueue();
+        return result;
+    }
     for(;;) {
         SchedulerBlockInterruptible(proc);
         const bool interrupted=HasPendingSignals() || proc->terminalPending;

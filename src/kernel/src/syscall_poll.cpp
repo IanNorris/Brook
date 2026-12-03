@@ -23,6 +23,7 @@
 #include "syscall_netlink.h"
 #include "inotify.h"
 #include "syscall_handlers.h"
+#include "wait_stats.h"
 
 namespace brook {
 
@@ -536,15 +537,19 @@ int64_t PollWait(pollfd* fds, uint64_t nfds, uint64_t timeoutMs, bool selectMode
 }
 
 static int ParseWaitTimeout(uint64_t address, bool nanoseconds, bool precise, uint64_t* timeoutNs,
-                            uint64_t* legacyMilliseconds = nullptr)
+                            WaitStatsCall& stat, uint64_t* legacyMilliseconds = nullptr)
 {
     *timeoutNs = ~0ULL;
-    if (!address) return 0;
+    if (!address) {
+        stat.Indefinite();
+        return 0;
+    }
     int64_t value[2];
     if (!CopyFromUser(value, address, sizeof(value))) return -EFAULT;
     const int64_t sec = value[0], fraction = value[1];
     const int64_t scale = nanoseconds ? 1000000000LL : 1000000LL;
     if (sec < 0 || fraction < 0 || fraction >= scale) return -EINVAL;
+    stat.Parts(static_cast<uint64_t>(sec), static_cast<uint64_t>(fraction) * (nanoseconds ? 1 : 1000));
     if (precise) {
         return TimeoutNanoseconds(sec, nanoseconds ? fraction : fraction * 1000, timeoutNs) ? 0 : -EINVAL;
     }
@@ -577,17 +582,20 @@ static int64_t PollUser(uint64_t fdsAddr, uint64_t nfds, uint64_t timeoutNs)
 int64_t sys_poll(uint64_t fdsAddr, uint64_t nfds, uint64_t timeout,
                 uint64_t, uint64_t, uint64_t)
 {
-    int32_t milliseconds = static_cast<int32_t>(timeout);
-    return PollUser(fdsAddr, nfds, milliseconds < 0 ? ~0ULL : WaitDurationNs(milliseconds));
+    WaitStatsCall stat(WaitFamily::Poll);
+    const int32_t milliseconds = static_cast<int32_t>(timeout);
+    stat.Milliseconds(milliseconds);
+    return stat.Finish(PollUser(fdsAddr, nfds, milliseconds < 0 ? ~0ULL : WaitDurationNs(milliseconds)));
 }
 
 int64_t sys_ppoll(uint64_t fdsAddr, uint64_t nfds, uint64_t tspecAddr,
                  uint64_t sigmaskAddr, uint64_t sigsetsize, uint64_t)
 {
+    WaitStatsCall stat(WaitFamily::Poll);
     uint64_t timeoutNs;
-    int error = ParseWaitTimeout(tspecAddr, true, ApicHighresDeadlinesEnabled(), &timeoutNs);
+    int error = ParseWaitTimeout(tspecAddr, true, ApicHighresDeadlinesEnabled(), &timeoutNs, stat);
     if (!error) error = InstallWaitSignalMask(sigmaskAddr, sigsetsize);
-    return error ? error : PollUser(fdsAddr, nfds, timeoutNs);
+    return stat.Finish(error ? error : PollUser(fdsAddr, nfds, timeoutNs));
 }
 
 // ---------------------------------------------------------------------------
@@ -596,7 +604,8 @@ int64_t sys_ppoll(uint64_t fdsAddr, uint64_t nfds, uint64_t tspecAddr,
 // ---------------------------------------------------------------------------
 
 static int64_t SelectWait(uint64_t nfds, uint64_t readfdsAddr, uint64_t writefdsAddr,
-                          uint64_t exceptfdsAddr, uint64_t timeoutAddr, bool nanoseconds)
+                          uint64_t exceptfdsAddr, uint64_t timeoutAddr, bool nanoseconds,
+                          WaitStatsCall& stat)
 {
     if (nfds > MAX_FDS) return -EINVAL;
     Process* proc = ProcessCurrent();
@@ -612,7 +621,7 @@ static int64_t SelectWait(uint64_t nfds, uint64_t readfdsAddr, uint64_t writefds
     }
     const bool precise = ApicHighresDeadlinesEnabled();
     uint64_t timeoutNs, legacyMilliseconds = 0;
-    int error = ParseWaitTimeout(timeoutAddr, nanoseconds, precise, &timeoutNs, &legacyMilliseconds);
+    int error = ParseWaitTimeout(timeoutAddr, nanoseconds, precise, &timeoutNs, stat, &legacyMilliseconds);
     if (error) return error;
     if (timeoutAddr && !nanoseconds && !UserBufferWritable(timeoutAddr, 16)) return -EFAULT;
     pollfd fds[MAX_FDS];
@@ -670,21 +679,23 @@ static int64_t SelectWait(uint64_t nfds, uint64_t readfdsAddr, uint64_t writefds
 int64_t sys_select(uint64_t nfds, uint64_t readfdsAddr, uint64_t writefdsAddr,
                   uint64_t exceptfdsAddr, uint64_t timeoutAddr, uint64_t)
 {
-    return SelectWait(nfds, readfdsAddr, writefdsAddr, exceptfdsAddr, timeoutAddr, false);
+    WaitStatsCall stat(WaitFamily::Poll);
+    return stat.Finish(SelectWait(nfds, readfdsAddr, writefdsAddr, exceptfdsAddr, timeoutAddr, false, stat));
 }
 
 int64_t sys_pselect6(uint64_t nfds, uint64_t readfdsAddr, uint64_t writefdsAddr,
                    uint64_t exceptfdsAddr, uint64_t timeoutAddr, uint64_t sigmaskAddr)
 {
+    WaitStatsCall stat(WaitFamily::Poll);
     if (sigmaskAddr) {
         // The sixth Linux argument points to {sigset pointer, sigset size},
         // rather than directly to a sigset as in ppoll/epoll_pwait.
         struct MaskArgument { uint64_t address; uint64_t size; } argument;
-        if (!CopyFromUser(&argument, sigmaskAddr, sizeof(argument))) return -EFAULT;
+        if (!CopyFromUser(&argument, sigmaskAddr, sizeof(argument))) return stat.Finish(-EFAULT);
         int error = InstallWaitSignalMask(argument.address, argument.size);
-        if (error) return error;
+        if (error) return stat.Finish(error);
     }
-    return SelectWait(nfds, readfdsAddr, writefdsAddr, exceptfdsAddr, timeoutAddr, true);
+    return stat.Finish(SelectWait(nfds, readfdsAddr, writefdsAddr, exceptfdsAddr, timeoutAddr, true, stat));
 }
 
 } // namespace brook

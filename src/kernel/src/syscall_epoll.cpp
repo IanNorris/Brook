@@ -24,6 +24,7 @@
 #include "syscall_netlink.h"
 #include "inotify.h"
 #include "syscall_handlers.h"
+#include "wait_stats.h"
 
 namespace brook {
 
@@ -953,18 +954,23 @@ static int64_t EpollWaitUser(uint64_t epfd, uint64_t eventsAddr, uint64_t maxeve
 int64_t sys_epoll_wait(uint64_t epfd, uint64_t eventsAddr, uint64_t maxevents,
                        uint64_t timeoutMs, uint64_t, uint64_t)
 {
+    WaitStatsCall stat(WaitFamily::Epoll);
     const auto milliseconds = static_cast<int32_t>(timeoutMs);
+    stat.Milliseconds(milliseconds);
     const uint64_t timeoutNs = milliseconds < 0 ? ~0ULL : static_cast<uint64_t>(milliseconds) * 1000000ULL;
-    return EpollWaitUser(epfd, eventsAddr, maxevents, timeoutNs);
+    return stat.Finish(EpollWaitUser(epfd, eventsAddr, maxevents, timeoutNs));
 }
 
 int64_t sys_epoll_pwait(uint64_t epfd, uint64_t eventsAddr,
                          uint64_t maxevents, uint64_t timeout_ms,
                          uint64_t sigmaskAddr, uint64_t sigsetsize)
 {
+    WaitStatsCall stat(WaitFamily::Epoll);
+    const int32_t ms = static_cast<int32_t>(timeout_ms);
+    stat.Milliseconds(ms);
     int error = InstallWaitSignalMask(sigmaskAddr, sigsetsize);
-    if (error) return error;
-    return sys_epoll_wait(epfd, eventsAddr, maxevents, timeout_ms, 0, 0);
+    const uint64_t timeoutNs = ms < 0 ? ~0ULL : static_cast<uint64_t>(ms) * 1000000ULL;
+    return stat.Finish(error ? error : EpollWaitUser(epfd, eventsAddr, maxevents, timeoutNs));
 }
 
 int64_t sys_epoll_pwait2(uint64_t epfd, uint64_t eventsAddr, uint64_t maxevents,

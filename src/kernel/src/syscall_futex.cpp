@@ -23,6 +23,7 @@
 #include "syscall_memory.h"
 #include "syscall_time.h"
 #include "syscall_handlers.h"
+#include "wait_stats.h"
 
 namespace brook {
 
@@ -332,18 +333,27 @@ extern "C" void FutexCancelProcess(Process* proc)
 }
 
 static int64_t FutexTimeoutDeadline(int op, uint64_t opVal, uint64_t timeoutAddr,
-                                    FutexWaitDeadline& deadline)
+                                    FutexWaitDeadline& deadline, WaitStatsCall& stat)
 {
     deadline = {};
-    if (timeoutAddr == 0) return 0;
+    if (timeoutAddr == 0) {
+        stat.Indefinite();
+        return 0;
+    }
     timespec request{};
     if (!CopyFromUser(&request, timeoutAddr, sizeof(request))) return -EFAULT;
     uint64_t valueNs = 0;
     if (!FutexTimeoutNanoseconds(request.tv_sec, request.tv_nsec, &valueNs)) return -EINVAL;
     const bool relative = op == FUTEX_WAIT;
     const unsigned clockId = !relative && (opVal & FUTEX_CLOCK_REALTIME) ? 0 : 1;
-    return FutexMakeDeadline(relative, valueNs, ClockNowNs(clockId), clockId, &deadline)
-        ? 0 : -EINVAL;
+    const uint64_t now = ClockNowNs(clockId);
+    if (!FutexMakeDeadline(relative, valueNs, now, clockId, &deadline))
+        return -EINVAL;
+    if (relative)
+        stat.Relative(valueNs);
+    else
+        stat.Absolute(valueNs, now);
+    return 0;
 }
 
 // Shared memfd/file monotonic IDs are value identities, not an allocator or
@@ -597,11 +607,11 @@ extern "C" uint32_t FutexDescribeSharedMappings(uint16_t pid, uint64_t incarnati
 }
 
 static int64_t SysFutexImpl(uint64_t uaddrVal, uint64_t opVal, uint64_t val,
-                   uint64_t arg4, uint64_t arg5, uint64_t arg6, PiUnlockObservation& unlock)
+                   uint64_t arg4, uint64_t arg5, uint64_t arg6, int op,
+                   PiUnlockObservation& unlock, WaitStatsCall& stat)
 {
-    int op = static_cast<int>(opVal) & ~(FUTEX_PRIVATE_FLAG | FUTEX_CLOCK_REALTIME);
     if (op == FUTEX_LOCK_PI || op == FUTEX_UNLOCK_PI || op == FUTEX_TRYLOCK_PI || op == FUTEX_LOCK_PI2)
-        return PiFutexOperation(uaddrVal,opVal,op,arg4,unlock);
+        return PiFutexOperation(uaddrVal,opVal,op,arg4,unlock,stat);
     // PI condition-variable requeue needs its own atomic source/destination
     // admission protocol. It remains honestly unsupported in this first stage.
     if (op == FUTEX_WAIT_REQUEUE_PI || op == FUTEX_CMP_REQUEUE_PI)
@@ -705,7 +715,7 @@ static int64_t SysFutexImpl(uint64_t uaddrVal, uint64_t opVal, uint64_t val,
         }
 
         FutexWaitDeadline deadline;
-        if (int64_t error = FutexTimeoutDeadline(op, opVal, arg4, deadline)) return error;
+        if (int64_t error = FutexTimeoutDeadline(op, opVal, arg4, deadline, stat)) return error;
         const uint32_t waitBitset = op == FUTEX_WAIT_BITSET
             ? static_cast<uint32_t>(arg6) : FUTEX_BITSET_MATCH_ANY;
         if (!waitBitset) return -EINVAL;
@@ -907,7 +917,7 @@ static int FutexWaitvQueueOne(Process* proc, FutexWaiter* node, const FutexWaitv
 }
 
 static int64_t SysFutexWaitvImpl(uint64_t waitersAddr, uint64_t count, uint64_t flags,
-                        uint64_t timeoutAddr, uint64_t clockid, uint64_t)
+                        uint64_t timeoutAddr, uint64_t clockid, WaitStatsCall& stat)
 {
     if (int error = FutexWaitvCheckCall(waitersAddr, count, flags, timeoutAddr, clockid)) return error;
     Process* proc = ProcessCurrent();
@@ -921,7 +931,11 @@ static int64_t SysFutexWaitvImpl(uint64_t waitersAddr, uint64_t count, uint64_t 
         uint64_t valueNs = 0;
         if (!FutexTimeoutNanoseconds(request.tv_sec, request.tv_nsec, &valueNs)) return -EINVAL;
         const unsigned clockId = static_cast<unsigned>(clockid);
-        if (!FutexMakeDeadline(false, valueNs, ClockNowNs(clockId), clockId, &deadline)) return -EINVAL;
+        const uint64_t now = ClockNowNs(clockId);
+        if (!FutexMakeDeadline(false, valueNs, now, clockId, &deadline)) return -EINVAL;
+        stat.Absolute(valueNs, now);
+    } else {
+        stat.Indefinite();
     }
 
     FutexWaitvEntry entries[FUTEX_WAITV_MAX];
@@ -1020,15 +1034,20 @@ static void FutexLogError(const char* call, int64_t r, uint64_t uaddr, uint64_t 
 int64_t sys_futex(uint64_t uaddrVal, uint64_t opVal, uint64_t val,
                    uint64_t arg4, uint64_t arg5, uint64_t arg6)
 {
+    const int op = static_cast<int>(opVal) & ~(FUTEX_PRIVATE_FLAG | FUTEX_CLOCK_REALTIME);
+    const bool wait = op == FUTEX_WAIT || op == FUTEX_WAIT_BITSET || op == FUTEX_WAIT_REQUEUE_PI ||
+        op == FUTEX_LOCK_PI || op == FUTEX_LOCK_PI2;
+    WaitStatsCall stat(WaitFamily::Futex, wait);
     PiUnlockObservation unlock{};
-    const int64_t r = SysFutexImpl(uaddrVal, opVal, val, arg4, arg5, arg6, unlock);
+    const int64_t r = stat.Finish(SysFutexImpl(uaddrVal, opVal, val, arg4, arg5, arg6, op, unlock, stat));
     if (!FutexErrorExpected(r)) FutexLogError("futex", r, uaddrVal, opVal, val, arg4, arg5, arg6, unlock);
     return r;
 }
 int64_t sys_futex_waitv(uint64_t waitersAddr, uint64_t count, uint64_t flags,
-                        uint64_t timeoutAddr, uint64_t clockid, uint64_t arg6)
+                        uint64_t timeoutAddr, uint64_t clockid, uint64_t)
 {
-    const int64_t r = SysFutexWaitvImpl(waitersAddr, count, flags, timeoutAddr, clockid, arg6);
+    WaitStatsCall stat(WaitFamily::Futex);
+    const int64_t r = stat.Finish(SysFutexWaitvImpl(waitersAddr, count, flags, timeoutAddr, clockid, stat));
     // Wine probes syscall availability with an empty vector. Linux returns
     // EINVAL, and Wine treats that result as support. Quiet only this call.
     if (r == -EINVAL && !waitersAddr && !count && !flags && !timeoutAddr && !clockid)

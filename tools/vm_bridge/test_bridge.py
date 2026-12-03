@@ -406,6 +406,23 @@ class Contracts(unittest.TestCase):
                 self.assertGreaterEqual(result['round_trip_ms'],0)
                 self.assertEqual(request.call_args_list[1].args,(data,'mem drm'))
 
+    def test_wait_stats_is_opt_in_and_scopes_only_the_status_operation(self):
+        data = {"guest_debug_port": 1234}
+        caps = {"wait_stats_api": 1}
+        snapshot = {"wait_stats_api": 1, "enabled": False, "counts": {}}
+        with patch.object(server, "session_lock", return_value=contextlib.nullcontext(data)), \
+             patch.object(server, "guest", return_value=caps) as request:
+            self.assertNotIn("wait_stats", server.stats("fixture"))
+            request.assert_called_once_with(data, "bridge stats")
+        with patch.object(server, "session_lock", return_value=contextlib.nullcontext(data)), \
+             patch.object(server, "guest", return_value={}) as request:
+            self.assertEqual(server.stats("fixture", wait_details=True)["wait_stats"], {"supported": False})
+            request.assert_called_once_with(data, "bridge stats")
+        with patch.object(server, "session_lock", return_value=contextlib.nullcontext(data)), \
+             patch.object(server, "guest", side_effect=[caps, snapshot]) as request:
+            self.assertEqual(server.stats("fixture", wait_details=True)["wait_stats"], snapshot)
+            self.assertEqual(request.call_args_list[1].args, (data, "wait-stats status"))
+
     def test_holds_released_on_cancel(self):
         events=[];cancel=threading.Event()
         class FakeQMP:

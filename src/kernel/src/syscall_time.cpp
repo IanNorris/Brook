@@ -12,6 +12,7 @@
 #include "syscall_internal.h"
 #include "syscall_time.h"
 #include "syscall_handlers.h"
+#include "wait_stats.h"
 
 namespace brook {
 
@@ -91,13 +92,13 @@ int64_t sys_time(uint64_t tloc, uint64_t, uint64_t,
 // sys_nanosleep (35) / sys_clock_nanosleep (230)
 // ---------------------------------------------------------------------------
 
-int64_t sys_nanosleep(uint64_t reqAddr, uint64_t remAddr, uint64_t,
-                       uint64_t, uint64_t, uint64_t)
+static int64_t NanoSleep(uint64_t reqAddr, uint64_t remAddr, WaitStatsCall& stat)
 {
     timespec req;
     if (!CopyFromUser(&req, reqAddr, sizeof(req))) return -EFAULT;
     uint64_t duration;
     if (!TimeoutNanoseconds(req.tv_sec, req.tv_nsec, &duration)) return -EINVAL;
+    stat.Relative(duration);
     const uint64_t deadline = TimeoutAddSafe(ClockNowNs(1), duration);
 
     Process* proc = ProcessCurrent();
@@ -135,8 +136,15 @@ int64_t sys_nanosleep(uint64_t reqAddr, uint64_t remAddr, uint64_t,
     return 0;
 }
 
-int64_t sys_clock_nanosleep(uint64_t clockid, uint64_t flags, uint64_t reqAddr,
-                             uint64_t remAddr, uint64_t, uint64_t)
+int64_t sys_nanosleep(uint64_t reqAddr, uint64_t remAddr, uint64_t,
+                       uint64_t, uint64_t, uint64_t)
+{
+    WaitStatsCall stat(WaitFamily::Sleep);
+    return stat.Finish(NanoSleep(reqAddr, remAddr, stat));
+}
+
+static int64_t ClockNanoSleep(uint64_t clockid, uint64_t flags, uint64_t reqAddr,
+                             uint64_t remAddr, WaitStatsCall& stat)
 {
     if (clockid != 0 && clockid != 1 && clockid != 7) return -EINVAL;
     if (flags & ~1ULL) return -EINVAL;
@@ -147,6 +155,7 @@ int64_t sys_clock_nanosleep(uint64_t clockid, uint64_t flags, uint64_t reqAddr,
     if (flags & 1) { // TIMER_ABSTIME: convert from the requested clock domain.
         const uint64_t deadline = requested;
         uint64_t now = ClockNowNs(clockid);
+        stat.Absolute(deadline, now);
         if (deadline <= now) return 0;
         Process* proc = ProcessCurrent();
         if (!proc) return -EINVAL;
@@ -167,7 +176,14 @@ int64_t sys_clock_nanosleep(uint64_t clockid, uint64_t flags, uint64_t reqAddr,
         }
         return 0;
     }
-    return sys_nanosleep(reqAddr, remAddr, 0, 0, 0, 0);
+    return NanoSleep(reqAddr, remAddr, stat);
+}
+
+int64_t sys_clock_nanosleep(uint64_t clockid, uint64_t flags, uint64_t reqAddr,
+                            uint64_t remAddr, uint64_t, uint64_t)
+{
+    WaitStatsCall stat(WaitFamily::Sleep);
+    return stat.Finish(ClockNanoSleep(clockid, flags, reqAddr, remAddr, stat));
 }
 
 // POSIX timer ABI wrappers. All user memory is validated/copied outside the

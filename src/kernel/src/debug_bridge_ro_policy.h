@@ -86,7 +86,8 @@ inline DebugRoKind DebugRoClassify(const char* text)
         "bridge epoch","bridge hardware caps","bridge job caps","bridge ui caps",
         "bridge status","bridge stats","bridge ro caps",
         "audio stats","thermal status","thermal history","thermal graph","thermal power",
-        "bridge features list","bridge features history","bridge slot status"
+        "bridge features list","bridge features history","bridge slot status",
+        "wait-stats status"
     };
     for(const char* entry:inspection)
         if(DebugRoEqual(text,entry))return DebugRoKind::Inspect;

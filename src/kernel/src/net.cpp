@@ -14,6 +14,7 @@
 #include "sched_lock_stats.h"
 #include "dsp_producer_timing.h"
 #include "syscall_timing.h"
+#include "wait_stats.h"
 #include "sched_decision_trace.h"
 #include "intel_bdw_submission_timing.h"
 #include "intel_bdw_worker_stats.h"
@@ -6346,6 +6347,7 @@ void DebugHandleCommand(const char* cmd, uint32_t len)
         uint32_t count=0,running=0;SchedulerGetProcessCounts(count,running);
         auto t = CompositorGetTiming();
         BridgeReply r;r.text("{");r.field("total_memory_bytes",total*4096);
+        r.text(",");r.field("wait_stats_api",1);
         r.text(",");r.field("free_memory_bytes",free*4096);
         r.text(",");r.field("used_memory_bytes",(total-free)*4096);
         bool userBirthClosed=false;uint32_t pendingUserBirths=0;
@@ -8653,6 +8655,12 @@ void DebugHandleCommand(const char* cmd, uint32_t len)
             r.text(",");r.field("if_errors",c.ifErrors);r.text(",");r.field("late_watch_ticks",c.lateWatchTicks);
             r.text(",");r.field("late_no_next",c.lateNoNext);r.text(",");r.field("late_dispatch",c.lateDispatch);r.text("}");r.send();
         }DebugChannelSend("]}\n");
+    }
+    else if (NetStrEq(cmd, "wait-stats status")) {
+        DebugWaitStatsStatus();
+    }
+    else if (StrStartsWith(cmd, "wait-stats ")) {
+        DebugWaitStatsControl(cmd + sizeof("wait-stats ") - 1);
     }
     else if(NetStrEq(cmd,"sched lock-trace on") || NetStrEq(cmd,"sched lock-trace off") ||
             NetStrEq(cmd,"sched lock-trace reset") || NetStrEq(cmd,"sched lock-trace status")) {

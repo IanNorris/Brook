@@ -567,11 +567,19 @@ class Hardware:
 
     @tracked("Sample system statistics")
     @agent_presence.operation('System stats')
-    def stats(self,session,audio_details=False,**_):
+    def stats(self,session,audio_details=False,wait_details=False,**_):
         commands=['bridge stats']+(['audio stats'] if audio_details else [])
-        with self.session_lock(session) as data:replies=self.guest_batch(data,commands)
-        result={'session':session,'guest_boot_id':data['guest_boot_id'],**replies[0]}
-        if audio_details:result['audio']=replies[1]
+        with self.session_lock(session) as data:
+            replies = self.guest_batch(data, commands)
+            wait_stats = None
+            if wait_details:
+                wait_stats = (self.guest(data, "wait-stats status") if replies[0].get("wait_stats_api") == 1
+                              else {"supported": False})
+        result = {"session": session, "guest_boot_id": data["guest_boot_id"], **replies[0]}
+        if audio_details:
+            result["audio"] = replies[1]
+        if wait_details:
+            result["wait_stats"] = wait_stats
         return result
 
     @tracked("Sample temperatures")
