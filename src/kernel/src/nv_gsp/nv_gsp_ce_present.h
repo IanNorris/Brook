@@ -30,6 +30,9 @@ constexpr uint32_t kCeLayerChunks = uint32_t(kCeLayerMaxPa >> 21);
 // A disjoint identity range in the private CE VA space for linear NVK BOs.
 // The Glass aperture maps GPU-local VRAM offsets, independent of system RAM.
 constexpr uint64_t kCeVaGlass = 0x0000009800000000ull, kCeGlassMaxPa = 16ull << 30;
+// A separate alias preserves the Turing generic colour kind for block-linear
+// copies even when adjacent pitch BOs share a physical 2 MiB chunk.
+constexpr uint64_t kCeVaGlassBlock = kCeVaGlass + kCeGlassMaxPa;
 constexpr uint32_t kCeGlassChunks = uint32_t(kCeGlassMaxPa >> 21);
 constexpr uint32_t kCeHandle = 0xce5b0001;
 constexpr uint32_t kCeBudgetUs = 100000;
@@ -61,6 +64,7 @@ struct CePresent {
     CeStats st;
     uint64_t layer_mapped[kCeLayerChunks / 64] = {};   // 2 MiB chunks mapped at kCeVaLayer + pa
     uint64_t glass_mapped[kCeGlassChunks / 64] = {};
+    uint64_t glass_block_mapped[kCeGlassChunks / 64] = {};
     uint64_t vram_mapped = kCeVramBytes;   // [0, vram_mapped) is mapped at kCeVaVram
     uint64_t extra_lo = 0, extra_hi = 0;   // an adopted destination window above kCeVramBytes
     CeTimeout last_timeout;
@@ -186,13 +190,15 @@ template<class VramIo> struct GlassPtIo {
 };
 
 template<class Bus, class VramIo>
-bool CeMapGlass(Bus& bus, const ChipOps& c, VramIo& vram, CePresent& cp, uint64_t pa, uint64_t extent) {
-    // NvGlassPresent pins the exact linear BO. Validate the whole rounded
+bool CeMapGlass(Bus& bus, const ChipOps& c, VramIo& vram, CePresent& cp, uint64_t pa, uint64_t extent, bool block) {
+    // NvGlassPresent pins the exact BO. Validate the whole rounded
     // CE mapping independently, including any padding outside the BO.
     if (!GlassVramMappingIsClient(cp.in.si, pa, extent, kCeGlassMaxPa)) return false;
     const uint32_t first = uint32_t(pa >> 21), last = uint32_t((pa + extent - 1) >> 21);
+    auto& mapped = block ? cp.glass_block_mapped : cp.glass_mapped;
+    const uint64_t base = block ? kCeVaGlassBlock : kCeVaGlass;
     bool missing = false;
-    for (uint32_t i = first; i <= last; ++i) missing |= !(cp.glass_mapped[i / 64] >> (i % 64) & 1);
+    for (uint32_t i = first; i <= last; ++i) missing |= !(mapped[i / 64] >> (i % 64) & 1);
     if (!missing) return true;
 
     GlassPtIo<VramIo> io{vram};
@@ -202,10 +208,10 @@ bool CeMapGlass(Bus& bus, const ChipOps& c, VramIo& vram, CePresent& cp, uint64_
     b.lpt_page = cp.k.lpt_page; b.lpt_off = cp.k.lpt_off; b.lpt_aper = cp.k.lpt_aper;
     bool ok = true;
     for (uint32_t i = first; i <= last && ok; ++i) {
-        if (cp.glass_mapped[i / 64] >> (i % 64) & 1) continue;
+        if (mapped[i / 64] >> (i % 64) & 1) continue;
         const uint64_t chunk = uint64_t(i) << 21;
-        ok = b.MapPage(kCeVaGlass + chunk, chunk, 21, Aperture::Video, 0, true);
-        if (ok) cp.glass_mapped[i / 64] |= 1ull << (i % 64);
+        ok = b.MapPage(base + chunk, chunk, 21, Aperture::Video, block ? 0x06 : 0, true);
+        if (ok) mapped[i / 64] |= 1ull << (i % 64);
         else cp.last_error = b.err ? b.err : "Glass VRAM map";
     }
     cp.k.lpt_page = b.lpt_page; cp.k.lpt_off = b.lpt_off; cp.k.lpt_aper = b.lpt_aper;
@@ -225,7 +231,8 @@ inline int CePresentKick(Bus& bus, const ChipOps& c, VramIo& vram, CePresent& cp
     if (!cp.active || cp.broken || !cp.k.kept || cp.inflight) return 0;
     const bool layer = job.layer_phys != 0;
     const bool glass = job.video_src != 0;
-    if (!job.width || !job.height) return 0;
+    const uint8_t blockHeight = job.video_block_height;
+    if (!job.width || !job.height || blockHeight > 6 || (blockHeight && !glass)) return 0;
     const bool readback = job.readback_phys != 0;
     if (readback) {
         if (job.src || job.n || layer || glass || job.width > 4096 || job.height > 2160) return 0;
@@ -259,14 +266,20 @@ inline int CePresentKick(Bus& bus, const ChipOps& c, VramIo& vram, CePresent& cp
         ++cp.st.rects;
     } else if (glass) {
         const uint32_t row = job.width * 4;
-        const uint64_t extent = uint64_t(job.video_pitch) * (job.height - 1) + row;
-        if (!CeMapGlass(bus, c, vram, cp, job.video_src, extent)) {
+        uint64_t extent = uint64_t(job.video_pitch) * (job.height - 1) + row;
+        if (blockHeight) {
+            if (job.video_pitch != ((row + 63u) & ~63u)) return 0;
+            const uint32_t rowsPerBlock = 8u << (blockHeight - 1);
+            extent = uint64_t(job.video_pitch) * ((job.height + rowsPerBlock - 1) & ~(rowsPerBlock - 1));
+        }
+        if (!CeMapGlass(bus, c, vram, cp, job.video_src, extent, blockHeight != 0)) {
             ++cp.st.refused;
             return cp.broken ? -1 : 0;
         }
-        CeRect cr{kCeVaGlass + job.video_src, kCeVaVram + job.dst_vram,
+        const uint64_t sourceBase = blockHeight ? kCeVaGlassBlock : kCeVaGlass;
+        CeRect cr{sourceBase + job.video_src, kCeVaVram + job.dst_vram,
                   job.video_pitch, job.dst_pitch, row, job.height};
-        n += CeOpaqueCopyWords(w + n, cr);
+        n += CeOpaqueCopyWords(w + n, cr, blockHeight);
         bytes = uint64_t(row) * job.height;
         ++cp.st.rects;
     }

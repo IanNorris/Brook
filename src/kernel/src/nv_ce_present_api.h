@@ -24,6 +24,7 @@ struct NvCeJob {
     NvCeRect layer_dst{};
     // Full-frame Glass output. A nonzero address selects a pitch-linear
     // video-memory source instead of the system-memory shadow and layer.
+    uint8_t video_block_height = 0; // GOB height log2 + 1 for a tiled source, 0 for pitch
     uint64_t video_src = 0;        // byte address in the NVK VRAM heap
     uint32_t video_pitch = 0;      // bytes
     // Readback reverses the copy, from the fixed scanout VRAM into a

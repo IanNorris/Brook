@@ -51,6 +51,15 @@ bool NvPrimeLinearVram(void* h, uint64_t length, uint64_t* phys) {
     *phys = s->backing;
     return true;
 }
+bool NvPrimeTuringBlockVram(void* h,uint64_t length,uint32_t blockHeightLog2,uint64_t* phys) {
+    const Shared* s=S(h);
+    if(!s || !length || !phys || s->aper()!=nvdrm::Aper::Vram ||
+       (s->domain&nvdrm::GEM_DOMAIN_MAPPABLE) || blockHeightLog2>5 ||
+       s->kind()!=0x06 || s->tile_mode!=(blockHeightLog2<<4) ||
+       (s->backing&((512u<<blockHeightLog2)-1u)) || length>s->size)return false;
+    *phys=s->backing;
+    return true;
+}
 bool NvPrimeMapBo(void* h, uint64_t offset, uint64_t length, uint64_t* phys,
                   MappingBacking** life, bool* wc) {
     const Shared* s = S(h);

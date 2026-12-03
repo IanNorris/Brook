@@ -62,5 +62,6 @@ int64_t NvPrimeFdIoctl(void* shared, uint64_t cmd, uint64_t arg);   // DMA_BUF_I
 // Check an opaque, pitch-linear VRAM PRIME source up to length bytes. The
 // caller must hold a reference and keep its producer idle through the copy.
 bool NvPrimeLinearVram(void* shared, uint64_t length, uint64_t* phys);
+bool NvPrimeTuringBlockVram(void* shared,uint64_t length,uint32_t blockHeightLog2,uint64_t* phys);
 bool NvPrimeMapBo(void* shared, uint64_t offset, uint64_t length, uint64_t* phys, MappingBacking** life, bool* wc);
 }

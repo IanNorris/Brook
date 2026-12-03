@@ -6552,7 +6552,8 @@ bool CompositorRefreshClientScanoutLease(uint64_t owner)
 int64_t CompositorPresentNvGlass(uint64_t owner, uint64_t display, void* prime,
                                  uint32_t width, uint32_t height, uint32_t stride,
                                  uint32_t fullscreenWindow, uint64_t incarnation,
-                                 const NvGlassDamageUpdate* damage, uint32_t fullscreenOutput, uint64_t fullscreenBaseline)
+                                 const NvGlassDamageUpdate* damage, uint32_t fullscreenOutput, uint64_t fullscreenBaseline,
+                                 uint64_t fullscreenModifier)
 {
     CompositorMutexGuard frame(&g_linearDisplayFrameLock);
     CompositorMutexGuard geometry(&g_scanoutMappingLock);
@@ -6612,7 +6613,9 @@ int64_t CompositorPresentNvGlass(uint64_t owner, uint64_t display, void* prime,
             failure=-16;
             continue;
         }
-        const int64_t result=NvGlassPresent(head,prime,width,height,stride,layout.rect(i),epoch,fullscreenWindow != 0,damage);
+        const int64_t result=NvGlassPresent(head,prime,width,height,stride,layout.rect(i),epoch,fullscreenWindow != 0,damage,fullscreenModifier);
+        // A BO that cannot be copied by the fullscreen path can still be composited.
+        if(fullscreenModifier && result==-22)return result;
         if(!result) {
             if(!g_nvGlassLeases.Presented(head,owner,ApicTickCount()))return -75;
             presented|=1u<<head;

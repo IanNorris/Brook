@@ -29,6 +29,7 @@
 #include "nv_disp_hole.h"
 #include "nv_glass_layout.h"
 #include "../../shared/gpu_output_abi.h"
+#include "../../shared/nv_block_linear.h"
 #include "nv_drm.h"
 #include "nv_layer.h"
 #include "nv_vram_dump.h"
@@ -302,7 +303,7 @@ struct NvPresenterState{
     // CE present path (head 0, `nv-gsp ce-present on`): frames the copy engine wrote, frames
     // it gave back to the CPU, and the read-back check of sampled pixels.
     uint64_t ceFrames=0,ceBytes=0,ceCpuFrames=0,ceWriteOwned=0;uint32_t ceVerified=0,ceMismatch=0;
-    uint64_t glassFrames=0,glassBytes=0,glassFullscreenCopies=0;
+    uint64_t glassFrames=0,glassBytes=0,glassFullscreenCopies=0,glassFullscreenBlockCopies=0;
     uint64_t glassPartial=0,glassUnchanged=0;
     NvGlassDamageFrames glassDamage{};
     uint64_t glassAuxBusy=0,glassCeBusy=0,glassSlotBusy=0,glassFenceBusy=0,glassCeRefused=0;
@@ -1019,6 +1020,7 @@ void PresenterStats(bool reset){
             nvdisp::NvDisplayDriver<LiveBackend>::Line direct;
             direct.raw("{\"nv_display\":\"stats_fullscreen_copy\",\"output\":");direct.dec(o);
             direct.raw(",\"copies\":");direct.dec(p.glassFullscreenCopies);
+            direct.raw(",\"block_copies\":");direct.dec(p.glassFullscreenBlockCopies);
             direct.raw("}\n");DebugChannelSend(direct.t);
         }
         {   // lifetime counters, including lock misses outside nv-aux; "window" = since the stats mark
@@ -1541,14 +1543,23 @@ bool NvGlassRetainedCurrent(uint32_t head,uint64_t owner,uint64_t display,uint64
 
 int64_t NvGlassPresent(uint32_t head,void* prime,uint32_t width,uint32_t height,
                        uint32_t stride,const OutputRect& rect,uint64_t epoch,bool fullscreenCopy,
-                       const NvGlassDamageUpdate* damage){
+                       const NvGlassDamageUpdate* damage,uint64_t fullscreenModifier){
     NvGlassCrop crop;
     const OutputRect source=fullscreenCopy?OutputRect{0,0,rect.w,rect.h}:rect;
     if(!epoch || head>=NvGlassHeads || !NvGlassFrameCrop(width,height,stride,source,crop))return -22;
     uint64_t video=0;
-    const uint64_t extent=uint64_t(height-1)*stride+width*4;
-    if(!NvPrimeLinearVram(prime,extent,&video) || !video ||
-       video>~uint64_t{0}-crop.end)return -22;
+    uint32_t blockHeight=0;
+    if(fullscreenModifier){
+        const uint64_t extent=brook_gpu_window_nv_fullscreen_bytes(width,height,stride,fullscreenModifier);
+        const uint32_t heightLog2=brook_gpu_window_nv_effective_height(height,uint32_t(fullscreenModifier&0xfu));
+        if(!fullscreenCopy || damage || width!=rect.w || height!=rect.h || !extent ||
+           !NvPrimeTuringBlockVram(prime,extent,heightLog2,&video) || !video)return -22;
+        blockHeight=heightLog2+1;
+    }else{
+        const uint64_t extent=uint64_t(height-1)*stride+width*4;
+        if(!NvPrimeLinearVram(prime,extent,&video) || !video ||
+           video>~uint64_t{0}-crop.end)return -22;
+    }
 
     NvAuxLock* lock=NvAuxSharedLock();
     if(!NvAuxTryAcquire(lock)){
@@ -1594,7 +1605,8 @@ int64_t NvGlassPresent(uint32_t head,void* prime,uint32_t width,uint32_t height,
         job.width=copy.x1-copy.x0;job.height=copy.y1-copy.y0;
         job.dst_pitch=p.pitchPx*4;job.video_pitch=stride;
         job.dst_vram=p.vram[bb]+uint64_t(copy.y0)*job.dst_pitch+uint32_t(copy.x0)*4;
-        job.video_src=video+crop.offset+uint64_t(copy.y0)*stride+uint32_t(copy.x0)*4;
+        job.video_src=blockHeight?video:video+crop.offset+uint64_t(copy.y0)*stride+uint32_t(copy.x0)*4;
+        job.video_block_height=uint8_t(blockHeight);
         uint64_t bytes=0;uint32_t ticket=0;
         const int kicked=g_ceOps->kick(job,&bytes,&ticket);
         if(kicked<=0){
@@ -1659,6 +1671,7 @@ int64_t NvGlassPresent(uint32_t head,void* prime,uint32_t width,uint32_t height,
         if(job.width!=p.width || job.height!=p.height)++p.glassPartial;
         ++p.frames;++p.glassFrames;p.glassBytes+=bytes;
         if(fullscreenCopy)++p.glassFullscreenCopies;
+        if(blockHeight)++p.glassFullscreenBlockCopies;
         NoteFrame(p);
         return 0;
     }();

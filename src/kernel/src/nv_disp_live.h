@@ -49,7 +49,7 @@ int64_t NvGlassFlipLog(struct ::BrookGpuNvFlipLog& log);
 int64_t NvGlassVblankPhase(struct ::BrookGpuNvVblankPhase& phase);
 int64_t NvGlassPresent(uint32_t head, void* prime, uint32_t width, uint32_t height,
                        uint32_t stride, const OutputRect& rect, uint64_t epoch, bool fullscreenCopy,
-                       const NvGlassDamageUpdate* damage);
+                       const NvGlassDamageUpdate* damage,uint64_t fullscreenModifier);
 // Sample the completed head-0 front, which may predate a queued flip. Set
 // the epoch when it really came from Glass. A null destination only probes it.
 bool NvGlassReadFront(uint32_t* pixels, uint32_t width, uint32_t height, uint64_t* epoch);

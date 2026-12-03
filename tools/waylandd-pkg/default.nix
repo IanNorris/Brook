@@ -46,6 +46,7 @@ in stdenv.mkDerivation {
     cp ${../../src/shared/gpu_buffer_abi.h} "$sourceRoot/gpu_buffer_abi.h"
     cp ${../../src/shared/gpu_window_source_abi.h} "$sourceRoot/gpu_window_source_abi.h"
     cp ${../../src/shared/gpu_window_channel.h} "$sourceRoot/gpu_window_channel.h"
+    cp ${../../src/shared/nv_block_linear.h} "$sourceRoot/nv_block_linear.h"
     cp ${../../src/shared/gpu_output_abi.h} "$sourceRoot/gpu_output_abi.h"
     cp ${../../src/shared/nv_glass_vblank_phase.h} "$sourceRoot/nv_glass_vblank_phase.h"
     cp ${../../src/shared/intel_tiling.h} "$sourceRoot/intel-tiling.h"

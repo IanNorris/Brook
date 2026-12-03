@@ -238,16 +238,28 @@ static const char *const desktop_direct_reason_names[DESKTOP_DIRECT_REASONS]={
  * words is the buffer size in 32-bit words, as on the GPU window wire. */
 struct DesktopDirectBuffer { uint32_t width,height,stride,offset,fourcc,flags; uint64_t words;
     uint32_t srcX,srcY,srcWidth,srcHeight,dstWidth,dstHeight; };
-static inline enum DesktopDirectReason desktop_direct_buffer_ok(const struct DesktopDirectBuffer *b,uint32_t width,uint32_t height){
+static inline enum DesktopDirectReason desktop_direct_buffer_for_path(const struct DesktopDirectBuffer *b,uint32_t width,uint32_t height,int nvBlock){
     if(b->fourcc!=0x34325258u && !(b->fourcc==0x34325241u && (b->flags&BROOK_GPU_WINDOW_LAYER_OPAQUE)))return DESKTOP_DIRECT_FORMAT;
-    if(b->flags&(BROOK_GPU_WINDOW_LAYER_TILED_Y|BROOK_GPU_WINDOW_LAYER_NV_BLOCK))return DESKTOP_DIRECT_TILING_Y;
+    if((b->flags&BROOK_GPU_WINDOW_LAYER_TILED_Y) ||
+       ((b->flags&BROOK_GPU_WINDOW_LAYER_NV_BLOCK) && !nvBlock))return DESKTOP_DIRECT_TILING_Y;
     if(b->width!=width || b->height!=height || b->srcX || b->srcY || b->srcWidth!=width || b->srcHeight!=height ||
        b->dstWidth!=width || b->dstHeight!=height)return DESKTOP_DIRECT_SCALED;
+    if(b->flags&BROOK_GPU_WINDOW_LAYER_NV_BLOCK){
+        if(b->offset || b->stride>DESKTOP_DIRECT_MAX_STRIDE_BYTES/4 ||
+           (b->flags&BROOK_GPU_WINDOW_LAYER_TILING) || brook_gpu_window_layer_nv_height(b->flags)>5)
+            return DESKTOP_DIRECT_STRIDE;
+        const uint64_t bytes=brook_gpu_window_nv_fullscreen_bytes(width,height,b->stride*4u,
+            brook_gpu_window_layer_modifier(b->flags));
+        return bytes && b->words>=(bytes+3u)/4u?DESKTOP_DIRECT_OK:DESKTOP_DIRECT_STRIDE;
+    }
     const int x=(b->flags&BROOK_GPU_WINDOW_LAYER_TILED_X)!=0;
     const uint64_t pitch=(uint64_t)b->stride*4u,rows=x?((uint64_t)height+7u)&~(uint64_t)7u:height;
     if(b->offset || pitch<(uint64_t)width*4u || pitch>DESKTOP_DIRECT_MAX_STRIDE_BYTES || (pitch&(x?511u:63u)) ||
        (uint64_t)b->words*4u<pitch*rows)return DESKTOP_DIRECT_STRIDE;
     return DESKTOP_DIRECT_OK;
+}
+static inline enum DesktopDirectReason desktop_direct_buffer_ok(const struct DesktopDirectBuffer *b,uint32_t width,uint32_t height){
+    return desktop_direct_buffer_for_path(b,width,height,0);
 }
 /* What the frame shows above and around the dominant window. */
 static inline int desktop_direct_overlaps(int32_t x,int32_t y,uint32_t width,uint32_t height,
@@ -276,6 +288,7 @@ struct DesktopDirectScene {
     struct DesktopDirectBuffer buffer;
     unsigned overlayBands;          /* visible overlay bands (non-empty) */
     int cursorVisible;
+    int nvBlock;                    /* NVIDIA CE fullscreen copy */
     int ringActive,kernelCapable;   /* zero-copy active; CLIENT_SCANOUT present */
 };
 /* Checks run in a fixed order, so the reason is the first blocker (the one
@@ -289,7 +302,7 @@ static inline enum DesktopDirectReason desktop_direct_eligible(const struct Desk
     if(s->chromeVisible)return DESKTOP_DIRECT_CHROME;
     if(!s->gpuSource)return DESKTOP_DIRECT_CPU_SOURCE;
     if(s->offerLayers!=1)return DESKTOP_DIRECT_LAYERED;
-    const enum DesktopDirectReason buffer=desktop_direct_buffer_ok(&s->buffer,width,height);
+    const enum DesktopDirectReason buffer=desktop_direct_buffer_for_path(&s->buffer,width,height,s->nvBlock);
     if(buffer!=DESKTOP_DIRECT_OK)return buffer;
     /* Layers are bottom to top: anything after the dominant one that shows
      * on the output covers it. */
