@@ -70,6 +70,12 @@ machine. Activity reports include descriptive labels and results and omit
 command arguments, payloads and paths. Attachments expire after 12 hours
 without activity or end on detach.
 
+Completed bridge replies also refresh the machine card's activity timestamp.
+The client sends only the machine ID through `POST /api/bridge-activity`,
+once per five seconds per machine on a busy client. Agent steps and command
+history keep their own timestamps. Use the attachment's `machine` field or
+set `MC_MACHINE` explicitly when using an older unlabelled attachment.
+
 Agents can ask for a decision and wait for the selected answer.
 
     id=$(mc decision ask "Which build should we try?" --context "Next RTX test" \

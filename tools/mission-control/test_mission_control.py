@@ -1341,6 +1341,31 @@ class ActivityAppTest(AppBase):
         m = self.app.store.data["machines"]["rtx"]
         self.assertEqual((m["active_agent"], m["active_step"]), ("a3", "Deploy: staging"))
 
+    async def test_bridge_timestamp_is_persisted_separately_from_agent_activity(self):
+        await self.app.post_step({"agent": "a1", "text": "profiling", "machine": "rtx"})
+        m = self.app.store.data["machines"]["rtx"]
+        explicit = {key: m[key] for key in ("active_agent", "active_step", "last_activity")}
+        self.t += 5
+        self.sent.clear()
+        path = "/api/bridge-activity"
+        auth = {"authorization": "Bearer " + self.app.token}
+        with self.assertRaises(self.server.HttpError) as denied:
+            await self.app.route("POST", path, {}, {"machine": "rtx"})
+        self.assertEqual(denied.exception.status, 401)
+        status, body = await self.app.route("POST", path, auth, {"machine": "RTX desktop"})
+        self.assertEqual(status, 200)
+        self.assertEqual(body["machine"], "rtx")
+        self.assertGreater(m["last_bridge_activity"], explicit["last_activity"])
+        self.assertEqual({key: m[key] for key in explicit}, explicit)
+        self.assertEqual(self.app.activity_page({}), {})
+        self.assertTrue(any(item.get("collection") == "machines" for item in self.sent))
+        self.app.store.save()
+        reloaded = self.server.Store(Path(self.tmp.name) / "state.json")
+        self.assertEqual(reloaded.data["machines"]["rtx"]["last_bridge_activity"], body["last_bridge_activity"])
+        for data in ({"machine": "unknown"}, {"machine": "rtx", "command": "private"}):
+            with self.assertRaises(self.server.HttpError):
+                await self.app.route("POST", path, auth, data)
+
     async def test_activity_updates_step_ring_and_validates(self):
         await self.app.put("agents", "a4", {"name": "A4"}, replace=False)
         r = await self.app.post_activity({"agent": "a4", "machine": "rtx", "op": "hw_launch", "summary": "launched BG3", "ok": False, "ms": 420})

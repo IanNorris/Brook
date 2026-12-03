@@ -1245,6 +1245,21 @@ class App:
         await self.broadcast({"type": "activity", "machine": mid, "row": entry})
         return {"machine": mid, "row": entry}
 
+    async def post_bridge_activity(self, body):
+        machine = body.get("machine")
+        if set(body) != {"machine"} or not isinstance(machine, str) or not machine.strip() or len(machine) > 96:
+            raise HttpError(400, "bridge activity needs only a machine id")
+        mid = self.find_machine(machine)
+        if mid is None:
+            raise HttpError(404, "unknown machine")
+        row = self.store.data["machines"][mid]
+        stamp = iso_at(self.clock())
+        previous = row.get("last_bridge_activity")
+        if not isinstance(previous, str) or previous < stamp:
+            row["last_bridge_activity"] = stamp
+            await self.commit_throttled([("put", "machines", mid, row)])
+        return {"machine": mid, "last_bridge_activity": row["last_bridge_activity"]}
+
     def activity_page(self, query):
         try:
             limit = max(1, min(ACTIVITY_RING, int(query.get("limit", ["10"])[0])))
@@ -1994,6 +2009,10 @@ class App:
             return 200, await self.post_step(body)
         if method == "POST" and path == "/api/activity":
             return 201, await self.post_activity(body)
+        if method == "POST" and path == "/api/bridge-activity":
+            if who[0] != "agent":
+                raise HttpError(403, "bridge activity needs the agent token")
+            return 200, await self.post_bridge_activity(body)
         if method == "POST" and path == "/api/events":
             return 201, await self.post_event(body)
         if method == "POST" and path == "/api/import":

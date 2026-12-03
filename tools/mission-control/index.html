@@ -734,7 +734,7 @@
       const keys = [m.id, m.name].filter(Boolean).map((x) => String(x).toLowerCase());
       const onM = (x) => x.machine && keys.includes(String(x.machine).toLowerCase());
       const ags = rows('agents').filter(onM);
-      const newest = [m.updated, m.last_activity, ...ags.map((x) => x.step_at), ...rows('jobs').filter(onM).map((x) => x.updated)]
+      const newest = [m.updated, m.last_activity, m.last_bridge_activity, ...ags.map((x) => x.step_at), ...rows('jobs').filter(onM).map((x) => x.updated)]
         .map((x) => Date.parse(x)).filter((x) => !isNaN(x)).reduce((a, b) => Math.max(a, b), 0);
       const lastAct = Date.parse(m.last_activity);
       if (m.active_agent && m.active_step && !isNaN(lastAct)) {
@@ -744,6 +744,13 @@
         const ag = el('span', 'k', ' · ' + agoS(m.last_activity)); ag.dataset.sago = m.last_activity;
         al.append(tx, ag); c.append(al);
         if (Date.now() - lastAct < 120000) al.classList.add('hot');
+      }
+      const lastBridge = Date.parse(m.last_bridge_activity);
+      if (!isNaN(lastBridge) && (isNaN(lastAct) || !m.active_agent || !m.active_step || lastBridge > lastAct)) {
+        const al = el('div', 'act2'); al.dataset.last = m.last_bridge_activity;
+        const age = el('span', 'k', ' · ' + agoS(m.last_bridge_activity)); age.dataset.sago = m.last_bridge_activity;
+        al.append(el('span', 'dot'), el('span', 'act2-t', 'Bridge activity'), age); c.append(al);
+        if (Date.now() - lastBridge < 120000) al.classList.add('hot');
       }
       const upd = el('div', 'k'); const iso = newest ? new Date(newest).toISOString() : (m.updated || '');
       upd.dataset.ago = iso; upd.dataset.prefix = 'Updated '; upd.textContent = 'Updated ' + ago(iso);

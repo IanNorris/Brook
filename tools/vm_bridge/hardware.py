@@ -20,7 +20,7 @@ from guest_transport import exchange,exchange_v3,validate_commands
 from jobs import Jobs,GuestJobError,validate_id
 import presence as agent_presence
 from ui import Ui
-from mc_activity import report, tracked
+from mc_activity import post_bridge_activity, report, tracked
 if str(Path(__file__).resolve().parents[1]) not in sys.path:
     sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
 
@@ -33,6 +33,7 @@ class Hardware:
     def __init__(self,registry=None,*,presence=True):
         self.registry=Path(registry or os.environ.get('BROOK_HARDWARE_REGISTRY',ROOT/'build/hardware-bridge')).absolute()
         self.presence_enabled=presence
+        self._last_bridge_activity={}
         self._presence_lease=ContextVar('hardware_presence',default=None)
         self.jobs=Jobs(self.registry,self.load_session,self.session_lock,self.guest,write_json,self.guest_batch,
                        presence=self.presence_operation)
@@ -146,18 +147,27 @@ class Hardware:
         guarded=[self.guarded(data,c) for c in commands]
         validate_commands(guarded)
         session=data.get('session')
-        if (not session or any(c.startswith('bridge presence') for c in commands) or
-                data.get('guest_capabilities',{}).get('recovery_only')):
+        presence=any(c.startswith('bridge presence') for c in commands)
+        if presence:
             return self._exchange(data,guarded,timeout,progress,on_reply)
-        with self.presence_operation(session,'Guest command') as lease:
-            current=lease or self._presence_lease.get()
-            if current is not None and current.session==session:
-                current.start(data,self.named_presence(data))
+        if not session or data.get('guest_capabilities',{}).get('recovery_only'):
             replies=self._exchange(data,guarded,timeout,progress,on_reply)
-            if lease is not None:
-                for reply in replies:
-                    lease.observe(reply)
-            return replies
+        else:
+            with self.presence_operation(session,'Guest command') as lease:
+                current=lease or self._presence_lease.get()
+                if current is not None and current.session==session:
+                    current.start(data,self.named_presence(data))
+                replies=self._exchange(data,guarded,timeout,progress,on_reply)
+                if lease is not None:
+                    for reply in replies:
+                        lease.observe(reply)
+        machine=data.get('machine') or os.environ.get('MC_MACHINE')
+        if replies and isinstance(machine, str) and machine.strip():
+            now=time.monotonic()
+            if now >= self._last_bridge_activity.get(machine, now):
+                self._last_bridge_activity[machine]=now+5
+                post_bridge_activity(machine)
+        return replies
 
     def guest(self,data,command,timeout=8):return self.guest_batch(data,[command],timeout)[0]
 
@@ -174,10 +184,13 @@ class Hardware:
 
     def attach(self,host,port=1234,auth_mode='v3',operator_key_file=None,name=None,machine=None,agent=None,**_):
         host,port=self.endpoint(host,port)
-        info = {}
+        machine = machine or os.environ.get("MC_MACHINE")
+        if machine is not None and (not isinstance(machine, str) or not machine.strip() or len(machine) > 96):
+            raise ValueError("Attachment needs a valid machine id")
+        info = {"machine": machine.strip()} if machine is not None else {}
         if name is not None:
             agent = agent or os.environ.get("MC_AGENT") or "bridge"
-            machine = machine or os.environ.get("MC_MACHINE") or host
+            machine = machine or host
             if (not isinstance(name, str) or not name.strip() or len(name) > 100 or
                 not isinstance(machine, str) or not machine.strip() or len(machine) > 96 or
                 not isinstance(agent, str) or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,95}", agent)):

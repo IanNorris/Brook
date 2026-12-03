@@ -16,7 +16,7 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
-def post_activity(body):
+def _post(path, body, timeout):
     root = Path("/data/Programming/Brook/notes/mission-control")
     ca = Path(os.environ.get("MC_CAFILE", root / "tls/ca.crt"))
     url = os.environ.get("MC_URL", "https://127.0.0.1:9150" if ca.is_file() else "http://127.0.0.1:9150").rstrip("/")
@@ -27,12 +27,20 @@ def post_activity(body):
         handlers = [NoRedirect(), urllib.request.ProxyHandler({})]
         if url.startswith("https://"):
             handlers.append(urllib.request.HTTPSHandler(context=ssl.create_default_context(cafile=str(ca))))
-        request = urllib.request.Request(url + "/api/activity", json.dumps(body).encode(),
+        request = urllib.request.Request(url + path, json.dumps(body).encode(),
                                          {"Content-Type": "application/json", "Authorization": "Bearer " + token})
-        with urllib.request.build_opener(*handlers).open(request, timeout=0.4):
+        with urllib.request.build_opener(*handlers).open(request, timeout=timeout):
             pass
     except (OSError, ValueError):
         pass  # An unavailable board must never replay or fail a hardware command.
+
+
+def post_activity(body):
+    _post("/api/activity", body, 0.4)
+
+
+def post_bridge_activity(machine):
+    _post("/api/bridge-activity", {"machine": machine}, 0.15)
 
 
 class Operation:
