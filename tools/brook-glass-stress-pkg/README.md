@@ -122,4 +122,5 @@ and service-event fields are estimates based on workload observations. On
 Brook with an admitted synchronized clock, exact probe measurements replace
 them for a band after every worker has supplied a snapshot. They count actual
 dispatches and completed uninterrupted ready intervals since each worker
-armed. Other kernels leave those exact fields null.
+armed. Runs/s sums each worker's lifetime rate over that worker's own last
+snapshot interval. Other kernels leave the exact fields null.
