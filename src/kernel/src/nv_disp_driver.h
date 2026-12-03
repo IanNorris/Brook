@@ -16,12 +16,26 @@
 #include "nv_disp_runner.h"
 #include "nv_disp_head_runner.h"
 #include "nv_disp_flipper.h"
+#include <string.h>
 
 namespace brook::nvdisp {
 
 enum class OutState:uint8_t{Off,Live,Failed};
 constexpr uint32_t kDriverOutputs=2;
 constexpr uint32_t kDriverWindow[kDriverOutputs]={0,2};
+constexpr uint32_t kDriverStatusRows=1+2*kDriverOutputs;
+
+enum class DriverStatusRequest { Other, Cached, Live, Invalid };
+inline DriverStatusRequest ParseDriverStatusRequest(const char* text){
+    if(strncmp(text,"driver",6) || text[6]!=' ')return DriverStatusRequest::Other;
+    const char* arg=text+6;while(*arg==' ')++arg;
+    if(strncmp(arg,"status",6) || (arg[6] && arg[6]!=' '))return DriverStatusRequest::Other;
+    arg+=6;while(*arg==' ')++arg;
+    if(!*arg)return DriverStatusRequest::Cached;
+    if(strncmp(arg,"live",4))return DriverStatusRequest::Invalid;
+    arg+=4;while(*arg==' ')++arg;
+    return *arg?DriverStatusRequest::Invalid:DriverStatusRequest::Live;
+}
 constexpr uint32_t kFillD=0xffe07010,kFillDMarker=0xff000000;
 
 template<typename B> struct NvDisplayDriver{
@@ -204,9 +218,21 @@ template<typename B> struct NvDisplayDriver{
 
     // ---- bridge verbs (debug / manual control on top of the same driver)
     // One line per output: a single line overflowed the 320-byte Line (live a087416d).
-    void Status(){
-        Line h;h.raw("{\"nv_driver_status\":1,\"outputs\":");h.dec(kDriverOutputs);h.raw(",\"invariant_fails\":");h.dec(invariantFails);
-        h.raw("}\n");b->emit(h.t);
+    // Format only driver-owned RAM; callers choose where to send the fixed-size records.
+    template<typename Emit>
+    void FormatStatus(Emit emit, bool cached=false, uint64_t snapshotMs=0, bool valid=true) const {
+        Line h;h.raw("{\"nv_driver_status\":1");
+        if(valid){
+            h.raw(",\"outputs\":");h.dec(kDriverOutputs);
+            h.raw(",\"invariant_fails\":");h.dec(invariantFails);
+        }
+        if(cached){
+            h.raw(",\"cached\":1,\"valid\":");h.dec(valid?1:0);
+            h.raw(",\"snapshot_ms\":");h.dec(snapshotMs);
+            h.raw(",\"live_heads\":");h.dec((Live(0)?1:0)|(Live(1)?2:0));
+        }
+        h.raw("}\n");emit(h.t);
+        if(!valid)return;
         for(uint32_t o=0;o<kDriverOutputs;++o){
             Line l;l.raw("{\"nv_driver_out\":");l.dec(o);l.raw(",\"state\":");l.dec(uint32_t(out[o]));l.raw(",\"flip\":");l.dec(uint32_t(f[o].state));
             l.raw(",\"front\":");l.dec(uint32_t(f[o].front));l.raw(",\"presents\":");l.dec(f[o].st.presents);l.raw(",\"completes\":");l.dec(f[o].st.completes);
@@ -214,12 +240,13 @@ template<typename B> struct NvDisplayDriver{
             l.raw(",\"max_lat_us\":");l.dec(f[o].st.maxLatUs);l.raw(",\"vblanks\":");l.dec(f[o].st.vblanks);l.raw(",\"frames\":");l.dec(f[o].st.frames);
             l.raw(",\"latch_blank\":");l.dec(f[o].st.latchBlank);l.raw(",\"latch_active\":");l.dec(f[o].st.latchActive);
             l.raw(",\"paced\":");l.dec(f[o].st.paced);l.raw(",\"interval\":");l.dec(f[o].interval);l.raw(",\"loadv\":");l.dec(f[o].loadvLive?1:0);l.raw(",\"fail\":");l.dec(uint32_t(f[o].fail));
-            l.raw(",\"ups\":");l.dec(ups[o]);l.raw(",\"downs\":");l.dec(downs[o]);l.raw(",\"failures\":");l.dec(failures[o]);l.raw("}\n");b->emit(l.t);
+            l.raw(",\"ups\":");l.dec(ups[o]);l.raw(",\"downs\":");l.dec(downs[o]);l.raw(",\"failures\":");l.dec(failures[o]);l.raw("}\n");emit(l.t);
             Line v;v.raw("{\"nv_driver_latch\":");v.dec(o);
             v.raw(",\"arm_pending_at_kick\":");v.dec(f[o].armLoadvUnsure);
-            v.raw(",\"loadv_stalls\":");v.dec(f[o].loadvStuck);v.raw("}\n");b->emit(v.t);
+            v.raw(",\"loadv_stalls\":");v.dec(f[o].loadvStuck);v.raw("}\n");emit(v.t);
         }
     }
+    void Status(){FormatStatus([&](const char* line){b->emit(line);});}
     // n flips alternating the back buffer, each waited for (paced: one per frame unless
     // `pace <o> 0`); reports latency, frames and where completions landed (tear test).
     void Bench(uint32_t o,uint32_t n){

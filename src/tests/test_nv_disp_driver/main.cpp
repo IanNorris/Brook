@@ -804,7 +804,35 @@ static void TestCaptureTimeoutDoesNotInterruptPresent(){
     detached.SetOps(&capture);
     assert(!detached.Available() && captureKicks == 4);
 }
+static void TestCachedStatus() {
+    // No backend methods exist on this type, so status cannot perform MMIO, tick, or send.
+    struct NoDevice {};
+    NvDisplayDriver<NoDevice> d;
+    d.out[0]=OutState::Live;d.f[0].st.completes=9;d.invariantFails=4;
+    uint32_t rows=0;
+    d.FormatStatus([&](const char* row){
+        if(rows==0)assert(!strcmp(row,R"({"nv_driver_status":1,"outputs":2,"invariant_fails":4,"cached":1,"valid":1,"snapshot_ms":15,"live_heads":1})" "\n"));
+        if(rows==1)assert(strstr(row,R"("completes":9)"));
+        ++rows;
+    },true,15);
+    assert(rows==kDriverStatusRows);
+    rows=0;
+    d.out[0]=OutState::Off;
+    d.FormatStatus([&](const char* row){
+        assert(!strcmp(row,R"({"nv_driver_status":1,"cached":1,"valid":0,"snapshot_ms":16,"live_heads":0})" "\n"));
+        ++rows;
+    },true,16,false);
+    assert(rows==1);
+
+    assert(ParseDriverStatusRequest("driver status")==DriverStatusRequest::Cached);
+    assert(ParseDriverStatusRequest("driver  status ")==DriverStatusRequest::Cached);
+    assert(ParseDriverStatusRequest("driver status live")==DriverStatusRequest::Live);
+    assert(ParseDriverStatusRequest("driver status fresh")==DriverStatusRequest::Invalid);
+    assert(ParseDriverStatusRequest("driver status lively")==DriverStatusRequest::Invalid);
+    assert(ParseDriverStatusRequest("driver desktop stats")==DriverStatusRequest::Other);
+}
 int main(){
+    TestCachedStatus();
     TestOptInFlipPhaseSample();
     TestGlassLayoutAndLease();
     TestGlassDamageFrames();

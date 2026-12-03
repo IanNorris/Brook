@@ -69,9 +69,17 @@ struct UnderflowHead{
     uint32_t lastStatus=0;bool lastOk=false;RmUnderflowProp last{};
     bool enabled=false,everSet=false;uint32_t mode=0;   // what we last SET (cleared when the head is not live)
     uint64_t lastMs=0;bool seen=false;UnderflowLog log;  // when a poll last found an underflow
+    uint64_t sampleMs=0;uint32_t sampledUp=0;  // most recent successful GET and head generation
     void Fold(bool ok,uint32_t status,const RmUnderflowProp& p){
         lastOk=ok;lastStatus=status;if(!ok){++errors;return;}
         ++reads;last=p;if(p.underflow)++detected;if(p.epfifoUnderflow)++epfifo;}
+    void NoteRead(bool ok,uint32_t status,const RmUnderflowProp& p,uint64_t now,uint32_t up){
+        Fold(ok,status,p);if(ok){sampleMs=now;sampledUp=up;}
+    }
+    void InvalidateSample(){lastOk=false;}
+    bool SampleFresh(uint64_t now,uint32_t up)const{
+        return lastOk && sampledUp==up && now>=sampleMs && now-sampleMs<=2*kAutoPollMs;
+    }
     void NoteSet(uint32_t m){enabled=everSet=true;mode=m;}
     void NoteFound(uint64_t now){seen=true;lastMs=now;}
 };
@@ -107,9 +115,15 @@ template<uint32_t N> struct JsonBuf{
 };
 // One head of the `underflow` status: what the last GET returned (underflow/epfifo are "since
 // the previous read") plus the driver's running totals.
-template<uint32_t N> inline void UnderflowHeadJson(JsonBuf<N>& j,uint32_t head,const UnderflowHead& u){
-    j.raw("{\"head\":");j.dec(head);j.kd("ok",u.lastOk?1:0);j.kh("status",u.lastStatus);
-    if(u.lastOk){j.kd("enabled",u.last.enable?1:0);j.kd("underflow",u.last.underflow?1:0);
+template<uint32_t N> inline void UnderflowHeadJson(JsonBuf<N>& j,uint32_t head,const UnderflowHead& u,
+                                                    bool cached=false,uint64_t now=0,uint32_t up=0){
+    const bool valid=cached?u.SampleFresh(now,up):u.lastOk;
+    j.raw("{\"head\":");j.dec(head);j.kd("ok",valid?1:0);j.kh("status",u.lastStatus);
+    if(cached){
+        j.kd("valid",valid?1:0);
+        if(u.reads)j.kd("sample_ms",u.sampleMs);else j.raw(",\"sample_ms\":null");
+    }
+    if(valid){j.kd("enabled",u.last.enable?1:0);j.kd("underflow",u.last.underflow?1:0);
         j.kd("epfifo_underflow",u.last.epfifoUnderflow?1:0);j.ks("mode",UnderflowModeName(u.last.mode));}
     j.kd("reads",u.reads);j.kd("total",u.detected);j.kd("epfifo_total",u.epfifo);j.kd("errors",u.errors);j.raw("}");
 }

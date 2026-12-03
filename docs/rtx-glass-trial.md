@@ -270,6 +270,12 @@ reports the first write and periodic writes with head, slot, row bounds
 (end exclusive), frame age and copy path. Check both heads for steadily
 advancing completion counts and any watchdog event.
 
+The routine `nv-disp underflow` and `nv-disp driver status` replies use
+cached state. Check `valid` before using the counters and inspect `live_heads`
+for the live output mask. The underflow entries include the last successful
+latch sample time in boot-relative milliseconds. The `live` suffix retains
+the original direct diagnostic path for attended use.
+
 ## Static BAR1 scanout cadence
 
 Static BAR1 gives each head a CPU-writable fallback slot and two slots for

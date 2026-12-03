@@ -33,6 +33,11 @@ int main()
         NvAuxRelease(&lock);
     });
     while (__atomic_load_n(&lock.gate.next, __ATOMIC_ACQUIRE) != 3) std::this_thread::yield();
+    // Routine display health shares the gate but does not register a site,
+    // queue a ticket or replace the active AUX owner.
+    if (SpinLockTryAcquire(&lock.gate) ||
+        __atomic_load_n(&lock.gate.next, __ATOMIC_RELAXED) != 3 ||
+        __atomic_load_n(&lock.owner, __ATOMIC_RELAXED) != &hold) std::abort();
     if (NvAuxTryAcquireAt(&lock, poll)) std::abort();
     while (__atomic_load_n(&hold.observedOwner, __ATOMIC_RELAXED) != 2) std::this_thread::yield();
     lock.SetMeasuring(false);
@@ -43,6 +48,10 @@ int main()
         NvAuxReadHoldStats(submit).contended != 1 || NvAuxReadHoldStats(hold).observedOwner != 2) return 2;
 
     lock.SetMeasuring(true);
+    auto* sites = lock.Sites();
+    if (!SpinLockTryAcquire(&lock.gate) || lock.Sites() != sites ||
+        __atomic_load_n(&lock.owner, __ATOMIC_RELAXED)) return 6;
+    SpinLockRelease(&lock.gate);
     constexpr unsigned iterations = 25000;
     unsigned complete = 0;
     std::thread workers[6];

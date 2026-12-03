@@ -1213,6 +1213,7 @@ void RelinkDisplayLocked(unsigned head, nvdisp::DpTrainResult& result)
     }
 
     uint32_t retryMs = 0;
+    g_underflow.h[head].InvalidateSample(); // this stream is about to be re-established
     NvDisplayMarkWritten();
     const bool restored = NvGspDpRetrainLocked(head, route.sor, route.link, recovery.rate,
         recovery.lanes, caps[2], caps[3], stream, retryMs, result.stage);
@@ -1872,7 +1873,7 @@ bool DisplaySequenceOpenLocked(uint32_t live){
 bool UnderflowGetLocked(uint32_t head){
     nvdisp::RmUnderflowProp p=nvdisp::UnderflowGet(head);uint32_t st=0;
     const bool ok=DispRm(nvdisp::kRmGetRgUnderflowProp,&p,sizeof(p),st);
-    g_underflow.h[head].Fold(ok,st,p);return ok;
+    g_underflow.h[head].NoteRead(ok,st,p,ApicTickCount(),g_driver.ups[head]);return ok;
 }
 // RM event drainer (about 1 Hz), nv-aux lock held, RM up: the automatic RED mode and poll (default on;
 // /etc/nv-disp-underflow-off disables both, the verbs still work), and `watch on`'s faster poll.
@@ -1902,12 +1903,58 @@ void UnderflowPollHook(){
         if(nvdisp::UnderflowLogDue(hd.log,now))KPrintf("nv-disp: underflow head=%u rg=%u epfifo=%u total=%lu epfifo_total=%lu at %lu s\n",h,u.underflow,u.epfifoUnderflow,(unsigned long)hd.detected,(unsigned long)hd.epfifo,(unsigned long)(now/1000));
     }
 }
+// Routine bridge health is a RAM snapshot. Never wait for a CE/RM owner or
+// lazily initialize a display controller just to answer a status question.
+// Use the gate directly: instrumented AUX acquisition can register a site
+// via a CAS loop. This pair leaves AUX owner/timing bookkeeping untouched.
+void CachedUnderflowStatus(){
+    SpinLock* gate=&NvAuxSharedLock()->gate;
+    if(!SpinLockTryAcquire(gate)){
+        DebugChannelSend("{\"nv_disp\":\"underflow\",\"cached\":1,\"valid\":0,\"snapshot_ms\":null,"
+                         "\"reason\":\"display busy\",\"heads\":[]}\n");
+        return;
+    }
+    const uint64_t now=ApicTickCount();
+    const uint32_t live=LiveHeadsLocked();
+    const uint32_t up[nvdisp::kUnderflowHeads]={g_driver.ups[0],g_driver.ups[1]};
+    const auto underflow=g_underflow;
+    SpinLockRelease(gate);
+
+    bool valid=live!=0;
+    for(uint32_t head=0;head<nvdisp::kUnderflowHeads;++head)
+        if((live&(1u<<head)) && !underflow.h[head].SampleFresh(now,up[head]))valid=false;
+    nvdisp::JsonBuf<1024> j;j.raw("{\"nv_disp\":\"underflow\",\"cached\":1");
+    j.kd("valid",valid?1:0);j.kd("snapshot_ms",now);
+    j.kd("watch",underflow.watch?1:0);j.kd("auto",underflow.AutoOn()?1:0);j.kd("live_heads",live);
+    j.raw(",\"heads\":[");
+    bool first=true;
+    for(uint32_t head=0;head<nvdisp::kUnderflowHeads;++head)if(live&(1u<<head)){
+        if(!first)j.raw(",");
+        nvdisp::UnderflowHeadJson(j,head,underflow.h[head],true,now,up[head]);
+        first=false;
+    }
+    j.raw("]}\n");DebugChannelSend(j.t);
+}
+void CachedDriverStatus(){
+    SpinLock* gate=&NvAuxSharedLock()->gate;
+    if(!SpinLockTryAcquire(gate)){
+        DebugChannelSend("{\"nv_driver_status\":1,\"cached\":1,\"valid\":0,\"snapshot_ms\":null,"
+                         "\"reason\":\"display busy\"}\n");
+        return;
+    }
+    nvdisp::NvDisplayDriver<LiveBackend>::Line rows[nvdisp::kDriverStatusRows];
+    uint32_t count=0;
+    g_driver.FormatStatus([&](const char* line){rows[count++].raw(line);},true,ApicTickCount(),g_configured);
+    SpinLockRelease(gate);
+    for(uint32_t i=0;i<count;++i)DebugChannelSend(rows[i].t);
+}
 void UnderflowVerb(const char* v){
     while(*v==' ')++v;
     int set=-1,watch=-1;
-    if(!*v){}else if(!strcmp(v,"red"))set=int(nvdisp::kUnderflowModeRed);else if(!strcmp(v,"repeat"))set=int(nvdisp::kUnderflowModeRepeat);
+    if(!*v){CachedUnderflowStatus();return;}
+    if(!strcmp(v,"red"))set=int(nvdisp::kUnderflowModeRed);else if(!strcmp(v,"repeat"))set=int(nvdisp::kUnderflowModeRepeat);
     else if(!strcmp(v,"watch on"))watch=1;else if(!strcmp(v,"watch off"))watch=0;
-    else{DebugChannelSend("{\"nv_disp\":\"error\",\"msg\":\"Expected underflow [red|repeat|watch on|off]\"}\n");return;}
+    else if(strcmp(v,"live")){DebugChannelSend("{\"nv_disp\":\"error\",\"msg\":\"Expected underflow [live|red|repeat|watch on|off]\"}\n");return;}
     NvAuxLock* lock=NvAuxSharedLock();NvAuxAcquire(lock);
     if(watch>=0){g_underflow.watch=watch==1;SetSecondHook(watch==1||g_underflow.AutoOn()?UnderflowPollHook:nullptr);}
     const uint32_t live=LiveHeadsLocked();
@@ -2380,6 +2427,12 @@ bool NvDispHandle(const char* command){
     const uint32_t n=sizeof(prefix)-1;
     if(strncmp(command,prefix,n)!=0||(command[n]&&command[n]!=' '))return false;
     const char* rest=command+n;while(*rest==' ')++rest;
+    const auto status=nvdisp::ParseDriverStatusRequest(rest);
+    if(status==nvdisp::DriverStatusRequest::Cached){CachedDriverStatus();return true;}
+    if(status==nvdisp::DriverStatusRequest::Invalid){
+        DebugChannelSend("{\"nv_disp\":\"error\",\"msg\":\"Expected driver status [live]\"}\n");
+        return true;
+    }
     if(strcmp(rest,"link-watch")==0){DpWatchStatus();return true;}
     if(strncmp(rest,"relink",6)==0&&(rest[6]==0||rest[6]==' ')){DpRelinkVerb(rest+6);return true;}
     // Read-only and self-locking: before the lazy Configure below.

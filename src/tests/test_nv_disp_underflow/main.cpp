@@ -83,7 +83,34 @@ static void TestSnapshot(){
         "{\"head\":0,\"total\":1,\"epfifo_total\":1,\"last_age_s\":30,\"mode\":\"red\",\"enabled\":1},"
         "{\"head\":1,\"total\":0,\"epfifo_total\":0,\"last_age_s\":null,\"mode\":\"none\",\"enabled\":0}]}"));
 }
+static void TestCachedHead(){
+    UnderflowHead h;
+    JsonBuf<512> fresh;
+    UnderflowHeadJson(fresh,0,h,true,0,1);
+    assert(strstr(fresh.t,R"("valid":0,"sample_ms":null)"));
+    assert(!strstr(fresh.t,R"("underflow":)"));
+
+    h.NoteRead(true,0,RmUnderflowProp{0,0,1,1,0,kUnderflowModeRed},2000,1);
+    assert(h.SampleFresh(2000,1)&&h.SampleFresh(12000,1));
+    assert(!h.SampleFresh(12001,1)&&!h.SampleFresh(1999,1)&&!h.SampleFresh(2100,2));
+    JsonBuf<512> ready;
+    UnderflowHeadJson(ready,0,h,true,2500,1);
+    assert(strstr(ready.t,R"("valid":1,"sample_ms":2000)"));
+    assert(strstr(ready.t,R"("underflow":1)")&&strstr(ready.t,R"("reads":1)"));
+
+    h.InvalidateSample();
+    assert(!h.SampleFresh(2500,1));
+    h.NoteRead(true,0,RmUnderflowProp{0,0,1,0,0,kUnderflowModeRed},2500,1);
+    assert(h.SampleFresh(2500,1));
+    h.NoteRead(false,kRmStatusNoRm,{},2501,1);
+    JsonBuf<512> failed;
+    UnderflowHeadJson(failed,0,h,true,2502,1);
+    assert(strstr(failed.t,R"("valid":0,"sample_ms":2500)"));
+    assert(!strstr(failed.t,R"("underflow":)")&&strstr(failed.t,R"("total":1)"));
+    assert(h.detected==1&&h.reads==2&&h.errors==1);
+}
 int main(){
+    TestCachedHead();
     TestAutoPolicy();TestSnapshot();
     TestLayouts();TestTotals();TestImpJson();TestTruncation();
     puts("test_nv_disp_underflow: ok");return 0;
