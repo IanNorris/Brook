@@ -19,6 +19,7 @@ def run(output, command_port, bulk_port, operator, expected_boot):
     from bridge_relay import Relay
     from server import App, Store
     from hardware import Hardware
+    from relay_client import RelayClient
     from hardware_bulk_workflow import BulkRun
 
     output.mkdir(mode=0o700)
@@ -39,6 +40,7 @@ def run(output, command_port, bulk_port, operator, expected_boot):
                                'bearer_sha256': hashlib.sha256(token.encode()).hexdigest()}},
         'machines': {'qemu': {'command': ['127.0.0.1', command_port],
                               'bulk': ['127.0.0.1', bulk_port]}},
+        'vm_registries': {'qemu-lifecycle': str(output.resolve() / 'vm-registry')},
     })
     loop = asyncio.new_event_loop()
     thread = Thread(target=loop.run_forever, daemon=True)
@@ -53,7 +55,8 @@ def run(output, command_port, bulk_port, operator, expected_boot):
         port = server.sockets[0].getsockname()[1]
         env = {'BROOK_MC_RELAY_URL': f'https://127.0.0.1:{port}',
                'BROOK_MC_RELAY_CA': str(cert), 'BROOK_MC_RELAY_TOKEN_FILE': str(bearer),
-               'MC_MACHINE': 'qemu', 'BROOK_MC_RELAY_CLASS': 'rwx'}
+               'MC_MACHINE': 'qemu', 'BROOK_MC_RELAY_CLASS': 'rwx',
+               'BROOK_MC_RELAY_REQUIRED': '1'}
         # The caller address is deliberately unusable. A direct bypass would
         # fail. Only the broker configuration knows the QEMU forwarded ports.
         bridge = Hardware(output / 'registry')
@@ -66,6 +69,14 @@ def run(output, command_port, bulk_port, operator, expected_boot):
             session = attach['session']
             if attach['guest_boot_id'] != expected_boot or attach['auth_mode'] != 'v3':
                 raise RuntimeError('relay did not discover the expected authenticated QEMU boot')
+            with patch.dict(os.environ, {'BROOK_MC_RELAY_CLASS': 'ro'}):
+                doctor = bridge.doctor(session)
+                if not doctor.get('identity_matches'):
+                    raise RuntimeError('RO broker doctor did not verify the QEMU guest boot')
+                ro = RelayClient('qemu-lifecycle', 'VM lifecycle smoke', 'ro')
+                lifecycle = ro.vm_operation('vm_sessions', {})
+                if lifecycle['isError']:
+                    raise RuntimeError('typed VM lifecycle smoke failed')
             logs = bridge.command(session, 'bridge hardware logs 0 1')
             if 'lines' not in logs:
                 raise RuntimeError('relayed v3 command did not return protected guest logs')
@@ -83,7 +94,7 @@ def run(output, command_port, bulk_port, operator, expected_boot):
                 scoped = [row for row in rows if row.get('declared_boot_id') == expected_boot]
                 matches = (
                     any(r['op'] == 'status' and r['declared_boot_id'] is None for r in rows),
-                    any(r['op'] == 'command' and r['from_guest'] > 0 for r in scoped),
+                    any(r['op'] == 'logs' and r['from_guest'] > 0 for r in scoped),
                     any(r['op'] == 'upload' and r['to_guest'] > payload_bytes for r in scoped),
                     any(r['op'] == 'fetch' and r['from_guest'] > payload_bytes for r in scoped),
                 )
@@ -93,12 +104,17 @@ def run(output, command_port, bulk_port, operator, expected_boot):
             raise RuntimeError('relay did not publish the QEMU operation receipts')
 
         rows = asyncio.run_coroutine_threadsafe(collect(), loop).result(5)
+        with patch.dict(os.environ, env):
+            robot = RelayClient().robot_status()
+        if not any(row['op'] == 'fetch' for row in robot['recent']):
+            raise RuntimeError('robot feed did not show the relayed fetch')
         if any(row.get('guest_outcome') != 'unknown' for row in rows):
             raise RuntimeError('opaque relay misrepresented a transport result as a guest receipt')
         if token in json.dumps(rows):
             raise RuntimeError('relay exposed its credential in the activity feed')
         receipt = {'boot': expected_boot, 'bytes': payload_bytes,
-                   'sha256': expected_hash, 'activity': rows}
+                   'sha256': expected_hash, 'activity': rows,
+                   'doctor': doctor['probe_stage'], 'typed_vm': lifecycle, 'robot': robot}
         (output / 'verdict.json').write_text(json.dumps(receipt, indent=2) + '\n')
         print('GUARD_BRIDGE_RELAY_QEMU_PASS', flush=True)
     finally:

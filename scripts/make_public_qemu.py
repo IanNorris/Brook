@@ -240,7 +240,8 @@ def main():
         files = ('brook-usb.img',)
         disk.rename(output / files[0])
     else:
-        files = ('brook.qcow2', 'OVMF_CODE.fd', 'OVMF_VARS.fd')
+        files = ('brook.qcow2', 'OVMF_CODE.fd', 'OVMF_VARS.fd',
+                 'relay_client.py', 'bridge_vm_operations.py')
         run('qemu-img', 'convert', '-f', 'raw', '-O', 'qcow2', '-c', disk, output / 'brook.qcow2')
         run('qemu-img', 'compare', '-f', 'raw', '-F', 'qcow2', disk, output / 'brook.qcow2')
         run('qemu-img', 'check', output / 'brook.qcow2')
@@ -249,6 +250,8 @@ def main():
             shutil.copy2(path, output / name)
         for name in ['launch.py', 'mcp.py', 'run-linux.sh', 'run-macos.command', 'run-windows.cmd', 'README.txt']:
             shutil.copy2(ROOT / 'tools/portable_qemu' / name, output / name)
+        for name in ['relay_client.py', 'bridge_vm_operations.py']:
+            shutil.copy2(ROOT / 'tools' / name, output / name)
         shutil.copy2(ROOT / 'LICENSE', output / 'BROOK-LICENSE.txt')
         if not selected:
             shutil.copy2(ROOT / 'distribution/software.json', output / 'software.json')

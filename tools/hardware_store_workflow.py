@@ -5,6 +5,7 @@ from hardware_update_workflow import UpdateRun
 from binary_bridge import receiver_key
 from hardware_store_protocol import provision,prepare_source
 from hardware_bulk_protocol import identifier
+import relay_client
 
 class StoreRun(UpdateRun):
     def execute(self,session,key_file,image,record,sha256,port=1237,helper='/boot/HWSTORE.ELF'):
@@ -25,7 +26,10 @@ class StoreRun(UpdateRun):
             self.bridge.guest_run(session,tx,[helper,boot,tx],cwd='/tmp',uid=0,wait_s=2)
             job=self.wait_job(session,tx,lambda r:'HWSTORE_LISTENING' in r.get('stdout',{}).get('text',''))
             self.save(state='receiver_listening',job=job)
-            result=provision(data['host'],port,key,boot,tx,image,record,sha256,prepared=prepared)
+            options = {}
+            if relay_client.enabled():
+                options["broker"] = {"machine": data.get("machine"), "session": data.get("session_name")}
+            result=provision(data['host'],port,key,boot,tx,image,record,sha256,prepared=prepared,**options)
             self.save(state='binary_reply',transfer=result)
             job=self.wait_job(session,tx,lambda r:r.get('state')=='completed')
             output=job.get('stdout',{}).get('text','')

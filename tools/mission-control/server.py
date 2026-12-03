@@ -35,6 +35,7 @@ import time
 import urllib.parse
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from bridge_relay import CLASSES, Relay, display_text, transfer
 
 COLLECTIONS = ("agents", "machines", "tasks", "events", "shots", "acks", "summons", "messages", "jobs", "marks", "decisions")
@@ -1865,6 +1866,110 @@ class App:
         active = relay.leases.holders.get((machine, cls)) is lease and not lease.retiring
         return 200, {"lease_id": lease.id, "active": active}
 
+    async def relay_vm(self, path, headers, request):
+        from bridge_vm_operations import PORTABLE_OPERATIONS, VM_RESULT_LIMIT, VM_TIMEOUT, operation_class
+
+        parts = path.split("/")
+        if len(parts) != 6 or not isinstance(request, dict) or set(request) != {"name", "arguments"}:
+            raise HttpError(400, "invalid typed VM request")
+        _, _, _, _, machine, cls = parts
+        relay = self.relay
+        registry = relay.vm_registries.get(machine)
+        descriptor = relay.portable_descriptors.get(machine)
+        if (registry is None and descriptor is None) or cls not in CLASSES:
+            raise HttpError(404, "unknown VM relay slot")
+        name, arguments = request["name"], request["arguments"]
+        try:
+            agent = relay.authenticate(headers.get("authorization", ""))
+            required = operation_class(name, arguments)
+            if (descriptor is not None) != (name in PORTABLE_OPERATIONS):
+                raise ValueError("VM operation does not match the machine provider")
+            if cls == "ro" and required != "ro":
+                raise PermissionError("VM operation requires a mutating lease")
+            if len(self.bridge_commands) >= BRIDGE_MAX_ACTIVE:
+                raise HttpError(429, "bridge command tracking is full")
+            lease = relay.leases.begin(machine, cls, agent, headers.get("x-mc-relay-lease"))
+        except PermissionError as error:
+            raise HttpError(403, str(error)) from error
+        except OverflowError as error:
+            raise HttpError(429, str(error)) from error
+        except ValueError as error:
+            raise HttpError(400, str(error)) from error
+
+        rid = secrets.token_hex(16)
+        started = self.clock()
+        entry = {"at": iso_at(started), "agent": agent.id, "display_name": agent.display_name,
+                 "machine": machine, "op": name, "summary": name, "session_name": lease.session,
+                 "source": "relay", "command_id": rid}
+        self.bridge_commands[rid] = dict(entry, _expires=started + VM_TIMEOUT + 5)
+        process = None
+        outcome = "unknown"
+        try:
+            row = self.store.data["machines"].get(machine)
+            if row is not None:
+                row["last_bridge_activity"] = entry["at"]
+                await self.commit_throttled([("put", "machines", machine, row)])
+            await self.push_bridge_status(machine)
+            tools = Path(__file__).resolve().parent.parent
+            env = {k: v for k, v in os.environ.items() if not k.startswith(("BROOK_MC_", "MC_", "BROOK_VM_"))}
+            env.pop("BROOK_ROOT", None)
+            if descriptor is not None:
+                command = [str(tools / "portable_qemu" / "mcp.py"), "--relay-worker", str(descriptor)]
+            else:
+                command = [str(tools / "vm_bridge" / "relay_worker.py")]
+                # This is the broker's loopback VM adapter, not a managed client.
+                env.update(BROOK_VM_REGISTRY=str(registry), XDG_CONFIG_HOME=str(registry / "broker-config"))
+            process = await asyncio.create_subprocess_exec(
+                sys.executable, *command, env=env, stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
+            )
+            data, _ = await asyncio.wait_for(process.communicate(json.dumps(request).encode()), VM_TIMEOUT)
+            if process.returncode or len(data) > VM_RESULT_LIMIT:
+                raise HttpError(502, "VM worker failed; inspect status before retry")
+            result = json.loads(data)
+            outcome = "failed" if result["isError"] else "completed"
+            return 200, result
+        except (OSError, asyncio.TimeoutError, ValueError, KeyError) as error:
+            raise HttpError(502, "VM worker did not confirm the operation") from error
+        finally:
+            if process is not None and process.returncode is None:
+                try:
+                    process.kill()
+                except ProcessLookupError:
+                    pass
+                await process.wait()
+            relay.leases.end(machine, cls, lease)
+            self.bridge_commands.pop(rid, None)
+            entry.update(guest_outcome=outcome, ms=max(0, int((self.clock() - started) * 1000)))
+            ring = self.activity.setdefault(machine, [])
+            ring.append(entry)
+            del ring[:-ACTIVITY_RING]
+            self.activity_dirty = True
+            await self.broadcast({"type": "activity", "machine": machine, "row": entry})
+            await self.push_bridge_status(machine)
+
+    async def relay_robot(self, machine, headers):
+        relay = self.relay
+        device = self.device_name(headers)
+        if device is None or relay.robot_devices.get(device) != machine:
+            try:
+                relay.authenticate(headers.get("authorization", ""))
+            except PermissionError as error:
+                raise HttpError(403, str(error)) from error
+        if machine not in relay.routes:
+            raise HttpError(404, "unknown relay machine")
+        status = self.bridge_status(machine).get(machine, {})
+        fields = ("at", "agent", "display_name", "op", "session_name", "guest_outcome",
+                  "transport", "ms", "to_guest", "from_guest")
+        history = [
+            {key: row[key] for key in fields if key in row}
+            for row in self.activity.get(machine, []) if row.get("source") == "relay"
+        ][-10:]
+        return 200, {"machine": machine, "leases": status.get("leases", {}),
+                     "commands": [{key: row[key] for key in fields if key in row}
+                                  for row in status.get("commands", []) if row.get("source") == "relay"],
+                     "recent": history}
+
     async def relay_stream(self, parts, headers, reader, writer):
         _, _, _, _, machine, cls = parts
         relay = self.relay
@@ -2029,6 +2134,10 @@ class App:
         query = query or {}
         if method == "POST" and path.startswith("/api/relay/lease/") and self.relay:
             return await self.relay_control(path, headers, body)
+        if method == "POST" and path.startswith("/api/relay/vm/") and self.relay:
+            return await self.relay_vm(path, headers, body)
+        if method == "GET" and path.startswith("/api/relay/robot/") and self.relay:
+            return await self.relay_robot(path.removeprefix("/api/relay/robot/"), headers)
         parts = [p for p in path.split("/") if p]
         who = self.identify(headers)
         reading = method in ("GET", "HEAD")

@@ -83,10 +83,50 @@ class RelayLeasesTest(unittest.TestCase):
         self.assertIs(self.leases.holders["rtx", "rwx"], replacement)
 
 
+class ManagedClientTest(unittest.TestCase):
+    def test_cutover_marker_blocks_missing_config_and_override_is_audited(self):
+        import json
+        import os
+        from pathlib import Path
+        import tempfile
+        import sys
+        from unittest.mock import patch
+
+        sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+        from relay_client import enabled, policy_directory, receiver_connection
+
+        with tempfile.TemporaryDirectory() as directory, patch.dict(
+            os.environ, {"XDG_CONFIG_HOME": directory}, clear=True
+        ), patch("relay_client.socket.create_connection") as direct:
+            policy_directory().mkdir()
+            (policy_directory() / "relay-required").touch()
+            with self.assertRaises(PermissionError):
+                receiver_connection("unused", 1234, None, "0" * 32, "fetch")
+            direct.assert_not_called()
+            with patch.dict(os.environ, {"BROOK_MC_RELAY_URL": "https://relay.invalid"}):
+                self.assertTrue(enabled())
+                with patch("relay_client.RelayClient", side_effect=OSError("unavailable")):
+                    with self.assertRaisesRegex(OSError, "unavailable"):
+                        receiver_connection("unused", 1234, None, "0" * 32, "fetch")
+                direct.assert_not_called()
+                with patch.dict(os.environ, {"BROOK_MC_DIRECT_OVERRIDE": "incident 42"}):
+                    self.assertFalse(enabled())
+                    receiver_connection("unused", 1234, None, "0" * 32, "fetch")
+            direct.assert_called_once()
+            audit = Path(directory) / "brook" / "direct-access.jsonl"
+            self.assertEqual(audit.stat().st_mode & 0o777, 0o600)
+            entry = json.loads(audit.read_text())
+            self.assertEqual(entry["operation"], "fetch")
+            self.assertEqual(entry["reason"], "incident 42")
+            self.assertNotIn("unused", entry.values())
+
+
 class RelayTransportTest(unittest.IsolatedAsyncioTestCase):
     async def test_tls_admission_and_wire_byte_accounting(self):
         import asyncio
+        from contextlib import AsyncExitStack
         import hashlib
+        import json
         import os
         from pathlib import Path
         import secrets
@@ -115,7 +155,21 @@ class RelayTransportTest(unittest.IsolatedAsyncioTestCase):
             await writer.drain()
             writer.close()
 
-        async with await asyncio.start_server(guest, "127.0.0.1", 0) as backend:
+        async def portable_guest(reader, writer):
+            head = await reader.readuntil(b"\r\n\r\n")
+            headers = dict(line.split(b": ", 1) for line in head.split(b"\r\n")[1:-2])
+            request = json.loads(await reader.readexactly(int(headers[b"Content-Length"])))
+            body = json.dumps({"result": {"generation": 1, **request}}).encode()
+            writer.write(b"HTTP/1.1 200 OK\r\nContent-Length: " + str(len(body)).encode()
+                         + b"\r\nConnection: close\r\n\r\n" + body)
+            await writer.drain()
+            writer.close()
+
+        async with AsyncExitStack() as stack:
+            backend = await stack.enter_async_context(await asyncio.start_server(guest, "127.0.0.1", 0))
+            portable = await stack.enter_async_context(
+                await asyncio.start_server(portable_guest, "127.0.0.1", 0))
+
             with tempfile.TemporaryDirectory() as directory:
                 root = Path(directory)
                 cert, key, bearer = root / "cert.pem", root / "key.pem", root / "bearer"
@@ -128,11 +182,22 @@ class RelayTransportTest(unittest.IsolatedAsyncioTestCase):
                 )
                 ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
                 ctx.load_cert_chain(cert, key)
+                descriptor = root / "portable.json"
+                descriptor.write_text(json.dumps({
+                    "url": f"http://127.0.0.1:{portable.sockets[0].getsockname()[1]}/control",
+                    "token": secrets.token_urlsafe(32),
+                }))
+                device = secrets.token_urlsafe(32)
                 app = App(Store(root / "state.json"), "board-token", root / "page", root / "media")
+                app.devices["desktop"] = {"hash": hashlib.sha256(device.encode()).hexdigest()}
+
                 app.relay = Relay({
                     "agents": {"observer": {"display_name": "Observer", "priority": 0,
                                             "bearer_sha256": hashlib.sha256(token.encode()).hexdigest()}},
                     "machines": {"dev": {"command": ["127.0.0.1", backend.sockets[0].getsockname()[1]]}},
+                    "vm_registries": {"qemu": str(root / "registry")},
+                    "portable_descriptors": {"portable": str(descriptor)},
+                    "robot_devices": {"desktop": "dev"},
                 })
                 async with await asyncio.start_server(app.handle, "127.0.0.1", 0, ssl=ctx) as front:
                     env = {"BROOK_MC_RELAY_URL": f"https://127.0.0.1:{front.sockets[0].getsockname()[1]}",
@@ -169,6 +234,33 @@ class RelayTransportTest(unittest.IsolatedAsyncioTestCase):
                         self.assertEqual(row["guest_outcome"], "unknown")
                         self.assertNotIn(token, str(row))
                         self.assertEqual(connects, 1)
+                        feed = await asyncio.to_thread(client.robot_status)
+                        self.assertEqual(feed["recent"][-1]["from_guest"], len(payload))
+                        self.assertNotIn("lease_id", str(feed))
+                        vm = RelayClient("qemu", "VM lifecycle check", "ro")
+                        result = await asyncio.to_thread(vm.vm_operation, "vm_sessions", {})
+                        self.assertFalse(result["isError"], result)
+                        with self.assertRaisesRegex(OSError, "HTTP 403"):
+                            await asyncio.to_thread(vm.vm_operation, "vm_start", {})
+                        with self.assertRaisesRegex(OSError, "HTTP 400"):
+                            await asyncio.to_thread(vm.vm_operation, "vm_unrecognized", {})
+                        self.assertEqual(app.activity["qemu"][-1]["guest_outcome"], "completed")
+                        self.assertFalse((root / "registry").exists())
+                        status, visible = await app.relay_robot("dev", {"x-mc-device": device})
+                        self.assertEqual(status, 200)
+                        self.assertEqual(visible["recent"], feed["recent"])
+                        from server import HttpError
+                        with self.assertRaises(HttpError):
+                            await app.relay_robot("qemu", {"x-mc-device": device})
+                        portable_client = RelayClient("portable", "Portable VM", "ro")
+                        result = await asyncio.to_thread(portable_client.vm_operation, "portable_status", {})
+                        self.assertEqual(json.loads(result["content"][0]["text"]),
+                                         {"generation": 1, "action": "status"})
+                        with self.assertRaisesRegex(OSError, "HTTP 403"):
+                            await asyncio.to_thread(portable_client.vm_operation, "portable_restart",
+                                                    {"generation": 1})
+
+
 
 
 if __name__ == "__main__":

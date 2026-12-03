@@ -35,6 +35,8 @@ def main():
                 'BROOK-LICENSE.txt']
     if args.with_tools:
         required += ['mcp.py', 'software.json', 'manifest.json']
+        required += [name for name in ('relay_client.py', 'bridge_vm_operations.py')
+                     if name in manifest['files']]
     for name, expected in manifest['files'].items():
         if Path(name).name != name or digest(bundle / name) != expected:
             raise ValueError('Candidate integrity mismatch: ' + name)

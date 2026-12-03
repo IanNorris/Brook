@@ -53,9 +53,10 @@ def authenticate(connection,key,boot,transaction,action='get'):
 
 
 def connect_receiver(host, port, key, boot, op, broker):
-    if relay_client.enabled():
-        return relay_client.receiver_connection(host, port, key, boot, op, **(broker or {}))
-    return socket.create_connection((host, port), timeout=30)
+    if not relay_client.enabled():
+        relay_client.require_direct_permission(op)
+        return socket.create_connection((host, port), timeout=30)
+    return relay_client.receiver_connection(host, port, key, boot, op, **(broker or {}))
 
 def upload(host,port,key,boot,transaction,path,finalize=True,*,max_bytes=LIMIT,timeout=60,pace_bytes_per_second=None,broker=None):
     validate_pacing(pace_bytes_per_second)

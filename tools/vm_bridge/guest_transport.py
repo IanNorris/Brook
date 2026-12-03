@@ -39,6 +39,7 @@ def exchange(host,port,commands,timeout=8,progress=None,on_reply=None):
     """Bounded framed RPCs on one connection; never retry unknown delivery."""
     if relay_client.enabled():
         raise ValueError("Mission Control relay requires a v3 guest bridge")
+    relay_client.require_direct_permission("legacy bridge")
     validate_commands(commands)
     frames=[(str(int(uuid.uuid4().hex[:12],16)),command) for command in commands]
     deadline = time.monotonic() + timeout
@@ -99,6 +100,8 @@ def exchange_v3(host, port, commands, timeout, key_file, boot_id=None, progress=
             raise TimeoutError("Bridge command batch deadline")
         op = relay_client.command_operation(command)
         connect_timeout = min(remaining, 4)
+        if not relay:
+            relay_client.require_direct_permission(op)
         sock = (relay.connect(op, connect_timeout, boot_id) if relay else
                 socket.create_connection((host, port), timeout=connect_timeout))
         with sock:

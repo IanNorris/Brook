@@ -11,6 +11,7 @@ from hardware_update_protocol import upload,read_payload,KERNEL_MAX,INITRD_MAX
 from hardware_update_bootstat import inspect_bootstat
 from hardware_bulk_protocol import validate_pacing
 from binary_bridge import receiver_key
+import relay_client
 
 def power_blocker_summary(status):
     """One line naming the guest's power stage and the processes still blocking it."""
@@ -217,8 +218,12 @@ class UpdateRun:
                     raise RuntimeError('First-install BOOTSTAT evidence changed before upload')
                 self.save(first_install_bootstat_locked=locked_bootstat)
             upload_start=self.clock()
-            if pace_bytes_per_second is None:result=self.uploader(data['host'],port,key,boot,tx,kernel,initrd,activate)
-            else:result=self.uploader(data['host'],port,key,boot,tx,kernel,initrd,activate,pace_bytes_per_second=pace_bytes_per_second)
+            options = {}
+            if pace_bytes_per_second is not None:
+                options["pace_bytes_per_second"] = pace_bytes_per_second
+            if relay_client.enabled():
+                options["broker"] = {"machine": data.get("machine"), "session": data.get("session_name")}
+            result = self.uploader(data['host'],port,key,boot,tx,kernel,initrd,activate,**options)
             self.save(state='upload_reply',upload=result,upload_phase_s=self.clock()-upload_start)
             job=self.wait_job(session,tx,lambda r:r.get('state')=='completed')
             self.save(job=job)

@@ -8,6 +8,7 @@ import asyncio
 from dataclasses import dataclass, field
 import hashlib
 import ipaddress
+from pathlib import Path
 import json
 import re
 from secrets import token_urlsafe
@@ -199,10 +200,11 @@ OPERATIONS = {
     "upload": ("rwx", "bulk"),
     "bulk": ("rwx", "bulk"),
     "update": ("rwx", "update"),
+    "store": ("rwx", "store"),
 }
 _ID = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9._-]{0,95}\Z")
 _DIGEST = re.compile(r"[a-f0-9]{64}\Z")
-ROUTE_CHANNELS = frozenset(("command", "bulk", "update"))
+ROUTE_CHANNELS = frozenset(("command", "bulk", "update", "store"))
 CHUNK_BYTES = 64 * 1024
 
 
@@ -228,6 +230,25 @@ class Relay:
                     raise ValueError("invalid relay endpoint")
                 routes[channel] = (str(addr), port)
             self.routes[name] = routes
+        self.vm_registries = {}
+        for name, value in config.get("vm_registries", {}).items():
+            registry = Path(value)
+            if not _ID.fullmatch(name) or name in self.routes or not registry.is_absolute():
+                raise ValueError("invalid relay VM registry")
+            self.vm_registries[name] = registry.resolve()
+            self.routes[name] = {}
+        self.portable_descriptors = {}
+        for name, value in config.get("portable_descriptors", {}).items():
+            descriptor = Path(value)
+            if not _ID.fullmatch(name) or name in self.routes or not descriptor.is_absolute():
+                raise ValueError("invalid portable VM descriptor")
+            self.portable_descriptors[name] = descriptor.resolve()
+            self.routes[name] = {}
+        self.robot_devices = {}
+        for device, machine in config.get("robot_devices", {}).items():
+            if not display_text(device) == device or machine not in self.routes:
+                raise ValueError("invalid robot-device binding")
+            self.robot_devices[device] = machine
         self.leases = RelayLeases(self.routes, clock)
 
     @classmethod
