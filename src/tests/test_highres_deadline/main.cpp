@@ -69,6 +69,13 @@ void Cancel(Process& proc) {
 int main()
 {
     using namespace brook;
+    // A deadline-only interrupt cannot advance housekeeping or the watchdog
+    // heartbeat, including when the stable clock was lost before delivery.
+    assert(HighresCoarseTickDue(0, 0));
+    assert(!HighresCoarseTickDue(1000000, 300000));
+    assert(!HighresCoarseTickDue(1000000, 999999));
+    assert(HighresCoarseTickDue(1000000, 1000000));
+    assert(HighresCoarseTickDue(1000000, 1300000));
     assert(HighresNextBoundary(1000, 999) == 1000);
     assert(HighresNextBoundary(1000, 1000) == 1001000);
     assert(HighresNextBoundary(1000, 3501000) == 4001000);

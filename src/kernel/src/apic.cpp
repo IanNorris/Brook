@@ -535,7 +535,7 @@ extern "C" void LapicTimerHandlerInner(uint64_t interruptedRip, uint64_t interru
                 clock.nextPeriodic = now;
                 LapicWrite(LapicReg::LVT_TIMER, LAPIC_TIMER_VECTOR);
             }
-            const bool periodic = now >= clock.nextPeriodic;
+            const bool periodic = HighresCoarseTickDue(clock.nextPeriodic, now);
             clock.nextPeriodic = HighresNextBoundary(clock.nextPeriodic, now);
             LapicWrite(LapicReg::EOI, 0);
             highresEoi = true;
@@ -552,7 +552,7 @@ extern "C" void LapicTimerHandlerInner(uint64_t interruptedRip, uint64_t interru
         } else {
             highresClockUnstable = true;
             if (clock.nextPeriodic || SchedulerHighresEarliest(cpu) != HighresNoDeadline) {
-                const bool wasDeadlineOnly = clock.nextPeriodic && clock.programmed < clock.nextPeriodic;
+                const bool wasDeadlineOnly = !HighresCoarseTickDue(clock.nextPeriodic, clock.programmed);
                 if (clock.nextPeriodic) {
                     // Disable precise admission; a periodic IRQ can switch
                     // back only after obtaining a stable clock sample.

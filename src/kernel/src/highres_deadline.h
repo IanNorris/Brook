@@ -8,6 +8,13 @@ namespace brook {
 inline constexpr uint64_t HighresPeriodNs = 1000000;
 inline constexpr uint64_t HighresNoDeadline = ~uint64_t(0);
 
+// The observed time is the current stable clock or, on clock loss, the
+// programmed IRQ time. With no active boundary the original timer is coarse.
+inline constexpr bool HighresCoarseTickDue(uint64_t boundary, uint64_t observed)
+{
+    return !boundary || observed >= boundary;
+}
+
 // Advance from the previous periodic boundary even if delivery was delayed.
 inline constexpr uint64_t HighresNextBoundary(uint64_t boundary, uint64_t now)
 {
