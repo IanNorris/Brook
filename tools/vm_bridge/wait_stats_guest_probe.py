@@ -106,7 +106,15 @@ def verify_probe(gate):
             result = EpollEvent()
             check("epoll_pwait_once", invoke(281, epoll.fileno(), c.byref(result), 1, 1, null, 8), 0)
             check("epoll_invalid", invoke(232, -1, c.byref(result), 1, 2), -errno.EBADF)
+            check("epoll_pwait2_raw", invoke(441, epoll.fileno(), c.byref(result), 1,
+                  timeout(150_000), null, 8), 0)
+            check("epoll_pwait2_zero", invoke(441, epoll.fileno(), c.byref(result), 1,
+                  timeout(0), null, 8), 0)
+            check("epoll_pwait2_invalid", invoke(441, epoll.fileno(), c.byref(result), 1,
+                  timeout(1_000_000_000), null, 8), -errno.EINVAL)
             os.write(writer, b"x")
+            check("epoll_pwait2_indefinite", invoke(441, epoll.fileno(), c.byref(result), 1,
+                  null, null, 8), 1)
             check("poll_indefinite_ready", invoke(7, c.byref(pollfd), 1, -1), 1)
             assert os.read(reader, 1) == b"x"
 
@@ -144,6 +152,10 @@ def verify_snapshot(snapshot):
         ("epoll", "1ms_lt_2ms", "expired"),
         ("epoll", "2ms_lt_10ms", "error"),
         ("epoll", "ge_100ms", "interrupted"),
+        ("epoll", "100us_lt_500us", "expired"),
+        ("epoll", "zero", "expired"),
+        ("epoll", "unknown", "error"),
+        ("epoll", "indefinite", "woken"),
     }
     assert snapshot["wait_stats_api"] == 1 and snapshot["scope"] == "tid"
     assert not snapshot["enabled"] and not snapshot["saturated"]

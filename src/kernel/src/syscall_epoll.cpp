@@ -976,14 +976,19 @@ int64_t sys_epoll_pwait(uint64_t epfd, uint64_t eventsAddr,
 int64_t sys_epoll_pwait2(uint64_t epfd, uint64_t eventsAddr, uint64_t maxevents,
                          uint64_t timeoutAddr, uint64_t sigmaskAddr, uint64_t sigsetsize)
 {
+    WaitStatsCall stat(WaitFamily::Epoll);
     uint64_t timeoutNs = ~0ULL;
     if (timeoutAddr) {
         timespec requested{};
-        if (!CopyFromUser(&requested, timeoutAddr, sizeof(requested))) return -EFAULT;
-        if (!TimeoutNanoseconds(requested.tv_sec, requested.tv_nsec, &timeoutNs)) return -EINVAL;
+        if (!CopyFromUser(&requested, timeoutAddr, sizeof(requested))) return stat.Finish(-EFAULT);
+        if (!TimeoutNanoseconds(requested.tv_sec, requested.tv_nsec, &timeoutNs))
+            return stat.Finish(-EINVAL);
+        stat.Relative(timeoutNs);
+    } else {
+        stat.Indefinite();
     }
     const int error = InstallWaitSignalMask(sigmaskAddr, sigsetsize);
-    return error ? error : EpollWaitUser(epfd, eventsAddr, maxevents, timeoutNs);
+    return stat.Finish(error ? error : EpollWaitUser(epfd, eventsAddr, maxevents, timeoutNs));
 }
 
 } // namespace brook

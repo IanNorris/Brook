@@ -43,11 +43,10 @@ window. It does not report calls still blocked after capture ends.
 
 Families are sleep (both sleep calls), futex (ordinary and bitset waits,
 waitv, blocking PI lock variants, and rejected wait-requeue PI),
-poll/select (poll, ppoll, select and pselect6), and epoll (wait and pwait).
-Legacy wake/requeue, trylock, and unlock operations do not count. Existing
-epoll_pwait2 is absent on this base. When it lands, place one Epoll scope at
-its public entry point and record the original validated timespec before any
-deadline conversion.
+poll/select (poll, ppoll, select and pselect6), and epoll (wait, pwait and
+pwait2). Legacy wake/requeue, trylock, and unlock operations do not count.
+The epoll_pwait2 entry records its validated nanosecond input before the
+scheduler converts it, including when the system is using legacy timers.
 
 | Outcome | Meaning |
 |---|---|
