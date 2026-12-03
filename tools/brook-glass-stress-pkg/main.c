@@ -23,14 +23,38 @@ static void json_number(FILE *file, double value)
         fputs("null", file);
 }
 
+static void write_config(FILE *file, const struct stress_config *config)
+{
+    fprintf(file, "{\"cpu_percent\":%u,\"threads\":%u,"
+                  "\"wakes_per_thread_s\":%u,\"interactive_percent\":%u,"
+                  "\"memory_mib\":%u,\"duration_sec\":%u}",
+            config->cpu_percent, config->workers, config->wakes_per_second,
+            config->interactive_percent, config->memory_mib, config->duration_sec);
+}
+
+static int describe(void)
+{
+    unsigned cpus = stress_cpu_count();
+    printf("{\"cpus\":%u,\"max_duration_sec\":%u,\"presets\":{",
+           cpus, STRESS_MAX_DURATION);
+    const char *names[] = {"calm", "busy", "storm"};
+    for (unsigned i = 0; i < sizeof(names) / sizeof(*names); ++i) {
+        struct stress_config config;
+        if (stress_preset(names[i], cpus, &config))
+            return 1;
+        printf("%s\"%s\":", i ? "," : "", names[i]);
+        write_config(stdout, &config);
+    }
+    puts("}}");
+    return fflush(stdout) == EOF;
+}
+
 static void write_sample(FILE *file, const struct stress_config *config,
                          const struct stress_sample *sample)
 {
-    fprintf(file, "{\"settings\":{\"cpu_percent\":%u,\"threads\":%u,"
-                  "\"wakes_per_thread_s\":%u,\"interactive_percent\":%u,"
-                  "\"memory_mib\":%u,\"duration_sec\":%u},",
-            config->cpu_percent, config->workers, config->wakes_per_second,
-            config->interactive_percent, config->memory_mib, config->duration_sec);
+    fputs("{\"settings\":", file);
+    write_config(file, config);
+    fputc(',', file);
     fprintf(file, "\"reason\":\"%s\",\"elapsed_sec\":%.3f,\"cpu_percent\":",
             sample->reason, sample->elapsed_sec);
     json_number(file, sample->cpu_percent);
@@ -84,7 +108,8 @@ static void stream_sample(const struct stress_sample *sample, void *context)
 
 static int usage(FILE *file, int exit_code)
 {
-    fputs("Usage: brook-glass-stress --headless [--preset calm|busy|storm]\n"
+    fputs("Usage: brook-glass-stress --describe\n"
+          "       brook-glass-stress --headless [--preset calm|busy|storm]\n"
           "       [--duration seconds] [--json path|-] [--stream]\n"
           "       [--cpu percent] [--threads count] [--wakeups count] [--mix percent]\n"
           "       [--memory-mib count]\n", file);
@@ -108,6 +133,8 @@ int main(int argc, char **argv)
 {
     if (argc == 2 && strcmp(argv[1], "--help") == 0)
         return usage(stdout, 0);
+    if (argc == 2 && strcmp(argv[1], "--describe") == 0)
+        return describe();
     if (argc < 2 || strcmp(argv[1], "--headless") != 0)
         return usage(stderr, 2);
 

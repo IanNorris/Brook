@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Stress
+Comment=Measure CPU load and scheduler wake latency
+Exec=brook-glass-stress-ui
+Icon=utilities-system-monitor
+Categories=System;Monitor;
+Terminal=false
+StartupNotify=true
