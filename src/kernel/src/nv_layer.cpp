@@ -11,17 +11,17 @@ SpinLock g_layerLock;
 NvLayer g_layers[WM_MAX_WINDOWS];
 void (*volatile g_retireLocked)() = nullptr;
 NvLayerStats g_stats{};
-// A kick made before the swap is drained under the nv-aux lock. If it
-// cannot be drained, the presenter retains its own backing reference and
-// quarantines the destination. A later kick looks the new layer up.
+// Probe an earlier kick without waiting under the AUX lock. Its backing
+// remains referenced by the presenter until completion or quarantine.
+// A later kick uses the new layer.
 void Retire(MappingBacking* old) {
     if (!old) return;
 #if defined(BROOK_NV_DISPLAY) && !defined(BROOK_HOST_TEST)
     if (auto* hook = __atomic_load_n(&g_retireLocked, __ATOMIC_ACQUIRE)) {
-        SpinLock* aux = NvAuxSharedLock();
-        SpinLockAcquire(aux);
+        NvAuxLock* aux = NvAuxSharedLock();
+        NvAuxAcquire(aux);
         hook();
-        SpinLockRelease(aux);
+        NvAuxRelease(aux);
         __atomic_add_fetch(&g_stats.retires, 1, __ATOMIC_RELAXED);
     }
 #endif

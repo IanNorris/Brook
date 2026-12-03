@@ -1,7 +1,7 @@
 #pragma once
+#include "nv_aux_lock.h"
 // RTX 2080 display step 3, live path: `bridge hardware nv-disp ...` (see
 // nv_disp_runner.h for the verbs). Off by default; nothing runs at boot.
-#include "spinlock.h"
 #include "nv_disp_underflow.h"
 
 struct BrookGpuNvFlipLog;
@@ -16,7 +16,7 @@ namespace nvdisp { struct DpTrainResult; }
 bool NvDispRetrainSinkLocked(uint32_t channel, uint32_t sor, uint32_t link,
                              nvdisp::DpTrainResult& result);
 // The nv-aux lock (debug_hardware.cpp): serialises nv-disp with nv-aux and dp-idle.
-SpinLock* NvAuxSharedLock();
+NvAuxLock* NvAuxSharedLock();
 // Called with the nv-aux lock held. Checks the layout for both display heads.
 bool NvDispBar1PoolFits(uint64_t bar1);
 bool NvDispStaticBar1Fits(uint64_t bar1);

@@ -930,9 +930,13 @@ FiniOutcome FiniCore(uint64_t rm_budget_us) {
     x.rm = g_rmRunning;
     if (x.rm) {   // GSP-RM is up (p4 this boot): UNLOADING_GUEST_DRIVER first, then the P3b sequence
         uint32_t ceFreed = 0;
+        if (!CePresentStop(rm_budget_us > 2000000, &ceFreed)) {
+            x.rmf.stage = x.r.stage = "ce-drain";
+            x.rmf.status = x.r.status = BootStatus::Timeout;
+            return x;
+        }
         StopCompletionIrq();
-        NvDrmRetract();                                           // renderD130 refuses new opens before RM goes away
-        (void)CePresentStop(rm_budget_us > 2000000, &ceFreed);   // no CE submissions once RM starts to unload
+        NvDrmRetract();   // renderD130 refuses new opens before RM goes away
         (void)GrStopLive();                                       // GR scrubber WAR teardown + free (nouveau order)
         g_finiDone = true;
         x.rmf = RmUnload(rm_budget_us);
@@ -1250,8 +1254,8 @@ void P4(bool keepDisplay) {
         return true;
     };
     // keep-display: no compositor/nv-disp BAR1 traffic from the boot until BAR1 is remapped
-    SpinLock* lock = keepDisplay ? NvAuxSharedLock() : nullptr;
-    if (lock) SpinLockAcquire(lock);
+    NvAuxLock* lock = keepDisplay ? NvAuxSharedLock() : nullptr;
+    if (lock) NvAuxAcquire(lock);
     const uint64_t lockUs = NowUs();
     LoadExtraRegistry();
     g_grSkipScrubber = PathExists("/etc/nv-gsp-no-scrubber");
@@ -1281,7 +1285,7 @@ void P4(bool keepDisplay) {
     if (lock && r.init_done && r.si.ok && PathExists("/etc/nv-gsp-no-bar1-identity"))
         KPrintf("nv-gsp: keep-display P4 without the BAR1 identity map (/etc/nv-gsp-no-bar1-identity)\n");
     else if (lock && r.init_done && r.si.ok) mapped = Bar1MapLocked(16);
-    if (lock) SpinLockRelease(lock);
+    if (lock) NvAuxRelease(lock);
     const uint64_t heldUs = lock ? NowUs() - lockUs : 0;
     if (r.init_done && !g_quiesceHooked) g_quiesceHooked = PlatformPowerAddQuiesce(GspRmQuiesceForReset);
     o.ks("stage", r.stage); o.ks("status", BootStatusName(r.status)); o.kd("q", uint32_t(r.q)); o.kb("wrote", r.p3.wrote);
@@ -1333,15 +1337,15 @@ void Bar1Verb(int mode, uint8_t shift) {
     Out o; o.raw("{\"nv_gsp\":\"bar1\"");
     const ChipOps* c = ChipForBoot0(g_bus.rd32(0));
     if (!c || !g_rmRunning) { o.ks("refused", "GSP-RM is not running this boot"); o.send(); return; }
-    SpinLock* lock = NvAuxSharedLock();
+    NvAuxLock* lock = NvAuxSharedLock();
     if (mode == 1) {
         if (g_bar1Mapped) { o.ks("refused", "already mapped"); }
-        else { SpinLockAcquire(lock); (void)Bar1MapLocked(shift); SpinLockRelease(lock); }
+        else { NvAuxAcquire(lock); (void)Bar1MapLocked(shift); NvAuxRelease(lock); }
     } else if (mode == 2) {
         if (__atomic_load_n(&g_visibleBar1, __ATOMIC_ACQUIRE) || g_staticBar1Reservation)
             o.ks("refused", "BAR1 is owned by renderD130 for this boot");
         else if (!g_bar1Mapped) o.ks("refused", "not mapped");
-        else { SpinLockAcquire(lock); const bool ok = UnmapBar1Identity(g_bus, *c, g_bar1); SpinLockRelease(lock);
+        else { NvAuxAcquire(lock); const bool ok = UnmapBar1Identity(g_bus, *c, g_bar1); NvAuxRelease(lock);
                g_bar1Mapped = false; o.kb("unmapped", ok); }
     }
     o.kb("mapped", g_bar1Mapped); o.kh("bar1_block", g_bus.rd32(c->reg_bar1_block)); o.kh("bar2_block", g_bus.rd32(c->reg_bar2_block));
@@ -1419,8 +1423,8 @@ void P5(uint32_t chid, bool dev, bool m3 = false) {
     in.chid = chid; in.parent_device = dev;
     auto sys = [](M2Sys* m) { DmaRegion d; if (!RmAlloc(0x1000, &d)) return false; m->cpu = d.cpu; m->bus = d.bus; m->bytes = d.bytes; return true; };
     if (!sys(&in.gpfifo) || !sys(&in.push) || !sys(&in.sem)) { o.ks("refused", "no sysmem"); o.send(); return; }
-    SpinLock* lock = NvAuxSharedLock();
-    SpinLockAcquire(lock);                       // PRAMIN is shared with nv-disp
+    NvAuxLock* lock = NvAuxSharedLock();
+    NvAuxAcquire(lock);                       // PRAMIN is shared with nv-disp
     Pramin<Bar0Bus> pr(g_bus, *c);
     PraminIo vio{pr};
     RmWait wait; g_rm->wait_deadline_us = NowUs() + 5000000;
@@ -1437,7 +1441,7 @@ void P5(uint32_t chid, bool dev, bool m3 = false) {
     const M2Result m = m3 ? RunM2(g_bus, *c, vio, in, g_rm->ch, g_rm->rx, g_rm->rxcap, wait, bell, mthd, fence, ss, ex)
                           : RunM2(g_bus, *c, vio, in, g_rm->ch, g_rm->rx, g_rm->rxcap, wait, bell, mthd, fence, ss);
     pr.Restore();
-    SpinLockRelease(lock);
+    NvAuxRelease(lock);
     // a clean failure (everything freed, no doorbell rung) may be retried with other options
     g_p5Done = m.ok() || m.freed != m.allocated || m.token;
     o.kd("chid", chid); o.kb("parent_device", dev); o.kb("latched", g_p5Done);
@@ -1584,20 +1588,35 @@ M2Result CeStartChannel(CePresent& cp, const ChipOps& chip, uint64_t lo, uint64_
 bool CePresentStop(bool wait_lock, uint32_t* freed) {
     *freed = 0;
     if (!g_cePresentState.k.kept && !g_ceCaptureState.k.kept && !g_cePresentState.active) return true;
-    SpinLock* lock = NvAuxSharedLock();
+    NvAuxLock* lock = NvAuxSharedLock();
     bool held = false;
-    if (wait_lock) { SpinLockAcquire(lock); held = true; }
-    else { const uint64_t end = NowUs() + 100000; while (!(held = SpinLockTryAcquire(lock)) && NowUs() < end) __asm__ volatile("pause"); }
-    if (held) {
+    if (wait_lock) { NvAuxAcquire(lock); held = true; }
+    else { const uint64_t end = NowUs() + 100000; while (!(held = NvAuxTryAcquire(lock)) && NowUs() < end) __asm__ volatile("pause"); }
+    if (!held) return false;
 #if defined(BROOK_NV_DISPLAY)
-        NvDispSetCeReadback(nullptr);
-#endif
-        NvDispSetCePresent(nullptr);
+    NvDispSetCeStopPendingLocked(true);
+    const uint64_t drain = NowUs() + kCeBudgetUs + 10000;
+    while (!NvDispDrainCePresentLocked()) {
+        if (NowUs() >= drain) {
+            NvDispSetCeStopPendingLocked(false);
+            NvAuxRelease(lock);
+            return false;
+        }
+        NvAuxRelease(lock);
+        const uint64_t check = NowUs() + 10;
+        while (NowUs() < check) __asm__ volatile("pause" ::: "memory");
+        NvAuxAcquire(lock);
     }
+    NvDispSetCeReadback(nullptr);
+#endif
+    NvDispSetCePresent(nullptr);
+#if defined(BROOK_NV_DISPLAY)
+    NvDispSetCeStopPendingLocked(false);
+#endif
     g_ceCaptureState.active = false;
     if (g_ceCaptureState.inflight) g_ceCaptureState.broken = true;
-    g_cePresentState.active = false; g_ceActiveFlag = false;         // (without the lock: kicks are refused from here on)
-    if (held) SpinLockRelease(lock);
+    g_cePresentState.active = false; g_ceActiveFlag = false;
+    NvAuxRelease(lock);
     if ((g_cePresentState.k.kept || g_ceCaptureState.k.kept) && g_rmRunning && g_rm) {
         RmWait wait; g_rm->wait_deadline_us = NowUs() + 1000000;
         const ChipOps* c = ChipForBoot0(g_bus.rd32(0));
@@ -1639,8 +1658,8 @@ void CePresentVerb(int mode) {   // 1 on, 2 off, 0 status
         if (!g_vramLayoutReady) { o.ks("refused", "no validated CE VRAM arena"); o.send(); return; }
         if (g_cePresentState.k.kept || g_cePresentState.broken) { o.ks("refused", "already on, or failed this boot"); o.send(); return; }
         CePresent& cp = g_cePresentState;
-        SpinLock* lock = NvAuxSharedLock();
-        SpinLockAcquire(lock);
+        NvAuxLock* lock = NvAuxSharedLock();
+        NvAuxAcquire(lock);
         const uint64_t t0 = NowUs();
 #if defined(BROOK_NV_DISPLAY)
         const bool separateCapture = VmmNvStaticBar1Prepared(g_bar1Phys);
@@ -1667,7 +1686,7 @@ void CePresentVerb(int mode) {   // 1 on, 2 off, 0 status
                     capture.status, capture.stage, kCeCaptureChid);
         }
 #endif
-        SpinLockRelease(lock);
+        NvAuxRelease(lock);
         o.ks("stage", m.stage); o.ks("status", m.status); o.kh("rm_status", m.rm_status); o.kh("ce_engine", m.ce_engine);
         o.kd("runlist", m.runlist); o.kh("token", m.token); o.kd("allocated", m.allocated); o.kd("freed", m.freed);
         o.kb("fence_ok", m.fence_ok); o.kd("events_rc", m.ev.rc); o.kd("events_mmu", m.ev.mmu_fault);
@@ -1849,8 +1868,8 @@ void EventThread(void*) {
         ++ticks;
         if (!g_rmRunning || !g_rm || !g_rm->ch || g_finiDone) continue;
         if (__atomic_exchange_n(&g_busy, 1u, __ATOMIC_ACQUIRE)) continue;   // a verb is talking to RM
-        SpinLock* lock = NvAuxSharedLock();
-        if (!SpinLockTryAcquire(lock)) { __atomic_store_n(&g_busy, 0u, __ATOMIC_RELEASE); continue; }
+        NvAuxLock* lock = NvAuxSharedLock();
+        if (!NvAuxTryAcquire(lock)) { __atomic_store_n(&g_busy, 0u, __ATOMIC_RELEASE); continue; }
         if (g_rmRunning) {
             // A/B (/etc/nv-gsp-swgen0-ack): ack the GSP falcon's SWGEN0 "message queued" interrupt
             // each drain, as nouveau's r535_gsp_intr does (IRQSTAT 0x110008, IRQSCLR 0x110004).
@@ -1888,7 +1907,7 @@ void EventThread(void*) {
             if (ticks % 2 == 0 && g_staticValid)
                 if (void (*hook)() = __atomic_load_n(&g_secondHook, __ATOMIC_ACQUIRE)) hook();
         }
-        SpinLockRelease(lock);
+        NvAuxRelease(lock);
         __atomic_store_n(&g_busy, 0u, __ATOMIC_RELEASE);
         for (uint32_t i = 0; i < npend; ++i) LogEvent(pend[i], pend_len[i]);
         npend = 0;
@@ -1992,7 +2011,7 @@ void AutostartRun(bool display, bool dispRm) {
             bool busy = false;
             for (int i = 0; i < 50 && !(busy = !__atomic_exchange_n(&g_busy, 1u, __ATOMIC_ACQUIRE)); ++i) SchedulerSleepMs(10);
             if (cc && g_staticValid && busy) {
-                SpinLock* lk = NvAuxSharedLock(); SpinLockAcquire(lk);
+                NvAuxLock* lk = NvAuxSharedLock(); NvAuxAcquire(lk);
                 RmWait wait; g_rm->wait_deadline_us = NowUs() + 2000000;
                 GspDoorbell<Bar0Bus, RmSync> bell{g_bus, *cc, g_rmSync};
                 alignas(8) static uint8_t scratch[kRmApiBuf];
@@ -2011,7 +2030,7 @@ void AutostartRun(bool display, bool dispRm) {
                                        nvgsp::rm570::NV2080_CTRL_CMD_INTERNAL_MEMSYS_GET_STATIC_CONFIG,
                                        &in.rm, sizeof(in.rm));
                 (void)g_bus.Map(kRegL2FlushDirty);   // map now, under the nv-aux lock: Bar0Bus::Map is not locked
-                SpinLockRelease(lk);
+                NvAuxRelease(lk);
                 if (in.rm_ok)
                     KPrintf("nv-gsp: memsys static config: comptag 1:1 %u 1:4 %u raw %u, compbit backing %s, "
                             "post-L2 compression %s, compr page %u (shift %u), L2 %lu KiB, LTC %u x %u LTS\n",
@@ -2145,8 +2164,8 @@ GrState g_gr; GrResult g_grLast; bool g_grTried = false;
 uint32_t GrStopLive() {
     if (!g_gr.up || !g_rmRunning || !g_rm) return 0;
     const ChipOps* c = ChipForBoot0(g_bus.rd32(0));
-    SpinLock* lock = NvAuxSharedLock();
-    SpinLockAcquire(lock);
+    NvAuxLock* lock = NvAuxSharedLock();
+    NvAuxAcquire(lock);
     Pramin<Bar0Bus> pr(g_bus, *c); PraminIo vio{pr};
     RmWait wait; g_rm->wait_deadline_us = NowUs() + 1000000;
     GspDoorbell<Bar0Bus, RmSync> bell{g_bus, *c, g_rmSync};
@@ -2155,7 +2174,7 @@ uint32_t GrStopLive() {
     GrResult r;
     const uint32_t f = GrStop(g_bus, *c, vio, api, g_gr, r);
     pr.Restore();
-    SpinLockRelease(lock);
+    NvAuxRelease(lock);
     return f;
 }
 void GrJson(Out& o, const GrResult& r) {
@@ -2189,8 +2208,8 @@ void FaultDump() {
     Out o; o.raw("{\"nv_gsp\":\"fault\"");
     const ChipOps* c = ChipForBoot0(g_bus.rd32(0));
     if (!c) { o.ks("refused", "no GPU"); o.send(); return; }
-    SpinLock* lock = NvAuxSharedLock();
-    SpinLockAcquire(lock);
+    NvAuxLock* lock = NvAuxSharedLock();
+    NvAuxAcquire(lock);
     uint32_t b[2][5];
     for (int i = 0; i < 2; ++i) for (int k = 0; k < 5; ++k) b[i][k] = g_bus.rd32(0xb83000 + 0x20 * i + 4 * k);
     uint32_t info[6]; for (int k = 0; k < 6; ++k) info[k] = g_bus.rd32(0xb83080 + 4 * k);
@@ -2208,7 +2227,7 @@ void FaultDump() {
             pr.Restore();
         }
     }
-    SpinLockRelease(lock);
+    NvAuxRelease(lock);
     for (int i = 0; i < 2; ++i) {
         o.k(i ? "nonreplay" : "replay"); o.raw("{"); o.kh("lo", b[i][0]); o.kh("hi", b[i][1]); o.kh("get", b[i][2]);
         o.kh("put", b[i][3]); o.kh("size", b[i][4]); o.raw("}");
@@ -2242,7 +2261,7 @@ void FaultShadowOn() {
     struct Reg { uint64_t queuePhys; uint32_t size, metaSize; uint64_t pte[3000]; uint32_t type, pad; uint64_t sharedPhys; };
     static Reg reg; __builtin_memset(&reg, 0, sizeof(reg));
     static_assert(sizeof(Reg) == 24032, "REGISTER_CLIENT_SHADOW_FAULT_BUFFER_PARAMS");
-    SpinLock* lock = NvAuxSharedLock(); SpinLockAcquire(lock);
+    NvAuxLock* lock = NvAuxSharedLock(); NvAuxAcquire(lock);
     RmWait wait; g_rm->wait_deadline_us = NowUs() + 5000000;
     GspDoorbell<Bar0Bus, RmSync> bell{g_bus, *c, g_rmSync};
     alignas(8) static uint8_t scratch[32768];
@@ -2264,7 +2283,7 @@ void FaultShadowOn() {
         if (!ok) st = "REGISTER_CLIENT_SHADOW_FAULT_BUFFER";
     }
     const uint32_t rm = api.status, qs = uint32_t(api.q);
-    SpinLockRelease(lock);
+    NvAuxRelease(lock);
     if (ok) { g_fsQueue = q.cpu; g_fsBuf = b.cpu; }
     o.ks("status", st); o.kh("rm_status", rm); o.kd("queue", qs); o.kd("nr_size", sz.nsize); o.kd("nr_meta", sz.nmeta);
     o.kd("capacity", g_fsCap); o.kh("queue_phys", q.bus); o.kh("buf_phys", b.bus); o.send();
@@ -2336,8 +2355,8 @@ void PerfWatchThread(void*) {
         if (!g_rmRunning || !g_rm || g_finiDone) break;
         const uint16_t sta = GpuLnkSta(gpu);
         if (__atomic_exchange_n(&g_busy, 1u, __ATOMIC_ACQUIRE)) { ++w.skipped; continue; }
-        SpinLock* lock = NvAuxSharedLock();
-        if (!SpinLockTryAcquire(lock)) { __atomic_store_n(&g_busy, 0u, __ATOMIC_RELEASE); ++w.skipped; continue; }
+        NvAuxLock* lock = NvAuxSharedLock();
+        if (!NvAuxTryAcquire(lock)) { __atomic_store_n(&g_busy, 0u, __ATOMIC_RELEASE); ++w.skipped; continue; }
         const ChipOps* c = ChipForBoot0(g_bus.rd32(0));
         RmWait wait; g_rm->wait_deadline_us = NowUs() + 1000000;
         GspDoorbell<Bar0Bus, RmSync> bell{g_bus, *c, g_rmSync};
@@ -2347,7 +2366,7 @@ void PerfWatchThread(void*) {
         const bool pok = api.Control(g_static.h_internal_client, g_static.h_internal_subdevice, 0x20802068u, &ps, sizeof(ps));
         const bool bok = PerfBusInfoRead(api, g_static.h_internal_client, g_static.h_internal_subdevice, bi);
         g_liveEv.total += api.ev.total; g_liveEv.rc += api.ev.rc; g_liveEv.mmu += api.ev.mmu_fault;
-        SpinLockRelease(lock);
+        NvAuxRelease(lock);
         __atomic_store_n(&g_busy, 0u, __ATOMIC_RELEASE);
         ++w.samples; if (!pok || !bok) ++w.errors;
         if (pok) for (uint32_t b = 0; b < 16; ++b) if (ps & (1u << b)) ++w.p_counts[b];
@@ -2479,8 +2498,8 @@ void TelemetryThread(void*) {
         TelemetryOwners(nullptr, 0, s.vram_bytes, s.gart_bytes);
         const TelemetryPci& pci = TelemetryPciFns();
         s.gpu = ReadPcieLink(pci.gpu); s.port = ReadPcieLink(pci.port);
-        SpinLock* lock = NvAuxSharedLock();
-        if (!SpinLockTryAcquire(lock)) { __atomic_store_n(&g_busy, 0u, __ATOMIC_RELEASE); ++st.skipped; continue; }
+        NvAuxLock* lock = NvAuxSharedLock();
+        if (!NvAuxTryAcquire(lock)) { __atomic_store_n(&g_busy, 0u, __ATOMIC_RELEASE); ++st.skipped; continue; }
         s.temp_mc = nvtelem::DecodeTempMilliC(g_bus.rd32(nvtelem::kTempReg));
         NvDispUnderflowSnapshotLocked(s.uf);
         const ChipOps* c = st.rm && g_staticValid ? ChipForBoot0(g_bus.rd32(0)) : nullptr;
@@ -2501,7 +2520,7 @@ void TelemetryThread(void*) {
             }
             st.rm_us_last = uint32_t(NowUs() - t0); if (st.rm_us_last > st.rm_us_max) st.rm_us_max = st.rm_us_last;
         }
-        SpinLockRelease(lock);
+        NvAuxRelease(lock);
         __atomic_store_n(&g_busy, 0u, __ATOMIC_RELEASE);
         if (s.rm) s.util = st.util;   // the newest GPUMON window (up to 4 s old)
         s.at_ms = NowUs() / 1000; s.seq = ++st.samples;
@@ -2612,8 +2631,8 @@ void PerfLevelsVerb(uint32_t level, uint32_t mask) {
     const ChipOps* c = ChipForBoot0(g_bus.rd32(0));
     if (!c || !g_rmRunning || !g_staticValid) { o.ks("refused", "GSP-RM is not running this boot"); o.send(); return; }
     if (!mask) { o.ks("refused", "expected perf levels <level> <domain-hex>"); o.send(); return; }
-    SpinLock* lock = NvAuxSharedLock();
-    SpinLockAcquire(lock);
+    NvAuxLock* lock = NvAuxSharedLock();
+    NvAuxAcquire(lock);
     RmWait wait; g_rm->wait_deadline_us = NowUs() + 5000000;
     GspDoorbell<Bar0Bus, RmSync> bell{g_bus, *c, g_rmSync};
     alignas(8) static uint8_t scratch[kRmApiBuf];
@@ -2641,7 +2660,7 @@ void PerfLevelsVerb(uint32_t level, uint32_t mask) {
         if (!ok || !health) break;
     }
     o.raw("]");
-    SpinLockRelease(lock);
+    NvAuxRelease(lock);
     KPrintf("nv-gsp: perf levels level %u mask 0x%x: %u calls, rm 0x%x\n", level, mask, done, api.status);
     o.send();
 }
@@ -2663,8 +2682,8 @@ void PerfVerb(int mode) {   // 0 status, 1 boost (internal 2X), 2 clear, 3 boost
         ts.gpu = ReadPcieLink(pci.gpu); ts.port = ReadPcieLink(pci.port);
     }
     TelemRm tr;
-    SpinLock* lock = NvAuxSharedLock();
-    SpinLockAcquire(lock);
+    NvAuxLock* lock = NvAuxSharedLock();
+    NvAuxAcquire(lock);
     RmWait wait; g_rm->wait_deadline_us = NowUs() + 5000000;
     GspDoorbell<Bar0Bus, RmSync> bell{g_bus, *c, g_rmSync};
     alignas(8) static uint8_t scratch[kRmApiBuf];
@@ -2714,7 +2733,7 @@ void PerfVerb(int mode) {   // 0 status, 1 boost (internal 2X), 2 clear, 3 boost
     // No GET_LEVEL_INFO_V2 here (opt-in `perf levels` only): on 26 Nov an all-domain-bits probe of it
     // (rm 0x1f) was followed by every RM_ALLOC failing NV_ERR_RESET_REQUIRED (PDB_PROP_GPU_IN_FATAL_ERROR)
     // for the rest of the boot. Clock domains are not in the open 570.144 headers.
-    SpinLockRelease(lock);
+    NvAuxRelease(lock);
     KPrintf("nv-gsp: perf %s: pstate mask 0x%x (rm 0x%x)\n", mode == 1 ? "boost" : mode == 2 ? "clear" : mode == 3 ? "boost public" : "status", pstate, api.status);
     if (mode == 0) OutTelemetry(o, ts, tr, rows, nrows);
     o.send();
@@ -2780,8 +2799,8 @@ void PerfHoldThread(void*) {
             const bool want = g_perfHold.Step(t);
             (void)g_perfHold.TakeEnteredCap(); (void)g_perfHold.TakeEnteredHot();   // the state line reports both
             PerfHoldLogState(now, false);
-            SpinLock* lock = NvAuxSharedLock();
-            if (want && SpinLockTryAcquire(lock)) {   // not acquired: no request this tick, the next one retries
+            NvAuxLock* lock = NvAuxSharedLock();
+            if (want && NvAuxTryAcquire(lock)) {   // not acquired: no request this tick, the next one retries
                 const ChipOps* c = ChipForBoot0(g_bus.rd32(0));
                 bool ok = false;
                 if (c) {
@@ -2794,7 +2813,7 @@ void PerfHoldThread(void*) {
                     g_perfHoldRun.last_status = api.status;
                     g_liveEv.total += api.ev.total; g_liveEv.rc += api.ev.rc; g_liveEv.mmu += api.ev.mmu_fault;
                 }
-                SpinLockRelease(lock);
+                NvAuxRelease(lock);
                 g_perfHold.Done(ok, now);
                 if (!ok) KPrintf("nv-gsp: perf hold: PERF_BOOST failed (rm 0x%lx)\n", (unsigned long)g_perfHoldRun.last_status);
             } else if (want) ++g_perfHoldRun.skipped;
@@ -2907,8 +2926,8 @@ void GrVerb(int mode) {   // 1 golden, 2 off, 0 status
         if (g_grTried) { o.ks("refused", "gr golden already ran this boot"); o.send(); return; }
         if (!g_vramLayoutReady) { o.ks("refused", "no validated GR VRAM arena"); o.send(); return; }
         g_grTried = true;
-        SpinLock* lock = NvAuxSharedLock();
-        SpinLockAcquire(lock);
+        NvAuxLock* lock = NvAuxSharedLock();
+        NvAuxAcquire(lock);
         Pramin<Bar0Bus> pr(g_bus, *c); PraminIo vio{pr};
         RmWait wait; g_rm->wait_deadline_us = NowUs() + 10000000;
         GspDoorbell<Bar0Bus, RmSync> bell{g_bus, *c, g_rmSync};
@@ -2920,7 +2939,7 @@ void GrVerb(int mode) {   // 1 golden, 2 off, 0 status
         g_grLast = RunGrGolden(g_bus, *c, vio, api, g_static, g_vramLayout.gr.lo, g_vramLayout.gr.hi, sysalloc, g_gr);
         const uint64_t us = NowUs() - t0;
         pr.Restore();
-        SpinLockRelease(lock);
+        NvAuxRelease(lock);
         o.kd("run_us", us);
         KPrintf("nv-gsp: GR %s at %s (rm 0x%x): golden %d scrubber %d, %lu us\n", g_grLast.status, g_grLast.stage,
                 g_grLast.rm_status, g_grLast.golden_ok ? 1 : 0, g_grLast.scrubber_ok ? 1 : 0, (unsigned long)us);
@@ -2939,8 +2958,8 @@ void GrVerb(int mode) {   // 1 golden, 2 off, 0 status
             m->cpu = d.cpu; m->bus = d.bus; m->bytes = d.bytes; return true; };
         if (!sys(&pl.gpfifo, 0x1000) || !sys(&pl.push, 0x1000) || !sys(&pl.sem, 0x1000) || !MthdbufAlloc(g_gr.mthdbuf_size, &pl.mthdbuf)) {
             o.ks("refused", "no sysmem"); o.send(); return; }
-        SpinLock* lock = NvAuxSharedLock();
-        SpinLockAcquire(lock);
+        NvAuxLock* lock = NvAuxSharedLock();
+        NvAuxAcquire(lock);
         Pramin<Bar0Bus> pr(g_bus, *c); PraminIo vio{pr};
         RmWait wait; g_rm->wait_deadline_us = NowUs() + 10000000;
         GspDoorbell<Bar0Bus, RmSync> bell{g_bus, *c, g_rmSync};
@@ -2951,7 +2970,7 @@ void GrVerb(int mode) {   // 1 golden, 2 off, 0 status
         const uint64_t t0 = NowUs();
         const GrResult g = RunGrClear(g_bus, *c, vio, api, g_gr, pl, cs, [] { __asm__ volatile("pause"); }, cr);
         pr.Restore();
-        SpinLockRelease(lock);
+        NvAuxRelease(lock);
         o.kd("run_us", NowUs() - t0);
         o.k("clear"); o.raw("{"); o.ks("layout", pl.block_linear ? "block-linear" : "pitch"); o.kd("hold_ms", pl.hold_ms);
         o.kb("no_work", pl.no_work); o.kh("mthdbuf_bus", pl.mthdbuf.bus); o.kh("mthdbuf_size", g_gr.mthdbuf_size); o.kd("events_total", g.ev.total); o.ks("stage", g.stage); o.ks("status", g.status); o.kh("rm_status", g.rm_status);
@@ -2976,8 +2995,8 @@ void GrVerb(int mode) {   // 1 golden, 2 off, 0 status
         const GrComputeKernel k{nk::kCode, uint32_t(sizeof(nk::kCode) / 4), nk::kQmd, uint32_t(sizeof(nk::kQmd) / 4),
                                 nk::kShaderVa, nk::kCb0Va, nk::kInvocations, nk::kLocalSize, nk::kStoreValue};
         const uint32_t invocations = nk::kInvocations - nk::kLocalSize / 2 - 3;   // a partial last block: tests the OOB exit
-        SpinLock* lock = NvAuxSharedLock();
-        SpinLockAcquire(lock);
+        NvAuxLock* lock = NvAuxSharedLock();
+        NvAuxAcquire(lock);
         Pramin<Bar0Bus> pr(g_bus, *c); PraminIo vio{pr};
         RmWait wait; g_rm->wait_deadline_us = NowUs() + 10000000;
         GspDoorbell<Bar0Bus, RmSync> bell{g_bus, *c, g_rmSync};
@@ -2988,7 +3007,7 @@ void GrVerb(int mode) {   // 1 golden, 2 off, 0 status
         const uint64_t t0 = NowUs();
         const GrResult g = RunGrCompute(g_bus, *c, vio, api, g_gr, pl, k, invocations, cs, [] { __asm__ volatile("pause"); }, cr);
         pr.Restore();
-        SpinLockRelease(lock);
+        NvAuxRelease(lock);
         o.kd("run_us", NowUs() - t0);
         o.k("compute"); o.raw("{"); o.ks("stage", g.stage); o.ks("status", g.status); o.kh("rm_status", g.rm_status);
         o.kh("block_vram", cr.block_vram); o.kh("token", cr.token); o.kd("code_words", k.code_words);
@@ -3241,14 +3260,14 @@ template <class F> bool NvdWithRm(const char* what, F f);
 // (64 pages per lock hold, so the display keeps its turns).
 void NvdPtShadowVerb(const char* arg) {
     auto& sh = nvd::g_ptShadow;
-    SpinLock* lock = NvAuxSharedLock();
+    NvAuxLock* lock = NvAuxSharedLock();
     uint64_t bad = 0, pages = 0, bad_addr = 0, bad_shadow = 0, bad_device = 0;
     bool verified = false, verify_ok = true;
     if (!strcmp(arg, "on") || !strcmp(arg, "off")) {
-        SpinLockAcquire(lock);
+        NvAuxAcquire(lock);
         sh.enabled = arg[1] == 'n';
         if (!sh.enabled) sh.Clear();   // copies made before a later `on` start from fresh table pages only
-        SpinLockRelease(lock);
+        NvAuxRelease(lock);
     } else if (!strcmp(arg, "verify")) {
         verified = true;
         for (uint32_t cursor = 0; verify_ok && sh.ready() && cursor < uint32_t(kGrArenaBytes / 0x1000);) {
@@ -3268,10 +3287,10 @@ void NvdPtShadowVerb(const char* arg) {
         DebugChannelSend("{\"nv_gsp\":\"error\",\"msg\":\"vm shadow expects on, off or verify\"}\n");
         return;
     }
-    SpinLockAcquire(lock);
+    NvAuxAcquire(lock);
     const PtShadowStats st = sh.stats;
     const bool enabled = sh.enabled, ready = sh.ready();
-    SpinLockRelease(lock);
+    NvAuxRelease(lock);
     Out o;
     o.raw("{\"nv_gsp\":\"vm_shadow\"");
     o.kb("ready", ready); o.kb("enabled", enabled);
@@ -3288,8 +3307,8 @@ void NvdPtShadowVerb(const char* arg) {
 template <class F> bool NvdWithRm(const char* what, F f) {
     const ChipOps* c = ChipForBoot0(g_bus.rd32(0));
     if (!c || !g_rmRunning || g_finiDone || !g_vramLayoutReady) return false;
-    SpinLock* lock = NvAuxSharedLock();
-    SpinLockAcquire(lock);
+    NvAuxLock* lock = NvAuxSharedLock();
+    NvAuxAcquire(lock);
     g_bus.praminOperation = what;
     Pramin<Bar0Bus> pr(g_bus, *c); PraminIo vio{pr};
     RmWait wait; g_rm->wait_deadline_us = NowUs() + 5000000;
@@ -3327,7 +3346,7 @@ template <class F> bool NvdWithRm(const char* what, F f) {
     }
     pr.Restore();
     g_bus.praminOperation = nullptr;
-    SpinLockRelease(lock);
+    NvAuxRelease(lock);
     return ok;
 }
 const char* NvdMmuInvalidate(const ChipOps& c, uint32_t vas, bool teardown = false) {
@@ -3391,8 +3410,8 @@ void DrainBar1(uint64_t bar1) {
 bool RetargetBarSlot(uint64_t barOffset, uint64_t vram) {
     if (barOffset < nvbar1::kPoolBegin || barOffset - nvbar1::kPoolBegin >= nvbar1::kBytes ||
         !VisibleSlot(vram) || (barOffset & (nvbar1::kSlotBytes - 1))) return false;
-    SpinLock* lock = NvAuxSharedLock();
-    SpinLockAcquire(lock);
+    NvAuxLock* lock = NvAuxSharedLock();
+    NvAuxAcquire(lock);
     const auto* chip = ChipForBoot0(g_bus.rd32(0));
     bool success = false;
     if (chip && g_rmRunning) {
@@ -3421,7 +3440,7 @@ bool RetargetBarSlot(uint64_t barOffset, uint64_t vram) {
         }
         pr.Restore();
     }
-    SpinLockRelease(lock);
+    NvAuxRelease(lock);
     return success;
 }
 
@@ -3498,8 +3517,8 @@ uint64_t EnableVisibleBar1(bool staticPool, bool requestedAperture) {
         KPrintf("nv-drm: BAR1 unavailable: CPU WC aliases not qualified\n");
         return 0;
     }
-    SpinLock* lock = NvAuxSharedLock();
-    SpinLockAcquire(lock);
+    NvAuxLock* lock = NvAuxSharedLock();
+    NvAuxAcquire(lock);
     const bool layout = staticPool ? NvDispStaticBar1Fits(g_bar1Phys) :
                                       NvDispBar1PoolFits(g_bar1Phys);
     const bool identity = g_bar1Mapped && g_bar1.ok() && g_bar1.invalidated &&
@@ -3525,7 +3544,7 @@ uint64_t EnableVisibleBar1(bool staticPool, bool requestedAperture) {
                 IrqSpinLockRelease(&g_heapLock, irq);
                 if (reserved) g_staticBar1Reservation = nvbar1::kStaticBytes;
                 if (!reserved || !ProgramStaticBar1(begin)) {
-                    SpinLockRelease(lock);
+                    NvAuxRelease(lock);
                     KPrintf("nv-drm: static BAR1 refused (%s)\n",
                             reserved ? "PTE programming or invalidate; backing reserved" : "no contiguous VRAM");
                     return 0;
@@ -3569,7 +3588,7 @@ uint64_t EnableVisibleBar1(bool staticPool, bool requestedAperture) {
                 g_visibleHeap.Init(begin, split);
                 g_visibleHeap.AddRange(split, begin + nvbar1::kStaticBytes);
                 __atomic_store_n(&g_visibleBar1, g_bar1Phys, __ATOMIC_RELEASE);
-                SpinLockRelease(lock);
+                NvAuxRelease(lock);
                 KPrintf("nv-drm: static BAR1 %lu MiB, offsets %lu..%lu and %lu..%lu MiB, VRAM %lx\n",
                         nvbar1::kStaticBytes / nvbar1::kMiB,
                         nvbar1::kStaticWindows[0].begin / nvbar1::kMiB, nvbar1::kStaticWindows[0].end / nvbar1::kMiB,
@@ -3588,7 +3607,7 @@ uint64_t EnableVisibleBar1(bool staticPool, bool requestedAperture) {
             __atomic_store_n(&g_visibleBar1, g_bar1Phys, __ATOMIC_RELEASE);
         }
     }
-    SpinLockRelease(lock);
+    NvAuxRelease(lock);
     KPrintf("nv-drm: BAR1 admission layout=%d identity=%d client=%d write_read=%d\n",
             layout, identity, client, proven);
     if (proven) {
@@ -4210,8 +4229,8 @@ bool NvdChannelSubmit(uint32_t chan, const uint64_t* va, const uint32_t* dw,
     if (!ch.scheduled && !NvdSchedule(ch)) { nvd::g_dead[ch.chid] = true; return false; }   // chan_error then fails the job
     const ChipOps* c = ChipForBoot0(g_bus.rd32(0));
     if (!c || !g_rmRunning) return false;
-    SpinLock* lock = NvAuxSharedLock();
-    SpinLockAcquire(lock);
+    NvAuxLock* lock = NvAuxSharedLock();
+    NvAuxAcquire(lock);
     Pramin<Bar0Bus> pr(g_bus, *c); PraminIo vio{pr};
     constexpr uint32_t entries = nvdrm::kRenderFifoEntries;
     const uint32_t get = vio.rd32(ch.s.userd + h::USERD_GP_GET) % entries;
@@ -4259,7 +4278,7 @@ bool NvdChannelSubmit(uint32_t chan, const uint64_t* va, const uint32_t* dw,
         g_bus.wr32(c->usermode + h::kDoorbell, ch.token);
     }
     pr.Restore();
-    SpinLockRelease(lock);
+    NvAuxRelease(lock);
     return ok;
 }
 bool g_completionMsiNotify = false;
@@ -4310,13 +4329,13 @@ bool NvdCaptureRead(void*, uint64_t cookie, uint64_t offset, uint64_t size, void
 // was mapped at publish.
 void NvdL2Flush(void*) {
     if (!g_rmRunning) return;
-    SpinLock* lock = NvAuxSharedLock();
-    SpinLockAcquire(lock);
+    NvAuxLock* lock = NvAuxSharedLock();
+    NvAuxAcquire(lock);
     g_bus.wr32(kRegL2FlushDirty, 1);
     bool done = false;
     const uint64_t deadline = NowUs() + 2000;   // nouveau gf100_ltc_flush waits up to 2 s; this is a free path
     do done = !(g_bus.rd32(kRegL2FlushDirty) & 3); while (!done && NowUs() < deadline);
-    SpinLockRelease(lock);
+    NvAuxRelease(lock);
     __atomic_fetch_add(&g_nvdL2Flushes, uint64_t(1), __ATOMIC_RELAXED);
     if (!done) {
         const auto n = __atomic_add_fetch(&g_nvdL2FlushTimeouts, uint64_t(1), __ATOMIC_RELAXED);
@@ -4334,11 +4353,11 @@ const nvdrm::Backend g_nvdBackend{nullptr, NvdVramAlloc, NvdVramFree, NvdSysAllo
 // for NVK), a 256x256 pitch target and a push buffer mapped with NvdVasMap, the known-good clear
 // submitted through NvdChanSubmit on the last channel, then on the first. Pixels read via PRAMIN.
 uint32_t ReadCompletionLeaf(uint32_t vector) {
-    SpinLock* lock = NvAuxSharedLock();
-    SpinLockAcquire(lock);
+    NvAuxLock* lock = NvAuxSharedLock();
+    NvAuxAcquire(lock);
     auto* const leaf = g_bus.Map(TuringVfnLeafStatus(vector));
     const uint32_t status = leaf ? *leaf : ~0u;
-    SpinLockRelease(lock);
+    NvAuxRelease(lock);
     return status;
 }
 
@@ -4415,10 +4434,10 @@ void GrVas2(uint32_t nchan, bool priv = false, const GrCompletionRoute* route = 
         if (NvdChanError(nullptr, ch[k])) { status = pass ? "channel error (second pass)" : "channel error (first pass)"; goto out; }
         if (int32_t(NvdChanCompleted(nullptr, ch[k]) - seq) < 0) { status = pass ? "timeout (second pass)" : "timeout (first pass)"; goto out; }
         {
-            SpinLock* lock = NvAuxSharedLock(); SpinLockAcquire(lock);
+            NvAuxLock* lock = NvAuxSharedLock(); NvAuxAcquire(lock);
             Pramin<Bar0Bus> pr(g_bus, *c);
             sample = pr.rd32(rt + uint64_t(H / 2) * pitch + (W / 2) * 4);
-            pr.Restore(); SpinLockRelease(lock);
+            pr.Restore(); NvAuxRelease(lock);
         }
         if (sample != want) { status = pass ? "wrong pixels (second pass)" : "wrong pixels (first pass)"; goto out; }
         ++done_ok;
@@ -4516,12 +4535,12 @@ void VramDumpVerb(const char* args) {
     const uint64_t t0 = NowUs();
     uint64_t done = 0, fileOff = 0, holdMaxUs = 0, readUs = 0, writeUs = 0; uint32_t chunks = 0; int w = 0;
     nvdump::Fnv1a64 hash;
-    SpinLock* lock = NvAuxSharedLock();
+    NvAuxLock* lock = NvAuxSharedLock();
     while (done < a.bytes && !w) {
         if (chunks) SchedulerSleepMs(kVramGapMs);
         const uint64_t want = a.bytes - done < kVramStageBytes ? a.bytes - done : kVramStageBytes;
         uint32_t words = 0;
-        SpinLockAcquire(lock);
+        NvAuxAcquire(lock);
         const uint64_t h0 = NowUs();
         {
             g_bus.praminOperation = "vram dump";
@@ -4534,7 +4553,7 @@ void VramDumpVerb(const char* args) {
             g_bus.praminOperation = nullptr;
         }
         const uint64_t hold = NowUs() - h0;
-        SpinLockRelease(lock);
+        NvAuxRelease(lock);
         readUs += hold; if (hold > holdMaxUs) holdMaxUs = hold; ++chunks;
         const uint64_t got = uint64_t(words) * 4;
         hash.Add(stage, got);
@@ -4846,8 +4865,8 @@ template <typename F> bool DpWithRmLocked(F cb)
 GrCompletionRoute ReadCompletionRoute(uint32_t& status, uint32_t& count, bool& read)
 {
     GrCompletionRoute route{0, "RM interrupt table unavailable"};
-    SpinLock* lock = NvAuxSharedLock();
-    SpinLockAcquire(lock);
+    NvAuxLock* lock = NvAuxSharedLock();
+    NvAuxAcquire(lock);
     read = DpWithRmLocked([&](LiveRmApi& api) {
         static RmInterruptTable table;
         table = {};
@@ -4860,7 +4879,7 @@ GrCompletionRoute ReadCompletionRoute(uint32_t& status, uint32_t& count, bool& r
         }
         return ok;
     });
-    SpinLockRelease(lock);
+    NvAuxRelease(lock);
     return route;
 }
 
@@ -4966,8 +4985,8 @@ const char* ArmCompletionIrq(const GrCompletionRoute& route, bool rearmEach) {
     const uint32_t pairedLeaves = TuringVfnLeafStatus(route.vector & ~63u);
     irq.topBit = TuringVfnTopMask(route.vector);
     irq.leafBit = TuringVfnLeafMask(route.vector);
-    SpinLock* lock = NvAuxSharedLock();
-    SpinLockAcquire(lock);
+    NvAuxLock* lock = NvAuxSharedLock();
+    NvAuxAcquire(lock);
     irq.topEnable = g_bus.Map(kVfnTopEnable);
     irq.topDisable = g_bus.Map(kVfnTopDisable);
     irq.leaf = g_bus.Map(leafStatus);
@@ -4980,7 +4999,7 @@ const char* ArmCompletionIrq(const GrCompletionRoute& route, bool rearmEach) {
     auto* highEnable = g_bus.Map(pairedLeaves + 0x204);
     // TU104 NV_PMC_INTR_EN, as well as the VFN gate, can feed host PCI delivery.
     const uint32_t pmcEnabled = g_bus.rd32(0x140) | g_bus.rd32(0x144);
-    SpinLockRelease(lock);
+    NvAuxRelease(lock);
     if (pmcEnabled) return "legacy PMC interrupt delivery is already enabled";
     if (!irq.topEnable || !irq.topDisable || !irq.leaf || !irq.leafEnable || !irq.leafDisable ||
         !irq.topPending || !irq.rearm || !lowEnable || !highEnable) return "completion MMIO unavailable";
