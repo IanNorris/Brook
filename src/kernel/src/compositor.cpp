@@ -74,6 +74,8 @@
 #include "font_atlas.h"
 #include "debug_overlay.h"
 #include "snip.h"
+#include "vfs.h"
+#include "vfs_path.h"
 #include "snip_state.h"
 #include "snip_render.h"
 #include "chrome_snip.h"

@@ -65,6 +65,7 @@ struct SnipRuntime {
     ChromeSnipToastLayout toastLayout{};
 };
 SnipRuntime g_snip;
+bool g_snipQuiet = false; // requests from the test file get no channel reply
 bool g_snipScreen = false; // Open or Outro, read by renderer present paths on other threads
 
 void SnipSetPhase(SnipPhase phase) {
@@ -159,6 +160,40 @@ void SnipSubmitCapture(const DesktopRect& requested) {
 DesktopRect g_snipShellRects[DESKTOP_OVERLAY_SURFACE_LIMIT];
 uint32_t g_snipShellCount = 0;
 
+// Test hook for agents without a debug channel (QEMU through the relay):
+// when /tmp/brook-snip-test exists as the overlay opens, each of its lines
+// ("slow N", "drag X0 Y0 X1 Y1", "hover X Y", ...) runs as "bridge snip <line>".
+// /tmp is the session's tmpfs; nothing reads the file otherwise.
+void SnipRunTestFile() {
+    VfsPath root{};
+    if (VfsPathRoot(&root)) return;
+    char data[256];
+    int bytes = -1;
+    if (Vnode* file = VfsOpenAt(root, root, "/tmp/brook-snip-test", 0, 0, 0, nullptr, false)) {
+        uint64_t offset = 0;
+        bytes = VfsRead(file, data, sizeof(data) - 1, &offset);
+        VfsClose(file);
+    }
+    VfsPathRelease(root);
+    if (bytes <= 0) return;
+    data[bytes] = 0;
+    g_snipQuiet = true;
+    for (char* line = data; *line;) {
+        char* end = line;
+        while (*end && *end != '\n') ++end;
+        const bool more = *end != 0;
+        *end = 0;
+        char command[64] = "bridge snip ";
+        uint32_t n = uint32_t(strlen(command));
+        for (const char* t = line; *t && n + 1 < sizeof(command); ++t) command[n++] = *t == '\r' ? ' ' : *t;
+        command[n] = 0;
+        if (*line) (void)CompositorSnipDebugCommand(command);
+        line = more ? end + 1 : end;
+    }
+    g_snipQuiet = false;
+    KPrintf("snip: ran /tmp/brook-snip-test\n");
+}
+
 void SnipOpenOverlay() {
     int32_t mx = 0, my = 0;
     MouseGetPosition(&mx, &my);
@@ -191,6 +226,7 @@ void SnipOpenOverlay() {
     g_direct = {};
     if (g_primaryPresenter && g_primaryPresenter->setHole) g_primaryPresenter->setHole(nullptr);
     KPrintf("snip: overlay open %ux%u, %u heads, %u targets\n", g_snip.frozenW, g_snip.frozenH, headCount, n);
+    SnipRunTestFile();
     SnipPublishStatus();
 }
 
@@ -644,6 +680,8 @@ struct SnipJson {
 // "bridge snip status | open [window] | full | region X Y W H | window ID |
 //  drag X0 Y0 X1 Y1 | hover X Y | capture | cancel | slow N". Requests run on
 // the next compositor frame; status answers at once.
+static void SnipReply(const char* text) { if (!g_snipQuiet) DebugChannelSend(text); }
+
 bool CompositorSnipDebugCommand(const char* cmd) {
     const char* prefix = "bridge snip";
     uint32_t p = 0;
@@ -654,10 +692,10 @@ bool CompositorSnipDebugCommand(const char* cmd) {
     while (cmd[p]) {
         while (cmd[p] == ' ') ++p;
         if (!cmd[p]) break;
-        if (count == 6) { DebugChannelSend("{\"snip_error\":\"Too many arguments\"}\n"); return true; }
+        if (count == 6) { SnipReply("{\"snip_error\":\"Too many arguments\"}\n"); return true; }
         uint32_t n = 0;
         while (cmd[p] && cmd[p] != ' ') {
-            if (n + 1 >= sizeof(words[0])) { DebugChannelSend("{\"snip_error\":\"Invalid arguments\"}\n"); return true; }
+            if (n + 1 >= sizeof(words[0])) { SnipReply("{\"snip_error\":\"Invalid arguments\"}\n"); return true; }
             words[count][n++] = cmd[p++];
         }
         ++count;
@@ -683,7 +721,7 @@ bool CompositorSnipDebugCommand(const char* cmd) {
         j.add(",\"bytes\":"); j.num(last.bytes);
         j.add(",\"encode_ms\":"); j.num(last.encodeMs); j.add(",\"total_ms\":"); j.num(last.totalMs);
         j.add("}}}\n");
-        DebugChannelSend(j.text);
+        SnipReply(j.text);
         return true;
     }
     struct Verb { const char* name; SnipDebugOp op; uint32_t args; };
@@ -721,7 +759,7 @@ bool CompositorSnipDebugCommand(const char* cmd) {
     }
     if (q.op == SnipDebugOp::None ||
         (q.op == SnipDebugOp::Region && (q.c <= 0 || q.d <= 0)) || (q.op == SnipDebugOp::Window && q.a <= 0)) {
-        DebugChannelSend("{\"snip_error\":\"Invalid snip command\"}\n");
+        SnipReply("{\"snip_error\":\"Invalid snip command\"}\n");
         return true;
     }
     bool queued = false;
@@ -729,6 +767,6 @@ bool CompositorSnipDebugCommand(const char* cmd) {
     if (g_snipDebugCount < 8) { g_snipDebugQueue[g_snipDebugCount++] = q; queued = true; }
     SpinLockRelease(&g_snipDebugLock);
     CompositorWake();
-    DebugChannelSend(queued ? "{\"snip\":\"queued\"}\n" : "{\"snip_error\":\"Queue full\"}\n");
+    SnipReply(queued ? "{\"snip\":\"queued\"}\n" : "{\"snip_error\":\"Queue full\"}\n");
     return true;
 }
