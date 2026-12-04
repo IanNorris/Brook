@@ -1046,9 +1046,9 @@ static int PublishFeatureProposal(const features::Config& proposal, uint64_t exp
 int BootStickStageLocalFeature(uint64_t expectedRevision, unsigned index, const char* value, uint32_t length,
                                const char* expectedRuntime) {
     using namespace features;
-    if (index >= kFlagCount || !ValidateValue(kFlags[index], {value, length})) return -22;
+    if (index >= kFlagCount || (value ? !ValidateValue(kFlags[index], {value, length}) : length != 0)) return -22;
     const bool runtime = kFlags[index].phase == Phase::Runtime;
-    if (runtime && (!expectedRuntime || length >= NvRuntimeFeatureValueSize || value[length])) return -22;
+    if (runtime && (!expectedRuntime || length >= NvRuntimeFeatureValueSize || (value && value[length]))) return -22;
     KMutexLock(&g_lock);
     const int result = [&] {
         const auto status = BootFeaturesStatus();
@@ -1056,6 +1056,10 @@ int BootStickStageLocalFeature(uint64_t expectedRevision, unsigned index, const 
         if (status.journal.revision != expectedRevision ||
             status.journal.trial.phase == TrialPhase::Pending ||
             status.journal.trial.phase == TrialPhase::Booting) return -116;
+        BrookFeatureRow row{};
+        BootFeatureDescribe(status, index, row);
+        if (row.revision != expectedRevision) return -116;
+        if (!(row.flags & BROOK_FEATURE_EDITABLE)) return -95;
         uint64_t generation = status.journal.trial.proposal.generation;
         if (status.journal.trial.good.generation > generation) generation = status.journal.trial.good.generation;
         if (status.selected.generation > generation) generation = status.selected.generation;

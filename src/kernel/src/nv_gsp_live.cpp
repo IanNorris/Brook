@@ -319,14 +319,21 @@ uint32_t FeatureNumber(features::Text text) {
     for (size_t i = 0; i < text.size; ++i) value = value * 10 + uint32_t(text.data[i] - '0');
     return value;
 }
-Bar1BootConfig Bar1BootOptions() {
+Bar1BootConfig Bar1ImageOptions() {
     Bar1BootConfig config{};
-    const bool marker = ReadBar1PoolMarker(config.programs);
+    config.pool = ReadBar1PoolMarker(config.programs);
+    config.strict = PathExists("/etc/nv-drm-bar1-vram");
+    config.aperture = MarkerSet("/etc/nv-drm-bar1-aperture");
+    return config;
+}
+Bar1BootConfig Bar1BootOptions() {
+    auto config = Bar1ImageOptions();
     const auto mode = NvidiaFlag("nv-drm-bar1-mode");
-    config.pool = mode.data ? features::Matches(mode, "pool") : marker;
-    config.strict = mode.data ? features::Matches(mode, "strict") || features::Matches(mode, "aperture")
-                              : PathExists("/etc/nv-drm-bar1-vram");
-    config.aperture = mode.data ? features::Matches(mode, "aperture") : MarkerSet("/etc/nv-drm-bar1-aperture");
+    if (mode.data) {
+        config.pool = features::Matches(mode, "pool");
+        config.aperture = features::Matches(mode, "aperture");
+        config.strict = config.aperture || features::Matches(mode, "strict");
+    }
     const auto programs = NvidiaFlag("nv-drm-bar1-programs");
     const auto maxBo = NvidiaFlag("nv-drm-bar1-max-bo-kib");
     if (programs.data) {
@@ -4752,11 +4759,13 @@ enum class RuntimeOption { Invalid, Hold, Cap, Stats };
 RuntimeOption RuntimeOptionFor(unsigned index) {
     if (index >= features::kFlagCount) return RuntimeOption::Invalid;
     const auto& flag = features::kFlags[index];
-    if (flag.phase != features::Phase::Runtime || flag.platform != features::Platform::Nvidia)
-        return RuntimeOption::Invalid;
-    if (!strcmp(flag.name, "nv-gpu-perf-hold")) return RuntimeOption::Hold;
-    if (!strcmp(flag.name, "nv-gpu-perf-hold-min")) return RuntimeOption::Cap;
-    if (!strcmp(flag.name, "nv-drm-gpu-stats")) return RuntimeOption::Stats;
+    using features::LiveControl;
+    switch (flag.control) {
+    case LiveControl::NvidiaPerfHold: return RuntimeOption::Hold;
+    case LiveControl::NvidiaHoldLimit: return RuntimeOption::Cap;
+    case LiveControl::NvidiaGpuStats: return RuntimeOption::Stats;
+    case LiveControl::None: break;
+    }
     return RuntimeOption::Invalid;
 }
 
@@ -4814,6 +4823,48 @@ int NvGspRuntimeFeatureRead(unsigned index, char (&out)[NvRuntimeFeatureValueSiz
     if (!g_rmRunning || g_finiDone) return -19;
     FormatRuntimeOption(option, ReadRuntimeOption(option), out);
     return 0;
+}
+
+bool NvGspFeatureImageDefault(unsigned index, char* out, unsigned capacity) {
+    if (index >= features::kFlagCount || !capacity || !NvDrmNodeEnabled()) return false;
+    const auto option = RuntimeOptionFor(index);
+    if (option != RuntimeOption::Invalid) {
+        const RuntimePolicyLock lock;
+        if (!lock.acquired || !g_rmRunning || g_finiDone || capacity < NvRuntimeFeatureValueSize) return false;
+        char value[NvRuntimeFeatureValueSize]{};
+        FormatRuntimeOption(option, RuntimeValue(option, {}), value);
+        strcpy(out, value);
+        return true;
+    }
+    const auto& flag = features::kFlags[index];
+    if (strncmp(flag.name, "nv-drm-bar1-", 12)) return false;
+    const auto config = Bar1ImageOptions();
+    if (!strcmp(flag.name, "nv-drm-bar1-mode")) {
+        const auto mode = config.strict ? (config.aperture ? "aperture" : "strict") :
+                          config.pool && !config.aperture ? "pool" : "legacy";
+        if (strlen(mode) >= capacity) return false;
+        strcpy(out, mode);
+        return true;
+    }
+    if (!strcmp(flag.name, "nv-drm-bar1-max-bo-kib")) {
+        if (capacity < 6) return false;
+        unsigned value = config.programs.max_bo_kib;
+        char reverse[6]{};
+        unsigned digits = 0;
+        do {
+            reverse[digits++] = char('0' + value % 10);
+            value /= 10;
+        } while (value);
+        for (unsigned i = 0; i < digits; ++i) out[i] = reverse[digits - i - 1];
+        out[digits] = 0;
+        return true;
+    }
+    if (config.programs.used > capacity) return false;
+    for (unsigned i = 0; i < config.programs.used; ++i)
+        out[i] = config.programs.names[i] ? config.programs.names[i] : ',';
+    const auto size = config.programs.used ? config.programs.used - 1 : 0;
+    out[size] = 0;
+    return features::ValidateValue(flag, {out, size});
 }
 
 int NvGspRuntimeFeaturesApply(const NvRuntimeFeatureEdit* edits, unsigned count,

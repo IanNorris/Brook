@@ -94,10 +94,29 @@ def prepare_values(status, action, edits):
         if action == 'reset':
             values.pop(name, None)
         else:
+            if flags[name].get('supported') is False or flags[name].get('application') == 'unavailable':
+                raise ValueError(f'No feature control is available for {name} on this boot')
             if not valid_value(flags[name], value):
                 raise ValueError(f'Invalid value for {name}')
             values[name] = value
     return values
+
+
+def verify_applied_controls(before, observed, values):
+    if observed.get('feature_controls') != 1:
+        return
+    rows = {row['name']: row for row in observed['flags']}
+    for previous in before['flags']:
+        name = previous['name']
+        old_value = previous.get('saved_override', previous['boot_override'])
+        value = values.get(name)
+        if old_value == value:
+            continue
+        current = rows.get(name, {})
+        if (current.get('application') != 'live' or current.get('requested_value') != value or
+                current.get('applied_value') is None or
+                (value is not None and current['applied_value'] != value)):
+            raise RuntimeError(f'Guest did not verify an effective live value for {name}')
 
 
 def build_record(status, values, key, actor, now):
@@ -155,6 +174,7 @@ def stage(bridge, session, action, edits, update_key, actor, output):
         if (observed['proposal'], observed['proposal_sha256']) != (generation, digest):
             raise RuntimeError('Guest did not confirm the exact requested generation')
         if observed['phase'] == 'kept' and observed.get('runtime_commit') and observed['known_good'] == generation:
+            verify_applied_controls(status, observed, values)
             run.save(state='applied', observed_revision=observed['revision'], reboot_required=False)
         elif observed['phase'] == 'pending':
             run.save(state='staged', observed_revision=observed['revision'], reboot_required=True)

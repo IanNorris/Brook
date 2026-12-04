@@ -6,12 +6,16 @@
 #include "apic.h"
 #include "boot_stick.h"
 #include "ext2_vfs.h"
+#include "intel_bdw_scanout.h"
 #include "kprintf.h"
 #include "monocypher-ed25519.h"
+#include "nv_drm.h"
+#include "nv_gsp_live.h"
 #include "process.h"
 #include "scheduler.h"
 #include "shell_service.h"
 #include "spinlock.h"
+#include "string.h"
 #include "vfs.h"
 
 namespace brook {
@@ -26,12 +30,33 @@ features::Journal g_attempt{};
 features::AdmissionMask g_applied{};
 SpinLock g_statusLock{};
 BootFeatureStatus g_status{};
+char g_proposalValues[features::kPayloadMax];
+features::Text g_requested[features::kFlagCount];
+
+template<size_t N> void CopyText(char (&out)[N], features::Text text) {
+    const auto count = text.size < N ? text.size : N - 1;
+    if (count) memcpy(out, text.data, count);
+    out[count] = 0;
+}
+
+template<size_t N> void CopyText(char (&out)[N], const char* value) {
+    CopyText(out, value ? features::Text{value, features::Length(value)} : features::Text{});
+}
 
 void SetProposalStatus(const features::Config& proposal) {
     g_status.proposalRequestedAt = proposal.requestedAt;
     g_status.proposalOrigin = proposal.origin;
     for (unsigned i = 0; i < sizeof(g_status.proposalActor); ++i)
         g_status.proposalActor[i] = i < proposal.actor.size ? proposal.actor.data[i] : '\0';
+    unsigned used = 0;
+    for (unsigned i = 0; i < features::kFlagCount; ++i) {
+        const auto item = proposal.saved[i];
+        g_requested[i] = {};
+        if (!item.data) continue;
+        if (item.size) memcpy(g_proposalValues + used, item.data, item.size);
+        g_requested[i] = {g_proposalValues + used, item.size};
+        used += item.size;
+    }
 }
 
 
@@ -213,6 +238,71 @@ BootFeatureStatus BootFeaturesStatus() {
         status.applied |= features::AdmissionMask{1} << i;
     }
     return status;
+}
+
+void BootFeatureDescribe(const BootFeatureStatus& status, unsigned index, BrookFeatureRow& row) {
+    using namespace features;
+    const auto& flag = kFlags[index];
+    static_assert(unsigned(Kind::Programs) == BROOK_FEATURE_PROGRAMS);
+    static_assert(unsigned(Phase::Runtime) == BROOK_FEATURE_RUNTIME);
+    static_assert(unsigned(ApplyKind::Unavailable) == BROOK_FEATURE_UNAVAILABLE);
+    row = {};
+    row.revision = status.journal.revision;
+    row.index = index;
+    row.kind = unsigned(flag.kind);
+    row.storage = unsigned(flag.phase);
+    row.application = unsigned(flag.application);
+    row.limit = flag.limit;
+    CopyText(row.name, flag.name);
+    CopyText(row.description, flag.description);
+    CopyText(row.choices, flag.choices);
+    CopyText(row.process, flag.process);
+    CopyText(row.registry_default, Default(flag, false));
+    CopyText(row.rtx_default, Default(flag, true));
+    const bool supported = Supports(flag, NvDrmNodeEnabled(), BdwGopObserveRead().inventory);
+    if (supported) row.flags |= BROOK_FEATURE_SUPPORTED;
+    if (flag.fixedImageDefault) {
+        CopyText(row.image_default, Default(flag, false));
+        row.flags |= BROOK_FEATURE_IMAGE_DEFAULT;
+    } else if (supported && flag.platform == Platform::Nvidia &&
+               NvGspFeatureImageDefault(index, row.image_default, sizeof(row.image_default))) {
+        row.flags |= BROOK_FEATURE_IMAGE_DEFAULT;
+    }
+    const auto phase = status.journal.trial.phase;
+    const bool pending = phase == TrialPhase::Pending || phase == TrialPhase::Booting;
+    SpinLockAcquire(&g_statusLock);
+    if (g_status.journal.revision != status.journal.revision) {
+        // A concurrent publish invalidates this descriptor, never pair a new
+        // request with the old revision supplied to the confirmation path.
+        row.revision = g_status.journal.revision;
+        SpinLockRelease(&g_statusLock);
+        return;
+    }
+    const auto requested = pending ? g_requested[index] : BootFeatureSaved(status, index);
+    if (requested.data) {
+        row.flags |= BROOK_FEATURE_REQUESTED;
+        CopyText(row.requested, requested);
+    }
+    SpinLockRelease(&g_statusLock);
+    const auto bootValue = status.selected.saved[index];
+    if (status.applied & (AdmissionMask{1} << index)) row.flags |= BROOK_FEATURE_ADMITTED;
+    if (flag.application == ApplyKind::Live) {
+        char current[NvRuntimeFeatureValueSize]{};
+        if (supported && !NvGspRuntimeFeatureRead(index, current)) {
+            row.flags |= BROOK_FEATURE_APPLIED;
+            CopyText(row.applied, current);
+        }
+    } else if (bootValue.data && (row.flags & BROOK_FEATURE_ADMITTED)) {
+        row.flags |= BROOK_FEATURE_APPLIED;
+        CopyText(row.applied, bootValue);
+    }
+    if ((row.flags & BROOK_FEATURE_REQUESTED) && (row.flags & BROOK_FEATURE_IMAGE_DEFAULT) &&
+        DifferentFromImageDefault({row.requested, Length(row.requested)},
+                                  {row.image_default, Length(row.image_default)}))
+        row.flags |= BROOK_FEATURE_CHANGED;
+    if (status.localChanges && supported && !pending && flag.application != ApplyKind::Unavailable &&
+        (flag.application != ApplyKind::Live || (row.flags & BROOK_FEATURE_APPLIED)))
+        row.flags |= BROOK_FEATURE_EDITABLE;
 }
 
 void BootFeaturesPublishJournal(const features::Journal& journal, const features::Config* proposal) {

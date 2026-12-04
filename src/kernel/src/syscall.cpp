@@ -19,6 +19,7 @@
 #include "memory/mapping_fault_test.h"
 #include "register_test.h"
 #include "../../shared/brook_debug_frame.h"
+#include "../../shared/brook_feature_control.h"
 #include "ahci_readonly.h"
 #include "audio.h"
 #include "syscall_timing.h"
@@ -671,6 +672,7 @@ void SyscallTableInit()
     g_syscallTable[BROOK_SYS_CORE_DUMP] = sys_brook_core_dump;
     g_syscallTable[0xB40]                = sys_brook_pageable_memory;
     g_syscallTable[BROOK_SYS_WM_APPEARANCE] = sys_brook_wm_appearance;
+    g_syscallTable[BROOK_SYS_FEATURE_CONTROL] = sys_brook_feature_control;
     g_syscallTable[BROOK_SYS_WM_TASKBAR_METRICS] = sys_brook_wm_taskbar_metrics;
     g_syscallTable[BROOK_SYS_POINTER_SPEED] = sys_brook_pointer_speed;
     g_syscallTable[BROOK_SYS_TOUCHPAD_TAP] = sys_brook_touchpad_tap;

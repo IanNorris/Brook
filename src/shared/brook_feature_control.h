@@ -1,0 +1,45 @@
+#pragma once
+#include <stdint.h>
+
+/* Settings API, independent of the Clearwater shell render wire. */
+#define BROOK_SYS_FEATURE_CONTROL 0xB32
+enum { BROOK_FEATURE_CONTROL_VERSION = 1, BROOK_FEATURE_NAME = 48, BROOK_FEATURE_VALUE = 257 };
+enum {
+    BROOK_FEATURE_STATUS, BROOK_FEATURE_ROW, BROOK_FEATURE_HISTORY,
+    BROOK_FEATURE_REQUEST, BROOK_FEATURE_RESULT,
+};
+enum { BROOK_FEATURE_BOOT, BROOK_FEATURE_RUNTIME };
+enum { BROOK_FEATURE_REBOOT, BROOK_FEATURE_LIVE, BROOK_FEATURE_RESTART, BROOK_FEATURE_UNAVAILABLE };
+enum { BROOK_FEATURE_SWITCH, BROOK_FEATURE_CHOICE, BROOK_FEATURE_UNSIGNED, BROOK_FEATURE_PROGRAMS };
+enum { BROOK_FEATURE_EMPTY, BROOK_FEATURE_PENDING, BROOK_FEATURE_BOOTING, BROOK_FEATURE_KEPT, BROOK_FEATURE_REVERTED };
+enum {
+    BROOK_FEATURE_SUPPORTED = 1 << 0, BROOK_FEATURE_EDITABLE = 1 << 1,
+    BROOK_FEATURE_REQUESTED = 1 << 2, BROOK_FEATURE_APPLIED = 1 << 3,
+    BROOK_FEATURE_ADMITTED = 1 << 4, BROOK_FEATURE_CHANGED = 1 << 5,
+    BROOK_FEATURE_IMAGE_DEFAULT = 1 << 6,
+};
+
+typedef struct {
+    uint64_t revision, selected, known_good, proposal, requested_at;
+    uint32_t count, phase, safe, has_history, runtime_commit;
+    char actor[32];
+} BrookFeatureStatus;
+
+typedef struct {
+    uint64_t revision;
+    uint32_t index, kind, storage, application, limit, flags;
+    char name[BROOK_FEATURE_NAME], description[128], choices[64], process[32];
+    char registry_default[BROOK_FEATURE_VALUE], rtx_default[BROOK_FEATURE_VALUE], image_default[BROOK_FEATURE_VALUE];
+    char requested[BROOK_FEATURE_VALUE], applied[BROOK_FEATURE_VALUE];
+} BrookFeatureRow;
+
+typedef struct {
+    uint64_t revision;
+    uint32_t index, reset;
+    char value[BROOK_FEATURE_VALUE];
+} BrookFeatureEdit;
+
+typedef struct {
+    uint64_t index, count;
+    char text[4096];
+} BrookFeatureHistory;

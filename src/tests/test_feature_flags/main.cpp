@@ -650,6 +650,21 @@ int main() {
     seed[0] = 7;
     crypto_ed25519_key_pair(secret, signer, seed);
     Defaults();
+    for (const auto& flag : kFlags) {
+        assert(Supports(flag, true, true));
+        assert(Supports(flag, false, false) == (flag.platform == Platform::Any));
+        assert((flag.application == ApplyKind::Live) == (flag.control != LiveControl::None));
+        assert((flag.application == ApplyKind::Restart) == bool(flag.process));
+    }
+    const auto& bar = kFlags[Index("nv-drm-bar1-mode")];
+    const Text generic{Default(bar, false), Length(Default(bar, false))};
+    const Text rtx{Default(bar, true), Length(Default(bar, true))};
+    assert(!DifferentFromImageDefault(generic, generic));
+    assert(!DifferentFromImageDefault(rtx, rtx));
+    assert(DifferentFromImageDefault(generic, rtx));
+    assert(DifferentFromImageDefault(rtx, generic));
+    assert(!DifferentFromImageDefault(rtx, {}));
+    assert(DifferentFromImageDefault({"", 0}, rtx));
     Decode();
     BootConsumerValues();
     TrialAdmission();

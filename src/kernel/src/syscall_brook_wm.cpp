@@ -12,9 +12,11 @@
 #include "idle_inhibit.h"
 #include "shutdown.h"
 #include "boot_timing_runtime.h"
+#include "boot_features.h"
 #include "keyboard.h"
 #include "../../shared/input_preferences.h"
 #include "desktop_identity.h"
+#include "pid_namespace.h"
 #include "shell_service.h"
 #include "gpu_compositor.h"
 #include "user_copy.h"
@@ -33,6 +35,68 @@
 #include "../../shared/wm_nv_layer_abi.h"
 
 namespace brook {
+
+int WmReadFeatureHistory(uint64_t index, BrookFeatureHistory& view);
+int64_t WmRequestFeatureEdit(uint64_t owner, const BrookFeatureEdit& edit);
+int WmFeatureEditResult(uint64_t owner, uint64_t token);
+
+int64_t sys_brook_feature_control(uint64_t op, uint64_t version, uint64_t index,
+                                 uint64_t address, uint64_t size, uint64_t reserved)
+{
+    const auto* proc = ProcessCurrent();
+    if (!proc) return -ESRCH;
+    if (version != BROOK_FEATURE_CONTROL_VERSION || reserved) return -EINVAL;
+    if (proc->uid != DesktopUid || proc->euid != DesktopUid || proc->userNamespace || ProcessPidView(proc))
+        return -EPERM;
+    switch (op) {
+    case BROOK_FEATURE_STATUS: {
+        if (index || size != sizeof(BrookFeatureStatus)) return -EINVAL;
+        const auto state = BootFeaturesStatus();
+        const auto& trial = state.journal.trial;
+        BrookFeatureStatus output{};
+        output.revision = state.journal.revision;
+        output.selected = state.selected.generation;
+        output.known_good = trial.good.generation;
+        output.proposal = trial.proposal.generation;
+        output.requested_at = state.proposalRequestedAt;
+        output.count = features::kFlagCount;
+        output.phase = unsigned(trial.phase);
+        output.safe = state.safe;
+        output.has_history = state.hasEsp;
+        output.runtime_commit = trial.attempt == features::kRuntimeCommit;
+        memcpy(output.actor, state.proposalActor, sizeof(output.actor));
+        return CopyToUser(address, &output, size) ? 0 : -EFAULT;
+    }
+    case BROOK_FEATURE_ROW: {
+        if (index >= features::kFlagCount || size != sizeof(BrookFeatureRow)) return -EINVAL;
+        BrookFeatureRow row{};
+        const auto state = BootFeaturesStatus();
+        BootFeatureDescribe(state, unsigned(index), row);
+        if (state.journal.revision != row.revision) return -116; // ESTALE
+        return CopyToUser(address, &row, size) ? 0 : -EFAULT;
+    }
+    case BROOK_FEATURE_HISTORY: {
+        if (size != sizeof(BrookFeatureHistory)) return -EINVAL;
+        auto* view = static_cast<BrookFeatureHistory*>(kmalloc(sizeof(BrookFeatureHistory)));
+        if (!view) return -ENOMEM;
+        *view = {};
+        const int read = WmReadFeatureHistory(index, *view);
+        const int result = CopyToUser(address, view, size) ? read : -EFAULT;
+        kfree(view);
+        return result;
+    }
+    case BROOK_FEATURE_REQUEST: {
+        if (index || size != sizeof(BrookFeatureEdit)) return -EINVAL;
+        BrookFeatureEdit request{};
+        if (!CopyFromUser(&request, address, size)) return -EFAULT;
+        return WmRequestFeatureEdit(proc->incarnation, request);
+    }
+    case BROOK_FEATURE_RESULT:
+        return address || size ? -EINVAL : WmFeatureEditResult(proc->incarnation, index);
+    default:
+        return -EINVAL;
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Brook WM syscalls 506-509 — multi-window-per-process WM API.

@@ -7,6 +7,10 @@ namespace brook::features {
 enum class Phase { Boot, Runtime };
 enum class Platform { Any, Nvidia, Intel };
 enum class Kind { Switch, Choice, Unsigned, Programs };
+// Phase is storage and boot admission. Application describes the control
+// route that Settings and the signed feature transaction actually support.
+enum class ApplyKind { Reboot, Live, Restart, Unavailable };
+enum class LiveControl { None, NvidiaPerfHold, NvidiaHoldLimit, NvidiaGpuStats };
 
 struct Flag {
     const char* name;
@@ -18,6 +22,10 @@ struct Flag {
     const char* rtxDailyDefault; // null inherits currentDefault
     const char* choices;        // choices are separated by '|'
     uint32_t limit;
+    ApplyKind application = ApplyKind::Reboot;
+    LiveControl control = LiveControl::None;
+    const char* process = nullptr;
+    bool fixedImageDefault = false; // The consumer uses currentDefault without an image marker.
 };
 
 // Defaults for the authoritative integrated RTX profile are from i29pb16.
@@ -38,43 +46,43 @@ inline constexpr Flag kFlags[] = {
     {"nv-drm-tiled-bo", "Advertise tiled NVIDIA buffer allocations", Phase::Boot, Platform::Nvidia,
      Kind::Switch, "off", nullptr, nullptr, 0},
     {"nv-glass", "NVIDIA hardware desktop compositor", Phase::Boot, Platform::Nvidia,
-     Kind::Switch, "off", "on", nullptr, 0},
+     Kind::Switch, "off", "on", nullptr, 0, ApplyKind::Unavailable},
     {"nv-glass-priority", "Prioritize desktop compositor GPU submissions", Phase::Boot, Platform::Nvidia,
-     Kind::Switch, "off", "on", nullptr, 0},
+     Kind::Switch, "off", "on", nullptr, 0, ApplyKind::Unavailable},
     {"nv-gpu-perf-hold", "NVIDIA performance-level hold policy", Phase::Runtime, Platform::Nvidia,
-     Kind::Choice, "display", nullptr, "off|display|busy", 0},
+     Kind::Choice, "display", nullptr, "off|display|busy", 0, ApplyKind::Live, LiveControl::NvidiaPerfHold},
     {"nv-gpu-perf-hold-min", "Maximum continuous performance hold in minutes", Phase::Runtime, Platform::Nvidia,
-     Kind::Unsigned, "0", nullptr, nullptr, 240},
+     Kind::Unsigned, "0", nullptr, nullptr, 240, ApplyKind::Live, LiveControl::NvidiaHoldLimit},
     {"nv-disp-underflow", "NVIDIA display underflow policy", Phase::Boot, Platform::Nvidia,
-     Kind::Choice, "red", nullptr, "off|red", 0},
+     Kind::Choice, "red", nullptr, "off|red", 0, ApplyKind::Unavailable},
     {"nv-disp-usage-bounds", "Experimental NVIDIA scanout budgets", Phase::Boot, Platform::Nvidia,
-     Kind::Switch, "off", nullptr, nullptr, 0},
+     Kind::Switch, "off", nullptr, nullptr, 0, ApplyKind::Unavailable},
     {"nv-disp-rm", "Experimental RM-owned NVIDIA modeset", Phase::Boot, Platform::Nvidia,
-     Kind::Switch, "off", nullptr, nullptr, 0},
+     Kind::Switch, "off", nullptr, nullptr, 0, ApplyKind::Unavailable},
     {"nv-dp-reconnect", "Recover a lost DisplayPort link without rebooting", Phase::Boot, Platform::Nvidia,
      Kind::Switch, "on", nullptr, nullptr, 0},
     {"nv-drm-gpu-stats", "NVIDIA job timing and occupancy counters", Phase::Runtime, Platform::Nvidia,
-     Kind::Switch, "off", nullptr, nullptr, 0},
+     Kind::Switch, "off", nullptr, nullptr, 0, ApplyKind::Live, LiveControl::NvidiaGpuStats},
     {"dell-gpu-prompt-wake", "Prompt Intel GPU completion wakeups", Phase::Boot, Platform::Intel,
      Kind::Switch, "on", nullptr, nullptr, 0},
     {"page-cache", "Unified file content cache", Phase::Boot, Platform::Any,
-     Kind::Switch, "off", nullptr, nullptr, 0},
+     Kind::Switch, "off", nullptr, nullptr, 0, ApplyKind::Unavailable},
     {"page-cache-writes", "Unified page cache writeback", Phase::Boot, Platform::Any,
-     Kind::Switch, "off", nullptr, nullptr, 0},
+     Kind::Switch, "off", nullptr, nullptr, 0, ApplyKind::Unavailable},
     {"storage-barriers", "Flush between durable storage checkpoint phases", Phase::Boot, Platform::Any,
-     Kind::Switch, "on", nullptr, nullptr, 0},
+     Kind::Switch, "on", nullptr, nullptr, 0, ApplyKind::Unavailable},
     {"ext2-stream-io", "Sequential read-ahead on ext2", Phase::Boot, Platform::Any,
      Kind::Switch, "off", "on", nullptr, 0},
     {"ext2-writeback-mib", "Ext2 write-behind memory budget in MiB", Phase::Boot, Platform::Any,
      Kind::Unsigned, "0", "16", nullptr, 16},
     {"usb-uas", "USB Attached SCSI storage transport", Phase::Boot, Platform::Any,
-     Kind::Switch, "off", "on", nullptr, 0},
+     Kind::Switch, "off", "on", nullptr, 0, ApplyKind::Unavailable},
     {"nv-glass-fullscreen-copy", "Copy an unobscured fullscreen GPU client directly to the NVIDIA display ring",
      Phase::Boot, Platform::Nvidia, Kind::Switch, "off", nullptr, nullptr, 0},
     {"nv-glass-extra-scanout", "Give NVIDIA Glass three scanout slots per display",
      Phase::Boot, Platform::Nvidia, Kind::Switch, "off", nullptr, nullptr, 0},
     {"lock-watch", "Record long kernel lock holds", Phase::Boot, Platform::Any,
-     Kind::Switch, "off", nullptr, nullptr, 0},
+     Kind::Switch, "off", nullptr, nullptr, 0, ApplyKind::Unavailable},
     {"wayland-shm-damage", "Retain unchanged Wayland shared-memory frames", Phase::Boot, Platform::Any,
      Kind::Switch, "off", nullptr, nullptr, 0},
     {"firefox-rtx-gpu", "Try Firefox WebRender on NVIDIA EGL", Phase::Boot, Platform::Nvidia,
@@ -106,15 +114,18 @@ inline constexpr Flag kFlags[] = {
     // "off" is the A/B control (every yield takes the ready lock and switches to any queued peer).
     // Runtime: `sched yield-fast on|off` (debug bridge or kernel shell).
     {"sched-yield-fast", "Cheap sched_yield: no switch when idle CPUs can run the waiting threads",
-     Phase::Boot, Platform::Any, Kind::Switch, "on", nullptr, nullptr, 0},
+     Phase::Boot, Platform::Any, Kind::Switch, "on", nullptr, nullptr, 0,
+     ApplyKind::Reboot, LiveControl::None, nullptr, true},
     // int30p: wakeups and requeues kick an idle CPU chosen SMT- and cache-aware (prefer the task's
     // last CPU, then a fully idle core, never the BSP if avoidable) instead of the lowest-numbered
     // idle CPU; preempted/yielded tasks requeued while CPUs idle are pulled at once.
     // Runtime: `sched wake-idle on|off`.
     {"sched-wake-idle", "Wake threads on an idle core (SMT-aware) and pull queued work to idle CPUs at once",
-     Phase::Boot, Platform::Any, Kind::Switch, "on", nullptr, nullptr, 0},
+     Phase::Boot, Platform::Any, Kind::Switch, "on", nullptr, nullptr, 0,
+     ApplyKind::Reboot, LiveControl::None, nullptr, true},
     {"nmi-hard-lockup", "Capture stalled CPUs with the NMI watchdog",
-     Phase::Boot, Platform::Any, Kind::Switch, "off", nullptr, nullptr, 0},
+     Phase::Boot, Platform::Any, Kind::Switch, "off", nullptr, nullptr, 0,
+     ApplyKind::Reboot, LiveControl::None, nullptr, true},
     {"highres-deadline", "Wake short monotonic waits using a high-resolution timer",
      Phase::Boot, Platform::Any, Kind::Switch, "off", nullptr, nullptr, 0},
     {"scheduler-policy", "Boot scheduler policy (requires the EEVDF module for eevdf)",
@@ -124,7 +135,8 @@ inline constexpr Flag kFlags[] = {
     {"ext2-reclaimable", "Count clean ext2 read buffers as available and reclaim them under pressure",
      Phase::Boot, Platform::Any, Kind::Switch, "off", nullptr, nullptr, 0},
     {"sched-yield-native", "Use the native sched_yield dispatch fast path",
-     Phase::Boot, Platform::Any, Kind::Switch, "off", nullptr, nullptr, 0},
+     Phase::Boot, Platform::Any, Kind::Switch, "off", nullptr, nullptr, 0,
+     ApplyKind::Reboot, LiveControl::None, nullptr, true},
     {"nv-aux-frame-unlock", "Release NVIDIA AUX ownership while waiting for frame copies",
      Phase::Boot, Platform::Nvidia, Kind::Switch, "off", nullptr, nullptr, 0},
     {"nv-glass-import-cache", "Retain NVIDIA Glass GPU imports across frames",
@@ -134,10 +146,25 @@ inline constexpr Flag kFlags[] = {
     {"glass-rain", "Rain on glass surfaces that follows system load (Glass renderer)",
      Phase::Boot, Platform::Any, Kind::Switch, "on", nullptr, nullptr, 0},
     {"tpm-orderly-shutdown", "Prepare the TPM for an orderly shutdown after storage is flushed",
-     Phase::Boot, Platform::Any, Kind::Switch, "on", nullptr, nullptr, 0},
+     Phase::Boot, Platform::Any, Kind::Switch, "on", nullptr, nullptr, 0,
+     ApplyKind::Reboot, LiveControl::None, nullptr, true},
 };
 
 constexpr BrookUpdateSize kFlagCount = sizeof(kFlags) / sizeof(kFlags[0]);
+constexpr bool Supports(const Flag& flag, bool nvidia, bool intel) {
+    return flag.platform == Platform::Any ||
+           (flag.platform == Platform::Nvidia ? nvidia : intel);
+}
+
+constexpr bool RegistryHasApplyRoutes() {
+    for (const auto& flag : kFlags) {
+        if (flag.application == ApplyKind::Live && flag.control == LiveControl::None) return false;
+        if (flag.application != ApplyKind::Live && flag.control != LiveControl::None) return false;
+        if ((flag.application == ApplyKind::Restart) != bool(flag.process)) return false;
+    }
+    return true;
+}
+static_assert(RegistryHasApplyRoutes());
 struct Text {
     const char* data = nullptr;
     BrookUpdateSize size = 0;
@@ -155,6 +182,9 @@ inline bool Matches(Text text, Text other) {
 }
 inline bool Matches(Text text, const char* literal) {
     return Matches(text, Text{literal, Length(literal)});
+}
+inline bool DifferentFromImageDefault(Text requested, Text imageDefault) {
+    return requested.data && imageDefault.data && !Matches(requested, imageDefault);
 }
 inline const char* Default(const Flag& flag, bool rtxDaily) {
     return rtxDaily && flag.rtxDailyDefault ? flag.rtxDailyDefault : flag.currentDefault;

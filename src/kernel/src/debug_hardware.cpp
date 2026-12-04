@@ -165,12 +165,14 @@ const char* FeaturePhase(features::TrialPhase phase) {
     return "unknown";
 }
 
+void FeatureText(Reply& r, features::Text value);
+
 void FeatureStatusReply() {
     using namespace features;
     const auto status = BootFeaturesStatus();
     Reply r;
     const auto& trial = status.journal.trial;
-    r.text("{\"feature_api\":1,\"phase\":"); r.quoted(FeaturePhase(trial.phase));
+    r.text("{\"feature_api\":1,\"feature_controls\":1,\"phase\":"); r.quoted(FeaturePhase(trial.phase));
     r.text(",\"runtime_commit\":");
     r.text(trial.attempt == kRuntimeCommit ? "true" : "false");
     r.text(",\"safe_mode\":"); r.text(status.safe ? "true" : "false");
@@ -206,6 +208,28 @@ void FeatureStatusReply() {
         r.text("{\"name\":"); r.quoted(flag.name);
         r.text(",\"description\":"); r.quoted(flag.description);
         r.text(",\"phase\":"); r.quoted(flag.phase == Phase::Boot ? "boot" : "runtime");
+        BrookFeatureRow row{};
+        BootFeatureDescribe(status, i, row);
+        r.text(",\"application\":");
+        switch (flag.application) {
+        case ApplyKind::Live: r.quoted("live"); break;
+        case ApplyKind::Restart: r.quoted("restart"); break;
+        case ApplyKind::Reboot: r.quoted("reboot"); break;
+        case ApplyKind::Unavailable: r.quoted("unavailable"); break;
+        }
+        r.text(",\"restart_process\":");
+        if (flag.process) r.quoted(flag.process); else r.text("null");
+        r.text(",\"supported\":");
+        r.text(row.flags & BROOK_FEATURE_SUPPORTED ? "true" : "false");
+        r.text(",\"requested_value\":");
+        FeatureText(r, row.flags & BROOK_FEATURE_REQUESTED ? Text{row.requested, Length(row.requested)} : Text{});
+        r.text(",\"applied_value\":");
+        FeatureText(r, row.flags & BROOK_FEATURE_APPLIED ? Text{row.applied, Length(row.applied)} : Text{});
+        r.text(",\"image_default\":");
+        FeatureText(r, row.flags & BROOK_FEATURE_IMAGE_DEFAULT ? Text{row.image_default, Length(row.image_default)} : Text{});
+        r.text(",\"changed_from_image_default\":");
+        r.text(!(row.flags & BROOK_FEATURE_IMAGE_DEFAULT) ? "null" :
+               row.flags & BROOK_FEATURE_CHANGED ? "true" : "false");
         r.text(",\"platform\":");
         r.quoted(flag.platform == Platform::Nvidia ? "nvidia" : flag.platform == Platform::Intel ? "intel" : "any");
         r.text(",\"kind\":");
@@ -238,10 +262,8 @@ void FeatureStatusReply() {
                 for (BrookUpdateSize j = 0; j < saved.size; ++j) r.append(saved.data[j]);
                 r.append('"');
             }
-            char current[NvRuntimeFeatureValueSize]{};
             r.text(",\"live_value\":");
-            if (NvGspRuntimeFeatureRead(i, current)) r.text("null");
-            else r.quoted(current);
+            FeatureText(r, row.flags & BROOK_FEATURE_APPLIED ? Text{row.applied, Length(row.applied)} : Text{});
         }
         r.append('}');
     }

@@ -1,6 +1,7 @@
 #pragma once
 #include <stddef.h>
 #include "../../shared/update/feature_flag_history.h"
+#include "../../shared/brook_feature_control.h"
 namespace brook {
 struct BootProtocol;
 struct BootFeatureStatus {
@@ -22,6 +23,7 @@ struct BootFeatureStatus {
     uint8_t esp[16]{};
 };
 BootFeatureStatus BootFeaturesStatus();
+void BootFeatureDescribe(const BootFeatureStatus& status, unsigned index, BrookFeatureRow& row);
 inline features::Text BootFeatureSaved(const BootFeatureStatus& status, unsigned index) {
     const auto& live = status.savedRuntime[index];
     if (!status.runtimeOverlay || features::kFlags[index].phase != features::Phase::Runtime)

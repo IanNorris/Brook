@@ -7,6 +7,7 @@ pkgs.stdenv.mkDerivation {
   buildInputs = [ pkgs.gtk3 ];
   postPatch = ''
     cp ${../../src/shared/brook_theme.h} brook_theme.h
+    cp ${../../src/shared/brook_feature_control.h} brook_feature_control.h
     cp ${../../src/shared/brook_audio_control.h} brook_audio_control.h
     cp ${../../src/shared/brook_appearance.h} brook_appearance.h
     cp ${../../src/shared/brook_user_experience.h} brook_user_experience.h
@@ -29,6 +30,8 @@ pkgs.stdenv.mkDerivation {
     ./settings-persistence-test
     $CC -O2 -Wall -Wextra -Werror test_wheel_scroll.c $(pkg-config --cflags --libs gtk+-3.0) -o test-wheel-scroll
     HOME=$TMPDIR GDK_BACKEND=x11 NO_AT_BRIDGE=1 ${pkgs.xvfb-run}/bin/xvfb-run -a ./test-wheel-scroll
+    $CC -O2 -Wall -Wextra -Werror features-page-test.c $(pkg-config --cflags --libs gtk+-3.0) -o test-features-page
+    HOME=$TMPDIR GDK_BACKEND=x11 NO_AT_BRIDGE=1 ${pkgs.xvfb-run}/bin/xvfb-run -a ./test-features-page
     runHook postCheck
   '';
   installPhase = ''

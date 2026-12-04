@@ -34,6 +34,7 @@ struct NvRuntimeFeatureEdit {
 // Read the current value without blocking a compositor thread. Changes are
 // conditional on the value shown in the confirmation preview.
 int NvGspRuntimeFeatureRead(unsigned index, char (&out)[NvRuntimeFeatureValueSize]);
+bool NvGspFeatureImageDefault(unsigned index, char* out, unsigned capacity);
 int NvGspRuntimeFeaturesApply(const NvRuntimeFeatureEdit* edits, unsigned count,
                               NvRuntimeFeatureCommit commit, void* context);
 // RTX telemetry (nv_gpu_telemetry.h): the 1 Hz sampler's newest sample (die temperature, PCIe
@@ -72,6 +73,7 @@ bool NvGspDispInternalCommonLocked(bool& allocated, uint32_t& status);
 void NvGspSetSecondHook(void (*hook)());
 #else
 inline int NvGspRuntimeFeatureRead(unsigned, char (&)[NvRuntimeFeatureValueSize]) { return -19; }
+inline bool NvGspFeatureImageDefault(unsigned, char*, unsigned) { return false; }
 inline int NvGspRuntimeFeaturesApply(const NvRuntimeFeatureEdit*, unsigned, NvRuntimeFeatureCommit, void*) { return -19; }
 inline bool NvGpuTelemetryRead(nvtelem::Sample*) { return false; }
 inline bool NvGspMapVisibleVram(uint64_t, uint64_t, uint64_t, uint64_t*, MappingBacking**) { return false; }

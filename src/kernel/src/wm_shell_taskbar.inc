@@ -870,25 +870,17 @@ static bool WmCatalogPopupKey(const InputEvent& event)
 }
 
 struct WmFeatureEdit {
-    uint64_t revision;
-    uint64_t visibleAfter;
-    unsigned index;
-    unsigned length;
-    char value[DesktopBuildFeatures::ValueSize];
+    BrookFeatureEdit request;
+    uint64_t token, owner, deadline, visibleAfter;
     char effective[NvRuntimeFeatureValueSize];
-    bool active, visible, replace;
+    bool visible;
 };
-static WmFeatureEdit g_featureEdit{}, g_featureWrite{};
-static bool g_featureWriting;
+
+static SpinLock g_featureEditLock;
+static WmFeatureEdit g_featureRequest{}, g_featureEdit{}, g_featureWrite{};
 static int g_featureResult;
-struct WmRuntimeFeatureUndo {
-    char before[NvRuntimeFeatureValueSize];
-    char after[NvRuntimeFeatureValueSize];
-};
-static WmRuntimeFeatureUndo g_runtimeFeatureUndo[features::kFlagCount]{};
-static bool g_featureHistoryOpen;
-static SpinLock g_featureHistoryLock;
-static DesktopBuildFeatureArchive g_featureHistory{};
+static uint64_t g_nextFeatureToken;
+static uint64_t g_completedFeatureToken, g_completedFeatureOwner;
 
 static void WmHistoryValue(BootText& text, features::Text value)
 {
@@ -900,14 +892,13 @@ static void WmHistoryValue(BootText& text, features::Text value)
     text.Add(item);
 }
 
-static void WmFeatureHistoryWorker(void* arg)
+int WmReadFeatureHistory(uint64_t archiveIndex, BrookFeatureHistory& view)
 {
     using namespace features;
     BootFeatureHistoryPage page;
-    const int result = BootFeaturesReadHistory(reinterpret_cast<uintptr_t>(arg), page);
-    DesktopBuildFeatureArchive view{};
+    const int result = BootFeaturesReadHistory(archiveIndex, page);
     view.index = page.index;
-    view.slots = page.count;
+    view.count = page.count;
     BootText text(view.text, sizeof(view.text));
     if (result) {
         text.Add(result == -2 && !page.count ? "No earlier trials have been archived." :
@@ -950,63 +941,108 @@ static void WmFeatureHistoryWorker(void* arg)
             if (!changed) text.Add("\nNo override values changed.");
         }
     }
-    SpinLockAcquire(&g_featureHistoryLock);
-    g_featureHistory = view;
-    SpinLockRelease(&g_featureHistoryLock);
-    CompositorMarkDirty();
-    CompositorWake();
+    return result == -2 && !page.count ? 0 : result;
 }
 
-static void WmOpenFeatureHistory(uint64_t index)
+static void WmCompleteFeatureEdit(const WmFeatureEdit& edit, int result)
 {
-    g_featureHistoryOpen = true;
-    g_buildPopupFirst = 0;
-    SpinLockAcquire(&g_featureHistoryLock);
-    if (g_featureHistory.busy) {
-        SpinLockRelease(&g_featureHistoryLock);
-        return;
-    }
-    g_featureHistory = {};
-    g_featureHistory.busy = true;
-    WmStrCopy(g_featureHistory.text, "Reading feature history...", sizeof(g_featureHistory.text));
-    SpinLockRelease(&g_featureHistoryLock);
-    if (auto* thread = KernelThreadCreate("feature_history", WmFeatureHistoryWorker,
-                                           reinterpret_cast<void*>(index), 3)) {
-        SchedulerAddProcess(thread);
-    } else {
-        SpinLockAcquire(&g_featureHistoryLock);
-        g_featureHistory.busy = false;
-        WmStrCopy(g_featureHistory.text, "Could not read feature history.", sizeof(g_featureHistory.text));
-        SpinLockRelease(&g_featureHistoryLock);
-    }
-    CompositorMarkDirty();
-    CompositorWake();
+    SpinLockAcquire(&g_featureEditLock);
+    g_completedFeatureToken = edit.token;
+    g_completedFeatureOwner = edit.owner;
+    g_featureResult = result;
+    g_featureRequest = {};
+    SpinLockRelease(&g_featureEditLock);
 }
 
+int64_t WmRequestFeatureEdit(uint64_t owner, const BrookFeatureEdit& edit)
+{
+    using namespace features;
+    if (edit.index >= kFlagCount || edit.reset > 1) return -22;
+    BrookUpdateSize length = 0;
+    while (length < sizeof(edit.value) && edit.value[length]) ++length;
+    if (length == sizeof(edit.value)) return -22;
+    if (edit.reset ? length != 0 : !ValidateValue(kFlags[edit.index], {edit.value, length}))
+        return -22;
+    if (SessionLocked()) return -1;
+    const auto status = BootFeaturesStatus();
+    BrookFeatureRow row{};
+    BootFeatureDescribe(status, edit.index, row);
+    if (row.revision != edit.revision || status.journal.revision != edit.revision) return -116;
+    if (!(row.flags & BROOK_FEATURE_EDITABLE)) return -95;
+    SpinLockAcquire(&g_featureEditLock);
+    if (g_featureRequest.token) {
+        SpinLockRelease(&g_featureEditLock);
+        return -16;
+    }
+    auto& request = g_featureRequest;
+    request = {};
+    request.owner = owner;
+    request.token = ++g_nextFeatureToken;
+    const auto token = request.token;
+    request.request = edit;
+    request.deadline = ApicTickCount() + 30000;
+    if (row.application == BROOK_FEATURE_LIVE)
+        WmStrCopy(request.effective, row.applied, sizeof(request.effective));
+    SpinLockRelease(&g_featureEditLock);
+    CompositorMarkDirty();
+    CompositorWake();
+    return token;
+}
+
+int WmFeatureEditResult(uint64_t owner, uint64_t token)
+{
+    SpinLockAcquire(&g_featureEditLock);
+    const int result = token && token == g_completedFeatureToken && owner == g_completedFeatureOwner
+        ? g_featureResult : token && token == g_featureRequest.token && owner == g_featureRequest.owner
+        ? -115 : -2;
+    SpinLockRelease(&g_featureEditLock);
+    return result;
+}
 
 static void WmBuildFeatureCancel()
 {
+    if (g_featureEdit.token) WmCompleteFeatureEdit(g_featureEdit, -125);
     g_featureEdit = {};
-    g_featureHistoryOpen = false;
     g_catalogPopup = {};
+}
+
+void WmPollFeatureConfirmation()
+{
+    if (g_featureEdit.token) {
+        if (SessionLocked() || ApicTickCount() >= g_featureEdit.deadline) {
+            WmBuildFeatureCancel();
+            CompositorMarkDirty();
+        }
+        return;
+    }
+    SpinLockAcquire(&g_featureEditLock);
+    const auto request = g_featureRequest;
+    const bool ready = request.token && request.deadline;
+    if (ready) g_featureRequest.deadline = 0;
+    SpinLockRelease(&g_featureEditLock);
+    if (!ready) return;
+    if (SessionLocked() || ApicTickCount() >= request.deadline) {
+        WmCompleteFeatureEdit(request, -125);
+        return;
+    }
+    WmLauncherClose();
+    WmTrayFlyoutClose();
+    WmVolumePopupClose();
+    WmPreferPopup(TaskbarPopup::Build);
+    g_trayFlyout = TaskbarPopup::Build;
+    g_buildPopupFirst = g_buildScrollRemainder = 0;
+    g_featureEdit = request;
+    CompositorMarkDirty();
 }
 
 static void WmStageFeatureWorker(void*)
 {
-    const auto& edit = g_featureWrite;
-    const bool runtime = features::kFlags[edit.index].phase == features::Phase::Runtime;
-    int result = BootStickStageLocalFeature(edit.revision, edit.index, edit.value, edit.length,
-                                           runtime ? edit.effective : nullptr);
-    if (runtime && !result) {
-        if (strcmp(edit.effective, edit.value)) {
-            auto& undo = g_runtimeFeatureUndo[edit.index];
-            WmStrCopy(undo.before, edit.effective, sizeof(undo.before));
-            WmStrCopy(undo.after, edit.value, sizeof(undo.after));
-        }
-        result = 1;
-    }
-    __atomic_store_n(&g_featureResult, result, __ATOMIC_RELAXED);
-    __atomic_store_n(&g_featureWriting, false, __ATOMIC_RELEASE);
+    const auto write = g_featureWrite;
+    const auto& edit = write.request;
+    const int result = BootStickStageLocalFeature(edit.revision, edit.index,
+        edit.reset ? nullptr : edit.value, unsigned(strlen(edit.value)),
+        write.effective[0] ? write.effective : nullptr);
+    WmCompleteFeatureEdit(write, result);
     CompositorMarkDirty();
     CompositorWake();
 }
@@ -1014,164 +1050,33 @@ static void WmStageFeatureWorker(void*)
 bool WmBuildFeatureKey(const InputEvent& event)
 {
     if (WmCatalogPopupKey(event)) return true;
-    auto& edit = g_featureEdit;
-    if (!edit.active) return false;
+    const auto& edit = g_featureEdit;
+    if (!edit.token) return false;
     if (event.origin != InputOrigin::LocalDevice || event.type != InputEventType::KeyPress ||
-        event.sequence <= edit.visibleAfter) return true;
-
+        !edit.visible || event.sequence <= edit.visibleAfter) return true;
     if (event.scanCode == 0x01) WmBuildFeatureCancel();
     else if (event.scanCode == 0x1c) {
-        if (!edit.visible) return true;
-        if (!features::ValidateValue(features::kFlags[edit.index], {edit.value, edit.length})) {
-            __atomic_store_n(&g_featureResult, -22, __ATOMIC_RELAXED);
-        } else {
-            g_featureWrite = edit;
-            __atomic_store_n(&g_featureWriting, true, __ATOMIC_RELEASE);
-            if (auto* thread = KernelThreadCreate("feature_stage", WmStageFeatureWorker, nullptr, 3)) {
-                WmBuildFeatureCancel();
-                SchedulerAddProcess(thread);
-            } else {
-                __atomic_store_n(&g_featureResult, -12, __ATOMIC_RELAXED);
-                __atomic_store_n(&g_featureWriting, false, __ATOMIC_RELEASE);
-            }
-        }
-    } else if (event.scanCode == 0x3c && edit.effective[0]) { // F2
-        const auto& undo = g_runtimeFeatureUndo[edit.index];
-        if (undo.before[0] && !strcmp(edit.effective, undo.after)) {
-            WmStrCopy(edit.value, undo.before, sizeof(edit.value));
-            edit.length = strlen(edit.value);
-            edit.visible = false;
-            edit.replace = true;
-        }
-    } else if (event.scanCode == 0x0e || (event.ascii >= 32 && event.ascii <= 126)) {
-        if (edit.replace) { edit.length = 0; edit.replace = false; }
-        if (event.scanCode == 0x0e) {
-            if (edit.length) --edit.length;
-        } else if (edit.length + 1 < sizeof(edit.value)) {
-            edit.value[edit.length++] = event.ascii;
-        }
-        edit.value[edit.length] = 0;
-        edit.visible = false;
-        __atomic_store_n(&g_featureResult, 0, __ATOMIC_RELAXED);
+        g_featureWrite = edit;
+        g_featureEdit = {};
+        if (auto* thread = KernelThreadCreate("feature_stage", WmStageFeatureWorker, nullptr, 3))
+            SchedulerAddProcess(thread);
+        else WmCompleteFeatureEdit(g_featureWrite, -12);
     }
     CompositorMarkDirty();
     CompositorWake();
     return true;
 }
 
-static bool WmFeatureEditable(const features::Flag& flag, bool nvidia, bool intel)
-{
-    const char* name = flag.name;
-    if (flag.platform == features::Platform::Intel) return intel && !strcmp(name, "dell-gpu-prompt-wake");
-    if (flag.platform == features::Platform::Nvidia) return nvidia &&
-        (!strncmp(name, "nv-drm-bar1-", 12) || !strcmp(name, "nv-drm-pages") ||
-         !strcmp(name, "nv-drm-gart-l2cache") || !strcmp(name, "nv-drm-completion-irq") ||
-         !strcmp(name, "nv-drm-compression") ||
-         flag.phase == features::Phase::Runtime);
-    return !strcmp(name, "ext2-writeback-mib") || !strcmp(name, "ext2-stream-io");
-}
-
 static void WmBuildFeatureInfo(DesktopBuildFeatures& view)
 {
-    using namespace features;
-    const auto status = BootFeaturesStatus();
-    if (!status.hasEsp) return;
-    view.shown = true;
-    if (g_featureHistoryOpen) {
-        SpinLockAcquire(&g_featureHistoryLock);
-        view.archive = g_featureHistory;
-        SpinLockRelease(&g_featureHistoryLock);
-        view.archive.open = true;
-        return;
-    }
-    view.busy = __atomic_load_n(&g_featureWriting, __ATOMIC_ACQUIRE);
-    view.revision = status.journal.revision;
-    view.proposal = status.journal.trial.proposal.generation;
-    const auto phase = status.journal.trial.phase;
-    const bool pending = phase == TrialPhase::Pending || phase == TrialPhase::Booting;
-    const int result = __atomic_load_n(&g_featureResult, __ATOMIC_RELAXED);
-    const char* state = view.busy ? "Applying feature change..." :
-                        result == 1 && !pending ? "Saved and applied" :
-                        result == -22 ? "Enter a valid value." :
-                        result == -116 ? "Setting changed. Reopen and try again." :
-                        result == -16 ? "Busy. Reopen and try again." :
-                        result < 0 ? "Could not apply change. Try again." :
-                        status.safe ? "Safe mode - image defaults" :
-                        phase == TrialPhase::Pending ? "Pending restart" :
-                        phase == TrialPhase::Booting ? "Provisional boot" :
-                        phase == TrialPhase::Kept && status.journal.trial.attempt == kRuntimeCommit ? "Saved live" :
-                        phase == TrialPhase::Kept ? "Kept" :
-                        phase == TrialPhase::Reverted ? "Reverted" : "Image defaults";
-    WmStrCopy(view.state, state, sizeof(view.state));
-    BootText history(view.history, sizeof(view.history));
-    if (view.proposal) {
-        history.Add("Gen "); history.Number(view.proposal);
-        if (phase == TrialPhase::Pending) history.Add(" pending");
-        if (phase == TrialPhase::Booting) history.Add(" booting");
-        if (phase == TrialPhase::Kept) history.Add(" kept");
-        if (phase == TrialPhase::Reverted) history.Add(" reverted");
-        if (status.proposalActor[0]) { history.Add(" / "); history.Add(status.proposalActor); }
-        if (status.proposalRequestedAt) {
-            char date[11]{};
-            RtcFormatDate(date, status.proposalRequestedAt);
-            history.Add(" / "); history.Add(date);
-        }
-    } else history.Add(status.localChanges ? "Select a setting to edit." : "Feature changes unavailable on this boot.");
-    const bool nvidia = NvDrmNodeEnabled(), intel = BdwGopObserveRead().inventory;
-    for (unsigned i = 0; i < kFlagCount; ++i) {
-        auto& display = view.values[i];
-        if (!WmFeatureEditable(kFlags[i], nvidia, intel)) continue;
-        view.available |= AdmissionMask{1} << i;
-        char effective[NvRuntimeFeatureValueSize]{};
-        const bool runtime = kFlags[i].phase == Phase::Runtime;
-        const bool live = runtime && !NvGspRuntimeFeatureRead(i, effective);
-        const auto saved = runtime ? (live ? Text{effective, Length(effective)} : Text{}) : status.selected.saved[i];
-        display.present = saved.data != nullptr;
-        display.truncated = saved.size >= sizeof(display.text);
-        const auto count = display.truncated ? sizeof(display.text) - 1 : saved.size;
-        if (count) memcpy(display.text, saved.data, count);
-        if (status.localChanges && !view.busy && !pending && (!runtime || live))
-            view.editable |= AdmissionMask{1} << i;
-    }
-    view.editing = g_featureEdit.active;
-    if (view.editing) {
-        view.editingIndex = g_featureEdit.index;
-        WmStrCopy(view.proposed, g_featureEdit.value, sizeof(view.proposed));
-        if (g_featureEdit.effective[0]) {
-            const auto& undo = g_runtimeFeatureUndo[g_featureEdit.index];
-            const bool canUndo = undo.before[0] && !strcmp(g_featureEdit.effective, undo.after);
-            WmStrCopy(view.history, canUndo ? "F2 restores previous value for review." :
-                       "Applies now and stays on restart.", sizeof(view.history));
-        }
-    }
-}
-
-static void WmBuildBeginFeatureEdit(const DesktopBuildFeatures& view, unsigned index)
-{
-    using namespace features;
-    const auto status = BootFeaturesStatus();
-    if (status.journal.revision != view.revision) return;
-    const auto& flag = kFlags[index];
-    WmFeatureEdit edit{};
-    auto value = status.selected.saved[index];
-    if (flag.phase == Phase::Runtime) {
-        if (NvGspRuntimeFeatureRead(index, edit.effective)) return;
-        value = {edit.effective, Length(edit.effective)};
-    }
-    edit.active = true;
-    edit.replace = true;
-    edit.index = index;
-    edit.revision = view.revision;
-    edit.visibleAfter = InputLatestSequence();
-    if (!value.data) value = {flag.currentDefault, Length(flag.currentDefault)};
-    // Offer the opposite of the current switch. The preview can also be
-    // edited directly, including the numeric and program-list inputs.
-    if (flag.kind == Kind::Switch) value = Matches(value, "on") ? Text{"off", 3} : Text{"on", 2};
-    edit.length = unsigned(value.size);
-    for (unsigned i = 0; i < edit.length; ++i) edit.value[i] = value.data[i];
-    g_featureEdit = edit;
-    g_buildPopupFirst = 0;
-    __atomic_store_n(&g_featureResult, 0, __ATOMIC_RELAXED);
+    const auto& edit = g_featureEdit;
+    if (!edit.token) return;
+    view.shown = view.editing = true;
+    view.editingIndex = edit.request.index;
+    WmStrCopy(view.state, "Review the requested change.", sizeof(view.state));
+    WmStrCopy(view.history, "Confirm from the local keyboard.", sizeof(view.history));
+    WmStrCopy(view.proposed, edit.request.reset ? "Reset to image default" : edit.request.value,
+              sizeof(view.proposed));
 }
 
 static DesktopBuildInfo WmBuildInformation(uint64_t uptimeMs)
@@ -1230,35 +1135,6 @@ static void WmBuildPopupNavigate(int32_t x, int32_t y, uint32_t sw, uint32_t sh)
             }
             return;
         }
-        if (!info.features.shown) return;
-        row -= catalogRows;
-        if (info.features.archive.open) {
-            if (row == DesktopBuildFeatures::ArchiveBackRow) {
-                g_featureHistoryOpen = false;
-                g_buildPopupFirst = 0;
-                CompositorMarkDirty();
-                CompositorWake();
-            } else if (row == DesktopBuildFeatures::ArchiveOlderRow && info.features.archive.Older()) {
-                WmOpenFeatureHistory(info.features.archive.index - 1);
-            } else if (row == DesktopBuildFeatures::ArchiveNewerRow && info.features.archive.Newer()) {
-                WmOpenFeatureHistory(info.features.archive.index + 1);
-            }
-            return;
-        }
-        if (row == DesktopBuildFeatures::ArchiveButtonRow) {
-            WmOpenFeatureHistory(~uint64_t{0});
-            return;
-        }
-        if (row >= DesktopBuildFeatures::FirstSettingRow) {
-            unsigned slot = (row - DesktopBuildFeatures::FirstSettingRow) / 2;
-            for (unsigned index = 0; index < features::kFlagCount; ++index) {
-                const auto bit = features::AdmissionMask{1} << index;
-                if (!(info.features.available & bit)) continue;
-                if (slot) { --slot; continue; }
-                if (info.features.editable & bit) WmBuildBeginFeatureEdit(info.features, index);
-                return;
-            }
-        }
     }
     const int64_t step = layout.previous.contains(x, y) ? -int64_t(layout.pageRows) :
                          layout.next.contains(x, y) ? int64_t(layout.pageRows) : 0;
@@ -1269,7 +1145,7 @@ static void WmBuildPopupNavigate(int32_t x, int32_t y, uint32_t sw, uint32_t sh)
 bool WmBuildFlyoutScroll(int32_t x, int32_t y, int delta120, uint32_t sw, uint32_t sh)
 {
     if (WmTaskbarPopupAt(x, y, sw, sh) != TaskbarPopup::Build) return false;
-    if (g_featureEdit.active || g_catalogPopup.page == DesktopBuildCatalog::Page::Confirm) return true;
+    if (g_featureEdit.token || g_catalogPopup.page == DesktopBuildCatalog::Page::Confirm) return true;
     const auto layout = WmBuildPopupLayout(sw, sh, WmBuildInformation(ApicTickCount()));
     const int64_t movement = g_buildScrollRemainder + int64_t(delta120);
     g_buildScrollRemainder = int32_t(movement % 120);
@@ -1728,8 +1604,8 @@ static void WmCaptureTrayFlyout(const WmShellSurface& surface, uint32_t sw, uint
             g_catalogPopup.visibleAfter = InputLatestSequence();
             g_catalogPopup.confirmVisible = true;
         }
-        if (g_featureEdit.active && !g_featureEdit.visible &&
-            layout.pageRows >= DesktopBuildFeatures::PreviewRows(g_featureEdit.length, layout.columns)) {
+        if (g_featureEdit.token && !g_featureEdit.visible &&
+            layout.pageRows >= DesktopBuildFeatures::PreviewRows(unsigned(strlen(info.features.proposed)), layout.columns)) {
             g_featureEdit.visibleAfter = InputLatestSequence();
             g_featureEdit.visible = true;
         }

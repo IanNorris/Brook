@@ -3648,6 +3648,7 @@ static void CompositorRunShortcut(const GlobalShortcutResult& r)
 
 static void CompositorInputWM()
 {
+    WmPollFeatureConfirmation();
     WmPointerCaptureRefresh();
     CompositorReconcilePointerCapture();
     // Route input events (keyboard + mouse buttons)

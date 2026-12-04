@@ -20,6 +20,7 @@
 #include "input_preferences.h"
 #include "brook_user_experience.h"
 #include "brook_rain_preferences.h"
+#include "features-page.h"
 
 static GtkWidget *scale_choice,*preview,*status;
 static GtkWidget *volume_slider,*mute_check,*audio_status;
@@ -664,7 +665,19 @@ int main(int argc,char **argv) {
     gtk_window_set_geometry_hints(GTK_WINDOW(window),NULL,&geometry,GDK_HINT_MIN_SIZE|GDK_HINT_MAX_SIZE);
     g_signal_connect(window,"realize",G_CALLBACK(realized),NULL);
     g_signal_connect(window,"destroy",G_CALLBACK(gtk_main_quit),NULL);
-    GtkWidget *box=gtk_box_new(GTK_ORIENTATION_VERTICAL,12);gtk_container_set_border_width(GTK_CONTAINER(box),26);GtkWidget *outer=gtk_box_new(GTK_ORIENTATION_VERTICAL,0);gtk_container_add(GTK_CONTAINER(window),outer);
+    GtkWidget *box=gtk_box_new(GTK_ORIENTATION_VERTICAL,12);gtk_container_set_border_width(GTK_CONTAINER(box),26);GtkWidget *outer=gtk_box_new(GTK_ORIENTATION_VERTICAL,0);
+    GtkWidget *pages=gtk_box_new(GTK_ORIENTATION_VERTICAL,0);
+    gtk_container_add(GTK_CONTAINER(window),pages);
+    GtkWidget *stack=gtk_stack_new();
+    GtkWidget *navigation=gtk_stack_switcher_new();
+    gtk_widget_set_halign(navigation,GTK_ALIGN_CENTER);
+    gtk_stack_switcher_set_stack(GTK_STACK_SWITCHER(navigation),GTK_STACK(stack));
+    gtk_box_pack_start(GTK_BOX(pages),navigation,FALSE,FALSE,8);
+    gtk_box_pack_start(GTK_BOX(pages),stack,TRUE,TRUE,0);
+    gtk_stack_add_titled(GTK_STACK(stack),outer,"preferences","Preferences");
+    FeaturesPage *features=features_page_new(feature_syscall);
+    gtk_stack_add_titled(GTK_STACK(stack),features->page,"features","Features");
+    g_signal_connect(stack,"notify::visible-child-name",G_CALLBACK(features_selected),features);
     GtkWidget *scroll=gtk_scrolled_window_new(NULL,NULL);gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(scroll),GTK_POLICY_NEVER,GTK_POLICY_AUTOMATIC);
     gtk_box_pack_start(GTK_BOX(outer),scroll,TRUE,TRUE,0);gtk_container_add(GTK_CONTAINER(scroll),box);
     GtkWidget *audio_panel=gtk_frame_new("Sound output");

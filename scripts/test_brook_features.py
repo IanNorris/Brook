@@ -9,7 +9,8 @@ import unittest
 
 from nacl.signing import SigningKey
 
-from brook_features import COMMAND, HELPER, HISTORY_COMMAND, build_record, prepare_values, read_history, stage
+from brook_features import (COMMAND, HELPER, HISTORY_COMMAND, build_record, prepare_values, read_history, stage,
+                            verify_applied_controls)
 from rtx_smoke_update import signing_key
 
 
@@ -69,6 +70,19 @@ class FeaturesTest(unittest.TestCase):
                                     boot_override='off', saved_override='on', live_value='off'))
         values = prepare_values(status, 'set', ['ext2-writeback-mib=0'])
         self.assertEqual(values['nv-drm-gpu-stats'], 'on')
+
+    def test_controls_report_actual_apply_route_and_effective_value(self):
+        before = {'flags': [dict(name='nv-drm-gpu-stats', application='live', boot_override=None)]}
+        row = dict(name='nv-drm-gpu-stats', application='live', requested_value='on', applied_value='on')
+        observed = {'feature_controls': 1, 'flags': [row]}
+        verify_applied_controls(before, observed, {'nv-drm-gpu-stats': 'on'})
+        for change in ({'applied_value': None}, {'applied_value': 'off'}, {'application': 'restart'}):
+            with self.subTest(change=change), self.assertRaises(RuntimeError):
+                verify_applied_controls(before, {**observed, 'flags': [row | change]}, {'nv-drm-gpu-stats': 'on'})
+        status = snapshot()
+        status['flags'][0]['supported'] = False
+        with self.assertRaises(ValueError):
+            prepare_values(status, 'set', ['ext2-writeback-mib=0'])
 
     def test_history_can_page_past_a_corrupt_slot(self):
         class HistoryGuest(Guest):
