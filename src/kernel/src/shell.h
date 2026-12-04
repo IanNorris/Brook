@@ -15,7 +15,7 @@
 //   - "help" shows available commands
 //
 // Boot sequence:
-//   1. ShellExecScript("/boot/INIT.RC") runs the boot script
+//   1. ShellExecBootInit() runs the boot script
 //   2. ShellInteractive() enters the interactive prompt
 //
 // Process placement:
@@ -28,6 +28,7 @@ namespace brook {
 // Execute a boot script from a VFS path.
 // Returns 0 on success, -1 if the file could not be opened or a command failed.
 int ShellExecScript(const char* path);
+int ShellExecBootInit();
 // Only the kernel's verified guarded desktop handoff calls this entry point.
 int ShellExecGuardedDesktop();
 

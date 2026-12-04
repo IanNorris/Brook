@@ -1427,7 +1427,7 @@ __attribute__((noreturn)) static void KernelMainBody(brook::BootProtocol* bootPr
             // A repair thread runs e2fsck, then the boot script or console.
             if(!brook::UsbSystemRepairPending() || !brook::UsbSystemStartRepair())
                 brook::ShellExecString("set wm\nset vfb none\nkconsole\n");
-        } else brook::ShellExecScript("/boot/INIT.RC");
+        } else brook::ShellExecBootInit();
 #endif
 
         // Start the compositor kernel thread (blits VFBs to physical FB).

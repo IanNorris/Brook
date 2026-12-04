@@ -20,6 +20,10 @@
 #include "process_fs.h"
 #include "vfs.h"
 #include "nv_disp_live.h"
+#include "nv_glass_vblank_control.h"
+#include "bridge_reply.h"
+#include "tsc_clock.h"
+#include "net.h"
 #include "boot_features.h"
 #include "nv_glass_layout.h"
 #include "intel_bdw_buffer.h"
@@ -165,6 +169,134 @@ bool DesktopBootRendererAuthorized(Process* proc)
 static uint64_t g_nvRendererOwner;
 static uint64_t g_nvRendererAttachedTick, g_nvRendererDetachedTick;
 static bool g_nvRendererEverAttached;
+static SpinLock g_vblankClockLock;
+static NvGlassVblankControl g_vblankClock;
+constexpr char kVblankClockFlag[] = "nv-glass-vblank-clock";
+
+bool DesktopVblankPinBootConsumer(uint64_t incarnation)
+{
+    SpinLockAcquire(&g_vblankClockLock);
+    const bool pinned = g_vblankClock.Pin(incarnation);
+    SpinLockRelease(&g_vblankClockLock);
+    return pinned;
+}
+
+void DesktopVblankRevokeBootConsumer(uint64_t incarnation)
+{
+    SpinLockAcquire(&g_vblankClockLock);
+    g_vblankClock.Revoke(incarnation);
+    SpinLockRelease(&g_vblankClockLock);
+}
+
+static bool VblankClockSupported()
+{
+    return NvDispGlassBootEnabled() && !NvDispRmBoot();
+}
+
+bool DesktopVblankClockCommand(const char* command)
+{
+    constexpr char verb[] = "vblank-clock";
+    const unsigned len = sizeof(verb) - 1;
+    if (strncmp(command, verb, len) || (command[len] && command[len] != ' ')) return false;
+    command += len;
+    while (*command == ' ') ++command;
+    const bool on = !strcmp(command, "on");
+    const bool off = !strcmp(command, "off");
+    if (*command && !on && !off && strcmp(command, "status")) {
+        DebugChannelSend("{\"error\":\"expected vblank-clock on|off|status\"}\n");
+        return true;
+    }
+
+    const bool supported = VblankClockSupported();
+    const auto boot = BootFeatureOverride(kVblankClockFlag, features::Platform::Nvidia);
+    const bool bootOn = features::Matches(boot, "on");
+    SpinLockAcquire(&g_vblankClockLock);
+    const uint64_t display = CompositorPublishedDisplayGeneration();
+    if (supported && (on || off)) g_vblankClock.Set(on, bootOn);
+    const auto clock = g_vblankClock;
+    SpinLockRelease(&g_vblankClockLock);
+    const uint64_t nowUs = ElapsedClockNs() / 1000;
+    const bool ack = clock.acknowledged && clock.Current(clock.accepted, clock.consumer, display) &&
+                     (clock.accepted.state == BROOK_GPU_NV_VBLANK_CLOCK_OFF || clock.Fresh(nowUs));
+    BridgeReplyBuffer<DebugChannelSend> reply;
+    reply.text("{");
+    reply.field("supported", supported);
+    reply.text(",");
+    reply.field("requested", clock.Requested(bootOn));
+    reply.text(",");
+    reply.field("transient", clock.overridden);
+    reply.text(",");
+    reply.field("epoch", clock.epoch);
+    reply.text(",");
+    reply.field("consumer", clock.consumer);
+    reply.text(",");
+    reply.field("provider", clock.provider);
+    reply.text(",");
+    reply.field("display", display);
+    reply.text(",\"status\":");
+    reply.quoted(!supported ? "unsupported" : !ack ? "pending" :
+                 clock.accepted.state == BROOK_GPU_NV_VBLANK_CLOCK_OFF ? "off" : "on");
+    reply.text("}\n");
+    reply.send();
+    return true;
+}
+
+static int64_t NvVblankClockCtl(uint64_t arg, bool ack)
+{
+    if (!VblankClockSupported()) return -ENODEV;
+    auto* proc = ProcessCurrent();
+    if (!proc || !proc->fds) return -ESRCH;
+    KernelOperationGuard operation(proc);
+    const bool bootWayland = !proc->isThread &&
+        (!strcmp(proc->exePath, "/boot/bin/WAYLANDD") || !strcmp(proc->exePath, "/BOOT/BIN/WAYLANDD"));
+    if (!DesktopBootGpuServiceAuthorized(proc, bootWayland)) return -EPERM;
+    const uint64_t owner = proc->incarnation;
+    const auto boot = BootFeatureOverride(kVblankClockFlag, features::Platform::Nvidia);
+    const bool bootOn = features::Matches(boot, "on");
+    BrookGpuNvVblankClock clock{};
+    if (ack && !CopyFromUser(&clock, arg, sizeof(clock))) return -EFAULT;
+
+    const uint64_t nowUs = ack ? ElapsedClockNs() / 1000 : 0;
+    SpinLockAcquire(&g_vblankClockLock);
+    const uint64_t display = CompositorPublishedDisplayGeneration();
+    if (!owner || g_vblankClock.consumer != owner) {
+        SpinLockRelease(&g_vblankClockLock);
+        return -EPERM;
+    }
+    if (ack) {
+        const bool accepted = g_vblankClock.Acknowledge(clock, owner, display, bootOn, nowUs);
+        const bool applyBoot = accepted && !g_vblankClock.overridden;
+        SpinLockRelease(&g_vblankClockLock);
+        if (applyBoot && (bootOn || boot.data)) BootFeatureApplied(kVblankClockFlag);
+        return accepted ? 0 : -116; // ESTALE
+    }
+    clock.epoch = g_vblankClock.epoch;
+    clock.provider = g_vblankClock.provider;
+    clock.display = display;
+    const bool requested = g_vblankClock.Requested(bootOn);
+    SpinLockRelease(&g_vblankClockLock);
+
+    clock.state = BROOK_GPU_NV_VBLANK_CLOCK_OFF;
+    if (requested) {
+        clock.state = BROOK_GPU_NV_VBLANK_CLOCK_WAITING;
+        if (clock.provider && clock.display) {
+            const int64_t sample = NvGlassVblankPhase(clock.phase, &clock);
+            if (!sample) clock.state = BROOK_GPU_NV_VBLANK_CLOCK_READY;
+            else if (sample == -EAGAIN) clock.state = BROOK_GPU_NV_VBLANK_CLOCK_BUSY;
+        }
+    } else {
+        // A busy renderer cannot delay the consumer's transition to free-run.
+        (void)NvGlassVblankPhase(clock.phase, &clock);
+    }
+    const bool copied = CopyToUser(arg, &clock, sizeof(clock));
+    SpinLockAcquire(&g_vblankClockLock);
+    const bool current = g_vblankClock.Current(clock, owner, CompositorPublishedDisplayGeneration());
+    if (current) g_vblankClock.Offer(clock, copied);
+    SpinLockRelease(&g_vblankClockLock);
+    if (!copied) return -EFAULT;
+    return current ? 0 : -EAGAIN;
+}
+
 DesktopNvRendererHistory DesktopNvRendererState()
 {
     return {__atomic_load_n(&g_nvRendererOwner, __ATOMIC_ACQUIRE) != 0,
@@ -185,7 +317,12 @@ void DesktopNvRendererRevoke(uint64_t owner)
 {
     if (DesktopNvRendererOwnedBy(owner)) {
         const uint64_t departing = owner;
-        if (__atomic_compare_exchange_n(&g_nvRendererOwner, &owner, 0, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        SpinLockAcquire(&g_vblankClockLock);
+        const bool released = __atomic_compare_exchange_n(&g_nvRendererOwner, &owner, 0, false,
+                                                           __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+        if (released) g_vblankClock.Provider(false);
+        SpinLockRelease(&g_vblankClockLock);
+        if (released) {
             // The CPU path may present for a bounded recovery window (glass_cpu_policy.h).
             __atomic_store_n(&g_nvRendererDetachedTick, ApicTickCount(), __ATOMIC_RELEASE);
             KLog("glass: renderer detached; CPU presenter recovery window %u ms",unsigned(kGlassRecoveryMs));
@@ -210,8 +347,12 @@ static int64_t NvRendererHandoff(uint64_t op,uint64_t arg,uint64_t policySerial)
         if (NvDispRmBoot()) return -ENODEV;
         if (!CompositorNvGlassAttachReady()) return -EAGAIN;
         uint64_t empty = 0;
-        if (!__atomic_compare_exchange_n(&g_nvRendererOwner, &empty, owner, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)
-            && empty != owner) {
+        SpinLockAcquire(&g_vblankClockLock);
+        const bool claimed = __atomic_compare_exchange_n(&g_nvRendererOwner, &empty, owner, false,
+                                                         __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+        if (claimed) g_vblankClock.Provider(true);
+        SpinLockRelease(&g_vblankClockLock);
+        if (!claimed && empty != owner) {
             NvGlassLogRefusal(NvGlassRefusal::Owner,NvGlassStage::Attach,-16,NvGlassHeads);
             return -16;
         }
@@ -358,6 +499,10 @@ static int64_t NvRendererHandoff(uint64_t op,uint64_t arg,uint64_t policySerial)
     return CompositorPresentNvGlass(owner, wire.display, source->handle, wire.width, wire.height,
                                     wire.stride, 0, 0, regional?&damage:nullptr,NvGlassAnyOutput,0,0,policyMarker,drewBlur,policySerial);
 }
+#else
+bool DesktopVblankPinBootConsumer(uint64_t) { return false; }
+void DesktopVblankRevokeBootConsumer(uint64_t) {}
+bool DesktopVblankClockCommand(const char*) { return false; }
 #endif
 
 int64_t sys_brook_gpu_handoff_ctl(uint64_t op,uint64_t arg,uint64_t a,uint64_t b,uint64_t c,uint64_t d)
@@ -377,6 +522,8 @@ int64_t sys_brook_gpu_handoff_ctl(uint64_t op,uint64_t arg,uint64_t a,uint64_t b
     if (op == BROOK_GPU_HANDOFF_NV_IMPORT_CACHE)
         return arg || a || b || c || d ? -EINVAL : NvAuxSharedLock()->ImportCacheEnabled();
     if (op == BROOK_GPU_HANDOFF_NV_VBLANK_PHASE) {
+        if (a == BROOK_GPU_NV_VBLANK_CLOCK_V1 && b <= BROOK_GPU_NV_VBLANK_CLOCK_ACK && !c && !d)
+            return NvVblankClockCtl(arg, b == BROOK_GPU_NV_VBLANK_CLOCK_ACK);
         if (a || b || c || d) return -EINVAL;
         constexpr char flag[] = "nv-glass-vblank-clock";
         const auto request = BootFeatureOverride(flag, features::Platform::Nvidia);

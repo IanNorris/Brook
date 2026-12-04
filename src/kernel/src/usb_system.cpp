@@ -630,7 +630,7 @@ void RepairWorker(void*) {
     if(!ShutdownLaunchAllowed())return;
     if(mounted) {
         UsbSystemPrepareDesktopHome();
-        const int script=ShellExecScript("/boot/INIT.RC");
+        const int script=ShellExecBootInit();
         if(script)KPrintf("usb-system: boot script failed after repair (%d)\n",script);
     } else ShellExecString("set wm\nset vfb none\nkconsole\n");
 }

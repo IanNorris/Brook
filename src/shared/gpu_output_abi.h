@@ -279,3 +279,18 @@ struct BrookGpuNvVblankPhase {
     uint64_t observedUs, phaseUs;
     uint32_t periodUs, reserved;
 };
+
+/* Op 50 with a=1, c=d=0. b selects query (output) or acknowledge (input).
+ * a=b=c=d=0 still transfers only the original 24-byte phase above. */
+#define BROOK_GPU_NV_VBLANK_CLOCK_V1 1
+#define BROOK_GPU_NV_VBLANK_CLOCK_QUERY 0
+#define BROOK_GPU_NV_VBLANK_CLOCK_ACK 1
+#define BROOK_GPU_NV_VBLANK_CLOCK_OFF 0
+#define BROOK_GPU_NV_VBLANK_CLOCK_WAITING 1
+#define BROOK_GPU_NV_VBLANK_CLOCK_READY 2
+#define BROOK_GPU_NV_VBLANK_CLOCK_BUSY 3
+struct BrookGpuNvVblankClock {
+    uint64_t epoch, provider, display;
+    uint32_t state, reserved;
+    struct BrookGpuNvVblankPhase phase;
+};

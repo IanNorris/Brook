@@ -72,7 +72,7 @@
 #include "gpu_buffer_abi.h"
 #include "gpu_window_source_abi.h"
 #include "gpu_window_channel.h"
-#include "nv_glass_vblank_phase.h"
+#include "nv-vblank-clock.h"
 #include "intel-tiling.h"
 #include "intel_pending_drain.h"
 #include "wm-window-state.h"
@@ -1278,7 +1278,7 @@ static int frame_clock_delay_ms(uint64_t *deadline,uint64_t now_us){
     return (int)((next-now_us+999)/1000);
 }
 static int g_glass_vblank_clock;
-static int frame_clock_next_ms(uint64_t now_us)
+static int frame_clock_legacy_ms(uint64_t now_us)
 {
     static struct BrookGpuNvVblankPhase phase;
     static uint64_t glass_deadline_us;
@@ -1305,6 +1305,58 @@ static int frame_clock_next_ms(uint64_t now_us)
     g_glass_vblank_clock = 0;
     return frame_clock_delay_ms(&g_frame_deadline_us, now_us);
 }
+static struct nv_vblank_clock g_vblank_clock;
+static int frame_clock_next_ms(uint64_t dispatched_us)
+{
+    uint64_t now_us = g_now_us();
+    struct nv_vblank_clock *clock = &g_vblank_clock;
+    if (clock->abi == NV_CLOCK_LEGACY) return frame_clock_legacy_ms(now_us);
+    if (clock->abi == NV_CLOCK_UNSUPPORTED) return frame_clock_delay_ms(&g_frame_deadline_us, now_us);
+
+    const int was_glass = clock->glass;
+    if (now_us >= clock->poll_after_us) {
+        struct BrookGpuNvVblankClock sample = {0};
+        const int result = syscall(BROOK_SYS_GPU_HANDOFF_CTL, BROOK_GPU_HANDOFF_NV_VBLANK_PHASE,
+                                   &sample, BROOK_GPU_NV_VBLANK_CLOCK_V1,
+                                   BROOK_GPU_NV_VBLANK_CLOCK_QUERY, 0, 0);
+        nv_clock_probe_result(clock, result < 0 ? errno : 0);
+        if (clock->abi == NV_CLOCK_LEGACY) return frame_clock_legacy_ms(now_us);
+        if (clock->abi == NV_CLOCK_UNSUPPORTED) return frame_clock_delay_ms(&g_frame_deadline_us, now_us);
+        now_us = g_now_us();
+        if (!result && !sample.reserved && sample.state <= BROOK_GPU_NV_VBLANK_CLOCK_BUSY) {
+            const int delay = nv_clock_sample(clock, &sample, dispatched_us, now_us);
+            if (delay) {
+                g_frame_deadline_us = clock->glass_deadline_us;
+                g_glass_vblank_clock = 1;
+                return delay;
+            }
+        } else {
+            nv_clock_failed_sample(clock, now_us);
+        }
+    }
+    g_glass_vblank_clock = 0;
+    return nv_clock_free_run_ms(&g_frame_deadline_us, dispatched_us, now_us,
+                                FRAME_CLOCK_PERIOD_US, was_glass);
+}
+
+static void frame_clock_rearm(uint64_t dispatched_us)
+{
+    const int delay = frame_clock_next_ms(dispatched_us);
+    if (wl_event_source_timer_update(g_frame_timer, delay)) {
+        g_glass_vblank_clock = 0;
+        nv_clock_failed_sample(&g_vblank_clock, g_now_us());
+        return;
+    }
+    if (!nv_clock_ack_pending(&g_vblank_clock)) return;
+    if (!syscall(BROOK_SYS_GPU_HANDOFF_CTL, BROOK_GPU_HANDOFF_NV_VBLANK_PHASE,
+                 &g_vblank_clock.current, BROOK_GPU_NV_VBLANK_CLOCK_V1,
+                 BROOK_GPU_NV_VBLANK_CLOCK_ACK, 0, 0)) {
+        g_vblank_clock.acknowledged = 1;
+    } else {
+        /* Resample before retrying an unaccepted receipt. */
+        g_vblank_clock.poll_after_us = 0;
+    }
+}
 static void output_refresh_due(uint32_t now);
 static void cursor_shape_refresh(uint32_t now);
 static const char *stamp_xpace_name(int reason){
@@ -1321,6 +1373,7 @@ static void stamps_poll(void){
 static void stamps_exit(void){brook_frame_stamps_close(&g_stamps);}
 static int frame_clock_tick(void *unused) {
     (void)unused;
+    const uint64_t dispatched_us = g_now_us();
     stamps_poll();
     STAMP("{\"ev\":\"tick\",\"t\":%llu,\"due\":%llu}",(unsigned long long)brook_frame_stamps_now(),
         (unsigned long long)g_frame_deadline_us*1000ull);
@@ -1352,7 +1405,7 @@ static int frame_clock_tick(void *unused) {
         }
     }
     xpace_window_log(now);
-    wl_event_source_timer_update(g_frame_timer, frame_clock_next_ms(g_now_us()));
+    frame_clock_rearm(dispatched_us);
     return 0;
 }
 /* Why a surface's committed frame callbacks are not being sent: the same

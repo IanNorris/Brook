@@ -538,6 +538,11 @@ set_tests_properties(test_gpu_capture_queue PROPERTIES TIMEOUT 20)
 add_host_test(test_ready_latency)
 add_host_test(test_nv_glass_refusal)
 target_compile_options(test_nv_glass_refusal PRIVATE "-iquote${BROOK_ROOT}/src/kernel/src")
+add_host_test(test_nv_glass_vblank_control)
+target_compile_options(test_nv_glass_vblank_control PRIVATE
+    "-iquote${BROOK_ROOT}/src/kernel/src"
+    "-iquote${BROOK_ROOT}/src/shared"
+    "-iquote${BROOK_ROOT}/tools/waylandd-pkg")
 target_compile_options(test_ready_latency PRIVATE "-iquote${BROOK_ROOT}/src/kernel/src")
 set_tests_properties(test_ready_latency PROPERTIES TIMEOUT 15)
 add_host_test(test_sched_run_probe)

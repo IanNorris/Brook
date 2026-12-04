@@ -252,6 +252,7 @@ void CompositorMarkDirty();
 // Region mode is internal-only: callers must additionally establish that the
 // retained base and region cover all scene changes before exposing it.
 uint64_t CompositorDisplayGeneration();
+uint64_t CompositorPublishedDisplayGeneration();
 struct CompositorBackdropInfo {uint64_t display,generation;uint32_t width,height;};
 bool CompositorGetBackdropInfo(CompositorBackdropInfo* out);
 bool CompositorReadBackdropSpan(const CompositorBackdropInfo& expected,uint32_t y,uint32_t left,uint32_t count,uint32_t* out);

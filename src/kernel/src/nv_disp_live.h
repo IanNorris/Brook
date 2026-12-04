@@ -7,6 +7,7 @@
 
 struct BrookGpuNvFlipLog;
 struct BrookGpuNvVblankPhase;
+struct BrookGpuNvVblankClock;
 
 namespace brook {
 // Handles "bridge hardware nv-disp <verb>"; false if the command is not ours.
@@ -62,7 +63,8 @@ bool NvGlassRetainedCurrent(uint32_t head,uint64_t owner,uint64_t display,uint64
 // Frame stamps: copy the head's flip-completion records after log.cursor (see
 // BROOK_GPU_HANDOFF_NV_FLIP_LOG). -11 when the nv-aux lock stays busy, -22 bad head.
 int64_t NvGlassFlipLog(struct ::BrookGpuNvFlipLog& log);
-int64_t NvGlassVblankPhase(struct ::BrookGpuNvVblankPhase& phase);
+int64_t NvGlassVblankPhase(struct ::BrookGpuNvVblankPhase& phase,
+                           const struct ::BrookGpuNvVblankClock* clock = nullptr);
 int64_t NvGlassPresent(uint32_t head, void* prime, uint32_t width, uint32_t height,
                        uint32_t stride, const OutputRect& rect, uint64_t epoch, bool fullscreenCopy,
                        const NvGlassDamageUpdate* damage,uint64_t fullscreenModifier,uint64_t policyMarker=0,uint64_t policyMaterial=0);

@@ -23,8 +23,9 @@ static inline int BrookNvVblankPhase(struct BrookGpuNvVblankPhase *out, uint64_t
 
 /* Use a fresh measured phase, skipping missed periods. A small phase
  * correction cannot schedule twice for the same refresh. */
-static inline int BrookNvVblankDelayMs(const struct BrookGpuNvVblankPhase *phase,
-                                       uint64_t *deadlineUs, uint64_t nowUs)
+static inline int BrookNvVblankDelayAfterMs(const struct BrookGpuNvVblankPhase *phase,
+                                            uint64_t *deadlineUs, uint64_t nowUs,
+                                            uint64_t notBeforeUs)
 {
     const uint64_t period = phase->periodUs;
     if (phase->reserved || period < 4000 || period > 50000 ||
@@ -34,8 +35,15 @@ static inline int BrookNvVblankDelayMs(const struct BrookGpuNvVblankPhase *phase
     uint64_t after = nowUs;
     if (*deadlineUs && *deadlineUs <= nowUs && nowUs - *deadlineUs < period / 2)
         after = *deadlineUs + period / 2;
+    if (notBeforeUs > after) after = notBeforeUs;
     const uint64_t since = after - phase->phaseUs;
     const uint64_t next = after + period - since % period;
     *deadlineUs = next;
     return (int)((next - nowUs + 999) / 1000);
+}
+
+static inline int BrookNvVblankDelayMs(const struct BrookGpuNvVblankPhase *phase,
+                                      uint64_t *deadlineUs, uint64_t nowUs)
+{
+    return BrookNvVblankDelayAfterMs(phase, deadlineUs, nowUs, nowUs);
 }

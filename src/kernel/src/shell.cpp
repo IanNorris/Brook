@@ -13,6 +13,7 @@
 
 #include "shell.h"
 #include "gpu_window_peer_retirement.h"
+#include "nv_glass_vblank_control.h"
 #include "shutdown.h"
 #include "memory/oom_recovery.h"
 #include "exec_image.h"
@@ -634,12 +635,19 @@ static bool PeekShebang(const char* path, char* outInterp, uint32_t interpSize,
 // `run --strace-klog`: consumed by the next SpawnProcess (thread_diag.h).
 static bool g_spawnStraceKlog = false;
 
+enum class BootScriptOrigin { None, System, GuardedDesktop };
+
+static bool VblankBootExecutable(const char* path)
+{
+    return StrEq(path, "/boot/bin/WAYLANDD") || StrEq(path, "/BOOT/BIN/WAYLANDD");
+}
+
 static int SpawnProcess(const char* path, int argc, const char* const* argv,
                              uint32_t uidOverride = CredentialUnchanged,
                              uint32_t gidOverride = CredentialUnchanged,
                              bool strace = false, bool straceErrors = false,
                              bool quiet = false, bool trackLaunch = true, bool service = false,
-                             bool consoleOutput = false, bool guardedDesktopBoot = false,
+                             bool consoleOutput = false, BootScriptOrigin boot = BootScriptOrigin::None,
                              const char* initialPath = nullptr)
 {
     if(!ShutdownLaunchAllowed()) {
@@ -826,10 +834,13 @@ static int SpawnProcess(const char* path, int argc, const char* const* argv,
     ++g_spawnCount;
     // Only direct launches from the admitted boot script can mint the provider
     // pin. A later shell command, fork, or arbitrary executable cannot claim it.
-    if (guardedDesktopBoot && service && uid == DesktopUid &&
+    if (boot == BootScriptOrigin::GuardedDesktop && service && uid == DesktopUid &&
         (StrEq(executablePath, "/boot/INTLWL.ELF") || StrEq(executablePath, "/BOOT/INTLWL.ELF")) &&
         GpuWindowPinBootProvider(proc->incarnation))
         KPrintf("gpu-window: pinned boot provider pid=%u incarnation=%lu\n", proc->pid, proc->incarnation);
+    if (boot != BootScriptOrigin::None && service && uid == DesktopUid &&
+        VblankBootExecutable(executablePath) && DesktopVblankPinBootConsumer(proc->incarnation))
+        KPrintf("glass-vblank: pinned boot waylandd pid=%u incarnation=%lu\n", proc->pid, proc->incarnation);
     SchedulerAddProcess(proc);
     return pid;
 }
@@ -977,7 +988,7 @@ static void WallpaperLoaderThread(void* /*arg*/)
     }
 }
 
-static int ExecCommand(int argc, const char* const* argv, bool guardedDesktopBoot = false)
+static int ExecCommand(int argc, const char* const* argv, BootScriptOrigin boot = BootScriptOrigin::None)
 {
     if (argc == 0) return 0;
 
@@ -1429,11 +1440,12 @@ static int ExecCommand(int argc, const char* const* argv, bool guardedDesktopBoo
                 newArgv[i] = effArgv[i];
             return SpawnProcess(shebangPath, effArgc, newArgv, uidOverride, gidOverride,
                                 strace, straceErrors, quiet, !runOnce, service, consoleOutput,
-                                false, resolved);
+                                BootScriptOrigin::None, resolved);
         }
         return SpawnProcess(shebangPath, effArgc, effArgv, uidOverride, gidOverride,
                             strace, straceErrors, quiet, !runOnce, service, consoleOutput,
-                            guardedDesktopBoot && StrEq(argv[pathIdx], "/boot/INTLWL.ELF"), resolved);
+                            (StrEq(argv[pathIdx], "/boot/INTLWL.ELF") || VblankBootExecutable(argv[pathIdx]))
+                                ? boot : BootScriptOrigin::None, resolved);
     }
 
     // Built-in: wait — block until all user processes finish
@@ -2105,7 +2117,7 @@ Process* ShellCreateDebugJob(int argc, const char* const* argv, const char* cwd,
     return proc;
 }
 
-static int ExecScript(const char* path, bool guardedDesktopBoot)
+static int ExecScript(const char* path, BootScriptOrigin boot)
 {
     ShellDispatchGuard dispatch;
     Vnode* vn = VfsOpen(path, 0);
@@ -2140,7 +2152,7 @@ static int ExecScript(const char* path, bool guardedDesktopBoot)
         int argc = ParseLine(line, argv, MAX_ARGS);
         if (argc > 0)
         {
-            const int status = ExecCommand(argc, argv, guardedDesktopBoot);
+            const int status = ExecCommand(argc, argv, boot);
             if (status >= 0) continue;
             const bool driver = argc >= 2 && StrEq(argv[0], "modload");
             const bool policy = argc >= 2 && StrEq(argv[0], "sched") &&
@@ -2162,12 +2174,17 @@ static int ExecScript(const char* path, bool guardedDesktopBoot)
 
 int ShellExecScript(const char* path)
 {
-    return ExecScript(path, false);
+    return ExecScript(path, BootScriptOrigin::None);
+}
+
+int ShellExecBootInit()
+{
+    return ExecScript("/boot/INIT.RC", BootScriptOrigin::System);
 }
 
 int ShellExecGuardedDesktop()
 {
-    return ExecScript("/boot/INIT.RC", true);
+    return ExecScript("/boot/INIT.RC", BootScriptOrigin::GuardedDesktop);
 }
 
 int ShellExecString(const char* script)

@@ -24,6 +24,7 @@
 #include "glass_cpu_policy.h"
 #include "klog.h"
 #include "desktop_capture_access.h"
+#include "nv_glass_vblank_control.h"
 #endif
 #include "wm_capture_protection.h"
 #include "pid_namespace.h"
@@ -180,6 +181,8 @@ static uint32_t           g_deskHeight = 0;
 // g_publishedPhysDims is the desktop; g_publishedGopDims the firmware framebuffer.
 static uint64_t           g_publishedPhysDims = 0;
 static uint64_t           g_publishedGopDims = 0;
+// Pacing needs the identity only, without taking the scanout-copy mutex.
+static uint64_t           g_publishedDisplayGeneration = 0;
 static uint32_t           g_physFbStride = 0; // in pixels
 
 // Double-buffer: compose into cached RAM, then bulk-copy to MMIO FB.
@@ -1399,6 +1402,7 @@ static void PublishPhysDims(uint32_t width, uint32_t height)
 {
     const uint64_t packed = (uint64_t(height) << 32) | width;
     __atomic_store_n(&g_publishedPhysDims, packed, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_publishedDisplayGeneration, g_physFb ? g_displayGeneration : 0, __ATOMIC_RELEASE);
 }
 // The firmware framebuffer, which is also the desktop until a second output joins.
 static void PublishFramebufferDims(uint32_t width, uint32_t height)
@@ -6431,6 +6435,11 @@ void CompositorMarkDirty()
     __atomic_store_n(&g_needsFullRepaint, true, __ATOMIC_RELEASE);
 }
 
+uint64_t CompositorPublishedDisplayGeneration()
+{
+    return __atomic_load_n(&g_publishedDisplayGeneration, __ATOMIC_ACQUIRE);
+}
+
 uint64_t CompositorDisplayGeneration()
 {
     CompositorMutexGuard geometry(&g_scanoutMappingLock);
@@ -7089,7 +7098,10 @@ void CompositorUnregisterProcess(Process* proc)
 {
     if (!proc) return;
 #if defined(BROOK_NV_DISPLAY) && !defined(BROOK_HOST_TEST)
-    if (!proc->isThread) DesktopNvRendererRevoke(proc->incarnation);
+    if (!proc->isThread) {
+        DesktopVblankRevokeBootConsumer(proc->incarnation);
+        DesktopNvRendererRevoke(proc->incarnation);
+    }
 #endif
     // If this process was the global input grabber, drop the reference so
     // we don't post-mortem push events into freed memory.

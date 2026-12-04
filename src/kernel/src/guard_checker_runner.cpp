@@ -629,7 +629,7 @@ void Worker(void* arg) {
                 KPuts("GUARD_JOURNAL_DESKTOP_PASS\n");
                 if(desktopScript) {
                     GuardTestPrepareDesktopHome();
-                    const int scriptResult=ShellExecScript("/boot/INIT.RC");
+                    const int scriptResult=ShellExecBootInit();
                     KPrintf("GUARD_JOURNAL_NORMAL_SCRIPT status=%d\n",scriptResult);
                 }
                 if(desktopPanic)KernelPanic("guarded desktop handoff panic");

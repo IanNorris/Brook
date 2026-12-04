@@ -1,4 +1,5 @@
 #include "nv_glass_vblank_phase.h"
+#include "nv_glass_vblank_control.h"
 #include "nv_bar1_pool.h"
 // RTX 2080 display step 3: the gated live path for nv_disp_runner.h.
 // `bridge hardware nv-disp plan|preflight|noop|flip|continue|abort|status`.
@@ -1689,11 +1690,23 @@ bool NvGlassIsSecondary(const OutputBackendOps* backend){
     return backend==&g_head1Ops;
 }
 
-int64_t NvGlassVblankPhase(::BrookGpuNvVblankPhase& phase)
+int64_t NvGlassVblankPhase(::BrookGpuNvVblankPhase& phase, const ::BrookGpuNvVblankClock* clock)
 {
     NvAuxLock* lock = NvAuxSharedLock();
     if (!NvAuxTryAcquire(lock)) return -11; // EAGAIN
     auto& flipper = g_driver.f[0];
+    static BrookGpuNvVblankClock sampled{};
+    if (clock && (sampled.epoch != clock->epoch || sampled.provider != clock->provider ||
+                  sampled.display != clock->display)) {
+        sampled = *clock;
+        flipper.flipRasterUs = 0; // only a later flip may contribute to this generation
+    }
+    if (clock && clock->state == BROOK_GPU_NV_VBLANK_CLOCK_OFF) {
+        flipper.sampleVblankPhase = false;
+        flipper.flipRasterUs = 0;
+        NvAuxRelease(lock);
+        return 0;
+    }
     flipper.sampleVblankPhase = true;
     bool valid = false;
     if (NvGlassReadyLocked(0) && flipper.flipLogN) {
@@ -2598,6 +2611,7 @@ bool NvDispHandle(const char* command){
         DebugChannelSend("{\"nv_disp\":\"error\",\"msg\":\"Expected driver status [live]\"}\n");
         return true;
     }
+    if(DesktopVblankClockCommand(rest))return true;
     if(strcmp(rest,"link-watch")==0){DpWatchStatus();return true;}
     if(strncmp(rest,"relink",6)==0&&(rest[6]==0||rest[6]==' ')){DpRelinkVerb(rest+6);return true;}
     // Read-only and self-locking: before the lazy Configure below.

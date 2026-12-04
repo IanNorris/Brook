@@ -7,6 +7,7 @@
 
 #include "pid_namespace.h"
 #include "gpu_window_peer_retirement.h"
+#include "nv_glass_vblank_control.h"
 #include "syscall.h"
 #include "busybox_applets.h"
 #include "desktop_steam_environment.h"
@@ -438,6 +439,7 @@ resolve_path:
     // Crossing the exec commit point never carries boot-service authority
     // into the next image, even on a re-exec of the original pathname.
     GpuWindowRevokeBootProvider(proc->incarnation);
+    DesktopVblankRevokeBootConsumer(proc->incarnation);
 
     // --- Replace the process image ---
     uint64_t newStackPtr = 0;
