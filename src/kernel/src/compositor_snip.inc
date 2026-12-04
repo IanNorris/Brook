@@ -118,6 +118,7 @@ void SnipToastShow(bool ok, const char* title, const char* detail, const char* p
     g_snip.toastFiles = ok && path && !g_snip.toastPhotos && WmProgramAvailable(WmFilesProgram);
     g_snip.toast.Show(ApicTickCount());
     g_snip.toastHiding = false;
+    KPrintf("snip: toast shown (%s), %u ms\n", title, unsigned(SnipMotion::ToastMs));
     ++g_snip.toastRevision;
     CompositorMarkDirty();
 }
@@ -602,6 +603,7 @@ static bool SnipToastActivate(SnipToastPart part, uint64_t now) {
     case SnipToastLaunch::OpenFolder: launched = SnipOpenInPhotos(SnipDirectory, true); break;
     }
     if (launched && !g_snip.toastHiding) {
+        KPrintf("snip: toast closed by its action after %lu ms\n", (unsigned long)(now - g_snip.toast.shown));
         g_snip.toastHiding = true;
         g_snip.toastHideStart = now;
         CompositorMarkDirty();
@@ -651,7 +653,12 @@ static void CompositorSnipTick(uint64_t now) {
     }
     if (g_snip.toast.visible) {
         const uint64_t t = SnipTime(g_snip.toast.shown, now);
-        if (!g_snip.toastHiding && g_snip.toast.Expired(t)) { g_snip.toastHiding = true; g_snip.toastHideStart = now; }
+        if (!g_snip.toastHiding && g_snip.toast.Expired(t)) {
+            g_snip.toastHiding = true;
+            g_snip.toastHideStart = now;
+            KPrintf("snip: toast expired after %lu ms shown, %lu counted\n", (unsigned long)(now - g_snip.toast.shown),
+                    (unsigned long)g_snip.toast.Elapsed(t));
+        }
         if (g_snip.toastHiding && SnipTime(g_snip.toastHideStart, now) - g_snip.toastHideStart >= SnipMotion::ToastFadeMs) {
             g_snip.toast.Hide();
             g_snip.toastHiding = false;

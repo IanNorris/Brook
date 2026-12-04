@@ -295,7 +295,8 @@ private:
 // Motion: short and calm, ease-out, nothing bounces.
 // ---------------------------------------------------------------------------
 struct SnipMotion {
-    static constexpr uint32_t FlashMs = 150, FadeMs = 150, ToastMs = 5000, ToastFadeMs = 160;
+    // The screenshot toast stays 10 s (its countdown pauses while hovered).
+    static constexpr uint32_t FlashMs = 150, FadeMs = 150, ToastMs = 10000, ToastFadeMs = 160;
     static constexpr uint32_t DimAlpha = 115;   // black at 45%
     static constexpr uint32_t FlashAlpha = 89;  // white at 35%
     // Cubic ease-out of t/duration, as 0..256.

@@ -185,18 +185,33 @@ static void motion() {
     CHECK(!t.Expired(0) && t.Alpha(0) == 0);
     t.Show(1000);
     CHECK(t.Alpha(1000) == 0 && t.Alpha(1080) > 128 && t.Alpha(1200) == 255);
-    CHECK(!t.Expired(5999) && t.Expired(6000));
+    CHECK(!t.Expired(10999) && t.Expired(11000));
     t.Show(10000);
     t.Hover(true, 12000);                 // paused at 2 s elapsed
     CHECK(t.Elapsed(20000) == 2000 && !t.Expired(20000) && t.Alpha(20000) == 255);
     t.Hover(false, 20000);
-    CHECK(!t.Expired(22999) && t.Expired(23000));
-    CHECK(t.Alpha(22900) < 255 && t.Alpha(22900) > 0 && t.Alpha(23000) == 0);
+    CHECK(!t.Expired(27999) && t.Expired(28000));
+    CHECK(t.Alpha(27900) < 255 && t.Alpha(27900) > 0 && t.Alpha(28000) == 0);
     t.Hide();
-    CHECK(!t.Expired(30000) && t.Alpha(30000) == 0);
+    CHECK(!t.Expired(40000) && t.Alpha(40000) == 0);
 }
 
 static void toast() {
+    // Lifetime: 10 s, the countdown paused while hovered and resumed on leave.
+    {
+        SnipToastTimer t;
+        t.Show(1000);
+        CHECK(!t.Expired(1000 + 9999) && t.Alpha(1000 + 5000) == 255);
+        CHECK(t.Expired(1000 + 10000) && t.Alpha(1000 + 10000) == 0);
+        t.Show(1000);
+        t.Hover(true, 1000 + 4000);               // 4 s counted
+        CHECK(!t.Expired(1000 + 60000) && t.Alpha(1000 + 60000) == 255);
+        t.Hover(false, 1000 + 60000);             // resumes: 6 s left
+        CHECK(t.Elapsed(1000 + 60000) == 4000);
+        CHECK(!t.Expired(1000 + 65999) && t.Expired(1000 + 66000));
+        t.Hide();
+        CHECK(!t.Expired(1000 + 70000) && !t.visible);
+    }
     // Thumbnail on the left, Edit then Open under the text.
     SnipToastHits h{};
     h.panel = {1000, 600, 420, 120};
