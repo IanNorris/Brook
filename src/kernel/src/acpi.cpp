@@ -380,6 +380,23 @@ bool AcpiUniqueDmarCopy(void* out,uint32_t capacity,uint32_t& bytes) {
     if(!found || selected.length>capacity || !g_tables.CopyTable(found,0,out,selected.length))return false;
     bytes=selected.length;return true;
 }
+AcpiTpmTableResult AcpiTpmTablePrefix(bool tpm2,uint8_t* prefix) {
+    if(!g_tables.Initialized())return AcpiTpmTableResult::Absent;
+    const char* signature=tpm2?"TPM2":"TCPA";
+    const uint32_t prefixBytes=tpm2?52:38;
+    uint64_t found=0;
+    for(uint32_t i=0;i<g_tables.RootEntryCount();++i) {
+        AcpiSdtHeader h{};
+        const uint64_t address=g_tables.RootEntry(i,&h);
+        if(!address)return AcpiTpmTableResult::Invalid;
+        if(h.signature[0]!=signature[0] || h.signature[1]!=signature[1] ||
+           h.signature[2]!=signature[2] || h.signature[3]!=signature[3])continue;
+        if(found || h.length<prefixBytes)return AcpiTpmTableResult::Invalid;
+        found=address;
+    }
+    if(!found)return AcpiTpmTableResult::Absent;
+    return g_tables.CopyTable(found,0,prefix,prefixBytes)?AcpiTpmTableResult::Found:AcpiTpmTableResult::Invalid;
+}
 bool AcpiInventoryHeader(uint32_t index,AcpiSdtHeader& header) {
     header={};if(index>=AcpiInventoryCount())return false;
     return (index?g_tables.RootEntry(index-1,&header):g_tables.Dsdt(&header))!=0;
@@ -414,7 +431,9 @@ bool AcpiInventoryRead(uint32_t index,uint32_t offset,void* out,uint32_t bytes,A
          (s[0]=='S' && s[1]=='S' && s[2]=='D' && s[3]=='T') ||
          (s[0]=='F' && s[1]=='A' && s[2]=='C' && s[3]=='P') ||
          (s[0]=='D' && s[1]=='M' && s[2]=='A' && s[3]=='R') ||
-         (s[0]=='W' && s[1]=='D' && s[2]=='A' && s[3]=='T')))return false;
+         (s[0]=='W' && s[1]=='D' && s[2]=='A' && s[3]=='T') ||
+         (s[0]=='T' && s[1]=='P' && s[2]=='M' && s[3]=='2') ||
+         (s[0]=='T' && s[1]=='C' && s[2]=='P' && s[3]=='A')))return false;
     return !bytes || g_tables.CopyTable(address,offset,out,bytes);
 }
 } // namespace brook

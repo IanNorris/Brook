@@ -450,6 +450,7 @@ add_executable(kernel
     src/virtio_blk.cpp
     src/gpt.cpp
     src/acpi.cpp
+    src/tpm.cpp
     src/boot_timing.cpp
     src/apic.cpp
     src/stall_watch.cpp

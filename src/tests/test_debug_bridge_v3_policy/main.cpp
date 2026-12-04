@@ -36,6 +36,9 @@ int main()
     using brook::DebugRoClassify;
     using brook::DebugRoKind;
     assert(DebugRoClassify("bridge hardware caps")==DebugRoKind::Inspect);
+    assert(DebugRoClassify("bridge hardware tpm info")==DebugRoKind::Inspect);
+    assert(DebugRoClassify("bridge hardware tpm info extra")==DebugRoKind::Denied);
+    assert(DebugRoClassify("bridge hardware tpm shutdown")==DebugRoKind::Denied);
     assert(DebugRoClassify("bridge hardware logs 0 64")==DebugRoKind::Inspect);
     assert(DebugRoClassify("bridge hardware pci 0 16")==DebugRoKind::Inspect);
     assert(DebugRoClassify("bridge ui windows 00000000000000000000000000000000")==DebugRoKind::Inspect);

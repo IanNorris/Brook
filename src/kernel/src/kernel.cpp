@@ -43,6 +43,7 @@ namespace brook { void LifecycleChannelConfigure(); void LifecycleChannelStart()
 #include "memory/page_store_probe.h"
 #include "memory/pageable_memory.h"
 #include "acpi.h"
+#include "tpm.h"
 #include "apic.h"
 #include "hard_lockup.h"
 #include "input.h"
@@ -580,6 +581,7 @@ __attribute__((noreturn)) static void KernelMainBody(brook::BootProtocol* bootPr
     // ACPI: parse tables to get LAPIC/IOAPIC addresses.
     bool acpiOk = brook::AcpiInit(bootProtocol->acpi.rsdpPhysical,bootProtocol->memoryMap,bootProtocol->memoryMapCount);
     if(acpiOk)brook::BootTimingCaptureFirmware();
+    brook::TpmDiscover();
     if(acpiOk && efiRuntime.valid) {
         auto probe=[](uint64_t address,brook::KernelAliasMapping& identity) {
             brook::KernelAliasMapping direct{};return brook::VmmInspectKernelAliases(address,identity,direct);

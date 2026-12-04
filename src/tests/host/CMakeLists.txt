@@ -1323,6 +1323,9 @@ target_compile_options(test_acpi_tables PRIVATE -UNDEBUG "-iquote${BROOK_ROOT}/s
     "-iquote${BROOK_ROOT}/src/shared/boot_protocol" "-iquote${BROOK_ROOT}/src/shared"
     "-iquote${BROOK_ROOT}/src/shared/inc_km")
 
+add_host_test(test_tpm_wire)
+target_compile_options(test_tpm_wire PRIVATE -UNDEBUG "-iquote${BROOK_ROOT}/src/kernel/src")
+
 add_host_test(test_acpi_s5_aml)
 target_compile_options(test_acpi_s5_aml PRIVATE "-iquote${BROOK_ROOT}/src/kernel/src")
 

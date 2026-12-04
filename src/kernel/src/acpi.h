@@ -73,7 +73,7 @@ bool AcpiMmioContains(uint64_t address,uint32_t bytes);
 // ownership check. Consumers must never expose caller-selected addresses.
 bool AcpiClassifyBootRange(uint64_t address,uint32_t bytes,BootResourceClassification& result);
 // Read-only firmware inventory: index 0 is DSDT; subsequent indices select
-// validated SSDT, DMAR or WDAT entries. No caller-supplied physical addresses.
+// validated SSDT, DMAR, WDAT, TPM2 or TCPA entries. No caller-supplied physical addresses.
 uint32_t AcpiInventoryCount();
 bool AcpiInventoryRead(uint32_t index,uint32_t offset,void* out,uint32_t bytes,AcpiSdtHeader& header);
 // Copy exactly one checksum-validated DMAR into caller-owned memory. Rejects
@@ -82,6 +82,9 @@ bool AcpiInventoryRead(uint32_t index,uint32_t offset,void* out,uint32_t bytes,A
 bool AcpiInventoryHeader(uint32_t index,AcpiSdtHeader& header);
 // Copy one unique checksum-validated MCFG or DMAR; other signatures refused.
 bool AcpiUniqueTableCopy(const char* signature,void* out,uint32_t capacity,uint32_t& bytes);
+// Copy only the fixed prefix of a unique TPM table. Event-log addresses are not exposed.
+enum class AcpiTpmTableResult : uint8_t { Absent, Found, Invalid };
+AcpiTpmTableResult AcpiTpmTablePrefix(bool tpm2,uint8_t* prefix);
 bool AcpiUniqueDmarCopy(void* out,uint32_t capacity,uint32_t& bytes);
 
 } // namespace brook

@@ -31,6 +31,7 @@
 #include "usb_system.h"
 #include "ssd_install_qemu.h"
 #include "acpi.h"
+#include "tpm.h"
 #include "boot_resource_map.h"
 #include "memory/physical_memory.h"
 #include "hw_inventory.h"
@@ -2517,6 +2518,40 @@ bool DebugHardwareHandleCommand(const char* command,uint32_t length){
     }
 #endif
 #if defined(BROOK_BRIDGE_V3) && !defined(BROOK_HOST_TEST)
+    if (!strcmp(command, "bridge hardware tpm info")) {
+        if (!DebugChannelReplyAuthenticated()) {
+            DebugChannelSend("{\"tpm_error\":\"Authenticated operator required\"}\n");
+            return true;
+        }
+        const auto info = TpmReadInfo();
+        Reply r;
+        r.text("{\"tpm_info_api\":1,\"result\":"); r.quoted(TpmResultName(info.result));
+        r.text(",\"transport\":"); r.quoted(TpmTransportName(info.transport));
+        r.text(",\"tpm2\":"); r.text(info.tpm2 ? "true" : "false");
+        r.text(",\"tcpa\":"); r.text(info.tcpa ? "true" : "false");
+        r.text(","); r.field("start_method", info.startMethod);
+        r.text(","); r.field("control_area", info.controlArea);
+        r.text(","); r.field("locality_mask", info.localityMask);
+        r.text(","); r.field("tcpa_platform_class", info.tcpaPlatformClass);
+        r.text(","); r.field("tpm_rc", info.tpmRc);
+        auto property = [&](const char* name, TpmProperty value) {
+            r.text(","); r.quoted(name); r.text(":");
+            if (value.valid) r.number(value.value); else r.text("null");
+        };
+        property("manufacturer", info.manufacturer);
+        property("firmware_version_1", info.firmware1);
+        property("firmware_version_2", info.firmware2);
+        property("permanent", info.permanent);
+        property("startup_clear", info.startupClear);
+        r.text(",\"in_lockout\":");
+        if (info.permanent.valid) r.text(info.permanent.value & (1u << 9) ? "true" : "false");
+        else r.text("null");
+        property("lockout_counter", info.lockoutCounter);
+        property("max_auth_fail", info.maxAuthFail);
+        property("lockout_interval", info.lockoutInterval);
+        property("lockout_recovery", info.lockoutRecovery);
+        r.text("}\n"); r.send(); return true;
+    }
     constexpr char hardLockupPrefix[] = "bridge hardware hard-lockup last ";
     if (Prefix(command, hardLockupPrefix)) {
         if (!DebugChannelReplyAuthenticated()) {

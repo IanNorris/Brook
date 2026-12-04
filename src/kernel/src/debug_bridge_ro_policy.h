@@ -84,7 +84,7 @@ inline DebugRoKind DebugRoClassify(const char* text)
     if(DebugRoPrefix(text,"bridge guard ") && !DebugRoBootToken(text))return DebugRoKind::Denied;
     constexpr const char* inspection[]{
         "bridge epoch","bridge hardware caps","bridge job caps","bridge ui caps",
-        "bridge status","bridge stats","bridge ro caps",
+        "bridge status","bridge stats","bridge ro caps","bridge hardware tpm info",
         "audio stats","thermal status","thermal history","thermal graph","thermal power",
         "bridge features list","bridge features history","bridge slot status",
         "wait-stats status"

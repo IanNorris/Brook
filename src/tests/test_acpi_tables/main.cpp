@@ -39,6 +39,46 @@ struct Firmware {
     bool init(){return AcpiInit(address(rsdp),&map,1);}
     void noReset(){assert(init());assert(!AcpiGetResetInfo().available);}
 };
+static void TestTpmInventory(Firmware& f) {
+    f.reset();assert(f.init());
+    uint8_t prefix[52]{};
+    assert(AcpiTpmTablePrefix(true,prefix)==AcpiTpmTableResult::Absent);
+    assert(AcpiTpmTablePrefix(false,prefix)==AcpiTpmTableResult::Absent);
+    auto* tpm2=f.memory+20480;
+    auto* tcpa=f.memory+24576;
+    Firmware::header(tpm2,"TPM2",52);
+    Firmware::put64(tpm2+40,0xfed40040);
+    Firmware::put32(tpm2+48,7);
+    Firmware::checksum(tpm2,52,9);
+    Firmware::header(tcpa,"TCPA",50);
+    Firmware::put32(tcpa+38,0xffff);
+    Firmware::put64(tcpa+42,0xdeadbeef); // The reader must not dereference the log address.
+    Firmware::checksum(tcpa,50,9);
+    Firmware::put32(f.xsdt+4,68);
+    Firmware::put64(f.xsdt+52,Firmware::address(tpm2));
+    Firmware::put64(f.xsdt+60,Firmware::address(tcpa));
+    Firmware::checksum(f.xsdt,68,9);
+    assert(f.init());
+    assert(AcpiTpmTablePrefix(true,prefix)==AcpiTpmTableResult::Found);
+    assert(std::memcmp(prefix,tpm2,sizeof(prefix))==0);
+    assert(AcpiTpmTablePrefix(false,prefix)==AcpiTpmTableResult::Found);
+    assert(std::memcmp(prefix,tcpa,38)==0);
+    AcpiSdtHeader header{};
+    assert(AcpiInventoryRead(3,0,prefix,52,header) && std::memcmp(prefix,tpm2,52)==0);
+    assert(AcpiInventoryRead(4,0,prefix,50,header) && std::memcmp(prefix,tcpa,50)==0);
+    assert(!AcpiInventoryRead(4,49,prefix,2,header));
+    tpm2[9]^=1;
+    assert(f.init());
+    assert(AcpiTpmTablePrefix(true,prefix)==AcpiTpmTableResult::Invalid);
+    assert(!AcpiInventoryRead(3,0,prefix,52,header));
+    tpm2[9]^=1;
+    Firmware::put64(f.xsdt+60,Firmware::address(tpm2));
+    Firmware::checksum(f.xsdt,68,9);
+    assert(f.init());
+    assert(AcpiTpmTablePrefix(true,prefix)==AcpiTpmTableResult::Invalid);
+    f.reset();assert(f.init());
+}
+
 static void TestLegacyPower(Firmware& f) {
     f.reset();
     auto* facs=f.memory+20480;
@@ -192,6 +232,7 @@ static void TestDellMadtNormalize(){
 int main(){
     TestDellMadtNormalize();
     Firmware f;assert(f.init());auto reset=AcpiGetResetInfo();assert(reset.available && reset.port==0xcf9 && reset.value==6);
+    TestTpmInventory(f);
     TestLegacyPower(f);
     TestSleepControls(f);
     TestEmbeddedController();
