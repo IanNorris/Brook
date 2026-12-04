@@ -46,6 +46,7 @@
 #define IMAGE_FADE 0.15
 #define SLIDE_FADE 0.40
 #define SLIDE_INTERVAL_MS 4000
+#define SYNC_DEBOUNCE_MS 300 /* folder changes settle (a save is several events) */
 
 /* Markup. Pen colours read on both light and dark screenshots; widths are
  * window px at the moment a stroke starts (stored as image px). */
@@ -76,6 +77,7 @@ typedef struct Photo {
     char *path;
     char *name;
     gint64 mtime;
+    gint64 size;
 } Photo;
 
 typedef struct FullImage {
@@ -115,6 +117,9 @@ typedef struct App {
     GtkWidget *window, *area;
     GPtrArray *photos; /* Photo* */
     char *folder;
+    GFileMonitor *monitor; /* the folder: new, removed and changed images */
+    guint sync_timer;      /* debounces monitor events */
+    int sync_pending;      /* a change arrived during markup: sync when it ends */
     int sort_by_date;
     unsigned gen;
     int current;
@@ -318,7 +323,8 @@ static void full_request(int index)
     FullImage *slot = NULL;
     for (int i = 0; i < FULL_CACHE; ++i) {
         FullImage *f = &app.full[i];
-        if (f->index < 0 || f->gen != app.gen) { slot = f; break; }
+        /* index -2 is a removed image still fading out (folder_sync). */
+        if ((f->index < 0 && f->index != app.shown) || f->gen != app.gen) { slot = f; break; }
         if (f->index == app.shown || f->index == app.current) continue;
         if (!slot || full_distance(f->index) > full_distance(slot->index)) slot = f;
     }
@@ -644,6 +650,8 @@ static void photo_free(gpointer p)
     g_free(ph);
 }
 
+static void folder_watch(const char *folder);
+
 static void open_folder(const char *folder, const char *select_name)
 {
     g_ptr_array_set_size(app.photos, 0);
@@ -662,10 +670,12 @@ static void open_folder(const char *folder, const char *select_name)
             p->path = path;
             p->name = g_strdup(name);
             p->mtime = (gint64)st.st_mtime;
+            p->size = (gint64)st.st_size;
             g_ptr_array_add(app.photos, p);
         }
         g_dir_close(dir);
     }
+    folder_watch(folder);
     g_ptr_array_sort(app.photos, photo_cmp);
     int start = 0;
     for (int i = 0; select_name && i < count(); ++i)
@@ -1474,6 +1484,8 @@ static void enter_markup(void)
     gtk_widget_queue_draw(app.area);
 }
 
+static gboolean sync_due(gpointer data);
+
 static void leave_markup(void)
 {
     if (!app.markup) return;
@@ -1485,6 +1497,7 @@ static void leave_markup(void)
     app.markup = 0;
     app.hover = HIT_NONE;
     set_event_compression(1);
+    if (app.sync_pending && !app.sync_timer) app.sync_timer = g_timeout_add(0, sync_due, NULL);
     update_title();
     poke_controls();
     set_cursor();
@@ -1621,6 +1634,7 @@ static void folder_add(const char *path)
     for (int i = 0; i < count(); ++i) {
         if (strcmp(photo(i)->path, path)) continue;
         photo(i)->mtime = (gint64)st.st_mtime;
+        photo(i)->size = (gint64)st.st_size;
         g_hash_table_remove(app.thumbs, GINT_TO_POINTER(i));
         FullImage *f = full_find(i);
         if (f && !f->pending && i != app.shown && i != app.current) full_clear(f);
@@ -1634,6 +1648,7 @@ static void folder_add(const char *path)
     p->path = g_strdup(path);
     p->name = g_path_get_basename(path);
     p->mtime = (gint64)st.st_mtime;
+    p->size = (gint64)st.st_size;
     g_ptr_array_add(app.photos, p);
     g_ptr_array_sort(app.photos, photo_cmp);
     GHashTable *where = g_hash_table_new(g_direct_hash, g_direct_equal);
@@ -1678,6 +1693,197 @@ static void folder_add(const char *path)
     g_free(old);
     request_around();
     gtk_widget_queue_draw(app.area);
+}
+
+/* Reconciles the list with the folder on disk (from the monitor, debounced):
+ * new images join in sort order, removed ones leave and changed ones decode
+ * again, with the caches remapped as folder_add does. The current image stays
+ * current; if it was removed, the next image (else the previous one) takes
+ * its place, cross-fading from the removed one. Marking up pins the image, so
+ * a change that arrives then waits until markup ends. */
+static void folder_sync(void)
+{
+    if (!app.folder) return;
+    if (app.markup) { app.sync_pending = 1; return; }
+    app.sync_pending = 0;
+    const int n_old = count();
+    GHashTable *by_name = g_hash_table_new(g_str_hash, g_str_equal); /* name -> old Photo* */
+    for (int i = 0; i < n_old; ++i) g_hash_table_insert(by_name, photo(i)->name, photo(i));
+    GPtrArray *next = g_ptr_array_new();
+    GHashTable *stale = g_hash_table_new(g_direct_hash, g_direct_equal); /* old Photo* with new content */
+    int added = 0;
+    GDir *dir = g_dir_open(app.folder, 0, NULL);
+    if (dir) {
+        const char *name;
+        while ((name = g_dir_read_name(dir))) {
+            if (!photos_is_image_name(name)) continue;
+            char *path = g_build_filename(app.folder, name, NULL);
+            struct stat st;
+            if (stat(path, &st) || !S_ISREG(st.st_mode)) { g_free(path); continue; }
+            Photo *p = g_hash_table_lookup(by_name, name);
+            if (p) {
+                g_hash_table_remove(by_name, name);
+                g_free(path);
+                if (p->mtime != (gint64)st.st_mtime || p->size != (gint64)st.st_size) {
+                    p->mtime = (gint64)st.st_mtime;
+                    p->size = (gint64)st.st_size;
+                    g_hash_table_add(stale, p);
+                }
+            } else {
+                p = g_new0(Photo, 1);
+                p->path = path;
+                p->name = g_strdup(name);
+                p->mtime = (gint64)st.st_mtime;
+                p->size = (gint64)st.st_size;
+                ++added;
+            }
+            g_ptr_array_add(next, p);
+        }
+        g_dir_close(dir);
+    }
+    /* What is left in by_name was removed. */
+    const int removed = (int)g_hash_table_size(by_name);
+    if (!added && !removed && !g_hash_table_size(stale)) {
+        g_ptr_array_free(next, TRUE);
+        g_hash_table_destroy(by_name);
+        g_hash_table_destroy(stale);
+        return;
+    }
+    Photo **old = g_new(Photo *, n_old + 1);
+    memcpy(old, app.photos->pdata, (size_t)n_old * sizeof *old);
+    /* Swap the list without freeing the photos that stay. */
+    g_ptr_array_set_free_func(app.photos, NULL);
+    g_ptr_array_set_size(app.photos, 0);
+    g_ptr_array_set_free_func(app.photos, photo_free);
+    for (guint i = 0; i < next->len; ++i) g_ptr_array_add(app.photos, g_ptr_array_index(next, i));
+    g_ptr_array_free(next, TRUE);
+    g_ptr_array_sort(app.photos, photo_cmp);
+    GHashTable *where = g_hash_table_new(g_direct_hash, g_direct_equal);
+    for (int i = 0; i < count(); ++i) g_hash_table_insert(where, photo(i), GINT_TO_POINTER(i + 1));
+    /* New index of old index i, or -1 when it was removed. */
+#define REMAP(i) (GPOINTER_TO_INT(g_hash_table_lookup(where, old[(i)])) - 1)
+#define FRESH(i) (REMAP(i) >= 0 && !g_hash_table_contains(stale, old[(i)]))
+    const int old_current = app.current, old_shown = app.shown;
+    int current = n_old && old_current < n_old ? REMAP(old_current) : -1;
+    for (int i = old_current + 1; current < 0 && i < n_old; ++i) current = REMAP(i);
+    for (int i = old_current - 1; current < 0 && i >= 0 && i < n_old; --i) current = REMAP(i);
+    if (current < 0) current = 0;
+    /* A new generation drops in-flight decodes that carry old indices. */
+    const unsigned old_gen = app.gen++;
+    int fade = 0;
+    for (int i = 0; i < FULL_CACHE; ++i) {
+        FullImage *f = &app.full[i];
+        if (f->index < 0) continue;
+        if (f->gen != old_gen || f->pending || f->index >= n_old) { full_clear(f); continue; }
+        if (FRESH(f->index)) { f->index = REMAP(f->index); f->gen = app.gen; continue; }
+        if (f->index == old_shown && f->full && !fade) {
+            /* The image on screen went away or changed: keep it under an
+             * index no photo has, so begin_show cross-fades from it. */
+            f->index = -2;
+            f->gen = app.gen;
+            fade = 1;
+            continue;
+        }
+        full_clear(f);
+    }
+    GHashTable *thumbs = g_hash_table_new_full(g_direct_hash, g_direct_equal, NULL, thumb_free);
+    GHashTableIter it;
+    gpointer key, value;
+    g_hash_table_iter_init(&it, app.thumbs);
+    while (g_hash_table_iter_next(&it, &key, &value)) {
+        g_hash_table_iter_steal(&it);
+        const int k = GPOINTER_TO_INT(key);
+        Thumb *t = value;
+        if (t->state == THUMB_PENDING || k < 0 || k >= n_old || !FRESH(k)) thumb_free(t);
+        else g_hash_table_insert(thumbs, GINT_TO_POINTER(REMAP(k)), t);
+    }
+    g_hash_table_destroy(app.thumbs);
+    app.thumbs = thumbs;
+    app.current = count() ? current : 0;
+    if (old_shown >= 0 && old_shown < n_old && FRESH(old_shown)) app.shown = REMAP(old_shown);
+    else app.shown = fade ? -2 : -1;
+#undef FRESH
+#undef REMAP
+    /* Keep the strip where it was: only the indices moved. */
+    const double delta = app.current - old_current;
+    app.strip_f += delta;
+    app.strip_target += delta;
+    app.strip_tween.from += delta;
+    app.strip_tween.to += delta;
+    if (!count()) {
+        app.strip_f = app.strip_target = 0;
+        app.strip_moving = 0;
+    }
+    app.hover_thumb = -1;
+    /* The removed photos (left in by_name) are no longer referenced. */
+    g_hash_table_iter_init(&it, by_name);
+    while (g_hash_table_iter_next(&it, &key, &value)) photo_free(value);
+    g_hash_table_destroy(by_name);
+    g_hash_table_destroy(stale);
+    g_hash_table_destroy(where);
+    g_free(old);
+    g_print("BROOK_PHOTOS_SYNC added=%d removed=%d count=%d current=%s\n", added, removed, count(),
+            count() ? photo(app.current)->name : "");
+    update_title();
+    request_around();
+    /* The new current image may already be decoded (a prefetched neighbour). */
+    const FullImage *ready = count() ? full_find(app.current) : NULL;
+    if (ready && !ready->pending && app.shown != app.current) begin_show(app.current);
+    animate();
+}
+
+static gboolean sync_due(gpointer data)
+{
+    (void)data;
+    app.sync_timer = 0;
+    folder_sync();
+    return G_SOURCE_REMOVE;
+}
+
+static int image_event(GFile *file)
+{
+    if (!file) return 0;
+    char *name = g_file_get_basename(file);
+    const int image = name && photos_is_image_name(name);
+    g_free(name);
+    return image;
+}
+
+static void on_folder_changed(GFileMonitor *monitor, GFile *file, GFile *other, GFileMonitorEvent event, gpointer data)
+{
+    (void)monitor;
+    (void)data;
+    if (event == G_FILE_MONITOR_EVENT_ATTRIBUTE_CHANGED || event == G_FILE_MONITOR_EVENT_PRE_UNMOUNT) return;
+    /* Images only; a rename counts when either name is one (atomic saves). */
+    if (!image_event(file) && !image_event(other)) return;
+    if (app.sync_timer) g_source_remove(app.sync_timer);
+    app.sync_timer = g_timeout_add(SYNC_DEBOUNCE_MS, sync_due, NULL);
+}
+
+/* Watches the open folder. GLib uses inotify on Linux and on Brook, and
+ * falls back to polling only where inotify cannot start; the line printed
+ * here says which one is in use. */
+static void folder_watch(const char *folder)
+{
+    if (app.sync_timer) g_source_remove(app.sync_timer);
+    app.sync_timer = 0;
+    app.sync_pending = 0;
+    if (app.monitor) {
+        g_signal_handlers_disconnect_by_func(app.monitor, on_folder_changed, NULL);
+        g_file_monitor_cancel(app.monitor);
+        g_clear_object(&app.monitor);
+    }
+    GFile *dir = g_file_new_for_path(folder);
+    GError *error = NULL;
+    app.monitor = g_file_monitor_directory(dir, G_FILE_MONITOR_WATCH_MOVES, NULL, &error);
+    g_object_unref(dir);
+    if (!app.monitor) {
+        g_printerr("brook-photos: cannot watch %s: %s\n", folder, error ? error->message : "unknown error");
+        g_clear_error(&error);
+        return;
+    }
+    g_signal_connect(app.monitor, "changed", G_CALLBACK(on_folder_changed), NULL);
+    g_printerr("brook-photos: watching %s (%s)\n", folder, G_OBJECT_TYPE_NAME(app.monitor));
 }
 
 typedef struct SaveJob {
@@ -2207,6 +2413,9 @@ static gboolean script_step(gpointer data)
                 app.pan_y = y;
                 clamp_pan(full_find(app.shown));
             }
+        } else if (!strcmp(cmd, "state")) {
+            g_print("BROOK_PHOTOS_STATE count=%d current=%s shown=%d markup=%d strokes=%d\n", count(),
+                    count() ? photo(app.current)->name : "", app.shown, app.markup, app.hist.top);
         } else if (!strcmp(cmd, "hide")) {
             app.force_hidden = 1;
             controls_to(0);
