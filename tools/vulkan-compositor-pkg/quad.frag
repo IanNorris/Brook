@@ -17,7 +17,7 @@ layout(push_constant) uniform Quad {
     ivec4 glassRect; ivec4 atlasRect; uint radius; float rainTime; float rainIntensity; uint rainTuneC;
 } q;
 layout(location=0) out vec4 color;
-const uint STRAIGHT=1u,OPAQUE=2u,OVER_ZERO=4u,FETCH_SAMPLER=8u,FETCH_DIVIDE=16u,READ_DESTINATION=32u;
+const uint STRAIGHT=1u,OPAQUE=2u,OVER_ZERO=4u,FETCH_SAMPLER=8u,FETCH_DIVIDE=16u,READ_DESTINATION=32u,RAIN_MIST_ONLY=64u,CLIENT_BODY=128u,ATLAS_RAIN_VIEW=1024u;
 uint scale8(uint x,uint f){return (x*f+127u)/255u;}
 uvec4 scale8(uvec4 x,uint f){return (x*f+127u)/255u;}
 #ifdef BROOK_QUAD_BLUR
@@ -30,7 +30,7 @@ const vec2 atlasSize=vec2(1024.0,1024.0); // QUAD_BACKDROP_WIDTH/HEIGHT >> QUAD_
 // holds mips 0..QUAD_BACKDROP_FINAL and the blurred mip is lod 1.
 vec4 glass_backdrop() {
     const vec2 at=vec2(q.atlasRect.xy)+(gl_FragCoord.xy-vec2(q.glassRect.xy))/float(q.radius);
-    return textureLod(backdrop,clamp(at,vec2(q.atlasRect.xy)+0.5,vec2(q.atlasRect.zw)-0.5)/atlasSize,q.rainIntensity>0.0?1.0:0.0);
+    return textureLod(backdrop,clamp(at,vec2(q.atlasRect.xy)+0.5,vec2(q.atlasRect.zw)-0.5)/atlasSize,(q.mode&ATLAS_RAIN_VIEW)!=0u?1.0:0.0);
 }
 
 // ---- Rain on glass (rainIntensity > 0 only; quad_pass.c glass_rain.h) ----
@@ -502,6 +502,7 @@ void rain_water(inout RainHit best,vec2 p,Lane L,float reach,Slide S,float ownA,
 // nonzero alpha (straight colour, alpha). Content is drawn over the tint in
 // the same layer, so a pixel of alpha a is content of alpha (a-ta)/(1-ta).
 vec4 rain_tint(ivec2 pixel,vec4 own){
+    if((q.mode&CLIENT_BODY)!=0u)return own;
     vec4 tint=own;
     const ivec2 o[8]=ivec2[8](ivec2(12,0),ivec2(-12,0),ivec2(0,12),ivec2(0,-12),
                               ivec2(26,9),ivec2(-26,-9),ivec2(9,-26),ivec2(-9,26));
@@ -523,6 +524,7 @@ float rain_content(float a,float ta){
 // cut shapes out of it.
 // Content is any layer alpha above the glass tint (text, icons, hairlines, any other UI): nothing here knows what it is.
 float rain_drop_content(vec2 c,float r,float ta,float scale){
+    if((q.mode&CLIENT_BODY)!=0u)return 0.0;
     const ivec2 hi=ivec2(q.dstSize)-1;
     float m=rain_content(source_at(uvec2(clamp(ivec2(c)-q.dst,ivec2(0),hi))).a,ta);
     for(int ring=0;ring<2;++ring){
@@ -601,36 +603,39 @@ vec4 glass_rain(vec4 c,vec4 own){
     // those in light rain, nine of ten in heavy.
     const float trickles=smoothstep(0.03,0.12,I)*(0.06+0.94*I*sqrt(I))*rain_tune(RAIN_TUNE_RUNNERS);
     RainHit best=RainHit(vec2(0.0),0.0,vec2(0.0),0.0,0.0,0.0,0.0,0.0);
-    const float beads=rain_tune(RAIN_TUNE_BEADS);
-    Slide slide=Slide(vec2(0.0),0.0,0.0,0.0,0.0,0.0,0.0);
     rain_mist(best,p,12.0*scale,0.6*I*rain_tune(RAIN_TUNE_MIST),t,scale);
-    rain_beads(best,slide,p,22.0*scale,0x23u,0.95*pow(I,1.8)*beads,2.0*scale,6.0*scale,2.4,0.85,1.0,t,scale); // 4-12 px
-    rain_beads(best,slide,p,64.0*scale,0x37u,0.6*pow(I,2.5)*beads,7.0*scale,12.0*scale,1.6,0.9,1.0,t,scale);   // 14-24 px
-    float reach=0.0;
+    float began=0.0;
     Lane L=Lane(0.0,scale,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,1.0,1.0,0.0,0.0,1.0,99.0,1.0,0.0,vec2(0.0));
-    if(trickles>0.0)L=rain_lane(p.x,scale,trickles,(0.3+0.6*I)*rain_tune(RAIN_TUNE_STREAKS),t,reach);
-    // The beads at rest are found without the lane; its runner takes the
-    // one on top, if it has touched it (asked once here, not for every bead).
-    if(best.mover<0.0){
-        const float left=rain_left(L,L.s,best.c,best.r,best.when,own.a);
-        if(left<1.0){
-            best.r*=left;best.d/=max(left,1e-3);best.l/=max(left,1e-3);
-            if(best.r<0.45 || rain_cover(best.l,best.r)<=0.0)best.r=0.0;
+    if((q.mode&RAIN_MIST_ONLY)==0u){
+        const float beads=rain_tune(RAIN_TUNE_BEADS);
+        Slide slide=Slide(vec2(0.0),0.0,0.0,0.0,0.0,0.0,0.0);
+        rain_beads(best,slide,p,22.0*scale,0x23u,0.95*pow(I,1.8)*beads,2.0*scale,6.0*scale,2.4,0.85,1.0,t,scale); // 4-12 px
+        rain_beads(best,slide,p,64.0*scale,0x37u,0.6*pow(I,2.5)*beads,7.0*scale,12.0*scale,1.6,0.9,1.0,t,scale);   // 14-24 px
+        float reach=0.0;
+        if(trickles>0.0)L=rain_lane(p.x,scale,trickles,(0.3+0.6*I)*rain_tune(RAIN_TUNE_STREAKS),t,reach);
+        // The beads at rest are found without the lane; its runner takes the
+        // one on top, if it has touched it (asked once here, not for every bead).
+        if(best.mover<0.0){
+            const float left=rain_left(L,L.s,best.c,best.r,best.when,own.a);
+            if(left<1.0){
+                best.r*=left;best.d/=max(left,1e-3);best.l/=max(left,1e-3);
+                if(best.r<0.45 || rain_cover(best.l,best.r)<=0.0)best.r=0.0;
+            }
+            best.mover=0.0;
         }
-        best.mover=0.0;
+        // A bead slides only if it was there to let go (the cycle time then is
+        // before this cycle only for a bead no runner had: RAIN_BACK).
+        if(slide.r>0.0 && L.s>=slide.tau){
+            slide.r*=rain_left(L,L.s-slide.tau,vec2(slide.c.x,slide.rest),slide.r,slide.landed,own.a);
+            if(slide.r<0.45)slide.r=0.0;
+        }
+        rain_water(best,p,L,reach,slide,own.a,scale,began);
     }
-    // A bead slides only if it was there to let go (the cycle time then is
-    // before this cycle only for a bead no runner had: RAIN_BACK).
-    if(slide.r>0.0 && L.s>=slide.tau){
-        slide.r*=rain_left(L,L.s-slide.tau,vec2(slide.c.x,slide.rest),slide.r,slide.landed,own.a);
-        if(slide.r<0.45)slide.r=0.0;
-    }
-    float began;
-    rain_water(best,p,L,reach,slide,own.a,scale,began);
     if(best.r<=0.0)return c;
     const float cov=rain_cover(best.l,best.r);
     const vec4 tint=rain_tint(ivec2(p),own);
-    const float ac=rain_content(own.a,tint.a);
+    const bool body=(q.mode&CLIENT_BODY)!=0u;
+    const float ac=body?0.0:rain_content(own.a,tint.a);
     if(ac>=1.0)return c;
     // The water sits behind the content: drops touching text or icons fade
     // out whole (a running drop by its largest disk, so its swelling changes
@@ -638,7 +643,7 @@ vec4 glass_rain(vec4 c,vec4 own){
     const bool mover=best.mover>0.5,film=best.mover==3.0 || best.mover==4.0,slider=best.mover>8.5;
     const float disk=slider?max(best.r,3.0*scale):mover?(best.mover==2.0 || best.mover==6.0?L.sr:1.16*L.R):best.r;
     float hidden=film?0.0:smoothstep(RAIN_CLEAR,0.4,rain_drop_content(best.c,disk,tint.a,scale));
-    if(mover && hidden<1.0 && rain_tune(RAIN_TUNE_FADE)>0.0)
+    if(!body && mover && hidden<1.0 && rain_tune(RAIN_TUNE_FADE)>0.0)
         hidden=max(hidden,rain_mover_content(L,best.mover,film?best.r:-1.0,best.when,best.c,film?(best.mover==4.0?L.sr:1.16*L.R):disk,tint.a,scale));
     // A bead that lets go is at first as visible as it was at rest: just
     // above content it goes behind it over its first twelve pixels of fall
@@ -695,11 +700,13 @@ void main(){
     vec4 t=source_at(uvec2(pixel-q.dst));
     uvec4 s=uvec4(round(t*255.0));
     if((q.mode&OPAQUE)!=0u)s.a=255u;
-    const uint op=q.opacity;
+    const bool body=(q.mode&CLIENT_BODY)!=0u;
+    if(body)s.a=q.opacity;
+    const uint op=body?255u:q.opacity;
     if((q.mode&READ_DESTINATION)!=0u){
         uvec4 r=s;
 #ifdef BROOK_QUAD_BLUR
-        const bool glass=s.a!=0u && op!=0u;
+        const bool glass=body || (s.a!=0u && op!=0u);
 #endif
         if(op!=255u || s.a!=255u){
 #ifdef BROOK_QUAD_BLUR

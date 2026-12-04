@@ -7,9 +7,9 @@
 namespace brook {
 
 inline constexpr uint64_t ShellServiceSyscall = BROOK_SYS_CLEARWATER_SHELL;
-// Wire 28 appends the TPM feature to the wire-26 Build popup. Wire 27
-// carries a different feature layout on the high-resolution timer branch.
-inline constexpr uint32_t ShellServiceVersion = 28;
+// This layout includes both high-resolution timer and TPM feature rows.
+// Wire 28 and wire 29 are reserved for separate TPM and Venus layouts.
+inline constexpr uint32_t ShellServiceVersion = 30;
 inline constexpr uint32_t ShellCommandLimit = 1536;
 inline constexpr uint32_t ShellTextLimit = 4096;
 // One 24x24 icon per launcher row, plus room for the material gradient.
