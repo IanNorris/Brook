@@ -53,11 +53,25 @@ inline bool NvGlassDamageFromRects(const BrookGpuNvRect* rects,uint32_t count,
 
 // The caller serializes this with slot selection and CE completion. Repair
 // only a writable slot, and publish its age only after scheduling its flip.
+struct NvGlassRepairProof {
+    uint64_t source=0, revision=0, material=0, route=0;
+    uint32_t stride=0;
+    bool Matches(const NvGlassRepairProof& other) const {
+        return source && revision && material && route && stride && source==other.source &&
+            revision==other.revision && material==other.material && route==other.route &&
+            stride==other.stride;
+    }
+};
+
 struct NvGlassDamageFrames {
     static constexpr uint32_t Slots=4;
-    uint64_t owner=0, display=0, serial=0;
+    uint64_t owner=0, display=0, serial=0, source=0, submittedBase=0;
+    uint32_t sourceStride=0;
     struct Slot { bool valid=false; DamageRect missing{}; };
     Slot slots[Slots]{};
+    // Information for constructing the next slot. Acceptance says nothing
+    // about which slot LOADV has made visible.
+    NvGlassRepairProof proof{};
 
     void Reset() { *this={}; }
     bool SameStream(const NvGlassDamageUpdate& u) const {
@@ -68,6 +82,13 @@ struct NvGlassDamageFrames {
     }
     bool Continuous(const NvGlassDamageUpdate& u) const {
         return SameStream(u) && serial==u.base;
+    }
+    bool ContinuesProof(const NvGlassDamageUpdate& u,const NvGlassRepairProof& candidate) const {
+        return Continuous(u) && serial<u.serial && proof.Matches(candidate);
+    }
+    bool Repeats(const NvGlassDamageUpdate& u,uint64_t prime,uint32_t stride) const {
+        return SameStream(u) && serial==u.serial && prime && source==prime &&
+            sourceStride==stride && submittedBase==u.base;
     }
     static DamageRect Full(const OutputRect& head) { return {0,0,int32_t(head.w),int32_t(head.h)}; }
     static DamageRect Clip(const DamageRect& d,const OutputRect& head) {
@@ -95,9 +116,16 @@ struct NvGlassDamageFrames {
         if(!Continuous(u) || slot>=Slots || !slots[slot].valid)return Full(head);
         return Bounds(slots[slot].missing,change);
     }
-    void Commit(const NvGlassDamageUpdate& u,int32_t slot,DamageRect change) {
+    void Commit(const NvGlassDamageUpdate& u,int32_t slot,DamageRect change,
+                NvGlassRepairProof next={},uint64_t prime=0,uint32_t stride=0) {
         if(!Continuous(u))Reset();
-        owner=u.owner;display=u.display;serial=u.serial;
+        owner=u.owner;
+        display=u.display;
+        serial=u.serial;
+        source=prime;
+        sourceStride=stride;
+        submittedBase=u.base;
+        proof=next;
         for(auto& entry:slots)if(entry.valid)entry.missing=Bounds(entry.missing,change);
         if(slot>=0 && uint32_t(slot)<Slots)slots[slot]={true,{}};
     }

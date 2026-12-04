@@ -2376,22 +2376,31 @@ nv_quad_replan:
             .x=area.left,.y=area.top,.width=area.right-area.left,.height=area.bottom-area.top};
         struct BrookGpuNvRegionalRectsPresent regionalRects={.frame=request,.serial=regional.serial,.base=base};
         const int useRects=g_nvRegionalDraw && g_nvRegionalRects && draw.count>1 && draw.count<=BROOK_GPU_NV_REGIONAL_MAX_RECTS;
-        if(useRects){
+        if(draw.count && draw.count<=BROOK_GPU_NV_REGIONAL_MAX_RECTS){
             regionalRects.count=draw.count;
             for(uint32_t i=0;i<draw.count;++i){const struct DesktopDamageRect *r=&draw.rects[i];
                 regionalRects.rects[i]=(struct BrookGpuNvRect){(uint32_t)r->left,(uint32_t)r->top,
                     (uint32_t)(r->right-r->left),(uint32_t)(r->bottom-r->top)};}
         }
         const bool drewBlur=brook_vk_quad_pass_drew_blur(ctx->quad);
+        const bool policyRendered=desktop_glass_policy_partial_material(
+            frameBlur,drewBlur,brook_vk_quad_pass_blur_complete(ctx->quad));
         const bool fullDraw=draw.count==1 && !area.left && !area.top &&
             area.right==width && area.bottom==height;
         const struct BrookGpuGlassPolicyFrame policyFrame={request,
             desktop_glass_policy_frame_marker(&g_glassPolicy,policyMarker,
-                fullDraw,g_rendererCapsKnown,frameBlur,drewBlur),drewBlur,0};
+                fullDraw && policyRendered,g_rendererCapsKnown,frameBlur,drewBlur),drewBlur,0};
+        const bool partialProof=policyContinuing && policyMarker && !fullDraw && regional.base &&
+            regionalRects.count && (g_glassPolicyKernel.configured&BROOK_GPU_GLASS_POLICY_PARTIAL_CONTINUATION) &&
+            policyRendered;
+        const struct BrookGpuGlassPolicyPartial policyPartial={regionalRects,policyMarker,frameBlur,
+            BROOK_GPU_GLASS_POLICY_PARTIAL_VERSION};
         const int presentOp=policyFrame.revision?BROOK_GPU_HANDOFF_NV_GLASS_POLICY_FRAME:
+            partialProof?BROOK_GPU_HANDOFF_NV_GLASS_POLICY_PARTIAL:
             useRects?BROOK_GPU_HANDOFF_NV_PRESENT_REGIONAL_RECTS:
             g_nvRegionalDraw?BROOK_GPU_HANDOFF_NV_PRESENT_REGIONAL:BROOK_GPU_HANDOFF_NV_PRESENT;
         const void *presentRequest=policyFrame.revision?(const void *)&policyFrame:
+            partialProof?(const void *)&policyPartial:
             useRects?(const void *)&regionalRects:g_nvRegionalDraw?(const void *)&regional:(const void *)&request;
         const uint64_t policySerial=policyFrame.revision && supportsPolicyContinuation?regional.serial:0;
         unsigned presentDelayUs=desktop_nv_slot_retry_next_us(0,g_nvFastRelease);
@@ -2401,7 +2410,8 @@ nv_quad_replan:
                 presentError=0;break;
             }
             presentError=errno;
-            if(presentError==ESTALE && presentOp==BROOK_GPU_HANDOFF_NV_GLASS_POLICY_FRAME){
+            if(presentError==ESTALE && (presentOp==BROOK_GPU_HANDOFF_NV_GLASS_POLICY_FRAME ||
+                                         presentOp==BROOK_GPU_HANDOFF_NV_GLASS_POLICY_PARTIAL)){
                 // Policy can change after recording. Drop those pixels and
                 // rebuild against the next matched renderer policy.
                 g_glassPolicyPollNs=0;

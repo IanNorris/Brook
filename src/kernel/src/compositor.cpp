@@ -6770,7 +6770,8 @@ int CompositorNvGlassPolicy(NvGlassPolicyAction action,uint64_t owner,uint32_t b
         }
         policy={epoch.display,state.revision,BROOK_GPU_GLASS_POLICY_VERSION,state.registered,
                 unsigned(state.phase),state.overrides,state.values,state.active,state.heads,leased?loadv:0};
-        if(state.registered)policy.configured|=BROOK_GPU_GLASS_POLICY_FULL_CONTINUATION;
+        if(state.registered)policy.configured|=
+            BROOK_GPU_GLASS_POLICY_FULL_CONTINUATION|BROOK_GPU_GLASS_POLICY_PARTIAL_CONTINUATION;
         if(leased && state.phase==nvdisp::GlassPolicyPhase::Observed &&
            state.FullFrame(epoch,state.revision,heads,material,bool(state.values&nvdisp::GlassPolicyBlur)))
             policy.configured|=BROOK_GPU_GLASS_POLICY_CONTINUING;
@@ -6915,8 +6916,11 @@ int64_t CompositorPresentNvGlass(uint64_t owner, uint64_t display, void* prime,
     if(policyMarker){
         const auto& state=g_glassPolicyTransaction;
         const bool cap=g_rendererCapsOwner==owner && (g_rendererCaps&BROOK_DESKTOP_CAP_BACKDROP_BLUR);
-        if(fullscreenWindow || damage || cap!=drewBlur ||
-           !state.FullFrame({owner,display},policyMarker,policyHeads,material,drewBlur))return -116;
+        const nvdisp::GlassPolicyEpoch epoch{owner,display};
+        const bool matches=damage
+            ? damage->base && state.PartialFrame(epoch,policyMarker,policyHeads,material,drewBlur)
+            : state.FullFrame(epoch,policyMarker,policyHeads,material,drewBlur);
+        if(fullscreenWindow || cap!=drewBlur || !matches)return -116;
         // An ordinary full frame can start a lease, but cannot prove that
         // pixels from an earlier presentation incarnation are still current.
         if(hadGlobalLease && hadHeadLeases)proofMaterial=material;

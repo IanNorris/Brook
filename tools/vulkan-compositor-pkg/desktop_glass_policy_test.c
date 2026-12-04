@@ -21,6 +21,12 @@ int main(void)
     assert(!desktop_glass_policy_frame_marker(&policy,41,true,false,true,true));
     assert(!desktop_glass_policy_frame_marker(&policy,41,true,true,true,false));
     assert(!desktop_glass_policy_full_draw(&policy,true)); // Continuation alone does not demand a draw.
+    assert(desktop_glass_policy_partial_material(true,false,true)); // damage outside an eligible tile
+    assert(desktop_glass_policy_partial_material(true,true,true));
+    assert(!desktop_glass_policy_partial_material(true,true,false)); // at least one tile fell back
+    assert(!desktop_glass_policy_partial_material(true,false,false));
+    assert(desktop_glass_policy_partial_material(false,false,false));
+    assert(!desktop_glass_policy_partial_material(false,true,true));
     desktop_glass_policy_request(&policy,true,false);
     assert(!policy.latch_requested && policy.blur_revision==boot && policy.blur_handoff_ns==3);
 

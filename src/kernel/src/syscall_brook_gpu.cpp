@@ -305,13 +305,22 @@ static int64_t NvRendererHandoff(uint64_t op,uint64_t arg,uint64_t policySerial)
     NvGlassDamageUpdate damage{};
     uint64_t policyMarker=0;
     bool drewBlur=false;
-    const bool rects=op==BROOK_GPU_HANDOFF_NV_PRESENT_REGIONAL_RECTS;
+    const bool partial=op==BROOK_GPU_HANDOFF_NV_GLASS_POLICY_PARTIAL;
+    const bool rects=op==BROOK_GPU_HANDOFF_NV_PRESENT_REGIONAL_RECTS || partial;
     const bool regional=op==BROOK_GPU_HANDOFF_NV_PRESENT_REGIONAL || rects;
     if (rects) {
         if (!features::Matches(BootFeatureOverride("nv-glass-regional-draw", features::Platform::Nvidia), "on"))
             return -ENODEV;
         BrookGpuNvRegionalRectsPresent update{};
-        if (!CopyFromUser(&update, arg, sizeof(update))) return -EFAULT;
+        if(partial){
+            BrookGpuGlassPolicyPartial observed{};
+            if(!CopyFromUser(&observed,arg,sizeof(observed)))return -EFAULT;
+            if(observed.version!=BROOK_GPU_GLASS_POLICY_PARTIAL_VERSION || !observed.revision ||
+               observed.blur>1 || !observed.regions.base)return -EINVAL;
+            update=observed.regions;
+            policyMarker=observed.revision;
+            drewBlur=observed.blur!=0;
+        }else if(!CopyFromUser(&update,arg,sizeof(update)))return -EFAULT;
         wire=update.frame;
         if (update.reserved || !BrookGpuNvGlassFrameFits(wire.width,wire.height) ||
             !update.serial || update.base>=update.serial)
@@ -397,7 +406,8 @@ int64_t sys_brook_gpu_handoff_ctl(uint64_t op,uint64_t arg,uint64_t a,uint64_t b
         op == BROOK_GPU_HANDOFF_NV_FULLSCREEN_HEAD_COPY || op == BROOK_GPU_HANDOFF_NV_PRESENT_REGIONAL_RECTS ||
         op == BROOK_GPU_HANDOFF_NV_FULLSCREEN_BLOCK_COPY ||
         op == BROOK_GPU_HANDOFF_NV_GLASS_POLICY || op == BROOK_GPU_HANDOFF_NV_GLASS_LATCH_ACK ||
-        op == BROOK_GPU_HANDOFF_NV_GLASS_POLICY_FRAME || op == BROOK_GPU_HANDOFF_NV_FLIP_LOG)
+        op == BROOK_GPU_HANDOFF_NV_GLASS_POLICY_FRAME || op == BROOK_GPU_HANDOFF_NV_GLASS_POLICY_PARTIAL ||
+        op == BROOK_GPU_HANDOFF_NV_FLIP_LOG)
         return (a && op!=BROOK_GPU_HANDOFF_NV_GLASS_POLICY_FRAME) || b || c || d ?
             -EINVAL : NvRendererHandoff(op,arg,a);
 #endif

@@ -1816,13 +1816,20 @@ int64_t NvGlassPresent(uint32_t head,void* prime,uint32_t width,uint32_t height,
         if(refuseHead(NvGlassStage::AfterCe))return -95;
         if(NvGlassFencedLocked(head)){++p.glassFenceBusy;return -11;}
         auto& frames=p.glassDamage;
+        const uint64_t sourceId=damage?NvPrimeIdentity(prime):0;
+        const NvGlassRepairProof candidate{sourceId,policyMarker,policyMaterial,f.policyRoute,stride};
+        const bool partial=policyMarker && damage && damage->base;
+        const bool continues=partial && frames.ContinuesProof(*damage,candidate);
         if(damage && frames.SameStream(*damage)){
             if(damage->serial<frames.serial){refusal=NvGlassRefusal::Generation;return -116;}
-            if(damage->serial==frames.serial)return 0;
+            if(damage->serial==frames.serial)
+                return partial && !frames.Repeats(*damage,sourceId,stride)?-116:0;
         }
         const DamageRect change=damage?frames.Changed(*damage,rect):NvGlassDamageFrames::Full(rect);
         if(damage && change.empty()){
-            frames.Commit(*damage,-1,change);
+            // No destination slot was written. Preserve the actual front;
+            // only a qualified predecessor can advance the repair lineage.
+            frames.Commit(*damage,-1,change,continues?candidate:NvGlassRepairProof{},sourceId,stride);
             ++p.glassUnchanged;
             return 0;
         }
@@ -1863,7 +1870,7 @@ int64_t NvGlassPresent(uint32_t head,void* prime,uint32_t width,uint32_t height,
         g_glassCopySlot = bb;
         const auto* ops = g_ceOps;
         const uint64_t slotVram = p.vram[bb];
-        const uint64_t policyRoute = f.policyRoute;
+        const uint64_t policyRoute = candidate.route;
         ++p.ceKicks;
         const uint64_t w0 = PresentNowNs();
         const int completion = lock->FrameUnlocked() ? NvCeWaitBetweenProbes(
@@ -1902,9 +1909,9 @@ int64_t NvGlassPresent(uint32_t head,void* prime,uint32_t width,uint32_t height,
         TraceSlotWrite(head,bb,{uint32_t(copy.y0),uint32_t(copy.y1)},"glass-ce");
         f.tag[bb]=damage?damage->serial:0;   // flip log: the Glass serial this slot shows
         // A route reset may have occurred while CE completion released AUX.
-        const uint64_t mark=policyRoute==f.policyRoute?policyMarker:0;
+        const uint64_t mark=policyRoute==f.policyRoute && (!partial || continues)?policyMarker:0;
         if(f.Present(bb,mark,policyMaterial)<0){frames.Reset();return -5;}
-        if(damage)frames.Commit(*damage,bb,change);
+        if(damage)frames.Commit(*damage,bb,change,mark?candidate:NvGlassRepairProof{},sourceId,stride);
         else frames.Reset();
         if(job.width!=p.width || job.height!=p.height)++p.glassPartial;
         ++p.frames;++p.glassFrames;p.glassBytes+=bytes;

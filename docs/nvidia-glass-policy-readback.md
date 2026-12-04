@@ -125,13 +125,24 @@ be confirmed. A software write directly into the scanning slot also
 clears its proof.
 
 A full wrapper can carry the normal damage serial for the next frame's
-repair. The serial proves neither visibility nor material. An output that
-skips a no-damage update keeps its existing pixels and witness. A touched
-output that advances through a partial, direct or untagged update cannot
-inherit proof here. Partial-only activity can leave current application
-unknown or prevent a durable seal. Older matched variants retain the
-previous one-shot full proof until their kernel and renderer are both
-updated.
+repair. The negotiated versioned partial wrapper can continue that same
+repair chain. For each touched head the kernel checks the exact previous
+serial, originating renderer, display, PRIME object and stride, request
+and material revision, and head route. It stamps the destination only
+after a successful CE copy and selection for scanout. Accepted regional
+serials describe repair ancestry. Only a tagged physical front establishes
+current application.
+
+A completed partial with On selected can carry proof when the atlas drew
+every applicable tile without falling back. Damage outside those tiles
+need not contain a blur draw. Off requires the actual completed draw to
+omit backdrop blur. An unchanged head can carry its repair serial forward
+while keeping its physically confirmed front. A mismatched predecessor,
+an unproven copy or an ordinary untagged overwrite cannot carry proof.
+A lost lineage can await a naturally complete replacement. The renderer
+does not schedule an extra full frame to preserve the badge. Partial
+continuation cannot establish initial or restore proof. Older renderer
+and kernel pairs retain their existing full-frame handoff behavior.
 
 A definite prepublication failure preserves the previous kept journal and
 tries to restore the previous effective selection. `restored` requires

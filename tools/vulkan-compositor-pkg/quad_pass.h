@@ -85,6 +85,9 @@ void brook_vk_quad_pass_set_rain(BrookVkQuadPass *,float time,float intensity);
 float brook_vk_quad_pass_rain_applied(const BrookVkQuadPass *);
 /* Read only after this exact submission has completed successfully. */
 int brook_vk_quad_pass_drew_blur(const BrookVkQuadPass *);
+/* Actual selected backdrop path, without per-tile ordinary fallback. The
+ * completed draw may touch no blur tile when using regional damage. */
+int brook_vk_quad_pass_blur_complete(const BrookVkQuadPass *);
 /* The rain's tuning bytes (glass_rain.h glass_rain_tune_pack): four words,
  * 0x40404040 thrice and 0x40 for the built-in look (the default). */
 void brook_vk_quad_pass_set_rain_tune(BrookVkQuadPass *,const uint32_t words[4]);

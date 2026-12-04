@@ -38,6 +38,11 @@ static inline uint64_t desktop_glass_policy_frame_marker(const struct DesktopGla
     return full && desktop_glass_policy_provable(p,caps_known,blur,material)?marker:0;
 }
 
+static inline bool desktop_glass_policy_partial_material(bool blur,bool drew_blur,bool backdrop_complete)
+{
+    return blur?backdrop_complete:!drew_blur;
+}
+
 static inline bool desktop_glass_policy_full_draw(const struct DesktopGlassPolicy *p, bool blur)
 {
     return p->repaint_owed || (p->composed_known && p->composed_blur != blur);

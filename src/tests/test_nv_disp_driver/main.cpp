@@ -1014,10 +1014,101 @@ static void TestGlassPolicyTwoHeadLoadv() {
     g.d->Quiesce();
 }
 
+static void TestGlassPolicyPartialLoadv() {
+    using namespace brook;
+    using namespace brook::nvdisp;
+    DRig g;
+    assert(g.d->Up0() && g.d->Up1());
+    g.c.manualLoadv=true;
+    auto& left=g.d->f[0];
+    auto& right=g.d->f[1];
+    NvGlassDamageFrames leftFrames,rightFrames;
+    GlassPolicyTransaction state;
+    const GlassPolicyEpoch owner{17,19};
+    constexpr uint64_t source=71, material=41;
+    constexpr uint32_t stride=800;
+    constexpr OutputRect leftHead{0,0,100,100}, rightHead{100,0,100,100};
+    state.Register(owner,0);
+    assert(state.Start(owner,GlassPolicyBlur,true,3,100) && state.Reserve());
+    const uint64_t initial=state.revision;
+    assert(left.policyRoute==right.policyRoute);
+    const auto route=left.policyRoute;
+    const NvGlassRepairProof proof{source,initial,material,route,stride};
+    const auto front=[&](uint64_t revision){
+        return (left.PolicyOnFront(revision,material)?1u:0u)|(right.PolicyOnFront(revision,material)?2u:0u);
+    };
+    const auto load=[&](unsigned head) {
+        ++g.c.loadvManual[head];
+        g.d->f[head].Poll();
+    };
+    const NvGlassDamageUpdate full{17,19,10,0,{0,0,200,100}};
+    const auto firstLeft=left.Back(),firstRight=right.Back();
+    assert(left.Present(firstLeft,initial,material)==0);
+    assert(right.Present(firstRight,initial,material)==0);
+    leftFrames.Commit(full,firstLeft,leftFrames.Changed(full,leftHead),proof,source,stride);
+    rightFrames.Commit(full,firstRight,rightFrames.Changed(full,rightHead),proof,source,stride);
+    assert(!state.PartialFrame(owner,initial,3,material,true));
+    load(0);
+    state.Refresh(owner,3,front(initial),101,material);
+    assert(state.phase==GlassPolicyPhase::Pending);
+    load(1);
+    state.Refresh(owner,3,front(initial),102,material);
+    assert(state.PartialFrame(owner,initial,3,material,true));
+    assert(!state.PartialFrame(owner,initial,3,material+1,true));
+    assert(!state.PartialFrame(owner,initial,3,material,false));
+
+    const NvGlassDamageUpdate growsLeft{17,19,11,10,{1,1,15,15}};
+    assert(leftFrames.ContinuesProof(growsLeft,proof) && rightFrames.ContinuesProof(growsLeft,proof));
+    assert(!leftFrames.ContinuesProof(growsLeft,{source+1,initial,material,route,stride})); // recycled fd or new BO
+    assert(!leftFrames.ContinuesProof(growsLeft,{source,initial,material,route,stride+4}));
+    assert(!leftFrames.ContinuesProof(growsLeft,{source,initial,material,route+1,stride}));
+    const NvGlassDamageUpdate staleBase{17,19,11,9,{1,1,15,15}};
+    assert(!leftFrames.ContinuesProof(staleBase,proof));
+    assert(!leftFrames.ContinuesProof({17,20,11,10,{1,1,15,15}},proof));
+
+    const auto skipped=rightFrames.Changed(growsLeft,rightHead);
+    assert(skipped.empty());
+    rightFrames.Commit(growsLeft,-1,skipped,proof,source,stride);
+    assert(right.front==firstRight && front(initial)==3);
+    assert(rightFrames.Repeats(growsLeft,source,stride) && !rightFrames.Repeats(growsLeft,source+1,stride));
+    assert(!rightFrames.Repeats(staleBase,source,stride));
+
+    left.ReleaseRetired(++g.c.loadvManual[0]);
+    const auto next=left.Back();
+    assert(next>=0 && next!=firstLeft);
+    assert(left.Present(next,initial,material)==0);
+    leftFrames.Commit(growsLeft,next,leftFrames.Changed(growsLeft,leftHead),proof,source,stride);
+    assert(left.front==firstLeft && leftFrames.serial==11); // Accepted serial did not move scanout.
+    load(0);
+    assert(left.front==next && right.front==firstRight && front(initial)==3);
+    const NvGlassDamageUpdate growsRight{17,19,12,11,{101,1,115,15}};
+    assert(rightFrames.ContinuesProof(growsRight,proof)); // skipped head can now repair
+    assert(state.Seal(initial,owner,3,front(initial),material));
+    assert(state.Finish(initial,true,103));
+
+    // Uncertain CE discards the accepted repair state without promoting the
+    // proposed destination. An in-place write revokes the physical evidence.
+    const auto previousRight=right.front;
+    rightFrames.Reset();
+    assert(right.front==previousRight && !rightFrames.ContinuesProof(growsRight,proof));
+    right.ClearPolicy(previousRight);
+    assert(front(initial)==1);
+    assert(state.Start(owner,GlassPolicyBlur,false,3,104));
+    const auto failed=state.revision;
+    assert(!state.PartialFrame(owner,failed,3,material,false));
+    assert(!state.PartialFrame(owner,initial,3,material,true));
+    assert(state.BeginRestore(105));
+    assert(!state.PartialFrame(owner,state.revision,3,material,true));
+    assert(state.FullFrame(owner,state.revision,3,material,true));
+    g.c.manualLoadv=false;
+    g.d->Quiesce();
+}
+
 int main(){
     TestGlassPolicyTransaction();
     TestGlassPolicyDurableCutoff();
     TestGlassPolicyTwoHeadLoadv();
+    TestGlassPolicyPartialLoadv();
     TestCachedStatus();
     TestOptInFlipPhaseSample();
     TestGlassLayoutAndLease();

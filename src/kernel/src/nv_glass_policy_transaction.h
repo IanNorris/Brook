@@ -77,6 +77,10 @@ struct GlassPolicyTransaction {
         return Waiting() || (phase==GlassPolicyPhase::Observed &&
                observedMaterial && observedMaterial==material);
     }
+    bool PartialFrame(const GlassPolicyEpoch& observed,uint64_t request,uint32_t affected,
+                      uint64_t material,bool blur) const {
+        return phase==GlassPolicyPhase::Observed && FullFrame(observed,request,affected,material,blur);
+    }
     bool Reserve() {
         if(reserved || phase!=GlassPolicyPhase::Pending || !revision)return false;
         reserved=revision;

@@ -232,6 +232,8 @@ struct BrookGpuNvFlipLog {
 /* When FULL_CONTINUATION is negotiated, scalar a may carry a regional
  * serial for the complete frame. The kernel derives the full rectangle. */
 #define BROOK_GPU_HANDOFF_NV_GLASS_POLICY_FRAME 72
+#define BROOK_GPU_HANDOFF_NV_GLASS_POLICY_PARTIAL 73
+#define BROOK_GPU_GLASS_POLICY_PARTIAL_VERSION 1u
 #define BROOK_GPU_GLASS_POLICY_VERSION 1u
 enum {
     BROOK_GPU_GLASS_POLICY_BLUR = 1, BROOK_GPU_GLASS_POLICY_LATCH = 2,
@@ -239,6 +241,7 @@ enum {
     /* Kernel reply in configured, never a request/input bit. */
     BROOK_GPU_GLASS_POLICY_FULL_CONTINUATION = 1u << 8,
     BROOK_GPU_GLASS_POLICY_CONTINUING = 1u << 9,
+    BROOK_GPU_GLASS_POLICY_PARTIAL_CONTINUATION = 1u << 10,
 };
 enum {
     BROOK_GPU_GLASS_POLICY_IDLE, BROOK_GPU_GLASS_POLICY_PENDING,
@@ -257,6 +260,14 @@ struct BrookGpuGlassPolicyFrame {
     struct BrookGpuNvPresent frame;
     uint64_t revision;
     uint32_t drewBlur, reserved;
+};
+
+/* Complete rendering for these rectangles. The current-front witness is
+ * separate from this frame's submission or regional repair serial. */
+struct BrookGpuGlassPolicyPartial {
+    struct BrookGpuNvRegionalRectsPresent regions;
+    uint64_t revision;
+    uint32_t blur, version;
 };
 
 struct BrookGpuNvFullscreenBlockCopy {
