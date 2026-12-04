@@ -926,13 +926,6 @@ void DpIdleWorker(void*){
     // Marker autostart: wait for the root filesystem, read it once.
     for(int i=0;i<120&&!g_dpIdle.seconds;++i){
         if(auto* file=VfsOpen("/etc/dp-idle-seconds",VFS_O_STREAM)){
-            // /etc/nv-disp-rm ("1\n"): the RM display boot runs no register-AUX DPCD writes or retrains.
-            if(auto* rm=VfsOpen("/etc/nv-disp-rm",VFS_O_STREAM)){
-                VnodeStat rs{};uint64_t ro=0;char rt[2]{};
-                const bool on=!VfsStat(rm,&rs)&&!rs.isDir&&rs.size==2&&VfsRead(rm,rt,2,&ro)==2&&rt[0]=='1'&&rt[1]=='\n';
-                VfsRelease(rm);
-                if(on){KPrintf("dp-idle: /etc/nv-disp-rm boot; idle-off marker ignored\n");VfsRelease(file);break;}
-            }
             char data[40]{};uint64_t off=0;VnodeStat st{};
             if(!VfsStat(file,&st)&&!st.isDir&&st.size&&st.size<sizeof(data)&&VfsRead(file,data,st.size,&off)==int(st.size)){
                 const char* q=data;uint32_t secs=0,ch=3,sor=1,link=2;
@@ -1021,6 +1014,7 @@ void DpIdleCommand(const char* p){
     uint32_t secs=0,ch=0,sor=0,link=0;bool ok=true;
     SpinLockAcquire(&g_dpIdleLock);
     if(!strcmp(p,"status")){}
+    else if(NvDispRmRequested())ok=false;
     else if(!strcmp(p,"off")){g_dpIdle.seconds=0;if(g_dpIdle.blanked)g_dpIdle.wakeRequested=true;}
     // GR idle-fault bisect (26 Nov): stop the link watch's periodic AUX status reads / DPCD reads
     else if(!strcmp(p,"watch off")){static bool once=false;if(!once){g_dpWatchSaved=g_dpIdle.watch;once=true;}g_dpIdle.watch=false;}
@@ -1189,6 +1183,10 @@ void DpIdleStart(){
     if(!nvidia)return;
     NvResetPrepare();
     (void)PlatformPowerAddQuiesce(NvGpuResetQuiesce);
+    if(NvDispRmRequested()){
+        KPrintf("dp-idle: RM boot policy; direct DP idle and link watch disabled\n");
+        return;
+    }
     Process* t=KernelThreadCreate("dp_idle",DpIdleWorker,nullptr,3);
     if(!t){KPrintf("dp-idle: thread start failed\n");return;}
     g_dpIdle.threadStarted=true;SchedulerAddProcess(t);

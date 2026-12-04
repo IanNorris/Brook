@@ -10,6 +10,7 @@
 #include "kprintf.h"
 #include "monocypher-ed25519.h"
 #include "nv_drm.h"
+#include "nv_disp_live.h"
 #include "nv_gsp_live.h"
 #include "process.h"
 #include "scheduler.h"
@@ -262,6 +263,13 @@ void BootFeatureDescribe(const BootFeatureStatus& status, unsigned index, BrookF
     CopyText(row.rtx_default, Default(flag, true));
     const bool supported = Supports(flag, NvDrmNodeEnabled(), BdwGopObserveRead().inventory);
     if (supported) row.flags |= BROOK_FEATURE_SUPPORTED;
+#if defined(BROOK_NV_DISPLAY)
+    bool displayDefault = false;
+    if (supported && flag.platform == Platform::Nvidia && NvDispFeatureImageDefault(flag.name, displayDefault)) {
+        CopyText(row.image_default, displayDefault ? "on" : "off");
+        row.flags |= BROOK_FEATURE_IMAGE_DEFAULT;
+    } else
+#endif
     if (flag.fixedImageDefault) {
         CopyText(row.image_default, Default(flag, false));
         row.flags |= BROOK_FEATURE_IMAGE_DEFAULT;

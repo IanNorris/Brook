@@ -23,10 +23,15 @@ bool NvDispBar1PoolFits(uint64_t bar1);
 bool NvDispStaticBar1Fits(uint64_t bar1);
 // Under nv-aux, adopt boot-lifetime VRAM reserved by the ordinary heap.
 bool NvDispAdoptGlassExtraSlots(uint64_t vram, uint64_t bytes);
+// Resolved once from the embedded image and boot journal, before static BAR1
+// and any display/DP activity. The request sequesters DP even if RM fails.
+void NvDispConfigureBootPolicy();
+bool NvDispRmRequested();
+bool NvDispFeatureImageDefault(const char* name, bool& enabled);
 // D2: with /etc/nv-display = "1\n", bring head-0 flips up at desktop start and let the
 // compositor present into them (falls back to the GOP framebuffer on any failure).
 void NvDisplayDesktopStart();
-// True on an /etc/nv-disp-rm boot (RM-owned display, phase 0): the direct path stays off, the
+// True after selecting the RM-owned desktop boot (phase 0): the direct path stays off, the
 // desktop draws on the GOP framebuffer and there is no NV presenter for Glass.
 bool NvDispRmBoot();
 // The authenticated renderer must keep the PRIME producer idle through this

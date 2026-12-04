@@ -59,6 +59,21 @@ void Defaults() {
     assert(!strcmp(Default(kFlags[Index("ext2-writeback-mib")], true), "16"));
     assert(!strcmp(Default(kFlags[Index("nv-drm-completion-irq")], true), "off"));
     assert(kFlags[Index("nv-gpu-perf-hold")].phase == Phase::Runtime);
+    for (const char* name : {"nv-disp-usage-bounds", "nv-disp-rm"}) {
+        const auto index = Index(name);
+        const Flag& display = kFlags[index];
+        assert(display.application == ApplyKind::Reboot && display.phase == Phase::Boot);
+        assert(display.kind == Kind::Switch && !Supports(display, false, true));
+        assert(Supports(display, true, false) && !strcmp(Default(display, true), "off"));
+        assert(!ResolveBootSwitch({}, false) && ResolveBootSwitch({}, true));
+        assert(ResolveBootSwitch({"on", 2}, false) && !ResolveBootSwitch({"off", 3}, true));
+        Config requested{};
+        requested.saved[index] = {"on", 2};
+        const auto needed = RequestedAdmissions(requested);
+        assert(needed == AdmissionMask(1) << index);
+        assert(!TrialReadyToKeep(needed, 0, {kKeepAfterMs, true, false}));
+        assert(TrialReadyToKeep(needed, needed, {kKeepAfterMs, true, false}));
+    }
     const Flag& compression = kFlags[Index("nv-drm-compression")];
     assert(compression.platform == Platform::Nvidia && compression.phase == Phase::Boot &&
            compression.kind == Kind::Switch);

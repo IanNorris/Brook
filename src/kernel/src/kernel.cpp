@@ -781,6 +781,9 @@ __attribute__((noreturn)) static void KernelMainBody(brook::BootProtocol* bootPr
     if(const int keyPolicy=brook::FatFsProtectBootKey())
         KernelPanic("initrd: hardware update key policy failed (%d)",keyPolicy);
     brook::BootFeaturesInspect();
+#if defined(BROOK_NV_DISPLAY)
+    brook::NvDispConfigureBootPolicy();
+#endif
     {
         constexpr char feature[] = "nmi-hard-lockup";
         const auto request = brook::BootFeatureOverride(feature);

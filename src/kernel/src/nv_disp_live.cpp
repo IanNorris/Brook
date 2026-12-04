@@ -167,6 +167,11 @@ bool g_runnersBuilt=false;
 // /etc/nv-disp-rm boot (phase 0 of the RM-owned display, notes render/rm-display-design.md):
 // set once at desktop start, before any display register is touched; never cleared.
 bool g_dispRmBoot=false;
+constexpr char kRmDisplayFeature[] = "nv-disp-rm";
+constexpr char kUsageBoundsFeature[] = "nv-disp-usage-bounds";
+bool g_rmDisplayImage = false, g_usageBoundsImage = false;
+bool g_rmDisplayRequested = false, g_usageBoundsRequested = false;
+bool g_bootPolicyReady = false;
 void SnapOnFail(uint32_t o);
 void EnsureRunners(){
     if(g_runnersBuilt)return;
@@ -260,7 +265,7 @@ bool ConfigureHead(){
     if(!ReadVbios())return false;
     nvdisp::HeadConfig c{};c.base=g_runner.base;
     // Usage-bounds trial (nv_disp_head.h TrialWindowUsage/MinFrameIdle), off unless the marker is set.
-    c.usageBoundsTrial=MarkerSet("/etc/nv-disp-usage-bounds");
+    c.usageBoundsTrial=g_usageBoundsRequested;
     nvdisp::HeadMode& m=c.mode;
     m.outputResource=g_backend.rd(0x68a004);m.pclkHz=g_backend.rd(0x68a00c);m.outputScaler=g_backend.rd(0x68a014);
     m.dither=g_backend.rd(0x68a018);m.maxOutputScale=g_backend.rd(0x68a02c);m.usageBounds=g_backend.rd(0x68a030);
@@ -924,6 +929,10 @@ bool Presenter1OnLocked(){
     ClearPresenterSlots(1,0);
     p.age.Stale(0);   // C held the bring-up test pattern, not a desktop frame
     p.active=true;g_driver.out1External=true;
+    if (g_head.cfg.usageBoundsTrial == g_usageBoundsRequested &&
+        (!g_usageBoundsRequested ||
+         nvdisp::TrialWindowUsage(g_head.cfg.windowUsage, g_head.cfg.mode) != g_head.cfg.windowUsage))
+        BootFeatureApplied(kUsageBoundsFeature);
     KPrintf("nv-display: head 1 presents by flipping (%u buffers) as output 2 at x=%u\n",p.nbuf,g_presenter[0].width);
     return true;
 }
@@ -1460,7 +1469,11 @@ void DesktopStartThread(void*){
     bool ok=Configure();
     if(ok){g_driver.b=&g_backend;g_driver.r0=&g_runner;g_driver.r1=&g_head;ok=PresenterOnLocked();}
     NvAuxRelease(lock);
-    if(ok){NvLayerSetRetireHook(NvLayerRetireLocked);CompositorSetPrimaryPresenter(&g_presenterOps);}
+    if(ok){
+        NvLayerSetRetireHook(NvLayerRetireLocked);
+        CompositorSetPrimaryPresenter(&g_presenterOps);
+        BootFeatureApplied(kRmDisplayFeature);
+    }
     else{KPrintf("nv-display: bring-up failed; the desktop stays on the GOP framebuffer\n");return;}
     // D3: the second monitor (conn2) joins unless /etc/nv-no-second-head exists. The head-1
     // preflight reads the sink's DPCD first and refuses without one; DP training takes
@@ -1561,7 +1574,25 @@ static bool NvGlassReadyLocked(uint32_t head){
     return NvGlassUsableLocked(head) && !NvGlassFencedLocked(head);
 }
 
+void NvDispConfigureBootPolicy() {
+    g_rmDisplayImage = MarkerSet("/etc/nv-disp-rm");
+    g_usageBoundsImage = MarkerSet("/etc/nv-disp-usage-bounds");
+    g_rmDisplayRequested = features::ResolveBootSwitch(
+        BootFeatureOverride(kRmDisplayFeature, features::Platform::Nvidia), g_rmDisplayImage);
+    g_usageBoundsRequested = features::ResolveBootSwitch(
+        BootFeatureOverride(kUsageBoundsFeature, features::Platform::Nvidia), g_usageBoundsImage);
+    g_bootPolicyReady = true;
+}
+
+bool NvDispRmRequested() { return g_rmDisplayRequested; }
 bool NvDispRmBoot(){return g_dispRmBoot;}
+bool NvDispFeatureImageDefault(const char* name, bool& enabled) {
+    if (!g_bootPolicyReady) return false;
+    if (!strcmp(name, kRmDisplayFeature)) enabled = g_rmDisplayImage;
+    else if (!strcmp(name, kUsageBoundsFeature)) enabled = g_usageBoundsImage;
+    else return false;
+    return true;
+}
 void NvDispSetCpuScanoutBlocked(bool blocked){__atomic_store_n(&g_cpuScanoutBlocked,blocked,__ATOMIC_RELEASE);}
 uint64_t NvDispCpuScanoutRefused(){return __atomic_load_n(&g_cpuScanoutRefused,__ATOMIC_RELAXED);}
 bool NvGlassAvailable(){
@@ -2531,7 +2562,7 @@ bool NvDispHandle(const char* command){
     if(strncmp(rest,"rm",2)==0&&(rest[2]==0||rest[2]==' ')){RmVerb(rest+2);return true;}   // self-locking
     // RM display boot: the direct path never touches the display; read-only verbs only.
     if(g_dispRmBoot&&!(strncmp(rest,"status",6)==0||strcmp(rest,"snap")==0||strncmp(rest,"plan",4)==0||strcmp(rest,"head1 status")==0)){
-        DebugChannelSend("{\"nv_disp\":\"refused\",\"msg\":\"/etc/nv-disp-rm boot: the display belongs to GSP-RM (nv-disp rm ...)\"}\n");
+        DebugChannelSend("{\"nv_disp\":\"refused\",\"msg\":\"RM boot policy: the display belongs to GSP-RM (nv-disp rm ...)\"}\n");
         return true;}
     NvAuxLock* lock=NvAuxSharedLock();
     NvAuxAcquire(lock);
@@ -2649,12 +2680,12 @@ void NvDisplayDesktopStart(){
 #endif
         return;
     }
-    // /etc/nv-disp-rm: no direct bring-up (no channel connect, modeset, presenter, supervisor or
+    // RM boot policy: no direct bring-up (no channel connect, modeset, presenter, supervisor or
     // DP trainer). The firmware picture stays as found and the desktop stays on the GOP software
     // path; GSP-RM boots keep-display (BAR1 identity map) without waiting for lit heads.
-    if(MarkerSet("/etc/nv-disp-rm")){
+    if(NvDispRmRequested()){
         g_dispRmBoot=true;
-        KPrintf("nv-display: /etc/nv-disp-rm: direct bring-up skipped, firmware picture kept, desktop on the GOP framebuffer\n");
+        KPrintf("nv-display: RM boot policy: direct bring-up skipped, firmware picture kept, desktop on the GOP framebuffer\n");
 #if defined(BROOK_NV_GSP)
         NvGspAutostartDispRm();
 #else

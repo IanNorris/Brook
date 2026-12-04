@@ -1778,7 +1778,7 @@ void AutostartDispRmThread(void*) { AutostartRun(false, true); }
 void NvGspPrepareStaticBar1(const BootProtocol* boot) {
     const auto config = Bar1BootOptions();
     if (config.pool && !config.strict && !config.aperture &&
-        !MarkerSet("/etc/nv-disp-rm") && !PathExists("/etc/nv-gsp-no-ce-present"))
+        !NvDispRmRequested() && !PathExists("/etc/nv-gsp-no-ce-present"))
         VmmPrepareNvStaticBar1(boot);
 }
 #endif
@@ -1992,6 +1992,7 @@ void AutostartRun(bool display, bool dispRm) {
     if (dispRm) {
         g_autostart.status = !g_rmRunning ? "p4 failed (no RM)" : g_bar1Mapped ? "rm (RM display boot, BAR1 identity)"
                                                                                : "rm (RM display boot), BAR1 NOT mapped";
+        if (g_rmRunning && g_bar1Mapped) BootFeatureApplied("nv-disp-rm");
         if (g_rmRunning && !g_bar1Mapped)
             KPrintf("nv-gsp: RM display boot without the BAR1 identity map: GOP framebuffer writes no longer reach VRAM\n");
     } else if (!display) g_autostart.status = g_rmRunning ? "rm (headless)" : "p4 failed (no RM)";
