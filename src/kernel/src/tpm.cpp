@@ -4,55 +4,61 @@
 #include "kvmclock.h"
 #include "memory/physical_memory.h"
 #include "memory/virtual_memory.h"
-#include "scheduler.h"
 #include "kprintf.h"
-#include "tpm_wire.h"
+#include "tpm_crb.h"
+#include "tpm_deadline.h"
 #include "tsc_clock.h"
 
 namespace brook {
 namespace {
 
 constexpr uint64_t PageBytes = 4096;
-constexpr uint64_t CommandBudgetNs = 2'000'000'000;
-constexpr uint64_t LocalityBudgetNs = 750'000'000;
 constexpr uint32_t InvalidRead = ~uint32_t{0};
 
 TpmInfo g_info{};
 uint64_t g_registers;
 uint64_t g_cachedLockout;
 bool g_busy, g_uncertain;
+tpm::FinalStep g_finalStep;
 
 struct Owner {
     const bool held = !__atomic_exchange_n(&g_busy, true, __ATOMIC_ACQUIRE);
     ~Owner() { if (held) __atomic_store_n(&g_busy, false, __ATOMIC_RELEASE); }
 };
 
-uint64_t Now() {
-    if (KvmClockStableAvailable()) return KvmClockReadNs();
-    if (TscClockAvailable()) return TscClockReadNs();
-    return 0;
-}
+enum class DeadlineClock { None, Pvclock, NativeTsc };
 
-bool Before(uint64_t deadline) {
-    const uint64_t now = Now();
-    return now && now < deadline;
-}
-
-// Shared by all waits in one service call, including locality and cleanup.
-// The poll cap bounds execution if a normally stable clock stops advancing.
-// Sixty-four tests per millisecond keeps useful sub-ms responsiveness without
-// spinning continuously; at most 768 sleeps can be requested across the call.
 struct PollBudget {
-    uint32_t polls = 64 * 768;
+    const DeadlineClock clock;
+    const uint64_t started;
+    tpm::ElapsedDeadline elapsed;
+
+    PollBudget()
+        : clock(KvmClockStableAvailable() ? DeadlineClock::Pvclock :
+                TscClockAvailable() ? DeadlineClock::NativeTsc : DeadlineClock::None),
+          started(Now()), elapsed{started} {}
+
+    uint64_t Now() const {
+        if (clock == DeadlineClock::Pvclock) {
+            uint64_t sample = 0;
+            return KvmClockReadStableNs(&sample) ? sample : 0;
+        }
+        return clock == DeadlineClock::NativeTsc ? TscClockReadNs() : 0;
+    }
+
+    bool Before(uint64_t deadline) { return elapsed.Before(Now(), deadline); }
+    uint64_t ForPhase(uint64_t overall, uint64_t maximumNs) const {
+        return elapsed.ForPhase(overall, maximumNs);
+    }
 };
 
 template<class Predicate>
 bool Wait(PollBudget& budget, uint64_t deadline, Predicate ready) {
-    while (budget.polls && Before(deadline)) {
-        --budget.polls;
+    // No scheduler sleep: it could stay blocked when the selected clock
+    // stops advancing. The selected clock is bounded and never replaced.
+    while (budget.Before(deadline)) {
         if (ready()) return true;
         __asm__ volatile("pause" ::: "memory");
-        if ((budget.polls & 63u) == 0 && budget.polls) SchedulerSleepMs(1);
     }
     return false;
 }
@@ -96,13 +102,16 @@ uint64_t MapPortPage(uint64_t physical) {
 
 namespace crb {
 constexpr uint32_t LocalState = 0, LocalControl = 8, LocalStatus = 0xc, Interface = 0x30;
-constexpr uint32_t Request = tpm::CrbControlOffset, Status = 0x44, Start = 0x4c;
+using tpm::crb::Request;
+using tpm::crb::Status;
+using tpm::crb::Fatal;
+using tpm::crb::IdleStatus;
+constexpr uint32_t Start = 0x4c;
 constexpr uint32_t CommandSize = 0x58, CommandAddress = 0x5c;
 constexpr uint32_t ResponseSizeRegister = 0x64, ResponseAddress = 0x68, Data = 0x80;
 constexpr uint32_t LocalValid = 1u << 7, LocalAssigned = 1u << 1, ActiveLocality = 7u << 2;
 constexpr uint32_t RequestAccess = 1, Relinquish = 2, Granted = 1;
-constexpr uint32_t Ready = 1, Idle = 2, Fatal = 1, IdleStatus = 2, Invoke = 1;
-constexpr uint32_t CapLocality = 1u << 8, IdleBypass = 1u << 9;
+constexpr uint32_t Invoke = 1, CapLocality = 1u << 8;
 
 bool Buffer(uint32_t lengthReg, uint32_t addressReg, uint32_t needed, uint32_t& offset) {
     const uint32_t length = Read32(lengthReg);
@@ -120,7 +129,7 @@ TpmResult Transfer(const uint8_t* command, uint32_t count, uint8_t* response,
     if (loc == InvalidRead || !(loc & LocalValid) || (interface & 0xf) != 1)
         return TpmResult::InterfaceError;
     if (loc & LocalAssigned) return TpmResult::Busy;
-    if (!Before(acquireDeadline)) return TpmResult::Timeout;
+    if (!budget.Before(acquireDeadline)) return TpmResult::Timeout;
     Write32(LocalControl, RequestAccess);
     if (!Wait(budget, acquireDeadline, [] {
         const uint32_t state = Read32(LocalState);
@@ -133,36 +142,33 @@ TpmResult Transfer(const uint8_t* command, uint32_t count, uint8_t* response,
     }
 
     TpmResult result = TpmResult::InterfaceError;
-    bool issued = false;
-    bool idleTransition = false;
-    bool injectable = false;
+    bool prepared = false;
+    const auto transition = [&](uint32_t request) {
+        const uint64_t until = budget.ForPhase(deadline, tpm::CrbTransitionBudgetNs);
+        return tpm::crb::Transition(Read32, Write32,
+            [&](auto predicate) { return Wait(budget, until, predicate); }, request);
+    };
     uint32_t in = 0, out = 0;
     const uint32_t status = Read32(Status);
-    const bool idleBypass = interface & IdleBypass;
     if (status == InvalidRead || (status & Fatal) || Read32(Start) != 0 || Read32(Request) != 0) {
         g_uncertain = true;
     } else if (!Buffer(CommandSize, CommandAddress, count, in) ||
                !Buffer(ResponseSizeRegister, ResponseAddress, tpm::PropertyBytes, out)) {
         result = TpmResult::Unadmitted;
-    } else if (!Before(deadline)) {
+    } else if (!budget.Before(deadline)) {
         result = TpmResult::Timeout;
+    } else if (!(status & IdleStatus)) {
+        result = TpmResult::Busy;
+    } else if (!transition(tpm::crb::CmdReady)) {
+        result = TpmResult::Timeout;
+        g_uncertain = true;
     } else {
-        injectable = idleBypass || (status & IdleStatus);
-        if (!idleBypass && injectable) {
-            idleTransition = true;
-            Write32(Request, Ready);
-            injectable = Wait(budget, deadline, [] {
-                const uint32_t current = Read32(Status);
-                return current != InvalidRead && !(current & (Fatal | IdleStatus)) && Read32(Request) == 0;
-            });
-        }
-        if (!injectable) {
-            result = idleTransition ? TpmResult::Timeout : TpmResult::Busy;
-            if (idleTransition) g_uncertain = true;
-        } else if (Before(deadline)) {
+        prepared = true;
+        if (!tpm::crb::ClearStaleCancel(Read32, Write32)) {
+            g_uncertain = true;
+        } else if (budget.Before(deadline)) {
             for (uint32_t i = 0; i < count; ++i) Write8(in + i, command[i]);
             Write32(Start, Invoke);
-            issued = true;
             if (!Wait(budget, deadline, [] { return Read32(Start) == 0; })) {
                 result = TpmResult::Timeout;
                 g_uncertain = true;
@@ -178,19 +184,14 @@ TpmResult Transfer(const uint8_t* command, uint32_t count, uint8_t* response,
             }
         } else {
             result = TpmResult::Timeout;
+            g_uncertain = true;
         }
     }
     if (!g_uncertain) {
-        if (!idleBypass && (idleTransition || issued)) {
-            Write32(Request, Idle);
-            if (!Wait(budget, deadline, [] {
-                const uint32_t current = Read32(Status);
-                return current != InvalidRead && !(current & Fatal) && (current & IdleStatus) &&
-                       Read32(Request) == 0;
-            })) {
-                g_uncertain = true;
-                if (result == TpmResult::Success) result = TpmResult::Timeout;
-            }
+        if (prepared && (!budget.Before(deadline) ||
+            !transition(tpm::crb::GoIdle))) {
+            g_uncertain = true;
+            if (result == TpmResult::Success) result = TpmResult::Timeout;
         }
         if (!g_uncertain) Write32(LocalControl, Relinquish);
     }
@@ -239,7 +240,7 @@ TpmResult Transfer(const uint8_t* command, uint32_t count, uint8_t* response,
     const uint8_t access = Read8(Access);
     if (access == 0xff || !(access & AccessValid)) return TpmResult::InterfaceError;
     if (access & Active) return TpmResult::Busy;
-    if (!Before(acquireDeadline)) return TpmResult::Timeout;
+    if (!budget.Before(acquireDeadline)) return TpmResult::Timeout;
     Write8(Access, Use);
     if (!Wait(budget, acquireDeadline, [] {
         const uint8_t current = Read8(Access);
@@ -251,7 +252,7 @@ TpmResult Transfer(const uint8_t* command, uint32_t count, uint8_t* response,
     TpmResult result = TpmResult::Timeout;
     if (!State(StatusFamilyMask, Tpm20StatusFamily)) {
         result = TpmResult::InterfaceError;
-    } else if (Before(deadline)) {
+    } else if (budget.Before(deadline)) {
         Write8(Status, Ready);
         if (Wait(budget, deadline, [] { return State(Ready, Ready); })) {
             uint32_t cursor = 0;
@@ -261,7 +262,7 @@ TpmResult Transfer(const uint8_t* command, uint32_t count, uint8_t* response,
                 while (burst-- && cursor < count - 1) Write8(Data, command[cursor++]);
                 if (!Wait(budget, deadline, [] { return State(Valid | Expect, Valid | Expect); })) break;
             }
-            if (cursor == count - 1 && Before(deadline) &&
+            if (cursor == count - 1 && budget.Before(deadline) &&
                 Wait(budget, deadline, [] { return State(Valid | Expect, Valid | Expect); })) {
                 Write8(Data, command[count - 1]);
                 if (Wait(budget, deadline, [] { return State(Valid | Expect, Valid); })) {
@@ -286,10 +287,8 @@ TpmResult Command(const uint8_t* command, uint32_t count, PollBudget& budget, ui
                   uint32_t& tpmRc, uint32_t& value) {
     if (!tpm::AllowedCommand(command, count)) return TpmResult::InterfaceError;
     if (g_uncertain) return TpmResult::InterfaceError;
-    const uint64_t now = Now();
-    if (!now) return TpmResult::NoClock;
-    if (now >= deadline) return TpmResult::Timeout;
-    const uint64_t localityDeadline = deadline - now < LocalityBudgetNs ? deadline : now + LocalityBudgetNs;
+    if (!budget.Before(deadline)) return TpmResult::Timeout;
+    const uint64_t localityDeadline = budget.ForPhase(deadline, tpm::LocalityBudgetNs);
     uint8_t response[tpm::PropertyBytes]{};
     uint32_t size = 0;
     const TpmResult result = g_info.transport == TpmTransport::Crb ?
@@ -375,11 +374,17 @@ TpmInfo TpmReadInfo() {
     TpmInfo out = g_info;
     if (out.result != TpmResult::Success) return out;
     Owner owner;
+    if (g_finalStep.Sealed()) {
+        out.result = TpmResult::Quiesced;
+        out.lockoutCounter = CachedLockout();
+        return out;
+    }
     if (!owner.held) { out.result = TpmResult::Busy; return out; }
-    const uint64_t now = Now();
-    if (!now) { out.result = TpmResult::NoClock; return out; }
-    const uint64_t deadline = now + CommandBudgetNs;
     PollBudget budget;
+    if (!budget.started || budget.started > ~uint64_t{0} - tpm::ServiceBudgetNs) {
+        out.result = TpmResult::NoClock; return out;
+    }
+    const uint64_t deadline = budget.started + tpm::ServiceBudgetNs;
     using tpm::Property;
     const struct { Property id; TpmProperty* result; } queries[]{
         {Property::Manufacturer, &out.manufacturer}, {Property::Firmware1, &out.firmware1},
@@ -389,6 +394,7 @@ TpmInfo TpmReadInfo() {
         {Property::LockoutRecovery, &out.lockoutRecovery}
     };
     for (const auto& query : queries) {
+        if (g_finalStep.Sealed()) { out.result = TpmResult::Quiesced; break; }
         uint8_t command[tpm::GetBytes]{};
         tpm::MakeGet(command, query.id);
         uint32_t rc = 0, value = 0;
@@ -408,16 +414,18 @@ TpmInfo TpmReadInfo() {
 
 TpmShutdownResult TpmShutdownClear() {
     TpmShutdownResult out{g_info.result, 0, CachedLockout()};
+    if (!g_finalStep.Seal()) { out.result = TpmResult::Quiesced; return out; }
     if (out.result != TpmResult::Success) return out;
-    const uint64_t now = Now();
-    if (!now) { out.result = TpmResult::NoClock; return out; }
+    PollBudget budget;
+    if (!budget.started || budget.started > ~uint64_t{0} - tpm::ServiceBudgetNs) {
+        out.result = TpmResult::NoClock; return out;
+    }
     Owner owner;
     if (!owner.held) { out.result = TpmResult::Busy; return out; }
     uint32_t unused = 0;
     uint8_t command[tpm::ShutdownBytes]{};
     tpm::MakeShutdown(command);
-    PollBudget budget;
-    out.result = Command(command, sizeof(command), budget, now + CommandBudgetNs, out.tpmRc, unused);
+    out.result = Command(command, sizeof(command), budget, budget.started + tpm::ServiceBudgetNs, out.tpmRc, unused);
     return out;
 }
 
@@ -434,6 +442,7 @@ const char* TpmResultName(TpmResult result) {
         case TpmResult::InterfaceError: return "interface-error";
         case TpmResult::InvalidResponse: return "invalid-response";
         case TpmResult::DeviceError: return "tpm-error";
+        case TpmResult::Quiesced: return "shutdown-quiesced";
     }
     return "unknown";
 }

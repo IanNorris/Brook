@@ -6,7 +6,7 @@ namespace brook {
 
 enum class TpmResult : uint8_t {
     Success, Absent, Unsupported, InvalidTable, Unadmitted, NoClock, Busy,
-    Timeout, InterfaceError, InvalidResponse, DeviceError
+    Timeout, InterfaceError, InvalidResponse, DeviceError, Quiesced
 };
 
 enum class TpmTransport : uint8_t { None, Crb, Fifo, AcpiStart };

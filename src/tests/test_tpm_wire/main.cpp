@@ -1,11 +1,115 @@
 #include <cassert>
 #include <cstring>
 #include "tpm_wire.h"
+#include "tpm_crb.h"
+#include "tpm_deadline.h"
 
 using namespace brook;
 using namespace brook::tpm;
 
+static void TestCrbHandshakes() {
+    using namespace brook::tpm::crb;
+    struct Device {
+        uint32_t capability = 1u << 9;  // Advertised idle bypass, actual Idle state.
+        uint32_t request = 0, status = IdleStatus, cancel = 1;
+        uint32_t readyWrites = 0, idleWrites = 0, cancelClears = 0, invokes = 0;
+        uint64_t now = 1, due = 0, delay = 120'000'000;
+        uint32_t Read(uint32_t offset) const {
+            if (offset == Request) return request;
+            if (offset == Status) return status;
+            assert(offset == Cancel);
+            return cancel;
+        }
+        void Write(uint32_t offset, uint32_t value) {
+            if (offset == Cancel) {
+                assert(cancel == 1 && !value && status == 0 && request == 0);
+                cancel = 0;
+                ++cancelClears;
+                return;
+            }
+            assert(offset == Request && !request);
+            request = value;
+            due = now + delay;
+            if (value == CmdReady) { assert(status == IdleStatus); ++readyWrites; }
+            else { assert(value == GoIdle && status == 0); ++idleWrites; }
+        }
+        void Step() {
+            now += 1'000'000;
+            if (request && now >= due) {
+                status = request == GoIdle ? IdleStatus : 0;
+                request = 0;
+            }
+        }
+        void Invoke(const uint8_t* command, uint32_t count, uint8_t* reply) {
+            assert(status == 0 && !request && !cancel && AllowedCommand(command, count));
+            ++invokes;
+            Header(reply, HeaderBytes, 0);
+        }
+    } device;
+    auto read = [&](uint32_t offset) { return device.Read(offset); };
+    auto write = [&](uint32_t offset, uint32_t value) { device.Write(offset, value); };
+    const uint64_t overall = device.now + ServiceBudgetNs;
+    ElapsedDeadline budget{device.now};
+    auto wait = [&](auto ready) {
+        const auto until = budget.ForPhase(overall, CrbTransitionBudgetNs);
+        while (budget.Before(device.now, until)) {
+            if (ready()) return true;
+            device.Step();
+        }
+        return false;
+    };
+    assert(device.capability && device.status == IdleStatus);
+    uint8_t command[GetBytes]{}, shutdown[ShutdownBytes]{}, reply[HeaderBytes]{};
+    MakeGet(command, Property::LockoutCounter);
+    MakeShutdown(shutdown);
+    for (uint32_t i = 0; i < 2; ++i) {
+        assert(Transition(read, write, wait, CmdReady));
+        assert(ClearStaleCancel(read, write));
+        if (!i) device.Invoke(command, sizeof(command), reply);
+        else device.Invoke(shutdown, sizeof(shutdown), reply);
+        assert(Transition(read, write, wait, GoIdle));
+    }
+    assert(device.readyWrites == 2 && device.idleWrites == 2 &&
+           device.cancelClears == 1 && device.invokes == 2 && device.status == IdleStatus);
+    device.delay = 250'000'000;
+    assert(!Transition(read, write, wait, CmdReady));
+    assert(device.invokes == 2);
+}
+
+static void TestBoundedDeadlineAndFinalStep() {
+    constexpr uint64_t start = 100, duration = ServiceBudgetNs;
+    ElapsedDeadline running{start};
+    assert(running.ForPhase(start + duration, LocalityBudgetNs) == start + LocalityBudgetNs);
+    for (uint64_t elapsed = 1; elapsed <= 600'000'000; elapsed += 100) {
+        assert(running.Before(start + elapsed, start + duration));
+    }
+    assert(running.Before(start + duration - 20'000'000, start + duration));
+    assert(running.ForPhase(start + duration, CrbTransitionBudgetNs) == start + duration);
+    assert(!running.Before(start + duration, start + duration));
+
+    ElapsedDeadline frozen{start};
+    for (uint32_t i = 1; i < FrozenClockPolls; ++i) assert(frozen.Before(start, start + duration));
+    assert(!frozen.Before(start, start + duration));
+    assert(!frozen.Before(start + 1, start + duration));
+    ElapsedDeadline revoked{start};
+    assert(!revoked.Before(0, start + duration));
+    assert(!revoked.Before(start + 1, start + duration));
+    ElapsedDeadline backwards{start};
+    assert(!backwards.Before(start - 1, start + duration));
+
+    FinalStep step;
+    unsigned diagnosticCommands = 0;
+    const auto diagnostic = [&] { if (!step.Sealed()) ++diagnosticCommands; };
+    diagnostic();
+    assert(step.Seal());       // Seals even if the final command itself has to fail open.
+    diagnostic();
+    assert(!step.Seal());
+    assert(diagnosticCommands == 1);
+}
+
 int main() {
+    TestCrbHandshakes();
+    TestBoundedDeadlineAndFinalStep();
     uint8_t shutdown[ShutdownBytes]{};
     MakeShutdown(shutdown);
     constexpr uint8_t expectedShutdown[]{0x80,1, 0,0,0,12, 0,0,1,0x45, 0,0};
