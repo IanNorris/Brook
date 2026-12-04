@@ -591,6 +591,7 @@ namespace {
 // its own buffer instead of the debug channel.
 NvAuxLock g_nvAuxLock;
 bool g_nvMapDone=false;
+uint64_t g_dpGlassRouteGeneration;
 char* g_nvAuxOut=nullptr;uint32_t g_nvAuxCap=0,g_nvAuxLen=0;
 void NvAuxSend(const char* t){
     if(!g_nvAuxOut){DebugChannelSend(t);return;}
@@ -655,6 +656,7 @@ bool NvAuxHandleLocked(const char* command){
         if(!found||(bar0&1)||!(PciConfigRead16(gpu.bus,gpu.dev,gpu.fn,4)&2)){NvAuxSend("{\"aux_error\":\"no GPU BAR0\"}\n");return true;}
         (void)bar0;
         if(!g_nvAuxWin){NvAuxSend("{\"aux_error\":\"map\"}\n");return true;}
+        if(pwMode || rtMode)__atomic_add_fetch(&g_dpGlassRouteGeneration,1,__ATOMIC_RELEASE);
 #if defined(BROOK_NV_DISPLAY)
         if(rtMode){
             nvdisp::DpTrainResult result{};
@@ -858,7 +860,9 @@ bool NvAuxHandle(const char* command,char* out,uint32_t cap){
             r.text(",");r.field("display",policy.display);
             r.text(",");r.field("revision",policy.revision);
             r.text(",");r.field("active",policy.active);
-            r.text(",");r.field("matched_renderer",policy.configured);
+            r.text(",");r.field("matched_renderer",policy.configured&BROOK_GPU_GLASS_POLICY_MASK);
+            r.text(",\"full_continuation\":");
+            r.text(policy.configured&BROOK_GPU_GLASS_POLICY_FULL_CONTINUATION?"true":"false");
             r.text(",");r.field("override_mask",policy.overrides);
             r.text(",");r.field("values",policy.values);
             r.text(",");r.field("heads",policy.heads);
@@ -996,9 +1000,10 @@ bool DpIdleLinkUp(uint32_t ch){
 // Blanking completion publishes after the AUX command drops its lock.
 static unsigned g_dpGlassPublisherBusy;
 static uint64_t g_dpGlassPublisherSequence;
-static void DpGlassPublishBegin(){
+static void DpGlassPublishBegin(bool routeChange){
     __atomic_add_fetch(&g_dpGlassPublisherBusy,1,__ATOMIC_ACQ_REL);
     __atomic_add_fetch(&g_dpGlassPublisherSequence,1,__ATOMIC_ACQ_REL);
+    if(routeChange)__atomic_add_fetch(&g_dpGlassRouteGeneration,1,__ATOMIC_RELEASE);
 }
 static void DpGlassPublishEnd(){
     __atomic_add_fetch(&g_dpGlassPublisherSequence,1,__ATOMIC_ACQ_REL);
@@ -1065,7 +1070,7 @@ void DpIdleWorker(void*){
         SpinLockRelease(&g_dpIdleLock);
         if(!action)continue;
         if(action==3){
-            DpGlassPublishBegin();
+            DpGlassPublishBegin(false);
             // Head active is enforced by retrain itself (refuses unless the
             // SOR's ARM state is an active DP link). D0 first: a replugged
             // or switched-back sink may come up in any power state.
@@ -1073,6 +1078,7 @@ void DpIdleWorker(void*){
             const bool up=DpIdleLinkUp(ch);
             if(logCheck||!up)KPrintf("dp-idle: link-watch check aux %u: %s (%s)\n",ch,up?"up":"DOWN",g_dpIdle.lastReply);
             if(!up){
+                __atomic_add_fetch(&g_dpGlassRouteGeneration,1,__ATOMIC_RELEASE);
                 KPrintf("dp-idle: link down on aux %u (%s); retraining\n",ch,g_dpIdle.lastReply);
                 result=DpIdleWake(ch,sor,link)?1:2;
             }
@@ -1085,7 +1091,7 @@ void DpIdleWorker(void*){
             SpinLockRelease(&g_dpIdleLock);
             continue;
         }
-        DpGlassPublishBegin();
+        DpGlassPublishBegin(true);
         const bool done=action==1?DpIdleBlank(ch):DpIdleWake(ch,sor,link);
         SpinLockAcquire(&g_dpIdleLock);
         if(action==1){if(done){g_dpIdle.blanked=true;++g_dpIdle.blanks;}
@@ -1115,7 +1121,7 @@ void DpIdleCommand(const char* p){
         if(g_dpIdle.seconds||g_dpIdle.wakeRequested){ok=false;}
         else{const uint32_t tch=g_dpIdle.ch,tsor=g_dpIdle.sor,tlink=g_dpIdle.link;
             g_dpIdle.handTest=true;
-            DpGlassPublishBegin();
+            DpGlassPublishBegin(true);
             SpinLockRelease(&g_dpIdleLock);
             const bool done=blank?DpIdleBlank(tch):DpIdleWake(tch,tsor,tlink);
             SpinLockAcquire(&g_dpIdleLock);g_dpIdle.handTest=false;ok=done;
@@ -1150,6 +1156,9 @@ void DpIdleCommand(const char* p){
 bool DpIdleGlassPublisherSnapshot(uint64_t& sequence){
     sequence=__atomic_load_n(&g_dpGlassPublisherSequence,__ATOMIC_ACQUIRE);
     return !__atomic_load_n(&g_dpGlassPublisherBusy,__ATOMIC_ACQUIRE);
+}
+uint64_t DpIdleGlassRouteGeneration(){
+    return __atomic_load_n(&g_dpGlassRouteGeneration,__ATOMIC_ACQUIRE);
 }
 NvAuxLock* NvAuxSharedLock(){return &g_nvAuxLock;}
 // nv-disp head1 sessions suspend dp-idle (idle-off and link watch) and restore it.

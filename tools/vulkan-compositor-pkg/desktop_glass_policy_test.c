@@ -16,6 +16,11 @@ int main(void)
     assert(!policy.blur_handoff_ns);
     desktop_glass_policy_handoff(&policy,boot,true,true,true,true,3);
     assert(policy.blur_handoff_ns==3);
+    assert(desktop_glass_policy_frame_marker(&policy,41,true,true,true,true)==41);
+    assert(!desktop_glass_policy_frame_marker(&policy,41,false,true,true,true));
+    assert(!desktop_glass_policy_frame_marker(&policy,41,true,false,true,true));
+    assert(!desktop_glass_policy_frame_marker(&policy,41,true,true,true,false));
+    assert(!desktop_glass_policy_full_draw(&policy,true)); // Continuation alone does not demand a draw.
     desktop_glass_policy_request(&policy,true,false);
     assert(!policy.latch_requested && policy.blur_revision==boot && policy.blur_handoff_ns==3);
 

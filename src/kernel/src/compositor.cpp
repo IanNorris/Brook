@@ -124,6 +124,8 @@ static CompositorPresentLease g_presentLease{};
 #if defined(BROOK_NV_DISPLAY) && !defined(BROOK_HOST_TEST)
 static bool g_nvGlassPrimaryPresented;
 static NvGlassLeases g_nvGlassLeases;
+// The scanout mapping lock serializes the material/lease incarnation.
+static uint64_t g_glassFrontMaterial=1,g_glassLegacyRoute=0;
 static GlassMaterialHold g_nvGlassMaterial;
 #endif
 // Compositor progress and guest time when the most recent leased image was
@@ -1252,6 +1254,9 @@ static bool AcquireDesktopPresentLeaseLocked(uint64_t owner, uint64_t tick)
 {
     const bool newLease = g_presentLease.owner != owner || !g_presentLease.Active(tick);
     if (!g_presentLease.Acquire(owner, tick, COMPOSITOR_PRESENT_LEASE_MS)) return false;
+#if defined(BROOK_NV_DISPLAY) && !defined(BROOK_HOST_TEST)
+    if(newLease)++g_glassFrontMaterial;
+#endif
     if (newLease && owner == g_rendererCapsOwner && (g_rendererCaps & BROOK_DESKTOP_CAP_GLASS_CLIENT_BODY))
         ++g_bodyRendererToken;
     return true;
@@ -1279,6 +1284,10 @@ uint32_t CompositorSetRendererCapabilities(uint64_t owner,uint32_t caps){
         if (g_rendererCapsOwner != nextOwner ||
             ((g_rendererCaps ^ caps) & BROOK_DESKTOP_CAP_GLASS_CLIENT_BODY))
             ++g_bodyRendererToken;
+#if defined(BROOK_NV_DISPLAY) && !defined(BROOK_HOST_TEST)
+        if(g_rendererCapsOwner!=nextOwner || ((g_rendererCaps^caps)&BROOK_DESKTOP_CAP_BACKDROP_BLUR))
+            ++g_glassFrontMaterial;
+#endif
         g_rendererCapsOwner = nextOwner;
         g_rendererCaps = caps;
     }
@@ -6695,18 +6704,32 @@ bool CompositorRefreshClientScanoutLease(uint64_t owner)
 #if defined(BROOK_NV_DISPLAY) && !defined(BROOK_HOST_TEST)
 static nvdisp::GlassPolicyTransaction g_glassPolicyTransaction;
 
-static uint32_t GlassPolicyHeads()
+static uint64_t GlassPolicyMaterial()
 {
-    OutputLayout layout;
-    CompositorGetOutputs(layout);
+    const uint64_t route=DpIdleGlassRouteGeneration();
+    if(g_glassLegacyRoute!=route){
+        g_glassLegacyRoute=route;
+        ++g_glassFrontMaterial;
+    }
+    return g_glassFrontMaterial;
+}
+
+static uint32_t GlassPolicyHeads(const OutputLayout& layout,uint32_t blanked)
+{
     uint32_t heads=0;
-    const uint32_t blanked=NvGlassBlankedHeadMask();
     for(uint32_t i=0;i<layout.count;++i)if(layout.enabled(i)){
         const uint32_t head=NvGlassOutputHead(layout.backends[i]);
         if(head==NvGlassHeads)return 0;
         if(!(blanked&(1u<<head)))heads|=1u<<head;
     }
     return heads;
+}
+
+static uint32_t GlassPolicyHeads()
+{
+    OutputLayout layout;
+    CompositorGetOutputs(layout);
+    return GlassPolicyHeads(layout,NvGlassBlankedHeadMask());
 }
 
 int CompositorNvGlassPolicy(NvGlassPolicyAction action,uint64_t owner,uint32_t bit,bool value,
@@ -6716,14 +6739,22 @@ int CompositorNvGlassPolicy(NvGlassPolicyAction action,uint64_t owner,uint32_t b
     const int result=[&] {
         auto& state=g_glassPolicyTransaction;
         static_assert(unsigned(nvdisp::GlassPolicyPhase::Failed)==BROOK_GPU_GLASS_POLICY_FAILED);
+        uint64_t dpSequence=0;
+        if(!DpIdleGlassPublisherSnapshot(dpSequence))return -11;
         const uint32_t heads=GlassPolicyHeads();
         uint32_t loadv=0;
-        const int status=heads?NvGlassPolicyLoadv(state.revision,heads,loadv):-95;
+        const uint64_t material=GlassPolicyMaterial();
+        const int status=heads?NvGlassPolicyLoadv(state.revision,heads,loadv,material):-95;
         if(status==-11)return status;
+        uint64_t currentDpSequence=0;
+        if(!DpIdleGlassPublisherSnapshot(currentDpSequence) || currentDpSequence!=dpSequence)
+            return -11;
         const nvdisp::GlassPolicyEpoch epoch{DesktopNvRendererCurrentOwner(),g_physFb?g_displayGeneration:0};
         if(owner && owner!=epoch.owner)return -116;
         const auto tick=ApicTickCount();
-        state.Refresh(epoch,status?0:heads,loadv,tick);
+        const bool leased=!g_scanoutNeedsRepair && g_presentLease.Active(tick) && g_presentLease.owner==epoch.owner &&
+            (g_nvGlassLeases.ActiveMask(epoch.display,tick,epoch.owner)&heads)==heads;
+        state.Refresh(epoch,status?0:heads,leased?loadv:0,tick,material);
         int error=0;
         switch(action){
         case NvGlassPolicyAction::Read: break;
@@ -6738,7 +6769,11 @@ int CompositorNvGlassPolicy(NvGlassPolicyAction action,uint64_t owner,uint32_t b
             break;
         }
         policy={epoch.display,state.revision,BROOK_GPU_GLASS_POLICY_VERSION,state.registered,
-                unsigned(state.phase),state.overrides,state.values,state.active,state.heads,loadv};
+                unsigned(state.phase),state.overrides,state.values,state.active,state.heads,leased?loadv:0};
+        if(state.registered)policy.configured|=BROOK_GPU_GLASS_POLICY_FULL_CONTINUATION;
+        if(leased && state.phase==nvdisp::GlassPolicyPhase::Observed &&
+           state.FullFrame(epoch,state.revision,heads,material,bool(state.values&nvdisp::GlassPolicyBlur)))
+            policy.configured|=BROOK_GPU_GLASS_POLICY_CONTINUING;
         return error;
     }();
     KMutexUnlock(&g_scanoutMappingLock);
@@ -6756,28 +6791,33 @@ static int VerifyGlassKeep(uint64_t token,bool requireReservation)
         if(!DpIdleGlassPublisherSnapshot(dpSequence))return -11;
         const uint32_t heads=GlassPolicyHeads();
         if(!g_physFb || !heads || CompositorKernelScreen())return -116;
+        const uint64_t material=GlassPolicyMaterial();
         struct Verify {
-            uint64_t token,dpSequence;
+            uint64_t token,dpSequence,material;
             uint32_t heads;
             bool requireReservation;
-        } verify{token,dpSequence,heads,requireReservation};
+        } verify{token,dpSequence,material,heads,requireReservation};
         uint32_t confirmed=0;
-        return NvGlassPolicyLoadv(token,heads,confirmed,[](void* opaque,uint32_t latched) {
+        return NvGlassPolicyLoadv(token,heads,confirmed,material,[](void* opaque,uint32_t latched) {
             const auto& check=*static_cast<Verify*>(opaque);
             auto& state=g_glassPolicyTransaction;
             // The owner read is the intent cutoff. AUX/geometry remain held;
             // a blanking edge across that read invalidates the snapshot.
             const nvdisp::GlassPolicyEpoch epoch{DesktopNvRendererCurrentOwner(),g_displayGeneration};
             uint64_t current=0;
+            const auto tick=ApicTickCount();
             if(!DpIdleGlassPublisherSnapshot(current) || current!=check.dpSequence ||
-               g_gopWriter || g_presentLease.owner!=epoch.owner ||
-               !g_presentLease.Active(ApicTickCount()))return false;
+               g_gopWriter || g_scanoutNeedsRepair || g_presentLease.owner!=epoch.owner ||
+               !g_presentLease.Active(tick) ||
+               (g_nvGlassLeases.ActiveMask(epoch.display,tick,epoch.owner)&check.heads)!=check.heads)
+                return false;
             if(state.active==nvdisp::GlassPolicyBlur){
                 const bool hasBlur=g_rendererCapsOwner==epoch.owner &&
                     (g_rendererCaps&BROOK_DESKTOP_CAP_BACKDROP_BLUR);
-                if(hasBlur!=bool(state.values&nvdisp::GlassPolicyBlur))return false;
+                if(hasBlur!=bool(state.values&nvdisp::GlassPolicyBlur) ||
+                   check.material!=state.observedMaterial)return false;
             }
-            if(check.requireReservation)return state.Seal(check.token,epoch,check.heads,latched);
+            if(check.requireReservation)return state.Seal(check.token,epoch,check.heads,latched,check.material);
             return check.token==state.revision && state.phase==nvdisp::GlassPolicyPhase::Observed &&
                 state.epoch==epoch && state.heads==check.heads &&
                 (state.active!=nvdisp::GlassPolicyBlur || latched==check.heads);
@@ -6808,7 +6848,7 @@ int CompositorNvGlassLatchAck(uint64_t owner,const ::BrookGpuGlassLatchAck& ack)
     auto& state=g_glassPolicyTransaction;
     const uint32_t heads=GlassPolicyHeads();
     uint32_t unused=0;
-    const int ready=heads?NvGlassPolicyLoadv(0,heads,unused):-95;
+    const int ready=heads?NvGlassPolicyLoadv(0,heads,unused,GlassPolicyMaterial()):-95;
     if(ready==-11){KMutexUnlock(&g_scanoutMappingLock);return -11;}
     state.Refresh(epoch,ready?0:heads,0,ApicTickCount());
     const bool ok=!ready && owner==epoch.owner && ack.display==epoch.display &&
@@ -6843,7 +6883,7 @@ int64_t CompositorPresentNvGlass(uint64_t owner, uint64_t display, void* prime,
                                  uint32_t width, uint32_t height, uint32_t stride,
                                  uint32_t fullscreenWindow, uint64_t incarnation,
                                  const NvGlassDamageUpdate* damage, uint32_t fullscreenOutput, uint64_t fullscreenBaseline,
-                                 uint64_t fullscreenModifier,uint64_t policyMarker,bool drewBlur)
+                                 uint64_t fullscreenModifier,uint64_t policyMarker,bool drewBlur,uint64_t policySerial)
 {
     CompositorMutexGuard frame(&g_linearDisplayFrameLock);
     CompositorMutexGuard geometry(&g_scanoutMappingLock);
@@ -6865,12 +6905,25 @@ int64_t CompositorPresentNvGlass(uint64_t owner, uint64_t display, void* prime,
     OutputLayout layout;
     CompositorGetOutputs(layout);
     const uint32_t blanked=NvGlassBlankedHeadMask();
+    const uint32_t policyHeads=GlassPolicyHeads(layout,blanked);
+    const bool hadGlobalLease=g_presentLease.Active(now) && g_presentLease.owner==owner;
+    const bool hadHeadLeases=(g_nvGlassLeases.ActiveMask(display,now,owner)&policyHeads)==policyHeads;
+    if(hadGlobalLease && !hadHeadLeases)++g_glassFrontMaterial;
+    const uint64_t material=GlassPolicyMaterial();
+    uint64_t proofMaterial=0;
+    NvGlassDamageUpdate fullPolicyFrame{};
     if(policyMarker){
         const auto& state=g_glassPolicyTransaction;
         const bool cap=g_rendererCapsOwner==owner && (g_rendererCaps&BROOK_DESKTOP_CAP_BACKDROP_BLUR);
-        if(fullscreenWindow || damage || !state.Current({owner,display},policyMarker,nvdisp::GlassPolicyBlur) ||
-           state.heads!=GlassPolicyHeads() || cap!=drewBlur || drewBlur!=bool(state.values&nvdisp::GlassPolicyBlur))
-            return -116;
+        if(fullscreenWindow || damage || cap!=drewBlur ||
+           !state.FullFrame({owner,display},policyMarker,policyHeads,material,drewBlur))return -116;
+        // An ordinary full frame can start a lease, but cannot prove that
+        // pixels from an earlier presentation incarnation are still current.
+        if(hadGlobalLease && hadHeadLeases)proofMaterial=material;
+        if(policySerial){
+            fullPolicyFrame={owner,display,policySerial,0,{0,0,int32_t(width),int32_t(height)}};
+            damage=&fullPolicyFrame;
+        }
     }
     const auto lit=[&](uint32_t i){
         return layout.enabled(i) && !(blanked&(1u<<NvGlassOutputHead(layout.backends[i])));
@@ -6927,11 +6980,13 @@ int64_t CompositorPresentNvGlass(uint64_t owner, uint64_t display, void* prime,
             failure=-16;
             continue;
         }
-        const int64_t result=NvGlassPresent(head,prime,width,height,stride,layout.rect(i),epoch,fullscreenWindow != 0,damage,fullscreenModifier,policyMarker);
+        const int64_t result=NvGlassPresent(head,prime,width,height,stride,layout.rect(i),epoch,fullscreenWindow != 0,damage,fullscreenModifier,proofMaterial?policyMarker:0,proofMaterial);
         // A BO that cannot be copied by the fullscreen path can still be composited.
         if(fullscreenModifier && result==-22)return result;
         if(!result) {
-            if(!g_nvGlassLeases.Presented(head,owner,ApicTickCount()))return -75;
+            const uint64_t tick=ApicTickCount();
+            if(hadHeadLeases && !lease.Active(tick))++g_glassFrontMaterial;
+            if(!g_nvGlassLeases.Presented(head,owner,tick))return -75;
             presented|=1u<<head;
             if(head==0)g_nvGlassPrimaryPresented=true;
         } else if(result==-5) {
@@ -7013,6 +7068,7 @@ void CompositorReleasePresentLease(uint64_t owner)
      released=g_presentLease.Release(owner);
 #if defined(BROOK_NV_DISPLAY) && !defined(BROOK_HOST_TEST)
      if(g_nvGlassLeases.Release(owner)){released=true;g_scanoutNeedsRepair=true;}
+     if(released)++g_glassFrontMaterial;
      released|=g_nvGlassMaterial.Release(owner);
 #endif
      if(owner && g_rendererCapsOwner==owner){g_rendererCapsOwner=0;g_rendererCaps=0;released=true;}}

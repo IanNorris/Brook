@@ -107,10 +107,31 @@ command and desktop `BROOK_FEATURE_GLASS_KEEP_STATUS` API report the most
 recent transaction. `pending` covers staging through verified publication.
 `kept` confirms the desired boot value is stored. Its separate `applied`
 value is null when the current display proof is unavailable. This can
-happen after a detach, lease expiry, or a newer normal frame replacing the
-blur revision's tagged front. A detach after authorization leaves the
-authorized durable keep eligible to finish. It does not automatically apply
-the saved override to a replacement renderer during the same boot.
+happen after a detach, lease expiry, route reset or an untagged frame
+replacing the blur revision's proved front. A detach after authorization
+leaves the authorized durable keep eligible to finish. It does not
+automatically apply the saved override to a replacement renderer during
+the same boot.
+
+A matched renderer can carry blur proof across an ordinary full frame
+without forcing a redraw. The initial request and restore still require
+actual matching LOADV on every affected head. Once observed, subsequent
+full frames may carry the same proof if the request, owner, display,
+head set and material and presentation incarnation still match. The
+kernel stores the witness on each queued buffer. Two heads may show
+different confirmed frames under the same policy. An armed replacement
+without matching proof makes that head uncertain until the front can
+be confirmed. A software write directly into the scanning slot also
+clears its proof.
+
+A full wrapper can carry the normal damage serial for the next frame's
+repair. The serial proves neither visibility nor material. An output that
+skips a no-damage update keeps its existing pixels and witness. A touched
+output that advances through a partial, direct or untagged update cannot
+inherit proof here. Partial-only activity can leave current application
+unknown or prevent a durable seal. Older matched variants retain the
+previous one-shot full proof until their kernel and renderer are both
+updated.
 
 A definite prepublication failure preserves the previous kept journal and
 tries to restore the previous effective selection. `restored` requires

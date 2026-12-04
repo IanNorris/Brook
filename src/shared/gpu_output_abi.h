@@ -229,11 +229,16 @@ struct BrookGpuNvFlipLog {
  * This interface supplies transient requests and proof, not a kept setting. */
 #define BROOK_GPU_HANDOFF_NV_GLASS_POLICY 70
 #define BROOK_GPU_HANDOFF_NV_GLASS_LATCH_ACK 71
+/* When FULL_CONTINUATION is negotiated, scalar a may carry a regional
+ * serial for the complete frame. The kernel derives the full rectangle. */
 #define BROOK_GPU_HANDOFF_NV_GLASS_POLICY_FRAME 72
 #define BROOK_GPU_GLASS_POLICY_VERSION 1u
 enum {
     BROOK_GPU_GLASS_POLICY_BLUR = 1, BROOK_GPU_GLASS_POLICY_LATCH = 2,
     BROOK_GPU_GLASS_POLICY_MASK = 3,
+    /* Kernel reply in configured, never a request/input bit. */
+    BROOK_GPU_GLASS_POLICY_FULL_CONTINUATION = 1u << 8,
+    BROOK_GPU_GLASS_POLICY_CONTINUING = 1u << 9,
 };
 enum {
     BROOK_GPU_GLASS_POLICY_IDLE, BROOK_GPU_GLASS_POLICY_PENDING,

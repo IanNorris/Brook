@@ -195,7 +195,7 @@ void DesktopNvRendererRevoke(uint64_t owner)
     }
 }
 
-static int64_t NvRendererHandoff(uint64_t op, uint64_t arg)
+static int64_t NvRendererHandoff(uint64_t op,uint64_t arg,uint64_t policySerial)
 {
     auto* proc = ProcessCurrent();
     if (!proc || !proc->fds) return -ESRCH;
@@ -337,6 +337,9 @@ static int64_t NvRendererHandoff(uint64_t op, uint64_t arg)
         wire=update.frame;
         if(!update.revision || update.drewBlur>1 || update.reserved ||
            !BrookGpuNvGlassFrameFits(wire.width,wire.height))return -EINVAL;
+        if(policySerial &&
+           !features::Matches(BootFeatureOverride("nv-glass-regional-draw",features::Platform::Nvidia),"on"))
+            return -EINVAL;
         policyMarker=update.revision;
         drewBlur=update.drewBlur!=0;
     } else if (!CopyFromUser(&wire, arg, sizeof(wire))) return -EFAULT;
@@ -344,7 +347,7 @@ static int64_t NvRendererHandoff(uint64_t op, uint64_t arg)
     FdRef source(proc, wire.fd);
     if (!source || source->type != FdType::NvPrime || !source->handle) return -EBADF;
     return CompositorPresentNvGlass(owner, wire.display, source->handle, wire.width, wire.height,
-                                    wire.stride, 0, 0, regional?&damage:nullptr,NvGlassAnyOutput,0,0,policyMarker,drewBlur);
+                                    wire.stride, 0, 0, regional?&damage:nullptr,NvGlassAnyOutput,0,0,policyMarker,drewBlur,policySerial);
 }
 #endif
 
@@ -395,7 +398,8 @@ int64_t sys_brook_gpu_handoff_ctl(uint64_t op,uint64_t arg,uint64_t a,uint64_t b
         op == BROOK_GPU_HANDOFF_NV_FULLSCREEN_BLOCK_COPY ||
         op == BROOK_GPU_HANDOFF_NV_GLASS_POLICY || op == BROOK_GPU_HANDOFF_NV_GLASS_LATCH_ACK ||
         op == BROOK_GPU_HANDOFF_NV_GLASS_POLICY_FRAME || op == BROOK_GPU_HANDOFF_NV_FLIP_LOG)
-        return a || b || c || d ? -EINVAL : NvRendererHandoff(op, arg);
+        return (a && op!=BROOK_GPU_HANDOFF_NV_GLASS_POLICY_FRAME) || b || c || d ?
+            -EINVAL : NvRendererHandoff(op,arg,a);
 #endif
 #if defined(BROOK_SSD_AUTO_RECOVERY) && !defined(BROOK_HOST_TEST)
     auto* proc=ProcessCurrent();if(!proc || !proc->fds)return -ESRCH;

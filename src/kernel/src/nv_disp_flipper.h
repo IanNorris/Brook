@@ -62,7 +62,8 @@ template<typename B> struct NvWindowFlipper{
     // scanout for one more LOADV before any producer can overwrite it.
     int8_t retired=-1;
     uint32_t retiredLoadv=0,lastLoadv=0;
-    uint64_t policyMarker[kMaxBuffers]{};
+    uint64_t policyMarker[kMaxBuffers]{},policyMaterial[kMaxBuffers]{};
+    uint64_t policyRoute=1;
     uint64_t armedAtUs=0;uint32_t armedTarget=0,armedIso=0;
     FlipStats st{};
     uint32_t interval=0;     // MIN_PRESENT_INTERVAL (0 = GOP value; 1 waits on MPI, see design §7)
@@ -88,7 +89,7 @@ template<typename B> struct NvWindowFlipper{
     void Init(B* backend,uint32_t window_,uint32_t head_,uint64_t ringVram,uint32_t putBytes,const Surface& a,const Surface& bb,int8_t frontBuf){
         b=backend;window=window_;chid=ChidWndw(window_);head=head_;ring=ringVram;put=putBytes;
         surf[0]=a;surf[1]=bb;surf[2]=surf[3]=Surface{};nbuf=2;front=frontBuf;armed=queued=retired=-1;state=FlipState::Idle;fail=FlipFail::None;st=FlipStats{};
-        for(auto& marker:policyMarker)marker=0;
+        InvalidatePolicyRoute();
         kickLoadv=armLoadv=0;armLoadvSure=false;loadvLive=true;
         lastVline=0;latchFrame=~0ull;probeCount=probeWant=0;flipRasterUs=0;
         vtotal=b->rd(RegArm(kChidCore,0x2064+head_*0x400))>>16;
@@ -190,8 +191,22 @@ template<typename B> struct NvWindowFlipper{
     bool ScanoutOwns(int8_t buf) const {
         return buf>=0&&(buf==front||buf==armed||buf==retired);
     }
-    bool PolicyOnFront(uint64_t revision) const {
-        return revision && Live() && front>=0 && front<int8_t(nbuf) && policyMarker[front]==revision;
+    void ClearPolicy(int8_t slot) {
+        if(slot>=0 && slot<int8_t(kMaxBuffers))policyMarker[slot]=policyMaterial[slot]=0;
+    }
+    void InvalidatePolicyRoute() {
+        ++policyRoute;
+        for(int8_t slot=0;slot<int8_t(kMaxBuffers);++slot)ClearPolicy(slot);
+    }
+    bool PolicyOnFront(uint64_t revision,uint64_t material=1) const {
+        const auto matches=[&](int8_t slot){
+            return slot>=0 && slot<int8_t(nbuf) && policyMarker[slot]==revision &&
+                   policyMaterial[slot]==material;
+        };
+        if(!revision || !material || !Live() || !matches(front))return false;
+        // A conflicting ARM may already be scanned before the normal poll
+        // promotes it to front. Matching ARM/older front are interchangeable.
+        return armed<0 || matches(armed);
     }
     bool HardwareArmed(int8_t buf) const {
         return buf>=0&&buf<int8_t(nbuf)&&
@@ -204,9 +219,10 @@ template<typename B> struct NvWindowFlipper{
     }
     // Present buffer `buf` at the next vblank. 0 = armed now, 1 = queued (mailbox:
     // replaces an older queued frame), -1 = not live.
-    int Present(int8_t buf,uint64_t mark=0){
+    int Present(int8_t buf,uint64_t mark=0,uint64_t material=1){
         if(buf<0||buf>=int8_t(nbuf)||ScanoutOwns(buf)||!Live())return -1;
         policyMarker[buf]=mark;
+        policyMaterial[buf]=mark?material:0;
         if(state==FlipState::Idle){++st.presents;
             if(queued>=0){queued=-1;++st.replaced;}
             // With LOADV completion an armed flip shows at the next vblank anyway, so only
@@ -306,6 +322,7 @@ template<typename B> struct NvWindowFlipper{
     // Synchronous submission for teardown (restore / hide): waits for anything in
     // flight, kicks the words, waits until ARM shows (iso, offset). Bounded.
     bool SubmitWait(const uint32_t* w,uint32_t n,uint32_t iso,uint32_t offset,uint32_t timeoutUs){
+        InvalidatePolicyRoute();
         const uint64_t t0=b->nowUs();
         while(state==FlipState::Armed&&b->nowUs()-t0<timeoutUs){(void)Poll();b->relax();}
         if(state!=FlipState::Idle)return false;

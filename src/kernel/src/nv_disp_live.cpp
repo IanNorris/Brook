@@ -559,6 +559,7 @@ int FlipPendingLocked(uint32_t o,const uint32_t* src,uint32_t srcStride){
     if(!scanning&&!SlotWritableLocked(o,bb,ce)){++p.noBuffer;return 0;}
     if(p.glassEpoch[bb])p.age.Stale(bb);
     p.glassEpoch[bb]=0;
+    f.ClearPolicy(bb); // The software copy can write the scanning slot in place.
     p.glassDamage.Reset();
     const uint32_t width=p.width,height=p.height;
     uint32_t* dst=p.px[bb];const uint32_t pitch=p.pitchPx;
@@ -1209,6 +1210,7 @@ void RelinkDisplayLocked(unsigned head, nvdisp::DpTrainResult& result)
         return;
     }
 
+    g_driver.f[head].InvalidatePolicyRoute();
     uint8_t power = 1, caps[4]{};
     uint32_t length = 1;
     const int wake = aux.Xfer(kAuxNativeWrite, kDpcdPower, &power, length, 3);
@@ -1311,6 +1313,8 @@ bool PollDisplayLink(unsigned head, uint64_t now, bool hpdEvent)
     const bool update = (status[2] & 0xc0u) != 0;
     const auto previous = watch.state;
     const bool changed = watch.Sample(now, state, update);
+    if ((changed && state != DpLinkState::Trained) || edidChanged)
+        g_driver.f[head].InvalidatePolicyRoute();
     if (edidRead) watch.needEdid = false;
     else if (hpdEvent || edidTried) watch.needEdid = true;
     if (changed || edidChanged)
@@ -1659,7 +1663,7 @@ bool NvGlassAllHeadsReady(uint32_t required){
     return NvGlassHeadsCovered(required,ready);
 }
 
-int NvGlassPolicyLoadv(uint64_t revision,uint32_t required,uint32_t& confirmed,
+int NvGlassPolicyLoadv(uint64_t revision,uint32_t required,uint32_t& confirmed,uint64_t material,
                       bool (*publish)(void*,uint32_t),void* context)
 {
     NvAuxLock* lock=NvAuxSharedLock();
@@ -1674,7 +1678,7 @@ int NvGlassPolicyLoadv(uint64_t revision,uint32_t required,uint32_t& confirmed,
             if(publish)result=-95;
             continue;
         }
-        if(g_driver.f[head].PolicyOnFront(revision))confirmed|=bit;
+        if(g_driver.f[head].PolicyOnFront(revision,material))confirmed|=bit;
     }
     if(!result && publish && !publish(context,confirmed))result=-116;
     NvAuxRelease(lock);
@@ -1751,7 +1755,7 @@ bool NvGlassRetainedCurrent(uint32_t head,uint64_t owner,uint64_t display,uint64
 
 int64_t NvGlassPresent(uint32_t head,void* prime,uint32_t width,uint32_t height,
                        uint32_t stride,const OutputRect& rect,uint64_t epoch,bool fullscreenCopy,
-                       const NvGlassDamageUpdate* damage,uint64_t fullscreenModifier,uint64_t policyMarker){
+                       const NvGlassDamageUpdate* damage,uint64_t fullscreenModifier,uint64_t policyMarker,uint64_t policyMaterial){
     NvGlassCrop crop;
     const OutputRect source=fullscreenCopy?OutputRect{0,0,rect.w,rect.h}:rect;
     if(!epoch || head>=NvGlassHeads || !NvGlassFrameCrop(width,height,stride,source,crop)){
@@ -1859,6 +1863,7 @@ int64_t NvGlassPresent(uint32_t head,void* prime,uint32_t width,uint32_t height,
         g_glassCopySlot = bb;
         const auto* ops = g_ceOps;
         const uint64_t slotVram = p.vram[bb];
+        const uint64_t policyRoute = f.policyRoute;
         ++p.ceKicks;
         const uint64_t w0 = PresentNowNs();
         const int completion = lock->FrameUnlocked() ? NvCeWaitBetweenProbes(
@@ -1896,7 +1901,9 @@ int64_t NvGlassPresent(uint32_t head,void* prime,uint32_t width,uint32_t height,
         p.glassEpoch[bb]=epoch;
         TraceSlotWrite(head,bb,{uint32_t(copy.y0),uint32_t(copy.y1)},"glass-ce");
         f.tag[bb]=damage?damage->serial:0;   // flip log: the Glass serial this slot shows
-        if(f.Present(bb,policyMarker)<0){frames.Reset();return -5;}
+        // A route reset may have occurred while CE completion released AUX.
+        const uint64_t mark=policyRoute==f.policyRoute?policyMarker:0;
+        if(f.Present(bb,mark,policyMaterial)<0){frames.Reset();return -5;}
         if(damage)frames.Commit(*damage,bb,change);
         else frames.Reset();
         if(job.width!=p.width || job.height!=p.height)++p.glassPartial;
@@ -2684,6 +2691,11 @@ NvHead0Arm NvDispHead0Arm(){
 NvHead0Arm NvDispHead0Fence(bool on,const char* why){
     if(on){
         __atomic_store_n(&g_head0Fence,true,__ATOMIC_RELEASE);
+        {
+            NvAuxLock* lock=NvAuxSharedLock();NvAuxAcquire(lock);
+            g_driver.f[0].InvalidatePolicyRoute();
+            NvAuxRelease(lock);
+        }
         // let an armed flip land (the presenter's Tick moves it to Idle) before RM work starts
         for(int i=0;i<100;++i){
             NvAuxLock* lock=NvAuxSharedLock();NvAuxAcquire(lock);

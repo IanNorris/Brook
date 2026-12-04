@@ -1926,9 +1926,14 @@ static int render_frame(int drm,struct RenderContext *ctx,uint32_t *visible,uint
     const uint64_t blurRevision=g_glassPolicy.blur_revision;
     const bool frameBlur=(g_rendererCapsAccepted & BROOK_DESKTOP_CAP_BACKDROP_BLUR)!=0;
     const bool matchingBlur=desktop_glass_policy_provable(&g_glassPolicy,g_rendererCapsKnown,frameBlur,frameBlur);
-    const uint64_t policyMarker=glass_policy_waiting() && g_glassPolicyKernel.active==BROOK_GPU_GLASS_POLICY_BLUR &&
+    const bool policyAwaiting=glass_policy_waiting();
+    const bool supportsPolicyContinuation=(g_glassPolicyKernel.configured&BROOK_GPU_GLASS_POLICY_FULL_CONTINUATION)!=0;
+    const bool policyContinuing=(g_glassPolicyKernel.configured&BROOK_GPU_GLASS_POLICY_CONTINUING)!=0;
+    const uint64_t policyMarker=(policyAwaiting || policyContinuing) &&
+        g_glassPolicyKernel.active==BROOK_GPU_GLASS_POLICY_BLUR &&
         g_glassPolicyKernel.display==identity.display && matchingBlur && (!frameBlur || !g_backdropUnavailable)?g_glassPolicyKernel.revision:0;
-    const bool policyFull=g_nvGlass && (policyMarker || desktop_glass_policy_full_draw(&g_glassPolicy,frameBlur));
+    const bool policyFull=g_nvGlass && ((policyAwaiting && policyMarker) ||
+        desktop_glass_policy_full_draw(&g_glassPolicy,frameBlur));
     if(policyFull)fullscreenObserved=0;
     track->glassKey=bodyKey?quad_backdrop_mix(blur.damageKey,bodyKey):blur.damageKey;
     track->glassDamage=track->bodyDamage;
@@ -2378,21 +2383,30 @@ nv_quad_replan:
                     (uint32_t)(r->right-r->left),(uint32_t)(r->bottom-r->top)};}
         }
         const bool drewBlur=brook_vk_quad_pass_drew_blur(ctx->quad);
+        const bool fullDraw=draw.count==1 && !area.left && !area.top &&
+            area.right==width && area.bottom==height;
         const struct BrookGpuGlassPolicyFrame policyFrame={request,
-            !attemptPartial && desktop_glass_policy_provable(&g_glassPolicy,g_rendererCapsKnown,frameBlur,drewBlur)?
-                policyMarker:0, drewBlur,0};
+            desktop_glass_policy_frame_marker(&g_glassPolicy,policyMarker,
+                fullDraw,g_rendererCapsKnown,frameBlur,drewBlur),drewBlur,0};
         const int presentOp=policyFrame.revision?BROOK_GPU_HANDOFF_NV_GLASS_POLICY_FRAME:
             useRects?BROOK_GPU_HANDOFF_NV_PRESENT_REGIONAL_RECTS:
             g_nvRegionalDraw?BROOK_GPU_HANDOFF_NV_PRESENT_REGIONAL:BROOK_GPU_HANDOFF_NV_PRESENT;
         const void *presentRequest=policyFrame.revision?(const void *)&policyFrame:
             useRects?(const void *)&regionalRects:g_nvRegionalDraw?(const void *)&regional:(const void *)&request;
+        const uint64_t policySerial=policyFrame.revision && supportsPolicyContinuation?regional.serial:0;
         unsigned presentDelayUs=desktop_nv_slot_retry_next_us(0,g_nvFastRelease);
         int presentError=0;uint64_t retryStartNs=0;unsigned frameRetries=0;
         for(;;){
-            if(!syscall(BROOK_SYS_GPU_HANDOFF_CTL,presentOp,presentRequest,0,0,0,0)){
+            if(!syscall(BROOK_SYS_GPU_HANDOFF_CTL,presentOp,presentRequest,policySerial,0,0,0)){
                 presentError=0;break;
             }
             presentError=errno;
+            if(presentError==ESTALE && presentOp==BROOK_GPU_HANDOFF_NV_GLASS_POLICY_FRAME){
+                // Policy can change after recording. Drop those pixels and
+                // rebuild against the next matched renderer policy.
+                g_glassPolicyPollNs=0;
+                result=2;stage="nv_glass_policy_changed";goto done;
+            }
             const uint64_t now=monotonic_ns();
             if(presentError!=EAGAIN || !now || now<presentStartNs || now-presentStartNs>=100000000ull)break;
             ++g_nvTiming.retries;++frameRetries;

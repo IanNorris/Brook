@@ -18,7 +18,7 @@ struct GlassPolicyTransaction {
     static constexpr uint64_t kTimeoutMs=3500;
     GlassPolicyEpoch epoch{};
     GlassPolicyPhase phase=GlassPolicyPhase::Idle;
-    uint64_t revision=0, started=0, reserved=0;
+    uint64_t revision=0, started=0, reserved=0, observedMaterial=0;
     uint32_t registered=0, overrides=0, values=0, active=0, previous=0, heads=0;
     bool sealed=false, settled=false;
 
@@ -33,6 +33,7 @@ struct GlassPolicyTransaction {
         if(phase!=GlassPolicyPhase::Idle)phase=GlassPolicyPhase::Failed;
         epoch=observed;
         registered=overrides=values=active=previous=heads=0;
+        observedMaterial=0;
     }
     void Register(const GlassPolicyEpoch& observed,uint32_t configured) {
         Bind(observed);
@@ -46,6 +47,7 @@ struct GlassPolicyTransaction {
            !(registered&bit) || !affected || reserved || Waiting() || (phase==GlassPolicyPhase::Observed && !settled) || revision==~uint64_t{0} ||
            (phase==GlassPolicyPhase::Failed && overrides))return false;
         sealed=settled=false;
+        observedMaterial=0;
         previous=values&bit;
         values=(values&~bit)|(enable?bit:0u);
         overrides|=bit;
@@ -59,21 +61,31 @@ struct GlassPolicyTransaction {
     bool BeginRestore(uint64_t now) {
         if((phase!=GlassPolicyPhase::Pending && phase!=GlassPolicyPhase::Observed) ||
            sealed || settled || revision==~uint64_t{0})return false;
+        observedMaterial=0;
         values=(values&~active)|previous;
         ++revision;
         started=now;
         phase=GlassPolicyPhase::Reverting;
         return true;
     }
+    bool FullFrame(const GlassPolicyEpoch& observed,uint64_t request,uint32_t affected,
+                   uint64_t material,bool blur) const {
+        if(!request || !affected || affected!=heads || active!=GlassPolicyBlur ||
+           !(epoch==observed) || request!=revision || blur!=bool(values&GlassPolicyBlur))return false;
+        // Pending/Reverting still require initial proof. Observed full frames
+        // can only continue the already witnessed presentation incarnation.
+        return Waiting() || (phase==GlassPolicyPhase::Observed &&
+               observedMaterial && observedMaterial==material);
+    }
     bool Reserve() {
         if(reserved || phase!=GlassPolicyPhase::Pending || !revision)return false;
         reserved=revision;
         return true;
     }
-    bool Seal(uint64_t token,const GlassPolicyEpoch& observed,uint32_t affected,uint32_t confirmed) {
+    bool Seal(uint64_t token,const GlassPolicyEpoch& observed,uint32_t affected,uint32_t confirmed,uint64_t material=1) {
         if(sealed || !token || reserved!=token || revision!=token || phase!=GlassPolicyPhase::Observed ||
            !(epoch==observed) || !heads || heads!=affected ||
-           (active==GlassPolicyBlur && heads!=confirmed))return false;
+           (active==GlassPolicyBlur && (heads!=confirmed || !observedMaterial || observedMaterial!=material)))return false;
         sealed=true;
         return true;
     }
@@ -89,7 +101,7 @@ struct GlassPolicyTransaction {
         settled=true;
         return true;
     }
-    void Refresh(const GlassPolicyEpoch& observed,uint32_t affected,uint32_t loadv,uint64_t now) {
+    void Refresh(const GlassPolicyEpoch& observed,uint32_t affected,uint32_t loadv,uint64_t now,uint64_t material=1) {
         Bind(observed);
         if(phase==GlassPolicyPhase::Observed && heads!=affected){
             if(!BeginRestore(now))phase=GlassPolicyPhase::Failed;
@@ -101,8 +113,10 @@ struct GlassPolicyTransaction {
                 phase=GlassPolicyPhase::Failed;
             return;
         }
-        if(active==GlassPolicyBlur && loadv==heads)
+        if(active==GlassPolicyBlur && material && loadv==heads){
+            observedMaterial=material;
             phase=phase==GlassPolicyPhase::Reverting?GlassPolicyPhase::Restored:GlassPolicyPhase::Observed;
+        }
     }
     bool ReportLatch(const GlassPolicyEpoch& observed,uint64_t request,bool enabled) {
         if(!Current(observed,request,GlassPolicyLatch) || enabled!=bool(values&GlassPolicyLatch))

@@ -323,7 +323,8 @@ int64_t CompositorPresentNvGlass(uint64_t owner, uint64_t display, void* prime,
                                  uint32_t fullscreenWindow = 0, uint64_t incarnation = 0,
                                  const NvGlassDamageUpdate* damage = nullptr,
                                  uint32_t fullscreenOutput = NvGlassAnyOutput, uint64_t fullscreenBaseline = 0,
-                                 uint64_t fullscreenModifier = 0, uint64_t policyMarker = 0, bool drewBlur = false);
+                                 uint64_t fullscreenModifier = 0, uint64_t policyMarker = 0, bool drewBlur = false,
+                                 uint64_t policySerial = 0);
 #endif
 bool CompositorRefreshClientScanoutLease(uint64_t owner);
 

@@ -922,33 +922,98 @@ static void TestGlassPolicyTwoHeadLoadv() {
     auto& right=g.d->f[1];
     GlassPolicyTransaction state;
     const GlassPolicyEpoch owner{17,19};
+    constexpr uint64_t material=41;
     state.Register(owner,0);
-    assert(state.Start(owner,GlassPolicyBlur,true,3,100));
+    assert(state.Start(owner,GlassPolicyBlur,true,3,100) && state.Reserve());
     const uint64_t tag=state.revision;
-    const auto front=[&] {
-        return (left.PolicyOnFront(tag)?1u:0u)|(right.PolicyOnFront(tag)?2u:0u);
+    const auto front=[&](uint64_t revision) {
+        return (left.PolicyOnFront(revision,material)?1u:0u)|(right.PolicyOnFront(revision,material)?2u:0u);
     };
-    assert(left.Present(left.Back(),tag)==0);
-    const int8_t back=right.Back();
-    assert(right.Present(back,tag)==0);
-    assert(!front()); // Neither successful arm counts as presentation.
-    ++g.c.loadvManual[0];left.Poll();
-    assert(front()==1);
-    state.Refresh(owner,3,front(),101);
+    const auto load=[&](unsigned head){
+        ++g.c.loadvManual[head];
+        g.d->f[head].Poll();
+    };
+    assert(left.Present(left.Back(),tag,material)==0);
+    assert(right.Present(right.Back(),tag,material)==0);
+    assert(!front(tag)); // Neither successful arm counts as presentation.
+    load(0);
+    assert(front(tag)==1);
+    state.Refresh(owner,3,front(tag),101,material);
     assert(state.phase==GlassPolicyPhase::Pending);
-    ++g.c.loadvManual[1];right.Poll();
-    assert(front()==3);
-    state.Refresh(owner,3,front(),102);
+    load(1);
+    assert(front(tag)==3);
+    state.Refresh(owner,3,front(tag),102,material);
     assert(state.phase==GlassPolicyPhase::Observed);
-    assert(!left.PolicyOnFront(tag+1) && !right.PolicyOnFront(tag+1));
-    ++g.c.loadvManual[1];
-    const int8_t replacement=right.Back();
-    assert(replacement>=0 && right.Present(replacement)==0);
-    ++g.c.loadvManual[1];right.Poll();
-    assert(!right.PolicyOnFront(tag)); // Untagged front superseded the old proof.
+    assert(state.FullFrame(owner,tag,3,material,true));
+    assert(!state.FullFrame({17,20},tag,3,material,true)); // Replaced display
+    assert(!state.FullFrame({18,19},tag,3,material,true)); // Replaced owner
+    assert(!state.FullFrame(owner,tag,1,material,true)); // Different head coverage
+    assert(!state.FullFrame(owner,tag,3,material+1,true)); // New lease or capability
+    assert(!state.FullFrame(owner,tag,3,material,false)); // Opposite actual shader path
+    assert(!state.FullFrame(owner,tag+1,3,material,true));
+    const int8_t leftInitial=left.front;
+    left.ReleaseRetired(++g.c.loadvManual[0]);
+    assert(left.Present(left.Back(),tag,material)==0);
+    assert(front(tag)==3 && left.front==leftInitial);
+    load(0);
+    assert(front(tag)==3 && left.front!=leftInitial); // Matching new left, original right
+    assert(!state.Seal(tag,owner,3,front(tag),material+1));
+    assert(state.Seal(tag,owner,3,front(tag),material));
+    assert(state.Finish(tag,true,103));
+
+    // A partial/no-damage head changes no front. A committed ordinary
+    // untagged write on the other head cannot inherit this proof.
+    const int8_t leftSaved=left.front;
+    brook::NvGlassDamageFrames leftDamage;
+    leftDamage.Commit({17,19,1,0,{0,0,100,100}},leftSaved,{0,0,100,100});
+    const brook::NvGlassDamageUpdate siblingDamage{17,19,2,1,{100,0,200,100}};
+    const auto skipped=leftDamage.Changed(siblingDamage,{0,0,100,100});
+    assert(skipped.empty());
+    leftDamage.Commit(siblingDamage,-1,skipped);
+    assert(leftDamage.serial==2 && left.front==leftSaved && front(tag)==3);
+    right.ReleaseRetired(++g.c.loadvManual[1]);
+    assert(right.Present(right.Back())==0);
+    assert(front(tag)==1); // It may have landed before the software poll.
+    load(1);
+    assert(front(tag)==1 && left.front==leftSaved);
+    left.ReleaseRetired(++g.c.loadvManual[0]);
+    assert(left.Present(left.Back(),tag,material)==0);
+    load(0);
+    assert(front(tag)==1);
+    left.ClearPolicy(left.front); // A software write directly into scanout.
+    assert(front(tag)==0);
+    left.InvalidatePolicyRoute();
+    right.InvalidatePolicyRoute();
+    assert(front(tag)==0);
+
+    assert(state.Start(owner,GlassPolicyBlur,false,3,104));
+    const uint64_t candidate=state.revision;
+    assert(state.FullFrame(owner,candidate,3,material,false));
+    left.ReleaseRetired(++g.c.loadvManual[0]);
+    assert(left.Present(left.Back(),candidate,material)==0); // Still only armed
+    assert(state.BeginRestore(105));
+    const uint64_t restore=state.revision;
+    assert(!state.FullFrame(owner,candidate,3,material,false));
+    assert(!state.FullFrame(owner,restore,3,material,false)); // Opposite to restored On
+    assert(state.FullFrame(owner,restore,3,material,true));
+    load(0); // An already armed predecessor can still land.
+    assert(front(restore)==0);
+    state.Refresh(owner,3,front(restore),106,material);
+    assert(state.phase==GlassPolicyPhase::Reverting);
+    left.ReleaseRetired(++g.c.loadvManual[0]);
+    right.ReleaseRetired(++g.c.loadvManual[1]);
+    assert(left.Present(left.Back(),restore,material)==0);
+    assert(right.Present(right.Back(),restore,material)==0);
+    load(1);
+    state.Refresh(owner,3,front(restore),107,material);
+    assert(state.phase==GlassPolicyPhase::Reverting);
+    load(0);
+    state.Refresh(owner,3,front(restore),108,material);
+    assert(state.phase==GlassPolicyPhase::Restored);
     g.c.manualLoadv=false;
     g.d->Quiesce();
 }
+
 int main(){
     TestGlassPolicyTransaction();
     TestGlassPolicyDurableCutoff();
