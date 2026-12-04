@@ -3,6 +3,9 @@
 #include <cstring>
 #include <string>
 #include "../../shared/update/payload.h"
+#include "../../shared/update/stick_set.h"
+
+static_assert(BROOK_STICK_SET_KERNEL_MAX == 32u * 1024u * 1024u);
 static std::string hash(const std::string& text) {
     uint8_t result[32];BrookSha256 s;BrookShaInit(&s);
     // Deliberately exercise incremental boundaries, not only the one-shot helper.
@@ -26,5 +29,27 @@ int main(){
     for(unsigned i=0;i<128;i++){a[i]^=1;assert(!BrookUpdateRecordValid(a));a[i]^=1;}
     BrookUpdatePut64(b+24,BROOK_UPDATE_KERNEL_MAX+1ull);seal(b);assert(!BrookUpdateRecordValid(b));
     BrookUpdatePut64(b+24,64);BrookUpdatePut64(b+32,BROOK_UPDATE_INITRD_MAX+1ull);seal(b);assert(!BrookUpdateRecordValid(b));
+    // The guarded kernel uses this order to read and confirm a booted slot.
+    // Keep the smaller confirmed slot available as a rollback candidate.
+    uint8_t records[BROOK_UPDATE_ONLINE_SLOTS][BROOK_UPDATE_RECORD_BYTES]{};
+    memcpy(records[0], a, sizeof(a));
+    memcpy(records[2], a, sizeof(a));
+    BrookUpdatePut32(records[2] + 16, 2);
+    BrookUpdatePut64(records[2] + 8, 2);
+    unsigned order[BROOK_UPDATE_ONLINE_SLOTS]{};
+    for (uint64_t size : {BROOK_UPDATE_LEGACY_KERNEL_MAX,
+                          BROOK_UPDATE_LEGACY_KERNEL_MAX + 1u,
+                          16u * 1024u * 1024u,
+                          16u * 1024u * 1024u + 1u}) {
+        BrookUpdatePut64(records[2] + 24, size);
+        seal(records[2]);
+        if (size <= BROOK_UPDATE_KERNEL_MAX) {
+            assert(BrookUpdateOrder(records, BROOK_UPDATE_ONLINE_SLOTS, order) == 2);
+            assert(order[0] == 2 && order[1] == 0);
+        } else {
+            assert(BrookUpdateOrder(records, BROOK_UPDATE_ONLINE_SLOTS, order) == 1);
+            assert(order[0] == 0);
+        }
+    }
     puts("UPDATE_PAYLOAD_PASS");
 }
