@@ -3138,7 +3138,9 @@ static int output_sync_extra(void) {
         }
     }
     if (test_desc.width && n == 1) { descs[1] = test_desc; n = 2; }
-    if (g_xoutputs_known && header.generation == g_xoutputs_generation) return 0;
+    /* No early return on an unchanged layout generation: a desktop scale
+     * change updates each output's scale_percent without a new generation,
+     * and the per-output comparison below only re-sends what changed. */
     g_xoutputs_known = 1; g_xoutputs_generation = header.generation;
     const struct brook_output_desc primary=n>0?descs[0]:(struct brook_output_desc){0};
     const int primary_changed=memcmp(&g_xoutputs[0].desc,&primary,sizeof(primary))!=0;

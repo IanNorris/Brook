@@ -14,12 +14,22 @@ static int32_t hotspot_x,hotspot_y;
 static uint32_t native_width,native_height,presents,dirty_calls;
 static uint32_t expected_width=8,expected_height=6;
 static long applied_percent=100, preferred_cursor_size=24;
+static struct brook_output_desc test_outputs[2];
+static unsigned test_output_count;
 
 static long test_syscall(long number,...) {
     if(number==BROOK_SYS_WM_SIGNAL_DIRTY) { ++dirty_calls;return 0; }
     if(number==0xB06){errno=EOPNOTSUPP;return -1;}
     va_list ap;va_start(ap,number);
     if(number==BROOK_SYS_INPUT_PREFERENCES){va_end(ap);return preferred_cursor_size;}
+    if(number==BROOK_SYS_WM_GET_OUTPUTS){
+        struct brook_outputs_header *h=(void *)va_arg(ap,long);struct brook_output_desc *o=(void *)va_arg(ap,long);
+        va_end(ap);
+        /* The layout generation stays put across a desktop scale change. */
+        *h=(struct brook_outputs_header){test_output_count,0,7};
+        memcpy(o,test_outputs,sizeof(test_outputs[0])*test_output_count);
+        return test_output_count;
+    }
     if(number==0xB04){long op=va_arg(ap,long);va_end(ap);return op==0?200:applied_percent;}
     if (number==BROOK_SYS_WM_CREATE_WINDOW || number==BROOK_SYS_WM_RESIZE_VFB) {
         if (number==BROOK_SYS_WM_RESIZE_VFB) (void)va_arg(ap,long);
@@ -258,7 +268,38 @@ static void test_named_cursor_live()
     puts("CURSOR_SHAPE_PASS native artwork, two live changes, stale serial, hidden cursor");
 }
 
+
+/* A Settings scale change reaches windows on the second head: the kernel
+ * reports head 1's new scale_percent under the same layout generation. */
+static void test_second_head_scale_change(void) {
+    int pair[2];assert(!socketpair(AF_UNIX,SOCK_STREAM,0,pair));
+    struct wl_display *display=wl_display_create();assert(display);
+    struct wl_display *saved=g_display;g_display=display;
+    test_outputs[0]=(struct brook_output_desc){0,0,0,1920,1080,60000,100,
+        BROOK_OUTPUT_CONNECTED|BROOK_OUTPUT_ENABLED|BROOK_OUTPUT_PRIMARY,"BROOK-1"};
+    test_outputs[1]=(struct brook_output_desc){1,1920,0,1920,1080,60000,100,
+        BROOK_OUTPUT_CONNECTED|BROOK_OUTPUT_ENABLED,"BROOK-2"};
+    test_output_count=2;
+    output_sync_extra();
+    assert(g_xoutputs[1].global && output_scale120(1)==BROOK_WL_SCALE_ONE);
+    test_outputs[0].scale_percent=test_outputs[1].scale_percent=150;
+    output_sync_extra();
+    assert(output_scale120(1)==150*BROOK_WL_SCALE_ONE/100);
+    /* Unchanged: nothing re-sent, nothing reset. */
+    assert(!(output_sync_extra()&1));
+    test_outputs[1].scale_percent=120;
+    assert(output_sync_extra()&1);
+    assert(output_scale120(1)==144);
+    wl_global_destroy(g_xoutputs[1].global);g_xoutputs[1].global=NULL;
+    memset(&g_xoutputs,0,sizeof(g_xoutputs));g_xoutputs_known=0;test_output_count=0;
+    g_display=saved;
+    close(pair[0]);close(pair[1]);
+    wl_display_destroy(display);
+    puts("SECOND_HEAD_SCALE_PASS head 1 follows a scale change under one layout generation");
+}
+
 int main(void) {
+    test_second_head_scale_change();
     test_named_cursor_live();
     int pair[2];assert(!socketpair(AF_UNIX,SOCK_STREAM,0,pair));
     struct wl_display *d=wl_display_create();assert(d);
