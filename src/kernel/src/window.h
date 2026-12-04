@@ -972,7 +972,8 @@ void WmLauncherExec(int itemIdx);
 // The launcher power confirmation is showing; it owns Enter, Escape, Tab and
 // Left/Right until dismissed.
 bool WmLauncherPowerPrompt();
-void WmLauncherPowerKey(uint8_t scan);
+void WmLauncherPromptShutdown();
+void WmLauncherPowerKey(uint8_t scan, bool localSeat);
 void WmSetLaunchInhibited(bool inhibited);
 bool WmLauncherDispatching();
 

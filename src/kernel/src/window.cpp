@@ -3404,12 +3404,24 @@ static void LauncherPowerRun(LauncherPowerCommand command)
 
 bool WmLauncherPowerPrompt() { return g_launcherOpen && g_launcherPower.prompt(); }
 
-void WmLauncherPowerKey(uint8_t scan)
+void WmLauncherPromptShutdown()
+{
+    char active[33];
+    if (ShutdownActiveRequest(active)) return;
+    if (!g_launcherOpen) WmLauncherToggle();
+    if (!g_launcherOpen || g_launcherPower.pending() == LauncherPowerAction::Shutdown) return;
+    g_launcherModel.CancelPointer();
+    g_launcherModel.CloseMenu();
+    g_launcherPower.PromptLocalShutdown(ApicTickCount());
+    CompositorMarkDirty();CompositorWake();
+}
+
+void WmLauncherPowerKey(uint8_t scan, bool localSeat)
 {
     if(!WmLauncherPowerPrompt())return;
     const LauncherPowerKey key=scan==0x01?LauncherPowerKey::Escape:scan==0x1C?LauncherPowerKey::Enter:
         scan==SC_EXT_LEFT?LauncherPowerKey::Previous:LauncherPowerKey::Next;
-    LauncherPowerRun(g_launcherPower.Key(key,ApicTickCount()));
+    LauncherPowerRun(g_launcherPower.Key(key, ApicTickCount(), localSeat));
 }
 
 void WmLauncherExec(int itemIdx)

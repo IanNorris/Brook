@@ -117,8 +117,25 @@ static void keyboard() {
     CHECK(g.Key(LauncherPowerKey::Enter,4500)==C::Restart&&!g.prompt()&&!g.confirmFocused());
 }
 
+static void localKeyboardShutdown() {
+    LauncherPowerGuard g;
+    g.PromptLocalShutdown(1000);
+    CHECK(g.pending() == LauncherPowerAction::Shutdown && !g.confirmFocused());
+    CHECK(g.Key(LauncherPowerKey::Next, 1300) == C::None && !g.confirmFocused());
+    CHECK(g.Key(LauncherPowerKey::Next, 1300, true) == C::None && g.confirmFocused());
+    CHECK(g.Key(LauncherPowerKey::Enter, 1400) == C::None && g.prompt());
+    CHECK(g.Activate(T::Confirm, 1400) == C::None && g.prompt());
+    CHECK(g.Key(LauncherPowerKey::Enter, 1399, true) == C::None && g.prompt());
+    CHECK(g.Key(LauncherPowerKey::Enter, 1400, true) == C::Shutdown && !g.prompt());
+
+    g.PromptLocalShutdown(2000);
+    CHECK(g.Key(LauncherPowerKey::Escape, 2100, true) == C::None && !g.prompt());
+    CHECK(g.Activate(T::Shutdown, 2200) == C::None);
+    CHECK(g.Activate(T::Confirm, 2800) == C::Shutdown && !g.prompt());
+}
+
 int main() {
-    geometry();hits();doubleClick();confirm();keyboard();
+    geometry();hits();doubleClick();confirm();keyboard();localKeyboardShutdown();
     std::puts("launcher power: ok");
     return 0;
 }

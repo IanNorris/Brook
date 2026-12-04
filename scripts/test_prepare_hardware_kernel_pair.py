@@ -75,6 +75,22 @@ class PreparePair(unittest.TestCase):
         self.assertEqual(subprocess.check_output(['mtype', '-i', str(self.image), '::/DRIVERS/xhci.mod']),
                          b'old-xhci.mod')
 
+    def test_dell_ps2_modules_are_required_and_read_back(self):
+        out = self.root / 'ps2'
+        with patch.object(pair, 'module_version', return_value=64):
+            with self.assertRaises(FileNotFoundError):
+                pair.prepare(self.image, self.build, 64, 'test', out, pair.digest(b'kernel'),
+                             include_dell_ps2=True)
+            self.assertFalse(out.exists())
+            for name in pair.DELL_PS2_MODULES:
+                (self.build / 'drivers' / name).write_bytes(name.encode())
+            result = pair.prepare(self.image, self.build, 64, 'test', out, pair.digest(b'kernel'),
+                                  include_dell_ps2=True)
+        for name in pair.DELL_PS2_MODULES:
+            self.assertEqual(result['modules'][name], pair.digest(name.encode()))
+            self.assertEqual(subprocess.check_output(['mtype', '-i', str(out / 'INITRD.IMG'),
+                                                      '::/DRIVERS/' + name]), name.encode())
+
     def test_irq_signal_probe_is_explicit_and_recorded(self):
         with patch.object(pair, 'module_version', return_value=64):
             result = pair.prepare(self.image, self.build, 64, 'test', self.root / 'irq',

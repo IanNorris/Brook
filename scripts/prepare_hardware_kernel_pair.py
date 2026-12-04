@@ -97,6 +97,9 @@ def regular(path, maximum):
         os.close(fd)
 
 
+DELL_PS2_MODULES = ("ps2_kbd.mod", "ps2_mouse.mod")
+
+
 def module_version(data):
     section = ELFFile(io.BytesIO(data)).get_section_by_name('.modinfo')
     if section is None or len(section.data()) < 8:
@@ -116,7 +119,8 @@ def prepare(source, build, abi, payload_id, output, expected_kernel_sha256, pani
             vulkan_supervisor=None,vulkan_renderer=None,enable_vulkan_partial=False,
             gpu_source_provider=None,enable_gpu_source_trace=False,enable_ac_loss_poweroff=False,
             enable_dell_acpi_monitor=False,enable_dell_bcs_present=False,enable_vulkan_async_partial=False, enable_irq_signal_probe=False,
-            hide_kernel_console_window=False, clearwater_supervisor=None, clearwater_shell=None):
+            hide_kernel_console_window=False, clearwater_supervisor=None, clearwater_shell=None,
+            include_dell_ps2=False):
     if bool(clearwater_supervisor) != bool(clearwater_shell):
         raise ValueError('Clearwater requires both the supervisor and shell executables')
     if enable_gpu_source_trace and not gpu_source_provider:
@@ -153,6 +157,9 @@ def prepare(source, build, abi, payload_id, output, expected_kernel_sha256, pani
     names = [line.rsplit('/', 1)[-1] for line in listing.splitlines() if line]
     if not names or len({n.lower() for n in names}) != len(names):
         raise ValueError('missing or ambiguous source modules')
+    if include_dell_ps2:
+        existing = {name.lower() for name in names}
+        names.extend(name for name in DELL_PS2_MODULES if name not in existing)
     inventory = []
     for name in names:
         if not re.fullmatch(r'[A-Za-z0-9_-]+\.[Mm][Oo][Dd]', name):
@@ -278,6 +285,7 @@ def main():
     p.add_argument('--source-initrd', type=Path, required=True)
     p.add_argument('--build', type=Path, required=True)
     p.add_argument('--abi', type=int, required=True)
+    p.add_argument('--include-dell-ps2', action='store_true', help='Require matching PS/2 input modules')
     p.add_argument('--payload-id', required=True)
     p.add_argument('--output', type=Path, required=True)
     p.add_argument('--expected-kernel-sha256', required=True)
@@ -307,7 +315,8 @@ def main():
                              a.vulkan_supervisor,a.vulkan_renderer,a.enable_vulkan_partial,a.gpu_source_provider,
                              a.enable_gpu_source_trace,a.enable_ac_loss_poweroff,a.enable_dell_acpi_monitor,
                              a.enable_dell_bcs_present,a.enable_vulkan_async_partial,a.enable_irq_signal_probe,
-                             a.hide_kernel_console, a.clearwater_supervisor, a.clearwater_shell), indent=2))
+                             a.hide_kernel_console, a.clearwater_supervisor, a.clearwater_shell,
+                             include_dell_ps2=a.include_dell_ps2), indent=2))
 
 
 if __name__ == '__main__':

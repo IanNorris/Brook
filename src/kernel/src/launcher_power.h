@@ -113,10 +113,16 @@ public:
     LauncherPowerAction pending() const { return m_pending; }
     bool prompt() const { return m_pending != LauncherPowerAction::None; }
     bool confirmFocused() const { return m_confirmFocus; }
-    void Reset() { m_pending = LauncherPowerAction::None; m_confirmFocus = false; }
+    void Reset() { m_pending = LauncherPowerAction::None; m_confirmFocus = false; m_localKeyboard = false; }
+
+    void PromptLocalShutdown(uint64_t nowMs) {
+        Reset();
+        Activate(LauncherPowerTarget::Shutdown, nowMs);
+        m_localKeyboard = true;
+    }
 
     // A pointer press, or Enter on a focused button, on a footer target.
-    LauncherPowerCommand Activate(LauncherPowerTarget target, uint64_t nowMs) {
+    LauncherPowerCommand Activate(LauncherPowerTarget target, uint64_t nowMs, bool localKeyboard = false) {
         switch (target) {
         case LauncherPowerTarget::Shutdown:
         case LauncherPowerTarget::Restart:
@@ -128,7 +134,8 @@ public:
             }
             return LauncherPowerCommand::None;
         case LauncherPowerTarget::Confirm: {
-            if (!prompt() || nowMs - m_armedAt < SettleMs) return LauncherPowerCommand::None;
+            if (!prompt() || (m_localKeyboard && !localKeyboard) || nowMs - m_armedAt < SettleMs)
+                return LauncherPowerCommand::None;
             const auto action = m_pending;
             Reset();
             return action == LauncherPowerAction::Restart ? LauncherPowerCommand::Restart
@@ -160,14 +167,16 @@ public:
     }
 
     // Keys while the prompt is shown. Returns the command to run, if any.
-    LauncherPowerCommand Key(LauncherPowerKey key, uint64_t nowMs) {
-        if (!prompt()) return LauncherPowerCommand::None;
+    LauncherPowerCommand Key(LauncherPowerKey key, uint64_t nowMs, bool localKeyboard = false) {
+        if (!prompt() || (m_localKeyboard && !localKeyboard && key != LauncherPowerKey::Escape))
+            return LauncherPowerCommand::None;
         switch (key) {
         case LauncherPowerKey::Escape: Reset(); break;
         case LauncherPowerKey::Next:
         case LauncherPowerKey::Previous: m_confirmFocus = !m_confirmFocus; break;
         case LauncherPowerKey::Enter:
-            return Activate(m_confirmFocus ? LauncherPowerTarget::Confirm : LauncherPowerTarget::Dismiss, nowMs);
+            return Activate(m_confirmFocus ? LauncherPowerTarget::Confirm : LauncherPowerTarget::Dismiss,
+                            nowMs, localKeyboard);
         }
         return LauncherPowerCommand::None;
     }
@@ -176,6 +185,7 @@ private:
     LauncherPowerAction m_pending = LauncherPowerAction::None;
     uint64_t m_armedAt = 0;
     bool m_confirmFocus = false;
+    bool m_localKeyboard = false;
 };
 
 } // namespace brook

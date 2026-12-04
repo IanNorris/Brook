@@ -3477,7 +3477,7 @@ static void CompositorReconcilePointerCapture();
 
 // Desktop shortcuts run before the raw grabber, pointer-capture routing and
 // focused delivery, so they work over any client, including a captured game.
-static void CompositorRunShortcut(const GlobalShortcutResult& r)
+static void CompositorRunShortcut(const GlobalShortcutResult& r, bool localSeat)
 {
     if(r.releasePointer) {
         const bool released=WmPointerCaptureReleaseByUser();
@@ -3501,7 +3501,8 @@ static void CompositorRunShortcut(const GlobalShortcutResult& r)
         break;
     case GlobalShortcutAction::CloseVolumePopup:WmTaskbarPopupDismiss();break;
     case GlobalShortcutAction::CyclePerformanceHud:WmCyclePerformanceHud();break;
-    case GlobalShortcutAction::LauncherPromptKey:WmLauncherPowerKey(r.key);break;
+    case GlobalShortcutAction::PromptShutdown:WmLauncherPromptShutdown();break;
+    case GlobalShortcutAction::LauncherPromptKey:WmLauncherPowerKey(r.key, localSeat);break;
     case GlobalShortcutAction::LauncherKey:WmLauncherKey(r.key,r.ascii,r.modifiers);break;
     case GlobalShortcutAction::CloseFocusedWindow: {
         // The same advisory close as the title-bar button and semantic action:
@@ -3592,11 +3593,12 @@ static void CompositorInputWM()
             context.windowMenuOpen=WmWindowMenuOpen();
             context.agentChatAvailable = localSeat && ev.scanCode == GlobalShortcuts::ScA && AgentStatusAvailable();
             context.agentChatFocused = AgentStatusChatFocused();
+            context.localDesktopShutdown = localSeat && WmIsActive() && !SessionLocked();
             GlobalShortcutResult shortcut=g_globalShortcuts.Key(
                 ev.type==InputEventType::KeyPress,ev.scanCode,ev.modifiers,context);
             shortcut.ascii=ev.ascii;shortcut.modifiers=ev.modifiers;
             if (localSeat || shortcut.action != GlobalShortcutAction::AgentChatKey)
-                CompositorRunShortcut(shortcut);
+                CompositorRunShortcut(shortcut, localSeat);
             if(shortcut.releasePointer)CompositorReconcilePointerCapture();
             if(!shortcut.deliver)continue;
             // Media keys go to an MPRIS player through the session services

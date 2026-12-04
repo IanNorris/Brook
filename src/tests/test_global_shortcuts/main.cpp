@@ -242,8 +242,39 @@ static void agentChat()
     }
 }
 
+static void checkedShutdown() {
+    GlobalShortcuts s;
+    GlobalShortcutContext desktop{};
+    desktop.localDesktopShutdown = true;
+    constexpr auto chord = INPUT_MOD_CTRL | INPUT_MOD_ALT;
+    const auto local = down(s, SC_EXT_DELETE, chord, desktop);
+    CHECK(!local.deliver && local.releasePointer && local.action == Action::PromptShutdown);
+    const auto repeat = down(s, SC_EXT_DELETE, chord, desktop);
+    CHECK(!repeat.deliver && !repeat.releasePointer && repeat.action == Action::None);
+    CHECK(!up(s, SC_EXT_DELETE).deliver);
+
+    CHECK(down(s, SC_EXT_DELETE, chord).deliver);
+    CHECK(down(s, SC_EXT_DELETE, chord, desktop).action == Action::None);
+    CHECK(up(s, SC_EXT_DELETE).deliver);
+    for (const auto mods : {INPUT_MOD_ALT, INPUT_MOD_CTRL,
+            uint8_t(chord | INPUT_MOD_SHIFT), uint8_t(chord | INPUT_MOD_SUPER),
+            uint8_t(chord | INPUT_MOD_ALTGR)}) {
+        CHECK(down(s, SC_EXT_DELETE, mods, desktop).action == Action::None);
+        CHECK(up(s, SC_EXT_DELETE, mods, desktop).deliver);
+    }
+
+    desktop.launcherVisible = true;
+    desktop.launcherPrompt = true;
+    const auto tab = down(s, GlobalShortcuts::ScTab, 0, desktop);
+    CHECK(!tab.deliver && tab.action == Action::LauncherPromptKey);
+    CHECK(!up(s, GlobalShortcuts::ScTab, 0, desktop).deliver);
+    const auto enter = down(s, GlobalShortcuts::ScEnter, 0, desktop);
+    CHECK(!enter.deliver && enter.action == Action::LauncherPromptKey);
+}
+
 int main() {
     superTap();superChord();altF4();escape();launcherPrompt();launcherTyping();dockKeys();taskManager();agentChat();
+    checkedShutdown();
     std::puts("global shortcuts: ok");
     return 0;
 }

@@ -328,7 +328,8 @@ def main():
     abi = module_abi()
     run([sys.executable, ROOT / 'scripts/prepare_hardware_kernel_pair.py', '--source-initrd', source,
          '--build', build, '--abi', abi, '--payload-id', a.payload_id, '--output', a.output,
-         '--expected-kernel-sha256', sha(kernel), '--enable-efi-poweroff', '--enable-usb-boot-poweroff',
+         '--expected-kernel-sha256', sha(kernel), '--include-dell-ps2',
+         '--enable-efi-poweroff', '--enable-usb-boot-poweroff',
          '--enable-dell-acpi-monitor', '--enable-ac-loss-poweroff', '--enable-vulkan-desktop',
          '--enable-vulkan-async-partial', '--enable-dell-bcs-present', '--vulkan-supervisor', supervisor,
          '--vulkan-renderer', renderer, '--gpu-source-provider', provider]
@@ -365,6 +366,7 @@ def main():
     verify = [sys.executable, ROOT / 'scripts/verify_guarded_desktop_candidate.py', '--candidate', a.output,
               '--source', source, '--reference', source, '--build', build, '--expected-kernel', sha(kernel),
               '--expected-source', SOURCE_INITRD_SHA, '--expected-reference', SOURCE_INITRD_SHA, '--abi', abi,
+              '--expect-dell-ps2',
               '--allow-vulkan-desktop', '--allow-vulkan-async-partial', '--allow-dell-bcs-present',
               '--allow-ac-loss-poweroff', '--expected-vulkan-supervisor', sha(supervisor),
               '--expected-vulkan-renderer', sha(renderer), '--expected-gpu-provider', sha(provider)]
