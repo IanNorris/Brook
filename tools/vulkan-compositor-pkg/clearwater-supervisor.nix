@@ -1,5 +1,9 @@
 { pkgs ? import ../../nix/nixpkgs.nix {} }:
-pkgs.pkgsCross.musl64.stdenv.mkDerivation {
+let
+  nativeX86Linux = pkgs.stdenv.buildPlatform.system == "x86_64-linux"
+    && pkgs.stdenv.hostPlatform.system == "x86_64-linux";
+  stdenv = if nativeX86Linux then pkgs.pkgsStatic.stdenv else pkgs.pkgsCross.musl64.stdenv;
+in stdenv.mkDerivation {
   pname = "brook-clearwater-supervisor";
   version = "0.1";
   dontUnpack = true;
