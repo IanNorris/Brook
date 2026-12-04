@@ -5,7 +5,7 @@ pkgs.pkgsCross.musl64.stdenv.mkDerivation {
   dontUnpack = true;
   nativeBuildInputs = [ pkgs.python3 ];
   buildPhase = ''
-    $CC -std=c11 -O2 -Wall -Wextra -Werror -static \
+    $CC -std=c11 -O2 -Wall -Wextra -Werror -static -I${../../src/shared} \
       ${./clearwater_supervisor.c} -o CWSUP.ELF
     python3 ${./clearwater_supervisor_test.py} ./CWSUP.ELF
   '';

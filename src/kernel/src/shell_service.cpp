@@ -864,7 +864,7 @@ int64_t ShellServiceSyscallInvoke(uint64_t op, uint64_t exchange, uint64_t paylo
             SerialPrintf("CLEARWATER_SHELL_REJECT pid=%u executable=%s\n", proc->pid, proc->exePath);
         return -1;
     }
-    if (reserved1 || reserved2) return -22;
+    if (op != uint64_t(ShellServiceOp::Register) && (reserved1 || reserved2)) return -22;
     if (op == uint64_t(ShellServiceOp::TrayMediaPlayers)) {
         if (exchange || payload || bytes > 64) return -22;
         Lock lock;
@@ -888,16 +888,28 @@ int64_t ShellServiceSyscallInvoke(uint64_t op, uint64_t exchange, uint64_t paylo
         payload > (~uint64_t{0}) - sizeof(ShellWireList) || !payload)) return -22;
     KernelOperationGuard guard(proc);
     switch (ShellServiceOp(op)) {
-    case ShellServiceOp::Register:
+    case ShellServiceOp::Register: {
         if (exchange || payload) return -22;
-        if (bytes != ShellServiceVersion) {
-            static bool loggedMismatch = false;
-            if (!__atomic_exchange_n(&loggedMismatch, true, __ATOMIC_RELAXED))
-                SerialPrintf("CLEARWATER_SHELL_WIRE_MISMATCH offered=%lu required=%u\n",
-                             static_cast<unsigned long>(bytes), ShellServiceVersion);
-            return -22;
+        const auto mismatch = ValidateShellRegistration({bytes, reserved1, reserved2});
+        if (mismatch != ShellRegistrationMismatch::None) {
+            static uint32_t loggedMismatches = 0;
+            const unsigned reason = unsigned(mismatch);
+            const uint32_t bit = 1u << reason;
+            if (!(__atomic_fetch_or(&loggedMismatches, bit, __ATOMIC_RELAXED) & bit)) {
+                constexpr const char* names[] = {"none", "wire", "snapshot", "rows"};
+                SerialPrintf("CLEARWATER_SHELL_WIRE_MISMATCH reason=%s offered_wire=%lu required_wire=%lu"
+                             " offered_snapshot=%lu required_snapshot=%lu offered_rows=%lu required_rows=%lu\n",
+                             names[reason], static_cast<unsigned long>(bytes),
+                             static_cast<unsigned long>(ExpectedShellRegistration.version),
+                             static_cast<unsigned long>(reserved1),
+                             static_cast<unsigned long>(ExpectedShellRegistration.snapshotBytes),
+                             static_cast<unsigned long>(reserved2),
+                             static_cast<unsigned long>(ExpectedShellRegistration.featureRows));
+            }
+            return -71; // EPROTO
         }
         return Register(*proc);
+    }
     case ShellServiceOp::Receive:
         if (bytes != sizeof(ShellSnapshot)) return -22;
         return Receive(*proc, exchange, payload);

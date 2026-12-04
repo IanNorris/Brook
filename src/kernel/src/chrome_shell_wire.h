@@ -2,14 +2,14 @@
 
 #include "chrome_shell_model.h"
 #include "../../shared/brook_notification.h"
+#include "../../shared/brook_clearwater_service.h"
 #include <stddef.h>
 
 namespace brook {
 
 inline constexpr uint64_t ShellServiceSyscall = BROOK_SYS_CLEARWATER_SHELL;
-// This layout includes both high-resolution timer and TPM feature rows.
-// Wire 28 and wire 29 are reserved for separate TPM and Venus layouts.
-inline constexpr uint32_t ShellServiceVersion = 30;
+// Wire 31 requires the compiled snapshot size and feature row count at Register.
+inline constexpr uint32_t ShellServiceVersion = 31;
 inline constexpr uint32_t ShellCommandLimit = 1536;
 inline constexpr uint32_t ShellTextLimit = 4096;
 // One 24x24 icon per launcher row, plus room for the material gradient.
@@ -39,6 +39,25 @@ struct ShellSnapshot {
     ChromeShellConfig config;
     ChromeShellModel model;
 };
+
+// Register uses three scalar arguments (version, snapshot bytes, feature rows).
+// The exchange and payload arguments are zero. No struct is copied at Register.
+struct ShellRegistrationLayout {
+    uint64_t version, snapshotBytes, featureRows;
+};
+inline constexpr ShellRegistrationLayout ExpectedShellRegistration{
+    ShellServiceVersion, sizeof(ShellSnapshot), features::kFlagCount,
+};
+
+enum class ShellRegistrationMismatch : unsigned { None, Wire, Snapshot, Rows };
+
+constexpr ShellRegistrationMismatch ValidateShellRegistration(ShellRegistrationLayout offered)
+{
+    if (offered.version != ExpectedShellRegistration.version) return ShellRegistrationMismatch::Wire;
+    if (offered.snapshotBytes != ExpectedShellRegistration.snapshotBytes) return ShellRegistrationMismatch::Snapshot;
+    if (offered.featureRows != ExpectedShellRegistration.featureRows) return ShellRegistrationMismatch::Rows;
+    return ShellRegistrationMismatch::None;
+}
 
 struct ShellWireCommand {
     ChromeOp op;

@@ -1066,6 +1066,9 @@ add_host_test(test_launcher_model "${BROOK_ROOT}/src/kernel/src/launcher_model.c
 target_compile_options(test_launcher_model PRIVATE "-iquote${BROOK_ROOT}/src/kernel/src")
 target_compile_options(test_launcher_power PRIVATE "-iquote${BROOK_ROOT}/src/kernel/src")
 
+add_host_test(test_clearwater_registration)
+target_compile_options(test_clearwater_registration PRIVATE "-iquote${BROOK_ROOT}/src/kernel/src")
+
 add_host_test(test_debug_job_wire)
 target_compile_options(test_debug_job_wire PRIVATE -UNDEBUG "-iquote${BROOK_ROOT}/src/kernel/src")
 

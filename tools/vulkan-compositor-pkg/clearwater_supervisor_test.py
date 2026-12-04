@@ -44,3 +44,11 @@ with tempfile.TemporaryDirectory() as directory:
         finally:
             if service.poll() is None:
                 os.killpg(service.pid, signal.SIGKILL)
+
+
+    shell.write_text(f"#!{sys.executable}\nraise SystemExit(78)\n")
+    refused = subprocess.run([sys.argv[1], str(shell)], capture_output=True, text=True, timeout=5)
+    assert refused.returncode == 78, refused
+    messages = refused.stderr.splitlines()
+    assert len(messages) == 2 and messages[0].startswith("CLEARWATER_SUPERVISOR_START pid="), messages
+    assert messages[1] == "CLEARWATER_SUPERVISOR_INCOMPATIBLE status=78", messages

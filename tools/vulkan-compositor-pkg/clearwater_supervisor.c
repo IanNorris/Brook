@@ -1,4 +1,5 @@
 #define _POSIX_C_SOURCE 200809L
+#include "brook_clearwater_service.h"
 #include <errno.h>
 #include <signal.h>
 #include <stdio.h>
@@ -89,6 +90,10 @@ int main(int argc, char **argv)
                 return wait_child(child, &status, 0) < 0 || event < 0;
             }
 
+            if (WIFEXITED(status) && WEXITSTATUS(status) == BROOK_CLEARWATER_INCOMPATIBLE_EXIT) {
+                fprintf(stderr, "CLEARWATER_SUPERVISOR_INCOMPATIBLE status=%d\n", WEXITSTATUS(status));
+                return BROOK_CLEARWATER_INCOMPATIBLE_EXIT;
+            }
             if (have_clock && clock_gettime(CLOCK_MONOTONIC, &finished) == 0 &&
                 finished.tv_sec - started.tv_sec >= 30)
                 delay = 1;

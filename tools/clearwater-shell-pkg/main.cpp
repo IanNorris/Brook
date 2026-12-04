@@ -112,9 +112,18 @@ struct SessionServiceChild {
 
 int main()
 {
+    const auto layout = ExpectedShellRegistration;
     for (unsigned retries = 0; ; ++retries) {
-        if (!Exchange(ShellServiceOp::Register, nullptr, nullptr, ShellServiceVersion)) break;
-        if (errno != EBUSY || retries == 50) {
+        if (!syscall(ShellServiceSyscall, uint64_t(ShellServiceOp::Register), uint64_t{0}, uint64_t{0},
+                     layout.version, layout.snapshotBytes, layout.featureRows)) break;
+        const int error = errno;
+        if (error == EPROTO || error == EINVAL || error == ENOSYS) {
+            std::fprintf(stderr, "CLEARWATER_SHELL_HANDSHAKE_REJECT wire=%lu snapshot=%lu rows=%lu errno=%d\n",
+                         static_cast<unsigned long>(layout.version), static_cast<unsigned long>(layout.snapshotBytes),
+                         static_cast<unsigned long>(layout.featureRows), error);
+            return BROOK_CLEARWATER_INCOMPATIBLE_EXIT;
+        }
+        if (error != EBUSY || retries == 50) {
             std::perror("clearwater-shell register");
             return 1;
         }
