@@ -53,6 +53,9 @@ int64_t NvGlassPresent(uint32_t head, void* prime, uint32_t width, uint32_t heig
 // Sample the completed head-0 front, which may predate a queued flip. Set
 // the epoch when it really came from Glass. A null destination only probes it.
 bool NvGlassReadFront(uint32_t* pixels, uint32_t width, uint32_t height, uint64_t* epoch);
+// The same for any head, into rows stride pixels apart (the snip freeze reads every head).
+bool NvGlassReadFrontHead(uint32_t head, uint32_t* pixels, uint32_t width, uint32_t height, uint32_t stride,
+                          uint64_t* epoch);
 // Head-0 window ARM state (ISO ctxdma handle, offset) and the flip fence: while fenced, no
 // head-0 flip is submitted (damage stays pending). Both log a "fence" line with the ARM state.
 struct NvHead0Arm { bool live; uint32_t state, iso, offset; };

@@ -255,7 +255,58 @@ void ToastLayout(const DesktopMetrics& m) {
 }
 } // namespace
 
+
+// Two heads side by side (head 1 taller): the frozen desktop holds each head's
+// own frame (head 0 from the debug frame over a stale CPU desktop, head 1 from
+// its front buffer), and the overlay dims every head alike, never black.
+void TwoHeads() {
+    constexpr uint32_t W0 = 640, H0 = 360, W1 = 800, H1 = 480, DW = W0 + W1, DH = H1;
+    std::vector<uint32_t> stale(size_t(DW) * DH, 0xff123456u), head0(size_t(W0) * H0), head1(size_t(W1) * H1);
+    for (uint32_t y = 0; y < H0; ++y) for (uint32_t x = 0; x < W0; ++x) head0[size_t(y) * W0 + x] = 0xffc08040u;
+    for (uint32_t y = 0; y < H1; ++y) for (uint32_t x = 0; x < W1; ++x) head1[size_t(y) * W1 + x] = 0xff40a0e0u + (x & 1);
+    std::vector<uint32_t> frozen(size_t(DW) * DH, 0);
+    const SnipPlacedImage sources[] = {
+        {stale.data(), DW, DW, DH, 0, 0},
+        {head0.data(), W0, W0, H0, 0, 0},
+        {head1.data(), W1, W1, H1, int32_t(W0), 0},
+        {head1.data(), W1, W1, H1, int32_t(DW) - 10, int32_t(DH) - 10}, // clipped to the desktop
+    };
+    SnipComposeFrozen(frozen.data(), DW, DH, sources, 3);
+    CHECK(frozen[0] == 0xffc08040u && frozen[size_t(H0 - 1) * DW + W0 - 1] == 0xffc08040u);
+    CHECK(frozen[size_t(H0) * DW] == 0xff123456u);                       // below head 0: the CPU desktop
+    CHECK(frozen[W0] == 0xff40a0e0u && frozen[size_t(DH - 1) * DW + DW - 1] == (0xff40a0e0u + ((W1 - 1) & 1)));
+    std::vector<uint32_t> clipped(size_t(DW) * DH, 0);
+    SnipComposeFrozen(clipped.data(), DW, DH, sources + 3, 1);           // off the edge: clipped, rest black
+    CHECK(clipped[0] == 0xff000000u && clipped[size_t(DH - 1) * DW + DW - 1] == 0xff40a0e1u); // source (9, 9)
+
+    const ChromeStyle st = Style(BROOK_THEME_GLASS, BROOK_MODE_DARK, DesktopMetric100);
+    const DesktopRect heads[] = {{0, 0, int(W0), int(H0)}, {int(W0), 0, int(W1), int(H1)}};
+    SnipSession session;
+    session.Begin({0, 0, int(DW), int(DH)}, heads, 2, 100, 100);
+    SnipView v{};
+    v.style = &st; v.fonts = st.fonts; v.overlayAlpha = 255;
+    std::vector<uint32_t> out(size_t(DW) * DH, 0), layer(1 << 18), blur(1 << 18), temp(1 << 18);
+    const SnipRenderScratch scratch{layer.data(), blur.data(), temp.data(), 1u << 18};
+    const SnipImage frozenImage{frozen.data(), DW, DW, DH}, outImage{out.data(), DW, DW, DH};
+    SnipRender(frozenImage, outImage, {0, 0, int(DW), int(DH)}, v, scratch);
+    const uint32_t keep = 256 - SnipMotion::DimAlpha * 256 / 255;
+    CHECK(out[size_t(10) * DW + 10] == snip_detail::Dim(0xffc08040u, keep));
+    CHECK(out[size_t(200) * DW + W0 + 300] == snip_detail::Dim(frozen[size_t(200) * DW + W0 + 300], keep));
+    CHECK((out[size_t(200) * DW + W0 + 300] & 0xffffffu) != 0);
+    // A drag on head 1 stays on it and shows head 1's frame undimmed.
+    session.PointerDown(0, int(W0) + 100, 100, 0);
+    session.PointerMove(int(W0) + 300, 250);
+    v.clear = session.Selection();
+    CHECK(SnipRectEqual(v.clear, DesktopRect{int(W0) + 100, 100, 201, 151}));
+    SnipRender(frozenImage, outImage, {0, 0, int(DW), int(DH)}, v, scratch);
+    CHECK(out[size_t(150) * DW + W0 + 200] == (frozen[size_t(150) * DW + W0 + 200] | 0xff000000u));
+    // Full screen from head 1 is head 1.
+    CHECK(SnipRectEqual(session.Press(SnipButton::Full).rect, DesktopRect{int(W0), 0, int(W1), int(H1)}));
+    Save("snip-two-heads", out.data(), DW, DH, DW);
+}
+
 int main() {
+    TwoHeads();
     ToastLayout(DesktopMetric100);
     ToastLayout(DesktopMetric200);
     States("glass", BROOK_THEME_GLASS, BROOK_MODE_MIXED, DesktopMetric100);

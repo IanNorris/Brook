@@ -264,6 +264,34 @@ inline void SnipRender(const SnipImage& frozen, const SnipImage& out, DesktopRec
                 [&](ChromeDisplayList& dl) { ChromeBuildSnipLabel(v.labelBox, *v.style, dl); });
 }
 
+// One source of the frozen desktop: an image placed at (x, y) in desktop
+// coordinates (a head's front buffer, or the CPU desktop beneath them).
+struct SnipPlacedImage {
+    const uint32_t* pixels;
+    uint32_t stride, width, height;
+    int32_t x, y;
+};
+
+// Builds the frozen desktop (width x height, packed) from sources in order,
+// each over the ones before it and clipped to the desktop. Pixels no source
+// covers are black (the gaps between heads of different sizes, never a head).
+inline void SnipComposeFrozen(uint32_t* out, uint32_t width, uint32_t height, const SnipPlacedImage* sources,
+                              uint32_t count) {
+    for (uint64_t i = 0; i < uint64_t(width) * height; ++i) out[i] = 0xff000000u;
+    for (uint32_t n = 0; n < count; ++n) {
+        const SnipPlacedImage& src = sources[n];
+        if (!src.pixels) continue;
+        const DesktopRect r = SnipIntersect({src.x, src.y, int(src.width), int(src.height)},
+                                            {0, 0, int(width), int(height)});
+        if (SnipRectEmpty(r)) continue;
+        for (int y = r.y; y < r.y + r.h; ++y) {
+            const uint32_t* from = src.pixels + uint64_t(y - src.y) * src.stride + uint32_t(r.x - src.x);
+            uint32_t* to = out + uint64_t(y) * width + uint32_t(r.x);
+            for (int x = 0; x < r.w; ++x) to[x] = from[x] | 0xff000000u;
+        }
+    }
+}
+
 // Area-averaged downscale of src's rect into dst (tw x th, packed).
 inline void SnipDownscale(const SnipImage& src, const DesktopRect& rect, uint32_t* dst, uint32_t tw, uint32_t th) {
     if (!tw || !th || SnipRectEmpty(rect)) return;

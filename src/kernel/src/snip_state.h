@@ -210,7 +210,8 @@ public:
         switch (button) {
         case SnipButton::Region: SetMode(SnipMode::Region); break;
         case SnipButton::Window: SetMode(SnipMode::Window); break;
-        case SnipButton::Full: r.action = SnipAction::Capture; r.rect = m_screen; break;
+        // Full screen: the head under the pointer (a capture never spans heads).
+        case SnipButton::Full: r.action = SnipAction::Capture; r.rect = ClipToHead(m_screen, HeadAt(m_mx, m_my)); break;
         case SnipButton::Close: r.action = SnipAction::Cancel; break;
         case SnipButton::None: r.redraw = false; break;
         }

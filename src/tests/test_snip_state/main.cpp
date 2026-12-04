@@ -152,8 +152,11 @@ static void heads() {
     s.PointerDown(0, 1600, 200, 200);
     r = s.PointerUp(0, 1600, 200, 210);
     CHECK(r.action == SnipAction::Capture && Eq(r.rect, 1500, 100, 420, 500));
-    // Full screen is the whole frame.
-    CHECK(Eq(s.Press(SnipButton::Full).rect, 0, 0, 4480, 1440));
+    // Full screen is the head under the pointer, never both.
+    s.PointerMove(2100, 200);
+    CHECK(Eq(s.Press(SnipButton::Full).rect, 1920, 0, 2560, 1440));
+    s.PointerMove(100, 900);
+    CHECK(Eq(s.Key(SnipSession::ScEnter).rect, 0, 0, 1920, 1080));
     // The debug drag.
     s.SetDrag(10, 20, 110, 70);
     CHECK(s.Mode() == SnipMode::Region && Eq(s.Selection(), 10, 20, 101, 51));

@@ -42,6 +42,8 @@ struct SnipRuntime {
     uint32_t* frozen = nullptr;
     uint64_t frozenPages = 0;
     uint32_t frozenW = 0, frozenH = 0;
+    uint32_t headsPending = 0; // Glass heads still to read into the frozen desktop (bit = NV head)
+    uint64_t headsStart = 0;
     SnipSession session;
     SnipOutro outro;
     DesktopRect captured{};
@@ -102,6 +104,7 @@ void SnipFreeFrozen() {
         VmmFreePages(VirtualAddress(reinterpret_cast<uint64_t>(g_snip.frozen)), g_snip.frozenPages);
     g_snip.frozen = nullptr;
     g_snip.frozenPages = 0;
+    g_snip.headsPending = 0;
 }
 
 void SnipToastShow(bool ok, const char* title, const char* detail, const char* path) {
@@ -234,6 +237,46 @@ void SnipOpenOverlay() {
     SnipPublishStatus();
 }
 
+void SnipReadHeads(uint64_t now);
+void SnipFrozenReady(uint64_t now);
+constexpr uint64_t SnipHeadReadTimeoutMs = 250;
+
+// The Glass heads whose front buffer must be read into the frozen desktop:
+// every head but 0 (the debug frame has it). A head whose front is not a
+// Glass frame keeps the CPU desktop's pixels, which are what it shows.
+uint32_t SnipGlassHeads() {
+#if defined(BROOK_NV_DISPLAY) && !defined(BROOK_HOST_TEST)
+    // A protected scene: Glass has no capture provenance, so its other heads
+    // keep the masked CPU desktop.
+    if (WmCaptureProtectionEpoch()) return 0;
+    uint32_t mask = 0;
+    for (uint32_t head = 1; head < NvGlassHeads; ++head) mask |= 1u << head;
+    return mask;
+#else
+    return 0;
+#endif
+}
+
+// The head under the pointer, inside the frozen desktop (PrtScn saves it):
+// else the first head, else the whole frame.
+DesktopRect SnipPointerHead() {
+    int32_t mx = 0, my = 0;
+    MouseGetPosition(&mx, &my);
+    const DesktopRect screen{0, 0, int(g_snip.frozenW), int(g_snip.frozenH)};
+    OutputLayout layout;
+    CompositorGetOutputs(layout);
+    DesktopRect first{};
+    for (uint32_t i = 0; i < layout.count; ++i) {
+        if (!layout.enabled(i)) continue;
+        const OutputRect r = layout.rect(i);
+        const DesktopRect h = SnipIntersect({r.x, r.y, int(r.w), int(r.h)}, screen);
+        if (SnipRectEmpty(h)) continue;
+        if (h.contains(mx, my)) return h;
+        if (SnipRectEmpty(first)) first = h;
+    }
+    return SnipRectEmpty(first) ? screen : first;
+}
+
 void SnipFreezeFailed(const char* why) {
     KPrintf("snip: freeze failed (%s)\n", why);
     if (g_snip.freezeToken) CompositorReleaseDebugFrame(g_snip.freezeToken, SnipOwner);
@@ -245,6 +288,10 @@ void SnipFreezeFailed(const char* why) {
 
 // Freezing: request a capture of the next presented frame, then copy it.
 void SnipPollFreeze(uint64_t now) {
+    if (g_snip.frozen && g_snip.headsPending) {
+        SnipReadHeads(now);
+        return;
+    }
     if (!g_snip.freezeToken) {
         const auto request = CompositorRequestDebugFrame(SnipOwner, false, false, 0, 0, 0);
         if (request.state == DebugFrameState::Pending) g_snip.freezeToken = request.token;
@@ -258,19 +305,86 @@ void SnipPollFreeze(uint64_t now) {
         SnipFreezeFailed("The screen could not be read");
         return;
     }
-    const uint64_t pages = (uint64_t(frame.width) * frame.height * 4 + 4095) / 4096;
+    // The frozen image is the whole desktop, so every head shows its own
+    // frozen frame. The debug frame is the primary framebuffer (head 0 at
+    // 0,0); the CPU desktop beneath it holds every other head on the CPU
+    // paths, and Glass heads are read from their front buffers below.
+    uint32_t width = frame.width, height = frame.height;
+    {
+        CompositorMutexGuard geometry(&g_scanoutMappingLock);
+        if (g_backBuffer && g_deskWidth > width) width = g_deskWidth;
+        if (g_backBuffer && g_deskHeight > height) height = g_deskHeight;
+    }
+    const uint64_t pages = (uint64_t(width) * height * 4 + 4095) / 4096;
     SnipFreeFrozen();
     auto memory = VmmAllocPages(pages);
     if (!memory) { SnipFreezeFailed("Not enough memory"); return; }
     g_snip.frozen = reinterpret_cast<uint32_t*>(memory.raw());
     g_snip.frozenPages = pages;
-    g_snip.frozenW = frame.width;
-    g_snip.frozenH = frame.height;
-    const auto* source = reinterpret_cast<const uint32_t*>(frame.address);
-    for (uint32_t y = 0; y < frame.height; ++y)
-        memcpy(g_snip.frozen + uint64_t(y) * frame.width, source + uint64_t(y) * frame.stride, frame.width * 4);
+    g_snip.frozenW = width;
+    g_snip.frozenH = height;
+    {
+        CompositorMutexGuard geometry(&g_scanoutMappingLock);
+        const SnipPlacedImage sources[] = {
+            {g_backBuffer, g_backBufStride, g_backBuffer ? g_deskWidth : 0, g_backBuffer ? g_deskHeight : 0, 0, 0},
+            {reinterpret_cast<const uint32_t*>(frame.address), frame.stride, frame.width, frame.height, 0, 0},
+        };
+        // One head: the debug frame is the whole desktop.
+        const bool spans = width != frame.width || height != frame.height;
+        SnipComposeFrozen(g_snip.frozen, width, height, spans ? sources : sources + 1, spans ? 2 : 1);
+    }
     CompositorReleaseDebugFrame(g_snip.freezeToken, SnipOwner);
     g_snip.freezeToken = 0;
+    // The CPU desktop may hold protected windows: mask them as the capture does.
+    if (WmCaptureProtectionEpoch()) {
+        static CaptureMaskRect masks[CaptureMaskCapacity];
+        const uint32_t n = WmGetCaptureMasks(masks);
+        for (uint32_t i = 0; i < n && i < CaptureMaskCapacity; ++i)
+            CaptureMaskPixels(g_snip.frozen, width, height, width, masks[i]);
+    }
+    g_snip.headsPending = SnipGlassHeads();
+    g_snip.headsStart = now;
+    SnipReadHeads(now);
+}
+
+// Every Glass head other than head 0 (the debug frame) is read from its front
+// buffer into the frozen desktop. Busy heads are retried on later frames for a
+// short while; a head that still cannot be read shows its wallpaper, never black.
+void SnipReadHeads(uint64_t now) {
+#if defined(BROOK_NV_DISPLAY) && !defined(BROOK_HOST_TEST)
+    OutputLayout layout;
+    CompositorGetOutputs(layout);
+    const bool giveUp = now - g_snip.headsStart > SnipHeadReadTimeoutMs;
+    for (uint32_t i = 0; i < layout.count && g_snip.headsPending; ++i) {
+        if (!layout.enabled(i)) continue;
+        const uint32_t head = NvGlassOutputHead(layout.backends[i]);
+        if (head >= NvGlassHeads || !(g_snip.headsPending & (1u << head))) continue;
+        const OutputRect r = layout.rect(i);
+        if (r.x < 0 || r.y < 0 || uint64_t(r.x) + r.w > g_snip.frozenW || uint64_t(r.y) + r.h > g_snip.frozenH) {
+            g_snip.headsPending &= ~(1u << head);
+            continue;
+        }
+        uint64_t glass = 0;
+        uint32_t* at = g_snip.frozen + uint64_t(r.y) * g_snip.frozenW + uint32_t(r.x);
+        if (NvGlassReadFrontHead(head, at, r.w, r.h, g_snip.frozenW, &glass)) {
+            g_snip.headsPending &= ~(1u << head);
+            continue;
+        }
+        if (!giveUp) continue;
+        g_snip.headsPending &= ~(1u << head);
+        for (uint32_t y = 0; y < r.h; ++y)
+            DeskBackdropSpan(at + uint64_t(y) * g_snip.frozenW, uint32_t(r.x), uint32_t(r.x) + r.w, uint32_t(r.y) + y);
+        KPrintf("snip: head %u front unreadable, frozen as its wallpaper\n", head);
+    }
+#else
+    (void)now;
+#endif
+    if (g_snip.headsPending) return;  // the next frame retries
+    SnipFrozenReady(now);
+}
+
+// The frozen desktop is complete: open the overlay or save.
+void SnipFrozenReady(uint64_t now) {
     SnipRunTestFile();
     switch (g_snip.kind) {
     case SnipKind::Overlay: SnipOpenOverlay(); return;
@@ -278,7 +392,7 @@ void SnipPollFreeze(uint64_t now) {
         // PrtScn: a short, gentle flash over the frozen screen, then the save.
         g_snip.session.End();
         g_snip.previous = {};
-        g_snip.captured = {0, 0, int(frame.width), int(frame.height)};
+        g_snip.captured = SnipPointerHead();
         g_snip.capture = true;
         g_snip.outro.Begin(now, true);
         g_direct = {};
