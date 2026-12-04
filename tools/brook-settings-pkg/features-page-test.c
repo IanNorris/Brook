@@ -28,6 +28,7 @@ static uint64_t revision = 1;
 static unsigned phase = BROOK_FEATURE_KEPT;
 static gboolean runtime_commit;
 static long completion = -EINPROGRESS;
+static unsigned cancellations;
 
 static long fixture(unsigned op, uint64_t index, void *data, size_t size)
 {
@@ -48,12 +49,16 @@ static long fixture(unsigned op, uint64_t index, void *data, size_t size)
     case BROOK_FEATURE_REQUEST:
         g_assert_cmpuint(size, ==, sizeof(BrookFeatureEdit));
         request = *(BrookFeatureEdit *)data;
-        g_assert_cmpuint(request.revision, ==, revision);
+        if (request.revision != revision) return -ESTALE;
         completion = -EINPROGRESS;
         return 77;
     case BROOK_FEATURE_RESULT:
         g_assert_cmpuint(index, ==, 77);
         return completion;
+    case BROOK_FEATURE_CANCEL:
+        g_assert_cmpuint(index, ==, 77);
+        ++cancellations;
+        return 0;
     case BROOK_FEATURE_HISTORY: {
         g_assert_cmpuint(size, ==, sizeof(BrookFeatureHistory));
         BrookFeatureHistory *history = data;
@@ -108,6 +113,10 @@ int main(int argc, char **argv)
     g_assert_null(find_text(page->page, "not-for-this-machine"));
     g_assert_false(gtk_widget_is_sensitive(find_text(row_at(page, 4), "Apply")));
     g_assert_null(find_text(row_at(page, 1), "Custom override"));
+    ++revision;
+    gtk_button_clicked(GTK_BUTTON(find_text(row_at(page, 0), "Apply")));
+    g_assert_cmpuint(page->token, ==, 0);
+    g_assert_nonnull(find_text(page->page, "The feature list changed. Review the current value and try again."));
     FeatureEditor *editor = g_object_get_data(G_OBJECT(row_at(page, 0)), "feature-editor");
     gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(editor->editor), TRUE);
     gtk_button_clicked(GTK_BUTTON(find_text(row_at(page, 0), "Apply")));
@@ -149,11 +158,17 @@ int main(int argc, char **argv)
     g_assert_nonnull(find_text(page->page, "Gen 4 kept\nBy operator\nFrom off\nTo on"));
     gtk_button_clicked(GTK_BUTTON(page->older));
     g_assert_cmpuint(page->history_index, ==, 3);
+    phase = BROOK_FEATURE_KEPT;
+    ++revision;
+    features_reload(page);
 
     /* The package also compiles the actual stack entry points used on Brook. */
     (void)feature_syscall;
     (void)features_selected;
+    gtk_button_clicked(GTK_BUTTON(find_text(row_at(page, 0), "Apply")));
+    g_assert_cmpuint(page->token, ==, 77);
     g_object_unref(owner);
+    g_assert_cmpuint(cancellations, ==, 1);
     puts("Features page request, refusal, confirmed live, reboot and history fixture passed");
     return 0;
 }

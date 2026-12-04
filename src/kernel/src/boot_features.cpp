@@ -15,6 +15,7 @@
 #include "scheduler.h"
 #include "shell_service.h"
 #include "spinlock.h"
+#include "stall_watch.h"
 #include "string.h"
 #include "vfs.h"
 
@@ -264,6 +265,12 @@ void BootFeatureDescribe(const BootFeatureStatus& status, unsigned index, BrookF
     if (flag.fixedImageDefault) {
         CopyText(row.image_default, Default(flag, false));
         row.flags |= BROOK_FEATURE_IMAGE_DEFAULT;
+    } else if (flag.imagePolicy == Flag::ImagePolicy::LockWatchMarker) {
+        bool enabled = false;
+        if (StallWatchLockWatchImageDefault(enabled)) {
+            CopyText(row.image_default, enabled ? "on" : "off");
+            row.flags |= BROOK_FEATURE_IMAGE_DEFAULT;
+        }
     } else if (supported && flag.platform == Platform::Nvidia &&
                NvGspFeatureImageDefault(index, row.image_default, sizeof(row.image_default))) {
         row.flags |= BROOK_FEATURE_IMAGE_DEFAULT;

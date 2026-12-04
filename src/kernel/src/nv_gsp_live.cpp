@@ -737,6 +737,7 @@ uint8_t g_nvdPageShift = 12;
 bool g_nvdPageExperiment = false;
 bool g_nvdGartL2Cache = false;
 bool g_nvGlassPriority = false;
+bool g_nvGlassImagePriority = false;
 // `nv-drm-compression` (nv_gsp/nv_compression.h): admitted at publish; the RM probe result and
 // the reason are kept for `nv-gsp vm pages`.
 bool g_nvdCompression = false;
@@ -2159,7 +2160,10 @@ void AutostartRun(bool display, bool dispRm) {
         if (tiling.data) BootFeatureApplied("nv-drm-tiled-bo");
         if (d.tiled_bos) KPrintf("nv-drm: tiled BOs reported (HAS_VMA_TILEMODE): NVK exposes DRM format modifiers\n");
         else if (d.tiled_bos_admitted) KPrintf("nv-drm: tiled BOs follow Xwayland DRI3 admission\n");
-        g_nvGlassPriority = MarkerSet("/etc/nv-glass-priority");
+        constexpr char priority[] = "nv-glass-priority";
+        const auto requestedPriority = NvidiaFlag(priority);
+        g_nvGlassImagePriority = MarkerSet("/etc/nv-glass-priority");
+        g_nvGlassPriority = features::ResolveBootSwitch(requestedPriority, g_nvGlassImagePriority);
         // NVK's ordinary VRAM heap excludes the separate BAR-backed type.
         const auto irq = IrqSpinLockAcquire(&g_heapLock);
         g_userVramBytes = g_heap.Total() - kCeArenaBytes - kGrArenaBytes -
@@ -2176,6 +2180,7 @@ void AutostartRun(bool display, bool dispRm) {
         if (tu104) BootFeatureApplied("nv-drm-gart-l2cache");
         if (d.gart_l2_cache) KPrintf("nv-drm: GART L2 caching enabled with EXEC cache maintenance\n");
         NvDrmPublish(d, &g_nvdBackend);
+        if (requestedPriority.data && NvDrmNodeEnabled()) BootFeatureApplied(priority);
     }
     KPrintf("nv-gsp: autostart %s (p4 %lu us, ce %lu us)\n", g_autostart.status, (unsigned long)g_autostart.p4_us,
             (unsigned long)g_autostart.ce_us);
@@ -4837,6 +4842,12 @@ bool NvGspFeatureImageDefault(unsigned index, char* out, unsigned capacity) {
         return true;
     }
     const auto& flag = features::kFlags[index];
+    if (!strcmp(flag.name, "nv-glass-priority")) {
+        const auto image = g_nvGlassImagePriority ? "on" : "off";
+        if (strlen(image) >= capacity) return false;
+        strcpy(out, image);
+        return true;
+    }
     if (strncmp(flag.name, "nv-drm-bar1-", 12)) return false;
     const auto config = Bar1ImageOptions();
     if (!strcmp(flag.name, "nv-drm-bar1-mode")) {

@@ -873,7 +873,7 @@ struct WmFeatureEdit {
     BrookFeatureEdit request;
     uint64_t token, owner, deadline, visibleAfter;
     char effective[NvRuntimeFeatureValueSize];
-    bool visible;
+    bool visible, cancelled, committing;
 };
 
 static SpinLock g_featureEditLock;
@@ -999,6 +999,22 @@ int WmFeatureEditResult(uint64_t owner, uint64_t token)
     return result;
 }
 
+int WmCancelFeatureEdit(uint64_t owner, uint64_t token)
+{
+    SpinLockAcquire(&g_featureEditLock);
+    int result = -2;
+    if (token && g_featureRequest.token == token && g_featureRequest.owner == owner) {
+        result = -16;
+        if (!g_featureRequest.committing) {
+            g_featureRequest.cancelled = true;
+            result = 0;
+        }
+    }
+    SpinLockRelease(&g_featureEditLock);
+    if (!result) CompositorWake();
+    return result;
+}
+
 static void WmBuildFeatureCancel()
 {
     if (g_featureEdit.token) WmCompleteFeatureEdit(g_featureEdit, -125);
@@ -1008,20 +1024,21 @@ static void WmBuildFeatureCancel()
 
 void WmPollFeatureConfirmation()
 {
+    SpinLockAcquire(&g_featureEditLock);
+    const auto request = g_featureRequest;
+    const bool ready = !g_featureEdit.token && request.token && request.deadline;
+    if (ready) g_featureRequest.deadline = 0;
+    SpinLockRelease(&g_featureEditLock);
     if (g_featureEdit.token) {
-        if (SessionLocked() || ApicTickCount() >= g_featureEdit.deadline) {
+        if (request.cancelled || SessionLocked() ||
+            FeatureConfirmationExpired(g_featureEdit.deadline, ApicTickCount())) {
             WmBuildFeatureCancel();
             CompositorMarkDirty();
         }
         return;
     }
-    SpinLockAcquire(&g_featureEditLock);
-    const auto request = g_featureRequest;
-    const bool ready = request.token && request.deadline;
-    if (ready) g_featureRequest.deadline = 0;
-    SpinLockRelease(&g_featureEditLock);
     if (!ready) return;
-    if (SessionLocked() || ApicTickCount() >= request.deadline) {
+    if (request.cancelled || SessionLocked() || FeatureConfirmationExpired(request.deadline, ApicTickCount())) {
         WmCompleteFeatureEdit(request, -125);
         return;
     }
@@ -1052,10 +1069,20 @@ bool WmBuildFeatureKey(const InputEvent& event)
     if (WmCatalogPopupKey(event)) return true;
     const auto& edit = g_featureEdit;
     if (!edit.token) return false;
-    if (event.origin != InputOrigin::LocalDevice || event.type != InputEventType::KeyPress ||
-        !edit.visible || event.sequence <= edit.visibleAfter) return true;
+    const bool localPress = event.origin == InputOrigin::LocalDevice && event.type == InputEventType::KeyPress;
+    if (!FeatureConfirmationAcceptsKey(localPress, edit.visible, event.sequence,
+                                      edit.visibleAfter, edit.deadline, ApicTickCount())) return true;
     if (event.scanCode == 0x01) WmBuildFeatureCancel();
     else if (event.scanCode == 0x1c) {
+        SpinLockAcquire(&g_featureEditLock);
+        const bool canCommit = !g_featureRequest.cancelled;
+        if (canCommit) g_featureRequest.committing = true;
+        SpinLockRelease(&g_featureEditLock);
+        if (!canCommit) {
+            WmBuildFeatureCancel();
+            CompositorMarkDirty();
+            return true;
+        }
         g_featureWrite = edit;
         g_featureEdit = {};
         if (auto* thread = KernelThreadCreate("feature_stage", WmStageFeatureWorker, nullptr, 3))

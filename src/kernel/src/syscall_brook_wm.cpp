@@ -39,6 +39,7 @@ namespace brook {
 int WmReadFeatureHistory(uint64_t index, BrookFeatureHistory& view);
 int64_t WmRequestFeatureEdit(uint64_t owner, const BrookFeatureEdit& edit);
 int WmFeatureEditResult(uint64_t owner, uint64_t token);
+int WmCancelFeatureEdit(uint64_t owner, uint64_t token);
 
 int64_t sys_brook_feature_control(uint64_t op, uint64_t version, uint64_t index,
                                  uint64_t address, uint64_t size, uint64_t reserved)
@@ -93,6 +94,8 @@ int64_t sys_brook_feature_control(uint64_t op, uint64_t version, uint64_t index,
     }
     case BROOK_FEATURE_RESULT:
         return address || size ? -EINVAL : WmFeatureEditResult(proc->incarnation, index);
+    case BROOK_FEATURE_CANCEL:
+        return address || size ? -EINVAL : WmCancelFeatureEdit(proc->incarnation, index);
     default:
         return -EINVAL;
     }

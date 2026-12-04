@@ -26,6 +26,8 @@ struct Flag {
     LiveControl control = LiveControl::None;
     const char* process = nullptr;
     bool fixedImageDefault = false; // The consumer uses currentDefault without an image marker.
+    enum class ImagePolicy { Unreported, LockWatchMarker };
+    ImagePolicy imagePolicy = ImagePolicy::Unreported;
 };
 
 // Defaults for the authoritative integrated RTX profile are from i29pb16.
@@ -48,7 +50,7 @@ inline constexpr Flag kFlags[] = {
     {"nv-glass", "NVIDIA hardware desktop compositor", Phase::Boot, Platform::Nvidia,
      Kind::Switch, "off", "on", nullptr, 0, ApplyKind::Unavailable},
     {"nv-glass-priority", "Prioritize desktop compositor GPU submissions", Phase::Boot, Platform::Nvidia,
-     Kind::Switch, "off", "on", nullptr, 0, ApplyKind::Unavailable},
+     Kind::Switch, "off", "on", nullptr, 0},
     {"nv-gpu-perf-hold", "NVIDIA performance-level hold policy", Phase::Runtime, Platform::Nvidia,
      Kind::Choice, "display", nullptr, "off|display|busy", 0, ApplyKind::Live, LiveControl::NvidiaPerfHold},
     {"nv-gpu-perf-hold-min", "Maximum continuous performance hold in minutes", Phase::Runtime, Platform::Nvidia,
@@ -82,7 +84,8 @@ inline constexpr Flag kFlags[] = {
     {"nv-glass-extra-scanout", "Give NVIDIA Glass three scanout slots per display",
      Phase::Boot, Platform::Nvidia, Kind::Switch, "off", nullptr, nullptr, 0},
     {"lock-watch", "Record long kernel lock holds", Phase::Boot, Platform::Any,
-     Kind::Switch, "off", nullptr, nullptr, 0, ApplyKind::Unavailable},
+     Kind::Switch, "off", nullptr, nullptr, 0, ApplyKind::Reboot, LiveControl::None,
+     nullptr, false, Flag::ImagePolicy::LockWatchMarker},
     {"wayland-shm-damage", "Retain unchanged Wayland shared-memory frames", Phase::Boot, Platform::Any,
      Kind::Switch, "off", nullptr, nullptr, 0},
     {"firefox-rtx-gpu", "Try Firefox WebRender on NVIDIA EGL", Phase::Boot, Platform::Nvidia,
@@ -185,6 +188,9 @@ inline bool Matches(Text text, const char* literal) {
 }
 inline bool DifferentFromImageDefault(Text requested, Text imageDefault) {
     return requested.data && imageDefault.data && !Matches(requested, imageDefault);
+}
+inline bool ResolveBootSwitch(Text requested, bool imageDefault) {
+    return requested.data ? Matches(requested, "on") : imageDefault;
 }
 inline const char* Default(const Flag& flag, bool rtxDaily) {
     return rtxDaily && flag.rtxDailyDefault ? flag.rtxDailyDefault : flag.currentDefault;

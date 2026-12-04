@@ -11,4 +11,5 @@ namespace brook {
 void StallWatchTick(uint64_t interruptedRip);   // LAPIC timer ISR, every CPU
 void StallWatchTrigger(const char* why);        // any context; logs from the watcher thread
 void StallWatchStart();                          // once, after the scheduler runs
+bool StallWatchLockWatchImageDefault(bool& enabled);
 }

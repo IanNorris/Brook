@@ -261,6 +261,7 @@ static void features_page_free(gpointer data)
 {
     FeaturesPage *page = data;
     if (page->poll) g_source_remove(page->poll);
+    if (page->token) page->call(BROOK_FEATURE_CANCEL, page->token, NULL, 0);
     g_free(page);
 }
 

@@ -12,6 +12,7 @@
 // blitting client areas to draw the window decorations.
 
 #include "window.h"
+#include "feature_confirmation.h"
 #include "../../shared/brook_glass_body.h"
 #include "../../shared/desktop_layers_abi.h"
 #include "nv_layer.h"

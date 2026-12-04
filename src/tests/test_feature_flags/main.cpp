@@ -7,6 +7,7 @@
 #include "../../shared/update/feature_flag_boot.h"
 #include "../../shared/update/feature_flag_journal_io.h"
 #include "../../shared/update/feature_flag_history.h"
+#include "../../kernel/src/feature_confirmation.h"
 #include "monocypher-ed25519.h"
 
 using namespace brook::features;
@@ -650,6 +651,17 @@ int main() {
     seed[0] = 7;
     crypto_ed25519_key_pair(secret, signer, seed);
     Defaults();
+    assert(ResolveBootSwitch({}, false) == false);
+    assert(ResolveBootSwitch({}, true) == true);
+    assert(ResolveBootSwitch({"off", 3}, true) == false);
+    assert(ResolveBootSwitch({"on", 2}, false) == true);
+    using brook::FeatureConfirmationAcceptsKey;
+    assert(FeatureConfirmationAcceptsKey(true, true, 13, 12, 35, 34));
+    assert(!FeatureConfirmationAcceptsKey(false, true, 13, 12, 35, 34));
+    assert(!FeatureConfirmationAcceptsKey(true, false, 13, 12, 35, 34));
+    assert(!FeatureConfirmationAcceptsKey(true, true, 12, 12, 35, 34));
+    assert(!FeatureConfirmationAcceptsKey(true, true, 13, 12, 35, 35));
+    assert(!FeatureConfirmationAcceptsKey(true, true, 13, 12, 0, 34));
     for (const auto& flag : kFlags) {
         assert(Supports(flag, true, true));
         assert(Supports(flag, false, false) == (flag.platform == Platform::Any));

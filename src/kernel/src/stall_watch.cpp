@@ -1,4 +1,5 @@
 #include "stall_watch.h"
+#include "boot_features.h"
 #include "hard_lockup.h"
 #include "smp.h"
 #include "process.h"
@@ -20,6 +21,7 @@ CpuStamp g_stamp[MAX_CPUS];
 const char* volatile g_trigger = nullptr;
 uint64_t g_lastDumpNs = 0;
 uint32_t g_dumps = 0;
+int g_lockWatchImage = -1;
 
 uint64_t NowNs() { return TscClockAvailable() ? TscClockReadNs() : ApicTickCount() * 1000000ull; }
 
@@ -104,9 +106,21 @@ void StallWatchTick(uint64_t rip) {
 
 void StallWatchTrigger(const char* why) { __atomic_store_n(&g_trigger, why, __ATOMIC_RELEASE); }
 
+bool StallWatchLockWatchImageDefault(bool& enabled) {
+    const int state = __atomic_load_n(&g_lockWatchImage, __ATOMIC_ACQUIRE);
+    enabled = state > 0;
+    return state >= 0;
+}
+
 void StallWatchStart() {
-    if (auto* file = VfsOpen("/etc/lock-watch", VFS_O_STREAM)) {
-        VfsRelease(file);
+    constexpr char flag[] = "lock-watch";
+    const auto requested = BootFeatureOverride(flag);
+    auto* marker = VfsOpen("/etc/lock-watch", VFS_O_STREAM);
+    if (marker) VfsRelease(marker);
+    const bool imageEnabled = marker != nullptr;
+    __atomic_store_n(&g_lockWatchImage, imageEnabled ? 1 : 0, __ATOMIC_RELEASE);
+    const bool enabled = features::ResolveBootSwitch(requested, imageEnabled);
+    if (enabled) {
         LockWatchEnable();
 #ifdef BROOK_REGISTER_TEST_HOOKS
         if (auto* test=VfsOpen("/etc/lock-watch-test", VFS_O_STREAM)) {
@@ -116,6 +130,8 @@ void StallWatchStart() {
         }
 #endif
     }
+    if (requested.data && enabled == __atomic_load_n(&g_lockWatchEnabled, __ATOMIC_ACQUIRE))
+        BootFeatureApplied(flag);
     Process* t = KernelThreadCreate("stall_watch", Watcher, nullptr, 0);
     if (t) SchedulerAddProcess(t);
     else KPrintf("stall-watch: thread create failed\n");
