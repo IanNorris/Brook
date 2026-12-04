@@ -14,6 +14,7 @@
 #include "brook_desktop_scale.h"
 #include "brook_audio_control.h"
 #include "brook_gtk_appearance.h"
+#include "brook_gtk_scroll.h"
 #include "brook_taskbar.h"
 #include "brook_pointer.h"
 #include "input_preferences.h"
@@ -615,6 +616,7 @@ int main(int argc,char **argv) {
     settings_path=g_strdup(brook_user_settings_path());
     g_set_prgname("brook-settings");g_set_application_name("Settings");
     gtk_init(&argc,&argv);
+    brook_gtk_wheel_scrolls_page(); /* the wheel scrolls the page over unfocused combos and sliders */
     g_object_set(gtk_settings_get_default(),"gtk-application-prefer-dark-theme",TRUE,NULL);
     GtkCssProvider *brook_css=gtk_css_provider_new();
     /* Shape only: every colour comes from the theme's content tokens

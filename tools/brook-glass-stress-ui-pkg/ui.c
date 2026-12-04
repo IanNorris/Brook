@@ -1,6 +1,7 @@
 #define _DEFAULT_SOURCE
 #include <gdk/gdkwayland.h>
 #include <gtk/gtk.h>
+#include "brook_gtk_scroll.h"
 #include <json-glib/json-glib.h>
 #include <wayland-client.h>
 #include <math.h>
@@ -1492,6 +1493,7 @@ int main(int argc, char **argv)
     if (argc == 2 && !strcmp(argv[1], "--self-test")) return self_test();
     g_set_prgname("org.brook.GlassStress");
     gtk_init(&argc, &argv);
+    brook_gtk_wheel_scrolls_page(); /* the wheel scrolls the page over unfocused sliders and combos */
     signal(SIGPIPE, SIG_IGN);
     struct App app = { .selection = G_MAXUINT64, .available_tasks = NAN, .system_task_cap = NAN };
     app.described = describe(&app);

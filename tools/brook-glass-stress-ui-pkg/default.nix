@@ -10,6 +10,7 @@ pkgs.stdenv.mkDerivation {
   buildPhase = ''
     runHook preBuild
     cp ${../../src/shared/brook_theme.h} brook_theme.h
+    cp ${../../src/shared/brook_gtk_scroll.h} brook_gtk_scroll.h
     protocol=${../waylandd-pkg/protocols/brook-glass-material-v1.xml}
     wayland-scanner client-header "$protocol" brook-glass-material-v1.h
     wayland-scanner private-code "$protocol" brook-glass-material-v1.c

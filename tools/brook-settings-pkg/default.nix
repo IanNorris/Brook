@@ -17,6 +17,7 @@ pkgs.stdenv.mkDerivation {
     cp ${../../src/shared/input_preferences.h} input_preferences.h
     cp ${../../src/shared/brook_desktop_scale.h} brook_desktop_scale.h
     cp ${../../src/shared/brook_gtk_appearance.h} brook_gtk_appearance.h
+    cp ${../../src/shared/brook_gtk_scroll.h} brook_gtk_scroll.h
   '';
   buildPhase = ''
     $CC -O2 -Wall -Wextra -Werror settings.c $(pkg-config --cflags --libs gtk+-3.0) -o brook-settings
@@ -26,6 +27,8 @@ pkgs.stdenv.mkDerivation {
     runHook preCheck
     $CC -O2 -Wall -Wextra -Werror settings-persistence-test.c $(pkg-config --cflags --libs gtk+-3.0) -o settings-persistence-test
     ./settings-persistence-test
+    $CC -O2 -Wall -Wextra -Werror test_wheel_scroll.c $(pkg-config --cflags --libs gtk+-3.0) -o test-wheel-scroll
+    HOME=$TMPDIR GDK_BACKEND=x11 NO_AT_BRIDGE=1 ${pkgs.xvfb-run}/bin/xvfb-run -a ./test-wheel-scroll
     runHook postCheck
   '';
   installPhase = ''
