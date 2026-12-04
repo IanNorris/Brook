@@ -358,6 +358,7 @@ struct brook_positioner {
  * host virgl resource id we resolved it to. Defined here (before surface_commit)
  * so the commit handler can read its fields. */
 struct brook_dmabuf_buffer {
+    int completion_uncertain;
     unsigned refs;
     int32_t  width, height;
     uint32_t stride, fourcc, offset;
@@ -416,6 +417,7 @@ static struct brook_buffer *buffer_hold(struct wl_resource *resource) {
     struct brook_buffer *buffer=calloc(1,sizeof(*buffer));
     if (!buffer) { errno=ENOMEM;return NULL; }
     buffer->refs=1;buffer->resource=resource;buffer->shm=shm;buffer->dmabuf=db;
+    if (db) buffer->uncertain=db->completion_uncertain;
     if (shm) wl_shm_buffer_ref(shm);
     if (db) ++db->refs;
     buffer->destroy.notify=buffer_resource_destroyed;
@@ -430,6 +432,12 @@ static void buffer_drop(struct brook_buffer *buffer) {
     free(buffer);
 }
 static void buffer_begin_use(struct brook_buffer *buffer) { ++buffer->uses; }
+/* The import outlives the last attachment. Never let reattaching the same
+ * live wl_buffer clear uncertainty about an earlier use of its storage. */
+static void buffer_quarantine(struct brook_buffer *buffer) {
+    buffer->uncertain=1;
+    if (buffer->dmabuf) buffer->dmabuf->completion_uncertain=1;
+}
 /* Events sent to each client, for the status file: a client asleep on its socket either
  * has them queued (lost wakeup, client-side race) or was never sent them. */
 enum { CLIENT_SENT_RELEASE, CLIENT_SENT_FRAME_DONE, CLIENT_COMMIT, CLIENT_SENT_KINDS };
@@ -1682,15 +1690,17 @@ static void surface_commit(struct wl_client *c,struct wl_resource *r) {
             if (db->width<=0 || db->height<=0 || db->width>16384 || db->height>16384) {
                 wl_client_post_implementation_error(c,"invalid dmabuf dimensions");return;
             }
-            if (g_drm_intel) {
+            if (buffer->uncertain) {
+                /* A failed earlier use of this wl_buffer is still unverified. */
+            } else if (g_drm_intel) {
                 const char *async=getenv("BROOK_WAYLAND_INTEL_ASYNC");
                 if(async && !strcmp(async,"1")){
                     image=intel_dmabuf_defer(buffer);
-                    if(!image){wl_client_post_implementation_error(c,"Unable to queue GPU buffer completion");return;}
+                    if(!image)buffer_quarantine(buffer);
                 }else{
                     buffer_begin_use(buffer);
                     int uncertain=0;image=intel_dmabuf_snapshot(db,&uncertain);
-                    if(uncertain)buffer->uncertain=1;
+                    if(uncertain)buffer_quarantine(buffer);
                     if (trace_attachment && (image || uncertain))
                         buffer_trace_record(image ? BUFFER_CPU_COPY : BUFFER_UNCERTAIN, buffer->trace_serial,
                                             trace_attachment, buffer->trace_cycle, trace_surface, buffer->uses, NULL);
@@ -1698,18 +1708,18 @@ static void surface_commit(struct wl_client *c,struct wl_resource *r) {
                 }
             } else if (db->nv_bo && g_nv_glass_source && !s->is_cursor) {
                 image=nv_glass_defer(buffer);
-                if(!image){wl_client_post_implementation_error(c,"Unable to queue NVIDIA buffer completion");return;}
+                if(!image)buffer_quarantine(buffer);
             } else if (db->nv_bo && nv_layer_candidate(s,db)) {
                 /* nv-drm, zero-copy step 2: wait for the producer, then hold the buffer. */
                 buffer_begin_use(buffer);
                 int uncertain=0;image=nv_layer_image(buffer,&uncertain);
-                if(uncertain)buffer->uncertain=1;
+                if(uncertain)buffer_quarantine(buffer);
                 if(!image)buffer_release(buffer);
             } else if (db->nv_bo) {
                 /* nv-drm: wait for the producer's implicit fence, then CPU snapshot. */
                 buffer_begin_use(buffer);
                 int uncertain=0;image=nv_dmabuf_snapshot(db,&uncertain);
-                if(uncertain)buffer->uncertain=1;
+                if(uncertain)buffer_quarantine(buffer);
                 if (trace_attachment && (image || uncertain))
                     buffer_trace_record(image ? BUFFER_CPU_COPY : BUFFER_UNCERTAIN, buffer->trace_serial,
                                         trace_attachment, buffer->trace_cycle, trace_surface, buffer->uses, NULL);
@@ -1718,6 +1728,17 @@ static void surface_commit(struct wl_client *c,struct wl_resource *r) {
             if (image && !g_drm_intel && !db->nv_bo) {
                 image->refs=1;image->width=db->width;image->height=db->height;
                 image->format=db->fourcc==0x34325258?2:1;image->source=buffer;++buffer->refs;buffer_begin_use(buffer);
+            }
+            if (!image && buffer->uncertain) {
+                image=calloc(1,sizeof(*image));
+                if (image) {
+                    image->refs=1;image->width=db->width;image->height=db->height;
+                    image->format=db->fourcc==0x34325258?2:1;
+                    image->uncertain=1;image->pending_cpu=2;
+                    image->queued_ms=g_now_ms();if(!image->queued_ms)image->queued_ms=1;
+                } else {
+                    image=strip_older;image_ref(image);
+                }
             }
         } else if (buffer && buffer->shm) {
             struct wl_shm_buffer *shm=buffer->shm;
@@ -1761,9 +1782,9 @@ static void surface_commit(struct wl_client *c,struct wl_resource *r) {
                 image->pace_commit_us=now_us;image->pace_x11=x11;
             }
         }
-        if (buffer && !image) {
-            if(buffer->uncertain)wl_client_post_implementation_error(c,"GPU buffer completion could not be verified");
-            else wl_client_post_no_memory(c);
+        if (buffer && !image && !buffer->uncertain) {
+            image_unref(strip_older);
+            wl_client_post_no_memory(c);
             return;
         }
     }
@@ -5636,6 +5657,33 @@ static int intel_snapshot_retained(struct brook_image *image){
     }
     return 0;
 }
+/* Retire a failed queue entry without notifying the client that its storage
+ * can be reused. Imported readers own their own fd references. A previously
+ * verified CPU copy is independent of the source and can still be displayed. */
+static void gpu_completion_unverified(struct brook_image *image,int error){
+    struct brook_buffer *buffer=image->source;
+    image_buffer_trace(image, BUFFER_UNCERTAIN, NULL);
+    ++g_intel_failed;
+    static uint32_t last_report_ms;
+    const uint32_t now=g_now_ms();
+    if(!last_report_ms || now-last_report_ms>=1000){
+        fprintf(stderr,"[waylandd] %s buffer completion failed: errno=%d; release withheld (failures=%llu)\n",
+                buffer->dmabuf->nv_bo?"NVIDIA":"Intel",error,(unsigned long long)g_intel_failed);
+        last_report_ms=now?now:1;
+    }
+    buffer_quarantine(buffer);
+    buffer_release(buffer); /* Account for this use without sending wl_buffer.release. */
+    buffer_drop(buffer);image->source=NULL;
+    if(image->producer_fence>=0)close(image->producer_fence);
+    close(image->pending_fd);
+    image->pending_fd=image->producer_fence=-1;
+    image->uncertain=1;image->want_pixels=0;image->pending_cpu=image->pixels?0:2;
+    for(struct brook_surface *surface=g_surfaces;surface;surface=surface->next){
+        struct brook_view *view=surface->tree.current?surface->tree.current->value:NULL;
+        if(view && view->image==image && !surface->tree.parent && !surface->wm_id && !surface->is_cursor)
+            surface_repaint(surface);
+    }
+}
 static void intel_pending_poll(void){
     gpu_window_channel_drain();
     g_intel_retry_ms=0;
@@ -5646,6 +5694,13 @@ static void intel_pending_poll(void){
         --g_intel_pending_count;image->pending_next=NULL;
         if(image->trace_queued_ms && !image->trace_first_poll_ms)image->trace_first_poll_ms=g_now_ms();
         const int nv=image->source->dmabuf->nv_bo!=0;
+        if(image->source->uncertain){
+            /* A second attachment may already have offers in flight. Retire
+             * its renderer identities normally before dropping the source. */
+            if(image->offer_state==1)intel_pending_append(image);
+            else {gpu_completion_unverified(image,EIO);image_unref(image);}
+            continue;
+        }
         int fence_error=0;
         if(image->producer_fence_required){
             if(image->producer_fence<0){
@@ -5722,12 +5777,7 @@ static void intel_pending_poll(void){
             }
         }
         if(fence_error){
-            image_buffer_trace(image, BUFFER_UNCERTAIN, NULL);
-            ++g_intel_failed;image->uncertain=1;image->source->uncertain=1;
-            fprintf(stderr,"[waylandd] %s buffer completion failed: errno=%d; release withheld\n",nv?"NVIDIA":"Intel",fence_error);
-            if(image->source->resource)wl_client_post_implementation_error(wl_resource_get_client(image->source->resource),"GPU producer completion could not be verified");
-            if(image->producer_fence>=0)close(image->producer_fence);
-            close(image->pending_fd);image->pending_fd=-1;image->pending_cpu=2;image_unref(image);continue;
+            gpu_completion_unverified(image,fence_error);image_unref(image);continue;
         }
         if(image->trace_queued_ms && !image->trace_fence_ms)image->trace_fence_ms=g_now_ms();
         if (image->producer_fence_required) image_trace_producer_ready(image);
@@ -5748,20 +5798,17 @@ static void intel_pending_poll(void){
          * second copy; the window was repainted when they arrived. */
         const int had_pixels=image->pixels!=NULL;
         uint32_t trace_try_start=image->trace_queued_ms?g_now_ms():0,trace_try_done=trace_try_start;
-        int uncertain=0,ready=had_pixels;
+        int ready=had_pixels;
         if(!had_pixels){
             errno=0;long result=nv?0:syscall(BROOK_SYS_GPU_BUFFER_TRY_CPU_READ,(long)image->pending_fd,0L,0L,0L,0L,0L);
             trace_try_done=image->trace_queued_ms?g_now_ms():0;
             int error=result<0?errno:0;
             if(result<0 && (error==EAGAIN || error==EINTR)){++g_intel_busy;intel_retry_after(INTEL_RETRY_MS);intel_pending_append(image);continue;}
-            struct brook_image *copy=NULL;
-            if(!result)copy=nv?nv_dmabuf_copy(image->source->dmabuf):intel_dmabuf_copy(image->source->dmabuf);
-            else {
-                /* Never fall back to a blocking wait in the event loop.  Without
-                 * a successful transition the producer's completion is unknown. */
-                uncertain=1;
-                fprintf(stderr,"[waylandd] Intel buffer readiness failed: errno=%d; release withheld\n",error);
+            if(result){
+                /* Do not use a blocking or unverified CPU-read fallback. */
+                gpu_completion_unverified(image,error?error:EIO);image_unref(image);continue;
             }
+            struct brook_image *copy=nv?nv_dmabuf_copy(image->source->dmabuf):intel_dmabuf_copy(image->source->dmabuf);
             ready=copy!=NULL;
             if(ready){
                 image->pixels=copy->pixels;copy->pixels=NULL;image_unref(copy);
@@ -5769,25 +5816,15 @@ static void intel_pending_poll(void){
             }
         }
         uint32_t trace_copy_done=image->trace_queued_ms?g_now_ms():0;
-        /* A VRAM buffer the renderer did not take has no CPU view. The producer has finished,
-         * so give the buffer back and keep the window's previous pixels; the client is not at
-         * fault and must not be disconnected. */
-        const int unreadable=!ready && !uncertain && nv && nv_dmabuf_is_vram(image->source->dmabuf);
-        if(unreadable){
-            buffer_release(image->source);buffer_drop(image->source);image->source=NULL;
-        }else if(!ready){
-            if (uncertain) image_buffer_trace(image, BUFFER_UNCERTAIN, NULL);
-            ++g_intel_failed;
-            image->uncertain=1;if(uncertain)image->source->uncertain=1;
-            if(image->source->resource){struct wl_client *client=wl_resource_get_client(image->source->resource);
-                if(uncertain)wl_client_post_implementation_error(client,"GPU buffer completion could not be verified");
-                else wl_client_post_no_memory(client);}
-            if(!uncertain){buffer_release(image->source);buffer_drop(image->source);image->source=NULL;}
+        /* Producer completion and renderer retirement are proven here. A
+         * failed CPU copy or VRAM with no CPU view can be released safely. */
+        if(!ready){
+            if(!nv || !nv_dmabuf_is_vram(image->source->dmabuf))++g_intel_failed;
         }else{
             ++g_intel_ready;
             if(image->pace_x11)xpace_record(&g_xpace[XPACE_RELEASE],image->pace_commit_us,g_now_us());
-            buffer_release(image->source);buffer_drop(image->source);image->source=NULL;
         }
+        buffer_release(image->source);buffer_drop(image->source);image->source=NULL;
         if(image->producer_fence>=0)close(image->producer_fence);
         close(image->pending_fd);image->pending_fd=-1;image->pending_cpu=ready?0:2;
         if(ready && !had_pixels)for(struct brook_surface *surface=g_surfaces;surface;surface=surface->next){
@@ -5803,7 +5840,7 @@ static void intel_pending_poll(void){
         }
         /* Settled without pixels: a root still without a window gets one now
          * (surface_render_damage), so its frame callbacks flow again. */
-        if(unreadable)for(struct brook_surface *surface=g_surfaces;surface;surface=surface->next){
+        if(!ready)for(struct brook_surface *surface=g_surfaces;surface;surface=surface->next){
             struct brook_view *view=surface->tree.current?surface->tree.current->value:NULL;
             if(view && view->image==image && !surface->tree.parent && !surface->wm_id && !surface->is_cursor)surface_repaint(surface);
         }

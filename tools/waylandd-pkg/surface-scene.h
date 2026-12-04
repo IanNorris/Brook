@@ -348,7 +348,7 @@ static int scene_ensure(struct brook_surface *s) {
     owner->refs=1;owner->fd=(int)fd;s->scene=owner;return 1;
 }
 static int image_gpu(struct brook_image *image,struct brook_scene_owner *owner) {
-    if (image->uncertain) return 0;
+    if (image->uncertain || (image->source && image->source->uncertain)) return 0;
     if (image->owner==owner) return 1;
     long version;
     if (image->owner) {
@@ -366,7 +366,7 @@ static int image_gpu(struct brook_image *image,struct brook_scene_owner *owner) 
     if (version<=0) {
         fprintf(stderr,"[waylandd] retained image capture failed: result=%ld size=%ux%u source=%s\n",
                 version,image->width,image->height,image->source?"dmabuf":"snapshot");
-        if (version==-EIO) { image->uncertain=1;if (image->source) image->source->uncertain=1; }return 0;
+        if (version==-EIO) { image->uncertain=1;if (image->source) buffer_quarantine(image->source); }return 0;
     }
     if (image->owner) {
         scene_ctl(image->owner->fd,SCENE_CTL_RELEASE,(void *)(uintptr_t)image->version,0);

@@ -153,7 +153,7 @@ static void check_intel_fence(int fail_status)
         assert(write(ready_pipe[1],"x",1)==1);
     }
     snapshot_status=fail_status?-5:1;intel_pending_poll();assert(!g_intel_pending_count);
-    if(fail_status)assert(image->pending_cpu==2 && image->uncertain && buffer->uncertain && buffer->uses==1);
+    if(fail_status)assert(image->pending_cpu==2 && image->uncertain && buffer->uncertain && buffer->uses==0 && !image->source);
     else assert(!image->pending_cpu && image->pixels && buffer->uses==0);
     wl_display_flush_clients(display);uint32_t wire[256];ssize_t n=recv(sockets[1],wire,sizeof(wire),MSG_DONTWAIT);
     int releases=0,errors=0;if(n>0)for(size_t i=0;i<(size_t)n/4;){
@@ -162,7 +162,7 @@ static void check_intel_fence(int fail_status)
         if(id==1 && op==WL_DISPLAY_ERROR)++errors;
         i+=size/4;
     }
-    assert(releases==!fail_status && errors==!!fail_status);
+    assert(releases==!fail_status && errors==0);
     image_unref(image);buffer_drop(buffer);close(g_drm_fd);g_drm_fd=-1;
     close(ready_pipe[0]);close(ready_pipe[1]);mock_fence_fd=-1;
     snapshot_error=0;snapshot_status=1;unsetenv("BROOK_WAYLAND_SNAPSHOT_FENCE");
@@ -185,7 +185,7 @@ static void check_intel_deferred(int final_error,int destroy_early)
     wl_display_flush_clients(display);uint32_t wire[256];
     assert(recv(sockets[1],wire,sizeof(wire),MSG_DONTWAIT)<0 && errno==EAGAIN);
     try_error=final_error;intel_pending_poll();assert(!g_intel_pending_count);
-    if(final_error){assert(image->pending_cpu==2 && image->uncertain && buffer->uncertain && buffer->uses==1);}
+    if(final_error){assert(image->pending_cpu==2 && image->uncertain && buffer->uncertain && buffer->uses==0 && !image->source);}
     else {assert(!image->pending_cpu && image->pixels && buffer->uses==0);}
     wl_display_flush_clients(display);ssize_t n=recv(sockets[1],wire,sizeof(wire),MSG_DONTWAIT);
     int releases=0,errors=0;if(n>0)for(size_t i=0;i<(size_t)n/4;){
@@ -196,7 +196,7 @@ static void check_intel_deferred(int final_error,int destroy_early)
         i+=size/4;
     }
     assert(releases==(!final_error && !destroy_early));
-    assert(errors==(final_error && !destroy_early));
+    assert(errors==0);
     image_unref(image);buffer_drop(buffer);close(g_drm_fd);g_drm_fd=-1;try_error=0;
     wl_client_destroy(client);close(sockets[1]);wl_display_destroy(display);
 }
@@ -397,7 +397,7 @@ static void check_gpu_window_offer(enum offer_fixture mode,int nv)
         assert(write(pendingFence[1],"x",1)==1);
     }
     intel_pending_poll();assert(!g_intel_pending_count);
-    if(mode==OFFER_DRAIN_FAILED)assert(buffer->uncertain && buffer->uses==1 && view->image->pending_cpu==2);
+    if(mode==OFFER_DRAIN_FAILED)assert(buffer->uncertain && !buffer->uses && !view->image->source && view->image->pending_cpu==2);
     else assert(!buffer->uncertain && !buffer->uses && !view->image->pending_cpu);
     if(mode==OFFER_SAFE){
         const uint32_t previous=vfb;const int tags=source_tags;source_begin_error=EBUSY;
@@ -415,7 +415,7 @@ static void check_gpu_window_offer(enum offer_fixture mode,int nv)
         if(id==1 && op==WL_DISPLAY_ERROR)++errors;
         i+=size/4;
     }
-    assert(releases==(mode!=OFFER_DRAIN_FAILED) && errors==(mode==OFFER_DRAIN_FAILED));
+    assert(releases==(mode!=OFFER_DRAIN_FAILED) && errors==0);
     if(mode==OFFER_LIVE_RETIRE || mode==OFFER_PEER_TIMEOUT){
         assert(g_gpu_window_dead<0);
         char dir[]="/tmp/brook-live-reattach-XXXXXX";assert(mkdtemp(dir));
@@ -1095,7 +1095,7 @@ static void check_intel_direct(int mode)
     struct brook_buffer *buffer=view->image->source;++buffer->refs;
     uint64_t published=g_intel_direct;intel_pending_poll();assert(direct_calls==1 && !g_intel_pending_count);
     assert(g_intel_direct-published==(uint64_t)(mode==0));
-    if(mode==1)assert(buffer->uncertain && buffer->uses==1 && view->image->pending_cpu==2);
+    if(mode==1)assert(buffer->uncertain && !buffer->uses && !view->image->source && view->image->pending_cpu==2);
     else assert(!buffer->uncertain && !buffer->uses && !view->image->pending_cpu);
     assert(window_queries==((mode==1 || mode==3)?1:2));
     wl_display_flush_clients(display);uint32_t wire[256];ssize_t bytes=recv(sockets[1],wire,sizeof(wire),MSG_DONTWAIT);
@@ -1105,7 +1105,7 @@ static void check_intel_direct(int mode)
         if(id==1 && op==WL_DISPLAY_ERROR)++errors;
         i+=size/4;
     }
-    assert(releases==(mode!=1) && errors==(mode==1));
+    assert(releases==(mode!=1) && errors==0);
     bt_state_set(&surface.tree.current,NULL);bt_state_set(&surface.tree.latest,NULL);buffer_drop(buffer);
     free(surface.composite);g_surfaces=NULL;g_drm_intel=0;close(g_drm_fd);g_drm_fd=-1;
     unsetenv("BROOK_WAYLAND_INTEL_ASYNC");unsetenv("BROOK_WAYLAND_SNAPSHOT_FENCE");unsetenv("BROOK_WAYLAND_DIRECT_SOURCE");
@@ -1185,10 +1185,51 @@ static void check_xwayland_vram_window_mapped(void)
     g_xwindows=&xw;xwayland_pair_surfaces();
     assert(root.wm_id==42 && created_windows==2 && root.vfb);
     assert(!strcmp(surface_callback_state(&root,g_now_ms()+GPU_CALLBACK_FALLBACK_MS),"due"));
+
+    /* Losing the NVIDIA Glass reader leaves no proof of completion. Keep
+     * the Xwayland connection and last pixels, including across reattachment
+     * after the failed attachment and its wrapper have gone away. */
+    struct wl_resource *failed=retained_test_buffer(client,7);
+    struct brook_dmabuf_buffer *failed_db=wl_resource_get_user_data(failed);
+    failed_db->nv_bo=124;failed_db->bo_handle=0;
+    struct brook_nv_import *failed_import=calloc(1,sizeof(*failed_import));assert(failed_import);
+    *failed_import=(struct brook_nv_import){.bo=124,.refs=1,.size=4096,.vram=1,.next=g_nv_imports};
+    g_nv_imports=failed_import;
+    *root.vfb=0xff123456;
+    surface_attach(client,root.resource,failed,0,0);surface_commit(client,root.resource);
+    intel_pending_poll();
+    image=((struct brook_view *)root.tree.current->value)->image;
+    assert(image->offer_state==1 && g_intel_pending_count==1);
+    assert(brook_gpu_window_receive(channel[1],&offer,fds)==1);close(fds[0]);close(fds[1]);
+    const uint64_t presents=g_gpu_window_presented,acks=g_gpu_window_acks;
+    close(channel[1]);
+    intel_pending_poll();
+    assert(image->uncertain && image->pending_cpu==2 && !image->source && image->pending_fd==-1);
+    assert(failed_db->completion_uncertain && failed_db->refs==1 && !g_intel_pending_count);
+    assert(g_gpu_window_presented==presents && g_gpu_window_acks==acks && *root.vfb==0xff123456);
+
+    surface_attach(client,root.resource,failed,0,0);surface_commit(client,root.resource);
+    image=((struct brook_view *)root.tree.current->value)->image;
+    assert(image->uncertain && image->pending_cpu==2 && !image->source && !g_intel_pending_count);
+    assert(failed_db->refs==1 && *root.vfb==0xff123456);
+    surface_attach(client,root.resource,second,0,0);surface_commit(client,root.resource);
+    intel_pending_poll();
+    assert(!g_intel_pending_count && g_xwayland_client==client && root.wm_id==42);
+    wl_display_flush_clients(display);uint32_t wire[256];
+    ssize_t bytes=recv(clientSockets[1],wire,sizeof(wire),MSG_DONTWAIT);assert(bytes>0);
+    int replacement_released=0;
+    for(size_t i=0;i<(size_t)bytes/4;){
+        const uint32_t id=wire[i],op=wire[i+1]&65535,size=wire[i+1]>>16;
+        assert(size>=8 && i*4+size<=(size_t)bytes);
+        assert(!(id==1 && op==WL_DISPLAY_ERROR) && !(id==7 && op==WL_BUFFER_RELEASE));
+        if(id==5 && op==WL_BUFFER_RELEASE)++replacement_released;
+        i+=size/4;
+    }
+    assert(replacement_released==2);
     xwayland_unpair(&xw);g_xwindows=NULL;
     bt_state_set(&root.tree.current,NULL);bt_state_set(&root.tree.latest,NULL);buffer_drop(held);
     free(root.composite);g_surfaces=NULL;g_xwayland_client=NULL;close(g_drm_fd);g_drm_fd=-1;
-    close(channel[1]);gpu_window_channel_lost("fixture-close");gpu_window_reap_dead();
+    gpu_window_channel_lost("fixture-close");gpu_window_reap_dead();
     unsetenv("BROOK_WAYLAND_INTEL_ASYNC");unsetenv("BROOK_WAYLAND_SNAPSHOT_FENCE");unsetenv("BROOK_WAYLAND_GPU_SOCKET");
     wl_client_destroy(client);close(clientSockets[1]);wl_display_destroy(display);
     assert(!g_nv_imports);g_nv_glass_source=0;g_nv_fd=-1;
@@ -1251,18 +1292,21 @@ static void check_intel_release(unsigned fail_request,int uncertain)
     surface_attach(client,surface.resource,resource,0,0);assert(surface.pending_buffer);
     g_drm_intel=1;intel_fail_request=fail_request;
     surface_commit(client,surface.resource);
-    assert(surface.pending_buffer && surface.pending_buffer->uncertain==uncertain && surface.pending_buffer->uses==0);
+    assert(db->completion_uncertain==uncertain);
+    if(uncertain)assert(!surface.pending_buffer);
+    else assert(surface.pending_buffer && !surface.pending_buffer->uses);
     wl_display_flush_clients(display);
-    uint32_t wire[256];ssize_t n=recv(sockets[1],wire,sizeof(wire),MSG_DONTWAIT);assert(n>0);
+    uint32_t wire[256];ssize_t n=recv(sockets[1],wire,sizeof(wire),MSG_DONTWAIT);
+    if(n<0){assert(uncertain && errno==EAGAIN);n=0;}
     int releases=0,errors=0;for(size_t i=0;i<(size_t)n/4;){
         uint32_t id=wire[i],op=wire[i+1]&65535,size=wire[i+1]>>16;
         assert(size>=8 && i*4+size<=(size_t)n);
         if(id==2 && op==WL_BUFFER_RELEASE)++releases;
         if(id==1 && op==WL_DISPLAY_ERROR){assert(size>=20);
-            assert(wire[i+3]==(uncertain?WL_DISPLAY_ERROR_IMPLEMENTATION:WL_DISPLAY_ERROR_NO_MEMORY));++errors;}
+            assert(wire[i+3]==WL_DISPLAY_ERROR_NO_MEMORY);++errors;}
         i+=size/4;
     }
-    assert(releases==(uncertain?0:1) && errors==1);
+    assert(releases==!uncertain && errors==!uncertain);
     buffer_drop(surface.pending_buffer);surface.pending_buffer=NULL;
     bt_state_set(&surface.tree.current,NULL);bt_state_set(&surface.tree.latest,NULL);
     wl_client_destroy(client);close(sockets[1]);wl_display_destroy(display);
