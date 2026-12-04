@@ -1543,10 +1543,14 @@ uint32_t NvDispAwakeHeads(){
 // Conditions that end Glass on this head until something is rebuilt (no CE, a
 // quarantined copy, the head down). Only these may hand the head back to the
 // kernel's software presenter (EOPNOTSUPP releases the Glass lease).
+static NvGlassRefusal NvGlassHeadRefusalLocked(uint32_t head){
+    if(head>=NvGlassHeads)return NvGlassRefusal::HeadOff;
+    return NvGlassHeadRefusal(g_driver.out[head]==nvdisp::OutState::Failed,g_driver.Live(head),
+        g_presenter[head].active,!head || __atomic_load_n(&g_head1Rect,__ATOMIC_ACQUIRE)!=0,
+        g_ceOps,g_ceStopPending,g_ceVerifyOff,g_glassUncertainSource);
+}
 static bool NvGlassUsableLocked(uint32_t head){
-    return head<NvGlassHeads && g_ceOps && !g_ceStopPending && !g_ceVerifyOff && !g_glassUncertainSource &&
-           g_presenter[head].active && g_driver.Live(head) &&
-           (!head || __atomic_load_n(&g_head1Rect,__ATOMIC_ACQUIRE)!=0);
+    return NvGlassHeadRefusalLocked(head)==NvGlassRefusal::None;
 }
 // The head-0 fence is held for bounded RM work: Glass waits (EAGAIN keeps its
 // lease) instead of letting the CPU compositor present an older scene meanwhile.
@@ -1566,6 +1570,53 @@ bool NvGlassAvailable(){
     const bool ready=NvGlassReadyLocked(0) || NvGlassReadyLocked(1);
     NvAuxRelease(lock);
     return ready;
+}
+
+uint32_t NvGlassBlankedHeadMask(){
+    const uint32_t aux=DpIdleBlankedAux();
+    for(uint32_t h=0;h<NvGlassHeads;++h)
+        if(kDpWatchRoutes[h].aux==aux)return 1u<<h;
+    return 0;
+}
+
+void NvGlassLogRefusal(NvGlassRefusal reason,NvGlassStage stage,int64_t error,uint32_t head,uint32_t detail){
+    static constexpr const char* names[]={"none","geometry","linear_source","modifier_source",
+        "head_failed","head_off","presenter_off","head_unmapped","ce_unavailable","ce_stopping",
+        "ce_verification","ce_quarantined","ownership","generation","output_unrouted","no_output",
+        "fullscreen_multiple","fullscreen_head","fullscreen_dimensions","fullscreen_window",
+        "fullscreen_privacy","fullscreen_overlap","fullscreen_sibling","slot_busy"};
+    static constexpr const char* stages[]={"present","after_tick","after_software_ce","attach","scene"};
+    static_assert(sizeof(names)/sizeof(*names)==unsigned(NvGlassRefusal::Count));
+    static_assert(sizeof(stages)/sizeof(*stages)==unsigned(NvGlassStage::Count));
+    static uint64_t last[unsigned(NvGlassStage::Count)][unsigned(NvGlassRefusal::Count)][NvGlassHeads+1]{};
+    const uint32_t index=head<NvGlassHeads?head:NvGlassHeads;
+    auto* slot=&last[unsigned(stage)][unsigned(reason)][index];
+    const uint64_t now=ApicTickCount()+1;
+    uint64_t prior=__atomic_load_n(slot,__ATOMIC_RELAXED);
+    if(NvGlassCanLog(prior,now,10000) &&
+       __atomic_compare_exchange_n(slot,&prior,now,false,__ATOMIC_RELAXED,__ATOMIC_RELAXED))
+        KPrintf("nv-glass: refused stage=%s reason=%s head=%d errno=%ld detail=%u\n",
+                stages[unsigned(stage)],names[unsigned(reason)],head<NvGlassHeads?int(head):-1,-long(error),detail);
+}
+
+bool NvGlassAllHeadsReady(uint32_t required){
+    if(!required)return false;
+    NvAuxLock* lock=NvAuxSharedLock();
+    if(!NvAuxTryAcquire(lock))return false;
+    NvGlassRefusal reasons[NvGlassHeads]{};
+    uint32_t detail[NvGlassHeads]{};
+    uint32_t ready=0;
+    for(uint32_t h=0;h<NvGlassHeads;++h)if(required&(1u<<h)){
+        reasons[h]=NvGlassHeadRefusalLocked(h);
+        detail[h]=uint32_t(g_driver.f[h].fail);
+        if(reasons[h]==NvGlassRefusal::None && !NvGlassFencedLocked(h) && !g_dpReconnect[h].drain)
+            ready|=1u<<h;
+    }
+    NvAuxRelease(lock);
+    for(uint32_t h=0;h<NvGlassHeads;++h)if(reasons[h]!=NvGlassRefusal::None)
+        NvGlassLogRefusal(reasons[h],NvGlassStage::Attach,-11,h,
+                          reasons[h]==NvGlassRefusal::HeadFailed?detail[h]:0);
+    return NvGlassHeadsCovered(required,ready);
 }
 
 bool NvGlassIsSecondary(const OutputBackendOps* backend){
@@ -1641,19 +1692,28 @@ int64_t NvGlassPresent(uint32_t head,void* prime,uint32_t width,uint32_t height,
                        const NvGlassDamageUpdate* damage,uint64_t fullscreenModifier){
     NvGlassCrop crop;
     const OutputRect source=fullscreenCopy?OutputRect{0,0,rect.w,rect.h}:rect;
-    if(!epoch || head>=NvGlassHeads || !NvGlassFrameCrop(width,height,stride,source,crop))return -22;
+    if(!epoch || head>=NvGlassHeads || !NvGlassFrameCrop(width,height,stride,source,crop)){
+        NvGlassLogRefusal(NvGlassRefusal::Geometry,NvGlassStage::Present,-22,head);
+        return -22;
+    }
     uint64_t video=0;
     uint32_t blockHeight=0;
     if(fullscreenModifier){
         const uint64_t extent=brook_gpu_window_nv_fullscreen_bytes(width,height,stride,fullscreenModifier);
         const uint32_t heightLog2=brook_gpu_window_nv_effective_height(height,uint32_t(fullscreenModifier&0xfu));
         if(!fullscreenCopy || damage || width!=rect.w || height!=rect.h || !extent ||
-           !NvPrimeTuringBlockVram(prime,extent,heightLog2,&video) || !video)return -22;
+           !NvPrimeTuringBlockVram(prime,extent,heightLog2,&video) || !video){
+            NvGlassLogRefusal(NvGlassRefusal::SourceModifier,NvGlassStage::Present,-22,head);
+            return -22;
+        }
         blockHeight=heightLog2+1;
     }else{
         const uint64_t extent=uint64_t(height-1)*stride+width*4;
         if(!NvPrimeLinearVram(prime,extent,&video) || !video ||
-           video>~uint64_t{0}-crop.end)return -22;
+           video>~uint64_t{0}-crop.end){
+            NvGlassLogRefusal(NvGlassRefusal::SourceLinear,NvGlassStage::Present,-22,head);
+            return -22;
+        }
     }
 
     NvAuxLock* lock=NvAuxSharedLock();
@@ -1661,25 +1721,37 @@ int64_t NvGlassPresent(uint32_t head,void* prime,uint32_t width,uint32_t height,
         __atomic_add_fetch(&g_presenter[head].glassAuxBusy,uint64_t{1},__ATOMIC_RELAXED);
         return -11;
     }
+    NvGlassRefusal refusal=NvGlassRefusal::None;
+    NvGlassStage stage=NvGlassStage::Present;
+    uint32_t detail=0;
+    const auto refuseHead=[&](NvGlassStage where){
+        refusal=NvGlassHeadRefusalLocked(head);
+        stage=where;
+        if(refusal==NvGlassRefusal::HeadFailed)detail=uint32_t(g_driver.f[head].fail);
+        return refusal!=NvGlassRefusal::None;
+    };
     const int64_t result=[&]() -> int64_t {
         auto& p=g_presenter[head];
         auto& f=g_driver.f[head];
         if (g_glassCopyHead < NvGlassHeads) return -11;
-        if(!NvGlassUsableLocked(head))return -95;
+        if(refuseHead(NvGlassStage::Present))return -95;
         if(NvGlassFencedLocked(head)){++p.glassFenceBusy;return -11;}
         if(g_dpReconnect[head].drain)return -11;
         const uint64_t second=__atomic_load_n(&g_head1Rect,__ATOMIC_ACQUIRE);
         if(rect.w!=p.width || rect.h!=p.height || rect.y ||
-           rect.x!=int32_t(head ? second&0xffff : 0))return -116;
+           rect.x!=int32_t(head ? second&0xffff : 0)){
+            refusal=NvGlassRefusal::Geometry;
+            return -116;
+        }
         g_driver.Tick();
-        if(!g_driver.Live(head))return -95;
+        if(refuseHead(NvGlassStage::Tick))return -95;
         // The legacy head-0 presenter shares this CE channel.
         if(g_presenter[0].ceInflight && !CeFinishLocked(true)){++p.glassCeBusy;return -11;}
-        if(!NvGlassUsableLocked(head))return -95;
+        if(refuseHead(NvGlassStage::AfterCe))return -95;
         if(NvGlassFencedLocked(head)){++p.glassFenceBusy;return -11;}
         auto& frames=p.glassDamage;
         if(damage && frames.SameStream(*damage)){
-            if(damage->serial<frames.serial)return -116;
+            if(damage->serial<frames.serial){refusal=NvGlassRefusal::Generation;return -116;}
             if(damage->serial==frames.serial)return 0;
         }
         const DamageRect change=damage?frames.Changed(*damage,rect):NvGlassDamageFrames::Full(rect);
@@ -1693,6 +1765,8 @@ int64_t NvGlassPresent(uint32_t head,void* prime,uint32_t width,uint32_t height,
         const int8_t bb=f.Back(g_backend.StaticBar1()?0:-1);
         if(bb<0||!SlotWritableLocked(head,bb,true)){
             if(bb>=0)frames.Reset(); // Back may have reclaimed the queued frame.
+            refusal=NvGlassRefusal::SlotBusy;
+            detail=bb<0?255u:uint32_t(bb);
             ++p.glassSlotBusy;return -11;
         }
         const DamageRect copy=damage?frames.Repair(*damage,rect,bb,change):change;
@@ -1771,6 +1845,7 @@ int64_t NvGlassPresent(uint32_t head,void* prime,uint32_t width,uint32_t height,
         return 0;
     }();
     NvAuxRelease(lock);
+    if(result<0 && refusal!=NvGlassRefusal::None)NvGlassLogRefusal(refusal,stage,result,head,detail);
     return result;
 }
 

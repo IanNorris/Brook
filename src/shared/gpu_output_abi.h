@@ -223,6 +223,8 @@ struct BrookGpuNvFlipLog {
  * All timestamps are CLOCK_MONOTONIC microseconds. Boot provider only. */
 #define BROOK_GPU_HANDOFF_NV_VBLANK_PHASE 50
 #define BROOK_GPU_HANDOFF_NV_FULLSCREEN_BLOCK_COPY 52
+/* Supervisor-only readiness query. 1 means all lit heads can reattach, 0 waits. */
+#define BROOK_GPU_HANDOFF_NV_REARM_READY 53
 struct BrookGpuNvFullscreenBlockCopy {
     struct BrookGpuNvFullscreenHeadCopy head;
     uint64_t modifier; // one uncompressed, zero-offset Turing block-linear plane

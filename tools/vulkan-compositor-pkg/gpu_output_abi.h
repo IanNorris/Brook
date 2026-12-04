@@ -123,6 +123,7 @@ struct BrookGpuPresentFrame {
 // Serial NVIDIA Glass handoff. Only the initial-namespace boot renderer
 // service can attach and present with the opt-in boot marker.
 #define BROOK_GPU_HANDOFF_NV_ATTACH 40
+#define BROOK_GPU_HANDOFF_NV_REARM_READY 53
 #define BROOK_GPU_HANDOFF_NV_PRESENT 41
 #define BROOK_GPU_HANDOFF_NV_DETACH 42
 struct BrookGpuNvPresent {

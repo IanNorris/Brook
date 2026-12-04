@@ -10,6 +10,7 @@
 #include <unistd.h>
 #include "desktop_supervisor_restart.h"
 #include "gpu_window_source_abi.h"
+#include "gpu_output_abi.h"
 #if __has_include("brook_notification.h")
 #include "brook_notification.h"
 #else
@@ -34,6 +35,23 @@ static bool monotonic_ns(uint64_t *ns){
     if(clock_gettime(CLOCK_MONOTONIC,&elapsed))return false;
     *ns=(uint64_t)elapsed.tv_sec*1000000000ull+(uint64_t)elapsed.tv_nsec;
     return true;
+}
+
+static void wait_nv_rearm(void){
+    bool waiting=false;
+    while(!stopping){
+        const long ready=syscall(BROOK_SYS_GPU_HANDOFF_CTL,(long)BROOK_GPU_HANDOFF_NV_REARM_READY,
+                                 0L,0L,0L,0L,0L);
+        if(ready!=0){
+            // An older kernel or unavailable query keeps the restart policy's
+            // normal backoff. A ready kernel permits a fresh renderer.
+            if(waiting && ready>0)fprintf(stderr,"DESKTOP_SUPERVISOR_NV_REARM_READY\n");
+            return;
+        }
+        if(!waiting)fprintf(stderr,"DESKTOP_SUPERVISOR_NV_REARM_WAITING display unavailable\n");
+        waiting=true;
+        sleep_seconds(1);
+    }
 }
 
 int main(int argc,char **argv){
@@ -166,11 +184,13 @@ int main(int argc,char **argv){
         const uint64_t runtime_ns=pid>0 && started_ok && finished_ok && finished_ns>=started_ns?
             finished_ns-started_ns:0;
         const unsigned delay=desktop_restart_delay(&restart,status,finished_ok,finished_ns,runtime_ns);
-        if(nvIcd && pid>0 && WIFEXITED(status) &&
-           (WEXITSTATUS(status)==DESKTOP_NV_RETRY || WEXITSTATUS(status)==DESKTOP_NV_COOLDOWN))
+        const bool nvRearm=nvIcd && pid>0 && WIFEXITED(status) &&
+                           (WEXITSTATUS(status)==DESKTOP_NV_RETRY || WEXITSTATUS(status)==DESKTOP_NV_COOLDOWN);
+        if(nvRearm)
             fprintf(stderr,"DESKTOP_SUPERVISOR_NV_REARM retry_s=%u\n",delay);
         if(pid>0)fprintf(stderr,"DESKTOP_SUPERVISOR_EXIT status=%d retry_s=%u\n",status,delay);
         sleep_seconds(delay);
+        if(nvRearm)wait_nv_rearm();
     }
     return 0;
 }

@@ -206,10 +206,13 @@ static int64_t NvRendererHandoff(uint64_t op, uint64_t arg)
         // RM display boot: no NV presenter this boot. ENODEV is the renderer's permanent
         // "unsupported" answer (desktop_renderer.c NV attach), so its supervisor falls back once.
         if (NvDispRmBoot()) return -ENODEV;
-        if (!NvGlassAvailable()) return -EAGAIN;
+        if (!CompositorNvGlassAttachReady()) return -EAGAIN;
         uint64_t empty = 0;
         if (!__atomic_compare_exchange_n(&g_nvRendererOwner, &empty, owner, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)
-            && empty != owner) return -16;
+            && empty != owner) {
+            NvGlassLogRefusal(NvGlassRefusal::Owner,NvGlassStage::Attach,-16,NvGlassHeads);
+            return -16;
+        }
         if (!empty) {   // a new attachment (not a repeat by the same owner)
             __atomic_store_n(&g_nvRendererAttachedTick, ApicTickCount(), __ATOMIC_RELEASE);
             const bool again = __atomic_exchange_n(&g_nvRendererEverAttached, true, __ATOMIC_ACQ_REL);
@@ -321,6 +324,16 @@ static int64_t NvRendererHandoff(uint64_t op, uint64_t arg)
 int64_t sys_brook_gpu_handoff_ctl(uint64_t op,uint64_t arg,uint64_t a,uint64_t b,uint64_t c,uint64_t d)
 {
 #if defined(BROOK_NV_DISPLAY) && !defined(BROOK_HOST_TEST)
+    if (op == BROOK_GPU_HANDOFF_NV_REARM_READY) {
+        if (arg || a || b || c || d) return -EINVAL;
+        auto* proc=ProcessCurrent();
+        if (!proc || !proc->fds) return -ESRCH;
+        KernelOperationGuard operation(proc);
+        const bool supervisor=!strcmp(proc->exePath,"/boot/VKSUP.ELF") ||
+                              !strcmp(proc->exePath,"/BOOT/VKSUP.ELF");
+        if(!DesktopBootGpuServiceAuthorized(proc,supervisor))return -EPERM;
+        return !__atomic_load_n(&g_nvRendererOwner,__ATOMIC_ACQUIRE) && CompositorNvGlassAttachReady();
+    }
     if (op == BROOK_GPU_HANDOFF_NV_IMPORT_CACHE)
         return arg || a || b || c || d ? -EINVAL : NvAuxSharedLock()->ImportCacheEnabled();
     if (op == BROOK_GPU_HANDOFF_NV_VBLANK_PHASE) {

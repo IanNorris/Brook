@@ -3,6 +3,7 @@
 // RTX 2080 display step 3, live path: `bridge hardware nv-disp ...` (see
 // nv_disp_runner.h for the verbs). Off by default; nothing runs at boot.
 #include "nv_disp_underflow.h"
+#include "nv_glass_refusal.h"
 
 struct BrookGpuNvFlipLog;
 struct BrookGpuNvVblankPhase;
@@ -35,6 +36,10 @@ struct OutputRect;
 struct NvGlassDamageUpdate;
 struct OutputBackendOps;
 bool NvGlassAvailable();
+uint32_t NvGlassBlankedHeadMask();
+bool NvGlassAllHeadsReady(uint32_t required);
+void NvGlassLogRefusal(NvGlassRefusal reason, NvGlassStage stage, int64_t error,
+                       uint32_t head, uint32_t detail = 0);
 // One compositor path (glass_cpu_policy.h): while set, the NV presenter refuses every software
 // (CPU / software-CE) slot write and flip, including deferred damage flushed by the poll hook.
 // The compositor publishes it each frame. Refusals are counted (stats_glass_retry

@@ -307,6 +307,7 @@ void CompositorReleasePresentLease(uint64_t owner);
 #if defined(BROOK_NV_DISPLAY)
 struct NvGlassDamageUpdate;
 inline constexpr uint32_t NvGlassAnyOutput=~uint32_t{0};
+bool CompositorNvGlassAttachReady();
 int64_t CompositorPresentNvGlass(uint64_t owner, uint64_t display, void* prime,
                                  uint32_t width, uint32_t height, uint32_t stride,
                                  uint32_t fullscreenWindow = 0, uint64_t incarnation = 0,

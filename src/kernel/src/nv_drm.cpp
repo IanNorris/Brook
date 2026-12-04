@@ -601,7 +601,9 @@ int64_t NvDrmIoctl(NvDrmFile* f, uint64_t cmd, uint64_t arg) {
     const bool expected = exec ? r == nvdrm::kEINTR : (r == nvdrm::kETIME || r == nvdrm::kEBUSY);
     if (r < 0 && !expected && logged < 400) {
         ++logged;
-        KPrintf("nv-drm: ioctl nr 0x%x size %u -> %ld (%s)\n", nr, nvdrm::IocSize(cmd), (long)r, f->core.why);
+        KPrintf("nv-drm: ioctl nr 0x%x size %u -> %ld pid=%u tid=%u (%s)\n", nr, nvdrm::IocSize(cmd), (long)r,
+                caller?(caller->tgid?caller->tgid:caller->pid):0,caller?caller->pid:0,
+                f->core.why?f->core.why:"");
         f->core.why = "";
     }
     return r;

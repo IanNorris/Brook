@@ -6690,6 +6690,28 @@ bool CompositorRefreshClientScanoutLease(uint64_t owner)
 #endif
 
 #if defined(BROOK_NV_DISPLAY) && !defined(BROOK_HOST_TEST)
+bool CompositorNvGlassAttachReady()
+{
+    CompositorMutexGuard geometry(&g_scanoutMappingLock);
+    OutputLayout layout;
+    CompositorGetOutputs(layout);
+    uint32_t enabled=0;
+    for(uint32_t i=0;i<layout.count;++i)if(layout.enabled(i)){
+        const uint32_t head=NvGlassOutputHead(layout.backends[i]);
+        if(head==NvGlassHeads){
+            NvGlassLogRefusal(NvGlassRefusal::OutputUnrouted,NvGlassStage::Attach,-11,NvGlassHeads,i);
+            return false;
+        }
+        enabled|=1u<<head;
+    }
+    const uint32_t required=NvGlassRequiredHeads(enabled,NvGlassBlankedHeadMask());
+    if(!required){
+        NvGlassLogRefusal(NvGlassRefusal::NoOutput,NvGlassStage::Attach,-11,NvGlassHeads);
+        return false;
+    }
+    return NvGlassAllHeadsReady(required);
+}
+
 int64_t CompositorPresentNvGlass(uint64_t owner, uint64_t display, void* prime,
                                  uint32_t width, uint32_t height, uint32_t stride,
                                  uint32_t fullscreenWindow, uint64_t incarnation,
@@ -6699,58 +6721,75 @@ int64_t CompositorPresentNvGlass(uint64_t owner, uint64_t display, void* prime,
     CompositorMutexGuard frame(&g_linearDisplayFrameLock);
     CompositorMutexGuard geometry(&g_scanoutMappingLock);
     const uint64_t now=ApicTickCount();
+    const auto decline=[](NvGlassRefusal reason,int64_t error,uint32_t detail=0){
+        NvGlassLogRefusal(reason,NvGlassStage::Scene,error,NvGlassHeads,detail);
+        return error;
+    };
     if (CompositorKernelScreen())return -11;
-    if (!owner || !display || display!=g_displayGeneration ||
-        ((!fullscreenWindow || fullscreenOutput==NvGlassAnyOutput) &&
-         (width!=g_deskWidth || height!=g_deskHeight))) return -116;
+    if (!owner || !display || display!=g_displayGeneration)
+        return decline(NvGlassRefusal::Generation,-116);
+    if ((!fullscreenWindow || fullscreenOutput==NvGlassAnyOutput) &&
+        (width!=g_deskWidth || height!=g_deskHeight))return decline(NvGlassRefusal::Geometry,-116);
     if (!DesktopNvRendererOwnedBy(owner) || g_gopWriter || !g_presentLease.CanAcquire(owner,now))
-        return -16;
+        return decline(NvGlassRefusal::Owner,-16);
     if (!WmIsActive() || !TtyDisplaySuppressed() || BootLogoActive() ||
         ShutdownReadyForManualPowerOff()) return -11;
 
     OutputLayout layout;
     CompositorGetOutputs(layout);
+    const uint32_t blanked=NvGlassBlankedHeadMask();
+    const auto lit=[&](uint32_t i){
+        return layout.enabled(i) && !(blanked&(1u<<NvGlassOutputHead(layout.backends[i])));
+    };
     uint32_t retained=0;
     g_nvGlassLeases.Reset(display);
     if (fullscreenWindow) {
         if(fullscreenOutput==NvGlassAnyOutput){
-            for(uint32_t i=0;i<layout.count;++i)if(layout.enabled(i)){
-                if(fullscreenOutput!=NvGlassAnyOutput)return -95;
+            for(uint32_t i=0;i<layout.count;++i)if(lit(i)){
+                if(fullscreenOutput!=NvGlassAnyOutput)return decline(NvGlassRefusal::FullscreenMultiple,-95);
                 fullscreenOutput=i;
             }
         }
-        if(fullscreenOutput>=layout.count || !layout.enabled(fullscreenOutput))return -95;
+        if(fullscreenOutput>=layout.count || !lit(fullscreenOutput))
+            return decline(NvGlassRefusal::FullscreenHead,-95,fullscreenOutput);
         const OutputRect target=layout.rect(fullscreenOutput);
         CapturePrivacy privacy{};
-        if(width!=target.w || height!=target.h || !WmTaskbarHiddenOn(fullscreenOutput) ||
-           !WmClientScanoutWindowMatches(fullscreenWindow,incarnation,width,height,privacy,true,target.x,target.y) ||
-           privacy.count)return -95;
+        if(width!=target.w || height!=target.h)
+            return decline(NvGlassRefusal::FullscreenDimensions,-95,fullscreenOutput);
+        if(!WmTaskbarHiddenOn(fullscreenOutput) ||
+           !WmClientScanoutWindowMatches(fullscreenWindow,incarnation,width,height,privacy,true,target.x,target.y))
+            return decline(NvGlassRefusal::FullscreenWindow,-95,fullscreenOutput);
+        if(privacy.count)return decline(NvGlassRefusal::FullscreenPrivacy,-95,fullscreenOutput);
         const uint32_t active=g_nvGlassLeases.ActiveMask(display,now,owner);
-        for(uint32_t i=0;i<layout.count;++i)if(i!=fullscreenOutput && layout.enabled(i)){
+        for(uint32_t i=0;i<layout.count;++i)if(i!=fullscreenOutput && lit(i)){
             const auto sibling=layout.rect(i);
             if(sibling.x<target.right() && sibling.right()>target.x &&
-               sibling.y<target.bottom() && sibling.bottom()>target.y)return -95;
+               sibling.y<target.bottom() && sibling.bottom()>target.y)
+                return decline(NvGlassRefusal::FullscreenOverlap,-95,i);
             const uint32_t head=NvGlassOutputHead(layout.backends[i]);
             if(head==NvGlassHeads || !(active&(1u<<head)) ||
                !g_scanoutContainsLeasedFrame || g_scanoutNeedsRepair ||
-               !NvGlassRetainedCurrent(head,owner,display,fullscreenBaseline))return -95;
+               !NvGlassRetainedCurrent(head,owner,display,fullscreenBaseline))
+                return decline(NvGlassRefusal::FullscreenSibling,-95,i);
             retained|=1u<<head;
         }
     }
     uint32_t expected=0, presented=0;
     int64_t failure=-95;
-    bool repair=false, unsupportedOutput=false, keptOnRetry=false;
+    bool repair=false, unsupportedOutput=false, refusedHead=false, keptOnRetry=false;
     const uint64_t epoch=__atomic_load_n(&g_compositorEpoch,__ATOMIC_ACQUIRE);
     for(uint32_t i=0;i<layout.count;++i) {
-        if(!layout.enabled(i) || (fullscreenWindow && i!=fullscreenOutput))continue;
+        if(!lit(i) || (fullscreenWindow && i!=fullscreenOutput))continue;
         const uint32_t head=NvGlassOutputHead(layout.backends[i]);
         if(head==NvGlassHeads) {
+            NvGlassLogRefusal(NvGlassRefusal::OutputUnrouted,NvGlassStage::Scene,-95,head,i);
             unsupportedOutput=true;
             continue;
         }
         expected|=1u<<head;
         auto& lease=g_nvGlassLeases.heads[head];
         if(!lease.CanAcquire(owner,now)) {
+            NvGlassLogRefusal(NvGlassRefusal::Owner,NvGlassStage::Scene,-16,head);
             failure=-16;
             continue;
         }
@@ -6773,6 +6812,7 @@ int64_t CompositorPresentNvGlass(uint64_t owner, uint64_t display, void* prime,
             if(result==-11 && !g_scanoutNeedsRepair)
                 keptOnRetry|=g_nvGlassLeases.KeepOnRetry(head,owner,ApicTickCount());
         } else {
+            refusedHead|=result==-95;
             repair|=lease.Release(owner);
             if(failure==-95)failure=result;
         }
@@ -6815,8 +6855,10 @@ int64_t CompositorPresentNvGlass(uint64_t owner, uint64_t display, void* prime,
         CompositorMarkDirty();
         CompositorWake();
     }
+    if(failure==-5)return failure;
+    if(refusedHead || unsupportedOutput)return -95; // the specific cause was logged above
+    if(!expected)return -11; // all outputs are asleep or absent
     if(!presented)return failure;
-    if(damage && unsupportedOutput)return -95;
     if(!regionalComplete)return presented==expected ? -11 : failure;
     CompositorRecordDesktopPresent();
     return 0;
