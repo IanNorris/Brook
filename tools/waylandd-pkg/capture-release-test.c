@@ -1195,6 +1195,7 @@ static void check_xwayland_vram_window_mapped(void)
     struct brook_nv_import *failed_import=calloc(1,sizeof(*failed_import));assert(failed_import);
     *failed_import=(struct brook_nv_import){.bo=124,.refs=1,.size=4096,.vram=1,.next=g_nv_imports};
     g_nv_imports=failed_import;
+    failed_db->nv_completion_uncertain=&failed_import->completion_uncertain;
     *root.vfb=0xff123456;
     surface_attach(client,root.resource,failed,0,0);surface_commit(client,root.resource);
     intel_pending_poll();
@@ -1212,6 +1213,15 @@ static void check_xwayland_vram_window_mapped(void)
     image=((struct brook_view *)root.tree.current->value)->image;
     assert(image->uncertain && image->pending_cpu==2 && !image->source && !g_intel_pending_count);
     assert(failed_db->refs==1 && *root.vfb==0xff123456);
+
+    struct wl_resource *alias=retained_test_buffer(client,8);
+    struct brook_dmabuf_buffer *alias_db=wl_resource_get_user_data(alias);
+    alias_db->nv_bo=124;alias_db->bo_handle=0;
+    alias_db->nv_completion_uncertain=&failed_import->completion_uncertain;++failed_import->refs;
+    surface_attach(client,root.resource,alias,0,0);surface_commit(client,root.resource);
+    image=((struct brook_view *)root.tree.current->value)->image;
+    assert(image->uncertain && image->pending_cpu==2 && !image->source && !g_intel_pending_count);
+    assert(alias_db->refs==1 && *root.vfb==0xff123456);
     surface_attach(client,root.resource,second,0,0);surface_commit(client,root.resource);
     intel_pending_poll();
     assert(!g_intel_pending_count && g_xwayland_client==client && root.wm_id==42);
@@ -1221,7 +1231,7 @@ static void check_xwayland_vram_window_mapped(void)
     for(size_t i=0;i<(size_t)bytes/4;){
         const uint32_t id=wire[i],op=wire[i+1]&65535,size=wire[i+1]>>16;
         assert(size>=8 && i*4+size<=(size_t)bytes);
-        assert(!(id==1 && op==WL_DISPLAY_ERROR) && !(id==7 && op==WL_BUFFER_RELEASE));
+        assert(!(id==1 && op==WL_DISPLAY_ERROR) && !((id==7 || id==8) && op==WL_BUFFER_RELEASE));
         if(id==5 && op==WL_BUFFER_RELEASE)++replacement_released;
         i+=size/4;
     }
@@ -1258,8 +1268,9 @@ static void check(long rc,int error,int safe,int destroy_early)
     bt_state_set(&surface.tree.current,NULL);bt_state_set(&surface.tree.latest,NULL);
     scene_owner_unref(surface.scene);surface.scene=NULL;
     wl_display_flush_clients(display);
+    const int unverified=rc==-EIO || (rc==-1 && error==EIO);
     uint32_t wire[256];ssize_t n=recv(sockets[1],wire,sizeof(wire),MSG_DONTWAIT);
-    if (n<0) { assert(destroy_early && rc>0 && errno==EAGAIN);n=0; }
+    if (n<0) { assert(((destroy_early && rc>0) || unverified) && errno==EAGAIN);n=0; }
     else assert(n>0);
     int releases=0,errors=0;
     for (size_t i=0;i<(size_t)n/4;) {
@@ -1269,7 +1280,7 @@ static void check(long rc,int error,int safe,int destroy_early)
         if (id==1 && op==WL_DISPLAY_ERROR) ++errors;
         i+=size/4;
     }
-    assert(errors==(rc<0));
+    assert(errors==(rc<0 && !unverified));
     if (!safe || destroy_early) assert(!releases);
     else if (rc>0) assert(releases==1);
     else assert(releases<=1); // Fatal protocol errors may suppress later events.

@@ -348,7 +348,7 @@ static int scene_ensure(struct brook_surface *s) {
     owner->refs=1;owner->fd=(int)fd;s->scene=owner;return 1;
 }
 static int image_gpu(struct brook_image *image,struct brook_scene_owner *owner) {
-    if (image->uncertain || (image->source && image->source->uncertain)) return 0;
+    if (image->uncertain || (image->source && buffer_quarantined(image->source))) return 0;
     if (image->owner==owner) return 1;
     long version;
     if (image->owner) {
@@ -583,6 +583,10 @@ static int surface_render_damage(struct brook_surface *root,const struct brook_d
     if (root->role==4 && base && !xwayland_accept_view(root,base->geometry.w,base->geometry.h)) return 1;
     struct brook_draw draws[64];unsigned count=0;
     if (!surface_layers(root,draws,&count)) return 0;
+    for(unsigned i=0;i<count;++i){
+        const struct brook_image *image=draws[i].view->image;
+        if(!image->pixels && image->source && buffer_quarantined(image->source))return 1;
+    }
     /* Several layers: offer them to the renderer as one layered commit
      * (version 3). 2 means a DMA-BUF layer's producer fence is not known
      * yet; the Intel queue offers the commit when it is. */
@@ -672,7 +676,11 @@ static int surface_render_damage(struct brook_surface *root,const struct brook_d
             uint32_t dw=logical_to_physical(d->x+g->w,scale)-dx;
             uint32_t dh=logical_to_physical(d->y+g->h,scale)-dy;
             if (dx>=root->vfb_w || dy>=root->vfb_h || dx+dw<=0 || dy+dh<=0) continue;
-            if (!image_gpu(image,root->scene)) return 0;
+            if (!image_gpu(image,root->scene)) {
+                /* A capture with unknown completion cannot replace the
+                 * last published frame or release the producer. */
+                return image->uncertain || (image->source && buffer_quarantined(image->source));
+            }
             layers[n++]=(struct SceneLayerDesc){image->version,g->sx,g->sy,g->sw,g->sh,(int32_t)dx,(int32_t)dy,dw,dh,255,0,0,root->vfb_w,root->vfb_h,SCENE_LAYER_FIXED8|(g->transform<<SCENE_LAYER_TRANSFORM_SHIFT)};
         }
         surface_layer_trace(root,draws,count,LAYER_PATH_SCENE);

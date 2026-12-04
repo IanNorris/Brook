@@ -359,6 +359,7 @@ struct brook_positioner {
  * so the commit handler can read its fields. */
 struct brook_dmabuf_buffer {
     int completion_uncertain;
+    int *nv_completion_uncertain; /* Shared with other live imports of this NVIDIA BO. */
     unsigned refs;
     int32_t  width, height;
     uint32_t stride, fourcc, offset;
@@ -432,11 +433,18 @@ static void buffer_drop(struct brook_buffer *buffer) {
     free(buffer);
 }
 static void buffer_begin_use(struct brook_buffer *buffer) { ++buffer->uses; }
+static int buffer_quarantined(const struct brook_buffer *buffer) {
+    return buffer->uncertain || (buffer->dmabuf && buffer->dmabuf->nv_completion_uncertain &&
+                                *buffer->dmabuf->nv_completion_uncertain);
+}
 /* The import outlives the last attachment. Never let reattaching the same
  * live wl_buffer clear uncertainty about an earlier use of its storage. */
 static void buffer_quarantine(struct brook_buffer *buffer) {
     buffer->uncertain=1;
-    if (buffer->dmabuf) buffer->dmabuf->completion_uncertain=1;
+    if (buffer->dmabuf) {
+        buffer->dmabuf->completion_uncertain=1;
+        if (buffer->dmabuf->nv_completion_uncertain) *buffer->dmabuf->nv_completion_uncertain=1;
+    }
 }
 /* Events sent to each client, for the status file: a client asleep on its socket either
  * has them queued (lost wakeup, client-side race) or was never sent them. */
@@ -444,7 +452,7 @@ enum { CLIENT_SENT_RELEASE, CLIENT_SENT_FRAME_DONE, CLIENT_COMMIT, CLIENT_SENT_K
 static void client_count(struct wl_client *client, int kind);
 static void buffer_release(struct brook_buffer *buffer) {
     if (!buffer || !buffer->uses) return;
-    if (!--buffer->uses && !buffer->uncertain && buffer->resource) {
+    if (!--buffer->uses && !buffer_quarantined(buffer) && buffer->resource) {
         wl_buffer_send_release(buffer->resource);
         stamp_buffer_release(buffer);
         client_count(wl_resource_get_client(buffer->resource), CLIENT_SENT_RELEASE);
@@ -1690,7 +1698,7 @@ static void surface_commit(struct wl_client *c,struct wl_resource *r) {
             if (db->width<=0 || db->height<=0 || db->width>16384 || db->height>16384) {
                 wl_client_post_implementation_error(c,"invalid dmabuf dimensions");return;
             }
-            if (buffer->uncertain) {
+            if (buffer_quarantined(buffer)) {
                 /* A failed earlier use of this wl_buffer is still unverified. */
             } else if (g_drm_intel) {
                 const char *async=getenv("BROOK_WAYLAND_INTEL_ASYNC");
@@ -1729,7 +1737,7 @@ static void surface_commit(struct wl_client *c,struct wl_resource *r) {
                 image->refs=1;image->width=db->width;image->height=db->height;
                 image->format=db->fourcc==0x34325258?2:1;image->source=buffer;++buffer->refs;buffer_begin_use(buffer);
             }
-            if (!image && buffer->uncertain) {
+            if (!image && buffer_quarantined(buffer)) {
                 image=calloc(1,sizeof(*image));
                 if (image) {
                     image->refs=1;image->width=db->width;image->height=db->height;
@@ -1782,7 +1790,7 @@ static void surface_commit(struct wl_client *c,struct wl_resource *r) {
                 image->pace_commit_us=now_us;image->pace_x11=x11;
             }
         }
-        if (buffer && !image && !buffer->uncertain) {
+        if (buffer && !image && !buffer_quarantined(buffer)) {
             image_unref(strip_older);
             wl_client_post_no_memory(c);
             return;
@@ -4662,6 +4670,7 @@ struct drm_nouveau_gem_cpu_prep { uint32_t handle, flags; };
 #define NV_DMABUF_WAIT_MS 1000u
 struct brook_nv_import {
     uint32_t bo, refs;
+    int completion_uncertain;
     uint64_t size, map_handle;
     const uint8_t *map;   /* lazily mapped, read-only, unmapped with the last reference */
     int vram;             /* device-local: never CPU-mapped (g_nv_vram_source) */
@@ -4736,7 +4745,7 @@ static int nv_dmabuf_refusal_first(const char *why){
 /* PRIME_FD_TO_HANDLE + GEM_INFO: accept a GART pitch-linear BO that holds the declared
  * layout. Repeated imports of one BO share the handle (the kernel returns the same one). */
 static int nv_dmabuf_import_for(int fd, struct brook_dmabuf_buffer *db, struct wl_client *client){
-    db->nv_bo=0;
+    db->nv_bo=0;db->nv_completion_uncertain=NULL;
     struct drm_prime_handle ph={0,0,fd};
     if (ioctl(g_nv_fd,DRM_IOCTL_PRIME_FD_TO_HANDLE,&ph)) {
         fprintf(stderr,"[waylandd] nv dmabuf: FD_TO_HANDLE failed: %s\n",strerror(errno));++g_nv_refused;return 0;
@@ -4803,7 +4812,7 @@ static int nv_dmabuf_import_for(int fd, struct brook_dmabuf_buffer *db, struct w
     // GEM_INFO proved pitch-linear storage, so an implicit modifier has the
     // same interpretation on the fenced producer channel.
     if(g_nv_glass_source && !block)db->modifier=BROOK_DMABUF_MOD_LINEAR;
-    ++e->refs;db->nv_bo=e->bo;++g_nv_imported;
+    ++e->refs;db->nv_bo=e->bo;db->nv_completion_uncertain=&e->completion_uncertain;++g_nv_imported;
     return 1;
 }
 static uint64_t nv_now_us(void){ struct timespec t;clock_gettime(CLOCK_MONOTONIC,&t);return (uint64_t)t.tv_sec*1000000u+(uint64_t)t.tv_nsec/1000u; }
@@ -5524,7 +5533,8 @@ static int gpu_window_offer_layers(struct brook_surface *root,const struct brook
             const uint32_t tileFlags=!db?0:db->modifier==BROOK_DRM_MOD_I915_X_TILED?BROOK_GPU_WINDOW_LAYER_TILED_X:
                 db->modifier==BROOK_DRM_MOD_I915_Y_TILED?BROOK_GPU_WINDOW_LAYER_TILED_Y:
                 db->nv_bo?brook_gpu_window_nv_layer_flags(db->modifier):0;
-            if(!db || image->pending_fd<0 || image->uncertain || (db->modifier && !tileFlags) || (db->stride&3) || (db->offset&3) ||
+            if(!db || image->pending_fd<0 || image->uncertain || buffer_quarantined(image->source) ||
+               (db->modifier && !tileFlags) || (db->stride&3) || (db->offset&3) ||
                image->offer_state>=2){++g_gpu_group_skip_buffer;return 0;}
             if(image->producer_fence<0){++g_gpu_group_wait;return 2;}
             if(fstat(image->pending_fd,&st) || !st.st_ino || st.st_size<=0 || (st.st_size&3)){++g_gpu_group_skip_buffer;return 0;}
@@ -5694,7 +5704,7 @@ static void intel_pending_poll(void){
         --g_intel_pending_count;image->pending_next=NULL;
         if(image->trace_queued_ms && !image->trace_first_poll_ms)image->trace_first_poll_ms=g_now_ms();
         const int nv=image->source->dmabuf->nv_bo!=0;
-        if(image->source->uncertain){
+        if(buffer_quarantined(image->source)){
             /* A second attachment may already have offers in flight. Retire
              * its renderer identities normally before dropping the source. */
             if(image->offer_state==1)intel_pending_append(image);
