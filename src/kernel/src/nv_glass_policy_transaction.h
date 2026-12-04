@@ -1,0 +1,89 @@
+#pragma once
+#include <stdint.h>
+
+namespace brook::nvdisp {
+
+enum class GlassPolicyPhase : uint32_t { Idle, Pending, Observed, Reverting, Restored, Failed };
+enum GlassPolicyBit : uint32_t { GlassPolicyBlur = 1, GlassPolicyLatch = 2 };
+
+struct GlassPolicyEpoch {
+    uint64_t owner=0, display=0;
+    bool Valid() const { return owner && display; }
+    bool operator==(const GlassPolicyEpoch& other) const {
+        return owner==other.owner && display==other.display;
+    }
+};
+
+struct GlassPolicyTransaction {
+    static constexpr uint64_t kTimeoutMs=3500;
+    GlassPolicyEpoch epoch{};
+    GlassPolicyPhase phase=GlassPolicyPhase::Idle;
+    uint64_t revision=0, started=0;
+    uint32_t registered=0, overrides=0, values=0, active=0, previous=0, heads=0;
+
+    bool Waiting() const {
+        return phase==GlassPolicyPhase::Pending || phase==GlassPolicyPhase::Reverting;
+    }
+    bool Current(const GlassPolicyEpoch& observed,uint64_t request,uint32_t bit) const {
+        return Waiting() && epoch==observed && revision==request && active==bit;
+    }
+    void Bind(const GlassPolicyEpoch& observed) {
+        if(epoch==observed)return;
+        if(phase!=GlassPolicyPhase::Idle)phase=GlassPolicyPhase::Failed;
+        epoch=observed;
+        registered=overrides=values=active=previous=heads=0;
+    }
+    void Register(const GlassPolicyEpoch& observed,uint32_t configured) {
+        Bind(observed);
+        if(!observed.Valid())return;
+        registered=GlassPolicyBlur|GlassPolicyLatch;
+        values=(values&overrides)|(configured&registered&~overrides);
+    }
+    bool Start(const GlassPolicyEpoch& observed,uint32_t bit,bool enable,uint32_t affected,uint64_t now) {
+        Bind(observed);
+        if(!observed.Valid() || (bit!=GlassPolicyBlur && bit!=GlassPolicyLatch) ||
+           !(registered&bit) || !affected || Waiting() || phase==GlassPolicyPhase::Observed || revision==~uint64_t{0} ||
+           (phase==GlassPolicyPhase::Failed && overrides))return false;
+        previous=values&bit;
+        values=(values&~bit)|(enable?bit:0u);
+        overrides|=bit;
+        active=bit;
+        heads=affected;
+        ++revision;
+        started=now;
+        phase=GlassPolicyPhase::Pending;
+        return true;
+    }
+    bool BeginRestore(uint64_t now) {
+        if((phase!=GlassPolicyPhase::Pending && phase!=GlassPolicyPhase::Observed) ||
+           revision==~uint64_t{0})return false;
+        values=(values&~active)|previous;
+        ++revision;
+        started=now;
+        phase=GlassPolicyPhase::Reverting;
+        return true;
+    }
+    void Refresh(const GlassPolicyEpoch& observed,uint32_t affected,uint32_t loadv,uint64_t now) {
+        Bind(observed);
+        if(phase==GlassPolicyPhase::Observed && heads!=affected){
+            if(!BeginRestore(now))phase=GlassPolicyPhase::Failed;
+            return;
+        }
+        if(!Waiting())return;
+        if(heads!=affected || now-started>=kTimeoutMs) {
+            if(phase==GlassPolicyPhase::Reverting || !BeginRestore(now))
+                phase=GlassPolicyPhase::Failed;
+            return;
+        }
+        if(active==GlassPolicyBlur && loadv==heads)
+            phase=phase==GlassPolicyPhase::Reverting?GlassPolicyPhase::Restored:GlassPolicyPhase::Observed;
+    }
+    bool ReportLatch(const GlassPolicyEpoch& observed,uint64_t request,bool enabled) {
+        if(!Current(observed,request,GlassPolicyLatch) || enabled!=bool(values&GlassPolicyLatch))
+            return false;
+        phase=phase==GlassPolicyPhase::Reverting?GlassPolicyPhase::Restored:GlassPolicyPhase::Observed;
+        return true;
+    }
+};
+
+} // namespace brook::nvdisp

@@ -121,6 +121,8 @@ static inline int desktop_gpu_fence_failed(int fd){
  * Enabled by the renderer for NVIDIA Glass (BROOK_NV_GLASS_LATCH_READY, the
  * boot feature, default on; /tmp/brook-glass-latch-ready "0"/"1" at run time). */
 static int g_desktopGpuLatchReady;
+static uint64_t g_desktopGpuLatchRevision,g_desktopGpuLatchConsumed;
+static int g_desktopGpuLatchConsumedOn;
 enum { DESKTOP_GPU_LATCH_BINS=9 };
 static const uint64_t desktop_gpu_latch_bounds_us[DESKTOP_GPU_LATCH_BINS-1]={500,1000,2000,4000,8000,16700,33400,50000};
 /* latchedReady: offers selected the first time with every fence already
@@ -399,6 +401,10 @@ static inline struct DesktopGpuOffer *desktop_gpu_channel_select(struct DesktopG
          * or already waited on. Version 1 (unretained) offers are released
          * at the end of every frame that does not sample them, so they are
          * never held back. */
+        if(g_desktopGpuLatchRevision && desktop_gpu_offer_retained(o)){
+            g_desktopGpuLatchConsumed=g_desktopGpuLatchRevision;
+            g_desktopGpuLatchConsumedOn=g_desktopGpuLatchReady;
+        }
         if(g_desktopGpuLatchReady && desktop_gpu_offer_retained(o) && !o->current && o->state==1 && !desktop_gpu_offer_signalled(o)){
             if(!unready || o->packet.identity.commit>unready->packet.identity.commit)unready=o;
             pending[pendingCount++]=o;

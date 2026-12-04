@@ -6,6 +6,7 @@ namespace brook {
 
 struct Process;
 bool DesktopBootRendererAuthorized(Process* proc);
+uint64_t DesktopNvRendererCurrentOwner();
 bool DesktopNvRendererOwnedBy(uint64_t owner);
 void DesktopNvRendererRevoke(uint64_t owner);
 // Glass attachment history for the one-compositor-path policy (glass_cpu_policy.h).

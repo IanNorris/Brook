@@ -1659,6 +1659,23 @@ bool NvGlassAllHeadsReady(uint32_t required){
     return NvGlassHeadsCovered(required,ready);
 }
 
+int NvGlassPolicyLoadv(uint64_t revision,uint32_t required,uint32_t& confirmed)
+{
+    NvAuxLock* lock=NvAuxSharedLock();
+    if(!NvAuxTryAcquire(lock))return -11;
+    confirmed=0;
+    int result=0;
+    for(uint32_t head=0;head<NvGlassHeads;++head){
+        const uint32_t bit=1u<<head;
+        if(!(required&bit))continue;
+        if(!NvGlassUsableLocked(head)){result=-95;continue;}
+        if(g_dpReconnect[head].drain || NvGlassFencedLocked(head))continue;
+        if(g_driver.f[head].PolicyOnFront(revision))confirmed|=bit;
+    }
+    NvAuxRelease(lock);
+    return result;
+}
+
 bool NvGlassIsSecondary(const OutputBackendOps* backend){
     return backend==&g_head1Ops;
 }
@@ -1729,7 +1746,7 @@ bool NvGlassRetainedCurrent(uint32_t head,uint64_t owner,uint64_t display,uint64
 
 int64_t NvGlassPresent(uint32_t head,void* prime,uint32_t width,uint32_t height,
                        uint32_t stride,const OutputRect& rect,uint64_t epoch,bool fullscreenCopy,
-                       const NvGlassDamageUpdate* damage,uint64_t fullscreenModifier){
+                       const NvGlassDamageUpdate* damage,uint64_t fullscreenModifier,uint64_t policyMarker){
     NvGlassCrop crop;
     const OutputRect source=fullscreenCopy?OutputRect{0,0,rect.w,rect.h}:rect;
     if(!epoch || head>=NvGlassHeads || !NvGlassFrameCrop(width,height,stride,source,crop)){
@@ -1874,7 +1891,7 @@ int64_t NvGlassPresent(uint32_t head,void* prime,uint32_t width,uint32_t height,
         p.glassEpoch[bb]=epoch;
         TraceSlotWrite(head,bb,{uint32_t(copy.y0),uint32_t(copy.y1)},"glass-ce");
         f.tag[bb]=damage?damage->serial:0;   // flip log: the Glass serial this slot shows
-        if(f.Present(bb)<0){frames.Reset();return -5;}
+        if(f.Present(bb,policyMarker)<0){frames.Reset();return -5;}
         if(damage)frames.Commit(*damage,bb,change);
         else frames.Reset();
         if(job.width!=p.width || job.height!=p.height)++p.glassPartial;

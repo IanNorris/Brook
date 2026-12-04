@@ -52,6 +52,8 @@
 #include "nv_gpu_reset.h"
 extern "C" void NvDisplayMarkWritten(); // debug_hardware.cpp: pre-reset GPU reset trigger
 #include "nv_disp_live.h"
+#include "compositor.h"
+#include "../../shared/gpu_output_abi.h"
 #include "nv_aux_reply.h"
 #if defined(BROOK_NV_DISPLAY)
 #include "nv_disp_head.h"
@@ -798,6 +800,45 @@ bool NvAuxHandle(const char* command,char* out,uint32_t cap){
     constexpr char prefix[] = "bridge hardware nv-aux ";
     if (!Prefix(command, prefix)) return false;
     const char* verb = command + sizeof(prefix) - 1;
+#if defined(BROOK_NV_DISPLAY) && !defined(BROOK_HOST_TEST)
+    if(Prefix(verb,"glass-policy ")){
+        if(!DebugChannelReplyAuthenticated()){
+            DebugChannelSend("{\"glass_policy_error\":\"authentication required\"}\n");
+            return true;
+        }
+        const char* value=verb+sizeof("glass-policy ")-1;
+        NvGlassPolicyAction action=NvGlassPolicyAction::Read;
+        uint32_t bit=0;
+        const char* option=value;
+        if(Prefix(value,"blur ")){bit=BROOK_GPU_GLASS_POLICY_BLUR;option+=5;}
+        else if(Prefix(value,"latch ")){bit=BROOK_GPU_GLASS_POLICY_LATCH;option+=6;}
+        const bool enabled=!strcmp(option,"on");
+        if(bit && (enabled || !strcmp(option,"off")))action=NvGlassPolicyAction::Set;
+        else if(!strcmp(value,"restore"))action=NvGlassPolicyAction::Restore;
+        else if(strcmp(value,"status")){
+            DebugChannelSend("{\"glass_policy_error\":\"expected status, blur on/off, latch on/off, or restore\"}\n");
+            return true;
+        }
+        BrookGpuGlassPolicy policy{};
+        const int rc=CompositorNvGlassPolicy(action,0,bit,enabled,policy);
+        Reply r;
+        r.text("{\"glass_policy_api\":1,");r.field("errno",unsigned(-rc));
+        if(policy.version==BROOK_GPU_GLASS_POLICY_VERSION){
+            constexpr const char* phases[]={"idle","pending","observed","reverting","restored","failed"};
+            r.text(",\"phase\":");r.quoted(phases[policy.phase]);
+            r.text(",");r.field("display",policy.display);
+            r.text(",");r.field("revision",policy.revision);
+            r.text(",");r.field("active",policy.active);
+            r.text(",");r.field("matched_renderer",policy.configured);
+            r.text(",");r.field("override_mask",policy.overrides);
+            r.text(",");r.field("values",policy.values);
+            r.text(",");r.field("heads",policy.heads);
+            r.text(",");r.field("presented_heads",policy.loadv);
+        }
+        r.text("}\n");r.send();
+        return true;
+    }
+#endif
     if (NvAuxLiveReply(verb, "import-cache", features::LiveControl::NvidiaGlassImportCache,
                        "nv_glass_import_cache") ||
         NvAuxLiveReply(verb, "frame-unlock", features::LiveControl::NvidiaAuxFrameUnlock,

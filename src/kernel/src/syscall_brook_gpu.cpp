@@ -172,9 +172,13 @@ DesktopNvRendererHistory DesktopNvRendererState()
             __atomic_load_n(&g_nvRendererAttachedTick, __ATOMIC_ACQUIRE),
             __atomic_load_n(&g_nvRendererDetachedTick, __ATOMIC_ACQUIRE)};
 }
+uint64_t DesktopNvRendererCurrentOwner()
+{
+    return __atomic_load_n(&g_nvRendererOwner, __ATOMIC_ACQUIRE);
+}
 bool DesktopNvRendererOwnedBy(uint64_t owner)
 {
-    return owner && __atomic_load_n(&g_nvRendererOwner, __ATOMIC_ACQUIRE) == owner;
+    return owner && DesktopNvRendererCurrentOwner()==owner;
 }
 
 void DesktopNvRendererRevoke(uint64_t owner)
@@ -220,6 +224,21 @@ static int64_t NvRendererHandoff(uint64_t op, uint64_t arg)
         return 0;
     }
     if (!DesktopNvRendererOwnedBy(owner)) return -EPERM;
+    if (op==BROOK_GPU_HANDOFF_NV_GLASS_POLICY) {
+        BrookGpuGlassPolicy policy{};
+        if(!CopyFromUser(&policy,arg,sizeof(policy)))return -EFAULT;
+        if(policy.version!=BROOK_GPU_GLASS_POLICY_VERSION || (policy.configured&~BROOK_GPU_GLASS_POLICY_MASK))
+            return -EINVAL;
+        const int result=CompositorNvGlassPolicy(NvGlassPolicyAction::Negotiate,owner,0,false,policy);
+        if(result)return result;
+        return CopyToUser(arg,&policy,sizeof(policy))?0:-EFAULT;
+    }
+    if (op==BROOK_GPU_HANDOFF_NV_GLASS_LATCH_ACK) {
+        BrookGpuGlassLatchAck ack{};
+        if(!CopyFromUser(&ack,arg,sizeof(ack)))return -EFAULT;
+        if(!ack.revision || ack.enabled>1 || ack.reserved)return -EINVAL;
+        return CompositorNvGlassLatchAck(owner,ack);
+    }
     if (op == BROOK_GPU_HANDOFF_NV_FLIP_LOG) {
         BrookGpuNvFlipLog log{};
         if (!CopyFromUser(&log, arg, sizeof(log))) return -EFAULT;
@@ -284,6 +303,8 @@ static int64_t NvRendererHandoff(uint64_t op, uint64_t arg)
     }
     BrookGpuNvPresent wire{};
     NvGlassDamageUpdate damage{};
+    uint64_t policyMarker=0;
+    bool drewBlur=false;
     const bool rects=op==BROOK_GPU_HANDOFF_NV_PRESENT_REGIONAL_RECTS;
     const bool regional=op==BROOK_GPU_HANDOFF_NV_PRESENT_REGIONAL || rects;
     if (rects) {
@@ -310,12 +331,20 @@ static int64_t NvRendererHandoff(uint64_t op, uint64_t arg)
             return -EINVAL;
         damage={owner,wire.display,update.serial,update.base,
                 {int32_t(update.x),int32_t(update.y),int32_t(update.x+update.width),int32_t(update.y+update.height)}};
+    } else if(op==BROOK_GPU_HANDOFF_NV_GLASS_POLICY_FRAME){
+        BrookGpuGlassPolicyFrame update{};
+        if(!CopyFromUser(&update,arg,sizeof(update)))return -EFAULT;
+        wire=update.frame;
+        if(!update.revision || update.drewBlur>1 || update.reserved ||
+           !BrookGpuNvGlassFrameFits(wire.width,wire.height))return -EINVAL;
+        policyMarker=update.revision;
+        drewBlur=update.drewBlur!=0;
     } else if (!CopyFromUser(&wire, arg, sizeof(wire))) return -EFAULT;
     if (wire.fd < 0 || uint32_t(wire.fd) >= MAX_FDS) return -EBADF;
     FdRef source(proc, wire.fd);
     if (!source || source->type != FdType::NvPrime || !source->handle) return -EBADF;
     return CompositorPresentNvGlass(owner, wire.display, source->handle, wire.width, wire.height,
-                                    wire.stride, 0, 0, regional?&damage:nullptr);
+                                    wire.stride, 0, 0, regional?&damage:nullptr,NvGlassAnyOutput,0,0,policyMarker,drewBlur);
 }
 #endif
 
@@ -364,7 +393,8 @@ int64_t sys_brook_gpu_handoff_ctl(uint64_t op,uint64_t arg,uint64_t a,uint64_t b
         op == BROOK_GPU_HANDOFF_NV_REGIONAL_DRAW_CAP || op == BROOK_GPU_HANDOFF_NV_PRESENT_REGIONAL ||
         op == BROOK_GPU_HANDOFF_NV_FULLSCREEN_HEAD_COPY || op == BROOK_GPU_HANDOFF_NV_PRESENT_REGIONAL_RECTS ||
         op == BROOK_GPU_HANDOFF_NV_FULLSCREEN_BLOCK_COPY ||
-        op == BROOK_GPU_HANDOFF_NV_FLIP_LOG)
+        op == BROOK_GPU_HANDOFF_NV_GLASS_POLICY || op == BROOK_GPU_HANDOFF_NV_GLASS_LATCH_ACK ||
+        op == BROOK_GPU_HANDOFF_NV_GLASS_POLICY_FRAME || op == BROOK_GPU_HANDOFF_NV_FLIP_LOG)
         return a || b || c || d ? -EINVAL : NvRendererHandoff(op, arg);
 #endif
 #if defined(BROOK_SSD_AUTO_RECOVERY) && !defined(BROOK_HOST_TEST)

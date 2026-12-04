@@ -625,8 +625,10 @@ static long handoff_call(long op,long arg,long a){
 /* Exercise the client-plane protocol without a GPU. State advances only
  * when the fixture changes the kernel's observed front, armed and queued. */
 static struct {
-    int enabled,failStatus;
-    unsigned requests,leaves;
+    int enabled,failStatus,policyError,latchAckError;
+    unsigned requests,leaves,latchAcks;
+    struct BrookGpuGlassPolicy policy;
+    struct BrookGpuGlassLatchAck latchAck;
     struct BrookGpuClientScanoutStatus status;
     struct BrookGpuClientScanoutPresent request;
 } clientQa;
@@ -641,6 +643,15 @@ int fake_ioctl(int fd,unsigned long request,...){
 }
 static long client_scanout_qa_syscall(long op,long arg){
     switch(op){
+    case BROOK_GPU_HANDOFF_NV_GLASS_POLICY:
+        if(clientQa.policyError)return fail(-clientQa.policyError);
+        *(struct BrookGpuGlassPolicy *)arg=clientQa.policy;
+        return 0;
+    case BROOK_GPU_HANDOFF_NV_GLASS_LATCH_ACK:
+        if(clientQa.latchAckError)return fail(-clientQa.latchAckError);
+        clientQa.latchAck=*(const struct BrookGpuGlassLatchAck *)arg;
+        ++clientQa.latchAcks;
+        return 0;
     case BROOK_GPU_HANDOFF_CLIENT_SCANOUT_STATUS:
         if(clientQa.failStatus)return fail(-EIO);
         *(struct BrookGpuClientScanoutStatus *)arg=clientQa.status;
@@ -852,6 +863,50 @@ static int rain_stats_qa(const char *prefix)
     return 0;
 }
 
+static int glass_policy_latch_qa(void)
+{
+    clientQa.enabled=1;
+    g_nvGlass=1;
+    g_nvLatchReadyBoot=1;
+    g_blurPollNs=1;
+    clientQa.policy=(struct BrookGpuGlassPolicy){
+        .display=41,.revision=7,.version=BROOK_GPU_GLASS_POLICY_VERSION,
+        .phase=BROOK_GPU_GLASS_POLICY_PENDING,.overrides=BROOK_GPU_GLASS_POLICY_LATCH,
+        .active=BROOK_GPU_GLASS_POLICY_LATCH,.values=BROOK_GPU_GLASS_POLICY_LATCH};
+    glass_blur_poll(2);
+    g_glassPolicyPollNs=0;
+    glass_blur_poll(3);
+    assert(g_desktopGpuLatchRevision==7 && g_desktopGpuLatchReady);
+    assert(!g_desktopGpuLatchConsumed && !clientQa.latchAcks);
+    const struct BrookDesktopLayer layer={.window=2,.incarnation=7,.width=640,.height=384,
+                                          .clientWidth=640,.clientHeight=384};
+    struct BrookVkSceneLayer draw={0};
+    K.win[1]=(struct FakeWindow){.live=1,.window=2,.incarnation=7};K.count=1;K.order[0]=1;
+    struct DesktopGpuOffer *offer=client_scanout_qa_offer(0,101,1,1);
+    offer->state=1;offer->uses[0]=0;
+    offer->packet.width=640;offer->packet.height=384;
+    offer->packet.stride=640;offer->packet.words=640u*384u;
+    offer->packet.fourcc=0x34325258u;
+    assert(desktop_gpu_channel_select(&g_gpuChannel,&layer,640,384,&draw,2)==offer);
+    assert(g_desktopGpuLatchConsumed==7 && !clientQa.latchAcks);
+    clientQa.latchAckError=EAGAIN;
+    g_glassPolicyPollNs=0;
+    glass_blur_poll(4);
+    assert(g_desktopGpuLatchConsumed==7 && !clientQa.latchAcks);
+    clientQa.latchAckError=0;
+    g_glassPolicyPollNs=0;
+    glass_blur_poll(5);
+    assert(clientQa.latchAcks==1 && !g_desktopGpuLatchConsumed);
+    assert(clientQa.latchAck.display==41 && clientQa.latchAck.revision==7 && clientQa.latchAck.enabled);
+    clientQa.policyError=ENOSYS;
+    g_glassPolicyPollNs=0;
+    glass_blur_poll(6);
+    assert(g_glassPolicyUnmatched && !g_glassPolicyKernel.overrides && !g_desktopGpuLatchRevision);
+    close(offer->buffer);close(offer->fence);
+    puts("HOST_GLASS_POLICY_LATCH_PASS");
+    return 0;
+}
+
 static int glass_policy_stats_qa(const char *prefix)
 {
     g_nvGlass=1;
@@ -871,6 +926,7 @@ static int glass_policy_stats_qa(const char *prefix)
 }
 
 int main(int argc,char **argv){
+    if(argc==2 && !strcmp(argv[1],"--glass-policy-latch-qa"))return glass_policy_latch_qa();
     if(argc==3 && !strcmp(argv[1],"--glass-policy-stats-qa"))return glass_policy_stats_qa(argv[2]);
     if(argc==3 && !strcmp(argv[1],"--rain-stats-qa"))return rain_stats_qa(argv[2]);
     if(argc==2 && !strcmp(argv[1],"--nv-timing-rate-qa"))return nv_timing_rate_qa();

@@ -20,6 +20,7 @@
 #include "nv_disp_live.h"
 #include "boot_features.h"
 #include "nv_glass_layout.h"
+#include "nv_glass_policy_transaction.h"
 #include "glass_cpu_policy.h"
 #include "klog.h"
 #include "desktop_capture_access.h"
@@ -6692,6 +6693,74 @@ bool CompositorRefreshClientScanoutLease(uint64_t owner)
 #endif
 
 #if defined(BROOK_NV_DISPLAY) && !defined(BROOK_HOST_TEST)
+static nvdisp::GlassPolicyTransaction g_glassPolicyTransaction;
+
+static uint32_t GlassPolicyHeads()
+{
+    OutputLayout layout;
+    CompositorGetOutputs(layout);
+    uint32_t heads=0;
+    const uint32_t blanked=NvGlassBlankedHeadMask();
+    for(uint32_t i=0;i<layout.count;++i)if(layout.enabled(i)){
+        const uint32_t head=NvGlassOutputHead(layout.backends[i]);
+        if(head==NvGlassHeads)return 0;
+        if(!(blanked&(1u<<head)))heads|=1u<<head;
+    }
+    return heads;
+}
+
+int CompositorNvGlassPolicy(NvGlassPolicyAction action,uint64_t owner,uint32_t bit,bool value,
+                            ::BrookGpuGlassPolicy& policy)
+{
+    if(!KMutexTryLock(&g_scanoutMappingLock))return -11;
+    const int result=[&] {
+        auto& state=g_glassPolicyTransaction;
+        static_assert(unsigned(nvdisp::GlassPolicyPhase::Failed)==BROOK_GPU_GLASS_POLICY_FAILED);
+        const uint32_t heads=GlassPolicyHeads();
+        uint32_t loadv=0;
+        const int status=heads?NvGlassPolicyLoadv(state.revision,heads,loadv):-95;
+        if(status==-11)return status;
+        const nvdisp::GlassPolicyEpoch epoch{DesktopNvRendererCurrentOwner(),g_physFb?g_displayGeneration:0};
+        if(owner && owner!=epoch.owner)return -116;
+        const auto tick=ApicTickCount();
+        state.Refresh(epoch,status?0:heads,loadv,tick);
+        int error=0;
+        switch(action){
+        case NvGlassPolicyAction::Read: break;
+        case NvGlassPolicyAction::Negotiate:state.Register(epoch,policy.configured);break;
+        case NvGlassPolicyAction::Set:
+            if(!state.Start(epoch,bit,value,status?0:heads,tick))error=-16;
+            break;
+        case NvGlassPolicyAction::Restore:
+            if(!state.BeginRestore(tick))error=-16;
+            break;
+        }
+        policy={epoch.display,state.revision,BROOK_GPU_GLASS_POLICY_VERSION,state.registered,
+                unsigned(state.phase),state.overrides,state.values,state.active,state.heads,loadv};
+        return error;
+    }();
+    KMutexUnlock(&g_scanoutMappingLock);
+    if(!result && (action==NvGlassPolicyAction::Set || action==NvGlassPolicyAction::Restore))
+        CompositorWake();
+    return result;
+}
+
+int CompositorNvGlassLatchAck(uint64_t owner,const ::BrookGpuGlassLatchAck& ack)
+{
+    if(!KMutexTryLock(&g_scanoutMappingLock))return -11;
+    const nvdisp::GlassPolicyEpoch epoch{DesktopNvRendererCurrentOwner(),g_physFb?g_displayGeneration:0};
+    auto& state=g_glassPolicyTransaction;
+    const uint32_t heads=GlassPolicyHeads();
+    uint32_t unused=0;
+    const int ready=heads?NvGlassPolicyLoadv(0,heads,unused):-95;
+    if(ready==-11){KMutexUnlock(&g_scanoutMappingLock);return -11;}
+    state.Refresh(epoch,ready?0:heads,0,ApicTickCount());
+    const bool ok=!ready && owner==epoch.owner && ack.display==epoch.display &&
+        state.ReportLatch(epoch,ack.revision,ack.enabled);
+    KMutexUnlock(&g_scanoutMappingLock);
+    return ok?0:-116;
+}
+
 bool CompositorNvGlassAttachReady()
 {
     CompositorMutexGuard geometry(&g_scanoutMappingLock);
@@ -6718,7 +6787,7 @@ int64_t CompositorPresentNvGlass(uint64_t owner, uint64_t display, void* prime,
                                  uint32_t width, uint32_t height, uint32_t stride,
                                  uint32_t fullscreenWindow, uint64_t incarnation,
                                  const NvGlassDamageUpdate* damage, uint32_t fullscreenOutput, uint64_t fullscreenBaseline,
-                                 uint64_t fullscreenModifier)
+                                 uint64_t fullscreenModifier,uint64_t policyMarker,bool drewBlur)
 {
     CompositorMutexGuard frame(&g_linearDisplayFrameLock);
     CompositorMutexGuard geometry(&g_scanoutMappingLock);
@@ -6740,6 +6809,13 @@ int64_t CompositorPresentNvGlass(uint64_t owner, uint64_t display, void* prime,
     OutputLayout layout;
     CompositorGetOutputs(layout);
     const uint32_t blanked=NvGlassBlankedHeadMask();
+    if(policyMarker){
+        const auto& state=g_glassPolicyTransaction;
+        const bool cap=g_rendererCapsOwner==owner && (g_rendererCaps&BROOK_DESKTOP_CAP_BACKDROP_BLUR);
+        if(fullscreenWindow || damage || !state.Current({owner,display},policyMarker,nvdisp::GlassPolicyBlur) ||
+           state.heads!=GlassPolicyHeads() || cap!=drewBlur || drewBlur!=bool(state.values&nvdisp::GlassPolicyBlur))
+            return -116;
+    }
     const auto lit=[&](uint32_t i){
         return layout.enabled(i) && !(blanked&(1u<<NvGlassOutputHead(layout.backends[i])));
     };
@@ -6795,7 +6871,7 @@ int64_t CompositorPresentNvGlass(uint64_t owner, uint64_t display, void* prime,
             failure=-16;
             continue;
         }
-        const int64_t result=NvGlassPresent(head,prime,width,height,stride,layout.rect(i),epoch,fullscreenWindow != 0,damage,fullscreenModifier);
+        const int64_t result=NvGlassPresent(head,prime,width,height,stride,layout.rect(i),epoch,fullscreenWindow != 0,damage,fullscreenModifier,policyMarker);
         // A BO that cannot be copied by the fullscreen path can still be composited.
         if(fullscreenModifier && result==-22)return result;
         if(!result) {
@@ -6829,7 +6905,7 @@ int64_t CompositorPresentNvGlass(uint64_t owner, uint64_t display, void* prime,
     // busy. Leave that serial in the first head's history for an idempotent
     // retry, but don't publish a desktop-wide epoch or let Glass advance
     // the baseline prematurely.
-    const bool regionalComplete=!damage || NvGlassRegionalFrameComplete(expected,presented,active);
+    const bool regionalComplete=(!damage && !policyMarker) || NvGlassRegionalFrameComplete(expected,presented,active);
     if(presented && expected && !unsupportedOutput && (active&expected)==expected && regionalComplete) {
         if(!AcquireDesktopPresentLeaseLocked(owner,tick))return -75;
         g_scanoutContainsLeasedFrame=true;

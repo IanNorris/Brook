@@ -45,6 +45,7 @@ struct OutputBackendOps;
 bool NvGlassAvailable();
 uint32_t NvGlassBlankedHeadMask();
 bool NvGlassAllHeadsReady(uint32_t required);
+int NvGlassPolicyLoadv(uint64_t revision,uint32_t required,uint32_t& confirmed);
 void NvGlassLogRefusal(NvGlassRefusal reason, NvGlassStage stage, int64_t error,
                        uint32_t head, uint32_t detail = 0);
 // One compositor path (glass_cpu_policy.h): while set, the NV presenter refuses every software
@@ -61,7 +62,7 @@ int64_t NvGlassFlipLog(struct ::BrookGpuNvFlipLog& log);
 int64_t NvGlassVblankPhase(struct ::BrookGpuNvVblankPhase& phase);
 int64_t NvGlassPresent(uint32_t head, void* prime, uint32_t width, uint32_t height,
                        uint32_t stride, const OutputRect& rect, uint64_t epoch, bool fullscreenCopy,
-                       const NvGlassDamageUpdate* damage,uint64_t fullscreenModifier);
+                       const NvGlassDamageUpdate* damage,uint64_t fullscreenModifier,uint64_t policyMarker=0);
 // Sample the completed head-0 front, which may predate a queued flip. Set
 // the epoch when it really came from Glass. A null destination only probes it.
 bool NvGlassReadFront(uint32_t* pixels, uint32_t width, uint32_t height, uint64_t* epoch);

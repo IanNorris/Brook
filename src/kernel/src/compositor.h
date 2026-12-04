@@ -1,4 +1,7 @@
 #pragma once
+
+struct BrookGpuGlassPolicy;
+struct BrookGpuGlassLatchAck;
 #include "wm_capture_protection.h"
 #include "desktop_overlay_regions.h"
 #include "../../shared/brook_debug_frame.h"
@@ -308,12 +311,16 @@ void CompositorReleasePresentLease(uint64_t owner);
 struct NvGlassDamageUpdate;
 inline constexpr uint32_t NvGlassAnyOutput=~uint32_t{0};
 bool CompositorNvGlassAttachReady();
+enum class NvGlassPolicyAction { Read, Negotiate, Set, Restore };
+int CompositorNvGlassPolicy(NvGlassPolicyAction action,uint64_t owner,uint32_t bit,bool value,
+                            ::BrookGpuGlassPolicy& policy);
+int CompositorNvGlassLatchAck(uint64_t owner,const ::BrookGpuGlassLatchAck& ack);
 int64_t CompositorPresentNvGlass(uint64_t owner, uint64_t display, void* prime,
                                  uint32_t width, uint32_t height, uint32_t stride,
                                  uint32_t fullscreenWindow = 0, uint64_t incarnation = 0,
                                  const NvGlassDamageUpdate* damage = nullptr,
                                  uint32_t fullscreenOutput = NvGlassAnyOutput, uint64_t fullscreenBaseline = 0,
-                                 uint64_t fullscreenModifier = 0);
+                                 uint64_t fullscreenModifier = 0, uint64_t policyMarker = 0, bool drewBlur = false);
 #endif
 bool CompositorRefreshClientScanoutLease(uint64_t owner);
 

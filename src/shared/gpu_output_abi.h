@@ -225,6 +225,35 @@ struct BrookGpuNvFlipLog {
 #define BROOK_GPU_HANDOFF_NV_FULLSCREEN_BLOCK_COPY 52
 /* Supervisor-only readiness query. 1 means all lit heads can reattach, 0 waits. */
 #define BROOK_GPU_HANDOFF_NV_REARM_READY 53
+/* Renderer policy operations use a separate matched wire from direct scanout.
+ * This interface supplies transient requests and proof, not a kept setting. */
+#define BROOK_GPU_HANDOFF_NV_GLASS_POLICY 70
+#define BROOK_GPU_HANDOFF_NV_GLASS_LATCH_ACK 71
+#define BROOK_GPU_HANDOFF_NV_GLASS_POLICY_FRAME 72
+#define BROOK_GPU_GLASS_POLICY_VERSION 1u
+enum {
+    BROOK_GPU_GLASS_POLICY_BLUR = 1, BROOK_GPU_GLASS_POLICY_LATCH = 2,
+    BROOK_GPU_GLASS_POLICY_MASK = 3,
+};
+enum {
+    BROOK_GPU_GLASS_POLICY_IDLE, BROOK_GPU_GLASS_POLICY_PENDING,
+    BROOK_GPU_GLASS_POLICY_OBSERVED, BROOK_GPU_GLASS_POLICY_REVERTING,
+    BROOK_GPU_GLASS_POLICY_RESTORED, BROOK_GPU_GLASS_POLICY_FAILED,
+};
+struct BrookGpuGlassPolicy {
+    uint64_t display, revision;
+    uint32_t version, configured, phase, overrides, values, active, heads, loadv;
+};
+struct BrookGpuGlassLatchAck {
+    uint64_t display, revision;
+    uint32_t enabled, reserved;
+};
+struct BrookGpuGlassPolicyFrame {
+    struct BrookGpuNvPresent frame;
+    uint64_t revision;
+    uint32_t drewBlur, reserved;
+};
+
 struct BrookGpuNvFullscreenBlockCopy {
     struct BrookGpuNvFullscreenHeadCopy head;
     uint64_t modifier; // one uncompressed, zero-offset Turing block-linear plane

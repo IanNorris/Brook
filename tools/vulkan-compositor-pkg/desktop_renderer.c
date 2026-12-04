@@ -282,26 +282,73 @@ static void glass_stamps_poll(uint64_t now)
     glass_flip_drain();
 }
 static void glass_stamps_exit(void){glass_flip_drain();brook_frame_stamps_close(&g_glassStamps);}
+static struct BrookGpuGlassPolicy g_glassPolicyKernel;
+static uint64_t g_glassPolicyPollNs;
+static int g_glassPolicyUnmatched;
+
+static int glass_policy_waiting(void)
+{
+    return g_glassPolicyKernel.phase==BROOK_GPU_GLASS_POLICY_PENDING ||
+           g_glassPolicyKernel.phase==BROOK_GPU_GLASS_POLICY_REVERTING;
+}
+
+static void glass_policy_poll(uint64_t now,uint32_t configured)
+{
+    if(!g_nvGlass || g_glassPolicyUnmatched ||
+       (g_glassPolicyPollNs && now<g_glassPolicyPollNs))return;
+    g_glassPolicyPollNs=now+(glass_policy_waiting()?32000000ull:250000000ull);
+    if(g_desktopGpuLatchConsumed && g_desktopGpuLatchConsumed==g_desktopGpuLatchRevision){
+        const struct BrookGpuGlassLatchAck ack={g_glassPolicyKernel.display,g_desktopGpuLatchConsumed,
+                                              g_desktopGpuLatchConsumedOn,0};
+        if(!syscall(BROOK_SYS_GPU_HANDOFF_CTL,BROOK_GPU_HANDOFF_NV_GLASS_LATCH_ACK,&ack,0,0,0,0))
+            g_desktopGpuLatchConsumed=0;
+    }
+    struct BrookGpuGlassPolicy policy={0};
+    policy.version=BROOK_GPU_GLASS_POLICY_VERSION;
+    policy.configured=configured;
+    if(!syscall(BROOK_SYS_GPU_HANDOFF_CTL,BROOK_GPU_HANDOFF_NV_GLASS_POLICY,&policy,0,0,0,0)){
+        if(policy.version==BROOK_GPU_GLASS_POLICY_VERSION)g_glassPolicyKernel=policy;
+        else g_glassPolicyUnmatched=1;
+    }else if(errno==ENOSYS || errno==EINVAL)g_glassPolicyUnmatched=1;
+    if(g_glassPolicyUnmatched)g_glassPolicyKernel=(struct BrookGpuGlassPolicy){0};
+}
+
 static void glass_blur_poll(uint64_t now)
 {
     glass_stamps_poll(now);
-    if(g_blurPollNs && now>=g_blurPollNs && now-g_blurPollNs<1000000000ull)return;
-    g_blurPollNs=now;
-    if(g_backdropBlurBoot<0)g_backdropBlurBoot=g_backdropBlur;
-    if(!access("/tmp/brook-glass-frame-time-reset",F_OK)){
-        (void)unlink("/tmp/brook-glass-frame-time-reset");memset(g_glassFrameTime,0,sizeof(g_glassFrameTime));
-        memset(&g_desktopGpuLatch,0,sizeof(g_desktopGpuLatch));
-        fprintf(stderr,"DESKTOP_GLASS_FRAME_TIME reset\n");
+    const int reread=!g_blurPollNs || now<g_blurPollNs || now-g_blurPollNs>=1000000000ull;
+    static int configuredLatch,configuredBlur;
+    if(reread){
+        g_blurPollNs=now;
+        if(g_backdropBlurBoot<0)g_backdropBlurBoot=g_backdropBlur;
+        if(!access("/tmp/brook-glass-frame-time-reset",F_OK)){
+            (void)unlink("/tmp/brook-glass-frame-time-reset");memset(g_glassFrameTime,0,sizeof(g_glassFrameTime));
+            memset(&g_desktopGpuLatch,0,sizeof(g_desktopGpuLatch));
+            fprintf(stderr,"DESKTOP_GLASS_FRAME_TIME reset\n");
+        }
+        configuredLatch=g_nvLatchReadyBoot>0;
+        if(g_nvLatchReadyBoot>=0){
+            FILE *f=fopen("/tmp/brook-glass-latch-ready","r");
+            if(f){const int c=fgetc(f);if(c=='0')configuredLatch=0;else if(c=='1')configuredLatch=1;fclose(f);}
+        }
+        configuredBlur=g_backdropBlurBoot;
+        FILE *f=fopen("/tmp/brook-glass-blur","r");
+        if(f){const int c=fgetc(f);if(c=='0')configuredBlur=0;else if(c=='1')configuredBlur=1;fclose(f);}
     }
-    if(g_nvLatchReadyBoot>=0){int latch=g_nvLatchReadyBoot;
-        FILE *f=fopen("/tmp/brook-glass-latch-ready","r");
-        if(f){const int c=fgetc(f);if(c=='0')latch=0;else if(c=='1')latch=1;fclose(f);}
-        if(latch!=g_desktopGpuLatchReady){g_desktopGpuLatchReady=latch;
-            fprintf(stderr,"DESKTOP_GLASS_LATCH_READY %s (run-time toggle)\n",latch?"on":"off");
-            glass_stamps_poll(now);}}
-    int want=g_backdropBlurBoot;
-    {FILE *f=fopen("/tmp/brook-glass-blur","r");
-     if(f){const int c=fgetc(f);if(c=='0')want=0;else if(c=='1')want=1;fclose(f);}}
+    const uint32_t configured=(configuredLatch?BROOK_GPU_GLASS_POLICY_LATCH:0)|
+                              (configuredBlur?BROOK_GPU_GLASS_POLICY_BLUR:0);
+    glass_policy_poll(now,configured);
+    const uint32_t selected=(configured&~g_glassPolicyKernel.overrides)|
+        (g_glassPolicyKernel.values&g_glassPolicyKernel.overrides);
+    const int latch=(selected&BROOK_GPU_GLASS_POLICY_LATCH)!=0;
+    if(g_nvLatchReadyBoot>=0 && latch!=g_desktopGpuLatchReady){
+        g_desktopGpuLatchReady=latch;
+        fprintf(stderr,"DESKTOP_GLASS_LATCH_READY %s (run-time toggle)\n",latch?"on":"off");
+        glass_stamps_poll(now);
+    }
+    g_desktopGpuLatchRevision=glass_policy_waiting() && g_glassPolicyKernel.active==BROOK_GPU_GLASS_POLICY_LATCH?
+        g_glassPolicyKernel.revision:0;
+    const int want=(selected&BROOK_GPU_GLASS_POLICY_BLUR)!=0;
     desktop_glass_policy_request(&g_glassPolicy,want!=0,g_desktopGpuLatchReady!=0);
     if(want==g_backdropBlur)return;
     g_backdropBlur=want;
@@ -1878,7 +1925,10 @@ static int render_frame(int drm,struct RenderContext *ctx,uint32_t *visible,uint
     }
     const uint64_t blurRevision=g_glassPolicy.blur_revision;
     const bool frameBlur=(g_rendererCapsAccepted & BROOK_DESKTOP_CAP_BACKDROP_BLUR)!=0;
-    const bool policyFull=g_nvGlass && desktop_glass_policy_full_draw(&g_glassPolicy,frameBlur);
+    const bool matchingBlur=desktop_glass_policy_provable(&g_glassPolicy,g_rendererCapsKnown,frameBlur,frameBlur);
+    const uint64_t policyMarker=glass_policy_waiting() && g_glassPolicyKernel.active==BROOK_GPU_GLASS_POLICY_BLUR &&
+        g_glassPolicyKernel.display==identity.display && matchingBlur && (!frameBlur || !g_backdropUnavailable)?g_glassPolicyKernel.revision:0;
+    const bool policyFull=g_nvGlass && (policyMarker || desktop_glass_policy_full_draw(&g_glassPolicy,frameBlur));
     if(policyFull)fullscreenObserved=0;
     track->glassKey=bodyKey?quad_backdrop_mix(blur.damageKey,bodyKey):blur.damageKey;
     track->glassDamage=track->bodyDamage;
@@ -2327,10 +2377,15 @@ nv_quad_replan:
                 regionalRects.rects[i]=(struct BrookGpuNvRect){(uint32_t)r->left,(uint32_t)r->top,
                     (uint32_t)(r->right-r->left),(uint32_t)(r->bottom-r->top)};}
         }
-        const int presentOp=useRects?BROOK_GPU_HANDOFF_NV_PRESENT_REGIONAL_RECTS:
+        const bool drewBlur=brook_vk_quad_pass_drew_blur(ctx->quad);
+        const struct BrookGpuGlassPolicyFrame policyFrame={request,
+            !attemptPartial && desktop_glass_policy_provable(&g_glassPolicy,g_rendererCapsKnown,frameBlur,drewBlur)?
+                policyMarker:0, drewBlur,0};
+        const int presentOp=policyFrame.revision?BROOK_GPU_HANDOFF_NV_GLASS_POLICY_FRAME:
+            useRects?BROOK_GPU_HANDOFF_NV_PRESENT_REGIONAL_RECTS:
             g_nvRegionalDraw?BROOK_GPU_HANDOFF_NV_PRESENT_REGIONAL:BROOK_GPU_HANDOFF_NV_PRESENT;
-        const void *presentRequest=useRects?(const void *)&regionalRects:
-            g_nvRegionalDraw?(const void *)&regional:(const void *)&request;
+        const void *presentRequest=policyFrame.revision?(const void *)&policyFrame:
+            useRects?(const void *)&regionalRects:g_nvRegionalDraw?(const void *)&regional:(const void *)&request;
         unsigned presentDelayUs=desktop_nv_slot_retry_next_us(0,g_nvFastRelease);
         int presentError=0;uint64_t retryStartNs=0;unsigned frameRetries=0;
         for(;;){

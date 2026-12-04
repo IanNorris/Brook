@@ -149,6 +149,7 @@ pkgs.stdenv.mkDerivation {
     ./brook-desktop-renderer-host-test --scanout-backpressure-qa
     ./brook-desktop-renderer-host-test --client-scanout-qa
     ./brook-desktop-renderer-host-test --rain-stats-qa "$PWD/rain"
+    ./brook-desktop-renderer-host-test --glass-policy-latch-qa
     ./brook-desktop-renderer-host-test --glass-policy-stats-qa "$PWD/glass-policy"
     python3 - <<'PY'
     import json

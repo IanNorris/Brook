@@ -7,6 +7,7 @@
 #include "nv_bar1_pool.h"
 #include "nv_disp_hole.h"
 #include "nv_glass_layout.h"
+#include "nv_glass_policy_transaction.h"
 #include "nv_ce_present_api.h"
 static Rom g_rom;
 
@@ -831,7 +832,89 @@ static void TestCachedStatus() {
     assert(ParseDriverStatusRequest("driver status lively")==DriverStatusRequest::Invalid);
     assert(ParseDriverStatusRequest("driver desktop stats")==DriverStatusRequest::Other);
 }
+static void TestGlassPolicyTransaction() {
+    using namespace brook::nvdisp;
+    const GlassPolicyEpoch first{11,12}, otherOwner{29,12}, otherDisplay{11,13};
+    GlassPolicyTransaction state;
+    assert(!state.Start(first,GlassPolicyBlur,true,3,99)); // no matched renderer
+    state.Register(first,0);
+    assert(state.Start(first,GlassPolicyBlur,true,3,100));
+    const uint64_t change=state.revision;
+    assert(state.Current(first,change,GlassPolicyBlur));
+    assert(!state.Current(otherOwner,change,GlassPolicyBlur));
+    assert(!state.Current(otherDisplay,change,GlassPolicyBlur));
+    assert(!state.Current(first,change+1,GlassPolicyBlur));
+    assert(!state.ReportLatch(first,change,true));
+    state.Refresh(first,3,1,101);
+    assert(state.phase==GlassPolicyPhase::Pending); // old head 1 still on screen
+    state.Refresh(first,3,3,102);
+    assert(state.phase==GlassPolicyPhase::Observed);
+    assert(!state.Start(first,GlassPolicyLatch,true,3,103)); // observed commit remains exclusive
+
+    assert(state.BeginRestore(104)); // owner aborts or durable commit refused
+    assert(state.phase==GlassPolicyPhase::Reverting && state.revision!=change && !state.values);
+    const uint64_t restore=state.revision;
+    assert(!state.Current(first,change,GlassPolicyBlur));
+    assert(state.Current(first,restore,GlassPolicyBlur));
+    state.Refresh(first,1,1,105);
+    assert(state.phase==GlassPolicyPhase::Failed && !state.values); // head lost during restore
+    state.Refresh(otherDisplay,3,3,106);
+    assert(state.phase==GlassPolicyPhase::Failed && state.overrides==0);
+    state.Register(otherOwner,0);
+    assert(state.Start(otherOwner,GlassPolicyLatch,true,3,107));
+    assert(!state.ReportLatch(first,state.revision,true));
+    assert(!state.ReportLatch(otherOwner,state.revision-1,true));
+    assert(!state.ReportLatch(otherOwner,state.revision,false));
+    assert(state.ReportLatch(otherOwner,state.revision,true));
+    assert(state.BeginRestore(108));
+    assert(state.ReportLatch(otherOwner,state.revision,false));
+    assert(state.phase==GlassPolicyPhase::Restored);
+    assert(state.Start(otherOwner,GlassPolicyBlur,true,3,109));
+    state.Refresh(otherOwner,3,3,109+state.kTimeoutMs);
+    assert(state.phase==GlassPolicyPhase::Reverting); // late LOADV cannot prove success
+    state.Refresh(otherOwner,3,0,109+2*state.kTimeoutMs);
+    assert(state.phase==GlassPolicyPhase::Failed);
+}
+
+static void TestGlassPolicyTwoHeadLoadv() {
+    using namespace brook::nvdisp;
+    DRig g;
+    assert(g.d->Up0()&&g.d->Up1());
+    g.c.manualLoadv=true;
+    auto& left=g.d->f[0];
+    auto& right=g.d->f[1];
+    GlassPolicyTransaction state;
+    const GlassPolicyEpoch owner{17,19};
+    state.Register(owner,0);
+    assert(state.Start(owner,GlassPolicyBlur,true,3,100));
+    const uint64_t tag=state.revision;
+    const auto front=[&] {
+        return (left.PolicyOnFront(tag)?1u:0u)|(right.PolicyOnFront(tag)?2u:0u);
+    };
+    assert(left.Present(left.Back(),tag)==0);
+    const int8_t back=right.Back();
+    assert(right.Present(back,tag)==0);
+    assert(!front()); // Neither successful arm counts as presentation.
+    ++g.c.loadvManual[0];left.Poll();
+    assert(front()==1);
+    state.Refresh(owner,3,front(),101);
+    assert(state.phase==GlassPolicyPhase::Pending);
+    ++g.c.loadvManual[1];right.Poll();
+    assert(front()==3);
+    state.Refresh(owner,3,front(),102);
+    assert(state.phase==GlassPolicyPhase::Observed);
+    assert(!left.PolicyOnFront(tag+1) && !right.PolicyOnFront(tag+1));
+    ++g.c.loadvManual[1];
+    const int8_t replacement=right.Back();
+    assert(replacement>=0 && right.Present(replacement)==0);
+    ++g.c.loadvManual[1];right.Poll();
+    assert(!right.PolicyOnFront(tag)); // Untagged front superseded the old proof.
+    g.c.manualLoadv=false;
+    g.d->Quiesce();
+}
 int main(){
+    TestGlassPolicyTransaction();
+    TestGlassPolicyTwoHeadLoadv();
     TestCachedStatus();
     TestOptInFlipPhaseSample();
     TestGlassLayoutAndLease();
