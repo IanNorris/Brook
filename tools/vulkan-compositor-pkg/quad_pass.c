@@ -100,6 +100,7 @@ struct BrookVkQuadPass {
      * the sharper capture. rainDraw is the frame's intensity (0 without the view). */
     VkImageView atlasRainView;VkDescriptorSet atlasRain;VkSampler rainSampler;
     float rainTime,rainIntensity,rainDraw;
+    int blurDrawn;
     uint32_t rainTune[4];         /* brook_vk_quad_pass_set_rain_tune; 0x40404040 (and 0x40): the built-in look */
     uint64_t atlasBuilt[QUAD_BACKDROP_TILES];unsigned atlasBuiltCount;int atlasInitialized;
     /* Timestamps for the blur only (BROOK_RENDER_BLUR without
@@ -492,6 +493,7 @@ void brook_vk_quad_pass_set_rain(BrookVkQuadPass *p,float time,float intensity){
     p->rainTime=time;
     p->rainIntensity=intensity>0.0f?(intensity<1.0f?intensity:1.0f):0.0f;
 }
+int brook_vk_quad_pass_drew_blur(const BrookVkQuadPass *p){return p && p->blurDrawn;}
 float brook_vk_quad_pass_rain_applied(const BrookVkQuadPass *p){
     return p?p->rainDraw:0.0f;
 }
@@ -1247,6 +1249,7 @@ static BrookVkResult quad_pass_submit(BrookVkQuadPass *p,const uint32_t *scene,s
     }
     vkCmdBindDescriptorSets(p->command,VK_PIPELINE_BIND_POINT_GRAPHICS,p->layout,1,1,&target->set,0,NULL);
     p->rainDraw=glass && p->atlasRain?p->rainIntensity:0.0f;
+    p->blurDrawn=0;
     if(glass)vkCmdBindDescriptorSets(p->command,VK_PIPELINE_BIND_POINT_GRAPHICS,p->layout,2,1,
         p->rainDraw>0.0f?&p->atlasRain:&p->atlasSample[QUAD_BACKDROP_FINAL],0,NULL);
     int boundPipeline=-1,boundLayer=-1,written=p->optimalOutput || plan->clearCount!=0;
@@ -1272,6 +1275,7 @@ static BrookVkResult quad_pass_submit(BrookVkQuadPass *p,const uint32_t *scene,s
             boundLayer=d->layer;
         }
         if(effectCount){
+            p->blurDrawn=1;
             if(boundPipeline!=QUAD_PIPELINE_GLASS)vkCmdBindPipeline(p->command,VK_PIPELINE_BIND_POINT_GRAPHICS,p->pipeline[QUAD_PIPELINE_GLASS]);
             boundPipeline=QUAD_PIPELINE_GLASS;
             const int timing=quad_chrome_begin(p,QUAD_GPU_GLASS);

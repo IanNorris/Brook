@@ -135,6 +135,8 @@ pkgs.stdenv.mkDerivation {
     $CC -std=c11 -O2 -Wall -Wextra -Werror desktop_supervisor_restart_test.c -o brook-desktop-supervisor-restart-test
     ./brook-desktop-supervisor-restart-test
     python3 desktop_supervisor_test.py ./brook-desktop-supervisor ./brook-desktop-supervisor-serial
+    $CC -std=c11 -O2 -Wall -Wextra -Werror desktop_glass_policy_test.c -o brook-desktop-glass-policy-test
+    ./brook-desktop-glass-policy-test
     $CC -std=c11 -O2 -Wall -Wextra -Werror desktop_backdrop_test.c -o brook-desktop-backdrop-test
     $CC -std=c11 -O2 -Wall -Wextra -Werror desktop_chrome_test.c -o brook-desktop-chrome-test
     $CC -std=c11 -O2 -Wall -Wextra -Werror -Wno-misleading-indentation desktop_chrome_present_test.c -o brook-desktop-chrome-present-test
@@ -147,11 +149,22 @@ pkgs.stdenv.mkDerivation {
     ./brook-desktop-renderer-host-test --scanout-backpressure-qa
     ./brook-desktop-renderer-host-test --client-scanout-qa
     ./brook-desktop-renderer-host-test --rain-stats-qa "$PWD/rain"
+    ./brook-desktop-renderer-host-test --glass-policy-stats-qa "$PWD/glass-policy"
     python3 - <<'PY'
     import json
     def rain(stage):
         with open(f"rain-{stage}.json") as stats:
             return json.load(stats)["rain"]
+    def glass_policy(stage):
+        with open(f"glass-policy-{stage}.json") as stats:
+            return json.load(stats)["glass_policy"]
+    no_material, handoff, pending, off = map(glass_policy, ("no-material", "handoff", "pending", "off"))
+    assert no_material["blur_requested"] and no_material["blur_matching_full_handoff_ns"] is None
+    assert handoff["blur_matching_full_handoff_ns"] == 30
+    assert not pending["blur_requested"] and pending["blur_full_redraw_pending"]
+    assert pending["blur_matching_full_handoff_ns"] is None and pending["latch_selected"]
+    assert off["blur_matching_full_handoff_ns"] == 70 and not off["blur_full_redraw_pending"]
+
     unavailable, presented, paused = map(rain, ("unavailable", "presented", "paused"))
     assert unavailable["status"] == "load-unavailable" and unavailable["intensity"] is None
     assert presented["eligible_presented"] and presented["override_active"] and presented["intensity"] == 0.625

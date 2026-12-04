@@ -819,7 +819,7 @@ static int nv_timing_rate_qa(void)
     assert(!g_nvTiming.frames);
     return 0;
 }
-static void rain_stats_output(const char *prefix,const char *name,uint64_t time)
+static void test_stats_output(const char *prefix,const char *name,uint64_t time)
 {
     static char path[192];
     const int size=snprintf(path,sizeof(path),"%s-%s.json",prefix,name);
@@ -835,7 +835,7 @@ static int rain_stats_qa(const char *prefix)
     glass_rain_init(&g_rain,1,0);
     g_rain.settings.driver=BROOK_RAIN_GPU;
     glass_rain_feed(&g_rain,1000000000ull,1ull<<32);
-    rain_stats_output(prefix,"unavailable",1000000000ull);
+    test_stats_output(prefix,"unavailable",1000000000ull);
     g_rain.override=GLASS_RAIN_OVERRIDE_FORCED;
     g_rain.forced=0.7f;
     const uint64_t frame=glass_rain_frame(&g_rain,1100000000ull,1);
@@ -843,16 +843,35 @@ static int rain_stats_qa(const char *prefix)
     glass_rain_submitted(&g_rain,frame);
     // Publish the intensity actually bound by the presented quad.
     glass_rain_record_presented(frame,1200000000ull,1,0.625f);
-    rain_stats_output(prefix,"presented",1200000000ull);
+    test_stats_output(prefix,"presented",1200000000ull);
     g_rain.paused=1;
     const uint64_t cooling=glass_rain_frame(&g_rain,1300000000ull,1);
     assert(cooling && cooling!=frame);
     glass_rain_record_presented(cooling,1400000000ull,1,0.0f);
-    rain_stats_output(prefix,"paused",1400000000ull);
+    test_stats_output(prefix,"paused",1400000000ull);
+    return 0;
+}
+
+static int glass_policy_stats_qa(const char *prefix)
+{
+    g_nvGlass=1;
+    glass_rain_init(&g_rain,0,0);
+    desktop_glass_policy_request(&g_glassPolicy,true,false);
+    const uint64_t on=g_glassPolicy.blur_revision;
+    desktop_glass_policy_handoff(&g_glassPolicy,on,true,true,true,false,10);
+    test_stats_output(prefix,"no-material",20);
+    desktop_glass_policy_handoff(&g_glassPolicy,on,true,true,true,true,30);
+    test_stats_output(prefix,"handoff",40);
+    desktop_glass_policy_request(&g_glassPolicy,false,true);
+    desktop_glass_policy_handoff(&g_glassPolicy,on,true,true,true,true,50);
+    test_stats_output(prefix,"pending",60);
+    desktop_glass_policy_handoff(&g_glassPolicy,g_glassPolicy.blur_revision,true,true,false,false,70);
+    test_stats_output(prefix,"off",80);
     return 0;
 }
 
 int main(int argc,char **argv){
+    if(argc==3 && !strcmp(argv[1],"--glass-policy-stats-qa"))return glass_policy_stats_qa(argv[2]);
     if(argc==3 && !strcmp(argv[1],"--rain-stats-qa"))return rain_stats_qa(argv[2]);
     if(argc==2 && !strcmp(argv[1],"--nv-timing-rate-qa"))return nv_timing_rate_qa();
     if(argc==2 && !strcmp(argv[1],"--scanout-backpressure-qa"))return scanout_backpressure_qa();

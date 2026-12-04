@@ -30,6 +30,7 @@
 #include "desktop_client_cache.h"
 #include "source_size_policy.h"
 #include "desktop_gpu_channel.h"
+#include "desktop_glass_policy.h"
 #include "desktop_async_source_barrier.h"
 #include "desktop_stats.h"
 #include "desktop_pipeline.h"
@@ -204,6 +205,7 @@ static int g_backdropBlurBoot=-1;
 struct GlassFrameTime {uint64_t frames,sumNs,maxNs,gpuFrames,gpuNs,atlasNs,drawNs;uint64_t hist[8];};
 static struct GlassFrameTime g_glassFrameTime[2];
 static uint64_t g_blurPollNs;
+static struct DesktopGlassPolicy g_glassPolicy;
 static uint64_t g_backdropSkips;
 static struct BrookVkBackdropStats g_backdropRetired;
 static int g_quadMode=1,g_quadOcclusion=1,g_chromeHoles=1,g_trackDamage=1;
@@ -218,6 +220,7 @@ static int g_chromeKeep=1;
 static int g_surfaceRecords=1,g_chromeSpans=1,g_chromeSpanCapture=1;
 /* A lease only advertises Glass after proving it can draw the backing atlas. */
 static uint32_t g_rendererCapsAccepted,g_rendererCapsRequested=UINT32_MAX;
+static bool g_rendererCapsKnown;
 static int g_backdropUnavailable;
 static int g_bodyProtocol=1;
 static struct {uint64_t requested,admitted,fallback,stale,atlasRejected;} g_bodyStats;
@@ -228,6 +231,7 @@ static void renderer_report_capabilities(uint32_t requested)
                                 BROOK_DESKTOP_CAPS_VERSION,requested,0);
     const int older=accepted<0 && errno==EINVAL;
     g_rendererCapsRequested=requested;
+    g_rendererCapsKnown=accepted>=0;
     g_rendererCapsAccepted=accepted>0?(uint32_t)accepted&requested:0u;
     fprintf(stderr,"DESKTOP_RENDERER_CAPS requested=%#x accepted=%#x%s\n",requested,g_rendererCapsAccepted,
             older?" kernel_without_caps":"");
@@ -235,6 +239,7 @@ static void renderer_report_capabilities(uint32_t requested)
 static void disable_backdrop(void)
 {
     g_backdropUnavailable=1;
+    desktop_glass_policy_blur_unavailable(&g_glassPolicy);
     renderer_report_capabilities(0);
 }
 /* Frame stamps (int30o): head-0 flip completions from the kernel flip log
@@ -297,6 +302,7 @@ static void glass_blur_poll(uint64_t now)
     int want=g_backdropBlurBoot;
     {FILE *f=fopen("/tmp/brook-glass-blur","r");
      if(f){const int c=fgetc(f);if(c=='0')want=0;else if(c=='1')want=1;fclose(f);}}
+    desktop_glass_policy_request(&g_glassPolicy,want!=0,g_desktopGpuLatchReady!=0);
     if(want==g_backdropBlur)return;
     g_backdropBlur=want;
     if(!want)renderer_report_capabilities(0);   /* the next frame draws without blur */
@@ -1870,6 +1876,10 @@ static int render_frame(int drm,struct RenderContext *ctx,uint32_t *visible,uint
         ++g_backdropSkips;
         disable_backdrop();
     }
+    const uint64_t blurRevision=g_glassPolicy.blur_revision;
+    const bool frameBlur=(g_rendererCapsAccepted & BROOK_DESKTOP_CAP_BACKDROP_BLUR)!=0;
+    const bool policyFull=g_nvGlass && desktop_glass_policy_full_draw(&g_glassPolicy,frameBlur);
+    if(policyFull)fullscreenObserved=0;
     track->glassKey=bodyKey?quad_backdrop_mix(blur.damageKey,bodyKey):blur.damageKey;
     track->glassDamage=track->bodyDamage;
     for(unsigned n=0;n<blur.count;++n){
@@ -1917,7 +1927,7 @@ static int render_frame(int drm,struct RenderContext *ctx,uint32_t *visible,uint
     enum DesktopAppReason appReason=DESKTOP_APP_NO_FOCUS_INFO;
     const int dominant=desktop_app_dominant(layers.layers,layers.count,&focus,width,height,DESKTOP_APP_THRESHOLD_PERCENT,&appReason);
     g_app.dominant=dominant>=0?layers.layers[dominant].window:0;
-    if(!cursorHandoff && g_app.direct==DIRECT_MODE_ON){
+    if(!cursorHandoff && !policyFull && g_app.direct==DIRECT_MODE_ON){
         struct DesktopDirectBuffer layout={0};
         struct DesktopGpuOffer *offer=dominant>=0?layerOffer[dominant]:NULL;
         struct BrookGpuScanoutStatus scanout={0};
@@ -1934,7 +1944,7 @@ static int render_frame(int drm,struct RenderContext *ctx,uint32_t *visible,uint
         direct_scanout_leave();
         result=2;stage="client_scanout_restore";goto done;
     }
-    const int forceFull=cursorHandoff || g_directMachine.fullDrawOwed;
+    const int forceFull=cursorHandoff || g_directMachine.fullDrawOwed || policyFull;
     if(g_directMachine.fullDrawOwed)baselineTicket=0;
     struct DesktopDamageSet damage=forceFull?(struct DesktopDamageSet){1,{{0,0,width,height}}}:
         desktop_damage_current(ctx->damage,identity.display,identity.generation,width,height,footprint);
@@ -2190,7 +2200,7 @@ static int render_frame(int drm,struct RenderContext *ctx,uint32_t *visible,uint
             drawPixels+=(uint64_t)(r->right-r->left)*(uint64_t)(r->bottom-r->top);
             if(i)area=desktop_damage_union(area,*r);
         }
-        const uint64_t base=ctx->nvOutputReady?g_nvPresentedSequence:0;
+        const uint64_t base=ctx->nvOutputReady && !policyFull?g_nvPresentedSequence:0;
         /* The retained BO is only a valid baseline after its frame presents.
          * A failed submission or handoff can leave the desktop and BO unequal. */
         ctx->nvOutputReady=0;
@@ -2392,6 +2402,9 @@ nv_quad_replan:
         ctx->nvOutputReady=1;
         if(g_nvRegionalDraw)g_nvPresentedSequence=regional.serial;
         attemptPartial=drawPixels<(uint64_t)width*height;
+        desktop_glass_policy_handoff(&g_glassPolicy,blurRevision,!attemptPartial,
+                                      g_rendererCapsKnown,frameBlur,
+                                      brook_vk_quad_pass_drew_blur(ctx->quad),presentEnd);
         statsShaded=g_nvRegionalDraw?ctx->plan->pixelsShaded:drawPixels;
         statsDamage=drawPixels;
         goto presented_frame;
@@ -3192,6 +3205,22 @@ static void stats_publish(uint64_t now){
          if(u<sizeof(ft))u+=(size_t)snprintf(ft+u,sizeof(ft)-u,"]");}
         if(u<sizeof(ft)-4){u+=(size_t)snprintf(ft+u,sizeof(ft)-u,"}}\n");
             if(length-2+u<sizeof(g_statsJson)){memcpy(g_statsJson+length-2,ft,u);length=length-2+u;}}
+    }
+    if(g_nvGlass && g_glassPolicy.blur_revision && length>=2 && g_statsJson[length-2]=='}'){
+        char tail[384],handoff[32]="null";
+        if(g_glassPolicy.blur_handoff_ns)
+            snprintf(handoff,sizeof(handoff),"%llu",(unsigned long long)g_glassPolicy.blur_handoff_ns);
+        const int n=snprintf(tail,sizeof(tail),
+            ",\"glass_policy\":{\"renderer_pid\":%ld,\"observed_ns\":%llu,"
+            "\"blur_revision\":%llu,\"blur_requested\":%s,\"blur_full_redraw_pending\":%s,"
+            "\"blur_matching_full_handoff_ns\":%s,\"latch_selected\":%s}}\n",
+            (long)getpid(),(unsigned long long)now,(unsigned long long)g_glassPolicy.blur_revision,
+            g_glassPolicy.blur_requested?"true":"false",g_glassPolicy.repaint_owed?"true":"false",
+            handoff,g_glassPolicy.latch_requested?"true":"false");
+        if(n>0 && (size_t)n<sizeof(tail) && length-2+(size_t)n<sizeof(g_statsJson)){
+            memcpy(g_statsJson+length-2,tail,(size_t)n);
+            length=length-2+(size_t)n;
+        }
     }
     const int fd=length?open(g_statsOutput.temporary,O_WRONLY|O_CREAT|O_TRUNC|O_CLOEXEC,0644):-1;
     int ok=fd>=0;
