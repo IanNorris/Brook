@@ -14,6 +14,9 @@
 #include "boot_timing_runtime.h"
 #include "boot_features.h"
 #include "boot_stick.h"
+#include "apic.h"
+#include "scheduler.h"
+#include "feature_confirmation.h"
 #include "keyboard.h"
 #include "../../shared/input_preferences.h"
 #include "desktop_identity.h"
@@ -38,8 +41,9 @@
 namespace brook {
 
 int WmReadFeatureHistory(uint64_t index, BrookFeatureHistory& view);
-int64_t WmRequestFeatureEdit(uint64_t owner, const BrookFeatureEdit& edit, bool durableGlass);
-int WmFeatureEditResult(uint64_t owner, uint64_t token, uint64_t* glassId=nullptr);
+int64_t WmRequestFeatureEdit(uint64_t owner,const BrookFeatureEdit& edit,FeatureEditKind kind,
+                             const uint64_t* highresEpoch=nullptr);
+int WmFeatureEditResult(uint64_t owner,uint64_t token,FeatureEditKind kind,uint64_t* admission=nullptr);
 int WmCancelFeatureEdit(uint64_t owner, uint64_t token);
 
 int64_t sys_brook_feature_control(uint64_t op, uint64_t version, uint64_t index,
@@ -92,7 +96,8 @@ int64_t sys_brook_feature_control(uint64_t op, uint64_t version, uint64_t index,
         if (index || size != sizeof(BrookFeatureEdit)) return -EINVAL;
         BrookFeatureEdit request{};
         if (!CopyFromUser(&request, address, size)) return -EFAULT;
-        return WmRequestFeatureEdit(proc->incarnation, request, op == BROOK_FEATURE_GLASS_KEEP_REQUEST);
+        return WmRequestFeatureEdit(proc->incarnation, request, op == BROOK_FEATURE_GLASS_KEEP_REQUEST ?
+            FeatureEditKind::GlassKeep : FeatureEditKind::Ordinary);
     }
     case BROOK_FEATURE_GLASS_KEEP_STATUS: {
         // Compatibility with callers that only display the latest receipt.
@@ -104,7 +109,7 @@ int64_t sys_brook_feature_control(uint64_t op, uint64_t version, uint64_t index,
     case BROOK_FEATURE_GLASS_KEEP_RESULT: {
         if (!index || size != sizeof(BrookGlassFeatureAdmission)) return -EINVAL;
         BrookGlassFeatureAdmission output{};
-        const int result = WmFeatureEditResult(proc->incarnation, index, &output.id);
+        const int result = WmFeatureEditResult(proc->incarnation, index, FeatureEditKind::GlassKeep, &output.id);
         if (result) return result;
         return CopyToUser(address, &output, size) ? 0 : -EFAULT;
     }
@@ -119,9 +124,35 @@ int64_t sys_brook_feature_control(uint64_t op, uint64_t version, uint64_t index,
         if (!index || address || size) return -EINVAL;
         return BootStickReconcileGlassKeep(index, true);
     case BROOK_FEATURE_RESULT:
-        return address || size ? -EINVAL : WmFeatureEditResult(proc->incarnation, index);
+        return address || size ? -EINVAL : WmFeatureEditResult(proc->incarnation, index, FeatureEditKind::Ordinary);
     case BROOK_FEATURE_CANCEL:
         return address || size ? -EINVAL : WmCancelFeatureEdit(proc->incarnation, index);
+#if defined(BROOK_HIGHRES_TRANSIENT)
+    case BROOK_FEATURE_HIGHRES_STATUS: {
+        constexpr char name[] = BROOK_FEATURE_HIGHRES_NAME;
+        if (index != features::Lookup({name, sizeof(name) - 1}) ||
+            size != sizeof(BrookFeatureHighresStatus)) return -EINVAL;
+        const auto state = SchedulerHighresModeStatus();
+        BrookFeatureHighresStatus output{state.epoch, state.requested, state.participants,
+            state.periodic, state.oneShot, state.pending, state.clockFallback,
+            state.canEnable, state.canDisable};
+        return CopyToUser(address, &output, size) ? 0 : -EFAULT;
+    }
+    case BROOK_FEATURE_HIGHRES_REQUEST: {
+        if (index || size != sizeof(BrookFeatureHighresRequest)) return -EINVAL;
+        BrookFeatureHighresRequest request{};
+        if (!CopyFromUser(&request, address, size)) return -EFAULT;
+        return WmRequestFeatureEdit(proc->incarnation, request.edit, FeatureEditKind::HighresLive,
+            &request.expected_epoch);
+    }
+    case BROOK_FEATURE_HIGHRES_RESULT: {
+        if (size != sizeof(BrookFeatureHighresAdmission)) return -EINVAL;
+        BrookFeatureHighresAdmission output{};
+        const int result = WmFeatureEditResult(proc->incarnation, index, FeatureEditKind::HighresLive, &output.epoch);
+        if (result) return result;
+        return CopyToUser(address, &output, size) ? 0 : -EFAULT;
+    }
+#endif
     default:
         return -EINVAL;
     }

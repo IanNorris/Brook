@@ -24,13 +24,24 @@ uint64_t SchedulerHighresEarliest(uint32_t cpu)
 }
 
 #if defined(BROOK_HIGHRES_TRANSIENT)
-HighresModeResult SchedulerRequestHighresMode(bool on)
+HighresModeResult SchedulerRequestHighresMode(bool on, const uint64_t* expectedEpoch,
+                                             uint64_t* admittedEpoch)
 {
     // The admission check and heap insert below also hold this lock.
     const uint64_t flags = SchedLockAcquire(g_readyLock);
-    const auto result = ApicRequestHighresModeLocked(on);
+    const auto result = ApicRequestHighresModeLocked(on, expectedEpoch, admittedEpoch);
     SchedLockRelease(g_readyLock, flags);
     return result;
+}
+
+HighresModeStatus SchedulerHighresModeStatus()
+{
+    // Serialize epochs with local and bridge requests. Independent LAPIC
+    // acknowledgements can still arrive while the snapshot is being read.
+    const uint64_t flags = SchedLockAcquire(g_readyLock);
+    const auto status = ApicHighresModeStatus();
+    SchedLockRelease(g_readyLock, flags);
+    return status;
 }
 #endif
 

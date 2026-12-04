@@ -3,6 +3,7 @@
 
 /* Settings API, independent of the Clearwater shell render wire. */
 #define BROOK_SYS_FEATURE_CONTROL 0xB32
+#define BROOK_FEATURE_HIGHRES_NAME "highres-deadline"
 enum { BROOK_FEATURE_CONTROL_VERSION = 1, BROOK_FEATURE_NAME = 48, BROOK_FEATURE_VALUE = 257 };
 enum {
     BROOK_FEATURE_STATUS, BROOK_FEATURE_ROW, BROOK_FEATURE_HISTORY,
@@ -10,6 +11,8 @@ enum {
     BROOK_FEATURE_GLASS_KEEP_REQUEST, BROOK_FEATURE_GLASS_KEEP_STATUS,
     BROOK_FEATURE_GLASS_KEEP_RESULT, BROOK_FEATURE_GLASS_KEEP_LOOKUP,
     BROOK_FEATURE_GLASS_KEEP_RECONCILE,
+    BROOK_FEATURE_HIGHRES_STATUS = 16, BROOK_FEATURE_HIGHRES_REQUEST,
+    BROOK_FEATURE_HIGHRES_RESULT,
 };
 enum { BROOK_FEATURE_BOOT, BROOK_FEATURE_RUNTIME };
 enum { BROOK_FEATURE_REBOOT, BROOK_FEATURE_LIVE, BROOK_FEATURE_RESTART, BROOK_FEATURE_UNAVAILABLE };
@@ -62,6 +65,24 @@ typedef struct {
     uint64_t id;
     BrookGlassFeatureReceipt receipt;
 } BrookGlassFeatureTransaction;
+/* The live timer generation is independent of the persistent feature journal.
+ * STATUS takes the registry index. REQUEST takes index 0 and a revision/epoch
+ * compare-and-set. RESULT takes the visible confirmation token and returns
+ * the exact admitted epoch, which may precede local LAPIC acknowledgements. */
+typedef struct {
+    uint64_t epoch;
+    uint32_t requested, participants, periodic, one_shot, pending, clock_fallback;
+    uint32_t can_enable, can_disable;
+} BrookFeatureHighresStatus;
+
+typedef struct {
+    uint64_t expected_epoch;
+    BrookFeatureEdit edit;
+} BrookFeatureHighresRequest;
+
+typedef struct {
+    uint64_t epoch;
+} BrookFeatureHighresAdmission;
 
 typedef struct {
     uint64_t index, count;

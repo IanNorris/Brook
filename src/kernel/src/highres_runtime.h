@@ -39,6 +39,19 @@ constexpr uint64_t HighresModeRequest(uint64_t epoch, bool oneShot)
 constexpr uint64_t HighresModeEpoch(uint64_t request) { return request >> 1; }
 constexpr bool HighresModeRequested(uint64_t request) { return request & 1; }
 
+// Called while the scheduler's ready lock serializes requests and admission.
+// A repeated request retains its generation so a waiter follows existing ACKs.
+constexpr bool HighresModeMatches(uint64_t current, const uint64_t* expectedEpoch)
+{
+    return !expectedEpoch || HighresModeEpoch(current) == *expectedEpoch;
+}
+
+constexpr uint64_t HighresModeNext(uint64_t current, bool on)
+{
+    return HighresModeRequested(current) == on ? current :
+        HighresModeRequest(HighresModeEpoch(current) + 1, on);
+}
+
 constexpr uint64_t HighresModeAck(uint64_t request, HighresTimerMode local)
 {
     return (HighresModeEpoch(request) << 2) | static_cast<uint64_t>(local);

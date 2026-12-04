@@ -454,6 +454,19 @@ uint64_t g_highresRequest = HighresModeRequest(0, false);
 #if defined(BROOK_HIGHRES_TRANSIENT)
 uint64_t g_highresAcks[MAX_CPUS];
 
+bool CanChangeHighresMode(uint64_t epoch)
+{
+    return g_lapicVirt && g_timerTicksPerMs && SmpGetCpuCount() && epoch != (~uint64_t(0) >> 2);
+}
+
+bool CanEnableHighresMode()
+{
+    uint64_t now;
+    // RTC rate correction owns TIMER_INIT_CNT in IRQ-count clock mode.
+    return __atomic_load_n(&g_tickSource, __ATOMIC_ACQUIRE) != TickIrqs &&
+           ReadStableElapsedClockNs(&now);
+}
+
 void PublishHighresMode(uint32_t cpu, uint64_t request, HighresTimerMode mode)
 {
     const auto old = __atomic_load_n(&g_highresAcks[cpu], __ATOMIC_RELAXED);
@@ -477,8 +490,11 @@ HighresModeStatus ObserveHighresMode(uint64_t request)
         const auto ack = __atomic_load_n(&g_highresAcks[cpu], __ATOMIC_ACQUIRE);
         totals.Observe(request, ack);
     }
-    return {HighresModeEpoch(request), HighresModeRequested(request), totals.participants,
-            totals.periodic, totals.oneShot, totals.pending, totals.clockFallback};
+    const auto epoch = HighresModeEpoch(request);
+    const bool canChange = CanChangeHighresMode(epoch);
+    return {epoch, HighresModeRequested(request), totals.participants,
+            totals.periodic, totals.oneShot, totals.pending, totals.clockFallback,
+            canChange && CanEnableHighresMode(), canChange};
 }
 #endif
 
@@ -521,24 +537,24 @@ HighresModeStatus ApicHighresModeStatus()
     return ObserveHighresMode(__atomic_load_n(&g_highresRequest, __ATOMIC_ACQUIRE));
 }
 
-HighresModeResult ApicRequestHighresModeLocked(bool on)
+HighresModeResult ApicRequestHighresModeLocked(bool on, const uint64_t* expectedEpoch,
+                                             uint64_t* admittedEpoch)
 {
     const uint64_t request = __atomic_load_n(&g_highresRequest, __ATOMIC_RELAXED);
     const uint64_t epoch = HighresModeEpoch(request);
-    uint64_t now;
-    if (!g_lapicVirt || !g_timerTicksPerMs || !SmpGetCpuCount() || epoch == (~uint64_t(0) >> 2))
+    if (!HighresModeMatches(request, expectedEpoch)) return HighresModeResult::Stale;
+    if (!CanChangeHighresMode(epoch))
         return HighresModeResult::Unavailable;
-    if (on == HighresModeRequested(request))
-        return HighresModeResult::Accepted;
-    // With only IRQ-count time, RTC rate correction can write TIMER_INIT_CNT
-    // independently of the highres timer. Do not start a transient in that mode.
-    if (on && (__atomic_load_n(&g_tickSource, __ATOMIC_ACQUIRE) == TickIrqs || !ReadHighresClock(now)))
+    const uint64_t next = HighresModeNext(request, on);
+    if (on && (next != request || expectedEpoch) && !CanEnableHighresMode())
         return HighresModeResult::Unavailable;
     // Do not restart admission before all CPUs have acted on Off. Allow Off
     // to supersede an incomplete On, including permanent clock fallback.
-    if (on && epoch && ObserveHighresMode(request).pending)
-        return HighresModeResult::Busy;
-    __atomic_store_n(&g_highresRequest, HighresModeRequest(epoch + 1, on), __ATOMIC_RELEASE);
+    if (next != request) {
+        if (on && epoch && ObserveHighresMode(request).pending) return HighresModeResult::Busy;
+        __atomic_store_n(&g_highresRequest, next, __ATOMIC_RELEASE);
+    }
+    if (admittedEpoch) *admittedEpoch = HighresModeEpoch(next);
     return HighresModeResult::Accepted;
 }
 #endif

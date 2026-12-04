@@ -26,6 +26,9 @@ static BrookFeatureRow rows[] = {
      .flags = BROOK_FEATURE_SUPPORTED | BROOK_FEATURE_EDITABLE | BROOK_FEATURE_IMAGE_DEFAULT |
               BROOK_FEATURE_GLASS_KEEP_CAPABLE,
      .name = "nv-glass-blur", .image_default = "off"},
+    {.index = 7, .kind = BROOK_FEATURE_SWITCH, .application = BROOK_FEATURE_REBOOT,
+     .flags = BROOK_FEATURE_SUPPORTED | BROOK_FEATURE_EDITABLE, .name = BROOK_FEATURE_HIGHRES_NAME,
+     .registry_default = "off"},
 };
 static BrookFeatureEdit request;
 static uint64_t revision = 1;
@@ -38,6 +41,13 @@ static uint64_t admitted, last_lookup, last_reconcile;
 static long glass_completion, lookup_error, reconcile_result;
 static gboolean old_kernel, wrong_lookup;
 static unsigned requests, glass_requests, reconcile_requests;
+static unsigned highres_requests;
+static long highres_probe_error = -EINVAL;
+static BrookFeatureHighresStatus highres_state = {
+    .epoch = 5, .participants = 4, .periodic = 4, .can_enable = 1, .can_disable = 1
+};
+static BrookFeatureHighresRequest highres_request;
+static uint64_t highres_admitted_epoch;
 
 static long fixture(unsigned op, uint64_t index, void *data, size_t size)
 {
@@ -91,8 +101,28 @@ static long fixture(unsigned op, uint64_t index, void *data, size_t size)
         ++reconcile_requests;
         return reconcile_result;
     case BROOK_FEATURE_CANCEL:
-        g_assert_cmpuint(index, ==, 77);
+        g_assert_true(index == 77 || index == 78);
         ++cancellations;
+        return 0;
+    case BROOK_FEATURE_HIGHRES_STATUS:
+        g_assert_cmpuint(index, ==, 7);
+        g_assert_cmpuint(size, ==, sizeof(highres_state));
+        if (highres_probe_error) return highres_probe_error;
+        *(BrookFeatureHighresStatus *)data = highres_state;
+        return 0;
+    case BROOK_FEATURE_HIGHRES_REQUEST:
+        g_assert_cmpuint(index, ==, 0);
+        g_assert_cmpuint(size, ==, sizeof(highres_request));
+        highres_request = *(BrookFeatureHighresRequest *)data;
+        if (highres_request.expected_epoch != highres_state.epoch) return -ESTALE;
+        ++highres_requests;
+        completion = -EINPROGRESS;
+        return 78;
+    case BROOK_FEATURE_HIGHRES_RESULT:
+        g_assert_cmpuint(index, ==, 78);
+        g_assert_cmpuint(size, ==, sizeof(BrookFeatureHighresAdmission));
+        if (completion) return completion;
+        *(BrookFeatureHighresAdmission *)data = (BrookFeatureHighresAdmission){highres_admitted_epoch};
         return 0;
     case BROOK_FEATURE_HISTORY: {
         g_assert_cmpuint(size, ==, sizeof(BrookFeatureHistory));
@@ -277,6 +307,97 @@ static void test_glass(void)
     g_object_unref(owner);
 }
 
+static void test_highres(FeaturesPage *page)
+{
+    GtkWidget *row = row_at(page, 6);
+    g_assert_nonnull(find_text(row, "Apply"));
+    g_assert_null(page->highres_button);
+    highres_probe_error = 0;
+    features_reload(page);
+    row = row_at(page, 6);
+    g_assert_nonnull(find_text(row, "Apply after reboot"));
+    g_assert_nonnull(find_text(row, "Live request: Off · Effective: Off"));
+
+    const unsigned boot_requests = requests;
+    gtk_button_clicked(GTK_BUTTON(page->highres_button));
+    g_assert_cmpuint(page->token, ==, 78);
+    g_assert_cmpuint(highres_request.expected_epoch, ==, 5);
+    g_assert_cmpuint(highres_request.edit.revision, ==, revision);
+    g_assert_cmpstr(highres_request.edit.value, ==, "on");
+    g_assert_true(features_poll(page));
+    finish(page, -ECANCELED);
+    g_assert_null(find_text(page->page, "Change saved."));
+    g_assert_nonnull(find_text(page->page, "The feature change was cancelled."));
+
+    gtk_button_clicked(GTK_BUTTON(page->highres_button));
+    highres_state.epoch = highres_admitted_epoch = 6;
+    highres_state.requested = 1;
+    highres_state.periodic = 0;
+    highres_state.pending = 4;
+    finish(page, 0);
+    row = row_at(page, 6);
+    g_assert_nonnull(find_text(row, "Live request: On · Effective: Unverified · Pending CPU acknowledgement"));
+    g_assert_null(find_text(page->page, "Change saved."));
+    g_assert_cmpstr(gtk_button_get_label(GTK_BUTTON(page->highres_button)), ==,
+                    "Turn off for this boot");
+    highres_state.pending = 0;
+    highres_state.one_shot = 4;
+    features_highres_read(page);
+    g_assert_nonnull(find_text(row, "Live request: On · Effective: On"));
+
+    highres_state.can_enable = 0;
+    highres_state.pending = highres_state.periodic = highres_state.clock_fallback = 4;
+    highres_state.one_shot = 0;
+    features_highres_read(page);
+    g_assert_nonnull(find_text(row, "Live request: On · Effective: Off\nHigh-resolution timer unavailable. Clock admission was lost."));
+    g_assert_true(gtk_widget_is_sensitive(page->highres_button));
+
+    ++highres_state.epoch;
+    highres_state.requested = highres_state.pending = highres_state.clock_fallback = 0;
+    gtk_button_clicked(GTK_BUTTON(page->highres_button));
+    g_assert_cmpuint(page->token, ==, 0); /* remote epoch beat local click */
+    row = row_at(page, 6);
+    g_assert_nonnull(find_text(row, "Live request: Off · Effective: Off\nYour live timer change was superseded."));
+    g_assert_false(gtk_widget_is_sensitive(page->highres_button));
+    g_assert_cmpuint(highres_requests, ==, 2);
+    g_assert_cmpuint(requests, ==, boot_requests);
+    gtk_button_clicked(GTK_BUTTON(find_text(row, "Apply after reboot")));
+    g_assert_cmpuint(requests, ==, boot_requests + 1);
+    g_assert_cmpuint(request.index, ==, 7);
+    finish(page, -ECANCELED);
+
+    /* A later successful request can turn a remotely enabled timer off. */
+    ++highres_state.epoch;
+    highres_state.can_enable = 1;
+    highres_state.requested = 1;
+    highres_state.periodic = 0;
+    highres_state.one_shot = 4;
+    features_highres_read(page);
+    gtk_button_clicked(GTK_BUTTON(page->highres_button));
+    g_assert_cmpstr(highres_request.edit.value, ==, "off");
+    g_assert_cmpuint(highres_request.expected_epoch, ==, highres_state.epoch);
+    highres_admitted_epoch = ++highres_state.epoch;
+    highres_state.requested = highres_state.one_shot = 0;
+    highres_state.pending = 4;
+    finish(page, 0);
+    g_assert_nonnull(find_text(row_at(page, 6),
+        "Live request: Off · Effective: Unverified · Pending CPU acknowledgement"));
+    highres_state.pending = 0;
+    highres_state.periodic = 4;
+    features_highres_read(page);
+    g_assert_nonnull(find_text(row_at(page, 6), "Live request: Off · Effective: Off"));
+
+    highres_probe_error = -ENOTSUP;
+    features_highres_read(page);
+    g_assert_nonnull(find_text(row_at(page, 6), "Live timer status unavailable."));
+    g_assert_false(gtk_widget_is_sensitive(page->highres_button));
+    /* Old kernels keep the ordinary reboot control. */
+    highres_probe_error = -ENOSYS;
+    features_reload(page);
+    g_assert_null(page->highres_button);
+    g_assert_nonnull(find_text(row_at(page, 6), "Apply"));
+}
+
 int main(int argc, char **argv)
 {
     gtk_init(&argc, &argv);
@@ -344,6 +465,7 @@ int main(int argc, char **argv)
     /* The package also compiles the actual stack entry points used on Brook. */
     (void)feature_syscall;
     (void)features_selected;
+    test_highres(page);
     gtk_button_clicked(GTK_BUTTON(find_text(row_at(page, 0), "Apply")));
     g_assert_cmpuint(page->token, ==, 77);
     g_object_unref(owner);

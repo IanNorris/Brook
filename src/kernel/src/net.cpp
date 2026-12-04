@@ -8700,7 +8700,7 @@ void DebugHandleCommand(const char* cmd, uint32_t len)
             return;
         }
         const auto result = status ? HighresModeResult::Accepted : SchedulerRequestHighresMode(on);
-        const auto snapshot = ApicHighresModeStatus();
+        const auto snapshot = SchedulerHighresModeStatus();
         BridgeReply reply;
         reply.text("{\"request\":");
         reply.quoted(result == HighresModeResult::Accepted ? "accepted" :
@@ -8715,6 +8715,8 @@ void DebugHandleCommand(const char* cmd, uint32_t len)
         reply.text(","); reply.field("one_shot", snapshot.oneShot);
         reply.text(","); reply.field("pending", snapshot.pending);
         reply.text(","); reply.field("clock_fallback", snapshot.clockFallback);
+        reply.text(",\"can_enable\":"); reply.text(snapshot.canEnable ? "true" : "false");
+        reply.text(",\"can_disable\":"); reply.text(snapshot.canDisable ? "true" : "false");
         reply.text("}\n");
         reply.send();
     }

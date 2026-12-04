@@ -2624,9 +2624,7 @@ template<class Emit> static void BuildFeatureRows(const DesktopBuildFeatures& vi
             while (n < columns && n+1 < sizeof(row) && *value) row[n++] = *value++;
             emit(row, CF::Mono);
         }
-        emit(features::kFlags[view.editingIndex].phase == features::Phase::Runtime
-             ? "Enter to apply now. Esc to cancel."
-             : "Enter to stage for restart. Esc to cancel.", CF::Small);
+        emit("Enter to confirm. Esc to cancel.", CF::Small);
         return;
     }
     emit("[Feature history]", CF::Small);

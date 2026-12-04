@@ -1058,8 +1058,8 @@ void Shell(const std::string& prefix, uint32_t theme, const DesktopMetrics& m) {
             if (index >= features::kFlagCount) std::abort();
             info.features.shown = info.features.editing = true;
             info.features.editingIndex = unsigned(index);
-            std::strcpy(info.features.state, "Image defaults");
-            std::strcpy(info.features.history, "Select a setting to edit.");
+            std::strcpy(info.features.state, "Stage this change for restart.");
+            std::strcpy(info.features.history, "Confirm from the local keyboard.");
             std::memcpy(info.features.proposed, proposal.data(), proposal.size());
             model.buildLayout = ChromeBuildPopupLayoutFor(s, anchor, 256, 552, info);
             model.rect = model.buildLayout.panel;
@@ -1071,7 +1071,7 @@ void Shell(const std::string& prefix, uint32_t theme, const DesktopMetrics& m) {
                 const auto& command = preview.At(j);
                 if (command.op != ChromeOp::Text) continue;
                 std::string_view text = preview.TextAt(command.arg);
-                if (text.substr(0, 14) == "Enter to stage") { finished = true; break; }
+                if (text == "Enter to confirm. Esc to cancel.") { finished = true; break; }
                 if (!started && text.substr(0, 10) == "sample-app") started = true;
                 if (started) paintedValue += text;
             }
@@ -1080,23 +1080,33 @@ void Shell(const std::string& prefix, uint32_t theme, const DesktopMetrics& m) {
             constexpr std::string_view liveFlag = "nv-drm-gpu-stats";
             const auto runtimeIndex = features::Lookup({liveFlag.data(), liveFlag.size()});
             if (runtimeIndex >= features::kFlagCount) std::abort();
-            info.features.editingIndex = unsigned(runtimeIndex);
-            std::strcpy(info.features.history, "F2 restores previous value for review.");
-            std::strcpy(info.features.proposed, "off");
-            model.buildLayout = ChromeBuildPopupLayoutFor(s, layout.build, screenW, screenH - m.taskbar(), info);
-            model.rect = model.buildLayout.panel;
-            auto livePreview = ChromeListOn(storage);
-            RenderSnapshot(model, s, livePreview);
-            bool applyNow = false, undo = false;
-            for (unsigned j = 0; j < livePreview.Count(); ++j) {
-                const auto& command = livePreview.At(j);
-                if (command.op != ChromeOp::Text) continue;
-                const std::string_view text = livePreview.TextAt(command.arg);
-                if (text.substr(0, 14) == "Enter to stage") std::abort();
-                applyNow |= text.substr(0, 19) == "Enter to apply now.";
-                undo |= text.substr(0, 26) == "F2 restores previous value";
-            }
-            if (!applyNow || !undo) std::abort();
+            const auto checkConfirmation = [&](unsigned flagIndex, const char* action) {
+                info.features.editingIndex = flagIndex;
+                std::strcpy(info.features.state, action);
+                std::strcpy(info.features.proposed, "off");
+                model.buildLayout = ChromeBuildPopupLayoutFor(s, layout.build, screenW, screenH - m.taskbar(), info);
+                model.rect = model.buildLayout.panel;
+                auto confirmation = ChromeListOn(storage);
+                RenderSnapshot(model, s, confirmation);
+                bool actionShown = false, localKeyboard = false, enterShown = false;
+                for (unsigned j = 0; j < confirmation.Count(); ++j) {
+                    const auto& command = confirmation.At(j);
+                    if (command.op != ChromeOp::Text) continue;
+                    const std::string_view text = confirmation.TextAt(command.arg);
+                    if (text.substr(0, 14) == "Enter to stage" || text.substr(0, 18) == "Enter to apply now") std::abort();
+                    actionShown |= text == action;
+                    localKeyboard |= text == "Confirm from the local keyboard.";
+                    enterShown |= text == "Enter to confirm. Esc to cancel.";
+                }
+                if (!actionShown || !localKeyboard || !enterShown) std::abort();
+            };
+            checkConfirmation(unsigned(index), "Stage this change for restart.");
+            checkConfirmation(unsigned(runtimeIndex), "Apply this change now.");
+            constexpr std::string_view timerFlag = "highres-deadline";
+            const auto timerIndex = features::Lookup({timerFlag.data(), timerFlag.size()});
+            if (timerIndex >= features::kFlagCount) std::abort();
+            checkConfirmation(unsigned(timerIndex), "Apply for this boot only.");
+            checkConfirmation(unsigned(timerIndex), "Stage this change for restart.");
             info = {};
 
             info.features.shown = info.features.archive.open = true;

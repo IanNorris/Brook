@@ -51,7 +51,10 @@ bool SchedulerHighresClockFallback(uint32_t cpu);
 void SchedulerHighresDispatchIdle(uint32_t cpu);
 #if defined(BROOK_HIGHRES_TRANSIENT)
 enum class HighresModeResult : uint8_t;
-HighresModeResult SchedulerRequestHighresMode(bool on);
+struct HighresModeStatus;
+HighresModeResult SchedulerRequestHighresMode(bool on, const uint64_t* expectedEpoch = nullptr,
+                                             uint64_t* admittedEpoch = nullptr);
+HighresModeStatus SchedulerHighresModeStatus();
 #endif
 
 // Like SchedulerBlockInterruptible, but a pending ordinary signal does not

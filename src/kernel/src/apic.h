@@ -55,7 +55,7 @@ bool ApicHighresDeadlinesEnabled();
 bool ApicReadHighresLocalClock(uint64_t& now);
 void ApicAdvanceHighresDeadline(uint64_t deadline);
 #if defined(BROOK_HIGHRES_TRANSIENT)
-enum class HighresModeResult : uint8_t { Accepted, Busy, Unavailable };
+enum class HighresModeResult : uint8_t { Accepted, Busy, Unavailable, Stale };
 struct HighresModeStatus {
     uint64_t epoch;
     bool requested;
@@ -64,9 +64,12 @@ struct HighresModeStatus {
     uint32_t oneShot;
     uint32_t pending;
     uint32_t clockFallback;
+    bool canEnable;
+    bool canDisable;
 };
 HighresModeStatus ApicHighresModeStatus();
-HighresModeResult ApicRequestHighresModeLocked(bool on);
+HighresModeResult ApicRequestHighresModeLocked(bool on, const uint64_t* expectedEpoch,
+                                             uint64_t* admittedEpoch);
 #endif
 
 

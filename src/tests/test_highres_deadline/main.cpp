@@ -110,6 +110,14 @@ int main()
 
     const auto on = HighresModeRequest(7, true);
     const auto off = HighresModeRequest(8, false);
+    const uint64_t bootEpoch = 0, firstEpoch = 7, replacedEpoch = 8;
+    assert(HighresModeMatches(HighresModeRequest(0, true), &bootEpoch));
+    assert(HighresModeMatches(on, &firstEpoch));
+    assert(!HighresModeMatches(off, &firstEpoch)); // bridge replaced the local intent
+    assert(HighresModeMatches(off, &replacedEpoch) && HighresModeMatches(off, nullptr));
+    assert(HighresModeNext(on, true) == on && HighresModeNext(off, false) == off);
+    assert(HighresModeNext(on, false) == off);
+    assert(HighresModeNext(off, true) == HighresModeRequest(9, true)); // no stale on ACK
     HighresModeTotals acks{};
     acks.Observe(off, HighresModeAck(on, HighresTimerMode::OneShot));
     acks.Observe(off, HighresModeAck(off, HighresTimerMode::Periodic));

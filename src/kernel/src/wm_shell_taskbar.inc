@@ -872,8 +872,10 @@ static bool WmCatalogPopupKey(const InputEvent& event)
 struct WmFeatureEdit {
     BrookFeatureEdit request;
     uint64_t token, owner, deadline, visibleAfter;
+    uint64_t highresExpectedEpoch;
     char effective[NvRuntimeFeatureValueSize];
-    bool visible, cancelled, committing, durableGlass;
+    FeatureEditKind kind;
+    bool visible, cancelled, committing;
 };
 
 static SpinLock g_featureEditLock;
@@ -943,19 +945,21 @@ int WmReadFeatureHistory(uint64_t archiveIndex, BrookFeatureHistory& view)
     return result == -2 && !page.count ? 0 : result;
 }
 
-static void WmCompleteFeatureEdit(const WmFeatureEdit& edit, int result, uint64_t glassId=0)
+static void WmCompleteFeatureEdit(const WmFeatureEdit& edit, int result, uint64_t admission=0)
 {
     SpinLockAcquire(&g_featureEditLock);
-    g_featureCompletion = {edit.owner,edit.token,glassId,result};
+    g_featureCompletion = {edit.owner,edit.token,admission,result,edit.kind};
     g_featureRequest = {};
     SpinLockRelease(&g_featureEditLock);
 }
 
-int64_t WmRequestFeatureEdit(uint64_t owner, const BrookFeatureEdit& edit, bool durableGlass)
+int64_t WmRequestFeatureEdit(uint64_t owner,const BrookFeatureEdit& edit,FeatureEditKind kind,
+                             const uint64_t* highresEpoch)
 {
     using namespace features;
     if (edit.index >= kFlagCount || edit.reset > 1 ||
-        (durableGlass && (edit.reset || !BootFeatureGlassControl(edit.index)))) return -22;
+        (kind==FeatureEditKind::HighresLive) != (highresEpoch!=nullptr) ||
+        (kind==FeatureEditKind::GlassKeep && (edit.reset || !BootFeatureGlassControl(edit.index)))) return -22;
     BrookUpdateSize length = 0;
     while (length < sizeof(edit.value) && edit.value[length]) ++length;
     if (length == sizeof(edit.value)) return -22;
@@ -967,6 +971,17 @@ int64_t WmRequestFeatureEdit(uint64_t owner, const BrookFeatureEdit& edit, bool 
     BootFeatureDescribe(status, edit.index, row);
     if (row.revision != edit.revision || status.journal.revision != edit.revision) return -116;
     if (!(row.flags & BROOK_FEATURE_EDITABLE)) return -95;
+    if (highresEpoch) {
+#if defined(BROOK_HIGHRES_TRANSIENT)
+        constexpr char name[] = BROOK_FEATURE_HIGHRES_NAME;
+        if (edit.index != Lookup({name, sizeof(name) - 1}) || edit.reset) return -22;
+        const auto live = SchedulerHighresModeStatus();
+        if (live.epoch != *highresEpoch) return -116;
+        if (!strcmp(edit.value, "on") ? !live.canEnable : !live.canDisable) return -95;
+#else
+        return -95;
+#endif
+    }
     SpinLockAcquire(&g_featureEditLock);
     if (g_featureRequest.token) {
         SpinLockRelease(&g_featureEditLock);
@@ -978,7 +993,8 @@ int64_t WmRequestFeatureEdit(uint64_t owner, const BrookFeatureEdit& edit, bool 
     request.token = ++g_nextFeatureToken;
     const auto token = request.token;
     request.request = edit;
-    request.durableGlass = durableGlass;
+    request.kind = kind;
+    if (highresEpoch) request.highresExpectedEpoch = *highresEpoch;
     request.deadline = ApicTickCount() + 30000;
     if (row.application == BROOK_FEATURE_LIVE)
         WmStrCopy(request.effective, row.applied, sizeof(request.effective));
@@ -988,11 +1004,12 @@ int64_t WmRequestFeatureEdit(uint64_t owner, const BrookFeatureEdit& edit, bool 
     return token;
 }
 
-int WmFeatureEditResult(uint64_t owner, uint64_t token, uint64_t* glassId)
+int WmFeatureEditResult(uint64_t owner,uint64_t token,FeatureEditKind kind,uint64_t* admission)
 {
     SpinLockAcquire(&g_featureEditLock);
-    const int result = g_featureCompletion.Matches(owner,token)
-        ? g_featureCompletion.Read(glassId) : token && token == g_featureRequest.token && owner == g_featureRequest.owner
+    const int result = g_featureCompletion.Matches(owner,token) && g_featureCompletion.kind==kind
+        ? g_featureCompletion.Read(admission) :
+          token && token==g_featureRequest.token && owner==g_featureRequest.owner && g_featureRequest.kind==kind
         ? -115 : -2;
     SpinLockRelease(&g_featureEditLock);
     return result;
@@ -1055,11 +1072,32 @@ static void WmStageFeatureWorker(void*)
 {
     const auto write = g_featureWrite;
     const auto& edit = write.request;
-    uint64_t glassId=0;
-    const int result = BootStickStageLocalFeature(edit.revision, edit.index,
-        edit.reset ? nullptr : edit.value, unsigned(strlen(edit.value)),
-        write.effective[0] ? write.effective : nullptr, write.durableGlass ? &glassId : nullptr);
-    WmCompleteFeatureEdit(write, result, glassId);
+    uint64_t admission = 0;
+    int result;
+    if (write.kind==FeatureEditKind::HighresLive) {
+#if defined(BROOK_HIGHRES_TRANSIENT)
+        const auto status = BootFeaturesStatus();
+        BrookFeatureRow row{};
+        BootFeatureDescribe(status, edit.index, row);
+        if (row.revision != edit.revision || status.journal.revision != row.revision) result = -116;
+        else if (SessionLocked() || !(row.flags & BROOK_FEATURE_EDITABLE)) result = -95;
+        else {
+            const auto mode = SchedulerRequestHighresMode(!strcmp(edit.value, "on"),
+                &write.highresExpectedEpoch, &admission);
+            result = mode == HighresModeResult::Accepted ? 0 :
+                     mode == HighresModeResult::Stale ? -116 :
+                     mode == HighresModeResult::Busy ? -16 : -95;
+        }
+#else
+        result = -95;
+#endif
+    } else {
+        result = BootStickStageLocalFeature(edit.revision, edit.index,
+            edit.reset ? nullptr : edit.value, unsigned(strlen(edit.value)),
+            write.effective[0] ? write.effective : nullptr,
+            write.kind==FeatureEditKind::GlassKeep ? &admission : nullptr);
+    }
+    WmCompleteFeatureEdit(write, result, admission);
     CompositorMarkDirty();
     CompositorWake();
 }
@@ -1100,8 +1138,10 @@ static void WmBuildFeatureInfo(DesktopBuildFeatures& view)
     if (!edit.token) return;
     view.shown = view.editing = true;
     view.editingIndex = edit.request.index;
-    WmStrCopy(view.state, edit.durableGlass ? "Keep only after the renderer acknowledges."
-                                             : "Review the requested change.", sizeof(view.state));
+    WmStrCopy(view.state, edit.kind==FeatureEditKind::HighresLive ? "Apply for this boot only." :
+        edit.kind==FeatureEditKind::GlassKeep ? "Keep only after the renderer acknowledges." :
+        features::kFlags[view.editingIndex].phase==features::Phase::Runtime ?
+        "Apply this change now." : "Stage this change for restart.", sizeof(view.state));
     WmStrCopy(view.history, "Confirm from the local keyboard.", sizeof(view.history));
     WmStrCopy(view.proposed, edit.request.reset ? "Reset to image default" : edit.request.value,
               sizeof(view.proposed));

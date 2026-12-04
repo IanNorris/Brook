@@ -12,10 +12,13 @@ typedef struct {
     unsigned glass_poll;
     int64_t glass_error, reconcile_error;
     gboolean glass_trial, glass_supported, glass_confirmation, reconciling, destroyed;
+    GtkWidget *highres_status_label, *highres_button;
+    BrookFeatureHighresStatus highres;
     uint64_t token, history_index;
-    unsigned poll;
+    BrookFeatureHighresAdmission highres_admission;
+    unsigned poll, highres_poll, highres_index;
     int64_t error;
-    gboolean submitted;
+    gboolean submitted, highres_confirmation, highres_tracking, highres_editable;
     FeatureCall call;
 } FeaturesPage;
 
@@ -182,29 +185,96 @@ static void features_glass_check(GtkButton *button, gpointer data)
     g_object_unref(task);
 }
 
+static gboolean features_highres_read(gpointer data)
+{
+    FeaturesPage *page = data;
+    BrookFeatureHighresStatus state = {0};
+    if (!page->highres_button) return G_SOURCE_CONTINUE;
+    const long result = page->call(BROOK_FEATURE_HIGHRES_STATUS, page->highres_index,
+                                  &state, sizeof(state));
+    if (result) {
+        gtk_label_set_text(GTK_LABEL(page->highres_status_label), "Live timer status unavailable.");
+        gtk_widget_set_sensitive(page->highres_button, FALSE);
+        return G_SOURCE_CONTINUE;
+    }
+    page->highres = state;
+    const gboolean effective_on = state.participants && state.one_shot == state.participants &&
+        !state.pending && !state.clock_fallback && state.can_enable;
+    const gboolean effective_off = state.participants && state.periodic == state.participants;
+    const char *notice = "";
+    if (page->highres_tracking && state.epoch != page->highres_admission.epoch)
+        notice = "\nYour live timer change was superseded.";
+    else if (state.requested && (state.clock_fallback || !state.can_enable))
+        notice = "\nHigh-resolution timer unavailable. Clock admission was lost.";
+    else if (!state.requested && !state.can_enable)
+        notice = "\nHigh-resolution timer unavailable on this boot.";
+    char *text = g_strdup_printf("Live request: %s · Effective: %s%s%s",
+        state.requested ? "On" : "Off",
+        effective_on ? "On" : effective_off ? "Off" : "Unverified",
+        state.pending && !(state.requested && (state.clock_fallback || !state.can_enable)) ?
+            " · Pending CPU acknowledgement" : "", notice);
+    gtk_label_set_text(GTK_LABEL(page->highres_status_label), text);
+    g_free(text);
+    gtk_button_set_label(GTK_BUTTON(page->highres_button),
+        state.requested ? "Turn off for this boot" : "Turn on for this boot");
+    gtk_widget_set_sensitive(page->highres_button, page->highres_editable && !page->token && !page->reconciling &&
+        (state.requested ? state.can_disable : state.can_enable && !state.pending));
+    return G_SOURCE_CONTINUE;
+}
+
 static gboolean features_poll(gpointer data)
 {
     FeaturesPage *page = data;
-    BrookGlassFeatureAdmission admission = {0};
-    const gboolean glass = page->glass_confirmation;
-    long result = glass ?
-        page->call(BROOK_FEATURE_GLASS_KEEP_RESULT, page->token, &admission, sizeof(admission)) :
-        page->call(BROOK_FEATURE_RESULT, page->token, NULL, 0);
+    BrookGlassFeatureAdmission glassAdmission = {0};
+    BrookFeatureHighresAdmission highresAdmission = {0};
+    const gboolean glass = page->glass_confirmation, highres = page->highres_confirmation;
+    long result = glass ? page->call(BROOK_FEATURE_GLASS_KEEP_RESULT, page->token,
+                                    &glassAdmission, sizeof(glassAdmission)) :
+                  highres ? page->call(BROOK_FEATURE_HIGHRES_RESULT, page->token,
+                                       &highresAdmission, sizeof(highresAdmission)) :
+                            page->call(BROOK_FEATURE_RESULT, page->token, NULL, 0);
     if (result == -EINPROGRESS) return G_SOURCE_CONTINUE;
     page->poll = 0;
     page->token = 0;
-    page->glass_confirmation = FALSE;
+    page->glass_confirmation = page->highres_confirmation = FALSE;
     if (glass && !result) {
-        if (!admission.id) result = -EIO;
+        if (!glassAdmission.id) result = -EIO;
         else {
-            page->glass_id = admission.id;
+            page->glass_id = glassAdmission.id;
             page->reconcile_error = 0;
         }
+    } else if (highres && !result) {
+        page->highres_admission = highresAdmission;
+        page->highres_tracking = TRUE;
     }
     page->error = result;
-    page->submitted = !glass && result == 0;
+    page->submitted = !glass && !highres && result == 0;
     features_reload(page);
     return G_SOURCE_REMOVE;
+}
+
+static void feature_highres_submit(GtkButton *button, gpointer data)
+{
+    (void)button;
+    FeatureEditor *editor = data;
+    FeaturesPage *page = editor->page;
+    if (page->token) return;
+    BrookFeatureHighresRequest request = {.expected_epoch = page->highres.epoch,
+        .edit = {.revision = editor->state.revision, .index = editor->state.index}};
+    g_strlcpy(request.edit.value, page->highres.requested ? "off" : "on",
+              sizeof(request.edit.value));
+    const long token = page->call(BROOK_FEATURE_HIGHRES_REQUEST, 0, &request, sizeof(request));
+    if (token <= 0) {
+        page->error = token ? token : -EIO;
+        page->submitted = FALSE;
+        features_reload(page);
+        return;
+    }
+    page->token = (uint64_t)token;
+    page->highres_confirmation = TRUE;
+    gtk_label_set_text(GTK_LABEL(page->activity), "Review the Brook confirmation and press Enter or Esc.");
+    gtk_widget_set_sensitive(page->rows, FALSE);
+    page->poll = g_timeout_add(150, features_poll, page);
 }
 
 static void feature_submit(GtkButton *button, gpointer data)
@@ -259,6 +329,9 @@ static const char *feature_badge(const BrookFeatureRow *state, char label[64])
 
 static void feature_add_row(FeaturesPage *page, const BrookFeatureRow *state)
 {
+    BrookFeatureHighresStatus live = {0};
+    const gboolean has_live = !strcmp(state->name, BROOK_FEATURE_HIGHRES_NAME) &&
+        page->call(BROOK_FEATURE_HIGHRES_STATUS, state->index, &live, sizeof(live)) == 0;
     GtkWidget *entry = gtk_box_new(GTK_ORIENTATION_VERTICAL, 5);
     gtk_box_pack_start(GTK_BOX(page->rows), entry, FALSE, FALSE, 0);
     GtkWidget *header = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 10);
@@ -275,7 +348,9 @@ static void feature_add_row(FeaturesPage *page, const BrookFeatureRow *state)
     const gboolean image_known = (state->flags & BROOK_FEATURE_IMAGE_DEFAULT) != 0;
     const char *value = requested ? state->requested : applied ? state->applied :
                         image_known ? state->image_default : state->registry_default;
-    char *details = g_strdup_printf("Default %s\nRequested %s · Applied %s",
+    char *details = g_strdup_printf(has_live ?
+        "Default %s\nBoot request: %s · Applied at boot: %s" :
+        "Default %s\nRequested %s · Applied %s",
         image_known ? feature_value(state->image_default) : "unreported",
         requested ? feature_value(state->requested) : "image default",
         applied ? feature_value(state->applied) : "unreported");
@@ -331,7 +406,7 @@ static void feature_add_row(FeaturesPage *page, const BrookFeatureRow *state)
     const gboolean glass_capable = page->glass_trial && page->glass_supported &&
         (state->flags & BROOK_FEATURE_GLASS_KEEP_CAPABLE);
     GtkWidget *reset = gtk_button_new_with_label("Reset");
-    GtkWidget *apply = gtk_button_new_with_label(glass_capable ? "Apply after reboot" : "Apply");
+    GtkWidget *apply = gtk_button_new_with_label((glass_capable || has_live) ? "Apply after reboot" : "Apply");
     if (glass_capable) {
         GtkWidget *live = gtk_button_new_with_label("Apply live (trial)");
         gtk_box_pack_end(GTK_BOX(actions), live, FALSE, FALSE, 0);
@@ -345,6 +420,16 @@ static void feature_add_row(FeaturesPage *page, const BrookFeatureRow *state)
     g_signal_connect(reset, "clicked", G_CALLBACK(feature_submit), editor);
     gtk_widget_set_sensitive(actions, (state->flags & BROOK_FEATURE_EDITABLE) != 0);
     gtk_widget_set_sensitive(reset, requested);
+    if (has_live) {
+        page->highres_index = state->index;
+        page->highres_editable = (state->flags & BROOK_FEATURE_EDITABLE) != 0;
+        page->highres_status_label = feature_label("", "muted");
+        page->highres_button = gtk_button_new_with_label("");
+        g_signal_connect(page->highres_button, "clicked", G_CALLBACK(feature_highres_submit), editor);
+        gtk_box_pack_start(GTK_BOX(entry), page->highres_status_label, FALSE, FALSE, 0);
+        gtk_box_pack_start(GTK_BOX(entry), page->highres_button, FALSE, FALSE, 0);
+        features_highres_read(page);
+    }
     gtk_box_pack_start(GTK_BOX(entry), gtk_separator_new(GTK_ORIENTATION_HORIZONTAL), FALSE, FALSE, 5);
 }
 
@@ -369,6 +454,7 @@ static void features_history_open(GtkButton *button, gpointer data)
 
 static void features_reload(FeaturesPage *page)
 {
+    page->highres_status_label = page->highres_button = NULL;
     GList *children = gtk_container_get_children(GTK_CONTAINER(page->rows));
     for (GList *item = children; item; item = item->next) gtk_widget_destroy(item->data);
     g_list_free(children);
@@ -425,8 +511,24 @@ static void features_page_free(gpointer data)
     FeaturesPage *page = data;
     if (page->poll) g_source_remove(page->poll);
     if (page->glass_poll) g_source_remove(page->glass_poll);
+    if (page->highres_poll) g_source_remove(page->highres_poll);
     if (page->token) page->call(BROOK_FEATURE_CANCEL, page->token, NULL, 0);
     g_free(page);
+}
+
+static void features_highres_map(GtkWidget *widget, gpointer data)
+{
+    (void)widget;
+    FeaturesPage *page = data;
+    if (!page->highres_poll) page->highres_poll = g_timeout_add(250, features_highres_read, page);
+}
+
+static void features_highres_unmap(GtkWidget *widget, gpointer data)
+{
+    (void)widget;
+    FeaturesPage *page = data;
+    if (page->highres_poll) g_source_remove(page->highres_poll);
+    page->highres_poll = 0;
 }
 
 static void features_page_destroyed(GtkWidget *widget, gpointer data)
@@ -436,7 +538,8 @@ static void features_page_destroyed(GtkWidget *widget, gpointer data)
     page->destroyed = TRUE;
     if (page->poll) g_source_remove(page->poll);
     if (page->glass_poll) g_source_remove(page->glass_poll);
-    page->poll = page->glass_poll = 0;
+    if (page->highres_poll) g_source_remove(page->highres_poll);
+    page->poll = page->glass_poll = page->highres_poll = 0;
     if (page->token) page->call(BROOK_FEATURE_CANCEL, page->token, NULL, 0);
     page->token = 0;
 }
@@ -449,6 +552,8 @@ static FeaturesPage *features_page_new(FeatureCall call, gboolean glass_trial)
     page->page = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
     g_object_set_data_full(G_OBJECT(page->page), "features-page", page, features_page_free);
     g_signal_connect(page->page, "destroy", G_CALLBACK(features_page_destroyed), page);
+    g_signal_connect(page->page, "map", G_CALLBACK(features_highres_map), page);
+    g_signal_connect(page->page, "unmap", G_CALLBACK(features_highres_unmap), page);
     GtkWidget *scroll = gtk_scrolled_window_new(NULL, NULL);
     gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(scroll), GTK_POLICY_NEVER, GTK_POLICY_AUTOMATIC);
     gtk_box_pack_start(GTK_BOX(page->page), scroll, TRUE, TRUE, 0);
