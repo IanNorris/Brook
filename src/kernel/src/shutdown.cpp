@@ -221,6 +221,7 @@ int FinalSync() {
 #endif
     if(!error){error=WritableDesktopFinalSync();KPrintf("shutdown: final sync writable-desktop=%d\n",error);}
     error=UsbSystemFinalSync(error);
+    KPrintf("shutdown: final storage completion=%d\n",error);
     return error;
 }
 void FinishSync(int index,int error) {

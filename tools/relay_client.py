@@ -63,7 +63,8 @@ def command_operation(command):
     if len(words) >= 4 and words[:2] == ["bridge", "guard"]:
         words = words[3:]
     op = " ".join(words)
-    if op in ("bridge hardware caps", "bridge job caps", "bridge ui caps", "bridge status"):
+    if op in ("bridge hardware caps", "bridge job caps", "bridge ui caps", "bridge status",
+              "bridge hardware tpm info"):
         return "status"
     if op in ("bridge stats", "audio stats", "thermal status", "thermal history",
               "thermal graph", "thermal power"):

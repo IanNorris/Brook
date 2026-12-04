@@ -4,6 +4,14 @@ from bridge_relay import RelayAgent, RelayLeases
 
 
 class RelayLeasesTest(unittest.TestCase):
+    def test_tpm_info_is_the_only_read_only_tpm_command(self):
+        from relay_client import command_operation
+
+        self.assertEqual(command_operation("bridge hardware tpm info"), "status")
+        self.assertEqual(command_operation("bridge guard fixture bridge hardware tpm info"), "status")
+        self.assertEqual(command_operation("bridge hardware tpm info unexpected"), "command")
+        self.assertEqual(command_operation("bridge hardware tpm shutdown"), "command")
+
     def setUp(self):
         self.time = 0
         self.leases = RelayLeases(["rtx"], lambda: self.time)
