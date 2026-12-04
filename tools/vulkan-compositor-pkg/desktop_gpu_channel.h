@@ -40,6 +40,7 @@ static struct brook_frame_stamps g_glassStamps=BROOK_FRAME_STAMPS_INIT("glass","
  * first selection. */
 struct DesktopGpuOffer {struct BrookGpuWindowPacket packet;int buffer,fence,state;uint64_t frame,receivedNs;
     uint64_t uses[DESKTOP_GPU_OFFER_USES];int current,notify,failed,retire,scanoutHeld;
+    uint64_t nvScanoutToken;
     unsigned layers;struct BrookGpuWindowLayer layer[BROOK_GPU_WINDOW_LAYERS_MAX];
     int extraBuffer[BROOK_GPU_WINDOW_LAYERS_MAX-1],extraFence[BROOK_GPU_WINDOW_LAYERS_MAX-1];
     int fenceReady,latchArmed,latchCounted;uint64_t latchDeferNs;};

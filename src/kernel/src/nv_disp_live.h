@@ -8,6 +8,8 @@
 struct BrookGpuNvFlipLog;
 struct BrookGpuNvVblankPhase;
 struct BrookGpuNvVblankClock;
+struct BrookGpuNvDirectStatus;
+struct BrookGpuNvDirectPolicy;
 
 namespace brook {
 // Handles "bridge hardware nv-disp <verb>"; false if the command is not ours.
@@ -60,6 +62,13 @@ void NvDispSetCpuScanoutBlocked(bool blocked);
 uint64_t NvDispCpuScanoutRefused();
 bool NvGlassIsSecondary(const OutputBackendOps* backend);
 bool NvGlassRetainedCurrent(uint32_t head,uint64_t owner,uint64_t display,uint64_t serial);
+bool NvGlassDirectAvailable();
+struct NvGlassClientUpdate { uint64_t owner, display, offer, modifier; };
+bool NvGlassDirectRetained(uint32_t head, const NvGlassClientUpdate& client);
+int64_t NvGlassDirectPresent(uint32_t head, void* prime, uint32_t stride, const OutputRect& rect,
+                             const NvGlassClientUpdate& client);
+int64_t NvGlassDirectStatus(uint64_t owner, struct ::BrookGpuNvDirectStatus& status);
+int64_t NvGlassDirectPolicy(int mode, uint64_t observer, uint64_t display, struct ::BrookGpuNvDirectPolicy& status);
 // Frame stamps: copy the head's flip-completion records after log.cursor (see
 // BROOK_GPU_HANDOFF_NV_FLIP_LOG). -11 when the nv-aux lock stays busy, -22 bad head.
 int64_t NvGlassFlipLog(struct ::BrookGpuNvFlipLog& log);
@@ -67,7 +76,9 @@ int64_t NvGlassVblankPhase(struct ::BrookGpuNvVblankPhase& phase,
                            const struct ::BrookGpuNvVblankClock* clock = nullptr);
 int64_t NvGlassPresent(uint32_t head, void* prime, uint32_t width, uint32_t height,
                        uint32_t stride, const OutputRect& rect, uint64_t epoch, bool fullscreenCopy,
-                       const NvGlassDamageUpdate* damage,uint64_t fullscreenModifier,uint64_t policyMarker=0,uint64_t policyMaterial=0);
+                       const NvGlassDamageUpdate* damage,uint64_t fullscreenModifier,
+                       uint64_t policyMarker,uint64_t policyMaterial,
+                       uint64_t owner,uint64_t display,uint64_t replacementGeneration);
 // Sample the completed head-0 front, which may predate a queued flip. Set
 // the epoch when it really came from Glass. A null destination only probes it.
 bool NvGlassReadFront(uint32_t* pixels, uint32_t width, uint32_t height, uint64_t* epoch);

@@ -631,6 +631,9 @@ static struct {
     struct BrookGpuGlassLatchAck latchAck;
     struct BrookGpuClientScanoutStatus status;
     struct BrookGpuClientScanoutPresent request;
+    struct BrookGpuNvDirectStatus nvStatus;
+    struct BrookGpuNvDirectPolicy nvPolicy;
+    struct BrookGpuNvDirectPresent nvRequest;
 } clientQa;
 int fake_ioctl(int fd,unsigned long request,...){
     va_list ap;va_start(ap,request);void *arg=va_arg(ap,void*);va_end(ap);
@@ -663,6 +666,18 @@ static long client_scanout_qa_syscall(long op,long arg){
     case BROOK_GPU_HANDOFF_CLIENT_SCANOUT_LEAVE:
         assert(!arg);
         ++clientQa.leaves;
+        return 0;
+    case BROOK_GPU_HANDOFF_NV_DIRECT_POLICY:
+        if(clientQa.policyError)return fail(-clientQa.policyError);
+        *(struct BrookGpuNvDirectPolicy *)arg=clientQa.nvPolicy;
+        return 0;
+    case BROOK_GPU_HANDOFF_NV_DIRECT_STATUS:
+        if(clientQa.failStatus)return fail(-EIO);
+        *(struct BrookGpuNvDirectStatus *)arg=clientQa.nvStatus;
+        return 0;
+    case BROOK_GPU_HANDOFF_NV_DIRECT_PRESENT:
+        clientQa.nvRequest=*(const struct BrookGpuNvDirectPresent *)arg;
+        ++clientQa.requests;
         return 0;
     default:return fail(-ENOSYS);
     }
@@ -804,6 +819,82 @@ static int client_scanout_qa(void){
     puts("HOST_CLIENT_SCANOUT_PASS");
     return 0;
 }
+
+static int nv_direct_scanout_qa(void){
+    clientQa.enabled=1;
+    g_nvDirectProvisioned=1;
+    clientQa.nvPolicy=(struct BrookGpuNvDirectPolicy){
+        .version=BROOK_GPU_NV_DIRECT_POLICY_VERSION,.phase=BROOK_GPU_NV_DIRECT_ON,.generation=1};
+    nv_direct_poll();
+    assert(g_nvDirectScanout && !g_nvDirectReplacement);
+    K.win[1]=(struct FakeWindow){.live=1,.window=2,.incarnation=7};K.count=1;K.order[0]=1;
+    int peers[2];
+    assert(!socketpair(AF_UNIX,SOCK_SEQPACKET|SOCK_NONBLOCK,0,peers));
+    g_gpuChannel.listener=-1;g_gpuChannel.peer=peers[0];
+    for(unsigned i=0;i<DESKTOP_GPU_OFFERS;++i)g_gpuChannel.offers[i].buffer=g_gpuChannel.offers[i].fence=-1;
+    const uint64_t first=desktop_gpu_channel_begin_frame(&g_gpuChannel);
+    struct DesktopGpuOffer *a=client_scanout_qa_offer(0,101,first,1);
+    struct BrookGpuNvFullscreenHeadCopy head={.copy={.providerSocket=peers[0],.primeFd=a->buffer,
+        .window=2,.incarnation=7,.width=640,.height=384,.stride=2560},.output=0,.baseline=24};
+    const uint64_t modifier=BROOK_DRM_MOD_NV_TURING_BLOCK(5);
+    assert(nv_direct_present(a,first,&head,modifier) && a->scanoutHeld);
+    const uint64_t token=g_nvDirect.token;
+    assert(token!=first && clientQa.nvRequest.offer==token && clientQa.nvRequest.fenceFd==a->fence);
+    assert(clientQa.nvRequest.modifier==modifier && clientQa.nvRequest.head.baseline==24);
+    /* A synchronous sibling present can finish its frame first. */
+    desktop_gpu_channel_presented(&g_gpuChannel,first);
+    desktop_gpu_channel_finish(&g_gpuChannel,first);
+    client_scanout_qa_reply(peers[1],0,0);
+    clientQa.nvStatus.heads[0].held[0]=clientQa.nvStatus.heads[0].armed=token;
+    nv_direct_poll();
+    client_scanout_qa_reply(peers[1],0,0);
+    assert(g_nvDirect.pending==token && a->scanoutHeld);
+    clientQa.nvStatus.heads[0].armed=0;clientQa.nvStatus.heads[0].front=token;
+    nv_direct_poll();
+    client_scanout_qa_reply(peers[1],BROOK_GPU_WINDOW_PRESENTED,first);
+    assert(!g_nvDirect.pending && a->scanoutHeld);
+    clientQa.nvPolicy.phase=BROOK_GPU_NV_DIRECT_DRAINING;
+    clientQa.nvPolicy.generation=2;
+    g_nvDirectPolicyNextNs=0;
+    nv_direct_poll();
+    assert(!g_nvDirectScanout && g_nvDirectReplacement==2 && a->scanoutHeld);
+    clientQa.policyError=EAGAIN;
+    nv_direct_poll();
+    assert(!g_nvDirectScanout && g_nvDirectReplacement==2 && a->scanoutHeld);
+    clientQa.policyError=0;
+    a->retire=1;
+    desktop_gpu_channel_finish(&g_gpuChannel,first);
+    clientQa.nvStatus.heads[0].front=0; // retirement still owns the bytes
+    nv_direct_poll();
+    client_scanout_qa_reply(peers[1],0,0);
+    assert(a->scanoutHeld);
+    clientQa.failStatus=1;
+    nv_direct_poll();
+    assert(a->scanoutHeld);
+    clientQa.failStatus=0;clientQa.nvStatus.heads[0].held[0]=0;
+    nv_direct_poll();
+    client_scanout_qa_reply(peers[1],BROOK_GPU_WINDOW_SAFE,first);
+    assert(!g_nvDirectHeld);
+    clientQa.nvPolicy.phase=BROOK_GPU_NV_DIRECT_OFF;
+    nv_direct_poll();
+    assert(!g_nvDirectReplacement && !g_nvDirectScanout);
+    clientQa.nvPolicy.phase=BROOK_GPU_NV_DIRECT_ON;
+    clientQa.nvPolicy.generation=3;
+    g_nvDirectPolicyNextNs=0;
+    nv_direct_poll();
+    assert(g_nvDirectScanout);
+    clientQa.nvPolicy.version=0;
+    g_nvDirectPolicyNextNs=0;
+    nv_direct_poll();
+    assert(!g_nvDirectScanout && !g_nvDirectReplacement);
+    clientQa.policyError=ENOSYS;
+    g_nvDirectPolicyNextNs=0;
+    nv_direct_poll();
+    assert(!g_nvDirectScanout && !g_nvDirectReplacement && g_nvDirectPolicyUnsupported);
+    desktop_gpu_channel_close(&g_gpuChannel);close(peers[1]);
+    puts("HOST_NV_DIRECT_SCANOUT_PASS");
+    return 0;
+}
 static int nv_timing_rate_qa(void)
 {
     // At 60 Hz a five-second report retains all 300 samples.
@@ -932,6 +1023,7 @@ int main(int argc,char **argv){
     if(argc==2 && !strcmp(argv[1],"--nv-timing-rate-qa"))return nv_timing_rate_qa();
     if(argc==2 && !strcmp(argv[1],"--scanout-backpressure-qa"))return scanout_backpressure_qa();
     if(argc==2 && !strcmp(argv[1],"--client-scanout-qa"))return client_scanout_qa();
+    if(argc==2 && !strcmp(argv[1],"--nv-direct-scanout-qa"))return nv_direct_scanout_qa();
     const char *frames=argc>1?argv[1]:"60";
     for(int n=128;n<136 && !K.intel;++n){char path[32];snprintf(path,sizeof(path),"/dev/dri/renderD%d",n);
         int fd=open(path,O_RDWR|O_CLOEXEC);if(fd<0)continue;

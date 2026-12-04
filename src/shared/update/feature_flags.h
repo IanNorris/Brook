@@ -87,6 +87,8 @@ inline constexpr Flag kFlags[] = {
      Kind::Switch, "off", "on", nullptr, 0},
     {"nv-glass-fullscreen-copy", "Copy an unobscured fullscreen GPU client directly to the NVIDIA display ring",
      Phase::Boot, Platform::Nvidia, Kind::Switch, "off", nullptr, nullptr, 0},
+    {"nv-glass-direct-scanout", "Scan out eligible fullscreen NVIDIA client buffers without copying",
+     Phase::Boot, Platform::Nvidia, Kind::Switch, "off", nullptr, nullptr, 0},
     {"nv-glass-extra-scanout", "Give NVIDIA Glass three scanout slots per display",
      Phase::Boot, Platform::Nvidia, Kind::Switch, "off", nullptr, nullptr, 0},
     {"lock-watch", "Record long kernel lock holds", Phase::Boot, Platform::Any,

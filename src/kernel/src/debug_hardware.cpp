@@ -889,6 +889,32 @@ bool NvAuxHandle(const char* command,char* out,uint32_t cap){
                        "nv_glass_import_cache") ||
         NvAuxLiveReply(verb, "frame-unlock", features::LiveControl::NvidiaAuxFrameUnlock,
                        "nv_aux_frame_unlock")) return true;
+#if defined(BROOK_NV_DISPLAY) && !defined(BROOK_HOST_TEST)
+    if (!strcmp(verb,"direct-scanout status") || !strcmp(verb,"direct-scanout on") ||
+        !strcmp(verb,"direct-scanout off")) {
+        if (!DebugChannelReplyAuthenticated()) {
+            DebugChannelSend("{\"nv_direct_error\":\"authentication required\"}\n");
+            return true;
+        }
+        const int mode=!strcmp(verb,"direct-scanout on")?1:!strcmp(verb,"direct-scanout off")?0:-1;
+        BrookGpuNvDirectPolicy status{};
+        const int64_t rc=CompositorNvDirectPolicy(mode,0,status);
+        Reply r;
+        r.text("{\"nv_direct_policy_api\":1,"); r.field("errno", unsigned(-rc));
+        if(status.version==BROOK_GPU_NV_DIRECT_POLICY_VERSION) {
+            constexpr const char* phases[]={"off","on","draining","uncertain"};
+            r.text(",\"phase\":"); r.quoted(phases[status.phase]);
+            r.text(",\"provisioned\":"); r.text(status.provisioned?"true":"false");
+            r.text(","); r.field("generation", status.generation);
+            r.text(","); r.field("display", status.display);
+            r.text(","); r.field("affected_heads", status.affectedHeads);
+            r.text(","); r.field("replaced_and_retired_heads", status.replacedAndRetiredHeads);
+            r.text(","); r.field("held_heads", status.heldHeads);
+        }
+        r.text("}\n"); r.send();
+        return true;
+    }
+#endif
     if (strcmp(verb, "lock-stats on") == 0 || strcmp(verb, "lock-stats off") == 0) {
         g_nvAuxLock.SetMeasuring(strcmp(verb, "lock-stats on") == 0);
         Reply r;

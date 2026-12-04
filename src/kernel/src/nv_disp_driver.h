@@ -99,6 +99,9 @@ template<typename B> struct NvDisplayDriver{
     bool Down0(){
         if(out[0]==OutState::Off)return true;
         if(out[0]==OutState::Failed&&!r0->st.live&&!r0->st.paused){out[0]=OutState::Off;return true;}
+        // A failed arm may already have reached the device. Remember it
+        // before the best-effort restore discards the software arm index.
+        const bool clientArmed=f[0].IsClient(f[0].armed);
         const bool restored=RestoreHead0();
         f[0].state=FlipState::Off;
         if(restored&&r0->st.paused){
@@ -106,6 +109,8 @@ template<typename B> struct NvDisplayDriver{
         }
         if(r0->st.live||r0->st.paused)r0->Abort(false); // teardown failed or restore failed: abort list
         const bool clean=restored&&!r0->st.live;
+        if (!clean && clientArmed) f[0].clientUncertain=true;
+        f[0].ClientStopped(clean);
         out[0]=OutState::Off;++downs[0];
         Msg("down0",clean?"head 0 back on the GOP surface; window 0 restored":"head 0 abort list ran (restore did not land; instmem kept valid if referenced)");
         return clean;
@@ -131,6 +136,7 @@ template<typename B> struct NvDisplayDriver{
     bool Down1(){
         if(out[1]==OutState::Off)return true;
         if(out[1]==OutState::Failed&&!r1->st.live&&!r1->st.paused){out[1]=OutState::Off;return true;}
+        const bool clientArmed=f[1].IsClient(f[1].armed);
         bool hidden=false;
         if(r1->st.windowLive){
             Push p;p.Mthd(c57e::SET_PRESENT_CONTROL,0u);p.Mthd(c57e::SET_CONTEXT_DMA_ISO0,0u);PushWindowUpdate(p,kDriverWindow[1]);
@@ -143,6 +149,8 @@ template<typename B> struct NvDisplayDriver{
             const uint32_t off=b->rd(RegArm(ChidWndw(kDriverWindow[1]),c57e::SET_OFFSET0));
             hidden=f[1].SubmitWait(p.words,p.count,0,off,1000000)&&r1->WindowFini();
         }else hidden=true;
+        if (!hidden && clientArmed) f[1].clientUncertain=true;
+        f[1].ClientStopped(hidden);
         f[1].state=FlipState::Off;
         if(hidden&&r1->st.enabled)r1->Disable();
         if(r1->st.live||r1->st.paused)r1->Abort(false);  // window abort (no kick: winExternal) + head abort

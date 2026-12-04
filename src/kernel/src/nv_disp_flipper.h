@@ -49,6 +49,8 @@ constexpr uint32_t kRegL2FlushDirty=0x070010;
 // Backend: rd, wr, vrd, vwr, fence, nowUs, relax (as the runners' backends).
 template<typename B> struct NvWindowFlipper{
     static constexpr uint32_t kMaxBuffers=4;    // CPU fallback plus three Glass slots in static BAR1 mode
+    static constexpr int8_t kFirstClient=kMaxBuffers;
+    static constexpr int8_t kClientSlots=4;
     uint32_t nbuf=2;
     static constexpr uint32_t kWatchdogUs=250000;   // >> 3 frames at 60 Hz
     static constexpr uint32_t kRingBytes=kPushBytes;
@@ -56,6 +58,8 @@ template<typename B> struct NvWindowFlipper{
     uint32_t chid=0,window=0,head=0,handle=kHandleIsoPitch;
     uint64_t ring=0;uint32_t put=0;
     Surface surf[kMaxBuffers]{};
+    ClientSurface client[kClientSlots]{};
+    bool clientStopped=false, clientUncertain=false;
     FlipState state=FlipState::Off;FlipFail fail=FlipFail::None;
     int8_t front=0,armed=-1,queued=-1;
     // LOADV makes the new slot the logical front. Retain the previous
@@ -64,6 +68,7 @@ template<typename B> struct NvWindowFlipper{
     uint32_t retiredLoadv=0,lastLoadv=0;
     uint64_t policyMarker[kMaxBuffers]{},policyMaterial[kMaxBuffers]{};
     uint64_t policyRoute=1;
+    uint64_t replacementTag[kMaxBuffers]{}, confirmedReplacement=0;
     uint64_t armedAtUs=0;uint32_t armedTarget=0,armedIso=0;
     FlipStats st{};
     uint32_t interval=0;     // MIN_PRESENT_INTERVAL (0 = GOP value; 1 waits on MPI, see design §7)
@@ -90,6 +95,10 @@ template<typename B> struct NvWindowFlipper{
         b=backend;window=window_;chid=ChidWndw(window_);head=head_;ring=ringVram;put=putBytes;
         surf[0]=a;surf[1]=bb;surf[2]=surf[3]=Surface{};nbuf=2;front=frontBuf;armed=queued=retired=-1;state=FlipState::Idle;fail=FlipFail::None;st=FlipStats{};
         InvalidatePolicyRoute();
+        for (auto& surface : client) surface = {};
+        for (auto& marker : replacementTag) marker=0;
+        confirmedReplacement=0;
+        clientStopped=false;
         kickLoadv=armLoadv=0;armLoadvSure=false;loadvLive=true;
         lastVline=0;latchFrame=~0ull;probeCount=probeWant=0;flipRasterUs=0;
         vtotal=b->rd(RegArm(kChidCore,0x2064+head_*0x400))>>16;
@@ -127,6 +136,7 @@ template<typename B> struct NvWindowFlipper{
         const uint32_t v=b->rd(RegRgPos(head))&0xffff;
         if(v<lastVline)++st.frames;
         lastVline=v;
+        if (IsClient(retired)) ReleaseRetired(b->rd(RegLoadvCounter(head)));
         // A paced present waiting for the next frame goes out now.
         if(state==FlipState::Idle&&queued>=0&&(!paced||st.frames!=latchFrame)){const int8_t q=queued;queued=-1;Arm(q);}
     }
@@ -184,9 +194,30 @@ template<typename B> struct NvWindowFlipper{
         lastPollUs=armedAtUs;latchGraceUntilUs=0;
         state=FlipState::Armed;return true;}
     void Arm(int8_t buf){
-        Push p;PushWindowFlip(p,surf[buf],handle,interval);PushWindowUpdate(p,window);
+        Push p;
+        uint32_t iso=handle;
+        uint64_t address;
+        if (IsClient(buf)) {
+            const auto& image=client[buf-kFirstClient];
+            PushClientFlip(p,image,interval);
+            iso=image.handle;
+            address=image.surface.vram;
+        } else {
+            PushWindowFlip(p,surf[buf],handle,interval);
+            address=surf[buf].vram;
+        }
+        PushWindowUpdate(p,window);
         rekicksThis=0;rekicked=false;
-        if(ArmWords(p.words,p.count,handle,uint32_t(surf[buf].vram>>8)))armed=buf;
+        if(ArmWords(p.words,p.count,iso,uint32_t(address>>8)))armed=buf;
+    }
+    static bool IsClient(int8_t buf) { return buf>=kFirstClient && buf<kFirstClient+kClientSlots; }
+    uint64_t Address(int8_t buf) const {
+        if (IsClient(buf)) return client[buf-kFirstClient].surface.vram;
+        return buf>=0 && buf<int8_t(nbuf) ? surf[buf].vram : 0;
+    }
+    void ClientStopped(bool verified) {
+        clientStopped=verified;
+        clientUncertain|=!verified && (IsClient(front) || IsClient(armed) || IsClient(retired));
     }
     bool ScanoutOwns(int8_t buf) const {
         return buf>=0&&(buf==front||buf==armed||buf==retired);
@@ -208,6 +239,9 @@ template<typename B> struct NvWindowFlipper{
         // promotes it to front. Matching ARM/older front are interchangeable.
         return armed<0 || matches(armed);
     }
+    bool ClientOwned(int8_t buf) const {
+        return IsClient(buf) && (ScanoutOwns(buf) || buf==queued);
+    }
     bool HardwareArmed(int8_t buf) const {
         return buf>=0&&buf<int8_t(nbuf)&&
                b->rd(RegArm(chid,c57e::SET_CONTEXT_DMA_ISO0))==handle&&
@@ -219,10 +253,20 @@ template<typename B> struct NvWindowFlipper{
     }
     // Present buffer `buf` at the next vblank. 0 = armed now, 1 = queued (mailbox:
     // replaces an older queued frame), -1 = not live.
-    int Present(int8_t buf,uint64_t mark=0,uint64_t material=1){
+    int Present(int8_t buf,uint64_t mark=0,uint64_t material=1,uint64_t replacement=0){
         if(buf<0||buf>=int8_t(nbuf)||ScanoutOwns(buf)||!Live())return -1;
         policyMarker[buf]=mark;
         policyMaterial[buf]=mark?material:0;
+        replacementTag[buf]=replacement;
+        return PresentReady(buf);
+    }
+    int PresentClient(int8_t buf,const ClientSurface& image){
+        if(!Live()||clientUncertain||!IsClient(buf)||ClientOwned(buf)||!image.handle)return -1;
+        client[buf-kFirstClient]=image;
+        return PresentReady(buf);
+    }
+    int PresentReady(int8_t buf){
+        if(!Live())return -1;
         if(state==FlipState::Idle){++st.presents;
             if(queued>=0){queued=-1;++st.replaced;}
             // With LOADV completion an armed flip shows at the next vblank anyway, so only
@@ -271,6 +315,7 @@ template<typename B> struct NvWindowFlipper{
                 retired=front;
                 retiredLoadv=lastLoadv;
                 front=armed;
+                if (!IsClient(front) && replacementTag[front]) confirmedReplacement=replacementTag[front];
             }
             {FlipRecord& r=flipLog[flipLogN%kFlipLog];
              r=FlipRecord{now,armedAtUs,front>=0&&front<int8_t(kMaxBuffers)?tag[front]:0,line,st.completes,front};++flipLogN;}
@@ -315,7 +360,7 @@ template<typename B> struct NvWindowFlipper{
         if(retired>=0)ReleaseRetired(b->rd(RegLoadvCounter(head)));
         for(int8_t i=0;i<int8_t(nbuf);++i)
             if(!ScanoutOwns(i)&&i!=queued&&i!=excluded)return i;
-        if(queued>=0&&queued!=excluded&&!ScanoutOwns(queued)){
+        if(queued>=0&&queued<int8_t(nbuf)&&queued!=excluded&&!ScanoutOwns(queued)){
             const int8_t q=queued;queued=-1;++st.replaced;return q;
         }
         return -1;}

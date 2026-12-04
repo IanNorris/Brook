@@ -21,6 +21,9 @@
 #include "nv_disp_runner.h"
 #include "nv_disp_head_runner.h"
 #include "nv_disp_driver.h"
+#include "nv_direct_admission.h"
+#include "desktop_capture_access.h"
+#include "apic.h"
 #include "nv_dp_edid.h"
 #include "nv_dp_link_watch.h"
 #include "nv_dp_rm.h"
@@ -36,6 +39,8 @@
 #include "nv_vram_dump.h"
 #if defined(BROOK_NV_GSP)
 #include "nv_gsp_live.h"
+#include "nv_gsp/nv_gsp_chip.h"
+#include "nv_gsp/nv_gsp_wpr.h"
 #endif
 #include "pci.h"
 #include "acpi.h"
@@ -237,6 +242,13 @@ bool Configure(){
     // GOP window-0 state (ASSY) sizes the surfaces; the preflight then checks it all.
     const uint32_t wsize=g_backend.rd(0x690224),params=g_backend.rd(0x69022c),planar=g_backend.rd(0x690230);
     g_runner.base=nvdisp::GopFlipConfig(wsize&0xffff,wsize>>16,(planar&0x1fff)<<6,params&0xff,size);
+#if defined(BROOK_NV_GSP)
+    if (features::Matches(BootFeatureOverride("nv-glass-direct-scanout", features::Platform::Nvidia), "on")) {
+        const auto* chip=nvgsp::ChipForBoot0(g_backend.rd(0));
+        const uint64_t vram=chip ? nvgsp::FbSizeFromReg(g_backend.rd(chip->reg_fb_size)) : 0;
+        if (vram>=size && vram<=(1ull<<40)) g_runner.base.clientIsoLimit=vram-1;
+    }
+#endif
     const auto extra = BootFeatureOverride("nv-glass-extra-scanout", features::Platform::Nvidia);
     if (g_backend.StaticBar1() && features::Matches(extra, "on") &&
         nvbar1::StaticDisplayFits(g_runner.base.surf[0].pitch, g_runner.base.surf[0].height,
@@ -312,6 +324,7 @@ struct NvPresenterState{
     // it gave back to the CPU, and the read-back check of sampled pixels.
     uint64_t ceFrames=0,ceBytes=0,ceCpuFrames=0,ceWriteOwned=0;uint32_t ceVerified=0,ceMismatch=0;
     uint64_t glassFrames=0,glassBytes=0,glassFullscreenCopies=0,glassFullscreenBlockCopies=0;
+    uint64_t clientScanouts=0;
     uint64_t glassPartial=0,glassUnchanged=0;
     NvGlassDamageFrames glassDamage{};
     uint64_t glassAuxBusy=0,glassCeBusy=0,glassSlotBusy=0,glassFenceBusy=0,glassCeRefused=0;
@@ -329,6 +342,33 @@ struct NvPresenterState{
 static_assert(NvGlassHeads==nvdisp::kDriverOutputs);
 static_assert(NvGlassDamageFrames::Slots==LiveFlipper::kMaxBuffers);
 NvPresenterState g_presenter[nvdisp::kDriverOutputs]{};
+struct DirectScanoutHold {
+    void* prime;
+    NvGlassClientUpdate client;
+};
+static_assert(LiveFlipper::kClientSlots == BROOK_GPU_NV_DIRECT_HOLDS);
+DirectScanoutHold g_directScanout[NvGlassHeads][LiveFlipper::kClientSlots]{};
+nvdisp::DirectAdmission g_directAdmission;
+
+struct DirectScanoutRetired {
+    void* refs[NvGlassHeads*LiveFlipper::kClientSlots]{};
+    unsigned count=0;
+    void CollectLocked() {
+        for (uint32_t head=0;head<NvGlassHeads;++head) {
+            const auto& f=g_driver.f[head];
+            if (!f.clientStopped && (!g_driver.Live(head) || f.clientUncertain)) continue;
+            for (int8_t index=0;index<LiveFlipper::kClientSlots;++index) {
+                auto& hold=g_directScanout[head][index];
+                if (!hold.prime || (!f.clientStopped && f.ClientOwned(LiveFlipper::kFirstClient+index))) continue;
+                refs[count++]=hold.prime;
+                hold={};
+            }
+        }
+    }
+    ~DirectScanoutRetired() {
+        for (unsigned i=0;i<count;++i) NvPrimeUnref(refs[i]);
+    }
+};
 nvdisp::DpReconnect g_dpReconnect[nvdisp::kDriverOutputs]{};
 const NvCeOps* g_ceOps=nullptr;       // set/cleared under the nv-aux lock
 NvCeReadback g_ceReadback;
@@ -779,6 +819,7 @@ uint32_t WakeMsUnlocked(){
     return MsUntilUs(at,now);
 }
 uint32_t NvPrimaryPoll(){
+    DirectScanoutRetired retired;
     const uint64_t t0=PresentNowNs();
     if(g_loopPresented){const uint64_t busy=g_backend.nowUs()-g_loopFirstUs;
         ++g_busyHist[busy<2000?0:busy<4000?1:busy<8000?2:busy<16000?3:4];g_loopPresented=false;}
@@ -804,6 +845,7 @@ uint32_t NvPrimaryPoll(){
         if(g_presenter[0].ceInflight)ms=1;   // look again soon: the copy lands in a few ms
     }
     if(g_presenter[1].active&&!g_driver.Live(1)){g_presenter[1].active=false;g_driver.out1External=false;lost1=true;}
+    if(g_runner.base.clientIsoLimit) retired.CollectLocked();
     NvAuxRelease(lock);
     if(lost1)Head1Unpublish();
     const uint64_t d=PresentNowNs()-t0;g_pollNs+=d;++g_polls;if(d/1000>g_pollMaxUs)g_pollMaxUs=uint32_t(d/1000);
@@ -994,7 +1036,7 @@ void PresenterStats(bool reset){
     const bool zero=reset||!g_mark.us;
     if(zero){g_mark=now;g_pollMaxUs=0;for(auto& p:g_presenter){p.cpuMaxUs=0;p.compared=p.copiedBytes=p.diffNs=p.copyNs=0;p.unchanged=p.fullDiffs=p.copyMaxUs=p.deferred=0;
             p.glassPartial=p.glassUnchanged=0;
-            p.ceFrames=p.ceBytes=p.ceCpuFrames=p.glassFrames=p.glassBytes=0;p.ceVerified=p.ceMismatch=0;p.ceWaitNs=p.ceKicks=p.ceFlipsFromPoll=0;}
+            p.ceFrames=p.ceBytes=p.ceCpuFrames=p.glassFrames=p.glassBytes=p.clientScanouts=0;p.ceVerified=p.ceMismatch=0;p.ceWaitNs=p.ceKicks=p.ceFlipsFromPoll=0;}
         for(auto& v:g_wakeHist)v=0;for(auto& v:g_armLineHist)v=0;for(auto& v:g_busyHist)v=0;}
     const StatsMark& a=g_mark;
     const uint64_t us=now.us-a.us;
@@ -1035,6 +1077,7 @@ void PresenterStats(bool reset){
             direct.raw("{\"nv_display\":\"stats_fullscreen_copy\",\"output\":");direct.dec(o);
             direct.raw(",\"copies\":");direct.dec(p.glassFullscreenCopies);
             direct.raw(",\"block_copies\":");direct.dec(p.glassFullscreenBlockCopies);
+            direct.raw(",\"scanouts\":");direct.dec(p.clientScanouts);
             direct.raw("}\n");DebugChannelSend(direct.t);
         }
         {   // lifetime counters, including lock misses outside nv-aux; "window" = since the stats mark
@@ -1521,7 +1564,7 @@ void NvDispSnapLocked(const char* why){
             const uint64_t a=f.ring+f.lastKickOff+i*4;const uint32_t x=g_backend.vrd(a),y=g_snapPramin(a);
             if(x==y)++same;else if(!diff){diff=true;b1=x;pm=y;}
         }
-        const uint32_t want=f.state==nvdisp::FlipState::Armed?f.armedTarget:(f.front>=0?uint32_t(f.surf[f.front].vram>>8):0);
+        const uint32_t want=f.state==nvdisp::FlipState::Armed?f.armedTarget:uint32_t(f.Address(f.front)>>8);
         KPrintf("{\"nv_snap\":%u,\"o\":%u,\"flip\":%u,\"get\":\"%x\",\"put\":\"%x\",\"st\":\"%x\",\"exc\":\"%x\",\"off\":\"%x\",\"want\":\"%x\",\"iso\":\"%x\"}\n",
                 seq,o,uint32_t(f.state),g_backend.rd(nvdisp::RegGet(ch)),f.put,g_backend.rd(nvdisp::RegChnStatus(ch)),g_backend.rd(nvdisp::RegExcept(ch)),
                 g_backend.rd(nvdisp::RegArm(ch,nvdisp::c57e::SET_OFFSET0)),want,g_backend.rd(nvdisp::RegArm(ch,nvdisp::c57e::SET_CONTEXT_DMA_ISO0)));
@@ -1766,9 +1809,168 @@ bool NvGlassRetainedCurrent(uint32_t head,uint64_t owner,uint64_t display,uint64
     return valid;
 }
 
+bool NvGlassDirectAvailable() {
+    NvAuxLock* lock=NvAuxSharedLock();
+    NvAuxAcquire(lock);
+    const bool available=g_runner.base.clientIsoLimit &&
+        ((NvGlassUsableLocked(0) && !g_driver.f[0].clientUncertain) ||
+         (NvGlassUsableLocked(1) && !g_driver.f[1].clientUncertain));
+    NvAuxRelease(lock);
+    return available;
+}
+
+int64_t NvGlassDirectPolicy(int mode,uint64_t observer,uint64_t display, ::BrookGpuNvDirectPolicy& status)
+{
+    NvAuxLock* lock=NvAuxSharedLock();
+    if(!NvAuxTryAcquire(lock))return -11;
+    const int64_t result=[&]() -> int64_t {
+        const bool provisioned=g_runner.base.clientIsoLimit!=0;
+        uint32_t usable=0,held=0,uncertain=0,replacements=0;
+        const uint32_t blanked=NvGlassBlankedHeadMask();
+        for(uint32_t head=0;head<NvGlassHeads;++head) {
+            const uint32_t bit=1u<<head;
+            const auto& f=g_driver.f[head];
+            if(!(blanked&bit) && NvGlassUsableLocked(head))usable|=bit;
+            if(f.clientUncertain && !f.clientStopped)uncertain|=bit;
+            if(f.IsClient(f.front) || f.IsClient(f.armed) || f.IsClient(f.queued) || f.IsClient(f.retired))
+                held|=bit;
+            for(const auto& hold:g_directScanout[head])if(hold.prime)held|=bit;
+            if(f.confirmedReplacement && f.confirmedReplacement==g_directAdmission.generation &&
+               f.front>=0 && !f.IsClient(f.front))replacements|=bit;
+        }
+        const uint64_t owner=DesktopNvRendererCurrentOwner();
+        const uint64_t now=ApicTickCount();
+        using nvdisp::DirectAdmissionPhase;
+        static_assert(unsigned(DirectAdmissionPhase::Uncertain)==BROOK_GPU_NV_DIRECT_UNCERTAIN);
+        g_directAdmission.Refresh(owner,display,usable,held,uncertain,replacements,now);
+        if(observer && observer!=owner)return -116;
+        int64_t rc=0;
+        if(observer && provisioned) {
+            g_directAdmission.Observe(observer,display);
+            // An explicit legacy boot On still enables the first matching
+            // renderer. A manual Off or a lost owner never rearms it.
+            if(g_directAdmission.allowBootOn)
+                (void)g_directAdmission.Enable(owner,display,usable,held,uncertain);
+        }
+        if(mode==1 && (!provisioned || !g_directAdmission.Enable(owner,display,usable,held,uncertain)))
+            rc=provisioned ? -16 : -19;
+        if(mode==0)g_directAdmission.Disable(now);
+        status={g_directAdmission.generation,display,BROOK_GPU_NV_DIRECT_POLICY_VERSION,
+                unsigned(g_directAdmission.phase),provisioned,g_directAdmission.affected,
+                g_directAdmission.confirmed,held};
+        return rc;
+    }();
+    NvAuxRelease(lock);
+    return result;
+}
+
+static uint64_t DirectOfferLocked(uint32_t head, int8_t slot, uint64_t owner) {
+    if (!LiveFlipper::IsClient(slot)) return 0;
+    const auto& hold=g_directScanout[head][slot-LiveFlipper::kFirstClient];
+    return hold.client.owner==owner ? hold.client.offer : 0;
+}
+
+bool NvGlassDirectRetained(uint32_t head, const NvGlassClientUpdate& client) {
+    NvAuxLock* lock=NvAuxSharedLock();
+    if (head>=NvGlassHeads || !client.offer || !NvAuxTryAcquire(lock)) return false;
+    const auto& f=g_driver.f[head];
+    bool active=false;
+    if (g_directAdmission.Admit(client.owner,client.display) && DesktopNvRendererOwnedBy(client.owner) &&
+        NvGlassReadyLocked(head) && !f.clientUncertain && !g_dpReconnect[head].drain) {
+        const int8_t slots[]={f.front,f.armed,f.queued};
+        for (int8_t slot : slots) if (LiveFlipper::IsClient(slot)) {
+            const auto& x=g_directScanout[head][slot-LiveFlipper::kFirstClient].client;
+            active|=x.display==client.display && x.owner==client.owner && x.offer==client.offer;
+        }
+    }
+    NvAuxRelease(lock);
+    return active;
+}
+
+int64_t NvGlassDirectStatus(uint64_t owner, ::BrookGpuNvDirectStatus& status) {
+    DirectScanoutRetired retired;
+    NvAuxLock* lock=NvAuxSharedLock();
+    if (!NvAuxTryAcquire(lock)) return -11;
+    status={};
+    retired.CollectLocked();
+    for (uint32_t head=0;head<NvGlassHeads;++head) {
+        auto& out=status.heads[head];
+        const auto& f=g_driver.f[head];
+        if (f.clientUncertain && !f.clientStopped) status.uncertainHeads|=1u<<head;
+        out.front=DirectOfferLocked(head,f.front,owner);
+        out.armed=DirectOfferLocked(head,f.armed,owner);
+        out.queued=DirectOfferLocked(head,f.queued,owner);
+        for (int8_t i=0;i<LiveFlipper::kClientSlots;++i)
+            out.held[i]=DirectOfferLocked(head,LiveFlipper::kFirstClient+i,owner);
+    }
+    NvAuxRelease(lock);
+    return 0;
+}
+
+int64_t NvGlassDirectPresent(uint32_t head, void* prime, uint32_t stride, const OutputRect& rect,
+                             const NvGlassClientUpdate& client) {
+    if (head>=NvGlassHeads || !prime || !client.offer) return -22;
+    const bool block=client.modifier!=0;
+    const uint32_t blockHeight=block ? brook_gpu_window_nv_effective_height(rect.h,client.modifier&15u) : 0;
+    const uint64_t extent=block ? brook_gpu_window_nv_fullscreen_bytes(rect.w,rect.h,stride,client.modifier) :
+                                  uint64_t(stride)*rect.h;
+    uint64_t address=0;
+    if (!(block ? NvPrimeTuringBlockVram(prime,extent,blockHeight,&address) :
+                  NvPrimeLinearVram(prime,extent,&address))) return -22;
+    DirectScanoutRetired retired;
+    NvAuxLock* lock=NvAuxSharedLock();
+    if (!NvAuxTryAcquire(lock)) return -11;
+    const auto result=[&]() -> int64_t {
+        auto& p=g_presenter[head];
+        auto& f=g_driver.f[head];
+        if (!g_directAdmission.Admit(client.owner,client.display) || !DesktopNvRendererOwnedBy(client.owner) ||
+            !NvGlassUsableLocked(head) || f.clientUncertain) return -95;
+        if (NvGlassFencedLocked(head) || g_dpReconnect[head].drain ||
+            g_glassCopyHead==head || p.ceInflight) return -11;
+        const uint64_t second=__atomic_load_n(&g_head1Rect,__ATOMIC_ACQUIRE);
+        if (rect.w!=p.width || rect.h!=p.height || rect.y ||
+            rect.x!=int32_t(head ? second&0xffff : 0)) return -116;
+        nvdisp::ClientSurface image{};
+        if (!nvdisp::ClientScanoutSurface({address,rect.w,rect.h,stride,nvdisp::c57e::FORMAT_X8R8G8B8},
+                extent,g_runner.base.clientIsoLimit,block,blockHeight,image)) return -22;
+        g_driver.Tick();
+        retired.CollectLocked();
+        if (!NvGlassReadyLocked(head) || f.clientUncertain) return -95;
+        int8_t free=-1;
+        for (int8_t i=0;i<LiveFlipper::kClientSlots;++i) {
+            auto& hold=g_directScanout[head][i];
+            if (!hold.prime) { if (free<0) free=i; continue; }
+            if (hold.prime!=prime) continue;
+            const int8_t slot=LiveFlipper::kFirstClient+i;
+            if (hold.client.offer==client.offer && hold.client.owner==client.owner && hold.client.display==client.display &&
+                (slot==f.front || slot==f.armed || slot==f.queued)) return 0;
+            return -11; // the previous use still owns the backing
+        }
+        if (free<0) return -11;
+        NvPrimeRef(prime);
+        g_directScanout[head][free]={prime,client};
+        g_directAdmission.NoteClient(head);
+        if (f.PresentClient(LiveFlipper::kFirstClient+free,image)<0) {
+            // A channel failure may have reached scanout. Confirm fallback
+            // before the display or provider gives this backing back.
+            f.clientUncertain=true;
+            return -5;
+        }
+        p.age.InvalidateAll();p.shadowValid=false;p.needFull=true;
+        p.pending={};p.hole={};p.holeFlipped=false;p.glassDamage.Reset();
+        ++p.clientScanouts;++p.glassFrames;++p.frames;
+        NoteFrame(p);
+        return 0;
+    }();
+    NvAuxRelease(lock);
+    return result;
+}
+
 int64_t NvGlassPresent(uint32_t head,void* prime,uint32_t width,uint32_t height,
                        uint32_t stride,const OutputRect& rect,uint64_t epoch,bool fullscreenCopy,
-                       const NvGlassDamageUpdate* damage,uint64_t fullscreenModifier,uint64_t policyMarker,uint64_t policyMaterial){
+                       const NvGlassDamageUpdate* damage,uint64_t fullscreenModifier,
+                       uint64_t policyMarker,uint64_t policyMaterial,
+                       uint64_t owner,uint64_t display,uint64_t replacementGeneration){
     NvGlassCrop crop;
     const OutputRect source=fullscreenCopy?OutputRect{0,0,rect.w,rect.h}:rect;
     if(!epoch || head>=NvGlassHeads || !NvGlassFrameCrop(width,height,stride,source,crop)){
@@ -1923,7 +2125,11 @@ int64_t NvGlassPresent(uint32_t head,void* prime,uint32_t width,uint32_t height,
         f.tag[bb]=damage?damage->serial:0;   // flip log: the Glass serial this slot shows
         // A route reset may have occurred while CE completion released AUX.
         const uint64_t mark=policyRoute==f.policyRoute && (!partial || continues)?policyMarker:0;
-        if(f.Present(bb,mark,policyMaterial)<0){frames.Reset();return -5;}
+        const bool full=change.x0==0 && change.y0==0 && uint32_t(change.x1)==p.width && uint32_t(change.y1)==p.height;
+        const uint64_t replacement=replacementGeneration && !damage && !fullscreenCopy && full &&
+            DesktopNvRendererOwnedBy(owner) ?
+            g_directAdmission.ReplacementTag(owner,display,head,replacementGeneration) : 0;
+        if(f.Present(bb,mark,policyMaterial,replacement)<0){frames.Reset();return -5;}
         if(damage)frames.Commit(*damage,bb,change,mark?candidate:NvGlassRepairProof{},sourceId,stride);
         else frames.Reset();
         if(job.width!=p.width || job.height!=p.height)++p.glassPartial;

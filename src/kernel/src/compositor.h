@@ -2,6 +2,7 @@
 
 struct BrookGpuGlassPolicy;
 struct BrookGpuGlassLatchAck;
+struct BrookGpuNvDirectPolicy;
 #include "wm_capture_protection.h"
 #include "desktop_overlay_regions.h"
 #include "../../shared/brook_debug_frame.h"
@@ -253,6 +254,9 @@ void CompositorMarkDirty();
 // retained base and region cover all scene changes before exposing it.
 uint64_t CompositorDisplayGeneration();
 uint64_t CompositorPublishedDisplayGeneration();
+#if defined(BROOK_NV_DISPLAY) && !defined(BROOK_HOST_TEST)
+int64_t CompositorNvDirectPolicy(int mode, uint64_t observer, struct ::BrookGpuNvDirectPolicy& status);
+#endif
 struct CompositorBackdropInfo {uint64_t display,generation;uint32_t width,height;};
 bool CompositorGetBackdropInfo(CompositorBackdropInfo* out);
 bool CompositorReadBackdropSpan(const CompositorBackdropInfo& expected,uint32_t y,uint32_t left,uint32_t count,uint32_t* out);
@@ -310,6 +314,7 @@ int CompositorPresentRegions(const CompositorPresentRegion* regions,uint32_t cou
 void CompositorReleasePresentLease(uint64_t owner);
 #if defined(BROOK_NV_DISPLAY)
 struct NvGlassDamageUpdate;
+struct NvGlassClientUpdate;
 inline constexpr uint32_t NvGlassAnyOutput=~uint32_t{0};
 bool CompositorNvGlassAttachReady();
 enum class NvGlassPolicyAction { Read, Negotiate, Set, Restore, Reserve };
@@ -324,8 +329,9 @@ int64_t CompositorPresentNvGlass(uint64_t owner, uint64_t display, void* prime,
                                  uint32_t fullscreenWindow = 0, uint64_t incarnation = 0,
                                  const NvGlassDamageUpdate* damage = nullptr,
                                  uint32_t fullscreenOutput = NvGlassAnyOutput, uint64_t fullscreenBaseline = 0,
-                                 uint64_t fullscreenModifier = 0, uint64_t policyMarker = 0, bool drewBlur = false,
-                                 uint64_t policySerial = 0);
+                                 uint64_t fullscreenModifier=0,uint64_t policyMarker=0,bool drewBlur=false,
+                                 uint64_t policySerial=0,const NvGlassClientUpdate* client=nullptr,
+                                 uint32_t skipOutput=NvGlassAnyOutput,uint64_t replacementGeneration=0);
 #endif
 bool CompositorRefreshClientScanoutLease(uint64_t owner);
 

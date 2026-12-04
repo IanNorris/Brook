@@ -58,7 +58,7 @@ struct nv_gem_info {uint32_t handle,domain;uint64_t size,offset,map_handle;uint3
 struct nv_gem_new {struct nv_gem_info info;uint32_t channel_hint,align;};
 enum { NV_GEM_VRAM=2, NV_GEM_GART=4, NV_GEM_MAPPABLE=8 };
 _Static_assert(sizeof(struct nv_gem_new)==48,"Nouveau GEM_NEW ABI");
-enum FullscreenOutcome { FULLSCREEN_COPIED, FULLSCREEN_COMPOSED, FULLSCREEN_SKIPPED, FULLSCREEN_FAILED,
+enum FullscreenOutcome { FULLSCREEN_COPIED, FULLSCREEN_COMPOSED, FULLSCREEN_SKIPPED, FULLSCREEN_FAILED, FULLSCREEN_SCANNED,
                          FULLSCREEN_OUTCOMES };
 struct FullscreenCounters {
     uint64_t commits[DESKTOP_FULLSCREEN_UNKNOWN+1], latchDeferred;
@@ -67,6 +67,14 @@ struct FullscreenCounters {
 static struct FullscreenCounters g_fullscreenStats[FULLSCREEN_OUTCOMES];
 static struct DesktopFullscreenSource g_fullscreenShown;
 static int g_nvGlass,g_nvTimingVerbose,g_nvFullscreenCopy,g_nvRegionalDraw,g_nvRegionalRects;
+static int g_nvDirectScanout,g_nvDirectProvisioned,g_nvDirectPolicyUnsupported;
+static uint64_t g_nvDirectReplacement,g_nvDirectPolicyNextNs;
+static int g_nvDirectHeld;
+static struct {
+    struct BrookGpuWindowIdentity identity;
+    uint64_t token, pending;
+    uint32_t output;
+} g_nvDirect;
 /* nv-glass-fast-release (BROOK_NV_FAST_RELEASE=1): see the NV present path. */
 static int g_nvFastRelease,g_nvImportCache;
 /* nv-glass-latch-ready (int30n, desktop_gpu_channel.h): the boot setting
@@ -699,7 +707,7 @@ static void focus_query(struct DesktopFocusInfo *out){
 /* End of an idle wait: the next poll, or sooner when deferred damage is due. */
 static uint64_t idle_until(void){
     const uint64_t now=monotonic_ns(),poll=now+g_idlePollNs,wake=g_appWakeNs;g_appWakeNs=0;
-    const uint64_t next=g_directPending.frame || (g_directMachine.fullDrawOwed && g_directMachine.held)?
+    const uint64_t next=g_directPending.frame || g_nvDirect.pending || g_nvDirectReplacement || (g_directMachine.fullDrawOwed && g_directMachine.held)?
         now+2000000ull:poll;
     return wake && wake<next?(wake>now?wake:now+1):next;
 }
@@ -709,9 +717,9 @@ static int direct_scanout_evaluate(int dominant,const struct BrookDesktopLayers 
                                    int shellOpen,int ringActive,int32_t originX,int32_t originY,
                                    uint32_t width,uint32_t height,int nvBlock,struct DesktopDirectBuffer *layout,
                                    enum DesktopDirectReason *reasonOut){
-    if(g_app.direct==DIRECT_MODE_OFF && !g_nvFullscreenCopy)return 0;
+    if(g_app.direct==DIRECT_MODE_OFF && !g_nvFullscreenCopy && !g_nvDirectScanout)return 0;
     struct DesktopDirectScene s={.dominant=dominant,.originX=originX,.originY=originY,.layers=layers->layers,.count=layers->count,.ringActive=ringActive,
-        .kernelCapable=g_nvFullscreenCopy || g_app.direct==DIRECT_MODE_SHADOW || g_clientScanoutCap,.overlayBands=shellOpen!=0,
+        .kernelCapable=g_nvFullscreenCopy || g_nvDirectScanout || g_app.direct==DIRECT_MODE_SHADOW || g_clientScanoutCap,.overlayBands=shellOpen!=0,
         .nvBlock=nvBlock};
     if(dominant>=0 && (unsigned)dominant<layers->count){
         const struct BrookDesktopLayer *l=&layers->layers[dominant];
@@ -822,6 +830,103 @@ static int direct_scanout_fence_ready(int fd){
     struct DesktopSyncFileInfo info={0};
     return poll(&fence,1,0)==1 && fence.revents==POLLIN &&
         !ioctl(fd,DESKTOP_SYNC_IOC_FILE_INFO,&info) && info.status>0;
+}
+
+static int nv_direct_held(const struct BrookGpuNvDirectStatus *status,uint64_t token){
+    for(unsigned h=0;h<BROOK_GPU_NV_DIRECT_HEADS;++h)
+        for(unsigned i=0;i<BROOK_GPU_NV_DIRECT_HOLDS;++i)
+            if(status->heads[h].held[i]==token)return 1;
+    return 0;
+}
+
+static void nv_direct_poll(void){
+    const uint64_t now=g_nvDirectProvisioned?monotonic_ns():0;
+    if(g_nvDirectProvisioned && !g_nvDirectPolicyUnsupported &&
+       (g_nvDirectReplacement || now>=g_nvDirectPolicyNextNs)){
+        struct BrookGpuNvDirectPolicy policy={0};
+        const long result=syscall(BROOK_SYS_GPU_HANDOFF_CTL,BROOK_GPU_HANDOFF_NV_DIRECT_POLICY,&policy,0,0,0,0);
+        if(!result){
+            g_nvDirectPolicyNextNs=now+27000000ull;
+            const int known=policy.version==BROOK_GPU_NV_DIRECT_POLICY_VERSION;
+            g_nvDirectScanout=known && policy.phase==BROOK_GPU_NV_DIRECT_ON;
+            g_nvDirectReplacement=known && policy.phase==BROOK_GPU_NV_DIRECT_DRAINING?policy.generation:0;
+        }else if(result<0 && (errno==EINVAL || errno==ENOSYS)){
+            // Direct scanout requires the matched wire, including its drain.
+            g_nvDirectPolicyUnsupported=1;
+            g_nvDirectScanout=0;
+            g_nvDirectReplacement=0;
+        }
+    }
+    if(!g_nvDirectHeld)return;
+    struct BrookGpuNvDirectStatus status;
+    if(syscall(BROOK_SYS_GPU_HANDOFF_CTL,BROOK_GPU_HANDOFF_NV_DIRECT_STATUS,&status,0,0,0,0))return;
+    g_nvDirectHeld=0;
+    for(unsigned h=0;h<BROOK_GPU_NV_DIRECT_HEADS;++h)
+        for(unsigned i=0;i<BROOK_GPU_NV_DIRECT_HOLDS;++i)g_nvDirectHeld|=status.heads[h].held[i]!=0;
+    const uint64_t pending=g_nvDirect.pending;
+    if(pending){
+        int visible=0;
+        for(unsigned h=0;h<BROOK_GPU_NV_DIRECT_HEADS;++h)visible|=status.heads[h].front==pending;
+        if(visible || !nv_direct_held(&status,pending)){
+            if(visible)desktop_gpu_channel_presented(&g_gpuChannel,pending);
+            desktop_gpu_channel_finish(&g_gpuChannel,pending);
+            g_nvDirect.pending=0;
+        }
+    }
+    int released=0;
+    for(unsigned i=0;i<DESKTOP_GPU_OFFERS;++i){
+        struct DesktopGpuOffer *offer=&g_gpuChannel.offers[i];
+        if(offer->nvScanoutToken && !nv_direct_held(&status,offer->nvScanoutToken)){
+            offer->nvScanoutToken=0;offer->scanoutHeld=0;released=1;
+        }
+    }
+    if(released)desktop_gpu_channel_flush(&g_gpuChannel);
+}
+
+/* Give display ownership its own frame slot. A sibling GPU submission must
+ * neither acknowledge this offer early nor retire its provider buffer. */
+static int nv_direct_present(struct DesktopGpuOffer *offer,uint64_t frame,
+                             const struct BrookGpuNvFullscreenHeadCopy *head,uint64_t modifier){
+    const struct BrookGpuWindowIdentity *id=&offer->packet.identity;
+    const int same=g_nvDirect.token && g_nvDirect.output==head->output &&
+        g_nvDirect.identity.window==id->window && g_nvDirect.identity.incarnation==id->incarnation;
+    if(g_nvDirect.token && !same)return 0;
+    if(g_nvDirect.pending){
+        if(!same)return 0;
+        desktop_gpu_channel_unselect(&g_gpuChannel,offer,frame);
+        return 1;
+    }
+    unsigned use=0;
+    while(use<DESKTOP_GPU_OFFER_USES && offer->uses[use]!=frame)++use;
+    if(use==DESKTOP_GPU_OFFER_USES)return 0;
+    const int repeat=same && brook_gpu_window_identity_equal(id,&g_nvDirect.identity);
+    if(!repeat && offer->scanoutHeld)return 0;
+    const uint64_t token=repeat ? g_nvDirect.token : desktop_gpu_channel_begin_frame(&g_gpuChannel);
+    if(!token)return 0;
+    const struct BrookGpuNvDirectPresent request={.head=*head,.modifier=modifier,.offer=token,.fenceFd=offer->fence};
+    if(syscall(BROOK_SYS_GPU_HANDOFF_CTL,BROOK_GPU_HANDOFF_NV_DIRECT_PRESENT,&request,0,0,0,0)){
+        if(errno==EIO && !repeat){
+            /* A failed arm can still have reached the display channel. */
+            offer->uses[use]=token;
+            offer->nvScanoutToken=token;offer->scanoutHeld=1;
+            g_nvDirectHeld=1;
+            g_nvDirect.identity=*id;g_nvDirect.output=head->output;
+            g_nvDirect.token=g_nvDirect.pending=token;
+        }
+        if(errno!=EAGAIN || !same)return 0;
+        desktop_gpu_channel_unselect(&g_gpuChannel,offer,frame);
+        return 1;
+    }
+    if(repeat){
+        desktop_gpu_channel_unselect(&g_gpuChannel,offer,frame);
+        return 1;
+    }
+    offer->uses[use]=token;
+    offer->nvScanoutToken=token;offer->scanoutHeld=1;
+    g_nvDirectHeld=1;
+    g_nvDirect.identity=*id;g_nvDirect.output=head->output;
+    g_nvDirect.token=g_nvDirect.pending=token;
+    return 1;
 }
 /* Return 1 when the client path owns this iteration. The only compositor
  * frame allowed after a client front is a complete draw after latch-away. */
@@ -1384,7 +1489,8 @@ static int render_frame(int drm,struct RenderContext *ctx,uint32_t *visible,uint
     int carried=0;
     const int traceEnabled=getenv("BROOK_RENDER_TIMELINE")!=NULL;
     const uint64_t traceStart=traceEnabled?monotonic_ns():0;
-    g_gpuChannel.blockAccept=g_directMachine.held!=0;
+    nv_direct_poll();
+    g_gpuChannel.blockAccept=g_directMachine.held!=0 || g_nvDirectHeld;
     desktop_gpu_channel_poll(&g_gpuChannel);
     if(g_directMachine.held && g_gpuChannel.peer<0)direct_scanout_leave();
     const uint64_t traceChannel=traceEnabled?monotonic_ns():0;
@@ -1417,8 +1523,9 @@ static int render_frame(int drm,struct RenderContext *ctx,uint32_t *visible,uint
     uint64_t statsSubmitStart=0,statsGpuNs=0,statsFenceCpuNs=0;
     int statsGpuValid=0;
     struct DesktopGpuOffer *layerOffer[BROOK_DESKTOP_LAYER_LIMIT]={0};
-    int fullscreenObserved=0, fullscreenCopied=0, fullscreenLatchDeferred=0, fullscreenLayer=-1;
+    int fullscreenObserved=0, fullscreenCopied=0, fullscreenScanned=0, fullscreenLatchDeferred=0, fullscreenLayer=-1;
     enum DesktopDirectReason fullscreenReason=DESKTOP_DIRECT_PREPARE;
+    struct DesktopDamageSet siblingDraw={0};
     struct DesktopFullscreenSource fullscreenSource={0};
 
     g_appWakeNs=0;
@@ -1831,7 +1938,7 @@ static int render_frame(int drm,struct RenderContext *ctx,uint32_t *visible,uint
     chromeEndNs=monotonic_ns();
     track->count=layers.count;track->valid=trackOk;
     struct DesktopFocusInfo focus;focus_query(&focus);
-    if(g_nvFullscreenCopy && (focus.state&BROOK_WINDOW_STATE_FULLSCREEN)){
+    if(!g_nvDirectReplacement && (g_nvFullscreenCopy || g_nvDirectScanout) && (focus.state&BROOK_WINDOW_STATE_FULLSCREEN)){
         fullscreenObserved=1;
         fullscreenSource.window=focus.window;
         fullscreenSource.incarnation=focus.incarnation;
@@ -1934,7 +2041,7 @@ static int render_frame(int drm,struct RenderContext *ctx,uint32_t *visible,uint
         g_glassPolicyKernel.display==identity.display && matchingBlur && (!frameBlur || !g_backdropUnavailable)?g_glassPolicyKernel.revision:0;
     const bool policyFull=g_nvGlass && ((policyAwaiting && policyMarker) ||
         desktop_glass_policy_full_draw(&g_glassPolicy,frameBlur));
-    if(policyFull)fullscreenObserved=0;
+    if(policyFull || g_nvDirectReplacement)fullscreenObserved=0;
     track->glassKey=bodyKey?quad_backdrop_mix(blur.damageKey,bodyKey):blur.damageKey;
     track->glassDamage=track->bodyDamage;
     for(unsigned n=0;n<blur.count;++n){
@@ -1999,7 +2106,7 @@ static int render_frame(int drm,struct RenderContext *ctx,uint32_t *visible,uint
         direct_scanout_leave();
         result=2;stage="client_scanout_restore";goto done;
     }
-    const int forceFull=cursorHandoff || g_directMachine.fullDrawOwed || policyFull;
+    const int forceFull=cursorHandoff || g_directMachine.fullDrawOwed || policyFull || g_nvDirectReplacement;
     if(g_directMachine.fullDrawOwed)baselineTicket=0;
     struct DesktopDamageSet damage=forceFull?(struct DesktopDamageSet){1,{{0,0,width,height}}}:
         desktop_damage_current(ctx->damage,identity.display,identity.generation,width,height,footprint);
@@ -2163,16 +2270,18 @@ static int render_frame(int drm,struct RenderContext *ctx,uint32_t *visible,uint
             if(!(head->flags&BROOK_OUTPUT_ENABLED) || layer->clientX!=head->x || layer->clientY!=head->y ||
                layer->clientWidth!=head->width || layer->clientHeight!=head->height)continue;
             const int wholeDesktop=!head->x && !head->y && head->width==width && head->height==height;
-            // On a mixed desktop, the other head must already show the
-            // previous scene, and the new scene must leave its pixels alone.
+            enum DesktopDirectReason copyBlocked=DESKTOP_DIRECT_OK;
             if(!wholeDesktop){
-                if(!g_nvRegionalDraw){fullscreenReason=DESKTOP_DIRECT_REGIONAL_OFF;continue;}
-                if(!g_nvPresentedSequence){fullscreenReason=DESKTOP_DIRECT_NO_BASELINE;continue;}
-                if(!tracked){fullscreenReason=DESKTOP_DIRECT_UNTRACKED_DAMAGE;continue;}
-                if(!desktop_direct_damage_within(&damage,head->x,head->y,head->width,head->height)){
-                    if(fullscreenReason!=DESKTOP_DIRECT_KEEPALIVE)fullscreenReason=DESKTOP_DIRECT_SIBLING_DAMAGE;
-                    continue;
-                }
+                if(!g_nvRegionalDraw)copyBlocked=DESKTOP_DIRECT_REGIONAL_OFF;
+                else if(!g_nvPresentedSequence)copyBlocked=DESKTOP_DIRECT_NO_BASELINE;
+                else if(!tracked)copyBlocked=DESKTOP_DIRECT_UNTRACKED_DAMAGE;
+                else if(!desktop_direct_damage_within(&damage,head->x,head->y,head->width,head->height))
+                    copyBlocked=DESKTOP_DIRECT_SIBLING_DAMAGE;
+            }
+            if(!g_nvDirectScanout && copyBlocked!=DESKTOP_DIRECT_OK){
+                if(fullscreenReason!=DESKTOP_DIRECT_KEEPALIVE || copyBlocked!=DESKTOP_DIRECT_SIBLING_DAMAGE)
+                    fullscreenReason=copyBlocked;
+                continue;
             }
             struct DesktopGpuOffer *offer=layerOffer[focused];
             struct DesktopDirectBuffer layout={0};
@@ -2191,6 +2300,31 @@ static int render_frame(int drm,struct RenderContext *ctx,uint32_t *visible,uint
                 .providerSocket=g_gpuChannel.peer,.window=id->window,
                 .width=head->width,.height=head->height,.stride=layout.stride*4u},
                 .output=head->id,.baseline=g_nvPresentedSequence};
+            if(g_nvDirectScanout && (wholeDesktop || (g_nvRegionalRects && ctx->nvOutputReady && g_nvPresentedSequence)) &&
+               nv_direct_present(offer,frame,&request,modifier)){
+                struct DesktopDamageRect siblingHeads[DESKTOP_HEAD_DAMAGE_MAX];
+                unsigned siblings=0;
+                for(long j=0;j<reported && j<BROOK_OUTPUTS_MAX && siblings<DESKTOP_HEAD_DAMAGE_MAX;++j){
+                    const struct brook_output_desc *o=&outputs[j];
+                    if(j==i || !(o->flags&BROOK_OUTPUT_ENABLED))continue;
+                    siblingHeads[siblings++]=(struct DesktopDamageRect){o->x,o->y,(int64_t)o->x+o->width,(int64_t)o->y+o->height};
+                }
+                if(fullscreenReason!=DESKTOP_DIRECT_KEEPALIVE)
+                    (void)desktop_head_damage(&damage,siblingHeads,siblings,&siblingDraw);
+                fullscreenScanned=1;
+                frameDirect=1;
+                if(siblingDraw.count)break;
+                for(unsigned o=0;o<DESKTOP_GPU_OFFERS;++o)
+                    desktop_gpu_channel_unselect(&g_gpuChannel,&g_gpuChannel.offers[o],frame);
+                timing[4]=monotonic_ns();
+                goto presented_frame;
+            }
+            if(!g_nvFullscreenCopy || g_nvDirect.token)continue;
+            if(copyBlocked!=DESKTOP_DIRECT_OK){
+                if(fullscreenReason!=DESKTOP_DIRECT_KEEPALIVE || copyBlocked!=DESKTOP_DIRECT_SIBLING_DAMAGE)
+                    fullscreenReason=copyBlocked;
+                continue;
+            }
             const struct BrookGpuNvFullscreenBlockCopy blockRequest={.head=request,.modifier=modifier};
             const int fullscreenOp=modifier?BROOK_GPU_HANDOFF_NV_FULLSCREEN_BLOCK_COPY:
                 wholeDesktop?BROOK_GPU_HANDOFF_NV_FULLSCREEN_COPY:BROOK_GPU_HANDOFF_NV_FULLSCREEN_HEAD_COPY;
@@ -2222,8 +2356,15 @@ static int render_frame(int drm,struct RenderContext *ctx,uint32_t *visible,uint
         }
     }
     if(g_nvGlass){
+        if(!fullscreenScanned && g_nvDirect.token){
+            /* The compositor BO missed the direct head's frames. Its first
+             * regular flip must repaint the whole output before reuse. */
+            g_nvDirect.token=0;
+            ctx->nvOutputReady=0;
+        }
         struct DesktopDamageSet draw={1,{{0,0,width,height}}};
-        if(g_nvRegionalDraw && ctx->nvOutputReady && tracked && damage.count && damagePixels<(uint64_t)width*height){
+        if(fullscreenScanned)draw=siblingDraw;
+        else if(!g_nvDirectReplacement && g_nvRegionalDraw && ctx->nvOutputReady && tracked && damage.count && damagePixels<(uint64_t)width*height){
             struct DesktopDamageRect bounds=damage.rects[0];
             for(uint32_t i=1;i<damage.count;++i){
                 const struct DesktopDamageRect *r=&damage.rects[i];
@@ -2255,7 +2396,7 @@ static int render_frame(int drm,struct RenderContext *ctx,uint32_t *visible,uint
             drawPixels+=(uint64_t)(r->right-r->left)*(uint64_t)(r->bottom-r->top);
             if(i)area=desktop_damage_union(area,*r);
         }
-        const uint64_t base=ctx->nvOutputReady && !policyFull?g_nvPresentedSequence:0;
+        uint64_t base=ctx->nvOutputReady && !policyFull && !g_nvDirectReplacement?g_nvPresentedSequence:0;
         /* The retained BO is only a valid baseline after its frame presents.
          * A failed submission or handoff can leave the desktop and BO unequal. */
         ctx->nvOutputReady=0;
@@ -2273,6 +2414,7 @@ nv_quad_replan:
         stage="nv_quad_plan";
         if(!quad_plan_build_auto(scene,words,holes,&draw,g_quadOcclusion,ctx->plan)){
             if(!fullRedraw && desktop_glass_full_redraw(&draw,width,height)){
+                if(fullscreenScanned){fullscreenScanned=0;g_nvDirect.token=0;base=0;}
                 fullRedraw=1;
                 if(!(g_nvRegionalFallbacks++%100))
                     fprintf(stderr,"DESKTOP_NV_GLASS_REGIONAL_FALLBACK stage=%s count=%llu\n",stage,
@@ -2333,6 +2475,7 @@ nv_quad_replan:
                 result=2;g_appWakeNs=monotonic_ns()+2000000ull;goto done;
             }
             if(!fullRedraw && desktop_glass_full_redraw(&draw,width,height)){
+                if(fullscreenScanned){fullscreenScanned=0;g_nvDirect.token=0;base=0;}
                 fullRedraw=1;
                 /* A rejected regional plan becomes a full Glass frame (same
                  * serial and base), not a software-presenter frame. */
@@ -2375,7 +2518,7 @@ nv_quad_replan:
             .frame=request,.serial=g_nvRegionalDraw?++g_nvPresentSequence:0,.base=base,
             .x=area.left,.y=area.top,.width=area.right-area.left,.height=area.bottom-area.top};
         struct BrookGpuNvRegionalRectsPresent regionalRects={.frame=request,.serial=regional.serial,.base=base};
-        const int useRects=g_nvRegionalDraw && g_nvRegionalRects && draw.count>1 && draw.count<=BROOK_GPU_NV_REGIONAL_MAX_RECTS;
+        const int useRects=fullscreenScanned || (g_nvRegionalDraw && g_nvRegionalRects && draw.count>1 && draw.count<=BROOK_GPU_NV_REGIONAL_MAX_RECTS);
         if(draw.count && draw.count<=BROOK_GPU_NV_REGIONAL_MAX_RECTS){
             regionalRects.count=draw.count;
             for(uint32_t i=0;i<draw.count;++i){const struct DesktopDamageRect *r=&draw.rects[i];
@@ -2395,14 +2538,24 @@ nv_quad_replan:
             policyRendered;
         const struct BrookGpuGlassPolicyPartial policyPartial={regionalRects,policyMarker,frameBlur,
             BROOK_GPU_GLASS_POLICY_PARTIAL_VERSION};
-        const int presentOp=policyFrame.revision?BROOK_GPU_HANDOFF_NV_GLASS_POLICY_FRAME:
+        const struct BrookGpuNvDirectSibling sibling={.regions=regionalRects,.output=g_nvDirect.output,
+            .window=g_nvDirect.identity.window,.incarnation=g_nvDirect.identity.incarnation,.offer=g_nvDirect.token};
+        const struct BrookGpuNvDirectReplacement replacement={request,g_nvDirectReplacement};
+        // A direct sibling or retirement replacement never supplies a
+        // guarded Glass policy witness. A subsequent matched frame can.
+        const int presentOp=replacement.generation?BROOK_GPU_HANDOFF_NV_DIRECT_REPLACEMENT:
+            fullscreenScanned?BROOK_GPU_HANDOFF_NV_DIRECT_PRESENT_SIBLING:
+            policyFrame.revision?BROOK_GPU_HANDOFF_NV_GLASS_POLICY_FRAME:
             partialProof?BROOK_GPU_HANDOFF_NV_GLASS_POLICY_PARTIAL:
             useRects?BROOK_GPU_HANDOFF_NV_PRESENT_REGIONAL_RECTS:
             g_nvRegionalDraw?BROOK_GPU_HANDOFF_NV_PRESENT_REGIONAL:BROOK_GPU_HANDOFF_NV_PRESENT;
-        const void *presentRequest=policyFrame.revision?(const void *)&policyFrame:
+        const void *presentRequest=replacement.generation?(const void *)&replacement:
+            fullscreenScanned?(const void *)&sibling:
+            policyFrame.revision?(const void *)&policyFrame:
             partialProof?(const void *)&policyPartial:
             useRects?(const void *)&regionalRects:g_nvRegionalDraw?(const void *)&regional:(const void *)&request;
-        const uint64_t policySerial=policyFrame.revision && supportsPolicyContinuation?regional.serial:0;
+        const uint64_t policySerial=presentOp==BROOK_GPU_HANDOFF_NV_GLASS_POLICY_FRAME &&
+            supportsPolicyContinuation?regional.serial:0;
         unsigned presentDelayUs=desktop_nv_slot_retry_next_us(0,g_nvFastRelease);
         int presentError=0;uint64_t retryStartNs=0;unsigned frameRetries=0;
         for(;;){
@@ -2471,6 +2624,11 @@ nv_quad_replan:
         }
         nv_timing_report(width,height,presentEnd);
         if(presentError){
+            if(fullscreenScanned){
+                result=2;g_appWakeNs=monotonic_ns()+2000000ull;
+                if(g_trackDisplayed)g_trackDisplayed->valid=0;
+                goto done;
+            }
             presentFailed=1;
             errno=presentError;
             goto done;
@@ -2916,16 +3074,16 @@ presented_frame:
 done:
     savedErrno=errno;
     if(fullscreenObserved){
-        const enum FullscreenOutcome outcome=result==0?(fullscreenCopied?FULLSCREEN_COPIED:FULLSCREEN_COMPOSED):
+        const enum FullscreenOutcome outcome=result==0?(fullscreenScanned?FULLSCREEN_SCANNED:fullscreenCopied?FULLSCREEN_COPIED:FULLSCREEN_COMPOSED):
             result==2?FULLSCREEN_SKIPPED:FULLSCREEN_FAILED;
         struct FullscreenCounters *stats=&g_fullscreenStats[outcome];
         ++stats->commits[desktop_fullscreen_commit(&g_fullscreenShown,&fullscreenSource)];
         stats->latchDeferred+=fullscreenLatchDeferred;
         ++stats->reasons[fullscreenReason];
     }
-    if(result==0 && g_nvFullscreenCopy)g_fullscreenShown=fullscreenSource;
+    if(result==0 && (g_nvFullscreenCopy || g_nvDirectScanout))g_fullscreenShown=fullscreenSource;
     if(result==0){
-        if(!fullscreenCopied)client_bodies_presented(&bodies,quadUsed);
+        if(!fullscreenCopied && !fullscreenScanned)client_bodies_presented(&bodies,quadUsed);
         glass_rain_record_presented(rainFrame,monotonic_ns(),quadUsed && rainVisible,
             quadUsed?brook_vk_quad_pass_rain_applied(ctx->quad):0.0f);
     }
@@ -3236,8 +3394,8 @@ static void stats_publish(uint64_t now){
                 memcpy(g_statsJson+length-2,rows,used);length=length-2+used;}
         }
     }
-    if(g_nvFullscreenCopy && length>=2 && g_statsJson[length-2]=='}'){
-        static const char *const names[]={"copied","composed","skipped","failed"};
+    if((g_nvFullscreenCopy || g_nvDirectScanout) && length>=2 && g_statsJson[length-2]=='}'){
+        static const char *const names[]={"copied","composed","skipped","failed","scanned"};
         char rows[6144];size_t used=0;
         used+=(size_t)snprintf(rows+used,sizeof(rows)-used,",\"fullscreen_copy\":{");
         for(unsigned i=0;i<FULLSCREEN_OUTCOMES && used<sizeof(rows);++i){
@@ -3585,6 +3743,8 @@ int main(int argc,char **argv){
             usleep(100000);
         }
         g_nvFullscreenCopy=syscall(BROOK_SYS_GPU_HANDOFF_CTL,BROOK_GPU_HANDOFF_NV_FULLSCREEN_CAP,0,0,0,0,0)==1;
+        g_nvDirectProvisioned=syscall(BROOK_SYS_GPU_HANDOFF_CTL,BROOK_GPU_HANDOFF_NV_DIRECT_CAP,0,0,0,0,0)==1;
+        nv_direct_poll();
         g_nvRegionalDraw=syscall(BROOK_SYS_GPU_HANDOFF_CTL,BROOK_GPU_HANDOFF_NV_REGIONAL_DRAW_CAP,0,0,0,0,0)==1;
         /* An older kernel rejects the argument: keep one desktop-wide box. */
         g_nvRegionalRects=g_nvRegionalDraw && syscall(BROOK_SYS_GPU_HANDOFF_CTL,BROOK_GPU_HANDOFF_NV_REGIONAL_DRAW_CAP,
@@ -3593,8 +3753,8 @@ int main(int argc,char **argv){
         atexit(glass_stamps_exit);
         {const char *latch=getenv("BROOK_NV_GLASS_LATCH_READY");g_nvLatchReadyBoot=!(latch && !strcmp(latch,"0"));
          g_desktopGpuLatchReady=g_nvLatchReadyBoot;}
-        fprintf(stderr,"DESKTOP_NV_GLASS_ATTACHED renderD130 fullscreen_copy=%d regional_draw=%d regional_rects=%d fast_release=%d latch_ready=%d\n",
-                g_nvFullscreenCopy,g_nvRegionalDraw,g_nvRegionalRects,g_nvFastRelease,g_desktopGpuLatchReady);
+        fprintf(stderr,"DESKTOP_NV_GLASS_ATTACHED renderD130 fullscreen_copy=%d direct_scanout=%d regional_draw=%d regional_rects=%d fast_release=%d latch_ready=%d\n",
+                g_nvFullscreenCopy,g_nvDirectScanout,g_nvRegionalDraw,g_nvRegionalRects,g_nvFastRelease,g_desktopGpuLatchReady);
     }else{
         drm=open("/dev/dri/renderD129",O_RDWR|O_CLOEXEC);
         if(drm<0){perror("desktop render node");return 1;}

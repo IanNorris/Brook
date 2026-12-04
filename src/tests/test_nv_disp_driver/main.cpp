@@ -8,6 +8,7 @@
 #include "nv_disp_hole.h"
 #include "nv_glass_layout.h"
 #include "nv_glass_policy_transaction.h"
+#include "nv_direct_admission.h"
 #include "nv_ce_present_api.h"
 static Rom g_rom;
 
@@ -89,6 +90,148 @@ static void TestBothOutputs(){
      g.d->Command("down all");assert(!g.d->AnyLive());g.Gop0();
      for(auto& l:g.b.lines)assert(l.size()<318&&l.back()=='\n');              // no truncated status lines
      assert(g.b.Count("\"nv_driver_out\":1")>=1);}
+}
+
+static void TestDirectClientAndSibling(){
+    DRig g;
+    constexpr uint64_t limit=(8ull<<30)-1;
+    g.r0->base.clientIsoLimit=g.r1->cfg.base.clientIsoLimit=limit;
+    assert(g.d->Up0() && g.d->Up1());
+    assert(!memcmp(g.r0->img.words,g.r1->img.words,sizeof(g.r0->img.words)));
+    auto& flipper=g.d->f[0];
+    constexpr int8_t slot=NvWindowFlipper<HBackend>::kFirstClient;
+    const Surface first{0x40000000,3840,2160,15360,c57e::FORMAT_X8R8G8B8};
+    ClientSurface tiled{};
+    const uint64_t tiledBytes=15360ull*2304;
+    assert(ClientScanoutSurface(first,tiledBytes,limit,true,5,tiled));
+    assert(!ClientScanoutSurface(first,tiledBytes-1,limit,true,5,tiled));
+    assert(!ClientScanoutSurface(first,tiledBytes,first.vram+tiledBytes-2,true,5,tiled));
+    assert(!ClientScanoutSurface(first,tiledBytes,limit,true,6,tiled));
+    auto misaligned=first;misaligned.vram+=256;
+    assert(!ClientScanoutSurface(misaligned,tiledBytes,limit,true,5,tiled));
+    assert(tiled.handle==kHandleClientBlock && tiled.storage==5);
+    g.c.manualLoadv=true;
+    assert(flipper.PresentClient(slot,tiled)==0 && flipper.ClientOwned(slot));
+    assert(flipper.PresentClient(slot,tiled)<0);
+    assert(g.Arm(1,c57e::SET_CONTEXT_DMA_ISO0)==kHandleClientBlock);
+    assert(g.Arm(1,c57e::SET_STORAGE)==5 && g.Arm(1,c57e::SET_OFFSET0)==first.vram>>8);
+    ++g.c.loadvManual[0];
+    assert(flipper.Poll()==FlipState::Idle && flipper.front==slot);
+    auto& sibling=g.d->f[1];
+    const int8_t back=sibling.Back();
+    assert(back>=0 && sibling.Present(back)==0);
+    ++g.c.loadvManual[1];
+    assert(sibling.Poll()==FlipState::Idle && sibling.front==back);
+    assert(flipper.front==slot && flipper.ClientOwned(slot));
+    const int8_t compose=flipper.Back();
+    assert(compose>=0 && compose<int8_t(flipper.nbuf) && flipper.Present(compose,0,1,37)==0);
+    assert(!flipper.confirmedReplacement);
+    ++g.c.loadvManual[0];
+    assert(flipper.Poll()==FlipState::Idle && flipper.front==compose && flipper.ClientOwned(slot));
+    assert(flipper.confirmedReplacement==37);
+    ++g.c.loadvManual[0];
+    flipper.TickVblank();
+    assert(!flipper.ClientOwned(slot));
+    g.c.manualLoadv=false;
+    g.d->Quiesce();
+    g.Gop0();
+}
+static void TestDirectLiveAdmission(){
+    DRig g;
+    constexpr uint64_t limit=(8ull<<30)-1;
+    g.r0->base.clientIsoLimit=g.r1->cfg.base.clientIsoLimit=limit;
+    assert(g.d->Up0() && g.d->Up1());
+    g.c.manualLoadv=true;
+    DirectAdmission policy;
+    const uint64_t owner=13, display=21;
+    assert(!policy.Enable(owner,display,3,0,0));
+    policy.Observe(owner,display);
+    assert(policy.Enable(owner,display,3,0,0));
+    const uint64_t on=policy.generation;
+    assert(policy.Enable(owner,display,3,0,0) && policy.generation==on);
+    assert(!policy.Admit(owner+1,display) && !policy.Admit(owner,display+1));
+    constexpr int8_t slot=NvWindowFlipper<HBackend>::kFirstClient;
+    ClientSurface client{};
+    const Surface src{0x40000000,3840,2160,15360,c57e::FORMAT_X8R8G8B8};
+    assert(ClientScanoutSurface(src,15360ull*2304,limit,true,5,client));
+    auto& a=g.d->f[0];auto& b=g.d->f[1];
+    assert(a.PresentClient(slot,client)==0);
+    assert(a.PresentClient(slot+1,client)==1 && a.queued==slot+1);
+    assert(b.PresentClient(slot,client)==0);
+    ++g.c.loadvManual[1];
+    assert(b.Poll()==FlipState::Idle && b.front==slot);
+    policy.NoteClient(0);policy.NoteClient(1);
+    policy.Disable(100);
+    const uint64_t off=policy.generation;
+    policy.Disable(101);
+    const auto refresh=[&](uint64_t now) {
+        uint32_t held=0,replaced=0;
+        for(uint32_t head=0;head<2;++head){
+            const auto& f=g.d->f[head];
+            if(f.ClientOwned(slot) || f.ClientOwned(slot+1))held|=1u<<head;
+            if(f.confirmedReplacement==off && f.front>=0 && !f.IsClient(f.front))replaced|=1u<<head;
+        }
+        policy.Refresh(owner,display,3,held,0,replaced,now);
+    };
+    assert(off==on+1 && !policy.Admit(owner,display));
+    assert(!policy.ReplacementTag(owner,display,0,on));
+    assert(!policy.ReplacementTag(owner,display,0,0));
+    assert(!policy.ReplacementTag(owner+1,display,0,off));
+    assert(!policy.ReplacementTag(owner,display+1,0,off));
+    assert(!policy.Enable(owner,display,3,3,0));
+    const int8_t aBack=a.Back(), bBack=b.Back();
+    assert(aBack>=0 && bBack>=0);
+    assert(a.Present(aBack,0,1,policy.ReplacementTag(owner,display,0,off))==1 && a.queued==aBack);
+    assert(!a.ClientOwned(slot+1));
+    // A newer unmarked compose replacing a queued proof cannot certify Off.
+    assert(a.Present(aBack)==1 && !a.replacementTag[aBack]);
+    assert(a.Present(aBack,0,1,off)==1);
+    assert(b.Present(bBack,0,1,policy.ReplacementTag(owner,display,1,off))==0);
+    refresh(102);
+    assert(policy.phase==DirectAdmissionPhase::Draining && !policy.confirmed);
+    ++g.c.loadvManual[1];b.Poll();
+    assert(b.confirmedReplacement==off && b.ClientOwned(slot));
+    refresh(103);
+    assert(!policy.confirmed);
+    ++g.c.loadvManual[1];b.TickVblank();
+    refresh(104);
+    assert(policy.confirmed==2);
+    ++g.c.loadvManual[0];a.Poll(); // the armed direct slot becomes front
+    assert(a.front==slot && !a.confirmedReplacement);
+    ++g.c.loadvManual[0];a.Poll(); // the newly armed replacement becomes front
+    assert(a.confirmedReplacement==off && a.ClientOwned(slot));
+    refresh(105);
+    assert(policy.phase==DirectAdmissionPhase::Draining && policy.confirmed==2);
+    ++g.c.loadvManual[0];a.TickVblank();
+    refresh(106);
+    assert(policy.phase==DirectAdmissionPhase::Off && policy.confirmed==3);
+    assert(policy.Enable(owner,display,3,0,0));
+    assert(policy.generation==off+1);
+    policy.Disable(107); // No client was submitted in this generation.
+    assert(policy.phase==DirectAdmissionPhase::Off && !policy.affected);
+    g.c.manualLoadv=false;
+    g.d->Quiesce();
+}
+
+static void TestDirectLiveUncertainty() {
+    for(unsigned failure=0;failure<5;++failure){
+        DirectAdmission policy;
+        policy.Observe(7,8);
+        assert(policy.Enable(7,8,3,0,0));
+        policy.NoteClient(1);
+        policy.Disable(100);
+        policy.Refresh(failure==0?9:7,failure==1?9:8,failure==2?1:3,2,
+                       failure==3?2:0,2,failure==4?2100:101);
+        assert(policy.phase==DirectAdmissionPhase::Uncertain && !policy.Admit(7,8));
+        assert(!policy.ReplacementTag(7,8,1,policy.generation));
+        policy.Observe(9,9);
+        assert(!policy.Enable(9,9,3,0,0));
+        policy.Disable(2200);
+        assert(policy.phase==DirectAdmissionPhase::Uncertain);
+    }
+    DirectAdmission waiting;
+    waiting.Disable(1);
+    assert(!waiting.allowBootOn && waiting.phase==DirectAdmissionPhase::Off);
 }
 static void TestFailures(){
     // A wedged window 0: the flip times out, the restore cannot land, the abort runs and
@@ -1123,7 +1266,7 @@ int main(){
     TestCaptureTimeoutDoesNotInterruptPresent();
     TestSubtractRect();TestHolePresent();TestGlassToSoftwareRepairsEverySlot();
     TestShadowDiff();TestUsToWrap();TestHeadOneThird();TestDown1WithQueuedFrame();
-    TestOutput0();TestBothOutputs();TestFailures();TestPacing();TestLoadv();TestAgeRepair();TestTripleMailbox();TestVblankCounter();
+    TestOutput0();TestBothOutputs();TestDirectClientAndSibling();TestDirectLiveAdmission();TestDirectLiveUncertainty();TestFailures();TestPacing();TestLoadv();TestAgeRepair();TestTripleMailbox();TestVblankCounter();
     TestMsToVblank();
     puts("test_nv_disp_driver: ok");return 0;
 }

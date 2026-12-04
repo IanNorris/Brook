@@ -148,6 +148,7 @@ pkgs.stdenv.mkDerivation {
     $CC -std=c11 -O2 -Wall -Wextra -Werror desktop_renderer_host_test.c renderer.o graphics_image.o graphics_pass.o quad_pass.o -lvulkan -lm -o brook-desktop-renderer-host-test
     ./brook-desktop-renderer-host-test --scanout-backpressure-qa
     ./brook-desktop-renderer-host-test --client-scanout-qa
+    ./brook-desktop-renderer-host-test --nv-direct-scanout-qa
     ./brook-desktop-renderer-host-test --rain-stats-qa "$PWD/rain"
     ./brook-desktop-renderer-host-test --glass-policy-latch-qa
     ./brook-desktop-renderer-host-test --glass-policy-stats-qa "$PWD/glass-policy"

@@ -270,6 +270,53 @@ struct BrookGpuGlassPolicyPartial {
     uint32_t blur, version;
 };
 
+/* The previous direct-scanout prototype used 53–58. Keep its wire disjoint. */
+#define BROOK_GPU_HANDOFF_NV_DIRECT_CAP 64
+#define BROOK_GPU_HANDOFF_NV_DIRECT_PRESENT 65
+#define BROOK_GPU_HANDOFF_NV_DIRECT_STATUS 66
+#define BROOK_GPU_HANDOFF_NV_DIRECT_PRESENT_SIBLING 67
+#define BROOK_GPU_HANDOFF_NV_DIRECT_POLICY 68
+#define BROOK_GPU_HANDOFF_NV_DIRECT_REPLACEMENT 69
+#define BROOK_GPU_NV_DIRECT_POLICY_VERSION 1u
+enum BrookGpuNvDirectPhase {
+    BROOK_GPU_NV_DIRECT_OFF, BROOK_GPU_NV_DIRECT_ON,
+    BROOK_GPU_NV_DIRECT_DRAINING, BROOK_GPU_NV_DIRECT_UNCERTAIN,
+};
+struct BrookGpuNvDirectPolicy {
+    uint64_t generation, display;
+    uint32_t version, phase, provisioned, affectedHeads;
+    uint32_t replacedAndRetiredHeads, heldHeads;
+};
+/* The current renderer submits a fresh full-desktop composition for this drain. */
+struct BrookGpuNvDirectReplacement {
+    struct BrookGpuNvPresent frame;
+    uint64_t generation;
+};
+#define BROOK_GPU_NV_DIRECT_HOLDS 4u
+#define BROOK_GPU_NV_DIRECT_HEADS 2u
+
+/* A provider keeps the offer latched until its identity disappears from
+ * STATUS. The kernel retains the backing through armed, front and retired
+ * fetches. The regional sibling op explicitly preserves the direct head. */
+struct BrookGpuNvDirectPresent {
+    struct BrookGpuNvFullscreenHeadCopy head;
+    uint64_t modifier, offer;
+    int32_t fenceFd;
+    uint32_t reserved;
+};
+struct BrookGpuNvDirectHeadStatus {
+    uint64_t front, armed, queued;
+    uint64_t held[BROOK_GPU_NV_DIRECT_HOLDS];
+};
+struct BrookGpuNvDirectStatus {
+    struct BrookGpuNvDirectHeadStatus heads[BROOK_GPU_NV_DIRECT_HEADS];
+    uint32_t uncertainHeads, reserved;
+};
+struct BrookGpuNvDirectSibling {
+    struct BrookGpuNvRegionalRectsPresent regions;
+    uint32_t output, window;
+    uint64_t incarnation, offer;
+};
 struct BrookGpuNvFullscreenBlockCopy {
     struct BrookGpuNvFullscreenHeadCopy head;
     uint64_t modifier; // one uncompressed, zero-offset Turing block-linear plane

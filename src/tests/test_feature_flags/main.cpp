@@ -101,6 +101,10 @@ void Defaults() {
         assert(sched.platform == Platform::Any && sched.phase == Phase::Boot && sched.kind == Kind::Switch);
         assert(!strcmp(Default(sched, false), "on") && !strcmp(Default(sched, true), "on") && ValidateValue(sched, {"off", 3}));
     }
+    const Flag& direct = kFlags[Index("nv-glass-direct-scanout")];
+    assert(direct.phase == Phase::Boot && direct.application == ApplyKind::Reboot);
+    assert(Supports(direct, true, false) && !Supports(direct, false, true));
+    assert(!strcmp(Default(direct, true), "off") && ValidateValue(direct, {"on", 2}));
     const Flag& damage = kFlags[Index("wayland-shm-damage")];
     assert(damage.platform == Platform::Any && damage.phase == Phase::Boot);
     assert(!strcmp(Default(damage, true), "off") && ValidateValue(damage, {"on", 2}));

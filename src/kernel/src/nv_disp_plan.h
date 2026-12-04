@@ -119,6 +119,7 @@ constexpr uint32_t kObjBase=0x2000, kCtxDmaBytes=0x20; // 24 B used, 32 B granul
 constexpr uint32_t kClientId=0x40; // HASH_TBL_CLIENT_ID; = 0x610b2c value (N1 384, 357)
 // Handles nouveau uses (dispnv50/handles.h) plus the GOP's own ISO handle.
 constexpr uint32_t kHandleSync=0xf0000000, kHandleVram=0xf0000001, kHandleIsoPitch=0xfb000000,
+                   kHandleClientPitch=0xfb000100, kHandleClientBlock=0xfb000101,
                    kHandleGop=0x45564144; // "DAVE", window 0 ISO handle left by the GOP
 
 // nouveau's hash (N4 27-38): xor-fold the handle in 10-bit chunks, ^ chid<<6.
@@ -147,6 +148,28 @@ struct RamhtUse{uint32_t chid,handle,objIndex;};
 
 // --------------------------------------------------------------- the plan
 struct Surface{uint64_t vram;uint32_t width,height,pitch,format;};
+struct ClientSurface {
+    Surface surface;
+    uint32_t handle, storage;
+};
+
+// C57E takes byte pitch / 64 in pitch layout and horizontal GOBs in block
+// layout. The modifier and exclusive backing lifetime are checked by the caller.
+inline bool ClientScanoutSurface(Surface s, uint64_t bytes, uint64_t limit,
+                                 bool block, uint32_t blockHeight, ClientSurface& out) {
+    if (!limit || !bytes || !s.vram || (s.vram & 255) || s.vram >> 40 ||
+        s.vram > limit || bytes - 1 > limit - s.vram || !s.width || !s.height ||
+        s.width > 0xffff || s.height > 0xffff || (s.pitch & 63) ||
+        s.pitch < uint64_t(s.width) * 4 || (s.pitch >> 6) > 0x1fff ||
+        (s.format != c57e::FORMAT_A8R8G8B8 && s.format != c57e::FORMAT_X8R8G8B8) ||
+        blockHeight > 5 || (!block && blockHeight)) return false;
+    const uint64_t blockRows = uint64_t{8} << blockHeight;
+    const uint64_t rows = block ? (s.height + blockRows - 1) & ~(blockRows - 1) : s.height;
+    if (bytes < rows * s.pitch || (block && (s.vram & ((512u << blockHeight) - 1)))) return false;
+    out = {s, block ? kHandleClientBlock : kHandleClientPitch,
+           block ? blockHeight : c57e::LAYOUT_PITCH << 4};
+    return true;
+}
 // Window state that connecting the channel may reset in ASSY (live 23 Nov: SET_PARAMS
 // read 0xe9 = A1R5G5B5 right after connect, GOP ARM 0xcf). Submission 1 replays every
 // documented C57E method it does not otherwise set, with the value read from ARM when
@@ -195,6 +218,7 @@ struct Config{
     Surface surf[2]{};          // [0] = the GOP surface (restore target), [1] = back buffer
     uint64_t instVram=0, corePushVram=0, wndwPushVram=0, syncVram=0;
     uint64_t isoLimit=0;        // last VRAM byte the ISO ctxdma may reach
+    uint64_t clientIsoLimit=0;  // optional absolute VRAM limit, separate from the console context
     bool coreChannel=false;     // stage B: also connect the core channel (no core UPDATE)
     bool gopHandle=true;        // also bind "DAVE" -> surf[0] so restore re-arms the GOP handle
     bool mirrorRmHash=false;    // duplicate every RAMHT entry at the RM-hash slot too
@@ -224,8 +248,8 @@ enum class Err:uint8_t{Ok,Align,Overlap,Bounds,Usage,Format,PushFull,HashFull,To
 // ---- instance memory image
 struct InstImage{
     uint32_t words[kInstBytes/4];
-    CtxDma obj[4];uint32_t objCount;
-    RamhtUse use[8];uint32_t useCount;
+    CtxDma obj[5];uint32_t objCount;
+    RamhtUse use[10];uint32_t useCount;
 };
 inline uint32_t ObjOffset(uint32_t i){return kObjBase+i*kCtxDmaBytes;}
 inline void WriteCtxDma(uint32_t* w,uint32_t off,const CtxDma& d){
@@ -250,6 +274,11 @@ inline Err BuildInstImage(const Config& c,InstImage& img){
     img.obj[img.objCount++]={kHandleIsoPitch,kFlagsIsoPitch,0,c.isoLimit};
     if(c.gopHandle)img.obj[img.objCount++]={kHandleGop,kFlagsIsoPitch,c.surf[0].vram,
         c.surf[0].vram+uint64_t(c.surf[0].pitch)*c.surf[0].height-1};
+    const uint32_t client = img.objCount;
+    if (c.clientIsoLimit) {
+        img.obj[img.objCount++]={kHandleClientPitch,kFlagsIsoPitch,0,c.clientIsoLimit};
+        img.obj[img.objCount++]={kHandleClientBlock,kFlagsIsoPitch | kDmaKindBl,0,c.clientIsoLimit};
+    }
     for(uint32_t i=0;i<img.objCount;++i)WriteCtxDma(img.words,ObjOffset(i),img.obj[i]);
     auto bind=[&](uint32_t chid,uint32_t obj)->bool{
         const uint32_t h=img.obj[obj].handle;
@@ -261,6 +290,11 @@ inline Err BuildInstImage(const Config& c,InstImage& img){
     if(!bind(wch,0)||!bind(wch,1)||(c.gopHandle&&!bind(wch,2)))return Err::HashFull;
     if((c.coreChannel||c.bindCore)&&!bind(kChidCore,0))return Err::HashFull;
     if(c.extraWindowChid&&(!bind(c.extraWindowChid,0)||!bind(c.extraWindowChid,1)))return Err::HashFull;
+    if (c.clientIsoLimit) {
+        if (!bind(wch,client) || !bind(wch,client+1)) return Err::HashFull;
+        if (c.extraWindowChid && (!bind(c.extraWindowChid,client) || !bind(c.extraWindowChid,client+1)))
+            return Err::HashFull;
+    }
     return Err::Ok;
 }
 
@@ -294,6 +328,13 @@ inline void PushWindowFlip(Push& p,const Surface& s,uint32_t handle,uint32_t int
     p.Mthd(c57e::SET_PRESENT_CONTROL,interval&0xf);
     p.Mthd(c57e::SET_SIZE,SurfSize(s),c57e::LAYOUT_PITCH<<4,s.format&0xff,(s.pitch>>6)&0x1fff);
     p.Mthd(c57e::SET_CONTEXT_DMA_ISO0,handle);
+    p.Mthd(c57e::SET_OFFSET0,uint32_t(s.vram>>8));
+}
+inline void PushClientFlip(Push& p, const ClientSurface& client, uint32_t interval) {
+    const Surface& s = client.surface;
+    p.Mthd(c57e::SET_PRESENT_CONTROL,interval&0xf);
+    p.Mthd(c57e::SET_SIZE,SurfSize(s),client.storage,s.format&0xff,s.pitch>>6);
+    p.Mthd(c57e::SET_CONTEXT_DMA_ISO0,client.handle);
     p.Mthd(c57e::SET_OFFSET0,uint32_t(s.vram>>8));
 }
 // wndwc37e_update (N7 270-287): no core/cursor interlock, window interlock = self.
