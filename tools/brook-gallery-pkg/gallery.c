@@ -373,7 +373,9 @@ int main(int argc,char **argv) {
         ".gallery-app-name { font-weight: bold; }"
         ".gallery-app-summary { font-size: 13px; color: @brook_dim; }"
         ".gallery-detail, .gallery-detail viewport { background-color: @brook_raised; }"
-        ".gallery-detail-card { background-image: linear-gradient(to bottom,"
+        /* The gradient reaches the card's edges; its top corners follow the
+         * card's (14 px radius less its 1 px border). */
+        ".gallery-detail-card { padding: 20px; border-radius: 13px 13px 0 0; background-image: linear-gradient(to bottom,"
         "  mix(@brook_raised, @brook_accent, 0.10), @brook_raised 210px); }"
         ".gallery-detail-title { font-size: 27px; font-weight: bold; }"
         ".gallery-detail-summary { font-size: 16px; color: @brook_dim; }"

@@ -607,7 +607,9 @@ GtkWidget *flathub_page_new(void)
     g_signal_connect_after(page->apps, "size-allocate", G_CALLBACK(apps_allocated), page);
     gtk_paned_pack1(GTK_PANED(split), scroll, FALSE, TRUE);
     GtkWidget *detail_box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 12);
-    gtk_container_set_border_width(GTK_CONTAINER(detail_box), 20);
+    /* The 20 px inset is CSS padding (.gallery-detail-card), not a container
+     * border width: GTK draws a widget's background inside its border width,
+     * which left the card's plain colour as a frame around the gradient. */
     gtk_style_context_add_class(gtk_widget_get_style_context(detail_box), "gallery-detail-card");
     page->heading = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 14);
     gtk_box_pack_start(GTK_BOX(detail_box), page->heading, FALSE, FALSE, 0);
