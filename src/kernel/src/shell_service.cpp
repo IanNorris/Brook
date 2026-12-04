@@ -138,6 +138,7 @@ int64_t Register(Process& proc)
         g_incarnation = proc.incarnation;
         __atomic_store_n(&g_registered, true, __ATOMIC_RELEASE);
     }
+    SerialPrintf("CLEARWATER_SHELL_REGISTERED wire=%u\n", ShellServiceVersion);
     CompositorWake();
     return 0;
 }
@@ -888,7 +889,14 @@ int64_t ShellServiceSyscallInvoke(uint64_t op, uint64_t exchange, uint64_t paylo
     KernelOperationGuard guard(proc);
     switch (ShellServiceOp(op)) {
     case ShellServiceOp::Register:
-        if (exchange || payload || bytes != ShellServiceVersion) return -22;
+        if (exchange || payload) return -22;
+        if (bytes != ShellServiceVersion) {
+            static bool loggedMismatch = false;
+            if (!__atomic_exchange_n(&loggedMismatch, true, __ATOMIC_RELAXED))
+                SerialPrintf("CLEARWATER_SHELL_WIRE_MISMATCH offered=%lu required=%u\n",
+                             static_cast<unsigned long>(bytes), ShellServiceVersion);
+            return -22;
+        }
         return Register(*proc);
     case ShellServiceOp::Receive:
         if (bytes != sizeof(ShellSnapshot)) return -22;
