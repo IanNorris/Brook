@@ -1,6 +1,6 @@
 #include <cassert>
 #include <cstdint>
-#include "../../kernel/src/highres_deadline.h"
+#include "../../kernel/src/highres_runtime.h"
 
 namespace brook {
 namespace {
@@ -83,6 +83,46 @@ int main()
     assert(HighresLapicCount(1000, 800, 16000) == 48);
     assert(HighresLapicCount(1000, 2000000, 16000) == 16000);
 
+    using Action = HighresTimerAction;
+    auto handover = HighresPlanIrq(1000000, 450000, false, true, 450000);
+    assert(handover.action == Action::KeepOneShot && !handover.coarseTick);
+    handover = HighresPlanIrq(1000000, 1000000, false, true, 1000100);
+    assert(handover.action == Action::RestorePeriodic && handover.coarseTick);
+    handover = HighresPlanIrq(0, HighresNoDeadline, false, true, 2000100);
+    assert(handover.action == Action::KeepPeriodic && handover.coarseTick);
+    handover = HighresPlanIrq(0, HighresNoDeadline, true, true, 3000100);
+    assert(handover.action == Action::BeginOneShot && handover.coarseTick);
+    handover = HighresPlanIrq(1000000, 450000, false, false, 0);
+    assert(handover.action == Action::RestorePeriodic && !handover.coarseTick);
+    assert(HighresPeriodicRemainderNs(12000, 16000) == 750000);
+    assert(HighresPeriodicRemainderNs(16000, 16000) == HighresPeriodNs);
+
+    // The timer can carry several deadline IRQs across a transition without
+    // advancing the coarse scheduler phase an extra time.
+    const auto enter = HighresPlanIrq(0, HighresNoDeadline, true, true, 1000000);
+    const auto beforeOffDeadline = HighresPlanIrq(2000000, 1250000, true, true, 1250000);
+    const auto afterOffDeadline = HighresPlanIrq(2000000, 1500000, false, true, 1500000);
+    const auto leave = HighresPlanIrq(2000000, 2000000, false, true, 2000000);
+    const auto next = HighresPlanIrq(0, HighresNoDeadline, false, true, 3000000);
+    assert(enter.coarseTick && !beforeOffDeadline.coarseTick && !afterOffDeadline.coarseTick);
+    assert(leave.coarseTick && next.coarseTick && leave.action == Action::RestorePeriodic);
+
+
+    const auto on = HighresModeRequest(7, true);
+    const auto off = HighresModeRequest(8, false);
+    HighresModeTotals acks{};
+    acks.Observe(off, HighresModeAck(on, HighresTimerMode::OneShot));
+    acks.Observe(off, HighresModeAck(off, HighresTimerMode::Periodic));
+    assert(acks.participants == 2 && acks.pending == 1 && acks.periodic == 1);
+    acks = {};
+    acks.Observe(off, HighresModeAck(off, HighresTimerMode::ClockFallback));
+    acks.Observe(off, HighresModeAck(off, HighresTimerMode::Periodic));
+    assert(!acks.pending && acks.periodic == 2 && acks.clockFallback == 1);
+    acks = {};
+    acks.Observe(on, HighresModeAck(on, HighresTimerMode::ClockFallback));
+    acks.Observe(on, HighresModeAck(on, HighresTimerMode::OneShot));
+    assert(acks.pending == 1 && acks.oneShot == 1 && acks.clockFallback == 1);
+
     Process task, idle, later, owned;
     g_perCpu[0] = {&idle, &idle};
     clockNow = 200;
@@ -118,7 +158,10 @@ int main()
     for (auto& proc : queued) assert(Arm(proc, 5000));
     assert(queued[127].refs == 1 && !queued[127].wakeupTick);
     assert(!queued[128].refs && queued[128].wakeupTick == 700);
+    precise = false;
+    const auto beforeCoarseBatch = programmed;
     assert(SchedulerHighresExpire(0, 5010));
+    assert(programmed == beforeCoarseBatch);
     assert(SchedulerHighresEarliest(0) == 5000); // remaining work stays armed after bounded batch
     unsigned armed = 0;
     for (auto& proc : queued) {
@@ -126,6 +169,7 @@ int main()
         Cancel(proc);
     }
     assert(armed == 128 - 16);
+    precise = true;
     assert(Arm(task, 6000) && task.refs == 1);
     precise = false; // a CPU that was admitted loses its stable clock flag
     assert(SchedulerHighresClockFallback(0));
@@ -137,4 +181,46 @@ int main()
     assert(Arm(task, 7000));
     assert(!SchedulerHighresExpire(0, 6000));
     assert(SchedulerHighresExpire(0, 7000) && !task.refs);
+
+    // Old absolute waits survive periodic restoration without becoming coarse
+    // relative waits or disabling cancellation under scheduler ownership.
+    Process longWait, finiteBefore, newWait, eventWins, timerWins;
+    constexpr uint64_t far = 3600ULL * 1000000000;
+    assert(Arm(longWait, far));
+    assert(Arm(finiteBefore, 1700000));
+    assert(Arm(eventWins, 2100000));
+    assert(Arm(timerWins, 2200000));
+    const auto beforeOff = programmed;
+    precise = false;
+    assert(Arm(newWait, 1600000, 432) && !newWait.refs && newWait.wakeupTick == 432);
+    const auto restores = HighresPlanIrq(1000000, 1000000, false, true, 1000000);
+    assert(restores.action == Action::RestorePeriodic && restores.coarseTick);
+    assert(!SchedulerHighresExpire(0, 1699999));
+    assert(SchedulerHighresExpire(0, 2000000) && finiteBefore.state == ProcessState::Ready);
+    const unsigned beforeRaces = kicks;
+    // Deterministically exercise both lock orders for a remote event wake.
+    const auto signal = [](Process& waiter) {
+        const auto flags = SchedLockAcquire(g_readyLock);
+        const bool blocked = waiter.state == ProcessState::Blocked;
+        if (blocked) SchedulerMakeReadyLocked(&waiter);
+        SchedLockRelease(g_readyLock, flags);
+        if (blocked) KickIdleCpu(WakeHint{});
+    };
+    cpu = 1;
+    signal(eventWins);
+    assert(!SchedulerHighresExpire(0, 2100000) && !eventWins.refs);
+    assert(eventWins.state == ProcessState::Ready);
+    assert(SchedulerHighresExpire(0, 2200000));
+    signal(timerWins);
+    assert(kicks == beforeRaces + 2 && !timerWins.refs && programmed == beforeOff);
+    assert(SchedulerHighresEarliest(0) == far && longWait.refs == 1);
+
+    cpu = 0;
+    precise = true;
+    const auto restarts = HighresPlanIrq(0, HighresNoDeadline, true, true, 3000000);
+    assert(restarts.action == Action::BeginOneShot && restarts.coarseTick);
+    assert(SchedulerHighresEarliest(0) == far && !SchedulerHighresExpire(0, far - 1));
+    assert(SchedulerHighresExpire(0, far) && !longWait.refs);
+    assert(!SchedulerHighresExpire(0, far));
+
 }

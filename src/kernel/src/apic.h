@@ -54,6 +54,21 @@ bool ApicEnableHighresDeadlines();
 bool ApicHighresDeadlinesEnabled();
 bool ApicReadHighresLocalClock(uint64_t& now);
 void ApicAdvanceHighresDeadline(uint64_t deadline);
+#if defined(BROOK_HIGHRES_TRANSIENT)
+enum class HighresModeResult : uint8_t { Accepted, Busy, Unavailable };
+struct HighresModeStatus {
+    uint64_t epoch;
+    bool requested;
+    uint32_t participants;
+    uint32_t periodic;
+    uint32_t oneShot;
+    uint32_t pending;
+    uint32_t clockFallback;
+};
+HighresModeStatus ApicHighresModeStatus();
+HighresModeResult ApicRequestHighresModeLocked(bool on);
+#endif
+
 
 // Send End-of-Interrupt to the LAPIC.  Must be called at the end of every
 // LAPIC-sourced interrupt handler.

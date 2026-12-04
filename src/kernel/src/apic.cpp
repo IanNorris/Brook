@@ -23,7 +23,7 @@ extern "C" void PlatformPowerResetWatchdogTick(uint64_t now);
 #include "tick_clock.h"
 #include "runtime_accounting.h"
 #include "timer_irq_arrivals.h"
-#include "highres_deadline.h"
+#include "highres_runtime.h"
 #include "scheduler.h"
 #include "process.h"
 #include "mouse.h"
@@ -450,7 +450,37 @@ struct HighresLocalClockEvent {
     uint64_t programmed = HighresNoDeadline;
 };
 HighresLocalClockEvent g_highresClock[MAX_CPUS];
-bool g_highresRequested = false;
+uint64_t g_highresRequest = HighresModeRequest(0, false);
+#if defined(BROOK_HIGHRES_TRANSIENT)
+uint64_t g_highresAcks[MAX_CPUS];
+
+void PublishHighresMode(uint32_t cpu, uint64_t request, HighresTimerMode mode)
+{
+    const auto old = __atomic_load_n(&g_highresAcks[cpu], __ATOMIC_RELAXED);
+    if (mode == HighresTimerMode::Periodic && old == HighresModeAck(request, HighresTimerMode::ClockFallback))
+        return; // An unstable restoration remains visible for this request.
+    const uint64_t ack = HighresModeAck(request, mode);
+    if (old == ack) return;
+    constexpr uint32_t modeMask = 3u << 17;
+    const uint32_t expected = mode == HighresTimerMode::OneShot ? 0 : LAPIC_TIMER_PERIODIC;
+    const auto observed = LapicRead(LapicReg::LVT_TIMER);
+    const bool matches = (observed & (modeMask | LAPIC_TIMER_MASKED | 0xff)) ==
+                         (expected | LAPIC_TIMER_VECTOR);
+    __atomic_store_n(&g_highresAcks[cpu],
+                     matches ? ack : HighresModeAck(request, HighresTimerMode::Unseen), __ATOMIC_RELEASE);
+}
+
+HighresModeStatus ObserveHighresMode(uint64_t request)
+{
+    HighresModeTotals totals{};
+    for (uint32_t cpu = 0; cpu < SmpGetCpuCount(); ++cpu) {
+        const auto ack = __atomic_load_n(&g_highresAcks[cpu], __ATOMIC_ACQUIRE);
+        totals.Observe(request, ack);
+    }
+    return {HighresModeEpoch(request), HighresModeRequested(request), totals.participants,
+            totals.periodic, totals.oneShot, totals.pending, totals.clockFallback};
+}
+#endif
 
 bool ReadHighresClock(uint64_t& now)
 {
@@ -468,22 +498,50 @@ bool ApicEnableHighresDeadlines()
 {
     uint64_t now;
     if (!g_lapicVirt || !g_timerTicksPerMs || !ReadHighresClock(now)) return false;
-    __atomic_store_n(&g_highresRequested, true, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_highresRequest, HighresModeRequest(0, true), __ATOMIC_RELEASE);
     SerialPuts("features: highres-deadline=on (LAPIC one-shot)\n");
     return true;
 }
 
 bool ApicHighresDeadlinesEnabled()
 {
-    return __atomic_load_n(&g_highresRequested, __ATOMIC_ACQUIRE);
+    return HighresModeRequested(__atomic_load_n(&g_highresRequest, __ATOMIC_ACQUIRE));
 }
 
 bool ApicReadHighresLocalClock(uint64_t& now)
 {
     // The ready lock masks IRQs so local mode cannot change under the caller.
-    if (!__atomic_load_n(&g_highresRequested, __ATOMIC_RELAXED)) return false;
+    if (!ApicHighresDeadlinesEnabled()) return false;
     return g_highresClock[SmpCurrentCpuIndex()].nextPeriodic && ReadHighresClock(now);
 }
+
+#if defined(BROOK_HIGHRES_TRANSIENT)
+HighresModeStatus ApicHighresModeStatus()
+{
+    return ObserveHighresMode(__atomic_load_n(&g_highresRequest, __ATOMIC_ACQUIRE));
+}
+
+HighresModeResult ApicRequestHighresModeLocked(bool on)
+{
+    const uint64_t request = __atomic_load_n(&g_highresRequest, __ATOMIC_RELAXED);
+    const uint64_t epoch = HighresModeEpoch(request);
+    uint64_t now;
+    if (!g_lapicVirt || !g_timerTicksPerMs || !SmpGetCpuCount() || epoch == (~uint64_t(0) >> 2))
+        return HighresModeResult::Unavailable;
+    if (on == HighresModeRequested(request))
+        return HighresModeResult::Accepted;
+    // With only IRQ-count time, RTC rate correction can write TIMER_INIT_CNT
+    // independently of the highres timer. Do not start a transient in that mode.
+    if (on && (__atomic_load_n(&g_tickSource, __ATOMIC_ACQUIRE) == TickIrqs || !ReadHighresClock(now)))
+        return HighresModeResult::Unavailable;
+    // Do not restart admission before all CPUs have acted on Off. Allow Off
+    // to supersede an incomplete On, including permanent clock fallback.
+    if (on && epoch && ObserveHighresMode(request).pending)
+        return HighresModeResult::Busy;
+    __atomic_store_n(&g_highresRequest, HighresModeRequest(epoch + 1, on), __ATOMIC_RELEASE);
+    return HighresModeResult::Accepted;
+}
+#endif
 
 void ApicAdvanceHighresDeadline(uint64_t deadline)
 {
@@ -520,55 +578,74 @@ extern "C" void LapicTimerHandlerInner(uint64_t interruptedRip, uint64_t interru
 
     bool highresEoi = false;
     bool highresClockUnstable = false;
-    if (__atomic_load_n(&g_highresRequested, __ATOMIC_ACQUIRE)) {
+    bool timerModeOwnsRate = false;
+    const uint64_t request = __atomic_load_n(&g_highresRequest, __ATOMIC_ACQUIRE);
+    const bool requested = HighresModeRequested(request);
+    const uint64_t epoch = HighresModeEpoch(request);
+    if (requested || epoch) {
         const uint32_t cpu = SmpCurrentCpuIndex();
         auto& clock = g_highresClock[cpu];
-        uint64_t now;
-        if (ReadHighresClock(now)) {
-            const bool first = !clock.nextPeriodic;
-            if (first) {
-                // Switch modes on the original periodic interrupt, preserving
-                // one service tick at handover rather than starting a new one.
-                clock.nextPeriodic = now;
-                LapicWrite(LapicReg::LVT_TIMER, LAPIC_TIMER_VECTOR);
-            }
-            const bool periodic = HighresCoarseTickDue(clock.nextPeriodic, now);
+        const bool wasOneShot = clock.nextPeriodic != 0;
+        const bool hasWait = SchedulerHighresEarliest(cpu) != HighresNoDeadline;
+        const bool sampleClock = requested || wasOneShot || hasWait;
+        // Read the countdown before the timestamp so sampling overhead
+        // cannot bring the next coarse boundary forward.
+        const uint32_t remaining = epoch && requested && !wasOneShot ?
+                                   LapicRead(LapicReg::TIMER_CUR_CNT) : 0;
+        uint64_t now = 0;
+        const bool stable = sampleClock && ReadHighresClock(now);
+        highresClockUnstable = sampleClock && !stable;
+        const auto plan = HighresPlanIrq(clock.nextPeriodic, clock.programmed, requested, stable, now);
+        if (plan.action == HighresTimerAction::BeginOneShot) {
+            const uint64_t delay = epoch ? HighresPeriodicRemainderNs(remaining, g_timerTicksPerMs) :
+                                           HighresPeriodNs;
+            clock.nextPeriodic = now + delay;
+            LapicWrite(LapicReg::LVT_TIMER, LAPIC_TIMER_VECTOR);
+        } else if (plan.action == HighresTimerAction::RestorePeriodic) {
+            // Consume this existing coarse boundary once. The hardware
+            // reloads at the original calibrated cadence after the handoff.
+            clock = {};
+            LapicWrite(LapicReg::LVT_TIMER, LAPIC_TIMER_PERIODIC | LAPIC_TIMER_VECTOR);
+            LapicWrite(LapicReg::TIMER_INIT_CNT, g_timerTicksPerMs);
+            const uint32_t lapic = LapicRead(LapicReg::ID) >> 24;
+            if (lapic < MAX_CPUS_FOR_RATE_CACHE)
+                g_lastSeenRateEpoch[lapic] = g_timerRateEpoch;
+        } else if (plan.action == HighresTimerAction::KeepOneShot) {
             clock.nextPeriodic = HighresNextBoundary(clock.nextPeriodic, now);
+        }
+        timerModeOwnsRate = wasOneShot || clock.nextPeriodic;
+        bool ready = false;
+        if (timerModeOwnsRate || hasWait) {
             LapicWrite(LapicReg::EOI, 0);
             highresEoi = true;
-            const bool ready = SchedulerHighresExpire(cpu, now);
+            // Off leaves existing generations and exact deadlines intact.
+            // Their same heap is serviced at the owning periodic IRQ.
+            ready = stable ? SchedulerHighresExpire(cpu, now) : SchedulerHighresClockFallback(cpu);
+        }
+        if (clock.nextPeriodic) {
             uint64_t after = now;
             ReadHighresClock(after);
             ProgramHighres(clock, after, SchedulerHighresEarliest(cpu));
-            if (!periodic) {
-                // A deadline IRQ does not add a scheduler tick. In particular
-                // it must not run BSP housekeeping or sample the profiler.
-                if (ready) SchedulerHighresDispatchIdle(cpu);
-                return;
-            }
-        } else {
-            highresClockUnstable = true;
-            if (clock.nextPeriodic || SchedulerHighresEarliest(cpu) != HighresNoDeadline) {
-                const bool wasDeadlineOnly = !HighresCoarseTickDue(clock.nextPeriodic, clock.programmed);
-                if (clock.nextPeriodic) {
-                    // Disable precise admission; a periodic IRQ can switch
-                    // back only after obtaining a stable clock sample.
-                    clock = {};
-                    LapicWrite(LapicReg::LVT_TIMER, LAPIC_TIMER_PERIODIC | LAPIC_TIMER_VECTOR);
-                    LapicWrite(LapicReg::TIMER_INIT_CNT, g_timerTicksPerMs);
-                }
-                LapicWrite(LapicReg::EOI, 0);
-                highresEoi = true;
-                const bool ready = SchedulerHighresClockFallback(cpu);
-                if (wasDeadlineOnly) {
-                    // A deadline-only IRQ cannot supply a scheduler tick
-                    // when there is no elapsed timestamp.
-                    if (ready) SchedulerHighresDispatchIdle(cpu);
-                    return;
-                }
-            }
+        }
+#if defined(BROOK_HIGHRES_TRANSIENT)
+        PublishHighresMode(cpu, request, clock.nextPeriodic ? HighresTimerMode::OneShot :
+                          highresClockUnstable ? HighresTimerMode::ClockFallback :
+                                                 HighresTimerMode::Periodic);
+#endif
+        if (!plan.coarseTick) {
+            // Deadline-only IRQ: no periodic scheduler or profiler sample,
+            // including the clock-loss path using the last programmed target.
+            if (ready) SchedulerHighresDispatchIdle(cpu);
+            return;
         }
     }
+#if defined(BROOK_HIGHRES_TRANSIENT)
+    else {
+        // Even before the first transient request, acknowledge the actual
+        // boot mode from each local LAPIC timer interrupt.
+        PublishHighresMode(SmpCurrentCpuIndex(), request, HighresTimerMode::Periodic);
+    }
+#endif
 
     const auto peerProbe=TimerIrqArrivalsObserve(interruptedRip,interruptedCs);
     const auto timerProbe=TimerWakeTimingBegin(interruptedRip,interruptedCs);
@@ -594,11 +671,13 @@ extern "C" void LapicTimerHandlerInner(uint64_t interruptedRip, uint64_t interru
             ApicInitElapsedClock();
     }
     const auto source = __atomic_load_n(&g_tickSource, __ATOMIC_ACQUIRE);
-    if (source == TickPvclock && highresClockUnstable && SmpCurrentCpuIndex() == 0) {
+    if (source == TickPvclock && (highresClockUnstable || (epoch && !requested)) &&
+        SmpCurrentCpuIndex() == 0) {
         // The BSP's own versioned pvclock record can still supply coarse
-        // ticks if KVM only revoked the cross-vCPU stability guarantee. Use
-        // the BSP boot origin and publish only monotonic samples; invalid
-        // data, unlike a missing stability flag, cannot advance the clock.
+        // ticks if KVM only revoked the cross-vCPU stability guarantee.
+        // Retain this path after switching Off, even once the old heap is
+        // empty. Use the BSP boot origin and publish only monotonic samples;
+        // invalid data, unlike a missing stability flag, cannot advance time.
         uint64_t now, sample;
         if (KvmClockTryReadLocalNs(&now) && TickClockElapsedMs(g_tickOriginNs, g_tickOriginMs, now, &sample))
             TickClockPublishFloor(&g_lapicTickCount, sample);
@@ -620,7 +699,7 @@ extern "C" void LapicTimerHandlerInner(uint64_t interruptedRip, uint64_t interru
     // it bumps g_timerRateEpoch. Each CPU checks here and reprograms its
     // local LAPIC TIMER_INIT_CNT when stale. Writing TIMER_INIT_CNT during
     // a running periodic timer is safe — it restarts the countdown.
-    if (!highresEoi && cpuId < MAX_CPUS_FOR_RATE_CACHE)
+    if (!timerModeOwnsRate && cpuId < MAX_CPUS_FOR_RATE_CACHE)
     {
         uint32_t curEpoch = g_timerRateEpoch;
         if (g_lastSeenRateEpoch[cpuId] != curEpoch)

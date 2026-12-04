@@ -8690,6 +8690,35 @@ void DebugHandleCommand(const char* cmd, uint32_t len)
         const bool locked=SchedulerKernelRegionLockedMode(mode);BridgeReply r;
         r.text("{\"mode\":");r.text(locked?"\"locked\"":"\"lockfree\"");r.text("}\n");r.send();
     }
+#if defined(BROOK_HIGHRES_TRANSIENT)
+    else if (StrStartsWith(cmd, "sched highres-deadline ")) {
+        const char* mode = cmd + sizeof("sched highres-deadline ") - 1;
+        const bool on = NetStrEq(mode, "on");
+        const bool status = NetStrEq(mode, "status");
+        if (!on && !status && !NetStrEq(mode, "off")) {
+            DebugChannelSend("{\"error\":\"usage: sched highres-deadline on|off|status\"}\n");
+            return;
+        }
+        const auto result = status ? HighresModeResult::Accepted : SchedulerRequestHighresMode(on);
+        const auto snapshot = ApicHighresModeStatus();
+        BridgeReply reply;
+        reply.text("{\"request\":");
+        reply.quoted(result == HighresModeResult::Accepted ? "accepted" :
+                     result == HighresModeResult::Busy ? "busy" : "unavailable");
+        reply.text(",\"state\":");
+        reply.quoted(snapshot.clockFallback ? "clock-fallback" : snapshot.pending ? "pending" : "applied");
+        reply.text(",\"requested\":");
+        reply.quoted(snapshot.requested ? "on" : "off");
+        reply.text(","); reply.field("epoch", snapshot.epoch);
+        reply.text(","); reply.field("participants", snapshot.participants);
+        reply.text(","); reply.field("periodic", snapshot.periodic);
+        reply.text(","); reply.field("one_shot", snapshot.oneShot);
+        reply.text(","); reply.field("pending", snapshot.pending);
+        reply.text(","); reply.field("clock_fallback", snapshot.clockFallback);
+        reply.text("}\n");
+        reply.send();
+    }
+#endif
     else if (NetStrEq(cmd, "sched yield-native on") || NetStrEq(cmd, "sched yield-native off") ||
              NetStrEq(cmd, "sched yield-native status")) {
         const int mode = NetStrEq(cmd, "sched yield-native on") ? 1 :

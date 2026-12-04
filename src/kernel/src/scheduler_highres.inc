@@ -23,6 +23,17 @@ uint64_t SchedulerHighresEarliest(uint32_t cpu)
     return first ? first : HighresNoDeadline;
 }
 
+#if defined(BROOK_HIGHRES_TRANSIENT)
+HighresModeResult SchedulerRequestHighresMode(bool on)
+{
+    // The admission check and heap insert below also hold this lock.
+    const uint64_t flags = SchedLockAcquire(g_readyLock);
+    const auto result = ApicRequestHighresModeLocked(on);
+    SchedLockRelease(g_readyLock, flags);
+    return result;
+}
+#endif
+
 static bool SchedulerArmHighresBlockLocked(Process* proc, uint64_t deadline, uint64_t fallbackTick)
 {
     uint64_t now;
