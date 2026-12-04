@@ -3,7 +3,9 @@
 #if !defined(BROOK_HOST_TEST)
 #include "boot_features.h"
 #include "intel_bdw_scanout_target.h"
+#include "scheduler.h"
 #include "tpm.h"
+#include "tsc_clock.h"
 #endif
 #include "acpi.h"
 #include "fw_cfg.h"
@@ -154,11 +156,8 @@ extern "C" void PlatformPowerExtendResetWatchdog(uint32_t ms){
     }
 }
 namespace {
-void FinishOrderlyTpm(bool restart) {
 #if !defined(BROOK_HOST_TEST)
-    // A returned firmware write can leave the kernel available, but a TPM
-    // shutdown cannot be repeated until the next firmware Startup.
-    if(__atomic_exchange_n(&orderlyTpmFinished,true,__ATOMIC_ACQ_REL))return;
+void RunOrderlyTpm(bool restart) {
     if(!orderlyTpmEnabled) {
         KPrintf("tpm: Shutdown(CLEAR) rc=none lockoutCounter before=unavailable status=disabled\n");
         return;
@@ -182,6 +181,24 @@ void FinishOrderlyTpm(bool restart) {
             result.tpmRc,status);
     } else {
         KPrintf("tpm: Shutdown(CLEAR) rc=none lockoutCounter before=unavailable status=%s\n",status);
+    }
+}
+#endif
+void FinishOrderlyTpm(bool restart) {
+#if !defined(BROOK_HOST_TEST)
+    // A returned firmware write can leave the kernel available, but a TPM
+    // shutdown cannot be repeated until the next firmware Startup.
+    if(__atomic_exchange_n(&orderlyTpmFinished,true,__ATOMIC_ACQ_REL))return;
+    RunOrderlyTpm(restart);
+    // The UART's normal BSP timer owns deferred output. Let it transmit
+    // this result before the impending reset, without starting a second
+    // writer or waiting indefinitely for an absent UART or backlog.
+    const uint64_t target=SerialTailTotal();
+    const uint64_t start=ElapsedClockNs();
+    for (unsigned sleeps=0; sleeps<45 && SerialDeferredPendingThrough(target); ++sleeps) {
+        const uint64_t now=ElapsedClockNs();
+        if (now<start || now-start>=45'000'000) break;
+        SchedulerSleepMs(1);
     }
 #else
     (void)restart;

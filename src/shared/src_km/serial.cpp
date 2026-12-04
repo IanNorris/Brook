@@ -95,11 +95,13 @@ static uint64_t g_serialTailHead;   // total bytes ever recorded
 #ifdef __BROOK_KERNEL__
 static bool g_serialDeferred;
 static uint64_t g_serialDrained;
+static uint64_t g_serialSent;
 static bool g_serialPendingLf;
 void SerialDeferredEnable()
 {
     SerialLockAcquire();
     g_serialDrained = SerialTailTotal();
+    __atomic_store_n(&g_serialSent, g_serialDrained, __ATOMIC_RELEASE);
     __atomic_store_n(&g_serialDeferred, true, __ATOMIC_RELEASE);
     SerialLockRelease();
 }
@@ -144,6 +146,17 @@ void SerialDeferredDrain()
         if (__atomic_load_n(&g_panicInProgress, __ATOMIC_ACQUIRE)) return;
         outb(COM1_DATA, bytes[i]);
     }
+    __atomic_store_n(&g_serialSent, g_serialDrained, __ATOMIC_RELEASE);
+}
+
+bool SerialDeferredPendingThrough(uint64_t tailPosition)
+{
+    if (!__atomic_load_n(&g_serialDeferred, __ATOMIC_ACQUIRE) ||
+        __atomic_load_n(&g_panicInProgress, __ATOMIC_ACQUIRE)) return false;
+    const uint64_t sent = __atomic_load_n(&g_serialSent, __ATOMIC_ACQUIRE);
+    const uint8_t status = inb(COM1_LSR);
+    return status != 0xff && (sent < tailPosition ||
+                              !(status & 0x40)); // TEMT includes the transmitter shift register.
 }
 #endif
 
