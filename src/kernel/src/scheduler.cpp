@@ -2807,11 +2807,6 @@ void SchedulerTimerTick(bool allowPreempt, const TimerWakeToken* timerProbe,bool
     if (!allowPreempt)
         return;
 
-    if (!ProcessCanRunOnCpu(cur, cpu)) {
-        SchedulerRespectCurrentAffinity();
-        return;
-    }
-
     // Keep the policy read and expiry decision in the same critical section as
     // policy replacement and queue mutation. Module state is not internally
     // synchronized; even a read can race an MLFQ boost or full state reset.
@@ -2829,9 +2824,10 @@ void SchedulerTimerTick(bool allowPreempt, const TimerWakeToken* timerProbe,bool
         PiEffectiveRankLocked(g_pidToProcess[piCandidate]) <= currentRank;
     bool rotateUser = false;
     bool userThrottled = false;
-    const bool shouldPreempt = g_userShapedCount ?
+    const bool affinityPreempt = !ProcessCanRunOnCpu(cur, cpu);
+    const bool shouldPreempt = affinityPreempt || (g_userShapedCount ?
         UserShouldPreemptLocked(cpu, cur, rotateUser, userThrottled) :
-        piPreempt || (policyPreempt && (!piCurrent || piPeer));
+        piPreempt || (policyPreempt && (!piCurrent || piPeer)));
     g_perCpu[cpu].decisionActive=false;
     if (!shouldPreempt)
     {
@@ -2867,10 +2863,11 @@ void SchedulerTimerTick(bool allowPreempt, const TimerWakeToken* timerProbe,bool
         SchedLockRelease(g_readyLock, rlf8);
         return;
     }
-    // Timeslice expired — notify the same policy, pick next, and switch.
-    g_schedOps->TimesliceExpired(g_schedState, cur->pid);
+    // An affinity move preserves policy service and may have to give up the
+    // CPU even when no other task is eligible here.
+    if (!affinityPreempt) g_schedOps->TimesliceExpired(g_schedState, cur->pid);
     Process* next = PickNextLocked(cpu);
-    if (!next && userThrottled) next = g_perCpu[cpu].idleProcess;
+    if (!next && (userThrottled || affinityPreempt)) next = g_perCpu[cpu].idleProcess;
     if (rotateUser) cur->userSchedOrder = cur->userSchedService = 0;
 
     if (!next)
@@ -4582,7 +4579,9 @@ int SchedulerSetTaskAffinity(Process* caller, Process* target, uint64_t requeste
     }
     __atomic_store_n(&target->userCpuMask, allowed == online ? 0 : allowed, __ATOMIC_RELEASE);
     const auto running = __atomic_load_n(&target->runningOnCpu, __ATOMIC_ACQUIRE);
-    const bool reschedule = target->state == ProcessState::Running && running >= 0 &&
+    // Stopped can already be published while the old CPU still owns the
+    // context. Kick that CPU as well so the timer can retire the owner.
+    const bool reschedule = running >= 0 &&
                             !(allowed & SchedulerCpuBit(uint32_t(running)));
     const bool ready = target->state == ProcessState::Ready;
     const auto hint = SchedulerWakeHint(target);

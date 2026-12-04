@@ -2,12 +2,15 @@
 // Usage: SCHAFF.ELF <online CPUs>. The guest owner supplies the external timeout.
 #define _GNU_SOURCE
 #include <errno.h>
+#include <signal.h>
 #include <pthread.h>
 #include <sched.h>
 #include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -134,6 +137,70 @@ static void *worker_main(void *parameter)
     return 0;
 }
 
+// For an off-CPU stopped task Brook reports processor zero in /proc/PID/stat.
+// Use a child which cannot run on CPU zero while checking retirement.
+static int stopped_off_cpu(pid_t child)
+{
+    char path[64], line[512];
+    CHECK(snprintf(path, sizeof(path), "/proc/%d/stat", child) > 0);
+    FILE *stat = fopen(path, "r");
+    CHECK(stat != NULL);
+    CHECK(fgets(line, sizeof(line), stat));
+    CHECK(fclose(stat) == 0);
+    // Start at field 3 (state), after the last ')' of the parenthesized name.
+    char *suffix = strrchr(line, ')');
+    CHECK(suffix && suffix[1] == ' ' && suffix[2] == 'T');
+    char *save;
+    char *field = strtok_r(suffix + 2, " ", &save);
+    for (unsigned number = 3; number < 39; ++number) {
+        CHECK(field);
+        field = strtok_r(NULL, " ", &save);
+    }
+    CHECK(field);
+    return strtol(field, NULL, 10) == 0;
+}
+
+static void check_stop_and_move(unsigned from, unsigned to, int stop_first)
+{
+    atomic_bool *advance = mmap(NULL, 4096, PROT_READ | PROT_WRITE,
+                                MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    CHECK(advance != MAP_FAILED);
+    atomic_init(advance, 0);
+    int ready[2];
+    CHECK(pipe(ready) == 0);
+    pid_t child = fork();
+    CHECK(child >= 0);
+    if (!child) {
+        pin(from);
+        send_byte(ready[1]);
+        while (!atomic_load_explicit(advance, memory_order_acquire))
+            __asm__ volatile("pause");
+        const unsigned resumed = cpu_now();
+        CHECK(resumed == to && task_mask(0) == cpu_bit(to));
+        _Exit(0);
+    }
+    recv_byte(ready[0]);
+    const uint64_t dest = cpu_bit(to);
+    if (stop_first) CHECK(kill(child, SIGSTOP) == 0);
+    CHECK(set_affinity(child, sizeof(dest), &dest) == 0);
+    if (!stop_first) CHECK(kill(child, SIGSTOP) == 0);
+    int status;
+    CHECK(waitpid(child, &status, WUNTRACED) == child);
+    CHECK(WIFSTOPPED(status) && WSTOPSIG(status) == SIGSTOP);
+    // Publication is not itself evidence that the old CPU dropped ownership.
+    unsigned polls = 0;
+    while (!stopped_off_cpu(child)) {
+        CHECK(++polls < 1000);
+        CHECK(usleep(1000) == 0);
+    }
+    CHECK(task_mask(child) == dest);
+    CHECK(kill(child, SIGCONT) == 0);
+    atomic_store_explicit(advance, 1, memory_order_release);
+    wait_success(child);
+    CHECK(munmap(advance, 4096) == 0);
+    CHECK(close(ready[0]) == 0 && close(ready[1]) == 0);
+}
+
 int main(int argc, char **argv)
 {
     // Sample before doing stdio or any check that may implicitly reschedule.
@@ -199,6 +266,10 @@ int main(int argc, char **argv)
     CHECK(get_affinity(worker.tid, 8, wide) == -1 && errno == ESRCH);
     CHECK(set_affinity(worker.tid, 8, &online) == -1 && errno == ESRCH);
 
+    if (cpus >= 3) {
+        for (unsigned order = 0; order < 6; ++order)
+            check_stop_and_move(high, high - 1, order % 2);
+    }
     CHECK(set_affinity(0, sizeof(online), &online) == 0 && task_mask(0) == online);
     printf("SCHED_AFFINITY_OK cpus=%u mask=%016llx highest_cpu=%u remote_cpu=%u\n",
            cpus, (unsigned long long)online, high, worker.next_cpu);
