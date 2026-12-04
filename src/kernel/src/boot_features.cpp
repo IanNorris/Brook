@@ -285,6 +285,9 @@ void BootFeatureDescribe(const BootFeatureStatus& status, unsigned index, BrookF
     }
 #endif
     if (supported) row.flags |= BROOK_FEATURE_SUPPORTED;
+#if defined(BROOK_NV_DISPLAY) && !defined(BROOK_HOST_TEST)
+    if (supported && BootFeatureGlassControl(index)) row.flags |= BROOK_FEATURE_GLASS_KEEP_CAPABLE;
+#endif
     if (hasImageSwitch) {
         CopyText(row.image_default, enabledImageSwitch ? "on" : "off");
         row.flags |= BROOK_FEATURE_IMAGE_DEFAULT;

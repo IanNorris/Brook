@@ -675,7 +675,8 @@ int main(int argc,char **argv) {
     gtk_box_pack_start(GTK_BOX(pages),navigation,FALSE,FALSE,8);
     gtk_box_pack_start(GTK_BOX(pages),stack,TRUE,TRUE,0);
     gtk_stack_add_titled(GTK_STACK(stack),outer,"preferences","Preferences");
-    FeaturesPage *features=features_page_new(feature_syscall);
+    const gboolean glass_keep_trial = g_strcmp0(g_getenv("BROOK_SETTINGS_GLASS_KEEP"), "1") == 0;
+    FeaturesPage *features=features_page_new(feature_syscall, glass_keep_trial);
     gtk_stack_add_titled(GTK_STACK(stack),features->page,"features","Features");
     g_signal_connect(stack,"notify::visible-child-name",G_CALLBACK(features_selected),features);
     GtkWidget *scroll=gtk_scrolled_window_new(NULL,NULL);gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(scroll),GTK_POLICY_NEVER,GTK_POLICY_AUTOMATIC);

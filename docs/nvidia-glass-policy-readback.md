@@ -174,12 +174,22 @@ An exact authenticated old or new result resolves the outcome. Other
 evidence leaves it unknown. The boot loader uses its existing selector
 format and recovery rules if a reboot happens first.
 
-Settings retains the Reboot controls in this checkpoint. Its future Live
-UI can distinguish local approval, admitted work, saved boot value and
-current renderer proof, and provide the explicit checked recovery action
-for an unknown result. It must show an unavailable result if its request
-was superseded. A later renderer change must preserve verified per-head
-blur lineage across normal frames before Settings can reliably display a
-steady current value. Verify the paired renderer on NVIDIA with two lit
-heads, normal full and regional frames after admission, a renderer or
-display replacement, and a competing publication during confirmation.
+Settings retains the Reboot controls by default. For the guarded trial,
+launch the matching Settings package with `BROOK_SETTINGS_GLASS_KEEP=1`.
+It exposes **Apply live (trial)** only on rows that advertise the durable
+Glass capability and when the typed lookup is available. **Apply after
+reboot** and **Reset** remain available. Refusing or cancelling the trial
+does not stage a reboot change.
+
+After the local confirmation, Settings polls the exact transaction ID once
+per second while the Features page is visible. It shows the saved boot
+outcome separately from current proof. If a newer operation supersedes the
+ID, Settings marks the old result as superseded. The **Check saved change**
+action checks the exact visible Unknown ID on a worker thread. A new
+Settings window can discover the retained Unknown result and then read it
+by ID before offering the check.
+
+Stable ongoing blur proof and enabling this control for ordinary launches
+remain separate. Verify the paired renderer on NVIDIA with two lit heads,
+normal full and regional frames after admission, a renderer or display
+replacement, and a competing publication during confirmation.

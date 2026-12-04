@@ -22,6 +22,10 @@ static BrookFeatureRow rows[] = {
     {.index = 4, .name = "not-for-this-machine"},
     {.index = 5, .kind = BROOK_FEATURE_SWITCH, .application = BROOK_FEATURE_UNAVAILABLE,
      .flags = BROOK_FEATURE_SUPPORTED, .name = "legacy-marker"},
+    {.index = 6, .kind = BROOK_FEATURE_SWITCH, .application = BROOK_FEATURE_REBOOT,
+     .flags = BROOK_FEATURE_SUPPORTED | BROOK_FEATURE_EDITABLE | BROOK_FEATURE_IMAGE_DEFAULT |
+              BROOK_FEATURE_GLASS_KEEP_CAPABLE,
+     .name = "nv-glass-blur", .image_default = "off"},
 };
 static BrookFeatureEdit request;
 static uint64_t revision = 1;
@@ -29,6 +33,11 @@ static unsigned phase = BROOK_FEATURE_KEPT;
 static gboolean runtime_commit;
 static long completion = -EINPROGRESS;
 static unsigned cancellations;
+static BrookGlassFeatureTransaction latest;
+static uint64_t admitted, last_lookup, last_reconcile;
+static long glass_completion, lookup_error, reconcile_result;
+static gboolean old_kernel, wrong_lookup;
+static unsigned requests, glass_requests, reconcile_requests;
 
 static long fixture(unsigned op, uint64_t index, void *data, size_t size)
 {
@@ -47,14 +56,40 @@ static long fixture(unsigned op, uint64_t index, void *data, size_t size)
         *(BrookFeatureRow *)data = rows[index];
         return 0;
     case BROOK_FEATURE_REQUEST:
+    case BROOK_FEATURE_GLASS_KEEP_REQUEST:
         g_assert_cmpuint(size, ==, sizeof(BrookFeatureEdit));
         request = *(BrookFeatureEdit *)data;
         if (request.revision != revision) return -ESTALE;
-        completion = -EINPROGRESS;
+        if (op == BROOK_FEATURE_GLASS_KEEP_REQUEST) {
+            ++glass_requests;
+            glass_completion = -EINPROGRESS;
+        } else {
+            ++requests;
+            completion = -EINPROGRESS;
+        }
         return 77;
     case BROOK_FEATURE_RESULT:
         g_assert_cmpuint(index, ==, 77);
         return completion;
+    case BROOK_FEATURE_GLASS_KEEP_RESULT:
+        g_assert_cmpuint(index, ==, 77);
+        g_assert_cmpuint(size, ==, sizeof(BrookGlassFeatureAdmission));
+        if (!glass_completion) *(BrookGlassFeatureAdmission *)data = (BrookGlassFeatureAdmission){admitted};
+        return glass_completion;
+    case BROOK_FEATURE_GLASS_KEEP_LOOKUP:
+        last_lookup = index;
+        g_assert_cmpuint(size, ==, sizeof(BrookGlassFeatureTransaction));
+        if (old_kernel) return -EINVAL;
+        if (lookup_error) return lookup_error;
+        if (index && index != latest.id && !wrong_lookup) return -ESTALE;
+        *(BrookGlassFeatureTransaction *)data = latest;
+        return 0;
+    case BROOK_FEATURE_GLASS_KEEP_RECONCILE:
+        g_assert_null(data);
+        g_assert_cmpuint(size, ==, 0);
+        last_reconcile = index;
+        ++reconcile_requests;
+        return reconcile_result;
     case BROOK_FEATURE_CANCEL:
         g_assert_cmpuint(index, ==, 77);
         ++cancellations;
@@ -99,15 +134,159 @@ static void finish(FeaturesPage *page, long result)
     g_assert_false(features_poll(page));
 }
 
+static void complete_glass(FeaturesPage *page, long result)
+{
+    glass_completion = result;
+    g_assert_true(g_source_remove(page->poll));
+    g_assert_false(features_poll(page));
+}
+
+static void panel_contains(FeaturesPage *page, const char *text)
+{
+    g_assert_true(gtk_widget_get_visible(page->glass_status));
+    g_assert_nonnull(strstr(gtk_label_get_text(GTK_LABEL(page->glass_status)), text));
+}
+
+static void wait_for_check(FeaturesPage *page)
+{
+    const gint64 deadline = g_get_monotonic_time() + G_TIME_SPAN_SECOND * 2;
+    while (page->reconciling && g_get_monotonic_time() < deadline) {
+        g_main_context_iteration(NULL, FALSE);
+        if (page->reconciling) g_usleep(1000);
+    }
+    g_assert_false(page->reconciling);
+}
+
+static void test_glass(void)
+{
+    old_kernel = TRUE;
+    FeaturesPage *page = features_page_new(fixture, TRUE);
+    GObject *owner = G_OBJECT(g_object_ref_sink(page->page));
+    gtk_widget_show_all(page->page);
+    features_reload(page);
+    g_assert_null(find_text(page->page, "Apply live (trial)"));
+    gtk_button_clicked(GTK_BUTTON(find_text(row_at(page, 5), "Apply")));
+    g_assert_cmpuint(request.index, ==, 6);
+    g_assert_cmpuint(glass_requests, ==, 0);
+    finish(page, 0);
+
+    old_kernel = FALSE;
+    features_reload(page);
+    const unsigned generic_count = requests;
+    gtk_button_clicked(GTK_BUTTON(find_text(page->page, "Apply live (trial)")));
+    g_assert_cmpuint(glass_requests, ==, 1);
+    g_assert_cmpuint(request.index, ==, 6);
+    g_assert_true(features_poll(page));
+    g_assert_cmpuint(page->glass_id, ==, 0);
+    g_assert_false(gtk_widget_get_visible(page->glass_reconcile));
+    gtk_button_clicked(GTK_BUTTON(find_text(page->page, "Apply live (trial)")));
+    g_assert_cmpuint(glass_requests, ==, 1);
+
+    latest = (BrookGlassFeatureTransaction){.id = 40, .receipt = {.phase = BROOK_GLASS_KEEP_PENDING}};
+    features_reload(page); // A remote request cannot stand in for local approval.
+    g_assert_cmpuint(page->glass_id, ==, 0);
+    complete_glass(page, -ECANCELED);
+    g_assert_cmpuint(page->glass_id, ==, 0);
+    g_assert_nonnull(find_text(page->page, "The feature change was cancelled."));
+    g_assert_cmpuint(requests, ==, generic_count);
+
+    gtk_button_clicked(GTK_BUTTON(find_text(page->page, "Apply live (trial)")));
+    complete_glass(page, -EPERM);
+    g_assert_cmpuint(page->glass_id, ==, 0);
+    g_assert_nonnull(find_text(page->page, "Permission denied for this feature change."));
+
+    gtk_button_clicked(GTK_BUTTON(find_text(page->page, "Apply live (trial)")));
+    admitted = 41;
+    latest = (BrookGlassFeatureTransaction){.id = admitted,
+        .receipt = {.index = 6, .phase = BROOK_GLASS_KEEP_PENDING, .enabled = 1}};
+    complete_glass(page, 0);
+    g_assert_cmpuint(last_lookup, ==, 41);
+    panel_contains(page, "Admitted. Waiting for the renderer and storage.");
+    g_assert_null(find_text(page->page, "Change saved."));
+    g_assert_false(gtk_widget_get_visible(page->glass_reconcile));
+
+    latest.receipt.phase = BROOK_GLASS_KEEP_KEPT;
+    latest.receipt.applied_known = 1;
+    features_glass_read(page);
+    panel_contains(page, "Kept for next boot. Current renderer state is on.");
+    latest.receipt.applied_known = 0;
+    features_glass_read(page);
+    panel_contains(page, "Kept for next boot. Current renderer state is unverified.");
+    g_assert_false(gtk_widget_get_visible(page->glass_reconcile));
+
+    latest.receipt.phase = BROOK_GLASS_KEEP_UNKNOWN;
+    features_glass_read(page);
+    panel_contains(page, "Storage outcome unknown.");
+    g_assert_true(gtk_widget_get_visible(page->glass_reconcile));
+    reconcile_result = -EPERM;
+    gtk_button_clicked(GTK_BUTTON(page->glass_reconcile));
+    wait_for_check(page);
+    g_assert_cmpuint(last_reconcile, ==, 41);
+    panel_contains(page, "Permission denied for checking storage.");
+    reconcile_result = -EINPROGRESS;
+    gtk_button_clicked(GTK_BUTTON(page->glass_reconcile));
+    wait_for_check(page);
+    panel_contains(page, "Storage still needs checking.");
+    reconcile_result = 0;
+    gtk_button_clicked(GTK_BUTTON(page->glass_reconcile));
+    latest.receipt.phase = BROOK_GLASS_KEEP_KEPT;
+    wait_for_check(page);
+    panel_contains(page, "Kept for next boot. Current renderer state is unverified.");
+    g_assert_false(gtk_widget_get_visible(page->glass_reconcile));
+
+    latest.receipt.phase = BROOK_GLASS_KEEP_CONFLICT;
+    features_glass_read(page);
+    panel_contains(page, "Saved settings changed during this request.");
+    g_assert_false(gtk_widget_get_visible(page->glass_reconcile));
+
+    latest.receipt.phase = BROOK_GLASS_KEEP_UNKNOWN;
+    features_glass_read(page);
+    gtk_button_clicked(GTK_BUTTON(page->glass_reconcile));
+    // Before the async result is observed, a different publisher is current.
+    latest.id = 42;
+    wait_for_check(page);
+    g_assert_cmpuint(last_reconcile, ==, 41);
+    g_assert_cmpuint(last_lookup, ==, 41);
+    panel_contains(page, "This Glass request was superseded.");
+    g_assert_false(gtk_widget_get_visible(page->glass_reconcile));
+    gtk_button_clicked(GTK_BUTTON(page->glass_reconcile));
+    g_assert_cmpuint(reconcile_requests, ==, 4);
+
+    wrong_lookup = TRUE;
+    features_glass_read(page);
+    panel_contains(page, "This Glass request was superseded.");
+    wrong_lookup = FALSE;
+    lookup_error = -EPERM;
+    features_glass_read(page);
+    panel_contains(page, "Permission denied for Glass status.");
+    lookup_error = 0;
+
+    gtk_button_clicked(GTK_BUTTON(find_text(page->page, "Apply after reboot")));
+    g_assert_cmpuint(requests, ==, generic_count + 1);
+    finish(page, 0);
+    g_object_unref(owner);
+
+    // A new Settings window can recover a known Unknown without treating
+    // it as its own confirmed change. Discovery is followed by keyed lookup.
+    page = features_page_new(fixture, TRUE);
+    owner = G_OBJECT(g_object_ref_sink(page->page));
+    features_reload(page);
+    g_assert_cmpuint(page->glass_id, ==, 42);
+    g_assert_cmpuint(last_lookup, ==, 42);
+    g_assert_true(gtk_widget_get_visible(page->glass_reconcile));
+    g_object_unref(owner);
+}
+
 int main(int argc, char **argv)
 {
     gtk_init(&argc, &argv);
-    FeaturesPage *page = features_page_new(fixture);
+    FeaturesPage *page = features_page_new(fixture, FALSE);
     gtk_widget_show_all(page->page);
     GObject *owner = G_OBJECT(g_object_ref_sink(page->page));
     features_reload(page);
     g_assert_nonnull(find_text(page->page, "Live"));
     g_assert_nonnull(find_text(page->page, "Needs reboot"));
+    g_assert_null(find_text(page->page, "Apply live (trial)"));
     g_assert_nonnull(find_text(page->page, "Restarts Fixture service"));
     g_assert_nonnull(find_text(page->page, "Unavailable"));
     g_assert_null(find_text(page->page, "not-for-this-machine"));
@@ -135,7 +314,7 @@ int main(int argc, char **argv)
     ++revision;
     runtime_commit = TRUE;
     finish(page, 0);
-    g_assert_true(g_str_has_prefix(gtk_label_get_text(GTK_LABEL(page->status)), "Saved and applied live"));
+    g_assert_true(g_str_has_prefix(gtk_label_get_text(GTK_LABEL(page->status)), "Settings saved"));
     gtk_button_clicked(GTK_BUTTON(find_text(row_at(page, 0), "Reset")));
     g_assert_cmpuint(request.reset, ==, 1);
     g_assert_cmpstr(request.value, ==, "");
@@ -169,6 +348,7 @@ int main(int argc, char **argv)
     g_assert_cmpuint(page->token, ==, 77);
     g_object_unref(owner);
     g_assert_cmpuint(cancellations, ==, 1);
-    puts("Features page request, refusal, confirmed live, reboot and history fixture passed");
+    test_glass();
+    puts("FEATURES_PAGE_PASS reboot and runtime edits, guarded Glass identity, supersession and reconciliation");
     return 0;
 }
