@@ -18,8 +18,9 @@ struct GlassPolicyTransaction {
     static constexpr uint64_t kTimeoutMs=3500;
     GlassPolicyEpoch epoch{};
     GlassPolicyPhase phase=GlassPolicyPhase::Idle;
-    uint64_t revision=0, started=0;
+    uint64_t revision=0, started=0, reserved=0;
     uint32_t registered=0, overrides=0, values=0, active=0, previous=0, heads=0;
+    bool sealed=false, settled=false;
 
     bool Waiting() const {
         return phase==GlassPolicyPhase::Pending || phase==GlassPolicyPhase::Reverting;
@@ -42,8 +43,9 @@ struct GlassPolicyTransaction {
     bool Start(const GlassPolicyEpoch& observed,uint32_t bit,bool enable,uint32_t affected,uint64_t now) {
         Bind(observed);
         if(!observed.Valid() || (bit!=GlassPolicyBlur && bit!=GlassPolicyLatch) ||
-           !(registered&bit) || !affected || Waiting() || phase==GlassPolicyPhase::Observed || revision==~uint64_t{0} ||
+           !(registered&bit) || !affected || reserved || Waiting() || (phase==GlassPolicyPhase::Observed && !settled) || revision==~uint64_t{0} ||
            (phase==GlassPolicyPhase::Failed && overrides))return false;
+        sealed=settled=false;
         previous=values&bit;
         values=(values&~bit)|(enable?bit:0u);
         overrides|=bit;
@@ -56,11 +58,35 @@ struct GlassPolicyTransaction {
     }
     bool BeginRestore(uint64_t now) {
         if((phase!=GlassPolicyPhase::Pending && phase!=GlassPolicyPhase::Observed) ||
-           revision==~uint64_t{0})return false;
+           sealed || settled || revision==~uint64_t{0})return false;
         values=(values&~active)|previous;
         ++revision;
         started=now;
         phase=GlassPolicyPhase::Reverting;
+        return true;
+    }
+    bool Reserve() {
+        if(reserved || phase!=GlassPolicyPhase::Pending || !revision)return false;
+        reserved=revision;
+        return true;
+    }
+    bool Seal(uint64_t token,const GlassPolicyEpoch& observed,uint32_t affected,uint32_t confirmed) {
+        if(sealed || !token || reserved!=token || revision!=token || phase!=GlassPolicyPhase::Observed ||
+           !(epoch==observed) || !heads || heads!=affected ||
+           (active==GlassPolicyBlur && heads!=confirmed))return false;
+        sealed=true;
+        return true;
+    }
+    bool Finish(uint64_t token,bool kept,uint64_t now) {
+        if(!token || reserved!=token)return false;
+        reserved=0;
+        const bool wasSealed=sealed;
+        sealed=false;
+        if(kept && !wasSealed)return false;
+        if(revision!=token || phase==GlassPolicyPhase::Failed)return false;
+        if(!kept)return BeginRestore(now);
+        if(phase!=GlassPolicyPhase::Observed)return false;
+        settled=true;
         return true;
     }
     void Refresh(const GlassPolicyEpoch& observed,uint32_t affected,uint32_t loadv,uint64_t now) {

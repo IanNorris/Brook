@@ -257,7 +257,7 @@ void FeatureStatusReply() {
             r.append('"');
         } else r.text("null");
         r.text(",\"admitted\":"); r.text(status.applied & (uint64_t{1} << i) ? "true" : "false");
-        if (flag.phase == Phase::Runtime) {
+        if (flag.phase == Phase::Runtime || BootFeatureGlassControl(i)) {
             const auto saved = BootFeatureSaved(status, i);
             r.text(",\"saved_override\":");
             if (!saved.data) r.text("null");
@@ -266,8 +266,10 @@ void FeatureStatusReply() {
                 for (BrookUpdateSize j = 0; j < saved.size; ++j) r.append(saved.data[j]);
                 r.append('"');
             }
-            r.text(",\"live_value\":");
-            FeatureText(r, row.flags & BROOK_FEATURE_APPLIED ? Text{row.applied, Length(row.applied)} : Text{});
+            if (flag.phase == Phase::Runtime) {
+                r.text(",\"live_value\":");
+                FeatureText(r, row.flags & BROOK_FEATURE_APPLIED ? Text{row.applied, Length(row.applied)} : Text{});
+            }
         }
         r.append('}');
     }
@@ -801,6 +803,33 @@ bool NvAuxHandle(const char* command,char* out,uint32_t cap){
     if (!Prefix(command, prefix)) return false;
     const char* verb = command + sizeof(prefix) - 1;
 #if defined(BROOK_NV_DISPLAY) && !defined(BROOK_HOST_TEST)
+    const bool reconcile=!strcmp(verb,"glass-policy durable-reconcile");
+    if(reconcile || !strcmp(verb,"glass-policy durable-status")){
+        if(!DebugChannelReplyAuthenticated()){
+            DebugChannelSend("{\"glass_keep_error\":\"authentication required\"}\n");
+            return true;
+        }
+        const int result=reconcile?BootStickReconcileGlassKeep():0;
+        BrookGlassFeatureReceipt receipt{};
+        BootStickGlassKeepStatus(receipt);
+        constexpr const char* phases[]={"idle","pending","kept","reverting","restored","unpublished","unknown","conflict"};
+        Reply reply;
+        reply.text("{\"glass_keep_api\":1,");reply.field("errno",unsigned(-result));
+        reply.text(",\"phase\":");reply.quoted(phases[receipt.phase]);
+        reply.text(",");reply.field("generation",receipt.generation);
+        reply.text(",");reply.field("renderer_revision",receipt.renderer_revision);
+        reply.text(",");reply.field("previous_journal",receipt.previous_journal);
+        reply.text(",");reply.field("proposed_journal",receipt.proposed_journal);
+        reply.text(",\"feature\":");
+        if(receipt.generation)reply.quoted(features::kFlags[receipt.index].name);
+        else reply.text("null");
+        reply.text(",\"requested\":");
+        reply.text(receipt.generation?(receipt.enabled?"true":"false"):"null");
+        reply.text(",\"applied\":");
+        reply.text(receipt.applied_known?(receipt.enabled?"true":"false"):"null");
+        reply.text("}\n");reply.send();
+        return true;
+    }
     if(Prefix(verb,"glass-policy ")){
         if(!DebugChannelReplyAuthenticated()){
             DebugChannelSend("{\"glass_policy_error\":\"authentication required\"}\n");
@@ -964,6 +993,17 @@ bool DpIdleLinkUp(uint32_t ch){
     for(int i=0;i<6;++i){const char c=h[i];if(!((c>='0'&&c<='9')||(c>='a'&&c<='f')))return false;}
     return HexByte(h)==0x77&&HexByte(h+2)==0x77&&(HexByte(h+4)&1);
 }
+// Blanking completion publishes after the AUX command drops its lock.
+static unsigned g_dpGlassPublisherBusy;
+static uint64_t g_dpGlassPublisherSequence;
+static void DpGlassPublishBegin(){
+    __atomic_add_fetch(&g_dpGlassPublisherBusy,1,__ATOMIC_ACQ_REL);
+    __atomic_add_fetch(&g_dpGlassPublisherSequence,1,__ATOMIC_ACQ_REL);
+}
+static void DpGlassPublishEnd(){
+    __atomic_add_fetch(&g_dpGlassPublisherSequence,1,__ATOMIC_ACQ_REL);
+    __atomic_sub_fetch(&g_dpGlassPublisherBusy,1,__ATOMIC_RELEASE);
+}
 void DpIdleWorker(void*){
     for(int i=0;i<10&&!NvAuxMapWindows();++i)SchedulerSleepMs(100);
     KPrintf("dp-idle: worker up, windows %s\n",g_nvMapDone?"mapped":"NOT mapped");
@@ -1025,6 +1065,7 @@ void DpIdleWorker(void*){
         SpinLockRelease(&g_dpIdleLock);
         if(!action)continue;
         if(action==3){
+            DpGlassPublishBegin();
             // Head active is enforced by retrain itself (refuses unless the
             // SOR's ARM state is an active DP link). D0 first: a replugged
             // or switched-back sink may come up in any power state.
@@ -1040,9 +1081,11 @@ void DpIdleWorker(void*){
             if(result==1){++g_dpIdle.linkRetrains;g_dpIdle.linkFails=0;}
             else if(result==2){++g_dpIdle.linkFails;g_dpIdle.linkCheckPending=true;}
             else g_dpIdle.linkFails=0;
+            DpGlassPublishEnd();
             SpinLockRelease(&g_dpIdleLock);
             continue;
         }
+        DpGlassPublishBegin();
         const bool done=action==1?DpIdleBlank(ch):DpIdleWake(ch,sor,link);
         SpinLockAcquire(&g_dpIdleLock);
         if(action==1){if(done){g_dpIdle.blanked=true;++g_dpIdle.blanks;}
@@ -1050,6 +1093,7 @@ void DpIdleWorker(void*){
         }else if(done){g_dpIdle.blanked=false;g_dpIdle.wakeRequested=false;g_dpIdle.wakeFails=0;++g_dpIdle.wakes;
             g_dpIdle.lastActivityMs=ApicTickCount();}
         else ++g_dpIdle.wakeFails;
+        DpGlassPublishEnd();
         SpinLockRelease(&g_dpIdleLock);
     }
 }
@@ -1070,10 +1114,12 @@ void DpIdleCommand(const char* p){
         const bool blank=p[5]=='b';
         if(g_dpIdle.seconds||g_dpIdle.wakeRequested){ok=false;}
         else{const uint32_t tch=g_dpIdle.ch,tsor=g_dpIdle.sor,tlink=g_dpIdle.link;
-            g_dpIdle.handTest=true;SpinLockRelease(&g_dpIdleLock);
+            g_dpIdle.handTest=true;
+            DpGlassPublishBegin();
+            SpinLockRelease(&g_dpIdleLock);
             const bool done=blank?DpIdleBlank(tch):DpIdleWake(tch,tsor,tlink);
             SpinLockAcquire(&g_dpIdleLock);g_dpIdle.handTest=false;ok=done;
-            if(done){g_dpIdle.blanked=blank;if(blank)++g_dpIdle.blanks;else ++g_dpIdle.wakes;}}
+            if(done){g_dpIdle.blanked=blank;if(blank)++g_dpIdle.blanks;else ++g_dpIdle.wakes;}DpGlassPublishEnd();}
     }
     else if(Prefix(p,"set ")){p+=4;
         ok=Decimal(p,secs)&&secs>=10&&secs<=86400;while(ok&&*p==' ')++p;
@@ -1100,6 +1146,10 @@ void DpIdleCommand(const char* p){
     SpinLockRelease(&g_dpIdleLock);
     r.send();
 }
+}
+bool DpIdleGlassPublisherSnapshot(uint64_t& sequence){
+    sequence=__atomic_load_n(&g_dpGlassPublisherSequence,__ATOMIC_ACQUIRE);
+    return !__atomic_load_n(&g_dpGlassPublisherBusy,__ATOMIC_ACQUIRE);
 }
 NvAuxLock* NvAuxSharedLock(){return &g_nvAuxLock;}
 // nv-disp head1 sessions suspend dp-idle (idle-off and link watch) and restore it.

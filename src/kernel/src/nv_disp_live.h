@@ -45,7 +45,9 @@ struct OutputBackendOps;
 bool NvGlassAvailable();
 uint32_t NvGlassBlankedHeadMask();
 bool NvGlassAllHeadsReady(uint32_t required);
-int NvGlassPolicyLoadv(uint64_t revision,uint32_t required,uint32_t& confirmed);
+int NvGlassPolicyLoadv(uint64_t revision,uint32_t required,uint32_t& confirmed,
+                       bool (*publish)(void*,uint32_t)=nullptr,void* context=nullptr);
+bool DpIdleGlassPublisherSnapshot(uint64_t& sequence);
 void NvGlassLogRefusal(NvGlassRefusal reason, NvGlassStage stage, int64_t error,
                        uint32_t head, uint32_t detail = 0);
 // One compositor path (glass_cpu_policy.h): while set, the NV presenter refuses every software

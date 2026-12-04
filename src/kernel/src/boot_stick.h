@@ -1,5 +1,6 @@
 #pragma once
 #include <stdint.h>
+#include "../../shared/brook_feature_control.h"
 namespace brook {
 // After the initrd is mounted: read /etc/boot-stick-update and the loader's
 // boot volume handoff; logs the identity. Grants nothing by itself.
@@ -20,7 +21,9 @@ int BootStickCommitFeatureKeep(const features::Journal& expected, const features
                                features::Origin origin);
 // Runs on the feature worker after the compositor accepts the displayed edit.
 int BootStickStageLocalFeature(uint64_t expectedRevision, unsigned index, const char* value, uint32_t length,
-                               const char* expectedRuntime = nullptr);
+                               const char* expectedRuntime=nullptr,bool durableGlass=false);
+void BootStickGlassKeepStatus(BrookGlassFeatureReceipt& receipt);
+int BootStickReconcileGlassKeep();
 // usbN index of the disk holding the loader's boot partition, or -1.
 struct Device;
 Device* BootStickPartition(int* refusal=nullptr);

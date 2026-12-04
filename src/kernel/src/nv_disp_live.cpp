@@ -1659,7 +1659,8 @@ bool NvGlassAllHeadsReady(uint32_t required){
     return NvGlassHeadsCovered(required,ready);
 }
 
-int NvGlassPolicyLoadv(uint64_t revision,uint32_t required,uint32_t& confirmed)
+int NvGlassPolicyLoadv(uint64_t revision,uint32_t required,uint32_t& confirmed,
+                      bool (*publish)(void*,uint32_t),void* context)
 {
     NvAuxLock* lock=NvAuxSharedLock();
     if(!NvAuxTryAcquire(lock))return -11;
@@ -1669,9 +1670,13 @@ int NvGlassPolicyLoadv(uint64_t revision,uint32_t required,uint32_t& confirmed)
         const uint32_t bit=1u<<head;
         if(!(required&bit))continue;
         if(!NvGlassUsableLocked(head)){result=-95;continue;}
-        if(g_dpReconnect[head].drain || NvGlassFencedLocked(head))continue;
+        if(g_dpReconnect[head].drain || NvGlassFencedLocked(head)){
+            if(publish)result=-95;
+            continue;
+        }
         if(g_driver.f[head].PolicyOnFront(revision))confirmed|=bit;
     }
+    if(!result && publish && !publish(context,confirmed))result=-116;
     NvAuxRelease(lock);
     return result;
 }

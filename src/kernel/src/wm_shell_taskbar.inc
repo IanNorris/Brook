@@ -873,7 +873,7 @@ struct WmFeatureEdit {
     BrookFeatureEdit request;
     uint64_t token, owner, deadline, visibleAfter;
     char effective[NvRuntimeFeatureValueSize];
-    bool visible, cancelled, committing;
+    bool visible, cancelled, committing, durableGlass;
 };
 
 static SpinLock g_featureEditLock;
@@ -954,10 +954,11 @@ static void WmCompleteFeatureEdit(const WmFeatureEdit& edit, int result)
     SpinLockRelease(&g_featureEditLock);
 }
 
-int64_t WmRequestFeatureEdit(uint64_t owner, const BrookFeatureEdit& edit)
+int64_t WmRequestFeatureEdit(uint64_t owner, const BrookFeatureEdit& edit, bool durableGlass)
 {
     using namespace features;
-    if (edit.index >= kFlagCount || edit.reset > 1) return -22;
+    if (edit.index >= kFlagCount || edit.reset > 1 ||
+        (durableGlass && (edit.reset || !BootFeatureGlassControl(edit.index)))) return -22;
     BrookUpdateSize length = 0;
     while (length < sizeof(edit.value) && edit.value[length]) ++length;
     if (length == sizeof(edit.value)) return -22;
@@ -980,6 +981,7 @@ int64_t WmRequestFeatureEdit(uint64_t owner, const BrookFeatureEdit& edit)
     request.token = ++g_nextFeatureToken;
     const auto token = request.token;
     request.request = edit;
+    request.durableGlass = durableGlass;
     request.deadline = ApicTickCount() + 30000;
     if (row.application == BROOK_FEATURE_LIVE)
         WmStrCopy(request.effective, row.applied, sizeof(request.effective));
@@ -1058,7 +1060,7 @@ static void WmStageFeatureWorker(void*)
     const auto& edit = write.request;
     const int result = BootStickStageLocalFeature(edit.revision, edit.index,
         edit.reset ? nullptr : edit.value, unsigned(strlen(edit.value)),
-        write.effective[0] ? write.effective : nullptr);
+        write.effective[0] ? write.effective : nullptr, write.durableGlass);
     WmCompleteFeatureEdit(write, result);
     CompositorMarkDirty();
     CompositorWake();
@@ -1100,7 +1102,8 @@ static void WmBuildFeatureInfo(DesktopBuildFeatures& view)
     if (!edit.token) return;
     view.shown = view.editing = true;
     view.editingIndex = edit.request.index;
-    WmStrCopy(view.state, "Review the requested change.", sizeof(view.state));
+    WmStrCopy(view.state, edit.durableGlass ? "Keep only after the renderer acknowledges."
+                                             : "Review the requested change.", sizeof(view.state));
     WmStrCopy(view.history, "Confirm from the local keyboard.", sizeof(view.history));
     WmStrCopy(view.proposed, edit.request.reset ? "Reset to image default" : edit.request.value,
               sizeof(view.proposed));

@@ -311,10 +311,13 @@ void CompositorReleasePresentLease(uint64_t owner);
 struct NvGlassDamageUpdate;
 inline constexpr uint32_t NvGlassAnyOutput=~uint32_t{0};
 bool CompositorNvGlassAttachReady();
-enum class NvGlassPolicyAction { Read, Negotiate, Set, Restore };
+enum class NvGlassPolicyAction { Read, Negotiate, Set, Restore, Reserve };
 int CompositorNvGlassPolicy(NvGlassPolicyAction action,uint64_t owner,uint32_t bit,bool value,
                             ::BrookGpuGlassPolicy& policy);
 int CompositorNvGlassLatchAck(uint64_t owner,const ::BrookGpuGlassLatchAck& ack);
+int CompositorSealGlassKeep(uint64_t token);
+bool CompositorFinishGlassKeep(uint64_t token,bool kept);
+bool CompositorGlassKeepApplied(uint64_t token);
 int64_t CompositorPresentNvGlass(uint64_t owner, uint64_t display, void* prime,
                                  uint32_t width, uint32_t height, uint32_t stride,
                                  uint32_t fullscreenWindow = 0, uint64_t incarnation = 0,

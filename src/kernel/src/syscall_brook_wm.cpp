@@ -13,6 +13,7 @@
 #include "shutdown.h"
 #include "boot_timing_runtime.h"
 #include "boot_features.h"
+#include "boot_stick.h"
 #include "keyboard.h"
 #include "../../shared/input_preferences.h"
 #include "desktop_identity.h"
@@ -37,7 +38,7 @@
 namespace brook {
 
 int WmReadFeatureHistory(uint64_t index, BrookFeatureHistory& view);
-int64_t WmRequestFeatureEdit(uint64_t owner, const BrookFeatureEdit& edit);
+int64_t WmRequestFeatureEdit(uint64_t owner, const BrookFeatureEdit& edit, bool durableGlass);
 int WmFeatureEditResult(uint64_t owner, uint64_t token);
 int WmCancelFeatureEdit(uint64_t owner, uint64_t token);
 
@@ -86,11 +87,18 @@ int64_t sys_brook_feature_control(uint64_t op, uint64_t version, uint64_t index,
         kfree(view);
         return result;
     }
-    case BROOK_FEATURE_REQUEST: {
+    case BROOK_FEATURE_REQUEST:
+    case BROOK_FEATURE_GLASS_KEEP_REQUEST: {
         if (index || size != sizeof(BrookFeatureEdit)) return -EINVAL;
         BrookFeatureEdit request{};
         if (!CopyFromUser(&request, address, size)) return -EFAULT;
-        return WmRequestFeatureEdit(proc->incarnation, request);
+        return WmRequestFeatureEdit(proc->incarnation, request, op == BROOK_FEATURE_GLASS_KEEP_REQUEST);
+    }
+    case BROOK_FEATURE_GLASS_KEEP_STATUS: {
+        if (index || size != sizeof(BrookGlassFeatureReceipt)) return -EINVAL;
+        BrookGlassFeatureReceipt receipt{};
+        BootStickGlassKeepStatus(receipt);
+        return CopyToUser(address, &receipt, size) ? 0 : -EFAULT;
     }
     case BROOK_FEATURE_RESULT:
         return address || size ? -EINVAL : WmFeatureEditResult(proc->incarnation, index);

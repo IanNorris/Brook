@@ -9,6 +9,7 @@
 #include "../../shared/update/feature_flag_history.h"
 #include "panic_journal.h"
 #include "tpm_shutdown_log.h"
+#include "guarded_feature_journal.h"
 #if defined(BROOK_SSD_GUARD_CHECK)
 #include "guard_fat_profile.h"
 #endif
@@ -1192,7 +1193,14 @@ struct FeatureFatJournal {
         return verified ? 0 : -FVFS_EIO;
     }
 
-    int StageVerified(const features::Config& proposal, features::Journal* published, const uint64_t* expectedRevision, bool runtime) {
+    bool HasVerifiedRef(const features::GenerationRef& ref) const {
+        const int local=FindRecord(ref,features::Origin::LocalDesktop);
+        return local>=0 || (local==-2 && FindRecord(ref,features::Origin::SignedRemote)>=0);
+    }
+
+    int StageVerified(const features::Config& proposal, features::Journal* published, const uint64_t* expectedRevision,
+                      bool runtime, features::PreparedFeatureKeep* prepared=nullptr,
+                      const features::Journal* expectedJournal=nullptr) {
         using namespace features;
         JournalBytes bytes[2]{};
         BrookUpdateSize lengths[2]{};
@@ -1202,7 +1210,8 @@ struct FeatureFatJournal {
         const auto journal = NewestJournal({bytes[0], lengths[0]}, {bytes[1], lengths[1]});
         if ((!journal.revision && (a != JournalRead::Missing || b != JournalRead::Missing)) ||
             journal.revision == ~uint64_t{0} ||
-            (expectedRevision && *expectedRevision != journal.revision)) return -116;
+            (expectedRevision && *expectedRevision != journal.revision) ||
+            (expectedJournal && !SameGuardedJournal(journal,*expectedJournal))) return -116;
 
         const auto proposed = Identify(proposal);
         auto next = journal.trial;
@@ -1224,6 +1233,10 @@ struct FeatureFatJournal {
         if (const int history = ArchiveOutcome(journal, previous)) return history;
         if (!WriteRecord(target, proposal) || !Flush(this) ||
             FindRecord(proposed, proposal.origin) != static_cast<int>(target)) return -FVFS_EIO;
+        if(prepared){
+            *prepared={journal,{journal.revision+1,next}};
+            return 0;
+        }
         const JournalIo io{this, Read, Write, Flush};
         const auto result = PersistJournal(io, journal, next);
         if (result == JournalWrite::Committed) {
@@ -1683,6 +1696,44 @@ int FatFsStageVerifiedFeature(uint8_t pdrv, Device* device, const features::Conf
         !proposal.raw || !proposal.bytes || proposal.bytes > BootFeatureRecordMax || !proposal.generation)
         return -FVFS_EINVAL;
     return WithPrivateFeatureFat(pdrv, device, [&](FeatureFatJournal& files) { return files.StageVerified(proposal, published, expectedRevision, runtime); });
+}
+
+int FatFsPrepareGlassKeep(uint8_t drive,Device* device,const features::Config& proposal,
+                         const features::Journal& expected,features::PreparedFeatureKeep& staged)
+{
+    if(drive>=FF_VOLUMES || drive>9)return -FVFS_EINVAL;
+    return WithPrivateFeatureFat(drive,device,[&](FeatureFatJournal& files){
+        return files.StageVerified(proposal,nullptr,nullptr,true,&staged,&expected);
+    });
+}
+
+features::GuardedKeep FatFsPublishGlassKeep(uint8_t drive,Device* device,
+                                           const features::PreparedFeatureKeep& staged,
+                                           bool (*authorize)(void*),void* context)
+{
+    using namespace features;
+    GuardedKeep result=GuardedKeep::Unpublished;
+    const int access=WithPrivateFeatureFat(drive,device,[&](FeatureFatJournal& files){
+        const JournalIo io{&files,FeatureFatJournal::Read,FeatureFatJournal::Write,FeatureFatJournal::Flush};
+        result=PublishPreparedFeature(io,staged,[&](const GenerationRef& id){return files.HasVerifiedRef(id);},
+                                     [&]{return authorize(context);});
+        return 0;
+    });
+    if(access && result==GuardedKeep::Kept)return GuardedKeep::Unknown;
+    return result;
+}
+
+features::GuardedKeep FatFsReconcileGlassKeep(uint8_t drive,Device* device,
+                                             const features::PreparedFeatureKeep& staged)
+{
+    using namespace features;
+    GuardedKeep result=GuardedKeep::Unknown;
+    const int access=WithPrivateFeatureFat(drive,device,[&](FeatureFatJournal& files){
+        const JournalIo io{&files,FeatureFatJournal::Read,FeatureFatJournal::Write,FeatureFatJournal::Flush};
+        result=ReconcilePreparedFeature(io,staged,[&](const GenerationRef& id){return files.HasVerifiedRef(id);});
+        return 0;
+    });
+    return access?GuardedKeep::Unknown:result;
 }
 
 bool FatFsMountPrivateRecovery(uint8_t pdrv,Device* expected,FatPrivateMount** out)

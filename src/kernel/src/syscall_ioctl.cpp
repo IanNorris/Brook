@@ -194,6 +194,7 @@ int64_t sys_ioctl(uint64_t fd, uint64_t cmd_raw, uint64_t arg,
 
     if (cmd == BROOK_IOCTL_BOOT_STICK_ARM || cmd == BROOK_IOCTL_BOOT_STICK_DISARM ||
         cmd == BROOK_IOCTL_BOOT_STICK_STATUS || cmd == BROOK_IOCTL_BOOT_STICK_FEATURE_STAGE ||
+        cmd == BROOK_IOCTL_BOOT_STICK_GLASS_KEEP ||
         cmd == BROOK_IOCTL_BOOT_STICK_CATALOG || cmd == BROOK_IOCTL_BOOT_STICK_LOADER_PROMOTE ||
         (cmd >= BROOK_IOCTL_BOOT_STICK_STORE_OPEN &&
         cmd <= BROOK_IOCTL_BOOT_STICK_STORE_CLOSE)) {

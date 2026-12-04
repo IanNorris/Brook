@@ -325,7 +325,8 @@ void BootFeatureDescribe(const BootFeatureStatus& status, unsigned index, BrookF
             row.flags |= BROOK_FEATURE_APPLIED;
             CopyText(row.applied, current);
         }
-    } else if (bootValue.data && (row.flags & BROOK_FEATURE_ADMITTED)) {
+    } else if (bootValue.data && (row.flags & BROOK_FEATURE_ADMITTED) &&
+               !((status.unverifiedGlass | status.acknowledgedGlassOverlay) & (AdmissionMask{1} << index))) {
         row.flags |= BROOK_FEATURE_APPLIED;
         CopyText(row.applied, bootValue);
     }
@@ -338,17 +339,28 @@ void BootFeatureDescribe(const BootFeatureStatus& status, unsigned index, BrookF
         row.flags |= BROOK_FEATURE_EDITABLE;
 }
 
-void BootFeaturesPublishJournal(const features::Journal& journal, const features::Config* proposal) {
+void BootFeatureGlassAppliedUnverified(unsigned index, bool unverified) {
+    const auto mask = features::AdmissionMask{1} << index;
+    SpinLockAcquire(&g_statusLock);
+    if (unverified) g_status.unverifiedGlass |= mask;
+    else g_status.unverifiedGlass &= ~mask;
+    SpinLockRelease(&g_statusLock);
+}
+
+void BootFeaturesPublishJournal(const features::Journal& journal, const features::Config* proposal,
+                                unsigned acknowledgedGlassIndex) {
     SpinLockAcquire(&g_statusLock);
     g_status.journal = journal;
     if (proposal) {
         SetProposalStatus(*proposal);
         if (journal.trial.attempt == features::kRuntimeCommit) {
             g_status.runtimeOverlay = true;
+            if (acknowledgedGlassIndex < features::kFlagCount)
+                g_status.acknowledgedGlassOverlay |= features::AdmissionMask{1} << acknowledgedGlassIndex;
             for (unsigned i = 0; i < features::kFlagCount; ++i) {
                 const auto value = proposal->saved[i];
                 auto& stored = g_status.savedRuntime[i];
-                if (features::kFlags[i].phase != features::Phase::Runtime) continue;
+                if (features::kFlags[i].phase != features::Phase::Runtime && !BootFeatureGlassControl(i)) continue;
                 stored[0] = 0;
                 if (!value.data || value.size >= sizeof(stored)) continue;
                 for (unsigned j = 0; j < value.size; ++j) stored[j] = value.data[j];

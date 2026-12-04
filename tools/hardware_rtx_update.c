@@ -471,17 +471,18 @@ static int receive_store(const char* boot, const char* tx) {
     return 0;
 }
 
-static int stage_feature_bytes(const uint8_t* bytes, size_t count) {
+static int stage_feature_bytes(const uint8_t* bytes, size_t count, int glass_keep) {
     BrookFeatureStage request = {(uint64_t)(uintptr_t)bytes, (uint32_t)count, 0};
-    if (ioctl(gate, BROOK_IOCTL_BOOT_STICK_FEATURE_STAGE, &request)) {
+    const unsigned cmd = glass_keep ? BROOK_IOCTL_BOOT_STICK_GLASS_KEEP : BROOK_IOCTL_BOOT_STICK_FEATURE_STAGE;
+    if (ioctl(gate, cmd, &request)) {
         perror("HWRTXUP_FEATURE_STAGE_REFUSED");
         return 29;
     }
-    puts("HWRTXUP_FEATURE_STAGED reboot_required=1");
+    puts(glass_keep ? "HWRTXUP_GLASS_KEEP_QUEUED" : "HWRTXUP_FEATURE_STAGED reboot_required=1");
     return 0;
 }
 
-static int stage_feature(const char* path) {
+static int stage_feature(const char* path, int glass_keep) {
     FILE* input = fopen(path, "rb");
     if (!input) { perror("feature record"); return 28; }
     uint8_t bytes[BROOK_FEATURE_STAGE_MAX + 1];
@@ -492,7 +493,7 @@ static int stage_feature(const char* path) {
         fputs("HWRTXUP_FEATURE_INVALID_RECORD\n", stderr);
         return 28;
     }
-    return stage_feature_bytes(bytes, count);
+    return stage_feature_bytes(bytes, count, glass_keep);
 }
 
 static int feature_hex_digit(char c) {
@@ -519,7 +520,7 @@ static size_t decode_hex_chunks(int count, char** chunks, uint8_t* bytes, size_t
 static int stage_feature_hex(int count, char** chunks) {
     uint8_t bytes[BROOK_FEATURE_STAGE_MAX];
     const size_t offset = decode_hex_chunks(count, chunks, bytes, sizeof(bytes));
-    return offset ? stage_feature_bytes(bytes, offset) : 28;
+    return offset ? stage_feature_bytes(bytes, offset, 0) : 28;
 }
 
 static int loader_identity(void) {
@@ -596,7 +597,8 @@ int main(int argc, char** argv) {
     if (argc == 2 && !strcmp(argv[1], "--loader-identity")) return loader_identity();
     if (argc >= 3 && !strcmp(argv[1], "--promote-loader-hex"))
         return promote_loader_hex(argc - 2, argv + 2);
-    if (argc == 3 && !strcmp(argv[1], "--feature-stage")) return stage_feature(argv[2]);
+    if (argc == 3 && !strcmp(argv[1], "--feature-stage")) return stage_feature(argv[2], 0);
+    if (argc == 3 && !strcmp(argv[1], "--glass-keep")) return stage_feature(argv[2], 1);
     if (argc >= 3 && !strcmp(argv[1], "--feature-stage-hex")) return stage_feature_hex(argc - 2, argv + 2);
     if (argc == 2 && !strcmp(argv[1], "--confirm")) return confirm_main();
     if (argc == 3 && (!strcmp(argv[1], "--list") || !strcmp(argv[1], "--read")))
@@ -604,7 +606,7 @@ int main(int argc, char** argv) {
     const int store = argc == 4 && !strcmp(argv[3], "--store");
     const int loader = argc == 4 && !strcmp(argv[3], "--loader");
     if ((argc != 3 && !store && !loader) || !hex32(argv[1]) || !hex32(argv[2])) {
-        fputs("usage: HWRTXUP.ELF --status | --catalog COMMAND | --list [PATH] | --read PATH | --confirm | --feature-stage RECORD | BOOT_ID32 TRANSACTION_ID32 [--store|--loader]\n", stderr);
+        fputs("usage: HWRTXUP.ELF --status | --catalog COMMAND | --list [PATH] | --read PATH | --confirm | --feature-stage RECORD | --glass-keep SIGNED_RECORD | BOOT_ID32 TRANSACTION_ID32 [--store|--loader]\n", stderr);
         return 2;
     }
     const int lock = open("/tmp/hardware-update.lock", O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);

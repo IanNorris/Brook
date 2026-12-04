@@ -40,6 +40,14 @@ int FatFsChangeGuardedBootCatalog(FatPrivateMount* session, unsigned slot, const
                                  const BootCatalogDesktopPlan& plan, const BrookBootCatalogEntry& approved);
 #endif
 // The caller verifies the record and authority for its origin before staging.
+namespace features { struct PreparedFeatureKeep; enum class GuardedKeep; }
+int FatFsPrepareGlassKeep(uint8_t drive,Device* device,const features::Config& proposal,
+                         const features::Journal& expected,features::PreparedFeatureKeep& staged);
+features::GuardedKeep FatFsPublishGlassKeep(uint8_t drive,Device* device,
+                                           const features::PreparedFeatureKeep& staged,
+                                           bool (*authorize)(void*),void* context);
+features::GuardedKeep FatFsReconcileGlassKeep(uint8_t drive,Device* device,
+                                             const features::PreparedFeatureKeep& staged);
 int FatFsStageVerifiedFeature(uint8_t pdrv, Device* device, const features::Config& proposal,
                             features::Journal* published = nullptr, const uint64_t* expectedRevision = nullptr,
                             bool runtime = false);

@@ -8,6 +8,7 @@
 #include "../../shared/update/feature_flag_journal_io.h"
 #include "../../shared/update/feature_flag_history.h"
 #include "../../kernel/src/feature_confirmation.h"
+#include "../../kernel/src/guarded_feature_journal.h"
 #include "monocypher-ed25519.h"
 
 using namespace brook::features;
@@ -320,7 +321,7 @@ void TornTrialJournal() {
 }
 
 struct JournalStorage {
-    enum class Failure { None, Read, Write, Flush, Verify, CorruptReadback };
+    enum class Failure { None, Read, Write, Flush, Verify, CorruptReadback, LostWrite, LostFlush };
     std::vector<uint8_t> files[2];
     Failure failure = Failure::None;
     unsigned writes = 0;
@@ -344,12 +345,14 @@ struct JournalStorage {
             [](void* context, unsigned slot, const JournalBytes& bytes) {
                 auto& self = *static_cast<JournalStorage*>(context);
                 ++self.writes;
+                if (self.failure == Failure::LostFlush) return true;
                 const size_t length = self.failure == Failure::Write ? sizeof(bytes) / 2 : sizeof(bytes);
                 self.files[slot].assign(bytes, bytes + length);
-                return self.failure != Failure::Write;
+                return self.failure != Failure::Write && self.failure != Failure::LostWrite;
             },
             [](void* context) {
-                return static_cast<JournalStorage*>(context)->failure != Failure::Flush;
+                const auto failure = static_cast<JournalStorage*>(context)->failure;
+                return failure != Failure::Flush && failure != Failure::LostFlush;
             }};
     }
 };
@@ -411,6 +414,74 @@ void JournalCommit() {
     assert(PersistJournal(invalid.Io(), {}, pending) == JournalWrite::Invalid);
     assert(PersistJournal(invalid.Io(), {UINT64_MAX, pending}, pending) == JournalWrite::Invalid);
     assert(!invalid.writes);
+}
+
+void GuardedGlassCommit() {
+    const auto oldPolicy = TrialRef(1, "nv-glass-blur=off\n");
+    const auto newPolicy = TrialRef(2, "nv-glass-blur=on\n");
+    TrialState old{}, kept{};
+    assert(KeepRuntime(old, oldPolicy));
+    kept = old;
+    assert(KeepRuntime(kept, newPolicy));
+    const PreparedFeatureKeep prepared{{1, old}, {2, kept}};
+    JournalStorage initial;
+    assert(PersistJournal(initial.Io(), {}, old) == JournalWrite::Committed);
+    initial.writes = 0;
+
+    // Both inactive proposal and current good records are present and authenticated.
+    const auto hasRecord = [&](const GenerationRef& id) {
+        return Same(id, oldPolicy) || Same(id, newPolicy);
+    };
+    const auto authorize = [] { return true; };
+    const auto verify = [&](JournalStorage& store, const GenerationRef& expected) {
+        Journal selected{};
+        assert(ReadGuardedJournal(store.Io(), selected));
+        assert(Same(Effective(PlanBoot(selected.trial, {}, 7, BootMode::Normal), false), expected));
+    };
+    auto rejected = initial;
+    bool cutoff = false;
+    assert(PublishPreparedFeature(rejected.Io(), prepared, hasRecord, [&] {
+        cutoff = true;
+        return false;
+    }) == GuardedKeep::Unpublished);
+    assert(cutoff && !rejected.writes);
+    verify(rejected, oldPolicy);
+
+    auto stale = initial;
+    TrialState pending = old;
+    assert(Stage(pending, newPolicy));
+    assert(PersistJournal(stale.Io(), prepared.previous, pending) == JournalWrite::Committed);
+    cutoff = false;
+    assert(PublishPreparedFeature(stale.Io(), prepared, hasRecord, [&] {
+        cutoff = true;
+        return true;
+    }) == GuardedKeep::Conflict);
+    assert(!cutoff && stale.writes == 1);
+    assert(ReconcilePreparedFeature(stale.Io(), prepared, hasRecord) == GuardedKeep::Unknown);
+
+    using Failure = JournalStorage::Failure;
+    for (const auto& [failure, landed] : {
+        std::pair{Failure::Write, false}, std::pair{Failure::LostFlush, false},
+        std::pair{Failure::LostWrite, true}, std::pair{Failure::Flush, true},
+        std::pair{Failure::Verify, true}}) {
+        auto lost = initial;
+        lost.failure = failure;
+        assert(PublishPreparedFeature(lost.Io(), prepared, hasRecord, authorize) == GuardedKeep::Unknown);
+        assert(lost.writes == 1 && lost.files[0] == initial.files[0]);
+        lost.failure = Failure::Flush;
+        assert(ReconcilePreparedFeature(lost.Io(), prepared, hasRecord) == GuardedKeep::Unknown);
+        lost.failure = Failure::None;
+        verify(lost, landed ? newPolicy : oldPolicy);
+        assert(ReconcilePreparedFeature(lost.Io(), prepared, hasRecord) ==
+               (landed ? GuardedKeep::Kept : GuardedKeep::Unpublished));
+        if (landed) {
+            const auto missingCandidate = [&](const GenerationRef& id) { return Same(id, oldPolicy); };
+            assert(ReconcilePreparedFeature(lost.Io(), prepared, missingCandidate) == GuardedKeep::Unknown);
+        }
+        assert(lost.writes == 1);  // reconciliation never compensates with another selector write
+    }
+    assert(PublishPreparedFeature(initial.Io(), prepared, hasRecord, authorize) == GuardedKeep::Kept);
+    verify(initial, newPolicy);
 }
 
 void BootHandoff() {
@@ -765,6 +836,7 @@ int main() {
     ProvisionalBoot();
     TornTrialJournal();
     JournalCommit();
+    GuardedGlassCommit();
     BootHandoff();
     FeatureRecordCompatibility();
     DurableHistory();

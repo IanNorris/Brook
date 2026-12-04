@@ -876,6 +876,43 @@ static void TestGlassPolicyTransaction() {
     assert(state.phase==GlassPolicyPhase::Failed);
 }
 
+static void TestGlassPolicyDurableCutoff() {
+    using namespace brook::nvdisp;
+    const GlassPolicyEpoch epoch{11,12}, replacement{14,12};
+    GlassPolicyTransaction state;
+    state.Register(epoch,0);
+    assert(state.Start(epoch,GlassPolicyBlur,true,3,100) && state.Reserve());
+    auto token=state.revision;
+    state.Refresh(epoch,3,1,101);
+    assert(!state.Seal(token,epoch,3,1));
+    state.Refresh(epoch,3,3,102);
+    assert(!state.Seal(token,epoch,3,1));
+    assert(!state.Seal(token,replacement,3,3));
+    assert(!state.Seal(token+1,epoch,3,3));
+    assert(state.Seal(token,epoch,3,3));
+    assert(!state.Seal(token,epoch,3,3) && !state.BeginRestore(103));
+    state.Refresh(epoch,1,1,104);
+    assert(state.phase==GlassPolicyPhase::Failed && state.values==GlassPolicyBlur);
+    assert(state.reserved==token && state.revision==token); // no automatic rollback after publication cutoff
+    state.Register(replacement,0);
+    assert(!state.Start(replacement,GlassPolicyLatch,true,3,105)); // old journal result unresolved
+    assert(!state.Finish(token,true,106)); // durable kept but current display proof was lost
+    assert(state.Start(replacement,GlassPolicyLatch,true,3,107) && state.Reserve());
+    token=state.revision;
+    assert(state.ReportLatch(replacement,token,true) && state.Seal(token,replacement,3,0));
+    assert(!state.Finish(token+1,false,108));
+    assert(state.Finish(token,false,108)); // definitely unpublished branch requests a fresh restore
+    assert(state.phase==GlassPolicyPhase::Reverting && state.revision==token+1);
+    assert(!state.ReportLatch(replacement,token,false));
+    assert(state.ReportLatch(replacement,token+1,false));
+    assert(state.phase==GlassPolicyPhase::Restored && !state.values);
+    assert(state.Start(replacement,GlassPolicyLatch,true,3,109) && state.Reserve());
+    token=state.revision;
+    assert(state.ReportLatch(replacement,token,true) && state.Seal(token,replacement,3,0));
+    assert(state.Finish(token,true,110) && state.settled);
+    assert(state.Start(replacement,GlassPolicyBlur,true,3,111)); // settled keep releases the next request
+}
+
 static void TestGlassPolicyTwoHeadLoadv() {
     using namespace brook::nvdisp;
     DRig g;
@@ -914,6 +951,7 @@ static void TestGlassPolicyTwoHeadLoadv() {
 }
 int main(){
     TestGlassPolicyTransaction();
+    TestGlassPolicyDurableCutoff();
     TestGlassPolicyTwoHeadLoadv();
     TestCachedStatus();
     TestOptInFlipPhaseSample();

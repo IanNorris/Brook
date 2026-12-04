@@ -6729,10 +6729,12 @@ int CompositorNvGlassPolicy(NvGlassPolicyAction action,uint64_t owner,uint32_t b
         case NvGlassPolicyAction::Read: break;
         case NvGlassPolicyAction::Negotiate:state.Register(epoch,policy.configured);break;
         case NvGlassPolicyAction::Set:
+        case NvGlassPolicyAction::Reserve:
             if(!state.Start(epoch,bit,value,status?0:heads,tick))error=-16;
+            else if(action==NvGlassPolicyAction::Reserve && !state.Reserve())error=-16;
             break;
         case NvGlassPolicyAction::Restore:
-            if(!state.BeginRestore(tick))error=-16;
+            if(state.reserved || !state.BeginRestore(tick))error=-16;
             break;
         }
         policy={epoch.display,state.revision,BROOK_GPU_GLASS_POLICY_VERSION,state.registered,
@@ -6740,8 +6742,62 @@ int CompositorNvGlassPolicy(NvGlassPolicyAction action,uint64_t owner,uint32_t b
         return error;
     }();
     KMutexUnlock(&g_scanoutMappingLock);
-    if(!result && (action==NvGlassPolicyAction::Set || action==NvGlassPolicyAction::Restore))
+    if(!result && (action==NvGlassPolicyAction::Set || action==NvGlassPolicyAction::Reserve ||
+                  action==NvGlassPolicyAction::Restore))
         CompositorWake();
+    return result;
+}
+
+static int VerifyGlassKeep(uint64_t token,bool requireReservation)
+{
+    if(!KMutexTryLock(&g_scanoutMappingLock))return -11;
+    const int result=[&] {
+        uint64_t dpSequence=0;
+        if(!DpIdleGlassPublisherSnapshot(dpSequence))return -11;
+        const uint32_t heads=GlassPolicyHeads();
+        if(!g_physFb || !heads || CompositorKernelScreen())return -116;
+        struct Verify {
+            uint64_t token,dpSequence;
+            uint32_t heads;
+            bool requireReservation;
+        } verify{token,dpSequence,heads,requireReservation};
+        uint32_t confirmed=0;
+        return NvGlassPolicyLoadv(token,heads,confirmed,[](void* opaque,uint32_t latched) {
+            const auto& check=*static_cast<Verify*>(opaque);
+            auto& state=g_glassPolicyTransaction;
+            // The owner read is the intent cutoff. AUX/geometry remain held;
+            // a blanking edge across that read invalidates the snapshot.
+            const nvdisp::GlassPolicyEpoch epoch{DesktopNvRendererCurrentOwner(),g_displayGeneration};
+            uint64_t current=0;
+            if(!DpIdleGlassPublisherSnapshot(current) || current!=check.dpSequence ||
+               g_gopWriter || g_presentLease.owner!=epoch.owner ||
+               !g_presentLease.Active(ApicTickCount()))return false;
+            if(state.active==nvdisp::GlassPolicyBlur){
+                const bool hasBlur=g_rendererCapsOwner==epoch.owner &&
+                    (g_rendererCaps&BROOK_DESKTOP_CAP_BACKDROP_BLUR);
+                if(hasBlur!=bool(state.values&nvdisp::GlassPolicyBlur))return false;
+            }
+            if(check.requireReservation)return state.Seal(check.token,epoch,check.heads,latched);
+            return check.token==state.revision && state.phase==nvdisp::GlassPolicyPhase::Observed &&
+                state.epoch==epoch && state.heads==check.heads &&
+                (state.active!=nvdisp::GlassPolicyBlur || latched==check.heads);
+        },&verify);
+    }();
+    KMutexUnlock(&g_scanoutMappingLock);
+    return result;
+}
+
+int CompositorSealGlassKeep(uint64_t token){return VerifyGlassKeep(token,true);}
+bool CompositorGlassKeepApplied(uint64_t token){return VerifyGlassKeep(token,false)==0;}
+
+bool CompositorFinishGlassKeep(uint64_t token,bool kept)
+{
+    bool result;
+    {
+        CompositorMutexGuard geometry(&g_scanoutMappingLock);
+        result=g_glassPolicyTransaction.Finish(token,kept,ApicTickCount());
+    }
+    CompositorWake();
     return result;
 }
 

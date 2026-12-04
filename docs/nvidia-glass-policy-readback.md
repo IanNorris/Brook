@@ -81,23 +81,58 @@ The typed comparison never opens the ESP, changes Settings badges, or
 modifies an unrelated provisional boot. It requires matched sources and a
 paired real NVIDIA fixture to validate the physical LOADV path.
 
-## Durable publication requirement
+## Acknowledged keep backend
 
-Settings already confirms local edits before a worker runs, and remote edits
-already enter through signature validation. Both can retain those authority
-boundaries and stage an immutable RAM request with the expected journal
-revision while the renderer runs. Distinguish renderer proof from durable
-commit. Reserve the exact observed transaction until an authorized durable
-commit or checked restore. Refuse if the journal revision or a provisional
-boot changes.
+The separate keep operation accepts one explicit blur or latch bool on an
+active boot with no provisional feature trial. Local desktop requests use
+`BROOK_FEATURE_GLASS_KEEP_REQUEST` and the existing visible local-keyboard
+confirmation. The normal edit result reports whether the worker was queued.
+Remote callers can supply their signed, ESP-bound record to
+`HWRTXUP.ELF --glass-keep SIGNED_RECORD`. The new ioctl checks the signature
+and permits only the selected Glass change. The normal feature request and
+remote stage commands retain their reboot semantics.
 
-Current `FeatureFatJournal::StageVerified` writes a kept journal before
-reporting readback. A failed flush or verification can leave a decodable
-newer kept record on disk. Revalidating the renderer before that write
-does not exclude concurrent detach or geometry changes; revalidating after
-would be too late for a record the loader can already select. A durable Live
-badge needs a publication protocol that preserves the previous boot-selectable
-record across write/flush/readback refusal, and explicitly orders journal
-publication against owner/display revocation. Renderer observation and
-rollback are implemented separately here so that storage fault tests can
-exercise that boundary before persistent controls are exposed.
+Staging flushes and verifies the new record in the inactive lane. The old
+selector and known-good record remain boot-selectable. The worker reserves
+one renderer revision and lets the renderer acknowledge outside the storage
+locks. Before publishing the selector it verifies the exact journal copies
+and referenced record hashes. It then checks the registered owner, display
+generation, active presentation lease and stable affected heads, including
+current backdrop capability and tagged LOADV for blur. The owner read under
+the stable display snapshot is the authorization point. Display locks are
+released before the selector write.
+
+The authenticated `bridge hardware nv-aux glass-policy durable-status`
+command and desktop `BROOK_FEATURE_GLASS_KEEP_STATUS` API report the most
+recent transaction. `pending` covers staging through verified publication.
+`kept` confirms the desired boot value is stored. Its separate `applied`
+value is null when the current display proof is unavailable. This can
+happen after a detach, lease expiry, or a newer normal frame replacing the
+blur revision's tagged front. A detach after authorization leaves the
+authorized durable keep eligible to finish. It does not automatically apply
+the saved override to a replacement renderer during the same boot.
+
+A definite prepublication failure preserves the previous kept journal and
+tries to restore the previous effective selection. `restored` requires
+renderer proof for a fresh restore revision. `unpublished` confirms only
+the storage outcome. `conflict` identifies a changed selector and does not
+certify a renderer rollback.
+
+A failed write acknowledgment, flush or readback can leave either selector
+boot-selectable. `unknown` keeps the proposal identity and blocks another
+feature publication. The authenticated `glass-policy durable-reconcile`
+command attempts one fresh flush and readback of both selectors and their
+selected record. An exact authenticated old or new result resolves the
+outcome. Other evidence leaves it unknown. Reconciliation never writes a
+compensating selector. The boot loader uses its existing selector format
+and recovery rules if a reboot happens first.
+
+Settings still presents the ordinary Reboot controls. A future Live control
+must match the returned transaction identity and show the durable outcome
+independently from current application. It also needs a way to surface an
+unresolved publication and request a checked reconciliation. The current
+backend gives callers one most recent transaction, so a UI should treat a
+changed identity or concurrent publisher as an invalidated observation.
+Host tests inject ambiguous selector I/O through the production journal
+helper. Testing actual NVIDIA LOADV and lease behavior needs a matched
+renderer on the compatible display path.

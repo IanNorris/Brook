@@ -12,6 +12,8 @@ struct BootFeatureStatus {
     bool runtimeOverlay = false;
     char savedRuntime[features::kFlagCount][8]{};
     uint64_t applied = 0;
+    uint64_t acknowledgedGlassOverlay = 0;
+    uint64_t unverifiedGlass = 0;
     uint64_t proposalRequestedAt = 0;
     char proposalActor[features::kActorBytes]{};
     features::Origin proposalOrigin = features::Origin::Image;
@@ -24,9 +26,15 @@ struct BootFeatureStatus {
 };
 BootFeatureStatus BootFeaturesStatus();
 void BootFeatureDescribe(const BootFeatureStatus& status, unsigned index, BrookFeatureRow& row);
+inline bool BootFeatureGlassControl(unsigned index) {
+    using namespace features;
+    return index==Lookup({"nv-glass-blur",sizeof("nv-glass-blur")-1}) ||
+           index==Lookup({"nv-glass-latch-ready",sizeof("nv-glass-latch-ready")-1});
+}
 inline features::Text BootFeatureSaved(const BootFeatureStatus& status, unsigned index) {
     const auto& live = status.savedRuntime[index];
-    if (!status.runtimeOverlay || features::kFlags[index].phase != features::Phase::Runtime)
+    if (!status.runtimeOverlay ||
+        (features::kFlags[index].phase != features::Phase::Runtime && !BootFeatureGlassControl(index)))
         return status.selected.saved[index];
     return live[0] ? features::Text{live, features::Length(live)} : features::Text{};
 }
@@ -39,7 +47,9 @@ struct BootFeatureHistoryPage {
     bool beforeAvailable = false, proposedAvailable = false;
 };
 int BootFeaturesReadHistory(uint64_t index, BootFeatureHistoryPage& page);
-void BootFeaturesPublishJournal(const features::Journal& journal, const features::Config* proposal = nullptr);
+void BootFeatureGlassAppliedUnverified(unsigned index, bool unverified);
+void BootFeaturesPublishJournal(const features::Journal& journal, const features::Config* proposal = nullptr,
+                                unsigned acknowledgedGlassIndex = features::kFlagCount);
 void BootFeaturesCapture(const BootProtocol* protocol);
 void BootFeaturesInspect();
 features::Text BootFeatureOverride(const char* name, features::Platform platform = features::Platform::Any);
