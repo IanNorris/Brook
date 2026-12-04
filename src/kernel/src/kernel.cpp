@@ -804,13 +804,14 @@ __attribute__((noreturn)) static void KernelMainBody(brook::BootProtocol* bootPr
     {
         constexpr char unlock[] = "nv-aux-frame-unlock";
         constexpr char imports[] = "nv-glass-import-cache";
-        const auto unlockRequest = brook::BootFeatureOverride(unlock, brook::features::Platform::Nvidia);
-        const auto importRequest = brook::BootFeatureOverride(imports, brook::features::Platform::Nvidia);
+        const auto unlockRequest = brook::BootFeatureRuntimeInitial(unlock, brook::features::Platform::Nvidia);
+        const auto importRequest = brook::BootFeatureRuntimeInitial(imports, brook::features::Platform::Nvidia);
         brook::VnodeStat marker{};
         const bool imageImports = brook::VfsStatPath("/etc/nv-glass-import-cache", &marker) == 0;
         const bool frameUnlocked = brook::features::Matches(unlockRequest, "on");
-        const bool importCache = importRequest.data ? brook::features::Matches(importRequest, "on") : imageImports;
+        const bool importCache = brook::features::ResolveBootSwitch(importRequest, imageImports);
         auto* aux = brook::NvAuxSharedLock();
+        aux->SetImageImportCache(imageImports);
         aux->SetFrameUnlocked(frameUnlocked);
         aux->SetImportCache(importCache);
         if (unlockRequest.data) brook::BootFeatureApplied(unlock);

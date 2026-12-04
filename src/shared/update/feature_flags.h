@@ -10,7 +10,13 @@ enum class Kind { Switch, Choice, Unsigned, Programs };
 // Phase is storage and boot admission. Application describes the control
 // route that Settings and the signed feature transaction actually support.
 enum class ApplyKind { Reboot, Live, Restart, Unavailable };
-enum class LiveControl { None, NvidiaPerfHold, NvidiaHoldLimit, NvidiaGpuStats };
+enum class LiveControl {
+    None, NvidiaPerfHold, NvidiaHoldLimit, NvidiaGpuStats, NvidiaAuxFrameUnlock, NvidiaGlassImportCache,
+};
+
+constexpr bool NvidiaAuxLiveControl(LiveControl control) {
+    return control == LiveControl::NvidiaAuxFrameUnlock || control == LiveControl::NvidiaGlassImportCache;
+}
 
 struct Flag {
     const char* name;
@@ -141,9 +147,11 @@ inline constexpr Flag kFlags[] = {
      Phase::Boot, Platform::Any, Kind::Switch, "off", nullptr, nullptr, 0,
      ApplyKind::Reboot, LiveControl::None, nullptr, true},
     {"nv-aux-frame-unlock", "Release NVIDIA AUX ownership while waiting for frame copies",
-     Phase::Boot, Platform::Nvidia, Kind::Switch, "off", nullptr, nullptr, 0},
+     Phase::Runtime, Platform::Nvidia, Kind::Switch, "off", nullptr, nullptr, 0,
+     ApplyKind::Live, LiveControl::NvidiaAuxFrameUnlock},
     {"nv-glass-import-cache", "Retain NVIDIA Glass GPU imports across frames",
-     Phase::Boot, Platform::Nvidia, Kind::Switch, "off", nullptr, nullptr, 0},
+     Phase::Runtime, Platform::Nvidia, Kind::Switch, "off", nullptr, nullptr, 0,
+     ApplyKind::Live, LiveControl::NvidiaGlassImportCache},
     // 3 Dec (Ian): rain on the Glass material, its intensity following system load; no drawing
     // or redraws at idle. "off" removes the effect entirely. Runtime: /tmp/brook-glass-rain.
     {"glass-rain", "Rain on glass surfaces that follows system load (Glass renderer)",

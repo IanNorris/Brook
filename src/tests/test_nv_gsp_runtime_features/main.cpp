@@ -1,0 +1,164 @@
+#include <cassert>
+#include <cstring>
+#include <initializer_list>
+
+#define BROOK_NV_GSP 1
+#define BROOK_NV_DISPLAY 1
+#include "nv_gsp_live.h"
+#include "nv_aux_lock.h"
+#include "update/feature_flags.h"
+
+namespace brook {
+namespace {
+bool gpuNode = true, glassProvisioned = true, glassBoot = true, rmDisplay = false;
+bool g_rmRunning = true, g_finiDone = false;
+unsigned g_busy = 0;
+NvAuxLock aux;
+bool NvDrmNodeEnabled() { return gpuNode; }
+bool NvDispGlassBootProvisioned() { return glassProvisioned; }
+bool NvDispGlassBootEnabled() { return glassBoot; }
+bool NvDispRmBoot() { return rmDisplay; }
+NvAuxLock* NvAuxSharedLock() { return &aux; }
+
+namespace nvperfhold {
+enum class Mode { Off, Display, Busy };
+const char* ModeName(Mode mode) {
+    switch (mode) {
+        case Mode::Off: return "off";
+        case Mode::Display: return "display";
+        case Mode::Busy: return "busy";
+    }
+    return "";
+}
+}
+struct PerfHold {
+    nvperfhold::Mode current = nvperfhold::Mode::Display;
+    unsigned cap = 0;
+    nvperfhold::Mode mode() const { return current; }
+    unsigned MaxHoldS() const { return cap; }
+    void SetMaxHoldS(uint64_t value) { cap = unsigned(value); }
+} g_perfHold;
+struct {
+    nvperfhold::Mode mode = nvperfhold::Mode::Display;
+    unsigned cap_min = 0;
+} g_imagePerfHold;
+bool g_imageGpuStats = false;
+namespace nvgpustats {
+struct GpuStats {
+    bool enabled = false;
+    bool Enabled() const { return enabled; }
+} g_stats;
+}
+void NvdSetGpuStats(bool on) { nvgpustats::g_stats.enabled = on; }
+void PerfHoldSet(nvperfhold::Mode mode) { g_perfHold.current = mode; }
+bool EnsurePerfHoldThread(nvperfhold::Mode) { return true; }
+unsigned FeatureNumber(features::Text value) {
+    unsigned result = 0;
+    for (unsigned i = 0; i < value.size; ++i) result = result * 10 + unsigned(value.data[i] - '0');
+    return result;
+}
+void KPrintf(const char*, ...) {}
+}
+
+#include "nv_gsp_runtime_features.inc"
+
+namespace {
+using features::LiveControl;
+template <size_t N>
+auto Index(const char (&name)[N]) { return features::Lookup({name, N - 1}); }
+const auto unlock = unsigned(Index("nv-aux-frame-unlock"));
+const auto cache = unsigned(Index("nv-glass-import-cache"));
+const auto stats = unsigned(Index("nv-drm-gpu-stats"));
+const auto hold = unsigned(Index("nv-gpu-perf-hold"));
+const auto cap = unsigned(Index("nv-gpu-perf-hold-min"));
+
+struct Receipt {
+    int calls = 0;
+    int result = 0;
+    bool unlockBefore = false;
+    bool cacheBefore = false;
+};
+
+int Commit(void* data) {
+    auto& receipt = *static_cast<Receipt*>(data);
+    ++receipt.calls;
+    assert(aux.FrameUnlocked() == receipt.unlockBefore);
+    assert(aux.ImportCacheEnabled() == receipt.cacheBefore);
+    bool out = false, on = true;
+    // Transient access must never slip between persistent commit and application.
+    assert(NvGspAuxRuntimeControl(LiveControl::NvidiaAuxFrameUnlock, &on, out) == -16);
+    return receipt.result;
+}
+
+void Read(unsigned index, const char* expected) {
+    char actual[NvRuntimeFeatureValueSize]{};
+    assert(NvGspRuntimeFeatureRead(index, actual) == 0);
+    assert(!strcmp(actual, expected));
+}
+
+void Transaction() {
+    assert(unlock < features::kFlagCount && cache < features::kFlagCount);
+    aux.SetImageImportCache(true);
+    aux.SetImportCache(true);
+    Read(unlock, "off");
+    Read(cache, "on");
+    const NvRuntimeFeatureEdit edited[] = {
+        {unlock, "on", 2, "off"}, {cache, "off", 3, "on"},
+        {hold, "busy", 4, "display"}, {cap, "2", 1, "0"}, {stats, "on", 2, "off"},
+    };
+    Receipt receipt{0, -5, false, true};
+    assert(NvGspRuntimeFeaturesApply(edited, 5, Commit, &receipt) == -5);
+    assert(receipt.calls == 1);
+    Read(unlock, "off");
+    Read(cache, "on");
+    receipt.result = 0;
+    assert(NvGspRuntimeFeaturesApply(edited, 5, Commit, &receipt) == 0);
+    assert(receipt.calls == 2);
+    Read(unlock, "on");
+    Read(cache, "off");
+    Read(hold, "busy");
+    Read(cap, "2");
+    Read(stats, "on");
+    assert(NvGspRuntimeFeaturesApply(edited, 5, Commit, &receipt) == -116);
+    assert(receipt.calls == 2);
+    const NvRuntimeFeatureEdit reset[] = {{unlock, nullptr, 0, "on"}, {cache, nullptr, 0, "off"}};
+    receipt.unlockBefore = true;
+    receipt.cacheBefore = false;
+    assert(NvGspRuntimeFeaturesApply(reset, 2, Commit, &receipt) == 0);
+    Read(unlock, "off");
+    Read(cache, "on");
+    assert(receipt.calls == 3);
+    bool on = true, effective = false;
+    assert(NvGspAuxRuntimeControl(LiveControl::NvidiaAuxFrameUnlock, &on, effective) == 0 && effective);
+    Read(unlock, "on");
+    assert(receipt.calls == 3);
+}
+
+void Unsupported() {
+    bool on = true, effective = false;
+    Receipt receipt{};
+    const NvRuntimeFeatureEdit edited[] = {{unlock, "on", 2, nullptr}, {cache, "on", 2, nullptr}};
+    char value[NvRuntimeFeatureValueSize]{};
+    for (bool* gate : {&gpuNode, &glassProvisioned, &glassBoot, &g_rmRunning}) {
+        *gate = false;
+        assert(NvGspRuntimeFeatureRead(cache, value) == -19);
+        assert(NvGspAuxRuntimeControl(LiveControl::NvidiaGlassImportCache, &on, effective) == -19);
+        assert(NvGspRuntimeFeaturesApply(edited, 2, Commit, &receipt) == -19);
+        *gate = true;
+    }
+    rmDisplay = true;
+    assert(!NvGspAuxRuntimeSupported());
+    assert(NvGspRuntimeFeaturesApply(edited, 2, Commit, &receipt) == -19);
+    rmDisplay = false;
+    g_finiDone = true;
+    assert(NvGspRuntimeFeaturesApply(edited, 2, Commit, &receipt) == -19);
+    g_finiDone = false;
+    assert(!effective && receipt.calls == 0);
+}
+}
+}
+
+int main() {
+    brook::Transaction();
+    brook::Unsupported();
+}

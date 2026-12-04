@@ -22,6 +22,7 @@ void NvGspAutostartHeadless();
 void NvGspAutostartDispRm();
 struct MappingBacking;
 namespace nvtelem { struct Sample; }
+namespace features { enum class LiveControl; }
 inline constexpr unsigned NvRuntimeFeatureValueSize = 8;
 using NvRuntimeFeatureCommit = int (*)(void*);
 struct NvRuntimeFeatureEdit {
@@ -34,6 +35,10 @@ struct NvRuntimeFeatureEdit {
 // Read the current value without blocking a compositor thread. Changes are
 // conditional on the value shown in the confirmation preview.
 int NvGspRuntimeFeatureRead(unsigned index, char (&out)[NvRuntimeFeatureValueSize]);
+bool NvGspAuxRuntimeSupported();
+// A null request samples the policy. A non-null request performs a transient
+// change under the runtime policy lock without writing the feature journal.
+int NvGspAuxRuntimeControl(features::LiveControl control, const bool* request, bool& effective);
 bool NvGspFeatureImageDefault(unsigned index, char* out, unsigned capacity);
 int NvGspRuntimeFeaturesApply(const NvRuntimeFeatureEdit* edits, unsigned count,
                               NvRuntimeFeatureCommit commit, void* context);
@@ -73,6 +78,8 @@ bool NvGspDispInternalCommonLocked(bool& allocated, uint32_t& status);
 void NvGspSetSecondHook(void (*hook)());
 #else
 inline int NvGspRuntimeFeatureRead(unsigned, char (&)[NvRuntimeFeatureValueSize]) { return -19; }
+inline bool NvGspAuxRuntimeSupported() { return false; }
+inline int NvGspAuxRuntimeControl(features::LiveControl, const bool*, bool&) { return -19; }
 inline bool NvGspFeatureImageDefault(unsigned, char*, unsigned) { return false; }
 inline int NvGspRuntimeFeaturesApply(const NvRuntimeFeatureEdit*, unsigned, NvRuntimeFeatureCommit, void*) { return -19; }
 inline bool NvGpuTelemetryRead(nvtelem::Sample*) { return false; }

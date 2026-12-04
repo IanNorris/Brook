@@ -264,6 +264,8 @@ void BootFeatureDescribe(const BootFeatureStatus& status, unsigned index, BrookF
     CopyText(row.rtx_default, Default(flag, true));
     const bool nvidia = NvDrmNodeEnabled();
     bool supported = Supports(flag, nvidia, BdwGopObserveRead().inventory);
+    if (NvidiaAuxLiveControl(flag.control))
+        supported = supported && NvGspAuxRuntimeSupported();
     if (!strcmp(flag.name, "nv-glass")) {
 #if defined(BROOK_NV_DISPLAY)
         supported = nvidia && NvDispGlassBootProvisioned();

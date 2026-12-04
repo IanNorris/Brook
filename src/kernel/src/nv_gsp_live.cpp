@@ -4763,82 +4763,13 @@ bool NvGspHandle(const char* command) {
     return true;
 }
 
-namespace {
-enum class RuntimeOption { Invalid, Hold, Cap, Stats };
-
-RuntimeOption RuntimeOptionFor(unsigned index) {
-    if (index >= features::kFlagCount) return RuntimeOption::Invalid;
-    const auto& flag = features::kFlags[index];
-    using features::LiveControl;
-    switch (flag.control) {
-    case LiveControl::NvidiaPerfHold: return RuntimeOption::Hold;
-    case LiveControl::NvidiaHoldLimit: return RuntimeOption::Cap;
-    case LiveControl::NvidiaGpuStats: return RuntimeOption::Stats;
-    case LiveControl::None: break;
-    }
-    return RuntimeOption::Invalid;
-}
-
-struct RuntimePolicyLock {
-    const bool acquired = !__atomic_exchange_n(&g_busy, 1u, __ATOMIC_ACQUIRE);
-    ~RuntimePolicyLock() {
-        if (acquired) __atomic_store_n(&g_busy, 0u, __ATOMIC_RELEASE);
-    }
-};
-
-unsigned ReadRuntimeOption(RuntimeOption option) {
-    switch (option) {
-    case RuntimeOption::Hold: return unsigned(g_perfHold.mode());
-    case RuntimeOption::Cap: return g_perfHold.MaxHoldS() / 60;
-    case RuntimeOption::Stats: return nvgpustats::g_stats.Enabled();
-    case RuntimeOption::Invalid: return 0;
-    }
-    return 0;
-}
-
-unsigned RuntimeValue(RuntimeOption option, features::Text value) {
-    using namespace features;
-    switch (option) {
-    case RuntimeOption::Hold:
-        if (!value.data) return unsigned(g_imagePerfHold.mode);
-        if (Matches(value, "busy")) return unsigned(nvperfhold::Mode::Busy);
-        return unsigned(Matches(value, "display") ? nvperfhold::Mode::Display : nvperfhold::Mode::Off);
-    case RuntimeOption::Cap: return value.data ? FeatureNumber(value) : g_imagePerfHold.cap_min;
-    case RuntimeOption::Stats: return value.data ? Matches(value, "on") : g_imageGpuStats;
-    case RuntimeOption::Invalid: return 0;
-    }
-    return 0;
-}
-
-void FormatRuntimeOption(RuntimeOption option, unsigned value, char (&out)[NvRuntimeFeatureValueSize]) {
-    if (option == RuntimeOption::Hold) strcpy(out, nvperfhold::ModeName(nvperfhold::Mode(value)));
-    else if (option == RuntimeOption::Stats) strcpy(out, value ? "on" : "off");
-    else if (option == RuntimeOption::Cap) {
-        unsigned digits = value >= 100 ? 3 : value >= 10 ? 2 : 1;
-        out[digits] = '\0';
-        while (digits) {
-            out[--digits] = char('0' + value % 10);
-            value /= 10;
-        }
-    }
-}
-
-}
-
-int NvGspRuntimeFeatureRead(unsigned index, char (&out)[NvRuntimeFeatureValueSize]) {
-    const auto option = RuntimeOptionFor(index);
-    if (option == RuntimeOption::Invalid || !NvDrmNodeEnabled()) return -19;
-    const RuntimePolicyLock lock;
-    if (!lock.acquired) return -16;
-    if (!g_rmRunning || g_finiDone) return -19;
-    FormatRuntimeOption(option, ReadRuntimeOption(option), out);
-    return 0;
-}
+#include "nv_gsp_runtime_features.inc"
 
 bool NvGspFeatureImageDefault(unsigned index, char* out, unsigned capacity) {
     if (index >= features::kFlagCount || !capacity || !NvDrmNodeEnabled()) return false;
     const auto option = RuntimeOptionFor(index);
     if (option != RuntimeOption::Invalid) {
+        if (!RuntimeOptionSupported(option)) return false;
         const RuntimePolicyLock lock;
         if (!lock.acquired || !g_rmRunning || g_finiDone || capacity < NvRuntimeFeatureValueSize) return false;
         char value[NvRuntimeFeatureValueSize]{};
@@ -4881,66 +4812,6 @@ bool NvGspFeatureImageDefault(unsigned index, char* out, unsigned capacity) {
     const auto size = config.programs.used ? config.programs.used - 1 : 0;
     out[size] = 0;
     return features::ValidateValue(flag, {out, size});
-}
-
-int NvGspRuntimeFeaturesApply(const NvRuntimeFeatureEdit* edits, unsigned count,
-                              NvRuntimeFeatureCommit commit, void* context) {
-    using namespace features;
-    struct Change { RuntimeOption option; unsigned before, after; };
-    Change changes[3]{};
-    if (!count || count > sizeof(changes) / sizeof(changes[0])) return -22;
-    if (!NvDrmNodeEnabled()) return -19;
-    const RuntimePolicyLock lock;
-    if (!lock.acquired) return -16;
-    if (!g_rmRunning || g_finiDone) return -19;
-
-    unsigned seen = 0;
-    for (unsigned i = 0; i < count; ++i) {
-        const auto& edit = edits[i];
-        const auto option = RuntimeOptionFor(edit.index);
-        if (option == RuntimeOption::Invalid) return -22;
-        const unsigned bit = 1u << unsigned(option);
-        if (seen & bit) return -22;
-        seen |= bit;
-        const Text requested{edit.value, edit.length};
-        if (requested.data && !ValidateValue(kFlags[edit.index], requested)) return -22;
-        const auto current = ReadRuntimeOption(option);
-        if (edit.expected) {
-            char currentText[NvRuntimeFeatureValueSize]{};
-            FormatRuntimeOption(option, current, currentText);
-            if (strcmp(edit.expected, currentText)) return -116;
-        }
-        changes[i] = {option, current, RuntimeValue(option, requested)};
-    }
-    for (unsigned i = 0; i < count; ++i) {
-        const auto& change = changes[i];
-        if (change.option == RuntimeOption::Hold && change.before != change.after &&
-            !EnsurePerfHoldThread(nvperfhold::Mode(change.after))) return -12;
-    }
-
-    // The policy lock covers preflight, durable publication and readback.
-    // None of the preflighted setters can fail after the commit.
-    if (const int result = commit(context)) return result;
-    for (unsigned i = 0; i < count; ++i) {
-        const auto& change = changes[i];
-        if (change.before == change.after) continue;
-        switch (change.option) {
-        case RuntimeOption::Hold: PerfHoldSet(nvperfhold::Mode(change.after)); break;
-        case RuntimeOption::Cap: g_perfHold.SetMaxHoldS(uint64_t(change.after) * 60); break;
-        case RuntimeOption::Stats: NvdSetGpuStats(change.after != 0); break;
-        case RuntimeOption::Invalid: break;
-        }
-    }
-    for (unsigned i = 0; i < count; ++i) {
-        const auto& change = changes[i];
-        if (ReadRuntimeOption(change.option) != change.after) return -5;
-        if (change.before == change.after) continue;
-        char before[NvRuntimeFeatureValueSize]{}, after[NvRuntimeFeatureValueSize]{};
-        FormatRuntimeOption(change.option, change.before, before);
-        FormatRuntimeOption(change.option, change.after, after);
-        KPrintf("features: runtime %s %s -> %s\n", kFlags[edits[i].index].name, before, after);
-    }
-    return 0;
 }
 
 namespace {

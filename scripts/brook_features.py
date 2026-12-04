@@ -113,9 +113,9 @@ def verify_applied_controls(before, observed, values):
         if old_value == value:
             continue
         current = rows.get(name, {})
+        expected = current.get('image_default') if value is None else value
         if (current.get('application') != 'live' or current.get('requested_value') != value or
-                current.get('applied_value') is None or
-                (value is not None and current['applied_value'] != value)):
+                expected is None or current.get('applied_value') != expected):
             raise RuntimeError(f'Guest did not verify an effective live value for {name}')
 
 

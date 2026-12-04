@@ -169,6 +169,10 @@ add_host_test(test_boot_status_text)
 target_compile_options(test_boot_status_text PRIVATE "-iquote${BROOK_ROOT}/src/kernel/src" "-iquote${BROOK_ROOT}/src/shared")
 add_host_test(test_live_store_record)
 target_compile_options(test_live_store_record PRIVATE "-iquote${BROOK_ROOT}/src/kernel/src")
+add_host_test(test_nv_gsp_runtime_features)
+target_compile_options(test_nv_gsp_runtime_features PRIVATE
+    "-iquote${BROOK_ROOT}/src/kernel/src" "-iquote${BROOK_ROOT}/src/shared"
+    -Wno-misleading-indentation)
 add_host_test(test_nv_aux_lock)
 target_compile_options(test_nv_aux_lock PRIVATE "-iquote${BROOK_ROOT}/src/kernel/src")
 set_tests_properties(test_nv_aux_lock PROPERTIES LABELS stress TIMEOUT 30)

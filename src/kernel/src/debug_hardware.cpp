@@ -775,32 +775,33 @@ bool NvAuxHandleLocked(const char* command){
     }
     return false;
 }
+bool NvAuxLiveReply(const char* verb, const char* name, features::LiveControl control, const char* key) {
+    if (!Prefix(verb, name)) return false;
+    const char* arg = verb + strlen(name);
+    const bool on = !strcmp(arg, " on");
+    const bool status = !strcmp(arg, " status");
+    if (!on && !status && strcmp(arg, " off")) return false;
+    bool applied = false;
+    const int result = NvGspAuxRuntimeControl(control, status ? nullptr : &on, applied);
+    Reply reply;
+    reply.text("{");
+    if (result) {
+        reply.text("\"nv_aux_error\":"); reply.quoted(result == -16 ? "busy" : "unavailable");
+        reply.text(","); reply.field("errno", unsigned(-result));
+    } else {
+        reply.quoted(key); reply.text(applied ? ":true" : ":false");
+    }
+    reply.text("}\n"); reply.send();
+    return true;
+}
 bool NvAuxHandle(const char* command,char* out,uint32_t cap){
     constexpr char prefix[] = "bridge hardware nv-aux ";
     if (!Prefix(command, prefix)) return false;
     const char* verb = command + sizeof(prefix) - 1;
-    if (strcmp(verb, "import-cache status") == 0 || strcmp(verb, "import-cache on") == 0 ||
-        strcmp(verb, "import-cache off") == 0) {
-        if (strcmp(verb, "import-cache on") == 0) g_nvAuxLock.SetImportCache(true);
-        if (strcmp(verb, "import-cache off") == 0) g_nvAuxLock.SetImportCache(false);
-        Reply r;
-        r.text("{\"nv_glass_import_cache\":");
-        r.text(g_nvAuxLock.ImportCacheEnabled() ? "true" : "false");
-        r.text("}\n");
-        r.send();
-        return true;
-    }
-    if (strcmp(verb, "frame-unlock") == 0 || strcmp(verb, "frame-unlock status") == 0 ||
-        strcmp(verb, "frame-unlock on") == 0 || strcmp(verb, "frame-unlock off") == 0) {
-        if (strcmp(verb, "frame-unlock on") == 0) g_nvAuxLock.SetFrameUnlocked(true);
-        if (strcmp(verb, "frame-unlock off") == 0) g_nvAuxLock.SetFrameUnlocked(false);
-        Reply r;
-        r.text("{\"nv_aux_frame_unlock\":");
-        r.text(g_nvAuxLock.FrameUnlocked() ? "true" : "false");
-        r.text("}\n");
-        r.send();
-        return true;
-    }
+    if (NvAuxLiveReply(verb, "import-cache", features::LiveControl::NvidiaGlassImportCache,
+                       "nv_glass_import_cache") ||
+        NvAuxLiveReply(verb, "frame-unlock", features::LiveControl::NvidiaAuxFrameUnlock,
+                       "nv_aux_frame_unlock")) return true;
     if (strcmp(verb, "lock-stats on") == 0 || strcmp(verb, "lock-stats off") == 0) {
         g_nvAuxLock.SetMeasuring(strcmp(verb, "lock-stats on") == 0);
         Reply r;

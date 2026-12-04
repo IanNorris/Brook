@@ -31,6 +31,7 @@ struct NvAuxLock {
     bool measuring = false;
     bool frameUnlock = false;
     bool importCache = false;
+    bool imageImportCache = false;
     NvAuxLockSite* sites = nullptr;
     NvAuxLockSite* owner = nullptr;
     uint64_t acquiredNs = 0;
@@ -39,6 +40,10 @@ struct NvAuxLock {
     void SetFrameUnlocked(bool on) { __atomic_store_n(&frameUnlock, on, __ATOMIC_RELAXED); }
     bool ImportCacheEnabled() const { return __atomic_load_n(&importCache, __ATOMIC_RELAXED); }
     void SetImportCache(bool on) { __atomic_store_n(&importCache, on, __ATOMIC_RELAXED); }
+    // Set before display startup. Reset uses the image marker independently
+    // of saved overrides and transient diagnostic changes.
+    void SetImageImportCache(bool enabled) { __atomic_store_n(&imageImportCache, enabled, __ATOMIC_RELAXED); }
+    bool ImageImportCache() const { return __atomic_load_n(&imageImportCache, __ATOMIC_RELAXED); }
     bool Measuring() const { return __atomic_load_n(&measuring, __ATOMIC_RELAXED); }
     void SetMeasuring(bool on) { __atomic_store_n(&measuring, on, __ATOMIC_RELAXED); }
     NvAuxLockSite* Sites() const { return __atomic_load_n(&sites, __ATOMIC_ACQUIRE); }

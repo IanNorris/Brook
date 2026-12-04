@@ -84,6 +84,23 @@ class FeaturesTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             prepare_values(status, 'set', ['ext2-writeback-mib=0'])
 
+    def test_aux_live_reset_requires_actual_image_default_readback(self):
+        before = {'flags': [
+            dict(name='nv-aux-frame-unlock', boot_override='on'),
+            dict(name='nv-glass-import-cache', boot_override='off'),
+        ]}
+        rows = [
+            dict(name='nv-aux-frame-unlock', application='live', requested_value=None,
+                 applied_value='off', image_default='off'),
+            dict(name='nv-glass-import-cache', application='live', requested_value=None,
+                 applied_value='on', image_default='on'),
+        ]
+        observed = {'feature_controls': 1, 'flags': rows}
+        verify_applied_controls(before, observed, {})
+        rows[1]['applied_value'] = 'off'
+        with self.assertRaisesRegex(RuntimeError, 'nv-glass-import-cache'):
+            verify_applied_controls(before, observed, {})
+
     def test_history_can_page_past_a_corrupt_slot(self):
         class HistoryGuest(Guest):
             def command(self, session, command):

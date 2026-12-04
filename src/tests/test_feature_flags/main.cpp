@@ -167,10 +167,10 @@ void BootConsumerValues() {
     assert(!BootOverride(config, "nv-drm-gpu-stats", Platform::Nvidia).data);
     assert(Matches(BootOverride(config, "nv-drm-pages", Platform::Nvidia), "64k"));
     assert(Matches(BootOverride(config, "sched-yield-native", Platform::Any), "on"));
-    assert(Matches(BootOverride(config, "nv-aux-frame-unlock", Platform::Nvidia), "on"));
-    assert(Matches(BootOverride(config, "nv-glass-import-cache", Platform::Nvidia), "off"));
-    assert(!BootOverride(config, "nv-glass-import-cache", Platform::Intel).data);
-    assert(!BootOverride(config, "nv-aux-frame-unlock", Platform::Nvidia, Phase::Runtime).data);
+    assert(Matches(BootOverride(config, "nv-aux-frame-unlock", Platform::Nvidia, Phase::Runtime), "on"));
+    assert(Matches(BootOverride(config, "nv-glass-import-cache", Platform::Nvidia, Phase::Runtime), "off"));
+    assert(!BootOverride(config, "nv-glass-import-cache", Platform::Intel, Phase::Runtime).data);
+    assert(!BootOverride(config, "nv-aux-frame-unlock", Platform::Nvidia).data);
 }
 
 void TrialAdmission() {
@@ -591,6 +591,67 @@ static void DurableHistory() {
     assert(!EncodeHistory(HistoryOutcome(booting, {}), bytes));
 }
 
+static void LegacyAuxJournalMigration() {
+    constexpr char unlock[] = "nv-aux-frame-unlock";
+    constexpr char cache[] = "nv-glass-import-cache";
+    constexpr char boot[] = "highres-deadline";
+    const auto auxMask = (AdmissionMask{1} << Index(unlock)) | (AdmissionMask{1} << Index(cache));
+    const auto bootMask = AdmissionMask{1} << Index(boot);
+    // BRKFEAT2 stores textual names and values, not their former apply kind.
+    const auto kept = Sign(30, "nv-aux-frame-unlock=off\nnv-glass-import-cache=on\nhighres-deadline=off\n");
+    const auto pending = Sign(31, "nv-aux-frame-unlock=on\nnv-glass-import-cache=off\nhighres-deadline=on\n");
+    const auto runtime = Sign(32, "nv-aux-frame-unlock=on\nnv-glass-import-cache=on\nhighres-deadline=off\n");
+    Config old{}, next{}, edit{};
+    assert(ParseRecord(View(kept), esp, Check, signer, old) == Error::None);
+    assert(ParseRecord(View(pending), esp, Check, signer, next) == Error::None);
+    assert(ParseRecord(View(runtime), esp, Check, signer, edit) == Error::None);
+    const auto good = Identify(old);
+    const auto proposed = Identify(next);
+    const auto changed = CompareFeatures(old, next);
+    assert(changed.boot == bootMask && changed.runtime == auxMask);
+    assert(RequestedAdmissions(next) == (auxMask | bootMask));
+    assert(!TrialReadyToKeep(RequestedAdmissions(next), auxMask, {kKeepAfterMs, true, false}));
+
+    brook::BootFeatureFiles files{};
+    memcpy(files.remote[0].bytes, kept.data(), kept.size());
+    files.remote[0].size = kept.size();
+    memcpy(files.remote[1].bytes, pending.data(), pending.size());
+    files.remote[1].size = pending.size();
+    files.journal[0].size = sizeof(files.journal[0].bytes);
+    TrialState trial{};
+    assert(KeepRuntime(trial, good));
+    assert(Stage(trial, proposed));
+
+    const auto verifySelected = [&](bool committed, GenerationRef id, bool newValues) {
+        auto decoded = InspectBootFiles(files, esp, Check, signer);
+        const auto selected = decoded.Selected(committed);
+        assert(Same(Identify(selected), id));
+        assert(!BootOverride(selected, unlock, Platform::Nvidia).data);
+        assert(!BootOverride(selected, unlock, Platform::Intel, Phase::Runtime).data);
+        assert(Matches(BootOverride(selected, unlock, Platform::Nvidia, Phase::Runtime), newValues ? "on" : "off"));
+        assert(Matches(BootOverride(selected, cache, Platform::Nvidia, Phase::Runtime), newValues ? "off" : "on"));
+        assert(Matches(BootOverride(selected, boot, Platform::Any), newValues ? "on" : "off"));
+    };
+    assert(!KeepRuntime(trial, Identify(edit)));
+    assert(trial.phase == TrialPhase::Pending && Same(trial.good, good) && Same(trial.proposal, proposed));
+    assert(EncodeJournal({8, trial}, files.journal[0].bytes));
+    verifySelected(false, good, false);
+    verifySelected(true, good, false);
+
+    auto attempt = PlanBoot(trial, proposed, 300, BootMode::Normal);
+    assert(attempt.commit && attempt.provisional);
+    files.flags = brook::BootFeatureAttemptCommitted;
+    assert(EncodeJournal({9, attempt.next}, files.journal[0].bytes));
+    verifySelected(true, proposed, true);
+    assert(!KeepRuntime(attempt.next, Identify(edit)));
+    assert(attempt.next.phase == TrialPhase::Booting && attempt.next.attempt == 300);
+
+    const auto rollback = PlanBoot(attempt.next, proposed, 301, BootMode::Normal);
+    assert(rollback.next.phase == TrialPhase::Reverted && Same(rollback.fallback, good));
+    assert(EncodeJournal({10, rollback.next}, files.journal[0].bytes));
+    verifySelected(true, good, false);
+}
+
 static void SignedFeatureRouting() {
     Config saved{}, proposal{};
     const auto stats = Index("nv-drm-gpu-stats");
@@ -709,4 +770,5 @@ int main() {
     DurableHistory();
     DurableRuntimeCommit();
     SignedFeatureRouting();
+    LegacyAuxJournalMigration();
 }
