@@ -7,6 +7,7 @@
 #include "kprintf.h"
 #include "tpm_crb.h"
 #include "tpm_deadline.h"
+#include "tpm_fifo.h"
 #include "tsc_clock.h"
 
 namespace brook {
@@ -101,16 +102,10 @@ uint64_t MapPortPage(uint64_t physical) {
 }
 
 namespace crb {
-constexpr uint32_t LocalState = 0, LocalControl = 8, LocalStatus = 0xc, Interface = 0x30;
-using tpm::crb::Request;
-using tpm::crb::Status;
-using tpm::crb::Fatal;
-using tpm::crb::IdleStatus;
-constexpr uint32_t Start = 0x4c;
+using namespace tpm::crb;
+constexpr uint32_t Interface = 0x30;
 constexpr uint32_t CommandSize = 0x58, CommandAddress = 0x5c;
 constexpr uint32_t ResponseSizeRegister = 0x64, ResponseAddress = 0x68, Data = 0x80;
-constexpr uint32_t LocalValid = 1u << 7, LocalAssigned = 1u << 1, ActiveLocality = 7u << 2;
-constexpr uint32_t RequestAccess = 1, Relinquish = 2, Granted = 1;
 constexpr uint32_t Invoke = 1, CapLocality = 1u << 8;
 
 bool Buffer(uint32_t lengthReg, uint32_t addressReg, uint32_t needed, uint32_t& offset) {
@@ -124,21 +119,13 @@ bool Buffer(uint32_t lengthReg, uint32_t addressReg, uint32_t needed, uint32_t& 
 
 TpmResult Transfer(const uint8_t* command, uint32_t count, uint8_t* response,
                    uint32_t& responseBytes, PollBudget& budget, uint64_t deadline, uint64_t acquireDeadline) {
-    const uint32_t loc = Read32(LocalState);
-    const uint32_t interface = Read32(Interface);
-    if (loc == InvalidRead || !(loc & LocalValid) || (interface & 0xf) != 1)
-        return TpmResult::InterfaceError;
-    if (loc & LocalAssigned) return TpmResult::Busy;
-    if (!budget.Before(acquireDeadline)) return TpmResult::Timeout;
-    Write32(LocalControl, RequestAccess);
-    if (!Wait(budget, acquireDeadline, [] {
-        const uint32_t state = Read32(LocalState);
-        const uint32_t status = Read32(LocalStatus);
-        return (state & (LocalValid | LocalAssigned | ActiveLocality)) == (LocalValid | LocalAssigned) &&
-               status != InvalidRead && (status & Granted);
-    })) {
-        g_uncertain = true; // A late grant must not be mistaken for a new owner.
-        return TpmResult::Timeout;
+    if ((Read32(Interface) & 0xf) != 1) return TpmResult::InterfaceError;
+    bool requested = false;
+    const auto claim = ClaimLocalityZero(Read32, Write32, [&] { return budget.Before(acquireDeadline); },
+        [&](auto predicate) { return Wait(budget, acquireDeadline, predicate); }, requested);
+    if (claim != TpmResult::Success) {
+        if (requested) g_uncertain = true; // A late grant must not be mistaken for a new owner.
+        return claim;
     }
 
     TpmResult result = TpmResult::InterfaceError;
@@ -164,7 +151,7 @@ TpmResult Transfer(const uint8_t* command, uint32_t count, uint8_t* response,
         g_uncertain = true;
     } else {
         prepared = true;
-        if (!tpm::crb::ClearStaleCancel(Read32, Write32)) {
+        if (!LocalityZeroGranted(Read32) || !tpm::crb::ClearStaleCancel(Read32, Write32)) {
             g_uncertain = true;
         } else if (budget.Before(deadline)) {
             for (uint32_t i = 0; i < count; ++i) Write8(in + i, command[i]);
@@ -193,17 +180,16 @@ TpmResult Transfer(const uint8_t* command, uint32_t count, uint8_t* response,
             g_uncertain = true;
             if (result == TpmResult::Success) result = TpmResult::Timeout;
         }
-        if (!g_uncertain) Write32(LocalControl, Relinquish);
+        if (!g_uncertain && LocalityZeroGranted(Read32)) Write32(LocalControl, Relinquish);
     }
     return result;
 }
 } // namespace crb
 
 namespace fifo {
-constexpr uint32_t Access = 0, Status = 0x18, Data = 0x24, Capability = 0x14, Interface = 0x30, DeviceId = 0xf00;
-constexpr uint8_t AccessValid = 0x80, Active = 0x20, Use = 2;
-constexpr uint8_t Valid = 0x80, Ready = 0x40, Go = 0x20, Available = 0x10, Expect = 8;
-constexpr uint32_t Tpm20StatusFamily = 1u << 26, StatusFamilyMask = 3u << 26;
+using namespace tpm::fifo;
+constexpr uint32_t Data = 0x24, Capability = 0x14, Interface = 0x30, DeviceId = 0xf00;
+constexpr uint8_t Valid = 0x80, Go = 0x20;
 constexpr uint32_t CapLocality = 1u << 8;
 
 bool State(uint32_t mask, uint32_t expected) {
@@ -237,23 +223,19 @@ bool ReadResponse(uint8_t* response, uint32_t& responseBytes, PollBudget& budget
 
 TpmResult Transfer(const uint8_t* command, uint32_t count, uint8_t* response,
                    uint32_t& responseBytes, PollBudget& budget, uint64_t deadline, uint64_t acquireDeadline) {
-    const uint8_t access = Read8(Access);
-    if (access == 0xff || !(access & AccessValid)) return TpmResult::InterfaceError;
-    if (access & Active) return TpmResult::Busy;
-    if (!budget.Before(acquireDeadline)) return TpmResult::Timeout;
-    Write8(Access, Use);
-    if (!Wait(budget, acquireDeadline, [] {
-        const uint8_t current = Read8(Access);
-        return current != 0xff && (current & (AccessValid | Active)) == (AccessValid | Active);
-    })) {
-        g_uncertain = true;
-        return TpmResult::Timeout;
+    bool requested = false;
+    const auto claim = ClaimLocalityZero(Read8, Read32, Write8,
+        [&] { return budget.Before(acquireDeadline); },
+        [&](auto predicate) { return Wait(budget, acquireDeadline, predicate); }, requested);
+    if (claim != TpmResult::Success) {
+        if (requested) g_uncertain = true;
+        return claim;
     }
     TpmResult result = TpmResult::Timeout;
     if (!State(StatusFamilyMask, Tpm20StatusFamily)) {
         result = TpmResult::InterfaceError;
     } else if (budget.Before(deadline)) {
-        Write8(Status, Ready);
+        if (!State(Ready, Ready)) Write8(Status, Ready);
         if (Wait(budget, deadline, [] { return State(Ready, Ready); })) {
             uint32_t cursor = 0;
             while (cursor < count - 1) {
@@ -265,7 +247,9 @@ TpmResult Transfer(const uint8_t* command, uint32_t count, uint8_t* response,
             if (cursor == count - 1 && budget.Before(deadline) &&
                 Wait(budget, deadline, [] { return State(Valid | Expect, Valid | Expect); })) {
                 Write8(Data, command[count - 1]);
-                if (Wait(budget, deadline, [] { return State(Valid | Expect, Valid); })) {
+                if (Wait(budget, deadline, [] {
+                    return State(Valid | Expect, Valid) && LocalityZeroOwned(Read8(Access));
+                })) {
                     Write8(Status, Go);
                     if (Wait(budget, deadline, [] { return State(Valid | Available, Valid | Available); })) {
                         result = ReadResponse(response, responseBytes, budget, deadline) ? TpmResult::Success :
@@ -276,9 +260,9 @@ TpmResult Transfer(const uint8_t* command, uint32_t count, uint8_t* response,
                 }
             }
         }
-        if (!g_uncertain) Write8(Status, Ready);
+        if (!g_uncertain && LocalityZeroOwned(Read8(Access))) Write8(Status, Ready);
     }
-    if (!g_uncertain) Write8(Access, Active);
+    if (!g_uncertain && LocalityZeroOwned(Read8(Access))) Write8(Access, Active);
     return result;
 }
 } // namespace fifo

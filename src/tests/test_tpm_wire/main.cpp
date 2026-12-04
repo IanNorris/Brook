@@ -1,11 +1,86 @@
 #include <cassert>
 #include <cstring>
+#include <initializer_list>
 #include "tpm_wire.h"
 #include "tpm_crb.h"
 #include "tpm_deadline.h"
+#include "tpm_fifo.h"
 
 using namespace brook;
 using namespace brook::tpm;
+
+static void TestCrbFirmwareLocality() {
+    using namespace brook::tpm::crb;
+    uint32_t regs[0x50 / 4]{};
+    unsigned writes = 0;
+    bool requested = false, canWrite = true, acknowledge = true;
+    auto claim = [&] {
+        return ClaimLocalityZero([&](uint32_t offset) { return regs[offset / 4]; },
+            [&](uint32_t offset, uint32_t value) {
+                assert(offset == LocalControl && value == RequestAccess);
+                ++writes;
+                if (!acknowledge) regs[LocalStatus / 4] = Seized;
+            }, [&] { return canWrite; }, [&](auto predicate) { return predicate(); }, requested);
+    };
+    regs[LocalState / 4] = 0x83; // QEMU after the final firmware GoIdle.
+    regs[LocalStatus / 4] = Granted;
+    regs[Status / 4] = IdleStatus;
+    assert(claim() == TpmResult::Success && requested && writes == 1);
+    for (const auto offset : {Start, Request, Status, LocalState, LocalStatus}) {
+        const uint32_t existing = regs[offset / 4];
+        regs[offset / 4] = offset == LocalState ? existing | 4 :
+            offset == LocalStatus ? existing | Seized : 1;
+        assert(claim() == TpmResult::Busy && !requested && writes == 1);
+        regs[offset / 4] = existing;
+    }
+    regs[Status / 4] = 0; // Command reception/completion is not Idle.
+    assert(claim() == TpmResult::Busy && !requested && writes == 1);
+    regs[Status / 4] = IdleStatus;
+    canWrite = false;
+    assert(claim() == TpmResult::Timeout && !requested && writes == 1);
+    canWrite = true;
+    acknowledge = false;
+    assert(claim() == TpmResult::Timeout && requested && writes == 2);
+    regs[LocalState / 4] = InvalidRead;
+    assert(claim() == TpmResult::InterfaceError && !requested && writes == 2);
+}
+
+static void TestFifoFirmwareLocality() {
+    using namespace brook::tpm::fifo;
+    uint8_t access = 0xa1; // QEMU after the firmware drained the FIFO.
+    uint32_t status = 0x04100040;
+    unsigned writes = 0;
+    bool requested = false, acknowledge = true;
+    auto claim = [&] {
+        return ClaimLocalityZero([&](uint32_t offset) {
+                assert(offset == Access);
+                return access;
+            }, [&](uint32_t offset) {
+                assert(offset == Status);
+                return status;
+            }, [&](uint32_t offset, uint8_t value) {
+                assert(offset == Access && value == Use);
+                ++writes;
+                if (!acknowledge) access = AccessValid | Seized;
+            }, [] { return true; }, [&](auto predicate) { return predicate(); }, requested);
+    };
+    assert(claim() == TpmResult::Success && requested && writes == 1);
+    for (const auto bit : {Pending, Seized, Use}) {
+        access = 0xa1 | bit;
+        assert(claim() == TpmResult::Busy && !requested && writes == 1);
+    }
+    access = 0xa1;
+    for (const auto value : {Tpm20StatusFamily, uint32_t(Tpm20StatusFamily | Ready | Available),
+                             uint32_t(Tpm20StatusFamily | Ready | Expect), ~uint32_t{0}}) {
+        status = value;
+        assert(claim() == TpmResult::Busy && !requested && writes == 1);
+    }
+    status = Tpm20StatusFamily | Ready;
+    acknowledge = false;
+    assert(claim() == TpmResult::Timeout && requested && writes == 2);
+    access = 0xff;
+    assert(claim() == TpmResult::InterfaceError && !requested && writes == 2);
+}
 
 static void TestCrbHandshakes() {
     using namespace brook::tpm::crb;
@@ -108,6 +183,8 @@ static void TestBoundedDeadlineAndFinalStep() {
 }
 
 int main() {
+    TestCrbFirmwareLocality();
+    TestFifoFirmwareLocality();
     TestCrbHandshakes();
     TestBoundedDeadlineAndFinalStep();
     uint8_t shutdown[ShutdownBytes]{};
