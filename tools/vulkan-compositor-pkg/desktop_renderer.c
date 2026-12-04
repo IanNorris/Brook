@@ -333,6 +333,36 @@ static void glass_rain_record_presented(uint64_t revision,uint64_t now,int eligi
     g_rainPresented.known=1;g_rainPresented.eligible=eligible;
     g_rainPresented.intensity=eligible?intensity:0.0f;
 }
+/* Read the live multipliers from the same kind of bounded, stable snapshot
+ * used for Appearance preferences. Atomic replacement can change the inode. */
+static struct GlassRainTune g_rainTune;
+static struct GlassRainPreferencesFile g_rainTuneFile;
+static uint64_t g_rainTunePollNs;
+static void glass_rain_tune_poll(uint64_t now)
+{
+    if(g_rainTunePollNs && now>=g_rainTunePollNs && now-g_rainTunePollNs<250000000ull)return;
+    g_rainTunePollNs=now;
+    struct stat identity;
+    const int fd=glass_rain_open_config("/tmp/brook-glass-rain-params",&identity);
+    if(fd<0 && errno!=ENOENT && g_rainTuneFile.initialized)return;
+    if(fd>=0 && g_rainTuneFile.present && glass_rain_file_same(&g_rainTuneFile.identity,&identity)){
+        close(fd);return;
+    }
+    if(fd<0 && g_rainTuneFile.initialized && !g_rainTuneFile.present)return;
+    char text[2048];
+    const size_t n=fd>=0?glass_rain_read_text(fd,text,sizeof(text)):0;
+    if(fd>=0)close(fd);
+    if(n==sizeof(text) || memchr(text,0,n)){
+        if(!g_rainTuneFile.initialized)glass_rain_tune_defaults(&g_rainTune);
+        return;
+    }
+    const unsigned count=glass_rain_tune_parse(text,n,&g_rainTune);
+    glass_rain_set_speed(&g_rain,now,g_rainTune.v[GLASS_RAIN_TUNE_SPEED]);
+    if(fd>=0 || g_rainTuneFile.initialized)
+        fprintf(stderr,"DESKTOP_GLASS_RAIN_TUNE %s keys=%u speed=%.2f\n",fd>=0?"file":"defaults",count,g_rain.speed);
+    if(fd>=0)g_rainTuneFile.identity=identity;
+    g_rainTuneFile.initialized=1;g_rainTuneFile.present=fd>=0;
+}
 static void glass_frame_time_add(uint64_t frameNs,int gpuValid,uint64_t gpuNs,uint64_t atlasNs,uint64_t drawNs)
 {
     struct GlassFrameTime *t=&g_glassFrameTime[(g_rendererCapsAccepted&BROOK_DESKTOP_CAP_BACKDROP_BLUR)?1:0];
@@ -1857,6 +1887,7 @@ static int render_frame(int drm,struct RenderContext *ctx,uint32_t *visible,uint
      * more when it stops, and never while no glass is on screen. */
     const uint64_t rainNow=monotonic_ns();
     glass_rain_poll(rainNow);
+    glass_rain_tune_poll(rainNow);
     g_rain.paused=(focus.state&BROOK_WINDOW_STATE_FULLSCREEN)!=0;
     for(unsigned n=0;n<blur.count;++n){
         struct QuadBackdropTile *tile=&blur.tiles[n];
@@ -1874,7 +1905,12 @@ static int render_frame(int drm,struct RenderContext *ctx,uint32_t *visible,uint
         for(unsigned n=0;n<blur.count;++n)if(!blur.tiles[n].rainDisabled)
             track->rainKey=quad_backdrop_mix_rect(quad_backdrop_mix(track->rainKey,blur.tiles[n].layer),blur.tiles[n].screen);
     }
-    if(ctx->quad)brook_vk_quad_pass_set_rain(ctx->quad,g_rain.time,g_rain.drawn);
+    if(ctx->quad){
+        uint32_t tune[4];
+        glass_rain_tune_pack(&g_rainTune,tune);
+        brook_vk_quad_pass_set_rain_tune(ctx->quad,tune);
+        brook_vk_quad_pass_set_rain(ctx->quad,g_rain.time,g_rain.drawn);
+    }
     /* A cursor handoff needs a clean scanout image even if cached damage
      * says the desktop was idle or the previous cursor was hidden. */
     const int cursorHandoff=cursorEpoch && ctx->scanoutCount;

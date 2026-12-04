@@ -5,6 +5,7 @@
 #include "brook_rain_preferences.h"
 #include <stdint.h>
 #include <stdlib.h>
+#include <string.h>
 #include <math.h>
 
 #define GLASS_RAIN_TAU_NS 6000000000ull
@@ -19,6 +20,91 @@ enum GlassRainOverride {
     GLASS_RAIN_OVERRIDE_AUTO, GLASS_RAIN_OVERRIDE_FORCED
 };
 
+/* The tuning keys: speed, then the twelve of quad.frag in its order (RAIN_TUNE_*). */
+enum { GLASS_RAIN_TUNE_SPEED=0, GLASS_RAIN_TUNE_RUNNER_SPEED, GLASS_RAIN_TUNE_SLIDE_SPEED, GLASS_RAIN_TUNE_SWELL,
+       GLASS_RAIN_TUNE_MEANDER, GLASS_RAIN_TUNE_MEANDER_FREQ, GLASS_RAIN_TUNE_RUNNERS, GLASS_RAIN_TUNE_STREAKS,
+       GLASS_RAIN_TUNE_BEADS, GLASS_RAIN_TUNE_MIST, GLASS_RAIN_TUNE_SIZE, GLASS_RAIN_TUNE_FILM, GLASS_RAIN_TUNE_GLINT,
+       GLASS_RAIN_TUNE_FADE, GLASS_RAIN_TUNE_COUNT };
+struct GlassRainTuneKey { const char *name; float lo,hi; int off; const char *what; };   /* off: 0 is allowed below lo, and switches the part off */
+static const struct GlassRainTuneKey glassRainTuneKeys[GLASS_RAIN_TUNE_COUNT]={
+    {"speed",0.25f,4.0f,0,"the rain's clock: everything, at once"},
+    {"runner_speed",0.5f,3.0f,0,"how fast runners dart and run off, and followers"},
+    {"slide_speed",0.5f,3.0f,1,"how fast a bead slides off once it lets go (0: beads do not slide)"},
+    {"swell",0.25f,3.98f,0,"how long a runner swells before it breaks away"},
+    {"meander",0.0f,3.0f,0,"how far the channel swings to either side"},
+    {"meander_freq",0.25f,3.98f,0,"how often it swings"},
+    {"runners",0.0f,3.98f,0,"how many lanes have a runner in a cycle (0: no runners, films or followers)"},
+    {"streaks",0.0f,3.0f,0,"how many runners are followed by a streak"},
+    {"beads",0.0f,2.0f,0,"how many beads and large drops rest on the glass"},
+    {"mist",0.0f,2.0f,0,"how much mist"},
+    {"size",0.5f,2.0f,0,"the size of beads, drops and runners"},
+    {"film",0.25f,3.98f,1,"how long the wet film behind a runner lasts (0: no films or thin tails)"},
+    {"glint",0.0f,2.0f,0,"the strength of the glint on a drop"},
+    {"fade",0.0f,1.0f,0,"a switch: moving water fades as it nears content (0: it is only hidden while touching)"},
+};
+struct GlassRainTune { float v[GLASS_RAIN_TUNE_COUNT]; };   /* multipliers, 1 = built in */
+
+static inline void glass_rain_tune_defaults(struct GlassRainTune *t)
+{
+    for(unsigned i=0;i<GLASS_RAIN_TUNE_COUNT;++i)t->v[i]=1.0f;
+}
+/* The key's index, or -1. */
+static inline int glass_rain_tune_key(const char *name,size_t n)
+{
+    for(unsigned i=0;i<GLASS_RAIN_TUNE_COUNT;++i)
+        if(strlen(glassRainTuneKeys[i].name)==n && !memcmp(glassRainTuneKeys[i].name,name,n))return (int)i;
+    return -1;
+}
+static inline float glass_rain_tune_clamp(unsigned key,float v)
+{
+    const struct GlassRainTuneKey *k=&glassRainTuneKeys[key];
+    if(k->off && v<=0.0f)return 0.0f;
+    return v<k->lo?k->lo:v>k->hi?k->hi:v;
+}
+/* The params file's text: key=value lines (spaces allowed around both; '#'
+ * starts a comment). Starts from the defaults; unknown keys and values that
+ * are not finite numbers are ignored, the rest clamped. Returns how many
+ * keys it set. */
+static inline unsigned glass_rain_tune_parse(const char *text,size_t n,struct GlassRainTune *t)
+{
+    unsigned set=0;
+    glass_rain_tune_defaults(t);
+    for(size_t i=0;text && i<n;){
+        size_t end=i;while(end<n && text[end]!='\n')++end;
+        size_t a=i;while(a<end && (text[a]==' ' || text[a]=='\t'))++a;
+        size_t eq=a;while(eq<end && text[eq]!='=' && text[eq]!='#')++eq;
+        if(eq<end && text[eq]=='='){
+            size_t k=eq;while(k>a && (text[k-1]==' ' || text[k-1]=='\t'))--k;
+            const int key=glass_rain_tune_key(text+a,k-a);
+            char b[32];size_t m=end-eq-1;
+            if(key>=0 && m<sizeof(b)){
+                memcpy(b,text+eq+1,m);b[m]=0;
+                for(size_t j=0;j<m;++j)if(b[j]=='#' || b[j]=='\r'){b[j]=0;break;}
+                char *stop=NULL;const double v=strtod(b,&stop);
+                while(stop && (*stop==' ' || *stop=='\t'))++stop;
+                if(stop && stop!=b && !*stop && v==v && v>-1e9 && v<1e9){
+                    t->v[key]=glass_rain_tune_clamp((unsigned)key,(float)v);++set;
+                }
+            }
+        }
+        i=end+1;
+    }
+    return set;
+}
+/* quad.frag's thirteen bytes (the keys after speed, in order), four to a
+ * word, low byte first: each value in 64ths. The defaults give 0x40404040
+ * thrice and 0x40. */
+static inline void glass_rain_tune_pack(const struct GlassRainTune *t,uint32_t words[4])
+{
+    words[0]=words[1]=words[2]=words[3]=0;
+    for(unsigned i=1;i<GLASS_RAIN_TUNE_COUNT;++i){
+        long b=lroundf(glass_rain_tune_clamp(i,t->v[i])*64.0f);
+        if(b<0)b=0;
+        if(b>255)b=255;
+        words[(i-1)/4]|=(uint32_t)b<<(8*((i-1)%4));
+    }
+}
+
 struct GlassRainLoad {
     float value;
     int available;
@@ -32,7 +118,8 @@ struct GlassRain {
     int paused;
     enum GlassRainOverride override;
     float forced;
-    uint64_t epochNs,frameNs;
+    uint64_t clockNs,clockAtNs,frameNs;
+    float speed;
     uint64_t revision,submitted;
     float time,drawn;
     int owed;
@@ -40,7 +127,7 @@ struct GlassRain {
 
 static inline void glass_rain_init(struct GlassRain *r,int enabled,uint64_t now)
 {
-    *r=(struct GlassRain){.settings=brook_rain_defaults(),.enabled=enabled!=0,.epochNs=now};
+    *r=(struct GlassRain){.settings=brook_rain_defaults(),.enabled=enabled!=0,.clockAtNs=now,.speed=1.0f};
 }
 
 static inline enum GlassRainOverride glass_rain_parse_override(const char *text,size_t n,float *forced)
@@ -133,6 +220,21 @@ static inline int glass_rain_tile_eligible(const struct GlassRain *r,int body,in
     return r->settings.mode!=BROOK_RAIN_OFF && (body || r->settings.mode!=BROOK_RAIN_APP_DECIDES);
 }
 
+static inline void glass_rain_advance_clock(struct GlassRain *r,uint64_t now)
+{
+    if(now<r->clockAtNs)return;
+    const double elapsed=fmod((double)(now-r->clockAtNs)*r->speed,(double)GLASS_RAIN_PERIOD_NS);
+    r->clockNs=(r->clockNs+(uint64_t)(elapsed+0.5))%GLASS_RAIN_PERIOD_NS;
+    r->clockAtNs=now;
+}
+
+static inline void glass_rain_set_speed(struct GlassRain *r,uint64_t now,float speed)
+{
+    if(r->speed==speed)return;
+    glass_rain_advance_clock(r,now);
+    r->speed=speed;
+}
+
 static inline uint64_t glass_rain_frame(struct GlassRain *r,uint64_t now,int glassVisible)
 {
     const float want=glass_rain_target(r);
@@ -147,7 +249,8 @@ static inline uint64_t glass_rain_frame(struct GlassRain *r,uint64_t now,int gla
         }
     }else if(!r->owed || r->drawn==0.0f){
         if(r->frameNs && now>=r->frameNs && now-r->frameNs<GLASS_RAIN_FRAME_NS)return 0;
-        r->time=(float)((double)((now-r->epochNs)%GLASS_RAIN_PERIOD_NS)/1e9);
+        glass_rain_advance_clock(r,now);
+        r->time=(float)((double)r->clockNs/1e9);
         r->drawn=want;r->owed=1;r->submitted=0;++r->revision;
     }
     return r->owed && !r->submitted?r->revision:0;

@@ -170,6 +170,48 @@ static void preferences_reload(void)
     assert(!rmdir(temp));
 }
 
+/* Live tuning: the params file's text, clamping, the bytes for the shader
+ * and the clock's speed. */
+static void tune(void){
+    struct GlassRainTune t;uint32_t w[4];
+    assert(glass_rain_tune_parse(NULL,0,&t)==0);
+    for(unsigned i=0;i<GLASS_RAIN_TUNE_COUNT;++i)assert(t.v[i]==1.0f);
+    glass_rain_tune_pack(&t,w);
+    assert(w[0]==0x40404040u && w[1]==0x40404040u && w[2]==0x40404040u && w[3]==0x40u);   /* the built-in look */
+    const char *text="# tuning\nrunner_speed=2\n  beads = 0.5  \nfoo=3\nglint=1.5 # brighter\nspeed=0.5\r\nsize\n=3\nmist=\nfilm=abc\nswell=nan\nmeander=1e99\n";
+    assert(glass_rain_tune_parse(text,strlen(text),&t)==4);            /* unknown keys and bad values are ignored */
+    assert(t.v[GLASS_RAIN_TUNE_RUNNER_SPEED]==2.0f && t.v[GLASS_RAIN_TUNE_BEADS]==0.5f && t.v[GLASS_RAIN_TUNE_GLINT]==1.5f);
+    assert(t.v[GLASS_RAIN_TUNE_SPEED]==0.5f && t.v[GLASS_RAIN_TUNE_SIZE]==1.0f && t.v[GLASS_RAIN_TUNE_MIST]==1.0f);
+    assert(t.v[GLASS_RAIN_TUNE_FILM]==1.0f && t.v[GLASS_RAIN_TUNE_SWELL]==1.0f && t.v[GLASS_RAIN_TUNE_MEANDER]==1.0f);
+    glass_rain_tune_pack(&t,w);                                          /* bytes in 64ths, in the shader's order */
+    assert(w[0]==0x40404080u && w[1]==0x20404040u && w[2]==0x60404040u && w[3]==0x40u);
+    text="speed=100\nrunner_speed=0\nslide_speed=0.2\nmeander=0\nbeads=7\nsize=0.1\nglint=2\nfilm=3.98\nfade=3";   /* clamped */
+    assert(glass_rain_tune_parse(text,strlen(text),&t)==9);
+    assert(t.v[GLASS_RAIN_TUNE_SPEED]==4.0f && t.v[GLASS_RAIN_TUNE_RUNNER_SPEED]==0.5f && t.v[GLASS_RAIN_TUNE_SLIDE_SPEED]==0.5f);
+    assert(t.v[GLASS_RAIN_TUNE_MEANDER]==0.0f && t.v[GLASS_RAIN_TUNE_BEADS]==2.0f && t.v[GLASS_RAIN_TUNE_SIZE]==0.5f);
+    assert(t.v[GLASS_RAIN_TUNE_FADE]==1.0f);
+    glass_rain_tune_pack(&t,w);
+    assert((w[0]&255u)==32u && ((w[0]>>24)&255u)==0u && ((w[1]>>24)&255u)==128u && ((w[2]>>8)&255u)==32u && ((w[2]>>16)&255u)==255u && (w[2]>>24)==128u);
+    /* The switches: 0 turns a part off (for slide_speed and film it is the one value allowed below the range). */
+    text="runners=0\nslide_speed=0\nfilm=-1\nbeads=0\nmist=0\nfade=0\nstreaks=0";
+    assert(glass_rain_tune_parse(text,strlen(text),&t)==7);
+    assert(t.v[GLASS_RAIN_TUNE_RUNNERS]==0.0f && t.v[GLASS_RAIN_TUNE_SLIDE_SPEED]==0.0f && t.v[GLASS_RAIN_TUNE_FILM]==0.0f);
+    glass_rain_tune_pack(&t,w);
+    assert(w[0]==0x40400040u && w[1]==0x00000040u && w[2]==0x40004000u && w[3]==0u);
+    assert(glass_rain_tune_parse("beads=0.25",10,&t)==1 && t.v[GLASS_RAIN_TUNE_BEADS]==0.25f && t.v[GLASS_RAIN_TUNE_SPEED]==1.0f);
+    assert(glass_rain_tune_key("glint",5)==GLASS_RAIN_TUNE_GLINT && glass_rain_tune_key("glin",4)<0);
+    /* The clock: at speed 1 the time since init; at speed 2 twice as fast
+     * from then on, without a jump; always inside the 256 s period. */
+    struct GlassRain r;glass_rain_init(&r,1,5*S);r.override=GLASS_RAIN_OVERRIDE_FORCED;r.forced=1.0f;
+    assert(glass_rain_frame(&r,6*S,1) && fabsf(r.time-1.0f)<1e-6f);glass_rain_retired(&r,r.revision,6*S,1);
+    glass_rain_set_speed(&r,6*S,2.0f);
+    assert(glass_rain_frame(&r,6*S+500*MS,1) && fabsf(r.time-2.0f)<1e-6f);glass_rain_retired(&r,r.revision,6*S+500*MS,1);
+    glass_rain_set_speed(&r,6*S+500*MS,0.25f);
+    assert(glass_rain_frame(&r,10*S+500*MS,1) && fabsf(r.time-3.0f)<1e-6f);glass_rain_retired(&r,r.revision,10*S+500*MS,1);
+    glass_rain_set_speed(&r,10*S+500*MS,4.0f);
+    assert(glass_rain_frame(&r,10*S+500*MS+70*S,1) && fabsf(r.time-27.0f)<1e-4f && r.time<256.0f);
+}
+
 int main(void)
 {
     debug_override();
@@ -177,5 +219,6 @@ int main(void)
     smoothing();
     frame_lifecycle();
     preferences_reload();
+    tune();
     puts("GLASS_RAIN_PREFERENCES_RUNTIME_PASS");
 }

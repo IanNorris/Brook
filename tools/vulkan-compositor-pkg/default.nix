@@ -79,6 +79,11 @@ pkgs.stdenv.mkDerivation {
     $CC -std=c11 -O2 -Wall -Wextra -Werror -c quad_pass.c -o quad_pass.o
     $CC -std=c11 -O2 -Wall -Wextra -Werror glass_rain_test.c -lm -o brook-glass-rain-test
     ./brook-glass-rain-test
+    $CC -std=c11 -O2 -Wall -Wextra -Werror brook_rain_tune.c -lm -o brook-rain-tune
+    BROOK_RAIN_PARAMS=$PWD/rain-params.test ./brook-rain-tune set speed=2 glint=0.5
+    test "$(BROOK_RAIN_PARAMS=$PWD/rain-params.test ./brook-rain-tune get | grep -c -e '^speed=2$' -e '^glint=0.5$' -e '=1$')" = 14
+    BROOK_RAIN_PARAMS=$PWD/rain-params.test ./brook-rain-tune reset
+    test ! -e rain-params.test
     $CC -std=c11 -O2 -Wall -Wextra -Werror quad_plan_test.c -o brook-quad-plan-test
     ./brook-quad-plan-test
     $CC -std=c11 -O2 -Wall -Wextra -Werror quad_upload_damage_test.c -o brook-quad-upload-damage-test
@@ -229,6 +234,7 @@ pkgs.stdenv.mkDerivation {
     cp brook-desktop-layers-vulkan-test $out/bin/
     cp brook-quad-pass-host-test brook-desktop-renderer-host-test $out/bin/
     cp brook-desktop-renderer $out/bin/
+    cp brook-rain-tune $out/bin/
     cp brook-desktop-supervisor-bare brook-desktop-supervisor-reuse-backdrop $out/bin/
     cp brook-desktop-renderer-test-source-crash $out/bin/
     cp brook-desktop-renderer-client-test $out/bin/
