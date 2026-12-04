@@ -588,6 +588,10 @@ struct Process
     ProcessLifecycleRole lifecycleRole;
 
     UserCapabilityState capabilities; // credential lock; meaningful in private user namespaces
+    // Per thread. Zero means all admitted CPUs; published changes use atomic
+    // load/store under the scheduler's ready lock. Keep out of CopyParentProcess.
+    uint64_t userCpuMask;
+
     UserNamespace* userNamespace; // owned immutable identity after publication; null is initial
     UtsNamespace* utsNamespace; // owned, synchronized by process_namespaces.h
     IpcNamespace* ipcNamespace;

@@ -53,6 +53,34 @@ TEST(cpu_affinity) {
     ASSERT(!SchedulerCpuEligible(12,3,0));
 }
 
+TEST(cpu_affinity_online_and_explicit_mask) {
+    ASSERT(SchedulerCpuMaskForCount(0) == 0);
+    ASSERT(SchedulerCpuMaskForCount(1) == 1);
+    ASSERT(SchedulerCpuMaskForCount(4) == 0xf);
+    ASSERT(SchedulerCpuMaskForCount(12) == 0xfff);
+    ASSERT(SchedulerCpuMaskForCount(64) == ~uint64_t{0});
+    ASSERT(SchedulerCpuBit(64) == 0);
+    const uint64_t restricted = SchedulerCpuBit(5) | SchedulerCpuBit(63);
+    ASSERT(SchedulerCpuEligible(22, -1, 63, restricted));
+    ASSERT(!SchedulerCpuEligible(22, -1, 0, restricted));
+    ASSERT(SchedulerCpuEligible(22, 5, 5, restricted));
+    ASSERT(!SchedulerCpuEligible(22, 5, 63, restricted));
+    ASSERT(SchedulerTaskCpuMask(1, restricted) == 0);
+}
+
+TEST(cpu_affinity_native_abi_sizes) {
+    ASSERT(!SchedulerAffinityGetSizeValid(0));
+    ASSERT(!SchedulerAffinityGetSizeValid(4));
+    ASSERT(!SchedulerAffinityGetSizeValid(9));
+    ASSERT(SchedulerAffinityGetSizeValid(8));
+    ASSERT(SchedulerAffinityGetSizeValid(128));
+    ASSERT(SchedulerAffinitySetCopySize(0) == 0);
+    ASSERT(SchedulerAffinitySetCopySize(1) == 1);
+    ASSERT(SchedulerAffinitySetCopySize(7) == 7);
+    ASSERT(SchedulerAffinitySetCopySize(8) == 8);
+    ASSERT(SchedulerAffinitySetCopySize(~uint32_t{0}) == 8);
+}
+
 TEST(init_empty) {
     SchedPolicyState state;
     SchedPolicyInit(&state);
@@ -297,6 +325,8 @@ int main()
 {
     printf("SchedPolicy (MLFQ) tests:\n");
     run_cpu_affinity();
+    run_cpu_affinity_online_and_explicit_mask();
+    run_cpu_affinity_native_abi_sizes();
     run_init_empty();
     run_enqueue_dequeue_single();
     run_fifo_same_priority();

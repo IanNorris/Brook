@@ -814,7 +814,7 @@ int64_t SyscallDispatchInternal(Process* proc, uint64_t num, uint64_t a0, uint64
 // SwitchToUserMode -- enter ring 3 via IRETQ (naked)
 // ---------------------------------------------------------------------------
 
-__attribute__((naked)) void SwitchToUserMode(uint64_t, uint64_t)
+[[noreturn]] static __attribute__((naked, noinline)) void EnterUserMode(uint64_t, uint64_t)
 {
     __asm__ volatile(
         "push %%rax\n\t"
@@ -868,6 +868,13 @@ __attribute__((naked)) void SwitchToUserMode(uint64_t, uint64_t)
         "iretq\n\t"
         ::: "memory"
     );
+}
+
+void SwitchToUserMode(uint64_t userRsp, uint64_t userRip)
+{
+    __asm__ volatile("cli" ::: "memory");
+    SchedulerRespectCurrentAffinity();
+    EnterUserMode(userRsp, userRip);
 }
 
 } // namespace brook

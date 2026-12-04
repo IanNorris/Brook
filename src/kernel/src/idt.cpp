@@ -909,6 +909,19 @@ static void HandleDoubleFault(InterruptFrame* frame, uint64_t errorCode)
 // that redirects user-mode execution to a registered signal handler.
 // ---------------------------------------------------------------------------
 
+namespace {
+struct UserExceptionAffinityExit {
+    bool active;
+    ~UserExceptionAffinityExit()
+    {
+        if (!active) return;
+        // Yield only from ordinary user-origin exceptions on the task stack.
+        // The IRET frame, rather than the C interrupt state, restores user IF.
+        __asm__ volatile("cli" ::: "memory");
+        brook::SchedulerRespectCurrentAffinity();
+    }
+};
+}
 #ifdef BROOK_IA32_ENTRY
 extern "C" void ExceptionStub128();
 
@@ -921,6 +934,7 @@ extern "C" void HandleIa32Int80(FullExceptionFrame* frame)
     const auto number = static_cast<uint32_t>(frame->rax);
     frame->rax = Unsupported;
     if (frame->cs != GDT_USER_CODE && !GdtIsCompatCode(frame->cs)) return;
+    const UserExceptionAffinityExit affinityExit{true};
     auto* proc = brook::ProcessCurrent();
     // The checkpoint has no i386 seccomp filter ABI. Deny even getpid
     // in processes that installed native filters instead of bypassing them.
@@ -973,7 +987,9 @@ extern "C" void HandleExceptionFull(FullExceptionFrame* ef, uint64_t vector,
         for (;;) __asm__ volatile("cli; hlt");
     }
 
-    bool fromUser = (ef->cs & 3) != 0;
+    const bool fromUser = (ef->cs & 3) != 0;
+    const UserExceptionAffinityExit affinityExit{fromUser && vector != 2 &&
+                                                 vector != 8 && vector != 18};
     const auto captureFatalRegisters=[&]{
         if(!fromUser)return;
         if(auto* task=brook::ProcessCurrent())brook::CoreDumpPublishRegisters(task,{

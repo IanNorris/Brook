@@ -9,6 +9,7 @@
 #include "user_copy.h"
 #include "syscall_internal.h"
 #include "syscall_handlers.h"
+#include "scheduler_affinity.h"
 
 namespace brook {
 
@@ -68,48 +69,6 @@ int64_t sys_membarrier(uint64_t command,uint64_t flags,uint64_t,
     return ApicMemoryBarrierAllCpus() ? 0 : -ETIMEDOUT;
 }
 
-// These compatibility calls expose fixed values. A PID outside the
-// caller's namespace must still fail lookup.
-static int CheckSchedTarget(uint64_t argument)
-{
-    auto* caller = ProcessCurrent();
-    const auto* view = ProcessPidView(caller);
-    if (!view) return 0;
-    const int32_t pid = static_cast<int32_t>(argument);
-    if (pid < 0) return -EINVAL;
-    if (!pid) return 0;
-    auto* target = SchedulerFindVisibleProcessReference(view, pid);
-    if (!target) return -ESRCH;
-    ProcessUnref(target);
-    return 0;
-}
-
-// ---------------------------------------------------------------------------
-// sys_sched_getaffinity (204) — get CPU affinity mask
-// ---------------------------------------------------------------------------
-
-int64_t sys_sched_getaffinity(uint64_t pid, uint64_t cpusetsize,
-                               uint64_t maskAddr, uint64_t, uint64_t, uint64_t)
-{
-    if (const int error = CheckSchedTarget(pid)) return error;
-    if (cpusetsize < 8) return -EINVAL;
-    // Report all 8 CPUs available
-    const uint64_t mask = 0xFF; // 8 CPUs
-    if (!CopyToUser(maskAddr, &mask, sizeof(mask))) return -EFAULT;
-    return 8; // size of mask in bytes
-}
-
-// ---------------------------------------------------------------------------
-// sys_sched_setaffinity (203) — set CPU affinity mask (stub: succeed)
-// ---------------------------------------------------------------------------
-
-int64_t sys_sched_setaffinity(uint64_t pid, uint64_t, uint64_t,
-                               uint64_t, uint64_t, uint64_t)
-{
-    if (const int error = CheckSchedTarget(pid)) return error;
-    return 0; // no-op
-}
-
 // Linux scheduler policy and priority ABIs.
 namespace {
 constexpr uint32_t LegacyResetOnFork = 0x40000000;
@@ -144,6 +103,30 @@ struct SchedTarget {
     ~SchedTarget() { if (referenced) ProcessUnref(task); }
 };
 } // namespace
+
+int64_t sys_sched_getaffinity(uint64_t pid, uint64_t cpusetsize, uint64_t address,
+                              uint64_t, uint64_t, uint64_t)
+{
+    // The native Linux ABI uses unsigned int length and returns the number
+    // of bytes copied. Brook's entire native CPU set fits one kernel word.
+    if (!SchedulerAffinityGetSizeValid(uint32_t(cpusetsize))) return -EINVAL;
+    SchedTarget target(pid);
+    if (target.error) return int32_t(pid) < 0 ? -ESRCH : target.error;
+    uint64_t mask;
+    if (const int error = SchedulerGetTaskAffinity(target.task, mask)) return error;
+    return CopyToUser(address, &mask, sizeof(mask)) ? int64_t(sizeof(mask)) : -EFAULT;
+}
+
+int64_t sys_sched_setaffinity(uint64_t pid, uint64_t cpusetsize, uint64_t address,
+                              uint64_t, uint64_t, uint64_t)
+{
+    uint64_t mask = 0;
+    const uint32_t copy = SchedulerAffinitySetCopySize(uint32_t(cpusetsize));
+    if (copy && !CopyFromUser(&mask, address, copy)) return -EFAULT;
+    SchedTarget target(pid);
+    if (target.error) return int32_t(pid) < 0 ? -ESRCH : target.error;
+    return SchedulerSetTaskAffinity(target.caller, target.task, mask);
+}
 
 int64_t sys_sched_setparam(uint64_t pid, uint64_t paramAddr, uint64_t,
                            uint64_t, uint64_t, uint64_t)

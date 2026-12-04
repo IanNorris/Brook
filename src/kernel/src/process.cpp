@@ -131,6 +131,7 @@ static void CopyParentProcess(Process* child, Process* parent) {
            offsetof(Process,cwdDisplay)-nnpEnd);
     memcpy(reinterpret_cast<char*>(child)+displayEnd,reinterpret_cast<const char*>(parent)+displayEnd,
            offsetof(Process,capabilities)-displayEnd);
+    child->userCpuMask = __atomic_load_n(&parent->userCpuMask, __ATOMIC_ACQUIRE);
 #ifdef BROOK_IA32_ENTRY
     // A running parent can have changed a selector since its last switch.
     // Capture the live selectors and bases for a fork or native clone.
@@ -2107,6 +2108,13 @@ extern "C" int64_t SyscallCheckSignals(SyscallFrame* frame, int64_t syscallResul
     Process* proc = ProcessCurrent();
     if (!proc || proc->isKernelThread) return syscallResult;
 
+    struct ReturnAffinity {
+        Process* task;
+        ~ReturnAffinity() {
+            if (__atomic_load_n(&task->userCpuMask, __ATOMIC_ACQUIRE))
+                SchedulerRespectCurrentAffinity(task);
+        }
+    } returnAffinity{proc};
     SyscallTimingCall timing(proc->pid,proc->incarnation,proc->currentSyscallNum,0,SyscallTimingPhase::ReturnCheck);
 
     if (SchedulerKernelOperationBoundary()) {

@@ -121,6 +121,10 @@ void SchedulerKernelRegionLeave(Process* proc);
 // Only at a completed syscall/user-fault boundary, user-mode tick, or final exit.
 // Returns true if terminal delivery was committed; caller must not return to user.
 bool SchedulerKernelOperationBoundary();
+// Completed user-return boundary, with no outstanding kernel lock ownership.
+void SchedulerRespectCurrentAffinity(Process* task = nullptr);
+int SchedulerGetTaskAffinity(Process* task, uint64_t& mask);
+int SchedulerSetTaskAffinity(Process* caller, Process* task, uint64_t requested);
 
 // IRQ/lock-safe fatal signal request. Latches birth, marks all generation-matched
 // members and releases snapshot holds without waiting for peer quiescence.

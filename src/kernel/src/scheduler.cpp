@@ -336,11 +336,18 @@ static void ContextSwitchCommitted(unsigned cpu){
 // ---------------------------------------------------------------------------
 
 // Placement hint copied from a task while the caller still pins it (int30p).
-struct WakeHint { int32_t affinity = -1; int prev = -1; };
+static uint64_t ProcessAllowedCpus(const Process* task)
+{
+    const auto pin = __atomic_load_n(&task->cpuAffinity, __ATOMIC_ACQUIRE);
+    const auto mask = __atomic_load_n(&task->userCpuMask, __ATOMIC_ACQUIRE);
+    return SchedulerTaskCpuMask(pin, mask);
+}
+
+struct WakeHint { uint64_t allowed = ~uint64_t{0}; int prev = -1; };
 static WakeHint SchedulerWakeHint(const Process* task)
 {
     if (!task) return {};
-    return {__atomic_load_n(&task->cpuAffinity, __ATOMIC_ACQUIRE),
+    return {ProcessAllowedCpus(task),
             int(__atomic_load_n(&task->schedLastCpu, __ATOMIC_RELAXED)) - 1};
 }
 // Defined after the ready hint (needs the queue length).
@@ -535,8 +542,7 @@ static inline void PublishCpuOwner(uint32_t cpu, const Process* owner)
 
 static uint64_t OnlineCpuMask()
 {
-    const uint32_t count = SmpGetCpuCount();
-    return count >= 64 ? ~uint64_t{0} : (uint64_t{1} << count) - 1;
+    return SchedulerCpuMaskForCount(SmpGetCpuCount());
 }
 
 static void SendKick(uint32_t cpu)
@@ -548,12 +554,12 @@ static void SendKick(uint32_t cpu)
 }
 
 // Legacy placement (sched-wake-idle off): the first idle CPU by index.
-static void KickFirstIdleCpu()
+static void KickFirstIdleCpu(uint64_t allowed)
 {
     const uint32_t cpuCount = SmpGetCpuCount();
     const uint32_t self = SmpCurrentCpuIndex();
     for (uint32_t i = 0; i < cpuCount; ++i) {
-        if (i == self) continue;
+        if (i == self || !(allowed & SchedulerCpuBit(i))) continue;
         Process* cur = g_perCpu[i].currentProcess;
         if (cur && cur == g_perCpu[i].idleProcess) {
             const CpuInfo* ci = SmpGetCpu(i);
@@ -568,19 +574,18 @@ static void KickFirstIdleCpu()
 // Wake an idle CPU for a task just made runnable (affinity/prev are copied
 // by the caller under its reference). A kick already in flight to an idle
 // CPU the task may use takes the queue head, so no further IPI is sent then.
-static void KickIdleFor(int32_t affinity, int prev)
+static void KickIdleFor(uint64_t allowed, int prev)
 {
     const uint32_t cpuCount = SmpGetCpuCount();
     if (cpuCount <= 1) return;
     if (!__atomic_load_n(&g_wakeIdle, __ATOMIC_RELAXED) || !g_cpuTopology.count) {
-        KickFirstIdleCpu();
+        KickFirstIdleCpu(allowed);
         return;
     }
     const uint32_t self = SmpCurrentCpuIndex();
     const uint64_t idle = __atomic_load_n(&g_idleCpuMask, __ATOMIC_ACQUIRE) & OnlineCpuMask() &
                           ~(uint64_t{1} << self);
     if (!idle) return;
-    const uint64_t allowed = affinity >= 0 && affinity < 64 ? uint64_t{1} << affinity : ~uint64_t{0};
     const uint64_t pending = __atomic_load_n(&g_kickPendingMask, __ATOMIC_ACQUIRE);
     uint32_t queued = __atomic_load_n(&g_readyHint, __ATOMIC_RELAXED);
     if (!queued) queued = 1;
@@ -604,7 +609,7 @@ static void KickIdleFor(int32_t affinity, int prev)
     if (cpu >= 0) SendKick(uint32_t(cpu));
 }
 
-static void KickIdleCpu(WakeHint hint) { KickIdleFor(hint.affinity, hint.prev); }
+static void KickIdleCpu(WakeHint hint) { KickIdleFor(hint.allowed, hint.prev); }
 
 bool SchedulerYieldFastMode(int mode)
 {
@@ -1286,11 +1291,9 @@ static void ReadyQueueRemoveLocked(Process* proc)
     g_readyLatency.Remove(proc->pid, proc->incarnation);
 }
 
-static bool ProcessCanRunOnCpu(Process* proc, uint32_t cpu)
+static bool ProcessCanRunOnCpu(const Process* proc, uint32_t cpu)
 {
-    if (!proc) return true;
-    int32_t affinity = __atomic_load_n(&proc->cpuAffinity, __ATOMIC_ACQUIRE);
-    return SchedulerCpuEligible(proc->pid,affinity,cpu);
+    return !proc || proc->pid == 0 || (ProcessAllowedCpus(proc) & SchedulerCpuBit(cpu));
 }
 
 // Retained for future sched_setaffinity — not called during normal scheduling
@@ -1585,8 +1588,10 @@ static bool DrainPostSwitch(uint32_t cpu)
         SchedLockRelease(g_readyLock, rlf);
         // sched-wake-idle: a preempted or yielding task requeued while CPUs
         // sit idle is pulled by one at once, not at its next periodic tick.
-        if (requeued && __atomic_load_n(&g_wakeIdle, __ATOMIC_RELAXED) &&
-            (__atomic_load_n(&g_idleCpuMask, __ATOMIC_RELAXED) & ~(uint64_t{1} << cpu))) {
+        if (requeued && (__atomic_load_n(&g_wakeIdle, __ATOMIC_RELAXED) ||
+                         !(hint.allowed & SchedulerCpuBit(cpu))) &&
+            (__atomic_load_n(&g_idleCpuMask, __ATOMIC_RELAXED) & hint.allowed &
+             ~SchedulerCpuBit(cpu))) {
             SchedCount(g_wakeCounters.requeueKicks);
             KickIdleCpu(hint);
         }
@@ -1770,6 +1775,7 @@ static void ForkChildTrampoline()
                userRdi, userRsi, userRdx, userR8, userR9, userR10 };
 
     __asm__ volatile("cli" ::: "memory");
+    SchedulerRespectCurrentAffinity(proc);
 
     __asm__ volatile(
         "mov %[base], %%rax\n\t"
@@ -2244,6 +2250,9 @@ static void DoSwitch(Process* oldProc, Process* newProc, bool requeueOld = false
     // only unlocked dispatches are this CPU's private idle fallback.
     if (!holdingReadyLock && newProc != g_perCpu[cpu].idleProcess)
         KernelPanic("SCHED: unlocked non-idle dispatch pid=%u", newProc->pid);
+
+    if (!ProcessCanRunOnCpu(newProc, cpu))
+        KernelPanic("SCHED: ineligible dispatch pid=%u cpu=%u", newProc->pid, cpu);
 
     // Double-schedule detection: newProc must not already be running on another CPU.
     int32_t prevCpu = __atomic_exchange_n(&newProc->runningOnCpu, (int32_t)cpu, __ATOMIC_ACQ_REL);
@@ -2798,6 +2807,11 @@ void SchedulerTimerTick(bool allowPreempt, const TimerWakeToken* timerProbe,bool
     if (!allowPreempt)
         return;
 
+    if (!ProcessCanRunOnCpu(cur, cpu)) {
+        SchedulerRespectCurrentAffinity();
+        return;
+    }
+
     // Keep the policy read and expiry decision in the same critical section as
     // policy replacement and queue mutation. Module state is not internally
     // synchronized; even a read can race an MLFQ boost or full state reset.
@@ -2893,7 +2907,7 @@ void SchedulerYield()
         // and the blocked process can be properly rescheduled when unblocked.
         if (old->state == ProcessState::Blocked ||
             old->state == ProcessState::Terminated ||
-            old->state == ProcessState::Stopped)
+            old->state == ProcessState::Stopped || !ProcessCanRunOnCpu(old, cpu))
         {
             next = g_perCpu[cpu].idleProcess;
         } else {
@@ -2913,6 +2927,23 @@ void SchedulerYield()
     DoSwitch(old, next, requeue, /* holdingReadyLock */ true);
 }
 
+// Called with no kernel-operation guard or other lock held. A remote change
+// may land while this task is in non-preemptible kernel code. The ready lock
+// serializes publication with dispatch, and this boundary moves a previously
+// dispatched task before it can return to user code on the excluded CPU.
+void SchedulerRespectCurrentAffinity(Process* task)
+{
+    if (!task) task = SchedulerCurrentProcess();
+    if (!task || task->isKernelThread ||
+        !__atomic_load_n(&task->userCpuMask, __ATOMIC_ACQUIRE)) return;
+
+    uint64_t flags;
+    __asm__ volatile("pushfq; pop %0; cli" : "=r"(flags) :: "memory");
+    while (task->state == ProcessState::Running && !ProcessCanRunOnCpu(task, ThisCpu()))
+        SchedulerYield();
+    if (flags & 0x200) __asm__ volatile("sti" ::: "memory");
+}
+
 // Is any queued task restricted to `cpu`? Only such a task needs this CPU
 // to yield while other CPUs idle. Caller holds g_readyLock.
 static bool QueuedPinnedToCpuLocked(uint32_t cpu)
@@ -2921,7 +2952,7 @@ static bool QueuedPinnedToCpuLocked(uint32_t cpu)
         for (uint64_t bits = g_userReady[word]; bits; bits &= bits - 1) {
             const auto* task = g_pidToProcess[word * 64 + __builtin_ctzll(bits)];
             if (task && task->magic == PROCESS_MAGIC && task->state == ProcessState::Ready &&
-                __atomic_load_n(&task->cpuAffinity, __ATOMIC_ACQUIRE) == int32_t(cpu))
+                (ProcessAllowedCpus(task) & OnlineCpuMask()) == SchedulerCpuBit(cpu))
                 return true;
         }
     }
@@ -2951,6 +2982,11 @@ void SchedulerUserYield(const Process* syscallThread)
         SchedLockRelease(g_readyLock, flags);
         return;
     }
+    if (!ProcessCanRunOnCpu(current, cpu)) {
+        SchedLockRelease(g_readyLock, flags);
+        SchedulerRespectCurrentAffinity();
+        return;
+    }
     const auto sample = RuntimeNow(cpu);
     RuntimeChargeLocked(cpu, sample);
     // Equal or higher rank only; yield never demotes the caller (no policy
@@ -2965,10 +3001,11 @@ void SchedulerUserYield(const Process* syscallThread)
         uint32_t idleOthers = 0;
         if (peer) {
             peerHint = SchedulerWakeHint(g_pidToProcess[pid]);
-            pinnedHere = peerHint.affinity == int32_t(cpu) || QueuedPinnedToCpuLocked(cpu);
+            pinnedHere = (peerHint.allowed & OnlineCpuMask()) == SchedulerCpuBit(cpu) ||
+                         QueuedPinnedToCpuLocked(cpu);
             uint64_t idle = __atomic_load_n(&g_idleCpuMask, __ATOMIC_ACQUIRE) & OnlineCpuMask() &
                             ~(uint64_t{1} << cpu);
-            if (peerHint.affinity >= 0 && peerHint.affinity < 64) idle &= uint64_t{1} << peerHint.affinity;
+            idle &= peerHint.allowed;
             idleOthers = SchedPopCount(idle);
         }
         const auto action = SchedYieldDecide(peer, pinnedHere, g_schedOps->ReadyCount(g_schedState), idleOthers);
@@ -2980,7 +3017,7 @@ void SchedulerUserYield(const Process* syscallThread)
                 // caller must not resend an IPI while one is in flight.
                 SchedCount(g_yieldCounters.kicked);
                 const uint64_t inFlight = __atomic_load_n(&g_kickPendingMask, __ATOMIC_ACQUIRE) &
-                                          __atomic_load_n(&g_idleCpuMask, __ATOMIC_ACQUIRE);
+                                          __atomic_load_n(&g_idleCpuMask, __ATOMIC_ACQUIRE) & peerHint.allowed;
                 if (__atomic_load_n(&g_wakeIdle, __ATOMIC_RELAXED) || !inFlight)
                     KickIdleCpu(peerHint);
             } else {
@@ -4495,6 +4532,68 @@ int SchedulerCoreResourceLimit(Process* caller,uint32_t pid,const CoreResourceLi
     }
     SchedLockRelease(g_allProcLock,lock);
     return result;
+}
+
+static constexpr int AffinityNoTask = -3, AffinityDenied = -1, AffinityInvalid = -22;
+
+static bool AffinityTargetLiveLocked(const Process* target)
+{
+    return target && !target->isKernelThread && target->pid < SCHED_MAX_PIDS &&
+           g_pidToProcess[target->pid] == target && target->state != ProcessState::Terminated;
+}
+
+int SchedulerGetTaskAffinity(Process* target, uint64_t& mask)
+{
+    const auto flags = SchedLockAcquire(g_readyLock);
+    const bool live = AffinityTargetLiveLocked(target);
+    if (live) mask = ProcessAllowedCpus(target) & OnlineCpuMask();
+    SchedLockRelease(g_readyLock, flags);
+    return live ? 0 : AffinityNoTask;
+}
+
+int SchedulerSetTaskAffinity(Process* caller, Process* target, uint64_t requested)
+{
+    if (!caller || !target) return AffinityNoTask;
+    const auto callerIds = ProcessReadIds(caller, false);
+    const auto targetIds = ProcessReadIds(target, false);
+    bool authorized = callerIds.effective == targetIds.real ||
+                      callerIds.effective == targetIds.effective;
+    if (!authorized) {
+        auto* ns = ProcessUserNamespaceAcquire(target);
+        authorized = ProcessCapable(caller, ns, CapSysNice);
+        UserNamespaceRelease(ns);
+    }
+
+    const auto flags = SchedLockAcquire(g_readyLock);
+    if (!AffinityTargetLiveLocked(target)) {
+        SchedLockRelease(g_readyLock, flags);
+        return AffinityNoTask;
+    }
+    if (!authorized) {
+        SchedLockRelease(g_readyLock, flags);
+        return AffinityDenied;
+    }
+    const auto online = OnlineCpuMask();
+    const auto pin = __atomic_load_n(&target->cpuAffinity, __ATOMIC_RELAXED);
+    const auto allowed = requested & online & SchedulerTaskCpuMask(pin, 0);
+    if (!allowed) {
+        SchedLockRelease(g_readyLock, flags);
+        return AffinityInvalid;
+    }
+    __atomic_store_n(&target->userCpuMask, allowed == online ? 0 : allowed, __ATOMIC_RELEASE);
+    const auto running = __atomic_load_n(&target->runningOnCpu, __ATOMIC_ACQUIRE);
+    const bool reschedule = target->state == ProcessState::Running && running >= 0 &&
+                            !(allowed & SchedulerCpuBit(uint32_t(running)));
+    const bool ready = target->state == ProcessState::Ready;
+    const auto hint = SchedulerWakeHint(target);
+    SchedLockRelease(g_readyLock, flags);
+
+    // Publication orders against new ready-lock dispatch claims. A remote
+    // owner already inside the kernel can finish its operation; preemptible
+    // user execution takes the IPI. A self-set migrates at syscall return.
+    if (reschedule && caller != target) SendKick(uint32_t(running));
+    if (ready) KickIdleCpu(hint);
+    return 0;
 }
 
 int SchedulerSetUserPolicy(Process* caller, Process* target, UserSchedConfig requested,
