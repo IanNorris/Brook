@@ -18,6 +18,7 @@
 #include "compositor.h"
 #if defined(BROOK_NV_DISPLAY) && !defined(BROOK_HOST_TEST)
 #include "nv_disp_live.h"
+#include "boot_features.h"
 #include "nv_glass_layout.h"
 #include "glass_cpu_policy.h"
 #include "klog.h"
@@ -6835,6 +6836,12 @@ int64_t CompositorPresentNvGlass(uint64_t owner, uint64_t display, void* prime,
         g_scanoutNeedsRepair=false;
         g_leasedFrameTick=tick;
         g_nvGlassMaterial.Presented(owner,display,tick);
+        // A live renderer lease alone does not prove complete scanout.
+        static bool glassAdmitted = false;
+        if (!glassAdmitted) {
+            BootFeatureApplied("nv-glass");
+            glassAdmitted = true;
+        }
         g_leasedFrameEpoch=epoch;
         g_leasedFrameDisplay=display;
         g_leasedFrameMode=BROOK_DEBUG_FRAME_PRESENT_NONE;

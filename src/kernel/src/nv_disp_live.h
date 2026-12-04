@@ -27,6 +27,8 @@ bool NvDispAdoptGlassExtraSlots(uint64_t vram, uint64_t bytes);
 // and any display/DP activity. The request sequesters DP even if RM fails.
 void NvDispConfigureBootPolicy();
 bool NvDispRmRequested();
+bool NvDispGlassBootProvisioned();
+bool NvDispGlassBootEnabled();
 bool NvDispFeatureImageDefault(const char* name, bool& enabled);
 // D2: with /etc/nv-display = "1\n", bring head-0 flips up at desktop start and let the
 // compositor present into them (falls back to the GOP framebuffer on any failure).

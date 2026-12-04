@@ -167,10 +167,12 @@ bool g_runnersBuilt=false;
 // /etc/nv-disp-rm boot (phase 0 of the RM-owned display, notes render/rm-display-design.md):
 // set once at desktop start, before any display register is touched; never cleared.
 bool g_dispRmBoot=false;
+constexpr char kGlassFeature[] = "nv-glass";
 constexpr char kRmDisplayFeature[] = "nv-disp-rm";
 constexpr char kUsageBoundsFeature[] = "nv-disp-usage-bounds";
 bool g_rmDisplayImage = false, g_usageBoundsImage = false;
 bool g_rmDisplayRequested = false, g_usageBoundsRequested = false;
+bool g_glassImage = false, g_glassProvisioned = false, g_glassEnabled = false;
 bool g_bootPolicyReady = false;
 void SnapOnFail(uint32_t o);
 void EnsureRunners(){
@@ -1577,6 +1579,10 @@ static bool NvGlassReadyLocked(uint32_t head){
 void NvDispConfigureBootPolicy() {
     g_rmDisplayImage = MarkerSet("/etc/nv-disp-rm");
     g_usageBoundsImage = MarkerSet("/etc/nv-disp-usage-bounds");
+    g_glassImage = FileExists("/etc/nv-glass");
+    g_glassProvisioned = FileExists("/boot/VKSUP.ELF") && FileExists("/boot/VKRENDER.ELF");
+    const auto glass = BootFeatureOverride(kGlassFeature, features::Platform::Nvidia);
+    g_glassEnabled = glass.data ? g_glassProvisioned && features::Matches(glass, "on") : g_glassImage;
     g_rmDisplayRequested = features::ResolveBootSwitch(
         BootFeatureOverride(kRmDisplayFeature, features::Platform::Nvidia), g_rmDisplayImage);
     g_usageBoundsRequested = features::ResolveBootSwitch(
@@ -1586,10 +1592,13 @@ void NvDispConfigureBootPolicy() {
 
 bool NvDispRmRequested() { return g_rmDisplayRequested; }
 bool NvDispRmBoot(){return g_dispRmBoot;}
+bool NvDispGlassBootProvisioned() { return g_glassProvisioned; }
+bool NvDispGlassBootEnabled() { return g_glassEnabled; }
 bool NvDispFeatureImageDefault(const char* name, bool& enabled) {
     if (!g_bootPolicyReady) return false;
     if (!strcmp(name, kRmDisplayFeature)) enabled = g_rmDisplayImage;
     else if (!strcmp(name, kUsageBoundsFeature)) enabled = g_usageBoundsImage;
+    else if (!strcmp(name, kGlassFeature)) enabled = g_glassImage;
     else return false;
     return true;
 }

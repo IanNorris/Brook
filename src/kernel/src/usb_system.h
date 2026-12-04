@@ -9,6 +9,16 @@ extern "C" bool UsbSystemRequested();
 void UsbSystemConfigure();
 bool UsbSystemBoot(uint8_t* nextDrive,bool scanComplete);
 bool UsbSystemAllowsBootUpdates(Device* disk,uint64_t start,uint64_t length);
+bool UsbSystemUasImageDefault(bool& enabled);
+
+// An old module can only run its marker-selected behavior. Never call it on
+// behalf of an explicit on or off request that it cannot read or confirm.
+inline int UsbSystemSelectTransport(Device* device, bool requested, UsbSystemTransportPolicy& policy) {
+    const int result = device->ops->ioctl(device, DEVICE_IOCTL_USB_SYSTEM_TRANSPORT_POLICY, &policy);
+    if (result == -95 && policy.observed == UsbSystemTransport::Unknown && !requested)
+        return device->ops->ioctl(device, DEVICE_IOCTL_USB_SYSTEM_TRANSPORT, nullptr);
+    return result;
+}
 int UsbSystemFinalSync(int syncError);
 // A not-clean BROOK_SYSTEM with the pinned checker available leaves boot
 // pending: start the repair thread instead of the boot script. It runs

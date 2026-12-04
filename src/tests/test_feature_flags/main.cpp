@@ -59,12 +59,13 @@ void Defaults() {
     assert(!strcmp(Default(kFlags[Index("ext2-writeback-mib")], true), "16"));
     assert(!strcmp(Default(kFlags[Index("nv-drm-completion-irq")], true), "off"));
     assert(kFlags[Index("nv-gpu-perf-hold")].phase == Phase::Runtime);
-    for (const char* name : {"nv-disp-usage-bounds", "nv-disp-rm"}) {
+    for (const char* name : {"nv-disp-usage-bounds", "nv-disp-rm", "nv-glass"}) {
         const auto index = Index(name);
         const Flag& display = kFlags[index];
         assert(display.application == ApplyKind::Reboot && display.phase == Phase::Boot);
         assert(display.kind == Kind::Switch && !Supports(display, false, true));
-        assert(Supports(display, true, false) && !strcmp(Default(display, true), "off"));
+        assert(Supports(display, true, false) && !strcmp(Default(display, false), "off"));
+        assert(!strcmp(Default(display, true), !strcmp(name, "nv-glass") ? "on" : "off"));
         assert(!ResolveBootSwitch({}, false) && ResolveBootSwitch({}, true));
         assert(ResolveBootSwitch({"on", 2}, false) && !ResolveBootSwitch({"off", 3}, true));
         Config requested{};
@@ -74,6 +75,9 @@ void Defaults() {
         assert(!TrialReadyToKeep(needed, 0, {kKeepAfterMs, true, false}));
         assert(TrialReadyToKeep(needed, needed, {kKeepAfterMs, true, false}));
     }
+    const auto& uas = kFlags[Index("usb-uas")];
+    assert(uas.application == ApplyKind::Reboot && uas.phase == Phase::Boot && uas.kind == Kind::Switch);
+    assert(!strcmp(Default(uas, false), "off") && !strcmp(Default(uas, true), "on"));
     const Flag& compression = kFlags[Index("nv-drm-compression")];
     assert(compression.platform == Platform::Nvidia && compression.phase == Phase::Boot &&
            compression.kind == Kind::Switch);

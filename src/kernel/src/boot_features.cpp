@@ -17,6 +17,7 @@
 #include "shell_service.h"
 #include "spinlock.h"
 #include "stall_watch.h"
+#include "usb_system.h"
 #include "string.h"
 #include "vfs.h"
 
@@ -261,16 +262,31 @@ void BootFeatureDescribe(const BootFeatureStatus& status, unsigned index, BrookF
     CopyText(row.process, flag.process);
     CopyText(row.registry_default, Default(flag, false));
     CopyText(row.rtx_default, Default(flag, true));
-    const bool supported = Supports(flag, NvDrmNodeEnabled(), BdwGopObserveRead().inventory);
-    if (supported) row.flags |= BROOK_FEATURE_SUPPORTED;
+    const bool nvidia = NvDrmNodeEnabled();
+    bool supported = Supports(flag, nvidia, BdwGopObserveRead().inventory);
+    if (!strcmp(flag.name, "nv-glass")) {
 #if defined(BROOK_NV_DISPLAY)
-    bool displayDefault = false;
-    if (supported && flag.platform == Platform::Nvidia && NvDispFeatureImageDefault(flag.name, displayDefault)) {
-        CopyText(row.image_default, displayDefault ? "on" : "off");
-        row.flags |= BROOK_FEATURE_IMAGE_DEFAULT;
-    } else
+        supported = nvidia && NvDispGlassBootProvisioned();
+#else
+        supported = false;
 #endif
-    if (flag.fixedImageDefault) {
+    }
+    bool enabledImageSwitch = false;
+    bool hasImageSwitch = false;
+    if (!strcmp(flag.name, "usb-uas")) {
+        supported = UsbSystemUasImageDefault(enabledImageSwitch);
+        hasImageSwitch = supported;
+    }
+#if defined(BROOK_NV_DISPLAY)
+    else if (supported && flag.platform == Platform::Nvidia) {
+        hasImageSwitch = NvDispFeatureImageDefault(flag.name, enabledImageSwitch);
+    }
+#endif
+    if (supported) row.flags |= BROOK_FEATURE_SUPPORTED;
+    if (hasImageSwitch) {
+        CopyText(row.image_default, enabledImageSwitch ? "on" : "off");
+        row.flags |= BROOK_FEATURE_IMAGE_DEFAULT;
+    } else if (flag.fixedImageDefault) {
         CopyText(row.image_default, Default(flag, false));
         row.flags |= BROOK_FEATURE_IMAGE_DEFAULT;
     } else if (flag.imagePolicy == Flag::ImagePolicy::LockWatchMarker) {

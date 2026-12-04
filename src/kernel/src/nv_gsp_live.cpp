@@ -2181,6 +2181,10 @@ void AutostartRun(bool display, bool dispRm) {
         if (tu104) BootFeatureApplied("nv-drm-gart-l2cache");
         if (d.gart_l2_cache) KPrintf("nv-drm: GART L2 caching enabled with EXEC cache maintenance\n");
         NvDrmPublish(d, &g_nvdBackend);
+#if defined(BROOK_NV_DISPLAY)
+        if (NvDrmNodeEnabled() && NvDispGlassBootProvisioned() && !NvDispGlassBootEnabled())
+            BootFeatureApplied("nv-glass");
+#endif
         if (requestedPriority.data && NvDrmNodeEnabled()) BootFeatureApplied(priority);
     }
     KPrintf("nv-gsp: autostart %s (p4 %lu us, ce %lu us)\n", g_autostart.status, (unsigned long)g_autostart.p4_us,

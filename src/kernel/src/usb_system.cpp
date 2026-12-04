@@ -40,6 +40,9 @@ LargeDataSession session;
 Device* disk;
 DeviceWriteWindow bootWindow{}, systemWindow{};
 bool ready, open, uncertain, clean, finalAttempted, ext2StreamIo;
+constexpr char kUsbUasFeature[] = "usb-uas";
+bool uasImage = false, uasDriverReported = false;
+UsbSystemTransportPolicy transportPolicy{};
 int finalError;
 uint64_t reads, writes, flushes, errors;
 
@@ -246,6 +249,11 @@ bool ValidateGpt(Device* parent,const uint8_t* bootGuid,uint32_t bootEntry,uint6
 }
 
 bool UsbSystemRequested() {return boot.configured;}
+bool UsbSystemUasImageDefault(bool& enabled) {
+    if (!__atomic_load_n(&uasDriverReported, __ATOMIC_ACQUIRE)) return false;
+    enabled = uasImage;
+    return true;
+}
 
 void UsbSystemConfigure() {
     VnodeStat stat{};
@@ -262,6 +270,10 @@ void UsbSystemConfigure() {
     VfsClose(node);
     boot.parsed=length>0 && length<int(sizeof(data)) && UsbSystemParse(data,length,record);
     if(!boot.parsed)return;
+    if (auto* marker = VfsOpen("/etc/usb-uas")) {
+        VfsRelease(marker);
+        uasImage = true;
+    }
     const auto override = BootFeatureOverride("ext2-stream-io");
     if (override.data) {
         ext2StreamIo = features::Matches(override, "on");
@@ -475,6 +487,11 @@ bool Activate(uint8_t drive) {
     boot.mounted=true;boot.dirty=true;boot.stage="ready";
     WritableDesktopMarkDirectReady(drive,systemWindow.length);
     BootFeatureApplied("ext2-stream-io");
+    if (transportPolicy.observed != UsbSystemTransport::Unknown) {
+        __atomic_store_n(&uasDriverReported, true, __ATOMIC_RELEASE);
+        if (transportPolicy.observed == (transportPolicy.allowUas ? UsbSystemTransport::Uas : UsbSystemTransport::Bot))
+            BootFeatureApplied(kUsbUasFeature);
+    }
     SerialPrintf("USB_SYSTEM_READY disk=%d lba=%lu sectors=%lu groups=%u\n",
         boot.disk,record.first,record.sectors,admitted.groups);
     return true;
@@ -672,15 +689,20 @@ bool UsbSystemBoot(uint8_t* nextDrive,bool scanComplete) {
     }
 
     admissionUs=(MountClockNs()-phase)/1000;phase=MountClockNs();
-    const int transport=disk->ops->ioctl(disk,DEVICE_IOCTL_USB_SYSTEM_TRANSPORT,nullptr);
+    const auto requestedUas = BootFeatureOverride(kUsbUasFeature);
+    UsbSystemTransportPolicy selected{};
+    selected.allowUas = features::ResolveBootSwitch(requestedUas, uasImage);
+    const int transport = UsbSystemSelectTransport(disk, bool(requestedUas.data), selected);
     const auto identifyStart=MountClockNs();
     if(transport && transport!=-95) {ReleaseChecker();return Fail("storage-transport",transport);}
     // The extent must classify exactly as it did before the transport change.
-    if(!transport && (!ValidateGpt(disk,bootGuid,bootEntry,bootFirst,bootSectors) || ReadState()!=state)) {
+    if((!transport || selected.observed != UsbSystemTransport::Unknown) &&
+       (!ValidateGpt(disk,bootGuid,bootEntry,bootFirst,bootSectors) || ReadState()!=state)) {
         ReleaseChecker();
         return Fail("storage-transport-identity",-22);
     }
 
+    transportPolicy = selected;
     transportIdentityUs=(MountClockNs()-identifyStart)/1000;
     transportUs=(MountClockNs()-phase)/1000;
     const BlockWriteLease lease{reinterpret_cast<uintptr_t>(disk),reinterpret_cast<uintptr_t>(&dataDevice),

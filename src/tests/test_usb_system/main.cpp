@@ -1,5 +1,6 @@
 #include "gpt.h"
 #include "usb_system_layout.h"
+#include "usb_system.h"
 #include "usb_system_fsck_policy.h"
 #include "usb_write_windows.h"
 
@@ -26,6 +27,56 @@ struct ScanDisk {
     uint8_t header[512]{}, entry[128]{};
     int headerBytes=512, entryBytes=128;
 };
+
+void CheckTransportPolicy() {
+    struct MockTransport {
+        unsigned typed = 0, legacy = 0;
+        bool supported = false, allow = false;
+        UsbSystemTransport actual = UsbSystemTransport::Unknown;
+    } state;
+    static const DeviceOps ops{
+        .read = nullptr, .write = nullptr,
+        .ioctl = [](Device* disk, uint32_t op, void* value) {
+            auto& mock = *static_cast<MockTransport*>(disk->priv);
+            if (op == DEVICE_IOCTL_USB_SYSTEM_TRANSPORT) {
+                assert(!value);
+                ++mock.legacy;
+                return 0;
+            }
+            assert(op == DEVICE_IOCTL_USB_SYSTEM_TRANSPORT_POLICY && value);
+            ++mock.typed;
+            if (!mock.supported) return -95;
+            auto& request = *static_cast<UsbSystemTransportPolicy*>(value);
+            assert(request.version == 1 && request.observed == UsbSystemTransport::Unknown);
+            mock.allow = request.allowUas;
+            request.observed = mock.actual;
+            return mock.actual == UsbSystemTransport::Uas ? 0 : -95;
+        },
+        .close = nullptr,
+    };
+    Device disk{};
+    disk.priv = &state;
+    disk.ops = &ops;
+    UsbSystemTransportPolicy policy{};
+    assert(!UsbSystemSelectTransport(&disk, false, policy));
+    assert(state.legacy == 1 && state.typed == 1 && policy.observed == UsbSystemTransport::Unknown);
+    assert(UsbSystemSelectTransport(&disk, true, policy) == -95);
+    policy.allowUas = true;
+    assert(UsbSystemSelectTransport(&disk, true, policy) == -95);
+    assert(state.legacy == 1 && state.typed == 3 && policy.observed == UsbSystemTransport::Unknown);
+    state.supported = true;
+    state.actual = UsbSystemTransport::Bot;
+    assert(UsbSystemSelectTransport(&disk, true, policy) == -95 && state.allow);
+    assert(policy.observed == UsbSystemTransport::Bot && state.legacy == 1);
+    policy = {};
+    assert(UsbSystemSelectTransport(&disk, false, policy) == -95 && !state.allow);
+    assert(policy.observed == UsbSystemTransport::Bot && state.legacy == 1);
+    policy = {};
+    policy.allowUas = true;
+    state.actual = UsbSystemTransport::Uas;
+    assert(!UsbSystemSelectTransport(&disk, true, policy) && state.allow);
+    assert(policy.observed == UsbSystemTransport::Uas && state.legacy == 1);
+}
 
 void CheckBootScan() {
     static const BlockDeviceOps ops{
@@ -196,6 +247,7 @@ void CheckFsckPolicy() {
 }
 
 int main() {
+    CheckTransportPolicy();
     CheckBootScan();
     CheckFsckPolicy();
     UsbSystemRecord record{};

@@ -3565,7 +3565,8 @@ static int UsbMscUnmap(UsbMscState& state,XhciDevice& dev,uint32_t request,void*
     return -5;
 }
 
-static int XhciPromoteSystemStorage(UsbMscState& state);
+static int XhciPromoteSystemStorage(UsbMscState& state, bool allowUas,
+                                    UsbSystemTransport* observed = nullptr);
 
 static int UsbMscIoctl(Device* dev, uint32_t cmd, void* arg)
 {
@@ -3577,7 +3578,13 @@ static int UsbMscIoctl(Device* dev, uint32_t cmd, void* arg)
         *static_cast<UsbStorageTiming*>(arg)=g_devices[st->devIndex].mscTiming;
         return 0;
     }
-    if(cmd==DEVICE_IOCTL_USB_SYSTEM_TRANSPORT)return XhciPromoteSystemStorage(*st);
+    if(cmd==DEVICE_IOCTL_USB_SYSTEM_TRANSPORT)return XhciPromoteSystemStorage(*st, g_storageUas);
+    if(cmd==DEVICE_IOCTL_USB_SYSTEM_TRANSPORT_POLICY) {
+        if (!arg || !UsbSystemRequested()) return -22;
+        auto& request = *static_cast<UsbSystemTransportPolicy*>(arg);
+        if (request.version != 1 || request.observed != UsbSystemTransport::Unknown) return -22;
+        return XhciPromoteSystemStorage(*st, request.allowUas, &request.observed);
+    }
     if(cmd==DEVICE_IOCTL_USB_READ_DMA)
         return arg?UsbMscReadDma(*st,g_devices[st->devIndex],*static_cast<UsbDmaRead*>(arg)):-22;
     if(cmd==DEVICE_IOCTL_USB_UNMAP_LIMITS || cmd==DEVICE_IOCTL_USB_UNMAP)
@@ -3748,20 +3755,30 @@ static void XhciProbeBotLimit(UsbMscState& storage,XhciDevice& dev) {
     }
 }
 
-static int XhciPromoteSystemStorage(UsbMscState& state) {
+static int XhciPromoteSystemStorage(UsbMscState& state, bool allowUas, UsbSystemTransport* observed) {
     MscIoGuard guard;
     auto& ctrl=*state.ctrl;
     auto& dev=g_devices[state.devIndex];
-    if(dev.uas)return 0;
+    if(dev.uas) {
+        // UAS-only QEMU fixture can enumerate straight into UAS. It cannot
+        // honor an explicit BOT policy without a usable BOT alternate setting.
+        if (observed) {
+            if (!allowUas || !UsbMscByteTransport{&state}.usable()) return -5;
+            *observed = UsbSystemTransport::Uas;
+        }
+        return 0;
+    }
     if(state.windows.heldSystem || !UsbMscByteTransport{&state}.usable())return -5;
     const uint32_t mask=(1u<<dev.bulkInDci)|(1u<<dev.bulkOutDci);
     UsbUasConfig parsed{};
-    if(!g_storageUas || !UsbSpeedIsSuper(dev.portSpeed) ||
+    if(!allowUas || !UsbSpeedIsSuper(dev.portSpeed) ||
        ((xhci_read32(ctrl.capBase,XHCI_CAP_HCCPARAMS1)>>12)&15)<2 ||
        !UsbUasParse(dev.rawConfig,dev.rawConfigLen,dev.mscInterface,parsed) ||
        !XhciUasCanClaim(ctrl,dev,parsed,mask)) {
         XhciProbeBotLimit(state,dev);
-        return UsbMscByteTransport{&state}.usable()?-95:-5;
+        if (!UsbMscByteTransport{&state}.usable()) return -5;
+        if (observed) *observed = UsbSystemTransport::Bot;
+        return -95;
     }
     const auto block=dev.mscBlockSize;
     const auto sectors=dev.mscSectorCount;
@@ -3776,7 +3793,10 @@ static int XhciPromoteSystemStorage(UsbMscState& state) {
     bool fallback=false;
     const bool attached=XhciTryUas(ctrl,dev,fallback) || (fallback && XhciStartBot(ctrl,dev));
     if(attached && !dev.uas)XhciProbeBotLimit(state,dev);
-    return attached && UsbMscByteTransport{&state}.usable() && dev.mscBlockSize==block && dev.mscSectorCount==sectors?0:-5;
+    if (!attached || !UsbMscByteTransport{&state}.usable() ||
+        dev.mscBlockSize != block || dev.mscSectorCount != sectors) return -5;
+    if (observed) *observed = dev.uas ? UsbSystemTransport::Uas : UsbSystemTransport::Bot;
+    return 0;
 }
 
 static bool XhciInitMassStorage(XhciController& ctrl,XhciDevice& dev,uint32_t devIndex) {

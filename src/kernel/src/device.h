@@ -71,6 +71,14 @@ static constexpr uint32_t DEVICE_IOCTL_USB_UNMAP = 0x42460009;
 // the caller must neither read nor free the allocation until reboot.
 static constexpr uint32_t DEVICE_IOCTL_USB_READ_DMA = 0x4246000a;
 static constexpr uint32_t DEVICE_IOCTL_USB_SYSTEM_TRANSPORT = 0x4246000b;
+// Versioned kernel/module request on the attested USB system device.
+static constexpr uint32_t DEVICE_IOCTL_USB_SYSTEM_TRANSPORT_POLICY = 0x4246000e;
+enum class UsbSystemTransport : uint8_t { Unknown, Bot, Uas };
+struct UsbSystemTransportPolicy {
+    uint32_t version = 1;
+    bool allowUas = false;
+    UsbSystemTransport observed = UsbSystemTransport::Unknown;
+};
 struct UsbDmaRead { uint64_t offset,physical;uint32_t bytes;bool retain;UsbReadSource source=UsbReadSource::Other; };
 static constexpr uint32_t UsbUnmapMaxRanges=16;
 static constexpr uint32_t UsbUnmapMaxSectors=1u<<21; // 1 GiB per command

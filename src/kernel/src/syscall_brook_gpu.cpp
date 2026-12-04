@@ -200,9 +200,7 @@ static int64_t NvRendererHandoff(uint64_t op, uint64_t arg)
     const uint64_t owner = proc->leaderIncarnation ? proc->leaderIncarnation : proc->incarnation;
     if (op == BROOK_GPU_HANDOFF_NV_ATTACH) {
         if (arg || !owner) return -EINVAL;
-        auto* marker = VfsOpen("/etc/nv-glass");
-        if (!marker) return -ENODEV;
-        VfsClose(marker);
+        if (!NvDispGlassBootEnabled()) return -ENODEV;
         // RM display boot: no NV presenter this boot. ENODEV is the renderer's permanent
         // "unsupported" answer (desktop_renderer.c NV attach), so its supervisor falls back once.
         if (NvDispRmBoot()) return -ENODEV;
@@ -332,6 +330,7 @@ int64_t sys_brook_gpu_handoff_ctl(uint64_t op,uint64_t arg,uint64_t a,uint64_t b
         const bool supervisor=!strcmp(proc->exePath,"/boot/VKSUP.ELF") ||
                               !strcmp(proc->exePath,"/BOOT/VKSUP.ELF");
         if(!DesktopBootGpuServiceAuthorized(proc,supervisor))return -EPERM;
+        if (!NvDispGlassBootEnabled() || NvDispRmBoot()) return -ENODEV;
         return !__atomic_load_n(&g_nvRendererOwner,__ATOMIC_ACQUIRE) && CompositorNvGlassAttachReady();
     }
     if (op == BROOK_GPU_HANDOFF_NV_IMPORT_CACHE)
