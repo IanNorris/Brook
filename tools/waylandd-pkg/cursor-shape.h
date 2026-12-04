@@ -132,6 +132,9 @@ static void cursor_shape_set(struct wl_client *client, struct wl_resource *resou
     }
     struct cursor_shape_device *device = wl_resource_get_user_data(resource);
     struct brook_seat_client *seat = device->seat;
+    if (g_input_trace)
+        fprintf(stderr, "[waylandd] trace cursor_shape %s serial=%u enter=%u entered=%d\n", cursor_shape_names[shape],
+                serial, seat->cursor_enter_serial, seat->entered_surface != NULL);
     if (!device->pointer || device->pointer != seat->pointer || !seat->entered_surface ||
         serial != seat->cursor_enter_serial) return;
     seat_clear_cursor(seat);

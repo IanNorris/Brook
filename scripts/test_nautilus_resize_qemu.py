@@ -211,6 +211,53 @@ def main():
         drag('bottom', lambda x, y, w, h: (x + w // 2, y + h - m), (0, 120))
         drag('corner', lambda x, y, w, h: (x + w - m, y + h - m), (120, 90))
         write()
+
+        def geometry_shadow():
+            """Shadow margins: the surface minus the last configured window geometry."""
+            serial = (args.output / 'run' / 'serial.log').read_text(errors='replace')
+            sizes = re.findall(rf'WM_EVT_RESIZED wm={wid} configure (\d+)x(\d+) max=0', serial)
+            x, y, w, h = rect(window())
+            cw, ch = (int(v) for v in sizes[-1])
+            return (w - cw) // 2, (h - ch) // 2
+
+        def click(px, py):
+            move_to(px, py)
+            time.sleep(.5)
+            button(True); time.sleep(.08); button(False)
+            time.sleep(3)
+
+        def maximize_button():
+            # libadwaita header: [min][max][close] at the right, 24 px buttons
+            # 6 px apart inside a 6 px inset, vertically centred in 46 px.
+            sx, sy = geometry_shadow()
+            x, y, w, h = rect(window())
+            qmp.call('screendump', filename=str(args.output / 'before-maximize.ppm'))
+            return x + w - sx - 6 - 12 - 30, y + sy + 23
+
+        # Maximise and restore with GTK's own button (xdg set/unset_maximized),
+        # then through the WM, and check the edge still resizes after each restore.
+        cycle = result.setdefault('maximize', {})
+        cycle['button'] = list(maximize_button())
+        click(*cycle['button'])
+        cycle['gtk_maximized'] = bool(window().get('maximized'))
+        qmp.call('screendump', filename=str(args.output / 'after-maximize.ppm'))
+        if cycle['gtk_maximized']:
+            x, y, w, h = rect(window())
+            click(x + w - 6 - 12 - 30, y + 23)   # no shadow while maximised
+        cycle['gtk_restored'] = not window().get('maximized')
+        write()
+        drag('right_after_gtk_restore', lambda x, y, w, h: (x + w - m, y + h // 2), (-100, 0))
+        guest.call('hw_window', window=window_row['reference'], action='maximize',
+                   request_id=uuid.uuid4().hex, wait_s=5)
+        time.sleep(2.5)
+        cycle['wm_maximized'] = bool(window().get('maximized'))
+        guest.call('hw_window', window=window_row['reference'], action='restore', restore_target='normal',
+                   request_id=uuid.uuid4().hex, wait_s=5)
+        time.sleep(2.5)
+        cycle['wm_restored'] = not window().get('maximized')
+        write()
+        drag('right_after_wm_restore', lambda x, y, w, h: (x + w - m, y + h // 2), (-100, 0))
+        write()
     finally:
         write()
         guest.stop()
@@ -220,11 +267,15 @@ def main():
     serial = (args.output / 'run' / 'serial.log').read_text(errors='replace')
     result['waylandd_lines'] = [line for line in serial.splitlines()
                                 if 'xdg_toplevel.resize' in line or 'set_window_geometry' in line
-                                or 'decoration wm=' in line][:60]
+                                or 'decoration wm=' in line or 'maximized wm=' in line or 'btn wm=' in line
+                                or 'WM_EVT_RESIZED' in line][:80]
     steps = result.get('steps', {})
-    result['ok'] = all(steps.get(n, {}).get('ok') for n in ('right', 'bottom', 'corner'))
+    cycle = result.get('maximize', {})
+    result['ok'] = (all(steps.get(n, {}).get('ok') for n in ('right', 'bottom', 'corner', 'right_after_gtk_restore',
+                                                          'right_after_wm_restore')) and
+                    all(cycle.get(k) for k in ('gtk_maximized', 'gtk_restored', 'wm_maximized', 'wm_restored')))
     write()
-    print(json.dumps({k: result.get(k) for k in ('ok', 'launch_s', 'steps')}, indent=1))
+    print(json.dumps({k: result.get(k) for k in ('ok', 'launch_s', 'maximize', 'steps')}, indent=1))
     if not result['ok']:
         raise SystemExit('NAUTILUS_RESIZE_QEMU_FAIL')
     print('NAUTILUS_RESIZE_QEMU_PASS')

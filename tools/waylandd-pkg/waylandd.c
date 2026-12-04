@@ -3383,6 +3383,34 @@ static void pointer_sync_position(struct brook_seat_client *sc, uint32_t now,
  * receive the events over them, in surface-local coordinates. While a button
  * is held the pressed surface keeps the pointer (implicit grab). Points that
  * hit no mapped layer go to the root, as before subsurface hit-testing. */
+/* Input trace (BROOK_WAYLAND_INPUT_TRACE=1 or /etc/xwayland-input-trace):
+ * pointer motion as delivered, at most every 100 ms. Shows the window's
+ * surface and geometry, the physical point, the surface-local point sent
+ * and the target's input region, to diagnose CSD resize bands. */
+static void pointer_trace_motion(const struct brook_surface *root, const struct brook_surface *target,
+                                 int32_t px, int32_t py, wl_fixed_t lx, wl_fixed_t ly, uint32_t now)
+{
+    static uint32_t last;
+    if (now - last < 100) return;
+    last = now;
+    const struct pointer_region *r = target ? &target->input_region : NULL;
+    int32_t x0 = 0, y0 = 0, x1 = 0, y1 = 0;
+    for (size_t i = 0; r && i < r->count; ++i) {
+        const struct pointer_rect *q = &r->ops[i];
+        if (!q->add) continue;
+        if (x0 == x1) { x0 = q->x; y0 = q->y; x1 = q->x + q->w; y1 = q->y + q->h; continue; }
+        if (q->x < x0) x0 = q->x;
+        if (q->y < y0) y0 = q->y;
+        if (q->x + q->w > x1) x1 = q->x + q->w;
+        if (q->y + q->h > y1) y1 = q->y + q->h;
+    }
+    fprintf(stderr, "[waylandd] trace ptr wm=%u vfb=%ux%u geom=%d,%d %dx%d scale=%u at %d,%d -> %s %.1f,%.1f "
+            "input=%s[%d,%d %dx%d]x%zu\n", root->wm_id, root->vfb_w, root->vfb_h, root->window_geometry_x,
+            root->window_geometry_y, root->window_geometry_w, root->window_geometry_h, surface_output_scale(root),
+            px, py, target == root ? "root" : target ? "child" : "none", lx / 256.0, ly / 256.0,
+            !r ? "-" : r->infinite ? "inf" : "", x0, y0, x1 - x0, y1 - y0, r ? r->count : (size_t)0);
+}
+
 static struct brook_surface *pointer_target(struct brook_surface *root,struct brook_seat_client *sc,
                                             int32_t px,int32_t py,wl_fixed_t *lx,wl_fixed_t *ly) {
     const int64_t fx=surface_pointer_fixed(root,px),fy=surface_pointer_fixed(root,py);
@@ -3444,6 +3472,7 @@ static void dispatch_surface_event(struct brook_surface *s,
         sc->pointer_x=pointer_fixed_floor(surface_pointer_fixed(s,e->x));
         sc->pointer_y=pointer_fixed_floor(surface_pointer_fixed(s,e->y));
         wl_fixed_t lx,ly;struct brook_surface *target=pointer_target(s,sc,e->x,e->y,&lx,&ly);
+        if (g_input_trace) pointer_trace_motion(s, target, e->x, e->y, lx, ly, now);
         pointer_enter_if_needed(sc, target, lx, ly);
         wl_pointer_send_motion(sc->pointer, now, lx, ly);
         sc->motion_lx = lx; sc->motion_ly = ly;
