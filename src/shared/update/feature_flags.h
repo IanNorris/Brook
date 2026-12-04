@@ -134,7 +134,7 @@ inline constexpr Flag kFlags[] = {
     {"glass-rain", "Rain on glass surfaces that follows system load (Glass renderer)",
      Phase::Boot, Platform::Any, Kind::Switch, "on", nullptr, nullptr, 0},
     {"tpm-orderly-shutdown", "Prepare the TPM for an orderly shutdown after storage is flushed",
-     Phase::Boot, Platform::Any, Kind::Switch, "off", nullptr, nullptr, 0},
+     Phase::Boot, Platform::Any, Kind::Switch, "on", nullptr, nullptr, 0},
 };
 
 constexpr BrookUpdateSize kFlagCount = sizeof(kFlags) / sizeof(kFlags[0]);
