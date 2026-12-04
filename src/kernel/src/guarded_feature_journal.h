@@ -5,6 +5,44 @@ namespace brook::features {
 
 enum class GuardedKeep { Unpublished, Conflict, Kept, Unknown };
 
+// The latest admitted operation is kept for this boot. Its identity is
+// independent of selector generation, which can repeat after a refusal.
+struct GlassKeepIdentity {
+    static constexpr uint64_t Max = 0x7fffffff; // A positive ioctl result.
+    uint64_t latest = 0;
+
+    bool CanAdmit() const { return latest < Max; }
+
+    // Called under the boot-stick lock, after every fallible setup step.
+    uint64_t Admit() { return CanAdmit() ? ++latest : 0; }
+
+    int Check(uint64_t expected) const {
+        if (!expected || expected > Max) return -22; // EINVAL
+        if (!latest) return -2; // ENOENT
+        return expected == latest ? 0 : -116; // ESTALE
+    }
+
+    int CheckReconcile(uint64_t expected, bool unknown, bool authorized) const {
+        if (const int error = Check(expected)) return error;
+        if (!authorized) return -1; // EPERM
+        return unknown ? 0 : -22; // EINVAL
+    }
+};
+
+inline bool ParseGlassKeepIdentity(const char* text, uint64_t& id) {
+    if (!*text) return false;
+    uint64_t value = 0;
+    for (; *text; ++text) {
+        if (*text < '0' || *text > '9') return false;
+        const unsigned digit = unsigned(*text - '0');
+        if (value > (GlassKeepIdentity::Max - digit) / 10) return false;
+        value = value * 10 + digit;
+    }
+    if (!value) return false;
+    id = value;
+    return true;
+}
+
 struct PreparedFeatureKeep {
     Journal previous;
     Journal next;

@@ -39,7 +39,7 @@ namespace brook {
 
 int WmReadFeatureHistory(uint64_t index, BrookFeatureHistory& view);
 int64_t WmRequestFeatureEdit(uint64_t owner, const BrookFeatureEdit& edit, bool durableGlass);
-int WmFeatureEditResult(uint64_t owner, uint64_t token);
+int WmFeatureEditResult(uint64_t owner, uint64_t token, uint64_t* glassId=nullptr);
 int WmCancelFeatureEdit(uint64_t owner, uint64_t token);
 
 int64_t sys_brook_feature_control(uint64_t op, uint64_t version, uint64_t index,
@@ -95,11 +95,29 @@ int64_t sys_brook_feature_control(uint64_t op, uint64_t version, uint64_t index,
         return WmRequestFeatureEdit(proc->incarnation, request, op == BROOK_FEATURE_GLASS_KEEP_REQUEST);
     }
     case BROOK_FEATURE_GLASS_KEEP_STATUS: {
+        // Compatibility with callers that only display the latest receipt.
         if (index || size != sizeof(BrookGlassFeatureReceipt)) return -EINVAL;
-        BrookGlassFeatureReceipt receipt{};
-        BootStickGlassKeepStatus(receipt);
-        return CopyToUser(address, &receipt, size) ? 0 : -EFAULT;
+        BrookGlassFeatureTransaction output{};
+        (void)BootStickGlassKeepStatus(0, output);
+        return CopyToUser(address, &output.receipt, size) ? 0 : -EFAULT;
     }
+    case BROOK_FEATURE_GLASS_KEEP_RESULT: {
+        if (!index || size != sizeof(BrookGlassFeatureAdmission)) return -EINVAL;
+        BrookGlassFeatureAdmission output{};
+        const int result = WmFeatureEditResult(proc->incarnation, index, &output.id);
+        if (result) return result;
+        return CopyToUser(address, &output, size) ? 0 : -EFAULT;
+    }
+    case BROOK_FEATURE_GLASS_KEEP_LOOKUP: {
+        if (size != sizeof(BrookGlassFeatureTransaction)) return -EINVAL;
+        BrookGlassFeatureTransaction output{};
+        const int result = BootStickGlassKeepStatus(index, output);
+        if (result) return result;
+        return CopyToUser(address, &output, size) ? 0 : -EFAULT;
+    }
+    case BROOK_FEATURE_GLASS_KEEP_RECONCILE:
+        if (!index || address || size) return -EINVAL;
+        return BootStickReconcileGlassKeep(index, true);
     case BROOK_FEATURE_RESULT:
         return address || size ? -EINVAL : WmFeatureEditResult(proc->incarnation, index);
     case BROOK_FEATURE_CANCEL:

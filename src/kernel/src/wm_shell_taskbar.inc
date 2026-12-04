@@ -878,9 +878,8 @@ struct WmFeatureEdit {
 
 static SpinLock g_featureEditLock;
 static WmFeatureEdit g_featureRequest{}, g_featureEdit{}, g_featureWrite{};
-static int g_featureResult;
 static uint64_t g_nextFeatureToken;
-static uint64_t g_completedFeatureToken, g_completedFeatureOwner;
+static FeatureConfirmationCompletion g_featureCompletion;
 
 static void WmHistoryValue(BootText& text, features::Text value)
 {
@@ -944,12 +943,10 @@ int WmReadFeatureHistory(uint64_t archiveIndex, BrookFeatureHistory& view)
     return result == -2 && !page.count ? 0 : result;
 }
 
-static void WmCompleteFeatureEdit(const WmFeatureEdit& edit, int result)
+static void WmCompleteFeatureEdit(const WmFeatureEdit& edit, int result, uint64_t glassId=0)
 {
     SpinLockAcquire(&g_featureEditLock);
-    g_completedFeatureToken = edit.token;
-    g_completedFeatureOwner = edit.owner;
-    g_featureResult = result;
+    g_featureCompletion = {edit.owner,edit.token,glassId,result};
     g_featureRequest = {};
     SpinLockRelease(&g_featureEditLock);
 }
@@ -991,11 +988,11 @@ int64_t WmRequestFeatureEdit(uint64_t owner, const BrookFeatureEdit& edit, bool 
     return token;
 }
 
-int WmFeatureEditResult(uint64_t owner, uint64_t token)
+int WmFeatureEditResult(uint64_t owner, uint64_t token, uint64_t* glassId)
 {
     SpinLockAcquire(&g_featureEditLock);
-    const int result = token && token == g_completedFeatureToken && owner == g_completedFeatureOwner
-        ? g_featureResult : token && token == g_featureRequest.token && owner == g_featureRequest.owner
+    const int result = g_featureCompletion.Matches(owner,token)
+        ? g_featureCompletion.Read(glassId) : token && token == g_featureRequest.token && owner == g_featureRequest.owner
         ? -115 : -2;
     SpinLockRelease(&g_featureEditLock);
     return result;
@@ -1058,10 +1055,11 @@ static void WmStageFeatureWorker(void*)
 {
     const auto write = g_featureWrite;
     const auto& edit = write.request;
+    uint64_t glassId=0;
     const int result = BootStickStageLocalFeature(edit.revision, edit.index,
         edit.reset ? nullptr : edit.value, unsigned(strlen(edit.value)),
-        write.effective[0] ? write.effective : nullptr, write.durableGlass);
-    WmCompleteFeatureEdit(write, result);
+        write.effective[0] ? write.effective : nullptr, write.durableGlass ? &glassId : nullptr);
+    WmCompleteFeatureEdit(write, result, glassId);
     CompositorMarkDirty();
     CompositorWake();
 }

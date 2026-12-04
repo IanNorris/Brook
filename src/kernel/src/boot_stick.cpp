@@ -15,6 +15,7 @@
 #include "compositor.h"
 #include "guarded_feature_journal.h"
 #include "scheduler.h"
+#include "session_lock.h"
 #include "../../shared/gpu_output_abi.h"
 #include "debug_epoch.h"
 #include "nv_gsp_live.h"
@@ -1062,6 +1063,7 @@ int BootStickSetTrialKeep(bool rearm) {
 #if defined(BROOK_NV_DISPLAY) && !defined(BROOK_HOST_TEST)
 static struct {
     BrookGlassFeatureReceipt receipt{};
+    features::GlassKeepIdentity identity{};
     features::PreparedFeatureKeep staged{};
     features::Origin origin{};
     uint8_t record[features::kRecordMax]{};
@@ -1160,7 +1162,8 @@ static void RunGlassKeep(void*)
     KMutexUnlock(&g_lock);
 }
 
-static int PrepareGlassKeepLocked(const features::Config& proposal,const BootFeatureStatus& status,unsigned index)
+static int PrepareGlassKeepLocked(const features::Config& proposal,const BootFeatureStatus& status,
+                                  unsigned index,uint64_t& id)
 {
     using namespace features;
     if(index>=kFlagCount || !BootFeatureGlassControl(index) || !status.localChanges ||
@@ -1168,6 +1171,7 @@ static int PrepareGlassKeepLocked(const features::Config& proposal,const BootFea
     if(GlassKeepBusyLocked() || g_glassKeep.receipt.phase==BROOK_GLASS_KEEP_REVERTING)return -16;
     if(status.journal.trial.phase==TrialPhase::Pending || status.journal.trial.phase==TrialPhase::Booting)return -116;
     if(!proposal.raw || !proposal.bytes || proposal.bytes>sizeof(g_glassKeep.record))return -22;
+    if(!g_glassKeep.identity.CanAdmit())return -75; // EOVERFLOW
 
     const bool wanted=Matches(proposal.saved[index],"on");
     const uint32_t bit=Lookup({"nv-glass-blur",sizeof("nv-glass-blur")-1})==index?
@@ -1181,8 +1185,14 @@ static int PrepareGlassKeepLocked(const features::Config& proposal,const BootFea
         return FatFsPrepareGlassKeep(drive,partition,proposal,status.journal,prepared);
     });
     if(staged)return staged;
+    auto* worker=KernelThreadCreate("glass_keep",RunGlassKeep,nullptr);
+    if(!worker)return -12;
     const int requested=CompositorNvGlassPolicy(NvGlassPolicyAction::Reserve,0,bit,wanted,policy);
-    if(requested)return requested;
+    if(requested){
+        ProcessDiscardUnpublished(worker);
+        return requested;
+    }
+    id=g_glassKeep.identity.Admit();
     g_glassKeep.receipt={proposal.generation,policy.revision,prepared.previous.revision,
                         prepared.next.revision,index,BROOK_GLASS_KEEP_PENDING,wanted,0};
     BootFeatureGlassAppliedUnverified(index,true);
@@ -1191,28 +1201,33 @@ static int PrepareGlassKeepLocked(const features::Config& proposal,const BootFea
     g_glassKeep.length=unsigned(proposal.bytes);
     memcpy(g_glassKeep.record,proposal.raw,proposal.bytes);
     memcpy(g_glassKeep.esp,g_stick.partitionGuid,sizeof(g_glassKeep.esp));
-    auto* worker=KernelThreadCreate("glass_keep",RunGlassKeep,nullptr);
-    if(!worker){FinishGlassKeepLocked(GuardedKeep::Unpublished);return -12;}
     SchedulerAddProcess(worker);
     return 0; // confirms staging and admission to the worker, not a durable keep
 }
 
-void BootStickGlassKeepStatus(BrookGlassFeatureReceipt& receipt)
+int BootStickGlassKeepStatus(uint64_t expected, BrookGlassFeatureTransaction& transaction)
 {
     KMutexLock(&g_lock);
-    ObserveGlassRestoreLocked();
-    receipt=g_glassKeep.receipt;
-    if(receipt.phase==BROOK_GLASS_KEEP_KEPT)
-        receipt.applied_known=CompositorGlassKeepApplied(receipt.renderer_revision);
+    const int result=expected?g_glassKeep.identity.Check(expected):0;
+    if(!result){
+        ObserveGlassRestoreLocked();
+        transaction={g_glassKeep.identity.latest,g_glassKeep.receipt};
+        if(transaction.receipt.phase==BROOK_GLASS_KEEP_KEPT)
+            transaction.receipt.applied_known=CompositorGlassKeepApplied(transaction.receipt.renderer_revision);
+    }
     KMutexUnlock(&g_lock);
+    return result;
 }
 
-int BootStickReconcileGlassKeep()
+int BootStickReconcileGlassKeep(uint64_t expected, bool desktop)
 {
     using namespace features;
     KMutexLock(&g_lock);
-    int result=-2;
-    if(g_glassKeep.receipt.phase==BROOK_GLASS_KEEP_UNKNOWN){
+    // Keep identity validation and the checked storage operation in one lock
+    // scope, so a delayed caller cannot reconcile a replacement transaction.
+    int result=g_glassKeep.identity.CheckReconcile(expected,
+        g_glassKeep.receipt.phase==BROOK_GLASS_KEEP_UNKNOWN,!desktop || !SessionLocked());
+    if(!result){
         GuardedKeep outcome=GuardedKeep::Unknown;
         result=WithPrivateFeatureEsp([&](uint8_t drive,Device* partition){
             outcome=FatFsReconcileGlassKeep(drive,partition,g_glassKeep.staged);
@@ -1226,9 +1241,9 @@ int BootStickReconcileGlassKeep()
 }
 #else
 static bool GlassKeepBusyLocked(){return false;}
-static int PrepareGlassKeepLocked(const features::Config&,const BootFeatureStatus&,unsigned){return -95;}
-void BootStickGlassKeepStatus(BrookGlassFeatureReceipt& receipt){receipt={};}
-int BootStickReconcileGlassKeep(){return -95;}
+static int PrepareGlassKeepLocked(const features::Config&,const BootFeatureStatus&,unsigned,uint64_t&){return -95;}
+int BootStickGlassKeepStatus(uint64_t, BrookGlassFeatureTransaction&){return -95;}
+int BootStickReconcileGlassKeep(uint64_t, bool){return -95;}
 #endif
 
 int BootStickCommitFeatureKeep(const features::Journal& expected, const features::TrialState& kept,
@@ -1262,9 +1277,9 @@ static int PublishFeatureProposal(const features::Config& proposal, uint64_t exp
 }
 
 int BootStickStageLocalFeature(uint64_t expectedRevision, unsigned index, const char* value, uint32_t length,
-                               const char* expectedRuntime,bool durableGlass) {
+                               const char* expectedRuntime,uint64_t* glassId) {
     using namespace features;
-    if(durableGlass && (index>=kFlagCount || !BootFeatureGlassControl(index) || !value))return -22;
+    if(glassId && (index>=kFlagCount || !BootFeatureGlassControl(index) || !value))return -22;
     if (index >= kFlagCount || (value ? !ValidateValue(kFlags[index], {value, length}) : length != 0)) return -22;
     const bool runtime = kFlags[index].phase == Phase::Runtime;
     if (runtime && (!expectedRuntime || length >= NvRuntimeFeatureValueSize || (value && value[length]))) return -22;
@@ -1306,7 +1321,7 @@ int BootStickStageLocalFeature(uint64_t expectedRevision, unsigned index, const 
         Config proposal{};
         if (!bytes || ParseLocalRecord({record, bytes}, g_stick.partitionGuid, proposal) != Error::None)
             return -22;
-        if(durableGlass)return PrepareGlassKeepLocked(proposal,status,index);
+        if(glassId)return PrepareGlassKeepLocked(proposal,status,index,*glassId);
         const NvRuntimeFeatureEdit edit{index, value, length, expectedRuntime};
         const int staged = PublishFeatureProposal(proposal, expectedRevision, &edit, runtime ? 1 : 0);
         if (!staged) {
@@ -1319,7 +1334,8 @@ int BootStickStageLocalFeature(uint64_t expectedRevision, unsigned index, const 
     return result;
 }
 
-static int StageRemoteFeature(uint64_t arg, bool (*copyIn)(void*, uint64_t, uint64_t),bool durableGlass=false) {
+static int StageRemoteFeature(uint64_t arg, bool (*copyIn)(void*, uint64_t, uint64_t),
+                              uint64_t* glassId=nullptr) {
     static_assert(features::kRecordMax == BROOK_FEATURE_STAGE_MAX);
     BrookFeatureStage request{};
     if (!copyIn(&request, arg, sizeof(request))) return -14;
@@ -1340,10 +1356,10 @@ static int StageRemoteFeature(uint64_t arg, bool (*copyIn)(void*, uint64_t, uint
         Config saved = status.selected;
         for (unsigned i = 0; i < kFlagCount; ++i) saved.saved[i] = BootFeatureSaved(status, i);
         const auto changed = CompareFeatures(saved, proposal);
-        if(durableGlass){
+        if(glassId){
             if(changed.runtime || !changed.boot || (changed.boot&(changed.boot-1)))return -22;
             for(unsigned i=0;i<kFlagCount;++i)if(changed.boot==(AdmissionMask{1}<<i))
-                return PrepareGlassKeepLocked(proposal,status,i);
+                return PrepareGlassKeepLocked(proposal,status,i,*glassId);
             return -22;
         }
         NvRuntimeFeatureEdit edits[kFlagCount]{};
@@ -1409,8 +1425,10 @@ int BootStickIoctl(uint32_t cmd, uint64_t arg, bool (*copyOut)(uint64_t, const v
         result = StoreCloseLocked();
     } else if (cmd == BROOK_IOCTL_BOOT_STICK_FEATURE_STAGE) {
         result = StageRemoteFeature(arg, copyIn);
-    } else if (cmd == BROOK_IOCTL_BOOT_STICK_GLASS_KEEP) {
-        result = StageRemoteFeature(arg,copyIn,true);
+    } else if (cmd == BROOK_IOCTL_BOOT_STICK_GLASS_KEEP || cmd == BROOK_IOCTL_BOOT_STICK_GLASS_KEEP_ID) {
+        uint64_t id=0;
+        result = StageRemoteFeature(arg,copyIn,&id);
+        if (!result && cmd == BROOK_IOCTL_BOOT_STICK_GLASS_KEEP_ID) result = int(id);
     } else if (cmd == BROOK_IOCTL_BOOT_STICK_LOADER_PROMOTE) {
         result = PromoteRtxLoader(arg, copyIn);
     } else if (cmd == BROOK_IOCTL_BOOT_STICK_CATALOG) {

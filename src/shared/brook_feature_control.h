@@ -8,6 +8,8 @@ enum {
     BROOK_FEATURE_STATUS, BROOK_FEATURE_ROW, BROOK_FEATURE_HISTORY,
     BROOK_FEATURE_REQUEST, BROOK_FEATURE_RESULT, BROOK_FEATURE_CANCEL,
     BROOK_FEATURE_GLASS_KEEP_REQUEST, BROOK_FEATURE_GLASS_KEEP_STATUS,
+    BROOK_FEATURE_GLASS_KEEP_RESULT, BROOK_FEATURE_GLASS_KEEP_LOOKUP,
+    BROOK_FEATURE_GLASS_KEEP_RECONCILE,
 };
 enum { BROOK_FEATURE_BOOT, BROOK_FEATURE_RUNTIME };
 enum { BROOK_FEATURE_REBOOT, BROOK_FEATURE_LIVE, BROOK_FEATURE_RESTART, BROOK_FEATURE_UNAVAILABLE };
@@ -49,6 +51,16 @@ typedef struct {
     uint64_t generation, renderer_revision, previous_journal, proposed_journal;
     uint32_t index, phase, enabled, applied_known;
 } BrookGlassFeatureReceipt;
+
+/* RESULT takes the owner's confirmation token. On success it returns only
+ * the admitted ID, not a promise that the worker kept the desired value.
+ * LOOKUP takes an ID (0 discovers the latest admitted receipt).
+ * RECONCILE requires the exact nonzero ID of an unknown receipt. */
+typedef struct { uint64_t id; } BrookGlassFeatureAdmission;
+typedef struct {
+    uint64_t id;
+    BrookGlassFeatureReceipt receipt;
+} BrookGlassFeatureTransaction;
 
 typedef struct {
     uint64_t index, count;

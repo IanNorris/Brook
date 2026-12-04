@@ -86,11 +86,22 @@ paired real NVIDIA fixture to validate the physical LOADV path.
 The separate keep operation accepts one explicit blur or latch bool on an
 active boot with no provisional feature trial. Local desktop requests use
 `BROOK_FEATURE_GLASS_KEEP_REQUEST` and the existing visible local-keyboard
-confirmation. The normal edit result reports whether the worker was queued.
-Remote callers can supply their signed, ESP-bound record to
-`HWRTXUP.ELF --glass-keep SIGNED_RECORD`. The new ioctl checks the signature
-and permits only the selected Glass change. The normal feature request and
-remote stage commands retain their reboot semantics.
+confirmation. Poll `BROOK_FEATURE_GLASS_KEEP_RESULT` with that confirmation
+token to receive the transaction ID after admission. Pending confirmation
+and rejection return the ordinary result errors. The generic
+`BROOK_FEATURE_RESULT` retains its original status behavior.
+
+Remote callers supply a signed, ESP-bound record to
+`HWRTXUP.ELF --glass-keep SIGNED_RECORD`. The kernel verifies the signature,
+admits only the selected Glass change and returns the ID on the new ioctl.
+The tool reports `HWRTXUP_GLASS_KEEP_QUEUED id=N` on admission. The legacy
+ioctl's success value remains zero. Generic feature edits and ordinary remote
+staging retain their existing reboot semantics.
+
+IDs are allocated at successful admission, are scoped to one boot, and
+differ even when an unpublished attempt is retried with the same selector
+generation. A refused admission preserves the retained receipt. Use the
+original guest boot identity when polling through the bridge.
 
 Staging flushes and verifies the new record in the inactive lane. The old
 selector and known-good record remain boot-selectable. The worker reserves
@@ -102,16 +113,18 @@ current backdrop capability and tagged LOADV for blur. The owner read under
 the stable display snapshot is the authorization point. Display locks are
 released before the selector write.
 
-The authenticated `bridge hardware nv-aux glass-policy durable-status`
-command and desktop `BROOK_FEATURE_GLASS_KEEP_STATUS` API report the most
-recent transaction. `pending` covers staging through verified publication.
-`kept` confirms the desired boot value is stored. Its separate `applied`
-value is null when the current display proof is unavailable. This can
-happen after a detach, lease expiry, route reset or an untagged frame
-replacing the blur revision's proved front. A detach after authorization
-leaves the authorized durable keep eligible to finish. It does not
-automatically apply the saved override to a replacement renderer during
-the same boot.
+Use `BROOK_FEATURE_GLASS_KEEP_LOOKUP` or the authenticated
+`bridge hardware nv-aux glass-policy durable-status ID` to check a specific
+transaction. A superseded ID returns ESTALE. The typed lookup with ID zero
+and the bridge status without an ID show the latest transaction for
+diagnostics. The old desktop status op remains a latest-only view.
+
+`pending` covers staging through verified publication. `kept` confirms the
+desired boot value was stored. The separate current application proof becomes
+unavailable after owner loss, lease expiry, a new transaction, route reset or
+an untagged frame replacing the proved front. A detach after authorization
+leaves the authorized durable keep eligible to finish. A replacement renderer
+does not inherit the saved override during the same boot.
 
 A matched renderer can carry blur proof across an ordinary full frame
 without forcing a redraw. The initial request and restore still require
@@ -152,19 +165,21 @@ certify a renderer rollback.
 
 A failed write acknowledgment, flush or readback can leave either selector
 boot-selectable. `unknown` keeps the proposal identity and blocks another
-feature publication. The authenticated `glass-policy durable-reconcile`
-command attempts one fresh flush and readback of both selectors and their
-selected record. An exact authenticated old or new result resolves the
-outcome. Other evidence leaves it unknown. Reconciliation never writes a
-compensating selector. The boot loader uses its existing selector format
-and recovery rules if a reboot happens first.
+feature publication. The unlocked local desktop can issue
+`BROOK_FEATURE_GLASS_KEEP_RECONCILE` with the ID, or an authenticated bridge
+can issue `glass-policy durable-reconcile ID`. Both require the exact
+nonzero unknown ID while the boot-stick lock is held. The operation attempts
+a fresh flush and readback of both selectors and their selected record.
+An exact authenticated old or new result resolves the outcome. Other
+evidence leaves it unknown. The boot loader uses its existing selector
+format and recovery rules if a reboot happens first.
 
-Settings still presents the ordinary Reboot controls. A future Live control
-must match the returned transaction identity and show the durable outcome
-independently from current application. It also needs a way to surface an
-unresolved publication and request a checked reconciliation. The current
-backend gives callers one most recent transaction, so a UI should treat a
-changed identity or concurrent publisher as an invalidated observation.
-Host tests inject ambiguous selector I/O through the production journal
-helper. Testing actual NVIDIA LOADV and lease behavior needs a matched
-renderer on the compatible display path.
+Settings retains the Reboot controls in this checkpoint. Its future Live
+UI can distinguish local approval, admitted work, saved boot value and
+current renderer proof, and provide the explicit checked recovery action
+for an unknown result. It must show an unavailable result if its request
+was superseded. A later renderer change must preserve verified per-head
+blur lineage across normal frames before Settings can reliably display a
+steady current value. Verify the paired renderer on NVIDIA with two lit
+heads, normal full and regional frames after admission, a renderer or
+display replacement, and a competing publication during confirmation.

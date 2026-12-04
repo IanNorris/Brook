@@ -484,6 +484,69 @@ void GuardedGlassCommit() {
     verify(initial, newPolicy);
 }
 
+void DurableGlassIdentity() {
+    GlassKeepIdentity identity;
+    using brook::FeatureConfirmationCompletion;
+    uint64_t resultId = 0;
+    assert(identity.Check(0) == -22 && identity.Check(1) == -2);
+
+    // A failed/declined local setup leaves the retained slot unchanged.
+    FeatureConfirmationCompletion local{11, 96, 0, -16};
+    assert(local.Matches(11, 96) && !local.Matches(12, 96));
+    assert(local.Read(&resultId) == -16 && resultId == 0);
+    assert(identity.latest == 0);
+
+    const auto selected = TrialRef(1, "nv-glass-blur=off\n");
+    const auto candidate = TrialRef(2, "nv-glass-blur=on\n");
+    TrialState established{};
+    assert(KeepRuntime(established, selected));
+    auto planned = established;
+    assert(KeepRuntime(planned, candidate));
+    const auto first = identity.Admit();
+    local = {11, 97, first, 0};
+    assert(local.Matches(11, 97) && !local.Matches(11, 96));
+    assert(local.Read(&resultId) == 0 && resultId == first && identity.Check(resultId) == 0);
+
+    // A signed retry after a definite nonpublication may plan the same
+    // selector generation. Its receipt cannot alias the local completion.
+    auto remote = established;
+    assert(KeepRuntime(remote, candidate) && remote.good.generation == planned.good.generation);
+    const auto second = identity.Admit();
+    assert(second != first && identity.Check(second) == 0 && identity.Check(first) == -116);
+    assert(local.Read(&resultId) == 0 && resultId == first);
+    // Replaying a kept signed record cannot offer another candidate or
+    // advance the ID. A polling remote with the first ID stays stale.
+    assert(!KeepRuntime(remote, candidate) && identity.latest == second);
+    assert(identity.Check(first) == -116);
+
+    unsigned checkedReads = 0;
+    const auto reconcile = [&](uint64_t expected, bool unknown, bool authorized) {
+        if (const int error = identity.CheckReconcile(expected, unknown, authorized)) return error;
+        ++checkedReads;
+        return 0;
+    };
+    assert(reconcile(0, true, true) == -22 && checkedReads == 0);
+    assert(reconcile(first, true, true) == -116 && checkedReads == 0);
+    assert(reconcile(second, true, false) == -1 && checkedReads == 0);
+    assert(reconcile(second, false, true) == -22 && checkedReads == 0);
+    assert(reconcile(second, true, true) == 0 && checkedReads == 1);
+    assert(reconcile(second, false, true) == -22 && checkedReads == 1);
+
+    // A later generic success retains its original result semantics, but
+    // the typed query cannot read it as a durable Glass admission.
+    local = {11, 98, 0, 0};
+    assert(!local.Matches(11, 97) && local.Matches(11, 98));
+    assert(local.Read(nullptr) == 0 && local.Read(&resultId) == -22);
+    assert(identity.latest == second);
+
+    assert(ParseGlassKeepIdentity("1", resultId) && resultId == 1);
+    assert(ParseGlassKeepIdentity("2147483647", resultId) && resultId == GlassKeepIdentity::Max);
+    for (const char* bad : {"", "0", "-1", " 1", "1 ", "1 2", "2147483648", "18446744073709551616"})
+        assert(!ParseGlassKeepIdentity(bad, resultId));
+    identity.latest = GlassKeepIdentity::Max;
+    assert(!identity.CanAdmit() && !identity.Admit() && identity.latest == GlassKeepIdentity::Max);
+}
+
 void BootHandoff() {
     brook::BootFeatureFiles files{};
     auto& good = files.local[0];
@@ -840,6 +903,7 @@ int main() {
     BootHandoff();
     FeatureRecordCompatibility();
     DurableHistory();
+    DurableGlassIdentity();
     DurableRuntimeCommit();
     SignedFeatureRouting();
     LegacyAuxJournalMigration();

@@ -56,6 +56,7 @@ extern "C" void NvDisplayMarkWritten(); // debug_hardware.cpp: pre-reset GPU res
 #include "../../shared/gpu_output_abi.h"
 #include "nv_aux_reply.h"
 #if defined(BROOK_NV_DISPLAY)
+#include "guarded_feature_journal.h"
 #include "nv_disp_head.h"
 #endif
 #include "input.h"
@@ -805,30 +806,42 @@ bool NvAuxHandle(const char* command,char* out,uint32_t cap){
     if (!Prefix(command, prefix)) return false;
     const char* verb = command + sizeof(prefix) - 1;
 #if defined(BROOK_NV_DISPLAY) && !defined(BROOK_HOST_TEST)
-    const bool reconcile=!strcmp(verb,"glass-policy durable-reconcile");
-    if(reconcile || !strcmp(verb,"glass-policy durable-status")){
+    constexpr char reconcileName[]="glass-policy durable-reconcile";
+    constexpr char statusName[]="glass-policy durable-status";
+    const bool reconcile=Prefix(verb,reconcileName) &&
+        (!verb[sizeof(reconcileName)-1] || verb[sizeof(reconcileName)-1]==' ');
+    const bool read=Prefix(verb,statusName) &&
+        (!verb[sizeof(statusName)-1] || verb[sizeof(statusName)-1]==' ');
+    if(reconcile || read){
         if(!DebugChannelReplyAuthenticated()){
             DebugChannelSend("{\"glass_keep_error\":\"authentication required\"}\n");
             return true;
         }
-        const int result=reconcile?BootStickReconcileGlassKeep():0;
-        BrookGlassFeatureReceipt receipt{};
-        BootStickGlassKeepStatus(receipt);
+        const char* arg=verb+(reconcile?sizeof(reconcileName):sizeof(statusName))-1;
+        uint64_t id=0;
+        const bool valid=*arg ? features::ParseGlassKeepIdentity(arg+1,id) : !reconcile;
+        const int result=!valid?-22:reconcile?BootStickReconcileGlassKeep(id):0;
+        BrookGlassFeatureTransaction transaction{};
+        const int lookup=valid?BootStickGlassKeepStatus(id,transaction):-22;
+        const auto& receipt=transaction.receipt;
         constexpr const char* phases[]={"idle","pending","kept","reverting","restored","unpublished","unknown","conflict"};
         Reply reply;
-        reply.text("{\"glass_keep_api\":1,");reply.field("errno",unsigned(-result));
-        reply.text(",\"phase\":");reply.quoted(phases[receipt.phase]);
-        reply.text(",");reply.field("generation",receipt.generation);
-        reply.text(",");reply.field("renderer_revision",receipt.renderer_revision);
-        reply.text(",");reply.field("previous_journal",receipt.previous_journal);
-        reply.text(",");reply.field("proposed_journal",receipt.proposed_journal);
-        reply.text(",\"feature\":");
-        if(receipt.generation)reply.quoted(features::kFlags[receipt.index].name);
-        else reply.text("null");
-        reply.text(",\"requested\":");
-        reply.text(receipt.generation?(receipt.enabled?"true":"false"):"null");
-        reply.text(",\"applied\":");
-        reply.text(receipt.applied_known?(receipt.enabled?"true":"false"):"null");
+        reply.text("{\"glass_keep_api\":2,");reply.field("errno",unsigned(-(result?result:lookup)));
+        if(!lookup){
+            reply.text(",");reply.field("id",transaction.id);
+            reply.text(",\"phase\":");reply.quoted(phases[receipt.phase]);
+            reply.text(",");reply.field("generation",receipt.generation);
+            reply.text(",");reply.field("renderer_revision",receipt.renderer_revision);
+            reply.text(",");reply.field("previous_journal",receipt.previous_journal);
+            reply.text(",");reply.field("proposed_journal",receipt.proposed_journal);
+            reply.text(",\"feature\":");
+            if(transaction.id)reply.quoted(features::kFlags[receipt.index].name);
+            else reply.text("null");
+            reply.text(",\"requested\":");
+            reply.text(transaction.id?(receipt.enabled?"true":"false"):"null");
+            reply.text(",\"applied\":");
+            reply.text(receipt.applied_known?(receipt.enabled?"true":"false"):"null");
+        }
         reply.text("}\n");reply.send();
         return true;
     }

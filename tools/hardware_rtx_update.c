@@ -473,12 +473,18 @@ static int receive_store(const char* boot, const char* tx) {
 
 static int stage_feature_bytes(const uint8_t* bytes, size_t count, int glass_keep) {
     BrookFeatureStage request = {(uint64_t)(uintptr_t)bytes, (uint32_t)count, 0};
-    const unsigned cmd = glass_keep ? BROOK_IOCTL_BOOT_STICK_GLASS_KEEP : BROOK_IOCTL_BOOT_STICK_FEATURE_STAGE;
-    if (ioctl(gate, cmd, &request)) {
+    const unsigned cmd = glass_keep ? BROOK_IOCTL_BOOT_STICK_GLASS_KEEP_ID : BROOK_IOCTL_BOOT_STICK_FEATURE_STAGE;
+    const int result = ioctl(gate, cmd, &request);
+    if (result < 0) {
         perror("HWRTXUP_FEATURE_STAGE_REFUSED");
         return 29;
     }
-    puts(glass_keep ? "HWRTXUP_GLASS_KEEP_QUEUED" : "HWRTXUP_FEATURE_STAGED reboot_required=1");
+    if (glass_keep && result > 0) printf("HWRTXUP_GLASS_KEEP_QUEUED id=%d\n", result);
+    else if (!glass_keep && result == 0) puts("HWRTXUP_FEATURE_STAGED reboot_required=1");
+    else {
+        fputs("HWRTXUP_FEATURE_STAGE_UNEXPECTED_RESULT\n", stderr);
+        return 29;
+    }
     return 0;
 }
 

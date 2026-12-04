@@ -31,7 +31,9 @@ typedef struct BrookStoreExtent { uint64_t first_lba, sectors; } BrookStoreExten
 typedef struct BrookStoreWrite { uint64_t offset, data; uint32_t length, reserved; } BrookStoreWrite;
 /* Kernel verifies a bounded ESP-bound Ed25519 feature record before staging. */
 enum { BROOK_IOCTL_BOOT_STICK_FEATURE_STAGE = 0xb2f7,
-       BROOK_IOCTL_BOOT_STICK_GLASS_KEEP = 0xb2fa };
+       BROOK_IOCTL_BOOT_STICK_GLASS_KEEP = 0xb2fa,
+       BROOK_IOCTL_BOOT_STICK_GLASS_KEEP_ID = 0xb2fb };
+/* GLASS_KEEP_ID returns the positive boot-scoped ID on successful admission. */
 typedef struct BrookFeatureStage { uint64_t data; uint32_t length, reserved; } BrookFeatureStage;
 #define BROOK_FEATURE_STAGE_MAX 4240u
 /* Ed25519 over the domain (including NUL) and all fields before signature. */
