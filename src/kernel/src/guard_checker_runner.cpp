@@ -821,7 +821,7 @@ void Worker(void* arg) {
 #endif
     if(complete==2 && restartRequested) {
         KPuts("GUARD_COMPLETE_RESTART\n");
-        if(PlatformPowerIssue(true))SchedulerSleepMs(1000);
+        if(PlatformPowerIssueOrderly(true))SchedulerSleepMs(1000);
         KPuts("GUARD_COMPLETE_RESTART_RETURNED\n");
     }
 #endif

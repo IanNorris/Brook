@@ -45,6 +45,7 @@ struct Yield {};
 bool launched=true,jobsAllowed=true,jobsBusy=false,dispatching=false,gate=false,canFreeze=true;
 uint32_t births=0;unsigned closes=0,signals=0,syncs=0,freezes=0;
 unsigned writebackStops=0,powerWrites=0;
+unsigned orderlyWrites=0,manualOffPrepared=0;
 uint64_t tick=0;
 bool terminalSleeps=false,lastRestart=false;
 brook::PlatformPowerPlan powerPlan;
@@ -105,7 +106,20 @@ int BootStickSetTrialKeep(bool rearm){
 void PlatformPowerConfigure(){}
 const PlatformPowerPlan& PlatformPowerGetPlan(){return powerPlan;}
 bool PlatformPowerIssue(bool restart, bool forceWarm){
-assert(forceWarm==(operations[current].forced && restart));assert(writebackStopped && gate && (syncError==0 || operations[current].forced));++powerWrites;lastRestart=restart;return true;}
+    assert(operations[current].forced && forceWarm==restart && writebackStopped && gate);
+    ++powerWrites;lastRestart=restart;return true;
+}
+bool PlatformPowerIssueOrderly(bool restart) {
+    assert(!operations[current].forced && operations[current].phase==Phase::Committing);
+    assert(writebackStopped && gate && !syncError && !directFinalError && !finalError);
+    ++orderlyWrites;++powerWrites;lastRestart=restart;return true;
+}
+void PlatformPowerPrepareManualOff() {
+    assert(!powerOff && !operations[current].restart && operations[current].phase==Phase::Syncing);
+    assert(writebackStopped && gate && !syncError && !directFinalError && !finalError);
+    assert(!ShutdownReadyForManualPowerOff());
+    ++manualOffPrepared;
+}
 static bool logWritesStopped;
 void KLogStopFileWrites(){logWritesStopped=true;}
 bool DeviceCloseWrites(){assert(writebackStopped && logWritesStopped);++freezes;return canFreeze;}
@@ -190,7 +204,7 @@ void TestFailureRecovery() {
     assert(ShutdownDesktopFailureActions().retry&&!ShutdownDesktopFailureActions().forcePowerOff);
     powerOff=true;
     // Forced power off: one explicit attempt, which may itself fail.
-    const unsigned writesBefore=powerWrites;
+    const unsigned writesBefore=powerWrites,orderlyBefore=orderlyWrites;
     command(req,"force_power_off","committing");
     terminalSleeps=true;step();terminalSleeps=false;
     assert(powerWrites==writesBefore+1&&!lastRestart&&operations[current].phase==Phase::Failed);
@@ -201,7 +215,7 @@ void TestFailureRecovery() {
     ShutdownDesktopForceRestart();command(req,"power_status","committing");
     terminalSleeps=true;step();terminalSleeps=false;
     assert(powerWrites==writesBefore+2&&lastRestart&&operations[current].phase==Phase::Failed);
-    step();assert(powerWrites==writesBefore+2);
+    step();assert(powerWrites==writesBefore+2 && orderlyWrites==orderlyBefore);
     // A successful explicit retry reaches the normal ready state.
     syncError=0;command(req,"retry","syncing");step();
     command(req,"power_status","ready");assert(syncs==syncsBefore+2&&finalCalls==finalBefore+1);
@@ -732,7 +746,7 @@ step();assert(!signals&&!syncs&&!gate);
     command(third,"commit","ready");assert(operations[current].commit);
     // Mocked hardware writes are reached only after successful sync, once.
     assert(!powerWrites);terminalSleeps=true;step();terminalSleeps=false;
-    assert(powerWrites==1 && !lastRestart && operations[current].phase==Phase::Failed);
+    assert(powerWrites==1 && orderlyWrites==1 && !lastRestart && operations[current].phase==Phase::Failed);
     current=-1;irreversible=false;powerOff=false;powerRestart=true;
     const char* fourth="44444444444444444444444444444444";
     command(fourth,"shutdown","closing");operations[current].automatic=true;ShutdownCompositorPoll();
@@ -740,7 +754,7 @@ step();assert(!signals&&!syncs&&!gate);
     for(unsigned i=0;i<10 && operations[current].phase!=Phase::Ready;++i)step();
     command(fourth,"power_status","ready");assert(!strcmp(ShutdownRequestStatus(id),"Shutdown cancelled"));assert(!strcmp(ShutdownDesktopStatus(),"Safe to power off manually"));
     command(fourth,"commit","ready",-95);step();assert(powerWrites==1 && operations[current].phase==Phase::Ready);
-    assert(ShutdownReadyForManualPowerOff());
+    assert(ShutdownReadyForManualPowerOff() && manualOffPrepared==1);
     // Firmware reset availability is independent of automatic soft-off.
     current=-1;irreversible=false;
     const char* fifth="55555555555555555555555555555555";
@@ -748,7 +762,7 @@ step();assert(!signals&&!syncs&&!gate);
     for(unsigned i=0;i<10 && operations[current].phase!=Phase::Ready;++i)step();
     assert(!ShutdownReadyForManualPowerOff());
     command(fifth,"commit","ready");terminalSleeps=true;step();terminalSleeps=false;
-    assert(powerWrites==2 && lastRestart);
+    assert(powerWrites==2 && orderlyWrites==2 && manualOffPrepared==1 && lastRestart);
     current=-1;irreversible=false;powerRestart=false;
     command("66666666666666666666666666666666","restart","unsupported",-95);assert(powerWrites==2);
     current=-1;irreversible=false;powerRestart=true;finalError=-5;

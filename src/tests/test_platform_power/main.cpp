@@ -96,6 +96,14 @@ void TestedSleep()
 
 int main(){
     using namespace brook;Trace trace;
+    uint64_t deadline=0;
+    assert(!PlatformPowerReserveTpmWatchdog(deadline,1000) && !deadline);
+    deadline=1000;
+    assert(!PlatformPowerReserveTpmWatchdog(deadline,1000) && deadline==1000);
+    deadline=1001;
+    assert(PlatformPowerReserveTpmWatchdog(deadline,1000) && deadline==3500);
+    deadline=6000;
+    assert(PlatformPowerReserveTpmWatchdog(deadline,1000) && deadline==6000);
     quiesce::Test();
     TestedSleep();
     PlatformPowerConfigure();auto plan=PlatformPowerGetPlan();assert(!plan.CanReset() && !plan.CanPowerOff());

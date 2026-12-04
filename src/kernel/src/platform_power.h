@@ -87,6 +87,18 @@ const PlatformPowerPlan& PlatformPowerGetPlan();
 // True means the selected write was issued, not proof that hardware reset/off
 // succeeded. The coordinator stays quiescent and reports a returned transition.
 bool PlatformPowerIssue(bool restart, bool forceWarm = false);
+// These entry points require checked, irreversible storage completion.
+bool PlatformPowerIssueOrderly(bool restart);
+void PlatformPowerPrepareManualOff();
+inline bool PlatformPowerReserveTpmWatchdog(volatile uint64_t& armed, uint64_t now) {
+    // Two seconds for the TPM transport plus time for the final diagnostic
+    // and power-register write. The watchdog may only lengthen an active arm.
+    uint64_t deadline=__atomic_load_n(&armed,__ATOMIC_ACQUIRE);
+    if(deadline<=now)return false;
+    const uint64_t minimum=now+2500;
+    return __atomic_compare_exchange_n(&armed,&deadline,deadline<minimum?minimum:deadline,
+        false,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE);
+}
 struct BootProtocol;
 // EFI runtime power-off needs at least a version-5 handoff (cache and MTRR
 // fingerprints). Later loaders keep version 5 and append extensions, so this

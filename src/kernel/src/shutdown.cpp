@@ -224,7 +224,20 @@ int FinalSync() {
     return error;
 }
 void FinishSync(int index,int error) {
-    SpinLockAcquire(&lock);operations[index].syncFailed=error!=0;operations[index].retry=false;SpinLockRelease(&lock);
+    SpinLockAcquire(&lock);
+    auto& operation=operations[index];
+    operation.syncFailed=error!=0;
+    if (!error) {
+        // A checked retry can follow a force request whose reset returned.
+        operation.forced=false;
+        operation.forcedReset=false;
+    }
+    const bool manualOff=!error && !operation.restart && !powerOff;
+    SpinLockRelease(&lock);
+    // Publish manual-safe-off only after its final device step. The user can
+    // cut power immediately once Ready appears, even without a firmware S5.
+    if(manualOff)PlatformPowerPrepareManualOff();
+    SpinLockAcquire(&lock);operation.retry=false;SpinLockRelease(&lock);
     SetPhase(index,error?Phase::Failed:Phase::Ready,error);
 }
 uint32_t Census(uint32_t* applications) {
@@ -674,7 +687,7 @@ void Worker(void*) {
                     continue;
                 }
             }
-            if(PlatformPowerIssue(op.restart))SchedulerSleepMs(1000);
+            if(PlatformPowerIssueOrderly(op.restart))SchedulerSleepMs(1000);
             if(op.keepTrial && BootStickSetTrialKeep(false))
                 KLog("shutdown: could not withdraw one more trial boot after reset returned");
             SetPhase(selected,Phase::Failed,-5);

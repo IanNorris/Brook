@@ -1,7 +1,9 @@
 #include "platform_power.h"
 #include "apic.h"
 #if !defined(BROOK_HOST_TEST)
+#include "boot_features.h"
 #include "intel_bdw_scanout_target.h"
+#include "tpm.h"
 #endif
 #include "acpi.h"
 #include "fw_cfg.h"
@@ -28,6 +30,9 @@ namespace {
 PlatformPowerPlan plan;
 PowerQuiesceList quiesce;
 #if !defined(BROOK_HOST_TEST)
+constexpr char OrderlyTpmFeature[] = "tpm-orderly-shutdown";
+bool orderlyTpmEnabled = false;
+bool orderlyTpmFinished = false;
 uint64_t efiTestCandidate=0;
 MemoryDescriptor efiTestMap[4096]{};
 BootProtocol efiTestBoot{};
@@ -103,6 +108,11 @@ void PlatformPowerConfigure() {
     }
     SerialPrintf("power: reset=%s poweroff=%s reason=%s\n",plan.ResetMethod(),plan.PowerOffMethod(),plan.PowerOffReason());
 #if !defined(BROOK_HOST_TEST)
+    const auto override = BootFeatureOverride(OrderlyTpmFeature);
+    const auto& flag = features::kFlags[features::Lookup({OrderlyTpmFeature, sizeof(OrderlyTpmFeature)-1})];
+    orderlyTpmEnabled = features::Matches(override.data ? override :
+        features::Text{flag.currentDefault, features::Length(flag.currentDefault)}, "on");
+    if(override.data)BootFeatureApplied(OrderlyTpmFeature);
     if(plan.firmwareReset.available)
         KPrintf("power: FADT reset register io 0x%x value 0x%x\n",plan.firmwareReset.port,plan.firmwareReset.value);
     else KPrintf("power: reset=%s (%s)\n",plan.ResetMethod(),plan.ResetReason());
@@ -143,10 +153,45 @@ extern "C" void PlatformPowerExtendResetWatchdog(uint32_t ms){
             SerialPrintf("power: reset watchdog extended by %u ms\n",ms);return;}
     }
 }
-bool PlatformPowerIssue(bool restart, bool forceWarm){
+namespace {
+void FinishOrderlyTpm(bool restart) {
+#if !defined(BROOK_HOST_TEST)
+    // A returned firmware write can leave the kernel available, but a TPM
+    // shutdown cannot be repeated until the next firmware Startup.
+    if(__atomic_exchange_n(&orderlyTpmFinished,true,__ATOMIC_ACQ_REL))return;
+    if(!orderlyTpmEnabled) {
+        KPrintf("tpm: Shutdown(CLEAR) rc=none lockoutCounter before=unavailable status=disabled\n");
+        return;
+    }
+    if(restart && !PlatformPowerReserveTpmWatchdog(resetDeadline,ApicTickCount())) {
+        KPrintf("tpm: Shutdown(CLEAR) rc=none lockoutCounter before=unavailable status=watchdog\n");
+        return;
+    }
+    const auto result=TpmShutdownClear();
+    const bool haveRc=result.result==TpmResult::Success || result.result==TpmResult::DeviceError;
+    const char* status=TpmResultName(result.result);
+    if(result.previousLockoutCounter.valid) {
+        if(haveRc)
+            KPrintf("tpm: Shutdown(CLEAR) rc=0x%x lockoutCounter before=%u (cached) status=%s\n",
+                result.tpmRc,result.previousLockoutCounter.value,status);
+        else
+            KPrintf("tpm: Shutdown(CLEAR) rc=none lockoutCounter before=%u (cached) status=%s\n",
+                result.previousLockoutCounter.value,status);
+    } else if(haveRc) {
+        KPrintf("tpm: Shutdown(CLEAR) rc=0x%x lockoutCounter before=unavailable status=%s\n",
+            result.tpmRc,status);
+    } else {
+        KPrintf("tpm: Shutdown(CLEAR) rc=none lockoutCounter before=unavailable status=%s\n",status);
+    }
+#else
+    (void)restart;
+#endif
+}
+bool IssuePower(bool restart,bool forceWarm,bool orderly) {
     // Stop device DMA first: a reset that lands while xHCI/NIC bus masters
     // are running has been seen to hang the desktop firmware in POST.
-    if(restart?(plan.CanReset() || (forceWarm && plan.CanForceEfiRestart())):plan.CanPowerOff()){
+    const bool available=restart?(plan.CanReset() || (forceWarm && plan.CanForceEfiRestart())):plan.CanPowerOff();
+    if(available) {
         if(restart && plan.CanReset())__atomic_store_n(&resetDeadline,ApicTickCount()+5000,__ATOMIC_RELEASE);
         const unsigned hooks=PlatformPowerRunQuiesce();
         SerialPrintf("power: %u quiesce hook%s ran before %s\n",hooks,hooks==1?"":"s",restart?"reset":"power-off");
@@ -156,6 +201,7 @@ bool PlatformPowerIssue(bool restart, bool forceWarm){
     // (possibly recovery) kernel; a no-op unless a flip path was activated.
     BdwScanoutPanicRestore();
 #endif
+    if(orderly && available)FinishOrderlyTpm(restart);
     const PowerIo io{nullptr, Write8, Write16,
 #if !defined(BROOK_HOST_TEST)
                      EfiTestOff, Read16, EfiWarmRestart
@@ -164,6 +210,16 @@ bool PlatformPowerIssue(bool restart, bool forceWarm){
 #endif
     };
     return restart && forceWarm ? plan.IssueForcedRestart(io) : plan.Issue(restart, io);
+}
+}
+bool PlatformPowerIssue(bool restart,bool forceWarm) {
+    return IssuePower(restart,forceWarm,false);
+}
+bool PlatformPowerIssueOrderly(bool restart) {
+    return IssuePower(restart,false,true);
+}
+void PlatformPowerPrepareManualOff() {
+    if(!plan.CanPowerOff())FinishOrderlyTpm(false);
 }
 #if !defined(BROOK_HOST_TEST)
 void PlatformPowerSetEfiCandidate(const BootProtocol* boot){
