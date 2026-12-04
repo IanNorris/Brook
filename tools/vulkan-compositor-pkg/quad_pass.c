@@ -25,13 +25,17 @@ struct QuadPush {int32_t rect[4];float invHalf[2];int32_t dst[2];uint32_t dstSiz
 _Static_assert(sizeof(struct QuadPush)==72,"quad push constant layout");
 struct QuadGlassPush {
     struct QuadPush quad;
-    uint32_t padding[2];
+    uint32_t rainTune[2];         /* quad.frag rain_tune(): tuning bytes 0-7 (glass_rain.h glass_rain_tune_pack; byte 12 is in quad.mode) */
+    /* The capture's origin (x0, y0), then the glass rectangle itself, packed:
+     * x0 | x1<<16 and y0 | y1<<16 (quad.frag rain_glass()). */
     struct QuadRect screen,atlas;
     uint32_t radius;
     float rainTime,rainIntensity; /* quad.frag glass_rain(); intensity 0: no rain, today's pixels */
+    uint32_t rainTuneC;           /* tuning bytes 8-11 */
 };
-_Static_assert(offsetof(struct QuadGlassPush,screen)==80 && offsetof(struct QuadGlassPush,rainTime)==116 &&
-               sizeof(struct QuadGlassPush)==124,"glass push layout");
+_Static_assert(offsetof(struct QuadGlassPush,rainTune)==72 && offsetof(struct QuadGlassPush,screen)==80 &&
+               offsetof(struct QuadGlassPush,rainTime)==116 && offsetof(struct QuadGlassPush,rainTuneC)==124 &&
+               sizeof(struct QuadGlassPush)==128,"glass push layout (the guaranteed 128 bytes, all used)");
 /* quad_backdrop.frag's push block (within the guaranteed 128 bytes). */
 struct QuadBackdropPush {
     struct QuadPush quad;
@@ -96,6 +100,7 @@ struct BrookVkQuadPass {
      * the sharper capture. rainDraw is the frame's intensity (0 without the view). */
     VkImageView atlasRainView;VkDescriptorSet atlasRain;VkSampler rainSampler;
     float rainTime,rainIntensity,rainDraw;
+    uint32_t rainTune[4];         /* brook_vk_quad_pass_set_rain_tune; 0x40404040 (and 0x40): the built-in look */
     uint64_t atlasBuilt[QUAD_BACKDROP_TILES];unsigned atlasBuiltCount;int atlasInitialized;
     /* Timestamps for the blur only (BROOK_RENDER_BLUR without
      * BROOK_RENDER_GPU_TIMESTAMPS): no per-chrome-draw pairs. */
@@ -220,6 +225,7 @@ static BrookVkQuadPass *quad_pass_create(VkPhysicalDevice physical,VkDevice devi
     if((tiling&sampled)!=sampled || (tiling&needed)!=needed)return NULL;
     BrookVkQuadPass *p=calloc(1,sizeof(*p));if(!p)return NULL;
     p->atlas.pin=p->optimalTarget.pin=p->outputPin=-1;
+    p->rainTune[0]=p->rainTune[1]=p->rainTune[2]=0x40404040u;p->rainTune[3]=0x40u;
     p->optimalOutput=optimalOutput;
     p->physical=physical;p->device=device;p->queue=queue;p->family=family;
     for(unsigned i=0;i<QUAD_CACHE_SLOTS;++i)p->cache[i].pin=-1;
@@ -488,6 +494,10 @@ void brook_vk_quad_pass_set_rain(BrookVkQuadPass *p,float time,float intensity){
 }
 float brook_vk_quad_pass_rain_applied(const BrookVkQuadPass *p){
     return p?p->rainDraw:0.0f;
+}
+
+void brook_vk_quad_pass_set_rain_tune(BrookVkQuadPass *p,const uint32_t words[4]){
+    if(p)memcpy(p->rainTune,words,sizeof(p->rainTune));
 }
 
 void brook_vk_quad_pass_set_modifiers(BrookVkQuadPass *p,int enabled){if(p)p->modifiers=enabled!=0;}
@@ -818,20 +828,31 @@ static struct QuadPush quad_layer_push(const uint32_t *scene,const uint32_t *l,s
         ((l[16]&BROOK_VK_STRAIGHT_ALPHA)?QUAD_MODE_STRAIGHT:0u)|
         ((l[16]&BROOK_VK_OPAQUE_SOURCE)?QUAD_MODE_OPAQUE:0u)|mode|fetch_mode(l)};
 }
+/* Two screen coordinates in one word (each clamped to 0..65535). */
+static int32_t quad_pack16(int32_t lo,int32_t hi)
+{
+    const uint32_t a=lo<0?0u:lo>65535?65535u:(uint32_t)lo,b=hi<0?0u:hi>65535?65535u:(uint32_t)hi;
+    return (int32_t)(a|b<<16);
+}
 static void quad_draw_rect(BrookVkQuadPass *p,const uint32_t *scene,const uint32_t *l,struct QuadRect rect,
                            unsigned kind,const struct QuadBackdropTile *glass)
 {
     const int blending=kind==QUAD_KIND_STRAIGHT || kind==QUAD_KIND_PREMULTIPLIED;
     const int exact=glass || !p->fixedBlend;
+    /* Bits 16-23 of a glass draw's mode carry the rain's thirteenth tuning byte (quad.frag rain_tune). */
     struct QuadGlassPush push={.quad=quad_layer_push(scene,l,rect,
         (kind==QUAD_KIND_OVER_ZERO?QUAD_MODE_OVER_ZERO:0u)|((blending && exact) || glass?QUAD_MODE_READ:0u)|
         (glass && glass->rainMist?QUAD_MODE_RAIN_MIST:0u)|
         (glass && glass->bodyIndex?QUAD_MODE_BODY:0u)|
-        (glass && p->rainDraw>0.0f?QUAD_MODE_ATLAS_RAIN_VIEW:0u)),
-        .screen=glass?glass->capture:(struct QuadRect){0},
+        (glass && p->rainDraw>0.0f?QUAD_MODE_ATLAS_RAIN_VIEW:0u)|
+        (glass?(p->rainTune[3]&255u)<<16:0u)),
+        .rainTune={glass?p->rainTune[0]:0u,glass?p->rainTune[1]:0u},
+        .screen=glass?(struct QuadRect){glass->capture.x0,glass->capture.y0,
+            quad_pack16(glass->screen.x0,glass->screen.x1),quad_pack16(glass->screen.y0,glass->screen.y1)}:(struct QuadRect){0},
         .atlas=glass?atlas_level_rect(glass,QUAD_BACKDROP_FINAL):(struct QuadRect){0},
         .radius=glass?1u<<(glass->base+QUAD_BACKDROP_FINAL):0u,
-        .rainTime=glass?p->rainTime:0.0f,.rainIntensity=glass && !glass->rainDisabled?p->rainDraw:0.0f};
+        .rainTime=glass?p->rainTime:0.0f,.rainIntensity=glass && !glass->rainDisabled?p->rainDraw:0.0f,
+        .rainTuneC=glass?p->rainTune[2]:0u};
     if(glass && glass->bodyIndex)push.quad.opacity=glass->bodyOpacity;
     vkCmdPushConstants(p->command,p->layout,VK_SHADER_STAGE_VERTEX_BIT|VK_SHADER_STAGE_FRAGMENT_BIT,
         0,sizeof(push),&push);

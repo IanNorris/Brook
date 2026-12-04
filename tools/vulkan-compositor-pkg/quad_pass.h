@@ -83,6 +83,9 @@ int brook_vk_quad_pass_enable_backdrop(BrookVkQuadPass *);
 void brook_vk_quad_pass_set_rain(BrookVkQuadPass *,float time,float intensity);
 /* Intensity bound to the shaders in the last accepted submit. */
 float brook_vk_quad_pass_rain_applied(const BrookVkQuadPass *);
+/* The rain's tuning bytes (glass_rain.h glass_rain_tune_pack): four words,
+ * 0x40404040 thrice and 0x40 for the built-in look (the default). */
+void brook_vk_quad_pass_set_rain_tune(BrookVkQuadPass *,const uint32_t words[4]);
 /* Optional CPU-readable snapshot with the same stride and offset as its
  * buffer. A nonzero version stays unchanged only while the contents do.
  * The caller keeps the pixels stable until GPU completion. */
