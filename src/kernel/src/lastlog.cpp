@@ -26,8 +26,11 @@
 #include "process.h"
 #include "scheduler.h"
 #include "serial.h"
+#include "shell_service.h"
 #include "shutdown.h"
+#include "spinlock.h"
 #include "string.h"
+#include "tpm.h"
 #include "vfs.h"
 #include "writable_desktop.h"
 
@@ -60,7 +63,8 @@ char g_text[LastLogPayloadMax];
 uint8_t g_previous[LastLogFileBytes];
 LastLogRecord g_previousRecord;
 bool g_previousPublished;          // release-published after g_previous is filled
-char g_bootId[33];
+char g_fallbackBootId[33];
+SpinLock g_bootIdLock;
 
 bool g_enabled = true;
 bool g_flushRequested;
@@ -77,17 +81,19 @@ uint64_t g_lastCensus = ~uint64_t(0);
 // The bridge boot epoch once a bridge has established one (hw_attach);
 // before that a random per-boot nonce, so records from different boots
 // are still distinguishable.
-void RefreshBootId()
+void CopyFallbackBootId(char (&out)[33])
 {
-    char epoch[33];
-    DebugEpochCopy(epoch);
-    if (strcmp(epoch, "00000000000000000000000000000000")) { memcpy(g_bootId, epoch, sizeof(epoch)); return; }
-    if (g_bootId[0]) return;
-    const char* hex = "0123456789abcdef";
-    uint64_t parts[2];
-    for (uint64_t& part : parts) if (!RdrandU64(&part)) part = SoftRandU64();
-    for (uint32_t i = 0; i < 32; ++i) g_bootId[i] = hex[(parts[i / 16] >> (4 * (i % 16))) & 15];
-    g_bootId[32] = 0;
+    SpinLockAcquire(&g_bootIdLock);
+    if (!g_fallbackBootId[0]) {
+        const char* hex = "0123456789abcdef";
+        uint64_t parts[2];
+        for (uint64_t& part : parts) if (!RdrandU64(&part)) part = SoftRandU64();
+        if (!parts[0] && !parts[1]) parts[0] = 1;
+        for (uint32_t i = 0; i < 32; ++i)
+            g_fallbackBootId[i] = hex[(parts[i / 16] >> (4 * (i % 16))) & 15];
+    }
+    memcpy(out, g_fallbackBootId, sizeof(out));
+    SpinLockRelease(&g_bootIdLock);
 }
 
 bool PersistentStoreMounted()
@@ -144,7 +150,6 @@ int WriteWhole(const char* path, const uint8_t* data, bool create)
 
 int Prepare()
 {
-    RefreshBootId();
     for (const char* dir : kDirectories) {
         const int r = VfsMkdir(dir, 0755);
         if (r && r != -17) return r;
@@ -182,8 +187,9 @@ int WriteRecord()
 {
     CompatText t(g_text, sizeof(g_text));
     const uint64_t serial = SerialTailTotal();
-    RefreshBootId();
-    t.str("brook lastlog v1 boot="); t.str(g_bootId);
+    char boot[33]{};
+    LastLogCopyBootId(boot);
+    t.str("brook lastlog v1 boot="); t.str(boot);
     t.str(" seq="); t.num(g_sequence);
     t.str(" uptime_ms="); t.num(ApicTickCount());
     t.str(" serial_bytes="); t.num(serial);
@@ -199,7 +205,7 @@ int WriteRecord()
     uint32_t bytes = t.used + SerialTailSnapshot(g_text + t.used, sizeof(g_text) - t.used);
     if (bytes > LastLogPayloadMax) bytes = LastLogPayloadMax;
 
-    LastLogEncode(g_file, g_sequence, g_bootId, reinterpret_cast<const uint8_t*>(g_text), bytes);
+    LastLogEncode(g_file, g_sequence, boot, reinterpret_cast<const uint8_t*>(g_text), bytes);
     const int r = WriteWhole(kSlots[LastLogSlotFor(g_sequence)], g_file, false);
     if (r) {
         // Retry the same sequence and slot: the other slot keeps the last
@@ -219,12 +225,20 @@ int WriteRecord()
 void LastLogThread(void*)
 {
     uint32_t waitedMs = LastLogIntervalMs;
+    bool tpmReplay = false;
     for (;;) {
         SchedulerSleepMs(250);
         waitedMs += 250;
         if (ShutdownBegun()) {
             StoreState(State::Stopped);
             continue;
+        }
+        if (!tpmReplay && ShellServiceTaskbarReady()) {
+            char boot[33]{};
+            LastLogCopyBootId(boot);
+            TpmReplayBootDiscovery(boot);
+            LastLogRequestFlush();
+            tpmReplay = true;
         }
         const bool flush = __atomic_exchange_n(&g_flushRequested, false, __ATOMIC_ACQ_REL);
         if (!flush && (waitedMs < LastLogIntervalMs || !__atomic_load_n(&g_enabled, __ATOMIC_ACQUIRE)))
@@ -297,6 +311,19 @@ void LastLogRequestFlush()
     __atomic_store_n(&g_flushRequested, true, __ATOMIC_RELEASE);
 }
 
+void LastLogCopyBootId(char (&out)[33])
+{
+    DebugEpochCopy(out);
+    if (!strcmp(out, "00000000000000000000000000000000")) CopyFallbackBootId(out);
+}
+
+bool LastLogPreviousBootId(char (&out)[33])
+{
+    if (!__atomic_load_n(&g_previousPublished, __ATOMIC_ACQUIRE)) return false;
+    memcpy(out, g_previousRecord.bootId, sizeof(out));
+    return true;
+}
+
 bool LastLogHandleCommand(const char* cmd)
 {
     auto prefix = [cmd](const char* p) { uint32_t i = 0; for (; p[i]; ++i) if (cmd[i] != p[i]) return false; return true; };
@@ -343,7 +370,9 @@ bool LastLogHandleCommand(const char* cmd)
     Reply r;
     r.text("{\"lastlog_api\":1,\"enabled\":"); r.text(__atomic_load_n(&g_enabled, __ATOMIC_ACQUIRE) ? "true" : "false");
     r.text(",\"state\":"); r.quoted(StateName(state));
-    r.text(",\"boot_id\":"); r.quoted(g_bootId);
+    char boot[33]{};
+    LastLogCopyBootId(boot);
+    r.text(",\"boot_id\":"); r.quoted(boot);
     r.text(",\"slots\":[\""); r.text(kSlots[0]); r.text("\",\""); r.text(kSlots[1]); r.text("\"]");
     r.text(","); r.field("interval_ms", LastLogIntervalMs);
     r.text(","); r.field("next_sequence", g_sequence);

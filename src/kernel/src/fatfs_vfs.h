@@ -24,6 +24,8 @@ int FatFsAcceptLegacyBootTrial(uint8_t pdrv, Device* device, uint64_t revision);
 int FatFsSetBootStickTrialKeep(uint8_t pdrv, Device* device, bool rearm);
 struct BootModuleFailureRecord;
 int FatFsRecordBootModuleFailure(uint8_t pdrv, Device* device, const BootModuleFailureRecord& record);
+struct TpmShutdownLog;
+int FatFsRecordTpmShutdown(uint8_t pdrv, Device* device, const TpmShutdownLog& record);
 int FatFsApproveBootCatalogEntry(uint8_t pdrv, Device* device, const BrookBootCatalogEntry& entry,
                                uint64_t date, uint32_t platform);
 int FatFsSetBootCatalogTrialKeep(uint8_t pdrv, Device* device, uint64_t id, uint64_t token, bool rearm);

@@ -26,6 +26,7 @@
 #include "mount_namespace.h"
 #include "serial.h"
 #include "rtc.h"
+#include "tpm_shutdown_log.h"
 #include "sync/kmutex.h"
 #include "kprintf.h"
 #include "fatfs_glue.h"
@@ -958,6 +959,44 @@ int BootStickRecordModuleFailure(const BootModuleFailureRecord& record) {
     });
     KMutexUnlock(&g_lock);
     return result;
+}
+
+int BootStickRecordTpmShutdown(const TpmShutdownLog& record) {
+    if (!DeviceFinalSyncOwner()) return -19;
+    if (!KMutexTryLock(&g_lock)) return -16;
+    const int result = WithPrivateFeatureEsp([&](uint8_t drive, Device* partition) {
+        return FatFsRecordTpmShutdown(drive, partition, record);
+    }, true);
+    KMutexUnlock(&g_lock);
+    return result;
+}
+
+bool BootStickReadTpmShutdown(TpmShutdownLog& record) {
+    record = {};
+    if (!g_enabled || !g_stickPresent || !KMutexTryLock(&g_lock)) return false;
+    if (g_armed || ArmLocked(BROOK_BOOT_STICK_RO)) {
+        KMutexUnlock(&g_lock);
+        return false;
+    }
+    TpmShutdownLog slots[2]{};
+    const char* const paths[] = {
+        BROOK_BOOT_STICK_MOUNT "/TPMSD0.BIN",
+        BROOK_BOOT_STICK_MOUNT "/TPMSD1.BIN"
+    };
+    for (unsigned slot = 0; slot < 2; ++slot) {
+        auto* file = VfsOpen(paths[slot], VFS_O_STREAM);
+        if (!file) continue;
+        uint8_t bytes[TpmShutdownLogBytes + 1]{};
+        uint64_t offset = 0;
+        const int count = VfsRead(file, bytes, sizeof(bytes), &offset);
+        VfsRelease(file);
+        if (count >= 0) slots[slot] = TpmShutdownLogDecode(bytes, unsigned(count));
+    }
+    const int newest = TpmShutdownLogNewest(slots);
+    const bool ready = !DisarmLocked() && newest >= 0;
+    if (ready) record = slots[newest];
+    KMutexUnlock(&g_lock);
+    return ready;
 }
 
 bool BootStickReadTrialPrevious(char (&out)[48]) {

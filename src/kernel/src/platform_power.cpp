@@ -2,9 +2,13 @@
 #include "apic.h"
 #if !defined(BROOK_HOST_TEST)
 #include "boot_features.h"
+#include "boot_stick.h"
 #include "intel_bdw_scanout_target.h"
+#include "lastlog.h"
+#include "rtc.h"
 #include "scheduler.h"
 #include "tpm.h"
+#include "tpm_shutdown_log.h"
 #include "tsc_clock.h"
 #endif
 #include "acpi.h"
@@ -157,13 +161,9 @@ extern "C" void PlatformPowerExtendResetWatchdog(uint32_t ms){
 }
 namespace {
 #if !defined(BROOK_HOST_TEST)
-void RunOrderlyTpm(bool restart) {
+void RunOrderlyTpm() {
     if(!orderlyTpmEnabled) {
         KPrintf("tpm: Shutdown(CLEAR) rc=none lockoutCounter before=unavailable status=disabled\n");
-        return;
-    }
-    if(restart && !PlatformPowerReserveTpmWatchdog(resetDeadline,ApicTickCount())) {
-        KPrintf("tpm: Shutdown(CLEAR) rc=none lockoutCounter before=unavailable status=watchdog\n");
         return;
     }
     const auto result=TpmShutdownClear();
@@ -182,14 +182,21 @@ void RunOrderlyTpm(bool restart) {
     } else {
         KPrintf("tpm: Shutdown(CLEAR) rc=none lockoutCounter before=unavailable status=%s\n",status);
     }
+    TpmShutdownLog record{};
+    record.timestamp = RtcNow();
+    record.transport = TpmDiscoveredTransport();
+    record.attempt = result;
+    LastLogCopyBootId(record.bootId);
+    const int logged = BootStickRecordTpmShutdown(record);
+    KPrintf("tpm: final shutdown log boot=%s verified=%u error=%d\n", record.bootId, logged == 0, logged);
 }
 #endif
-void FinishOrderlyTpm(bool restart) {
+void FinishOrderlyTpm() {
 #if !defined(BROOK_HOST_TEST)
     // A returned firmware write can leave the kernel available, but a TPM
     // shutdown cannot be repeated until the next firmware Startup.
     if(__atomic_exchange_n(&orderlyTpmFinished,true,__ATOMIC_ACQ_REL))return;
-    RunOrderlyTpm(restart);
+    RunOrderlyTpm();
     // The UART's normal BSP timer owns deferred output. Let it transmit
     // this result before the impending reset, without starting a second
     // writer or waiting indefinitely for an absent UART or backlog.
@@ -200,15 +207,19 @@ void FinishOrderlyTpm(bool restart) {
         if (now<start || now-start>=45'000'000) break;
         SchedulerSleepMs(1);
     }
-#else
-    (void)restart;
 #endif
 }
 bool IssuePower(bool restart,bool forceWarm,bool orderly) {
-    // Stop device DMA first: a reset that lands while xHCI/NIC bus masters
-    // are running has been seen to hang the desktop firmware in POST.
     const bool available=restart?(plan.CanReset() || (forceWarm && plan.CanForceEfiRestart())):plan.CanPowerOff();
+    if (orderly && available) {
+        // The caller already checked data and filesystem completion. Keep
+        // the transport alive for the diagnostic ESP record and arm the
+        // reset watchdog only once that final checked I/O has returned.
+        __atomic_store_n(&resetDeadline, 0, __ATOMIC_RELEASE);
+        FinishOrderlyTpm();
+    }
     if(available) {
+        // A reset with active xHCI/NIC bus masters can hang firmware POST.
         if(restart && plan.CanReset())__atomic_store_n(&resetDeadline,ApicTickCount()+5000,__ATOMIC_RELEASE);
         const unsigned hooks=PlatformPowerRunQuiesce();
         SerialPrintf("power: %u quiesce hook%s ran before %s\n",hooks,hooks==1?"":"s",restart?"reset":"power-off");
@@ -218,7 +229,6 @@ bool IssuePower(bool restart,bool forceWarm,bool orderly) {
     // (possibly recovery) kernel; a no-op unless a flip path was activated.
     BdwScanoutPanicRestore();
 #endif
-    if(orderly && available)FinishOrderlyTpm(restart);
     const PowerIo io{nullptr, Write8, Write16,
 #if !defined(BROOK_HOST_TEST)
                      EfiTestOff, Read16, EfiWarmRestart
@@ -236,7 +246,7 @@ bool PlatformPowerIssueOrderly(bool restart) {
     return IssuePower(restart,false,true);
 }
 void PlatformPowerPrepareManualOff() {
-    if(!plan.CanPowerOff())FinishOrderlyTpm(false);
+    if(!plan.CanPowerOff())FinishOrderlyTpm();
 }
 #if !defined(BROOK_HOST_TEST)
 void PlatformPowerSetEfiCandidate(const BootProtocol* boot){

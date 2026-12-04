@@ -5,9 +5,74 @@
 #include "tpm_crb.h"
 #include "tpm_deadline.h"
 #include "tpm_fifo.h"
+#include "tpm_shutdown_log.h"
 
 using namespace brook;
 using namespace brook::tpm;
+
+static void TestShutdownLog() {
+    struct Io {
+        uint8_t media[2][TpmShutdownLogBytes]{};
+        unsigned calls = 0, fail = 0;
+        bool Write(unsigned slot, const uint8_t (&bytes)[TpmShutdownLogBytes]) {
+            assert(++calls == 1);
+            memcpy(media[slot], bytes, fail == 1 ? sizeof(bytes) / 2 : sizeof(bytes));
+            return fail != 1;
+        }
+        bool Flush() { assert(++calls == 2); return fail != 2; }
+        bool Read(unsigned slot, uint8_t (&bytes)[TpmShutdownLogBytes]) {
+            assert(++calls == 3);
+            memcpy(bytes, media[slot], sizeof(bytes));
+            if (fail == 4) bytes[92] ^= 1;
+            return fail != 3;
+        }
+    };
+    constexpr char boot1[] = "123456789abcdef0123456789abcdef0";
+    constexpr char boot2[] = "223456789abcdef0123456789abcdef0";
+    constexpr char boot3[] = "323456789abcdef0123456789abcdef0";
+    constexpr char unknown[33]{};
+    TpmShutdownLog record{};
+    memcpy(record.bootId, boot1, sizeof(boot1));
+    record.timestamp = 1796358300;
+    record.transport = TpmTransport::Crb;
+    record.attempt = {TpmResult::Success, 0, {31, true}, {true, 0x83, 1, 2, 0, 0}};
+    Io seed;
+    TpmShutdownLog slots[2]{};
+    assert(TpmShutdownLogNewest(slots) == -1);
+    assert(TpmShutdownLogCommit(seed, record, slots) == 0 && seed.calls == 3);
+    slots[0] = TpmShutdownLogDecode(seed.media[0], sizeof(seed.media[0]));
+    assert(slots[0].sequence == 1 && slots[0].timestamp == record.timestamp);
+    assert(slots[0].attempt.finalCrb.valid && slots[0].attempt.finalCrb.localState == 0x83);
+    assert(slots[0].attempt.previousLockoutCounter.valid && slots[0].attempt.previousLockoutCounter.value == 31);
+    assert(TpmShutdownLogAssociate(slots[0], boot2, boot1) == TpmShutdownAssociation::PreviousBoot);
+    assert(TpmShutdownLogAssociate(slots[0], boot2, unknown) == TpmShutdownAssociation::Unknown);
+    assert(TpmShutdownLogAssociate(slots[0], boot2, boot3) == TpmShutdownAssociation::Reject);
+    assert(TpmShutdownLogAssociate(slots[0], boot1, unknown) == TpmShutdownAssociation::Reject);
+    assert(!TpmShutdownLogDecode(seed.media[0], sizeof(seed.media[0])-1).sequence);
+    uint8_t future[TpmShutdownLogBytes];
+    memcpy(future, seed.media[0], sizeof(future));
+    PanicJournalPut32(future + 8, 2);
+    PanicJournalPut32(future + 96, PanicJournalCrc(future, 96));
+    assert(!TpmShutdownLogDecode(future, sizeof(future)).sequence);
+    memcpy(record.bootId, boot2, sizeof(boot2));
+    record.attempt = {TpmResult::Timeout, 0, {}, {true, 0x82, 1, 0, 1, 0}};
+    for (unsigned fail : {1u, 2u, 3u, 4u}) {
+        Io failed = seed;
+        failed.calls = 0;
+        failed.fail = fail;
+        assert(TpmShutdownLogCommit(failed, record, slots) == -5);
+        assert(failed.calls == (fail < 3 ? fail : 3));
+        assert(!memcmp(seed.media[0], failed.media[0], sizeof(seed.media[0])));
+        if (fail == 1) assert(!TpmShutdownLogDecode(failed.media[1], sizeof(failed.media[1])).sequence);
+    }
+    seed.calls = 0;
+    assert(!TpmShutdownLogCommit(seed, record, slots));
+    slots[1] = TpmShutdownLogDecode(seed.media[1], sizeof(seed.media[1]));
+    assert(TpmShutdownLogNewest(slots) == 1 && slots[1].sequence == 2);
+    assert(slots[1].attempt.result == TpmResult::Timeout && slots[1].attempt.finalCrb.start == 1);
+    slots[0].sequence = 2;
+    assert(TpmShutdownLogNewest(slots) == -1 && TpmShutdownLogCommit(seed, record, slots) == -22);
+}
 
 static void TestCrbFirmwareLocality() {
     using namespace brook::tpm::crb;
@@ -33,16 +98,19 @@ static void TestCrbFirmwareLocality() {
         assert(claim() == TpmResult::Busy && !requested && writes == 1);
         regs[offset / 4] = existing;
     }
-    regs[Status / 4] = 0; // Command reception/completion is not Idle.
-    assert(claim() == TpmResult::Busy && !requested && writes == 1);
+    regs[Status / 4] = 0; // Inherited Ready/Reception or Completion.
+    assert(claim() == TpmResult::Success && requested && writes == 2);
+    regs[LocalStatus / 4] = Granted | 4; // Unknown status is not a clean grant.
+    assert(claim() == TpmResult::Busy && !requested && writes == 2);
+    regs[LocalStatus / 4] = Granted;
     regs[Status / 4] = IdleStatus;
     canWrite = false;
-    assert(claim() == TpmResult::Timeout && !requested && writes == 1);
+    assert(claim() == TpmResult::Timeout && !requested && writes == 2);
     canWrite = true;
     acknowledge = false;
-    assert(claim() == TpmResult::Timeout && requested && writes == 2);
+    assert(claim() == TpmResult::Timeout && requested && writes == 3);
     regs[LocalState / 4] = InvalidRead;
-    assert(claim() == TpmResult::InterfaceError && !requested && writes == 2);
+    assert(claim() == TpmResult::InterfaceError && !requested && writes == 3);
 }
 
 static void TestFifoFirmwareLocality() {
@@ -86,12 +154,16 @@ static void TestCrbHandshakes() {
     using namespace brook::tpm::crb;
     struct Device {
         uint32_t capability = 1u << 9;  // Advertised idle bypass, actual Idle state.
-        uint32_t request = 0, status = IdleStatus, cancel = 1;
+        uint32_t request = 0, status = IdleStatus, cancel = 1, start = 0;
+        uint32_t localState = LocalValid | LocalAssigned, localStatus = Granted;
         uint32_t readyWrites = 0, idleWrites = 0, cancelClears = 0, invokes = 0;
         uint64_t now = 1, due = 0, delay = 120'000'000;
         uint32_t Read(uint32_t offset) const {
             if (offset == Request) return request;
             if (offset == Status) return status;
+            if (offset == Start) return start;
+            if (offset == LocalState) return localState;
+            if (offset == LocalStatus) return localStatus;
             assert(offset == Cancel);
             return cancel;
         }
@@ -137,18 +209,35 @@ static void TestCrbHandshakes() {
     uint8_t command[GetBytes]{}, shutdown[ShutdownBytes]{}, reply[HeaderBytes]{};
     MakeGet(command, Property::LockoutCounter);
     MakeShutdown(shutdown);
+    auto transition = [&](uint32_t request) { return Transition(read, write, wait, request); };
     for (uint32_t i = 0; i < 2; ++i) {
-        assert(Transition(read, write, wait, CmdReady));
+        // First firmware left Idle, then simulate an inherited Ready state.
+        if (i) device.status = 0;
+        assert(PrepareCommand(read, transition) == TpmResult::Success);
         assert(ClearStaleCancel(read, write));
         if (!i) device.Invoke(command, sizeof(command), reply);
         else device.Invoke(shutdown, sizeof(shutdown), reply);
         assert(Transition(read, write, wait, GoIdle));
     }
-    assert(device.readyWrites == 2 && device.idleWrites == 2 &&
+    assert(device.readyWrites == 2 && device.idleWrites == 3 &&
            device.cancelClears == 1 && device.invokes == 2 && device.status == IdleStatus);
+    device.status = 0;
+    device.start = 1;
+    assert(PrepareCommand(read, transition) == TpmResult::Busy);
+    device.start = 0;
+    device.request = CmdReady;
+    assert(PrepareCommand(read, transition) == TpmResult::Busy);
+    device.request = 0;
+    device.localState |= 4;
+    assert(PrepareCommand(read, transition) == TpmResult::Busy);
+    device.localState &= ~4u;
+    device.status = Fatal;
+    assert(PrepareCommand(read, transition) == TpmResult::Busy);
+    assert(device.idleWrites == 3 && device.readyWrites == 2);
+    device.status = 0;
     device.delay = 250'000'000;
-    assert(!Transition(read, write, wait, CmdReady));
-    assert(device.invokes == 2);
+    assert(PrepareCommand(read, transition) == TpmResult::Timeout);
+    assert(device.idleWrites == 4 && device.readyWrites == 2 && device.invokes == 2);
 }
 
 static void TestBoundedDeadlineAndFinalStep() {
@@ -183,6 +272,7 @@ static void TestBoundedDeadlineAndFinalStep() {
 }
 
 int main() {
+    TestShutdownLog();
     TestCrbFirmwareLocality();
     TestFifoFirmwareLocality();
     TestCrbHandshakes();

@@ -32,6 +32,8 @@
 #include "ssd_install_qemu.h"
 #include "acpi.h"
 #include "tpm.h"
+#include "tpm_shutdown_log.h"
+#include "lastlog.h"
 #include "boot_resource_map.h"
 #include "memory/physical_memory.h"
 #include "hw_inventory.h"
@@ -2570,6 +2572,43 @@ bool DebugHardwareHandleCommand(const char* command,uint32_t length){
         property("max_auth_fail", info.maxAuthFail);
         property("lockout_interval", info.lockoutInterval);
         property("lockout_recovery", info.lockoutRecovery);
+        auto crb = [&](const TpmCrbSnapshot& sample) {
+            if (!sample.valid) { r.text("null"); return; }
+            r.text("{"); r.field("local_state", sample.localState);
+            r.text(","); r.field("local_status", sample.localStatus);
+            r.text(","); r.field("status", sample.status);
+            r.text(","); r.field("start", sample.start);
+            r.text(","); r.field("request", sample.request);
+            r.text("}");
+        };
+        r.text(",\"initial_crb\":"); crb(info.initialCrb);
+        r.text(",\"last_shutdown\":");
+        TpmShutdownLog previous{};
+        char current[33]{}, anchor[33]{};
+        DebugEpochCopy(current);
+        (void)LastLogPreviousBootId(anchor);
+        auto association = TpmShutdownAssociation::Reject;
+        if (info.result != TpmResult::Quiesced && BootStickReadTpmShutdown(previous))
+            association = TpmShutdownLogAssociate(previous, current, anchor);
+        if (association == TpmShutdownAssociation::Reject) {
+            r.text("null");
+        } else {
+            r.text("{\"version\":1,"); r.field("sequence", previous.sequence);
+            r.text(",\"boot_id\":"); r.quoted(previous.bootId);
+            r.text(",\"previous_boot_match\":");
+            r.text(association == TpmShutdownAssociation::PreviousBoot ? "true" : "null");
+            r.text(",\"unix_seconds\":");
+            if (previous.timestamp) r.number(previous.timestamp); else r.text("null");
+            r.text(",\"transport\":"); r.quoted(TpmTransportName(previous.transport));
+            r.text(",\"status\":"); r.quoted(TpmResultName(previous.attempt.result));
+            r.text(",\"tpm_rc\":");
+            if (previous.attempt.result == TpmResult::Success ||
+                previous.attempt.result == TpmResult::DeviceError) r.number(previous.attempt.tpmRc);
+            else r.text("null");
+            property("cached_lockout_counter_before", previous.attempt.previousLockoutCounter);
+            r.text(",\"final_crb\":"); crb(previous.attempt.finalCrb);
+            r.text("}");
+        }
         r.text("}\n"); r.send(); return true;
     }
     constexpr char hardLockupPrefix[] = "bridge hardware hard-lockup last ";

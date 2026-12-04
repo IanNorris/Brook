@@ -11,6 +11,9 @@ bool BootStickModuleFailureReadable();
 struct BootModuleFailureRecord;
 int BootStickRecordModuleFailure(const BootModuleFailureRecord& record);
 bool BootStickReadTrialPrevious(char (&out)[48]);
+struct TpmShutdownLog;
+bool BootStickReadTpmShutdown(TpmShutdownLog& record);
+int BootStickRecordTpmShutdown(const TpmShutdownLog& record);
 int BootStickSetTrialKeep(bool rearm);
 namespace features { struct Journal; struct TrialState; enum class Origin; }
 int BootStickCommitFeatureKeep(const features::Journal& expected, const features::TrialState& kept,

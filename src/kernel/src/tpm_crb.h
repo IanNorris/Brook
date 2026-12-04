@@ -16,7 +16,12 @@ bool LocalityZeroGranted(Read read) {
     const uint32_t state = read(LocalState);
     const uint32_t status = read(LocalStatus);
     return (state & (LocalValid | LocalAssigned | ActiveLocality)) == (LocalValid | LocalAssigned) &&
-           status != InvalidRead && (status & (Granted | Seized)) == Granted;
+           status == Granted;
+}
+
+template<class Read>
+bool QuiescentControl(Read read, uint32_t status) {
+    return (status == 0 || status == IdleStatus) && read(Start) == 0 && read(Request) == 0;
 }
 
 template<class Read, class Write, class Before, class Wait>
@@ -26,11 +31,9 @@ TpmResult ClaimLocalityZero(Read read, Write write, Before before, Wait wait, bo
     if (state == InvalidRead || !(state & LocalValid)) return TpmResult::InterfaceError;
     if (state & LocalAssigned) {
         if (!LocalityZeroGranted(read)) return TpmResult::Busy;
-        // EFI may leave its completed boot exchange idle with locality 0
-        // still granted. Renew that grant only on a quiescent control area.
-        const uint32_t status = read(Status);
-        if (status == InvalidRead || (status & (Fatal | IdleStatus)) != IdleStatus ||
-            read(Start) != 0 || read(Request) != 0) return TpmResult::Busy;
+        // Firmware can retain locality zero in Idle, Ready/Reception, or
+        // Completion. Renew only with no executing command or pending request.
+        if (!QuiescentControl(read, read(Status))) return TpmResult::Busy;
     }
     if (!before()) return TpmResult::Timeout;
     write(LocalControl, RequestAccess);
@@ -42,12 +45,28 @@ TpmResult ClaimLocalityZero(Read read, Write write, Before before, Wait wait, bo
 // Brook transaction explicitly starts at Idle and returns to Idle.
 template<class Read, class Write, class Wait>
 bool Transition(Read read, Write write, Wait wait, uint32_t request) {
+    const uint32_t status = read(Status);
+    if (!LocalityZeroGranted(read) || !QuiescentControl(read, status)) return false;
+    if (request == GoIdle && status == IdleStatus) return true;
+    if (status != (request == GoIdle ? 0u : IdleStatus)) return false;
     write(Request, request);
     return wait([&] {
-        const uint32_t current = read(Status);
-        const uint32_t idle = request == GoIdle ? IdleStatus : 0;
-        return current != InvalidRead && (current & (Fatal | IdleStatus)) == idle && read(Request) == 0;
+        const uint32_t after = request == GoIdle ? IdleStatus : 0;
+        return LocalityZeroGranted(read) && read(Status) == after &&
+               read(Start) == 0 && read(Request) == 0;
     });
+}
+
+// Idle clear with START clear does not distinguish Reception from
+// Completion. PTP permits goIdle from both. Require the Idle acknowledgement
+// before issuing cmdReady so that no command is sent into inherited state.
+template<class Read, class TransitionRequest>
+TpmResult PrepareCommand(Read read, TransitionRequest transition) {
+    const uint32_t status = read(Status);
+    if (!LocalityZeroGranted(read) || !QuiescentControl(read, status))
+        return TpmResult::Busy;
+    if (status == 0 && !transition(GoIdle)) return TpmResult::Timeout;
+    return transition(CmdReady) ? TpmResult::Success : TpmResult::Timeout;
 }
 
 template<class Read, class Write>

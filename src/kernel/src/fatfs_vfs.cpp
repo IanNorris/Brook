@@ -8,6 +8,7 @@
 #include "../../shared/update/feature_flag_journal_io.h"
 #include "../../shared/update/feature_flag_history.h"
 #include "panic_journal.h"
+#include "tpm_shutdown_log.h"
 #if defined(BROOK_SSD_GUARD_CHECK)
 #include "guard_fat_profile.h"
 #endif
@@ -1535,6 +1536,44 @@ int FatFsRecordBootModuleFailure(uint8_t pdrv, Device* device, const BootModuleF
         return PrivateCatalogWrite(path, bytes, sizeof(record)) && FeatureFatJournal::Flush(&files) &&
             PrivateBootReadSmall(path, check, sizeof(check), count) == FR_OK &&
             count == sizeof(record) && !memcmp(bytes, check, sizeof(record)) ? 0 : -FVFS_EIO;
+    });
+}
+
+int FatFsRecordTpmShutdown(uint8_t pdrv, Device* device, const TpmShutdownLog& record) {
+    if (pdrv >= FF_VOLUMES || pdrv > 9) return -FVFS_EINVAL;
+    return WithPrivateFeatureFat(pdrv, device, [&](FeatureFatJournal& files) {
+        struct Io {
+            FeatureFatJournal& files;
+            void Path(char (&path)[14], unsigned slot) const {
+                path[0] += files.drive;
+                path[8] += slot;
+            }
+            bool Write(unsigned slot, const uint8_t (&bytes)[TpmShutdownLogBytes]) {
+                char path[14] = "0:/TPMSD0.BIN";
+                Path(path, slot);
+                return PrivateCatalogWrite(path, bytes, sizeof(bytes));
+            }
+            bool Flush() { return FeatureFatJournal::Flush(&files); }
+            bool Read(unsigned slot, uint8_t (&bytes)[TpmShutdownLogBytes]) {
+                char path[14] = "0:/TPMSD0.BIN";
+                Path(path, slot);
+                UINT count = 0;
+                return PrivateBootReadSmall(path, bytes, sizeof(bytes), count) == FR_OK &&
+                       count == sizeof(bytes);
+            }
+        } io{files};
+        TpmShutdownLog slots[2]{};
+        for (unsigned i = 0; i < 2; ++i) {
+            char path[14] = "0:/TPMSD0.BIN";
+            io.Path(path, i);
+            uint8_t bytes[TpmShutdownLogBytes + 1]{};
+            UINT count = 0;
+            const auto read = PrivateBootReadSmall(path, bytes, sizeof(bytes), count);
+            if (read == FR_NO_FILE) continue;
+            if (read != FR_OK) return -FVFS_EIO;
+            slots[i] = TpmShutdownLogDecode(bytes, count);
+        }
+        return TpmShutdownLogCommit(io, record, slots);
     });
 }
 

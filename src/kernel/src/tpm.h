@@ -16,6 +16,11 @@ struct TpmProperty {
     bool valid;
 };
 
+struct TpmCrbSnapshot {
+    bool valid = false;
+    uint32_t localState = 0, localStatus = 0, status = 0, start = 0, request = 0;
+};
+
 struct TpmInfo {
     TpmResult result = TpmResult::Absent;
     TpmTransport transport;
@@ -28,18 +33,22 @@ struct TpmInfo {
     uint16_t tcpaPlatformClass;
     TpmProperty manufacturer, firmware1, firmware2, permanent, startupClear;
     TpmProperty lockoutCounter, maxAuthFail, lockoutInterval, lockoutRecovery;
+    TpmCrbSnapshot initialCrb;
 };
 
 struct TpmShutdownResult {
     TpmResult result;
     uint32_t tpmRc;
     TpmProperty previousLockoutCounter; // Latest successful diagnostic sample, when available.
+    TpmCrbSnapshot finalCrb;
 };
 
 // Discover firmware descriptions and install bounded locality-zero mappings.
 void TpmDiscover();
+void TpmReplayBootDiscovery(const char* boot);
 TpmInfo TpmReadInfo();
 TpmShutdownResult TpmShutdownClear();
+TpmTransport TpmDiscoveredTransport();
 const char* TpmResultName(TpmResult result);
 const char* TpmTransportName(TpmTransport transport);
 

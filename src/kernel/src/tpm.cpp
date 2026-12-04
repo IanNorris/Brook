@@ -117,45 +117,76 @@ bool Buffer(uint32_t lengthReg, uint32_t addressReg, uint32_t needed, uint32_t& 
     return true;
 }
 
+TpmCrbSnapshot SnapshotCrb() {
+    if (!g_registers || g_info.transport != TpmTransport::Crb || (Read32(Interface) & 0xf) != 1)
+        return {};
+    TpmCrbSnapshot snapshot{true, Read32(LocalState), Read32(LocalStatus), Read32(Status),
+                            Read32(Start), Read32(Request)};
+    if (snapshot.localState == InvalidRead || snapshot.localStatus == InvalidRead ||
+        snapshot.status == InvalidRead || snapshot.start == InvalidRead || snapshot.request == InvalidRead)
+        return {};
+    return snapshot;
+}
+
+// Only called by the serialized direct-CRB path after its aperture and
+// interface have been admitted. Preserve one shutdown sample even if info
+// queries exhausted the boot's diagnostic allowance.
+void ReportControlFailure(const char* phase, TpmResult result, bool finalCommand) {
+    if (result != TpmResult::Busy && result != TpmResult::Timeout) return;
+    static unsigned reports;
+    if (!finalCommand && reports >= 8) return;
+    if (!finalCommand) ++reports;
+    const uint32_t localState = Read32(LocalState), localStatus = Read32(LocalStatus);
+    const uint32_t status = Read32(Status), start = Read32(Start), request = Read32(Request);
+    KPrintf("tpm: crb phase=%s result=%s LocalState=0x%x LocalStatus=0x%x Status=0x%x Start=0x%x Request=0x%x\n",
+            phase, TpmResultName(result), localState, localStatus, status, start, request);
+}
+
 TpmResult Transfer(const uint8_t* command, uint32_t count, uint8_t* response,
                    uint32_t& responseBytes, PollBudget& budget, uint64_t deadline, uint64_t acquireDeadline) {
     if ((Read32(Interface) & 0xf) != 1) return TpmResult::InterfaceError;
+    const bool finalCommand = count == tpm::ShutdownBytes;
     bool requested = false;
     const auto claim = ClaimLocalityZero(Read32, Write32, [&] { return budget.Before(acquireDeadline); },
         [&](auto predicate) { return Wait(budget, acquireDeadline, predicate); }, requested);
     if (claim != TpmResult::Success) {
         if (requested) g_uncertain = true; // A late grant must not be mistaken for a new owner.
+        ReportControlFailure("locality", claim, finalCommand);
         return claim;
     }
 
     TpmResult result = TpmResult::InterfaceError;
+    const char* phase = "prepare";
     bool prepared = false;
     const auto transition = [&](uint32_t request) {
+        phase = request == tpm::crb::GoIdle ? "normalize" : "cmd-ready";
         const uint64_t until = budget.ForPhase(deadline, tpm::CrbTransitionBudgetNs);
-        return tpm::crb::Transition(Read32, Write32,
+        return budget.Before(until) && tpm::crb::Transition(Read32, Write32,
             [&](auto predicate) { return Wait(budget, until, predicate); }, request);
     };
     uint32_t in = 0, out = 0;
     const uint32_t status = Read32(Status);
-    if (status == InvalidRead || (status & Fatal) || Read32(Start) != 0 || Read32(Request) != 0) {
+    if (!LocalityZeroGranted(Read32) || !QuiescentControl(Read32, status)) {
         g_uncertain = true;
+        result = TpmResult::Busy;
     } else if (!Buffer(CommandSize, CommandAddress, count, in) ||
                !Buffer(ResponseSizeRegister, ResponseAddress, tpm::PropertyBytes, out)) {
         result = TpmResult::Unadmitted;
     } else if (!budget.Before(deadline)) {
         result = TpmResult::Timeout;
-    } else if (!(status & IdleStatus)) {
-        result = TpmResult::Busy;
-    } else if (!transition(tpm::crb::CmdReady)) {
-        result = TpmResult::Timeout;
+    } else if ((result = PrepareCommand(Read32, transition)) != TpmResult::Success) {
         g_uncertain = true;
     } else {
+        result = TpmResult::InterfaceError;
         prepared = true;
-        if (!LocalityZeroGranted(Read32) || !tpm::crb::ClearStaleCancel(Read32, Write32)) {
+        if (!LocalityZeroGranted(Read32) || Read32(Status) != 0 ||
+            Read32(Start) != 0 || Read32(Request) != 0 ||
+            !tpm::crb::ClearStaleCancel(Read32, Write32)) {
             g_uncertain = true;
         } else if (budget.Before(deadline)) {
             for (uint32_t i = 0; i < count; ++i) Write8(in + i, command[i]);
             Write32(Start, Invoke);
+            phase = "command";
             if (!Wait(budget, deadline, [] { return Read32(Start) == 0; })) {
                 result = TpmResult::Timeout;
                 g_uncertain = true;
@@ -178,10 +209,16 @@ TpmResult Transfer(const uint8_t* command, uint32_t count, uint8_t* response,
         if (prepared && (!budget.Before(deadline) ||
             !transition(tpm::crb::GoIdle))) {
             g_uncertain = true;
-            if (result == TpmResult::Success) result = TpmResult::Timeout;
+            if (result == TpmResult::Success) {
+                result = TpmResult::Timeout;
+                phase = "cleanup";
+            } else {
+                ReportControlFailure("cleanup", TpmResult::Timeout, finalCommand);
+            }
         }
         if (!g_uncertain && LocalityZeroGranted(Read32)) Write32(LocalControl, Relinquish);
     }
+    ReportControlFailure(phase, result, finalCommand);
     return result;
 }
 } // namespace crb
@@ -352,6 +389,20 @@ void TpmDiscover() {
         g_info.localityMask = interface & fifo::CapLocality ? 0x1f : 1;
     }
     g_info.result = TpmResult::Success;
+    g_info.initialCrb = crb::SnapshotCrb();
+}
+
+void TpmReplayBootDiscovery(const char* boot) {
+    static bool replayed;
+    if (__atomic_exchange_n(&replayed, true, __ATOMIC_ACQ_REL)) return;
+    KPrintf("tpm: late discovery boot=%s TPM2=%u TCPA=%u StartMethod=%u control=0x%016lx localityMask=%x transport=%s result=%s\n",
+            boot, g_info.tpm2 ? 1u : 0u, g_info.tcpa ? 1u : 0u, g_info.startMethod,
+            g_info.controlArea, g_info.localityMask, TpmTransportName(g_info.transport),
+            TpmResultName(g_info.result));
+    const auto& snapshot = g_info.initialCrb;
+    if (snapshot.valid)
+        KPrintf("tpm: initial CRB boot=%s LocalState=0x%x LocalStatus=0x%x Status=0x%x Start=0x%x Request=0x%x\n",
+                boot, snapshot.localState, snapshot.localStatus, snapshot.status, snapshot.start, snapshot.request);
 }
 
 TpmInfo TpmReadInfo() {
@@ -397,7 +448,7 @@ TpmInfo TpmReadInfo() {
 }
 
 TpmShutdownResult TpmShutdownClear() {
-    TpmShutdownResult out{g_info.result, 0, CachedLockout()};
+    TpmShutdownResult out{g_info.result, 0, CachedLockout(), {}};
     if (!g_finalStep.Seal()) { out.result = TpmResult::Quiesced; return out; }
     if (out.result != TpmResult::Success) return out;
     PollBudget budget;
@@ -410,8 +461,12 @@ TpmShutdownResult TpmShutdownClear() {
     uint8_t command[tpm::ShutdownBytes]{};
     tpm::MakeShutdown(command);
     out.result = Command(command, sizeof(command), budget, budget.started + tpm::ServiceBudgetNs, out.tpmRc, unused);
+    if (out.result != TpmResult::Success && out.result != TpmResult::DeviceError) out.tpmRc = 0;
+    out.finalCrb = crb::SnapshotCrb();
     return out;
 }
+
+TpmTransport TpmDiscoveredTransport() { return g_info.transport; }
 
 const char* TpmResultName(TpmResult result) {
     switch (result) {
