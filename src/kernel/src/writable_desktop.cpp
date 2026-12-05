@@ -49,13 +49,13 @@ int PrepareTarget() {
     VfsPathRelease(root);return result;
 }
 struct ProfileView {
-#if defined(BROOK_SSD_AUTO_RECOVERY) || defined(BROOK_GENERIC_WRITABLE_DATA_TEST)
+#if defined(BROOK_SSD_AUTO_RECOVERY) || defined(BROOK_GENERIC_INSTALL)
     VfsPath root{};
     const void* attachment=nullptr;
 #endif
 
     int Stat(const char* path,VnodeStat* out,bool follow=true) const {
-#if defined(BROOK_SSD_AUTO_RECOVERY) || defined(BROOK_GENERIC_WRITABLE_DATA_TEST)
+#if defined(BROOK_SSD_AUTO_RECOVERY) || defined(BROOK_GENERIC_INSTALL)
         if(attachment) {
             VfsPath object{};
             int error=VfsPathResolve(root,root,path,&object,follow);
@@ -67,7 +67,7 @@ struct ProfileView {
         return follow?VfsStatPath(path,out):VfsLstatPath(path,out);
     }
     int Readlink(const char* path,char* out,uint32_t capacity) const {
-#if defined(BROOK_SSD_AUTO_RECOVERY) || defined(BROOK_GENERIC_WRITABLE_DATA_TEST)
+#if defined(BROOK_SSD_AUTO_RECOVERY) || defined(BROOK_GENERIC_INSTALL)
         if(attachment) {
             VfsPath object{};
             int error=VfsPathResolve(root,root,path,&object,false);
@@ -235,7 +235,7 @@ bool WritableDesktopPrepareDirect(WritableDesktopFailure* failure) {
     return !details.status;
 }
 WritableDesktopFailure WritableDesktopValidateDirectProfile() { return PayloadFailure(); }
-#if defined(BROOK_GENERIC_WRITABLE_DATA_TEST)
+#if defined(BROOK_GENERIC_INSTALL)
 WritableDesktopFailure WritableDesktopValidateCheckedProfile(uint64_t publication, uint8_t drive) {
     VfsPath root{}, mount{};
     int error=VfsPathRoot(&root);

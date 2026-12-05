@@ -17,7 +17,7 @@
 #include "memory/file_object.h"
 #include "memory/file_page_cache.h"
 #include "device.h"
-#if defined(BROOK_GENERIC_WRITABLE_DATA_TEST)
+#if defined(BROOK_GENERIC_INSTALL)
 #include "device_storage_policy.h"
 #endif
 #include "process.h"
@@ -213,7 +213,7 @@ static inline bool Ext2DirEntryValid(const Ext2DirEntry2* de, uint32_t pos,
 struct Ext2Mount {
     Device*  dev;
     bool      hasWriteFence;
-#if defined(BROOK_GENERIC_WRITABLE_DATA_TEST)
+#if defined(BROOK_GENERIC_INSTALL)
     bool      unpublished; // A staged checked-data backing cannot perform mutations.
     bool      checkedBacking;
 #endif
@@ -566,7 +566,7 @@ void Ext2ForceUnlockForPid(uint32_t pid)
 // ---------------------------------------------------------------------------
 
 static bool Ext2DeviceWriteFenced(const Ext2Mount* mnt) {
-#if defined(BROOK_GENERIC_WRITABLE_DATA_TEST)
+#if defined(BROOK_GENERIC_INSTALL)
     if (mnt->checkedBacking) return mnt->unpublished || !DeviceCheckedGenericBackingWritable(mnt->dev, mnt);
 #endif
     return mnt->hasWriteFence && mnt->dev->ops->ioctl(mnt->dev,DEVICE_IOCTL_WRITE_FENCED,nullptr)>0;
@@ -587,7 +587,7 @@ struct Ext2RawBackend {
     bool Write(uint64_t offset,const void* buffer,uint64_t length) {
         if(mnt->barrierFailed || Ext2DeviceWriteFenced(mnt))return false;
         if(length)mnt->backingDirty=true; // even a failed write can be partial
-#if defined(BROOK_GENERIC_WRITABLE_DATA_TEST)
+#if defined(BROOK_GENERIC_INSTALL)
         const int result = mnt->checkedBacking
             ? DeviceWriteCheckedGenericBacking(mnt->dev, mnt, offset, buffer, length)
             : DeviceWrite(mnt->dev, offset, buffer, length);
@@ -599,7 +599,7 @@ struct Ext2RawBackend {
     }
     bool Flush() {
         if(Ext2DeviceWriteFenced(mnt))return false;
-#if defined(BROOK_GENERIC_WRITABLE_DATA_TEST)
+#if defined(BROOK_GENERIC_INSTALL)
         const bool ok = (mnt->checkedBacking ? DeviceFlushCheckedGenericBacking(mnt->dev, mnt) : DeviceFlush(mnt->dev)) == 0;
 #else
         const bool ok = DeviceFlush(mnt->dev) == 0;
@@ -3648,7 +3648,7 @@ static bool Ext2OpenBacking(uint8_t pdrv, void** mountPriv, bool publish)
         g_ext2Mounts[pdrv] = mnt;
         KRwLockWriteUnlock(&g_ext2Lock);
     }
-#if defined(BROOK_GENERIC_WRITABLE_DATA_TEST)
+#if defined(BROOK_GENERIC_INSTALL)
     mnt->unpublished = !publish;
     mnt->checkedBacking = !publish;
 #endif
@@ -5461,7 +5461,7 @@ void Ext2VfsRegister()
     VfsRegisterFs("ext2", &g_ext2FsOps);
 }
 
-#if defined(BROOK_GENERIC_WRITABLE_DATA_TEST)
+#if defined(BROOK_GENERIC_INSTALL)
 bool Ext2OpenUnpublishedCheckedBacking(uint8_t drive, Device* data, void** instance)
 {
     if (!instance || !data || drive >= EXT2_MAX_MOUNTS || Ext2BoundDevice(drive) != data) return false;

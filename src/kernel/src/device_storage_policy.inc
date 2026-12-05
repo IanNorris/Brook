@@ -35,7 +35,7 @@ size_t g_genericInflight = 0;
 Device* g_genericPinnedBootData = nullptr;
 Device* g_genericPinnedBootParent = nullptr;
 bool g_genericDataMountReady = false;
-#if defined(BROOK_GENERIC_WRITABLE_DATA_TEST) || defined(BROOK_HOST_TEST)
+#if defined(BROOK_GENERIC_INSTALL) || defined(BROOK_HOST_TEST)
 uint64_t g_genericPinnedBootEpoch = 0;
 enum class GenericDirtyMarker { Reserved, Writing, Written, Flushing, Flushed, Failed };
 enum class GenericBackingPhase { Absent, Starting, Live, Sealing, Clean, Failed };
@@ -537,7 +537,7 @@ bool DevicePinGenericBootReadOnly(Device* data, uint64_t inventoryEpoch)
     if (guarded) {
         g_genericPinnedBootData = data;
         g_genericPinnedBootParent = binding->parent;
-#if defined(BROOK_GENERIC_WRITABLE_DATA_TEST) || defined(BROOK_HOST_TEST)
+#if defined(BROOK_GENERIC_INSTALL) || defined(BROOK_HOST_TEST)
         g_genericPinnedBootEpoch = inventoryEpoch;
 #endif
     }
@@ -545,7 +545,7 @@ bool DevicePinGenericBootReadOnly(Device* data, uint64_t inventoryEpoch)
     return guarded;
 }
 
-#if defined(BROOK_GENERIC_WRITABLE_DATA_TEST) || defined(BROOK_HOST_TEST)
+#if defined(BROOK_GENERIC_INSTALL) || defined(BROOK_HOST_TEST)
 bool DeviceReserveCheckedGenericData(Device* data, uint64_t inventoryEpoch,
                                      uint64_t bytes, const uint8_t (&filesystemUuid)[16],
                                      uint64_t readOnlyPublication)
@@ -892,7 +892,7 @@ bool DeviceGenericBootCheckView(Device* data)
 {
     SpinLockAcquire(&g_deviceLock);
     bool admitted = data && data == g_genericPinnedBootData && !g_genericDataMountReady;
-#if defined(BROOK_GENERIC_WRITABLE_DATA_TEST) || defined(BROOK_HOST_TEST)
+#if defined(BROOK_GENERIC_INSTALL) || defined(BROOK_HOST_TEST)
     admitted &= !g_genericCheckedData.generation;
 #endif
     SpinLockRelease(&g_deviceLock);
@@ -903,7 +903,7 @@ bool DeviceAdmitCheckedGenericBootMount(Device* data, bool admitted)
 {
     SpinLockAcquire(&g_deviceLock);
     bool pinned = data && data == g_genericPinnedBootData;
-#if defined(BROOK_GENERIC_WRITABLE_DATA_TEST) || defined(BROOK_HOST_TEST)
+#if defined(BROOK_GENERIC_INSTALL) || defined(BROOK_HOST_TEST)
     pinned &= !admitted || !g_genericCheckedData.readOnlyRetired;
 #endif
     if (pinned)

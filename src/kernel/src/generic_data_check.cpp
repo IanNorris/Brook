@@ -14,10 +14,8 @@
 #include "usb_system_fsck_policy.h"
 #include "vfs.h"
 #include "writable_desktop.h"
-#if defined(BROOK_GENERIC_FSCK_STALL_TEST) || defined(BROOK_GENERIC_WRITABLE_DATA_TEST)
-#include "fw_cfg.h"
-#endif
 #if defined(BROOK_GENERIC_FSCK_STALL_TEST)
+#include "fw_cfg.h"
 #include "generic_fsck_stall_test.h"
 #endif
 
@@ -26,11 +24,7 @@ namespace {
 
 Device* pending = nullptr;
 uint64_t targetBytes = 0;
-
-#if defined(BROOK_GENERIC_WRITABLE_DATA_TEST)
-bool reserveData = false;
 uint64_t targetEpoch = 0;
-#endif
 
 #if defined(BROOK_GENERIC_FSCK_STALL_TEST)
 unsigned stallSeconds = 0;
@@ -187,17 +181,14 @@ void Work(void*) {
         return;
     }
     uint64_t publication = 0;
-#if defined(BROOK_GENERIC_WRITABLE_DATA_TEST)
     WritableDesktopFailure destination{};
-    const bool prepareWritable = reserveData && ShutdownLaunchAllowed() && WritableDesktopPrepareDirect(&destination);
-    if (reserveData && destination.status)
+    const bool prepareWritable = ShutdownLaunchAllowed() && WritableDesktopPrepareDirect(&destination);
+    if (destination.status)
         KLog("generic-storage: checked-data home destination rejected (%s, %d)", destination.check, destination.status);
-#endif
     if (!ShutdownLaunchAllowed() || !MountStore(pending, publication)) {
         Refuse("read-only mount or installed profile validation failed");
         return;
     }
-#if defined(BROOK_GENERIC_WRITABLE_DATA_TEST)
     if (prepareWritable && ShutdownLaunchAllowed()) {
         const auto profile = WritableDesktopValidateCheckedProfile(publication, CheckedStoreDrive);
         if (profile.status)
@@ -215,41 +206,28 @@ void Work(void*) {
                     GenericStartupAfterCheckedStore();
                     return;
                 case GenericWritablePublish::RecoveryRequired:
-                    Refuse("writable diagnostic after read-only retirement; boot again for a full check");
+                    Refuse("writable setup failed after read-only retirement; boot again for a full check");
                     return;
                 case GenericWritablePublish::RetainedReadOnly:
-                    KLog("generic-storage: writable diagnostic refused; retaining checked read-only /nix");
+                    KLog("generic-storage: writable setup refused; retaining checked read-only /nix");
                     break;
                 }
             } else {
-                KLog("generic-storage: checked-data fixture ownership refused");
+                KLog("generic-storage: checked-data ownership refused");
             }
         }
     }
-#endif
     KLog("generic-storage: checked /nix ready read-only");
     BootLogoStatus(92, "Data checked read-only");
     GenericStartupAfterCheckedStore();
 }
 }
 
-#if defined(BROOK_GENERIC_WRITABLE_DATA_TEST)
-bool GenericWritableDataFixtureRequested() {
-    if (!FwCfgAvailable()) return false;
-    char value[2]{};
-    const uint32_t count = FwCfgReadFile("opt/brook/generic-writable-data", value, sizeof(value));
-    return count == 1 && value[0] == '1';
-}
-#endif
-
 void GenericDataCheckPrepare(Device* data, uint64_t inventoryEpoch, uint64_t bytes) {
     if (data && bytes && DevicePinGenericBootReadOnly(data, inventoryEpoch)) {
         pending = data;
         targetBytes = bytes;
-#if defined(BROOK_GENERIC_WRITABLE_DATA_TEST)
         targetEpoch = inventoryEpoch;
-        reserveData = GenericWritableDataFixtureRequested();
-#endif
 #if defined(BROOK_GENERIC_FSCK_STALL_TEST)
         ReadStallFixture();
 #endif

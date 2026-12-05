@@ -7,7 +7,7 @@
 namespace brook {
 
 struct Device;
-#if defined(BROOK_GENERIC_WRITABLE_DATA_TEST)
+#if defined(BROOK_GENERIC_INSTALL)
 // Only VFS may stage the backing under its namespace mutation lock. Abandoning
 // an unpublished backing never flushes or removes a drive-table entry.
 bool Ext2OpenUnpublishedCheckedBacking(uint8_t drive, Device* data, void** instance);

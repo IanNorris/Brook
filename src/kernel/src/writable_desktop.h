@@ -14,7 +14,7 @@ struct WritableDesktopFailure {
     int status=0;
 };
 WritableDesktopFailure WritableDesktopValidateDirectProfile();
-#if defined(BROOK_GENERIC_WRITABLE_DATA_TEST)
+#if defined(BROOK_GENERIC_INSTALL)
 // The probe accepts files only on this retained read-only publication.
 WritableDesktopFailure WritableDesktopValidateCheckedProfile(uint64_t publication, uint8_t drive);
 #endif

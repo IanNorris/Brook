@@ -28,7 +28,7 @@ uint64_t DeviceGenericInventoryEpoch();
 bool DevicePublishGenericStorage(const install_boot::VolumeResolution&, uint64_t inventoryEpoch);
 // Pins the exact read-only normal data partition and its parent until reboot.
 bool DevicePinGenericBootReadOnly(Device* data, uint64_t inventoryEpoch);
-#if defined(BROOK_GENERIC_WRITABLE_DATA_TEST) || defined(BROOK_HOST_TEST)
+#if defined(BROOK_GENERIC_INSTALL) || defined(BROOK_HOST_TEST)
 // Only the checker worker may call this after the closed checker and fresh
 // header check. Reserves ownership without publishing a writer or a mount.
 bool DeviceReserveCheckedGenericData(Device* data, uint64_t inventoryEpoch,

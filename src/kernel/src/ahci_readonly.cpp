@@ -70,7 +70,7 @@ struct NormalIoGuard {
 bool published=false;
 uint16_t trimPayloadLimit=0;
 bool writeEnabled=false; // immutable after registration, even if quarantined
-#if defined(BROOK_GENERIC_WRITABLE_DATA_TEST)
+#if defined(BROOK_GENERIC_INSTALL)
 bool genericFlushSupported=false; // identified before publishing the generic SATA parent
 #endif
 bool exportEnabled=false; // immutable boot-only opt-in
@@ -367,7 +367,7 @@ void ReportCommandFailure(const AhciReadPlan& plan, uint32_t expected, const cha
 }
 
 bool Run(const AhciReadPlan& plan, uint32_t expected
-#if defined(BROOK_GENERIC_WRITABLE_DATA_TEST)
+#if defined(BROOK_GENERIC_INSTALL)
          , const install_boot::VolumeExtent* privateRange = nullptr
 #endif
          ) {
@@ -380,7 +380,7 @@ bool Run(const AhciReadPlan& plan, uint32_t expected
     bool valid=(plan.fis[2]==0xec || plan.fis[2]==0x25) && plan.commandFlags==5 &&
         plan.prdtEntries==1 && expected && plan.byteCountMinusOne+1==expected;
     bool flushAllowed=writeEnabled, writeAllowed=writeEnabled;
-#if defined(BROOK_GENERIC_WRITABLE_DATA_TEST)
+#if defined(BROOK_GENERIC_INSTALL)
     if (privateRange) {
         flushAllowed = genericFlushSupported;
         writeAllowed = genericFlushSupported && AhciCheckedDataWritePlan(
@@ -461,7 +461,7 @@ int Read(Device*,uint64_t offset,void* output,uint64_t length) {
     return ReadBytes(offset,output,length);
 }
 struct AhciByteIo {
-#if defined(BROOK_GENERIC_WRITABLE_DATA_TEST)
+#if defined(BROOK_GENERIC_INSTALL)
     const install_boot::VolumeExtent* privateRange = nullptr;
 #endif
     bool read(uint64_t lba,uint32_t count,uint8_t*) { return ReadBlocks(lba,count); }
@@ -469,7 +469,7 @@ struct AhciByteIo {
         AhciReadPlan p{};
         if (!AhciPlanWrite(p,lba,count,status.sectors,dmaPhys+dataOffset,dma64)) return false;
         return Run(p,count*512
-#if defined(BROOK_GENERIC_WRITABLE_DATA_TEST)
+#if defined(BROOK_GENERIC_INSTALL)
                    ,privateRange
 #endif
                    );
@@ -769,7 +769,7 @@ void AhciReadOnlyInit(const BootInstallStorage* genericAnchor) {
     status.physicalSectorBytes=info.physicalSectorBytes;memcpy(status.model,info.model,sizeof(status.model));
     memcpy(status.serial,info.serial,sizeof(status.serial));
     if (generic) {
-#if defined(BROOK_GENERIC_WRITABLE_DATA_TEST)
+#if defined(BROOK_GENERIC_INSTALL)
         genericFlushSupported = AtaSupportsFlushExt(dma + dataOffset, 512);
 #endif
         KMutexInit(&ioLock);
@@ -1052,7 +1052,7 @@ Device* AhciGenericBootParent(const BootInstallStorage& anchor) {
     return ready && DeviceGenericParentIdentity(&device) ? &device : nullptr;
 }
 
-#if defined(BROOK_GENERIC_WRITABLE_DATA_TEST)
+#if defined(BROOK_GENERIC_INSTALL)
 static bool GenericAhciScopeValid(const GenericAhciWriteScope& scope)
 {
     const auto range = scope.Bytes();

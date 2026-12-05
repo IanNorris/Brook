@@ -2,7 +2,7 @@
 #include "device.h"
 #include "device_storage_policy.h"
 #include "ext2_vfs.h"
-#if defined(BROOK_GENERIC_WRITABLE_DATA_TEST)
+#if defined(BROOK_GENERIC_INSTALL)
 #include "large_ext2_geometry.h"
 #endif
 #include "vfs_object.h"
@@ -176,7 +176,7 @@ struct MountBacking {
     bool systemInternal;
     bool volatileBacking;
     bool independent; // fresh instances never participate in legacy device coalescing
-#if defined(BROOK_GENERIC_WRITABLE_DATA_TEST)
+#if defined(BROOK_GENERIC_INSTALL)
     bool checkedBootBacking; // pinned through the final sync transaction
 #endif
     MountBacking* next;
@@ -186,13 +186,13 @@ struct MountBacking {
     }
 };
 static MountBacking* g_backings;
-#if defined(BROOK_GENERIC_WRITABLE_DATA_TEST)
+#if defined(BROOK_GENERIC_INSTALL)
 static void* g_checkedGenericWritableBacking;
 static bool g_checkedBackingDrained;
 #endif
 static bool BootBackingPinned(const MountBacking* backing)
 {
-#if defined(BROOK_GENERIC_WRITABLE_DATA_TEST)
+#if defined(BROOK_GENERIC_INSTALL)
     return backing->systemInternal || backing->checkedBootBacking;
 #else
     return backing->systemInternal;
@@ -313,7 +313,7 @@ struct MountRegistry {
         if(isRoot)node->owner->root=node;
         IrqSpinLockRelease(&g_mountViewLock,flags);
     }
-#if defined(BROOK_GENERIC_WRITABLE_DATA_TEST)
+#if defined(BROOK_GENERIC_INSTALL)
     void PublishPair(MountEntry* first, MountEntry* second) {
         VfsNoteMountLookupEdgesLocked(first->covered);
         VfsNoteMountLookupEdgesLocked(second->covered);
@@ -933,7 +933,7 @@ bool VfsUnmount(const char* mountPoint)
     return true;
 }
 
-#if defined(BROOK_GENERIC_WRITABLE_DATA_TEST)
+#if defined(BROOK_GENERIC_INSTALL)
 GenericProfileRetire RetireCheckedProfileLocked(Device* data, uint8_t drive, uint64_t publication)
 {
     VfsPath covered{};
@@ -1706,7 +1706,7 @@ static int SyncAll(bool shutdown)
         }
         backing=next;
     }
-#if defined(BROOK_GENERIC_WRITABLE_DATA_TEST)
+#if defined(BROOK_GENERIC_INSTALL)
     if (shutdown)
         g_checkedBackingDrained = g_checkedGenericWritableBacking && !result && DeviceFinalSyncOwner();
 #endif
@@ -1893,7 +1893,7 @@ void VfsRelease(Vnode* vn)
 
 #include "vfs_retained_ops.inc"
 
-#if defined(BROOK_GENERIC_WRITABLE_DATA_TEST)
+#if defined(BROOK_GENERIC_INSTALL)
 namespace {
 struct CheckedGenericBacking {
     void* fs = nullptr;

@@ -25,7 +25,7 @@
 #include "retained_path_walk.h"
 #include "device_storage_policy.h"
 
-#if defined(BROOK_GENERIC_WRITABLE_DATA_TEST)
+#if defined(BROOK_GENERIC_INSTALL)
 namespace brook {
 static Device* retireDevice = nullptr;
 static uint64_t retirePublication = 0;
@@ -1748,7 +1748,7 @@ int main(int argc,char** argv){
         VfsPathRelease(a);VfsPathRelease(b);VfsClose(fifo);VfsClose(again);VfsDrainMountCleanup();
     }
     Vnode* exact=VfsOpenAt(fsRoot,cwd,"value",VFS_O_READ,0,0,&error);assert(exact&&!error);
-#if defined(BROOK_GENERIC_WRITABLE_DATA_TEST)
+#if defined(BROOK_GENERIC_INSTALL)
     {
         constexpr uint8_t probeDrive = 15;
         assert(!VfsMkdirAt(fsRoot,fsRoot,"nix",0755,0));

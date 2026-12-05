@@ -218,16 +218,16 @@ does not bind the persistent home. The host fixtures verify admission and
 refusal. A disposable generic boot still needs to verify the packaged checker,
 normal mount and rejected-disk paths together.
 
-### Private checked writable data fixture
+### Checked writable data on normal boot
 
-A generic kernel built with `BROOK_GENERIC_WRITABLE_DATA_TEST=ON` can
-enable this diagnostic for normal boot with
-`-fw_cfg name=opt/brook/generic-writable-data,string=1`. It starts with
-the same forced checker and checked read-only mount. The worker verifies
-the installed profile and stages one fresh ext2 backing with its exact
-home object. It checks the RAM home mountpoint, retires the temporary
-read-only attachment, then writes, flushes and reads back the dirty
-marker before publishing both `/nix` and `/data/home`.
+An admitted generic normal boot starts with the forced checker and a
+checked read-only mount. The worker verifies the installed profile and
+stages one fresh ext2 backing with its exact home object. It checks the
+RAM home mountpoint, retires the temporary read-only attachment, then
+writes, flushes and reads back the dirty marker before publishing both
+`/nix` and `/data/home`. If setup is refused before retirement, the
+desktop can continue from its checked read-only mount. Recovery keeps
+its own protected storage path.
 
 The runtime writer belongs to that ext2 instance and the pinned SATA
 registration, alias and extent. Unrelated block devices can appear or
@@ -289,11 +289,11 @@ in Recovery. It cannot load the same path as a fallback because that path
 could contain the full driver. The installer verifies agreement between
 the signed capsule marker and the outer signed profile.
 
-Default normal boot loads input without xHCI and selects the scheduler
-from the validated EFI handoff. The kernel logs a missing configured
-scheduler and keeps the built-in policy. After the checker admits
-read-only `/nix`, the normal startup worker makes one attempt to load
-`/nix/boot/drivers/XHCI.MOD`. An early xHCI attempt precludes a late load,
+Default normal boot loads PS/2 input without xHCI and selects the
+scheduler from the validated EFI handoff. The kernel logs a missing
+configured scheduler and keeps the built-in policy. After checked
+storage setup makes `/nix` available, the normal startup worker makes
+one attempt to load `/nix/boot/drivers/XHCI.MOD`. An early xHCI attempt precludes a late load,
 even if initialization failed. The late path starts the existing network
 poller and runtime DHCP service when a NIC registers.
 
@@ -301,8 +301,9 @@ The normal checker runs with GOP ownership. After it succeeds, the
 compositor copies and claims the boot framebuffer using the TTY reader
 gate, then starts its thread. If a reader has not drained or the original
 geometry changed, the worker retains GOP. Recovery and failed checks do
-not start the compositor. Desktop services and writable mount admission
-remain separate.
+not start the compositor. On the unlocked local desktop, Ctrl+Alt+Delete
+opens the checked shutdown prompt. After the settling interval, Tab
+moves focus to Confirm and Enter confirms. Escape cancels.
 
 ### One-shot primary trial
 

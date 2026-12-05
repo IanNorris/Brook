@@ -107,7 +107,7 @@ extern "C" int VfsStatPath(const char* path,VnodeStat* out){assert(mounted);*out
                     !std::strcmp(path,"/nix/profile/share/applications")))out->isDir=true;
     return 0;
 }
-#if defined(BROOK_GENERIC_WRITABLE_DATA_TEST)
+#if defined(BROOK_GENERIC_INSTALL)
 static const char* resolvedPath = nullptr;
 static bool followedPath = false;
 int VfsPathResolve(const VfsPath&,const VfsPath&,const char* path,VfsPath* out,bool follow,bool) {
@@ -164,7 +164,7 @@ int main(int argc,char** argv){
     record="BRKSTORE1 16777216 cf16f1ae-68c5-5fac-89e9-382b8af5cd5c\n";
     if(Is("header"))disk[1080]=0;
     if(Is("unclean")||Is("system-unclean"))disk[1082]=0;
-#if defined(BROOK_GENERIC_WRITABLE_DATA_TEST)
+#if defined(BROOK_GENERIC_INSTALL)
     if(scenario.rfind("checked-",0)==0) {
         assert(brook::WritableDesktopPrepareDirect() && target);
         mounted=true;
