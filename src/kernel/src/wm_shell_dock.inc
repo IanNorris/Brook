@@ -92,13 +92,30 @@ static ChromeDockLayout DockLayoutFor(const DesktopMetrics& m, uint32_t screenW,
 }
 
 // Drag to dock: the pointer of a window move is over the open sidebar, or
-// the shut dock's screen edge.
+// the shut dock's screen edge. The pointer is in desktop coordinates; the
+// dock lives on the primary output. With several outputs the edge counts
+// only where it is an outer edge of the desktop: dragging a window across
+// the seam to a neighbouring output must not dock it.
 static bool DockDropZoneLocked(const DesktopMetrics& m, int32_t mx, int32_t my, uint32_t sw, uint32_t sh)
 {
-    if (my < 0 || my >= static_cast<int32_t>(DockDesktopHeight(m, sh))) return false;
-    if (DockShown()) return ChromeDockSidebar(m, sw, DockDesktopHeight(m, sh), DockPlacement()).contains(mx, my);
-    const int edge = m.pixels(ChromeDockMetrics::DropEdge);
-    return g_dock.right ? mx >= static_cast<int32_t>(sw) - edge : mx >= 0 && mx < edge;
+    OutputLayout layout;
+    CompositorGetOutputs(layout);
+    OutputRect primary = layout.rect(0);
+    if (primary.empty()) {
+        // No enumerated outputs (early boot, tests): the primary at 0,0.
+        layout = OutputLayout{};
+        layout.count = 1;
+        layout.outputs[0].connected = layout.outputs[0].enabled = true;
+        layout.outputs[0].w = sw;
+        layout.outputs[0].h = sh;
+        primary = layout.rect(0);
+    }
+    const int64_t lx = int64_t(mx) - primary.x, ly = int64_t(my) - primary.y;
+    if (ly < 0 || ly >= DockDesktopHeight(m, primary.h) || lx < 0 || lx >= primary.w) return false;
+    if (DockShown())
+        return ChromeDockSidebar(m, primary.w, DockDesktopHeight(m, primary.h), DockPlacement())
+            .contains(int32_t(lx), int32_t(ly));
+    return OutputOuterEdgeBand(layout, 0, g_dock.right, mx, my, m.pixels(ChromeDockMetrics::DropEdge));
 }
 
 // Floating windows cannot sit under a pinned sidebar: move the edge that

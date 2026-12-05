@@ -2118,6 +2118,25 @@ int main() {
             WmDockWindowDrag(floating,int(sw)-2,300);CHECK(dockSurface(dock) && dock.x+int32_t(dock.w)==int32_t(sw));
             WmDockWindowDragCancel();CHECK(!dockSurface(dock));
             CHECK(!WmDockWindowDrop(floating,int(sw)-2,300,33,44) && !f.docked); // no drag in progress
+            // 5 Dec (RTX desk): a second output right of the primary. Its
+            // shared edge is a seam, not a screen edge: dragging a window
+            // across it (or anywhere on the second output) never docks it.
+            testSecondary={int32_t(sw),0,sw,sh};
+            WmDockWindowDrag(floating,int(sw)-2,300);CHECK(!dockSurface(dock));
+            WmDockWindowDrag(floating,int(sw)+2,300);CHECK(!dockSurface(dock));
+            WmDockWindowDrag(floating,2*int(sw)-2,300);CHECK(!dockSurface(dock));
+            CHECK(!WmDockWindowDrop(floating,int(sw)-2,300,33,44) && !f.docked);
+            // The primary's left edge is still an outer edge.
+            WmDockSetRight(false);
+            WmDockWindowDrag(floating,2,300);CHECK(dockSurface(dock) && dock.x==0);
+            WmDockWindowDragCancel();CHECK(!dockSurface(dock));
+            // A shorter neighbour leaves the edge outer below its bottom.
+            WmDockSetRight(true);
+            testSecondary={int32_t(sw),0,sw,200};
+            WmDockWindowDrag(floating,int(sw)-2,100);CHECK(!dockSurface(dock));
+            WmDockWindowDrag(floating,int(sw)-2,300);CHECK(dockSurface(dock));
+            WmDockWindowDragCancel();
+            testSecondary={};
             WmDockSetRight(false);
         }
         for(Window* w:{&a,&c,&f}){w->vfb=nullptr;WmDestroyWindowById(owner,w->wmId);}

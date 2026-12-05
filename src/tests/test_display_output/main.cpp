@@ -255,6 +255,34 @@ void TestShellLayout()
 
 } // namespace
 
+// Outer edges (5 Dec, the RTX desk's two 4K outputs side by side): the edge
+// two outputs share is a seam; the desktop's own edges are outer.
+void TestOuterEdges()
+{
+    const OutputLayout pair = LayoutOf({{0, 0, 3840, 2160}, {3840, 0, 3840, 2160}});
+    assert(OutputOuterEdgeBand(pair, 0, false, 0, 100, 28));
+    assert(OutputOuterEdgeBand(pair, 0, false, 27, 100, 28));
+    assert(!OutputOuterEdgeBand(pair, 0, false, 28, 100, 28));
+    assert(!OutputOuterEdgeBand(pair, 0, true, 3839, 100, 28));  // the seam
+    assert(!OutputOuterEdgeBand(pair, 0, true, 3850, 100, 28));  // on the other output
+    assert(!OutputOuterEdgeBand(pair, 1, false, 3840, 100, 28)); // the seam, from output 1
+    assert(OutputOuterEdgeBand(pair, 1, true, 7679, 100, 28));
+    assert(!OutputOuterEdgeBand(pair, 0, false, 0, 2160, 28));   // below the output
+    // A shorter neighbour: below its bottom the primary's right edge is outer.
+    const OutputLayout offset = LayoutOf({{0, 0, 3840, 2160}, {3840, 0, 1920, 1080}});
+    assert(!OutputOuterEdgeBand(offset, 0, true, 3839, 1079, 28));
+    assert(OutputOuterEdgeBand(offset, 0, true, 3839, 1080, 28));
+    // The primary right of its neighbour: its left edge is the seam.
+    const OutputLayout left = LayoutOf({{1920, 0, 1920, 1080}, {0, 0, 1920, 1080}});
+    assert(!OutputOuterEdgeBand(left, 0, false, 1920, 10, 28));
+    assert(OutputOuterEdgeBand(left, 0, true, 3839, 10, 28));
+    // One output: both edges are outer; a disabled output is ignored.
+    OutputLayout single = LayoutOf({{0, 0, 1920, 1080}, {1920, 0, 1920, 1080}});
+    single.outputs[1].enabled = false;
+    assert(OutputOuterEdgeBand(single, 0, true, 1919, 10, 28));
+    assert(!OutputOuterEdgeBand(single, 0, true, 1919, 10, 0));
+}
+
 int main()
 {
     TestRegistry();
@@ -263,6 +291,7 @@ int main()
     TestDamage();
     TestPointerClamp();
     TestShellLayout();
+    TestOuterEdges();
     puts("test_display_output: ok");
     return 0;
 }
