@@ -1,4 +1,9 @@
 #include "shell_service.h"
+#include "generic_startup.h"
+#if defined(BROOK_GENERIC_INSTALL)
+#include "mount_namespace.h"
+#include "process_fs.h"
+#endif
 #include "system_notification.h"
 
 #include "chrome_shell_model.h"
@@ -109,11 +114,28 @@ bool SameOwner(const Process& proc)
     return g_pid == proc.pid && g_incarnation == proc.incarnation;
 }
 
+#if defined(BROOK_GENERIC_INSTALL)
+bool IsCheckedDesktopExecutable(const Process& proc, const char* path)
+{
+    if (!GenericDesktopReady() || strcmp(proc.exePath, path) || proc.userNamespace ||
+        __atomic_load_n(&proc.mountNamespaceMember, __ATOMIC_ACQUIRE) != VfsMountNamespaceInitial())
+        return false;
+    auto* fs = ProcessFsAcquire(const_cast<Process*>(&proc));
+    const bool globalRoot = fs && FsContextHasNamespaceRoot(fs);
+    if (fs) FsContextRelease(fs);
+    return globalRoot;
+}
+#endif
+
 bool IsShellExecutable(const Process& proc)
 {
+#if defined(BROOK_GENERIC_INSTALL)
+    return IsCheckedDesktopExecutable(proc, GenericInstalledShellPath);
+#else
     // QEMU's boot volume and the guarded initrd use different FAT spellings.
     return !strcmp(proc.exePath, "/boot/CWSHELL.ELF") ||
            !strcmp(proc.exePath, "/BOOT/CWSHELL.ELF");
+#endif
 }
 
 int64_t Register(Process& proc)
@@ -630,7 +652,11 @@ int64_t ShellServiceSyscallInvoke(uint64_t op, uint64_t exchange, uint64_t paylo
         if (proc->userNamespace) return -1;
         if (exchange == BROOK_NOTICE_GLASS_FALLBACK) {
             const bool bootSupervisor = proc->lifecycleRole == ProcessLifecycleRole::Service &&
+#if defined(BROOK_GENERIC_INSTALL)
+                IsCheckedDesktopExecutable(*proc, GenericInstalledSupervisorPath);
+#else
                 (!strcmp(proc->exePath, "/boot/VKSUP.ELF") || !strcmp(proc->exePath, "/BOOT/VKSUP.ELF"));
+#endif
             if (!bootSupervisor) return -1;
             SystemNoticePublish({0x474c5353u,SystemNoticeSeverity::Warning,
                 {0,0,"Brook","Software composition active","Glass could not start on this configuration",{}},

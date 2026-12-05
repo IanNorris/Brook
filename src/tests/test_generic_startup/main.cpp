@@ -3,6 +3,8 @@
 #include <string>
 #include <vector>
 #include "generic_startup.h"
+#include "boot_logo.h"
+#include "shell.h"
 #include "module.h"
 #include "net.h"
 #include "process.h"
@@ -24,6 +26,7 @@ bool late = false;
 bool schedulerFailure = false;
 bool initFramebuffer = true;
 bool failEarly = false;
+int desktopResult = 0;
 const char* selectedScheduler = "rr";
 ModuleHandle module{};
 Vnode markerFile{};
@@ -101,7 +104,20 @@ bool CompositorInitCheckedStore() {
     events.emplace_back("compositor-init");
     return initFramebuffer;
 }
-void CompositorStartThread() { events.emplace_back("compositor-start"); }
+void CompositorStartThread() {
+    assert(GenericDesktopReady());
+    events.emplace_back("compositor-start");
+}
+int ShellExecCheckedDesktop() {
+    assert(GenericDesktopReady());
+    assert(Count("compositor-start") == 1);
+    events.emplace_back(GenericInstalledInitPath);
+    return desktopResult;
+}
+void BootLogoStatus(uint8_t, const char* status) {
+    assert(!std::strcmp(status, "Installed desktop startup failed"));
+    events.emplace_back("desktop-failed");
+}
 uint32_t NetIfCount() { return late ? 1 : 0; }
 NetIf* NetIfAt(uint32_t index) { return late && !index ? &network : nullptr; }
 bool NetApplyStaticConfig(NetIf*) { events.emplace_back("static-network"); return false; }
@@ -152,6 +168,7 @@ int main(int argc, char** argv) {
     }
     schedulerFailure = profile == "degraded";
     initFramebuffer = profile != "headless";
+    desktopResult = profile == "desktop-failed" ? -1 : 0;
     assert(GenericParseEarlyNetwork("1\n", 2) == GenericNetworkMarker::EarlyNetwork);
     assert(GenericParseEarlyNetwork("1", 1) == GenericNetworkMarker::Invalid);
     assert(GenericParseEarlyNetwork("0\n", 2) == GenericNetworkMarker::Invalid);
@@ -164,6 +181,7 @@ int main(int argc, char** argv) {
     const bool earlyXhci = keyedEarly || profile == "recovery";
     assert(Count("/drivers/XHCI.MOD") == unsigned(earlyXhci));
     assert(Count(GenericInstalledXhciPath) == 0 && Count("compositor-init") == 0);
+    assert(!GenericDesktopReady() && !Count(GenericInstalledInitPath));
     assert(markerReads == unsigned(requestEarly && !deniedMarker));
     assert(Count("/drivers/E1000.MOD") == unsigned(keyedEarly && !optionalTypes));
     assert(Count("/drivers/VIRTIO_NET.MOD") == unsigned(keyedEarly && !optionalTypes));
@@ -175,6 +193,7 @@ int main(int argc, char** argv) {
     ready = false;
     GenericStartupAfterCheckedStore();
     assert(Count("compositor-init") == 0 && Count(GenericInstalledXhciPath) == 0);
+    assert(!GenericDesktopReady() && !Count(GenericInstalledInitPath));
     ready = true;
     GenericStartupAfterCheckedStore();
     GenericStartupAfterCheckedStore(); // already continued
@@ -183,4 +202,8 @@ int main(int argc, char** argv) {
     assert(Count("net-poll") == lateXhci && Count("generic_late_dhcp") == lateXhci);
     assert(Count("compositor-init") == unsigned(!recovery));
     assert(Count("compositor-start") == unsigned(!recovery && initFramebuffer));
+    const bool desktop = !recovery && initFramebuffer;
+    assert(GenericDesktopReady() == desktop);
+    assert(Count(GenericInstalledInitPath) == unsigned(desktop));
+    assert(Count("desktop-failed") == unsigned(desktopResult < 0));
 }

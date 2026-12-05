@@ -1,4 +1,5 @@
 #include "session_lock.h"
+#include "generic_startup.h"
 #include "boot_timing.h"
 #include "boot_timing_runtime.h"
 #include "chrome_material.h"
@@ -93,6 +94,16 @@
 #include "../../shared/wm_input_abi.h"
 
 namespace brook {
+
+#if defined(BROOK_GENERIC_INSTALL)
+static constexpr char DesktopShortcutsRoot[] = "/nix/boot/SHORTCUTS";
+static constexpr char DesktopShortcutsPrefix[] = "/nix/boot/SHORTCUTS/";
+static constexpr char DesktopTerminalShortcut[] = "/nix/boot/SHORTCUTS/TERMINAL.RC";
+#else
+static constexpr char DesktopShortcutsRoot[] = "/boot/SHORTCUTS";
+static constexpr char DesktopShortcutsPrefix[] = "/boot/SHORTCUTS/";
+static constexpr char DesktopTerminalShortcut[] = "/boot/SHORTCUTS/TERMINAL.RC";
+#endif
 
 // ---------------------------------------------------------------------------
 // State
@@ -2810,7 +2821,11 @@ static LauncherSnapshot* BuildLauncherSnapshot(uint32_t generation)
     snapshot->terminalIcon = LoadIconFile("terminal.rgba");
     snapshot->appsIcon = LoadIconFile("applications.rgba");
     bool ok = true;
-    Vnode* dir = VfsOpen("/boot/SHORTCUTS", 0);
+#if defined(BROOK_GENERIC_INSTALL)
+    Vnode* dir = GenericDesktopReady() ? VfsOpen(DesktopShortcutsRoot, 0) : nullptr;
+#else
+    Vnode* dir = VfsOpen(DesktopShortcutsRoot, 0);
+#endif
     if (dir)
     {
         DirEntry de; uint32_t cookie = 0; int rd;
@@ -2818,7 +2833,7 @@ static LauncherSnapshot* BuildLauncherSnapshot(uint32_t generation)
         {
             if (de.isDir) continue;
             LauncherItem item{};
-            const char* prefix = "/boot/SHORTCUTS/";
+            const char* prefix = DesktopShortcutsPrefix;
             const uint32_t prefixLen = strlen(prefix);
             if (prefixLen + strlen(de.name) >= sizeof(item.scriptPath)) { ok = false; break; }
             WmStrCopy(item.scriptPath, prefix, sizeof(item.scriptPath));

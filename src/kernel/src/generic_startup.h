@@ -7,6 +7,11 @@ namespace brook {
 
 inline constexpr char GenericEarlyNetworkPath[] = "/etc/early-network";
 inline constexpr char GenericInstalledXhciPath[] = "/nix/boot/drivers/XHCI.MOD";
+inline constexpr char GenericInstalledBootDir[] = "/nix/boot";
+inline constexpr char GenericInstalledInitPath[] = "/nix/boot/INIT.RC";
+inline constexpr char GenericInstalledShellPath[] = "/nix/boot/CWSHELL.ELF";
+inline constexpr char GenericInstalledSupervisorPath[] = "/nix/boot/VKSUP.ELF";
+inline constexpr char GenericInstalledBashPath[] = "/nix/profile/bin/bash";
 
 enum class GenericNetworkMarker : uint8_t { Absent, EarlyNetwork, Invalid };
 enum class GenericXhciPhase : uint8_t { Deferred, RecoveryBootstrap, EarlyNetwork, Disabled };
@@ -35,5 +40,6 @@ inline constexpr BootInstallScheduler GenericChooseScheduler(const BootInstallPo
 void GenericStartupLoadEarly(bool recovery, const BootInstallPolicy* policy);
 void GenericStartupApplyScheduler();
 void GenericStartupAfterCheckedStore();
+bool GenericDesktopReady();
 
 } // namespace brook

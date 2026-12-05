@@ -30,6 +30,10 @@ namespace brook {
 int ShellExecScript(const char* path);
 // Only the kernel's verified guarded desktop handoff calls this entry point.
 int ShellExecGuardedDesktop();
+#if defined(BROOK_GENERIC_INSTALL)
+// Only the normal generic startup worker calls this after the checked mount.
+int ShellExecCheckedDesktop();
+#endif
 
 // Execute an inline script under the same serialized dispatch rules.
 int ShellExecString(const char* script);

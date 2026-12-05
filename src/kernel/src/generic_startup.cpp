@@ -1,6 +1,7 @@
 #include "generic_startup.h"
 #if defined(BROOK_GENERIC_INSTALL)
 #include "boot_modules.h"
+#include "boot_logo.h"
 #include "boot_status.h"
 #include "compositor.h"
 #include "debug_bridge_v3.h"
@@ -9,6 +10,7 @@
 #include "net.h"
 #include "process.h"
 #include "scheduler.h"
+#include "shell.h"
 #include "shutdown.h"
 #include "vfs.h"
 
@@ -19,6 +21,7 @@ GenericXhciPhase xhciPhase = GenericXhciPhase::Disabled;
 BootInstallScheduler scheduler = BootInstallScheduler::Rr;
 bool normal = false;
 bool continued = false;
+bool desktopReady = false;
 
 bool CapsuleRegularFile(const VnodeStat& info) {
     // Ordinary FatFs path stats leave mode unset. The kind flags still
@@ -126,7 +129,9 @@ void GenericStartupAfterCheckedStore() {
     if (!normal || continued || !ShutdownLaunchAllowed())
         return;
     continued = true;
-    if (CompositorInitCheckedStore()) {
+    const bool displayReady = CompositorInitCheckedStore();
+    if (displayReady) {
+        __atomic_store_n(&desktopReady, true, __ATOMIC_RELEASE);
         CompositorStartThread();
         KLog("generic-startup: compositor framebuffer adopted after checked /nix");
     } else {
@@ -134,7 +139,13 @@ void GenericStartupAfterCheckedStore() {
     }
     if (xhciPhase == GenericXhciPhase::Deferred)
         StartLateXhci();
+    if (!displayReady || !ShutdownLaunchAllowed()) return;
+    const int result = ShellExecCheckedDesktop();
+    KLog("generic-startup: checked desktop script completed status=%d", result);
+    if (result < 0) BootLogoStatus(92, "Installed desktop startup failed");
 }
+
+bool GenericDesktopReady() { return __atomic_load_n(&desktopReady, __ATOMIC_ACQUIRE); }
 
 } // namespace brook
 #endif

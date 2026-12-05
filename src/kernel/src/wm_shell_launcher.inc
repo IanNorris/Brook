@@ -91,7 +91,7 @@ static void LauncherSyncModel(const LauncherSnapshot& catalog)
         WmStrCopy(app.name, item.title, sizeof(app.name));
         WmStrCopy(app.desc, item.description, sizeof(app.desc));
         WmStrCopy(app.hint, item.category, sizeof(app.hint));
-        if (!item.isDesktopEntry && WmEqualI(item.scriptPath, "/boot/SHORTCUTS/TERMINAL.RC"))
+        if (!item.isDesktopEntry && WmEqualI(item.scriptPath, DesktopTerminalShortcut))
             WmStrCopy(app.taskbarKey, TerminalAppKey, sizeof(app.taskbarKey));
         else if (!item.isDesktopEntry || item.appId[0])
             WmStrCopy(app.taskbarKey, item.catalogId, sizeof(app.taskbarKey));
