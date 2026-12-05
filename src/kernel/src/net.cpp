@@ -106,6 +106,7 @@ inline void* operator new(__SIZE_TYPE__,void* storage) noexcept { return storage
 #include "wake_scan_handoff.h"
 #include "kvmclock.h"
 #include "tsc_clock.h"
+#include "tlb_wait_stats.h"
 #include "sched_lock_trace.h"
 #include "vfs.h"
 #include "input.h"
@@ -5663,8 +5664,9 @@ static void DebugWakeScan(bool requested,bool applied)
     r.text(",");r.field("last_completion_ns",s.lastCompletionNs);r.text(",");r.field("bsp_scans",s.bspScans);r.text(",");r.field("ap_scans",s.apScans);
     r.text(",");r.field("candidates",s.candidates);r.text(",");r.field("max_completion_gap_ns",s.maxGapNs);r.text(",");r.field("max_scan_ns",s.maxDurationNs);r.send();
     BridgeReply tail;tail.text(",");tail.field("invalid_clock",s.invalidClock);tail.text(",");tail.field("last_cpu",s.lastCpu);
+    tail.text(",\"clock\":\"");tail.text(StableClockSourceName(StableElapsedClockSource()));tail.text("\"");
     tail.text(",\"saturated\":");tail.text(s.saturated?"true":"false");tail.text(",\"consistent\":");tail.text(s.consistent?"true":"false");
-    tail.text(",\"scope\":\"exclusive wake-scan claim through publication/reference cleanup; APs use periodic IRQs only and require overdue valid completion; active owner never revoked; alarms/POSIX expiry/reaping remain BSP-only; default bsp\"}\n");tail.send();
+    tail.text(",\"scope\":\"exclusive wake-scan claim through publication/reference cleanup; APs use periodic IRQs only and require overdue valid completion; active owner never revoked; alarms/POSIX expiry/reaping remain BSP-only; stable clock is pvclock on KVM, invariant TSC on bare metal; default shared\"}\n");tail.send();
 }
 
 static void DebugTimerIrqHandlerEvent(const TimerIrqHandlerEvent& e)
@@ -5680,6 +5682,21 @@ static void DebugTimerIrqHandlerEvent(const TimerIrqHandlerEvent& e)
     r.text(",");r.field("runtime_accounted_ns",e.accountedNs);r.text(",");r.field("runtime_acquire_ns",e.acquireNs);
     r.text(",");r.field("runtime_accounting_ns",e.accountingNs);r.text(",");r.field("remaining_ns",e.remainingNs);
     r.text("}");r.send();
+}
+
+static void DebugTlbWaits()
+{
+    const auto s=TlbWaitStatsRead();BridgeReply r;
+    r.text("{");r.field("calls",s.calls);r.text(",");r.field("slow",s.slow);r.text(",");r.field("timeouts",s.timeouts);
+    r.text(",");r.field("forgiven",s.forgiven);r.text(",");r.field("invalid_clock",s.invalidClock);
+    r.text(",");r.field("max_total_ns",s.maxTotalNs);r.text(",");r.field("max_lock_ns",s.maxLockNs);
+    r.text(",");r.field("max_ack_ns",s.maxAckNs);r.text(",");r.field("max_end_ns",s.maxEndNs);
+    r.text(",");r.field("max_cpu",s.maxCpu);r.text(",\"max_caller\":\"0x");r.number(s.maxCaller,true);
+    r.text("\",\"max_pending_mask\":\"0x");r.number(s.maxPendingMask,true);r.text("\"");r.send();
+    BridgeReply tail;tail.text(",");tail.field("last_timeout_ns",s.lastTimeoutNs);tail.text(",");tail.field("last_timeout_cpu",s.lastTimeoutCpu);
+    tail.text(",\"last_timeout_caller\":\"0x");tail.number(s.lastTimeoutCaller,true);
+    tail.text("\",\"last_timeout_pending_mask\":\"0x");tail.number(s.lastTimeoutPendingMask,true);
+    tail.text("\",\"scope\":\"TLB shootdowns with remote targets since boot/reset; initiator holds IF=0 from lock wait (max_lock_ns) through target acks (max_ack_ns); slow is total at least 1ms; timeouts count ack-wait spin bounds reached with pending_mask CPUs silent; max_* fields describe the longest call; relaxed counters\"}\n");tail.send();
 }
 
 static void DebugTimerIrqArrivals()
@@ -6520,11 +6537,12 @@ void DebugHandleCommand(const char* cmd, uint32_t len)
             "  sched lock-owner on|off|status - bounded ready-lock owner observations (default off)\n"
             "  sched irq-idle-accounting on|off|status - experimental idle sample coalescing\n"
             "  timer peers on|off|reset|status - per-CPU timer arrivals (default off)\n"
+            "  tlb waits status|reset - IRQ-off time in TLB shootdown lock/ack waits\n"
             "  sched timing on|off|reset|status - ready-queue latency (default off)\n"
             "  sched timing watch PID - target wake/queue timing; 0 clears target\n"
             "  mapping timing on|off|reset|status - preflight mutex timings (default off)\n"
             "  sched policy status|rr|mlfq|eevdf - inspect or select a registered policy\n"
-            "  sched wakes status|bsp|shared|reset - optional wake-scan handoff (default bsp)\n"
+            "  sched wakes status|bsp|shared|reset - AP wake-scan handoff when BSP scans are overdue (default shared)\n"
             "  sched runtime status - running intervals, steal availability and read errors\n"
             "  sched runtime history on|off|reset|status|cpu N - bounded clamp/owner history\n"
             "  sched kvm status - advertised PV features and independent preemption hints\n"
@@ -8842,6 +8860,10 @@ void DebugHandleCommand(const char* cmd, uint32_t len)
         r.field("invalidated_epochs",debt.invalidatedEpochs);r.text(",");
         r.field("owner_transitions",debt.ownerTransitions);r.text(",\"saturated\":");
         r.text(debt.saturated?"true":"false");r.text("}}\n");r.send();
+    }
+    else if(NetStrEq(cmd,"tlb waits status") || NetStrEq(cmd,"tlb waits reset")) {
+        if(NetStrEq(cmd,"tlb waits reset"))TlbWaitStatsReset();
+        DebugTlbWaits();
     }
     else if(NetStrEq(cmd,"timer peers on") || NetStrEq(cmd,"timer peers off") ||
             NetStrEq(cmd,"timer peers reset") || NetStrEq(cmd,"timer peers status")) {

@@ -312,7 +312,7 @@ def main():
     while browser.evidence['status'].get('state')!='completed':
      browser.poll();assert time.monotonic()<deadline,'Inspect same browser lineage';time.sleep(.3)
     assert browser.evidence['status']['guest']['live_tasks']==0
-    if args.wake_scan_mode is not None:wake_control('wake-scan-restore','sched wakes bsp')
+    if args.wake_scan_mode is not None:wake_control('wake-scan-restore','sched wakes shared')
     save('clock-after',b.server.guest(d,'clock status'))
     save('runtime-after',b.server.guest(d,'sched runtime status'))
     save('service-after',b.server.guest(d,'sched policy service'))

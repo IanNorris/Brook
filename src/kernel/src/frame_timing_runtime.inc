@@ -34,7 +34,7 @@ bool FrameTimingReadRow(uint64_t epoch,unsigned index,FrameTimingRow* output) {
 }
 static uintptr_t Owner(){return reinterpret_cast<uintptr_t>(ProcessCurrent());}
 static bool Clock(uint64_t* now) {
-    if(KvmClockReadStableNs(now))return true;
+    if(ReadStableElapsedClockNs(now))return true;
     g_frameTiming.ClockFailure();return false;
 }
 void FrameTimingBegin() {

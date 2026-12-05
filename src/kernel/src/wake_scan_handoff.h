@@ -8,6 +8,12 @@ struct WakeScanSnapshot {
     uint64_t lastCpu=~uint64_t(0),saturated=0;
     bool consistent=false;
 };
+// Timed wakeups used to depend on CPU 0's tick alone, so one BSP stall (IRQs
+// off, or a long tick handler) froze every sleep/poll/futex timeout machine-wide.
+// In shared mode any AP whose periodic tick sees the last completed scan older
+// than fallbackNs performs the scan instead. Timestamps come from the stable
+// elapsed clock (stable_clock.h): pvclock on KVM, invariant TSC on bare metal.
+//
 // One nonblocking claim covers gathering candidates, publishing their wakes,
 // and dropping all temporary references. Never revoke an active owner. The
 // sequence prevents stale completion/control tokens from releasing a new scan.
@@ -30,7 +36,9 @@ class WakeScanHandoff {
     }
     void Release(uint64_t token){Store(sequence_,token+1);}
 public:
-    constexpr explicit WakeScanHandoff(uint64_t fallbackNs=2000000):fallbackNs_(fallbackNs){}
+    // `shared` is only the boot mode; Control() changes it live. An AP still
+    // needs a valid stable-clock completion anchor before it may claim.
+    constexpr explicit WakeScanHandoff(uint64_t fallbackNs=2000000,bool shared=false):shared_(shared?1:0),fallbackNs_(fallbackNs){}
     bool Shared()const{return Load(shared_)!=0;}
     WakeScanToken Begin(unsigned cpu,uint64_t now){
         if(cpu && !Due(now))return {};
