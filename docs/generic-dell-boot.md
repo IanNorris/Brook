@@ -54,6 +54,10 @@ A successful normal boot advertises a 216-byte version-1 volume record at the en
 
 The independently tagged 56-byte version-1 storage record carries the PCI segment, bus, device and function, SATA physical port, and actual GPT ESP identity and geometry. A normal handoff also has to agree with the volume record. Verified recovery can receive this storage record when the loaded device is independently anchored, even when config is unusable. It receives no normal install policy. An unsupported transport or ambiguous path still permits verified recovery with no storage anchor. The record is descriptive. Kernel device matching and checked repair admission are separate steps.
 
+The optional `BootTimingVerifiedKernel` tag adds a version-1, 40-byte trailing record to the version-5 handoff. It carries the SHA-256 from the accepted signed pair after checking the complete raw kernel ELF. Confirmed, trial, and Recovery boots carry the digest of the exact file selected. Refusing a trial before or during journal publication preserves the confirmed digest. Old loaders omit the tag. The kernel copies validated bytes during early boot and never substitutes a BootStick, catalog, manifest, or git digest.
+
+Once v3 has a ready strong-random boot ID, a panic can append tag `0xA300000C` with a 52-byte value containing version 1, zero reserved bytes, the 16-byte boot ID and the 32-byte kernel digest. Panic reads the completed snapshot without waiting, allocates nothing, and skips the record if any input is missing or the packet has insufficient space. Earlier and keyless panics keep their existing format. The optical record only selects a candidate authenticated host receipt. Receipt ingestion and RTX raw digest attestation remain separate work.
+
 ## Signed pair manifest
 
 `PAIR.SIG` is exactly 192 bytes. Its first 128 bytes are a fixed header and its final 64 bytes are an Ed25519 signature. Sign the ASCII domain `BROOK-SIGNED-BOOT-PAIR-V1` followed by one NUL and the exact header bytes. The verifier takes the release public key from its caller's trust pin. The complete verified manifest SHA-256 identifies the release pair.

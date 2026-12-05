@@ -4,6 +4,7 @@
 #include "fs.h"
 #include "memory.h"
 #include "generic_sata_path.h"
+#include "boot_protocol/boot_protocol.h"
 #include "update/signed_boot_pair.h"
 #include "update/generic_trial_journal.h"
 #include <Guid/FileInfo.h>
@@ -233,7 +234,8 @@ const char16_t* RejectedManifest(ManifestError error) {
 
 bool LoadPair(EFI_HANDLE image, EFI_BOOT_SERVICES* services, Slot slot,
               uint8_t*& kernel, UINTN& kernelSize, uint8_t*& initrd, UINTN& initrdSize,
-              uint8_t (*manifestId)[32] = nullptr) {
+              BootVerifiedKernel& verifiedKernel, uint8_t (*manifestId)[32] = nullptr) {
+    verifiedKernel = {};
     const auto files = Files(slot);
     if (!files.name) return false;
     ConsolePrint(u"Brook signed slot ");
@@ -269,6 +271,10 @@ bool LoadPair(EFI_HANDLE image, EFI_BOOT_SERVICES* services, Slot slot,
         for (unsigned i = 0; i < sizeof(*manifestId); ++i)
             (*manifestId)[i] = pair.ManifestId()[i];
     }
+    verifiedKernel.version = BootVerifiedKernelVersion;
+    verifiedKernel.size = sizeof(verifiedKernel);
+    for (unsigned i = 0; i < sizeof(verifiedKernel.sha256); ++i)
+        verifiedKernel.sha256[i] = pair.KernelHash()[i];
     kernelSize = code.size;
     initrdSize = root.size;
     kernel = code.Release();
@@ -340,7 +346,7 @@ private:
 
 void TryTrialAfterConfirmed(EFI_HANDLE image, EFI_BOOT_SERVICES* services, const BootInstallStorage& esp,
                             const Slots& slots, uint8_t*& kernel, UINTN& kernelSize,
-                            uint8_t*& initrd, UINTN& initrdSize) {
+                            uint8_t*& initrd, UINTN& initrdSize, BootVerifiedKernel& verifiedKernel) {
     if (!slots.trialId) {
         ConsolePrintLine(u"Trial skipped: set a new trial-id in BROOK.CFG.");
         return;
@@ -360,9 +366,10 @@ void TryTrialAfterConfirmed(EFI_HANDLE image, EFI_BOOT_SERVICES* services, const
         return;
     }
     FileBuffer trialKernel{services}, trialInitrd{services};
+    BootVerifiedKernel verifiedTrial{};
     uint8_t manifestId[32]{};
     if (!LoadPair(image, services, slots.trial, trialKernel.data, trialKernel.size,
-                  trialInitrd.data, trialInitrd.size, &manifestId))
+                  trialInitrd.data, trialInitrd.size, verifiedTrial, &manifestId))
         return;
     if (!PersistGenericTrial(file, digest, slots, manifestId)) {
         ConsolePrintLine(u"Trial skipped: attempt journal could not be committed; using confirmed slot.");
@@ -374,6 +381,7 @@ void TryTrialAfterConfirmed(EFI_HANDLE image, EFI_BOOT_SERVICES* services, const
     initrdSize = trialInitrd.size;
     kernel = trialKernel.Release();
     initrd = trialInitrd.Release();
+    verifiedKernel = verifiedTrial;
     ConsolePrintLine(u"Trial attempt recorded and verified; booting trial slot once.");
 }
 
@@ -383,12 +391,14 @@ bool LoadGenericSignedBoot(EFI_HANDLE image, EFI_BOOT_SERVICES* services, bool r
                            uint8_t*& kernel, UINTN& kernelSize, uint8_t*& initrd,
                            UINTN& initrdSize, bool& recovery, BootInstallVolumes& volumes,
                            BootInstallPolicy& policy, BootInstallAccess& access,
-                           BootInstallStorage& storage, BootInstallRecoveryLog& recoveryLog) {
+                           BootInstallStorage& storage, BootInstallRecoveryLog& recoveryLog,
+                           BootVerifiedKernel& verifiedKernel) {
     volumes = {};
     policy = {};
     access = {};
     storage = {};
     recoveryLog = {};
+    verifiedKernel = {};
     BootInstallStorage observed{};
     const bool haveStorage = ReadActualEsp(image, services, observed);
     if (!haveStorage)
@@ -407,9 +417,10 @@ bool LoadGenericSignedBoot(EFI_HANDLE image, EFI_BOOT_SERVICES* services, bool r
     const auto order = ChooseBootOrder(slots, false);
     for (size_t i = 0; i < order.count; ++i) {
         const auto slot = order.attempts[i];
-        if (LoadPair(image, services, slot, kernel, kernelSize, initrd, initrdSize)) {
+        if (LoadPair(image, services, slot, kernel, kernelSize, initrd, initrdSize, verifiedKernel)) {
             if (slot == slots.confirmed && slots.trial != Slot::None)
-                TryTrialAfterConfirmed(image, services, observed, slots, kernel, kernelSize, initrd, initrdSize);
+                TryTrialAfterConfirmed(image, services, observed, slots, kernel, kernelSize,
+                                       initrd, initrdSize, verifiedKernel);
             recovery = slot == Slot::Recovery;
             if (haveStorage) storage = observed;
             if (!recovery) {

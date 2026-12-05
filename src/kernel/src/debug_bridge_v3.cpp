@@ -1,9 +1,11 @@
 #include "debug_bridge_v3.h"
 #if defined(BROOK_GENERIC_INSTALL)
 #include "boot_protocol/boot_install_policy.h"
+#include "boot_timing_runtime.h"
 #include "debug_hardware.h"
 #include "spinlock.h"
 #include "update/debug_pairing_state.h"
+#include "panic_boot_identity.h"
 #else
 #include "debug_bridge_v3_keys.h"
 #endif
@@ -50,6 +52,7 @@ struct Operator {
 unsigned OperatorCount = 0;
 bool recoveryLogOnly = false;
 bool pairingBootIdentityReady = false;
+PanicBootIdentity panicIdentity{};
 #else
 constexpr unsigned OperatorCount = (sizeof(BrookBridgeV3OperatorKeys) - 1) / 65;
 static_assert(OperatorCount <= 2 && (sizeof(BrookBridgeV3OperatorKeys) - 1) % 65 == 0);
@@ -151,6 +154,15 @@ void HashHex(char (&out)[65], const uint8_t* bytes, uint64_t length)
     BrookUpdateHash(bytes, length, hash);
     EncodeHex(out, hash, sizeof(hash));
 }
+
+#if defined(BROOK_GENERIC_INSTALL)
+void PublishPanicBootIdentity()
+{
+    BootVerifiedKernel verified{};
+    if (BootTimingHandoffVerifiedKernel(&verified))
+        panicIdentity.Publish(verified, bootId, true);
+}
+#endif
 
 bool Nonzero(const uint8_t* bytes, unsigned length)
 {
@@ -448,6 +460,7 @@ static void InitializeGeneric(const uint8_t (*keys)[32], unsigned count, bool re
     }
     HashHex(policySha, reinterpret_cast<const uint8_t*>(canonicalKeys), OperatorCount * 65);
     authAvailable = true;
+    PublishPanicBootIdentity();
 }
 #else
 void DebugBridgeV3Initialize()
@@ -631,17 +644,25 @@ bool DebugBridgeV3PublishLocalPairing(const debug_pairing::StoreState& state)
         memcpy(approved[i].key, state.operatorKey[i], 32);
         BrookBridgeV3OperatorId(approved[i].id, approved[i].key);
     }
-    PolicyLock lock;
+    {
+        PolicyLock lock;
 #if defined(BROOK_GENERIC_PAIRING_RUNTIME)
-    if (!ReceiversDrained()) return false;
+        if (!ReceiversDrained()) return false;
 #endif
-    if (activeCommands || commandGeneration == ~uint64_t{0}) return false;
-    localOverride = true;
-    localCount = state.enabled ? state.count : 0;
-    memcpy(localOperators, approved, sizeof(localOperators));
-    memcpy(localDeviceSeed, state.deviceSeed, sizeof(localDeviceSeed));
-    ++commandGeneration;
+        if (activeCommands || commandGeneration == ~uint64_t{0}) return false;
+        localOverride = true;
+        localCount = state.enabled ? state.count : 0;
+        memcpy(localOperators, approved, sizeof(localOperators));
+        memcpy(localDeviceSeed, state.deviceSeed, sizeof(localDeviceSeed));
+        ++commandGeneration;
+    }
+    if (state.enabled && state.count) PublishPanicBootIdentity();
     return true;
+}
+
+uint32_t DebugBridgeV3AppendBootIdentity(uint8_t* out, uint32_t capacity)
+{
+    return panicIdentity.Append(out, capacity);
 }
 
 void DebugBridgeV3Initialize(const BootInstallPolicy* policy)

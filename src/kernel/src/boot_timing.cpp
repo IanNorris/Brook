@@ -20,6 +20,7 @@ BootInstallPolicy g_installPolicy{};
 BootInstallAccess g_installAccess{};
 BootInstallStorage g_installStorage{};
 BootInstallRecoveryLog g_installRecoveryLog{};
+BootVerifiedKernel g_verifiedKernel{};
 bool g_bootStickPresent = false;
 BootTimingSummary g_summary{};
 bool g_ready = false;
@@ -203,6 +204,14 @@ void BootTimingCaptureHandoff(const BootProtocol* protocol)
     if (BootHasInstallAccess(protocol)) g_installAccess = protocol->installAccess;
     if (BootHasInstallStorage(protocol)) g_installStorage = protocol->installStorage;
     if (BootHasInstallRecoveryLog(protocol)) g_installRecoveryLog = protocol->installRecoveryLog;
+    if (BootHasVerifiedKernel(protocol)) g_verifiedKernel = protocol->verifiedKernel;
+}
+
+bool BootTimingHandoffVerifiedKernel(BootVerifiedKernel* out)
+{
+    if (!g_verifiedKernel.version) return false;
+    if (out) *out = g_verifiedKernel;
+    return true;
 }
 
 bool BootTimingHandoffInstallRecoveryLog(BootInstallRecoveryLog* out)

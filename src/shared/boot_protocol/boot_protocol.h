@@ -115,6 +115,7 @@ constexpr uint32_t BootTimingInstallPolicy = 1u << 12; // installPolicy follows 
 constexpr uint32_t BootTimingInstallAccess = 1u << 13; // installAccess follows installPolicy
 constexpr uint32_t BootTimingInstallStorage = 1u << 14; // installStorage follows installAccess
 constexpr uint32_t BootTimingInstallRecoveryLog = 1u << 15; // follows installStorage
+constexpr uint32_t BootTimingVerifiedKernel = 1u << 16; // follows installRecoveryLog
 
 struct BootTiming
 {
@@ -157,6 +158,22 @@ struct BootCatalogHandoff
     uint32_t platform, reserved;
     uint8_t kernelSha256[32], initrdSha256[32];
 };
+
+constexpr uint32_t BootVerifiedKernelVersion = 1;
+struct BootVerifiedKernel
+{
+    uint32_t version, size;
+    uint8_t sha256[32]; // Exact raw ELF verified against an authenticated pair.
+};
+static_assert(sizeof(BootVerifiedKernel) == 40, "verified kernel handoff layout changed");
+
+inline bool BootVerifiedKernelValid(const BootVerifiedKernel& kernel)
+{
+    if (kernel.version != BootVerifiedKernelVersion || kernel.size != sizeof(kernel)) return false;
+    uint8_t nonzero = 0;
+    for (const auto byte : kernel.sha256) nonzero |= byte;
+    return nonzero != 0;
+}
 
 struct BootProtocol
 {
@@ -217,6 +234,8 @@ struct BootProtocol
     BootInstallStorage installStorage;
     // Read only when timing.flags advertises BootTimingInstallRecoveryLog.
     BootInstallRecoveryLog installRecoveryLog;
+    // Read only when timing.flags advertises BootTimingVerifiedKernel.
+    alignas(8) BootVerifiedKernel verifiedKernel;
 };
 
 // Size of the handoff every version-5 loader provides; never read past it
@@ -227,6 +246,12 @@ static_assert(BootProtocolV5Size == 152, "version-5 BootProtocol layout changed 
 inline bool BootHasTiming(const BootProtocol* p)
 {
     return p && p->version >= 5 && p->extensions == BootExtensionTimingMagic;
+}
+inline bool BootHasVerifiedKernel(const BootProtocol* p)
+{
+    constexpr uint32_t flags = BootTimingValid | BootTimingVerifiedKernel;
+    return BootHasTiming(p) && p->magic == BootProtocolMagic &&
+           (p->timing.flags & flags) == flags && BootVerifiedKernelValid(p->verifiedKernel);
 }
 inline bool BootIsHeadless(const BootProtocol* p)
 {

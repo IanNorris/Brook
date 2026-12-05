@@ -14,6 +14,7 @@
 #include "../../bootloader/src/fs.h"
 #include "../../bootloader/src/generic_signed_boot.h"
 #include "../../bootloader/src/memory.h"
+#include "../../kernel/src/panic_boot_identity.h"
 #include "../../shared/boot_protocol/boot_protocol.h"
 #include <Guid/FileInfo.h>
 #include <Protocol/BlockIo.h>
@@ -449,11 +450,13 @@ void FirmwareSelection() {
         files[std::move(name)] = {data.begin(), data.end()};
     };
     Fixture f;
-    const auto install = [&](const std::u16string& folder, PairRole role) {
-        put(folder + u"PAIR.SIG", f.Create(role));
-        put(folder + u"KERNEL.ELF", f.kernel);
-        put(folder + u"INITRD.IMG", f.initrd);
+    const auto install = [&](const std::u16string& folder, PairRole role, const Fixture* payload = nullptr) {
+        const auto& source = payload ? *payload : f;
+        put(folder + u"PAIR.SIG", source.Create(role));
+        put(folder + u"KERNEL.ELF", source.kernel);
+        put(folder + u"INITRD.IMG", source.initrd);
     };
+    const Fixture* selectedPayload = &f;
     auto config = [&](std::string value) { put(configFile, volumesText + "[slots]\n" + value); };
     auto boot = [&](bool forceRecovery, bool success, bool expectRecovery = false,
                     bool expectConfig = false, bool expectStorage = true, bool expectRecoveryLog = false) {
@@ -468,14 +471,20 @@ void FirmwareSelection() {
         brook::BootInstallAccess access{};
         brook::BootInstallStorage storage{};
         brook::BootInstallRecoveryLog recoveryLog{};
+        brook::BootVerifiedKernel verifiedKernel{brook::BootVerifiedKernelVersion,
+                                                  sizeof(brook::BootVerifiedKernel), {0xff}};
         assert(LoadGenericSignedBoot(&imageHandle, &services, forceRecovery, kernel, kernelSize,
                                      initrd, initrdSize, recovery, volumes, policy, access, storage,
-                                     recoveryLog) == success);
+                                     recoveryLog, verifiedKernel) == success);
         if (success) {
             assert(recovery == expectRecovery && pages == 2);
             assert(kernelSize == f.kernel.size() && initrdSize == f.initrd.size());
-            assert(!std::memcmp(kernel, f.kernel.data(), kernelSize));
+            assert(!std::memcmp(kernel, selectedPayload->kernel.data(), kernelSize));
             assert(!std::memcmp(initrd, f.initrd.data(), initrdSize));
+            uint8_t digest[32];
+            BrookUpdateHash(kernel, kernelSize, digest);
+            assert(brook::BootVerifiedKernelValid(verifiedKernel));
+            assert(BrookUpdateEqual(verifiedKernel.sha256, digest, sizeof(digest)));
             assert(brook::BootInstallVolumesValid(volumes) == !expectRecovery);
             assert(brook::BootInstallPolicyValid(policy) == !expectRecovery);
             assert(brook::BootInstallAccessValid(access, volumes) == !expectRecovery);
@@ -524,6 +533,9 @@ void FirmwareSelection() {
         } else {
             assert(!kernel && !initrd);
             assert(storage.version == 0 && recoveryLog.version == 0);
+            assert(verifiedKernel.version == 0 && verifiedKernel.size == 0);
+            assert(std::all_of(std::begin(verifiedKernel.sha256), std::end(verifiedKernel.sha256),
+                               [](uint8_t byte) { return byte == 0; }));
         }
         assert(pages == 0);
     };
@@ -794,11 +806,87 @@ void FirmwareSelection() {
     boot(true, true, true);
     assert(expansionAttempts == attempts + 1);
 
+    // Different bytes for each role make a stale digest or a digest for the
+    // previous selection visible even when all three signatures are valid.
+    Fixture confirmed, trial, recovery;
+    confirmed.kernel.back() = 0xb2;
+    trial.kernel.back() = 0xa1;
+    recovery.kernel.back() = 0xf5;
+    install(a, PairRole::Normal, &trial);
+    install(b, PairRole::Normal, &confirmed);
+    install(rescue, PairRole::Recovery, &recovery);
+    config("confirmed=B\ntrial=A\ntrial-id=1\n");
+    files[trialPath].assign(1024, 0);
+    selectedPayload = &confirmed;
+    fault = TrialFault::Flush;
+    boot(false, true); // A verified trial that cannot be committed leaves B's identity.
+    fault = TrialFault::None;
+    files[trialPath].assign(1024, 0);
+    selectedPayload = &trial;
+    boot(false, true);
+    selectedPayload = &confirmed;
+    boot(false, true); // Already-attempted trial returns to B's identity.
+    config("confirmed=B\ntrial=A\ntrial-id=2\n");
+    files[std::u16string(a) + u"KERNEL.ELF"].back() ^= 1;
+    boot(false, true); // Same length and valid ELF header fail the signed digest.
+    assert(console.find(u"manifest does not admit") != std::u16string::npos);
+    files[std::u16string(b) + u"KERNEL.ELF"].back() ^= 1;
+    selectedPayload = &recovery;
+    boot(false, true, true);
+    boot(true, true, true);
+
     files.clear();
     put(u"KERNEL.ELF", f.kernel);
     put(u"INITRD.IMG", f.initrd);
     boot(false, false);
     assert(!saw(u"KERNEL.ELF") && !saw(u"INITRD.IMG"));
+}
+
+void PanicIdentityHandoff() {
+    using namespace brook;
+    BootProtocol handoff{};
+    handoff.magic = BootProtocolMagic;
+    handoff.version = BootProtocolVersion;
+    handoff.extensions = BootExtensionTimingMagic;
+    handoff.timing.flags = BootTimingValid | BootTimingBootStick;
+    handoff.bootStick.kernelSha256[0] = 0x7f;
+    handoff.verifiedKernel = {BootVerifiedKernelVersion, sizeof(BootVerifiedKernel), {0x42}};
+    assert(!BootHasVerifiedKernel(nullptr));
+    assert(!BootHasVerifiedKernel(&handoff)); // Old loader cannot attest via BootStick.
+    handoff.timing.flags |= BootTimingVerifiedKernel;
+    assert(BootHasVerifiedKernel(&handoff));
+    handoff.extensions = 0;
+    assert(!BootHasVerifiedKernel(&handoff));
+    handoff.extensions = BootExtensionTimingMagic;
+    handoff.verifiedKernel.size = sizeof(BootVerifiedKernel) - 1;
+    assert(!BootHasVerifiedKernel(&handoff));
+    handoff.verifiedKernel.size = sizeof(BootVerifiedKernel);
+    handoff.verifiedKernel.version++;
+    assert(!BootHasVerifiedKernel(&handoff));
+    handoff.verifiedKernel.version = BootVerifiedKernelVersion;
+    handoff.verifiedKernel.sha256[0] = 0;
+    assert(!BootHasVerifiedKernel(&handoff));
+
+    PanicBootIdentity identity;
+    uint8_t record[PanicBootIdentity::RecordBytes + 1]{};
+    record[sizeof(record) - 1] = 0xef;
+    uint8_t boot[16]{};
+    assert(!identity.Append(record, sizeof(record)));
+    identity.Publish(handoff.verifiedKernel, boot, true);
+    handoff.verifiedKernel.sha256[0] = 0x42;
+    identity.Publish(handoff.verifiedKernel, boot, true);
+    boot[15] = 0x5a;
+    identity.Publish(handoff.verifiedKernel, boot, false);
+    assert(!identity.Append(record, sizeof(record)));
+    identity.Publish(handoff.verifiedKernel, boot, true);
+    handoff.verifiedKernel.sha256[0] = boot[15] = 0x33;
+    identity.Publish(handoff.verifiedKernel, boot, true);
+    assert(!identity.Append(record, PanicBootIdentity::RecordBytes - 1));
+    assert(!record[0] && record[sizeof(record) - 1] == 0xef);
+    assert(identity.Append(record, sizeof(record)) == PanicBootIdentity::RecordBytes);
+    constexpr uint8_t expected[]{0x0c, 0, 0, 0xa3, 52, 0, 0, 0, 1, 0, 0, 0};
+    assert(!std::memcmp(expected, record, sizeof(expected)));
+    assert(record[27] == 0x5a && record[28] == 0x42 && record[60] == 0xef);
 }
 } // namespace
 
@@ -807,5 +895,6 @@ int main() {
     ManifestRefusals();
     PairRefusals();
     FirmwareSelection();
+    PanicIdentityHandoff();
     std::puts("signed boot pair: ok");
 }

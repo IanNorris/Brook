@@ -18,6 +18,8 @@ struct BootInstallPolicy;
 struct BootInstallAccess;
 struct BootInstallStorage;
 struct BootInstallRecoveryLog;
+struct BootVerifiedKernel;
+bool BootTimingHandoffVerifiedKernel(BootVerifiedKernel* out);
 bool BootTimingHandoffInstallAccess(BootInstallAccess* out);
 bool BootTimingHandoffInstallStorage(BootInstallStorage* out);
 bool BootTimingHandoffInstallRecoveryLog(BootInstallRecoveryLog* out);
